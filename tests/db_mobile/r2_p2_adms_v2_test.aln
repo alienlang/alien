@@ -28,6 +28,31 @@
 (import db_mobile.sync_persist :as sp)
 (import db_mobile.sync :as sy)
 
+;; Unwrap fixture setup or stop with the specific setup failure.
+(defmacro must-ok (msg value)
+  `(match ,value ((res/Ok ok#) ok#) ((res/Err _) (error ,msg))))
+
+;; Check a search response status without changing the ADMR decoder.
+(def- search-status= ((out sstep/SearchStepOut) (want i64)) -> bool
+  (fx= (admr-status (sstep/searchstepout-resp out)) want))
+
+;; Extract a fixture response field, keeping the caller's original fallback.
+(defmacro mv-field-or (fields index decode fallback)
+  `(if (null ,fields) ,fallback
+     (let ((field# (,decode (vec-ref ,fields ,index))))
+       (if (null field#) ,fallback field#))))
+
+;; Decode a manifest and require the ADMS v2 feature flag.
+(def- v2-manifest? ((raw str)) -> bool
+  (match (sg/admn-decode raw)
+    ((res/Ok m) (fx= (sg/manifest-feat-flags m) 1))
+    ((res/Err _) nil)))
+
+;; Open the standard row fixture lazily with a fresh, caller-owned cache.
+(def- open-lazy-row ((raw ext-bytes) (crc i64) (host-mapped? bool) (owner i64))
+    -> (vv/VblkResult (res/Result (pair sg/SegHeader rsv/RowSegView) cd/CodecErr))
+  (rsv/row-seg-open-adms-ext-lazy raw "seg-1-0.adms" crc host-mapped? (vv/vv-cache-new owner)))
+
 ;; Build 32-byte schema fingerprint filled with byte b.
 (def- fp32 ((b i64)) -> str
   (strbuf-to-str (fp32-loop (strbuf-new 32) b 32)))
@@ -66,12 +91,11 @@
 ;; Build a valid ADMS v2 segment from MobileTable list and row list, returning (seg-bytes . meta-crc).
 (def- mk-adms-v2-seg ((mts (list val/MobileTable)) (tid i64) (rows (list dbt/DbRow)) (cut i64) (cid i64))
     -> (pair str i64)
-  (let* ((adsc (match (cd/adsc-encode 1 mts) ((res/Ok s) s) ((res/Err _) (error "adsc"))))
-         (fp (match (val/schema-fingerprint mts) ((res/Ok s) s) ((res/Err _) (error "fp"))))
-         (pay (match (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows tid rows)))
-                ((res/Ok s) s) ((res/Err _) (error "adrs"))))
+  (let* ((adsc (must-ok "adsc" (cd/adsc-encode 1 mts)))
+         (fp (must-ok "fp" (val/schema-fingerprint mts)))
+         (pay (must-ok "adrs" (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows tid rows)))))
          (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 cut (len pay) cid))
-         (seg (match (sg/adms-encode-v2 hdr pay) ((res/Ok s) s) ((res/Err _) (error "adms2"))))
+         (seg (must-ok "adms2" (sg/adms-encode-v2 hdr pay)))
          (mcrc (bytes-u32-at seg (fx- (len seg) 4))))
     (cons seg mcrc)))
 
@@ -92,9 +116,11 @@
   (match (pr/admq-encode op body)
     ((res/Err _) (error "admq-encode"))
     ((res/Ok raw)
-     (match (pr/admq-decode raw (pr/ADMP-MAX-HEAP-BYTES))
-       ((res/Ok m) m)
-       ((res/Err _) (error "admq-decode"))))))
+     (must-ok "admq-decode" (pr/admq-decode raw (pr/ADMP-MAX-HEAP-BYTES))))))
+
+;; Build a maintenance request with a list of Mv arguments.
+(defmacro maintain (&rest args)
+  `(mk-req (pr/OP-MAINTAIN) (pr/MvList (vec ,@args))))
 
 ;; Build a minimal create request Mv for table mt.
 (def- mk-create-mv ((tid i64) (gran-tag i64) (bud i64) (hid i64)) -> pr/Mv
@@ -109,26 +135,45 @@
     (pr/MvList (vec (pr/MvList (vec tbl)) (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-NONE)) (pr/MvInt (sg/DUR-CLASS-NONE))
                     (pr/MvInt bud) (pr/MvInt 0) (pr/MvInt 1) (pr/MvBytes "SALT0001") (pr/MvInt hid)))))
 
-;; ---------------------------------------------------------------------------
-;; Group 1: ADMS v2 Envelope Boundaries, Disallowed Kinds, & ADMN-FEAT-ADMS-V2 Size Caps
-;; ---------------------------------------------------------------------------
-
 ;; Check the exact codec error expected from an invalid or corrupt payload.
 (def- (payload-error-p a) ((r (res/Result a cd/CodecErr))) -> bool
   (match r ((res/Err (cd/CodecBadPayload)) t) (_ nil)))
 
-;; Every non-row segment header must fail v2 encoding with the exact header error.
-(def- reject-segment-kinds ((headers (list sg/SegHeader))) -> bool
-  (or (null headers)
-      (and (match (sg/adms-encode-v2 (car headers) "") ((res/Err (sg/SegBadHeader)) t) (_ nil))
-           (reject-segment-kinds (cdr headers)))))
+;; Require every case in a nonempty fixture table to pass.
+(def- (all-of a) ((rows (list a)) (pass? (fn (a) bool))) -> bool
+  (and (not (null rows)) (pass? (car rows))
+       (or (null (cdr rows)) (all-of (cdr rows) pass?))))
 
-;; Individual header and footer edits must fail before a lazy view opens.
+;; Rejection fixtures supply kind, owner, definition version, cut LSN, and checkpoint ID.
+(def- reject-segment-kinds ((fp str)) -> bool
+  (all-of (list (vec (sg/SEG-KIND-GENESIS) 0 0 0 0) (vec (sg/SEG-KIND-REGISTERS) 0 0 1 1)
+                (vec (sg/SEG-KIND-SEARCH) 7 1 1 1) (vec (sg/SEG-KIND-SEARCH-DEL) 7 1 1 1)
+                (vec (sg/SEG-KIND-VECTOR) 9 1 1 1))
+    (lambda (row)
+      (match (sg/adms-encode-v2
+               (sg/make-segheader (vec-ref row 0) fp 1 (vec-ref row 1) (vec-ref row 2)
+                                 (vec-ref row 3) 0 (vec-ref row 4)) "")
+        ((res/Err (sg/SegBadHeader)) t) (_ nil)))))
+
+;; Each header or footer bit flip must fail before the lazy view opens.
 (def- reject-envelope-flips ((seg str) (crc i64) (offsets (list i64))) -> bool
-  (or (null offsets)
-      (and (res/err-p (vv/vv-open-lazy (ext-bytes-from-str (flip-at seg (car offsets))) "s" crc
-                                      (vv/vv-cache-new 1)))
-           (reject-envelope-flips seg crc (cdr offsets)))))
+  (all-of offsets
+    (lambda (offset)
+      (res/err-p (vv/vv-open-lazy (ext-bytes-from-str (flip-at seg offset)) "s" crc (vv/vv-cache-new 1))))))
+
+;; Pin the row size ceiling for each manifest feature flag.
+(def- check-size-caps ((fp str)) -> bool
+  (let ((gs (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 100 1 0 0 0))
+        (l1 (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0)))
+    (all-of (list (vec (sg/ADMS-V2-MAX-FILE-BYTES) 1 1)
+                  (vec (fx+ (sg/ADMS-V2-MAX-FILE-BYTES) 1) 1 0)
+                  (vec (fx+ (sg/ADMS-MAX-FILE-BYTES) 1) 0 0))
+      (lambda (row)
+        (let* ((seg (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-0.adms" (vec-ref row 0) 1 0 0 0))
+               (m (sg/make-manifest-feat 1 0 0 1000 fp 1 0 0 1 nil (list gs seg) (list l1) (vec-ref row 1)))
+               (r (sg/admn-encode m)))
+          (if (fx= (vec-ref row 2) 1) (res/ok-p r)
+            (match r ((res/Err (sg/SegBadSeg)) t) (_ nil))))))))
 
 ;; Verify ADMS v2 empty envelope (100 B), disallowed kinds, ADMB/header flips, and feat-flags size cap gating.
 (def- g1-envelope-and-caps () -> bool
@@ -140,40 +185,21 @@
                        ;; Empty 100 B ADMS v2 rejected as non-ADRS v2 on RowSegView open!
                        (res/err-p (rsv/row-seg-open-adms e100))))
          ;; Disallowed ADMS v2 kinds fail closed with SegBadHeader (5).
-         (h-gen (sg/make-segheader (sg/SEG-KIND-GENESIS) fp 1 0 0 0 0 0))
-         (h-reg (sg/make-segheader (sg/SEG-KIND-REGISTERS) fp 1 0 0 1 0 1))
-         (h-src (sg/make-segheader (sg/SEG-KIND-SEARCH) fp 1 7 1 1 0 1))
-         (h-sdel (sg/make-segheader (sg/SEG-KIND-SEARCH-DEL) fp 1 7 1 1 0 1))
-         (h-vec (sg/make-segheader (sg/SEG-KIND-VECTOR) fp 1 9 1 1 0 1))
-         (kinds-rej (reject-segment-kinds (list h-gen h-reg h-src h-sdel h-vec)))
+         (kinds-rej (reject-segment-kinds fp))
          ;; Zero-row canonical ADRS v2 inside ADMS v2 round-trips eagerly and lazily.
          (mt (mk-table 1 (val/SyncLocal)))
          (zr-pr (mk-adms-v2-seg (list mt) 1 nil 1 1))
          (zr-eb (ext-bytes-from-str (car zr-pr)))
          (zr-ok (and (res/ok-p (rsv/row-seg-open-adms-ext-eager zr-eb (cdr zr-pr) nil))
-                     (res/ok-p (vv/vblkresult-val (rsv/row-seg-open-adms-ext-lazy zr-eb "seg-1-0.adms" (cdr zr-pr) nil
-                                                                               (vv/vv-cache-new 1))))))
+                     (res/ok-p (vv/vblkresult-val (open-lazy-row zr-eb (cdr zr-pr) nil 1)))))
          ;; ADMB header & meta_crc32c flips fail vv-open-lazy immediately.
          (s0 (car zr-pr))
          (foff (fx- (len s0) 24))
          (flips-ok (reject-envelope-flips s0 (cdr zr-pr)
                      (list 0 40 foff (fx+ foff 4) (fx+ foff 12) (fx+ foff 16) (fx- (len s0) 1))))
          ;; ADMN-FEAT-ADMS-V2 size ceiling gating (67,113,060 allowed iff r1==1 && SEG-KIND-ROWS; 67,113,061 rejected).
-         (gs (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 100 1 0 0 0))
-         (l1 (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))
-         (r-v2-max (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-0.adms" (sg/ADMS-V2-MAX-FILE-BYTES) 1 0 0 0))
-         (r-v2-over (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-0.adms" (fx+ (sg/ADMS-V2-MAX-FILE-BYTES) 1) 1 0 0 0))
-         (r-v1-over (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-0.adms" (fx+ (sg/ADMS-MAX-FILE-BYTES) 1) 1 0 0 0))
-         (caps-ok (and (res/ok-p (sg/admn-encode (sg/make-manifest-feat 1 0 0 1000 fp 1 0 0 1 nil (list gs r-v2-max) (list l1) 1)))
-                       (match (sg/admn-encode (sg/make-manifest-feat 1 0 0 1000 fp 1 0 0 1 nil (list gs r-v2-over) (list l1) 1))
-                         ((res/Err (sg/SegBadSeg)) t) (_ nil))
-                       (match (sg/admn-encode (sg/make-manifest-feat 1 0 0 1000 fp 1 0 0 1 nil (list gs r-v1-over) (list l1) 0))
-                         ((res/Err (sg/SegBadSeg)) t) (_ nil)))))
+         (caps-ok (check-size-caps fp)))
     (and e100-ok kinds-rej zr-ok flips-ok caps-ok)))
-
-;; ---------------------------------------------------------------------------
-;; Group 2: Unforgeable VerifiedView / VerifiedCache, Forked-Cache Non-Aliasing, & Partial Progress
-;; ---------------------------------------------------------------------------
 
 ;; Verify sequential non-aliasing, forked-cache identity rejection, cross-owner rejection, partial-progress preservation,
 ;; empty/invalid span prechecks, and eviction/clear.
@@ -191,12 +217,10 @@
          (vc0 (vv/vv-cache-new 42))
          ;; Forked-cache regression: call vv-open-lazy TWICE on the SAME immutable vc0!
          ;; Both mint the exact same VerifiedSegId (owner=42, "seg-1-0.adms", mcrc, gen=1), differing ONLY in raw!
-         (open-g (match (vv/vv-open-lazy raw-good "seg-1-0.adms" mcrc vc0)
-                   ((res/Ok x) x) ((res/Err _) (error "open-g"))))
+         (open-g (must-ok "open-g" (vv/vv-open-lazy raw-good "seg-1-0.adms" mcrc vc0)))
          (vv-good (car (cdr open-g)))
          (vc-good0 (cdr (cdr open-g)))
-         (open-b (match (vv/vv-open-lazy raw-bad "seg-1-0.adms" mcrc vc0)
-                   ((res/Ok x) x) ((res/Err _) (error "open-b"))))
+         (open-b (must-ok "open-b" (vv/vv-open-lazy raw-bad "seg-1-0.adms" mcrc vc0)))
          (vv-bad (car (cdr open-b)))
          (vc-bad0 (cdr (cdr open-b)))
          ;; Verify block 1 on vv-good -> vc-good1 now has bit 1 == 1 for the SAME VerifiedSegId!
@@ -213,8 +237,7 @@
          (xown-rej (and (null (vv/vblkresult-corrupt-id xown-vr))
                         (payload-error-p (vv/vblkresult-val xown-vr))))
          ;; Sequential vv-open-lazy calls on linear cache mint distinct gen-tags and never alias!
-         (open-seq (match (vv/vv-open-lazy raw-bad "seg-1-0.adms" mcrc vc-good1)
-                     ((res/Ok x) x) ((res/Err _) (error "open-seq"))))
+         (open-seq (must-ok "open-seq" (vv/vv-open-lazy raw-bad "seg-1-0.adms" mcrc vc-good1)))
          (vv-bad2 (car (cdr open-seq)))
          (vc-seq (cdr (cdr open-seq)))
          (seq-no-alias (and (not (equal (vv/vv-id vv-good) (vv/vv-id vv-bad2)))
@@ -245,10 +268,6 @@
                         (not (vv/vv-cache-has-seg-key-p vc-ev "seg-1-0.adms"))
                         (fx= (vv/vv-cache-entry-count vc-cl) 0))))
     (and good-v1-ok fork-rej xown-rej seq-no-alias part-ok spans-ok evict-ok)))
-
-;; ---------------------------------------------------------------------------
-;; Group 3: Multi-Block Corruption (Block 0, Mid, Partial Tail blen 1..5, >64 KiB Schema, Hidden Overlay)
-;; ---------------------------------------------------------------------------
 
 ;; Build a valid >64 KiB ADSC schema (many tables with long names/columns) and verify block-1 open verification.
 (def- mk-big-schema-tables ((i i64) (n i64) (acc (list val/MobileTable))) -> (list val/MobileTable)
@@ -288,15 +307,12 @@
          ;; 1. Block 0 flip fails open in BOTH full and lazy-block.
          (seg-b0 (flip-at seg-good (fx+ 80 12)))
          (b0-ok (and (res/err-p (rsv/row-seg-open-adms-ext-eager (ext-bytes-from-str seg-b0) mcrc nil))
-                     (res/err-p (vv/vblkresult-val (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg-b0)
-                                                                               "seg-1-0.adms" mcrc nil
-                                                                               (vv/vv-cache-new 1))))))
+                     (res/err-p (vv/vblkresult-val (open-lazy-row (ext-bytes-from-str seg-b0) mcrc nil 1)))))
          ;; 2. Mid-block flip (inside block 2, payload offset 135000): full rejects on open, lazy opens,
          ;;    untouched early row (pk=1) succeeds, row in block 2 fails closed!
          (seg-mid (flip-at seg-good (fx+ 80 135000)))
          (mid-full-rej (res/err-p (rsv/row-seg-open-adms-ext-eager (ext-bytes-from-str seg-mid) mcrc nil)))
-         (rmid-open (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg-mid) "seg-1-0.adms" mcrc nil
-                                                    (vv/vv-cache-new 2)))
+         (rmid-open (open-lazy-row (ext-bytes-from-str seg-mid) mcrc nil 2))
          (mid-lazy-ok
            (match (vv/vblkresult-val rmid-open)
              ((res/Err _) nil)
@@ -320,12 +336,8 @@
          (big-crc (cdr big-pr))
          (big-pay-len (bytes-u32-at big-s 64))
          (big-ok (and (fx> big-pay-len 65536)
-                      (res/ok-p (vv/vblkresult-val (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str big-s)
-                                                                                "seg-1-0.adms" big-crc nil
-                                                                                (vv/vv-cache-new 3))))
-                      (payload-error-p (vv/vblkresult-val (rsv/row-seg-open-adms-ext-lazy
-                                                  (ext-bytes-from-str (flip-at big-s (fx+ 80 65600)))
-                                                  "seg-1-0.adms" big-crc nil (vv/vv-cache-new 4)))))))
+                      (res/ok-p (vv/vblkresult-val (open-lazy-row (ext-bytes-from-str big-s) big-crc nil 3)))
+                      (payload-error-p (vv/vblkresult-val (open-lazy-row (ext-bytes-from-str (flip-at big-s (fx+ 80 65600))) big-crc nil 4))))))
     (and (fx> pay-len 196608) b0-ok mid-full-rej mid-lazy-ok tail-ok big-ok)))
 
 ;; Verify 1-bit flip in last partial block of exact size blen in {1, 2, 3, 4, 5} fails closed on read (tail-rec).
@@ -348,77 +360,65 @@
                          (payload-error-p (vv/vblkresult-val rt))))))))
       (and ok (test-tail-blens (fx+ blen 1))))))
 
-;; ---------------------------------------------------------------------------
-;; Group 4: Lazy P5 Pivot-Bounded Bisect (Mandatory [0,10,15,30,20,50,60] q=50 + Symmetric Mirror)
-;; ---------------------------------------------------------------------------
-
 ;; Overwrite canonical i61 PK at index idx inside an ADRS v2 payload buffer.
 (def- patch-adrs-pk ((adrs str) (pk-off i64) (idx i64) (new-pk i64)) -> str
   (let* ((off (fx+ pk-off (fx* idx 8)))
          (b8 (strbuf-to-str (cd/push-i61! (strbuf-new 8) new-pk))))
     (cat (sub adrs 0 off) b8 (sub adrs (fx+ off 8) (len adrs)))))
 
-;; Open forged-valid-CRC ADMS v2 carrying non-monotonic PK array in lazy-block mode and verify fail-closed P5 bisect!
+;; Build compact rows with the PK repeated in the score column.
+(def- pk-rows ((keys (list i64)) (rev (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (null keys) (reverse rev)
+    (let* ((k (car keys)) (r (dbt/make-dbrow k (vec (dbt/DbInt k) (dbt/DbText "v") (dbt/DbInt k)))))
+      (pk-rows (cdr keys) (cons r rev)))))
+
+;; Encode ordered keys before introducing the inversion in the stored PK array.
+(def- ordered-pk-payload ((adsc str) (keys (list i64))) -> str
+  (res/result-unwrap-or (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 (pk-rows keys nil)))) ""))
+
+;; Open the patched ADRS with valid enclosing CRCs, ready to probe lazy PK checks.
+(def- open-patched-payload ((fp str) (raw str) (pk-off i64) (patches (list (pair i64 i64))) (owner i64))
+    -> (vv/VblkResult (res/Result (pair sg/SegHeader rsv/RowSegView) cd/CodecErr))
+  (let* ((pay (patch-pks raw pk-off patches))
+         (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len pay) 1))
+         (seg (res/result-unwrap-or (sg/adms-encode-v2 hdr pay) ""))
+         (crc (bytes-u32-at seg (fx- (len seg) 4))))
+    (open-lazy-row (ext-bytes-from-str seg) crc nil owner)))
+
+;; Reject the point probe, each range probe, and the full sweep when requested.
+(def- check-inversion ((opened (vv/VblkResult (res/Result (pair sg/SegHeader rsv/RowSegView) cd/CodecErr)))
+                       (pk i64) (ranges (list (pair i64 i64))) (sweep? bool)) -> bool
+  (match (vv/vblkresult-val opened)
+    ((res/Err _) nil)
+    ((res/Ok pr)
+     (let ((vw (cdr pr)) (vc (vv/vblkresult-vcache opened)))
+       (and (payload-error-p (vv/vblkresult-val (rsv/row-seg-get-vcache vw 1 pk vc)))
+            (all-of ranges (lambda (r)
+              (payload-error-p (vv/vblkresult-val (rsv/row-seg-range-vcache vw 1 (car r) (cdr r) 10 vc)))))
+            (or (not sweep?) (payload-error-p (vv/vblkresult-val (rsv/row-seg-verify-all-blocks-and-mono vw vc)))))))))
+
+;; Exercise P5's left and right pivot bounds and valid powers-of-two array sizes.
 (def- g4-lazy-p5-pivot-bisect () -> bool
   (let* ((mt (mk-table 1 (val/SyncLocal)))
-         (adsc (match (cd/adsc-encode 1 (list mt)) ((res/Ok s) s) ((res/Err _) "")))
-         (fp (match (val/schema-fingerprint (list mt)) ((res/Ok s) s) ((res/Err _) "")))
-         (mk-row (lambda ((k i64)) -> dbt/DbRow (dbt/make-dbrow k (vec (dbt/DbInt k) (dbt/DbText "v") (dbt/DbInt k)))))
-         ;; 1. Mandatory left-neighbor-vs-pivot-bound inversion: [0, 10, 15, 30, 20, 50, 60] query 50!
-         ;;    Build valid [0, 10, 15, 20, 30, 50, 60], then swap PKs at idx 3 & 4 -> [0, 10, 15, 30, 20, 50, 60],
-         ;;    re-wrap in VALID ADMS v2 (forged valid block CRCs!).
-         (rows-l (list (funcall mk-row 0) (funcall mk-row 10) (funcall mk-row 15) (funcall mk-row 20)
-                       (funcall mk-row 30) (funcall mk-row 50) (funcall mk-row 60)))
-         (pay-l0 (match (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 rows-l))) ((res/Ok s) s) ((res/Err _) "")))
-         (dir-off (bytes-u32-at pay-l0 12))
-         (pk-off (bytes-u32-at pay-l0 (fx+ dir-off 12)))
-         (pay-l (patch-adrs-pk (patch-adrs-pk pay-l0 pk-off 3 30) pk-off 4 20))
-         (seg-l (match (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len pay-l) 1) pay-l)
-                  ((res/Ok s) s) ((res/Err _) "")))
-         (crc-l (bytes-u32-at seg-l (fx- (len seg-l) 4)))
-         (rl-open (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg-l) "seg-1-0.adms" crc-l nil (vv/vv-cache-new 1)))
-         (left-inv-ok
-           (match (vv/vblkresult-val rl-open)
-             ((res/Err _) nil)
-             ((res/Ok pr)
-              (let* ((vw (cdr pr)) (vc (vv/vblkresult-vcache rl-open))
-                     (g50 (rsv/row-seg-get-vcache vw 1 50 vc))
-                     (r50 (rsv/row-seg-range-vcache vw 1 50 60 10 vc))
-                     (sw (rsv/row-seg-verify-all-blocks-and-mono vw vc)))
-                (and (payload-error-p (vv/vblkresult-val g50))
-                     (payload-error-p (vv/vblkresult-val r50))
-                     (payload-error-p (vv/vblkresult-val sw)))))))
-         ;; 2. Symmetric right-neighbor mirror: [0, 10, 40, 30, 50, 60, 70] query 10!
-         (rows-r (list (funcall mk-row 0) (funcall mk-row 10) (funcall mk-row 30) (funcall mk-row 40)
-                       (funcall mk-row 50) (funcall mk-row 60) (funcall mk-row 70)))
-         (pay-r0 (match (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 rows-r))) ((res/Ok s) s) ((res/Err _) "")))
-         (pay-r (patch-adrs-pk (patch-adrs-pk pay-r0 pk-off 2 40) pk-off 3 30))
-         (seg-r (match (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len pay-r) 1) pay-r)
-                  ((res/Ok s) s) ((res/Err _) "")))
-         (crc-r (bytes-u32-at seg-r (fx- (len seg-r) 4)))
-         (rr-open (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg-r) "seg-1-0.adms" crc-r nil (vv/vv-cache-new 2)))
-         (right-inv-ok
-           (match (vv/vblkresult-val rr-open)
-             ((res/Err _) nil)
-             ((res/Ok pr)
-              (let* ((vw (cdr pr)) (vc (vv/vblkresult-vcache rr-open))
-                     (g10 (rsv/row-seg-get-vcache vw 1 10 vc))
-                     (r20 (rsv/row-seg-range-vcache vw 1 20 50 10 vc))
-                     (r10 (rsv/row-seg-range-vcache vw 1 10 50 10 vc)))
-                (and (payload-error-p (vv/vblkresult-val g10))
-                     (payload-error-p (vv/vblkresult-val r20))
-                     (payload-error-p (vv/vblkresult-val r10)))))))
-         ;; 3. Valid powers-of-two sizes (nrows = 1, 2, 4, 8, 16), last-key, and past-end checks.
-         (p2-ok (and (check-p5-valid-size mt 1) (check-p5-valid-size mt 2)
-                     (check-p5-valid-size mt 4) (check-p5-valid-size mt 8) (check-p5-valid-size mt 16))))
-    (and left-inv-ok right-inv-ok p2-ok)))
+         (adsc (res/result-unwrap-or (cd/adsc-encode 1 (list mt)) ""))
+         (fp (res/result-unwrap-or (val/schema-fingerprint (list mt)) ""))
+         ;; Invert the left neighbor: [0, 10, 15, 30, 20, 50, 60].
+         (left (ordered-pk-payload adsc (list 0 10 15 20 30 50 60)))
+         (pk-off (bytes-u32-at left (fx+ (bytes-u32-at left 12) 12)))
+         (lp (open-patched-payload fp left pk-off (list (cons 3 30) (cons 4 20)) 1))
+         (left-ok (check-inversion lp 50 (list (cons 50 60)) t))
+         ;; Mirror the corruption: [0, 10, 40, 30, 50, 60, 70].
+         (right (ordered-pk-payload adsc (list 0 10 30 40 50 60 70)))
+         (rp (open-patched-payload fp right pk-off (list (cons 2 40) (cons 3 30)) 2))
+         (right-ok (check-inversion rp 10 (list (cons 20 50) (cons 10 50)) nil))
+         (p2-ok (all-of (list 1 2 4 8 16) (lambda (n) (check-p5-valid-size mt n)))))
+    (and left-ok right-ok p2-ok)))
 
 ;; Check lazy exact & lower bisect on a valid ADMS v2 segment of exact size nrows (including last-key & past-end).
 (def- check-p5-valid-size ((mt val/MobileTable) (nrows i64)) -> bool
   (let* ((rows (mk-rows 1 nrows "ok" nil))
          (pr (mk-adms-v2-seg (list mt) 1 rows 1 1))
-         (ro (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str (car pr)) "seg-1-0.adms" (cdr pr) nil
-                                             (vv/vv-cache-new 5))))
+         (ro (open-lazy-row (ext-bytes-from-str (car pr)) (cdr pr) nil 5)))
     (match (vv/vblkresult-val ro)
       ((res/Err _) nil)
       ((res/Ok pv)
@@ -432,20 +432,16 @@
               (match (vv/vblkresult-val g-past) ((res/Ok r) (null r)) (_ nil))
               (match (vv/vblkresult-val r-past) ((res/Ok rs) (null rs)) (_ nil))))))))
 
-;; ---------------------------------------------------------------------------
-;; Group 5: End-to-End ADMS v2 Lifecycle, Action 30 Reserve Atomicity, Quarantine, & Root Release
-;; ---------------------------------------------------------------------------
-
 ;; Run full SearchState lifecycle: create -> write -> action 30 atomic reserve check -> v2 checkpoint ->
 ;; reopen lazy-block -> corrupt mid-block -> quarantine blocks write/ckpt/search-register -> close clears vcache!
 (def- g5-lifecycle-quarantine-and-action30 () -> bool
   (let* ((s0 (sstep/search-state-new (sc/PROFILE-FULL) (pr/ADMP-MAX-HEAP-BYTES)))
          (cr-out (sstep/search-step-msg s0 (mk-req (pr/OP-CREATE) (mk-create-mv 1 0 16777216 101))))
          (s1 (sstep/searchstepout-state cr-out))
-         (cr-ok (fx= (admr-status (sstep/searchstepout-resp cr-out)) 0))
+         (cr-ok (search-status= cr-out 0))
          (cr-list (sc/mv-as-list (admr-body (sstep/searchstepout-resp cr-out))))
-         (gen-b (if (null cr-list) "" (let ((b (sc/mv-as-bytes (vec-ref cr-list 0)))) (if (null b) "" b))))
-         (log1-b (if (null cr-list) "" (let ((b (sc/mv-as-bytes (vec-ref cr-list 1)))) (if (null b) "" b))))
+         (gen-b (mv-field-or cr-list 0 sc/mv-as-bytes ""))
+         (log1-b (mv-field-or cr-list 1 sc/mv-as-bytes ""))
          ;; Write 300 rows (~160 KiB -> 3 blocks) in batches of 150.
          (pad (rep-str "0123456789abcdef" 32 (strbuf-new 512)))
          (s2 (write-batch-n s1 1 150 pad))
@@ -457,49 +453,41 @@
          (est-v2 (if (null eng3) 0 (en/snap-ckpt-est-for-fmt (en/engine-dur-snap eng3) 2)))
          (mid-fb (fx+ est-v1 (fx+ (ad/ADMIT-ROTATION-OVERHEAD) 4)))
          ;; Budget strictly between v1 and v2 reserves MUST fail with 110 (EngAdmitStorageFull) leaving seg-format==1!
-         (a30-fail (sstep/search-step-msg s3 (mk-req (pr/OP-MAINTAIN)
-                                                     (pr/MvList (vec (pr/MvInt 30) (pr/MvInt 2) (pr/MvInt mid-fb))))))
+         (a30-fail (sstep/search-step-msg s3 (maintain (pr/MvInt 30) (pr/MvInt 2) (pr/MvInt mid-fb))))
          (a30-fail-ok (and (fx> est-v2 est-v1)
-                           (fx= (admr-status (sstep/searchstepout-resp a30-fail)) 110)
+                           (search-status= a30-fail 110)
                            (let ((e (core/corestate-eng (sstep/searchstate-core (sstep/searchstepout-state a30-fail)))))
                              (and (not (null e)) (fx= (en/engine-seg-format e) 1)))))
          ;; Sufficient space switches seg-format 1 -> 2 and updates StorageLedger.max-recoverable-ckpt atomically!
-         (a30-ok-out (sstep/search-step-msg s3 (mk-req (pr/OP-MAINTAIN)
-                                                       (pr/MvList (vec (pr/MvInt 30) (pr/MvInt 2) (pr/MvInt 33554432))))))
+         (a30-ok-out (sstep/search-step-msg s3 (maintain (pr/MvInt 30) (pr/MvInt 2) (pr/MvInt 33554432))))
          (s4 (sstep/searchstepout-state a30-ok-out))
-         (a30-ok (and (fx= (admr-status (sstep/searchstepout-resp a30-ok-out)) 0)
+         (a30-ok (and (search-status= a30-ok-out 0)
                       (let ((e (core/corestate-eng (sstep/searchstate-core s4))))
                         (and (not (null e))
                              (fx= (en/engine-seg-format e) 2)
                              (fx>= (ad/storageledger-max-recoverable-ckpt (en/engine-storage-ledger e)) est-v2)))))
          ;; Run ADMS v2 checkpoint!
-         (ck-out (sstep/search-step-msg s4 (mk-req (pr/OP-MAINTAIN)
-                                                   (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (pr/MvInt 33554432))))))
+         (ck-out (sstep/search-step-msg s4 (maintain (pr/MvInt 1) (pr/MvInt 1) (pr/MvInt 33554432))))
          (s5 (sstep/searchstepout-state ck-out))
-         (ck-ok (fx= (admr-status (sstep/searchstepout-resp ck-out)) 0))
+         (ck-ok (search-status= ck-out 0))
          (ck-list (sc/mv-as-list (admr-body (sstep/searchstepout-resp ck-out))))
-         (seg-nm (if (null ck-list) "" (let ((x (sc/mv-as-str (vec-ref ck-list 0)))) (if (null x) "" x))))
-         (seg-b (if (null ck-list) "" (let ((x (sc/mv-as-bytes (vec-ref ck-list 1)))) (if (null x) "" x))))
-         (mgen (if (null ck-list) 0 (let ((x (sc/mv-as-int (vec-ref ck-list 3)))) (if (null x) 0 x))))
-         (man-b (if (null ck-list) "" (let ((x (sc/mv-as-bytes (vec-ref ck-list 4)))) (if (null x) "" x))))
+         (seg-nm (mv-field-or ck-list 0 sc/mv-as-str ""))
+         (seg-b (mv-field-or ck-list 1 sc/mv-as-bytes ""))
+         (mgen (mv-field-or ck-list 3 sc/mv-as-int 0))
+         (man-b (mv-field-or ck-list 4 sc/mv-as-bytes ""))
          ;; Verify emitted manifest has ADMN-FEAT-ADMS-V2 (r1 == 1) and segment has ADMS version 2!
          (v2-wire-ok (and (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str seg-b)) 2)
-                          (match (sg/admn-decode man-b)
-                            ((res/Ok m) (fx= (sg/manifest-feat-flags m) 1))
-                            (_ nil))))
+                          (v2-manifest? man-b)))
          ;; Publish checkpoint and verify log rotation preserves ADMN-FEAT-ADMS-V2 (r1 == 1)!
          (wr-out (sstep/search-step-msg s5 (mk-req (pr/OP-WRITTEN) (pr/MvNull))))
          (pub-out (sstep/search-step-msg (sstep/searchstepout-state wr-out)
                                          (mk-req (pr/OP-MANIFEST-PUBLISHED) (pr/MvList (vec (pr/MvInt mgen))))))
          (s6 (sstep/searchstepout-state pub-out))
-         (rot-out (sstep/search-step-msg s6 (mk-req (pr/OP-MAINTAIN)
-                                                    (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 2) (pr/MvBytes "SALT0002"))))))
-         (rot-ok (and (fx= (admr-status (sstep/searchstepout-resp rot-out)) 0)
+         (rot-out (sstep/search-step-msg s6 (maintain (pr/MvInt 2) (pr/MvInt 2) (pr/MvBytes "SALT0002"))))
+         (rot-ok (and (search-status= rot-out 0)
                       (let* ((rl (sc/mv-as-list (admr-body (sstep/searchstepout-resp rot-out))))
-                             (rmb (if (null rl) "" (let ((x (sc/mv-as-bytes (vec-ref rl 4)))) (if (null x) "" x)))))
-                        (match (sg/admn-decode rmb)
-                          ((res/Ok m) (fx= (sg/manifest-feat-flags m) 1))
-                          (_ nil)))))
+                             (rmb (mv-field-or rl 4 sc/mv-as-bytes "")))
+                        (v2-manifest? rmb))))
          ;; Bidirectional verify-segments-ext-v2 mismatch check (r1=0 w/ v2 seg & r1=1 w/ v1 seg both fail!).
          (bidir-ok (check-bidir-mismatch gen-b seg-b seg-nm man-b))
          ;; Reopen lazy-block with a 1-bit flip in mid-block -> hit corruption -> quarantine -> close clears cache!
@@ -525,7 +513,7 @@
   (let* ((ops (apply vec (mk-insert-mvs pk0 n pad nil)))
          (w-out (sstep/search-step-msg st (mk-req (pr/OP-WRITE) (pr/MvList (vec (pr/MvList ops) (pr/MvInt 33554432))))))
          (wl (sc/mv-as-list (admr-body (sstep/searchstepout-resp w-out))))
-         (lsn (if (null wl) 0 (let ((x (sc/mv-as-int (vec-ref wl 0)))) (if (null x) 0 x))))
+         (lsn (mv-field-or wl 0 sc/mv-as-int 0))
          (p-out (sstep/search-step-msg (sstep/searchstepout-state w-out)
                                        (mk-req (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt lsn)))))))
     (sstep/searchstepout-state p-out)))
@@ -606,7 +594,7 @@
                         (fx> (vv/vv-cache-entry-count (ss/r2extstate-verified-blocks (core/corestate-r2 c0))) 0)))
          ;; Untouched pk=1 succeeds!
          (g1 (sstep/search-step-msg st (mk-req (pr/OP-GET) (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1))))))
-         (g1-ok (fx= (admr-status (sstep/searchstepout-resp g1)) 0))
+         (g1-ok (search-status= g1 0))
          ;; Direct fast-range-body-vcache (lim=0 -> abi-err-from-qry) on corrupt block returns ADM-ABI-ERR-CORRUPT (-14)!
          (fr0 (loc/fast-range-body-vcache (sstep/searchstate-core (sstep/searchstepout-state g1)) 1 1 300 0))
          (abi-corrupt-ok (match (cdr fr0) ((res/Err e) (fx= e (sl/ADM-ABI-ERR-CORRUPT))) (_ nil)))
@@ -614,29 +602,26 @@
          (g140 (sstep/search-step-msg (sstep/searchstepout-state g1)
                                       (mk-req (pr/OP-GET) (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 140))))))
          (st-q (sstep/searchstepout-state g140))
-         (q-latched (and (fx= (admr-status (sstep/searchstepout-resp g140)) (sc/STATUS-CORRUPT))
+         (q-latched (and (search-status= g140 (sc/STATUS-CORRUPT))
                          (ss/core-state-quarantined-p (sstep/searchstate-core st-q))))
          ;; Subsequent write, checkpoint, action 30, and search register ALL rejected with STATUS-CORRUPT (914)!
          (w-q (sstep/search-step-msg st-q (mk-req (pr/OP-WRITE)
                 (pr/MvList (vec (pr/MvList (apply vec (mk-insert-mvs 999 1 "x" nil))) (pr/MvInt 33554432))))))
-         (ck-q (sstep/search-step-msg st-q (mk-req (pr/OP-MAINTAIN)
-                 (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 5) (pr/MvInt 33554432))))))
-         (a30-q (sstep/search-step-msg st-q (mk-req (pr/OP-MAINTAIN)
-                  (pr/MvList (vec (pr/MvInt 30) (pr/MvInt 1) (pr/MvInt 33554432))))))
-         (sr-q (sstep/search-step-msg st-q (mk-req (pr/OP-MAINTAIN)
-                 (pr/MvList (vec (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1)
+         (ck-q (sstep/search-step-msg st-q (maintain (pr/MvInt 1) (pr/MvInt 5) (pr/MvInt 33554432))))
+         (a30-q (sstep/search-step-msg st-q (maintain (pr/MvInt 30) (pr/MvInt 1) (pr/MvInt 33554432))))
+         (sr-q (sstep/search-step-msg st-q (maintain (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1)
                                  (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvReal 1.0)))))
-                                 (pr/MvBool nil) (pr/MvInt 0) (pr/MvBool nil))))))
-         (all-rej (and (fx= (admr-status (sstep/searchstepout-resp w-q)) (sc/STATUS-CORRUPT))
-                       (fx= (admr-status (sstep/searchstepout-resp ck-q)) (sc/STATUS-CORRUPT))
-                       (fx= (admr-status (sstep/searchstepout-resp a30-q)) (sc/STATUS-CORRUPT))
-                       (fx= (admr-status (sstep/searchstepout-resp sr-q)) (sc/STATUS-CORRUPT))
+                                 (pr/MvBool nil) (pr/MvInt 0) (pr/MvBool nil))))
+         (all-rej (and (search-status= w-q (sc/STATUS-CORRUPT))
+                       (search-status= ck-q (sc/STATUS-CORRUPT))
+                       (search-status= a30-q (sc/STATUS-CORRUPT))
+                       (search-status= sr-q (sc/STATUS-CORRUPT))
                        (not (has (sstep/searchstate-indexes (sstep/searchstepout-state sr-q)) 1))))
          ;; Close (action 6 + 7) succeeds and clears verified-blocks completely (0 remaining entry-raw roots)!
-         (cl6 (sstep/search-step-msg st-q (mk-req (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 6))))))
+         (cl6 (sstep/search-step-msg st-q (maintain (pr/MvInt 6))))
          (cl7 (sstep/search-step-msg (sstep/searchstepout-state cl6)
-                                     (mk-req (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 7))))))
-         (cl-ok (and (fx= (admr-status (sstep/searchstepout-resp cl7)) 0)
+                                     (maintain (pr/MvInt 7))))
+         (cl-ok (and (search-status= cl7 0)
                      (fx= (vv/vv-cache-entry-count
                             (ss/r2extstate-verified-blocks (core/corestate-r2 (sstep/searchstate-core
                                                                                (sstep/searchstepout-state cl7)))))
@@ -652,38 +637,35 @@
                (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) u-row))))
                                (pr/MvInt 33554432))))))
          (wl (sc/mv-as-list (admr-body (sstep/searchstepout-resp w1))))
-         (lsn (if (null wl) 0 (let ((x (sc/mv-as-int (vec-ref wl 0)))) (if (null x) 0 x))))
+         (lsn (mv-field-or wl 0 sc/mv-as-int 0))
          (p1 (sstep/search-step-msg (sstep/searchstepout-state w1)
                                     (mk-req (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt lsn))))))
          (st1 (sstep/searchstepout-state p1))
          ;; Search register (step_search.aln:114 migrated tablesnap-rows-checked-vcache) MUST fail closed with 914!
-         (sr1 (sstep/search-step-msg st1 (mk-req (pr/OP-MAINTAIN)
-                (pr/MvList (vec (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1)
+         (sr1 (sstep/search-step-msg st1 (maintain (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1)
                                 (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvReal 1.0)))))
-                                (pr/MvBool nil) (pr/MvInt 0) (pr/MvBool nil))))))
-         (sr-ok (and (fx= (admr-status (sstep/searchstepout-resp sr1)) (sc/STATUS-CORRUPT))
+                                (pr/MvBool nil) (pr/MvInt 0) (pr/MvBool nil))))
+         (sr-ok (and (search-status= sr1 (sc/STATUS-CORRUPT))
                      (not (has (sstep/searchstate-indexes (sstep/searchstepout-state sr1)) 1))))
          ;; Checkpoint sweep on st1 (before sr1 quarantined) MUST catch hidden block 1 corruption with 914!
-         (ck1 (sstep/search-step-msg st1 (mk-req (pr/OP-MAINTAIN)
-                (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 5) (pr/MvInt 33554432))))))
-         (ck-ok (and (fx= (admr-status (sstep/searchstepout-resp ck1)) (sc/STATUS-CORRUPT))
+         (ck1 (sstep/search-step-msg st1 (maintain (pr/MvInt 1) (pr/MvInt 5) (pr/MvInt 33554432))))
+         (ck-ok (and (search-status= ck1 (sc/STATUS-CORRUPT))
                      (ss/core-state-quarantined-p (sstep/searchstate-core (sstep/searchstepout-state ck1))))))
     (and sr-ok ck-ok)))
 
 ;; Execute one full heap checkpoint cycle (MAINTAIN 1 -> WRITTEN -> MANIFEST-PUBLISHED) without attach-ext.
 (def- run-heap-ckpt-cycle ((st sstep/SearchState) (cid i64)) -> (pair bool sstep/SearchState)
-  (let* ((ck (sstep/search-step-msg st (mk-req (pr/OP-MAINTAIN)
-               (pr/MvList (vec (pr/MvInt 1) (pr/MvInt cid) (pr/MvInt 33554432))))))
-         (ok1 (fx= (admr-status (sstep/searchstepout-resp ck)) 0))
+  (let* ((ck (sstep/search-step-msg st (maintain (pr/MvInt 1) (pr/MvInt cid) (pr/MvInt 33554432))))
+         (ok1 (search-status= ck 0))
          (ckl (sc/mv-as-list (admr-body (sstep/searchstepout-resp ck))))
          (mgen (if (or (not ok1) (null ckl)) 0 (let ((x (sc/mv-as-int (vec-ref ckl 3)))) (if (null x) 0 x))))
          (wr (if ok1 (sstep/search-step-msg (sstep/searchstepout-state ck) (mk-req (pr/OP-WRITTEN) (pr/MvNull))) ck))
-         (ok2 (and ok1 (fx= (admr-status (sstep/searchstepout-resp wr)) 0)))
+         (ok2 (and ok1 (search-status= wr 0)))
          (pub (if ok2
                 (sstep/search-step-msg (sstep/searchstepout-state wr)
                                        (mk-req (pr/OP-MANIFEST-PUBLISHED) (pr/MvList (vec (pr/MvInt mgen)))))
                 wr))
-         (ok3 (and ok2 (fx= (admr-status (sstep/searchstepout-resp pub)) 0))))
+         (ok3 (and ok2 (search-status= pub 0))))
     (cons ok3 (sstep/searchstepout-state pub))))
 
 ;; Open FullState in lazy-block writable mode from (gen-b, log1-b, seg-b, seg-nm, man-b).
@@ -762,43 +744,32 @@
 
 ;; Build the exact 108-byte `admsV2CanonicalLiveFixture` pinned in `bench/verify/db_mobile/DbMobileProofs.lean`.
 (def- lean-adms-v2-canonical-fixture () -> str
-  (let* (((sb0 !strbuf) (strbuf-new 108))
-         ((sb1 !strbuf)
-          (push-byte-list! sb0
-            (list 65 68 77 83 2 0 0 0 2 0 0 0
-                  48 49 50 51 52 53 54 55 56 57 97 98 99 100 101 102
-                  48 49 50 51 52 53 54 55 56 57 97 98 99 100 101 102
-                  1 0 0 0 0 0 0 0 0 0 0 0)))
-         ((sb2 !strbuf)
-          (push-byte-list! sb1
-            (list 1 0 0 0 0 0 0 0 4 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0
-                  65 66 67 68
-                  65 68 77 66 0 0 1 0 1 0 0 0 0 0 0 0
-                  114 136 159 251 43 218 86 60))))
-    (strbuf-to-str sb2)))
+  (strbuf-to-str
+    (push-byte-list! (strbuf-new 108)
+      (list 65 68 77 83 2 0 0 0 2 0 0 0 48 49 50 51 52 53 54 55 56 57 97 98 99 100 101 102 48 49 50 51 52 53 54
+            55 56 57 97 98 99 100 101 102 1 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 4 0 0 0 0 0 0 0 1 0 0 0 0 0 0
+            0 65 66 67 68 65 68 77 66 0 0 1 0 1 0 0 0 0 0 0 0 114 136 159 251 43 218 86 60))))
+
+;; Reject an invalid binary search span without changing cache or naming corruption.
+(defmacro reject-bsearch-span (search view cache offset count)
+  `(bind (_i# ok# _vc# dirty# cid#) (,search ,view ,cache ,offset ,count 1)
+     (and (not ok#) (not dirty#) (null cid#))))
 
 ;; Verify caller-supplied negative, inverted, or 61-bit-overflowing spans fail closed with corrupt-id == nil.
 (def- check-vv-span-guards ((vv-b vv/VerifiedView) (vc-b vv/VerifiedCache) (vv-e vv/VerifiedView)) -> bool
-  (bind (_i1 ok1 _v1 d1 c1) (vv/vv-bsearch-exact-i61 vv-b vc-b -1 1 1)
-    (bind (_i2 ok2 _v2 d2 c2) (vv/vv-bsearch-exact-i61 vv-b vc-b 0 288230376151711744 1)
-      (bind (_i3 ok3 _v3 d3 c3) (vv/vv-bsearch-lower-i61 vv-b vc-b -1 1 1)
-        (bind (_i4 ok4 _v4 d4 c4) (vv/vv-bsearch-lower-i61 vv-b vc-b 0 288230376151711744 1)
-          (bind (_i5 _a5 _b5 ok5 _v5 d5 c5) (vv/vv-lookup-row-span vv-b vc-b -1 0 1 8 16 1)
-            (bind (_i6 _a6 _b6 ok6 _v6 d6 c6) (vv/vv-lookup-row-span vv-b vc-b 0 0 288230376151711744 8 16 1)
-              (bind (_i7 _a7 _b7 ok7 _v7 d7 c7) (vv/vv-lookup-row-span vv-b vc-b 0 0 576460752303423487 8 16 1)
-                (bind (_i8 _a8 _b8 ok8 _v8 d8 c8) (vv/vv-lookup-row-span vv-b vc-b 0 -4 1 8 16 1)
-                  (bind (_i9 _a9 _b9 ok9 _v9 d9 c9) (vv/vv-lookup-row-span vv-b vc-b 0 0 1 16 8 1)
-                    (and (not ok1) (not d1) (null c1)
-                         (not ok2) (not d2) (null c2)
-                         (not ok3) (not d3) (null c3)
-                         (not ok4) (not d4) (null c4)
-                         (not ok5) (not d5) (null c5)
-                         (not ok6) (not d6) (null c6)
-                         (not ok7) (not d7) (null c7)
-                         (not ok8) (not d8) (null c8)
-                         (not ok9) (not d9) (null c9)
-                         (not (vv/vv-scan-pks-strict-asc-eager vv-e 0 288230376151711744))
-                         (not (vv/vv-scan-offs-mono-eager vv-e 0 576460752303423487 16 16)))))))))))))
+  (and (all-of (list (cons -1 1) (cons 0 288230376151711744))
+         (lambda (span)
+           (and (reject-bsearch-span vv/vv-bsearch-exact-i61 vv-b vc-b (car span) (cdr span))
+                (reject-bsearch-span vv/vv-bsearch-lower-i61 vv-b vc-b (car span) (cdr span)))))
+       (all-of (list (vec -1 0 1 8 16) (vec 0 0 288230376151711744 8 16)
+                     (vec 0 0 576460752303423487 8 16) (vec 0 -4 1 8 16) (vec 0 0 1 16 8))
+         (lambda (span)
+           (bind (_i _a _b ok _vc dirty cid)
+                 (vv/vv-lookup-row-span vv-b vc-b
+                   (vec-ref span 0) (vec-ref span 1) (vec-ref span 2) (vec-ref span 3) (vec-ref span 4) 1)
+             (and (not ok) (not dirty) (null cid)))))
+       (not (vv/vv-scan-pks-strict-asc-eager vv-e 0 288230376151711744))
+       (not (vv/vv-scan-offs-mono-eager vv-e 0 576460752303423487 16 16))))
 
 ;; Group 6: Pin live `adms-encode-v2` / `adms-v2-verify-footer-ext` / `vv-open-lazy` parity with Lean `admsV2CanonicalLiveFixture`.
 (def- g6-lean-adms-v2-fixture-parity () -> bool
@@ -844,13 +815,11 @@
                 (dbt/make-tableschema 1 "big" 1 "id"
                   (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "blob" 'str nil "")) nil 'local)
                 (vec 1 2) (vec (val/col-limit-none) (val/col-limit-bytes 200000)) (val/SyncLocal) nil 0))
-         (sc1 (match (cd/adsc-encode 1 (list mt1)) ((res/Ok x) x) ((res/Err _) (error "adsc-big"))))
+         (sc1 (must-ok "adsc-big" (cd/adsc-encode 1 (list mt1))))
          (row1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText big-body))))
-         (adrs1 (match (rsv/row-seg-encode-v2 sc1 (list (cd/make-adrstablerows 1 (list row1))))
-                  ((res/Ok x) x) ((res/Err _) (error "enc-big"))))
+         (adrs1 (must-ok "enc-big" (rsv/row-seg-encode-v2 sc1 (list (cd/make-adrstablerows 1 (list row1))))))
          (sh-big (sg/make-segheader (sg/SEG-KIND-ROWS) "00000000000000000000000000000000" 1 0 0 1 (len adrs1) 1))
-         (adms-big (match (sg/adms-encode-v2 sh-big adrs1)
-                     ((res/Ok x) x) ((res/Err _) (error "adms-big"))))
+         (adms-big (must-ok "adms-big" (sg/adms-encode-v2 sh-big adrs1)))
          ;; Flip 1 byte inside interior block 1 (payload offset 70000 -> file offset 80 + 70000 = 70080).
          (flip-pos (fx+ 80 70000))
          (corrupt-big (cat (sub adms-big 0 flip-pos)
@@ -916,7 +885,7 @@
                      (rsv/row-seg-prepare-get-vcache vw 1 250 (vv/vv-cache-new 999))
                  ;; Flip byte in block 2 (payload offset 140000 -> file offset 140080) -> fails with non-nil cid!
                  (let* ((bad-eb (ext-bytes-from-str (flip-at seg 140080)))
-                        (r-bad (rsv/row-seg-open-adms-ext-lazy bad-eb "seg-1-0.adms" mcrc t (vv/vv-cache-new 89))))
+                        (r-bad (open-lazy-row bad-eb mcrc t 89)))
                    (match (vv/vblkresult-val r-bad)
                      ((res/Err _) nil)
                      ((res/Ok hbad)
@@ -982,8 +951,7 @@
          (big-t (rep-str "x" 600000 (strbuf-new 600000)))
          (r-big (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText big-t) (dbt/DbText big-t))))
          (pr-big (mk-adms-v2-seg (list mt2) 1 (list r-big) 1 1))
-         (ro-big (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str (car pr-big)) "seg-1-0.adms" (cdr pr-big) t
-                                                (vv/vv-cache-new 91)))
+         (ro-big (open-lazy-row (ext-bytes-from-str (car pr-big)) (cdr pr-big) t 91))
          (big-rej-ok
            (match (vv/vblkresult-val ro-big)
              ((res/Err _) nil)
@@ -994,12 +962,11 @@
                        (res/err-p (rsv/row-seg-encode-get-at-span vw 1 1 o0 o1 vc2))
                        (res/err-p (rsv/row-seg-decode-at-span vw 1 1 o0 o1 vc2))))))))
          ;; Legacy verify-segments-ext-v2-views with open-verify=2 MUST omit lazy ADMS v2 segments from eager view map!
-         (adsc1 (match (cd/adsc-encode 1 (list mt)) ((res/Ok s) s) ((res/Err _) (error "adsc1"))))
-         (s-fp (match (val/schema-fingerprint (list mt)) ((res/Ok s) s) ((res/Err _) (error "sfp"))))
-         (gpay (match (rc/genesis-payload-encode (rc/make-genesisparams 1 2 4194304 1 adsc1))
-                 ((res/Ok s) s) ((res/Err _) (error "gpay"))))
+         (adsc1 (must-ok "adsc1" (cd/adsc-encode 1 (list mt))))
+         (s-fp (must-ok "sfp" (val/schema-fingerprint (list mt))))
+         (gpay (must-ok "gpay" (rc/genesis-payload-encode (rc/make-genesisparams 1 2 4194304 1 adsc1))))
          (ghdr (sg/make-segheader (sg/SEG-KIND-GENESIS) s-fp 1 0 0 0 (len gpay) 0))
-         (gen-b (match (sg/adms-encode ghdr gpay) ((res/Ok s) s) ((res/Err _) (error "gen"))))
+         (gen-b (must-ok "gen" (sg/adms-encode ghdr gpay)))
          (gen-crc (bytes-u32-at gen-b (fx- (len gen-b) 4)))
          (se-gen (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" (len gen-b) gen-crc 0 0 0))
          (se-row (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-0.adms" (len seg) mcrc 1 0 0))
@@ -1020,18 +987,15 @@
 
 ;; Encode rows, patch their stored PKs out of order, and re-wrap the payload with valid block CRCs.
 (def- mk-patched-seg ((mt val/MobileTable) (rows (list dbt/DbRow)) (ps (list (pair i64 i64)))) -> str
-  (let* ((adsc (match (cd/adsc-encode 1 (list mt)) ((res/Ok s) s) ((res/Err _) (error "adsc"))))
-         (fp (match (val/schema-fingerprint (list mt)) ((res/Ok s) s) ((res/Err _) (error "fp"))))
-         (pay0 (match (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 rows)))
-                 ((res/Ok s) s) ((res/Err _) (error "adrs"))))
+  (let* ((adsc (must-ok "adsc" (cd/adsc-encode 1 (list mt))))
+         (fp (must-ok "fp" (val/schema-fingerprint (list mt))))
+         (pay0 (must-ok "adrs" (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 rows)))))
          (pay (patch-pks pay0 (bytes-u32-at pay0 (fx+ (bytes-u32-at pay0 12) 12)) ps)))
-    (match (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len pay) 1) pay)
-      ((res/Ok s) s) ((res/Err _) (error "adms2")))))
+    (must-ok "adms2" (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len pay) 1) pay))))
 
 ;; True iff a lazy point get (lo == hi == pk, point) or range fails with CodecBadPayload and names the corrupt segment.
 (def- refused-p ((seg str) (point bool) (pk i64)) -> bool
-  (let ((op (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg) "seg-1-0.adms" (bytes-u32-at seg (fx- (len seg) 4))
-                                            nil (vv/vv-cache-new 9))))
+  (let ((op (open-lazy-row (ext-bytes-from-str seg) (bytes-u32-at seg (fx- (len seg) 4)) nil 9)))
     (match (vv/vblkresult-val op)
       ((res/Err _) nil)
       ((res/Ok h)
@@ -1070,17 +1034,18 @@
                             (fx= (dbt/tableschema-id (val/mobiletable-schema (car out))) 1)))
            ((res/Err _) nil)))))))
 
-;; Main entrypoint: return 0 when all 10 groups pass, else 1-based failing group index.
+;; Expand the ordered groups inline so a trap still reports main as its caller.
+(defmacro run-groups (code group &rest remaining)
+  (if (not (and (fixnump code) (fx>= code 1)))
+    (error "run-groups requires a positive fixnum code")
+    `(let (((ok# bool) (,group)))
+       (if ok#
+         ,(if (null remaining) 0 `(run-groups ,(fx+ code 1) ,@remaining))
+         ,code))))
+
+;; Run all ten ADMS v2 regression groups.
 (def main () -> i64
-  (cond
-    ((not (g1-envelope-and-caps)) 1)
-    ((not (g2-verified-view-and-forked-cache)) 2)
-    ((not (g3-multiblock-and-schema-and-sweep)) 3)
-    ((not (g4-lazy-p5-pivot-bisect)) 4)
-    ((not (g5-lifecycle-quarantine-and-action30)) 5)
-    ((not (g6-lean-adms-v2-fixture-parity)) 6)
-    ((not (g7-m5-session-lookup-and-fork-safety)) 7)
-    ((not (g8-direct-mv-transcode-and-prefix-decode)) 8)
-    ((not (g9-swapped-pk-fail-closed)) 9)
-    ((not (g10-snapshot-tables-parity)) 10)
-    (t 0)))
+  (run-groups 1 g1-envelope-and-caps g2-verified-view-and-forked-cache g3-multiblock-and-schema-and-sweep
+              g4-lazy-p5-pivot-bisect g5-lifecycle-quarantine-and-action30 g6-lean-adms-v2-fixture-parity
+              g7-m5-session-lookup-and-fork-safety g8-direct-mv-transcode-and-prefix-decode
+              g9-swapped-pk-fail-closed g10-snapshot-tables-parity))

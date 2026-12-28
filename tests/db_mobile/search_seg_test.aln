@@ -14,9 +14,24 @@
 (import db_mobile.search_merge :as smg)
 (import db_mobile.search_seg :as sseg)
 
-;; ---------------------------------------------------------------------------
-;; Helpers: Patching, Re-CRC32C, Test Builders, and Bit-Exact Comparators
-;; ---------------------------------------------------------------------------
+;; Require a successful fixture step or return its original failure code.
+(defmacro expect-ok (name code expr body)
+  `(match ,expr ((res/Err _) ,code) ((res/Ok ,name) ,body)))
+
+;; Run guards in order before continuing with the next fixture step. Requires >= 1 (cond code) guard.
+(defmacro check-then (&rest cases)
+  (if (or (null cases) (null (cdr cases)))
+    (error "check-then requires at least one guard and a continuation")
+    (let* ((rev (reverse cases))
+           (guards (reverse (cdr rev)))
+           (chk-guards (lambda (self gs)
+                         (if (null gs) t
+                           (let ((g (car gs)))
+                             (if (and (pairp g) (pairp (cdr g)) (null (cddr g)) (not (eq (car g) t)))
+                               (self self (cdr gs))
+                               (error "check-then guard must be a 2-element (cond code) list")))))))
+      (chk-guards chk-guards guards)
+      (cons 'cond (append guards (list (list t (car rev))))))))
 
 ;; Replace one byte at `idx` in string `s` with `val` (0..255).
 (def- patch-byte ((s str) (idx i64) (val i64)) -> str
@@ -113,10 +128,6 @@
            (rk (fx- (fx* i 17) 300)))
       (insert-many-terms (put-ok idx (fx+ 1000 (fx* i 3)) (mk-row title body has-rk rk)) (fx+ i 1) cnt))))
 
-;; ---------------------------------------------------------------------------
-;; Group 1: ADMF Round-Trip, Edge Schemas, UTF-8, i61 Extremes, & ADMS Envelopes
-;; ---------------------------------------------------------------------------
-
 ;; Build a 16-field SearchDef (testing maximum field bitmask 0xFFFF).
 (def- mk-16field-def-loop ((i i64) (fs (!vec srch/FieldSpec))) -> (vec srch/FieldSpec)
   (if (fx>= i 16)
@@ -139,68 +150,47 @@
          (idx2 (put-ok idx1 (dbt/DB-I61-MAX) (mk-row "!!!" "???" nil 0)))
          (idx3 (srch/search-flush-delta idx2))
          (sg0 (car (srch/search-index-segs idx3))))
-    (match (sseg/search-seg-encode sd0 sg0)
-      ((res/Err _) 101)
-      ((res/Ok raw0)
-       (match (sseg/search-seg-open raw0)
-         ((res/Err _) 102)
-         ((res/Ok v0)
-          (cond
-            ((not (fx= (sseg/search-seg-view-doc-count v0) 2)) 103)
-            ((not (fx= (sseg/search-seg-view-term-count v0) 0)) 104)
-            ((not (fx= (sseg/search-seg-view-block-count v0) 0)) 105)
-            ((not (fx= (sseg/search-seg-view-pref12-count v0) 0)) 106)
-            ((not (fx= (sseg/search-seg-view-find-pk v0 (dbt/DB-I61-MIN)) 0)) 107)
-            ((not (fx= (sseg/search-seg-view-find-pk v0 (dbt/DB-I61-MAX)) 1)) 108)
-            (t
-             ;; 1b: 16-field max-bitmask round-trip + UTF-8 2/3/4-byte prefixes + multi-block terms.
-             (let* ((sd16 (srch/make-searchdef 7 3 (mk-16field-def-loop 0 (vec-make 16 (srch/make-fieldspec 0 1.0)))
-                                               (srch/make-staticrankspec nil 0 nil)))
-                    (i16a (match (srch/search-index-new sd16) ((res/Ok x) x) ((res/Err _) idx0)))
-                    (r16 (mk-16field-row-loop 0 (vec-make 16 (dbt/DbNull))))
-                    (r16b (vec-set (vec-set r16 0 (dbt/DbText "café résumé naïve"))
-                                   15 (dbt/DbText "αβγδε 漢字テスト zebra")))
-                    (i16b (srch/search-flush-delta (put-ok (put-ok i16a -5 r16) 99 r16b)))
-                    (sg16 (car (srch/search-index-segs i16b))))
-               (match (sseg/search-seg-encode sd16 sg16)
-                 ((res/Err _) 109)
-                 ((res/Ok raw16)
-                  (match (sseg/search-seg-open raw16)
-                    ((res/Err _) 110)
-                    ((res/Ok v16)
-                     (match (sseg/search-seg-materialize v16 1 nil)
-                       ((res/Err _) 111)
-                       ((res/Ok mat16)
-                        (match (sseg/search-seg-encode sd16 mat16)
-                          ((res/Err _) 112)
-                          ((res/Ok raw16b)
-                           (if (not (equal raw16 raw16b))
-                             113
-                             ;; 1c: ADMS v1 envelope wrap/unwrap & owner/kind/version rejection.
-                             (match (sseg/search-seg-wrap-adms (dummy-fp) 2 7 3 100 1 raw16)
-                               ((res/Err _) 114)
-                               ((res/Ok env)
-                                (match (sseg/search-seg-unwrap-adms env)
-                                  ((res/Err _) 115)
-                                  ((res/Ok pr)
-                                   (cond
-                                     ((not (fx= (seg/segheader-kind (car pr)) (seg/SEG-KIND-SEARCH))) 116)
-                                     ((not (fx= (sseg/search-seg-view-nfields (cdr pr)) 16)) 117)
-                                     ;; Wrong owner-id inside ADMS envelope MUST fail closed!
-                                     ((res/ok-p (match (sseg/search-seg-wrap-adms (dummy-fp) 2 99 3 100 1 raw16)
-                                                  ((res/Ok bad-e) (sseg/search-seg-unwrap-adms bad-e))
-                                                  ((res/Err e) (res/Err e))))
-                                      118)
-                                     ;; Wrapping ADMF under ADMD kind MUST fail unwrap!
-                                     ((res/ok-p (match (sseg/search-del-wrap-adms (dummy-fp) 2 7 3 100 1 raw16)
-                                                  ((res/Ok bad-e) (sseg/search-seg-unwrap-adms bad-e))
-                                                  ((res/Err e) (res/Err e))))
-                                      119)
-                                     (t 0))))))))))))))))))))))))
-
-;; ---------------------------------------------------------------------------
-;; Group 2: Zero-Copy In-Place SearchSegView Lookups Across Multi-Block Dicts
-;; ---------------------------------------------------------------------------
+    (expect-ok raw0 101 (sseg/search-seg-encode sd0 sg0)
+      (expect-ok v0 102 (sseg/search-seg-open raw0)
+        (check-then
+          ((not (fx= (sseg/search-seg-view-doc-count v0) 2)) 103)
+          ((not (fx= (sseg/search-seg-view-term-count v0) 0)) 104)
+          ((not (fx= (sseg/search-seg-view-block-count v0) 0)) 105)
+          ((not (fx= (sseg/search-seg-view-pref12-count v0) 0)) 106)
+          ((not (fx= (sseg/search-seg-view-find-pk v0 (dbt/DB-I61-MIN)) 0)) 107)
+          ((not (fx= (sseg/search-seg-view-find-pk v0 (dbt/DB-I61-MAX)) 1)) 108)
+          ;; 1b: 16-field max-bitmask round-trip + UTF-8 2/3/4-byte prefixes + multi-block terms.
+          (let* ((sd16 (srch/make-searchdef 7 3 (mk-16field-def-loop 0 (vec-make 16 (srch/make-fieldspec 0 1.0)))
+                                            (srch/make-staticrankspec nil 0 nil)))
+                 (i16a (match (srch/search-index-new sd16) ((res/Ok x) x) ((res/Err _) idx0)))
+                 (r16 (mk-16field-row-loop 0 (vec-make 16 (dbt/DbNull))))
+                 (r16b (vec-set (vec-set r16 0 (dbt/DbText (strbuf-to-str (push-byte-list! (strbuf-new 21) (list 99 97 102 195 169 32 114 195 169 115 117 109 195 169 32 110 97 195 175 118 101)))))
+                                15 (dbt/DbText (strbuf-to-str (push-byte-list! (strbuf-new 32) (list 206 177 206 178 206 179 206 180 206 181 32 230 188 162 229 173 151 227 131 134 227 130 185 227 131 136 32 122 101 98 114 97))))))
+                 (i16b (srch/search-flush-delta (put-ok (put-ok i16a -5 r16) 99 r16b)))
+                 (sg16 (car (srch/search-index-segs i16b))))
+            (expect-ok raw16 109 (sseg/search-seg-encode sd16 sg16)
+              (expect-ok v16 110 (sseg/search-seg-open raw16)
+                (expect-ok mat16 111 (sseg/search-seg-materialize v16 1 nil)
+                  (expect-ok raw16b 112 (sseg/search-seg-encode sd16 mat16)
+                    (check-then
+                      ((not (equal raw16 raw16b)) 113)
+                      ;; 1c: ADMS v1 envelope wrap/unwrap & owner/kind/version rejection.
+                      (expect-ok env 114 (sseg/search-seg-wrap-adms (dummy-fp) 2 7 3 100 1 raw16)
+                        (expect-ok pr 115 (sseg/search-seg-unwrap-adms env)
+                          (cond
+                            ((not (fx= (seg/segheader-kind (car pr)) (seg/SEG-KIND-SEARCH))) 116)
+                            ((not (fx= (sseg/search-seg-view-nfields (cdr pr)) 16)) 117)
+                            ;; Wrong owner-id inside ADMS envelope MUST fail closed!
+                            ((res/ok-p (match (sseg/search-seg-wrap-adms (dummy-fp) 2 99 3 100 1 raw16)
+                                         ((res/Ok bad-e) (sseg/search-seg-unwrap-adms bad-e))
+                                         ((res/Err e) (res/Err e))))
+                             118)
+                            ;; Wrapping ADMF under ADMD kind MUST fail unwrap!
+                            ((res/ok-p (match (sseg/search-del-wrap-adms (dummy-fp) 2 7 3 100 1 raw16)
+                                         ((res/Ok bad-e) (sseg/search-seg-unwrap-adms bad-e))
+                                         ((res/Err e) (res/Err e))))
+                             119)
+                            (t 0)))))))))))))))
 
 ;; Brute-force prefix range on materialized `terms` vec for oracle comparison (tail-rec).
 (def- brute-pref-lo ((terms (vec str)) (pref str) (i i64) (n i64)) -> i64
@@ -289,41 +279,33 @@
          ;; 45 docs -> > 90 distinct terms spanning >= 6 front-coded 16-term blocks!
          (idx1 (srch/search-flush-delta (insert-many-terms idx0 0 45)))
          (sg (car (srch/search-index-segs idx1))))
-    (match (sseg/search-seg-encode sd sg)
-      ((res/Err _) 201)
-      ((res/Ok raw)
-       (match (sseg/search-seg-open raw)
-         ((res/Err _) 202)
-         ((res/Ok v)
-          (let* ((terms (srch/searchseg-terms sg))
-                 (nt (vec-len terms))
-                 (t-blk1 (vec-ref terms 16))
-                 (t-blk2 (vec-ref terms 32))
-                 (probes (list "" "0" "a" "aa" "ab" "al" "alp" "alpha" "b" "be" "bet" "c" "co" "d" "e" "f"
-                               "g" "h" "z" "zzz" t-blk1 t-blk2 (sub t-blk1 0 2) (sub t-blk2 0 2)))
-                 (p12-al (sseg/search-seg-view-pref12-postings v "al"))
-                 (t12-al (sseg/search-seg-view-pref12-top200 v "al")))
-            (cond
-              ((fx< (sseg/search-seg-view-block-count v) 4) 203)
-              ((not (check-all-docs-loop v (srch/searchseg-docs sg) 0 (vec-len (srch/searchseg-docs sg)))) 204)
-              ((not (null (sseg/search-seg-view-doc-at v -1))) 205)
-              ((not (null (sseg/search-seg-view-doc-at v 45))) 206)
-              ((not (fx= (sseg/search-seg-view-find-pk v 999) -1)) 207)
-              ((not (fx= (sseg/search-seg-view-find-pk v 1001) -1)) 208)
-              ((not (fx= (sseg/search-seg-view-find-pk v 99999) -1)) 209)
-              ((not (check-all-terms-loop v sg 0 nt)) 210)
-              ((not (null (sseg/search-seg-view-find-term v "nonexistent"))) 211)
-              ((not (null (sseg/search-seg-view-term-at v -1))) 212)
-              ((not (null (sseg/search-seg-view-term-at v nt))) 213)
-              ((not (check-prefix-probes v terms probes)) 214)
-              ((or (null p12-al) (not (i64-list-eq p12-al (get (srch/searchseg-pref12-postings sg) "al")))) 215)
-              ((or (null t12-al) (not (i64-list-eq t12-al (get (srch/searchseg-pref12-top200 sg) "al")))) 216)
-              ((not (null (sseg/search-seg-view-pref12-postings v "zz"))) 217)
-              (t 0)))))))))
-
-;; ---------------------------------------------------------------------------
-;; Group 3: ADMD v1 Deletion Bitmaps, Per-Term Adjustments, Attach & Live-DF
-;; ---------------------------------------------------------------------------
+    (expect-ok raw 201 (sseg/search-seg-encode sd sg)
+      (expect-ok v 202 (sseg/search-seg-open raw)
+        (let* ((terms (srch/searchseg-terms sg))
+               (nt (vec-len terms))
+               (t-blk1 (vec-ref terms 16))
+               (t-blk2 (vec-ref terms 32))
+               (probes (list "" "0" "a" "aa" "ab" "al" "alp" "alpha" "b" "be" "bet" "c" "co" "d" "e" "f"
+                             "g" "h" "z" "zzz" t-blk1 t-blk2 (sub t-blk1 0 2) (sub t-blk2 0 2)))
+               (p12-al (sseg/search-seg-view-pref12-postings v "al"))
+               (t12-al (sseg/search-seg-view-pref12-top200 v "al")))
+          (cond
+            ((fx< (sseg/search-seg-view-block-count v) 4) 203)
+            ((not (check-all-docs-loop v (srch/searchseg-docs sg) 0 (vec-len (srch/searchseg-docs sg)))) 204)
+            ((not (null (sseg/search-seg-view-doc-at v -1))) 205)
+            ((not (null (sseg/search-seg-view-doc-at v 45))) 206)
+            ((not (fx= (sseg/search-seg-view-find-pk v 999) -1)) 207)
+            ((not (fx= (sseg/search-seg-view-find-pk v 1001) -1)) 208)
+            ((not (fx= (sseg/search-seg-view-find-pk v 99999) -1)) 209)
+            ((not (check-all-terms-loop v sg 0 nt)) 210)
+            ((not (null (sseg/search-seg-view-find-term v "nonexistent"))) 211)
+            ((not (null (sseg/search-seg-view-term-at v -1))) 212)
+            ((not (null (sseg/search-seg-view-term-at v nt))) 213)
+            ((not (check-prefix-probes v terms probes)) 214)
+            ((or (null p12-al) (not (i64-list-eq p12-al (get (srch/searchseg-pref12-postings sg) "al")))) 215)
+            ((or (null t12-al) (not (i64-list-eq t12-al (get (srch/searchseg-pref12-top200 sg) "al")))) 216)
+            ((not (null (sseg/search-seg-view-pref12-postings v "zz"))) 217)
+            (t 0)))))))
 
 ;; Group 3: ADMD deletion encoding, bitmap tests, attach, and live-df verification.
 (def- g3-admd-deletes-and-attach () -> i64
@@ -341,82 +323,55 @@
          (idx-del (srch/search-delete (srch/search-delete (srch/search-delete idx-fl 10) 30) 1000))
          (sg-del (car (srch/search-index-segs idx-del))))
     ;; 3a: Zero-delete ADMD round-trip + attach.
-    (match (sseg/search-seg-encode sd sg-clean)
-      ((res/Err _) 301)
-      ((res/Ok raw-seg)
-       (match (sseg/search-seg-open raw-seg)
-         ((res/Err _) 302)
-         ((res/Ok v)
-          (match (sseg/search-del-encode sd sg-clean)
-            ((res/Err _) 303)
-            ((res/Ok raw-d0)
-             (match (sseg/search-del-decode raw-d0)
-               ((res/Err _) 304)
-               ((res/Ok dr0)
-                (cond
-                  ((not (fx= (sseg/searchdelrec-deleted-count dr0) 0)) 305)
-                  ((not (fx= (len (sseg/searchdelrec-bitmap dr0)) 2)) 306)
-                  ((sseg/search-del-is-deleted-p dr0 0) 307)
-                  ((sseg/search-del-is-deleted-p dr0 -1) 308)
-                  ((sseg/search-del-is-deleted-p dr0 11) 309)
-                  (t
-                   ;; 3b: Partial-delete ADMD round-trip + ADMS wrap + attach + live-df checks.
-                   (match (sseg/search-del-encode sd sg-del)
-                     ((res/Err _) 310)
-                     ((res/Ok raw-d1)
-                      (match (sseg/search-del-wrap-adms (dummy-fp) 1 3 2 55 2 raw-d1)
-                        ((res/Err _) 311)
-                        ((res/Ok denv)
-                         (match (sseg/search-del-unwrap-adms denv)
-                           ((res/Err _) 312)
-                           ((res/Ok dpr)
-                            (let ((dr1 (cdr dpr)))
-                              (match (sseg/search-seg-attach-del v dr1)
-                                ((res/Err _) 313)
-                                ((res/Ok att)
-                                 (let ((ord10 (sseg/search-seg-view-find-pk v 10))
-                                       (ord20 (sseg/search-seg-view-find-pk v 20))
-                                       (ord30 (sseg/search-seg-view-find-pk v 30)))
-                                   (cond
-                                     ((not (fx= (sseg/searchdelrec-deleted-count dr1) 3)) 314)
-                                     ((not (sseg/search-del-is-deleted-p dr1 ord10)) 315)
-                                     ((sseg/search-del-is-deleted-p dr1 ord20) 316)
-                                     ((not (sseg/search-del-is-deleted-p dr1 ord30)) 317)
-                                     ;; "delta" only appeared in pk 10 -> live df must drop to 0!
-                                     ((not (fx= (sseg/search-seg-attached-live-df att "delta") 0)) 318)
-                                     ;; "rare" only appeared in pk 40 (live) -> live df = 1.
-                                     ((not (fx= (sseg/search-seg-attached-live-df att "rare") 1)) 319)
-                                     ;; "shared" in pk 10 (deleted) & pk 20 (live) -> live df = 1.
-                                     ((not (fx= (sseg/search-seg-attached-live-df att "shared") 1)) 320)
-                                     ((not (fx= (sseg/search-seg-attached-live-df att "missing") 0)) 321)
-                                     (t
-                                      ;; 3c: All-docs-deleted ADMD round-trip & materialize!
-                                      (let* ((idx-all (srch/search-delete idx-del 20))
-                                             (idx-all2 (srch/search-delete idx-all 40))
-                                             (idx-all3 (delete-range idx-all2 1003 1020 3))
-                                             (sg-all (car (srch/search-index-segs idx-all3))))
-                                        (match (sseg/search-del-encode sd sg-all)
-                                          ((res/Err _) 322)
-                                          ((res/Ok raw-dall)
-                                           (match (sseg/search-del-decode raw-dall)
-                                             ((res/Err _) 323)
-                                             ((res/Ok dr-all)
-                                              (let ((sid-all (srch/searchseg-seg-id sg-all)))
-                                                (if (not (fx= (sseg/searchdelrec-deleted-count dr-all) 11))
-                                                  324
-                                                  (match (sseg/search-seg-materialize v sid-all dr-all)
-                                                    ((res/Err _) 325)
-                                                    ((res/Ok _) 0)))))))))))))))))))))))))))))))))
+    (expect-ok raw-seg 301 (sseg/search-seg-encode sd sg-clean)
+      (expect-ok v 302 (sseg/search-seg-open raw-seg)
+        (expect-ok raw-d0 303 (sseg/search-del-encode sd sg-clean)
+          (expect-ok dr0 304 (sseg/search-del-decode raw-d0)
+            (check-then
+              ((not (fx= (sseg/searchdelrec-deleted-count dr0) 0)) 305)
+              ((not (fx= (len (sseg/searchdelrec-bitmap dr0)) 2)) 306)
+              ((sseg/search-del-is-deleted-p dr0 0) 307)
+              ((sseg/search-del-is-deleted-p dr0 -1) 308)
+              ((sseg/search-del-is-deleted-p dr0 11) 309)
+              ;; 3b: Partial-delete ADMD round-trip + ADMS wrap + attach + live-df checks.
+              (expect-ok raw-d1 310 (sseg/search-del-encode sd sg-del)
+                (expect-ok denv 311 (sseg/search-del-wrap-adms (dummy-fp) 1 3 2 55 2 raw-d1)
+                  (expect-ok dpr 312 (sseg/search-del-unwrap-adms denv)
+                    (let* ((dr1 (cdr dpr)))
+                      (expect-ok att 313 (sseg/search-seg-attach-del v dr1)
+                        (let ((ord10 (sseg/search-seg-view-find-pk v 10))
+                              (ord20 (sseg/search-seg-view-find-pk v 20))
+                              (ord30 (sseg/search-seg-view-find-pk v 30)))
+                          (check-then
+                            ((not (fx= (sseg/searchdelrec-deleted-count dr1) 3)) 314)
+                            ((not (sseg/search-del-is-deleted-p dr1 ord10)) 315)
+                            ((sseg/search-del-is-deleted-p dr1 ord20) 316)
+                            ((not (sseg/search-del-is-deleted-p dr1 ord30)) 317)
+                            ;; "delta" only appeared in pk 10 -> live df must drop to 0!
+                            ((not (fx= (sseg/search-seg-attached-live-df att "delta") 0)) 318)
+                            ;; "rare" only appeared in pk 40 (live) -> live df = 1.
+                            ((not (fx= (sseg/search-seg-attached-live-df att "rare") 1)) 319)
+                            ;; "shared" in pk 10 (deleted) & pk 20 (live) -> live df = 1.
+                            ((not (fx= (sseg/search-seg-attached-live-df att "shared") 1)) 320)
+                            ((not (fx= (sseg/search-seg-attached-live-df att "missing") 0)) 321)
+                            ;; 3c: All-docs-deleted ADMD round-trip & materialize!
+                            (let* ((idx-all (srch/search-delete idx-del 20))
+                                   (idx-all2 (srch/search-delete idx-all 40))
+                                   (idx-all3 (delete-range idx-all2 1003 1020 3))
+                                   (sg-all (car (srch/search-index-segs idx-all3))))
+                              (expect-ok raw-dall 322 (sseg/search-del-encode sd sg-all)
+                                (expect-ok dr-all 323 (sseg/search-del-decode raw-dall)
+                                  (let* ((sid-all (srch/searchseg-seg-id sg-all)))
+                                    (check-then
+                                      ((not (fx= (sseg/searchdelrec-deleted-count dr-all) 11)) 324)
+                                      (expect-ok _ 325 (sseg/search-seg-materialize v sid-all dr-all)
+                                        0))))))))))))))))))))
 
 ;; Delete PKs `pk, pk+step, ... < end-pk` from `idx` (100% tail-recursive).
 (def- delete-range ((idx srch/SearchIndex) (pk i64) (end-pk i64) (step i64)) -> srch/SearchIndex
   (if (fx>= pk end-pk)
     idx
     (delete-range (srch/search-delete idx pk) (fx+ pk step) end-pk step)))
-
-;; ---------------------------------------------------------------------------
-;; Group 4: Bit-Exact Checkpoint + Reopen Parity (Depleted Top-200, Cache, Merge)
-;; ---------------------------------------------------------------------------
 
 ;; Insert `cnt` docs sharing prefix "al" / "alp" with varied static ranks (100% tail-recursive).
 (def- insert-al-docs ((idx srch/SearchIndex) (i i64) (cnt i64) (base-pk i64)) -> srch/SearchIndex
@@ -479,55 +434,40 @@
          (qs (list "a" "al" "alp" "alpha" "alpine" "almond" "mobile" "project mobile"
                    "project alp" "local sync" "alp " "zzz" "")))
     ;; Non-empty delta must be rejected by search-index-encode-segs!
-    (if (res/ok-p (sseg/search-index-encode-segs (put-ok idx3 9999 (mk-row "extra" "doc" t 1))))
-      401
-      (match (sseg/search-index-encode-segs idx3)
-        ((res/Err _) 402)
-        ((res/Ok persisted)
-         (match (sseg/search-index-reopen sd t (srch/search-index-gen idx3)
-                                          (srch/search-index-next-seg-id idx3) persisted)
-           ((res/Err _) 403)
-           ((res/Ok reopened)
-            (cond
-              ((not (fx= (srch/search-index-live-n reopened) (srch/search-index-live-n idx3))) 404)
-              ((not (i64-vec-eq (srch/search-index-field-len-sums reopened)
-                                (srch/search-index-field-len-sums idx3)))
-               405)
-              ((not (check-queries-loop idx3 reopened qs 15 nil)) 406)
-              ((not (check-queries-loop idx3 reopened qs 200 nil)) 407)
-              ((not (check-queries-loop idx3 reopened qs 10 t)) 408)
-              (t
-               ;; Keystroke prefix cache chain ("project alp" -> "project alph" -> "project alpha")!
-               (let ((o (srch/make-searchopts 20 nil 77)))
-                 (bind (ok1 ca1 cb1) (check-query-pair idx3 reopened "project alp" o nil nil)
-                   (bind (ok2 ca2 cb2) (check-query-pair idx3 reopened "project alph" o ca1 cb1)
-                     (bind (ok3 _c3a _c3b) (check-query-pair idx3 reopened "project alpha" o ca2 cb2)
-                       (if (or (not ok1) (not ok2) (not ok3) (null ca1) (null cb1) (null ca2) (null cb2))
-                         409
-                         ;; Post-reopen merge compaction -> re-encode -> verify 0 deletes & bit-exact parity!
-                         (let* ((m-live (srch/search-merge-all idx3))
-                                (m-reop (srch/search-merge-all reopened)))
-                           (match (sseg/search-index-encode-segs m-reop)
-                             ((res/Err _) 410)
-                             ((res/Ok p2)
-                              (if (not (fx= (len p2) 1))
-                                411
-                                (match (sseg/search-del-decode (sseg/persistedsearchseg-del-bytes (car p2)))
-                                  ((res/Err _) 412)
-                                  ((res/Ok dr-m)
-                                   (if (not (fx= (sseg/searchdelrec-deleted-count dr-m) 0))
-                                     413
-                                     (match (sseg/search-index-reopen sd t (srch/search-index-gen m-reop)
-                                                                      (srch/search-index-next-seg-id m-reop) p2)
-                                       ((res/Err _) 414)
-                                       ((res/Ok m-reop2)
-                                        (if (not (check-queries-loop m-live m-reop2 qs 20 nil))
-                                          415
-                                          0))))))))))))))))))))))))
-
-;; ---------------------------------------------------------------------------
-;; Group 5: Hostile / Adversarial Post-CRC Negative Matrix
-;; ---------------------------------------------------------------------------
+    (check-then
+      ((res/ok-p (sseg/search-index-encode-segs (put-ok idx3 9999 (mk-row "extra" "doc" t 1)))) 401)
+      (expect-ok persisted 402 (sseg/search-index-encode-segs idx3)
+        (expect-ok reopened 403 (sseg/search-index-reopen sd t (srch/search-index-gen idx3)
+                                                          (srch/search-index-next-seg-id idx3) persisted)
+          (check-then
+            ((not (fx= (srch/search-index-live-n reopened) (srch/search-index-live-n idx3))) 404)
+            ((not (i64-vec-eq (srch/search-index-field-len-sums reopened)
+                              (srch/search-index-field-len-sums idx3)))
+             405)
+            ((not (check-queries-loop idx3 reopened qs 15 nil)) 406)
+            ((not (check-queries-loop idx3 reopened qs 200 nil)) 407)
+            ((not (check-queries-loop idx3 reopened qs 10 t)) 408)
+            ;; Keystroke prefix cache chain ("project alp" -> "project alph" -> "project alpha")!
+            (let* ((o (srch/make-searchopts 20 nil 77)))
+              (bind (ok1 ca1 cb1) (check-query-pair idx3 reopened "project alp" o nil nil)
+                (bind (ok2 ca2 cb2) (check-query-pair idx3 reopened "project alph" o ca1 cb1)
+                  (bind (ok3 _c3a _c3b) (check-query-pair idx3 reopened "project alpha" o ca2 cb2)
+                    (check-then
+                      ((or (not ok1) (not ok2) (not ok3) (null ca1) (null cb1) (null ca2) (null cb2)) 409)
+                      ;; Post-reopen merge compaction -> re-encode -> verify 0 deletes & bit-exact parity!
+                      (let* ((m-live (srch/search-merge-all idx3))
+                             (m-reop (srch/search-merge-all reopened)))
+                        (expect-ok p2 410 (sseg/search-index-encode-segs m-reop)
+                          (check-then
+                            ((not (fx= (len p2) 1)) 411)
+                            (expect-ok dr-m 412 (sseg/search-del-decode (sseg/persistedsearchseg-del-bytes (car p2)))
+                              (check-then
+                                ((not (fx= (sseg/searchdelrec-deleted-count dr-m) 0)) 413)
+                                (expect-ok m-reop2 414 (sseg/search-index-reopen sd t (srch/search-index-gen m-reop)
+                                                                                 (srch/search-index-next-seg-id m-reop) p2)
+                                  (if (not (check-queries-loop m-live m-reop2 qs 20 nil))
+                                    415
+                                    0))))))))))))))))))
 
 ;; True iff `search-seg-open raw` returns Err with expected error code `want-code`.
 (def- expect-open-err ((raw str) (want-code i64)) -> bool
@@ -541,6 +481,68 @@
     ((res/Ok _) nil)
     ((res/Err e) (fx= (sseg/search-seg-err-code e) want-code))))
 
+;; Check the exact rejection code from the fast view opener.
+(def- expect-view-err ((raw str) (code i64)) -> bool
+  (match (sseg/search-seg-open-view raw)
+    ((res/Err e) (fx= (sseg/search-seg-err-code e) code))
+    (_ nil)))
+
+;; Test the length, magic, version and CRC guards shared by ADMF and ADMD.
+(def- envelope-failure ((reject? (fn (str i64) bool)) (raw str) (short-len i64) (first-code i64)) -> i64
+  (let ((last (fx- (len raw) 1)))
+    (first-failure
+      (list (cons (sub raw 0 short-len) 2) (cons (patch-byte raw 0 88) 3)
+            (cons (re-crc (patch-u32 raw 4 2)) 4) (cons (patch-byte raw last (fxxor (char-code-at raw last) 1)) 5))
+      (lambda (row) (reject? (car row) (cdr row)))
+      (lambda (row) (fx+ first-code (fx- (cdr row) 2))))))
+
+;; Edit one field at a time, recompute CRC, and require the exact ADMF error.
+(def- admf-patch-failure ((raw str) (o-tb i64) (o-bi i64) (o-po i64) (o-pi i64) (stride i64)) -> i64
+  (first-failure
+    ;; Rows give the failure ID, decoder error, width, offset, and replacement value.
+    (list
+          ;; Header guards: nfields, flags, doc count, term/block counts, reserved0, tid, and seg-id.
+          (vec 506 6 4 8 0)
+          (vec 507 6 4 8 17)
+          (vec 508 6 4 12 7)
+          (vec 509 6 4 12 2)
+          (vec 510 6 4 16 0)
+          (vec 511 6 4 24 2)
+          (vec 512 6 4 56 1)
+          (vec 513 6 4 64 0)
+          (vec 534 6 4 80 0)
+          ;; Doc table guards (base=88, stride=32): duplicate PK, bad i61 top nibble, bad has-rank=2,
+          ;; nonzero pad bytes, nonzero rank-val when has-rank=0, forged decoded-sum!
+          (vec 514 7 4 (fx+ 88 stride) 10)
+          (vec 515 7 1 95 128)
+          (vec 516 7 1 96 2)
+          (vec 517 7 1 97 1)
+          (vec 535 7 1 (fx+ 88 26) 1)
+          (vec 518 7 4 (fx+ (fx+ 88 stride) 16) 99)
+          (vec 519 7 4 100 999)
+          ;; Term dict guards (12-byte block index: hdr0 at +8, ecnt at +9, pad at +10..11):
+          (vec 520 8 1 (fx+ o-bi 9) 1)
+          (vec 521 8 1 (fx+ o-bi 8) 2)
+          (vec 536 8 1 (fx+ o-bi 10) 1)
+          (vec 522 8 1 (fx+ o-tb 1) 255)
+          ;; Postings guards: ord out of range (ord 0 -> 9), fmask = 0, fmask bit >= nfields (4)!
+          (vec 523 9 1 o-po 9)
+          (vec 524 9 1 (fx+ o-po 1) 0)
+          (vec 525 9 1 (fx+ o-po 1) 4)
+          ;; Pref12 guards: bad pref-len=0, nonzero pref padding, bad top-cnt=0, mis-ordered top200!
+          (vec 526 10 1 o-pi 0)
+          (vec 527 10 1 (fx+ o-pi 1) 1)
+          (vec 528 10 4 (fx+ o-pi 24) 0))
+    (lambda ((row (vec i64))) -> bool
+      (let ((offset (vec-ref row 3)) (value (vec-ref row 4)))
+        (expect-open-err
+          (re-crc (case (vec-ref row 2)
+                    (1 (patch-byte raw offset value))
+                    (4 (patch-u32 raw offset value))
+                    (t (error "invalid ADMF patch width"))))
+          (vec-ref row 1))))
+    (lambda (row) (vec-ref row 0))))
+
 ;; Part A of hostile tests: ADMF header, doc-table, term-dict, postings, and pref12 guards.
 (def- g5a-hostile-admf () -> i64
   (let* ((sd (mk-def 5 1 t t))
@@ -549,94 +551,58 @@
          (idx2 (put-ok idx1 20 (mk-row "alpha beta" "gamma" nil 0)))
          (idx3 (srch/search-flush-delta idx2))
          (sg (car (srch/search-index-segs idx3))))
-    (match (sseg/search-seg-encode sd sg)
-      ((res/Err _) 501)
-      ((res/Ok raw)
-       (let* ((o-tb (bytes-u32-at raw 36))
-              (o-bi (bytes-u32-at raw 40))
-              (o-po (bytes-u32-at raw 44))
-              (o-pi (bytes-u32-at raw 48))
-              (o-pd (bytes-u32-at raw 52))
-              (stride 32))
-         (cond
-           ;; Length, magic, version, CRC.
-           ((not (expect-open-err (sub raw 0 91) 2)) 502)
-           ((not (expect-open-err (patch-byte raw 0 88) 3)) 503)
-           ((not (expect-open-err (re-crc (patch-u32 raw 4 2)) 4)) 504)
-           ((not (expect-open-err (patch-byte raw (fx- (len raw) 1)
-                                              (fxxor (char-code-at raw (fx- (len raw) 1)) 1)) 5))
-            505)
-           ;; Header field guards (nfields, flags, doc-count, block-count, nt/np12, reserved0, tid, seg-id=0).
-           ((not (expect-open-err (re-crc (patch-u32 raw 8 0)) 6)) 506)
-           ((not (expect-open-err (re-crc (patch-u32 raw 8 17)) 6)) 507)
-           ((not (expect-open-err (re-crc (patch-u32 raw 12 7)) 6)) 508)
-           ((not (expect-open-err (re-crc (patch-u32 raw 12 2)) 6)) 509)
-           ((not (expect-open-err (re-crc (patch-u32 raw 16 0)) 6)) 510)
-           ((not (expect-open-err (re-crc (patch-u32 raw 24 2)) 6)) 511)
-           ((not (expect-open-err (re-crc (patch-u32 raw 56 1)) 6)) 512)
-           ((not (expect-open-err (re-crc (patch-u32 raw 64 0)) 6)) 513)
-           ((not (expect-open-err (re-crc (patch-u32 raw 80 0)) 6)) 534)
-           ;; Doc table guards (base=88, stride=32): duplicate PK, bad i61 top nibble, bad has-rank=2,
-           ;; nonzero pad bytes, nonzero rank-val when has-rank=0, forged decoded-sum!
-           ((not (expect-open-err (re-crc (patch-u32 raw (fx+ 88 stride) 10)) 7)) 514)
-           ((not (expect-open-err (re-crc (patch-byte raw 95 128)) 7)) 515)
-           ((not (expect-open-err (re-crc (patch-byte raw 96 2)) 7)) 516)
-           ((not (expect-open-err (re-crc (patch-byte raw 97 1)) 7)) 517)
-           ((not (expect-open-err (re-crc (patch-byte raw (fx+ 88 26) 1)) 7)) 535)
-           ((not (expect-open-err (re-crc (patch-u32 raw (fx+ (fx+ 88 stride) 16) 99)) 7)) 518)
-           ((not (expect-open-err (re-crc (patch-u32 raw 100 999)) 7)) 519)
-           ;; Term dict guards (12-byte block index: hdr0 at +8, ecnt at +9, pad at +10..11):
-           ((not (expect-open-err (re-crc (patch-byte raw (fx+ o-bi 9) 1)) 8)) 520)
-           ((not (expect-open-err (re-crc (patch-byte raw (fx+ o-bi 8) 2)) 8)) 521)
-           ((not (expect-open-err (re-crc (patch-byte raw (fx+ o-bi 10) 1)) 8)) 536)
-           ((not (expect-open-err (re-crc (patch-byte raw (fx+ o-tb 1) 255)) 8)) 522)
-           ;; Postings guards: ord out of range (ord 0 -> 9), fmask = 0, fmask bit >= nfields (4)!
-           ((not (expect-open-err (re-crc (patch-byte raw o-po 9)) 9)) 523)
-           ((not (expect-open-err (re-crc (patch-byte raw (fx+ o-po 1) 0)) 9)) 524)
-           ((not (expect-open-err (re-crc (patch-byte raw (fx+ o-po 1) 4)) 9)) 525)
-           ;; Pref12 guards: bad pref-len=0, nonzero pref padding, bad top-cnt=0, mis-ordered top200!
-           ((not (expect-open-err (re-crc (patch-byte raw o-pi 0)) 10)) 526)
-           ((not (expect-open-err (re-crc (patch-byte raw (fx+ o-pi 1) 1)) 10)) 527)
-           ((not (expect-open-err (re-crc (patch-u32 raw (fx+ o-pi 24) 0)) 10)) 528)
-           ;; Swap top200 order for entry 0 ("a" matches ord 0 & ord 1; rank order is [0, 1] -> forge [1, 0])!
-           ((not (expect-open-err
-                   (re-crc (let ((t0 (fx+ o-pd (bytes-u32-at raw (fx+ o-pi 20)))))
-                             (patch-byte (patch-byte raw t0 1) (fx+ t0 1) 0))) 10))
-            529)
-           ;; Forge top200 ordinal NOT in pref12-postings: entry 2 is "b" (post=[1], top=[1] -> forge top=[0])!
-           ((not (expect-open-err
-                   (re-crc (let ((tb (fx+ o-pd (bytes-u32-at raw (fx+ (fx+ o-pi 56) 20)))))
-                             (patch-byte raw tb 0))) 10))
-            530)
-           ;; Forge non-canonical shared-prefix-len on term 1 ("alpine" after "alpha" shares 3 bytes -> forge 2)!
-           ((not (expect-open-err (re-crc (patch-byte raw (fx+ o-tb 9) 2)) 8)) 531)
-           ;; Forge suboptimal top200 on 201-doc segment: top200 for "a" is [200..2, 1]; patch last byte 1 -> 0!
-           ((let* ((idx-big (srch/search-flush-delta (insert-al-docs idx0 0 201 1)))
-                   (sg-big (car (srch/search-index-segs idx-big)))
-                   (raw-big (match (sseg/search-seg-encode sd sg-big) ((res/Ok x) x) ((res/Err _) "")))
-                   (b-pi (bytes-u32-at raw-big 48))
-                   (b-pd (bytes-u32-at raw-big 52))
-                   (end-top0 (fx+ b-pd (bytes-u32-at raw-big (fx+ (fx+ b-pi 28) 12))))
-                   (forged-subopt (re-crc (patch-byte raw-big (fx- end-top0 1) 0))))
-              (not (expect-open-err forged-subopt 10)))
-            532)
-           ;; Forge pref12-postings disagreement on "b" (post=[1],top=[1] -> post=[0],top=[0]):
-           ;; BOTH search-seg-open AND search-seg-unwrap-adms MUST fail closed with SsegBadPref12 (code 10)!
-           ((let* ((ib (fx+ o-pi 56))
-                   (pb (fx+ o-pd (bytes-u32-at raw (fx+ ib 12))))
-                   (tb (fx+ o-pd (bytes-u32-at raw (fx+ ib 20))))
-                   (forged (re-crc (patch-byte (patch-byte raw pb 0) tb 0)))
-                   (env-res (sseg/search-seg-wrap-adms "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 1 5 1 1 1 forged))
-                   (unwrap-bad
-                     (match env-res
-                       ((res/Ok env)
-                        (match (sseg/search-seg-unwrap-adms env)
-                          ((res/Err e) (fx= (sseg/search-seg-err-code e) 10))
-                          ((res/Ok _) nil)))
-                       ((res/Err _) nil))))
-              (or (not (expect-open-err forged 10)) (not unwrap-bad)))
-            533)
-           (t 0)))))))
+    (expect-ok raw 501 (sseg/search-seg-encode sd sg)
+      (let* ((o-tb (bytes-u32-at raw 36))
+             (o-bi (bytes-u32-at raw 40))
+             (o-po (bytes-u32-at raw 44))
+             (o-pi (bytes-u32-at raw 48))
+             (o-pd (bytes-u32-at raw 52))
+             (stride 32))
+        (let* ((envelope-rc (envelope-failure expect-open-err raw 91 502))
+               (patch-rc (if (fx= envelope-rc 0) (admf-patch-failure raw o-tb o-bi o-po o-pi stride) 0)))
+          (cond
+            ;; Length, magic, version, CRC.
+            ((not (fx= envelope-rc 0)) envelope-rc)
+            ((not (fx= patch-rc 0)) patch-rc)
+            ;; Swap top200 order for entry 0 ("a" matches ord 0 & ord 1; rank order is [0, 1] -> forge [1, 0])!
+            ((not (expect-open-err
+                    (re-crc (let ((t0 (fx+ o-pd (bytes-u32-at raw (fx+ o-pi 20)))))
+                              (patch-byte (patch-byte raw t0 1) (fx+ t0 1) 0))) 10))
+             529)
+            ;; Forge top200 ordinal NOT in pref12-postings: entry 2 is "b" (post=[1], top=[1] -> forge top=[0])!
+            ((not (expect-open-err
+                    (re-crc (let ((tb (fx+ o-pd (bytes-u32-at raw (fx+ (fx+ o-pi 56) 20)))))
+                              (patch-byte raw tb 0))) 10))
+             530)
+            ;; Forge non-canonical shared-prefix-len on term 1 ("alpine" after "alpha" shares 3 bytes -> forge 2)!
+            ((not (expect-open-err (re-crc (patch-byte raw (fx+ o-tb 9) 2)) 8)) 531)
+            ;; Forge suboptimal top200 on 201-doc segment: top200 for "a" is [200..2, 1]; patch last byte 1 -> 0!
+            ((let* ((idx-big (srch/search-flush-delta (insert-al-docs idx0 0 201 1)))
+                    (sg-big (car (srch/search-index-segs idx-big)))
+                    (raw-big (match (sseg/search-seg-encode sd sg-big) ((res/Ok x) x) ((res/Err _) "")))
+                    (b-pi (bytes-u32-at raw-big 48))
+                    (b-pd (bytes-u32-at raw-big 52))
+                    (end-top0 (fx+ b-pd (bytes-u32-at raw-big (fx+ (fx+ b-pi 28) 12))))
+                    (forged-subopt (re-crc (patch-byte raw-big (fx- end-top0 1) 0))))
+               (not (expect-open-err forged-subopt 10)))
+             532)
+            ;; Forge pref12-postings disagreement on "b" (post=[1],top=[1] -> post=[0],top=[0]):
+            ;; BOTH search-seg-open AND search-seg-unwrap-adms MUST fail closed with SsegBadPref12 (code 10)!
+            ((let* ((ib (fx+ o-pi 56))
+                    (pb (fx+ o-pd (bytes-u32-at raw (fx+ ib 12))))
+                    (tb (fx+ o-pd (bytes-u32-at raw (fx+ ib 20))))
+                    (forged (re-crc (patch-byte (patch-byte raw pb 0) tb 0)))
+                    (env-res (sseg/search-seg-wrap-adms "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 1 5 1 1 1 forged))
+                    (unwrap-bad
+                      (match env-res
+                        ((res/Ok env)
+                         (match (sseg/search-seg-unwrap-adms env)
+                           ((res/Err e) (fx= (sseg/search-seg-err-code e) 10))
+                           ((res/Ok _) nil)))
+                        ((res/Err _) nil))))
+               (or (not (expect-open-err forged 10)) (not unwrap-bad)))
+             533)
+            (t 0)))))))
 
 ;; Part B of hostile tests: ADMD guards, cross-attach guards, forged bitmap-vs-adj mismatch, & reopen duplicate PK!
 (def- g5b-hostile-admd-and-reopen () -> i64
@@ -647,68 +613,54 @@
          (idx3 (srch/search-flush-delta idx2))
          (idx4 (srch/search-delete idx3 10))
          (sg (car (srch/search-index-segs idx4))))
-    (match (sseg/search-seg-encode sd sg)
-      ((res/Err _) 551)
-      ((res/Ok raw-seg)
-       (match (sseg/search-seg-open raw-seg)
-         ((res/Err _) 552)
-         ((res/Ok v)
-          (match (sseg/search-del-encode sd sg)
-            ((res/Err _) 553)
-            ((res/Ok raw-del)
-             (cond
-               ;; ADMD length, magic, version, CRC, bad bitmap pad bit (nd=2 -> bit 2 must be 0!),
-               ;; popcount mismatch, deleted-count=0 with adj-count>0!
-               ((not (expect-del-err (sub raw-del 0 51) 2)) 554)
-               ((not (expect-del-err (patch-byte raw-del 0 88) 3)) 555)
-               ((not (expect-del-err (re-crc (patch-u32 raw-del 4 2)) 4)) 556)
-               ((not (expect-del-err (patch-byte raw-del (fx- (len raw-del) 1)
-                                                 (fxxor (char-code-at raw-del (fx- (len raw-del) 1)) 1)) 5))
-                557)
-               ;; Set unused bit 2 (0x04) in bitmap byte at offset 48 (nd=2 -> valid mask 0x03).
-               ((not (expect-del-err (re-crc (patch-byte raw-del 48 (fxor (char-code-at raw-del 48) 4))) 11)) 558)
-               ;; Forge deleted-count=2 while bitmap only has 1 bit set!
-               ((not (expect-del-err (re-crc (patch-u32 raw-del 36 2)) 11)) 559)
-               ;; Forge deleted-count=0 while adj-count=2!
-               ((not (expect-del-err (re-crc (patch-byte (patch-u32 raw-del 36 0) 48 0)) 11)) 560)
-               ;; Attach mismatch: forge tid=99 in ADMD -> decode succeeds, attach MUST fail with SsegBadDel!
-               ((match (sseg/search-del-decode (re-crc (patch-u32 raw-del 8 99)))
-                  ((res/Err _) t)
-                  ((res/Ok dr-bad) (res/ok-p (sseg/search-seg-attach-del v dr-bad))))
-                561)
-               ;; Forged bitmap-vs-adj mismatch: flip bitmap from deleting ord 0 ("alpha"/"one") to deleting
-               ;; ord 1 ("beta"/"two") while keeping adj={"alpha":1, "one":1}! BOTH attach-del AND materialize
-               ;; MUST fail closed with SsegBadDel!
-               ((match (sseg/search-del-decode (re-crc (patch-byte raw-del 48 2)))
-                  ((res/Err _) t)
-                  ((res/Ok dr-forge)
-                   (or (res/ok-p (sseg/search-seg-attach-del v dr-forge))
-                       (res/ok-p (sseg/search-seg-materialize v (srch/searchseg-seg-id sg) dr-forge)))))
-                562)
-               ;; Seg-id swap rejection + duplicate live PK across two distinct seg-ids MUST fail closed!
-               ((let* ((idx-a (srch/search-flush-delta idx2))
-                       (p-a (match (sseg/search-index-encode-segs idx-a) ((res/Ok x) x) ((res/Err _) nil)))
-                       (p1 (car p-a))
-                       (sg2 (srch/make-searchseg 2 (srch/searchseg-docs (car (srch/search-index-segs idx-a)))
-                                                 (srch/searchseg-doc-terms (car (srch/search-index-segs idx-a)))
-                                                 (srch/searchseg-pk-to-ord (car (srch/search-index-segs idx-a)))
-                                                 (srch/searchseg-terms (car (srch/search-index-segs idx-a)))
-                                                 (srch/searchseg-postings (car (srch/search-index-segs idx-a)))
-                                                 (srch/searchseg-pref12-postings (car (srch/search-index-segs idx-a)))
-                                                 (srch/searchseg-pref12-top200 (car (srch/search-index-segs idx-a)))
-                                                 (map) (map)))
-                       (s2 (match (sseg/search-seg-encode sd sg2) ((res/Ok x) x) ((res/Err _) "")))
-                       (d2 (match (sseg/search-del-encode sd sg2) ((res/Ok x) x) ((res/Err _) "")))
-                       (p2-swap (sseg/make-persistedsearchseg 2 (sseg/persistedsearchseg-seg-bytes p1) d2))
-                       (p2-dup (sseg/make-persistedsearchseg 2 s2 d2)))
-                  (or (res/ok-p (sseg/search-index-reopen sd t 2 3 (list p1 p2-swap)))
-                      (res/ok-p (sseg/search-index-reopen sd t 2 3 (list p1 p2-dup)))))
-                563)
-               (t 0))))))))))
-
-;; ---------------------------------------------------------------------------
-;; Group 6: Multi-Block Wasm32 Scale Stress (600 Docs, Depletion, Reopen, Merge)
-;; ---------------------------------------------------------------------------
+    (expect-ok raw-seg 551 (sseg/search-seg-encode sd sg)
+      (expect-ok v 552 (sseg/search-seg-open raw-seg)
+        (expect-ok raw-del 553 (sseg/search-del-encode sd sg)
+          (let ((envelope-rc (envelope-failure expect-del-err raw-del 51 554)))
+            (cond
+              ;; ADMD length, magic, version, CRC, bad bitmap pad bit (nd=2 -> bit 2 must be 0!),
+              ;; popcount mismatch, deleted-count=0 with adj-count>0!
+              ((not (fx= envelope-rc 0)) envelope-rc)
+              ;; Set unused bit 2 (0x04) in bitmap byte at offset 48 (nd=2 -> valid mask 0x03).
+              ((not (expect-del-err (re-crc (patch-byte raw-del 48 (fxor (char-code-at raw-del 48) 4))) 11)) 558)
+              ;; Forge deleted-count=2 while bitmap only has 1 bit set!
+              ((not (expect-del-err (re-crc (patch-u32 raw-del 36 2)) 11)) 559)
+              ;; Forge deleted-count=0 while adj-count=2!
+              ((not (expect-del-err (re-crc (patch-byte (patch-u32 raw-del 36 0) 48 0)) 11)) 560)
+              ;; Attach mismatch: forge tid=99 in ADMD -> decode succeeds, attach MUST fail with SsegBadDel!
+              ((match (sseg/search-del-decode (re-crc (patch-u32 raw-del 8 99)))
+                 ((res/Err _) t)
+                 ((res/Ok dr-bad) (res/ok-p (sseg/search-seg-attach-del v dr-bad))))
+               561)
+              ;; Forged bitmap-vs-adj mismatch: flip bitmap from deleting ord 0 ("alpha"/"one") to deleting
+              ;; ord 1 ("beta"/"two") while keeping adj={"alpha":1, "one":1}! BOTH attach-del AND materialize
+              ;; MUST fail closed with SsegBadDel!
+              ((match (sseg/search-del-decode (re-crc (patch-byte raw-del 48 2)))
+                 ((res/Err _) t)
+                 ((res/Ok dr-forge)
+                  (or (res/ok-p (sseg/search-seg-attach-del v dr-forge))
+                      (res/ok-p (sseg/search-seg-materialize v (srch/searchseg-seg-id sg) dr-forge)))))
+               562)
+              ;; Seg-id swap rejection + duplicate live PK across two distinct seg-ids MUST fail closed!
+              ((let* ((idx-a (srch/search-flush-delta idx2))
+                      (p-a (match (sseg/search-index-encode-segs idx-a) ((res/Ok x) x) ((res/Err _) nil)))
+                      (p1 (car p-a))
+                      (sg2 (srch/make-searchseg 2 (srch/searchseg-docs (car (srch/search-index-segs idx-a)))
+                                                (srch/searchseg-doc-terms (car (srch/search-index-segs idx-a)))
+                                                (srch/searchseg-pk-to-ord (car (srch/search-index-segs idx-a)))
+                                                (srch/searchseg-terms (car (srch/search-index-segs idx-a)))
+                                                (srch/searchseg-postings (car (srch/search-index-segs idx-a)))
+                                                (srch/searchseg-pref12-postings (car (srch/search-index-segs idx-a)))
+                                                (srch/searchseg-pref12-top200 (car (srch/search-index-segs idx-a)))
+                                                (map) (map)))
+                      (s2 (match (sseg/search-seg-encode sd sg2) ((res/Ok x) x) ((res/Err _) "")))
+                      (d2 (match (sseg/search-del-encode sd sg2) ((res/Ok x) x) ((res/Err _) "")))
+                      (p2-swap (sseg/make-persistedsearchseg 2 (sseg/persistedsearchseg-seg-bytes p1) d2))
+                      (p2-dup (sseg/make-persistedsearchseg 2 s2 d2)))
+                 (or (res/ok-p (sseg/search-index-reopen sd t 2 3 (list p1 p2-swap)))
+                     (res/ok-p (sseg/search-index-reopen sd t 2 3 (list p1 p2-dup)))))
+               563)
+              (t 0))))))))
 
 ;; Group 6: 600-doc multi-block scale stress with deletes, reopen parity, and deterministic merge.
 (def- g6-wasm32-scale-stress () -> i64
@@ -719,41 +671,27 @@
          ;; Seg 2: 300 docs sharing "al"/"alp" (top200 cap) + delete 160 docs across both segs.
          (idx2 (srch/search-flush-delta (insert-al-docs idx1 0 300 5000)))
          (idx3 (delete-range (delete-range idx2 5140 5300 1) 1000 1120 6)))
-    (match (sseg/search-index-encode-segs idx3)
-      ((res/Err _) 601)
-      ((res/Ok ps)
-       (let ((p1 (car ps)) (p2 (car (cdr ps))))
-         (match (sseg/search-seg-open (sseg/persistedsearchseg-seg-bytes p2))
-           ((res/Err _) 602)
-           ((res/Ok v1)
-            (if (fx< (sseg/search-seg-view-block-count v1) 15)
-              603
-              (match (sseg/search-index-reopen sd t (srch/search-index-gen idx3)
-                                               (srch/search-index-next-seg-id idx3) ps)
-                ((res/Err _) 604)
-                ((res/Ok reop)
-                 (let ((qs (list "a" "al" "alp" "alpha" "common" "beta" "project mobile" "local sync")))
-                   (if (not (check-queries-loop idx3 reop qs 25 nil))
-                     605
-                     ;; Merge compacted segment -> re-encode twice -> verify deterministic byte equality!
-                     (let* ((m1 (srch/search-merge-all idx3))
-                            (m2 (srch/search-merge-all reop)))
-                       (match (sseg/search-index-encode-segs m1)
-                         ((res/Err _) 606)
-                         ((res/Ok pm1)
-                          (match (sseg/search-index-encode-segs m2)
-                            ((res/Err _) 607)
-                            ((res/Ok pm2)
-                             (if (or (not (equal (sseg/persistedsearchseg-seg-bytes (car pm1))
-                                                 (sseg/persistedsearchseg-seg-bytes (car pm2))))
-                                     (not (equal (sseg/persistedsearchseg-del-bytes (car pm1))
-                                                 (sseg/persistedsearchseg-del-bytes (car pm2)))))
-                               608
-                               0))))))))))))))))))
-
-;; ---------------------------------------------------------------------------
-;; Group 7: Long Tokens (>1 KiB ASCII/CJK), Encoder/From-Segs Hardening, & Budgeted Merge
-;; ---------------------------------------------------------------------------
+    (expect-ok ps 601 (sseg/search-index-encode-segs idx3)
+      (let ((p1 (car ps)) (p2 (car (cdr ps))))
+        (expect-ok v1 602 (sseg/search-seg-open (sseg/persistedsearchseg-seg-bytes p2))
+          (check-then
+            ((fx< (sseg/search-seg-view-block-count v1) 15) 603)
+            (expect-ok reop 604 (sseg/search-index-reopen sd t (srch/search-index-gen idx3)
+                                                          (srch/search-index-next-seg-id idx3) ps)
+              (let* ((qs (list "a" "al" "alp" "alpha" "common" "beta" "project mobile" "local sync")))
+                (check-then
+                  ((not (check-queries-loop idx3 reop qs 25 nil)) 605)
+                  ;; Merge compacted segment -> re-encode twice -> verify deterministic byte equality!
+                  (let* ((m1 (srch/search-merge-all idx3))
+                         (m2 (srch/search-merge-all reop)))
+                    (expect-ok pm1 606 (sseg/search-index-encode-segs m1)
+                      (expect-ok pm2 607 (sseg/search-index-encode-segs m2)
+                        (if (or (not (equal (sseg/persistedsearchseg-seg-bytes (car pm1))
+                                            (sseg/persistedsearchseg-seg-bytes (car pm2))))
+                                (not (equal (sseg/persistedsearchseg-del-bytes (car pm1))
+                                            (sseg/persistedsearchseg-del-bytes (car pm2)))))
+                          608
+                          0)))))))))))))
 
 ;; Repeat string `s` `n` times via affine `!strbuf` (100% tail-recursive).
 (def- repeat-str-loop ((s str) (n i64) (sb !strbuf)) -> str
@@ -769,6 +707,13 @@
          (crc (bytes-crc32c body 0 49)))
     (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new 53) body) crc))))
 
+;; Keep the segment's document and term data while substituting the fixture maps.
+(def- with-seg-maps ((sid i64) (sg srch/SearchSeg) (pref (map str (list i64))) (top (map str (list i64)))
+                     (deleted (map i64 bool)) (adj (map str i64))) -> srch/SearchSeg
+  (srch/make-searchseg sid
+    (srch/searchseg-docs sg) (srch/searchseg-doc-terms sg) (srch/searchseg-pk-to-ord sg)
+    (srch/searchseg-terms sg) (srch/searchseg-postings sg) pref top deleted adj))
+
 ;; Group 7: >1 KiB ASCII/CJK terms, omitted adj, overlapping cross-seg TermInfo, pref12/dup-term/byte-budget merge.
 (def- g7-round2-regressions () -> i64
   (let* ((sd (mk-def 9 1 t t))
@@ -780,106 +725,82 @@
          (idx2 (srch/search-flush-delta idx1))
          (sg-long (car (srch/search-index-segs idx2))))
     ;; 7a: 1,500-byte ASCII & 1,350-byte CJK tokens encode, open in-place, lookup, and reopen cleanly!
-    (match (sseg/search-seg-encode sd sg-long)
-      ((res/Err _) 701)
-      ((res/Ok raw-long)
-       (match (sseg/search-seg-open raw-long)
-         ((res/Err _) 702)
-         ((res/Ok vl)
-          (let ((ti-a (sseg/search-seg-view-find-term vl long-ascii))
-                (ti-c (sseg/search-seg-view-find-term vl long-cjk)))
-            (if (or (null ti-a) (null ti-c) (not (fx= (sseg/search-seg-view-seg-id vl) 1)))
-              703
-              ;; 7b: Forged pref12-postings / extra top200 key / omitted pref12 / dup-term phantom adj rejected!
-              (let* ((sg-bad-p12 (srch/make-searchseg 1 (srch/searchseg-docs sg-long)
-                                                      (srch/searchseg-doc-terms sg-long)
-                                                      (srch/searchseg-pk-to-ord sg-long)
-                                                      (srch/searchseg-terms sg-long)
-                                                      (srch/searchseg-postings sg-long)
-                                                      (put (map) "z" (list 0))
-                                                      (put (map) "z" (list 0)) (map) (map)))
-                     (sg-empty-p12 (srch/make-searchseg 1 (srch/searchseg-docs sg-long)
-                                                        (srch/searchseg-doc-terms sg-long)
-                                                        (srch/searchseg-pk-to-ord sg-long)
-                                                        (srch/searchseg-terms sg-long)
-                                                        (srch/searchseg-postings sg-long)
-                                                        (map) (map) (map) (map)))
-                     (sg-extra-top (srch/make-searchseg 1 (srch/searchseg-docs sg-long)
-                                                        (srch/searchseg-doc-terms sg-long)
-                                                        (srch/searchseg-pk-to-ord sg-long)
-                                                        (srch/searchseg-terms sg-long)
-                                                        (srch/searchseg-postings sg-long)
-                                                        (srch/searchseg-pref12-postings sg-long)
-                                                        (put (srch/searchseg-pref12-top200 sg-long) "zz" (list 0))
-                                                        (map) (map)))
-                     (sg-bad-adj (srch/make-searchseg 1 (srch/searchseg-docs sg-long)
-                                                      (srch/searchseg-doc-terms sg-long)
-                                                      (srch/searchseg-pk-to-ord sg-long)
-                                                      (srch/searchseg-terms sg-long)
-                                                      (srch/searchseg-postings sg-long)
-                                                      (srch/searchseg-pref12-postings sg-long)
-                                                      (srch/searchseg-pref12-top200 sg-long)
-                                                      (put (map) 0 t) (put (map) "nonexistent" 1)))
-                     (p-one (vec-set (vec-make 1 (srch/make-posting 0 1 (vec-set (vec-make 2 0) 0 1)))
-                                     0 (srch/make-posting 0 1 (vec-set (vec-make 2 0) 0 1))))
-                     (sg-dup-t (srch/make-searchseg 1 (srch/searchseg-docs sg-long)
-                                                    (srch/searchseg-doc-terms sg-long)
-                                                    (srch/searchseg-pk-to-ord sg-long)
-                                                    (vec-set (vec-make 2 "alpha") 1 "alpha")
-                                                    (vec-set (vec-make 2 p-one) 1 p-one)
-                                                    (srch/searchseg-pref12-postings sg-long)
-                                                    (srch/searchseg-pref12-top200 sg-long)
-                                                    (put (map) 0 t) (put (put (map) "alpha" 1) "phantom" 1)))
-                     (sg-bad-dt (srch/make-searchseg 1 (srch/searchseg-docs sg-long)
-                                                     (vec-make 2 nil)
-                                                     (srch/searchseg-pk-to-ord sg-long)
-                                                     (srch/searchseg-terms sg-long)
-                                                     (srch/searchseg-postings sg-long)
-                                                     (srch/searchseg-pref12-postings sg-long)
-                                                     (srch/searchseg-pref12-top200 sg-long) (map) (map))))
-                (cond
-                  ((res/ok-p (sseg/search-seg-encode sd sg-bad-p12)) 704)
-                  ((res/ok-p (sseg/search-seg-encode sd sg-extra-top)) 705)
-                  ((res/ok-p (sseg/search-del-encode sd sg-bad-adj)) 706)
-                  ((res/ok-p (sseg/search-del-encode sd sg-dup-t)) 715)
-                  ;; 7c: Malformed SearchSeg (bad doc-terms, missing/forged pref12, DB-I61-MAX) rejected!
-                  ((res/ok-p (srch/search-index-from-segs sd t 1 2 (list sg-bad-dt))) 707)
-                  ((res/ok-p (srch/search-index-from-segs sd t 1 2 (list sg-bad-p12))) 714)
-                  ((res/ok-p (srch/search-index-from-segs sd t 1 2 (list sg-empty-p12))) 716)
-                  ((res/ok-p (srch/search-index-from-segs sd t (dbt/DB-I61-MAX) 2 (list sg-long))) 708)
-                  ((res/ok-p (srch/search-index-from-segs sd t 1 (dbt/DB-I61-MAX) (list sg-long))) 709)
-                  ;; 7d: Omitted ADMD adjustments (dcnt=1, acnt=0) MUST fail search-seg-attach-del!
-                  ((match (sseg/search-del-decode (mk-omitted-adj-admd 9 1 1 2))
-                     ((res/Err _) t)
-                     ((res/Ok dr-omit) (res/ok-p (sseg/search-seg-attach-del vl dr-omit))))
-                   712)
-                  ;; 7e: Overlapping cross-segment TermInfo (same seg-id=1, overlapping postings!) fails closed!
-                  (t
-                   (let* ((idx-s1 (srch/search-flush-delta (put-ok (put-ok idx0 1 (mk-row "aaa" "" nil 0))
-                                                                   2 (mk-row "bbb" "" nil 0))))
-                          (idx-s2 (srch/search-flush-delta (put-ok (put-ok idx0 1 (mk-row "aaa" "aaa" nil 0))
-                                                                   2 (mk-row "bbb" "" nil 0))))
-                          (r-s1 (match (sseg/search-seg-encode sd (car (srch/search-index-segs idx-s1)))
-                                  ((res/Ok x) x) ((res/Err _) "")))
-                          (r-s2 (match (sseg/search-seg-encode sd (car (srch/search-index-segs idx-s2)))
-                                  ((res/Ok x) x) ((res/Err _) "")))
-                          (v-s1 (match (sseg/search-seg-open r-s1) ((res/Ok x) x) ((res/Err _) vl)))
-                          (v-s2 (match (sseg/search-seg-open r-s2) ((res/Ok x) x) ((res/Err _) vl)))
-                          (ti-b1 (sseg/search-seg-view-find-term v-s1 "bbb")))
-                     (if (or (null ti-b1)
-                             (not (null (sseg/search-seg-view-posting-tfs v-s2 ti-b1 0)))
-                             (not (null (sseg/search-seg-view-posting-tfs v-s2 ti-b1 1)))
-                             (not (null (sseg/search-seg-view-posting-ords v-s2 ti-b1))))
-                       713
-                       ;; 7f: search-merge-budgeted respects max-docs AND conservative 64 MiB byte cap!
-                       (let* ((ib0 (srch/search-flush-delta (insert-al-docs idx0 0 10 100)))
-                              (ib1 (srch/search-flush-delta (insert-al-docs ib0 0 10 200)))
-                              (ib2 (srch/search-flush-delta (insert-al-docs ib1 0 10 300)))
-                              (mb (smg/search-merge-budgeted ib2 20)))
-                         (if (or (not (fx= (srch/search-index-seg-count mb) 2))
-                                 (not (check-queries-loop ib2 mb (list "al" "alpha" "common") 15 nil)))
-                           711
-                           0)))))))))))))))
+    (expect-ok raw-long 701 (sseg/search-seg-encode sd sg-long)
+      (expect-ok vl 702 (sseg/search-seg-open raw-long)
+        (let ((ti-a (sseg/search-seg-view-find-term vl long-ascii))
+              (ti-c (sseg/search-seg-view-find-term vl long-cjk)))
+          (check-then
+            ((or (null ti-a) (null ti-c) (not (fx= (sseg/search-seg-view-seg-id vl) 1))) 703)
+            ;; 7b: Forged pref12-postings / extra top200 key / omitted pref12 / dup-term phantom adj rejected!
+            (let* ((sg-bad-p12 (with-seg-maps 1 sg-long (put (map) "z" (list 0)) (put (map) "z" (list 0)) (map) (map)))
+                   (sg-empty-p12 (with-seg-maps 1 sg-long (map) (map) (map) (map)))
+                   (sg-extra-top (with-seg-maps 1 sg-long (srch/searchseg-pref12-postings sg-long) (put (srch/searchseg-pref12-top200 sg-long) "zz" (list 0)) (map) (map)))
+                   (sg-bad-adj (with-seg-maps 1 sg-long (srch/searchseg-pref12-postings sg-long) (srch/searchseg-pref12-top200 sg-long) (put (map) 0 t) (put (map) "nonexistent" 1)))
+                   (p-one (vec-set (vec-make 1 (srch/make-posting 0 1 (vec-set (vec-make 2 0) 0 1)))
+                                   0 (srch/make-posting 0 1 (vec-set (vec-make 2 0) 0 1))))
+                   (sg-dup-t (srch/make-searchseg 1 (srch/searchseg-docs sg-long)
+                                                  (srch/searchseg-doc-terms sg-long)
+                                                  (srch/searchseg-pk-to-ord sg-long)
+                                                  (vec-set (vec-make 2 "alpha") 1 "alpha")
+                                                  (vec-set (vec-make 2 p-one) 1 p-one)
+                                                  (srch/searchseg-pref12-postings sg-long)
+                                                  (srch/searchseg-pref12-top200 sg-long)
+                                                  (put (map) 0 t) (put (put (map) "alpha" 1) "phantom" 1)))
+                   (sg-bad-dt (srch/make-searchseg 1 (srch/searchseg-docs sg-long)
+                                                   (vec-make 2 nil)
+                                                   (srch/searchseg-pk-to-ord sg-long)
+                                                   (srch/searchseg-terms sg-long)
+                                                   (srch/searchseg-postings sg-long)
+                                                   (srch/searchseg-pref12-postings sg-long)
+                                                   (srch/searchseg-pref12-top200 sg-long) (map) (map))))
+              (check-then
+                ((res/ok-p (sseg/search-seg-encode sd sg-bad-p12)) 704)
+                ((res/ok-p (sseg/search-seg-encode sd sg-extra-top)) 705)
+                ((res/ok-p (sseg/search-del-encode sd sg-bad-adj)) 706)
+                ((res/ok-p (sseg/search-del-encode sd sg-dup-t)) 715)
+                ;; 7c: Malformed SearchSeg (bad doc-terms, missing/forged pref12, DB-I61-MAX) rejected!
+                ((res/ok-p (srch/search-index-from-segs sd t 1 2 (list sg-bad-dt))) 707)
+                ((res/ok-p (srch/search-index-from-segs sd t 1 2 (list sg-bad-p12))) 714)
+                ((res/ok-p (srch/search-index-from-segs sd t 1 2 (list sg-empty-p12))) 716)
+                ((res/ok-p (srch/search-index-from-segs sd t (dbt/DB-I61-MAX) 2 (list sg-long))) 708)
+                ((res/ok-p (srch/search-index-from-segs sd t 1 (dbt/DB-I61-MAX) (list sg-long))) 709)
+                ;; 7d: Omitted ADMD adjustments (dcnt=1, acnt=0) MUST fail search-seg-attach-del!
+                ((match (sseg/search-del-decode (mk-omitted-adj-admd 9 1 1 2))
+                   ((res/Err _) t)
+                   ((res/Ok dr-omit) (res/ok-p (sseg/search-seg-attach-del vl dr-omit))))
+                 712)
+                ;; 7e: Overlapping cross-segment TermInfo (same seg-id=1, overlapping postings!) fails closed!
+                (let* ((idx-s1 (srch/search-flush-delta (put-ok (put-ok idx0 1 (mk-row "aaa" "" nil 0))
+                                                                2 (mk-row "bbb" "" nil 0))))
+                       (idx-s2 (srch/search-flush-delta (put-ok (put-ok idx0 1 (mk-row "aaa" "aaa" nil 0))
+                                                                2 (mk-row "bbb" "" nil 0))))
+                       (r-s1 (match (sseg/search-seg-encode sd (car (srch/search-index-segs idx-s1)))
+                               ((res/Ok x) x) ((res/Err _) "")))
+                       (r-s2 (match (sseg/search-seg-encode sd (car (srch/search-index-segs idx-s2)))
+                               ((res/Ok x) x) ((res/Err _) "")))
+                       (v-s1 (match (sseg/search-seg-open r-s1) ((res/Ok x) x) ((res/Err _) vl)))
+                       (v-s2 (match (sseg/search-seg-open r-s2) ((res/Ok x) x) ((res/Err _) vl)))
+                       (ti-b1 (sseg/search-seg-view-find-term v-s1 "bbb")))
+                  (check-then
+                    ((or (null ti-b1)
+                         (not (null (sseg/search-seg-view-posting-tfs v-s2 ti-b1 0)))
+                         (not (null (sseg/search-seg-view-posting-tfs v-s2 ti-b1 1)))
+                         (not (null (sseg/search-seg-view-posting-ords v-s2 ti-b1)))) 713)
+                    ;; 7f: search-merge-budgeted respects max-docs AND conservative 64 MiB byte cap!
+                    (let* ((ib0 (srch/search-flush-delta (insert-al-docs idx0 0 10 100)))
+                           (ib1 (srch/search-flush-delta (insert-al-docs ib0 0 10 200)))
+                           (ib2 (srch/search-flush-delta (insert-al-docs ib1 0 10 300)))
+                           (mb (smg/search-merge-budgeted ib2 20)))
+                      (if (or (not (fx= (srch/search-index-seg-count mb) 2))
+                              (not (check-queries-loop ib2 mb (list "al" "alpha" "common") 15 nil)))
+                        711
+                        0))))))))))))
+
+;; Insert the fixture rows in the same order as the bulk loader's input.
+(def- put-rows ((idx srch/SearchIndex) (rows (list (pair i64 (vec dbt/DbVal))))) -> srch/SearchIndex
+  (if (null rows) idx
+    (let ((row (car rows)))
+      (put-rows (put-ok idx (car row) (cdr row)) (cdr rows)))))
 
 ;; Group 8: `search-seg-open-view` fast zero-copy open parity + fail-closed header/CRC guards +
 ;; byte-for-byte `ADMF` encoding parity between `CompactSeg` (`search-bulk-load`) and `SegMat` (`search-flush-delta`).
@@ -890,60 +811,39 @@
                      (cons 30 (mk-row "alpacas common" "alpha beta delta" t 250))))
          (idx-bulk (match (srch/search-bulk-load sd rows) ((res/Ok x) x) ((res/Err _) (error 8))))
          (idx0 (match (srch/search-index-new sd) ((res/Ok x) x) ((res/Err _) (error 8))))
-         (idx-inc (srch/search-flush-delta
-                    (put-ok (put-ok (put-ok idx0 10 (mk-row "alpha alpine common" "delta zebra" t 100))
-                                    20 (mk-row "alpha beta common" "gamma" nil 0))
-                            30 (mk-row "alpacas common" "alpha beta delta" t 250))))
+         (idx-inc (srch/search-flush-delta (put-rows idx0 rows)))
          (sg-bulk (car (srch/search-index-segs idx-bulk)))
          (sg-inc (car (srch/search-index-segs idx-inc))))
-    (cond
+    (check-then
       ((null (srch/searchseg-compact sg-bulk)) 801)
-      (t
-       (match (sseg/search-seg-encode sd sg-bulk)
-         ((res/Err _) 802)
-         ((res/Ok raw-bulk)
-          (match (sseg/search-seg-encode sd sg-inc)
-            ((res/Err _) 803)
-            ((res/Ok raw-inc)
-             (cond
-               ;; Exact byte-for-byte ADMF encoding parity between CompactSeg and SegMat!
-               ((not (equal raw-bulk raw-inc)) 804)
-               ;; Fail-closed length, magic, version, CRC, and header checks on `search-seg-open-view`:
-               ((match (sseg/search-seg-open-view (sub raw-bulk 0 91))
-                  ((res/Err e) (not (fx= (sseg/search-seg-err-code e) 2))) (_ t)) 805)
-               ((match (sseg/search-seg-open-view (patch-byte raw-bulk 0 88))
-                  ((res/Err e) (not (fx= (sseg/search-seg-err-code e) 3))) (_ t)) 806)
-               ((match (sseg/search-seg-open-view (re-crc (patch-u32 raw-bulk 4 2)))
-                  ((res/Err e) (not (fx= (sseg/search-seg-err-code e) 4))) (_ t)) 807)
-               ((match (sseg/search-seg-open-view (patch-byte raw-bulk (fx- (len raw-bulk) 1)
-                                                              (fxxor (char-code-at raw-bulk (fx- (len raw-bulk) 1)) 1)))
-                  ((res/Err e) (not (fx= (sseg/search-seg-err-code e) 5))) (_ t)) 808)
-               ((match (sseg/search-seg-open-view (re-crc (patch-u32 raw-bulk 8 0)))
-                  ((res/Err e) (not (fx= (sseg/search-seg-err-code e) 6))) (_ t)) 809)
-               (t
-                (match (sseg/search-seg-open-view raw-bulk)
-                  ((res/Err _) 810)
-                  ((res/Ok vv)
-                   (match (sseg/search-seg-open raw-bulk)
-                     ((res/Err _) 811)
-                     ((res/Ok vs)
-                      (let ((ti-v (sseg/search-seg-view-find-term vv "alpha"))
-                            (ti-s (sseg/search-seg-view-find-term vs "alpha")))
-                        (cond
-                          ((or (null ti-v) (null ti-s)) 812)
-                          ((not (equal (sseg/search-seg-view-doc-at vv 1) (sseg/search-seg-view-doc-at vs 1))) 813)
-                          ((not (fx= (sseg/search-seg-view-find-pk vv 30) (sseg/search-seg-view-find-pk vs 30))) 814)
-                          ((not (equal (sseg/search-seg-view-prefix-range vv "alp")
-                                       (sseg/search-seg-view-prefix-range vs "alp"))) 815)
-                          ((not (equal (sseg/search-seg-view-posting-ords vv ti-v)
-                                       (sseg/search-seg-view-posting-ords vs ti-s))) 816)
-                          ((not (equal (sseg/search-seg-view-posting-tfs vv ti-v 0)
-                                       (sseg/search-seg-view-posting-tfs vs ti-s 0))) 817)
-                          ((not (equal (sseg/search-seg-view-pref12-postings vv "al")
-                                       (sseg/search-seg-view-pref12-postings vs "al"))) 818)
-                          ((not (equal (sseg/search-seg-view-pref12-top200 vv "al")
-                                       (sseg/search-seg-view-pref12-top200 vs "al"))) 819)
-                          (t 0)))))))))))))))))
+      (expect-ok raw-bulk 802 (sseg/search-seg-encode sd sg-bulk)
+        (expect-ok raw-inc 803 (sseg/search-seg-encode sd sg-inc)
+          (let ((envelope-rc (envelope-failure expect-view-err raw-bulk 91 805)))
+            (check-then
+              ;; Exact byte-for-byte ADMF encoding parity between CompactSeg and SegMat!
+              ((not (equal raw-bulk raw-inc)) 804)
+              ;; Fail-closed length, magic, version, CRC, and header checks on `search-seg-open-view`:
+              ((not (fx= envelope-rc 0)) envelope-rc)
+              ((not (expect-view-err (re-crc (patch-u32 raw-bulk 8 0)) 6)) 809)
+              (expect-ok vv 810 (sseg/search-seg-open-view raw-bulk)
+                (expect-ok vs 811 (sseg/search-seg-open raw-bulk)
+                  (let ((ti-v (sseg/search-seg-view-find-term vv "alpha"))
+                        (ti-s (sseg/search-seg-view-find-term vs "alpha")))
+                    (cond
+                      ((or (null ti-v) (null ti-s)) 812)
+                      ((not (equal (sseg/search-seg-view-doc-at vv 1) (sseg/search-seg-view-doc-at vs 1))) 813)
+                      ((not (fx= (sseg/search-seg-view-find-pk vv 30) (sseg/search-seg-view-find-pk vs 30))) 814)
+                      ((not (equal (sseg/search-seg-view-prefix-range vv "alp")
+                                   (sseg/search-seg-view-prefix-range vs "alp"))) 815)
+                      ((not (equal (sseg/search-seg-view-posting-ords vv ti-v)
+                                   (sseg/search-seg-view-posting-ords vs ti-s))) 816)
+                      ((not (equal (sseg/search-seg-view-posting-tfs vv ti-v 0)
+                                   (sseg/search-seg-view-posting-tfs vs ti-s 0))) 817)
+                      ((not (equal (sseg/search-seg-view-pref12-postings vv "al")
+                                   (sseg/search-seg-view-pref12-postings vs "al"))) 818)
+                      ((not (equal (sseg/search-seg-view-pref12-top200 vv "al")
+                                   (sseg/search-seg-view-pref12-top200 vs "al"))) 819)
+                      (t 0))))))))))))
 
 ;; Group 9: Hostile CRC-valid `search-seg-open-view` Lean P5 bounds-safety checks (corrupt `boff = 0xffffffff` &
 ;; OOB `pref12` ordinals >= `doc-count`), M3 compact encode validation (`nf`/rank mismatch), and multi-block (`nt > 16`)
@@ -977,90 +877,81 @@
          (idx-i (srch/search-flush-delta (put-ok (put-ok (put-ok idx0 42 r3) -20 r1) -5 r2)))
          (sg-b (car (srch/search-index-segs idx-b)))
          (sg-i (car (srch/search-index-segs idx-i))))
-    (cond
+    (check-then
       ;; M3: mismatched `nf` and mismatched `rank-spec` MUST fail closed on CompactSeg encode!
       ((res/ok-p (sseg/search-seg-encode sd2 sg-b)) 901)
       ((res/ok-p (sseg/search-seg-encode sd3-bad-rk sg-b)) 902)
-      (t
-       (match (sseg/search-seg-encode sd3 sg-b)
-         ((res/Err _) 903)
-         ((res/Ok raw-b)
-          (match (sseg/search-seg-encode sd3 sg-i)
-            ((res/Err _) 904)
-            ((res/Ok raw-i)
-             (if (not (equal raw-b raw-i))
-               905
-               ;; Hostile CRC-valid test 1: patch first block-index `boff` (at header u32 offset 40 -> o-bi) to 0xffffffff!
-               (let* ((o-bi (bytes-u32-at raw-b 40))
-                      (o-pi (bytes-u32-at raw-b 48))
-                      (o-pd (bytes-u32-at raw-b 52))
-                      (bad-boff (re-crc (patch-u32 raw-b o-bi 4294967295)))
-                      ;; First pref12 entry in pref12-index: read its key, poff, and toff, then patch first ord >= nd!
-                      (plen0 (char-code-at raw-b o-pi))
-                      (pref0 (sub raw-b (fx+ o-pi 4) (fx+ (fx+ o-pi 4) plen0)))
-                      (poff0 (bytes-u32-at raw-b (fx+ o-pi 12)))
-                      (toff0 (bytes-u32-at raw-b (fx+ o-pi 20)))
-                      (bad-p12 (re-crc (patch-byte (patch-byte raw-b (fx+ o-pd poff0) 99) (fx+ o-pd toff0) 99))))
-                 (match (sseg/search-seg-open-view bad-boff)
-                   ((res/Err _) 906)
-                   ((res/Ok vb)
+      (expect-ok raw-b 903 (sseg/search-seg-encode sd3 sg-b)
+        (expect-ok raw-i 904 (sseg/search-seg-encode sd3 sg-i)
+          (check-then
+            ((not (equal raw-b raw-i)) 905)
+            ;; Hostile CRC-valid test 1: patch first block-index `boff` (at header u32 offset 40 -> o-bi) to 0xffffffff!
+            (let* ((o-bi (bytes-u32-at raw-b 40))
+                   (o-pi (bytes-u32-at raw-b 48))
+                   (o-pd (bytes-u32-at raw-b 52))
+                   (bad-boff (re-crc (patch-u32 raw-b o-bi 4294967295)))
+                   ;; First pref12 entry in pref12-index: read its key, poff, and toff, then patch first ord >= nd!
+                   (plen0 (char-code-at raw-b o-pi))
+                   (pref0 (sub raw-b (fx+ o-pi 4) (fx+ (fx+ o-pi 4) plen0)))
+                   (poff0 (bytes-u32-at raw-b (fx+ o-pi 12)))
+                   (toff0 (bytes-u32-at raw-b (fx+ o-pi 20)))
+                   (bad-p12 (re-crc (patch-byte (patch-byte raw-b (fx+ o-pd poff0) 99) (fx+ o-pd toff0) 99))))
+              (expect-ok vb 906 (sseg/search-seg-open-view bad-boff)
+                (check-then
+                  ((not (null (sseg/search-seg-view-find-term vb "t01"))) 907)
+                  ((not (null (sseg/search-seg-view-term-at vb 0))) 908)
+                  ((not (equal (sseg/search-seg-view-prefix-range vb "t0") (cons 0 0))) 909)
+                  (expect-ok vp 910 (sseg/search-seg-open-view bad-p12)
                     (cond
-                      ((not (null (sseg/search-seg-view-find-term vb "t01"))) 907)
-                      ((not (null (sseg/search-seg-view-term-at vb 0))) 908)
-                      ((not (equal (sseg/search-seg-view-prefix-range vb "t0") (cons 0 0))) 909)
-                      (t
-                       (match (sseg/search-seg-open-view bad-p12)
-                         ((res/Err _) 910)
-                         ((res/Ok vp)
-                          (cond
-                            ((not (null (sseg/search-seg-view-pref12-postings vp pref0))) 911)
-                            ((not (null (sseg/search-seg-view-pref12-top200 vp pref0))) 912)
-                            ;; Verify valid multi-block buffer opens with both `open-view` and `open`!
-                            ((not (res/ok-p (sseg/search-seg-open raw-b))) 913)
-                            (t 0))))))))))))))))))
+                      ((not (null (sseg/search-seg-view-pref12-postings vp pref0))) 911)
+                      ((not (null (sseg/search-seg-view-pref12-top200 vp pref0))) 912)
+                      ;; Verify valid multi-block buffer opens with both `open-view` and `open`!
+                      ((not (res/ok-p (sseg/search-seg-open raw-b))) 913)
+                      (t 0))))))))))))
+
+;; Keep the diagnostic for the first rejected case and require a nonempty table.
+(def- (first-failure a) ((rows (list a)) (pass? (fn (a) bool)) (code (fn (a) i64))) -> i64
+  (cond
+    ((null rows) (error "empty test table"))
+    ((not (pass? (car rows)))
+     (let ((rc (code (car rows))))
+       (if (fx<= rc 0) (error "nonpositive failure code") rc)))
+    ((null (cdr rows)) 0)
+    (t (first-failure (cdr rows) pass? code))))
 
 ;; Verify all 13 SearchSegErr constructors remain re-exported by db_mobile.search_seg with stable codes 1..13.
 (def- g10-search-seg-err-reexports () -> i64
-  (cond
-    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadArg)) 1)) 1001)
-    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadLength)) 2)) 1002)
-    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadMagic)) 3)) 1003)
-    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadVersion)) 4)) 1004)
-    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadCrc)) 5)) 1005)
-    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadHeader)) 6)) 1006)
-    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadDocTable)) 7)) 1007)
-    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadTermDict)) 8)) 1008)
-    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadPostings)) 9)) 1009)
-    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadPref12)) 10)) 1010)
-    ((not (fx= (sseg/search-seg-err-code (sseg/SsegBadDel)) 11)) 1011)
-    ((not (fx= (sseg/search-seg-err-code (sseg/SsegTooLarge)) 12)) 1012)
-    ((not (fx= (sseg/search-seg-err-code (sseg/SsegEnvelopeErr)) 13)) 1013)
-    (t 0)))
+  (first-failure
+    (list
+      (cons (sseg/SsegBadArg) 1)
+      (cons (sseg/SsegBadLength) 2)
+      (cons (sseg/SsegBadMagic) 3)
+      (cons (sseg/SsegBadVersion) 4)
+      (cons (sseg/SsegBadCrc) 5)
+      (cons (sseg/SsegBadHeader) 6)
+      (cons (sseg/SsegBadDocTable) 7)
+      (cons (sseg/SsegBadTermDict) 8)
+      (cons (sseg/SsegBadPostings) 9)
+      (cons (sseg/SsegBadPref12) 10)
+      (cons (sseg/SsegBadDel) 11)
+      (cons (sseg/SsegTooLarge) 12)
+      (cons (sseg/SsegEnvelopeErr) 13))
+    (lambda (row) (fx= (sseg/search-seg-err-code (car row)) (cdr row)))
+    (lambda (row) (fx+ 1000 (cdr row)))))
 
-;; Append a list of byte values into strbuf `sb` (100% tail-recursive).
+;; Append the literal fixture bytes in order.
 (def- push-byte-list! ((sb !strbuf) (bs (list i64))) -> !strbuf
   (if (null bs) sb (push-byte-list! (strbuf-push-byte! sb (car bs)) (cdr bs))))
 
-;; Build the exact 208-byte `admfCanonicalLiveFixture` pinned in `bench/verify/db_mobile/DbMobileProofs.lean`.
+;; Build the exact 208 bytes pinned by Lean's admfCanonicalLiveFixture.
 (def- lean-admf-canonical-fixture () -> str
-  (let* (((sb0 !strbuf) (strbuf-new 208))
-         ((sb1 !strbuf)
-          (push-byte-list! sb0
-            (list 65 68 77 70 1 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 2 0 0 0
-                  88 0 0 0 120 0 0 0 128 0 0 0 140 0 0 0 144 0 0 0)))
-         ((sb2 !strbuf)
-          (push-byte-list! sb1
-            (list 200 0 0 0 0 0 0 0 208 0 0 0 7 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0
-                  0 0 0 0 42 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0)))
-         ((sb3 !strbuf)
-          (push-byte-list! sb2
-            (list 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 2 104 105 1 0 3 0 0 0 0 0 0 2 0 0 0
-                  1 1 0 0 0 1 0 0 1 0 0 0 104 0 0 0 0 0 0 0)))
-         ((sb4 !strbuf)
-          (push-byte-list! sb3
-            (list 0 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 2 0 0 0 104 105 0 0 0 0 0 0 2 0 0 0
-                  1 0 0 0 3 0 0 0 1 0 0 0 0 0 0 0 126 191 123 63))))
-    (strbuf-to-str sb4)))
+  (strbuf-to-str
+    (push-byte-list! (strbuf-new 208)
+      (list 65 68 77 70 1 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 2 0 0 0 88 0 0 0 120 0 0 0 128 0 0 0
+            140 0 0 0 144 0 0 0 200 0 0 0 0 0 0 0 208 0 0 0 7 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 42
+            0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 2 104 105 1 0 3 0 0 0 0 0 0 2 0 0 0 1
+            1 0 0 0 1 0 0 1 0 0 0 104 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 2 0 0 0 104 105 0 0 0 0 0 0
+            2 0 0 0 1 0 0 0 3 0 0 0 1 0 0 0 0 0 0 0 126 191 123 63))))
 
 ;; Group 11: Pin live `search-seg-open-ext` parity with Lean `admfCanonicalLiveFixture` + negative flags/tid mutations.
 (def- g11-lean-admf-fixture-parity () -> i64
@@ -1110,47 +1001,45 @@
          (bad-dsum-admf (re-crc (patch-u32 admf 100 99999)))
          (bad-rv-admf (re-crc (patch-u32 admf 108 1342177280)))
          (bad-pad-admf (re-crc (patch-byte admf 113 1))))
-    (match (sseg/search-seg-unwrap-adms-preverified-ext (ext-bytes-from-str env) t)
-      ((res/Err _) 1201)
-      ((res/Ok pr)
-       (let* ((v (cdr pr))
-              (dr (match (sa/search-del-decode-ext (ext-bytes-from-str admd)) ((res/Ok d) d) ((res/Err _) (error "dr"))))
-              (att (match (sa/search-seg-attach-del v dr) ((res/Ok a) a) ((res/Err _) (error "att"))))
-              (pks2 (sa/mseg-take-k-prefix att (map) "alp" 2))
-              (bad-pk-v (match (sa/search-seg-open-view-ext (ext-bytes-from-str bad-pk-admf) nil)
-                          ((res/Ok x) x) ((res/Err _) (error "bpv"))))
-              (bad-rk-v (match (sa/search-seg-open-view-ext (ext-bytes-from-str bad-rk-admf) nil)
-                          ((res/Ok x) x) ((res/Err _) (error "brv"))))
-              (bad-dsum-v (match (sa/search-seg-open-view-ext (ext-bytes-from-str bad-dsum-admf) nil)
-                            ((res/Ok x) x) ((res/Err _) (error "bdv"))))
-              (bad-rv-v (match (sa/search-seg-open-view-ext (ext-bytes-from-str bad-rv-admf) nil)
-                          ((res/Ok x) x) ((res/Err _) (error "brvv"))))
-              (bad-pad-v (match (sa/search-seg-open-view-ext (ext-bytes-from-str bad-pad-admf) nil)
-                           ((res/Ok x) x) ((res/Err _) (error "bpdv"))))
-              (bad-pk-att (match (sa/search-seg-attach-del bad-pk-v dr) ((res/Ok a) a) ((res/Err _) (error "bpa"))))
-              (bad-rk-att (match (sa/search-seg-attach-del bad-rk-v dr) ((res/Ok a) a) ((res/Err _) (error "bra"))))
-              (bad-dsum-att (match (sa/search-seg-attach-del bad-dsum-v dr) ((res/Ok a) a) ((res/Err _) (error "bda"))))
-              (bad-rv-att (match (sa/search-seg-attach-del bad-rv-v dr) ((res/Ok a) a) ((res/Err _) (error "brva"))))
-              (bad-pad-att (match (sa/search-seg-attach-del bad-pad-v dr) ((res/Ok a) a) ((res/Err _) (error "bpda")))))
-         (bind (ok1 ln1 s1) (sa/mseg-reopen-stats-single att 1)
-           (bind (ok-bp _ln2 _s2) (sa/mseg-reopen-stats-single bad-pk-att 1)
-             (bind (ok-br _ln3 _s3) (sa/mseg-reopen-stats-single bad-rk-att 1)
-               (bind (ok-bd _ln4 _s4) (sa/mseg-reopen-stats-single bad-dsum-att 1)
-                 (bind (ok-brv _ln5 _s5) (sa/mseg-reopen-stats-single bad-rv-att 1)
-                   (bind (ok-bpd _ln6 _s6) (sa/mseg-reopen-stats-single bad-pad-att 1)
-                     (bind (ok-bdm _p7 _ln7 _s7) (sa/mseg-reopen-stats bad-dsum-att 1 (map) 0 (vec 0))
-                       (cond
-                         ((not (and ok1 (fx= ln1 3) (fx= (vec-ref s1 0) 6))) 1202)
-                         (ok-bp 1203)
-                         (ok-br 1204)
-                         ((res/ok-p (sseg/search-seg-unwrap-adms-preverified-ext (ext-bytes-from-str bad-owner) t)) 1205)
-                         ((res/ok-p (sseg/search-seg-unwrap-adms-preverified-ext (ext-bytes-from-str bad-magic) t)) 1206)
-                         ((not (and (fx= (len pks2) 2) (fx= (car pks2) 10) (fx= (car (cdr pks2)) 20))) 1207)
-                         (ok-bd 1208)
-                         (ok-brv 1209)
-                         (ok-bpd 1210)
-                         (ok-bdm 1211)
-                         (t 0))))))))))))))
+    (expect-ok pr 1201 (sseg/search-seg-unwrap-adms-preverified-ext (ext-bytes-from-str env) t)
+      (let* ((v (cdr pr))
+             (dr (match (sa/search-del-decode-ext (ext-bytes-from-str admd)) ((res/Ok d) d) ((res/Err _) (error "dr"))))
+             (att (match (sa/search-seg-attach-del v dr) ((res/Ok a) a) ((res/Err _) (error "att"))))
+             (pks2 (sa/mseg-take-k-prefix att (map) "alp" 2))
+             (bad-pk-v (match (sa/search-seg-open-view-ext (ext-bytes-from-str bad-pk-admf) nil)
+                         ((res/Ok x) x) ((res/Err _) (error "bpv"))))
+             (bad-rk-v (match (sa/search-seg-open-view-ext (ext-bytes-from-str bad-rk-admf) nil)
+                         ((res/Ok x) x) ((res/Err _) (error "brv"))))
+             (bad-dsum-v (match (sa/search-seg-open-view-ext (ext-bytes-from-str bad-dsum-admf) nil)
+                           ((res/Ok x) x) ((res/Err _) (error "bdv"))))
+             (bad-rv-v (match (sa/search-seg-open-view-ext (ext-bytes-from-str bad-rv-admf) nil)
+                         ((res/Ok x) x) ((res/Err _) (error "brvv"))))
+             (bad-pad-v (match (sa/search-seg-open-view-ext (ext-bytes-from-str bad-pad-admf) nil)
+                          ((res/Ok x) x) ((res/Err _) (error "bpdv"))))
+             (bad-pk-att (match (sa/search-seg-attach-del bad-pk-v dr) ((res/Ok a) a) ((res/Err _) (error "bpa"))))
+             (bad-rk-att (match (sa/search-seg-attach-del bad-rk-v dr) ((res/Ok a) a) ((res/Err _) (error "bra"))))
+             (bad-dsum-att (match (sa/search-seg-attach-del bad-dsum-v dr) ((res/Ok a) a) ((res/Err _) (error "bda"))))
+             (bad-rv-att (match (sa/search-seg-attach-del bad-rv-v dr) ((res/Ok a) a) ((res/Err _) (error "brva"))))
+             (bad-pad-att (match (sa/search-seg-attach-del bad-pad-v dr) ((res/Ok a) a) ((res/Err _) (error "bpda")))))
+        (bind (ok1 ln1 s1) (sa/mseg-reopen-stats-single att 1)
+          (bind (ok-bp _ln2 _s2) (sa/mseg-reopen-stats-single bad-pk-att 1)
+            (bind (ok-br _ln3 _s3) (sa/mseg-reopen-stats-single bad-rk-att 1)
+              (bind (ok-bd _ln4 _s4) (sa/mseg-reopen-stats-single bad-dsum-att 1)
+                (bind (ok-brv _ln5 _s5) (sa/mseg-reopen-stats-single bad-rv-att 1)
+                  (bind (ok-bpd _ln6 _s6) (sa/mseg-reopen-stats-single bad-pad-att 1)
+                    (bind (ok-bdm _p7 _ln7 _s7) (sa/mseg-reopen-stats bad-dsum-att 1 (map) 0 (vec 0))
+                      (cond
+                        ((not (and ok1 (fx= ln1 3) (fx= (vec-ref s1 0) 6))) 1202)
+                        (ok-bp 1203)
+                        (ok-br 1204)
+                        ((res/ok-p (sseg/search-seg-unwrap-adms-preverified-ext (ext-bytes-from-str bad-owner) t)) 1205)
+                        ((res/ok-p (sseg/search-seg-unwrap-adms-preverified-ext (ext-bytes-from-str bad-magic) t)) 1206)
+                        ((not (and (fx= (len pks2) 2) (fx= (car pks2) 10) (fx= (car (cdr pks2)) 20))) 1207)
+                        (ok-bd 1208)
+                        (ok-brv 1209)
+                        (ok-bpd 1210)
+                        (ok-bdm 1211)
+                        (t 0)))))))))))))
 
 ;; Build n rows with distinct terms for 5,000-term Wasm32 --wasm-no-tail-call stack-safety regression.
 (def- mk-many-fts-rows ((i i64) (n i64) (acc (list (pair i64 (vec dbt/DbVal))))) -> (list (pair i64 (vec dbt/DbVal)))
@@ -1232,21 +1121,17 @@
                        15 (dbt/DbText "aa aa")))
          (sg (car (srch/search-index-segs (srch/search-flush-delta (put-ok idx 42 row)))))
          (terms (list "aa" "ab" "ac" "ad" "ae" "af" "ag" "ah" "ai" "aj" "ak" "al" "am" "an" "ao" "ap" "aq" "ar")))
-    (match (sseg/search-seg-encode sd sg)
-      ((res/Err _) 1501)
-      ((res/Ok raw)
-       (match (sa/search-seg-open raw)
-         ((res/Err _) 1502)
-         ((res/Ok v)
-          (let* ((dr (sa/make-searchdelrec 15 1 (sa/searchsegview-seg-id v) 1 0 "" (map)))
-                 (overlay (sa/mseg-with-delete (sa/make-searchsegattached v dr) (map) (map "aa" 3) 0)))
-            (cond
-              ((not (equal (sa/mseg-doc-terms v 0) terms)) 1503)
-              ((not (and (equal (car overlay) (map 0 t)) (equal (map-keys (cdr overlay)) terms)
-                         (fx= (get (cdr overlay) "aa") 4) (fx= (get (cdr overlay) "ar") 1))) 1504)
-              ((not (g15-partial-dictionary-p raw)) 1505)
-              ((not (g15-posting-p raw v)) 1506)
-              (t 0)))))))))
+    (expect-ok raw 1501 (sseg/search-seg-encode sd sg)
+      (expect-ok v 1502 (sa/search-seg-open raw)
+        (let* ((dr (sa/make-searchdelrec 15 1 (sa/searchsegview-seg-id v) 1 0 "" (map)))
+               (overlay (sa/mseg-with-delete (sa/make-searchsegattached v dr) (map) (map "aa" 3) 0)))
+          (cond
+            ((not (equal (sa/mseg-doc-terms v 0) terms)) 1503)
+            ((not (and (equal (car overlay) (map 0 t)) (equal (map-keys (cdr overlay)) terms)
+                       (fx= (get (cdr overlay) "aa") 4) (fx= (get (cdr overlay) "ar") 1))) 1504)
+            ((not (g15-partial-dictionary-p raw)) 1505)
+            ((not (g15-posting-p raw v)) 1506)
+            (t 0)))))))
 
 ;; Check both posting vectors and doc terms, including the terms after a malformed posting slice.
 (def- check-materialized-alpha ((raw str) (want i64)) -> bool
@@ -1306,34 +1191,32 @@
                 (put-ok (put-ok (put-ok idx0 1 (mk-row "alpha alpha" "" nil 0)) 2 (mk-row "" "omega" nil 0))
                         3 (mk-row "alpha omega" "alpha alpha alpha" nil 0))))
          (sg (car (srch/search-index-segs idx))))
-    (match (sseg/search-seg-encode sd sg)
-      ((res/Err _) 1601)
-      ((res/Ok raw)
-       (let* ((po (bytes-u32-at raw 44)) (tb (bytes-u32-at raw 36))
-              (truncated (re-crc (patch-byte raw (fx+ po 6) 128)))
-              (one-tf (patch-byte raw (fx+ po 4) 2))
-              (noncanonical (re-crc (patch-byte (patch-byte one-tf (fx+ po 5) 128) (fx+ po 6) 0)))
-              (trailing (re-crc (patch-byte raw (fx+ tb 8) 8)))
-              (bad-mask (re-crc (patch-byte raw (fx+ po 4) 4)))
-              (bad-delta (re-crc (patch-byte raw (fx+ po 3) 2)))
-              ;; A second posting with no fields ends at its mask, leaving no trailing bytes.
-              (zero-mask (re-crc (patch-byte (patch-byte raw (fx+ po 4) 0) (fx+ tb 8) 5)))
-              ;; Alpha has one posting whose five-byte TF exceeds u32 in its fifth byte.
-              ;; The odd end offset already has the bit that would spill into it without the guard.
-              (wide-tf (patch-u32 raw (fx+ po 2) 2155905152))
-              (overflow-tf (re-crc (patch-byte (patch-byte wide-tf (fx+ po 6) 16) (fx+ tb 6) 1))))
-         (cond
-           ((not (check-materialized-alpha raw 2)) 1602)
-           ((not (check-materialized-alpha truncated 0)) 1603)
-           ((not (check-materialized-alpha noncanonical 0)) 1604)
-           ((not (check-materialized-alpha trailing 0)) 1605)
-           ((not (check-materialized-alpha bad-mask 0)) 1606)
-           ((not (check-materialized-alpha bad-delta 0)) 1607)
-           ((not (materialized-multibyte-tf-p)) 1608)
-           ((not (check-materialized-alpha overflow-tf 0)) 1609)
-           ((not (check-materialized-alpha zero-mask 0)) 1610)
-           ((not (materialized-cross-section-empty-p)) 1611)
-           (t 0)))))))
+    (expect-ok raw 1601 (sseg/search-seg-encode sd sg)
+      (let* ((po (bytes-u32-at raw 44)) (tb (bytes-u32-at raw 36))
+             (truncated (re-crc (patch-byte raw (fx+ po 6) 128)))
+             (one-tf (patch-byte raw (fx+ po 4) 2))
+             (noncanonical (re-crc (patch-byte (patch-byte one-tf (fx+ po 5) 128) (fx+ po 6) 0)))
+             (trailing (re-crc (patch-byte raw (fx+ tb 8) 8)))
+             (bad-mask (re-crc (patch-byte raw (fx+ po 4) 4)))
+             (bad-delta (re-crc (patch-byte raw (fx+ po 3) 2)))
+             ;; A second posting with no fields ends at its mask, leaving no trailing bytes.
+             (zero-mask (re-crc (patch-byte (patch-byte raw (fx+ po 4) 0) (fx+ tb 8) 5)))
+             ;; Alpha has one posting whose five-byte TF exceeds u32 in its fifth byte.
+             ;; The odd end offset already has the bit that would spill into it without the guard.
+             (wide-tf (patch-u32 raw (fx+ po 2) 2155905152))
+             (overflow-tf (re-crc (patch-byte (patch-byte wide-tf (fx+ po 6) 16) (fx+ tb 6) 1))))
+        (cond
+          ((not (check-materialized-alpha raw 2)) 1602)
+          ((not (check-materialized-alpha truncated 0)) 1603)
+          ((not (check-materialized-alpha noncanonical 0)) 1604)
+          ((not (check-materialized-alpha trailing 0)) 1605)
+          ((not (check-materialized-alpha bad-mask 0)) 1606)
+          ((not (check-materialized-alpha bad-delta 0)) 1607)
+          ((not (materialized-multibyte-tf-p)) 1608)
+          ((not (check-materialized-alpha overflow-tf 0)) 1609)
+          ((not (check-materialized-alpha zero-mask 0)) 1610)
+          ((not (materialized-cross-section-empty-p)) 1611)
+          (t 0))))))
 
 ;; Run groups in order and preserve the first failure code.
 (def- run-groups ((groups (list (fn () i64)))) -> i64
