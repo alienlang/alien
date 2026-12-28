@@ -1,0 +1,395 @@
+;;; CPU post-training reference verbs. Wire arguments (no request prefix):
+;;;
+;;; RL_GAE rewards values dones adv returns B T gamma lam
+;;; RL_GRPO_ADV rewards adv B G eps
+;;; RL_KL_PENALTY log_pi log_ref out N [k1|k2|k3]
+;;; RL_PPO_LOSS_FWD log_pi log_old adv mask loss N eps
+;;; RL_PPO_LOSS_BWD log_pi log_old adv mask dlog_pi N eps
+;;; RL_DPO_LOSS_FWD pi_w ref_w pi_l ref_l loss N beta
+;;; RL_DPO_LOSS_BWD pi_w ref_w pi_l ref_l dpi_w dpi_l N beta
+;;;
+;;; Handles may carry +element_offset. Dimensions describe contiguous row-major
+;;; windows with positive extents. Numeric data have one common f32 or f64 dtype;
+;;; arithmetic uses f64 and rounds on store. Flags may be bool, u8, i32, u32,
+;;; f32 or f64 (nonzero is true); only the PPO mask may be absent (literal 0).
+;;; Outputs are caller owned and must not overlap other writes or any reads.
+;;; Losses and their gradients are unreduced; masked losses/gradients are zero.
+;;; GAE bootstraps with zero at the end of each row. GRPO uses population std
+;;; and writes zero for a constant group, even at eps=0. KL defaults to k3;
+;;; k1 is signed, while k2 and k3 are nonnegative. PPO uses the unclipped
+;;; derivative at a clip boundary. DPO accepts beta=0 (constant loss ln(2)).
+;;; All handles and scalars are validated before any output is written.
+
+(module cpu.rl_grpo
+  (import cpu.rt_iface :as rt)
+  (import ml.math_pure :as math)
+  (import macros :as m)
+  (export register-rl-grpo-verbs!)
+
+  ;; A validated contiguous byte interval, with the element dtype for loads.
+  (struct Span (ptr i64) (end i64) (dtype i64))
+
+  ;; Match the RL protocol's structured parse errors.
+  (def- bad-arity () -> (pair sym any)
+    (rt/err-val "ERR_PARSE" "RL wrong argument count"))
+
+  ;; Distinguish malformed integer tokens from well-formed but invalid dimensions.
+  (def- dimension ((args (list str)) (i i64) (name str)) -> (pair sym any)
+    (let ((r (rt/arg-i64 args i name)))
+      (if (eq (car r) 'ok) r (rt/err-val "ERR_PARSE" (cat "RL invalid integer for " name)))))
+
+  ;; Reject negative, empty, or overflowing logical dimensions before pointer arithmetic.
+  (def- extent ((b i64) (w i64)) -> (pair sym any)
+    (let ((n (rt/shape-numel (list b w))))
+      (if (and (fx> b 0) (fx> w 0) (fx> n 0)) (rt/ok-val n)
+        (rt/err-val "ERR_SHAPE" "RL dimensions must be positive with a representable product"))))
+
+  ;; Check the decimal grammar before conversion; the facade's arg-f64 accepts prefixes.
+  (def- digits-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (digits-end s (fx+ i 1) n) i))
+
+  ;; Skip one optional sign at the start of a mantissa or exponent.
+  (def- skip-sign ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 43) (fx= (byte s i) 45))) (fx+ i 1) i))
+
+  ;; Accept signed decimal/scientific notation, but never a partial token.
+  (def- decimal? ((s str)) -> bool
+    (let* ((n (len s)) (start (skip-sign s 0 n)) (whole (digits-end s start n))
+           (frac (if (and (fx< whole n) (fx= (byte s whole) 46)) (fx+ whole 1) whole))
+           (end (digits-end s frac n)))
+      (and (or (fx> whole start) (fx> end frac))
+           (or (fx= end n)
+               (and (or (fx= (byte s end) 69) (fx= (byte s end) 101))
+                    (let ((e (skip-sign s (fx+ end 1) n)))
+                      (and (fx< e n) (fx= (digits-end s e n) n))))))))
+
+  ;; Parse a finite scalar in its operator's closed nonnegative range.
+  (def- scalar ((args (list str)) (i i64) (name str) (hi f64)) -> (pair sym any)
+    (m/let-ok ((s (rt/arg-str args i name)))
+      (if (not (decimal? s)) (rt/err-val "ERR_PARSE" (cat "RL invalid decimal for " name))
+        (let ((x (f64 s)))
+          (if (and (f64= (f64- x x) 0.0) (not (or (f64< x 0.0) (f64> x hi)))) (rt/ok-val x)
+            (rt/err-val "ERR_INVALID_ARG" (cat "RL scalar out of range: " name)))))))
+
+  ;; Match a floating data dtype (expected=-1 selects either) or a flag dtype.
+  (def- dtype-ok? ((dt i64) (expected i64) (flag bool)) -> bool
+    (cond
+      (flag
+       (or (fx= dt (rt/DT-BOOL)) (fx= dt (rt/DT-U8)) (fx= dt (rt/DT-I32))
+           (fx= dt (rt/DT-U32)) (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64))))
+      ((fx< expected 0) (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64))))
+      (t (fx= dt expected))))
+
+  ;; Translate a checked slot window to byte addresses. Capacity bounds the byte products.
+  (def- span-from-slot ((s rt/TensorSlot) (off i64) (n i64) (dt i64) (flag bool) (name str)) -> (pair sym any)
+    (let* ((base (rt/tensorslot-host-ptr s)) (actual (rt/tensorslot-dtype s)) (cap (rt/tensorslot-numel s)))
+      (cond
+        ((or (rt/tensorslot-is-cuda s) (fx= base 0))
+         (rt/err-val "ERR_INVALID_ARG" (cat "RL expected host tensor: " name)))
+        ((not (dtype-ok? actual dt flag)) (rt/err-val "ERR_DTYPE" (cat "RL unexpected dtype: " name)))
+        ((or (fx> off cap) (fx> n (fx- cap off))) (rt/err-val "ERR_SHAPE" (cat "RL tensor window out of bounds: " name)))
+        (t (let* ((sz (rt/dtype-size actual)) (p (fx+ base (fx* off sz))))
+             (rt/ok-val (make-span p (fx+ p (fx* n sz)) actual)))))))
+
+  ;; Split handle+offset at the single separator, and translate missing slots to stale handles.
+  (def- tensor ((st rt/RtState) (args (list str)) (i i64) (name str) (n i64) (dt i64) (flag bool)) -> (pair sym any) !ffi
+    (m/let-ok ((tok (rt/arg-str args i name)))
+      (let* ((k (string-find tok "+" 0))
+             (h (if (fx< k 0) tok (sub tok 0 k)))
+             (off (if (fx< k 0) "0" (sub tok (fx+ k 1) (len tok)))))
+        (if (and (fx= (digits-end h 0 (len h)) (len h)) (fx= (digits-end off 0 (len off)) (len off)))
+          (let ((ph (rt/arg-u64 (list h) 0 name)) (po (rt/arg-u64 (list off) 0 name)))
+            (if (and (eq (car ph) 'ok) (eq (car po) 'ok))
+              (let ((slot (rt/rt-tensor-get st (cdr ph))))
+                (if (eq (car slot) 'ok) (span-from-slot (cdr slot) (cdr po) n dt flag name)
+                  (rt/err-val "ERR_STALE_HANDLE" (cat "RL invalid tensor handle: " name))))
+              (rt/err-val "ERR_PARSE" (cat "RL invalid handle+offset: " name))))
+          (rt/err-val "ERR_PARSE" (cat "RL invalid handle+offset: " name))))))
+
+  ;; An empty span represents an absent PPO mask and never overlaps a buffer.
+  (def- mask-span ((st rt/RtState) (args (list str)) (n i64)) -> (pair sym any) !ffi
+    (m/let-ok ((tok (rt/arg-str args 3 "mask")))
+      (if (equal tok "0") (rt/ok-val (make-span 0 0 (rt/DT-BOOL)))
+        (tensor st args 3 "mask" n -1 t))))
+
+  ;; Reads may alias one another, but no write may overlap another operand.
+  (def- disjoint? ((out Span) (others (list Span))) -> bool
+    (if (null others) t
+      (let ((s (car others)))
+        (and (or (fx<= (span-end out) (span-ptr s)) (fx<= (span-end s) (span-ptr out)))
+             (disjoint? out (cdr others))))))
+
+  ;; Refuse ambiguous writes before entering a kernel, including partial overlap.
+  (def- check-output ((out Span) (others (list Span))) -> (pair sym any)
+    (if (disjoint? out others) (rt/ok-val 0) (rt/err-val "ERR_INVALID_ARG" "RL tensor windows overlap an output")))
+
+  ;; Widen f32 storage to the shared f64 reference arithmetic.
+  (def- load-float ((s Span) (i i64)) -> f64 !ffi
+    (if (fx= (span-dtype s) (rt/DT-F32)) (ffi-read-f32 (span-ptr s) (fx* 4 i))
+      (ffi-read-f64 (span-ptr s) (fx* 8 i))))
+
+  ;; Round once to the destination dtype.
+  (def- store-float! ((s Span) (i i64) (v f64)) -> i64 !ffi
+    (if (fx= (span-dtype s) (rt/DT-F32)) (ffi-write-f32 (span-ptr s) (fx* 4 i) v)
+      (ffi-write-f64 (span-ptr s) (fx* 8 i) v))
+    0)
+
+  ;; Interpret supported indicator layouts without reading a masked data value.
+  (def- flag? ((s Span) (i i64)) -> bool !ffi
+    (let ((dt (span-dtype s)) (p (span-ptr s)))
+      (cond
+        ((or (fx= dt (rt/DT-BOOL)) (fx= dt (rt/DT-U8))) (not (fx= (ffi-read-u8 p i) 0)))
+        ((or (fx= dt (rt/DT-I32)) (fx= dt (rt/DT-U32))) (not (fx= (ffi-read-i32 p (fx* 4 i)) 0)))
+        (t (not (f64= (load-float s i) 0.0))))))
+
+  ;; One GAE step. A terminal step must not multiply a following NaN by zero.
+  (def- gae-step ((r f64) (v f64) (next f64) (acc f64) (done bool) (gamma f64) (decay f64)) -> f64
+    (let ((delta (f64- r v)))
+      (if (or done (f64= gamma 0.0)) delta
+        (let ((d (f64+ delta (f64* gamma next))))
+          (if (f64= decay 0.0) d (f64+ d (f64* decay acc)))))))
+
+  ;; Walk one trajectory backward, carrying the next value and GAE accumulator.
+  (def- gae-row! ((r Span) (v Span) (done Span) (adv Span) (ret Span) (gamma f64) (decay f64)
+                  (lo i64) (i i64) (next f64) (acc f64)) -> i64 !ffi
+    (if (fx< i lo) 0
+      (let* ((value (load-float v i)) (a (gae-step (load-float r i) value next acc (flag? done i) gamma decay)))
+        (store-float! adv i a)
+        (store-float! ret i (f64+ a value))
+        (gae-row! r v done adv ret gamma decay lo (fx- i 1) value a))))
+
+  ;; Start a fresh backward recurrence for every batch row.
+  (def- gae! ((r Span) (v Span) (done Span) (adv Span) (ret Span) (gamma f64) (decay f64)
+              (lo i64) (width i64) (n i64)) -> i64 !ffi
+    (if (fx= lo n) 0
+      (let ((hi (fx+ lo width)))
+        (gae-row! r v done adv ret gamma decay lo (fx- hi 1) 0.0 0.0)
+        (gae! r v done adv ret gamma decay hi width n))))
+
+  ;; Validate all GAE arguments before writing either result.
+  (def- h-gae ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 9)) (bad-arity)
+      (m/let-ok ((b (dimension args 5 "B")) (w (dimension args 6 "T")) (n (extent b w))
+                 (gamma (scalar args 7 "gamma" 1.0)) (lam (scalar args 8 "lam" 1.0))
+                 (r (tensor st args 0 "rewards" n -1 nil))
+                 (v (tensor st args 1 "values" n (span-dtype r) nil))
+                 (done (tensor st args 2 "dones" n -1 t))
+                 (adv (tensor st args 3 "adv" n (span-dtype r) nil))
+                 (ret (tensor st args 4 "returns" n (span-dtype r) nil))
+                 (_adv (check-output adv (list r v done ret))) (_ret (check-output ret (list r v done))))
+        (rt/ok-val (gae! r v done adv ret gamma (f64* gamma lam) 0 w n)))))
+
+  ;; Find the maximum absolute reward. A nonfinite reward poisons only its group.
+  (def- group-max ((r Span) (i i64) (end i64) (mx f64)) -> f64 !ffi
+    (if (fx= i end) mx
+      (let* ((x (load-float r i)) (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (if (f64= (f64- x x) 0.0)
+          (group-max r (fx+ i 1) end (if (f64> ax mx) ax mx))
+          (f64/ 0.0 0.0)))))
+
+  ;; Power-of-two scaling keeps squared deviations in range without rounding normal inputs.
+  (def- group-scale ((mx f64)) -> f64
+    (let ((bits (u64-and (f64->bits mx) 9218868437227405312)))
+      (cond ((not (f64= mx mx)) mx)
+            ((u64= bits 0) (bits->f64 4503599627370496))
+            (t (bits->f64 bits)))))
+
+  ;; Kahan-sum shifted scaled rewards so a constant row has exactly zero deviation.
+  (def- group-sum ((r Span) (i i64) (end i64) (scale f64) (origin f64) (sum f64) (err f64)) -> f64 !ffi
+    (if (fx= i end) sum
+      (let* ((x (f64- (f64/ (load-float r i) scale) origin))
+             (y (f64- x err)) (next (f64+ sum y)))
+        (group-sum r (fx+ i 1) end scale origin next (f64- (f64- next sum) y)))))
+
+  ;; Accumulate the centered sum of squares without subtracting two moments.
+  (def- group-ssq ((r Span) (i i64) (end i64) (scale f64) (origin f64) (mean f64) (ssq f64)) -> f64 !ffi
+    (if (fx= i end) ssq
+      (let ((d (f64- (f64- (f64/ (load-float r i) scale) origin) mean)))
+        (group-ssq r (fx+ i 1) end scale origin mean (f64+ ssq (f64* d d))))))
+
+  ;; Normalize each reward, with a fallback if scaling epsilon overflows.
+  (def- group-out! ((r Span) (out Span) (i i64) (end i64) (scale f64) (origin f64) (mean f64)
+                    (sd f64) (eps f64) (eps-scaled f64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (let* ((d (f64- (f64- (f64/ (load-float r i) scale) origin) mean))
+             (a (cond ((f64= sd 0.0) 0.0)
+                      ((f64> eps-scaled 1.7976931348623157e308) (f64/ (f64* d scale) eps))
+                      (t (f64/ d (f64+ sd eps-scaled))))))
+        (store-float! out i a)
+        (group-out! r out (fx+ i 1) end scale origin mean sd eps eps-scaled))))
+
+  ;; Compute population moments independently for each contiguous group.
+  (def- grpo! ((r Span) (out Span) (lo i64) (w i64) (n i64) (eps f64)) -> i64 !ffi
+    (if (fx= lo n) 0
+      (let* ((end (fx+ lo w)) (scale (group-scale (group-max r lo end 0.0)))
+             (origin (f64/ (load-float r lo) scale)) (count (f64 w))
+             (mean (f64/ (group-sum r lo end scale origin 0.0 0.0) count))
+             (sd (f64sqrt (f64/ (group-ssq r lo end scale origin mean 0.0) count))))
+        (group-out! r out lo end scale origin mean sd eps (f64/ eps scale))
+        (grpo! r out end w n eps))))
+
+  ;; Validate and normalize a batch of groups.
+  (def- h-grpo ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 5)) (bad-arity)
+      (m/let-ok ((b (dimension args 2 "B")) (w (dimension args 3 "G")) (n (extent b w))
+                 (eps (scalar args 4 "eps" 1.7976931348623157e308))
+                 (r (tensor st args 0 "rewards" n -1 nil))
+                 (out (tensor st args 1 "adv" n (span-dtype r) nil))
+                 (_out (check-output out (list r))))
+        (rt/ok-val (grpo! r out 0 w n eps)))))
+
+  ;; Sum exp(x)-1-x divided by x^2 near zero; each term starts at order x^0.
+  (def- k3-series ((x f64) (k i64) (term f64) (sum f64)) -> f64
+    (let* ((next (f64/ (f64* term x) (f64 k))) (s (f64+ sum next)))
+      (if (f64= s sum) sum (k3-series x (fx+ k 1) next s))))
+
+  ;; Compute Schulman's k3 without cancellation at zero or Inf-Inf at +Inf.
+  (def- kl-k3 ((x f64)) -> f64
+    (cond
+      ((and (f64> x -0.5) (f64< x 0.5)) (f64* x (f64* x (k3-series x 3 0.5 0.5))))
+      ((f64> x 710.0) (math/exp x))
+      (t (f64- (f64- (math/exp x) 1.0) x))))
+
+  ;; Write the chosen pointwise KL estimator; k1 is signed per sample.
+  (def- kl! ((pi Span) (ref Span) (out Span) (mode i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (let ((x (f64- (load-float ref i) (load-float pi i))))
+        (store-float! out i (cond ((fx= mode 1) (f64- 0.0 x)) ((fx= mode 2) (f64* (f64* 0.5 x) x)) (t (kl-k3 x))))
+        (kl! pi ref out mode (fx+ i 1) n))))
+
+  ;; Parse the optional estimator token (default k3).
+  (def- kl-mode ((args (list str)) (count i64)) -> (pair sym any)
+    (if (fx= count 4) (rt/ok-val 3)
+      (m/let-ok ((mode (rt/arg-str args 4 "estimator")))
+        (cond ((equal mode "k1") (rt/ok-val 1)) ((equal mode "k2") (rt/ok-val 2))
+              ((equal mode "k3") (rt/ok-val 3)) (t (rt/err-val "ERR_PARSE" "RL expected k1, k2 or k3"))))))
+
+  ;; Validate the log-probability windows and dispatch the KL estimator.
+  (def- h-kl ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((count (length args)))
+      (if (or (fx= count 4) (fx= count 5))
+        (m/let-ok ((size (dimension args 3 "N")) (n (extent size 1)) (mode (kl-mode args count))
+                   (pi (tensor st args 0 "log_pi" n -1 nil))
+                   (ref (tensor st args 1 "log_ref" n (span-dtype pi) nil))
+                   (out (tensor st args 2 "out" n (span-dtype pi) nil))
+                   (_out (check-output out (list pi ref))))
+          (rt/ok-val (kl! pi ref out mode 0 n)))
+        (bad-arity))))
+
+  ;; Recover a finite product when the standalone ratio underflows or overflows.
+  (def- ratio-times ((delta f64) (ratio f64) (a f64)) -> f64
+    (if (and (or (f64< ratio 2.2250738585072014e-308) (f64> ratio 1.7976931348623157e308))
+             (f64= (f64- a a) 0.0))
+      (if (f64< a 0.0) (f64- 0.0 (math/exp (f64+ delta (math/log (f64- 0.0 a)))))
+        (math/exp (f64+ delta (math/log a))))
+      (f64* ratio a)))
+
+  ;; Clip only on the side that wins the min: high ratios for positive A, low for negative A.
+  (def- ppo-point ((delta f64) (a f64) (lo f64) (hi f64) (back bool)) -> f64
+    (if (f64= a 0.0) 0.0
+      (let ((r (math/exp delta)))
+        (cond ((and (f64> a 0.0) (f64> r hi)) (if back 0.0 (f64* (f64- 0.0 a) hi)))
+              ((and (f64< a 0.0) (f64< r lo)) (if back 0.0 (f64* (f64- 0.0 a) lo)))
+              (t (f64- 0.0 (ratio-times delta r a)))))))
+
+  ;; Mask before even loading the logits, so inactive NaNs never enter the loss or gradient.
+  (def- ppo! ((pi Span) (old Span) (a Span) (mask Span) (out Span) (lo f64) (hi f64)
+              (back bool) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (progn
+        (store-float! out i (if (or (fx= (span-ptr mask) 0) (flag? mask i))
+                            (ppo-point (f64- (load-float pi i) (load-float old i)) (load-float a i) lo hi back) 0.0))
+        (ppo! pi old a mask out lo hi back (fx+ i 1) n))))
+
+  ;; Both PPO verbs use the same validation, clip bounds and pointwise loop.
+  (def- ppo-dispatch ((st rt/RtState) (args (list str)) (back bool)) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 7)) (bad-arity)
+      (m/let-ok ((size (dimension args 5 "N")) (n (extent size 1)) (eps (scalar args 6 "eps" 1.0))
+                 (pi (tensor st args 0 "log_pi" n -1 nil))
+                 (old (tensor st args 1 "log_old" n (span-dtype pi) nil))
+                 (a (tensor st args 2 "adv" n (span-dtype pi) nil)) (mask (mask-span st args n))
+                 (out (tensor st args 4 "out" n (span-dtype pi) nil))
+                 (_out (check-output out (list pi old a mask))))
+        (rt/ok-val (ppo! pi old a mask out (f64- 1.0 eps) (f64+ 1.0 eps) back 0 n)))))
+
+  ;; Unreduced clipped PPO loss.
+  (def- h-ppo-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (ppo-dispatch st args nil))
+
+  ;; Unreduced clipped PPO gradient with respect to log_pi.
+  (def- h-ppo-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (ppo-dispatch st args t))
+
+  ;; Stable softplus(-z), with log1p correction retaining the positive tail of the loss.
+  (def- dpo-loss ((z f64)) -> f64
+    (let* ((neg (f64< z 0.0)) (x (math/exp (if neg z (f64- 0.0 z)))) (u (f64+ 1.0 x))
+           (l (if (f64= u 1.0) x (f64* (math/log u) (f64/ x (f64- u 1.0))))))
+      (if neg (f64- l z) l)))
+
+  ;; Avoid sigmoid underflow before multiplying by a large beta.
+  (def- dpo-grad ((z f64) (beta f64)) -> f64
+    (let ((sig (math/sigmoid (f64- 0.0 z))))
+      (if (and (f64< sig 2.2250738585072014e-308) (f64> beta 1.0))
+        (f64- 0.0 (math/exp (f64- (math/log beta) z)))
+        (f64* (f64- 0.0 beta) sig))))
+
+  ;; Keep a finite scaled margin when a difference overflows before multiplying by beta.
+  (def- dpo-logit ((pw f64) (rw f64) (pl f64) (rl f64) (beta f64)) -> f64
+    (let ((d (f64- (f64- pw rw) (f64- pl rl))))
+      (if (or (f64= (f64- d d) 0.0)
+              (not (and (f64= (f64- pw pw) 0.0) (f64= (f64- rw rw) 0.0)
+                        (f64= (f64- pl pl) 0.0) (f64= (f64- rl rl) 0.0))))
+        (f64* beta d)
+        (let ((w (f64- (f64* 0.25 pw) (f64* 0.25 rw)))
+              (l (f64- (f64* 0.25 pl) (f64* 0.25 rl))))
+          (f64* 4.0 (f64* beta (f64- w l)))))))
+
+  ;; Read paired log-ratios and write either one loss or two opposite gradients.
+  (def- dpo! ((pw Span) (rw Span) (pl Span) (rl Span) (out Span) (out-l Span) (beta f64)
+              (back bool) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (let ((z (if (f64= beta 0.0) 0.0
+                 (dpo-logit (load-float pw i) (load-float rw i) (load-float pl i) (load-float rl i) beta))))
+        (if back
+          (let ((g (dpo-grad z beta)))
+            (store-float! out i g)
+            (store-float! out-l i (f64- 0.0 g)))
+          (store-float! out i (dpo-loss z)))
+        (dpo! pw rw pl rl out out-l beta back (fx+ i 1) n))))
+
+  ;; Validate the paired inputs and forbid overlapping gradients before computing either.
+  (def- dpo-dispatch ((st rt/RtState) (args (list str)) (back bool)) -> (pair sym any) !ffi
+    (let ((ni (if back 6 5)))
+      (if (not (fx= (length args) (fx+ ni 2))) (bad-arity)
+        (m/let-ok ((size (dimension args ni "N")) (n (extent size 1))
+                   (beta (scalar args (fx+ ni 1) "beta" 1.7976931348623157e308))
+                   (pw (tensor st args 0 "pi_w" n -1 nil))
+                   (rw (tensor st args 1 "ref_w" n (span-dtype pw) nil))
+                   (pl (tensor st args 2 "pi_l" n (span-dtype pw) nil))
+                   (rl (tensor st args 3 "ref_l" n (span-dtype pw) nil))
+                   (out (tensor st args 4 "out" n (span-dtype pw) nil))
+                   (_out (check-output out (list pw rw pl rl))))
+          (if back
+            (m/let-ok ((out-l (tensor st args 5 "dpi_l" n (span-dtype pw) nil))
+                       (_out-l (check-output out-l (list pw rw pl rl out))))
+              (rt/ok-val (dpo! pw rw pl rl out out-l beta t 0 n)))
+            (rt/ok-val (dpo! pw rw pl rl out out beta nil 0 n)))))))
+
+  ;; Direct preference optimization loss per pair.
+  (def- h-dpo-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (dpo-dispatch st args nil))
+
+  ;; Direct preference optimization gradients for both policy log-probabilities.
+  (def- h-dpo-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (dpo-dispatch st args t))
+
+  ;; Add the seven exact CPU verb names, retaining any entries already registered.
+  (def register-rl-grpo-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((reg (rt/verb-register! reg "RL_GAE" h-gae))
+           (reg (rt/verb-register! reg "RL_GRPO_ADV" h-grpo))
+           (reg (rt/verb-register! reg "RL_KL_PENALTY" h-kl))
+           (reg (rt/verb-register! reg "RL_PPO_LOSS_FWD" h-ppo-fwd))
+           (reg (rt/verb-register! reg "RL_PPO_LOSS_BWD" h-ppo-bwd))
+           (reg (rt/verb-register! reg "RL_DPO_LOSS_FWD" h-dpo-fwd)))
+      (rt/verb-register! reg "RL_DPO_LOSS_BWD" h-dpo-bwd))))

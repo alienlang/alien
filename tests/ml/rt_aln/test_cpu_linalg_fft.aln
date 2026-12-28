@@ -1,0 +1,672 @@
+;;; Standalone executable suite for cpu.linalg_fft, driven through the frozen verb registry.
+;;; alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/test_cpu_linalg_fft.aln
+;;;   --link-exe <test-bin> --link-lib dl --link-lib pthread --link-lib m
+;;;
+;;; Factorizations are checked by reconstruction and orthogonality, transforms against a direct DFT sum, and
+;;; determinants, eigenvalues and singular values also against num.linalg, which shares no code with the module.
+
+(import cpu.linalg_fft :as lf)
+(import cpu.rt_iface :as rt)
+(import ml.math_pure :as mp)
+(import num.linalg :as nl)
+(import result :as res)
+
+;; The registry and runtime state every check needs.
+(struct Env (reg rt/VerbRegistry) (st rt/RtState))
+
+;; Fails the executable on the first mismatch, naming the case.
+(def- check ((pass bool) (label str)) -> bool
+  (if pass t (error (cat "linalg_fft test failed: " label))))
+
+;; Magnitude.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Smaller of two dimensions.
+(def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; Checks that an error bound holds; a NaN error fails.
+(def- check-small ((err f64) (tol f64) (label str)) -> bool
+  (if (f64< err tol) t (error (cat "linalg_fft test failed: " label ": error " (str err)))))
+
+;; Reconstruction tolerance for a dtype.
+(def- tol-of ((dt i64)) -> f64 (if (fx= dt (rt/DT-F32)) 1e-5 1e-11))
+
+;; The two dtypes under test.
+(def- dtypes () -> (list i64) (list (rt/DT-F32) (rt/DT-F64)))
+
+;; ---- Tensors ----
+
+;; Element i of a float tensor.
+(def- el ((x rt/TensorSlot) (i i64)) -> f64 !ffi
+  (if (fx= (rt/tensorslot-dtype x) (rt/DT-F32))
+    (ffi-read-f32 (rt/tensorslot-host-ptr x) (fx* i 4))
+    (ffi-read-f64 (rt/tensorslot-host-ptr x) (fx* i 8))))
+
+;; Stores element i of a float tensor.
+(def- el! ((x rt/TensorSlot) (i i64) (v f64)) -> i64 !ffi
+  (progn
+    (if (fx= (rt/tensorslot-dtype x) (rt/DT-F32))
+      (ffi-write-f32 (rt/tensorslot-host-ptr x) (fx* i 4) v)
+      (ffi-write-f64 (rt/tensorslot-host-ptr x) (fx* i 8) v))
+    0))
+
+;; Writes f(i) to every element from i on.
+(def- fill! ((x rt/TensorSlot) (i i64) (f (fn (i64) f64 !ffi))) -> rt/TensorSlot !ffi
+  (if (fx>= i (rt/tensorslot-numel x)) x (progn (el! x i (f i)) (fill! x (fx+ i 1) f))))
+
+;; Allocates a zeroed tensor.
+(def- zeros ((e Env) (dt i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (let ((r (rt/rt-tensor-alloc! (env-st e) dt shape nil)))
+    (check (eq (car r) 'ok) "tensor allocation")
+    (cdr r)))
+
+;; Writes a list of values from element i on.
+(def- write-list! ((x rt/TensorSlot) (i i64) (vs (list f64))) -> rt/TensorSlot !ffi
+  (if (null vs) x (progn (el! x i (car vs)) (write-list! x (fx+ i 1) (cdr vs)))))
+
+;; A tensor holding the given values.
+(def- tensor ((e Env) (dt i64) (shape (list i64)) (vs (list f64))) -> rt/TensorSlot !ffi
+  (write-list! (zeros e dt shape) 0 vs))
+
+;; Reproducible noise in [-1, 1) from a multiplicative hash of seed and i.
+(def- noise ((seed i64) (i i64)) -> f64
+  (let* ((a (fxmod (fx* (fx+ (fx* seed 7919) (fx+ i 1)) 48271) 2147483647))
+         (b (fxmod (fx* (fxor a (fxshr a 11)) 69621) 2147483647)))
+    (f64- (f64/ (f64 b) 1073741823.5) 1.0)))
+
+;; A tensor of noise.
+(def- random ((e Env) (dt i64) (shape (list i64)) (seed i64)) -> rt/TensorSlot !ffi
+  (fill! (zeros e dt shape) 0 (lambda (i) (noise seed i))))
+
+;; Decimal handle, as it travels in verb arguments.
+(def- h ((x rt/TensorSlot)) -> str (str (rt/tensorslot-handle x)))
+
+;; Looks up a returned handle.
+(def- slot-of ((e Env) (handle i64)) -> rt/TensorSlot !ffi
+  (cdr (rt/rt-tensor-get (env-st e) handle)))
+
+;; Number of live tensors, for leak checks.
+(def- live ((e Env)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw (env-st e)) 8))
+
+;; Dispatches a verb that must succeed and returns its raw payload.
+(def- run ((e Env) (verb str) (args (list str))) -> any (!ffi !dyn)
+  (let ((r (rt/verb-dispatch (env-reg e) (env-st e) verb args)))
+    (if (eq (car r) 'ok) (cdr r) (error (cat verb " failed: " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r)))))))
+
+;; The only output of a verb.
+(def- run1 ((e Env) (verb str) (args (list str))) -> rt/TensorSlot (!ffi !dyn) (slot-of e (run e verb args)))
+
+;; Tensors behind a list of handles.
+(def- slots-of ((e Env) (hs (list i64))) -> (list rt/TensorSlot) !ffi
+  (if (null hs) (list) (cons (slot-of e (car hs)) (slots-of e (cdr hs)))))
+
+;; All outputs of a verb that has several.
+(def- run-all ((e Env) (verb str) (args (list str))) -> (list rt/TensorSlot) (!ffi !dyn) (slots-of e (run e verb args)))
+
+;; A verb must fail with this code and leave no tensor behind.
+(def- expect-error ((e Env) (verb str) (args (list str)) (code str)) -> bool (!ffi !dyn)
+  (let* ((before (live e)) (r (rt/verb-dispatch (env-reg e) (env-st e) verb args)))
+    (check (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code)) (cat verb " should fail with " code))
+    (check (fx= (live e) before) (cat verb " leaked an output"))))
+
+;; ---- Error norms ----
+
+;; Sum of f(k) for k < n.
+(def- total ((k i64) (n i64) (acc f64) (f (fn (i64) f64 !ffi))) -> f64 !ffi
+  (if (fx>= k n) acc (total (fx+ k 1) n (f64+ acc (f k)) f)))
+
+;; Largest |f(i, j)| over an m by n grid, or NaN when any entry is NaN.
+(def- worst ((ij i64) (m i64) (n i64) (acc f64) (f (fn (i64 i64) f64 !ffi))) -> f64 !ffi
+  (if (fx>= ij (fx* m n))
+    acc
+    (let ((v (fabs (f (fx/ ij n) (fxmod ij n)))))
+      (if (f64= v v) (worst (fx+ ij 1) m n (if (f64> v acc) v acc) f) v))))
+
+;; Identity matrix entry.
+(def- delta ((i i64) (j i64)) -> f64 (if (fx= i j) 1.0 0.0))
+
+;; Largest entry of a - p q for matrix b of a batch, with p m by k and q k by n.
+(def- product-error ((a rt/TensorSlot) (p rt/TensorSlot) (q rt/TensorSlot) (b i64) (m i64) (k i64) (n i64)) -> f64 !ffi
+  (worst 0 m n 0.0
+    (lambda (i j)
+      (f64- (el a (fx+ (fx* (fx+ (fx* b m) i) n) j))
+            (total 0 k 0.0
+              (lambda (l)
+                (f64* (el p (fx+ (fx* (fx+ (fx* b m) i) k) l)) (el q (fx+ (fx* (fx+ (fx* b k) l) n) j)))))))))
+
+;; Largest entry of Q^T Q - I over the k columns of an m by k matrix.
+(def- column-error ((q rt/TensorSlot) (b i64) (m i64) (k i64)) -> f64 !ffi
+  (worst 0 k k 0.0
+    (lambda (i j)
+      (f64- (total 0 m 0.0
+              (lambda (l)
+                (let ((row (fx* (fx+ (fx* b m) l) k))) (f64* (el q (fx+ row i)) (el q (fx+ row j))))))
+            (delta i j)))))
+
+;; Largest entry of Q Q^T - I over the k rows of a k by n matrix.
+(def- row-error ((q rt/TensorSlot) (b i64) (k i64) (n i64)) -> f64 !ffi
+  (worst 0 k k 0.0
+    (lambda (i j)
+      (f64- (total 0 n 0.0
+              (lambda (l)
+                (f64* (el q (fx+ (fx* (fx+ (fx* b k) i) n) l)) (el q (fx+ (fx* (fx+ (fx* b k) j) n) l)))))
+            (delta i j)))))
+
+;; Largest elementwise difference of two tensors.
+(def- diff ((a rt/TensorSlot) (b rt/TensorSlot)) -> f64 !ffi
+  (progn
+    (check (equal (rt/tensorslot-shape a) (rt/tensorslot-shape b)) "shapes differ")
+    (worst 0 1 (rt/tensorslot-numel a) 0.0 (lambda (_i j) (f64- (el a j) (el b j))))))
+
+;; ---- Linear algebra ----
+
+;; A batch of two well-conditioned symmetric positive definite matrices, G G^T / n + I.
+(def- spd ((e Env) (dt i64) (n i64) (seed i64)) -> rt/TensorSlot !ffi
+  (fill! (zeros e dt (list 2 n n)) 0
+    (lambda (at)
+      (let* ((b (fx/ at (fx* n n))) (i (fxmod (fx/ at n) n)) (j (fxmod at n)))
+        (f64+ (delta i j)
+              (f64/ (total 0 n 0.0
+                      (lambda (k) (f64* (noise (fx+ seed b) (fx+ (fx* i n) k)) (noise (fx+ seed b) (fx+ (fx* j n) k)))))
+                    (f64 n)))))))
+
+;; A batch of two exactly symmetric indefinite matrices.
+(def- symmetric ((e Env) (dt i64) (n i64) (seed i64)) -> rt/TensorSlot !ffi
+  (fill! (zeros e dt (list 2 n n)) 0
+    (lambda (at)
+      (let* ((b (fx/ at (fx* n n))) (i (fxmod (fx/ at n) n)) (j (fxmod at n)))
+        (noise (fx+ seed b) (fx+ (fx* (imin i j) n) (fx- (fx+ i j) (imin i j))))))))
+
+;; Noise plus a dominant diagonal, so that solutions are well determined.
+(def- dominant ((e Env) (dt i64) (n i64) (seed i64)) -> rt/TensorSlot !ffi
+  (fill! (zeros e dt (list 2 n n)) 0
+    (lambda (at)
+      (let ((i (fxmod (fx/ at n) n)) (j (fxmod at n))) (f64+ (noise seed at) (f64* 3.0 (delta i j)))))))
+
+;; Cholesky factors reconstruct a, from either side, and are strictly triangular.
+(def- check-cholesky ((e Env) (dt i64) (n i64)) -> bool (!ffi !dyn)
+  (let* ((a (spd e dt n 11))
+         (l (run1 e "LINALG_CHOLESKY" (list (h a))))
+         (u (run1 e "LINALG_CHOLESKY" (list (h a) "1")))
+         (tr (fn-transpose e l n))
+         (what (cat "cholesky " (rt/dtype-to-str dt) " n=" (str n))))
+    (check-small (f64+ (product-error a l tr 0 n n n) (product-error a l tr 1 n n n)) (tol-of dt) (cat what " L L^T = A"))
+    (check-small (diff u tr) 1e-300 (cat what " upper factor is the transpose"))
+    (check-small (worst 0 n n 0.0 (lambda (i j) (if (fx< i j) (el l (fx+ (fx* i n) j)) 0.0))) 1e-300 (cat what " is lower"))))
+
+;; Transposes each matrix of a square batch of two.
+(def- fn-transpose ((e Env) (a rt/TensorSlot) (n i64)) -> rt/TensorSlot !ffi
+  (fill! (zeros e (rt/tensorslot-dtype a) (list 2 n n)) 0
+    (lambda (at)
+      (let ((base (fx* (fx/ at (fx* n n)) (fx* n n))) (i (fxmod (fx/ at n) n)) (j (fxmod at n)))
+        (el a (fx+ base (fx+ (fx* j n) i)))))))
+
+;; Rejections: indefinite, semidefinite up to rounding, asymmetric, not finite, and not square.
+(def- check-cholesky-errors ((e Env) (dt i64)) -> bool (!ffi !dyn)
+  (progn
+    (expect-error e "LINALG_CHOLESKY" (list (h (tensor e dt (list 2 2) (list 1.0 2.0 2.0 1.0)))) "ERR_NOT_SPD")
+    (expect-error e "LINALG_CHOLESKY" (list (h (tensor e dt (list 1 1) (list -1.0)))) "ERR_NOT_SPD")
+    (expect-error e "LINALG_CHOLESKY" (list (h (tensor e dt (list 2 2) (list 0.0 0.0 0.0 0.0)))) "ERR_NOT_SPD")
+    (expect-error e "LINALG_CHOLESKY"
+      (list (h (tensor e dt (list 3 3) (list 1.0 3.0 7.0 3.0 9.0 21.0 7.0 21.0 49.0)))) "ERR_NOT_SPD")
+    (expect-error e "LINALG_CHOLESKY"
+      (list (h (tensor e dt (list 2 2 2) (list 1.0 0.0 0.0 1.0 1.0 2.0 2.0 1.0)))) "ERR_NOT_SPD")
+    (expect-error e "LINALG_CHOLESKY" (list (h (tensor e dt (list 2 2) (list 4.0 1.0 0.0 4.0)))) "ERR_INVALID_ARG")
+    (expect-error e "LINALG_CHOLESKY" (list (h (tensor e dt (list 1 1) (list (f64 "nan"))))) "ERR_INVALID_ARG")
+    (expect-error e "LINALG_CHOLESKY" (list (h (zeros e dt (list 2 3)))) "ERR_SHAPE")
+    (expect-error e "LINALG_CHOLESKY" (list (h (zeros e dt (list 0 0)))) "ERR_SHAPE")
+    (expect-error e "LINALG_CHOLESKY" (list (h (zeros e dt (list 4)))) "ERR_SHAPE")))
+
+;; Reproducible integer in [-8, 7] for row i and column j of a 6 by 6 matrix, plus a dominant diagonal.
+(def- digit ((seed i64) (i i64) (j i64)) -> f64
+  (f64+ (f64* 30.0 (delta i j)) (f64-floor (f64* 8.0 (noise seed (fx+ (fx* i 6) j))))))
+
+;; Integer matrices with an exact rank of n - 1 and a well-conditioned leading block, whose last pivot is pure
+;; rounding error of either sign. The Gram matrix of the first n - 1 columns is semidefinite; the plain matrix repeats a sum of two rows.
+(def- check-rank-deficient ((e Env) (dt i64) (seed i64)) -> bool (!ffi !dyn)
+  (if (fx= seed 40)
+    t
+    (let* ((n 6)
+           (gram (fill! (zeros e dt (list n n)) 0
+                   (lambda (at) (total 0 (fx- n 1) 0.0 (lambda (k) (f64* (digit seed (fx/ at n) k) (digit seed (fxmod at n) k)))))))
+           (rows (fill! (zeros e dt (list n n)) 0
+                   (lambda (at)
+                     (let ((i (fx/ at n)) (j (fxmod at n))) (if (fx= i 5) (f64+ (digit seed 0 j) (digit seed 3 j)) (digit seed i j)))))))
+      (expect-error e "LINALG_CHOLESKY" (list (h gram)) "ERR_NOT_SPD")
+      (expect-error e "LINALG_INV" (list (h rows)) "ERR_SINGULAR")
+      (check-rank-deficient e dt (fx+ seed 1)))))
+
+;; Largest entry of op(T) x - b, where T is the triangle of a that the flags select.
+(def- triangular-error ((a rt/TensorSlot) (x rt/TensorSlot) (b rt/TensorSlot) (n i64) (k i64)
+                        (upper bool) (trans bool) (unit bool)) -> f64 !ffi
+  (worst 0 (fx* 2 n) k 0.0
+    (lambda (row c)
+      (let ((base (fx* (fx/ row n) n)) (i (fxmod row n)))
+        (f64- (total 0 n 0.0
+                (lambda (j)
+                  (let* ((r (if trans j i)) (s (if trans i j))
+                         (v (cond
+                              ((fx= r s) (if unit 1.0 (el a (fx+ (fx* (fx+ base r) n) s))))
+                              ((if upper (fx< r s) (fx> r s)) (el a (fx+ (fx* (fx+ base r) n) s)))
+                              (t 0.0))))
+                    (f64* v (el x (fx+ (fx* (fx+ base j) k) c))))))
+              (el b (fx+ (fx* row k) c)))))))
+
+;; All eight flag combinations, with NaN planted in the triangle that must not be read.
+(def- check-triangular ((e Env) (dt i64) (n i64) (code i64)) -> bool (!ffi !dyn)
+  (if (fx= code 8)
+    t
+    (let* ((upper (fx= (fxand code 1) 1)) (trans (fx= (fxand code 2) 2)) (unit (fx= (fxand code 4) 4))
+           (a0 (dominant e dt n 21))
+           (a (fill! (zeros e dt (list 2 n n)) 0
+                (lambda (at)
+                  (let ((i (fxmod (fx/ at n) n)) (j (fxmod at n)))
+                    (cond
+                      ((or (if upper (fx> i j) (fx< i j)) (and unit (fx= i j))) (f64 "nan"))
+                      ((fx= i j) (el a0 at))
+                      (t (f64* 0.25 (el a0 at))))))))
+           (b (random e dt (list 2 n 3) 22))
+           (flag (lambda ((x bool)) -> str (if x "1" "0")))
+           (x (run1 e "LINALG_TRIANGULAR_SOLVE" (list (h a) (h b) (flag upper) (flag trans) (flag unit)))))
+      (check-small (triangular-error a x b n 3 upper trans unit) (tol-of dt)
+        (cat "triangular solve " (rt/dtype-to-str dt) " n=" (str n) " flags=" (str code)))
+      (check-triangular e dt n (fx+ code 1)))))
+
+;; LU solves, for matrix and vector right-hand sides, and the inverse from both sides.
+(def- check-lu ((e Env) (dt i64) (n i64)) -> bool (!ffi !dyn)
+  (let* ((a (dominant e dt n 31)) (b (random e dt (list 2 n 3) 32)) (v (random e dt (list 2 n) 33)) (tol (tol-of dt))
+         (x (run1 e "LINALG_LU_SOLVE" (list (h a) (h b))))
+         (y (run1 e "LINALG_LU_SOLVE" (list (h a) (h v))))
+         (inv (run1 e "LINALG_INV" (list (h a))))
+         (eye (fill! (zeros e dt (list 2 n n)) 0 (lambda (at) (delta (fxmod (fx/ at n) n) (fxmod at n)))))
+         (what (cat (rt/dtype-to-str dt) " n=" (str n))))
+    (check-small (product-error b a x 0 n n 3) tol (cat "LU solve " what))
+    (check-small (product-error b a x 1 n n 3) tol (cat "LU solve, second matrix " what))
+    (check (equal (rt/tensorslot-shape y) (list 2 n)) "vector solution keeps its shape")
+    (check-small (product-error v a y 1 n n 1) tol (cat "LU solve, vector " what))
+    (check-small (product-error eye a inv 1 n n n) tol (cat "A inv(A) = I " what))
+    (check-small (product-error eye inv a 0 n n n) tol (cat "inv(A) A = I " what))))
+
+;; Pivoting, singular matrices, extreme scales that are not singular, and mismatched operands.
+(def- check-lu-edges ((e Env) (dt i64)) -> bool (!ffi !dyn)
+  (let* ((perm (tensor e dt (list 2 2) (list 0.0 2.0 4.0 0.0)))
+         (b (tensor e dt (list 2) (list 6.0 8.0)))
+         (sing2 (tensor e dt (list 2 2) (list 1.0 2.0 2.0 4.0)))
+         (sing3 (tensor e dt (list 3 3) (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0)))
+         (scaled (tensor e dt (list 2 2) (list 1e30 0.0 0.0 1e-30)))
+         (shear (tensor e dt (list 2 2) (list 1.0 1e20 0.0 1.0)))
+         (x (run1 e "LINALG_LU_SOLVE" (list (h perm) (h b))))
+         (si (run1 e "LINALG_INV" (list (h scaled))))
+         (hi (run1 e "LINALG_INV" (list (h shear)))))
+    (check (and (f64= (el x 0) 2.0) (f64= (el x 1) 3.0)) "a zero leading pivot needs a row exchange")
+    (check-small (fabs (f64- (f64* (el si 3) 1e-30) 1.0)) 1e-6 "badly scaled diagonal is not singular")
+    (check-small (fabs (f64+ (f64/ (el hi 1) 1e20) 1.0)) 1e-6 "large off-diagonal is not singular")
+    (expect-error e "LINALG_LU_SOLVE" (list (h sing2) (h b)) "ERR_SINGULAR")
+    (expect-error e "LINALG_INV" (list (h sing2)) "ERR_SINGULAR")
+    (check (f64= (el (run1 e "LINALG_DET" (list (h sing2))) 0) 0.0) "singular LU determinant is zero")
+    (expect-error e "LINALG_INV" (list (h sing3)) "ERR_SINGULAR")
+    (expect-error e "LINALG_INV" (list (h (zeros e dt (list 3 3)))) "ERR_SINGULAR")
+    (expect-error e "LINALG_TRIANGULAR_SOLVE" (list (h (tensor e dt (list 2 2) (list 1.0 0.0 5.0 0.0))) (h b)) "ERR_SINGULAR")
+    (expect-error e "LINALG_TRIANGULAR_SOLVE" (list (h perm) (h b) "2") "ERR_INVALID_ARG")
+    (expect-error e "LINALG_LU_SOLVE" (list (h sing3) (h b)) "ERR_SHAPE")
+    (expect-error e "LINALG_LU_SOLVE" (list (h perm)) "ERR_INVALID_ARG")
+    (expect-error e "LINALG_LU_SOLVE" (list (h perm) "999999") "ERR_NOT_FOUND")
+    (expect-error e "LINALG_INV" (list (h (zeros e (rt/DT-I32) (list 2 2)))) "ERR_DTYPE")
+    (expect-error e "LINALG_LU_SOLVE" (list (h perm) (h (zeros e (if (fx= dt 0) 1 0) (list 2)))) "ERR_DTYPE")))
+
+;; The second unscaled LU pivot overflows, but the solve and all four inverse lanes fit.
+(def- check-lu-overflow ((e Env)) -> bool (!ffi !dyn)
+  (let* ((dt (rt/DT-F64)) (a (tensor e dt (list 2 2) (list 1e308 1e308 1e308 -1e308)))
+         (b (tensor e dt (list 2) (list 1e308 0.0)))
+         (x (run1 e "LINALG_LU_SOLVE" (list (h a) (h b))))
+         (inv (run1 e "LINALG_INV" (list (h a))))
+         (d (run1 e "LINALG_DET" (list (h a)))))
+    (check (and (f64= (el x 0) 0.5) (f64= (el x 1) 0.5)) "overflow-safe solve is exactly (0.5, 0.5)")
+    (check (f64= (el d 0) (f64/ -1.0 0.0)) "out-of-range determinant rounds to negative infinity")
+    (check-small (worst 0 2 2 0.0
+                   (lambda (i j)
+                     (f64- (f64* (el inv (fx+ (fx* i 2) j)) 1e308) (if (fx= (fx+ i j) 2) -0.5 0.5))))
+                 1e-14 "overflow-safe inverse, including subnormal entries")
+    (let* ((wide (tensor e dt (list 2 2) (list 8.98846567431158e307 0.0 0.0 0.125)))
+           (wi (run1 e "LINALG_INV" (list (h wide))))
+           (mixed (tensor e dt (list 3 3) (list 1e308 1e308 0.0 1e308 -1e308 0.0 0.0 0.0 1e-100)))
+           (rhs (tensor e dt (list 3) (list 1e308 0.0 2e-100)))
+           (mx (run1 e "LINALG_LU_SOLVE" (list (h mixed) (h rhs)))))
+      (check (f64= (el wi 3) 8.0) "scaling A must not introduce overflow in a finite inverse")
+      (check-small (fabs (f64- (el mx 1) 0.5)) 1e-14 "moderate scaling prevents pivot overflow")
+      (check-small (fabs (f64- (el mx 2) 2.0)) 1e-14 "moderate scaling preserves a small independent pivot"))))
+
+;; A subnormal row must not limit scaling of the large block; its reciprocal may or may not fit.
+(def- check-lu-mixed-scale ((e Env)) -> bool (!ffi !dyn)
+  (let* ((dt (rt/DT-F64)) (tiny 1e-310) (big 1e308)
+         (a (tensor e dt (list 3 3) (list big big 0.0 big (f64- 0.0 big) 0.0 0.0 0.0 tiny)))
+         (b (tensor e dt (list 3) (list big 0.0 tiny)))
+         (x (run1 e "LINALG_LU_SOLVE" (list (h a) (h b))))
+         (d (run1 e "LINALG_DET" (list (h a)))))
+    (check (and (f64= (el x 0) 0.5) (f64= (el x 1) 0.5) (f64= (el x 2) 1.0)) "mixed-scale solve is exactly (0.5, 0.5, 1.0)")
+    (check-small (fabs (f64- (f64/ (el d 0) -2e306) 1.0)) 1e-14 "mixed-scale determinant is finite and near -2e306")
+    (expect-error e "LINALG_INV" (list (h a)) "ERR_NONFINITE")
+    (let* ((safe (tensor e dt (list 3 3) (list 0.0 0.0 8e-309 big big 0.0 big (f64- 0.0 big) 0.0)))
+           (inv (run1 e "LINALG_INV" (list (h safe))))
+           (eye (tensor e dt (list 3 3) (list 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0))))
+      (check-small (product-error eye safe inv 0 3 3 3) 1e-14 "mixed-scale inverse with a finite reciprocal and row exchanges"))))
+
+;; Row scaling alone would erase the small column before pivot selection.
+(def- check-lu-mixed-columns ((e Env)) -> bool (!ffi !dyn)
+  (let* ((dt (rt/DT-F64)) (a (tensor e dt (list 2 2) (list 1e300 1e-300 1e300 -1e-300)))
+         (b (tensor e dt (list 2) (list 1e-300 -1e-300)))
+         (x (run1 e "LINALG_LU_SOLVE" (list (h a) (h b))))
+         (d (run1 e "LINALG_DET" (list (h a))))
+         (inv (run1 e "LINALG_INV" (list (h a)))))
+    (check (and (f64= (el x 0) 0.0) (f64= (el x 1) 1.0)) "mixed-column solve is exactly (0, 1)")
+    (check-small (fabs (f64+ (el d 0) 2.0)) 1e-14 "mixed-column determinant is near -2")
+    (check-small (worst 0 2 2 0.0
+                   (lambda (i j)
+                     (f64- (f64* (el inv (fx+ (fx* i 2) j)) (if (fx= i 0) 1e300 1e-300))
+                           (if (fx= (fx+ i j) 2) -0.5 0.5))))
+                 1e-14 "mixed-column inverse restores each output row's exponent")))
+
+;; An enormous RHS overflows if row-scaled directly. A wide RHS must also keep its representable tiny entries.
+(def- check-lu-rhs-scale ((e Env)) -> bool (!ffi !dyn)
+  (let* ((dt (rt/DT-F64)) (a (tensor e dt (list 2 2) (list 0.5 0.5 0.5 -0.5)))
+         (b (tensor e dt (list 2) (list 1.7e308 0.0)))
+         (x (run1 e "LINALG_LU_SOLVE" (list (h a) (h b))))
+         (d (run1 e "LINALG_DET" (list (h a))))
+         (inv (run1 e "LINALG_INV" (list (h a))))
+         (identity (tensor e dt (list 2 2) (list 1.0 0.0 0.0 1.0)))
+         (wide (tensor e dt (list 2) (list 1.7e308 1e-310)))
+         (wx (run1 e "LINALG_LU_SOLVE" (list (h identity) (h wide)))))
+    (check (and (f64= (el x 0) (el b 0)) (f64= (el x 1) (el b 0))) "large RHS solve is exactly (1.7e308, 1.7e308)")
+    (check (f64= (el d 0) -0.5) "half-scale determinant is exactly -0.5")
+    (check (and (f64= (el inv 0) 1.0) (f64= (el inv 1) 1.0) (f64= (el inv 2) 1.0) (f64= (el inv 3) -1.0))
+      "half-scale inverse is exact")
+    (check (and (f64= (el wx 0) (el wide 0)) (f64= (el wx 1) (el wide 1))) "wide identity solve preserves both RHS entries")))
+
+;; A result that overflows f64 or narrows to infinity in f32 must not publish an output.
+(def- check-lu-nonfinite ((e Env)) -> bool (!ffi !dyn)
+  (let* ((dt (rt/DT-F64))
+         (lower (tensor e dt (list 2 2) (list 1.0 0.0 1.0 1.0)))
+         (half-pivot (tensor e dt (list 2 2) (list 1.0 0.0 1.0 0.5)))
+         (b1 (tensor e dt (list 2) (list 1e308 -1e308)))
+         (b2 (tensor e dt (list 2) (list 0.0 1e308)))
+         (small32 (tensor e (rt/DT-F32) (list 1 1) (list 1e-40))))
+    (expect-error e "LINALG_LU_SOLVE" (list (h lower) (h b1)) "ERR_NONFINITE")
+    (expect-error e "LINALG_LU_SOLVE" (list (h half-pivot) (h b2)) "ERR_NONFINITE")
+    (expect-error e "LINALG_INV" (list (h small32)) "ERR_NONFINITE")))
+
+;; Thin QR of one batch of two: orthonormal Q, upper triangular R, and Q R = A relative to the scale of A.
+(def- check-qr ((e Env) (a rt/TensorSlot) (m i64) (n i64) (scale f64) (label str)) -> bool (!ffi !dyn)
+  (let* ((k (imin m n)) (qr (run-all e "LINALG_QR" (list (h a)))) (q (car qr)) (r (cadr qr)) (tol (tol-of (rt/tensorslot-dtype a))))
+    (check (and (equal (rt/tensorslot-shape q) (list 2 m k)) (equal (rt/tensorslot-shape r) (list 2 k n))) (cat label " QR shapes"))
+    (check-small (f64/ (f64+ (product-error a q r 0 m k n) (product-error a q r 1 m k n)) scale) tol (cat label " Q R = A"))
+    (check-small (f64+ (column-error q 0 m k) (column-error q 1 m k)) tol (cat label " Q^T Q = I"))
+    (check-small (worst 0 k n 0.0 (lambda (i j) (if (fx> i j) (el r (fx+ (fx* i n) j)) 0.0))) 1e-300 (cat label " R is upper"))))
+
+;; Tensor data as an f64 vector, for the reference library.
+(def- as-vec ((x rt/TensorSlot) (i i64) (left i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx= left 0) acc (as-vec x i (fx- left 1) (cons (el x (fx+ i (fx- left 1))) acc))))
+
+;; Matrix b of a tensor as a num.linalg matrix.
+(def- reference ((x rt/TensorSlot) (b i64) (m i64) (n i64)) -> any !ffi
+  (nl/make-matrix m n (f64-vec-from-list (as-vec x (fx* b (fx* m n)) (fx* m n) (list)))))
+
+;; Unwraps a reference result.
+(def- must ((r any)) -> any
+  (match r ((res/Ok v) v) ((res/Err msg) (error msg))))
+
+;; Entry (i, j) scaled by s[j], which turns an orthogonal factor into the left side of a reconstruction.
+(def- scale-columns ((e Env) (q rt/TensorSlot) (s rt/TensorSlot) (m i64) (k i64)) -> rt/TensorSlot !ffi
+  (fill! (zeros e (rt/DT-F64) (list 2 m k)) 0
+    (lambda (at) (f64* (el q at) (el s (fx+ (fx* (fx/ at (fx* m k)) k) (fxmod at k)))))))
+
+;; True when sign * x never decreases within either half of a batch of two.
+(def- sorted? ((x rt/TensorSlot) (k i64) (sign f64) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= i (fx* 2 k)) t)
+    ((and (fx> (fxmod i k) 0) (f64< (f64* sign (el x i)) (f64* sign (el x (fx- i 1))))) nil)
+    (t (sorted? x k sign (fx+ i 1)))))
+
+;; Eigendecomposition of a batch of two: order, orthogonality, reconstruction, and the reference spectrum.
+(def- check-eigh ((e Env) (a rt/TensorSlot) (n i64) (scale f64) (label str)) -> bool (!ffi !dyn)
+  (let* ((wq (run-all e "LINALG_EIGH" (list (h a)))) (w (car wq)) (q (cadr wq)) (tol (tol-of (rt/tensorslot-dtype a)))
+         (qw (scale-columns e q w n n)) (qt (fn-transpose e q n))
+         (ref (nl/symeigresult-values (must (nl/sym-eig (reference a 1 n n))))))
+    (check (sorted? w n 1.0 0) (cat label " eigenvalues ascend"))
+    (check-small (f64+ (column-error q 0 n n) (column-error q 1 n n)) tol (cat label " eigenvectors are orthonormal"))
+    (check-small (f64/ (f64+ (product-error a qw qt 0 n n n) (product-error a qw qt 1 n n n)) scale) tol
+      (cat label " Q diag(w) Q^T = A"))
+    (check-small (f64/ (worst 0 1 n 0.0 (lambda (_i j) (f64- (el w (fx+ n j)) (f64-vec-ref ref j)))) scale) tol
+      (cat label " eigenvalues match num.linalg"))))
+
+;; Thin SVD of a batch of two: order, sign, orthogonality on both sides, reconstruction, and reference values.
+(def- check-svd ((e Env) (a rt/TensorSlot) (m i64) (n i64) (scale f64) (label str)) -> bool (!ffi !dyn)
+  (let* ((k (imin m n)) (usv (run-all e "LINALG_SVD" (list (h a)))) (u (nth 0 usv)) (s (nth 1 usv)) (vt (nth 2 usv))
+         (tol (tol-of (rt/tensorslot-dtype a))) (us (scale-columns e u s m k))
+         (ref (nl/svdresult-s (must (nl/svd (reference a 1 m n))))))
+    (check (and (equal (rt/tensorslot-shape u) (list 2 m k)) (equal (rt/tensorslot-shape vt) (list 2 k n))) (cat label " SVD shapes"))
+    (check (and (sorted? s k -1.0 0) (not (f64< (el s (fx- k 1)) 0.0))) (cat label " singular values descend to >= 0"))
+    (check-small (f64+ (column-error u 0 m k) (column-error u 1 m k)) tol (cat label " U^T U = I"))
+    (check-small (f64+ (row-error vt 0 k n) (row-error vt 1 k n)) tol (cat label " V^T V = I"))
+    (check-small (f64/ (f64+ (product-error a us vt 0 m k n) (product-error a us vt 1 m k n)) scale) tol
+      (cat label " U diag(s) V^T = A"))
+    (check-small (f64/ (worst 0 1 k 0.0 (lambda (_i j) (f64- (el s (fx+ k j)) (f64-vec-ref ref j)))) scale) tol
+      (cat label " singular values match num.linalg"))))
+
+;; Runs QR and SVD on noise, a rank-one matrix, zero, and an extreme scale, for each shape.
+(def- check-shapes ((e Env) (dt i64) (shapes (list (pair i64 i64)))) -> bool (!ffi !dyn)
+  (if (null shapes)
+    t
+    (let* ((m (car (car shapes))) (n (cdr (car shapes))) (shape (list 2 m n)) (what (cat (rt/dtype-to-str dt) " " (str m) "x" (str n)))
+           (a (random e dt shape 41))
+           (one (fill! (zeros e dt shape) 0 (lambda (at) (f64* (noise 42 (fx/ at n)) (noise 43 (fxmod at n))))))
+           (big (if (fx= dt (rt/DT-F32)) 1e30 1e250))
+           (huge (fill! (zeros e dt shape) 0 (lambda (at) (f64* big (noise 44 at)))))
+           (zero (zeros e dt shape)))
+      (check-qr e a m n 1.0 what)
+      (check-qr e one m n 1.0 (cat what " rank one"))
+      (check-qr e zero m n 1.0 (cat what " zero"))
+      (check-qr e huge m n big (cat what " huge"))
+      (check-svd e a m n 1.0 what)
+      (check-svd e one m n 1.0 (cat what " rank one"))
+      (check-svd e zero m n 1.0 (cat what " zero"))
+      (check-svd e huge m n big (cat what " huge"))
+      (check-shapes e dt (cdr shapes)))))
+
+;; Known spectra, repeated eigenvalues, extreme scales, and rejected inputs.
+(def- check-eigh-cases ((e Env) (dt i64) (sizes (list i64))) -> bool (!ffi !dyn)
+  (if (null sizes)
+    (let* ((w (car (run-all e "LINALG_EIGH" (list (h (tensor e dt (list 2 2) (list 2.0 1.0 1.0 2.0))))))))
+      (check-small (f64+ (fabs (f64- (el w 0) 1.0)) (fabs (f64- (el w 1) 3.0))) (tol-of dt) "spectrum of [[2, 1], [1, 2]]")
+      (expect-error e "LINALG_EIGH" (list (h (tensor e dt (list 2 2) (list 1.0 2.0 3.0 4.0)))) "ERR_INVALID_ARG")
+      (expect-error e "LINALG_EIGH" (list (h (tensor e dt (list 1 1) (list (f64 "inf"))))) "ERR_INVALID_ARG")
+      (expect-error e "LINALG_SVD" (list (h (tensor e dt (list 1 1) (list (f64 "nan"))))) "ERR_INVALID_ARG")
+      (expect-error e "LINALG_QR" (list (h (tensor e dt (list 1 1) (list (f64 "nan"))))) "ERR_INVALID_ARG"))
+    (let* ((n (car sizes)) (what (cat "eigh " (rt/dtype-to-str dt) " n=" (str n))) (a (symmetric e dt n 51))
+           (tiny (if (fx= dt (rt/DT-F32)) 1e-30 1e-250)))
+      (check-eigh e a n 1.0 what)
+      (check-eigh e (fill! (zeros e dt (list 2 n n)) 0 (lambda (at) (delta (fxmod (fx/ at n) n) (fxmod at n)))) n 1.0 (cat what " identity"))
+      (check-eigh e (zeros e dt (list 2 n n)) n 1.0 (cat what " zero"))
+      (check-eigh e (fill! (zeros e dt (list 2 n n)) 0 (lambda (at) (f64* tiny (el a at)))) n tiny (cat what " tiny"))
+      (check-eigh-cases e dt (cdr sizes)))))
+
+;; Determinants and traces against exact values and the reference library.
+(def- check-det-trace ((e Env) (dt i64)) -> bool (!ffi !dyn)
+  (let* ((tol (tol-of dt)) (a (dominant e dt 6 61)) (d (run1 e "LINALG_DET" (list (h a))))
+         (ref (must (nl/mat-det (reference a 1 6 6))))
+         (exact (run1 e "LINALG_DET" (list (h (tensor e dt (list 3 3) (list 3.0 0.0 1.0 1.0 3.0 2.0 1.0 1.0 1.0))))))
+         (odd (run1 e "LINALG_DET" (list (h (tensor e dt (list 2 2) (list 0.0 1.0 1.0 0.0))))))
+         (sing (run1 e "LINALG_DET" (list (h (tensor e dt (list 2 2) (list 1.0 2.0 2.0 4.0))))))
+         (big (if (fx= dt (rt/DT-F32)) 1e30 1e200))
+         (wide (run1 e "LINALG_DET"
+                 (list (h (fill! (zeros e dt (list 4 4)) 0
+                            (lambda (at) (f64* (delta (fx/ at 4) (fxmod at 4)) (if (fx< at 8) big (f64/ 1.0 big)))))))))
+         (tr (run1 e "LINALG_TRACE" (list (h (tensor e dt (list 2 2 3) (list 1.0 9.0 9.0 9.0 2.0 9.0 5.0 9.0 9.0 9.0 6.0 9.0)))))))
+    (check (and (null (rt/tensorslot-shape exact)) (equal (rt/tensorslot-shape d) (list 2))) "one determinant per matrix")
+    (check-small (fabs (f64- (f64/ (el d 1) ref) 1.0)) tol "determinant matches num.linalg")
+    (check-small (fabs (f64- (el exact 0) 1.0)) tol "determinant of a known 3x3")
+    (check (and (f64= (el odd 0) -1.0) (f64= (el sing 0) 0.0)) "determinant sign and exact zero")
+    (check-small (fabs (f64- (el wide 0) 1.0)) 1e-5 "determinant survives overflow in partial products")
+    (check (and (equal (rt/tensorslot-shape tr) (list 2)) (f64= (el tr 0) 3.0) (f64= (el tr 1) 11.0)) "batched rectangular trace")))
+
+;; An empty batch succeeds with empty results, even when the matrices would be enormous.
+(def- check-empty ((e Env)) -> bool (!ffi !dyn)
+  (let ((a (h (zeros e (rt/DT-F64) (list 0 200000000 200000000)))) (x (h (zeros e (rt/DT-F32) (list 0 200000000)))))
+    (check (fx= (rt/tensorslot-numel (run1 e "LINALG_INV" (list a))) 0) "empty batch of inverses")
+    (check (equal (rt/tensorslot-shape (run1 e "LINALG_DET" (list a))) (list 0)) "empty batch of determinants")
+    (check (fx= (rt/tensorslot-numel (car (run-all e "RFFT_1D" (list x)))) 0) "empty batch of transforms")))
+
+;; ---- Transforms ----
+
+;; Largest deviation of (yr, yi) from a direct DFT sum over the first bins of row b. The angle uses j k mod n,
+;; which keeps the reference itself accurate.
+(def- dft-error ((xr rt/TensorSlot) (xi rt/TensorSlot) (yr rt/TensorSlot) (yi rt/TensorSlot) (b i64) (n i64) (bins i64)) -> f64 !ffi
+  (worst 0 2 bins 0.0
+    (lambda (part k)
+      (f64- (el (if (fx= part 0) yr yi) (fx+ (fx* b bins) k))
+            (total 0 n 0.0
+              (lambda (j)
+                (let* ((w (f64/ (f64* 6.283185307179586 (f64 (fxmod (fx* j k) n))) (f64 n)))
+                       (c (mp/cos w)) (s (mp/sin w)) (re (el xr (fx+ (fx* b n) j))) (im (el xi (fx+ (fx* b n) j))))
+                  (if (fx= part 0) (f64+ (f64* re c) (f64* im s)) (f64- (f64* im c) (f64* re s))))))))))
+
+;; Forward transforms against the direct sum, and both round trips, for a [2, 3, n] batch.
+(def- check-fft ((e Env) (dt i64) (n i64)) -> bool (!ffi !dyn)
+  (let* ((shape (list 2 3 n)) (bins (fx+ (fx/ n 2) 1)) (tol (tol-of dt)) (what (cat (rt/dtype-to-str dt) " n=" (str n)))
+         (x (random e dt shape 71)) (y (random e dt shape 72)) (none (zeros e dt shape))
+         (f (run-all e "FFT_1D" (list (h x) (h y))))
+         (g (run-all e "IFFT_1D" (list (h (car f)) (h (cadr f)))))
+         (fr (run-all e "FFT_1D" (list (h x))))
+         (r (run-all e "RFFT_1D" (list (h x))))
+         (back (run1 e "IRFFT_1D" (list (h (car r)) (h (cadr r)) (str n)))))
+    (if (fx<= n 256)
+      (progn
+        (check-small (f64/ (dft-error x y (car f) (cadr f) 5 n n) (f64 n)) tol (cat "FFT matches the DFT sum " what))
+        (check-small (f64/ (dft-error x none (car fr) (cadr fr) 1 n n) (f64 n)) tol (cat "real FFT matches the DFT sum " what))
+        (check-small (f64/ (dft-error x none (car r) (cadr r) 4 n bins) (f64 n)) tol (cat "RFFT matches the DFT sum " what)))
+      t)
+    (check (equal (rt/tensorslot-shape (car r)) (list 2 3 bins)) "RFFT shape")
+    (check-small (f64+ (diff x (car g)) (diff y (cadr g))) tol (cat "FFT then IFFT " what))
+    (check-small (diff x back) tol (cat "RFFT then IRFFT " what))
+    (if (fx= (fxmod n 2) 0) (check-small (diff x (run1 e "IRFFT_1D" (list (h (car r)) (h (cadr r))))) tol "IRFFT default length") t)))
+
+;; Closed forms and rejected arguments.
+(def- check-fft-edges ((e Env) (dt i64)) -> bool (!ffi !dyn)
+  (let* ((f (run-all e "FFT_1D" (list (h (tensor e dt (list 4) (list 1.0 2.0 3.0 4.0))))))
+         (re (car f)) (im (cadr f)) (x (h (zeros e dt (list 8)))) (bin (h (zeros e dt (list 5))))
+         (nan (f64 "nan"))
+         (even (run1 e "IRFFT_1D" (list (h (tensor e dt (list 3) (list 4.0 0.0 0.0))) (h (tensor e dt (list 3) (list nan 0.0 nan))))))
+         (odd (run1 e "IRFFT_1D" (list (h (tensor e dt (list 2) (list 3.0 0.0))) (h (tensor e dt (list 2) (list nan 0.0))) "3"))))
+    (check-small (f64+ (worst 0 1 4 0.0 (lambda (_i j) (f64- (el even j) 1.0))) (worst 0 1 3 0.0 (lambda (_i j) (f64- (el odd j) 1.0))))
+      (tol-of dt) "IRFFT ignores imaginary parts a real signal cannot have")
+    (check (and (f64= (el re 0) 10.0) (f64= (el re 1) -2.0) (f64= (el re 2) -2.0) (f64= (el re 3) -2.0)) "real part of a 4-point FFT")
+    (check (and (f64= (el im 0) 0.0) (f64= (el im 1) 2.0) (f64= (el im 2) 0.0) (f64= (el im 3) -2.0)) "imaginary part of a 4-point FFT")
+    (expect-error e "FFT_1D" (list x bin) "ERR_SHAPE")
+    (expect-error e "FFT_1D" (list) "ERR_INVALID_ARG")
+    (expect-error e "FFT_1D" (list (h (zeros e dt (list 3 0)))) "ERR_SHAPE")
+    (expect-error e "FFT_1D" (list (h (zeros e dt (list)))) "ERR_SHAPE")
+    (expect-error e "RFFT_1D" (list (h (zeros e (rt/DT-I64) (list 4)))) "ERR_DTYPE")
+    (expect-error e "IRFFT_1D" (list bin bin "7") "ERR_SHAPE")
+    (expect-error e "IRFFT_1D" (list bin) "ERR_INVALID_ARG")
+    (expect-error e "STFT_1D" (list x "4" "0") "ERR_INVALID_ARG")
+    (expect-error e "STFT_1D" (list x "0" "1") "ERR_INVALID_ARG")
+    (expect-error e "STFT_1D" (list x "4" "1" "blackman") "ERR_INVALID_ARG")
+    (expect-error e "STFT_1D" (list x "16" "4") "ERR_SHAPE")
+    (expect-error e "STFT_1D" (list x "9" "4" "hann" "0") "ERR_SHAPE")))
+
+;; Reference window value, periodic in n.
+(def- window ((name str) (i i64) (n i64)) -> f64
+  (let ((c (mp/cos (f64/ (f64* 6.283185307179586 (f64 i)) (f64 n)))))
+    (cond
+      ((equal name "hann") (f64- 0.5 (f64* 0.5 c)))
+      ((equal name "hamming") (f64- 0.54 (f64* 0.46 c)))
+      (t 1.0))))
+
+;; Energy of one-sided spectra: interior bins stand for two conjugate bins each.
+(def- spectral-energy ((re rt/TensorSlot) (im rt/TensorSlot) (n i64)) -> f64 !ffi
+  (let ((bins (fx+ (fx/ n 2) 1)))
+    (total 0 (rt/tensorslot-numel re) 0.0
+      (lambda (i)
+        (let* ((k (fxmod i bins)) (weight (if (or (fx= k 0) (fx= (fx* 2 k) n)) 1.0 2.0)))
+          (f64* weight (f64+ (f64* (el re i) (el re i)) (f64* (el im i) (el im i)))))))))
+
+;; Every frame equals the RFFT of its windowed, reflected samples, for a batch of two signals.
+(def- check-stft ((e Env) (dt i64) (len i64) (n i64) (hop i64) (name str) (center bool)) -> bool (!ffi !dyn)
+  (let* ((x (random e dt (list 2 len) 81)) (pad (if center (fx/ n 2) 0)) (bins (fx+ (fx/ n 2) 1))
+         (frames (fx+ (fx/ (fx- (fx+ len (fx* 2 pad)) n) hop) 1))
+         (z (run-all e "STFT_1D" (list (h x) (str n) (str hop) name (if center "1" "0"))))
+         (framed (fill! (zeros e (rt/DT-F64) (list 2 frames n)) 0
+                   (lambda (at)
+                     (let* ((b (fx/ at (fx* frames n))) (i (fxmod at n)) (p (fx- (fx+ (fx* (fxmod (fx/ at n) frames) hop) i) pad))
+                            (q (cond ((fx< p 0) (fx- 0 p)) ((fx>= p len) (fx- (fx* 2 (fx- len 1)) p)) (t p))))
+                       (f64* (window name i n) (el x (fx+ (fx* b len) q)))))))
+         (r (run-all e "RFFT_1D" (list (h framed))))
+         (time-energy (total 0 (rt/tensorslot-numel framed) 0.0 (lambda (i) (f64* (el framed i) (el framed i)))))
+         (what (cat "STFT " (rt/dtype-to-str dt) " " name " n=" (str n) " hop=" (str hop))))
+    (check (equal (rt/tensorslot-shape (car z)) (list 2 frames bins)) (cat what " shape"))
+    (check-small (f64+ (diff (car z) (car r)) (diff (cadr z) (cadr r))) (f64* 4.0 (tol-of dt)) (cat what " frames"))
+    (check-small (fabs (f64- (f64/ (spectral-energy (car z) (cadr z) n) (f64* (f64 n) time-energy)) 1.0)) (tol-of dt)
+      (cat what " Parseval energy"))))
+
+;; With hop = n / 4 the squared window shifts sum to a constant gain, so a signal that is silent near its ends
+;; keeps its total energy times that gain.
+(def- check-stft-gain ((e Env) (dt i64) (name str) (gain f64)) -> bool (!ffi !dyn)
+  (let* ((n 32) (x (fill! (zeros e dt (list 256)) 0 (lambda (i) (if (and (fx>= i 64) (fx< i 192)) (noise 91 i) 0.0))))
+         (z (run-all e "STFT_1D" (list (h x) (str n) "8" name "1")))
+         (energy (total 0 256 0.0 (lambda (i) (f64* (el x i) (el x i))))))
+    (check-small (fabs (f64- (f64/ (spectral-energy (car z) (cadr z) n) (f64* (f64* gain (f64 n)) energy)) 1.0)) (tol-of dt)
+      (cat "STFT total energy, " name))))
+
+;; Runs a check for each size and dtype.
+(def- for-sizes ((e Env) (dts (list i64)) (ns (list i64)) (f (fn (Env i64 i64) bool (!ffi !dyn)))) -> bool (!ffi !dyn)
+  (cond
+    ((null ns) t)
+    ((null dts) (for-sizes e (dtypes) (cdr ns) f))
+    (t (f e (car dts) (car ns)) (for-sizes e (cdr dts) ns f))))
+
+;; Runs the checks that take only a dtype.
+(def- check-dtype ((e Env) (dt i64)) -> bool (!ffi !dyn)
+  (progn
+    (check-cholesky-errors e dt)
+    (check-lu-edges e dt)
+    (check-rank-deficient e dt 1)
+    (check-shapes e dt (list (cons 1 1) (cons 1 4) (cons 4 1) (cons 5 3) (cons 3 5) (cons 8 8) (cons 20 12) (cons 12 20)))
+    (check-eigh-cases e dt (list 1 2 3 10 24))
+    (check-det-trace e dt)
+    (check-fft-edges e dt)
+    (check-stft e dt 100 16 4 "hann" t)
+    (check-stft e dt 100 16 5 "hamming" t)
+    (check-stft e dt 96 16 16 "rect" nil)
+    (check-stft e dt 50 15 7 "hann" t)
+    (check-stft e dt 40 20 10 "rectangular" nil)
+    (check-stft-gain e dt "hann" 1.5)
+    (check-stft-gain e dt "hamming" 1.5896)
+    (check-stft-gain e dt "rect" 4.0)))
+
+;; Runs one group of checks against a fresh runtime state, whose tensor table is finite.
+(def- group ((reg rt/VerbRegistry) (label str) (f (fn (Env) any (!ffi !dyn)))) -> any (!io !ffi !dyn)
+  (let ((st (rt/rt-state-new 1)))
+    (f (make-env reg st))
+    (rt/rt-state-destroy! st)
+    (print (cat "[PASS] " label))))
+
+;; Groups keep the output short; the first failing case aborts with its own message.
+(def main () -> i64 (!io !ffi !dyn)
+  (let ((reg (lf/register-linalg-fft-verbs! (rt/verb-registry-new))))
+    (check (fx= (length (rt/verb-names reg)) 14) "registered verb count")
+    (group reg "Cholesky reconstruction, 6 sizes x f32/f64 x lower/upper"
+      (lambda (e) (for-sizes e (dtypes) (list 1 2 3 8 17 40) check-cholesky)))
+    (group reg "triangular solve, 8 flag combinations x 4 sizes x f32/f64"
+      (lambda (e) (for-sizes e (dtypes) (list 1 2 7 24) (lambda (e2 dt n) (check-triangular e2 dt n 0)))))
+    (group reg "LU solve and inverse, 6 sizes x f32/f64" (lambda (e) (for-sizes e (dtypes) (list 1 2 3 8 17 40) check-lu)))
+    (group reg "f64 LU solve and inverse when the unscaled pivot overflows" check-lu-overflow)
+    (group reg "f64 LU solve, inverse and determinant with mixed-scale rows" check-lu-mixed-scale)
+    (group reg "f64 LU solve, inverse and determinant with mixed-scale columns" check-lu-mixed-columns)
+    (group reg "f64 LU scaling with enormous and wide right-hand sides" check-lu-rhs-scale)
+    (group reg "LU rejection of non-finite output" check-lu-nonfinite)
+    (group reg "f32 QR, EIGH, SVD, DET, TRACE, STFT and rejections" (lambda (e) (check-dtype e (rt/DT-F32))))
+    (group reg "f64 QR, EIGH, SVD, DET, TRACE, STFT and rejections" (lambda (e) (check-dtype e (rt/DT-F64))))
+    (group reg "FFT and RFFT against the DFT sum and round trips, 18 lengths x f32/f64"
+      (lambda (e) (for-sizes e (dtypes) (list 1 2 3 4 5 6 7 8 15 16 17 31 64 100 128 243 1000 1024) check-fft)))
+    (group reg "empty batches" check-empty)
+    (print "[PASS] cpu.linalg_fft: 14 verbs"))
+  0)

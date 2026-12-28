@@ -1,0 +1,842 @@
+;;; Host f32/f64 training verbs. Positional strings after each verb:
+;;;   OPTIM_SGD_STEP     p g velocity|0 lr momentum dampening wd nesterov step
+;;;   OPTIM_ADAM_STEP    p g m v lr beta1 beta2 eps wd step [vmax]
+;;;   OPTIM_ADAMW_STEP   p g m v lr beta1 beta2 eps wd step [vmax]
+;;;   OPTIM_ADAGRAD_STEP p g sumsq lr eps wd [step lr-decay]
+;;;   OPTIM_RMSPROP_STEP p g avg-sq lr alpha eps wd [velocity|0 momentum [avg-grad]]
+;;;   OPTIM_MUON_STEP    p g velocity|0 lr momentum wd nesterov
+;;; Optimizers update p and caller-owned, initially zero state in place and return p.
+;;; Steps are one-based; flags are 0 or 1. RMSprop is centered when avg-grad is given.
+;;; Muon applies decoupled decay and five polar Newton-Schulz iterations to its update.
+;;;
+;;;   GRAD_CLIP_NORM     max-norm g [g ...]
+;;;   GRAD_CLIP_VALUE    max-value g [g ...]
+;;; Clipping updates distinct buffers in place. Norm returns the pre-clip f64 L2
+;;; norm; value clipping returns 0. Neither mutates on a non-finite gradient.
+;;;
+;;;   LR_WARMUP_COSINE   step warmup total peak floor
+;;;   LR_WARMUP_LINEAR   step warmup total peak floor
+;;;   LR_WSD            step warmup stable decay peak floor
+;;; Schedulers return an f64 rate, with zero-based step and linear warmup from 0.
+;;; WSD uses linear decay; rates stay at floor after a nonempty decay phase.
+;;;
+;;;   LOSS_{MSE,BCE_LOGITS,KL_DIV}_{FWD,BWD} x target reduction [upstream]
+;;;   LOSS_HUBER_{FWD,BWD}                  x target delta reduction [upstream]
+;;;   LOSS_COSINE_SIM_FWD                  x target [eps]
+;;; Losses allocate and return a same-dtype handle. Reductions are none, sum,
+;;; mean, and (KL only) batchmean. KL takes log-input and probability target.
+;;; BWD returns dx; the optional upstream tensor has the FWD output shape.
+;;; Cosine returns similarity along the last axis (default eps = 1e-8).
+
+(module cpu.optim_sched
+  (export register-optim-sched-verbs!)
+  (import cpu.rt_iface :as rt)
+  (import ml.math_pure :as math)
+  (import raster_math :as decimal)
+  (import radix_sort :as radix)
+
+  ;; Propagate Frozen Contract errors without throwing across the registry.
+  (defmacro with-ok (bindings &rest body)
+    (if (null bindings)
+      `(progn ,@body)
+      (let ((b (car bindings)))
+        `(let ((res# ,(cadr b)))
+           (if (eq (car res#) 'ok)
+             (let ((,(car b) (cdr res#))) (with-ok ,(cdr bindings) ,@body))
+             res#)))))
+
+  ;; Give argument failures a uniform wire error code.
+  (def- bad-arg ((msg str)) -> (pair sym any) (rt/err-val "ERR_INVALID_ARG" msg))
+
+  ;; Scan a complete finite decimal token, not a permissive numeric prefix.
+  (def- arg-number ((args (list str)) (i i64) (name str)) -> (pair sym any)
+    (with-ok ((tok (rt/arg-str args i name)))
+      (mv-let (ok x end) (decimal/parse-f64-scan tok 0 (len tok))
+        (if (and ok (fx= end (len tok))) (rt/ok-val x) (bad-arg (cat "invalid finite number: " name))))))
+
+  ;; Interpret a wire flag without accepting arbitrary nonzero integers.
+  (def- arg-flag ((args (list str)) (i i64) (name str)) -> (pair sym any)
+    (with-ok ((tok (rt/arg-str args i name)))
+      (cond ((equal tok "0") (rt/ok-val nil))
+            ((equal tok "1") (rt/ok-val t))
+            (t (bad-arg (cat name " must be 0 or 1"))))))
+
+  ;; Reject non-host and non-floating tensors before touching raw storage.
+  (def- host-slot ((r (pair sym any))) -> (pair sym any)
+    (with-ok ((s r))
+      (cond
+        ((or (rt/tensorslot-is-cuda s) (fx= (rt/tensorslot-host-ptr s) 0))
+         (rt/err-val "ERR_DEVICE" "expected a CPU tensor"))
+        ((not (or (fx= (rt/tensorslot-dtype s) (rt/DT-F32)) (fx= (rt/tensorslot-dtype s) (rt/DT-F64))))
+         (rt/err-val "ERR_DTYPE" "expected f32 or f64"))
+        (t r))))
+
+  ;; Resolve a required floating-point input by handle.
+  (def- tensor-arg ((st rt/RtState) (args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
+    (host-slot (rt/arg-tensor st args i name)))
+
+  ;; Check exact shape and dtype, including rank and singleton dimensions.
+  (def- peer-arg ((st rt/RtState) (args (list str)) (i i64) (name str) (p rt/TensorSlot)) -> (pair sym any) !ffi
+    (with-ok ((s (tensor-arg st args i name)))
+      (cond
+        ((not (fx= (rt/tensorslot-dtype s) (rt/tensorslot-dtype p))) (rt/err-val "ERR_DTYPE" (cat name " dtype mismatch")))
+        ((not (equal (rt/tensorslot-shape s) (rt/tensorslot-shape p))) (rt/err-val "ERR_SHAPE" (cat name " shape mismatch")))
+        (t (rt/ok-val s)))))
+
+  ;; Fetch an optimizer buffer, optionally allowing 0 to mean no buffer.
+  (def- state-arg ((st rt/RtState) (args (list str)) (i i64) (name str) (p rt/TensorSlot) (optional bool)) -> (pair sym any) !ffi
+    (with-ok ((tok (rt/arg-str args i name)))
+      (if (and optional (equal tok "0"))
+        (rt/ok-val 0)
+        (with-ok ((s (peer-arg st args i name p))) (rt/ok-val (rt/tensorslot-host-ptr s))))))
+
+  ;; Compare unsigned start distances instead of potentially wrapping end addresses.
+  (def- overlaps? ((a i64) (an i64) (b i64) (bn i64)) -> bool
+    (and (fx> an 0) (fx> bn 0)
+         (if (u64< a b) (u64< (u64- b a) an) (u64< (u64- a b) bn))))
+
+  ;; All peers have identical byte lengths; a zero address is an absent optional peer.
+  (def- overlaps-any? ((p i64) (n i64) (peers (list i64))) -> bool
+    (and peers (or (and (not (fx= (car peers) 0)) (overlaps? p n (car peers) n))
+                   (overlaps-any? p n (cdr peers)))))
+
+  ;; The optimizer state sets here have at most five members.
+  (def- disjoint? ((ptrs (list i64)) (n i64)) -> bool
+    (or (null ptrs)
+        (and (or (fx= (car ptrs) 0) (not (overlaps-any? (car ptrs) n (cdr ptrs))))
+             (disjoint? (cdr ptrs) n))))
+
+  ;; Report aliasing before any optimizer writes into caller state.
+  (def- alias-error () -> (pair sym any) (bad-arg "optimizer buffers must be distinct"))
+
+  ;; Use a byte stride to keep dtype selection off the tensor table in inner loops.
+  (def- stride ((s rt/TensorSlot)) -> i64
+    (if (fx= (rt/tensorslot-dtype s) (rt/DT-F32)) 4 8))
+
+  ;; Widen f32 loads exactly; f64 loads preserve the stored value.
+  (def- load-float ((p i64) (off i64) (width i64)) -> f64 !ffi
+    (if (fx= width 4) (ffi-read-f32 p off) (ffi-read-f64 p off)))
+
+  ;; Store in the original dtype at a validated byte offset.
+  (def- store-float! ((p i64) (off i64) (width i64) (x f64)) -> i64 !ffi
+    (if (fx= width 4) (ffi-write-f32 p off x) (ffi-write-f64 p off x))
+    0)
+
+  ;; Round an optimizer intermediate as a native operation of the tensor dtype.
+  (defmacro rounded (width x) `(if (fx= ,width 4) (f32-round ,x) ,x))
+
+  ;; Use a comparison that rejects IEEE NaN and infinities, not just NaN.
+  (def- finite? ((x f64)) -> bool
+    (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
+
+  ;; Extract magnitude, including for signed zero.
+  (def- abs-float ((x f64)) -> f64
+    (bits->f64 (u64-and (f64->bits x) 9223372036854775807)))
+
+  ;; Reject finite wire arguments that overflow when narrowed to the tensor dtype.
+  (def- fits-width? ((width i64) (x f64)) -> bool (finite? (rounded width x)))
+
+  ;; Keep comparisons ordered when either operand is NaN.
+  (def- le? ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+  ;; Unit interval with an open upper bound for exponential decay rates.
+  (def- beta? ((x f64)) -> bool (and (le? 0.0 x) (f64< x 1.0)))
+
+  ;; Apply coupled decay in the same precision as the gradient.
+  (def- coupled ((width i64) (g f64) (w f64) (wd f64)) -> f64
+    (if (f64= wd 0.0) g (rounded width (f64+ g (rounded width (f64* wd w))))))
+
+  ;; Update momentum (first step ignores dampening) and descend along the chosen direction.
+  (def- sgd-loop! ((p i64) (g i64) (v i64) (end i64) (off i64) (width i64)
+                  (lr f64) (mu f64) (gain f64) (wd f64) (nest bool) (first bool)) -> i64 !ffi
+    (if (fx>= off end)
+      0
+      (let* ((w (load-float p off width))
+             (d (coupled width (load-float g off width) w wd))
+             (dir (if (fx= v 0)
+                    d
+                    (let ((m (if first d (rounded width (f64+ (rounded width (f64* mu (load-float v off width)))
+                                                              (rounded width (f64* gain d)))))))
+                      (store-float! v off width m)
+                      (if nest (rounded width (f64+ d (rounded width (f64* mu m)))) m)))))
+        (store-float! p off width (f64- w (rounded width (f64* lr dir))))
+        (sgd-loop! p g v end (fx+ off width) width lr mu gain wd nest first))))
+
+  ;; Parse and validate SGD controls before applying an in-place step.
+  (def- h-sgd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (len args) 9))
+      (bad-arg "SGD expects p g velocity lr momentum dampening wd nesterov step")
+      (with-ok ((p (tensor-arg st args 0 "parameter"))
+                (g (peer-arg st args 1 "gradient" p))
+                (v (state-arg st args 2 "velocity" p t))
+                (lr (arg-number args 3 "lr")) (mu (arg-number args 4 "momentum"))
+                (damp (arg-number args 5 "dampening")) (wd (arg-number args 6 "weight decay"))
+                (nest (arg-flag args 7 "nesterov")) (step (rt/arg-u64 args 8 "step")))
+        (let ((pp (rt/tensorslot-host-ptr p)) (gp (rt/tensorslot-host-ptr g)) (width (stride p)))
+          (cond
+            ((or (f64< lr 0.0) (f64< mu 0.0) (f64< damp 0.0) (f64> damp 1.0) (f64< wd 0.0) (fx= step 0)
+                 (not (and (fits-width? width lr) (fits-width? width mu) (fits-width? width wd)))
+                 (not (eq (f64= mu 0.0) (fx= v 0))) (and nest (or (f64= mu 0.0) (not (f64= damp 0.0)))))
+             (bad-arg "invalid SGD hyperparameters or missing momentum state"))
+            ((not (disjoint? (list pp gp v) (rt/tensorslot-nbytes p))) (alias-error))
+            (t (sgd-loop! pp gp v (rt/tensorslot-nbytes p) 0 width
+                          (rounded width lr) (rounded width mu) (rounded width (f64- 1.0 damp)) (rounded width wd) nest (fx= step 1))
+               (rt/ok-val (rt/tensorslot-handle p))))))))
+
+  ;; Compute beta^step with integer exponents, preserving steps above 2^53.
+  (def- beta-power ((beta f64) (step i64) (acc f64)) -> f64
+    (decreases step)
+    (if (fx<= step 0) acc
+      (beta-power (f64* beta beta) (fxshr step 1) (if (fx= (fxand step 1) 0) acc (f64* acc beta)))))
+
+  ;; Bias-corrected Adam direction with optional running max of uncorrected v.
+  (def- adam-loop! ((p i64) (g i64) (m i64) (v i64) (vmax i64) (end i64) (off i64) (width i64)
+                   (lr f64) (b1 f64) (b2 f64) (a1 f64) (a2 f64) (bc1 f64) (sb2 f64)
+                   (eps f64) (wd f64) (decay f64)) -> i64 !ffi
+    (if (fx>= off end)
+      0
+      (let* ((w (load-float p off width))
+             (d (coupled width (load-float g off width) w wd))
+             (mn (rounded width (f64+ (rounded width (f64* b1 (load-float m off width))) (rounded width (f64* a1 d)))))
+             (vn (rounded width (f64+ (rounded width (f64* b2 (load-float v off width)))
+                                      (rounded width (f64* (rounded width (f64* a2 d)) d)))))
+             (used (if (fx= vmax 0) vn
+                     (let* ((prev (load-float vmax off width)) (best (if (f64> prev vn) prev vn)))
+                       (store-float! vmax off width best) best)))
+             (mh (rounded width (f64/ mn bc1)))
+             (den (rounded width (f64+ (rounded width (f64/ (rounded width (f64sqrt used)) sb2)) eps))))
+        (store-float! m off width mn)
+        (store-float! v off width vn)
+        (store-float! p off width (f64- (rounded width (f64* w decay))
+                                       (rounded width (f64* lr (rounded width (f64/ mh den))))))
+        (adam-loop! p g m v vmax end (fx+ off width) width lr b1 b2 a1 a2 bc1 sb2 eps wd decay))))
+
+  ;; Share state validation and bias correction while keeping AdamW decay decoupled.
+  (def- adam-step ((st rt/RtState) (args (list str)) (decoupled bool)) -> (pair sym any) !ffi
+    (let ((argc (len args)))
+      (if (or (fx< argc 10) (fx> argc 11))
+        (bad-arg "Adam expects p g m v lr beta1 beta2 eps wd step [vmax]")
+        (with-ok ((p (tensor-arg st args 0 "parameter")) (g (peer-arg st args 1 "gradient" p))
+                  (m (state-arg st args 2 "m" p nil)) (v (state-arg st args 3 "v" p nil))
+                  (lr (arg-number args 4 "lr")) (b1 (arg-number args 5 "beta1")) (b2 (arg-number args 6 "beta2"))
+                  (eps (arg-number args 7 "eps")) (wd (arg-number args 8 "weight decay")) (step (rt/arg-u64 args 9 "step"))
+                  (vmax (if (fx= argc 11) (state-arg st args 10 "vmax" p nil) (rt/ok-val 0))))
+          (let* ((pp (rt/tensorslot-host-ptr p)) (gp (rt/tensorslot-host-ptr g)) (width (stride p))
+                 (e (rounded width eps)) (decay (if decoupled (rounded width (f64- 1.0 (f64* lr wd))) 1.0)))
+            (cond
+              ((or (f64< lr 0.0) (not (beta? b1)) (not (beta? b2)) (le? e 0.0) (not (finite? e)) (f64< wd 0.0) (fx= step 0)
+                   (not (and (fits-width? width lr) (finite? decay) (or decoupled (fits-width? width wd)))))
+               (bad-arg "invalid Adam hyperparameters"))
+              ((not (disjoint? (list pp gp m v vmax) (rt/tensorslot-nbytes p))) (alias-error))
+              (t
+               (let ((bc1 (rounded width (f64- 1.0 (beta-power b1 step 1.0))))
+                     (bc2 (rounded width (f64- 1.0 (beta-power b2 step 1.0)))))
+                 (adam-loop! pp gp m v vmax (rt/tensorslot-nbytes p) 0 width (rounded width lr)
+                             (rounded width b1) (rounded width b2) (rounded width (f64- 1.0 b1)) (rounded width (f64- 1.0 b2))
+                             bc1 (rounded width (f64sqrt bc2)) e (if decoupled 0.0 (rounded width wd)) decay)
+                 (rt/ok-val (rt/tensorslot-handle p))))))))))
+
+  ;; Adam folds weight decay into the gradient before computing moments.
+  (def- h-adam ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (adam-step st args nil))
+
+  ;; AdamW decays the parameter separately from the moment update.
+  (def- h-adamw ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (adam-step st args t))
+
+  ;; Adagrad accumulates the full history of squared gradients.
+  (def- adagrad-loop! ((p i64) (g i64) (sum i64) (end i64) (off i64) (width i64)
+                       (lr f64) (eps f64) (wd f64)) -> i64 !ffi
+    (if (fx>= off end)
+      0
+      (let* ((w (load-float p off width))
+             (d (coupled width (load-float g off width) w wd))
+             (a (rounded width (f64+ (load-float sum off width) (rounded width (f64* d d)))))
+             (den (rounded width (f64+ (rounded width (f64sqrt a)) eps))))
+        (store-float! sum off width a)
+        (store-float! p off width (f64- w (rounded width (f64* lr (rounded width (f64/ d den))))))
+        (adagrad-loop! p g sum end (fx+ off width) width lr eps wd))))
+
+  ;; Adagrad accepts an explicit step only together with a rate-decay factor.
+  (def- h-adagrad ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((argc (len args)))
+      (if (not (or (fx= argc 6) (fx= argc 8)))
+        (bad-arg "Adagrad expects p g sumsq lr eps wd [step lr-decay]")
+        (with-ok ((p (tensor-arg st args 0 "parameter")) (g (peer-arg st args 1 "gradient" p))
+                  (sum (state-arg st args 2 "sumsq" p nil))
+                  (lr (arg-number args 3 "lr")) (eps (arg-number args 4 "eps")) (wd (arg-number args 5 "weight decay"))
+                  (step (if (fx= argc 8) (rt/arg-u64 args 6 "step") (rt/ok-val 1)))
+                  (dec (if (fx= argc 8) (arg-number args 7 "lr-decay") (rt/ok-val 0.0))))
+          (let* ((pp (rt/tensorslot-host-ptr p)) (gp (rt/tensorslot-host-ptr g)) (width (stride p)) (e (rounded width eps))
+                 (rate (rounded width (f64/ lr (f64+ 1.0 (f64* (f64 (fx- step 1)) dec))))))
+            (cond
+              ((or (f64< lr 0.0) (le? e 0.0) (not (finite? e)) (f64< wd 0.0) (fx= step 0) (f64< dec 0.0)
+                   (not (and (finite? rate) (fits-width? width wd))))
+               (bad-arg "invalid Adagrad hyperparameters"))
+              ((not (disjoint? (list pp gp sum) (rt/tensorslot-nbytes p))) (alias-error))
+              (t (adagrad-loop! pp gp sum (rt/tensorslot-nbytes p) 0 width rate e (rounded width wd))
+                 (rt/ok-val (rt/tensorslot-handle p)))))))))
+
+  ;; Compute a rounded exponential moving average without fusing the two products.
+  (def- ema ((width i64) (alpha f64) (gain f64) (old f64) (sample f64)) -> f64
+    (rounded width (f64+ (rounded width (f64* alpha old)) (rounded width (f64* gain sample)))))
+
+  ;; Centered RMSprop subtracts the squared running mean, clamping roundoff below zero.
+  (def- rmsprop-loop! ((p i64) (g i64) (avg i64) (v i64) (mean i64) (end i64) (off i64) (width i64)
+                       (lr f64) (alpha f64) (gain f64) (eps f64) (wd f64) (mu f64)) -> i64 !ffi
+    (if (fx>= off end)
+      0
+      (let* ((w (load-float p off width)) (d (coupled width (load-float g off width) w wd))
+             (a (ema width alpha gain (load-float avg off width) (rounded width (f64* d d))))
+             (variance (if (fx= mean 0) a
+                         (let* ((m (ema width alpha gain (load-float mean off width) d))
+                                (var (rounded width (f64- a (rounded width (f64* m m))))))
+                           (store-float! mean off width m)
+                           (if (f64< var 0.0) 0.0 var))))
+             (den (rounded width (f64+ (rounded width (f64sqrt variance)) eps)))
+             (ratio (rounded width (f64/ d den)))
+             (dir (if (fx= v 0) ratio
+                    (let ((b (rounded width (f64+ (rounded width (f64* mu (load-float v off width))) ratio))))
+                      (store-float! v off width b) b))))
+        (store-float! avg off width a)
+        (store-float! p off width (f64- w (rounded width (f64* lr dir))))
+        (rmsprop-loop! p g avg v mean end (fx+ off width) width lr alpha gain eps wd mu))))
+
+  ;; Parse optional RMSprop momentum and centering buffers independently of the parameter.
+  (def- h-rmsprop ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((argc (len args)))
+      (if (not (or (fx= argc 7) (fx= argc 9) (fx= argc 10)))
+        (bad-arg "RMSprop expects p g avg-sq lr alpha eps wd [velocity momentum [avg-grad]]")
+        (with-ok ((p (tensor-arg st args 0 "parameter")) (g (peer-arg st args 1 "gradient" p))
+                  (avg (state-arg st args 2 "avg-sq" p nil)) (lr (arg-number args 3 "lr"))
+                  (alpha (arg-number args 4 "alpha")) (eps (arg-number args 5 "eps")) (wd (arg-number args 6 "weight decay"))
+                  (v (if (fx>= argc 9) (state-arg st args 7 "velocity" p t) (rt/ok-val 0)))
+                  (mu (if (fx>= argc 9) (arg-number args 8 "momentum") (rt/ok-val 0.0)))
+                  (mean (if (fx= argc 10) (state-arg st args 9 "avg-grad" p nil) (rt/ok-val 0))))
+          (let* ((pp (rt/tensorslot-host-ptr p)) (gp (rt/tensorslot-host-ptr g)) (width (stride p)) (e (rounded width eps)))
+            (cond
+              ((or (f64< lr 0.0) (not (beta? alpha)) (le? e 0.0) (not (finite? e)) (f64< wd 0.0) (f64< mu 0.0)
+                   (not (and (fits-width? width lr) (fits-width? width wd) (fits-width? width mu)))
+                   (not (eq (f64= mu 0.0) (fx= v 0))))
+               (bad-arg "invalid RMSprop hyperparameters or missing momentum state"))
+              ((not (disjoint? (list pp gp avg v mean) (rt/tensorslot-nbytes p))) (alias-error))
+              (t (rmsprop-loop! pp gp avg v mean (rt/tensorslot-nbytes p) 0 width (rounded width lr) (rounded width alpha)
+                                (rounded width (f64- 1.0 alpha)) e (rounded width wd) (rounded width mu))
+                 (rt/ok-val (rt/tensorslot-handle p)))))))))
+
+  ;; Scan a slice for maximum magnitude, returning the first non-finite value.
+  (def- max-mag ((p i64) (i i64) (end i64) (width i64) (best f64)) -> f64 !ffi
+    (if (fx>= i end)
+      best
+      (let ((x (abs-float (load-float p i width))))
+        (if (finite? x) (max-mag p (fx+ i width) end width (if (f64> x best) x best)) x))))
+
+  ;; Accumulate squares after division by a positive scale to avoid over/underflow.
+  (def- scaled-squares ((p i64) (i i64) (end i64) (width i64) (scale f64) (acc f64)) -> f64 !ffi
+    (if (fx>= i end)
+      acc
+      (let ((x (f64/ (load-float p i width) scale)))
+        (scaled-squares p (fx+ i width) end width scale (f64+ acc (f64* x x))))))
+
+  ;; Resolve gradients in wire order to preserve the floating-point reduction order.
+  (def- grad-slots ((st rt/RtState) (args (list str)) (acc (list rt/TensorSlot))) -> (pair sym any) !ffi
+    (if (null args) (rt/ok-val (reverse acc))
+      (with-ok ((g (tensor-arg st args 0 "gradient"))) (grad-slots st (cdr args) (cons g acc)))))
+
+  ;; Flip the sign bit to sort unsigned starts using the signed radix sorter.
+  (def- span-key ((p i64)) -> int (u64->i64 (u64-xor p 9223372036854775808)))
+
+  ;; Pack spans in columnar key/length vectors for linear-time radix sorting.
+  (def- grad-spans ((gs (list rt/TensorSlot)) (keys !i64-vec) (sizes !i64-vec) (i i64)) -> (pair i64-vec i64-vec)
+    (if (null gs) (cons keys sizes)
+      (let ((g (car gs)))
+        (grad-spans (cdr gs) (i64-vec-set keys i (span-key (rt/tensorslot-host-ptr g)))
+                    (i64-vec-set sizes i (rt/tensorslot-nbytes g)) (fx+ i 1)))))
+
+  ;; A sorted set of nonempty spans is disjoint iff every adjacent pair is disjoint.
+  (def- sorted-disjoint? ((starts i64-vec) (sizes i64-vec) (i i64) (n i64) (prev int) (bytes i64)) -> bool
+    (if (fx>= i n) t
+      (let ((p (i64-vec-ref starts i)) (size (i64-vec-ref sizes i)))
+        (if (fx= size 0) (sorted-disjoint? starts sizes (fx+ i 1) n prev bytes)
+          (and (not (u64< (u64- p prev) bytes)) (sorted-disjoint? starts sizes (fx+ i 1) n p size))))))
+
+  ;; Keep the common single-gradient case allocation-free.
+  (def- grads-disjoint? ((gs (list rt/TensorSlot))) -> bool
+    (or (null (cdr gs))
+        (let* ((n (len gs)) (spans (grad-spans gs (i64-vec-make n 0) (i64-vec-make n 0) 0))
+               (sorted (radix/radix-sort-pairs-i64 (car spans) (cdr spans))))
+          (sorted-disjoint? (car sorted) (cdr sorted) 0 n 0 0))))
+
+  ;; Combine per-buffer maxima and stop immediately on NaN or Inf.
+  (def- grads-max ((gs (list rt/TensorSlot)) (best f64)) -> f64 !ffi
+    (if (null gs)
+      best
+      (let* ((g (car gs)) (v (max-mag (rt/tensorslot-host-ptr g) 0 (rt/tensorslot-nbytes g) (stride g) best)))
+        (if (finite? v) (grads-max (cdr gs) v) v))))
+
+  ;; Use one scale across all buffers so the reduction is global and supports mixed widths.
+  (def- grads-squares ((gs (list rt/TensorSlot)) (scale f64) (acc f64)) -> f64 !ffi
+    (if (null gs)
+      acc
+      (let ((g (car gs)))
+        (grads-squares (cdr gs) scale (scaled-squares (rt/tensorslot-host-ptr g) 0 (rt/tensorslot-nbytes g) (stride g) scale acc)))))
+
+  ;; Shared non-finite error keeps failed clipping and Muon steps free of partial writes.
+  (def- nonfinite-error () -> (pair sym any) (rt/err-val "ERR_NONFINITE" "non-finite gradient or norm"))
+
+  ;; Clip a finite buffer by magnitude or multiply by a shared norm coefficient.
+  (def- clip-buffer! ((p i64) (i i64) (end i64) (width i64) (limit f64) (norm f64) (coef f64) (by-norm bool)) -> i64 !ffi
+    (if (fx>= i end)
+      0
+      (let ((x (load-float p i width)) (lo (f64- 0.0 limit)))
+        (store-float! p i width
+                      (cond
+                        ((not by-norm) (cond ((f64> x limit) limit) ((f64< x lo) lo) (t x)))
+                        ((f64< coef 2.2250738585072014e-308) (f64* (f64/ x norm) limit))
+                        (t (f64* x coef))))
+        (clip-buffer! p (fx+ i width) end width limit norm coef by-norm))))
+
+  ;; Apply clipping only after validation of the complete tensor list.
+  (def- clip-grads! ((gs (list rt/TensorSlot)) (limit f64) (norm f64) (coef f64) (by-norm bool)) -> i64 !ffi
+    (if (null gs)
+      0
+      (let ((g (car gs)))
+        (clip-buffer! (rt/tensorslot-host-ptr g) 0 (rt/tensorslot-nbytes g) (stride g) limit norm coef by-norm)
+        (clip-grads! (cdr gs) limit norm coef by-norm))))
+
+  ;; Value clipping shares the same preflight that guards norm clipping against non-finites.
+  (def- clip-step ((st rt/RtState) (args (list str)) (by-norm bool)) -> (pair sym any) !ffi
+    (if (or (null args) (null (cdr args)))
+      (bad-arg "gradient clipping expects a limit and at least one gradient")
+      (with-ok ((limit (arg-number args 0 "limit")))
+        (if (f64< limit 0.0)
+          (bad-arg "gradient clipping limit must be nonnegative")
+          (with-ok ((gs (grad-slots st (cdr args) nil)))
+            (if (not (grads-disjoint? gs)) (bad-arg "gradient buffers must be distinct")
+              (let ((scale (grads-max gs 0.0)))
+              (cond
+                ((not (finite? scale)) (nonfinite-error))
+                ((not by-norm)
+                 (if (f64> scale limit) (clip-grads! gs limit 0.0 0.0 nil) 0)
+                 (rt/ok-val 0))
+                ((f64= scale 0.0) (rt/ok-val 0.0))
+                (t
+                 (let ((norm (f64* scale (f64sqrt (grads-squares gs scale 0.0)))))
+                   (if (not (finite? norm))
+                     (nonfinite-error)
+                     (progn
+                       (if (f64> norm limit) (clip-grads! gs limit norm (f64/ limit norm) t) 0)
+                       (rt/ok-val norm)))))))))))))
+
+  ;; Clip by the global L2 norm and report the original norm.
+  (def- h-clip-norm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (clip-step st args t))
+
+  ;; Clip every coordinate into the symmetric interval.
+  (def- h-clip-value ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (clip-step st args nil))
+
+  ;; Map a compact wide-matrix index back to the original layout.
+  (def- muon-index ((i i64) (cols i64) (wide i64) (transposed bool)) -> i64
+    (if transposed (fx+ (fx* (fxmod i wide) cols) (fx/ i wide)) i))
+
+  ;; Stage both the update and the new velocity without mutating caller buffers.
+  (def- muon-pack! ((g i64) (v i64) (x i64) (vel i64) (i i64) (n i64) (width i64)
+                   (cols i64) (wide i64) (transposed bool) (mu f64) (gain f64) (nest bool)) -> f64 !ffi
+    (if (fx>= i n)
+      0.0
+      (let* ((off (fx* width (muon-index i cols wide transposed)))
+             (d (load-float g off width))
+             (m (if (fx= v 0) d (ema width mu gain (load-float v off width) d)))
+             (u (if nest (ema width mu gain m d) m)))
+        (if (and (finite? d) (finite? m) (finite? u))
+          (progn
+            (ffi-write-f64 x (fx* 8 i) u)
+            (if (fx= v 0) 0 (progn (ffi-write-f64 vel (fx* 8 i) m) 0))
+            (muon-pack! g v x vel (fx+ i 1) n width cols wide transposed mu gain nest))
+          (f64/ 1.0 0.0)))))
+
+  ;; Commit the validated velocity and normalize X, avoiding a large or tiny divisor.
+  (def- muon-normalize! ((x i64) (v i64) (vel i64) (i i64) (n i64) (width i64)
+                        (cols i64) (wide i64) (transposed bool) (scale f64) (l2 f64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let ((off (fx* 8 i)))
+        (if (fx= v 0) 0 (store-float! v (fx* width (muon-index i cols wide transposed)) width (ffi-read-f64 vel off)))
+        (ffi-write-f64 x off (f64/ (f64/ (ffi-read-f64 x off) scale) l2))
+        (muon-normalize! x v vel (fx+ i 1) n width cols wide transposed scale l2))))
+
+  ;; Dot product for rows or columns in a scratch matrix (strides in bytes).
+  (def- dot ((a i64) (ao i64) (as i64) (b i64) (bo i64) (bs i64) (n i64) (acc f64)) -> f64 !ffi
+    (if (fx<= n 0)
+      acc
+      (dot a (fx+ ao as) as b (fx+ bo bs) bs (fx- n 1) (f64+ acc (f64* (ffi-read-f64 a ao) (ffi-read-f64 b bo))))))
+
+  ;; Form the symmetric Gram matrix A = X X^T on the smaller dimension.
+  (def- muon-gram! ((x i64) (a i64) (r i64) (c i64) (i i64) (j i64)) -> i64 !ffi
+    (cond
+      ((fx>= i r) 0)
+      ((fx> j i) (muon-gram! x a r c (fx+ i 1) 0))
+      (t
+       (let ((v (dot x (fx* 8 (fx* i c)) 8 x (fx* 8 (fx* j c)) 8 c 0.0)))
+         (ffi-write-f64 a (fx* 8 (fx+ (fx* i r) j)) v)
+         (if (fx= i j) 0 (progn (ffi-write-f64 a (fx* 8 (fx+ (fx* j r) i)) v) 0))
+         (muon-gram! x a r c i (fx+ j 1))))))
+
+  ;; Use the same five-step Muon polynomial as the multi-tensor kernel.
+  (def- muon-a () -> f64 3.4445)
+
+  ;; Form one entry of B = -4.7750 A + 2.0315 A^2.
+  (def- muon-b ((a f64) (sq f64)) -> f64
+    (f64+ (f64* -4.7750 a) (f64* 2.0315 sq)))
+
+  ;; Form the lower triangle of B and mirror it to preserve symmetry.
+  (def- muon-poly! ((a i64) (b i64) (r i64) (i i64) (j i64)) -> i64 !ffi
+    (cond
+      ((fx>= i r) 0)
+      ((fx> j i) (muon-poly! a b r (fx+ i 1) 0))
+      (t
+       (let* ((ij (fx* 8 (fx+ (fx* i r) j)))
+              (sq (dot a (fx* 8 (fx* i r)) 8 a (fx* 8 (fx* j r)) 8 r 0.0))
+              (v (muon-b (ffi-read-f64 a ij) sq)))
+         (ffi-write-f64 b ij v)
+         (if (fx= i j) 0 (progn (ffi-write-f64 b (fx* 8 (fx+ (fx* j r) i)) v) 0))
+         (muon-poly! a b r i (fx+ j 1))))))
+
+  ;; Form X' = 3.4445 X + B X in a separate buffer.
+  (def- muon-product! ((x i64) (b i64) (dst i64) (r i64) (c i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let* ((row (fx/ i c)) (col (fxmod i c)) (off (fx* 8 i))
+             (v (dot b (fx* 8 (fx* row r)) 8 x (fx* 8 col) (fx* 8 c) r 0.0)))
+        (ffi-write-f64 dst off (f64+ (f64* (muon-a) (ffi-read-f64 x off)) v))
+        (muon-product! x b dst r c (fx+ i 1) n))))
+
+  ;; Find disjoint row supports in one row-major scan, stopping on the first shared column.
+  (def- muon-disjoint-rows? ((x i64) (seen i64) (i i64) (end i64) (c i64)) -> bool !ffi
+    (or (fx= i end)
+        (if (f64= (ffi-read-f64 x (fx* i 8)) 0.0)
+          (muon-disjoint-rows? x seen (fx+ i 1) end c)
+          (let ((j (fxmod i c)))
+            (and (fx= (ffi-read-u8 seen j) 0)
+                 (progn (ffi-write-u8 seen j 1) (muon-disjoint-rows? x seen (fx+ i 1) end c)))))))
+
+  ;; Apply the diagonal B update in place; row scaling cannot introduce new support.
+  (def- muon-diagonal-product! ((p i64) (j i64) (c i64) (b f64)) -> i64 !ffi
+    (if (fx= j c) 0
+      (let* ((off (fx* j 8)) (v (ffi-read-f64 p off)))
+        (ffi-write-f64 p off (f64+ (f64* (muon-a) v) (f64* b v)))
+        (muon-diagonal-product! p (fx+ j 1) c b))))
+
+  ;; With a diagonal Gram matrix every row's five updates are independent.
+  (def- muon-iterate-row! ((p i64) (c i64) (steps i64)) -> i64 !ffi
+    (if (fx= steps 0) 0
+      (let ((a (ffi-f64-dot-ptr p p c)))
+        (muon-diagonal-product! p 0 c (muon-b a (f64* a a)))
+        (muon-iterate-row! p c (fx- steps 1)))))
+
+  ;; Avoid cubic work for disjoint-support rows without changing the polynomial.
+  (def- muon-iterate-disjoint! ((x i64) (r i64) (c i64) (i i64)) -> i64 !ffi
+    (if (fx= i r) x
+      (progn
+        (muon-iterate-row! (fx+ x (fx* 8 (fx* i c))) c 5)
+        (muon-iterate-disjoint! x r c (fx+ i 1)))))
+
+  ;; The canonical five-step iteration moves small singular values toward 1 but
+  ;; can oscillate near 1. It approximates, rather than computes, the polar factor.
+  (def- muon-iterate! ((x i64) (dst i64) (a i64) (b i64) (r i64) (c i64) (left i64)) -> i64 !ffi
+    (if (fx<= left 0)
+      x
+      (progn
+        (muon-gram! x a r c 0 0)
+        (muon-poly! a b r 0 0)
+        (muon-product! x b dst r c 0 (fx* r c))
+        (muon-iterate! dst x a b r c (fx- left 1)))))
+
+  ;; Apply the polar direction in original layout after decoupled decay.
+  (def- muon-update! ((p i64) (x i64) (i i64) (n i64) (width i64) (cols i64) (wide i64)
+                     (transposed bool) (lr f64) (decay f64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let* ((off (fx* width (muon-index i cols wide transposed)))
+             (w (load-float p off width)) (d (ffi-read-f64 x (fx* 8 i))))
+        (store-float! p off width (f64- (f64* decay w) (f64* lr d)))
+        (muon-update! p x (fx+ i 1) n width cols wide transposed lr decay))))
+
+  ;; Use O(rows*cols + min(rows, cols)^2) reusable workspace and transpose tall inputs.
+  (def- muon-step ((st rt/RtState) (p rt/TensorSlot) (g rt/TensorSlot) (v i64) (lr f64)
+                   (mu f64) (decay f64) (nest bool) (rows i64) (cols i64)) -> (pair sym any) !ffi
+    (let* ((transposed (fx> rows cols)) (r (if transposed cols rows)) (c (if transposed rows cols))
+           (n (rt/tensorslot-numel p)) (rr (fx* r r)) (cells (fx* 2 (fx+ n rr))) (width (stride p)))
+      (if (fx> cells 144115188075855871)
+        (bad-arg "Muon workspace size overflow")
+        (with-ok ((x (rt/rt-host-ws! st (fx* 8 cells))))
+          (let* ((dst (fx+ x (fx* 8 n))) (a (fx+ dst (fx* 8 n))) (b (fx+ a (fx* 8 rr)))
+                 (status (muon-pack! (rt/tensorslot-host-ptr g) v x dst 0 n width cols c transposed
+                                     (rounded width mu) (rounded width (f64- 1.0 mu)) nest)))
+            (if (not (finite? status))
+              (nonfinite-error)
+              (let* ((bytes (fx* 8 n)) (scale (max-mag x 0 bytes 8 0.0))
+                     (divisor (if (f64= scale 0.0) 1.0 scale))
+                     (l2 (if (f64= scale 0.0) 1.0 (f64sqrt (scaled-squares x 0 bytes 8 scale 0.0)))))
+                (muon-normalize! x v dst 0 n width cols c transposed divisor l2)
+                (let ((dir (cond
+                             ((f64= scale 0.0) x)
+                             ((or (fx= r 1) (progn (rt/rt-memset dst 0 c) (muon-disjoint-rows? x dst 0 n c)))
+                              (muon-iterate-disjoint! x r c 0))
+                             (t (muon-iterate! x dst a b r c 5)))))
+                  (muon-update! (rt/tensorslot-host-ptr p) dir 0 n width cols c transposed lr decay)
+                  (rt/ok-val (rt/tensorslot-handle p))))))))))
+
+  ;; Muon requires a nonempty matrix and an optional velocity consistent with momentum.
+  (def- h-muon ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (len args) 7))
+      (bad-arg "Muon expects p g velocity lr momentum wd nesterov")
+      (with-ok ((p (tensor-arg st args 0 "parameter")) (g (peer-arg st args 1 "gradient" p))
+                (v (state-arg st args 2 "velocity" p t)) (lr (arg-number args 3 "lr"))
+                (mu (arg-number args 4 "momentum")) (wd (arg-number args 5 "weight decay"))
+                (nest (arg-flag args 6 "nesterov")))
+        (let ((sh (rt/tensorslot-shape p)) (decay (f64- 1.0 (f64* lr wd))) (width (stride p)))
+          (cond
+            ((or (not (fx= (len sh) 2)) (fx= (rt/tensorslot-numel p) 0)) (rt/err-val "ERR_SHAPE" "Muon requires a nonempty matrix"))
+            ((or (f64< lr 0.0) (not (beta? mu)) (f64< wd 0.0) (not (eq (f64= mu 0.0) (fx= v 0))) (and nest (fx= v 0))
+                 (not (and (fits-width? width lr) (fits-width? width decay))))
+             (bad-arg "invalid Muon hyperparameters or missing momentum state"))
+            ((not (disjoint? (list (rt/tensorslot-host-ptr p) (rt/tensorslot-host-ptr g) v) (rt/tensorslot-nbytes p)))
+             (alias-error))
+            (t (muon-step st p g v lr mu decay nest (car sh) (car (cdr sh)))))))))
+
+  ;; Evaluate a schedule without summing phase lengths (avoids integer overflow).
+  (def- lr-rate ((step i64) (warm i64) (stable i64) (decay i64) (peak f64) (floor f64) (cosine bool)) -> f64
+    (requires (and (>= step 0) (>= warm 0) (>= stable 0) (>= decay 0)))
+    (cond
+      ((fx< step warm) (f64* peak (f64/ (f64 step) (f64 warm))))
+      ((or (fx= decay 0) (fx<= (fx- step warm) stable)) peak)
+      (t
+       (let ((elapsed (fx- (fx- step warm) stable)))
+         (if (fx>= elapsed decay)
+           floor
+           (let* ((remaining (f64/ (f64 (fx- decay elapsed)) (f64 decay)))
+                  (factor (if cosine
+                            (let ((s (math/sin (f64* 1.5707963267948966 remaining)))) (f64* s s))
+                            remaining)))
+             (f64+ floor (f64* (f64- peak floor) factor))))))))
+
+  ;; Parse total steps for warmup/decay, or separate phases for WSD.
+  (def- schedule ((args (list str)) (wsd bool) (cosine bool)) -> (pair sym any)
+    (if (not (fx= (len args) (if wsd 6 5)))
+      (bad-arg (if wsd "WSD expects step warmup stable decay peak floor" "schedule expects step warmup total peak floor"))
+      (with-ok ((step (rt/arg-u64 args 0 "step")) (warm (rt/arg-u64 args 1 "warmup"))
+                (n (rt/arg-u64 args 2 (if wsd "stable" "total")))
+                (d (if wsd (rt/arg-u64 args 3 "decay") (rt/ok-val (fx- n warm))))
+                (peak (arg-number args (if wsd 4 3) "peak")) (floor (arg-number args (if wsd 5 4) "floor")))
+        (if (or (fx< d 0) (and (fx= warm 0) (fx= n 0) (fx= d 0)) (f64< floor 0.0) (f64> floor peak))
+          (bad-arg "invalid schedule phases or rates")
+          (rt/ok-val (lr-rate step warm (if wsd n 0) d peak floor cosine))))))
+
+  ;; Warm from zero, then cosine anneal toward the floor.
+  (def- h-lr-cosine ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (schedule args nil t))
+
+  ;; Warm from zero, then linearly anneal toward the floor.
+  (def- h-lr-linear ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (schedule args nil nil))
+
+  ;; Hold the peak between warmup and linear decay.
+  (def- h-lr-wsd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (schedule args t nil))
+
+  ;; Validate the reduction before allocating an output tensor.
+  (def- reduction-arg ((args (list str)) (i i64) (kind sym)) -> (pair sym any)
+    (with-ok ((s (rt/arg-str args i "reduction")))
+      (cond ((equal s "none") (rt/ok-val 'none))
+            ((equal s "sum") (rt/ok-val 'sum))
+            ((equal s "mean") (rt/ok-val 'mean))
+            ((and (eq kind 'kl) (equal s "batchmean")) (rt/ok-val 'batchmean))
+            (t (bad-arg "unknown loss reduction")))))
+
+  ;; A caller-provided upstream tensor must match the forward result exactly.
+  (def- upstream-arg ((st rt/RtState) (args (list str)) (i i64) (x rt/TensorSlot) (shape (list i64))) -> (pair sym any) !ffi
+    (with-ok ((u (tensor-arg st args i "upstream")))
+      (cond
+        ((not (fx= (rt/tensorslot-dtype u) (rt/tensorslot-dtype x))) (rt/err-val "ERR_DTYPE" "upstream dtype mismatch"))
+        ((not (equal (rt/tensorslot-shape u) shape)) (rt/err-val "ERR_SHAPE" "upstream shape mismatch"))
+        (t (rt/ok-val (rt/tensorslot-host-ptr u))))))
+
+  ;; Compute log(1 + z) without losing a tiny z to rounding (z lies in [0, 1]).
+  (def- log-one-plus ((z f64)) -> f64
+    (let ((u (f64+ 1.0 z)))
+      (if (f64= u 1.0) z (f64* (math/log u) (f64/ z (f64- u 1.0))))))
+
+  ;; Stable BCE avoids positive exponentials and 0 * infinity for hard targets.
+  (def- bce ((x f64) (y f64)) -> f64
+    (let ((z (math/exp (f64- 0.0 (abs-float x))))
+          (linear
+            (cond
+              ((le? 0.0 x) (if (f64= y 1.0) 0.0 (f64* x (f64- 1.0 y))))
+              ((f64= y 0.0) 0.0)
+              (t (f64* (f64- 0.0 x) y)))))
+      (f64+ linear (log-one-plus z))))
+
+  ;; Evaluate sigmoid(x) - target without cancelling its positive tail at target = 1.
+  (def- bce-grad ((x f64) (y f64)) -> f64
+    (let* ((z (math/exp (f64- 0.0 (abs-float x)))) (tail (f64/ z (f64+ 1.0 z))))
+      (if (le? 0.0 x) (f64- (f64- 1.0 y) tail) (f64- tail y))))
+
+  ;; Elementwise objective, with the convention that zero target contributes zero KL.
+  (def- loss-value ((kind sym) (x f64) (y f64) (delta f64)) -> f64
+    (cond
+      ((eq kind 'bce) (bce x y))
+      ((eq kind 'kl) (if (f64= y 0.0) 0.0 (f64* y (f64- (math/log y) x))))
+      (t
+       (let* ((d (f64- x y)) (a (abs-float d)))
+         (cond ((eq kind 'mse) (f64* d d))
+               ((le? a delta) (f64* (f64* 0.5 d) d))
+               (t (f64* delta (f64- a (f64* 0.5 delta)))))))))
+
+  ;; Derivative with respect to x only; target and Huber delta are constants.
+  (def- loss-grad ((kind sym) (x f64) (y f64) (delta f64)) -> f64
+    (cond
+      ((eq kind 'bce) (bce-grad x y))
+      ((eq kind 'kl) (f64- 0.0 y))
+      ((eq kind 'mse) (f64* 2.0 (f64- x y)))
+      (t
+       (let ((d (f64- x y)) (lo (f64- 0.0 delta)))
+         (cond ((f64> d delta) delta) ((f64< d lo) lo) (t d))))))
+
+  ;; Running loss sum stays in f64 for both input types; unreduced outputs keep the input dtype.
+  (def- loss-forward! ((kind sym) (x i64) (y i64) (out i64) (off i64) (end i64) (width i64)
+                       (delta f64) (reduce bool) (acc f64)) -> f64 !ffi
+    (if (fx>= off end)
+      acc
+      (let ((v (loss-value kind (load-float x off width) (load-float y off width) delta)))
+        (if reduce
+          (loss-forward! kind x y out (fx+ off width) end width delta reduce (f64+ acc v))
+          (progn
+            (store-float! out off width v)
+            (loss-forward! kind x y out (fx+ off width) end width delta reduce acc))))))
+
+  ;; Multiply by upstream and apply the reduction's scale to each input gradient.
+  (def- loss-backward! ((kind sym) (x i64) (y i64) (out i64) (up i64) (off i64) (end i64) (width i64)
+                        (delta f64) (reduce bool) (divisor f64)) -> i64 !ffi
+    (if (fx>= off end)
+      0
+      (let ((u (if (fx= up 0) 1.0 (load-float up (if reduce 0 off) width)))
+            (d (loss-grad kind (load-float x off width) (load-float y off width) delta)))
+        (store-float! out off width (f64* (f64/ d divisor) u))
+        (loss-backward! kind x y out up (fx+ off width) end width delta reduce divisor))))
+
+  ;; Allocate the final result only after every argument and shape has been checked.
+  (def- make-loss ((st rt/RtState) (kind sym) (x rt/TensorSlot) (y rt/TensorSlot) (up i64) (delta f64)
+                   (reduce sym) (backward bool)) -> (pair sym any) !ffi
+    (let* ((shape (rt/tensorslot-shape x)) (reduced (not (eq reduce 'none)))
+           (width (stride x)) (end (rt/tensorslot-nbytes x))
+           (xp (rt/tensorslot-host-ptr x)) (yp (rt/tensorslot-host-ptr y))
+           (divisor (cond ((eq reduce 'mean) (f64 (rt/tensorslot-numel x)))
+                          ((and (eq reduce 'batchmean) (not (null shape))) (f64 (car shape)))
+                          (t 1.0))))
+      (with-ok ((out (rt/rt-tensor-alloc! st (rt/tensorslot-dtype x) (if (and reduced (not backward)) nil shape) nil)))
+        (let ((dst (rt/tensorslot-host-ptr out)))
+          (if backward
+            (loss-backward! kind xp yp dst up 0 end width delta reduced divisor)
+            (let ((sum (loss-forward! kind xp yp dst 0 end width delta reduced 0.0)))
+              (if reduced (store-float! dst 0 width (f64/ sum divisor)) 0)))
+          (rt/ok-val (rt/tensorslot-handle out))))))
+
+  ;; Select family-specific arguments and validate the optional upstream tensor.
+  (def- loss-step ((st rt/RtState) (args (list str)) (kind sym) (backward bool)) -> (pair sym any) !ffi
+    (let* ((huber (eq kind 'huber)) (red-idx (if huber 3 2))
+           (min-args (fx+ red-idx 1)) (argc (len args)) (has-up (and backward (fx= argc (fx+ min-args 1)))))
+      (if (not (or (fx= argc min-args) has-up))
+        (bad-arg "loss expects input, target, reduction, delta for Huber, and optional upstream for backward")
+        (with-ok ((x (tensor-arg st args 0 "input")) (y (peer-arg st args 1 "target" x))
+                  (delta (if huber (arg-number args 2 "delta") (rt/ok-val 1.0)))
+                  (red (reduction-arg args red-idx kind))
+                  (up (if has-up (upstream-arg st args min-args x (if (eq red 'none) (rt/tensorslot-shape x) nil)) (rt/ok-val 0))))
+          (if (le? delta 0.0)
+            (bad-arg "Huber delta must be positive")
+            (make-loss st kind x y up delta red backward))))))
+
+  ;; Dispatch MSE objectives and input gradients through the common reduction path.
+  (def- h-mse-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (loss-step st args 'mse nil))
+  (def- h-mse-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (loss-step st args 'mse t))
+
+  ;; Dispatch Huber objectives and input gradients using the supplied transition delta.
+  (def- h-huber-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (loss-step st args 'huber nil))
+  (def- h-huber-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (loss-step st args 'huber t))
+
+  ;; Dispatch stable logit-space binary cross-entropy and its input gradient.
+  (def- h-bce-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (loss-step st args 'bce nil))
+  (def- h-bce-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (loss-step st args 'bce t))
+
+  ;; Dispatch probability-target KL objectives and their log-input gradients.
+  (def- h-kl-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (loss-step st args 'kl nil))
+  (def- h-kl-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (loss-step st args 'kl t))
+
+  ;; Accumulate the dot product of max-scaled rows without materializing temporary tensors.
+  (def- cosine-dot ((x i64) (y i64) (off i64) (end i64) (width i64) (sx f64) (sy f64) (acc f64)) -> f64 !ffi
+    (if (fx>= off end)
+      acc
+      (let ((a (f64/ (load-float x off width) sx)) (b (f64/ (load-float y off width) sy)))
+        (cosine-dot x y (fx+ off width) end width sx sy (f64+ acc (f64* a b))))))
+
+  ;; Account for the epsilon floor while keeping the true norm in scaled form.
+  (def- cosine-factor ((scale f64) (norm f64) (eps f64)) -> f64
+    (if (f64< scale (f64/ eps norm)) (f64/ scale eps) (f64/ 1.0 norm)))
+
+  ;; Compute cosine similarity for a single row, with independently clamped norms.
+  (def- cosine-row ((x i64) (y i64) (start i64) (end i64) (width i64) (eps f64)) -> f64 !ffi
+    (let ((sx (max-mag x start end width 0.0)) (sy (max-mag y start end width 0.0)))
+      (cond
+        ((not (and (finite? sx) (finite? sy))) (f64/ 0.0 0.0))
+        ((or (f64= sx 0.0) (f64= sy 0.0)) 0.0)
+        (t
+         (let* ((nx (f64sqrt (scaled-squares x start end width sx 0.0)))
+                (ny (f64sqrt (scaled-squares y start end width sy 0.0)))
+                (v (f64* (f64* (cosine-dot x y start end width sx sy 0.0) (cosine-factor sx nx eps))
+                         (cosine-factor sy ny eps))))
+           (cond ((f64> v 1.0) 1.0) ((f64< v -1.0) -1.0) (t v)))))))
+
+  ;; Strip the last axis by storing one similarity per contiguous row.
+  (def- cosine-loop! ((x i64) (y i64) (out i64) (start i64) (end i64) (dst i64)
+                      (row-bytes i64) (width i64) (eps f64)) -> i64 !ffi
+    (if (fx>= start end)
+      0
+      (let ((next (fx+ start row-bytes)))
+        (store-float! out dst width (cosine-row x y start next width eps))
+        (cosine-loop! x y out next end (fx+ dst width) row-bytes width eps))))
+
+  ;; Allocate one output value per row; zero outer dimensions remain empty.
+  (def- h-cosine-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((argc (len args)))
+      (if (not (or (fx= argc 2) (fx= argc 3)))
+        (bad-arg "cosine similarity expects input target [eps]")
+        (with-ok ((x (tensor-arg st args 0 "input")) (y (peer-arg st args 1 "target" x))
+                  (eps (if (fx= argc 3) (arg-number args 2 "eps") (rt/ok-val 1e-8))))
+          (let ((rshape (reverse (rt/tensorslot-shape x))))
+            (cond
+              ((le? eps 0.0) (bad-arg "cosine epsilon must be positive"))
+              ((or (null rshape) (fx= (car rshape) 0)) (rt/err-val "ERR_SHAPE" "cosine requires a nonempty last axis"))
+              (t
+               (with-ok ((out (rt/rt-tensor-alloc! st (rt/tensorslot-dtype x) (reverse (cdr rshape)) nil)))
+                 (let ((width (stride x)) (end (rt/tensorslot-nbytes x)))
+                   (if (fx= end 0) 0
+                     (cosine-loop! (rt/tensorslot-host-ptr x) (rt/tensorslot-host-ptr y) (rt/tensorslot-host-ptr out)
+                                   0 end 0 (fx* width (car rshape)) width eps)))
+                 (rt/ok-val (rt/tensorslot-handle out))))))))))
+
+  ;; Register exact names while preserving all unrelated entries in the registry.
+  (def register-optim-sched-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((reg (rt/verb-register! reg "OPTIM_SGD_STEP" h-sgd))
+           (reg (rt/verb-register! reg "OPTIM_ADAM_STEP" h-adam))
+           (reg (rt/verb-register! reg "OPTIM_ADAMW_STEP" h-adamw))
+           (reg (rt/verb-register! reg "OPTIM_ADAGRAD_STEP" h-adagrad))
+           (reg (rt/verb-register! reg "OPTIM_RMSPROP_STEP" h-rmsprop))
+           (reg (rt/verb-register! reg "OPTIM_MUON_STEP" h-muon))
+           (reg (rt/verb-register! reg "GRAD_CLIP_NORM" h-clip-norm))
+           (reg (rt/verb-register! reg "GRAD_CLIP_VALUE" h-clip-value))
+           (reg (rt/verb-register! reg "LR_WARMUP_COSINE" h-lr-cosine))
+           (reg (rt/verb-register! reg "LR_WARMUP_LINEAR" h-lr-linear))
+           (reg (rt/verb-register! reg "LR_WSD" h-lr-wsd))
+           (reg (rt/verb-register! reg "LOSS_MSE_FWD" h-mse-fwd))
+           (reg (rt/verb-register! reg "LOSS_MSE_BWD" h-mse-bwd))
+           (reg (rt/verb-register! reg "LOSS_HUBER_FWD" h-huber-fwd))
+           (reg (rt/verb-register! reg "LOSS_HUBER_BWD" h-huber-bwd))
+           (reg (rt/verb-register! reg "LOSS_BCE_LOGITS_FWD" h-bce-fwd))
+           (reg (rt/verb-register! reg "LOSS_BCE_LOGITS_BWD" h-bce-bwd))
+           (reg (rt/verb-register! reg "LOSS_KL_DIV_FWD" h-kl-fwd))
+           (reg (rt/verb-register! reg "LOSS_KL_DIV_BWD" h-kl-bwd)))
+      (rt/verb-register! reg "LOSS_COSINE_SIM_FWD" h-cosine-fwd))))

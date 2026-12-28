@@ -1,0 +1,1021 @@
+;;; Host-only fused kernels. Wire operands are plain handles (h:<id> also accepted).
+;;; Each call returns one fresh handle. Packed results are flat, in the documented order.
+(module cpu.cpu_fused
+  (export register-cpu-fused-verbs!)
+  (import cpu.rt_iface :as rt)
+  (import ml.math_pure :as math)
+
+  ;; Sequence fallible operations on the facade's tagged pairs without throwing.
+  (defmacro with-ok (bindings &rest body)
+    (if (null bindings)
+      `(progn ,@body)
+      (let ((b (car bindings)))
+        `(let ((result# ,(cadr b)))
+           (if (eq (car result#) 'err) result#
+             (let ((,(car b) (cdr result#)))
+               (with-ok ,(cdr bindings) ,@body)))))))
+
+  ;; Reject unsupported sessions before any tensor lookup or allocation.
+  (def- arity ((st rt/RtState) (args (list str)) (lo i64) (hi i64)) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "runtime session is poisoned"))
+      ((rt/rt-is-cuda st) (rt/err-val "ERR_INVALID_ARG" "fused CPU verb requires a host session"))
+      ((or (fx< (length args) lo) (fx> (length args) hi))
+       (rt/err-val "ERR_PARSE" (cat "expected " (str lo) (if (fx= lo hi) "" (cat ".." (str hi))) " arguments")))
+      (t (rt/ok-val 0))))
+
+  ;; Keep untyped payloads at the boundary; only live host slots enter kernels.
+  (def- host-slot ((st rt/RtState) (args (list str)) (i i64) (name str) (optional bool)) -> (pair sym any) !ffi
+    (with-ok ((token (rt/arg-str args i name)))
+      (if (and optional (or (equal token "0") (equal token "none")))
+        (rt/ok-val nil)
+        (let ((ref (if (and (fx> (len token) 2) (equal (sub token 0 2) "h:"))
+                     (sub token 2 (len token)) token)))
+          (with-ok ((slot (rt/arg-tensor st (list ref) 0 name)))
+            (if (or (rt/tensorslot-is-cuda slot)
+                    (and (fx> (rt/tensorslot-numel slot) 0) (fx= (rt/tensorslot-host-ptr slot) 0)))
+              (rt/err-val "ERR_INVALID_ARG" (cat name " requires host storage"))
+              (rt/ok-val slot)))))))
+
+  ;; A nil optional operand has no storage and is not a dtype or size constraint.
+  (def- matches? ((slot any) (dt i64) (n i64)) -> bool
+    (or (null slot) (and (fx= (rt/tensorslot-dtype slot) dt) (fx= (rt/tensorslot-numel slot) n))))
+
+  ;; Accept only the two floating formats implemented by the arithmetic kernels.
+  (def- float-dtype? ((dt i64)) -> bool (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64))))
+
+  ;; Missing affine operands use a null pointer, never an invented tensor.
+  (def- ptr ((slot any)) -> i64 (if (null slot) 0 (rt/tensorslot-host-ptr slot)))
+
+  ;; Widen f32 at the storage boundary and narrow once when writing a result.
+  (def- rd ((p i64) (dt i64) (i i64)) -> f64 !ffi
+    (if (fx= dt 0) (ffi-read-f32 p (fx* i 4)) (ffi-read-f64 p (fx* i 8))))
+
+  ;; Store a floating result at an already checked element index.
+  (def- wr ((p i64) (dt i64) (i i64) (x f64)) -> i64 !ffi
+    (if (fx= dt 0) (ffi-write-f32 p (fx* i 4) x) (ffi-write-f64 p (fx* i 8) x))
+    0)
+
+  ;; Read an optional column affine value with its identity as the default.
+  (def- affine ((p i64) (dt i64) (i i64) (identity f64)) -> f64 !ffi
+    (if (fx= p 0) identity (rd p dt i)))
+
+  ;; Some f32 compositions intentionally round at each operator boundary.
+  (def- narrow ((dt i64) (x f64)) -> f64
+    (if (fx= dt 0) (f32-bits->f64 (f64->f32-bits x)) x))
+
+  ;; Canonical NaN for nonfinite score rows, independent of compiler compare lowering.
+  (def- qnan () -> f64 (bits->f64 9221120237041090560))
+
+  ;; Use IEEE bits to distinguish NaN from infinity in row reductions.
+  (def- abs-float-bits ((x f64)) -> int (u64-and (f64->bits x) 9223372036854775807))
+
+  ;; IEEE sign transforms also preserve negative zero and NaN payloads.
+  (def- abs-float ((x f64)) -> f64 (bits->f64 (abs-float-bits x)))
+
+  ;; Toggle the sign bit even for zero.
+  (def- neg-float ((x f64)) -> f64 (bits->f64 (u64-xor (f64->bits x) 9223372036854775808)))
+
+  ;; Test for a finite scalar without comparing against a possibly signaling NaN.
+  (def- finite? ((x f64)) -> bool (u64< (abs-float-bits x) 9218868437227405312))
+
+  ;; NaN must poison a participating softmax row rather than be ignored by max.
+  (def- nan? ((x f64)) -> bool (u64> (abs-float-bits x) 9218868437227405312))
+
+  ;; Use explicit IEEE negative infinity for max reductions and hard masks.
+  (def- neg-inf () -> f64 (bits->f64 18442240474082181120))
+
+  ;; Check the decimal syntax that the facade's non-validating conversion accepts.
+  (def- skip-digits ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (skip-digits s (fx+ i 1) n) i))
+
+  ;; Skip at most one decimal sign.
+  (def- skip-sign ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 43) (fx= (byte s i) 45))) (fx+ i 1) i))
+
+  ;; Require at least one mantissa digit and, if present, a complete exponent.
+  (def- decimal? ((s str) (n i64)) -> bool
+    (let* ((start (skip-sign s 0 n))
+           (whole (skip-digits s start n))
+           (dot (and (fx< whole n) (fx= (byte s whole) 46)))
+           (frac (if dot (fx+ whole 1) whole))
+           (end (skip-digits s frac n)))
+      (and (or (fx> whole start) (fx> end frac))
+           (or (fx= end n)
+               (and (or (fx= (byte s end) 101) (fx= (byte s end) 69))
+                    (let ((exp-start (skip-sign s (fx+ end 1) n)))
+                      (and (fx< exp-start n) (fx= (skip-digits s exp-start n) n))))))))
+
+  ;; Decode the exact IEEE wire spelling for scalar constants.
+  (def- read-hex ((s str) (i i64) (n i64) (acc int)) -> (pair sym any)
+    (if (fx= i n) (rt/ok-val acc)
+      (let* ((b (byte s i))
+             (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+                      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+                      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+                      (t -1))))
+        (if (fx< d 0) (rt/err-val "ERR_PARSE" "invalid floating-point bits")
+          (read-hex s (fx+ i 1) n (u64-or (u64-shl acc 4) (u64 d)))))))
+
+  ;; f32 raw tokens are accepted only for legacy f32 elementwise steps.
+  (def- scalar ((text str) (allow-f32 bool)) -> (pair sym any) !ffi
+    (let ((n (len text)))
+      (cond
+        ((and (or (fx= n 18) (and allow-f32 (fx= n 10))) (equal (sub text 0 2) "0x"))
+         (with-ok ((bits (read-hex text 2 n 0)))
+           (rt/ok-val (if (fx= n 18) (bits->f64 bits) (f32-bits->f64 bits)))))
+        ((decimal? text n) (rt/arg-f64 (list text) 0 "scalar"))
+        (t (rt/err-val "ERR_PARSE" "invalid floating-point argument")))))
+
+  ;; Fail closed on malformed scalars before any kernel allocations.
+  (def- float-arg ((args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
+    (with-ok ((text (rt/arg-str args i name))) (scalar text nil)))
+
+  ;; Largest f64 element count whose byte size fits the session's fixnum range.
+  (def- max-wide-elems () -> i64 144115188075855871)
+
+  ;; Allocate an f64 accumulator slab only when needed, without size wrap.
+  (def- workspace ((st rt/RtState) (n i64)) -> (pair sym any) !ffi
+    (cond
+      ((or (fx< n 0) (fx> n (max-wide-elems)))
+       (rt/err-val "ERR_SHAPE" "fused workspace size overflow"))
+      ((fx= n 0) (rt/ok-val 0))
+      (t (rt/rt-host-ws! st (fx* n 8)))))
+
+  ;; Finish a verb with the wire handle rather than exposing a host pointer.
+  (def- output ((slot rt/TensorSlot)) -> (pair sym any) (rt/ok-val (rt/tensorslot-handle slot)))
+
+  ;; Widen a contiguous dot product for gradient and projection reductions.
+  (def- dot ((a i64) (dt-a i64) (ai i64) (b i64) (dt-b i64) (bi i64) (n i64) (j i64) (sum f64)) -> f64 !ffi
+    (if (fx= j n) sum
+      (dot a dt-a ai b dt-b bi n (fx+ j 1) (f64+ sum (f64* (rd a dt-a (fx+ ai j)) (rd b dt-b (fx+ bi j)))))))
+
+  ;; Use a scaled centered row, so squaring extreme finite f64 inputs cannot overflow.
+  (struct NormStats (origin f64) (scale f64) (mean f64) (denom f64))
+
+  ;; Subtract before scaling when possible to preserve close differences at large offsets.
+  (def- relative ((x f64) (origin f64) (scale f64)) -> f64
+    (let ((d (f64- x origin)))
+      (if (finite? d) (f64/ d scale) (f64- (f64/ x scale) (f64/ origin scale)))))
+
+  ;; Find a row scale that keeps all finite magnitudes at most one.
+  (def- scale-row ((x i64) (dt i64) (i i64) (end i64) (scale f64)) -> f64 !ffi
+    (if (fx= i end) scale
+      (let ((v (abs-float (rd x dt i))))
+        (scale-row x dt (fx+ i 1) end (if (f64> v scale) v scale)))))
+
+  ;; Sum scaled deviations, or their centered squares, without forming x^2.
+  (def- norm-moment ((x i64) (dt i64) (i i64) (end i64) (o f64) (s f64) (mu f64) (sq bool) (acc f64)) -> f64 !ffi
+    (if (fx= i end) acc
+      (let ((d (f64- (relative (rd x dt i) o s) mu)))
+        (norm-moment x dt (fx+ i 1) end o s mu sq (f64+ acc (if sq (f64* d d) d))))))
+
+  ;; Center relative to the first input; use hypot-style scaling for epsilon too.
+  (def- norm-stats ((x i64) (dt i64) (base i64) (cols i64) (eps f64) (layer bool)) -> NormStats !ffi
+    (let* ((end (fx+ base cols)) (o (if layer (rd x dt base) 0.0))
+           (s0 (scale-row x dt base end (f64sqrt eps))) (s (if (f64= s0 0.0) 1.0 s0))
+           (mu (if layer (f64/ (norm-moment x dt base end o s 0.0 nil 0.0) (f64 cols)) 0.0))
+           (var (f64/ (norm-moment x dt base end o s mu t 0.0) (f64 cols)))
+           (std (f64sqrt var)) (e (f64/ (f64sqrt eps) s))
+           (hi (if (f64> std e) std e)) (lo (if (f64> std e) e std))
+           (rat (if (f64= hi 0.0) 0.0 (f64/ lo hi))))
+      (make-normstats o s mu (if (nan? std) std (f64* hi (f64sqrt (f64+ 1.0 (f64* rat rat))))))))
+
+  ;; Reuse each row's statistics across its affine and derivative passes.
+  (def- normalized ((x f64) (s NormStats)) -> f64
+    (f64/ (f64- (relative x (normstats-origin s) (normstats-scale s)) (normstats-mean s)) (normstats-denom s)))
+
+  ;; Apply the optional per-column affine transformation to one row.
+  (def- norm-write-row ((x i64) (w i64) (b i64) (out i64) (dt i64) (base i64) (cols i64) (s NormStats) (j i64)) -> i64 !ffi
+    (if (fx= j cols) 0
+      (let* ((i (fx+ base j)) (v (normalized (rd x dt i) s)) (a (f64* v (affine w dt j 1.0))))
+        (wr out dt i (if (fx= b 0) a (f64+ a (rd b dt j))))
+        (norm-write-row x w b out dt base cols s (fx+ j 1)))))
+
+  ;; Shared forward kernel also serves the two RMSNorms inside the Llama block.
+  (def- norm-forward ((x i64) (w i64) (b i64) (out i64) (dt i64) (rows i64) (cols i64) (eps f64) (layer bool) (r i64)) -> i64 !ffi
+    (if (fx= r rows) 0
+      (let ((base (fx* r cols)))
+        (norm-write-row x w b out dt base cols (norm-stats x dt base cols eps layer) 0)
+        (norm-forward x w b out dt rows cols eps layer (fx+ r 1)))))
+
+  ;; Accumulate dW/dB and the two row scalars needed by dX.
+  (def- norm-grad-stats ((dy i64) (x i64) (w i64) (wide i64) (dt i64) (base i64) (cols i64) (s NormStats)
+                         (layer bool) (has-bias bool) (mode sym) (j i64) (sum f64) (prod f64)) -> (pair f64 f64) !ffi
+    (if (fx= j cols) (cons (f64/ sum (f64 cols)) (f64/ prod (f64 cols)))
+      (let* ((i (fx+ base j)) (d (rd dy dt i)) (xh (normalized (rd x dt i) s))
+             (g (if (eq mode 'dw) 0.0 (f64* d (affine w dt j 1.0)))))
+        (if (not (eq mode 'dx))
+          (progn
+            (wr wide 1 j (f64+ (rd wide 1 j) (f64* d xh)))
+            (if has-bias (let ((k (fx+ cols j))) (wr wide 1 k (f64+ (rd wide 1 k) d))) 0)) 0)
+        (norm-grad-stats dy x w wide dt base cols s layer has-bias mode (fx+ j 1)
+                         (if layer (f64+ sum g) sum) (if (eq mode 'dw) prod (f64+ prod (f64* g xh)))))))
+
+  ;; Subtract the two mean projections before applying the inverse standard deviation.
+  (def- norm-dx-row ((dy i64) (x i64) (w i64) (out i64) (dt i64) (base i64) (cols i64) (s NormStats)
+                     (avg f64) (proj f64) (j i64)) -> i64 !ffi
+    (if (fx= j cols) 0
+      (let* ((i (fx+ base j)) (xh (normalized (rd x dt i) s)) (g (f64* (rd dy dt i) (affine w dt j 1.0)))
+             (z (f64- (f64- g avg) (f64* xh proj)))
+             (scale (normstats-scale s)) (denom (normstats-denom s)) (std (f64* scale denom)))
+        (wr out dt i (if (finite? std) (f64/ z std) (f64/ (f64/ z scale) denom)))
+        (norm-dx-row dy x w out dt base cols s avg proj (fx+ j 1)))))
+
+  ;; Narrow wide accumulators into the requested result layout.
+  (def- cast-copy ((wide i64) (out i64) (dt i64) (off i64) (end i64) (j i64)) -> i64 !ffi
+    (if (fx= j end) 0
+      (progn (wr out dt (fx+ off j) (rd wide 1 j)) (cast-copy wide out dt off end (fx+ j 1)))))
+
+  ;; Walk backward rows deterministically and emit column sums only once.
+  (def- norm-backward ((dy i64) (x i64) (w i64) (out i64) (wide i64) (dt i64) (rows i64) (cols i64)
+                       (eps f64) (layer bool) (has-bias bool) (mode sym) (r i64)) -> i64 !ffi
+    (if (fx= r rows)
+      (if (eq mode 'dx) 0 (cast-copy wide out dt (if (eq mode 'dw) 0 (fx* rows cols)) (if has-bias (fx* 2 cols) cols) 0))
+      (let* ((base (fx* r cols)) (s (norm-stats x dt base cols eps layer))
+             (stats (norm-grad-stats dy x w wide dt base cols s layer has-bias mode 0 0.0 0.0)))
+        (if (eq mode 'dw) 0 (norm-dx-row dy x w out dt base cols s (car stats) (cdr stats) 0))
+        (norm-backward dy x w out wide dt rows cols eps layer has-bias mode (fx+ r 1)))))
+
+  ;; Validate flattened row geometry before either normalization pass.
+  (def- norm-run ((st rt/RtState) (x rt/TensorSlot) (w any) (b any) (dy any)
+                  (rows i64) (cols i64) (eps f64) (layer bool) (has-bias bool) (mode sym)) -> (pair sym any) !ffi
+    (let ((dt (rt/tensorslot-dtype x)) (n (rt/shape-numel (list rows cols))))
+      (cond
+        ((or (fx< n 0) (fx<= cols 0) (not (finite? eps)) (f64< eps 0.0))
+         (rt/err-val "ERR_INVALID_ARG" "invalid normalization dimensions or epsilon"))
+        ((or (not (float-dtype? dt)) (not (matches? x dt n)) (not (matches? dy dt n))
+             (not (matches? w dt cols)) (not (matches? b dt cols)))
+         (rt/err-val "ERR_INVALID_ARG" "normalization operand dtype or size mismatch"))
+        ((and (not (null dy)) (not (eq mode 'dx)) (fx> cols (max-wide-elems)))
+         (rt/err-val "ERR_SHAPE" "normalization gradient size overflow"))
+        (t
+         (let ((c (if (or (null dy) (eq mode 'dx)) 0 (fx* cols (if has-bias 2 1)))))
+           (with-ok ((wide (workspace st (if (fx= rows 0) 0 c)))
+                     (out (rt/rt-tensor-alloc! st dt (if (eq mode 'dw) (list cols) (if (eq mode 'packed) (list (fx+ n c)) (rt/tensorslot-shape x))) nil)))
+             ;; No rows to accumulate: the zeroed result already contains dW and optional dB.
+             (cond
+               ((fx= rows 0) 0)
+               ((null dy) (norm-forward (ptr x) (ptr w) (ptr b) (ptr out) dt rows cols eps layer 0))
+               (t (rt/rt-memset wide 0 (fx* c 8))
+                  (norm-backward (ptr dy) (ptr x) (ptr w) (ptr out) wide dt rows cols eps layer has-bias mode 0)))
+             (output out)))))))
+
+  ;; RMSNorm x w rows cols eps; LayerNorm x w|0 b|0 rows cols eps.
+  (def- norm-fwd-args ((st rt/RtState) (args (list str)) (layer bool)) -> (pair sym any) !ffi
+    (let ((i (if layer 3 2)))
+      (with-ok ((_ (arity st args (fx+ i 3) (fx+ i 3)))
+                (x (host-slot st args 0 "x" nil)) (w (host-slot st args 1 "w" layer))
+                (b (if layer (host-slot st args 2 "bias" t) (rt/ok-val nil)))
+                (r (rt/arg-i64 args i "rows")) (c (rt/arg-i64 args (fx+ i 1) "cols"))
+                (eps (float-arg args (fx+ i 2) "eps")))
+        (norm-run st x w b nil r c eps layer nil 'forward))))
+
+  ;; dy x w rows cols eps [has_bias]; backward packs dx, dw, and optional db.
+  (def- norm-bwd-args ((st rt/RtState) (args (list str)) (layer bool) (mode sym)) -> (pair sym any) !ffi
+    (with-ok ((_ (arity st args 6 (if (and layer (eq mode 'packed)) 7 6)))
+              (dy (host-slot st args 0 "dy" nil)) (x (host-slot st args 1 "x" nil))
+              (w (host-slot st args 2 "w" layer)) (r (rt/arg-i64 args 3 "rows"))
+              (c (rt/arg-i64 args 4 "cols")) (eps (float-arg args 5 "eps"))
+              (bias (if (fx= (length args) 7) (rt/arg-i64 args 6 "has_bias") (rt/ok-val 0))))
+      (if (or (fx< bias 0) (fx> bias 1)) (rt/err-val "ERR_INVALID_ARG" "has_bias must be 0 or 1")
+        (norm-run st x w nil dy r c eps layer (fx= bias 1) mode))))
+
+  ;; Compute a stable max over the participating row, propagating NaN.
+  (def- row-max ((p i64) (dt i64) (i i64) (end i64) (m f64)) -> f64 !ffi
+    (if (fx= i end) m
+      (let ((v (rd p dt i)))
+        (if (nan? v) v (row-max p dt (fx+ i 1) end (if (f64> v m) v m))))))
+
+  ;; Evaluate the partition function only after subtracting a finite max.
+  (def- row-exp-sum ((p i64) (dt i64) (i i64) (end i64) (m f64) (sum f64)) -> f64 !ffi
+    (if (fx= i end) sum
+      (row-exp-sum p dt (fx+ i 1) end m (f64+ sum (math/exp (f64- (rd p dt i) m))))))
+
+  ;; Softmax dx is y * (dy - dot(dy, y)); forward divides by its row partition.
+  (def- softmax-write ((x i64) (dy i64) (out i64) (dt i64) (i i64) (end i64) (m f64) (sum f64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (let ((v (rd x dt i)))
+        (wr out dt i (cond ((fx> dy 0) (f64* v (f64- (rd dy dt i) sum)))
+                          ((finite? m) (f64/ (math/exp (f64- v m)) sum)) (t (qnan))))
+        (softmax-write x dy out dt (fx+ i 1) end m sum))))
+
+  ;; Reuse the stable CE reduction without materializing a probabilities workspace.
+  (def- softmax-rows ((x i64) (dy i64) (out i64) (dt i64) (rows i64) (cols i64) (r i64)) -> i64 !ffi
+    (if (or (fx= r rows) (fx= cols 0)) 0
+      (let* ((base (fx* r cols)) (end (fx+ base cols))
+             (m (if (fx= dy 0) (row-max x dt base end (neg-inf)) 0.0))
+             (sum (cond ((fx> dy 0) (dot x dt base dy dt base cols 0 0.0))
+                        ((finite? m) (row-exp-sum x dt base end m 0.0)) (t 0.0))))
+        (softmax-write x dy out dt base end m sum)
+        (softmax-rows x dy out dt rows cols (fx+ r 1)))))
+
+  ;; x rows cols or dy y rows cols, returning the input shape.
+  (def- softmax-args ((st rt/RtState) (args (list str)) (bwd bool)) -> (pair sym any) !ffi
+    (let ((i (if bwd 1 0)))
+      (with-ok ((_ (arity st args (fx+ i 3) (fx+ i 3)))
+                (x (host-slot st args i "x/y" nil))
+                (dy (if bwd (host-slot st args 0 "dy" nil) (rt/ok-val nil)))
+                (r (rt/arg-i64 args (fx+ i 1) "rows")) (c (rt/arg-i64 args (fx+ i 2) "cols")))
+        (let ((dt (rt/tensorslot-dtype x)) (n (rt/shape-numel (list r c))))
+          (if (or (fx< n 0) (not (float-dtype? dt)) (not (matches? x dt n)) (not (matches? dy dt n)))
+            (rt/err-val "ERR_INVALID_ARG" "softmax operand dtype or size mismatch")
+            (with-ok ((out (rt/rt-tensor-alloc! st dt (rt/tensorslot-shape x) nil)))
+              (softmax-rows (ptr x) (ptr dy) (ptr out) dt r c 0)
+              (output out)))))))
+
+  ;; Signed class indices use their native storage width, including negative ignore_index.
+  (def- target-at ((p i64) (dt i64) (i i64)) -> int !ffi
+    (if (fx= dt (rt/DT-I32)) (ffi-read-i32 p (fx* i 4)) (ffi-read-i64 p (fx* i 8))))
+
+  ;; Drop leading zeroes to bound the decimal conversion to at most 19 digits.
+  (def- skip-zeroes ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< (fx+ i 1) n) (fx= (byte s i) 48)) (skip-zeroes s (fx+ i 1) n) i))
+
+  ;; ignore_index is signed i64, even though geometry and facade handles use fixnums.
+  (def- ignore-arg ((args (list str)) (i i64)) -> (pair sym any)
+    (with-ok ((s (rt/arg-str args i "ignore_index")))
+      (let* ((n (len s)) (start (skip-zeroes s (skip-sign s 0 n) n)))
+        (cond
+          ((or (fx= start n) (not (fx= (skip-digits s start n) n))) (rt/err-val "ERR_PARSE" "invalid ignore_index"))
+          ((fx> (fx- n start) 19) (rt/err-val "ERR_INVALID_ARG" "ignore_index is outside signed i64"))
+          (t
+           (let* ((m (int (sub s start n))) (v (if (fx= (byte s 0) 45) (- 0 m) m)))
+             (if (or (< v -9223372036854775808) (> v 9223372036854775807))
+               (rt/err-val "ERR_INVALID_ARG" "ignore_index is outside signed i64")
+               (rt/ok-val v))))))))
+
+  ;; Prevalidate every label, including ignored rows, before allocating output.
+  (def- target-count ((p i64) (dt i64) (n i64) (v i64) (ignore int) (i i64) (valid i64)) -> i64 !ffi
+    (if (fx= i n) valid
+      (let ((k (target-at p dt i)))
+        (cond ((= k ignore) (target-count p dt n v ignore (fx+ i 1) valid))
+              ((or (< k 0) (>= k v)) -1)
+              (t (target-count p dt n v ignore (fx+ i 1) (fx+ valid 1)))))))
+
+  ;; Divide each row contribution before summing for mean; split a wide finite subtraction.
+  (def- ce-gap ((m f64) (x f64) (divisor f64)) -> f64
+    (let ((gap (f64- m x)))
+      (if (or (finite? gap) (not (finite? x))) (f64/ gap divisor)
+        (f64- (f64/ m divisor) (f64/ x divisor)))))
+
+  ;; Subtract the target's one-hot indicator after computing its probability.
+  (def- ce-grad-row ((x i64) (dt i64) (out i64) (i i64) (end i64) (target i64) (m f64) (sum f64) (g f64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (progn
+        (wr out dt i (if (finite? m)
+                      (f64* g (f64- (f64/ (math/exp (f64- (rd x dt i) m)) sum) (if (fx= i target) 1.0 0.0))) (qnan)))
+        (ce-grad-row x dt out (fx+ i 1) end target m sum g))))
+
+  ;; Ignored rows never read logits and retain exact zero gradient.
+  (def- ce-rows ((x i64) (dt i64) (targets i64) (td i64) (out i64) (rows i64) (cols i64)
+                 (ignore int) (divisor f64) (g f64) (bwd bool) (r i64) (loss f64)) -> i64 !ffi
+    (if (fx= r rows)
+      (if bwd 0 (wr out dt 0 loss))
+      (let* ((k (target-at targets td r))
+             (base (fx* r cols))
+             (end (fx+ base cols))
+             (skip (= k ignore))
+             (ki
+               (cond
+                 (skip base)
+                 ((fixnump k) (fx+ base k))
+                 (t base)))
+             (m (if skip (neg-inf) (row-max x dt base end (neg-inf))))
+             (sum (if (finite? m) (row-exp-sum x dt base end m 0.0) 0.0))
+             (next (cond (skip loss)
+                         (bwd (ce-grad-row x dt out base end ki m sum g) loss)
+                         ((finite? m) (f64+ loss (f64+ (ce-gap m (rd x dt ki) divisor) (f64/ (math/log sum) divisor))))
+                         (t (qnan)))))
+        (ce-rows x dt targets td out rows cols ignore divisor g bwd (fx+ r 1) next))))
+
+  ;; [dloss] logits targets N V ignore_index [mean|sum]; mean is the legacy default.
+  (def- ce-args ((st rt/RtState) (args (list str)) (bwd bool)) -> (pair sym any) !ffi
+    (let ((i (if bwd 1 0)))
+      (with-ok ((_ (arity st args (fx+ i 5) (fx+ i 6)))
+                (dl (if bwd (host-slot st args 0 "dloss" nil) (rt/ok-val nil)))
+                (x (host-slot st args i "logits" nil)) (tg (host-slot st args (fx+ i 1) "targets" nil))
+                (r (rt/arg-i64 args (fx+ i 2) "rows")) (c (rt/arg-i64 args (fx+ i 3) "classes"))
+                (ign (ignore-arg args (fx+ i 4)))
+                (reduce (if (fx= (length args) (fx+ i 6)) (rt/arg-str args (fx+ i 5) "reduction") (rt/ok-val "mean"))))
+        (let ((dt (rt/tensorslot-dtype x)) (td (rt/tensorslot-dtype tg)) (n (rt/shape-numel (list r c))))
+          (cond
+            ((not (or (equal reduce "sum") (equal reduce "mean"))) (rt/err-val "ERR_INVALID_ARG" "expected mean or sum reduction"))
+            ((or (fx< n 0) (fx<= c 0) (not (float-dtype? dt)) (not (matches? x dt n))
+                 (not (matches? tg td r)) (not (or (fx= td (rt/DT-I32)) (fx= td (rt/DT-I64))))
+                 (and bwd (or (not (float-dtype? (rt/tensorslot-dtype dl))) (not (fx= (rt/tensorslot-numel dl) 1)))))
+             (rt/err-val "ERR_INVALID_ARG" "cross-entropy operand dtype or size mismatch"))
+            (t
+             (let ((valid (target-count (ptr tg) td r c ign 0 0)))
+               (if (fx< valid 0) (rt/err-val "ERR_INVALID_ARG" "target index out of range")
+                 (with-ok ((out (rt/rt-tensor-alloc! st dt (if bwd (rt/tensorslot-shape x) (list)) nil)))
+                   (if (fx> valid 0)
+                     (let ((divisor (if (equal reduce "mean") (f64 valid) 1.0)))
+                       (ce-rows (ptr x) dt (ptr tg) td (ptr out) r c ign divisor
+                                (if bwd (f64/ (rd (ptr dl) (rt/tensorslot-dtype dl) 0) divisor) 0.0) bwd 0 0.0)) nil)
+                   (output out))))))))))
+
+  ;; The sign-stable SiLU derivative uses sigmoid(-x) even after sigmoid(x) rounds to 1.
+  (def- dsilu ((x f64)) -> f64
+    (cond ((nan? x) x) ((not (finite? x)) (if (f64< x 0.0) 0.0 1.0))
+          (t (f64* (math/sigmoid x) (f64+ 1.0 (f64* x (math/sigmoid (neg-float x))))))))
+
+  ;; Differentiate the tanh approximation via its equivalent sigmoid form.
+  (def- dgelu ((x f64)) -> f64
+    (cond
+      ((nan? x) x)
+      ((f64> x 100.0) 1.0)
+      ((f64< x -100.0) 0.0)
+      (t (let* ((x2 (f64* x x)) (z (f64* 1.5957691216057308 (f64* x (f64+ 1.0 (f64* 0.044715 x2)))))
+                (s (math/sigmoid z)) (dz (f64* 1.5957691216057308 (f64+ 1.0 (f64* 0.134145 x2)))))
+           (f64* s (f64+ 1.0 (f64* (f64* x dz) (math/sigmoid (neg-float z)))))))))
+
+  ;; Fused activation modes share a single contiguous pass over read-only operands.
+  (def- activate ((x i64) (dy i64) (up i64) (out i64) (dt i64) (n i64) (op sym) (i i64)) -> i64 !ffi
+    (if (fx= i n) 0
+        (let* ((v (rd x dt i)) (g (affine dy dt i 1.0)))
+          (wr out dt i
+              (case op
+                (gelu (if (and (not (finite? v)) (f64< v 0.0)) (qnan) (math/gelu-tanh v)))
+                (dgelu (f64* g (dgelu v)))
+                (silu (math/silu v))
+                (dsilu (f64* g (dsilu v)))
+                (swiglu (f64* (narrow dt (math/silu v)) (rd up dt i)))
+                (gate (f64* (narrow dt (f64* g (rd up dt i))) (narrow dt (dsilu v))))
+                (up (f64* g (narrow dt (math/silu v))))
+                (swiglu-bwd (f64* (narrow dt (f64* g (rd up dt i))) (narrow dt (dsilu v))))
+                ;; Like the CPU epilogue's ordered x <= 0 mask, NaN passes dy through.
+                (t (if (or (f64< v 0.0) (f64= v 0.0)) 0.0 g))))
+          (if (eq op 'swiglu-bwd) (wr out dt (fx+ n i) (f64* g (narrow dt (math/silu v)))) 0)
+          (activate x dy up out dt n op (fx+ i 1)))))
+
+  ;; [dy] x [up]; joint SwiGLU backward returns [dGate, dUp].
+  (def- activation-args ((st rt/RtState) (args (list str)) (op sym) (bwd bool) (has-up bool)) -> (pair sym any) !ffi
+    (let* ((i (if bwd 1 0)) (nargs (fx+ (fx+ i 1) (if has-up 1 0))))
+      (with-ok ((_ (arity st args nargs nargs)) (x (host-slot st args i "x/gate" nil))
+                (dy (if bwd (host-slot st args 0 "dy" nil) (rt/ok-val nil)))
+                (up (if has-up (host-slot st args (fx+ i 1) "up" nil) (rt/ok-val nil))))
+        (let ((dt (rt/tensorslot-dtype x)) (n (rt/tensorslot-numel x)))
+          (if (or (not (float-dtype? dt)) (not (matches? dy dt n)) (not (matches? up dt n)))
+            (rt/err-val "ERR_INVALID_ARG" "activation operand dtype or size mismatch")
+            (with-ok ((out (rt/rt-tensor-alloc! st dt (if (eq op 'swiglu-bwd) (list (fx* 2 n)) (rt/tensorslot-shape x)) nil)))
+              (activate (ptr x) (ptr dy) (ptr up) (ptr out) dt n op 0)
+              (output out)))))))
+
+  ;; Broadcast a column bias over contiguous rows.
+  (def- bias-write ((xp i64) (bp i64) (op i64) (dt i64) (c i64) (n i64) (i i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (progn (wr op dt i (f64+ (rd xp dt i) (rd bp dt (fxmod i c))))
+             (bias-write xp bp op dt c n (fx+ i 1)))))
+
+  ;; x bias [rows cols]; default to the last input dimension for broadcasting.
+  (def- bias-add ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (with-ok ((_ (arity st args 2 4)) (x (host-slot st args 0 "x" nil)) (b (host-slot st args 1 "bias" nil))
+              (dims (if (fx= (length args) 4)
+                      (with-ok ((r (rt/arg-i64 args 2 "rows")) (c (rt/arg-i64 args 3 "cols"))) (rt/ok-val (cons r c)))
+                      (if (fx= (length args) 2)
+                        (let* ((sh (reverse (rt/tensorslot-shape x))) (c (if (null sh) 1 (car sh))))
+                          (rt/ok-val (cons (if (fx> c 0) (fx/ (rt/tensorslot-numel x) c) 0) c)))
+                        (rt/err-val "ERR_PARSE" "expected both rows and cols")))))
+      (let* ((dt (rt/tensorslot-dtype x)) (c (cdr dims)) (n (rt/shape-numel (list (car dims) c))))
+        (if (or (fx< n 0) (not (float-dtype? dt)) (not (matches? x dt n)) (not (matches? b dt c)))
+          (rt/err-val "ERR_INVALID_ARG" "bias add operand dtype or size mismatch")
+          (with-ok ((out (rt/rt-tensor-alloc! st dt (rt/tensorslot-shape x) nil)))
+            (bias-write (ptr x) (ptr b) (ptr out) dt c n 0)
+            (output out))))))
+
+  ;; Split an elementwise token at its first colon without allocating intermediate strings.
+  (def- step-colon ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx= i n) (fx= (byte s i) 58)) i (step-colon s (fx+ i 1) n)))
+
+  ;; Parse the legacy EW_CHAIN op names and scalar spellings once, not once per element.
+  (def- parse-steps ((steps (list str)) (dt i64) (acc (list (pair str f64)))) -> (pair sym any) !ffi
+    (if (null steps) (rt/ok-val (reverse acc))
+      (let* ((s (car steps)) (n (len s)) (i (step-colon s 0 n)) (op (sub s 0 i)))
+        (cond
+          ((and (fx= i n) (member op (list "neg" "abs" "exp" "log" "sqrt" "rsqrt" "tanh" "sigmoid" "relu" "silu" "gelu" "sin" "cos")))
+           (parse-steps (cdr steps) dt (cons (cons op 0.0) acc)))
+          ((and (fx< i n) (member op (list "adds" "subs" "rsubs" "muls" "divs" "rdivs" "maxs" "mins" "pows")))
+           (with-ok ((c (scalar (sub s (fx+ i 1) n) (fx= dt 0))))
+             (parse-steps (cdr steps) dt (cons (cons op (narrow dt c)) acc))))
+          (t (rt/err-val "ERR_PARSE" (cat "invalid elementwise chain step: " s)))))))
+
+  ;; Match the unary and scalar-binary operations without allocating tensor intermediates.
+  (def- apply-step ((op str) (x f64) (c f64)) -> f64
+    (cond
+      ((equal op "neg") (neg-float x)) ((equal op "abs") (abs-float x))
+      ((equal op "exp") (math/exp x)) ((equal op "log") (math/log x))
+      ((equal op "sqrt") (f64sqrt x)) ((equal op "rsqrt") (math/rsqrt x))
+      ((equal op "tanh") (math/tanh x)) ((equal op "sigmoid") (math/sigmoid x))
+      ((equal op "relu") (if (and (not (nan? x)) (not (f64> x 0.0))) 0.0 x))
+      ((equal op "silu") (math/silu x)) ((equal op "gelu") (math/gelu-exact x))
+      ((equal op "sin") (math/sin x)) ((equal op "cos") (math/cos x))
+      ((equal op "adds") (f64+ x c)) ((equal op "subs") (f64- x c)) ((equal op "rsubs") (f64- c x))
+      ((equal op "muls") (f64* x c)) ((equal op "divs") (f64/ x c)) ((equal op "rdivs") (f64/ c x))
+      ((equal op "maxs") (if (or (nan? x) (and (not (nan? c)) (f64> x c))) x c))
+      ((equal op "mins") (if (or (nan? x) (and (not (nan? c)) (f64< x c))) x c))
+      (t (math/pow x c))))
+
+  ;; Round between steps as if each result were stored in its own tensor.
+  (def- chain-value ((dt i64) (steps (list (pair str f64))) (x f64)) -> f64
+    (if (null steps) x
+      (let ((step (car steps))) (chain-value dt (cdr steps) (narrow dt (apply-step (car step) x (cdr step)))))))
+
+  ;; Walk a contiguous tensor once, evaluating the already parsed steps per element.
+  (def- chain-write ((xp i64) (op i64) (dt i64) (steps (list (pair str f64))) (n i64) (i i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (progn (wr op dt i (chain-value dt steps (rd xp dt i)))
+             (chain-write xp op dt steps n (fx+ i 1)))))
+
+  ;; CPU_ELEMWISE_CHAIN x count step... (at most 16 steps).
+  (def- chain-args ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (with-ok ((_ (arity st args 3 18)) (x (host-slot st args 0 "x" nil)) (ns (rt/arg-i64 args 1 "count")))
+      (let ((dt (rt/tensorslot-dtype x)))
+        (cond
+          ((not (fx= ns (fx- (length args) 2))) (rt/err-val "ERR_PARSE" "elementwise step count mismatch"))
+          ((not (float-dtype? dt)) (rt/err-val "ERR_INVALID_ARG" "chain requires f32 or f64"))
+          (t (with-ok ((steps (parse-steps (cddr args) dt (list)))
+                       (out (rt/rt-tensor-alloc! st dt (rt/tensorslot-shape x) nil)))
+               (chain-write (ptr x) (ptr out) dt steps (rt/tensorslot-numel x) 0)
+               (output out)))))))
+
+  ;; Bound a nonempty strided view by its maximal accessed index, without wraparound.
+  (def- gather-fits? ((ds (list i64)) (ss (list i64)) (remaining i64)) -> bool
+    (if (null ds) t
+      (let ((last (fx- (car ds) 1)) (stride (car ss)))
+        (and (or (fx= stride 0) (fx<= last (fx/ remaining stride)))
+             (gather-fits? (cdr ds) (cdr ss) (fx- remaining (fx* last stride)))))))
+
+  ;; Decode a logical linear index from innermost to outermost axes.
+  (def- gather-index ((ds (list i64)) (ss (list i64)) (i i64) (off i64)) -> i64
+    (if (null ds) off
+      (let ((d (car ds)))
+        (gather-index (cdr ds) (cdr ss) (fx/ i d) (fx+ off (fx* (fxmod i d) (car ss)))))))
+
+  ;; Copy the validated view into dense logical order without floating conversion.
+  (def- gather-write ((xp i64) (op i64) (esz i64) (ds (list i64)) (ss (list i64)) (off i64) (n i64) (i i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (let ((src (gather-index ds ss i off)))
+        (rt/rt-memcpy (fx+ op (fx* i esz)) (fx+ xp (fx* src esz)) esz)
+        (gather-write xp op esz ds ss off n (fx+ i 1)))))
+
+  ;; CPU_STRIDED_GATHER x offset shape strides. Copy raw elements, preserving all bit patterns.
+  (def- gather-args ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (with-ok ((_ (arity st args 4 4)) (x (host-slot st args 0 "x" nil)) (off (rt/arg-i64 args 1 "offset"))
+              (sh (rt/arg-shape args 2 "shape")) (ss (rt/arg-shape args 3 "strides")))
+      (let* ((dt (rt/tensorslot-dtype x)) (n (rt/shape-numel sh)) (xn (rt/tensorslot-numel x)))
+        (if (or (fx< n 0) (fx< off 0) (fx> off xn) (not (fx= (length sh) (length ss)))
+                (fx> (length sh) 8) (and (fx> n 0) (or (fx= off xn) (not (gather-fits? sh ss (fx- (fx- xn off) 1))))))
+          (rt/err-val "ERR_SHAPE" "invalid or out-of-bounds strided view")
+          (with-ok ((out (rt/rt-tensor-alloc! st dt sh nil)))
+            (gather-write (ptr x) (ptr out) (rt/dtype-size dt) (reverse sh) (reverse ss) off n 0)
+            (output out))))))
+
+  ;; Avoid subtracting two nearly equal numbers for beta close to one and small steps.
+  (def- bias-correction ((beta f64) (step i64)) -> f64
+    (if (f64= beta 0.0) 1.0
+      (let ((z (f64* (f64 (fx- 0 step)) (math/log beta))))
+        (if (f64< z 0.0001)
+          (f64* z (f64+ 1.0 (f64* z (f64+ -0.5 (f64* z (f64+ 0.16666666666666666 (f64* z -0.041666666666666664)))))))
+          (f64- 1.0 (math/exp (neg-float z)))))))
+
+  ;; Precompute and round constants before the scan, matching f32 primitive operation boundaries.
+  (struct AdamConstants (lr f64) (b1 f64) (b2 f64) (ob1 f64) (ob2 f64) (eps f64) (keep f64) (bc1 f64) (sqrt-bc2 f64))
+
+  ;; Update p, m, and v into one fresh tensor, keeping AdamW decay separate from moments.
+  (def- adam-kernel ((p i64) (g i64) (m i64) (v i64) (out i64) (dt i64) (n i64) (a AdamConstants) (i i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (let* ((gi (rd g dt i)) (gm (narrow dt (f64* (adamconstants-ob1 a) gi)))
+             (gv (narrow dt (f64* (narrow dt (f64* (adamconstants-ob2 a) gi)) gi)))
+             (mi (narrow dt (f64+ (narrow dt (f64* (adamconstants-b1 a) (rd m dt i))) gm)))
+             (vi (narrow dt (f64+ (narrow dt (f64* (adamconstants-b2 a) (rd v dt i))) gv)))
+             (pi (narrow dt (f64* (adamconstants-keep a) (rd p dt i))))
+             (mh (narrow dt (f64/ mi (adamconstants-bc1 a))))
+             (vh (narrow dt (f64/ (narrow dt (f64sqrt vi)) (adamconstants-sqrt-bc2 a))))
+             (den (narrow dt (f64+ vh (adamconstants-eps a))))
+             (delta (narrow dt (f64* (adamconstants-lr a) (narrow dt (f64/ mh den))))))
+        (wr out dt i (f64- pi delta))
+        (wr out dt (fx+ n i) mi)
+        (wr out dt (fx+ (fx* 2 n) i) vi)
+        (adam-kernel p g m v out dt n a (fx+ i 1)))))
+
+  ;; CPU_ADAMW_STEP p g m v lr beta1 beta2 eps weight_decay step -> [p', m', v'].
+  (def- adam-args ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (with-ok ((_ (arity st args 10 10)) (p (host-slot st args 0 "parameter" nil)) (g (host-slot st args 1 "gradient" nil))
+              (m (host-slot st args 2 "first moment" nil)) (v (host-slot st args 3 "second moment" nil))
+              (lr (float-arg args 4 "lr")) (b1 (float-arg args 5 "beta1")) (b2 (float-arg args 6 "beta2"))
+              (eps (float-arg args 7 "eps")) (decay (float-arg args 8 "decay")) (step (rt/arg-i64 args 9 "step")))
+      (let* ((dt (rt/tensorslot-dtype p)) (n (rt/tensorslot-numel p))
+             (rate (narrow dt lr)) (e (narrow dt eps)) (keep (narrow dt (f64- 1.0 (f64* lr decay)))))
+        (cond
+          ((or (not (float-dtype? dt)) (not (matches? g dt n)) (not (matches? m dt n)) (not (matches? v dt n)))
+           (rt/err-val "ERR_INVALID_ARG" "AdamW operand dtype or size mismatch"))
+          ((not (and (finite? lr) (finite? b1) (finite? b2) (finite? eps) (finite? decay)
+                     (not (f64< lr 0.0)) (not (f64< b1 0.0)) (f64< b1 1.0) (not (f64< b2 0.0)) (f64< b2 1.0)
+                     (f64> e 0.0) (not (f64< decay 0.0)) (fx> step 0)
+                     (finite? rate) (finite? e) (finite? keep)))
+           (rt/err-val "ERR_INVALID_ARG" "invalid AdamW hyperparameters"))
+          (t (with-ok ((out (rt/rt-tensor-alloc! st dt (list (fx* 3 n)) nil)))
+               (let ((a (make-adamconstants rate (narrow dt b1) (narrow dt b2)
+                                            (narrow dt (f64- 1.0 b1)) (narrow dt (f64- 1.0 b2)) e
+                                            keep (narrow dt (bias-correction b1 step))
+                                            (narrow dt (f64sqrt (narrow dt (bias-correction b2 step)))))))
+                 (adam-kernel (ptr p) (ptr g) (ptr m) (ptr v) (ptr out) dt n a 0))
+               (output out)))))))
+
+  ;; Query/key blocks use [BH, sequence, D]; mask strides are measured in elements.
+  (struct Attention (q i64) (k i64) (v i64) (mask i64) (mask-dt i64) (mask-head-stride i64)
+                    (dt i64) (bh i64) (sq i64) (sk i64) (d i64) (causal bool) (scale f64))
+
+  ;; The causal boundary is aligned to the end when key and query lengths differ.
+  (def- visible-keys ((a Attention) (i i64)) -> i64
+    (let* ((sk (attention-sk a)) (lim (fx+ (fx- sk (attention-sq a)) (fx+ i 1))))
+      (if (attention-causal a) (if (fx< lim 0) 0 lim) sk)))
+
+  ;; False boolean and negative-infinite additive masks exclude a key entirely.
+  (def- mask-at ((a Attention) (base i64) (j i64)) -> f64 !ffi
+    (let ((p (attention-mask a)) (dt (attention-mask-dt a)) (i (fx+ base j)))
+      (cond ((fx= p 0) 0.0)
+            ((or (fx= dt (rt/DT-BOOL)) (fx= dt (rt/DT-U8))) (if (fx= (ffi-read-u8 p i) 0) (neg-inf) 0.0))
+            (t (rd p dt i)))))
+
+  ;; An f64 row stores scores and a separate participation bit for each key.
+  (def- score-row ((a Attention) (prob i64) (flags i64) (qbase i64) (kbase i64) (mbase i64)
+                   (j i64) (end i64) (m f64) (count i64)) -> (pair f64 i64) !ffi
+    (if (fx= j end) (cons m count)
+      (let* ((bias (mask-at a mbase j)) (skip (and (not (nan? bias)) (f64= bias (neg-inf))))
+             (dt (attention-dt a)) (d (attention-d a))
+             (score (if skip (neg-inf)
+                      (f64+ bias (f64* (attention-scale a) (dot (attention-q a) dt qbase (attention-k a) dt (fx+ kbase (fx* j d)) d 0 0.0)))))
+             (max-score (if (or (nan? score) (and (not (nan? m)) (f64> score m))) score m)))
+        (ffi-write-u8 flags j (if skip 0 1))
+        (wr prob 1 j score)
+        (score-row a prob flags qbase kbase mbase (fx+ j 1) end max-score (if skip count (fx+ count 1))))))
+
+  ;; Turn scores into unnormalized weights in place and preserve all-masked rows.
+  (def- score-exp ((prob i64) (flags i64) (j i64) (end i64) (m f64) (sum f64)) -> f64 !ffi
+    (if (fx= j end) sum
+      (let ((p (cond ((fx= (ffi-read-u8 flags j) 0) 0.0)
+                     ((finite? m) (math/exp (f64- (rd prob 1 j) m))) (t (qnan)))))
+        (wr prob 1 j p)
+        (score-exp prob flags (fx+ j 1) end m (f64+ sum p)))))
+
+  ;; Normalize before multiplying by V to avoid overflow from unnormalized weights.
+  (def- score-normalize ((prob i64) (flags i64) (j i64) (end i64) (sum f64)) -> i64 !ffi
+    (if (fx= j end) 0
+      (progn
+        (if (fx= (ffi-read-u8 flags j) 0) 0 (wr prob 1 j (f64/ (rd prob 1 j) sum)))
+        (score-normalize prob flags (fx+ j 1) end sum))))
+
+  ;; Read participating V values only; hard masks do not introduce 0 * NaN.
+  (def- weighted-col ((v i64) (prob i64) (dt i64) (base i64) (d i64) (j i64) (end i64) (sum f64)) -> f64 !ffi
+    (if (fx= j end) sum
+      (let ((p (rd prob 1 j)))
+        (weighted-col v prob dt base d (fx+ j 1) end
+                      (if (and (not (nan? p)) (f64= p 0.0)) sum (f64+ sum (f64* p (rd v dt (fx+ base (fx* j d))))))))))
+
+  ;; Retry overflow with weights summing to one on a scaled value column.
+  (def- weighted-fallback ((v i64) (prob i64) (dt i64) (base i64) (d i64) (j i64) (end i64) (s f64) (sum f64)) -> f64 !ffi
+    (if (fx= j end) (f64* s (if (f64> sum 1.0) 1.0 (if (f64< sum -1.0) -1.0 sum)))
+      (let ((p (rd prob 1 j)))
+        (weighted-fallback v prob dt base d (fx+ j 1) end s
+                           (if (f64= p 0.0) sum (f64+ sum (f64* p (f64/ (rd v dt (fx+ base (fx* j d))) s))))))))
+
+  ;; Check that every relevant value is finite before taking the scaled retry.
+  (def- value-scale ((v i64) (prob i64) (dt i64) (base i64) (d i64) (j i64) (end i64) (s f64)) -> f64 !ffi
+    (if (fx= j end) s
+      (let* ((p (rd prob 1 j)) (x (if (f64= p 0.0) 0.0 (abs-float (rd v dt (fx+ base (fx* j d)))))))
+        (if (finite? x) (value-scale v prob dt base d (fx+ j 1) end (if (f64> x s) x s)) x))))
+
+  ;; out-stride allows direct writes into token-major multihead Llama context.
+  (def- attention-write ((a Attention) (prob i64) (out i64) (ob i64) (vb i64) (end i64) (c i64)) -> i64 !ffi
+    (let ((d (attention-d a)))
+      (if (fx= c d) 0
+        (let* ((v (attention-v a)) (dt (attention-dt a)) (base (fx+ vb c)) (y (weighted-col v prob dt base d 0 end 0.0))
+               (s (if (or (finite? y) (nan? y)) 0.0 (value-scale v prob dt base d 0 end 0.0)))
+               (value (if (and (finite? s) (f64> s 0.0)) (weighted-fallback v prob dt base d 0 end s 0.0) y)))
+          (wr out dt (fx+ ob c) value)
+          (attention-write a prob out ob vb end (fx+ c 1))))))
+
+  ;; Compute dP = dOut @ V^T and its row projection; zero weights imply zero score gradient.
+  (def- attention-dp ((a Attention) (prob i64) (dp i64) (dy i64) (qb i64) (kb i64)
+                      (j i64) (end i64) (avg f64)) -> f64 !ffi
+    (if (fx= j end) avg
+      (let* ((p (rd prob 1 j)) (d (attention-d a)) (dt (attention-dt a))
+             (v (if (and (not (nan? p)) (f64= p 0.0)) 0.0 (dot dy dt qb (attention-v a) dt (fx+ kb (fx* j d)) d 0 0.0))))
+        (wr dp 1 j v)
+        (attention-dp a prob dp dy qb kb (fx+ j 1) end (f64+ avg (f64* p v))))))
+
+  ;; Add one key's contribution into wide dQ, dK, and dV buffers.
+  (def- attention-grad-cols ((a Attention) (grad i64) (dy i64) (qb i64) (kj i64) (kn i64) (qn i64)
+                             (p f64) (ds f64) (c i64)) -> i64 !ffi
+    (let ((d (attention-d a)) (dt (attention-dt a)))
+      (if (fx= c d) 0
+        (let* ((qi (fx+ qb c)) (ki (fx+ kj c)) (dk (fx+ qn ki)) (dv (fx+ kn dk)))
+          (if (and (not (nan? ds)) (f64= ds 0.0)) 0
+            (progn
+              (wr grad 1 qi (f64+ (rd grad 1 qi) (f64* ds (rd (attention-k a) dt ki))))
+              (wr grad 1 dk (f64+ (rd grad 1 dk) (f64* ds (rd (attention-q a) dt qi))))))
+          (wr grad 1 dv (f64+ (rd grad 1 dv) (f64* p (rd dy dt qi))))
+          (attention-grad-cols a grad dy qb kj kn qn p ds (fx+ c 1))))))
+
+  ;; Apply the softmax Jacobian and accumulate only the row's participating keys.
+  (def- attention-grad-keys ((a Attention) (prob i64) (dp i64) (grad i64) (dy i64) (qb i64) (kb i64)
+                             (kn i64) (qn i64) (avg f64) (count i64) (j i64) (end i64)) -> i64 !ffi
+    (if (fx= j end) 0
+      (let ((p (rd prob 1 j)))
+        (if (and (not (nan? p)) (f64= p 0.0)) 0
+          (let ((ds (if (and (fx= count 1) (not (nan? p))) 0.0
+                      (f64* (attention-scale a) (f64* p (f64- (rd dp 1 j) avg))))))
+            (attention-grad-cols a grad dy qb (fx+ kb (fx* j (attention-d a))) kn qn p ds 0)))
+        (attention-grad-keys a prob dp grad dy qb kb kn qn avg count (fx+ j 1) end))))
+
+  ;; Stream rows through O(Sk) score scratch. Backward also holds its wide accumulators.
+  (def- attention-rows ((a Attention) (prob i64) (flags i64) (dp i64) (out i64) (dy i64) (grad i64)
+                        (out-stride i64) (kn i64) (qn i64) (r i64)) -> i64 !ffi
+    (let ((sq (attention-sq a)))
+      (if (fx= r (fx* (attention-bh a) sq)) 0
+        (let* ((sk (attention-sk a)) (d (attention-d a)) (head (fx/ r sq)) (i (fxmod r sq))
+               (end (visible-keys a i)) (qb (fx* r d)) (kb (fx* (fx* head sk) d))
+               (mb (if (fx= (attention-mask a) 0) 0 (fx+ (fx* head (attention-mask-head-stride a)) (fx* i sk))))
+               (stats (score-row a prob flags qb kb mb 0 end (neg-inf) 0)) (count (cdr stats)))
+          (if (fx= count 0)
+            (if (fx= dy 0) (attention-write a prob out (fx* r out-stride) kb 0 0) 0)
+            (let ((sum (score-exp prob flags 0 end (car stats) 0.0)))
+              (score-normalize prob flags 0 end sum)
+              (if (fx= dy 0) (attention-write a prob out (fx* r out-stride) kb end 0)
+                (let ((avg (attention-dp a prob dp dy qb kb 0 end 0.0)))
+                  (attention-grad-keys a prob dp grad dy qb kb kn qn avg count 0 end)))))
+          (attention-rows a prob flags dp out dy grad out-stride kn qn (fx+ r 1))))))
+
+  ;; The only workspace allocation precedes output creation so a failing call leaks no slot.
+  (def- attention-run ((st rt/RtState) (q rt/TensorSlot) (k rt/TensorSlot) (v rt/TensorSlot) (dy any) (old-out any)
+                       (mask any) (bh i64) (sq i64) (sk i64) (d i64) (causal i64) (scale f64) (mode sym)) -> (pair sym any) !ffi
+    (let* ((dt (rt/tensorslot-dtype q)) (qn (rt/shape-numel (list bh sq d))) (kn (rt/shape-numel (list bh sk d)))
+           (mn (rt/shape-numel (list sq sk))) (bm (rt/shape-numel (list bh sq sk)))
+           (mt (if (null mask) 0 (rt/tensorslot-dtype mask))) (mask-n (if (null mask) 0 (rt/tensorslot-numel mask))))
+      (cond
+        ((or (fx< qn 0) (fx< kn 0) (fx< bh 0) (fx< sq 0) (fx< sk 0) (fx<= d 0)
+             (fx< causal 0) (fx> causal 1) (not (finite? scale)))
+         (rt/err-val "ERR_INVALID_ARG" "invalid attention dimensions, scale, or causal flag"))
+        ((or (not (float-dtype? dt)) (not (matches? q dt qn)) (not (matches? k dt kn)) (not (matches? v dt kn))
+             (not (matches? dy dt qn)) (not (matches? old-out dt qn)))
+         (rt/err-val "ERR_INVALID_ARG" "attention operand dtype or size mismatch"))
+        ((and (not (null mask))
+              (or (not (or (fx= mt dt) (fx= mt (rt/DT-BOOL)) (fx= mt (rt/DT-U8))))
+                  (not (or (fx= mask-n mn) (fx= mask-n bm)))))
+         (rt/err-val "ERR_INVALID_ARG" "expected a bool, u8, or matching float attention mask with Sq*Sk or BH*Sq*Sk elements"))
+        (t
+         (let* ((grad-n (if (null dy) 0 (fx+ qn (fx* 2 kn))))
+                (scratch (if (or (fx= qn 0) (fx= kn 0)) 0 (fx* sk (if (null dy) 2 3))))
+                (shape (case mode (q (rt/tensorslot-shape q)) (k (rt/tensorslot-shape k)) (v (rt/tensorslot-shape v))
+                             (packed (list grad-n)) (t (rt/tensorslot-shape q)))))
+           (with-ok ((ws (cond ((fx= scratch 0) (rt/ok-val 0))
+                               ((or (fx> scratch (max-wide-elems)) (fx> grad-n (max-wide-elems)))
+                                (rt/err-val "ERR_SHAPE" "attention workspace size overflow"))
+                               (t (workspace st (fx+ scratch grad-n)))))
+                     (out (rt/rt-tensor-alloc! st dt shape nil)))
+             (if (fx= scratch 0) 0
+               (let* ((a (make-attention (ptr q) (ptr k) (ptr v) (ptr mask) mt (if (fx= mask-n mn) 0 mn)
+                                         dt bh sq sk d (fx= causal 1) scale))
+                      (grad (fx+ ws (fx* scratch 8))) (op (ptr out)))
+                 (rt/rt-memset grad 0 (fx* grad-n 8))
+                 (attention-rows a ws (fx+ ws (fx* sk 8)) (if (null dy) 0 (fx+ ws (fx* sk 16))) op (ptr dy) grad d kn qn 0)
+                 (case mode
+                   (packed (cast-copy grad op dt 0 grad-n 0))
+                   (q (cast-copy grad op dt 0 qn 0))
+                   (k (cast-copy (fx+ grad (fx* qn 8)) op dt 0 kn 0))
+                   (v (cast-copy (fx+ grad (fx* (fx+ qn kn) 8)) op dt 0 kn 0))
+                   (t 0))))
+             (output out)))))))
+
+  ;; [dout] q k v BH Sq Sk D causal scale [mask]; combined backward packs [dQ,dK,dV].
+  ;; Legacy split forms also take the forward output handle and, for KV, want_v.
+  (def- attention-args ((st rt/RtState) (args (list str)) (mode sym)) -> (pair sym any) !ffi
+    (let* ((bwd (not (eq mode 'forward))) (split (and bwd (not (eq mode 'packed))))
+           (i (if bwd 1 0)) (j (fx+ i (if split 4 3))) (lo (fx+ j (if (eq mode 'kv) 7 6))))
+      (with-ok ((_ (arity st args lo (if split lo (fx+ lo 1))))
+                (dy (if bwd (host-slot st args 0 "dout" nil) (rt/ok-val nil)))
+                (q (host-slot st args i "q" nil)) (k (host-slot st args (fx+ i 1) "k" nil))
+                (v (host-slot st args (fx+ i 2) "v" nil))
+                (old (if split (host-slot st args (fx+ i 3) "out" nil) (rt/ok-val nil)))
+                (bh (rt/arg-i64 args j "BH")) (sq (rt/arg-i64 args (fx+ j 1) "Sq"))
+                (sk (rt/arg-i64 args (fx+ j 2) "Sk")) (d (rt/arg-i64 args (fx+ j 3) "D"))
+                (causal (rt/arg-i64 args (fx+ j 4) "causal")) (scale (float-arg args (fx+ j 5) "scale"))
+                (mask (if (and (not split) (fx> (length args) lo)) (host-slot st args lo "mask" t) (rt/ok-val nil)))
+                (want (if (eq mode 'kv) (rt/arg-i64 args (fx+ j 6) "want_v") (rt/ok-val 0))))
+        (if (or (fx< want 0) (fx> want 1)) (rt/err-val "ERR_INVALID_ARG" "want_v must be 0 or 1")
+          (attention-run st q k v dy old mask bh sq sk d causal scale (if (eq mode 'kv) (if (fx= want 1) 'v 'k) mode))))))
+
+  ;; Dense Llama projections store weights as [output channels, input channels].
+  (struct BlockGeom (dt i64) (seq i64) (model i64) (heads i64) (kv-heads i64) (ff i64)
+                    (pos i64) (eps f64) (base f64))
+
+  ;; Address a consecutive fixed-width slab within validated workspace storage.
+  (def- slab ((p i64) (dt i64) (n i64)) -> i64 (fx+ p (fx* n (rt/dtype-size dt))))
+
+  ;; A head width of zero keeps token-major order; otherwise transpose token/head axes.
+  (def- project ((x i64) (w i64) (res i64) (out i64) (dt i64) (seq i64) (in i64) (n i64)
+                 (head-width i64) (i i64) (end i64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (let* ((r (fx/ i n)) (c (fxmod i n))
+             (oi (if (fx= head-width 0) i
+                   (fx+ (fx* (fx+ (fx* (fx/ c head-width) seq) r) head-width) (fxmod c head-width))))
+             (v (dot x dt (fx* r in) w dt (fx* c in) in 0 0.0)))
+        (wr out dt oi (if (fx= res 0) v (f64+ (narrow dt v) (rd res dt i))))
+        (project x w res out dt seq in n head-width (fx+ i 1) end))))
+
+  ;; Rotate NeoX half-pairs in one head-major row without an intermediate tensor.
+  (def- rope-pairs ((p i64) (dt i64) (row i64) (half i64) (pos f64) (base f64) (j i64)) -> i64 !ffi
+    (if (fx= j half) 0
+      (let* ((a (fx+ row j)) (b (fx+ a half))
+             (theta (f64* pos (math/pow base (f64/ (neg-float (f64 j)) (f64 half)))))
+             (c (math/cos theta)) (s (math/sin theta)) (x (rd p dt a)) (y (rd p dt b)))
+        (wr p dt a (f64- (f64* x c) (f64* y s)))
+        (wr p dt b (f64+ (f64* y c) (f64* x s)))
+        (rope-pairs p dt row half pos base (fx+ j 1)))))
+
+  ;; Reuse the same token positions across all query and key heads.
+  (def- rope-heads ((p i64) (g BlockGeom) (d i64) (r i64) (end i64)) -> i64 !ffi
+    (if (fx= r end) 0
+      (progn
+        (rope-pairs p (blockgeom-dt g) (fx* r d) (fx/ d 2)
+                    (f64 (fx+ (blockgeom-pos g) (fxmod r (blockgeom-seq g)))) (blockgeom-base g) 0)
+        (rope-heads p g d (fx+ r 1) end))))
+
+  ;; Group query heads onto their shared K/V head, writing token-major context directly.
+  (def- block-attention ((g BlockGeom) (q i64) (k i64) (v i64) (out i64) (prob i64) (flags i64) (h i64) (d i64)) -> i64 !ffi
+    (let ((heads (blockgeom-heads g)))
+      (if (fx= h heads) 0
+        (let* ((seq (blockgeom-seq g)) (dt (blockgeom-dt g)) (hd (fx* seq d))
+               (group (fx/ h (fx/ heads (blockgeom-kv-heads g))))
+               (a (make-attention (slab q dt (fx* h hd)) (slab k dt (fx* group hd)) (slab v dt (fx* group hd))
+                                  0 0 0 dt 1 seq seq d t (f64/ 1.0 (f64sqrt (f64 d))))))
+          (attention-rows a prob flags 0 (slab out dt (fx* h d)) 0 0 (blockgeom-model g) 0 0 0)
+          (block-attention g q k v out prob flags (fx+ h 1) d)))))
+
+  ;; Fuse gate and up projections into the activation's only materialized output.
+  (def- block-mlp ((g BlockGeom) (x i64) (gate i64) (up i64) (out i64) (i i64) (end i64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (let* ((ff (blockgeom-ff g)) (model (blockgeom-model g)) (dt (blockgeom-dt g))
+             (r (fx* (fx/ i ff) model)) (j (fx* (fxmod i ff) model))
+             (a (narrow dt (dot x dt r gate dt j model 0 0.0)))
+             (b (narrow dt (dot x dt r up dt j model 0 0.0))))
+        (wr out dt i (f64* (narrow dt (math/silu a)) b))
+        (block-mlp g x gate up out (fx+ i 1) end))))
+
+  ;; Reuse the first norm buffer for the second, and the Q buffer for the MLP input to down.
+  (def- block-kernel ((g BlockGeom) (x i64) (pre i64) (wq i64) (wk i64) (wv i64) (wo i64)
+                      (post i64) (wg i64) (wu i64) (wd i64) (ws i64) (prob i64) (flags i64) (out i64)) -> i64 !ffi
+    (let* ((dt (blockgeom-dt g)) (seq (blockgeom-seq g)) (model (blockgeom-model g)) (ff (blockgeom-ff g))
+           (d (fx/ model (blockgeom-heads g))) (km (fx* d (blockgeom-kv-heads g)))
+           (n (fx* seq model)) (kn (fx* seq km)) (fn (fx* seq ff))
+           (tmp ws) (res (slab tmp dt n)) (ctx (slab res dt n)) (q (slab ctx dt n))
+           (k (slab q dt (if (fx> n fn) n fn))) (v (slab k dt kn)) (eps (blockgeom-eps g)))
+      (norm-forward x pre 0 tmp dt seq model eps nil 0)
+      (project tmp wq 0 q dt seq model model d 0 n)
+      (project tmp wk 0 k dt seq model km d 0 kn)
+      (project tmp wv 0 v dt seq model km d 0 kn)
+      (rope-heads q g d 0 (fx* seq (blockgeom-heads g)))
+      (rope-heads k g d 0 (fx* seq (blockgeom-kv-heads g)))
+      (block-attention g q k v ctx prob flags 0 d)
+      (project ctx wo x res dt seq model model 0 0 n)
+      (norm-forward res post 0 tmp dt seq model eps nil 0)
+      (block-mlp g tmp wg wu q 0 fn)
+      (project q wd res out dt seq ff model 0 0 n)))
+
+  ;; Validate every projection against the checked geometry before allocating scratch.
+  (def- block-run ((st rt/RtState) (g BlockGeom) (x rt/TensorSlot) (pre rt/TensorSlot) (q rt/TensorSlot)
+                   (k rt/TensorSlot) (v rt/TensorSlot) (o rt/TensorSlot) (post rt/TensorSlot)
+                   (gate rt/TensorSlot) (up rt/TensorSlot) (down rt/TensorSlot)) -> (pair sym any) !ffi
+    (let* ((dt (blockgeom-dt g))
+           (seq (blockgeom-seq g))
+           (m (blockgeom-model g))
+           (h (blockgeom-heads g))
+           (kv (blockgeom-kv-heads g))
+           (ff (blockgeom-ff g))
+           (pos (blockgeom-pos g))
+           (eps (blockgeom-eps g))
+           (base (blockgeom-base g))
+           (d (if (fx> h 0) (fx/ m h) 0)))
+      (cond
+        ((or (fx< seq 0) (fx<= m 0) (fx<= h 0) (fx<= kv 0) (fx<= ff 0) (fx< pos 0)
+             (fx<= d 0) (not (fx= (fxmod m h) 0)) (not (fx= (fxmod h kv) 0)) (not (fx= (fxmod d 2) 0))
+             (fx> pos (fx- 9007199254740992 seq))
+             (not (finite? eps)) (f64< eps 0.0) (not (finite? base)) (not (f64> base 0.0)))
+         (rt/err-val "ERR_INVALID_ARG" "invalid Llama block geometry or constants"))
+        (t
+         (let* ((km (fx* d kv))
+                (n (rt/shape-numel (list seq m)))
+                (kn (rt/shape-numel (list seq km)))
+                (fn (rt/shape-numel (list seq ff)))
+                (mm (rt/shape-numel (list m m)))
+                (mk (rt/shape-numel (list m km)))
+                (mf (rt/shape-numel (list m ff))))
+           (cond
+             ((or (not (float-dtype? dt)) (fx< fn 0) (not (matches? x dt n)) (not (matches? pre dt m))
+                  (not (matches? post dt m)) (not (matches? q dt mm)) (not (matches? o dt mm))
+                  (not (matches? k dt mk)) (not (matches? v dt mk)) (not (matches? gate dt mf))
+                  (not (matches? up dt mf)) (not (matches? down dt mf)))
+              (rt/err-val "ERR_INVALID_ARG" "Llama block operand dtype or size mismatch"))
+             ((or (fx> n (max-wide-elems)) (fx> fn (max-wide-elems)))
+              (rt/err-val "ERR_SHAPE" "Llama block workspace size overflow"))
+             (t
+              (let* ((big (if (fx> n fn) n fn)) (count (fx+ (fx+ (fx* 3 n) (fx* 2 kn)) big))
+                     (scratch (fx* 2 seq)))
+                (with-ok ((ws (workspace st (fx+ scratch count)))
+                          (out (rt/rt-tensor-alloc! st dt (rt/tensorslot-shape x) nil)))
+                  (if (fx= n 0) 0
+                    (block-kernel g (ptr x) (ptr pre) (ptr q) (ptr k) (ptr v) (ptr o) (ptr post) (ptr gate) (ptr up)
+                                  (ptr down) (fx+ ws (fx* scratch 8)) ws (fx+ ws (fx* seq 8)) (ptr out)))
+                  (output out))))))))))
+
+  ;; x pre_w wq wk wv wo post_w gate_w up_w down_w S model heads kv_heads ff pos_off eps rope_base.
+  (def- block-args ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (with-ok ((_ (arity st args 18 18))
+              (x (host-slot st args 0 "x" nil)) (pre (host-slot st args 1 "pre_norm" nil))
+              (q (host-slot st args 2 "wq" nil)) (k (host-slot st args 3 "wk" nil))
+              (v (host-slot st args 4 "wv" nil)) (o (host-slot st args 5 "wo" nil))
+              (post (host-slot st args 6 "post_norm" nil)) (gate (host-slot st args 7 "gate" nil))
+              (up (host-slot st args 8 "up" nil)) (down (host-slot st args 9 "down" nil))
+              (seq (rt/arg-i64 args 10 "S")) (m (rt/arg-i64 args 11 "model")) (h (rt/arg-i64 args 12 "heads"))
+              (kv (rt/arg-i64 args 13 "kv_heads")) (ff (rt/arg-i64 args 14 "ff")) (pos (rt/arg-i64 args 15 "pos_off"))
+              (eps (float-arg args 16 "eps")) (base (float-arg args 17 "rope_base")))
+      (block-run st (make-blockgeom (rt/tensorslot-dtype x) seq m h kv ff pos eps base) x pre q k v o post gate up down)))
+
+  ;; Bind each public wire name to a handler with the frozen signature.
+  (defmacro fused-handler (name call &rest extra)
+    `(def- ,name ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (,call st args ,@extra)))
+
+  ;; Normalization and softmax handlers bind their kernel variant.
+  (fused-handler rms-fwd norm-fwd-args nil)
+  (fused-handler rms-bwd norm-bwd-args nil 'packed)
+  (fused-handler rms-dx norm-bwd-args nil 'dx)
+  (fused-handler rms-dw norm-bwd-args nil 'dw)
+  (fused-handler layer-fwd norm-fwd-args t)
+  (fused-handler layer-bwd norm-bwd-args t 'packed)
+  (fused-handler layer-dx norm-bwd-args t 'dx)
+  (fused-handler soft-fwd softmax-args nil)
+  (fused-handler soft-bwd softmax-args t)
+
+  ;; Loss handlers select scalar reduction or gradient output.
+  (fused-handler ce-fwd ce-args nil)
+  (fused-handler ce-bwd ce-args t)
+
+  ;; Activation handlers select the derivative and its required tensor operands.
+  (fused-handler gelu-fwd activation-args 'gelu nil nil)
+  (fused-handler gelu-bwd activation-args 'dgelu t nil)
+  (fused-handler silu-fwd activation-args 'silu nil nil)
+  (fused-handler silu-bwd activation-args 'dsilu t nil)
+  (fused-handler swiglu-fwd activation-args 'swiglu nil t)
+  (fused-handler swiglu-bwd activation-args 'swiglu-bwd t t)
+  (fused-handler swiglu-gate activation-args 'gate t t)
+  (fused-handler swiglu-up activation-args 'up t nil)
+  (fused-handler relu-bwd activation-args 'relu t nil)
+
+  ;; Attention handlers share recomputation and retain the legacy split return forms.
+  (fused-handler sdpa-fwd attention-args 'forward)
+  (fused-handler sdpa-bwd attention-args 'packed)
+  (fused-handler sdpa-q attention-args 'q)
+  (fused-handler sdpa-kv attention-args 'kv)
+
+  ;; Install exact names, storing the effectful functions for dispatch.
+  (def register-cpu-fused-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (->> reg
+         (register "CPU_RMSNORM_FWD" rms-fwd)
+         (register "CPU_RMSNORM_BWD" rms-bwd)
+         (register "CPU_RMSNORM_BWD_DX" rms-dx)
+         (register "CPU_RMSNORM_BWD_DW" rms-dw)
+         (register "CPU_LAYERNORM_FWD" layer-fwd)
+         (register "CPU_LAYERNORM_BWD" layer-bwd)
+         (register "CPU_LAYERNORM_BWD_DX" layer-dx)
+         (register "CPU_SOFTMAX_FWD" soft-fwd)
+         (register "CPU_SOFTMAX_BWD" soft-bwd)
+         (register "CPU_CROSS_ENTROPY_FWD" ce-fwd)
+         (register "CPU_CROSS_ENTROPY_BWD" ce-bwd)
+         (register "CPU_CE_FWD" ce-fwd)
+         (register "CPU_CE_BWD" ce-bwd)
+         (register "CPU_GELU_FWD" gelu-fwd)
+         (register "CPU_GELU_TANH_FWD" gelu-fwd)
+         (register "CPU_GELU_BWD" gelu-bwd)
+         (register "CPU_SILU_FWD" silu-fwd)
+         (register "CPU_SILU_BWD" silu-bwd)
+         (register "CPU_SWIGLU_FWD" swiglu-fwd)
+         (register "CPU_SWIGLU_BWD" swiglu-bwd)
+         (register "CPU_SWIGLU_BWD_GATE" swiglu-gate)
+         (register "CPU_SWIGLU_BWD_UP" swiglu-up)
+         (register "CPU_RELU_BWD" relu-bwd)
+         (register "CPU_BIAS_ADD" bias-add)
+         (register "CPU_ELEMWISE_CHAIN" chain-args)
+         (register "CPU_STRIDED_GATHER" gather-args)
+         (register "CPU_ADAMW_STEP" adam-args)
+         (register "CPU_SDPA_FWD" sdpa-fwd)
+         (register "CPU_SDPA_BWD" sdpa-bwd)
+         (register "CPU_SDPA_BWD_Q" sdpa-q)
+         (register "CPU_SDPA_BWD_KV" sdpa-kv)
+         (register "CPU_LLAMA_BLOCK_FWD" block-args)))
+
+  ;; Thread-last registration keeps the wire inventory in reading order.
+  (def- register ((name str) (handler any) (reg rt/VerbRegistry)) -> rt/VerbRegistry
+    (rt/verb-register! reg name handler)))

@@ -1,0 +1,426 @@
+;;; Standalone executable for the CPU training verbs and frozen registry.
+;;; alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/test_cpu_optim_sched.aln
+;;;   --link-exe <test-bin> --link-lib dl --link-lib pthread --link-lib m
+
+(import cpu.optim_sched :as ops)
+(import cpu.rt_iface :as rt)
+
+;; Fail at the first mismatch, identifying the wire operation or assertion.
+(def- check ((pass bool) (label str)) -> bool
+  (if pass t (error (cat "CPU training test: " label))))
+
+;; Include the observed binary64 value in numeric failures, including NaNs.
+(def- near ((got f64) (want f64) (eps f64) (label str)) -> bool
+  (let* ((d (f64- got want)) (mag (if (f64< d 0.0) (f64- 0.0 d) d)))
+    (if (or (f64< mag eps) (f64= mag eps))
+      t
+      (error (cat label ": got " (str got) ", want " (str want))))))
+
+;; Unwrap the runtime pair while preserving the useful failure diagnostic.
+(def- expect-ok ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Exercise the same dynamic registry boundary used by a wire caller.
+(def- call ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> any (!ffi !dyn)
+  (expect-ok (rt/verb-dispatch reg st verb args) verb))
+
+;; Ensure errors are structured pairs with a stable code and nonempty detail.
+(def- fails ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str)) (code str)) -> bool (!ffi !dyn)
+  (let ((r (rt/verb-dispatch reg st verb args)))
+    (check (eq (car r) 'err) (cat verb ": expected " code))
+    (let ((e (cdr r)))
+      (check (and (equal (rt/rterr-code e) code) (fx> (len (rt/rterr-msg e)) 0))
+             (cat verb ": expected " code ", got " (rt/rterr-code e))))))
+
+;; Allocate a zero-filled tensor and keep the slot for direct test inspection.
+(def- tensor ((st rt/RtState) (dt i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (expect-ok (rt/rt-tensor-alloc! st dt shape nil) "allocate"))
+
+;; Convert handles to positional wire arguments.
+(def- handle ((s rt/TensorSlot)) -> str (str (rt/tensorslot-handle s)))
+
+;; Read a coordinate in the tensor's actual dtype.
+(def- elt ((s rt/TensorSlot) (i i64)) -> f64 !ffi
+  (let ((p (rt/tensorslot-host-ptr s)))
+    (if (fx= (rt/tensorslot-dtype s) (rt/DT-F32)) (ffi-read-f32 p (fx* i 4)) (ffi-read-f64 p (fx* i 8)))))
+
+;; Write a coordinate without going through the verbs under test.
+(def- set-elt! ((s rt/TensorSlot) (i i64) (x f64)) -> i64 !ffi
+  (let ((p (rt/tensorslot-host-ptr s)))
+    (if (fx= (rt/tensorslot-dtype s) (rt/DT-F32)) (ffi-write-f32 p (fx* i 4) x) (ffi-write-f64 p (fx* i 8) x))
+    0))
+
+;; Fill a small test tensor from known fixture values.
+(def- fill! ((s rt/TensorSlot) (i i64) (xs (list f64))) -> rt/TensorSlot !ffi
+  (if (null xs) s
+    (progn (set-elt! s i (car xs)) (fill! s (fx+ i 1) (cdr xs)))))
+
+;; Resolve a returned handle to validate dtype, shape, and stored data.
+(def- lookup ((st rt/RtState) (h i64)) -> rt/TensorSlot !ffi
+  (expect-ok (rt/rt-tensor-get st h) "lookup"))
+
+;; Compute gradients of 1/2 * ((p0 - 1)^2 + (p1 + 1)^2) at the live parameter.
+(def- quadratic-grad! ((p rt/TensorSlot) (g rt/TensorSlot)) -> i64 !ffi
+  (set-elt! g 0 (f64- (elt p 0) 1.0))
+  (set-elt! g 1 (f64+ (elt p 1) 1.0)))
+
+;; Drive 160 genuine optimizer steps using each verb's caller-owned state.
+(def- converge! ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (p rt/TensorSlot) (g rt/TensorSlot)
+                 (a str) (b str) (step i64)) -> bool (!ffi !dyn)
+  (if (fx> step 160)
+    (and (near (elt p 0) 1.0 0.035 (cat verb " p0 convergence"))
+         (near (elt p 1) -1.0 0.035 (cat verb " p1 convergence")))
+    (let* ((s (str step))
+           (tail-args (cond
+                        ((equal verb "OPTIM_SGD_STEP") (list a "0.1" "0.5" "0.1" "0" "0" s))
+                        ((equal verb "OPTIM_ADAGRAD_STEP") (list a "0.5" "1e-8" "0"))
+                        ((equal verb "OPTIM_RMSPROP_STEP") (list a "0.05" "0.95" "1e-8" "0"))
+                        (t (list a b "0.1" "0.9" "0.99" "1e-8" "0" s))))
+           (args (cons (handle p) (cons (handle g) tail-args))))
+      (quadratic-grad! p g)
+      (check (fx= (call reg st verb args) (rt/tensorslot-handle p)) (cat verb " returns parameter handle"))
+      (converge! reg st verb p g a b (fx+ step 1)))))
+
+;; Give each optimizer fresh zero state and verify both coordinates approach their minimizers.
+(def- training-suite ((reg rt/VerbRegistry) (st rt/RtState) (dt i64) (verbs (list str))) -> bool (!ffi !dyn)
+  (if (null verbs) t
+    (let* ((shape (list 2)) (p (fill! (tensor st dt shape) 0 (list 3.0 -2.0)))
+           (g (tensor st dt shape)) (a (tensor st dt shape)) (b (tensor st dt shape)))
+      (converge! reg st (car verbs) p g (handle a) (handle b) 1)
+      (training-suite reg st dt (cdr verbs)))))
+
+;; Check both steps of SGD dampening, then exercise the Nesterov branch.
+(def- sgd-details ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> bool (!ffi !dyn)
+  (let* ((p (fill! (tensor st dt nil) 0 (list 2.0))) (g (fill! (tensor st dt nil) 0 (list 0.5)))
+         (v (fill! (tensor st dt nil) 0 (list 7.0))) (prefix (list (handle p) (handle g) (handle v) "0.1" "0.5")))
+    (call reg st "OPTIM_SGD_STEP" (append prefix (list "0.25" "0.1" "0" "1")))
+    (near (elt v 0) 0.7 2e-6 "SGD ignores stale momentum and dampening on step 1")
+    (near (elt p 0) 1.93 2e-6 "SGD coupled decay")
+    (call reg st "OPTIM_SGD_STEP" (append prefix (list "0.25" "0.1" "0" "2")))
+    (near (elt v 0) 0.86975 2e-6 "SGD dampened momentum")
+    (near (elt p 0) 1.843025 2e-6 "SGD second parameter update")
+    (set-elt! p 0 2.0)
+    (call reg st "OPTIM_SGD_STEP" (append prefix (list "0" "0.1" "1" "1")))
+    (near (elt p 0) 1.895 2e-6 "SGD Nesterov lookahead")))
+
+;; Audit AMSGrad and distinguish coupled decay from AdamW's independent decay.
+(def- adam-details ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> bool (!ffi !dyn)
+  (let* ((p (tensor st dt nil)) (g (tensor st dt nil)) (m (tensor st dt nil)) (v (tensor st dt nil))
+         (vmax (tensor st dt nil)) (prefix (list (handle p) (handle g) (handle m) (handle v))))
+    (set-elt! p 0 2.0)
+    (call reg st "OPTIM_ADAMW_STEP" (append prefix (list "0.1" "0" "0" "1e-8" "0.1" "1")))
+    (near (elt p 0) 1.98 2e-6 "AdamW decoupled decay at zero gradient")
+    (near (elt m 0) 0.0 0.0 "AdamW decay does not enter moments")
+    (set-elt! p 0 2.0)
+    (call reg st "OPTIM_ADAM_STEP" (append prefix (list "0.1" "0" "0" "1e-8" "0.1" "1")))
+    (near (elt p 0) 1.9 2e-6 "Adam coupled decay at zero gradient")
+    (near (elt m 0) 0.2 2e-6 "Adam decay enters the moments")
+    (set-elt! p 0 0.0)
+    (set-elt! m 0 0.0)
+    (set-elt! v 0 0.0)
+    (set-elt! g 0 2.0)
+    (call reg st "OPTIM_ADAM_STEP" (append prefix (list "0.1" "0.5" "0.5" "1e-8" "0" "1" (handle vmax))))
+    (near (elt p 0) -0.1 2e-6 "Adam first-step bias correction")
+    (near (elt vmax 0) 2.0 2e-6 "AMSGrad first max")
+    (set-elt! g 0 0.0)
+    (call reg st "OPTIM_ADAM_STEP" (append prefix (list "0.1" "0.5" "0.5" "1e-8" "0" "2" (handle vmax))))
+    (near (elt v 0) 1.0 2e-6 "Adam moving variance falls")
+    (near (elt vmax 0) 2.0 2e-6 "AMSGrad running maximum survives a smaller variance")
+    (near (elt p 0) -0.140824829 2e-6 "AMSGrad uses the running maximum in its direction")))
+
+;; Check Adagrad rate decay and both optional RMSprop state updates.
+(def- adaptive-details ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> bool (!ffi !dyn)
+  (let* ((p (fill! (tensor st dt nil) 0 (list 2.0))) (g (fill! (tensor st dt nil) 0 (list 2.0)))
+         (a (tensor st dt nil)) (v (tensor st dt nil)) (m (tensor st dt nil)) (prefix (list (handle p) (handle g) (handle a))))
+    (call reg st "OPTIM_ADAGRAD_STEP" (append prefix (list "0.2" "2" "0" "2" "1")))
+    (near (elt p 0) 1.95 2e-6 "Adagrad step-dependent rate")
+    (near (elt a 0) 4.0 0.0 "Adagrad squared history")
+    (set-elt! p 0 2.0)
+    (set-elt! a 0 0.0)
+    (call reg st "OPTIM_RMSPROP_STEP" (append prefix (list "0.1" "0.5" "1" "0" (handle v) "0.5" (handle m))))
+    (near (elt a 0) 2.0 0.0 "RMSprop running squared gradient")
+    (near (elt m 0) 1.0 0.0 "RMSprop running mean gradient")
+    (near (elt v 0) 1.0 0.0 "RMSprop momentum state")
+    (near (elt p 0) 1.9 2e-6 "centered RMSprop uses corrected variance")))
+
+;; Read either a column of a tall matrix or a row of a wide matrix.
+(def- frame-elt ((p rt/TensorSlot) (wide bool) (j i64) (k i64)) -> f64 !ffi
+  (elt p (if wide (fx+ (fx* j 3) k) (fx+ (fx* k 2) j))))
+
+;; Independently form the Gram matrix's Frobenius residual for a 3-by-2 frame.
+(def- gram-residual ((p rt/TensorSlot) (wide bool)) -> f64 !ffi
+  (let* ((a (frame-elt p wide 0 0)) (b (frame-elt p wide 0 1)) (c (frame-elt p wide 0 2))
+         (d (frame-elt p wide 1 0)) (e (frame-elt p wide 1 1)) (f (frame-elt p wide 1 2))
+         (aa (f64- (f64+ (f64+ (f64* a a) (f64* b b)) (f64* c c)) 1.0))
+         (bb (f64- (f64+ (f64+ (f64* d d) (f64* e e)) (f64* f f)) 1.0))
+         (ab (f64+ (f64+ (f64* a d) (f64* b e)) (f64* c f))))
+    (f64sqrt (f64+ (f64+ (f64* aa aa) (f64* bb bb)) (f64* 2.0 (f64* ab ab))))))
+
+;; At p=0 and lr=1, the new parameter is the negative of Muon's polar direction.
+(def- muon-frame ((reg rt/VerbRegistry) (st rt/RtState) (dt i64) (wide bool)) -> bool (!ffi !dyn)
+  (let* ((shape (if wide (list 2 3) (list 3 2))) (p (tensor st dt shape))
+         (g (fill! (tensor st dt shape) 0 (if wide (list 1.0 0.3 -0.2 0.0 1.0 -0.4) (list 1.0 0.0 0.3 1.0 -0.2 -0.4))))
+         (v (tensor st dt shape)))
+    (call reg st "OPTIM_MUON_STEP" (list (handle p) (handle g) (handle v) "1" "0.5" "0" "1"))
+    (near (elt v 0) 0.5 0.0 "Muon updates the EMA buffer")
+    (check (f64< (elt p 0) -0.8) "Muon descends along the polar direction")
+    ;; Independent five-step matrix polynomial reference, not an exact polar factor.
+    (near (frame-elt p wide 0 1) -0.3215581379272461 2e-6 "Muon mixed-row direction")
+    (near (gram-residual p wide) 0.6019588060483287 2e-6 "Muon five-step Gram residual")))
+
+;; Start from I/sqrt(n) after normalization; every off-diagonal must stay zero.
+(def- identity-diagonal! ((g rt/TensorSlot) (n i64) (i i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (progn (set-elt! g (fx* i (fx+ n 1)) 1.0) (identity-diagonal! g n (fx+ i 1)))))
+
+;; Compare every update lane to the independent scalar singular-value recurrence.
+(def- identity-update? ((p rt/TensorSlot) (n i64) (i i64) (end i64) (s f64)) -> bool !ffi
+  (if (fx= i end) t
+    (let ((x (elt p i)))
+      (if (fx= (fxmod i (fx+ n 1)) 0)
+        (near x (f64- 0.0 s) 1e-12 (cat "Muon identity n=" (str n) " diagonal " (str i)))
+        (check (f64= x 0.0) "Muon identity off-diagonal stays zero"))
+      (identity-update? p n (fx+ i 1) end s))))
+
+;; Canonical Muon gains quickly from small singular values, then oscillates near 1.
+(def- muon-identity ((reg rt/VerbRegistry) (st rt/RtState) (n i64) (s f64)) -> bool (!ffi !dyn)
+  (let* ((sh (list n n)) (p (tensor st (rt/DT-F64) sh)) (g (tensor st (rt/DT-F64) sh)))
+    (identity-diagonal! g n 0)
+    (call reg st "OPTIM_MUON_STEP" (list (handle p) (handle g) "0" "1" "0" "0" "0"))
+    (identity-update? p n 0 (fx* n n) s)))
+
+;; Reversing the gradient after building momentum separates 90/10 from 10/90.
+(def- muon-nesterov ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> bool (!ffi !dyn)
+  (let* ((shape (list 1 2)) (p (tensor st dt shape)) (v (tensor st dt shape))
+         (g (fill! (tensor st dt shape) 0 (list 4.0 0.0)))
+         (args (list (handle p) (handle g) (handle v) "1" "0.9" "0" "1")))
+    (call reg st "OPTIM_MUON_STEP" args)
+    (near (elt v 0) 0.4 1e-6 "Nesterov first EMA")
+    (call reg st "OPTIM_MUON_STEP" args)
+    (near (elt v 0) 0.76 1e-6 "Nesterov second EMA")
+    (let ((before (elt p 0)))
+      (fill! g 0 (list -2.0 0.0))
+      (call reg st "OPTIM_MUON_STEP" args)
+      (near (elt v 0) 0.484 1e-6 "Nesterov EMA after reversal")
+      ;; 0.9*0.484 + 0.1*(-2) > 0, while the swapped mix is negative.
+      (near (f64- before (elt p 0)) 0.6964364094697532 2e-6 "Nesterov follows momentum after reversal"))))
+
+;; A borrowed parameter starts inside the gradient even though its handle differs.
+(def- optimizer-overlap ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((dt (rt/DT-F32)) (pool (fill! (tensor st dt (list 3)) 0 (list 1.0 2.0 3.0)))
+         (base (rt/tensorslot-host-ptr pool)) (sh (list 2))
+         (g (expect-ok (rt/rt-tensor-alloc-borrowed! st dt sh base) "borrow gradient"))
+         (p (expect-ok (rt/rt-tensor-alloc-borrowed! st dt sh (fx+ base 4)) "borrow parameter")))
+    (fails reg st "OPTIM_SGD_STEP" (list (handle p) (handle g) "0" "1" "0" "0" "0" "0" "1") "ERR_INVALID_ARG")
+    (fails reg st "GRAD_CLIP_NORM" (list "1" (handle p) (handle g)) "ERR_INVALID_ARG")
+    (near (elt pool 1) 2.0 0.0 "rejected overlap leaves the first parameter unchanged")
+    (near (elt pool 2) 3.0 0.0 "overlapping SGD leaves the second parameter unchanged")))
+
+;; Zero directions perform only decoupled decay; non-finite updates do not write either state.
+(def- muon-edges ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((sh (list 2 2)) (p (fill! (tensor st (rt/DT-F64) sh) 0 (list 2.0 0.0 0.0 -2.0)))
+         (g (tensor st (rt/DT-F64) sh)) (v (tensor st (rt/DT-F64) sh))
+         (args (list (handle p) (handle g) "0" "0.5" "0" "0.25" "0")))
+    (call reg st "OPTIM_MUON_STEP" args)
+    (near (elt p 0) 1.75 0.0 "zero Muon direction applies only decay")
+    (near (elt p 3) -1.75 0.0 "zero Muon direction preserves signs")
+    (set-elt! g 0 1.0)
+    (set-elt! g 3 (f64/ 0.0 0.0))
+    (fails reg st "OPTIM_MUON_STEP" (list (handle p) (handle g) (handle v) "1" "0.5" "0" "0") "ERR_NONFINITE")
+    (near (elt p 0) 1.75 0.0 "Muon failure leaves parameter unchanged")
+    (near (elt v 0) 0.0 0.0 "Muon failure leaves velocity unchanged")))
+
+;; Check mixed widths, stable large/small norms, value clipping, and fail-closed nonfinites.
+(def- clipping-suite ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((a (fill! (tensor st (rt/DT-F32) (list 2)) 0 (list 3.0 -4.0)))
+         (b (fill! (tensor st (rt/DT-F64) nil) 0 (list 12.0)))
+         (hs (list (handle a) (handle b))))
+    (near (call reg st "GRAD_CLIP_NORM" (cons "6.5" hs)) 13.0 1e-14 "global norm across buffers")
+    (near (elt a 0) 1.5 0.0 "global scale f32 positive")
+    (near (elt a 1) -2.0 0.0 "global scale f32 negative")
+    (near (elt b 0) 6.0 0.0 "global scale f64")
+    (call reg st "GRAD_CLIP_VALUE" (cons "1.75" hs))
+    (near (elt a 0) 1.5 0.0 "value clip preserves small entries")
+    (near (elt a 1) -1.75 0.0 "value clip lower bound")
+    (near (elt b 0) 1.75 0.0 "value clip upper bound")
+    (set-elt! b 0 (f64/ 0.0 0.0))
+    (fails reg st "GRAD_CLIP_NORM" (cons "1" hs) "ERR_NONFINITE")
+    (near (elt a 0) 1.5 0.0 "NaN does not partially clip an earlier gradient")
+    (set-elt! b 0 (f64/ 1.0 0.0))
+    (fails reg st "GRAD_CLIP_NORM" (cons "1" hs) "ERR_NONFINITE")
+    (fails reg st "GRAD_CLIP_VALUE" (cons "1" hs) "ERR_NONFINITE")
+    (near (elt a 1) -1.75 0.0 "infinity does not partially clip an earlier gradient")
+    (set-elt! b 0 1e300)
+    (near (call reg st "GRAD_CLIP_NORM" (list "2" (handle b))) 1e300 1e285 "finite norm when its square overflows")
+    (near (elt b 0) 2.0 1e-14 "large norm is clipped")
+    (set-elt! b 0 1e-300)
+    (near (call reg st "GRAD_CLIP_NORM" (list "1e-301" (handle b))) 1e-300 1e-315 "finite norm when its square underflows")
+    (near (elt b 0) 1e-301 1e-315 "small norm is clipped")))
+
+;; Probe the warmup/plateau/decay boundaries and the two distinct decay curves.
+(def- schedule-suite ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (near (call reg st "LR_WARMUP_COSINE" (list "0" "2" "10" "1" "0.2")) 0.0 0.0 "cosine at start")
+  (near (call reg st "LR_WARMUP_COSINE" (list "1" "2" "10" "1" "0.2")) 0.5 0.0 "cosine warmup midpoint")
+  (near (call reg st "LR_WARMUP_COSINE" (list "2" "2" "10" "1" "0.2")) 1.0 0.0 "cosine at warmup end")
+  (near (call reg st "LR_WARMUP_COSINE" (list "4" "2" "10" "1" "0.2")) 0.882842712474619 1e-14 "cosine at quarter decay")
+  (near (call reg st "LR_WARMUP_COSINE" (list "10" "2" "10" "1" "0.2")) 0.2 0.0 "cosine at total")
+  (near (call reg st "LR_WARMUP_LINEAR" (list "4" "2" "10" "1" "0.2")) 0.8 1e-14 "linear at quarter decay")
+  (near (call reg st "LR_WARMUP_LINEAR" (list "11" "2" "10" "1" "0.2")) 0.2 0.0 "linear holds floor")
+  (near (call reg st "LR_WARMUP_LINEAR" (list "0" "0" "10" "1" "0.2")) 1.0 0.0 "linear without warmup")
+  (near (call reg st "LR_WSD" (list "1" "2" "3" "4" "1" "0.2")) 0.5 0.0 "WSD warmup midpoint")
+  (near (call reg st "LR_WSD" (list "2" "2" "3" "4" "1" "0.2")) 1.0 0.0 "WSD enters plateau")
+  (near (call reg st "LR_WSD" (list "5" "2" "3" "4" "1" "0.2")) 1.0 0.0 "WSD leaves plateau")
+  (near (call reg st "LR_WSD" (list "7" "2" "3" "4" "1" "0.2")) 0.6 1e-14 "WSD decay midpoint")
+  (near (call reg st "LR_WSD" (list "9" "2" "3" "4" "1" "0.2")) 0.2 0.0 "WSD at decay end")
+  (near (call reg st "LR_WSD" (list "99" "2" "3" "0" "1" "0.2")) 1.0 0.0 "WSD holds peak without decay"))
+
+;; Reduce the observed FWD result against the given upstream, then release it.
+(def- objective ((reg rt/VerbRegistry) (st rt/RtState) (fwd str) (args (list str)) (up rt/TensorSlot) (reduced bool)) -> f64 (!ffi !dyn)
+  (let* ((h (call reg st fwd args)) (o (lookup st h))
+         (value (if reduced
+                  (f64* (elt o 0) (elt up 0))
+                  (f64+ (f64+ (f64* (elt o 0) (elt up 0)) (f64* (elt o 1) (elt up 1)))
+                        (f64+ (f64* (elt o 2) (elt up 2)) (f64* (elt o 3) (elt up 3)))))))
+    (expect-ok (rt/rt-tensor-free! st h) "free loss temporary")
+    value))
+
+;; Perturb each coordinate, using a wider finite-difference step for f32 storage.
+(def- finite-diff ((reg rt/VerbRegistry) (st rt/RtState) (fwd str) (args (list str)) (x rt/TensorSlot)
+                   (up rt/TensorSlot) (dx rt/TensorSlot) (reduced bool) (i i64)) -> bool (!ffi !dyn)
+  (if (fx= i 4) t
+    (let* ((is32 (fx= (rt/tensorslot-dtype x) (rt/DT-F32))) (h (if is32 0.001 1e-5)) (orig (elt x i)))
+      (set-elt! x i (f64+ orig h))
+      (let ((plus (objective reg st fwd args up reduced)) (xhi (elt x i)))
+        (set-elt! x i (f64- orig h))
+        (let ((minus (objective reg st fwd args up reduced)) (xlo (elt x i)))
+          (set-elt! x i orig)
+          (near (elt dx i) (f64/ (f64- plus minus) (f64- xhi xlo))
+                (if is32 0.001 1e-8) (cat fwd " finite difference at " (str i)))
+          (finite-diff reg st fwd args x up dx reduced (fx+ i 1)))))))
+
+;; Check differentiation through all reductions, including unequal unreduced upstreams.
+(def- loss-gradient ((reg rt/VerbRegistry) (st rt/RtState) (dt i64) (family str) (red str)) -> bool (!ffi !dyn)
+  (let* ((shape (list 2 2)) (x (fill! (tensor st dt shape) 0 (list 0.3 -1.4 2.1 -0.2)))
+         (y (fill! (tensor st dt shape) 0 (list 0.2 0.5 0.9 0.0)))
+         (reduced (not (equal red "none")))
+         (up (fill! (tensor st dt (if reduced nil shape)) 0 (if reduced (list 1.7) (list 0.2 -1.0 1.7 -0.5))))
+         (args (append (list (handle x) (handle y)) (if (equal family "HUBER") (list "0.75" red) (list red))))
+         (fwd (cat "LOSS_" family "_FWD")) (bwd (cat "LOSS_" family "_BWD"))
+         (dx (lookup st (call reg st bwd (append args (list (handle up)))))))
+    (check (and (equal (rt/tensorslot-shape dx) shape) (fx= (rt/tensorslot-dtype dx) dt)) (cat bwd " shape and dtype"))
+    (finite-diff reg st fwd args x up dx reduced 0)))
+
+;; Pin loss values independently so a shared FWD/BWD scaling error cannot pass finite differences.
+(def- loss-values ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> bool (!ffi !dyn)
+  (let* ((x (fill! (tensor st dt (list 2 2)) 0 (list 3.0 -2.0 0.5 0.0)))
+         (y (fill! (tensor st dt (list 2 2)) 0 (list 1.0 0.0 1.0 0.0)))
+         (args (list (handle x) (handle y)))
+         (mse (lookup st (call reg st "LOSS_MSE_FWD" (append args (list "mean")))))
+         (huber (lookup st (call reg st "LOSS_HUBER_FWD" (append args (list "1" "sum")))))
+         (cos (lookup st (call reg st "LOSS_COSINE_SIM_FWD" args))))
+    (check (and (null (rt/tensorslot-shape mse)) (fx= (rt/tensorslot-dtype mse) dt)) "reduced loss is same-dtype scalar")
+    (near (elt mse 0) 2.0625 0.0 "MSE mean")
+    (near (elt huber 0) 3.125 0.0 "Huber sum, inside and outside delta")
+    (check (equal (rt/tensorslot-shape cos) (list 2)) "cosine strips last axis")
+    (near (elt cos 0) 0.8320502943378437 1e-7 "cosine works on nonparallel vectors")
+    (near (elt cos 1) 1.0 1e-7 "cosine parallel vectors")
+    (set-elt! x 0 0.0)
+    (set-elt! x 1 0.0)
+    (let ((c0 (lookup st (call reg st "LOSS_COSINE_SIM_FWD" (append args (list "0.1"))))))
+      (near (elt c0 0) 0.0 0.0 "cosine of a zero row is zero"))
+    (set-elt! x 0 1000.0)
+    (set-elt! x 1 -1000.0)
+    (set-elt! x 2 20.0)
+    (set-elt! x 3 1000.0)
+    (let* ((bce (lookup st (call reg st "LOSS_BCE_LOGITS_FWD" (append args (list "none")))))
+           (dx (lookup st (call reg st "LOSS_BCE_LOGITS_BWD" (append args (list "none"))))))
+      (near (elt bce 0) 0.0 0.0 "stable BCE positive extreme")
+      (near (elt bce 1) 0.0 0.0 "stable BCE negative extreme")
+      (near (elt bce 2) 2.061153620314381e-9 1e-15 "stable BCE tiny positive loss")
+      (near (elt bce 3) 1000.0 1e-7 "stable BCE incorrect extreme")
+      (near (elt dx 2) -2.0611536181902037e-9 1e-15 "stable BCE small gradient"))
+    (set-elt! x 0 -0.5)
+    (set-elt! x 1 (f64/ -1.0 0.0))
+    (set-elt! x 2 -1.5)
+    (let ((kl (lookup st (call reg st "LOSS_KL_DIV_FWD" (append args (list "batchmean")))))
+          (kg (lookup st (call reg st "LOSS_KL_DIV_BWD" (append args (list "batchmean"))))))
+      (near (elt kl 0) 1.0 0.0 "KL ignores p=0 at negative infinity and divides by batch length")
+      (near (elt kg 2) -0.5 0.0 "KL batchmean derivative scale"))))
+
+;; Verify failures do not change parameters, auxiliary buffers, or tensor handle allocation.
+(def- error-suite ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((p (fill! (tensor st (rt/DT-F64) (list 2)) 0 (list 1.0 2.0))) (g (tensor st (rt/DT-F64) (list 2)))
+         (shape (tensor st (rt/DT-F64) (list 1 2))) (other (tensor st (rt/DT-F32) (list 2)))
+         (og (tensor st (rt/DT-F32) (list 2))) (integer (tensor st (rt/DT-I32) (list 2))) (hs (list (handle p) (handle g))))
+    (fails reg st "MISSING" nil "ERR_UNKNOWN_VERB")
+    (fails reg st "OPTIM_SGD_STEP" hs "ERR_INVALID_ARG")
+    (fails reg st "OPTIM_SGD_STEP" (append hs (list (handle p) "0.1" "0.5" "0" "0" "1" "1")) "ERR_INVALID_ARG")
+    (fails reg st "OPTIM_ADAM_STEP" (append hs (list (handle p) (handle g) "0.1" "1" "0.9" "1e-8" "0" "1")) "ERR_INVALID_ARG")
+    (fails reg st "OPTIM_ADAGRAD_STEP" (append hs (list "999999" "0.1" "1e-8" "0")) "ERR_NOT_FOUND")
+    (fails reg st "OPTIM_RMSPROP_STEP" (append hs (list (handle other) "0.1" "0.9" "1e-8" "0")) "ERR_DTYPE")
+    (fails reg st "OPTIM_SGD_STEP" (list (handle other) (handle og) "0" "1e300" "0" "0" "0" "0" "1") "ERR_INVALID_ARG")
+    (near (elt other 0) 0.0 0.0 "f32 rate overflow did not modify the parameter")
+    (set-elt! other 0 2.0)
+    (call reg st "OPTIM_SGD_STEP" (list (handle other) (handle og) "0" "0.1" "0" "0" "0.5" "0" "1"))
+    (near (elt other 0) 1.9 1e-7 "stateless SGD with coupled decay")
+    (fails reg st "OPTIM_MUON_STEP" (append hs (list "0" "1" "0" "0" "0")) "ERR_SHAPE")
+    (fails reg st "LR_WARMUP_LINEAR" (list "0" "11" "10" "1" "0") "ERR_INVALID_ARG")
+    (fails reg st "LR_WARMUP_COSINE" (list "1" "2" "10" "1e+" "0") "ERR_INVALID_ARG")
+    (fails reg st "LR_WSD" (list "0" "1" "2" "3" "NaN" "0") "ERR_INVALID_ARG")
+    (fails reg st "GRAD_CLIP_NORM" (list "1" (handle p) (handle p)) "ERR_INVALID_ARG")
+    (fails reg st "GRAD_CLIP_VALUE" (list "-1" (handle p)) "ERR_INVALID_ARG")
+    (fails reg st "LOSS_MSE_FWD" (list (handle p) (handle shape) "mean") "ERR_SHAPE")
+    (fails reg st "LOSS_MSE_FWD" (list (handle p) (handle integer) "sum") "ERR_DTYPE")
+    (fails reg st "LOSS_MSE_FWD" (append hs (list "nonsense")) "ERR_INVALID_ARG")
+    (fails reg st "LOSS_HUBER_BWD" (append hs (list "0" "none")) "ERR_INVALID_ARG")
+    (fails reg st "LOSS_BCE_LOGITS_BWD" (append hs (list "mean" (handle p))) "ERR_SHAPE")
+    (fails reg st "LOSS_COSINE_SIM_FWD" (append hs (list "0")) "ERR_INVALID_ARG")
+    (near (elt p 0) 1.0 0.0 "errors did not modify the parameter")
+    (near (elt g 1) 0.0 0.0 "errors did not modify the gradient")
+    (check (fx= (rt/tensorslot-handle (tensor st (rt/DT-F64) nil)) (fx+ 1 (rt/tensorslot-handle integer)))
+           "invalid calls did not consume an output handle")))
+
+;; Exercise both dispatch and the numeric kernels at both supported widths.
+(def main () -> i64 (!ffi !dyn !io)
+  (let* ((reg (ops/register-optim-sched-verbs! (rt/verb-registry-new))) (st (rt/rt-state-new 1))
+         (verbs (list "OPTIM_SGD_STEP" "OPTIM_ADAM_STEP" "OPTIM_ADAMW_STEP" "OPTIM_ADAGRAD_STEP" "OPTIM_RMSPROP_STEP")))
+    (check (fx= (len (rt/verb-names reg)) 20) "registered exactly 20 verbs")
+    (training-suite reg st (rt/DT-F32) verbs)
+    (training-suite reg st (rt/DT-F64) verbs)
+    (sgd-details reg st (rt/DT-F32))
+    (sgd-details reg st (rt/DT-F64))
+    (adam-details reg st (rt/DT-F32))
+    (adam-details reg st (rt/DT-F64))
+    (adaptive-details reg st (rt/DT-F32))
+    (adaptive-details reg st (rt/DT-F64))
+    (print "[PASS] f32/f64 optimizer convergence and state updates")
+    (muon-frame reg st (rt/DT-F32) nil)
+    (muon-frame reg st (rt/DT-F32) t)
+    (muon-frame reg st (rt/DT-F64) nil)
+    (muon-frame reg st (rt/DT-F64) t)
+    (muon-edges reg st)
+    (muon-nesterov reg st (rt/DT-F32))
+    (muon-nesterov reg st (rt/DT-F64))
+    (muon-identity reg st 256 1.07052444772467)
+    (muon-identity reg st 1024 1.1329236117054724)
+    (print "[PASS] Muon canonical five-step update: dense frames, 256/1024 identities, Nesterov, zero and NaN")
+    (optimizer-overlap reg st)
+    (clipping-suite reg st)
+    (schedule-suite reg st)
+    (print "[PASS] global/value clipping, NaN/Inf guards, and scheduler boundaries")
+    (loss-gradient reg st (rt/DT-F32) "MSE" "mean")
+    (loss-gradient reg st (rt/DT-F64) "MSE" "none")
+    (loss-gradient reg st (rt/DT-F32) "HUBER" "none")
+    (loss-gradient reg st (rt/DT-F64) "HUBER" "sum")
+    (loss-gradient reg st (rt/DT-F32) "BCE_LOGITS" "sum")
+    (loss-gradient reg st (rt/DT-F64) "BCE_LOGITS" "mean")
+    (loss-gradient reg st (rt/DT-F32) "KL_DIV" "batchmean")
+    (loss-gradient reg st (rt/DT-F64) "KL_DIV" "batchmean")
+    (loss-values reg st (rt/DT-F32))
+    (loss-values reg st (rt/DT-F64))
+    (print "[PASS] f32/f64 loss values and all four backward finite differences")
+    (error-suite reg st)
+    (print "[PASS] structured errors with no partial writes or output allocations")
+    (rt/rt-state-destroy! st))
+  0)

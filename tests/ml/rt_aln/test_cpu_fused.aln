@@ -1,0 +1,402 @@
+;;; Standalone native CPU fused test; all calls go through the runtime registry.
+(import cpu.rt_iface :as rt)
+(import cpu.cpu_fused :as fused)
+
+;; Each dtype runs against a fresh table and the same public wire inventory.
+(struct Fixture (st rt/RtState) (reg rt/VerbRegistry) (dt i64))
+
+;; Fail hard so the linked executable cannot report a failed assertion as a pass.
+(def- check ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "[FAIL] " label))))
+
+;; Reports the wire error, rather than letting a failing handler look like a bad handle.
+(def- require-ok ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (let ((e (cdr r))) (error (cat "[FAIL] " label ": " (rt/rterr-code e) " " (rt/rterr-msg e))))))
+
+;; Read the actual stored precision, including values rounded by f32 writes.
+(def- at-float ((s rt/TensorSlot) (i i64)) -> f64 !ffi
+  (let ((p (rt/tensorslot-host-ptr s)))
+    (if (fx= (rt/tensorslot-dtype s) (rt/DT-F32)) (ffi-read-f32 p (fx* i 4)) (ffi-read-f64 p (fx* i 8)))))
+
+;; Set one native test value, or perturb an input for a difference quotient.
+(def- put-float ((s rt/TensorSlot) (i i64) (v f64)) -> i64 !ffi
+  (let ((p (rt/tensorslot-host-ptr s)))
+    (if (fx= (rt/tensorslot-dtype s) (rt/DT-F32)) (ffi-write-f32 p (fx* i 4) v) (ffi-write-f64 p (fx* i 8) v))
+    0))
+
+;; Fill row-major data directly at the facade storage boundary.
+(def- fill-floats ((s rt/TensorSlot) (i i64) (xs (list f64))) -> i64 !ffi
+  (if (null xs) 0
+    (progn (put-float s i (car xs)) (fill-floats s (fx+ i 1) (cdr xs)))))
+
+;; Allocate a dense fixture with explicit shape metadata.
+(def- tensor ((f Fixture) (shape (list i64)) (xs (list f64))) -> rt/TensorSlot !ffi
+  (let ((s (require-ok (rt/rt-tensor-alloc! (fixture-st f) (fixture-dt f) shape nil) "fixture allocation")))
+    (check (fx= (length xs) (rt/tensorslot-numel s)) "fixture shape")
+    (fill-floats s 0 xs)
+    s))
+
+;; Create signed i32 or i64 label storage without any floating conversion.
+(def- fill-labels ((s rt/TensorSlot) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0
+    (let ((p (rt/tensorslot-host-ptr s)))
+      (if (fx= (rt/tensorslot-dtype s) (rt/DT-I32))
+        (progn (ffi-write-u16 p (fx* i 4) (fxand (car xs) 65535))
+               (ffi-write-u16 p (fx+ 2 (fx* i 4)) (fxand (fxshr (car xs) 16) 65535)))
+        (ffi-write-i64 p (fx* i 8) (car xs)))
+      (fill-labels s (fx+ i 1) (cdr xs)))))
+
+;; Exercise both target widths over the two floating test runs.
+(def- labels ((f Fixture) (xs (list i64))) -> rt/TensorSlot !ffi
+  (let* ((dt (if (fx= (fixture-dt f) (rt/DT-F32)) (rt/DT-I32) (rt/DT-I64)))
+         (s (require-ok (rt/rt-tensor-alloc! (fixture-st f) dt (list (length xs)) nil) "label allocation")))
+    (fill-labels s 0 xs)
+    s))
+
+;; Encode the standalone tensor reference token.
+(def- h ((s rt/TensorSlot)) -> str (str (rt/tensorslot-handle s)))
+
+;; A successful call must produce a live slot, not a raw pointer or a list of handles.
+(def- call ((f Fixture) (name str) (args (list str))) -> rt/TensorSlot (!ffi !dyn)
+  (let* ((st (fixture-st f)) (id (require-ok (rt/verb-dispatch (fixture-reg f) st name args) name)))
+    (require-ok (rt/rt-tensor-get st id) name)))
+
+;; Require both the structured code and a diagnostic message.
+(def- rejects ((f Fixture) (name str) (args (list str)) (code str)) -> i64 (!ffi !dyn)
+  (let ((r (rt/verb-dispatch (fixture-reg f) (fixture-st f) name args)))
+    (check (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code) (fx> (len (rt/rterr-msg (cdr r))) 0))
+           (cat name " should return " code))))
+
+;; Catch mismatches and NaNs with the same ordered tolerance predicate.
+(def- near ((got f64) (want f64) (tol f64) (label str)) -> i64
+  (let ((d (f64- got want)))
+    (check (and (f64< d tol) (f64> d (f64- 0.0 tol)))
+           (cat label ": wanted " (str want) " got " (str got)))))
+
+;; Separate numerical precision from finite difference tolerance.
+(def- value-tol ((f Fixture)) -> f64 (if (fx= (fixture-dt f) (rt/DT-F32)) 0.000002 0.00000000002))
+
+;; Check a known result slice in wire order.
+(def- expected ((s rt/TensorSlot) (i i64) (xs (list f64)) (tol f64) (label str)) -> i64 !ffi
+  (if (null xs) 0
+    (progn (near (at-float s i) (car xs) tol (cat label "[" (str i) "]"))
+           (expected s (fx+ i 1) (cdr xs) tol label))))
+
+;; Compare a legacy split return with the corresponding joint result slice.
+(def- slice-eq ((s rt/TensorSlot) (packed rt/TensorSlot) (off i64) (i i64) (tol f64) (label str)) -> i64 !ffi
+  (if (fx= i (rt/tensorslot-numel s)) 0
+    (progn (near (at-float s i) (at-float packed (fx+ off i)) tol label)
+           (slice-eq s packed off (fx+ i 1) tol label))))
+
+;; Scalarize a vector-valued forward with the same upstream gradient fed to backward.
+(def- objective ((out rt/TensorSlot) (dy any) (i i64) (sum f64)) -> f64 !ffi
+  (cond
+    ((null dy) (at-float out 0))
+    ((fx= i (rt/tensorslot-numel out)) sum)
+    (t (objective out dy (fx+ i 1) (f64+ sum (f64* (at-float out i) (at-float dy i)))))))
+
+;; Free each perturbation output immediately so large cases cannot exhaust the table.
+(def- sample ((f Fixture) (verb str) (args (list str)) (dy any)) -> f64 (!ffi !dyn)
+  (let* ((out (call f verb args)) (value (objective out dy 0 0.0)))
+    (require-ok (rt/rt-tensor-free! (fixture-st f) (rt/tensorslot-handle out)) "free perturbation")
+    value))
+
+;; Central difference at each element, dividing by the actual stored perturbation span.
+(def- gradient ((f Fixture) (verb str) (args (list str)) (dy any) (x rt/TensorSlot)
+                (got rt/TensorSlot) (off i64) (i i64) (tol f64)) -> i64 (!ffi !dyn)
+  (if (fx= i (rt/tensorslot-numel x)) 0
+    (let* ((old (at-float x i)) (eps (if (fx= (fixture-dt f) (rt/DT-F32)) 0.002 0.00001))
+           (_plus (put-float x i (f64+ old eps))) (xp (at-float x i)) (yp (sample f verb args dy))
+           (_minus (put-float x i (f64- old eps))) (xm (at-float x i)) (ym (sample f verb args dy)))
+      (put-float x i old)
+      (near (at-float got (fx+ off i)) (f64/ (f64- yp ym) (f64- xp xm)) tol (cat verb " gradient " (str (fx+ off i))))
+      (gradient f verb args dy x got off (fx+ i 1) tol))))
+
+;; Odd width, multiple rows and nontrivial affine parameters exercise all norm derivatives.
+(def- test-norms ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((x (tensor f (list 2 3) (list 0.6 -0.2 1.1 0.1 -0.7 0.3)))
+         (dy (tensor f (list 2 3) (list 0.4 0.8 -0.35 -0.7 0.5 0.23)))
+         (w (tensor f (list 3) (list 0.5 1.3 -0.9)))
+         (b (tensor f (list 3) (list 0.13 -0.5 0.7)))
+         (rargs (list (cat "h:" (h x)) (h w) "2" "3" "0x3fb0000000000000"))
+         (largs (list (h x) (h w) (h b) "2" "3" "0.0625"))
+         (bargs (list (h dy) (h x) (h w) "2" "3" "0.0625"))
+         (r (call f "CPU_RMSNORM_FWD" rargs)) (l (call f "CPU_LAYERNORM_FWD" largs))
+         (rg (call f "CPU_RMSNORM_BWD" bargs)) (lg (call f "CPU_LAYERNORM_BWD" (append bargs (list "1"))))
+         (tol (value-tol f)))
+    (near (at-float r 0) (f64/ 0.3 (f64sqrt 0.5991666666666667)) tol "RMSNorm forward")
+    (near (at-float l 0) (f64+ 0.13 (f64/ 0.05 (f64sqrt 0.3491666666666667))) tol "LayerNorm forward")
+    (check (equal (rt/tensorslot-shape l) (list 2 3)) "norm output shape")
+    (check (fx= (rt/tensorslot-numel rg) 9) "packed RMSNorm length")
+    (check (fx= (rt/tensorslot-numel lg) 12) "packed LayerNorm length")
+    (gradient f "CPU_RMSNORM_FWD" rargs dy x rg 0 0 0.0002)
+    (gradient f "CPU_RMSNORM_FWD" rargs dy w rg 6 0 0.0002)
+    (gradient f "CPU_LAYERNORM_FWD" largs dy x lg 0 0 0.0002)
+    (gradient f "CPU_LAYERNORM_FWD" largs dy w lg 6 0 0.0002)
+    (gradient f "CPU_LAYERNORM_FWD" largs dy b lg 9 0 0.0002)
+    (slice-eq (call f "CPU_RMSNORM_BWD_DX" bargs) rg 0 0 tol "legacy RMSNorm dX")
+    (slice-eq (call f "CPU_RMSNORM_BWD_DW" bargs) rg 6 0 tol "legacy RMSNorm dW")
+    (slice-eq (call f "CPU_LAYERNORM_BWD_DX" bargs) lg 0 0 tol "legacy LayerNorm dX")
+    (let* ((constant (tensor f (list 1 3) (list 0.1 0.1 0.1)))
+           (out (call f "CPU_LAYERNORM_FWD" (list (h constant) "none" "0" "1" "3" ".00001"))))
+      (expected out 0 (list 0.0 0.0 0.0) tol "constant LayerNorm without affine"))))
+
+;; Stable max subtraction must preserve nonzero loss under large shared offsets.
+(def- test-softmax-ce ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((x (tensor f (list 3 3) (list 1001.0 1000.0 999.0 -0.5 0.7 1.3 1001.0 1000.0 999.0)))
+         (dy (tensor f (list 3 3) (list 0.2 -0.1 0.4 1.2 0.6 -0.7 0.8 -0.2 -0.3)))
+         (sa (list (h x) "3" "3")) (s (call f "CPU_SOFTMAX_FWD" sa))
+         (sg (call f "CPU_SOFTMAX_BWD" (list (h dy) (h s) "3" "3")))
+         (tg (labels f (list 0 -100 1))) (dl (tensor f (list) (list 1.0)))
+         (ca (list (h x) (h tg) "3" "3" "-100")) (cb (cons (h dl) ca))
+         (m (call f "CPU_CROSS_ENTROPY_FWD" (append ca (list "mean"))))
+         (ms (call f "CPU_CROSS_ENTROPY_FWD" (append ca (list "sum"))))
+         (mg (call f "CPU_CROSS_ENTROPY_BWD" cb)) (msg (call f "CPU_CROSS_ENTROPY_BWD" (append cb (list "sum"))))
+         (tol (value-tol f)))
+    (expected s 0 (list 0.6652409557748218 0.24472847105479764 0.09003057317038046) tol "stable softmax")
+    (gradient f "CPU_SOFTMAX_FWD" sa dy x sg 0 0 0.0002)
+    (near (at-float m 0) 0.9076059644443804 tol "CE mean with ignore")
+    (near (at-float ms 0) 1.8152119288887608 tol "CE sum with ignore")
+    (expected mg 3 (list 0.0 0.0 0.0) tol "ignored CE gradient")
+    (gradient f "CPU_CROSS_ENTROPY_FWD" ca nil x mg 0 0 0.0002)
+    (gradient f "CPU_CROSS_ENTROPY_FWD" (append ca (list "sum")) nil x msg 0 0 0.0002)
+    (slice-eq (call f "CPU_CE_FWD" ca) m 0 0 tol "legacy CE mean")
+    (slice-eq (call f "CPU_CE_BWD" cb) mg 0 0 tol "legacy CE gradient")
+    (let* ((all (labels f (list -100 -100 -100))) (aa (list (h x) (h all) "3" "3" "-100")))
+      (expected (call f "CPU_CROSS_ENTROPY_FWD" aa) 0 (list 0.0) tol "all ignored mean")
+      (expected (call f "CPU_CROSS_ENTROPY_BWD" (cons (h dl) aa)) 0
+                (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) tol "all ignored gradient"))))
+
+;; Empty batches still pack exactly zero dW and optional dB, without growing scratch.
+(def- test-empty-layer-bwd ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((x (tensor f (list 0 3) nil)) (w (tensor f (list 3) (list 2.0 3.0 4.0)))
+         (wide (tensor f (list 0 65536) nil)) (raw (rt/rtstate-raw (fixture-st f)))
+         (cap (ffi-read-i64-fx raw 56)) (args (list (h x) (h x) (h w) "0" "3" "1e-5"))
+         (dw (call f "CPU_LAYERNORM_BWD" args))
+         (dw-db (call f "CPU_LAYERNORM_BWD" (append args (list "1"))))
+         (out (call f "CPU_LAYERNORM_BWD" (list (h wide) (h wide) "0" "0" "65536" "1e-5" "1"))))
+    (check (and (equal (rt/tensorslot-shape dw) (list 3)) (fx= (rt/tensorslot-numel dw) 3)) "empty LayerNorm packs dW")
+    (check (and (equal (rt/tensorslot-shape dw-db) (list 6)) (fx= (rt/tensorslot-numel dw-db) 6)) "empty LayerNorm packs dW and dB")
+    (check (and (f64= (at-float dw 0) 0.0) (f64= (at-float dw 1) 0.0) (f64= (at-float dw 2) 0.0)) "empty LayerNorm zero dW")
+    (check (and (f64= (at-float dw-db 0) 0.0) (f64= (at-float dw-db 1) 0.0) (f64= (at-float dw-db 2) 0.0)
+                (f64= (at-float dw-db 3) 0.0) (f64= (at-float dw-db 4) 0.0) (f64= (at-float dw-db 5) 0.0))
+           "empty LayerNorm zero dW and dB")
+    (check (equal (rt/tensorslot-shape out) (list 131072)) "wide empty LayerNorm backward result")
+    (check (fx= (ffi-read-i64-fx raw 56) cap) "empty LayerNorm backward does not allocate scratch")))
+
+;; Activation gradients include tails of both signs and the complete two-input Jacobian.
+(def- test-activations ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((x (tensor f (list 5) (list -2.2 -0.7 0.0 0.3 1.7)))
+         (u (tensor f (list 5) (list 0.4 -0.6 1.0 1.9 -0.3)))
+         (dy (tensor f (list 5) (list 0.3 0.8 -0.1 0.2 -0.4)))
+         (a (list (h x))) (b (list (h dy) (h x))) (sa (append a (list (h u))))
+         (sb (append b (list (h u)))) (tol (value-tol f))
+         (g (call f "CPU_GELU_FWD" a)) (s (call f "CPU_SILU_FWD" a)) (swi (call f "CPU_SWIGLU_FWD" sa))
+         (gg (call f "CPU_GELU_BWD" b)) (sg (call f "CPU_SILU_BWD" b)) (swg (call f "CPU_SWIGLU_BWD" sb)))
+    (near (at-float g 4) 1.624105895551156 tol "GELU forward")
+    (near (at-float s 4) 1.437409049357991 tol "SiLU forward")
+    (near (at-float swi 4) -0.43122271480739727 tol "SwiGLU forward")
+    (gradient f "CPU_GELU_FWD" a dy x gg 0 0 0.0001)
+    (gradient f "CPU_SILU_FWD" a dy x sg 0 0 0.0001)
+    (gradient f "CPU_SWIGLU_FWD" sa dy x swg 0 0 0.0001)
+    (gradient f "CPU_SWIGLU_FWD" sa dy u swg 5 0 0.0001)
+    (slice-eq (call f "CPU_GELU_TANH_FWD" a) g 0 0 tol "legacy GELU")
+    (slice-eq (call f "CPU_SWIGLU_BWD_GATE" sb) swg 0 0 tol "legacy SwiGLU dGate")
+    (slice-eq (call f "CPU_SWIGLU_BWD_UP" b) swg 5 0 tol "legacy SwiGLU dUp")
+    (expected (call f "CPU_RELU_BWD" b) 0 (list 0.0 0.0 0.0 0.2 -0.4) tol "ReLU backward including zero")
+    (put-float x 2 0.17)
+    (gradient f "CPU_ELEMWISE_CHAIN" (list (h x) "1" "relu") dy x (call f "CPU_RELU_BWD" b) 0 0 0.0001)
+    (let ((nan (bits->f64 9221120237041090560)))
+      (put-float x 2 nan)
+      (put-float x 3 nan)
+      (put-float dy 3 nan)
+      (let* ((dx (call f "CPU_RELU_BWD" b)) (pass (at-float dx 3)))
+        (near (at-float dx 2) -0.1 tol "NaN pre-activation passes a finite upstream gradient")
+        (check (not (f64= pass pass)) "NaN pre-activation passes a NaN upstream gradient")))))
+
+;; Verify the dense broadcast, ordered scalar chain and noncontiguous/zero-stride gathers.
+(def- test-layout ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((x (tensor f (list 2 3) (list 1.0 -2.0 3.0 -4.0 5.0 6.0)))
+         (b (tensor f (list 3) (list 0.5 2.0 -1.0))) (tol (value-tol f)))
+    (expected (call f "CPU_BIAS_ADD" (list (h x) (h b))) 0 (list 1.5 0.0 2.0 -3.5 7.0 5.0) tol "column bias")
+    (expected (call f "CPU_ELEMWISE_CHAIN" (list (h x) "4" "neg" "adds:0x3ff0000000000000" "relu" "muls:2"))
+              0 (list 0.0 6.0 0.0 10.0 0.0 0.0) tol "ordered scalar chain")
+    (expected (call f "CPU_STRIDED_GATHER" (list (h x) "0" "3,2" "1,3"))
+              0 (list 1.0 -4.0 -2.0 5.0 3.0 6.0) tol "gather transpose")
+    (let ((g (call f "CPU_STRIDED_GATHER" (list (h x) "2" "2,2" "0,1"))))
+      (expected g 0 (list 3.0 -4.0 3.0 -4.0) tol "gather offset and broadcast")
+      (check (equal (rt/tensorslot-shape g) (list 2 2)) "gather shape"))))
+
+;; Fit a simple quadratic with repeated independent moment and parameter storage.
+(def- converge ((f Fixture) (p rt/TensorSlot) (m rt/TensorSlot) (v rt/TensorSlot) (target rt/TensorSlot)
+                (g rt/TensorSlot) (step i64)) -> i64 (!ffi !dyn)
+  (if (fx> step 150)
+    (progn (near (at-float p 0) (at-float target 0) 0.018 "AdamW convergence[0]")
+           (near (at-float p 1) (at-float target 1) 0.018 "AdamW convergence[1]")
+           (near (at-float p 2) (at-float target 2) 0.018 "AdamW convergence[2]"))
+    (progn
+      (put-float g 0 (f64- (at-float p 0) (at-float target 0)))
+      (put-float g 1 (f64- (at-float p 1) (at-float target 1)))
+      (put-float g 2 (f64- (at-float p 2) (at-float target 2)))
+      (let ((z (call f "CPU_ADAMW_STEP" (list (h p) (h g) (h m) (h v) "0.07" "0.9" "0.99" "1e-8" "0.03" (str step)))))
+        (if (fx= step 1)
+          (expected z 0 (list 2.0657999993 -1.0678999995333334 0.4289500007 -0.1 0.15 0.1 0.01 0.0225 0.01) (value-tol f) "AdamW first step") 0)
+        (fill-floats p 0 (list (at-float z 0) (at-float z 1) (at-float z 2)))
+        (fill-floats m 0 (list (at-float z 3) (at-float z 4) (at-float z 5)))
+        (fill-floats v 0 (list (at-float z 6) (at-float z 7) (at-float z 8)))
+        (require-ok (rt/rt-tensor-free! (fixture-st f) (rt/tensorslot-handle z)) "free optimizer output"))
+      (converge f p m v target g (fx+ step 1)))))
+
+;; Nonzero decay must not enter either moment update.
+(def- test-adam ((f Fixture)) -> i64 (!ffi !dyn)
+  (let ((p (tensor f (list 3) (list 2.0 -1.0 0.5)))
+        (target (tensor f (list 3) (list 3.0 -2.5 -0.5)))
+        (m (tensor f (list 3) (list 0.0 0.0 0.0))) (v (tensor f (list 3) (list 0.0 0.0 0.0)))
+        (g (tensor f (list 3) (list 0.0 0.0 0.0))))
+    (converge f p m v target g 1)))
+
+;; f64 wire values can become zero or infinity at the f32 AdamW boundary.
+(def- test-adam-narrowing ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((p (tensor f (list 1) (list 2.0))) (z (tensor f (list 1) (list 0.0)))
+         (args (list (h p) (h z) (h z) (h z))))
+    (rejects f "CPU_ADAMW_STEP" (append args (list "1" "0.9" "0.99" "1e-50" "0" "1")) "ERR_INVALID_ARG")
+    (rejects f "CPU_ADAMW_STEP" (append args (list "1e40" "0.9" "0.99" "1e-8" "0" "1")) "ERR_INVALID_ARG")
+    (rejects f "CPU_ADAMW_STEP" (append args (list "1" "0.9" "0.99" "1e40" "0" "1")) "ERR_INVALID_ARG")
+    (rejects f "CPU_ADAMW_STEP" (append args (list "1" "0.9" "0.99" "1e-8" "1e40" "1")) "ERR_INVALID_ARG")
+    (expected p 0 (list 2.0) 1e-7 "invalid AdamW controls leave parameter untouched")
+    (check (fx= (rt/tensorslot-handle (tensor f (list 1) (list 0.0))) (fx+ (rt/tensorslot-handle z) 1))
+           "invalid AdamW controls allocate no output")))
+
+;; Rectangular causal attention has a keyless row; a mask may also remove a whole row.
+(def- test-attention ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((q (tensor f (list 1 3 3) (list 0.2 0.5 0.3 -0.2 0.6 0.9 0.7 -0.8 0.1)))
+         (k (tensor f (list 1 2 3) (list 0.8 0.4 -0.6 0.2 0.3 0.9)))
+         (v (tensor f (list 1 2 3) (list 1.0 -2.0 3.0 0.5 0.2 -0.3)))
+         (dy (tensor f (list 1 3 3) (list 2.0 -1.0 0.5 0.3 0.4 -0.2 -0.8 0.6 0.7)))
+         (mask (tensor f (list 3 2) (list 0.0 0.0 0.1 -0.4 -0.5 0.3)))
+         (inputs (list (h q) (h k) (h v))) (shape (list "1" "3" "2" "3" "1" "0.4"))
+         (a (append inputs shape)) (ma (append a (list (h mask))))
+         (o (call f "CPU_SDPA_FWD" a)) (mo (call f "CPU_SDPA_FWD" ma))
+         (g (call f "CPU_SDPA_BWD" (cons (h dy) a))) (mg (call f "CPU_SDPA_BWD" (cons (h dy) ma)))
+         (legacy (cons (h dy) (append (append inputs (list (h o))) shape))) (tol (value-tol f)))
+    (expected o 0 (list 0.0 0.0 0.0 1.0 -2.0 3.0) tol "bottom-right causal SDPA")
+    (expected mo 0 (list 0.0 0.0 0.0 1.0 -2.0 3.0) tol "additive masked SDPA")
+    (check (f64> (at-float o 6) (at-float mo 6)) "additive mask changes score")
+    (expected g 0 (list 0.0 0.0 0.0 0.0 0.0 0.0) tol "causal short-row dQ")
+    (gradient f "CPU_SDPA_FWD" ma dy q mg 0 0 0.0002)
+    (gradient f "CPU_SDPA_FWD" ma dy k mg 9 0 0.0002)
+    (gradient f "CPU_SDPA_FWD" ma dy v mg 15 0 0.0002)
+    (slice-eq (call f "CPU_SDPA_BWD_Q" legacy) g 0 0 tol "legacy SDPA dQ")
+    (slice-eq (call f "CPU_SDPA_BWD_KV" (append legacy (list "0"))) g 9 0 tol "legacy SDPA dK")
+    (slice-eq (call f "CPU_SDPA_BWD_KV" (append legacy (list "1"))) g 15 0 tol "legacy SDPA dV")
+    (let* ((st (fixture-st f)) (bm (require-ok (rt/rt-tensor-alloc! st (rt/DT-BOOL) (list 3 2) nil) "bool mask"))
+           (mp (rt/tensorslot-host-ptr bm)) (bma (append inputs (list "1" "3" "2" "3" "0" "0.4" (h bm)))))
+      (ffi-write-u8 mp 1 1)
+      (ffi-write-u8 mp 4 1)
+      (expected (call f "CPU_SDPA_FWD" bma) 0 (list 0.5 0.2 -0.3 0.0 0.0 0.0 1.0 -2.0 3.0) tol "boolean SDPA mask")
+      (expected (call f "CPU_SDPA_BWD" (cons (h dy) bma)) 0
+                (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 -0.8 0.6 0.7 2.0 -1.0 0.5)
+                tol "boolean SDPA mask backward"))))
+
+;; Golden from a decomposed scalar reference: two Q heads share one rotated K/V head.
+(def- test-llama ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((x (tensor f (list 3 4) (list 0.2 -0.4 0.5 0.3 0.7 0.1 -0.2 0.6 -0.5 0.8 0.4 -0.1)))
+         (pre (tensor f (list 4) (list 1.2 0.8 1.1 0.9)))
+         (post (tensor f (list 4) (list 0.7 1.3 0.6 1.0)))
+         (id (tensor f (list 4 4) (list 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0)))
+         (k (tensor f (list 2 4) (list 0.3 -0.4 0.5 0.2 0.1 0.6 0.2 -0.3)))
+         (v (tensor f (list 2 4) (list 0.8 0.1 0.3 -0.4 -0.2 0.2 0.6 0.5)))
+         (g (tensor f (list 3 4) (list 0.4 -0.5 0.6 0.2 0.5 0.1 0.2 -0.3 -0.1 0.8 -0.7 0.2)))
+         (u (tensor f (list 3 4) (list 0.1 0.2 0.3 0.4 -0.3 0.7 0.2 0.3 0.8 -0.2 0.3 0.2)))
+         (d (tensor f (list 4 3) (list 0.2 0.4 0.1 -0.2 0.2 0.8 0.5 -0.3 0.4 -0.4 0.1 0.3)))
+         (weights (list (h x) (h pre) (h id) (h k) (h v) (h id) (h post) (h g) (h u) (h d)))
+         (args (append weights (list "3" "4" "2" "1" "3" "1" "0.015" "10000")))
+         (out (call f "CPU_LLAMA_BLOCK_FWD" args)))
+    (expected out 0 (list 0.8548494958885646 0.5628988156408381 1.256283520169481 1.12964923674225
+                          1.51550810688848 0.6899330433309828 0.7071900735170626 0.8412548499608182
+                          -0.7048318493964864 1.058656618311671 0.4406260091046266 0.2488772523536275)
+              (value-tol f) "Llama GQA block full reference")
+    (check (equal (rt/tensorslot-shape out) (list 3 4)) "Llama block shape")
+    (rejects f "CPU_LLAMA_BLOCK_FWD" (append weights (list "3" "4" "4" "1" "3" "1" "0.015" "10000")) "ERR_INVALID_ARG")))
+
+;; Extreme rows check the behaviors that ordinary finite differences cannot certify.
+(def- test-stability ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((st (fixture-st f)) (dt (fixture-dt f)) (tol (value-tol f))
+         (pinf (bits->f64 9218868437227405312)) (ninf (bits->f64 18442240474082181120))
+         (nan (bits->f64 9221120237041090560))
+         (x (tensor f (list 3 3) (list nan 0.0 1.0 pinf 1.0 2.0 ninf ninf ninf)))
+         (s (call f "CPU_SOFTMAX_FWD" (list (h x) "3" "3")))
+         (long (require-ok (rt/rt-tensor-alloc! st dt (list 4097) nil) "odd long row"))
+         (ls (call f "CPU_SOFTMAX_FWD" (list (h long) "1" "4097"))))
+    (check (and (not (f64= (at-float s 1) (at-float s 1)))
+                (not (f64= (at-float s 4) (at-float s 4)))
+                (not (f64= (at-float s 7) (at-float s 7)))) "nonfinite softmax rows propagate NaN")
+    (near (at-float ls 4096) (f64/ 1.0 4097.0) (f64/ tol 100.0) "odd long softmax row tail")
+    (if (fx= dt (rt/DT-F64))
+      (let* ((mx (bits->f64 9218868437227405311)) (mn (f64- 0.0 mx))
+             (xx (tensor f (list 2 3) (list mx mn mn 1.0 ninf ninf)))
+             (tg (labels f (list 1 0)))
+             (ca (list (h xx) (h tg) "2" "3" "-100"))
+             (loss (call f "CPU_CROSS_ENTROPY_FWD" ca))
+             (n (tensor f (list 3) (list mx mx mx)))
+             (lg (call f "CPU_LAYERNORM_FWD" (list (h n) "none" "none" "1" "3" "0.01"))))
+        (near (f64/ (at-float loss 0) mx) 1.0 tol "finite CE mean when one gap overflows")
+        (expected lg 0 (list 0.0 0.0 0.0) tol "wide constant LayerNorm")
+        (ffi-write-i64 (rt/tensorslot-host-ptr tg) 0 -9223372036854775808)
+        (rejects f "CPU_CROSS_ENTROPY_FWD" ca "ERR_INVALID_ARG")
+        (expected (call f "CPU_CROSS_ENTROPY_FWD" (list (h xx) (h tg) "2" "3" "-9223372036854775808"))
+                  0 (list 0.0) tol "full-width i64 ignore_index")) 0)))
+
+;; Bad arity, malformed numeric tokens, bad handles, geometry and type errors are tagged.
+(def- test-errors ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((x (tensor f (list 3) (list 1.0 2.0 3.0))) (target (labels f (list 3))) (xh (h x)) (lh (h target)))
+    (rejects f "CPU_SOFTMAX_FWD" (list xh "1") "ERR_PARSE")
+    (rejects f "CPU_SOFTMAX_FWD" (list xh "1" "4") "ERR_INVALID_ARG")
+    (rejects f "CPU_SOFTMAX_FWD" (list "98765" "1" "3") "ERR_NOT_FOUND")
+    (rejects f "CPU_RMSNORM_FWD" (list xh xh "1" "3" "1.2e-") "ERR_PARSE")
+    (rejects f "CPU_RMSNORM_FWD" (list xh xh "1" "3" "-1e-5") "ERR_INVALID_ARG")
+    (rejects f "CPU_GELU_FWD" (list lh) "ERR_INVALID_ARG")
+    (rejects f "CPU_ELEMWISE_CHAIN" (list xh "1" "adds:bork") "ERR_PARSE")
+    (rejects f "CPU_STRIDED_GATHER" (list xh "1" "2" "2") "ERR_SHAPE")
+    (rejects f "CPU_STRIDED_GATHER" (list xh "0" "3" "1152921504606846975") "ERR_SHAPE")
+    (rejects f "CPU_CROSS_ENTROPY_FWD" (list xh lh "1" "3" "-100") "ERR_INVALID_ARG")
+    (rejects f "CPU_CROSS_ENTROPY_FWD" (list xh lh "1" "3" "-100" "max") "ERR_INVALID_ARG")
+    (rejects f "CPU_ADAMW_STEP" (list xh xh xh xh "0.1" "1" "0.999" "1e-8" "0.01" "1") "ERR_INVALID_ARG")
+    (rejects f "CPU_SDPA_FWD" (list xh xh xh "1" "1" "1" "3" "2" "1") "ERR_INVALID_ARG")
+    (rejects f "CPU_NOT_A_FUSED_VERB" (list) "ERR_UNKNOWN_VERB")
+    (ffi-write-i64 (rt/rtstate-raw (fixture-st f)) 32 1)
+    (rejects f "CPU_GELU_FWD" (list xh) "ERR_INVALID_ARG")
+    (ffi-write-i64 (rt/rtstate-raw (fixture-st f)) 32 4)
+    (rejects f "CPU_GELU_FWD" (list xh) "ERR_SESSION_POISONED")
+    (ffi-write-i64 (rt/rtstate-raw (fixture-st f)) 32 5)
+    (rejects f "CPU_GELU_FWD" nil "ERR_SESSION_POISONED")
+    (ffi-write-i64 (rt/rtstate-raw (fixture-st f)) 32 0)
+    (expected x 0 (list 1.0 2.0 3.0) (value-tol f) "rejections leave inputs untouched")))
+
+;; Report a dtype PASS only after all groups finish, then destroy every fixture allocation.
+(def- suite ((reg rt/VerbRegistry) (dt i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1)) (f (make-fixture st reg dt)))
+    (test-norms f)
+    (test-empty-layer-bwd f)
+    (test-softmax-ce f)
+    (test-activations f)
+    (test-layout f)
+    (test-adam f)
+    (if (fx= dt (rt/DT-F32)) (test-adam-narrowing f) 0)
+    (test-attention f)
+    (test-llama f)
+    (test-stability f)
+    (test-errors f)
+    (rt/rt-state-destroy! st)
+    (print (cat "[PASS] fused CPU " (rt/dtype-to-str dt) ": forward, gradients, optimizer, Llama, and errors"))
+    0))
+
+;; Entry point for both the standalone linker and the repository's native runner.
+(def main () -> i64 (!ffi !dyn !io)
+  (let ((reg (fused/register-cpu-fused-verbs! (rt/verb-registry-new))))
+    (check (fx= (length (rt/verb-names reg)) 32) "fused verb count")
+    (suite reg (rt/DT-F32))
+    (suite reg (rt/DT-F64))
+    (print "[PASS] 32 fused CPU wire verbs")
+    0))
