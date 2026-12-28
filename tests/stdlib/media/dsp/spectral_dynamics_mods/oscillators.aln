@@ -1,0 +1,35 @@
+;;; tests/stdlib/media/dsp/spectral_dynamics_mods/oscillators.aln -- Sine bit pins, band-limited oscillators, and ADSR checks.
+
+(module dsp.spectral_dynamics_mods.oscillators
+  (export test-sine-cycle test-synth)
+  (import num.dsp :as dsp)
+  (import num.dsp_core :as dc)
+  (import media_stdlib_helpers :only (assert!))
+  (import dsp.fixtures :only (near? okv okf err? digest))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Synthesis, dynamics and metering
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pins the IEEE-754 bits at all 4096 evenly spaced phases of a full sine cycle.
+  (def test-sine-cycle () -> bool
+    (let* ((cycle (okv (dsp/dsp-osc-sine 1.0 4096.0 4096 0.0) "sine cycle"))
+           (actual (digest (list cycle) (strbuf-new 32768))))
+      (assert! (equal actual "6c87099841e97d8b5376a9d8d64a23b7ca9f811de8c9047a31a4fa54723fdec3") (cat "sine cycle SHA-256=" actual))))
+
+  ;; Oscillators and the ADSR envelope.
+  (def test-synth () -> bool
+    (let* ((s (okv (dsp/dsp-osc-sine 1000.0 48000.0 48000 0.25) "sine"))
+           (saw (okv (dsp/dsp-osc-blep-saw 220.0 48000.0 48000) "saw"))
+           (sq (okv (dsp/dsp-osc-blep-square 220.0 48000.0 48000 0.5) "sq"))
+           (env (okv (dsp/dsp-adsr 0.01 0.02 0.5 0.03 48000.0 2400 4800) "adsr")))
+      (and (assert! (near? (f64-vec-ref s 0) 1.0 1.0e-15) "sine phase 0.25 starts at 1")
+           (assert! (near? (okf (dsp/dsp-rms s) "rms") 0.7071067811865476 1.0e-12) "sine RMS")
+           (assert! (not (f64> (dc/dsp-max-abs saw) 1.0)) "saw within [-1, 1]")
+           (assert! (near? (f64/ (f64-vec-sum saw) 48000.0) 0.0 1.0e-3) "saw zero mean")
+           (assert! (near? (f64/ (f64-vec-sum sq) 48000.0) 0.0 1.0e-3) "square zero mean")
+           (assert! (near? (f64-vec-ref env 479) 1.0 1.0e-12) "attack peak")
+           (assert! (near? (f64-vec-ref env 1439) 0.5 1.0e-12) "decay reaches sustain")
+           (assert! (near? (f64-vec-ref env 2399) 0.5 1.0e-12) "sustain until gate")
+           (assert! (f64= (f64-vec-ref env 4799) 0.0) "release reaches zero")
+           (assert! (err? (dsp/dsp-osc-sine 30000.0 48000.0 10 0.0)) "above Nyquist rejected")))))

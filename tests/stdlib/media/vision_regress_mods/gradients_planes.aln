@@ -1,0 +1,50 @@
+;;; tests/stdlib/media/vision_regress_mods/gradients_planes.aln -- Sobel and Scharr plane oracles and the gradient suite entry point.
+
+(module vision_regress_mods.gradients_planes
+  (export test-gradients)
+  (import vision.vision :as vis)
+  (import vision.vision_core :as vc0)
+  (import vision_regress.common :only (assert! ok-sb))
+  (import vision_regress_mods.patterns :only (kind-img px-at))
+  (import vision_regress_mods.gradients_polar :only (ramp-f64 polar-sweep polar-extremes))
+
+  ;; k times the difference of the pixels one step ahead of and behind (x, y), down or to the right, j lines to the side.
+  (def- slope ((g vis/GrayImg) (x i64) (y i64) (down? bool) (k i64) (j i64)) -> i64
+    (fx* k (if down? (fx- (px-at g (fx+ x j) (fx+ y 1)) (px-at g (fx+ x j) (fx- y 1)))
+             (fx- (px-at g (fx+ x 1) (fx+ y j)) (px-at g (fx- x 1) (fx+ y j))))))
+
+  ;; Gradient at (x, y) by its definition: the middle difference weighted k2 and its two neighbours k1.
+  (def- grad-ref ((g vis/GrayImg) (x i64) (y i64) (down? bool) (k1 i64) (k2 i64)) -> f64
+    (f64 (fx+ (fx+ (slope g x y down? k1 -1) (slope g x y down? k2 0)) (slope g x y down? k1 1))))
+
+  ;; All four planes of r have the bits of the definition from pixel i on.
+  (def- sobel-same? ((g vis/GrayImg) (r vis/SobelResult) (k1 i64) (k2 i64) (i i64)) -> bool
+    (or (fx>= i (u8-vec-len (vis/grayimg-data g)))
+        (let* ((w (vis/grayimg-w g)) (x (fxmod i w)) (y (fx/ i w))
+               (gx (grad-ref g x y nil k1 k2)) (gy (grad-ref g x y t k1 k2)))
+          (and (u64= (f64->bits (f64-vec-ref (vis/sobelresult-gx r) i)) (f64->bits gx))
+               (u64= (f64->bits (f64-vec-ref (vis/sobelresult-gy r) i)) (f64->bits gy))
+               (u64= (f64->bits (f64-vec-ref (vis/sobelresult-mag r) i)) (f64->bits (vc0/f64-hypot gx gy)))
+               (u64= (f64->bits (f64-vec-ref (vis/sobelresult-angle r) i)) (f64->bits (vc0/f64-atan2 gy gx)))
+               (sobel-same? g r k1 k2 (fx+ i 1))))))
+
+  ;; Sobel and Scharr on four kinds of image, seven widths and six heights, by the definition. A single column takes its own
+  ;; path. Most sizes stay below the 256 lanes that sobel-rows! collects before it computes magnitudes and angles, and the
+  ;; tallest wide ones pass them with a remainder.
+  (def- sobel-sweep ((i i64)) -> bool
+    (if (fx>= i 168) t
+      (let* ((w (at (vec 1 2 3 7 8 9 17) (fxmod i 7))) (h (at (vec 1 2 3 7 11 47) (fxmod (fx/ i 7) 6))) (g (kind-img w h (fx/ i 42)))
+             (size (cat (str w) (cat "x" (str h)))))
+        (assert! (sobel-same? g (ok-sb (vis/vision-sobel g) "sobel") 1 2 0) (cat "sobel planes by definition " size))
+        (assert! (sobel-same? g (ok-sb (vis/vision-scharr g) "scharr") 3 10 0) (cat "scharr planes by definition " size))
+        (sobel-sweep (fx+ i 1)))))
+
+  ;; Runs the polar loops over the whole Scharr range, over small integers and over extreme ones, then the 3x3 filters.
+  (def test-gradients () -> bool
+    (polar-sweep -4080 (ramp-f64 (f64-vec-make 511 0.0) 0 -4080.0 16.0))
+    (polar-sweep -4080 (ramp-f64 (f64-vec-make 41 0.0) 0 -20.0 1.0))
+    (polar-extremes (f64-vec-from-list (list 1.0 1.0e308 -1.0 -1.0e308 0.0 2.0 -3.0 1.0e300 -1.0e301 9007199254740992.0
+                                             1.7976931348623157e308 -1.7976931348623157e308)) 0)
+    (assert! (f64= (f64-vec-ref (vc0/int-atan2-span! (f64-vec-make 1 0.0) (f64-vec-make 1 1.0) (f64-vec-make 1 1.0e308) 0 1) 0) 1.0e-308)
+             "angle of (y = 1, x = 1e308) is 1e-308")
+    (sobel-sweep 0)))

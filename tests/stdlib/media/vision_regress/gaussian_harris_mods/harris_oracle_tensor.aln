@@ -1,0 +1,34 @@
+;;; tests/stdlib/media/vision_regress/gaussian_harris_mods/harris_oracle_tensor.aln -- Independent Sobel tensor and scalar Harris response comparison.
+
+(module vision_regress.gaussian_harris_mods.harris_oracle_tensor
+  (export ref-sobel-tensor ref-resp-match?)
+  (import vision.vision_core :as vc0)
+
+  ;; Computes textbook clamped Sobel (Ix, Iy) * (1/2040) on w x h u8 image into f64-vecs (ix2, iy2, ixy).
+  (def ref-sobel-tensor ((src u8-vec) (w i64) (h i64) (y i64) (x i64)
+                          (ix2 !f64-vec) (iy2 !f64-vec) (ixy !f64-vec)) -> (vec f64-vec)
+    (cond
+      ((fx>= y h) (vec ix2 iy2 ixy))
+      ((fx>= x w) (ref-sobel-tensor src w h (fx+ y 1) 0 ix2 iy2 ixy))
+      (t (let* ((ym (if (fx> y 0) (fx- y 1) 0)) (yp (if (fx< (fx+ y 1) h) (fx+ y 1) (fx- h 1)))
+                (xm (if (fx> x 0) (fx- x 1) 0)) (xp (if (fx< (fx+ x 1) w) (fx+ x 1) (fx- w 1)))
+                (p00 (f64 (u8-vec-ref src (fx+ (fx* ym w) xm)))) (p01 (f64 (u8-vec-ref src (fx+ (fx* ym w) x)))) (p02 (f64 (u8-vec-ref src (fx+ (fx* ym w) xp))))
+                (p10 (f64 (u8-vec-ref src (fx+ (fx* y w) xm)))) (p12 (f64 (u8-vec-ref src (fx+ (fx* y w) xp))))
+                (p20 (f64 (u8-vec-ref src (fx+ (fx* yp w) xm)))) (p21 (f64 (u8-vec-ref src (fx+ (fx* yp w) x)))) (p22 (f64 (u8-vec-ref src (fx+ (fx* yp w) xp))))
+                (sc 4.901960784313726e-4)
+                (gx (f64* (f64+ (f64+ (f64- p02 p00) (f64- p22 p20)) (f64* 2.0 (f64- p12 p10))) sc))
+                (gy (f64* (f64+ (f64+ (f64- p20 p00) (f64- p22 p02)) (f64* 2.0 (f64- p21 p01))) sc))
+                (o (fx+ (fx* y w) x)))
+           (ref-sobel-tensor src w h y (fx+ x 1)
+             (f64-vec-set ix2 o (f64* gx gx)) (f64-vec-set iy2 o (f64* gy gy)) (f64-vec-set ixy o (f64* gx gy)))))))
+
+  ;; Checks Harris response matches independent Gaussian-blurred structure tensor across every pixel [i..n) within tol.
+  (def ref-resp-match? ((r f64-vec) (sxx f64-vec) (syy f64-vec) (sxy f64-vec) (k f64) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((a (f64-vec-ref sxx i)) (b (f64-vec-ref syy i)) (d (f64-vec-ref sxy i))
+             (tr (f64+ a b))
+             (want (f64- (f64- (f64* a b) (f64* d d)) (f64* k (f64* tr tr))))
+             (got (f64-vec-ref r i)))
+        (if (vc0/f64-le (vc0/f64-abs (f64- got want)) 1.0e-15)
+          (ref-resp-match? r sxx syy sxy k (fx+ i 1) n)
+          nil)))))
