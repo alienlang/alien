@@ -1,0 +1,46 @@
+;;; Build and run the hosted Alien programs that exercise freestanding leaf objects.
+
+(module w14_pure_drivers.native_driver_build
+  (import sh :as sh)
+  (import str :as s)
+  (export build! run! memcheck!)
+
+  ;; Reports the full status and diagnostics from a failed build or driver.
+  (def- check-status! ((label str) (rc i64) (out str) (err str)) -> bool !io
+    (if (fx= rc 0) t
+      (error (cat label " exited " (str rc) "\n" out err))))
+
+  ;; Builds for the host ABI. The leaf objects retain their original strict verification.
+  (def build! ((cc str) (dir str) (name str) (objects (list str))) -> str (!io !fs-ro !exec)
+    (let* ((root "tests/ml/runtime_leaves/w14_pure_drivers")
+           (source (sh/path-join root (cat name ".aln")))
+           (object (sh/path-join dir (cat name ".o")))
+           (exe (sh/path-join dir name))
+           (alien (sh/getenv-or "ALIEN" "build/alien"))
+           (os (sh/exec-cmd (list "uname" "-s") ""))
+           (arch (sh/exec-cmd (list "uname" "-m") ""))
+           (_os (check-status! "uname -s" (at os 0) (at os 1) (at os 2)))
+           (_arch (check-status! "uname -m" (at arch 0) (at arch 1) (at arch 2)))
+           (target (cond
+                     ((equal (s/trim (at os 1)) "Darwin") "aarch64-apple-darwin")
+                     ((equal (s/trim (at arch 1)) "aarch64") "aarch64-linux")
+                     (t "x86-64-linux")))
+           (build (sh/exec-cmd (list alien "--verify-ir" "--target" target "-O2"
+                                     "--lib-dir" "lib" "--lib-dir" root "--file" source "--out-obj" object) ""))
+           (_build (check-status! (cat "compile " name) (at build 0) (at build 1) (at build 2)))
+           (link (sh/exec-cmd (append (list cc object "-o" exe) objects) "")))
+      (check-status! (cat "link " name) (at link 0) (at link 1) (at link 2))
+      exe))
+
+  ;; Requires zero status and the driver's complete success marker.
+  (def run! ((argv (list str)) (marker str)) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd argv "")))
+      (check-status! (car argv) (at r 0) (at r 1) (at r 2))
+      (if (equal (s/trim (at r 1)) marker) t
+        (error (cat "Unexpected native driver output: " (at r 1) (at r 2))))))
+
+  ;; Checks the linked native driver with the same exact status and marker.
+  (def memcheck! ((vg str) (exe str) (marker str)) -> bool (!io !exec)
+    (run! (list "env" "-u" "DEBUGINFOD_URLS" vg "--error-exitcode=99" "--leak-check=full"
+                "--errors-for-leak-kinds=all" "--quiet" exe)
+          marker)))
