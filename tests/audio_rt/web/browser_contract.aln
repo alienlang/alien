@@ -1,0 +1,149 @@
+(module web.browser_contract
+  (import ml.math_pure :as m)
+  (import sjson :as j)
+  (import str :as s)
+  (import web_worklet_checks :only (jtrue num-p to-f64 near-p))
+  (import web.browser_common :only (chk))
+  (export gen-eq-noise wasm-magic-p conv-match-p verify-variant-contract)
+
+  ;; Absolute difference between two f64 numbers.
+  (def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Independent Pure-Alien EQ band oracle: < 500 Hz Jury-stable 1st-order shelf, >= 500 Hz RBJ peaking (q = 1.2).
+  (def- eq-oracle-band ((freq f64) (g-db f64)) -> (vec f64)
+    (let ((pi 3.141592653589793)
+          (ln10 2.302585092994046))
+      (if (f64< freq 500.0)
+        (let* ((g (m/exp (f64* (f64/ g-db 20.0) ln10)))
+               (p0 (m/exp (f64/ (f64* -2.0 (f64* pi freq)) 48000.0)))
+               (p
+                 (cond
+                   ((f64> p0 0.985) 0.985)
+                   ((f64< p0 0.5) 0.5)
+                   (t p0))))
+          (vec (f64+ 1.0 (f64* (f64- g 1.0) (f64- 1.0 p))) (f64- 0.0 p) 0.0 (f64- 0.0 p) 0.0))
+        (let* ((a (m/exp (f64* (f64/ g-db 40.0) ln10)))
+               (w0 (f64/ (f64* 2.0 (f64* pi freq)) 48000.0))
+               (al (f64/ (m/sin w0) 2.4))
+               (a0 (f64+ 1.0 (f64/ al a))))
+          (vec (f64/ (f64+ 1.0 (f64* al a)) a0) (f64/ (f64* -2.0 (m/cos w0)) a0) (f64/ (f64- 1.0 (f64* al a)) a0)
+               (f64/ (f64* -2.0 (m/cos w0)) a0) (f64/ (f64- 1.0 (f64/ al a)) a0))))))
+
+  ;; Verify all 8 EQ bands' admissibility and exact coefficient parity against the independent Pure-Alien oracle.
+  (def- verify-eq-bands ((fv str) (bank (vec any)) (adm (vec any)) (freqs (list f64)) (gains (list f64)) (sct i64)) -> bool
+    (if (null freqs)
+      t
+      (let* ((want (eq-oracle-band (car freqs) (car gains)))
+             (off (fx* sct 5)))
+        (chk (eq (at adm sct) '__sjson_true) (cat "studio EQ band " (str sct) " not admissible (" fv ")"))
+        (chk (and (near-p (at bank off) (at want 0) 1.0e-6)
+                  (near-p (at bank (fx+ off 1)) (at want 1) 1.0e-6)
+                  (near-p (at bank (fx+ off 2)) (at want 2) 1.0e-6)
+                  (near-p (at bank (fx+ off 3)) (at want 3) 1.0e-6)
+                  (near-p (at bank (fx+ off 4)) (at want 4) 1.0e-6))
+             (cat "studio EQ band " (str sct) " coeff mismatch (" fv ")"))
+        (verify-eq-bands fv bank adm (cdr freqs) (cdr gains) (fx+ sct 1)))))
+
+  ;; Generate `n` deterministic f32-rounded LCG noise samples matching `(u32 / 2^32 - 0.5) * 0.5` from `seed = 541`.
+  (def gen-eq-noise ((seed i64) (i i64) (n i64) (dst (vec f64))) -> (vec f64)
+    (if (fx>= i n)
+      dst
+      (let* ((s1 (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+             (v (f32-bits->f64 (f64->f32-bits (f64* (f64- (f64/ (f64 s1) 4294967296.0) 0.5) 0.5)))))
+        (gen-eq-noise s1 (fx+ i 1) n (vec-set dst i v)))))
+
+  ;; Apply one 5-coeff biquad section `(b0 b1 b2 a1 a2)` in f64 across `src[0..n)`.
+  (def- biquad-sec-loop ((src (vec f64)) (dst (vec f64)) (b0 f64) (b1 f64) (b2 f64) (a1 f64) (a2 f64)
+                         (x1 f64) (x2 f64) (y1 f64) (y2 f64) (i i64) (n i64)) -> (vec f64)
+    (if (fx>= i n)
+      dst
+      (let* ((x0 (at src i))
+             (y0 (f64- (f64- (f64+ (f64+ (f64* b0 x0) (f64* b1 x1)) (f64* b2 x2)) (f64* a1 y1)) (f64* a2 y2))))
+        (biquad-sec-loop src (vec-set dst i y0) b0 b1 b2 a1 a2 x0 x1 y0 y1 (fx+ i 1) n))))
+
+  ;; Run all 8 biquad sections from `bank` (40 coeffs) in f64 over `src`.
+  (def- biquad-ref-8 ((src (vec f64)) (bank (vec any)) (sct i64)) -> (vec f64)
+    (if (fx>= sct 8)
+      src
+      (let* ((o (fx* sct 5))
+             (nx (biquad-sec-loop src (vec-make (len src) 0.0)
+                                  (to-f64 (at bank o)) (to-f64 (at bank (fx+ o 1)))
+                                  (to-f64 (at bank (fx+ o 2))) (to-f64 (at bank (fx+ o 3)))
+                                  (to-f64 (at bank (fx+ o 4))) 0.0 0.0 0.0 0.0 0 (len src))))
+        (biquad-ref-8 nx bank (fx+ sct 1)))))
+
+  ;; Compute maximum absolute difference between JSON float vector `got` and f64 vector `want`.
+  (def- max-abs-diff ((got (vec any)) (want (vec f64)) (i i64) (acc f64)) -> f64
+    (if (fx>= i (len want))
+      acc
+      (let ((d (f64-abs (f64- (to-f64 (at got i)) (at want i)))))
+        (max-abs-diff got want (fx+ i 1) (if (f64> d acc) d acc)))))
+
+  ;; True when head bytes `b` are exactly the Wasm magic, `\0asm`.
+  (def wasm-magic-p ((b any)) -> bool
+    (and (vecp b) (fx= (len b) 4) (fx= (int (at b 0)) 0) (fx= (int (at b 1)) 97)
+         (fx= (int (at b 2)) 115) (fx= (int (at b 3)) 109)))
+
+  ;; True when the host created at least one node, always under the one processor name.
+  (def- proc-names-p ((xs (vec any)) (i i64)) -> bool
+    (and (fx> (len xs) 0)
+         (or (fx>= i (len xs))
+             (and (equal (str (at xs i)) "adsp-audio-worklet") (proc-names-p xs (fx+ i 1))))))
+
+  ;; True when two JSON float vectors match in length and in every value, exactly.
+  ;; Both sides crossed the same JSON text, so equal samples stay equal here.
+  (def- f64-vecs-eq-p ((a (vec any)) (b (vec any)) (i i64)) -> bool
+    (and (fx= (len a) (len b))
+         (or (fx>= i (len a))
+             (and (num-p (at a i)) (num-p (at b i))
+                  (f64= (to-f64 (at a i)) (to-f64 (at b i)))
+                  (f64-vecs-eq-p a b (fx+ i 1))))))
+
+  ;; True when convolver tables `xs` are the four 1056-sample setup tables, in order.
+  (def- conv-tbls-p ((xs any) (i i64)) -> bool
+    (and (vecp xs) (fx= (len xs) 4)
+         (or (fx>= i 4)
+             (let ((t1 (at xs i)))
+               (and (fx= (int (at t1 0)) i) (fx= (len (at t1 1)) 1056)
+                    (num-p (at (at t1 1) 0))
+                    (conv-tbls-p xs (fx+ i 1)))))))
+
+  ;; True when the bundle options carry the same four tables, sample for sample.
+  (def conv-match-p ((a any) (b any) (i i64)) -> bool
+    (and (conv-tbls-p a 0) (vecp b) (fx= (len b) 4)
+         (or (fx>= i 4)
+             (and (fx= (int (at (at b i) 0)) (int (at (at a i) 0)))
+                  (f64-vecs-eq-p (at (at a i) 1) (at (at b i) 1) 0)
+                  (conv-match-p a b (fx+ i 1))))))
+
+  ;; Verify headless studio/cert contract checks for one variant (shared or unshared).
+  (def verify-variant-contract ((fv str) (v (map str any)) (xn (vec f64))) -> bool
+    (let* ((gmo (get v "gmOut"))
+           (freqs (list 60.0 170.0 350.0 1000.0 2500.0 5000.0 10000.0 14000.0))
+           (gains (list 6.0 -6.0 3.0 -3.0 6.0 -6.0 3.0 -3.0))
+           (eq-bank (get v "eqBank"))
+           (flat-diff (max-abs-diff (get v "yFlat") xn 0 0.0))
+           (eq-ref (biquad-ref-8 xn eq-bank 0))
+           (eq-diff (max-abs-diff (get v "yEq") eq-ref 0 0.0)))
+      (chk (proc-names-p (get v "procNames") 0) (cat "unexpected processorName (" fv ")"))
+      (let ((f6 (get v "fix64")))
+        (chk (and (fx= (int (at f6 0)) 64) (wasm-magic-p (at f6 1)) (wasm-magic-p (at f6 2)))
+             (cat "invalid gain_mix_64 fixture (" fv ")")))
+      (chk (equal (j/jget-str v "picked" "") fv) (cat "detectVariant mismatch for " fv))
+      (chk (jtrue v "gmHasIn") (cat "gain_mix missing inputGains[0] (" fv ")"))
+      (chk (and (near-p (at gmo 0) 0.25 1.0e-4) (near-p (at gmo 1) 0.125 1.0e-4))
+           (cat "gain_mix setupParams scaling failed (" fv ")"))
+      (chk (fx= (int (get v "brc")) 0) (cat "studio sendBankUpdate failed (" fv ")"))
+      (chk (near-p flat-diff 0.0 1.0e-6) (cat "studio EQ boot not flat (" fv ")"))
+      (verify-eq-bands fv eq-bank (get v "eqAdm") freqs gains 0)
+      (chk (and (fx= (int (get v "eqRc")) 0) (near-p eq-diff 0.0 1.0e-4))
+           (cat "studio EQ sendBankUpdate mismatch (" fv ")"))
+      (chk (fx= (int (get v "prc")) 0) (cat "studio sendParamEvents failed (" fv ")"))
+      (chk (and (f64= (to-f64 (get v "pkBoot")) 0.0) (f64> (to-f64 (get v "pkNote")) 1.0e-3))
+           (cat "studio synth64 boot silence / note audibility failed (" fv ")"))
+      (let ((r64-msg (j/jget-str v "rej64Msg" "")))
+        (chk (and (jtrue v "rej64")
+                  (s/contains r64-msg "[QUANTUM_SIZE]")
+                  (s/contains r64-msg "max_frames (64) < renderQuantumSize (128)"))
+             (cat "gain_mix_64 must fail closed with [QUANTUM_SIZE] (" fv "): " r64-msg)))))
+)

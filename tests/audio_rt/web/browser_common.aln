@@ -1,0 +1,8 @@
+(module web.browser_common
+
+  (export chk)
+
+  ;; Raise a descriptive error when ok is false.
+  (def chk ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "[FAIL] [BROWSER] " msg))))
+)

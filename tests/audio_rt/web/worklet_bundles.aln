@@ -1,0 +1,98 @@
+(module web.worklet_bundles
+  (import result :as res)
+  (import sh :as sh)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.graph :as gr)
+  (import audio_rt.manifest :as mf)
+  (import audio_rt_lower_helpers :only (must-lower))
+  (export gain-mix-custom whole-bank-with-table-program two-bus-program duplex-program write-bundle-buses)
+
+  ;; Two-channel independent-gain kernel with configurable `max_frames` and `ring_log2`
+  ;; (for layout-mismatch, 64-frame startup rejection, and EV_PARAM_GROUP multi-param tests).
+  (def gain-mix-custom ((max-fr i64) (ring-log2 i64)) -> sc/Program
+    (let* ((ps (list (gr/make-gparam 0 "gain_l" 0.0 2.0 1.0 0.0)
+                     (gr/make-gparam 1 "gain_r" 0.0 2.0 1.0 0.0)))
+           (n0 (gr/make-gnode 0 "gl" (gr/NGain 1 0) (list (gr/GIn 0))))
+           (n1 (gr/make-gnode 1 "gr" (gr/NGain 1 1) (list (gr/GIn 1))))
+           (g (gr/make-graph "adsp_gm_var" max-fr 2 2 (list 44100 48000) ring-log2 16 8 nil 32768
+                             ps nil (list n0 n1) (list (gr/GNodePort 0 0) (gr/GNodePort 1 0)))))
+      (must-lower g)))
+
+  ;; Whole-bank-only (`partial = nil`, 2-section 10-coeff biquad) + 16-sample read-only table kernel
+  ;; (`y = x * c0 * c5`; default `c0=1, c5=1`, updated to `0.5, 0.5 -> 0.25`) for `_applySetup` and whole-bank conformance.
+  (def whole-bank-with-table-program () -> sc/Program
+    (let* ((f32 (ir/TF32))
+           (regs (list (ir/make-region "ba" (ir/EF32) 10 16 (ir/KBank) "")
+                       (ir/make-region "bt" (ir/EF32) 10 16 (ir/KBank) "")
+                       (ir/make-region "bp" (ir/EF32) 10 16 (ir/KBank) "")
+                       (ir/make-region "bs" (ir/EF32) 10 16 (ir/KStage) "")
+                       (ir/make-region "st" (ir/EF32) 2 16 (ir/KState) "n0")
+                       (ir/make-region "tbl_0" (ir/EF32) 17 16 (ir/KTable) "")))
+           (body (list (ir/SLet "x" f32 (ir/XIn 0))
+                       (ir/SLet "c0" f32 (ir/XLoad f32 "ba" (ir/IConst 0)))
+                       (ir/SLet "c5" f32 (ir/XLoad f32 "ba" (ir/IConst 5)))
+                       (ir/SLet "y" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "x")
+                                          (ir/XFBin (ir/FMul) f32 (ir/XVar "c0") (ir/XVar "c5"))))
+                       (ir/SStore f32 "st" (ir/IConst 0) (ir/XGuard f32 (ir/XVar "y") (ir/XF32 0)))
+                       (ir/SOut 0 (ir/XVar "y"))))
+           (st0 (ir/make-step "n0" (ir/SKFrame) 1 1 body))
+           (k (ir/make-kernel "adsp_whole_tbl" 128 1 1 (list 48000) 6 16 12 nil 16384 regs (list st0)))
+           (ts (list (sc/make-tablespec 0 "tbl_0" "tbl_0" 16 1
+                       (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))
+           (bk (sc/make-bankspec 0 "wb" "ba" "bt" "bp" "bs" 10 5 nil 16.0 0.0001 t
+                                 (list 0 1 2 3 4 5 6 7 8 9)
+                                 (list 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0)
+                                 (list "st") 0 0))
+           (p (sc/program-build k 0 nil ts (list bk) nil
+                                (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+           (vs (sc/program-violations p)))
+      (if (null vs) p (error (cat "whole-bank-with-table-program invalid: " (car vs))))))
+
+  ;; Two-bus asymmetric kernel: mono bus (ch 0, gain 0.5) + 6-channel bus (ch 1..6, gain 0.25) -> 7 outputs.
+  (def two-bus-program () -> sc/Program
+    (let* ((ps (list (gr/make-gparam 0 "g_mono" 0.0 2.0 0.5 0.0)
+                     (gr/make-gparam 1 "g_six" 0.0 2.0 0.25 0.0)))
+           (n0 (gr/make-gnode 0 "b0" (gr/NGain 1 0) (list (gr/GIn 0))))
+           (n1 (gr/make-gnode 1 "b1" (gr/NGain 6 1)
+                 (list (gr/GIn 1) (gr/GIn 2) (gr/GIn 3) (gr/GIn 4) (gr/GIn 5) (gr/GIn 6))))
+           (g (gr/make-graph "adsp_two_bus" 128 7 7 (list 48000) 6 16 8 nil 32768 ps nil (list n0 n1)
+                             (list (gr/GNodePort 0 0) (gr/GNodePort 1 0) (gr/GNodePort 1 1) (gr/GNodePort 1 2)
+                                   (gr/GNodePort 1 3) (gr/GNodePort 1 4) (gr/GNodePort 1 5)))))
+      (must-lower g)))
+
+  ;; Duplex probe kernel (3 in: capture[0], far_end[1], capture_valid[2] -> 2 out: speaker[0], send[1]).
+  ;; Speaker = g_spk * far_end + g_cap * capture; send = capture_valid directly so tests verify both samples & validity!
+  (def duplex-program () -> sc/Program
+    (let* ((ps (list (gr/make-gparam 0 "g_spk" 0.0 2.0 1.0 0.0)
+                     (gr/make-gparam 1 "g_cap" 0.0 2.0 1.0 0.0)
+                     (gr/make-gparam 2 "g_val" 0.0 2.0 1.0 0.0)))
+           (n0 (gr/make-gnode 0 "far" (gr/NGain 1 0) (list (gr/GIn 1))))
+           (n1 (gr/make-gnode 1 "cap" (gr/NGain 1 1) (list (gr/GIn 0))))
+           (n2 (gr/make-gnode 2 "spk" (gr/NMix 2 1) (list (gr/GNodePort 0 0) (gr/GNodePort 1 0))))
+           (n3 (gr/make-gnode 3 "snd" (gr/NGain 1 2) (list (gr/GIn 2))))
+           (g (gr/make-graph "adsp_duplex_probe" 128 3 2 (list 48000) 6 16 8 nil 32768 ps nil (list n0 n1 n2 n3)
+                             (list (gr/GNodePort 2 0) (gr/GNodePort 3 0)))))
+      (must-lower g)))
+
+  ;; Emit an audited WasmBundle with explicit bus descriptors, write artifacts under `tdir`, and return JSON entry.
+  (def write-bundle-buses ((tdir str) (model str) (key str) (p sc/Program)
+                            (in-bs (list mf/BusSpec)) (out-bs (list mf/BusSpec))) -> str (!fs)
+    (let ((res-b (if (and (null in-bs) (null out-bs))
+                   (mf/build-wasm-bundle p model)
+                   (mf/build-wasm-bundle-buses p model in-bs out-bs))))
+      (match res-b
+        ((res/Err m) (error (cat "web_worklet_test: build-wasm-bundle(" key "): " m)))
+        ((res/Ok b)
+         (if (not (mf/verify-wasm-bundle b))
+           (error (cat "web_worklet_test: verify-wasm-bundle failed for " key))
+           (let* ((up (sh/path-join tdir (cat key ".unshared.wasm")))
+                  (sp (sh/path-join tdir (cat key ".shared.wasm")))
+                  (mp (sh/path-join tdir (cat key ".manifest.json")))
+                  (_1 (write-file up (mf/wbundle-unshared b)))
+                  (_2 (write-file sp (mf/wbundle-shared b)))
+                  (_3 (write-file mp (mf/wbundle-manifest b))))
+             (cat "\"" (mf/json-escape key) "\":{\"unshared\":\"" (mf/json-escape up)
+                  "\",\"shared\":\"" (mf/json-escape sp)
+                  "\",\"manifest\":\"" (mf/json-escape mp) "\"}")))))))
+)

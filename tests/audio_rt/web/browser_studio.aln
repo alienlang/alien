@@ -1,0 +1,127 @@
+(module web.browser_studio
+  (import sh :as sh)
+  (import sjson :as j)
+  (import web.browser_common :only (chk))
+  (import web.browser_contract :only (wasm-magic-p))
+  (export req-studio-mods req-studio-workers req-studio-assets str-set-eq-p manifest-shas verify-studio-fetches studio-fetch-plan plan-names->vec)
+
+  ;; Exact required 19 Studio DSP module keys.
+  (def req-studio-mods () -> (list str)
+    (list "synth64" "biquad8" "freeverb" "convolver_1s" "ns_48k" "vad_48k"
+          "aec_dual" "rnn_vad" "binaural_hrtf" "pitch_shift" "multiband_comp3" "chorus"
+          "w8b_neural_ns" "fm4_synth" "wt_synth" "granular" "zdf_ladder" "tape_sat" "shimmer_delay"))
+
+  ;; Exact required 3 utility Wasm32 worker/core module keys.
+  (def req-studio-workers () -> (list str) (list "opus_audition.wasm" "audio_export.wasm" "studio_core.wasm"))
+
+  ;; Exact required 7 static Studio web asset keys.
+  (def req-studio-assets () -> (list str)
+    (list "index.html" "studio.css" "studio_app.mjs" "studio_worker.mjs"
+          "adsp_main.mjs" "adsp_processor.mjs" "adsp_ring.mjs"))
+
+  ;; True when every element of `a` is in `b`.
+  (def- str-subset-p ((a (list str)) (b (list str))) -> bool
+    (cond ((null a) t) ((not (null (member (car a) b))) (str-subset-p (cdr a) b)) (t nil)))
+
+  ;; True when lists `a` and `b` represent the exact same set of unique strings.
+  (def str-set-eq-p ((a (list str)) (b (list str))) -> bool
+    (and (fx= (len a) (len b)) (str-subset-p a b) (str-subset-p b a)))
+
+  ;; Tail-recursive check that all 64 characters of `src` are lowercase hexadecimal digits.
+  (def- hex64-loop ((src str) (i i64)) -> bool
+    (if (fx>= i 64) t
+      (let ((c (char-code-at src i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))) (hex64-loop src (fx+ i 1)) nil))))
+
+  ;; True when `s` is a valid 64-character lowercase hexadecimal SHA-256 digest.
+  (def- valid-sha256-p ((s str)) -> bool (and (fx= (len s) 64) (hex64-loop s 0)))
+
+  ;; Validate non-empty artifact filename, valid 64-hex SHA-256, and uniqueness before inserting into `acc`.
+  (def- put-unique-sha ((acc (map str str)) (fname str) (sha str)) -> (map str str)
+    (chk (not (equal fname "")) "Studio manifest contains empty artifact filename")
+    (chk (valid-sha256-p sha) (cat "Studio manifest invalid 64-hex SHA-256 for " fname))
+    (chk (not (has acc fname)) (cat "Studio manifest duplicate artifact filename: " fname))
+    (put acc fname sha))
+
+  ;; Build a validated unique map of `filename -> expected-sha256` from a decoded `studio_manifest.json` modules map.
+  (def- collect-mod-shas ((mods (map str any)) (ks (list str)) (acc (map str str))) -> (map str str)
+    (if (null ks) acc
+      (let* ((e (get mods (car ks)))
+             (a1 (put-unique-sha acc (j/jget-str e "manifest" "") (j/jget-str e "manifest_sha256" "")))
+             (a2 (put-unique-sha a1 (j/jget-str e "unshared" "") (j/jget-str e "unshared_sha256" "")))
+             (a3 (put-unique-sha a2 (j/jget-str e "shared" "") (j/jget-str e "shared_sha256" ""))))
+        (collect-mod-shas mods (cdr ks) a3))))
+
+  ;; Validate and add unique worker module or static asset SHA-256 entries into `acc`.
+  (def- collect-entry-shas ((tbl (map str any)) (ks (list str)) (acc (map str str))) -> (map str str)
+    (if (null ks) acc
+      (let* ((k (car ks)) (e (get tbl k)))
+        (collect-entry-shas tbl (cdr ks) (put-unique-sha acc k (j/jget-str e "sha256" ""))))))
+
+  ;; Every artifact digest that a decoded `studio_manifest.json` pins, as a validated unique `filename -> sha256` map.
+  (def manifest-shas ((man (map str any))) -> (map str str)
+    (let ((mods (get man "modules")) (wmods (get man "worker_modules")) (assets (get man "assets")))
+      (->> (map)
+           (collect-mod-shas mods (map-keys mods))
+           (collect-entry-shas wmods (map-keys wmods))
+           (collect-entry-shas assets (map-keys assets)))))
+
+  ;; Verify every fetched Studio HTTP entry returned HTTP 200, valid Wasm magic, and exact non-empty 64-hex SHA-256.
+  (def verify-studio-fetches ((plan (list (pair str bool))) (chks (vec any)) (shas (map str str)) (i i64)) -> bool
+    (if (null plan)
+      t
+      (let* ((fname (car (car plan)))
+             (want-w (cdr (car plan)))
+             (row (at chks i))
+             (got-sha (if (fx> (len row) 2) (str (at row 2)) ""))
+             (want-sha (map-get-or shas fname "")))
+        (chk (eq (at row 0) '__sjson_true) (cat "Studio HTTP fetch failed: " fname))
+        (if want-w (chk (wasm-magic-p (at row 1)) (cat "Studio invalid wasm magic: " fname)) t)
+        (chk (valid-sha256-p want-sha) (cat "Studio manifest missing valid 64-hex SHA-256 for " fname))
+        (chk (equal got-sha want-sha) (cat "Studio HTTP SHA-256 mismatch for " fname))
+        (verify-studio-fetches (cdr plan) chks shas (fx+ i 1)))))
+
+  ;; Verify every planned fetch filename is non-empty and unique across all manifest sections.
+  (def- check-unique-plan ((plan (list (pair str bool))) (seen (map str bool))) -> bool
+    (if (null plan) t
+      (let ((fname (car (car plan))))
+        (chk (not (equal fname "")) "Studio fetch plan contains empty filename")
+        (chk (not (has seen fname)) (cat "Studio fetch plan duplicate filename: " fname))
+        (check-unique-plan (cdr plan) (put seen fname t)))))
+
+  ;; Collect `#(mod-count worker-count (list (pair filename want-wasm)))` from `studio_manifest.json` in `sd`.
+  (def studio-fetch-plan ((sd str)) -> (vec any) !fs-ro
+    (let* ((dec (j/decode (read-file (sh/path-join sd "studio_manifest.json"))))
+           (_d (chk (eq (car dec) 'ok) "Studio studio_manifest.json decode failed"))
+           (man (cdr dec))
+           (mods (get man "modules"))
+           (wmods (get man "worker_modules"))
+           (assets (get man "assets"))
+           (mkeys (map-keys mods))
+           (wkeys (map-keys wmods))
+           (akeys (map-keys assets))
+           (_s (manifest-shas man))
+           (m-items (collect-mod-fetches mods mkeys nil))
+           (w-items (collect-named-fetches wkeys t nil))
+           (a-items (collect-named-fetches akeys nil nil))
+           (plan (append m-items (append w-items a-items)))
+           (_u (check-unique-plan plan (map))))
+      (vec (len mkeys) (len wkeys) plan)))
+
+  ;; Append `(manifest, unshared, shared)` fetch pairs for each module key.
+  (def- collect-mod-fetches ((mods (map str any)) (ks (list str)) (acc (list (pair str bool)))) -> (list (pair str bool))
+    (if (null ks) (reverse acc)
+      (let ((e (get mods (car ks))))
+        (collect-mod-fetches mods (cdr ks)
+          (cons (cons (j/jget-str e "shared" "") t)
+                (cons (cons (j/jget-str e "unshared" "") t)
+                      (cons (cons (j/jget-str e "manifest" "") nil) acc)))))))
+
+  ;; Append named fetch pairs with `want-wasm` flag.
+  (def- collect-named-fetches ((ks (list str)) (want-w bool) (acc (list (pair str bool)))) -> (list (pair str bool))
+    (if (null ks) (reverse acc) (collect-named-fetches (cdr ks) want-w (cons (cons (car ks) want-w) acc))))
+
+  ;; Write filename keys from `plan` into a `vec` in O(N).
+  (def plan-names->vec ((plan (list (pair str bool))) (i i64) (dst (vec any))) -> (vec any)
+    (if (null plan) dst (plan-names->vec (cdr plan) (fx+ i 1) (vec-set dst i (car (car plan))))))
+)
