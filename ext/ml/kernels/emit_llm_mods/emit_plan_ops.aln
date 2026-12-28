@@ -107,20 +107,16 @@ V@u4[srh,4srh,5srh,6srh,7]+u+uha,U16
 Ls8,uU0%a
 Lps,uus8,*b
 Lexcl,u+u-ups,us8,
-Lmine,b+b&={uuexcl,urem,=[uurem,ups,
+Smine,b+b&={uuexcl,urem,=[uurem,ups,
 Lb0,u+u-U255+uLulane,U3
 Lrun,uuexcl,
 Lfnd,uU0
 Lwdig,uU0
 Lwcnt,uU0%c
-Lnpfx,u+uouprefix,+uLuwdig,ushift,
-Lnrem,u+u-urem,urun,
+Snpfx,u+uouprefix,+uLuwdig,ushift,
+Snrem,u+u-urem,urun,
 Lcge,u+u++u-uK,unrem,uwcnt,
-Lccnt,uXu=}uucge,U4096U0ucge,
-?bmine,[
-T@uus_st,unpfx,
-T@u+u+us_st,U4unrem,
-T@u+u+us_st,U8uccnt,]_]"
+Sccnt,uXu=}uucge,U4096U0ucge,]"
       (tk-unroll 8 (lambda ((k i64)) -> any
         (gt/g1 "Ss8,u+u+us8,gurh,%a" k)))
       (tk-warp-scan-u32 "ps" '(1 2 4 8 16))
@@ -134,6 +130,14 @@ Swcnt,u%a
 Sfnd,uU1]_
 ?==uufnd,U0[
 Srun,uunxt,]_]" q k))))))
+
+  ;; Overwrites tk_state[0..2] from the winning lane. All 32 warp-0 lanes read tk_state[1] in
+  ;; tk-warp0-select, so a CTA-wide barrier must separate the two phases (racecheck WAR).
+  (def- tk-warp0-commit () -> any
+    (gt/g "?bmine,[
+T@uus_st,unpfx,
+T@u+u+us_st,U4unrem,
+T@u+u+us_st,U8uccnt,]_"))
 
   ;; Compacts one element at offset t + tid + j * ntid into tk_cand via warp-aggregated atomic.
   (def- tk-compact-step ((j i64)) -> any
@@ -276,6 +280,10 @@ Lprefix,uU0
 Lshift,uU24
 Lcomp_tot,uU0
 Lpass_done,bKb_
+Lmine,bKb_
+Lnpfx,uU0
+Lnrem,uU0
+Lccnt,uU0
 &!b!bpass_done,[
 ?={uutid,U256[
 T@u+u+us_hist,+uLutid,U2U0]_
@@ -288,15 +296,18 @@ St,u+u+ut,ustep4,]
 B0
 ?==uuwarp,U0%b_
 B0
+%c
+B0
 Scomp_tot,uDu@+u+us_st,U8
 ?+bo=#uucomp_tot,U0==uushift,U0[
 Spass_done,bKb^][
 Sshift,u+u-ushift,U8]]
 Lsort_n,uuS,
-?=#uucomp_tot,U0%c%d*e]"
+?=#uucomp_tot,U0%d%e*f]"
       (list
         (tk-unroll 4 (lambda ((j i64)) -> any (tk-hist-step j)))
         (tk-warp0-select)
+        (tk-warp0-commit)
         (tk-compact-path)
         (tk-ordered-select-path)
         (tk-bitonic-and-write))))

@@ -93,7 +93,15 @@
   (let ((i (string-find text (cat (entry-mark) name "(") 0)))
     (if (fx< i 0)
       (error (cat "the emitted PTX has no kernel " name))
-      (let* ((end (string-find text "\n)" i)) (m (string-find text ".maxntid " end)))
+      (let* ((end (string-find text "\n)" i))
+             (a (string-find text ".maxntid " end))
+             (b (string-find text ".reqntid " end))
+             (m
+               (cond
+                 ((fx< a 0) b)
+                 ((fx< b 0) a)
+                 ((fx< a b) a)
+                 (t b))))
         (check (cat name " limits its block") (and (fx> m 0) (fx< m (string-find text "\n{" end))))
         (make-kernel handle name (param-kinds text i end "") (number-at text (fx+ m 9) 0))))))
 

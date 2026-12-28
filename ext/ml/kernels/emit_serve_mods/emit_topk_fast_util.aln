@@ -72,6 +72,10 @@ S_acc,uXu==uu_fnd,U0u_nx,u_acc,]" q-e j))
   ;; Emits warp-0 256-bin descending scan and digit selection updating sm_state[0..2].
   (def tkf-warp0-select () -> (list any)
     (gt/gn "[
+L_inlane,bKb_
+L_npfx,uU0
+L_nrem,uU0
+L_ncand,uU0
 ?==uuwarp,U0[
 L_rem,uDu@+u+usm_state,U4
 L_ha,u+u+usm_hist,+u-U992+uLulane,U5
@@ -88,19 +92,20 @@ V@u4['_h4,'_h5,'_h6,'_h7,]+u+u_ha,U16
 L_lsum,u+u++u++u+u_h0,u_h1,+u+u_h2,u_h3,+u++u+u_h4,u_h5,+u+u_h6,u_h7,
 L_incl,uu_lsum,*a
 L_excl,u+u-u_incl,u_lsum,
-L_inlane,b+b&={uu_excl,u_rem,=[uu_rem,u_incl,
+S_inlane,b+b&={uu_excl,u_rem,=[uu_rem,u_incl,
 L_b0,u+u-U255+uLulane,U3
 L_acc,uu_excl,
 L_fnd,uU0
 L_dig,uU0
 L_bcnt,uU0*b*c*d*e*f*g*h*i
-L_npfx,u+uo+uLu_dig,ushift,uprefix,
-L_nrem,u+u-u_rem,u_acc,
-L_ncand,u+u++u-uK,u_nrem,u_bcnt,
-S_ncand,uXu=}uu_ncand,U512U0u_ncand,
+S_npfx,u+uo+uLu_dig,ushift,uprefix,
+S_nrem,u+u-u_rem,u_acc,
+S_ncand,u+u++u-uK,u_nrem,u_bcnt,
+S_ncand,uXu=}uu_ncand,U512U0u_ncand,]_
+B0
 tb_inlane,@uusm_state,u_npfx,
 tb_inlane,@u+u+usm_state,U4u_nrem,
-tb_inlane,@u+u+usm_state,U8u_ncand,]_]"
+tb_inlane,@u+u+usm_state,U8u_ncand,]"
       (list
         (tkf-warp-scan "_incl")
         (walk-bin-step (cg/c-var 'u32 "_h7") 0)

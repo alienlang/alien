@@ -259,6 +259,7 @@ Ssm,f+f+fsm,qfFfsm,U4U31U4294967295
 Ssm,f+f+fsm,qfFfsm,U2U31U4294967295
 Ssm,f+f+fsm,qfFfsm,U1U31U4294967295
 T@fups_a,fpr,
+B0
 ?==uusj,U0[
 T@f+u+umsb,+uLush,U2fmn,
 Ll_a,u+u+ulsb,+uLush,U2
@@ -318,9 +319,9 @@ Lpoff,w+w++wL+w+wbh,W%aU9Cwu+uLutid,U1
 Zgf2Pwpart_o,+wLwpoff,U2[gfacc,%bgfacc,%c]]_" h (fx* 2 h) (fx+ (fx* 2 h) 1))))
       (ptr-off (v-u64 "part_ml") (gt/g "+w+wmoff,W1") 4)))
 
-  ;; Kernel 2: ds_mla_attn (absorbed MLA paged latent attention, 16 heads/CTA, 256 threads).
+  ;; Kernel 2: ds_mla_attn (absorbed MLA paged latent attention, 16 heads/CTA, .reqntid 256, 1, 1).
   (def- k-ds-mla-attn () -> cg/CabiKernel
-    (gt/gn "Nds_mla_attn,[kqlat,kq,kcos_t,ksin_t,kcache,kbt,krowseq,krowlen,kpart_o,kpart_ml,kout,jH,ujmbps,ujnseq,ujnslots,ujP,ujchunk,ujscale_log2,f]256_[Yqs,8,36864Yps,4,1024Yms,4,64Yls,4,64Yal,4,64Ysl,4,64][
+    (gt/gn "Nds_mla_attn,[kqlat,kq,kcos_t,ksin_t,kcache,kbt,krowseq,krowlen,kpart_o,kpart_ml,kout,jH,ujmbps,ujnseq,ujnslots,ujP,ujchunk,ujscale_log2,f]_256[Yqs,8,36864Yps,4,1024Yms,4,64Yls,4,64Yal,4,64Ysl,4,64][
 Racc,f32
 Ra0,f16
 Ra1,f16
