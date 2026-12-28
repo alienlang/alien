@@ -156,23 +156,25 @@
           (values 0 nil)))))
 
   ;; Push u16-prefixed string into sb.
-  (def- push-u16-str! ((sb !strbuf) (s str)) -> !strbuf
-    (strbuf-push-str! (push-u16! sb (len s)) s))
+  (defmacro push-u16-str! (sb text)
+    `(let ((text# ,text))
+       (strbuf-push-str! (strbuf-push-u16! ,sb (len text#)) text#)))
 
-  ;; Read u16-prefixed string from raw[off..end); returns (s . next-off) or nil (zero _rmv).
-  (def- read-u16-str ((raw str) (off i64) (end i64)) -> (? (pair str i64))
-    (if (fx> (fx+ off 2) end)
-      nil
-      (let ((n (u16-at raw off)) (p (fx+ off 2)))
-        (if (fx> n (fx- end p)) nil (cons (sub raw p (fx+ p n)) (fx+ p n))))))
+  ;; Locate the end of a u16-prefixed string before materializing its bytes.
+  (defmacro u16-str-end (raw off end)
+    `(let ((off# ,off))
+       (if (fx> (fx+ off# 2) ,end)
+         -1
+         (let ((next# (fx+ (fx+ off# 2) (bytes-u16-at ,raw off#))))
+           (if (fx> next# ,end) -1 next#)))))
 
   ;; Push one canonical DbVal into sb (0=Null, 1=Int, 2=Real, 3=Bool, 4=Text, 5=Bytes).
   (def- push-dbval! ((sb !strbuf) (v dbt/DbVal)) -> !strbuf
     (match v
       ((dbt/DbNull) (strbuf-push-byte! sb 0))
-      ((dbt/DbInt n) (push-i61! (strbuf-push-byte! sb 1) n))
+      ((dbt/DbInt n) (strbuf-push-u64! (strbuf-push-byte! sb 1) (fx+ n 0)))
       ((dbt/DbReal r) (strbuf-push-f64! (strbuf-push-byte! sb 2) (val/canonicalize-f64 r)))
-      ((dbt/DbBool b) (strbuf-push-byte! (strbuf-push-byte! sb 3) (if b 1 0)))
+      ((dbt/DbBool b) (strbuf-push-u16! sb (if b 259 3)))
       ((dbt/DbText s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 4) (len s)) s))
       ((dbt/DbBytes b) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 5) (len b)) b))))
 
@@ -228,21 +230,20 @@
   (def dec-row-vals ((raw str) (off i64) (end i64)) -> (res/Result (vec dbt/DbVal) CodecErr)
     (if (or (fx< off 0) (fx< end off) (fx> end (len raw)) (fx> 2 (fx- end off)))
       (res/Err (CodecBadPayload))
-      (let ((nc (u16-at raw off)))
+      (let ((nc (bytes-u16-at raw off)))
         (if (or (fx< nc 1) (fx> nc (val/MAX-COLS)))
           (res/Err (CodecBadPayload))
-          (let ((pr (dec-vals-loop raw (fx+ off 2) end 0 nc (vec-make nc (dbt/DbNull)))))
-            (if (or (null pr) (not (fx= (cdr pr) end)))
-              (res/Err (CodecBadPayload))
-              (res/Ok (car pr))))))))
+          (bind (vs next) (dec-vals-loop raw (fx+ off 2) end 0 nc (vec-make nc (dbt/DbNull)))
+            (if (fx= next end) (res/Ok vs) (res/Err (CodecBadPayload))))))))
 
-  ;; Decode ncols DbVals into a fresh vector; returns (vec . next-off) or nil on error (100% tail-recursive).
+  ;; Decode ncols DbVals into a fresh vector; return -1 as the next offset on failure.
   (def- dec-vals-loop ((raw str) (off i64) (end i64) (i i64) (ncols i64) (out (!vec dbt/DbVal)))
-      -> (? (pair (vec dbt/DbVal) i64))
+      -> (values (vec dbt/DbVal) i64)
     (if (fx>= i ncols)
-      (cons out off)
+      (values out off)
       (bind (v next) (dec-dbval raw off end)
-        (if (fx< next 0) nil (dec-vals-loop raw next end (fx+ i 1) ncols (vec-set out i v))))))
+        (if (fx< next 0) (values out -1)
+          (dec-vals-loop raw next end (fx+ i 1) ncols (vec-set out i v))))))
 
   ;; ---------------------------------------------------------------------------
   ;; ADSC v1 Complete Stored Schema Codec (Synced + Local Tables, Sorted by ID)
@@ -377,11 +378,10 @@
       ((fx>= i ncols) (make-deccols (reverse cols) cids lims off))
       ((fx> (fx+ off 4) end) nil)
       (t
-       (let ((cid (bytes-u32-at raw off)) (rnm (read-u16-str raw (fx+ off 4) end)))
-         (if (or (null rnm) (fx> (fx+ (cdr rnm) 3) end))
+       (let ((cid (bytes-u32-at raw off)) (p1 (u16-str-end raw (fx+ off 4) end)))
+         (if (or (fx< p1 0) (fx> (fx+ p1 3) end))
            nil
-           (let* ((nm (car rnm)) (p1 (cdr rnm))
-                  (ty (tag-to-col-type (char-code-at raw p1)))
+           (let* ((ty (tag-to-col-type (char-code-at raw p1)))
                   (nb (char-code-at raw (fx+ p1 1)))
                   (fl (char-code-at raw (fx+ p1 2)))
                   (p2 (fx+ p1 3)))
@@ -398,7 +398,7 @@
                            (if (or (not okm) (not okx))
                              nil
                              (dec-adsc-cols raw (if hr (fx+ p3 16) p3) end (fx+ i 1) ncols
-                                            (cons (dbt/make-coldef nm ty (fx= nb 1) "") cols)
+                                            (cons (dbt/make-coldef (sub raw (fx+ off 6) p1) ty (fx= nb 1) "") cols)
                                             (vec-set cids i cid)
                                             (vec-set lims i (val/make-collimit hm mb hr mn mx)))))))))))))))))
 
@@ -407,15 +407,15 @@
                        (ids (list dbt/IndexDef))) -> (? (pair (pair (list val/MobileIndex) (list dbt/IndexDef)) i64))
     (if (fx= rem 0)
       (cons (cons (reverse mis) (reverse ids)) off)
-      (let* ((rnm (read-u16-str raw off end))
-             (rcol (if (null rnm) nil (read-u16-str raw (cdr rnm) end))))
-        (if (or (null rnm) (null rcol) (fx> (fx+ (cdr rcol) 6) end))
+      (let* ((p1 (u16-str-end raw off end))
+             (p2 (if (fx< p1 0) -1 (u16-str-end raw p1 end))))
+        (if (or (fx< p2 0) (fx> (fx+ p2 6) end))
           nil
-          (let* ((p2 (cdr rcol)) (ord (char-code-at raw p2)) (unq (char-code-at raw (fx+ p2 1)))
+          (let* ((ord (char-code-at raw p2)) (unq (char-code-at raw (fx+ p2 1)))
                  (dv (bytes-u32-at raw (fx+ p2 2))))
             (if (or (fx> ord 1) (fx> unq 1))
               nil
-              (let* ((id (dbt/make-indexdef (car rnm) (car rcol) (fx= ord 1)))
+              (let* ((id (dbt/make-indexdef (sub raw (fx+ off 2) p1) (sub raw (fx+ p1 2) p2) (fx= ord 1)))
                      (mi (val/make-mobileindex id (fx= unq 1) dv)))
                 (dec-adsc-idxs raw (fx+ p2 6) end (fx- rem 1) (cons mi mis) (cons id ids)))))))))
 
@@ -428,18 +428,16 @@
       (t (let ((tid (bytes-u32-at raw off)))
            (if (fx<= tid prev-tid)
              nil
-             (let ((rnm (read-u16-str raw (fx+ off 4) end)))
-               (if (or (null rnm) (fx> (fx+ (cdr rnm) 4) end))
+             (let ((p1 (u16-str-end raw (fx+ off 4) end)))
+               (if (or (fx< p1 0) (fx> (fx+ p1 4) end))
                  nil
-                 (let* ((nm (car rnm)) (p1 (cdr rnm)) (tver (bytes-u32-at raw p1))
-                        (rpk (read-u16-str raw (fx+ p1 4) end)))
-                   (if (or (null rpk) (fx>= (cdr rpk) end))
+                 (let* ((tver (bytes-u32-at raw p1)) (p2 (u16-str-end raw (fx+ p1 4) end)))
+                   (if (or (fx< p2 0) (fx>= p2 end))
                      nil
-                     (let* ((pkc (car rpk)) (p2 (cdr rpk))
-                            (gpr (tag-to-gran (char-code-at raw p2))) (p3 (fx+ p2 1)))
+                     (let* ((gpr (tag-to-gran (char-code-at raw p2))) (p3 (fx+ p2 1)))
                        (if (or (null gpr) (fx> (fx+ p3 4) end))
                          nil
-                         (let ((ext (u16-at raw p3)) (nc (u16-at raw (fx+ p3 2))))
+                         (let ((ext (bytes-u16-at raw p3)) (nc (bytes-u16-at raw (fx+ p3 2))))
                            (if (or (fx< nc 1) (fx> nc (val/MAX-COLS)))
                              nil
                              (let ((cr (dec-adsc-cols raw (fx+ p3 4) end 0 nc nil (vec-make nc 0)
@@ -449,13 +447,14 @@
                                  (let ((p4 (deccols-next-off cr)))
                                      (if (fx> (fx+ p4 2) end)
                                        nil
-                                       (let ((ni (u16-at raw p4)))
+                                       (let ((ni (bytes-u16-at raw p4)))
                                          (if (fx> ni (val/MAX-LOCAL-STRUCTS))
                                            nil
                                            (let ((ir (dec-adsc-idxs raw (fx+ p4 2) end ni nil nil)))
                                              (if (null ir)
                                                nil
-                                               (let* ((sc (dbt/make-tableschema tid nm tver pkc (deccols-cols cr)
+                                               (let* ((sc (dbt/make-tableschema tid (sub raw (fx+ off 6) p1) tver
+                                                                                (sub raw (fx+ p1 6) p2) (deccols-cols cr)
                                                                                 (cdr (car ir)) (cdr gpr)))
                                                       (mt (val/make-mobiletable sc (deccols-cids cr) (deccols-lims cr)
                                                                                 (car gpr) (car (car ir)) ext)))
@@ -467,7 +466,7 @@
     (let ((n (len raw)))
       (if (or (fx< n 14) (not (string-eq-at raw 0 "ADSC")) (not (fx= (bytes-u32-at raw 4) (ADSC-VERSION))))
         (sl/dbm-err (CodecBadPayload) "")
-        (let ((sver (bytes-u32-at raw 8)) (nt (u16-at raw 12)))
+        (let ((sver (bytes-u32-at raw 8)) (nt (bytes-u16-at raw 12)))
           (if (or (fx< sver 1) (fx> nt (val/MAX-TABLES)))
             (sl/dbm-err (CodecBadPayload) "")
             (let ((mts (dec-adsc-tables raw 14 n nt 0 nil)))
@@ -615,14 +614,14 @@
                  (cond
                    ((not ok) nil)
                    ((not put?) (dec-ops-loop raw next end (fx- rem 1) (cons (OpDel tid pk) acc)))
-                   (t (let ((nc (u16-at raw (fx+ p 12))))
+                   (t (let ((nc (bytes-u16-at raw (fx+ p 12))))
                         (if (or (fx< nc 1) (fx> nc (val/MAX-COLS)))
                           nil
-                          (let ((pr (dec-vals-loop raw next end 0 nc (vec-make nc (dbt/DbNull)))))
-                            (if (null pr)
+                          (bind (vs row-end) (dec-vals-loop raw next end 0 nc (vec-make nc (dbt/DbNull)))
+                            (if (fx< row-end 0)
                               nil
-                              (dec-ops-loop raw (cdr pr) end (fx- rem 1)
-                                            (cons (OpPut tid (dbt/make-dbrow pk (car pr))) acc))))))))))))))))
+                              (dec-ops-loop raw row-end end (fx- rem 1)
+                                            (cons (OpPut tid (dbt/make-dbrow pk vs)) acc))))))))))))))))
 
   ;; Decode canonical ADMW v1 write-batch payload (enforces 1..MAX-WRITE-BATCH-ROWS and zero trailing bytes).
   (def admw-decode ((raw str)) -> (res/Result (list WriteOp) CodecErr)
@@ -757,13 +756,13 @@
       ((fx= rem 0) (cons (reverse acc) off))
       ((fx> (fx+ off 10) end) nil)
       (t (bind (pk ok) (read-i61 raw off)
-           (let ((nc (u16-at raw (fx+ off 8))))
+           (let ((nc (bytes-u16-at raw (fx+ off 8))))
              (if (or (not ok) (and has-prev (fx<= pk prev-pk)) (fx< nc 1) (fx> nc (val/MAX-COLS)))
                nil
-               (let ((pr (dec-vals-loop raw (fx+ off 10) end 0 nc (vec-make nc (dbt/DbNull)))))
-                 (if (null pr)
+               (bind (vs row-end) (dec-vals-loop raw (fx+ off 10) end 0 nc (vec-make nc (dbt/DbNull)))
+                 (if (fx< row-end 0)
                    nil
-                   (dec-adrs-rows raw (cdr pr) end (fx- rem 1) t pk (cons (dbt/make-dbrow pk (car pr)) acc))))))))))
+                   (dec-adrs-rows raw row-end end (fx- rem 1) t pk (cons (dbt/make-dbrow pk vs) acc))))))))))
 
   ;; Decode ntables strictly ascending by tid (1..2^31-1, all in mts) from raw[off..end); nil on err (tail-rec).
   (def- dec-adrs-tables ((raw str) (off i64) (end i64) (rem i64) (prev-tid i64) (mts (list val/MobileTable))
@@ -986,11 +985,15 @@
              (_ (push-row-mv-pack-gen! sb r vs nc))))
           (_ (push-row-mv-pack-gen! sb r vs nc))))))
 
+  ;; Freeze a finished chunk outside the loop so the consumed builder can be retagged in place.
+  (def- freeze-packed-chunk! ((sb !strbuf)) -> str
+    (strbuf-to-str sb))
+
   ;; Pack a chunk in one pass, counting even after it exceeds the wire size cap.
   (def- pack-chunk-checked-loop ((cv (vec (? dbt/DbRow))) (i i64) (cnt i64) (over bool)
                                  (offs !i32-vec) (cnts !u8-vec) (sb !strbuf)) -> (pair i64 (? PackedChunk))
     (if (fx>= i 64)
-      (cons cnt (if (or over (fx< cnt (CHUNK-PACK-MIN-ROWS))) nil (make-packedchunk (strbuf-to-str sb) offs cnts)))
+      (cons cnt (if (or over (fx< cnt (CHUNK-PACK-MIN-ROWS))) nil (make-packedchunk (freeze-packed-chunk! sb) offs cnts)))
       (let* ((r (vec-ref cv i)) (i1 (fx+ i 1)) (ncnt (if (null r) cnt (fx+ cnt 1)))
              ((s1 !strbuf) (if (or over (null r)) sb (push-row-mv-pack! sb r)))
              (pos (strbuf-len s1)))
