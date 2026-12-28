@@ -8,8 +8,10 @@
 (module w2_leaf_audit
   (import str :as s)
   (import sh :as sh)
+  (import ml.cabi_harness :as ch)
   (export
-    audit-fail-closed-hdr! audit-so-leaks! build-leaf! chk! darwin-p dedup-strs run-direct-cabi!)
+    audit-fail-closed-hdr! audit-so-leaks! build-leaf! chk! darwin-p dedup-strs host-target layout-defs!
+    run-direct-cabi!)
 
   ;; Deduplicates a list of paths by basename preserving first-occurrence order (fresh tmp .o beats cached .o).
   (def- dedup-loop ((xs (list str)) (seen any) (acc (list str))) -> (list str)
@@ -124,6 +126,29 @@
             (and (s/contains err "#error") (s/contains err want-macro)))
       t))
 
+  ;; Native target of this host, from the one central detection helper.
+  (def host-target () -> str (!exec)
+    (ch/host-target))
+
+  ;; Alien definitions of the sizes and offsets that cc with these flags gives C types and members of the ML runtime, for pairs of
+  ;; a definition's name and a C path such as RtState.cu. The reader needs no tool besides the compiler; see c_layout.aln.
+  (def layout-defs! ((cc str) (flags (list str)) (tmp str) (pairs (list (pair str str)))) -> str !exec
+    (let* ((dir "tests/ml/w31_pure_drivers")
+           (r (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" dir (cat dir "/c_layout.aln")
+                                         (sh/path-join tmp "layout.so") (string-join (c-paths pairs) ",") cc "-std=c11"
+                                         "-Wno-unused-function" "-DALIEN_ML_RT_LIBRARY=1")
+                                   (append flags (list "ext/ml/alien_ml_rt.c"))) "")))
+      (chk! (cat "C layout of the ML runtime: " (at r 1) (at r 2)) (fx= (at r 0) 0))
+      (string-join (defs pairs (s/split-ws (at r 1))) "\n")))
+  ;; The C path of each pair.
+  (def- c-paths ((pairs (list (pair str str)))) -> (list str) (if (null pairs) nil (cons (cdr (car pairs)) (c-paths (cdr pairs)))))
+  ;; One definition per pair and number; the low four bits of a number are a width, which these drivers don't use.
+  (def- defs ((pairs (list (pair str str))) (numbers (list str))) -> (list str)
+    (let ((n (if (null numbers) nil (s/parse-uint (car numbers)))))
+      (cond ((and (null pairs) (null numbers)) nil)
+            ((or (null pairs) (null n)) (error "FAIL: C layout: not one number per name"))
+            (t (cons (cat "(def- " (car (car pairs)) " () -> i64 " (str (fxshr n 4)) ")") (defs (cdr pairs) (cdr numbers)))))))
+
   ;; Compiles a Pure-Alien C-ABI driver source, links against leaf-objs, runs it, and checks want-marker.
   (def run-direct-cabi! ((cc str) (tmp str) (stem str) (aln-src str) (leaf-objs (list str)) (want-marker str))
     -> bool (!io !fs !fs-ro !exec)
@@ -131,7 +156,7 @@
            (drv-o (sh/path-join tmp (cat stem ".o")))
            (drv-bin (sh/path-join tmp stem))
            (_w (write-file aln-p aln-src))
-           (co (sh/exec-cmd (list "build/alien" "-O1" "--lib-dir" "lib" "--file" aln-p "--out-obj" drv-o) ""))
+           (co (sh/exec-cmd (list "build/alien" "--target" (host-target) "-O1" "--lib-dir" "lib" "--file" aln-p "--out-obj" drv-o) ""))
            (_co (chk! (cat "compile " stem ".aln failed: " (at co 1) (at co 2)) (fx= (at co 0) 0)))
            (lk (sh/exec-cmd (append (list cc "-O1" drv-o) (append leaf-objs (list "-o" drv-bin "-lm" "-lpthread" "-ldl"))) ""))
            (_lk (chk! (cat "link " stem " failed: " (at lk 1) (at lk 2)) (fx= (at lk 0) 0)))

@@ -7,7 +7,7 @@
 
 (module dwarf_reader
   (import str :as s)
-  (export Image load-image image-syms Mark mark-value mark-size dwarf-new Dwarf const-of addrs-of tls-of size-of field-of)
+  (export Image load-image image-syms Mark mark-value mark-size dwarf-new Dwarf const-of addrs-of tls-of size-of field-of scalar-of)
 
   ;; Named byte ranges of one image and its symbol table, without the names that several private symbols share.
   (struct Image (bytes str) (sects (map str (pair i64 i64))) (syms (map str Mark)))
@@ -492,7 +492,8 @@
             ((fx= (die-tag d) 1) (* (product (dims u d)) (size-at u (ref d 73) (fx- fuel 1))))
             (t (error (cat "DWARF type without a size, tag " (str (die-tag d))))))))
 
-  ;; Finds member nm of the record at i, looking through anonymous records: (offset . type), or nil when there is none.
+  ;; Finds member nm of the record at i, looking through anonymous records: (offset . type), or nil when there is none. A
+  ;; bit-field, which no byte offset describes, is an error.
   (def- member-of ((u Unit) (i i64) (nm str)) -> (? (pair int i64))
     (let* ((j (bare u i)) (d (if (fx= j 0) nil (die-at u j)))) (if (and d (record? d) (die-kids d)) (member-at u (die-next d) nm) nil)))
   ;; member-of among the members from i.
@@ -500,7 +501,7 @@
     (let* ((d (member-from u i)) (off (or (num d 56) 0)) (inner (if (or (fx= (die-tag d) 0) (with? d 3)) nil (member-of u (ref d 73) nm))))
       (cond ((fx= (die-tag d) 0) nil)
             (inner (cons (+ off (car inner)) (cdr inner)))
-            ((and (with? d 3) (equal (die-name u d) nm)) (cons off (ref d 73)))
+            ((and (with? d 3) (equal (die-name u d) nm)) (if (with? d 13) (error (cat "member " nm " is a bit-field")) (cons off (ref d 73))))
             (t (member-at u (past-kids u d) nm)))))
 
   ;; Splits a path such as "layer[0].norm[1]" into field names and "[n]" steps.
@@ -517,11 +518,14 @@
             ((or (< n 0) (>= n (car ds))) (error (cat "array index " p " in " what " is outside its " (str (car ds)) " elements")))
             (t n))))
 
-  ;; Follows steps from the type at i: (offset . size), or nil when a step names no member. ds holds the dimensions still to
-  ;; index when the last step was an "[n]" of an array with several, and what names the whole path in errors.
-  (def- walk ((u Unit) (i i64) (ps (list str)) (off int) (ds (list int)) (what str)) -> (? (pair i64 i64))
+  ;; Where a path ends: its offset, the type there, and the dimensions left when it stops at a row of an array with several.
+  (struct Spot (off int) (ty i64) (left (list int)))
+
+  ;; Follows steps from the type at i, or nil when a step names no member. ds holds the dimensions still to index when the last
+  ;; step was an "[n]" of an array with several, and what names the whole path in errors.
+  (def- walk ((u Unit) (i i64) (ps (list str)) (off int) (ds (list int)) (what str)) -> (? Spot)
     (cond
-      ((null ps) (cons (below-2^60 off (cat "the offset of " what)) (below-2^60 (* (product ds) (type-size u i)) (cat "the size of " what))))
+      ((null ps) (make-spot off i ds))
       ((s/starts-with (car ps) "[")
        (let* ((j (bare u i)) (arr (if (or ds (fx= j 0)) nil (die-at u j))) (new (and arr (fx= (die-tag arr) 1))) (all (if new (dims u arr) ds))
               (elt (if new (ref arr 73) i)) (n (index (car ps) all what)))
@@ -537,8 +541,22 @@
             (t (cons (car v) (type-of (car v) (die-at (car v) (cdr v)) 16))))))
 
   ;; Offset and size of path inside root, or nil.
-  (def field-of ((x Dwarf) (root str) (path str)) -> (? (pair i64 i64))
-    (let ((r (root-type x root))) (if (null r) nil (walk (car r) (cdr r) (steps path) 0 nil (cat root "." path)))))
+  (def field-of ((x Dwarf) (root str) (path str)) -> (? (pair i64 i64)) (extent x root path nil))
+
+  ;; Offset of path inside root and the bytes that one load of it moves, or nil; an array or a record has 0 of them.
+  (def scalar-of ((x Dwarf) (root str) (path str)) -> (? (pair i64 i64)) (extent x root path t))
+
+  ;; Offset and size of path inside root, or nil. With scalar, an array or a record counts as 0 bytes.
+  (def- extent ((x Dwarf) (root str) (path str) (scalar bool)) -> (? (pair i64 i64))
+    (let* ((r (root-type x root)) (what (cat root "." path)) (p (if (null r) nil (walk (car r) (cdr r) (steps path) 0 nil what))))
+      (if (or (null r) (null p)) nil
+        (let ((u (car r)) (ty (spot-ty p)) (left (spot-left p)))
+          (cons (below-2^60 (spot-off p) (cat "the offset of " what))
+                (if (and scalar (or left (aggregate? u ty))) 0 (below-2^60 (* (product left) (type-size u ty)) (cat "the size of " what))))))))
+
+  ;; True when the type at i is an array or a record.
+  (def- aggregate? ((u Unit) (i i64)) -> bool
+    (let* ((j (bare u i)) (d (if (fx= j 0) nil (die-at u j)))) (and d (or (fx= (die-tag d) 1) (record? d)))))
 
   ;; Size of root or of an indexed variable such as "g_rows[0]", or nil.
   (def size-of ((x Dwarf) (root str)) -> (? i64)

@@ -1,0 +1,33 @@
+;;; tests/ml/w31_pure_drivers/c_layout.aln
+;;; Prints the layout that a C compiler gives some types and members, for Alien drivers that fill and read the runtime's private
+;;; records. No offset is written down anywhere: a member that moves or changes width is followed, and one that disappears is an
+;;; error that names it. dwarf_reader.aln reads the debug info, so the host needs nothing but the compiler.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers tests/ml/w31_pure_drivers/c_layout.aln <image> <names> <compiler>...
+;;; The names are separated by commas: a type such as RtSlot, or a type and a member path such as RtState.cu.stream. The output is
+;;; one number per name: 16 * offset + width for a member, whose width is 0 when it is an array or a record, and 16 * size for a type.
+;;; The compiler command names a C file without any code that its optimizer would keep, and image is where the output goes. ELF only.
+
+(import sh :as sh)
+(import str :as s)
+(import dwarf_reader :as d)
+
+;; The number of one name.
+(def- number ((x d/Dwarf) (name str)) -> i64
+  (let* ((dot (s/index-of name ".")) (member (fx>= dot 0))
+         (hit (if member (d/scalar-of x (sub name 0 dot) (sub name (fx+ dot 1) (len name))) nil)) (size (if member nil (d/size-of x name))))
+    (cond ((and hit (fx> (cdr hit) 15)) (error (cat "layout: " name " is a number of " (str (cdr hit)) " bytes")))
+          (hit (fx+ (fx* 16 (car hit)) (cdr hit)))
+          (size (fx* 16 size))
+          (t (error (cat "layout: C defines no " name))))))
+
+;; The number of every name, in order.
+(def- numbers ((x d/Dwarf) (names (list str))) -> (list str)
+  (if (null names) nil (cons (str (number x (car names))) (numbers x (cdr names)))))
+
+;; Compiles into a linked image, because a relocatable object has no final debug info, and prints the numbers.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((av (cdr (sys-argv))) (image (nth 0 av))
+         (r (sh/exec-cmd (append (cddr av) (list "-O1" "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-fPIC" "-shared" "-nostdlib" "-o" image)) "")))
+    (if (fx= (at r 0) 0) nil (error (cat "layout: the C compiler failed: " (at r 1) (at r 2))))
+    (print (string-join (numbers (d/dwarf-new (d/load-image image)) (s/split-char (nth 1 av) 44)) " "))
+    0))

@@ -1,0 +1,581 @@
+;;; tests/ml/ffi/host_leaves/w11_pure_drivers/w2e_jag.aln -- Mock CUDA driver and the jagged
+;;; attention cases. The mock records every launch's parameter block, because most of what can go
+;;; wrong here is a wrong pointer in a block rather than a wrong return code.
+;;;
+;;; Layouts: RtJagState holds mod at 0, fn at 72, set_attr at 456, optin_smem at 464, num_sms at
+;;; 468, norm_bwd_smem at 472, ws at 480 (40 each), n_ws at 1760, retired at 1768, retired_uses
+;;; at 2024 and n_retired at 2536. A frame holds verb, d[14], num_sms at 120, norm_bwd_smem at
+;;; 128, pad fields at 136, slots at 160 (40 each), the plan at 1160 and f[4] at 1512.
+
+;; Counter word i, bumped by one. Returns the old value.
+(def- bump! ((i i64)) -> int !ffi
+  (let ((n (word i))) (word-set i (+ n 1)) n))
+
+;; Mock cuMemFree_v2.
+(def- mock-free ((p int)) -> i64 !ffi
+  (bump! 10) (word-set 16 p) 0)
+;; Mock cuMemAlloc_v2: hands out a fresh 2 MB-spaced address each time.
+(def- mock-alloc ((p int) (n int)) -> i64 !ffi
+  (bump! 11) (sto p 0 (word 17)) (word-set 17 (+ (word 17) 2097152)) 0)
+;; Mock cuStreamSynchronize.
+(def- mock-sync ((s int)) -> i64 !ffi 0)
+;; Mock cuMemsetD32Async, with one call that can be made to fail.
+(def- mock-memset ((d int) (v i64) (n int) (s int)) -> i64 !ffi
+  (if (and (not (= (word 15) 0)) (= (word 13) (- (word 15) 1)))
+    1
+    (progn (bump! 13) 0)))
+
+;; Record what one launch was given, reading the block the kernel id says it is.
+;; Attention blocks carry the tile map at 96 and its count at 192; norm partials sit at 120 and
+;; 128; a reduction block is 32 bytes and gets copied whole.
+(def- mock-seen! ((idx i64) (fi int) (a int)) -> i64 !ffi
+  (cond ((or (and (>= fi 4097) (<= fi 4104)) (and (>= fi 4118) (<= fi 4143)))
+         (word-set (fx+ 32 idx) (ld a 96)) (word-set (fx+ 192 idx) (ldi a 192))
+         (word-set (fx+ 48 idx) (ld a 56)) (word-set (fx+ 64 idx) (ld a 24)) 0)
+        ((or (= fi 4109) (= fi 4110))
+         (word-set (fx+ 80 idx) (ld a 120)) (word-set (fx+ 96 idx) (ld a 128)) 0)
+        ((= fi 4111)
+         (let ((b (fx+ 128 (fx* idx 4))))
+           (word-set b (ld a 0)) (word-set (fx+ b 1) (ld a 8))
+           (word-set (fx+ b 2) (ld a 16)) (word-set (fx+ b 3) (ld a 24)) 0))
+        (t 0)))
+
+;; Mock cuLaunchKernel. A primed failure index fails that launch and every one after it, which is
+;; how the old harness asked production to label each step in turn.
+(def- mock-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sm i64)
+                   (s int) (a int) (x int)) -> i64 !ffi
+  (if (and (not (= (word 14) 0)) (>= (word 12) (- (word 14) 1)))
+    1
+    (let ((idx (word 12)))
+      (if (< idx 16)
+        (progn (word-set (+ 224 idx) f) (word-set (+ 208 idx) sm)
+               (if (and (not (= a 0)) (not (= (ffi-read-ptr a 0) 0)))
+                 (mock-seen! idx f (ffi-read-ptr a 0)))))
+      (bump! 12) 0)))
+
+;; Clear what the launch mock saw, and any primed failure.
+(def- jag-reset! () -> i64 !ffi
+  (jag-zero-words! 32 240)
+  (word-set 12 0) (word-set 13 0) (word-set 14 0) (word-set 15 0) 0)
+
+;; Zero words i..to.
+(def- jag-zero-words! ((i i64) (to i64)) -> i64 !ffi
+  (if (fx>= i to) 0 (progn (word-set i 0) (jag-zero-words! (fx+ i 1) to))))
+
+;; Reduction block field: the block for launch idx starts at word 128+4*idx.
+(def- red-src ((i i64)) -> int !ffi (word (fx+ 128 (fx* i 4))))
+(def- red-dst ((i i64)) -> int !ffi (word (fx+ 129 (fx* i 4))))
+;; The 32-bit halves packed into the block's last two words.
+(def- red-i32 ((i i64) (k i64)) -> i64 !ffi
+  (let ((w (word (fx+ (fx+ 130 (fx* i 4)) (fx/ k 2)))))
+    (if (fx= (fxmod k 2) 0) (fxand w 4294967295) (fxand (fxshr w 32) 4294967295))))
+
+;; Install the mock driver into a state, with a streams record the caller owns.
+(def- jag-mock-state! ((st int) (ss int)) -> int !ffi
+  (stb st (lay-is-cuda) 1) (stb (cu st) 8 1) (stb (cu st) 528 0)
+  (put-str! (+ st (lay-sm-arch)) "sm_80" 0 5)
+  (sto (cu st) 24 4097) (sto st (lay-streams) ss)
+  (sto (cu st) 80 (ffi-callback mock-free ((p u64)) -> i32))
+  (sto (cu st) 72 (ffi-callback mock-alloc ((p c-ptr) (n u64)) -> i32))
+  (sto (cu st) 144 (ffi-callback mock-sync ((s c-ptr)) -> i32))
+  (sto (cu st) 128 (ffi-callback mock-launch
+                     ((f c-ptr) (a u32) (b u32) (c u32) (d u32) (e u32) (g u32) (h u32)
+                      (s c-ptr) (x c-ptr) (y c-ptr)) -> i32))
+  (sto (cu st) 272 (ffi-callback mock-memset ((d u64) (v u32) (n u64) (s c-ptr)) -> i32))
+  st)
+
+;; Workspace entry i of a jagged state.
+(def- jws ((js int) (i i64)) -> int (+ (+ js 480) (fx* i 40)))
+
+;; One workspace entry: stream, buffer, size and the graph uses that may keep it alive.
+(def- set-ws! ((js int) (i i64) (stream int) (ptr int) (bytes int) (first int) (last int)) -> int !ffi
+  (let ((w (jws js i)))
+    (sto w 0 stream) (sto w 8 ptr) (sto w 16 bytes) (sto w 24 first) (sto w 32 last) js))
+
+;; Give a jagged state its modules and functions, numbered so a launch says which kernel it was.
+(def- jag-loaded! ((st int) (js int)) -> int !ffi
+  (sto (cu st) 3192 js) (stoi js 468 108) (stoi js 472 131072)
+  (jag-fill-ptrs! js 0 9 8192)
+  (jag-fill-ptrs! (+ js 72) 0 48 4096)
+  js)
+
+;; Pointers base, base+1, ... into an array.
+(def- jag-fill-ptrs! ((p int) (i i64) (n i64) (base i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (sto p (fx* i 8) (fx+ base i)) (jag-fill-ptrs! p (fx+ i 1) n base))))
+
+;; A frame for one verb, with empty slots and the scalars the old harness used.
+;; f holds 0.125, 0.03125, 0.301 and 1e-5 as doubles, written as their bits.
+(def- jag-frame ((verb i64) (sms i64) (smem i64)) -> int !ffi
+  (let ((f (xcalloc 1544)))
+    (sto f 0 verb) (sto f 120 sms) (sto f 128 smem)
+    (jag-clear-slots! f 0)
+    (sto f 1512 4593671619917905920) (sto f 1520 4584664420663164928)
+    (sto f 1528 4599093953869259997) (sto f 1536 4532020583610935537)
+    f))
+
+;; Empty every slot descriptor, with the -1 dtype that marks one unused.
+(def- jag-clear-slots! ((f int) (i i64)) -> i64 !ffi
+  (if (fx>= i 25) 0 (progn (sto f (fx+ (fx+ 160 (fx* i 40)) 32) -1) (jag-clear-slots! f (fx+ i 1)))))
+
+;; Slot descriptor i of a frame.
+(def- jag-slot! ((f int) (i i64) (id int) (ptr int) (nb int) (numel int) (dt i64)) -> int !ffi
+  (let ((s (+ (+ f 160) (fx* i 40))))
+    (sto s 0 id) (sto s 8 ptr) (sto s 16 nb) (sto s 24 numel) (sto s 32 dt) f))
+
+;; Plan word i. The plan is 44 words, and the driver names the ones it reads at each use.
+(def- po ((p int) (i i64)) -> int !ffi (ld p (fx* i 8)))
+
+;; Run a planned frame through production, with a fresh parameter block.
+(def- jag-exec! ((st int) (js int) (f int) (plan int) (ws int) (ec int) (eb int)) -> bool !ffi
+  (c-memcpy (+ f 1160) plan 352)
+  (rt-jag-narrow f)
+  (rt-jag-exec st js f ws (xcalloc 2552) ec eb 256))
+
+;; Retired buffers 0..31, all still used by a live graph.
+(def- jag-retire-all! ((js int) (i i64)) -> i64 !ffi
+  (if (fx>= i 32)
+    0
+    (progn (sto js (fx+ 1768 (fx* i 8)) (fx+ 327680 (fx* i 4096)))
+           (sto js (fx+ 2024 (fx* i 16)) 5) (sto js (fx+ 2032 (fx* i 16)) 5)
+           (jag-retire-all! js (fx+ i 1)))))
+
+;; One direct ws_step that has to fail without changing anything.
+(def- jag-ws-step-fail! ((io int) (want i64) (msg str)) -> bool (!io !ffi)
+  (let ((w (xcalloc 1280)) (w0 (xcalloc 1280)) (rp (xcalloc 256)) (ru (xcalloc 512)))
+    (sto w 0 4097) (sto w 8 655360) (sto w 16 1048576) (sto w 24 5) (sto w 32 5)
+    (sto w 40 8194) (sto w 48 720896) (sto w 56 1048576)
+    (c-memcpy w0 w 1280)
+    (chk! msg (and (= (jag-wstep w 1280 rp 256 ru 512 io 320) want)
+                   (fx= (c-memcmp w w0 1280) 0) (= (ld rp 0) 0) (= (ld ru 0) 0)))))
+
+;; An io record for ws_step, from its first eight words.
+(def- ws-io ((xs (list int))) -> int !ffi
+  (let ((p (xcalloc 320))) (ws-io-fill! p xs 0) p))
+(def- ws-io-fill! ((p int) (xs (list int)) (i i64)) -> i64 !ffi
+  (if (null xs) i (progn (sto p (fx* i 8) (car xs)) (ws-io-fill! p (cdr xs) (fx+ i 1)))))
+
+;; The full retire list, which is the case that used to write past the end and free live buffers.
+;; A resize there has to fail cleanly, and so do an overflowing request and a capture.
+(def- test-jag-ws-full! ((st int) (ss int) (js int) (ec int) (eb int)) -> int (!io !ffi)
+  (let ((got (xcalloc 8)))
+    (sto ss 56 4097) (stb ss 201 1) (sto ss (fx+ 72 8) 8194)
+    (stb (cgraph st 1) 0 1) (sto (cgraph st 1) 136 5)
+    (stoi js 1760 2) (stoi js 2536 32)
+    (set-ws! js 0 4097 655360 1048576 5 5)
+    (set-ws! js 1 8194 720896 1048576 0 0)
+    (jag-retire-all! js 0)
+    (word-set 10 0) (word-set 11 0)
+    (chk! "exact-fit workspace reuse"
+          (and (rt-jag-ws st js 1048576 got ec eb 256) (= (ld got 0) 655360)
+               (= (word 10) 0) (= (word 11) 0)))
+    (chk! "resize with a full retire list fails" (not (rt-jag-ws st js 2097152 got ec eb 256)))
+    (chk! "full retire list says ERR_OOM" (and (str-eq ec "ERR_OOM") (str-has eb "retire list full")))
+    (chk! "full retire list frees nothing live"
+          (and (fx= (ldi js 2536) 32) (= (word 10) 0) (= (word 11) 0)
+               (= (ld (jws js 0) 8) 655360) (= (ld (jws js 1) 8) 720896)))
+    (jag-ws-step-fail! (ws-io (list 2097152 4097 0 2 32 3 1 0)) -3 "ws_step -3 changes nothing")
+    (jag-ws-step-fail! (ws-io (list -11 4097 0 2 0 3 0 0)) -4 "ws_step -4 on a live stream")
+    (jag-ws-step-fail! (ws-io (list -11 12291 0 2 0 0 1 0)) -4 "ws_step -4 on a new stream")
+    (chk! "overflowing workspace request"
+          (and (not (rt-jag-ws st js 18446744073709551605 got ec eb 256))
+               (str-eq ec "ERR_OOM") (= (word 10) 0)))
+    (stb (cu st) 481 1)
+    (chk! "capture without a sized workspace"
+          (and (not (rt-jag-ws st js 2097152 got ec eb 256)) (str-eq ec "ERR_INVALID_ARG")))
+    (stb (cu st) 481 0)
+    got))
+
+;; A dead stream's buffer comes back, and one a graph still uses is retired instead of freed.
+(def- test-jag-ws-reclaim! ((st int) (js int) (got int) (ec int) (eb int)) -> i64 (!io !ffi)
+  (stoi js 2536 0) (stoi js 1760 3)
+  (set-ws! js 1 912081 724992 1048576 0 0)
+  (set-ws! js 2 912082 729088 1048576 5 5)
+  (sto (cu st) 24 12291) (word-set 10 0) (word-set 11 0)
+  (chk! "dead-stream reclaim and graph-live retire"
+        (and (rt-jag-ws st js 524288 got ec eb 256) (= (word 10) 1) (= (word 16) 724992)
+             (fx= (ldi js 2536) 1) (= (ld js 1768) 729088) (= (word 11) 1)))
+  0)
+
+;; Dispatch one jagged verb by name.
+(def- jag-dispatch ((st int) (verb str) (t int) (nt i64) (pay int) (ec int) (eb int)) -> i64 !ffi
+  (rt-jag-dispatch st (cstr verb) t nt pay 256 ec eb 256))
+
+;; Arg-count messages have to name the verb and its own arity, and an unknown verb isn't ours.
+(def- test-jag-dispatch-errors! ((st int) (pay int) (ec int) (eb int)) -> i64 (!io !ffi)
+  (let ((t1 (args (list (cstr "1") (cstr "0") (cstr "FLASH_ATTN_VARLEN_FWD") (cstr "1"))))
+        (t4 (args (list (cstr "1") (cstr "0") (cstr "HSTU_ATTN_BWD") (cstr "1"))))
+        (tu (args (list (cstr "1") (cstr "0") (cstr "NOT_A_JAGGED_VERB")))))
+    (chk! "flash forward arg count"
+          (and (fx= (jag-dispatch st "FLASH_ATTN_VARLEN_FWD" t1 4 pay ec eb) -1)
+               (str-eq ec "ERR_PARSE") (str-has eb "FLASH_ATTN_VARLEN_FWD expects 12 args")))
+    (chk! "hstu backward arg count"
+          (and (fx= (jag-dispatch st "HSTU_ATTN_BWD" t4 4 pay ec eb) -1)
+               (str-has eb "HSTU_ATTN_BWD expects >= 13 args")))
+    (chk! "unknown verb is not jagged" (fx= (jag-dispatch st "NOT_A_JAGGED_VERB" tu 3 pay ec eb) 0))
+    0))
+
+;; Slots 1..5 for a forward verb: q, k, v, cumulative lengths and output.
+(def- jag-fwd-slots! ((st int) (i i64)) -> i64 !ffi
+  (if (fx> i 5)
+    0
+    (progn (mk-slot! st i (if (fx= i 4) 2 8) (if (fx= i 4) 3 8192) (fx+ 4194304 (fx* i 1048576)))
+           (jag-fwd-slots! st (fx+ i 1)))))
+
+;; Stale handles name their role, a bad scale is a parse error, and ts_div=0 without time weights
+;; must neither trap a float divide nor launch attention with an empty tile map.
+(def- test-jag-live-verb! ((st int) (js int) (ec int) (eb int)) -> int (!io !ffi)
+  (jag-fwd-slots! st 1)
+  (let* ((s1 (handle-str (rt-handle 1 1))) (s2 (handle-str (rt-handle 2 1)))
+         (s3 (handle-str (rt-handle 3 1))) (s4 (handle-str (rt-handle 4 1)))
+         (s5 (handle-str (rt-handle 5 1))) (sst (handle-str (rt-handle 9 1)))
+         (tail (list (cstr "0") (cstr "2") (cstr "2") (cstr "64") (cstr "0.125") (cstr "1"))))
+    (chk! "stale q"
+          (and (not (rt-jag-verb st 1 (args (append (list sst s2 s3 s4 s4 s5) tail)) 12 ec eb 256))
+               (str-eq ec "ERR_STALE_HANDLE") (str-eq eb "stale q handle")))
+    (chk! "stale k"
+          (and (not (rt-jag-verb st 1 (args (append (list s1 sst s3 s4 s4 s5) tail)) 12 ec eb 256))
+               (str-eq eb "stale k handle")))
+    (chk! "stale v"
+          (and (not (rt-jag-verb st 1 (args (append (list s1 s2 sst s4 s4 s5) tail)) 12 ec eb 256))
+               (str-eq eb "stale v handle")))
+    (chk! "bad scale"
+          (and (not (rt-jag-verb st 1
+                      (args (list s1 s2 s3 s4 s4 s5 (cstr "0") (cstr "2") (cstr "2") (cstr "64")
+                                  (cstr "notfloat") (cstr "1"))) 12 ec eb 256))
+               (str-eq ec "ERR_PARSE") (str-has eb "FLASH_ATTN_VARLEN_FWD expects")))
+    (let ((hs (args (list s1 s2 s3 s4 s5 (cstr "2") (cstr "64") (cstr "1.0") (cstr "0.015625")
+                          (cstr "1") (cstr "ts_div=0")))))
+      (jag-reset! )
+      (chk! "hstu forward with ts_div=0"
+            (and (rt-jag-verb st 3 hs 11 ec eb 256) (= (word 12) 2) (= (word 13) 0)))
+      (chk! "hstu forward tile map reaches attention"
+            (and (= (word 224) (ld js 72)) (= (word 225) (ld js (fx+ 72 (fx* 28 8))))
+                 (not (= (word 33) 0)) (= (word 193) 3)))
+      ;; A failing tile map doesn't poison the state. A failing attention launch does, because by
+      ;; then the output may be half written.
+      (let ((bad (jag-frame 99 108 131072)) (plan (xcalloc 352)))
+        (stb ec 0 0) (stb st (lay-poisoned) 0)
+        (chk! "invalid verb is internal, not poison"
+              (and (not (jag-exec! st js bad plan 9437184 ec eb))
+                   (str-eq ec "ERR_INTERNAL") (fx= (ldb st (lay-poisoned)) 0))))
+      (jag-reset! ) (word-set 14 1)
+      (chk! "tile map failure doesn't poison"
+            (and (not (rt-jag-verb st 3 hs 11 ec eb 256))
+                 (str-eq eb "JAGGED tile map launch failed: 1") (fx= (ldb st (lay-poisoned)) 0)))
+      (jag-reset! ) (word-set 14 2)
+      (chk! "attention failure poisons"
+            (and (not (rt-jag-verb st 3 hs 11 ec eb 256)) (str-eq ec "ERR_CUDA") (fx= (ldb st (lay-poisoned)) 1)))
+      (word-set 14 0)
+      hs)))
+
+;; Hostile totality: every verb byte pattern, short buffers and null pointers answer rather than trap.
+(def- test-jag-hostile! () -> i64 (!io !ffi)
+  (let ((b0 (xmalloc 1512)) (b1 (xcalloc 352)) (b2 (xcalloc 2552)) (b3 (xcalloc 1152)))
+    (c-memset b0 255 1512)
+    (jag-hostile-verbs! b0 b2 b3 0)
+    (jag-hostile-short! b0 b2 b3 1)
+    (chk! "null and short jagged inputs"
+          (and (= (jag-opt 0 4 3) -1) (= (jag-opt (cstr "u") 1 2) -1)
+               (= (jag-opt (cstr "u") 1 7) -1) (= (jag-plan 0 1160 b1 352) -1)))
+    0))
+(def- jag-hostile-verbs! ((b0 int) (b2 int) (b3 int) (v i64)) -> i64 (!io !ffi)
+  (if (fx> v 9)
+    0
+    (progn (sto b0 0 v)
+           (let ((n (jag-bsteps b0 1512 4096 b2 2552 b3 1152)))
+             (chk! "build_steps answers for every verb"
+                   (if (or (fx= v 0) (fx> v 6)) (= n -1) (and (>= n 0) (<= n 16)))))
+           (jag-hostile-verbs! b0 b2 b3 (fx+ v 1)))))
+(def- jag-hostile-short! ((b0 int) (b2 int) (b3 int) (v i64)) -> i64 (!io !ffi)
+  (if (fx> v 6)
+    0
+    (progn (sto b0 0 v)
+           (chk! "build_steps refuses short buffers"
+                 (and (= (jag-bsteps b0 1511 0 b2 2552 b3 1152) -1)
+                      (= (jag-bsteps b0 1512 0 b2 2551 b3 1152) -1)
+                      (= (jag-bsteps b0 1512 0 b2 2552 b3 1151) -1)
+                      (= (jag-bsteps 0 1512 0 b2 2552 b3 1152) -1)))
+           (jag-hostile-short! b0 b2 b3 (fx+ v 1)))))
+
+;; The mock-driver cases that need a live state: workspace, dispatch, verbs and poisoning.
+(def- test-jag-callers! () -> i64 (!io !ffi)
+  (let ((st (new-state)) (ss (xcalloc 3488)) (js (xcalloc 4616))
+        (pay (xcalloc 256)) (ec (xcalloc 64)) (eb (xcalloc 256)))
+    (jag-mock-state! st ss)
+    (let ((got (test-jag-ws-full! st ss js ec eb)))
+      (test-jag-ws-reclaim! st js got ec eb))
+    (jag-loaded! st js)
+    (test-jag-dispatch-errors! st pay ec eb)
+    (test-jag-live-verb! st js ec eb)
+    (test-jag-hostile!)))
+
+;; Fail each launch in turn and check production labels it. The labels are the only thing a user
+;; sees when a kernel fails, so a step that borrows its neighbour's name is a real bug.
+(def- jag-labels! ((st int) (js int) (f int) (plan int) (ws int) (ec int) (eb int)
+                   (labels (list str)) (i i64)) -> i64 (!io !ffi)
+  (if (null labels)
+    0
+    (progn (jag-reset! ) (word-set 14 i)
+           (chk! (cat "launch label: " (car labels))
+                 (and (not (jag-exec! st js f plan ws ec eb)) (str-eq eb (car labels))))
+           (jag-labels! st js f plan ws ec eb (cdr labels) (fx+ i 1)))))
+
+;; The same for memsets, whose indices aren't contiguous.
+(def- jag-ms-labels! ((st int) (js int) (f int) (plan int) (ws int) (ec int) (eb int)
+                      (idx (list i64)) (labels (list str))) -> i64 (!io !ffi)
+  (if (null labels)
+    0
+    (progn (jag-reset! ) (word-set 15 (car idx))
+           (chk! (cat "memset label: " (car labels))
+                 (and (not (jag-exec! st js f plan ws ec eb)) (str-eq eb (car labels))))
+           (jag-ms-labels! st js f plan ws ec eb (cdr idx) (cdr labels)))))
+
+;; Slots i..n of a frame at the usual spacing, with one dtype and length for all of them.
+(def- jag-slots! ((f int) (i i64) (n i64) (numel int) (dt i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (jag-slot! f i (fx+ i 1) (fx+ 1048576 (fx* i 262144)) 262144 numel dt)
+           (jag-slots! f (fx+ i 1) n numel dt))))
+
+;; Retired uses have to be recorded for both grow-in-place and dead-stream retire, or a later
+;; request frees a buffer a graph still reads.
+(def- test-jag-retired-uses! ((st int) (js int) (ec int) (eb int)) -> i64 (!io !ffi)
+  (let ((got (xcalloc 8)))
+    (stb (cgraph st 1) 0 1) (sto (cgraph st 1) 136 5)
+    (stoi js 1760 2) (stoi js 2536 0)
+    (set-ws! js 0 4097 659456 1048576 5 5)
+    (set-ws! js 1 912089 757760 1048576 5 5)
+    (word-set 10 0) (word-set 11 0)
+    (chk! "grow in place records retired uses"
+          (and (rt-jag-ws st js 2097152 got ec eb 256) (fx= (ldi js 2536) 1)
+               (= (ld js 1768) 659456) (= (ld js 2024) 5) (= (ld js 2032) 5)))
+    (sto (cu st) 24 8194)
+    (chk! "dead-stream retire records uses"
+          (and (rt-jag-ws st js 524288 got ec eb 256) (fx= (ldi js 2536) 2)
+               (= (ld js 1776) 757760) (= (ld js 2040) 5) (= (ld js 2048) 5)))
+    (word-set 10 0)
+    (chk! "graph-live buffers stay retired"
+          (and (rt-jag-ws st js 524288 got ec eb 256) (= (word 10) 0) (fx= (ldi js 2536) 2)))
+    (stb (cgraph st 1) 0 0)
+    (chk! "retired buffers free once the graph goes"
+          (and (rt-jag-ws st js 524288 got ec eb 256) (= (word 10) 2) (fx= (ldi js 2536) 0)))
+    (sto (cu st) 24 4097)
+    0))
+
+;; Flash forward's one label, then both backward shapes with their parameter blocks pinned.
+(def- test-jag-flash! ((st int) (js int) (ec int) (eb int)) -> i64 (!io !ffi)
+  (let ((f (jag-frame 1 108 131072)) (plan (xcalloc 352)))
+    (jag-slots! f 0 6 8192 8)
+    (jag-slot! f 3 4 (fx+ 1048576 (fx* 3 262144)) 262144 5 2)
+    (jag-slot! f 4 5 (fx+ 1048576 (fx* 4 262144)) 262144 5 2)
+    (ws-io-fill! (+ f 8) (list 2 2 64 1 1) 0)
+    (chk! "flash forward plans" (= (jag-plan f 1544 plan 352) 0))
+    (jag-labels! st js f plan 8388608 ec eb (list "FLASH_ATTN_VARLEN_FWD launch failed: 1") 1)
+    (test-jag-flash-bwd! st js ec eb)))
+
+;; Five-GEMM backward: the first two kernels write the accumulator, the conversion reads it and
+;; writes the real dQ. Swapping those two pointers is the mistake this pins.
+(def- test-jag-flash-bwd! ((st int) (js int) (ec int) (eb int)) -> i64 (!io !ffi)
+  (let ((f (jag-frame 2 108 131072)) (plan (xcalloc 352)))
+    (jag-slots! f 0 11 8192 8)
+    (jag-slot! f 5 6 (fx+ 1048576 (fx* 5 262144)) 262144 128 0)
+    (jag-slot! f 6 7 (fx+ 1048576 (fx* 6 262144)) 262144 5 2)
+    (jag-slot! f 7 8 (fx+ 1048576 (fx* 7 262144)) 262144 5 2)
+    (ws-io-fill! (+ f 8) (list 2 2 64 1 1) 0)
+    (chk! "flash backward plans as five-GEMM"
+          (and (= (jag-plan f 1544 plan 352) 0) (= (po plan 19) 1)))
+    (let ((dqa (+ (+ 8388608 (po plan 15)) (po plan 17)))
+          (real-dq (ld (+ f (fx+ 160 (fx* 8 40))) 8))
+          (real-o (ld (+ f (fx+ 160 (fx* 3 40))) 8)))
+      (jag-reset! )
+      (chk! "five-GEMM backward runs"
+            (and (jag-exec! st js f plan 8388608 ec eb) (= (word 12) 3)))
+      (chk! "five-GEMM accumulator pointers"
+            (and (= (word 48) dqa) (= (word 64) real-o) (= (word 49) dqa) (= (word 65) real-o)
+                 (= (word 50) real-dq) (not (= (word 50) dqa))
+                 (= (word 66) dqa) (not (= (word 66) real-o)))))
+    (jag-labels! st js f plan 8388608 ec eb
+                 (list "FLASH_ATTN_VARLEN_BWD delta+zero launch failed: 1"
+                       "FLASH_ATTN_VARLEN_BWD 5-GEMM launch failed: 1"
+                       "FLASH_ATTN_VARLEN_BWD dQ conv launch failed: 1") 1)
+    ;; Deterministic mode takes the three-pass path instead, with its own three labels.
+    (sto f (fx+ 8 (fx* 13 8)) 1)
+    (chk! "deterministic flash backward isn't five-GEMM"
+          (and (= (jag-plan f 1544 plan 352) 0) (= (po plan 19) 0)))
+    (jag-labels! st js f plan 8388608 ec eb
+                 (list "FLASH_ATTN_VARLEN_BWD delta launch failed: 1"
+                       "FLASH_ATTN_VARLEN_BWD dQ launch failed: 1"
+                       "FLASH_ATTN_VARLEN_BWD dK/dV launch failed: 1") 1)))
+
+;; The deterministic HSTU backward frame, shared by the launch and step-building cases.
+(def- jag-hstu-bwd-frame () -> int !ffi
+  (let ((f (jag-frame 4 108 131072)))
+    (jag-slots! f 0 8 262144 8)
+    (jag-slot! f 3 4 (fx+ 1048576 (fx* 3 262144)) 262144 5 2)
+    (jag-slot! f 8 9 5242880 252 63 0) (jag-slot! f 9 10 5308416 68 17 0)
+    (jag-slot! f 10 11 5373952 8192 1024 4) (jag-slot! f 12 13 5439488 252 63 0)
+    (jag-slot! f 13 14 5505024 68 17 0) (jag-slot! f 16 17 5570560 4096 1024 0)
+    (jag-slot! f 17 18 5636096 4096 1024 0) (jag-slot! f 18 19 5701632 1024 256 0)
+    (jag-slot! f 19 20 5767168 1024 256 0) (jag-slot! f 20 21 5832704 524288 262144 8)
+    (jag-slot! f 21 22 6422528 524288 262144 8) (jag-slot! f 23 24 7012352 1024 256 0)
+    (jag-slot! f 24 25 7077888 1024 256 0)
+    (ws-io-fill! (+ f 8) (list 4 64 1 1 1 32 1 16 1 1) 0)
+    (sto f (fx+ 8 (fx* 13 8)) 1)
+    f))
+
+;; HSTU forward with a norm output, then the deterministic backward: eight launches, six memsets,
+;; and the reduction strides that say which partial sums each reduction reads.
+(def- test-jag-hstu! ((st int) (js int) (ec int) (eb int)) -> i64 (!io !ffi)
+  (let ((f (jag-frame 3 108 131072)) (plan (xcalloc 352)))
+    (jag-slots! f 0 5 8192 8)
+    (jag-slot! f 3 4 (fx+ 1048576 (fx* 3 262144)) 262144 5 2)
+    (jag-slot! f 12 13 5242880 262144 8192 8)
+    (ws-io-fill! (+ f 8) (list 2 64 1 1 1) 0)
+    (sto f (fx+ 8 (fx* 9 8)) 1) (sto f (fx+ 8 (fx* 10 8)) 1)
+    (chk! "hstu forward plans" (= (jag-plan f 1544 plan 352) 0))
+    (jag-labels! st js f plan 8388608 ec eb
+                 (list "HSTU_ATTN_FWD launch failed: 1" "JAGGED layernorm fwd launch failed: 1") 1))
+  (let ((f (jag-hstu-bwd-frame)) (plan (xcalloc 352)))
+    (chk! "hstu backward plans" (= (jag-plan f 1544 plan 352) 0))
+    (jag-reset! )
+    (chk! "hstu backward runs eight launches and six memsets"
+          (and (jag-exec! st js f plan 9437184 ec eb) (= (word 12) 8) (= (word 13) 6)))
+    (chk! "norm reduction strides"
+          (and (fx= (red-i32 2 3) 256) (= (red-i32 2 2) (po plan 30))
+               (fx= (red-i32 3 3) 256) (= (red-dst 3) 7077888)))
+    (chk! "relative-bias reduction strides"
+          (and (fx= (red-i32 5 3) 63) (fx= (red-i32 5 0) 4) (fx= (red-i32 5 1) 1)
+               (= (red-i32 5 2) (po plan 11))
+               (fx= (red-i32 6 3) 17) (= (red-dst 6) 5505024)))
+    (jag-labels! st js f plan 9437184 ec eb
+                 (list "JAGGED layernorm bwd launch failed: 1"
+                       "JAGGED layernorm bwd det part launch failed: 1"
+                       "JAGGED layernorm bwd det reduce g launch failed: 1"
+                       "JAGGED layernorm bwd det reduce b launch failed: 1"
+                       "HSTU_ATTN_BWD dQ launch failed: 1"
+                       "HSTU_ATTN_BWD dpos_w det reduce launch failed: 1"
+                       "HSTU_ATTN_BWD dts_w det reduce launch failed: 1"
+                       "HSTU_ATTN_BWD dK/dV launch failed: 1") 1)
+    (jag-ms-labels! st js f plan 9437184 ec eb (list 1 3 4)
+                    (list "jagged gradient memset failed"
+                          "jagged det pos partial memset failed"
+                          "jagged det ts partial memset failed"))))
+
+;; Slots 1..7 for a layernorm backward through the live verb.
+(def- jag-ln-slots! ((st int) (i i64)) -> i64 !ffi
+  (if (fx> i 7)
+    0
+    (progn (mk-slot! st i 0 (cond ((fx<= i 3) 262144) ((fx<= i 5) 1024) (t 256))
+                     (fx+ 7340032 (fx* i 1048576)))
+           (jag-ln-slots! st (fx+ i 1)))))
+
+;; Deterministic layernorm backward allocates its own partial workspace, and the reductions have to
+;; read exactly that buffer. Shared memory and poisoning both depend on whether gradients came along.
+(def- test-jag-ln! ((st int) (js int) (ec int) (eb int)) -> i64 (!io !ffi)
+  (jag-ln-slots! st 1)
+  (let* ((h1 (handle-str (rt-handle 1 1))) (h2 (handle-str (rt-handle 2 1)))
+         (h3 (handle-str (rt-handle 3 1))) (h4 (handle-str (rt-handle 4 1)))
+         (h5 (handle-str (rt-handle 5 1)))
+         (dg (cstr (cat "dgamma=" (str (rt-handle 6 1)))))
+         (db (cstr (cat "dbeta=" (str (rt-handle 7 1)))))
+         (with-g (args (list h1 h2 h3 (cstr "256") h4 h5 dg db)))
+         (without (args (list h1 h2 h3 (cstr "256") h4 h5))))
+    (stb st (lay-deterministic) 1) (stoi js 1760 0) (jag-reset! )
+    (let ((expected (word 17)))
+      (chk! "deterministic layernorm backward runs"
+            (and (rt-jag-verb st 6 with-g 8 ec eb 256) (= (word 12) 4)))
+      (chk! "deterministic partial workspace"
+            (and (not (= expected 0)) (= (word 208) 0)
+                 (= (word 81) expected) (> (word 97) expected)
+                 (= (red-src 2) expected) (= (red-dst 2) 13631488)
+                 (= (red-src 3) (word 97)) (fx= (red-i32 3 3) 256))))
+    (stb st (lay-deterministic) 0) (jag-reset! )
+    (chk! "layernorm backward shared memory with gradients"
+          (and (rt-jag-verb st 6 with-g 8 ec eb 256) (= (word 208) 2048)))
+    (jag-reset! )
+    (chk! "layernorm backward shared memory without gradients"
+          (and (rt-jag-verb st 6 without 6 ec eb 256) (= (word 208) 0)))
+    (stb st (lay-poisoned) 0) (jag-reset! ) (word-set 14 1)
+    (chk! "gradient failure poisons"
+          (and (not (rt-jag-verb st 6 with-g 8 ec eb 256)) (fx= (ldb st (lay-poisoned)) 1)))
+    (stb st (lay-poisoned) 0) (jag-reset! ) (word-set 14 1)
+    (chk! "gradient-free failure doesn't poison"
+          (and (not (rt-jag-verb st 6 without 6 ec eb 256)) (fx= (ldb st (lay-poisoned)) 0)))
+    0))
+
+;; The second mock-driver state: retired uses, the exact backward arg boundary, every launch and
+;; memset label, and live layernorm.
+(def- test-jag-labels! () -> i64 (!io !ffi)
+  (let ((st (new-state)) (ss (xcalloc 3488)) (js (xcalloc 4616))
+        (pay (xcalloc 128)) (ec (xcalloc 64)) (eb (xcalloc 256)))
+    (jag-mock-state! st ss)
+    (sto ss 56 4097)
+    (jag-loaded! st js)
+    (test-jag-retired-uses! st js ec eb)
+    (chk! "hstu backward arg boundary in the leaf"
+          (and (= (jag-cverb (cstr "HSTU_ATTN_BWD") 13 12) -4)
+               (= (jag-cverb (cstr "HSTU_ATTN_BWD") 13 13) 4)))
+    (let ((t (args (map-strs (list "1" "0" "HSTU_ATTN_BWD" "1" "2" "3" "4" "5" "6" "7" "8"
+                                   "2" "64" "1.0" "0.01")))))
+      (chk! "hstu backward with twelve args"
+            (and (fx= (rt-jag-dispatch st (cstr "HSTU_ATTN_BWD") t 15 pay 128 ec eb 256) -1)
+                 (str-eq ec "ERR_PARSE") (str-has eb "HSTU_ATTN_BWD expects >= 13 args"))))
+    (test-jag-flash! st js ec eb)
+    (test-jag-hstu! st js ec eb)
+    (test-jag-ln! st js ec eb)))
+
+;; C strings for a list of Alien strings.
+(def- map-strs ((xs (list str))) -> (list int) !ffi
+  (if (null xs) nil (cons (cstr (car xs)) (map-strs (cdr xs)))))
+
+;; Cold-load mocks: device attributes, module loading and function lookup.
+(def- cold-attr ((v int) (a i64) (d i64)) -> i64 !ffi (stoi v 0 (if (fx= a 97) 98304 108)) 0)
+(def- cold-mload ((m int) (p int) (n i64) (o int) (v int)) -> i64 !ffi (sto m 0 12289) 0)
+(def- cold-mfn ((f int) (m int) (nm int)) -> i64 !ffi (sto f 0 16385) 0)
+(def- cold-munload ((m int)) -> i64 !ffi 0)
+(def- cold-sattr ((f int) (a i64) (v i64)) -> i64 !ffi 0)
+
+;; Slots 1..13 for the cold backward: 256 heads makes the norm wider than the opt-in shared memory.
+(def- cold-slots! ((st int) (i i64)) -> i64 !ffi
+  (if (fx> i 13)
+    0
+    (progn (mk-slot! st i (cond ((fx= i 4) 2) ((fx<= i 10) 8) (t 0))
+                     (cond ((fx= i 4) 3) ((fx<= i 10) 1048576) ((fx<= i 12) 64) (t 16384))
+                     (fx+ 16777216 (fx* i 4194304)))
+           (cold-slots! st (fx+ i 1)))))
+
+;; A cold state, where no module has loaded yet. The first verb has to load group 0, learn the norm
+;; shared-memory size from the kernel spec, replan with it, and only then refuse the shape. The old
+;; probe faked the whole runtime struct to reach this; production itself is a better witness.
+(def- test-jag-cold! () -> i64 (!io !ffi)
+  (let ((st (new-state)) (ss (xcalloc 3488)) (js (xcalloc 4616))
+        (pay (xcalloc 64)) (ec (xcalloc 64)) (eb (xcalloc 256)))
+    (jag-mock-state! st ss)
+    (sto (cu st) 208 (ffi-callback cold-attr ((v c-ptr) (a i32) (d i32)) -> i32))
+    (sto (cu st) 104 (ffi-callback cold-mload ((m c-ptr) (p c-ptr) (n u32) (o c-ptr) (v c-ptr)) -> i32))
+    (sto (cu st) 112 (ffi-callback cold-mfn ((f c-ptr) (m c-ptr) (n c-ptr)) -> i32))
+    (sto (cu st) 120 (ffi-callback cold-munload ((m c-ptr)) -> i32))
+    (stoi js 464 98304) (stoi js 468 108)
+    (sto js 456 (ffi-callback cold-sattr ((f c-ptr) (a i32) (v i32)) -> i32))
+    (sto (cu st) 3192 js)
+    (cold-slots! st 1)
+    (let ((t (args (append (list (cstr "1") (cstr "0") (cstr "HSTU_ATTN_BWD"))
+                           (append (handle-strs 1 8)
+                                   (list (cstr "256") (cstr "64") (cstr "1.0") (cstr "0.015625") (cstr "1")
+                                         (cstr (cat "attn=" (str (rt-handle 9 1))))
+                                         (cstr (cat "dy=" (str (rt-handle 10 1))))
+                                         (cstr (cat "mean=" (str (rt-handle 11 1))))
+                                         (cstr (cat "rstd=" (str (rt-handle 12 1))))
+                                         (cstr (cat "dgamma=" (str (rt-handle 13 1))))))))))
+      (chk! "cold state has no module" (= (ld js 0) 0))
+      (chk! "cold backward refuses the shape"
+            (fx= (rt-jag-dispatch st (cstr "HSTU_ATTN_BWD") t 21 pay 64 ec eb 256) -1))
+      (chk! "cold load learned the norm shared memory"
+            (and (not (= (ld js 0) 0)) (fx= (ldi js 472) 98304)))
+      (chk! "cold refusal names the code"
+            (and (str-eq ec "ERR_INVALID_ARG") (str-has eb "code -46") (str-has eb "N too large")))
+      0)))
+
+;; Handle text for slots i..n.
+(def- handle-strs ((i i64) (n i64)) -> (list int) !ffi
+  (if (fx> i n) nil (cons (handle-str (rt-handle i 1)) (handle-strs (fx+ i 1) n))))

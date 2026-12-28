@@ -1,0 +1,657 @@
+;;; tests/ml/ffi/host_leaves/w11_pure_drivers/w2e_vd.aln -- Video cases: the mock CUDA and cuBLASLt
+;;; driver, leaf schemas and kernel arguments, image parity, and main.
+;;;
+;;; Kernel ids run from RT_VD_LN_MOD at 0, so QKNORM_ROPE is 1, UNIPC 6, RMSN 9, UPSAMPLE 11 and
+;;; CONV_SMALL 20. The mock functions sit at 768 plus the id, which is how a launch names itself.
+
+;; Mock launch for video kernels. Each kernel's interesting parameter lives somewhere else, and
+;; binding the wrong slot is exactly the bug these records catch.
+(def- vd-launch ((fn int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sm i64)
+                 (s int) (a int) (x int)) -> i64 !ffi
+  (let ((id (- fn 768)))
+    (word-set 256 id)
+    (cond ((= id 1)
+           (if (and (not (= a 0)) (not (= (ffi-read-ptr a 40) 0)) (not (= (ffi-read-ptr a 72) 0)))
+             (progn (word-set 269 (ld (ffi-read-ptr a 40) 0))
+                    (word-set 270 (ld (ffi-read-ptr a 72) 0)))))
+          ((= id 9)
+           (if (and (not (= a 0)) (not (= (ffi-read-ptr a 72) 0)))
+             (word-set 261 (ffi-read-u32 (ffi-read-ptr a 72) 0))))
+          ((= id 11)
+           (if (and (not (= a 0)) (not (= (ffi-read-ptr a 24) 0)))
+             (word-set 268 (ffi-read-u32 (ffi-read-ptr a 24) 0))))
+          ((= id 6)
+           (if (and (not (= a 0)) (not (= (ffi-read-ptr a 48) 0)))
+             (let ((u (ffi-read-ptr a 48)))
+               (word-set 262 (ffi-read-u32 u 0)) (word-set 263 (ffi-read-u32 u 60)))))
+          ((= id 20)
+           (if (and (not (= a 0)) (not (= (ffi-read-ptr a 32) 0)))
+             (let ((c (ffi-read-ptr a 32)))
+               (word-set 264 (ffi-read-u32 c 20)) (word-set 265 (ffi-read-u32 c 24))
+               (word-set 266 (ffi-read-u32 c 16)) (word-set 267 (ffi-read-u32 c 12))))))
+    0))
+
+;; Mock readback. Off by default, so save verbs fail the way a dead device would make them fail;
+;; on, it fills each buffer with a byte that says which buffer it was.
+(def- vd-d2h ((d int) (s int) (n int) (stream int)) -> i64 !ffi
+  (if (= (word 260) 0)
+    1
+    (progn (c-memset d (if (= s 11534336) 238 17) n) 0)))
+(def- vd-sync ((s int)) -> i64 !ffi 0)
+
+;; cuBLASLt mocks. The counters are the point: a cache hit must not create another operation.
+(def- lt-opc ((o int) (c i64) (t i64)) -> i64 !ffi (sto o 0 1) (bump! 257) 0)
+(def- lt-opd ((o int)) -> i64 !ffi 0)
+(def- lt-ops ((o int) (k i64) (v int) (n int)) -> i64 !ffi
+  (if (fx= k 8) (bump! 258)) 0)
+(def- lt-lc ((l int) (t i64) (r int) (c int) (ldv int)) -> i64 !ffi (sto l 0 1) 0)
+(def- lt-ld ((l int)) -> i64 !ffi 0)
+(def- lt-heu ((h int) (o int) (a int) (b int) (c int) (d int) (p int) (rq i64) (out int) (cnt int))
+  -> i64 !ffi
+  (c-memset out 0 96) (stoi cnt 0 1) 0)
+(def- lt-mm ((h int) (o int) (al int) (a int) (la int) (b int) (lb int) (be int) (c int) (lc int)
+             (d int) (ldv int) (ag int) (ws int) (wsz int) (s int)) -> i64 !ffi
+  (bump! 259) 0)
+
+;; Install the video and cuBLASLt mocks into a state.
+(def- vd-mock-state! ((st int) (vd int) (lt int)) -> int !ffi
+  (stb st (lay-is-cuda) 1) (stb (cu st) 8 1) (sto (cu st) 24 1)
+  (sto (cu st) 128 (ffi-callback vd-launch
+                     ((f c-ptr) (a u32) (b u32) (c u32) (d u32) (e u32) (g u32) (h u32)
+                      (s c-ptr) (x c-ptr) (y c-ptr)) -> i32))
+  (sto (cu st) 304 (ffi-callback vd-d2h ((d c-ptr) (s u64) (n u64) (x c-ptr)) -> i32))
+  (sto (cu st) 144 (ffi-callback vd-sync ((s c-ptr)) -> i32))
+  (sto vd 0 1)
+  (jag-fill-ptrs! (+ vd 8) 0 22 768)
+  (sto (cu st) 5312 vd)
+  (sto lt 8 1) (stoi lt 848 1) (sto lt 48 1) (sto lt 56 589824)
+  (sto lt 480880 (ffi-callback lt-opc ((o c-ptr) (c i32) (t i32)) -> i32))
+  (sto lt 480888 (ffi-callback lt-opd ((o c-ptr)) -> i32))
+  (sto lt 480896 (ffi-callback lt-ops ((o c-ptr) (k i32) (v c-ptr) (n u64)) -> i32))
+  (sto lt 480904 (ffi-callback lt-lc ((l c-ptr) (t i32) (r u64) (c u64) (d i64)) -> i32))
+  (sto lt 480912 (ffi-callback lt-ld ((l c-ptr)) -> i32))
+  (sto lt 480976 (ffi-callback lt-heu
+                   ((h c-ptr) (o c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr) (p c-ptr)
+                    (r i32) (x c-ptr) (n c-ptr)) -> i32))
+  (sto lt 480984 (ffi-callback lt-mm
+                   ((h c-ptr) (o c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr) (e c-ptr)
+                    (f c-ptr) (g c-ptr) (i c-ptr) (j c-ptr) (k c-ptr) (l c-ptr) (m c-ptr)
+                    (n u64) (s c-ptr)) -> i32))
+  (sto st (lay-cublaslt) lt)
+  st)
+
+;; Dispatch one video verb.
+(def- vd-dispatch ((st int) (verb str) (t int) (nt i64) (pay int) (ec int) (eb int)) -> i64 !ffi
+  (rt-vd-dispatch st (cstr verb) t nt pay 256 ec eb 256))
+
+;; Slots 1..11 for the video verbs, at the addresses the readback mock recognises.
+(def- vd-slots! ((st int) (i i64)) -> i64 !ffi
+  (if (fx> i 11)
+    0
+    (progn (mk-slot! st i (cond ((fx<= i 4) 8) ((or (fx= i 9) (fx= i 11)) 9) (t 0)) 4096 (fx* i 1048576))
+           (vd-slots! st (fx+ i 1)))))
+
+;; Error names and codes for the save verbs, then the parameter bindings each kernel depends on.
+(def- test-vd-verbs! ((st int) (hs int) (pay int) (ec int) (eb int)) -> int (!io !ffi)
+  (let ((h (lambda (i) (ffi-read-ptr hs (fx* i 8)))))
+    (chk! "VD_LN_MOD names itself"
+          (and (fx= (vd-dispatch st "VD_LN_MOD"
+                      (args (list (cstr "1") (cstr "0") (cstr "VD_LN_MOD") (h 0) (cstr "bad") (h 1)
+                                  (cstr "1") (cstr "1") (h 2) (h 3) (cstr "1") (h 4) (h 5) (h 6)
+                                  (h 7) (h 0) (cstr "1") (cstr "1") (cstr "1") (cstr "1e-5")))
+                      20 pay ec eb) -1)
+               (str-pre eb "VD_LN_MOD:")))
+    (chk! "VD_SAVE_PNG is ERR_CUDA"
+          (and (fx= (vd-dispatch st "VD_SAVE_PNG"
+                      (args (list (cstr "1") (cstr "0") (cstr "VD_SAVE_PNG") (h 8) (cstr "4")
+                                  (cstr "4") (cstr "/tmp/x.png"))) 7 pay ec eb) -1)
+               (str-eq ec "ERR_CUDA") (str-pre eb "VD_SAVE_PNG:")))
+    (chk! "VD_SAVE_GIF is ERR_OOM"
+          (and (fx= (vd-dispatch st "VD_SAVE_GIF"
+                      (args (list (cstr "1") (cstr "0") (cstr "VD_SAVE_GIF") (h 8) (cstr "2")
+                                  (cstr "4") (cstr "4") (cstr "8") (cstr "/tmp/x.gif"))) 9 pay ec eb) -1)
+               (str-eq ec "ERR_OOM") (str-eq eb "VD_SAVE_GIF: readback or GIF encode failed")))
+    (chk! "VD_FILMSTRIP is ERR_OOM"
+          (and (fx= (vd-dispatch st "VD_FILMSTRIP"
+                      (args (list (cstr "1") (cstr "0") (cstr "VD_FILMSTRIP") (h 8) (cstr "0")
+                                  (cstr "2") (cstr "4") (cstr "4") (cstr "2") (cstr "1")
+                                  (cstr "/tmp/x.png"))) 11 pay ec eb) -1)
+               (str-eq ec "ERR_OOM") (str-pre eb "VD_FILMSTRIP:")))
+    (let ((trm (args (list (cstr "1") (cstr "0") (cstr "VD_RMSN") (h 0) (h 2) (h 1) (cstr "1")
+                           (cstr "1") (cstr "1") (cstr "64") (cstr "1") (cstr "1")))))
+      (chk! "VD_RMSN scale is sqrt(C)"
+            (and (fx= (vd-dispatch st "VD_RMSN" trm 12 pay ec eb) 1) (= (word 256) 9)
+                 (fx= (word 261) 1090519040)))
+      (chk! "VD_UNIPC binds its struct"
+        (and
+          (fx= (vd-dispatch st "VD_UNIPC"
+                 (args (list (cstr "1") (cstr "0") (cstr "VD_UNIPC") (h 0) (cstr "64") (h 4)
+                             (h 5) (h 6) (h 7) (h 9) (h 1) (cstr "4") (cstr "1") (cstr "2")
+                             (cstr "2") (cstr "1") (cstr "3.0") (cstr "4") (cstr "0")
+                             (cstr "3.0"))) 20 pay ec eb) 1)
+          (= (word 256) 6)
+          (= (word 263) 1)
+          (not (= (word 262) 0))
+          (fx= (fxand (word 262) 2147483648) 0)))
+      trm)))
+
+;; cuBLASLt cache: a miss creates, a hit doesn't, and each missing piece is refused by name.
+(def- test-vd-gemm! ((st int) (lt int) (hs int) (pay int) (ec int) (eb int)) -> i64 (!io !ffi)
+  (let* ((h (lambda (i) (ffi-read-ptr hs (fx* i 8))))
+         (tgm (args (list (cstr "1") (cstr "0") (cstr "VD_GEMM") (cstr "bias") (h 0) (cstr "16")
+                          (h 1) (cstr "16") (h 2) (h 3) (cstr "16") (cstr "16") (cstr "16")
+                          (cstr "16") (cstr "1")))))
+    (chk! "VD_GEMM cache miss"
+          (and (fx= (vd-dispatch st "VD_GEMM" tgm 15 pay ec eb) 1)
+               (= (word 257) 1) (= (word 258) 2) (= (word 259) 1)))
+    (chk! "VD_GEMM cache hit"
+          (and (fx= (vd-dispatch st "VD_GEMM" tgm 15 pay ec eb) 1)
+               (= (word 257) 1) (= (word 258) 3) (= (word 259) 2)))
+    (sto st (lay-cublaslt) 0)
+    (chk! "VD_GEMM without cuBLASLt"
+          (and (fx= (vd-dispatch st "VD_GEMM" tgm 15 pay ec eb) -1)
+               (str-eq ec "ERR_UNSUPPORTED") (str-has eb "cuBLASLt")))
+    (sto st (lay-cublaslt) lt) (sto lt 8 0)
+    (chk! "VD_GEMM without a handle"
+          (and (fx= (vd-dispatch st "VD_GEMM" tgm 15 pay ec eb) -1) (str-eq ec "ERR_UNSUPPORTED")))
+    (sto lt 8 1)
+    (let ((mm (ld lt 480984)))
+      (sto lt 480984 0)
+      (chk! "VD_GEMM without matmul"
+            (and (fx= (vd-dispatch st "VD_GEMM" tgm 15 pay ec eb) -1) (str-eq ec "ERR_UNSUPPORTED")))
+      (sto lt 480984 mm))
+    0))
+
+;; Pointer tokens, upsample output length, convolution struct, capture tracking and the filmstrip.
+(def- test-vd-more! ((st int) (hs int) (trm int) (pay int) (ec int) (eb int)) -> i64 (!io !ffi)
+  (let ((h (lambda (i) (ffi-read-ptr hs (fx* i 8)))) (sch (xcalloc 160)))
+    (chk! "qknorm schema pointer tokens"
+          (and (= (vd-schema 3 0 0 sch 160) 0) (fx= (ldi sch 0) 8)
+               (fx= (ldi sch 48) 0) (fx= (ldi sch 52) 5) (fx= (ldi sch 76) 11)))
+    (chk! "VD_QKNORM_ROPE binds weights and q"
+          (and (fx= (vd-dispatch st "VD_QKNORM_ROPE"
+                      (args (list (cstr "1") (cstr "0") (cstr "VD_QKNORM_ROPE") (h 0) (cstr "256")
+                                  (cstr "0") (cstr "-1") (cstr "-1") (h 1) (cstr "0") (h 4) (h 5)
+                                  (h 2) (cstr "0") (cstr "0") (cstr "2") (cstr "2") (cstr "2")
+                                  (cstr "1e-6"))) 19 pay ec eb) 1)
+               (= (word 256) 1) (= (word 269) 2097152) (= (word 270) 3145728)))
+    (chk! "VD_UPSAMPLE binds the output length"
+          (and (fx= (vd-dispatch st "VD_UPSAMPLE"
+                      (args (list (cstr "1") (cstr "0") (cstr "VD_UPSAMPLE") (h 0) (h 1) (h 2)
+                                  (cstr "3") (cstr "2") (cstr "2") (cstr "8") (cstr "1")
+                                  (cstr "1"))) 12 pay ec eb) 1)
+               (= (word 256) 11) (= (word 268) 5)))
+    (chk! "VD_CONV binds its struct"
+          (and (fx= (vd-dispatch st "VD_CONV"
+                      (args (list (cstr "1") (cstr "0") (cstr "VD_CONV") (h 0) (h 1) (h 2)
+                                  (cstr "0") (h 3) (cstr "3") (cstr "1") (cstr "4") (cstr "4")
+                                  (cstr "32") (cstr "32") (cstr "0") (cstr "0") (cstr "0")))
+                      17 pay ec eb) 1)
+               (= (word 256) 20) (= (word 264) 32) (= (word 265) 32)
+               (= (word 266) 4) (= (word 267) 4)))
+    (stb (cu st) 481 1) (stoi (cu st) 532 0)
+    (chk! "capture tracks the slots a verb touched"
+          (and (fx= (vd-dispatch st "VD_RMSN" trm 12 pay ec eb) 1)
+               (= (ld (cgraph st 0) 88) 3)))
+    (stb (cu st) 481 0)
+    (c-free (ld (cgraph st 0) 80)) (sto (cgraph st 0) 80 0)
+    (test-vd-filmstrip! st hs pay ec eb)))
+
+;; A filmstrip of two different videos has to differ from either one alone, which is what says the
+;; second row came from the second buffer.
+(def- test-vd-filmstrip! ((st int) (hs int) (pay int) (ec int) (eb int)) -> i64 (!io !ffi)
+  (let* ((h (lambda (i) (ffi-read-ptr hs (fx* i 8)))) (pid (str (c-getpid)))
+         (pab (cstr (cat (cat "/tmp/w2e_flm_ab_" pid) ".png")))
+         (paa (cstr (cat (cat "/tmp/w2e_flm_aa_" pid) ".png")))
+         (pbb (cstr (cat (cat "/tmp/w2e_flm_bb_" pid) ".png"))))
+    (word-set 260 1)
+    (vd-film! st (h 8) (h 10) pab pay ec eb)
+    (vd-film! st (h 8) (h 8) paa pay ec eb)
+    (vd-film! st (h 10) (h 10) pbb pay ec eb)
+    (word-set 260 0)
+    (let ((a (read-whole! pab)) (b (read-whole! paa)) (c (read-whole! pbb)))
+      (c-unlink pab) (c-unlink paa) (c-unlink pbb)
+      (chk! "filmstrip files have content"
+            (and (> (cdr a) 64) (> (cdr b) 64) (> (cdr c) 64)))
+      (chk! "mixed filmstrip differs from either video alone"
+            (and (or (not (= (cdr a) (cdr b))) (not (fx= (c-memcmp (car a) (car b) (cdr a)) 0)))
+                 (or (not (= (cdr a) (cdr c))) (not (fx= (c-memcmp (car a) (car c) (cdr a)) 0))))))
+    0))
+(def- vd-film! ((st int) (a int) (b int) (path int) (pay int) (ec int) (eb int)) -> bool (!io !ffi)
+  (chk! "VD_FILMSTRIP writes"
+        (fx= (vd-dispatch st "VD_FILMSTRIP"
+               (args (list (cstr "1") (cstr "0") (cstr "VD_FILMSTRIP") a b (cstr "2") (cstr "4")
+                           (cstr "4") (cstr "2") (cstr "1") path)) 11 pay ec eb) 1)))
+;; A file's bytes and length.
+(def- read-whole! ((path int)) -> (pair int int) (!io !ffi)
+  (let ((f (c-fopen path (cstr "rb"))) (b (xcalloc 4096)))
+    (chk! "filmstrip file opens" (not (= f 0)))
+    (let ((n (c-fread b 1 4096 f))) (c-fclose f) (cons b n))))
+
+;; The video mock cases on one state.
+(def- test-vd-mock! () -> i64 (!io !ffi)
+  (let ((st (new-state)) (vd (xcalloc 18640)) (lt (xcalloc 481112))
+        (pay (xcalloc 256)) (ec (xcalloc 64)) (eb (xcalloc 256)) (hs (xcalloc 88)))
+    (vd-mock-state! st vd lt)
+    (vd-slots! st 1)
+    (vd-handle-texts! hs 0)
+    (let ((trm (test-vd-verbs! st hs pay ec eb)))
+      (test-vd-gemm! st lt hs pay ec eb)
+      (test-vd-more! st hs trm pay ec eb))))
+(def- vd-handle-texts! ((hs int) (i i64)) -> i64 !ffi
+  (if (fx>= i 11)
+    0
+    (progn (ffi-write-ptr hs (fx* i 8) (handle-str (rt-handle (fx+ i 1) 1)))
+           (vd-handle-texts! hs (fx+ i 1)))))
+
+;; Fill bytes with the pattern the old harness used for one image.
+(def- fill-image! ((p int) (i i64) (n i64) (kind i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (stb p i (if (fx= kind 0)
+                      (fx+ (fx* i 131) 17)
+                      (fx+ (fx* i 73) (fx* (fxshr i 5) 19))))
+           (fill-image! p (fx+ i 1) n kind))))
+
+;; Production PNG against the reference, byte for byte, at two shapes. Returns a digest of both.
+(def- test-png! ((h int)) -> int (!io !ffi)
+  (png-case! (png-case! h 7 5) 257 100))
+(def- png-case! ((h int) (w i64) (hh i64)) -> int (!io !ffi)
+  (let* ((n (fx* (fx* w hh) 3)) (rgb (xmalloc n)) (len (xcalloc 8)))
+    (fill-image! rgb 0 n 0)
+    (let* ((got (rt-png rgb w hh len)) (ref (ref-png rgb w hh)))
+      (chk! "PNG bytes match the reference"
+            (and (not (= got 0)) (= (ld len 0) (cdr ref))
+                 (fx= (c-memcmp got (car ref) (cdr ref)) 0)))
+      (let ((out (mix-bytes h got 0 (cdr ref)))) (c-free got) out))))
+
+;; Tied colors through median cut and the full lookup table. Ties are the point: many pixels share
+;; a red value, so an unstable sort picks a different palette.
+(def- test-gif-lut! ((h int)) -> int (!io !ffi)
+  (let ((px1 (xcalloc 4096)) (px2 (xcalloc 4096)) (pal1 (xcalloc 768)) (pal2 (xcalloc 768))
+        (ws (xmalloc 312320)) (lut2 (xmalloc 262144)) (scr (xmalloc 10240)))
+    (gif-tied! px1 px2 0)
+    (chk! "median cut produces a palette" (> (vd-gif-mc px1 4096 pal1 768 scr 10240) 0))
+    (chk! "lookup table builds" (= (vd-gif-lut pal1 768 ws 312320) 0))
+    (ref-median-cut! px2 1024 pal2 lut2)
+    (chk! "palette and 64^3 table match the reference"
+          (and (fx= (c-memcmp pal1 pal2 768) 0) (fx= (c-memcmp ws lut2 262144) 0)))
+    (mix-bytes (mix-bytes h pal1 0 768) ws 0 262144)))
+(def- gif-tied! ((a int) (b int) (i i64)) -> i64 !ffi
+  (if (fx>= i 1024)
+    0
+    (let ((v (fxor (fxshl (fx* (fxand i 3) 80) 16)
+                   (fxor (fxshl (fxand (fx* (fxshr i 2) 37) 255) 8)
+                         (fxand (fx* (fxshr i 4) 53) 255)))))
+      (ffi-write-i32 a (fx* i 4) v) (ffi-write-i32 b (fx* i 4) v)
+      (gif-tied! a b (fx+ i 1)))))
+
+;; A three-frame GIF decoded back, plus live dispatch for all three families.
+(def- test-gif-dispatch! ((h int)) -> int (!io !ffi)
+  (let* ((n (fx* (fx* (fx* 3 64) 96) 3)) (rgb (xmalloc n)) (len (xcalloc 8)))
+    (fill-image! rgb 0 n 1)
+    (let ((gif (rt-gif rgb 3 64 96 8 len)))
+      (chk! "GIF encodes" (not (= gif 0)))
+      (gif-roundtrip! gif (ldn len 0) 3 64 96)
+      (let ((out (mix-bytes h gif 0 (ldn len 0)))) (c-free gif) (test-dispatch-smoke! out)))))
+(def- test-dispatch-smoke! ((h int)) -> int (!io !ffi)
+  (let ((st (new-state)) (pay (xcalloc 1024)) (ec (xcalloc 64)) (eb (xcalloc 256)))
+    (chk! "VD_SCHED dispatches"
+          (fx= (rt-vd-dispatch st (cstr "VD_SCHED")
+                 (args (map-strs (list "1" "0" "VD_SCHED" "4" "3.0"))) 5 pay 1024 ec eb 256) 1))
+    (chk! "JAGGED_ATTN_INFO dispatches"
+          (fx= (rt-jag-dispatch st (cstr "JAGGED_ATTN_INFO")
+                 (args (map-strs (list "1" "0" "JAGGED_ATTN_INFO"))) 3 pay 1024 ec eb 256) 1))
+    (chk! "DeltaNet verb without args is a parse error"
+          (and (fx= (rt-dn-dispatch st (cstr "DN_ADD_ZCRMSNORM_BF16")
+                      (args (map-strs (list "1" "0" "DN_ADD_ZCRMSNORM_BF16"))) 3 pay 1024 ec eb 256) -1)
+               (str-eq ec "ERR_PARSE")))
+    (mix-bytes h pay 0 64)))
+
+;; Hostile leaf guards: a workspace size at 2^63, negative lengths, decimal overflow in a tensor
+;; name, and a padded shape whose byte count wraps.
+(def- test-hostile-leaves! () -> i64 (!io !ffi)
+  (let ((b8 (xcalloc 64)) (bcfg (xcalloc 56)))
+    (chk! "workspace size at 2^63"
+          (and (= (jag-ws-alloc 100 -9223372036854775808) -9223372036854775808)
+               (= (jag-ws-alloc 10000000 8388608) 16777216)))
+    (chk! "negative lengths refused"
+          (and (= (vd-parse-ptr b8 -1 b8 64) -1) (= (vd-parse-ptr b8 0 b8 64) -1)
+               (= (vd-parse-ptr b8 1 b8 -1) -1)
+               (= (vd-gif-smp b8 -1 b8 64 1 1) -1) (= (vd-gif-smp b8 64 b8 -1 1 1) -1)
+               (= (vd-gif-mc b8 -4 b8 768 b8 6500) -1)
+               (= (vd-gif-dth b8 -1 b8 311296 4294967297) -1)
+               (= (vd-blit b8 -1 b8 64 bcfg 56) -1) (= (vd-blit b8 64 b8 -1 bcfg 56) -1)))
+    (chk! "tensor name decimal overflow"
+          (and (= (moe-case "model.layers.9223372036854775807.mlp.experts.0.gate_proj.weight") 65536)
+               (= (moe-case "model.layers.9223372036854775808.mlp.experts.0.gate_proj.weight") -1)
+               (= (moe-case "model.layers.99999999999999999999.mlp.experts.0.gate_proj.weight") -1)
+               (= (moe-case "model.layers.27670116110564327423.mlp.experts.0.gate_proj.weight") -1)))
+    (let ((f (xcalloc 1544)) (plan (xcalloc 352)))
+      (sto f 0 7) (sto f 8 1) (sto f 16 2305843009213693952) (sto f 152 2)
+      (jag-slot! f 0 1 65536 0 0 1)
+      (jag-slot! f 1 2 131072 8 2 2)
+      (jag-slot! f 2 3 196608 64 2305843009213693952 1)
+      (chk! "padded shape overflow" (= (jag-plan f 1544 plan 352) -54)))
+    0))
+(def- moe-case ((s str)) -> int !ffi
+  (dn-moe (cstr s) (len s) 9223372036854775807 8))
+
+;; Kernel names in slot order, which is what production looks up in each module.
+(def- kernel-names () -> (list str)
+  (list "jag_tile_map" "jag_fa_delta_f32_d64" "jag_fa_delta_f32_d128" "jag_fa_delta_bf16_d64"
+        "jag_fa_delta_bf16_d128" "jag_fa_delta_zero_bf16_d64" "jag_fa_delta_zero_bf16_d128"
+        "jag_fa_dq_conv_bf16_d64" "jag_fa_dq_conv_bf16_d128" "jag_norm_fwd_f32" "jag_norm_fwd_bf16"
+        "jag_norm_bwd_f32" "jag_norm_bwd_bf16" "jag_norm_bwd_part_f32" "jag_norm_bwd_part_bf16"
+        "jag_reduce_cta_f32" "jag_to_padded_v16" "jag_to_padded_v4" "jag_to_padded_v2"
+        "jag_to_jagged_v16" "jag_to_jagged_v4" "jag_to_jagged_v2" "jag_fa_fwd_f32_d64"
+        "jag_fa_fwd_f32_d128" "jag_fa_fwd_bf16_d64" "jag_fa_fwd_bf16_d128" "jag_hstu_fwd_f32_d64"
+        "jag_hstu_fwd_f32_d128" "jag_hstu_fwd_bf16_d64" "jag_hstu_fwd_bf16_d128"
+        "jag_fa_dq_f32_d64" "jag_fa_dq_f32_d128" "jag_fa_dq_bf16_d64" "jag_fa_dq_bf16_d128"
+        "jag_fa_dkv_f32_d64" "jag_fa_dkv_f32_d128" "jag_fa_dkv_bf16_d64" "jag_fa_dkv_bf16_d128"
+        "jag_hstu_dq_f32_d64" "jag_hstu_dq_f32_d128" "jag_hstu_dq_bf16_d64" "jag_hstu_dq_bf16_d128"
+        "jag_hstu_dkv_f32_d64" "jag_hstu_dkv_f32_d128" "jag_hstu_dkv_bf16_d64"
+        "jag_hstu_dkv_bf16_d128" "jag_fa_bwd5_bf16_d64" "jag_fa_bwd5_bf16_d128"))
+
+;; String i of a list.
+(def- nth-str ((xs (list str)) (i i64)) -> str
+  (if (fx= i 0) (car xs) (nth-str (cdr xs) (fx- i 1))))
+
+;; All 48 kernel specs across nine groups, each slot exactly once.
+(def- test-kernel-specs! () -> i64 (!io !ffi)
+  (let ((seen (xcalloc 384)) (kn (xcalloc 48)) (io (xcalloc 16)))
+    (chk! "48 kernel specs" (fx= (kspec-groups! seen kn io 0 0) 48))
+    0))
+(def- kspec-groups! ((seen int) (kn int) (io int) (g i64) (total i64)) -> i64 (!io !ffi)
+  (if (fx>= g 9)
+    total
+    (kspec-groups! seen kn io (fx+ g 1) (kspec-group! seen kn io g 0 total))))
+(def- kspec-group! ((seen int) (kn int) (io int) (g i64) (i i64) (total i64)) -> i64 (!io !ffi)
+  (let ((sr (jag-kspec g i 98304 kn 48 io 16)))
+    (if (= sr 0)
+      total
+      (let ((slot (ldn io 0)))
+        (chk! "kernel spec slot is new"
+              (and (= sr 1) (fx>= slot 0) (fx< slot 48) (= (ld seen (fx* slot 8)) 0)))
+        (chk! "kernel spec name" (str-eq kn (nth-str (kernel-names) slot)))
+        (if (or (fx= slot 11) (fx= slot 12))
+          (chk! "norm backward shared memory" (= (ld io 8) 98304)))
+        (sto seen (fx* slot 8) 1)
+        (kspec-group! seen kn io g (fx+ i 1) (fx+ total 1))))))
+
+;; One ws_step from the shared starting state. Returns (code w rp ru io) as a list of pointers.
+(def- ws-step-case ((xs (list int))) -> (list int) !ffi
+  (let ((w (xcalloc 1280)) (rp (xcalloc 256)) (ru (xcalloc 512)) (io (ws-io xs)))
+    (sto w 0 273) (sto w 8 40960) (sto w 16 1048576) (sto w 24 3) (sto w 32 4)
+    (sto w 40 546) (sto w 48 45056) (sto w 56 1048576) (sto w 64 6) (sto w 72 7)
+    (list (jag-wstep w 1280 rp 256 ru 512 io 320) w rp ru io)))
+(def- case-at ((xs (list int)) (i i64)) -> int
+  (if (fx= i 0) (car xs) (case-at (cdr xs) (fx- i 1))))
+
+;; Reuse, capture refusal, retire, drain-and-free, and taking over a dead stream's entry.
+(def- test-ws-step! () -> i64 (!io !ffi)
+  (let ((c (ws-step-case (list 524288 273 0 2 0 3 0))))
+    (chk! "ws_step reuse" (and (= (case-at c 0) 1) (= (ld (case-at c 4) 0) 0))))
+  (let ((c (ws-step-case (list 2097152 273 1 2 0 3 0))))
+    (chk! "ws_step capture refusal" (= (case-at c 0) -1)))
+  (let ((c (ws-step-case (list 2097152 273 0 2 0 3 1))))
+    (chk! "ws_step retires a graph-live buffer"
+          (and (= (case-at c 0) 2) (= (ld (case-at c 4) 0) 0) (= (ld (case-at c 4) 8) 2097152)
+               (= (ld (case-at c 4) 16) 0) (= (ld (case-at c 4) 32) 1) (= (ld (case-at c 4) 40) 0)
+               (= (ld (case-at c 2) 0) 40960) (= (ld (case-at c 3) 0) 3) (= (ld (case-at c 3) 8) 4)
+               (= (ld (case-at c 1) 8) 0) (= (ld (case-at c 1) 24) 0))))
+  (let ((c (ws-step-case (list 2097152 273 0 2 0 3 2))))
+    (chk! "ws_step drains an unused buffer"
+          (and (= (case-at c 0) 2) (= (ld (case-at c 4) 0) 0) (= (ld (case-at c 4) 16) 0)
+               (= (ld (case-at c 4) 32) 0) (= (ld (case-at c 4) 40) 1)
+               (= (ld (case-at c 1) 8) 40960))))
+  (let ((c (ws-step-case (list 524288 819 0 2 4 1 2))))
+    (chk! "ws_step takes a dead entry and retires its buffer"
+          (and (= (case-at c 0) 2) (= (ld (case-at c 4) 0) 1) (= (ld (case-at c 4) 16) 0)
+               (= (ld (case-at c 4) 24) 2) (= (ld (case-at c 4) 32) 5)
+               (= (ld (case-at c 2) 32) 45056) (= (ld (case-at c 1) 40) 819)
+               (= (ld (case-at c 1) 56) 0))))
+  (let ((c (ws-step-case (list 524288 819 0 2 32 1 0))))
+    (chk! "ws_step frees a dead buffer when retire is full"
+          (and (= (case-at c 0) 2) (= (ld (case-at c 4) 0) 1) (= (ld (case-at c 4) 16) 1)
+               (= (ld (case-at c 4) 64) 45056) (= (ld (case-at c 4) 32) 32)
+               (= (ld (case-at c 1) 48) 0))))
+  (let ((c (ws-step-case (list 524288 819 0 2 32 1 2))))
+    (chk! "ws_step grows past a graph-live dead entry"
+          (and (= (case-at c 0) 2) (= (ld (case-at c 4) 0) 2) (= (ld (case-at c 4) 16) 0)
+               (= (ld (case-at c 4) 24) 3) (= (ld (case-at c 1) 48) 45056))))
+  0)
+
+;; Step kind or function: steps are 72 bytes, with kind and fn as the first two 16-bit fields.
+(def- step-kind ((stp int) (i i64)) -> i64 !ffi (ffi-read-u16 stp (fx* i 72)))
+(def- step-fn ((stp int) (i i64)) -> i64 !ffi (ffi-read-u16 stp (fx+ (fx* i 72) 2)))
+
+;; Step building for the deterministic backward and for layernorm, whose lease step is the
+;; interesting one: partial sums live between the backward and the part launch.
+(def- test-build-steps! ((h int)) -> int (!io !ffi)
+  (let ((f (jag-hstu-bwd-frame)) (plan (xcalloc 352)) (prm (xcalloc 2552)) (stp (xcalloc 1152)))
+    (chk! "deterministic backward plans with chunks"
+          (and (= (jag-plan f 1544 plan 352) 0) (= (po plan 20) 1) (> (po plan 30) 1)))
+    (c-memcpy (+ f 1160) plan 352) (rt-jag-narrow f)
+    (let ((n (jag-bsteps f 1512 9437184 prm 2552 stp 1152)))
+      (chk! "fourteen backward steps"
+            (and (= n 14) (fx= (ldi prm 196) 1)
+                 (= (ld prm 136) (+ 9437184 (po plan 15)))
+                 (fx= (step-kind stp 0) 2) (fx= (step-fn stp 13) 44)))
+      (test-build-ln! (mix-bytes (mix-bytes h plan 0 352) stp 0 1008)))))
+(def- test-build-ln! ((h int)) -> int (!io !ffi)
+  (let ((f (jag-frame 6 108 131072)) (plan (xcalloc 352)) (prm (xcalloc 2552)) (stp (xcalloc 1152)))
+    (jag-slot! f 0 1 1048576 524288 262144 0) (jag-slot! f 1 2 2097152 524288 262144 0)
+    (jag-slot! f 2 3 3145728 524288 262144 0) (jag-slot! f 3 4 4194304 4096 1024 0)
+    (jag-slot! f 4 5 4259840 4096 1024 0) (jag-slot! f 9 10 4325376 1024 256 0)
+    (jag-slot! f 10 11 4390912 1024 256 0)
+    (sto f 8 256) (sto f (fx+ 8 (fx* 13 8)) 1)
+    (chk! "layernorm backward plans with chunks"
+          (and (= (jag-plan f 1544 plan 352) 0) (> (po plan 30) 1)))
+    (c-memcpy (+ f 1160) plan 352) (rt-jag-narrow f)
+    (let ((n (jag-bsteps f 1512 0 prm 2552 stp 1152)))
+      (chk! "seven layernorm steps with a lease"
+            (and (= n 7) (fx= (step-kind stp 0) 2) (fx= (step-kind stp 1) 2)
+                 (fx= (step-fn stp 2) 11) (fx= (step-kind stp 3) 3) (fx= (step-fn stp 4) 13)
+                 (fx= (step-fn stp 5) 15) (fx= (step-fn stp 6) 15)))
+      (mix-bytes (mix-bytes h plan 0 352) stp 0 504))))
+
+;; The 26 video verbs with their arities, each accepted at its own count and refused one short.
+(def- vd-verbs () -> (list str)
+  (list "VD_PREPARE" "VD_GEMM" "VD_LN_MOD" "VD_QKNORM_ROPE" "VD_BHSD_TO_TOK" "VD_EW" "VD_EW32"
+        "VD_PATCHIFY" "VD_UNIPC" "VD_VAE_PREP" "VD_TO_PADDED" "VD_RMSN" "VD_CONV" "VD_UPSAMPLE"
+        "VD_DUPUP" "VD_SOFTMAX" "VD_UNPATCH_RGB" "VD_WREORDER" "VD_COMPARE" "VD_TPROJ" "VD_SCHED"
+        "VD_ROPE_TABLE" "VD_SAVE_PNG" "VD_SAVE_GIF" "VD_FILMSTRIP" "VD_WPHASE"))
+(def- vd-arities () -> (list i64)
+  (list 0 12 17 16 6 6 5 7 17 6 8 9 14 9 8 5 7 7 3 4 2 5 4 6 8 5))
+(def- test-vd-classify! () -> i64 (!io !ffi)
+  (chk! "unknown video verbs"
+        (and (= (vd-classify 0 3 3) 0) (= (vd-classify (cstr "FOO") 3 3) 0)
+             (= (vd-classify (cstr "VD_NOPE") 7 3) -1)))
+  (vd-classify-all! (vd-verbs) (vd-arities) 0))
+(def- vd-classify-all! ((names (list str)) (nas (list i64)) (i i64)) -> i64 (!io !ffi)
+  (if (null names)
+    0
+    (progn (chk! (cat "verb arity: " (car names))
+                 (and (= (vd-classify (cstr (car names)) (len (car names)) (fx+ 3 (car nas))) (fx+ i 1))
+                      (= (vd-classify (cstr (car names)) (len (car names)) (fx+ 2 (car nas)))
+                         (- 0 (fx+ 100 (car nas))))))
+           (vd-classify-all! (cdr names) (cdr nas) (fx+ i 1)))))
+
+;; Verb schemas: epilogue variants and the shapes production reads back.
+(def- test-vd-schemas! ((h int)) -> int (!io !ffi)
+  (let ((sch (xcalloc 256)))
+    (chk! "schema refusals"
+          (and (= (vd-schema 0 0 0 sch 160) -1) (= (vd-schema 20 0 0 sch 160) -1)
+               (= (vd-schema 1 0 0 0 160) -1)))
+    (chk! "gelu_bias schema"
+          (and (= (vd-schema 1 (cstr "gelu_bias") 9 sch 160) 0)
+               (fx= (ldi sch 0) 4) (fx= (ldi sch 8) 7) (fx= (ldi sch 12) 2)
+               (fx= (ldi sch 48) 1) (fx= (ldi sch 60) 6) (fx= (ldi sch 84) 2) (fx= (ldi sch 92) 7)))
+    (chk! "epilogue variants"
+          (and (= (vd-schema 1 (cstr "none") 4 sch 160) 0) (fx= (ldi sch 12) 0)
+               (= (vd-schema 1 (cstr "bias") 4 sch 160) 0) (fx= (ldi sch 12) 1)))
+    (chk! "schema 2"
+          (and (= (vd-schema 2 0 0 sch 160) 0) (fx= (ldi sch 0) 9) (fx= (ldi sch 4) 9)
+               (fx= (ldi sch 16) 16) (fx= (ldi sch 20) 7) (fx= (ldi sch 24) 1)
+               (not (fx= (fxand (ldi sch 156) 1) 0))))
+    (chk! "schema 8"
+          (and (= (vd-schema 8 0 0 sch 160) 0) (fx= (ldi sch 0) 7) (fx= (ldi sch 8) 8)
+               (fx= (ldi sch 16) 13) (fx= (ldi sch 28) 16) (fx= (ldi sch 36) 2) (fx= (ldi sch 156) 5)))
+    (chk! "schema 12"
+          (and (= (vd-schema 12 0 0 sch 160) 0) (fx= (ldi sch 0) 5) (fx= (ldi sch 8) 9)
+               (fx= (ldi sch 44) 9)))
+    (chk! "schema 19"
+          (and (= (vd-schema 19 0 0 sch 160) 0) (fx= (ldi sch 0) 1) (fx= (ldi sch 8) 2)
+               (fx= (ldi sch 120) 0) (fx= (ldi sch 124) 2) (fx= (ldi sch 16) 3)
+               (fx= (ldi sch 20) 1) (fx= (ldi sch 40) 3)))
+    (mix-bytes h sch 0 160)))
+
+;; Kernel argument packing for the verbs that pack differently, plus the cache and filmstrip plans.
+;; The buffers live in one list so the fuzz below can reuse exactly the same ones.
+(def- vd-leaf-bufs () -> (list int) !ffi
+  (let ((rq (xcalloc 584)) (out (xcalloc 160)) (kb (xcalloc 144))
+        (lks (xcalloc 8448)) (qk (xcalloc 88)) (lcd (xcalloc 104))
+        (fcfg (xcalloc 72)) (bls (xcalloc 1792)) (sch (xcalloc 256)) (b8 (xcalloc 64)))
+    (vd-req-fill! rq 0)
+    (sto out 48 77) (sto out 56 88) (sto out 64 99)
+    (list rq out kb lks qk lcd fcfg bls sch b8)))
+(def- vd-req-fill! ((rq int) (i i64)) -> i64 !ffi
+  (cond ((fx< i 9)
+         (sto rq (fx+ (fx+ 104 (fx* i 48)) 8) (fx+ 65536 (fx* i 256)))
+         (vd-req-fill! rq (fx+ i 1)))
+        ((fx< i 17)
+         (sto rq (fx+ 8 (fx* (fx- i 9) 8)) (fx+ 16 (fx* (fx- i 9) 8)))
+         (vd-req-fill! rq (fx+ i 1)))
+        (t 0)))
+
+;; Argument counts and the slots that carry pointers or auxiliary values.
+(def- test-vd-kargs! ((b (list int))) -> i64 (!io !ffi)
+  (let ((rq (case-at b 0)) (out (case-at b 1)) (kb (case-at b 2)))
+    (chk! "kargs 2"
+          (and (= (vd-kargs 2 rq 584 out 160 1065353216 kb 144) 16)
+               (= (ld kb 0) 65536) (= (ld kb 8) 16) (= (ld kb 120) 1065353216)))
+    (chk! "kargs 3 carries the auxiliaries"
+          (and (= (vd-kargs 3 rq 584 out 160 1065353216 kb 144) 15)
+               (= (ld kb 16) 77) (= (ld kb 24) 88) (= (ld kb 32) 99) (= (ld kb 112) 1065353216)))
+    (chk! "kargs 5"
+          (and (= (vd-kargs 5 rq 584 out 160 0 kb 144) 6) (= (ld kb 32) 3) (= (ld kb 40) 32)))
+    (chk! "kargs 8"
+          (and (= (vd-kargs 8 rq 584 out 160 0 kb 144) (fxor 13 (fxor (fxshl 6 8) (fxshl 2 16))))
+               (= (ld kb 56) 65792)))
+    (chk! "kargs 12 with an auxiliary"
+          (and (= (vd-kargs 12 rq 584 out 160 0 kb 144) (fxor 5 (fxor (fxshl 4 8) (fxshl 1 16))))
+               (= (ld kb 24) 66560)))
+    (sto out 48 0)
+    (chk! "kargs 12 without one"
+          (and (= (vd-kargs 12 rq 584 out 160 0 kb 144) (fxor 6 (fxor (fxshl 5 8) (fxshl 1 16))))
+               (= (ld kb 32) 66560)))
+    (chk! "kargs 17 and refusals"
+          (and (= (vd-kargs 17 rq 584 out 160 0 kb 144) 7) (= (ld kb 48) 0)
+               (= (vd-kargs 1 rq 584 out 160 0 kb 144) -1)
+               (= (vd-kargs 2 0 584 out 160 0 kb 144) -1)))
+    0))
+
+;; Cache lookup, eviction of the oldest entry, and reuse of a free one.
+(def- test-vd-cache! ((b (list int))) -> i64 (!io !ffi)
+  (let ((lks (case-at b 3)) (qk (case-at b 4)) (lcd (case-at b 5)))
+    (vd-keys-fill! lks 0)
+    (ws-io-fill! qk (list 0 10 64 32) 0)
+    (chk! "cache hit"
+          (and (= (vd-lt-cache lks 8448 qk 88 lcd 104) 1) (= (ld lcd 0) 9) (= (ld lcd 8) 1)))
+    (sto qk 8 999) (sto qk 40 1) (sto qk 32 2) (sto qk 48 8) (sto qk 56 0)
+    (chk! "cache evicts the oldest"
+          (and (= (vd-lt-cache lks 8448 qk 88 lcd 104) 0) (= (ld lcd 0) 42) (= (ld lcd 16) 1)
+               (= (ld lcd 32) 36) (= (ld lcd 40) 14) (= (ld lcd 48) 0)
+               (= (ld lcd 56) 32) (= (ld lcd 64) 64)))
+    (sto lks (fx* 7 88) 0)
+    (chk! "cache takes a free entry"
+          (and (= (vd-lt-cache lks 8448 qk 88 lcd 104) 0) (= (ld lcd 0) 7)))
+    0))
+(def- vd-keys-fill! ((lks int) (i i64)) -> i64 !ffi
+  (if (fx>= i 96)
+    0
+    (let ((k (+ lks (fx* i 88))))
+      (sto k 0 (if (fx= i 42) 1 (fx+ 100 i))) (sto k 8 (fx+ i 1))
+      (sto k 16 64) (sto k 24 32)
+      (vd-keys-fill! lks (fx+ i 1)))))
+
+;; Filmstrip layout for both row modes.
+(def- test-vd-film-plan! ((b (list int))) -> i64 (!io !ffi)
+  (let ((fcfg (case-at b 6)) (bls (case-at b 7)))
+    (ws-io-fill! fcfg (list 9 64 96 5 2 288 48 32 1) 0)
+    (chk! "filmstrip with a second row"
+          (and (= (vd-film fcfg 72 bls 1792) 10)
+               (= (ld bls 8) 0) (= (ld bls 48) 8) (= (ld bls (fx+ 56 48)) 48)
+               (= (ld bls (fx+ (fx* 8 56) 8)) 8) (= (ld bls (fx+ (fx* 9 56) 40)) 232)))
+    (sto fcfg 0 6) (sto fcfg 24 4) (sto fcfg 64 0)
+    (chk! "filmstrip sampling"
+          (and (= (vd-film fcfg 72 bls 1792) 4)
+               (= (ld bls 8) 0) (= (ld bls (fx+ 56 8)) 2)
+               (= (ld bls (fx+ (fx* 2 56) 8)) 3) (= (ld bls (fx+ (fx* 3 56) 8)) 5)))
+    (chk! "filmstrip null" (= (vd-film 0 72 bls 1792) -1))
+    0))
+
+;; 256 rounds of hostile lengths and nulls through the five video leaves, digesting every answer.
+;; The generator and the way each round draws from it match the old harness.
+(def- test-vd-fuzz! ((b (list int)) (h int)) -> int (!io !ffi)
+  (vd-fuzz-rounds! b h 199161094182 0))
+(def- vd-fuzz-rounds! ((b (list int)) (h int) (fs int) (it i64)) -> int (!io !ffi)
+  (if (fx>= it 256)
+    h
+    (let* ((a (u64-xor fs (u64-shr fs 12))) (c (u64-xor a (u64-shl a 25)))
+           (fs2 (u64-xor c (u64-shr c 27))) (r (u64* fs2 2685821657736338717))
+           (l1 (- (mod r 72) 8)) (l2 (- (mod (u64-shr r 8) 152) 8))
+           (b8 (case-at b 9)) (sch (case-at b 8)))
+      (vd-fuzz-rounds! b
+        (mix (mix (mix (mix (mix h
+              (vd-classify (if (fx= (fxand it 7) 0) 0 b8) l1 (u64->i64 (u64-shr r 16))))
+              (vd-schema (- (mod r 30) 2) (if (fx= (fxand it 3) 0) 0 b8) l1
+                         (if (fx= (fxand it 15) 0) 0 sch) (if (fx= (fxand it 1) 1) 160 l2)))
+              (vd-kargs (- (mod r 30) 2) (if (fx= (fxand it 7) 0) 0 (case-at b 0))
+                        (if (fx= (fxand it 1) 1) 584 l1) (case-at b 1)
+                        (if (fx= (fxand it 2) 2) 160 l2) (u64->i64 r) (case-at b 2) l2))
+              (vd-lt-cache (if (fx= (fxand it 7) 0) 0 (case-at b 3))
+                           (if (fx= (fxand it 1) 1) 8448 l1) (case-at b 4)
+                           (if (fx= (fxand it 2) 2) 88 l1) (case-at b 5)
+                           (if (fx= (fxand it 4) 4) 104 l1)))
+              (vd-film (if (fx= (fxand it 7) 0) 0 (case-at b 6)) l1 (case-at b 7)
+                       (if (fx= (fxand it 1) 1) 1792 l2)))
+        fs2 (fx+ it 1)))))
+
+;; Free every registered allocation, so Memcheck's leak check means something.
+(def- free-all! ((i i64)) -> i64 !ffi
+  (if (>= i (word 1))
+    0
+    (progn (c-free (ffi-read-ptr (word 0) (fx* i 8))) (free-all! (fx+ i 1)))))
+
+;; Entry point. The golden digest was captured by running this driver against the unmodified
+;; leaves and production runtime at a67bebb1783e. The checks above stay primary; the digest only
+;; trips when an image, a plan or a fuzz answer quietly moves, and it holds no address, timing or
+;; scheduling value.
+(def main () -> i64 (!io !ffi)
+  (word-set 0 (c-calloc 65536 8))
+  (word-set 17 13631488)
+  (word-set 256 -1)
+  (let* ((h1 (test-png! 0)) (h2 (test-gif-lut! h1)) (h3 (test-gif-dispatch! h2)))
+    (test-hostile-leaves! )
+    (test-kernel-specs! )
+    (test-ws-step! )
+    (let ((h4 (test-build-steps! h3)))
+      (test-jag-callers! )
+      (test-jag-labels! )
+      (test-jag-cold! )
+      (print "[OK] Jagged cold-load case verified (norm_bwd_smem replan -> code -46)")
+      (test-vd-classify! )
+      (let* ((h5 (test-vd-schemas! h4)) (b (vd-leaf-bufs)))
+        (test-vd-kargs! b)
+        (test-vd-cache! b)
+        (test-vd-film-plan! b)
+        (let ((h6 (test-vd-fuzz! b h5)))
+          (test-vd-mock! )
+          (print (cat "W2E_HOST_DIGEST=" (str h6)))
+          (chk! "golden digest" (= h6 17598009082777998598))
+          (free-all! 0)
+          (c-free (word 0))
+          (print "W2E_HOST_OK")
+          0)))))

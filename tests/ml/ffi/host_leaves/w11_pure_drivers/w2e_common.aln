@@ -1,0 +1,150 @@
+;;; tests/ml/ffi/host_leaves/w11_pure_drivers/w2e_common.aln -- Shared part of the host driver for the
+;;; video, jagged attention and DeltaNet leaves: C library and production declarations, allocation,
+;;; strings, and the production struct layouts. The suite joins the w2e_ parts into one module.
+;;;
+;;; Production comes from ext/ml/alien_ml_rt.c compiled on its own with trapping UBSan, with the static
+;;; functions this driver calls made global in the object. Offsets below came from that object's debug
+;;; information, and the suite compiles a small _Static_assert check against the same headers, so a
+;;; layout change fails the suite instead of quietly corrupting a test.
+;;;
+;;; Words in w2e_state.als: 0 and 1 hold the allocation registry, 10..17 the jagged mock counters,
+;;; 32..239 what its launch mock saw, and 256..270 what the video mock saw.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-strcmp "strcmp" ((a c-ptr) (b c-ptr)) -> i32)
+(extern-c c-strstr "strstr" ((a c-ptr) (b c-ptr)) -> c-ptr)
+(extern-c c-strncmp "strncmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-fopen "fopen" ((p c-ptr) (m c-ptr)) -> c-ptr)
+(extern-c c-fread "fread" ((p c-ptr) (sz u64) (n u64) (f c-ptr)) -> u64)
+(extern-c c-fclose "fclose" ((f c-ptr)) -> i32)
+(extern-c c-unlink "unlink" ((p c-ptr)) -> i32)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c word "w2e_word" ((i i64)) -> i64)
+(extern-c word-set "w2e_word_set" ((i i64) (v i64)) -> i64)
+(extern-c rt-jag-ws "w2e_rt_jag_ws" ((st c-ptr) (js c-ptr) (need u64) (o c-ptr) (ec c-ptr) (eb c-ptr) (n u64)) -> bool)
+(extern-c rt-jag-exec "w2e_rt_jag_exec" ((st c-ptr) (js c-ptr) (f c-ptr) (ws u64) (p c-ptr) (ec c-ptr) (eb c-ptr) (n u64)) -> bool)
+(extern-c rt-jag-verb "w2e_rt_jag_verb" ((st c-ptr) (vid i32) (t c-ptr) (nt i32) (ec c-ptr) (eb c-ptr) (n u64)) -> bool)
+(extern-c rt-jag-narrow "w2e_rt_jag_narrow" ((f c-ptr)) -> void)
+(extern-c rt-jag-dispatch "w2e_rt_cuda_jagged_try_dispatch"
+  ((st c-ptr) (v c-ptr) (t c-ptr) (nt i32) (pay c-ptr) (pn u64) (ec c-ptr) (eb c-ptr) (n u64)) -> i32)
+(extern-c rt-vd-dispatch "w2e_rt_cuda_video_dit_try_dispatch"
+  ((st c-ptr) (v c-ptr) (t c-ptr) (nt i32) (pay c-ptr) (pn u64) (ec c-ptr) (eb c-ptr) (n u64)) -> i32)
+(extern-c rt-dn-dispatch "w2e_rt_cuda_deltanet_try_dispatch"
+  ((st c-ptr) (v c-ptr) (t c-ptr) (nt i32) (pay c-ptr) (pn u64) (ec c-ptr) (eb c-ptr) (n u64)) -> i32)
+(extern-c rt-png "w2e_rt_vd_png_encode" ((rgb c-ptr) (w u32) (h u32) (len c-ptr)) -> c-ptr)
+(extern-c rt-gif "w2e_rt_vd_gif_encode" ((rgb c-ptr) (f u32) (h u32) (w u32) (d u32) (len c-ptr)) -> c-ptr)
+(extern-c rt-handle "w2e_rt_make_handle" ((slot i32) (gen u64)) -> u64)
+(extern-c rt-dt-size "w2e_rt_dtype_size" ((dt i32)) -> u64)
+(extern-c vd-parse-ptr "vd_as_parse_ptr" ((p c-ptr) (n i64) (o c-ptr) (on i64)) -> i64)
+(extern-c vd-gif-smp "vd_as_gif_sample" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (st i64) (ns i64)) -> i64)
+(extern-c vd-gif-mc "vd_as_gif_median_cut" ((p c-ptr) (pn i64) (pal c-ptr) (paln i64) (sc c-ptr) (scn i64)) -> i64)
+(extern-c vd-gif-lut "vd_as_gif_lut" ((pal c-ptr) (paln i64) (ws c-ptr) (wsn i64)) -> i64)
+(extern-c vd-gif-dth "vd_as_gif_dither" ((fr c-ptr) (frn i64) (ws c-ptr) (wsn i64) (wh i64)) -> i64)
+(extern-c vd-blit "vd_as_filmstrip_blit" ((st c-ptr) (stn i64) (sr c-ptr) (srn i64) (cg c-ptr) (cgn i64)) -> i64)
+(extern-c vd-classify "vd_as_classify_verb" ((v c-ptr) (n i64) (na i64)) -> i64)
+(extern-c vd-schema "vd_as_verb_schema" ((i i64) (s c-ptr) (n i64) (o c-ptr) (on i64)) -> i64)
+(extern-c vd-kargs "vd_as_pack_kargs" ((i i64) (r c-ptr) (rn i64) (o c-ptr) (on i64) (f i64) (k c-ptr) (kn i64)) -> i64)
+(extern-c vd-lt-cache "vd_as_lt_cache_plan" ((k c-ptr) (kn i64) (q c-ptr) (qn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c vd-film "vd_as_filmstrip_plan" ((c c-ptr) (cn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c jag-plan "jag_as_plan" ((rq c-ptr) (rqn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c jag-ws-alloc "jag_as_ws_alloc_size" ((need i64) (cur i64)) -> i64)
+(extern-c jag-kspec "jag_as_kernel_spec" ((g i64) (i i64) (op i64) (nb c-ptr) (nl i64) (io c-ptr) (il i64)) -> i64)
+(extern-c jag-wstep "jag_as_ws_step" ((w c-ptr) (wl i64) (r c-ptr) (rl i64) (u c-ptr) (ul i64) (io c-ptr) (il i64)) -> i64)
+(extern-c jag-cverb "jag_as_classify_verb" ((v c-ptr) (vl i64) (na i64)) -> i64)
+(extern-c jag-bsteps "jag_as_build_steps" ((f c-ptr) (fl i64) (ws i64) (pr c-ptr) (prl i64) (st c-ptr) (stl i64)) -> i64)
+(extern-c jag-opt "jag_as_match_opt_key" ((k c-ptr) (kn i64) (vid i64)) -> i64)
+(extern-c dn-moe "dn_as_parse_moe_tensor" ((p c-ptr) (n i64) (ly i64) (e i64)) -> i64)
+
+;; One check. A failure stops the driver with the name of the case that broke.
+(def- chk! ((msg str) (ok bool)) -> bool !io
+  (if ok t (error (cat "W2E_HOST_FAIL: " msg))))
+
+;; Record an allocation so main can free it. Buffers stay separate allocations, which is what lets
+;; Memcheck see a one-byte overrun, and nothing has to track its own lifetime.
+(def- reg! ((p int)) -> int !ffi
+  (let ((n (word 1)))
+    (if (fx>= n 65536) (error "allocation registry full"))
+    (ffi-write-ptr (word 0) (fx* n 8) p)
+    (word-set 1 (fx+ n 1))
+    p))
+
+;; Zeroed allocation of n bytes, registered for cleanup.
+(def- xcalloc ((n i64)) -> int !ffi
+  (let ((p (c-calloc 1 n))) (if (= p 0) (error "W2E_HOST_FAIL: allocation") (reg! p))))
+
+;; Uninitialized allocation, for the buffers a test fills completely.
+(def- xmalloc ((n i64)) -> int !ffi
+  (let ((p (c-malloc n))) (if (= p 0) (error "W2E_HOST_FAIL: allocation") (reg! p))))
+
+;; Copy bytes i..n of s into p.
+(def- put-str! ((p int) (s str) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) n (progn (ffi-write-u8 p i (byte s i)) (put-str! p s (fx+ i 1) n))))
+
+;; A NUL-terminated copy of s in its own allocation.
+(def- cstr ((s str)) -> int !ffi
+  (let ((p (xcalloc (fx+ (len s) 1)))) (put-str! p s 0 (len s)) p))
+
+;; Fill an argument array from a list of string pointers.
+(def- args-fill! ((p int) (xs (list int)) (i i64)) -> i64 !ffi
+  (if (null xs) i (progn (ffi-write-ptr p (fx* i 8) (car xs)) (args-fill! p (cdr xs) (fx+ i 1)))))
+
+;; A char ** for production, in its own allocation.
+(def- args ((xs (list int))) -> int !ffi
+  (let ((p (xcalloc (fx* (fx+ (length xs) 1) 8)))) (args-fill! p xs 0) p))
+
+;; 64-bit word at a byte offset, as a full integer because pointers and handles need every bit.
+(def- ld ((p int) (o i64)) -> int !ffi (ffi-read-i64 p o))
+;; The same word where the value is a count or an offset that fits a fixnum.
+(def- ldn ((p int) (o i64)) -> i64 !ffi (ffi-read-i64-fx p o))
+;; Store a 64-bit word, returning the base so setup can read in sequence.
+(def- sto ((p int) (o i64) (v int)) -> int !ffi (ffi-write-i64 p o v) p)
+;; 32-bit field.
+(def- ldi ((p int) (o i64)) -> i64 !ffi (ffi-read-i32 p o))
+;; Store a 32-bit field.
+(def- stoi ((p int) (o i64) (v int)) -> int !ffi (ffi-write-i32 p o v) p)
+;; Boolean field, as 0 or 1.
+(def- ldb ((p int) (o i64)) -> i64 !ffi (ffi-read-u8 p o))
+;; Store a boolean or byte field.
+(def- stb ((p int) (o i64) (v int)) -> int !ffi (ffi-write-u8 p o (mod v 256)) p)
+
+;; RtState pieces. The suite reads RtState offsets from debug information, and each cu field below is relative to it.
+(def- cu ((st int)) -> int (+ st (lay-cu)))
+;; Slot i of a state; slots are 224 bytes each.
+(def- slot ((st int) (i i64)) -> int (+ (+ st (lay-slots)) (fx* i (lay-slot))))
+;; Captured-graph record i, at 2344 bytes each.
+(def- cgraph ((st int) (i i64)) -> int (+ (+ st (lay-cgraphs)) (fx* i (lay-cgraph))))
+;; A fresh production state. It is 19 MB, mostly the slot table.
+(def- new-state () -> int !ffi (xcalloc (lay-state)))
+
+;; Mark a slot as a live CUDA tensor, the way the daemon would have left it.
+(def- mk-slot! ((st int) (i i64) (dt i64) (numel i64) (ptr int)) -> int !ffi
+  (let ((s (slot st i)))
+    (c-memset s 0 224)
+    (stb s 0 1) (sto s 8 1) (stoi s 20 dt) (sto s 24 numel)
+    (sto s 32 (* numel (rt-dt-size dt))) (stb s 48 1) (sto s 104 ptr)
+    (rt-handle i 1)))
+
+;; Decimal text for a handle, which is how verbs receive one.
+(def- handle-str ((h int)) -> int !ffi (cstr (str h)))
+
+;; 1 when a C string equals s.
+(def- str-eq ((p int) (s str)) -> bool !ffi (fx= (c-strcmp p (cstr s)) 0))
+;; 1 when a C string contains s.
+(def- str-has ((p int) (s str)) -> bool !ffi (not (= (c-strstr p (cstr s)) 0)))
+;; 1 when a C string starts with s.
+(def- str-pre ((p int) (s str)) -> bool !ffi (fx= (c-strncmp p (cstr s) (len s)) 0))
+
+;; Mix a value into a digest. The multiplier and shift match the other leaf drivers in this tree.
+(def- mix ((h int) (v int)) -> int
+  (let ((x (u64* (u64-xor h v) 1099511628211))) (u64-xor x (u64-shr x 29))))
+
+;; Digest n bytes at p, eight at a time where they fit.
+(def- mix-bytes ((h int) (p int) (i i64) (n i64)) -> int !ffi
+  (cond ((fx<= (fx+ i 8) n) (mix-bytes (mix h (ld p i)) p (fx+ i 8) n))
+        ((fx< i n) (mix-bytes (mix h (ldb p i)) p (fx+ i 1) n))
+        (t h)))

@@ -1,4 +1,4 @@
-#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi --lib-dir tests/ml/runtime_leaves
 ;;; tests/ml/m18_w7b_hybrid_tbe_hstu_fs_test.aln
 ;;; Certification suite for Wave 7B freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_hybrid_tbe_leaves.aln (13 ht_as_* leaves for ext/ml/rt_hybrid_tbe.h)
@@ -13,7 +13,7 @@
 ;;;   2. Fail-closed #error guards on rt_hybrid_tbe.h, rt_hstu_ops.h, and alien_ml_rt.c without W7B define.
 ;;;   3. Direct Pure-Alien C-ABI exhaustive leaf tests + adversarial negative-length / UINT64_MAX checks
 ;;;      covering 22 TBE and planner entrypoints (m68 covers the 9 portable CPU leaves).
-;;;   4. Full host C11 integration harness exercising rt_hybrid_tbe.h + rt_hstu_ops.h under:
+;;;   4. An Alien host driver (w11_pure_drivers/) against production recompiled under:
 ;;;      - GCC -fstack-protector-all -D_FORTIFY_SOURCE=2 -O2 -Wall -Wextra -Werror
 ;;;      - Clang -fsanitize=undefined -fsanitize-trap=undefined -O1 -g -Wall -Wextra -Werror
 ;;;      - Valgrind Memcheck (--leak-check=full, 0 errors, 0 definite/indirect leaks)
@@ -23,10 +23,11 @@
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import w2_leaf_audit :as wa)
-(import ml_ffi_test_helpers :only (fake-cuda-queue-src find-tool))
+(import elf :as elf)
+(import result :as res)
+(import ml_ffi_test_helpers :only (find-tool))
 (import ml_ffi_effect_helpers :only (path-mtime))
 (import ml_ffi_pure_helpers :only (rd-cstr rd-u32-le strip-us))
-(import ml_ffi_str_pure_helpers :only (collect-elf-rt-syms))
 
 ;; Local wrapper for wa/chk! so chk-all! expands cleanly after import-alias resolution.
 (def- chk! ((msg str) (ok bool)) -> bool (wa/chk! msg ok))
@@ -278,21 +279,32 @@
           "ext/ml/kernels/rt_w3_common_leaves.aln" "ext/ml/kernels/build_fs_leaf_obj.aln"
           "ext/ml/kernels/rt_cuda_mods/rt_hstu_ops.aln")))
 
-;; Collects all GLOBAL HIDDEN symbols from readelf -sW lines and fails closed on any non-HIDDEN GLOBAL.
-(def- collect-elf-globals! ((path str) (lines (list str)) (acc (list str))) -> (list str)
-  (if (null lines)
-    acc
-    (let ((toks (s/split-ws (s/trim (car lines)))))
-      (if (and (fx>= (length toks) 8) (equal (nth 4 toks) "GLOBAL") (not (equal (nth 6 toks) "UND")))
-        (let ((vis (nth 5 toks)) (sym (nth 7 toks)))
-          (wa/chk! (cat path " non-HIDDEN GLOBAL: " (car lines)) (equal vis "HIDDEN"))
-          (collect-elf-globals! path (cdr lines) (cons sym acc)))
-        (collect-elf-globals! path (cdr lines) acc)))))
+;; Parses ELF image path, or raises.
+(def- read-elf! ((path str)) -> elf/ElfFile !fs-ro
+  (match (elf/elf-parse (read-file path)) ((res/Ok f) f) ((res/Err e) (error (cat "FAIL: " path ": " e)))))
+
+;; Symbol visibility: 2 is STV_HIDDEN.
+(def- hidden? ((y elf/ElfSym)) -> bool (fx= (fxand (elf/elfsym-other y) 3) 2))
+
+;; Names of the globals among syms from i on. An undefined symbol, a weak one or a global that isn't hidden is an error.
+(def- elf-globals! ((path str) (syms (vec elf/ElfSym)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len syms)) acc
+    (let* ((y (at syms i)) (nm (elf/elfsym-name y)) (bind (elf/elfsym-bind y)))
+      (chk-all!
+        ((cat path " has UND: " nm) (not (fx= (elf/elfsym-shndx y) 0)))
+        ((cat path " non-HIDDEN GLOBAL: " nm) (or (fx= bind 0) (and (fx= bind 1) (hidden? y)))))
+      (elf-globals! path syms (fx+ i 1) (if (fx= bind 0) acc (cons nm acc))))))
+
+;; Checks that ELF object path has no relocations and exports exactly the hidden globals want. Symbol 0 is always empty.
+(def- audit-elf64! ((path str) (want (list str))) -> bool !fs-ro
+  (let ((f (read-elf! path)))
+    (wa/chk! (cat path " has relocs") (fx= (len (elf/elffile-relas f)) 0))
+    (verify-exact-sym-set! (cat path " ELF64") (elf-globals! path (elf/elffile-symtab f) 1 nil) want)))
 
 ;; Match the W7B batch: only the portable tiles opt into FP/SIMD; integer leaves use the W3 prelude.
-;; Returns (out-o . audited-p) so callers report exact ELF64 vs Mach-O64 census coverage honestly.
+;; Audits the object and returns its path.
 (def- build-and-audit-target! ((tmp str) (src str) (stem str) (want (list str))
-                               (tgt str) (fmt str)) -> (pair str bool) (!io !fs-ro !exec)
+                               (tgt str) (fmt str)) -> str (!io !fs-ro !exec)
   (let* ((ar (find-tool "alien-run"))
          (al (find-tool "alien"))
          (vf (find-tool "alien-ir-verify"))
@@ -304,25 +316,8 @@
                                        "--target" tgt "--format" fmt
                                        "--out" out-o "--alien" al "--verifier" vf) flags) "")))
     (wa/chk! (cat "build " out-o ": " (at r 1) (at r 2)) (fx= (at r 0) 0))
-    (let ((audited
-            (if (equal fmt "elf64")
-              (let ((nm (sh/which "nm")) (re (sh/which "readelf")))
-                (if (not (and (stringp nm) (stringp re)))
-                  (progn (print (cat "[SKIP] ELF64 symbol/reloc census on " out-o ": nm or readelf not found")) nil)
-                  (let* ((nu (sh/exec-cmd (list (str nm) "-u" out-o) ""))
-                         (rr (sh/exec-cmd (list (str re) "-r" out-o) ""))
-                         (sr (sh/exec-cmd (list (str re) "-sW" out-o) "")))
-                    (chk-all!
-                      ((cat out-o " has UND: " (at nu 1))
-                       (and (fx= (at nu 0) 0) (fx= (len (s/trim (at nu 1))) 0)))
-                      ((cat out-o " has relocs: " (at rr 1))
-                       (and (fx= (at rr 0) 0) (s/contains (at rr 1) "no relocations")))
-                      ((cat "readelf -sW " out-o) (fx= (at sr 0) 0)))
-                    (verify-exact-sym-set! (cat out-o " ELF64")
-                      (collect-elf-globals! out-o (s/split-lines (at sr 1)) nil) want)
-                    t)))
-              (progn (audit-macho64! out-o want) t))))
-      (cons out-o audited))))
+    (if (equal fmt "elf64") (audit-elf64! out-o want) (audit-macho64! out-o want))
+    out-o))
 
 ;; Verifies every expected symbol is in loc-m and absent from dyn-m.
 (def- assert-present-no-leak! ((path str) (syms (list str)) (loc-m (map str bool)) (dyn-m (map str bool))) -> bool
@@ -334,6 +329,12 @@
         ((cat path " leaked dynsym " k) (not (get-or dyn-m k nil))))
       (assert-present-no-leak! path (cdr syms) loc-m dyn-m))))
 
+;; Names of the defined symbols among syms from i on that keep accepts.
+(def- defined-names ((syms (vec elf/ElfSym)) (i i64) (keep (fn (elf/ElfSym) bool)) (acc (map str bool))) -> (map str bool)
+  (if (fx>= i (len syms)) acc
+    (let ((y (at syms i)))
+      (defined-names syms (fx+ i 1) keep (if (and (not (fx= (elf/elfsym-shndx y) 0)) (keep y)) (put acc (elf/elfsym-name y) t) acc)))))
+
 ;; Collects defined symbol names from Darwin nm output (stripping leading '_').
 (def- collect-mac-nm-syms ((lines (list str)) (acc (map str bool))) -> (map str bool)
   (if (null lines)
@@ -344,31 +345,28 @@
 ;; Audits one built runtime artifact (alien-ml-rt or libalien_ml_rt.{so,dylib}) with tool preflights and exact bindings.
 (def- audit-one-artifact! ((path str) (is-so bool) (is-darwin bool) (all-syms (list str))) -> bool (!io !fs-ro !exec)
   (wa/chk! (cat path " is older than Wave 7B/prelude sources (rebuild required)") (not (artifact-stale-p path)))
-  (let ((nm (sh/which "nm")) (re (sh/which "readelf")))
-    (cond
-      (is-darwin
-       (if (not (stringp nm))
-         (progn (print (cat "[SKIP] Runtime artifact symbol audit on " path ": nm not found")) t)
-         (let* ((rd (sh/exec-cmd (list (str nm) "-gU" "-j" path) ""))
-                (ra (sh/exec-cmd (list (str nm) "-U" "-j" path) "")))
-           (chk-all!
-             ((cat "dynamic nm failed on " path ": " (at rd 2)) (fx= (at rd 0) 0))
-             ((cat "defined nm failed on " path ": " (at ra 2)) (fx= (at ra 0) 0)))
-           (assert-present-no-leak! path all-syms
-             (collect-mac-nm-syms (s/split-lines (at ra 1)) (map))
-             (collect-mac-nm-syms (s/split-lines (at rd 1)) (map)))
-           (print (cat "[OK] Artifact freshness + 31/31 local presence + 0/31 leaked dynsyms verified on " path))
-           t)))
-      ((not (and (stringp nm) (stringp re)))
-       (progn (print (cat "[SKIP] Runtime artifact symbol audit on " path ": nm or readelf not found")) t))
-      (t
-       (let* ((rs (sh/exec-cmd (list (str re) "-sW" path) ""))
-              (_rc (wa/chk! (cat "readelf -sW failed on " path ": " (at rs 2)) (fx= (at rs 0) 0)))
-              (maps (collect-elf-rt-syms (s/split-lines (at rs 1)) 0 is-so (map) (map))))
-         (assert-present-no-leak! path all-syms (car maps) (cdr maps))
-         (print (cat "[OK] Fresh " path ": 31/31 " (if is-so "LOCAL" "GLOBAL HIDDEN")
-                     " in .symtab, 0/31 in .dynsym (version-stripped)"))
-         t)))))
+  (if is-darwin
+    (let ((nm (sh/which "nm")))
+      (if (not (stringp nm))
+        (progn (print (cat "[SKIP] Runtime artifact symbol audit on " path ": nm not found")) t)
+        (let* ((rd (sh/exec-cmd (list (str nm) "-gU" "-j" path) ""))
+               (ra (sh/exec-cmd (list (str nm) "-U" "-j" path) "")))
+          (chk-all!
+            ((cat "dynamic nm failed on " path ": " (at rd 2)) (fx= (at rd 0) 0))
+            ((cat "defined nm failed on " path ": " (at ra 2)) (fx= (at ra 0) 0)))
+          (assert-present-no-leak! path all-syms
+            (collect-mac-nm-syms (s/split-lines (at ra 1)) (map))
+            (collect-mac-nm-syms (s/split-lines (at rd 1)) (map)))
+          (print (cat "[OK] Artifact freshness + 31/31 local presence + 0/31 leaked dynsyms verified on " path))
+          t)))
+    ;; The linker makes a hidden symbol local in a shared library and in a position-independent executable.
+    (let* ((f (read-elf! path))
+           (bound (lambda ((y elf/ElfSym)) -> bool
+                    (or (fx= (elf/elfsym-bind y) 0) (and (not is-so) (fx= (elf/elfsym-bind y) 1) (hidden? y))))))
+      (assert-present-no-leak! path all-syms (defined-names (elf/elffile-symtab f) 0 bound (map))
+        (defined-names (elf/elffile-dynsym f) 0 (lambda ((y elf/ElfSym)) -> bool t) (map)))
+      (print (cat "[OK] Fresh " path ": 31/31 " (if is-so "LOCAL" "LOCAL or GLOBAL HIDDEN") " in .symtab, 0/31 in .dynsym"))
+      t)))
 
 ;; Verifies freshness, exact .symtab bindings, and 0/31 dynsym leaks on alien-ml-rt and libalien_ml_rt.{so,dylib}.
 ;; Clean-checkout safe: reports [SKIP] if artifacts are not built yet; fails closed if present and stale/missing/leaking.
@@ -1014,678 +1012,311 @@
     "  (test-r9-ht!) (test-r11-sol1-ht!) (test-r11-sol2-ht!)"
     "  (print \"W7B_DIRECT_CABI_OK\") 0)"))
 
-;; C11 host integration harness exercising both rt_hybrid_tbe.h and rt_hstu_ops.h end-to-end.
-(def- host-harness-src () -> str
+;; Production, plus only what no object symbol can reach: an always-inline update, the
+;; fork drop and dispatch entry points that compilers clone, and two global addresses.
+(def- prod-wrapper () -> str
   (lines!
-    "#define _GNU_SOURCE"
-    "#include <fenv.h>"
     "#define main alien_ml_rt_disabled_main"
     "#include \"ext/ml/alien_ml_rt.c\""
     "#undef main"
-    "static int ht_call_v(RtState *st, char *pay, char *code, char *msg, char **t) {"
-    "  int n = 0; while (t[n]) ++n; return ht_try_dispatch(st, t[2], t, n, pay, 256, code, msg, 256);"
+    "size_t w7b_ht_update(uint8_t *r, const float *g, size_t d,"
+    "                     int b, float s) {"
+    "  return ht_update(r, g, d, b, s);"
     "}"
-    "#define HT_CALL(st, ...) ht_call_v((st), payload, code, msg, (char *[]){\"V1\", \"1\", __VA_ARGS__, NULL})"
-    "#define HT_OK(rc, ...) do { if (HT_CALL(st, __VA_ARGS__) != 1) return (rc); } while (0)"
-    "static int rt_alloc_str(RtState *st, RtDtype dt, int64_t n, bool zero, char out[32], char *msg) {"
-    "  uint64_t h = 0; int s = rt_alloc_slot_ex(st, dt, n, zero, &h, msg, 256);"
-    "  if (s >= 0) snprintf(out, 32, \"%\" PRIu64, h);"
-    "  return s;"
+    "void w7b_ht_add_row(float *d, const uint8_t *r,"
+    "                    size_t n, int b) {"
+    "  ht_add_row(d, r, n, b);"
     "}"
-    "static int run_hybrid_tbe_checks(RtState *st) {"
-    "  char payload[256] = {0}, code[64] = {0}, msg[256] = {0}, tid[32], s_id[32], s_off[32], s_gr[32];"
-    "  HT_OK(1, \"HYBRID_TBE_CREATE\", \"16\", \"8\", \"4\", \"f32\", \"ram\", \"-\", \"-\");"
-    "  snprintf(tid, sizeof(tid), \"%s\", payload);"
-    "  int id_s = rt_alloc_str(st, DT_I64, 5, false, s_id, msg);"
-    "  int off_s = rt_alloc_str(st, DT_I32, 3, false, s_off, msg);"
-    "  int gr_s = rt_alloc_str(st, DT_F32, 16, false, s_gr, msg);"
-    "  if (id_s < 0 || off_s < 0 || gr_s < 0) return 2;"
-    "  int64_t *ip = (int64_t *)st->slots[id_s].host_ptr; ip[0] = 2; ip[1] = 5; ip[2] = 2; ip[3] = 7; ip[4] = 9;"
-    "  int32_t *op = (int32_t *)st->slots[off_s].host_ptr; op[0] = 0; op[1] = 3; op[2] = 5;"
-    "  float *gp = (float *)st->slots[gr_s].host_ptr; for (int i = 0; i < 16; ++i) gp[i] = 0.25f * (float)(i + 1);"
-    "  HT_OK(3, \"HYBRID_TBE_FWD\", tid, s_id, s_off, \"1\");"
-    "  HT_OK(4, \"HYBRID_TBE_BWD_ADAGRAD\", tid, s_id, s_off, \"1\", s_gr, \"0.1\", \"1e-6\");"
-    "  if (strcmp(payload, \"4\") != 0) return 5;"
-    "  HT_OK(6, \"HYBRID_TBE_STATS\", tid); if (!strstr(payload, \"hits=4 misses=4\")) return 7;"
-    "  char ztid[96]; memset(ztid, '0', 60); snprintf(ztid + 60, sizeof(ztid) - 60, \"%s\", tid);"
-    "  HT_OK(12, \"HYBRID_TBE_STATS\", ztid); if (!strstr(payload, \"hits=4 misses=4\")) return 13;"
-    "  /* R6 M1-Opus: HYBRID_TBE_PREFETCH (has_os=0, uninit malloc storage) under Valgrind Memcheck -> 0 errors. */"
-    "  HT_OK(20, \"HYBRID_TBE_PREFETCH\", tid, s_id);"
-    "#if defined(__SSE2__)"
-    "  /* R7 M4-Sol: FTZ=1, DAZ=0 BWD bit-exact parity on bag=1 negative subnormal gradient (0x00000000). */"
-    "  {"
-    "    char ftid[32], sfi[32], sfo[32], sfg[32];"
-    "    HT_OK(21, \"HYBRID_TBE_CREATE\", \"16\", \"8\", \"4\", \"f32\", \"ram\", \"-\", \"-\");"
-    "    snprintf(ftid, sizeof(ftid), \"%s\", payload);"
-    "    HtTable *ft = ht_find(st->hybrid_tbe_state, strtoull(ftid, NULL, 10)); if (!ft) return 22;"
-    "    memset(ft->weights.ptr, 0, ft->weights.bytes);"
-    "    int fi_s = rt_alloc_str(st, DT_I32, 2, false, sfi, msg), fo_s = rt_alloc_str(st, DT_I32, 3, false, sfo, msg);"
-    "    int fg_s = rt_alloc_str(st, DT_F32, 16, false, sfg, msg); if (fi_s < 0 || fo_s < 0 || fg_s < 0) return 23;"
-    "    int32_t *fip = (int32_t *)st->slots[fi_s].host_ptr, *fop = (int32_t *)st->slots[fo_s].host_ptr;"
-    "    fip[0] = 0; fip[1] = 1; fop[0] = 0; fop[1] = 1; fop[2] = 2;"
-    "    uint32_t neg_sub = 0x80000001u; float *fgp = (float *)st->slots[fg_s].host_ptr;"
-    "    for (int i = 0; i < 16; ++i) memcpy(&fgp[i], &neg_sub, 4);"
-    "    unsigned saved_csr = _mm_getcsr(); _mm_setcsr((saved_csr | 0x8000u) & ~0x0040u);"
-    "    volatile float fz = 0.0f, fs = fgp[0]; float fprobe = fz + fs * 1.0f; uint32_t fpb = 0; memcpy(&fpb, &fprobe, 4);"
-    "    int br = HT_CALL(st, \"HYBRID_TBE_BWD_ADAGRAD\", ftid, sfi, sfo, \"1\", sfg, \"1.0\", \"1e-6\");"
-    "    int flr = HT_CALL(st, \"HYBRID_TBE_FLUSH\", ftid); _mm_setcsr(saved_csr);"
-    "    uint32_t w0 = 1u, a0 = 1u; memcpy(&w0, ft->weights.ptr, 4); memcpy(&a0, ft->accum.ptr, 4);"
-    "    int frr = HT_CALL(st, \"HYBRID_TBE_FREE\", ftid);"
-    "    if (br != 1 || flr != 1 || frr != 1 || (fpb == 0u && (w0 != 0u || a0 != 0u))) return 24;"
-    "  }"
-    "  /* R8 L1-Opus: ht_bwd_row with grad=+0 & weight=sNaN (0x7fa00001) MUST NOT raise FE_INVALID or quiet sNaN. */"
-    "  {"
-    "    HtTable st_t = {0}; st_t.dim = 8; st_t.stride = 36; uint8_t srow[36] = {0};"
-    "    uint32_t sn = 0x7fa00001u, one = 0x3f800000u, z = 0u, b0 = 0, b2 = 0, b5 = 0; float sg[8];"
-    "    for (int i = 0; i < 8; ++i) {"
-    "      bool is_s = (i == 0 || i == 2 || i == 5); memcpy(srow + 4 * i, is_s ? &sn : &one, 4);"
-    "      if (is_s) memcpy(&sg[i], &z, 4); else sg[i] = 0.25f;"
-    "    }"
-    "    feclearexcept(FE_ALL_EXCEPT); ht_bwd_row(&st_t, srow, sg, 0.1f, 1e-6f);"
-    "    memcpy(&b0, srow, 4); memcpy(&b2, srow + 8, 4); memcpy(&b5, srow + 20, 4);"
-    "    if (fetestexcept(FE_INVALID) != 0 || b0 != sn || b2 != sn || b5 != sn) return 25;"
-    "  }"
-    "#endif"
-    "  /* R9 H1: cap=2 & cap=3 repeated single-row PREFETCH + FWD + BWD must never brick the table with 0x80. */"
-    "  for (int ccap = 2; ccap <= 3; ++ccap) {"
-    "    char sc[8], stid[32], ssi[32], sso[32]; snprintf(sc, sizeof(sc), \"%d\", ccap);"
-    "    HT_OK(26, \"HYBRID_TBE_CREATE\", \"16\", \"8\", sc, \"f32\", \"ram\", \"-\", \"-\"); snprintf(stid, sizeof(stid), \"%s\", payload);"
-    "    int si_s = rt_alloc_str(st, DT_I32, 1, false, ssi, msg), so_s = rt_alloc_str(st, DT_I32, 2, false, sso, msg);"
-    "    if (si_s < 0 || so_s < 0) return 27;"
-    "    ((int32_t *)st->slots[so_s].host_ptr)[0] = 0; ((int32_t *)st->slots[so_s].host_ptr)[1] = 1;"
-    "    for (int rep = 0; rep < 3; ++rep) {"
-    "      ((int32_t *)st->slots[si_s].host_ptr)[0] = 3 + rep;"
-    "      HT_OK(28, \"HYBRID_TBE_PREFETCH\", stid, ssi); HT_OK(29, \"HYBRID_TBE_FWD\", stid, ssi, sso, \"1\");"
-    "    }"
-    "    HT_OK(30, \"HYBRID_TBE_FREE\", stid);"
-    "  }"
-    "  HT_OK(8, \"HYBRID_TBE_FLUSH\", tid); HT_OK(9, \"HYBRID_TBE_FREE\", tid);"
-    "  if (HT_CALL(st, \"HYBRID_TBE_STATS\", tid) != -1) return 10;"
-    "  if (strcmp(code, \"ERR_STALE_HANDLE\") != 0) return 11;"
-    "  /* R4 M1: unrelated H* verb returns 0 without touching args; capture precedes arg packing on HYBRID_TBE_*. */"
-    "  char big_arg[1024]; memset(big_arg, '9', sizeof(big_arg) - 1); big_arg[sizeof(big_arg) - 1] = 0;"
-    "  code[0] = 0; msg[0] = 0;"
-    "  if (HT_CALL(st, \"HSTU_UNRELATED_OP\", big_arg, big_arg) != 0) return 14;"
-    "  if (code[0] != 0) return 15;"
-    "  st->cu.is_capturing = true;"
-    "  if (HT_CALL(st, \"HYBRID_TBE_STATS\", big_arg) != -1) return 16;"
-    "  if (strcmp(code, \"ERR_CAPTURE\") != 0) return 17;"
-    "  if (HT_CALL(st, \"HYBRID_TBE_NO_SUCH\", big_arg) != -1) return 18;"
-    "  if (strcmp(code, \"ERR_PARSE\") != 0) return 19;"
-    "  st->cu.is_capturing = false; return 0;"
+    "void w7b_ht_fork_drop(RtState *st) {"
+    "  rt_hybrid_tbe_fork_drop(st);"
+    "}"
+    "void *w7b_nccl_p2p(void) {"
+    "  return &g_nccl_p2p;"
+    "}"
+    "void *w7b_dist_groups(void) {"
+    "  return g_dist_groups;"
+    "}"
+    "int w7b_ht_call(RtState *st, const char *v, char **t, int n,"
+    "                char *p, char *ec, char *eb) {"
+    "  return ht_try_dispatch(st, v, t, n, p, 256, ec, eb, 256);"
     "}"))
 
-;; C11 R10 C1 + R11 Sol#3 end-to-end daemon regressions (RAM PREFETCH [1]->[2,1] cap=4/64 + private-dir rw-backed FWD).
-(def- host-harness-r10-src () -> str
+;; Layout check 1, one assertion per line.
+(def- layout-check-1 () -> str
+  (string-join (list
+    "#define main alien_ml_rt_disabled_main"
+    "#include \"ext/ml/alien_ml_rt.c\""
+    "#undef main"
+    "#define O(s,f,v) _Static_assert(offsetof(s,f)==v,#s \".\" #f)"
+    "#define S(s,v) _Static_assert(sizeof(s)==v,#s)"
+    "S(RtSlot,224);"
+    "O(RtSlot,in_use,0);"
+    "O(RtSlot,nbytes,32);"
+    "O(RtSlot,host_ptr,96);"
+    "O(RtSlot,dev_ptr,104);"
+    "S(CudaPoolEntry,24);"
+    "O(CudaApi,loaded,8);"
+    "O(CudaApi,stream,24);"
+    "O(CudaApi,cuMemAlloc_v2,72);"
+    "O(CudaApi,cuMemFree_v2,80);"
+    "O(CudaApi,cuMemcpyHtoD_v2,88);"
+    "O(CudaApi,cuMemcpyDtoH_v2,96);"
+    "O(CudaApi,cuModuleLoadDataEx,104);"
+    "O(CudaApi,cuModuleGetFunction,112);"
+    "O(CudaApi,cuModuleUnload,120);"
+    "O(CudaApi,cuLaunchKernel,128);"
+    "O(CudaApi,cuStreamCreate,136);"
+    "O(CudaApi,cuStreamSynchronize,144);"
+    "O(CudaApi,cuStreamDestroy_v2,152);"
+    "O(CudaApi,cuEventCreate,160);"
+    "O(CudaApi,cuEventRecord,168);"
+    "O(CudaApi,cuEventSynchronize,176);"
+    "O(CudaApi,cuEventDestroy_v2,184);"
+    "O(CudaApi,cuMemcpyHtoDAsync_v2,296);") "\n"))
+
+;; Layout check 2, one assertion per line.
+(def- layout-check-2 () -> str
+  (string-join (list
+    "#define main alien_ml_rt_disabled_main"
+    "#include \"ext/ml/alien_ml_rt.c\""
+    "#undef main"
+    "#define O(s,f,v) _Static_assert(offsetof(s,f)==v,#s \".\" #f)"
+    "#define S(s,v) _Static_assert(sizeof(s)==v,#s)"
+    "O(CudaApi,cuMemcpyDtoHAsync_v2,304);"
+    "O(CudaApi,cuMemcpyDtoDAsync_v2,312);"
+    "O(CudaApi,is_capturing,481);"
+    "S(RtCudaStreamsState,3488);"
+    "O(RtCudaStreamsState,syms_loaded,0);"
+    "O(RtCudaStreamsState,cuStreamWaitEvent,24);"
+    "O(RtCudaStreamsState,cuMemHostAlloc,32);"
+    "O(RtCudaStreamsState,cuMemFreeHost,40);"
+    "S(HtTable,224);"
+    "O(HtTable,meta,16);"
+    "O(HtTable,dim,64);"
+    "O(HtTable,stride,68);"
+    "O(HtTable,weight_bytes,72);"
+    "O(HtTable,bf16,76);"
+    "O(HtTable,weights,80);"
+    "O(HtTable,accum,120);"
+    "O(HtTable,slots,160);"
+    "O(HtTable,cpu_cache,176);"
+    "O(HtMeta,hits,0);"
+    "O(HtMeta,misses,8);"
+    "O(HtMeta,head,40);"
+    "S(HtRow,32);"
+    "S(struct HtState,14448);"
+    "O(struct HtState,transfer,14384);") "\n"))
+
+;; Layout check 3, one assertion per line.
+(def- layout-check-3 () -> str
+  (string-join (list
+    "#define main alien_ml_rt_disabled_main"
+    "#include \"ext/ml/alien_ml_rt.c\""
+    "#undef main"
+    "#define O(s,f,v) _Static_assert(offsetof(s,f)==v,#s \".\" #f)"
+    "#define S(s,v) _Static_assert(sizeof(s)==v,#s)"
+    "O(struct HtState,event_query,14440);"
+    "S(HtUnique,32);"
+    "S(HtBatch,816);"
+    "O(HtBatch,n,0);"
+    "O(HtBatch,bags,4);"
+    "O(HtBatch,used,8);"
+    "O(HtBatch,unique,16);"
+    "O(HtBatch,offsets,544);"
+    "S(HtCpu,48);"
+    "O(HtCpu,t,0);"
+    "O(HtCpu,b,8);"
+    "O(HtCpu,links,16);"
+    "O(HtCpu,io,24);"
+    "O(HtCpu,lr,32);"
+    "O(HtCpu,eps,36);"
+    "O(HtCpu,mean,40);"
+    "S(RtDistGroup,1600);"
+    "O(RtDistGroup,active,0);"
+    "O(RtDistGroup,is_nccl,2);"
+    "O(RtDistGroup,rank,8);"
+    "O(RtDistGroup,world_size,12);"
+    "O(RtDistGroup,owner,376);"
+    "S(RtNcclP2pApi,728);"
+    "O(RtNcclP2pApi,ncclSend,8);") "\n"))
+
+;; Layout check 4, one assertion per line.
+(def- layout-check-4 () -> str
+  (string-join (list
+    "#define main alien_ml_rt_disabled_main"
+    "#include \"ext/ml/alien_ml_rt.c\""
+    "#undef main"
+    "#define O(s,f,v) _Static_assert(offsetof(s,f)==v,#s \".\" #f)"
+    "#define S(s,v) _Static_assert(sizeof(s)==v,#s)"
+    "O(RtNcclP2pApi,ncclRecv,16);"
+    "#include <fenv.h>"
+    "#if defined(__x86_64__) && defined(__GLIBC__)"
+    "_Static_assert(offsetof(fenv_t,__mxcsr)==28,\"fenv mxcsr\");"
+    "#endif") "\n"))
+
+;; The emitted HSTU ABI header in the same translation unit as the handwritten declarations.
+(def- abi-check () -> str
   (lines!
-    "static int r10_chk_fwd(RtState *st, char *rtid, char *ai, char *ao, int bags, float w0, float w1, int brc) {"
-    "  char payload[256] = {0}, code[64] = {0}, msg[256] = {0};"
-    "  HT_OK(brc, \"HYBRID_TBE_FWD\", rtid, ai, ao, \"0\");"
-    "  RtSlot *os = rt_lookup_handle(st, strtoull(payload, NULL, 10)); if (!os) return brc + 1;"
-    "  const float *fp = (const float *)os->host_ptr; int rc = 0;"
-    "  for (int j = 0; j < 8; ++j) if (fp[j] != w0 || (bags == 2 && fp[8 + j] != w1)) rc = brc + 2;"
-    "  rt_free_slot_idx(st, (int)(os - st->slots)); return rc;"
-    "}"
-    "static int run_hybrid_tbe_r10_c1_checks(RtState *st, const char *td) {"
-    "  if (!td || !td[0]) return 39;"
-    "  char payload[256] = {0}, code[64] = {0}, msg[256] = {0};"
-    "  /* RAM cap=4 and cap=64: PREFETCH [1] then PREFETCH [2, 1] (unique=[tail, head]) MUST succeed. */"
-    "  const char *caps[2] = {\"4\", \"64\"};"
-    "  for (int ci = 0; ci < 2; ++ci) {"
-    "    char tid[32], a1[32], a2[32];"
-    "    HT_OK(40, \"HYBRID_TBE_CREATE\", \"128\", \"8\", (char *)caps[ci], \"f32\", \"ram\", \"-\", \"-\");"
-    "    snprintf(tid, sizeof(tid), \"%s\", payload);"
-    "    int s1 = rt_alloc_str(st, DT_I32, 1, false, a1, msg), s2 = rt_alloc_str(st, DT_I32, 2, false, a2, msg);"
-    "    if (s1 < 0 || s2 < 0) return 41;"
-    "    ((int32_t *)st->slots[s1].host_ptr)[0] = 1;"
-    "    ((int32_t *)st->slots[s2].host_ptr)[0] = 2; ((int32_t *)st->slots[s2].host_ptr)[1] = 1;"
-    "    HT_OK(42, \"HYBRID_TBE_PREFETCH\", tid, a1); HT_OK(43, \"HYBRID_TBE_PREFETCH\", tid, a2); HT_OK(44, \"HYBRID_TBE_FREE\", tid);"
-    "    rt_free_slot_idx(st, s1); rt_free_slot_idx(st, s2);"
-    "  }"
-    "  /* File rw-backed cap=4 (rows 0..15 filled with r): warm [1..4], FWD [5,4]->[5,4], FWD [1]->1, FWD [1,2,3]->6. */"
-    "  char wp[512], ap[512]; int nw = snprintf(wp, sizeof(wp), \"%s/w7b_r10_w_%d.bin\", td, (int)getpid());"
-    "  int na = snprintf(ap, sizeof(ap), \"%s/w7b_r10_a_%d.bin\", td, (int)getpid());"
-    "  if (nw <= 0 || nw >= (int)sizeof(wp) || na <= 0 || na >= (int)sizeof(ap)) return 45;"
-    "  FILE *fw = fopen(wp, \"wb\"), *fa = fopen(ap, \"wb\");"
-    "  if (!fw || !fa) { if (fw) fclose(fw); if (fa) fclose(fa); return 45; }"
-    "  for (int r = 0; r < 16; ++r) { float v = (float)r, z = 0.0f; for (int j = 0; j < 8; ++j) fwrite(&v, 4, 1, fw); fwrite(&z, 4, 1, fa); }"
-    "  fclose(fw); fclose(fa); setenv(\"ALIEN_ML_PATH_ROOTS\", td, 1);"
-    "  if (HT_CALL(st, \"HYBRID_TBE_CREATE\", \"16\", \"8\", \"4\", \"f32\", \"rw\", wp, ap) != 1) { unlink(wp); unlink(ap); return 46; }"
-    "  char rtid[32], ai1[32], ao1[32], ai2[32], ao2[32], ai3[32], ao3[32]; snprintf(rtid, sizeof(rtid), \"%s\", payload);"
-    "  int si1 = rt_alloc_str(st, DT_I32, 1, false, ai1, msg), so1 = rt_alloc_str(st, DT_I32, 2, false, ao1, msg);"
-    "  int si2 = rt_alloc_str(st, DT_I32, 2, false, ai2, msg), so2 = rt_alloc_str(st, DT_I32, 3, false, ao2, msg);"
-    "  int si3 = rt_alloc_str(st, DT_I32, 3, false, ai3, msg), so3 = rt_alloc_str(st, DT_I32, 2, false, ao3, msg);"
-    "  if (si1 < 0 || so1 < 0 || si2 < 0 || so2 < 0 || si3 < 0 || so3 < 0) { unlink(wp); unlink(ap); return 47; }"
-    "  int32_t *o1 = (int32_t *)st->slots[so1].host_ptr, *o2 = (int32_t *)st->slots[so2].host_ptr, *o3 = (int32_t *)st->slots[so3].host_ptr;"
-    "  o1[0] = 0; o1[1] = 1; o2[0] = 0; o2[1] = 1; o2[2] = 2; o3[0] = 0; o3[1] = 3;"
-    "  int rc = 0;"
-    "  for (int r = 1; r <= 4 && rc == 0; ++r) {"
-    "    ((int32_t *)st->slots[si1].host_ptr)[0] = r;"
-    "    if (HT_CALL(st, \"HYBRID_TBE_FWD\", rtid, ai1, ao1, \"0\") != 1) rc = 48;"
-    "    else { RtSlot *os = rt_lookup_handle(st, strtoull(payload, NULL, 10)); if (os) rt_free_slot_idx(st, (int)(os - st->slots)); }"
-    "  }"
-    "  if (rc == 0) {"
-    "    int32_t *p2 = (int32_t *)st->slots[si2].host_ptr; p2[0] = 5; p2[1] = 4;"
-    "    rc = r10_chk_fwd(st, rtid, ai2, ao2, 2, 5.0f, 4.0f, 49);"
-    "  }"
-    "  if (rc == 0) { ((int32_t *)st->slots[si1].host_ptr)[0] = 1; rc = r10_chk_fwd(st, rtid, ai1, ao1, 1, 1.0f, 0.0f, 52); }"
-    "  if (rc == 0) {"
-    "    int32_t *p3 = (int32_t *)st->slots[si3].host_ptr; p3[0] = 1; p3[1] = 2; p3[2] = 3;"
-    "    rc = r10_chk_fwd(st, rtid, ai3, ao3, 1, 6.0f, 0.0f, 55);"
-    "  }"
-    "  HT_CALL(st, \"HYBRID_TBE_FREE\", rtid);"
-    "  int fs[6] = {si1, so1, si2, so2, si3, so3}; for (int i = 0; i < 6; ++i) rt_free_slot_idx(st, fs[i]);"
-    "  unlink(wp); unlink(ap); return rc;"
-    "}"))
+    "#define main alien_ml_rt_disabled_main"
+    "#include \"ext/ml/alien_ml_rt.c\""
+    "#undef main"
+    "#include \"hstu_abi.h\""))
 
-;; C11 R11 Sol#1 end-to-end LRU eviction order parity on >64-probe SplitMix64 descending batch (cap=128).
-(def- host-harness-r11-src () -> str
-  (lines!
-    "static uint64_t w7b_sm64(uint64_t x) {"
-    "  x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9); x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);"
-    "  return x ^ (x >> 31);"
-    "}"
-    "static int run_hybrid_tbe_r11_sol1_check(RtState *st) {"
-    "  char payload[256] = {0}, code[64] = {0}, msg[256] = {0}, tid[32], a1[32], a2[32], a3[32], a4[32];"
-    "  HT_OK(60, \"HYBRID_TBE_CREATE\", \"30000\", \"8\", \"128\", \"f32\", \"ram\", \"-\", \"-\"); snprintf(tid, sizeof(tid), \"%s\", payload);"
-    "  HtTable *tbl = ht_find(st->hybrid_tbe_state, strtoull(tid, NULL, 10)); if (!tbl) return 61;"
-    "  int s1 = rt_alloc_str(st, DT_I64, 65, false, a1, msg), s2 = rt_alloc_str(st, DT_I64, 64, false, a2, msg);"
-    "  int s3 = rt_alloc_str(st, DT_I64, 1, false, a3, msg), s4 = rt_alloc_str(st, DT_I64, 1, false, a4, msg);"
-    "  if (s1 < 0 || s2 < 0 || s3 < 0 || s4 < 0) return 62;"
-    "  int64_t asc[65]; int got = 0;"
-    "  for (uint64_t k = 1; got < 65; ++k) if ((w7b_sm64(k) & 255u) == 0u) asc[got++] = (int64_t)k;"
-    "  if (asc[0] != 143 || asc[64] != 13726) return 63;"
-    "  int64_t *p1 = (int64_t *)st->slots[s1].host_ptr, *p2 = (int64_t *)st->slots[s2].host_ptr;"
-    "  for (int i = 0; i < 65; ++i) p1[i] = asc[64 - i];"
-    "  for (int i = 0; i < 64; ++i) p2[i] = 20000 + i;"
-    "  ((int64_t *)st->slots[s3].host_ptr)[0] = 13726; ((int64_t *)st->slots[s4].host_ptr)[0] = 143;"
-    "  int rc = 0;"
-    "  if (HT_CALL(st, \"HYBRID_TBE_PREFETCH\", tid, a1) != 1) rc = 64;"
-    "  if (rc == 0 && tbl->slots[tbl->meta.head].key != UINT64_C(143)) rc = 65;"
-    "  if (rc == 0 && HT_CALL(st, \"HYBRID_TBE_PREFETCH\", tid, a2) != 1) rc = 66;"
-    "  uint64_t hits0 = tbl->meta.hits, miss0 = tbl->meta.misses;"
-    "  if (rc == 0 && HT_CALL(st, \"HYBRID_TBE_PREFETCH\", tid, a3) != 1) rc = 67;"
-    "  if (rc == 0 && (tbl->meta.hits != hits0 || tbl->meta.misses != miss0 + 1)) rc = 68;"
-    "  hits0 = tbl->meta.hits; miss0 = tbl->meta.misses;"
-    "  if (rc == 0 && HT_CALL(st, \"HYBRID_TBE_PREFETCH\", tid, a4) != 1) rc = 69;"
-    "  if (rc == 0 && (tbl->meta.hits != hits0 + 1 || tbl->meta.misses != miss0)) rc = 70;"
-    "  HT_CALL(st, \"HYBRID_TBE_FREE\", tid);"
-    "  int fs[4] = {s1, s2, s3, s4}; for (int i = 0; i < 4; ++i) rt_free_slot_idx(st, fs[i]); return rc;"
-    "}"))
+;; Compile flags out of an overlay list, and the objects separately.
+(def- only-flags ((xs (list str))) -> (list str)
+  (cond ((null xs) nil)
+        ((or (s/starts-with (car xs) "-D") (s/starts-with (car xs) "-I"))
+         (cons (car xs) (only-flags (cdr xs))))
+        (t (only-flags (cdr xs)))))
+(def- only-objs ((xs (list str))) -> (list str)
+  (cond ((null xs) nil)
+        ((s/ends-with (car xs) ".o") (cons (car xs) (only-objs (cdr xs))))
+        (t (only-objs (cdr xs)))))
+(def- prod-symbols () -> (list str)
+  (list "ht_find" "ht_zero" "ht_add_grad" "ht_bwd_cpu" "ht_bwd_row"
+        "ht_shutdown" "ht_qexchange" "rt_lookup_handle" "rt_f32_to_bf16"
+        "rt_hstu_scratch_free" "rt_free_slot_idx" "rt_pool_destroy" "rt_host_pool_drain"
+        "rt_alloc_slot_ex" "rt_op_hstu_attn_fwd" "rt_op_hstu_attn_bwd"))
+(def- globalize-args ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (cat "--globalize-symbol=" (car xs)) (globalize-args (cdr xs)))))
+(def- rename-args ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons "--redefine-sym" (cons (cat (car xs) "=w7b_" (car xs)) (rename-args (cdr xs))))))
+;; Run one build step, or raise with its output.
+(def- step! ((label str) (argv (list str))) -> str (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (wa/chk! (cat label " failed: " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
+;; Whether this host has SSE2, which is where the subnormal cases ran before.
+(def- sse2-p () -> bool (!exec)
+  (let ((r (sh/exec-cmd (list "uname" "-m") "")))
+    (or (s/contains (at r 1) "x86_64") (s/contains (at r 1) "amd64"))))
+;; The environment the driver reads.
+(def- driver-env ((tmp str) (sse bool)) -> (list (pair str str))
+  (if sse (list (cons "W7B_TMP" tmp) (cons "W7B_SSE2" "1")) (list (cons "W7B_TMP" tmp))))
 
-;; Bit-exact scalar references for the hybrid CPU row kernels at widths 1..70, f32 and bf16.
-(def- host-harness-vector-src () -> str
-  (lines!
-    "/* Scalar references for the CPU row kernels at every width, so each vector step and tail is covered. */"
-    "static uint32_t vk_bits(uint32_t u) { return (u & 0x7fffffffu) > 0x7f800000u ? 0x7fc00000u : u; }"
-    "static uint32_t vk_get(const uint8_t *row, uint32_t d, bool bf16) {"
-    "  uint32_t u = 0; memcpy(&u, row + (bf16 ? 2u : 4u) * d, bf16 ? 2 : 4); return bf16 ? u << 16 : u;"
-    "}"
-    "static int run_hybrid_vector_checks(void) {"
-    "  static const uint32_t sp[] = {0, 0x80000000u, 0x7f800000u, 0xff800000u, 0x7fc00001u, 0x7f800001u,"
-    "    1u, 0x80000001u, 0x7f7fffffu, 0x3f808000u, 0x3f818000u, 0x00800000u};"
-    "  uint64_t rng = 88172645463325252ull;"
-    "  for (uint32_t dim = 1; dim <= 70; ++dim) for (int it = 0; it < 64; ++it) {"
-    "    bool bf16 = it & 1; HtTable t = {0}; t.dim = dim; t.bf16 = bf16;"
-    "    t.weight_bytes = dim * (bf16 ? 2u : 4u); t.stride = ((t.weight_bytes + 3u) & ~3u) + 4u;"
-    "    uint8_t row[300] = {0}, was[300]; float g[72], sum[72], ref[72], z[72], acc = it % 5 ? 0.25f : 0.0f;"
-    "    for (uint32_t d = 0; d < 72; ++d) {"
-    "      rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;"
-    "      uint32_t u, w = (it & 6) && !(rng & 7) ? sp[(rng >> 8) % 12] : 0u;"
-    "      float a = (float)((int)((rng >> 16) & 1023) - 512) * 0.01f;"
-    "      float b = (rng >> 40) & 1 ? (float)((int)((rng >> 44) & 1023) - 512) * 0.001f : 0.0f;"
-    "      if (w) memcpy(&a, &w, 4);"
-    "      if ((it & 8) && (rng >> 58) > 3) b = rng >> 63 ? -0.0f : 0.0f; /* leave whole vectors idle */"
-    "      g[d] = b; sum[d] = ref[d] = 0.5f * b; z[d] = 7.0f; memcpy(&u, &a, 4);"
-    "      if (d < dim && bf16) { uint16_t h = (uint16_t)(u >> 16); memcpy(row + 2u * d, &h, 2); }"
-    "      else if (d < dim) memcpy(row + 4u * d, &u, 4);"
-    "    }"
-    "    memcpy(row + t.stride - 4, &acc, 4); memcpy(was, row, sizeof(row)); ht_zero(z, dim); ht_add_row(sum, row, dim, bf16);"
-    "    for (uint32_t d = 0; d < 72; ++d) {"
-    "      uint32_t w = d < dim ? vk_get(row, d, bf16) : 0, x, y; float f; memcpy(&f, &w, 4);"
-    "      if (d < dim) ref[d] += f;"
-    "      memcpy(&x, &sum[d], 4); memcpy(&y, &ref[d], 4);"
-    "      if (vk_bits(x) != vk_bits(y) || z[d] != (d < dim ? 0.0f : 7.0f)) return 100;"
-    "      sum[d] = ref[d] = 0.125f;"
-    "    }"
-    "    ht_add_grad(sum, g, dim, 0.3f, 3);"
-    "    for (uint32_t d = 0; d < dim; ++d) for (int j = 0; j < 3; ++j) ref[d] += g[d] * 0.3f;"
-    "    if (memcmp(sum, ref, sizeof(sum))) return 101;"
-    "    ht_bwd_row(&t, row, g, 0.1f, 1e-6f);"
-    "    float ss = 0.0f; for (uint32_t d = 0; d < dim; ++d) ss += g[d] * g[d];"
-    "    acc += ss * (1.0f / (float)dim); float step = 0.1f / (sqrtf(acc) + 1e-6f), got;"
-    "    memcpy(&got, row + t.stride - 4, 4); if (got != acc) return 102;"
-    "    for (uint32_t d = 0; d < dim; ++d) {"
-    "      uint32_t w = vk_get(was, d, bf16), x = vk_get(row, d, bf16); float f; memcpy(&f, &w, 4);"
-    "      if (g[d] == 0.0f) { if (x != w) return 103; continue; }"
-    "      f -= g[d] * step; memcpy(&w, &f, 4); if (bf16) w = (uint32_t)rt_f32_to_bf16(f) << 16;"
-    "      if (vk_bits(x) != vk_bits(w)) return 104;"
-    "    }"
-    "  }"
-    "  /* BF16 rounding ties go to even: with weight 0 and step 1 the update stores -g. */"
-    "  for (uint32_t dim = 1; dim <= 33; ++dim) for (int k = 0; k < 4; ++k) {"
-    "    static const uint32_t in[] = {0xbf808000u, 0xbf818000u, 0xbf808001u, 0xbf817fffu};"
-    "    static const uint16_t want[] = {0x3f80, 0x3f82, 0x3f81, 0x3f81}; uint8_t row[66] = {0}; float g[33];"
-    "    for (uint32_t d = 0; d < dim; ++d) memcpy(&g[d], &in[(d + (uint32_t)k) % 4], 4);"
-    "    uint32_t end = ht_update(row, g, dim, true, 1.0f); if (dim - end > 3) return 106;"
-    "    for (uint32_t d = 0; d < end; ++d) { uint16_t h; memcpy(&h, row + 2 * d, 2); if (h != want[(d + (uint32_t)k) % 4]) return 107; }"
-    "  }"
-    "  /* The smallest subnormal gradient is still active: -2^-149 times 2^20 adds 2^-129 to a zero weight. */"
-    "  for (uint32_t dim = 1; dim <= 33; ++dim) {"
-    "    uint8_t row[66] = {0}; float g[33]; for (uint32_t d = 0; d < dim; ++d) g[d] = -0x1p-149f;"
-    "    size_t end = ht_update(row, g, dim, true, 0x1p20f);"
-    "    for (size_t d = 0; d < end; ++d) { uint16_t h; memcpy(&h, row + 2 * d, 2); if (h != 0x0010) return 108; }"
-    "  }"
-    "#if defined(__SSE2__)"
-    "  /* One row hit by singleton bags adds each gradient unscaled. Under FTZ a multiply would flush the second, subnormal"
-    "   * one: 2^-125 + 2^-127 gives weight -2.5, but -2 if flushed. */"
-    "  for (uint32_t dim = 1; dim <= 33; ++dim) {"
-    "    HtTable t = {0}; t.dim = dim; t.weight_bytes = dim * 4; t.stride = dim * 4 + 4;"
-    "    float cache[34] = {0}, g[66]; HtRow slot[1] = {{0}}; HtUnique u = {0}; uint32_t off[] = {0, 1, 2};"
-    "    HtBatch b; b.n = b.bags = 2; b.used = 1; b.unique = &u; b.offsets = off; t.cpu_cache = cache; t.slots = slot;"
-    "    for (uint32_t d = 0; d < dim; ++d) { g[d] = 0x1p-125f; g[dim + d] = 0x1p-127f; }"
-    "    HtCpu c = {&t, &b, NULL, g, 1.0f, 0x1p-126f, 1};"
-    "    unsigned csr = _mm_getcsr(); _mm_setcsr((csr | 0x8000u) & ~0x40u); ht_bwd_cpu(&c, 0, 1); _mm_setcsr(csr);"
-    "    for (uint32_t d = 0; d < dim; ++d) if (cache[d] != -2.5f) return 105;"
-    "  }"
-    "#endif"
-    "  return 0;"
-    "}"))
-
-;; Fake CUDA driver over queued streams, with host reference kernels and per-call fault injection.
-(def- host-harness-cuda-driver-src () -> str
-  (lines!
-    "#define FD_LOG(...) (void)0"
-    "/* Fake CUDA driver over queued streams. Device memory is host memory; call number g_fd_fail fails. */"
-    "static int g_fd_n, g_fd_fail, g_fd_live;"
-    "static void *g_fd_mem[64];"
-    "#define FD_CALL() do { if (++g_fd_n == g_fd_fail) return (CUresult)700; } while (0)"
-    "static CUresult fd_take(void **out, size_t n) {"
-    "  FD_CALL();"
-    "  for (int i = 0; i < 64; ++i) if (!g_fd_mem[i]) { *out = g_fd_mem[i] = calloc(1, n); ++g_fd_live; return CUDA_SUCCESS; }"
-    "  return (CUresult)2;"
-    "}"
-    "static CUresult fd_drop(void *p) {"
-    "  for (int i = 0; i < 64; ++i) if (g_fd_mem[i] == p) { free(p); g_fd_mem[i] = NULL; --g_fd_live; return CUDA_SUCCESS; }"
-    "  abort();"
-    "}"
-    "#define FD_DROP_FN(nm, ty) static CUresult nm(ty x) { return fd_drop((void *)(uintptr_t)x); }"
-    "#define FD_TAKE8_FN(nm, ty) static CUresult nm(ty *o, unsigned f) { \\"
-    "  (void)f; void *p = NULL; CUresult r = fd_take(&p, 8); *o = p; return r; }"
-    "static CUresult fd_alloc(CUdeviceptr *p, size_t n) {"
-    "  void *h = NULL; CUresult r = fd_take(&h, n); *p = (CUdeviceptr)(uintptr_t)h; return r;"
-    "}"
-    "FD_DROP_FN(fd_free, CUdeviceptr) FD_DROP_FN(fd_del_st, CUstream) FD_DROP_FN(fd_unmod, CUmodule)"
-    "FD_TAKE8_FN(fd_new_ev, CUevent) FD_TAKE8_FN(fd_new_st, CUstream)"
-    "static CUresult fd_halloc(void **p, size_t n, unsigned f) { (void)f; return fd_take(p, n); }"
-    "static CUresult fd_h2d(CUdeviceptr d, const void *s, size_t n) { FD_CALL(); memcpy((void *)(uintptr_t)d, s, n); return CUDA_SUCCESS; }"
-    "static CUresult fd_h2da(CUdeviceptr d, const void *s, size_t n, CUstream q) {"
-    "  FD_CALL(); fq_copy(q, (void *)(uintptr_t)d, s, n); return CUDA_SUCCESS;"
-    "}"
-    "static CUresult fd_d2h(void *d, CUdeviceptr s, size_t n) { FD_CALL(); memcpy(d, (const void *)(uintptr_t)s, n); return CUDA_SUCCESS; }"
-    "static CUresult fd_d2ha(void *d, CUdeviceptr s, size_t n, CUstream q) {"
-    "  FD_CALL(); fq_copy(q, d, (const void *)(uintptr_t)s, n); return CUDA_SUCCESS;"
-    "}"
-    "static CUresult fd_d2da(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream q) { return fd_h2da(d, (const void *)(uintptr_t)s, n, q); }"
-    "static CUresult fd_del_ev(CUevent e) { fq_forget(e); return fd_drop((void *)e); }"
-    "static CUresult fd_rec(CUevent e, CUstream q) { FD_CALL(); fq_record(e, q); return CUDA_SUCCESS; }"
-    "static CUresult fd_ev(CUevent e) { FD_CALL(); fq_join(e); return CUDA_SUCCESS; }"
-    "static CUresult fd_wait(CUstream q, CUevent e, unsigned f) { (void)f; FD_CALL(); fq_wait(q, e); return CUDA_SUCCESS; }"
-    "static CUresult fd_sync(CUstream s) { FD_CALL(); fq_sync(s); return CUDA_SUCCESS; }"
-    "static CUresult fd_mod(CUmodule *m, const void *i, unsigned n, CUjit_option *o, void **v) {"
-    "  (void)i; (void)n; (void)o; (void)v; void *p = NULL; CUresult r = fd_take(&p, 8); *m = p; return r;"
-    "}"
-    "static CUresult fd_fn(CUfunction *f, CUmodule m, const char *n) {"
-    "  (void)m; FD_CALL(); *f = (CUfunction)(uintptr_t)n[3]; return CUDA_SUCCESS;"
-    "}"
-    "/* Host reference for the four kernels, keyed by the first letter after \"ht_\". p holds the launch arguments,"
-    " * then the kernel and grid size. */"
-    "#define FD_P(i) ((uint8_t *)(uintptr_t)p[i])"
-    "#define FD_U(i) ((uint32_t)p[i])"
-    "static float fd_f32(uint64_t v) { uint32_t u = (uint32_t)v; float f; memcpy(&f, &u, 4); return f; }"
-    "static void fd_run(const uint64_t *p) {"
-    "  int k = (int)p[11]; uint32_t gx = (uint32_t)p[12]; uint8_t *cache = FD_P(0); const uint32_t *a = (const uint32_t *)FD_P(1);"
-    "  for (uint32_t i = 0; i < gx; ++i) {"
-    "    if (k == 's') {"
-    "      uint32_t s = FD_U(2), id; uint8_t *r = FD_P(1) + (size_t)i * (4 + s);"
-    "      memcpy(&id, r, 4); memcpy(cache + (size_t)id * s, r + 4, s);"
-    "    } else if (k == 'g') memcpy(FD_P(2) + (size_t)i * FD_U(3), cache + (size_t)a[i] * FD_U(3), FD_U(3));"
-    "    else if (k == 'f') {"
-    "      const uint32_t *ix = (const uint32_t *)FD_P(2); float *out = (float *)FD_P(3) + (size_t)i * FD_U(5);"
-    "      for (uint32_t d = 0; d < FD_U(5); ++d) {"
-    "        float s = 0, v;"
-    "        for (uint32_t j = a[i]; j < a[i + 1]; ++j) { memcpy(&v, cache + (size_t)ix[j] * FD_U(4) + 4 * d, 4); s += v; }"
-    "        out[d] = FD_U(7) && a[i + 1] - a[i] > 1 ? s * (1.0f / (float)(a[i + 1] - a[i])) : s;"
-    "      }"
-    "    } else {"
-    "      const uint32_t *u = (const uint32_t *)FD_P(2) + 2 * i, *l = (const uint32_t *)FD_P(3);"
-    "      const float *g = (const float *)FD_P(4); float sum[64] = {0}; HtTable t = {0}; t.stride = FD_U(5); t.dim = FD_U(6);"
-    "      for (uint32_t j = u[1]; j != HT_NIL; j = l[2 * j + 1])"
-    "        for (uint32_t d = 0; d < t.dim; ++d)"
-    "          sum[d] += g[(size_t)l[2 * j] * t.dim + d] * (FD_U(8) ? 1.0f / (float)(a[l[2 * j] + 1] - a[l[2 * j]]) : 1.0f);"
-    "      ht_bwd_row(&t, cache + (size_t)u[0] * t.stride, sum, fd_f32(p[9]), fd_f32(p[10]));"
-    "    }"
-    "  }"
-    "}"
-    "/* Pointer arguments come first, then 32-bit ones. The driver copies them at launch, as CUDA does. */"
-    "static CUresult fd_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,"
-    "                          unsigned sh, CUstream q, void **p, void **x) {"
-    "  (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)sh; (void)x; FD_CALL();"
-    "  int k = (int)(uintptr_t)f, wide = k == 's' ? 2 : k == 'g' ? 3 : k == 'f' ? 4 : 5;"
-    "  int all = k == 's' ? 3 : k == 'g' ? 4 : k == 'f' ? 8 : 11; uint64_t v[13] = {0}; v[11] = (uint64_t)k; v[12] = gx;"
-    "  for (int i = 0; i < all; ++i) { uint32_t u = 0; if (i < wide) memcpy(&v[i], p[i], 8); else { memcpy(&u, p[i], 4); v[i] = u; } }"
-    "  fq_add(q, NULL, 0, fd_run, v, 13); return CUDA_SUCCESS;"
-    "}"))
-
-;; Fake-driver session and the miss, hit, dirty eviction, flush and free scenario.
-(def- host-harness-cuda-scenario-src () -> str
-  (lines!
-    "static RtState *fd_open(bool cuda) {"
-    "  RtState *st = calloc(1, sizeof(*st)); if (!st) abort(); st->handle_seed = 17; fq_reset(); if (!cuda) return st;"
-    "  RtCudaStreamsState *ss = calloc(1, sizeof(*ss)); if (!ss) abort();"
-    "  ss->syms_loaded = true; ss->cuStreamWaitEvent = fd_wait; ss->cuMemHostAlloc = fd_halloc; ss->cuMemFreeHost = fd_drop;"
-    "  st->streams_state = ss; st->has_user_streams = true; st->is_cuda = true;"
-    "  st->cu.stream = (CUstream)(uintptr_t)64; st->cu.loaded = true;"
-    "  st->cu.cuMemAlloc_v2 = fd_alloc; st->cu.cuMemFree_v2 = fd_free; st->cu.cuMemcpyHtoD_v2 = fd_h2d; st->cu.cuMemcpyDtoH_v2 = fd_d2h;"
-    "  st->cu.cuMemcpyHtoDAsync_v2 = fd_h2da; st->cu.cuMemcpyDtoHAsync_v2 = fd_d2ha; st->cu.cuMemcpyDtoDAsync_v2 = fd_d2da;"
-    "  st->cu.cuModuleLoadDataEx = fd_mod; st->cu.cuModuleUnload = fd_unmod;"
-    "  st->cu.cuModuleGetFunction = fd_fn; st->cu.cuLaunchKernel = fd_launch;"
-    "  st->cu.cuStreamCreate = fd_new_st; st->cu.cuStreamDestroy_v2 = fd_del_st; st->cu.cuStreamSynchronize = fd_sync;"
-    "  st->cu.cuEventCreate = fd_new_ev; st->cu.cuEventDestroy_v2 = fd_del_ev; st->cu.cuEventRecord = fd_rec; st->cu.cuEventSynchronize = fd_ev;"
-    "  st->hybrid_tbe_state = calloc(1, sizeof(HtState)); if (!st->hybrid_tbe_state) abort();"
-    "  st->hybrid_tbe_state->event_query = fd_ev; return st;"
-    "}"
-    "static int fd_verb(RtState *st, char *pay, size_t n, const char *line) {"
-    "  char b[1200], code[64] = {0}, msg[256] = {0}, *t[16], *sv = NULL; int k = 2;"
-    "  snprintf(b, sizeof(b), \"%s\", line); t[0] = t[1] = b;"
-    "  for (char *p = strtok_r(b, \" \", &sv); p && k < 16; p = strtok_r(NULL, \" \", &sv)) t[k++] = p;"
-    "  pay[0] = 0; int r = ht_try_dispatch(st, t[2], t, k, pay, n, code, msg, sizeof(msg));"
-    "  FD_LOG(\"%.22s %d %s %s\\n\", line, r, code, msg); return r == 1 ? 0 : 1;"
-    "}"
-    "/* A device input is still being produced on the compute stream, so src must outlive the session. */"
-    "static uint64_t fd_slot(RtState *st, RtDtype dt, int64_t n, const void *src) {"
-    "  uint64_t h = 0; char m[256]; int fail = g_fd_fail, at = g_fd_n; g_fd_fail = 0;"
-    "  int s = rt_alloc_slot_ex(st, dt, n, false, &h, m, sizeof(m)); if (s < 0) abort();"
-    "  if (st->is_cuda) fq_copy(st->cu.stream, (void *)(uintptr_t)st->slots[s].dev_ptr, src, st->slots[s].nbytes);"
-    "  else memcpy(st->slots[s].host_ptr, src, st->slots[s].nbytes);"
-    "  g_fd_fail = fail; g_fd_n = at; return h;"
-    "}"
-    "/* Miss, hit, dirty eviction, flush and free. digest covers the pooled output and both backing files. */"
-    "static int fd_scenario(RtState *st, const char *wp, const char *ap, uint64_t *digest) {"
-    "  static float g[16]; float w[16][8], acc[16] = {0}, out[16] = {0}; char pay[256], line[1200], tid[32]; int bad = 0;"
-    "  for (int i = 0; i < 128; ++i) w[i / 8][i % 8] = 0.125f * (float)(i % 37 - 11);"
-    "  for (int i = 0; i < 16; ++i) g[i] = i % 3 ? 0.0625f * (float)(i - 7) : 0.0f;"
-    "  FILE *f = fopen(wp, \"wb\"); if (!f || fwrite(w, sizeof(w), 1, f) != 1 || fclose(f)) return 90;"
-    "  f = fopen(ap, \"wb\"); if (!f || fwrite(acc, sizeof(acc), 1, f) != 1 || fclose(f)) return 90;"
-    "  static const int32_t ids[4][4] = {{1, 2, 3, 2}, {5, 6, 7, 8}, {8, 1, 1, 9}, {4, 4, 4, 4}}, off[3] = {0, 1, 4};"
-    "  uint64_t ih[4], oh = fd_slot(st, DT_I32, 3, off), gh = fd_slot(st, DT_F32, 16, g);"
-    "  for (int i = 0; i < 4; ++i) ih[i] = fd_slot(st, DT_I32, 4, ids[i]);"
-    "  snprintf(line, sizeof(line), \"HYBRID_TBE_CREATE 16 8 4 f32 rw %s %s\", wp, ap);"
-    "  if (fd_verb(st, pay, sizeof(pay), line)) return 1;"
-    "  snprintf(tid, sizeof(tid), \"%.31s\", pay);"
-    "  for (int i = 0; i < 8; ++i) {"
-    "    unsigned long long id = ih[(i / 2) % 4];"
-    "    if (i == 2) snprintf(line, sizeof(line), \"HYBRID_TBE_PREFETCH %s %llu\", tid, id);"
-    "    else snprintf(line, sizeof(line), \"HYBRID_TBE_BWD_ADAGRAD %s %llu %llu %d %llu 0.1 1e-6\","
-    "                  tid, id, (unsigned long long)oh, i & 1, (unsigned long long)gh);"
-    "    bad += fd_verb(st, pay, sizeof(pay), line);"
-    "  }"
-    "  snprintf(line, sizeof(line), \"HYBRID_TBE_FWD %s %llu %llu 1\", tid, (unsigned long long)ih[2], (unsigned long long)oh);"
-    "  if (fd_verb(st, pay, sizeof(pay), line)) ++bad;"
-    "  else { RtSlot *s = rt_lookup_handle(st, strtoull(pay, NULL, 10));"
-    "    memcpy(out, st->is_cuda ? (void *)(uintptr_t)s->dev_ptr : s->host_ptr, sizeof(out)); }"
-    "  static const char *const last[] = {\"SYNC\", \"FLUSH\", \"STATS\", \"FREE\"};"
-    "  for (int i = 0; i < 4; ++i) {"
-    "    snprintf(line, sizeof(line), \"HYBRID_TBE_%s %s\", last[i], tid); bad += fd_verb(st, pay, sizeof(pay), line);"
-    "    if (i == 2) FD_LOG(\"%s\\n\", pay);"
-    "  }"
-    "  f = fopen(wp, \"rb\"); if (!f || fread(w, sizeof(w), 1, f) != 1 || fclose(f)) return 90;"
-    "  f = fopen(ap, \"rb\"); if (!f || fread(acc, sizeof(acc), 1, f) != 1 || fclose(f)) return 90;"
-    "  uint64_t h = 14695981039346656037ull; const void *part[] = {out, w, acc}; size_t len[] = {sizeof(out), sizeof(w), sizeof(acc)};"
-    "  for (int i = 0; i < 3; ++i) for (size_t j = 0; j < len[i]; ++j) h = (h ^ ((const uint8_t *)part[i])[j]) * 1099511628211ull;"
-    "  *digest = h; return bad;"
-    "}"))
-
-;; CUDA versus CPU parity, faults at every driver call, QComms peer transfers and fork-child teardown.
-(def- host-harness-cuda-checks-src () -> str
-  (lines!
-    "/* Rank 1 of 3 exchanges unequal splits: exact offsets, sizes and peers, no zero-byte transfers, any error is sticky. */"
-    "static uint64_t g_fd_x[4][3]; static int g_fd_nx, g_fd_xfail;"
-    "static ncclResult_t fd_x(const void *p, size_t n, int peer) {"
-    "  if (g_fd_nx < 4) { g_fd_x[g_fd_nx][0] = (uint64_t)(uintptr_t)p; g_fd_x[g_fd_nx][1] = n; g_fd_x[g_fd_nx][2] = (uint64_t)peer; }"
-    "  return ++g_fd_nx == g_fd_xfail ? (ncclResult_t)3 : ncclSuccess;"
-    "}"
-    "static ncclResult_t fd_send(const void *p, size_t n, ncclDataType_t t, int peer, ncclComm_t c, CUstream s) {"
-    "  (void)t; (void)c; (void)s; return fd_x(p, n, peer);"
-    "}"
-    "static ncclResult_t fd_recv(void *p, size_t n, ncclDataType_t t, int peer, ncclComm_t c, CUstream s) {"
-    "  (void)t; (void)c; (void)s; return fd_x(p, n, peer);"
-    "}"
-    "static ncclResult_t fd_group(void) { return ncclSuccess; }"
-    "static int fd_qexchange_check(void) {"
-    "  RtState *st = fd_open(true); RtDistGroup pg = {0}; uint8_t in[32], out[32] = {0}; int rc = 0;"
-    "  uint64_t so[4] = {0, 4, 10, 10}, ro[4] = {0, 3, 9, 14};"
-    "  for (int i = 0; i < 32; ++i) in[i] = (uint8_t)(i + 1);"
-    "  pg.rank = 1; pg.world_size = 3;"
-    "  g_nccl_p2p.ncclGroupStart = g_nccl_p2p.ncclGroupEnd = fd_group;"
-    "  g_nccl_p2p.ncclSend = fd_send; g_nccl_p2p.ncclRecv = fd_recv;"
-    "  CUdeviceptr i0 = (CUdeviceptr)(uintptr_t)in, o0 = (CUdeviceptr)(uintptr_t)out;"
-    "  for (g_fd_xfail = 0; g_fd_xfail <= 3 && !rc; ++g_fd_xfail) {"
-    "    g_fd_nx = 0;"
-    "    if (ht_qexchange(st, &pg, NULL, i0, o0, so, ro) != (g_fd_xfail == 0) || g_fd_nx != 3) rc = 87;"
-    "  }"
-    "  /* k=1: nothing for rank 2, 3 bytes from rank 0. k=2: 4 bytes to rank 0, 5 bytes from rank 2. */"
-    "  uint64_t want[3][3] = {{o0, 3, 0}, {i0, 4, 0}, {o0 + 9, 5, 2}};"
-    "  fq_sync(NULL); if (memcmp(want, g_fd_x, sizeof(want)) || memcmp(out + 3, in + 4, 6)) rc = 88;"
-    "  memset(&g_nccl_p2p, 0, sizeof(g_nccl_p2p)); free(st->hybrid_tbe_state); free(st->streams_state); free(st);"
-    "  return rc;"
-    "}"
-    "/* A fork child drops host state without flushing a dirty row or calling the driver. */"
-    "static int fd_fork_check(const char *wp, const char *ap) {"
-    "  for (int cuda = 0; cuda < 2; ++cuda) {"
-    "    RtState *st = fd_open(cuda); uint64_t d = 0; char pay[256], line[1300]; g_fd_fail = 0;"
-    "    if (fd_scenario(st, wp, ap, &d)) return 91;"
-    "    static const float g[8] = {1, 1, 1, 1, 1, 1, 1, 1}; static const int32_t id = 2, off[2] = {0, 1}; float w0 = 0, w1 = 1;"
-    "    uint64_t ih = fd_slot(st, DT_I32, 1, &id), oh = fd_slot(st, DT_I32, 2, off), gh = fd_slot(st, DT_F32, 8, g);"
-    "    snprintf(line, sizeof(line), \"HYBRID_TBE_CREATE 16 8 4 f32 rw %s %s\", wp, ap);"
-    "    if (fd_verb(st, pay, sizeof(pay), line)) return 92;"
-    "    FILE *f = fopen(wp, \"rb\");"
-    "    if (!f || fseek(f, 64, SEEK_SET) || fread(&w0, 4, 1, f) != 1 || fclose(f)) return 92;"
-    "    snprintf(line, sizeof(line), \"HYBRID_TBE_BWD_ADAGRAD %s %llu %llu 0 %llu 0.1 1e-6\","
-    "             strtok(pay, \" \"), (unsigned long long)ih, (unsigned long long)oh, (unsigned long long)gh);"
-    "    if (fd_verb(st, pay, sizeof(pay), line)) return 92;"
-    "    int n = g_fd_n, live = g_fd_live; rt_hybrid_tbe_fork_drop(st); rt_hybrid_tbe_fork_drop(st);"
-    "    f = fopen(wp, \"rb\"); if (!f || fseek(f, 64, SEEK_SET) || fread(&w1, 4, 1, f) != 1 || fclose(f)) return 92;"
-    "    if (st->hybrid_tbe_state || g_fd_n != n || g_fd_live != live || w0 != w1) return 93;"
-    "    for (int i = 0; i < 64; ++i) if (g_fd_mem[i]) (void)fd_drop(g_fd_mem[i]);"
-    "    if (!cuda) for (int i = 0; i < RT_MAX_SLOTS; ++i) if (st->slots[i].in_use) rt_free_slot_idx(st, i);"
-    "    rt_pool_destroy(&st->pool); rt_host_pool_drain(st); free(st->streams_state); free(st);"
-    "  }"
-    "  return 0;"
-    "}"
-    "/* Device results must match the CPU table. Then fail each driver call once: errors must be reported and"
-    " * teardown must release every handle unless the session was poisoned with DMA possibly in flight. */"
-    "static int run_hybrid_tbe_cuda_checks(const char *td) {"
-    "  char wp[600], ap[600]; uint64_t want = 0, got = 0; int calls = 0, poisoned = 0;"
-    "  snprintf(wp, sizeof(wp), \"%s/fd_w.bin\", td); snprintf(ap, sizeof(ap), \"%s/fd_a.bin\", td);"
-    "  setenv(\"ALIEN_ML_PATH_ROOTS\", td, 1);"
-    "  /* The last pass adds an active NCCL group, so event waits poll under its deadline. */"
-    "  for (int pass = -1; pass <= calls + 1; ++pass) {"
-    "    bool nccl = pass > 0 && pass == calls + 1;"
-    "    RtState *st = fd_open(pass >= 0); g_fd_n = 0;"
-    "    g_dist_groups[0].active = g_dist_groups[0].is_nccl = nccl; g_dist_groups[0].owner = g_rt_reg_owner;"
-    "    g_fd_fail = pass > 0 && !nccl ? pass : 0;"
-    "    int bad = fd_scenario(st, wp, ap, pass < 0 ? &want : &got);"
-    "    FD_LOG(\"== %d bad=%d calls=%d poisoned=%d %016llx\\n\", pass, bad, g_fd_n, st->poisoned, (unsigned long long)got);"
-    "    if ((pass <= 0 || nccl) && (bad || (pass >= 0 && got != want))) return 80;"
-    "    if (pass == 0) calls = g_fd_n;"
-    "    if (pass > 0 && !nccl && !bad) return 82;"
-    "    g_fd_fail = 0; bool dirty = st->poisoned; poisoned += dirty;"
-    "    CUstream dma = st->hybrid_tbe_state->transfer; ht_shutdown(st);"
-    "    if (st->hybrid_tbe_state || (!dirty && dma && fq_pending(dma))) return 84;"
-    "    for (int i = 0; i < RT_MAX_SLOTS; ++i) if (st->slots[i].in_use) rt_free_slot_idx(st, i);"
-    "    for (int i = 0; i < st->cu_pool_len; ++i) (void)fd_free(st->cu_pool[i].dev_ptr);"
-    "    FD_LOG(\"live %d\\n\", g_fd_live);"
-    "    if (g_fd_live && !dirty) return 85;"
-    "    for (int i = 0; i < 64; ++i) if (g_fd_mem[i]) (void)fd_drop(g_fd_mem[i]);"
-    "    rt_pool_destroy(&st->pool); rt_host_pool_drain(st); free(st->streams_state); free(st);"
-    "  }"
-    "  g_dist_groups[0].active = g_dist_groups[0].is_nccl = false;"
-    "  int rc = calls > 60 && poisoned > 5 && poisoned < calls ? 0 : 86;"
-    "  if (!rc) rc = fd_qexchange_check();"
-    "  if (!rc) rc = fd_fork_check(wp, ap);"
-    "  unlink(wp); unlink(ap); return rc;"
-    "}"))
-
-;; C11 host integration harness (HSTU checks + main entrypoint).
-(def- host-harness-hstu-src () -> str
-  (lines!
-    "#define HSTU_FWD(...) rt_op_hstu_attn_fwd(st, __VA_ARGS__, ec, eb, sizeof(eb))"
-    "#define HSTU_BWD(...) rt_op_hstu_attn_bwd(st, __VA_ARGS__, ec, eb, sizeof(eb))"
-    "static int run_hstu_checks(RtState *st) {"
-    "  char ec[64] = {0}, eb[256] = {0};"
-    "  uint64_t qh = 0, oh = 0, bh = 0, f1 = 0, b1 = 0, bq = 0, bf = 0, bb = 0;"
-    "  int qs = rt_alloc_slot_ex(st, DT_F32, 48 * 2 * 16, false, &qh, eb, sizeof(eb));"
-    "  int os = rt_alloc_slot_ex(st, DT_I64, 4, false, &oh, eb, sizeof(eb));"
-    "  int bs = rt_alloc_slot_ex(st, DT_F32, 24 * 24, false, &bh, eb, sizeof(eb));"
-    "  int bqs = rt_alloc_slot_ex(st, DT_BF16, 48 * 2 * 16, false, &bq, eb, sizeof(eb));"
-    "  if (qs < 0 || os < 0 || bs < 0 || bqs < 0) return 20;"
-    "  float *qp = (float *)st->slots[qs].host_ptr; uint16_t *bqp = (uint16_t *)st->slots[bqs].host_ptr;"
-    "  for (int i = 0; i < 48 * 32; ++i) { qp[i] = 0.05f * (float)((i % 11) - 5); bqp[i] = rt_f32_to_bf16(qp[i]); }"
-    "  int64_t *op = (int64_t *)st->slots[os].host_ptr; op[0] = 0; op[1] = 10; op[2] = 24; op[3] = 48;"
-    "  float *bp = (float *)st->slots[bs].host_ptr; for (int i = 0; i < 576; ++i) bp[i] = 0.01f * (float)(i % 7);"
-    "  setenv(\"ALIEN_ML_HSTU_SCRATCH_FLOATS\", \"64\", 1);"
-    "  RtSlot *sq = &st->slots[qs], *sbq = &st->slots[bqs], *so = &st->slots[os], *sb = &st->slots[bs];"
-    "  if (!HSTU_FWD(sq, sq, sq, so, sb, 3, 48, 2, 16, 24, -1, 0.25, 0, 1, &f1)) return 21;"
-    "  if (!HSTU_BWD(sq, sq, sq, sq, so, sb, 3, 48, 2, 16, 24, -1, 0.25, 0, 1, &b1)) return 22;"
-    "  if (!HSTU_FWD(sbq, sbq, sbq, so, NULL, 3, 48, 2, 16, 24, 0, 0.25, 1, 1, &bf)) return 23;"
-    "  if (!HSTU_BWD(sbq, sbq, sbq, sbq, so, NULL, 3, 48, 2, 16, 24, 0, 0.25, 1, 1, &bb)) return 24;"
-    "  if (HSTU_FWD(sq, sq, sq, so, NULL, 3, 48, 2, 16, 24, -1, 0.25, 0, 1, &f1)) return 25;"
-    "  uint64_t soh = 0, tbh = 0, sb1 = 0;"
-    "  int sos = rt_alloc_slot_ex(st, DT_I64, 7, false, &soh, eb, sizeof(eb));"
-    "  int tbs = rt_alloc_slot_ex(st, DT_F32, 2 * 47, false, &tbh, eb, sizeof(eb));"
-    "  if (sos < 0 || tbs < 0) return 26;"
-    "  int64_t *sop = (int64_t *)st->slots[sos].host_ptr;"
-    "  sop[0] = 0; sop[1] = 0; sop[2] = 24; sop[3] = 24; sop[4] = 24; sop[5] = 48; sop[6] = 48;"
-    "  float *tbp = (float *)st->slots[tbs].host_ptr; for (int i = 0; i < 94; ++i) tbp[i] = 0.01f * (float)(i % 5);"
-    "  if (!HSTU_BWD(sq, sq, sq, sq, &st->slots[sos], &st->slots[tbs], 6, 48, 2, 16, 24, 2, 0.25, 0, 1, &sb1)) return 27;"
-    "  /* R3 H2: B=17 H=1 live={0,1,16} Toeplitz bias cancellation parity (parent chunk 0 cancels 0 & 16, chunk 1 keeps 1 -> exact 256.0f). */"
-    "  uint64_t cqh = 0, cvh = 0, cdh = 0, coh = 0, cbh = 0, crh = 0;"
-    "  int cqs = rt_alloc_slot_ex(st, DT_F32, 96 * 16, true, &cqh, eb, sizeof(eb));"
-    "  int cvs = rt_alloc_slot_ex(st, DT_F32, 96 * 16, false, &cvh, eb, sizeof(eb));"
-    "  int cds = rt_alloc_slot_ex(st, DT_F32, 96 * 16, false, &cdh, eb, sizeof(eb));"
-    "  int cos = rt_alloc_slot_ex(st, DT_I64, 18, false, &coh, eb, sizeof(eb));"
-    "  int cbs = rt_alloc_slot_ex(st, DT_F32, 63, true, &cbh, eb, sizeof(eb));"
-    "  if (cqs < 0 || cvs < 0 || cds < 0 || cos < 0 || cbs < 0) return 28;"
-    "  float *cvp = (float *)st->slots[cvs].host_ptr, *cdp = (float *)st->slots[cds].host_ptr;"
-    "  for (int i = 0; i < 96 * 16; ++i) cvp[i] = 1.0f;"
-    "  for (int i = 0; i < 32 * 16; ++i) { cdp[i] = 16777216.0f; cdp[32 * 16 + i] = 1.0f; cdp[64 * 16 + i] = -16777216.0f; }"
-    "  int64_t *cop = (int64_t *)st->slots[cos].host_ptr;"
-    "  cop[0] = 0; cop[1] = 32; for (int b = 2; b <= 16; ++b) cop[b] = 64; cop[17] = 96;"
-    "  if (!HSTU_BWD(&st->slots[cds], &st->slots[cqs], &st->slots[cqs], &st->slots[cvs],"
-    "                &st->slots[cos], &st->slots[cbs], 17, 96, 1, 16, 32, 1, 1.0, 2, 0, &crh)) return 29;"
-    "  RtSlot *cr = rt_lookup_handle(st, crh); if (!cr) return 30;"
-    "  if (((const float *)cr->host_ptr)[3 * 96 * 16 + 31] != 256.0f) return 31;"
-    "  return 0;"
-    "}"
-    "int main(int argc, char **argv) {"
-    "  const char *td = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : NULL;"
-    "  RtState *st = (RtState *)calloc(1, sizeof(*st)); if (!st) return 99;"
-    "  st->handle_seed = 17;"
-    "  int rc = run_hybrid_tbe_checks(st);"
-    "  if (rc == 0) rc = run_hybrid_tbe_r10_c1_checks(st, td);"
-    "  if (rc == 0) rc = run_hybrid_tbe_r11_sol1_check(st);"
-    "  if (rc == 0) rc = run_hybrid_vector_checks();"
-    "  if (rc == 0) rc = run_hybrid_tbe_cuda_checks(td);"
-    "  if (rc == 0) rc = run_hstu_checks(st);"
-    "  ht_shutdown(st); rt_hstu_scratch_free(st); rt_pool_destroy(&st->pool);"
-    "  for (int i = 0; i < RT_MAX_SLOTS; ++i) if (st->slots[i].in_use) rt_free_slot_idx(st, i);"
-    "  rt_host_pool_drain(st); free(st);"
-    "  if (rc == 0) puts(\"W7B_HOST_HARNESS_OK\");"
-    "  return rc;"
-    "}"))
-
-;; Compiles and runs csrc with cc and flags, verifies W7B_HOST_HARNESS_OK, prints ok-msg, and returns exe path.
-(def- run-harness-gate! ((cc str) (tmp str) (exe-name str) (flags (list str)) (csrc str)
-                          (extra (list str)) (err-tag str) (ok-msg str)) -> str (!io !fs-ro !exec)
-  (let* ((exe (sh/path-join tmp exe-name))
-         (argv (append (cons cc (append (list "-std=c11") (append flags (list "-ffp-contract=off" "-fno-fast-math" "-I." "-Iext/ml" csrc))))
-                       (append extra (list "-o" exe "-pthread" "-ldl" "-lm"))))
-         (cr (sh/exec-cmd argv ""))
-         (_c (wa/chk! (cat err-tag " build failed: " (at cr 2)) (fx= (at cr 0) 0)))
-         (rr (sh/exec-cmd (list exe tmp) ""))
-         (_r (wa/chk! (cat err-tag " run failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
-                      (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7B_HOST_HARNESS_OK")))))
+;; One hardening variant. Production C really does recompile with these flags, -march=native
+;; included, and the same Alien driver judges it. -fno-inline keeps the statics the driver
+;; calls directly, which is also why GCC needs two warnings it only raises without inlining.
+(def- run-variant! ((cc str) (oc str) (tmp str) (name str) (flags (list str)) (overlay (list str))
+                    (drv (list str)) (tag str) (ok-msg str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((prod (sh/path-join tmp (cat name "_prod.o")))
+         (exe (sh/path-join tmp name))
+         (_c (step! (cat tag " production")
+                    (append (append (list cc "-std=c11" "-fno-inline" "-Wno-unused-function")
+                                    (append (if (s/contains cc "gcc")
+                                              (list "-Wno-error=maybe-uninitialized" "-Wno-error=nonnull") nil) flags))
+                            (append (list "-ffp-contract=off" "-fno-fast-math" "-I." "-Iext/ml")
+                                    (append (only-flags overlay)
+                                            (list "-c" (sh/path-join tmp "w7b_prod.c") "-o" prod))))))
+         (_g (step! "expose statics" (append (list oc) (append (globalize-args (prod-symbols)) (list prod)))))
+         (_r (step! "rename statics" (append (list oc) (append (rename-args (prod-symbols)) (list prod)))))
+         (_l (step! (cat tag " link")
+                    (append (append (list cc) flags)
+                            (append drv (append (list prod) (append (only-objs overlay)
+                                                                    (list "-o" exe "-pthread" "-ldl" "-lm")))))))
+         (rr (sh/exec-env (driver-env tmp (sse2-p)) (list exe) "")))
+    (wa/chk! (cat tag " run failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
+             (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7B_HOST_HARNESS_OK")))
     (print ok-msg)
     exe))
 
-;; Compiles and runs the C11 host harness with GCC SSP, Clang trapping UBSan, Valgrind Memcheck, and -march=native.
-;; The native-width reruns check results only: the baseline builds gate warnings, which vary with -march across the runtime.
+;; Build the Alien driver once, then judge production under GCC stack protection, Clang trapping
+;; UBSan, and native width for both compilers. Memcheck runs the GCC build, as before.
 (def- run-host-hardening-gates! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((extra (rb/w2-leaf-flags "." tmp))
-         ;; Compile the emitted header in the same TU as the handwritten host declarations.
-         ;; Include it last so stdint.h does not preempt the runtime feature-test macros.
-         (emit (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-O2" "--verify-ir"
-                                  "--file" "ext/ml/kernels/rt_cuda_mods/rt_hstu_ops.aln" "--quoted-def"
-                                  (cat "xa-hstu-matrix-src,xa-hstu-wv-src,xa-hstu-geometry-src,"
-                                       "xa-hstu-score-src,xa-hstu-silu-src,xa-hstu-reduce-src")
-                                  "--out-obj" (sh/path-join tmp "hstu_abi.o")
-                                  "--emit-header" (sh/path-join tmp "hstu_abi.h")) ""))
-         (_abi (wa/chk! (cat "HSTU ABI header: " (at emit 2)) (fx= (at emit 0) 0)))
-         (csrc (sh/path-join tmp "w7b_host_harness.c"))
-         (_w (write-file csrc
-               (join-lines (list (host-harness-src) (host-harness-r10-src) (host-harness-r11-src)
-                                 (host-harness-vector-src) (fake-cuda-queue-src)
-                                 (host-harness-cuda-driver-src) (host-harness-cuda-scenario-src)
-                                 (host-harness-cuda-checks-src) (host-harness-hstu-src)
-                                 "#include \"hstu_abi.h\""))))
-         (gcc (sh/which "gcc"))
-         (clang (sh/which "clang"))
-         (vg (sh/which "valgrind")))
-    (if (null gcc)
-      (print "[SKIP] GCC -fstack-protector-all host check: gcc not found")
-      (let ((exe (run-harness-gate! (str gcc) tmp "w7b_gcc_ssp"
-                   (list "-O2" "-g" "-fstack-protector-all" "-D_FORTIFY_SOURCE=2" "-Wall" "-Wextra" "-Werror")
-                   csrc extra "gcc SSP"
-                   "[OK] GCC -fstack-protector-all -D_FORTIFY_SOURCE=2 -O2 -Werror host integration passed")))
-        (if (null vg)
-          (print "[SKIP] Valgrind Memcheck: valgrind not found")
-          (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
-                                   (list "--error-exitcode=99" "--leak-check=full"
-                                         "--errors-for-leak-kinds=definite,indirect" exe tmp)) "")))
-            (wa/chk! (cat "Valgrind Memcheck failed (rc=" (str (at vr 0)) "): " (at vr 2))
-                     (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7B_HOST_HARNESS_OK")))
-            (print "[OK] Valgrind Memcheck: 0 errors, 0 definite/indirect leaks")))))
-    (if (null clang)
-      (print "[SKIP] Clang trapping UBSan host check: clang not found")
-      (progn
-        (run-harness-gate! (str clang) tmp "w7b_clang_ubsan"
-          (list "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined")
-          csrc extra "clang UBSan"
-          "[OK] Clang -fsanitize=undefined -fsanitize-trap=undefined host integration passed")
-        t))
-    (if (stringp gcc)
-      (progn (run-harness-gate! (str gcc) tmp "w7b_native_gcc" (list "-O3" "-march=native") csrc extra "gcc native"
-               "[OK] gcc -O3 -march=native host integration passed") t) t)
-    (if (stringp clang)
-      (progn (run-harness-gate! (str clang) tmp "w7b_native_clang" (list "-O3" "-march=native") csrc extra "clang native"
-               "[OK] clang -O3 -march=native host integration passed") t) t)
-    t))
+  (let ((oc (or (sh/which "objcopy") (sh/which "llvm-objcopy"))) (gcc (sh/which "gcc")) (clang (sh/which "clang")))
+    (cond
+      ((wa/darwin-p)
+       (progn (print "[SKIP] Alien host driver: making private functions of production global needs ELF tools, not found on macOS") t))
+      ((null oc) (progn (print "[SKIP] Alien host driver: objcopy not found") t))
+      ((and (null gcc) (null clang)) (progn (print "[SKIP] Alien host driver: gcc and clang not found") t))
+      (t
+       (let* ((overlay (rb/w2-leaf-flags "." tmp))
+              (tgt (wa/host-target))
+              (emit (sh/exec-cmd (list "build/alien" "--alien-s" "--target" tgt "--allow-fp-simd" "--hidden" "-O2" "--verify-ir"
+                                       "--file" "ext/ml/kernels/rt_cuda_mods/rt_hstu_ops.aln" "--quoted-def"
+                                       (cat "xa-hstu-matrix-src,xa-hstu-wv-src,xa-hstu-geometry-src,"
+                                            "xa-hstu-score-src,xa-hstu-silu-src,xa-hstu-reduce-src")
+                                       "--out-obj" (sh/path-join tmp "hstu_abi.o")
+                                       "--emit-header" (sh/path-join tmp "hstu_abi.h")) ""))
+              (_abi (wa/chk! (cat "HSTU ABI header: " (at emit 2)) (fx= (at emit 0) 0)))
+              (vg (sh/which "valgrind"))
+              (cc0 (if (stringp clang) (str clang) (str gcc)))
+              (dir "tests/ml/ffi/host_leaves/w11_pure_drivers/")
+              (_w (progn (write-file (sh/path-join tmp "w7b_prod.c") (cat (prod-wrapper) "\n"))
+                         (write-file (sh/path-join tmp "w7b_layout1.c") (cat (layout-check-1) "\n"))
+                         (write-file (sh/path-join tmp "w7b_layout2.c") (cat (layout-check-2) "\n"))
+                         (write-file (sh/path-join tmp "w7b_layout3.c") (cat (layout-check-3) "\n"))
+                         (write-file (sh/path-join tmp "w7b_layout4.c") (cat (layout-check-4) "\n"))
+                         (write-file (sh/path-join tmp "w7b_abi.c") (cat (abi-check) "\n"))))
+              (syntax (append (list cc0 "-std=c11" "-O0" "-fsyntax-only" "-Wno-unused-function"
+                                    "-I." "-Iext/ml" (cat "-I" tmp)) (only-flags overlay)))
+              (_s1 (step! "layout check 1" (append syntax (list (sh/path-join tmp "w7b_layout1.c")))))
+              (_s2 (step! "layout check 2" (append syntax (list (sh/path-join tmp "w7b_layout2.c")))))
+              (_s4 (step! "layout check 3" (append syntax (list (sh/path-join tmp "w7b_layout3.c")))))
+              (_s5 (step! "layout check 4" (append syntax (list (sh/path-join tmp "w7b_layout4.c")))))
+              (_s3 (step! "HSTU ABI header check" (append syntax (list (sh/path-join tmp "w7b_abi.c")))))
+              (defs (wa/layout-defs! cc0 (append (list "-I." "-Iext/ml") (only-flags overlay)) tmp
+                                     (list (cons "lay-state" "RtState") (cons "lay-slot" "RtSlot")
+                                              (cons "lay-is-cuda" "RtState.is_cuda") (cons "lay-poisoned" "RtState.poisoned")
+                                              (cons "lay-deterministic" "RtState.deterministic")
+                                              (cons "lay-handle-seed" "RtState.handle_seed") (cons "lay-cu" "RtState.cu")
+                                              (cons "lay-cu-pool" "RtState.cu_pool") (cons "lay-cu-pool-len" "RtState.cu_pool_len")
+                                              (cons "lay-pool" "RtState.pool") (cons "lay-slots" "RtState.slots")
+                                              (cons "lay-streams" "RtState.streams_state")
+                                              (cons "lay-hybrid" "RtState.hybrid_tbe_state")
+                                              (cons "lay-user-streams" "RtState.has_user_streams"))))
+              (src (sh/path-join tmp "w7b_host.aln")) (obj (sh/path-join tmp "w7b_host.o"))
+              (state (sh/path-join tmp "w7b_state.o"))
+              (_ws (write-file src (cat defs "\n" (read-file (cat dir "w7b_common.aln")) "\n"
+                                        (read-file (cat dir "w7b_table.aln")) "\n"
+                                        (read-file (cat dir "w7b_fake.aln")) "\n"
+                                        (read-file (cat dir "w7b_hstu.aln")) "\n")))
+              (_cd (step! "host driver" (list "build/alien" "--target" tgt "-O2" "--lib-dir" "lib" "--file" src "--out-obj" obj)))
+              (_cs (step! "driver state"
+                          (list "build/alien" "--alien-s" "--target" tgt "-O2" "--allow-static-mut"
+                                "--allow-fp-simd" "--file" (cat dir "w7b_state.als") "--out-obj" state)))
+              (drv (list obj state)))
+         (if (null gcc)
+           (print "[SKIP] GCC -fstack-protector-all host check: gcc not found")
+           (let ((exe (run-variant! (str gcc) (str oc) tmp "w7b_gcc_ssp"
+                        (list "-O2" "-g" "-fstack-protector-all" "-D_FORTIFY_SOURCE=2" "-Wall" "-Wextra" "-Werror")
+                        overlay drv "gcc SSP"
+                        "[OK] GCC -fstack-protector-all -D_FORTIFY_SOURCE=2 -O2 -Werror production, Alien driver")))
+             (if (null vg)
+               (print "[SKIP] Valgrind Memcheck: valgrind not found")
+               (let ((vr (sh/exec-env (driver-env tmp (sse2-p))
+                                      (vgs/valgrind-argv (str vg) tmp (list "--error-exitcode=99" "--leak-check=full"
+                                                                            "--errors-for-leak-kinds=definite,indirect" exe)) "")))
+                 (wa/chk! (cat "Valgrind Memcheck failed (rc=" (str (at vr 0)) "): " (at vr 2))
+                          (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7B_HOST_HARNESS_OK")))
+                 (print "[OK] Valgrind Memcheck: 0 errors, 0 definite/indirect leaks")))))
+         (if (null clang)
+           (print "[SKIP] Clang trapping UBSan host check: clang not found")
+           (progn (run-variant! (str clang) (str oc) tmp "w7b_clang_ubsan"
+                    (list "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined")
+                    overlay drv "clang UBSan"
+                    "[OK] Clang -fsanitize=undefined -fsanitize-trap=undefined production, Alien driver") t))
+         (if (stringp gcc)
+           (progn (run-variant! (str gcc) (str oc) tmp "w7b_native_gcc" (list "-O3" "-march=native")
+                    overlay drv "gcc native" "[OK] gcc -O3 -march=native production, Alien driver") t) t)
+         (if (stringp clang)
+           (progn (run-variant! (str clang) (str oc) tmp "w7b_native_clang" (list "-O3" "-march=native")
+                    overlay drv "clang native" "[OK] clang -O3 -march=native production, Alien driver") t) t)
+         t)))))
 
-;; Audits all 3 targets for each leaf spec (src stem want-syms); returns (elf-all-audited . host-objs).
-(def- audit-leaves-loop! ((tmp str) (specs (list (tuple str str (list str)))) (host-tgt str) (host-fmt str)
-                          (elf-ok bool) (host-acc (list str))) -> (pair bool (list str)) (!io !fs-ro !exec)
+;; Audits all 3 targets for each leaf spec (src stem want-syms); returns the host's objects.
+(def- audit-leaves-loop! ((tmp str) (specs (list (tuple str str (list str)))) (host-tgt str) (host-fmt str) (host-acc (list str)))
+    -> (list str) (!io !fs-ro !exec)
   (if (null specs)
-    (cons elf-ok (reverse host-acc))
+    (reverse host-acc)
     (let* ((sp (car specs)) (src (at sp 0)) (stem (at sp 1)) (want (at sp 2))
            (r-x64 (build-and-audit-target! tmp src stem want "x86-64-none" "elf64"))
            (r-a64 (build-and-audit-target! tmp src stem want "aarch64-none" "elf64"))
            (r-mac (build-and-audit-target! tmp src stem want "aarch64-none" "macho64"))
-           (hobj (cond ((and (equal host-tgt "aarch64-none") (equal host-fmt "macho64")) (car r-mac))
-                       ((equal host-tgt "aarch64-none") (car r-a64))
-                       (t (car r-x64)))))
-      (audit-leaves-loop! tmp (cdr specs) host-tgt host-fmt
-        (and elf-ok (cdr r-x64) (cdr r-a64)) (cons hobj host-acc)))))
+           (hobj (cond ((and (equal host-tgt "aarch64-none") (equal host-fmt "macho64")) r-mac)
+                       ((equal host-tgt "aarch64-none") r-a64)
+                       (t r-x64))))
+      (audit-leaves-loop! tmp (cdr specs) host-tgt host-fmt (cons hobj host-acc)))))
 
 ;; CLI entrypoint: runs multi-target leaf audits, .so leak check, #error checks, direct C-ABI, and SSP/UBSan/Valgrind.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -1697,10 +1328,8 @@
            (specs (list (vec "ext/ml/kernels/rt_cuda_mods/rt_hybrid_tbe_leaves.aln" "ht" (want-ht-syms))
                         (vec "ext/ml/kernels/rt_cuda_mods/rt_hstu_ops_leaves.aln" "hstu" (want-hstu-syms))
                         (vec "ext/ml/kernels/rt_cuda_mods/rt_hstu_ops.aln" "tiles" (want-tile-syms))))
-           (aud (audit-leaves-loop! tmp specs (if is-a64 "aarch64-none" "x86-64-none")
-                  (if (and is-a64 is-darwin) "macho64" "elf64") t nil))
-           (elf-all-audited (car aud))
-           (host-objs (cdr aud))
+           (host-objs (audit-leaves-loop! tmp specs (if is-a64 "aarch64-none" "x86-64-none")
+                                          (if (and is-a64 is-darwin) "macho64" "elf64") nil))
            (w7b-r (rb/emit-ptx-overlays-into "." tmp "w7b"))
            (w1b-r (rb/emit-ptx-overlays-into "." tmp "w1b"))
            (_b (chk-all!
@@ -1710,11 +1339,8 @@
                        (equal (nth 0 (cdr w7b-r)) "-DALIEN_ML_HAVE_W7B_LEAVES")))
                  ("--batch-w2 w1b must NOT emit -DALIEN_ML_HAVE_W7B_LEAVES"
                   (and (eq (car w1b-r) 'ok) (null (member "-DALIEN_ML_HAVE_W7B_LEAVES" (cdr w1b-r)))))))
-           (_p1 (if elf-all-audited
-                  (print (cat "[OK] Multi-target --strict-unpriv exact 31-name census passed across "
-                              "x86-64 ELF64, aarch64 ELF64, and aarch64 Mach-O64 (13 ht_as_* + 18 hstu_as_*, 0 UND, 0 relocs)"))
-                  (print (cat "[SKIP] ELF64 exact 31-name census skipped (missing nm/readelf); "
-                              "aarch64 Mach-O64 LC_SYMTAB + LC_SEGMENT_64 audited"))))
+           (_p1 (print (cat "[OK] Multi-target --strict-unpriv exact 31-name census passed across "
+                            "x86-64 ELF64, aarch64 ELF64, and aarch64 Mach-O64 (13 ht_as_* + 18 hstu_as_*, 0 UND, 0 relocs)")))
            (_art (verify-artifacts-fresh-and-clean! is-darwin host-objs))
            (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
       (if (not (stringp cc))

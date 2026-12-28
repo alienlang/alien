@@ -1,0 +1,439 @@
+;;; A fake CUDA driver over queued streams, plus the scenarios that judge it.
+;;;
+;;; Work runs only when its own stream is drained, directly or through an event, so a fence on the
+;;; wrong stream or event leaves stale bytes behind. That property is the whole point, and it's why
+;;; this isn't a driver that just does everything at call time.
+
+;; Queued operation i, at 160 bytes each: stream, event, wait target, kind, then arguments.
+(def- fq-op ((i i64)) -> int !ffi (+ (word 80) (fx* i 160)))
+(def- fq-add! ((q int) (ev int) (to i64) (kind i64) (a int) (n i64)) -> i64 !ffi
+  (let ((i (word 81)))
+    (if (fx= i 1024) (c-abort))
+    (let ((o (fq-op i)))
+      (c-memset o 0 160) (sto o 0 q) (sto o 8 ev) (sto o 16 to) (sto o 24 kind)
+      (if (fx> n 0) (c-memcpy (+ o 32) a (fx* n 8)))
+      (word-set 81 (fx+ i 1))
+      0)))
+;; Position just past the last record of an event. CUDA rejects a null event, and so does this.
+(def- fq-last ((e int)) -> i64 !ffi
+  (if (= e 0) (c-abort))
+  (fq-last-go e (word 81)))
+(def- fq-last-go ((e int) (i i64)) -> i64 !ffi
+  (cond ((fx<= i 0) 0) ((= (ld (fq-op (fx- i 1)) 8) e) i) (t (fq-last-go e (fx- i 1)))))
+;; Drain one stream up to end, following waits into the stream they recorded.
+(def- fq-drain! ((q int) (end i64) (i i64)) -> i64 !ffi
+  (cond ((fx>= i end) 0)
+        ((= (ld (fq-op i) 0) q)
+         (let* ((o (fq-op i)) (kind (ldn o 24)) (to (ldn o 16)) (copy (ucalloc 160)))
+           (c-memcpy copy o 160) (sto o 24 0) (sto o 16 0)
+           (if (fx> to 0) (fq-drain! (ld (fq-op (fx- to 1)) 0) to 0))
+           (if (fx= kind 1) (c-memcpy (ld copy 32) (ld copy 40) (ld copy 48)))
+           (if (fx= kind 2) (fd-run! (+ copy 32)))
+           (c-free copy)
+           (fq-drain! q end (fx+ i 1))))
+        (t (fq-drain! q end (fx+ i 1)))))
+(def- fq-sync! ((q int)) -> i64 !ffi (fq-drain! q (word 81) 0))
+(def- fq-join! ((e int)) -> i64 !ffi
+  (let ((i (fq-last e))) (if (fx> i 0) (fq-drain! (ld (fq-op (fx- i 1)) 0) i 0)) 0))
+(def- fq-record! ((e int) (q int)) -> i64 !ffi
+  (if (= e 0) (c-abort)) (fq-add! q e 0 0 0 0))
+(def- fq-wait! ((q int) (e int)) -> i64 !ffi
+  (let ((i (fq-last e))) (if (fx> i 0) (fq-add! q 0 i 0 0 0)) 0))
+(def- fq-copy! ((q int) (d int) (s int) (n int)) -> i64 !ffi
+  (let ((a (ucalloc 24)))
+    (fill-i64! a (list d s n) 0) (fq-add! q 0 0 1 a 3) (c-free a) 0))
+(def- fq-pending ((q int) (i i64) (n i64)) -> i64 !ffi
+  (cond ((fx>= i (word 81)) n)
+        ((and (= (ld (fq-op i) 0) q) (not (fx= (ldn (fq-op i) 24) 0)))
+         (fq-pending q (fx+ i 1) (fx+ n 1)))
+        (t (fq-pending q (fx+ i 1) n))))
+(def- fq-forget! ((e int) (i i64)) -> i64 !ffi
+  (if (fx>= i (word 81))
+    0
+    (progn (if (= (ld (fq-op i) 8) e) (sto (fq-op i) 8 0)) (fq-forget! e (fx+ i 1)))))
+
+;; Count a driver call. Returns 1 when this is the call the scenario wants to fail.
+(def- fd-call () -> bool !ffi
+  (word-set 10 (fx+ (word 10) 1))
+  (fx= (word 10) (word 11)))
+;; Device memory is host memory, tracked so teardown can be judged on what it released.
+(def- fd-take ((out int) (n int)) -> i64 !ffi
+  (if (fd-call) 700 (fd-take-go out n 0)))
+(def- fd-take-go ((out int) (n int) (i i64)) -> i64 !ffi
+  (cond ((fx>= i 64) 2)
+        ((= (word (fx+ 16 i)) 0)
+         (let ((p (c-calloc 1 n)))
+           (word-set (fx+ 16 i) p) (ffi-write-ptr out 0 p)
+           (word-set 12 (fx+ (word 12) 1)) 0))
+        (t (fd-take-go out n (fx+ i 1)))))
+(def- fd-drop ((p int)) -> i64 !ffi (fd-drop-go p 0))
+(def- fd-drop-go ((p int) (i i64)) -> i64 !ffi
+  (cond ((fx>= i 64) (c-abort) 0)
+        ((= (word (fx+ 16 i)) p)
+         (c-free p) (word-set (fx+ 16 i) 0) (word-set 12 (fx- (word 12) 1)) 0)
+        (t (fd-drop-go p (fx+ i 1)))))
+
+;; Driver entry points. Each one counts its call first, so a scenario can fail any of them.
+(def- cb-alloc ((p int) (n int)) -> i64 !ffi
+  (let* ((h (ucalloc 8)) (r (fd-take h n))) (sto p 0 (ld h 0)) (c-free h) r))
+(def- cb-free ((p int)) -> i64 !ffi (fd-drop p))
+(def- cb-take8 ((o int) (f i64)) -> i64 !ffi
+  (let* ((h (ucalloc 8)) (r (fd-take h 8))) (sto o 0 (ld h 0)) (c-free h) r))
+(def- cb-halloc ((p int) (n int) (f i64)) -> i64 !ffi (fd-take p n))
+(def- cb-h2d ((d int) (s int) (n int)) -> i64 !ffi
+  (if (fd-call) 700 (progn (c-memcpy d s n) 0)))
+(def- cb-h2da ((d int) (s int) (n int) (q int)) -> i64 !ffi
+  (if (fd-call) 700 (progn (fq-copy! q d s n) 0)))
+(def- cb-d2h ((d int) (s int) (n int)) -> i64 !ffi
+  (if (fd-call) 700 (progn (c-memcpy d s n) 0)))
+(def- cb-d2ha ((d int) (s int) (n int) (q int)) -> i64 !ffi
+  (if (fd-call) 700 (progn (fq-copy! q d s n) 0)))
+(def- cb-del-ev ((e int)) -> i64 !ffi (fq-forget! e 0) (fd-drop e))
+(def- cb-rec ((e int) (q int)) -> i64 !ffi (if (fd-call) 700 (progn (fq-record! e q) 0)))
+(def- cb-ev ((e int)) -> i64 !ffi (if (fd-call) 700 (progn (fq-join! e) 0)))
+(def- cb-wait ((q int) (e int) (f i64)) -> i64 !ffi (if (fd-call) 700 (progn (fq-wait! q e) 0)))
+(def- cb-sync ((s int)) -> i64 !ffi (if (fd-call) 700 (progn (fq-sync! s) 0)))
+(def- cb-mod ((m int) (i int) (n i64) (o int) (v int)) -> i64 !ffi
+  (let* ((h (ucalloc 8)) (r (fd-take h 8))) (sto m 0 (ld h 0)) (c-free h) r))
+;; A kernel is named by the letter after "ht_", which is all the reference below needs.
+(def- cb-fn ((f int) (m int) (n int)) -> i64 !ffi
+  (if (fd-call) 700 (progn (sto f 0 (ldb n 3)) 0)))
+
+;; Pointer arguments come first, then 32-bit ones. The driver copies them at launch, as CUDA does.
+(def- cb-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sh i64)
+                 (q int) (p int) (x int)) -> i64 !ffi
+  (if (fd-call)
+    700
+    (let* ((k f) (wide (cond ((= k 115) 2) ((= k 103) 3) ((= k 102) 4) (t 5)))
+           (all (cond ((= k 115) 3) ((= k 103) 4) ((= k 102) 8) (t 11)))
+           (v (ucalloc 104)))
+      (sto v 88 k) (sto v 96 gx)
+      (launch-copy! v p wide all 0)
+      (fq-add! q 0 0 2 v 13)
+      (c-free v) 0)))
+(def- launch-copy! ((v int) (p int) (wide i64) (all i64) (i i64)) -> i64 !ffi
+  (if (fx>= i all)
+    0
+    (progn (sto v (fx* i 8) (if (fx< i wide)
+                               (ld (ffi-read-ptr p (fx* i 8)) 0)
+                               (ldf (ffi-read-ptr p (fx* i 8)) 0)))
+           (launch-copy! v p wide all (fx+ i 1)))))
+
+;; Launch argument i, as a pointer or as a 32-bit count.
+(def- pa ((p int) (i i64)) -> int !ffi (ld p (fx* i 8)))
+(def- pu ((p int) (i i64)) -> i64 !ffi (ldn p (fx* i 8)))
+
+;; Host reference for scatter, gather, forward and backward.
+(def- fd-run! ((p int)) -> i64 !ffi (fd-run-go! p 0))
+(def- fd-run-go! ((p int) (i i64)) -> i64 !ffi
+  (cond ((fx>= i (pu p 12)) 0)
+        ((fx= (pu p 11) 115)
+         (let* ((s (pu p 2)) (r (+ (pa p 1) (fx* i (fx+ 4 s)))))
+           (c-memcpy (+ (pa p 0) (fx* (ldi r 0) s)) (+ r 4) s)
+           (fd-run-go! p (fx+ i 1))))
+        ((fx= (pu p 11) 103)
+         (c-memcpy (+ (pa p 2) (fx* i (pu p 3)))
+                   (+ (pa p 0) (fx* (ldi (pa p 1) (fx* i 4)) (pu p 3))) (pu p 3))
+         (fd-run-go! p (fx+ i 1)))
+        ((fx= (pu p 11) 102) (fd-fwd! p i 0) (fd-run-go! p (fx+ i 1)))
+        (t (fd-bwd! p i) (fd-run-go! p (fx+ i 1)))))
+(def- fd-fwd! ((p int) (i i64) (d i64)) -> i64 !ffi
+  (if (fx>= d (pu p 5))
+    0
+    (let* ((a (pa p 1)) (lo (ldi a (fx* i 4))) (hi (ldi a (fx* (fx+ i 1) 4)))
+           (s (fd-fwd-sum p d lo hi 0)))
+      (stof (+ (pa p 3) (fx* (fx* i (pu p 5)) 4)) (fx* d 4)
+            (if (and (not (fx= (pu p 7) 0)) (fx> (fx- hi lo) 1))
+              (f32-mul s (f32-div 1065353216 (i64-f32 (fx- hi lo))))
+              s))
+      (fd-fwd! p i (fx+ d 1)))))
+(def- fd-fwd-sum ((p int) (d i64) (j i64) (hi i64) (s int)) -> int !ffi
+  (if (fx>= j hi)
+    s
+    (fd-fwd-sum p d (fx+ j 1) hi
+                (f32-add s (ldf (+ (pa p 0) (fx* (ldi (pa p 2) (fx* j 4)) (pu p 4)))
+                                (fx* d 4))))))
+;; Backward sums each bag that touched the row, then hands the row to production's own update.
+(def- fd-bwd! ((p int) (i i64)) -> i64 !ffi
+  (let ((sum (ucalloc 256)) (t (ucalloc 224)) (u (+ (pa p 2) (fx* i 8))))
+    (stoi t 68 (pu p 5)) (stoi t 64 (pu p 6))
+    (fd-bwd-links! p sum (ldi u 4))
+    (ht-bwd-row t (+ (pa p 0) (fx* (ldi u 0) (pu p 5))) sum
+                (as-f32 (pa p 9)) (as-f32 (pa p 10)))
+    (c-free sum) (c-free t) 0))
+(def- fd-bwd-links! ((p int) (sum int) (j i64)) -> i64 !ffi
+  (if (fx= j -1)
+    0
+    (let* ((l (pa p 3)) (bag (ldi l (fx* j 8))) (a (pa p 1))
+           (cnt (fx- (ldi a (fx* (fx+ bag 1) 4)) (ldi a (fx* bag 4))))
+           (sc (if (not (fx= (pu p 8) 0)) (f32-div 1065353216 (i64-f32 cnt)) 1065353216)))
+      (fd-bwd-dims! p sum bag sc 0)
+      (fd-bwd-links! p sum (ldi l (fx+ (fx* j 8) 4))))))
+(def- fd-bwd-dims! ((p int) (sum int) (bag i64) (sc int) (d i64)) -> i64 !ffi
+  (if (fx>= d (pu p 6))
+    0
+    (progn (stof sum (fx* d 4)
+                 (f32-add (ldf sum (fx* d 4))
+                          (f32-mul (ldf (+ (pa p 4) (fx* (fx* bag (pu p 6)) 4)) (fx* d 4)) sc)))
+           (fd-bwd-dims! p sum bag sc (fx+ d 1)))))
+
+;; A state with the fake driver installed, or a plain CPU one.
+(def- fd-open ((cuda i64)) -> int !ffi
+  (let ((st (new-state)))
+    (sto st (lay-handle-seed) 17) (word-set 81 0)
+    (if (fx= cuda 0)
+      st
+      (let ((ss (ucalloc 3488)) (c (cu st)))
+        (stb ss 0 1)
+        (sto ss 24 (ffi-callback cb-wait ((q c-ptr) (e c-ptr) (f u32)) -> i32))
+        (sto ss 32 (ffi-callback cb-halloc ((p c-ptr) (n u64) (f u32)) -> i32))
+        (sto ss 40 (ffi-callback cb-free ((p c-ptr)) -> i32))
+        (sto st (lay-streams) ss) (stb st (lay-user-streams) 1) (stb st (lay-is-cuda) 1)
+        (sto c 24 64) (stb c 8 1)
+        (sto c 72 (ffi-callback cb-alloc ((p c-ptr) (n u64)) -> i32))
+        (sto c 80 (ffi-callback cb-free ((p u64)) -> i32))
+        (sto c 88 (ffi-callback cb-h2d ((d u64) (s c-ptr) (n u64)) -> i32))
+        (sto c 96 (ffi-callback cb-d2h ((d c-ptr) (s u64) (n u64)) -> i32))
+        (sto c 296 (ffi-callback cb-h2da ((d u64) (s c-ptr) (n u64) (q c-ptr)) -> i32))
+        (sto c 304 (ffi-callback cb-d2ha ((d c-ptr) (s u64) (n u64) (q c-ptr)) -> i32))
+        (sto c 312 (ffi-callback cb-h2da ((d u64) (s u64) (n u64) (q c-ptr)) -> i32))
+        (sto c 104 (ffi-callback cb-mod ((m c-ptr) (i c-ptr) (n u32) (o c-ptr) (v c-ptr)) -> i32))
+        (sto c 120 (ffi-callback cb-free ((p c-ptr)) -> i32))
+        (sto c 112 (ffi-callback cb-fn ((f c-ptr) (m c-ptr) (n c-ptr)) -> i32))
+        (sto c 128 (ffi-callback cb-launch
+                     ((f c-ptr) (a u32) (b u32) (g u32) (d u32) (e u32) (h u32) (i u32)
+                      (q c-ptr) (p c-ptr) (x c-ptr)) -> i32))
+        (sto c 136 (ffi-callback cb-take8 ((o c-ptr) (f u32)) -> i32))
+        (sto c 152 (ffi-callback cb-free ((p c-ptr)) -> i32))
+        (sto c 144 (ffi-callback cb-sync ((s c-ptr)) -> i32))
+        (sto c 160 (ffi-callback cb-take8 ((o c-ptr) (f u32)) -> i32))
+        (sto c 184 (ffi-callback cb-del-ev ((e c-ptr)) -> i32))
+        (sto c 168 (ffi-callback cb-rec ((e c-ptr) (q c-ptr)) -> i32))
+        (sto c 176 (ffi-callback cb-ev ((e c-ptr)) -> i32))
+        (let ((hs (ucalloc 14448)))
+          (sto st (lay-hybrid) hs)
+          (sto hs 14440 (ffi-callback cb-ev ((e c-ptr)) -> i32)))
+        st))))
+
+;; A verb by its tokens, returning 0 on success so a scenario can add failures up.
+(def- fd-verb ((st int) (pay int) (verb str) (rest (list int))) -> i64 !ffi
+  (let ((ec (ucalloc 64)) (eb (ucalloc 256)))
+    (stb pay 0 0)
+    (let ((r (ht-call st pay ec eb verb rest))) (c-free ec) (c-free eb) (if (fx= r 1) 0 1))))
+;; A device input is still being produced on the compute stream, so its source outlives the session.
+(def- fd-slot ((st int) (dt i64) (n i64) (src int)) -> int (!io !ffi)
+  (let* ((eb (ucalloc 256)) (fail (word 11)) (at (word 10)))
+    (word-set 11 0)
+    (let ((a (alloc-h! st dt n 0 eb)))
+      (if (fx= (ldb st (lay-is-cuda)) 1)
+        (fq-copy! (ld (cu st) 24) (ld (slot st (car a)) 104) src (ld (slot st (car a)) 32))
+        (c-memcpy (host st (car a)) src (ld (slot st (car a)) 32)))
+      (word-set 11 fail) (word-set 10 at) (c-free eb)
+      (cdr a))))
+
+;; Miss, hit, dirty eviction, flush and free. Returns (failures . digest), where the digest covers
+;; the pooled output and both backing files.
+(def- fd-scenario ((st int) (wp int) (ap int)) -> (pair i64 int) (!io !ffi)
+  (let ((g (xcalloc 64)) (w (xcalloc 512)) (acc (xcalloc 64)) (out (xcalloc 64))
+        (pay (xcalloc 256)) (ids (xcalloc 64)) (off (xcalloc 12)) (ih (xcalloc 32)))
+    (scenario-w! w 0) (scenario-g! g 0)
+    (chk! "scenario backing" (and (write-whole wp w 512) (write-whole ap acc 64)))
+    (fill-i32! ids (list 1 2 3 2 5 6 7 8 8 1 1 9 4 4 4 4) 0)
+    (fill-i32! off (list 0 1 4) 0)
+    (let* ((oh (fd-slot st 2 3 off)) (gh (fd-slot st 0 16 g)))
+      (scenario-slots! st ids ih 0)
+      (if (fx> (fd-verb st pay "HYBRID_TBE_CREATE"
+                        (list (cstr "16") (cstr "8") (cstr "4") (cstr "f32") (cstr "rw") wp ap)) 0)
+        (cons 1 0)
+        (let* ((tid (dup-cstr pay))
+               (bad (scenario-steps! st pay tid ih oh gh 0 0))
+               (bad2 (scenario-fwd! st pay tid ih oh out bad))
+               (bad3 (scenario-last! st pay tid (list "HYBRID_TBE_SYNC" "HYBRID_TBE_FLUSH"
+                                                       "HYBRID_TBE_STATS" "HYBRID_TBE_FREE") bad2)))
+          (chk! "scenario files read back" (and (read-whole wp w 512) (read-whole ap acc 64)))
+          (cons bad3 (fnv (fnv (fnv 14695981039346656037 out 0 64) w 0 512) acc 0 64)))))))
+(def- scenario-w! ((w int) (i i64)) -> i64 !ffi
+  (if (fx>= i 128) 0 (progn (stof w (fx* i 4) (f32-mul 1040187392 (i64-f32 (fx- (mod i 37) 11))))
+                            (scenario-w! w (fx+ i 1)))))
+(def- scenario-g! ((g int) (i i64)) -> i64 !ffi
+  (if (fx>= i 16)
+    0
+    (progn (stof g (fx* i 4) (if (fx= (mod i 3) 0) 0 (f32-mul 1031798784 (i64-f32 (fx- i 7)))))
+           (scenario-g! g (fx+ i 1)))))
+(def- scenario-slots! ((st int) (ids int) (ih int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 4) 0 (progn (sto ih (fx* i 8) (fd-slot st 2 4 (+ ids (fx* i 16))))
+                          (scenario-slots! st ids ih (fx+ i 1)))))
+(def- scenario-steps! ((st int) (pay int) (tid int) (ih int) (oh int) (gh int) (i i64) (bad i64))
+  -> i64 !ffi
+  (if (fx>= i 8)
+    bad
+    (let ((id (cstr (str (ld ih (fx* (mod (fxshr i 1) 4) 8))))))
+      (scenario-steps! st pay tid ih oh gh (fx+ i 1)
+        (fx+ bad (if (fx= i 2)
+                   (fd-verb st pay "HYBRID_TBE_PREFETCH" (list tid id))
+                   (fd-verb st pay "HYBRID_TBE_BWD_ADAGRAD"
+                            (list tid id (cstr (str oh)) (cstr (str (fxand i 1)))
+                                  (cstr (str gh)) (cstr "0.1") (cstr "1e-6")))))))))
+(def- scenario-fwd! ((st int) (pay int) (tid int) (ih int) (oh int) (out int) (bad i64)) -> i64 !ffi
+  (if (fx> (fd-verb st pay "HYBRID_TBE_FWD"
+                    (list tid (cstr (str (ld ih 16))) (cstr (str oh)) (cstr "1"))) 0)
+    (fx+ bad 1)
+    (let ((s (lookup st (c-strtoull pay 0 10))))
+      (c-memcpy out (if (fx= (ldb st (lay-is-cuda)) 1) (ld s 104) (ld s 96)) 64)
+      bad)))
+(def- scenario-last! ((st int) (pay int) (tid int) (verbs (list str)) (bad i64)) -> i64 !ffi
+  (if (null verbs)
+    bad
+    (scenario-last! st pay tid (cdr verbs) (fx+ bad (fd-verb st pay (car verbs) (list tid))))))
+;; Write or read a whole file, reporting success.
+(def- write-whole ((path int) (p int) (n i64)) -> bool !ffi
+  (let ((f (c-fopen path (cstr "wb"))))
+    (and (not (= f 0)) (= (c-fwrite p n 1 f) 1) (fx= (c-fclose f) 0))))
+(def- read-whole ((path int) (p int) (n i64)) -> bool !ffi
+  (let ((f (c-fopen path (cstr "rb"))))
+    (and (not (= f 0)) (= (c-fread p n 1 f) 1) (fx= (c-fclose f) 0))))
+(def- fnv ((h int) (p int) (i i64) (n i64)) -> int !ffi
+  (if (fx>= i n) h (fnv (u64* (u64-xor h (ldb p i)) 1099511628211) p (fx+ i 1) n)))
+
+;; NCCL exchange record: pointer, size and peer for each transfer.
+(def- cb-x ((p int) (n int) (peer i64)) -> i64 !ffi
+  (let ((i (word 90)))
+    (if (fx< i 4)
+      (progn (sto (+ (word 92) (fx* i 24)) 0 p) (sto (+ (word 92) (fx* i 24)) 8 n)
+             (sto (+ (word 92) (fx* i 24)) 16 peer)))
+    (word-set 90 (fx+ i 1))
+    (if (fx= (word 90) (word 91)) 3 0)))
+(def- cb-send ((p int) (n int) (t i64) (peer i64) (c int) (s int)) -> i64 !ffi (cb-x p n peer))
+(def- cb-group () -> i64 0)
+
+;; Rank 1 of 3 exchanges unequal splits: exact offsets, sizes and peers, no zero-byte transfers,
+;; and any error is sticky.
+(def- test-qexchange! () -> i64 (!io !ffi)
+  (let ((st (fd-open 1)) (pg (xcalloc 1600)) (in (xcalloc 32)) (out (xcalloc 32))
+        (so (xcalloc 32)) (ro (xcalloc 32)) (api (nccl-api)))
+    (word-set 92 (xcalloc 96))
+    (bytes-fill! in 0)
+    (fill-i64! so (list 0 4 10 10) 0) (fill-i64! ro (list 0 3 9 14) 0)
+    (stoi pg 8 1) (stoi pg 12 3)
+    (sto api 24 (ffi-callback cb-group () -> i32))
+    (sto api 32 (ffi-callback cb-group () -> i32))
+    (sto api 8 (ffi-callback cb-send ((p c-ptr) (n u64) (t i32) (peer i32) (c c-ptr) (s c-ptr)) -> i32))
+    (sto api 16 (ffi-callback cb-send ((p c-ptr) (n u64) (t i32) (peer i32) (c c-ptr) (s c-ptr)) -> i32))
+    (qexchange-fails! st pg in out so ro 0)
+    (fq-sync! 0)
+    (chk! "exchange transfers and local copy"
+          (and (x-record in out) (fx= (c-memcmp (+ out 3) (+ in 4) 6) 0)))
+    (c-memset api 0 728)
+    (c-free (ld st (lay-hybrid))) (c-free (ld st (lay-streams))) (c-free st)
+    0))
+(def- bytes-fill! ((p int) (i i64)) -> i64 !ffi
+  (if (fx>= i 32) 0 (progn (stb p i (fx+ i 1)) (bytes-fill! p (fx+ i 1)))))
+(def- qexchange-fails! ((st int) (pg int) (in int) (out int) (so int) (ro int) (fail i64))
+  -> i64 (!io !ffi)
+  (if (fx> fail 3)
+    0
+    (progn (word-set 90 0) (word-set 91 fail)
+           (chk! "exchange reports each failure"
+                 (and (equal (ht-qexchange st pg 0 in out so ro) (fx= fail 0))
+                      (fx= (word 90) 3)))
+           (qexchange-fails! st pg in out so ro (fx+ fail 1)))))
+;; Nothing goes to rank 2 and 3 bytes come from rank 0, then 4 bytes out and 5 back.
+(def- x-record ((in int) (out int)) -> bool !ffi
+  (let ((x (word 92)))
+    (and (= (ld x 0) out) (= (ld x 8) 3) (= (ld x 16) 0)
+         (= (ld x 24) in) (= (ld x 32) 4) (= (ld x 40) 0)
+         (= (ld x 48) (+ out 9)) (= (ld x 56) 5) (= (ld x 64) 2))))
+
+;; Drop every fake allocation still live, and free every slot a state still holds.
+(def- drop-all! ((i i64)) -> i64 !ffi
+  (if (fx>= i 64)
+    0
+    (progn (if (not (= (word (fx+ 16 i)) 0)) (fd-drop (word (fx+ 16 i)))) (drop-all! (fx+ i 1)))))
+(def- free-state-slots! ((st int) (i i64)) -> i64 !ffi
+  (if (fx>= i 32768)
+    0
+    (progn (if (fx= (ldb (slot st i) 0) 1) (free-slot st i)) (free-state-slots! st (fx+ i 1)))))
+(def- free-cu-pool! ((st int) (i i64)) -> i64 !ffi
+  (if (fx>= i (ldi st (lay-cu-pool-len)))
+    0
+    (progn (fd-drop (ld (+ (+ st (lay-cu-pool)) (fx* i 24)) 8)) (free-cu-pool! st (fx+ i 1)))))
+;; One float out of a file at a byte offset.
+(def- file-f32 ((path int) (o i64)) -> int (!io !ffi)
+  (let ((f (c-fopen path (cstr "rb"))) (v (xcalloc 8)))
+    (chk! "backing file readable" (and (not (= f 0)) (fx= (c-fseek f o 0) 0)
+                                       (= (c-fread v 4 1 f) 1) (fx= (c-fclose f) 0)))
+    (ldf v 0)))
+
+;; A fork child drops host state without flushing a dirty row or calling the driver.
+(def- test-fork! ((wp int) (ap int) (cuda i64)) -> i64 (!io !ffi)
+  (if (fx>= cuda 2)
+    0
+    (let ((st (fd-open cuda)) (pay (xcalloc 256)) (g (xcalloc 32)) (id (xcalloc 8)) (off (xcalloc 8)))
+      (word-set 11 0)
+      (chk! "fork scenario" (fx= (car (fd-scenario st wp ap)) 0))
+      (const-fill! g 8 1065353216 0) (stoi id 0 2) (fill-i32! off (list 0 1) 0)
+      (let* ((ih (fd-slot st 2 1 id)) (oh (fd-slot st 2 2 off)) (gh (fd-slot st 0 8 g)))
+        (chk! "fork table creates"
+              (fx= (fd-verb st pay "HYBRID_TBE_CREATE"
+                            (list (cstr "16") (cstr "8") (cstr "4") (cstr "f32") (cstr "rw") wp ap)) 0))
+        (let ((w0 (file-f32 wp 64)) (tid (dup-cstr pay)))
+          (chk! "fork backward"
+                (fx= (fd-verb st pay "HYBRID_TBE_BWD_ADAGRAD"
+                              (list tid (cstr (str ih)) (cstr (str oh)) (cstr "0")
+                                    (cstr (str gh)) (cstr "0.1") (cstr "1e-6"))) 0))
+          (let ((n (word 10)) (live (word 12)))
+            (ht-fork-drop st) (ht-fork-drop st)
+            (chk! "fork drop flushes nothing and calls nothing"
+                  (and (= (ld st (lay-hybrid)) 0) (fx= (word 10) n) (fx= (word 12) live)
+                       (= w0 (file-f32 wp 64)))))))
+      (drop-all! 0)
+      (if (fx= cuda 0) (free-state-slots! st 0))
+      (pool-destroy (+ st (lay-pool))) (host-pool-drain st)
+      (c-free (ld st (lay-streams))) (c-free st)
+      (test-fork! wp ap (fx+ cuda 1)))))
+
+;; Device results have to match the CPU table. Then each driver call fails once: the error has to be
+;; reported, and teardown has to release every handle unless the session was poisoned with work
+;; possibly in flight. The last pass adds an active NCCL group, so event waits poll.
+(def- test-cuda! ((td int)) -> i64 (!io !ffi)
+  (let ((wp (path-in td "fd_w.bin")) (ap (path-in td "fd_a.bin")))
+    (c-setenv (cstr "ALIEN_ML_PATH_ROOTS") td 1)
+    (let ((r (cuda-passes! wp ap -1 0 0 0)))
+      (stb (dist-groups) 0 0) (stb (dist-groups) 2 0)
+      (chk! "driver calls and poisoned passes"
+            (and (fx> (car r) 60) (fx> (cdr r) 5) (fx< (cdr r) (car r))))
+      (test-qexchange!)
+      (test-fork! wp ap 0)
+      (c-unlink wp) (c-unlink ap) 0)))
+(def- cuda-passes! ((wp int) (ap int) (pass i64) (calls i64) (poisoned i64) (want int))
+  -> (pair i64 i64) (!io !ffi)
+  (if (and (fx> calls 0) (fx> pass (fx+ calls 1)))
+    (cons calls poisoned)
+    (let* ((nccl (and (fx> pass 0) (fx= pass (fx+ calls 1))))
+           (st (fd-open (if (fx>= pass 0) 1 0))))
+      (word-set 10 0)
+      (stb (dist-groups) 0 (if nccl 1 0)) (stb (dist-groups) 2 (if nccl 1 0))
+      (sto (dist-groups) 376 0)
+      (word-set 11 (if (and (fx> pass 0) (not nccl)) pass 0))
+      (let* ((sc (fd-scenario st wp ap)) (bad (car sc)) (got (cdr sc))
+             (want2 (if (fx< pass 0) got want)))
+        (chk! (cat "clean pass " (str pass))
+              (or (and (fx> pass 0) (not nccl))
+                  (and (fx= bad 0) (or (fx< pass 0) (= got want2)))))
+        (chk! (cat "failed call reported " (str pass))
+              (or (fx<= pass 0) nccl (fx> bad 0)))
+        (let ((calls2 (if (fx= pass 0) (word 10) calls)))
+          (word-set 11 0)
+          (let* ((dirty (fx= (ldb st (lay-poisoned)) 1))
+                 (dma (if (= (ld st (lay-hybrid)) 0) 0 (ld (ld st (lay-hybrid)) 14384))))
+            (ht-shutdown st)
+            (chk! "shutdown drains the transfer stream"
+                  (and (= (ld st (lay-hybrid)) 0)
+                       (or dirty (= dma 0) (fx= (fq-pending dma 0 0) 0))))
+            (free-state-slots! st 0)
+            (free-cu-pool! st 0)
+            (chk! "teardown releases every handle" (or (fx= (word 12) 0) dirty))
+            (drop-all! 0)
+            (pool-destroy (+ st (lay-pool))) (host-pool-drain st)
+            (c-free (ld st (lay-streams))) (c-free st)
+            (cuda-passes! wp ap (fx+ pass 1) calls2 (fx+ poisoned (if dirty 1 0)) want2)))))))

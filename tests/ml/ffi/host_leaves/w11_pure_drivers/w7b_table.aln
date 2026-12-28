@@ -1,0 +1,449 @@
+;;; Table verbs, eviction regressions and the CPU row kernels.
+
+;; Flush-to-zero on and denormals-are-zero off, returning the saved environment. The control word
+;; sits 28 bytes into fenv_t on x86, which is the only place this runs.
+(def- ftz-on! () -> int !ffi
+  (let ((e (xcalloc 64)))
+    (c-feget e)
+    (let ((saved (xcalloc 64)) (csr (ffi-read-u32 e 28)))
+      (c-memcpy saved e 64)
+      (ffi-write-i32 e 28 (fxand (fxor csr 32768) -65))
+      (c-feset e)
+      saved)))
+;; Whether flush-to-zero actually took: 0 plus a negative subnormal reads back as zero.
+(def- ftz-probe () -> bool !ffi
+  (fx= (f32-add 0 2147483649) 0))
+
+;; Create, forward, backward, stats, prefetch, and the capture and unrelated-verb guards.
+(def- test-table! ((st int)) -> i64 (!io !ffi)
+  (let ((pay (xcalloc 256)) (ec (xcalloc 64)) (eb (xcalloc 256)))
+    (ht-ok! st pay ec eb "HYBRID_TBE_CREATE" (strs (list "16" "8" "4" "f32" "ram" "-" "-")))
+    (let* ((tid (dup-cstr pay)) (ids (alloc! st 4 5 0 eb)) (off (alloc! st 2 3 0 eb))
+           (gr (alloc! st 0 16 0 eb)))
+      (fill-i64! (host st (car ids)) (list 2 5 2 7 9) 0)
+      (fill-i32! (host st (car off)) (list 0 3 5) 0)
+      (grad-fill! (host st (car gr)) 0)
+      (ht-ok! st pay ec eb "HYBRID_TBE_FWD" (list tid (cdr ids) (cdr off) (cstr "1")))
+      (ht-ok! st pay ec eb "HYBRID_TBE_BWD_ADAGRAD"
+              (list tid (cdr ids) (cdr off) (cstr "1") (cdr gr) (cstr "0.1") (cstr "1e-6")))
+      (chk! "backward reports four rows" (str-eq pay "4"))
+      (ht-ok! st pay ec eb "HYBRID_TBE_STATS" (list tid))
+      (chk! "stats hits and misses" (str-has pay "hits=4 misses=4"))
+      (let ((z (xcalloc 96)))
+        (c-memset z 48 60) (c-strncpy (+ z 60) tid 35)
+        (ht-ok! st pay ec eb "HYBRID_TBE_STATS" (list z))
+        (chk! "leading zeros in a table id" (str-has pay "hits=4 misses=4")))
+      ;; Prefetch without a backing store reads uninitialized malloc storage, which is what
+      ;; Memcheck is here to judge.
+      (ht-ok! st pay ec eb "HYBRID_TBE_PREFETCH" (list tid (cdr ids)))
+      (if (fx= (word 3) 1) (test-ftz-bwd! st pay ec eb))
+      (if (fx= (word 3) 1) (test-snan!))
+      (test-small-caps! st pay ec eb 2)
+      (ht-ok! st pay ec eb "HYBRID_TBE_FLUSH" (list tid))
+      (ht-ok! st pay ec eb "HYBRID_TBE_FREE" (list tid))
+      (chk! "freed table is stale"
+            (and (fx= (ht-call st pay ec eb "HYBRID_TBE_STATS" (list tid)) -1)
+                 (str-eq ec "ERR_STALE_HANDLE")))
+      (test-capture! st pay ec eb))))
+(def- grad-fill! ((p int) (i i64)) -> i64 !ffi
+  (if (fx>= i 16) 0 (progn (stof p (fx* i 4) (f32-mul 1048576000 (i64-f32 (fx+ i 1))))
+                            (grad-fill! p (fx+ i 1)))))
+
+;; A backward pass under flush-to-zero with a negative subnormal gradient. When flushing really
+;; happens, the weight and the accumulator both have to come back as exact zero.
+(def- test-ftz-bwd! ((st int) (pay int) (ec int) (eb int)) -> i64 (!io !ffi)
+  (ht-ok! st pay ec eb "HYBRID_TBE_CREATE" (strs (list "16" "8" "4" "f32" "ram" "-" "-")))
+  (let* ((tid (dup-cstr pay)) (tbl (ht-find (ld st (lay-hybrid)) (c-strtoull tid 0 10)))
+         (ids (alloc! st 2 2 0 eb)) (off (alloc! st 2 3 0 eb)) (gr (alloc! st 0 16 0 eb)))
+    (chk! "table found" (not (= tbl 0)))
+    (c-memset (ld tbl 80) 0 (ld tbl 88))
+    (fill-i32! (host st (car ids)) (list 0 1) 0)
+    (fill-i32! (host st (car off)) (list 0 1 2) 0)
+    (sub-fill! (host st (car gr)) 0)
+    (let* ((saved (ftz-on!)) (flushed (ftz-probe))
+           (br (ht-call st pay ec eb "HYBRID_TBE_BWD_ADAGRAD"
+                        (list tid (cdr ids) (cdr off) (cstr "1") (cdr gr) (cstr "1.0") (cstr "1e-6"))))
+           (flr (ht-call st pay ec eb "HYBRID_TBE_FLUSH" (list tid))))
+      (c-feset saved)
+      (let ((w0 (ldf (ld tbl 80) 0)) (a0 (ldf (ld tbl 120) 0))
+            (frr (ht-call st pay ec eb "HYBRID_TBE_FREE" (list tid))))
+        (chk! "flush-to-zero backward"
+              (and (fx= br 1) (fx= flr 1) (fx= frr 1)
+                   (or (not flushed) (and (= w0 0) (= a0 0)))))))
+    0))
+(def- sub-fill! ((p int) (i i64)) -> i64 !ffi
+  (if (fx>= i 16) 0 (progn (stof p (fx* i 4) 2147483649) (sub-fill! p (fx+ i 1)))))
+
+;; A zero gradient against a signaling NaN weight mustn't raise FE_INVALID or quiet the NaN.
+(def- test-snan! () -> i64 (!io !ffi)
+  (let ((t (xcalloc 224)) (row (xcalloc 36)) (g (xcalloc 32)))
+    (stoi t 64 8) (stoi t 68 36)
+    (snan-fill! row g 0)
+    (c-feclear 63)
+    (ht-bwd-row t row g (as-f32 1036831949) (as-f32 897988541))
+    (chk! "signaling NaN kept quiet"
+          (and (fx= (c-fetest 1) 0) (= (ldf row 0) 2141192193) (= (ldf row 8) 2141192193)
+               (= (ldf row 20) 2141192193)))
+    0))
+(def- snan-fill! ((row int) (g int) (i i64)) -> i64 !ffi
+  (if (fx>= i 8)
+    0
+    (let ((is-s (or (fx= i 0) (fx= i 2) (fx= i 5))))
+      (stof row (fx* i 4) (if is-s 2141192193 1065353216))
+      (stof g (fx* i 4) (if is-s 0 1048576000))
+      (snan-fill! row g (fx+ i 1)))))
+
+;; Capacities 2 and 3 with repeated single-row prefetch and forward. A table that bricks itself
+;; with a reserved marker fails one of these.
+(def- test-small-caps! ((st int) (pay int) (ec int) (eb int) (cap i64)) -> i64 (!io !ffi)
+  (if (fx> cap 3)
+    0
+    (progn (ht-ok! st pay ec eb "HYBRID_TBE_CREATE"
+                   (list (cstr "16") (cstr "8") (cstr (str cap)) (cstr "f32") (cstr "ram")
+                         (cstr "-") (cstr "-")))
+           (let* ((tid (dup-cstr pay)) (ids (alloc! st 2 1 0 eb)) (off (alloc! st 2 2 0 eb)))
+             (fill-i32! (host st (car off)) (list 0 1) 0)
+             (small-cap-reps! st pay ec eb tid ids off 0)
+             (ht-ok! st pay ec eb "HYBRID_TBE_FREE" (list tid)))
+           (test-small-caps! st pay ec eb (fx+ cap 1)))))
+(def- small-cap-reps! ((st int) (pay int) (ec int) (eb int) (tid int) (ids (pair i64 int))
+                       (off (pair i64 int)) (rep i64)) -> i64 (!io !ffi)
+  (if (fx>= rep 3)
+    0
+    (progn (stoi (host st (car ids)) 0 (fx+ 3 rep))
+           (ht-ok! st pay ec eb "HYBRID_TBE_PREFETCH" (list tid (cdr ids)))
+           (ht-ok! st pay ec eb "HYBRID_TBE_FWD" (list tid (cdr ids) (cdr off) (cstr "1")))
+           (small-cap-reps! st pay ec eb tid ids off (fx+ rep 1)))))
+
+;; An unrelated H verb returns 0 without touching its arguments, and capture is refused before
+;; argument packing rather than after it.
+(def- test-capture! ((st int) (pay int) (ec int) (eb int)) -> i64 (!io !ffi)
+  (let ((big (xcalloc 1024)))
+    (c-memset big 57 1023)
+    (stb ec 0 0) (stb eb 0 0)
+    (chk! "unrelated verb ignored"
+          (and (fx= (ht-call st pay ec eb "HSTU_UNRELATED_OP" (list big big)) 0) (fx= (ldb ec 0) 0)))
+    (stb (cu st) 481 1)
+    (chk! "capture refused"
+          (and (fx= (ht-call st pay ec eb "HYBRID_TBE_STATS" (list big)) -1) (str-eq ec "ERR_CAPTURE")))
+    (chk! "unknown table verb"
+          (and (fx= (ht-call st pay ec eb "HYBRID_TBE_NO_SUCH" (list big)) -1) (str-eq ec "ERR_PARSE")))
+    (stb (cu st) 481 0)
+    0))
+
+;; Forward one batch and check the pooled rows, then free the output.
+(def- chk-fwd! ((st int) (tid int) (ai int) (ao int) (bags i64) (w0 int) (w1 int)) -> bool (!io !ffi)
+  (let ((pay (xcalloc 256)) (ec (xcalloc 64)) (eb (xcalloc 256)))
+    (ht-ok! st pay ec eb "HYBRID_TBE_FWD" (list tid ai ao (cstr "0")))
+    (let ((os (lookup st (c-strtoull pay 0 10))))
+      (chk! "forward output found" (not (= os 0)))
+      (chk! "forward values" (fwd-values (ld os 96) bags w0 w1 0))
+      (free-slot st (/ (- os (+ st (lay-slots))) (lay-slot)))
+      t)))
+(def- fwd-values ((p int) (bags i64) (w0 int) (w1 int) (j i64)) -> bool !ffi
+  (cond ((fx>= j 8) t)
+        ((not (= (ldf p (fx* j 4)) w0)) nil)
+        ((and (fx= bags 2) (not (= (ldf p (fx+ 32 (fx* j 4))) w1))) nil)
+        (t (fwd-values p bags w0 w1 (fx+ j 1)))))
+
+;; Prefetch a tail then a head at two capacities, which used to lose the unique list.
+(def- test-tail-head! ((st int) (pay int) (ec int) (eb int) (caps (list str))) -> i64 (!io !ffi)
+  (if (null caps)
+    0
+    (progn (ht-ok! st pay ec eb "HYBRID_TBE_CREATE"
+                   (strs (list "128" "8" (car caps) "f32" "ram" "-" "-")))
+           (let* ((tid (dup-cstr pay)) (a1 (alloc! st 2 1 0 eb)) (a2 (alloc! st 2 2 0 eb)))
+             (stoi (host st (car a1)) 0 1)
+             (fill-i32! (host st (car a2)) (list 2 1) 0)
+             (ht-ok! st pay ec eb "HYBRID_TBE_PREFETCH" (list tid (cdr a1)))
+             (ht-ok! st pay ec eb "HYBRID_TBE_PREFETCH" (list tid (cdr a2)))
+             (ht-ok! st pay ec eb "HYBRID_TBE_FREE" (list tid))
+             (free-slot st (car a1)) (free-slot st (car a2)))
+           (test-tail-head! st pay ec eb (cdr caps)))))
+
+;; Write a weight file whose row r is filled with r, plus a zero accumulator file.
+(def- write-backing! ((wp int) (ap int)) -> i64 (!io !ffi)
+  (let ((fw (c-fopen wp (cstr "wb"))) (fa (c-fopen ap (cstr "wb"))) (v (xcalloc 8)))
+    (chk! "backing files open" (and (not (= fw 0)) (not (= fa 0))))
+    (backing-rows! fw fa v 0)
+    (c-fclose fw) (c-fclose fa) 0))
+(def- backing-rows! ((fw int) (fa int) (v int) (r i64)) -> i64 !ffi
+  (if (fx>= r 16)
+    0
+    (progn (stof v 0 (i64-f32 r)) (backing-cols! fw v 0)
+           (stof v 0 0) (c-fwrite v 4 1 fa)
+           (backing-rows! fw fa v (fx+ r 1)))))
+(def- backing-cols! ((fw int) (v int) (j i64)) -> i64 !ffi
+  (if (fx>= j 8) 0 (progn (c-fwrite v 4 1 fw) (backing-cols! fw v (fx+ j 1)))))
+
+;; A file-backed capacity-4 table: warm four rows, then three forwards that force eviction choices.
+(def- test-file-table! ((st int) (td int)) -> i64 (!io !ffi)
+  (let ((pay (xcalloc 256)) (ec (xcalloc 64)) (eb (xcalloc 256))
+        (wp (path-in td (cat "w7b_r10_w_" (cat (str (c-getpid)) ".bin"))))
+        (ap (path-in td (cat "w7b_r10_a_" (cat (str (c-getpid)) ".bin")))))
+    (test-tail-head! st pay ec eb (list "4" "64"))
+    (write-backing! wp ap)
+    (c-setenv (cstr "ALIEN_ML_PATH_ROOTS") td 1)
+    (ht-ok! st pay ec eb "HYBRID_TBE_CREATE"
+            (list (cstr "16") (cstr "8") (cstr "4") (cstr "f32") (cstr "rw") wp ap))
+    (let* ((tid (dup-cstr pay)) (i1 (alloc! st 2 1 0 eb)) (o1 (alloc! st 2 2 0 eb))
+           (i2 (alloc! st 2 2 0 eb)) (o2 (alloc! st 2 3 0 eb))
+           (i3 (alloc! st 2 3 0 eb)) (o3 (alloc! st 2 2 0 eb)))
+      (fill-i32! (host st (car o1)) (list 0 1) 0)
+      (fill-i32! (host st (car o2)) (list 0 1 2) 0)
+      (fill-i32! (host st (car o3)) (list 0 3) 0)
+      (warm-rows! st pay ec eb tid i1 o1 1)
+      (fill-i32! (host st (car i2)) (list 5 4) 0)
+      (chk-fwd! st tid (cdr i2) (cdr o2) 2 (i64-f32 5) (i64-f32 4))
+      (stoi (host st (car i1)) 0 1)
+      (chk-fwd! st tid (cdr i1) (cdr o1) 1 (i64-f32 1) 0)
+      (fill-i32! (host st (car i3)) (list 1 2 3) 0)
+      (chk-fwd! st tid (cdr i3) (cdr o3) 1 (i64-f32 6) 0)
+      (ht-call st pay ec eb "HYBRID_TBE_FREE" (list tid))
+      (free-slots! st (list (car i1) (car o1) (car i2) (car o2) (car i3) (car o3))))
+    (c-unlink wp) (c-unlink ap) 0))
+(def- warm-rows! ((st int) (pay int) (ec int) (eb int) (tid int) (i1 (pair i64 int))
+                  (o1 (pair i64 int)) (r i64)) -> i64 (!io !ffi)
+  (if (fx> r 4)
+    0
+    (progn (stoi (host st (car i1)) 0 r)
+           (ht-ok! st pay ec eb "HYBRID_TBE_FWD" (list tid (cdr i1) (cdr o1) (cstr "0")))
+           (let ((os (lookup st (c-strtoull pay 0 10))))
+             (if (not (= os 0)) (free-slot st (/ (- os (+ st (lay-slots))) (lay-slot)))))
+           (warm-rows! st pay ec eb tid i1 o1 (fx+ r 1)))))
+(def- free-slots! ((st int) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (free-slot st (car xs)) (free-slots! st (cdr xs)))))
+;; A path inside the temp directory.
+(def- path-in ((td int) (name str)) -> int !ffi
+  (let ((p (xcalloc 640))) (c-strncpy p td 500) (c-strcat p (cstr (cat "/" name))) p))
+
+;; Splitmix64, so the driver can find keys that really collide in production's hash.
+(def- sm64 ((x int)) -> int
+  (let* ((a (u64* (u64-xor x (u64-shr x 30)) 13787848793156543929))
+         (b (u64* (u64-xor a (u64-shr a 27)) 10723151780598845931)))
+    (u64-xor b (u64-shr b 31))))
+(def- colliding! ((p int) (k int) (got i64)) -> i64 !ffi
+  (cond ((fx>= got 65) got)
+        ((= (mod (sm64 k) 256) 0) (sto p (fx* got 8) k) (colliding! p (+ k 1) (fx+ got 1)))
+        (t (colliding! p (+ k 1) got))))
+
+;; Sixty-five colliding keys in reverse, then a flood. The first key seen has to stay the head, and
+;; hit and miss accounting has to say which end survived.
+(def- test-collision! ((st int)) -> i64 (!io !ffi)
+  (let ((pay (xcalloc 256)) (ec (xcalloc 64)) (eb (xcalloc 256)) (asc (xcalloc 520)))
+    (ht-ok! st pay ec eb "HYBRID_TBE_CREATE" (strs (list "30000" "8" "128" "f32" "ram" "-" "-")))
+    (let* ((tid (dup-cstr pay)) (tbl (ht-find (ld st (lay-hybrid)) (c-strtoull tid 0 10)))
+           (a1 (alloc! st 4 65 0 eb)) (a2 (alloc! st 4 64 0 eb))
+           (a3 (alloc! st 4 1 0 eb)) (a4 (alloc! st 4 1 0 eb)))
+      (chk! "collision table found" (not (= tbl 0)))
+      (colliding! asc 1 0)
+      (chk! "colliding keys are the recorded ones"
+            (and (= (ld asc 0) 143) (= (ld asc 512) 13726)))
+      (collision-fill! (host st (car a1)) (host st (car a2)) asc 0)
+      (sto (host st (car a3)) 0 13726) (sto (host st (car a4)) 0 143)
+      (ht-ok! st pay ec eb "HYBRID_TBE_PREFETCH" (list tid (cdr a1)))
+      (chk! "first occurrence stays head"
+            (= (ld (+ (ld tbl 160) (fx* (ldi tbl 56) 32)) 0) 143))
+      (ht-ok! st pay ec eb "HYBRID_TBE_PREFETCH" (list tid (cdr a2)))
+      (let ((h0 (ld tbl 16)) (m0 (ld tbl 24)))
+        (ht-ok! st pay ec eb "HYBRID_TBE_PREFETCH" (list tid (cdr a3)))
+        (chk! "evicted key misses" (and (= (ld tbl 16) h0) (= (ld tbl 24) (+ m0 1)))))
+      (let ((h0 (ld tbl 16)) (m0 (ld tbl 24)))
+        (ht-ok! st pay ec eb "HYBRID_TBE_PREFETCH" (list tid (cdr a4)))
+        (chk! "head key hits" (and (= (ld tbl 16) (+ h0 1)) (= (ld tbl 24) m0))))
+      (ht-call st pay ec eb "HYBRID_TBE_FREE" (list tid))
+      (free-slots! st (list (car a1) (car a2) (car a3) (car a4))))
+    0))
+(def- collision-fill! ((p1 int) (p2 int) (asc int) (i i64)) -> i64 !ffi
+  (cond ((fx< i 65)
+         (sto p1 (fx* i 8) (ld asc (fx* (fx- 64 i) 8)))
+         (if (fx< i 64) (sto p2 (fx* i 8) (fx+ 20000 i)))
+         (collision-fill! p1 p2 asc (fx+ i 1)))
+        (t 0)))
+
+;; NaNs compare by class, because a vector step may quiet one differently from the scalar reference.
+(def- vk-bits ((u int)) -> int
+  (if (> (mod u 2147483648) 2139095040) 2143289344 u))
+(def- vk-get ((row int) (d i64) (bf i64)) -> int !ffi
+  (if (fx= bf 1)
+    (fxshl (ffi-read-u16 row (fx* d 2)) 16)
+    (ldf row (fx* d 4))))
+(def- specials () -> (list int)
+  (list 0 2147483648 2139095040 4286578688 2143289345 2139095041 1 2147483649 2139095039
+        1065385984 1065451520 8388608))
+(def- nth-int ((xs (list int)) (i i64)) -> int
+  (if (fx= i 0) (car xs) (nth-int (cdr xs) (fx- i 1))))
+(def- at-vec ((b (list int)) (i i64)) -> int (nth-int b i))
+
+;; The CPU row kernels at every width from 1 to 70, against scalar f32 references. Buffers are
+;; reused, because 4,480 rounds of fresh allocations would say more about the allocator than the
+;; kernels.
+(def- test-vectors! () -> i64 (!io !ffi)
+  (let ((b (list (xcalloc 300) (xcalloc 300) (xcalloc 288) (xcalloc 288) (xcalloc 288)
+                 (xcalloc 288) (xcalloc 224))))
+    (vector-dims! b 88172645463325252 1)
+    (test-bf16-ties! 1)
+    (test-subnormal-update! 1)
+    (if (fx= (word 3) 1) (test-ftz-bags! 1))
+    0))
+(def- vector-dims! ((b (list int)) (rng int) (dim i64)) -> int (!io !ffi)
+  (if (fx> dim 70) rng (vector-dims! b (vector-its! b rng dim 0) (fx+ dim 1))))
+(def- vector-its! ((b (list int)) (rng int) (dim i64) (it i64)) -> int (!io !ffi)
+  (if (fx>= it 64) rng (vector-its! b (vector-one! b rng dim it) dim (fx+ it 1))))
+
+;; One width and iteration: zero, add a row, add gradients three times, then a backward row.
+(def- vector-one! ((b (list int)) (rng int) (dim i64) (it i64)) -> int (!io !ffi)
+  (let* ((row (at-vec b 0)) (t (at-vec b 6)) (bf (fxand it 1))
+         (wb (fx* dim (if (fx= bf 1) 2 4))) (stride (fx+ (fxand (fx+ wb 3) -4) 4))
+         (acc (if (fx= (mod it 5) 0) 0 1048576000)))
+    (c-memset t 0 224) (c-memset row 0 300)
+    (stoi t 64 dim) (stb t 76 bf) (stoi t 72 wb) (stoi t 68 stride)
+    (let ((rng2 (vector-fill! b rng dim bf it 0)))
+      (stof row (fx- stride 4) acc)
+      (c-memcpy (at-vec b 1) row 300)
+      (ht-zero (at-vec b 5) dim)
+      (ht-add-row (at-vec b 3) row dim bf)
+      (chk! (cat "row add dim " (str dim)) (vector-add-check! b dim bf 0))
+      (ht-add-grad (at-vec b 3) (at-vec b 2) dim (as-f32 1050253722) 3)
+      (vector-grad-ref! b dim 0)
+      (chk! "gradient add" (fx= (c-memcmp (at-vec b 3) (at-vec b 4) 288) 0))
+      (ht-bwd-row t row (at-vec b 2) (as-f32 1036831949) (as-f32 897988541))
+      (vector-bwd-check! b dim bf stride acc)
+      rng2)))
+
+;; The old harness's generator and mixture: specials, idle vectors and ordinary values.
+(def- vector-fill! ((b (list int)) (rng int) (dim i64) (bf i64) (it i64) (d i64)) -> int !ffi
+  (if (fx>= d 72)
+    rng
+    (let* ((r1 (u64-xor rng (u64-shl rng 13))) (r2 (u64-xor r1 (u64-shr r1 7)))
+           (r (u64-xor r2 (u64-shl r2 17)))
+           (w (if (and (not (fx= (fxand it 6) 0)) (= (mod r 8) 0))
+                (nth-int (specials) (mod (u64-shr r 8) 12))
+                0))
+           (a0 (f32-mul (i64-f32 (- (mod (u64-shr r 16) 1024) 512)) 1008981770))
+           (a (if (= w 0) a0 w))
+           (b0 (if (= (mod (u64-shr r 40) 2) 1)
+                 (f32-mul (i64-f32 (- (mod (u64-shr r 44) 1024) 512)) 981668463)
+                 0))
+           (g (if (and (not (fx= (fxand it 8) 0)) (> (u64-shr r 58) 3))
+                (if (= (u64-shr r 63) 1) 2147483648 0)
+                b0)))
+      (stof (at-vec b 2) (fx* d 4) g)
+      (stof (at-vec b 3) (fx* d 4) (f32-mul 1056964608 g))
+      (stof (at-vec b 4) (fx* d 4) (f32-mul 1056964608 g))
+      (stof (at-vec b 5) (fx* d 4) 1088421888)
+      (if (fx< d dim)
+        (if (fx= bf 1)
+          (ffi-write-u16 (at-vec b 0) (fx* d 2) (u64-shr a 16))
+          (stof (at-vec b 0) (fx* d 4) a)))
+      (vector-fill! b r dim bf it (fx+ d 1)))))
+
+;; Compare the row add and the zeroing, then reset both sides for the gradient check.
+(def- vector-add-check! ((b (list int)) (dim i64) (bf i64) (d i64)) -> bool !ffi
+  (cond ((fx>= d 72) t)
+        (t (if (fx< d dim)
+             (stof (at-vec b 4) (fx* d 4)
+                   (f32-add (ldf (at-vec b 4) (fx* d 4)) (vk-get (at-vec b 0) d bf))))
+           (let ((ok (and (= (vk-bits (ldf (at-vec b 3) (fx* d 4)))
+                             (vk-bits (ldf (at-vec b 4) (fx* d 4))))
+                          (= (ldf (at-vec b 5) (fx* d 4)) (if (fx< d dim) 0 1088421888)))))
+             (stof (at-vec b 3) (fx* d 4) 1040187392)
+             (stof (at-vec b 4) (fx* d 4) 1040187392)
+             (and ok (vector-add-check! b dim bf (fx+ d 1)))))))
+(def- vector-grad-ref! ((b (list int)) (dim i64) (d i64)) -> i64 !ffi
+  (if (fx>= d dim)
+    0
+    (progn (vector-grad-n! b d 0) (vector-grad-ref! b dim (fx+ d 1)))))
+(def- vector-grad-n! ((b (list int)) (d i64) (j i64)) -> i64 !ffi
+  (if (fx>= j 3)
+    0
+    (progn (stof (at-vec b 4) (fx* d 4)
+                 (f32-add (ldf (at-vec b 4) (fx* d 4))
+                          (f32-mul (ldf (at-vec b 2) (fx* d 4)) 1050253722)))
+           (vector-grad-n! b d (fx+ j 1)))))
+
+;; The accumulator and every weight after a backward row, with idle weights untouched.
+(def- vector-bwd-check! ((b (list int)) (dim i64) (bf i64) (stride i64) (acc0 int)) -> bool (!io !ffi)
+  (let* ((ss (sum-squares (at-vec b 2) dim 0 0))
+         (acc (f32-add acc0 (f32-mul ss (f32-div 1065353216 (i64-f32 dim)))))
+         (step (f32-div 1036831949 (f32-add (f32-sqrt acc) 897988541))))
+    (chk! "backward accumulator" (= (ldf (at-vec b 0) (fx- stride 4)) acc))
+    (chk! "backward weights" (vector-weights b dim bf step 0))))
+(def- sum-squares ((g int) (dim i64) (d i64) (ss int)) -> int !ffi
+  (if (fx>= d dim)
+    ss
+    (sum-squares g dim (fx+ d 1) (f32-add ss (f32-mul (ldf g (fx* d 4)) (ldf g (fx* d 4)))))))
+(def- vector-weights ((b (list int)) (dim i64) (bf i64) (step int) (d i64)) -> bool !ffi
+  (cond ((fx>= d dim) t)
+        ((= (mod (ldf (at-vec b 2) (fx* d 4)) 2147483648) 0)
+         (and (= (vk-get (at-vec b 0) d bf) (vk-get (at-vec b 1) d bf))
+              (vector-weights b dim bf step (fx+ d 1))))
+        (t (let* ((f (f32-sub (vk-get (at-vec b 1) d bf)
+                              (f32-mul (ldf (at-vec b 2) (fx* d 4)) step)))
+                  (want (if (fx= bf 1) (fxshl (f32-bf16 (as-f32 f)) 16) f)))
+             (and (= (vk-bits (vk-get (at-vec b 0) d bf)) (vk-bits want))
+                  (vector-weights b dim bf step (fx+ d 1)))))))
+
+;; BF16 ties go to even. With a zero weight and a step of one, the update stores the negation.
+(def- test-bf16-ties! ((dim i64)) -> i64 (!io !ffi)
+  (if (fx> dim 33) 0 (progn (bf16-ties-k! dim 0) (test-bf16-ties! (fx+ dim 1)))))
+(def- bf16-ties-k! ((dim i64) (k i64)) -> i64 (!io !ffi)
+  (if (fx>= k 4)
+    0
+    (let ((row (xcalloc 66)) (g (xcalloc 132))
+          (ins (list 3212869632 3212935168 3212869633 3212935167))
+          (want (list 16256 16258 16257 16257)))
+      (ties-fill! g ins dim k 0)
+      (let ((end (ht-update row g dim 1 (as-f32 1065353216))))
+        (chk! "vector step leaves a short tail" (<= (- dim end) 3))
+        (chk! "BF16 ties to even" (ties-check row want k end 0)))
+      (bf16-ties-k! dim (fx+ k 1)))))
+(def- ties-fill! ((g int) (ins (list int)) (dim i64) (k i64) (d i64)) -> i64 !ffi
+  (if (fx>= d dim) 0 (progn (stof g (fx* d 4) (nth-int ins (mod (fx+ d k) 4)))
+                            (ties-fill! g ins dim k (fx+ d 1)))))
+(def- ties-check ((row int) (want (list int)) (k i64) (end int) (d i64)) -> bool !ffi
+  (cond ((>= d end) t)
+        ((not (= (ffi-read-u16 row (fx* d 2)) (nth-int want (mod (fx+ d k) 4)))) nil)
+        (t (ties-check row want k end (fx+ d 1)))))
+
+;; The smallest subnormal gradient is still active.
+(def- test-subnormal-update! ((dim i64)) -> i64 (!io !ffi)
+  (if (fx> dim 33)
+    0
+    (let ((row (xcalloc 66)) (g (xcalloc 132)))
+      (const-fill! g dim 2147483649 0)
+      (let ((end (ht-update row g dim 1 (as-f32 1233125376))))
+        (chk! "subnormal gradient stays active" (u16-all row end 16 0)))
+      (test-subnormal-update! (fx+ dim 1)))))
+(def- const-fill! ((p int) (n i64) (v int) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (stof p (fx* i 4) v) (const-fill! p n v (fx+ i 1)))))
+(def- u16-all ((p int) (end int) (v int) (d i64)) -> bool !ffi
+  (cond ((>= d end) t) ((not (= (ffi-read-u16 p (fx* d 2)) v)) nil)
+        (t (u16-all p end v (fx+ d 1)))))
+
+;; One row hit by singleton bags adds each gradient unscaled. Under flush-to-zero a multiply would
+;; flush the second, subnormal one, and the weight would come back -2 rather than -2.5.
+(def- test-ftz-bags! ((dim i64)) -> i64 (!io !ffi)
+  (if (fx> dim 33)
+    0
+    (let ((t (xcalloc 224)) (cache (xcalloc 136)) (g (xcalloc 264)) (slots (xcalloc 32))
+          (u (xcalloc 32)) (off (xcalloc 12)) (bt (xcalloc 816)) (ctx (xcalloc 48)))
+      (stoi t 64 dim) (stoi t 72 (fx* dim 4)) (stoi t 68 (fx+ (fx* dim 4) 4))
+      (fill-i32! off (list 0 1 2) 0)
+      (stoi bt 0 2) (stoi bt 4 2) (stoi bt 8 1) (sto bt 16 u) (sto bt 544 off)
+      (sto t 176 cache) (sto t 160 slots)
+      (ftz-bags-fill! g dim 0)
+      (sto ctx 0 t) (sto ctx 8 bt) (sto ctx 16 0) (sto ctx 24 g)
+      (stof ctx 32 1065353216) (stof ctx 36 8388608) (stoi ctx 40 1)
+      (let ((saved (ftz-on!)))
+        (ht-bwd-cpu ctx 0 1)
+        (c-feset saved))
+      (chk! "singleton bags under flush-to-zero" (f32-all cache dim 3223322624 0))
+      (test-ftz-bags! (fx+ dim 1)))))
+(def- ftz-bags-fill! ((g int) (dim i64) (d i64)) -> i64 !ffi
+  (if (fx>= d dim)
+    0
+    (progn (stof g (fx* d 4) 16777216) (stof g (fx* (fx+ dim d) 4) 4194304)
+           (ftz-bags-fill! g dim (fx+ d 1)))))
+(def- f32-all ((p int) (n i64) (v int) (d i64)) -> bool !ffi
+  (cond ((fx>= d n) t) ((not (= (ldf p (fx* d 4)) v)) nil) (t (f32-all p n v (fx+ d 1)))))

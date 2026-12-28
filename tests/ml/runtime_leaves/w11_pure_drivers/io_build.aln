@@ -1,0 +1,152 @@
+;;; tests/ml/runtime_leaves/w11_pure_drivers/io_build.aln -- Builds the I/O step driver and the C runtime that it drives.
+;;;
+;;; The driver is one Typed Alien-S module joined from the parts io_*.als. It calls static functions of
+;;; ext/ml/alien_ml_rt.c and has to answer that file's calls of its own rt_cuda_sync. The file is therefore compiled to
+;;; assembly at -O0, which keeps every static function whole, and a second assembly file includes it, adds a global alias
+;;; io_<name> for each symbol that the driver uses and makes rt_cuda_sync weak. Exposing the statics of a finished object
+;;; with objcopy isn't enough, because the assembler has bound those calls to the function by then.
+
+(module w11_pure_drivers.io_build
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.runtime_build :as rb)
+  (import ml.cabi_harness :as ch)
+  (export build-driver! build-runtime! link-driver! layout! skip-reason)
+
+  ;; Runs one build step and raises its output unless it exits 0. Returns stdout.
+  (def- step! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat "I/O step driver: " what " failed: " (at r 1) (at r 2))))))
+
+  ;; Path of a file of this directory.
+  (def- here ((name str)) -> str (cat "tests/ml/runtime_leaves/w11_pure_drivers/" name))
+
+  ;; Text of the parts, joined in this order.
+  (def- driver-src () -> str !fs-ro
+    (join-parts (list "io_fields" "io_state" "io_mock" "io_sweeps" "io_sweep_st" "io_contracts" "io_quant" "io_fences" "io_main") ""))
+  ;; Appends each named part and a newline to acc.
+  (def- join-parts ((names (list str)) (acc str)) -> str !fs-ro
+    (if (null names) acc (join-parts (cdr names) (cat acc (read-file (here (cat (car names) ".als"))) "\n"))))
+
+  ;; Each C function that the driver declares with its number of arguments, as --allow-extern-leaf takes them. The compiler
+  ;; checks every access and call of the driver itself and trusts only these.
+  (def- imports (forms (acc (list str))) -> str
+    (cond ((null forms) (string-join (reverse acc) ","))
+          ((eq (car (car forms)) 'extern-leaf)
+           (let* ((f (car forms)) (named (stringp (nth 2 f))) (sym (if named (nth 2 f) (str (cadr f)))))
+             (imports (cdr forms) (cons (cat sym ":" (str (length (nth (if named 3 2) f)))) acc))))
+          (t (imports (cdr forms) acc))))
+
+  ;; Native target of this host, from the one central detection helper.
+  (def- host-target () -> str (!exec)
+    (ch/host-target))
+
+  ;; Compiles the driver and the cell that holds its state into tmp. Returns the two objects, the driver first.
+  (def build-driver! ((al str) (tmp str)) -> (list str) (!fs !fs-ro !exec)
+    (let* ((text (driver-src)) (src (sh/path-join tmp "io_driver.als")) (obj (sh/path-join tmp "io_driver.o"))
+           (cell (sh/path-join tmp "io_cell.o")))
+      (write-file src text)
+      (step! "driver build"
+             (list al "--target" (host-target) "--file" src "-O2" "--verify-ir" "--allow-extern-leaf" (imports (parse-lisp text) nil) "--out-obj" obj))
+      (step! "state cell build" (list al "--target" (host-target) "--file" (here "io_cell.als") "-O2" "--allow-static-mut" "--verify-ir" "--out-obj" cell))
+      (list obj cell)))
+
+  ;; Clang needs its own flags to emit unused functions and types.
+  (def- clang? ((cc (list str))) -> bool !exec
+    (s/contains (step! "compiler version" (append cc (list "--version"))) "clang"))
+
+  ;; Names in quotes that start with io_rt_ or io_RT_, each once: the runtime's symbols that the driver uses.
+  (def- runtime-names ((quoted (list str)) (acc (list str))) -> (list str)
+    (if (null quoted) acc
+      (let ((q (car quoted)))
+        (runtime-names (cdr quoted)
+                       (if (and (or (s/starts-with q "io_rt_") (s/starts-with q "io_RT_")) (null (member q acc))) (cons q acc) acc)))))
+
+  ;; Assembly that gives each of these names the address of the runtime's symbol without the prefix io_.
+  (def- aliases ((names (list str)) (acc str)) -> str
+    (if (null names) acc
+      (let ((n (car names)))
+        (aliases (cdr names) (cat acc ".globl " n "\n.set " n ", " (sub n 3 (len n)) "\n")))))
+
+  ;; Compiles the runtime to the object out. The flags select the sanitizer or stack protector that instruments it.
+  (def build-runtime! ((cc (list str)) (flags (list str)) (out str)) -> str (!fs !fs-ro !exec)
+    (let ((asm (cat out ".s")) (with-names (cat out ".names.s")))
+      (step! "runtime build"
+             (append cc (append (list "-std=c11" "-O0" "-S" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-ffp-contract=off"
+                                      "-DALIEN_ML_RT_LIBRARY=1" "-Iext/ml/build" "-Iext/ml")
+                                (append (if (clang? cc) (list "-femit-all-decls") nil)
+                                        (append flags (append (rb/cpu-leaf-defs) (list "ext/ml/alien_ml_rt.c" "-o" asm)))))))
+      (write-file with-names
+                  (cat ".include \"" asm "\"\n" (aliases (runtime-names (s/split-char (driver-src) 34) nil) "") ".weak rt_cuda_sync\n"))
+      (step! "runtime assembly" (append cc (list "-c" with-names "-o" out)))
+      (sys-unlink asm)
+      out))
+
+  ;; Linker assignments for the signature marks that object bytes o name, from position i. The driver refers to one for each
+  ;; of its imports, and neither a C function nor the state cell defines any.
+  (def- signatures ((o str) (i i64) (acc str)) -> str
+    (let ((k (string-find o "xa_leafsig_" i)))
+      (if (fx< k 0) acc
+        (let ((e (string-find o (bytes-byte 0) k)))
+          (signatures o e (cat acc (sub o k e) " = 0;\n"))))))
+
+  ;; CPU leaf objects that objs lacks, for a tree whose ext/ml/build isn't complete.
+  (def- missing-cpu-leaves ((flags (list str)) (objs (list str)) (acc (list str))) -> (list str)
+    (cond ((null flags) acc)
+          ((or (not (s/ends-with (car flags) ".o")) (has-file? (sh/basename (car flags)) objs)) (missing-cpu-leaves (cdr flags) objs acc))
+          (t (missing-cpu-leaves (cdr flags) objs (cons (car flags) acc)))))
+  ;; Whether one of the paths has this file name.
+  (def- has-file? ((name str) (paths (list str))) -> bool
+    (and (pairp paths) (or (equal (sh/basename (car paths)) name) (has-file? name (cdr paths)))))
+
+  ;; Links the driver, a runtime object and the leaf objects into out. The linker script names the entry point and sends the
+  ;; runtime's calls of rt_cuda_sync to the driver, which finds its mock functions by name (-rdynamic).
+  (def link-driver! ((cc (list str)) (driver (list str)) (runtime str) (objs (list str)) (out str)) -> str (!fs !fs-ro !exec)
+    (let ((script (cat out ".ld")) (cpu (rb/cpu-leaf-link-flags ".")))
+      (if (not (eq (car cpu) 'ok)) (error (cat "I/O step driver: " (str (cdr cpu)))))
+      (write-file script (signatures (read-file (car driver)) 0 "main = io_main;\nrt_cuda_sync = io_cuda_sync;\n"))
+      (step! "driver link"
+             (append cc (append (list "-rdynamic" "-o" out runtime script)
+                                (append driver
+                                        (append objs (append (missing-cpu-leaves (cdr cpu) objs nil) (list "-pthread" "-ldl" "-lm")))))))
+      out))
+
+  ;; Header check: the constants of the runtime that the driver holds as numbers. Its debug info has the record layouts.
+  (def- header-check-c () -> str
+    (string-join
+      (list "#include \"alien_ml_rt.c\""
+            "_Static_assert(RT_BULK_SCATTER_CAP == 266759, \"sizes in io_*.als\");"
+            "_Static_assert(RT_ST_CHUNK == 33554432, \"io\");"
+            "_Static_assert(RT_MAX_SLOTS == 32768, \"numbers in io_*.als\");"
+            "_Static_assert(RT_CUDA_ERROR_DIST_TIMEOUT == 0x7fff0d17, \"io\");"
+            "")
+      "\n"))
+
+  ;; Why this host can't build the driver, or nil. The runtime gets its aliases from the GNU assembler, and a GNU linker script
+  ;; sends its calls to the driver; Mach-O has neither.
+  (def skip-reason () -> (? str) !exec
+    (if (equal (host-target) "aarch64-apple-darwin") "the I/O step driver needs an ELF assembler and linker script, not found on macOS" nil))
+
+  ;; Names of the fields of record C in the text of io_fields.als, as written there, because the reader of Alien data folds case: a
+  ;; type, or a type and a member path such as RtState.cu.stream.
+  (def- field-names ((src str)) -> (list str)
+    (let* ((k (string-find src "(struct-layout C" 0)) (end (string-find src "))\n" k)))
+      (if (or (fx< k 0) (fx< end 0)) (error "io_fields.als has no record C"))
+      (names-of (cddr (s/split-ws (sub src k end))) nil)))
+  ;; Keeps the field name of each "(name u64)" pair of words.
+  (def- names-of ((words (list str)) (acc (list str))) -> (list str)
+    (cond ((null words) (reverse acc))
+          ((s/starts-with (car words) "(") (names-of (cdr words) (cons (sub (car words) 1 (len (car words))) acc)))
+          (t (names-of (cdr words) acc))))
+
+  ;; First argument of the driver: the layout numbers that this compiler gives the fields in io_fields.als, one per name. The
+  ;; reader needs no tool besides the compiler. Optimization drops the unused functions, so its image holds nothing but debug info.
+  (def layout! ((cc (list str)) (tmp str)) -> str (!fs !fs-ro !exec)
+    (let ((src (sh/path-join tmp "layout.c")) (dir "tests/ml/w31_pure_drivers"))
+      (write-file src (header-check-c))
+      (s/trim (step! "C layout"
+                     (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" dir (cat dir "/c_layout.aln") (sh/path-join tmp "layout.so")
+                                   (string-join (field-names (read-file (here "io_fields.als"))) ","))
+                             (append cc (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-DALIEN_ML_RT_LIBRARY=1"
+                                                      "-Iext/ml/build" "-Iext/ml" src)
+                                                (rb/cpu-leaf-defs)))))))))

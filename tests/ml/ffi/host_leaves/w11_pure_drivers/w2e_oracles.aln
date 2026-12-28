@@ -1,0 +1,288 @@
+;;; tests/ml/ffi/host_leaves/w11_pure_drivers/w2e_oracles.aln -- Independent image references.
+;;; The PNG encoder, the median-cut palette, the 64^3 lookup table and the GIF decoder here share no
+;;; code with the leaves or with production, including the CRC, which the old C reference borrowed
+;;  from production. That borrowing meant a wrong production CRC would have agreed with itself.
+
+;; Big-endian 32-bit field, as PNG writes lengths and checksums.
+(def- be32! ((p int) (v i64)) -> int !ffi
+  (stb p 0 (fxshr v 24)) (stb p 1 (fxshr v 16)) (stb p 2 (fxshr v 8)) (stb p 3 v) p)
+
+;; Eight bits of the IEEE CRC the slow way, straight from the polynomial.
+(def- crc-bits ((c i64) (i i64)) -> i64
+  (if (fx>= i 8)
+    c
+    (crc-bits (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1)) (fx+ i 1))))
+
+;; CRC of n bytes before the final complement, starting from c.
+(def- crc-run ((c i64) (p int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) c (crc-run (crc-bits (fxxor c (ldb p i)) 0) p (fx+ i 1) n)))
+
+;; IEEE CRC-32 of n bytes at p.
+(def- crc32 ((p int) (n i64)) -> i64 !ffi
+  (fxxor (crc-run 4294967295 p 0 n) 4294967295))
+
+;; The zlib stream of a reference PNG: stored blocks of scanlines, then Adler-32.
+;; state holds the write position, the two Adler sums, and how much raw data is done.
+(def- png-blocks! ((rgb int) (w i64) (z int) (raw i64) (done i64) (pos i64) (s1 i64) (s2 i64)) -> i64 !ffi
+  (if (fx>= done raw)
+    (progn (be32! (+ z pos) (fxor (fxshl s2 16) s1)) (fx+ pos 4))
+    (let ((n (if (fx< (fx- raw done) 65535) (fx- raw done) 65535)))
+      (stb z pos (if (fx= (fx+ done n) raw) 1 0))
+      (stb z (fx+ pos 1) n) (stb z (fx+ pos 2) (fxshr n 8))
+      (stb z (fx+ pos 3) (fxxor n 65535)) (stb z (fx+ pos 4) (fxshr (fxxor n 65535) 8))
+      (let ((r (png-bytes! rgb w z done (fx+ done n) (fx+ pos 5) s1 s2)))
+        (png-blocks! rgb w z raw (fx+ done n) (car r) (cadr r) (car (cddr r)))))))
+
+;; Raw bytes from..to, where each scanline starts with a zero filter byte. Returns position and sums.
+(def- png-bytes! ((rgb int) (w i64) (z int) (i i64) (to i64) (pos i64) (s1 i64) (s2 i64)) -> (list i64) !ffi
+  (if (fx>= i to)
+    (list pos s1 s2)
+    (let* ((row (fx+ (fx* w 3) 1)) (x (fxmod i row)) (y (fx/ i row))
+           (b (if (fx= x 0) 0 (ldb rgb (fx+ (fx* (fx* y w) 3) (fx- x 1)))))
+           (n1 (fxmod (fx+ s1 b) 65521)))
+      (stb z pos b)
+      (png-bytes! rgb w z (fx+ i 1) to (fx+ pos 1) n1 (fxmod (fx+ s2 n1) 65521)))))
+
+;; A whole reference PNG and its length, as a pair.
+(def- ref-png ((rgb int) (w i64) (h i64)) -> (pair int i64) !ffi
+  (let* ((row (fx+ (fx* w 3) 1)) (raw (fx* h row)) (nblk (fx/ (fx+ raw 65534) 65535))
+         (zlen (fx+ (fx+ raw (fx* nblk 5)) 6)) (total (fx+ zlen 57)) (p (xcalloc total)))
+    (stb p 0 137) (put-str! (+ p 1) "PNG" 0 3) (stb p 4 13) (stb p 5 10) (stb p 6 26) (stb p 7 10)
+    (be32! (+ p 8) 13) (put-str! (+ p 12) "IHDR" 0 4) (be32! (+ p 16) w) (be32! (+ p 20) h)
+    (stb p 24 8) (stb p 25 2)
+    (be32! (+ p 29) (crc32 (+ p 12) 17))
+    (be32! (+ p 33) zlen) (put-str! (+ p 37) "IDAT" 0 4)
+    (stb p 41 120) (stb p 42 1)
+    (png-blocks! rgb w (+ p 41) raw 0 2 1 0)
+    (be32! (+ p (fx+ 41 zlen)) (crc32 (+ p 37) (fx+ zlen 4)))
+    (let ((q (fx+ 45 zlen)))
+      (be32! (+ p q) 0) (put-str! (+ p (fx+ q 4)) "IEND" 0 4)
+      (be32! (+ p (fx+ q 8)) (crc32 (+ p (fx+ q 4)) 4)))
+    (cons p total)))
+
+;; Channel c of a packed RGB word.
+(def- chan ((v i64) (c i64)) -> i64
+  (fxand (fxshr v (fx- 16 (fx* c 8))) 255))
+
+;; One reused scratch block for the median-cut helpers, which run tens of thousands of times.
+(def- mc-work () -> int !ffi
+  (if (= (word 2) 0) (word-set 2 (xcalloc 4096)))
+  (word 2))
+
+;; Stable counting sort of px[lo..hi) by one channel, through scratch of the same length.
+;; Stability matters here: tied colors have to keep their order, or a median split takes different
+;; pixels than the leaf took and the palette differs for no interesting reason.
+(def- mc-sort! ((px int) (scr int) (lo i64) (hi i64) (c i64)) -> i64 !ffi
+  (let ((cnt (+ (mc-work) 512)))
+    (c-memset cnt 0 2048)
+    (mc-count! px cnt lo hi c)
+    (mc-prefix! cnt 0 0)
+    (mc-scatter! px scr cnt lo lo hi c)
+    (c-memcpy (+ px (fx* lo 4)) scr (fx* (fx- hi lo) 4))
+    0))
+
+;; Histogram of one channel.
+(def- mc-count! ((px int) (cnt int) (i i64) (hi i64) (c i64)) -> i64 !ffi
+  (if (fx>= i hi)
+    0
+    (let ((v (chan (ffi-read-u32 px (fx* i 4)) c)))
+      (sto cnt (fx* v 8) (fx+ (ldn cnt (fx* v 8)) 1))
+      (mc-count! px cnt (fx+ i 1) hi c))))
+
+;; Turn the histogram into starting positions.
+(def- mc-prefix! ((cnt int) (i i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i 256)
+    acc
+    (let ((n (ldn cnt (fx* i 8)))) (sto cnt (fx* i 8) acc) (mc-prefix! cnt (fx+ i 1) (fx+ acc n)))))
+
+;; Place each pixel at the next free slot of its bucket, in original order.
+(def- mc-scatter! ((px int) (scr int) (cnt int) (lo i64) (i i64) (hi i64) (c i64)) -> i64 !ffi
+  (if (fx>= i hi)
+    0
+    (let* ((v (ffi-read-u32 px (fx* i 4))) (k (chan v c)) (at (ldn cnt (fx* k 8))))
+      (ffi-write-i32 scr (fx* at 4) v)
+      (sto cnt (fx* k 8) (fx+ at 1))
+      (mc-scatter! px scr cnt lo (fx+ i 1) hi c))))
+
+;; Widest channel of a box, as (channel range). Ties keep the earliest channel.
+(def- mc-box-range ((px int) (lo i64) (hi i64)) -> (pair i64 i64) !ffi
+  (let ((mm (mc-work)))
+    (c-memset mm 0 48)
+    (sto mm 0 255) (sto mm 8 255) (sto mm 16 255)
+    (mc-minmax! px mm lo hi)
+    (let ((r0 (fx- (ldn mm 24) (ldn mm 0))) (r1 (fx- (ldn mm 32) (ldn mm 8))) (r2 (fx- (ldn mm 40) (ldn mm 16))))
+      (cond ((and (fx>= r0 r1) (fx>= r0 r2)) (cons 0 r0))
+            ((fx>= r1 r2) (cons 1 r1))
+            (t (cons 2 r2))))))
+
+;; Per-channel minima in mm[0..2] and maxima in mm[3..5].
+(def- mc-minmax! ((px int) (mm int) (i i64) (hi i64)) -> i64 !ffi
+  (if (fx>= i hi)
+    0
+    (let ((v (ffi-read-u32 px (fx* i 4))))
+      (mc-minmax-c! mm v 0)
+      (mc-minmax! px mm (fx+ i 1) hi))))
+
+;; One pixel against the running minima and maxima.
+(def- mc-minmax-c! ((mm int) (v i64) (c i64)) -> i64 !ffi
+  (if (fx>= c 3)
+    0
+    (let ((x (chan v c)))
+      (if (fx< x (ldn mm (fx* c 8))) (sto mm (fx* c 8) x))
+      (if (fx> x (ldn mm (fx* (fx+ c 3) 8))) (sto mm (fx* (fx+ c 3) 8) x))
+      (mc-minmax-c! mm v (fx+ c 1)))))
+
+;; Box worth splitting next, as (index channel), or index -1 when none has any range left.
+(def- mc-best ((px int) (box int) (i i64) (nb i64) (best i64) (bch i64) (brg i64)) -> (pair i64 i64) !ffi
+  (if (fx>= i nb)
+    (cons best bch)
+    (let ((lo (ldn box (fx* i 16))) (hi (ldn box (fx+ (fx* i 16) 8))))
+      (if (fx< (fx- hi lo) 2)
+        (mc-best px box (fx+ i 1) nb best bch brg)
+        (let ((r (mc-box-range px lo hi)))
+          (if (fx> (cdr r) brg)
+            (mc-best px box (fx+ i 1) nb i (car r) (cdr r))
+            (mc-best px box (fx+ i 1) nb best bch brg)))))))
+
+;; Split boxes until there are 256 or nothing has range left. Returns the count.
+(def- mc-split! ((px int) (scr int) (box int) (nb i64)) -> i64 !ffi
+  (if (fx>= nb 256)
+    nb
+    (let ((b (mc-best px box 0 nb -1 0 0)))
+      (if (fx< (car b) 0)
+        nb
+        (let* ((i (car b)) (lo (ldn box (fx* i 16))) (hi (ldn box (fx+ (fx* i 16) 8)))
+               (mid (fx+ lo (fx/ (fx- hi lo) 2))))
+          (mc-sort! px scr lo hi (cdr b))
+          (sto box (fx* nb 16) mid) (sto box (fx+ (fx* nb 16) 8) hi)
+          (sto box (fx+ (fx* i 16) 8) mid)
+          (mc-split! px scr box (fx+ nb 1)))))))
+
+;; Palette entry for each box: the rounded mean color.
+(def- mc-palette! ((px int) (box int) (pal int) (i i64) (nb i64)) -> i64 !ffi
+  (if (fx>= i nb)
+    0
+    (let* ((lo (ldn box (fx* i 16))) (hi (ldn box (fx+ (fx* i 16) 8))) (cnt (fx- hi lo))
+           (sums (+ (mc-work) 3072)))
+      (c-memset sums 0 24)
+      (mc-sum! px sums lo hi)
+      (if (fx> cnt 0)
+        (progn (stb pal (fx* i 3) (fx/ (fx+ (ldn sums 0) (fx/ cnt 2)) cnt))
+               (stb pal (fx+ (fx* i 3) 1) (fx/ (fx+ (ldn sums 8) (fx/ cnt 2)) cnt))
+               (stb pal (fx+ (fx* i 3) 2) (fx/ (fx+ (ldn sums 16) (fx/ cnt 2)) cnt))))
+      (mc-palette! px box pal (fx+ i 1) nb))))
+
+;; Channel sums over a box.
+(def- mc-sum! ((px int) (sums int) (i i64) (hi i64)) -> i64 !ffi
+  (if (fx>= i hi)
+    0
+    (let ((v (ffi-read-u32 px (fx* i 4))))
+      (sto sums 0 (fx+ (ldn sums 0) (chan v 0)))
+      (sto sums 8 (fx+ (ldn sums 8) (chan v 1)))
+      (sto sums 16 (fx+ (ldn sums 16) (chan v 2)))
+      (mc-sum! px sums (fx+ i 1) hi))))
+
+;; Nearest palette entry by brute force, with the leaf's documented channel weights.
+(def- lut-best ((pal int) (cr i64) (cg i64) (cb i64) (i i64) (best i64) (bd i64)) -> i64 !ffi
+  (if (fx>= i 256)
+    best
+    (let* ((dr (fx- cr (ldb pal (fx* i 3)))) (dg (fx- cg (ldb pal (fx+ (fx* i 3) 1))))
+           (db (fx- cb (ldb pal (fx+ (fx* i 3) 2))))
+           (dd (fx+ (fx+ (fx* 3 (fx* dr dr)) (fx* 4 (fx* dg dg))) (fx* 2 (fx* db db)))))
+      (if (fx< dd bd) (lut-best pal cr cg cb (fx+ i 1) i dd) (lut-best pal cr cg cb (fx+ i 1) best bd)))))
+
+;; Every 64^3 cell of the lookup table, which is slow on purpose: a sampled check would miss a
+;; boundary that only shows up for one cell.
+(def- lut-fill! ((pal int) (lut int) (i i64)) -> i64 !ffi
+  (if (fx>= i 262144)
+    0
+    (progn (stb lut i (lut-best pal (fx+ (fx* (fxshr i 12) 4) 2)
+                                (fx+ (fx* (fxand (fxshr i 6) 63) 4) 2)
+                                (fx+ (fx* (fxand i 63) 4) 2) 0 0 2147483647))
+           (lut-fill! pal lut (fx+ i 1)))))
+
+;; Reference palette and lookup table for n packed pixels, which the sort rearranges.
+(def- ref-median-cut! ((px int) (n i64) (pal int) (lut int)) -> i64 !ffi
+  (let ((box (xcalloc 4096)) (scr (xmalloc (fx* n 4))))
+    (sto box 8 n)
+    (let ((nb (mc-split! px scr box 1)))
+      (c-memset pal 0 768)
+      (mc-palette! px box pal 0 nb)
+      (lut-fill! pal lut 0))))
+
+;; One frame's sub-blocks joined into a stream. Returns (position length).
+(def- gif-stream! ((gif int) (gl i64) (stream int) (pos i64) (sl i64)) -> (pair i64 i64) (!io !ffi)
+  (if (or (fx>= pos gl) (fx= (ldb gif pos) 0))
+    (cons pos sl)
+    (let ((bl (ldb gif pos)))
+      (chk! "gif sub-block inside the file" (and (fx<= (fx+ (fx+ pos 1) bl) gl) (fx<= (fx+ sl bl) 262144)))
+      (c-memcpy (+ stream sl) (+ gif (fx+ pos 1)) bl)
+      (gif-stream! gif gl stream (fx+ (fx+ pos 1) bl) (fx+ sl bl)))))
+
+;; Refill the bit accumulator from the stream. Returns (position accumulator bits).
+(def- gif-bits ((stream int) (sl i64) (bp i64) (acc i64) (nbits i64) (width i64)) -> (list i64) !ffi
+  (if (or (fx>= nbits width) (fx>= bp sl))
+    (list bp acc nbits)
+    (gif-bits stream sl (fx+ bp 1) (fxor acc (fxshl (ldb stream bp) nbits)) (fx+ nbits 8) width)))
+
+;; Walk a code's prefix chain onto the stack. Returns (first byte stack depth).
+(def- gif-chain! ((pref int) (suff int) (stk int) (cur i64) (sp i64) (nxt i64)) -> (pair i64 i64) (!io !ffi)
+  (if (fx< cur 256)
+    (cons cur sp)
+    (progn (chk! "gif code below the next free entry" (and (fx< cur nxt) (fx< sp 4096)))
+           (stb stk sp (ldb suff cur))
+           (gif-chain! pref suff stk (ffi-read-u16 pref (fx* cur 2)) (fx+ sp 1) nxt))))
+
+;; Root byte of a code, following prefixes only.
+(def- gif-root ((pref int) (cur i64)) -> i64 !ffi
+  (if (fx< cur 256) cur (gif-root pref (ffi-read-u16 pref (fx* cur 2)))))
+
+;; Decode one frame's LZW stream and count the pixels it produces.
+(def- gif-decode ((stream int) (sl i64) (pref int) (suff int) (stk int)
+                    (bp i64) (acc i64) (nbits i64) (width i64) (nxt i64) (prev i64) (out i64))
+  -> i64 (!io !ffi)
+  (let* ((r (gif-bits stream sl bp acc nbits width)) (bp2 (car r)) (acc2 (cadr r)) (nb2 (car (cddr r))))
+    (chk! "gif stream holds a whole code" (fx>= nb2 width))
+    (let ((code (fxand acc2 (fx- (fxshl 1 width) 1))) (acc3 (fxshr acc2 width)) (nb3 (fx- nb2 width)))
+      (cond ((fx= code 256) (gif-decode stream sl pref suff stk bp2 acc3 nb3 9 258 -1 out))
+            ((fx= code 257) out)
+            (t (let* ((special (fx= code nxt))
+                      (sp0 (if special
+                             (progn (chk! "gif special code has a predecessor" (fx>= prev 0))
+                                    (stb stk 0 (gif-root pref prev)) 1)
+                             0))
+                      (ch (gif-chain! pref suff stk (if special prev code) sp0 nxt))
+                      (first (car ch)) (sp (fx+ (cdr ch) 1)))
+                 (stb stk (cdr ch) first)
+                 (let ((nxt2 (if (and (fx>= prev 0) (fx< nxt 4096))
+                               (progn (ffi-write-u16 pref (fx* nxt 2) prev) (stb suff nxt first) (fx+ nxt 1))
+                               nxt)))
+                   (gif-decode stream sl pref suff stk bp2 acc3 nb3
+                               (if (and (fx>= nxt2 (fxshl 1 width)) (fx< width 12) (fx>= prev 0) (fx< nxt 4096))
+                                 (fx+ width 1)
+                                 width)
+                               nxt2 code (fx+ out sp)))))))))
+
+;; Check a whole GIF: header, a graphics block per frame, and exactly H*W decoded pixels each.
+(def- gif-roundtrip! ((gif int) (gl i64) (frames i64) (h i64) (w i64)) -> i64 (!io !ffi)
+  (chk! "gif header and trailer"
+        (and (fx> gl 801) (fx= (c-memcmp gif (cstr "GIF89a") 6) 0) (fx= (ldb gif (fx- gl 1)) 59)))
+  (let ((pos (gif-frames! gif gl 0 frames h w 800)))
+    (chk! "gif ends after the last frame" (fx= pos (fx- gl 1)))
+    0))
+
+;; Frames from f, returning the position after the last one.
+(def- gif-frames! ((gif int) (gl i64) (f i64) (frames i64) (h i64) (w i64) (pos i64)) -> i64 (!io !ffi)
+  (if (fx>= f frames)
+    pos
+    (progn
+      (chk! "gif frame header"
+            (and (fx< (fx+ pos 19) gl) (fx= (ldb gif pos) 33) (fx= (ldb gif (fx+ pos 1)) 249)
+                 (fx= (ldb gif (fx+ pos 8)) 44) (fx= (ldb gif (fx+ pos 18)) 8)))
+      (let* ((stream (xmalloc 262144)) (r (gif-stream! gif gl stream (fx+ pos 19) 0))
+             (pos2 (car r)) (sl (cdr r)))
+        (chk! "gif frame terminator" (and (fx< pos2 gl) (fx= (ldb gif pos2) 0)))
+        (chk! "gif frame pixel count"
+              (fx= (gif-decode stream sl (xcalloc 8192) (xcalloc 4096) (xcalloc 4096) 0 0 0 9 258 -1 0)
+                   (fx* h w)))
+        (gif-frames! gif gl (fx+ f 1) frames h w (fx+ pos2 1))))))
