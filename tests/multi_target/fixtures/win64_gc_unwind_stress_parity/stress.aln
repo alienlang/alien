@@ -1,0 +1,228 @@
+;;; The same workload is compiled for Linux and Win64. The target probe reports GC and memory on stderr.
+
+;; Fail at the point of corruption, even if both targets corrupt the same value.
+(def- require-check ((ok bool) (part str) (index i64)) -> bool !try
+  (if ok t (error (cat part " at " (str index)))))
+
+;; Grow a nonconstant seed geometrically so the large string has a predictable period.
+(def- tile ((text str) (size i64)) -> str
+  (if (fx>= (len text) size) text (tile (cat text text) size)))
+
+;; The numeric prefix and the copied block force fresh nursery strings on every iteration.
+(def- pressure ((block str) (left i64) (sum i64)) -> i64
+  (if (fx= left 0) sum
+    (let ((s (cat (str left) block)))
+      (pressure block (fx- left 1) (fx+ sum (byte s (fx- (len s) 1)))))))
+
+;; Check a string, a nested vector, and a closure whose only reference to its capture is in the closure.
+(def- cleanup-frame ((depth i64) (block str) (me pid) (text str) (root vec) (saved (fn () vec))) -> bool
+  (!try !actors)
+  (let ((want (cat "frame-" (str depth))))
+    (require-check
+      (and (fx= (pressure block 200 0) 23000)
+           (equal text want)
+           (equal root (vec depth want (list want depth)))
+           (equal (saved) (vec "capture" depth want)))
+      "cleanup roots" depth)
+    (send me depth)
+    t))
+
+;; Every frame catches the result of the deeper frame, allocates with that result still live,
+;; checks it, and passes it on. The cleanup allocates again while the value or error is in flight.
+(def- descend ((depth i64) (throwing bool) (block str) (me pid)) -> any (!try !actors)
+  (let* ((text (cat "frame-" (str depth)))
+         (root (vec depth text (list text depth)))
+         (hidden (cat "frame-" (str depth)))
+         (saved (lambda () -> vec (vec "capture" depth hidden))))
+    (unwind-protect
+      (let ((result (xa-try (lambda () -> any
+                      (if (fx> depth 0)
+                        (descend (fx- depth 1) throwing block me)
+                        (progn
+                          (require-check (fx= (pressure block 4200 0) 483000) "bottom pressure" depth)
+                          (if throwing (error "bottom") (vec (cat "normal-" (str depth)) 419))))))))
+        (require-check (fx= (pressure block 200 0) 23000) "handler pressure" depth)
+        (if throwing
+          (progn
+            (require-check (and (eq (at result 0) 'err)
+                                (equal (at result 1) (if (fx= depth 0) "bottom" (cat "rethrow-" (str (fx- depth 1))))))
+              "caught error" depth)
+            (error (cat "rethrow-" (str depth))))
+          (progn
+            (require-check (and (eq (at result 0) 'ok) (equal (at result 1) (vec "normal-0" 419))) "normal result" depth)
+            (at result 1))))
+      (cleanup-frame depth block me text root saved))))
+
+;; The innermost cleanup must run first, each frame must run once, and the mailbox must end empty.
+(def- check-cleanups ((i i64) (depth i64)) -> bool (!try !actors)
+  (if (fx> i depth) (require-check (null (recv-timeout 0)) "extra cleanup" i)
+    (let ((event (recv-timeout 0)))
+      (require-check (and (pairp event) (equal (cdr event) i)) "cleanup order" i)
+      (check-cleanups (fx+ i 1) depth))))
+
+;; Keep a frame live across every recursive call until the runtime raises Stack overflow.
+(def- non-tail ((steps i64) (text str)) -> i64
+  (if (fx= steps 0) (len text)
+    (fx+ (len text) (non-tail (fx- steps 1) (cat "frame-" (str steps))))))
+
+;; Exercise ordinary return, repeated rethrow, nonlocal return, and stack overflow.
+(def- unwind-stress ((block str)) -> i64 (!try !actors)
+  (let* ((me (self))
+         (normal (descend 96 nil block me))
+         (_ (require-check (equal normal (vec "normal-0" 419)) "normal root after unwind" 96))
+         (_ (check-cleanups 0 96))
+         (raised (xa-try (lambda () (descend 96 t block me))))
+         (_ (require-check (and (eq (at raised 0) 'err) (equal (at raised 1) "rethrow-96")) "outer catch" 96))
+         (_ (check-cleanups 0 96))
+         (escaped (catch-return
+                    (unwind-protect
+                      (return-val (vec (cat "escape-" (str (len block))) 23))
+                      (progn
+                        (require-check (fx= (pressure block 4200 0) 483000) "escape cleanup pressure" 0)
+                        (send me "escaped")))))
+         (event (recv-timeout 0)))
+    (require-check (equal escaped (vec "escape-1024" 23)) "nonlocal result after cleanup" 0)
+    (require-check (and (pairp event) (equal (cdr event) "escaped") (null (recv-timeout 0))) "escape cleanup event" 0)
+    (let ((overflow (xa-try (lambda () -> i64 (non-tail 3000000 block)))))
+      (require-check (and (eq (at overflow 0) 'err) (equal (at overflow 1) "Stack overflow\n")) "non-tail stack overflow" 0))
+    194))
+
+;; Alternate different stack argument counts while keeping a heap value live for every hop.
+(def- hop-short ((steps i64) (acc i64) (block str) (text str)) -> vec !try
+  (if (fx= steps 0) (vec acc text)
+    (hop-wide (fx- steps 1) (fx+ acc 1) 2 3 4 5 6 7 block text)))
+
+;; Each pair adds 28. Allocate before checking and replacing the string passed on the stack.
+(def- hop-wide ((steps i64) (acc i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (block str) (text str))
+  -> vec !try
+  (let ((next (if (fx= (fxand steps 1023) 1)
+                (let ((prev (fx+ steps 1024)))
+                  (require-check (fx= (pressure block 16 0) 1840) "tail-call pressure" steps)
+                  (require-check (equal text (if (fx>= prev 3000000) "start" (cat "hop-" (str prev))))
+                    "tail-call stack root" steps)
+                  (cat "hop-" (str steps)))
+                text)))
+    (hop-short (fx- steps 1) (fx+ (fx+ (fx+ acc b) (fx+ c d)) (fx+ e (fx+ f g))) block next)))
+
+;; Isolate the loop so its minor collections must come from allocations with stack arguments live.
+(def- tail-stress ((block str)) -> i64 !try
+  (require-check (equal (hop-short 3000000 0 block "start") (vec 42000000 "hop-1")) "mutual tail calls" 3000000)
+  3000000)
+
+;; Use every argument position and a captured vector so shifted stack arguments cannot match.
+(def- fixed-closure ((capture vec)) -> any
+  (lambda (a b c d e f g h i j k l m n o p q r s u)
+    (cons capture (list a b c d e f g h i j k l m n o p q r s u))))
+
+;; Allocate unique strings so direct calls and apply exercise heap arguments in registers and on the stack.
+(def- args-from ((i i64) (acc (list str))) -> (list str)
+  (if (fx= i 0) acc (args-from (fx- i 1) (cons (cat "arg-" (str i)) acc))))
+
+;; Check direct and apply calls of both closure forms after a GC-inducing interval.
+(def- call-stress ((block str)) -> i64 !try
+  (let* ((capture (vec (cat "capture-" (str (len block))) 7))
+         (fixed (fixed-closure capture))
+         ;; A local rest lambda captures the same vector, with the rest boundary above 16.
+         (rest (lambda (a b c d e f g h i j k l m n o p q r &rest extra)
+                 (list capture (list a b c d e f g h i j k l m n o p q r) extra)))
+         (args (args-from 20 nil))
+         (first (args-from 18 nil))
+         (extra (list "arg-19" "arg-20" (vec 21 "tail") "last"))
+         (wide (append first extra)))
+    (require-check (fx= (pressure block 4200 0) 483000) "call pressure" 0)
+    (require-check
+      (equal (fixed "arg-1" "arg-2" "arg-3" "arg-4" "arg-5" "arg-6" "arg-7" "arg-8" "arg-9" "arg-10"
+                    "arg-11" "arg-12" "arg-13" "arg-14" "arg-15" "arg-16" "arg-17" "arg-18" "arg-19" "arg-20")
+        (cons (vec "capture-1024" 7) args))
+      "fixed closure" 20)
+    (require-check (equal (apply fixed args) (cons (vec "capture-1024" 7) args)) "fixed apply" 20)
+    (require-check
+      (equal (rest "arg-1" "arg-2" "arg-3" "arg-4" "arg-5" "arg-6" "arg-7" "arg-8" "arg-9"
+                   "arg-10" "arg-11" "arg-12" "arg-13" "arg-14" "arg-15" "arg-16" "arg-17" "arg-18")
+        (list (vec "capture-1024" 7) first nil))
+      "empty rest" 18)
+    (require-check (equal (apply rest wide) (list (vec "capture-1024" 7) first extra)) "rest apply" 22)
+    20))
+
+;; Retain a structured object whose string and closure are only reachable through the updated slot.
+(def- young ((epoch i64) (slot i64) (block str)) -> vec
+  (let* ((text (cat (str epoch) "/" (str slot) "/" (sub block 0 251)))
+         (saved (lambda () -> str (cat text "/" (str (fx+ epoch slot))))))
+    (vec epoch slot text saved)))
+
+;; Rewrite alternating halves of the old vector. Each replaced value becomes unreachable.
+(def- install-young ((bank !vec) (epoch i64) (i i64) (block str)) -> !vec
+  (if (fx>= i 128) bank
+    (install-young (vec-set bank i (young epoch i block)) epoch (fx+ i 2) block)))
+
+;; Verify newly stored edges and the survivors from the previous epoch after allocation pressure.
+(def- check-bank ((bank &vec) (epoch i64) (i i64) (block str)) -> bool !try
+  (if (fx= i 128) t
+    (let* ((generation (if (fx= (fxand i 1) (fxand epoch 1)) epoch (fx- epoch 1)))
+           (entry (vec-ref bank i))
+           (text (cat (str generation) "/" (str i) "/" (sub block 0 251)))
+           ((saved (fn () str)) (at entry 3)))
+      (require-check (and (equal (at entry 0) generation) (equal (at entry 1) i)
+                          (equal (at entry 2) text) (equal (saved) (cat text "/" (str (fx+ generation i)))))
+        (cat "remembered edge in epoch " (str epoch)) i)
+      (check-bank bank epoch (fx+ i 1) block))))
+
+;; 64 independent old-to-young updates with pressure between the store and the first read.
+(def- remembered-epochs ((bank !vec) (epoch i64) (block str)) -> i64 !try
+  (if (fx> epoch 64) (fx- epoch 1)
+    (let (((updated !vec) (install-young bank epoch (fxand epoch 1) block)))
+      (require-check (fx= (pressure block 6400 0) 736000) "remembered pressure" epoch)
+      (check-bank updated epoch 0 block)
+      (remembered-epochs updated (fx+ epoch 1) block))))
+
+;; Promote the vector and its initial even slots before the first young store.
+(def- remembered-stress ((block str)) -> i64 !try
+  (let (((bank !vec) (install-young (vec-make 128 nil) 0 0 block)))
+    (require-check (fx= (pressure block 12000 0) 1380000) "promotion pressure" 0)
+    (remembered-epochs bank 1 block)))
+
+;; Change a byte on each page at a shifting offset, including values above 127.
+(def- stamp ((data !u8-vec) (marker i64) (i i64)) -> !u8-vec
+  (if (fx>= i (u8-vec-len data)) data
+    (stamp (u8-vec-set data i marker) marker (fx+ i 4093))))
+
+;; Compare every byte of both allocations with the reference formulas.
+(def- exact-bytes ((data &u8-vec) (text str) (fill i64) (marker i64) (tag i64) (i i64) (next i64)) -> bool
+  (if (fx= i (len text)) t
+    (let* ((stamped (fx= i next))
+           (expected (case (fxand i 3) (0 0) (1 tag) (2 255) (else 65))))
+      (if (and (fx= (byte text i) expected) (fx= (u8-vec-ref data i) (if stamped marker fill)))
+        (exact-bytes data text fill marker tag (fx+ i 1) (if stamped (fx+ next 4093) next))
+        nil))))
+
+;; Keep both multi-MiB allocations live across a new wave of nursery allocations before checking them.
+(def- large-round ((block str) (round i64)) -> bool !try
+  (let* ((n (fx+ 3145729 (fx* (fxand round 7) 731113)))
+         (fill (fx+ round 3))
+         (marker (fx- 255 round))
+         (tag (fx+ 96 round))
+         (text (sub (tile (cat (bytes-byte 0) (bytes-byte tag) (bytes-byte 255) "A") n) 0 n))
+         ((data !u8-vec) (stamp (u8-vec-make n fill) marker round)))
+    (require-check (fx= (pressure block 1600 0) 184000) "large allocation pressure" round)
+    (require-check (and (fx= (len text) n) (fx= (u8-vec-len data) n)
+                        (exact-bytes data text fill marker tag 0 round))
+      "large allocation content" round)))
+
+;; Each round returns before the next starts, so retaining dead large buffers trips the peak-memory bound.
+(def- large-stress ((block str) (round i64)) -> i64 !try
+  (if (fx= round 32) round
+    (progn (large-round block round) (large-stress block (fx+ round 1)))))
+
+;; Isolate phases in separate processes so collection counts and peak memory describe that phase alone.
+(def xa-cli-main () -> i64 (!io !try !actors !fs-ro !ffi)
+  (let* ((mode (car (cli-args)))
+         (block (tile (cat "s" (if (equal mode "") "?" "s")) 1024))
+         (count (cond ((equal mode "unwind") (unwind-stress block))
+                      ((equal mode "calls") (call-stress block))
+                      ((equal mode "tail") (tail-stress block))
+                      ((equal mode "remembered") (remembered-stress block))
+                      ((equal mode "large") (large-stress block 0))
+                      (t (error "unknown stress phase")))))
+    (report-runtime)
+    (print (cat mode "=" (str count)))
+    0))

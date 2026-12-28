@@ -1,0 +1,27 @@
+;;; Windows reports the live thread context and its own process peak working set.
+
+(extern-c capture-context "RtlCaptureContext" ((context i64)) -> void)
+(extern-c process-memory "K32GetProcessMemoryInfo" ((process i64) (counters i64) (size u32)) -> i32)
+
+;; Read the documented x64 CONTEXT R15 field and the Alien TC size and collection counters.
+(def- report-gc () -> nil (!ffi !io)
+  (let* ((buf (ffi-alloc-buf 1300))
+         (context (fxand (fx+ buf 15) -16))
+         (_ (capture-context context))
+         (tc (ffi-read-i64 context 240)))
+    (if (and (fx> tc 0) (fx= (ffi-read-i64 tc 0) tc))
+      (print-err (cat "NURSERY=" (str (ffi-read-i64 tc 32))
+                   " MINOR=" (str (ffi-read-i64 tc 144)) " MAJOR=" (str (ffi-read-i64 tc 152))))
+      (print-err "no Alien thread context"))
+    (ffi-free-buf buf 1300)
+    nil))
+
+;; PROCESS_MEMORY_COUNTERS is 72 bytes on Win64, with PeakWorkingSetSize at offset 8.
+(def- report-runtime () -> nil (!ffi !io)
+  (let ((buf (ffi-alloc-buf 72)))
+    (report-gc)
+    (if (fx= (process-memory -1 buf 72) 0)
+      (print-err "no peak working set")
+      (print-err (cat "PEAK_KIB=" (str (fx/ (ffi-read-i64 buf 8) 1024)))))
+    (ffi-free-buf buf 72)
+    nil))

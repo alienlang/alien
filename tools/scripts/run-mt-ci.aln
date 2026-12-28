@@ -104,6 +104,7 @@
         "leaf_cabi_test.aln"
         "win64_ml_cpu_parity_test.aln"
         "win64_gc_exc_stack_stress_test.aln"
+        "win64_gc_unwind_stress_parity_test.aln"
         "acr_lib_mobile_test.aln"
         "freestanding_lib_and_air_opt_test.aln"
         "win64_media_audio_image_parity_test.aln"
