@@ -78,7 +78,7 @@
       (list "sd-exec-sec" (xav-sd-x1 "(21)" "('xsd_c' '.text.x' 8 8 (buf rw zero (off 0) (sym 'c')))") ok "not allowlisted")
       (list "sd-relro-sec" (xav-sd-x1 "(21)" "('xsd_c' '.data.rel.ro.x' 8 8 (data rw (off 0) (sym 'c')))") ok "not allowlisted")
       (list "sd-preinit-sec" (xav-sd-x1 "(21)" "('xsd_c' '.preinit_array' 8 8 (data rw (off 0) (sym 'c')))") ok "not allowlisted")
-      (list "sd-ro-row" (xav-sd-x1 "(21)" "('xsd_c' '.rodata' 8 8 (buf zero (off 0) (sym 'c')))") ok "must be rw")
+      (list "sd-ro-row" (xav-sd-x1 "(21)" "('xsd_c' '.rodata' 8 8 (buf zero (off 0) (sym 'c')))") ok "must carry exactly one of rw/ro")
       (list "sd-misaligned-row" (xav-sd-x1 "(21)" (cat c " ('xsd_d' '.bss' 8 8 (i64 rw zero (off 4) (sym 'd')))")) ok "alignment")
       (list "sd-overlap" (xav-sd-x1 "(21)" (cat b " ('xsd_d' '.bss' 8 8 (i64 rw zero (off 8) (sym 'd')))")) ok "overlap")
       (list "sd-noncontig" (xav-sd-x1 "(21)" (cat c " ('xsd_e' '.data' 8 8 (i64 rw (off 0) (sym 'e'))) ('xsd_d' '.bss' 8 8 (i64 rw zero (off 8) (sym 'd')))")) ok "not contiguous")
@@ -87,6 +87,75 @@
       (list "sd-tls-android-28" (xav-sd-a1 "(adr-lbl 19 'xsd_t') (ldr-x 0 19 0) (ret)" tr) and28 "--android-api 29")
       (list "sd-tls-android-29" (xav-sd-a1 "(adr-lbl 19 'xsd_t') (ldr-x 0 19 0) (ret)" tr) and29 "")
       (list "sd-tls-model" (xav-sd-x1 "(21)" c) (vec t t nil "x86-64-none" t nil "initial-exec" nil) "local-exec"))))
+
+;; Static address metadata has one canonical layout and accepts only aligned, ordered, in-row slots.
+(def- xav-sd-w2b-rows () -> list
+  (let* ((ok (xav-sd-ok))
+        (case-row (lambda ((lbl str) (flags str) (want str)) -> list
+                    (list lbl (xav-sd-x1 "(21)" (cat "('xsd_c' '.data.rel.ro.static' 24 8 (data " flags "))")) ok want))))
+    (list
+      (funcall case-row "sd-ro-valid" "ro (off 0) (sym 'c') (reloc 0 'g') (reloc 16 'h')" "")
+      (funcall case-row "sd-ro-missing-reloc" "ro (off 0) (sym 'c')" "requires address relocations")
+      (funcall case-row "sd-ro-repeated" "ro (off 0) (sym 'c') (reloc 0 'g') (reloc 0 'h')" "invalid address relocation")
+      (funcall case-row "sd-ro-outside" "ro (off 0) (sym 'c') (reloc 24 'g')" "invalid address relocation")
+      (funcall case-row "sd-ro-misaligned" "ro (off 0) (sym 'c') (reloc 4 'g')" "invalid address relocation")
+      (funcall case-row "sd-ro-reordered" "ro (off 0) (sym 'c') (reloc 16 'g') (reloc 0 'h')" "invalid address relocation")
+      (funcall case-row "sd-ro-writable" "rw (off 0) (sym 'c') (reloc 0 'g')" "invalid address relocation")
+      (funcall case-row "sd-ro-offset" "ro (off -1) (off 0) (sym 'c') (reloc 0 'g')" "malformed or duplicate flags")
+      (funcall case-row "sd-ro-reloc-shape" "ro (off 0) (sym 'c') (reloc 0 'g' 0)" "malformed or duplicate flags")
+      (funcall case-row "sd-ro-width" "ro f32 f64 (off 0) (sym 'c') (reloc 0 'g')" "conflicting element widths"))))
+
+;; Check symbol indexing independently of file layout and relocation encoding.
+(def- xav-sd-macho-symbol-selftest () -> (pair bool str)
+  (let* ((debug (vec "_entry" 46 2 64))
+         (defined (vec "_entry" 15 1 0))
+         (clean (xav-sdo-mo-symbol-index (vec debug defined debug) 0 (map)))
+         (dup (xav-sdo-mo-symbol-index (vec defined debug defined) 0 (map)))
+         (ignored (xav-sdo-mo-undecl-syms (vec debug) 0 1 2 0 0 (map))))
+    (cond
+      ((not (and (equal (cdr clean) "") (equal (get (car clean) "_entry") '(1))))
+       (cons nil "Mach-O static-audit self-test lost the real symbol index"))
+      ((not (equal (cdr dup) "duplicate Mach-O symbol _entry"))
+       (cons nil "Mach-O static-audit self-test accepted a duplicate non-debug symbol"))
+      ((not (equal ignored "")) (cons nil "Mach-O static-audit self-test treated debug metadata as storage"))
+      (t (cons t "Mach-O symbol cases 3/3")))))
+
+;; Construct the envelope used by raw Tier-2 signature tests.
+(def- xav-sd-result-entry ((sig list) (layout list)) -> list
+  (let ((ev (list 'ev 1 (list 'tier2-v1 sig (cons 'layout layout) 0 0 '(entry-copy 0 0) '(calls)))))
+    (list "result" 0 0 t nil nil ev)))
+
+;; Exercise the raw Tier-2 signature audit with synthetic incoming-register masks.
+(def- xav-sd-sret-selftest () -> (pair bool str)
+  (let* ((layout '((0 i64 gpr 8) (1 i64 gpr 0) (2 i64 gpr 1) (3 i64 gpr 2)
+                    (4 i64 gpr 3) (5 i64 gpr 4) (6 i64 gpr 5) (7 i64 gpr 6)))
+         (sig '(sig (params i64 i64 i64 i64 i64 i64 i64 i64) (rets i64) (a64-sret fs-stack)))
+         (fe (list (xav-sd-result-entry sig layout))))
+    (bind (ok e _mi _cls _r) (xav-raw-s-t2-pass1 "a64" fe (put (map) "result" 64) nil nil nil (map) (map) nil)
+      (if (not ok)
+        (cons nil (cat "indirect result signature rejected declared x6: " e))
+        (bind (bad-ok bad-e _bmi _bc _br) (xav-raw-s-t2-pass1 "a64" fe (put (map) "result" 128) nil nil nil (map) (map) nil)
+          (if (and (not bad-ok) (fx>= (string-find bad-e "entry live-in x6/x7" 0) 0))
+            (cons t "indirect result register cases 2/2")
+            (cons nil (cat "indirect result signature accepted undeclared x7: " bad-e))))))))
+
+;; Check malformed result layouts and unsupported cross-leaf transfer kinds at their validation boundaries.
+(def- xav-sd-result-shapes-selftest () -> (pair bool str)
+  (let* ((sig '(sig (params i64 i64) (rets i64) (a64-sret)))
+         (layout '((0 i64 gpr 8) (1 i64 gpr 0)))
+         (good (xav-sd-result-entry sig layout))
+         (wrong-reg (xav-sd-result-entry sig '((0 i64 gpr 1) (1 i64 gpr 0))))
+         (wrong-signature (xav-sd-result-entry '(sig (params i64 i64) (rets i64 i64) (a64-sret)) layout))
+         (callees (put (map) "result" 3)))
+    (bind (call-ok call-e _max _matched _used)
+        (xav-raw-s-scan-mir-calls "a64" "caller" (vec '(bl "result")) 0 1 0 (map) callees t (map) (map) (vec 0) 0 0 (map))
+      (cond
+        ((not (xav-raw-s-a64-result-p good nil)) (cons nil "valid indirect result signature was rejected"))
+        ((xav-raw-s-a64-result-p wrong-reg nil) (cons nil "indirect result accepted a different destination register"))
+        ((xav-raw-s-a64-result-p wrong-signature nil) (cons nil "indirect result accepted a second return representation"))
+        ((or call-ok (fx< (string-find call-e "direct native transfer to an indirect result leaf" 0) 0))
+         (cons nil (cat "unexpected indirect result call audit: " call-e)))
+        (t (cons t "native result validation cases 4/4"))))))
 
 ;; Bounds, arithmetic, escape, and basic call cases.
 (def- xav-sd-cases-basic () -> list
@@ -897,7 +966,7 @@
 
 ;; Every self-test case `(label dump-text sdf want-substring)` ("" = must pass).
 (def- xav-sd-cases () -> list
-  (append (xav-sd-cases-rows) (xav-sd-cases-basic) (xav-sd-cases-cmp) (xav-sd-cases-call) (xav-sd-cases-stack)
+  (append (xav-sd-cases-rows) (xav-sd-w2b-rows) (xav-sd-cases-basic) (xav-sd-cases-cmp) (xav-sd-cases-call) (xav-sd-cases-stack)
           (xav-sd-cases-frame) (xav-sd-cases-fp) (xav-sd-cases-rel) (xav-sd-cases-atomic) (xav-sd-cases-isr)
           (xav-sd-cases-r3) (xav-sd-cases-r4) (xav-sd-cases-r5) (xav-sd-cases-r6) (xav-sd-cases-r7)
           (xav-sd-cases-modres) (xav-sd-cases-setcc) (xav-sd-cases-hooks) (xav-sd-cases-mv-scrub) (xav-sd-cases-desc) (xav-sd-cases-mxcsr) (xav-sd-cases-rmw) (xav-sd-cases-sp31) (xav-sd-cases-carry) (xav-sd-cases-cas) (xav-sd-cases-ext-x64) (xav-sd-cases-ext-a64)))
@@ -912,8 +981,16 @@
         (xav-sd-self-loop (cdr cs) (fx+ n 1))
         (cons nil (cat "static-audit self-test " (nth 0 c) " expected '" want "', got '" got "'"))))))
 
-;; Entry point for the validator suite: the static audit cases, then the AVX-512 cases.
+;; Entry point for the validator suite.
 (def xav-sd-selftest () -> (pair bool str)
-  (let ((r (xav-sd-self-loop (xav-sd-cases) 0)))
-    (if (not (car r)) r
-      (let ((v (xav-v5-selftest))) (cons (car v) (cat (cdr r) " " (cdr v)))))))
+  (let* ((syms (xav-sd-macho-symbol-selftest))
+         (sret (xav-sd-sret-selftest))
+         (shapes (xav-sd-result-shapes-selftest))
+         (sd (xav-sd-self-loop (xav-sd-cases) 0)))
+    (cond
+      ((not (car syms)) syms)
+      ((not (car sret)) sret)
+      ((not (car shapes)) shapes)
+      ((not (car sd)) sd)
+      (t (let ((v (xav-v5-selftest)))
+           (cons (car v) (cat (cdr sd) ", " (cdr syms) ", " (cdr sret) ", " (cdr shapes) " " (cdr v))))))))

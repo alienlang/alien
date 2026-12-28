@@ -1586,7 +1586,7 @@
              (z (xa-air-rt-s-zero))
              (fs1 (xa-cl3 lnm z blen (xa-cl3 z lnm (- 0 blen) fs)))
              (ebm0 (xa-sb-get-val "xa-s-blob-binds" env))
-             (ebm1 (put (if (mapp ebm0) ebm0 (map)) nm (list psym lsym nil bsym)))
+             (ebm1 (put (if (mapp ebm0) ebm0 (map)) nm (list psym lsym nil bsym 'u8 sk)))
              (env1 (xa-sb-put "xa-s-blob-binds" ebm1 env))
              (b1 (xa-cl3 lsym 'i64 blen
                    (xa-cl3 psym 'ptr (list 'i64->ptr bsym)

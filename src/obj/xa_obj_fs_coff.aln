@@ -57,9 +57,25 @@
 (def- xa-fs-coff-al (a k) (if (fx<= a 1) (fxshl k 20) (xa-fs-coff-al (fxshr a 1) (fx+ k 1))))
 ;; Convert plan sections (`.rodata`, `.data`, `.bss`) into COFF sections in canonical order.
 (def- xa-fs-coff-data-secs (secs ro-bytes)
-  (let ((items (xa-fs-s3-elf-sec-items secs ro-bytes nil)))
-    (xa-append-fast (xa-fs-coff-pick items ".rodata" ".rdata" 1073741888 nil)
+  (let* ((items (xa-fs-s3-elf-sec-items secs ro-bytes nil))
+         (ro (xa-fs-coff-pick items ".rodata" ".rdata" 1073741888 nil))
+         (r (car ro))
+         (rels (xa-fs-coff-data-rels secs)))
+    (xa-append-fast (if r (list (vec (at r 0) (at r 1) (at r 2) nil rels)) nil)
       (xa-append-fast (xa-fs-coff-pick items ".data" ".data" 3221225536 nil) (xa-fs-coff-pick items ".bss" ".bss" 3221225600 t)))))
+;; COFF applies absolute pointer relocations in the read-only section.
+(def- xa-fs-coff-data-rels (secs)
+  (cond
+    ((null secs) nil)
+    ((equal (at (car secs) 0) ".rodata")
+     (xa-fs-coff-addr64 (xa-fs-s3-data-rels (at (car secs) 4) nil) nil))
+    (t (xa-fs-coff-data-rels (cdr secs)))))
+
+;; Convert the common slot list to IMAGE_REL_AMD64_ADDR64 with zero inline addends.
+(def- xa-fs-coff-addr64 (rs acc)
+  (if (null rs) (reverse acc)
+    (xa-fs-coff-addr64 (cdr rs) (cons (list (nth 0 (car rs)) (nth 1 (car rs)) 1 0) acc))))
+
 ;; The section made from item `from`, or nothing when it is absent or empty.
 (def- xa-fs-coff-pick (items from to flags bss-p)
   (cond

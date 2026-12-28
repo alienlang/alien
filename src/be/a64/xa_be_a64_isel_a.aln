@@ -2546,7 +2546,7 @@
       (cond
         ((eq kind 'gpr)
          (xa-be-a64-entry-split-v2 (cdr params) (fx+ pos 1) lay loc-map vmap live-m target
-           (if (null loc) reg-pairs (cons (cons loc (nth (nth 1 slot) targs)) reg-pairs))
+           (if (null loc) reg-pairs (cons (cons loc (if (fx= (nth 1 slot) 8) "x8" (nth (nth 1 slot) targs))) reg-pairs))
            extras t2-loads has-ex))
         ((eq kind 'fp)
          (xa-be-a64-entry-split-v2 (cdr params) (fx+ pos 1) lay loc-map vmap live-m target

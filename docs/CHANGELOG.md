@@ -85,6 +85,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   treat the 8-byte and 16-byte views of a slot as one location.
 - Moved six ML benchmark scorecards into result subdirectories and updated their readers and documentation links.
   The scorecards retain their original bytes.
+- Typed Alien-S can export immutable dispatch tables with verified symbol-address relocations on ELF64,
+  Mach-O64 and COFF. Native leaves can borrow checked read-only slices from raw addresses and return
+  C aggregates over 16 bytes on SysV AMD64 and AAPCS64. The linked C tests exercise the last word of
+  an 8 MiB zero-fill buffer and compare all bytes of 24-, 32- and 48-byte results.
 
 - **Breaking (distributed AQL):** shards started through `daq/dist-aql-node-main` refuse a cluster base that is a symlink,
   another user's, or gives group or others write access, and an `mtls.cfg` that group or others can access or whose
