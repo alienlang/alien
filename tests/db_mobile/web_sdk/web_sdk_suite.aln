@@ -33,16 +33,12 @@
        (error (cat "web_sdk_suite: NODE_BIN must name an executable at an absolute path: " bin)))
       (t bin))))
 
-;; Check whether argv list contains flag.
-(def- has-flag ((xs (list str)) (f str)) -> bool
-  (cond ((null xs) nil) ((equal (car xs) f) t) (t (has-flag (cdr xs) f))))
-
 ;; CLI entrypoint: verify Wasm binaries, drive web_sdk_shim.mjs, assert all 38 suites.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (_ (if (null args) (progn (print-err "Usage: web_sdk_suite.aln <wasm-dir> [--no-codec]") (error "missing wasm-dir")) t))
          (wasm-dir (car args))
-         (disable-codec (or (has-flag (cdr args) "--no-codec") (equal (sh/getenv "DBM_DISABLE_WEB_CODEC") "1")))
+         (disable-codec (or (not (null (member "--no-codec" (cdr args)))) (equal (sh/getenv "DBM_DISABLE_WEB_CODEC") "1")))
          (script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root-opt (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
          (root (if (null root-opt) (error "[FAIL] run from Alien checkout") root-opt))

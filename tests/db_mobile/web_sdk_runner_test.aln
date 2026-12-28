@@ -16,22 +16,22 @@
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
+;; Build the alien-run argv for one checkout script, so both child stages use the
+;; same built runner and library directory.
+(def- alien-run-argv ((root str) (script str) &rest (args (list str))) -> (list str)
+  (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") script) args))
+
 ;; Build all three Web wasm32 profile binaries into wd via ext/db_mobile/web/build_wasm.aln.
 (def- build-web-wasms ((root str) (wd str)) -> i64 (!io !exec !try)
-  (let* ((alien-run (sh/path-join root "build/alien-run"))
-         (lib-dir (sh/path-join root "lib"))
-         (builder (sh/path-join root "ext/db_mobile/web/build_wasm.aln"))
-         (r (sh/exec-cmd (list alien-run "--lib-dir" lib-dir builder "--out-dir" wd) "")))
+  (let ((r (sh/exec-cmd (alien-run-argv root (sh/path-join root "ext/db_mobile/web/build_wasm.aln") "--out-dir" wd) "")))
     (if (fx= (at r 0) 0)
       0
       (progn (print-err (cat "[FAIL] web_sdk_runner_test build_wasm: " (cat (at r 1) (at r 2)))) 1))))
 
 ;; Run one suite of tests/db_mobile/web_sdk under the specified JS/Wasm runtime (Node or Bun).
 (def- run-web-sdk-suite ((root str) (rt str) (label str) (wd str) (suite str)) -> i64 (!io !exec !try)
-  (let* ((alien-run (sh/path-join root "build/alien-run"))
-         (lib-dir (sh/path-join root "lib"))
-         (test-aln (sh/path-join root (cat "tests/db_mobile/web_sdk/" suite)))
-         (r (sh/exec-in-dir root (list (cons "NODE_BIN" rt)) (list alien-run "--lib-dir" lib-dir test-aln wd) "")))
+  (let ((r (sh/exec-in-dir root (list (cons "NODE_BIN" rt))
+             (alien-run-argv root (sh/path-join root (cat "tests/db_mobile/web_sdk/" suite)) wd) "")))
     (if (not (equal (at r 1) "")) (print (s/rstrip-nl (at r 1))) 0)
     (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) 0)
     (if (and (fx= (at r 0) 0) (s/contains (at r 1) (cat "[PASS] " suite)))
@@ -44,23 +44,25 @@
     (if (fx= rc 0) (let ((rc2 (run-web-sdk-suite root rt label wd "web_sdk_key_wipe_suite.aln")))
                    (if (fx= rc2 0) (run-web-sdk-suite root rt label wd "web_sdk_power_suite.aln") rc2)) rc)))
 
-;; Probe for a trusted system Bun binary (JavaScriptCore engine) via sys-which only.
-(def- find-bun () -> (? str) (!fs-ro !exec)
-  (sh/sys-which "bun"))
+;; Run both suites under one runtime unless an earlier stage already failed. A missing
+;; runtime prints its skip and leaves the result at 0, exactly as the inline stages did.
+(def- run-runtime ((rc i64) (root str) (rt (? str)) (label str) (missing str) (wd str)) -> i64 (!io !exec !try)
+  (cond
+    ((not (fx= rc 0)) rc)
+    ((null rt) (progn (print missing) 0))
+    (t (run-web-sdk-suites root rt label wd))))
 
-;; Probe for a live headless browser binary to run outside-process browser-kill conformance tests.
-(def- find-headless-browser () -> (? str) (!fs-ro !exec)
-  (or (sh/sys-which "chromium")
-      (sh/sys-which "chromium-browser")
-      (sh/sys-which "google-chrome")
-      (sh/sys-which "playwright")))
+;; Return the first trusted system binary among names, probing them in order.
+(def- first-sys-which ((names (list str))) -> (? str) (!fs-ro !exec)
+  (if (null names) nil (or (sh/sys-which (car names)) (first-sys-which (cdr names)))))
 
 ;; CLI entrypoint: check Node/Bun availability, compile wasm32 profiles, run live SDK suites, and clean temp dir.
+;; Both runtimes are probed through sys-which only, so an untrusted PATH entry cannot run the suites.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
          (node (sh/sys-which "node"))
-         (bun (find-bun)))
+         (bun (sh/sys-which "bun")))
     (cond
       ((null root)
        (progn (print-err "[FAIL] web_sdk_runner_test: run from Alien checkout") (print 1) 1))
@@ -69,19 +71,9 @@
       (t
        (let* ((wd (sh/mktemp-dir "dbm-web-sdk"))
               (rc1 (build-web-wasms root wd))
-              (rc2
-                (cond
-                  ((not (fx= rc1 0)) rc1)
-                  ((null node)
-                   (progn (print "[SKIP] web_sdk node(V8): node not found") 0))
-                  (t (run-web-sdk-suites root node "Node(V8)" wd))))
-              (rc3
-                (cond
-                  ((not (fx= rc2 0)) rc2)
-                  ((null bun)
-                   (progn (print "[SKIP] web_sdk bun(JSC): bun not found") 0))
-                  (t (run-web-sdk-suites root bun "Bun(JSC)" wd)))))
-         (if (null (find-headless-browser))
+              (rc2 (run-runtime rc1 root node "Node(V8)" "[SKIP] web_sdk node(V8): node not found" wd))
+              (rc3 (run-runtime rc2 root bun "Bun(JSC)" "[SKIP] web_sdk bun(JSC): bun not found" wd)))
+         (if (null (first-sys-which (list "chromium" "chromium-browser" "google-chrome" "playwright")))
            (print "[SKIP] web_sdk browser-kill conformance: headless Chromium/WebKit not found")
            0)
          (sh/rm-rf wd)
