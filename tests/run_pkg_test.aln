@@ -382,8 +382,9 @@
 ;;;   vision   vision.vision, vision.vision_conv and vision.vision_geom pure computer vision & image processing engine:
 ;;;         zero-caps strict compile checks of every lib/vision/*.aln module, deterministic conformance & seq==par
 ;;;         parity suite (--strict-types --caps none, pinned SHA-256 across -O1/-O2/GC64K/AArch64), review regressions
-;;;         (tests/stdlib/media/vision_regress_test.aln), live NumPy/SciPy differential oracle ([SKIP] when python3/numpy or
-;;;         scipy is absent), and crafted hostile + 50,000-trial mutation fuzz suite at -O2 and -O2 GC64K (0 raises, 0 hangs).
+;;;         (tests/stdlib/media/vision_regress_test.aln) with allocation limits on radius-0 filters at -O2 and rgb-to-hsv-px
+;;;         at -O1, live NumPy/SciPy differential oracle ([SKIP] when python3/numpy or scipy is absent), and crafted hostile
+;;;         + 50,000-trial mutation fuzz suite at -O2 and -O2 GC64K (0 raises, 0 hangs).
 ;;;   pathfind  strict pure 2D grid (A*, JPS, Theta*, Flow Field) and road-network (Bidir Dijkstra/A*, CH)
 ;;;         exact optimality oracles with pinned SHA-256 parity across all modes and AArch64, plus 60,000
 ;;;         crafted and randomized hostile fuzz trials at -O2, GC64K, and AArch64 (0 raises).
@@ -4174,7 +4175,8 @@
                     (cat (at r1 1) (cat " T4=" (cat (at r4 1) (cat " T8=" (cat (at r8 1) (cat " T16=" (at r16 1)))))))))
         (cons (car tally) (fx+ (cdr tally) 1))))))
 
-;; Builds tests/stdlib/media/vision_regress_test.aln at -O2 and bounds crash + peak RSS on large column-tiled Harris workloads.
+;; Builds tests/stdlib/media/vision_regress_test.aln at -O2 and bounds crash + peak RSS on large column-tiled Harris
+;; workloads, and the allocation of radius-0 filters.
 (def- vision-harris-mem ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((b (sh/path-join tmp-dir "vision_harris_mem")) (tm (sh/find-gnu-time))
          (built (run-marker-check repo-dir "vision_regress Harris tiling build -O2"
@@ -4188,6 +4190,7 @@
     (if (sh/file-p b)
       (->> built
         (vision-par-workers-parity repo-dir b)
+        (run-peak-live-case cmd "vision_regress radius 0 filters copy at most once -O2" "check-radius-zero-mem" "RADIUS_ZERO_MEM_OK" (vec 8388608 30000000 0 30))
         (run-peak-live-case cmd "vision_regress Harris 2M threshold tiling RSS -O2" "check-harris-2m-mem" "HARRIS_2M_MEM_OK" b2m)
         (run-peak-live-case cmd "vision_regress Harris 8.37M response tiling RSS -O2" "check-harris-resp-mem" "HARRIS_RESP_MEM_OK" bresp)
         (run-peak-live-case cmd "vision_regress Harris 33.59M ring crash+RSS -O2" "check-harris-33m" "HARRIS_33M_OK" b33m))
@@ -6407,6 +6410,9 @@
       (ra run-modes "vision_regress review regressions (H1, M1-M3, LOWs)" "tests/stdlib/media/vision_regress_test.aln" strict
         "VISION_REGRESS_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "vision_regress" "tests/stdlib/media/vision_regress_test.aln") (rat vision-harris-mem) (ra run-vision-oracle)
+      ;; 100,000 calls below 64 B each: room for three boxed floats, not for a temporary vector as well.
+      (rat run-peak-live-cases "vision_regress rgb-to-hsv-px" "tests/stdlib/media/vision_regress_test.aln" strict ("check-hsv-px-alloc")
+        "HSV_PX_ALLOC_OK" (lim 1048576 6399999 0 30) (o1))
       (ra run-modes "vision_hostile crafted + 4k mutants --strict-types --caps io,try" "tests/stdlib/media/vision_hostile_test.aln"
         ("--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "vision_hostile" "tests/stdlib/media/vision_hostile_test.aln" "io,try") (ra run-vision-fuzz50k (o2 o2gc))))

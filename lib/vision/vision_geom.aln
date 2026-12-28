@@ -820,7 +820,47 @@
             (res/Ok (c/make-rgbaimg (c/grayimg-w g) (c/grayimg-h g)
                                     (gray-to-rgba-loop (c/grayimg-data g) 0 px (u8-vec-make nb 0))))))))))
 
-  ;; Converts one 8-bit RGB triple to HSV (H in [0, 360), S in [0, 1], V in [0, 1]).
+  ;; Clamps an integer channel to a byte.
+  (def- clamp-u8 ((v i64)) -> i64
+    (cond
+      ((fx< v 0) 0)
+      ((fx> v 255) 255)
+      (t v)))
+
+  ;; Writes the HSV triple of one RGB byte pixel (H in [0, 360), S in [0, 1], V in [0, 1]) to dst[o ..), with the bits of
+  ;; rgb-to-hsv-px. The whole-image loop stores into its vector, because returned floats would be boxed. The largest
+  ;; channel picks the hue sector, and the middle one moves the hue up or down from there; integers settle both without
+  ;; branching on the pixel.
+  (def- hsv-set! ((dst !f64-vec) (o i64) (r i64) (g i64) (b i64)) -> !f64-vec
+    (let* ((hi (let ((m (if (fx> g b) g b))) (if (fx> r m) r m)))
+           (lo (let ((m (if (fx< g b) g b))) (if (fx< r m) r m)))
+           (p
+             (cond
+               ((fx= hi r) g)
+               ((fx= hi g) b)
+               (t r)))
+           (q
+             (cond
+               ((fx= hi r) b)
+               ((fx= hi g) r)
+               (t g)))
+           (sector
+             (cond
+               ((fx= hi r) 0)
+               ((fx= hi g) 2)
+               (t 4)))
+           (mx (f64/ (f64 hi) 255.0))
+           (mn (f64/ (f64 lo) 255.0))
+           (d (f64- mx mn))
+           (step (f64* (f64/ (f64- (f64/ (f64 (fx- (fx+ p q) lo)) 255.0) mn) d) (f64 (if (fx< p q) -1 1))))
+           (wrap (f64 (if (fx= sector 0) (if (fx< p q) 360 0) 0))))
+      (f64-vec-set
+        (f64-vec-set (f64-vec-set dst o (if (fx> hi lo) (f64+ (f64* 60.0 (f64+ step (f64 sector))) wrap) 0.0))
+          (fx+ o 1) (if (fx> hi 0) (f64/ d mx) 0.0))
+        (fx+ o 2) mx)))
+
+  ;; Converts one 8-bit RGB triple to HSV (H in [0, 360), S in [0, 1], V in [0, 1]). A single pixel is faster and smaller
+  ;; with these branches than through a vector and hsv-set!.
   (def rgb-to-hsv-px ((r i64) (g i64) (b i64)) -> (values f64 f64 f64)
     (let* ((rf (f64/ (f64 (if (fx< r 0) 0 (if (fx> r 255) 255 r))) 255.0))
            (gf (f64/ (f64 (if (fx< g 0) 0 (if (fx> g 255) 255 g))) 255.0))
@@ -863,18 +903,14 @@
 
   ;; Converts one HSV triple back to packed 24-bit RGB (r<<16 | g<<8 | b) with zero heap boxing.
   (def- hsv-to-rgb-packed ((h f64) (s f64) (v f64)) -> i64
-    (if (or (not (f64= (f64- h h) 0.0)) (not (f64= (f64- s s) 0.0)) (not (f64= (f64- v v) 0.0)))
+    (if (or (not (f64= (f64- h h) 0.0)) (not (f64= (f64- s s) 0.0)) (not (f64= (f64- v v) 0.0)) (not (f64> v 0.0)))
       0
       (let* ((sc
                (cond
                  ((f64< s 0.0) 0.0)
                  ((f64> s 1.0) 1.0)
                  (t s)))
-             (vc
-               (cond
-                 ((f64< v 0.0) 0.0)
-                 ((f64> v 1.0) 1.0)
-                 (t v)))
+             (vc (if (f64> v 1.0) 1.0 v))
              (h0 (if (and (f64> h -36028797018963968.0) (f64< h 36028797018963968.0))
                    (let* ((r0 (f64- h (f64* 360.0 (warp-floor (f64/ h 360.0)))))
                           (r1 (if (f64< r0 0.0) 0.0 r0)))
@@ -886,12 +922,13 @@
              (p (f64* vc (f64- 1.0 sc)))
              (q (f64* vc (f64- 1.0 (f64* sc f))))
              (t1 (f64* vc (f64- 1.0 (f64* sc (f64- 1.0 f)))))
-             (rv (cond ((fx= sec 0) vc) ((fx= sec 1) q) ((fx= sec 2) p) ((fx= sec 3) p) ((fx= sec 4) t1) (t vc)))
-             (gv (cond ((fx= sec 0) t1) ((fx= sec 1) vc) ((fx= sec 2) vc) ((fx= sec 3) q) ((fx= sec 4) p) (t p)))
-             (bv (cond ((fx= sec 0) p) ((fx= sec 1) p) ((fx= sec 2) t1) ((fx= sec 3) vc) ((fx= sec 4) vc) (t q))))
-        (fxor (fxshl (geom-round-u8 (f64* rv 255.0)) 16)
-              (fxor (fxshl (geom-round-u8 (f64* gv 255.0)) 8)
-                    (geom-round-u8 (f64* bv 255.0)))))))
+             ;; The bytes of value, p, q and t1, all in [0, 1], and the shift that brings the right one down per sector.
+             (w (fxor (fxor (f64->int (f64+ (f64* vc 255.0) 0.5)) (fxshl (f64->int (f64+ (f64* p 255.0) 0.5)) 8))
+                      (fxor (fxshl (f64->int (f64+ (f64* q 255.0) 0.5)) 16) (fxshl (f64->int (f64+ (f64* t1 255.0) 0.5)) 24))))
+             (k (fx* sec 5)))
+        (fxor (fxshl (fxand (fxshr w (fxand (fxshr 25436672 k) 31)) 255) 16)
+              (fxor (fxshl (fxand (fxshr w (fxand (fxshr 277348376 k) 31)) 255) 8)
+                    (fxand (fxshr w (fxand (fxshr 536895752 k) 31)) 255))))))
 
   ;; Converts one HSV triple (H degrees, S in [0, 1], V in [0, 1]) back to 8-bit RGB.
   (def hsv-to-rgb-px ((h f64) (s f64) (v f64)) -> (values i64 i64 i64)
@@ -902,11 +939,9 @@
   (def- rgb-to-hsv-loop ((src u8-vec) (i i64) (px i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i px)
       dst
-      (let ((w32 (u8-vec-u32-at src (fxshl i 2))) (doff (fx* i 3)))
-        (bind (h s v) (rgb-to-hsv-px (fxand w32 255) (fxand (fxshr w32 8) 255) (fxand (fxshr w32 16) 255))
-          (let* (((d1 !f64-vec) (f64-vec-set dst doff h))
-                 ((d2 !f64-vec) (f64-vec-set d1 (fx+ doff 1) s)))
-            (rgb-to-hsv-loop src (fx+ i 1) px (f64-vec-set d2 (fx+ doff 2) v)))))))
+      (let ((w32 (u8-vec-u32-at src (fxshl i 2))))
+        (rgb-to-hsv-loop src (fx+ i 1) px
+          (hsv-set! dst (fx* i 3) (fxand w32 255) (fxand (fxshr w32 8) 255) (fxand (fxshr w32 16) 255))))))
 
   ;; Converts an RgbaImg into a packed (3 * w * h) f64-vec of (H, S, V) triples.
   (def vision-rgb-to-hsv ((im RgbaImg)) -> (res/Result f64-vec str)
@@ -947,24 +982,11 @@
       (f64/ u 12.92)
       (c/f64-pow (f64/ (f64+ u 0.055) 1.055) 2.4)))
 
-  ;; Linear RGB [0, 1] -> sRGB [0, 1] gamma compression.
-  (def- lin-to-srgb ((u f64)) -> f64
-    (let ((uc (c/f64-clamp u 0.0 1.0)))
-      (if (c/f64-le uc 0.0031308)
-        (f64* 12.92 uc)
-        (f64- (f64* 1.055 (c/f64-pow uc 0.4166666666666667)) 0.055))))
-
   ;; Builds 256-entry sRGB-to-linear LUT for zero-pow RGB->Lab conversion.
   (def- build-srgb-lut ((lut !f64-vec) (i i64)) -> f64-vec
     (if (fx>= i 256)
       lut
       (build-srgb-lut (f64-vec-set lut i (srgb-to-lin (f64/ (f64 i) 255.0))) (fx+ i 1))))
-
-  ;; CIE Lab nonlinear transfer f(t) = cbrt(t) for t > (6/29)^3, else (kappa*t + 16)/116.
-  (def- lab-f ((t1 f64)) -> f64
-    (if (f64> t1 0.008856451679035631)
-      (c/f64-cbrt t1)
-      (f64+ (f64* 7.787037037037037 t1) 0.13793103448275862)))
 
   ;; Inverse CIE Lab transfer f^{-1}(u).
   (def- lab-finv ((u f64)) -> f64
@@ -972,23 +994,31 @@
       (f64* u (f64* u u))
       (f64* 0.12841854934601665 (f64- u 0.13793103448275862))))
 
-  ;; Converts linear (rl, gl, bl) in [0, 1] to CIE L*a*b* (D65 white point).
-  (def- lin-rgb-to-lab ((rl f64) (gl f64) (bl f64)) -> (values f64 f64 f64)
+  ;; Writes the XYZ triple (D65, white = 1) of linear (rl, gl, bl) in [0, 1] to dst[o ..).
+  (def- xyz-set! ((dst !f64-vec) (o i64) (rl f64) (gl f64) (bl f64)) -> !f64-vec
     (let* ((x (f64+ (f64+ (f64* 0.4124564 rl) (f64* 0.3575761 gl)) (f64* 0.1804375 bl)))
            (y (f64+ (f64+ (f64* 0.2126729 rl) (f64* 0.7151522 gl)) (f64* 0.0721750 bl)))
-           (z (f64+ (f64+ (f64* 0.0193339 rl) (f64* 0.1191920 gl)) (f64* 0.9503041 bl)))
-           (fx (lab-f (f64/ x 0.95047)))
-           (fy (lab-f y))
-           (fz (lab-f (f64/ z 1.08883))))
-      (values (f64- (f64* 116.0 fy) 16.0)
-              (f64* 500.0 (f64- fx fy))
-              (f64* 200.0 (f64- fy fz)))))
+           (z (f64+ (f64+ (f64* 0.0193339 rl) (f64* 0.1191920 gl)) (f64* 0.9503041 bl))))
+      (f64-vec-set (f64-vec-set (f64-vec-set dst o (f64/ x 0.95047)) (fx+ o 1) y) (fx+ o 2) (f64/ z 1.08883))))
+
+  ;; Turns the transferred triples f(X), f(Y), f(Z) of v[o, end) into L*, a*, b* in place.
+  (def- lab-combine! ((v !f64-vec) (o i64) (end i64)) -> !f64-vec
+    (if (fx>= o end) v
+      (let ((fx (f64-vec-ref v o)) (fy (f64-vec-ref v (fx+ o 1))) (fz (f64-vec-ref v (fx+ o 2))))
+        (lab-combine!
+          (f64-vec-set (f64-vec-set (f64-vec-set v o (f64- (f64* 116.0 fy) 16.0)) (fx+ o 1) (f64* 500.0 (f64- fx fy)))
+            (fx+ o 2) (f64* 200.0 (f64- fy fz)))
+          (fx+ o 3) end))))
 
   ;; Converts one 8-bit sRGB pixel to CIE L*a*b* (D65).
   (def rgb-to-lab-px ((r i64) (g i64) (b i64)) -> (values f64 f64 f64)
-    (lin-rgb-to-lab (srgb-to-lin (f64/ (f64 (if (fx< r 0) 0 (if (fx> r 255) 255 r))) 255.0))
-                    (srgb-to-lin (f64/ (f64 (if (fx< g 0) 0 (if (fx> g 255) 255 g))) 255.0))
-                    (srgb-to-lin (f64/ (f64 (if (fx< b 0) 0 (if (fx> b 255) 255 b))) 255.0))))
+    (let ((v (lab-combine!
+               (c/lab-f-span!
+                 (xyz-set! (f64-vec-make 3 0.0) 0 (srgb-to-lin (f64/ (f64 (clamp-u8 r)) 255.0))
+                   (srgb-to-lin (f64/ (f64 (clamp-u8 g)) 255.0)) (srgb-to-lin (f64/ (f64 (clamp-u8 b)) 255.0)))
+                 0 3)
+               0 3)))
+      (values (f64-vec-ref v 0) (f64-vec-ref v 1) (f64-vec-ref v 2))))
 
   ;; Evaluates lab-finv(u) scaled by sc^3 without overflowing u^3 when max(fx, fy, fz) > 1e50.
   (def- lab-finv-scaled ((u f64) (sc f64) (sc3 f64)) -> f64
@@ -997,14 +1027,15 @@
       ((f64> u 0.20689655172413793) (let ((us (f64* u sc))) (f64* us (f64* us us))))
       (t (f64* (lab-finv u) sc3))))
 
-  ;; Converts one CIE L*a*b* (D65) triple back to packed 24-bit sRGB (r<<16 | g<<8 | b) with zero heap boxing.
-  (def- lab-to-rgb-packed ((l f64) (a f64) (b f64)) -> i64
-    (if (or (not (c/f64-finite? l)) (not (c/f64-finite? a)) (not (c/f64-finite? b)))
-      0
+  ;; Writes the linear RGB triple of one CIE L*a*b* (D65) triple to dst[o ..), or black when it is not finite.
+  (def- lin-set! ((dst !f64-vec) (o i64) (l f64) (a f64) (b f64)) -> !f64-vec
+    (if (not (f64= (f64+ (f64+ (f64- l l) (f64- a a)) (f64- b b)) 0.0))
+      (f64-vec-set (f64-vec-set (f64-vec-set dst o 0.0) (fx+ o 1) 0.0) (fx+ o 2) 0.0)
       (let* ((fy (f64/ (f64+ l 16.0) 116.0))
              (fx (f64+ fy (f64/ a 500.0)))
              (fz (f64- fy (f64/ b 200.0)))
-             (pm (c/f64-max fx (c/f64-max fy fz)))
+             (pm0 (if (f64> fy fz) fy fz))
+             (pm (if (f64> fx pm0) fx pm0))
              (sc (if (f64> pm 1.0e50) (f64/ 1.0e50 pm) 1.0))
              (sc3 (f64* sc (f64* sc sc)))
              (x (f64* 0.95047 (lab-finv-scaled fx sc sc3)))
@@ -1013,26 +1044,49 @@
              (rl (f64+ (f64+ (f64* 3.2404542 x) (f64* -1.5371385 y)) (f64* -0.4985314 z)))
              (gl (f64+ (f64+ (f64* -0.9692660 x) (f64* 1.8760108 y)) (f64* 0.0415560 z)))
              (bl (f64+ (f64+ (f64* 0.0556434 x) (f64* -0.2040259 y)) (f64* 1.0572252 z))))
-        (fxor (fxshl (geom-round-u8 (f64* (lin-to-srgb rl) 255.0)) 16)
-              (fxor (fxshl (geom-round-u8 (f64* (lin-to-srgb gl) 255.0)) 8)
-                    (geom-round-u8 (f64* (lin-to-srgb bl) 255.0)))))))
+        (f64-vec-set (f64-vec-set (f64-vec-set dst o rl) (fx+ o 1) gl) (fx+ o 2) bl))))
 
-  ;; Converts one CIE L*a*b* (D65) triple back to 8-bit sRGB.
-  (def lab-to-rgb-px ((l f64) (a f64) (b f64)) -> (values i64 i64 i64)
-    (let ((p (lab-to-rgb-packed l a b)))
-      (values (fxshr p 16) (fxand (fxshr p 8) 255) (fxand p 255))))
+  ;; Clamps a linear intensity to [0, 1]; NaN maps to 0.
+  (defmacro unit-clamp (x) `(let* ((a# ,x) (b# (if (f64> a# 0.0) a# 0.0))) (if (f64< b# 1.0) b# 1.0)))
 
-  ;; Converts RGBA pixels to packed 3*w*h CIE L*a*b* using precomputed sRGB LUT.
+  ;; Collects the clamped intensities of v[i, n) that need the power law, those strictly between 0.0031308 and 1, from
+  ;; out[j] on, and leaves their count at out[n]. Black, white and saturated channels stay out of it.
+  (def- gamma-gather! ((out !f64-vec) (v &f64-vec) (i i64) (n i64) (j i64)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set out n (f64 j))
+      (let ((u (unit-clamp (f64-vec-ref v i))))
+        (gamma-gather! (f64-vec-set out j u) v (fx+ i 1) n (if (and (f64> u 0.0031308) (f64< u 1.0)) (fx+ j 1) j)))))
+
+  ;; Writes the bytes of v[i, n) to dst[o ..), three per pixel with an opaque alpha after them, taking the next value of
+  ;; pows for each intensity that gamma-gather! collected.
+  (def- gamma-pack! ((dst !u8-vec) (o i64) (v &f64-vec) (pows &f64-vec) (i i64) (n i64) (j i64) (c i64)) -> !u8-vec
+    (cond
+      ((fx= c 3) (gamma-pack! (u8-vec-set dst o 255) (fx+ o 1) v pows i n j 0))
+      ((fx>= i n) dst)
+      (t
+       (let* ((u (unit-clamp (f64-vec-ref v i)))
+              (pow? (and (f64> u 0.0031308) (f64< u 1.0)))
+              (s
+                (cond
+                  (pow? (f64-vec-ref pows j))
+                  ((f64< u 1.0) (f64* 12.92 u))
+                  (t 1.0))))
+         (gamma-pack! (u8-vec-set dst o (f64->int (f64+ (f64* s 255.0) 0.5))) (fx+ o 1) v pows (fx+ i 1) n (if pow? (fx+ j 1) j) (fx+ c 1))))))
+
+  ;; Writes the XYZ triples of pixels [i, end) to dst using precomputed sRGB LUT.
+  (def- rgb-to-xyz-loop ((dst !f64-vec) (src u8-vec) (lut f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) dst
+      (let ((w32 (u8-vec-u32-at src (fxshl i 2))))
+        (rgb-to-xyz-loop
+          (xyz-set! dst (fx* i 3) (f64-vec-ref lut (fxand w32 255)) (f64-vec-ref lut (fxand (fxshr w32 8) 255))
+            (f64-vec-ref lut (fxand (fxshr w32 16) 255)))
+          src lut (fx+ i 1) end))))
+
+  ;; Converts RGBA pixels [i, px) to packed 3*w*h CIE L*a*b*, 256 at a time so that all three passes stay in L1.
   (def- rgb-to-lab-loop ((src u8-vec) (lut f64-vec) (i i64) (px i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i px)
       dst
-      (let ((o (fxshl i 2)) (doff (fx* i 3)))
-        (bind (l a b) (lin-rgb-to-lab (f64-vec-ref lut (u8-vec-ref src o))
-                                      (f64-vec-ref lut (u8-vec-ref src (fx+ o 1)))
-                                      (f64-vec-ref lut (u8-vec-ref src (fx+ o 2))))
-          (let* (((d1 !f64-vec) (f64-vec-set dst doff l))
-                 ((d2 !f64-vec) (f64-vec-set d1 (fx+ doff 1) a)))
-            (rgb-to-lab-loop src lut (fx+ i 1) px (f64-vec-set d2 (fx+ doff 2) b)))))))
+      (let* ((end (c/min-i64 px (fx+ i 256))) (o (fx* i 3)) (oe (fx* end 3)))
+        (rgb-to-lab-loop src lut end px (lab-combine! (c/lab-f-span! (rgb-to-xyz-loop dst src lut i end) o oe) o oe)))))
 
   ;; Converts an RgbaImg to a packed (3 * w * h) f64-vec in CIE L*a*b* (D65).
   (def vision-rgb-to-lab ((im RgbaImg)) -> (res/Result f64-vec str)
@@ -1046,16 +1100,29 @@
            (let ((lut (build-srgb-lut (f64-vec-make 256 0.0) 0)))
              (res/Ok (rgb-to-lab-loop (c/rgbaimg-data im) lut 0 px (f64-vec-make n3 0.0)))))))))
 
-  ;; Converts packed (3 * w * h) CIE L*a*b* f64-vec back to an opaque RgbaImg buffer with zero per-pixel boxing.
-  (def- lab-to-rgb-loop ((lab f64-vec) (i i64) (px i64) (dst !u8-vec)) -> u8-vec
+  ;; Writes the linear RGB triples of the Lab pixels [i, end) to buf from o on.
+  (def- lab-to-lin-loop ((buf !f64-vec) (o i64) (lab f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) buf
+      (let ((so (fx* i 3)))
+        (lab-to-lin-loop (lin-set! buf o (f64-vec-ref lab so) (f64-vec-ref lab (fx+ so 1)) (f64-vec-ref lab (fx+ so 2)))
+          (fx+ o 3) lab (fx+ i 1) end))))
+
+  ;; Converts packed CIE L*a*b* pixels [i, px) back to an opaque RGBA buffer, at most 256 at a time through three buffers
+  ;; of one lane more than their triples.
+  (def- lab-to-rgb-loop ((lab f64-vec) (i i64) (px i64) (buf !f64-vec) (pows !f64-vec) (logs !f64-vec) (dst !u8-vec)) -> u8-vec
     (if (fx>= i px)
       dst
-      (let* ((so (fx* i 3)) (doff (fxshl i 2))
-             (p (lab-to-rgb-packed (f64-vec-ref lab so) (f64-vec-ref lab (fx+ so 1)) (f64-vec-ref lab (fx+ so 2))))
-             ((d1 !u8-vec) (u8-vec-set dst doff (fxshr p 16)))
-             ((d2 !u8-vec) (u8-vec-set d1 (fx+ doff 1) (fxand (fxshr p 8) 255)))
-             ((d3 !u8-vec) (u8-vec-set d2 (fx+ doff 2) (fxand p 255))))
-        (lab-to-rgb-loop lab (fx+ i 1) px (u8-vec-set d3 (fx+ doff 3) 255)))))
+      (let* ((end (c/min-i64 px (fx+ i 256))) (n (fx* (fx- end i) 3)) ((b1 !f64-vec) (lab-to-lin-loop buf 0 lab i end))
+             ((us !f64-vec) (gamma-gather! pows b1 0 n 0)) (k (f64->int (f64-vec-ref us n)))
+             ((p1 !f64-vec) (c/gamma-exp-span! (c/gamma-log-span! logs us 0 k) 0 k))
+             ((d1 !u8-vec) (gamma-pack! dst (fxshl i 2) b1 p1 0 n 0 0)))
+        (lab-to-rgb-loop lab end px b1 us p1 d1))))
+
+  ;; Converts one CIE L*a*b* (D65) triple back to 8-bit sRGB.
+  (def lab-to-rgb-px ((l f64) (a f64) (b f64)) -> (values i64 i64 i64)
+    (let ((p (lab-to-rgb-loop (f64-vec-set (f64-vec-set (f64-vec-make 3 l) 1 a) 2 b) 0 1
+               (f64-vec-make 4 0.0) (f64-vec-make 4 0.0) (f64-vec-make 4 0.0) (u8-vec-make 4 0))))
+      (values (u8-vec-ref p 0) (u8-vec-ref p 1) (u8-vec-ref p 2))))
 
   ;; Converts a packed (3 * w * h) CIE L*a*b* (D65) f64-vec back to an RgbaImg (alpha = 255).
   (def vision-lab-to-rgb ((w i64) (h i64) (lab f64-vec)) -> (res/Result RgbaImg str)
@@ -1066,7 +1133,9 @@
          (cond
            ((or (fx< n3 0) (not (fx= (f64-vec-len lab) n3))) (res/Err "vision: lab buffer length mismatch"))
            ((not (all-finite? lab 0 n3)) (res/Err "vision: lab buffer contains non-finite value"))
-           (t (res/Ok (c/make-rgbaimg w h (lab-to-rgb-loop lab 0 px (u8-vec-make nb 0))))))))))
+           (t (let ((n (fx+ (fx* 3 (c/min-i64 px 256)) 1)))
+                (res/Ok (c/make-rgbaimg w h
+                          (lab-to-rgb-loop lab 0 px (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (u8-vec-make nb 0)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 256-bin Histogram, Histogram Equalization, Otsu Threshold & Binary Threshold

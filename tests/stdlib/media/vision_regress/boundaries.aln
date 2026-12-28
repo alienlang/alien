@@ -137,6 +137,12 @@
       (t (let ((g (ncc-img 0 w h (fx+ (fx* 100 w) h))))
            (hash-edges (fx+ w 1) h (hash-warps g 'clamp (hash-warps g 'zero (hash-warps g 'reflect acc))))))))
 
+  ;; The RGBA image of the n pixels in d equals itself but not a copy in which only byte i differs.
+  (def- check-rgba-equal ((n i64) (d u8-vec) (i i64)) -> bool
+    (let ((g (vis/make-rgbaimg n 1 d)))
+      (assert! (vis/vision-rgba-equal? g g) "rgba equal same")
+      (assert! (not (vis/vision-rgba-equal? g (vis/make-rgbaimg n 1 (u8-vec-set d i (fxxor (u8-vec-ref d i) 1))))) "rgba equal differs")))
+
   ;; Images equal only when all n bytes match: flips each byte of each length up to 40 in turn.
   (def equal-sweep ((n i64) (i i64)) -> bool
     (cond
@@ -146,4 +152,5 @@
            (assert! (vis/vision-gray-equal? g (vis/make-grayimg n 1 d)) "equal sweep same")
            (assert! (not (vis/vision-gray-equal? g (vis/make-grayimg n 1 (u8-vec-set d i (fxxor (u8-vec-ref d i) 1)))))
                     "equal sweep differs")
+           (if (fx= (fxand n 3) 0) (check-rgba-equal (fx/ n 4) d i) t)
            (equal-sweep n (fx+ i 1)))))))

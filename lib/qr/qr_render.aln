@@ -12,11 +12,15 @@
          (fixnump scale) (fx>= scale 1) (fx<= scale 33554432)
          (fixnump quiet) (fx>= quiet 0) (fx<= quiet 8192)))
 
-  ;; Stamps "##" for each exactly-1 module into a space-filled output, jumping the quiet zone at each row end.
+  ;; Stamps "##" for each exactly-1 module into a space-filled output, jumping the quiet zone at each row end. Four 0/1
+  ;; modules at a time turn into eight characters by widening their bytes and adding 3 to each "  " of a dark one.
   (def- ascii-rows ((out !u8-vec) (m u8-vec) (p i64) (x i64) (n i64) (op i64) (gap i64)) -> !u8-vec
     (cond
-      ((fx= p (len m)) out)
-      ((fx= x n) (ascii-rows out m p 0 n (fx+ op gap) gap))
+      ((fx>= x n) (if (fx= p (len m)) out (ascii-rows out m p 0 n (fx+ op gap) gap)))
+      ((and (fx<= (fx+ x 4) n) (fx= (fxand (u8-vec-u32-at m p) 4278124286) 0))
+       (let* ((w (u8-vec-u32-at m p)) (w2 (fxand (fxor w (fxshl w 16)) 281470681808895))
+              (w4 (fxand (fxor w2 (fxshl w2 8)) 71777214294589695)))
+         (ascii-rows (u8-vec-set-u64 out op (u64-or 2314885530818453536 (fx* w4 771))) m (fx+ p 4) (fx+ x 4) n (fx+ op 8) gap)))
       (t (ascii-rows (if (fx= (u8-vec-ref m p) 1) (u8-vec-set-u16 out op 8995) out)
            m (fx+ p 1) (fx+ x 1) n (fx+ op 2) gap))))
 
@@ -48,29 +52,46 @@
   (def- coords ((out !i64-vec) (x i64) (n i64) (quiet i64)) -> i64-vec
     (if (fx= x n) out (coords (i64-vec-set out x (coord (fx+ x quiet))) (fx+ x 1) n quiet)))
 
-  ;; Counts the precise SVG path length from cached column lengths and one overhead per row.
-  (def- svg-size ((m u8-vec) (xw i64-vec) (p i64) (x i64) (yq i64) (base i64) (total i64)) -> i64
+  ;; Counts the nonzero modules in [p, end), sixteen at a time.
+  (def- count-dark ((m u8-vec) (p i64) (end i64) (acc i64)) -> i64
     (cond
-      ((fx= p (len m)) total)
-      ((fx= x (i64-vec-len xw))
-       (svg-size m xw p 0 (fx+ yq 1) (fx+ 10 (fxshr (coord (fx+ yq 1)) 32)) total))
-      ((fx= (u8-vec-ref m p) 0) (svg-size m xw (fx+ p 1) (fx+ x 1) yq base total))
-      (t (svg-size m xw (fx+ p 1) (fx+ x 1) yq base
-           (fx+ total (fx+ base (fxshr (i64-vec-ref xw x) 32)))))))
+      ((fx<= (fx+ p 16) end) (count-dark m (fx+ p 16) end (fx- (fx+ acc 16) (i64-popcnt (u8-vec-eq16-mask m p 0)))))
+      ((fx>= p end) acc)
+      (t (count-dark m (fx+ p 1) end (if (fx= (u8-vec-ref m p) 0) acc (fx+ acc 1))))))
 
-  ;; Writes each square as M<x> <y>h1v1h-1z, overwriting unused coordinate bytes as it goes.
-  (def- svg-squares ((out !u8-vec) (m u8-vec) (xw i64-vec) (p i64) (x i64) (yq i64) (op i64) (yw i64)) -> !u8-vec
-    (cond
-      ((fx= p (len m)) out)
-      ((fx= x (i64-vec-len xw)) (svg-squares out m xw p 0 (fx+ yq 1) op (coord (fx+ yq 1))))
-      ((fx= (u8-vec-ref m p) 0) (svg-squares out m xw (fx+ p 1) (fx+ x 1) yq op yw))
-      (t (let* ((xwv (i64-vec-ref xw x)) (sp (fx+ op (fx+ 1 (fxshr xwv 32))))
+  ;; Counts the precise SVG path length: 11 fixed bytes and the row's digits for each dark module of a row, then one more
+  ;; byte for each whose column coordinate reaches 10, 100 or 1000. lim is the threshold being counted, 1 for the row.
+  (def- svg-size ((m u8-vec) (n i64) (p i64) (yq i64) (quiet i64) (lim i64) (total i64)) -> i64
+    (let ((x (if (fx> lim quiet) (fx- lim quiet) 0)))
+      (cond
+        ((fx>= p (len m)) total)
+        ((or (fx> lim 1000) (fx>= x n)) (svg-size m n (fx+ p n) (fx+ yq 1) quiet 1 total))
+        (t (let ((dark (count-dark m (if (fx= lim 1) p (fx+ p x)) (fx+ p n) 0)))
+             (svg-size m n p yq quiet (fx* lim 10)
+               (fx+ total (if (fx= lim 1) (fx* dark (fx+ 11 (fxshr (coord yq) 32))) dark))))))))
+
+  ;; Nonzero modules among the next sixteen of the row that starts at p, from column x on, as a bit mask. The last few of a
+  ;; row come from a load that ends with it, since a symbol is at least 21 wide.
+  (def- dark-bits ((m u8-vec) (p i64) (n i64) (x i64)) -> i64
+    (let ((over (if (fx> (fx+ x 16) n) (fx- (fx+ x 16) n) 0)))
+      (fxshr (fxxor (u8-vec-eq16-mask m (fx+ p (fx- x over)) 0) 65535) over)))
+
+  ;; Writes each square as M<x> <y>h1v1h-1z, overwriting unused coordinate bytes as it goes. bits holds the dark modules
+  ;; not yet written among the sixteen from column x of the row that starts at p.
+  (def- svg-squares ((out !u8-vec) (m u8-vec) (xw i64-vec) (p i64) (x i64) (bits i64) (yq i64) (op i64) (yw i64)) -> !u8-vec
+    (let ((n (i64-vec-len xw)))
+      (cond
+        ((not (fx= bits 0))
+         (let* ((xwv (i64-vec-ref xw (fx+ x (i64-ctz bits)))) (sp (fx+ op (fx+ 1 (fxshr xwv 32))))
                 (suf (fx+ sp (fx+ 1 (fxshr yw 32))))
                 ((o1 !u8-vec) (u8-vec-set-u32 (u8-vec-set out op 77) (fx+ op 1) (fxand xwv 4294967295)))
                 ((o2 !u8-vec) (u8-vec-set-u32 (u8-vec-set o1 sp 32) (fx+ sp 1) (fxand yw 4294967295)))
                 ((o3 !u8-vec) (u8-vec-set-u32 o2 suf 829829480))) ; "h1v1"
            ;; "h-1z" completes the fixed-length suffix.
-           (svg-squares (u8-vec-set-u32 o3 (fx+ suf 4) 2050043240) m xw (fx+ p 1) (fx+ x 1) yq (fx+ suf 8) yw)))))
+           (svg-squares (u8-vec-set-u32 o3 (fx+ suf 4) 2050043240) m xw p x (fxand bits (fx- bits 1)) yq (fx+ suf 8) yw)))
+        ((fx< (fx+ x 16) n) (svg-squares out m xw p (fx+ x 16) (dark-bits m p n (fx+ x 16)) yq op yw))
+        ((fx>= (fx+ p n) (len m)) out)
+        (t (svg-squares out m xw (fx+ p n) 0 (dark-bits m (fx+ p n) n 0) (fx+ yq 1) op (coord (fx+ yq 1)))))))
 
   ;; Bounds the SVG path before allocating its exact output and preserves module-aligned geometry.
   (def qr-svg ((n i64) (m u8-vec) (scale int) (quiet int) (lim q/QrLimits)) -> (res/Result str str)
@@ -81,45 +102,46 @@
                        s "v" s "H0z\"/><path d=\""))
              (empty-size (fx+ 9 (len header)))
              (xw (coords (i64-vec-make n 0) 0 n quiet))
-             (first-row (coord quiet))
-             (bytes (svg-size m xw 0 0 quiet (fx+ 10 (fxshr first-row 32)) empty-size)))
+             (bytes (svg-size m n 0 quiet quiet 1 empty-size)))
         (cond
           ((fx> bytes (q/qrlimits-bytes lim)) (res/Err "qr: SVG exceeds byte limit"))
           ((fx= bytes empty-size) (res/Ok (cat header "\"/></svg>")))
           (t (res/Ok (bytes-from-tvec
                        (u8-vec-copy-str
-                         (svg-squares (u8-vec-copy-str (u8-vec-make bytes 0) 0 header) m xw 0 0 quiet (len header) first-row)
+                         (svg-squares (u8-vec-copy-str (u8-vec-make bytes 0) 0 header) m xw 0 0 (dark-bits m 0 n 0) quiet (len header) (coord quiet))
                          (fx- bytes 9) "\"/></svg>")
                        0 bytes)))))))
 
-  ;; Zeroes eight bytes per step up to an overlapping final u64, for wide spans.
-  (def- fill-zeros8 ((out !u8-vec) (p i64) (last i64)) -> !u8-vec
-    (if (fx>= p last) (u8-vec-set-u64 out last 0)
-      (fill-zeros8 (u8-vec-set-u64 out p 0) (fx+ p 8) last)))
+  ;; Stores the word v eight bytes per step up to an overlapping final u64, for wide spans.
+  (def- fill-words ((out !u8-vec) (p i64) (last i64) (v i64)) -> !u8-vec
+    (if (fx>= p last) (u8-vec-set-u64 out last v)
+      (fill-words (u8-vec-set-u64 out p v) (fx+ p 8) last v)))
 
   ;; Zeroes one dark span using overlapping stores that stay within the span.
   (def- fill-dark-span ((out !u8-vec) (p i64) (scale i64)) -> !u8-vec
     (cond
-      ((fx>= scale 8) (fill-zeros8 out p (fx- (fx+ p scale) 8)))
+      ((fx>= scale 8) (fill-words out p (fx- (fx+ p scale) 8) 0))
       ((fx>= scale 4) (u8-vec-set-u32 (u8-vec-set-u32 out p 0) (fx- (fx+ p scale) 4) 0))
       ((fx>= scale 2) (u8-vec-set-u16 (u8-vec-set-u16 out p 0) (fx- (fx+ p scale) 2) 0))
       (t (u8-vec-set out p 0))))
 
-  ;; Fills one scale x scale dark module square into a pre-whitened raster (out param 0 for PWF).
-  (def- fill-dark-box ((out !u8-vec) (rowp i64) (side i64) (scale i64) (sy i64)) -> !u8-vec
-    (if (fx>= sy scale) out
-      (fill-dark-box (fill-dark-span out rowp scale) (fx+ rowp side) side scale (fx+ sy 1))))
-
-  ;; Stamps dark modules and skips groups of four light modules within the current row.
-  (def- pixels-dark ((out !u8-vec) (m u8-vec) (p i64) (x i64) (n i64) (rp i64) (scale i64) (side i64)) -> u8-vec
+  ;; Stamps the dark modules [p, end) of one row into a white line, skipping groups of four light ones.
+  (def- dark-line ((line !u8-vec) (m u8-vec) (p i64) (end i64) (o i64) (scale i64)) -> !u8-vec
     (cond
-      ((fx= p (len m)) out)
-      ((fx= x n) (pixels-dark out m p 0 n (fx+ rp (fx* scale (fx- side n))) scale side))
-      ((fx= (u8-vec-ref m p) 0)
-       (if (and (fx= (fxand x 3) 0) (fx<= (fx+ x 4) n) (fx= (u8-vec-u32-at m p) 0))
-         (pixels-dark out m (fx+ p 4) (fx+ x 4) n (fx+ rp (fxshl scale 2)) scale side)
-         (pixels-dark out m (fx+ p 1) (fx+ x 1) n (fx+ rp scale) scale side)))
-      (t (pixels-dark (fill-dark-box out rp side scale 0) m (fx+ p 1) (fx+ x 1) n (fx+ rp scale) scale side))))
+      ((fx>= p end) line)
+      ((not (fx= (u8-vec-ref m p) 0)) (dark-line (fill-dark-span line o scale) m (fx+ p 1) end (fx+ o scale) scale))
+      ((and (fx<= (fx+ p 4) end) (fx= (u8-vec-u32-at m p) 0)) (dark-line line m (fx+ p 4) end (fx+ o (fxshl scale 2)) scale))
+      (t (dark-line line m (fx+ p 1) end (fx+ o scale) scale))))
+
+  ;; Copies the w-pixel line to left rows of the raster, side apart.
+  (def- repeat-line ((out !u8-vec) (line &u8-vec) (o i64) (w i64) (side i64) (left i64)) -> !u8-vec
+    (if (fx= left 0) out (repeat-line (u8-vec-copy out o line 0 w) line (fx+ o side) w side (fx- left 1))))
+
+  ;; Draws module rows from offset p on into the white raster, building each once and repeating it scale times.
+  (def- pixels-dark ((out !u8-vec) (line !u8-vec) (m u8-vec) (p i64) (n i64) (rp i64) (scale i64) (side i64)) -> u8-vec
+    (if (fx>= p (len m)) out
+      (let* ((w (fx* n scale)) ((l1 !u8-vec) (dark-line (fill-words line 0 (fx- w 8) -1) m p (fx+ p n) 0 scale)))
+        (pixels-dark (repeat-line out l1 rp w side scale) l1 m (fx+ p n) n (fx+ rp (fx* scale side)) scale side))))
 
   ;; Checks raster lanes and exact PNG size (stored DEFLATE) before allocating either buffer.
   (def qr-png ((n i64) (m u8-vec) (scale int) (quiet int) (lim q/QrLimits)) -> (res/Result str str)
@@ -129,6 +151,6 @@
           (let* ((pixels-count (fx* side side)) (raw (fx+ pixels-count side))
                  (bytes (fx+ (fx+ raw 63) (fx* 5 (fx/ (fx+ raw 65534) 65535)))))
             (if (fx> bytes (q/qrlimits-bytes lim)) (res/Err "qr: PNG exceeds byte limit")
-              (match (img/image-make side side 1 8 (pixels-dark (u8-vec-make pixels-count 255) m 0 0 n (fx+ (fx* (fx* quiet scale) side) (fx* quiet scale)) scale side))
+              (match (img/image-make side side 1 8 (pixels-dark (u8-vec-make pixels-count 255) (u8-vec-make (fx* n scale) 0) m 0 n (fx+ (fx* (fx* quiet scale) side) (fx* quiet scale)) scale side))
                 ((res/Err e) (res/Err e))
                 ((res/Ok im) (png/png-encode-opts im 0 'none))))))))))

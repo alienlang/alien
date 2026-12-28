@@ -1,6 +1,6 @@
 ;;; lib/vision/vision_feat.aln -- Pure morphology (erode/dilate/open/close), Union-Find connected components, Harris & FAST-9 corners, and NCC template matching
 ;;; Internal shard re-exported by vision.vision; compiles with --caps none --strict-types.
-;;; Uses O(1)-amortized monotonic-deque separable morphology, linear-time path-halving Union-Find in !i32-vec,
+;;; Uses O(log r)-pass separable SWAR morphology, linear-time path-halving Union-Find in !i32-vec,
 ;;; Dual-AVX2 Harris structure-tensor smoothing, FAST-9 with >= 2 cardinal pre-filter, and integral-image ZNCC.
 
 (module vision.vision_feat
@@ -50,200 +50,63 @@
     (best-score f64))
 
   ;; ---------------------------------------------------------------------------
-  ;; Binary and Grayscale Morphology (Separable 3x3 Fast Path + O(1) Monotonic Deque)
+  ;; Binary and Grayscale Morphology (Separable, Eight Pixels per Step, O(log r) Passes)
   ;; ---------------------------------------------------------------------------
 
-  ;; 3-element min or max helper for fast radius=1 separable morphology.
-  (def- ext3 ((a i64) (b i64) (c1 i64) (dilate-p bool)) -> i64
-    (if dilate-p
-      (c/max-i64 a (c/max-i64 b c1))
-      (c/min-i64 a (c/min-i64 b c1))))
+  ;; Folds v[x + d ..) into v[x ..) byte by byte for x in [x, end), eight bytes per step: the smaller byte when flip is
+  ;; 0, the larger when it is -1. Sources lie ahead of the write, so it can run in place. The last step may touch up to
+  ;; seven bytes past end, which every caller keeps in padding or in cells it no longer reads.
+  (def- morph-shift! ((v !u8-vec) (d i64) (x i64) (end i64) (flip i64)) -> !u8-vec
+    (if (fx>= x end) v
+      (let* ((a (u8-vec-u64-at v x)) (b (u8-vec-u64-at v (fx+ x d))) (diff (u64-xor a b)))
+        (morph-shift! (u8-vec-set-u64 v x (u64-xor a (u64-and diff (u64-xor flip (c/swar-ge8 a b diff))))) d (fx+ x 8) end flip))))
 
-  ;; Branchless interior horizontal r=1 erosion loop over x in [1, w-1) (dst param 0 PWF).
-  (def- morph-h1-in-min ((dst !u8-vec) (src u8-vec) (soff i64) (doff i64) (x i64) (w1 i64)) -> !u8-vec
-    (if (fx>= x w1)
-      dst
-      (let* ((a (u8-vec-ref src (fx+ soff (fx- x 1))))
-             (b (u8-vec-ref src (fx+ soff x)))
-             (c1 (u8-vec-ref src (fx+ soff (fx+ x 1))))
-             (m0 (if (fx< b c1) b c1))
-             (m1 (if (fx< a m0) a m0)))
-        (morph-h1-in-min (u8-vec-set dst (fx+ doff x) m1) src soff doff (fx+ x 1) w1))))
+  ;; Leaves in v[i], for i in [0, need), the extreme of the k cells v[i], v[i + unit], ..., v[i + (k-1) * unit], reading
+  ;; cells from n on as padding. Each pass doubles the window d until one last overlapping pass reaches k. The first lead
+  ;; units are neutral too, so a pass skips the cells whose window does not reach past them. There is one pass for each
+  ;; power of two up to k. The radius limit of 1024 keeps k = 2 * r + 1 at or below 2049 for any image size, so an axis
+  ;; takes at most 12 passes: d = 1, 2, 4, ..., 1024 and the last one.
+  (def- morph-window! ((v !u8-vec) (n i64) (unit i64) (lead i64) (need i64) (d i64) (k i64) (flip i64)) -> !u8-vec
+    (let ((o (fx* d unit)) (d2 (fxshl d 1)))
+      (if (fx> d2 k)
+        (morph-shift! v (fx- (fx* k unit) o) 0 need flip)
+        (morph-window! (morph-shift! v o (fx* (c/max-i64 0 (fx- (fx+ lead 1) d2)) unit) (fx- n o) flip) n unit lead need d2 k flip))))
 
-  ;; Branchless interior horizontal r=1 dilation loop over x in [1, w-1) (dst param 0 PWF).
-  (def- morph-h1-in-max ((dst !u8-vec) (src u8-vec) (soff i64) (doff i64) (x i64) (w1 i64)) -> !u8-vec
-    (if (fx>= x w1)
-      dst
-      (let* ((a (u8-vec-ref src (fx+ soff (fx- x 1))))
-             (b (u8-vec-ref src (fx+ soff x)))
-             (c1 (u8-vec-ref src (fx+ soff (fx+ x 1))))
-             (m0 (if (fx> b c1) b c1))
-             (m1 (if (fx> a m0) a m0)))
-        (morph-h1-in-max (u8-vec-set dst (fx+ doff x) m1) src soff doff (fx+ x 1) w1))))
-
-  ;; Fast 1D horizontal radius=1 min/max pass on source row soff into dst row doff.
-  (def- morph-h1-row ((src u8-vec) (soff i64) (doff i64) (w i64) (dilate-p bool) (dst !u8-vec)) -> !u8-vec
-    (if (fx<= w 1)
-      (u8-vec-set dst doff (u8-vec-ref src soff))
-      (let* ((w1 (fx- w 1))
-             (v0 (ext3 (u8-vec-ref src soff) (u8-vec-ref src soff) (u8-vec-ref src (fx+ soff 1)) dilate-p))
-             (ve (ext3 (u8-vec-ref src (fx+ soff (fx- w 2))) (u8-vec-ref src (fx+ soff w1))
-                       (u8-vec-ref src (fx+ soff w1)) dilate-p))
-             ((d0 !u8-vec) (u8-vec-set dst doff v0))
-             ((d1 !u8-vec) (if dilate-p
-                             (morph-h1-in-max d0 src soff doff 1 w1)
-                             (morph-h1-in-min d0 src soff doff 1 w1))))
-        (u8-vec-set d1 (fx+ doff w1) ve))))
-
-  ;; Fast 1D horizontal radius=1 pass across rows [y, yend) shifted by sy0 into dst.
-  (def- morph-h1-range ((src u8-vec) (w i64) (y i64) (yend i64) (sy0 i64) (dilate-p bool) (dst !u8-vec)) -> u8-vec
-    (if (fx>= y yend)
-      dst
-      (morph-h1-range src w (fx+ y 1) yend sy0 dilate-p
-        (morph-h1-row src (fx* y w) (fx* (fx- y sy0) w) w dilate-p dst))))
-
-  ;; Branchless vertical r=1 erosion row loop (dst param 0 PWF).
-  (def- morph-v1-row-min ((dst !u8-vec) (tmp u8-vec) (r0 i64) (r1 i64) (r2 i64) (doff i64) (x i64) (w i64)) -> !u8-vec
-    (if (fx>= x w)
-      dst
-      (let* ((a (u8-vec-ref tmp (fx+ r0 x)))
-             (b (u8-vec-ref tmp (fx+ r1 x)))
-             (c1 (u8-vec-ref tmp (fx+ r2 x)))
-             (m0 (if (fx< b c1) b c1))
-             (m1 (if (fx< a m0) a m0)))
-        (morph-v1-row-min (u8-vec-set dst (fx+ doff x) m1) tmp r0 r1 r2 doff (fx+ x 1) w))))
-
-  ;; Branchless vertical r=1 dilation row loop (dst param 0 PWF).
-  (def- morph-v1-row-max ((dst !u8-vec) (tmp u8-vec) (r0 i64) (r1 i64) (r2 i64) (doff i64) (x i64) (w i64)) -> !u8-vec
-    (if (fx>= x w)
-      dst
-      (let* ((a (u8-vec-ref tmp (fx+ r0 x)))
-             (b (u8-vec-ref tmp (fx+ r1 x)))
-             (c1 (u8-vec-ref tmp (fx+ r2 x)))
-             (m0 (if (fx> b c1) b c1))
-             (m1 (if (fx> a m0) a m0)))
-        (morph-v1-row-max (u8-vec-set dst (fx+ doff x) m1) tmp r0 r1 r2 doff (fx+ x 1) w))))
-
-  ;; Fast 1D vertical radius=1 pass on rows [y, yend) of height sh.
-  (def- morph-v1-strip ((tmp u8-vec) (w i64) (sh i64) (y i64) (yend i64) (ybase i64)
-                        (dilate-p bool) (dst !u8-vec)) -> u8-vec
-    (if (fx>= y yend)
-      dst
-      (let* ((r0 (fx* (c/max-i64 0 (fx- y 1)) w))
-             (r1 (fx* y w))
-             (r2 (fx* (c/min-i64 (fx- sh 1) (fx+ y 1)) w))
-             (doff (fx* (fx- y ybase) w))
-             ((d1 !u8-vec) (if dilate-p
-                             (morph-v1-row-max dst tmp r0 r1 r2 doff 0 w)
-                             (morph-v1-row-min dst tmp r0 r1 r2 doff 0 w))))
-        (morph-v1-strip tmp w sh (fx+ y 1) yend ybase dilate-p d1))))
-
-  ;; Fused single-fork horizontal + vertical r=1 morphology strip [y0, y1) (zero full-frame tmp, L2-resident).
-  (def- morph-hv1-strip ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (dilate-p bool)) -> u8-vec
-    (let* ((sy0 (c/max-i64 0 (fx- y0 1)))
-           (sy1 (c/min-i64 h (fx+ y1 1)))
-           (sh (fx- sy1 sy0))
-           (tmp (morph-h1-range src w sy0 sy1 sy0 dilate-p (u8-vec-make (fx* sh w) 0))))
-      (morph-v1-strip tmp w sh (fx- y0 sy0) (fx- y1 sy0) (fx- y0 sy0) dilate-p
-        (u8-vec-make (fx* (fx- y1 y0) w) 0))))
-
-  ;; Horizontal monotonic-deque morphology across rows [y, yend) reusing one deque buffer pair per strip.
-  (def- morph-h-deque-go ((src u8-vec) (w i64) (r i64) (k i64) (dilate-p bool)
-                          (y i64) (yend i64) (ybase i64) (t1 i64) (tend i64) (head i64) (tail i64)
-                          (dqi !i32-vec) (dqv !i32-vec) (v i64) (dst !u8-vec)) -> u8-vec
+  ;; Writes the horizontal pass of source rows [y, yend) into plane at o, using row as a scratch line that holds r
+  ;; neutral bytes, the pixels and a neutral tail.
+  (def- morph-rows! ((plane !u8-vec) (row !u8-vec) (src u8-vec) (w i64) (y i64) (yend i64) (o i64) (r i64) (pad i64)
+                     (flip i64)) -> !u8-vec
     (cond
-      ((fx>= y yend) dst)
-      ((fx< v 0)
-       (if (fx>= t1 tend)
-         (morph-h-deque-go src w r k dilate-p (fx+ y 1) yend ybase 0 tend 0 0 dqi dqv -1 dst)
-         (let* ((si (c/clamp-i64 (fx- t1 r) 0 (fx- w 1)))
-                (nv (u8-vec-ref src (fx+ (fx* y w) si))))
-           (morph-h-deque-go src w r k dilate-p y yend ybase t1 tend head tail dqi dqv nv dst))))
-      ((and (fx> tail head)
-            (let ((bv (i32-vec-ref dqv (fx- tail 1))))
-              (if dilate-p (fx<= bv v) (fx>= bv v))))
-       (morph-h-deque-go src w r k dilate-p y yend ybase t1 tend head (fx- tail 1) dqi dqv v dst))
-      (t
-       (let* (((dqi1 !i32-vec) (i32-vec-set dqi tail t1))
-              ((dqv1 !i32-vec) (i32-vec-set dqv tail v))
-              (ntail (fx+ tail 1))
-              (nhead (if (fx<= (i32-vec-ref dqi1 head) (fx- t1 k)) (fx+ head 1) head))
-              (out-i (fx- t1 (fx- k 1)))
-              ((d1 !u8-vec) (if (fx>= out-i 0)
-                              (u8-vec-set dst (fx+ (fx* (fx- y ybase) w) out-i) (i32-vec-ref dqv1 nhead))
-                              dst)))
-         (morph-h-deque-go src w r k dilate-p y yend ybase (fx+ t1 1) tend nhead ntail dqi1 dqv1 -1 d1)))))
+      ((fx>= y yend) plane)
+      ((fx= r 0) (u8-vec-copy plane o src (fx* y w) (fx* (fx- yend y) w)))
+      (t (let* (((r1 !u8-vec) (u8-vec-fill (u8-vec-copy (u8-vec-fill row 0 r pad) r src (fx* y w) w) (fx+ r w) 8 pad))
+                ((r2 !u8-vec) (morph-window! r1 (fx+ r w) 1 r w 1 (fx+ (fxshl r 1) 1) flip)))
+           (morph-rows! (u8-vec-copy plane o r2 0 w) r2 src w (fx+ y 1) yend (fx+ o w) r pad flip)))))
 
-  ;; Horizontal monotonic-deque morphology across rows [y0, y1).
-  (def- morph-h-deque-strip ((src u8-vec) (w i64) (r i64) (k i64) (dilate-p bool)
-                             (y0 i64) (y1 i64) (ybase i64) (dst !u8-vec)) -> u8-vec
-    (let ((tend (fx+ w (fxshl r 1))))
-      (morph-h-deque-go src w r k dilate-p y0 y1 ybase 0 tend 0 0
-        (i32-vec-make (fx+ tend 2) 0) (i32-vec-make (fx+ tend 2) 0) -1 dst)))
+  ;; Erodes (flip = 0) or dilates (flip = -1) rows [y, yend) into out at o, step rows at a time so that plane stays in
+  ;; cache. Result row y + i covers plane rows i .. i + 2 * rv, so rows above the image become neutral ones.
+  (def- morph-tiles! ((out !u8-vec) (o i64) (src u8-vec) (w i64) (h i64) (rh i64) (rv i64) (y i64) (yend i64) (step i64)
+                      (pad i64) (flip i64) (plane !u8-vec)) -> u8-vec
+    (if (fx>= y yend) out
+      (let* ((y1 (c/min-i64 yend (fx+ y step))) (px (fx* (fx- y1 y) w))
+             (sy0 (c/max-i64 0 (fx- y rv))) (sy1 (c/min-i64 h (fx+ y1 rv)))
+             (n (fx* (fx+ (fx- sy1 y) rv) w)) (pad-rows (fx+ (fx- sy0 y) rv)) (top (fx* pad-rows w))
+             ((p1 !u8-vec) (morph-rows! (u8-vec-fill (u8-vec-fill plane 0 top pad) n 8 pad) (u8-vec-make (fx+ (fx+ rh w) 8) 0)
+                             src w sy0 sy1 top rh pad flip))
+             ((p2 !u8-vec) (morph-window! p1 n w pad-rows px 1 (fx+ (fxshl rv 1) 1) flip)))
+        (morph-tiles! (u8-vec-copy out o p2 0 px) (fx+ o px) src w h rh rv y1 yend step pad flip p2))))
 
-  ;; Vertical monotonic-deque over columns [x0, xend) emitting rows [ly0, ly1) into row-stride dw dst, reusing 1 deque pair.
-  (def- morph-v-sub-go ((tmp u8-vec) (w i64) (sh i64) (r i64) (k i64) (ly0 i64) (dilate-p bool)
-                        (x0 i64) (dw i64) (x i64) (xend i64) (t1 i64) (tend i64) (head i64) (tail i64)
-                        (dqi !i32-vec) (dqv !i32-vec) (v i64) (dst !u8-vec)) -> u8-vec
-    (cond
-      ((fx>= x xend) dst)
-      ((fx< v 0)
-       (if (fx>= t1 tend)
-         (morph-v-sub-go tmp w sh r k ly0 dilate-p x0 dw (fx+ x 1) xend ly0 tend 0 0 dqi dqv -1 dst)
-         (let* ((si (c/clamp-i64 (fx- t1 r) 0 (fx- sh 1)))
-                (nv (u8-vec-ref tmp (fx+ (fx* si w) x))))
-           (morph-v-sub-go tmp w sh r k ly0 dilate-p x0 dw x xend t1 tend head tail dqi dqv nv dst))))
-      ((and (fx> tail head)
-            (let ((bv (i32-vec-ref dqv (fx- tail 1))))
-              (if dilate-p (fx<= bv v) (fx>= bv v))))
-       (morph-v-sub-go tmp w sh r k ly0 dilate-p x0 dw x xend t1 tend head (fx- tail 1) dqi dqv v dst))
-      (t
-       (let* (((dqi1 !i32-vec) (i32-vec-set dqi tail t1))
-              ((dqv1 !i32-vec) (i32-vec-set dqv tail v))
-              (ntail (fx+ tail 1))
-              (nhead (if (fx<= (i32-vec-ref dqi1 head) (fx- t1 k)) (fx+ head 1) head))
-              (out-i (fx- t1 (fx- k 1)))
-              ((d1 !u8-vec) (if (fx>= out-i ly0)
-                              (u8-vec-set dst (fx+ (fx* (fx- out-i ly0) dw) (fx- x x0)) (i32-vec-ref dqv1 nhead))
-                              dst)))
-         (morph-v-sub-go tmp w sh r k ly0 dilate-p x0 dw x xend (fx+ t1 1) tend nhead ntail dqi1 dqv1 -1 d1)))))
+  ;; Morphology of rows [y0, y1) as a fresh strip. A radius that already spans an axis is cut to that axis.
+  (def- morph-strip ((src u8-vec) (w i64) (h i64) (r i64) (y0 i64) (y1 i64) (flip i64)) -> u8-vec
+    (let* ((rh (c/min-i64 r (fx- w 1))) (rv (c/min-i64 r (fx- h 1))) (rows (fx- y1 y0))
+           (step (c/min-i64 rows (c/max-i64 (fx/ 262144 w) (fxshl rv 3)))))
+      (morph-tiles! (u8-vec-make (fx* rows w) 0) 0 src w h rh rv y0 y1 step (fxxor 255 (fxand flip 255)) flip
+        (u8-vec-make (fx+ (fx* (fx+ rv (c/min-i64 h (fx+ step rv))) w) 8) 0))))
 
-  ;; Fused single-fork horizontal + vertical monotonic-deque morphology strip [y0, y1) (zero full-frame tmp, zero scatter).
-  (def- morph-hv-deque-strip ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (r i64) (k i64)
-                              (dilate-p bool)) -> u8-vec
-    (let* ((sy0 (c/max-i64 0 (fx- y0 r)))
-           (sy1 (c/min-i64 h (fx+ y1 r)))
-           (sh (fx- sy1 sy0))
-           (ly0 (fx- y0 sy0))
-           (ly1 (fx- y1 sy0))
-           (tmp (morph-h-deque-strip src w r k dilate-p sy0 sy1 sy0 (u8-vec-make (fx* sh w) 0)))
-           (vtend (fx+ ly1 (fxshl r 1)))
-           (dqcap (fx+ (fx- vtend ly0) 2)))
-      (morph-v-sub-go tmp w sh r k ly0 dilate-p 0 w 0 w ly0 vtend 0 0
-        (i32-vec-make dqcap 0) (i32-vec-make dqcap 0) -1 (u8-vec-make (fx* (fx- y1 y0) w) 0))))
-
-  ;; Vertical monotonic-deque over columns [x0, x1) returning packed (x1 - x0) * h strip, reusing 1 deque pair.
-  (def- morph-v-col-band ((tmp u8-vec) (w i64) (h i64) (r i64) (k i64) (dilate-p bool)
-                          (x0 i64) (x1 i64) (bw i64) (dst !u8-vec)) -> u8-vec
-    (let* ((tend (fx+ h (fxshl r 1)))
-           (dqcap (fx+ tend 2)))
-      (morph-v-sub-go tmp w h r k 0 dilate-p x0 bw x0 x1 0 tend 0 0
-        (i32-vec-make dqcap 0) (i32-vec-make dqcap 0) -1 dst)))
-
-  ;; Scatters vertical column bands back into row-major dst.
-  (def- scatter-col-bands ((bands (vec u8-vec)) (ranges (vec (pair i64 i64))) (w i64) (h i64)
-                           (y i64) (bi i64) (nb i64) (dst !u8-vec)) -> u8-vec
-    (cond
-      ((fx>= y h) dst)
-      ((fx>= bi nb) (scatter-col-bands bands ranges w h (fx+ y 1) 0 nb dst))
-      (t (let* ((rg (vec-ref ranges bi))
-                (x0 (car rg))
-                (bw (fx- (cdr rg) x0)))
-           (scatter-col-bands bands ranges w h y (fx+ bi 1) nb
-             (c/copy-u8-span dst (fx+ (fx* y w) x0) (vec-ref bands bi) (fx* y bw) bw))))))
-
-  ;; Shared validated erode (dilate-p=nil) / dilate (dilate-p=t) implementation (single-fork fused H+V or two-pass pmap-vec).
-  (def- morph-impl ((g c/GrayImg) (radius i64) (dilate-p bool) (lim c/VisionLimits)
+  ;; Shared validated erode (flip = 0) / dilate (flip = -1). Radius 0 is a single copy. The parallel form cuts strips at
+  ;; least r rows tall, because each of them filters 2 * r rows more than it returns, and stays on one thread when that
+  ;; leaves fewer than four: the middle one of three would still filter over 5/6 of the image.
+  (def- morph-impl ((g c/GrayImg) (radius i64) (flip i64) (lim c/VisionLimits)
                     (par-p bool)) -> (res/Result c/GrayImg str)
     (match (c/vision-check-gray g lim)
       ((res/Err e) (res/Err e))
@@ -252,80 +115,49 @@
          ((res/Err e) (res/Err e))
          ((res/Ok r)
           (let ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (src (c/grayimg-data g)))
-            (cond
-              ((fx= r 0) (res/Ok (c/make-grayimg w h (c/copy-u8-span (u8-vec-make px 0) 0 src 0 px))))
-              ((fx= r 1)
-               (if (and par-p (fx>= h 32) (fx>= px 32768))
-                 (let* ((nb (c/choose-par-strips h px 16 524288))
-                        (ranges (c/make-strip-ranges h nb))
-                        (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                            (morph-hv1-strip src w h (car rg) (cdr rg) dilate-p))
-                                          ranges)))
-                   (res/Ok (c/make-grayimg w h (c/concat-u8-strips strips px))))
-                 (let ((tmp (morph-h1-range src w 0 h 0 dilate-p (u8-vec-make px 0))))
-                   (res/Ok (c/make-grayimg w h (morph-v1-strip tmp w h 0 h 0 dilate-p (u8-vec-make px 0)))))))
-              (t (let* ((k (fx+ (fxshl r 1) 1))
-                        (row-par (and par-p (fx>= h 32) (fx>= px 32768)))
-                        (nb (if row-par (c/choose-par-strips h px 16 524288) 1)))
-                   (if (and row-par (fx<= (fx* (fx* r nb) 16) h))
-                     (let* ((ranges (c/make-strip-ranges h nb))
-                            (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                                (morph-hv-deque-strip src w h (car rg) (cdr rg) r k dilate-p))
-                                              ranges)))
-                       (res/Ok (c/make-grayimg w h (c/concat-u8-strips strips px))))
-                     (let ((tmp (if row-par
-                                  (let ((ranges (c/make-strip-ranges h (c/min-i64 nb 8))))
-                                    (c/concat-u8-strips
-                                      (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                                  (morph-h-deque-strip src w r k dilate-p (car rg) (cdr rg) (car rg)
-                                                    (u8-vec-make (fx* (fx- (cdr rg) (car rg)) w) 0)))
-                                                ranges)
-                                      px))
-                                  (morph-h-deque-strip src w r k dilate-p 0 h 0 (u8-vec-make px 0)))))
-                       (if (and par-p (fx>= w 32) (fx>= px 32768))
-                         (let* ((cranges (c/make-strip-ranges w 8))
-                                (bands (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                                   (let ((bw (fx- (cdr rg) (car rg))))
-                                                     (morph-v-col-band tmp w h r k dilate-p (car rg) (cdr rg) bw
-                                                       (u8-vec-make (fx* h bw) 0))))
-                                                 cranges)))
-                           (res/Ok (c/make-grayimg w h (scatter-col-bands bands cranges w h 0 0 (vec-len bands)
-                                                         (u8-vec-make px 0)))))
-                         (let ((vtend (fx+ h (fxshl r 1))))
-                           (res/Ok (c/make-grayimg w h
-                                     (morph-v-sub-go tmp w h r k 0 dilate-p 0 w 0 w 0 vtend 0 0
-                                       (i32-vec-make (fx+ vtend 2) 0) (i32-vec-make (fx+ vtend 2) 0) -1
-                                       (u8-vec-make px 0)))))))))))))))))
+            (if (fx= r 0) (res/Ok (c/make-grayimg w h (c/copy-u8-span (u8-vec-make px 0) 0 src 0 px)))
+              (let ((nb (c/min-i64 (c/choose-par-strips h px 16 524288) (fx/ h r))))
+                (res/Ok (c/make-grayimg w h
+                  (cond
+                    ((and par-p (fx>= h 32) (fx>= px 32768) (fx> nb 3))
+                     (c/concat-u8-strips
+                       (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec (morph-strip src w h r (car rg) (cdr rg) flip))
+                                 (c/make-strip-ranges h nb))
+                       px))
+                    ((and (fx< w 4) (fx< w h))
+                     (let ((turned (c/flip-axes (u8-vec-make px 0) src w h 0 0 0)))
+                       (c/flip-axes (u8-vec-make px 0) (morph-strip turned h w r 0 w flip) h w 0 0 0)))
+                    (t (morph-strip src w h r 0 h flip)))))))))))))
 
   ;; Grayscale/binary morphological erosion with square radius r under explicit limits.
   (def vision-erode-opts ((g c/GrayImg) (radius i64) (lim c/VisionLimits)) -> (res/Result c/GrayImg str)
-    (morph-impl g radius nil lim nil))
+    (morph-impl g radius 0 lim nil))
 
   ;; Grayscale/binary morphological erosion with square (2r+1)x(2r+1) structuring element.
   (def vision-erode ((g c/GrayImg) (radius i64)) -> (res/Result c/GrayImg str)
-    (morph-impl g radius nil (c/vision-default-limits) nil))
+    (morph-impl g radius 0 (c/vision-default-limits) nil))
 
   ;; Parallel pmap-vec morphological erosion (bit-exact with vision-erode).
   (def vision-erode-par ((g c/GrayImg) (radius i64)) -> (res/Result c/GrayImg str)
-    (morph-impl g radius nil (c/vision-default-limits) t))
+    (morph-impl g radius 0 (c/vision-default-limits) t))
 
   ;; Grayscale/binary morphological dilation with square radius r under explicit limits.
   (def vision-dilate-opts ((g c/GrayImg) (radius i64) (lim c/VisionLimits)) -> (res/Result c/GrayImg str)
-    (morph-impl g radius t lim nil))
+    (morph-impl g radius -1 lim nil))
 
   ;; Grayscale/binary morphological dilation with square (2r+1)x(2r+1) structuring element.
   (def vision-dilate ((g c/GrayImg) (radius i64)) -> (res/Result c/GrayImg str)
-    (morph-impl g radius t (c/vision-default-limits) nil))
+    (morph-impl g radius -1 (c/vision-default-limits) nil))
 
   ;; Parallel pmap-vec morphological dilation (bit-exact with vision-dilate).
   (def vision-dilate-par ((g c/GrayImg) (radius i64)) -> (res/Result c/GrayImg str)
-    (morph-impl g radius t (c/vision-default-limits) t))
+    (morph-impl g radius -1 (c/vision-default-limits) t))
 
   ;; Morphological opening (erode then dilate) under explicit limits.
   (def vision-open-opts ((g c/GrayImg) (radius i64) (lim c/VisionLimits)) -> (res/Result c/GrayImg str)
-    (match (morph-impl g radius nil lim nil)
+    (match (morph-impl g radius 0 lim nil)
       ((res/Err e) (res/Err e))
-      ((res/Ok er) (morph-impl er radius t lim nil))))
+      ((res/Ok er) (morph-impl er radius -1 lim nil))))
 
   ;; Morphological opening (erode then dilate) under default limits.
   (def vision-open ((g c/GrayImg) (radius i64)) -> (res/Result c/GrayImg str)
@@ -333,9 +165,9 @@
 
   ;; Morphological closing (dilate then erode) under explicit limits.
   (def vision-close-opts ((g c/GrayImg) (radius i64) (lim c/VisionLimits)) -> (res/Result c/GrayImg str)
-    (match (morph-impl g radius t lim nil)
+    (match (morph-impl g radius -1 lim nil)
       ((res/Err e) (res/Err e))
-      ((res/Ok di) (morph-impl di radius nil lim nil))))
+      ((res/Ok di) (morph-impl di radius 0 lim nil))))
 
   ;; Morphological closing (dilate then erode) under default limits.
   (def vision-close ((g c/GrayImg) (radius i64)) -> (res/Result c/GrayImg str)

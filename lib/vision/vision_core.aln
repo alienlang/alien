@@ -22,11 +22,13 @@
           pi f64-finite? f64-le f64-ge f64-abs f64-min f64-max f64-clamp f64-floor f64-ceil f64-hypot
           safe-floor-i64 safe-ceil-i64 safe-round-i64 safe-round-u8 clamp-i64 min-i64 max-i64 checked-mul-max align4
           f64-exp f64-log f64-pow f64-cbrt f64-sin f64-cos f64-atan f64-atan2
+          int-hypot-span! int-atan2-span! lab-f-span! gamma-log-span! gamma-exp-span!
           make-strip-ranges choose-par-strips strip-halo-rows
           copy-u8-span concat-u8-strips copy-f64-span concat-f64-strips trans-cols
           pack-u8-4cols-span quant-row-u8-c clamp-quant-row! store-quant-row!
           fill-f64-span unpack-u8-row pad-u8-row-f64 pad-f64-row-f64 vconv-pairs3 vconv-acc3 row-max-f64
           pad-stride make-u8-f64-lut vconv-sym-seed3
+          swar-ge8 flip-axes
           shift-f64-fwd! vbatch-sym6-s264 vconv-sym10-s264-row vconv-seed-pairs3-k vconv-acc3-k)
 
   (import result :as res)
@@ -214,6 +216,12 @@
   ;; GrayImg and RgbaImg constructors, accessors, and image interop
   ;; ---------------------------------------------------------------------------
 
+  ;; 0xff in every byte lane where the unsigned byte of a is at least that of b, else 0; diff must be a xor b. The top
+  ;; bit of low is the comparison of the low seven bits. It decides lanes whose top bits agree, and a's top bit the rest.
+  (defmacro swar-ge8 (a b diff)
+    `(let* ((low# (u64- (u64-or ,a -9187201950435737472) (u64-and ,b 9187201950435737471))))
+       (u64* (u64-and (u64-shr (u64-xor low# (u64-and ,diff (u64-xor low# ,a))) 7) 72340172838076673) 255)))
+
   ;; Constructs a validated GrayImg under explicit limits.
   (def vision-gray-new-opts ((w i64) (h i64) (data u8-vec) (lim VisionLimits)) -> (res/Result GrayImg str)
     (match (vision-check-gray-dims w h lim)
@@ -251,13 +259,6 @@
             (u8-vec-ref data idx)
             -1)))))
 
-  ;; Byte-by-byte equality loop for u8-vec buffers.
-  (def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
-      (t (u8-eq-loop a b (fx+ i 1) n))))
-
   ;; Exact dimension and pixel equality for two GrayImg values.
   (def vision-gray-equal? ((a GrayImg) (b GrayImg)) -> bool
     (let ((la (u8-vec-len (grayimg-data a)))
@@ -265,7 +266,7 @@
       (and (fx= (grayimg-w a) (grayimg-w b))
            (fx= (grayimg-h a) (grayimg-h b))
            (fx= la lb)
-           (u8-eq-loop (grayimg-data a) (grayimg-data b) 0 la))))
+           (u8-vec-eq-range (grayimg-data a) 0 (grayimg-data b) 0 la))))
 
   ;; Constructs a validated RgbaImg under explicit limits.
   (def vision-rgba-new-opts ((w i64) (h i64) (data u8-vec) (lim VisionLimits)) -> (res/Result RgbaImg str)
@@ -311,7 +312,7 @@
       (and (fx= (rgbaimg-w a) (rgbaimg-w b))
            (fx= (rgbaimg-h a) (rgbaimg-h b))
            (fx= la lb)
-           (u8-eq-loop (rgbaimg-data a) (rgbaimg-data b) 0 la))))
+           (u8-vec-eq-range (rgbaimg-data a) 0 (rgbaimg-data b) 0 la))))
 
   ;; Sums byte lengths of all chunk strips in chunks.
   (def- chunks-total-bytes ((chunks (vec u8-vec)) (i i64) (n i64) (acc i64)) -> i64
@@ -386,17 +387,19 @@
   ;; Mathematical constant pi.
   (def pi () -> f64 3.141592653589793)
 
+  ;; Inline forms of the three predicates below for this module, where a call per test would cost more than the test.
+  (defmacro fin? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
+  (defmacro fle? (a b) `(let ((a# ,a) (b# ,b)) (or (f64< a# b#) (f64= a# b#))))
+  (defmacro fge? (a b) `(fle? ,b ,a))
+
   ;; True iff x is finite (neither NaN nor +/-Inf).
-  (def f64-finite? ((x f64)) -> bool
-    (f64= (f64- x x) 0.0))
+  (def f64-finite? ((x f64)) -> bool (fin? x))
 
   ;; IEEE-754 less-than-or-equal (nil on NaN).
-  (def f64-le ((a f64) (b f64)) -> bool
-    (or (f64< a b) (f64= a b)))
+  (def f64-le ((a f64) (b f64)) -> bool (fle? a b))
 
   ;; IEEE-754 greater-than-or-equal (nil on NaN).
-  (def f64-ge ((a f64) (b f64)) -> bool
-    (or (f64> a b) (f64= a b)))
+  (def f64-ge ((a f64) (b f64)) -> bool (fge? a b))
 
   ;; Absolute value of x (maps -0.0 and NaN to 0.0).
   (def f64-abs ((x f64)) -> f64
@@ -413,7 +416,7 @@
   ;; Clamps x into [lo, hi]; NaN maps to lo.
   (def f64-clamp ((x f64) (lo f64) (hi f64)) -> f64
     (cond
-      ((not (f64-finite? x)) (if (f64> x 0.0) hi lo))
+      ((not (fin? x)) (if (f64> x 0.0) hi lo))
       ((f64< x lo) lo)
       ((f64> x hi) hi)
       (t x)))
@@ -421,17 +424,17 @@
   ;; Truncates x toward zero as i64 clamped into [lo, hi] with zero raises.
   (def- safe-trunc-i64 ((x f64) (lo i64) (hi i64)) -> i64
     (cond
-      ((not (f64-finite? x)) (if (f64> x 0.0) hi lo))
-      ((f64-le x (f64 lo)) lo)
-      ((f64-ge x (f64 hi)) hi)
+      ((not (fin? x)) (if (f64> x 0.0) hi lo))
+      ((fle? x (f64 lo)) lo)
+      ((fge? x (f64 hi)) hi)
       (t (clamp-i64 (f64->int x) lo hi))))
 
   ;; Floor of x as i64 clamped into [lo, hi] without raising.
   (def safe-floor-i64 ((x f64) (lo i64) (hi i64)) -> i64
     (cond
-      ((not (f64-finite? x)) (if (f64> x 0.0) hi lo))
-      ((f64-le x (f64 lo)) lo)
-      ((f64-ge x (f64 hi)) hi)
+      ((not (fin? x)) (if (f64> x 0.0) hi lo))
+      ((fle? x (f64 lo)) lo)
+      ((fge? x (f64 hi)) hi)
       (t (let* ((ti (f64->int x))
                 (fi (if (f64< x (f64 ti)) (fx- ti 1) ti)))
            (clamp-i64 fi lo hi)))))
@@ -439,9 +442,9 @@
   ;; Ceiling of x as i64 clamped into [lo, hi] without raising.
   (def safe-ceil-i64 ((x f64) (lo i64) (hi i64)) -> i64
     (cond
-      ((not (f64-finite? x)) (if (f64> x 0.0) hi lo))
-      ((f64-le x (f64 lo)) lo)
-      ((f64-ge x (f64 hi)) hi)
+      ((not (fin? x)) (if (f64> x 0.0) hi lo))
+      ((fle? x (f64 lo)) lo)
+      ((fge? x (f64 hi)) hi)
       (t (let* ((ti (f64->int x))
                 (ci (if (f64> x (f64 ti)) (fx+ ti 1) ti)))
            (clamp-i64 ci lo hi)))))
@@ -455,56 +458,75 @@
   ;; Rounds x into an 8-bit unsigned pixel value [0, 255]; NaN maps to 0.
   (def safe-round-u8 ((x f64)) -> i64
     (cond
-      ((not (f64-finite? x)) (if (f64> x 0.0) 255 0))
-      ((f64-le x 0.0) 0)
-      ((f64-ge x 255.0) 255)
+      ((not (fin? x)) (if (f64> x 0.0) 255 0))
+      ((fle? x 0.0) 0)
+      ((fge? x 255.0) 255)
       (t (clamp-i64 (f64->int (f64+ x 0.5)) 0 255))))
 
   ;; Floor of x as f64 (0.0 on non-finite input).
   (def f64-floor ((x f64)) -> f64
     (cond
-      ((not (f64-finite? x)) 0.0)
-      ((or (f64-ge x 4503599627370496.0) (f64-le x -4503599627370496.0)) x)
+      ((not (fin? x)) 0.0)
+      ((or (fge? x 4503599627370496.0) (fle? x -4503599627370496.0)) x)
       (t (let* ((ti (f64->int x)) (ft (f64 ti))) (if (f64< x ft) (f64- ft 1.0) ft)))))
 
   ;; Ceiling of x as f64 (0.0 on non-finite input).
   (def f64-ceil ((x f64)) -> f64
     (cond
-      ((not (f64-finite? x)) 0.0)
-      ((or (f64-ge x 4503599627370496.0) (f64-le x -4503599627370496.0)) x)
+      ((not (fin? x)) 0.0)
+      ((or (fge? x 4503599627370496.0) (fle? x -4503599627370496.0)) x)
       (t (let* ((ti (f64->int x)) (ft (f64 ti))) (if (f64> x ft) (f64+ ft 1.0) ft)))))
 
   ;; Overflow-safe Euclidean norm sqrt(dx^2 + dy^2).
   (def f64-hypot ((dx f64) (dy f64)) -> f64
     (let ((ax (f64-abs dx)) (ay (f64-abs dy)))
       (cond
-        ((or (not (f64-finite? ax)) (not (f64-finite? ay))) 0.0)
+        ((or (not (fin? ax)) (not (fin? ay))) 0.0)
         ((f64= ax 0.0) ay)
         ((f64= ay 0.0) ax)
-        ((f64-ge ax ay) (let ((r (f64/ ay ax))) (f64* ax (f64sqrt (f64+ 1.0 (f64* r r))))))
+        ((fge? ax ay) (let ((r (f64/ ay ax))) (f64* ax (f64sqrt (f64+ 1.0 (f64* r r))))))
         (t (let ((r (f64/ ax ay))) (f64* ay (f64sqrt (f64+ 1.0 (f64* r r)))))))))
 
-  ;; Binary exponentiation for exact powers of 2.0 or 0.5.
-  (def- pow2-step ((e i64) (base f64) (acc f64)) -> f64
-    (if (fx<= e 0)
-      acc
-      (pow2-step (fxshr e 1) (f64* base base) (if (fx= (fxand e 1) 1) (f64* acc base) acc))))
+  ;; Larger and smaller of two floats, and 1.0 for a positive x that is not tiny, else 0.0. The whole-plane loops below
+  ;; are built from these, because they need no branch on the pixels at any level and -O2 can vectorize them.
+  (defmacro fmax (a b) `(let* ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
+  (defmacro fmin (a b) `(let* ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
+  (defmacro pos01 (x) `(fmin (fmax (f64* ,x 1.0e300) 0.0) 1.0))
+  ;; Picks a when flag is 1.0 and b when it is 0.0. Exact for finite values, except that it may drop the sign of a zero.
+  (defmacro blend (flag a b) `(let ((g# ,flag)) (f64+ (f64* g# ,a) (f64* (f64- 1.0 g#) ,b))))
 
-  ;; Scales x by exact 2^k without double-rounding across the normal/subnormal range.
+  ;; Writes f64-hypot(a[i], b[i]) for i in [i, n) into dst. Lanes must hold integers.
+  (def int-hypot-span! ((dst !f64-vec) (a &f64-vec) (b &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let* ((u (f64-vec-ref a i)) (v (f64-vec-ref b i)) (ax (fmax u (f64- 0.0 u))) (ay (fmax v (f64- 0.0 v)))
+             (hi (fmax ax ay)) (r (f64/ (fmin ax ay) (fmax hi 1.0))))
+        (int-hypot-span! (f64-vec-set dst i (f64* hi (f64sqrt (f64+ 1.0 (f64* r r))))) a b (fx+ i 1) n))))
+
+  ;; Evaluates c0 + x * (c1 + x * (c2 + ...)) from the inside out; x must be a variable. The running value stays the left
+  ;; factor, because x64 copies a clobbered right one through a scratch register that chains consecutive calls together.
+  (defmacro horner (x c0 &rest cs)
+    (if (null cs) c0 `(f64+ ,c0 (f64* (horner ,x ,@cs) ,x))))
+
+  ;; Exact 2^k for k in -1022 .. 1023.
+  (def- pow2 ((k i64)) -> f64 (bits->f64 (u64-shl (fx+ k 1023) 52)))
+
+  ;; Scales x by exact 2^k for |k| <= 1076. Both half steps stay in the normal range for every caller, so only the last
+  ;; product can round.
   (def- scale-pow2 ((x f64) (k i64)) -> f64
-    (cond
-      ((fx> k 1025) (f64* x 1.0e308))
-      ((fx< k -1076) 0.0)
-      ((fx> k 512) (f64* (f64* x (pow2-step 512 2.0 1.0)) (pow2-step (fx- k 512) 2.0 1.0)))
-      ((fx< k -512) (f64* (f64* x (pow2-step 512 0.5 1.0)) (pow2-step (fx- 0 (fx+ k 512)) 0.5 1.0)))
-      ((fx> k 0) (f64* x (pow2-step k 2.0 1.0)))
-      ((fx< k 0) (f64* x (pow2-step (fx- 0 k) 0.5 1.0)))
-      (t x)))
+    (let ((a (fxshr k 1))) (f64* (f64* x (pow2 a)) (pow2 (fx- k a)))))
+
+  ;; Biased IEEE-754 exponent field of a positive x (0 for subnormals).
+  (def- exp-field ((x f64)) -> i64 (let ((e (u64-shr (f64->bits x) 52))) (if (fixnump e) e 0)))
+
+  ;; Floor of log2(x) for positive finite x, subnormals included.
+  (def- ilog2 ((x f64)) -> i64
+    (let ((e (exp-field x)))
+      (if (fx> e 0) (fx- e 1023) (fx- (exp-field (f64* x 1.8014398509481984e+16)) 1077))))
 
   ;; Pure IEEE-754 exp(x) accurate to < 2 ULP via Cody-Waite ln(2) reduction and degree-13 Horner series.
   (def f64-exp ((x f64)) -> f64
     (cond
-      ((not (f64-finite? x))
+      ((not (fin? x))
        (cond
          ((f64> x 0.0) x)
          ((f64< x 0.0) 0.0)
@@ -514,47 +536,24 @@
       (t (let* ((k (safe-round-i64 (f64* x 1.4426950408889634) -1075 1024))
                 (fk (f64 k))
                 (r (f64- (f64- x (f64* fk 0.6931471803691238)) (f64* fk 1.9082149292705877e-10)))
-                (p (->> (f64+ 1.6059043836821613e-10 (f64* r 1.1470745597729725e-11))
-                     (f64* r) (f64+ 2.0876756987868098e-9)
-                     (f64* r) (f64+ 2.505210838544172e-8)
-                     (f64* r) (f64+ 2.7557319223985893e-7)
-                     (f64* r) (f64+ 2.755731922398589e-6)
-                     (f64* r) (f64+ 2.48015873015873e-5)
-                     (f64* r) (f64+ 1.984126984126984e-4)
-                     (f64* r) (f64+ 1.388888888888889e-3)
-                     (f64* r) (f64+ 8.333333333333333e-3)
-                     (f64* r) (f64+ 4.1666666666666664e-2)
-                     (f64* r) (f64+ 0.16666666666666666)
-                     (f64* r) (f64+ 0.5)
-                     (f64* (f64* r r))
-                     (f64+ (f64+ 1.0 r)))))
+                (p (f64+ (f64+ 1.0 r)
+                         (f64* (horner r 0.5 0.16666666666666666 4.1666666666666664e-2 8.333333333333333e-3 1.388888888888889e-3
+                                 1.984126984126984e-4 2.48015873015873e-5 2.755731922398589e-6 2.7557319223985893e-7
+                                 2.505210838544172e-8 2.0876756987868098e-9 1.6059043836821613e-10 1.1470745597729725e-11)
+                               (f64* r r)))))
            (scale-pow2 p k)))))
-
-  ;; Reduces positive finite v into [sqrt(0.5), sqrt(2)] tracking power-of-two exponent e.
-  (def- frexp-log-loop ((v f64) (e i64)) -> (pair f64 i64)
-    (cond
-      ((f64-ge v 4.294967296e+9) (frexp-log-loop (f64* v 2.3283064365386963e-10) (fx+ e 32)))
-      ((f64-ge v 1.4142135623730951) (frexp-log-loop (f64* v 0.5) (fx+ e 1)))
-      ((f64< v 2.3283064365386963e-10) (frexp-log-loop (f64* v 4.294967296e+9) (fx- e 32)))
-      ((f64< v 0.7071067811865476) (frexp-log-loop (f64* v 2.0) (fx- e 1)))
-      (t (cons v e))))
 
   ;; Pure IEEE-754 natural logarithm ln(x) for positive x via range reduction and odd artanh series.
   (def f64-log ((x f64)) -> f64
     (cond
-      ((or (not (f64-finite? x)) (f64-le x 0.0)) (f64/ 0.0 0.0))
-      (t (let* ((pr (frexp-log-loop x 0))
-                (m (car pr))
-                (e (cdr pr))
+      ((or (not (fin? x)) (fle? x 0.0)) (f64/ 0.0 0.0))
+      ;; x = m * 2^e with m in [sqrt(0.5), sqrt(2)).
+      (t (let* ((e0 (ilog2 x)) (m0 (scale-pow2 x (fx- 0 e0))) (high (not (f64< m0 1.4142135623730951)))
+                (m (if high (f64* m0 0.5) m0)) (e (if high (fx+ e0 1) e0))
                 (t1 (f64/ (f64- m 1.0) (f64+ m 1.0)))
                 (t2 (f64* t1 t1))
-                (s (->> (f64+ 0.07692307692307693 (f64* t2 0.06666666666666667))
-                     (f64* t2) (f64+ 0.09090909090909091)
-                     (f64* t2) (f64+ 0.1111111111111111)
-                     (f64* t2) (f64+ 0.14285714285714285)
-                     (f64* t2) (f64+ 0.2)
-                     (f64* t2) (f64+ 0.3333333333333333)
-                     (f64* t2) (f64+ 1.0)))
+                (s (horner t2 1.0 0.3333333333333333 0.2 0.14285714285714285 0.1111111111111111 0.09090909090909091
+                     0.07692307692307693 0.06666666666666667))
                 (fe (f64 e)))
            (f64+ (f64+ (f64* fe 0.6931471803691238) (f64* fe 1.9082149292705877e-10))
                  (f64* (f64* 2.0 t1) s))))))
@@ -565,17 +564,8 @@
       ((f64= y 0.0) 1.0)
       ((f64= x 1.0) 1.0)
       ((f64= x 0.0) (if (f64> y 0.0) 0.0 (f64/ 1.0 0.0)))
-      ((or (not (f64-finite? x)) (not (f64-finite? y)) (f64< x 0.0)) (f64/ 0.0 0.0))
+      ((or (not (fin? x)) (not (fin? y)) (f64< x 0.0)) (f64/ 0.0 0.0))
       (t (f64-exp (f64* y (f64-log x))))))
-
-  ;; Reduces positive finite v into [0.125, 8.0) by steps of 2^3 for exact cube-root seeding.
-  (def- cbrt-red-loop ((v f64) (e i64)) -> (pair f64 i64)
-    (cond
-      ((f64-ge v 1.6777216e+7) (cbrt-red-loop (f64* v 5.960464477539063e-8) (fx+ e 8)))
-      ((f64-ge v 8.0) (cbrt-red-loop (f64* v 0.125) (fx+ e 1)))
-      ((f64< v 5.960464477539063e-8) (cbrt-red-loop (f64* v 1.6777216e+7) (fx- e 8)))
-      ((f64< v 0.125) (cbrt-red-loop (f64* v 8.0) (fx- e 1)))
-      (t (cons v e))))
 
   ;; Halley iteration converging to 53-bit cube root of m in [0.125, 8.0).
   (def- cbrt-halley ((m f64) (y f64) (k i64)) -> f64
@@ -585,46 +575,95 @@
              (ny (f64* y (f64/ (f64+ y3 (f64* 2.0 m)) (f64+ (f64* 2.0 y3) m)))))
         (cbrt-halley m ny (fx- k 1)))))
 
+  ;; Cube root of positive finite x = m * 8^e with m in [0.125, 8.0): e is 0 when x is there already, else m lands in
+  ;; [1, 8) from above or [0.125, 1) from below.
+  (def- cbrt-pos ((x f64)) -> f64
+    (let* ((g (ilog2 x)) (e (cond ((fx> g 2) (fx/ g 3)) ((fx< g -3) (fx- 0 (fx/ (fx- -1 g) 3))) (t 0)))
+           (m (scale-pow2 x (fx* e -3)))
+           (y0 (f64+ 0.49265962052896954 (f64* (f64- 0.6975704602079228 (f64* 0.19150216167871907 m)) m)))
+           (y1 (if (f64> m 2.0) (f64* 0.5 (f64+ 1.0 (f64* 0.25 m))) y0)))
+      (scale-pow2 (cbrt-halley m y1 4) e)))
+
   ;; Pure IEEE-754 cube root accurate to < 1 ULP for all finite real inputs.
   (def f64-cbrt ((x f64)) -> f64
     (cond
-      ((or (not (f64-finite? x)) (f64= x 0.0)) x)
-      ((f64< x 0.0) (f64- 0.0 (f64-cbrt (f64- 0.0 x))))
-      (t (let* ((pr (cbrt-red-loop x 0))
-                (m (car pr))
-                (e (cdr pr))
-                (y0 (f64+ 0.49265962052896954 (f64* m (f64- 0.6975704602079228 (f64* 0.19150216167871907 m)))))
-                (y1 (if (f64> m 2.0) (f64* 0.5 (f64+ 1.0 (f64* 0.25 m))) y0)))
-           (scale-pow2 (cbrt-halley m y1 4) e)))))
+      ((or (not (fin? x)) (f64= x 0.0)) x)
+      ((f64< x 0.0) (f64- 0.0 (cbrt-pos (f64- 0.0 x))))
+      (t (cbrt-pos x))))
+
+  ;; One step of cbrt-halley, for the loop below; m and y must be variables.
+  (defmacro halley-step (m y)
+    `(let ((y3# (f64* (f64* ,y ,y) ,y))) (f64* (f64/ (f64+ (f64* 2.0 ,m) y3#) (f64+ (f64* 2.0 y3#) ,m)) ,y)))
+
+  ;; Applies the CIE Lab transfer f(t) = cbrt(t) for t > (6/29)^3, else (kappa*t + 16)/116, to v[i..n) in place, for
+  ;; intensities in [0, 2]. The cube root runs the operations of f64-cbrt.
+  (def lab-f-span! ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let* ((x (f64-vec-ref v i))
+             ;; x = m * k^3 with m in [0.125, 2] after at most two steps of 8.
+             (g1 (pos01 (f64- 0.125 x))) (m1 (f64* x (f64+ 1.0 (f64* 7.0 g1))))
+             (g2 (pos01 (f64- 0.125 m1))) (m (f64* m1 (f64+ 1.0 (f64* 7.0 g2))))
+             (k (f64* (f64- 1.0 (f64* 0.5 g1)) (f64- 1.0 (f64* 0.5 g2))))
+             (y0 (f64+ 0.49265962052896954 (f64* (f64- 0.6975704602079228 (f64* 0.19150216167871907 m)) m)))
+             (y1 (halley-step m y0)) (y2 (halley-step m y1)) (y3 (halley-step m y2)) (root (f64* (halley-step m y3) k)))
+        (lab-f-span!
+          (f64-vec-set v i (if (f64> x 0.008856451679035631) root (f64+ (f64* 7.787037037037037 x) 0.13793103448275862)))
+          (fx+ i 1) n))))
+
+  ;; Multiplies m by f = 2^bits and lowers its exponent e by bits if m stays below sqrt(2), binding both around body.
+  (defmacro with-doubled (m1 e1 m e f bits body)
+    `(let* ((g# (f64* ,m ,f)) (less# (f64< g# 1.4142135623730951)) (,m1 (if less# g# ,m)) (,e1 (if less# (f64- ,e ,bits) ,e))) ,body))
+
+  ;; First of the two passes that compute 1.055 * u^(1/2.4) - 0.055 for intensities u = v[i]: writes ln(u) / 2.4 to
+  ;; dst[i], with the operations of f64-log. The pair is exact for u from 0.00297 to 1.41. Below about 2^-8.4 the second
+  ;; pass runs out of exponents, and from sqrt(2) on this one does. The power law only needs u in (0.0031308, 1).
+  (def gamma-log-span! ((dst !f64-vec) (v &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let ((x (f64-vec-ref v i)))
+        (with-doubled m8 e8 x 0.0 256.0 8.0
+          (with-doubled m4 e4 m8 e8 16.0 4.0
+            (with-doubled m2 e2 m4 e4 4.0 2.0
+              (with-doubled m e m2 e2 2.0 1.0
+                (let* ((t1 (f64/ (f64- m 1.0) (f64+ m 1.0))) (t2 (f64* t1 t1))
+                       (s (horner t2 1.0 0.3333333333333333 0.2 0.14285714285714285 0.1111111111111111 0.09090909090909091
+                            0.07692307692307693 0.06666666666666667))
+                       (ln (f64+ (f64+ (f64* 0.6931471803691238 e) (f64* 1.9082149292705877e-10 e)) (f64* (f64* 2.0 t1) s))))
+                  (gamma-log-span! (f64-vec-set dst i (f64* 0.4166666666666667 ln)) v (fx+ i 1) n)))))))))
+
+  ;; Second pass, in place on the results x of the first, with the operations of f64-exp. n1 is minus the binary exponent,
+  ;; floor(0.5 - x / ln 2) in 0 .. 3, found by adding and removing 2^52.
+  (def gamma-exp-span! ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let* ((x (f64-vec-ref v i))
+             (g (f64- 0.5 (f64* 1.4426950408889634 x))) (n0 (f64- (f64+ g 4503599627370496.0) 4503599627370496.0))
+             (n1 (if (f64> n0 g) (f64- n0 1.0) n0))
+             (r (f64+ (f64+ x (f64* 0.6931471803691238 n1)) (f64* 1.9082149292705877e-10 n1)))
+             (p (f64+ (f64+ 1.0 r)
+                      (f64* (horner r 0.5 0.16666666666666666 4.1666666666666664e-2 8.333333333333333e-3 1.388888888888889e-3
+                              1.984126984126984e-4 2.48015873015873e-5 2.755731922398589e-6 2.7557319223985893e-7
+                              2.505210838544172e-8 2.0876756987868098e-9 1.6059043836821613e-10 1.1470745597729725e-11)
+                            (f64* r r))))
+             (k1 (if (f64> n1 0.5) 0.5 1.0)) (k2 (if (f64> n1 1.5) 0.25 k1)) (k (if (f64> n1 2.5) 0.125 k2)))
+        (gamma-exp-span! (f64-vec-set v i (f64- (f64* 1.055 (f64* p k)) 0.055)) (fx+ i 1) n))))
 
   ;; Evaluates sin(r) on |r| <= pi/4 via degree-15 Horner polynomial.
   (def- sin-poly ((r f64)) -> f64
     (let ((r2 (f64* r r)))
-      (->> (f64+ 1.6059043836821613e-10 (f64* r2 -7.647163731819816e-13))
-        (f64* r2) (f64+ -2.505210838544172e-8)
-        (f64* r2) (f64+ 2.755731922398589e-6)
-        (f64* r2) (f64+ -1.984126984126984e-4)
-        (f64* r2) (f64+ 8.333333333333333e-3)
-        (f64* r2) (f64+ -0.16666666666666666)
-        (f64* (f64* r r2))
-        (f64+ r))))
+      (f64+ r (f64* (horner r2 -0.16666666666666666 8.333333333333333e-3 -1.984126984126984e-4 2.755731922398589e-6
+                      -2.505210838544172e-8 1.6059043836821613e-10 -7.647163731819816e-13)
+                    (f64* r r2)))))
 
   ;; Evaluates cos(r) on |r| <= pi/4 via degree-14 Horner polynomial.
   (def- cos-poly ((r f64)) -> f64
     (let ((r2 (f64* r r)))
-      (->> (f64+ 2.0876756987868098e-9 (f64* r2 -1.1470745597729725e-11))
-        (f64* r2) (f64+ -2.7557319223985893e-7)
-        (f64* r2) (f64+ 2.48015873015873e-5)
-        (f64* r2) (f64+ -1.388888888888889e-3)
-        (f64* r2) (f64+ 4.1666666666666664e-2)
-        (f64* r2) (f64+ -0.5)
-        (f64* r2) (f64+ 1.0))))
+      (horner r2 1.0 -0.5 4.1666666666666664e-2 -1.388888888888889e-3 2.48015873015873e-5 -2.7557319223985893e-7
+        2.0876756987868098e-9 -1.1470745597729725e-11)))
 
   ;; Reduces finite x modulo pi/2 into quadrant q in 0..3 and residual r in [-pi/4, pi/4].
   (def- trig-reduce ((x f64)) -> (values i64 f64)
     (let* ((ax (f64-abs x))
            (xr (cond
-                 ((f64-ge ax 4503599627370496.0) 0.0)
+                 ((fge? ax 4503599627370496.0) 0.0)
                  ((f64> ax 1.0e8) (f64- x (f64* (f64-floor (f64* x 0.15915494309189535)) 6.283185307179586)))
                  (t x)))
            (k (safe-round-i64 (f64* xr 0.6366197723675814) -1000000000 1000000000))
@@ -636,7 +675,7 @@
 
   ;; Pure f64 sine returning 0.0 on non-finite input.
   (def f64-sin ((x f64)) -> f64
-    (if (not (f64-finite? x))
+    (if (not (fin? x))
       0.0
       (bind (q r) (trig-reduce x)
         (cond
@@ -647,7 +686,7 @@
 
   ;; Pure f64 cosine returning 1.0 on non-finite input.
   (def f64-cos ((x f64)) -> f64
-    (if (not (f64-finite? x))
+    (if (not (fin? x))
       1.0
       (bind (q r) (trig-reduce x)
         (cond
@@ -659,17 +698,9 @@
   ;; Evaluates atan(z) for |z| <= 0.268 via degree-21 alternating Taylor series (< 1e-15 error).
   (def- atan-core ((z f64)) -> f64
     (let ((z2 (f64* z z)))
-      (->> (f64+ 0.05263157894736842 (f64* z2 -0.047619047619047616))
-        (f64* z2) (f64+ -0.058823529411764705)
-        (f64* z2) (f64+ 0.06666666666666667)
-        (f64* z2) (f64+ -0.07692307692307693)
-        (f64* z2) (f64+ 0.09090909090909091)
-        (f64* z2) (f64+ -0.1111111111111111)
-        (f64* z2) (f64+ 0.14285714285714285)
-        (f64* z2) (f64+ -0.2)
-        (f64* z2) (f64+ 0.3333333333333333)
-        (f64* z2) (f64+ -1.0)
-        (f64* (f64- 0.0 z)))))
+      (f64* (horner z2 -1.0 0.3333333333333333 -0.2 0.14285714285714285 -0.1111111111111111 0.09090909090909091
+              -0.07692307692307693 0.06666666666666667 -0.058823529411764705 0.05263157894736842 -0.047619047619047616)
+            (f64- 0.0 z))))
 
   ;; Evaluates atan(x) for x >= 0 using reciprocal and pi/6 range reduction.
   (def- atan-pos ((x f64)) -> f64
@@ -684,7 +715,7 @@
   ;; Pure f64 arctangent in (-pi/2, pi/2); returns 0.0 on NaN.
   (def f64-atan ((x f64)) -> f64
     (cond
-      ((not (f64-finite? x))
+      ((not (fin? x))
        (cond ((f64> x 0.0) 1.5707963267948966) ((f64< x 0.0) -1.5707963267948966) (t 0.0)))
       ((f64< x 0.0) (f64- 0.0 (atan-pos (f64- 0.0 x))))
       (t (atan-pos x))))
@@ -692,15 +723,49 @@
   ;; Pure f64 four-quadrant atan2(y, x) in [-pi, pi]; returns 0.0 for (0, 0) or non-finite inputs.
   (def f64-atan2 ((y f64) (x f64)) -> f64
     (cond
-      ((or (not (f64-finite? x)) (not (f64-finite? y))) 0.0)
+      ((or (not (fin? x)) (not (fin? y))) 0.0)
       ((f64> x 0.0) (f64-atan (f64/ y x)))
       ((f64< x 0.0)
-       (if (f64-ge y 0.0)
+       (if (fge? y 0.0)
          (f64+ (f64-atan (f64/ y x)) 3.141592653589793)
          (f64- (f64-atan (f64/ y x)) 3.141592653589793)))
       ((f64> y 0.0) 1.5707963267948966)
       ((f64< y 0.0) -1.5707963267948966)
       (t 0.0)))
+
+  ;; Binds q = y / x, a = |q|, its reduction z = min(a, 1 / a) and mid, which flags z > tan(pi/12), around body.
+  (defmacro with-atan-arg (q a z mid y x body)
+    `(let* ((,q (f64/ ,y ,x)) (,a (fmax ,q (f64- 0.0 ,q))) (,z (fmin (f64/ 1.0 ,a) ,a)) (,mid (pos01 (f64- ,z 0.2679491924311227))))
+       ,body))
+
+  ;; First two passes of int-atan2-span!: the argument of atan-core as atan-pos reduces it, then atan-core in place.
+  (def- atan2-reduce! ((dst !f64-vec) (y &f64-vec) (x &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (with-atan-arg q a z mid (f64-vec-ref y i) (f64-vec-ref x i)
+        (atan2-reduce!
+          (f64-vec-set dst i (blend mid (f64/ (f64- (f64* 1.7320508075688772 z) 1.0) (f64+ 1.7320508075688772 z)) z))
+          y x (fx+ i 1) n))))
+  (def- atan2-core! ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v (atan2-core! (f64-vec-set v i (atan-core (f64-vec-ref v i))) (fx+ i 1) n)))
+
+  ;; Last pass: undoes the pi/6 and reciprocal reductions and turns by pi for a negative x. The signs come from the
+  ;; integers y and x, because pos01 is not exact for a tiny q such as 1 / 1e308. y = 0 is apart: there f64-atan2 returns
+  ;; pi, 0.0 or, for a positive x, -0.0.
+  (def- atan2-expand! ((v !f64-vec) (y &f64-vec) (x &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let ((yi (f64-vec-ref y i)) (xi (f64-vec-ref x i)) (c (f64-vec-ref v i)))
+        (with-atan-arg q a z mid yi xi
+          (let* ((r0 (f64+ (f64* 0.5235987755982989 mid) c)) (r (blend (pos01 (f64- a 1.0)) (f64- 1.5707963267948966 r0) r0))
+                 (left (pos01 (f64- 0.0 xi))) (up (f64- (f64* 2.0 (pos01 yi)) 1.0))
+                 (s (f64* up (f64+ (f64* (f64- 1.0 (f64* 2.0 left)) r) (f64* 3.141592653589793 left)))))
+            (atan2-expand!
+              (f64-vec-set v i (if (f64= yi 0.0) (if (f64< xi 0.0) 3.141592653589793 (if (f64> xi 0.0) -0.0 0.0)) s))
+              y x (fx+ i 1) n))))))
+
+  ;; Writes f64-atan2(y[i], x[i]) for i in [i, n) into dst. Lanes must hold integers, and none may be -0.0. Three short
+  ;; loops, because -O2 does not vectorize the whole body as one.
+  (def int-atan2-span! ((dst !f64-vec) (y &f64-vec) (x &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (atan2-expand! (atan2-core! (atan2-reduce! dst y x i n) i n) y x i n))
 
   ;; ---------------------------------------------------------------------------
   ;; Parallel strip partitioning and contiguous buffer concatenation helpers
@@ -738,6 +803,14 @@
             (fx> cnt (fx- (u8-vec-len dst) doff)) (fx> cnt (fx- (u8-vec-len src) soff)))
       dst
       (u8-vec-copy dst doff src soff cnt)))
+
+  ;; Writes the transpose of the w-wide plane src to dst, whose lines are h long. Square-window filters look the same along
+  ;; either axis, so they run images only a few pixels wide on their side, where the setup per row covers more pixels.
+  (def flip-axes ((dst !u8-vec) (src u8-vec) (w i64) (h i64) (i i64) (x i64) (y i64)) -> u8-vec
+    (cond
+      ((fx>= y h) dst)
+      ((fx>= x w) (flip-axes dst src w h i 0 (fx+ y 1)))
+      (t (flip-axes (u8-vec-set dst (fx+ (fx* x h) y) (u8-vec-ref src i)) src w h (fx+ i 1) (fx+ x 1) y))))
 
   ;; Packs four adjacent in-bounds u8 columns [sx, sx+4) over rows [i, iend) via one 32-bit load per row (shared across
   ;; vision.vision_conv and vision.vision_geom to avoid duplicating the 4-col pack loop in Wasm32).

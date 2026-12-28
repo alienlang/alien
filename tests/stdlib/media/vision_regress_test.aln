@@ -15,11 +15,14 @@
 ;;;       NaN/Inf rejection, subnormal bit-exactness, +0.0 output normalization on -0.0 and -5e-324),
 ;;;       unified column-tiled Harris tiled-vs-untiled crop parity across response and nms=0/1/2 corners,
 ;;;       plus x64 runner memory/crash checks (check-harris-33m, check-harris-resp-mem, check-harris-2m-mem).
+;;;   Word-parallel paths: erosion, dilation, median and bilateral filters, Sobel and Scharr against their definitions, and
+;;;       the vectorized color and gradient loops bit for bit against the scalar functions. Radius-0 erosion and dilation
+;;;       return fresh buffers. The runner bounds the allocation of check-radius-zero-mem and check-hsv-px-alloc.
 ;;;   Fast paths: template matching on flat, mixed and textured images against a one-placement reference, flat
 ;;;       templates, every FAST-9 ring mask, FAST-9 at the corner cap against a brute-force reference, and golden
 ;;;       hashes at each path boundary. The time-ncc and time-fast9 functions are timing entries.
 ;;; The checks live by topic under tests/stdlib/media/vision_regress/. This file keeps every public
-;;; --run/--call entry (main, the Harris memory and parallel digest checks, and the timing and golden
+;;; --run/--call entry (main, the memory, allocation and parallel digest checks, and the timing and golden
 ;;; hash entries) because an imported name is not an exported function of the compiled binary, along
 ;;; with the small aggregators that call those entries.
 
@@ -34,6 +37,12 @@
 (import vision_regress_mods.ncc_checks :only (test-ncc-flat-mixed))
 (import vision_regress_mods.boundary_hashes :as bh)
 (import vision_regress_mods.boundary_hashes :only (test-path-boundaries))
+(import vision_regress_mods.windows :only (test-windows))
+(import vision_regress_mods.radius_zero :as rz)
+(import vision_regress_mods.radius_zero :only (test-radius-zero))
+(import vision_regress_mods.gradients :only (test-gradients))
+(import vision_regress_mods.colors :as co)
+(import vision_regress_mods.colors :only (test-colors))
 
 ;; Forward check-harris-33m from vision_regress_mods.harris_mem.
 (def check-harris-33m () -> str (hm/check-harris-33m))
@@ -46,6 +55,12 @@
 
 ;; Forward check-par-digest from vision_regress_mods.harris_mem.
 (def check-par-digest () -> str (hm/check-par-digest))
+
+;; Forward check-radius-zero-mem from vision_regress_mods.radius_zero.
+(def check-radius-zero-mem () -> str (rz/check-radius-zero-mem))
+
+;; Forward check-hsv-px-alloc from vision_regress_mods.colors.
+(def check-hsv-px-alloc () -> str (co/check-hsv-px-alloc))
 
 ;; Forward time-ncc-flat from vision_regress_mods.ncc_checks.
 (def time-ncc-flat () -> str (nc/time-ncc-flat))
@@ -88,4 +103,8 @@
   (test-fastpaths)
   (test-ncc-flat-mixed)
   (test-path-boundaries)
+  (test-windows)
+  (test-radius-zero)
+  (test-gradients)
+  (test-colors)
   "VISION_REGRESS_OK ALL_TESTS_PASSED")

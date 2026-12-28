@@ -1,0 +1,24 @@
+;;; tests/stdlib/media/vision_regress_mods/patterns.aln -- Pattern images and clamped pixel reads for the filter checks.
+
+(module vision_regress_mods.patterns
+  (export kind-img px-at)
+  (import vision.vision :as vis)
+  (import vision.vision_core :as vc0)
+  (import media_stdlib_helpers :only (lcg))
+
+  ;; Fills an image with kind k: noise, black and white stripes, a ramp, or a constant with rare outliers.
+  (def- kind-fill ((d !u8-vec) (w i64) (k i64) (i i64) (st i64)) -> u8-vec
+    (if (fx>= i (u8-vec-len d)) d
+      (let* ((s1 (lcg st)) (v (fxand (fxshr s1 16) 255)))
+        (kind-fill
+          (u8-vec-set d i (case k ((0) v) ((1) (if (fx= (fxand (fxmod i w) 1) 0) 0 255)) ((2) (fxand (fx* i 3) 255)) (else (if (fx< v 9) v 77))))
+          w k (fx+ i 1) s1))))
+
+  ;; Image of kind k.
+  (def kind-img ((w i64) (h i64) (k i64)) -> vis/GrayImg
+    (vis/make-grayimg w h (kind-fill (u8-vec-make (fx* w h) 0) w k 0 (fx+ 5 (fx* w h)))))
+
+  ;; Pixel of g with both coordinates clamped into the image.
+  (def px-at ((g vis/GrayImg) (x i64) (y i64)) -> i64
+    (let ((w (vis/grayimg-w g)))
+      (u8-vec-ref (vis/grayimg-data g) (fx+ (fx* (vc0/clamp-i64 y 0 (fx- (vis/grayimg-h g) 1)) w) (vc0/clamp-i64 x 0 (fx- w 1)))))))
