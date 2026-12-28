@@ -1529,7 +1529,31 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   roots/frames, zero TC accesses, zero tagged static objects, and zero non-trap runtime or cross-unit
   transfers, gated by [`xav-amir-raw-alien-s-dump-p`](../tools/ir_verify/xa_ir_verify_r2_03.aln)), raw
   integer `sub`/`add`/`lea` by `-1`/`-2`/`-5` suppresses only `aux.untag` while keeping all non-heap R2-03
-  provenance checks (`r12`/`r13`, frame, code-label, and return-address) active. Open: a load through a heap
+  provenance checks (`r12`/`r13`, frame, code-label, and return-address) active. The word at `[v + 3]` counts as
+  a raw lane count when parameter `v` is a proven packed vector: a must-dataflow over the MIR of all callers
+  ([`xav-pkv-param-masks`](../tools/ir_verify/xa_irv_mir_pkvec.aln)) shows that every direct call and tail jump
+  passes a runtime vector constructor's result, through register copies, counted GC frame slots or other proven
+  parameters. A function that is exported, address-taken, named in static data or missing from AIR-L under its exact
+  name is never proven, and no AIR annotation counts as evidence. Every such fact ends at a store of any width, atomic
+  ones included, that may reach the header word `[v - 5]` or the length word `[v + 3]` through a register with the fact
+  or at those offsets of any other register, at an address computed into those words by a constant offset from a
+  register with the fact, at `rep movs` and `syscall`, and at a call of a function that may do any of this, directly or
+  through its callees. A call or jump to a runtime routine also ends every fact, unless the routine is on an explicit
+  allowlist: the five packed-vector constructors, the writability test `rt_x64_wr_slow`, and five error routines that
+  never return (`rt_sb_stack_err`, `rt_prim_oob`, `rt_err_type`, `rt_err_i64_val`, `rt_err_i32_rng`). Routines that run
+  closures, raw memory writers and unknown names are not on it. The proof rests on three assumptions. First, the contents
+  of heap objects are trusted unless such a tracked store changes them: that a constructor writes a length, that the
+  allowlisted routines keep it, and that no store reaches those words through a computed address that the checks do not
+  follow. This whole class includes `lea` with an index, register addition or subtraction, any further offset, index or
+  arithmetic on a register without the fact, and a constant offset that lands outside the two words before a later
+  displacement leads back into them (`lea r, [v - 5]`, which every inline type test computes, then `[r + 8]`; or
+  `lea r, [v + 11]`, then `[r - 8]`).
+  Second, indexed stores are assumed not to go below their displacement: a normal element store has a displacement of 11
+  or more and an index whose sign the checks do not know, so `[v + i + 11]` with a negative `i` is not detected. Third, a
+  callee returns `rbx`, `r14` and `r15` with the caller's values, updated by any collection. The root rule does not
+  reject every function that saves one of them without counting the slot (a frame with zero counted slots), for any kind
+  of pointer; enforcing that is a separate follow-up. Open: a packed vector shown only by a header test,
+  so an unboxed `(i32-vec-len v) - 1` of an exported function's own parameter is still rejected; a load through a heap
   field address or a reload of a running-count frame slot left unscanned across a GC call stays "any" rather
   than raw (non-value or unaligned thread-context and catch-record loads, direct or through `'tcb`/catch
   pointers and atomic RMW, load raw); the running-count-frame teardown/re-entry variant, XMM reloads of

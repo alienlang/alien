@@ -1808,7 +1808,8 @@
 ;; outside running-count frames, where 'uninit only ever means never written; a running-count frame also marks slots
 ;; left unscanned across a GC call 'uninit, and the compiler legitimately keeps fixnums there), a loaded heap-object
 ;; header word (`aux1`: provenance after the load), an aligned tag-2 string byte-length word (`[base + 6]` when `base`
-;; carries a path-valid tag-2 string proof in `fpm[45]` and is a valid tagged-pointer base), or a thread-context word
+;; carries a path-valid tag-2 string proof in `fpm[45]` and is a valid tagged-pointer base), the lane count of a proven
+;; packed vector (`[base + 3]`, `fpm[57]`), or a thread-context word
 ;; outside xav-tc-value-off-p (both direct gs: and 'tcb-based loads, unaligned offsets, catch-record words and unknown TC
 ;; offsets included, plus any SIB load with a frame- or TC-derived base or index). Covers mov-rm (2), mov-rgs (70), SIB
 ;; loads (44) and lock xadd / xchg / cmpxchg (72..74). A load through any other raw base stays "any": the backend
@@ -1832,6 +1833,8 @@
            ((numberp be) t)
            ((xav-tc-raw-load-p (xav-fpm-tc-prov fpm base) off) t)
            ((and (fx= off 6) (not (fx= (fxand (xav-fpm-t2 fpm) (xav-bitm base)) 0))
+                 (xav-amir-tag-ptr-base-p base (at st 5) (at st 3) (at st 8) (at st 9))) t)
+           ((and (fx= off 3) (not (fx= (fxand (xav-fpm-pkv fpm) (xav-bitm base)) 0))
                  (xav-amir-tag-ptr-base-p base (at st 5) (at st 3) (at st 8) (at st 9))) t)
            (t (xav-amir-hdr-has-p aux1 (nth 1 ins))))))
       ((44 187)

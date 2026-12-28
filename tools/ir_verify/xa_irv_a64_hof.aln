@@ -2964,7 +2964,14 @@
                               (if (fx= w 0) m (put m k w))))
                   (map) val-m)))))))))
 
-;; Attach the return proofs separately from the verified parameter masks.
+;; Attach the return proofs separately from the verified parameter masks (bits 32..47: packed vectors, xa_irv_mir_pkvec.aln).
+(def xav-amir-compute-strpar-pkv ((fents list) (raw-fns list) (icache map) hmod lmod
+                                  (extra list) (code-lbls xai-str-set)) -> any
+  (xav-amir-merge-strret fents
+    (xav-pkv-merge (xav-strpar-param-masks fents raw-fns icache lmod code-lbls)
+      (xav-pkv-param-masks fents raw-fns icache hmod lmod extra))))
+
+;; String and tagged-value parameter masks alone.
 (def xav-amir-compute-strpar ((fents list) (raw-fns list) (icache map) lmod
                               (code-lbls xai-str-set)) -> any
   (xav-amir-merge-strret fents (xav-strpar-param-masks fents raw-fns icache lmod code-lbls)))

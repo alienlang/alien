@@ -12,6 +12,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   load now throws its own error, also on first use, where the other library used to replace it without a word. When
   both are absent, the error names both. No app source changes are needed: pack and build the module again to get the
   new bridge.
+- `alien-ir-verify` accepts the length of a packed vector minus one as a raw argument when the machine code of every
+  caller passes a vector constructor's result and no store or call that the checks follow may write the vector's header
+  or length word in between. Only calls of allowlisted runtime routines keep the proof. `num.sparse` verifies at x86-64
+  `-O2` again.
 - The AlienTouch UIKit host uses Typed Alien-S to compose VoiceOver traits and decide when a tapped container
   can inherit a child label. The UIKit leaf suite compares those decisions with the former host logic.
 - `sh/run-parallel` and `sh/exec-timed-rss` now start programs from ACR on Windows when the path uses backslashes, as every
