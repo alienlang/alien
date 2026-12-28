@@ -117,7 +117,7 @@
                                   "V(r79_match_work_ctl) V(r79_pred_work) V(r79_pred_work_ctl) V(r79_branch_shapes)"))
                        (append flags (append (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o rec-o
                                                    delta-o codec-o rt-o runtime-o vm-o)
-                                             (append (aot-paths dir (fixtures))
+                                             (append (tp/reload-host-objs delta-o) (aot-paths dir (fixtures))
                                                      (append (tp/core-srcs) (list "-o" bin)))))))
          (rc (if (= rc0 0) (tp/run-labeled (cat label " build") argv) 1)))
     (if (= rc 0) (tp/run-labeled (cat label " run") (append wrap (list bin dir))) 1)))

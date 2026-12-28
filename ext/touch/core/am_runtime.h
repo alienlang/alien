@@ -832,7 +832,7 @@ int am_reconcile_emit(AmApp *app);
 int am_reconcile_recovery(AmApp *app);
 
 /* ========================================================================= */
-/* Runtime internals (am_runtime.c / am_reload.c)                            */
+/* Runtime internals (am_runtime.c / am_reload_s.als)                        */
 /* ========================================================================= */
 
 void am_ctx_setup(AmApp *app, AmExecCtx *ctx, AmCodeSlot *slot);

@@ -9,7 +9,7 @@
 
 (extern-c c-vtable "am_t_vtable" ((idx i32)) -> c-ptr)
 
-;; The reload handshake of am_reload.c. Release builds leave it out and do not run its checks, so there each call gives -1.
+;; The handshake of am_reload_auth_s.als. Release builds leave it out and do not run its checks, so there each call gives -1.
 (def- c-rel-auth-init ((a int) (k int)) -> i64 !ffi (call-built fc/c-build-fn "am_reload_auth_init" -1 a k))
 (def- c-rel-challenge ((a int) (nh int)) -> i64 !ffi (call-built fc/c-build-fn "am_reload_challenge" -1 a nh))
 (def- c-rel-set-seq ((a int) (seq int)) -> i64 !ffi (progn (abi-set "AmReloadAuth" "last_reload_seq" a seq) 0))

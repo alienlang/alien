@@ -360,24 +360,19 @@
 (def- opt-dir ((dir str) (opt str)) -> str !fs
   (subdir dir (if (equal opt "-O2") "o2" "os")))
 
-;; Link just the real C ABI function with dead section stripping, not a copied parser.
+;; Link the real reload entries to the kernels they call, not a copied parser. The entries' object also calls the
+;; runtime, which no probe here reaches, so those symbols stay unresolved. A parent C source has its own handshake.
 (def- link-probe ((cc str) (flags (list str)) (src str) (reload str) (leaf (list str)) (bin str))
   -> str (!io !exec !fs-ro)
   (oa/need-absent (list bin))
   (let ((out (checked (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
                                     "-ffunction-sections" "-fdata-sections" "-Iext/touch/core"
-                                    (cat "-I" (sh/dirname src)) "-Wl,--gc-sections")
-                              flags (list src reload (cat (sh/dirname bin) "/am_codec_leaf_s.o")) leaf (list "-o" bin)))))
+                                    (cat "-I" (sh/dirname src)) "-Wl,--gc-sections" "-Wl,--unresolved-symbols=ignore-all")
+                              flags (list src reload (cat (sh/dirname bin) "/am_codec_leaf_s.o"))
+                              (if (s/ends-with reload ".o") (list (cat (sh/dirname reload) "/am_reload_auth_s.o")) nil)
+                              leaf (list "-o" bin)))))
     (need-written (list bin))
     out))
-
-;; Compile the C side once so each mutant only rebuilds its leaf and relinks.
-(def- mutant-runtime ((dir str) (cc str) (src str)) -> bool (!exec !fs-ro)
-  (let ((obj (cat dir "/am_reload.o")))
-    (oa/need-absent (list obj))
-    (checked (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-ffunction-sections"
-                   "-fdata-sections" "-Iext/touch/core" (cat "-I" dir) "-c" src "-o" obj))
-    (need-written (list obj))))
 
 ;; Check an exact fixture exit, or isolate a bounds-trap fixture and require SIGILL or SIGTRAP.
 (def- direct-kill? ((bin str) (rows str) (want i64)) -> bool !exec
@@ -407,7 +402,7 @@
       (write-file path (plant source old (at m 1)))
       (checked (list "build/alien" "--alien-s" "--hidden" "--target" target "-Os" "--verify-ir" "--file" path "--out-obj" obj))
       (need-written (list obj))
-      (link-probe cc nil driver (cat dir "/am_reload.o") (list obj other) bin)
+      (link-probe cc nil driver (cat dir "/am_reload_s.o") (list obj other) bin)
       (if (if core (oracle-kill? bin want) (direct-kill? bin (cat dir "/mutant-cases") want))
         (mutate-loop dir cc target source core (cdr cases) (+ k 1))
         (error (cat "reload mutant survived fixture " (str want) ": " old " -> " (at m 1)))))))
@@ -551,7 +546,7 @@
       (write-file path (plant (read-file (leaf-source nil)) (at m 0) (at m 1)))
       (checked (list "build/alien" "--hidden" "--target" target "-Os" "--verify-ir" "--file" path "--out-obj" obj))
       (need-written (list obj))
-      (link-probe cc nil (cat dir "/reload_oracle_cases.o") (cat dir "/am_reload.o")
+      (link-probe cc nil (cat dir "/reload_oracle_cases.o") (cat dir "/am_reload_s.o")
                   (list obj (cat dir "/am_core_reload_leaf_s.o")) bin)
       (let ((r (sh/exec-cmd (list bin "300") "")))
         (if (and (= (at r 0) 9) (s/starts-with (at r 1) want))
@@ -584,6 +579,15 @@
                    "--file" (leaf-source core) "--emit-header" hdr "--out-obj" obj))
     (need-written (list obj hdr)) obj))
 
+;; Build the reload entries and the authentication object beside them. Return the entries' object.
+(def- build-host ((target str) (opt str) (dir str)) -> str (!exec !fs-ro)
+  (let ((obj (cat dir "/am_reload_s.o")) (auth (cat dir "/am_reload_auth_s.o"))
+        (base (list "build/alien" "--alien-s" "--hidden" "--target" target opt "--allow-extern-c" "--verify-ir" "--file")))
+    (oa/need-absent (list obj auth))
+    (checked (layout-build/args "." (append base (list "ext/touch/core/am_reload_s.als" "--out-obj" obj))))
+    (checked (layout-build/args "." (append base (list "ext/touch/core/am_reload_auth_s.als" "--out-obj" auth))))
+    (need-written (list obj auth)) obj))
+
 ;; Link the shipped digest and UTF-8 kernels, not an older inline C implementation.
 (def- build-codec ((target str) (opt str) (dir str)) -> str (!exec !fs-ro)
   (let ((obj (cat dir "/am_codec_leaf_s.o")))
@@ -599,9 +603,7 @@
                      "am_reload_s_skip_name" "am_reload_s_skip_texpr" "am_reload_s_name_eq" "am_reload_s_ctor"
                      "am_reload_s_heights" "am_reload_s_migrate"))
     (vec "am_reload_s_" (list "am_reload_s_base" "am_reload_s_patch_words" "am_reload_s_consts"
-                              "am_reload_s_finish" "am_reload_s_schema_hex" "am_reload_s_request"
-                              "am_reload_s_hmac_pad" "am_reload_s_hmac_wipe" "am_reload_s_mac_prefix"
-                              "am_reload_s_auth" "am_reload_s_viewport" "am_reload_s_tape_valid"
+                              "am_reload_s_finish" "am_reload_s_schema_hex" "am_reload_s_viewport" "am_reload_s_tape_valid"
                               "am_reload_s_tape_record" "am_reload_s_mode" "am_reload_s_admit" "am_reload_s_full_reset"))))
 
 ;; Job for the shared 8-target object audit at one optimization level.
@@ -620,14 +622,15 @@
   (let* ((a (string-find text start 0)) (b (if (< a 0) -1 (string-find text stop (+ a (len start))))))
     (if (< b 0) (error (cat "missing reload ABI block: " start)) (sub text a b))))
 
-;; Pin the actual C declarations paired with the generated headers, plus the 13-word migration scratch stride.
+;; Pin the declarations paired with the generated headers: the runtime's C ones and the reload's own of the migration
+;; kernel. Its 13-word stride also sizes the block.
 (def- check-runtime-abi () -> bool !fs-ro
-  (let* ((h (read-file "ext/touch/core/am_runtime.h")) (c (read-file "ext/touch/core/am_reload.c"))
+  (let* ((h (read-file "ext/touch/core/am_runtime.h")) (c (read-file "ext/touch/core/am_reload_s.als"))
          (abi (cat (abi-block h "enum { AM_RELOAD_PLAN_WORDS" "#endif")
-                   (abi-block c "AM_CORE_LEAF_HIDDEN int64_t am_reload_s_migrate(" ";"))))
-    (if (and (equal (s/bytes-to-hex (sha256 abi)) "51e8ebb21cc21bd625b59d157fd7c2ab8c27f077145a68cf706e3e651ae8ed5e")
-             (s/contains c "int64_t st[13U * (AM_AMST_MAX_DEPTH + 1U)];"))
-      t (error "reload ABI drift in am_runtime.h or am_reload.c"))))
+                   (abi-block c "(extern-c c_structural " "\"am_reload_s_migrate\")"))))
+    (if (and (equal (s/bytes-to-hex (sha256 abi)) "b5b8df567d6309fdc909492ba3d2799859f3f3dcc8a7c2664ff0b82fe6a0bd1c")
+             (s/contains c "(local-buf st 6760)"))
+      t (error "reload ABI drift in am_runtime.h or am_reload_s.als"))))
 
 ;; Count llvm-readobj lines whose trimmed text is `want`.
 (def- count-lines ((ls (list str)) (want str) (n i64)) -> i64
@@ -647,7 +650,7 @@
   (let* ((text (read-file hdr)) (a (string-find text "\n" 0)) (b (string-find text "\n" (+ a 1)))
          (end (string-find text "#endif /* ALIEN_S_" (+ b 1)))
          (pin (if core "f075f09dfcce41887a9b8dfff667ffa9454fc8113fac29e6a02b1adc82105d0f"
-                       "ec0157a04a6db11ecadef8a1f309be03c415f0cf329334fa65fc3957b6c4259d")))
+                       "e7e0128c314266902e6e5e8e97fd3076c6c4b6dacdba2d397a215b8dbc474c37")))
     (if (and (>= b 0) (>= end 0) (equal (s/bytes-to-hex (sha256 (sub text (+ b 1) end))) pin)) t
       (error (cat "AMDP generated header layout or prototype drift: " hdr)))))
 
@@ -697,7 +700,8 @@
     (oa/need-absent (list bin))
     (checked (append (list cc "--target=aarch64-linux-gnu" (cat "--ld-path=" lld) "-nostdlib" "-static" "-ffreestanding"
                            "-fno-builtin" "-std=c11" "-O2" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
-                           "-Wl,--gc-sections,-e,am_reload_bare_start" "-ffunction-sections" "-fdata-sections" "-Iext/touch/core"
+                           "-Wl,--gc-sections,-e,am_reload_bare_start" "-Wl,--unresolved-symbols=ignore-all"
+                           "-ffunction-sections" "-fdata-sections" "-Iext/touch/core"
                            "-Wl,--defsym=xa_leafsig_am_bc_apply_delta_008d749c922c1ad3=am_bc_apply_delta"
                            "-Wl,--defsym=xa_leafsig_reload_replay_b3970cfc71af49d0=reload_replay")
                      inputs (list core "-o" bin)))
@@ -709,7 +713,7 @@
   (let ((qemu (sh/find-qemu-aarch64)) (lld (oa/find-tool "ld.lld")))
     (if (and qemu lld)
       (let* ((obj (cat dir "/replay_entry.o")) (data (cat dir "/fixed"))
-             (inputs (list obj "ext/touch/core/am_reload.c" (build-leaf nil "aarch64-linux" "-Os" dir)
+             (inputs (list obj (build-host "aarch64-linux" "-O2" dir) (build-leaf nil "aarch64-linux" "-Os" dir)
                            (build-codec "aarch64-linux" "-Os" dir))))
         (write-file data (corpus nil))
         (oa/need-absent (list obj))
@@ -735,25 +739,32 @@
 (def- oracle-run ((cc str) (flags (list str)) (od str) (obj str) (tag str) (rounds str) (seed str) (vg (list str)))
   -> i64 (!io !exec !fs-ro)
   (let ((bin (cat od "/oracle-" tag)))
-    (link-probe cc flags obj "ext/touch/core/am_reload.c"
+    (link-probe cc flags obj (cat od "/am_reload_s.o")
                 (list (cat od "/am_reload_leaf_s.o") (cat od "/am_core_reload_leaf_s.o")) bin)
     (if (not (equal (checked (append vg (list bin rounds seed))) (cat "ok " rounds "\n")))
       (error (cat "reload oracle printed no verdict: " tag)) nil)
     0))
+
+;; The leaves' generated prototypes must agree with those that am_runtime.h gives their C callers.
+(def- check-prototypes ((cc str) (headers (list str))) -> str !exec
+  (checked (append (list cc "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-fsyntax-only" "-Iext/touch/core"
+                         "-include" "am_runtime.h") headers (list "-x" "c" "/dev/null"))))
 
 ;; Differential legs over the leaves already built in `od` (-Os) and `od2` (-O2).
 (def- oracle-legs ((od str) (od2 str) (cc str) (san-cc str) (target str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((obj (host-driver od target "reload_cases/reload_oracle_cases.aln" "ffi,io"))
          (headers (list "-include" (cat od "/am_reload_leaf_s.h") "-include" (cat od "/am_core_reload_leaf_s.h"))))
     (check-runtime-abi)
-    (oracle-run cc headers od obj "os" "8000" "1" nil)
+    (check-prototypes cc headers)
+    (oracle-run cc nil od obj "os" "8000" "1" nil)
     (oracle-run cc nil od2 obj "o2" "8000" "2" nil)
     (print "[PASS] reload oracle: AMDP cursor and writer, AMSD walkers and default heights match the Alien reference at -Os and -O2")
     (oracle-run san-cc (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all") od obj "san" "2000" "3" nil)
-    (print "[PASS] reload oracle ASan+UBSan (instrumented C boundary)")
+    (print "[PASS] reload oracle ASan+UBSan (instrumented allocator; the Alien objects have no checks)")
     (+ (if-some (gcc (oa/find-tool "gcc"))
-         (progn (oracle-run gcc headers od obj "gcc" "2000" "4" nil)
-                (print "[PASS] reload oracle GCC -Wall -Wextra -Wpedantic -Werror") 0)
+         (progn (check-prototypes gcc headers)
+                (oracle-run gcc nil od obj "gcc" "2000" "4" nil)
+                (print "[PASS] reload oracle GCC link; GCC and Clang accept the leaf headers beside am_runtime.h") 0)
          (skip-leg "reload oracle GCC: gcc not found"))
        (if-some (vg (sh/which "valgrind"))
          ;; Valgrind can write its own core file even when the client is non-dumpable.
@@ -764,6 +775,71 @@
                                       "--child-silent-after-fork=yes" "--error-exitcode=99"))))
                 (print "[PASS] reload oracle Valgrind: zero errors and leaks") 0)
          (skip-leg "reload oracle Valgrind: valgrind not found")))))
+
+;; Compile am_reload_s.als so that it hashes through refuse_sha.als, which refuses hash k, and the codec leaf that this calls.
+(def- refusing-objs ((dir str) (target str) (k i64)) -> (list str) (!exec !fs !fs-ro)
+  (let ((d (subdir dir (cat target "-" (str k)))) (leaf (list "build/alien" "--alien-s" "--hidden" "--target" target "-Os" "--verify-ir")))
+    (write-file (cat d "/am_reload_s.als")
+      (plant (read-file "ext/touch/core/am_reload_s.als") "\"am_codec_s_sha256\"" "\"am_test_sha256\""))
+    (write-file (cat d "/refuse_sha.als")
+      (plant (read-file "tests/touch/leaf_s/reload_cases/refuse_sha.als") "@REFUSED@" (str k)))
+    (checked (layout-build/args "." (append leaf (list "--allow-extern-c" "--file" (cat d "/am_reload_s.als")
+                                                       "--out-obj" (cat d "/am_reload_s.o")))))
+    (checked (append leaf (list "--allow-extern-c" "--allow-static-mut" "--file" (cat d "/refuse_sha.als")
+                                "--out-obj" (cat d "/refuse_sha.o"))))
+    (checked (layout-build/args "." (append leaf (list "--file" "ext/touch/core/am_reload_auth_s.als" "--allow-extern-c"
+                                                       "--out-obj" (cat d "/am_reload_auth_s.o")))))
+    (build-codec target "-Os" d)
+    (build-leaf nil target "-Os" d)
+    (build-leaf t target "-Os" d)
+    (need-written (list (cat d "/am_reload_s.o") (cat d "/refuse_sha.o")))
+    (list (cat d "/am_reload_s.o") (cat d "/refuse_sha.o") (cat d "/am_reload_leaf_s.o") (cat d "/am_core_reload_leaf_s.o"))))
+
+;; The first row of the corpus: a patch that applies. It hashes the base and then the target.
+(def- good-row () -> str (let ((c (corpus nil))) (sub c 0 (+ 16 (bytes-u32-at c 0) (bytes-u32-at c 4)))))
+
+;; Apply that patch with hash k refused, and return the exit code.
+(def- refused-exit ((dir str) (cc str) (target str) (src str) (k i64)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((objs (refusing-objs dir target k)) (bin (cat (sh/dirname (car objs)) "/refused")))
+    (link-probe cc nil src (car objs) (cdr objs) bin)
+    (at (sh/exec-cmd (list bin (cat dir "/good")) "") 0)))
+
+;; am_codec_s_sha256 refuses a range that can't be with -1 and writes no digest. The runtime never passes one, so refuse
+;; each of the two hashes in turn: applying a patch must trap, and not compare or publish a digest that was never made.
+(def- refused-hash-test ((dir str) (cc str) (target str) (src str)) -> i64 (!io !exec !fs !fs-ro)
+  (write-file (cat dir "/good") (good-row))
+  (let ((none (refused-exit dir cc target src 0)) (base (refused-exit dir cc target src 1))
+        (last (refused-exit dir cc target src 2)))
+    (if (and (= none 0) (or (= base 132) (= base 133)) (or (= last 132) (= last 133)))
+      (progn (print "[PASS] AMDP refused SHA-256: a patch traps at either digest") 0)
+      (error (cat "AMDP refused SHA-256: exits " (str (list none base last)) ", want 0 and two traps")))))
+
+;; The same in a Wasm module, whose engine symbols that no patch reaches stay imports without a definition.
+(def- refused-hash-wasm ((dir str)) -> i64 (!io !exec !fs !fs-ro)
+  (if-some (ld (oa/find-tool "wasm-ld"))
+    (let ((got (list (refused-wasm dir ld 0) (refused-wasm dir ld 1) (refused-wasm dir ld 2))))
+      (if (equal got (list "i32:0" "trap" "trap"))
+        (progn (print "[PASS] AMDP refused SHA-256 on Wasm32: a patch traps at either digest") 0)
+        (error (cat "AMDP refused SHA-256 on Wasm32: " (str got)))))
+    (skip-leg "AMDP refused SHA-256 on Wasm32: wasm-ld not found")))
+
+;; What am_bc_apply_delta returns there, or "trap".
+(def- refused-wasm ((dir str) (ld str) (k i64)) -> str (!io !exec !fs !fs-ro)
+  (let* ((objs (refusing-objs dir "wasm32-none" k)) (d (sh/dirname (car objs))) (mod (cat d "/refused.wasm"))
+         (row (good-row)) (bn (bytes-u32-at row 0)) (pn (bytes-u32-at row 4)))
+    (oa/need-absent (list mod))
+    (checked (append (list ld "--no-entry" "--gc-sections" "--export=am_bc_apply_delta" "--initial-memory=2097152" "-o" mod)
+                     (cons (cat d "/am_codec_leaf_s.o") objs)))
+    (need-written (list mod))
+    (match (w/wasm-invoke-fuel
+             (wasm-ok (w/wasm-memory-write
+                        (wasm-ok (w/wasm-instantiate (wasm-ok (w/wasm-compile (read-file mod))) (map))) 1048576 (sub row 16 (len row))))
+             "am_bc_apply_delta"
+             (list (w/wasm-i32 1048576) (w/wasm-i32 bn) (w/wasm-i32 (+ 1048576 bn)) (w/wasm-i32 pn) (w/wasm-i32 1114112)
+                   (w/wasm-i32 256) (w/wasm-i32 1118208))
+             1000000000)
+      ((r/Ok out) (w/wasm-vals-str (w/wasmoutcome-vals out)))
+      ((r/Err e) (if (s/contains e "trap") "trap" e)))))
 
 ;; A successful suite is only an unqualified pass when every leg ran.
 (def- suite-verdict ((skips i64)) -> i64 !io
@@ -777,7 +853,7 @@
          (_ (build-codec target "-Os" od))
          (leaves (list (build-leaf nil target "-Os" od) (build-leaf t target "-Os" od)))
          (data (cat od "/cases")) (bin (cat od "/probe")) (rows (cat od "/mutant-cases"))
-         (reload "ext/touch/core/am_reload.c") (compare (not (equal parent "")))
+         (reload (build-host target "-Os" od)) (compare (not (equal parent "")))
          (_ (write-file data (corpus compare)))
          (_ (write-file rows (cat (mutant-inputs) (limit-rows) (value-rows) (boundary-rows))))
          (_ (link-probe cc nil src reload leaves bin))
@@ -795,7 +871,7 @@
               (link-probe san-cc (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all") src reload leaves san)
               (checked (list san data))
               (checked (list san rows "direct"))
-              (print "[PASS] AMDP ASan+UBSan (instrumented C boundary): corpus and 47 boundary rows")))
+              (print "[PASS] AMDP ASan+UBSan (instrumented allocator; the Alien objects have no checks): corpus and 47 boundary rows")))
          (vg-skips
           (if-some (vg (sh/which "valgrind"))
             (let ((argv (strict-valgrind vg dir)))
@@ -806,20 +882,21 @@
     (let* ((od2 (opt-dir dir "-O2")) (o2-bin (cat od2 "/probe"))
            (o2 (list (build-leaf nil target "-O2" od2) (build-leaf t target "-O2" od2)))
            (_ (build-codec target "-O2" od2)))
-      (link-probe cc nil src reload o2 o2-bin)
+      (link-probe cc nil src (build-host target "-O2" od2) o2 o2-bin)
       (if (not (equal got (checked (list o2-bin data)))) (error "AMDP -Os/-O2 output mismatch") nil)
       (checked (list o2-bin rows "direct")))
     (print "[PASS] AMDP -Os/-O2 statuses, truncations, output bounds, limit boundaries and generated host header")
     (let* ((oracle-skips (oracle-legs od (opt-dir dir "-O2") cc san-cc target))
            (migrate-skips (migrate-test (subdir dir "migrate") cc target (cat dir "/migrations")))
-           (qemu-skips (qemu-test (subdir dir "qemu") cc (cat dir "/migrations"))))
+           (qemu-skips (qemu-test (subdir dir "qemu") cc (cat dir "/migrations")))
+           (refused (subdir dir "refused"))
+           (refused-skips (+ (refused-hash-test refused cc target src) (refused-hash-wasm refused))))
       (abi-gate nil (subdir dir "abi") cc)
       (abi-gate t (subdir dir "abi-core") cc)
-      (mutant-runtime od cc reload)
       (mutation-test od cc target nil)
       (mutation-test od cc target t)
       (policy-mutation-test od cc target (policy-mutations))
-      (suite-verdict (+ parent-skips vg-skips oracle-skips migrate-skips qemu-skips)))))
+      (suite-verdict (+ parent-skips vg-skips oracle-skips migrate-skips qemu-skips refused-skips)))))
 
 ;; Run on Linux with the host's Typed Alien-S ABI.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)

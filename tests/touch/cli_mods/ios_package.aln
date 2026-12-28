@@ -486,7 +486,7 @@
                            (s/contains published ".headerSearchPath(\"core\")")
                            (s/contains published "dependencies: [\"AlienTouchCoreLeafS\", \"AlienTouchIosLeafS\"]")
                            (equal (manifest-sources published)
-                                  (list "core/am_reload.c" "core/am_runtime.c" "ios/AMUIKitHost.m"))
+                                  (list "core/am_runtime.c" "ios/AMUIKitHost.m"))
                            (not (s/contains published "Security"))
                            (s/contains (read-file "ext/touch/ios/build_leaf_xcframework.aln") "\"ext/touch_kit/ios/join_touch_kit.aln\" \"object\"")
                            (s/contains (read-file "ext/touch/ios/am_ios_reconciler.h") "__building_module(AlienTouchUIKit)"))

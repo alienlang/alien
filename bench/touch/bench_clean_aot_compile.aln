@@ -114,22 +114,20 @@
       (error (cat "bench_clean_aot_compile: unknown --workload filter: " flt))
       res)))
 
-;; Core C11 sources of the debug app link (includes am_reload.c).
+;; Core C11 sources of the debug app link, which also takes the reload objects.
 (def- core-app-dbg-srcs () -> (list str)
-  (list "ext/touch/core/am_reload.c"
-        "ext/touch/core/am_runtime.c"))
+  (list "ext/touch/core/am_runtime.c"))
 
-;; Core C11 sources of the AOT-only release app link (omits am_reload.c and links am_rt_leaf_s.als without
+;; Core C11 sources of the AOT-only release app link (no reload object, and am_rt_leaf_s.als without
 ;; am_vm_leaf_s.als, so it has 0 VM symbols).
 (def- core-app-aot-srcs () -> (list str)
   (list "ext/touch/core/am_runtime.c"))
 
-;; Core C11 sources under the iOS UIKit host for debug iphoneos ARM64 builds (includes am_reload.c).
+;; Core C11 sources under the iOS UIKit host for debug iphoneos ARM64 builds, which also take the reload objects.
 (def- core-ios-uikit-dbg-srcs () -> (list str)
-  (list "ext/touch/core/am_reload.c"
-        "ext/touch/core/am_runtime.c"))
+  (list "ext/touch/core/am_runtime.c"))
 
-;; Core C11 sources under the iOS UIKit host for AOT-only release iphoneos ARM64 builds (omits am_reload.c).
+;; Core C11 sources under the iOS UIKit host for AOT-only release iphoneos ARM64 builds.
 (def- core-ios-uikit-aot-srcs () -> (list str)
   (list "ext/touch/core/am_runtime.c"))
 
@@ -828,13 +826,20 @@
   (append (list clang "-std=c11") (c11-flags release) (list "-Iext/touch/core") (host-args work-dir hosted)
           (list c-file (cat work-dir (if release "/libtouch_o2.a" "/libtouch_o0.a")) "-o" bin)))
 
+;; Compile a dev-only reload object, which calls the C runtime, for the target flags `tgt`.
+(def- reload-host-cmd ((tgt (list str)) (stem str) (obj str)) -> (list str)
+  (layout-build/args "."
+    (append (list "build/alien" "--alien-s" "--hidden") tgt
+            (list "-O2" "--verify-ir" "--file" (cat "ext/touch/core/" stem ".als") "--out-obj" obj))))
+
 ;; Leaf objects of a from-scratch build in `d`.
 (def- full-leaf-objs ((d str) (release bool)) -> (list str)
   (append (list (cat d "/fs_am_core_leaf_s.o") (cat d "/fs_am_core_aot_leaf_s.o") (cat d "/fs_am_layout_leaf_s.o")
                 (cat d "/fs_am_reconcile_leaf_s.o") (cat d "/fs_am_codec_leaf_s.o")
                 (cat d "/fs_am_rt_leaf_s.o") (cat d "/fs_am_runtime_leaf_s.o") (cat d "/fs_am_ambp_stream_leaf_s.o"))
           (if release nil
-            (list (cat d "/fs_am_core_reload_leaf_s.o") (cat d "/fs_am_reload_leaf_s.o") (cat d "/fs_am_vm_leaf_s.o")))))
+            (list (cat d "/fs_am_core_reload_leaf_s.o") (cat d "/fs_am_reload_leaf_s.o") (cat d "/fs_am_reload_s.o")
+                  (cat d "/fs_am_reload_auth_s.o") (cat d "/fs_am_vm_leaf_s.o")))))
 
 ;; Compile the generated C and the whole engine, and link them with the leaf objects.
 (def- linux-full-link ((clang str) (work-dir str) (d str) (c-file str) (bin str) (release bool) (hosted bool)) -> (list str)
@@ -857,6 +862,8 @@
                        (funcall leaf "ext/touch/core/am_ambp_stream.als" "am_ambp_stream"))
                  (if release nil (list (funcall leaf "lib/touch/am_core_reload_leaf_s.aln" "am_core_reload")
                                        (funcall leaf "ext/touch/core/am_reload_leaf_s.als" "am_reload")
+                                       (reload-host-cmd (list "--target" tgt) "am_reload_s" (cat d "/fs_am_reload_s.o"))
+                                       (reload-host-cmd (list "--target" tgt) "am_reload_auth_s" (cat d "/fs_am_reload_auth_s.o"))
                                        (funcall kernel "vm")))
                  (list (linux-full-link clang work-dir d c-file bin release nil))))))
 
@@ -897,6 +904,10 @@
          (_ (must-exec (kernel-cmd tgt "reconcile" rec-o) "alien-s am_reconcile_leaf_s linux"))
          (o4 (cat work-dir "/am_reload_leaf_s.o"))
          (o5 (cat work-dir "/am_vm_leaf_s.o"))
+         (o6 (cat work-dir "/am_reload_s.o"))
+         (o7 (cat work-dir "/am_reload_auth_s.o"))
+         (_ (must-exec (reload-host-cmd (list "--target" tgt) "am_reload_s" o6) "alien-s am_reload_s linux"))
+         (_ (must-exec (reload-host-cmd (list "--target" tgt) "am_reload_auth_s" o7) "alien-s am_reload_auth_s linux"))
          (codec (cat work-dir "/am_codec_leaf_s.o"))
          (runtime (cat work-dir "/am_runtime_leaf_s.o"))
          (stream (cat work-dir "/am_ambp_stream.o"))
@@ -916,7 +927,7 @@
     (build-linux-c11-dbg-objs dbg-srcs d0 clang 0)
     (build-linux-c11-rel-objs rel-srcs d2 clang 0)
     (archive-objects (list "ar") (cat work-dir "/libtouch_o0.a") d0 "obj_" (len dbg-srcs)
-                     (list o1 o2 layout-o rec-o o3 o4 o5 codec rt runtime stream))
+                     (list o1 o2 layout-o rec-o o3 o4 o6 o7 o5 codec rt runtime stream))
     (archive-objects (list "ar") (cat work-dir "/libtouch_o2.a") d2 "obj_" (len rel-srcs)
                      (list o1 o2 layout-o rec-o codec rt runtime stream))
     0))
@@ -1643,6 +1654,8 @@
           (aot-o (cat work-dir "/am_core_aot_leaf_s_ios_arm64.o"))
           (rl-o (cat work-dir "/am_core_reload_leaf_s_ios_arm64.o"))
           (delta-o (cat work-dir "/am_reload_leaf_s_ios_arm64.o"))
+          (reload-o (cat work-dir "/am_reload_s_ios_arm64.o"))
+          (auth-o (cat work-dir "/am_reload_auth_s_ios_arm64.o"))
           (an-o (cat work-dir "/am_anim_abi_ios_arm64.o"))
           (layout-o (cat work-dir "/am_layout_leaf_s_ios_arm64.o"))
           (rec-o (cat work-dir "/am_reconcile_leaf_s_ios_arm64.o"))
@@ -1678,6 +1691,10 @@
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-Os" "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o)
                  "alien-s AMDP leaf ios arm64")
+      (must-exec (reload-host-cmd (list "--target" "aarch64-apple-ios" "--minos" "17.0") "am_reload_s" reload-o)
+                 "alien-s am_reload_s ios arm64")
+      (must-exec (reload-host-cmd (list "--target" "aarch64-apple-ios" "--minos" "17.0") "am_reload_auth_s" auth-o)
+                 "alien-s am_reload_auth_s ios arm64")
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_abi.als" "--out-obj" an-o)
                  "alien-s am_anim_abi ios arm64")
@@ -1694,7 +1711,7 @@
         d-dbg "c_" (len (core-ios-uikit-dbg-srcs))
         (append (uikit-dev-objs (cat d-dbg "/"))
           (append (ios-entry-objs d-dbg) host-os (list (cat d-dbg "/AMUIKitHost.o") leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o
-                                           rl-o delta-o codec-o rt-o runtime-o vm-o stream-o))))
+                                           rl-o delta-o reload-o auth-o codec-o rt-o runtime-o vm-o stream-o))))
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_rel.a")
         d-rel "c_" (len (core-ios-uikit-aot-srcs))
         (append (uikit-host-objs (cat d-rel "/"))
@@ -1752,6 +1769,8 @@
          (aot-o (cat d "/am_core_aot_leaf_s.o"))
          (rl-o (cat d "/am_core_reload_leaf_s.o"))
          (delta-o (cat d "/am_reload_leaf_s.o"))
+         (reload-o (cat d "/am_reload_s.o"))
+         (auth-o (cat d "/am_reload_auth_s.o"))
          (uk-o (cat d "/am_uikit_leaf_s.o"))
          (node-o (cat d "/am_uikit_node_index.o"))
          (nsv-o (cat d "/am_native_service.o"))
@@ -1765,7 +1784,7 @@
          (rt-o (cat d "/am_rt_leaf_s.o"))
          (leaf-objs (append (ios-entry-objs d) (list (car host-os) leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o codec-o rt-o runtime-o stream-o)))
          (rel-objs (append (uikit-host-objs (cat d "/rel_")) leaf-objs))
-         (dbg-objs (append (uikit-dev-objs (cat d "/dbg_")) (append leaf-objs (list (cadr host-os) rl-o delta-o vm-o))))
+         (dbg-objs (append (uikit-dev-objs (cat d "/dbg_")) (append leaf-objs (list (cadr host-os) rl-o delta-o reload-o auth-o vm-o))))
          (leaf-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                          "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o))
          (uk-cmd (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" "aarch64-apple-ios" "--minos"
@@ -1792,7 +1811,10 @@
                          core-cmd aot-cmd an-cmd layout-cmd rec-cmd codec-cmd rt-cmd
                          (ios-scalar-leaf "ext/touch/core/am_ambp_stream.als" stream-o)))
          (rel-cmds (cons (ios-uikit-host (cat d "/rel_")) leaf-cmds))
-         (dbg-cmds (cons (ios-uikit-host (cat d "/dbg_")) (cons (ios-uikit-dev (cat d "/dbg_")) (append leaf-cmds (list (cadr host-cmds) rl-cmd delta-cmd vm-cmd)))))
+         (dbg-cmds (cons (ios-uikit-host (cat d "/dbg_")) (cons (ios-uikit-dev (cat d "/dbg_")) (append leaf-cmds (list (cadr host-cmds) rl-cmd delta-cmd
+                                           (reload-host-cmd (list "--target" "aarch64-apple-ios" "--minos" "17.0") "am_reload_s" reload-o)
+                                           (reload-host-cmd (list "--target" "aarch64-apple-ios" "--minos" "17.0") "am_reload_auth_s" auth-o)
+                                           vm-cmd)))))
          (c-file (cat d "/fs_app.c"))
          (b-arm-o1 (cat d "/fs_arm_o1"))
          (b-arm-os (cat d "/fs_arm_os"))

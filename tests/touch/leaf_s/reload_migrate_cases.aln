@@ -1,7 +1,7 @@
 ;;; Drive the State-migration leaf am_reload_s_migrate directly over random AMSD schemas, AMST trees and defaults, with
 ;;; damaged bytes, forged pointers, small work budgets and full arenas. Each batch hashes every status, counter and
 ;;; result, and the whole arena after a success. The pinned digests come from the C code the leaf replaced
-;;; (am_reload.c of f16cbb0510) run by this same driver. test_reload_leaf_s.aln builds, links and mutates it.
+;;; (the C reload of f16cbb0510) run by this same driver. test_reload_leaf_s.aln builds, links and mutates it.
 ;;; Usage: reload_migrate_cases [dump | corpus FILE]. `corpus` records random cases for reload_replay.als.
 
 (extern-c c-migrate "am_reload_s_migrate"
@@ -14,7 +14,7 @@
 
 ;; Arena bytes; the next page is a guard.
 (def- room () -> i64 262144)
-;; Bytes of the migration block and its 64 frames, exactly as am_reload.c allocates them.
+;; Bytes of the migration block and its 64 frames, exactly as am_reload_s.als allocates them.
 (def- block () -> i64 6760)
 
 ;; Driver state: words rng, used, schema length, type count, node budget, value base, arena address and a spare, then

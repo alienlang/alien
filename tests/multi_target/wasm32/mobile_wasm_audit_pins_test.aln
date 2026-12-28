@@ -1,64 +1,11 @@
 #!/usr/bin/env alien-run
-;;; tests/multi_target/wasm32/mobile_wasm_audit_pins_test.aln -- The audited Wasm engine's recursion pins match their sources.
-;;;   ext/touch/web/build_wasm.aln refuses to build `alien_touch_vm.wasm` (and so the AlienPic Web/PWA bundle and
-;;;   tests/web/slice_w_wasm_test.aln) when a reviewed engine source no longer hashes to its `bound-sources` pin
-;;;   ("wasm audit: re-audit recursion after changing <file>"). Only those Node/clang-driven builds ever read the pins, so
-;;;   a core change once left them stale on main unnoticed; this check needs neither and fails on the drift itself.
-;;;   It also checks that the stack audit accepts, after the stack restore, nothing but pure result code with a return, a
-;;;   trap or the end behind it.
+;;; tests/multi_target/wasm32/mobile_wasm_audit_pins_test.aln -- The stack audit of ext/touch/web/build_wasm.aln.
+;;;   It must accept, after the stack restore, nothing but pure result code with a return, a trap or the end behind it.
+;;;   It needs no pinned source hash, because it refuses every call cycle in the linked modules.
 ;;; Usage: build/alien-run --lib-dir lib tests/multi_target/wasm32/mobile_wasm_audit_pins_test.aln
 
 (import str :as s)
 (import sh :as sh)
-
-;; The `(def- bound-sources () (list (tuple FILE SHA256) ...))` form of the parsed build script, or nil.
-(def- find-pins-form ((forms any)) -> any
-  (cond
-    ((null forms) nil)
-    ((and (pairp (car forms)) (pairp (cdr (car forms))) (equal (str (nth 1 (car forms))) "bound-sources"))
-     (car forms))
-    (t (find-pins-form (cdr forms)))))
-
-;; True for a well-formed pin item: exactly `(tuple FILE SHA256)` with two string literals. A dotted or longer list,
-;; another head or a computed value is malformed.
-(def- pin-item-p ((it any)) -> bool
-  (and (pairp it) (symbolp (car it)) (equal (str (car it)) "tuple")
-       (pairp (cdr it)) (stringp (car (cdr it)))
-       (pairp (cdr (cdr it))) (stringp (car (cdr (cdr it)))) (null (cdr (cdr (cdr it))))))
-
-;; `(file . sha256)` pairs of the `(tuple FILE SHA256)` items after the `list` head, in order. A malformed item (or a
-;; dotted tail) becomes `(nil . item)`, which `check-pins` counts as a failure instead of dropping it.
-(def- pin-pairs ((items any) (acc any)) -> any
-  (cond
-    ((null items) (reverse acc))
-    ((not (pairp items)) (reverse (cons (cons nil items) acc)))
-    (t (let ((it (car items)))
-         (pin-pairs (cdr items) (cons (if (pin-item-p it) (cons (nth 1 it) (nth 2 it)) (cons nil it)) acc))))))
-
-;; Lowercase hex of the bytes of `b`.
-(def- hex ((b str) (i i64) (acc any)) -> str
-  (if (fx>= i (len b))
-    (bytes-concat (reverse acc))
-    (let ((v (byte b i)))
-      (hex b (fx+ i 1) (cons (sub "0123456789abcdef" (fxand v 15) (fx+ (fxand v 15) 1))
-                             (cons (sub "0123456789abcdef" (fxshr v 4) (fx+ (fxshr v 4) 1)) acc))))))
-
-;; Count the pins whose source hashes differ and the malformed items, printing a PASS or FAIL line for each.
-(def- check-pins ((pins any) (fails i64)) -> i64 (!io !fs-ro)
-  (cond
-    ((null pins) fails)
-    ((null (car (car pins)))
-     (progn
-       (print (cat "  [FAIL] malformed bound-sources entry " (str (cdr (car pins))) ": expected (tuple FILE SHA256)"))
-       (check-pins (cdr pins) (fx+ fails 1))))
-    (t
-     (let* ((p (car pins))
-            (path (cat "ext/touch/core/" (car p)))
-            (got (hex (sha256 (read-file path)) 0 nil))
-            (ok (equal got (cdr p))))
-       (print (cat (if ok "  [PASS] " "  [FAIL] ") path " matches its bound-sources pin"
-                   (if ok "" (cat " (pinned " (cdr p) ", now " got "): re-audit its recursion, then update the pin"))))
-       (check-pins (cdr pins) (if ok fails (fx+ fails 1)))))))
 
 ;; What the build script lets follow the restore, and the same list without the trap (0) and the three integer width
 ;; conversions (167, 172, 173), which leave only a return and code that computes its value.
@@ -132,14 +79,9 @@
             (print (cat "  " (s/trim (cat (at r 1) (at r 2)))))
             (if (= (at r 0) 0) 0 1)))))))
 
-;; Entry point: parse the build script, require at least one pin, check every pinned source, then the audit itself.
+;; Entry point: check the audit of the build script.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((_h (print "=== Audited Wasm engine recursion pins (ext/touch/web/build_wasm.aln bound-sources) ==="))
-         (form (find-pins-form (parse-lisp (read-file "ext/touch/web/build_wasm.aln"))))
-         (body (if (null form) nil (nth (fx- (length form) 1) form)))
-         (pins (if (and (pairp body) (equal (str (car body)) "list")) (pin-pairs (cdr body) nil) nil))
-         (fails (+ (if (null pins) 1 (check-pins pins 0))
-                   (check-restore-clause (read-file "ext/touch/web/build_wasm.aln")))))
-    (if (null pins) (print "  [FAIL] no bound-sources pins found in ext/touch/web/build_wasm.aln") nil)
-    (print (cat "=== mobile_wasm_audit_pins_test: PINS=" (str (length pins)) " FAIL=" (str fails) " ==="))
-    (if (fx= fails 0) 0 1)))
+  (print "=== Wasm stack audit (ext/touch/web/build_wasm.aln) ===")
+  (let ((fails (check-restore-clause (read-file "ext/touch/web/build_wasm.aln"))))
+    (print (cat "=== mobile_wasm_audit_pins_test: FAIL=" (str fails) " ==="))
+    (if (= fails 0) 0 1)))

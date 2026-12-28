@@ -5,6 +5,7 @@
 (import result :as r)
 (import deflate :as deflate)
 (import wasm_diet :as diet)
+(import touch.layout_build :only (reload-size-abi))
 
 ;; Construct the runtime vector that represents a typed tuple.
 (defmacro tuple (&rest items) (cons 'vec items))
@@ -270,10 +271,20 @@
     (need (and (= (fxand last 64) 0) (<= (at x 0) 262144)) "invalid stack constant")
     (at x 0)))
 
-;; Each linked C function has zero or one constant entry frame. Leaf red-zone
+;; Skip the widening of pointer and size parameters that an Alien-S leaf does before it takes its frame: any number of
+;; local.get, i64.extend_i32_u, local.set.
+(def- skip-widening ((b str) (p i64)) -> i64
+  (if (not (= (byte b p) 32)) p
+    (let ((wide (at (instruction b p) 3)))
+      (if (not (= (byte b wide) 173)) p
+        (let ((store (at (instruction b wide) 3)))
+          (if (= (byte b store) 33) (skip-widening b (at (instruction b store) 3)) p))))))
+
+;; Each linked function has zero or one constant entry frame. Leaf red-zone
 ;; frames use the same subtraction but omit the global set.
-(def- prologue ((b str) (p i64)) -> (tuple i64 i64 i64 i64)
-  (if (not (= (byte b p) 35)) (tuple 0 -1 p 0)
+(def- prologue ((b str) (start i64)) -> (tuple i64 i64 i64 i64)
+  (let ((p (skip-widening b start)))
+  (if (not (= (byte b p) 35)) (tuple 0 -1 start 0)
     (let* ((g (instruction b p)) (k (instruction b (at g 3)))
            (subop (instruction b (at k 3))) (local (instruction b (at subop 3)))
            (size (stack-constant b (at k 1))) (q (at local 3)))
@@ -283,7 +294,7 @@
         (let ((write (instruction b q)))
           (need (and (= (at local 0) 34) (= (at write 1) 0)) "invalid stack prologue store")
           (tuple size (at local 1) (at write 3) 1))
-        (tuple size (at local 1) q 0)))))
+        (tuple size (at local 1) q 0))))))
 
 ;; Account for all calls and reject stack pointer accesses outside the
 ;; recognized entry and restore sequences. The frame local must stay fixed.
@@ -441,23 +452,10 @@
       (bodies code (at item 1) (- n 1) types ft table
               (cons (tuple (at frame 0) (map-keys edges)) out) names proofs (at cw 0) (at cw 1)))))
 
-;; Recursive self edges are exceptional. The linked function must belong to a
-;; reviewed core revision (see bound-sources). Counts include the guard-failure frame.
+;; Recursive self edges are exceptional, and no linked function has one: state migration, equality and the codec value
+;; walks use explicit stacks. Give a new one its number of frames here, with the one that fails the depth guard.
 (def- recursion-frames ((name str)) -> i64
   (error (cat "wasm audit: unaudited recursive edge: " name)))
-
-;; Pin the traversal proofs, not compiler-dependent disassembly. Re-review the
-;; depth constants, increment and guard order before updating these digests (including when adopting the UI profile core).
-;; State migration, equality and the codec value walks use explicit stacks (am_reload.c stops at 64 levels).
-(def- bound-sources () -> (list (tuple str str))
-  (list (tuple "am_reload.c" "c4346d2fd591a06d338302b1279e8d1a71e1d9492d67c444789d5bb6810a59ec")))
-
-;; Reject unreviewed source drift before relying on any finite recursion bound.
-(def- check-bound-sources ((core str) (pins (list (tuple str str)))) -> bool !fs-ro
-  (if (null pins) t
-    (let* ((pin (car pins)) (name (at pin 0)) (bytes (read-file (cat core "/" name))))
-      (need (equal (s/bytes-to-hex (sha256 bytes)) (at pin 1)) (cat "re-audit recursion after changing " name))
-      (check-bound-sources core (cdr pins)))))
 
 ;; Calculate longest simultaneous native frame usage on the collapsed graph.
 ;; Only witnessed self recursion is bounded; all other cycles fail.
@@ -704,7 +702,8 @@
 ;; copy's path.
 (def- with-records ((core str) (tmp str) (file str)) -> str (!fs !fs-ro)
   (let ((src (cat tmp "/" file)))
-    (write-file src (cat (read-file (cat core "/am_layouts.als")) "\n" (read-file (cat core "/" file))))
+    (write-file src (cat (read-file (cat core "/am_layouts.als")) "\n"
+                         (reload-size-abi (read-file (cat core "/" file)) "wasm32-none")))
     src))
 
 ;; Both VM variants and the AOT-only core require these hidden integer kernels. The runtime leaf is built at -O1: -Os
@@ -752,10 +751,12 @@
           (core-leaf alien core tmp "am_runtime_leaf_s") (core-leaf alien core tmp "am_ambp_stream")
           (core-leaf alien (cat repo "/lib/touch") tmp "am_core_leaf_s"))))
 
-;; Dev-only AMDP and State-migration kernels must not enter the release or AOT-core links.
+;; Dev-only reload objects must not enter the release or AOT-core links. No Wasm build takes am_reload_auth_s.als.
 (def- reload-leaves ((alien str) (core str) (tmp str)) -> (list str) (!exec !fs !fs-ro)
-  (let ((repo (sh/dirname (sh/dirname (sh/dirname core)))))
-    (list (core-leaf alien core tmp "am_reload_leaf_s")
+  (let ((repo (sh/dirname (sh/dirname (sh/dirname core)))) (obj (cat tmp "/am_reload_s.o")))
+    (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--allow-extern-c" "--verify-ir"
+                   "--file" (with-records core tmp "am_reload_s.als") "--out-obj" obj))
+    (list obj (core-leaf alien core tmp "am_reload_leaf_s")
           (core-leaf alien (cat repo "/lib/touch") tmp "am_core_reload_leaf_s"))))
 
 ;; Stage the build privately and publish only after all gates pass.
@@ -764,8 +765,7 @@
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
          ;; Without inlining, release C is smaller, as in the AOT core.
          (outline (if dev nil (list "-mllvm" "-inline-threshold=0")))
-         (core-eng (if dev (list "am_runtime.c" "am_reload.c")
-                     (list "am_runtime.c")))
+         (core-eng (list "am_runtime.c"))
          (aux-eng nil)
          (core-src (prefix-names (cat core "/") core-eng))
          (aux-src (cons (cat web "/am_wasm_exports.c") (prefix-names (cat core "/") aux-eng)))
@@ -778,7 +778,6 @@
          (aux-flags (append base-flags (list "-Oz" "-flto")))
          (file (if dev "alien_touch_vm_dev.wasm" "alien_touch_vm.wasm"))
          (wasm (cat tmp "/" file)))
-    (check-bound-sources core (bound-sources))
     (let* ((leaves (append (web-leaves alien web tmp) (vm-leaves alien core tmp) (core-leaves alien core tmp)
                            (if dev (reload-leaves alien core tmp) nil)))
            (_ (check-layout-pins core-flags core tmp))
@@ -794,7 +793,6 @@
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                             "--strip-debug" "--compress-relocations" "--merge-data-segments"
                             "--lto-O3" "-o" wasm) objects)))
-  (check-bound-sources core (bound-sources))
   ;; The linked module and the final one pass the same audit, and check-shrunk compares them. Function names and indexes stay, so a trap names the same functions. Dev builds skip the search, because
   ;; they are rebuilt on every edit.
   (let* ((audited (read-file wasm))
@@ -853,7 +851,6 @@
                       "-DALIEN_TOUCH_RELEASE" "-DAM_WASM_AOT_ONLY" (cat "-I" core) (cat "-I" tmp)))
          (file "alien_touch_core.wasm")
          (wasm (cat tmp "/" file)))
-    (check-bound-sources core (bound-sources))
     (core-leaves alien core tmp)
     (web-leaves alien web tmp)
     (check-layout-pins flags core tmp)
@@ -874,8 +871,7 @@
                        (append (prefix-names "--export=am_rt_" (without "mk_effect" (rt-names (rt-exports)))) objects))))
     (check-aot-link-map (cat tmp "/aot_core.map"))
     (check-aot-exports (read-file wasm))
-    (check-bound-sources core (bound-sources))
-    ;; This module has no audit of its own, only the source pins, so check-shrunk ties its bytes to the linked ones. Names
+    ;; This module has no audit of its own, so check-shrunk ties its bytes to the linked ones. Names
     ;; are read before they are dropped.
     (let* ((linked (read-file wasm)) (names (name-map (get-or (sections linked 8 (map)) 0 "") 0))
            (named (witnessed (map-keys names) names (map-merge (hot-functions) (linked-witnesses))))

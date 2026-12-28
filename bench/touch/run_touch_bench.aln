@@ -218,10 +218,11 @@
 ;; Build the iOS adapter's dependencies with their original optimization levels.
 (def- build-ios-leaves ((alien str) (tgt str) (dir str) (rows (list (list str)))) -> bool (!io !exec)
   (if (null rows) t
-    (let* ((row (car rows)) (stem (car row)) (src (if (equal stem "am_ambp_stream") "ext/touch/core/am_ambp_stream.als"
-                 (cat (cadr row) "/" stem "_leaf_s" (if (member stem '("am_layout" "am_reload" "am_codec" "am_reconcile" "am_rt" "am_vm" "am_runtime")) ".als" ".aln")))))
+    (let* ((row (car rows)) (stem (car row)) (host (s/ends-with stem "_s"))
+           (whole (or host (equal stem "am_ambp_stream")))
+           (src (cat (cadr row) "/" stem (if whole "" "_leaf_s") (if (or whole (member stem '("am_layout" "am_reload" "am_codec" "am_reconcile" "am_rt" "am_vm" "am_runtime"))) ".als" ".aln"))))
       (and (sc-anim-build src (layout-build/args "." (list alien "--alien-s" "--hidden" "--target" tgt (nth 2 row) "--verify-ir"
-                                   "--file" src "--out-obj" (cat dir "/" stem "_leaf_s.o"))))
+                                   "--file" src "--out-obj" (cat dir "/" stem (if host ".o" "_leaf_s.o")))))
            (build-ios-leaves alien tgt dir (cdr rows))))))
 
 ;; Return the iOS leaf object only after all the adapter's dependencies build, with the iOS host objects beside it.
@@ -231,7 +232,8 @@
              (build-ios-leaves (host-alien) tgt out-dir
                '(("am_ios" "lib/touch" "-O2") ("am_core" "lib/touch" "-O2") ("am_core_aot" "lib/touch" "-O2")
                  ("am_core_reload" "lib/touch" "-O2") ("am_layout" "ext/touch/core" "-O2") ("am_reconcile" "ext/touch/core" "-O2")
-                 ("am_reload" "ext/touch/core" "-Os") ("am_vm" "ext/touch/core" "-O2") ("am_codec" "ext/touch/core" "-Os")
+                 ("am_reload" "ext/touch/core" "-Os") ("am_reload_s" "ext/touch/core" "-O2")
+                 ("am_reload_auth_s" "ext/touch/core" "-O2") ("am_vm" "ext/touch/core" "-O2") ("am_codec" "ext/touch/core" "-Os")
                  ("am_rt" "ext/touch/core" "-Os") ("am_runtime" "ext/touch/core" "-O2") ("am_ambp_stream" "ext/touch/core" "-Os"))))
       (progn (ib/build-host (host-alien) "." (list "--target" tgt) out-dir ".o" t) (cat out-dir "/am_ios_leaf_s.o")) nil)))
 
@@ -250,9 +252,10 @@
         (cat (sh/dirname leaf-o) "/am_runtime_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_ambp_stream_leaf_s.o")))
 
-;; Core C sources plus the hot-reload helper (NOT linked in release builds).
+;; Core C sources plus the hot-reload objects (NOT linked in release builds).
 (def- core-c-srcs-dev ((leaf-o str)) -> (list str)
-  (append (list "ext/touch/core/am_reload.c" (cat (sh/dirname leaf-o) "/am_ios_host_dev.o") (cat (sh/dirname leaf-o) "/am_core_reload_leaf_s.o")
+  (append (list (cat (sh/dirname leaf-o) "/am_reload_s.o") (cat (sh/dirname leaf-o) "/am_reload_auth_s.o")
+                (cat (sh/dirname leaf-o) "/am_ios_host_dev.o") (cat (sh/dirname leaf-o) "/am_core_reload_leaf_s.o")
                 (cat (sh/dirname leaf-o) "/am_reload_leaf_s.o"))
           (core-c-srcs leaf-o)))
 
@@ -275,7 +278,7 @@
           (progn (print (cat "[engine] FAILED " (car srcs) ": " (at res 2))) nil))))))
 
 ;; Compile the C11 engine, its leaves and the mock iOS host adapter once for all drivers of one configuration. The
-;; release engine never links am_reload.c (verified by audit-release-symbols in Wave 2 tests). Returns nil when clang is
+;; release engine never links a reload object (verified by audit-release-symbols in Wave 2 tests). Returns nil when clang is
 ;; missing or a compile fails.
 (def- engine-objs ((p Pre) (out-dir str) (release bool)) -> (list str) (!io !exec !fs-ro)
   (let ((clang-bin (Pre-clang p)))

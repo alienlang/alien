@@ -356,29 +356,23 @@
       (driver "native" "codec_driver.aln" (list "--target" target) drv))
     (list cases probe core drv)))
 
-;; Compile C sources with the same warnings and profile.
-(def- cc-objs-loop ((cc (list str)) (dir str) (flags (list str)) (paths (list str)) (out (list str)))
-  -> (list str) (!exec !fs-ro)
-  (if (null paths) (reverse out)
-    (let* ((p (car paths)) (o (cat dir "/" (sh/basename p) ".o")))
-      (exact 0 p (append (append cc (list "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
-                               "-fdata-sections" "-ffunction-sections" "-Iext/touch/core")) flags
-                         (list "-c" p "-o" o)))
-      (cc-objs-loop cc dir flags (cdr paths) (cons o out)))))
-
-;; Everything but the leaf for residue_driver.aln, which calls it and the HMAC of am_reload.c through machine code. That
-;; code reads stack memory without an owner, so this program stays away from the memory tools.
-(def- residue-objs ((cc (list str)) (flags (list str)) (out str) (target str)) -> (list str) (!exec !fs !fs-ro)
+;; Everything but the leaf for residue_driver.aln, which calls it and the HMAC of am_reload_auth_s.als through machine
+;; code. That code reads stack memory without an owner, so this program stays away from the memory tools.
+(def- residue-objs ((out str) (target str)) -> (list str) (!exec !fs !fs-ro)
   (if (not (sh/mkdir-p out)) (error (cat "cannot create codec output directory: " out)) nil)
-  (let ((probe (cat out "/probe.o")) (look (cat out "/look.o")) (reload (cat out "/reload.o")))
+  (let ((probe (cat out "/probe.o")) (look (cat out "/look.o")) (reload (cat out "/reload.o"))
+        (auth (cat out "/auth.o")) (stub (cat out "/stub.o")))
     (leaf (cat (drivers) "/codec_probe.als") probe target "-Os" nil)
     (leaf "ext/touch/core/am_reload_leaf_s.als" reload target "-Os" nil)
+    (leaf "ext/touch/core/am_reload_auth_s.als" auth target "-O2" nil)
+    ;; The handshake can start a reload, which no case here does.
+    (leaf "tests/touch/c11/reload/reload_stub.als" stub target "-Os" nil)
     (oa/need-absent (list look))
     (exact 0 "codec residue code"
       (list "build/alien" "--alien-s" "--hidden" "--allow-extern-c" "--target" target "-Os" "--file"
             (cat (drivers) "/native/" (if (s/starts-with target "aarch64") "a64" "x64") "_look.als") "--out-obj" look))
     (let ((drv (driver "native" "residue_driver.aln" (list "--target" target) (cat out "/driver.o"))))
-      (cc-objs-loop cc out flags (list "ext/touch/core/am_reload.c") (list probe look reload drv)))))
+      (list probe look reload auth stub drv))))
 
 ;; Link the complete driver; a failed link is not a dead mutant.
 (def- wasm-run ((ld str) (node str) (js str) (out str) (objects (list str)) (status i64)) -> str (!fs-ro !exec)
@@ -597,18 +591,17 @@
     0))
 
 ;; AArch64 enters main directly and calls Linux without a libc, so no target sysroot is needed.
-(def- qemu-check ((cc (list str)) (dir str) (source str)) -> i64 (!exec !fs !fs-ro !io !actors !try)
+(def- qemu-check ((dir str) (source str)) -> i64 (!exec !fs !fs-ro !io !actors !try)
   (let ((qemu (sh/find-qemu-aarch64)) (ld (oa/find-tool "ld.lld")))
     (if (or (null qemu) (null ld))
       (progn (print (cat "[SKIP] codec AArch64: " (if (null qemu) "qemu-aarch64" "ld.lld") " not found")) 1)
       (let* ((out (cat dir "/qemu")) (objs (support-objs out "aarch64-linux")) (obj (cat out "/leaf.o"))
-             (process (cat out "/process.o")) (pages (cat out "/pages.o"))
-             (flags (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-Os" "-fPIC")))
+             (process (cat out "/process.o")) (pages (cat out "/pages.o")))
         (leaf source obj "aarch64-linux" "-Os" (list "--emit-leaf-sigs"))
         (leaf (cat (drivers) "/native/a64_process.als") process "aarch64-linux" "-Os" (list "--allow-syscall"))
         (leaf (cat (drivers) "/native/a64_pages.als") pages "aarch64-linux" "-Os" (list "--allow-syscall"))
         (let ((linker (list ld "-static" "--gc-sections" "-e" "main" process pages))
-              (look (residue-objs cc flags (cat out "/residue") "aarch64-linux")) (o2 (cat out "/leaf-O2.o")))
+              (look (residue-objs (cat out "/residue") "aarch64-linux")) (o2 (cat out "/leaf-O2.o")))
           (link-run linker objs obj (cat out "/codec-test") (list qemu) 0 "QEMU parity")
           (leaf source o2 "aarch64-linux" "-O2" nil)
           (link-run linker look obj (cat out "/residue-Os") (list qemu) 0 "QEMU residue at -Os")
@@ -643,7 +636,7 @@
          (obj (cat dir "/host/leaf-Os.o")) (bin (cat dir "/host/codec-test"))
          (linker (append cc (list "-Wl,--gc-sections"))) (vg (sh/which "valgrind"))
          (cases (mutants)) (left (residue-mutants target))
-         (look (residue-objs cc (list "-O2" "-fPIC") (cat dir "/residue") target)))
+         (look (residue-objs (cat dir "/residue") target)))
     (leaf source o2-obj target "-O2" nil)
     (link-run linker objs o2-obj (cat bin "-O2") nil 0 "host -O2 parity")
     (link-run linker look o2-obj (cat dir "/residue/O2") nil 0 "host residue at -O2")
@@ -667,7 +660,7 @@
            (progn
              (print "[SKIP] codec AArch64 and Wasm32 parity: clang not found")
              2)
-           (+ (qemu-check clang dir source) (wasm-check dir source)))))))
+           (+ (qemu-check dir source) (wasm-check dir source)))))))
 
 ;; The leaf_obj_audit targets.
 (def- targets () -> (list str)

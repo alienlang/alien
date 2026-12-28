@@ -71,6 +71,12 @@
                   (str (- (sys-time-ns) start2)) "}")))
     t))
 
+;; Compile one of the two reload leaves that call the C runtime, for a debug build.
+(def- sim-reload-leaf ((ctx Tools) (alien str) (name str) (obj str)) -> str (!exec !fs-ro)
+  (checked (timed-command (Tools-timeout-bin ctx) "60"
+             (layout-build/args "." (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0" "-O2"
+                                          "--verify-ir" "--file" (cat "ext/touch/core/" name ".als") "--out-obj" obj)))))
+
 ;; Link the real SDK host, never the Linux stub. Exercise the release link too.
 ;; Hides internal Typed Alien-S `_am_ios_s_*` symbols via Mach-O `ld -r -arch arm64 -unexported_symbol`. The app object still has to find
 ;; the host's hidden constructor, its link anchor, so other hidden symbols stay what they are.
@@ -99,6 +105,8 @@
          (rt-leaf-o (cat (Tools-out ctx) "/am_rt_leaf_s_" tag ".o"))
          (rl-leaf-o (cat (Tools-out ctx) "/am_core_reload_leaf_s_" tag ".o"))
          (delta-o (cat (Tools-out ctx) "/am_reload_leaf_s_" tag ".o"))
+         (reload-o (cat (Tools-out ctx) "/am_reload_s_" tag ".o"))
+         (auth-o (cat (Tools-out ctx) "/am_reload_auth_s_" tag ".o"))
          (host-o (cat (Tools-out ctx) "/AMUIKitHost_" tag ".o"))
          (comb-o (cat (Tools-out ctx) "/am_ios_host_combined_" tag ".o"))
          (alien (if (sh/file-p "build/alien") "build/alien" (need "alien")))
@@ -187,6 +195,8 @@
                          (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
                                "-Os" "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als"
                                "--out-obj" delta-o)))))
+         (_ (if release nil
+              (progn (sim-reload-leaf ctx alien "am_reload_s" reload-o) (sim-reload-leaf ctx alien "am_reload_auth_s" auth-o))))
          (abi-os (ib/build-host alien "." (list "--target" "aarch64-apple-ios-sim" "--minos" "17.0") (Tools-out ctx) (cat "_" tag ".o")
                    (not release)))
          ;; AMUIKitHost.m calls hidden `_am_ios_s_*` leaves too, so it joins the host objects before they are hidden.
@@ -202,7 +212,7 @@
                                      (cat uikit-host "uikit_host.o") (cat uikit-host "uikit_host_symbols.o") leaf-o)
                                abi-os (if release nil (list dev-o))))))
          (src (append (list stream-o)
-                      (if release nil (list "ext/touch/core/am_reload.c" rl-leaf-o delta-o sim-symbols-o projection-o))
+                      (if release nil (list reload-o auth-o rl-leaf-o delta-o sim-symbols-o projection-o))
                       (list "ext/touch/core/am_runtime.c"
                             core-leaf-o aot-leaf-o anim-leaf-o layout-leaf-o rec-leaf-o codec-leaf-o rt-leaf-o runtime-leaf-o vm-leaf-o
                             comb-o uikit-leaf-o nsv-o node-o app-o symbols-o))))

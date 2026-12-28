@@ -16,8 +16,7 @@
 
   ;; Keep the C11 kernel list explicit so unrelated files cannot enter a gate.
   (def core-srcs () -> (list str)
-    (list "ext/touch/core/am_reload.c"
-          "ext/touch/core/am_runtime.c"))
+    (list "ext/touch/core/am_runtime.c"))
 
   ;; Return the Java host sources in deterministic compiler order.
   (def java-srcs () -> (list str)
@@ -481,7 +480,17 @@
                 "--file" "ext/touch/core/am_rt_leaf_s.als" "--out-obj" rt-abi)))
       (list o ao lo rec co rt-abi rt stream)))
 
-  ;; Compile the dev-only authentication and delta validation leaves once per scratch dir.
+  ;; Compile one dev-only reload object that calls the C runtime.
+  (def- reload-host-obj ((dir str) (stem str)) -> str (!io !exec !fs-ro)
+    (let ((o (cat dir "/" stem ".o")))
+      (if (sh/file-p o) o
+        (progn
+          (run (cat "Compile Typed Alien-S " stem)
+            (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
+                  "--file" (cat "ext/touch/core/" stem ".als") "--out-obj" o)))
+          o))))
+
+  ;; Compile the dev-only reload leaves and the two objects that call the C runtime once per scratch dir.
   (def- core-reload-leaf-objs ((dir str)) -> (list str) (!io !exec !fs-ro)
     (let ((auth (cat dir "/am_core_reload_leaf_s.o")) (delta (cat dir "/am_reload_leaf_s.o")))
       (if (sh/file-p auth) nil
@@ -492,7 +501,7 @@
         (run "Compile AMDP Typed Alien-S leaf"
           (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-Os" "--verify-ir"
                 "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta)))
-      (list auth delta)))
+      (list auth delta (reload-host-obj dir "am_reload_s") (reload-host-obj dir "am_reload_auth_s"))))
 
   ;; Compile the animation engine once per scratch dir for the host.
   (def anim-obj ((dir str)) -> str (!io !exec !fs-ro)
@@ -522,16 +531,20 @@
   (def core-rel-link ((dir str)) -> (list str) (!io !exec !fs-ro)
     (append (core-srcs) (cons (vm-leaf-obj dir) (core-leaf-objs dir))))
 
-  ;; Strip the dev-only reload leaf and iOS host objects from a dev link list before a -DALIEN_TOUCH_RELEASE link.
+  ;; True for a dev-only reload object of core-reload-leaf-objs.
+  (def- reload-obj-p ((path str)) -> bool
+    (or (s/ends-with path "_reload_leaf_s.o") (s/ends-with path "/am_reload_s.o") (s/ends-with path "/am_reload_auth_s.o")))
+
+  ;; Strip the dev-only reload and iOS host objects from a dev link list before a -DALIEN_TOUCH_RELEASE link.
   (def release-srcs ((srcs (list str))) -> (list str)
     (cond ((null srcs) nil)
-          ((or (s/ends-with (car srcs) "_reload_leaf_s.o") (s/ends-with (car srcs) "_host_dev.o")) (release-srcs (cdr srcs)))
+          ((or (reload-obj-p (car srcs)) (s/ends-with (car srcs) "_host_dev.o")) (release-srcs (cdr srcs)))
           (t (cons (car srcs) (release-srcs (cdr srcs))))))
 
-  ;; AOT-only hosts omit am_reload.c, its dev leaves and the bytecode VM object.
+  ;; AOT-only hosts omit the dev reload objects and the bytecode VM object.
   (def aot-only-srcs ((srcs (list str))) -> (list str)
     (cond ((null srcs) nil)
-          ((or (equal (car srcs) "ext/touch/core/am_reload.c") (s/ends-with (car srcs) "/am_vm_leaf_s.o"))
+          ((or (reload-obj-p (car srcs)) (s/ends-with (car srcs) "/am_vm_leaf_s.o"))
            (aot-only-srcs (cdr srcs)))
           (t (cons (car srcs) (aot-only-srcs (cdr srcs))))))
 
@@ -607,8 +620,7 @@
   ;; Every core, iOS and Android C11 translation unit as (source extra-flag...).
   ;; The JNI bridge uses its compile-only shim so no JDK is needed.
   (def- warning-units () -> (list (list str))
-    (list (list "ext/touch/core/am_reload.c")
-          (list "ext/touch/core/am_runtime.c")
+    (list (list "ext/touch/core/am_runtime.c")
           (list "tests/touch/touch_test_abi.c" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_IOS"
                 "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_POSIX")
           (list "ext/touch/android/am_jni_bridge.c" "-DALIEN_TOUCH_ANDROID_SHIM")))

@@ -463,6 +463,7 @@
          (rt-o (cat dir "/am_rt_leaf_s.o"))
          (rl-o (cat dir "/am_core_reload_leaf_s.o"))
          (delta-o (cat dir "/am_reload_leaf_s.o"))
+         (reload-o (cat dir "/am_reload_s.o"))
          (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
          (jni-map (cat dir "/alien_touch_jni.map"))
          (_map (write-file jni-map (android-jni-map t)))
@@ -483,7 +484,9 @@
                                     "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))
                          (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
                                     "--android-api" "29" "-Os" "--verify-ir"
-                                    "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o))))))
+                                    "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o))
+                         (run (layout-build/args "." (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29" "-O2"
+                                    "--verify-ir" "--file" "ext/touch/core/am_reload_s.als" "--out-obj" reload-o)))))))
          (args
            (append (list cc "-shared" "-fPIC" "-mno-outline-atomics" "-Wl,-z,max-page-size=16384"
                          "-Wl,--no-undefined" "-ffunction-sections" "-fdata-sections"
@@ -496,7 +499,7 @@
                          (cat dir "/am_ambp_stream.o") "-o" lib))))
     (cond
       ((not ok-leaf) nil)
-      ((not release) (and (run (append args (list "ext/touch/core/am_reload.c" rl-o delta-o))) (library-ok lib out)))
+      ((not release) (and (run (append args (list reload-o rl-o delta-o))) (library-ok lib out)))
       (t
        (match (aot/aot-compile-src src "am_aot")
          ((aot/AotErr code msg) (progn (fail (cat "APK AOT (" (str code) "): " msg)) nil))

@@ -1700,12 +1700,12 @@
          (ios-audited (provenancesummary-ios-audited prov))
          (note0 (cond
                   ((and aot-wall aot-perf)
-                   (cat "Linux x86-64 wall-time runs, load-independent hardware retired instructions (perf stat -x , -e instructions:u), and stripped ELF release sizes were all captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting am_reload.c)"
+                   (cat "Linux x86-64 wall-time runs, load-independent hardware retired instructions (perf stat -x , -e instructions:u), and stripped ELF release sizes were all captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting the reload objects)"
                      (if (equal hosts "")
                        ". The method text of these inputs does not record which host program each row links."
                        ". The C11 programs hold the generated module and its engine and no host code, so their rows are not directly comparable with the Swift rows, which include an app-only first-frame host, or with older C11 rows, which include a host. The Kotlin rows still contain the parity driver and are not comparable with the others.")))
                   (aot-perf
-                   "Linux x86-64 wall-time runs did not establish -DALIEN_TOUCH_AOT_ONLY provenance; load-independent hardware retired instructions (perf stat -x , -e instructions:u) and stripped ELF release sizes were captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting am_reload.c).")
+                   "Linux x86-64 wall-time runs did not establish -DALIEN_TOUCH_AOT_ONLY provenance; load-independent hardware retired instructions (perf stat -x , -e instructions:u) and stripped ELF release sizes were captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting the reload objects).")
                   (aot-wall
                    "Linux x86-64 wall-time runs used -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections; Linux perf/ELF inputs did not establish -DALIEN_TOUCH_AOT_ONLY provenance.")
                   (t

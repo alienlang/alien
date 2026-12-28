@@ -48,7 +48,14 @@
 
 ;; Return explicit C11 AlienTouch core source files.
 (def- touch-core-srcs () -> (list str)
-  (list "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"))
+  (list "ext/touch/core/am_runtime.c"))
+
+;; Compile a reload object that calls the C runtime, once per scratch directory.
+(def- reload-host-build ((stem str) (obj str)) -> i64 (!io !exec !fs-ro)
+  (if (sh/file-p obj) 0
+    (run (cat "Compile Typed Alien-S " stem)
+      (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
+            "--file" (cat "ext/touch/core/" stem ".als") "--out-obj" obj)))))
 
 ;; Compile the iOS host, its leaf, the core runtime and VM leaves once per scratch directory.
 (def- ios-adapter ((dir str)) -> (list str) (!io !exec !fs-ro)
@@ -56,6 +63,7 @@
         (ao (cat dir "/am_core_aot_leaf_s.o")) (ro (cat dir "/am_core_reload_leaf_s.o"))
         (lo (cat dir "/am_layout_leaf_s.o")) (delta (cat dir "/am_reload_leaf_s.o"))
         (rec (cat dir "/am_reconcile_leaf_s.o"))
+        (host (cat dir "/am_reload_s.o")) (auth (cat dir "/am_reload_auth_s.o"))
         (vo (cat dir "/am_vm_leaf_s.o")) (codec (cat dir "/am_codec_leaf_s.o"))
         (runtime (cat dir "/am_runtime_leaf_s.o")) (stream (cat dir "/am_ambp_stream.o"))
         (rt (cat dir "/am_rt_leaf_s.o")))
@@ -88,6 +96,8 @@
       (run "Compile AMDP Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"
               "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta)))
+    (reload-host-build "am_reload_s" host)
+    (reload-host-build "am_reload_auth_s" auth)
     (if (sh/file-p rec) nil
       (run "Compile reconcile Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
@@ -114,7 +124,7 @@
         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"
               "--file" "ext/touch/core/am_rt_leaf_s.als" "--out-obj" rt)))
     (append (ib/build-host "build/alien" "." (list "--target" (host-alien-target)) dir ".o" t)
-            (list o co ao ro lo rec delta vo codec rt runtime stream))))
+            (list o co ao ro lo rec delta host auth vo codec rt runtime stream))))
 
 ;; Compile one list of ext/ml_mobile C units to wasm32-unknown-unknown -msimd128 objects.
 (def- compile-ml-wasm-objs ((clang str) (opt str) (srcs (list str)) (dir str) (acc (list str)))

@@ -5,12 +5,15 @@
   (import touch.layout_build :as layout-build)
   (import sh :as sh)
   (import valgrind_support :as vgs)
-  (export core-srcs shell run-labeled run-valgrind compile-probe-and-leaves)
+  (export core-srcs shell run-labeled run-valgrind compile-probe-and-leaves reload-host-objs)
 
   ;; Core C11 sources linked into every VM/AOT parity probe (with the am_rt_leaf_s and am_vm_leaf_s objects built below).
   (def core-srcs () -> (list str)
-    (list "ext/touch/core/am_reload.c"
-          "ext/touch/core/am_runtime.c"))
+    (list "ext/touch/core/am_runtime.c"))
+
+  ;; The reload objects that call the C runtime, which compile-probe-and-leaves puts beside delta-o.
+  (def reload-host-objs ((delta-o str)) -> (list str)
+    (list (cat delta-o ".host.o") (cat delta-o ".auth.o")))
 
   ;; Strip trailing CR/LF bytes from a single-line command stdout string.
   (def- strip-nl ((s str)) -> str
@@ -90,6 +93,16 @@
                    (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                          "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o))
                  0))
+           (fh (if with-reload
+                 (run-step quiet "am_reload_s build"
+                   (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                         "--file" "ext/touch/core/am_reload_s.als" "--out-obj" (car (reload-host-objs delta-o)))))
+                 0))
+           (fa (if with-reload
+                 (run-step quiet "am_reload_auth_s build"
+                   (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                         "--file" "ext/touch/core/am_reload_auth_s.als" "--out-obj" (car (cdr (reload-host-objs delta-o))))))
+                 0))
            (f7 (run-step quiet "am_vm_leaf_s build"
                  (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                        "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" vm-o)))
@@ -102,4 +115,4 @@
            (f10 (run-step quiet "am_runtime_leaf_s build"
                   (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                         "--file" "ext/touch/core/am_runtime_leaf_s.als" "--out-obj" runtime-o))))
-      (+ f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10))))
+      (+ f0 f1 f2 f3 f4 f5 f6 fh fa f7 f8 f9 f10))))

@@ -254,7 +254,7 @@
       0))
 
   ;; Migrate a State nested 40 and then 63 levels deep, the i59 being the last level allowed. Every level has its own frame
-  ;; in the block that am_reload.c hands to its leaf, so a block that is too short cannot pass.
+  ;; in the block that am_reload_s.als hands to its leaf, so a block that is too short cannot pass.
   (def- test-suite-6-deep ((depth i64)) -> i64 (!io !ffi)
     (let* ((old (dm/build-nested-mod depth 5 nil)) (new (dm/build-nested-mod depth 9 t)) (app (fc/c-am-create 0))
            (pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 16)))

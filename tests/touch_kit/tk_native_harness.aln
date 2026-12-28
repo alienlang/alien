@@ -27,7 +27,7 @@
 
   ;; Explicit freestanding C11 core sources linked by the touch_kit Pure-Alien drivers.
   (def- core-srcs () -> (list str)
-    (list "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"))
+    (list "ext/touch/core/am_runtime.c"))
 
   ;; Compile one Typed Alien-S hidden leaf object, failing fast on nonzero exit status.
   (def- build-leaf ((tgt str) (opt str) (src str) (out-obj str) (header str)) -> str (!io !exec)
@@ -47,7 +47,7 @@
         (cons (build-leaf tgt (at sp 0) (at sp 1) (cat dir "/" (at sp 2)) "")
               (build-leaves-loop tgt dir (cdr specs))))))
 
-  ;; Compile all 9 core/layout/reconcile/reload/vm/codec/runtime leaves plus am_native_service into dir.
+  ;; Compile all 9 core/layout/reconcile/reload/vm/codec/runtime leaves, the two reload objects and am_native_service into dir.
   (def- build-touch-leaves ((dir str)) -> (list str) (!io !exec)
     (let ((tgt (host-target)))
       (append
@@ -58,6 +58,8 @@
                 (vec "-O2" "ext/touch/core/am_reconcile_leaf_s.als" "am_reconcile_leaf_s.o")
                 (vec "-O2" "ext/touch/core/am_layout_leaf_s.als" "am_layout_leaf_s.o")
                 (vec "-Os" "ext/touch/core/am_reload_leaf_s.als" "am_reload_leaf_s.o")
+                (vec "-O2" "ext/touch/core/am_reload_s.als" "am_reload_s.o")
+                (vec "-O2" "ext/touch/core/am_reload_auth_s.als" "am_reload_auth_s.o")
                 (vec "-O2" "ext/touch/core/am_vm_leaf_s.als" "am_vm_leaf_s.o")
                 (vec "-Os" "ext/touch/core/am_codec_leaf_s.als" "am_codec_leaf_s.o")
                 (vec "-Os" "ext/touch/core/am_rt_leaf_s.als" "am_rt_leaf_s.o")

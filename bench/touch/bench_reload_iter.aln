@@ -6,7 +6,7 @@
 ;;; am_app_commit together, printing one `trial_ns=<ns>` line. Any failure exits non-zero.
 ;;; tests/touch/test_wave2_aot_reload.aln covers bad keys, replays and tampering.
 ;;;
-;;; run_touch_bench.aln compiles and links this file like bench_engine.aln, plus am_reload.c.
+;;; run_touch_bench.aln compiles and links this file like bench_engine.aln, plus the reload objects.
 ;;;
 ;;; Usage: bench-reload-iter <new_app.ambc> [--trials N]
 
