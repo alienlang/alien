@@ -1506,7 +1506,15 @@
       "tests/media/tile_suite/fixtures_mods/roi_oracle.aln"
       "tests/media/webp_vp8_enc/roundtrip_mods/formats_and_drift_chunked.aln"
       "tests/media/webp_vp8_enc/roundtrip_mods/formats_and_drift_formats.aln"
-      "tests/media/webp_vp8_enc/roundtrip_mods/formats_and_drift_prefilter.aln"))
+      "tests/media/webp_vp8_enc/roundtrip_mods/formats_and_drift_prefilter.aln"
+      "tests/game/v10_wasm_simd/self_test_mods/core_cases.aln"
+      "tests/game/v10_wasm_simd/self_test_mods/frame_cases.aln"
+      "tests/stdlib/media/dsp/spectral_dynamics_mods/dynamics_synth.aln"
+      "tests/stdlib/media/dsp/spectral_dynamics_mods/spectral_pitch.aln"
+      "tests/stdlib/media/jpeg_checked_mods/hardening_round2.aln"
+      "tests/stdlib/media/jpeg_checked_mods/hardening_round3.aln"
+      "tests/stdlib/media/png/adam7_mods/a7_strip_direct.aln"
+      "tests/stdlib/media/png/adam7_mods/a7_strip_palette.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

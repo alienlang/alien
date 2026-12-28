@@ -1,0 +1,62 @@
+;;; tests/stdlib/media/dsp/spectral_dynamics_mods/spectral_pitch.aln -- Mel, MFCC, and YIN pitch checks.
+
+(module dsp.spectral_dynamics_mods.spectral_pitch
+  (export test-mel test-yin)
+  (import num.dsp :as dsp)
+  (import num.dsp_core :as dc)
+  (import media_stdlib_helpers :only (assert!))
+  (import dsp.fixtures :only (near? okv okf okm noise tone))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Spectral features and pitch
+  ;; ---------------------------------------------------------------------------
+
+  ;; Mel scales, filterbank, spectrogram, dB and MFCC shapes.
+  (def test-mel () -> bool
+    (let* ((fb (okm (dsp/dsp-mel-filterbank 22050.0 2048 128 0.0 11025.0 nil t) "fb"))
+           (x (noise 22050 8))
+           (mel (okm (dsp/dsp-mel-spectrogram x 22050.0 2048 512 128 0.0 11025.0 nil) "mel"))
+           (melp (okm (dsp/dsp-mel-spectrogram-par x 22050.0 2048 512 128 0.0 11025.0 nil 8) "melp"))
+           (mel3 (okm (dsp/dsp-mel-spectrogram (noise 65536 14) 48000.0 2048 512 40 0.0 24000.0 nil) "mel3"))
+           (db (okm (dsp/dsp-power-to-db mel 1.0 1.0e-10 80.0) "db"))
+           (mf (okm (dsp/dsp-mfcc x 22050.0 20 2048 512 128) "mfcc")))
+      (and (assert! (near? (dsp/dsp-mel-to-hz (dsp/dsp-hz-to-mel 3456.0 nil) nil) 3456.0 1.0e-9) "slaney round trip")
+           (assert! (near? (dsp/dsp-mel-to-hz (dsp/dsp-hz-to-mel 3456.0 t) t) 3456.0 1.0e-9) "htk round trip")
+           (assert! (near? (dsp/dsp-hz-to-mel 1000.0 nil) 15.0 1.0e-12) "slaney 1 kHz = 15 mel")
+           (assert! (and (fx= (dsp/dsp-frames-rows fb) 128) (fx= (dsp/dsp-frames-cols fb) 1025)) "filterbank shape")
+           (assert! (not (f64< (vmin (dsp/dsp-frames-data fb) 0 (f64-vec-len (dsp/dsp-frames-data fb)) 0.0) 0.0)) "filterbank non-negative")
+           (assert! (and (fx= (dsp/dsp-frames-rows mel) 44) (fx= (dsp/dsp-frames-cols mel) 128)) "mel shape (1 + n/hop frames)")
+           (assert! (and (fx= (dsp/dsp-frames-rows mel3) 129) (fx= (dsp/dsp-frames-cols mel3) 40)) "multi-batch mel O(1) stack on Wasm32")
+           (assert! (equal (dsp/dsp-frames-data mel) (dsp/dsp-frames-data melp)) "parallel mel bit-identical")
+           (assert! (not (f64< (vmin (dsp/dsp-frames-data db) 0 (f64-vec-len (dsp/dsp-frames-data db)) 1.0e9)
+                               (f64- (vmax (dsp/dsp-frames-data db) 0 (f64-vec-len (dsp/dsp-frames-data db)) -1.0e9) 80.0001))) "top_db clip")
+           (assert! (and (fx= (dsp/dsp-frames-rows mf) 44) (fx= (dsp/dsp-frames-cols mf) 20)) "mfcc shape"))))
+
+  ;; Smallest lane folded into m.
+  (def- vmin ((v f64-vec) (i i64) (n i64) (m f64)) -> f64
+    (if (fx>= i n) m (vmin v (fx+ i 1) n (dc/dsp-fmin m (f64-vec-ref v i)))))
+
+  ;; Largest lane folded into m.
+  (def- vmax ((v f64-vec) (i i64) (n i64) (m f64)) -> f64
+    (if (fx>= i n) m (vmax v (fx+ i 1) n (dc/dsp-fmax m (f64-vec-ref v i)))))
+
+  ;; YIN error (Hz) for a tone with nh harmonics.
+  (def- yin-err ((f f64) (sr f64) (nh i64)) -> f64
+    (dc/dsp-fabs (f64- (okf (dsp/dsp-yin-pitch (tone 4096 f sr nh) sr 60.0 2000.0 0.1) "yin") f)))
+
+  ;; Checks every frequency for pure (1 harmonic) and harmonic (6) tones: < 0.1 Hz.
+  (def- yin-all ((fs (list f64)) (sr f64)) -> bool
+    (if (null fs)
+      t
+      (and (assert! (f64< (yin-err (car fs) sr 1) 0.1) (cat "YIN pure tone " (f64->str (car fs))))
+           (assert! (f64< (yin-err (car fs) sr 6) 0.1) (cat "YIN harmonic tone " (f64->str (car fs))))
+           (yin-all (cdr fs) sr))))
+
+  ;; YIN accuracy across 110..1760 Hz at 44.1 and 48 kHz, unvoiced noise and the track API.
+  (def test-yin () -> bool
+    (let ((tr (okv (dsp/dsp-yin-track (tone 16384 220.0 48000.0 3) 48000.0 4096 2048 60.0 2000.0 0.1) "track")))
+      (and (yin-all (list 110.0 220.0 261.63 440.0 880.0 1661.22 1760.0) 48000.0)
+           (yin-all (list 110.0 440.0 1760.0) 44100.0)
+           (assert! (fx= (f64-vec-len tr) 7) "track frame count")
+           (assert! (f64< (dc/dsp-fabs (f64- (f64-vec-ref tr 3) 220.0)) 0.1) "track estimate")
+           (assert! (f64= (okf (dsp/dsp-yin-pitch (noise 4096 77) 48000.0 60.0 2000.0 0.05) "noise") 0.0) "noise is unvoiced")))))

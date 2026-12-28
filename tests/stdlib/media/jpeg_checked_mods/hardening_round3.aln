@@ -1,0 +1,77 @@
+;;; tests/stdlib/media/jpeg_checked_mods/hardening_round3.aln -- Round-3 ITU-T T.81 hardening regressions.
+
+(module jpeg_checked_mods.hardening_round3
+  (import jpeg_checked_mods.fixtures :only (u8-of u8-cat val mk-dqt mk-dht mk-sof1 mk-sos1 mk-dri))
+  (import jpeg_checked_mods.hardening_round2 :only (mk-dht-sym))
+  (export test-t81-round3-hardening)
+
+  ;; 5. Round-3 ITU-T T.81 hardening tests (progressive EOBRUN, pre-SOF0 Th=2/3, scan history & DC bitplanes).
+  (def test-t81-round3-hardening () -> bool
+    (let* ((soi (u8-of (list 255 216)))
+           (eoi (u8-of (list 255 217)))
+           (dqt (mk-dqt 0 8))
+           (dht-dc (mk-dht 0 0))
+           (dht-ac (mk-dht 1 0))
+           (dht-eob10 (mk-dht-sym 1 0 16))
+           (dht-eob20 (mk-dht-sym 1 0 32))
+           (dht-eobe0 (mk-dht-sym 1 0 224))
+           (sof0 (mk-sof1 192 8 1 1 17 0))
+           (sof2 (mk-sof1 194 8 1 1 17 0))
+           (sos0 (mk-sos1 1 0 0 63 0))
+           (scan (u8-of (list 1 2)))
+           (dc-init0 (u8-cat (mk-sos1 1 0 0 0 0) scan))
+           (dc-init1 (u8-cat (mk-sos1 1 0 0 0 1) scan))
+           (dc-init2 (u8-cat (mk-sos1 1 0 0 0 2) scan))
+           (dc-ref21 (u8-cat (mk-sos1 1 0 0 0 33) scan))
+           (dc-ref10 (u8-cat (mk-sos1 1 0 0 0 16) scan))
+           (dc-ref10-td2 (u8-cat (mk-sos1 1 32 0 0 16) scan))
+           (ac-init0 (u8-cat (mk-sos1 1 0 1 63 0) scan))
+           ;; 1. Progressive EOBRUN 0x10..0xE0 accepted on SOF2 (both orders), rejected on SOF0 (both orders)
+           (j-eob-after-sof2 (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat dht-dc (u8-cat dht-eob10 (u8-cat dc-init0 (u8-cat ac-init0 eoi))))))))
+           (j-eob-before-sof2 (u8-cat soi (u8-cat dqt (u8-cat dht-eob20 (u8-cat dht-eobe0 (u8-cat sof2 (u8-cat dht-dc (u8-cat dc-init0 (u8-cat ac-init0 eoi)))))))))
+           (j-eob-before-sof0 (u8-cat soi (u8-cat dqt (u8-cat dht-eob10 (u8-cat sof0 (u8-cat dht-dc (u8-cat sos0 (u8-cat scan eoi))))))))
+           ;; 2. Baseline SOF0 rejects DHT Th=2 and Th=3 both before AND after SOF0; SOF2 accepts Th=2/3
+           (j-pre-sof0-dc-th2 (u8-cat soi (u8-cat dqt (u8-cat (mk-dht 0 2) (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos0 (u8-cat scan eoi)))))))))
+           (j-pre-sof0-ac-th3 (u8-cat soi (u8-cat dqt (u8-cat (mk-dht 1 3) (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos0 (u8-cat scan eoi)))))))))
+           (j-post-sof0-ac-th3 (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat (mk-dht 1 3) eoi)))))
+           (j-pre-sof2-th23 (u8-cat soi (u8-cat dqt (u8-cat (mk-dht 0 2) (u8-cat (mk-dht 1 3) (u8-cat sof2 (u8-cat (mk-sos1 1 32 0 0 0) (u8-cat scan (u8-cat (mk-sos1 1 3 1 63 0) (u8-cat scan eoi))))))))))
+           ;; 3. Duplicate baseline SOF0 component scan rejected with -9
+           (j-dup-sof0 (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos0 (u8-cat scan (u8-cat sos0 (u8-cat scan eoi))))))))))
+           ;; 4. Raw DC refinement (Ss=0, Ah>0) does not require DC Huffman table
+           (j-raw-dcref (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat dht-dc (u8-cat dc-init1 (u8-cat dc-ref10-td2 eoi)))))))
+           ;; 5. Progressive DC bitplane tracking (Ah == prev_Al, Al == Ah - 1, no duplicate initial DC)
+           (j-dc-bp-ok (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat dht-dc (u8-cat dc-init2 (u8-cat dc-ref21 (u8-cat dc-ref10 eoi))))))))
+           (j-dc-bp-skip (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat dht-dc (u8-cat dc-init2 (u8-cat dc-ref10 eoi)))))))
+           (j-dc-bp-rep (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat dht-dc (u8-cat dc-init1 (u8-cat dc-ref10 (u8-cat dc-ref10 eoi))))))))
+           (j-dc-dup-init (u8-cat soi (u8-cat dqt (u8-cat sof2 (u8-cat dht-dc (u8-cat dc-init1 (u8-cat dc-init0 eoi)))))))
+           ;; 6. Empty ECS between consecutive RSTm markers and after final RSTm marker -> -10
+           (dri1 (mk-dri 1))
+           (j-rst-empty-between (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat dri1
+                                  (u8-cat sos0 (u8-cat (u8-of (list 1 255 208 255 209 2)) eoi)))))))))
+           (j-rst-empty-between-ff (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat dri1
+                                     (u8-cat sos0 (u8-cat (u8-of (list 1 255 208 255 255 209 2)) eoi)))))))))
+           (j-rst-empty-final (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat dri1
+                                (u8-cat sos0 (u8-cat (u8-of (list 1 255 208)) eoi)))))))))
+           (j-rst-empty-final-ff (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat dri1
+                                   (u8-cat sos0 (u8-cat (u8-of (list 1 255 208 255 255)) eoi)))))))))
+           (j-rst-nonempty-ok (u8-cat soi (u8-cat dqt (u8-cat sof0 (u8-cat dht-dc (u8-cat dht-ac (u8-cat dri1
+                                (u8-cat sos0 (u8-cat (u8-of (list 1 255 208 2 255 209 3)) eoi))))))))))
+      (and
+        (fx= (val j-eob-after-sof2 1) 0)
+        (fx= (val j-eob-before-sof2 1) 0)
+        (fx= (val j-eob-before-sof0 0) -8)
+        (fx= (val j-pre-sof0-dc-th2 0) -8)
+        (fx= (val j-pre-sof0-ac-th3 0) -8)
+        (fx= (val j-post-sof0-ac-th3 0) -8)
+        (fx= (val j-pre-sof2-th23 1) 0)
+        (fx= (val j-dup-sof0 0) -9)
+        (fx= (val j-raw-dcref 1) 0)
+        (fx= (val j-dc-bp-ok 1) 0)
+        (fx= (val j-dc-bp-skip 1) -9)
+        (fx= (val j-dc-bp-rep 1) -9)
+        (fx= (val j-dc-dup-init 1) -9)
+        (fx= (val j-rst-empty-between 0) -10)
+        (fx= (val j-rst-empty-between-ff 0) -10)
+        (fx= (val j-rst-empty-final 0) -10)
+        (fx= (val j-rst-empty-final-ff 0) -10)
+        (fx= (val j-rst-nonempty-ok 0) 0)))))

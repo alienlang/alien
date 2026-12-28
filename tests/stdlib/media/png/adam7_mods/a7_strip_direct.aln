@@ -1,0 +1,46 @@
+;;; tests/stdlib/media/png/adam7_mods/a7_strip_direct.aln -- Direct Adam7 3x3 scatter parity at 1, 2, 3, 4, 6, and 8 bytes per pixel.
+
+(module png.adam7_mods.a7_strip_direct
+  (import deflate :as z)
+  (import image :as img)
+  (import png :as png)
+  (import png.common :only (mk-chunk mk-ihdr ok-dec png-sig))
+  (export check-a7-direct-one)
+
+  ;; Builds 3x3 Adam7 filter-0 raw bytes for bpp-byte pixels with distinct byte (1 + px*bpp + k) per pixel/channel.
+  (def- mk-a7-3x3-bpp ((bpp i64)) -> (pair str u8-vec)
+    (let* ((tot (fx* 9 bpp))
+           (exp (fill-a7-exp 0 tot (u8-vec-make tot 0)))
+           ((sb0 !strbuf) (strbuf-new (fx+ tot 6)))
+           ;; Pass 0: (0,0)=px0; Pass 3: (2,0)=px2; Pass 4: (0,2)=px6,(2,2)=px8;
+           ;; Pass 5: (1,0)=px1,(1,2)=px7; Pass 6: (0,1)=px3,(1,1)=px4,(2,1)=px5.
+           ((s1 !strbuf) (push-a7-px (strbuf-push-byte! sb0 0) 0 bpp))
+           ((s2 !strbuf) (push-a7-px (strbuf-push-byte! s1 0) 2 bpp))
+           ((s3 !strbuf) (push-a7-px (push-a7-px (strbuf-push-byte! s2 0) 6 bpp) 8 bpp))
+           ((s4 !strbuf) (push-a7-px (strbuf-push-byte! s3 0) 1 bpp))
+           ((s5 !strbuf) (push-a7-px (strbuf-push-byte! s4 0) 7 bpp))
+           ((s6 !strbuf) (push-a7-px (push-a7-px (push-a7-px (strbuf-push-byte! s5 0) 3 bpp) 4 bpp) 5 bpp)))
+      (cons (strbuf-to-str s6) exp)))
+
+  ;; Fills expected 3x3 direct raster bytes with distinct non-zero values 1..tot.
+  (def- fill-a7-exp ((i i64) (n i64) (dst !u8-vec)) -> u8-vec
+    (if (fx>= i n) dst (fill-a7-exp (fx+ i 1) n (u8-vec-set dst i (fx+ (fxmod i 251) 1)))))
+
+  ;; Appends bpp bytes for pixel px matching fill-a7-exp onto sb.
+  (def- push-a7-px ((sb !strbuf) (px i64) (bpp i64)) -> !strbuf
+    (push-a7-px-loop sb (fx* px bpp) 0 bpp))
+
+  ;; Inner byte loop for push-a7-px.
+  (def- push-a7-px-loop ((sb !strbuf) (base i64) (k i64) (bpp i64)) -> !strbuf
+    (if (fx>= k bpp) sb (push-a7-px-loop (strbuf-push-byte! sb (fx+ (fxmod (fx+ base k) 251) 1)) base (fx+ k 1) bpp)))
+
+  ;; Verifies Adam7 direct scatter across bpp 1,2,3,4,6,8 (Gray8/Gray16/GA8/RGB8/RGBA8/RGB16/RGBA16) has exact bytes.
+  (def check-a7-direct-one ((ct i64) (bd i64) (bpp i64)) -> bool
+    (let* ((re (mk-a7-3x3-bpp bpp))
+           (p (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 3 3 bd ct 1))
+                   (mk-chunk "IDAT" (z/zlib-compress (car re))) (mk-chunk "IEND" "")))
+           (im (png/pngdecoded-image (ok-dec (png/png-decode p) "a7-direct")))
+           (got (img/image-bytes im))
+           (exp (cdr re))
+           (tot (fx* 9 bpp)))
+      (and (fx= (u8-vec-len got) tot) (u8-vec-eq-range got 0 exp 0 tot)))))
