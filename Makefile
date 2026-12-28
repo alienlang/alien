@@ -1577,48 +1577,81 @@ ALN_SERVE_LIBS := $(wildcard lib/*.aln lib/*.als lib/*_mods/*.aln lib/*_mods/*.a
 build/alien-serve: tools/ml/alien_serve.aln $(ALN_SERVE_LIBS) build/alien build/alien-compiler Makefile | build
 	build/alien --acr -O2 --lib-dir lib --file tools/ml/alien_serve.aln --out-elf $@
 
+# Parallel worker count (1..16; default 4; 1 runs serially) for test-ml-serve, test-ml-train, and test-ml-vulkan.
+# Override with e.g. `make test-ml-train ML_DOMAIN_TEST_JOBS=2`. Validated at Make parse time (matching DW_TEST_JOBS)
+# so invalid values never pass extra flags to the runner.
+ML_DOMAIN_TEST_JOBS ?= 4
+ML_DOMAIN_JOBS := $(strip $(value ML_DOMAIN_TEST_JOBS))
+ML_DOMAIN_JOB_VALUES := 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16
+ML_DOMAIN_JOBS_GUARD = $(if $(filter-out 1,$(words $(ML_DOMAIN_JOBS)))$(filter-out $(ML_DOMAIN_JOB_VALUES),$(ML_DOMAIN_JOBS)),$(error ML_DOMAIN_TEST_JOBS must be one integer in 1..16))
+ML_DOMAIN_JOBS_CHECK := $(if $(filter test-ml-serve test-ml-train test-ml-vulkan,$(MAKECMDGOALS)),$(ML_DOMAIN_JOBS_GUARD))
+ML_DOMAIN_MAKE := $(MAKE)
+# MAKE is passed literally via single-quote escaping; shell $ expansion in MAKE is intentionally not re-evaluated.
+ML_DOMAIN_MAKE_SHQ = $(ML_SQ)$(subst $(ML_SQ),$(ML_SQ_ESC),$(ML_DOMAIN_MAKE))$(ML_SQ)
+# Enable literal '+' prefix at Make parse time so pipe-style jobserver FDs reach sub-makes,
+# EXCEPT under dry-run/question/touch modes (-n, -q, -t, or combined short flags like -nq / -nt).
+ML_MAKE_FLAGS_W1 := $(firstword $(MAKEFLAGS))
+ML_MAKE_SHORT_FLAGS := $(if $(findstring =,$(ML_MAKE_FLAGS_W1)),,$(filter-out --%,$(ML_MAKE_FLAGS_W1)))
+ifeq ($(findstring n,$(ML_MAKE_SHORT_FLAGS))$(findstring q,$(ML_MAKE_SHORT_FLAGS))$(findstring t,$(ML_MAKE_SHORT_FLAGS)),)
+ML_DOMAIN_USE_PLUS := 1
+endif
+# Compiles run_ml_domain_tests.aln into the per-run temp dir and executes the native binary directly
+# (avoiding alien-run stdout buffering so CI streams [START]/[PASS]/[FAIL] live) in its own session/process
+# group (setsid + env --default-signal on Linux, probed set -m fallback on macOS) with an exact per-run
+# ALIEN_DOMAIN_RUN_TAG so signals or runner crashes reap surviving workers before removing the temp root
+# without ever signalling a reaped bare PID or an already-empty process group.
+# Limits: (1) on macOS (no /proc), any child that leaves the process group (setsid) escapes cleanup even if
+# it kept ALIEN_DOMAIN_RUN_TAG; on Linux, a child that calls both setsid(2) and env -i escapes without
+# cgroups/subreaper; (2) POSIX kill(2) has no atomic pidfd/PGID-fd send, so a tiny race window remains
+# between the kill -0 / /proc starttime+environ re-verification and kill(2).
+define ML_DOMAIN_RUN_SH
+_td=$$(mktemp -d "$${TMPDIR:-/tmp}/ml_domain_par.XXXXXX"); \
+_td=$$(CDPATH= cd -P -- "$$_td" && pwd -P); \
+_rnd=$$(dd if=/dev/urandom bs=8 count=1 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n' || true); \
+[ -n "$$_rnd" ] || _rnd=$$(date +%s); \
+_tag="ml_dom_$$$$_$${_rnd}_end"; \
+_pid=""; _is_pg=0; _grp_gone=0; _reaped=0; _done=0; _rc=0; \
+_pid_st() { [ -r "/proc/$$1/stat" ] || return 1; tr '\n' ' ' < "/proc/$$1/stat" 2>/dev/null | sed 's/.*) //' | awk '{print $$20}'; }; \
+_pid_has_tag() { [ -r "/proc/$$1/environ" ] || return 1; tr '\n\0' '\001\n' < "/proc/$$1/environ" 2>/dev/null | grep -Fqx -- "ALIEN_DOMAIN_RUN_TAG=$${_tag}"; }; \
+_tag_pids() { [ -d /proc ] || return 0; for _p in $$(grep -la -- "ALIEN_DOMAIN_RUN_TAG=$${_tag}" /proc/[0-9]*/environ 2>/dev/null | sed 's|^/proc/||;s|/environ$$||' | awk -v s="$$$$" '$$1!=s{print $$1}'); do if _pid_has_tag "$$_p"; then _st=$$(_pid_st "$$_p" || true); [ -n "$$_st" ] && printf '%s:%s\n' "$$_p" "$$_st"; fi; done || true; }; \
+_kill_tag() { for _ps in $$(_tag_pids); do _p="$${_ps%%:*}"; _st="$${_ps#*:}"; if [ "$$(_pid_st "$$_p" || true)" = "$$_st" ] && _pid_has_tag "$$_p"; then kill -s "$$1" -- "$$_p" 2>/dev/null || true; fi; done; }; \
+_grp_alive() { [ -n "$$_pid" ] || return 1; if [ "$$_is_pg" = 1 ] && [ "$$_grp_gone" = 0 ] && { [ "$$_reaped" = 0 ] || [ "$$_rc" -ne 0 ]; }; then if kill -0 -- -"$$_pid" 2>/dev/null; then return 0; else _grp_gone=1; fi; fi; [ "$$_reaped" = 0 ] && kill -0 -- "$$_pid" 2>/dev/null; }; \
+_sig_grp() { [ -n "$$_pid" ] || return 0; if [ "$$_is_pg" = 1 ] && [ "$$_grp_gone" = 0 ] && { [ "$$_reaped" = 0 ] || [ "$$_rc" -ne 0 ]; }; then if kill -0 -- -"$$_pid" 2>/dev/null; then kill -s "$$1" -- -"$$_pid" 2>/dev/null || _grp_gone=1; else _grp_gone=1; fi; fi; if [ "$$_reaped" = 0 ] && kill -0 -- "$$_pid" 2>/dev/null; then kill -s "$$1" -- "$$_pid" 2>/dev/null || true; fi; }; \
+_reap_live() { _sig_grp TERM; _kill_tag TERM; _w=0; while [ "$$_w" -lt 20 ]; do if ! _grp_alive && [ -z "$$(_tag_pids)" ]; then break; fi; sleep 0.05; _w=$$((_w + 1)); done; _sig_grp KILL; _kill_tag KILL; if [ "$$_reaped" = 0 ] && [ -n "$$_pid" ]; then wait "$$_pid" 2>/dev/null || true; _reaped=1; fi; rm -rf -- "$$_td"; }; \
+_stop() { _rc="$$1"; trap '' INT TERM HUP; trap - EXIT; _done=1; _reap_live; exit "$$_rc"; }; \
+_on_exit() { [ "$$_done" = 1 ] && return 0; trap '' INT TERM HUP; _reap_live; }; \
+trap '_stop 130' INT; trap '_stop 143' TERM; trap '_stop 129' HUP; trap '_on_exit' EXIT; \
+_bin="$$_td/run_ml_domain_tests"; \
+TMPDIR="$$_td" PATH="$(TOOL_PATH)" build/alien --lib-dir lib --file tests/ml/runners/run_ml_domain_tests.aln --bin "$$_bin" >/dev/null; \
+if command -v setsid >/dev/null 2>&1 && env --default-signal=INT --default-signal=QUIT true 2>/dev/null; then \
+  set +m 2>/dev/null || true; \
+  ALIEN_DOMAIN_RUN_TAG="$$_tag" PATH="$(TOOL_PATH)" setsid -- env --default-signal=INT --default-signal=QUIT "$$_bin" --tmp-root "$$_td" $(1) & _pid=$$!; \
+  _is_pg=1; \
+elif (set -m) 2>/dev/null; then \
+  set -m; \
+  ALIEN_DOMAIN_RUN_TAG="$$_tag" PATH="$(TOOL_PATH)" "$$_bin" --tmp-root "$$_td" $(1) & _pid=$$!; \
+  set +m; \
+  _is_pg=1; \
+else \
+  ALIEN_DOMAIN_RUN_TAG="$$_tag" PATH="$(TOOL_PATH)" "$$_bin" --tmp-root "$$_td" $(1) & _pid=$$!; \
+fi; \
+_rc=0; wait "$$_pid" || _rc=$$?; _reaped=1; \
+_done=1; _reap_live; exit "$$_rc"
+endef
+
+ifdef ML_DOMAIN_USE_PLUS
 test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIVE_DEP)
-	@set -eu; bdir=$$(mktemp -d build/.ml-serve-test.XXXXXX); \
-	trap 'rm -rf -- "$$bdir"' EXIT; \
-	$(MAKE) -C ext/ml/serve BUILD_DIR="$$PWD/$$bdir" test-host; \
-	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve --lib-dir tests/ml/llm tests/ml/serve/gate_a_test.aln "$$PWD/$$bdir/libalien_serve_cuda.so"
-	@set -eu; if [ -n "$(DARWIN_HOST)" ]; then echo "[SKIP] test-ml-serve: the embedding tokenizer test needs Linux"; else bdir=$$(mktemp -d build/.embed-tok-test.XXXXXX); trap 'rm -rf -- "$$bdir"' EXIT; $(MAKE) -C ext/ml/embed HOST_BUILD="../../../$$bdir" test-tok; fi
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/core/m15_wave3_fs_leaves_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve tests/ml/serve/verify_invariants_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve_scale --lib-dir tests/ml/serve_scale tests/ml/serve_scale/calibrate_ar_cutoff_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/serve_scale/gate_a_http_process_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/serve_scale/gate_a_engine_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve tests/ml/serve/bench_spec_decode_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve tests/ml/serve/probe_spec_tiebreak_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve tests/ml/serve/bench_harness_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/embed --lib-dir tests/ml/embed tests/ml/embed/gen_corpora_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve tests/ml/serve/bench_fsm_structured_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve tests/ml/serve/bench_radix_multiturn_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); \
-	if [ -n "$(DARWIN_HOST)" ]; then \
-		echo "[SKIP] test-ml-serve: the ABBA benchmark runner and Gate N parity comparator of AlienVLM need Linux"; \
-	else \
-		PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/vlm --lib-dir tests/ml/vlm tests/ml/vlm/run_a100_abba_test.aln; \
-		PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/vlm --lib-dir tests/ml/vlm tests/ml/vlm/verify_parity_test.aln; \
-	fi
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/embed --lib-dir tests/ml/embed tests/ml/embed/bench_online_http_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); \
-	if [ -n "$(DARWIN_HOST)" ]; then \
-		echo "[SKIP] test-ml-serve: Gate A of AlienEmbed needs Linux"; \
-	else \
-		PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir bench/ml/embed --lib-dir tests/ml/embed tests/ml/embed/gate_a_parity_test.aln; \
-	fi
+	$(ML_DOMAIN_JOBS_GUARD)
+	+@set -eu; $(SCRIPT_CACHE_SH); P=$(ML_CC_PARSE_Q); \
+	_cci=$$(if [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "err" ]; then printf '%s' "$${P#ERR:}"; else printf '%s' "$${P#OK:}"; fi); \
+	$(call ML_DOMAIN_RUN_SH,--jobs "$(ML_DOMAIN_JOBS)" --darwin $(if $(DARWIN_HOST),1,0) --can-build-rt "$(ML_CAN_BUILD_ML_RT_LIB)" --cc $(ML_CC_Q) --cc-info "$$_cci" --rt-libdir "$(ML_RT_BUILD)" --make $(ML_DOMAIN_MAKE_SHQ) serve)
+else
+test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIVE_DEP)
+	$(ML_DOMAIN_JOBS_GUARD)
 	@set -eu; $(SCRIPT_CACHE_SH); P=$(ML_CC_PARSE_Q); \
-	if [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "err" ]; then \
-		printf '[FAIL] test-ml-serve: invalid CC: %s\n' "$${P#ERR:}" >&2; \
-		exit 1; \
-	elif [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "1" ]; then \
-		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=0 ALIEN_ML_RT_LIBDIR="$(ML_RT_BUILD)" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/ml/ffi tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln; \
-	else \
-		printf '[SKIP] test-ml-serve: %s%s not found; skipping live libalien_ml_rt.so DLPack integration\n' "$${P#OK:}" '$(if $(DARWIN_HOST),, or ar)'; \
-		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=1 PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/ml/ffi tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln; \
-	fi
-	build/alien --acr -O2 --lib-dir lib --file tests/ml/llm/alien_serve_e2e_test.aln --run main
+	_cci=$$(if [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "err" ]; then printf '%s' "$${P#ERR:}"; else printf '%s' "$${P#OK:}"; fi); \
+	$(call ML_DOMAIN_RUN_SH,--jobs "$(ML_DOMAIN_JOBS)" --darwin $(if $(DARWIN_HOST),1,0) --can-build-rt "$(ML_CAN_BUILD_ML_RT_LIB)" --cc $(ML_CC_Q) --cc-info "$$_cci" --rt-libdir "$(ML_RT_BUILD)" --make $(ML_DOMAIN_MAKE_SHQ) serve)
+endif
 
 test-ml-fsm: build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/fsm --lib-dir tests/ml/fsm tests/ml/fsm/bench_all_test.aln
@@ -1626,15 +1659,17 @@ test-ml-fsm: build/alien build/alien-run
 test-ml-serve-scale-abba: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --strict-types --lib-dir lib --lib-dir bench/ml/serve_scale --lib-dir tests/ml/serve_scale tests/ml/serve_scale/run_abba_test.aln
 
+ifdef ML_DOMAIN_USE_PLUS
 test-ml-train: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	build/alien-run --lib-dir lib --lib-dir bench/ml/train --lib-dir tests/ml/train tests/ml/train/format_dual_scorecard_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir bench/ml/train --lib-dir tests/ml/train tests/ml/train/bench_abba_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir tests/ml/train tests/ml/train/gate_a_parity_test.aln; \
-	$(MAKE) -C ext/ml test-bmm-ex; \
-	$(MAKE) -C ext/ml test-pinned-async-lt; \
-	$(MAKE) -C ext/ml/train c11-check host-whitebox ALIEN="$$PWD/build/alien" ALIEN_RUN="$$PWD/build/alien-run" ALIEN_IR_VERIFY="$$PWD/build/alien-ir-verify" arena-layout test-pure-aln; \
-	build/alien-run --lib-dir lib tests/ml/llm/m37_train_cuda_pure_aln_test.aln
+	$(ML_DOMAIN_JOBS_GUARD)
+	+@set -eu; $(SCRIPT_CACHE_SH); \
+	$(call ML_DOMAIN_RUN_SH,--jobs "$(ML_DOMAIN_JOBS)" --make $(ML_DOMAIN_MAKE_SHQ) train)
+else
+test-ml-train: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
+	$(ML_DOMAIN_JOBS_GUARD)
+	@set -eu; $(SCRIPT_CACHE_SH); \
+	$(call ML_DOMAIN_RUN_SH,--jobs "$(ML_DOMAIN_JOBS)" --make $(ML_DOMAIN_MAKE_SHQ) train)
+endif
 
 test-ml-dw-gpu: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -1652,20 +1687,19 @@ ptx-check: build/alien-run
 	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/ptx/audit-all-ptx-sass.aln --fail-on-spill || status=1; \
 	exit $$status
 
+ifdef ML_DOMAIN_USE_PLUS
 test-ml-vulkan: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIVE_DEP)
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/core/m15_wave3_fs_leaves_test.aln
+	$(ML_DOMAIN_JOBS_GUARD)
+	+@set -eu; $(SCRIPT_CACHE_SH); P=$(ML_CC_PARSE_Q); \
+	_cci=$$(if [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "err" ]; then printf '%s' "$${P#ERR:}"; else printf '%s' "$${P#OK:}"; fi); \
+	$(call ML_DOMAIN_RUN_SH,--jobs "$(ML_DOMAIN_JOBS)" --darwin $(if $(DARWIN_HOST),1,0) --can-build-rt "$(ML_CAN_BUILD_ML_RT_LIB)" --cc $(ML_CC_Q) --cc-info "$$_cci" --rt-libdir "$(ML_RT_BUILD)" vulkan)
+else
+test-ml-vulkan: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIVE_DEP)
+	$(ML_DOMAIN_JOBS_GUARD)
 	@set -eu; $(SCRIPT_CACHE_SH); P=$(ML_CC_PARSE_Q); \
-	if [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "err" ]; then \
-		printf '[FAIL] test-ml-vulkan: invalid CC: %s\n' "$${P#ERR:}" >&2; \
-		exit 1; \
-	elif [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "1" ]; then \
-		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=0 ALIEN_ML_RT_LIBDIR="$(ML_RT_BUILD)" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/ml/ffi tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln; \
-	else \
-		printf '[SKIP] test-ml-vulkan: %s%s not found; skipping live libalien_ml_rt.so DLPack integration\n' "$${P#OK:}" '$(if $(DARWIN_HOST),, or ar)'; \
-		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=1 PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/ml/ffi tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln; \
-	fi
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m13_vulkan_ml_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/cpu/p8_vulkan_rt_test.aln
+	_cci=$$(if [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "err" ]; then printf '%s' "$${P#ERR:}"; else printf '%s' "$${P#OK:}"; fi); \
+	$(call ML_DOMAIN_RUN_SH,--jobs "$(ML_DOMAIN_JOBS)" --darwin $(if $(DARWIN_HOST),1,0) --can-build-rt "$(ML_CAN_BUILD_ML_RT_LIB)" --cc $(ML_CC_Q) --cc-info "$$_cci" --rt-libdir "$(ML_RT_BUILD)" vulkan)
+endif
 
 # Supports both relative and absolute ML_RT_BUILD; rejects any symlinked directory component, source input,
 # or generated header BEFORE staging, writing, or consuming (never resolves symlinks through `cd -P`).

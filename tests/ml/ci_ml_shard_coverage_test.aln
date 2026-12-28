@@ -11,6 +11,7 @@
 ;;;      dry-run `make -n` / `--check-only` rejection, and exact flag checks (`--run main`).
 
 (import ci_coverage :as ci)
+(import sh :as sh)
 (import str :as s)
 
 ;; Abort with a clear message when ok is nil.
@@ -153,8 +154,15 @@
           nil
           (list-has-str (split-ws lhs) target))))))
 
+;; True when trimmed line is a Make conditional directive (`ifdef`/`ifndef`/`ifeq`/`ifneq`/`else`/`endif`).
+(def- mk-cond-line-p ((tr str)) -> bool
+  (or (s/starts-with tr "ifdef ") (s/starts-with tr "ifndef ")
+      (s/starts-with tr "ifeq ") (s/starts-with tr "ifneq ")
+      (s/starts-with tr "ifeq(") (s/starts-with tr "ifneq(")
+      (equal tr "else") (s/starts-with tr "else ") (equal tr "endif")))
+
 ;; Collect cleaned tab-indented recipe lines following a matched rule header until the next non-recipe line.
-;; Drops ignore-error `-` recipe lines and safely skips empty or whitespace-only lines.
+;; Drops ignore-error `-` recipe lines and safely skips empty, whitespace-only, comment, and Make conditional lines.
 (def- take-recipe-lines ((lines (list str)) (acc (list str))) -> (list str)
   (if (null lines)
     (reverse acc)
@@ -166,7 +174,7 @@
          (let* ((body (strip-strict-recipe-pfx ln 0 (len ln)))
                 (cl (s/trim (strip-shell-comment body))))
            (take-recipe-lines (cdr lines) (if (fx> (len cl) 0) (cons cl acc) acc))))
-        ((fx= (byte tr 0) 35) (take-recipe-lines (cdr lines) acc))
+        ((or (fx= (byte tr 0) 35) (mk-cond-line-p tr)) (take-recipe-lines (cdr lines) acc))
         (t (reverse acc))))))
 
 ;; Scan logical Makefile lines for exact `target:` rule and return its cleaned recipe lines.
@@ -496,11 +504,429 @@
          (stmts (split-stmts-loop joined 0 (len joined) 0 0 nil)))
     (keep-unconditional-cmds stmts 0 nil)))
 
+;; Strip Alien `;...` line comments outside double-quoted strings from one source line.
+(def- strip-aln-comment-loop ((s str) (i i64) (n i64) (in-q bool)) -> str
+  (if (fx>= i n)
+    s
+    (let ((b (byte s i)))
+      (cond
+        ((and (not in-q) (fx= b 59)) (sub s 0 i))
+        ((and (not in-q) (fx= b 34)) (strip-aln-comment-loop s (fx+ i 1) n t))
+        ((and in-q (fx= b 92) (fx< (fx+ i 1) n)) (strip-aln-comment-loop s (fx+ i 2) n t))
+        ((and in-q (fx= b 34)) (strip-aln-comment-loop s (fx+ i 1) n nil))
+        (t (strip-aln-comment-loop s (fx+ i 1) n in-q))))))
+
+;; Extract comment-stripped body of top-level `(def- <fn-name> ...)` from Alien source lines.
+(def- take-aln-fn-lines ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls)
+    (reverse acc)
+    (let ((ln (car ls)))
+      (if (or (s/starts-with ln "(def ") (s/starts-with ln "(def- "))
+        (reverse acc)
+        (take-aln-fn-lines (cdr ls) (cons (strip-aln-comment-loop ln 0 (len ln) nil) acc))))))
+
+;; Locate `(def- <fn-name> ` in Alien source lines and return its comment-stripped body text.
+(def- aln-fn-body ((ls (list str)) (fn-name str)) -> str
+  (let ((pfx (cat "(def- " fn-name " ")))
+    (cond
+      ((null ls)
+       (error (cat "ci_ml_shard_coverage_test FAIL: missing function " fn-name " in run_ml_domain_tests.aln")))
+      ((s/starts-with (car ls) pfx)
+       (string-join (cons (strip-aln-comment-loop (car ls) 0 (len (car ls)) nil)
+                          (take-aln-fn-lines (cdr ls) nil))
+                    "\n"))
+      (t (aln-fn-body (cdr ls) fn-name)))))
+
+;; Normalize runs of ASCII whitespace in s to single spaces for exact recipe comparison.
+(def- norm-ws ((s str)) -> str
+  (string-join (s/split-ws s) " "))
+
+;; Normalize every recipe line in a rule block.
+(def- norm-lines ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls)
+    (reverse acc)
+    (norm-lines (cdr ls) (cons (norm-ws (car ls)) acc))))
+
+;; True when two string lists match element-for-element.
+(def- str-list-eq-p ((a (list str)) (b (list str))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((equal (car a) (car b)) (str-list-eq-p (cdr a) (cdr b)))
+    (t nil)))
+
+;; Take recipe lines for a single rule block, stopping at `else`/`endif` or the next non-recipe rule.
+(def- take-one-rule-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (car lines))
+           (tr (s/trim ln)))
+      (cond
+        ((fx= (len tr) 0) (take-one-rule-lines (cdr lines) acc))
+        ((fx= (byte ln 0) 9)
+         (let* ((body (strip-strict-recipe-pfx ln 0 (len ln)))
+                (cl (s/trim (strip-shell-comment body))))
+           (take-one-rule-lines (cdr lines) (if (fx> (len cl) 0) (cons cl acc) acc))))
+        ((fx= (byte tr 0) 35) (take-one-rule-lines (cdr lines) acc))
+        (t (reverse acc))))))
+
+;; Collect EVERY rule block matching `target:` (including both `ifdef` and `else` copies, L4).
+(def- scan-mk-all-targets ((ls (list str)) (target str) (in-def bool) (acc (list (list str))))
+    -> (list (list str))
+  (if (null ls)
+    (reverse acc)
+    (let* ((ln (car ls))
+           (tr (s/trim (strip-shell-comment ln))))
+      (cond
+        (in-def (scan-mk-all-targets (cdr ls) target (not (equal tr "endef")) acc))
+        ((or (s/starts-with tr "define ") (s/starts-with tr "override define "))
+         (scan-mk-all-targets (cdr ls) target t acc))
+        ((and (fx> (len ln) 0)
+              (not (fx= (byte ln 0) 9))
+              (rule-matches-target-p ln target))
+         (scan-mk-all-targets (cdr ls) target nil (cons (take-one-rule-lines (cdr ls) nil) acc)))
+        (t (scan-mk-all-targets (cdr ls) target nil acc))))))
+
+;; True when EVERY copy (`ifdef` and `else`) of a domain target rule matches the exact expected recipe lines,
+;; preventing any injected `exit 0;` or extra commands in either branch (H1).
+(def- blocks-match-exact-p ((blocks (list (list str))) (want (list str))) -> bool
+  (if (null blocks)
+    t
+    (and (str-list-eq-p (norm-lines (car blocks) nil) want)
+         (blocks-match-exact-p (cdr blocks) want))))
+
+;; Expected exact normalized 2-line recipe for test-ml-train, test-ml-serve, or test-ml-vulkan.
+(def- expected-domain-recipe ((dom str)) -> (list str)
+  (let ((cc-setup
+          (cat "set -eu; $(SCRIPT_CACHE_SH); P=$(ML_CC_PARSE_Q); "
+               "_cci=$$(if [ \"$(ML_CAN_BUILD_ML_RT_LIB)\" = \"err\" ]; then "
+               "printf '%s' \"$${P#ERR:}\"; else printf '%s' \"$${P#OK:}\"; fi); ")))
+    (cond
+      ((equal dom "train")
+       (list "$(ML_DOMAIN_JOBS_GUARD)"
+             (cat "set -eu; $(SCRIPT_CACHE_SH); $(call ML_DOMAIN_RUN_SH,--jobs \"$(ML_DOMAIN_JOBS)\" "
+                  "--make $(ML_DOMAIN_MAKE_SHQ) train)")))
+      ((equal dom "serve")
+       (list "$(ML_DOMAIN_JOBS_GUARD)"
+             (cat cc-setup "$(call ML_DOMAIN_RUN_SH,--jobs \"$(ML_DOMAIN_JOBS)\" "
+                  "--darwin $(if $(DARWIN_HOST),1,0) --can-build-rt \"$(ML_CAN_BUILD_ML_RT_LIB)\" "
+                  "--cc $(ML_CC_Q) --cc-info \"$$_cci\" --rt-libdir \"$(ML_RT_BUILD)\" "
+                  "--make $(ML_DOMAIN_MAKE_SHQ) serve)")))
+      (t
+       (list "$(ML_DOMAIN_JOBS_GUARD)"
+             (cat cc-setup "$(call ML_DOMAIN_RUN_SH,--jobs \"$(ML_DOMAIN_JOBS)\" "
+                  "--darwin $(if $(DARWIN_HOST),1,0) --can-build-rt \"$(ML_CAN_BUILD_ML_RT_LIB)\" "
+                  "--cc $(ML_CC_Q) --cc-info \"$$_cci\" --rt-libdir \"$(ML_RT_BUILD)\" vulkan)"))))))
+
+;; True when both `ifdef` and `else` rule copies of `target` match the exact expected ML_DOMAIN_RUN_SH recipe
+;; and ML_DOMAIN_JOBS_GUARD is the exact pure Make error guard (zero shell injection, H1/L1).
+(def- target-delegates-domain-p ((root-mk str) (target str) (dom str)) -> bool
+  (let* ((joined-ls (join-continuations (s/split-lines root-mk) "" nil))
+         (blocks (scan-mk-all-targets joined-ls target nil nil))
+         (want-guard
+           (cat "ML_DOMAIN_JOBS_GUARD = $(if $(filter-out 1,$(words $(ML_DOMAIN_JOBS)))"
+                "$(filter-out $(ML_DOMAIN_JOB_VALUES),$(ML_DOMAIN_JOBS)),"
+                "$(error ML_DOMAIN_TEST_JOBS must be one integer in 1..16))")))
+    (and (s/contains root-mk "tests/ml/runners/run_ml_domain_tests.aln")
+         (s/contains root-mk want-guard)
+         (fx= (len blocks) 2)
+         (blocks-match-exact-p blocks (expected-domain-recipe dom)))))
+
+;; Extract lines between `define ML_DOMAIN_RUN_SH` and `endef` in root Makefile.
+(def- extract-define-body ((ls (list str)) (hdr str) (in-def bool) (acc (list str))) -> str
+  (if (null ls)
+    (string-join (reverse acc) "\n")
+    (let ((ln (strip-cr (car ls))))
+      (cond
+        ((and (not in-def) (equal (s/trim ln) hdr))
+         (extract-define-body (cdr ls) hdr t nil))
+        ((and in-def (equal (s/trim ln) "endef"))
+         (string-join (reverse acc) "\n"))
+        (in-def (extract-define-body (cdr ls) hdr t (cons ln acc)))
+        (t (extract-define-body (cdr ls) hdr nil acc))))))
+
+;; Extract verbatim `JOB <pool> <name> <full-argv>` lines from --list-jobs output, rejecting dry-run flags.
+(def- extract-job-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (if (not (s/starts-with ln "JOB "))
+        (extract-job-lines (cdr lines) acc)
+        (let ((toks (s/split-ws ln)))
+          (chk! (cat "dry-run flag forbidden in scheduled job: " ln)
+                (and (not (s/contains ln "--check-only")) (not (s/contains ln " -n "))))
+          (chk! (cat "malformed JOB line: " ln) (fx>= (len toks) 4))
+          (extract-job-lines (cdr lines) (cons ln acc)))))))
+
+;; Count lines in ls that start with prefix pfx.
+(def- count-lines-with-pfx ((ls (list str)) (pfx str) (acc i64)) -> i64
+  (if (null ls)
+    acc
+    (count-lines-with-pfx (cdr ls) pfx (if (s/starts-with (car ls) pfx) (fx+ acc 1) acc))))
+
+;; Format an argv list bijectively as `<argc> <len0>:<arg0> <len1>:<arg1> ...` (H2).
+(def- fmt-argv-tokens ((av (list str)) (acc (list str))) -> str
+  (if (null av)
+    (string-join (reverse acc) " ")
+    (let ((a (car av)))
+      (fmt-argv-tokens (cdr av) (cons (cat (str (len a)) ":" a) acc)))))
+
+;; Format an expected bijective `JOB <pool> <name> <argc> <len>:<arg> ...` line (H2).
+(def- exp-job ((pool str) (name str) (av (list str))) -> str
+  (cat "JOB " pool " " name " " (str (len av)) " " (fmt-argv-tokens av nil)))
+
+;; Expand a list of library dirs into flat (`--lib-dir` d1 `--lib-dir` d2 ...) tokens.
+(def- exp-lib-flags ((libs (list str)) (acc (list str))) -> (list str)
+  (if (null libs)
+    (reverse acc)
+    (exp-lib-flags (cdr libs) (cons (car libs) (cons "--lib-dir" acc)))))
+
+;; Format an expected alien-run JOB line with the exact close-extra-fds wrapper argv (H2).
+(def- exp-ar-job ((pool str) (name str) (libs (list str)) (script str)) -> str
+  (exp-job pool name
+           (append (list "/bin/sh" "-c" "exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; exec \"$@\""
+                         "_" "build/alien-run")
+                   (exp-lib-flags libs nil)
+                   (list script))))
+
+;; Execute run_ml_domain_tests.aln --list-jobs for (dom, cbr) and return its emitted lines (fail-closed).
+(def- list-domain-jobs! ((dom str) (cbr str)) -> (list str) !exec
+  (let ((r (sh/exec-cmd
+             (list "build/alien-run" "--lib-dir" "lib" "tests/ml/runners/run_ml_domain_tests.aln"
+                   "--list-jobs" "--darwin" "0" "--can-build-rt" cbr
+                   "--cc" "cc" "--cc-info" "cc" "--rt-libdir" "ext/ml/build" "--make" "make" dom)
+             "")))
+    (chk! (cat "run_ml_domain_tests.aln --list-jobs " dom " cbr=" cbr " failed: " (at r 2))
+          (fx= (at r 0) 0))
+    (s/split-lines (at r 1))))
+
+;; True iff target equals at least one string in xs.
+(def- str-in-list-p ((target str) (xs (list str))) -> bool
+  (fx> (count-str-in xs target 0) 0))
+
+;; Extract the job name (3rd space-delimited token) from each `JOB <pool> <name> ...` line (H3).
+(def- extract-job-names ((job-lines (list str)) (acc (list str))) -> (list str)
+  (if (null job-lines)
+    (reverse acc)
+    (let ((toks (s/split-ws (car job-lines))))
+      (extract-job-names (cdr job-lines)
+                         (if (fx>= (len toks) 3) (cons (nth 2 toks) acc) acc)))))
+
+;; Extract completed job names from result lines matching `<tag> test-ml-<dom>/<name> ...` (H3).
+(def- extract-result-names ((lines (list str)) (dom str) (tags (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (car lines))
+           (toks (s/split-ws ln))
+           (pfx (cat "test-ml-" dom "/")))
+      (if (and (fx>= (len toks) 2)
+               (str-in-list-p (car toks) tags)
+               (s/starts-with (nth 1 toks) pfx))
+        (let ((spec (nth 1 toks)))
+          (extract-result-names (cdr lines) dom tags
+                                (cons (sub spec (len pfx) (len spec)) acc)))
+        (extract-result-names (cdr lines) dom tags acc)))))
+
+;; Count occurrences of target in xs.
+(def- count-str-in ((xs (list str)) (target str) (acc i64)) -> i64
+  (cond
+    ((null xs) acc)
+    ((equal (car xs) target) (count-str-in (cdr xs) target (fx+ acc 1)))
+    (t (count-str-in (cdr xs) target acc))))
+
+;; True iff every name in planned appears with exact count 1 in actual and lengths match (H3).
+(def- exact-1to1-jobs-p ((planned (list str)) (actual (list str))) -> bool
+  (and (fx= (len planned) (len actual))
+       (all-count-one-p planned actual)))
+
+;; Recursive helper for exact-1to1-jobs-p.
+(def- all-count-one-p ((planned (list str)) (actual (list str))) -> bool
+  (cond
+    ((null planned) t)
+    ((fx= (count-str-in actual (car planned) 0) 1) (all-count-one-p (cdr planned) actual))
+    (t nil)))
+
+;; Run the REAL `make test-ml-<dom>` target twice (all-pass and one-failing job) via ALIEN_ML_DOMAIN_DRYRUN_MODE,
+;; pinning MAKE and clearing MAKEFLAGS / ML_DOMAIN_TEST_JOBS (H1 + H2 + H3 + M2).
+;; Dry-run NEVER exits 0: pass must exit non-zero with `DRYRUN-OK <dom> <N>` and 1-to-1 [PASS] results;
+;; fail must exit non-zero without DRYRUN-OK and with [FAIL] on fail-job plus 1-to-1 results for every job.
+(def- check-real-make-domain! ((mk-bin str) (dom str) (fail-job str) (want-jobs (list str))
+                               (exact-jobs-p bool) (extra-jobs-arg str) (want-width str))
+    -> bool (!io !exec)
+  (let* ((base-argv (list "/usr/bin/env" "-u" "MAKEFLAGS" "-u" "ML_DOMAIN_TEST_JOBS"
+                          mk-bin (cat "MAKE=" mk-bin)
+                          "-o" "build/alien-compiler" "-o" "build/alien"
+                          "-o" "build/alien-run" "-o" "build/alien-ir-verify"
+                          "-o" "ext/ml/build/libalien_ml_rt.so"))
+         (mk-argv (if (fx> (len extra-jobs-arg) 0)
+                    (append base-argv (list extra-jobs-arg (cat "test-ml-" dom)))
+                    (append base-argv (list (cat "test-ml-" dom)))))
+         (rp (sh/exec-env (list (cons "ALIEN_ML_DOMAIN_DRYRUN_MODE" "pass")) mk-argv ""))
+         (rf (sh/exec-env (list (cons "ALIEN_ML_DOMAIN_DRYRUN_MODE" (cat "fail:" fail-job))) mk-argv ""))
+         (p-lines (s/split-lines (at rp 1)))
+         (f-lines (s/split-lines (at rf 1)))
+         (p-jobs (extract-job-lines p-lines nil))
+         (f-jobs (extract-job-lines f-lines nil))
+         (p-names (extract-job-names p-jobs nil))
+         (f-names (extract-job-names f-jobs nil))
+         (all-tags (list "[PASS]" "[PASS-WITH-SKIPS]" "[SKIP-SUITE]" "[FAIL]"))
+         (p-pass (extract-result-names p-lines dom (list "[PASS]") nil))
+         (p-fail (extract-result-names p-lines dom (list "[FAIL]") nil))
+         (f-all (extract-result-names f-lines dom all-tags nil))
+         (f-fail (extract-result-names f-lines dom (list "[FAIL]") nil))
+         (dry-marker (cat "DRYRUN-OK " dom " " (str (len p-names)))))
+    (chk! (cat "real `make test-ml-" dom "` dryrun pass must NEVER exit 0 (got rc=0)")
+          (not (fx= (at rp 0) 0)))
+    (chk! (cat "real `make test-ml-" dom "` dryrun pass must emit '" dry-marker "' and jobs=" want-width)
+          (and (str-in-list-p dry-marker p-lines)
+               (s/contains (at rp 1) (cat "(jobs=" want-width))
+               (null p-fail)))
+    (chk! (cat "real `make test-ml-" dom "` dryrun pass must report exact 1-to-1 [PASS] for every planned job")
+          (and (fx> (len p-names) 0) (exact-1to1-jobs-p p-names p-pass)))
+    (chk! (cat "real `make test-ml-" dom "` (one failing job " fail-job ") must exit non-zero, got rc=0")
+          (not (fx= (at rf 0) 0)))
+    (chk! (cat "real `make test-ml-" dom "` (fail) must omit DRYRUN-OK and report [FAIL] for " fail-job)
+          (and (not (s/contains (at rf 1) "DRYRUN-OK "))
+               (str-list-eq-p f-fail (list fail-job))
+               (s/contains (at rf 1) "LispError: FAIL: dryrun_planted_fail")))
+    (chk! (cat "real `make test-ml-" dom "` (fail) must report exact 1-to-1 result for every planned job")
+          (exact-1to1-jobs-p f-names f-all))
+    (if exact-jobs-p
+      (progn
+        (chk! (cat "real `make test-ml-" dom "` (pass) emitted exact bijective job argv list")
+              (str-list-eq-p p-jobs want-jobs))
+        (chk! (cat "real `make test-ml-" dom "` (fail) emitted exact bijective job argv list")
+              (str-list-eq-p f-jobs want-jobs))
+        t)
+      (progn
+        (chk! (cat "real `make test-ml-" dom "` (pass) emitted scheduled JOB lines")
+              (fx> (len p-jobs) 0))
+        t))))
+
+;; Authoritative complete ordered bijective JOB lines (pool, name, argc, AND per-arg length:value) for
+;; train (7), serve (18 = 16 par + 2 solo), and vulkan (4) (H1 + H2).
+(def- expected-train-job-lines ((mk str)) -> (list str)
+  (list
+    (exp-ar-job "par" "train-gate_a_parity_test"
+                (list "lib" "bench/ml/diffusion" "tests/ml/train")
+                "tests/ml/train/gate_a_parity_test.aln")
+    (exp-job "par" "ext-ml-test-bmm-ex" (list mk "-C" "ext/ml" "test-bmm-ex"))
+    (exp-job "par" "ext-ml-test-pinned-async-lt" (list mk "-C" "ext/ml" "test-pinned-async-lt"))
+    (exp-ar-job "par" "bench_abba_test"
+                (list "lib" "bench/ml/train" "tests/ml/train")
+                "tests/ml/train/bench_abba_test.aln")
+    (exp-ar-job "par" "format_dual_scorecard_test"
+                (list "lib" "bench/ml/train" "tests/ml/train")
+                "tests/ml/train/format_dual_scorecard_test.aln")
+    (exp-ar-job "par" "m37_train_cuda_pure_aln_test"
+                (list "lib") "tests/ml/llm/m37_train_cuda_pure_aln_test.aln")
+    (exp-job "par" "ext-ml-train"
+             (list "/bin/sh" "-c"
+                   (cat "set -eu; \"$@\" -C ext/ml/train c11-check host-whitebox "
+                        "ALIEN=\"$PWD/build/alien\" ALIEN_RUN=\"$PWD/build/alien-run\" "
+                        "ALIEN_IR_VERIFY=\"$PWD/build/alien-ir-verify\" arena-layout test-pure-aln")
+                   "_" mk))))
+
+;; Authoritative complete ordered bijective JOB lines for test-ml-serve (16 parallel + 2 solo) (L5).
+(def- expected-serve-job-lines ((mk str)) -> (list str)
+  (list
+    (exp-ar-job "par" "bench_fsm_structured_test"
+                (list "lib" "bench/ml/serve" "tests/ml/serve")
+                "tests/ml/serve/bench_fsm_structured_test.aln")
+    (exp-ar-job "par" "embed-bench_online_http_test"
+                (list "lib" "bench/ml/embed" "tests/ml/embed")
+                "tests/ml/embed/bench_online_http_test.aln")
+    (exp-ar-job "par" "bench_spec_decode_test"
+                (list "lib" "bench/ml/serve" "tests/ml/serve")
+                "tests/ml/serve/bench_spec_decode_test.aln")
+    (exp-ar-job "par" "vlm-run_a100_abba_test"
+                (list "lib" "bench/ml/vlm" "tests/ml/vlm")
+                "tests/ml/vlm/run_a100_abba_test.aln")
+    (exp-ar-job "par" "bench_radix_multiturn_test"
+                (list "lib" "bench/ml/serve" "tests/ml/serve")
+                "tests/ml/serve/bench_radix_multiturn_test.aln")
+    (exp-job "par" "serve-host-gate-a-and-probe"
+             (list "/bin/sh" "-c"
+                   (cat "set -eu; bdir=$(mktemp -d build/.ml-serve-test.XXXXXX); "
+                        "trap 'rm -rf -- \"$bdir\"' EXIT; "
+                        "\"$@\" -C ext/ml/serve BUILD_DIR=\"$PWD/$bdir\" test-host; "
+                        "build/alien-run --lib-dir lib --lib-dir bench/ml/serve "
+                        "--lib-dir tests/ml/serve --lib-dir tests/ml/llm "
+                        "tests/ml/serve/gate_a_test.aln \"$PWD/$bdir/libalien_serve_cuda.so\"; "
+                        "build/alien-run --lib-dir lib --lib-dir bench/ml/serve "
+                        "tests/ml/serve/probe_spec_tiebreak_test.aln")
+                   "_" mk))
+    (exp-ar-job "par" "gen_corpora_test"
+                (list "lib" "bench/ml/embed" "tests/ml/embed")
+                "tests/ml/embed/gen_corpora_test.aln")
+    (exp-ar-job "par" "bench_harness_test"
+                (list "lib" "bench/ml/serve" "tests/ml/serve")
+                "tests/ml/serve/bench_harness_test.aln")
+    (exp-ar-job "par" "calibrate_ar_cutoff_test"
+                (list "lib" "bench/ml/serve_scale" "tests/ml/serve_scale")
+                "tests/ml/serve_scale/calibrate_ar_cutoff_test.aln")
+    (exp-ar-job "par" "verify_invariants_test"
+                (list "lib" "bench/ml/serve" "tests/ml/serve")
+                "tests/ml/serve/verify_invariants_test.aln")
+    (exp-ar-job "par" "gate_a_engine_test"
+                (list "lib") "tests/ml/serve_scale/gate_a_engine_test.aln")
+    (exp-ar-job "par" "vlm-verify_parity_test"
+                (list "lib" "bench/ml/vlm" "tests/ml/vlm")
+                "tests/ml/vlm/verify_parity_test.aln")
+    (exp-ar-job "par" "m15_wave3_fs_leaves_test"
+                (list "lib") "tests/ml/core/m15_wave3_fs_leaves_test.aln")
+    (exp-job "par" "embed-tok"
+             (list "/bin/sh" "-c"
+                   (cat "set -eu; bdir=$(mktemp -d build/.embed-tok-test.XXXXXX); "
+                        "trap 'rm -rf -- \"$bdir\"' EXIT; "
+                        "\"$@\" -C ext/ml/embed HOST_BUILD=\"../../../$bdir\" test-tok")
+                   "_" mk))
+    (exp-ar-job "par" "embed-gate_a_parity_test"
+                (list "lib" "bench/ml/diffusion" "bench/ml/embed" "tests/ml/embed")
+                "tests/ml/embed/gate_a_parity_test.aln")
+    (exp-ar-job "par" "m18_wave5_dlpack_fs_test"
+                (list "lib" "tests/ml/ffi")
+                "tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln")
+    (exp-ar-job "solo" "gate_a_http_process_test"
+                (list "lib") "tests/ml/serve_scale/gate_a_http_process_test.aln")
+    (exp-job "solo" "alien_serve_e2e_test"
+             (list "/bin/sh" "-c" "exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; exec \"$@\""
+                   "_" "build/alien" "--acr" "-O2" "--lib-dir" "lib"
+                   "--file" "tests/ml/llm/alien_serve_e2e_test.aln" "--run" "main"))))
+
+;; Authoritative complete ordered bijective JOB lines for test-ml-vulkan (4 parallel) (L5).
+(def- expected-vulkan-job-lines () -> (list str)
+  (list
+    (exp-ar-job "par" "p8_vulkan_rt_test"
+                (list "lib") "tests/ml/cpu/p8_vulkan_rt_test.aln")
+    (exp-ar-job "par" "m15_wave3_fs_leaves_test"
+                (list "lib") "tests/ml/core/m15_wave3_fs_leaves_test.aln")
+    (exp-ar-job "par" "m13_vulkan_ml_test"
+                (list "lib") "tests/ml/m13_vulkan_ml_test.aln")
+    (exp-ar-job "par" "m18_wave5_dlpack_fs_test"
+                (list "lib" "tests/ml/ffi")
+                "tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln")))
+
 ;; Verify every check deduplicated from cpu_a / pure_gpu executes fatally and unconditionally via Shard 10.
-(def- check-shard10-targets! () -> bool !fs-ro
+(def- check-shard10-targets! () -> bool (!io !fs-ro !exec)
   (let* ((root-mk (read-file "Makefile"))
-         (train-cmds (target-exec-cmds root-mk "test-ml-train"))
-         (serve-cmds (target-exec-cmds root-mk "test-ml-serve"))
+         (is-darwin (s/contains (at (sh/exec-cmd (list "uname" "-s") "") 1) "Darwin"))
+         (dom-lines (s/split-lines (read-file "tests/ml/runners/run_ml_domain_tests.aln")))
+         (dlp-fn (aln-fn-body dom-lines "dlpack-job"))
+         (mk-bin (or (sh/which "make") "make"))
+         (exp-train (expected-train-job-lines "make"))
+         (exp-serve (expected-serve-job-lines "make"))
+         (exp-train-mk (expected-train-job-lines mk-bin))
+         (exp-serve-mk (expected-serve-job-lines mk-bin))
+         (exp-vk (expected-vulkan-job-lines))
+         (train-jobs-out (list-domain-jobs! "train" "1"))
+         (serve-jobs-1 (list-domain-jobs! "serve" "1"))
+         (serve-jobs-0 (list-domain-jobs! "serve" "0"))
+         (vk-jobs-1 (list-domain-jobs! "vulkan" "1"))
+         (vk-jobs-0 (list-domain-jobs! "vulkan" "0"))
+         (st-res (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
+                                    "tests/ml/runners/run_ml_domain_tests.aln" "--self-test") ""))
+         (st-out (at st-res 1))
          (dw-cmds (target-exec-cmds root-mk "test-ml-dw-gpu"))
          (moe-cmds (target-exec-cmds root-mk "test-moe"))
          (ml-mk (read-file "ext/ml/Makefile"))
@@ -508,59 +934,83 @@
          (serve-mk (read-file "ext/ml/serve/Makefile"))
          (moe-mk (read-file "ext/ml/moe/Makefile"))
          (dlpack-path "tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln"))
-    ;; 1. test-ml-train -> ext/ml test-pinned-async-lt, ext/ml/train c11-check/host-whitebox/arena-layout, m37.
-    (chk! "test-ml-train invokes ext/ml test-pinned-async-lt"
-          (cmds-have-submake-p train-cmds "ext/ml" "test-pinned-async-lt"))
+    ;; 0. Execute the REAL Makefile targets with CI's exact default invocation (width unset -> 4)
+    ;;    for train, serve, and vulkan, plus an extra width-2 check on train (H1 + H2 + H3 + M2).
+    (check-real-make-domain! mk-bin "train" "bench_abba_test" exp-train-mk t "" "4")
+    (check-real-make-domain! mk-bin "train" "bench_abba_test" exp-train-mk t "ML_DOMAIN_TEST_JOBS=2" "2")
+    (check-real-make-domain! mk-bin "serve" "alien_serve_e2e_test" exp-serve-mk (not is-darwin) "" "4")
+    (check-real-make-domain! mk-bin "vulkan" "m18_wave5_dlpack_fs_test" exp-vk t "" "4")
+    (chk! "run_ml_domain_tests.aln --self-test passes (72 MiB logs, M1 re-dispatch/classifier, missing log, H3)"
+          (and (fx= (at st-res 0) 0)
+               (s/contains st-out "[PASS] test-ml-selftest/fake_72m_pass ")
+               (s/contains st-out "[FAIL] test-ml-selftest/fake_72m_fail (rc=7, ")
+               (s/contains st-out "[output truncated: showing last 1048576 of ")
+               (s/contains st-out "TAIL_OUT_72M")
+               (s/contains st-out "TAIL_ERR_72M")
+               (s/contains st-out "[SKIP-SUITE] test-ml-selftest/fake_5k_skip_suite ")
+               (s/contains st-out "[SKIP-SUITE] late_suite_reason")
+               (s/contains st-out "... (1 more skip lines omitted)")
+               (s/contains st-out "[PASS] test-ml-selftest/fake_long_nonban ")
+               (s/contains st-out "missing or unreadable job log")
+               (s/contains st-out "missing job result")
+               (s/contains st-out "(not run: no workers left:")
+               (s/contains st-out "[PASS] test-ml-selftest/fake_m1_3 ")
+               (s/contains st-out "RUN_ML_DOMAIN_TESTS_SELF_TEST_OK")))
+    ;; 1. Complete bijective --list-jobs equality for both cbr=1 and cbr=0 (H2).
+    (chk! "train --list-jobs matches authoritative 7-job bijective argv inventory"
+          (str-list-eq-p (extract-job-lines train-jobs-out nil) exp-train))
+    (chk! "serve (cbr=1) --list-jobs matches authoritative 18-job bijective argv inventory"
+          (str-list-eq-p (extract-job-lines serve-jobs-1 nil) exp-serve))
+    (chk! "serve (cbr=0) --list-jobs matches authoritative 18-job bijective argv inventory"
+          (str-list-eq-p (extract-job-lines serve-jobs-0 nil) exp-serve))
+    (chk! "vulkan (cbr=1) --list-jobs matches authoritative 4-job bijective argv inventory"
+          (str-list-eq-p (extract-job-lines vk-jobs-1 nil) exp-vk))
+    (chk! "vulkan (cbr=0) --list-jobs matches authoritative 4-job bijective argv inventory"
+          (str-list-eq-p (extract-job-lines vk-jobs-0 nil) exp-vk))
+    ;; 2. test-ml-train -> both ifdef/else rules match exact recipe; verify deduplicated sub-make commands.
+    (chk! "test-ml-train (both ifdef and else rules) matches exact ML_DOMAIN_RUN_SH recipe (train)"
+          (target-delegates-domain-p root-mk "test-ml-train" "train"))
     (let ((pin-cmds (target-exec-cmds ml-mk "test-pinned-async-lt")))
       (chk! "ext/ml test-pinned-async-lt compiles m15_pinned_async_lt_ffi_test.aln"
             (cmds-have-alien-run-p pin-cmds (list "../../tests/ml/ffi/m15_pinned_async_lt_ffi_test.aln")))
       (chk! "ext/ml test-pinned-async-lt executes test_rt_pinned_async_lt"
             (cmds-have-exec-p pin-cmds "$$d/test_rt_pinned_async_lt" nil)))
-    (chk! "test-ml-train invokes ext/ml/train c11-check"
-          (cmds-have-submake-p train-cmds "ext/ml/train" "c11-check"))
     (chk! "ext/ml/train c11-check compiles with $(CC) -std=c11"
           (cmds-have-exec-p (target-exec-cmds train-mk "c11-check") "$(CC)" (list "-std=c11")))
-    (chk! "test-ml-train invokes ext/ml/train host-whitebox"
-          (cmds-have-submake-p train-cmds "ext/ml/train" "host-whitebox"))
     (let ((wb-cmds (target-exec-cmds train-mk "host-whitebox")))
       (chk! "ext/ml/train host-whitebox compiles test_at_host_whitebox.aln"
             (cmds-have-alien-run-p wb-cmds (list "test_at_host_whitebox.aln")))
       (chk! "ext/ml/train host-whitebox executes ./.host_whitebox_bin"
             (cmds-have-exec-p wb-cmds "./.host_whitebox_bin" nil)))
-    (chk! "test-ml-train invokes ext/ml/train arena-layout"
-          (cmds-have-submake-p train-cmds "ext/ml/train" "arena-layout"))
     (chk! "ext/ml/train arena-layout runs at_arena_layout_test.aln"
           (cmds-have-alien-run-p (target-exec-cmds train-mk "arena-layout")
                                  (list "tests/ml/llm/at_arena_layout_test.aln")))
-    (chk! "test-ml-train executes m37_train_cuda_pure_aln_test.aln"
-          (cmds-have-alien-run-p train-cmds (list "tests/ml/llm/m37_train_cuda_pure_aln_test.aln")))
-    ;; 2. test-ml-serve -> ext/ml/serve test-host, alien_serve_e2e_test (--acr -O2 --run main), dlpack.
-    (chk! "test-ml-serve invokes ext/ml/serve test-host"
-          (cmds-have-submake-p serve-cmds "ext/ml/serve" "test-host"))
+    ;; 3. test-ml-serve -> both ifdef/else rules match exact recipe; verify deduplicated commands.
+    (chk! "test-ml-serve (both ifdef and else rules) matches exact ML_DOMAIN_RUN_SH recipe (serve)"
+          (target-delegates-domain-p root-mk "test-ml-serve" "serve"))
     (chk! "ext/ml/serve test-host runs alien_serve_host_test.aln"
           (cmds-have-alien-run-p (target-exec-cmds serve-mk "test-host")
                                  (list "tests/ml/llm/alien_serve_host_test.aln")))
-    (chk! "test-ml-serve executes alien_serve_e2e_test (--acr -O2 --run main)"
-          (cmds-have-alien-e2e-p serve-cmds
-                                 (list "--acr" "-O2" "tests/ml/llm/alien_serve_e2e_test.aln")))
-    (chk! "test-ml-serve executes m18_wave5_dlpack_fs_test.aln on every branch"
-          (target-runs-dlpack-p root-mk "test-ml-serve" dlpack-path))
-    ;; 3. test-ml-dw-gpu -> m38_dw_gpu_cuda_pure_aln_test.aln.
+    (chk! "dlpack-job sets ALIEN_ML_RT_SKIP_LIVE on both live and skip-live branches"
+          (and (s/contains dlp-fn dlpack-path)
+               (s/contains dlp-fn "\"ALIEN_ML_RT_SKIP_LIVE\" \"0\"")
+               (s/contains dlp-fn "\"ALIEN_ML_RT_SKIP_LIVE\" \"1\"")))
+    ;; 4. test-ml-dw-gpu -> m38_dw_gpu_cuda_pure_aln_test.aln.
     (chk! "test-ml-dw-gpu executes m38_dw_gpu_cuda_pure_aln_test.aln"
           (cmds-have-alien-run-p dw-cmds (list "tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln")))
-    ;; 4. test-moe -> ext/ml/moe test-moe -> m39_moe_cuda_pure_aln_test.aln.
+    ;; 5. test-moe -> ext/ml/moe test-moe -> m39_moe_cuda_pure_aln_test.aln.
     (chk! "test-moe invokes ext/ml/moe test-moe"
           (cmds-have-submake-p moe-cmds "ext/ml/moe" "test-moe"))
     (chk! "ext/ml/moe test-moe executes m39_moe_cuda_pure_aln_test.aln"
           (cmds-have-alien-run-p (target-exec-cmds moe-mk "test-moe")
                                  (list "tests/ml/llm/m39_moe_cuda_pure_aln_test.aln")))
-    ;; 5. test-ml-vulkan -> m18_wave5_dlpack_fs_test.aln.
-    (chk! "test-ml-vulkan executes m18_wave5_dlpack_fs_test.aln on every branch"
-          (target-runs-dlpack-p root-mk "test-ml-vulkan" dlpack-path))
+    ;; 6. test-ml-vulkan -> both ifdef/else rules match exact recipe.
+    (chk! "test-ml-vulkan (both ifdef and else rules) matches exact ML_DOMAIN_RUN_SH recipe (vulkan)"
+          (target-delegates-domain-p root-mk "test-ml-vulkan" "vulkan"))
     t))
 
 ;; CLI entrypoint.
-(def xa-cli-main () -> i64 (!io !fs-ro)
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (check-workflow!)
   (check-shard10-targets!)
   (print "CI_ML_SHARD_COVERAGE_OK")

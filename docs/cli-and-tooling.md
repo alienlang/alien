@@ -3368,7 +3368,9 @@ All major subsystem and formal-verification runners support parallel execution a
     `--lib PATH`, or both. Pass already stripped `-Os` artifacts. The gate requires each named artifact to be
     a non-empty regular file of at most 12 MiB. It checks file sizes without scanning `ext/ml` or inspecting
     packed PTX, and enforces the limit even without `--check`. Do not pass `--root` or `--require-packed`.
-  - **Parallelism & Tier Knobs:** `ML_TEST_JOBS=8`, `ML_TEST_ARGS='--fast\|--full --jobs N'`,
+  - **Parallelism & Tier Knobs:** `ML_TEST_JOBS=8`, `ML_DOMAIN_TEST_JOBS=4` (`1..16`, worker width for
+    `make test-ml-serve`, `make test-ml-train`, and `make test-ml-vulkan` via
+    `tests/ml/runners/run_ml_domain_tests.aln`), `ML_TEST_ARGS='--fast\|--full --jobs N'`,
     `ML_TEST_SUITE=cpu` (`cpu_a` .. `cpu_e` runs one balanced fifth of the workers, while the default runs them all; any
     other `run_ml_tests.aln` section name works too), `ML_TEST_TAIL=1` (`0` skips `test-ml-w6` and the 5 trailing checks on non-final CI
     shards so they run once)
