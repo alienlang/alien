@@ -29,7 +29,7 @@
 (import vision_regress.review :only (test-h1 test-m2 test-m3 test-lows test-persp-and-bilateral
         test-wasm-no-tail-call-stack test-strip-ranges-61bit test-hsv-large-hue-and-strip-bounds
         test-ncc-const-patch-and-lab-overflow))
-(import vision_regress.gaussian_harris :only (test-f64-buf-extreme-and-negzero test-harris-column-tiling))
+(import vision_regress.gaussian_harris :only (test-f64-buf-extreme-and-negzero test-harris-column-tiling test-harris-flat-fast-path test-harris-nonflat-r512-multitile))
 (import vision_regress.parallel :only (test-par-scale-parity))
 (import vision_regress.fastpaths :only (test-fastpaths))
 (import vision_regress_mods.harris_mem :as hm)
@@ -99,6 +99,8 @@
   (test-ncc-const-patch-and-lab-overflow)
   (test-f64-buf-extreme-and-negzero)
   (test-harris-column-tiling)
+  (test-harris-flat-fast-path)
+  (test-harris-nonflat-r512-multitile)
   (test-par-scale-parity)
   (test-fastpaths)
   (test-ncc-flat-mixed)

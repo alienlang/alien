@@ -1,13 +1,13 @@
 ;;; Extreme floating-point Gaussian blur and column-tiled Harris parity for the vision regression suite.
-;;; This file keeps the two exported tests; their builders, oracles and crop checks live by topic under
+;;; This file keeps the four exported tests; their builders, oracles and crop checks live by topic under
 ;;; tests/stdlib/media/vision_regress/gaussian_harris_mods/.
 
 (module vision_regress.gaussian_harris
-  (export test-f64-buf-extreme-and-negzero test-harris-column-tiling)
+  (export test-f64-buf-extreme-and-negzero test-harris-column-tiling test-harris-flat-fast-path test-harris-nonflat-r512-multitile)
   (import vision.vision :as vis)
   (import vision.vision_conv :as vc)
   (import media_stdlib_helpers :only (is-err?))
-  (import vision_regress.common :only (assert! ok-fv ok-cs draw-rect))
+  (import vision_regress.common :only (assert! ok-fv ok-cs cs-eq? draw-rect))
   (import vision_regress.gaussian_harris_mods.f64_planes :only (all-fin-f64? all-pos-zero? all-rel-close?
           all-exact-bits? f64v-bit-eq? fill-split-f64 fill-alt-1e308 check-nonfin-reject))
   (import vision_regress.gaussian_harris_mods.harris_oracle :only (has-corner-x? test-harris-boundary-oracle))
@@ -116,4 +116,58 @@
         (assert! (fx> (vec-len full2) 10) "column-tiled Harris nms2 has >10 corners")
         (assert! (has-corner-x? full1 0 (vec-len full1) 15650) "seam 0|1 exact peak at x=15650 present at nms=1")
         (assert! (has-corner-x? full2 0 (vec-len full2) 15650) "seam 0|1 exact peak at x=15650 present at nms=2"))
-      t)))
+      t))
+
+  ;; Pins the byte-flat Harris fast path: flat 64x64 at thresh 0.0 stays empty, negative thresh and non-finite k stay Err,
+  ;; and a single impulse inside the Sobel influence rows falls through to full compute with >0 corners.
+  ;; The thresh and k check in harris-corners-tile is defense-in-depth behind harris-corners-impl validation.
+  ;; Inner-strip check bounds carry one-row Sobel halo slack, and overlapping halos mask a single-row shrink there.
+  (def test-harris-flat-fast-path () -> bool
+    (let* ((w 64) (h 64) (px 4096)
+           (lim (vis/vision-limits 32768 32768 33554432 1024))
+           ((flat !u8-vec) (u8-vec-make px 128))
+           (g-flat (vis/make-grayimg w h flat))
+           (c-flat0 (ok-cs (vis/vision-harris-corners-opts g-flat 1.5 0.04 0.0 1 100000 lim) "flat-thresh0"))
+           ((imp !u8-vec) (u8-vec-set (u8-vec-make px 128) (fx+ (fx* 2 w) 32) 255))
+           (g-imp (vis/make-grayimg w h imp))
+           (c-imp (ok-cs (vis/vision-harris-corners-opts g-imp 1.5 0.04 0.0 1 100000 lim) "impulse-edge")))
+      (assert! (fx= (vec-len c-flat0) 0) "flat 64x64 at thresh 0.0 has 0 corners")
+      (assert! (is-err? (vis/vision-harris-corners-opts g-flat 1.5 0.04 -1.0 1 100000 lim)) "flat at thresh -1.0 Err")
+      (assert! (is-err? (vis/vision-harris-corners-opts g-flat 1.5 (f64/ 1.0 0.0) 1.0e-5 1 100000 lim)) "flat at k +Inf Err")
+      (assert! (is-err? (vis/vision-harris-corners-opts g-flat 1.5 (f64/ 0.0 0.0) 1.0e-5 1 100000 lim)) "flat at k NaN Err")
+      (assert! (is-err? (vis/vision-harris-corners-opts g-flat 1.5 0.04 (f64/ 0.0 0.0) 1 100000 lim)) "flat at thresh NaN Err")
+      (assert! (fx> (vec-len c-imp) 0) "single edge impulse inside influence rows has >0 corners"))
+    (let* ((w2 256) (h2 256) (px2 65536)
+           (g-flat2 (vis/make-grayimg w2 h2 (u8-vec-make px2 128)))
+           (c-flat2 (ok-cs (vis/vision-harris-corners-par g-flat2 1.5 0.04 0.0) "flat-par-256")))
+      (assert! (fx= (vec-len c-flat2) 0) "flat 256x256 par across 8 strips has 0 corners"))
+    (let* ((w2 256) (h2 256) (idx (fx+ (fx* 100 w2) 128))
+           ((imp2 !u8-vec) (u8-vec-set (u8-vec-make 65536 128) idx 255))
+           (g-imp2 (vis/make-grayimg w2 h2 imp2))
+           (lim2 (vis/vision-limits 32768 32768 33554432 1024))
+           (c-imp2 (ok-cs (vis/vision-harris-corners-par g-imp2 1.5 0.04 0.0) "impulse-par-256"))
+           (c-seq2 (ok-cs (vis/vision-harris-corners-opts g-imp2 1.5 0.04 0.0 1 100000 lim2) "impulse-seq-256")))
+      (assert! (fx> (vec-len c-imp2) 0) "impulse at row 100 in 256x256 par has >0 corners")
+      (assert! (cs-eq? c-imp2 c-seq2) "par and seq bit-exact on impulse at row 100"))
+    (let* ((lim (vis/vision-limits 32768 32768 33554432 1024))
+           (g-edge0 (vis/make-grayimg 64 64 (u8-vec-set (u8-vec-make 4096 128) 32 255)))
+           (c-edge0 (ok-cs (vis/vision-harris-corners-opts g-edge0 1.5 0.04 0.0 0 100000 lim) "impulse-top0")))
+      (assert! (fx> (vec-len c-edge0) 0) "impulse at row 0 with nms 0 has >0 corners"))
+    (let* ((lim (vis/vision-limits 32768 32768 33554432 1024))
+           (g-edge1 (vis/make-grayimg 64 64 (u8-vec-set (u8-vec-make 4096 128) (fx+ (fx* 63 64) 32) 255)))
+           (c-edge1 (ok-cs (vis/vision-harris-corners-opts g-edge1 1.5 0.04 0.0 0 100000 lim) "impulse-bot63")))
+      (assert! (fx> (vec-len c-edge1) 0) "impulse at row 63 with nms 0 has >0 corners"))
+    t)
+
+  ;; Non-flat 1152x513 at sigma 170.66 (r=512, slots=1025, nms=32, multi-tile): two impulses exercise the 1025-slot ring,
+  ;; multi-tile border sizing and clamping, response modulo wrap, and 1154-wide row buffers that the flat 33.59M check skips.
+  (def test-harris-nonflat-r512-multitile () -> bool
+    (let* ((w 1152) (h 513) (px (fx* w h))
+           (lim (vis/vision-limits 32768 32768 33554432 1024))
+           ((b1 !u8-vec) (u8-vec-set (u8-vec-make px 128) (fx+ (fx* 256 w) 576) 255))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ (fx* 256 w) 1104) 255))
+           (g (vis/make-grayimg w h b2))
+           (c-seq (ok-cs (vis/vision-harris-corners-opts g 170.66 0.04 0.0 32 100000 lim) "r512-mt-seq")))
+      (assert! (fx> (vec-len c-seq) 0) "non-flat r512 multitile has >0 corners")
+      t))
+)
