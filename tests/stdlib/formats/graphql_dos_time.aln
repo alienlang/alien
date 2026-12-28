@@ -2,7 +2,8 @@
 ;;; floods, block-string and printer bombs must be rejected in under 5 ms, a 1,000-fragment cycle ring must be parsed,
 ;;; validated and analyzed in under 15 ms (headroom for loaded hosts, still far below any quadratic regression), the
 ;;; exponential fragment diamond (f1 -> f2+f2 -> ... -> f30) must be analyzed exactly in under 1 ms, and parsing and
-;;; printing must stay linear (about 1 MB of queries, SDL and block strings each under 100 ms). Every gate builds its own
+;;; printing must stay linear (about 1 MB of queries, SDL and block strings each under 100 ms, and long block string
+;;; lines full of quotes, tabs or 2-byte scalars under 5 ms). Every gate builds its own
 ;;; input and keeps the best of several runs (9 for the sub-millisecond bombs, so one preempted run cannot fail a gate);
 ;;; run with `--strict-types --caps io`; prints GQL_DOS_OK.
 
@@ -127,6 +128,11 @@
 (def- pipeline-gate ((label str) (src str) (o g/GqlOpts) (limit i64) (fails (list str))) -> (list str) !io
   (gate (cat label " (" (str (len src)) " B): parse + print") (best-pipeline src o 3 -1) limit fails))
 
+;; Gates a block string whose last line, after k line breaks, repeats unit 32,768 times: no stop byte on it may rescan the rest.
+(def- line-gate ((label str) (k i64) (unit str) (fails (list str))) -> (list str) !io
+  (gate (cat "block string, 32,768 " label " after " (str k) " line breaks: parse")
+    (best-validate-count (cat "{f(a:\"\"\"" (rep "\n" k) "a" (rep unit 32768) "\"\"\")}") 0 9 -1) 5000 fails))
+
 ;; Runs every bomb and throughput gate. Inputs are built as gate arguments, never bound here, so each gate runs on a
 ;; heap that does not hold the other gates' inputs (about 70 MB in total).
 (def main () -> str !io
@@ -168,5 +174,9 @@
          (t15 (pipeline-gate "block string with escapes"
                 (cat "{a(x: \"\"\"\n" (rep "    some indented line of block string text \\\"\"\" with escape\n" 16384) "\"\"\")}") d 100000 t14))
          (t16 (gate "8,000 duplicate fragments cycle-info-union: parse + validate"
-                (best-validate-count (cat "query{...F}\n" (rep "fragment F on Q{...A}\n" 8000)) 15999 3 -1) 30000 t15)))
-    (if (null t16) "GQL_DOS_OK" (cat "FAIL: " (string-join (reverse t16) "; ")))))
+                (best-validate-count (cat "query{...F}\n" (rep "fragment F on Q{...A}\n" 8000)) 15999 3 -1) 30000 t15))
+         (t17 (line-gate "quotes" 64 "\"x" t16))
+         (t18 (line-gate "tabs" 64 "\tx" t17))
+         (t19 (line-gate "2-byte scalars" 64 (cat (bytes-byte 195) (bytes-byte 169)) t18))
+         (t20 (line-gate "quotes" 63 "\"x" t19)))
+    (if (null t20) "GQL_DOS_OK" (cat "FAIL: " (string-join (reverse t20) "; ")))))
