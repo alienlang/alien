@@ -1,0 +1,50 @@
+;;; tests/stdlib/media/vision_regress/common_digests.aln -- SHA-256 digest pushes and FNV-1a golden hashes for the vision regression suite.
+
+(module vision_regress.common_digests
+  (import vision.vision :as vis)
+  (export push-u8-sb push-f64-bits-sb push-corners-sb fp-hu8 fp-hfv fp-hcs)
+
+  ;; Pushes all bytes of u8-vec v into affine !strbuf for deterministic SHA-256 hashing.
+  (def push-u8-sb ((sb !strbuf) (v u8-vec) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (push-u8-sb (strbuf-push-byte! sb (u8-vec-ref v i)) v (fx+ i 1) n)))
+
+  ;; Pushes raw IEEE-754 bits of f64-vec v into affine !strbuf for bit-exact SHA-256 hashing.
+  (def push-f64-bits-sb ((sb !strbuf) (v f64-vec) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (let* ((b (f64->bits (f64-vec-ref v i)))
+             ((s1 !strbuf) (strbuf-push-u32! sb (u64->i64 (u64-and b 4294967295)))))
+        (push-f64-bits-sb (strbuf-push-u32! s1 (u64->i64 (u64-and (u64-shr b 32) 4294967295))) v (fx+ i 1) n))))
+
+  ;; Pushes all Corner entries (count, x, y, f64->bits(response)) into affine !strbuf for SHA-256 hashing.
+  (def push-corners-sb ((sb !strbuf) (cs (vec vis/Corner)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (let* ((c (vec-ref cs i))
+             (b (f64->bits (vis/corner-response c)))
+             ((s1 !strbuf) (strbuf-push-u32! sb (vis/corner-x c)))
+             ((s2 !strbuf) (strbuf-push-u32! s1 (vis/corner-y c)))
+             ((s3 !strbuf) (strbuf-push-u32! s2 (u64->i64 (u64-and b 4294967295)))))
+        (push-corners-sb (strbuf-push-u32! s3 (u64->i64 (u64-and (u64-shr b 32) 4294967295))) cs (fx+ i 1) n))))
+
+  ;; FNV-1a mixing step for the golden hashes below.
+  (def- fp-mix ((h i64) (v i64)) -> i64 (fxand (fx* (fxxor h (fxand v 4294967295)) 16777619) 4294967295))
+
+  ;; FNV-1a hash of a byte buffer.
+  (def fp-hu8 ((v u8-vec) (i i64) (h i64)) -> i64
+    (if (fx>= i (u8-vec-len v)) h (fp-hu8 v (fx+ i 1) (fp-mix h (u8-vec-ref v i)))))
+
+  ;; FNV-1a hash of a float buffer over raw IEEE-754 bits, so a moved rounding changes it.
+  (def fp-hfv ((v f64-vec) (i i64) (h i64)) -> i64
+    (if (fx>= i (f64-vec-len v))
+      h
+      (let* ((b (f64->bits (f64-vec-ref v i)))
+             (lo0 (u64->i64 (u64-and b 4294967295))) (hi0 (u64->i64 (u64-shr b 32))))
+        (fp-hfv v (fx+ i 1) (fp-mix (fp-mix h (if (fixnump lo0) lo0 0)) (if (fixnump hi0) hi0 0))))))
+
+  ;; FNV-1a hash of a corner vector, responses included by raw bits through a one-lane buffer hash step.
+  (def fp-hcs ((v (vec vis/Corner)) (i i64) (h i64)) -> i64
+    (if (fx>= i (vec-len v))
+      (fp-mix h (vec-len v))
+      (let* ((c (vec-ref v i)) (b (f64->bits (vis/corner-response c)))
+             (lo0 (u64->i64 (u64-and b 4294967295))) (hi0 (u64->i64 (u64-shr b 32)))
+             (h1 (fp-mix (fp-mix h (vis/corner-x c)) (vis/corner-y c))))
+        (fp-hcs v (fx+ i 1) (fp-mix (fp-mix h1 (if (fixnump lo0) lo0 0)) (if (fixnump hi0) hi0 0)))))))

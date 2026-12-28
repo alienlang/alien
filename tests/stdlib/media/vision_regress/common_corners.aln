@@ -1,0 +1,19 @@
+;;; tests/stdlib/media/vision_regress/common_corners.aln -- Exact Corner vector equality for the vision regression suite.
+
+(module vision_regress.common_corners
+  (import vision.vision :as vis)
+  (export cs-eq-loop cs-eq?)
+
+  ;; Exact equality loop for Corner vectors.
+  (def cs-eq-loop ((a (vec vis/Corner)) (b (vec vis/Corner)) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((ca (vec-ref a i)) (cb (vec-ref b i)))
+        (and (fx= (vis/corner-x ca) (vis/corner-x cb))
+             (fx= (vis/corner-y ca) (vis/corner-y cb))
+             (f64= (vis/corner-response ca) (vis/corner-response cb))
+             (cs-eq-loop a b (fx+ i 1) n)))))
+
+  ;; Exact equality predicate for Corner vectors.
+  (def cs-eq? ((a (vec vis/Corner)) (b (vec vis/Corner))) -> bool
+    (and (fx= (vec-len a) (vec-len b)) (cs-eq-loop a b 0 (vec-len a)))))

@@ -1740,7 +1740,19 @@
       "tests/stdlib/media/webp_checked_mods/errors_late_anim.aln"
       "tests/stdlib/media/webp_checked_mods/errors_late_caps.aln"
       "tests/stdlib/media/webp_checked_mods/errors_late_encoder.aln"
-      "tests/stdlib/media/webp_checked_mods/errors_late_nested.aln"))
+      "tests/stdlib/media/webp_checked_mods/errors_late_nested.aln"
+      "tests/stdlib/media/gif_webp/common_mods/vp8l_bits_riff.aln"
+      "tests/stdlib/media/gif_webp/common_mods/vp8l_bits_stream.aln"
+      "tests/stdlib/media/gif_webp/common_mods/vp8l_bits_writer.aln"
+      "tests/stdlib/media/jpeg/conformance_mods/review_regressions_checks.aln"
+      "tests/stdlib/media/jpeg/conformance_mods/review_regressions_fixtures.aln"
+      "tests/stdlib/media/vision_regress/common_asserts.aln"
+      "tests/stdlib/media/vision_regress/common_corners.aln"
+      "tests/stdlib/media/vision_regress/common_digests.aln"
+      "tests/stdlib/media/vision_regress/common_images.aln"
+      "tests/stdlib/media/webp_checked_mods/interop_images.aln"
+      "tests/stdlib/media/webp_checked_mods/interop_library.aln"
+      "tests/stdlib/media/webp_checked_mods/interop_reuse.aln"))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
   (def- xrt-fmt-check-test-files-13 () -> (list str)
