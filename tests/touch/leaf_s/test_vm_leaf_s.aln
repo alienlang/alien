@@ -83,10 +83,10 @@
         "--defsym=xa_leafsig_am_vm_s_consts_a808666a0c264f18=am_vm_s_consts"
         "--defsym=xa_leafsig_am_vm_s_verify_71c8ecd99d2ea5f7=am_vm_s_verify"))
 
-;; Shared Typed Alien-S case module. Wasm has no extern-leaf, so its link uses fail-closed placeholder bodies.
+;; Shared Typed Alien-S case module. A Wasm extern-leaf is always a host import, which wasm-host binds to the audited leaf.
 (def- build-cases ((path str) (tgt str) (wasm bool)) -> str (!fs !fs-ro !exec !io)
   (let* ((pre (read-file "tests/touch/leaf_s/helpers/vm_imports.als"))
-         (imports (if wasm (s/replace-all (s/replace-all pre "(extern-leaf " "(def ") "-> i64)" "-> i64 (return 251))") pre)))
+         (imports (if wasm (s/replace-all pre "-> i64)" "-> i64 :module \"env\")") pre)))
     (write-file (cat path ".als") (cat imports "\n" (read-file "tests/touch/leaf_s/helpers/vm_case_tables.als") "\n"
                                        (read-file "tests/touch/leaf_s/helpers/vm_cases.als")))
     (build (cat path ".als") (cat path ".o") tgt (list "-O2"))
@@ -130,9 +130,11 @@
                   (run (append (list ld "-static" "-e" "main" case host sys guard (leaf dir tgt ".o") "-o" exe) (sigs)) 0)
                   (parity (cat "AArch64 QEMU " opt) (list qemu exe)))) (list "-O2" "-Os")) 0))))
 
-;; Node only provides linear memory and the raw Wasm ABI calls for malformed pointer/length pairs.
+;; Node provides linear memory, the raw Wasm ABI calls for malformed pointer/length pairs, and the case module's leaf
+;; imports, each of which calls the production leaf exported by the same instance.
 (def- wasm-host () -> str
-  (cat "const x = new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[1]))).exports;\n"
+  (cat "const env = {}; for (const f of ['" (string-join (names) "','") "']) env[f] = (...a) => x[f](...a);\n"
+       "const x = new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[1])), {env}).exports;\n"
        "const n = 4194304, p = x.__heap_base.value, b = p + 48, lo = -(1n << 63n); x.memory.grow(193);\n"
        "const v = x.am_vm_s_verify, c = x.am_vm_s_consts, r = x.am_vm_s_run; x.vm_base_module(p,148n);\n"
        "const bad = [v(0,48n,b,100n),v(p,48n,0,100n),v(p,47n,b,100n),v(p,49n,b,100n),v(p,48n,b,101n),\n"
@@ -145,15 +147,15 @@
        "const rc = x.vm_cases(p,BigInt(n),p+n,BigInt(n),p+2*n,BigInt(n),100000n,1n);\n"
        "if (rc !== 0n) throw Error(`VM case ${rc}`); console.log('[PASS] vm_leaf_s parity');"))
 
-;; Place the audited object first, so wasm-ld resolves all three global calls to production, not the failing placeholders.
+;; Link the audited object with the cases. Each leaf has one definition, since not every wasm-ld can allow a second.
 (def- wasm ((wd str)) -> i64 (!fs !fs-ro !exec !io !dyn)
   (let ((node (oa/find-tool "node")) (ld (oa/find-tool "wasm-ld")) (tgt "wasm32-none"))
     (if (or (null node) (null ld)) (skip "Wasm32 parity: needs node and wasm-ld")
       (let ((drv (build-cases (cat wd "/wasm-cases") tgt t)))
         (each (lambda ((opt str))
                 (let* ((dir (tier wd opt)) (exe (cat dir "/vm.wasm")))
-                  (run (append (list ld "--no-entry" "--allow-multiple-definition" "--export=__heap_base"
-                                     "--export=vm_cases" "--export=vm_base_module" "-o" exe (leaf dir tgt ".o") drv)
+                  (run (append (list ld "--no-entry" "--export=__heap_base" "--export=vm_cases"
+                                     "--export=vm_base_module" "-o" exe (leaf dir tgt ".o") drv)
                                (each (lambda ((x str)) -> str (cat "--export=" x)) (names))) 0)
                   (parity (cat "Node Wasm32 " opt) (list node "-e" (wasm-host) exe)))) (list "-O2" "-Os")) 0))))
 
