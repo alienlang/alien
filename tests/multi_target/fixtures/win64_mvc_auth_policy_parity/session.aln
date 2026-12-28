@@ -1,0 +1,182 @@
+;;; Session cookies and CSRF checks of the MVC layer. Keys, sealed cookies and tokens come from a separate HKDF,
+;;; HMAC and ChaCha20-Poly1305 implementation; the fixture opens those cookies and must seal the same bytes.
+;;; All keys here are public test bytes. Every refused request or payload breaks one rule.
+(import mvc.core :as core)
+(import mvc.session :as ses)
+(import mvc.types :as mvc)
+(import result :as res)
+(import session_vectors :as v)
+(import w :as w)
+(import web.mw :as mw)
+(import web.types :as wt)
+
+;; The session of a reference row; the flash kind is n for a notice and a for an alert.
+(def- data ((d v/Sess)) -> mvc/SessionData
+  (mvc/make-sessiondata (at d 0) (at d 1) (at d 2) (at d 3)
+    (case (at d 4) ("n" (mvc/FlashNotice (at d 5))) ("a" (mvc/FlashAlert (at d 5))) (else (mvc/FlashNone))) nil))
+
+;; Every field of a session as text, with the flash kind before its message.
+(def- shown ((s mvc/SessionData)) -> (list str)
+  (list (mvc/sessiondata-sid s) (str (mvc/sessiondata-uid s)) (str (mvc/sessiondata-epoch s)) (str (mvc/sessiondata-abs-exp s))
+    (match (mvc/sessiondata-flash s) ((mvc/FlashNone) "none") ((mvc/FlashNotice m) (cat "notice " (w/show m))) ((mvc/FlashAlert m) (cat "alert " (w/show m))))
+    (if (mvc/sessiondata-dirty s) "dirty" "clean")))
+
+;; A session or the error.
+(def- opened ((r (res/Result mvc/SessionData str))) -> (list str)
+  (match r ((res/Ok s) (shown s)) ((res/Err e) (list e))))
+
+;; Text of a result, in the form of `show`.
+(def- text ((r (res/Result str str))) -> str (match r ((res/Ok s) (w/show s)) ((res/Err e) (cat "Err " e))))
+
+;; Cookie policy with the reference key: `sid` for app.test, at most age seconds.
+(def- cookie ((tls bool) (age i64)) -> mw/CookieCfg
+  (mw/make-cookiecfg "sid" "k1" (put (map) "k1" (v/cookie-key)) "app.test" tls age "Lax"))
+
+;; A request with the given headers.
+(def- request ((hs (list (pair str str)))) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) "POST" "/" "" "app.test" hs (vec) (wt/ReqEmpty) "" "" 0 "r1"))
+
+;; Fresh random material of a request, fixed here.
+(def- entropy ((sid str)) -> mvc/MvcEntropy
+  (w/must "entropy" (mvc/mvc-entropy-make "AAAAAAAAAAAAAAAAAAAAAA" sid (v/mask))))
+
+;; Derived keys, or the error.
+(def- keys ((xs (list v/Key))) -> str
+  (if (null xs) ""
+    (let ((r (car xs)))
+      (cat (w/check (cat "keys " (at r 0))
+             (match (ses/session-derive-keys (at r 1) (at r 2) (at r 3))
+               ((res/Ok k) (list (w/show (ses/sessionkeys-cookie-aead-key k)) (w/show (ses/sessionkeys-csrf-hmac-key k)))) ((res/Err e) (list e)))
+             (at r 4))
+        (keys (cdr xs))))))
+
+;; Nonces, or the error.
+(def- nonces ((xs (list v/Nonce))) -> str
+  (if (null xs) ""
+    (let ((r (car xs)))
+      (cat (w/check (cat "nonce " (at r 0)) (text (ses/mvc-nonce-encode (at r 1) (at r 2) (at r 3))) (at r 4)) (nonces (cdr xs))))))
+
+;; Set-Cookie values sealed from sessions.
+(def- seals ((xs (list v/Seal))) -> str
+  (if (null xs) ""
+    (let ((r (car xs)))
+      (cat (w/check (cat "seal " (at r 0)) (text (ses/session-cookie-seal (cookie (at r 1) (at r 2)) (v/nonce) (data (at r 3)) (at r 4))) (at r 5))
+        (seals (cdr xs))))))
+
+;; Cookie policy after a key change: k2 is active, and k1 stays in the ring for old cookies.
+(def- ring () -> mw/CookieCfg
+  (mw/make-cookiecfg "sid" "k2" (put (put (map) "k1" (v/cookie-key)) "k2" (v/next-key)) "app.test" nil 3600 "Lax"))
+
+;; Sessions opened under one cookie policy from cookies that the reference sealed.
+(def- opens ((group str) (cfg mw/CookieCfg) (xs (list v/Open))) -> str
+  (if (null xs) ""
+    (let ((r (car xs)))
+      (cat (w/check (cat group " " (at r 0)) (opened (ses/session-cookie-open cfg (at r 1) (at r 2))) (at r 3)) (opens group cfg (cdr xs))))))
+
+;; Cookies found in request headers, with the authenticated expiry; the plain reader must agree.
+(def- reads ((xs (list v/Read))) -> str
+  (if (null xs) ""
+    (let* ((r (car xs)) (cfg (cookie (at r 1) 3600)) (req (request (at r 2))))
+      (cat (w/check (cat "read " (at r 0))
+             (list (match (ses/session-read-with-exp cfg req (v/now)) ((res/Err e) (list e)) ((res/Ok x) (if (null x) (list "absent") (cons (str (car x)) (shown (cdr x))))))
+               (match (ses/session-read cfg req (v/now)) ((res/Err e) (list e)) ((res/Ok x) (if (null x) (list "absent") (shown x)))))
+             (list (at r 3) (at r 4)))
+        (reads (cdr xs))))))
+
+;; Session policy of the application.
+(def- policy ((key str) (origin str) (age i64)) -> ses/SessionCfg (ses/make-sessioncfg (cookie nil 3600) key origin age))
+
+;; New sessions and replacement of the session ID.
+(def- starts ((xs (list v/Start))) -> str
+  (if (null xs) ""
+    (let ((r (car xs)))
+      (cat (w/check (cat "start " (at r 0)) (opened (ses/session-start (policy (v/csrf-key) (v/origin) (at r 1)) (entropy (at r 2)) (at r 3))) (at r 4))
+        (starts (cdr xs))))))
+
+;; Replacement of the session ID in a session.
+(def- rotations ((xs (list v/Rotate))) -> str
+  (if (null xs) ""
+    (let ((r (car xs)))
+      (cat (w/check (cat "rotate " (at r 0)) (opened (ses/session-rotate-data (data (at r 1)) (entropy (at r 2)) (at r 3))) (at r 4))
+        (rotations (cdr xs))))))
+
+;; Origin decisions, then the refusals and results of the four CSRF entry points.
+(def- origins ((xs (list v/Origin))) -> str
+  (if (null xs) ""
+    (let ((r (car xs)))
+      (cat (w/check (cat "origin " (at r 0)) (if (ses/session-origin-ok-p (request (at r 2)) (at r 1)) 1 0) (at r 3)) (origins (cdr xs))))))
+
+;; A refusal as status and message.
+(def- refused ((e wt/WebErr)) -> str (cat (str (wt/web-err-status e)) " " (wt/web-err-msg e)))
+
+;; A boolean verdict, or the refusal.
+(def- verdict ((r (res/Result bool wt/WebErr))) -> str (match r ((res/Ok ok) (if ok "ok" "false")) ((res/Err e) (refused e))))
+
+;; Every reference request goes through each entry point; the last two return a token under the new mask.
+(def- csrfs ((xs (list v/Csrf))) -> str
+  (if (null xs) ""
+    (let* ((r (car xs)) (cfg (policy (at r 1) (v/origin) 3600)) (s (mvc/session-anonymous (at r 2) 2)) (req (request (at r 3)))
+           (form (core/rawparams-from-pairs (at r 4))))
+      (cat (w/check (cat "csrf " (at r 0))
+             (list (verdict (ses/session-csrf-check cfg s req form)) (verdict (ses/session-csrf-check-origin-ok cfg s req form))
+               (match (ses/session-csrf-check-and-remask cfg s req form (entropy (v/sid2)) nil) ((res/Ok k) k) ((res/Err e) (refused e)))
+               (match (ses/session-csrf-verify cfg s req form t) ((res/Ok k) (mw/csrf-remask k (v/mask))) ((res/Err e) (refused e))))
+             (list (at r 5) (at r 6) (at r 7) (at r 8)))
+        (csrfs (cdr xs))))))
+
+;; What a new session ID never changes: the request, its random material and policy, the method and the three parameter sets.
+(def- request-part ((c mvc/MvcCtx)) -> (list (list str))
+  (let ((req (mvc/mvcctx-req c)) (e (mvc/mvcctx-entropy c)) (p (mvc/mvcctx-policy c)))
+    (list (list (wt/webreq-method req) (wt/webreq-path req) (wt/webreq-authority req) (wt/webreq-req-id req))
+      (list (mvc/mvcentropy-csp-nonce e) (mvc/mvcentropy-sid-rand e) (w/show (mvc/mvcentropy-csrf-mask32 e)))
+      (list (str (mvc/routepolicy-route-id p)) (str (mvc/routepolicy-auth-mode p)) (str (mvc/routepolicy-default-format p)) (mvc/mvcctx-effective-method c))
+      (list (get-or (mvc/mvcctx-path-params c) "id" "absent"))
+      (core/rawparams-get-list (mvc/mvcctx-query-params c) "q") (core/rawparams-get-list (mvc/mvcctx-body-params c) "b"))))
+
+;; Identity, whole environment and token of a context after its session ID was replaced.
+(def- context ((r (res/Result mvc/MvcCtx str))) -> (list (list str))
+  (match r
+    ((res/Err e) (list (list e)))
+    ((res/Ok c)
+     (let ((u (mvc/mvcctx-user c)) (env (mvc/mvcctx-env c)))
+       (append (list (shown (mvc/mvcctx-session c)) (if (null u) (list "no user") (list (str (mvc/authuser-id u)) (str (mvc/authuser-role u)) (str (mvc/authuser-epoch u))))
+         (list (if (wt/reqenv-authenticated env) "authenticated" "anonymous") (wt/reqenv-principal env) (wt/reqenv-tenant env) (str (wt/reqenv-now-unix env)) (str (wt/reqenv-now-ms env)) (wt/reqenv-nonce env))
+         (list (mvc/mvcctx-csrf-token c))) (request-part c))))))
+
+;; Rotation inside a controller: only the same user and epoch keep the loaded identity. The clock, whose milliseconds do
+;; not follow from its seconds, the nonce, the tenant and the request stay in every case.
+(def- contexts () -> str
+  (let* ((cfg (policy (v/csrf-key) (v/origin) 3600))
+         (ctx (mvc/make-mvcctx (request nil) (wt/make-reqenv (v/now) (fx+ (fx* (v/now) 1000) 789) "nonce-1" t "7" "acme") (entropy (v/sid2))
+                (w/must "route policy" (mvc/route-policy-make 5 'session 'json)) "PATCH" (map "id" "42")
+                (core/rawparams-from-pairs (list (cons "q" "q1") (cons "q" "q2"))) (core/rawparams-from-pairs (list (cons "b" "b1")))
+                (data (v/user-session)) (mvc/make-authuser 7 'admin 3) "old"))
+         (clock (list "acme" "1700000000" "1700000000789" "nonce-1")) (other (list "no user"))
+         (gone (append (list "anonymous" "") clock)) (keep (append (list "authenticated" "7") clock))
+         (part (list (list "POST" "/" "app.test" "r1") (list "AAAAAAAAAAAAAAAAAAAAAA" (v/sid2) (w/show (v/mask))) (list "5" "session" "json" "PATCH")
+                 (list "42") (list "q1" "q2") (list "b1")))
+         (want (lambda ((uid str) (epoch str) (user (list str)) (env (list str))) -> (list (list str))
+                 (append (list (list (v/sid2) uid epoch (str (v/late)) "none" "dirty") user env (list (v/token2))) part))))
+    (cat (w/check "context same identity" (context (ses/session-rotate-id cfg ctx 7 3)) (want "7" "3" (list "7" "admin" "3") keep))
+      (w/check "context other user" (context (ses/session-rotate-id cfg ctx 8 3)) (want "8" "3" other gone))
+      (w/check "context other epoch" (context (ses/session-rotate-id cfg ctx 7 4)) (want "7" "4" other gone))
+      (w/check "context logout" (context (ses/session-rotate-id cfg ctx 0 0)) (want "0" "0" other gone))
+      (w/check "context epoch without user" (context (ses/session-rotate-id cfg ctx 0 1)) (list (list "session: invalid rotation")))
+      (w/check "context short key" (context (ses/session-rotate-id (policy (w/pad "" "k" 31 "") (v/origin) 3600) ctx 7 3)) (list (list "csrf: invalid key or session")))
+      (w/check "refresh token" (match (ses/session-refresh-csrf cfg ctx) ((res/Ok c) (mvc/mvcctx-csrf-token c)) ((res/Err e) e)) (v/token1))
+      (w/check "refresh without session"
+        (match (ses/session-refresh-csrf cfg (mvc/mvcctx-with-session ctx (mvc/session-anonymous "" 2))) ((res/Ok c) (cat "[" (mvc/mvcctx-csrf-token c) "]")) ((res/Err e) e)) "[]"))))
+
+;; Tokens, cookie names and the cache header.
+(def- small () -> str
+  (let ((tok (lambda ((key str) (sid str)) -> str (text (ses/session-csrf-token key sid (entropy (v/sid2)))))) (bad "Err csrf: invalid key or session"))
+    (cat (w/check "token" (tok (v/csrf-key) (v/sid1)) (v/token1)) (w/check "token key 31" (tok (w/pad "" "k" 31 "") (v/sid1)) bad)
+      (w/check "token key 33" (tok (w/pad "" "k" 33 "") (v/sid1)) bad) (w/check "token without session" (tok (v/csrf-key) "") bad)
+      (w/check "cookie names" (list (ses/session-cookie-name (cookie nil 1)) (ses/session-cookie-name (cookie t 1))) (list "sid" "__Host-sid"))
+      (w/check "cache header" (wt/webresp-headers (ses/session-cache-private (wt/make-webresp 200 (list (cons "cache-control" "public") (cons "x-a" "1")) nil (wt/RespEmpty) nil)))
+        (list (cons "Cache-Control" "private, no-store") (cons "x-a" "1"))))))
+
+;; All groups, then the completion marker.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (keys (v/keys)) (nonces (v/nonces)) (seals (v/seals)) (opens "open" (cookie nil 3600) (v/opens)) (opens "ring" (ring) (v/ring)) (reads (v/reads)) (starts (v/starts)) (rotations (v/rotations))
+      (origins (v/origins)) (csrfs (v/csrfs)) (contexts) (small))))

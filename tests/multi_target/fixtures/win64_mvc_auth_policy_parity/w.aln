@@ -1,0 +1,44 @@
+;;; Named exact checks shared by the parameter, changeset, session and tab policy fixtures.
+(module w
+  (export check must unhex pad show show-all finish)
+  (import result :as res)
+  (import str :as s)
+
+  ;; Print the computed value of a named case, or stop with the value and its independent reference.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (cat name " = " (str got) "\n")
+      (error (cat "wrong " name ": " (str got) ", expected " (str want)))))
+
+  ;; Unwrap fixture setup, naming the step when the library refuses it.
+  (def (must a) ((name str) (value (res/Result a str))) -> a
+    (match value ((res/Ok x) x) ((res/Err e) (error (cat "wrong " name ": " e)))))
+
+  ;; Bytes of a reference written in hex; a malformed reference stops the program.
+  (def unhex ((text str)) -> str
+    (let ((x (s/hex-to-bytes text))) (if (stringp x) x (error "wrong reference hex"))))
+
+  ;; Append n copies of the one-byte string unit to out.
+  (def- pad-loop ((out !strbuf) (unit str) (n i64)) -> !strbuf
+    (if (fx<= n 0) out (pad-loop (strbuf-push-str! out unit) unit (fx- n 1))))
+
+  ;; head, n copies of unit, then tail: exact limit inputs without long literals.
+  (def pad ((head str) (unit str) (n i64) (tail str)) -> str
+    (strbuf-to-str (strbuf-push-str! (pad-loop (strbuf-push-str! (strbuf-new 64) head) unit n) tail)))
+
+  ;; True when bytes i to the end are printable ASCII.
+  (def- plain? ((v str) (i i64)) -> bool
+    (or (fx>= i (len v)) (and (fx>= (byte v i) 32) (fx<= (byte v i) 126) (plain? v (fx+ i 1)))))
+
+  ;; Text as it is when short and printable, short bytes as hex, and long values as length and SHA-256.
+  (def show ((v str)) -> str
+    (cond ((fx> (len v) 200) (cat "sha256:" (str (len v)) ":" (s/bytes-to-hex (sha256 v))))
+          ((plain? v 0) v)
+          (t (cat "hex:" (s/bytes-to-hex v)))))
+
+  ;; `show` for every string of a list, in order.
+  (def show-all ((xs (list str))) -> (list str)
+    (if (null xs) nil (cons (show (car xs)) (show-all (cdr xs)))))
+
+  ;; Only checked lines and the completion marker of the harness reach the output.
+  (def finish ((text str)) -> i64 (!io !exec)
+    (progn (write-stdout text) (write-stdout "complete\n") 0)))

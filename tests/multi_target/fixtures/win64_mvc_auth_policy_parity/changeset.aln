@@ -1,0 +1,141 @@
+;;; Changeset validation of the MVC layer: every validator, the write gate and the JSON error document.
+;;; Limits have their last good and first bad value. UTF-8 lengths and JSON come from an independent reference.
+(import mvc.changeset :as c)
+(import mvc.core :as core)
+(import changeset_vectors :as v)
+(import w :as w)
+
+;; Every changeset of this program validates a short text.
+(type Cs (core/Changeset str))
+
+;; A changeset without errors.
+(def- fresh () -> Cs (c/cs-for-create 'post "draft"))
+
+;; Recorded errors as field, code and message.
+(def- shown ((es (list core/FieldErr))) -> (list (list str))
+  (if (null es) nil
+    (cons (list (core/fielderr-field (car es)) (core/fielderr-code (car es)) (core/fielderr-msg (car es))) (shown (cdr es)))))
+
+;; Validity as 0 or 1 followed by the errors, so an accepted and a refused value both print what was computed.
+(def- state ((cs Cs)) -> (pair i64 (list (list str)))
+  (cons (if (c/cs-valid-p cs) 1 0) (shown (c/cs-errors cs))))
+
+;; Expected state: no error for a nil message, else one error on field f.
+(def- one ((code str) (msg (? str))) -> (pair i64 (list (list str)))
+  (if (null msg) (cons 1 nil) (cons 0 (list (list "f" code msg)))))
+
+;; Code point count of every reference string, or -1 when it is not UTF-8.
+(def- lengths ((xs (list v/Length))) -> str
+  (if (null xs) ""
+    (let ((r (car xs)))
+      (cat (w/check (cat "utf8 " (at r 0)) (c/utf8-length (at r 1)) (at r 2)) (lengths (cdr xs))))))
+
+;; Counts for n bytes of ASCII with unit written over the bytes from every position p on.
+(def- lane ((unit str) (n i64) (p i64)) -> (list i64)
+  (if (fx> (fx+ p (len unit)) n) nil
+    (cons (c/utf8-length (w/pad (w/pad "" "a" p unit) "a" (fx- n (fx+ p (len unit))) "")) (lane unit n (fx+ p 1)))))
+
+;; The answer repeated for every position.
+(def- same ((n i64) (x i64)) -> (list i64) (if (fx<= n 0) nil (cons x (same (fx- n 1) x))))
+
+;; Sizes n to 40 cross the 4, 8, 16 and 32 byte fast paths: a stray byte and a two-byte letter at every position.
+(def- lanes ((n i64)) -> str
+  (if (fx> n 40) ""
+    (cat (w/check (cat "stray byte in " (str n)) (lane (w/unhex "ff") n 0) (same n -1))
+      (w/check (cat "letter in " (str n)) (lane (w/unhex "c3a9") n 0) (same (fx- n 1) (fx- n 1))) (lanes (fx+ n 1)))))
+
+;; Presence, byte length and code point length.
+(def- texts ((xs (list v/Text))) -> str
+  (if (null xs) ""
+    (let* ((r (car xs)) (kind (at r 0)) (s (at r 2)) (lo (at r 3)) (hi (at r 4)))
+      (cat (w/check (cat kind " " (at r 1))
+             (state (case kind
+                      ("required" (c/validate-required (fresh) "f" s))
+                      ("length" (c/validate-length (fresh) "f" s lo hi))
+                      (else (c/validate-utf8-length (fresh) "f" s lo hi))))
+             (one (at r 5) (at r 6)))
+        (texts (cdr xs))))))
+
+;; Integer ranges, including the ends of the fixnum range.
+(def- ranges ((xs (list v/Range))) -> str
+  (if (null xs) ""
+    (let ((r (car xs)))
+      (cat (w/check (cat "range " (at r 0)) (state (c/validate-range-i64 (fresh) "f" (at r 1) (at r 2) (at r 3))) (one "range" (at r 4)))
+        (ranges (cdr xs))))))
+
+;; Lists of allowed values, patterns and predicates.
+(def- choices () -> str
+  (let ((in (lambda ((name str) (s str) (xs (list str)) (ok bool)) -> str
+              (w/check (cat "inclusion " name) (state (c/validate-inclusion (fresh) "f" s xs)) (one "inclusion" (if ok nil "is not included in the list")))))
+        (fmt (lambda ((name str) (s str) (pattern str) (msg (? str))) -> str
+               (w/check (cat "format " name) (state (c/validate-format (fresh) "f" s pattern)) (one "format" msg))))
+        (pred (lambda ((s str)) -> bool (equal s "draft"))))
+    (cat (in "first" "red" (list "red" "blue") t) (in "last" "blue" (list "red" "blue") t) (in "absent" "green" (list "red" "blue") nil)
+      (in "other case" "Red" (list "red" "blue") nil) (in "empty list" "red" nil nil) (in "empty value" "" (list "") t)
+      (fmt "match" "ab-12" "[a-z]+-[0-9]+" nil) (fmt "prefix only" "ab-12x" "[a-z]+-[0-9]+" "has invalid format")
+      (fmt "suffix only" "1ab-12" "[a-z]+-[0-9]+" "has invalid format") (fmt "bad pattern" "a" "(a" "has an unsupported format rule")
+      (fmt "pattern N" (w/pad "" "a" 256 "") (w/pad "" "a" 256 "") nil)
+      (fmt "pattern N+1" (w/pad "" "a" 257 "") (w/pad "" "a" 257 "") "has an unsupported format rule")
+      (fmt "input N" (w/pad "" "a" 16384 "") "a*" nil) (fmt "input N+1" (w/pad "" "a" 16385 "") "a*" "is too long to validate")
+      (w/check "format limits" (list (c/MVC-MAX-FORMAT-PATTERN-BYTES) (c/MVC-MAX-FORMAT-INPUT-BYTES)) (list 256 16384))
+      (w/check "custom accepts" (state (c/validate-custom (fresh) "f" "draft" "must be a draft" pred)) (one "draft" nil))
+      (w/check "custom refuses" (state (c/validate-custom (c/cs-for-create 'post "final") "f" "draft" "must be a draft" pred)) (one "draft" "must be a draft")))))
+
+;; The gate that every generated write asks, for each kind of changeset and operation.
+(def- gate () -> str
+  (let* ((mk (c/cs-for-create 'post "draft")) (up (c/cs-for-update 'post 7 "draft")) (odd (c/cs-new 'post 'delete 7 "draft"))
+         (bad (c/cs-add-error mk "f" "x" "y"))
+         (ask (lambda ((name str) (cs Cs) (tag sym) (op sym) (want (? str))) -> str
+                (w/check (cat "gate " name) (or (c/cs-write-refusal cs tag op) "write") (or want "write")))))
+    (cat (ask "create" mk 'post 'create nil) (ask "update" up 'post 'update nil) (ask "upsert new" mk 'post 'upsert nil) (ask "upsert old" up 'post 'upsert nil)
+      (ask "invalid" bad 'post 'create "invalid changeset") (ask "other model" mk 'user 'create "changeset model mismatch")
+      (ask "create from update" up 'post 'create "expected create changeset") (ask "update from create" mk 'post 'update "expected update changeset")
+      (ask "upsert other kind" odd 'post 'upsert "expected create or update changeset") (ask "unknown operation" mk 'post 'delete "expected create or update changeset")
+      (w/check "create fields" (list (str (c/cs-model-tag mk)) (str (c/cs-op-kind mk)) (str (c/cs-expected-ver mk)) (c/cs-data mk)) (list "post" "create" "0" "draft"))
+      (w/check "update fields" (list (str (c/cs-model-tag up)) (str (c/cs-op-kind up)) (str (c/cs-expected-ver up)) (c/cs-data up)) (list "post" "update" "7" "draft"))
+      (w/check "new fields" (list (str (c/cs-model-tag odd)) (str (c/cs-op-kind odd)) (str (c/cs-expected-ver odd)) (c/cs-data odd)) (list "post" "delete" "7" "draft")))))
+
+;; Each validator accepts a value after errors on its own and on another field. It must keep both errors, the metadata
+;; and the data, and the write stays refused.
+(def- kept () -> str
+  (let* ((cs (c/cs-add-error (c/cs-add-error (c/cs-for-update 'post 7 "draft") "g" "early" "one") "f" "late" "two"))
+         (row (lambda ((name str) (next Cs)) -> str
+                (w/check (cat "kept after " name)
+                  (list (state next) (list (str (c/cs-model-tag next)) (str (c/cs-op-kind next)) (str (c/cs-expected-ver next)) (c/cs-data next))
+                    (or (c/cs-write-refusal next 'post 'update) "write"))
+                  (list (cons 0 (list (list "g" "early" "one") (list "f" "late" "two"))) (list "post" "update" "7" "draft") "invalid changeset")))))
+    (cat (row "required" (c/validate-required cs "f" "x")) (row "required late text" (c/validate-required cs "f" " x"))
+      (row "length" (c/validate-length cs "f" "ab" 2 5)) (row "points" (c/validate-utf8-length cs "f" (w/unhex "c3a9c3a9") 2 3))
+      (row "range" (c/validate-range-i64 cs "f" 7 -5 7)) (row "inclusion" (c/validate-inclusion cs "f" "red" (list "red" "blue")))
+      (row "format" (c/validate-format cs "f" "ab-12" "[a-z]+-[0-9]+"))
+      (row "custom" (c/validate-custom cs "f" "draft" "must be a draft" (lambda ((s str)) -> bool (equal s "draft")))))))
+
+;; Add the reference errors in order. The code of each is its position, and copy? gives every name fresh bytes.
+(def- filled ((cs Cs) (es (list (pair str str))) (i i64) (copy? bool)) -> Cs
+  (if (null es) cs
+    (let ((f (car (car es))))
+      (filled (c/cs-add-error cs (if copy? (w/pad "" f 1 "") f) (str i) (cdr (car es))) (cdr es) (fx+ i 1) copy?))))
+
+;; Errors survive in insertion order next to the metadata, and queries look at the field and the code.
+(def- queries () -> str
+  (let ((cs (filled (c/cs-for-update 'post 7 "draft") (list (cons "a" "one") (cons "b" "two") (cons "a" "three") (cons "c" "four")) 0 nil)))
+    (cat (w/check "errors in order" (state cs) (cons 0 (list (list "a" "0" "one") (list "b" "1" "two") (list "a" "2" "three") (list "c" "3" "four"))))
+      (w/check "metadata kept" (list (str (c/cs-model-tag cs)) (str (c/cs-op-kind cs)) (str (c/cs-expected-ver cs)) (c/cs-data cs)) (list "post" "update" "7" "draft"))
+      (w/check "errors for a" (c/cs-errors-for cs "a") (list "one" "three")) (w/check "errors for d" (c/cs-errors-for cs "d") nil)
+      (w/check "error queries" (map-bits (list (c/cs-has-error-p cs "a" "2") (c/cs-has-error-p cs "a" "1") (c/cs-has-error-p cs "d" "2") (c/cs-has-error-p cs "c" "3"))) (list 1 0 0 1)))))
+
+;; Decisions as 0 and 1.
+(def- map-bits ((xs (list bool))) -> (list i64)
+  (if (null xs) nil (cons (if (car xs) 1 0) (map-bits (cdr xs)))))
+
+;; Error documents, with shared and with copied field names, because the emitter has a path for each.
+(def- documents ((xs (list v/Doc))) -> str
+  (if (null xs) ""
+    (let* ((r (car xs)) (name (at r 0)) (secrets (at r 2)) (want (at r 3))
+           (render (lambda ((cs Cs)) -> str (if (equal secrets (list "-")) (c/cs-errors->json cs) (c/cs-errors->json-redacted cs secrets)))))
+      (cat (w/check (cat "json " name) (w/show (render (filled (fresh) (at r 1) 0 nil))) want)
+        (w/check (cat "json copied " name) (w/show (render (filled (fresh) (at r 1) 0 t))) want) (documents (cdr xs))))))
+
+;; All groups, then the completion marker.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (lengths (v/lengths)) (lanes 2) (texts (v/texts)) (ranges (v/ranges)) (choices) (gate) (kept) (queries) (documents (v/documents)))))

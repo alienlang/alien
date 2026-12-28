@@ -1,0 +1,334 @@
+;;; References for session.aln from separate HKDF, HMAC-SHA-256, ChaCha20-Poly1305 (RFC 8439) and cookie code.
+;;; Every key here is a public test value.
+(module session_vectors
+  (export now late origin cookie-key next-key csrf-key mask nonce sid1 sid2 token1 token2 user-session Sess Key keys Nonce nonces Seal seals
+          Open opens ring Read reads Start starts Rotate rotations Origin origins Csrf csrfs)
+  (import w :as w)
+
+  ;; Session: ID, user, epoch, absolute expiry, flash kind and flash message.
+  (type Sess (tuple str i64 i64 i64 str str))
+
+  ;; Name, master secret, database, key ID and the two keys or the error.
+  (type Key (tuple str str str str (list str)))
+
+  ;; Name, boot epoch, worker slot, sequence and nonce or error.
+  (type Nonce (tuple str i64 i64 i64 str))
+
+  ;; Name, TLS, greatest age, session, time and Set-Cookie value or error.
+  (type Seal (tuple str bool i64 Sess i64 str))
+
+  ;; Name, cookie value, time and fields of the session or the error.
+  (type Open (tuple str str i64 (list str)))
+
+  ;; Name, TLS, headers, then the answer with and without the expiry.
+  (type Read (tuple str bool (list (pair str str)) (list str) (list str)))
+
+  ;; Name, lifetime, new session ID, time and session or error.
+  (type Start (tuple str i64 str i64 (list str)))
+
+  ;; Name, session, new session ID, time and session or error.
+  (type Rotate (tuple str Sess str i64 (list str)))
+
+  ;; Name, origin of the policy, headers and decision.
+  (type Origin (tuple str str (list (pair str str)) i64))
+
+  ;; Name, key, session ID, headers, form, then the answers of check, check without origin, remask and verify.
+  (type Csrf (tuple str str str (list (pair str str)) (list (pair str str)) str str str str))
+
+  ;; Time of most cases.
+  (def now () -> i64 1700000000)
+
+  ;; Absolute expiry of most sessions.
+  (def late () -> i64 1700007200)
+
+  ;; Origin of the application.
+  (def origin () -> str "https://app.test")
+
+  ;; Key of the cookies.
+  (def cookie-key () -> str (w/unhex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+
+  ;; Key k2 of a ring that still holds the key of the cookies as k1.
+  (def next-key () -> str (w/unhex "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f"))
+
+  ;; Key of the CSRF tokens.
+  (def csrf-key () -> str "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_")
+
+  ;; Mask of new tokens.
+  (def mask () -> str (w/unhex "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"))
+
+  ;; Nonce of sealed cookies.
+  (def nonce () -> str (w/unhex "c8c9cacbcccdcecfd0d1d2d3"))
+
+  ;; ID of the current session.
+  (def sid1 () -> str "AAECAwQFBgcICQoLDA0ODw")
+
+  ;; ID of the next session.
+  (def sid2 () -> str "8PHy8_T19vf4-fr7_P3-_w")
+
+  ;; Token of the current session under the mask.
+  (def token1 () -> str "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_aoTFnqTdrtfQtCt2rvQeP_oav0s8-1djTMnFJBFY7FQ")
+
+  ;; Token of the next session under the mask.
+  (def token2 () -> str "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8irXEVh_KDaQQVBM3VQ0D-N2PZbNBOCpbHvZp1UPM2bw")
+
+  ;; Session of user 7 in epoch 3 with a pending notice.
+  (def user-session () -> Sess (vec "AAECAwQFBgcICQoLDA0ODw" 7 3 1700007200 "n" "hi"))
+
+  ;; Key derivation.
+  (def keys () -> (list Key)
+    (list (vec "N" (w/pad "" "m" 32 "") "db-1" "k1" (list "hex:c636927924529660b4271b0181ac49bd7b7ca4d3da2231e58f287b3a478114aa" "hex:dda80507a369c05e6c0f8bbe227f131bdcac0a7d06c6a32101eb24a41c58fb1b"))
+      (vec "N-1" (w/pad "" "m" 31 "") "db-1" "k1" (list "session: master secret shorter than 32 bytes"))
+      (vec "longer" (w/pad "" "m" 65 "") "db-1" "k1" (list "hex:1a331d6c216c16830e39e12898ca41a0ed712ff43a787087eb1bdda36f07e18a" "hex:03292f7a220acbf94ffeff03bdb51abd74e8962d1b9c19d712f0690cf09ffd4b"))
+      (vec "binary" (w/unhex "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff") "9f0c" "2026" (list "hex:529ed1dfbc062b150f58a6be10fb951f60d832bdc0ccb75f3e1c54f1cf30291d" "hex:7ec93d3d7abbbd49a86928ff3a40c5ffd5ab6b2de2c470d98057b5683152126b"))
+      (vec "swapped context" (w/pad "" "m" 32 "") "k1" "db-1" (list "hex:1fafbd8f5c0e91532195b7fb08e9c108d4fcd0a1f6a7371f6cc6777d5a8aeeb7" "hex:cb6cf1efa037028856113c289e48d79bf1ace79c77e0a582d59236d9e58b5abb"))
+      (vec "no database" (w/pad "" "m" 32 "") "" "k1" (list "session: invalid key derivation context"))
+      (vec "no key ID" (w/pad "" "m" 32 "") "db-1" "" (list "session: invalid key derivation context"))
+      (vec "bar in database" (w/pad "" "m" 32 "") "db|1" "k1" (list "session: invalid key derivation context"))
+      (vec "bar in key ID" (w/pad "" "m" 32 "") "db-1" "k|" (list "session: invalid key derivation context"))))
+
+  ;; Big-endian nonce fields of 32, 16 and 48 bits.
+  (def nonces () -> (list Nonce)
+    (list (vec "zero" 0 0 0 "hex:000000000000000000000000")
+      (vec "N" 2147483647 65535 1099511627775 "hex:7fffffffffff00ffffffffff")
+      (vec "distinct bytes" 305419896 43981 623074554949 "hex:12345678abcd009112233445")
+      (vec "one each" 1 1 1 "hex:000000010001000000000001")
+      (vec "epoch N+1" 2147483648 0 0 "Err session: nonce allocator exhausted or invalid")
+      (vec "slot N+1" 0 65536 0 "Err session: nonce allocator exhausted or invalid")
+      (vec "sequence N+1" 0 0 1099511627776 "Err session: nonce allocator exhausted or invalid")
+      (vec "epoch negative" -1 0 0 "Err session: nonce allocator exhausted or invalid")
+      (vec "slot negative" 0 -1 0 "Err session: nonce allocator exhausted or invalid")
+      (vec "sequence negative" 0 0 -1 "Err session: nonce allocator exhausted or invalid")))
+
+  ;; Sealed cookies and refused sessions.
+  (def seals () -> (list Seal)
+    (list (vec "anonymous" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 0 0 1700007200 "" "") 1700000000 "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600")
+      (vec "user" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 7 3 1700007200 "" "") 1700000000 "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC71L5ohvvbFvkAWX1alP01_1iJItnxZGVgBUuG9SQeC; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600")
+      (vec "secure" t 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 0 0 1700007200 "" "") 1700000000 "__Host-sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP03L5WorgyUqEMNh8NpU5KKs; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600")
+      (vec "life left N" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 0 0 1700003600 "" "") 1700000000 "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWW1KlP02dgy7G3ltrDMRI4LuYubuh; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600")
+      (vec "life left N+1" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 0 0 1700003601 "" "") 1700000000 "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWW1KlPk3lAhQnv-Sj3ziI9URfiLQI; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600")
+      (vec "life left N-1" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 0 0 1700003599 "" "") 1700000000 "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0g_jzaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWW1GsNk1FJa2rZb89l0ZVFSrufnZ6; Path=/; HttpOnly; SameSite=Lax; Max-Age=3599")
+      (vec "one second left" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 0 0 1700000001 "" "") 1700000000 "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6cE02hzaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWWFSlPk2WRm-K242jbM8Oq7Z_e5ak; Path=/; HttpOnly; SameSite=Lax; Max-Age=1")
+      (vec "uid 18 digits" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 999999999999999999 999999999999999999 1700007200 "" "") 1700000000 "sha256:203:49f5f02961826b564be48aa3829ddf02ccc61c2a64cf8e51ea69c10c9e6740ec")
+      (vec "uid 19 digits" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 1000000000000000000 1 1700007200 "" "") 1700000000 "sha256:215:d5fa57d2122650a1c6d8b6a9f1b08131ce9ec3de306e3ea8cb3c23cffca459f6")
+      (vec "epoch 19 digits" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 1 1000000000000000000 1700007200 "" "") 1700000000 "sha256:215:d7a2d5da61b9838888a7e7d59801756cadb5646dee25e5c4917065bdd204f432")
+      (vec "notice" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 0 0 1700007200 "n" "Saved \"x\"\n") 1700000000 "sha256:219:16881fa7e7df1d03d6df28c1bdaa85da037c5cc756dd4bf3d03be18817c2fa01")
+      (vec "alert" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 7 3 1700007200 "a" (w/unhex "636166c3a9")) 1700000000 "sha256:208:dfa882aaa3d31b53f4b06d131827ed98ce79874d484f597d3b70a52c0493f191")
+      (vec "empty notice" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 0 0 1700007200 "n" "") 1700000000 "sha256:201:b826b8bc0bbcad8b6bf42c9df743a5a0f466e7f2d47bc146e858f9d2011a8bca")
+      (vec "payload N" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 0 0 1700007200 "n" (w/pad "" "x" 1928 "")) 1700000000 "sha256:2772:a59f18a31b7d0a67bd2530046f6358c179d0ce75f76947b34960ed8d4df8ae4b")
+      (vec "payload N+1" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 0 0 1700007200 "n" (w/pad "" "x" 1929 "")) 1700000000 "Err ErrSessionTooLarge")
+      (vec "expired now" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 0 0 1700000000 "" "") 1700000000 "Err session: expired or invalid payload")
+      (vec "no clock" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 0 0 1700007200 "" "") 0 "Err session: expired or invalid payload")
+      (vec "uid negative" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" -1 0 1700007200 "" "") 1700000000 "Err session: expired or invalid payload")
+      (vec "epoch negative" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 1 -1 1700007200 "" "") 1700000000 "Err session: expired or invalid payload")
+      (vec "anonymous epoch" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODw" 0 1 1700007200 "" "") 1700000000 "Err session: expired or invalid payload")
+      (vec "sid 21" nil 3600 (vec "AAECAwQFBgcICQoLDA0OD" 0 0 1700007200 "" "") 1700000000 "Err session: expired or invalid payload")
+      (vec "sid 23" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODwA" 0 0 1700007200 "" "") 1700000000 "Err session: expired or invalid payload")
+      (vec "sid plus" nil 3600 (vec "+AECAwQFBgcICQoLDA0ODw" 0 0 1700007200 "" "") 1700000000 "Err session: expired or invalid payload")
+      (vec "sid spare bits" nil 3600 (vec "AAECAwQFBgcICQoLDA0ODx" 0 0 1700007200 "" "") 1700000000 "Err session: expired or invalid payload")))
+
+  ;; Cookies sealed by the reference around good and bad payloads.
+  (def opens () -> (list Open)
+    (list (vec "compact" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean"))
+      (vec "compact user" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC71L5ohvvbFvkAWX1alP01_1iJItnxZGVgBUuG9SQeC" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "7" "3" "1700007200" "none" "clean"))
+      (vec "compact 11 digits" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvfHFvkAWWFSlP1N5hxMEIoBwF-zlT79sYJuAHQ" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "20000000000" "none" "clean"))
+      (vec "compact 18 digits" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC77OJA2tvjMt0kfUV2sNlpu3HZzHIkdoGm13B7Ox3HOzvZ8Fv8HQpDjkjmfMtTu8YYv4DTzf6RKA4mKTMp9xWmTVPg6kO0e3Vy4" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "999999999999999999" "999999999999999999" "999999999999999999" "none" "clean"))
+      (vec "compact last second" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWWFSlPk1cC5POtm015ZnAb83EnT0a" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700000001" "none" "clean"))
+      (vec "compact expired" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWWFSlP00UjK1t1uT8ESWBWkT-zkSz" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact user expired" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC71L5khvvbFvkAWWFSlP00CTslqSyH5TG_5SqqrxhP_" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact uid 19 digits" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7zMZk_v_HFvkAWWFSlP1Nn1X9tC4AKqGe81RfHyXrHx-HY7ouIUhdLHRUbAxyyUSy5" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact epoch 19 digits" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7zL5g_v_HFvkAWWFSlP1Nn1X9tFYAKqGe81RfHyXrHx-G5S9NYXj1NdjjqZ5JzwXb7" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact expiry 19 digits" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvHFvkAWWFSlP1Nn1X9tFYAUqX4nFIEQuLT2bikGD7Rged8p" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact uid zero prefix" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yNoc_ofDCvkAWWFOnP1N5jDJUhWiSSfxXVU8VTp3fpA" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact epoch zero prefix" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7zL5k_ofDCvkAWWFOnP1N5T6c2zzyEztglMkQtkmlIqQ" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact expiry zero prefix" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khv_PFvkAWWFSlP1N5bfL-YjQ8q_wxxo-RDh1xrA" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact 10 digits zero prefix" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khv_HFvkAWWFSlOk1_Rjvt1JfdApkPtAtAhaic" 1 (list "session: expired or invalid payload"))
+      (vec "compact early clock" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khuu_KuIZI2-A4P0DFzbYENXTZ" 1 (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "5" "none" "clean"))
+      (vec "compact uid empty" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7sMYc-uPHFvkARWlSlIeG_4NxnYtta_zQHuVA4ABo" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact epoch empty" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7zL4c-uPHFvkARWlSlIfs5oMN6of_mLxzoW6EGPpY" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact expiry empty" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7zL5khoZghwyS0ExtQnJTgmCmMT6o" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact uid sign" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7vMIc_ofDCvkAWWFOnP1N5YJG0UPlr1MiXSG7O1Eohuw" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact anonymous epoch" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5ghvvbFvkAWX1alP025qrzJLkIPtmUMMCtwY2_m" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact no last dot" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC71L5khvvbFvkAWX1alPwarPAC85bP5_C19FDWnUK0" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact trailing byte" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC71L5khvvbFvkAWX1alP01ns93a3myWlf_Tfwo6VY1Fqw" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact 39 bytes without dot" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP1OeHWap8v4Ad8YNzNOJM3u5" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact trailing dot" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP0155Q557tSJ0iSQLeNdKfKA1Q" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact sid separator" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC3yL5khvvbFvkAWX1alP01i1mLjI-13sZF60W4Y649w" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact sid character" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYrpXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP00y3_Hf9A3uNeqJ-cTIUfw-" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact sid spare bits" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCdy7yL5khvvbFvkAWX1alP02a4Dr244IdomlTZKvQFjb0" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact cut" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvmCW2tLrPWexuc25ouc56zQ" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact mark only" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYhlEnSWoMvFEJSwLeudi6bg" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 0 below" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khoPbFvkAWX1alP02rx8bW260g5ydubgXaJ--S" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 0 above" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khtfbFvkAWX1alP03bvhkuafvi0loVVKLhcYJc" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 1 below" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvu7FvkAWX1alP0368tKtkBcxgMGSp7LNFBMN" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 1 above" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvvFvkAWX1alP02OMzukQHt5-LSNrfd3Vhwf" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 2 below" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbavkAWX1alP02eG48Bi5jDF3y2e_qld1vY" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 2 above" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbPvkAWX1alP00Nswm9a1KqUBbBzhwJSksf" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 3 below" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFoUAWX1alP032xXzwsZE3E2e-ZOh3VMTA" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 3 above" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFtEAWX1alP02xdY5ihQ0lVjNuUs32keSW" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 4 below" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvl8WX1alP01l8cMZDeu8MrueZzV5S4Ka" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 4 above" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkoWX1alP03b1Mvd3_Np2y1RpUlGpJz9" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 5 below" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAJX1alP02OTdYzpQDO0wlnANvM301J" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 5 above" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAcX1alP002mY7jtnKhT_epzIq6xMyG" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 6 below" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWR1alP03IkXtX00VwHaTUy0Pi8auq" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 6 above" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWUlalP03Qys9-Ya71YcMa5QpI51iI" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 7 below" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX0ulP02N2yi2ELPNRHWrAjr5dF7h" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 7 above" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX16lP01tKNEByWLftkgn8HzFJEzG" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 8 below" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1a6P02m8ICOwV0uBufBm6pNKBZ6" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 8 above" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1avP02K23xVbTagnWF9fGQ0YbCE" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 9 below" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alIE23SSzGY9QOXt952-zK5HQG" 1700000000 (list "session: expired or invalid payload"))
+      (vec "compact digit 9 above" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alNU2T2FjT-5lrCkpFHa6B7guU" 1700000000 (list "session: expired or invalid payload"))
+      (vec "json" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oUtXLth1TVxHnAx_91H_EMXJmnTIeGk_vRaWZsvnX5A9S1_g" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean"))
+      (vec "json user" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVR7xyotB4oXtXLth1TVxHnAx_91H_EMXJmnFB9jau5_RKq5qpadLuJLiQ" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "7" "3" "1700007200" "none" "clean"))
+      (vec "json other order" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp7XxBKYjzBbFj6AtqLsKbCXGKChjfyL4IZojr-OA5xQEUkSiI0N1liY5B4oEuxHNoGS2iRmxtagmZoVvA-We6jDpT5r1tX0DqQXznxSYE4Wg_foNFzo" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "7" "3" "1700007200" "none" "clean"))
+      (vec "json 19 digits" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVJn1X9tFYAUqWC81RfHznjHx_9pDaNOTpPqhyLHaZ718o4h6T36dqpBCpdji0WHAhl_CHSzAm8kNGqUrg" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "1000000000000000000" "0" "1700007200" "none" "clean"))
+      (vec "json largest uid" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVJm0H1kF4ERqWS61RHPyn7OwPppDaNOTpPqhyLHaZ718o4h6T36dqpBCpdjMbPuzHJmzx8dtJeq5_xU1w" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "1152921504606846975" "0" "1700007200" "none" "clean"))
+      (vec "json uid past fixnum" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVJm0H1kF4ERqWS61RHPyn7OwPlpDaNOTpPqhyLHaZ718o4h6T36dqpBCpdjiXLlzUtSe2EEjEczA1VlEw" 1700000000 (list "session: expired or invalid payload"))
+      (vec "json notice" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oUtXLth1TVxHnAx_91H_EMXJn2iWbIKdf1oNY0pBG4lLeTX0iCZvNTy0rO4S4" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "notice hi" "clean"))
+      (vec "json alert" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oUtXLth1TVxHnAx_91H_EMXJn2iWbHKdf1ptA0pGoMPCCLzXfS2vTuh4peiR4" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "alert no" "clean"))
+      (vec "json empty alert" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oUtXLth1TVxHnAx_91H_EMXJn2iWbHKdf16sI14NO0FoDB10Q08lQdVOV1" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "alert " "clean"))
+      (vec "json both flashes" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oUtXLth1TVxHnAx_91H_EMXJn2iWbIKdf1qZ06-2urZKdRWIVjreRQcI7B4Ik7mKlmEU8HqA" 1700000000 (list "session: invalid flash"))
+      (vec "json notice number" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oUtXLth1TVxHnAx_91H_EMXJn2iWbIKdfmtZPPC4BE56QrDCmvEdCK38Q" 1700000000 (list "session: invalid flash"))
+      (vec "json alert number" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oUtXLth1TVxHnAx_91H_EMXJn2iWbHKdfmtarh7E0gUseZIPQJ0caLuLA" 1700000000 (list "session: invalid flash"))
+      (vec "json last second" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oUtXLth1TVxHnAx_91H_YOXJinc0tm8Y7Y8wrzWdFxOCNQEA" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700000001" "none" "clean"))
+      (vec "json expired" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oUtXLth1TVxHnAx_91H_YOXJmnavnWlmNg8VPyDlKM10LH1w" 1700000000 (list "session: expired or invalid payload"))
+      (vec "json anonymous epoch" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oVtXLth1TVxHnAx_91H_EMXJmn4mQYfzB3qm9r5YlNwuzdTg" 1700000000 (list "session: expired or invalid payload"))
+      (vec "json uid negative" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NU5myW04VZIeqXyuhEWE3HLGwP91H_YJXpnq1mLf-2KY1d2m88xmLLg_xt8" 1700000000 (list "session: expired or invalid payload"))
+      (vec "json epoch negative" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVJ7xyotB4oJqHyuhEWE3HLGwP91H_YJXpnq1tCBG9P9yFAWj9QmcdlJcC8" 1700000000 (list "session: expired or invalid payload"))
+      (vec "json uid fraction" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVJ50GN_QMAGo2Cgx0aVjWrNxvh1H_YOW5vqm3024i7SaFeVfRImYkPnCntP" 1700000000 (list "session: expired or invalid payload"))
+      (vec "json uid text" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NUFmx2N_QMAGo2Cgx0aVjWrNxvh1H_YOW5vqm335_Faf9cDbTOfdifZ-V4n6" 1700000000 (list "session: expired or invalid payload"))
+      (vec "json no uid" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJDGEavP091hC0uB4oVrmC81RfAzHjHilxJ8FeesjTFpxD3THDMnqs" 1700000000 (list "session: expired or invalid payload"))
+      (vec "json no epoch" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xy4_VpIeqGe81RfHyXrHx7Ls10LS7jeKPUZX717ylBzl" 1700000000 (list "session: expired or invalid payload"))
+      (vec "json no expiry" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oU5M-Zg_ihab1beNSdIBO4oWo" 1700000000 (list "session: expired or invalid payload"))
+      (vec "json no sid" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6H6E6Yj3AvQ2uA_orwUfnSIeyg8PjfyMZk_uPPFvg3b2pE16WXf_5U3--K3LAwJ" 1700000000 (list "session: expired or invalid payload"))
+      (vec "json sid number" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yj3QvQyvl5urYIcDePeCg8PyzgYMt8rfvEuUAWWFSiPVNnmK3pSrCuq2g2Gm46JIYYSTA" 1700000000 (list "session: expired or invalid payload"))
+      (vec "json sid character" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzgyz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oUtXLth1TVxHnAx_91H_EMXJmnFEPj-7Ox9vRqfnZjFlwWQA" 1700000000 (list "session: expired or invalid payload"))
+      (vec "json uid zero prefix" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVNgyW04VZIeqXyuhEWE3HLGwP91H_YJXpnq1gyjxN3DlOPak0ARGXd1wy8" 1700000000 (list "session: invalid payload"))
+      (vec "json duplicate" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oUtXLth1TVxHnAx_91H_EMXJn2iXXPb8_t-MIa87XkaHsopMr8MomRsjVS" 1700000000 (list "session: invalid payload"))
+      (vec "json trailing byte" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oUtXLth1TVxHnAx_91H_EMXJmn0wuOcwXxQlhn8h-xMI2O3BE" 1700000000 (list "session: invalid payload"))
+      (vec "json array" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hja9tIlKANNU5nNsGho9jKcdzkQU" 1700000000 (list "session: invalid payload"))
+      (vec "json cut" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oUtXLth1TVxHnAx_91H_EMXJnmPX8D-QQk9j_9kPpFJxFG" 1700000000 (list "session: invalid payload"))
+      (vec "empty payload" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjZYwWDvbLzPnvG7nF3aOT-l" 1700000000 (list "session: invalid payload"))
+      (vec "payload N" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oUtXLth1TVxHnAx_91H_EMXJn2iWbIKdf1sMduoXWyPuULQt9mq8w-P-PgDs81_E_yuzWy9BFyO4dpbgyPKIuVus5-AxTm36gibxk9OdNueOSJzrwvnO8RtB_NaadRIOrpuO-dehCjfPJclLN8YMZ2Lb9StTmyAvhqL9QwkWceWkML1Lm80ffmeUHK7xBv-Pyd61IC8kkkj2_8oUQTPMa-Ha5ZDio-kw6wPSABOR1eBxWbkWD_EGeb8Hb05_b96ogdjTomJx0zAycQfRy0ltC3-dMDtbhg5D6CVhqTC2Kx4bp59P0goILDVel5J8Cn91o6zcY3r-jEy0J76tO0NgUWbaWs3G5wd4hFn34XDCK3yyAxLh_I2B8G-J-L9u9Tqyb84QAd7UFvLYdfQP03R91fnj7CdZYo90qQ1KYn4_f6-_BIhXu8GvG2jvwIdFnWYQrc2f6t7xk0Oq41h-HbbE2juQTmWYCDyIOFe31GMxytwzAmhcEoGTf3UkavKT6vir_k32rMGt9tnPRV4x3WESdKge_KWQsbHx3NSz7Pe-jeom85ouDjQpY3zZWkeNria5ORpo81qzHqtYrgygfMCa9JIoMVw0biXnE8waqm9LiBL2WPCtIlaxDFismsZqICfTqYjuWkj0VHjQs_PIasutmJtLnmmYHnAA7wkzayGcaDTAzB2QZ4A0KR3CZLUQjK-wVRwpwswm9ikCmCngRbHtFhWYXj2xfxxBdvVyeyrjDAg1XVyaoIGNLrpc9kTdXjbu0dli-gIY2jYRtdE-C-_dqADMUAGxLE04Z2WjBYPHPKJ2ALKCGH9hpWlZXmj1ZejtL1bq9RQoS9D9RdQgEYG5KtAIJefWMgKnMm1gtEY1up8SBcboTiv1P5UzuGMPooVUy1OTDaxb9lzyLV7eNndbcPhpXnNDa5F6JLVk_8-kx0atv3QrvM4iJOtMj7KihkKl7GWBdH-b79O1lxGfDRuG82VXkZTA8Uy-dsxrmJz-vFCz2e1R42Z1f46RJwGzywxXSj3uNksGpOR4qLOwzBtAmjmzCt3Gsw_K8NCg9NGjK9Ahiub_dCvQj3RgFRX_GFJoN-fpiyxkgoB3yWmNOpMP6F0fyrvw1zBni8vPFYM_UvdaJpmOq1cZRQaxQ6nMXEXGp-KOOPDp5g-74s2mTLdgK2tYghaFTG1GVkAhmVbYCy2MdZfgdCbmPlq1BfZNv864Lfnz-ACibP9c6IO1eLw0Rz0f7n7cf8Dpa705byLZUbR2iA8Y67AwH9CskYmE1rYNjkFrO3fN2FhqpUw6znny7EyEGm8Qj8adL-14gJp9wQRSbYujtbgDt5T-h2KcwNHi1XQJ_isGfy89n4fVuFwujml9fzjgekkWuxTjQHSAfmz3XVqWM6qzoCpae8Eci9RAQ8RyxW4C12Fb78ydpxS7miVeauMCPSYWgaz6mo66YS20F-Vz81syLovBuB5QLUG7Dq5-sAKRpeH1AKrchtke0FFGf5Mz69yOsCR1SE6pAopVdVWkN0mv8zLgM1Bs67cLz0sQkCj79hNAZx8mHGzkf4BAhStlcNiSlA9R1hHRZNV4j917v_6GAUyS7uZQC19P-lQMIimw9X5s2_DXyDdK_fH1H_yVUBdvASNTftYZnZOu2ttqEWGx9vTDXgU5Ff9gYVvsFzI1l4WEpsBXKTyJBYoZbDzST8ELI0iwIK0cZ5PNR2O83Zz2JCGG6rt2g70IAcJBhxlxj-sBKF4ytWnsvWoweC4yGiuCQpyyGq-eQPDV2pSK1PJL-AKhK7RkvJjYclSNUXTgIqm4wUP-jRfF4raP_ZCT0v74igoGIxfx8TkFl7k5xm3HrMrw9qnJYsxf6FPfHl_MkCfS0xC1Bu5x3rqgQvkiXqpJUKtLyKTDKFqtWW5yoqSnNwIblmyLjQJHHCtbfp_9PZ4vgncU2poB46UuwLekN-1s2UwIZ-IkzIcCoc9TgZWgwJZdR7iiIcHHdl-XVTNYKO37oz4_CapDDbnfDqJ-2Pt3ZfBMLrwSF04jCl6woNMMT5JTMLtQEC1uJlSsdwo8Rg8XCJGthIysx9WtqE7sLNfkRSieD4X7LIZ0sNS_9Ociba9x4BOsFX6xVPN0uEHr78Cam3VP5qyxj9MmPIzMPoT6kXray-v9iC05Hyp6Xi5QRSwA4BT4B3zTQJ9AZChNT3ZmEsh6UBhOIJtlHOCzgD7Ivn1v0ZoCtqsXj_08wuzjHoJ0OwearuS3Dt0llwKorey4-tjjeiuINg8kZLIxbpfy-cLNwsnms9Y80LJbuVqcRpIAh8aCnRrgW2okZPHDre8Z5cOJOajbIRTOfPSopQuCaduOHNsXwvYYEtH1hbO5O8995BbTq0kdv6EXs8yw11t2V1Ps07PlYzYkK_lO20B6rwuUvEadRwGgDsT84IgcGkZTcUtIbY1IEFSNNNLp_9_tDJlcD_96NBD8ROIkSjREggjmsx0pZoC4uk8ZMJe_6NsMgUM4U7ENSiq2OhHSVNEyzFG8GZdQ0M0Z7ybn28IIIv_7FoBx61UsYBgqtV18FdYOHpgOPkXICj451oHZEA0-uGK0dQxfEya-m5TimuFKN1-IkD9YrWBNxLd3WF9A8G7nu7NNH8W7p7ucE" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "notice sha256:1928:fc1d1f721b4ddd40f853a328fee743b23a4aff4c0e511f567bb54d031878087d" "clean"))
+      (vec "payload N+1" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjadp6f6E6Yjzmaz-tNc791-HnKJQUlXYEyGQJlAy7bXolJTAQC3NVN7xyotB4oUtXLth1TVxHnAx_91H_EMXJn2iWbIKdf1sMduoXWyPuULQt9mq8w-P-PgDs81_E_yuzWy9BFyO4dpbgyPKIuVus5-AxTm36gibxk9OdNueOSJzrwvnO8RtB_NaadRIOrpuO-dehCjfPJclLN8YMZ2Lb9StTmyAvhqL9QwkWceWkML1Lm80ffmeUHK7xBv-Pyd61IC8kkkj2_8oUQTPMa-Ha5ZDio-kw6wPSABOR1eBxWbkWD_EGeb8Hb05_b96ogdjTomJx0zAycQfRy0ltC3-dMDtbhg5D6CVhqTC2Kx4bp59P0goILDVel5J8Cn91o6zcY3r-jEy0J76tO0NgUWbaWs3G5wd4hFn34XDCK3yyAxLh_I2B8G-J-L9u9Tqyb84QAd7UFvLYdfQP03R91fnj7CdZYo90qQ1KYn4_f6-_BIhXu8GvG2jvwIdFnWYQrc2f6t7xk0Oq41h-HbbE2juQTmWYCDyIOFe31GMxytwzAmhcEoGTf3UkavKT6vir_k32rMGt9tnPRV4x3WESdKge_KWQsbHx3NSz7Pe-jeom85ouDjQpY3zZWkeNria5ORpo81qzHqtYrgygfMCa9JIoMVw0biXnE8waqm9LiBL2WPCtIlaxDFismsZqICfTqYjuWkj0VHjQs_PIasutmJtLnmmYHnAA7wkzayGcaDTAzB2QZ4A0KR3CZLUQjK-wVRwpwswm9ikCmCngRbHtFhWYXj2xfxxBdvVyeyrjDAg1XVyaoIGNLrpc9kTdXjbu0dli-gIY2jYRtdE-C-_dqADMUAGxLE04Z2WjBYPHPKJ2ALKCGH9hpWlZXmj1ZejtL1bq9RQoS9D9RdQgEYG5KtAIJefWMgKnMm1gtEY1up8SBcboTiv1P5UzuGMPooVUy1OTDaxb9lzyLV7eNndbcPhpXnNDa5F6JLVk_8-kx0atv3QrvM4iJOtMj7KihkKl7GWBdH-b79O1lxGfDRuG82VXkZTA8Uy-dsxrmJz-vFCz2e1R42Z1f46RJwGzywxXSj3uNksGpOR4qLOwzBtAmjmzCt3Gsw_K8NCg9NGjK9Ahiub_dCvQj3RgFRX_GFJoN-fpiyxkgoB3yWmNOpMP6F0fyrvw1zBni8vPFYM_UvdaJpmOq1cZRQaxQ6nMXEXGp-KOOPDp5g-74s2mTLdgK2tYghaFTG1GVkAhmVbYCy2MdZfgdCbmPlq1BfZNv864Lfnz-ACibP9c6IO1eLw0Rz0f7n7cf8Dpa705byLZUbR2iA8Y67AwH9CskYmE1rYNjkFrO3fN2FhqpUw6znny7EyEGm8Qj8adL-14gJp9wQRSbYujtbgDt5T-h2KcwNHi1XQJ_isGfy89n4fVuFwujml9fzjgekkWuxTjQHSAfmz3XVqWM6qzoCpae8Eci9RAQ8RyxW4C12Fb78ydpxS7miVeauMCPSYWgaz6mo66YS20F-Vz81syLovBuB5QLUG7Dq5-sAKRpeH1AKrchtke0FFGf5Mz69yOsCR1SE6pAopVdVWkN0mv8zLgM1Bs67cLz0sQkCj79hNAZx8mHGzkf4BAhStlcNiSlA9R1hHRZNV4j917v_6GAUyS7uZQC19P-lQMIimw9X5s2_DXyDdK_fH1H_yVUBdvASNTftYZnZOu2ttqEWGx9vTDXgU5Ff9gYVvsFzI1l4WEpsBXKTyJBYoZbDzST8ELI0iwIK0cZ5PNR2O83Zz2JCGG6rt2g70IAcJBhxlxj-sBKF4ytWnsvWoweC4yGiuCQpyyGq-eQPDV2pSK1PJL-AKhK7RkvJjYclSNUXTgIqm4wUP-jRfF4raP_ZCT0v74igoGIxfx8TkFl7k5xm3HrMrw9qnJYsxf6FPfHl_MkCfS0xC1Bu5x3rqgQvkiXqpJUKtLyKTDKFqtWW5yoqSnNwIblmyLjQJHHCtbfp_9PZ4vgncU2poB46UuwLekN-1s2UwIZ-IkzIcCoc9TgZWgwJZdR7iiIcHHdl-XVTNYKO37oz4_CapDDbnfDqJ-2Pt3ZfBMLrwSF04jCl6woNMMT5JTMLtQEC1uJlSsdwo8Rg8XCJGthIysx9WtqE7sLNfkRSieD4X7LIZ0sNS_9Ociba9x4BOsFX6xVPN0uEHr78Cam3VP5qyxj9MmPIzMPoT6kXray-v9iC05Hyp6Xi5QRSwA4BT4B3zTQJ9AZChNT3ZmEsh6UBhOIJtlHOCzgD7Ivn1v0ZoCtqsXj_08wuzjHoJ0OwearuS3Dt0llwKorey4-tjjeiuINg8kZLIxbpfy-cLNwsnms9Y80LJbuVqcRpIAh8aCnRrgW2okZPHDre8Z5cOJOajbIRTOfPSopQuCaduOHNsXwvYYEtH1hbO5O8995BbTq0kdv6EXs8yw11t2V1Ps07PlYzYkK_lO20B6rwuUvEadRwGgDsT84IgcGkZTcUtIbY1IEFSNNNLp_9_tDJlcD_96NBD8ROIkSjREggjmsx0pZoC4uk8ZMJe_6NsMgUM4U7ENSiq2OhHSVNEyzFG8GZdQ0M0Z7ybn28IIIv_7FoBx61UsYBgqtV18FdYOHpgOPkXICj451oHZEA0-uGK0dQxfEya-m5TimuFKN1-IkD9YrWBNwRKD6qfVb_Kq9K583tnoEghoZ5" 1700000000 (list "ErrSessionTooLarge"))
+      (vec "compact mark N+1" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaY_azrD_xhlF-Kx-hl4PRAJG2ScHJ-d3i6edF397mN9gheEBztdxsvnTclXchc4Sj0nV-PhjCPj7c9V75GFNGi03jec5WvsMduoXWyPuULQt9mq8w-P-PgDs81_E_yuzWy9BFyO4dpbgyPKIuVus5-AxTm36gibxk9OdNueOSJzrwvnO8RtB_NaadRIOrpuO-dehCjfPJclLN8YMZ2Lb9StTmyAvhqL9QwkWceWkML1Lm80ffmeUHK7xBv-Pyd61IC8kkkj2_8oUQTPMa-Ha5ZDio-kw6wPSABOR1eBxWbkWD_EGeb8Hb05_b96ogdjTomJx0zAycQfRy0ltC3-dMDtbhg5D6CVhqTC2Kx4bp59P0goILDVel5J8Cn91o6zcY3r-jEy0J76tO0NgUWbaWs3G5wd4hFn34XDCK3yyAxLh_I2B8G-J-L9u9Tqyb84QAd7UFvLYdfQP03R91fnj7CdZYo90qQ1KYn4_f6-_BIhXu8GvG2jvwIdFnWYQrc2f6t7xk0Oq41h-HbbE2juQTmWYCDyIOFe31GMxytwzAmhcEoGTf3UkavKT6vir_k32rMGt9tnPRV4x3WESdKge_KWQsbHx3NSz7Pe-jeom85ouDjQpY3zZWkeNria5ORpo81qzHqtYrgygfMCa9JIoMVw0biXnE8waqm9LiBL2WPCtIlaxDFismsZqICfTqYjuWkj0VHjQs_PIasutmJtLnmmYHnAA7wkzayGcaDTAzB2QZ4A0KR3CZLUQjK-wVRwpwswm9ikCmCngRbHtFhWYXj2xfxxBdvVyeyrjDAg1XVyaoIGNLrpc9kTdXjbu0dli-gIY2jYRtdE-C-_dqADMUAGxLE04Z2WjBYPHPKJ2ALKCGH9hpWlZXmj1ZejtL1bq9RQoS9D9RdQgEYG5KtAIJefWMgKnMm1gtEY1up8SBcboTiv1P5UzuGMPooVUy1OTDaxb9lzyLV7eNndbcPhpXnNDa5F6JLVk_8-kx0atv3QrvM4iJOtMj7KihkKl7GWBdH-b79O1lxGfDRuG82VXkZTA8Uy-dsxrmJz-vFCz2e1R42Z1f46RJwGzywxXSj3uNksGpOR4qLOwzBtAmjmzCt3Gsw_K8NCg9NGjK9Ahiub_dCvQj3RgFRX_GFJoN-fpiyxkgoB3yWmNOpMP6F0fyrvw1zBni8vPFYM_UvdaJpmOq1cZRQaxQ6nMXEXGp-KOOPDp5g-74s2mTLdgK2tYghaFTG1GVkAhmVbYCy2MdZfgdCbmPlq1BfZNv864Lfnz-ACibP9c6IO1eLw0Rz0f7n7cf8Dpa705byLZUbR2iA8Y67AwH9CskYmE1rYNjkFrO3fN2FhqpUw6znny7EyEGm8Qj8adL-14gJp9wQRSbYujtbgDt5T-h2KcwNHi1XQJ_isGfy89n4fVuFwujml9fzjgekkWuxTjQHSAfmz3XVqWM6qzoCpae8Eci9RAQ8RyxW4C12Fb78ydpxS7miVeauMCPSYWgaz6mo66YS20F-Vz81syLovBuB5QLUG7Dq5-sAKRpeH1AKrchtke0FFGf5Mz69yOsCR1SE6pAopVdVWkN0mv8zLgM1Bs67cLz0sQkCj79hNAZx8mHGzkf4BAhStlcNiSlA9R1hHRZNV4j917v_6GAUyS7uZQC19P-lQMIimw9X5s2_DXyDdK_fH1H_yVUBdvASNTftYZnZOu2ttqEWGx9vTDXgU5Ff9gYVvsFzI1l4WEpsBXKTyJBYoZbDzST8ELI0iwIK0cZ5PNR2O83Zz2JCGG6rt2g70IAcJBhxlxj-sBKF4ytWnsvWoweC4yGiuCQpyyGq-eQPDV2pSK1PJL-AKhK7RkvJjYclSNUXTgIqm4wUP-jRfF4raP_ZCT0v74igoGIxfx8TkFl7k5xm3HrMrw9qnJYsxf6FPfHl_MkCfS0xC1Bu5x3rqgQvkiXqpJUKtLyKTDKFqtWW5yoqSnNwIblmyLjQJHHCtbfp_9PZ4vgncU2poB46UuwLekN-1s2UwIZ-IkzIcCoc9TgZWgwJZdR7iiIcHHdl-XVTNYKO37oz4_CapDDbnfDqJ-2Pt3ZfBMLrwSF04jCl6woNMMT5JTMLtQEC1uJlSsdwo8Rg8XCJGthIysx9WtqE7sLNfkRSieD4X7LIZ0sNS_9Ociba9x4BOsFX6xVPN0uEHr78Cam3VP5qyxj9MmPIzMPoT6kXray-v9iC05Hyp6Xi5QRSwA4BT4B3zTQJ9AZChNT3ZmEsh6UBhOIJtlHOCzgD7Ivn1v0ZoCtqsXj_08wuzjHoJ0OwearuS3Dt0llwKorey4-tjjeiuINg8kZLIxbpfy-cLNwsnms9Y80LJbuVqcRpIAh8aCnRrgW2okZPHDre8Z5cOJOajbIRTOfPSopQuCaduOHNsXwvYYEtH1hbO5O8995BbTq0kdv6EXs8yw11t2V1Ps07PlYzYkK_lO20B6rwuUvEadRwGgDsT84IgcGkZTcUtIbY1IEFSNNNLp_9_tDJlcD_96NBD8ROIkSjREggjmsx0pZoC4uk8ZMJe_6NsMgUM4U7ENSiq2OhHSVNEyzFG8GZdQ0M0Z7ybn28IIIv_7FoBx61UsYBgqtV18FdYOHpgOPkXICj451oHZEA0-uGK0dQxfEya-m5TimuFKN1-IkD9YrWBNwRcju4IgXKzcOTXSY-LqauEs95" 1700000000 (list "ErrSessionTooLarge"))
+      (vec "frame expired" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6cE02hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP01yI7CrYSkKTjo8cltgtKz4" 1700000000 (list "cookie: expired"))
+      (vec "unknown key" "k2.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02ZpqlHOGGh7t9TyfL4alHc" 1700000000 (list "cookie: invalid or unknown key-id"))
+      (vec "other cookie name" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP023adBmx7cBo7SONo1dXDm-" 1700000000 (list "crypto: aead authentication failed"))
+      (vec "other key" "k1.yMnKy8zNzs_Q0dLTroxEJnp7c2lhM0YOQ4SNZMoUswYZYg9I99jg36VIysuEx7IBiF349mdRG97hWBd5Kisix_Xbcdqgr0HCLCxpftGw" 1700000000 (list "crypto: aead authentication failed"))))
+
+  ;; Cookies for a ring of two keys, of which k2 is active.
+  (def ring () -> (list Open)
+    (list (vec "old key" "k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean"))
+      (vec "active key" "k2.yMnKy8zNzs_Q0dLTH9GXmMvarYiYeApspTO1E5zp0BcwEWhZ7wBC_KB9DpBcvc19AQ9YMqWHykFhjrvLzJn1nM5cMXmFAcEG8NASV-nX" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "7" "3" "1700007200" "none" "clean"))
+      (vec "old key under active ID" "k2.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02ZpqlHOGGh7t9TyfL4alHc" 1700000000 (list "crypto: aead authentication failed"))
+      (vec "active key under old ID" "k1.yMnKy8zNzs_Q0dLTH9GXmMvarYiYeApspTO1E5zp0BcwEWhZ7wBC_KB9DpBcvc16AQxYMqWHykFhjrvLzJkM5qkQ3__mIoBCnOS0JkVf" 1700000000 (list "crypto: aead authentication failed"))
+      (vec "unknown key" "k3.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02NbfGEOIEMEwbdSZIx-04q" 1700000000 (list "cookie: invalid or unknown key-id"))))
+
+  ;; Session cookies among other cookies and headers.
+  (def reads () -> (list Read)
+    (list (vec "none" nil nil (list "absent") (list "absent"))
+      (vec "one" nil (list (cons "cookie" "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO")) (list "1700003600" "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean") (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean"))
+      (vec "first of two" nil (list (cons "cookie" "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO; a=b")) (list "1700003600" "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean") (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean"))
+      (vec "last of three" nil (list (cons "cookie" "a=b;c=d; sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6cE0whjaYvYTbDrxGuBbLyfYptepKa0q6OydZeC7yL5khvvbFvkAWX1alP01-Mk95p3X8sZl3acHw5G1D")) (list "1700000060" "8PHy8_T19vf4-fr7_P3-_w" "0" "0" "1700007200" "none" "clean") (list "8PHy8_T19vf4-fr7_P3-_w" "0" "0" "1700007200" "none" "clean"))
+      (vec "outer spaces" nil (list (cons "cookie" " sid = k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO ; a=b")) (list "1700003600" "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean") (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean"))
+      (vec "value spaces" nil (list (cons "cookie" "sid= k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO ; a=b")) (list "1700003600" "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean") (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean"))
+      (vec "upper case header" nil (list (cons "COOKIE" "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO")) (list "1700003600" "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean") (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean"))
+      (vec "second header" nil (list (cons "cookie" "a=b") (cons "Cookie" "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6cE0whjaYvYTbDrxGuBbLyfYptepKa0q6OydZeC7yL5khvvbFvkAWX1alP01-Mk95p3X8sZl3acHw5G1D")) (list "1700000060" "8PHy8_T19vf4-fr7_P3-_w" "0" "0" "1700007200" "none" "clean") (list "8PHy8_T19vf4-fr7_P3-_w" "0" "0" "1700007200" "none" "clean"))
+      (vec "twice in header" nil (list (cons "cookie" "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO; sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO")) (list "session: duplicate session cookie") (list "session: duplicate session cookie"))
+      (vec "twice with spaces" nil (list (cons "cookie" "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO; sid =k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO")) (list "session: duplicate session cookie") (list "session: duplicate session cookie"))
+      (vec "twice in headers" nil (list (cons "cookie" "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO") (cons "cookie" "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO")) (list "session: duplicate session cookie") (list "session: duplicate session cookie"))
+      (vec "longer names" nil (list (cons "cookie" "sidx=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO;xsid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO; sidx=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO")) (list "absent") (list "absent"))
+      (vec "other case name" nil (list (cons "cookie" "SID=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO")) (list "absent") (list "absent"))
+      (vec "no equals" nil (list (cons "cookie" "sid")) (list "absent") (list "absent"))
+      (vec "name in value" nil (list (cons "cookie" "a=sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO")) (list "absent") (list "absent"))
+      (vec "empty value" nil (list (cons "cookie" "sid=")) (list "cookie: malformed sealed token") (list "cookie: malformed sealed token"))
+      (vec "other header" nil (list (cons "origin" "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO") (cons "accept" "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO") (cons "cookies" "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO")) (list "absent") (list "absent"))
+      (vec "host name" t (list (cons "cookie" "__Host-sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP03L5WorgyUqEMNh8NpU5KKs")) (list "1700003600" "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean") (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean"))
+      (vec "host name ignores plain" t (list (cons "cookie" "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO")) (list "absent") (list "absent"))
+      (vec "host name beside plain" t (list (cons "cookie" "sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP02l32EKOEE2yrnKSFPA2lOO; __Host-sid=k1.yMnKy8zNzs_Q0dLTJFGjv1d6c0s2hjaYxJXWNMVuvWGw2PNU291XEFGrOEVCeC7yL5khvvbFvkAWX1alP03L5WorgyUqEMNh8NpU5KKs")) (list "1700003600" "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean") (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700007200" "none" "clean"))))
+
+  ;; New sessions.
+  (def starts () -> (list Start)
+    (list (vec "good" 3600 "AAECAwQFBgcICQoLDA0ODw" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700003600" "none" "dirty"))
+      (vec "one second" 1 "AAECAwQFBgcICQoLDA0ODw" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "1700000001" "none" "dirty"))
+      (vec "age 0" 0 "AAECAwQFBgcICQoLDA0ODw" 1700000000 (list "session: invalid clock, lifetime or sid entropy"))
+      (vec "N" 576460750603423489 "AAECAwQFBgcICQoLDA0ODw" 1700000000 (list "AAECAwQFBgcICQoLDA0ODw" "0" "0" "576460752303423489" "none" "dirty"))
+      (vec "N+1" 576460750603423490 "AAECAwQFBgcICQoLDA0ODw" 1700000000 (list "session: invalid clock, lifetime or sid entropy"))
+      (vec "no clock" 3600 "AAECAwQFBgcICQoLDA0ODw" 0 (list "session: invalid clock, lifetime or sid entropy"))
+      (vec "sid 21" 3600 "AAECAwQFBgcICQoLDA0OD" 1700000000 (list "session: invalid clock, lifetime or sid entropy"))
+      (vec "sid spare bits" 3600 "AAECAwQFBgcICQoLDA0ODx" 1700000000 (list "session: invalid clock, lifetime or sid entropy"))))
+
+  ;; Replaced session IDs.
+  (def rotations () -> (list Rotate)
+    (list (vec "anonymous" (vec "AAECAwQFBgcICQoLDA0ODw" 0 0 1700007200 "" "") "8PHy8_T19vf4-fr7_P3-_w" 1700000000 (list "8PHy8_T19vf4-fr7_P3-_w" "0" "0" "1700007200" "none" "dirty"))
+      (vec "user" (vec "AAECAwQFBgcICQoLDA0ODw" 7 3 1700007200 "" "") "8PHy8_T19vf4-fr7_P3-_w" 1700000000 (list "8PHy8_T19vf4-fr7_P3-_w" "7" "3" "1700007200" "none" "dirty"))
+      (vec "flash kept" (vec "AAECAwQFBgcICQoLDA0ODw" 7 3 1700007200 "a" "hi") "8PHy8_T19vf4-fr7_P3-_w" 1700000000 (list "8PHy8_T19vf4-fr7_P3-_w" "7" "3" "1700007200" "alert hi" "dirty"))
+      (vec "last second" (vec "AAECAwQFBgcICQoLDA0ODw" 0 0 1700000001 "" "") "8PHy8_T19vf4-fr7_P3-_w" 1700000000 (list "8PHy8_T19vf4-fr7_P3-_w" "0" "0" "1700000001" "none" "dirty"))
+      (vec "same sid" (vec "8PHy8_T19vf4-fr7_P3-_w" 0 0 1700007200 "" "") "8PHy8_T19vf4-fr7_P3-_w" 1700000000 (list "session: invalid rotation"))
+      (vec "expired" (vec "AAECAwQFBgcICQoLDA0ODw" 0 0 1700000000 "" "") "8PHy8_T19vf4-fr7_P3-_w" 1700000000 (list "session: invalid rotation"))
+      (vec "sid 21" (vec "AAECAwQFBgcICQoLDA0ODw" 0 0 1700007200 "" "") "8PHy8_T19vf4-fr7_P3-_" 1700000000 (list "session: invalid rotation"))
+      (vec "anonymous epoch" (vec "AAECAwQFBgcICQoLDA0ODw" 0 1 1700007200 "" "") "8PHy8_T19vf4-fr7_P3-_w" 1700000000 (list "session: invalid rotation"))))
+
+  ;; Same-origin evidence.
+  (def origins () -> (list Origin)
+    (list (vec "header" "https://app.test" (list (cons "origin" "https://app.test")) 1)
+      (vec "fetch site" "https://app.test" (list (cons "sec-fetch-site" "same-origin")) 1)
+      (vec "both" "https://app.test" (list (cons "sec-fetch-site" "same-origin") (cons "origin" "https://app.test")) 1)
+      (vec "neither" "https://app.test" (list (cons "accept" "a") (cons "cookie" "c")) 0)
+      (vec "upper case" "https://app.test" (list (cons "ORIGIN" "https://app.test")) 1)
+      (vec "fetch site upper case" "https://app.test" (list (cons "Sec-Fetch-Site" "same-origin")) 1)
+      (vec "other scheme" "https://app.test" (list (cons "origin" "http://app.test")) 0)
+      (vec "other port" "https://app.test" (list (cons "origin" "https://app.test:8443")) 0)
+      (vec "other host" "https://app.test" (list (cons "origin" "https://app.test.evil")) 0)
+      (vec "null" "null" (list (cons "origin" "null")) 0)
+      (vec "no policy origin" "" (list (cons "origin" "")) 0)
+      (vec "fetch site without policy origin" "" (list (cons "sec-fetch-site" "same-origin")) 1)
+      (vec "twice" "https://app.test" (list (cons "origin" "https://app.test") (cons "origin" "https://app.test")) 0)
+      (vec "twice in other case" "https://app.test" (list (cons "origin" "https://app.test") (cons "Origin" "https://app.test")) 0)
+      (vec "fetch site twice" "https://app.test" (list (cons "sec-fetch-site" "same-origin") (cons "sec-fetch-site" "same-origin")) 0)
+      (vec "fetch site twice in other case" "https://app.test" (list (cons "sec-fetch-site" "same-origin") (cons "SEC-FETCH-SITE" "same-origin")) 0)
+      (vec "same site" "https://app.test" (list (cons "sec-fetch-site" "same-site")) 0)
+      (vec "cross site beside origin" "https://app.test" (list (cons "origin" "https://app.test") (cons "sec-fetch-site" "cross-site")) 0)
+      (vec "foreign origin beside fetch site" "https://app.test" (list (cons "sec-fetch-site" "same-origin") (cons "origin" "https://evil.test")) 0)
+      (vec "same length names" "https://app.test" (list (cons "accept" "x") (cons "cookie" "x") (cons "content-length" "1") (cons "origin" "https://app.test")) 1)
+      (vec "host in other case" "https://app.test" (list (cons "origin" "https://APP.test")) 0)
+      (vec "scheme in other case" "https://app.test" (list (cons "origin" "HTTPS://app.test")) 0)
+      (vec "policy in other case" "https://App.test" (list (cons "origin" "https://app.test")) 0)
+      (vec "trailing dot" "https://app.test" (list (cons "origin" "https://app.test.")) 0)
+      (vec "IPv6" "https://[2001:db8::1]:8443" (list (cons "origin" "https://[2001:db8::1]:8443")) 1)
+      (vec "IPv6 in other case" "https://[2001:db8::1]:8443" (list (cons "origin" "https://[2001:DB8::1]:8443")) 0)
+      (vec "IPv6 other port" "https://[2001:db8::1]:8443" (list (cons "origin" "https://[2001:db8::1]:8444")) 0)
+      (vec "IPv6 long form" "https://[2001:db8::1]:8443" (list (cons "origin" "https://[2001:db8:0:0:0:0:0:1]:8443")) 0)))
+
+  ;; CSRF requests with one defect each.
+  (def csrfs () -> (list Csrf)
+    (list (vec "header" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) nil "ok" "ok" "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_aoTFnqTdrtfQtCt2rvQeP_oav0s8-1djTMnFJBFY7FQ" "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_aoTFnqTdrtfQtCt2rvQeP_oav0s8-1djTMnFJBFY7FQ")
+      (vec "form" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test")) (list (cons "_csrf" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) "ok" "ok" "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_aoTFnqTdrtfQtCt2rvQeP_oav0s8-1djTMnFJBFY7FQ" "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_aoTFnqTdrtfQtCt2rvQeP_oav0s8-1djTMnFJBFY7FQ")
+      (vec "both" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) (list (cons "_csrf" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) "ok" "ok" "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_aoTFnqTdrtfQtCt2rvQeP_oav0s8-1djTMnFJBFY7FQ" "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_aoTFnqTdrtfQtCt2rvQeP_oav0s8-1djTMnFJBFY7FQ")
+      (vec "upper case header" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "X-CSRF-Token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) nil "ok" "ok" "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_aoTFnqTdrtfQtCt2rvQeP_oav0s8-1djTMnFJBFY7FQ" "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_aoTFnqTdrtfQtCt2rvQeP_oav0s8-1djTMnFJBFY7FQ")
+      (vec "zero mask" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB6AJPEDZLNElyEoHYHEKkgTjcdYXuLY29ri8vyuOuFqg")) nil "ok" "ok" "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_aoTFnqTdrtfQtCt2rvQeP_oav0s8-1djTMnFJBFY7FQ" "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_aoTFnqTdrtfQtCt2rvQeP_oav0s8-1djTMnFJBFY7FQ")
+      (vec "other header" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "content-type" "text/plain")) (list (cons "_csrf" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) "ok" "ok" "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_aoTFnqTdrtfQtCt2rvQeP_oav0s8-1djTMnFJBFY7FQ" "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_aoTFnqTdrtfQtCt2rvQeP_oav0s8-1djTMnFJBFY7FQ")
+      (vec "no origin" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) nil "403 forbidden: CSRF origin check failed" "ok" "403 forbidden: CSRF origin check failed" "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_aoTFnqTdrtfQtCt2rvQeP_oav0s8-1djTMnFJBFY7FQ")
+      (vec "foreign origin" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://evil.test") (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) nil "403 forbidden: CSRF origin check failed" "ok" "403 forbidden: CSRF origin check failed" "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr_aoTFnqTdrtfQtCt2rvQeP_oav0s8-1djTMnFJBFY7FQ")
+      (vec "header twice" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA") (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) nil "400 bad-request: duplicate X-CSRF-Token" "400 bad-request: duplicate X-CSRF-Token" "400 bad-request: duplicate X-CSRF-Token" "400 bad-request: duplicate X-CSRF-Token")
+      (vec "header twice in other case" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA") (cons "X-Csrf-Token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) nil "400 bad-request: duplicate X-CSRF-Token" "400 bad-request: duplicate X-CSRF-Token" "400 bad-request: duplicate X-CSRF-Token" "400 bad-request: duplicate X-CSRF-Token")
+      (vec "form twice" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test")) (list (cons "_csrf" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA") (cons "_csrf" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) "400 bad-request: duplicate CSRF field" "400 bad-request: duplicate CSRF field" "400 bad-request: duplicate CSRF field" "400 bad-request: duplicate CSRF field")
+      (vec "two good tokens" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) (list (cons "_csrf" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB6AJPEDZLNElyEoHYHEKkgTjcdYXuLY29ri8vyuOuFqg")) "400 bad-request: conflicting CSRF tokens" "400 bad-request: conflicting CSRF tokens" "400 bad-request: conflicting CSRF tokens" "400 bad-request: conflicting CSRF tokens")
+      (vec "header empty beside form" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "")) (list (cons "_csrf" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) "400 bad-request: conflicting CSRF tokens" "400 bad-request: conflicting CSRF tokens" "400 bad-request: conflicting CSRF tokens" "400 bad-request: conflicting CSRF tokens")
+      (vec "header comma" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJC,sMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) nil "400 bad-request: malformed X-CSRF-Token" "400 bad-request: malformed X-CSRF-Token" "400 bad-request: malformed X-CSRF-Token" "400 bad-request: malformed X-CSRF-Token")
+      (vec "header space" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gj ")) nil "400 bad-request: malformed X-CSRF-Token" "400 bad-request: malformed X-CSRF-Token" "400 bad-request: malformed X-CSRF-Token" "400 bad-request: malformed X-CSRF-Token")
+      (vec "header DEL" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" (w/unhex "7f77674a4367734d4451345045424553457851564668635947526f62484230654879416849694d6b4a535a39434a724f4270374148464f5573575155424c77325753384565324358666e4630712d72516d382d676a41"))) nil "400 bad-request: malformed X-CSRF-Token" "400 bad-request: malformed X-CSRF-Token" "400 bad-request: malformed X-CSRF-Token" "400 bad-request: malformed X-CSRF-Token")
+      (vec "header byte 128" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" (w/unhex "4277674a4367734d4451345045424553457851564668635947526f62484230654879416849694d6b80535a39434a724f4270374148464f5573575155424c77325753384565324358666e4630712d72516d382d676a41"))) nil "400 bad-request: malformed X-CSRF-Token" "400 bad-request: malformed X-CSRF-Token" "400 bad-request: malformed X-CSRF-Token" "400 bad-request: malformed X-CSRF-Token")
+      (vec "header byte 33" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJC!sMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) nil "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed")
+      (vec "header byte 126" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJC~sMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) nil "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed")
+      (vec "absent" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test")) nil "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed")
+      (vec "length 85" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gj")) nil "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed")
+      (vec "length 87" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test")) (list (cons "_csrf" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjAA")) "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed")
+      (vec "first byte changed" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "AwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjA")) nil "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed")
+      (vec "last bits changed" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gAA")) nil "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed")
+      (vec "spare bits" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSZ9CJrOBp7AHFOUsWQUBLw2WS8Ee2CXfnF0q-rQm8-gjB")) nil "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed")
+      (vec "token of other session" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSaFBNq8KFsowKOsv3Rq-vtHkMpyxX_noT9gJAHsz2qt9g")) nil "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed")
+      (vec "token of other key" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSaSZ41eNA-koQDogWmEIDhzI5bozVSheJYrCSfEZTK-eg")) nil "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed")
+      (vec "key 31" (w/pad "" "k" 31 "") "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSaJTAIxyNwlzbkEa6gAsuMFlQt36c2TiIRbUwGjGoJ6mA")) nil "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed")
+      (vec "key 33" (w/pad "" "k" 33 "") "AAECAwQFBgcICQoLDA0ODw" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSbHjMJO5YQasGOqXGx9LZA99GC-s2u2khYRnMovPljE6A")) nil "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed")
+      (vec "no session" "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" "" (list (cons "origin" "https://app.test") (cons "x-csrf-token" "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSbGtKsyTlOgJJaqf-8_ExLXZCLa-buE_VpzvYZyhsBRug")) nil "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed" "403 forbidden: CSRF token verification failed"))))
