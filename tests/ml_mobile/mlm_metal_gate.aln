@@ -18,15 +18,15 @@
   (struct Sources (gate str) (ledger str) (table str))
 
   ;; Build one freestanding leaf object for an ELF64 or Mach-O target.
-  (def- leaf ((src str) (qdef str) (arch str) (fmt (list str)) (obj str)) -> str !exec
+  (def- leaf ((src str) (arch str) (fmt (list str)) (obj str)) -> str !exec
     (checked (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln" "--src" src
-                           "--quoted-def" qdef "--target" arch "--visibility" "hidden" "--out" obj) fmt))
+                           "--target" arch "--visibility" "hidden" "--out" obj) fmt))
     obj)
 
   ;; Build a leaf module for this host.
-  (def- host-leaf ((src str) (qdef str) (obj str)) -> str (!io !exec)
+  (def- host-leaf ((src str) (obj str)) -> str (!io !exec)
     (let ((h (tc/host-alien-target)))
-      (leaf src qdef (if (s/starts-with h "x86") "x86-64-none" "aarch64-none")
+      (leaf src (if (s/starts-with h "x86") "x86-64-none" "aarch64-none")
             (if (s/contains h "apple") (list "--format" "macho64" "--platform" "macos" "--minos" "14.0")
               (list "--format" "elf64"))
             obj)))
@@ -255,13 +255,13 @@
           (cons "(and (not (null t0)) (all-unshadowed t0 rows))" "(not (null t0))")))
 
   ;; Kill every mutant of one leaf module; the other objects stay as shipped.
-  (def- kill-leaf ((cc str) (dir str) (src str) (qdef str) (rest (list str)) (ms (list (pair str str))) (n i64))
+  (def- kill-leaf ((cc str) (dir str) (src str) (rest (list str)) (ms (list (pair str str))) (n i64))
     -> i64 (!io !fs !fs-ro !exec)
     (if (null ms) n
-      (let* ((base (cat dir "/leaf_mut" (str n))) (_ (write-file (cat base ".aln") (mutate src (car ms))))
-             (obj (host-leaf (cat base ".aln") qdef (cat base ".o"))))
+      (let* ((base (cat dir "/leaf_mut" (str n))) (_ (write-file (cat base ".als") (mutate src (car ms))))
+             (obj (host-leaf (cat base ".als") (cat base ".o"))))
         (must-die (car (car ms)) (oracle cc (cons obj rest) base) "gate oracle mismatch")
-        (kill-leaf cc dir src qdef rest (cdr ms) (fx+ n 1)))))
+        (kill-leaf cc dir src rest (cdr ms) (fx+ n 1)))))
 
   ;; Kill every mutant of the table checker, compiled from a private library root.
   (def- kill-table ((cc str) (dir str) (entry str) (src str) (rest (list str)) (ms (list (pair str str))) (n i64))
@@ -346,9 +346,9 @@
   (def- target-ok ((srcs Sources) (cc str) (ld str) (nm str) (od str) (dir str) (name str) (arch str)
                    (fmt (list str)) (triple str)) -> bool !exec
     (let* ((base (cat dir "/" name))
-           (gate (leaf (sources-gate srcs) "xa-mlm-metal-meta-src" arch fmt (cat base ".gate.o")))
-           (ledger (leaf (sources-ledger srcs) "xa-mlm-open-fits-src" arch fmt (cat base ".ledger.o")))
-           (e3 (leaf "lib/ml_mobile_mods/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" arch fmt (cat base ".e3.o"))))
+           (gate (leaf (sources-gate srcs) arch fmt (cat base ".gate.o")))
+           (ledger (leaf (sources-ledger srcs) arch fmt (cat base ".ledger.o")))
+           (e3 (leaf "ext/ml_mobile/ampk_metal_e3_s.als" arch fmt (cat base ".e3.o"))))
       (and (equal (s/trim (checked (list nm "-u" gate))) "") (equal (s/trim (checked (list nm "-u" ledger))) "")
            (equal (s/trim (checked (list nm "-u" e3))) "")
            (s/contains (checked (list nm gate)) "ampk_mtl_plan_gate")
@@ -386,28 +386,78 @@
             (progn (print "[PASS] metal gate oracles: Valgrind 0 errors, 0 bytes at exit") 0)
             (error (cat (at r 1) (at r 2))))))))
 
+  ;; Resolve the shared layout and program functions, requiring each definition exactly once.
+  (def- shared-open-def ((forms (list any)) (name sym) (found any)) -> any
+    (if (null forms) (or found (error (cat "missing definition: " (str name))))
+      (let ((form (car forms)))
+        (if (and (pairp form) (eq (car form) 'def) (eq (cadr form) name))
+          (if found (error (cat "duplicate definition: " (str name))) (shared-open-def (cdr forms) name form))
+          (shared-open-def (cdr forms) name found)))))
+
+  ;; Fail with the path and function name when either source copy drifts from the native definition.
+  (def- check-shared-open ((fits (list any)) (path str)) -> i64 !fs-ro
+    (let* ((forms (parse-lisp (read-file path)))
+           (layout 'ampk_open_layout)
+           (programs 'ampk_open_programs))
+      (if (not (equal (shared-open-def fits layout nil) (shared-open-def forms layout nil)))
+        (error (cat "shared ampk_open_layout mismatch: " path)) nil)
+      (if (not (equal (shared-open-def fits programs nil) (shared-open-def forms programs nil)))
+        (error (cat "shared ampk_open_programs mismatch: " path)) nil)
+      0))
+
+  ;; Pair both shipping implementations with the admission leaves and Wasm read planner for host execution.
+  (def- host-open-sources ((ledger str) (dir str)) -> (pair str str) (!io !fs !fs-ro)
+    (let* ((root (sh/dirname ledger))
+           (layout (sh/path-join root "ampk_open_layout_s.als"))
+           (wasm (sh/path-join root "ampk_open_wasm_s.als"))
+           (native-text (read-file ledger))
+           (wasm-text (read-file wasm))
+           (fits (parse-lisp native-text))
+           (reads (string-find wasm-text "\n(def ampk_open_reads " 0))
+           (admit (string-find native-text "\n(struct-layout BudgetInfo" 0))
+           (native-src (cat dir "/host_ledger.als"))
+           (wasm-src (cat dir "/wasm_ledger.als")))
+      (check-shared-open fits layout)
+      (check-shared-open fits wasm)
+      (print "[PASS] shared ampk_open_layout and ampk_open_programs: three definitions of each agree")
+      (if (or (fx< reads 0) (fx< admit 0)) (error "metal gate: missing read planner or admission leaves") nil)
+      (write-file native-src (cat native-text (sub wasm-text reads (len wasm-text))))
+      (write-file wasm-src (cat wasm-text (sub native-text admit (len native-text))))
+      (cons native-src wasm-src)))
+
+  ;; A clean source must pass the same layout, program and admission vectors.
+  (def- check-oracle ((cc str) (objs (list str)) (bin str) (source str)) -> i64 (!io !exec)
+    (let ((r (oracle cc objs bin)))
+      (if (or (not (fx= (at r 0) 0)) (not (equal (s/trim (at r 1)) "gate oracle passed")))
+        (error (cat "metal gate " source ": " (at r 1) (at r 2))) nil)
+      (print (cat "[PASS] gate oracles (" source "): 4096 layouts, 40000 plans, 6000 ledger steps, 29282 string pairs, 20000 tables"))
+      0))
+
   ;; Run the oracles on the shipped leaves; full runs add the target audit, Valgrind, and the Alien mutants.
   (def run ((srcs Sources) (dir str) (entry str) (full bool)) -> i64 (!io !fs !fs-ro !exec)
     (let ((cc (sh/which "clang")))
       (if (or (null cc) (equal (tc/host-alien-target) "")) (tc/skip "metal gate: clang not found or unsupported host")
-        (let* ((_ (sh/mkdir-p dir)) (gate (host-leaf (sources-gate srcs) "xa-mlm-metal-meta-src" (cat dir "/gate.o")))
-               (open-src "xa-mlm-open-fits-src,xa-mlm-reads-src")
-               (ledger (host-leaf (sources-ledger srcs) open-src (cat dir "/ledger.o")))
-               (rt (oracle-obj entry (list "--lib-dir" "lib") (cat dir "/rt.o"))) (bin (cat dir "/oracle"))
-               (r (oracle (str cc) (list rt gate ledger) bin)))
-          (if (or (not (fx= (at r 0) 0)) (not (equal (s/trim (at r 1)) "gate oracle passed")))
-            (error (cat "metal gate: " (at r 1) (at r 2))) nil)
-          (print "[PASS] gate oracles: 4096 layouts, 40000 plans, 6000 ledger steps, 29282 string pairs, 20000 tables")
+        (let* ((_ (sh/mkdir-p dir)) (gate (host-leaf (sources-gate srcs) (cat dir "/gate.o")))
+               (open-srcs (host-open-sources (sources-ledger srcs) dir))
+               (ledger (host-leaf (car open-srcs) (cat dir "/ledger.o")))
+               (wasm-ledger (host-leaf (cdr open-srcs) (cat dir "/wasm_ledger.o")))
+               (rt (oracle-obj entry (list "--lib-dir" "lib") (cat dir "/rt.o"))) (bin (cat dir "/oracle")))
+          (check-oracle (str cc) (list rt gate ledger) bin "native source")
+          (check-oracle (str cc) (list rt gate wasm-ledger) (cat dir "/oracle_wasm") "ampk_open_wasm_s.als")
           (if (not full) 0
-            (let* ((n (kill-leaf (str cc) dir (sources-gate srcs) "xa-mlm-metal-meta-src" (list rt ledger)
+            (let* ((n (kill-leaf (str cc) dir (sources-gate srcs) (list rt ledger)
                                  (gate-mutations) 0))
                    (kill-open (lambda ((ms (list (pair str str))) (k i64)) -> i64
-                                (kill-leaf (str cc) dir (sources-ledger srcs) open-src (list rt gate) ms k)))
+                                (kill-leaf (str cc) dir (car open-srcs) (list rt gate) ms k)))
                    (n2 (kill-open (ledger-mutations) n))
                    (nl (kill-open (layout-mutations) n2))
                    (no (kill-open (open-mutations) nl))
+                   (nw (kill-leaf (str cc) dir (cdr open-srcs) (list rt gate)
+                                  (append (layout-mutations) (open-mutations)) no))
                    (n3 (kill-table (str cc) dir entry (sources-table srcs) (list gate ledger) (table-mutations) 0)))
               (print (cat "[PASS] metal gate mutants: " (str no) " Alien-S (" (str (fx- nl n2)) " layout, "
                           (str (fx- no nl)) " program/read/budget) and "
                           (str n3) " Alien mutants killed"))
+              (print (cat "[PASS] metal gate mutants (ampk_open_wasm_s.als): " (str (fx- nw no))
+                          " layout, program, read and budget mutants killed"))
               (fx+ (matrix srcs (str cc) dir) (valgrind bin)))))))))

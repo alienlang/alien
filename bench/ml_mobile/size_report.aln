@@ -183,11 +183,13 @@
 ;; Use the shipping size mode and require successful IR verification before any measurement.
 (def- build-wt-one ((dir str) (tag str) (target str) (minos str) (name str)) -> str (!exec !fs-ro)
   (let* ((out (cat dir "/" name "_" tag ".o"))
-         (src (if (equal name "run") (list "ext/ml_mobile/ampk_run_s.als")
-                (list (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln")) "--quoted-def"
-                      (cat "xa-mlm-" name (if (equal name "xxh64") "-e11-src" "-e9-src")))))
-         (args (append (list "build/alien" "--alien-s" "--target" target "--hidden" "-Os" "--verify-ir" "--out-obj" out
-                             "--file") src))
+         (source (cond
+                   ((equal name "run") (list "ext/ml_mobile/ampk_run_s.als"))
+                   ((equal name "xxh64") (list "ext/ml_mobile/ampk_xxh64_e11_s.als"))
+                   (t (list (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln"))
+                            "--quoted-def" (cat "xa-mlm-" name "-e9-src")))))
+         (args (append (list "build/alien" "--alien-s" "--target" target "--hidden" "-Os" "--verify-ir" "--file")
+                       source (list "--out-obj" out)))
          (r (sh/exec-cmd (if (equal minos "") args (append args (list "--minos" minos))) "")))
     (if (fx= (at r 0) 0) out (error (cat name " " target ": " (at r 1) (at r 2))))))
 
@@ -246,11 +248,11 @@
 (def- build-fs-leaf-obj ((src str) (qdef str) (tgt str) (fmt str) (plat str) (minos str) (out str))
   -> (vec any) (!io !fs-ro !exec)
   (let ((args (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                    "--src" src "--quoted-def" qdef "--target" tgt "--format" fmt "--visibility" "hidden"
+                    "--src" src "--target" tgt "--format" fmt "--visibility" "hidden"
                     "--platform" plat "--minos" minos "--out" out)))
-    (sh/exec-cmd (cond
-                   ((s/starts-with src "ext/ml_mobile/ampk_") (append args (list "--optimize-size")))
-                   (t args)) "")))
+    (sh/exec-cmd (append (cond
+                   ((not (equal qdef "")) (append args (list "--optimize-size")))
+                   (t args)) (if (equal qdef "") nil (list "--quoted-def" qdef))) "")))
 
 ;; Build the same scalar and sampler units as the runtime archive.
 (def- build-e10-leaf-obj ((src str) (qdef str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
@@ -267,7 +269,7 @@
 ;; quoted definition to name.
 (def- e10-shipping-specs () -> (list (list str))
   (list (list "ext/ml_mobile/ampk_scalar_s.als" "" "scalar")
-        (list "lib/ml_mobile_mods/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" "math")
+        (list "ext/ml_mobile/ampk_math_e10_s.als" "" "math")
         (list "ext/ml_mobile/ampk_sample_s.als" "" "sample")
         (list "lib/ml_mobile_mods/ml_mobile_vision_native.aln" "xa-mlm-vision-e10-src" "vision")
         (list "ext/ml_mobile/ampk_ops_speech_s.als" "" "speech")))
@@ -316,11 +318,11 @@
 (def- build-fs-native-objs ((fmt str) (plat str) (minos str) (dir str) (sfx str) (hosted bool))
   -> (pair (vec any) (list str)) (!io !fs-ro !exec)
   (build-fs-native-loop fmt plat minos dir sfx
-    (append '(("lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src" "open_native_fits")
-              ("lib/ml_mobile/open_native.aln" "xa-mlm-open-proc-src" "open_native_proc")
-              ("lib/ml_mobile/metal_native.aln" "xa-mlm-metal-meta-src" "metal_meta_native")
-              ("lib/ml_mobile_mods/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" "metal_e3_native")
-              ("lib/ml_mobile_mods/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" "host_e3_native"))
+    (append '(("ext/ml_mobile/ampk_open_fits_s.als" "" "open_native_fits")
+              ("ext/ml_mobile/ampk_open_proc_s.als" "" "open_native_proc")
+              ("ext/ml_mobile/ampk_metal_meta_leaf_s.als" "" "metal_meta_native")
+              ("ext/ml_mobile/ampk_metal_e3_s.als" "" "metal_e3_native")
+              ("ext/ml_mobile/ampk_host_e3_s.als" "" "host_e3_native"))
       (list (list "ext/ml_mobile/ampk_view_s.aln" (if hosted "xa-mlm-view-src" "xa-mlm-view-core-src") "ampk_view_s")
             (list "ext/ml_mobile/ampk_plan_s.aln" "xa-mlm-ops-src" "ampk_plan_s")))
     (vec 0 "" "") nil))
@@ -342,7 +344,7 @@
     (if (fx= (at r 0) 0) (len (read-file obj)) (error (cat "hosted FFI state: " (at r 2))))))
 
 ;; Measure hosted -Os `.text+.data` of ampk_open.c + ampk_pool.c (POSIX units without
-;; freestanding AArch64 sysroot); freestanding open_native.aln is linked directly into AArch64 .so profiles.
+;; freestanding AArch64 sysroot); freestanding ampk_open_fits_s.als is linked directly into AArch64 .so profiles.
 (def- measure-hosted-open-pool ((cl str) (dir str)) -> (pair bool i64) (!io !fs-ro !exec)
   (let* ((o1 (cat dir "/open_h.o")) (o2 (cat dir "/pool_h.o"))
          (c1 (sh/exec-cmd (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_open.c" "-o" o1))) ""))
@@ -477,8 +479,7 @@
               (ops (build-wasm-view "xa-mlm-ops-src" (cat dir "/ampk_plan_s.o")))
               (piece (build-wasm-view "xa-mlm-tokenize-view-src" (cat dir "/piece.wasm.o")))
               (layout (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
-                                         "--verify-ir" "--file" "lib/ml_mobile/open_native.aln"
-                                         "--quoted-def" "xa-mlm-wasm-src" "--out-obj" (cat dir "/layout.o")) ""))
+                                         "--verify-ir" "--file" "ext/ml_mobile/ampk_open_wasm_s.als" "--out-obj" (cat dir "/layout.o")) ""))
               (wt (build-wt dir "w32" "wasm32-none" ""))
               (fc (cond ((not (fx= (at view 0) 0)) (error (cat "Wasm32 PLAN geometry: " (at view 2))))
                         ((not (fx= (at ops 0) 0)) (error (cat "Wasm32 PLAN operations: " (at ops 2))))
@@ -951,7 +952,7 @@
          (sp-objs (append (cdr fsb) wt))
          (ap-e3 (cat dir (cat "/metal_apple_e3_" (cat tag ".o"))))
          (cap (if (fx= (at cop 0) 0)
-                (build-fs-leaf-obj "lib/ml_mobile_mods/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-apple-src" "aarch64-none"
+                (build-fs-leaf-obj "ext/ml_mobile/metal/ampk_metal_apple_e3_s.als" "" "aarch64-none"
                                    "macho64" op-plat op-min ap-e3) cop))
          (apple-tgt (if (equal tag "ios") "aarch64-apple-ios" "aarch64-apple-darwin"))
          (e10b (if (fx= (at cap 0) 0)
@@ -1144,7 +1145,7 @@
                 ;; All Android shared profiles need the JNI leaves, but no runtime archive does.
                 (jni-native (cat dir "/jni_native.o"))
                 (cop (if (fx= (at (car fsb) 0) 0)
-                       (build-fs-leaf-obj "lib/ml_mobile/jni_native.aln" "xa-mlm-jni-src" "aarch64-none"
+                       (build-fs-leaf-obj "ext/ml_mobile/ampk_jni_s.als" "" "aarch64-none"
                                           "elf64" "macos" "14.0" jni-native) (car fsb)))
                 (jni-text (cat dir "/ampk_jni_s.o"))
                 (cjt (if (fx= (at cop 0) 0)

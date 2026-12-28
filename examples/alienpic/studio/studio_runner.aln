@@ -151,8 +151,7 @@
                 (r3 (if (= (+ (car r1) (car r2)) 0)
                       (build-mlm-e10-leaves "wasm32-none"
                         (list (list "ampk_scalar_s.o" "ext/ml_mobile/ampk_scalar_s.als" "" (nth 0 e10w-objs))
-                              (list "math.o" "lib/ml_mobile_mods/ml_mobile_math_native.aln"
-                                    "xa-mlm-math-e10-src" (nth 1 e10w-objs))
+                              (list "math.o" "ext/ml_mobile/ampk_math_e10_s.als" "" (nth 1 e10w-objs))
                               (list "sample.o" "ext/ml_mobile/ampk_sample_s.als" "" (nth 2 e10w-objs))))
                       1))
                 (out-w (cat dir "/ampk_text_simd128.wasm"))
@@ -169,7 +168,7 @@
                 (layout (cat odir "/layout.o"))
                 (lr (run "Build Wasm32 slab layout"
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "--verify-ir" "-Os"
-                            "--file" "lib/ml_mobile/open_native.aln" "--quoted-def" "xa-mlm-wasm-src"
+                            "--file" "ext/ml_mobile/ampk_open_wasm_s.als"
                             "--out-obj" layout)))
                 (tok (cat odir "/tok_native.o"))
                 (tr (run "Build Wasm32 tokenizer"
@@ -179,7 +178,7 @@
                 (xxh (cat odir "/xxh64_native.o"))
                 (xr (run "Build Wasm32 streaming XXH64"
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "--verify-ir" "-Os"
-                            "--file" "lib/ml_mobile_mods/ml_mobile_xxh64_native.aln" "--quoted-def" "xa-mlm-xxh64-e11-src"
+                            "--file" "ext/ml_mobile/ampk_xxh64_e11_s.als"
                             "--out-obj" xxh)))
                 (state (cat odir "/ampk_run_s.o"))
                 (sr (build-mlm-run-leaves "wasm32-none" state))
@@ -388,7 +387,8 @@
                             (list "--optimize-size")) (t nil)))
            (rc (run (cat "Build ml_mobile " (nth 0 s))
                  (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                               "--src" (nth 1 s) "--quoted-def" (nth 2 s) "--visibility" "hidden" "--out" (nth 3 s))
+                               "--src" (nth 1 s) "--visibility" "hidden" "--out" (nth 3 s))
+                         (if (equal (nth 2 s) "") nil (list "--quoted-def" (nth 2 s)))
                          minos size-opt))))
       (if (= rc 0) (build-mlm-fs-leaves (cdr specs) minos) rc))))
 
@@ -523,19 +523,19 @@
                            "examples/touch/emit_bytecode.aln"
                            "examples/alienpic/studio/studio_app.aln" bc)))
              (op-rc (+ (+ (build-mlm-fs-leaves
-                            (list (list "open_fits.o" "lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src" op-f)
-                                  (list "open_proc.o" "lib/ml_mobile/open_native.aln" "xa-mlm-open-proc-src" op-p)
-                                  (list "metal_meta.o" "lib/ml_mobile/metal_native.aln" "xa-mlm-metal-meta-src" op-m)
-                                  (list "metal_e3.o" "lib/ml_mobile_mods/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" op-m3)
-                                  (list "host_e3.o" "lib/ml_mobile_mods/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" op-h3)
+                            (list (list "open_fits.o" "ext/ml_mobile/ampk_open_fits_s.als" "" op-f)
+                                  (list "open_proc.o" "ext/ml_mobile/ampk_open_proc_s.als" "" op-p)
+                                  (list "metal_meta.o" "ext/ml_mobile/ampk_metal_meta_leaf_s.als" "" op-m)
+                                  (list "metal_e3.o" "ext/ml_mobile/ampk_metal_e3_s.als" "" op-m3)
+                                  (list "host_e3.o" "ext/ml_mobile/ampk_host_e3_s.als" "" op-h3)
                                   (list "ampk_view_s.o" "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src" view)
                                   (list "ampk_plan_s.o" "ext/ml_mobile/ampk_plan_s.aln" "xa-mlm-ops-src" ops)
                                   (list "tok_native.o" "lib/ml_mobile_mods/ml_mobile_tok_native.aln" "xa-mlm-tok-e9-src" tok)
-                                  (list "xxh64_native.o" "lib/ml_mobile_mods/ml_mobile_xxh64_native.aln" "xa-mlm-xxh64-e11-src" xxh))
+                                  (list "xxh64_native.o" "ext/ml_mobile/ampk_xxh64_e11_s.als" "" xxh))
                             (darwin-minos-flags))
                           (build-mlm-e10-leaves (host-e10-target)
                             (list (list "ampk_scalar_s.o" "ext/ml_mobile/ampk_scalar_s.als" "" packed)
-                                  (list "math.o" "lib/ml_mobile_mods/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" e10-ma)
+                                  (list "math.o" "ext/ml_mobile/ampk_math_e10_s.als" "" e10-ma)
                                   (list "sample.o" "ext/ml_mobile/ampk_sample_s.als" "" e10-sm))))
                        (+ (build-mlm-run-leaves (host-e10-target) state)
                           (+ (studio-abi-gate clang) (build-studio-ml-host (cat dir "/studio_ml_host.o"))))))

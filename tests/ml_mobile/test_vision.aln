@@ -57,8 +57,8 @@
         (cons "hf-siglip" (list "tests/ml_mobile/vision_data/vision_hf_siglip_base_patch16_224.json"))
         (cons "hf-clip" (list "tests/ml_mobile/vision_data/vision_hf_clip_vit_base_patch32_pr15.json"))
         (cons "pillow" (list "tests/ml_mobile/vision_data/vision_pillow_goldens.txt"))
-        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
-        (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
+        (cons "open-native" (list "ext/ml_mobile/ampk_open_fits_s.als"))
+        (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_leaf_s.als"))))
 
 ;; Lookup single input path from suite-inputs.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))

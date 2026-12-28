@@ -44,8 +44,8 @@
         (cons "a64-aln" (list "tests/ml_mobile/harness/rt_runtime_a64.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
-        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
-        (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
+        (cons "open-native" (list "ext/ml_mobile/ampk_open_fits_s.als"))
+        (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_leaf_s.als"))))
 
 ;; Lookup helpers.
 (def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))

@@ -68,8 +68,8 @@
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
         (cons "whisper-c" (list "ext/ml_mobile/ampk_whisper.c"))
         (cons "ops-speech" (list "ext/ml_mobile/ampk_ops_speech_s.als"))
-        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
-        (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
+        (cons "open-native" (list "ext/ml_mobile/ampk_open_fits_s.als"))
+        (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_leaf_s.als"))))
 
 ;; Lookup single input path from suite-inputs.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))

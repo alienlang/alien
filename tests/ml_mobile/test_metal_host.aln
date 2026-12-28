@@ -23,8 +23,8 @@
   (list (cons "rt-metal" (list "tests/ml_mobile/runtime/rt_metal_host.aln"))
         (cons "rt-metal-abi" (list "tests/ml_mobile/runtime/rt_metal_host_abi.aln"))
         (cons "gate-oracle" (list "tests/ml_mobile/runtime/rt_metal_gate.aln"))
-        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
-        (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))
+        (cons "open-native" (list "ext/ml_mobile/ampk_open_fits_s.als"))
+        (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_leaf_s.als"))
         (cons "metal-qual" (list "lib/ml_mobile/metal_qual.aln"))))
 
 ;; Lookup single input file by group name.
@@ -527,7 +527,7 @@
 (def- check-layout-abi ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((h (cat dir "/layout_abi.h"))
          (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" "x86-64-none"
-                               "--file" (input-of "open-native") "--quoted-def" "xa-mlm-wasm-src"
+                               "--file" "ext/ml_mobile/ampk_open_wasm_s.als"
                                "--emit-header" h "--out-obj" (cat dir "/layout_abi.o")) ""))
          (src (cat (read-file "ext/ml_mobile/ampk_run.c") "\n" (read-file "ext/ml_mobile/ampk_wasm.c")))
          (c (s/replace-all src ",\n    " ", ")))

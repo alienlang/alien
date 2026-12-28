@@ -877,7 +877,7 @@
     (fc/xfree rd) (fc/xfree mc)
     (if ok t (progn (print-err "[FAIL] Step 4 / ampk_budget callback option mutation parity failed") nil))))
 
-;; Run all direct freestanding Typed Alien-S open_native.aln boundary tests.
+;; Run all direct freestanding Typed Alien-S ampk_open_fits_s.als boundary tests.
 (def- check-open-native-bounds () -> bool (!io !ffi)
   (let* ((sb (fc/xalloc 256)) (db (fc/xalloc 128)) (rb (fc/xalloc 128))
          (ob (fc/xalloc 16)) (bi (fc/xalloc 88)) (st (fc/xalloc 1552))
@@ -887,7 +887,7 @@
                     (check-open-cg-bounds sb db rb)
                     (check-open-admit-bounds bi st)))))
     (fc/xfree st) (fc/xfree bi) (fc/xfree ob) (fc/xfree rb) (fc/xfree db) (fc/xfree sb)
-    (if ok t (progn (print-err "[FAIL] open_native.aln boundary checks failed") nil))))
+    (if ok t (progn (print-err "[FAIL] ampk_open_fits_s.als boundary checks failed") nil))))
 
 ;; --admission mode: verify COPY/MAP budget invariants, ceiling enforcement, hook ledger accounting, and mountinfo regression.
 (def- run-admission ((pkg str)) -> i64 (!io !fs !ffi)

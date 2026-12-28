@@ -551,28 +551,28 @@
            (a64 (cat dir "/fs_can_a64_hid.o"))
            (sve (cat dir "/fs_can_a64_sve.o"))
            (r1 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                  "--src" src "--quoted-def" "xa-mlm-open-fits-src"
+                                  "--src" src
                                   "--target" "x86-64-none" "--format" "elf64" "--visibility" "default" "--out" ed) ""))
            (r2 (if (fx= (at r1 0) 0)
                  (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                    "--src" src "--quoted-def" "xa-mlm-open-fits-src"
+                                    "--src" src
                                     "--target" "x86-64-none" "--format" "elf64" "--visibility" "hidden" "--out" eh) "")
                  r1))
            (r3 (if (fx= (at r2 0) 0)
                  (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                    "--src" src "--quoted-def" "xa-mlm-open-fits-src"
+                                    "--src" src
                                     "--target" "aarch64-none" "--format" "macho64" "--visibility" "default"
                                     "--platform" "ios" "--minos" "15.0" "--out" md) "")
                  r2))
            (r4 (if (fx= (at r3 0) 0)
                  (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                    "--src" src "--quoted-def" "xa-mlm-open-fits-src"
+                                    "--src" src
                                     "--target" "aarch64-none" "--format" "macho64" "--visibility" "hidden"
                                     "--platform" "macos" "--minos" "14.0.1" "--out" mm) "")
                  r3))
            (r5 (if (fx= (at r4 0) 0)
                  (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                    "--src" src "--quoted-def" "xa-mlm-open-fits-src"
+                                    "--src" src
                                   "--target" "aarch64-none" "--format" "elf64" "--visibility" "hidden" "--out" a64) "")
                  r4)))
       (if (not (fx= (at r5 0) 0))
@@ -716,11 +716,11 @@
                (h-c (cat dir "/ds_host_drv.c"))
                (h-o (cat dir "/ds_host_drv.o"))
                (h-dy (cat dir "/ds_host.dylib"))
-               (b1 (native/build-open-leaf-one src "xa-mlm-open-proc-src" "aarch64-apple-darwin" proc-o))
-               (b2 (native/build-open-leaf-one "lib/ml_mobile_mods/ml_mobile_host_native.aln" "xa-mlm-host-e3-src"
+               (b1 (native/build-open-leaf-one (sh/path-join (sh/dirname src) "ampk_open_proc_s.als") "" "aarch64-apple-darwin" proc-o))
+               (b2 (native/build-open-leaf-one "ext/ml_mobile/ampk_host_e3_s.als" ""
                                         "aarch64-apple-darwin" host-o))
                (b3 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                      "--src" "lib/ml_mobile_mods/ml_mobile_host_native.aln" "--quoted-def" "xa-mlm-host-e3-src"
+                                      "--src" "ext/ml_mobile/ampk_host_e3_s.als"
                                       "--target" "x86-64-none" "--format" "macho64" "--visibility" "hidden"
                                       "--platform" "iossim" "--minos" "15.0" "--out" x64-o) ""))
                (b4 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln"
@@ -810,28 +810,28 @@
              (o4 (cat dir (cat "/fs_mtle3_" (cat t0 ".o"))))
              (o5 (cat dir (cat "/fs_mtlap_" (cat t0 ".o"))))
              (o6 (cat dir (cat "/fs_hoste3_" (cat t0 ".o"))))
-             (r1 (native/build-open-leaf-one src "xa-mlm-open-fits-src" t0 o1))
-             (r2 (if (fx= (at r1 0) 0) (native/build-open-leaf-one src "xa-mlm-open-proc-src" t0 o2) r1))
+             (r1 (native/build-open-leaf-one src "" t0 o1))
+             (r2 (if (fx= (at r1 0) 0) (native/build-open-leaf-one (sh/path-join (sh/dirname src) "ampk_open_proc_s.als") "" t0 o2) r1))
              (r3 (if (fx= (at r2 0) 0) (native/build-metal-native-obj msrc t0 o3) r2))
              (r4 (if (fx= (at r3 0) 0) (native/build-metal-e3-obj t0 o4) r3))
              (r5 (if (fx= (at r4 0) 0) (native/build-metal-apple-e3-obj t0 o5) r4))
              (r6 (if (fx= (at r5 0) 0)
-                   (native/build-open-leaf-one "lib/ml_mobile_mods/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" t0 o6) r5)))
+                   (native/build-open-leaf-one "ext/ml_mobile/ampk_host_e3_s.als" "" t0 o6) r5)))
         (if (not (fx= (at r6 0) 0))
           (progn
             (print-err (cat "[FAIL] freestanding build " (cat src (cat " " (cat t0 (cat ": " (at r6 2)))))))
             (audit-fs-loop src msrc (cdr tgts) dir lnm gnm lod (fx+ f-acc 1) sk-acc))
           (let* ((c1 (check-fs-obj src t0 o1 lnm gnm lod))
-                 (c2 (check-fs-obj src t0 o2 lnm gnm lod))
+                 (c2 (check-fs-obj "ext/ml_mobile/ampk_open_proc_s.als" t0 o2 lnm gnm lod))
                  (c3 (check-fs-obj msrc t0 o3 lnm gnm lod))
-                 (c4 (check-fs-obj "lib/ml_mobile_mods/ml_mobile_metal_native.aln" t0 o4 lnm gnm lod))
-                 (c5 (check-fs-obj "lib/ml_mobile_mods/ml_mobile_metal_native.aln" t0 o5 lnm gnm lod))
-                 (c6 (check-fs-obj "lib/ml_mobile_mods/ml_mobile_host_native.aln" t0 o6 lnm gnm lod))
-                 (s-bad (fx+ (fx+ (check-macho-subsec src t0 o1 t) (check-macho-subsec src t0 o2 nil))
+                 (c4 (check-fs-obj "ext/ml_mobile/ampk_metal_e3_s.als" t0 o4 lnm gnm lod))
+                 (c5 (check-fs-obj "ext/ml_mobile/metal/ampk_metal_apple_e3_s.als" t0 o5 lnm gnm lod))
+                 (c6 (check-fs-obj "ext/ml_mobile/ampk_host_e3_s.als" t0 o6 lnm gnm lod))
+                 (s-bad (fx+ (fx+ (check-macho-subsec src t0 o1 t) (check-macho-subsec "ext/ml_mobile/ampk_open_proc_s.als" t0 o2 nil))
                              (fx+ (fx+ (check-macho-subsec msrc t0 o3 t)
-                                       (check-macho-subsec "lib/ml_mobile_mods/ml_mobile_metal_native.aln" t0 o4 t))
-                                  (fx+ (check-macho-subsec "lib/ml_mobile_mods/ml_mobile_metal_native.aln" t0 o5 t)
-                                       (check-macho-subsec "lib/ml_mobile_mods/ml_mobile_host_native.aln" t0 o6 t))))))
+                                       (check-macho-subsec "ext/ml_mobile/ampk_metal_e3_s.als" t0 o4 t))
+                                  (fx+ (check-macho-subsec "ext/ml_mobile/metal/ampk_metal_apple_e3_s.als" t0 o5 t)
+                                       (check-macho-subsec "ext/ml_mobile/ampk_host_e3_s.als" t0 o6 t))))))
             (audit-fs-loop src msrc (cdr tgts) dir lnm gnm lod
                            (fx+ f-acc (fx+ s-bad
                                            (fx+ (fx+ (car c1) (car c2))

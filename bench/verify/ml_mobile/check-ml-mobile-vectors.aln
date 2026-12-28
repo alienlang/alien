@@ -663,7 +663,7 @@
 ;; Pin the native tensor and pool inputs independently of the scratch differential.
 (def- native-pins () -> (list (pair str str))
   (list (cons "ext/ml_mobile/ampk_view_s.aln" "155374edf36483d07abb98c914f021719fa46a8d221b9aa3aa328f82ac269f1b")
-        (cons "lib/ml_mobile_mods/ml_mobile_host_native.aln" "5f66685778afb3927122c5e36b3cf99cf7648f0d326df112480e6b8604fa00ea")))
+        (cons "ext/ml_mobile/ampk_host_e3_s.als" "a9877c8c28a549d16dd0fc80a32fad62cdc3e952418d22488cd1c842d742310f")))
 
 ;; Pin Q8 through q8-0-dot-row-bits and all its callees, excluding unrelated GEMV and unpacked i32 paths.
 (def- pinned-source ((path str) (src str)) -> str
@@ -672,8 +672,8 @@
      (let ((end (string-find src "  ;; Row loop for q8-0-gemv!" 0))) (if (fx> end 0) (sub src 0 end) "")))
     ((equal path "lib/ml_mobile/ampk_defs.aln") (defs-source src))
     ((equal path "ext/ml_mobile/ampk_view_s.aln") (tensor-source src))
-    ((equal path "lib/ml_mobile_mods/ml_mobile_host_native.aln")
-     (source-group src "(def ampk_pool_e11_plan " "(def ampk_pool_e11_plan " 2))
+    ((equal path "ext/ml_mobile/ampk_host_e3_s.als")
+     (source-group (cat src "\n") "(def ampk_pool_e11_plan " "(def ampk_pool_e11_plan " 0))
     (t src)))
 
 ;; Report every missing or drifted pinned input before running the comparisons.
@@ -681,7 +681,7 @@
   (if (null xs)
     0
     (let* ((key (car (car xs)))
-           (path (if (s/ends-with key ".aln") key (cat "lib/" key ".aln")))
+           (path (if (or (s/ends-with key ".aln") (s/ends-with key ".als")) key (cat "lib/" key ".aln")))
            (src (pinned-source path (normalize-lf (sh/read-file-or path ""))))
            (ok (equal (crypto/sha256-hex src) (cdr (car xs)))))
       (if (not ok) (print-err (cat "[FAIL] production digest mismatch: " path)) nil)

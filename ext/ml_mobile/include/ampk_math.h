@@ -173,7 +173,7 @@ static inline float ampk_reduce8_f32(const float p[8]) {
 }
 static inline float ampk_relu_f32(float x) { return ampk_relu(x); }
 
-/* External freestanding Typed Alien-S FP/SIMD math leaves (lib/ml_mobile_math_native.aln -> math_e10_native.o). */
+/* External freestanding Typed Alien-S FP/SIMD math leaves (ext/ml_mobile/ampk_math_e10_s.als -> math_e10_native.o). */
 AMPK_INTERNAL float ampk_math_e10_sqrt_f32(float f);
 AMPK_INTERNAL float ampk_math_e10_exp_f32(float x);
 AMPK_INTERNAL float ampk_math_e10_expdiff_f32(float a, float b);

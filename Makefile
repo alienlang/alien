@@ -2605,15 +2605,23 @@ MLM_FS_TARGET := $(if $(filter aarch64 arm64,$(HOST_ARCH)),aarch64-none,$(if $(f
 MLM_HOST_ERR := $(if $(filter unsupported,$(MLM_FS_TARGET)),ml-mobile-runtime unsupported host arch: $(HOST_ARCH),$(if $(filter Darwin,$(HOST_OS)),$(if $(DARWIN_HOST),,ml-mobile-runtime does not support Intel macOS (Darwin-$(HOST_ARCH)); supported hosts are Linux (x86_64/aarch64) and Apple Silicon macOS (Darwin-arm64)),$(if $(filter Linux,$(HOST_OS)),,ml-mobile-runtime unsupported host OS: $(HOST_OS); supported hosts are Linux (x86_64/aarch64) and Apple Silicon macOS (Darwin-arm64))))
 MLM_FS_FORMAT := $(if $(DARWIN_HOST),macho64,elf64)
 MLM_FP_TARGET := $(if $(DARWIN_HOST),aarch64-apple-darwin,$(MLM_FS_TARGET))
-MLM_FP_LEAVES := math vision
-# Where the ml_mobile_*_native.aln leaves live: lib/ or one of its topic folders.
-MLM_LEAF_DIR := $(dir $(firstword $(wildcard lib/ml_mobile_math_native.aln lib/*_mods/ml_mobile_math_native.aln)))
+MLM_FP_QUOTED := vision
+MLM_FP_LEAVES := math $(MLM_FP_QUOTED)
+MLM_LEAF_DIR := lib/ml_mobile_mods/
+MLM_NATIVE_TYPED := open_fits metal_meta_leaf metal_e3 host_e3
+MLM_OPEN_PROC_SRC := $(MLM_DIR)/ampk_open_proc_s.als
 MLM_FS_MINOS := $(if $(DARWIN_HOST),--platform macos --minos $(MACOS_MINOS),)
 MLM_WT_TARGET := $(if $(DARWIN_HOST),aarch64-apple-none,$(MLM_FS_TARGET))
 define MLM_WT_BUILD
 	build/alien --alien-s --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_LEAF_DIR)ml_mobile_$(1)_native.aln \
 		--quoted-def xa-mlm-$(1)-$(2)-src --out-obj $(MLM_BUILD)/$(1)_native.o
+endef
+# Audit ELF on every host and preserve dead-strip metadata when emitting Mach-O.
+define MLM_TYPED_BUILD
+	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln \
+		--file $(1) --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
+		$(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/$(2).o
 endef
 MLM_ISA :=
 MLM_ISA_DOTPROD :=
@@ -2683,13 +2691,13 @@ ml-mobile-runtime: $(MLM_BUILD)/libampk.a
 
 $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) \
 	$(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_tier_i8mm.c $(MLM_DIR)/ampk_fenv.c \
-	$(wildcard $(MLM_DIR)/*.h $(MLM_DIR)/include/*.h) lib/ml_mobile/open_native.aln lib/ml_mobile/metal_native.aln \
-	lib/ml_mobile_mods/ml_mobile_host_native.aln lib/ml_mobile_mods/ml_mobile_metal_native.aln $(MLM_DIR)/ampk_view_s.aln \
-	$(MLM_DIR)/ampk_plan_s.aln $(MLM_DIR)/ampk_run_s.als $(MLM_DIR)/ampk_scalar_s.als $(MLM_DIR)/ampk_tier_scalar_s.als \
+	$(wildcard $(MLM_DIR)/*.h $(MLM_DIR)/include/*.h) \
+	$(MLM_NATIVE_TYPED:%=$(MLM_DIR)/ampk_%_s.als) $(MLM_OPEN_PROC_SRC) $(MLM_DIR)/ampk_math_e10_s.als \
+	$(MLM_DIR)/ampk_view_s.aln $(MLM_DIR)/ampk_plan_s.aln $(MLM_DIR)/ampk_run_s.als $(MLM_DIR)/ampk_scalar_s.als $(MLM_DIR)/ampk_tier_scalar_s.als \
 	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/build_scalar.aln $(MLM_DIR)/ampk_ops_speech_s.als \
 	$(MLM_DIR)/ampk_ffi_state_s.als $(MLM_DIR)/build_ffi_state.aln \
-	$(MLM_FP_LEAVES:%=$(MLM_LEAF_DIR)ml_mobile_%_native.aln) \
-	lib/ml_mobile_mods/ml_mobile_tok_native.aln lib/ml_mobile_mods/ml_mobile_whisper_native.aln lib/ml_mobile_mods/ml_mobile_xxh64_native.aln \
+	$(MLM_FP_QUOTED:%=$(MLM_LEAF_DIR)ml_mobile_%_native.aln) $(MLM_DIR)/ampk_xxh64_e11_s.als \
+	$(MLM_LEAF_DIR)ml_mobile_tok_native.aln $(MLM_LEAF_DIR)ml_mobile_whisper_native.aln \
 	ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
 	mkdir -p $(MLM_BUILD)
@@ -2698,17 +2706,11 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/ampk_tier_dotprod.c -o $(MLM_BUILD)/ampk_tier_dotprod.o
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/ampk_tier_i8mm.c -o $(MLM_BUILD)/ampk_tier_i8mm.o
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA) -frounding-math -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/ampk_fenv.c -o $(MLM_BUILD)/ampk_fenv.o
-	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile/open_native.aln --quoted-def xa-mlm-open-fits-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) $(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/open_native_fits.o
-	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile/open_native.aln --quoted-def xa-mlm-open-proc-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) $(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/open_native_proc.o
-	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile/metal_native.aln \
-		--quoted-def xa-mlm-metal-meta-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
-		$(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/metal_meta_native.o
-	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile_mods/ml_mobile_metal_native.aln \
-		--quoted-def xa-mlm-metal-e3-meta-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
-		$(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/metal_e3_native.o
-	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile_mods/ml_mobile_host_native.aln \
-		--quoted-def xa-mlm-host-e3-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
-		$(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/host_e3_native.o
+	$(call MLM_TYPED_BUILD,$(MLM_DIR)/ampk_open_fits_s.als,open_native_fits)
+	$(call MLM_TYPED_BUILD,$(MLM_OPEN_PROC_SRC),open_native_proc)
+	$(call MLM_TYPED_BUILD,$(MLM_DIR)/ampk_metal_meta_leaf_s.als,metal_meta_native)
+	$(call MLM_TYPED_BUILD,$(MLM_DIR)/ampk_metal_e3_s.als,metal_e3_native)
+	$(call MLM_TYPED_BUILD,$(MLM_DIR)/ampk_host_e3_s.als,host_e3_native)
 	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src $(MLM_DIR)/ampk_view_s.aln \
 		--quoted-def xa-mlm-view-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
 		$(MLM_FS_MINOS) --visibility hidden --optimize-size --out $(MLM_BUILD)/ampk_view_s.o
@@ -2719,7 +2721,9 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_sample_s.als --out-obj $(MLM_BUILD)/sample_e10_native.o
-	for u in $(MLM_FP_LEAVES); do \
+	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
+		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_math_e10_s.als --out-obj $(MLM_BUILD)/math_e10_native.o
+	for u in $(MLM_FP_QUOTED); do \
 		build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
 			$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_LEAF_DIR)ml_mobile_$${u}_native.aln \
 			--quoted-def xa-mlm-$$u-e10-src --out-obj $(MLM_BUILD)/$${u}_e10_native.o || exit 1; \
@@ -2730,7 +2734,9 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	$(call MLM_WT_BUILD,tok,e9)
 	$(call MLM_WT_BUILD,whisper,e9)
-	$(call MLM_WT_BUILD,xxh64,e11)
+	build/alien --alien-s --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \
+		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_xxh64_e11_s.als \
+		--out-obj $(MLM_BUILD)/xxh64_native.o
 	build/alien --target $(MLM_WT_TARGET) --hidden -Os --verify-ir $(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) \
 		--file $(MLM_DIR)/ampk_run_s.als --out-obj $(MLM_BUILD)/ampk_run_s.o
 	rm -f $@

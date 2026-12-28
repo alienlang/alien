@@ -280,7 +280,7 @@
       ((fx= fld 1) (ffi-read-u64 m 768))
       ((fx= fld 2) (ffi-read-u32 m 3680))
       (t 0)))
-  ;; Direct freestanding Typed Alien-S metal_native.aln leaf wrappers (Suite 12 boundary checks).
+  ;; Direct freestanding Typed Alien-S ampk_metal_meta_leaf_s.als leaf wrappers (Suite 12 boundary checks).
   (def leaf-str-op ((a int) (al i64) (b int) (bl i64) (mode i64)) -> i64 (!ffi) (c-leaf-str-op a al b bl mode))
   (def leaf-str-copy ((d int) (cap i64) (s int) (sl i64)) -> i64 (!ffi) (c-leaf-str-copy d cap s sl))
   (def leaf-entry-valid ((d int) (dl i64) (e int) (el i64) (m i64)) -> i64 (!ffi) (c-leaf-entry-valid d dl e el m))

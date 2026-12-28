@@ -25,7 +25,7 @@
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "jni-shim" (list "examples/ml_mobile/android/ampk_jni.c"))
-        (cons "jni-native" (list "lib/ml_mobile/jni_native.aln"))
+        (cons "jni-native" (list "ext/ml_mobile/ampk_jni_s.als"))
         (cons "jni-text" (list "examples/ml_mobile/android/ampk_jni_s.als"))
         (cons "jni-ctx" (list "tests/media/sdk_c_state.als"))
         (cons "jni-test" (list "tests/ml_mobile/ampk_jni_test.c"))
@@ -302,7 +302,7 @@
          (r7 (if (ok r6) (build-leaf tgt (input-of "apple-host-s") (nth 3 objs) nil) r6)))
     (if (ok r7)
       (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                         "--src" (input-of "jni-native") "--quoted-def" "xa-mlm-jni-src"
+                         "--src" (input-of "jni-native")
                          "--visibility" "hidden" "--out" (car objs)) "")
       r7)))
 

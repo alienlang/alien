@@ -293,5 +293,5 @@
                  (if (not (car res)) res
                    (progn (print (cat "[PASS] control Pure/Lean: 154 transitions, 3 traces, "
                                       (str (+ (len (vectors)) (len (extremes)))) " boundaries"))
-                          (native-check dir (cat w "\n" b "\n(def- xa-mlm-sample-e10-src () '(\n" samp "\n))\n")
+                          (native-check dir (cat w "\n" b "\n(def xa-mlm-control-sample-leaves () '(\n" samp "\n))\n")
                                         table host self lean pure (cdr res))))))))))))
