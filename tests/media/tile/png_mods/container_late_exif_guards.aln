@@ -1,0 +1,83 @@
+;;; tests/media/tile/png_mods/container_late_exif_guards.aln -- Guards and budget charges for PNG late eXIf chunks.
+
+(module tile.png_mods.container_late_exif_guards
+  (export test-png-late-exif-guards)
+  (import result :as res)
+  (import deflate :as defl)
+  (import media_frame :as mf)
+  (import media_tile :as mt)
+  (import media_decode_core :as mdc)
+  (import tile.helpers
+    :only (check check-err make-exif-tiff make-raw-png png-chunk repeat-byte repeat-str u32be unwrap-ok))
+  (import tile.png_mods.common :only (base-of))
+
+  ;; Checks the probed orientation of data under max-work work: a late eXIf that cannot be read never makes the probe fail.
+  (def- check-probe-ori ((data str) (work i64) (ori i64) (label str)) -> i64 (!io)
+    (let ((lim (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 work nil)))
+      (check (fx= (mt/mediaprobe-orientation (unwrap-ok (mt/media-probe data lim) label)) ori) (cat label ": probed orientation"))))
+
+  ;; Pins the guards of the walk for an eXIf after the image data, and the charge that the thumbnail pays for it.
+  (def test-png-late-exif-guards () -> i64 (!io)
+    (let* ((full 536870912) (mk (lambda ((cks (list str))) -> str (make-raw-png 6 3 8 2 0 cks)))
+           (idat (png-chunk "IDAT" (defl/zlib-compress (cat (repeat-byte 0 19) (repeat-byte 1 19) (repeat-byte 2 19)))))
+           (txt (png-chunk "tEXt" "")) (ex6 (png-chunk "eXIf" (make-exif-tiff 6))) (ex3 (png-chunk "eXIf" (make-exif-tiff 3)))
+           (bad (png-chunk "eXIf" (make-exif-tiff 9))) (one (funcall mk (list idat ex6)))
+           (open (cat (sub one 0 33) idat))
+           (huge (lambda ((n i64)) -> str (cat open (cat (u32be n) "eXIf" (make-exif-tiff 6) (repeat-byte 0 40)))))
+           ;; IHDR and IDAT are two chunks; a before and b after the data put the eXIf at chunk a + b + 3.
+           (far (lambda ((a i64) (b i64)) -> str (funcall mk (list (repeat-str txt a) idat (repeat-str txt b) ex6))))
+           (thumb (lambda ((p str) (mx i64) (auto bool) (work i64)) -> (res/Result mt/ThumbResult str)
+                    (mt/media-decode-thumbnail-meta p mx mx auto
+                                                    (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 work nil))))
+           (turned (lambda ((p str) (label str)) -> i64
+                     (let ((dm (unwrap-ok (mdc/decode-image-raster-limits-only-opts p (mdc/media-default-limits) 'all t) label))
+                           (th (unwrap-ok (funcall thumb p 100 t full) label)))
+                       (check (and (fx= (mt/thumbresult-orientation th) (mdc/decodedmedia-orientation dm))
+                                   (mf/frame-equal? (mt/thumbresult-frame th) (mdc/decodedmedia-frame dm)))
+                              (cat label ": thumbnail and full decode")))))
+           (adm (lambda ((p str)) -> i64
+                  (match (mdc/png-admit-budget-with p (mdc/media-default-limits) 16 nil)
+                    ((res/Ok b) (mdc/pngbudget-work b))
+                    ((res/Err _) -1))))
+           (edge (lambda ((mx i64) (auto bool) (work i64) (label str)) -> i64
+                   (progn (unwrap-ok (funcall thumb one mx auto work) (cat label " at the limit"))
+                          (check-err (funcall thumb one mx auto (fx- work 1)) (cat label " one unit under")))))
+           (w (funcall adm one)))
+      (check-probe-ori (cat (funcall mk (list idat)) ex6) full 1 "eXIf after IEND")
+      (check-probe-ori (funcall mk (list idat bad ex6)) full 1 "invalid eXIf before a valid one")
+      (check-probe-ori (funcall mk (list idat ex3 ex6)) full 3 "two valid eXIf")
+      (check-probe-ori (funcall huge 26) full 6 "eXIf without IEND")
+      (check-probe-ori (funcall huge 2147483647) full 1 "eXIf of 2^31 - 1 bytes")
+      (check-probe-ori (funcall huge 4294967295) full 1 "eXIf of 2^32 - 1 bytes")
+      (check-probe-ori (cat open (sub ex6 0 11)) full 1 "eXIf cut in its header")
+      (check-probe-ori one 24 6 "work for two headers")
+      (check-probe-ori one 23 1 "work one short of two headers")
+      (check-probe-ori (funcall mk (list idat txt ex6)) 36 6 "work for three headers")
+      (check-probe-ori (funcall mk (list idat txt ex6)) 35 1 "work one short of three headers")
+      (let ((in1 (funcall far 30000 35533)) (out1 (funcall far 30000 35534)) (in0 (funcall far 0 65533)) (out0 (funcall far 0 65534)))
+        (check-probe-ori in1 full 6 "chunk 65,536 split around IDAT")
+        (check-probe-ori out1 full 1 "chunk 65,537 split around IDAT")
+        (check-probe-ori in0 full 6 "chunk 65,536 after IDAT")
+        (check-probe-ori out0 full 1 "chunk 65,537 after IDAT")
+        (turned in1 "chunk 65,536 split")
+        (turned out1 "chunk 65,537 split")
+        (turned out0 "chunk 65,537"))
+      (turned (funcall mk (list idat bad ex6)) "invalid eXIf first")
+      (turned (funcall mk (list idat ex3 ex6)) "first of two eXIf")
+      (turned (funcall mk (list ex3 idat ex6)) "eXIf before and after")
+      ;; The 38-byte eXIf chunk costs 32 units for its header and 8 per byte; the image is one fixed
+      ;; block (24,576 for the first); turning costs 54 more, turning and resizing 258.
+      (check (fx= w (fx+ (funcall adm (funcall mk (list idat))) (fx+ 32 (fx* 8 38)))) "admission charge of a late eXIf")
+      (let ((b (fx+ (base-of one) 24576)))
+        (edge 100 t (fx+ b 54) "turned thumbnail")
+        (edge 100 nil b "stored thumbnail")
+        (edge 4 t (fx+ b 258) "turned and resized thumbnail"))
+      ;; The whole sum is checked before the decode: a broken image stream is not reached when the work does not fit. The picture is
+      ;; interlaced, because any other would be decoded by rows then, which turn for free.
+      (let* ((broken (make-raw-png 6 3 8 2 1 (list (png-chunk "IDAT" (repeat-byte 7 20)) ex6))) (wb (base-of broken))
+             (err (lambda ((work i64)) -> str
+                    (match (funcall thumb broken 100 t work) ((res/Err e) e) ((res/Ok _) "")))))
+        (check (equal (funcall err (fx+ wb 53)) "tile: work budget exceeded") "turning is charged before the decode")
+        (check (equal (funcall err (fx+ wb 54)) "png: zlib: unsupported compression method") "broken stream is reached at the limit"))))
+
+)

@@ -1,0 +1,55 @@
+;;; tests/media/sdk_c_driver/full_profile_mods/roundtrips.aln -- Full-profile encode wrapper, roundtrips, and output caps.
+
+(module sdk_c_driver.full_profile_mods.roundtrips
+  (export enc test-full-roundtrips test-full-output-caps)
+  (import sdk_c_driver.support
+    :only (e-ok e-arg e-limit pix-rgb pix-rgba fmt-png fmt-ll fmt-vp8 fmt-jpeg
+           chk zalloc free-all hex-buf has-sub mem-eq last-err img-data img-len img-w img-h img-new lim-with u32!))
+  (import sdk_c_driver.full_profile_mods.encode :only (enc-slots enc-expect))
+
+  (extern-c amm-image-free "amm_image_free" ((img c-ptr)) -> void)
+  (extern-c amm-buffer-free "amm_buffer_free" ((b c-ptr)) -> void)
+  (extern-c amm-decode "amm_decode" ((in c-ptr) (n u64) (lim c-ptr) (out c-ptr)) -> i32)
+
+  ;; Start normal encodes with empty output slots.
+  (def enc ((px int) (n i64) (w i64) (h i64) (pf i64) (fmt i64) (q i64) (lim int)) -> (list int) (!io !ffi)
+    (enc-slots px n w h pf fmt q lim nil))
+
+  ;; Short-limits and RGBA-into-JPEG/VP8 rejections, then PNG / WebP-LL (exact) / WebP-VP8 round-trips.
+  (def test-full-roundtrips ((rgb int) (rgba int) (w i64) (h i64)) -> i64 (!io !ffi)
+    (let ((short (u32! (zalloc 4) 0 4)) (dec (img-new)))
+      (chk (= (at (enc rgba 128 w h (pix-rgba) (fmt-png) 75 short) 0) (e-arg)) "encode short limits")
+      (chk (= (at (enc rgba 128 w h (pix-rgba) (fmt-jpeg) 75 0) 0) (e-arg)) "encode RGBA JPEG")
+      (chk (= (at (enc rgba 128 w h (pix-rgba) (fmt-vp8) 75 0) 0) (e-arg)) "encode RGBA VP8")
+      (roundtrip rgba 128 w h (pix-rgba) (fmt-png) t dec "png")
+      (roundtrip rgba 128 w h (pix-rgba) (fmt-ll) t dec "webp-ll")
+      (roundtrip rgb 96 w h (pix-rgb) (fmt-vp8) nil dec "webp-vp8")
+      (free-all (list short dec))))
+
+  ;; Encode then decode one format, checking dimensions and (when exact) byte-identical pixels.
+  (def- roundtrip ((px int) (n i64) (w i64) (h i64) (pf i64) (fmt i64) (exact bool) (dec int) (tag str)) -> i64 (!io !ffi)
+    (let ((r (enc px n w h pf fmt 75 0)))
+      (chk (= (at r 0) (e-ok)) (cat "roundtrip encode " tag))
+      (chk (and (= (amm-decode (at r 1) (at r 2) 0 dec) (e-ok)) (= (img-w dec) w) (= (img-h dec) h))
+           (cat "roundtrip decode " tag))
+      (if exact (chk (and (= (img-len dec) n) (mem-eq (img-data dec) px n)) (cat "roundtrip exact " tag)) 0)
+      (amm-image-free dec)
+      (amm-buffer-free (at r 1))
+      0))
+
+  ;; Large (128 MiB) and tight (64 B / 80 B / 20 B) max_output_bytes plus JPEG q=0.
+  (def test-full-output-caps ((rgb int) (w i64) (h i64)) -> i64 (!io !ffi)
+    (let ((lbig (lim-with 40 134217728)) (lsmall (lim-with 40 64)) (l80 (lim-with 40 80))
+          (l20 (lim-with 40 20)) (px1 (hex-buf "0a141eff" 4)) (any 1073741824))
+      (enc-expect (enc rgb 96 w h (pix-rgb) (fmt-jpeg) 0 lbig) (e-ok) any "jpeg q=0 128 MiB cap")
+      (enc-expect (enc rgb 96 w h (pix-rgb) (fmt-vp8) 75 lbig) (e-ok) any "vp8 128 MiB cap")
+      (enc-expect (enc-slots rgb 96 w h (pix-rgb) (fmt-jpeg) 95 lsmall t) (e-limit) 0 "jpeg 64 B cap")
+      (chk (and (has-sub (last-err) "max_output_bytes") (has-sub (last-err) "have 64"))
+           "jpeg output limit reports the configured cap")
+      (enc-expect (enc-slots rgb 96 w h (pix-rgb) (fmt-vp8) 75 lsmall t) (e-limit) 0 "vp8 64 B cap")
+      (enc-expect (enc px1 4 1 1 (pix-rgba) (fmt-ll) 75 l80) (e-ok) 80 "webp-ll 80 B cap")
+      (enc-expect (enc-slots px1 4 1 1 (pix-rgba) (fmt-ll) 75 l20 t) (e-limit) 0 "webp-ll 20 B cap")
+      (enc-expect (enc px1 4 1 1 (pix-rgba) (fmt-ll) 75 lbig) (e-ok) any "webp-ll 128 MiB cap")
+      (free-all (list lbig lsmall l80 l20 px1))))
+
+)

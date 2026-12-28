@@ -1,0 +1,63 @@
+;;; tests/media/tile/png_mods/container_parity.aln -- PNG chunk-type and duplicate-IHDR validation checks.
+
+(module tile.png_mods.container_parity
+  (export test-container-parity-png)
+  (import result :as res)
+  (import png :as png)
+  (import media_frame :as mf)
+  (import media_tile :as mt)
+  (import tile.helpers :only (check check-err make-pattern-image png-chunk unwrap-ok))
+
+  ;; PNG container validation and late EXIF
+
+  ;; Checks that each invalid PNG chunk type is rejected by both probe and region decode.
+  (def- check-bad-png-types ((good-png str) (lim mt/TileLimits) (ts (list str))) -> i64 (!io)
+    (if (null ts) 0
+      (let* ((tname (car ts))
+             (bad (cat (sub good-png 0 33) (png-chunk tname "x") (sub good-png 33 (len good-png)))))
+        (check-err (mt/media-probe bad lim) (cat "probe rejects PNG bad chunk type " tname))
+        (check-err (mt/media-decode-region bad 0 0 4 4 lim) (cat "region rejects PNG bad chunk type " tname))
+        (check-bad-png-types good-png lim (cdr ts)))))
+
+  ;; Regression: PNG chunk-type ASCII letter boundaries, unknown critical chunks, and duplicate IHDR.
+  ;; Header-only media-probe validates pre-IDAT chunks; region/strips/thumbnail validate all chunks through IEND.
+  (def test-container-parity-png () -> i64 (!io)
+    (let* ((lim (mt/tile-default-limits))
+           (noop (lambda ((a i64) (_y i64) (_f mf/Frame)) -> i64 a))
+           (im4 (make-pattern-image 4 4 3))
+           (good-png (unwrap-ok (png/png-encode im4) "parity png encode"))
+           (ins-pre (lambda ((ck str)) (cat (sub good-png 0 33) ck (sub good-png 33 (len good-png)))))
+           (iend-off (fx- (len good-png) 12))
+           (ins-post (lambda ((ck str)) (cat (sub good-png 0 iend-off) ck (sub good-png iend-off (len good-png)))))
+           (p-unk-crit (funcall ins-pre (png-chunk "AbCd" "hi")))
+           (p-post-crit (funcall ins-post (png-chunk "AbCd" "hi")))
+           (p-bad-type (funcall ins-pre (png-chunk "1234" "hi")))
+           (p-dup-ihdr (funcall ins-pre (sub good-png 8 33)))
+           (p-anc-ok (funcall ins-pre (png-chunk "tEXt" "k\x00v")))
+           (p-anc-zzaa (funcall ins-pre (png-chunk "zZaA" "ok")))
+           (p-anc-azza (funcall ins-pre (png-chunk "aZzA" "ok")))
+           (bad-types (list "a@bc" "a[bc" "ab`c" "abc{" "1bcd" "a1cd" "ab1d" "abc1")))
+      (check-err (mt/media-probe p-unk-crit lim) "probe rejects PNG unknown critical chunk")
+      (check-err (mt/media-decode-region p-unk-crit 0 0 4 4 lim) "region rejects PNG unknown critical chunk")
+      (check-err (mt/media-decode-strips p-unk-crit 2 lim 0 noop) "strips rejects PNG unknown critical chunk")
+      (check-err (mt/media-decode-region p-post-crit 0 0 4 4 lim) "region rejects post-IDAT unknown critical chunk")
+      (check-err (mt/media-decode-strips p-post-crit 2 lim 0 noop) "strips rejects post-IDAT unknown critical chunk")
+      (check-err (mt/media-probe p-bad-type lim) "probe rejects PNG non-ASCII chunk type")
+      (check-err (mt/media-decode-region p-bad-type 0 0 4 4 lim) "region rejects PNG non-ASCII chunk type")
+      (check-err (mt/media-decode-strips p-bad-type 2 lim 0 noop) "strips rejects PNG non-ASCII chunk type")
+      (match (mt/media-probe p-dup-ihdr lim)
+        ((res/Err e) (check (equal e "tile: duplicate PNG IHDR chunk") "probe duplicate IHDR message"))
+        ((res/Ok _) (check nil "probe rejects duplicate PNG IHDR")))
+      (match (mt/media-decode-region p-dup-ihdr 0 0 4 4 lim)
+        ((res/Err e) (check (equal e "tile: duplicate PNG IHDR chunk") "region duplicate IHDR message"))
+        ((res/Ok _) (check nil "region rejects duplicate PNG IHDR")))
+      (unwrap-ok (mt/media-probe p-anc-ok lim) "probe accepts PNG ancillary tEXt chunk")
+      (unwrap-ok (mt/media-decode-region p-anc-ok 0 0 4 4 lim) "region accepts PNG ancillary tEXt chunk")
+      (unwrap-ok (mt/media-probe p-anc-zzaa lim) "probe accepts PNG ancillary zZaA boundary chunk")
+      (unwrap-ok (mt/media-decode-region p-anc-zzaa 0 0 4 4 lim) "region accepts PNG ancillary zZaA boundary chunk")
+      (unwrap-ok (mt/media-probe p-anc-azza lim) "probe accepts PNG ancillary aZzA boundary chunk")
+      (unwrap-ok (mt/media-decode-region p-anc-azza 0 0 4 4 lim) "region accepts PNG ancillary aZzA boundary chunk")
+      (check-bad-png-types good-png lim bad-types))
+    0)
+
+)

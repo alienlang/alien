@@ -1226,6 +1226,18 @@
     "tests/media/wasm_parity/transport_mods/probe_matrix.aln"
     "tests/media/wasm_parity/transport_mods/probe_sources.aln"
     "tests/media/wasm_parity/transport_mods/progress.aln"
+    "tests/game/wasm_e2e_mods/host_edges_checks.aln"
+    "tests/game/wasm_e2e_mods/host_edges_hotreload.aln"
+    "tests/game/wasm_e2e_mods/host_edges_subsystems.aln"
+    "tests/media/r5_simd/pixel_rows_mods/dispatch_audit_parity.aln"
+    "tests/media/r5_simd/pixel_rows_mods/dispatch_audit_vp8_ref.aln"
+    "tests/media/r5_simd/pixel_rows_mods/dispatch_audit_w21.aln"
+    "tests/media/sdk_c_driver/full_profile_mods/orient_thumb.aln"
+    "tests/media/sdk_c_driver/full_profile_mods/roundtrips.aln"
+    "tests/media/sdk_c_driver/full_profile_mods/suite.aln"
+    "tests/media/tile/png_mods/container_late_exif.aln"
+    "tests/media/tile/png_mods/container_late_exif_guards.aln"
+    "tests/media/tile/png_mods/container_parity.aln"
 ))
 
   ;; Native auxiliary staged core modules and tests for formatter check.
