@@ -738,37 +738,30 @@
 
   ;; Anti-Collapse, Denormalisation, Synthesis IMDCT, Postfilter & De-emphasis
 
-  ;; Fill one collapsed transient sub-block `k` in band `i` with `+/-r`.
-  (def- ac-fill-sub ((x !f64-vec) (base i64) (j i64) (n0 i64) (lm i64) (k i64) (r f64) (seed i64))
-    -> (values f64-vec i64)
-    (if (fx>= j n0)
-      (values x seed)
-      (let* ((ns (ct/celt-lcg-rand seed))
-             (v (if (not (fx= (fxand ns 32768) 0)) r (f64- 0.0 r))))
-        (ac-fill-sub (f64-vec-set x (fx+ base (fx+ (fxshl j lm) k)) v) base (fx+ j 1) n0 lm k r ns))))
+  ;; Fill collapsed sub-blocks in one owned buffer; the linear cursor keeps sub-block/PRNG order.
+  (def- ac-fill-band ((x !f64-vec) (base i64) (i i64) (end i64) (n0 i64) (lm i64) (cm i64)
+                      (r f64) (seed i64)) -> (values f64-vec i64)
+    (if (fx>= i end)
+      (values (ct/celt-renormalise-slice x base end 1.0) seed)
+      (let ((k (fx/ i n0)))
+        (if (not (fx= (fxand cm (fxshl 1 k)) 0))
+          (ac-fill-band x base (fx* (fx+ k 1) n0) end n0 lm cm r seed)
+          (let* ((j (fx- i (fx* k n0)))
+                 (ns (ct/celt-lcg-rand seed))
+                 (v (if (not (fx= (fxand ns 32768) 0)) r (f64- 0.0 r))))
+            (ac-fill-band (f64-vec-set x (fx+ base (fx+ (fxshl j lm) k)) v)
+                          base (fx+ i 1) end n0 lm cm r ns))))))
 
-  ;; Check all `1 << lm` transient sub-blocks for band `i`, channel `c`.
-  (def- ac-subblocks ((x f64-vec) (base i64) (k i64) (m i64) (n0 i64) (lm i64) (cm i64)
-                      (r f64) (seed i64) (renorm bool)) -> (values f64-vec i64)
-    (cond
-      ((fx>= k m)
-       (if renorm
-         (let (((xv !f64-vec) (clone-f64 x (f64-vec-make (f64-vec-len x) 0.0) 0 (f64-vec-len x))))
-           (values (ct/celt-renormalise-slice xv base (fxshl n0 lm) 1.0) seed))
-         (values x seed)))
-      ((fx= (fxand cm (fxshl 1 k)) 0)
-       (bind (x1 sd1) (ac-fill-sub (clone-f64 x (f64-vec-make (f64-vec-len x) 0.0) 0 (f64-vec-len x))
-                                   base 0 n0 lm k r seed)
-         (ac-subblocks x1 base (fx+ k 1) m n0 lm cm r sd1 t)))
-      (t (ac-subblocks x base (fx+ k 1) m n0 lm cm r seed renorm))))
-
-  ;; Apply `anti_collapse` across bands `[start, end)`. Compute anti-collapse noise amplitude `r` for one channel of band `i` and run `ac-subblocks`.
+  ;; Apply `anti_collapse` across bands `[start, end)`. Compute anti-collapse noise amplitude `r` for one channel of band `i` and fill the collapsed sub-blocks.
   (def- ac-band-ch ((x f64-vec) (off i64) (m i64) (n0 i64) (lm i64) (cm i64) (thresh f64) (sqrt1 f64)
                     (ei f64) (p1 f64) (p2 f64) (seed i64)) -> (values f64-vec i64)
     (let* ((ed (fmax 0.0 (f64- ei (fmin p1 p2))))
            (ra (f64* 2.0 (cc/celt-exp2 (f64- 0.0 ed))))
-           (rb (if (fx= lm 3) (f64* ra 1.4142135623730951) ra)))
-      (ac-subblocks x off 0 m n0 lm cm (f64* (fmin thresh rb) sqrt1) seed nil)))
+           (rb (if (fx= lm 3) (f64* ra 1.4142135623730951) ra))
+           (full (fx- (fxshl 1 m) 1)))
+      (if (fx= (fxand cm full) full) (values x seed)
+        (ac-fill-band (clone-f64 x (f64-vec-make (f64-vec-len x) 0.0) 0 (f64-vec-len x))
+                      off 0 (fxshl n0 lm) n0 lm cm (f64* (fmin thresh rb) sqrt1) seed))))
 
   ;; Apply `anti_collapse` across bands `[start, end)` on transient frames.
   (def- apply-anti-collapse ((i i64) (end i64) (lm i64) (ch i64) (n-tot i64) (eb i64-vec)
