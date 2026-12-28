@@ -1,0 +1,11 @@
+;;; Regressions definitions for vp8l_w7.aln.
+
+(module gif_webp_hostile.vp8l_w7_mods.regressions
+  (export err-msg?)
+  (import result :as res)
+  (import image :as img)
+
+  ;; Checks exact error message equality on a Result.
+  (def err-msg? ((r (res/Result img/Image str)) (want str)) -> bool
+    (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))
+)

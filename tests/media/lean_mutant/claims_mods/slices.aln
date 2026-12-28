@@ -1,0 +1,44 @@
+;;; Slices definitions for claims.aln.
+
+(module lean_mutant.claims_mods.slices
+  (export fill-vec closure dropped-lines slice-lines)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (import lean_mutant.model :only (mentions))
+
+  ;; Copy a line list into v for constant-time access.
+  (def fill-vec ((xs (list str)) (v (!vec str)) (i i64)) -> (vec str)
+    (if (null xs) v (fill-vec (cdr xs) (put v i (car xs)) (fx+ i 1))))
+
+  ;; Lines lo..hi (1-based, inclusive) of a line vector as one string.
+  (def- lines-text ((lines (vec str)) (lo i64) (hi i64) (acc (list str))) -> str
+    (if (fx> lo hi) (string-join (reverse acc) "\n") (lines-text lines (fx+ lo 1) hi (cons (at lines (fx- lo 1)) acc))))
+
+  ;; Transitive closure of theorem names the target proof mentions.
+  (def closure ((todo (list str)) (lines (vec str)) (spans (map str vm/ThmSpan)) (seen (map str bool))) -> (map str bool)
+    (cond ((null todo) seen)
+          ((has seen (car todo)) (closure (cdr todo) lines spans seen))
+          (t (let ((sp (get spans (car todo))))
+               (closure (append (mentions (lines-text lines (vm/ThmSpan-lo sp) (vm/ThmSpan-hi sp) nil) 0 -1 spans nil) (cdr todo))
+                        lines spans (put seen (car todo) t))))))
+
+  ;; Mark every line of a theorem outside `keep`.
+  (def dropped-lines ((names (list str)) (spans (map str vm/ThmSpan)) (keep (map str bool)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null names) acc
+      (dropped-lines (cdr names) spans keep
+        (if (or (has keep (car names)) (s/contains (car names) ".")) acc
+          (mark-lines (vm/ThmSpan-lo (get spans (car names))) (vm/ThmSpan-hi (get spans (car names))) acc)))))
+
+  (def- mark-lines ((lo i64) (hi i64) (acc (map i64 bool))) -> (map i64 bool)
+    (if (or (fx> lo hi) (fx< lo 1)) acc (mark-lines (fx+ lo 1) hi (put acc lo t))))
+
+  ;; Blank dropped lines and axiom reports, keeping line numbers. Docstrings become comments because they may now dangle.
+  (def slice-lines ((lines (list str)) (i i64) (drop (map i64 bool)) (acc (list str))) -> str
+    (if (null lines) (string-join (reverse acc) "\n")
+      (let ((ln (car lines)))
+        (slice-lines (cdr lines) (fx+ i 1) drop
+          (cons (cond ((or (has drop i) (s/starts-with ln "#print axioms ")) "")
+                      ((s/starts-with ln "/--") (cat "/- " (sub ln 3 (len ln))))
+                      (t ln))
+                acc)))))
+)

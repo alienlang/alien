@@ -1,0 +1,11 @@
+;;; Verdicts definitions for claims.aln.
+
+(module lean_mutant.claims_mods.verdicts
+  (export sorry-tainted?)
+  (import verify_mutants :as vm)
+
+  ;; True iff thm's axiom report in out lists sorryAx.
+  (def sorry-tainted? ((out str) (qthm str)) -> bool
+    (bind ((ok bool) (tbl (map str (list str)))) (vm/parse-axioms-output out)
+      (and ok (pairp (member "sorryAx" (get-or tbl qthm nil))))))
+)

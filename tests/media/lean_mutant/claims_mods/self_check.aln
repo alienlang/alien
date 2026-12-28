@@ -1,0 +1,47 @@
+;;; Self check definitions for claims.aln.
+
+(module lean_mutant.claims_mods.self_check
+  (export res diag-at foreign-thm with-stage with-cases respell twin-of extract-check-ok?)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (import lean_mutant.model :only (Case make-Case Case-file Case-thm Case-def-name Case-needle Case-repl Case-helpers Case-witness Suite make-Suite Suite-tag Suite-dir Suite-ext-mod Suite-proof-mod Suite-contract Suite-extract-flag Suite-prefix Suite-modules Suite-mutants Suite-slots Suite-control Ctx Ctx-sources Ctx-spans Evidence make-Evidence Evidence-stale Evidence-regen Evidence-olean Evidence-proof Evidence-refute Evidence-old-def Evidence-new-def Evidence-drift JobResult source-of extract-error))
+
+  (def res ((rc i64) (out str)) -> JobResult (vec "" rc out "" 0))
+
+  ;; Synthetic Lean diagnostic on the first line of thm.
+  (def diag-at ((ctx Ctx) (thm str) (msg str)) -> str
+    (cat "/s/P.lean:" (str (vm/ThmSpan-lo (get (Ctx-spans ctx) thm))) ":60: " msg "\n"))
+
+  ;; Theorem that is neither the target of c nor one of its helpers.
+  (def foreign-thm ((ctx Ctx) (c Case) (names (list str))) -> str
+    (if (or (equal (car names) (Case-thm c)) (member (car names) (Case-helpers c)) (s/contains (car names) "."))
+      (foreign-thm ctx c (cdr names)) (car names)))
+
+  ;; Evidence with one stage replaced.
+  (def with-stage ((ev Evidence) (stage sym) (r JobResult)) -> Evidence
+    (let ((pick (lambda ((k sym) (old JobResult)) -> JobResult (if (eq k stage) r old))))
+      (make-Evidence (funcall pick 'stale (Evidence-stale ev)) (funcall pick 'regen (Evidence-regen ev))
+        (funcall pick 'olean (Evidence-olean ev)) (funcall pick 'proof (Evidence-proof ev))
+        (funcall pick 'refute (Evidence-refute ev)) (Evidence-old-def ev) (Evidence-new-def ev) (Evidence-drift ev))))
+
+  ;; Suite with other cases, for checking that malformed inventories are rejected.
+  (def with-cases ((su Suite) (cs (list Case))) -> Suite
+    (make-Suite (Suite-tag su) (Suite-dir su) (Suite-ext-mod su) (Suite-proof-mod su) (Suite-contract su) (Suite-extract-flag su)
+      (Suite-prefix su) (Suite-modules su) (Suite-mutants su) (Suite-slots su) cs (Suite-control su)))
+
+  ;; c under another id, needle and replacement.
+  (def respell ((c Case) (id str) (needle str) (repl str)) -> Case
+    (make-Case id (Case-file c) (Case-thm c) (Case-def-name c) needle repl (Case-helpers c) (Case-witness c)))
+
+  ;; c with its edit widened by the next source byte: another spelling of the same mutation.
+  (def twin-of ((ctx Ctx) (c Case)) -> Case
+    (let* ((raw (source-of (Ctx-sources ctx) (Case-file c))) (end (fx+ (s/index-of raw (Case-needle c)) (len (Case-needle c))))
+           (next (sub raw end (fx+ end 1))))
+      (respell c "twin" (cat (Case-needle c) next) (cat (Case-repl c) next))))
+
+  ;; True iff extract-error accepts distinct extractions and rejects a repeated one, whether of a case or of the clean file.
+  (def extract-check-ok? () -> bool
+    (let ((run (lambda ((b str)) -> str (extract-error (list (cons "a" "1") (cons "b" b)) "X.lean" (put (make-map) "0" "clean")))))
+      (and (equal (funcall run "2") "") (equal (funcall run "1") "duplicate extracted mutation: a and b extract the same X.lean")
+           (equal (funcall run "0") "duplicate extracted mutation: clean and b extract the same X.lean"))))
+)

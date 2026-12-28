@@ -1,0 +1,79 @@
+;;; Fixtures definitions for vp8l_encoder.aln.
+
+(module gif_webp.vp8l_enc_mods.fixtures
+  (export w9-zero-alpha-rgb w9-grad w9-noise w9-mk-cc-edge w9-copy-px! w9-fill-noise-u8! w9-pal128)
+  (import image :as img)
+  (import gif_webp.common :only (mk-img rgb32 rgba32))
+
+  ;; Deterministic LCG for Wave 9 encoder corpus fixtures.
+  (def- w9-lcg ((x i64)) -> i64
+    (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+  ;; Alpha-zero-normalizes an RGBA8 byte buffer (zeros R, G, B wherever A == 0) for exact=nil verification.
+  (def w9-zero-alpha-rgb ((src u8-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((v (u8-vec-u32-at src (fxshl i 2)))
+             (nv (if (fx= (fxand v 4278190080) 0) 0 v)))
+        (w9-zero-alpha-rgb src (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) nv)))))
+
+  ;; Generates a w*h smooth gradient + alpha-zero RGB fixture.
+  (def- w9-mk-grad ((w i64) (h i64) (i i64) (n i64) (out !u8-vec)) -> img/Image
+    (if (fx>= i n) (mk-img w h out)
+      (let* ((y (fx/ i w)) (x (fx- i (fx* y w)))
+             (r (fxand (fx+ (fx* x 7) (fx* y 3)) 255))
+             (g (fxand (fx+ (fx* x 3) (fx* y 11)) 255))
+             (b (fxand (fx+ (fx* x 5) (fx* y 5)) 255))
+             (a (if (fx= (fxand (fx+ x y) 7) 0) 0 (fxand (fx+ 128 (fx* x 13)) 255))))
+        (w9-mk-grad w h (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) (rgba32 r g b a))))))
+
+  ;; Allocates and fills a w x h smooth gradient fixture image.
+  (def w9-grad ((w i64) (h i64)) -> img/Image
+    (let ((n (fx* w h))) (w9-mk-grad w h 0 n (u8-vec-make (fxshl n 2) 0))))
+
+  ;; Generates a w*h pseudorandom incompressible noise RGBA image.
+  (def- w9-mk-noise ((w i64) (h i64) (i i64) (n i64) (st i64) (out !u8-vec)) -> img/Image
+    (if (fx>= i n) (mk-img w h out)
+      (let ((st1 (w9-lcg st)))
+        (w9-mk-noise w h (fx+ i 1) n st1 (u8-vec-set-u32 out (fxshl i 2) st1)))))
+
+  ;; Allocates and fills a w x h pseudorandom noise fixture image.
+  (def w9-noise ((w i64) (h i64) (st i64)) -> img/Image
+    (let ((n (fx* w h))) (w9-mk-noise w h 0 n st (u8-vec-make (fxshl n 2) 0))))
+
+  ;; Generates a 32x16 Cross-Color edge-coefficient image hitting -128 and 127 in g2r/g2b/r2b.
+  (def w9-mk-cc-edge ((i i64) (n i64) (out !u8-vec)) -> img/Image
+    (if (fx>= i n) (mk-img 32 16 out)
+      (let* ((y (fx/ i 32)) (x (fx- i (fx* y 32)))
+             (g (fxand (fx+ (fx* x 9) (fx* y 5)) 255))
+             (gs (fx- (fxxor g 128) 128))
+             (coeff (if (fx< x 16) -128 127))
+             (r (fxand (fx+ g (fxshr (fx* coeff gs) 5)) 255))
+             (rs (fx- (fxxor (fxand (fx- r g) 255) 128) 128))
+             (b (fxand (fx+ g (fx+ (fxshr (fx* coeff gs) 5) (fxshr (fx* coeff rs) 5))) 255)))
+        (w9-mk-cc-edge (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) (rgb32 r g b))))))
+
+  ;; Copies k u32 pixels from src-off to dst-off inside an affine !u8-vec.
+  (def w9-copy-px! ((u !u8-vec) (src-px i64) (dst-px i64) (k i64)) -> !u8-vec
+    (if (fx<= k 0) u
+      (let ((v (u8-vec-u32-at u (fxshl src-px 2))))
+        (w9-copy-px! (u8-vec-set-u32 u (fxshl dst-px 2) v) (fx+ src-px 1) (fx+ dst-px 1) (fx- k 1)))))
+
+  ;; Fills n pixels with non-repeating 12-bit pseudorandom noise (R,G,B in 0..15, A=255) so every tile picks
+  ;; Predictor mode 0 (residual == pixel) while accidental 2-pixel matches have probability 1/16,777,216.
+  (def w9-fill-noise-u8! ((i i64) (n i64) (st i64) (u !u8-vec)) -> !u8-vec
+    (if (fx>= i n) u
+      (let* ((st1 (w9-lcg st))
+             (px (rgb32 (fxand (fxshr st1 8) 15) (fxand (fxshr st1 12) 15) (fxand (fxshr st1 16) 15))))
+        (w9-fill-noise-u8! (fx+ i 1) n st1 (u8-vec-set-u32 u (fxshl i 2) px)))))
+
+  ;; Builds a k-color 128x128 palette image.
+  (def- w9-mk-pal128 ((k i64) (i i64) (n i64) (out !u8-vec)) -> img/Image
+    (if (fx>= i n) (mk-img 128 128 out)
+      (let* ((idx (fxmod (fx+ (fx* (fxshr i 7) 7) (fx* (fxand i 127) 3)) k))
+             (px (rgb32 (fxand (fx* idx 53) 255) (fxand (fx* idx 97) 255) (fxand (fx* idx 149) 255))))
+        (w9-mk-pal128 k (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+  ;; Allocates and fills a k-color 128x128 palette fixture image.
+  (def w9-pal128 ((k i64)) -> img/Image (w9-mk-pal128 k 0 16384 (u8-vec-make 65536 0)))
+)
