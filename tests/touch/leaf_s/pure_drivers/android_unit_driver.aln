@@ -1,0 +1,15 @@
+;;; Pure Alien entry point for independent zero-GC Android tracking, scroll and staging verdicts.
+(extern-c c-exit "exit" ((code i32)) -> void)
+(extern-c track "android_track_cases" () -> i64)
+(extern-c scroll "android_scroll_cases" () -> i64)
+(extern-c stage "android_stage_cases" () -> i64)
+
+;; Retain every original numeric verdict and a single deterministic diagnostic.
+(def- verdict ((code i64)) -> i64 (!ffi !io)
+  (if (= code 0) 0 (progn (print-err (cat "UNIT FAIL " (str code))) (c-exit code) code)))
+
+;; The host harness runs all boundary families; this oracle tail adds the million-case full-width comparisons.
+(def main () -> i64 (!ffi !io)
+  (verdict (track)) (verdict (scroll)) (verdict (stage))
+  (print "[OK] test_android_leaf_s (independent million-case tracking and scroll diffs, full staging matrix)")
+  (c-exit 0) 0)

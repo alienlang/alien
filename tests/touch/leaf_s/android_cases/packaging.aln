@@ -565,6 +565,18 @@
                     " apk=" (if (sh/file-p apk) (read-file apk) "<gone>")
                     " syms=" (if (sh/file-p syms) (read-file syms) "<gone>") " trace=" trace)))))
 
+  ;; Exercise detach noise, missing operations and the early-unlink fault, with or without strace here.
+  (def- check-publish-operation-parser () -> i64 !io
+    (let ((rename "12 renameat(AT_FDCWD, \"temp\", AT_FDCWD, \"app.apk\") = 0")
+          (unlink "12 unlinkat(AT_FDCWD, \"symbols\", 0) = -1 EIO (INJECTED)")
+          (noise "13 ???( <detached ...>"))
+      (gate! (and (equal (first-publish-operation (list rename unlink)) rename)
+                  (equal (first-publish-operation (list noise rename unlink)) rename)
+                  (equal (first-publish-operation (list noise unlink rename)) unlink)
+                  (equal (first-publish-operation (list noise)) "")
+                  (equal (first-publish-operation nil) ""))
+             "(publish-order trace parser: detach noise ignored, early unlink retained)" "publish-order trace parser")))
+
   ;; Both rename failures, or one skip when strace isn't here to inject them.
   (def- check-rename-failures ((root str) (fenv (list (pair str str))) (base str)) -> i64 (!io !fs !fs-ro !exec)
     (if (null (alh/find-tool "strace"))
@@ -577,6 +589,13 @@
   ;; The first line that contains needle, or "".
   (def- line-containing ((ls (list str)) (needle str)) -> str
     (cond ((null ls) "") ((s/contains (car ls) needle) (car ls)) (t (line-containing (cdr ls) needle))))
+
+  ;; Tracer detach notices are not file operations; keep the earliest actual rename or unlink to enforce publish order.
+  (def- first-publish-operation ((lines (list str))) -> str
+    (cond ((null lines) "")
+          ((or (s/contains (car lines) "rename(") (s/contains (car lines) "renameat(") (s/contains (car lines) "renameat2(")
+               (s/contains (car lines) "unlink(") (s/contains (car lines) "unlinkat(")) (car lines))
+          (t (first-publish-operation (cdr lines)))))
 
   ;; A debug build over a release pair that can't remove the old symbols: it must say so and fail, although the new APK is
   ;; there. The trace also shows that nothing touched the symbols before the APK had been renamed into place, which is what
@@ -592,7 +611,7 @@
         (gate! (and (= (at r 0) 1) (s/contains (at r 2) (cat "published " apk ", but cannot remove " syms))
                     (equal (pair-listing out) "app.apk+symbols") (equal (read-file syms) "previous-symbols")
                     (not (equal (read-file apk) "previous-apk"))
-                    (s/contains (line-containing trace "(") (cat "\"" apk "\"")) (s/contains (line-containing trace "(") "rename")
+                    (s/contains (first-publish-operation trace) (cat "\"" apk "\"")) (s/contains (first-publish-operation trace) "rename")
                     (s/contains (line-containing trace "unlink") (cat "\"" syms "\"")) (s/contains (line-containing trace "unlink") "INJECTED"))
                "(EIO removing the symbols in a debug build: it fails and says so, and the APK went first)"
                (cat "test_android_leaf_s debug order: rc=" (str (at r 0)) " " (at r 2) " left=" (pair-listing out) " trace=" (string-join trace "\n"))))))
@@ -817,7 +836,7 @@
 
   ;; touch_cli wiring gate: export audit table, source wiring, Studio CMake probe, and the SDK-gated APK link.
   (def run-cli-checks ((root str) (wd str) (re str)) -> i64 (!io !fs !fs-ro !exec)
-    (chain-ok! (check-export-audit-cases) (check-cli-wiring root)
+    (chain-ok! (check-publish-operation-parser) (check-export-audit-cases) (check-cli-wiring root)
                (check-studio-export root wd re) (check-studio-cmake-abi wd) (check-fake-apk root wd) (check-apk-jar wd)
                (check-apk-export root wd re)))
 

@@ -5,6 +5,8 @@
 (module android_cases.native
   (import android_cases.native_mods.elf_wrapper :as ew)
   (import android_cases.native_mods.host :as host)
+  (import android_cases.native_mods.alien_host :as extra)
+  (import android_cases.common :only (chain-ok!))
   (export count-leaf-defs run-targets audit-a64 run-host-checks)
 
   ;; Count `(def am_and_s_` leaf definitions in the module source text.
@@ -19,4 +21,4 @@
 
   ;; Host C-ABI checks: bridge, shared visibility, O2 case runs, ASan/UBSan and Valgrind Memcheck.
   (def run-host-checks ((root str) (wd str) (re str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
-    (host/run-host-checks root wd re htgt)))
+    (chain-ok! (host/run-host-checks root wd re htgt) (extra/run-host-checks root wd re htgt))))

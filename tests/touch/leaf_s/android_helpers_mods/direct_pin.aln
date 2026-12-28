@@ -1,0 +1,82 @@
+;;; Pure Alien direct-pin JNI driver and exact-exit bridge mutant gates.
+(module android_helpers_mods.direct_pin
+  (import helpers.android_leaf_s_host_probes :as host)
+  (import android_cases.jni_checks :as jni)
+  (import android_cases.common)
+  (import valgrind_support :as vgs)
+  (import sh :as sh)
+  (export check-direct-pin)
+
+  ;; Accept only the driver's complete success verdict: exit 0, its exact marker and nothing on stderr.
+  (def- pin-ok? ((r (tuple i64 str str))) -> bool
+    (and (= (at r 0) 0) (equal (at r 1) "[OK] direct-pin JNI harness\n") (equal (at r 2) "")))
+
+  ;; Compile the independent exact-allocation mock once; the baseline, sanitizer and mutant links share its objects.
+  (def- build-driver ((root str) (wd str)) -> (tuple i64 str str) !exec
+    (let* ((alien (cat root "/build/alien")) (drivers (cat root "/tests/touch/leaf_s/pure_drivers/"))
+           (d (sh/exec-cmd (list alien "--no-macro-cache" "--strict-types" "--caps" "ffi,io" "-O2"
+                                "--file" (cat drivers "android_pin_driver.aln") "--out-obj" (cat wd "/pin_driver.o")) "")))
+      (if (= (at d 0) 0)
+        (sh/exec-cmd (list alien "--alien-s" "--allow-extern-c" "-O2"
+                          "--file" (cat drivers "android_pin_pointer.als") "--out-obj" (cat wd "/pin_pointer.o")) "") d)))
+
+  ;; Link the mock to an actual Alien JNI bridge object, never an emitted C wrapper, and run it.
+  (def- run-direct-pin ((cc str) (wd str) (bin str) (obj str) (bridge str)) -> (tuple i64 str str) !exec
+    (let ((l (sh/exec-cmd (list cc (cat wd "/pin_driver.o") (cat wd "/pin_pointer.o") bridge obj "-pthread" "-lm" "-o" bin) "")))
+      (if (= (at l 0) 0) (sh/exec-cmd (list bin) "") l)))
+
+  ;; Reuse the exact baseline objects under ASan/UBSan, including intercepted heap allocations in the Alien mock.
+  (def- check-sanitizers ((cc str) (wd str) (obj str)) -> i64 (!io !exec)
+    (let* ((bin (cat wd "/direct_pin_san"))
+           (l (sh/exec-cmd (list cc "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                                (cat wd "/pin_driver.o") (cat wd "/pin_pointer.o") (cat wd "/am_touch_jni_host.o")
+                                obj "-pthread" "-lm" "-o" bin) ""))
+           (r (if (= (at l 0) 0) (sh/exec-cmd (list bin) "") l)))
+      (gate! (pin-ok? r) "direct-pin ASan + UBSan linkage/run" (cat "direct-pin ASan + UBSan:\n" (at r 1) (at r 2)))))
+
+  ;; Run the baseline executable under Memcheck: the full success verdict and no report. A missing valgrind is one counted skip.
+  (def- check-memcheck ((wd str)) -> i64 (!io !fs-ro !exec)
+    (let ((vg (sh/which "valgrind")))
+      (if (null vg) (log-skip "(direct-pin Memcheck): valgrind not found")
+        (let ((r (sh/exec-cmd (vgs/valgrind-argv vg wd (list "--error-exitcode=99" "--leak-check=full" "-q" (cat wd "/direct_pin"))) "")))
+          (gate! (pin-ok? r) "(direct-pin Memcheck: 0 errors, 0 leaks)"
+                 (cat "direct-pin Memcheck:\n" (at r 1) (at r 2)))))))
+
+  ;; One-change bridge faults (needle, replacement, exact exit, name): an allocation on planner reject, then loans returned
+  ;; with a wrong array pointer, a wrong mode or twice. Byte and long arrays release through different JNI slots.
+  (def- mutants () -> (list (vec str))
+    (let ((byte-loan " s5))))\n          (j/release-elements env a a0 ea 2)") (long-loan "(j/release-elements env big p 8 2)"))
+      (list
+        (vec "(if (< pl 0) pl -1)" "(progn (j/new-longs env 1) (if (< pl 0) pl -1))" "23" "extra NewLongArray attempt")
+        (vec byte-loan " s5))))\n          (j/release-elements env a (ffi-ptr-add a0 1) ea 2)" "37" "ReleaseByteArrayElements with a wrong pointer")
+        (vec byte-loan " s5))))\n          (j/release-elements env a a0 ea 1)" "38" "ReleaseByteArrayElements with JNI_COMMIT")
+        (vec long-loan "(j/release-elements env big (ffi-ptr-add p 8) 8 2)" "37" "ReleaseLongArrayElements with a wrong pointer")
+        (vec long-loan "(j/release-elements env big p 8 1)" "38" "ReleaseLongArrayElements with JNI_COMMIT")
+        (vec long-loan (cat "(progn " long-loan " " long-loan ")") "39" "ReleaseLongArrayElements twice"))))
+
+  ;; Mutate only the live bridge and require each fault's own exit and diagnostic, not just any failure.
+  (def- check-mutants ((cc str) (root str) (wd str) (target str) (obj str) (ms (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null ms) 0
+      (let* ((m (car ms)) (code (at m 2)) (what (at m 3)) (dir (cat wd "/dp_mut")) (android (cat root "/ext/touch/android/"))
+             (patched (host/replace-once (read-file (cat android "am_touch_jni_host.aln")) (at m 0) (at m 1))))
+        (if (null patched) (log-fail (cat "direct-pin mutant: needle not found once: " what))
+          (let* ((_ (sh/mkdir-p dir)) (src (cat dir "/am_touch_jni_host.aln")) (bridge (cat dir "/bridge.o"))
+                 (_w (write-file src patched))
+                 (_a (write-file (cat dir "/am_touch_jni_abi.aln") (read-file (cat android "am_touch_jni_abi.aln"))))
+                 (c (jni/compile-bridge root target src bridge))
+                 (r (if (= (at c 0) 0) (run-direct-pin cc wd (cat dir "/direct_pin") obj bridge) c)))
+            (if (and (equal (str (at r 0)) code) (equal (at r 1) "") (equal (at r 2) (cat "DIRECT PIN FAIL " code "\n")))
+              (progn (log-ok (cat "direct-pin mutant killed: " what " (exit " code ", DIRECT PIN FAIL " code ")"))
+                     (check-mutants cc root wd target obj (cdr ms)))
+              (log-fail (cat "direct-pin mutant survived: " what ": exit " (str (at r 0)) "\n" (at r 1) (at r 2)))))))))
+
+  ;; Baseline, Memcheck, sanitizer and mutant legs; an absent optional tool skips only its own leg.
+  (def check-direct-pin ((cc str) (root str) (wd str) (target str) (obj str) (san? bool)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((d (build-driver root wd)) (r (if (= (at d 0) 0) (run-direct-pin cc wd (cat wd "/direct_pin") obj (cat wd "/am_touch_jni_host.o")) d)))
+      (chain-ok!
+        (gate! (pin-ok? r)
+               "(pure Alien direct-pin JNI: 35 verdicts + pointer round-trip, exact heap extents and loan returns, bounded copies, 0 output pins)"
+               (cat "direct-pin JNI baseline:\n" (at r 1) (at r 2)))
+        (check-memcheck wd)
+        (if san? (check-sanitizers cc wd obj) (log-skip "(direct-pin ASan + UBSan): sanitizer runtime unavailable"))
+        (check-mutants cc root wd target obj (mutants))))))

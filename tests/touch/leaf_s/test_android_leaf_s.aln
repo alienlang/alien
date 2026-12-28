@@ -50,7 +50,8 @@
          (lambda ((tmp str)) -> i64
            (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
                   (hdr (sh/path-join wd "am_android_leaf_s.h")) (jc (sh/path-join wd "am_touch_jni_host.o"))
-                  (e0 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--allow-static-mut" "--emit-header" hdr
+                  ;; Signature companions let the independent host checks link this object instead of compiling the leaf again.
+                  (e0 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--allow-static-mut" "--emit-leaf-sigs" "--emit-header" hdr
                                          "--file" src "--out-obj" (sh/path-join wd "hdr.o")) ""))
                   (g0 (jni/compile-bridge root htgt (sh/path-join root "ext/touch/android/am_touch_jni_host.aln") jc))
                   (s0 (cond
