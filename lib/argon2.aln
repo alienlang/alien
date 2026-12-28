@@ -40,7 +40,9 @@
   ;; dumps at -O1 and -O2 for x86-64 and AArch64 of a copy with some parts replaced. That is close to but not the same
   ;; as the shipped code, and -Os is not covered. This is no guarantee about timing. Treated as public: the lengths,
   ;; whether the text ends in '=' (always an error) and the verdict. Only b64-ends-in-pad and the codec make them so,
-  ;; and the check replaces those steps.
+  ;; and the check replaces those steps. For text that b64-std-nopad-decode rejects, whether each half failed is
+  ;; public too, because the decoder decodes the two halves separately to tell its errors apart; a valid password
+  ;; hash never takes that path, so it is not affected.
   ;; True when the last character of s (n = its length, at least 1) is '='.
   (def- b64-ends-in-pad ((s str) (n i64)) -> bool (fx= (byte s (fx- n 1)) 61))
 
