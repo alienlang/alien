@@ -1,0 +1,123 @@
+;;; tests/audio_rt/dsp/opus_parity_test_interop.aln -- bidirectional CELT, SILK and hybrid interop against libopus.
+
+(module dsp.opus_parity_test_interop
+  (export run-suite-2-interop)
+
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import wav :as wav)
+  (import ml.math_pure :as mp)
+  (import audio_rt.opus_toc :as toc)
+  (import audio_rt.opus :as opus)
+  (import dsp.opus_parity_test_support :only (read-f32-vec))
+
+  ;; ===========================================================================
+  (def- interop-pcm-frame ((f i64) (ch i64) (voice-p bool) (i i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i 960)
+      dst
+      (let* ((t (f64/ (f64 (fx+ (fx* f 960) i)) 48000.0))
+             (v0 (if voice-p
+                   (f64+ (f64* 0.25 (mp/sin (f64* 879.645943005142 t)))
+                         (f64+ (f64* 0.20 (mp/sin (f64* 1759.291886010284 t)))
+                               (f64* 0.15 (mp/sin (f64* 3518.583772020568 t)))))
+                   (f64+ (f64+ (f64* 0.25 (mp/sin (f64* 1130.9733552923256 t)))
+                               (f64* 0.18 (mp/sin (f64* 2764.601535159018 t))))
+                         (f64+ (f64* 0.14 (mp/sin (f64* 6911.503837897545 t)))
+                               (f64+ (f64* 0.09 (mp/sin (f64* 18221.2373908208 t)))
+                                     (f64* 0.05 (mp/sin (f64* 59690.26041820607 t))))))))
+             (v1 (if voice-p
+                   (f64+ (f64* 0.22 (mp/sin (f64* 879.645943005142 t)))
+                         (f64* 0.18 (mp/sin (f64* 2638.937829015426 t))))
+                   (f64+ (f64+ (f64* 0.22 (mp/sin (f64* 1382.300767579509 t)))
+                               (f64* 0.16 (mp/sin (f64* 3455.7519189487725 t))))
+                         (f64+ (f64* 0.12 (mp/sin (f64* 8796.45943005142 t)))
+                               (f64+ (f64* 0.08 (mp/sin (f64* 22619.46710584651 t)))
+                                     (f64* 0.04 (mp/sin (f64* 64088.49013323178 t)))))))))
+        (if (fx= ch 2)
+          (interop-pcm-frame f ch voice-p (fx+ i 1) (f64-vec-set (f64-vec-set dst (fxshl i 1) v0) (fx+ (fxshl i 1) 1) v1))
+          (interop-pcm-frame f ch voice-p (fx+ i 1) (f64-vec-set dst i v0))))))
+
+  ;; Decode 10 `libopus` packets in Alien and measure total SNR vs `libopus` float reference.
+  (def- check-libopus-to-alien ((work str) (tag str) (ch i64) (min-snr f64)) -> i64 (!io !fs-ro)
+    (let* ((pkts (read-file (sh/path-join work (cat "ref_" tag ".bin"))))
+           (refs (read-file (sh/path-join work (cat "ref_" tag ".f32"))))
+           (tab (wav/f64-pow2-table)))
+      (match (opus/opus-decoder-new ch)
+        ((res/Err _) 1)
+        ((res/Ok d0)
+         (bind (sp ep ok) (dec-10-loop pkts refs tab ch 0 0 d0 0.0 0.0)
+           (let ((snr (f64* 10.0 (f64/ (mp/log (f64/ (f64+ sp 1e-18) (f64+ ep 1e-18))) 2.302585092994046))))
+             (print (cat "  libopus->Alien [" tag "] ch=" (str ch) ": SNR=" (str snr) " dB (min " (str min-snr) " dB)"))
+             (if (and ok (f64> snr min-snr)) 0 1)))))))
+
+  ;; Loop decoding 10 `libopus` frames and accumulating SNR powers.
+  (def- dec-10-loop ((pkts str) (refs str) (tab f64-vec) (ch i64) (f i64) (pos i64)
+                     (dec opus/OpusDecoder) (sp f64) (ep f64)) -> (values f64 f64 bool)
+    (if (fx>= f 10)
+      (values sp ep t)
+      (let* ((nb (bytes-u32-at pkts pos))
+             (pkt (sub pkts (fx+ pos 4) (fx+ (fx+ pos 4) nb))))
+        (match (opus/opus-decode-packet dec pkt)
+          ((res/Err _) (values sp ep nil))
+          ((res/Ok dp)
+           (let* ((ns (fx* 960 ch))
+                  (ref (read-f32-vec refs (fx* f (fxshl ns 2)) ns tab 0 (f64-vec-make ns 0.0)))
+                  (got (opus/opusdecodedpacket-samples dp)))
+             (bind (fsp fep) (pow-acc ref got 0 ns 0.0 0.0)
+               (dec-10-loop pkts refs tab ch (fx+ f 1) (fx+ (fx+ pos 4) nb)
+                            (opus/opusdecodedpacket-decoder dp) (f64+ sp fsp) (f64+ ep fep)))))))))
+
+  ;; Accumulate `(sum(a^2), sum((a-b)^2))`.
+  (def- pow-acc ((a f64-vec) (b f64-vec) (i i64) (n i64) (sp f64) (ep f64)) -> (values f64 f64)
+    (if (fx>= i n)
+      (values sp ep)
+      (let* ((av (f64-vec-ref a i)) (d (f64- av (f64-vec-ref b i))))
+        (pow-acc a b (fx+ i 1) n (f64+ sp (f64* av av)) (f64+ ep (f64* d d))))))
+
+  ;; Encode 10 frames in Alien and verify `libopus 1.5.2` `opus_decode_float` cleanly decodes them with
+  ;; `SNR >= min-snr` and best delay `best_dl in [dl-lo, dl-hi]`.
+  (def- check-alien-to-libopus ((bin str) (work str) (tag str) (ch i64) (mode toc/OpusMode)
+                                (bw toc/OpusBw) (br i64) (voice-p bool) (min-snr i64)
+                                (dl-lo i64) (dl-hi i64)) -> i64 (!io !fs !exec)
+    (match (opus/opus-encoder-new ch mode bw br)
+      ((res/Err e) (progn (print-err e) 1))
+      ((res/Ok e0)
+       (let* ((out-p (sh/path-join work (cat "alien_" tag ".bin")))
+              (raw (enc-10-loop 0 ch voice-p e0 (strbuf-new 4096))))
+         (write-file out-p raw)
+         (let ((r (sh/exec-cmd (list bin "dec" out-p (str ch) (if voice-p "1" "0") (str min-snr) (str dl-lo) (str dl-hi)) "")))
+           (print (cat "  Alien->libopus [" tag "] ch=" (str ch) ": " (s/trim (cat (at r 1) (at r 2))) " (min " (str min-snr) " dB)"))
+           (if (fx= (at r 0) 0) 0 1))))))
+
+  ;; Encode 10 frames of `interop-pcm-frame` into `[len(4), pkt(len)]` stream.
+  (def- enc-10-loop ((f i64) (ch i64) (voice-p bool) (enc opus/OpusEncoder) (sb !strbuf)) -> str
+    (if (fx>= f 10)
+      (strbuf-to-str sb)
+      (let ((pcm (interop-pcm-frame f ch voice-p 0 (f64-vec-make (fx* 960 ch) 0.0))))
+        (match (opus/opus-encode-packet enc pcm 960)
+          ((res/Err _) (strbuf-to-str sb))
+          ((res/Ok ep)
+           (let ((pkt (opus/opusencodedpacket-bytes ep)))
+             (enc-10-loop (fx+ f 1) ch voice-p (opus/opusencodedpacket-encoder ep)
+                          (strbuf-push-str! (strbuf-push-u32! sb (len pkt)) pkt))))))))
+
+  ;; Execute Suite 2 (Bidirectional CELT + SILK + Hybrid interop vs libopus 1.5.2).
+  (def run-suite-2-interop ((bin str) (work str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((gr (sh/exec-cmd (list bin "gen" work) "")))
+      (if (not (fx= (at gr 0) 0))
+        (progn (print-err (cat "[FAIL] Suite 2 gen: " (at gr 2))) 1)
+        (let ((f1 (fx+ (fx+ (check-libopus-to-alien work "celt24m" 1 80.0)
+                            (check-libopus-to-alien work "celt64m" 1 80.0))
+                       (fx+ (check-libopus-to-alien work "celt128s" 2 80.0)
+                            (check-libopus-to-alien work "silk16m" 1 150.0))))
+              (f2 (fx+ (check-libopus-to-alien work "silk24s" 2 150.0)
+                       (check-libopus-to-alien work "hyb48m" 1 120.0)))
+              (f3 (fx+ (fx+ (check-alien-to-libopus bin work "celt24m" 1 (toc/ModeCelt) (toc/BwFb) 24000 nil 10 0 140)
+                            (check-alien-to-libopus bin work "celt64m" 1 (toc/ModeCelt) (toc/BwFb) 64000 nil 18 0 140))
+                       (fx+ (check-alien-to-libopus bin work "celt128s" 2 (toc/ModeCelt) (toc/BwFb) 128000 nil 18 0 140)
+                            (check-alien-to-libopus bin work "silk16m" 1 (toc/ModeSilk) (toc/BwWb) 16000 t 25 304 320))))
+              (f4 (fx+ (check-alien-to-libopus bin work "silk24s" 2 (toc/ModeSilk) (toc/BwWb) 24000 t 18 304 320)
+                       (check-alien-to-libopus bin work "hyb48m" 1 (toc/ModeHybrid) (toc/BwFb) 48000 nil 14 0 140))))
+          (fx+ (fx+ f1 f2) (fx+ f3 f4))))))
+)

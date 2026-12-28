@@ -1,0 +1,127 @@
+;;; tests/audio_rt/opt_p21/expr_facts_budget_core.aln -- budgeted equality probes, chains and caps shared by the fact pins.
+
+(module opt_p21.expr_facts_budget_core
+  (export dn-eq-p dn-pin-ok xiv xiu xia xic xld xf64b neg-chain budget-cap budget-kind-fail mismatch-cap kid-order-fail)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.emit_common :as ecom)
+  (import opt_p21.fixtures :as fx)
+
+  ;; True when `expr-non-nan-p` proves `select(x == y, x, +0.0)` non-NaN under empty facts:
+  ;; `x` alone has no facts, so this holds only when the budgeted matcher finds `x` equal to `y`.
+  (def dn-eq-p ((x ir/Expr) (y ir/Expr)) -> bool
+    (let* ((f32 (ir/TF32))
+           (_d (fx/need (not (eq x y)) "dn-eq-p operands must be distinct allocations")))
+      (ecom/expr-non-nan-p (map) (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 x y) x (ir/XF32 0)))))
+
+  ;; Budgeted-equality pin: `a` must match its distinct copy `b` but not near-miss `c`.
+  (def dn-pin-ok ((a ir/Expr) (b ir/Expr) (c ir/Expr)) -> bool
+    (and (dn-eq-p a b) (not (dn-eq-p a c))))
+
+  ;; Fresh `XIdx (IVar s)` index probe.
+  (def xiv ((s str)) -> ir/Expr (ir/XIdx (ir/IVar s)))
+
+  ;; Fresh `XIdx (op k (IVar s))` probe for unary index op `op` (0 = `IMulc`, 1 = `IMask`).
+  (def xiu ((op i64) (k i64) (s str)) -> ir/Expr
+    (ir/XIdx (if (fx= op 0) (ir/IMulc k (ir/IVar s)) (ir/IMask k (ir/IVar s)))))
+
+  ;; Fresh `XIdx (IAdd (IVar s) (IConst c))` probe.
+  (def xia ((s str) (c i64)) -> ir/Expr (ir/XIdx (ir/IAdd (ir/IVar s) (ir/IConst c))))
+
+  ;; Fresh `XIdx (IClamp lo hi (IVar s))` probe.
+  (def xic ((lo i64) (hi i64) (s str)) -> ir/Expr (ir/XIdx (ir/IClamp lo hi (ir/IVar s))))
+
+  ;; Fresh `XLoad ty rn (IVar s)` probe.
+  (def xld ((ty ir/Ty) (rn str) (s str)) -> ir/Expr (ir/XLoad ty rn (ir/IVar s)))
+
+  ;; Fresh `XF64` holding the IEEE-754 binary64 pattern `bits`.
+  (def xf64b ((bits int)) -> ir/Expr (ir/XF64 (bits->f64 bits)))
+
+  ;; Fresh `n`-node `FNeg` chain over leaf `XVar "q"` (control kind for budget thresholds).
+  (def neg-chain ((n i64)) -> ir/Expr
+    (if (fx<= n 1) (ir/XVar "q") (ir/XFUn (ir/FNeg) (ir/TF32) (neg-chain (fx- n 1)))))
+
+  ;; Fresh `n`-node `IMulc 3` chain over leaf `IVar "i"`.
+  (def- imul-chain ((n i64)) -> ir/IExpr
+    (if (fx<= n 1) (ir/IVar "i") (ir/IMulc 3 (imul-chain (fx- n 1)))))
+
+  ;; Fresh `n`-node tree rooted at budget kind `k` (an `XIdx` and its root index node count as
+  ;; one); the tested node is visited before a chain.
+  (def- budget-root ((k i64) (n i64)) -> ir/Expr
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)) (w (ir/XVar "w")))
+      (cond
+        ((fx= k 0) (ir/XLoad f32 "r" (imul-chain (fx- n 1))))
+        ((fx= k 1) (ir/XIdx (imul-chain n)))
+        ((fx= k 2) (ir/XBlockIn 0 (imul-chain (fx- n 1))))
+        ((fx= k 3) (ir/XDelayRead "d" (neg-chain (fx- n 1))))
+        ((fx= k 4) (ir/XHadd v4 (neg-chain (fx- n 1))))
+        ((fx= k 5) (ir/XIUn (ir/INot) i32 (neg-chain (fx- n 1))))
+        ((fx= k 6) (ir/XCvt (ir/CvtFI32) f32 i32 (neg-chain (fx- n 1))))
+        ((fx= k 7) (ir/XIBin (ir/IAddW) i32 (neg-chain (fx- n 2)) w))
+        ((fx= k 8) (ir/XICmp (ir/ILtS) i32 (neg-chain (fx- n 2)) w))
+        ((fx= k 9) (ir/XFCmp (ir/FLt) f32 (neg-chain (fx- n 2)) w))
+        ((fx= k 10) (ir/XInsert v4 1 (neg-chain (fx- n 2)) w))
+        ((fx= k 11) (ir/XFma f32 (neg-chain (fx- n 3)) w (ir/XVar "w")))
+        ((fx= k 12) (ir/XSelect f32 (neg-chain (fx- n 3)) w (ir/XVar "w")))
+        ((fx= k 13) (ir/XIBin (ir/IAddW) i32 (xf64b 9221120237041090560) (neg-chain (fx- n 3))))
+        ((fx= k 14) (ir/XIdx (ir/IAdd (imul-chain (fx- n 2)) (ir/IConst 1))))
+        ((fx= k 15) (ir/XIdx (ir/IAdd (ir/IConst 1) (imul-chain (fx- n 2)))))
+        ((fx= k 16) (ir/XIdx (ir/IAdd (ir/IVar "v") (imul-chain (fx- n 2)))))
+        ((fx= k 17) (ir/XIdx (ir/IMask 7 (imul-chain (fx- n 1)))))
+        ((fx= k 18) (ir/XIdx (ir/IClamp 0 9 (imul-chain (fx- n 1)))))
+        (t (neg-chain n)))))
+
+  ;; Largest `n <= lim` whose control `FNeg` chain still fits the shared node budget.
+  (def budget-cap ((n i64) (lim i64)) -> i64
+    (cond
+      ((fx> n lim) lim)
+      ((dn-eq-p (neg-chain n) (neg-chain n)) (budget-cap (fx+ n 1) lim))
+      (t (fx- n 1))))
+
+  ;; First budget kind in `k..18` that misses an exact `cap`-node fit (`2k`) or fits at `cap + 1`
+  ;; (`2k + 1`), or `-1` when every kind charges each visited node exactly once.
+  (def budget-kind-fail ((k i64) (cap i64)) -> i64
+    (cond
+      ((fx> k 18) -1)
+      ((not (dn-eq-p (budget-root k cap) (budget-root k cap))) (fx* k 2))
+      ((dn-eq-p (budget-root k (fx+ cap 1)) (budget-root k (fx+ cap 1))) (fx+ (fx* k 2) 1))
+      (t (budget-kind-fail (fx+ k 1) cap))))
+
+  ;; Largest `k <= lim` keeping `select(p == q, FNeg^(k-1)(1.0), +0.0)` provably non-NaN: the
+  ;; select-arm budget left after the failed `p == q` match.
+  (def mismatch-cap ((p ir/Expr) (q ir/Expr) (k i64) (lim i64)) -> i64
+    (let ((f32 (ir/TF32)))
+      (cond
+        ((fx> k lim) lim)
+        ((ecom/expr-non-nan-p (map) (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 p q) (neg-one-chain k)
+                                                (ir/XF32 0)))
+         (mismatch-cap p q (fx+ k 1) lim))
+        (t (fx- k 1)))))
+
+  ;; Fresh kind-`k` node whose first child names `pn` and whose later children are 6-node chains.
+  (def- first-kid-node ((k i64) (pn str)) -> ir/Expr
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (p (ir/XVar pn)) (c (neg-chain 6)) (c2 (neg-chain 6)))
+      (cond
+        ((fx= k 0) (ir/XFBin (ir/FAdd) f32 p c))
+        ((fx= k 1) (ir/XFma f32 p c c2))
+        ((fx= k 2) (ir/XFCmp (ir/FLt) f32 p c))
+        ((fx= k 3) (ir/XIBin (ir/IAddW) i32 p c))
+        ((fx= k 4) (ir/XICmp (ir/ILtS) i32 p c))
+        ((fx= k 5) (ir/XSelect f32 p c c2))
+        ((fx= k 6) (ir/XGuard f32 p c))
+        ((fx= k 7) (ir/XInsert (ir/TF32x4) 1 p c))
+        (t (ir/XIdx (ir/IAdd (ir/IVar pn) (imul-chain 6)))))))
+
+  ;; First kind in `k..8` whose first-child mismatch is not charged exactly root plus first child
+  ;; (children compared in field order), or `-1`.
+  (def kid-order-fail ((k i64) (cap i64)) -> i64
+    (cond
+      ((fx> k 8) -1)
+      ((fx= (mismatch-cap (first-kid-node k "p") (first-kid-node k "q") 1 64) (fx- cap 2))
+       (kid-order-fail (fx+ k 1) cap))
+      (t k)))
+
+  ;; Fresh `n`-node `FNeg` chain over the finite leaf `XF32 1.0`.
+  (def- neg-one-chain ((n i64)) -> ir/Expr
+    (if (fx<= n 1) (ir/XF32 1065353216) (ir/XFUn (ir/FNeg) (ir/TF32) (neg-one-chain (fx- n 1)))))
+)

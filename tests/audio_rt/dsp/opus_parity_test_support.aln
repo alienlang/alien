@@ -1,0 +1,120 @@
+;;; tests/audio_rt/dsp/opus_parity_test_support.aln -- range-coder trials and PRNG shared by the Opus parity suites.
+
+(module dsp.opus_parity_test_support
+  (export prng-next read-f32-vec run-suite-1-rc)
+
+  (import audio_rt.opus_rc :as rc)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Deterministic xorshift32 PRNG step (unsigned 32-bit).
+  (def prng-next ((x i64)) -> i64
+    (let* ((a (fxand (fxxor x (fxshl x 13)) 4294967295))
+           (b (fxxor a (fxshr a 17))))
+      (fxand (fxxor b (fxshl b 5)) 4294967295)))
+
+  ;; Read little-endian IEEE f32 vector of length `n` from `raw[off..]`.
+  (def read-f32-vec ((raw str) (off i64) (n i64) (tab f64-vec) (i i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((u (bytes-u32-at raw (fx+ off (fxshl i 2))))
+             (e (fxand (fxshr u 23) 255))
+             (m (fxand u 8388607))
+             (mag (cond
+                    ((fx= e 255) 0.0)
+                    ((fx= e 0) (f64* (f64 m) (f64-vec-ref tab 926)))
+                    (t (f64* (f64 (fxor m 8388608)) (f64-vec-ref tab (fx+ e 925))))))
+             (v (if (fx< u 2147483648) mag (f64- 0.0 mag))))
+        (read-f32-vec raw off n tab (fx+ i 1) (f64-vec-set dst i v)))))
+
+  ;; ===========================================================================
+  (def- rc-test-icdf () -> i64-vec (i64-vec-from-list (list 220 170 110 55 18 0)))
+
+  ;; One randomized range-coder operation, as both the encoder and decoder need it. `x` is the coded value, `y` its
+  ;; frequency or bit count, and the last field is the next PRNG seed.
+  (type RcOp (tuple i64 i64 i64 i64))
+
+  ;; Remainder of a nonnegative direction by a positive modulus.
+  (def- mod-i64 ((x i64) (n i64)) -> i64 (fxmod x n))
+
+  ;; Build that operation from the same two draws both tracks made for the suite.
+  (def- rc-op ((seed i64)) -> RcOp
+    (let* ((s1 (prng-next seed)) (kind (fxand s1 7)) (s2 (prng-next s1)) (s3 (prng-next s2)))
+      (case kind
+        (0 (vec 0 (fxand s2 1) (fx+ 1 (fxand s3 7)) s3))
+        (1 (vec 1 (mod-i64 s2 6) 0 s2))
+        (2 (let ((ft (fx+ 2 (fxand s2 1023)))) (vec 2 (mod-i64 s3 ft) ft s3)))
+        (3 (let ((bits (fx+ 1 (fxand s2 7)))) (vec 3 (fxand s3 (fx- (fxshl 1 bits) 1)) bits s3)))
+        (4 (let ((ft (fx+ 2 (fxand s2 31)))) (vec 4 (mod-i64 s3 ft) ft s3)))
+        (5 (let ((bits (fx+ 2 (fxand s2 3)))) (vec 5 (fxand s3 (fx- (fxshl 1 bits) 1)) bits s3)))
+        (6 (vec 6 (fx- (fxand s2 15) 7) (fx+ 4096 (fxand s3 8191)) s3))
+        (else (let ((bits (fx+ 1 (fxand s2 3)))) (vec 7 (fxand s3 (fx- (fxshl 1 bits) 1)) bits s3))))))
+
+  ;; Apply the operation to the encoder; the Laplace leg binds its updated state.
+  (def- enc-op ((o RcOp) (e rc/EcEnc) (icdf i64-vec)) -> rc/EcEnc
+    (let ((kind (at o 0)) (x (at o 1)) (y (at o 2)))
+      (case kind
+        (0 (rc/ec-enc-bit-logp e x y))
+        (1 (rc/ec-enc-icdf e x icdf 0 8))
+        (2 (rc/ec-enc-uint e x y))
+        (3 (rc/ec-enc-bits e x y))
+        (4 (rc/ec-encode e x (fx+ x 1) y))
+        (5 (rc/ec-encode-bin e x (fx+ x 1) y))
+        (6 (bind (_lv e1) (rc/ec-laplace-encode e x y 8192) e1))
+        (else (rc/ec-enc-bits e x y)))))
+
+  ;; Run one randomized op sequence on the encoder.
+  (def- run-rc-ops ((op-i i64) (n-ops i64) (seed i64) (icdf i64-vec) (e rc/EcEnc)) -> (values rc/EcEnc i64)
+    (if (fx>= op-i n-ops) (values e seed)
+      (let ((o (rc-op seed)))
+        (run-rc-ops (fx+ op-i 1) n-ops (at o 3) icdf (enc-op o e icdf)))))
+
+  ;; Decode the same operation, return whether it matched, and advance the decoder state.
+  (def- dec-op ((o RcOp) (d rc/EcDec) (icdf i64-vec)) -> (pair bool rc/EcDec)
+    (let ((kind (at o 0)) (x (at o 1)) (y (at o 2)))
+      (case kind
+        (0 (bind (got d1) (rc/ec-dec-bit-logp d y) (cons (fx= got x) d1)))
+        (1 (bind (got d1) (rc/ec-dec-icdf d icdf 0 8) (cons (fx= got x) d1)))
+        (2 (bind (got d1) (rc/ec-dec-uint d y) (cons (fx= got x) d1)))
+        (3 (bind (got d1) (rc/ec-dec-bits d y) (cons (fx= got x) d1)))
+        ((4 5) (bind (got d1) (if (fx= kind 4) (rc/ec-decode d y) (rc/ec-decode-bin d y))
+                     (cons (fx= got x) (rc/ec-dec-update d1 x (fx+ x 1) (if (fx= kind 4) y (fxshl 1 y))))))
+        (6 (bind (got d1) (rc/ec-laplace-decode d y 8192) (cons (fx= got x) d1)))
+        (else (bind (got d1) (rc/ec-dec-bits d y) (cons (fx= got x) d1))))))
+
+  ;; Verify the decoded sequence as it repeats, stopping at the first mismatch or error.
+  (def- verify-rc-dec-ops ((op-i i64) (n-ops i64) (seed i64) (icdf i64-vec) (d rc/EcDec)) -> bool
+    (if (fx>= op-i n-ops) (not (rc/ecdec-error d))
+      (let ((p (dec-op (rc-op seed) d icdf)))
+        (and (car p) (verify-rc-dec-ops (fx+ op-i 1) n-ops (at (rc-op seed) 3) icdf (cdr p))))))
+
+  ;; Run 10,000 trials in Alien, writing `[stor(1), err(1), buf(stor)]` per trial to compare byte-for-byte vs libopus.
+  (def- run-10k-rc-alien ((t-idx i64) (n-trials i64) (sb !strbuf) (ok-dec i64) (err-cnt i64))
+    -> (values str i64 i64)
+    (if (fx>= t-idx n-trials)
+      (values (strbuf-to-str sb) ok-dec err-cnt)
+      (let* ((s0 (prng-next (fx+ (fx* t-idx 2654435761) 1234567)))
+             ;; Mix tight CBR buffers (2..16 B) and normal buffers (8..32 B) to stress `ec_enc_done` shared-byte OR!
+             (stor (if (fx= (fxand t-idx 1) 0) (fx+ 2 (fxand s0 15)) (fx+ 6 (fxand s0 23))))
+             (n-ops (fx+ 4 (fxand (fxshr s0 8) 31)))
+             (op-seed (prng-next s0)))
+        (bind (e1 _s-end) (run-rc-ops 0 n-ops op-seed (rc-test-icdf) (rc/ec-enc-init stor))
+          (bind (buf ef) (rc/ec-enc-done e1)
+            (let* ((is-err (rc/ecenc-error ef))
+                   (dec-ok (if is-err t (verify-rc-dec-ops 0 n-ops op-seed (rc-test-icdf) (rc/ec-dec-init buf))))
+                   ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb stor) (if is-err 1 0)))
+                   ((sb2 !strbuf) (if is-err sb1 (strbuf-push-str! sb1 buf))))
+              (run-10k-rc-alien (fx+ t-idx 1) n-trials sb2
+                                (if dec-ok (fx+ ok-dec 1) ok-dec)
+                                (if is-err (fx+ err-cnt 1) err-cnt))))))))
+
+  ;; Execute Suite 1 (10,000 RC trials: storage, error flag and packet of each equal to libopus 1.5.2 byte for byte).
+  (def run-suite-1-rc ((bin str) (work str)) -> i64 (!io !fs-ro !exec)
+    (bind (bytes ok-dec err-cnt) (run-10k-rc-alien 0 10000 (strbuf-new 200000) 0 0)
+      (let* ((ref-path (sh/path-join work "rc_libopus.bin"))
+             (r (sh/exec-cmd (list bin "rc" "10000" ref-path) ""))
+             (same (and (fx= (at r 0) 0) (equal bytes (read-file ref-path)))))
+        (print (cat "  Suite 1 (10,000 RC round-trips vs libopus 1.5.2): alien_dec_ok=" (str ok-dec) "/10000 ovf=" (str err-cnt)
+                    " bytes=" (str (len bytes)) (if same " identical" " DIFFER ") (s/trim (at r 2))))
+        (if (and same (fx= ok-dec 10000)) 0 1))))
+)
