@@ -736,11 +736,18 @@
   (def telemetry-stop ((h TelemetryHandle)) -> bool (!io !actors !try)
     (telemetry-stop-deadline h (fx+ (net/acr-monotonic-ns) 2000000000)))
 
+  ;; New dev token: 32 random bytes as lowercase hex. tests/mvc/mvc_token_mint_ct_test.aln checks this function and
+  ;; dev-token-match-p for branches and table lookups on the secret.
+  (def- dev-token-mint () -> str !fs-ro (crypto/hex-encode (sys-random-bytes 32)))
+
+  ;; True when the token a client sent equals the dev token. A wrong length returns at once; otherwise all bytes are read.
+  (def- dev-token-match-p ((got str) (expected str)) -> bool (crypto/ct-eq got expected))
+
   ;; Provision atomic 0600 per-boot dev token when dev-mode is enabled; return "" otherwise.
   (def- init-dev-token ((cfg tc/TelemetryCfg) (dev-token-path str)) -> (res/Result str str) (!fs !fs-ro !try)
     (if (not (tc/telemetrycfg-dev-mode cfg))
       (res/Ok "")
-      (let ((tok (crypto/hex-encode (sys-random-bytes 32))))
+      (let ((tok (dev-token-mint)))
         (match (write-dev-token-atomic dev-token-path tok) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok tok))))))
 
   ;; Spawn all telemetry actors after boot validation, ALIEN_ACR_MAX_MBOX >= 64 check, and dev token creation.
@@ -1066,7 +1073,7 @@
          (let ((hdrs (wt/req-headers-all req "x-mvc-dev-token")) (expected (telemetryhandle-dev-token h)))
            (if (and (not (null hdrs)) (null (cdr hdrs))
                     (fx>= (len expected) (tc/TEL-MIN-BEARER-TOKEN-BYTES))
-                    (crypto/ct-eq (wt/trim-ows (car hdrs)) expected))
+                    (dev-token-match-p (wt/trim-ows (car hdrs)) expected))
              (tc/telemetry-dev-security-headers
                (wt/resp-with-header (wt/resp-empty 204) "set-cookie" (tc/telemetry-dev-auth-cookie-header expected)))
              (tc/telemetry-dev-security-headers (wt/resp-text 401 "Unauthorized"))))))))

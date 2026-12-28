@@ -235,7 +235,8 @@
     (report "multi-module .xao build and run" (and (success-42 xao) linked built) xao next)))
 
 ;; Type alias for parallel AlienMVC sh/run-parallel jobs: #(case-meta argv env-vars cwd timeout-s).
-;; case-meta = #(label kind expect) where kind is 'ret42 | 'marker | 'marker-or-skip | 'neg | 'wasm.
+;; case-meta = #(label kind expect) where kind is 'ret42 | 'marker | 'marker-or-skip | 'line | 'neg | 'wasm.
+;; A 'line job must print expect as a whole line, or "<expect>-WITH-SKIPS" when some of its checks did not run.
 (type mvc-job (tuple (tuple str sym str) (list str) (? (list (pair str str))) str i64))
 ;; Captured result of one parallel AlienMVC job: #(case-meta rc stdout stderr elapsed-ms).
 (type mvc-res (tuple (tuple str sym str) i64 str str i64))
@@ -305,12 +306,24 @@
 (def- job-skipped-p ((lines (list str)) (label str)) -> bool
   (and (not (null lines)) (or (s/starts-with (car lines) (cat "[SKIP] " label ": ")) (job-skipped-p (cdr lines) label))))
 
+;; How a 'line job ended: 'pass, 'skip when it printed only "<expect>-WITH-SKIPS", or 'fail. A nonzero exit, a failure
+;; line on stdout or stderr, or both final texts at once is always 'fail.
+(def- line-outcome ((rc i64) (out str) (err str) (expect str)) -> sym
+  (let* ((all (cat out "\n" err)) (partial (cat expect "-WITH-SKIPS")))
+    (cond
+      ((or (not (fx= rc 0)) (not (null (tk/fail-lines all)))) 'fail)
+      ((and (tk/has-output-line all expect) (tk/has-output-line all partial)) 'fail)
+      ((tk/has-output-line out expect) 'pass)
+      ((tk/has-output-line out partial) 'skip)
+      (t 'fail))))
+
 ;; Print lines after indent; returns their number added to n.
 (def- print-skips ((lines (list str)) (indent str) (n i64)) -> i64 !io
   (if (null lines) n (progn (print (cat indent (car lines))) (print-skips (cdr lines) indent (fx+ n 1)))))
 
 ;; Evaluate and report parallel AlienMVC job results in deterministic order: #(failed jobs, skipped jobs, [SKIP] lines).
-;; Only a 'marker-or-skip job may be skipped, and only if stdout and stderr have no failure line (tk/fail-lines).
+;; Only a 'marker-or-skip or 'line job may be skipped, and only if stdout and stderr have no failure line (tk/fail-lines).
+;; A skipped 'line job counts at least one [SKIP] line, so the summary always shows it.
 ;; The [SKIP] lines of a job that passed are printed below it.
 (def- report-par-mvc ((results (list mvc-res)) (failed i64) (left-out i64) (skips i64)) -> (tuple i64 i64 i64) (!io !fs-ro)
   (if (null results)
@@ -326,14 +339,22 @@
            (ok (cond
                  ((eq kind 'ret42) (and (fx= rc 0) (tk/has-output-line out "42")))
                  ((or (eq kind 'marker) (eq kind 'marker-or-skip)) (and (fx= rc 0) (s/contains out expect)))
+                 ((eq kind 'line) (eq (line-outcome rc out err expect) 'pass))
                  ((eq kind 'neg) (and (fx> rc 0) (fx< rc 124) (s/contains (cat out err) expect)))
                  ((eq kind 'wasm) (and (fx= rc 0) (sh/file-p expect) (fx> (sh/file-size expect) 0)))
                  (t nil)))
            (lines (if (fx= rc 0) (tk/skip-scan (cat out "\n" err)) nil)))
-      (if (and (not ok) (eq kind 'marker-or-skip) (job-skipped-p lines label) (null (tk/fail-lines (cat out "\n" err))))
-        (report-par-mvc (cdr results) failed (fx+ left-out 1) (print-skips lines "" skips))
-        (let ((failed1 (report label ok (vec rc out err) failed)))
-          (report-par-mvc (cdr results) failed1 left-out (if ok (print-skips lines "  " skips) skips)))))))
+      (cond
+        ((and (not ok) (eq kind 'marker-or-skip) (job-skipped-p lines label) (null (tk/fail-lines (cat out "\n" err))))
+         (report-par-mvc (cdr results) failed (fx+ left-out 1) (print-skips lines "" skips)))
+        ((and (eq kind 'line) (eq (line-outcome rc out err expect) 'skip))
+         (progn
+           (print (cat "[PASSED-WITH-SKIPS] " label))
+           (report-par-mvc (cdr results) failed (fx+ left-out 1)
+             (print-skips (if (null lines) (list (cat "[SKIP] " label ": some checks did not run")) lines) "  " skips))))
+        (t
+         (let ((failed1 (report label ok (vec rc out err) failed)))
+           (report-par-mvc (cdr results) failed1 left-out (if ok (print-skips lines "  " skips) skips))))))))
 
 ;; Build an AlienPic MVC platform job with its own isolated ALIEN_MVC_TEST_DIR subdirectory.
 (def- mk-ap-job ((env runner) (dir str) (sub str) (label str) (kind sym) (expect str) (flags (list str))) -> mvc-job !fs
@@ -354,6 +375,13 @@
   (vec (vec "mvc_w8_live_grant_ct_test" 'marker-or-skip "LIVE_GRANT_CT_PASSED")
        (list (at env 1) "-k" "2" "600" (sh/path-join (at env 0) "build/alien-run") "--lib-dir" "lib" "tests/mvc/mvc_w8_live_grant_ct_test.aln")
        nil (at env 0) 605))
+
+;; Build the job for the token text test, which starts its own compiler and verifier runs.
+(def- mk-token-job ((env runner)) -> mvc-job
+  (vec (vec "mvc_token_mint_ct_test" 'line "MVC_TOKEN_MINT_CT_PASSED")
+       (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run")
+             "--lib-dir" "lib" "tests/mvc/mvc_token_mint_ct_test.aln")
+       nil (at env 0) 905))
 
 ;; Build all parallelizable pure, negative, wasm32, universal, and ACR MVC jobs (full vs --fast).
 (def- build-mvc-par-jobs ((env runner) (dir str) (fast bool)) -> (list mvc-job) (!fs !try)
@@ -477,7 +505,7 @@
                       (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/run_offline_sync.aln" "--run" "main"))
                     (mk-ap-job env dir "ap-priv" "alienpic/mvc/test_privacy_wh_ml" 'marker "ALL PRIVACY+WH+ML TESTS PASSED!"
                       (list "--acr" "-O2" "--file" "examples/alienpic/mvc/test_privacy_wh_ml.aln" "--run" "main"))))
-         (cli-job (if fast nil (list (mk-cli-job env) (mk-grant-ct-job env)))))
+         (cli-job (if fast nil (list (mk-cli-job env) (mk-grant-ct-job env) (mk-token-job env)))))
     ;; Schedule longest suites first (cli-job + acr-o2 + acr-o1 + ap-jobs + pure + neg + wasm) to minimize tail latency.
     (append cli-job (append acr-o2 (append acr-o1 (append ap-jobs (append pure-o2 (append pure-o1 (append negs wasms)))))))))
 
