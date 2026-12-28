@@ -1,0 +1,65 @@
+;;; tests/game/bench_g4/stdio_mods/limits_fdinfo.aln -- Fdinfo row checks for bench_g4_test.aln.
+
+(module bench_g4.stdio_mods.limits_fdinfo
+  (export fdinfo-rows-ok)
+  (import games_bench_host :as host)
+  (import result :as res)
+  (import bench_g4.support :only (chk))
+
+  ;; True when parse-fdinfo returns Ok equal to (pos . flags).
+  (def- fdinfo-ok-p ((text str) (pos int) (flags int)) -> bool
+    (match (host/parse-fdinfo text) ((res/Ok p) (and (= (car p) pos) (= (cdr p) flags))) ((res/Err _) nil)))
+
+  ;; True when parse-fdinfo returns Err.
+  (def- fdinfo-err-p ((text str)) -> bool
+    (match (host/parse-fdinfo text) ((res/Err _) t) ((res/Ok _) nil)))
+
+  ;; Texts of /proc/self/fdinfo/1 that parse-fdinfo must read or refuse, stopping at the first wrong answer.
+  (def fdinfo-rows-ok () -> bool !io
+    (and (chk (fdinfo-ok-p "pos:\t0\nflags:\t0102001\nmnt_id:\t1\n" 0 33793) "parse-fdinfo O_APPEND")
+         (chk (fdinfo-ok-p "flags:\t0100001\npos:\t42\n" 42 32769) "parse-fdinfo reversed order")
+         (chk (fdinfo-ok-p "x pos:\t99\npos:\t7\nx flags:\t02000\nflags:\t0100001\n" 7 32769)
+              "parse-fdinfo exact line start")
+         (chk (fdinfo-ok-p "pos:\t9223372036854775807\nflags:\t037777777777\n"
+                           9223372036854775807 4294967295)
+              "parse-fdinfo INT64_MAX pos and UINT32_MAX flags bounds")
+         (chk (fdinfo-err-p "pos:\t0\nflags:\t040000000000\n")
+              "parse-fdinfo rejects flags UINT32_MAX + 1")
+         (chk (fdinfo-err-p "pos:\t0\nflags:\t0377777777770\n")
+              "parse-fdinfo rejects flags overflow before shifting")
+         (chk (fdinfo-err-p "pos:\t0\nflags:\t0777777777777777777777\n")
+              "parse-fdinfo rejects flags INT64_MAX")
+         (chk (fdinfo-err-p "pos:\t0\nflags:\t010") "parse-fdinfo rejects truncated flags without newline")
+         (chk (fdinfo-err-p "flags:\t010\npos:\t0") "parse-fdinfo rejects truncated pos without newline")
+         (chk (fdinfo-err-p "pos: 0\nflags:\t01\n") "parse-fdinfo requires tab after pos:")
+         (chk (fdinfo-err-p "pos:\t0\nflags: 01\n") "parse-fdinfo requires tab after flags:")
+         (chk (fdinfo-err-p "pos:\t\t0\nflags:\t01\n") "parse-fdinfo rejects extra tab in pos:")
+         (chk (fdinfo-err-p "pos:\t0 \nflags:\t01\n") "parse-fdinfo rejects trailing space on pos:")
+         (chk (fdinfo-err-p "pos:\t0\nflags:\t01 \n") "parse-fdinfo rejects trailing space on flags:")
+         (chk (fdinfo-err-p "pos:\t0\r\nflags:\t01\n") "parse-fdinfo rejects CR before LF")
+         (chk (fdinfo-err-p "pos:\t\nflags:\t01\n") "parse-fdinfo rejects empty pos:")
+         (chk (fdinfo-err-p "pos:\t0\nflags:\t\n") "parse-fdinfo rejects empty flags:")
+         (chk (fdinfo-err-p "pos:\t0\nflags:\t08\n") "parse-fdinfo rejects non-octal flags")
+         (chk (fdinfo-err-p "pos:\t9223372036854775808\nflags:\t01\n") "parse-fdinfo rejects pos > INT64_MAX")
+         (chk (fdinfo-err-p "pos:\t0\nflags:\t01000000000000000000000\n")
+              "parse-fdinfo rejects flags > INT64_MAX")
+         (chk (fdinfo-err-p "pos:\t0 extra\nflags:\t01\n") "parse-fdinfo rejects trailing tokens")
+         (chk (fdinfo-err-p "flags:\t01\n") "parse-fdinfo rejects missing pos:")
+         (chk (fdinfo-err-p "pos:\t0\n") "parse-fdinfo rejects missing flags:")
+         (chk (fdinfo-err-p "pos:\t0\npos:\t0\nflags:\t01\n") "parse-fdinfo rejects duplicate pos:")
+         (chk (fdinfo-err-p "pos:\t0\nflags:\t01\nflags:\t01\n") "parse-fdinfo rejects duplicate flags:")
+         (chk (fdinfo-err-p "pos:bad\npos:\t0\nflags:\t01\n")
+              "parse-fdinfo rejects malformed pos: before canonical pos:")
+         (chk (fdinfo-err-p "pos: 0\npos:\t0\nflags:\t01\n")
+              "parse-fdinfo rejects space pos: before canonical pos:")
+         (chk (fdinfo-err-p "flags:bad\npos:\t0\nflags:\t01\n")
+              "parse-fdinfo rejects malformed flags: before canonical flags:")
+         (chk (fdinfo-err-p "flags: 01\npos:\t0\nflags:\t01\n")
+              "parse-fdinfo rejects space flags: before canonical flags:")
+         (chk (fdinfo-err-p "pos:\t0\nflags:\t01\npos:bad\n")
+              "parse-fdinfo rejects malformed pos: after canonical lines")
+         (chk (fdinfo-err-p "pos:\t0\nflags:\t01\nflags:bad\n")
+              "parse-fdinfo rejects malformed flags: after canonical lines")
+         (chk (fdinfo-err-p "pos:\t0\nflags:\t01\nflags:\t010")
+              "parse-fdinfo rejects unterminated duplicate flags:")))
+)

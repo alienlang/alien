@@ -1,0 +1,52 @@
+;;; tests/media/wasm_parity/probes_mods/codecs_w11.aln -- Wave 11 decode and VP8 encode probes.
+
+(module wasm_parity.probes_mods.codecs_w11
+  (export promoted-w11-probes)
+  (import wasm_parity.probes_mods.codecs_table :only (probe-table))
+  (import wasm_parity.probes_mods.fixtures :only (png-1x1-hex vp8l-synth-expr))
+
+  ;; Promoted Wave 11 probes (6 probes covering 11 new W11 pure/decode/VP8-enc modules: 29 -> 40 modules).
+  (def promoted-w11-probes () -> (list (list str))
+    (probe-table
+      (probe-hex "w11_decode_splits" ((result res) (image img) (png_decode pd) (gif_decode gd) (bmp_decode bd))
+        (cat "(let* ((p0 (phex-dec \"" (png-1x1-hex) "\")) "
+             "(rp (match (pd/png-decode-image p0) ((res/Err e) e) ((res/Ok im) (cat (str (img/image-width im)) \"x\" (str (img/image-height im)))))) "
+             "(rg (match (gd/gif-decode \"bad\") ((res/Ok _) \"bad\") ((res/Err e) e))) "
+             "(rb (match (bd/bmp-decode \"bad\") ((res/Ok _) \"bad\") ((res/Err e) e)))) "
+             "(cat rp \"|\" rg \"|\" rb))")
+        "716b1216830e12c44ebd2fabc192dba7563d805f10e221729f7d10a8f0b9a86e")
+      (probe-hex "w11_media_decode_core" ((result res) (media_frame mf) (media_decode_core mdc))
+        (cat "(let* ((p0 (phex-dec \"" (png-1x1-hex) "\")) "
+             "(ml (mdc/medialimits-with-max-frames (mdc/wasm32-default-limits) 16)) "
+             "(ok (match (mdc/decode-image-raster-limits-only-opts p0 ml 'all t) ((res/Err e) e) "
+             "((res/Ok dm) (cat (str (mf/frame-width (mdc/decodedmedia-frame dm))) \"x\" (str (mf/frame-height (mdc/decodedmedia-frame dm))) \":\" (str (mdc/decodedmedia-orientation dm)))))) "
+             "(bad (match (mdc/decode-image-raster-limits-only-opts p0 (mdc/medialimits-with-max-frames ml 0) 'all t) ((res/Ok _) \"bad\") ((res/Err e) e)))) "
+             "(cat ok \"|\" bad))")
+        "07e6827126b60afc6d18643e920db3120f9d73c6528ef3b3871c40372731995d")
+      (probe-hex "w11_media_exif" ((result res) (media_exif_geom eg) (media_exif_tiff et) (media_exif ex))
+        (cat "(let* ((t6 (phex-dec \"49492a0008000000010012010300010000000600000000000000\")) "
+             "(g0 (cat (str (eg/d4-dst-w 5 3 6)) \"x\" (str (eg/d4-dst-h 5 3 6)) \":\" (str (eg/d4-inv 6)))) "
+             "(o1 (match (et/exif-parse-tiff-orientation-opt t6 0 (len t6)) ((res/Ok o) (str o)) ((res/Err e) e))) "
+             "(o2 (match (ex/exif-parse-tiff-orientation t6 0 (len t6)) ((res/Ok o) (str o)) ((res/Err e) e)))) "
+             "(cat g0 \"|\" o1 \"|\" o2))")
+        "6ea9d400b2abee24deba309c97f1460dcbcae20e4f5854470f65d8c80e2b8e33")
+      (probe "w11_webp_lossless_decode" ((result res) (image img) (webp_lossless_decode wld))
+        (cat "(let* ((fx " (vp8l-synth-expr "(fxor 3 (fxor (fxshl 1 14) (fxshl 1 28)))") ") "
+             "(r (match (wld/webp-lossless-decode fx) ((res/Err e) e) "
+             "((res/Ok im) (cat (str (img/image-width im)) \"x\" (str (img/image-height im))))))) r)")
+        "496880bd984c74a542036cd484fd526aed47dec78511d16a6fbf7966482a434d")
+      (probe "w11_webp_vp8_enc_bool" ((webp_vp8_enc_geom eg) (webp_vp8_enc_bool be))
+        (cat "(let* ((q75 (eg/vp8-enc-quality-to-qindex 75)) "
+             "((w0 !u8-vec) (be/vp8-bool-enc-init 64 1024 1024)) "
+             "((w1 !u8-vec) (be/vp8-bool-enc-uint! (be/vp8-bool-enc-flag! w0 1) 5 7)) "
+             "((w2 !u8-vec) (be/vp8-bool-enc-flush! w1)) "
+             "(bs (be/vp8-bool-enc-to-str w2))) "
+             "(cat (str q75) \":\" (str (len bs)) \":\" (psha bs)))")
+        "92efad745714c45508f5a950e70f22a53beef3dbb10dc06068568304cee8dc20")
+      (probe "w11_webp_vp8_enc" ((result res) (image img) (webp_vp8_enc ve))
+        (cat "(let* ((buf (u8-vec-make 48 96)) "
+             "(r (match (img/image-make-cs 4 4 3 8 'rgb buf) ((res/Err e) e) "
+             "((res/Ok im) (match (ve/webp-encode-vp8 im 75) ((res/Err e) e) "
+             "((res/Ok enc) (cat (str (len enc)) \":\" (psha enc)))))))) r)")
+        "ed4ab3e69a9d0c25d697b7c64d2eae233e8adda6a8dc85d4d711392ab04648fb")))
+)

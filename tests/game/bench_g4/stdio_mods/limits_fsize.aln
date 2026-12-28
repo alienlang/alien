@@ -1,0 +1,123 @@
+;;; tests/game/bench_g4/stdio_mods/limits_fsize.aln -- File size limit row checks for bench_g4_test.aln.
+
+(module bench_g4.stdio_mods.limits_fsize
+  (export fsize-rows-ok)
+  (import games_bench_host :as host)
+  (import result :as res)
+  (import bench_g4.support :only (chk))
+
+  ;; True when parse-fsize-limit returns Ok equal to want.
+  (def- fsize-ok-p ((text str) (want int)) -> bool
+    (match (host/parse-fsize-limit text) ((res/Ok v) (= v want)) ((res/Err _) nil)))
+
+  ;; True when parse-fsize-limit returns Err.
+  (def- fsize-err-p ((text str)) -> bool
+    (match (host/parse-fsize-limit text) ((res/Err _) t) ((res/Ok _) nil)))
+
+  ;; Rows of /proc/self/limits that parse-fsize-limit must read or refuse, stopping at the first wrong answer.
+  (def fsize-rows-ok () -> bool !io
+    (and (chk (fsize-ok-p "Max file size             unlimited            unlimited            bytes\n" -1)
+              "parse-fsize-limit unlimited")
+         (chk (fsize-ok-p "Max file size             unlimited            unlimited            bytes     \n" -1)
+              "parse-fsize-limit trailing hspace")
+         (chk (fsize-ok-p "Max file size\t100\tunlimited\tbytes\t \n" 100)
+              "parse-fsize-limit tabs and hspace")
+         (chk (fsize-ok-p "Limit\nMax file size             0                    0                    bytes\n" 0)
+              "parse-fsize-limit 0")
+         (chk (fsize-ok-p "Max file size             4096                 18446744073709551614 bytes\n" 4096)
+              "parse-fsize-limit 4096 with u64_max-1 hard")
+         (chk (fsize-ok-p "Max file size             0004096              4096                 bytes\n" 4096)
+              "parse-fsize-limit leading zeros equal soft and hard")
+         (chk (fsize-ok-p "Max file size             9223372036854775807  unlimited            bytes\n"
+                          9223372036854775807)
+              "parse-fsize-limit INT64_MAX")
+         (chk (fsize-ok-p "Max file size             9223372036854775807  18446744073709551614 bytes\n"
+                          9223372036854775807)
+              "parse-fsize-limit finite hard > INT64_MAX")
+         (chk (fsize-ok-p "Max file size             9223372036854775808  unlimited            bytes\n"
+                          9223372036854775808)
+              "parse-fsize-limit soft INT64_MAX+1 with unlimited hard")
+         (chk (fsize-ok-p "Max file size             9223372036854775808  18446744073709551614 bytes\n"
+                          9223372036854775808)
+              "parse-fsize-limit soft INT64_MAX+1 with u64_max-1 hard")
+         (chk (fsize-ok-p "Max file size             18446744073709551613 18446744073709551614 bytes\n"
+                          18446744073709551613)
+              "parse-fsize-limit equal-length soft < hard")
+         (chk (fsize-ok-p "Max file size             18446744073709551614 18446744073709551614 bytes\n"
+                          18446744073709551614)
+              "parse-fsize-limit soft == hard == u64_max-1")
+         (chk (fsize-ok-p "Max file size             18446744073709551614 unlimited            bytes\n"
+                          18446744073709551614)
+              "parse-fsize-limit soft u64_max-1 with unlimited hard")
+         (chk (fsize-err-p "Max file size4096 4096 bytes\n")
+              "parse-fsize-limit rejects missing separator after Max file size")
+         (chk (fsize-err-p "Max file size             unlimited ")
+              "parse-fsize-limit rejects truncated unlimited without newline")
+         (chk (fsize-err-p "Max file size             unlimited            unlimited            bytes")
+              "parse-fsize-limit rejects complete row without newline")
+         (chk (fsize-err-p "Max file size             100")
+              "parse-fsize-limit rejects single-column row without newline")
+         (chk (fsize-err-p "Max file size             100\n")
+              "parse-fsize-limit rejects single-column numeric row")
+         (chk (fsize-err-p "Max file size unlimited\n")
+              "parse-fsize-limit rejects single-column unlimited row")
+         (chk (fsize-err-p "Max file size             100                  100\n")
+              "parse-fsize-limit rejects missing units column")
+         (chk (fsize-err-p "Max file size             100                  garbage              bytes\n")
+              "parse-fsize-limit rejects garbage hard limit")
+         (chk (fsize-err-p "Max file size             100                  -1                   bytes\n")
+              "parse-fsize-limit rejects negative hard limit")
+         (chk (fsize-err-p "Max file size             100                  100                  blocks\n")
+              "parse-fsize-limit rejects non-bytes units")
+         (chk (fsize-err-p "Max file size             100                  100                  bytes extra\n")
+              "parse-fsize-limit rejects trailing token after bytes")
+         (chk (fsize-err-p "Max file size             100                  100                  bytes\r\n")
+              "parse-fsize-limit rejects CR before LF")
+         (chk (fsize-err-p (cat "Max file size             100                  100                  bytes\n"
+                                "Max file size             200                  200                  bytes\n"))
+              "parse-fsize-limit rejects duplicate rows")
+         (chk (fsize-err-p (cat "Max file size             100                  100                  bytes\n"
+                                " Max file size            200                  200                  bytes\n"))
+              "parse-fsize-limit rejects space-indented duplicate row after valid row")
+         (chk (fsize-err-p (cat "\tMax file size            200                  200                  bytes\n"
+                                "Max file size             100                  100                  bytes\n"))
+              "parse-fsize-limit rejects tab-indented duplicate row before valid row")
+         (chk (fsize-err-p (cat "Max file size             100                  100                  bytes\n"
+                                "  Max file size            200                  200                  bytes"))
+              "parse-fsize-limit rejects unterminated indented duplicate row")
+         (chk (fsize-err-p " Max file size            100                  100                  bytes\n")
+              "parse-fsize-limit rejects standalone indented row")
+         (chk (fsize-err-p (cat "Max file size\n"
+                                "Max file size             100                  100                  bytes\n"))
+              "parse-fsize-limit rejects malformed row before valid row")
+         (chk (fsize-err-p (cat "Max file size             100                  100                  bytes\n"
+                                "Max file size             unlimited "))
+              "parse-fsize-limit rejects truncated duplicate after valid row")
+         (chk (fsize-err-p "Max file size             4096                 10                   bytes\n")
+              "parse-fsize-limit rejects soft > hard (4096 > 10)")
+         (chk (fsize-err-p "Max file size             10000                7                    bytes\n")
+              "parse-fsize-limit rejects soft > hard (10000 > 7)")
+         (chk (fsize-err-p "Max file size             1                    0                    bytes\n")
+              "parse-fsize-limit rejects soft > hard (1 > 0)")
+         (chk (fsize-err-p "Max file size             18446744073709551614 18446744073709551613 bytes\n")
+              "parse-fsize-limit rejects equal-length soft > hard")
+         (chk (fsize-err-p "Max file size             unlimited            7                    bytes\n")
+              "parse-fsize-limit rejects unlimited soft with finite hard 7")
+         (chk (fsize-err-p "Max file size             unlimited            100                  bytes\n")
+              "parse-fsize-limit rejects unlimited soft with finite hard 100")
+         (chk (fsize-err-p "Max file size             unlimited            18446744073709551614 bytes\n")
+              "parse-fsize-limit rejects unlimited soft with u64_max-1 hard")
+         (chk (fsize-err-p "Max file size             18446744073709551615 unlimited            bytes\n")
+              "parse-fsize-limit rejects soft UINT64_MAX")
+         (chk (fsize-err-p "Max file size             999999999999999999999999999999 unlimited  bytes\n")
+              "parse-fsize-limit rejects soft >> UINT64_MAX")
+         (chk (fsize-err-p "Max file size             4096                 18446744073709551615 bytes\n")
+              "parse-fsize-limit rejects hard UINT64_MAX")
+         (chk (fsize-err-p "Max file size             4096                 999999999999999999999999999999 bytes\n")
+              "parse-fsize-limit rejects hard >> UINT64_MAX")
+         (chk (fsize-err-p "x Max file size           100                  100                  bytes\n")
+              "parse-fsize-limit requires exact line start")
+         (chk (fsize-err-p "Max file size             -1                   100                  bytes\n")
+              "parse-fsize-limit rejects negative")
+         (chk (fsize-err-p "") "parse-fsize-limit rejects empty input")))
+)

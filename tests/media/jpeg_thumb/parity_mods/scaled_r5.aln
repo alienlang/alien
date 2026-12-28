@@ -1,0 +1,101 @@
+;;; tests/media/jpeg_thumb/parity_mods/scaled_r5.aln -- Scaled R5 parity and compact budget checks.
+
+(module jpeg_thumb.parity_mods.scaled_r5
+  (export test-r5-scaled-parity test-compact-r5-budgets test-marker-state-changes check-r5-dims-sub check-lenient-errs! check-scaled-lenient-err-all)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-err check-work-err rep-byte bytes-of jpg-seg jpg-dri))
+  (import jpeg_thumb.fixtures :only (check-all! for-vals! u8-bytes make-test-jpeg build-custom-sof-jpeg))
+
+  ;; Checks lenient scaled decode rejections at all scales 1/2/4/8 across (variant tag) rows.
+  (defmacro check-lenient-errs! (lim &rest rows)
+    (let* ((ls `lim#)
+           (go (lambda (self xs)
+                 (if (null xs) nil
+                   (let ((r (car xs)))
+                     (cons `(check-scaled-lenient-err-all ,(car r) ,ls ,(cadr r))
+                           (self self (cdr xs))))))))
+      `(let ((,ls ,lim)) ,@(go go rows))))
+
+  ;; ===========================================================================
+  ;; Wave M1B & M1C R5 Scaled Parity, Skip-AC, DC Helpers, and Embedded Fixtures
+  ;; ===========================================================================
+
+  ;; Verifies R5 flt=16 modes 0..3 (1/1, 1/2, 1/4, 1/8) match forced-scalar SWAR path bit-exact AND match rem-work debit.
+  (def- check-r5-vs-sw-scale ((j str) (sc i64) (tag str)) -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (big-w 100000000)
+           (pr-hw (unwrap-ok (jth/jpeg-decode-scaled-work j sc lim big-w) (cat tag " hw")))
+           (spent-hw (fx- big-w (cdr pr-hw)))
+           ;; Tight budget leaves rw1 - scan-cost <= 18 < (len j), strictly forcing the scalar fallback path!
+           (tight-w (fx+ spent-hw 16))
+           (pr-sw (unwrap-ok (jth/jpeg-decode-scaled-work j sc lim tight-w) (cat tag " sw")))
+           (spent-sw (fx- tight-w (cdr pr-sw))))
+      (check-all!
+        ((fx>= spent-hw spent-sw) (cat tag " hw never overstates rem-work"))
+        ((fx<= (fx- spent-hw spent-sw) 2) (cat tag " hw/sw work debit within 2"))
+        ((equal (u8-bytes (img/image-bytes (car pr-hw))) (u8-bytes (img/image-bytes (car pr-sw))))
+         (cat tag " hw==sw bit-exact"))))
+    0)
+
+  ;; Loops over (w . h) dimensions verifying 1/1, 1/2, 1/4, and 1/8 R5 vs scalar parity for subsampling sub-sym.
+  (def check-r5-dims-sub ((sub-sym sym) (pfx str) (ds (list (pair i64 i64)))) -> i64 (!io)
+    (if (null ds)
+      0
+      (let* ((d (car ds)) (w (car d)) (h (cdr d))
+             (j (make-test-jpeg w h 3 sub-sym))
+             (tag (cat pfx (cat (str w) (cat "x" (str h))))))
+        (for-vals! sc (1 2 4 8) (check-r5-vs-sw-scale j sc (cat tag " 1/" (str sc))))
+        (check-r5-dims-sub sub-sym pfx (cdr ds)))))
+
+  ;; Tests R5 scaled 4:2:0 decode across mult-16 (64x48, 96x64) and odd non-mult-16 (17x19, 33x29, 97x65) dims at 1/1..1/8,
+  ;; and full-size grayscale.
+  (def test-r5-scaled-parity () -> i64 (!io)
+    (check-r5-vs-sw-scale (make-test-jpeg 33 29 1 'gray) 1 "gray 33x29 1/1")
+    (check-r5-dims-sub 'y420 "" '((17 . 19) (33 . 29) (64 . 48) (97 . 65))))
+
+  ;; Pins the exact budget on a compact header where the EOI charge exceeds the header size.
+  (def- check-compact-r5-budget ((decode (fn (i64) (res/Result (pair img/Image i64) str))) (tag str)) -> i64 (!io)
+    (let* ((budget 100000)
+           (spent (fx- budget (cdr (unwrap-ok (decode budget) tag))))
+           (exact (unwrap-ok (decode spent) (cat tag " exact budget"))))
+      (check (fx= (cdr exact) 0) (cat tag " spends the exact budget"))
+      (check-work-err (decode (fx- spent 1)) (cat tag " one unit short"))))
+
+  ;; Covers the direct grayscale, interleaved 4:2:0, and scaled 4:2:0 EOI budget guards.
+  (def test-compact-r5-budgets () -> i64 (!io)
+    (let ((gray (build-custom-sof-jpeg 192 32 16 1 1 1 1 1 1 1))
+          (y420 (build-custom-sof-jpeg 192 32 16 3 2 2 1 1 1 1))
+          (opts (jpg/jpeg-default-opts)) (lim (img/image-default-limits)))
+      (check-compact-r5-budget (lambda (work) (jpg/jpeg-decode-image-opts-work gray opts work)) "compact gray")
+      (check-compact-r5-budget (lambda (work) (jpg/jpeg-decode-image-opts-work y420 opts work)) "compact 4:2:0")
+      (check-compact-r5-budget (lambda (work) (jth/jpeg-decode-scaled-work y420 2 lim work)) "compact 4:2:0 1/2")))
+
+  ;; Parses the header of a compact 4:2:0 fixture with the given APP and DRI segments.
+  (def- compact-header-with ((segments str)) -> jpg/JpegHeader (!io)
+    (let ((j (build-custom-sof-jpeg 192 32 16 3 2 2 1 1 1 1)))
+      (car (unwrap-ok (jpg/jpeg-parse-header (cat (sub j 0 2) segments (sub j 2 (len j)))
+                                            32 16 393216 100000) "compact metadata header"))))
+
+  ;; A later DRI or Adobe segment replaces the previous value, and JFIF takes color precedence.
+  (def test-marker-state-changes () -> i64 (!io)
+    (let* ((dri (jpg-dri 4))
+           (adobe (cat "Adobe" (rep-byte 6 0)))
+           (rgb (jpg-seg 238 (cat adobe (bytes-byte 0))))
+           (ycc (jpg-seg 238 (cat adobe (bytes-byte 1))))
+           (jfif (jpg-seg 224 (cat "JFIF" (bytes-of '(0 1 1 0 0 1 0 1 0 0))))))
+      (check-all!
+        ((fx= (jpg/jpegheader-dri (compact-header-with dri)) 4) "DRI sets a restart interval")
+        ((fx= (jpg/jpegheader-dri (compact-header-with (cat dri (jpg-dri 0)))) 0) "DRI zero clears the restart interval")
+        ((eq (jpg/resolve-colorspace (compact-header-with (cat rgb ycc))) 'ycbcr) "Adobe transform changes to 1")
+        ((eq (jpg/resolve-colorspace (compact-header-with (cat rgb ycc rgb))) 'rgb) "Adobe transform returns to 0")
+        ((eq (jpg/resolve-colorspace (compact-header-with (cat rgb jfif))) 'ycbcr) "JFIF takes precedence over Adobe 0")))
+    0)
+
+  ;; Asserts lenient scaled decode rejects variant at all scales 1, 2, 4, and 8.
+  (def check-scaled-lenient-err-all ((variant str) (lim img/ImageLimits) (tag str)) -> i64 (!io)
+    (for-vals! sc (1 2 4 8) (check-err (jth/jpeg-decode-scaled-lenient variant sc lim) (cat "s" (str sc) " " tag)))
+    0)
+)

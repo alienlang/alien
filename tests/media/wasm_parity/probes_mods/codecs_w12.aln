@@ -1,0 +1,105 @@
+;;; tests/media/wasm_parity/probes_mods/codecs_w12.aln -- Wave 12 to 15 media and thumbnail probes.
+
+(module wasm_parity.probes_mods.codecs_w12
+  (export promoted-w12-probes)
+  (import wasm_parity.probes_mods.codecs_table :only (probe-table))
+  (import wasm_parity.probes_mods.fixtures :only (vp8-3x3-hex))
+
+  ;; Promoted Wave 12..14 probes (covering webp_anim_enc_geom, webp_anim_enc, media_meta_geom, media_meta, media_tile_geom, media_tile, png_rows, jpeg_thumb, webp_vp8_tile, row_sample, webp_rows).
+  (def promoted-w12-probes () -> (list (list str))
+    (probe-table
+      (probe "w12_webp_anim_enc" ((result res) (image img) (webp w) (webp_anim_enc_geom waeg) (webp_anim_enc wae))
+        (cat "(let* ((g (cat (if (waeg/anim-dims-ok? 4 4 16 16 64) \"1\" \"0\") \":\" "
+             "(if (waeg/anim-rect-ok? 4 4 0 0 4 4) \"1\" \"0\") \":\" "
+             "(str (waeg/anim-riff-chunk-size 13)))) "
+             "(im0 (match (img/image-make 4 4 4 8 (u8-vec-make 64 200)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(im1 (match (img/image-make 4 4 4 8 (u8-vec-make 64 100)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(fs (list (wae/make-animframespec im0 0 0 50 nil nil nil 75) "
+             "(wae/make-animframespec im1 0 0 60 nil nil nil 75))) "
+             "(r (match (wae/webp-encode-anim fs (wae/webp-anim-enc-default-opts 4 4)) "
+             "((res/Err e) e) "
+             "((res/Ok enc) (match (w/webp-decode-anim enc (w/webp-anim-default-limits)) "
+             "((res/Err e) e) "
+             "((res/Ok an) (cat (str (len enc)) \":\" (str (len (w/webpanimation-frames an))) \":\" (psha enc)))))))) "
+             "(cat g \"|\" r))")
+        "3d052cebb4a2d6d27acacb3a57b22505c56e6e356cea212ec85a2d966ef901e4")
+      (probe "w12_media_meta" ((result res) (image img) (png p) (media_meta_geom mmg) (media_meta mm))
+        (cat "(let* ((g (cat (if (mmg/meta-icc-seq-ok? 1 2) \"1\" \"0\") \":\" "
+             "(if (mmg/meta-jpeg-seg-len-ok? 100 14) \"1\" \"0\"))) "
+             "(im (match (img/image-make-cs 2 2 3 8 'rgb (u8-vec-make 12 80)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(r (match (p/png-encode im) ((res/Err e) e) "
+             "((res/Ok enc) (let ((m (mm/make-mediameta nil nil \"<xmp>w12</xmp>\"))) "
+             "(match (mm/media-inject-meta enc m 'verbatim (mm/meta-default-limits)) ((res/Err e) e) "
+             "((res/Ok inj) (match (mm/media-extract-meta inj (mm/meta-default-limits)) ((res/Err e) e) "
+             "((res/Ok ex) (let ((x (mm/mediameta-xmp ex))) (cat (str (len inj)) \":\" (if (null x) \"\" x)))))))))))) "
+             "(cat g \"|\" r))")
+        "e5c28e45b37826a8cfe937f11a51e15f8eb7924de311307a3ac8ed5cc3156b7a")
+      (probe "w12_media_tile" ((result res) (image img) (png p) (media_frame mf) (media_tile_geom mtg) (media_tile mt))
+        (cat "(let* ((g (cat (if (mtg/roi-valid? 4 4 1 1 2 2) \"1\" \"0\") \":\" "
+             "(str (mtg/strip-height-for 10 8 4)) \":\" "
+             "(if (mtg/tile-png-work-mem-ok? 4 4 1 1048576) \"1\" \"0\"))) "
+             "(im (match (img/image-make 4 4 4 8 (u8-vec-make 64 155)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(r (match (p/png-encode im) ((res/Err e) e) "
+             "((res/Ok enc) (match (mt/media-probe enc (mt/tile-default-limits)) ((res/Err e) e) "
+             "((res/Ok pr) (match (mt/media-decode-region enc 1 1 2 2 (mt/tile-default-limits)) ((res/Err e) e) "
+             "((res/Ok fr) (let ((b (mf/frame-buffer fr 0))) "
+             "(cat (str (mt/mediaprobe-width pr)) \"x\" (str (mt/mediaprobe-height pr)) \":\" "
+             "(str (mf/frame-width fr)) \"x\" (str (mf/frame-height fr)) \":\" "
+             "(psha (bytes-from-tvec b 0 (u8-vec-len b))))))))))))) "
+             "(cat g \"|\" r))")
+        "7e616b35808892e5004f09015240d6eed2f1c6bcafc64008674452b80bbbf4a4")
+      ;; Wasm has no inflate kernel, so this runs the plain inflate step.
+      (probe "w13_png_rows" ((result res) (image img) (png p) (png_rows pr))
+        (cat "(let* ((v0 (u8-vec-make 9216 7)) (v1 (u8-vec-copy-str v0 100 (cat (sha256 \"a\") (sha256 \"b\") (sha256 \"a\")))) "
+             "(v2 (u8-vec-copy-str v1 4000 (cat (sha256 \"c\") (sha256 \"d\") (sha256 \"e\")))) "
+             "(im (match (img/image-make 64 48 3 8 (u8-vec-copy v2 6000 v2 90 3000)) ((res/Ok x) x) ((res/Err e) (error e))))) "
+             "(match (p/png-encode im) ((res/Err e) e) ((res/Ok enc) "
+             "(match (pr/png-rows-thumb enc (img/image-default-limits) 21 28 6 1000000) ((res/Err e) e) "
+             "((res/Ok b) (cat (str (u8-vec-len b)) \":\" (psha (bytes-from-tvec b 0 (u8-vec-len b)))))))))")
+        "5b7bd04dd42bbd7fb6f6933ebbb0c3e3f8ad3af0eca7c9ada818aefa8e37de77")
+      (probe "w13_jpeg_thumb" ((result res) (image img) (jpeg_enc je) (jpeg_thumb_geom jtg) (jpeg_thumb jth))
+        (cat "(let* ((g (cat (if (jtg/jpeg-scale-ok? 4) \"1\" \"0\") \":\" (str (jtg/jpeg-scaled-dim 17 2)) \":\" "
+             "(str (jtg/jpeg-choose-scale 4000 3000 6 t 200 200)) \":\" (str (jth/scaled-stride4 5 2)))) "
+             "(im (match (img/image-make 16 12 3 8 (u8-vec-make 576 120)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(r (match (je/jpeg-encode im 85) ((res/Err e) e) "
+             "((res/Ok enc) (match (jth/jpeg-decode-scaled enc 2 (img/image-default-limits)) ((res/Err e) e) "
+             "((res/Ok dec) (cat (str (img/image-width dec)) \"x\" (str (img/image-height dec)) \":\" "
+             "(str (img/image-byte-at dec 0))))))))) "
+             "(cat g \"|\" r))")
+        "174541712dc3662278cd7c8fbbd656370725bf8ed9644c77348b5ddb3ef182de")
+      (probe-hex "w14_webp_vp8_tile" ((result res) (webp_vp8_decode vd) (webp_vp8_tile vt))
+        (cat "(let* ((raw (phex-dec \"" (vp8-3x3-hex) "\")) "
+             "(r1 (match (vt/vp8-decode-yuv-prefix raw 20 90 1 t 100000) ((res/Err e) e) "
+             "((res/Ok p) (let ((y (vd/vp8yuv-y (car p)))) (cat (str (vd/vp8yuv-width (car p))) \"x\" (str (vd/vp8yuv-height (car p))) \":\" (str (cdr p)) \":\" (psha (bytes-from-tvec y 0 (u8-vec-len y)))))))) "
+             "(r2 (match (vt/vp8-decode-yuv-prefix raw 20 90 1 t 10) ((res/Ok _) \"bad\") ((res/Err e) e)))) "
+             "(cat r1 \"|\" r2))")
+        "d6ba40d7409f3231097a6a69fdf191f0b25cb2f48a47ac767e4e3a5b4c51422b")
+      ;; Lossy and lossless WebP thumbnails under limits that only decoding from rows meets, and three 10x10 pictures (VP8L without and with
+      ;; color cache, lossless alpha) with a match of 4,096 pixels, which is an error and no trap.
+      (probe-hex "w15_webp_rows" ((result res) (image img) (webp_vp8_enc ve) (webp_lossless wl) (media_frame mf) (media_tile mt) (row_sample rs))
+        (cat "(let* ((h (psha \"rows\")) (px (u8-vec-copy-str (u8-vec-copy-str (u8-vec-copy-str (u8-vec-make 14700 120) 90 h) 5000 h) 9000 h)) "
+             "(im (match (img/image-make-cs 70 70 3 8 'rgb px) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(qx (u8-vec-copy-str (u8-vec-copy-str (u8-vec-make 19600 120) 90 h) 9000 h)) "
+             "(iq (match (img/image-make 70 70 4 8 qx) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(a (match (ve/webp-encode-vp8 im 40) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(b (match (wl/webp-lossless-encode iq) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(la (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 80000 536870912 nil)) "
+             "(lb (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 300000 536870912 nil)) "
+             "(ra (match (mt/media-decode-thumbnail a 16 16 nil la) ((res/Err e) e) ((res/Ok f) (psha (bytes-from-tvec (mf/frame-buffer f 0) 0 1024))))) "
+             "(rb (match (mt/media-decode-thumbnail b 16 16 nil lb) ((res/Err e) e) ((res/Ok f) (psha (bytes-from-tvec (mf/frame-buffer f 0) 0 1024))))) "
+             "(er (lambda ((l mt/TileLimits) (f str)) -> str (match (mt/media-decode-thumbnail f 16 16 nil l) ((res/Err e) e) ((res/Ok _) \"no error\"))))) "
+             "(cat (str (rs/row-taps-size (rs/row-sample-plan 70 70 16 16 1 0 4 4))) \":\" ra \"|\" rb \"|\" (funcall er lb (phex-dec \""
+             "524946468c000000574542505650384c800000002f094002109040000000245555555555555555555555555555555555555555555555555555555555"
+             "55555555555555555555555555555555555555555555555555555555555555555555350003c017a509fd6f83ecffff31000000000000000000000000"
+             "00000000000000000000000000000000000000000000000000000000"
+             "\")) \"|\" (funcall er lb (phex-dec \""
+             "5249464666000000574542505650384c590000002f094002100609040000405255555555555555555555555555555555555555555555555555555555"
+             "5555555555555555555555555555555555555555555555555555555555555555555555033000d8456942ffdb20fbef7f0c00"
+             "\")) \"|\" (funcall er (mt/tile-default-limits) (phex-dec \""
+             "52494646e400000057454250565038580a00000010000000090000090000414c50487d00000001060904000040525555555555555555555555555555"
+             "55555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555033000d8456942ffdb20fb"
+             "ef7f0c0000000000000000000000000000000000000000000000000000000000000000000000000000000000565038203f0000003001009d012a0a00"
+             "0a00000080258c00037000feeb5915afffbc4f3c4c816a6d3808a4ca0936695899afbeffff6bc3b78852c9966f75e6b232be0c283743f800"
+             "\"))))")
+        "c93ed8a0c8a142e7512116d47f5559ec3f482af6f27d20930cf42b57a3484b3d")))
+)
