@@ -824,21 +824,8 @@ jobs:
         run: |
           set -eu
           export PATH="$PWD/build:$PATH"
-          for mod in \
-            lib/dw/htap_delta.aln \
-            lib/dw/aql_exec_mods/aql_exec_ext.aln \
-            lib/dw/column.aln \
-            lib/dw/aql_exec_mods/aql_exec_agg.aln \
-            lib/db/store.aln \
-            lib/db/dw_htap_delta.aln \
-            lib/dw/aql_exec_mods/aql_exec_util.aln \
-            lib/dw/format_core.aln \
-            lib/dw/exec_agg.aln \
-            lib/dw/codec_parquet.aln; do
-            build/alien --lib-dir lib --file "$mod" -O2 --check-only --opt-notes --fail-on-opt-fallback >/dev/null
-            build/alien --lib-dir lib --target aarch64-linux --file "$mod" -O2 --check-only --opt-notes --fail-on-opt-fallback >/dev/null
-            echo "[PASS] @opt-hot x86-64 + aarch64: $mod"
-          done
+          build/alien-run --lib-dir lib tools/ci/check_opt_hot.aln --self-test
+          build/alien-run --lib-dir lib tools/ci/check_opt_hot.aln --jobs 4
 
       - name: Upload Perf Guard quick report
         if: always()
