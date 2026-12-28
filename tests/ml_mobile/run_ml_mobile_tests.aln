@@ -189,14 +189,32 @@
     ((s/ends-with (car paths) suffix) (cons (car paths) (with-suffix (cdr paths) suffix)))
     (t (with-suffix (cdr paths) suffix))))
 
-;; The manifest suite: the structured audit of tools/scripts/check-test-hygiene.aln (--only-ml-mobile), the
-;; single definition of the manifest rules: every file mapped once, the registry equal to suite-ids, and every
-;; suite really using the files mapped to it. Returns the failure count.
-(def- run-manifest () -> i64 (!io !fs-ro !exec)
+;; Read the runner's Typed Alien-S fmt and size declarations, rejecting any malformed entry.
+(def- typed-source-checks ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (s/sort-strings acc)
+    (let* ((prefix "# source-checks:") (line (s/trim (car lines))))
+      (if (s/starts-with line prefix)
+        (let ((fields (s/split-ws (sub line (len prefix) (len line)))))
+          (if (and (fx= (len fields) 2) (equal (cadr fields) "fmt,size"))
+            (typed-source-checks (cdr lines) (cons (car fields) acc))
+            (error (cat "invalid source-checks entry: " line))))
+        (typed-source-checks (cdr lines) acc)))))
+
+;; Ensure every manifested .als file is in both source checks and every declaration names an owned file.
+(def- check-typed-source-manifest () -> i64 (!io !fs-ro !try)
+  (let* ((manifest (read-file "tests/ml_mobile/manifest.txt"))
+         (declared (typed-source-checks (s/split-lines manifest) nil))
+         (paths (with-suffix (walk-dirs (list "lib/ml_mobile" "tests/ml_mobile")) ".als")))
+    (if (equal declared paths)
+      (progn (print (cat "[PASS] ml_mobile manifest fmt,size: " (string-join paths ", "))) 0)
+      (progn (print-err (cat "[FAIL] manifest source-checks: expected " (string-join paths ", "))) 1))))
+
+;; Audit the execution mappings with the shared checker and validate the runner's .als source checks.
+(def- run-manifest () -> i64 (!io !fs-ro !exec !try)
   (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/acr" "tools/scripts/check-test-hygiene.aln"
                               "--only-ml-mobile") "")))
     (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] ml_mobile manifest"))
-      (progn (print (s/trim (at r 1))) 0)
+      (progn (print (s/trim (at r 1))) (check-typed-source-manifest))
       (progn (print-err (cat "[FAIL] manifest: " (cat (at r 1) (at r 2)))) 1))))
 
 ;; Keep the pure, formatter and size suites in sync for flat freestanding leaves.
@@ -296,15 +314,19 @@
         (progn (print (cat "[PASS] strict build (" (cat caps (cat ") " m)))) (pure-loop (cdr mods) dir fails))
         (progn (print-err (cat "[FAIL] strict build " (cat m (cat ": " (at r 2))))) (pure-loop (cdr mods) dir (fx+ fails 1)))))))
 
-;; The fmt suite: alien-fmt --check on every .aln this program owns. Returns the failure count.
+;; Select both Alien source dialects from the files owned by this runner.
+(def- alien-sources ((paths (list str))) -> (list str)
+  (append (with-suffix paths ".aln") (with-suffix paths ".als")))
+
+;; Run alien-fmt --check on both dialects, including flat modules.
 (def- run-fmt () -> i64 (!io !fs-ro !exec !try)
   (if (not (sh/exec-p "build/alien-fmt"))
     (progn (print "[SKIP] alien-fmt --check: build/alien-fmt not found") 0)
-    (let* ((files (append (with-suffix (walk-dirs (owned-dirs)) ".aln")
+    (let* ((files (append (alien-sources (walk-dirs (owned-dirs)))
                           (flat-modules)))
            (r (sh/exec-cmd (cons "build/alien-fmt" (cons "--check" files)) "")))
       (if (fx= (at r 0) 0)
-        (progn (print (cat "[PASS] alien-fmt --check: " (cat (str (len files)) " owned .aln files"))) 0)
+        (progn (print (cat "[PASS] alien-fmt --check: " (cat (str (len files)) " owned .aln and .als files"))) 0)
         (progn (print-err (cat "[FAIL] alien-fmt --check: " (cat (at r 1) (at r 2)))) 1)))))
 
 ;; The index just past the end of line from i (the newline itself is left for the caller to count).
@@ -503,7 +525,7 @@
          (lines (s/split-lines text))
          (c (or (s/ends-with path ".c") (s/ends-with path ".h") (s/ends-with path ".m")
                 (s/ends-with path ".cpp") (s/ends-with path ".metal")))
-         (fn-cap (or c (and (s/ends-with path ".aln")
+         (fn-cap (or c (and (or (s/ends-with path ".aln") (s/ends-with path ".als"))
                             (or (not (s/starts-with path "lib/"))
                                 (s/starts-with path "lib/ml_mobile_")))))
          (lf (cond
@@ -530,15 +552,13 @@
 ;; whose two-line declaration makes it 152, with an unmatched { inside an #if 0 block that the compiler never
 ;; sees; a 151-line method nested in a module's impl; and a source whose live braces do not balance, which
 ;; must fail closed. Returns the failure count.
-(def- size-canaries ((dir str)) -> i64 (!io !fs !fs-ro)
-  (let* ((cpath (cat dir "/canary_next_line_brace.c"))
-         (apath (cat dir "/canary_nested.aln"))
-         (_ (write-file cpath (cat "static int f(int x,\n             int y)\n{\n#if 0\n    if (x) {\n#endif\n"
-                                    (cat (filler 144 "    x += " ";\n") "    return x + y;\n}\nint g(void) { return 0; }\n"))))
-         (_ (write-file apath (cat "(module m\n  (export f)\n  (impl Thing\n    ;; f\n    (def f ((x i64)) -> i64\n      (fx+ x\n"
-                                    (cat (filler 149 "        " "\n") "        0))))\n"))))
-         (cl (c-measure (read-file cpath)))
-         (al (aln-longest (read-file apath) 0 (len (read-file apath)) 1 0 -1 -1 (cons 0 0)))
+(def- size-canaries () -> i64 !io
+  (let* ((csrc (cat "static int f(int x,\n             int y)\n{\n#if 0\n    if (x) {\n#endif\n"
+                    (filler 144 "    x += " ";\n") "    return x + y;\n}\nint g(void) { return 0; }\n"))
+         (asrc (cat "(module m\n  (export f)\n  (impl Thing\n    ;; f\n    (def f ((x i64)) -> i64\n      (fx+ x\n"
+                    (filler 149 "        " "\n") "        0))))\n"))
+         (cl (c-measure csrc))
+         (al (aln-longest asrc 0 (len asrc) 1 0 -1 -1 (cons 0 0)))
          (unbalanced (c-measure "int f(void) {\n    if (1) {\n    return 0;\n}\n"))
          (live (c-measure (cat "#if 0 || 1\nstatic int h(int x)\n{\n" (cat (filler 149 "    x += " ";\n") "    return x;\n}\n#endif\n"))))
          (live2 (c-measure (cat "#if 0 /* note */ || 1\nstatic int h(int x)\n{\n" (cat (filler 149 "    x += " ";\n") "    return x;\n}\n#endif\n"))))
@@ -569,11 +589,11 @@
 
 ;; The size suite over every owned source (lib/ function caps are Phase 0's), after its canaries. Returns the
 ;; failure count.
-(def- run-size ((dir str)) -> i64 (!io !fs !fs-ro !try)
-  (let* ((canary-fails (size-canaries dir))
+(def- run-size () -> i64 (!io !fs-ro !try)
+  (let* ((canary-fails (size-canaries))
          (files (append (flat-modules)
                         (walk-dirs (owned-dirs))))
-         (srcs (append (with-suffix files ".aln") (append (with-suffix files ".c") (append (with-suffix files ".h")
+         (srcs (append (alien-sources files) (append (with-suffix files ".c") (append (with-suffix files ".h")
                        (append (with-suffix files ".m") (append (with-suffix files ".cpp") (with-suffix files ".metal")))))))
          (fails (fx+ canary-fails (size-loop srcs 0))))
     (if (fx= fails 0)
@@ -592,7 +612,7 @@
                  ((equal id "manifest") (run-manifest))
                  ((equal id "pure") (run-pure dir))
                  ((equal id "fmt") (run-fmt))
-                 ((equal id "size") (run-size dir))
+                 ((equal id "size") (run-size))
                  (t (progn (print-err (cat "[FAIL] no in-process suite " id)) 1)))))
     (if (fx= fails 0) 0 1)))
 

@@ -39,14 +39,14 @@
   (extern-c x-calloc "calloc" ((nm u64) (sz u64)) -> c-ptr)
   (extern-c x-free "free" ((p c-ptr)) -> void)
   (extern-c x-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
-  (extern-c x-fmaf "msl_c_fmaf" ((a u32) (b u32) (c u32)) -> u32)
+  (extern-c x-fmaf "fmaf" ((a f32) (b f32) (c f32)) -> f32)
   (extern-c x-div-strict "msl_c_div_strict" ((a u32) (b u32)) -> u32)
-  (extern-c x-sqrt-f32 "msl_c_sqrt_f32" ((x u32)) -> u32)
+  (extern-c x-sqrt-f32 "ampk_math_e10_sqrt_f32" ((x f32)) -> f32)
   (extern-c x-f32-to-f16 "msl_c_f32_to_f16" ((u u32)) -> u32)
   (extern-c x-f16-to-f32 "msl_c_f16_to_f32" ((h u32)) -> u32)
   (extern-c x-silu-f32 "msl_c_silu_f32" ((u u32)) -> u32)
-  (extern-c x-gelu-f32 "msl_c_gelu_f32" ((u u32) (v u32)) -> u32)
-  (extern-c x-expdiff-f32 "msl_c_expdiff_f32" ((a u32) (b u32)) -> u32)
+  (extern-c x-gelu-f32 "ampk_math_e10_gelu_f32" ((u f32) (v i64)) -> f32)
+  (extern-c x-expdiff-f32 "ampk_math_e10_expdiff_f32" ((a f32) (b f32)) -> f32)
   (extern-c x-fmax "msl_c_fmax" ((a u32) (b u32)) -> u32)
   (extern-c x-sum-f32 "msl_c_sum_f32" ((p c-ptr) (n u64)) -> u32)
   (extern-c x-sum-sq-f32 "msl_c_sum_sq_f32" ((p c-ptr) (n u64)) -> u32)
@@ -79,11 +79,11 @@
   ;; Compare n bytes at a and b (0 when equal).
   (def c-memcmp ((a int) (b int) (n i64)) -> i64 !ffi (if (fx> n 0) (x-memcmp a b n) 0))
   ;; Strict std::fmaf on binary32 bit patterns.
-  (def c-fmaf ((a i64) (b i64) (c i64)) -> i64 !ffi (x-fmaf a b c))
+  (def c-fmaf ((a i64) (b i64) (c i64)) -> i64 !ffi (f64->f32-bits (x-fmaf (f32-bits->f64 a) (f32-bits->f64 b) (f32-bits->f64 c))))
   ;; Strict volatile binary32 division on bit patterns.
   (def c-div-strict ((a i64) (b i64)) -> i64 !ffi (x-div-strict a b))
   ;; Strict ampk_sqrt_f32 on binary32 bits.
-  (def c-sqrt-f32 ((x i64)) -> i64 !ffi (x-sqrt-f32 x))
+  (def c-sqrt-f32 ((x i64)) -> i64 !ffi (f64->f32-bits (x-sqrt-f32 (f32-bits->f64 x))))
   ;; Convert binary32 bits to IEEE binary16 bits via production ampk_f32_to_f16.
   (def c-f32-to-f16 ((u i64)) -> i64 !ffi (x-f32-to-f16 u))
   ;; Convert IEEE binary16 bits to binary32 bits.
@@ -91,9 +91,9 @@
   ;; Strict ampk_silu_f32 on binary32 bits.
   (def c-silu-f32 ((u i64)) -> i64 !ffi (x-silu-f32 u))
   ;; Strict ampk_gelu_f32 on binary32 bits and variant v.
-  (def c-gelu-f32 ((u i64) (v i64)) -> i64 !ffi (x-gelu-f32 u v))
+  (def c-gelu-f32 ((u i64) (v i64)) -> i64 !ffi (f64->f32-bits (x-gelu-f32 (f32-bits->f64 u) v)))
   ;; Strict ampk_expdiff_f32 on binary32 bits.
-  (def c-expdiff-f32 ((a i64) (b i64)) -> i64 !ffi (x-expdiff-f32 a b))
+  (def c-expdiff-f32 ((a i64) (b i64)) -> i64 !ffi (f64->f32-bits (x-expdiff-f32 (f32-bits->f64 a) (f32-bits->f64 b))))
   ;; Strict ampk_fmax on binary32 bits.
   (def c-fmax ((a i64) (b i64)) -> i64 !ffi (x-fmax a b))
   ;; Strict ampk_sum_f32 returning binary32 bits.

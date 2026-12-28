@@ -4,6 +4,7 @@
 ;;; Sections 6.3, 7.11, 8.4 and 10.2).
 ;;; Usage: test_metal_emu.aln [--fast|--full] SCRATCH_DIR
 
+(import msl_instrument :as inst)
 (import sh :as sh)
 (import str :as s)
 (import mlm_abi_check :as abi)
@@ -12,10 +13,11 @@
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "emu" (list "tests/ml_mobile/msl_emu_bridge.cpp"))
-        (cons "ftz" (list "tests/ml_mobile/msl_ftz_bridge.cpp"))
-        (cons "mxcsr" (list "tests/ml_mobile/msl_mxcsr_bridge.cpp"))
         (cons "tg-hdr" (list "tests/ml_mobile/msl/msl_tg_rt.h"))
+        (cons "ftz-leaf" (list "tests/ml_mobile/msl/msl_ftz.als"))
+        (cons "barrier-leaf" (list "tests/ml_mobile/msl/msl_barrier.als"))
         (cons "kernels-hdr" (list "tests/ml_mobile/msl/msl_kernels.h"))
+        (cons "dump-aln" (list "tests/ml_mobile/msl/rt_msl_dump.aln"))
         (cons "emu-aln" (list "tests/ml_mobile/msl/rt_msl_cpu_emu.aln"))
         (cons "ftz-aln" (list "tests/ml_mobile/msl/rt_msl_ftz_emu.aln"))
         (cons "mxcsr-aln" (list "tests/ml_mobile/msl/rt_msl_mxcsr_smoke.aln"))
@@ -158,7 +160,7 @@
        0))))
 
 ;; Dump verbatim ampk_metal_msl_source() to k.metal and run Pure-Alien freshness/hash/fma/sqrt audits.
-(def- run-dump-audit ((cxx str) (cc str) (dir str) (kpath str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-dump-audit ((cc str) (dir str) (kpath str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((co (compile-c-list cc (audit-c-srcs) dir "aud" 0 nil))
          (mobj (cat dir "/aud_metal_meta_native.o"))
          (m3obj (cat dir "/aud_metal_e3_native.o"))
@@ -167,18 +169,37 @@
                 (vec 1 "" "c compile failed")))
          (mfs3 (if (fx= (at mfs 0) 0) (tc/build-metal-e3-obj (tc/host-alien-target) m3obj) mfs))
          (e10r (if (fx= (at mfs3 0) 0) (tc/build-e10-leaves (tc/host-alien-target) "text" dir) (cons mfs3 nil)))
+         (storage (cat dir "/msl_storage.o"))
+         (driver (cat dir "/msl_dump.o"))
          (dump-bin (cat dir "/emu_dump"))
-         (b (if (and (car co) (fx= (at (car e10r) 0) 0))
-              (sh/exec-cmd (cons cxx (append (list "-std=c++17" "-O2" "-DAMPK_EMU_DUMP" "-Wall" "-Wextra"
-                                                   "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" (input-of "emu") mobj m3obj)
-                                             (tc/runtime-leaves (input-of "open-native") (tc/host-alien-target) dir nil)
-                                             (append (cdr e10r) (append (cdr co) (list "-o" dump-bin))))) "")
-              (vec 1 "" (at (car e10r) 2)))))
+         (hdr "ext/ml_mobile/include/ampk_metal_msl.h")
+         (storage-c (sh/exec-cmd (list cc "-std=c11" "-DAMPK_METAL_MSL_DEFINE_STORAGE"
+                                       "-include" hdr "-x" "c" "-c" "/dev/null" "-o" storage) ""))
+         (pins (sh/exec-cmd (list cc "-E" "-P" "-include" hdr "-x" "c" "-")
+                            "ampk_msl_pins AMPK_METAL_MSL_LEN AMPK_METAL_MSL_XXH64\n"))
+         (driver-c (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
+                                      "--caps" "ffi,io" "--target" (tc/host-alien-target)
+                                      "--file" (input-of "dump-aln") "--out-obj" driver) ""))
+         (b (cond
+              ((not (car co)) (vec 1 "" "C runtime compilation failed"))
+              ((not (fx= (at (car e10r) 0) 0)) (car e10r))
+              ((not (fx= (at storage-c 0) 0)) storage-c)
+              ((not (fx= (at pins 0) 0)) pins)
+              ((not (fx= (at driver-c 0) 0)) driver-c)
+              (t
+               (sh/exec-cmd (append (list cc storage driver mobj m3obj)
+                                    (tc/runtime-leaves (input-of "open-native") (tc/host-alien-target) dir nil)
+                                    (cdr e10r) (cdr co) (tc/host-link-libs) (list "-lm" "-o" dump-bin)) "")))))
     (if (not (fx= (at b 0) 0))
       (progn (print-err (cat "[FAIL] metal msl freshness build: " (at b 2))) 1)
       (let ((r (sh/exec-cmd (list dump-bin kpath) "")))
         (if (fx= (at r 0) 0)
-          (audit-dumped-msl kpath "ext/ml_mobile/ampk_metal_kernels.metal" (at r 1))
+          (let* ((tokens (s/split-ws (cadr (s/split-str (at pins 1) "ampk_msl_pins"))))
+                 (sz (car tokens))
+                 (hash (cadr tokens)))
+            (audit-dumped-msl kpath "ext/ml_mobile/ampk_metal_kernels.metal"
+                              (cat (s/trim (at r 1)) " " (sub sz 0 (fx- (len sz) 1))
+                                   " " (sub hash 2 (fx- (len hash) 3)))))
           (progn (print-err (cat "[FAIL] metal msl dump: " (cat (at r 1) (at r 2)))) 1))))))
 
 ;; Compile one Pure-Alien MSL conformance driver to a host object file.
@@ -186,11 +207,81 @@
   (if (equal tgt "")
     (vec 1 "" "unsupported host alien target")
     (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
-                       "--caps" "ffi,io" "--target" tgt "--file" src "--out-obj" out) "")))
+                       "--caps" (if (equal src (input-of "mxcsr-aln")) "ffi,io,actors" "ffi,io")
+                       "--target" tgt "--file" src "--out-obj" out) "")))
+
+;; Compile a native test leaf and emit the header included by the C++ instantiation.
+(def- compile-msl-leaf ((src str) (obj str) (hdr str)) -> (vec any) (!io !exec)
+  (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir"
+                     "--target" (tc/host-alien-target) "--file" src "--out-obj" obj "--emit-header" hdr) ""))
+
+;; Build each native leaf once for this suite invocation.
+(def- prepare-leaves ((dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((barrier (compile-msl-leaf (input-of "barrier-leaf") (cat dir "/msl_barrier_native.o")
+                                   (cat dir "/msl_barrier_native.h")))
+         (ftz (if (fx= (at barrier 0) 0)
+                (compile-msl-leaf (input-of "ftz-leaf") (cat dir "/msl_ftz_native.o")
+                                  (cat dir "/msl_ftz_native.h"))
+                barrier)))
+    (if (fx= (at ftz 0) 0) 0
+      (progn (print-err (cat "[FAIL] FTZ native leaf: " (at ftz 2))) 1))))
+
+;; The mutations must fail for their policy violation even with valid arithmetic elsewhere.
+(def- check-instrumenter ((canary str)) -> bool (!io !try)
+  (let* ((valid "float good(float x) { return x * x; }")
+         (cases (list (cons (cat valid " float bad(float x) { return x*0.5; }") "non-binary32 floating literal")
+                      (cons (cat valid " float bad(float x) { volatile float y = x; return y; }") "unsupported type or qualifier near volatile")
+                      (cons (cat valid " float bad(float x) { return sin(x); }") "call outside shader allowlist near sin")
+                      (cons (cat valid " float bad(float x) { return x / x; }") "unsupported floating operation")
+                      (cons (cat valid " float bad(float x) { return x * ; }") "unsupported expression")
+                      (cons "float identity(float x) { return x; }" "zero instrumented binary32 operations before canary"))))
+    (check-rejections cases (cat valid "\n" canary))))
+
+;; Check each reason so a broken parser cannot pass the negative tests by rejecting everything.
+(def- check-rejections ((cases (list (pair str str))) (canary str)) -> bool (!io !try)
+  (if (null cases) t
+    (let* ((case (car cases))
+           (r (xa-try (lambda () (inst/instrument (car case) canary))))
+           (expected (cdr case)))
+      (if (and (not (eq (at r 0) 'ok)) (s/contains (str (at r 1)) expected))
+        (progn (print (cat "[PASS] FTZ instrumenter rejected " expected))
+               (check-rejections (cdr cases) canary))
+        (progn (print-err (cat "[FAIL] FTZ instrumenter expected rejection: " expected)) nil)))))
+
+;; Expand macros for the compiler that will build this shader, then rewrite in Alien.
+(def- instrument-msl ((cxx (? str)) (kpath str) (dst str) (canary str)) -> i64 (!io !fs !exec !try)
+  (if (null cxx) 0
+    (instrument-host-shader cxx kpath dst canary)))
+
+;; The host compiler supplies tokens only; the Alien parser checks every expression.
+(def- instrument-host-shader ((cxx str) (kpath str) (dst str) (canary str)) -> i64 (!io !fs !exec !try)
+  (let* ((pp (sh/exec-cmd (list cxx "-E" "-P" "-x" "c++" "-DAMPK_METAL_ABI_H"
+                                "-Ddevice=" "-Dthread=" "-Dconstant=" "-Dkernel=" kpath) "")))
+    (cond
+      ((not (fx= (at pp 0) 0))
+       (print-err (cat "[FAIL] FTZ shader preprocessing: " (at pp 2))) 1)
+      (t
+       (let* ((raw (s/trim (at pp 1)))
+              (pragmas "#pragma STDC FP_CONTRACT OFF\n#pragma clang fp contract(off)\n")
+              (src (if (s/starts-with raw pragmas) (sub raw (len pragmas) (len raw)) raw))
+              (r (xa-try (lambda () (inst/instrument src canary)))))
+         (if (eq (at r 0) 'ok)
+           (progn (write-file dst (at r 1)) 0)
+           (progn (print-err (cat "[FAIL] FTZ shader instrumentation: " (str (at r 1)))) 1)))))))
+
+;; Check the copy canary and produce the audited shader for each available compiler.
+(def- prepare-ftz-shaders ((cxx str) (clxx (? str)) (gxx (? str)) (kpath str) (cl-out str) (gc-out str))
+  -> i64 (!io !fs !exec !try)
+  (let ((copy (sh/exec-cmd (list cxx "-E" "-P" "-x" "c++" "-DMSL_COPY_CANARY" (input-of "kernels-hdr")) "")))
+    (cond
+      ((not (fx= (at copy 0) 0)) (print-err (cat "[FAIL] FTZ canary preprocessing: " (at copy 2))) 1)
+      ((not (check-instrumenter (at copy 1))) 1)
+      (t (fx+ (instrument-msl clxx kpath cl-out (at copy 1))
+              (instrument-msl gxx kpath gc-out (at copy 1)))))))
 
 ;; Build one Pure-Alien + thin C++17 MSL bridge binary (dir/bin_TAG) with one C/C++ compiler pair; returns the
 ;; build result #(rc out err).
-(def- build-msl-bin ((cxx str) (cc str) (bridge str) (aln-o str) (extra (list str)) (kpath str) (dir str) (tag str))
+(def- build-msl-bin ((cxx str) (cc str) (aln-o str) (extra (list str)) (kpath str) (dir str) (tag str))
   -> (vec any) (!io !fs-ro !exec)
   (let* ((sc-obj (cat dir (cat "/scalar_" (cat tag ".o"))))
          (c1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
@@ -199,19 +290,30 @@
          (ap-obj (cat dir "/metal_apple_e3_native.o"))
          (c2 (if (fx= (at c1 0) 0) (tc/build-metal-apple-e3-obj (tc/host-alien-target) ap-obj) c1))
          (e10r (if (fx= (at c2 0) 0) (tc/build-e10-leaves (tc/host-alien-target) "scalar" dir) (cons c2 nil)))
+         (barrier (cat dir "/msl_barrier_native.o"))
+         (ftz (cat dir "/msl_ftz_native.o"))
+         (fenv (cat dir (cat "/fenv_" (cat tag ".o"))))
+         (need-ftz (s/starts-with tag "ftz_"))
+         (need-fenv (s/starts-with tag "mxcsr_"))
+         (leaves (car e10r))
+         (b3 (if (and (fx= (at leaves 0) 0) need-fenv)
+               (sh/exec-cmd (list cc "-std=c11" "-O2" "-frounding-math" "-fno-lto" "-Wall" "-Wextra" "-Werror"
+                                  "-Iext/ml_mobile/include" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv) "")
+               leaves))
          (bin (cat dir (cat "/bin_" tag)))
-         (def-k (cat "-DMSL_FILE=\"" (cat kpath "\"")))
-         (tail (append (list bridge sc-obj aln-o ap-obj) (cdr e10r)
+         (def-k (cat "-DMSL_FILE=\"" kpath "\""))
+         (tail (append (list (input-of "emu") sc-obj aln-o ap-obj barrier ftz)
+                       (if need-ftz (list "-DMSL_SOFTWARE_FTZ") nil) (if need-fenv (list fenv) nil) (cdr e10r)
                        (append (tc/host-link-libs) (list "-lm" "-o" bin)))))
-    (if (fx= (at (car e10r) 0) 0)
+    (if (fx= (at b3 0) 0)
       (sh/exec-cmd (cons cxx (append (list "-std=c++17" "-ffp-contract=off" "-fno-fast-math"
                                            "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Wno-attributes"
-                                           "-pthread" "-Iext/ml_mobile" "-Iext/ml_mobile/include" def-k)
+                                           "-pthread" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-I" dir def-k)
                                      (append extra tail))) "")
-      (car e10r))))
+      b3)))
 
 ;; Build and run a Pure-Alien + thin C++17 MSL bridge binary with one C++ compiler; returns (fails . skips).
-(def- run-msl-harness ((label str) (cxx (? str)) (cc (? str)) (bridge str) (aln-c (vec any)) (aln-o str)
+(def- run-msl-harness ((label str) (cxx (? str)) (cc (? str)) (aln-c (vec any)) (aln-o str)
                        (extra (list str)) (args (list str)) (marker str) (kpath str) (dir str) (tag str))
   -> (pair i64 i64) (!io !exec)
   (cond
@@ -221,7 +323,7 @@
     ((not (fx= (at aln-c 0) 0))
      (print-err (cat "[FAIL] " (cat label (cat " alien compile: " (at aln-c 2)))))
      (cons 1 0))
-    (t (let ((c2 (build-msl-bin cxx cc bridge aln-o extra kpath dir tag)))
+    (t (let ((c2 (build-msl-bin cxx cc aln-o extra kpath dir tag)))
          (if (not (fx= (at c2 0) 0))
            (progn (print-err (cat "[FAIL] " (cat label (cat " build: " (at c2 2))))) (cons 1 0))
            (let ((r (sh/exec-cmd (cons (cat dir (cat "/bin_" tag)) args) "")))
@@ -235,16 +337,17 @@
 ;; Valgrind Memcheck of the native Pure-Alien rt_msl_cpu_emu binary (-O1 -g, no sanitizer runtime): the valid
 ;; --smoke run must pass memcheck-clean and a malformed argument must be rejected (exit 2, usage) memcheck-clean.
 (def- run-valgrind-emu ((vg str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((cxx (or (sh/sys-which "g++") (sh/sys-which "clang++")))
-         (cc (or (sh/sys-which "gcc") (sh/sys-which "clang")))
+  (let* ((cxx (or (sh/sys-which "g++") (sh/which "clang++")))
+         (cc (or (sh/sys-which "gcc") (sh/which "clang")))
          (kpath (cat dir "/k.metal"))
          (emu-o (cat dir "/rt_msl_cpu_emu.o")))
     (if (or (null cxx) (null cc))
       (progn (print-err "[FAIL] valgrind msl_cpu_emu: no C/C++ compiler found") 1)
-      (let* ((f0 (run-dump-audit cxx cc dir kpath))
-             (ac (if (fx= f0 0) (compile-alien-msl (tc/host-alien-target) (input-of "emu-aln") emu-o) (vec 1 ""
-                 "msl dump failed")))
-             (b (if (fx= (at ac 0) 0) (build-msl-bin cxx cc (input-of "emu") emu-o (list "-O1" "-g") kpath dir "vg")
+      (let* ((f0 (run-dump-audit cc dir kpath))
+             (ac (if (and (fx= f0 0) (fx= (prepare-leaves dir) 0))
+                   (compile-alien-msl (tc/host-alien-target) (input-of "emu-aln") emu-o)
+                   (vec 1 "" "MSL preparation failed")))
+             (b (if (fx= (at ac 0) 0) (build-msl-bin cxx cc emu-o (list "-O1" "-g") kpath dir "vg")
                  ac))
              (bin (cat dir "/bin_vg"))
              (vgp (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"))
@@ -256,7 +359,7 @@
           (progn (print "[PASS] valgrind msl_cpu_emu: smoke run and malformed-argument rejection memcheck-clean") 0)
           (progn (print-err (cat "[FAIL] valgrind msl_cpu_emu: " (cat (at r1 2) (at r2 2)))) 1))))))
 
-;; True when host x86-64 CPU supports hardware FMA (for -mfma on msl_mxcsr_bridge.cpp).
+;; True when host x86-64 CPU supports hardware FMA (for -mfma on the hardware MXCSR build).
 (def- host-has-fma-p () -> bool (!fs-ro !exec)
   (let ((m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
     (and (equal m "x86_64") (sh/file-p "/proc/cpuinfo") (s/contains (read-file "/proc/cpuinfo") " fma"))))
@@ -265,33 +368,36 @@
 (def- run-mxcsr ((label str) (cxx (? str)) (cc (? str)) (aln-c (vec any)) (aln-o str) (kpath str) (dir str) (tag str))
   -> (pair i64 i64) (!io !fs-ro !exec)
   (if (equal (cdr (tc/host-os-arch)) "x86_64")
-    (run-msl-harness label cxx cc (input-of "mxcsr") aln-c aln-o
+    (run-msl-harness label cxx cc aln-c aln-o
                      (append (list "-O2" "-frounding-math") (if (host-has-fma-p) (list "-mfma") nil))
                      nil "AMPK_MSL_MXCSR_SMOKE_PASSED" kpath dir tag)
     (progn (print (cat "[SKIP] " label ": x86-64 SSE MXCSR unavailable on this architecture")) (cons 0 1))))
 
 ;; Entry: [--fast|--full] [DIR] runs the suite; --valgrind VG DIR runs only the Memcheck tier for
 ;; tests/tooling/run_sanitizers_test.aln.
-(def- run-cli () -> i64 (!io !fs !fs-ro !exec)
+(def- run-cli () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((args (cdr (sys-argv))))
     (if (and (pairp args) (equal (car args) "--valgrind") (pairp (cdr args)) (pairp (cdr (cdr args))))
       (let ((d (car (cdr (cdr args))))) (sh/mkdir-p d) (run-valgrind-emu (car (cdr args)) d))
       (run-suite args))))
 
 ;; The full metal emu suite over args ([--fast|--full] [DIR]).
-(def- run-suite ((args (list str))) -> i64 (!io !fs !fs-ro !exec)
+(def- run-suite ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let* (
          (full (and (pairp args) (equal (car args) "--full")))
          (rest (if (and (pairp args) (or (equal (car args) "--full") (equal (car args) "--fast"))) (cdr args) args))
          (dir (if (pairp rest) (car rest) "/tmp/ampk-metal-emu"))
          (_ (sh/mkdir-p dir))
-         (cl (sh/sys-which "clang"))
-         (clxx (sh/sys-which "clang++"))
+         (cl (sh/which "clang"))
+         (clxx (sh/which "clang++"))
          (gc (sh/sys-which "gcc"))
          (gxx (sh/sys-which "g++"))
-         (d-cxx (if (not (null clxx)) clxx gxx))
-         (d-cc (if (not (null cl)) cl gc))
+         (clang-pair (and cl clxx))
+         (d-cxx (if clang-pair clxx gxx))
+         (d-cc (if clang-pair cl gc))
          (kpath (cat dir "/k.metal"))
+         (ftz-cl (cat dir "/k_ftz_cl.metal"))
+         (ftz-gc (cat dir "/k_ftz_gc.metal"))
          (tgt (tc/host-alien-target))
          (tg-ok (and (sh/file-p (input-of "tg-hdr")) (sh/file-p (input-of "kernels-hdr")))))
     (cond
@@ -307,26 +413,26 @@
               (print "[SKIP] metal emu: no C/C++ compiler found")
               0))
       (t
-       (let ((f0 (run-dump-audit d-cxx d-cc dir kpath)))
-         (if (fx> f0 0)
-           (progn (print-err "[FAIL] metal emu: MSL dump/freshness audit failed") 1)
+       (let ((f0 (run-dump-audit d-cc dir kpath)))
+         (if (or (fx> f0 0) (not (fx= (prepare-ftz-shaders d-cxx (if clang-pair clxx nil) (if gc gxx nil) kpath ftz-cl ftz-gc) 0)) (not (fx= (prepare-leaves dir) 0)))
+           (progn (print-err "[FAIL] metal emu: MSL audit or FTZ instrumentation failed") 1)
            (let* ((emu-o (cat dir "/rt_msl_cpu_emu.o"))
                   (ftz-o (cat dir "/rt_msl_ftz_emu.o"))
                   (mx-o (cat dir "/rt_msl_mxcsr_smoke.o"))
                   (emu-c (compile-alien-msl tgt (input-of "emu-aln") emu-o))
                   (ftz-c (compile-alien-msl tgt (input-of "ftz-aln") ftz-o))
                   (mx-c (compile-alien-msl tgt (input-of "mxcsr-aln") mx-o))
-                  (r1 (run-msl-harness "metal emu clang" clxx cl (input-of "emu") emu-c emu-o (list "-O2")
+                  (r1 (run-msl-harness "metal emu clang" clxx cl emu-c emu-o (list "-O2")
                                        (list (if full "--full" "--fast")) "AMPK_MSL_CPU_EMU_PASSED" kpath dir "clang"))
-                  (r2 (run-msl-harness "metal emu gcc" gxx gc (input-of "emu") emu-c emu-o (list "-O2")
+                  (r2 (run-msl-harness "metal emu gcc" gxx gc emu-c emu-o (list "-O2")
                                        (list "--fast") "AMPK_MSL_CPU_EMU_PASSED" kpath dir "gcc"))
-                  (r3 (run-msl-harness "metal emu trapping ubsan" clxx cl (input-of "emu") emu-c emu-o
+                  (r3 (run-msl-harness "metal emu trapping ubsan" clxx cl emu-c emu-o
                                        (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined")
                                        (list "--fast") "AMPK_MSL_CPU_EMU_PASSED" kpath dir "ubsan"))
-                  (r4 (run-msl-harness "metal ftz oracle clang" clxx cl (input-of "ftz") ftz-c ftz-o (list "-O2")
-                                       nil "AMPK_MSL_FTZ_ORACLE_PASSED" kpath dir "ftz_cl"))
-                  (r5 (run-msl-harness "metal ftz oracle gcc" gxx gc (input-of "ftz") ftz-c ftz-o (list "-O2")
-                                       nil "AMPK_MSL_FTZ_ORACLE_PASSED" kpath dir "ftz_gc"))
+                  (r4 (run-msl-harness "metal ftz oracle clang" clxx cl ftz-c ftz-o (list "-O2")
+                                       nil "AMPK_MSL_FTZ_ORACLE_PASSED" ftz-cl dir "ftz_cl"))
+                  (r5 (run-msl-harness "metal ftz oracle gcc" gxx gc ftz-c ftz-o (list "-O2")
+                                       nil "AMPK_MSL_FTZ_ORACLE_PASSED" ftz-gc dir "ftz_gc"))
                   (r6 (run-mxcsr "metal mxcsr smoke clang" clxx cl mx-c mx-o kpath dir "mxcsr_cl"))
                   (r7 (run-mxcsr "metal mxcsr smoke gcc" gxx gc mx-c mx-o kpath dir "mxcsr_gc"))
                   (fails (fx+ (fx+ (car r1) (fx+ (car r2) (car r3)))
@@ -342,5 +448,5 @@
                    0)))))))))
 
 ;; Refuse to run with a harness literal that differs from the headers.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (if (abi/layouts-ok-p "") (run-cli) 1))

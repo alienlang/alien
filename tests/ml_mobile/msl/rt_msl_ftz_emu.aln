@@ -1,23 +1,45 @@
 ;;; tests/ml_mobile/msl/rt_msl_ftz_emu.aln -- Pure-Alien parameterized software fl_ftz oracle and
 ;;; bounded-FTZ conformance suite (docs/ALIEN-ML-MOBILE-METAL-FTZ-ADDENDUM.md, Sections 3-6.3).
-;;; Drives tests/ml_mobile/msl_ftz_bridge.cpp across all 36 valid 5-tuple configurations plus
+;;; Drives the instrumented shader across all 36 valid 5-tuple configurations plus
 ;;; exact binary64 pre-rounding trace-normal checking against the strict IEEE-754 CPU oracle.
 
 (import rt_msl_common :as mc)
 
-(extern-c x-ftz-set "ftz_set_cfg" ((packed u32)) -> void)
-(extern-c x-ftz-div "ftz_f32_div" ((ua u32) (ub u32)) -> u32)
-(extern-c x-ftz-sqrt "ftz_f32_sqrt" ((ux u32)) -> u32)
-(extern-c x-ftz-fma "ftz_fl_fma" ((a u32) (b u32) (c u32)) -> u32)
-(extern-c x-ftz-tcan "ftz_transport_canary" ((packed u32) (u0 u32) (u1 u32) (o8 c-ptr)) -> u32)
-(extern-c x-ftz-probe "ftz_probe_math" ((packed u32) (ctrl c-ptr) (in-u c-ptr) (out-u c-ptr) (pa c-ptr) (gx u32) (tx u32)) -> void)
-(extern-c x-ftz-op "ftz_dispatch_op" ((packed u32) (kind u32) (slab c-ptr) (wb c-ptr) (aux c-ptr) (a c-ptr)
-                                      (gx u32) (gy u32) (tx u32)) -> void)
-(extern-c x-ftz-sub-ev "ftz_subnormal_events" () -> u64)
-(extern-c x-ftz-sub-rst "ftz_reset_subnormal_events" () -> void)
-(extern-c x-ftz-divs "ftz_divergences" () -> u32)
+(extern-c x-policy "emu_software_policy" () -> c-ptr)
+(extern-c x-ftz-div "emu_f32_div" ((ua u32) (ub u32)) -> u32)
+(extern-c x-ftz-sqrt "emu_f32_sqrt" ((ux u32)) -> u32)
+(extern-c x-fma-input "msl_ftz_fma_input" ((cfg i64) (bits i64)) -> f32)
+(extern-c x-fma-result "msl_ftz_fma_result" ((cfg i64) (a i64) (b i64) (c i64) (bits i64) (events c-ptr)) -> i64)
+(extern-c x-fmaf "fmaf" ((a f32) (b f32) (c f32)) -> f32)
+(extern-c x-copy-canary "msl_copy_canary" ((a u32) (b u32) (out c-ptr)) -> void)
+(extern-c x-probe "emu_probe_math" ((ctrl c-ptr) (in-u c-ptr) (out-u c-ptr) (pa c-ptr) (gx u32) (tx u32)) -> void)
+(extern-c x-op "emu_dispatch_op" ((kind u32) (slab c-ptr) (wb c-ptr) (aux c-ptr) (a c-ptr)
+                                 (gx u32) (gy u32) (tx u32)) -> void)
+(extern-c x-ftz-divs "emu_divergences" () -> u32)
 
-;; Pack FtzCfg fields into the 11-bit u32 bitfield consumed by msl_ftz_bridge.cpp.
+;; The C++ launcher exposes the caller-owned policy counters and flags in TLS.
+(def- x-ftz-set ((cfg i64)) -> i64 !ffi
+  (ffi-write-i32 (x-policy) 8 cfg)
+  0)
+
+;; Read the combined count of subnormal events in joined shader lanes.
+(def- x-ftz-sub-ev () -> int !ffi (ffi-read-u64 (x-policy) 0))
+
+;; Start a new trace window.
+(def- x-ftz-sub-rst () -> i64 !ffi
+  (ffi-write-u64 (x-policy) 0 0)
+  0)
+
+;; Evaluate one fused witness through the same software FTZ policy used by the shader.
+(def- x-ftz-fma ((a i64) (b i64) (c i64)) -> i64 !ffi
+  (let* ((cfg (ffi-read-u32 (x-policy) 8))
+         (events (mc/c-calloc 8))
+         (y (x-fmaf (x-fma-input cfg a) (x-fma-input cfg b) (x-fma-input cfg c)))
+         (result (x-fma-result cfg a b c (f64->f32-bits y) events)))
+    (mc/c-free events)
+    result))
+
+;; Pack FtzCfg fields into the 11-bit u32 bitfield consumed by the shader instantiation.
 (def- pack-cfg ((strict bool) (chk-tn bool) (hostile bool) (idaz bool) (tr i64) (cdaz bool) (ds i64) (fs i64)) -> i64
   (fxor (if strict 1 0)
         (fxor (if chk-tn 2 0)
@@ -31,6 +53,21 @@
 (def- strict-cfg () -> i64 (pack-cfg t nil nil nil 0 nil 0 1))
 ;; Strict IEEE-754 config with pre-rounding trace-normal subnormal instrumentation enabled.
 (def- strict-tn-cfg () -> i64 (pack-cfg t t nil nil 0 nil 0 1))
+
+;; The native launcher inherits the current policy on each lane.
+(def- x-ftz-probe ((cfg i64) (ctrl int) (in-u int) (out-u int) (pa int) (gx i64) (tx i64)) -> i64 !ffi
+  (x-ftz-set cfg)
+  (x-probe ctrl in-u out-u pa gx tx)
+  (x-ftz-set (strict-cfg))
+  0)
+
+;; Scope a kernel dispatch to one FTZ configuration.
+(def- x-ftz-op ((cfg i64) (kind i64) (slab int) (wb int) (aux int) (a int) (gx i64) (gy i64) (tx i64))
+  -> i64 !ffi
+  (x-ftz-set cfg)
+  (x-op kind slab wb aux a gx gy tx)
+  (x-ftz-set (strict-cfg))
+  0)
 
 ;; Field extractors for packed FtzCfg u32.
 (def- cfg-idaz ((c i64)) -> bool (not (fx= (fxand c 8) 0)))
@@ -172,11 +209,10 @@
     (x-ftz-set (strict-cfg))
     res))
 
-;; Prove hostile_transport flushes FtzF32 copies/assigns AND catches FLOAT_RT float transport.
+;; Prove hostile_transport flushes shader copies and assignments AND catches FLOAT_RT float transport.
 (def- check-hostile-transport-canary ((base-cfg i64)) -> i64 (!io !ffi)
   (let* ((host (fxor base-cfg 4))
          (o8 (mc/c-calloc 8))
-         (rc0 (x-ftz-tcan host 2147483649 4194304 o8))
          (ctrl (mc/c-calloc 64))
          (rti (mc/c-calloc 128))
          (rto (mc/c-calloc 128))
@@ -185,8 +221,11 @@
     (ffi-write-i32 rti 8 4194304) (ffi-write-i32 rti 12 2155872255)
     (ffi-write-i32 rti 16 2147483648) (ffi-write-i32 rti 20 0)
     (mc/set-probe-args pa (mc/k-probe-float-rt) 6 0 0 0 0)
+    (mc/c-memset o8 90 8)
+    (x-ftz-set host)
+    (x-copy-canary 2147483649 4194304 o8)
     (x-ftz-probe host ctrl rti rto pa 1 32)
-    (let ((ok (and (fx= rc0 0) (fx= (ffi-read-u32 rto 0) 0) (fx= (ffi-read-u32 rto 4) 0)
+    (let ((ok (and (= (ffi-read-u64 o8 0) 0) (fx= (ffi-read-u32 rto 0) 0) (fx= (ffi-read-u32 rto 4) 0)
                    (fx= (ffi-read-u32 rto 8) 0) (fx= (ffi-read-u32 rto 12) 0))))
       (mc/c-free o8) (mc/c-free ctrl) (mc/c-free rti) (mc/c-free rto) (mc/c-free pa)
       (if ok 0 (progn (print-err "[FAIL] hostile_transport canary failed") 1)))))
