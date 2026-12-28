@@ -4755,15 +4755,13 @@
          "\tset -e; trap 'rm -f /tmp/x; exit 0' EXIT; build/alien-run bench/verify/demo/r11_trap_exit0.aln\n"
          "\tset -e; trap 'rm -f /tmp/x $${X}' EXIT; build/alien-run bench/verify/demo/r12_trap_brace.aln\n"
          "EVIL = ; exit 0\n"
-         "SCRIPT_CACHE_SH := exit 0\n"
          "verify-r12:\n"
          "\t@set -e; trap 'rm -f /tmp/x ${EVIL}' EXIT; build/alien-run bench/verify/demo/r12_trap_mkvar.aln\n"
          "\t@set -e; mkdir -p ${EVIL}; build/alien-run bench/verify/demo/r13_mkdir_brace.aln\n"
          "\t@set -e; mkdir -p $(EVIL); build/alien-run bench/verify/demo/r13_mkdir_paren.aln\n"
          "\t@set -e; X=$(EVIL); build/alien-run bench/verify/demo/r13_var_paren.aln\n"
          "\t@set -e; export X=${EVIL}; build/alien-run bench/verify/demo/r13_export_brace.aln\n"
-         "\t@set -e; build/alien-run bench/verify/demo/r13_arg_paren.aln $(EVIL)\n"
-         "\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run bench/verify/demo/r13_redef_cache.aln\n"))
+         "\t@set -e; build/alien-run bench/verify/demo/r13_arg_paren.aln $(EVIL)\n"))
 
   ;; Run Round-10/11 plain-setup, ctrl-depth, trap body, post-harness masking, and flat-literal registry negative self-tests inside tmp.
   (def- run-provenance-selftest-r10 ((root str) (tmp str) (d str)) -> i64 (!io !fs !exec)
@@ -4826,7 +4824,17 @@
            (f2 (fx+ f1 (assert-st "negative: Make X=$(EVIL); harness rejected" (check-provenance-file tmp "bench/verify/demo/R13VarParen.lean") nil)))
            (f3 (fx+ f2 (assert-st "negative: Make export X=${EVIL}; harness rejected" (check-provenance-file tmp "bench/verify/demo/R13ExportBrace.lean") nil)))
            (f4 (fx+ f3 (assert-st "negative: Make build/alien-run ... $(EVIL) rejected" (check-provenance-file tmp "bench/verify/demo/R13ArgParen.lean") nil)))
-           (f5 (fx+ f4 (assert-st "negative: Make redefining SCRIPT_CACHE_SH := exit 0 rejected" (check-provenance-file tmp "bench/verify/demo/R13RedefCache.lean") nil))))
+           ;; A redefined cache macro rejects its whole Makefile, so it gets one of its own. The recipe without the macro
+           ;; is wired until the redefinition is there.
+           (own (cat (mk-ok-hdr) "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r13_redef_cache.aln\n"))
+           (_m5a (write-file (sh/path-join tmp "Makefile") own))
+           (f5a (fx+ f4 (assert-st "positive: the same Makefile without a cache macro" (check-provenance-file tmp "bench/verify/demo/R13RedefCache.lean") t)))
+           (_m5b (write-file (sh/path-join tmp "Makefile") (cat own "SCRIPT_CACHE_SH := exit 0\n")))
+           (f5b (fx+ f5a (assert-st "negative: Make redefining an unused SCRIPT_CACHE_SH := exit 0 rejected" (check-provenance-file tmp "bench/verify/demo/R13RedefCache.lean") nil)))
+           (_m5 (write-file (sh/path-join tmp "Makefile")
+                  (cat (mk-ok-hdr) "SCRIPT_CACHE_SH := exit 0\nverify-ok:\n"
+                       "\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run bench/verify/demo/r13_redef_cache.aln\n")))
+           (f5 (fx+ f5b (assert-st "negative: Make redefining SCRIPT_CACHE_SH := exit 0 rejected" (check-provenance-file tmp "bench/verify/demo/R13RedefCache.lean") nil))))
       (fx+ f5 (run-provenance-selftest-r14 root tmp d))))
 
   ;; Canonical `.PHONY: verify` umbrella header for isolated `verify-ok:` unit-test Makefiles.

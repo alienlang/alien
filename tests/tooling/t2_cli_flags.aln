@@ -3187,6 +3187,7 @@
                         ((not (and (stringp root) (hyg-seed-tree root repo))) (error "unsafe or incomplete seed"))
                         ((equal name "hyg_cmt") (run-hygiene-comment-strip-checks repo cmd env-base fail))
                         ((equal name "hyg_paths") (run-hygiene-path-checks repo cmd env-base fail))
+                        ((equal name "hyg_mk") (run-hygiene-cache-macro-checks repo cmd env-base fail))
                         ((equal name "hyg_acr") (run-hygiene-acr-vec-checks repo cmd env-base fail))
                         ((equal name "hyg_acr_tbl") (run-hygiene-acr-table-checks repo cmd env-base fail))
                         ((equal name "hyg_tv") (run-hygiene-tv-checks repo cmd env-base fail))
@@ -3305,6 +3306,39 @@
               (fx= (at r-unr-dir 0) 1) (s/contains (at r-unr-dir 2) dir-rel)
               (fx= (at r-sc 0) 1) (s/contains (at r-sc 2) "internal fault controls failed"))
          "TV hygiene catches pin, def, module, three-way, kind, unreadable and self-check faults; matching tree passes" fail)))
+
+;; Append one definition to the copy of the real Makefile, run the gate, and restore the copy.
+(def- hyg-mk-append (repo cmd env-base extra) -> (vec any) (!io !fs !exec !try)
+  (let* ((mk (sh/path-join repo "Makefile")) (orig (hyg-read mk)) (edited (cat orig extra))
+         (_w (hyg-replace mk orig edited)) (r (sh/exec-in-dir repo env-base cmd ""))
+         (_restore (hyg-replace mk edited orig)))
+    r))
+
+;; A later or target-specific definition of a cache macro fails the gate and names the macro, and so do two definitions
+;; of CACHE_OS_SH that hold on the same host. A reference, a comment or printed text is no definition.
+(def- run-hygiene-cache-macro-checks (repo cmd env-base fail) -> i64 (!io !fs !exec !try)
+  (let* ((top (hyg-mk-append repo cmd env-base "\nSCRIPT_CACHE_SH := exit 0\n"))
+         (target (hyg-mk-append repo cmd env-base "\nrun-verify-core: SCRIPT_CACHE_SH := exit 0\n"))
+         (os (hyg-mk-append repo cmd env-base "\nrun-verify-core: CACHE_OS_SH += ; exit 0\n"))
+         (dup (hyg-mk-append repo cmd env-base "\ndefine CACHE_OS_SH\n:\nendef\n"))
+         ;; Without this `else`, macOS gets both reviewed bodies and the other hosts none.
+         (both (hyg-acr-edit repo cmd env-base "Makefile" "\nendef\nelse\ndefine CACHE_OS_SH\n" "\nendef\ndefine CACHE_OS_SH\n"))
+         (ref (hyg-mk-append repo cmd env-base
+                (cat "\n# SCRIPT_CACHE_SH := exit 0\n  # CACHE_OS_SH := exit 0\nhyg-ref:\n\t@$(SCRIPT_CACHE_SH); ${CACHE_SH}\n"
+                     "\t@echo \"CACHE_OS_SH := exit 0\"\n\t# CACHE_OS_SH := exit 0\nHYG_REF := 1 # CACHE_SH := exit 0\n")))
+         ;; A comment and printed text cannot stand in for a definition that is gone.
+         (gone (hyg-acr-edit repo cmd env-base "Makefile" "\ndefine SCRIPT_CACHE_SH\n"
+                 "\n# SCRIPT_CACHE_SH := x\nhyg-gone:\n\t@echo \"SCRIPT_CACHE_SH := x\"\ndefine HYG_GONE\n"))
+         (diag "SCRIPT_CACHE_SH needs exactly 1 active definition on macOS, found 2")
+         (os-diag "CACHE_OS_SH needs exactly 1 active definition on other hosts, found 2"))
+    (chk (and (fx= (at top 0) 1) (s/contains (at top 2) diag)
+              (fx= (at target 0) 1) (s/contains (at target 2) diag)
+              (fx= (at os 0) 1) (s/contains (at os 2) os-diag)
+              (fx= (at dup 0) 1) (s/contains (at dup 2) os-diag)
+              (fx= (at both 0) 1) (s/contains (at both 2) "CACHE_OS_SH needs exactly 1 active definition on macOS, found 2")
+              (fx= (at gone 0) 1) (s/contains (at gone 2) "SCRIPT_CACHE_SH needs exactly 1 active definition on macOS, found 0")
+              (fx= (at ref 0) 0))
+         "check-test-hygiene rejects second and target-specific cache macro definitions in the real Makefile" fail)))
 
 ;; Bind a template in the AArch64 runner's make-ctx let*, where idx is in scope.
 (def- hyg-acr-probe (repo cmd env-base tmpl) -> (vec any) (!io !fs !exec !try)
@@ -4893,7 +4927,8 @@
              (f50s (run-hygiene-safety-checks tdir f49))
              (f50a (hyg-group alien-run tdir "hyg_cmt" env-base f50s))
              (f50p (hyg-group alien-run tdir "hyg_paths" env-base f50a))
-             (f50b (hyg-group alien-run tdir "hyg_acr" env-base f50p))
+             (f50m (hyg-group alien-run tdir "hyg_mk" env-base f50p))
+             (f50b (hyg-group alien-run tdir "hyg_acr" env-base f50m))
              (f50 (hyg-group alien-run tdir "hyg_acr_tbl" env-base f50b))
              (f50tv (hyg-group alien-run tdir "hyg_tv" env-base f50))
              (f50c (run-a64-pool-group alien alien-run tdir env-base f50tv))
