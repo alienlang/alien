@@ -4,6 +4,10 @@
 ;;; u32 layout (not atomic access), and the forward AmApp pointer in AmExecCtx is opaque to Alien-S. A C field named _pad
 ;;; is abi_pad here, because an emitted header may not contain its macro name.
 
+(struct-layout AmObjHdr (kind_tag u8) (arena_id u8) (flags u16) (payload_len u32))
+
+(struct-layout AmPairObj (hdr AmObjHdr) (car u64) (cdr u64))
+
 (struct-layout AmArena (base (ptr u8 mut)) (cap usize) (used usize) (arena_id u8))
 
 (struct-layout AmExecCtx (app c-ptr) (arena (ptr AmArena mut)) (spaces (array (ptr AmArena) 8)) (nspaces u32)
@@ -16,6 +20,8 @@
   (fn_render_row (c-fn ((ctx (ptr AmExecCtx mut)) (state u64) (list_id i64) (row_idx i64) (out_vnode (ptr u64 mut))) -> i32))
   (fn_migrate (c-fn ((ctx (ptr AmExecCtx mut)) (old_amst u64) (old_schema_hex u64) (out_state (ptr u64 mut))) -> i32)))
 
+(struct-layout AmEvHdr (flags u16) (view_epoch u32) (last_applied_frame_seq u32) (event_count u32))
+
 (struct-layout AmEvRec (kind u8) (str_len u16) (target_node_id u32) (handler_id u32) (timestamp_ms u32) (arg0 i64)
   (arg1 i32) (arg2 i32) (arg3 i32) (arg4 i32) (arg1_u u32) (arg3_u u32) (arg4_u u32) (aux_seq u32) (str (ptr u8)))
 
@@ -24,6 +30,14 @@
 (struct-layout AmTextRevReceipt (field_id u32) (rev u32))
 
 (struct-layout AmScrollAckReceipt (list_id u32) (origin_scroll_gen u32) (sample_seq u32))
+
+(struct-layout AmPatchEnvelope (pending_token u64) (code_epoch u32) (measure_env_gen u32) (patch_bytes (ptr u8))
+  (patch_len u32) (consumed_count u32) (consumed_async (ptr AmAsyncReceipt)) (committed_text_rev_count u32)
+  (committed_text_revs (ptr AmTextRevReceipt)) (committed_scroll_ack_count u32)
+  (committed_scroll_acks (ptr AmScrollAckReceipt)))
+
+(struct-layout AmMeasureEnvelope (pending_token u64) (measure_env_gen u32) (round u16) (abi_pad u16)
+  (ammq_bytes (ptr u8)) (ammq_len u32))
 
 (struct-layout AmSlabConfig (frame_arena_bytes u32) (state_nursery_bytes u32) (old_gen_bytes u32)
   (layout_scratch_bytes u32) (patch_buf_bytes u32) (effect_buf_bytes u32) (tree_snapshot_bytes u32)
@@ -96,3 +110,13 @@
   (pending_async_count u32) (pending_async (array AmAsyncSlot 256)) (last_mismatch_epoch u32) (last_mismatch_seq u32)
   (has_mismatch u8) (effect_len u32) (staged_effect_len u32) (next_token u64) (turn_state u32) (turn AmTurn)
   (ctx AmExecCtx) (stats AmAppStats))
+
+(struct-layout AmDevTape (ckpt_amst (array u8 65536)) (ckpt_len u32) (ckpt_schema_hash u64)
+  (ckpt_desc (array u8 65536)) (ckpt_desc_len u32) (has_ckpt u8) (ev_buf (array u8 65536)) (ev_off (array u32 64))
+  (ev_len (array u32 64)) (turn_count u32) (ev_used u32))
+
+(struct-layout AmLiveReloadReport (mode u32) (fields_preserved u32) (fields_defaulted u32) (was_full_reset u32))
+
+(struct-layout AmTapeReplayReport (turns_replayed u32) (failed_turn_idx i32) (reload AmLiveReloadReport))
+
+(struct-layout AmReloadAuth (key (array u8 32)) (nonce_h (array u8 16)) (last_reload_seq u64) (challenge_open u8))

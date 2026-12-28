@@ -3,12 +3,13 @@
 ;;; translation unit that uses them, then forward the compiler's output and status.
 
 (import sh :as sh)
+(import touch.layout_build :only (reload-size-abi))
 
-;; Find the source operand of --file.
-(def- source ((args (list str))) -> str
+;; Read a compiler option without changing the arguments forwarded to Alien-S.
+(def- option ((args (list str)) (name str)) -> str
   (cond ((or (null args) (null (cdr args))) "")
-        ((equal (car args) "--file") (car (cdr args)))
-        (t (source (cdr args)))))
+        ((equal (car args) name) (car (cdr args)))
+        (t (option (cdr args) name))))
 
 ;; Replace just the source operand, preserving every compiler flag.
 (def- with-source ((args (list str)) (path str)) -> (list str)
@@ -18,7 +19,7 @@
 ;; Compile in a private directory so devices, profiles and fault legs can build in parallel.
 (def- compile ((layouts str) (args (list str)) (src str) (dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((joined (cat dir "/" (sh/basename src)))
-         (_ (write-file joined (cat (read-file layouts) "\n" (read-file src))))
+         (_ (write-file joined (cat (read-file layouts) "\n" (reload-size-abi (read-file src) (option args "--target")))))
          (r (sh/exec-cmd (with-source args joined) "")))
     (progn
       (if (not (equal (at r 1) "")) (print (at r 1)) nil)
@@ -27,7 +28,7 @@
 
 ;; Usage: compile_layout.aln LAYOUTS ALIEN --alien-s ... --file SOURCE --out-obj OBJECT
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
-  (let* ((args (cdr (sys-argv))) (src (if (null args) "" (source (cdr args)))))
+  (let* ((args (cdr (sys-argv))) (src (if (null args) "" (option (cdr args) "--file"))))
     (if (equal src "")
       (progn (print-err "compile_layout: expected LAYOUTS ALIEN ... --file SOURCE") 2)
       (sh/with-temp-dir "touch-layout-src" (lambda ((dir str)) -> i64
