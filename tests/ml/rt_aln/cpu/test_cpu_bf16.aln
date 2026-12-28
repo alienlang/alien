@@ -244,14 +244,20 @@
            (p (f32-round (f64* prob (f64 (cell j c 9))))))
       (ref-wv r c (fx+ j 1) live denom (f32-round (f64+ p acc))))))
 
+;; Check lanes c onward of one attention row against the reference for that exact lane.
+(def- check-attention-lanes ((x rt/TensorSlot) (i i64) (c i64) (width i64) (live i64) (d f64)) -> i64 !ffi
+  (if (fx>= c width) 0
+    (progn
+      (check-eq (cat "attention lane " (str c)) (ref-bits (ref-wv i c 0 live d 0.0))
+                (get16 x (fx+ (fx* i width) c)))
+      (check-attention-lanes x i (fx+ c 1) width live d))))
+
 ;; Check one row and then advance the causal frontier by one key.
-(def- check-attention ((x rt/TensorSlot) (i i64) (rows i64) (n i64) (causal bool)) -> i64 !ffi
+(def- check-attention ((x rt/TensorSlot) (i i64) (rows i64) (n i64) (width i64) (causal bool)) -> i64 !ffi
   (if (fx>= i rows) 0
-    (let* ((live (if (and causal (fx< i n)) (fx+ i 1) n)) (d (ref-denom i 0 live 0.0)) (p (fx* i 3)))
-      (check-eq "attention lane 0" (ref-bits (ref-wv i 0 0 live d 0.0)) (get16 x p))
-      (check-eq "attention lane 1" (ref-bits (ref-wv i 1 0 live d 0.0)) (get16 x (fx+ p 1)))
-      (check-eq "attention lane 2" (ref-bits (ref-wv i 2 0 live d 0.0)) (get16 x (fx+ p 2)))
-      (check-attention x (fx+ i 1) rows n causal))))
+    (let ((live (if (and causal (fx< i n)) (fx+ i 1) n)))
+      (check-attention-lanes x i 0 width live (ref-denom i 0 live 0.0))
+      (check-attention x (fx+ i 1) rows n width causal))))
 
 ;; Cross key-tile and causal diagonal boundaries, with a rectangular V matrix.
 (def- test-attention ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
@@ -263,8 +269,22 @@
            (full (run reg st "ATTN" args)) (causal (run reg st "ATTN" (append args (list "1")))))
       (check-slot full (rt/DT-BF16) (list 35 3))
       (check-slot causal (rt/DT-BF16) (list 35 3))
-      (check-attention full 0 35 37 nil)
-      (check-attention causal 0 35 37 t))))
+      (check-attention full 0 35 37 3 nil)
+      (check-attention causal 0 35 37 3 t))))
+
+;; Eleven output lanes take two four-lane WV blocks and a three-lane tail. Every lane gets its
+;; own reference value, so a swapped or shifted lane inside either block can't pass.
+(def- test-attention-wide ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let ((q (alloc st (rt/DT-BF16) (list 35 4))) (k (alloc st (rt/DT-BF16) (list 37 4)))
+        (v (alloc st (rt/DT-BF16) (list 37 11))))
+    (fill-attention! q k 0 37)
+    (fill-matrix! v 11 407 9 nil 0)
+    (let* ((args (list (handle q) (handle k) (handle v)))
+           (full (run reg st "ATTN" args)) (causal (run reg st "ATTN" (append args (list "1")))))
+      (check-slot full (rt/DT-BF16) (list 35 11))
+      (check-slot causal (rt/DT-BF16) (list 35 11))
+      (check-attention full 0 35 37 11 nil)
+      (check-attention causal 0 35 37 11 t))))
 
 ;; Test empty keys, zero-width QK, and masked non-finite values in both K and V.
 (def- test-attention-boundaries ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
@@ -403,6 +423,7 @@
     (test-transpose reg st 17 32)
     (test-transpose reg st 0 7)
     (test-attention reg st)
+    (test-attention-wide reg st)
     (test-attention-boundaries reg st)
     (test-errors reg st)
     (test-output-overflow reg st)
