@@ -1,0 +1,17 @@
+;;; Shared library probe for p3_freestanding_sdk_gaps_test.aln: raw bytes of the CPU runtime's FILL_RAND and RANDN.
+;;; It is a module graph of its own, because the CPU runtime's static dispatch must not join the test's.
+(import cpu.ops :as cpu)
+(import cpu.rt_iface :as rt)
+
+;; Runs one verb and copies the tensor to p. Kinds 0 to 2 fill u32, f32 and bf16 tensors, and kind 3 is RANDN f32.
+;; A nonzero wrap passes seed -7 as the u32 4294967289. Returns the tensor's byte count, or -1.
+(def capture ((p int) (cap i64) (kind i64) (wrap i64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1)) (normal (fx= kind 3)) (dt (nth kind '("u32" "f32" "bf16" "f32")))
+         (args (if normal '("f32" "5" "-42") (list dt "4" (if (fx= wrap 0) "-7" "4294967289") "0.5")))
+         (r (cpu/dispatch-tag st (cpu/verb-tag (if normal "RANDN" "FILL_RAND")) args))
+         (slot (if (eq (car r) 'ok) (rt/rt-tensor-get st (int (cdr r))) r))
+         (n (if (eq (car slot) 'ok) (rt/tensorslot-nbytes (cdr slot)) -1)))
+    (if (and (> n 0) (<= n cap)) (ffi-memcpy p (rt/tensorslot-host-ptr (cdr slot)) n) nil)
+    (rt/rt-state-destroy! st)
+    n))
+(export-c "rng_probe" capture ((p c-ptr) (cap i32) (kind i32) (wrap i32)) -> i32 :on-error -1)

@@ -1,0 +1,1005 @@
+;;; Host-only SDK caller coverage. Run the compiled suite from the repository root.
+;;; The SDK Makefile links the real freestanding objects and adapters. Every pretended driver is Alien code next to
+;;; this file, so the suite writes and compiles no C of its own:
+;;; - p3_sdk_vulkan_mock.als is a Vulkan loader and device. The shipped adapter opens it as its loader and runs its own
+;;;   init, pipeline, buffer, dispatch, fault and teardown code. No shader runs.
+;;; - p3_sdk_fsm_driver_mock.als records the CUDA launches of the four AlienFSM exports.
+;;; - p3_sdk_rng_probe.aln returns the CPU runtime's raw FILL_RAND and RANDN bytes.
+;;; A missing loader, a loader with zero devices and a PTX-only build force the Vulkan fallbacks. Metal helper calls
+;;; cover rounding, pool, slots, copy3d, IDs, SDPA split and all 15 planner operations. Linux runs the real unavailable
+;;; Metal stub, and Darwin builds the ObjC adapter without its overlay for the same fallback.
+;;; Grammar PTX runs in the interpreter. The CUDA copy pipeline, cuBLAS packet, DW config precedence, CPU random bytes
+;;; and M13 child relay are checked separately.
+;;;
+;;; Older tests still cover these, so keep them:
+;;; - The other 13 Vulkan compute operations (all but add and strided copy): m13_vulkan_ml_test.aln runs their SPIR-V,
+;;;   and m18_c7c_vulkan_ops_fs_test.aln checks their planner.
+;;; - GRAMMAR_* verb argument checks, and the decode-feed kernel: m18_bd11_hstu_tbe_delta_quant_gram_test.aln and
+;;;   cuda_kv_test.aln.
+;;; - Upload checks beyond this suite's length check (NULL source and context, stale handle):
+;;;   m13_vulkan_driver.aln with a live device, and vkops_validate_xfer in m18_c7c_vulkan_ops_fs_test.aln.
+;;; - rt_metal_is_available: m13_metal_full_driver.aln. This suite checks rt_vulkan_is_available, which on Linux goes
+;;;   through the adapter's default loader names.
+;;; - The inline wrappers in rt_metal_ops.h: m18_w5a_small_headers_fs_test.aln, and m13_metal_full_driver.aln for a NULL
+;;;   copy descriptor. This suite calls the leaves behind them with the arguments they pass.
+;;; - Metal device allocation, pool and dispatch, CPU daemon RNG parity, the legacy FSM compiler, the W5A non-Metal ABI,
+;;;   mock cuBLAS numerics and capture, sanitizer and mobile builder contracts, and all physical GPU and driver gates.
+(import sh :as sh)
+(import str :as s)
+(import emit_grammar :as grammar)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import cuda_core_vision_ctx :as ctx)
+(import cuda_core_vision_ops :as ops)
+(import cuda_core_vision_plan :as plan)
+(import submods_dw_ctx_api :as dw)
+(import cuda_cublas_classic :as cb)
+
+(extern-c dl-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c dl-sym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c dl-close "dlclose" ((lib c-ptr)) -> i32)
+
+;; Counts each verified assertion, including each handle allocated at capacity.
+(def- expect! ((count int) (label str) (want any) (got any)) -> any !ffi
+  (if (equal want got) (ffi-write-i64 count 0 (+ (ffi-read-i64 count 0) 1))
+    (error (cat label ": expected " (format-sexp want) ", got " (format-sexp got)))))
+
+;; Fails with both streams if a prerequisite tool runs but fails.
+(def- run! ((args (list str))) -> str !exec
+  (let ((r (sh/exec-cmd args "")))
+    (if (= (at r 0) 0) (at r 1) (error (cat (string-join args " ") "\n" (at r 1) "\n" (at r 2))))))
+
+;; Resolves exact names, not a count or a prefix match on loaded symbols.
+(def- sym! ((lib int) (name str)) -> int !ffi
+  (let ((p (dl-sym lib name))) (if (= p 0) (error (cat "missing symbol: " name)) p)))
+
+;; Opens with immediate binding and does not expose fixture symbols globally.
+(def- open! ((file str)) -> int !ffi
+  (let ((p (dl-open file 2))) (if (= p 0) (error (cat "cannot load " file)) p)))
+
+;; Visits fixture rows in order.
+(def- (each a !e) ((f (fn (a) any !e)) (rows (list a))) -> any !e
+  (if (null rows) nil (progn (funcall f (car rows)) (each f (cdr rows)))))
+
+;; Reads exactly n bytes, including any guard bytes named by the caller.
+(def- bytes-at ((p int) (n i64)) -> str !ffi (ffi-read-str p n))
+
+;; Publishes the real native adapter build in the suite's private directory.
+(def- sdk-build! ((dir str)) -> any !exec
+  (run! (list "env" "-u" "MAKEFLAGS" "-u" "MFLAGS" "-u" "MAKELEVEL" "-u" "CFLAGS" "-u" "CPPFLAGS" "-u" "LDFLAGS"
+              "make" "-C" "ext/ml" "sdk-adapters" (cat "SDK_OUT=" dir) "SDK_CFLAGS=-O2" "CC=cc"
+              "ALIEN=../../build/alien" "ALIEN_RUN=../../build/alien-run")))
+
+;; Portable nm -P rows for exact helper references in the caller objects.
+(def- helper-refs ((rows (list str)) (acc (list str))) -> (list str)
+  (if (null rows) (s/sort-strings acc)
+    (let* ((f (s/split-ws (car rows))) (raw (if (null f) "" (car f)))
+           (name (if (s/starts-with raw "_") (sub raw 1 (len raw)) raw)))
+      (helper-refs (cdr rows)
+        (if (and (> (len f) 1) (equal (nth 1 f) "U")
+                 (or (s/starts-with name "vkops_") (s/starts-with name "spv_as_")
+                     (s/starts-with name "mtl_as_") (s/starts-with name "w5a_")))
+          (cons name acc) acc)))))
+
+;; Pins the exact caller-to-helper linkage. Off Darwin the ObjC object is a stub.
+(def- symbols! ((count int) (dir str) (darwin bool)) -> any (!exec !ffi)
+  (each (lambda ((name str))
+    (expect! count (cat name " undefined symbols") "" (s/trim (run! (list "nm" "-u" (cat dir "/" name ".o"))))))
+    '("vulkan_as_helpers" "metal_as_helpers"))
+  (expect! count "Vulkan adapter helper references"
+    '("spv_as_verify_flow" "spv_as_verify_interface" "spv_as_verify_layout" "vkops_buf_size"
+      "vkops_check_limits" "vkops_compute_family" "vkops_copy_err" "vkops_dev_score" "vkops_embed_ids_ok"
+      "vkops_format_vk_err" "vkops_has_ext" "vkops_pack_info" "vkops_pick_memory" "vkops_prepare_op"
+      "vkops_slot_commit" "vkops_slot_find" "vkops_slot_free" "vkops_slot_pop" "vkops_validate_xfer")
+    (helper-refs (s/split-lines (run! (list "nm" "-u" "-P" (cat dir "/rt_vulkan_ops.o")))) nil))
+  (expect! count "Metal adapter helper references"
+    (if darwin '("mtl_as_alloc_slot" "mtl_as_make_handle" "mtl_as_plan_op" "mtl_as_pool_can_admit"
+                 "mtl_as_pool_find" "mtl_as_resolve_slot" "mtl_as_round_alloc" "w5a_md_metal_copy3d_check"
+                 "w5a_md_metal_embed_ids_ok" "w5a_md_metal_sdpa_auto_split") nil)
+    (helper-refs (s/split-lines (run! (list "nm" "-u" "-P" (cat dir "/rt_metal_ops.o")))) nil)))
+
+;; Compiles one Typed Alien-S source for this host. Only the Vulkan mock needs an exact-case C name, and the compiler
+;; does not verify the IR of such an object.
+(def- leaf-build! ((src str) (obj str) (target str) (exact-name bool)) -> any !exec
+  (run! (append (list "build/alien" "--alien-s" "-O2" "--allow-static-mut" "--target" target "--file" src "--out-obj" obj
+                      (if exact-name "--allow-extern-c" "--verify-ir")))))
+
+;; Links the pretended Vulkan loader. On Linux its soname also answers the adapter's default loader probe.
+(def- vulkan-mock-build! ((dir str) (ld (list str)) (target str) (darwin bool)) -> str !exec
+  (let ((obj (cat dir "/vulkan_mock.o")) (so (cat dir "/vulkan_mock")))
+    (leaf-build! "tests/ml/rt_aln/ffi/p3_sdk_vulkan_mock.als" obj target t)
+    (run! (append (list "cc" obj "-o" so) (if darwin ld (cons "-Wl,-soname,libvulkan.so.1" ld))))
+    so))
+
+;; Builds the real adapter without its shader overlay to force the fallback branch.
+(def- stub-build! ((dir str) (ld (list str)) (metal bool)) -> str !exec
+  (let* ((name (if metal "metal" "vulkan")) (obj (cat dir "/stub_" name ".o")) (so (cat dir "/stub_" name)))
+    (run! (list "cc" "-x" "c" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC"
+                "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-c" (cat "ext/ml/rt_" name "_ops" (if metal ".m" ".c")) "-o" obj))
+    (run! (append (list "cc" obj (cat dir "/" name "_as_helpers.o") "-o" so) ld))
+    so))
+
+;; Checks the error status and every written byte, with untouched bytes on both sides.
+(def- init-case! ((count int) (lib int) (symbol str) (path str) (buf int) (cap i64) (msg str)) -> any !ffi
+  (let* ((o (+ buf 128)) (err (+ buf 1)) (init (sym! lib symbol))
+         (n (cond ((= cap 0) 0) ((<= cap (len msg)) (- cap 1)) (t (len msg)))))
+    (ffi-memset buf 165 128)
+    (ffi-write-i64 o 0 -1)
+    (expect! count msg -1
+      (if (equal symbol "rt_vulkan_init_ex")
+        (call-c-fn (c-fn (c-ptr c-str c-ptr u64) -> i32) init o path err cap)
+        (call-c-fn (c-fn (c-ptr c-ptr u64) -> i32) init o err cap)))
+    (expect! count "failed init clears context" 0 (ffi-read-i64 o 0))
+    (expect! count "init error and guards"
+      (if (= cap 0) (bytes-concat (list (bytes-byte 165) (bytes-byte 165)))
+        (bytes-concat (list (bytes-byte 165) (sub msg 0 n) (bytes-byte 0) (bytes-byte 165))))
+      (bytes-at buf (if (= cap 0) 2 (+ n 3))))))
+
+;; Reads one state slot of the pretended Vulkan driver (the slots are listed in p3_sdk_vulkan_mock.als).
+(def- mock-slot ((mock int) (slot i64)) -> int !ffi
+  (call-c-fn (c-fn (i64) -> u64) (sym! mock "vkm_get") slot))
+
+;; Calls one of the driver's two setters.
+(def- mock-set! ((mock int) (name str) (v i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64) -> i64) (sym! mock name) v))
+
+;; Live buffers, memories, maps, instances and other objects, then invalid handle uses.
+(def- mock-live ((mock int)) -> (list int) !ffi
+  (list (mock-slot mock 3) (mock-slot mock 4) (mock-slot mock 5) (mock-slot mock 6) (mock-slot mock 8) (mock-slot mock 7)))
+
+;; The adapter's own availability probe, as 0 or 1.
+(def- available ((lib int)) -> i64 !ffi
+  (fxand 1 (call-c-fn (c-fn () -> i32) (sym! lib "rt_vulkan_is_available"))))
+
+;; Separates loader absence, a loaded library with no physical devices, and PTX-only fallback.
+(def- fallback! ((count int) (dir str) (mock str) (f int) (buf int) (ld (list str)) (darwin bool)) -> any (!ffi !exec)
+  (let* ((vk (open! (cat dir "/libalien_ml_vulkan." (if darwin "dylib" "so"))))
+         (ptx (open! (stub-build! dir ld nil)))
+         (mtl (open! (if darwin (stub-build! dir ld t) (cat dir "/libalien_ml_metal.so"))))
+         (missing (if darwin "Vulkan loader not found (libvulkan.1.dylib / libMoltenVK.dylib)"
+                    "Vulkan loader not found (libvulkan.so.1 / libvulkan.so / libMoltenVK.dylib)")))
+    (each (lambda ((cap i64))
+      (init-case! count vk "rt_vulkan_init_ex" (cat dir "/missing-loader") buf cap missing)) '(0 1 19 112))
+    (init-case! count vk "rt_vulkan_init_ex" mock buf 112 "no Vulkan physical device")
+    (expect! count "loader actually enumerated devices" 1 (mock-slot f 9))
+    (expect! count "no-device init destroys instance" 0 (mock-slot f 6))
+    (if (not darwin)
+      (each (lambda ((devices i64))
+        (mock-set! f "vkm_devices" devices)
+        (expect! count (cat "default loader available with devices: " (str devices)) devices (available vk))
+        (expect! count "availability probe releases everything" '(0 0 0 0 0 0) (mock-live f))) '(0 1)))
+    (expect! count "PTX-only build is unavailable" 0 (available ptx))
+    (init-case! count ptx "rt_vulkan_init_ex" mock buf 112 "Vulkan runtime built without generated SPIR-V overlay")
+    (let ((ids (sym! ptx "rt_vulkan_embed_ids_ok")) (p (+ buf 1)))
+      (ffi-write-i64 p 0 7)
+      (expect! count "PTX-only unaligned i64 ID below vocabulary" 1
+        (fxand 1 (call-c-fn (c-fn (c-ptr u32 u32 i32) -> i32) ids p 1 8 2)))
+      (expect! count "PTX-only unaligned i64 ID at vocabulary" 0
+        (fxand 1 (call-c-fn (c-fn (c-ptr u32 u32 i32) -> i32) ids p 1 7 2))))
+    (expect! count "PTX-only caller never opens the loader" (if darwin 1 3) (mock-slot f 9))
+    (init-case! count mtl "rt_metal_init" "" buf 112
+      (if darwin "Metal backend built without generated MSL (ALIEN_ML_HAVE_GENERATED_MSL)"
+        "Metal backend requires Apple Silicon / macOS (__APPLE__)"))
+    (ffi-write-i64 buf 0 -1)
+    (expect! count "Metal unavailable alloc" -1
+      (call-c-fn (c-fn (c-ptr u64 c-ptr) -> i32) (sym! mtl "rt_metal_alloc") 0 17 buf))
+    (expect! count "Metal unavailable alloc clears handle" 0 (ffi-read-i64 buf 0))
+    (ffi-memset buf 165 16)
+    (expect! count "Metal unavailable download" -1
+      (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> i32) (sym! mtl "rt_metal_download") 0 4096 buf 16))
+    (expect! count "Metal unavailable download does not write" -6510615555426900571 (ffi-read-i64 buf 0))
+    (each (lambda ((h int)) (expect! count "dlclose adapter" 0 (dl-close h))) (list mtl ptx vk))))
+
+;; One adapter context and the pretended driver behind it. The entries use the SDK signatures.
+(struct Vk (lib int) (mock int) (ctx int) (alloc int) (free int) (up int) (down int) (info int))
+
+;; Opens the shipped adapter on the pretended driver: 15 verified shader modules, 15 pipelines with their layouts, the
+;; device, three pools or fences, and the adapter's dummy buffer.
+(def- vk-open! ((count int) (lib int) (mock int) (file str) (p int)) -> Vk !ffi
+  (let ((modules (mock-slot mock 10)))
+    (vk-stage! mock 0)
+    (ffi-write-i64 p 0 -1)
+    (expect! count "Vulkan init status" 0
+      (call-c-fn (c-fn (c-ptr c-str c-ptr u64) -> i32) (sym! lib "rt_vulkan_init_ex") p file (+ p 8) 64))
+    (expect! count "successful init clears the error" "" (ffi-read-cstr (+ p 8) 64))
+    (expect! count "init builds one shader module per kernel" 15 (- (mock-slot mock 10) modules))
+    (expect! count "init objects" '(1 1 1 1 49 0) (mock-live mock))
+    (expect! count "dummy buffer trace" '(1 2 3 4 5) (stages (mock-slot mock 2) nil))
+    (make-vk lib mock (ffi-read-i64 p 0)
+      (sym! lib "rt_vulkan_alloc") (sym! lib "rt_vulkan_free") (sym! lib "rt_vulkan_upload")
+      (sym! lib "rt_vulkan_download") (sym! lib "rt_vulkan_info"))))
+
+;; Destroys the context. Nothing may stay live, and no handle may have been used after its release.
+(def- vk-close! ((count int) (v Vk)) -> any !ffi
+  (call-c-fn (c-fn (c-ptr) -> void) (sym! (vk-lib v) "rt_vulkan_destroy") (vk-ctx v))
+  (expect! count "teardown releases every object" '(0 0 0 0 0 0) (mock-live (vk-mock v))))
+
+;; Uses the public Vulkan info ABI to read handle count and allocated (not logical) bytes.
+(def- vk-info! ((count int) (v Vk) (buf int) (handles i64) (bytes i64) (dispatches i64)) -> any !ffi
+  (ffi-memset buf 165 448)
+  (expect! count "pack_info status" 0 (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (vk-info v) (vk-ctx v) buf))
+  (expect! count "pack_info device" "Host fixture" (bytes-at buf 12))
+  (expect! count "pack_info caps and accounting" (list 4198400 1048576 1 handles bytes dispatches -6510615555426900571)
+    (list (ffi-read-u32 buf 384) (ffi-read-i64 buf 400) (ffi-read-u8 buf 408) (ffi-read-i64 buf 416)
+          (ffi-read-i64 buf 424) (ffi-read-i64 buf 432) (ffi-read-i64 buf 440))))
+
+;; Selects the driver stage that fails (0 for none) and starts a new trace.
+(def- vk-stage! ((mock int) (stage i64)) -> i64 !ffi (mock-set! mock "vkm_fault" stage))
+
+;; Splits a trace into its stages, oldest first.
+(def- stages ((n int) (acc (list int))) -> (list int)
+  (if (= n 0) acc (stages (/ n 16) (cons (mod n 16) acc))))
+
+;; The driver stages reached since the last stage selection, in call order.
+(def- vk-trace ((v Vk)) -> (list int) !ffi (stages (mock-slot (vk-mock v) 2) nil))
+
+;; The adapter's last error text.
+(def- vk-error ((v Vk)) -> (? str) !ffi
+  (ffi-read-cstr (call-c-fn (c-fn (c-ptr) -> c-ptr) (sym! (vk-lib v) "rt_vulkan_last_error") (vk-ctx v)) 256))
+
+;; Checks the exact signed status and output handle as one ownership result.
+(def- vk-alloc! ((count int) (v Vk) (p int) (n int) (status int) (h int) (label str)) -> any !ffi
+  (ffi-write-i64 p 0 -1)
+  (let ((rc (call-c-fn (c-fn (c-ptr u64 c-ptr) -> i32) (vk-alloc v) (vk-ctx v) n p)))
+    (expect! count label (list status h) (list rc (ffi-read-i64 p 0)))))
+
+;; Releases through the real caller, not directly through the bitmap helper.
+(def- vk-free! ((v Vk) (h int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64) -> i32) (vk-free v) (vk-ctx v) h))
+
+;; Forces refusals before allocation and failures at all stages of mapped buffer setup. Only the dummy stays live.
+(def- rollback! ((count int) (v Vk) (buf int)) -> any !ffi
+  (each (lambda ((row any))
+    (let ((stage (nth 0 row)))
+      (vk-stage! (vk-mock v) stage)
+      (vk-alloc! count v buf (nth 1 row) (nth 2 row) 0 (cat "allocation fault stage " (str stage)))
+      (expect! count (cat "rollback trace stage " (str stage)) (nth 3 row) (vk-trace v))
+      (expect! count "rollback leaves only the dummy buffer" '(1 1 1 1 49 0) (mock-live (vk-mock v)))
+      (vk-info! count v buf 0 0 0)))
+    '((0 1048577 -3 nil) (0 18446744073709551615 -7 nil) (1 17 -3 (1)) (2 17 -3 (1 2 7))
+      (3 17 -3 (1 2 3 7)) (4 17 -3 (1 2 3 4 7 8)) (5 17 -3 (1 2 3 4 5 7 8)) (6 17 -3 (1 2 3 4 5 7 8))))
+  (vk-stage! (vk-mock v) 0))
+
+;; A dummy buffer that fails during init must also release the pipelines, device and instance.
+(def- init-faults! ((count int) (lib int) (mock int) (file str) (buf int)) -> any !ffi
+  (each (lambda ((row any))
+    (vk-stage! mock (car row))
+    (expect! count (cat "init fault stage " (str (car row))) (list -3 0 (cadr row))
+      (list (call-c-fn (c-fn (c-ptr c-str c-ptr u64) -> i32) (sym! lib "rt_vulkan_init_ex") buf file (+ buf 8) 96)
+            (ffi-read-i64 buf 0) (ffi-read-cstr (+ buf 8) 96)))
+    (expect! count "failed init releases every object" '(0 0 0 0 0 0) (mock-live mock)))
+    '((1 "vkCreateBuffer failed (VkResult -2)") (3 "vkAllocateMemory failed (VkResult -2)")
+      (5 "vkBindBufferMemory / vkMapMemory failed (VkResult -2)")))
+  (vk-stage! mock 0))
+
+;; Runs the public alloc API across both levels of the bitmap, including every slot.
+(def- fill-slots! ((count int) (v Vk) (p int) (i i64)) -> any !ffi
+  (if (= i 4096) nil
+    (progn (vk-alloc! count v p 0 0 (+ 4096 i) (cat "distinct initial Vulkan handle at slot " (str i)))
+      (fill-slots! count v p (+ i 1)))))
+
+;; Checks reuse in a full bitmap word and at the final index, with exact generations.
+(def- full-table! ((count int) (v Vk) (buf int)) -> any !ffi
+  (fill-slots! count v buf 0)
+  (vk-info! count v buf 4096 65536 0)
+  (vk-stage! (vk-mock v) 0)
+  (vk-alloc! count v buf 0 -3 0 "table exhaustion")
+  (expect! count "full table does not call driver" nil (vk-trace v))
+  (expect! count "release last slot" 0 (vk-free! v 8191))
+  (expect! count "release slot at word edge" 0 (vk-free! v 4159))
+  (expect! count "double free before reuse" -6 (vk-free! v 4159))
+  (vk-alloc! count v buf 17 0 8255 "reuses lowest free slot with next generation")
+  (vk-alloc! count v buf 17 0 12287 "reuses last valid slot with next generation")
+  (expect! count "old generation cannot free replacement" -6 (vk-free! v 4159))
+  (vk-info! count v buf 4096 65568 0))
+
+;; Exercises exact logical transfer extents with unaligned host pointers and canaries.
+(def- transfer! ((count int) (v Vk) (buf int)) -> any !ffi
+  (let ((src (+ buf 1)) (dst (+ buf 65)) (dev (vk-ctx v)) (h 8255)
+        (data "0123456789abcdefg"))
+    (ffi-memset buf 165 128)
+    (ffi-write-bytes src (len data) data)
+    (expect! count "unaligned upload exact logical size" 0 (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> i32) (vk-up v) dev h src 17))
+    (each (lambda ((row any))
+      (let* ((n (nth 0 row)) (which (nth 1 row)) (out (if (nth 2 row) dst 0)) (want (nth 3 row)))
+        (expect! count (cat "download validation " (str row)) want
+          (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> i32) (vk-down v) dev which out n))
+        (expect! count "refused or empty download is untouched" (s/repeat (bytes-byte 165) 19)
+          (bytes-at (- dst 1) 19))))
+      '((18 8255 t -2) (18446744073709551615 8255 t -2) (1 8255 nil -2) (0 8255 nil 0) (0 4159 nil -6)))
+    (expect! count "overlong upload does not overwrite mapping" -2
+      (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> i32) (vk-up v) dev h dst 18))
+    (expect! count "unaligned exact download" 0
+      (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> i32) (vk-down v) dev h dst 17))
+    (expect! count "download contents and both guards" (bytes-concat (list (bytes-byte 165) data (bytes-byte 165)))
+      (bytes-at (- dst 1) 19))))
+
+;; Adds n values of two buffers into a third.
+(def- vk-add! ((v Vk) (a int) (b int) (out int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64 u64 u32) -> i32) (sym! (vk-lib v) "rt_vulkan_add_f32") (vk-ctx v) a b out n))
+
+;; Copies between the two 17-byte buffers of the full table with the view at `desc`.
+(def- vk-copy! ((v Vk) (desc int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64 c-ptr) -> i32) (sym! (vk-lib v) "rt_vulkan_copy_strided_f32") (vk-ctx v) 8255 12287 desc))
+
+;; Last submission: bindings, push constant bytes, first push constant, x and y groups.
+(def- vk-packet ((v Vk)) -> (list int) !ffi
+  (let ((m (vk-mock v)))
+    (list (mock-slot m 11) (mock-slot m 12) (mock-slot m 13) (mock-slot m 14) (mock-slot m 15))))
+
+;; Empty compute, stale operands and invalid copy descriptors never reach the driver. Valid operations run the whole
+;; submission. Both descriptor calls report "vkAllocateDescriptorSets failed", because the adapter shares one message
+;; between them. That is a known limit of the text, so the trace and the VkResult tell the two apart here:
+;; vkResetDescriptorPool (stage 9) fails with -4, and vkAllocateDescriptorSets (stage 10) with -1000069000.
+(def- vk-dispatch! ((count int) (v Vk) (p int)) -> any !ffi
+  (let ((m (vk-mock v)))
+    (vk-stage! m 0)
+    (expect! count "Vulkan empty add skips submission" 0 (vk-add! v 8255 8255 12287 0))
+    (expect! count "Vulkan stale operand refuses" -6 (vk-add! v 4159 8255 12287 1))
+    (expect! count "Vulkan missing copy view refuses" -2 (vk-copy! v 0))
+    (expect! count "no refused op reached driver" nil (vk-trace v))
+    (each (lambda ((row any))
+      (vk-stage! m (car row))
+      (expect! count (cat "descriptor fault stage " (str (car row))) (list -5 (cadr row) (nth 2 row))
+        (list (vk-add! v 8255 8255 12287 1) (vk-trace v) (vk-error v))))
+      '((9 (9) "vkAllocateDescriptorSets failed (VkResult -4)")
+        (10 (9 10) "vkAllocateDescriptorSets failed (VkResult -1000069000)")))
+    (vk-stage! m 0)
+    (expect! count "valid add completes" 0 (vk-add! v 8255 8255 12287 1))
+    (expect! count "add submission order" '(9 10 11 12 13 14 15) (vk-trace v))
+    (expect! count "add bindings, push constants and groups" '(3 4 1 1 1) (vk-packet v))
+    (vk-stage! m 0)
+    (ffi-memset p 0 64)
+    ;; Copy two f32 values into the last two logical lanes, at destination offset 2.
+    (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 1) (ffi-write-i32 p 8 2)
+    (ffi-write-i64 p 40 3)
+    (expect! count "Vulkan copy view refuses one-past logical extent" -2 (vk-copy! v p))
+    (expect! count "out-of-bounds copy view never reached driver" nil (vk-trace v))
+    (ffi-write-i64 p 40 2)
+    (expect! count "Vulkan copy view exact extent completes" 0 (vk-copy! v p))
+    (expect! count "copy submission order" '(9 10 11 12 13 14 15) (vk-trace v))
+    (expect! count "copy bindings, push constants and groups" '(2 36 1 1 1) (vk-packet v))
+    (vk-info! count v p 4096 65568 2)))
+
+;; A failed submit, wait or fence reset loses the context. Later calls must refuse without touching the driver.
+(def- vk-lost! ((count int) (lib int) (mock int) (file str) (p int)) -> any !ffi
+  (each (lambda ((row any))
+    (let ((v (vk-open! count lib mock file p)))
+      (vk-alloc! count v p 4 0 4096 "buffer for a lost context")
+      (vk-stage! mock (car row))
+      (expect! count (cat "lost context stage " (str (car row))) (list -5 (cadr row) (nth 2 row))
+        (list (vk-add! v 4096 4096 4096 1) (vk-trace v) (vk-error v)))
+      (vk-stage! mock 0)
+      (vk-alloc! count v p 4 -5 0 "lost context refuses allocation")
+      (expect! count "lost context refuses dispatch" -5 (vk-add! v 4096 4096 4096 1))
+      (expect! count "lost context leaves the driver alone" nil (vk-trace v))
+      (vk-close! count v)))
+    '((13 (9 10 11 12 13) "vkQueueSubmit failed (VkResult -4)")
+      (14 (9 10 11 12 13 14) "vkWaitForFences failed; Vulkan context marked lost (VkResult 2)")
+      (15 (9 10 11 12 13 14 15) "vkResetFences failed (VkResult -2)"))))
+
+;; Runs the caller lifecycle, letting production teardown pop every remaining slot.
+(def- vulkan-ownership! ((count int) (dir str) (mock int) (file str) (buf int) (darwin bool)) -> any !ffi
+  (let ((lib (open! (cat dir "/libalien_ml_vulkan." (if darwin "dylib" "so")))))
+    (mock-set! mock "vkm_devices" 1)
+    (init-faults! count lib mock file buf)
+    (let ((v (vk-open! count lib mock file buf)))
+      (rollback! count v buf)
+      (full-table! count v buf)
+      (transfer! count v buf)
+      (vk-dispatch! count v buf)
+      (expect! count "full driver ownership before teardown" '(4097 4097 4097 1 49 0) (mock-live mock))
+      (vk-close! count v))
+    (vk-lost! count lib mock file buf)
+    (expect! count "dlclose Vulkan adapter" 0 (dl-close lib))))
+
+;; Rebuilds the shipped Metal helper source with visible symbols, so the test can call every leaf.
+(def- metal-probe! ((dir str) (ld (list str)) (target str)) -> str !exec
+  (let ((obj (cat dir "/metal_probe.o")) (lib (cat dir "/metal_probe")))
+    (leaf-build! "ext/ml/rt_aln/core/metal_as_helpers.als" obj target nil)
+    (run! (append (list "cc" obj "-o" lib) ld))
+    lib))
+
+;; Pins slot exhaustion, first free, packed offsets/stride and stale generations.
+(def- metal-slots! ((count int) (lib int)) -> any !ffi
+  (let* ((alloc (sym! lib "mtl_as_alloc_slot")) (mk (sym! lib "mtl_as_make_handle"))
+         (resolve (sym! lib "mtl_as_resolve_slot")) (p (ffi-alloc-buf 163840))
+         (pk 404750376)) ; LP64 slot: stride 40, live at 32, generation at 24, buffer at 0.
+    (ffi-memset p 1 163840)
+    (expect! count "Metal full table" -1 (call-c-fn (c-fn (c-ptr i64 i64 i64) -> i64) alloc p 163840 40 32))
+    (ffi-write-u8 p (- 163840 8) 0)
+    (expect! count "Metal last slot free" 4095 (call-c-fn (c-fn (c-ptr i64 i64 i64) -> i64) alloc p 163840 40 32))
+    (expect! count "Metal partial last slot not free" -1 (call-c-fn (c-fn (c-ptr i64 i64 i64) -> i64) alloc p 163839 40 32))
+    (let* ((q (+ p 40)) (h (call-c-fn (c-fn (i64 i64) -> i64) mk 1 7)))
+      (ffi-write-i64 q 0 9)
+      (ffi-write-i64 q 24 8)
+      (expect! count "Metal handle encoding" 32769 h)
+      (expect! count "Metal live slot" 1 (call-c-fn (c-fn (i64 c-ptr i64 i64) -> i64) resolve h p 80 pk))
+      (expect! count "Metal unpack rejects truncated generation field" -1
+        (call-c-fn (c-fn (i64 c-ptr i64 i64) -> i64) resolve h p 80 (+ pk 167772160)))
+      (expect! count "Metal wrapped generation skips zero" 4097
+        (call-c-fn (c-fn (i64 i64) -> i64) mk 1 281474976710655))
+      (ffi-write-u8 q 32 0)
+      (expect! count "Metal inactive handle cannot be released again" -1 (call-c-fn (c-fn (i64 c-ptr i64 i64) -> i64) resolve h p 80 pk))
+      (expect! count "Metal freed slot chosen before last slot" 1 (call-c-fn (c-fn (c-ptr i64 i64 i64) -> i64) alloc p 163840 40 32))
+      (ffi-write-i64 q 24 9)
+      (ffi-write-u8 q 32 1)
+      (expect! count "Metal old handle rejected after reuse" -1 (call-c-fn (c-fn (i64 c-ptr i64 i64) -> i64) resolve h p 80 pk))
+      (expect! count "Metal replacement resolves" 1 (call-c-fn (c-fn (i64 c-ptr i64 i64) -> i64) resolve 36865 p 80 pk)))
+    (ffi-free-buf p 163840)))
+
+;; Pins rounded capacity, first-match reuse in the live prefix, and the exact admission caps.
+(def- metal-pool! ((count int) (lib int) (p int)) -> any !ffi
+  (let* ((round (sym! lib "mtl_as_round_alloc")) (find (sym! lib "mtl_as_pool_find"))
+         (admit (sym! lib "mtl_as_pool_can_admit"))
+         (sz (call-c-fn (c-fn (i64) -> i64) round 4097)))
+    ;; Sizes up to 16 share one class, then powers of two up to a page, then whole pages.
+    (each (lambda (row)
+      (expect! count (cat "Metal allocation size " (str (car row))) (cadr row)
+        (call-c-fn (c-fn (i64) -> i64) round (car row))))
+      '((0 16) (1 16) (4 16) (8 16) (15 16) (16 16) (17 32) (31 32) (32 32) (33 64) (2049 4096) (4095 4096)
+        (4096 4096) (4097 8192) (8192 8192) (8193 12288) (-4096 -4096) (-4095 -4095) (-1 -1)))
+    (ffi-memset p 0 48)
+    (ffi-write-i64 p 8 4096)
+    (ffi-write-i64 p 24 8192)
+    (ffi-write-i64 p 40 8192)
+    (each (lambda (row)
+      (expect! count (cat "Metal pool matching " (str row)) (nth 2 row)
+        (call-c-fn (c-fn (c-ptr i64 i64 i64 i64) -> i64) find p (car row) (cadr row) 524304 sz)))
+      '((48 3 1) (48 1 -1) (31 3 -1)))
+    (each (lambda (row)
+      (expect! count (cat "Metal pool admission " (str row)) (nth 3 row)
+        (call-c-fn (c-fn (i64 i64 i64) -> i64) admit (car row) (cadr row) (nth 2 row))))
+      '((67108864 127 201326592 1) (67108865 127 0 0) (8192 128 0 0) (8192 127 268427265 0) (8192 0 -1 0)))))
+
+;; Writes n0, n1, n2 (u32) and the six u64 offsets and strides of an RtMetalCopy3D.
+(def- copy-desc! ((p int) (n (list i64)) (w (list i64))) -> any !ffi
+  (ffi-memset p 0 64)
+  (put-words! p 4 n)
+  (put-words! (+ p 16) 8 w))
+
+;; Writes consecutive little-endian words of the given byte width. A negative u64 stands for its bit pattern.
+(def- put-words! ((p int) (width i64) (xs (list int))) -> any !ffi
+  (if (null xs) nil
+    (progn
+      (cond
+        ((= width 4) (ffi-write-bytes p 4 (bytes-u32 (car xs))))
+        ((< (car xs) 0) (ffi-write-i64 p 0 (car xs)))
+        (t (ffi-write-u64 p 0 (car xs))))
+      (put-words! (+ p width) width (cdr xs)))))
+
+;; Checks 3-D copies, the SDPA split and unaligned token IDs through the leaves behind the header's inline wrappers.
+;; Copy rows: label, extents, (src off, s0, s1, dst off, s0, s1), source and destination elements, status. For extents
+;; 2 3 4 a destination needs s1 >= 4, and s0 >= 2 * s1 + 4.
+(def- metal-headers! ((count int) (lib int) (p int)) -> any !ffi
+  (let ((cp (sym! lib "w5a_md_metal_copy3d_check")) (ids (sym! lib "w5a_md_metal_embed_ids_ok"))
+        (split (sym! lib "w5a_md_metal_sdpa_auto_split")))
+    (each (lambda ((row any))
+      (copy-desc! p (nth 1 row) (nth 2 row))
+      (let ((before (bytes-at p 64)))
+        (expect! count (cat "copy3d " (nth 0 row)) (nth 5 row)
+          (call-c-fn (c-fn (c-ptr i64 u64 u64) -> i64) cp p 64 (nth 3 row) (nth 4 row)))
+        (expect! count "copy3d does not write descriptor" before (bytes-at p 64))))
+      '(("exact extents" (2 3 4) (1 12 4 2 12 4) 25 26 0)
+        ("source one short" (2 3 4) (1 12 4 2 12 4) 24 26 -2)
+        ("destination one short" (2 3 4) (1 12 4 2 12 4) 25 25 -2)
+        ("destination planes overlap" (2 3 4) (1 12 4 2 11 4) 25 26 -2)
+        ("destination rows overlap while planes fit" (2 3 4) (1 12 4 2 12 3) 25 26 -2)
+        ("destination rows overlap while planes are far apart" (2 3 4) (1 12 4 2 100 3) 25 1000 -2)
+        ("destination rows coincide" (2 3 4) (1 12 4 2 12 0) 25 26 -2)
+        ("source rows may overlap" (2 3 4) (1 12 3 2 12 4) 25 26 0)
+        ("one row needs no row stride" (2 1 4) (1 12 0 2 4 0) 25 26 0)
+        ("one plane needs no plane stride" (1 3 4) (1 0 4 2 0 4) 25 26 0)
+        ("offset arithmetic overflow" (2 3 4) (1 -1 4 2 12 4) 25 26 -7)
+        ("dimension above the cap" (4294966784 1 1) (0 0 0 0 1 0) 1 18446744073709551615 -7)
+        ("empty copy" (2 0 4) (-1 -1 -1 -1 -1 -1) 0 0 0)))
+    (each (lambda ((row any))
+      (expect! count (cat "SDPA split " (str row)) (nth 2 row)
+        (call-c-fn (c-fn (u64 u64) -> i64) split (car row) (cadr row))))
+      '((637 1 1) (636 1 2) (319 1 2) (318 1 4) (18446744073709551615 0 4) (18446744073709551615 2 1)))
+    (let ((q (+ p 1)))
+      (each (lambda (row)
+        (ffi-write-i64 q 0 (car row))
+        (expect! count (cat "unaligned Metal embed ID " (str row)) (nth 3 row)
+          (call-c-fn (c-fn (c-ptr i64 i64 i64 i64) -> i64) ids q (if (= (nth 2 row) 2) 8 4) 1 (nth 1 row) (nth 2 row))))
+        '((7 8 2 1) (7 7 2 0) (-1 8 2 0) (2500000000 3000000000 0 1) (2500000000 3000000000 1 0) (0 8 3 0))))))
+
+;; One planner operation with a request whose spans are all exact: kind, four handles, four byte lengths, arguments,
+;; then the u32 parameters and the two metadata words (nil if the planner leaves them alone). `caps` lists the
+;; arguments that must accept 4294966783 and refuse 4294966784, and `over` the ones where only the refusal applies,
+;; because another check needs the operation's other arguments to grow as well.
+(struct PlanOp (name str) (kind i64) (handles (list i64)) (lens (list i64)) (args (list i64))
+        (words (list i64)) (w64 any) (w72 any) (caps (list i64)) (over (list i64)))
+
+;; All 15 operations that mtl_as_plan_op dispatches. Extents are small and distinct, so a wrong product shows.
+(def- plan-ops () -> (list PlanOp)
+  (list
+    (make-planop "gemm_f32" 0 '(1 2 3 0) '(40 60 24 0) '(2 3 5 1 2) '(2 3 5 1 1) nil nil '(0 1 2) nil)
+    (make-planop "gemm_f16" 1 '(1 2 3 0) '(20 30 12 0) '(2 3 5 0 1) '(2 3 5 0 1) nil nil '(0 1 2) nil)
+    (make-planop "gemv_f32" 2 '(1 2 3 0) '(20 60 12 0) '(3 5 2) '(3 5 1 0) nil nil '(0 1) nil)
+    (make-planop "gemv_f16" 3 '(1 2 3 0) '(10 30 6 0) '(3 5 0) '(3 5 0 0) nil nil '(0 1) nil)
+    (make-planop "q8_0_gemv" 4 '(1 2 3 4) '(20 15 12 12) '(3 5) '(3 5 1 0) nil nil '(0 1) nil)
+    (make-planop "q4_g32_gemv" 5 '(1 2 3 4) '(32 12 24 12) '(3 8 4) '(3 8 1 4) nil nil '(0) '(1))
+    (make-planop "rmsnorm_f32" 6 '(1 2 3 0) '(24 12 24 0) '(2 3 897988541) '(2 3 897988541 1) nil nil '(0 1) nil)
+    (make-planop "rope_f32" 7 '(1 2 3 4) '(32 64 64 32) '(2 3 4 5 9) '(2 3 4 1 5) nil 4 nil '(0 1 2 3))
+    (make-planop "softmax_f32" 8 '(1 2 0 0) '(24 24 0 0) '(2 3) '(2 3) nil nil '(0 1) nil)
+    (make-planop "causal_sdpa_f32" 9 '(1 2 3 4) '(96 80 80 96) '(1 4 2 3 2 5 2 1065353216 7)
+      '(1 4 2 3 2 2 1065353216 1 5) 2 6 nil '(0 1 3 5 6))
+    (make-planop "swiglu_f32" 10 '(1 2 3 0) '(12 12 12 0) '(3) '(3) nil nil '(0) nil)
+    (make-planop "add_f32" 11 '(1 2 3 0) '(12 12 12 0) '(3) '(3) nil nil '(0) nil)
+    (make-planop "embed_f32" 12 '(1 2 3 0) '(40 24 24 0) '(3 2 5 2) '(3 2 5 2) nil 6 '(2) '(0 1))
+    (make-planop "cast_f32_to_f16" 13 '(1 2 0 0) '(12 6 0 0) '(3) '(3) nil nil '(0) nil)
+    (make-planop "cast_f16_to_f32" 14 '(1 2 0 0) '(6 12 0 0) '(3) '(3) nil nil '(0) nil)))
+
+;; Replaces element i.
+(def- with-nth ((xs (list i64)) (i i64) (v int)) -> (list int)
+  (if (= i 0) (cons v (cdr xs)) (cons (car xs) (with-nth (cdr xs) (- i 1) v))))
+
+;; Little-endian u32 words.
+(def- u32s ((xs (list int))) -> (list str)
+  (if (null xs) nil (cons (bytes-u32 (car xs)) (u32s (cdr xs)))))
+
+;; The 80 plan bytes and 8 guard bytes that one status leaves behind, over a buffer of 165s.
+(def- plan-bytes ((status i64) (words (list int)) (w64 any) (w72 any)) -> str
+  (let* ((a5 (s/repeat (bytes-byte 165) 88)) (head (if (= status 0) (string-join (u32s words) "") "")))
+    (cat head (sub a5 (len head) 64) (if w64 (bytes-u64 w64) (sub a5 0 8)) (if w72 (bytes-u64 w72) (sub a5 0 8)) (sub a5 0 8))))
+
+;; Plans one request and compares the status and every output byte. A refusal or a no-op writes nothing, and a zero
+;; fill writes only its byte count.
+(def- plan! ((count int) (f int) (p int) (label str) (kind i64) (handles (list int)) (lens (list int)) (args (list int))
+             (status i64) (want str)) -> any !ffi
+  (let ((out (+ p 192)))
+    (ffi-memset p 0 192)
+    (ffi-memset out 165 88)
+    (ffi-write-i64 p 0 kind)
+    (put-words! (+ p 8) 8 handles)
+    (put-words! (+ p 40) 8 lens)
+    (put-words! (+ p 96) 8 args)
+    (expect! count (cat "Metal plan " label) status (call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) f p 192 out 80))
+    (expect! count (cat "Metal plan bytes " label) want (bytes-at out 88))))
+
+;; Visits 0 to n-1.
+(def- times! ((n i64) (f (fn (i64) any !ffi))) -> any !ffi
+  (if (= n 0) nil (progn (times! (- n 1) f) (funcall f (- n 1)))))
+
+;; Every operation: exact spans, each span one byte short, unsigned maximum spans, and both sides of the dimension cap.
+(def- plan-op! ((count int) (f int) (p int) (op PlanOp)) -> any !ffi
+  (let* ((name (planop-name op)) (kind (planop-kind op)) (hs (planop-handles op)) (lens (planop-lens op)) (args (planop-args op))
+         (words (planop-words op)) (w64 (planop-w64 op)) (w72 (planop-w72 op)) (none (plan-bytes 1 nil nil nil))
+         (big '(18446744073709551615 18446744073709551615 18446744073709551615 18446744073709551615)))
+    (plan! count f p (cat name " exact spans") kind hs lens args 0 (plan-bytes 0 words w64 w72))
+    (plan! count f p (cat name " unsigned spans") kind hs big args 0 (plan-bytes 0 words w64 w72))
+    (times! 4 (lambda ((i i64))
+      (if (= (nth i lens) 0) nil
+        (plan! count f p (cat name " short span " (str i)) kind hs (with-nth lens i (- (nth i lens) 1)) args -2 none))))
+    (each (lambda ((i i64))
+      (plan! count f p (cat name " argument at the cap " (str i)) kind hs big (with-nth args i 4294966783) 0
+        (plan-bytes 0 (with-nth words i 4294966783) w64 w72))) (planop-caps op))
+    (each (lambda ((i i64))
+      (plan! count f p (cat name " argument above the cap " (str i)) kind hs big (with-nth args i 4294966784) -7 none))
+      (append (planop-caps op) (planop-over op)))))
+
+;; Rows with a rule of their own: kind, arguments, status, then the zero-fill byte count. All spans are maximal, so
+;; only the arguments decide. The -7 rows with large extents each overflow one product, or wrap one to a small value.
+(def- plan-shape-rows () -> (list any)
+  '((0 (0 3 5) 1) (0 (2 0 5) 1) (0 (2 3 0) 2 24) (1 (2 3 0) 2 12) (0 (0 4294966784 5) 1)
+    (0 (4294966783 1 4294966783) -7) (0 (1 4294966783 4294966783) -7) (0 (4294966783 4294966783 1) -7)
+    (1 (4294966783 1 4294966783) -7) (1 (1 4294966783 4294966783) -7) (1 (4294966783 4294966783 1) -7)
+    (2 (0 5 1) 1) (2 (3 0 1) 2 12) (3 (0 5 1) 1) (3 (3 0 1) 2 6)
+    (2 (4294966783 4294966783 1) -7) (3 (4294966783 4294966783 1) -7)
+    (2 (2147483648 2147483648 0) -7) (4 (0 5) 1) (4 (3 0) 2 12)
+    (5 (0 8 4) 1) (5 (3 0 4) 2 12) (5 (3 8 0) -2) (5 (3 9 3) -2) (5 (3 6 4) -2) (5 (3 4294967296 4) -7)
+    (5 (3 8 4294967296) -7) (5 (3 4294966784 4294966784) -7) (5 (4294966783 4294966782 2) -7)
+    (6 (0 3 0) 1) (6 (2 0 0) 1) (6 (2 3 4294967296) -2) (6 (4294966783 4294966783 0) -7)
+    (7 (0 3 4 5 0) 1) (7 (2 3 1 5 0) 1) (7 (2 0 4 5 0) -2) (7 (2 3 5 5 0) -2) (7 (2 3 4 4294966781 0) -7)
+    (7 (1 4294966000 4294966782 0 0) -7) (7 (4294966783 1 4294966782 0 0) -7) (7 (4294966783 1 4 0 0) -7)
+    (8 (0 3) 1) (8 (2 0) 1) (8 (4294966783 4294966783) -7)
+    (9 (0 4 2 3 2 5 2 0 0) 1) (9 (1 0 2 3 2 5 2 0 0) 1) (9 (1 4 2 0 2 5 2 0 0) 1) (9 (1 4 2 3 2 5 0 0 0) 1)
+    (9 (1 4 2 3 0 5 2 0 0) 2 96) (9 (1 4 0 3 2 5 2 0 0) -2) (9 (1 3 2 3 2 5 2 0 0) -2) (9 (1 4 2 3 6 5 2 0 0) -2)
+    (9 (1 4 2 3 2 5 2 4294967296 0) -2) (9 (1 4294967296 2 3 2 5 2 0 0) -7)
+    (9 (1 4294966784 4294966784 3 2 5 2 0 0) -7) (9 (1 4 2 3 4294966784 4294966784 2 0 0) -7)
+    (9 (2147483648 4 2 3 2 5 2 0 0) -7) (9 (1 4 4 4294966783 2 5 4294966783 0 0) -7)
+    (9 (1 4 4 1 2 4294966783 4294966783 0 0) -7) (9 (1 2 2 1 2 1073741824 2147483648 0 0) -7)
+    (9 (1 2 2 1073741824 2 5 2147483648 0 0) -7) (9 (1 4 2 4294966783 2 5 2 0 0) -7)
+    (10 (0) 1) (11 (0) 1) (12 (0 2 5 0) 1) (12 (3 0 5 0) 1) (12 (3 2 5 3) -2) (12 (0 0 5 3) -2)
+    (12 (2147483648 2 5 0) -7) (12 (1 4294966783 4294966783 0) -7) (13 (0) 1) (14 (0) 1)
+    (5 (3 0 4294966784) -7) (7 (4611686018427387904 3 8 5 0) -7) (7 (1 3 4294966784 5 0) -7)
+    (7 (2 18446744073709551612 4 4 0) -7)
+    (7 (2 4 4 18446744073709551612 0) -7) (9 (4611686018427387904 4 4 3 2 5 2 0 0) -7)
+    (9 (1 4 4 2147483648 2 5 2147483648 0 0) -7) (9 (1 4 4 1 2 2147483648 2147483648 0 0) -7)
+    (12 (9223372036854775808 2 5 0) -7) (12 (2 9223372036854775808 4 0) -7)
+    (15 (1 1 1) -2) (-1 (1 1 1) -2)))
+
+;; Rows that succeed at a limit: kind, arguments, parameters, and the two metadata words.
+(def- plan-limit-rows () -> (list any)
+  '((7 (2 3 4 4294966780 0) (2 3 4 0 4294966780) nil 4) (7 (2 4294966783 4 0 1) (2 4294966783 4 1 0) nil 4)
+    (9 (1 4 2 3 2 4294966783 2 0 0) (1 4 2 3 2 2 0 0 4294966783) 2 6)
+    (9 (1 2 2 4294966783 2 5 2 0 0) (1 2 2 4294966783 2 2 0 0 5) 2 4294966783)
+    (9 (1 4 2 3 5 5 2 0 0) (1 4 2 3 5 2 0 0 5) 2 6)
+    (12 (2147483391 2 5 0) (2147483391 2 5 0) nil 4294966782)))
+
+;; Checks every operation, then the rules that depend on argument values, handles and buffer sizes.
+(def- metal-plan! ((count int) (lib int) (p int)) -> any !ffi
+  (let ((f (sym! lib "mtl_as_plan_op")) (big '(-1 -1 -1 -1)) (none (plan-bytes 1 nil nil nil)))
+    (expect! count "Metal planner operations" 15 (length (plan-ops)))
+    (each (lambda ((op PlanOp)) (plan-op! count f p op)) (plan-ops))
+    (each (lambda ((row any))
+      (plan! count f p (str row) (car row) '(1 2 3 4) big (cadr row) (nth 2 row) (plan-bytes (nth 2 row) nil (nth 3 row) nil)))
+      (plan-shape-rows))
+    (each (lambda ((row any))
+      (plan! count f p (str row) (car row) '(1 2 3 4) big (cadr row) 0 (plan-bytes 0 (nth 2 row) (nth 3 row) (nth 4 row))))
+      (plan-limit-rows))
+    (plan! count f p "rmsnorm without weights" 6 '(1 0 3 0) '(24 0 24 0) '(2 3 0) 0 (plan-bytes 0 '(2 3 0 0) nil nil))
+    (plan! count f p "embed u32 ids" 12 '(1 2 3 0) '(40 12 24 0) '(3 2 5 0) 0 (plan-bytes 0 '(3 2 5 0) nil 6))
+    (plan! count f p "embed u32 ids short" 12 '(1 2 3 0) '(40 11 24 0) '(3 2 5 0) -2 none)
+    (plan! count f p "embed output aliases table" 12 '(3 2 3 0) big '(3 2 5 0) -2 none)
+    (plan! count f p "embed output aliases ids" 12 '(1 3 3 0) big '(3 2 5 0) -2 none)
+    (each (lambda ((kind i64)) (plan! count f p "cast in place" kind '(1 1 0 0) big '(3) -2 none)) '(13 14))
+    (plan! count f p "add before the buffer size checks" 11 '(1 2 3 0) big '(3) 0 (plan-bytes 0 '(3) nil nil))
+    (each (lambda ((row any))
+      (expect! count (cat "Metal plan buffer sizes " (str row)) (nth 2 row)
+        (call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) f p (car row) (+ p 192) (cadr row))))
+      '((191 80 -2) (192 79 -2) (192 80 0)))))
+
+;; Runs every Metal helper group on each supported host.
+(def- metal-cases! ((count int) (dir str) (ld (list str)) (p int) (target str)) -> any (!exec !ffi)
+  (let ((lib (open! (metal-probe! dir ld target))))
+    (metal-slots! count lib)
+    (metal-pool! count lib p)
+    (metal-headers! count lib p)
+    (metal-plan! count lib p)
+    (expect! count "dlclose Metal probe" 0 (dl-close lib))))
+
+;; Isolates a single emitted entry verbatim, keeping its original launch directives.
+(def- ptx-entry ((text str) (name str)) -> str
+  (let ((i (string-find text (cat ".visible .entry " name "(") 0)))
+    (if (< i 0) (error (cat "missing PTX entry " name))
+      (let ((j (string-find text "\n}\n" i)))
+        (if (< j 0) (error (cat "unterminated PTX entry " name))
+          (cat ".version 7.0\n.target sm_80\n.address_size 64\n" (sub text i (+ j 3))))))))
+
+;; Creates interpreter storage sized to the supplied fixture, not to the claimed dimensions.
+(def- ptr ((id i64) (xs (list int))) -> (list any)
+  (pi/ptx-arg-ptr (sim/make-simbuf id 'i32 (lane-vec xs (pvec-empty)))))
+
+;; Packs signed i32 lanes in interpreter order.
+(def- lane-vec ((xs (list int)) (v (pvec int))) -> (pvec int)
+  (if (null xs) v (lane-vec (cdr xs) (pvec-push v (car xs)))))
+
+;; Makes the exact unsigned 32-bit PTX dimension argument.
+(def- scalar ((n int)) -> any (sim/sim-arg-scalar 'u32 n))
+
+;; Reads all lanes, including the canary beyond the logical input when supplied.
+(def- lanes ((result any) (name str)) -> (list i64)
+  (sim/buf-i32-to-list (map-get (nth 1 (cdr result)) name)))
+
+;; Runs mask kernels with one or two threads and exact state, sequence and batch edges.
+;; Short buffers ensure an out-of-bounds access fails even if it would not write.
+(def- mask-case! ((count int) (ptx str) (wide bool) (row any)) -> any !ffi
+  (let* ((label (car row)) (b (nth 1 row)) (rm (nth 2 row)) (state (nth 3 row)) (grid (nth 4 row))
+         (want (nth 5 row)) (before (if wide '(1065353216 1073741824 1077936128 1082130432 77)
+                                   '(1073758080 1082146880 1086333088 1090531456 77)))
+         (masked (if wide '(1065353216 -8388608 1077936128 -8388608 77)
+                   '(-8372352 -8372160 -8380256 -8376192 77)))
+         (r (pi/ptx-launch ptx grid '(2 1 1)
+              (list (ptr 1 before) (ptr 2 state) (ptr 3 '(85)) (ptr 4 rm)
+                    (scalar b) (scalar (if wide 4 8)) (scalar 1) (scalar 1) (scalar 1) (ptr 5 '(8 77))) 40000)))
+    (expect! count (cat label " PTX result") 'ok (if (eq (car r) 'ok) 'ok r))
+    (expect! count (cat label " logits") (if (= want 0) masked before) (lanes r "logits"))
+    (expect! count (cat label " error flags") (list (if (= want 1) 9 8) 77) (lanes r "err_out"))
+    (expect! count (cat label " states untouched") state (lanes r "states"))))
+
+;; Checks both widths and distinguishes a silent row skip from a sticky error bit.
+(def- grammar-masks! ((count int) (text str)) -> any !ffi
+  (each (lambda ((name str))
+    (let ((ptx (ptx-entry text name)) (wide (equal name "grammar_apply_mask_f32")))
+      (each (lambda ((row any)) (mask-case! count ptx wide (cons (cat name " " (car row)) (cdr row))))
+        '(("last valid" 1 (0) (0) (1 1 1) 0) ("empty batch" 0 (0) (0) (1 1 1) 2)
+          ("extra grid row" 1 (-1) (0) (1 2 1) 2) ("skip row" 1 (-1) (0) (1 1 1) 2)
+          ("out of range sequence" 1 (1) (0) (1 1 1) 1) ("negative sequence" 1 (-2) (0) (1 1 1) 1)
+          ("out of range state" 1 (0) (1) (1 1 1) 1) ("negative state" 1 (0) (-1) (1 1 1) 1)))))
+    '("grammar_apply_mask_f32" "grammar_apply_mask_bf16")))
+
+;; Exercises current state, token and next-state checks through the emitted transition.
+(def- grammar-advance! ((count int) (text str)) -> any !ffi
+  (let ((ptx (ptx-entry text "grammar_advance_state")))
+    (each (lambda ((row any))
+      (let* ((label (car row)) (state (cadr row)) (token (nth 2 row)) (next (nth 3 row))
+             (r (pi/ptx-launch ptx '(1 1 1) '(2 1 1)
+                  (list (ptr 1 (list state 77)) (ptr 2 (list token)) (ptr 3 (list 0 0 1 next))
+                        (ptr 4 '(0)) (scalar 1) (scalar 2) (scalar 2) (scalar 1) (ptr 5 '(8 77))) 40000)))
+        (expect! count (cat label " PTX result") 'ok (if (eq (car r) 'ok) 'ok r))
+        (expect! count (cat label " state and guard") (list (nth 4 row) 77) (lanes r "states"))
+        (expect! count (cat label " sticky error bit") (list (nth 5 row) 77) (lanes r "err_out"))))
+      '(("valid last token" 1 1 0 0 8) ("token equals vocabulary" 1 2 0 1 10)
+        ("negative token" 1 -1 0 1 10) ("current state equals limit" 2 1 0 2 9)
+        ("next state equals limit" 1 1 2 1 12) ("negative next state" 1 1 -1 1 12)))))
+
+;; Links the real FSM host entrypoints to the recording driver shim.
+(def- fsm-build! ((dir str) (target str) (darwin bool)) -> str !exec
+  (let ((obj (cat dir "/fsm_mock.o")) (lib (cat dir "/fsm." (if darwin "dylib" "so"))))
+    (leaf-build! "tests/ml/rt_aln/ffi/p3_sdk_fsm_driver_mock.als" obj target nil)
+    (run! (list "ar" "rcs" (cat dir "/libfsm_mock.a") obj))
+    (run! (list "build/alien" "-O2" "--lib-dir" "lib" "--file" "ext/ml/fsm/fsm_cuda.aln"
+                "--lib" "--link-shared" lib "--link-dir" dir "--link-lib" "fsm_mock" "--link-lib" "pthread" "--link-lib" "m"))
+    lib))
+
+;; Reads the driver trace, whose slots p3_sdk_fsm_driver_mock.als lists.
+(def- fsm-seen ((f int) (i i64)) -> (list int) !ffi
+  (if (= i 19) nil (cons (call-c-fn (c-fn (i64) -> u64) f i) (fsm-seen f (+ i 1)))))
+
+;; The loaded adapter: driver controls, a 64-byte tensor area, and the stream every call passes.
+(struct Fsm (lib int) (count int) (buf int) (stream i64))
+
+;; Address of an offset into the tensor area, or NULL for nil.
+(def- fsm-at ((m Fsm) (off any)) -> int (if off (+ (fsm-buf m) off) 0))
+
+;; Makes one call against a fresh trace, with a nil batch for the argmax signature. Then checks the status, the launched
+;; kernel name, the whole trace and that the adapter wrote to neither tensor.
+(def- fsm-check! ((m Fsm) (label str) (token i64) (f int) (a int) (b int) (batch any) (v i64)
+                  (status i64) (kernel str) (trace (list int))) -> any !ffi
+  (let ((count (fsm-count m)) (lib (fsm-lib m)) (p (fsm-buf m)) (name (+ (fsm-buf m) 64)))
+    (ffi-memset p 165 128)
+    (call-c-fn (c-fn (i64) -> i64) (sym! lib "fsm_reset") token)
+    (expect! count (cat label " status") status
+      (if batch (call-c-fn (c-fn (c-ptr c-ptr i32 i32 c-ptr) -> i32) f a b batch v (fsm-stream m))
+        (call-c-fn (c-fn (c-ptr i32 c-ptr c-ptr) -> i32) f a v b (fsm-stream m))))
+    (expect! count (cat label " trace") trace (fsm-seen (sym! lib "fsm_seen") 0))
+    (call-c-fn (c-fn (c-ptr) -> i64) (sym! lib "fsm_kernel") name)
+    (expect! count (cat label " kernel") kernel (ffi-read-cstr name 64))
+    (expect! count (cat label " tensors unchanged") (s/repeat (bytes-byte 165) 64) (bytes-at p 64))))
+
+;; Trace of a call that stops before the launch, after `pins` pins of which `cold` carried PTX.
+(def- fsm-stopped ((m Fsm) (pins i64) (cold i64)) -> (list int)
+  (list pins cold 0 (if (= pins 0) 0 1) (if (= pins 0) 0 (fsm-stream m)) 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+
+;; One mask function. Shape rows: batch, vocabulary, x grid at 4 and at 8 logits per thread, mask words per row.
+;; Refusal rows: label, logits and mask offsets (nil for NULL), batch, vocabulary. The masks start 32 bytes in.
+(def- fsm-mask! ((m Fsm) (type str) (wide bool)) -> any !ffi
+  (let* ((f (sym! (fsm-lib m) (cat "alien_fsm_cuda_apply_mask_" type))) (kernel (cat "alien_fsm_apply_mask_" type "_kernel"))
+         (p (fsm-buf m)) (stream (fsm-stream m)))
+    (each (lambda ((row any))
+      (fsm-check! m (cat "FSM " type " " (car row)) 7
+        f (fsm-at m (nth 1 row)) (fsm-at m (nth 2 row)) (nth 3 row) (nth 4 row) 1 "" (fsm-stopped m 0 0)))
+      (append (if wide '(("logits off by a half word" 2 32 1 1)) nil)
+        '(("NULL logits" nil 32 1 1) ("NULL masks" 0 nil 1 1) ("logits off by a byte" 1 32 1 1)
+          ("masks off by a byte" 0 33 1 1) ("masks off by a half word" 0 34 1 1) ("masks off by a word" 0 36 1 1)
+          ("empty batch" 0 32 0 1) ("negative batch" 0 32 -1 1) ("batch overflow" 0 32 65536 1)
+          ("empty vocabulary" 0 32 1 0) ("negative vocabulary" 0 32 1 -1) ("vocabulary overflow" 0 32 1 262145))))
+    (fsm-check! m (cat "FSM " type " module unavailable") -46 f p (+ p 32) 1 1 46 "" (fsm-stopped m 1 0))
+    (fsm-check! m (cat "FSM " type " cold retry then unavailable") 0 f p (+ p 32) 1 1 999 "" (fsm-stopped m 2 1))
+    (each (lambda ((row any))
+      (let* ((lo (nth 5 row)) (mo (nth 6 row)) (b (car row)) (v (cadr row)))
+        (fsm-check! m (cat "FSM " type " launch " (str row)) 7 f (+ p lo) (+ p mo) b v 37 kernel
+          (list 1 0 1 1 stream 7 (nth (if wide 2 3) row) b 1 256 1 1 0 stream (+ p lo) (+ p mo) b v (nth 4 row)))))
+      (append (if wide nil '((1 1 1 1 1 2 32)))
+        '((1 1 1 1 1 4 40) (1 64 1 1 1 0 32) (1 65 1 1 2 0 32) (2 1024 1 1 16 0 32) (2 1025 2 1 17 0 32) (3 2048 2 1 32 0 32)
+          (4 2049 3 2 33 0 32) (65535 262144 256 128 4096 0 32))))))
+
+;; The argmax function: logits need 2-byte and the output 4-byte alignment. The grid is always one block.
+(def- fsm-argmax! ((m Fsm)) -> any !ffi
+  (let* ((f (sym! (fsm-lib m) "alien_fsm_cuda_argmax_fp16")) (p (fsm-buf m)) (stream (fsm-stream m)))
+    (each (lambda ((row any))
+      (fsm-check! m (cat "FSM argmax " (car row)) 7 f (fsm-at m (nth 1 row)) (fsm-at m (nth 2 row)) nil (nth 3 row)
+        1 "" (fsm-stopped m 0 0)))
+      '(("NULL logits" nil 32 1) ("NULL output" 0 nil 1) ("logits off by a byte" 1 32 1) ("output off by a byte" 0 33 1)
+        ("output off by a half word" 0 34 1) ("empty vocabulary" 0 32 0) ("negative vocabulary" 0 32 -1)
+        ("vocabulary overflow" 0 32 262145)))
+    (fsm-check! m "FSM argmax module unavailable" -46 f p (+ p 32) nil 1 46 "" (fsm-stopped m 1 0))
+    (fsm-check! m "FSM argmax cold retry then unavailable" 0 f p (+ p 32) nil 1 999 "" (fsm-stopped m 2 1))
+    (each (lambda ((row any))
+      (let ((l (+ p (car row))) (o (+ p (cadr row))) (v (nth 2 row)))
+        (fsm-check! m (cat "FSM argmax launch " (str row)) 7 f l o nil v 37 "alien_fsm_argmax_fp16_kernel"
+          (list 1 0 1 1 stream 7 1 1 1 256 1 1 0 stream l v o 0 0))))
+      '((0 32 1) (2 36 1) (0 32 262144)))))
+
+;; All four grammar functions of the FSM adapter: NULL pointers, alignment, bounds, driver errors and exact launches.
+(def- fsm-abi! ((count int) (dir str) (target str) (darwin bool)) -> any (!exec !ffi)
+  (let* ((lib (open! (fsm-build! dir target darwin))) (p (ffi-alloc-buf 128)) (m (make-fsm lib count p 20560)))
+    (fsm-mask! m "fp32" t)
+    (fsm-mask! m "fp16" nil)
+    (fsm-mask! m "bf16" nil)
+    (fsm-argmax! m)
+    (ffi-free-buf p 128)
+    (expect! count "dlclose CUDA FSM adapter" 0 (dl-close lib))))
+
+;; The recorder stores actual successful writes and the full command list separately.
+(struct Recorder (fault i64) (poisoned bool) (calls (list any)) (writes any))
+
+;; Records CUDA copies and launch packets; only a successful copy changes the output map.
+(impl (ctx/CcvDriver Recorder)
+  (def ccv-env ((r Recorder) (key any)) -> any (case key (poisoned (recorder-poisoned r)) (context 1) (else nil)))
+  (def ccv-ptx ((_r Recorder) (_k sym)) -> str (error "unexpected module load"))
+  (def ccv-op ((r Recorder) (op sym) (a (list any))) -> (pair any Recorder)
+    (let ((r1 (recorder-with-calls r (cons (cons op a) (recorder-calls r)))))
+      (case op
+        (poison (cons nil (recorder-with-poisoned r1 t)))
+        (copy (if (and (= (car a) 200) (not (= (recorder-fault r) 0))) (cons (recorder-fault r) r1)
+                (cons 0 (recorder-with-writes r1 (put (recorder-writes r1) (car a) (cadr a))))))
+        (launch (cons (recorder-fault r) r1))
+        (else (error (cat "unexpected driver op " (str op))))))))
+
+;; A real ordered copy pipeline stops at the first failure even if it is recoverable.
+;; A lost driver must refuse the next phase as well. All later destinations stay untouched.
+(def- copies! ((count int) (code i64)) -> any !ffi
+  (let* ((original (map 100 91 200 92 300 93 400 94))
+         (c (ctx/new-ctx (make-recorder code nil nil original))))
+    (bind (ok c) (ops/copy-many! c '((100 11 4) (200 22 4) (300 33 4)) nil)
+      (let ((r (ctx/ctx-u c)) (lost (= code 700)))
+        (expect! count "partial copy result" nil ok)
+        (expect! count "only prefix copies called" '((copy 100 11 4) (copy 200 22 4))
+          (if lost (reverse (cdr (recorder-calls r))) (reverse (recorder-calls r))))
+        (expect! count "fatal copy poisons context" lost (recorder-poisoned r))
+        (expect! count "skipped destination untouched" 93 (get (recorder-writes r) 300))
+        (expect! count "first copy completed" 11 (get (recorder-writes r) 100))
+        (expect! count "failed copy destination untouched" 92 (get (recorder-writes r) 200))
+        (bind (next c) (ops/copy-many! c '((400 44 4)) nil)
+          (expect! count "next pipeline is refused only if poisoned" (not lost) next)
+          (expect! count "next pipeline buffer" (if lost 94 44) (get (recorder-writes (ctx/ctx-u c)) 400)))))))
+
+;; Exercises the exact CUDA error relay after an ordered launch.
+(def- cuda-cases! ((count int)) -> any !ffi
+  (copies! count 400)
+  (copies! count 700)
+  (let* ((c0 (ctx/new-ctx (make-recorder 400 nil nil (map))))
+         (c (ctx/keep c0 'half (list 1 (vec 123 456) 1)))
+         (jobs (list (plan/make-launch 'half 0 1 1 1 32 0 nil) (plan/make-launch 'half 1 2 1 1 32 0 nil))))
+    (bind (r c) (ctx/launch-all c jobs (lambda (_l rc) (cat "first launch failed: " (str rc))))
+      (expect! count "exact launch error relay" '(err "ERR_CUDA" . "first launch failed: 400") r)
+      (expect! count "second launch not submitted" '((launch 123 1 1 1 32 1 1 0 nil)) (recorder-calls (ctx/ctx-u c))))))
+
+;; A mock cuBLAS handle provider records the exact classic caller traffic.
+(struct Blas (status int))
+
+;; The backend token carries the traffic, including calls after a recoverable GEMM error.
+(impl (cb/CublasFp4Driver Blas)
+  (def cb-driver-call ((d Blas) (backend any) (op sym) (args (vec any))) -> cb/DriverReply
+    (let ((seen (cons (cons op args) backend)))
+      (case op
+        (stream-create (cb/make-DriverReply seen 'cuda 0 17))
+        (classic-create (cb/make-DriverReply seen 'cublas 0 27))
+        (bmm-ex (cb/make-DriverReply seen 'cublas (blas-status d) nil))
+        ((bind-context stream-sync stream-destroy classic-stream classic-math classic-destroy)
+         (cb/make-DriverReply seen 'cublas 0 nil))
+        (else (error (cat "unexpected cuBLAS test operation: " (str op))))))))
+
+;; Reports the driver operation order back to the caller.
+(def- op-names ((calls (list any))) -> (list sym)
+  (if (null calls) nil (cons (car (car calls)) (op-names (cdr calls)))))
+
+;; Reads the ABI fields by name, independently of planner-map representation.
+(def- fields ((m any) (keys (list sym))) -> (list any)
+  (if (null keys) nil (cons (get m (car keys)) (fields m (cdr keys)))))
+
+;; Uses the real cuBLAS caller for BF16->f32 BMM_EX and preserves the first error
+;; across math-mode restoration, then proves a misaligned view makes no driver call.
+(def- blas-cases! ((count int)) -> any !ffi
+  (let* ((d (make-blas 13)) (fresh (cdr (cb/open-session (cb/session-ids) 7 nil (map 'classic-workspace nil))))
+         (create (cb/stream-create d fresh)) (s (cb/CbResult-session create)) (stream (cb/CbResult-value create))
+         (id (cb/CbSession-id s)) (a (cb/make-CudaView id 1 4096 84 0 84 'bf16))
+         (b (cb/make-CudaView id 2 8192 140 0 140 'bf16)) (out (cb/make-CudaView id 3 12288 60 0 60 'f32))
+         (q (map 'kind 'bmm-ex 'm 3 'n 5 'k 7 'batch 2 'ta t 'alpha 0.5))
+         (good-out (cb/make-CudaView id 3 12288 120 0 120 'f32))
+         (r (cb/classic-gemm d s stream q a b good-out)) (s2 (cb/CbResult-session r)) (calls (cb/CbSession-backend s2))
+         (par (cdr (assoc 'bmm-ex calls))))
+    (expect! count "mock cuBLAS stream creation" 'OK (cb/CbResult-code create))
+    (expect! count "mock cuBLAS GEMM error survives cleanup" '(ERR_CUDA 13 bmm-ex)
+      (list (cb/CbResult-code r) (cb/CbResult-status r) (cb/CbResult-site r)))
+    (expect! count "mock cuBLAS first-call order and restore"
+      '(bind-context stream-create bind-context classic-create classic-stream classic-math classic-math bmm-ex classic-math)
+      (op-names (reverse calls)))
+    (expect! count "mock cuBLAS handle and stream" '(27 17) (list (at par 0) (at par 1)))
+    (expect! count "mock cuBLAS BF16 column-major launch fields"
+      '(bmm-ex 68 99 bf16 f32 5 3 7 2 0.5 8192 4096 12288 0 1 5 3 5 35 21 15)
+      (fields (at par 2) '(tag compute algo dt out-dt n m k batch alpha x y out tx ty ldx ldy ldout sx sy sout)))
+    (expect! count "mock cuBLAS restores pedantic math" (vec 27 2) (cdr (car calls)))
+    (let* ((bad (cb/make-CudaView id 3 12289 120 0 120 'f32))
+           (r2 (cb/classic-gemm d s2 stream q a b bad)) (r3 (cb/classic-gemm d s2 stream q a b out)))
+      (each (lambda ((bad-result cb/CbResult))
+        (expect! count "mock cuBLAS refuses bad transfer view before driver" '(ERR_INVALID_ARG classic-view)
+          (list (cb/CbResult-code bad-result) (cb/CbResult-site bad-result)))
+        (expect! count "refused cuBLAS view leaves driver untouched" calls (cb/CbSession-backend (cb/CbResult-session bad-result))))
+        (list r2 r3)))
+    (let ((close (cb/stream-destroy d s2 stream)))
+      (expect! count "mock cuBLAS stream teardown status" 'OK (cb/CbResult-code close))
+      (expect! count "mock cuBLAS stream teardown order" '(stream-destroy classic-destroy stream-sync bind-context)
+        (let ((cs (cb/CbSession-backend (cb/CbResult-session close))))
+          (list (car (nth 0 cs)) (car (nth 1 cs)) (car (nth 2 cs)) (car (nth 3 cs))))))))
+
+;; The parent counts leading skip markers after trimming, not fragments or full-summary markers.
+(def- skip-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((line (s/trim (car lines))))
+      (skip-lines (cdr lines) (if (s/starts-with line "[SKIP]") (cons line acc) acc)))))
+
+;; The real M13 relay keeps leading skip markers so its parent counts each once.
+(def- relay! ((count int)) -> any (!exec !ffi)
+  (let* ((out (run! '("build/alien-run" "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln" "--self-check-relay")))
+         (lines (s/split-lines out)))
+    (expect! count "M13 relay self-check passed" t (not (null (member "[PASS] m13_relay_self_check" lines))))
+    (expect! count "exact stdout, stderr and full child skip lines"
+      '("[SKIP] [partial-job] q4-vnni: CPU lacks AVX-512 VNNI"
+        "[SKIP] [partial-job stderr] bf16-prepack: CPU lacks AVX-512 BF16"
+        "[SKIP] [full-skip-job] m19_w32b_bigo_ffi_test: timeout not found")
+      (skip-lines lines nil))))
+
+;; Links the CPU runtime behind the byte probe, as a module graph of its own.
+(def- rng-build! ((dir str) (darwin bool)) -> str !exec
+  (let ((lib (cat dir "/rng." (if darwin "dylib" "so"))))
+    (run! (list "build/alien" "-O2" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln" "--file" "tests/ml/rt_aln/ffi/p3_sdk_rng_probe.aln"
+                "--lib" "--link-shared" lib "--link-lib" "pthread" "--link-lib" "m"))
+    lib))
+
+;; Independent hash/rounding and Philox/Box-Muller vectors, including a partial block.
+(def- rng-cases! ((count int) (dir str) (darwin bool)) -> any (!exec !ffi)
+  (let* ((lib (open! (rng-build! dir darwin))) (f (sym! lib "rng_probe")) (p (ffi-alloc-buf 32)))
+    (each (lambda ((row any))
+      (let* ((label (car row)) (kind (nth 1 row)) (wrap (nth 2 row)) (width (nth 3 row))
+             (want (bytes-concat (rng-words width (nth 4 row)))))
+        (ffi-memset p 165 32)
+        (expect! count (cat label " byte count") (len want)
+          (call-c-fn (c-fn (c-ptr i32 i32 i32) -> i32) f p 32 kind wrap))
+        (expect! count (cat label " bytes and guards") (cat want (s/repeat (bytes-byte 165) (- 32 (len want)))) (bytes-at p 32))))
+      '(("FILL_RAND u32" 0 0 4 (2558727586 3884737525 2527106773 3651102562))
+        ("FILL_RAND u32 wrapped seed" 0 1 4 (2558727586 3884737525 2527106773 3651102562))
+        ("FILL_RAND f32" 1 0 4 (3201235413 3183713504 3201482450 3189342818))
+        ("FILL_RAND bf16" 2 0 2 (48847 48580 48851 48666))
+        ("RANDN f32 first five samples" 3 0 4 (3220426021 3185600832 3216135285 3165162822 3131643667))))
+    (ffi-free-buf p 32)
+    (expect! count "dlclose CPU RNG probe" 0 (dl-close lib))))
+
+;; Packs expected scalar values without using the runtime under test.
+(def- rng-words ((width int) (xs (list int))) -> (list str)
+  (if (null xs) nil
+    (cons (if (= width 2) (sub (bytes-u32 (car xs)) 0 2) (bytes-u32 (car xs))) (rng-words width (cdr xs)))))
+
+;; W5A's non-Metal DW gate still gives malformed configuration precedence over an excessive frame size.
+(def- dw-cases! ((count int)) -> any !ffi
+  (let* ((cfg (dw/make-dwconfig 8 4 2 0 0 1 0 0 2 16 0 1024 0))
+         (big (dw/dwconfig-with-max-frame-bytes cfg 18446744073709551615))
+         (ok (dw/dw-session-config-check cfg 2 8)))
+    (expect! count "DW config capacities and dtypes" '(0 (64 68 128 0 32 32) (8 2 4 4 0 0))
+      (list (dw/dwcfgout-status ok) (dw/dwcfgout-caps ok) (dw/dwcfgout-dtypes ok)))
+    (expect! count "DW config limit" -4 (dw/dwcfgout-status (dw/dw-session-config-check big 2 8)))
+    (let ((bad (dw/dw-session-config-check (dw/dwconfig-with-batch-size big 0) 2 8)))
+      (expect! count "DW invalid before limit without output" '(-1 nil nil)
+        (list (dw/dwcfgout-status bad) (dw/dwcfgout-caps bad) (dw/dwcfgout-dtypes bad))))))
+
+;; Runs the native adapter tests from an isolated SDK output; no GPU is needed.
+(def- sdk-cases! ((count int) (dir str) (darwin bool) (target str)) -> any (!exec !ffi)
+  (let* ((ld (if darwin '("-dynamiclib" "-Wl,-undefined,error") '("-shared" "-Wl,--no-undefined" "-ldl")))
+         (_build (sdk-build! dir)) (file (vulkan-mock-build! dir ld target darwin)) (mock (open! file)) (p (ffi-alloc-buf 512)))
+    (symbols! count dir darwin)
+    (fallback! count dir file mock p ld darwin)
+    (vulkan-ownership! count dir mock file p darwin)
+    (metal-cases! count dir ld p target)
+    (expect! count "dlclose Vulkan mock" 0 (dl-close mock))
+    (ffi-free-buf p 512)))
+
+;; Compiled entrypoint auto-discovered by the ML runtime suite runner.
+(def main () -> i64 (!io !exec !fs !fs-ro !ffi !try)
+  (let* ((os (s/trim (run! '("uname" "-s")))) (arch (s/trim (run! '("uname" "-m"))))
+         (darwin (equal os "Darwin")) (target (if darwin "aarch64-apple-darwin" (cat arch "-linux"))))
+    (cond
+      ((not (or (and darwin (equal arch "arm64"))
+                (and (equal os "Linux") (or (equal arch "x86_64") (equal arch "aarch64")))))
+       (print "[SKIP-SUITE] freestanding SDK caller gaps require LP64 Linux or Apple Silicon") 0)
+      ((not (and (sh/which "make") (sh/which "nm") (sh/which "cc") (sh/which "ar")))
+       (print "[SKIP-SUITE] freestanding SDK caller gaps require make, nm, cc and ar") 0)
+      (t
+       (sh/with-temp-dir "sdk-caller-gaps" (lambda ((dir str))
+         (let ((count (ffi-alloc-buf 8)))
+           (ffi-write-i64 count 0 0)
+           (sdk-cases! count dir darwin target)
+           (fsm-abi! count dir target darwin)
+           (let ((text (grammar/emit-grammar-ptx)))
+             (grammar-masks! count text)
+             (grammar-advance! count text))
+           (cuda-cases! count)
+           (blas-cases! count)
+           (rng-cases! count dir darwin)
+           (dw-cases! count)
+           (relay! count)
+           (print (cat "[PASS] freestanding SDK caller gaps: " (str (ffi-read-i64 count 0)) " checks"))
+           (ffi-free-buf count 8)
+           0)))))))
