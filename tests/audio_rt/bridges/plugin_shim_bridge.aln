@@ -1,6 +1,6 @@
 ;;; tests/audio_rt/bridges/plugin_shim_bridge.aln -- Pure-Alien bridge for plugin_shim_driver.aln.
-;;; Built as a `--lib` object so its RT event-list callbacks, fault-injecting kernel
-;;; wrapper, and paused-race pthread can run on foreign threads. The runner generates
+;;; Built as a `--lib` object so its RT event-list callbacks, fault-injecting and
+;;; spy kernel wrappers, and paused-race pthread can run on foreign threads. The runner generates
 ;;; only the public-header boundary: layout assertions, kernel-vtable macros, private
 ;;; offsets, and the AUv3 static-inline lifecycle thunks.
 
@@ -18,15 +18,17 @@
 (extern-c c-w3-rp "adsp_w3_synth64_ring_push_n" ((s c-ptr) (e c-ptr) (n u32)) -> i32)
 (extern-c c-set-hook "adsp_clap_set_load_hook" ((p c-ptr) (fn c-ptr) (u c-ptr)) -> void)
 
-;; Context block: fault flag at 0, then three 144-byte kernel vtables at 16. The
-;; driver thread creates it before any callback can run, and the atomic slot keeps
-;; it reachable for the valgrind leak check.
+;; Context block: fault flag at 0, four 144-byte kernel vtables at 16, and the spy
+;; ring-push words at 592 (capacity left, calls, last batch, total pushed, largest
+;; batch allowed, then the first four targets of the last batch). The driver thread
+;; creates it before any callback can run, and the atomic slot keeps it reachable
+;; for the valgrind leak check.
 (def- ctx () -> int !ffi
   (let ((c (ab-ctx-get)))
     (if (not (= c 0))
       c
-      (let ((n (c-calloc 1 448)))
-        (if (not (= n 0)) (ab-ctx-set n))
+      (let ((n (c-calloc 1 640)))
+        (if (not (= n 0)) (progn (ffi-write-i32 n 608 64) (ab-ctx-set n)))
         n))))
 
 ;; RT input-event list over the driver's `{items, count}` block. These callbacks run
@@ -54,9 +56,40 @@
     (if (not (= c 0)) (ab-st32-seq c (fxand on 4294967295)))
     0))
 
-;; Kernel vtables: 0 is the biquad, 1 is the synth, and 2 is the synth with the
-;; fault-injecting ring push at slot 15. Like the old bridge, every call rebuilds
-;; all three from the header macros, so a caller can't mutate a later test's table.
+;; Record the targets of the first four events in a batch (24-byte adsp_event, target at 4).
+(def- spy-targets ((c int) (e int) (i i64) (n i64)) -> i64 !ffi
+  (if (or (fx>= i n) (fx>= i 4))
+    0
+    (progn (ffi-write-i32 c (fx+ 612 (fx* i 4)) (ffi-read-u32 e (fx+ (fx* i 24) 4)))
+           (spy-targets c e (fx+ i 1) n))))
+
+;; Spy synth ring push for the atomic note-batching checks. It counts every call,
+;; refuses a batch larger than the allowed group cap with ADSP_ERR_ARG (-2) and one
+;; larger than the remaining capacity with ADSP_ERR_FULL (-3), and otherwise forwards
+;; the whole batch to the real kernel, charging the capacity only when that succeeds.
+(def- w3-spy-rp ((s int) (e int) (n i64)) -> i64 !ffi
+  (let ((c (ctx)))
+    (ffi-write-i32 c 596 (fx+ (ffi-read-u32 c 596) 1))
+    (ffi-write-i32 c 600 n)
+    (spy-targets c e 0 n)
+    (cond
+      ((fx> n (ffi-read-u32 c 608)) -2)
+      ((fx> n (ffi-read-u32 c 592)) -3)
+      (t (let ((rc (c-w3-rp s e n)))
+           (if (fx= rc 0)
+             (progn (ffi-write-i32 c 592 (fx- (ffi-read-u32 c 592) n))
+                    (ffi-write-i32 c 604 (fx+ (ffi-read-u32 c 604) n))))
+           rc)))))
+
+;; Read or write one spy word by index from 592, so the driver can arm a phase and
+;; inspect exactly what the adapter submitted without sharing the context layout.
+(def ps-spy-get ((k i64)) -> i64 !ffi (ffi-read-u32 (ctx) (fx+ 592 (fx* k 4))))
+(def ps-spy-set ((k i64) (v i64)) -> i64 !ffi (ffi-write-i32 (ctx) (fx+ 592 (fx* k 4)) v) 0)
+
+;; Kernel vtables: 0 is the biquad, 1 is the synth, 2 is the synth with the
+;; fault-injecting ring push at slot 15, and 3 is the synth with the spy ring push.
+;; Every call rebuilds all four from the header macros, so a caller can't mutate a
+;; later test's table. The spy words sit past the tables and keep their values.
 (def ps-vt ((k i64)) -> int !ffi
   (let ((c (ctx)))
     (if (= c 0)
@@ -66,7 +99,9 @@
         (hdr-base-vt 1 (+ c 160))
         (hdr-base-vt 1 (+ c 304))
         (ffi-write-ptr c 424 (ffi-callback w3-fault-rp ((s c-ptr) (e c-ptr) (n u32)) -> i32))
-        (if (or (fx< k 0) (fx> k 2)) 0 (+ c (fx+ 16 (fx* k 144))))))))
+        (hdr-base-vt 1 (+ c 448))
+        (ffi-write-ptr c 568 (ffi-callback w3-spy-rp ((s c-ptr) (e c-ptr) (n u32)) -> i32))
+        (if (or (fx< k 0) (fx> k 3)) 0 (+ c (fx+ 16 (fx* k 144))))))))
 
 ;; Spin until the release word at offset 20 is set.
 (def- wait-rel ((r int)) -> i64 !ffi
@@ -120,4 +155,6 @@
 (export-c "ps_ev_bind" ps-ev-bind ((in c-ptr)) -> void)
 (export-c "ps_set_fail_rp" ps-set-fail-rp ((on i32)) -> void)
 (export-c "ps_vt" ps-vt ((k i32)) -> c-ptr)
+(export-c "ps_spy_get" ps-spy-get ((k i32)) -> i32)
+(export-c "ps_spy_set" ps-spy-set ((k i32) (v i32)) -> void)
 (export-c "ps_clap_pause_race" ps-clap-pause-race ((p c-ptr) (pr c-ptr)) -> i32)

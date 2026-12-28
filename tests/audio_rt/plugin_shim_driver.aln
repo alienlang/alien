@@ -3,7 +3,9 @@
 ;;; AUv3 render helper (mData==NULL, INT64_MIN/MAX clamping, locked & suffix_overflow paths),
 ;;; and WASAPI mock COM vtable harness (shared, exclusive, discontinuity flags, validity gate gap).
 ;;; CLAP events, process blocks, audio buffers, descriptors, memory/hostile streams, AUv3 event chains, and
-;;; WASAPI COM mocks (`ffi-callback` vtables) are built here in foreign memory, and the CLAP `.so` is driven directly
+;;; WASAPI COM mocks (`ffi-callback` vtables) are built here in foreign memory. The driver also calls the
+;;; plugin leaves directly (the CLAP leaves beside their Win32 inline copies), and checks atomic CLAP
+;;; note batching through a bridge spy on the real ring push. The CLAP `.so` is driven directly
 ;;; (`dlopen`/`dlsym` + `call-c-fn` over entry/factory/plugin/params/state vtables). The Pure-Alien
 ;;; `plugin_shim_bridge.aln` holds the RT event list, kernel vtables, and pthread race, while the
 ;;; runner generates only the layout assertions and AUv3 static-inline thunks.
@@ -39,6 +41,38 @@
 (extern-c s-auv3-dealloc "ps_auv3_dealloc" ((ad c-ptr)) -> void)
 (extern-c s-auv3-destroy "ps_auv3_destroy" ((ad c-ptr)) -> void)
 (extern-c s-auv3-locked "ps_auv3_locked" ((ad c-ptr) (mode i32) (ts i64) (nf u32) (ol c-ptr)) -> i32)
+
+(extern-c s-spy-get "ps_spy_get" ((k i32)) -> i32)
+(extern-c s-spy-set "ps_spy_set" ((k i32) (v i32)) -> void)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-fe-clear "feclearexcept" ((e i32)) -> i32)
+(extern-c c-fe-test "fetestexcept" ((e i32)) -> i32)
+(extern-c c-fe-get "fegetenv" ((e c-ptr)) -> i32)
+(extern-c c-fe-set "fesetenv" ((e c-ptr)) -> i32)
+(extern-c c-pow "pow" ((a f64) (b f64)) -> f64)
+(extern-c c-fabs "fabs" ((a f64)) -> f64)
+;; The hidden plugin leaves themselves, and the Win32 inline copies of the two
+;; CLAP leaves that have one. Slices arrive as a base pointer and a byte length.
+(extern-c lf-clamp "adsp_s_plg_clamp_f64" ((v f64) (lo f64) (hi f64) (df f64)) -> f64)
+(extern-c lf-pitch "adsp_s_plg_midi_pitch" ((hz f64) (sr i64) (dt i64)) -> f64)
+(extern-c lf-vel "adsp_s_plg_midi_vel" ((v i64)) -> f64)
+(extern-c lf-clap-sr "adsp_s_plg_clap_sr" ((sr f64)) -> i64)
+(extern-c lf-fill "adsp_s_plg_fill_param_ev" ((e c-ptr) (n i64) (t i64) (w i64) (v f64)) -> i64)
+(extern-c lf-init-ok "adsp_s_plg_wasapi_init_ok" ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64)
+(extern-c lf-fifo-cap "adsp_s_plg_wasapi_fifo_cap" ((n i64)) -> i64)
+(extern-c lf-avail "adsp_s_plg_wasapi_avail" ((a i64) (b i64) (c i64)) -> i64)
+(extern-c lf-pack-cap "adsp_s_plg_wasapi_pack_cap" ((d c-ptr) (dl i64) (r c-ptr) (rl i64) (m i64) (o i64)) -> i64)
+(extern-c lf-chunk "adsp_s_plg_wasapi_chunk_fixup" ((b c-ptr) (n i64) (c i64) (p i64) (k i64)) -> i64)
+(extern-c lf-au-check "adsp_s_plg_au_check_in" ((b c-ptr) (n i64) (c i64) (need i64)) -> i64)
+(extern-c lf-au-prep "adsp_s_plg_au_prep_out" ((b c-ptr) (n i64) (p c-ptr) (pn i64) (c i64) (need i64)) -> i64)
+(extern-c lf-au-alloc "adsp_s_plg_au_alloc_voice" ((v c-ptr) (n i64) (c i64)) -> i64)
+(extern-c lf-au-commit "adsp_s_plg_au_commit_on" ((vs c-ptr) (n i64) (v i64) (k i64)) -> i64)
+(extern-c lf-au-midi-hz "adsp_s_plg_au_midi_hz_bits" ((k i64)) -> i64)
+(extern-c lf-au-pset "adsp_s_plg_au_param_set" ((a c-ptr) (n i64) (p c-ptr) (pn i64) (pc i64) (id i64) (v f64)) -> i64)
+(extern-c lf-au-pget "adsp_s_plg_au_param_get" ((a c-ptr) (n i64) (p c-ptr) (pn i64) (pc i64) (id i64) (o c-ptr) (on i64)) -> i64)
+(extern-c lf-decode "adsp_s_plg_clap_ev_decode" ((e c-ptr) (n i64) (o c-ptr) (on i64)) -> i64)
+(extern-c w32-decode "w32_call_ev_decode" ((e c-ptr) (n i64) (o c-ptr) (on i64)) -> i64)
+(extern-c w32-clap-sr "w32_call_clap_sr" ((sr f64)) -> i64)
 ;; ---- Direct CLAP entry/factory/plugin/extension vtable calls via `call-c-fn` (LP64 offsets pinned by the runner header boundary) ----
 
 ;; Release a `b-clap-open` handle `{dl@0, entry@8, factory@16, clap_host_t@24, host name@112}` (NULL-safe).
@@ -1115,15 +1149,488 @@
         (c-free of3) (c-free o9) (c-free e)
         fails))))
 
-;; Entry point: `<bin> <clap_plugin.so>`.
+;; ---- CLAP atomic multi-parameter note batching over the real adapter and synth ----
+;; The bridge spy wraps the real W3 ring push, so these checks see the exact batches
+;; the adapter submits. A note-on must reach the ring as one frequency, velocity and
+;; gate batch, a saturated ring must refuse it without a partial push or a mask
+;; change, and a refused note-off or choke must arm the pending mask and drain later.
+;; Block layout: process block at 0, output planes at 1248, event pointers at 2272,
+;; event scratch at 2336, the deliberately four-byte-aligned buffer at 2848, and
+;; descriptors at 2976.
+
+;; Address of event scratch slot `i`.
+(def- ab-ev ((m int) (i i64)) -> int !ffi (ffi-ptr-add m (fx+ 2336 (fx* i 64))))
+
+;; Write a zeroed note event into scratch slot `i`.
+(def- ab-note ((m int) (i i64) (ty i64) (nid i64) (key i64) (vel f64)) -> i64 !ffi
+  (ffi-memset (ab-ev m i) 0 40) (mk-note (ab-ev m i) ty 0 nid 0 key vel))
+
+;; Write a zeroed 40-byte note-expression event at `e`, which may be unaligned.
+(def- ab-expr ((e int) (nid i64) (ch i64) (key i64) (v f64)) -> i64 !ffi
+  (ffi-memset e 0 40) (ffi-write-i32 e 0 40) (ffi-write-u16 e 10 4)
+  (ffi-write-i32 e 20 nid) (ffi-write-u16 e 26 (fxand ch 65535))
+  (ffi-write-u16 e 28 (fxand key 65535)) (ffi-write-f64 e 32 v)
+  0)
+
+;; Point event slot `i` at `e`.
+(def- ab-item ((m int) (i i64) (e int)) -> i64 !ffi (ffi-write-ptr m (fx+ 2272 (fx* i 8)) e) 0)
+
+;; Process one block with the first `n` event pointers, or with no events at all.
+(def- ab-run ((p int) (m int) (n i64)) -> i64 !ffi
+  (if (fx= n 0) (ffi-write-ptr m 48 (ffi-null-ptr)) (proc-events m (ffi-ptr-add m 2272) n))
+  (s-clap-process p m))
+
+;; Arm the spy fields a phase resets: capacity, calls and total pushed.
+(def- ab-arm ((cap i64) (calls i64) (total i64)) -> i64 !ffi
+  (s-spy-set 0 cap) (s-spy-set 1 calls) (s-spy-set 3 total) 0)
+
+;; Three free slots hold a whole note-on, submitted as one ordered batch of three.
+(def- ab-full ((p int) (m int)) -> bool (!io !ffi)
+  (ab-arm 3 0 0) (ab-note m 0 0 1 60 0.75) (ab-item m 0 (ab-ev m 0))
+  (fx= (chk (and (fx= (ab-run p m 1) 1) (fx= (s-spy-get 1) 1) (fx= (s-spy-get 2) 3) (fx= (s-spy-get 3) 3)
+                 (fx= (s-spy-get 5) 0) (fx= (s-spy-get 6) 1) (fx= (s-spy-get 7) 2)
+                 (= (c-clap-act-mask p) 1))
+            "atomic note-on in one ring_push_n(3)") 0))
+
+;; Two slots can't hold three events, so nothing lands and no voice changes.
+(def- ab-saturated ((p int) (m int)) -> bool (!io !ffi)
+  (ab-arm 2 0 0) (ab-note m 0 0 2 64 0.9) (ab-item m 0 (ab-ev m 0))
+  (fx= (chk (and (fx= (ab-run p m 1) 1) (fx= (s-spy-get 1) 1) (fx= (s-spy-get 2) 3) (fx= (s-spy-get 3) 0)
+                 (fx= (s-spy-get 0) 2) (= (c-clap-act-mask p) 1) (= (c-clap-pend-mask p) 0))
+            "saturated note-on refused whole") 0))
+
+;; A note-off on a full ring only arms the pending mask. Once the ring opens, the
+;; next block sends it and clears both masks.
+(def- ab-pending ((p int) (m int)) -> bool (!io !ffi)
+  (s-spy-set 0 0) (s-spy-set 1 0) (ab-note m 0 1 1 60 0.0) (ab-item m 0 (ab-ev m 0))
+  (and (fx= (chk (and (fx= (ab-run p m 1) 1) (= (c-clap-act-mask p) 1) (= (c-clap-pend-mask p) 1))
+                 "saturated note-off arms the pending mask") 0)
+       (progn (s-spy-set 0 16)
+              (fx= (chk (and (fx= (ab-run p m 0) 1) (= (c-clap-act-mask p) 0) (= (c-clap-pend-mask p) 0))
+                        "pending note-off drains and clears both masks") 0))))
+
+;; CLAP only promises four-byte alignment for event headers. A note and an
+;; expression at offsets 4 and 52 must process cleanly, which is what catches an
+;; adapter that loads a header as an aligned C struct under the UBSan trap build.
+(def- ab-unaligned ((p int) (m int)) -> bool (!io !ffi)
+  (ffi-memset (ffi-ptr-add m 2848) 0 128)
+  (ab-note m 0 0 9 62 0.8)
+  (ffi-memcpy (ffi-ptr-add m 2852) (ab-ev m 0) 40)
+  (ab-expr (ab-ev m 1) 9 0 62 0.5)
+  (ffi-memcpy (ffi-ptr-add m 2900) (ab-ev m 1) 40)
+  (ab-item m 0 (ffi-ptr-add m 2852)) (ab-item m 1 (ffi-ptr-add m 2900))
+  (s-spy-set 0 16) (s-spy-set 3 0)
+  (fx= (chk (and (fx= (ab-run p m 2) 1) (fx= (s-spy-get 3) 4) (= (c-clap-act-mask p) 1))
+            "four-byte-aligned note and expression") 0))
+
+;; A wildcard expression and note-off over four voices degrade into batches the
+;; group cap allows. Refusing a batch of four must not silently drop either event.
+(def- ab-degrade ((p int) (m int)) -> bool (!io !ffi)
+  (ab-note m 0 0 10 60 0.7) (ab-note m 1 0 11 61 0.7) (ab-note m 2 0 12 62 0.7)
+  (ab-item m 0 (ab-ev m 0)) (ab-item m 1 (ab-ev m 1)) (ab-item m 2 (ab-ev m 2))
+  (s-spy-set 0 32) (s-spy-set 4 64)
+  (and (fx= (chk (and (fx= (ab-run p m 3) 1) (= (c-clap-act-mask p) 15)) "four voices for the wildcard phase") 0)
+       (progn
+         (ab-expr (ab-ev m 0) -1 -1 -1 0.25)
+         (ffi-memset (ab-ev m 1) 0 40) (mk-note (ab-ev m 1) 1 0 -1 -1 -1 0.0)
+         (ab-item m 0 (ab-ev m 0)) (ab-item m 1 (ab-ev m 1))
+         (s-spy-set 0 32) (s-spy-set 4 2) (s-spy-set 3 0)
+         (fx= (chk (and (fx= (ab-run p m 2) 1) (fx= (s-spy-get 3) 8)
+                        (= (c-clap-act-mask p) 0) (= (c-clap-pend-mask p) 0))
+                   "wildcard expression and note-off under a group cap of two") 0))))
+
+;; Create the synth plugin whose note map spends three parameters per voice, which
+;; is what makes a note-on a batch rather than a single event.
+(def- ab-create ((m int)) -> int !ffi
+  (let ((d (ffi-ptr-add m 2976)) (id (ffi-ptr-add m 3168)) (name (ffi-ptr-add m 3232)))
+    (ffi-write-bytes id 31 "org.alien.test.atomic_batch") (ffi-write-bytes name 15 "AtomicBatch")
+    (ffi-write-i32 d 0 16) (ffi-write-i32 d 8 3) (ffi-write-i32 d 12 2)
+    (ffi-write-i32 d 20 1) (ffi-write-i32 d 24 1)
+    (ffi-write-i32 d 32 1) (ffi-write-ptr d 40 id) (ffi-write-ptr d 48 name)
+    (ffi-write-ptr d 72 d) (ffi-write-i32 d 80 1)
+    (ffi-write-i32 d 96 1) (ffi-write-i32 d 100 2) (ffi-write-ptr d 112 id) (ffi-write-ptr d 120 name)
+    (c-clap-plugin-create (s-vt 3) (ffi-ptr-add d 32) (ffi-ptr-add d 96) (ffi-null-ptr) 500000000)))
+
+;; Run every atomic phase in order over one plugin, stopping at the first failure.
+(def- test-clap-atomic () -> i64 (!io !ffi)
+  (let ((m (c-calloc 1 4096)))
+    (if (= m 0)
+      (chk nil "atomic batching alloc")
+      (let ((p (ab-create m)))
+        (if (or (= p 0) (not (fx= (s-clap-init p) 1)) (not (fx= (b-clap-act p 48000.0 1 128) 1)))
+          (progn (if (not (= p 0)) (b-clap-destroy p) 0) (c-free m) (chk nil "atomic batching plugin create"))
+          (progn
+            (proc-outs m 128 (ffi-ptr-add m 1248) (ffi-ptr-add m 1760))
+            (let ((ok (and (ab-full p m) (ab-saturated p m) (ab-pending p m) (ab-unaligned p m) (ab-degrade p m))))
+              (b-clap-deact p) (b-clap-destroy p) (c-free m)
+              (if ok 0 1))))))))
+
+;; ---- Plugin leaves called directly, with the CLAP _WIN32 copies beside them ----
+;; The leaves are the hidden Typed Alien-S object the adapters link, and the w32
+;; symbols come from a translation unit compiled with the Win32 inline leaves
+;; turned on, so the CLAP parity is between the two shipped implementations.
+;; The WASAPI plugin leaves get expected values, since the shim's own leaves
+;; are covered by windows/wasapi_leaf_s_test.aln.
+;; Layouts follow the headers, which the real C adapters pin with static
+;; assertions in the same link.
+
+;; Check `f` for every index below `n`, stopping at the first failure.
+(def- lf-all-from ((i i64) (n i64) (f (fn (i64) bool !ffi))) -> bool !ffi
+  (cond ((fx>= i n) t) ((funcall f i) (lf-all-from (fx+ i 1) n f)) (t nil)))
+(def- lf-all ((n i64) (f (fn (i64) bool !ffi))) -> bool !ffi (lf-all-from 0 n f))
+
+;; Sum `f` over every index below `n`.
+(def- lf-sum-from ((i i64) (n i64) (acc i64) (f (fn (i64) i64 !ffi))) -> i64 !ffi
+  (if (fx>= i n) acc (lf-sum-from (fx+ i 1) n (fx+ acc (funcall f i)) f)))
+(def- lf-sum ((n i64) (f (fn (i64) i64 !ffi))) -> i64 !ffi (lf-sum-from 0 n 0 f))
+
+;; The seventeen bit patterns the clamp grid crosses: quiet and signaling NaNs
+;; with payloads, both zeros, both infinities, subnormals and the finite ends.
+(def- lf-grid () -> (list int)
+  (list 9221120237041090561 18443366373989024035 9218868437227405313 9223372036854775808 0
+        9218868437227405312 18442240474082181120 1 9223372036854775809 4607182418800017408
+        13830554455654793216 4598175219545276416 4621256167635550208 13849694754071117824
+        13845191154443747328 9218868437227405311 18442240474082181119))
+
+;; Total-order key of a bit pattern, where negative values count down from zero.
+(def- lf-key ((b int)) -> int
+  (if (>= b 9223372036854775808) (- 0 (u64-and b 9223372036854775807)) b))
+
+;; Independent integer reference for the clamp. A NaN value takes the default, and
+;; a NaN bound simply doesn't bind, so no floating comparison decides anything.
+(def- lf-ref-clamp ((v int) (lo int) (hi int) (df int)) -> int
+  (cond
+    ((> (u64-and v 9223372036854775807) 9218868437227405312) df)
+    ((and (<= (u64-and lo 9223372036854775807) 9218868437227405312) (< (lf-key v) (lf-key lo))) lo)
+    ((and (<= (u64-and hi 9223372036854775807) 9218868437227405312) (> (lf-key v) (lf-key hi))) hi)
+    (t v)))
+
+;; One clamp call against the reference, on bit patterns throughout.
+(def- lf-clamp-ok ((v int) (lo int) (hi int) (df int)) -> bool !ffi
+  (= (f64->bits (lf-clamp (bits->f64 v) (bits->f64 lo) (bits->f64 hi) (bits->f64 df))) (lf-ref-clamp v lo hi df)))
+
+;; Signaling NaNs and subnormals must come back bit for bit without raising
+;; FE_INVALID. On x86-64 Linux the driver also sets DAZ and FTZ in MXCSR through
+;; the floating environment first, since a floating clamp would flush subnormals
+;; there while the integer one must not. A runtime zero divided by itself proves
+;; bit zero is the host FE_INVALID before the driver trusts a clear flag, except
+;; under Valgrind, which models neither exception raising nor DAZ and FTZ. The
+;; clamp grid and the clear flag still run there, for its memory checking.
+(def- lf-snan ((tgt str) (vg bool)) -> bool !ffi
+  (let ((env (c-calloc 8 8)))
+    (if (= env 0)
+      nil
+      (let* ((x86 (equal tgt "x86-64-linux"))
+             (_ (c-fe-clear 1))
+             (pin (f64->bits (f64/ (ffi-read-f64 env 32) (ffi-read-f64 env 32))))
+             (pinned (and (not (= pin 0)) (or vg (not (fx= (c-fe-test 1) 0)))))
+             (got (if x86 (c-fe-get env) 0))
+             (old (ffi-read-i32 env 28))
+             (put (if x86 (progn (ffi-write-i32 env 28 (fxor old 32832)) (c-fe-set env)) 0))
+             (_ (c-fe-clear 1))
+             (sn (list 9218868437227405313 18442240474082181121 1 9223372036854775809
+                       4503599627370495 9227875636482146303))
+             (grid (lf-all 216 (lambda ((i i64)) -> bool
+                                 (let ((a (fx/ i 36)) (b (fx/ (mod i 36) 6)) (c (mod i 6)))
+                                   (lf-clamp-ok (nth a sn) (nth b sn) (nth c sn) (nth (mod (fx+ a b) 6) sn))))))
+             (extra (= (f64->bits (lf-clamp (bits->f64 9223372036854775809) 0.0 1.0 0.5)) 0))
+             (inv (c-fe-test 1))
+             (back (if x86 (progn (ffi-write-i32 env 28 old) (c-fe-set env)) 0)))
+        (c-free env)
+        (and pinned (fx= got 0) (fx= put 0) grid extra (fx= inv 0) (fx= back 0))))))
+
+;; Sample rates: only a rate inside the range rounds to an integer, and the Win32
+;; copy must agree on NaN, infinities, ties and the subnormal end.
+(def- lf-rates () -> bool !ffi
+  (let ((srv (list (bits->f64 9221120237041090560) (bits->f64 18442240474082181120) (bits->f64 9218868437227405312)
+                   -1.0 0.0 0.5 0.9999999999 1.0 1.4999999999 1.5 44099.5 44100.0 44100.49999999999
+                   44100.5 48000.0 383999.5 384000.0 384000.00000000006 1.0e300 4.9e-324)))
+    (and (lf-all 20 (lambda ((i i64)) -> bool
+                      (let* ((v (nth i srv))
+                             (want (if (and (or (f64> v 1.0) (f64= v 1.0)) (or (f64< v 384000.0) (f64= v 384000.0))) (int (f64+ v 0.5)) 0)))
+                        (and (= (lf-clap-sr v) want) (= (w32-clap-sr v) want)))))
+         (fx= (lf-clap-sr 44100.5) 44101) (fx= (lf-clap-sr 384000.0) 384000) (fx= (lf-clap-sr 0.99) 0))))
+
+;; The f64 event fill refuses a short slice untouched, then writes every field of
+;; the 24-byte event, including NaN payloads, for each grid pattern.
+(def- lf-fill-ev () -> bool !ffi
+  (let ((ev (c-calloc 1 24)))
+    (if (= ev 0)
+      nil
+      (let* ((_ (ffi-memset ev 165 24))
+             (short (and (fx= (lf-fill ev 23 7 9 1.0) 0) (fx= (fxand (ffi-read-u32 ev 0) 65535) 42405)))
+             (g (lf-grid))
+             (full (lf-all 17 (lambda ((i i64)) -> bool
+                                (and (fx= (lf-fill ev 24 8589934591 -1 (bits->f64 (nth i g))) 1)
+                                     (fx= (fxand (ffi-read-u32 ev 0) 65535) 1) (fx= (fxshr (ffi-read-u32 ev 0) 16) 0)
+                                     (fx= (ffi-read-u32 ev 4) 4294967295) (fx= (ffi-read-u32 ev 8) 4294967295)
+                                     (fx= (ffi-read-u32 ev 12) 0) (= (ffi-read-u64 ev 16) (nth i g)))))))
+        (c-free ev)
+        (and short full)))))
+
+;; Pitch and velocity against the plain arithmetic, bit for bit.
+(def- lf-midi () -> bool !ffi
+  (let ((hz (list 8.175798915643707 13.75 440.0 4186.009044809578 12543.853951415977 0.0 -1.5 1.0e308))
+        (srs (list -1 0 1 22050 44100 48000 96000 384000 4294967295)))
+    (and (lf-all 216 (lambda ((i i64)) -> bool
+                       (let* ((h (nth (fx/ i 27) hz)) (sr (nth (fx/ (mod i 27) 3) srs)) (dt (mod i 3))
+                              (want (if (and (not (fx= dt 0)) (fx> sr 0)) (f64/ h (f64 sr)) h)))
+                         (= (f64->bits (lf-pitch h sr dt)) (f64->bits want)))))
+         (lf-all-from -2 300 (lambda ((v i64)) -> bool
+                               (= (f64->bits (lf-vel v)) (f64->bits (f64/ (f64 (fxand v 127)) 127.0)))))
+         (f64= (lf-vel 127) 1.0) (f64= (lf-vel 0) 0.0))))
+
+;; Every floating leaf: the full clamp grid, the signaling phase, then the rest.
+(def- lf-fp ((tgt str) (vg bool)) -> i64 (!io !ffi)
+  (let ((g (lf-grid)))
+    (chk (and (lf-all 83521 (lambda ((i i64)) -> bool
+                              (lf-clamp-ok (nth (fx/ i 4913) g) (nth (fx/ (mod i 4913) 289) g)
+                                           (nth (fx/ (mod i 289) 17) g) (nth (mod i 17) g))))
+              (lf-snan tgt vg) (lf-midi) (lf-rates) (lf-fill-ev))
+         "plugin leaves clamp, sNaN and DAZ/FTZ, pitch, velocity, sample rate, event fill")))
+
+;; AUv3 input validation and output preparation. A bad later buffer must leave the
+;; earlier one exactly as the host gave it, since the render can't half-commit.
+(def- lf-au-bufs () -> bool !ffi
+  (let ((m (c-calloc 1 256)))
+    (if (= m 0)
+      nil
+      (let* ((dummy (ffi-ptr-add m 128)) (s0 (ffi-ptr-add m 160)) (s1 (ffi-ptr-add m 192))
+             (_ (ffi-write-i32 m 0 1)) (_ (ffi-write-i32 m 4 16)) (_ (ffi-write-ptr m 8 dummy))
+             (_ (ffi-write-i32 m 16 1)) (_ (ffi-write-i32 m 20 16)) (_ (ffi-write-ptr m 24 dummy))
+             (ok (fx= (lf-au-check m 32 2 16) 1))
+             (_ (ffi-write-ptr m 24 (ffi-null-ptr)))
+             (null-data (fx= (lf-au-check m 32 2 16) 0))
+             (_ (ffi-write-ptr m 24 dummy)) (_ (ffi-write-i32 m 20 12))
+             (short-bytes (fx= (lf-au-check m 32 2 16) 0))
+             (_ (ffi-write-i32 m 20 16))
+             (short-slice (and (fx= (lf-au-check m 16 2 16) 0) (fx= (lf-au-check m 32 33 16) 0)))
+             (out (ffi-ptr-add m 64)) (ptrs (ffi-ptr-add m 96))
+             (_ (ffi-write-ptr ptrs 0 s0)) (_ (ffi-write-ptr ptrs 8 s1))
+             (_ (ffi-write-i32 out 0 1)) (_ (ffi-write-i32 out 16 1))
+             (_ (ffi-write-i32 out 20 8)) (_ (ffi-write-ptr out 24 dummy))
+             (atomic (and (fx= (lf-au-prep out 32 ptrs 16 2 16) 0)
+                          (= (ffi-read-ptr out 8) 0) (fx= (ffi-read-u32 out 4) 0)))
+             (_ (ffi-write-i32 out 20 16))
+             (prep (and (fx= (lf-au-prep out 32 ptrs 8 2 16) 0) (fx= (lf-au-prep out 32 ptrs 16 2 16) 1)
+                        (= (ffi-read-ptr out 8) s0) (fx= (ffi-read-u32 out 4) 16))))
+        (c-free m)
+        (and ok null-data short-bytes short-slice atomic prep)))))
+
+;; The sixty-fifth voice steals the oldest one, and a freed voice wins over age.
+(def- lf-au-voices () -> bool !ffi
+  (let ((vb (c-calloc 1 792)))
+    (if (= vb 0)
+      nil
+      (let* ((fill (lf-all 64 (lambda ((i i64)) -> bool
+                                (let ((v (lf-au-alloc vb 792 64)))
+                                  (and (fx= v i) (fx= (lf-au-commit vb 792 v (fxand i 127)) 1))))))
+             (steal (fx= (lf-au-alloc vb 792 64) 0))
+             (_ (lf-au-commit vb 792 0 99))
+             (next (fx= (lf-au-alloc vb 792 64) 1))
+             (_ (ffi-write-u64 vb 0 (u64-and (ffi-read-u64 vb 0) 18446744073709420543)))
+             (freed (fx= (lf-au-alloc vb 792 64) 17)))
+        (c-free vb)
+        (and fill steal next freed)))))
+
+;; All 128 MIDI frequencies bit for bit, and near the equal-tempered value the
+;; math library computes, so a wrong table can't hide behind its own pattern.
+(def- lf-au-hz () -> bool !ffi
+  (let ((b12 (list 4620792183673502038 4621065866467184239 4621355823286651681 4621663021835835236
+                   4621988487361335931 4622333306074090172 4622698628774497769 4623085674693111295
+                   4623495735559704718 4623930179914301440 4624390457674549410 4624878104974686490)))
+    (lf-all 128 (lambda ((k i64)) -> bool
+                  (let* ((got (lf-au-midi-hz k)) (hz (bits->f64 got)))
+                    (and (= got (+ (nth (mod k 12) b12) (* (fx/ k 12) 4503599627370496)))
+                         (not (f64> (c-fabs (f64- hz (f64* 440.0 (c-pow 2.0 (f64/ (f64 (fx- k 69)) 12.0)))))
+                                (f64* 1.0e-11 hz)))))))))
+
+;; AUv3 parameter set and get: clamping, NaN to the default, a missing id, the
+;; count sentinel past 64, and short slices that must touch nothing.
+(def- lf-au-params () -> bool !ffi
+  (let ((m (c-calloc 1 1024)))
+    (if (= m 0)
+      nil
+      (let* ((pm (ffi-ptr-add m 800)) (out (ffi-ptr-add m 960))
+             (_ (ffi-write-i32 pm 0 10)) (_ (ffi-write-f64 pm 16 -2.0))
+             (_ (ffi-write-f64 pm 24 4.0)) (_ (ffi-write-f64 pm 32 0.5))
+             (_ (ffi-write-i32 pm 40 20)) (_ (ffi-write-f64 pm 64 1.0)) (_ (ffi-write-f64 pm 72 0.25))
+             (_ (ffi-write-u64 m 688 6172840429334713770))
+             (sentinel (and (fx= (lf-au-pset m 696 pm 80 65 999 1.5) 0)
+                            (= (ffi-read-u64 m 688) 6172840429334713770)
+                            (fx= (lf-au-pget m 696 pm 80 65 999 out 8) 0)))
+             (short (and (fx= (lf-au-pset m 695 pm 80 2 10 1.5) 0)
+                         (fx= (lf-au-pget m 687 pm 80 2 10 out 8) 0)
+                         (fx= (lf-au-pget m 696 pm 80 2 10 out 7) 0)))
+             (_ (ffi-memset (ffi-ptr-add m 688) 0 8))
+             (round (and (fx= (lf-au-pset m 696 pm 80 2 10 2.25) 1)
+                         (fx= (lf-au-pget m 696 pm 80 2 10 out 8) 1) (f64= (ffi-read-f64 out 0) 2.25)
+                         (= (ffi-read-u64 m 688) 1)))
+             (hi (and (fx= (lf-au-pset m 696 pm 80 2 10 (bits->f64 9218868437227405312)) 1)
+                      (progn (lf-au-pget m 696 pm 80 2 10 out 8) (f64= (ffi-read-f64 out 0) 4.0))))
+             (lo (and (fx= (lf-au-pset m 696 pm 80 2 10 (bits->f64 18442240474082181120)) 1)
+                      (progn (lf-au-pget m 696 pm 80 2 10 out 8) (f64= (ffi-read-f64 out 0) -2.0))))
+             (nan (and (fx= (lf-au-pset m 696 pm 80 2 10 (bits->f64 9221120237041090560)) 1)
+                       (progn (lf-au-pget m 696 pm 80 2 10 out 8) (f64= (ffi-read-f64 out 0) 0.5))))
+             (missing (fx= (lf-au-pget m 696 pm 80 2 777 out 8) 0)))
+        (c-free m)
+        (and sentinel short round hi lo nan missing)))))
+
+;; Build one CLAP event over a filler byte, in the shape its type uses. Fields the
+;; decoder must ignore keep the filler, so reading one changes a checked word.
+(def- lf-ev ((e int) (sz i64) (sp i64) (ty i64) (a16 i64) (a20 i64) (c22 i64) (k24 i64) (c26 i64) (k28 i64)
+             (v32 f64) (v48 f64)) -> i64 !ffi
+  (ffi-memset e 60 64) (ffi-write-i32 e 0 sz) (ffi-write-u16 e 8 sp) (ffi-write-u16 e 10 ty)
+  (ffi-write-i32 e 16 a16)
+  (if (fx= ty 4)
+    (progn (ffi-write-i32 e 20 a20) (ffi-write-u16 e 26 c26) (ffi-write-u16 e 28 k28))
+    (progn (ffi-write-u16 e 22 c22) (ffi-write-u16 e 24 k24)))
+  (ffi-write-f64 e 32 v32) (ffi-write-f64 e 48 v48)
+  0)
+
+;; Decode one event and compare the result and all four output words.
+(def- lf-dec ((e int) (o int) (sz i64) (want i64) (o0 int) (o1 int) (o2 int) (o3 int)) -> bool !ffi
+  (and (fx= (lf-decode e sz o 32) want) (= (ffi-read-i64 o 0) o0) (= (ffi-read-i64 o 8) o1)
+       (= (ffi-read-u64 o 16) o2) (= (ffi-read-i64 o 24) o3)))
+
+;; Independent decode checks, then every type, space, size and field pattern
+;; against the Win32 copy byte for byte over a filler output.
+(def- lf-decode-all () -> bool !ffi
+  (let ((m (c-calloc 1 256)))
+    (if (= m 0)
+      nil
+      (let* ((e m)
+             (o (ffi-ptr-add m 64))
+             (ow (ffi-ptr-add m 128))
+             (named
+               (and (progn (lf-ev e 40 0 0 4294967295 0 3 60 0 0 0.9 0.0)
+                           (and (fx= (lf-decode e 40 o 32) 2) (fx= (ffi-read-i64 o 0) 196668)
+                                (fx= (ffi-read-i64 o 8) -1) (= (ffi-read-u64 o 16) (f64->bits 0.9))
+                                (fx= (ffi-read-i64 o 24) 60)))
+                    (progn (lf-ev e 40 0 1 7 0 2 65535 0 0 0.0 0.0)
+                           (and (fx= (lf-decode e 40 o 32) 3) (fx= (ffi-read-i64 o 0) 196607)
+                                (fx= (ffi-read-i64 o 8) 7) (fx= (ffi-read-i64 o 24) -1)))
+                    (progn (lf-ev e 40 0 2 2147483648 0 65535 9 0 0 0.0 0.0)
+                           (and (fx= (lf-decode e 40 o 32) 3) (fx= (ffi-read-i64 o 0) 4294901769)
+                                (fx= (ffi-read-i64 o 8) -2147483648)))
+                    (progn (lf-ev e 40 0 4 0 4294967294 0 0 65535 65535 0.25 0.0)
+                           (and (fx= (lf-decode e 40 o 32) 4) (fx= (ffi-read-i64 o 0) 4294967295)
+                                (fx= (ffi-read-i64 o 8) -2) (fx= (ffi-read-i64 o 24) -1)))
+                    (progn (lf-ev e 56 0 5 4294967295 0 0 0 0 0 0.0 2.0)
+                           (and (fx= (lf-decode e 56 o 32) 1) (fx= (ffi-read-i64 o 0) 4294967295)))
+                    (progn (lf-ev e 40 0 4 0 42 0 0 5 64 0.5 0.0)
+                           (and (fx= (lf-decode e 40 o 32) 4) (fx= (ffi-read-i64 o 0) 327744)
+                                (fx= (ffi-read-i64 o 8) 42) (= (ffi-read-u64 o 16) (f64->bits 0.5))))
+                    (progn (lf-ev e 40 0 4 1 42 0 0 5 64 0.5 0.0) (fx= (lf-decode e 40 o 32) 0))
+                    (progn (lf-ev e 56 0 5 133 0 0 0 0 0 0.0 0.75)
+                           (and (lf-dec e o 56 1 133 0 (f64->bits 0.75) 0)
+                                (fx= (lf-decode e 55 o 32) 0) (fx= (lf-decode e 56 o 31) 0)))))
+             (szs (list 0 15 16 39 40 55 56 64))
+             (a16s (list 0 2147483649 4294967295))
+             (parity (lf-all 384 (lambda ((i i64)) -> bool
+                                   (let ((ty (fx/ i 48)) (sp (fx/ (mod i 48) 24))
+                                         (si (fx/ (mod i 24) 3)) (x (mod i 3)))
+                                     (ffi-memset o 165 32) (ffi-memset ow 165 32)
+                                     (lf-ev e (nth si szs) sp ty (nth x a16s)
+                                            (if (fx= x 1) 0 (fx+ 4294901760 x))
+                                            (if (fx= x 2) 65535 (fx* x 9)) (fx+ 32767 x)
+                                            (if (fx= x 1) 65535 (fx+ x 1)) (fx- 32768 x)
+                                            -0.0 (f64/ 1.0 (f64 (fx+ x 1))))
+                                     (and (fx= (lf-decode e (nth si szs) o 32) (w32-decode e (nth si szs) ow 32))
+                                          (fx= (c-memcmp o ow 32) 0)))))))
+        (c-free m)
+        (and named parity)))))
+
+;; True when `n` bytes at `p` all hold the filler.
+(def- lf-filler ((p int) (n i64) (v i64)) -> bool !ffi
+  (lf-all n (lambda ((i i64)) -> bool (fx= (ffi-read-u8 p i) v))))
+
+;; Exact f32 samples at `p`, in the order given.
+(def- lf-samples ((p int) (want (list f64))) -> bool !ffi
+  (lf-all (len want) (lambda ((i i64)) -> bool (f64= (ffi-read-f32 p (fx* i 4)) (nth i want)))))
+
+;; The capture pack cases: result and the samples a short, offset,
+;; silent or refused packet must leave. A refused slice keeps its filler.
+(def- lf-pack ((m int)) -> bool !ffi
+  (let* ((da m) (raw (ffi-ptr-add m 128))
+         (_ (lf-all 8 (lambda ((i i64)) -> bool
+                        (ffi-write-f32 raw (fx* i 4) (nth i (list 0.25 -0.5 0.75 0.5 -0.125 0.875 0.0 -1.0))) t)))
+         (meta (fx+ 768 65536))
+         (cases (list (list 24 16 meta 8589934592 0) (list 24 32 meta 8589934593 0)
+                      (list 24 16 (fx+ meta 1) 8589934592 1) (list 24 16 (fx+ meta 2) 8589934592 1)
+                      (list 24 16 (fx+ meta 4) 8589934592 1) (list 24 0 (fx+ meta 131072) 8589934592 1)
+                      (list 24 8 meta 8589934592 1) (list 12 16 meta 8589934592 -1)
+                      (list 24 16 (fx+ 8448 65536) 8589934592 -1) (list 24 16 meta 70373039144960 -1))))
+    (lf-all 10 (lambda ((i i64)) -> bool
+                 (let* ((c (nth i cases)) (rp (if (fx> (nth 1 c) 0) raw 0)))
+                   (ffi-memset da 165 32)
+                   (let ((ra (lf-pack-cap da (nth 0 c) rp (nth 1 c) (nth 2 c) (nth 3 c))))
+                     (and (fx= ra (nth 4 c))
+                          (cond
+                            ((fx= i 0) (lf-samples da (list 0.25 -0.5 1.0 0.75 0.5 1.0)))
+                            ((fx= i 1) (lf-samples da (list 0.75 0.5 1.0 -0.125 0.875 1.0)))
+                            ((fx= i 6) (lf-samples da (list 0.0 0.0 0.0 0.0 0.0 0.0)))
+                            ((fx= i 7) (lf-filler da 32 165))
+                            (t t)))))))))
+
+;; The chunk fixup cases on the same terms, including the refused ones.
+(def- lf-fixup ((m int)) -> bool !ffi
+  (let ((ba m)
+        (cases (list (list 48 771 4 4 1) (list 48 259 2 4 2) (list 48 771 0 4 4) (list 48 3 1 4 0)
+                     (list 48 289 0 4 0) (list 48 259 0 16385 0) (list 8 259 0 4 0))))
+    (lf-all 7 (lambda ((i i64)) -> bool
+                (let ((c (nth i cases)))
+                  (if (fx< i 4)
+                    (lf-all 12 (lambda ((k i64)) -> bool (ffi-write-f32 ba (fx* k 4) 1.0) t))
+                    (progn (ffi-memset ba 90 48) t))
+                  (let ((ra (lf-chunk ba (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c))))
+                    (and (fx= ra (nth 4 c))
+                         (cond
+                           ((fx= i 0) (and (f64= (ffi-read-f32 ba 0) 1.0) (f64= (ffi-read-f32 ba 8) 0.0) (f64= (ffi-read-f32 ba 20) 1.0)))
+                           ((fx= i 1) (and (f64= (ffi-read-f32 ba 20) 1.0) (f64= (ffi-read-f32 ba 24) 0.0) (f64= (ffi-read-f32 ba 44) 0.0)))
+                           ((fx>= i 4) (lf-filler ba 48 90))
+                           (t t)))))))))
+
+;; WASAPI leaves: expected capacities, how many of the whole init grid the leaf
+;; accepts, and the byte cases above.
+(def- lf-wasapi () -> bool !ffi
+  (let ((m (c-calloc 1 256)))
+    (if (= m 0)
+      nil
+      (let* ((sms (list 0 1 2)) (hvs (list 0 1)) (cis (list -1 0 1 3 32 33))
+             (cos (list 0 2 32 33)) (pfs (list 0 1 5 7 15 31))
+             (want (and (fx= (lf-fifo-cap 0) 0) (fx= (lf-fifo-cap -1) 0) (fx= (lf-fifo-cap 1) 256)
+                        (fx= (lf-fifo-cap 64) 256) (fx= (lf-fifo-cap 65) 512) (fx= (lf-fifo-cap 16384) 65536)
+                        (fx= (lf-fifo-cap 16385) 0) (fx= (lf-avail 0 256 64) 192)
+                        (fx= (lf-avail 0 256 300) 0) (fx= (lf-avail 1 256 300) 256)))
+             (init (fx= (lf-sum 864 (lambda ((i i64)) -> i64
+                                      (let ((a (nth (fx/ i 288) sms)) (b (nth (fx/ (mod i 288) 144) hvs))
+                                            (c (nth (fx/ (mod i 144) 24) cis)) (d (nth (fx/ (mod i 24) 6) cos))
+                                            (e (nth (mod i 6) pfs)))
+                                        (lf-init-ok a b c d e)))) 70))
+             (bytes (and (lf-pack m) (lf-fixup m))))
+        (c-free m)
+        (and want init bytes)))))
+
+;; The whole leaf suite, in the order the C driver ran it.
+(def- test-plugin-leaves ((tgt str) (vg bool)) -> i64 (!io !ffi)
+  (fx+ (lf-fp tgt vg)
+       (chk (and (lf-au-bufs) (lf-au-voices) (lf-au-hz) (lf-au-params) (lf-decode-all) (lf-wasapi))
+            "plugin leaves AUv3 buffers, voices, frequencies and params, CLAP decode Win32 parity, WASAPI leaves")))
+
+;; Entry point: `<bin> <clap_plugin.so> <host-target>`. The runner names the target
+;; because only x86-64 Linux has the MXCSR phase, and the driver has no exec cap.
+;; A fourth argument marks the Valgrind run, which doesn't model FP exception flags.
 (def main () -> i64 (!io !ffi)
   (let ((av (sys-argv)))
-    (if (fx< (len av) 2)
-      (progn (print-err "usage: plugin_shim_driver <clap_plugin.so>") 2)
+    (if (fx< (len av) 3)
+      (progn (print-err "usage: plugin_shim_driver <clap_plugin.so> <host-target>") 2)
       (let* ((f1 (test-clap-so (nth 1 av)))
              (f2 (test-clap-slots64))
              (f3 (fx+ (test-auv3-render) (test-auv3-calls)))
-             (f4 (test-wasapi)))
-        (if (fx= (fx+ (fx+ f1 f2) (fx+ f3 f4)) 0)
+             (f4 (test-wasapi))
+             (f5 (test-clap-atomic))
+             (f6 (test-plugin-leaves (nth 2 av) (fx> (len av) 3))))
+        (if (fx= (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ f5 f6)) 0)
           (progn (print "plugin_shim_test: ALL CHECKS PASSED") 0)
           1)))))
