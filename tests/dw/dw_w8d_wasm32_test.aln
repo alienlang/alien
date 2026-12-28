@@ -4,6 +4,7 @@
 ;;; logs exact stripped raw + deterministic gzip -9 -n bytes, and verifies all 8 WebAssembly OLAP exports
 ;;; against independent JS ground-truth checksums on BOTH Node.js AND Bun!
 
+(import sh :as sh)
 (import dw_test_helpers :only (rtrim find-tool file-size-bytes gzip9n-size-bytes run-wasm-runtime))
 
 (def- verify-js-src () -> str
@@ -159,48 +160,59 @@
     "  console.log('DW_WASM32_VERIFY_OK o1_stack_and_61bit=1');\n"
     "}).catch(err => { console.error(err); process.exit(1); });\n"))
 
-;; Compile and run the --wasm-compact --wasm-no-tail-call O(1)-stack & 61-bit probe on Node and Bun.
-(def- run-o1-stack-probe ((tdir str) (node-bin str) (bun-bin str)) -> i64 (!exec !fs !io)
-  (let* ((aln-path (cat tdir "/o1_probe.aln"))
-         (wasm-path (cat tdir "/o1_probe.wasm"))
-         (js-path (cat tdir "/o1_probe.js"))
-         (_wa (write-file aln-path (stack-probe-aln-src)))
-         (_wj (write-file js-path (stack-probe-js-src)))
-         (bc (sys-exec (list "./build/alien" "--target" "wasm32" "--wasm-compact" "--wasm-no-tail-call"
-                             "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib"
-                             "--file" aln-path "--out-obj" wasm-path) "")))
-    (if (not (fx= (at bc 0) 0))
-      (progn (print (cat "[FAIL] wasm32 compact O(1)-stack probe compile failed: " (at bc 1) " " (at bc 2))) 1)
-      (fx+ (run-runtime "node wasm32 compact-no-tc O(1)-stack" node-bin js-path wasm-path)
-           (run-runtime "bun wasm32 compact-no-tc O(1)-stack" bun-bin js-path wasm-path)))))
+;; One compiler job for sh/run-parallel, with exactly the flags its serial compile used.
+(def- compile-job ((id str) (argv (list str))) -> (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) (? i64))
+  (vec id argv nil nil nil))
 
-(def xa-cli-main () -> i64 (!io !fs !exec)
+;; Run the already compiled --wasm-compact --wasm-no-tail-call O(1)-stack & 61-bit probe on Node and Bun.
+(def- run-o1-stack-probe ((tdir str) (node-bin str) (bun-bin str)) -> i64 (!exec !io)
+  (fx+ (run-runtime "node wasm32 compact-no-tc O(1)-stack" node-bin (cat tdir "/o1_probe.js") (cat tdir "/o1_probe.wasm"))
+       (run-runtime "bun wasm32 compact-no-tc O(1)-stack" bun-bin (cat tdir "/o1_probe.js") (cat tdir "/o1_probe.wasm"))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/alndw_w8d_wasm_XXXXXX") ""))
          (tdir (rtrim (at mk 1))))
     (if (or (not (fx= (at mk 0) 0)) (fx= (len tdir) 0))
       (progn (print "[FAIL] mktemp -d failed") 1)
+      ;; The embed module and the O(1)-stack probe share no inputs or outputs, and each -O2 wasm32
+      ;; compile takes about ten seconds, so compile them side by side with their exact flags and
+      ;; only then run every Node and Bun check in the original order.
       (let* ((wasm-path (cat tdir "/alndw_aql.wasm"))
              (js-path (cat tdir "/verify.js"))
-             (bc (sys-exec (list "./build/alien" "--target" "wasm32" "--wasm-strip" "--caps" "none"
-                                 "--strict-types" "-O2" "--lib-dir" "lib"
-                                 "--file" "lib/dw/embed_wasm.aln"
-                                 "--out-obj" wasm-path) ""))
-             (rc-build (at bc 0)))
-        (if (not (fx= rc-build 0))
-          (let ((_rm (sys-exec (list "rm" "-rf" "--" tdir) "")))
-            (print (cat "[FAIL] wasm32 compile failed: " (at bc 1) " " (at bc 2)))
-            1)
-          (let* ((raw-sz (file-size-bytes wasm-path))
-                 (gz-sz (gzip9n-size-bytes wasm-path))
-                 (_log (print (cat "[INFO] embed_wasm --wasm-strip: raw=" (str raw-sz)
-                                   "B gz9n=" (str gz-sz) "B")))
-                 (_w (write-file js-path (verify-js-src)))
-                 (node-bin (find-tool "node"))
-                 (bun-bin (find-tool "bun"))
-                 (f-node (run-runtime "node wasm32 E2E" node-bin js-path wasm-path))
-                 (f-bun (run-runtime "bun wasm32 E2E" bun-bin js-path wasm-path))
-                 (f-o1 (run-o1-stack-probe tdir node-bin bun-bin))
-                 (_rm (sys-exec (list "rm" "-rf" "--" tdir) "")))
-            (if (and (fx> raw-sz 0) (fx> gz-sz 0) (fx= f-node 0) (fx= f-bun 0) (fx= f-o1 0))
-              (progn (print "DW_W8D_WASM32_OK ALL_TESTS_PASSED") 0)
-              1)))))))
+             (_wa (write-file (cat tdir "/o1_probe.aln") (stack-probe-aln-src)))
+             (_wj (write-file (cat tdir "/o1_probe.js") (stack-probe-js-src)))
+             (builds (sh/run-parallel 2
+                       (list (compile-job "embed"
+                               (list "./build/alien" "--target" "wasm32" "--wasm-strip" "--caps" "none"
+                                     "--strict-types" "-O2" "--lib-dir" "lib"
+                                     "--file" "lib/dw/embed_wasm.aln" "--out-obj" wasm-path))
+                             (compile-job "probe"
+                               (list "./build/alien" "--target" "wasm32" "--wasm-compact" "--wasm-no-tail-call"
+                                     "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib"
+                                     "--file" (cat tdir "/o1_probe.aln") "--out-obj" (cat tdir "/o1_probe.wasm"))))))
+             (bc (car builds))
+             (bp (car (cdr builds))))
+        (cond
+          ((not (fx= (at bc 1) 0))
+           (let ((_rm (sys-exec (list "rm" "-rf" "--" tdir) "")))
+             (print (cat "[FAIL] wasm32 compile failed: " (at bc 2) " " (at bc 3)))
+             1))
+          ((not (fx= (at bp 1) 0))
+           (let ((_rm (sys-exec (list "rm" "-rf" "--" tdir) "")))
+             (print (cat "[FAIL] wasm32 compact O(1)-stack probe compile failed: " (at bp 2) " " (at bp 3)))
+             1))
+          (t
+           (let* ((raw-sz (file-size-bytes wasm-path))
+                  (gz-sz (gzip9n-size-bytes wasm-path))
+                  (_log (print (cat "[INFO] embed_wasm --wasm-strip: raw=" (str raw-sz)
+                                    "B gz9n=" (str gz-sz) "B")))
+                  (_w (write-file js-path (verify-js-src)))
+                  (node-bin (find-tool "node"))
+                  (bun-bin (find-tool "bun"))
+                  (f-node (run-runtime "node wasm32 E2E" node-bin js-path wasm-path))
+                  (f-bun (run-runtime "bun wasm32 E2E" bun-bin js-path wasm-path))
+                  (f-o1 (run-o1-stack-probe tdir node-bin bun-bin))
+                  (_rm (sys-exec (list "rm" "-rf" "--" tdir) "")))
+             (if (and (fx> raw-sz 0) (fx> gz-sz 0) (fx= f-node 0) (fx= f-bun 0) (fx= f-o1 0))
+               (progn (print "DW_W8D_WASM32_OK ALL_TESTS_PASSED") 0)
+               1))))))))

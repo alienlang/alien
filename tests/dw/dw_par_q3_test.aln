@@ -89,21 +89,24 @@
 ;; Assert non-empty reference (for k > 0) and dw-par-q3-topn parity across 1, 2, 3, 4, 8, and
 ;; 16 workers.
 (def- parity-ok ((sbbf i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable) (k i64)) -> bool (!actors)
-  (let ((ref (ea/dw-exec-radix-group-topn sbbf cfg tbl 0 1 k)))
-    (and (if (fx> k 0) (not (null ref)) (null ref))
+  (parity-against sbbf cfg tbl k (ea/dw-exec-radix-group-topn sbbf cfg tbl 0 1 k)))
+
+;; dw-par-q3-topn parity across 1, 2, 3, 4, 8, and 16 workers against an already computed reference.
+(def- parity-against ((sbbf i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable) (k i64) (ref (list (pair i64 f64)))) -> bool (!actors)
+  (and (if (fx> k 0) (not (null ref)) (null ref))
          (topk-eq ref (ep/dw-par-q3-topn sbbf cfg tbl 0 1 k 1))
          (topk-eq ref (ep/dw-par-q3-topn sbbf cfg tbl 0 1 k 2))
          (topk-eq ref (ep/dw-par-q3-topn sbbf cfg tbl 0 1 k 3))
          (topk-eq ref (ep/dw-par-q3-topn sbbf cfg tbl 0 1 k 4))
          (topk-eq ref (ep/dw-par-q3-topn sbbf cfg tbl 0 1 k 8))
-         (topk-eq ref (ep/dw-par-q3-topn sbbf cfg tbl 0 1 k 16)))))
+       (topk-eq ref (ep/dw-par-q3-topn sbbf cfg tbl 0 1 k 16))))
 
 ;; Assert non-strict serial and parallel results match the default strict serial reference.
 (def- cross-cfg-ok ((sbbf i64-vec) (cfg s/DwExecConfig) (cfg-ns s/DwExecConfig)
                     (tbl c/DwTable) (k i64)) -> bool (!actors)
-  (and (topk-eq (ea/dw-exec-radix-group-topn sbbf cfg tbl 0 1 k)
-                (ea/dw-exec-radix-group-topn sbbf cfg-ns tbl 0 1 k))
-       (parity-ok sbbf cfg-ns tbl k)))
+  (let ((loose (ea/dw-exec-radix-group-topn sbbf cfg-ns tbl 0 1 k)))
+    (and (topk-eq (ea/dw-exec-radix-group-topn sbbf cfg tbl 0 1 k) loose)
+         (parity-against sbbf cfg-ns tbl k loose))))
 
 ;; Build one real stripe, including zone maps for dense and hash path selection.
 (def- stripe-table ((sc s/DwSchema) (rows (list c/DwChunk))) -> c/DwTable
@@ -251,13 +254,20 @@
           ((fx= kind 2) (ep/dw-par-q4-star-join b cfg e u 0 1 3 0 1 2 0 0 256 w))
           (t (ep/dw-par-q4-star-join b cfg e (star-h x) 0 1 3 0 1 2 0 0 cap w)))))
 
-;; Every kernel and thread count matches its own T=1 result.
+;; Every kernel and thread count matches its own T=1 result. The T=1 reference is computed once per
+;; kernel, since it does not depend on the width under test; the width loop still runs T=1 itself, so
+;; the fresh T=1 run is still compared against the reference exactly as before.
 (def- groups-stable ((x Star) (kind i64) (ts (list i64))) -> bool (!actors)
   (cond ((fx> kind 3) t)
         ((null ts) (groups-stable x (fx+ kind 1) (widths)))
-        (t (let ((one (run-group x kind 1)))
-             (and (groups-same one (run-group x kind (car ts)) 0)
-                  (groups-stable x kind (cdr ts)))))))
+        (t (and (groups-stable-widths x kind (run-group x kind 1) ts)
+                (groups-stable x (fx+ kind 1) (widths))))))
+
+;; Every width in ts matches the one T=1 reference for this kernel.
+(def- groups-stable-widths ((x Star) (kind i64) (one (pair i64-vec f64-vec)) (ts (list i64))) -> bool (!actors)
+  (or (null ts)
+      (and (groups-same one (run-group x kind (car ts)) 0)
+           (groups-stable-widths x kind one (cdr ts)))))
 
 ;; Group 0 holds n rows summing to v in every kernel at T=1.
 (def- groups-are ((x Star) (kind i64) (n i64) (v f64)) -> bool (!actors)
@@ -956,13 +966,15 @@
          (topk-eq ref (ep/dw-par-q3-topn sb cfg tbl 0 1 20 8)))))
 
 ;; Check matched 128 MiB cap on large ranking (k) and high worker fan-out (w) at 89-stripe Bloom boundary.
-(def- full-rank-cap-case ((ns i64) (nch i64) (n-bloom i64) (span i64) (k i64) (w i64)
-                          (mem i64) (neg bool)) -> bool (!actors)
+;; The three (k, w) pairs query the same table, so it is built once per sign instead of once per pair.
+;; Only one table is live at a time, exactly as when each pair rebuilt it, so the capped peak is unchanged.
+(def- full-rank-cap-case ((ns i64) (nch i64) (n-bloom i64) (span i64) (mem i64) (neg bool)) -> bool (!actors)
   (let* ((sb (s/dw-sbbf-make-table))
          (tbl (make-bloom-tbl sb (q3-schema) ns nch n-bloom span neg 0 (pvec-empty)))
-         (cfg (s/make-dwexecconfig 1048576 mem 50000000 10000000 305419896 t nil 1))
-         (got (ep/dw-par-q3-topn sb cfg tbl 0 1 k w)))
-    (fx= (len got) k)))
+         (cfg (s/make-dwexecconfig 1048576 mem 50000000 10000000 305419896 t nil 1)))
+    (and (fx= (len (ep/dw-par-q3-topn sb cfg tbl 0 1 span 8)) span)
+         (fx= (len (ep/dw-par-q3-topn sb cfg tbl 0 1 4096 32)) 4096)
+         (fx= (len (ep/dw-par-q3-topn sb cfg tbl 0 1 2048 64)) 2048))))
 
 ;; Capped-heap 128 MiB regression: 120-stripe dense table and 134,217,727 boundary at span=131,069.
 (def heap-dense-128m () -> str (!actors)
@@ -995,12 +1007,8 @@
 
 ;; Capped-heap 128 MiB regression: full-span k=131,069 (w=8) and high fan-out (k=4096 w=32, k=2048 w=64).
 (def heap-dense-128m-fullk () -> str (!actors)
-  (if (and (full-rank-cap-case 89 32 2048 131069 131069 8 134217728 nil)
-           (full-rank-cap-case 89 32 2048 131069 131069 8 134217728 t)
-           (full-rank-cap-case 89 32 2048 131069 4096 32 134217728 nil)
-           (full-rank-cap-case 89 32 2048 131069 4096 32 134217728 t)
-           (full-rank-cap-case 89 32 2048 131069 2048 64 134217728 nil)
-           (full-rank-cap-case 89 32 2048 131069 2048 64 134217728 t))
+  (if (and (full-rank-cap-case 89 32 2048 131069 134217728 nil)
+           (full-rank-cap-case 89 32 2048 131069 134217728 t))
     "HEAP_OK" "BAD"))
 
 ;; Skip leading ASCII space/tab bytes starting at i in s.
@@ -1047,18 +1055,31 @@
     (if (not ok) (print fn-name " under " cap ": " r) nil)
     ok))
 
-;; Run fn of this binary under a hard heap cap expecting HEAP_OK.
-(def- capped-ok ((fn-name str) (cap str)) -> bool (!io !exec)
-  (subproc-ok fn-name cap "HEAP_OK"))
+;; One capped-heap job for sh/run-parallel: this binary, a 64 KiB nursery and exactly the case cap.
+(def- capped-job ((exe str) (fn-name str) (cap str)) -> (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) (? i64))
+  (vec fn-name (list "/usr/bin/env" (cat "ALIEN_MAX_HEAP=" cap) exe "--gc-size" "65536" "--call" fn-name) nil nil nil))
 
-;; Run all hard-capped heap regressions.
-(def- test-heap () -> bool (!io !exec)
-  (and (capped-ok "heap-32m" "33554432") (capped-ok "heap-16m" "16777216")
-       (capped-ok "heap-stripes" "16777216") (capped-ok "heap-dense-16m" "16777216")
-       (capped-ok "heap-dense-32m" "33554432") (capped-ok "heap-dense-64m" "67108864")
-       (capped-ok "heap-dense-128m" "134217728") (capped-ok "heap-dense-128m-wide" "134217728")
-       (capped-ok "heap-dense-128m-bloom" "134217728") (capped-ok "heap-dense-128m-ff32" "134217728")
-       (capped-ok "heap-dense-128m-fullk" "134217728")))
+;; True iff every capped-heap result exited 0 with HEAP_OK, printing each case that did not.
+(def- capped-results-ok ((rs (list (tuple str i64 str str i64)))) -> bool !io
+  (if (null rs)
+    t
+    (let* ((r (car rs)) (ok (and (fx= (at r 1) 0) (fx>= (string-find (at r 2) "HEAP_OK" 0) 0))))
+      (if (not ok) (print (at r 0) ": " r) nil)
+      (and ok (capped-results-ok (cdr rs))))))
+
+;; Run all hard-capped heap regressions. Each case still gets its own fresh process with its own cap;
+;; they share no state, so they run side by side instead of queueing behind one another.
+(def- test-heap () -> bool (!io !fs-ro !exec !actors !try)
+  (let* ((exe (car (sys-argv)))
+         ;; Longest cases first, so the pool does not end with one long case running alone.
+         (jobs (list (capped-job exe "heap-dense-128m-fullk" "134217728") (capped-job exe "heap-dense-128m-bloom" "134217728")
+                     (capped-job exe "heap-dense-128m-wide" "134217728") (capped-job exe "heap-16m" "16777216")
+                     (capped-job exe "heap-dense-128m" "134217728") (capped-job exe "heap-stripes" "16777216")
+                     (capped-job exe "heap-32m" "33554432") (capped-job exe "heap-dense-64m" "67108864")
+                     (capped-job exe "heap-dense-32m" "33554432") (capped-job exe "heap-dense-16m" "16777216")
+                     (capped-job exe "heap-dense-128m-ff32" "134217728")))
+         (n (sh/nproc)))
+    (capped-results-ok (sh/run-parallel (cond ((fx< n 1) 1) ((fx> n 4) 4) (t n)) jobs))))
 
 ;; Build 4-column Q1 schema (ts i64, reg i32, amt f64, qty i32).
 (def- q1-schema () -> s/DwSchema
@@ -1309,7 +1330,7 @@
   (and (q14-ok 12000 5000 1) (q14-ok 12000 5000 4) (q14-ok 12000 500 1) (q14-ok 12000 500 4)))
 
 ;; Run all parallel edge and parity tests.
-(def main () -> i64 (!io !exec !actors !try)
+(def main () -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((sc (q3-schema))
          (sbbf (s/dw-sbbf-make-table))
          (cfg (s/dw-default-config))

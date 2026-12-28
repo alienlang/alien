@@ -241,7 +241,7 @@
            (show jr)))))))
 
 ;; Smoke/contract tests for dw.gpu_ml_bridge, dw.gpu_multi, OOV streaming, and vram-feature-norm guards (NEON-M6).
-(def- check-gpu-ml-and-multi (gctx wctx) -> i64 (!io !fs !fs-ro !net !exec !try)
+(def- check-gpu-ml-and-multi (gctx wctx bin) -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((ml-res (gml/dw-gpu-ml-open gctx))
          (f1 (match ml-res
                ((res/Ok mctx)
@@ -249,9 +249,9 @@
                   ((res/Ok _) 0)
                   ((res/Err e) (check "gpu_ml_bridge close" nil (s/dw-err-msg e)))))
                ((res/Err e) (check "gpu_ml_bridge open" nil (s/dw-err-msg e)))))
-         (empty-mg (gmu/dw-mgpu-open (daemon-bin) "cpu" (pvec-empty) 2))
+         (empty-mg (gmu/dw-mgpu-open bin "cpu" (pvec-empty) 2))
          (f2 (check "gpu_multi rejects empty dev-ids" (invalid-arg-p empty-mg) (show empty-mg)))
-         (f3 (match (gmu/dw-mgpu-open (daemon-bin) "cpu" (pvec-push (pvec-empty) 0) 2)
+         (f3 (match (gmu/dw-mgpu-open bin "cpu" (pvec-push (pvec-empty) 0) 2)
                ((res/Err e) (check "gpu_multi open 1 cpu dev" nil (s/dw-err-msg e)))
                ((res/Ok cl)
                 (let* ((oov6-nw (gp/dw-mgpu-stream-oov-q6 cl -1 16 100 200 0.0 1.0 50))
@@ -278,7 +278,7 @@
                                      (match q6 ((res/Ok _) t) (_ nil)) (show q6)))))))
                        (_cl (gmu/dw-mgpu-close cl)))
                   (+ foov ok)))))
-         (f4 (match (gmu/dw-mgpu-open (daemon-bin) "cpu" (pvec-push (pvec-push (pvec-empty) 0) 0) 2)
+         (f4 (match (gmu/dw-mgpu-open bin "cpu" (pvec-push (pvec-push (pvec-empty) 0) 0) 2)
                ((res/Err e) (check "gpu_multi open 2 cpu devs" nil (s/dw-err-msg e)))
                ((res/Ok cl2)
                 (let* ((ov (gmu/dw-mgpu-synth-shards cl2 (s/DW-I61-MAX)))
@@ -479,7 +479,7 @@
           (check "checked-fault rejections leak 0 handles" (and (>= h0 0) (= h0 h1)) (cons h0 h1)))))))
 
 ;; Live CPU-daemon regressions for Top-N, group-sum collect cleanup, 64 MiB uploads, synth overflow, and 2-session multi-GPU (PR #31).
-(def- check-pr31-exec-and-multi (gctx) -> i64 (!io !fs !fs-ro !net !exec !try)
+(def- check-pr31-exec-and-multi (gctx bin) -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((sd (col-i32 gctx (list 10 20 30 40)))
          (qty (col-i32 gctx (list 5 10 15 20)))
          (ep (col-f64 gctx (list 100.0 200.0 300.0 400.0)))
@@ -523,7 +523,7 @@
          (_fhm (ge/dw-gpu-free gctx hm1))
          (_fsh (gmu/dw-mgpu-free-shards sab))
          (f-cl2
-           (match (gmu/dw-mgpu-open (daemon-bin) "cpu" (pvec-push (pvec-push (pvec-empty) 0) 0) 2)
+           (match (gmu/dw-mgpu-open bin "cpu" (pvec-push (pvec-push (pvec-empty) 0) 0) 2)
              ((res/Err e) (check "pr31 mgpu open 2" nil (s/dw-err-msg e)))
              ((res/Ok cl2)
               (let* ((r1 (gmu/dw-mgpu-synth-shards cl2 1))
@@ -575,7 +575,10 @@
        f-cl2)))
 
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((gctx (match (ge/dw-gpu-open (daemon-bin) "cpu" 0 4) ((res/Ok c) c) ((res/Err e) (error (s/dw-err-msg e)))))
+  ;; Resolve the daemon once: rt-build-daemon rehashes every runtime source and the whole binary on
+  ;; each call, and the multi-GPU checks below used to ask for it four more times.
+  (let* ((bin (daemon-bin))
+         (gctx (match (ge/dw-gpu-open bin "cpu" 0 4) ((res/Ok c) c) ((res/Err e) (error (s/dw-err-msg e)))))
          (ectx (match (gp/dw-gpu-ext-open gctx) ((res/Ok c) c) ((res/Err e) (error (s/dw-err-msg e)))))
          (wctx (match (gp/dw-gpu-w9-open gctx) ((res/Ok c) c) ((res/Err e) (error (s/dw-err-msg e)))))
          (vals (col-f64 gctx (iota-f 300 0 nil)))
@@ -608,11 +611,11 @@
                    (check-ml-bridge-validation)
                    (check-ml-bridge-nulls)
                    (check-gpu-hash-join-parity gctx)
-                   (check-gpu-ml-and-multi gctx wctx)
+                   (check-gpu-ml-and-multi gctx wctx bin)
                    (check-w9-bounds-and-topk gctx ectx wctx)
                    (check-pr31-ml-drivers gctx)
                    (check-pr31-checked-faults gctx)
-                   (check-pr31-exec-and-multi gctx)))
+                   (check-pr31-exec-and-multi gctx bin)))
          (_c (ge/dw-gpu-close gctx)))
     (if (= fails 0)
       (progn (print "DW_R78_CPU_OK ALL_TESTS_PASSED") 0)
