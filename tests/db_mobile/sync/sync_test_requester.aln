@@ -1,0 +1,94 @@
+;;; tests/db_mobile/sync/sync_test_requester.aln -- Shared requester steps, crafted answers and whole passes between
+;;; two replicas.
+
+(module sync_test_requester
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
+  (import db_mobile.sync :as sy)
+  (import sync_fixtures :as f)
+  (export start reply-status reply failed asks children-depth rejects sum empties roots wide-roots leaf leaf-of
+          child make-end end-a end-b end-st drive drive-paused converged trips mgr-start)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Requester: a pass with peer "p" and crafted answers
+  ;; ---------------------------------------------------------------------------
+
+  ;; First step of a pass with this many round trips.
+  (def start ((r sy/SyncReplica) (budget i64)) -> sy/PassStep (f/must "pass starts" (sy/sync-pass-start r "p" 77 budget)))
+
+  ;; Step after replica r gets an answer with this status and these items to the request in st.
+  (def reply-status ((r sy/SyncReplica) (st sy/PassStep) (status sy/SyncRespStatus) (its (list sy/SyncRespItem))) -> sy/PassStep
+    (match st
+      ((sy/PassSendReq p rq _ _) (sy/sync-pass-on-resp r p "p" (sy/make-syncresp (sy/syncreq-hdr rq) status its) 5000))
+      (_ (error "FAIL: the pass sent no request"))))
+  (def reply ((r sy/SyncReplica) (st sy/PassStep) (its (list sy/SyncRespItem))) -> sy/PassStep (reply-status r st (sy/RespOk) its))
+
+  ;; Error code of a failed pass, 0 otherwise; the items it asks for next; whether it is done.
+  (def failed ((st sy/PassStep)) -> i64 (match st ((sy/PassFailed _ e _) (sy/sync-err-code e)) (_ 0)))
+  (def asks ((st sy/PassStep)) -> (list sy/SyncReqItem) (match st ((sy/PassSendReq _ rq _ _) (sy/syncreq-items rq)) (_ nil)))
+  (def- done-p ((st sy/PassStep)) -> bool (match st ((sy/PassDone _ _ _) t) (_ nil)))
+
+  ;; Depth of the ReqChildren of table 1 that a step asks for first, or -1.
+  (def children-depth ((st sy/PassStep)) -> i64
+    (match (asks st) ((cons (sy/ReqChildren 1 pr) _) (ft/prefix-depth pr)) (_ -1)))
+
+  ;; Every answer of the list must fail the pass with a protocol error.
+  (def rejects ((name str) (r sy/SyncReplica) (st sy/PassStep) (bad (list (pair str (list sy/SyncRespItem))))) -> bool
+    (or (null bad)
+        (and (f/want (cat name ", " (car (car bad))) 8 (failed (reply r st (cdr (car bad))))) (rejects name r st (cdr bad)))))
+
+  ;; Summary of n rows with this digest, n empty ones, and root answers that differ in table 1 only.
+  (def sum ((n i64) (hi i64) (lo i64)) -> ft/FpSummary (ft/make-fpsummary n (rg/make-rowdigest hi lo)))
+  (def empties ((n i64)) -> (list ft/FpSummary) (f/tabulate 1 n (lambda ((_i i64)) -> ft/FpSummary (ft/fpsummary-empty))))
+  (def roots ((s ft/FpSummary)) -> (list sy/SyncRespItem) (list (sy/AnsRoots (list (cons 1 s) (cons 2 (ft/fpsummary-empty))))))
+  (def wide-roots () -> (list sy/SyncRespItem) (list (sy/AnsRoots (list (cons 3 (sum 4 1 1))))))
+
+  ;; Leaf entry at mixed key (0, lo), and of key pk.
+  (def leaf ((lo i64) (hi i64) (d i64)) -> ft/LeafEntry
+    (let ((mk (rg/make-mixedkey 0 lo))) (ft/make-leafentry mk (rg/unmix-pk mk) (rg/make-rowdigest hi d))))
+  (def leaf-of ((pk i64)) -> ft/LeafEntry (ft/make-leafentry (rg/mix-pk pk) pk (rg/make-rowdigest (fx+ pk 10) (fx+ pk 20))))
+
+  ;; Child of a prefix.
+  (def child ((p ft/Prefix) (nib i64)) -> ft/Prefix (f/must "child prefix" (ft/prefix-child p nib)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Whole passes between two replicas
+  ;; ---------------------------------------------------------------------------
+
+  ;; Both replicas and the last step of a run.
+  (struct End (a sy/SyncReplica) (b sy/SyncReplica) (st sy/PassStep))
+
+  ;; Deliver requests to b and answers to a until the pass stops or `steps` round trips are used.
+  (def drive ((a sy/SyncReplica) (b sy/SyncReplica) (st sy/PassStep) (pt i64) (rows i64) (steps i64)) -> End
+    (match st
+      ((sy/PassSendReq p rq r _)
+       (let* ((rr (sy/sync-respond b rq pt rows)) (rsp (sy/respondresult-resp rr)))
+         (if (or (null rsp) (fx<= steps 0))
+           (make-end r b st)
+           (drive r (sy/respondresult-replica rr) (sy/sync-pass-on-resp r p (sy/syncpass-peer-id p) rsp pt) pt rows
+                  (fx- steps 1)))))
+      ((or (sy/PassDone _ r _) (sy/PassPaused _ r _) (sy/PassFailed _ _ r)) (make-end r b st))))
+
+  ;; Drive a pass of one round trip at a time, resumed at most `left` times.
+  (def drive-paused ((e End) (rows i64) (left i64)) -> End
+    (let ((e1 (drive (end-a e) (end-b e) (end-st e) 9000 rows 50)))
+      (match (end-st e1)
+        ((sy/PassPaused p _ _)
+         (if (fx<= left 0) e1
+           (drive-paused (make-end (end-a e1) (end-b e1) (f/must "resume" (sy/sync-pass-resume (end-a e1) p 1))) rows
+                         (fx- left 1))))
+        (_ e1))))
+
+  ;; The pass is done and both replicas have the same root summaries of tables 1 and 2.
+  (def converged ((name str) (e End)) -> bool
+    (let ((same (lambda ((tid i64)) -> bool
+                  (ft/fpsummary-eq (f/must "root" (sy/sync-replica-root-summary (end-a e) tid))
+                                   (f/must "root" (sy/sync-replica-root-summary (end-b e) tid))))))
+      (and (f/chk (cat name ": pass is done") (done-p (end-st e))) (f/chk (cat name ": equal roots") (and (same 1) (same 2))))))
+
+  ;; Round trips of a finished pass, or -1.
+  (def trips ((e End)) -> i64 (match (end-st e) ((sy/PassDone p _ _) (sy/syncpass-round-trips p)) (_ -1)))
+
+  ;; Manager and step after starting or resuming the pass with a peer.
+  (def mgr-start ((m sy/SyncManager) (r sy/SyncReplica) (who str) (id i64) (budget i64)) -> (pair sy/SyncManager sy/PassStep)
+    (f/must who (sy/sync-mgr-start-or-resume m r who id budget))))

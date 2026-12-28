@@ -1,0 +1,105 @@
+;;; tests/db_mobile/query/vector_test_oracle.aln -- Generated corpora of group 9 and the reference order that exact
+;;; and graph search are checked against.
+
+(module vector_test_oracle
+  (import result :as res)
+  (import db_mobile.vector :as vc)
+  (import vector_test_fixtures :only (get-vec-ok insert-rows lcg-next last-hit))
+  (export shape-vec shape-pk put-shape exact-topk-p ann-live-p)
+
+  ;; Lane j of generated vector i. Shape 0 is random, 1 has small integers (equal scores), 2 lies within 1e-7 of one
+  ;; point (scores that f32 arithmetic cannot order), 3 improves with i, and 4 is shape 2 with lanes 10^4 times larger.
+  (def- gen-lane ((shape i64) (i i64) (j i64) (st i64)) -> f64
+    (let ((u (f64- (f64/ (f64 (fxmod (fxshr st 9) 2001)) 1000.0) 1.0))
+          (c (f64+ 1.0 (f64* 0.25 (f64 (fxmod j 7))))))
+      (cond
+        ((fx= shape 0) u)
+        ((fx= shape 1) (f64 (fx- (fxmod (fxshr st 9) 3) 1)))
+        ((fx= shape 2) (f64+ c (f64* u 1.0e-7)))
+        ((fx= shape 3) (f64* c (f64+ 1.0 (f64/ 9.0 (f64 (fx+ i 1))))))
+        (t (f64* 10000.0 (f64+ c (f64* u 1.0e-7)))))))
+
+  ;; Generated vector i of a shape.
+  (def- gen-vec ((shape i64) (i i64) (j i64) (dim i64) (st i64) (out (!vec f64))) -> (vec f64)
+    (if (fx>= j dim)
+      out
+      (gen-vec shape i (fx+ j 1) dim (lcg-next st 1073741823) (vec-set out j (gen-lane shape i j st)))))
+
+  ;; Vector i of a shape from its own seed.
+  (def shape-vec ((shape i64) (i i64) (dim i64)) -> (vec f64)
+    (gen-vec shape i 0 dim (lcg-next (lcg-next (fx+ (fx* i 7919) 31) 1073741823) 1073741823) (vec-make dim 0.0)))
+
+  ;; PK of generated vector i; the corpus includes negative keys in reverse insertion order.
+  (def shape-pk ((i i64)) -> i64 (fx- 1000 (fx* i 7)))
+
+  ;; The small-integer corpus has a few all-zero rows at dimension 3, which are invalid for cosine only.
+  (def- zero-row-p ((row (vec f64)) (i i64)) -> bool
+    (or (fx= i (vec-len row)) (and (f64= (vec-ref row i) 0.0) (zero-row-p row (fx+ i 1)))))
+
+  ;; Insert the corpus using the shared loader; skip only the expected all-zero cosine rows.
+  (def put-shape ((shape i64) (i i64) (n i64) (dim i64) (vs vc/VecSidecar)) -> (res/Result vc/VecSidecar vc/VecErr)
+    (insert-rows i (fx- n 1) vs
+      (lambda ((s vc/VecSidecar) (j i64)) -> (res/Result vc/VecSidecar vc/VecErr)
+        (let ((row (shape-vec shape j dim)))
+          (match (vc/vec-put s (shape-pk j) row (vc/make-vectoken j 1))
+            ((res/Err (vc/VecDegenerate))
+             (if (and (match (vc/vec-sidecar-metric s) ((vc/MetricCosine) t) (_ nil)) (zero-row-p row 0))
+               (res/Ok s) (res/Err (vc/VecDegenerate))))
+            (ret ret))))))
+
+  ;; Plain one-lane-at-a-time reference for `vec-scalar-dist`.
+  (def- ref-dist ((metric i64) (a f32-vec) (b f32-vec) (i i64) (dim i64) (acc f64)) -> f64
+    (if (fx>= i dim)
+      (let ((d (cond ((fx= metric 0) acc) ((fx= metric 1) (f64- 0.0 acc)) (t (f64- 1.0 acc)))))
+        (if (f64= d 0.0) 0.0 d))
+      (let* ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)) (e (f64- x y)))
+        (ref-dist metric a b (fx+ i 1) dim (f64+ acc (if (fx= metric 0) (f64* e e) (f64* x y)))))))
+
+  ;; True iff (s, pk) ranks strictly before (s2, pk2).
+  (def- ranks-before-p ((s f64) (pk i64) (s2 f64) (pk2 i64)) -> bool
+    (or (f64< s s2) (and (f64= s s2) (fx< pk pk2))))
+
+  ;; Hits are live, allowed, strictly ordered after (ps, ppk) and carry the bits of the reference score.
+  (def- hits-ordered-p ((hs (list vc/VecHit)) (vs vc/VecSidecar) (metric i64) (q f32-vec) (dim i64)
+                        (fm (? (map i64 bool))) (ps f64) (ppk i64)) -> bool
+    (if (null hs)
+      t
+      (let* ((s (vc/vechit-score (car hs))) (pk (vc/vechit-pk (car hs))) (v (get-vec-ok vs pk)))
+        (and (not (null v)) (or (null fm) (has fm pk)) (ranks-before-p ps ppk s pk)
+             (= (f64->bits s) (f64->bits (ref-dist metric q v 0 dim 0.0)))
+             (hits-ordered-p (cdr hs) vs metric q dim fm s pk)))))
+
+  ;; Number of live, allowed vectors i..n-1 that rank before or equal (s, pk).
+  (def- count-ranked ((i i64) (n i64) (vs vc/VecSidecar) (metric i64) (q f32-vec) (dim i64) (fm (? (map i64 bool)))
+                      (s f64) (pk i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let* ((p (shape-pk i)) (v (get-vec-ok vs p))
+             (in (and (not (null v)) (or (null fm) (has fm p))
+                      (not (ranks-before-p s pk (ref-dist metric q v 0 dim 0.0) p)))))
+        (count-ranked (fx+ i 1) n vs metric q dim fm s pk (if in (fx+ acc 1) acc)))))
+
+  ;; Exact search returns exactly the first min(k, matches) vectors of the reference order.
+  (def exact-topk-p ((vs vc/VecSidecar) (metric i64) (m vc/VecMetric) (dim i64) (n i64) (k i64) (raw (vec f64))
+                      (fm (? (map i64 bool)))) -> bool
+    (match (vc/vec-validate-and-canon m dim raw)
+      ((res/Err _) nil)
+      ((res/Ok q)
+       (match (vc/vec-search vs raw k 64 t fm)
+         ((res/Err _) nil)
+         ((res/Ok hs)
+          (let ((total (count-ranked 0 n vs metric q dim fm 1.0e300 0 0)) (cnt (len hs)))
+            (and (fx= cnt (if (fx< k total) k total))
+                 (hits-ordered-p hs vs metric q dim fm -1.0e300 0)
+                 (or (fx= cnt 0)
+                     (let ((l (last-hit hs)))
+                       (fx= (count-ranked 0 n vs metric q dim fm (vc/vechit-score l) (vc/vechit-pk l) 0) cnt))))))))))
+
+  ;; Graph search for a deleted vector (or a degenerate one, which is no query) returns k live hits in reference order.
+  (def ann-live-p ((vs vc/VecSidecar) (metric i64) (m vc/VecMetric) (dim i64) (k i64) (raw (vec f64))) -> bool
+    (match (vc/vec-validate-and-canon m dim raw)
+      ((res/Err e) (fx= (vc/vec-err-code e) 4))
+      ((res/Ok q)
+       (match (vc/vec-search vs raw k 64 nil nil)
+         ((res/Err _) nil)
+         ((res/Ok hs) (and (fx= (len hs) k) (hits-ordered-p hs vs metric q dim nil -1.0e300 0))))))))

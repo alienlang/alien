@@ -1,0 +1,56 @@
+;;; tests/db_mobile/query/vector_test_rrf.aln -- Group 11: hybrid RRF ranking against a direct reference.
+
+(module vector_test_rrf
+  (import result :as res)
+  (import db_mobile.vector :as vc)
+  (import vector_test_fixtures :only (lcg-next last-hit))
+  (export g-rrf-reference)
+
+  ;; Reference RRF share of pk in one list: 1/(rrf-k + rank) with rank its position among the distinct PKs of the first
+  ;; 100 entries, or 0.0.
+  (def- ref-rrf ((pks (list i64)) (pos i64) (rank i64) (rrf-k f64) (seen (map i64 bool)) (pk i64)) -> f64
+    (cond
+      ((or (null pks) (fx> pos 100)) 0.0)
+      ((has seen (car pks)) (ref-rrf (cdr pks) (fx+ pos 1) rank rrf-k seen pk))
+      ((fx= (car pks) pk) (f64/ 1.0 (f64+ rrf-k (f64 rank))))
+      (t (ref-rrf (cdr pks) (fx+ pos 1) (fx+ rank 1) rrf-k (put seen (car pks) t) pk))))
+
+  ;; Count PKs p..hi that rank before or equal (s, pk) by descending reference score (all with a score when s is 0).
+  (def- rrf-count ((p i64) (hi i64) (a (list i64)) (b (list i64)) (rrf-k f64) (s f64) (pk i64) (acc i64)) -> i64
+    (if (fx> p hi)
+      acc
+      (let ((r (f64+ (ref-rrf a 1 1 rrf-k (map) p) (ref-rrf b 1 1 rrf-k (map) p))))
+        (rrf-count (fx+ p 1) hi a b rrf-k s pk
+                   (if (and (f64> r 0.0) (or (f64> r s) (and (f64= r s) (fx<= p pk)))) (fx+ acc 1) acc)))))
+
+  ;; Hits carry reference scores in strictly descending (score, then ascending PK) order.
+  (def- rrf-ordered-p ((hs (list vc/VecHit)) (a (list i64)) (b (list i64)) (rrf-k f64) (ps f64) (ppk i64)) -> bool
+    (if (null hs)
+      t
+      (let* ((s (vc/vechit-score (car hs))) (pk (vc/vechit-pk (car hs)))
+             (r (f64+ (ref-rrf a 1 1 rrf-k (map) pk) (ref-rrf b 1 1 rrf-k (map) pk))))
+        (and (= (f64->bits s) (f64->bits r)) (or (f64< s ps) (and (f64= s ps) (fx> pk ppk)))
+             (rrf-ordered-p (cdr hs) a b rrf-k s pk)))))
+
+  ;; n generated PKs in 0..m-1, with repeats.
+  (def- gen-pks ((i i64) (n i64) (m i64) (st i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) acc (gen-pks (fx+ i 1) n m (lcg-next st 1073741823) (cons (fxmod (fxshr st 9) m) acc))))
+
+  ;; Hybrid ranking matches the reference for k and the generated lists.
+  (def- rrf-ok-p ((na i64) (nb i64) (m i64) (k i64) (rrf-k f64)) -> bool
+    (let ((a (gen-pks 0 na m 77 nil)) (b (gen-pks 0 nb m 1234567 nil)))
+      (match (vc/vec-hybrid-rrf a b k rrf-k)
+        ((res/Err _) nil)
+        ((res/Ok hs)
+         (let ((total (rrf-count 0 m a b rrf-k 0.0 -1 0)) (cnt (len hs)))
+           (and (fx= cnt (if (fx< k total) k total)) (rrf-ordered-p hs a b rrf-k 1.0e300 0)
+                (or (fx= cnt 0)
+                    (let ((l (last-hit hs)))
+                      (fx= (rrf-count 0 m a b rrf-k (vc/vechit-score l) (vc/vechit-pk l) 0) cnt)))))))))
+
+  ;; Group 11: Compare RRF with a direct reference for repeats, empty inputs and the 100-position cap.
+  (def g-rrf-reference () -> bool
+    (and (rrf-ok-p 60 60 40 10 60.0) (rrf-ok-p 60 60 40 100 0.0)
+         (rrf-ok-p 130 125 300 7 60.0) (rrf-ok-p 130 125 300 500 1.0)
+         (rrf-ok-p 0 0 5 3 60.0) (rrf-ok-p 0 9 5 3 60.0) (rrf-ok-p 9 0 5 1 60.0)
+         (rrf-ok-p 30 30 20 5 1.7976931348623157e308))))

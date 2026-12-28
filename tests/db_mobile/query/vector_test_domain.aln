@@ -1,0 +1,70 @@
+;;; tests/db_mobile/query/vector_test_domain.aln -- Group 1: input validation, shard capacities, exact byte budgets
+;;; and scalar kernels.
+
+(module vector_test_domain
+  (import result :as res)
+  (import db_mobile.vector :as vc)
+  (import vector_test_fixtures :only (with-ok code-is-p all-cases-p restore-sidecar put-initial canon4))
+  (export g-domain-kernel-and-cap)
+
+  ;; Match dimension and lane errors, cosine floor boundaries, and positive zero bits after demotion.
+  (def- domain-p () -> bool
+    (let ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)))
+      (and (all-cases-p (list (vec 0 1048576 2) (vec 4097 1048576 2) (vec 4 0 1))
+             (lambda ((row (vec i64))) -> bool
+               (code-is-p (vc/vec-sidecar-new (vc/MetricL2) (at row 0) (at row 1)) (at row 2))))
+           (all-cases-p (list (cons (vec-make 3 1.0) 2) (cons (vec nan 1.0 0.0 0.0) 3)
+                              (cons (vec inf 1.0 0.0 0.0) 3) (cons (vec (f64- 0.0 inf) 1.0 0.0 0.0) 3)
+                              (cons (vec 1073741825.0 0.0 0.0 0.0) 3) (cons (vec -1073741825.0 0.0 0.0 0.0) 3)
+                              (cons (vec 1073741824.0 -1073741824.0 0.0 0.0) 0))
+             (lambda ((row (pair (vec f64) i64))) -> bool
+               (code-is-p (canon4 (vc/MetricL2) (car row)) (cdr row))))
+           (all-cases-p (list (cons 0.0 4) (cons 8.88e-16 4) (cons 8.881784197001252e-16 0))
+             (lambda ((row (pair f64 i64))) -> bool
+               (code-is-p (canon4 (vc/MetricCosine) (vec (car row) 0.0 0.0 0.0)) (cdr row))))
+           (with-ok ((v (canon4 (vc/MetricL2) (vec -0.0 -1.0e-100 0.0 1.0))))
+             (and (= (f64->bits (f32-vec-ref v 0)) 0) (= (f64->bits (f32-vec-ref v 1)) 0))))))
+
+  ;; Use sequential incarnations of PK 1 to exercise the extra charge for each tombstone.
+  (def- overwrite-unit4 ((s vc/VecSidecar) (i i64)) -> (res/Result vc/VecSidecar vc/VecErr)
+    (vc/vec-put s 1 (vec (f64 i) 0.0 0.0 0.0) (vc/make-vectoken 1 i)))
+
+  ;; One byte below the 1936-byte budget rejects overwrite 2. Exactly 1936 permits it and rejects overwrite 3.
+  (def- tombstone-budget-p ((cap i64)) -> bool
+    (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 4 cap)) (s1 (overwrite-unit4 s0 1)))
+      (if (fx= cap 1935) (code-is-p (overwrite-unit4 s1 2) 5)
+        (with-ok ((s2 (overwrite-unit4 s1 2))) (code-is-p (overwrite-unit4 s2 3) 5)))))
+
+  ;; The exact byte allowance preserves promotion and recovery. Deleting the row frees the entire delta.
+  (def- exact-budget-p () -> bool
+    (let ((unit (vec 1.0)))
+      (and (with-ok ((small (vc/vec-sidecar-new (vc/MetricL2) 1 1663)))
+             (code-is-p (put-initial small 1 unit) 5))
+           (with-ok ((s0 (vc/vec-sidecar-new (vc/MetricL2) 1 1664)) (s1 (put-initial s0 1 unit)))
+             (let ((promoted (vc/vec-promote-delta s1))
+                   (deleted (vc/vec-promote-delta (vc/vec-delete s1 1))))
+               (and (fx= (vc/vec-sidecar-est-bytes s1) 1664) (fx= (vc/vec-sidecar-est-bytes promoted) 1664)
+                    (code-is-p (vc/vec-put s1 1 (vec 2.0) (vc/make-vectoken 1 2)) 5)
+                    (code-is-p (restore-sidecar (vc/vec-seg-encode promoted) 1664) 0)
+                    (fx= (vc/vec-sidecar-est-bytes deleted) 0)
+                    (code-is-p (vc/vec-put deleted 1 (vec 3.0) (vc/make-vectoken 1 3)) 0))))
+           (all-cases-p (list 1935 1936) tombstone-budget-p))))
+
+  ;; Check mixed-magnitude L2, negative IP, and the aligned and orthogonal cosine endpoints.
+  (def- scalar-kernels-p () -> bool
+    (with-ok ((a (canon4 (vc/MetricL2) (vec 1000000.0 2.0 3.0 4.0)))
+              (b (canon4 (vc/MetricL2) (vec 1000000.0 5.0 3.0 0.0)))
+              (c (canon4 (vc/MetricCosine) (vec 3.0 4.0 0.0 0.0)))
+              (d (canon4 (vc/MetricCosine) (vec 0.0 0.0 5.0 0.0))))
+      (let ((aligned (vc/vec-scalar-dist (vc/MetricCosine) 4 c c)))
+        (and (f64= (vc/vec-scalar-dist (vc/MetricL2) 4 a b) 25.0)
+             (f64= (vc/vec-scalar-dist (vc/MetricIP) 4 a b) -1000000000019.0)
+             (f64< (if (f64< aligned 0.0) (f64- 0.0 aligned) aligned) 1.0e-6)
+             (f64= (vc/vec-scalar-dist (vc/MetricCosine) 4 c d) 1.0)))))
+
+  ;; Group 1: Validation, padded shard counts, exact budgets and scalar kernels.
+  (def g-domain-kernel-and-cap () -> bool
+    (and (domain-p)
+         (all-cases-p (list (cons 4096 63) (cons 384 668) (cons 31 8192) (cons 1 8192))
+           (lambda ((row (pair i64 i64))) -> bool (fx= (vc/vec-shard-cap-for-dim (car row)) (cdr row))))
+         (exact-budget-p) (scalar-kernels-p))))

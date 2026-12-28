@@ -1,0 +1,91 @@
+;;; tests/db_mobile/query/vector_test_lanes.aln -- Group 10: lane bounds and canonical lane bits of raw, MvReal and
+;;; ADMV inputs. Group 12: lane and norm bounds of tagged queries.
+
+(module vector_test_lanes
+  (import result :as res)
+  (import db_mobile.vector :as vc)
+  (import vector_test_fixtures :only (with-ok code-is-p all-cases-p same-hits-p get-vec-ok put-initial sidecar))
+  (import vector_test_segment :only (with-crc))
+  (export g-lane-canonicalization g-tagged-query-boundaries)
+
+  ;; Tagged MvReal bytes of `v`, with a wrong tag at lane `bad`.
+  (def- mv-bytes ((v (vec f64)) (i i64) (bad i64) (sb !strbuf)) -> str
+    (if (fx>= i (vec-len v))
+      (strbuf-to-str sb)
+      (mv-bytes v (fx+ i 1) bad (strbuf-push-f64! (strbuf-push-byte! sb (if (fx= i bad) 5 4)) (vec-ref v i)))))
+
+  ;; Build tagged MvReal bytes without a bad tag.
+  (def- mv-query ((v (vec f64))) -> str (mv-bytes v 0 -1 (strbuf-new (fx* (vec-len v) 9))))
+
+  ;; Put and both searches agree that lane j = x is bad.
+  (def- lane-rejected-p ((vs vc/VecSidecar) (base (vec f64)) (j i64) (x f64)) -> bool
+    (let ((v (vec-set base j x)))
+      (and (code-is-p (put-initial vs 1 v) 3) (code-is-p (vc/vec-search vs v 1 1 t nil) 3)
+           (code-is-p (vc/vec-search-mv-reals vs (mv-query v) 0 (vec-len v) 1 1 t) 3))))
+
+  ;; Every bad value is rejected at every lane, including a wrong MvReal tag.
+  (def- bad-lanes-ok-p ((vs vc/VecSidecar) (base (vec f64)) (j i64) (bad (list f64))) -> bool
+    (or (fx>= j (vec-len base))
+        (and (all-cases-p bad (lambda ((x f64)) -> bool (lane-rejected-p vs base j x)))
+             (code-is-p (vc/vec-search-mv-reals vs (mv-bytes base 0 j (strbuf-new 64)) 0 (vec-len base) 1 1 t) 3)
+             (bad-lanes-ok-p vs base (fx+ j 1) bad))))
+
+  ;; Lane x is stored in slot j as the binary32 bits `want`, and MvReal search canonicalizes the same way.
+  (def- lane-stored-p ((vs vc/VecSidecar) (base (vec f64)) (j i64) (x f64) (want i64)) -> bool
+    (let ((v (vec-set base j x)))
+      (match (put-initial vs 1 v)
+        ((res/Err _) nil)
+        ((res/Ok s1)
+         (let ((got (get-vec-ok s1 1)))
+           (and (not (null got)) (fx= (f64->f32-bits (f32-vec-ref got j)) want)
+                (match (vc/vec-search-mv-reals s1 (mv-query v) 0 (vec-len v) 1 1 t)
+                  ((res/Ok hs) (and (fx= (len hs) 1) (= (f64->bits (vc/vechit-score (car hs))) 0)))
+                  ((res/Err _) nil))))))))
+
+  ;; Check the public f32 validator and decode the same lane word in the second ADMV entry with a fresh CRC.
+  (def- seg-lane-p ((raw str) (dim i64) (j i64) (w i64) (bad bool)) -> bool
+    (let* ((off (fx+ (fx+ 60 (fx* dim 4)) (fx* j 4)))
+           (patched (with-crc (sub (bytes-patch-u32 raw off w) 0 (fx- (len raw) 4))))
+           (v (f32-vec-set (f32-vec-make dim 1.0) j (f32-bits->f64 w))))
+      (and (code-is-p (vc/vec-validate-canon-f32 (vc/MetricL2) dim v) (if bad 3 0))
+           (if bad
+             (code-is-p (vc/vec-seg-decode patched) 6)
+             (with-ok ((d (vc/vec-seg-decode patched)))
+               (let ((rows (cdr (cdr d))))
+                 (and (fx= (len rows) 2)
+                      (fx= (f64->f32-bits (f32-vec-ref (cdr (cdr (car (cdr rows)))) j)) w))))))))
+
+  ;; Test accepted and rejected words at each lane of the second ADMV entry.
+  (def- seg-lanes-ok-p ((raw str) (dim i64) (j i64) (ws (list (pair i64 bool)))) -> bool
+    (or (fx>= j dim)
+        (and (all-cases-p ws (lambda ((row (pair i64 bool))) -> bool (seg-lane-p raw dim j (car row) (cdr row))))
+             (seg-lanes-ok-p raw dim (fx+ j 1) ws))))
+
+  ;; Group 10: Lane bounds, -0.0 and binary32 underflow for raw, MvReal and ADMV inputs.
+  (def g-lane-canonicalization () -> bool
+    (let ((base (vec 1.0 -2.0 3.0 -4.0 5.0 -6.0))
+          (bad (list (f64/ 0.0 0.0) (f64/ 1.0 0.0) (f64/ -1.0 0.0) 1073741824.0000002 -1073741824.0000002 1.0e300)))
+      (with-ok ((vs (sidecar (vc/MetricL2) 6)))
+        (and (bad-lanes-ok-p vs base 0 bad)
+             (all-cases-p (list (cons 0 (cons -0.0 0)) (cons 5 (cons -7.0e-46 0)) (cons 3 (cons 7.0e-46 0))
+                                (cons 5 (cons -7.1e-46 2147483649)) (cons 2 (cons -1.0e-300 0))
+                                (cons 1 (cons 1073741824.0 1317011456)) (cons 4 (cons -1073741824.0 3464495104)))
+               (lambda ((row (pair i64 (pair f64 i64)))) -> bool
+                 (lane-stored-p vs base (car row) (car (cdr row)) (cdr (cdr row)))))
+             (with-ok ((s1 (put-initial vs 1 base)) (s2 (vc/vec-put s1 2 base (vc/make-vectoken 2 -2))))
+               (seg-lanes-ok-p (vc/vec-seg-encode s2) 6 0
+                 (list (cons 2147483648 t) (cons 2143289344 t) (cons 2139095040 t) (cons 4286578688 t)
+                       (cons 1317011457 t) (cons 3464495105 t) (cons 1317011456 nil)
+                       (cons 3464495104 nil) (cons 2147483649 nil) (cons 0 nil))))))))
+
+  ;; Group 12: Tagged queries accept lanes up to 2^30 and reject the next binary64 value and norms below the cosine floor.
+  (def g-tagged-query-boundaries () -> bool
+    (with-ok ((empty (sidecar (vc/MetricCosine) 4))
+              (vs (put-initial empty 12 (vec 1.0 -1.0 0.0 0.0))))
+      (let ((limit (vec 1073741824.0 -1073741824.0 0.0 0.0))
+            (tagged (lambda ((q (vec f64))) -> (res/Result (list vc/VecHit) vc/VecErr)
+                      (vc/vec-search-mv-reals vs (mv-query q) 0 4 1 8 t))))
+        (and (with-ok ((got (tagged limit))) (fx= (len got) 1))
+             (same-hits-p (vc/vec-search vs limit 1 8 t nil) (tagged limit))
+             (code-is-p (tagged (vec 1073741824.0000002 0.0 0.0 0.0)) 3)
+             (code-is-p (tagged (vec 8.88e-16 0.0 0.0 0.0)) 4))))))

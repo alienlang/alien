@@ -1,0 +1,60 @@
+;;; tests/db_mobile/sync/schema_reopen_crash.aln -- Group 5: a crash after every storage step of two migrations.
+
+(module schema_reopen_crash
+  (import result :as res)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.store :as st)
+  (import admq_device_fixtures :only (chk))
+  (import schema_reopen_device :only (Dev make-dev dev-fs dev-cs DevR with-fs new-dev))
+  (import schema_reopen_steps :only (Step SPut SCkpt SRotate SOpen SOpenBare SMig add-col run-step must data more))
+  (import schema_reopen_state :only (State make-state state-regs state-roots state-clock state-rows state-sver
+                                     state-of same-content same-data coherent))
+  (export crash-cases)
+
+  ;;; Group 5: a crash after every storage step
+  ;; Use the replayed clock of y with the contents of x.
+  (def- at-clock ((x State) (y State)) -> State
+    (make-state (state-regs x) (state-roots x) (state-clock y) (state-rows x) (state-sver x)))
+  ;; Same logical state with the schema version after one or more migrations.
+  (def- at-version ((x State) (ver i64)) -> State
+    (make-state (state-regs x) (state-roots x) (state-clock x) (state-rows x) ver))
+  ;; State after each step of ss, newest first, as a reopen without a crash must give it: the content is that of the open
+  ;; device (a migration only advances the version of the state before it), and the clock is the reopened one, which is
+  ;; never behind the clock of the open device, because replay counts on.
+  (def- history ((d Dev) (ss (list Step)) (acc (list State))) -> (list State)
+    (if (null ss) acc
+      (let* ((d1 (must "history" d (list (car ss)))) (y (state-of (must "history" d1 (list (SOpen)))))
+             (x (match (car ss) ((SMig cols) (at-version (car acc) (fx+ (state-sver (car acc)) (len cols)))) (_ (state-of d1)))))
+        (if (chk "history: a clean reopen keeps the state" (and (same-content x y 0) (fx>= (state-clock y) (state-clock x))))
+          (history d1 (cdr ss) (cons (at-clock x y) acc)) nil))))
+  ;; Run ss until the store stops: the number of completed steps and the device.
+  (def- run-until ((d Dev) (ss (list Step)) (n i64)) -> (pair i64 DevR)
+    (if (null ss) (cons n (res/Ok d))
+      (match (run-step d (car ss)) ((res/Ok d1) (run-until d1 (cdr ss) (fx+ n 1))) ((res/Err d1) (cons n (res/Err d1))))))
+  ;; True when x is the state after n or after n + 1 steps; hist is newest first and its head is the state after i steps.
+  (def- between ((x State) (hist (list State)) (i i64) (n i64)) -> bool
+    (cond ((or (null hist) (fx< i n)) nil)
+          ((and (fx<= i (fx+ n 1)) (same-data (car hist) x 0)) t)
+          (t (between x (cdr hist) (fx- i 1) n))))
+  ;; Reopen what a crash left, with or without the unflushed writes: the database must hold a state of the history that
+  ;; loses no completed step, with both stores in one schema, and must accept writes to every table.
+  (def- recovers ((d Dev) (n i64) (hist (list State)) (total i64) (power-loss bool)) -> bool
+    (let* ((name (cat "crash in step " (cd/u60-to-dec (fx+ n 1)) (if power-loss " with power loss" "")))
+           (d1 (must name (make-dev (st/sim-crash (dev-fs d) power-loss) (dev-cs d) 100 "") (list (SOpen)))))
+      (and (chk name (and (coherent d1) (between (state-of d1) hist total n)))
+           (chk (cat name ", then written") (coherent (must name d1 (more)))))))
+  ;; Stop the store after its k-th, (k+1)-th, ... operation until the steps complete; the number of operations they take.
+  (def- crash-from ((d Dev) (ss (list Step)) (hist (list State)) (total i64) (k i64)) -> i64
+    (let ((r (run-until (with-fs d (st/sim-set-crash-after (dev-fs d) k)) ss 0)))
+      (match (cdr r)
+        ((res/Ok _) (fx- k 1))
+        ((res/Err e)
+         (if (and (recovers e (car r) hist total nil) (recovers e (car r) hist total t))
+           (crash-from d ss hist total (fx+ k 1)) -1)))))
+  ;; Two migrations in different logs with writes, a rotation and a checkpoint around them, crashed at every operation.
+  (def crash-cases () -> bool
+    (let* ((d (must "crash" (new-dev 11) (data)))
+           (ss (list (SPut 1 3 "l") (add-col 1 4) (SOpen) (SPut 1 4 "m") (SRotate) (SPut 2 4 "n")
+                     (add-col 4 4) (SOpenBare) (SPut 4 1 "o") (add-col 2 4) (SOpenBare) (SCkpt) (SPut 2 5 "p"))))
+      (chk "every one of the 77 storage operations was a crash point"
+           (fx= (crash-from d ss (history d ss (list (at-clock (state-of d) (state-of (must "crash" d (list (SOpen))))))) (len ss) 1) 77)))))

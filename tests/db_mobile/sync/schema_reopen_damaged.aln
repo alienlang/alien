@@ -1,0 +1,216 @@
+;;; tests/db_mobile/sync/schema_reopen_damaged.aln -- Group 6: files that an older version wrote with the old
+;;; register schema.
+
+(module schema_reopen_damaged
+  (import db_mobile.validate :as val)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync :as sy)
+  (import admq_device_fixtures :as fx)
+  (import admq_device_fixtures :only (chk))
+  (import schema_reopen_device :only (Dev dev-fs dev-nseq with-fs rep table new-dev SEGS-FIRST))
+  (import schema_reopen_steps :only (Step SPut SDel SGroup SCkpt SRotate SOpen SOpenBare SLoad SMig add-col must
+                                     data more loads))
+  (import schema_reopen_state :only (state-regs state-roots state-clock state-rows state-sver root-text bind-text
+                                     state-of same-data coherent same-loads))
+  (import schema_reopen_sync :only (synced-code synced-a synced-b sync))
+  (export damaged-cases)
+
+  ;;; Group 6: files an older version wrote using the old register schema
+  ;; That version refused every row write to the migrated table (with rows in it, also every row a peer sent), so the files
+  ;; hold only frames and register checkpoints that carry the old schema fingerprint, and tombstones that do not erase the
+  ;; new column. The hex below are the files it wrote differently: all other files of these histories are byte-identical.
+  ;; Value of a lowercase hex digit.
+  (def- nibble ((c i64)) -> i64 (fx- c (if (fx>= c 97) 87 48)))
+  ;; Bytes of lowercase hex text.
+  (def- unhex ((h str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len h)) (strbuf-to-str sb)
+      (unhex h (fx+ i 2)
+             (strbuf-push-byte! sb (fx+ (fx* 16 (nibble (char-code-at h i))) (nibble (char-code-at h (fx+ i 1))))))))
+  ;; Replace files of a closed device.
+  (def- overlay ((d Dev) (xs (list (pair str str)))) -> Dev
+    (if (null xs) d
+      (overlay (with-fs d (fx/put-raw (dev-fs d) (car (car xs)) (unhex (cdr (car xs)) 0 (strbuf-new 1024)) t))
+               (cdr xs))))
+  ;; Session ids that replica r0 gives to its opens with logs n, n - 1, ... 2, each with the replica's own id.
+  (def- sessions ((r0 sy/SyncReplica) (n i64) (acc (map i64 i64))) -> (map i64 i64)
+    (if (fx< n 2) acc
+      (sessions r0 (fx- n 1) (put acc (sy/syncreplica-replica-id (sy/sync-start-session r0 n (fx/salt n))) (sy/syncreplica-replica-id r0)))))
+  ;; Version v as the old version wrote it, which gave every write the replica's own id.
+  (def- old-ver ((ids (map i64 i64)) (v rg/RegVer)) -> rg/RegVer
+    (rg/make-regver (rg/regver-hlc v) (get-or ids (rg/regver-replica v) (rg/regver-replica v))))
+  ;; Cells with old versions.
+  (def- old-cells ((ids (map i64 i64)) (ks (list i64)) (m (map i64 rg/CellReg)) (acc (map i64 rg/CellReg))) -> (map i64 rg/CellReg)
+    (if (null ks) acc
+      (let ((c (get m (car ks)))) (old-cells ids (cdr ks) m (put acc (car ks) (rg/make-cellreg (old-ver ids (rg/cellreg-ver c)) (rg/cellreg-val c)))))))
+  ;; Digest of the rows ks of a table with cells, with old versions.
+  (def- old-cell-rows ((ids (map i64 i64)) (tid i64) (ks (list i64)) (m (map i64 rg/CellRow)) (x rg/RowDigest)) -> rg/RowDigest
+    (if (null ks) x
+      (let* ((r (get m (car ks))) (l (rg/cellrow-live r)) (cs (rg/cellrow-cols r))
+             (o (rg/make-cellrow (rg/cellrow-pk r) (rg/make-livereg (old-ver ids (rg/livereg-ver l)) (rg/livereg-state l))
+                                 (old-cells ids (map-keys cs) cs (map)))))
+        (old-cell-rows ids tid (cdr ks) m (rg/digest-xor x (rg/cell-row-digest tid o))))))
+  ;; Digest of the rows ks of a table with whole rows, with old versions.
+  (def- old-whole-rows ((ids (map i64 i64)) (tid i64) (ks (list i64)) (m (map i64 rg/RowGranRow)) (x rg/RowDigest)) -> rg/RowDigest
+    (if (null ks) x
+      (let* ((r (get m (car ks))) (o (rg/make-rowgranrow (rg/rowgranrow-pk r) (old-ver ids (rg/rowgranrow-ver r)) (rg/rowgranrow-val r))))
+        (old-whole-rows ids tid (cdr ks) m (rg/digest-xor x (rg/row-gran-digest tid o))))))
+  ;; Row count and digest of every synced table of r, as roots-text gives them for the versions that the old version wrote.
+  ;; They come from the registers and not from the digest tree; without ids they must equal the tree's.
+  (def- old-roots ((ids (map i64 i64)) (r sy/SyncReplica) (tids (list i64)) (acc str)) -> str
+    (if (null tids) acc
+      (let* ((tid (car tids)) (tb (get (sy/syncreplica-tables r) tid)) (c (sy/synctable-cell-rows tb)) (w (sy/synctable-row-rows tb))
+             (x (old-whole-rows ids tid (map-keys w) w (old-cell-rows ids tid (map-keys c) c (rg/rowdigest-zero)))))
+        (old-roots ids r (cdr tids) (root-text acc (fx+ (map-len c) (map-len w)) x)))))
+  ;; Put the old version's files over the history `pre`, which made the migrations `done`: opening must give the state that
+  ;; version had in memory (binding, digests of the same rows under its versions, rows, schema version) and the clock it had after opening the same files.
+  ;; Writes, a reopen, the migrations `again` and a sync with a peer of the final schema must then work.
+  (def- damaged-ok ((name str) (pre (list Step)) (done (list (pair i64 i64))) (again (list (pair i64 i64)))
+                    (files (list (pair str str))) (roots str) (rows str) (sver i64) (clock i64)) -> bool
+    (let* ((closed (overlay (must name (new-dev 11) pre) files))
+           (d (must name closed (list (SOpen)))) (p (must name closed (list (SLoad 90 (SEGS-FIRST))))) (x (state-of d))
+           (w (must name d (more))) (z (must name w (list (SOpen))))
+           (c (if (null again) z (must name z (list (SMig again) (SOpen)))))
+           (b (must name (new-dev 12) (list (SOpen) (SGroup 5) (SMig (append done again)) (SOpen) (SPut 1 1 "p") (SPut 4 9 "q"))))
+           (r0 (fx/need-ok (sy/sync-replica-new 11 (list (table 1 1 (val/SyncCell))) nil nil 1000) "replica"))
+           (ids (sessions r0 (dev-nseq d) (map))) (s1 (sync c b)) (s2 (sync (synced-b s1) (synced-a s1))))
+      (and (chk (cat name ": state kept")
+                (and (coherent d) (equal (old-roots (map) (rep d) (sy/syncreplica-table-ids (rep d)) (bind-text (rep d))) (state-roots x))
+                     (equal (old-roots ids (rep d) (sy/syncreplica-table-ids (rep d)) (bind-text (rep d))) roots) (equal (state-rows x) rows) (fx= (state-sver x) sver)
+                     (fx= (state-clock x) clock)))
+           (chk (cat name ": same state in pieces") (and (coherent p) (same-data x (state-of p) 0)))
+           (same-loads name closed x (loads))
+           (chk (cat name ": writes kept") (and (coherent w) (coherent z) (same-data (state-of w) (state-of z) 0)))
+           (chk (cat name ": migrated again") (and (coherent c) (same-data (state-of z) (state-of c) (len again))))
+           (chk (cat name ": syncs")
+                (and (fx= (synced-code s1) 0) (fx= (synced-code s2) 0) (coherent (synced-a s2)) (coherent (synced-b s2))
+                     (equal (state-regs (state-of (synced-a s2))) (state-regs (state-of (synced-b s2))))
+                     (equal (state-roots (state-of (synced-a s2))) (state-roots (state-of (synced-b s2)))))))))
+  ;; The fence checkpoint wrote the registers under the old schema; then a delete in the migrated table and other writes.
+  (def- damaged-fence () -> bool
+    (damaged-ok "fence" (append (data) (list (add-col 1 4) (SOpen) (SDel 1 1) (SPut 3 2 "y") (SPut 4 2 "z")))
+      (list (cons 1 4)) (list (cons 4 4))
+      (list (cons "log-4.adml"
+              (cat "41444d4c01000000040000000000000053303030303030340a00000000000000c3df930bc4000000030000000a00000000000000"
+                   "5e296cbb4144534d01000000ee03000000000000190000009300000041444d570100000001000000020100000001000000000000"
+                   "0041444d43010100000100000000000000f3645ee9c1d6dfa2458079ec251ad109c94b42a9ea15cdcfcc0089195281f431010000"
+                   "000000000001000000000000000100060100000001000101000000000000000000ee03000000000b000000000000000102000200"
+                   "00000000ee03000000000b0000000000000000030000000000ee03000000000b00000000000000007834e618f97ba1dfed000000"
+                   "030000000b00000000000000de27f5a54144534d01000000ee0300000000000033000000a200000041444d570100000001000000"
+                   "01030000000200000000000000030001020000000000000004010000007901020000000000000041444d43010100000100000000"
+                   "000000f3645ee9c1d6dfa2458079ec251ad109c94b42a9ea15cdcfcc0089195281f4310100000000000000010000000000000001"
+                   "00060300000001000102000000000000000100ee03000000000b00000000000000000200020000000100ee03000000000b000000"
+                   "0000000001040100000079030000000100ee03000000000b0000000000000001020200000000000000f1c4e0eabe1d2083ed0000"
+                   "00030000000c00000000000000da22ac5f4144534d01000000ee0300000000000033000000a200000041444d5701000000010000"
+                   "0001040000000200000000000000030001020000000000000004010000007a01020000000000000041444d430101000001000000"
+                   "00000000f3645ee9c1d6dfa2458079ec251ad109c94b42a9ea15cdcfcc0089195281f43101000000000000000100000000000000"
+                   "0100060400000001000102000000000000000200ee03000000000b00000000000000000200020000000200ee03000000000b0000"
+                   "00000000000104010000007a030000000200ee03000000000b00000000000000010202000000000000008a93524af55a34d9"))
+            (cons "seg-5-2.adms"
+              (cat "41444d5301000000030000005980bd9968b5f8e0658e7b5341c0c074675df7735d61e85a9a2bc82b87d532f40200000000000000"
+                   "000000000900000000000000b0010000000000000500000000000000414452470100000002000000900100000500000000000000"
+                   "0700eb030000000041444d43010100000100000000000000f3645ee9c1d6dfa2458079ec251ad109c94b42a9ea15cdcfcc008919"
+                   "5281f431010000000000000001000000000000000300060100000002000101000000000000000000eb03000000000b0000000000"
+                   "0000000200020000000000eb03000000000b0000000000000001040100000061030000000000eb03000000000b00000000000000"
+                   "010201000000000000000102000000000000000200eb03000000000b00000000000000010200020000000200eb03000000000b00"
+                   "00000000000000030000000200eb03000000000b0000000000000000060200000002000201000000000000000300eb0300000000"
+                   "0b000000000000000102000401000000630201000000000000000202000000000000000500eb03000000000b0000000000000000"
+                   "060300000001000101000000000000000600eb03000000000b00000000000000000200020000000600eb03000000000b00000000"
+                   "00000001040100000065030000000600eb03000000000b00000000000000010201000000000000000baa12435e531f82")))
+      (cat "group 5/2.488570363262336356.341069063983160652/2.531122111067214596.561200162630425356/"
+           "2.477185564969474742.1047725911491442756/1.809722244494803436.740657703400048541")
+      "|1:|2:;,I:1,T:c,I:1|3:;,I:1,T:e,I:1;,I:2,T:y,I:2|4:;,I:2,T:z,I:2|5:" 2 65929219))
+  ;; Legacy log bytes for the first write, shared by the old-peer and twice-migrated cases.
+  (def- old-log-prefix () -> str
+    (cat "41444d4c01000000040000000000000053303030303030340a00000000000000c3df930bed000000030000000a00000000000000"
+                   "f95ac9ec4144534d01000000ed0300000000000033000000a200000041444d570100000001000000010300000002000000000000"
+                   "00030001020000000000000004010000007901020000000000000041444d43010100000100000000000000f3645ee9c1d6dfa245"
+                   "8079ec251ad109c94b42a9ea15cdcfcc0089195281f4310100000000000000010000000000000001000603000000010001020000"
+                   "00000000000000ed03000000000b00000000000000000200020000000000ed03000000000b000000000000000104010000007903"
+                   "0000000000ed03000000000b00000000000000010202000000000000005d274ae5db8595c6"))
+  ;; Writes, then a sync pass with an older peer that brought a row and tombstones, one of them for the migrated table.
+  (def- damaged-oldpeer () -> bool
+    (damaged-ok "oldpeer" (append (data) (list (add-col 4 4) (SOpen)))
+      (list (cons 4 4)) (list (cons 1 4))
+      (list (cons "log-4.adml"
+              (cat (old-log-prefix)
+                   "c4000000030000000b000000000000"
+                   "00795450f24144534d01000000ed03000000000000190000009300000041444d5701000000010000000201000000010000000000"
+                   "000041444d43010100000100000000000000f3645ee9c1d6dfa2458079ec251ad109c94b42a9ea15cdcfcc0089195281f4310100"
+                   "00000000000001000000000000000100060100000001000101000000000000000100ed03000000000b0000000000000001020002"
+                   "0000000100ed03000000000b0000000000000000030000000100ed03000000000b000000000000000050df506cc3b1fcdaab0000"
+                   "00030000000c00000000000000c041c4204144534d010000002823000000000000000000009300000041444d4301010000010000"
+                   "0000000000f3645ee9c1d6dfa2458079ec251ad109c94b42a9ea15cdcfcc0089195281f431010000000000000001000000000000"
+                   "000100060100000001000109000000000000000400eb03000000000d00000000000000010200020000000400eb03000000000d00"
+                   "00000000000000030000000400eb03000000000d0000000000000000c4ce230bc9af1fdaed000000030000000d00000000000000"
+                   "fd5f90164144534d01000000282300000000000033000000a200000041444d570100000001000000010300000009000000000000"
+                   "00030001090000000000000004010000007701090000000000000041444d43010100000100000000000000f3645ee9c1d6dfa245"
+                   "8079ec251ad109c94b42a9ea15cdcfcc0089195281f4310100000000000000010000000000000001000603000000010001090000"
+                   "00000000000200eb03000000000d00000000000000000200020000000200eb03000000000d000000000000000104010000007703"
+                   "0000000200eb03000000000d0000000000000001020900000000000000f80c2d71e1e7eb68ab000000030000000e000000000000"
+                   "008ebbbcb24144534d010000002823000000000000000000009300000041444d43010100000100000000000000f3645ee9c1d6df"
+                   "a2458079ec251ad109c94b42a9ea15cdcfcc0089195281f431010000000000000001000000000000000100060400000001000109"
+                   "000000000000000100eb03000000000d00000000000000010200020000000100eb03000000000d00000000000000000300000001"
+                   "00eb03000000000d0000000000000000018b2b5d24df7ff7")))
+      (cat "group 5/3.412902712645243592.777506408706116793/2.531122111067214596.561200162630425356/"
+           "3.314359006911860708.1008743239778649929/1.6245507502907652.809774725104066104")
+      "|1:|2:;,I:1,T:c,I:1|3:;,I:1,T:e,I:1;,I:2,T:y,I:2;,I:9,T:w,I:9|4:|5:" 2 589824002))
+  ;; Writes, a rotation, an ordinary checkpoint of the old register store, and one more write.
+  (def- damaged-forced () -> bool
+    (damaged-ok "forced" (append (data) (list (add-col 4 4) (SOpen) (SPut 3 2 "y") (SDel 1 1)
+                                              (SRotate) (SPut 1 4 "m") (SCkpt) (SPut 2 4 "n")))
+      (list (cons 4 4)) (list (cons 1 4))
+      (list (cons "log-5.adml"
+              (cat "41444d4c01000000050000000000000053303030303030350c0000000000000026b387f6ed000000030000000c00000000000000"
+                   "85fe48004144534d01000000ee0300000000000033000000a200000041444d570100000001000000010100000004000000000000"
+                   "00030001040000000000000004010000006d01040000000000000041444d43010100000100000000000000f3645ee9c1d6dfa245"
+                   "8079ec251ad109c94b42a9ea15cdcfcc0089195281f4310100000000000000010000000000000001000601000000010001040000"
+                   "00000000000000ee03000000000b00000000000000000200020000000000ee03000000000b000000000000000104010000006d03"
+                   "0000000000ee03000000000b00000000000000010204000000000000007062dcf80dbeccbdc3000000030000000d000000000000"
+                   "001d3c2dcb4144534d01000000ef03000000000000330000007800000041444d5701000000010000000102000000040000000000"
+                   "0000030001040000000000000004010000006e01040000000000000041444d43010100000100000000000000f3645ee9c1d6dfa2"
+                   "458079ec251ad109c94b42a9ea15cdcfcc0089195281f43101000000000000000100000000000000010006020000000100020400"
+                   "0000000000000000ef03000000000b0000000000000001020004010000006e020400000000000000b776a7bf5947a081"))
+            (cons "seg-6-2.adms"
+              (cat "41444d530100000003000000dd93dead8da84eb9ff421e349470f0875ca8547f50a39fb8acd1802c369bf5750200000000000000"
+                   "000000000c000000000000004b0200000000000006000000000000004144524701000000020000002b0200000500000000000000"
+                   "0000ee030000000041444d43010100000100000000000000f3645ee9c1d6dfa2458079ec251ad109c94b42a9ea15cdcfcc008919"
+                   "5281f431010000000000000001000000000000000300060100000003000101000000000000000100ed03000000000b0000000000"
+                   "0000010200020000000100ed03000000000b0000000000000000030000000100ed03000000000b00000000000000000102000000"
+                   "000000000200eb03000000000b00000000000000010200020000000200eb03000000000b0000000000000000030000000200eb03"
+                   "000000000b00000000000000000104000000000000000000ee03000000000b00000000000000000200020000000000ee03000000"
+                   "000b000000000000000104010000006d030000000000ee03000000000b0000000000000001020400000000000000060200000002"
+                   "000201000000000000000300eb03000000000b000000000000000102000401000000630201000000000000000202000000000000"
+                   "000500eb03000000000b0000000000000000060300000002000101000000000000000600eb03000000000b000000000000000002"
+                   "00020000000600eb03000000000b0000000000000001040100000065030000000600eb03000000000b0000000000000001020100"
+                   "0000000000000102000000000000000000ed03000000000b00000000000000000200020000000000ed03000000000b0000000000"
+                   "000001040100000079030000000000ed03000000000b00000000000000010202000000000000007de8a63cc5b8e5ad")))
+      (cat "group 5/3.20283212742932788.961619602005099464/3.27929246116997145.651434345465075972/"
+           "2.407320262453552642.70986764115952087/0.0.0")
+      "|1:;,I:4,T:m,I:4|2:;,I:1,T:c,I:1;,I:4,T:n,I:4|3:;,I:1,T:e,I:1;,I:2,T:y,I:2|4:|5:" 2 65994753))
+  ;; The database joined its sync group while its empty register store had the old schema.
+  (def- damaged-joined () -> bool
+    (damaged-ok "joined" (list (SOpen) (SPut 5 1 "a") (add-col 1 4) (SOpen) (SGroup 5) (SPut 3 1 "b"))
+      (list (cons 1 4)) (list (cons 4 4))
+      (list (cons "log-4.adml"
+              (cat "41444d4c010000000400000000000000533030303030303403000000000000003ea6940010000000040000000300000000000000"
+                   "631fb51f41444750010000000500000000000000968d812bed0000000300000004000000000000000026971d4144534d01000000"
+                   "ed0300000000000033000000a200000041444d570100000001000000010300000001000000000000000300010100000000000000"
+                   "04010000006201010000000000000041444d43010100000100000000000000f3645ee9c1d6dfa2458079ec251ad109c94b42a9ea"
+                   "15cdcfcc0089195281f431010000000000000001000000000000000100060300000001000101000000000000000000ed03000000"
+                   "000b00000000000000000200020000000000ed03000000000b0000000000000001040100000062030000000000ed03000000000b"
+                   "00000000000000010201000000000000001ab8dccb424c95e6")))
+      (cat "group 5/0.0.0/0.0.0/1.225856171318935531.551654449694253061/"
+           "0.0.0")
+      "|1:|2:|3:;,I:1,T:b,I:1|4:|5:;,I:1,T:a,I:1" 2 65863681))
+  ;; A second migration in a log after the writes of a session whose register store missed the first.
+  (def- damaged-twice () -> bool
+    (damaged-ok "twice" (append (data) (list (add-col 4 4) (SOpen) (SPut 3 2 "y") (add-col 1 4) (SOpenBare)))
+      (list (cons 4 4) (cons 1 4)) nil
+      (list (cons "log-4.adml"
+              (old-log-prefix)))
+      (cat "group 5/2.891702300825438775.55289452256022786/2.531122111067214596.561200162630425356/"
+           "2.407320262453552642.70986764115952087/0.0.0")
+      "|1:;,I:1,T:a,I:1|2:;,I:1,T:c,I:1|3:;,I:1,T:e,I:1;,I:2,T:y,I:2|4:|5:" 3 65863681))
+  ;; Run every damaged database.
+  (def damaged-cases () -> bool
+    (and (damaged-fence) (damaged-oldpeer) (damaged-forced) (damaged-joined) (damaged-twice))))

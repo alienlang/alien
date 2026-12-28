@@ -1,0 +1,178 @@
+;;; tests/db_mobile/sync/schema_reopen_device.aln -- Simulated device for the schema reopen suite: files, ADMQ calls,
+;;; tables, writes, checkpoints, rotations and opens.
+
+(module schema_reopen_device
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.store :as st)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sim :as sm)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_core :as core)
+  (import admq_device_fixtures :as fx)
+  (export Dev make-dev dev-fs dev-cs dev-nseq dev-err DevR fail with-fs with-cs bump file put-flush step-ok eng rep
+          Col col base-cols table tables new-dev new-dev-of commit-frame write-item put-row ckpt rotate SEGS-FIRST
+          LOGS-FIRST NEWEST-FIRST open-load open-in open table-of)
+
+  ;;; A device: files on the simulated store, plus the last core state
+  ;; `nseq` is the next unused log sequence and checkpoint id; `err` names the operation that failed.
+  (struct Dev (fs st/SimFs) (cs core/CoreState) (nseq i64) (err str))
+  ;; Every device operation returns the device, also when it fails (a crashed store keeps its files).
+  (type DevR (res/Result Dev Dev))
+  ;; Fail a device operation with a label.
+  (def fail ((d Dev) (why str)) -> DevR (res/Err (make-dev (dev-fs d) (dev-cs d) (dev-nseq d) why)))
+  ;; Device with another store, another core state, or the next sequence number.
+  (def with-fs ((d Dev) (fs st/SimFs)) -> Dev (make-dev fs (dev-cs d) (dev-nseq d) ""))
+  (def with-cs ((d Dev) (cs core/CoreState)) -> Dev (make-dev (dev-fs d) cs (dev-nseq d) ""))
+  (def bump ((d Dev)) -> Dev (make-dev (dev-fs d) (dev-cs d) (fx+ (dev-nseq d) 1) ""))
+  ;; File bytes as the running process sees them ("" when absent).
+  (def file ((d Dev) (nm str)) -> str (fx/sim-file (dev-fs d) nm))
+  ;; Apply one store mutation and retain its file state even on failure.
+  (def- store-result ((d Dev) (r (res/Result st/SimFs (pair st/SimFs st/StoreErr)))) -> DevR
+    (match r ((res/Ok fs) (res/Ok (with-fs d fs))) ((res/Err e) (fail (with-fs d (car e)) "store"))))
+  ;; Write one file, flush all written files, or both.
+  (def- put-file ((d Dev) (nm str) (bs str)) -> DevR
+    (store-result d (st/sim-write (dev-fs d) (fx/DB) (fx/ED) nm bs)))
+  (def- flush ((d Dev)) -> DevR
+    (store-result d (st/sim-flush-data (dev-fs d) (fx/DB) (fx/ED) (sg/DUR-MODE-FULL))))
+  (def put-flush ((d Dev) (nm str) (bs str)) -> DevR (fx/try-ok d1 (put-file d nm bs) (flush d1)))
+  ;; Delete the obsolete files in xs.
+  (def- drop-files ((d Dev) (xs (list str))) -> DevR
+    (if (null xs) (flush d)
+      (fx/try-ok d1 (store-result d (st/sim-unlink-step (dev-fs d) (fx/DB) (fx/ED) (car xs)))
+        (drop-files d1 (cdr xs)))))
+
+  ;;; ADMQ calls and device handle accessors
+  ;; Continue with the reply when the operation succeeded, else fail the device operation with its status code.
+  (defmacro step-ok (r d expr body)
+    `(let ((,r ,expr))
+       (if (fx= (fx/reply-code ,r) (sc/STATUS-OK)) ,body
+         (fail (with-cs ,d (fx/reply-cs ,r)) (fx/status-label (fx/reply-code ,r))))))
+  (def eng ((d Dev)) -> en/Engine (fx/eng (dev-cs d)))
+  (def rep ((d Dev)) -> sy/SyncReplica (fx/rep (dev-cs d)))
+
+  ;;; Create, write, checkpoint, rotate
+  ;; A column with its id and limit.
+  (struct Col (id i64) (def dbt/ColDef) (lim val/ColLimit))
+  ;; Column of a type with a byte limit (0 for none).
+  (def col ((id i64) (nm str) (ty sym) (nullable bool) (bytes i64)) -> Col
+    (make-col id (dbt/make-coldef nm ty nullable "") (if (fx= bytes 0) (val/col-limit-none) (val/col-limit-bytes bytes))))
+  ;; Columns shared by the simulated devices and the candidate schema extensions.
+  (def base-cols () -> (list Col)
+    (list (col 1 "id" 'i64 nil 0) (col 2 "title" 'str nil 256) (col 3 "score" 'i64 t 0)))
+  ;; A device table with the shared three-column shape.
+  (def table ((tid i64) (ver i64) (gran val/SyncGran)) -> val/MobileTable
+    (table-of tid (cat "t" (cd/u60-to-dec tid)) ver "id" gran (base-cols)))
+  ;; Tables 1 (cells), 2 (whole rows), 3 (cells, never migrated), 4 (cells, no rows before its migration), 5 (local).
+  (def tables ((v1 i64) (v2 i64) (v4 i64)) -> (list val/MobileTable)
+    (list (table 1 v1 (val/SyncCell)) (table 2 v2 (val/SyncRow)) (table 3 1 (val/SyncCell)) (table 4 v4 (val/SyncCell))
+          (table 5 1 (val/SyncLocal))))
+  ;; A closed new database with replica id rid.
+  (def new-dev ((rid i64)) -> Dev (new-dev-of rid (tables 1 1 1)))
+  ;; The same with other tables; the database version is 1 in any case.
+  (def new-dev-of ((rid i64) (ts (list val/MobileTable))) -> Dev
+    (match (fx/sim-create-db ts (sg/DUR-MODE-FULL) rid)
+      ((res/Err e) (error (cat "create " (cd/u60-to-dec (sm/sim-err-code (sm/simfail-err e))))))
+      ((res/Ok db) (make-dev (sm/simdb-fs db) (fx/new-core-state) 2 ""))))
+  ;; Append a staged frame to the active log, flush it and report it persisted and flushed.
+  (def commit-frame ((d Dev) (r fx/Reply) (lsn i64) (frame str)) -> DevR
+    (let* ((nm (fx/log-name (en/engine-active-log-seq (eng d)))) (lv (vec (pr/MvInt lsn))))
+      (fx/try-ok d1 (put-flush d nm (cat (file d nm) frame))
+        (step-ok p d1 (fx/call (fx/reply-cs r) (pr/OP-PERSISTED) lv)
+          (step-ok f d1 (fx/call (fx/reply-cs p) (pr/OP-FLUSHED) lv)
+            (res/Ok (with-cs d1 (fx/reply-cs f))))))))
+  ;; Values for the columns a migration added: text naming the row.
+  (def- extra-cols ((i i64) (n i64) (txt str) (v (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (fx>= i n) v (extra-cols (fx+ i 1) n txt (vec-set v i (pr/MvStr (cat txt "+" (cd/u60-to-dec i)))))))
+  ;; Number of columns of table tid in the engine's schema.
+  (def- ncols ((d Dev) (tid i64)) -> i64
+    (vec-len (val/mobiletable-col-ids
+               (en/tablesnap-table (get (en/dbsnap-tables (en/engine-pub-snap (eng d))) tid)))))
+  ;; Run one write item at wall clock 1000 + nseq and commit its frame.
+  (def write-item ((d Dev) (item (vec pr/Mv))) -> DevR
+    (step-ok w d (fx/call (dev-cs d) (pr/OP-WRITE)
+                          (vec (fx/mv-list (pr/MvList item)) (pr/MvInt (fx/FREE)) (pr/MvInt (fx+ 1000 (dev-nseq d)))))
+      (commit-frame d w (fx/r-int w 0) (fx/r-str w 1))))
+  ;; Upsert a row that fills every column of the engine's schema.
+  (def put-row ((d Dev) (tid i64) (pk i64) (txt str)) -> DevR
+    (let* ((n (ncols d tid))
+           (vals (extra-cols 3 n txt (vec-set (vec-make n (pr/MvInt pk)) 1 (pr/MvStr txt)))))
+      (write-item d (vec (pr/MvInt 2) (pr/MvInt tid) (fx/mv-list (pr/MvInt pk) (pr/MvList vals))))))
+  ;; Flush the new manifest slot, acknowledge publication and delete the obsolete files.
+  (def- publish ((d Dev) (r fx/Reply) (slot i64) (bytes str) (gen i64)) -> DevR
+    (fx/try-ok d1 (put-flush d (fx/manifest-name slot) bytes)
+      (step-ok p d1 (fx/call (fx/reply-cs r) (pr/OP-MANIFEST-PUBLISHED) (fx/pub-args gen))
+        (drop-files (with-cs d1 (fx/reply-cs p)) (fx/r-strs p 0)))))
+  ;; Write a checkpoint with its register segment, publish it and delete what it replaces.
+  (def ckpt ((d Dev)) -> DevR
+    (step-ok c d (fx/call (dev-cs d) (pr/OP-MAINTAIN) (fx/ckpt-args (dev-nseq d)))
+      (fx/try-ok* ((d1 (put-flush (bump d) (fx/r-str c 0) (fx/r-str c 1)))
+                   (d2 (if (equal (fx/r-str c 5) "") (res/Ok d1) (put-flush d1 (fx/r-str c 5) (fx/r-str c 6)))))
+        (step-ok w d2 (fx/call (fx/reply-cs c) (pr/OP-WRITTEN) (vec))
+          (publish d2 w (fx/r-int c 2) (fx/r-str c 4) (fx/r-int c 3))))))
+  ;; Start a new log without closing the database.
+  (def rotate ((d Dev)) -> DevR
+    (let ((n (dev-nseq d)))
+      (step-ok c d (fx/call (dev-cs d) (pr/OP-MAINTAIN) (vec (pr/MvInt 2) (pr/MvInt n) (pr/MvBytes (fx/salt n))))
+        (fx/try-ok d1 (put-flush (bump d) (fx/r-str c 0) (fx/r-str c 1))
+          (publish d1 c (fx/r-int c 2) (fx/r-str c 4) (fx/r-int c 3))))))
+
+  ;;; Open through the core state machine
+  ;; Load the files (kind 0 segment, 1 log) in the given order: whole, or logs in pieces of `size` bytes when size > 0.
+  (def- load-all ((d Dev) (xs (list (pair i64 str))) (size i64)) -> DevR
+    (if (null xs)
+      (step-ok r d (fx/load-end-call (dev-cs d)) (res/Ok (with-cs d (fx/reply-cs r))))
+      (let* ((kind (car (car xs))) (nm (cdr (car xs))) (bs (file d nm)))
+        (step-ok r d (if (and (fx= kind 1) (fx> size 0))
+                       (fx/load-chunks-cs (dev-cs d) nm bs 0 size)
+                       (fx/call (dev-cs d) (pr/OP-LOAD) (vec (pr/MvInt kind) (pr/MvStr nm) (pr/MvBytes bs) (pr/MvBool nil))))
+          (load-all (with-cs d (fx/reply-cs r)) (cdr xs) size)))))
+  ;; Prepend manifest files of one kind in their listing order.
+  (def- (listed-files a) ((xs (list a)) (name (fn (a) str)) (kind i64) (rest (list (pair i64 str))))
+      -> (list (pair i64 str))
+    (if (null xs) rest (cons (cons kind (name (car xs))) (listed-files (cdr xs) name kind rest))))
+  ;; Load orders: segments first (host), logs first, or newest log first.
+  (def SEGS-FIRST () -> i64 0)
+  (def LOGS-FIRST () -> i64 1)
+  (def NEWEST-FIRST () -> i64 2)
+  ;; Select, inspect and load the database. A size below 0 stops before the first file.
+  (def open-load ((d0 Dev) (size i64) (order i64)) -> DevR
+    (step-ok i d0 (fx/open-select-inspect (dev-fs d0) t nil)
+      (let* ((d1 (with-cs d0 (fx/reply-cs i))) (m (core/corestate-sel-manifest (dev-cs d1))))
+        (if (null m) (fail d1 "no manifest")
+          (let ((segs (sg/manifest-segs m)) (logs (sg/manifest-logs m)))
+            (if (fx< size 0) (res/Ok d1)
+              (load-all d1 (cond ((fx= order (LOGS-FIRST)) (listed-files logs sg/logentry-name 1 (listed-files segs sg/segentry-name 0 nil)))
+                                 ((fx= order (NEWEST-FIRST)) (listed-files segs sg/segentry-name 0 (reverse (listed-files logs sg/logentry-name 1 nil))))
+                                 (t (listed-files segs sg/segentry-name 0 (listed-files logs sg/logentry-name 1 nil))))
+                        size)))))))
+  ;; Open for writing: load, publish the open-end manifest, and run the rebuild-fence checkpoint when `fence` allows it.
+  (def open-in ((d0 Dev) (size i64) (order i64) (fence bool)) -> DevR
+    (fx/try-ok d (open-load d0 size order)
+      (let ((n (dev-nseq d)))
+        (step-ok e d (fx/call (dev-cs d) (pr/OP-OPEN-END) (fx/open-end-args n n))
+          (fx/try-ok* ((d1 (put-flush (with-cs (bump d) (fx/reply-cs e)) (fx/r-str e 4) (fx/r-str e 5)))
+                       (d2 (put-flush d1 (fx/manifest-name (fx/r-int e 2)) (fx/r-str e 3))))
+            (step-ok p d2 (fx/call (fx/reply-cs e) (pr/OP-MANIFEST-PUBLISHED) (fx/pub-args (en/engine-manifest-gen (eng d2))))
+              (fx/try-ok d3 (drop-files (with-cs d2 (fx/reply-cs p)) (fx/r-strs p 0))
+                (if (and fence (fx/r-bool e 7)) (ckpt d3) (res/Ok d3)))))))))
+  ;; Open like a host: whole files, with the fence checkpoint.
+  (def open ((d Dev)) -> DevR (open-in d 0 (SEGS-FIRST) t))
+  ;; Build a fixture table with explicit column IDs, limits and sync granularity.
+  (def table-of ((tid i64) (nm str) (ver i64) (pk str) (gran val/SyncGran) (cs (list Col))) -> val/MobileTable
+    (let ((n (len cs)))
+      (val/make-mobiletable
+        (dbt/make-tableschema tid nm ver pk (col-defs cs) nil
+                              (match gran ((val/SyncRow) 'row) ((val/SyncCell) 'cell) ((val/SyncLocal) 'local)))
+        (col-vec cs col-id 0 (vec-make n 0)) (col-vec cs col-lim 0 (vec-make n (val/col-limit-none))) gran nil 0)))
+  ;; Build a column's ID or limit vector in schema order.
+  (def- (col-vec a) ((cs (list Col)) (field (fn (Col) a)) (i i64) (v (!vec a))) -> (vec a)
+    (if (null cs) v (col-vec (cdr cs) field (fx+ i 1) (vec-set v i (field (car cs))))))
+  ;; Column definitions in schema order.
+  (def- col-defs ((cs (list Col))) -> (list dbt/ColDef)
+    (if (null cs) nil (cons (col-def (car cs)) (col-defs (cdr cs))))))
