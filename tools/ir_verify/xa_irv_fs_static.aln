@@ -64,7 +64,7 @@
     ((let ((x (car fl))) (and (pairp x) (equal (str (car x)) "sym") (pairp (cdr x)) (stringp (nth 1 x)) (null (cdr (cdr x)))))
      (if (not (null sym)) nil (xav-sd-flags (cdr fl) m off (nth 1 (car fl)))))
     ((let ((x (car fl))) (and (symbolp x) (not (null x))
-                              (xav-sd-any-eq (str x) '("rw" "zero" "tls" "atomic" "export" "buf" "data" "i64" "u32" "u16" "u8" "f32" "f64" "fpu-profile"))))
+                              (xav-sd-any-eq (str x) '("rw" "zero" "tls" "atomic" "export" "buf" "data" "i64" "u32" "u16" "u8" "f32" "f64" "fpu-profile" "cpu-profile"))))
      (if (has m (str (car fl))) nil (xav-sd-flags (cdr fl) (put m (str (car fl)) t) off sym)))
     (t nil)))
 
@@ -129,7 +129,12 @@
               (cat "sdata-table row " lbl " violates compiler-owned private fpu-profile static contract"))
              ((and (has fs "fpu-profile") (not (and (fx>= (vec-len cap) 5) (at cap 4))))
               (cat "fpu-profile static " lbl " requires --strict-unpriv --allow-priv-isa"))
-             ((and (not (has fs "fpu-profile")) (not (at cap 0))) (cat "static " lbl " requires --strict-unpriv --allow-static-mut"))
+             ((and (xav-v5-lbl-p lbl) (not (has fs "cpu-profile"))) (cat "static " lbl " uses a name reserved for the CPU probe without its cpu-profile contract"))
+             ((and (has fs "cpu-profile")
+                   (not (and (xav-v5-row-lbl-p lbl) (equal sec ".bss") (fx= sz 8) (fx= al 8) (has fs "i64") zero
+                             (not tls) (not (has fs "atomic")) (not (has fs "export")))))
+              (cat "sdata-table row " lbl " violates compiler-owned private cpu-profile static contract"))
+             ((and (not (has fs "fpu-profile")) (not (has fs "cpu-profile")) (not (at cap 0))) (cat "static " lbl " requires --strict-unpriv --allow-static-mut"))
              ((and tls (not (and (at cap 1) (at cap 2))))
               (cat "TLS static " lbl " requires --allow-tls --allow-static-mut on a hosted ELF64 Linux/Android target"))
              ((and tls (not (at cap 3))) (cat "TLS static " lbl " on Android requires --android-api 29 or newer"))
@@ -2686,6 +2691,9 @@
              (order (if (fx= (map-len fm) (xav-list-len names)) (xav-sd-kahn (at ed 2) (at ed 0) (at ed 1) nil 0 (xav-list-len names)) nil)))
         (cond
           ((not (fx= (map-len fm) (xav-list-len names))) (vec nil "duplicate MIR function name" (at b 2) (at b 3) (at b 4) (at b 5)))
+          ;; Bounded recursion: the CPU-probe words need no provenance dataflow, since `xav-v5-prelude` admits them only in
+          ;; adjacent `lea r, word; mov r, [r]` pairs. The recursion passes check the cycle itself.
+          ((and (null order) (xav-v5-only-rows-p rows)) b)
           ((null order) (vec nil "MIR call graph is cyclic (Typed Alien-S call-leaf graphs are acyclic)" (at b 2) (at b 3) (at b 4) (at b 5)))
           (t (let ((sr (xav-sd-summarize order fm x64 rows (xav-sd-ext-sums ext-m fm x64) (map) ext-m)))
                (if (null (car sr)) (vec nil (cdr sr) (at b 2) (at b 3) (at b 4) (at b 5)) b))))))))
@@ -2748,7 +2756,8 @@
          (if (null (car rr))
            (vec nil (cdr rr) nil nil)
            (let* ((rows (car rr))
-                  (pr (xav-s38d-verify-fpu-profile (nth 4 core1) rows x64 (at sdf 0) allow-priv))
+                  (ce (xav-v5-rows-err rows (nth 1 core1) (nth 4 core1)))
+                  (pr (if (equal ce "") (xav-s38d-verify-fpu-profile (nth 4 core1) rows x64 (at sdf 0) allow-priv) (cons ce nil)))
                   (ar (if (equal (car pr) "") (xav-arr-audit-mir core1 raw-meta x64 sdf ext-m rows) (vec nil nil (car pr)))))
              (if (not (equal (at ar 2) ""))
                (vec nil (at ar 2) nil nil)
@@ -2767,15 +2776,16 @@
 (def xav-sd-audit ((form any) (sdf vec)) -> (pair any str)
   (let ((r (xav-sd-audit-ext form sdf nil))) (cons (at r 0) (at r 1))))
 
-;; Run the static + S3-8d profile audit and then the Tier-B dump verifier on the rewritten core form. A Win64 dump first
+;; Run the AVX-512 rules, the static + S3-8d profile audit and then the Tier-B dump verifier on the rewritten core form. A Win64 dump first
 ;; passes the Win64 rules, and both passes then see its ABI bridge; the staged COFF object is checked against the original dump.
 (def xav-sd-verify-form (form (rt-tbls list) req-arch (fs-target-p bool) (sdf vec)) -> (values bool str i64 i64 i64)
   (if (or (xaw-form-p form) (xaw-target-p (at sdf 3)))
     (xav-sd-verify-w64 form rt-tbls req-arch sdf)
-    (let ((a (xav-sd-audit-ext form sdf (xav-rt-allow-priv-isa-p rt-tbls))))
+    (let* ((v5 (xav-v5-prelude form (at sdf 3) (xav-v5-init rt-tbls) (xav-rt-ext-leaves rt-tbls)))
+           (a (if (equal (at v5 1) "") (xav-sd-audit-ext (at v5 0) sdf (xav-rt-allow-priv-isa-p rt-tbls)) (vec nil (cat "[x64-alien-s MIR] " (at v5 1)) nil nil))))
       (if (null (at a 0))
         (values nil (at a 1) 0 0 0)
-        (let ((rt1 (append rt-tbls (append (if (null (at a 2)) nil (list (cons 's38d-prof (at a 2)))) (if (null (at a 3)) nil (list (cons 's38d-src (at a 3))))))))
+        (let ((rt1 (append (append rt-tbls (at v5 2)) (append (if (null (at a 2)) nil (list (cons 's38d-prof (at a 2)))) (if (null (at a 3)) nil (list (cons 's38d-src (at a 3))))))))
           (xav-verify-dump-form-bound-rt (at a 0) rt1 req-arch fs-target-p))))))
 
 ;; Win64 route of `xav-sd-verify-form`: target and dump mode must agree, `sdf` slots 11 and 12 hold the trap mode and the
@@ -2787,6 +2797,7 @@
       ((not (xaw-form-p form)) (values nil "MIR dump mode does not match the Windows --target (expected x64-win64-alien-s)" 0 0 0))
       ((not (xaw-target-p (at sdf 3))) (values nil "x64-win64-alien-s MIR dump requires --target x86-64-pc-windows-msvc" 0 0 0))
       ((not (at sdf 0)) (values nil "x64-win64-alien-s MIR dump requires --strict-unpriv" 0 0 0))
+      ((xav-v5-form-p form) (values nil "[x64-win64-alien-s MIR] AVX and AVX-512 require an ELF target" 0 0 0))
       ((stringp exps) (values nil exps 0 0 0))
       ((not (null (cdr (xav-arr-split-meta form)))) (values nil "s3-8a-meta is not supported in x64-win64-alien-s MIR dumps" 0 0 0))
       (t

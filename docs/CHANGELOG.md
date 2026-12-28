@@ -64,6 +64,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - A database that no longer opens is not repaired. Keep a copy of all its files, and of the keys if it is sealed. Restore a
     backup or sync into a new database, and check that nothing is missing before you delete the damaged one: the last local
     changes may exist nowhere else, also when sync is set up.
+- **512-bit SIMD in Typed Alien-S:** x86-64 ELF leaves can use `f32x16`, `f64x8` and 512-bit integer vectors with
+  `--allow-fp-simd`: loads and stores with tail masks, FMA, `f32`, `f64` and `i32` arithmetic, bitwise operations,
+  reductions, and the VNNI byte dot product. `(cpu-has-avx512)` and `(cpu-has-avx512-vnni)` pick a kernel at run time, and
+  `ALIEN_NO_AVX512=1` forces the fallback. The compiler and `alien-ir-verify` each reject an AVX-512 instruction or call
+  that no CPU check covers, also across modules, and `(attrs isr)` leaves cannot use the types.
+  `als_v512_simd_test.aln` compares every operation and two `ext/ml` kernel tiles with scalar C, and the verifier
+  self-test gains 85 AVX-512 cases. See [the guide](alien-s.md#x86-64-v512-simd-avx-512-and-vnni).
 - **Vector and scalar spill slots on one loop edge:** a loop that carried a 128-bit vector and a scalar across a call could
   overwrite one with the other when both moved between the same stack slots, at every optimization level. Edge copies now
   treat the 8-byte and 16-byte views of a slot as one location.

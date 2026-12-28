@@ -861,9 +861,9 @@
          (->> st (xa-be-x64-emit (list 16 dg "rt_has_sse42")) (xa-be-x64-emit (list 31 dg 1)))
          (->> st (xa-be-x64-emit (list 16 11 "rt_has_sse42")) (xa-be-x64-emit (list 31 11 1))
            (xa-be-x64-store-gpr d0-xloc 11))))
-      ((or (equal raw "avx2-fma") (equal raw "f16c") (equal raw "sse41") (equal raw "avx512vl-dq") (equal raw "bmi2"))
+      ((or (equal raw "avx2-fma") (equal raw "f16c") (equal raw "sse41") (equal raw "avx512vl-dq") (equal raw "avx512-vnni") (equal raw "bmi2"))
        (let ((label (cond ((equal raw "f16c") "rt_has_f16c") ((equal raw "sse41") "rt_has_sse41")
-                          ((equal raw "avx512vl-dq") "rt_has_avx512vl_dq") ((equal raw "bmi2") "rt_has_bmi2") (t "rt_has_avx2_fma"))))
+                          ((equal raw "avx512vl-dq") "rt_has_avx512vl_dq") ((equal raw "avx512-vnni") "rt_has_avx512_vnni") ((equal raw "bmi2") "rt_has_bmi2") (t "rt_has_avx2_fma"))))
          (if (fx>= dg 0)
            (xa-be-x64-emit (list 16 dg label) st)
            (->> st (xa-be-x64-emit (list 16 11 label)) (xa-be-x64-store-gpr d0-xloc 11)))))
@@ -2416,7 +2416,7 @@
       ((equal opstr "v.zeroupper") (xa-be-x64-emit (list 105) st))
       ((equal opstr "v.extract")
        (xa-be-x64-v-fast-extract (car rem) (xa-air-v-op-arg1 (nth 1 rem)) d0-xloc d0-ty valtbl loc-map vmap fr st))
-      (t nil))))
+      (t (xa-s3-v512-x64-fast opstr args d0-xloc d0-ty loc-map vmap fr data-map st)))))
 
 ;; Register-resident `v.extract`: 64B->32B high half uses EVEX `vextractf64x4` (305), 32B->16B high half uses
 ;; `vextractf128` (112), low half copies with VEX `vmovapd` (164); f64/f32 scalar lanes cascade halves then

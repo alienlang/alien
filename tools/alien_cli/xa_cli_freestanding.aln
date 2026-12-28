@@ -747,13 +747,18 @@
         ((and (pairp ty) (eq (car ty) 'slice)) (xac-fs-ext-param-counts (cdr ps) (fx+ ngpr 2) nfp bm1 pm))
         (t (xac-fs-ext-param-counts (cdr ps) (fx+ ngpr 1) nfp bm1 (if bor (fxor pm (fxshl 1 ngpr)) pm)))))))
 
+;; Source form `f` without a trailing `(attrs avx512)` or `(attrs avx512-vnni)` contract; the compiler checks the contract.
+(def- xac-fs-ext-strip-attrs ((f list)) -> list
+  (let* ((rv (reverse f)) (l (car rv)))
+    (if (and (pairp l) (eq (car l) 'attrs) (pairp (cdr l)) (null (cdr (cdr l))) (or (eq (nth 1 l) 'avx512) (eq (nth 1 l) 'avx512-vnni))) (reverse (cdr rv)) f)))
+
 ;; Extract `{lsym -> (vec ngpr ret-cls nfp)}` from parsed Typed Alien-S forms, failing closed on malformed or duplicate `extern-leaf`.
 (def- xac-fs-collect-ext-specs ((forms list) (m (map str any)) (order xac-StrList)) -> (xac-Result any)
   (if (not (pairp forms))
     (cons t (cons m (reverse order)))
-    (let ((f (car forms)))
-      (if (and (pairp f) (eq (car f) 'extern-leaf))
-        (let* ((n (len f))
+    (let ((f0 (car forms)))
+      (if (and (pairp f0) (eq (car f0) 'extern-leaf))
+        (let* ((f (xac-fs-ext-strip-attrs f0)) (n (len f))
                (aliased (and (fx= n 6) (stringp (nth 2 f))))
                (ok (or (fx= n 5) aliased)))
           (if (not ok)

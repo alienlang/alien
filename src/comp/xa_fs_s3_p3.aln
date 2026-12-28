@@ -1090,6 +1090,7 @@
          (not (xa-air-v-has-attr-p e-attrs "hw-isr"))
          (not (xa-air-v-has-attr-p e-attrs "hw-isr-err"))
          (equal (xa-fs-p3-fn-isa-attr caller-fn) (xa-fs-p3-fn-isa-attr callee-fn))
+         (or (xa-s3-v512-fn-p caller-fn) (not (xa-s3-v512-fn-p callee-fn)))
          (or (not (xa-air-v-has-attr-p c-attrs "isr")) (xa-air-v-has-attr-p e-attrs "isr")))))
 
 ;; True when any parameter in leaf metadata param list `ps` has a Wasm32 32-bit narrowed ABI type (`usize`/`isize`/`u32`/`i32`/`c-ptr`/`ptr`/`slice`).
@@ -1405,7 +1406,8 @@
   (if (and (pairp tail) (pairp (car tail)) (xa-air-proper-list-p (car tail)) (eq (car (car tail)) 'attrs))
     (let* ((as (cdr (car tail))) (body (cdr tail))
            (_b (if (pairp body) t (error "Alien-S: missing body statements after (attrs ...)")))
-           (pr (xa-fs-p3-check-def-attrs as nil nil nil)))
+           (pr (xa-fs-p3-check-def-attrs as nil nil nil))
+           (_v (if (and (nth 0 pr) (fx> (xa-s3-v512-tail-bits tail) 0)) (error "Alien-S: (attrs avx512) cannot be combined with an isr or fpu-state-transfer leaf") t)))
       (if (and (nth 0 pr) (not (null (nth 1 pr))))
         (error "Alien-S: (attrs isr) cannot be combined with (max-depth N)")
         (list (nth 0 pr) (nth 1 pr) body (nth 2 pr))))
@@ -1435,6 +1437,7 @@
              ((not (null lnm)) (error "Alien-S: duplicate (link-name ...) attribute"))
              ((not (stringp s)) (error "Alien-S: (link-name \"Sym\") expects a string literal"))
              (t (xa-fs-p3-check-def-attrs (cdr as) isr-p md s)))))
+        ((fx> (xa-s3-v512-attr-bits a) 0) (xa-fs-p3-check-def-attrs (cdr as) isr-p md lnm))
         (t (xa-fs-p3-check-def-attrs (cdr as) (xa-fs-s3-check-def-attrs (list a) isr-p) md lnm))))))
 
 ;; Pop nodes from Tarjan stack `tstk` up to and including `v`, returning `(list comp tstk' on-stk')`.
@@ -2037,7 +2040,7 @@
         (cons (if hw-p
                 (bytes-concat (list "extern const uint8_t " emit (if xf-p "[]; /* FPU state transfer (overwrites d8..d15; do not call from C) */\n"
                                                                "[]; /* hardware ISR entry (iretq; do not call from C) */\n")))
-                (bytes-concat (list tdef rtype emit "(" pstr ");\n")))
+                (bytes-concat (list tdef (xa-s3-v512-hdr-note lf) rtype emit "(" pstr ");\n")))
           lines-acc)))))
 
 ;; Reject `(const-ptr-table ... ((leaf-addr f) ...))` targeting any bounded-recursion cyclic SCC member.

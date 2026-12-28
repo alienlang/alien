@@ -140,9 +140,9 @@
             (t nil))))
     (if (null spec) nil (xa-air-rt-emit1 "v3_" (nth 0 spec) (nth 1 spec) (nth 2 spec) st))))
 
-;; True when `op` is a portable AIR-L 128-bit vector opcode.
+;; True when `op` is an AIR-L vector opcode of the Typed Alien-S `v128` or `v512` surface.
 (def xa-s3-v128-air-op-p (op)
-  (xa-set-has op " v.bitcast v.duplane v.unpacklo v.unpackhi v.shuf32 v.swizzle v.pack.s16 v.pack.u8 v.insert v.mull.lo v.mull.hi v.umull.lo v.umull.hi "))
+  (or (xa-s3-v512-air-op-p op) (xa-set-has op " v.bitcast v.duplane v.unpacklo v.unpackhi v.shuf32 v.swizzle v.pack.s16 v.pack.u8 v.insert v.mull.lo v.mull.hi v.umull.lo v.umull.hi ")))
 
 ;; Classify a 128-bit AIR-L vector type: `0`=i8x16, `1`=i16x8, `2`=i32x4, `3`=i64x2, `4`=f32x4, `5`=f64x2, `-1`=other.
 (def- xa-v3-vtag (ty)
@@ -196,6 +196,7 @@
          (eq0 (and (fx>= kd 0) (fx= k0 kd))) (eq1 (and (fx>= kd 0) (fx= k1 kd)))
          (ok
            (cond
+             ((xa-s3-v512-air-rule-p opstr d0-ty) (xa-s3-v512-air-ok-p opstr d0-ty args valtbl))
              ((equal opstr "v.broadcast")
               (and (xa-air-v-vec-type-p d0-ty)
                    (or (fx= na 1) (and (fx= na 2) (xa-v3-immt-p (car args) d0-ty)))

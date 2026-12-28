@@ -48,6 +48,7 @@
          (equal kind "a64-ic-ivau") (equal kind "a64-tlbi-vae1") (equal kind "a64-tlbi-vae1is"))
      '("a64" 1 0 nil))
     ((or (equal kind "a64-daifset") (equal kind "a64-daifclr")) '("a64" 0 0 "imm4"))
+    ((xa-s3-v512-isa-p kind) (xa-s3-v512-isa-info kind))
     ((equal kind "wasm-memory-size") '("wasm" 0 1 nil))
     ((equal kind "wasm-memory-grow") '("wasm" 1 1 nil))
     (t nil)))

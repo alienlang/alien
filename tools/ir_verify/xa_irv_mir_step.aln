@@ -2634,8 +2634,8 @@
                                     (fx+ nf-h nf-l) m-fns m-insts)
                             (let ((ferr (if (or (null mir-fns) (xav-bopts-fpx-p bopts)) nil
                                           (xav-amir-fpx-guard-fns-ex mir-fns
-                                            (fxor (if (and (xav-rt-raw-s-p tbls) (xav-rt-allow-crc32-p rt-tbls)) 32 0)
-                                                  (if (and strict-p (xav-rt-raw-s-p tbls) (xav-rt-allow-fp-simd-p rt-tbls)) 4 0))))))
+                                            (fxor (if (xav-v5-rt-p rt-tbls) 9 0) (fxor (if (and (xav-rt-raw-s-p tbls) (xav-rt-allow-crc32-p rt-tbls)) 32 0)
+                                                  (if (and strict-p (xav-rt-raw-s-p tbls) (xav-rt-allow-fp-simd-p rt-tbls)) 4 0)))))))
                               (if (not (null ferr))
                                 (values nil (cat "[" (str mode) " MIR] " ferr) (fx+ nf-h nf-l) m-fns m-insts)
                                 (let ((is-raw-s-mode (and (equal mode "x64-alien-s") (null hmod) (null lmod) (not (xav-rt-image-fpx-p rt-tbls)))))

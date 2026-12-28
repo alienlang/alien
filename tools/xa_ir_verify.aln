@@ -43,7 +43,7 @@
     (print "  --allow-priv-isa    With --strict-unpriv: permit only the narrow Typed Alien-S l.isa MIR lowering matrix")
     (print "  --smap              With --allow-priv-isa: require verified SMAP clac in x86-64 hw-isr/hw-isr-err prologues")
     (print "  --a64-dotprod       With --allow-fp-simd on AArch64: permit SDOT and UDOT")
-    (print "  --allow-fp-simd     With --strict-unpriv: permit SSE/SSE2/SSSE3 and ARMv8 NEON FP/SIMD and popcnt in freestanding/Alien-S MIR")
+    (print "  --allow-fp-simd     With --strict-unpriv: permit SSE/SSE2/SSSE3, CPU-guarded AVX-512, ARMv8 NEON FP/SIMD and popcnt in freestanding/Alien-S MIR")
     (print "  --allow-syscall     With --strict-unpriv and a Linux/ELF64 *-none --target: verify raw syscall MIR in non-ISR Alien-S leaves")
     (print "  --allow-bounded-recursion With --strict-unpriv: permit certified closed bounded-recursion SCCs (1 <= N <= 64)")
     (print "  --max-stack-bytes <B>     With --strict-unpriv: whole-entry worst-case stack budget in bytes (default: 65536)")

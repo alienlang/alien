@@ -1,0 +1,193 @@
+;;; tests/ir_verify/xa_irv_tests_fs_v512.aln -- AVX-512 self-test cases of `alien-ir-verify --self-test` for Typed Alien-S
+;;; `v512` leaves: guard flow, contract rows, masked-instruction shapes, wide vectors across `vzeroupper` and calls, the CPU
+;;; probe and its private words. Each negative case differs from a passing one in a single property. Dump texts spell double quotes as `'` (see `xav-sd-q`).
+
+;; The three probe words as `sdata-table` rows.
+(def- xav-v5t-rows () -> str
+  (cat "('xsd_xa_cpu_ready' '.bss' 8 8 (i64 rw zero cpu-profile (off 0) (sym 'xa_cpu_ready'))) "
+       "('xsd_xa_has_avx512' '.bss' 8 8 (i64 rw zero cpu-profile (off 8) (sym 'xa_has_avx512'))) "
+       "('xsd_xa_has_avx512_vnni' '.bss' 8 8 (i64 rw zero cpu-profile (off 16) (sym 'xa_has_avx512_vnni')))"))
+
+;; Dump `s` with the real CPU probe as its last function.
+(def- xav-v5t-pr ((s str)) -> str
+  (let ((at0 (string-find s ") (sdata-table" 0)))
+    (cat (sub s 0 at0) " (\"xfn:xa_cpu_x64_probe\" 0 0 t " (format-sexp (xav-v5-probe-mir t)) " nil)" (sub s at0 (len s)))))
+
+;; Dump of `fns` (see `xav-sd-xm`) and the real probe with table rows `rows` and contract rows `req` ("" for none).
+(def- xav-v5t-dump ((fns list) (rows str) (req str)) -> str
+  (let ((s (xav-v5t-pr (xav-sd-xm fns rows)))) (if (equal req "") s (xav-sd-q (cat (sub s 0 (fx- (len s) 1)) " (cpu-req " req "))")))))
+
+;; Single-function dump with the usual rows and no contract.
+(def- xav-v5t-1 ((body str)) -> str (xav-v5t-dump (list (list "f" "t" body)) (xav-v5t-rows) ""))
+
+;; Leaf `f` with body `body` under contract bits `bits`.
+(def- xav-v5t-c ((bits str) (body str)) -> str (xav-v5t-dump (list (list "f" "t" body)) (xav-v5t-rows) (cat "('xfn:f' " bits ")")))
+
+;; Caller body: call the probe, test `word`, branch with `cc` around `body`, then run `tail`.
+(def- xav-v5t-g ((word str) (cc str) (body str) (tail str)) -> str
+  (cat "(9 'xfn:xa_cpu_x64_probe') (15 0 'xsd_" word "') (2 0 0 0) (28 0 0) (6 '" cc "' 1) " body " (0 1) " tail " (21)"))
+
+;; Dump where leaf `f` with body `body` may jump to leaf `g`, which has contract bits `bits`; `req` adds contract rows.
+(def- xav-v5t-jcc ((bits str) (body str) (req str)) -> str
+  (xav-v5t-dump (list (list "g" "t" "(21)") (list "f" "t" body)) (xav-v5t-rows) (cat "('xfn:g' " bits ") " req)))
+
+;; Caller body: call the probe, test `word` and jump to leaf `g` on condition `cc`.
+(def- xav-v5t-jg ((word str) (cc str)) -> str
+  (cat "(9 'xfn:xa_cpu_x64_probe') (15 0 'xsd_" word "') (2 0 0 0) (28 0 0) (5 '" cc "' 'xfn:g') (21)"))
+
+;; Guard, contract and instruction-shape cases `(label dump want)`; "" means the dump must pass.
+(def- xav-v5t-cases-flow () -> list
+  (let ((av "xa_has_avx512") (vn "xa_has_avx512_vnni") (g "without a CPU guard") (z "(334 1 1 1) (317 1 1 1)") (n "(334 1 1 1) (468 1 1 1)"))
+    (list
+      (list "v5-guard-ok" (xav-v5t-1 (xav-v5t-g av "e" z "")) "")
+      (list "v5-guard-vnni-ok" (xav-v5t-1 (xav-v5t-g vn "e" (cat z n) "")) "")
+      (list "v5-guard-none" (xav-v5t-1 (cat z " (21)")) g)
+      (list "v5-guard-flip" (xav-v5t-1 (xav-v5t-g av "ne" z "")) g)
+      (list "v5-guard-join" (xav-v5t-1 (xav-v5t-g av "e" "" z)) g)
+      (list "v5-guard-clobber" (xav-v5t-1 (cat "(15 0 'xsd_xa_has_avx512') (2 0 0 0) (4 0 1) (28 0 0) (6 'e' 1) " z " (0 1) (21)")) g)
+      (list "v5-guard-mask-op" (xav-v5t-1 (xav-v5t-g av "e" "" "(464 0 4)")) g)
+      (list "v5-guard-vnni-join" (xav-v5t-1 (xav-v5t-g vn "e" "" n)) g)
+      (list "v5-guard-vnni-weak" (xav-v5t-1 (xav-v5t-g av "e" n "")) "VNNI disallowed without a CPU guard")
+      (list "v5-guard-hosted" (xav-v5t-1 (cat "(16 0 'rt_has_avx512vl_dq') (28 0 0) (6 'e' 1) " z " (0 1) (21)")) "hosted CPU flag")
+      (list "v5-guard-hosted-avx2" (xav-v5t-c "1" (cat "(16 0 'rt_has_avx2_fma') " z " (21)")) "hosted CPU flag")
+      (list "v5-req-ok" (xav-v5t-c "1" (cat z " (21)")) "")
+      (list "v5-req-vnni-ok" (xav-v5t-c "3" (cat n " (21)")) "")
+      (list "v5-req-weak" (xav-v5t-c "1" (cat n " (21)")) "VNNI disallowed without a CPU guard")
+      (list "v5-req-bits" (xav-v5t-c "2" (cat z " (21)")) "malformed cpu-req row")
+      (list "v5-req-unknown" (xav-v5t-dump (list (list "f" "t" "(21)")) (xav-v5t-rows) "('xfn:g' 1)") "malformed cpu-req row")
+      (list "v5-req-dup" (xav-v5t-dump (list (list "f" "t" "(21)")) (xav-v5t-rows) "('xfn:f' 1) ('xfn:f' 1)") "malformed cpu-req row")
+      (list "v5-call-ok" (xav-v5t-dump (list (list "g" "t" (cat z " (21)")) (list "f" "t" (xav-v5t-g av "e" "(9 'xfn:g')" ""))) (xav-v5t-rows) "('xfn:g' 1)") "")
+      (list "v5-call-unguarded" (xav-v5t-dump (list (list "g" "t" (cat z " (21)")) (list "f" "t" "(9 'xfn:g') (21)")) (xav-v5t-rows) "('xfn:g' 1)") g)
+      (list "v5-tail-unguarded" (xav-v5t-dump (list (list "g" "t" (cat z " (21)")) (list "f" "t" "(7 'xfn:g')")) (xav-v5t-rows) "('xfn:g' 1)") g)
+      (list "v5-jcc-unguarded" (xav-v5t-jcc "1" "(28 7 7) (5 'e' 'xfn:g') (21)" "") g)
+      (list "v5-jcc-short-unguarded" (xav-v5t-jcc "1" "(28 7 7) (6 'e' 'xfn:g') (21)" "") g)
+      (list "v5-jcc-wrong-edge" (xav-v5t-jcc "1" (xav-v5t-jg av "e") "") g)
+      (list "v5-jcc-ok" (xav-v5t-jcc "1" (xav-v5t-jg av "ne") "") "")
+      (list "v5-jcc-contract-ok" (xav-v5t-jcc "1" "(28 7 7) (5 'e' 'xfn:g') (21)" "('xfn:f' 1)") "")
+      (list "v5-jcc-vnni-weak" (xav-v5t-jcc "3" (xav-v5t-jg av "ne") "") "VNNI disallowed without a CPU guard")
+      (list "v5-jcc-vnni-ok" (xav-v5t-jcc "3" (xav-v5t-jg vn "ne") "") "")
+      (list "v5-jcc-ext" (xav-v5t-dump (list (list "f" "t" "(28 7 7) (5 'e' 'ext') (21)")) (xav-v5t-rows) "('ext' 1)") g)
+      (list "v5-jcc-arity" (xav-v5t-jcc "1" "(28 7 7) (5 'e') (21)" "") "op 5")
+      (list "v5-jmp-arity" (xav-v5t-jcc "1" "(7) (21)" "") "op 7")
+      (list "v5-call-vnni-weak" (xav-v5t-dump (list (list "g" "t" (cat n " (21)")) (list "f" "t" (xav-v5t-g av "e" "(9 'xfn:g')" ""))) (xav-v5t-rows) "('xfn:g' 3)")
+            "VNNI disallowed without a CPU guard")
+      (list "v5-mask-ok" (xav-v5t-c "1" "(464 6 4) (465 0 7 0 4) (467 1 0 4) (466 2 0 1 4) (21)") "")
+      (list "v5-mask-b-ok" (xav-v5t-c "1" "(464 6 1) (465 0 7 0 1) (21)") "")
+      (list "v5-mask-unset" (xav-v5t-c "1" "(465 0 7 0 4) (21)") "without a matching kmov")
+      (list "v5-mask-narrow" (xav-v5t-c "1" "(464 6 4) (465 0 7 0 1) (21)") "without a matching kmov")
+      (list "v5-mask-label" (xav-v5t-c "1" "(464 6 4) (0 5) (465 0 7 0 4) (21)") "without a matching kmov")
+      (list "v5-mask-call" (xav-v5t-c "1" "(464 6 4) (9 'xfn:f') (465 0 7 0 4) (21)") "without a matching kmov")
+      (list "v5-shape-width" (xav-v5t-c "1" "(464 6 2) (21)") "malformed masked")
+      (list "v5-shape-reg" (xav-v5t-c "1" "(464 6 4) (465 16 7 0 4) (21)") "malformed masked")
+      (list "v5-shape-frame" (xav-v5t-c "1" "(464 6 4) (466 5 -64 0 4) (21)") "malformed masked")
+      (list "v5-shape-short" (xav-v5t-c "3" "(468 0 1) (21)") "malformed masked"))))
+
+;; Dumps of the real probe with `old` replaced by `new` in its text.
+(def- xav-v5t-pm ((old str) (new str)) -> str
+  (let* ((s (xav-v5t-1 "(21)")) (i (string-find s old 0))) (cat (sub s 0 i) new (sub s (fx+ i (len old)) (len s)))))
+
+;; Wide vectors across `vzeroupper` and calls: each `ok` case reloads, redefines or never reads the wide value again.
+(def- xav-v5t-cases-upper () -> list
+  (let ((e "live across vzeroupper or a call") (ld "(306 0 7 0) ") (st "(307 6 0 0) ") (two (lambda ((b str)) -> str (xav-v5t-dump (list (list "g" "t" "(21)") (list "f" "t" b)) (xav-v5t-rows) "('xfn:f' 1)"))))
+    (list
+      (list "v5-upper-ok" (xav-v5t-c "1" (cat ld st "(105) (21)")) "")
+      (list "v5-upper-live" (xav-v5t-c "1" (cat ld "(105) " st "(21)")) e)
+      (list "v5-upper-reload-ok" (xav-v5t-c "1" (cat ld "(105) " ld st "(105) (21)")) "")
+      (list "v5-upper-call" (two (cat ld "(105) (9 'xfn:g') " st "(105) (21)")) e)
+      (list "v5-upper-call-only" (two (cat ld "(9 'xfn:g') " st "(105) (21)")) e)
+      (list "v5-upper-call-reload-ok" (two (cat ld "(105) (9 'xfn:g') " ld st "(105) (21)")) "")
+      (list "v5-upper-copy" (xav-v5t-c "1" (cat ld "(105) (295 1 0) (307 6 0 1) (21)")) e)
+      (list "v5-upper-copy-ok" (xav-v5t-c "1" "(105) (295 1 0) (21)") "")
+      (list "v5-upper-slot" (xav-v5t-c "1" (cat ld "(105) (292 5 -64 0) (291 1 5 -64) (307 6 0 1) (21)")) e)
+      (list "v5-upper-slot-near" (xav-v5t-c "1" (cat ld "(105) (292 5 -64 0) (291 1 5 -96) (307 6 0 1) (21)")) e)
+      (list "v5-upper-fma-acc" (xav-v5t-c "1" (cat ld "(105) (306 1 7 0) (317 0 1 1) (21)")) e)
+      (list "v5-upper-vnni" (xav-v5t-c "3" (cat ld "(105) (306 1 7 0) (468 1 0 1) (21)")) e)
+      (list "v5-upper-mask-store" (xav-v5t-c "1" (cat ld "(105) (464 0 4) (466 6 0 0 4) (21)")) e)
+      (list "v5-upper-half" (xav-v5t-c "1" (cat ld "(105) (305 1 0 1) (21)")) e)
+      (list "v5-upper-sib-store" (xav-v5t-c "1" (cat ld "(105) (211 6 1 0 0 2 6) (21)")) e)
+      (list "v5-upper-zero-ok" (xav-v5t-c "1" (cat ld "(105) (334 0 0 0) " st "(21)")) "")
+      (list "v5-upper-splat-ok" (xav-v5t-c "1" (cat ld "(105) (308 0 0) " st "(21)")) "")
+      (list "v5-upper-branch" (xav-v5t-c "1" (cat ld "(28 7 7) (6 'e' 1) (105) (0 1) " st "(21)")) e)
+      (list "v5-upper-branch-ok" (xav-v5t-c "1" (cat ld "(28 7 7) (6 'e' 1) (105) (8 2) (0 1) " st "(0 2) (21)")) "")
+      (list "v5-upper-loop" (xav-v5t-c "1" (cat ld "(0 1) " st "(105) (28 7 7) (6 'e' 1) (21)")) e)
+      (list "v5-ext-req-ok" (xav-v5t-dump (list (list "f" "t" (xav-v5t-g "xa_has_avx512" "e" "" ""))) (xav-v5t-rows) "('ext' 1)") "")
+      (list "v5-ext-unguarded" (xav-v5t-dump (list (list "f" "t" "(9 'ext') (21)")) (xav-v5t-rows) "('ext' 1)") "without a CPU guard")
+      (list "v5-ext-vnni-weak" (xav-v5t-dump (list (list "f" "t" "(9 'ext') (21)")) (xav-v5t-rows) "('ext' 3) ('xfn:f' 1)") "VNNI disallowed without a CPU guard"))))
+
+;; Dump of `fns` with the usual rows and no probe.
+(def- xav-v5t-q-dump ((fns list)) -> str (xav-sd-xm fns (xav-v5t-rows)))
+
+;; Body `b` without its call of the probe.
+(def- xav-v5t-drop-call ((b str)) -> str (let ((c "(9 'xfn:xa_cpu_x64_probe') ")) (sub b (len c) (len b))))
+
+;; Guarded AVX-512 dump whose only static is named `nm` and has row fields `row` in place of the probe's contract.
+(def- xav-v5t-forge ((nm str) (row str)) -> str
+  (xav-sd-x1 "(15 0 'xsd_xa_has_avx512') (2 0 0 0) (28 0 0) (6 'e' 1) (334 0 0 0) (0 1) (21)"
+    (cat "('xsd_" nm "' " row " (off 0) (sym '" nm "')))")))
+
+;; Probe and probe-word cases.
+(def- xav-v5t-cases-probe () -> list
+  (let ((d "differs from the known") (w "outside a cached feature check") (c "cpu-profile static contract")
+        (use (xav-v5t-g "xa_has_avx512" "e" "(334 0 0 0)" "")) (rs "reserved for the CPU probe") (np "without the verified CPU probe"))
+    (list
+      (list "v5-probe-ok" (xav-v5t-1 "(21)") "")
+      (list "v5-probe-xcr0" (xav-v5t-pm "(10 0 230)" "(10 0 6)") d)
+      (list "v5-probe-cpuid" (xav-v5t-pm "(4 2 3221422112)" "(4 2 32)") d)
+      (list "v5-probe-vnni" (xav-v5t-pm "(35 1 11)" "(35 1 10)") d)
+      (list "v5-probe-env" (xav-v5t-pm "(10 0 49)" "(10 0 48)") d)
+      (list "v5-probe-save" (xav-v5t-pm "(19 3) " "") d)
+      (list "v5-word-store" (xav-v5t-1 "(15 0 'xsd_xa_has_avx512') (3 0 0 7) (21)") w)
+      (list "v5-word-escape" (xav-v5t-1 "(15 0 'xsd_xa_has_avx512') (21)") w)
+      (list "v5-word-off" (xav-v5t-1 "(15 0 'xsd_xa_has_avx512') (2 0 0 8) (21)") w)
+      (list "v5-word-ready" (xav-v5t-1 "(15 0 'xsd_xa_cpu_ready') (2 0 0 0) (21)") w)
+      ;; Forged flags: a writable static with the flag's name, and cpu-profile rows that no probe fills.
+      (list "v5-forge-data" (xav-v5t-forge "xa_has_avx512" "'.data' 8 8 (i64 rw") rs)
+      (list "v5-forge-bss" (xav-v5t-forge "xa_has_avx512" "'.bss' 8 8 (i64 rw zero") rs)
+      (list "v5-forge-vnni" (xav-v5t-forge "xa_has_avx512_vnni" "'.data' 8 8 (i64 rw") rs)
+      (list "v5-forge-ready" (xav-v5t-forge "xa_cpu_ready" "'.data' 8 8 (i64 rw") rs)
+      (list "v5-forge-environ" (xav-v5t-forge "xa_environ" "'.data' 8 8 (i64 rw") rs)
+      (list "v5-forge-no-probe" (xav-v5t-q-dump (list (list "f" "t" (xav-v5t-drop-call use)))) np)
+      (list "v5-forge-rows-only" (xav-v5t-q-dump (list (list "f" "t" "(21)"))) np)
+      (list "v5-forge-fake-probe" (xav-v5t-q-dump (list (list "f" "t" use) (list "xa_cpu_x64_probe" "t" "(4 0 1) (21)"))) d)
+      (list "v5-row-name" (xav-sd-x1 "(21)" "('xsd_x' '.bss' 8 8 (i64 rw zero cpu-profile (off 0) (sym 'x')))") c)
+      (list "v5-row-export" (xav-sd-x1 "(21)" "('xsd_xa_has_avx512' '.bss' 8 8 (i64 rw zero cpu-profile export (off 0) (sym 'xa_has_avx512')))") c)
+      (list "v5-row-data" (xav-sd-x1 "(21)" "('xsd_xa_has_avx512' '.data' 8 8 (i64 rw cpu-profile (off 0) (sym 'xa_has_avx512')))") c))))
+
+;; Run the AVX-512 rules and then the static audit on one dump text, returning the error or "".
+(def- xav-v5t-run ((txt str) (target str)) -> str
+  (let ((pr (try-parse-lisp txt)))
+    (if (not (and (vecp pr) (eq (at pr 0) 'ok) (pairp (at pr 1)))) "parse error"
+      (let ((v (xav-v5-prelude (car (at pr 1)) target 4 (put (map) "ext" t))))
+        (if (not (equal (at v 1) "")) (at v 1) (cdr (xav-sd-audit (at v 0) (vec t nil nil target nil nil nil nil))))))))
+
+;; Run every case from `cs`, counting in `n`.
+(def- xav-v5t-loop ((cs list) (n i64)) -> (pair bool str)
+  (if (null cs) (cons t (cat "v512 " (str n) "/" (str n)))
+    (let* ((c (car cs)) (want (nth 2 c)) (got (xav-v5t-run (nth 1 c) "x86-64-linux")))
+      (if (if (equal want "") (equal got "") (fx>= (string-find got want 0) 0)) (xav-v5t-loop (cdr cs) (fx+ n 1))
+        (cons nil (cat "v512 self-test " (nth 0 c) " expected '" want "', got '" got "'"))))))
+
+;; Error unless the staged-object check admits exactly the probe's weak GOT load of `environ`: each refused form differs from
+;; it in one property (type, addend, name, binding, definition, opcode, displacement, end of the code, or no probe word).
+(def- xav-v5t-environ-err () -> str
+  (let* ((rows (put (map) 2 (put (map) 0 (vec "xsd_xa_cpu_ready")))) (z (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+         (c (lambda ((o i64) (m i64)) -> str (cat (bytes-byte 72) (bytes-byte o) (bytes-byte m) z))) (ok (c 139 13)) (w (vec "environ" 32 0 0 0 0)))
+    (cond
+      ((not (xav-v5-environ-rela-p w 9 -4 3 ok rows)) "probe load of weak environ refused")
+      ((or (xav-v5-environ-rela-p w 2 -4 3 ok rows) (xav-v5-environ-rela-p w 9 0 3 ok rows)
+           (xav-v5-environ-rela-p (vec "environs" 32 0 0 0 0) 9 -4 3 ok rows) (xav-v5-environ-rela-p (vec "environ" 16 0 0 0 0) 9 -4 3 ok rows)
+           (xav-v5-environ-rela-p (vec "environ" 32 0 1 0 0) 9 -4 3 ok rows) (xav-v5-environ-rela-p w 9 -4 3 (c 141 13) rows)
+           (xav-v5-environ-rela-p w 9 -4 3 (c 139 5) rows) (xav-v5-environ-rela-p w 9 -4 3 (cat (sub ok 0 3) (bytes-byte 1) (sub z 0 3)) rows)
+           (xav-v5-environ-rela-p w 9 -4 3 (sub ok 0 6) rows) (xav-v5-environ-rela-p w 9 -4 3 ok (map)))
+       "forged environ relocation accepted")
+      (t ""))))
+
+;; Entry point: every case, the staged `environ` relocation, and the Linux probe is refused on a bare-metal target, which has
+;; no `environ`.
+(def xav-v5-selftest () -> (pair bool str)
+  (let ((r (xav-v5t-loop (append (xav-v5t-cases-flow) (append (xav-v5t-cases-upper) (xav-v5t-cases-probe))) 0)))
+    (cond
+      ((not (car r)) r)
+      ((fx< (string-find (xav-v5t-run (xav-v5t-1 "(21)") "x86-64-none") "differs from the known" 0) 0) (cons nil "v512 self-test: bare-metal probe searched environ"))
+      ((not (equal (xav-v5t-environ-err) "")) (cons nil (cat "v512 self-test: " (xav-v5t-environ-err))))
+      (t r))))

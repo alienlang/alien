@@ -1002,7 +1002,8 @@
             (values t "fpx_bytes=OK")
             (values nil "numeric SIMD x86 fixture: text bytes differ")))))))
 
-;; Pin every 256-bit AVX/AVX2 integer/compare/movemask/shift/blend & VEX.128 vmovq opcode 249..260, 268..278 against exact VEX bytes.
+;; Pin every 256-bit AVX/AVX2 integer/compare/movemask/shift/blend & VEX.128 vmovq opcode 249..260, 268..278, and the
+;; masked and VNNI AVX-512 opcodes 464..468, against exact VEX and EVEX bytes.
 (def- xav-check-avx2-int-encoding ((comp str) (td str)) -> (values bool str) (!fs !exec)
   (let* ((path (xav-path-join td "enc_avx2_int.elf"))
          (args (cat "(((0 \"_start\") (249 15 8 12) (250 0 15 8) (251 8 15 0) (252 15 0 8) "
@@ -1029,7 +1030,9 @@
                     "(366 15 8 12) (367 8 15 12) (368 12 8 15) (369 0 15 8) (370 15 8 12) "
                     "(371 15 8) (372 8 15) (373 15 13 0) (373 8 12 127) (373 8 5 -129) "
                     "(374 15 8 12) (375 8 15 12) (376 12 8 15) (377 0 15 8) (378 15 8 12) "
-                    "(379 15 8) (380 0 15) (381 15) (382 15) (383 15) (387 15 8 12) (21)) ((46 1)) 0)"))
+                    "(379 15 8) (380 0 15) (381 15) (382 15) (383 15) (387 15 8 12) "
+                    "(464 0 4) (464 13 4) (464 9 1) (465 15 13 0 4) (465 8 12 64 4) (465 1 7 -8 8) (465 2 0 128 1) "
+                    "(466 5 -72 0 4) (466 12 64 8 8) (467 15 8 4) (468 15 8 12) (468 0 15 8) (21)) ((46 1)) 0)"))
          (hex (cat "c4413dfbfcc4c105dbc0c46105f4c0c4417d6cf8c4c10573d01ec4c17d73f720"
                    "c4417d70c7b1c4427d59f8c4633d38ff01c4437d39f801c441f96ef8c441f97ef8"
                    "c4413d64fcc4c10566c0c4415dc2d201c4417c50eac4417d50ea"
@@ -1053,12 +1056,14 @@
                    "c4413dfcfcc44105f8c4c4413ddae7c4c105dec0c4413df6fc"
                    "62527d4878f862527d487ac762527d48787d0062527d487844247f62727d4878857fffffff"
                    "62513d48fcfc62510548f8c462513d48dae762d10548dec062513d48f6fc"
-                   "62d1054874c862d17d4864cf62d27e4829cf62727e4828f9c461fb93f9c4423d00fcc3")))
+                   "62d1054874c862d17d4864cf62d27e4829cf62727e4828f9c461fb93f9c4423d00fc"
+                   "c5f892c8c4c17892cdc4c1fb92c962517cc9107d0062517cc91044240162f1fdc9108ff8ffffff62f17fc96f500262f1"
+                   "7c491185b8ffffff6251fd491144240162517cc928f862523d4850fc62d2054850c0c3")))
     (bind (ok msg) (xav-run-cmd (list comp "--call" "xa-emit-elf-packed" "--args" args "--out-elf" path)
                       "AVX2 integer x86 encoder fixture")
       (if (null ok) (values nil msg)
         (let ((raw (read-file path)))
-          (if (and (fx>= (len raw) 966) (xav-enc-hex-at-p raw 192 hex 0))
+          (if (and (fx>= (len raw) 1048) (xav-enc-hex-at-p raw 192 hex 0))
             (values t "avx2_int_bytes=OK")
             (values nil "AVX2 integer x86 fixture: text bytes differ")))))))
 

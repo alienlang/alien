@@ -316,3 +316,37 @@
 (def xa-obj-elf-rela24 (off rtype sidx ra)
   (if (null off) (xa-obj-elf-rela24 0 0 0 0)
     (bytes-concat (list (bytes-u64 off) (bytes-u32 rtype) (bytes-u32 sidx) (xa-obj-elf-u64-str ra)))))
+;; True when op-464 `ins` is a `kmovw` from `eax`..`edi`, which has the shorter two-byte VEX prefix.
+(def- xa-kmov-short-p (ins) (and (fx< (nth 1 ins) 8) (not (fx= (nth 2 ins) 1))))
+;; Byte length of the masked and VNNI EVEX forms: 464 `kmovw/kmovq k1, r` (4 or 5), 465 zeroing masked load, 466 masked store,
+;; 467 zeroing masked `vmovaps`, 468 `vpdpbusd` (6).
+(def xa-evex-k-size (ins) -> i64
+  (case (car ins)
+    (464 (if (xa-kmov-short-p ins) 4 5)) (465 (fx+ 5 (xa-evex-mem-tail-len (nth 2 ins) (nth 3 ins) 6))) (466 (fx+ 5 (xa-evex-mem-tail-len (nth 1 ins) (nth 2 ins) 6))) (else 6)))
+;; EVEX P1 byte of a masked move with `w`-byte lanes: `vmovups` (4), `vmovupd` (8) or `vmovdqu8` (1).
+(def- xa-evex-k-p1 (w) (case w (4 124) (8 253) (1 127) (else (error "evex-k: lane width must be 1, 4 or 8"))))
+;; Encode ops 464..468. Masked forms always use `k1`: P2 is `z=1 L'L=10 aaa=001` (201) for zeroing loads and moves and
+;; `L'L=10 aaa=001` (73) for merging stores. `kmov` is VEX.L0.0F 92 with `pp` and `W` set by the lane width.
+(def xa-enc-evex-k-raw (op ins acc)
+  (case op
+    (464 (let ((g (xa-chk-reg16 (nth 1 ins) "kmov")) (q (fx= (nth 2 ins) 1)))
+           (cons (if (xa-kmov-short-p ins) (xa-pk4 197 248 146 (xa-modrm 3 1 g)) (xa-pk5 196 (if (fx>= g 8) 193 225) (if q 251 120) 146 (xa-modrm 3 1 (xa-reg-lo g)))) acc)))
+    (465 (let ((d (xa-chk-reg16 (nth 1 ins) "evex-k")) (b (xa-chk-reg16 (nth 2 ins) "evex-k")) (w (nth 4 ins)))
+           (xa-enc-evex-mem-tail-raw (xa-reg-lo d) (xa-reg-lo b) (nth 3 ins) 6
+             (cons (xa-pk5 98 (xa-evex-p0 1 d 0 b) (xa-evex-k-p1 w) 201 (if (fx= w 1) 111 16)) acc))))
+    (466 (let ((b (xa-chk-reg16 (nth 1 ins) "evex-k")) (s (xa-chk-reg16 (nth 3 ins) "evex-k")) (w (nth 4 ins)))
+           (xa-enc-evex-mem-tail-raw (xa-reg-lo s) (xa-reg-lo b) (nth 2 ins) 6
+             (cons (xa-pk5 98 (xa-evex-p0 1 s 0 b) (xa-evex-k-p1 w) 73 (if (fx= w 1) 127 17)) acc))))
+    (467 (let ((d (xa-chk-reg16 (nth 1 ins) "evex-k")) (s (xa-chk-reg16 (nth 2 ins) "evex-k")))
+           (cons (xa-pk6 98 (xa-evex-p0 1 d 0 s) 124 201 40 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))) acc)))
+    (else (let ((d (xa-chk-reg16 (nth 1 ins) "evex-k")) (a (xa-chk-reg16 (nth 2 ins) "evex-k")) (b (xa-chk-reg16 (nth 3 ins) "evex-k")))
+            (cons (xa-pk6 98 (xa-evex-p0 2 d 0 b) (fxor 5 (fxshl (fx- 15 a) 3)) 72 80 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo b))) acc)))))
+;; Render ops 464..468 as Intel-syntax GAS lines.
+(def xa-gas-evex-k (ins)
+  (let ((z (lambda (i) (xa-zmm-name (nth i ins)))) (w (nth (fx- (xa-list-len ins) 1) ins)))
+    (case (car ins)
+      (464 (if (fx= w 1) (cat "  kmovq k1, " (xa-reg-name (nth 1 ins)) "\n") (cat "  kmovw k1, " (xa-reg32-name (nth 1 ins)) "\n")))
+      (465 (cat (case w (4 "  vmovups ") (8 "  vmovupd ") (else "  vmovdqu8 ")) (funcall z 1) "{k1}{z}, zmmword ptr " (xa-gas-mem (nth 2 ins) (nth 3 ins)) "\n"))
+      (466 (cat (case w (4 "  vmovups ") (8 "  vmovupd ") (else "  vmovdqu8 ")) "zmmword ptr " (xa-gas-mem (nth 1 ins) (nth 2 ins)) "{k1}, " (funcall z 3) "\n"))
+      (467 (cat "  vmovaps " (funcall z 1) "{k1}{z}, " (funcall z 2) "\n"))
+      (else (cat "  vpdpbusd " (funcall z 1) ", " (funcall z 2) ", " (funcall z 3) "\n")))))

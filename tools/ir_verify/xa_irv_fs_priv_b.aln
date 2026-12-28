@@ -1182,7 +1182,15 @@
         (cat "freestanding --verify-elf-mir rejects unauthenticated MIR jump tables in " (str (nth 0 fe)))
         (xav-s3-jtbl-err (cdr fns))))))
 
-(def xav-fs-elf-bind-form-rt ((elf str) form0 (comp str) (td str) (rt-tbls list)) -> str (!fs !exec)
+;; Verify MIR dump `root` under `rt-tbls`, then require the freestanding ELF image `elf` to hold its exact encoding. The AVX-512 rules
+;; run first: verification sees the instructions they model, and the encoder sees the original ones without the contract rows.
+(def xav-fs-elf-bind-form-rt ((elf str) root (comp str) (td str) (rt-tbls list)) -> str (!fs !exec)
+  (let ((v5 (xav-v5-prelude root (xav-rt-cli-target rt-tbls) (xav-v5-init rt-tbls) (xav-rt-ext-leaves rt-tbls))))
+    (if (equal (at v5 1) "") (xav-fs-elf-bind-core elf (if (null (at v5 2)) root (car (xav-v5-split root))) (at v5 0) comp td (append rt-tbls (at v5 2)))
+      (cat "[x64-alien-s MIR] " (at v5 1)))))
+
+;; Bind `elf` to dump `form0`, whose modeled form `mform` passes the machine-IR verifier; returns the error or "".
+(def- xav-fs-elf-bind-core ((elf str) form0 mform (comp str) (td str) (rt-tbls list)) -> str (!fs !exec)
   (let* ((mode (if (and (pairp form0) (fx>= (xav-list-len form0) 2)) (nth 1 form0) ""))
          (is-x64 (equal mode "x64-alien-s"))
          (want-mach (if is-x64 62 183))
@@ -1224,13 +1232,13 @@
                             "freestanding ELF e_entry falls outside file-backed RX .text segment")
                            ((not (equal st-err "")) st-err)
                            (t (bind (ok msg _af _mf _mi)
-                                (xav-verify-dump-form-bound-rt form0
+                                (xav-verify-dump-form-bound-rt mform
                                   (if is-x64 rt-tbls (xav-rt-with-a64-no-dead-code rt-tbls)) req-arch t)
                                 (if (not ok) msg
                                   (let ((jerr (xav-s3-jtbl-err (nth 4 form0))))
                                     (if (not (equal jerr "")) jerr
                                       (let ((dead-e (if is-x64
-                                                      (bind (_he rw-f _hws _fxs) (xav-amir-prep-hw-isr-form form0 rt-tbls)
+                                                      (bind (_he rw-f _hws _fxs) (xav-amir-prep-hw-isr-form mform rt-tbls)
                                                         (xav-elf-dead-code-err (xav-mir-dump-strip-ev-fns (nth 4 rw-f))))
                                                       "")))
                                         (if (not (equal dead-e "")) dead-e

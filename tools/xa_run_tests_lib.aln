@@ -216,7 +216,7 @@
       "tests/multi_target/lib_objects/m8_xao_wasm_stack_warn_test.aln" "tests/multi_target/aarch64/p9_a64_lib_simd_ffi_test.aln"
       "tests/multi_target/wasm32/p9_wasm_frame_f64_acr_obj_test.aln"
       "tests/compiler/loops/m8_simd_copy_bce_a64_test.aln"
-      "tests/multi_target/alien_s_als_tooling_test.aln"
+      "tests/multi_target/alien_s_als_tooling_test.aln" "tests/multi_target/alien_s/als_v512_simd_test.aln"
       "tests/alien_s/run_alien_s_selftest.aln" "tests/alien_s/run_alien_s_num_selftest.aln"
       "tests/alien_s/run_alien_s_s2_mmio_test.aln" "tests/alien_s/alien_s_s2_mmio_test.aln"
       "tests/alien_s/run_alien_s_s2_atomics_test.aln" "tests/alien_s/alien_s_s2_atomics_selftest.aln"

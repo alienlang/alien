@@ -1,0 +1,930 @@
+;;; src/comp/fs/xa_fs_s3_v512.aln -- Typed Alien-S x86-64 v512 SIMD (AVX-512F + BW + DQ + VL, plus AVX-512 VNNI)
+;;; `f32x16`, `f64x8` and one 512-bit integer type for freestanding ELF leaves, `mmask16` / `mmask8` tail masks held in
+;;; `i64`, one-time CPU detection with `(cpu-has-avx512)` / `(cpu-has-avx512-vnni)`, `(attrs avx512)` contract leaves,
+;;; and a fail-closed audit that every 512-bit operation runs only where the CPU feature was proven.
+;;; Values that do not fit the 15 allocatable ZMM registers move to a stack buffer before instruction selection.
+;;; Stage-0 compliant: pure tail-recursive helpers, zero non-tail self-recursion; xa-s3-v512- namespace.
+
+;;; ============================================================================
+;;; 1. Types, Operator Table & Expression Expansion
+;;; ============================================================================
+
+;; True when `ty` is an internal Typed Alien-S 512-bit vector type.
+(def xa-s3-v512-ty-p (ty) (or (eq ty 'v512-f32) (eq ty 'v512-f64) (eq ty 'v512-int)))
+
+;; True when `ty` is any internal Typed Alien-S SIMD vector type.
+(def xa-s3-vec-ty-p (ty) (or (xa-s3-v128-ty-p ty) (xa-s3-v512-ty-p ty)))
+
+;; Map a `let`/`let*` annotation to its internal 512-bit type (`v512` itself infers from the initializer), or nil. Like
+;; `__m512i`, all integer lane annotations name one type.
+(def xa-s3-v512-let-to-ty (ty)
+  (cond ((eq ty 'f32x16) 'v512-f32) ((eq ty 'f64x8) 'v512-f64)
+        ((or (eq ty 'i32x16) (eq ty 'i8x64) (eq ty 'u8x64)) 'v512-int) (t nil)))
+
+;; True when `ty` is an allowed 512-bit `let`/`let*` annotation.
+(def xa-s3-v512-let-ty-p (ty) (or (eq ty 'v512) (not (null (xa-s3-v512-let-to-ty ty)))))
+
+;; Map an internal 512-bit type to its routine-v2 `(vec ELEM LANES)` form; other types map as `v128` does.
+(def xa-s3-v512-v2-ty (ty)
+  (cond ((eq ty 'v512-f32) (list 'vec 'f32 16)) ((eq ty 'v512-f64) (list 'vec 'f64 8))
+        ((eq ty 'v512-int) (list 'vec 'i32 16)) (t (xa-s3-v128-v2-ty ty))))
+
+;; Dense id of `v512` operator `op`, or -1: 0..5 loads, 8..10 masked loads, 16..18 splats, 20..22 zeros, 32..58 lane
+;; and bitwise binops, 64..65 FMA, 72..75 bitcasts, 80 VNNI, 84 masked move, 90..93 reductions, 96..97 CPU checks,
+;; 100..105 stores, 108..109 masked stores (a store may drop its `!`).
+(def- xa-v5-id (op)
+  (if (not (symbolp op)) -1
+    (xa-op-id-str-get (symbol-to-string op)
+      "|v512-loadu-f32:0|v512-load-f32:1|v512-loadu-f64:2|v512-load-f64:3|v512-loadu-i512:4|v512-load-i512:5|v512-maskz-loadu-f32:8|v512-maskz-loadu-f64:9|v512-maskz-loadu-i8:10|v512-set1-f32:16|v512-set1-f64:17|v512-set1-i32:18|v512-setzero-f32:20|v512-setzero-f64:21|v512-setzero-i512:22|v512-add-f32:32|v512-sub-f32:33|v512-mul-f32:34|v512-max-f32:35|v512-min-f32:36|v512-div-f32:37|v512-add-f64:40|v512-sub-f64:41|v512-mul-f64:42|v512-add-i32:48|v512-sub-i32:49|v512-and-i512:56|v512-or-i512:57|v512-xor-i512:58|v512-fmadd-f32:64|v512-fmadd-f64:65|v512-cast-f32->i512:72|v512-cast-i512->f32:73|v512-cast-f64->i512:74|v512-cast-i512->f64:75|v512-dpbusd-i32:80|v512-maskz-mov-f32:84|v512-reduce-add-f32:90|v512-reduce-add-f64:91|v512-reduce-add-i32:92|v512-reduce-max-f32:93|cpu-has-avx512:96|cpu-has-avx512-vnni:97|v512-storeu-f32!:100|v512-storeu-f32:100|v512-store-f32!:101|v512-store-f32:101|v512-storeu-f64!:102|v512-storeu-f64:102|v512-store-f64!:103|v512-store-f64:103|v512-storeu-i512!:104|v512-storeu-i512:104|v512-store-i512!:105|v512-store-i512:105|v512-mask-storeu-f32!:108|v512-mask-storeu-f32:108|v512-mask-storeu-f64!:109|v512-mask-storeu-f64:109|")))
+
+;; True when `op` is a `v512` expression operator or CPU check.
+(def xa-s3-v512-expr-op-p (op) (let ((id (xa-v5-id op))) (and (fx>= id 0) (fx< id 100))))
+
+;; True when `op` is a `v512` store statement operator.
+(def xa-s3-v512-stmt-op-p (op) (fx>= (xa-v5-id op) 100))
+
+;; Report a bad use of operator `op`.
+(def- xa-v5-err (op why) (error (cat "Alien-S: " (symbol-to-string op) " " why)))
+
+;; Lane type of the memory form of operator `id`: `id mod 4` for loads and stores, by width for the masked forms.
+(def- xa-v5-mem-ty (id)
+  (case id ((0 1 8 100 101 108) 'v512-f32) ((2 3 9 102 103 109) 'v512-f64) (else 'v512-int)))
+
+;; True when static context `sctx` belongs to a freestanding x86-64 ELF compile.
+(def- xa-v5-elf-p (sctx) (and (vecp sctx) (equal (vec-ref sctx 7) "x86-64") (eq (vec-ref sctx 5) 'elf)))
+
+;; Require an x86-64 ELF target; every other backend rejects `v512` before it lowers anything.
+(def- xa-v5-target (op env)
+  (let ((sctx (xa-sb-get-val "xa-s-sctx" env)))
+    (cond
+      ((not (xa-v5-elf-p sctx))
+       (xa-v5-err op "requires a freestanding x86-64 ELF target (x86-64-linux or x86-64-none)"))
+      ((xa-sb-get-val "xa-s-isr" env) (xa-v5-err op "is forbidden in (attrs isr) leaves"))
+      (t t))))
+
+;; Expand operand `e` and require internal type `want`.
+(def- xa-v5-arg (e want op env fs)
+  (let ((ty (xa-air-rt-s-expr-type-pub e env fs)))
+    (if (eq (car ty) want) (cdr ty)
+      (xa-v5-err op (cat "expects a " (case want (v512-f32 "f32x16") (v512-f64 "f64x8") (v512-int "512-bit integer") (else (symbol-to-string want)))
+                         " operand, got " (if (symbolp (car ty)) (symbol-to-string (car ty)) (str (car ty))))))))
+
+;; Resolve memory operand `(name [index])`: returns `(list slice-p scale ptr len-or-base index-ast)`. The index counts
+;; elements of a typed pointer or slice and bytes of a `u8` one; it defaults to 0. Integer loads accept every element.
+(def- xa-v5-mem (op vty name ix store-p env fs)
+  (let* ((b (if (symbolp name) (xa-air-rt-s-binding name env) (xa-v5-err op "expects a slice or pointer name")))
+         (ptr-p (and (pairp b) (eq (car b) 'ptr)))
+         (_b (if (and (pairp b) (not (eq (car b) 'const-table))) t (xa-v5-err op "expects a slice or pointer parameter")))
+         (elem (if ptr-p (nth 4 b) (xa-air-rt-s-slice-elem b)))
+         (_e (if (or (eq elem 'u8) (eq vty 'v512-int) (eq elem (if (eq vty 'v512-f32) 'f32 'f64))) t
+               (xa-v5-err op (cat "element type mismatch: " (symbol-to-string elem)))))
+         (_m (if (or (not store-p) (nth 2 b)) t (xa-v5-err op "requires a mut slice or pointer"))))
+    (list (not ptr-p) (xa-air-rt-s-elem-width elem) (if ptr-p (nth 1 b) (nth 0 b)) (if ptr-p (nth 3 b) (nth 1 b))
+          (if (null ix) 0 (xa-air-rt-s-expr (car ix) 'i64 env fs)))))
+
+;; Routine-v2 form of a checked full-width load (`val` nil) or store of `(list val)`.
+(def- xa-v5-full (m vty val)
+  (let* ((ty (xa-s3-v512-v2-ty vty)) (tail (append (list (nth 2 m) (nth 3 m) (nth 4 m)) val)))
+    (if (car m)
+      (cons (if (null val) 'xa-s-load-v128 'xa-s-put-v128) (cons ty (cons (nth 1 m) (cons 'both tail))))
+      (cons (if (null val) 'xa-s-ptr-load-v128 'xa-s-ptr-put-v128) (cons ty (cons (nth 1 m) tail))))))
+
+;; Routine-v2 form of a checked masked load (`val` nil) or store of `(list val)` under mask `k`.
+(def- xa-v5-masked (id m vty k val)
+  (let ((w (case id ((8 108) 4) ((9 109) 8) (else 1))))
+    (append (list (if (null val) 'xa-s-v5-mload 'xa-s-v5-mstore) (xa-s3-v512-v2-ty vty) (list (nth 0 m) (nth 1 m) w)
+                  (nth 2 m) (nth 3 m) (nth 4 m) k) val)))
+
+;; Internal operand type of lane operator `id`.
+(def- xa-v5-lane-ty (id)
+  (cond ((or (and (fx>= id 32) (fx< id 40)) (fx= id 64) (fx= id 16) (fx= id 20)) 'v512-f32)
+        ((or (and (fx>= id 40) (fx< id 48)) (fx= id 65) (fx= id 17) (fx= id 21)) 'v512-f64) (t 'v512-int)))
+
+;; Routine-v2 head of lane or bitwise binop `id`.
+(def- xa-v5-bin-hd (id)
+  (case id ((32 40 48) 'vadd) ((33 41 49) 'vsub) ((34 42) 'vmul) (35 'vmax) (36 'vmin) (56 'vand) (57 'vor) (else 'vxor)))
+
+;; Expand any `v512` expression or CPU check into `(cons ty v2-ast)`.
+(def xa-s3-v512-expand-expr (x env fs)
+  (let* ((op (car x)) (n (xa-list-len x)) (id (xa-v5-id op)) (_t (xa-v5-target op env)) (vty (xa-v5-lane-ty id)))
+    (cond
+      ((and (fx<= id 5) (or (fx= n 2) (fx= n 3)))
+       (let ((mty (xa-v5-mem-ty id)))
+         (cons mty (xa-v5-full (xa-v5-mem op mty (nth 1 x) (cddr x) nil env fs) mty nil))))
+      ((and (fx>= id 8) (fx<= id 10) (or (fx= n 3) (fx= n 4)))
+       (let* ((mty (xa-v5-mem-ty id)) (k (xa-air-rt-s-expr (nth 1 x) 'i64 env fs))
+              (m (xa-v5-mem op mty (nth 2 x) (cdr (cddr x)) nil env fs))
+              (_b (if (and (fx= id 10) (not (= (nth 1 m) 1))) (xa-v5-err op "expects a u8 slice or pointer") t)))
+         (cons mty (xa-v5-masked id m mty k nil))))
+      ((and (fx>= id 16) (fx<= id 18) (fx= n 2))
+       (cons vty (list 'vbcast (xa-s3-v512-v2-ty vty)
+                   (xa-air-rt-s-expr (nth 1 x) (case id (16 'f32) (17 'f64) (else 'i64)) env fs))))
+      ((and (fx>= id 20) (fx<= id 22) (fx= n 1))
+       (cons vty (list 'vbcast (xa-s3-v512-v2-ty vty) (if (fx= id 22) 0 '(f "0.0")))))
+      ((and (fx>= id 32) (fx<= id 58) (fx= n 3))
+       (let ((as (list (xa-v5-arg (nth 1 x) vty op env fs) (xa-v5-arg (nth 2 x) vty op env fs))))
+         (cons vty (if (fx= id 37) (cons 'xa-s-v5-op (cons "v.div" as)) (cons (xa-v5-bin-hd id) as)))))
+      ((and (or (fx= id 64) (fx= id 65)) (fx= n 4))
+       (cons vty (list 'vfma (xa-v5-arg (nth 1 x) vty op env fs) (xa-v5-arg (nth 2 x) vty op env fs) (xa-v5-arg (nth 3 x) vty op env fs))))
+      ((and (fx>= id 72) (fx<= id 75) (fx= n 2))
+       (let ((from (case id (72 'v512-f32) (74 'v512-f64) (else 'v512-int))) (to (case id (73 'v512-f32) (75 'v512-f64) (else 'v512-int))))
+         (cons to (list 'vbitcast (xa-s3-v512-v2-ty to) (xa-v5-arg (nth 1 x) from op env fs)))))
+      ((and (fx= id 80) (fx= n 4))
+       (cons 'v512-int (list 'xa-s-v5-op "v.dpbusd" (xa-v5-arg (nth 1 x) 'v512-int op env fs)
+                         (xa-v5-arg (nth 2 x) 'v512-int op env fs) (xa-v5-arg (nth 3 x) 'v512-int op env fs))))
+      ((and (fx= id 84) (fx= n 3))
+       (cons 'v512-f32 (list 'xa-s-v5-op "v.maskz" (xa-v5-arg (nth 2 x) 'v512-f32 op env fs) (xa-air-rt-s-expr (nth 1 x) 'i64 env fs))))
+      ((and (fx>= id 90) (fx<= id 93) (fx= n 2))
+       (cons (case id (91 'f64) (92 'i64) (else 'f32))
+         (list 'xa-s-v5-red id (xa-v5-arg (nth 1 x) (case id (91 'v512-f64) (92 'v512-int) (else 'v512-f32)) op env fs))))
+      ((and (or (fx= id 96) (fx= id 97)) (fx= n 1))
+       (cons 'bool (list 'and (list '!= (list 'xa-s-call-leaf-sync (xa-s3-v512-probe-nm)) 0)
+                     (list 'cpu-has (if (fx= id 96) 'avx512vl-dq 'avx512-vnni)))))
+      (t (xa-v5-err op "has the wrong number of operands")))))
+
+;; Expand a `v512` store statement into `(list stmt facts exits brk)`: `(OP p [i] v)`, or `(OP k p [i] v)` when masked.
+(def xa-s3-v512-expand-stmt (x env fs brk)
+  (let* ((op (car x)) (n (xa-list-len x)) (id (xa-v5-id op)) (_t (xa-v5-target op env)) (mk (fx>= id 108)) (as (if mk (cddr x) (cdr x)))
+         (_n (if (or (fx= n (if mk 4 3)) (fx= n (if mk 5 4))) t (xa-v5-err op "has the wrong number of operands")))
+         (vty (xa-v5-mem-ty id)) (ix (if (fx= (xa-list-len as) 3) (list (nth 1 as)) nil))
+         (k (if mk (xa-air-rt-s-expr (nth 1 x) 'i64 env fs) nil))
+         (m (xa-v5-mem op vty (car as) ix t env fs))
+         (v (list (xa-v5-arg (nth (fx- (xa-list-len as) 1) as) vty op env fs))))
+    (list (if mk (xa-v5-masked id m vty k v) (xa-v5-full m vty v)) fs nil brk)))
+
+;; Feature bits named by `(attrs ...)` entry `a`: 1 AVX-512, 3 AVX-512 with VNNI, else 0.
+(def xa-s3-v512-attr-bits (a) (cond ((eq a 'avx512) 1) ((eq a 'avx512-vnni) 3) (t 0)))
+
+;; Union of the feature bits that attribute list `as` demands of every caller.
+(def- xa-v5-attrs-bits (as acc) (if (null as) acc (xa-v5-attrs-bits (cdr as) (fxor acc (xa-s3-v512-attr-bits (car as))))))
+
+;; Feature bits that definition tail `tail` (`[(attrs ...)] body...`) demands of every caller.
+(def xa-s3-v512-tail-bits (tail)
+  (if (and (pairp tail) (pairp (car tail)) (eq (car (car tail)) 'attrs) (xa-air-proper-list-p (car tail))) (xa-v5-attrs-bits (cdr (car tail)) 0) 0))
+
+;; Name of the contract attribute with feature bits `bits`.
+(def- xa-v5-bits-nm (bits) (if (fx= bits 1) "avx512" "avx512-vnni"))
+
+;; True when attribute list `as` is non-empty and holds only contract attributes.
+(def- xa-v5-only-bits-p (as) (and (pairp as) (fx> (xa-s3-v512-attr-bits (car as)) 0) (or (null (cdr as)) (xa-v5-only-bits-p (cdr as)))))
+
+;; Split a trailing contract `(attrs avx512 | avx512-vnni)` off extern-leaf form `f`: `(cons form bits)`. Any other form stays
+;; whole with bits 0, so its parser rejects other attributes.
+(def xa-s3-v512-ext-split (f)
+  (let* ((rv (reverse f)) (l (car rv)))
+    (if (and (pairp l) (eq (car l) 'attrs) (xa-air-proper-list-p l) (xa-v5-only-bits-p (cdr l))) (cons (reverse (cdr rv)) (xa-v5-attrs-bits (cdr l) 0))
+      (cons f 0))))
+
+;; Feature bits that top-level form `f` declares: the contract of a leaf definition or of an extern-leaf.
+(def- xa-v5-form-bits (f)
+  (cond ((not (and (pairp f) (xa-air-proper-list-p f))) 0)
+        ((eq (car f) 'extern-leaf) (cdr (xa-s3-v512-ext-split f)))
+        ((and (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6)) (xa-s3-v512-tail-bits (cdr (cdr (cdr (cdr (cdr f)))))))
+        (t 0)))
+
+;; Reject a contract attribute anywhere in `fs` unless the target is x86-64 ELF (`elf-p`) and `--allow-fp-simd` is on, even when
+;; the leaf has no `v512` operation. Returns `forms`.
+(def- xa-v5-gate (fs elf-p allow-fp forms)
+  (if (not (pairp fs)) forms
+    (let ((bits (xa-v5-form-bits (car fs))))
+      (if (or (fx= bits 0) (and elf-p allow-fp)) (xa-v5-gate (cdr fs) elf-p allow-fp forms)
+        (error (cat "freestanding: (attrs " (xa-v5-bits-nm bits) ") on leaf " (str (nth 1 (car fs)))
+                    (if elf-p " requires --allow-fp-simd" " requires an x86-64 ELF target (x86-64-linux or x86-64-none)")))))))
+
+;; Up-front target and flag check of every contract attribute in module `forms`; returns `forms`.
+(def xa-s3-v512-gate-forms (forms isa td allow-fp)
+  (xa-v5-gate forms (and (equal isa "x86-64") (not (xa-tgt-apple-p td)) (not (xa-tgt-coff-p td))) allow-fp forms))
+
+;; True when any symbol in worklist `stk` satisfies the `v512` surface: an operator, a type annotation or a CPU check.
+(def- xa-v5-mentions-p (stk)
+  (if (null stk) nil
+    (let ((x (car stk)))
+      (cond ((pairp x) (xa-v5-mentions-p (cons (car x) (cons (cdr x) (cdr stk)))))
+            ((and (symbolp x) (not (null x)) (or (fx>= (xa-v5-id x) 0) (xa-s3-v512-let-ty-p x))) t)
+            (t (xa-v5-mentions-p (cdr stk)))))))
+
+;; Routine attributes of the leaf with definition tail `tail`: `v512` when it mentions the surface, plus its contract, which
+;; only a freestanding x86-64 ELF compile (static context `sctx`) accepts.
+(def xa-s3-v512-leaf-attrs (tail sctx)
+  (let* ((bits (xa-s3-v512-tail-bits tail))
+         (_t (if (or (fx= bits 0) (xa-v5-elf-p sctx)) t (error (cat "Alien-S: (attrs " (xa-v5-bits-nm bits) ") requires a freestanding x86-64 ELF target")))))
+    (append (if (xa-v5-mentions-p (list tail)) '(v512) nil)
+            (cond ((fx= bits 0) nil) ((fx= bits 1) '(avx512)) (t '(avx512 avx512-vnni))))))
+
+;;; ============================================================================
+;;; 2. Routine-v2 -> AIR-L Lowering
+;;; ============================================================================
+
+;; Byte width of an AIR `(vec ELEM N)` type, and element count of one access of it at `scale` bytes per element.
+(def xa-s3-vec-elems (vty scale) (/ (xa-air-type-bytes vty) scale))
+
+;; Largest index of a `vty` access over `scale`-byte elements whose byte offset, and the whole vector after it, stay below 2^63.
+(def xa-s3-vec-max-ix (vty scale)
+  (- (cond ((= scale 8) 1152921504606846976) ((= scale 4) 2305843009213693952) ((= scale 2) 4611686018427387904) (t 9223372036854775807))
+     (xa-s3-vec-elems vty scale)))
+
+;; Step hook: evaluate the operands of one internal `xa-s-v5-*` expression, or nil for another head.
+(def xa-s3-v512-rt-step (hd form kstk st)
+  (cond
+    ((equal hd "xa-s-v5-mload")
+     (xa-air-rt-eval-args (cons 111 (xa-air-rt-parse-ty (nth 1 form))) (nth 2 form) (cdr (cddr form)) nil kstk st))
+    ((equal hd "xa-s-v5-op") (xa-air-rt-eval-args (cons 112 nil) (nth 1 form) (cddr form) nil kstk st))
+    ((equal hd "xa-s-v5-red") (xa-air-rt-eval-args (cons 113 nil) (nth 1 form) (cddr form) nil kstk st))
+    (t nil)))
+
+;; Step hook for the internal masked-store statement, or nil for another head.
+(def xa-s3-v512-rt-step-stmt (hd form kstk st)
+  (if (equal hd "xa-s-v5-mstore")
+    (xa-air-rt-eval-args (cons 114 (xa-air-rt-parse-ty (nth 1 form))) (nth 2 form) (cdr (cddr form)) t kstk st) nil))
+
+;; `l.isa` kind of a masked load or store with `w`-byte lanes.
+(def- xa-v5-isa-kind (load-p w)
+  (cat (if load-p "x64-v512-mload-" "x64-v512-mstore-") (case w (4 "ps") (8 "pd") (else "b"))))
+
+;; Checked address and mask of a masked access. Slices prove `0 <= i <= len`, that `i * scale` cannot wrap (the unsigned
+;; limit of full-width accesses, which also rejects negative `i`), and that no active lane reaches `len`: `avail = len - i`,
+;; and when `avail < 64` every mask bit at or above it must be clear. Pointers prove non-NULL and a representable index,
+;; like full-width accesses. Returns `(cons (list ptr off mask) st)`.
+(def- xa-v5-maddr (vty ex vals st)
+  (let* ((slice-p (nth 0 ex)) (scale (nth 1 ex)) (w (nth 2 ex))
+         (ptr (car (nth 0 vals))) (lb (car (nth 1 vals))) (ix (car (nth 2 vals))) (k0 (car (nth 3 vals)))
+         (kr (if (fx= w 1) (cons (cons k0 "i64") st)
+               (xa-air-rt-emit1 "vk_" "i64" "l.and" (list k0 (xa-air-iop (if (fx= w 4) 65535 255))) st)))
+         (k (car (car kr)))
+         (sb (fx= scale w)))
+    (if (not slice-p)
+      (let ((ad (xa-air-rt-s-ptr-v128-addr vty scale ptr lb ix (cdr kr)))) (cons (list (car (car ad)) (cdr (car ad)) k) (cdr ad)))
+      (let* ((s1 (xa-air-rt-s-guarded (list (if (fx= scale 1) (list "l.lt" ix (xa-air-iop 0)) (list "l.ugt" ix (xa-air-iop (xa-s3-vec-max-ix vty scale))))
+                                              (list "l.gt" ix lb)) (cdr kr)))
+             (rem (xa-air-rt-emit1 "vr_" "i64" "l.sub" (list lb ix) s1))
+             (av (if sb rem (xa-air-rt-emit1 "vr_" "i64" "l.shr" (list (car (car rem)) (xa-air-iop (if (fx= w 4) 2 3))) (cdr rem))))
+             (hi (xa-air-rt-emit1 "vh_" "i64" "l.shr" (list k (car (car av))) (cdr av)))
+             (in (xa-air-rt-emit1 "vc_" "b1" "l.ult" (list (car (car av)) (xa-air-iop 64)) (cdr hi)))
+             (bad (xa-air-rt-emit1 "vb_" "i64" "l.select" (list (car (car in)) (car (car hi)) (xa-air-iop 0)) (cdr in)))
+             (s2 (xa-air-rt-s-guarded (list (list "l.ne" (car (car bad)) (xa-air-iop 0))) (cdr bad)))
+             (off (if (fx= scale 1) (cons (cons ix "i64") s2)
+                    (xa-air-rt-emit1 "vo_" "i64" "l.shl" (list ix (xa-air-iop (if (fx= scale 4) 2 3))) s2))))
+        (cons (list ptr (car (car off)) k) (cdr off))))))
+
+;; Emit one AIR value `(cons (cons op ty) st)` for binary `op`.
+(def- xa-v5-e2 (ty op a b r) (xa-air-rt-emit1 "vh_" ty op (list (car (car a)) (car (car b))) (cdr r)))
+
+;; Emit lane or half `k` of `v` as type `ty`, continuing from result `r`.
+(def- xa-v5-ext (ty v k r) (xa-air-rt-emit1 "vh_" ty "v.extract" (list (xa-air-top ty) (car (car v)) (xa-air-iop k)) (cdr r)))
+
+;; Emit a zero-cost 128-bit reinterpretation of `v` as `ty`.
+(def- xa-v5-cast (ty v) (xa-air-rt-emit1 "vh_" ty "v.bitcast" (list (xa-air-top ty) (car (car v))) (cdr v)))
+
+;; Emit the lane swap `v.shuf32 v v imm` on a 128-bit `f32` vector.
+(def- xa-v5-swap (v imm) (xa-air-rt-emit1 "vh_" (list 'vec "f32" 4) "v.shuf32" (list (car (car v)) (car (car v)) (xa-air-iop imm)) (cdr v)))
+
+;; Reduce `v` (op id `id`): fold 512 -> 256 -> 128 bits as high op low, then the 128-bit pair swap, then the last two
+;; lanes. This is the order GCC and Clang use for `_mm512_reduce_*`, so results match those builds bit for bit, except that the
+;; payload of a NaN result may differ when several lanes are NaN.
+(def- xa-v5-reduce (id v st)
+  (let* ((ety (case id (91 "f64") (92 "i32") (else "f32"))) (op (if (fx= id 93) "v.max" "v.add"))
+         (q (if (fx= id 91) 2 4)) (y (list 'vec ety (fx* q 2))) (x (list 'vec ety q)) (f4 (list 'vec "f32" 4))
+         (v0 (cons v st)) (h (xa-v5-ext y v0 1 v0)) (l (xa-v5-ext y v0 0 h)) (a (xa-v5-e2 y op h l l))
+         (h2 (xa-v5-ext x a 1 a)) (l2 (xa-v5-ext x a 0 h2)) (b (xa-v5-e2 x op h2 l2 l2)))
+    (if (fx= id 91)
+      (let* ((e0 (xa-v5-ext "f64" b 0 b)) (e1 (xa-v5-ext "f64" b 1 e0))) (xa-v5-e2 "f64" "l.fadd" e0 e1 e1))
+      (let* ((b4 (if (fx= id 92) (xa-v5-cast f4 b) b)) (s0 (xa-v5-swap b4 78)) (s1 (if (fx= id 92) (xa-v5-cast x s0) s0))
+             (c (xa-v5-e2 x op b s1 s1)))
+        (case id
+          (93 (let* ((s2 (xa-v5-swap c 177)) (d (xa-v5-e2 x op c s2 s2))) (xa-v5-ext "f32" d 0 d)))
+          (92 (let* ((e0 (xa-v5-ext "i32" c 0 c)) (e1 (xa-v5-ext "i32" c 1 e0)) (s (xa-v5-e2 "i32" "l.add" e0 e1 e1)))
+                (xa-air-rt-emit1 "vh_" "i64" "l.sext" (list (xa-air-top "i64") (car (car s))) (cdr s))))
+          (else (let* ((e0 (xa-v5-ext "f32" c 0 c)) (e1 (xa-v5-ext "f32" c 1 e0))) (xa-v5-e2 "f32" "l.fadd" e0 e1 e1))))))))
+
+;; Finish hook: emit AIR-L for one internal `xa-s-v5-*` expression; returns `(cons val-pair st)`, or nil.
+(def xa-s3-v512-rt-finish (kind extra vals st)
+  (if (not (and (pairp kind) (numberp (car kind)))) nil
+    (case (car kind)
+      (111 (let ((ad (xa-v5-maddr (cdr kind) extra vals st)))
+             (xa-air-rt-emit1-attrs "vm_" (cdr kind) "l.isa" (car ad) (list (list "isa" (xa-v5-isa-kind t (nth 2 extra)))) (cdr ad))))
+      (112 (xa-air-rt-emit1 "vx_" (cdr (nth 0 vals)) extra (xa-air-wproof-term-idxs vals nil) st))
+      (113 (xa-v5-reduce extra (nth 0 vals) st))
+      (else nil))))
+
+;; Finish hook for the internal masked-store statement; returns the new state, or nil.
+(def xa-s3-v512-rt-finish-stmt (kind extra vals st)
+  (if (not (and (pairp kind) (equal (car kind) 114))) nil
+    (let ((ad (xa-v5-maddr (cdr kind) extra vals st)))
+      (xa-air-rt-emit0-attrs "l.isa" (append (car ad) (list (car (nth 4 vals)))) (list (list "isa" (xa-v5-isa-kind nil (nth 2 extra)))) (cdr ad)))))
+
+;;; ============================================================================
+;;; 3. AIR-L Types, Opcodes & Verification
+;;; ============================================================================
+
+;; Lane class of a 512-bit AIR-L vector type: 0 `i32x16`, 1 `f32x16`, 2 `f64x8`, -1 for any other type.
+(def- xa-v5-tag (ty)
+  (if (and (pairp ty) (eq (car ty) 'vec) (fx= (xa-list-len ty) 3))
+    (let ((es (str (nth 1 ty))) (n (nth 2 ty)))
+      (cond ((and (equal es "i32") (equal n 16)) 0) ((and (equal es "f32") (equal n 16)) 1) ((and (equal es "f64") (equal n 8)) 2) (t -1)))
+    -1))
+
+;; True when `ty` is a 512-bit type of this surface, or a 256-bit half that a reduction makes from one.
+(def xa-s3-v512-air-ty-p (ty)
+  (or (fx>= (xa-v5-tag ty) 0)
+      (and (pairp ty) (eq (car ty) 'vec) (fx= (xa-air-type-bytes ty) 32) (xa-set-has (str (nth 1 ty)) " f32 f64 i32 "))))
+
+;; True when `op` is an AIR-L opcode that only this surface produces.
+(def xa-s3-v512-air-op-p (op) (or (equal op "v.dpbusd") (equal op "v.maskz")))
+
+;; Descriptor of the AIR-L opcodes of this surface, or nil: `v.dpbusd acc u8 i8`, `v.maskz vec mask`.
+(def xa-s3-v512-air-op-info (op)
+  (cond ((equal op "v.dpbusd") '("l" "op" 3 3 0 0)) ((equal op "v.maskz") '("l" "op" 2 2 0 0)) (t nil)))
+
+;; True when verification rule `xa-s3-v512-air-ok-p` covers `opstr` producing `d0-ty`.
+(def xa-s3-v512-air-rule-p (opstr d0-ty)
+  (or (xa-s3-v512-air-op-p opstr) (and (equal opstr "v.bitcast") (fx>= (xa-v5-tag d0-ty) 0))))
+
+;; True when an instruction covered by `xa-s3-v512-air-rule-p` is well typed.
+(def xa-s3-v512-air-ok-p (opstr d0-ty args valtbl)
+  (let* ((n (xa-list-len args)) (kd (xa-v5-tag d0-ty)) (ty (lambda (i) (if (fx< i n) (xa-air-v-op-type (nth i args) valtbl) nil))))
+    (cond
+      ((equal opstr "v.dpbusd") (and (fx= n 3) (fx= kd 0) (fx= (xa-v5-tag (funcall ty 0)) 0) (fx= (xa-v5-tag (funcall ty 1)) 0) (fx= (xa-v5-tag (funcall ty 2)) 0)))
+      ((equal opstr "v.maskz") (and (fx= n 2) (fx= kd 1) (fx= (xa-v5-tag (funcall ty 0)) 1) (xa-air-v-type-is-p (funcall ty 1) "i64")))
+      (t (and (fx= n 2) (eq (xa-air-v-op-tag (car args)) 'imm-type) (xa-air-type-eq-p d0-ty (nth 1 (car args))) (fx>= (xa-v5-tag (funcall ty 1)) 0))))))
+
+;; Lane byte width of masked `l.isa` kind `kind`, or 0 for another kind.
+(def- xa-v5-isa-w (kind)
+  (cond ((or (equal kind "x64-v512-mload-ps") (equal kind "x64-v512-mstore-ps")) 4)
+        ((or (equal kind "x64-v512-mload-pd") (equal kind "x64-v512-mstore-pd")) 8) ((equal kind "x64-v512-mload-b") 1) (t 0)))
+
+;; True when `kind` names a masked 512-bit memory access.
+(def xa-s3-v512-isa-p (kind) (fx> (xa-v5-isa-w kind) 0))
+
+;; True when masked access kind `kind` is a load.
+(def- xa-v5-isa-load-p (kind) (string-eq-at kind 0 "x64-v512-mload-"))
+
+;; `(arch nargs ndsts extra)` of a masked access: `ptr off mask -> vec`, or `ptr off mask vec`.
+(def xa-s3-v512-isa-info (kind) (if (xa-v5-isa-load-p kind) '("x64" 3 1 "v512") '("x64" 4 0 "v512")))
+
+;; `l.isa` kind of instruction `ins`, or "".
+(def- xa-v5-ins-kind (ins)
+  (let ((ka (xa-air-v-get-attr (xa-air-inst-attrs ins) "isa"))) (if (and (pairp ka) (stringp (cdr ka))) (cdr ka) "")))
+
+;; Verify a masked access: pointer, `i64` offset and mask, and a vector whose lanes match the kind.
+(def xa-s3-v512-check-isa (inst kind valtbl fn-name blk-name errs)
+  (let* ((as (xa-air-inst-args inst)) (ds (xa-air-inst-dsts inst)) (ld (xa-v5-isa-load-p kind)) (w (xa-v5-isa-w kind))
+         (vty (cond (ld (if (and (pairp ds) (null (cdr ds))) (xa-air-v-param-type (car ds)) nil))
+                    ((fx= (xa-list-len as) 4) (xa-air-v-op-type (nth 3 as) valtbl)) (t nil))))
+    (if (and (fx= (xa-list-len as) (if ld 3 4)) (or ld (null ds)) (fx= (xa-v5-tag vty) (case w (4 1) (8 2) (else 0)))
+             (xa-air-v-type-is-p (xa-air-v-op-type (nth 0 as) valtbl) "ptr") (xa-air-v-type-is-p (xa-air-v-op-type (nth 1 as) valtbl) "i64")
+             (xa-air-v-type-is-p (xa-air-v-op-type (nth 2 as) valtbl) "i64"))
+      errs
+      (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat kind ": bad operand")))))
+
+;;; ============================================================================
+;;; 4. x86-64 Lowering
+;;; ============================================================================
+
+;; Registers a masked access clobbers besides scratch `r11`: `rax` holds a second address part when both are spilled.
+;; Other `l.isa` kinds keep `dflt`.
+(def xa-s3-v512-isa-clobbers (ins dflt)
+  (if (and (pairp dflt) (equal (str (xa-air-inst-op ins)) "l.isa") (xa-s3-v512-isa-p (xa-v5-ins-kind ins))) '("rax" "flags") dflt))
+
+;; Address `base + off` as `(list base-reg disp st)`: a register and an `i32`, else summed into `r11`. The base is never
+;; `rbp` or `rsp`, so a frame buffer address is materialized and no pass mistakes a masked store for a full slot write.
+(def- xa-v5-addr (op-b op-o loc-map vmap fr data-map st)
+  (let* ((bg (xa-be-x64-sel-op-gpr op-b loc-map vmap fr)) (og (xa-be-x64-sel-op-gpr op-o loc-map vmap fr))
+         (im (if (and (eq (xa-air-v-op-tag op-o) 'imm-i) (xa-be-x64-i32-fits (xa-air-v-op-arg1 op-o))) (xa-air-v-op-arg1 op-o) nil))
+         (b-ok (and (fx>= bg 0) (not (fx= bg 4)) (not (fx= bg 5)))))
+    (cond
+      ((not (null im)) (if b-ok (list bg im st) (list 11 im (xa-be-x64-load-op-gpr op-b 11 loc-map vmap fr nil data-map st))))
+      ((and b-ok (fx>= og 0)) (list 11 0 (xa-be-x64-emit (list 148 11 bg og 0 0) st)))
+      (b-ok (list 11 0 (->> (xa-be-x64-load-op-gpr op-o 11 loc-map vmap fr nil data-map st) (xa-be-x64-emit (list 23 11 bg)))))
+      ((fx>= og 0) (list 11 0 (->> (xa-be-x64-load-op-gpr op-b 11 loc-map vmap fr nil data-map st) (xa-be-x64-emit (list 23 11 og)))))
+      (t (list 11 0 (->> (xa-be-x64-load-op-gpr op-b 11 loc-map vmap fr nil data-map st)
+                      (xa-be-x64-load-op-gpr op-o 0 loc-map vmap fr nil data-map) (xa-be-x64-emit (list 23 11 0))))))))
+
+;; Emit `kmovw`/`kmovq k1, mask` for a `w`-byte-lane operation.
+(def- xa-v5-kmov (op-k w loc-map vmap fr data-map st)
+  (let ((kg (xa-be-x64-sel-op-gpr op-k loc-map vmap fr)))
+    (if (fx>= kg 0) (xa-be-x64-emit (list 464 kg w) st)
+      (->> (xa-be-x64-load-op-gpr op-k 11 loc-map vmap fr nil data-map st) (xa-be-x64-emit (list 464 11 w))))))
+
+;; Lower a masked load or store: the mask moves to `k1` first, so `r11` is free for the address.
+(def xa-s3-v512-x64-isa (kind dsts args loc-map vmap fr data-map st)
+  (let* ((ld (xa-v5-isa-load-p kind)) (w (xa-v5-isa-w kind))
+         (x (if ld (xa-be-x64-op-xmm-id (xa-be-x64-vreg-loc (xa-air-v-dst-name (car dsts)) loc-map vmap fr)) (xa-be-x64-v-op-xid (nth 3 args) loc-map vmap fr)))
+         (_x (if (fx>= x 0) t (error (cat "x64 SIMD: " kind " needs a register-resident vector"))))
+         (ad (xa-v5-addr (nth 0 args) (nth 1 args) loc-map vmap fr data-map (xa-v5-kmov (nth 2 args) w loc-map vmap fr data-map st))))
+    (xa-be-x64-emit (if ld (list 465 x (nth 0 ad) (nth 1 ad) w) (list 466 (nth 0 ad) (nth 1 ad) x w)) (nth 2 ad))))
+
+;; Register-resident lowering of `v.dpbusd`, `v.maskz` and 512-bit `v.bitcast`, or nil for another operation or a
+;; spilled vector. `vpdpbusd` accumulates in place; when the destination already holds a factor, scratch `xmm15` does.
+(def xa-s3-v512-x64-fast (opstr args d0-xloc d0-ty loc-map vmap fr data-map st)
+  (if (not (xa-s3-v512-air-rule-p opstr d0-ty)) nil
+    (let ((dx (xa-be-x64-op-xmm-id d0-xloc)) (ax (xa-be-x64-v-op-xid (nth (if (equal opstr "v.bitcast") 1 0) args) loc-map vmap fr)))
+      (cond
+        ((or (fx< dx 0) (fx< ax 0)) nil)
+        ((equal opstr "v.bitcast") (if (fx= dx ax) st (xa-be-x64-emit (list 295 dx ax) st)))
+        ((equal opstr "v.maskz") (xa-be-x64-emit (list 467 dx ax 4) (xa-v5-kmov (nth 1 args) 4 loc-map vmap fr data-map st)))
+        (t
+         (let ((ux (xa-be-x64-v-op-xid (nth 1 args) loc-map vmap fr)) (sx (xa-be-x64-v-op-xid (nth 2 args) loc-map vmap fr)))
+           (cond
+             ((or (fx< ux 0) (fx< sx 0)) nil)
+             ((fx= dx ax) (xa-be-x64-emit (list 468 dx ux sx) st))
+             ((and (not (fx= dx ux)) (not (fx= dx sx))) (->> st (xa-be-x64-emit (list 295 dx ax)) (xa-be-x64-emit (list 468 dx ux sx))))
+             ((not (xa-be-x64-xmm-free-p fr 15)) nil)
+             (t (->> st (xa-be-x64-emit (list 295 15 ax)) (xa-be-x64-emit (list 468 15 ux sx)) (xa-be-x64-emit (list 295 dx 15)))))))))))
+
+;; True when an MIR instruction with opcode `op` is an encoding only this surface emits.
+(def xa-s3-v512-mir-op-p (op) (and (fx>= op 464) (fx<= op 468)))
+
+;; True when MIR instruction `ins` is one of the 512-bit and 256-bit instructions this surface lowers to.
+(def xa-s3-v512-mir-ok-p (ins)
+  (let ((op (car ins)))
+    (case op
+      ((105 108 112 113 123 129 164 258 259 291 292 293 294 295 296 297 298 301 302 303 304 305 306 307 308 309 310 311 312 313
+        315 316 317 318 325 326 327 328 329 330 332 333 334 342 343 344 345 408 409 464 465 466 467 468) t)
+      ((210 211) (let ((k (nth 6 ins))) (and (numberp k) (fx>= k 4) (fx<= k 6))))
+      (else nil))))
+
+;; Shape check of a new MIR instruction: registers in range, displacement in `i32`, width 1, 4 or 8 where present.
+(def xa-s3-v512-mir-shape-p (ins)
+  (let* ((n (xa-list-len ins)) (op (car ins)) (r (lambda (i) (xa-be-x64-chk-reg-p (nth i ins)))) (w (nth (fx- n 1) ins))
+         (w-ok (or (equal w 1) (equal w 4) (equal w 8))))
+    (case op
+      (464 (and (fx= n 3) (funcall r 1) w-ok))
+      (465 (and (fx= n 5) (funcall r 1) (funcall r 2) (numberp (nth 3 ins)) (xa-be-x64-i32-fits (nth 3 ins)) w-ok))
+      (466 (and (fx= n 5) (funcall r 1) (numberp (nth 2 ins)) (xa-be-x64-i32-fits (nth 2 ins)) (funcall r 3) w-ok))
+      (467 (and (fx= n 4) (funcall r 1) (funcall r 2) (equal w 4)))
+      (else (and (fx= n 4) (funcall r 1) (funcall r 2) (funcall r 3))))))
+
+;;; ============================================================================
+;;; 5. Wide-Vector Spilling
+;;; ============================================================================
+;;; The allocator keeps a wide value in one register for its whole life or not at all, and only a register-resident one
+;;; has a lowering. Each round rewrites every value it could not place: the definition stores to a stack buffer, each use
+;;; reloads into a fresh short-lived name, and a spilled block parameter becomes a store on each incoming edge.
+
+;; True when `ty` is wider than the 128 bits that ordinary spill slots hold.
+(def- xa-v5-wide-p (ty) (and (pairp ty) (fx> (xa-air-type-bytes ty) 16)))
+
+;; Assign a buffer offset to every wide value of `ks` whose location is not a vector register.
+(def- xa-v5-sp-slots (ks valtbl vmap loc-map off m)
+  (if (null ks) (cons m off)
+    (let* ((ty (nth 1 (get valtbl (car ks)))) (vid (if (xa-v5-wide-p ty) (xa-air-ra-vmap-get vmap (car ks)) nil))
+           (loc (if (null vid) nil (get loc-map vid))))
+      (if (or (null loc) (stringp loc)) (xa-v5-sp-slots (cdr ks) valtbl vmap loc-map off m)
+        (xa-v5-sp-slots (cdr ks) valtbl vmap loc-map (fx+ off 64) (put m (car ks) (cons off ty)))))))
+
+;; Name of the `i`-th fresh value of round `rd`.
+(def- xa-v5-sp-nm (rd i) (cat "v5s" (str rd) "_" (str i)))
+
+;; AIR operand of the round's stack buffer.
+(def- xa-v5-sp-buf (rd) (xa-air-vop (cat "v5s" (str rd) "_buf")))
+
+;; Reload of spilled `(off . ty)` into `nm`, and store of operand `v` to it.
+(def- xa-v5-sp-load (rd e nm) (xa-air-mk-inst (list (list nm (cdr e))) "v.load" (list (xa-air-top (cdr e)) (xa-v5-sp-buf rd) (xa-air-iop (car e))) nil nil nil))
+(def- xa-v5-sp-store (rd e v) (xa-air-mk-i0 "v.store" (list (xa-air-top (cdr e)) (xa-v5-sp-buf rd) (xa-air-iop (car e)) v)))
+
+;; Reload the spilled operands of `as`: returns `(list new-args-rev insts-rev next-id)`, loading each value once.
+(def- xa-v5-sp-args (as m rd i seen acc is)
+  (if (null as) (list acc is i)
+    (let* ((a (car as)) (nm (if (eq (xa-air-v-op-tag a) 'var) (xa-air-v-op-arg1 a) nil)) (e (if (null nm) nil (get m nm))))
+      (cond
+        ((null e) (xa-v5-sp-args (cdr as) m rd i seen (cons a acc) is))
+        ((has seen nm) (xa-v5-sp-args (cdr as) m rd i seen (cons (get seen nm) acc) is))
+        (t (let ((v (xa-air-vop (xa-v5-sp-nm rd i))))
+             (xa-v5-sp-args (cdr as) m rd (fx+ i 1) (put seen nm v) (cons v acc) (cons (xa-v5-sp-load rd e (xa-v5-sp-nm rd i)) is))))))))
+
+;; Rename spilled results of `ds`: returns `(list new-dsts-rev stores-rev next-id)`.
+(def- xa-v5-sp-dsts (ds m rd i acc is)
+  (if (null ds) (list acc is i)
+    (let* ((d (car ds)) (e (get m (xa-air-v-dst-name d))))
+      (if (null e) (xa-v5-sp-dsts (cdr ds) m rd i (cons d acc) is)
+        (xa-v5-sp-dsts (cdr ds) m rd (fx+ i 1) (cons (cons (xa-v5-sp-nm rd i) (cdr d)) acc)
+          (cons (xa-v5-sp-store rd e (xa-air-vop (xa-v5-sp-nm rd i))) is))))))
+
+;; Rewrite instructions `iv[j..n)` onto reversed `acc`; returns `(cons acc next-id)`.
+(def- xa-v5-sp-insts (iv j n m rd i acc)
+  (if (fx>= j n) (cons acc i)
+    (let* ((ins (vec-ref iv j)) (ar (xa-v5-sp-args (xa-air-inst-args ins) m rd i (map) nil nil))
+           (dr (xa-v5-sp-dsts (xa-air-inst-dsts ins) m rd (nth 2 ar) nil nil)))
+      (xa-v5-sp-insts iv (fx+ j 1) n m rd (nth 2 dr)
+        (if (and (null (nth 1 ar)) (null (nth 1 dr))) (cons ins acc)
+          (append (nth 1 dr)
+            (cons (xa-air-mk-inst (reverse (nth 0 dr)) (xa-air-inst-op ins) (reverse (nth 0 ar)) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+              (append (nth 1 ar) acc))))))))
+
+;; Split the arguments `as` of an edge to parameters `ps`: `(list kept-args-rev ((slot . arg) ...))`.
+(def- xa-v5-sp-edge-split (ps as m keep sts)
+  (if (or (null ps) (null as)) (list keep sts)
+    (let ((e (get m (xa-air-v-param-name (car ps)))))
+      (cond ((null e) (xa-v5-sp-edge-split (cdr ps) (cdr as) m (cons (car as) keep) sts))
+            ((equal (car as) (xa-air-vop (xa-air-v-param-name (car ps)))) (xa-v5-sp-edge-split (cdr ps) (cdr as) m keep sts))
+            (t (xa-v5-sp-edge-split (cdr ps) (cdr as) m keep (cons (cons e (car as)) sts)))))))
+
+;; Store the reloaded edge values `vs` to the slots of `sts`.
+(def- xa-v5-sp-edge-stores (rd sts vs acc)
+  (if (null sts) acc (xa-v5-sp-edge-stores rd (cdr sts) (cdr vs) (cons (xa-v5-sp-store rd (car (car sts)) (car vs)) acc))))
+
+;; Second elements of the pairs `xs`.
+(def- xa-v5-cdrs (xs acc) (if (null xs) (reverse acc) (xa-v5-cdrs (cdr xs) (cons (cdr (car xs)) acc))))
+
+;; Rewrite edge `br` to block parameters `ps`: `(list new-br insts-rev next-id)`. Every value is reloaded before any slot
+;; is written, so parameters that swap values stay correct.
+(def- xa-v5-sp-edge (br ps m rd i)
+  (let* ((sp (xa-v5-sp-edge-split ps (nth 2 br) m nil nil)) (sts (nth 1 sp))
+         (ar (xa-v5-sp-args (append (reverse (nth 0 sp)) (xa-v5-cdrs sts nil)) m rd i (map) nil nil)) (vals (reverse (nth 0 ar))) (nk (xa-list-len (nth 0 sp))))
+    (list (xa-air-bref (nth 1 br) (xa-v5-take vals nk nil)) (xa-v5-sp-edge-stores rd sts (xa-v5-drop vals nk) (nth 1 ar)) (nth 2 ar))))
+
+;; First `n` elements of `xs`, and `xs` without them.
+(def- xa-v5-take (xs n acc) (if (or (fx<= n 0) (null xs)) (reverse acc) (xa-v5-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+(def- xa-v5-drop (xs n) (if (or (fx<= n 0) (null xs)) xs (xa-v5-drop (cdr xs) (fx- n 1))))
+
+;; Rewrite the edges of a conditional branch, each needing instructions going through its own block; returns
+;; `(list new-args-rev new-blocks next-id)`.
+(def- xa-v5-sp-br (as blocks bi m rd i acc nbs)
+  (if (null as) (list acc nbs i)
+    (let ((a (car as)))
+      (if (not (eq (xa-air-v-op-tag a) 'blk-ref)) (xa-v5-sp-br (cdr as) blocks bi m rd i (cons a acc) nbs)
+        (let ((e (xa-v5-sp-edge a (xa-air-blk-params (vec-ref blocks (get bi (str (nth 1 a))))) m rd i)))
+          (if (null (nth 1 e)) (xa-v5-sp-br (cdr as) blocks bi m rd (nth 2 e) (cons (nth 0 e) acc) nbs)
+            (let ((bn (cat (xa-v5-sp-nm rd (nth 2 e)) "e")))
+              (xa-v5-sp-br (cdr as) blocks bi m rd (fx+ (nth 2 e) 1) (cons (xa-air-bref bn nil) acc)
+                (cons (xa-air-mk-blk -1 bn nil (xa-air-list-to-vec (reverse (nth 1 e))) (xa-air-mk-jmp (nth 0 e)) nil) nbs)))))))))
+
+;; Drop spilled parameters from `ps`.
+(def- xa-v5-sp-params (ps m acc)
+  (if (null ps) (reverse acc) (xa-v5-sp-params (cdr ps) m (if (has m (xa-air-v-param-name (car ps))) acc (cons (car ps) acc)))))
+
+;; Rewrite blocks `b..nb-1`; the entry block first allocates the `sz`-byte buffer.
+(def- xa-v5-sp-blks (blocks b nb bi m rd sz i acc)
+  (if (fx>= b nb) (reverse acc)
+    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)) (as (xa-air-term-args tm))
+           (a0 (if (fx= b 0) (list (xa-air-mk-u1 (nth 1 (xa-v5-sp-buf rd)) "ptr" "l.alloca" (xa-air-iop sz))) nil))
+           (ir (xa-v5-sp-insts iv 0 (vec-len iv) m rd i a0)) (jp (equal (str (xa-air-term-op tm)) "jump"))
+           (jr (if jp (xa-v5-sp-edge (car as) (xa-air-blk-params (vec-ref blocks (get bi (str (nth 1 (car as)))))) m rd (cdr ir)) nil))
+           (br (if jp (list (list (nth 0 jr)) nil (nth 2 jr)) (xa-v5-sp-br as blocks bi m rd (cdr ir) nil nil)))
+           (nb1 (xa-air-mk-blk -1 (xa-air-blk-name blk) (xa-v5-sp-params (xa-air-blk-params blk) m nil)
+                  (xa-air-list-to-vec (reverse (append (if jp (nth 1 jr) nil) (car ir))))
+                  (xa-air-mk-term (xa-air-term-op tm) (reverse (nth 0 br)) (xa-air-term-src tm) (xa-air-term-attrs tm)) (xa-air-blk-attrs blk))))
+      (xa-v5-sp-blks blocks (fx+ b 1) nb bi m rd sz (nth 2 br) (append (nth 1 br) (cons nb1 acc))))))
+
+;; True when `fn` was expanded from a leaf that uses the `v512` surface.
+(def xa-s3-v512-fn-p (fn) (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "v512"))
+
+;; Position of the address in the operands of wide `v.load` / `v.store` `ins`, or -1 when it needs no rewrite: only an
+;; access whose base and offset both lost their registers has no address form.
+(def- xa-v5-mf-pos (ins valtbl vmap loc-map)
+  (let ((op (str (xa-air-inst-op ins))))
+    (if (and (or (equal op "v.load") (equal op "v.store")) (xa-v5-ins-wide-p ins valtbl) (xa-be-x64-wide-inst-bad-p ins valtbl vmap loc-map))
+      (if (eq (xa-air-v-op-tag (car (xa-air-inst-args ins))) 'imm-type) 1 0) -1)))
+
+;; Fold `base + (off << sc)` of access `ins` into one pointer `nm`; returns `(list ins ptr-add [shl])`, last first.
+(def- xa-v5-mf-ins (ins pos nm)
+  (let* ((as (xa-air-inst-args ins)) (st-p (equal (str (xa-air-inst-op ins)) "v.store")) (b (nth pos as)) (o (nth (fx+ pos 1) as))
+         (rest (xa-v5-drop as (fx+ pos 2))) (ext (if st-p (cdr rest) rest)) (sc (xa-be-x64-v-ext-sc ext)) (o2 (cat nm "o")))
+    (append (list (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins)
+                    (append (xa-v5-take as pos nil) (append (list (xa-air-vop nm) (xa-air-iop (xa-be-x64-v-ext-disp ext))) (if st-p (list (car rest)) nil)))
+                    (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+                  (xa-air-mk-inst (list (list nm "ptr")) "l.ptr.add" (list b (if (fx= sc 0) o (xa-air-vop o2))) nil nil nil))
+            (if (fx= sc 0) nil (list (xa-air-mk-inst (list (list o2 "i64")) "l.shl" (list o (xa-air-iop sc)) nil nil nil))))))
+
+;; Apply the address rewrite to every block; returns `(cons blocks count)`.
+(def- xa-v5-mf-blks (blocks b nb iv j rd k valtbl vmap loc-map is acc)
+  (cond
+    ((and (not (null iv)) (fx< j (vec-len iv)))
+     (let* ((ins (vec-ref iv j)) (pos (xa-v5-mf-pos ins valtbl vmap loc-map)))
+       (xa-v5-mf-blks blocks b nb iv (fx+ j 1) rd (if (fx< pos 0) k (fx+ k 1)) valtbl vmap loc-map
+         (if (fx< pos 0) (cons ins is) (append (xa-v5-mf-ins ins pos (cat (xa-v5-sp-nm rd k) "p")) is)) acc)))
+    ((not (null iv))
+     (let ((blk (vec-ref blocks b)))
+       (xa-v5-mf-blks blocks (fx+ b 1) nb nil 0 rd k valtbl vmap loc-map nil
+         (cons (xa-air-mk-blk -1 (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-list-to-vec (reverse is)) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) acc))))
+    ((fx>= b nb) (cons (reverse acc) k))
+    (t (xa-v5-mf-blks blocks b nb (xa-air-blk-insts (vec-ref blocks b)) 0 rd k valtbl vmap loc-map nil acc))))
+
+;; Repeat register allocation `alloc` (a function of the AIR-L function) from its result `r`, spilling until every wide
+;; value has a register and every wide access an address. Rewritten values live across one instruction, so each round
+;; shrinks the pressure that failed.
+(def xa-s3-v512-ra (r alloc rd)
+  (let* ((fn (nth 0 r)) (vt (xa-air-fn-valtbl fn)) (vm (nth 1 (nth 1 r))) (lm (xa-air-ra-res-loc-map (nth 2 r))) (bs (xa-air-fn-blocks fn)) (nb (vec-len bs))
+         (sl (xa-v5-sp-slots (map-keys vt) vt vm lm 0 (map)))
+         (mf (if (fx> (cdr sl) 0) (cons nil 0) (xa-v5-mf-blks bs 0 nb nil 0 rd 0 vt vm lm nil nil))))
+    (cond
+      ((and (fx= (cdr sl) 0) (fx= (cdr mf) 0)) r)
+      ((or (fx>= rd 16) (fx> (cdr sl) 65536)) (error (cat "x64 SIMD: too many live 512-bit values in " (xa-air-fn-name fn))))
+      (t (xa-s3-v512-ra
+           (funcall alloc (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec
+             (if (fx> (cdr sl) 0) (xa-v5-sp-blks bs 0 nb (xa-air-fn-blkidx fn) (car sl) rd (cdr sl) 0 nil) (car mf)))))
+           alloc (fx+ rd 1))))))
+
+;;; ---- Vector registers across calls ----
+;;; `vzeroupper` clears bits 128 and up of every vector register, and the audit below puts one before each call that dirty
+;;; upper lanes reach. In a `v512` function both `v.zeroupper` and every call therefore clobber all vector registers, also
+;;; when the callee's own clobbers are known and spare them, so a live 512-bit value moves to the stack. Hosted code keeps
+;;; its precise model: its `v.zeroupper` follows the last wide use, and the low 128 bits survive the instruction.
+
+;; `ms` with every vector register added to the clobbers of `v.zeroupper` and of each narrowed `call.rt` in `insts`. A call
+;; with its call flag still set already clobbers them all.
+(def- xa-v5-clob-insts (insts j n ms)
+  (if (fx>= j n) ms
+    (let ((op (str (xa-air-inst-op (vec-ref insts j)))) (mi (vec-ref ms j)))
+      (xa-v5-clob-insts insts (fx+ j 1) n
+        (if (or (equal op "v.zeroupper") (and (equal op "call.rt") (fx= (vec-ref mi 4) 0)))
+          (vec-set ms j (vec-set mi 3 (append (vec-ref mi 3)
+            '("xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7" "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14" "xmm15"))))
+          ms)))))
+
+;; Apply `xa-v5-clob-insts` to MIR blocks `mbs`, which mirror AIR `blocks` instruction for instruction.
+(def- xa-v5-clob-blks (blocks b nb mbs)
+  (if (fx>= b nb) mbs
+    (let ((iv (xa-air-blk-insts (vec-ref blocks b))) (mb (vec-ref mbs b)))
+      (xa-v5-clob-blks blocks (fx+ b 1) nb (vec-set mbs b (vec-set mb 4 (xa-v5-clob-insts iv 0 (vec-len iv) (vec-ref mb 4))))))))
+
+;; Vector clobbers of a `v512` function `fn` in its register-allocation input `mir`; any other function keeps `mir`.
+(def xa-s3-v512-ra-clobbers (mir fn)
+  (if (not (xa-s3-v512-fn-p fn)) mir
+    (let ((mfn (nth 0 mir)) (bs (xa-air-fn-blocks fn)))
+      (cons (vec-set mfn 3 (xa-v5-clob-blks bs 0 (vec-len bs) (xa-air-ra-mfn-blks mfn))) (cdr mir)))))
+
+;;; ============================================================================
+;;; 6. CPU-Feature Audit & Upper-State Cleanup
+;;; ============================================================================
+;;; Bit 1 means AVX-512F+BW+DQ+VL is proven, bit 2 AVX-512 VNNI (which always comes with bit 1). A block holds the bits
+;;; that every path to it established: the `avx512` contract of its leaf, or the taken side of a branch on a CPU check.
+
+;; Meet of feature sets `a` and `b`.
+(def- xa-v5-meet (a b) (fxand a b))
+
+;; Feature bits demanded by the contract attributes `attrs` of a leaf.
+(def- xa-v5-fn-bits (attrs) (cond ((xa-air-v-has-attr-p attrs "avx512-vnni") 3) ((xa-air-v-has-attr-p attrs "avx512") 1) (t 0)))
+
+;; Map every branch condition that is a CPU check to its feature bits.
+(def- xa-v5-chks (blocks b nb iv j m)
+  (cond
+    ((and (not (null iv)) (fx< j (vec-len iv)))
+     (let* ((ins (vec-ref iv j)) (a (if (equal (str (xa-air-inst-op ins)) "l.cpu.has") (str (xa-air-v-op-arg1 (car (xa-air-inst-args ins)))) "")))
+       (xa-v5-chks blocks b nb iv (fx+ j 1)
+         (cond ((equal a "avx512vl-dq") (put m (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) 1))
+               ((equal a "avx512-vnni") (put m (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) 3)) (t m)))))
+    ((fx>= b nb) m)
+    (t (xa-v5-chks blocks (fx+ b 1) nb (xa-air-blk-insts (vec-ref blocks b)) 0 m))))
+
+;; Lower the entry set of each edge target in `as` to what the edge guarantees; a CPU check adds its bits on the first
+;; (taken) target. Returns the updated vector, with slot `nb` set when anything changed.
+(def- xa-v5-flow-edges (as bi nb out extra av)
+  (if (null as) av
+    (let ((a (car as)))
+      (if (not (eq (xa-air-v-op-tag a) 'blk-ref)) (xa-v5-flow-edges (cdr as) bi nb out extra av)
+        (let* ((s (get bi (str (nth 1 a)))) (old (vec-ref av s)) (new (xa-v5-meet old (fxor out extra))))
+          (xa-v5-flow-edges (cdr as) bi nb out 0 (if (fx= new old) av (vec-set (vec-set av s new) nb 1))))))))
+
+;; Greatest fixed point of the entry sets; `av[nb]` records a change within a pass.
+(def- xa-v5-flow (blocks b nb bi ck av)
+  (if (fx>= b nb) (if (fx= (vec-ref av nb) 0) av (xa-v5-flow blocks 0 nb bi ck (vec-set av nb 0)))
+    (let* ((tm (xa-air-blk-term (vec-ref blocks b))) (as (xa-air-term-args tm)) (c (if (pairp as) (car as) nil))
+           (x (if (and (equal (str (xa-air-term-op tm)) "br") (eq (xa-air-v-op-tag c) 'var) (has ck (xa-air-v-op-arg1 c))) (get ck (xa-air-v-op-arg1 c)) 0)))
+      (xa-v5-flow blocks (fx+ b 1) nb bi ck (xa-v5-flow-edges as bi nb (vec-ref av b) x av)))))
+
+;; True when any operand or result type in instruction `ins` is wider than 128 bits.
+(def- xa-v5-ins-wide-p (ins valtbl)
+  (or (xa-v5-any-wide-dst-p (xa-air-inst-dsts ins)) (xa-v5-any-wide-arg-p (xa-air-inst-args ins) valtbl)))
+(def- xa-v5-any-wide-dst-p (ds) (cond ((null ds) nil) ((xa-v5-wide-p (xa-air-v-param-type (car ds))) t) (t (xa-v5-any-wide-dst-p (cdr ds)))))
+(def- xa-v5-any-wide-arg-p (as valtbl)
+  (cond ((null as) nil) ((xa-v5-wide-p (if (eq (xa-air-v-op-tag (car as)) 'imm-type) (nth 1 (car as)) (xa-air-v-op-type (car as) valtbl))) t)
+        (t (xa-v5-any-wide-arg-p (cdr as) valtbl))))
+
+;; Feature bits instruction `ins` needs; `cm` maps contract leaves to theirs.
+(def- xa-v5-need (ins valtbl cm)
+  (let ((op (str (xa-air-inst-op ins))))
+    (cond
+      ((equal op "v.dpbusd") 3)
+      ((equal op "call.rt") (let ((c (xa-air-v-callee-name (xa-air-inst-args ins)))) (if (and (stringp c) (has cm c)) (get cm c) 0)))
+      ((xa-v5-ins-wide-p ins valtbl) 1)
+      (t 0))))
+
+;; Fail unless feature set `have` covers `need` in `fn-nm`.
+(def- xa-v5-chk-need (need have fn-nm ins)
+  (if (fx= (fxand need have) need) t
+    (error (cat "freestanding AIR-L audit: " (str (xa-air-inst-op ins)) " in " fn-nm " needs AVX-512" (if (fx= need 3) " VNNI" "")
+                " but no CPU check proves it on every path; branch on (cpu-has-avx512" (if (fx= need 3) "-vnni" "") ") or declare (attrs avx512"
+                (if (fx= need 3) "-vnni" "") ")"))))
+
+;; Audit instructions `iv[j..n)` of a block that holds `have`, inserting `v.zeroupper` before each call reached with dirty
+;; upper lanes. Returns `(cons insts-rev dirty)`.
+(def- xa-v5-aud-insts (iv j n have dirty valtbl cm fn-nm acc)
+  (if (fx>= j n) (cons acc dirty)
+    (let* ((ins (vec-ref iv j)) (need (xa-v5-need ins valtbl cm)) (_n (xa-v5-chk-need need have fn-nm ins)) (call-p (equal (str (xa-air-inst-op ins)) "call.rt")))
+      (xa-v5-aud-insts iv (fx+ j 1) n have (cond (call-p nil) ((fx> need 0) t) (t dirty)) valtbl cm fn-nm
+        (cons ins (if (and call-p dirty) (cons (xa-air-mk-i0 "v.zeroupper" nil) acc) acc))))))
+
+;; Propagate "upper lanes may be dirty" along edges into blocks that still hold AVX-512; other edges clean up instead.
+(def- xa-v5-dirty-edges (as bi nb av dv)
+  (if (null as) dv
+    (let* ((a (car as)) (s (if (eq (xa-air-v-op-tag a) 'blk-ref) (get bi (str (nth 1 a))) -1)))
+      (xa-v5-dirty-edges (cdr as) bi nb av
+        (if (or (fx< s 0) (fx= (vec-ref av s) 0) (fx= (vec-ref dv s) 1)) dv (vec-set (vec-set dv s 1) nb 1))))))
+
+;; Least fixed point of dirty block entries.
+(def- xa-v5-dirty (blocks b nb bi av cm valtbl fn-nm dv)
+  (if (fx>= b nb) (if (fx= (vec-ref dv nb) 0) dv (xa-v5-dirty blocks 0 nb bi av cm valtbl fn-nm (vec-set dv nb 0)))
+    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (r (xa-v5-aud-insts iv 0 (vec-len iv) (vec-ref av b) (fx= (vec-ref dv b) 1) valtbl cm fn-nm nil)))
+      (xa-v5-dirty blocks (fx+ b 1) nb bi av cm valtbl fn-nm
+        (if (cdr r) (xa-v5-dirty-edges (xa-air-term-args (xa-air-blk-term blk)) bi nb av dv) dv)))))
+
+;; Route each branch edge from a dirty block into one without AVX-512 through a `v.zeroupper` block.
+(def- xa-v5-clean-edges (as bi av fn-b i acc nbs)
+  (if (null as) (cons acc nbs)
+    (let ((a (car as)))
+      (if (or (not (eq (xa-air-v-op-tag a) 'blk-ref)) (not (fx= (vec-ref av (get bi (str (nth 1 a)))) 0)))
+        (xa-v5-clean-edges (cdr as) bi av fn-b (fx+ i 1) (cons a acc) nbs)
+        (let ((bn (cat "v5z" (str fn-b) "_" (str i))))
+          (xa-v5-clean-edges (cdr as) bi av fn-b (fx+ i 1) (cons (xa-air-bref bn nil) acc)
+            (cons (xa-air-mk-blk -1 bn nil (vec (xa-air-mk-i0 "v.zeroupper" nil)) (xa-air-mk-jmp a) nil) nbs)))))))
+
+;; Rebuild blocks with `v.zeroupper` before every return, call and exit to code that must also run without AVX-512.
+(def- xa-v5-clean-blks (blocks b nb bi av dv cm valtbl fn-nm acc)
+  (if (fx>= b nb) (reverse acc)
+    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (r (xa-v5-aud-insts iv 0 (vec-len iv) (vec-ref av b) (fx= (vec-ref dv b) 1) valtbl cm fn-nm nil))
+           (tm (xa-air-blk-term blk)) (top (str (xa-air-term-op tm)))
+           (e (if (and (cdr r) (or (equal top "br") (equal top "jump"))) (xa-v5-clean-edges (xa-air-term-args tm) bi av b 0 nil nil) (cons (reverse (xa-air-term-args tm)) nil)))
+           (is (if (and (cdr r) (equal top "ret")) (cons (xa-air-mk-i0 "v.zeroupper" nil) (car r)) (car r))))
+      (xa-v5-clean-blks blocks (fx+ b 1) nb bi av dv cm valtbl fn-nm
+        (append (cdr e)
+          (cons (xa-air-mk-blk -1 (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-list-to-vec (reverse is))
+                  (xa-air-mk-term (xa-air-term-op tm) (reverse (car e)) (xa-air-term-src tm) (xa-air-term-attrs tm)) (xa-air-blk-attrs blk)) acc))))))
+
+;; Map contract leaves of `fns` to the feature bits a caller must prove.
+(def- xa-v5-contracts (fns m)
+  (if (null fns) m
+    (let ((b (xa-v5-fn-bits (xa-air-fn-attrs (car fns))))) (xa-v5-contracts (cdr fns) (if (fx= b 0) m (put m (xa-air-fn-name (car fns)) b))))))
+
+;; Add the contracts of the imported leaves `exts` to `m` under their link symbols.
+(def- xa-v5-ext-contracts (exts m)
+  (if (null exts) m (xa-v5-ext-contracts (cdr exts) (let ((b (xa-s3-v512-ext-bits (car exts)))) (if (fx= b 0) m (put m (nth 1 (car exts)) b))))))
+
+;; Vector of `n` copies of `v` with `v0` first and a trailing 0 change flag.
+(def- xa-v5-seed (n v v0) (vec-set (vec-set (vec-make (fx+ n 1) v) n 0) 0 v0))
+
+;; Audit one function and insert its upper-state cleanup.
+(def- xa-v5-audit-fn (fn cm)
+  (if (and (not (xa-s3-v512-fn-p fn)) (fx= (map-len cm) 0)) fn
+    (let* ((bs (xa-air-fn-blocks fn)) (nb (vec-len bs)) (bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn)) (nm (xa-air-fn-name fn))
+           (av (xa-v5-flow bs 0 nb bi (xa-v5-chks bs 0 nb nil 0 (map)) (xa-v5-seed nb 3 (xa-v5-fn-bits (xa-air-fn-attrs fn)))))
+           (dv (xa-v5-dirty bs 0 nb bi av cm vt nm (xa-v5-seed nb 0 0))))
+      (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-v5-clean-blks bs 0 nb bi av dv cm vt nm nil))))))
+
+;; Audit every function in `fns`.
+(def- xa-v5-audit-fns (fns cm acc) (if (null fns) (reverse acc) (xa-v5-audit-fns (cdr fns) cm (cons (xa-v5-audit-fn (car fns) cm) acc))))
+
+;; Fail unless every 512-bit operation and contract call in final module `m` is guarded, calls to imported leaves `exts`
+;; included; returns `m` with upper-state cleanup.
+(def xa-s3-v512-audit-mod (m exts)
+  (let ((cm (xa-v5-ext-contracts exts (xa-v5-contracts (xa-air-mod-funcs m) (map)))))
+    (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (xa-v5-audit-fns (xa-air-mod-funcs m) cm nil) (xa-air-mod-attrs m))))
+;;; ============================================================================
+;;; 7. One-Time CPU Detection
+;;; ============================================================================
+;;; A module that calls a CPU check gets one private leaf, `xa_cpu_x64_probe`, and three private `.bss` words. The first
+;;; call runs CPUID and XGETBV and records the answers; later calls return at once. On Linux, `ALIEN_NO_AVX512=1` in the
+;;; environment (read through a weak reference to `environ`, so static links without libc still resolve) reports no
+;;; AVX-512. The leaf is a fixed instruction sequence that `alien-ir-verify` compares with its own copy.
+
+;; MIR name of the private probe leaf.
+(def xa-s3-v512-probe-nm () "xa_cpu_x64_probe")
+
+;; True when expression `e` (or a binding pair `((x (cpu-has-avx512)))`) contains a zero-arg CPU check call.
+(def- xa-v5-has-chk-expr-p (e)
+  (cond
+    ((not (pairp e)) nil)
+    ((and (null (cdr e)) (symbolp (car e)) (let ((id (xa-v5-id (car e)))) (or (fx= id 96) (fx= id 97)))) t)
+    ((and (pairp (car e)) (xa-v5-has-chk-expr-p (car e))) t)
+    (t (xa-v5-has-chk-list-p (cdr e)))))
+
+;; True when any element in expression list `xs` contains a CPU check call.
+(def- xa-v5-has-chk-list-p (xs)
+  (cond
+    ((not (pairp xs)) nil)
+    ((xa-v5-has-chk-expr-p (car xs)) t)
+    (t (xa-v5-has-chk-list-p (cdr xs)))))
+
+;; True when any `def`/`def-` body in source `forms` calls a CPU check (ignoring parameter lists and non-call headers).
+(def- xa-v5-has-chk-p (forms)
+  (if (null forms) nil
+    (let ((f (car forms)))
+      (if (and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6)
+               (xa-v5-has-chk-list-p (cdr (cdr (cdr (cdr (cdr f)))))))
+        t
+        (xa-v5-has-chk-p (cdr forms))))))
+
+;; Gate CPU checks on the target and output kind; returns nil, or the environment mode `'env` (Linux) or `'none`.
+(def xa-s3-v512-probe-mode (forms isa okind tname flat-p)
+  (cond
+    ((not (xa-v5-has-chk-p forms)) nil)
+    ((not (and (equal isa "x86-64") (eq okind 'elf))) (error "freestanding: cpu-has-avx512 requires an x86-64 ELF target (x86-64-linux or x86-64-none)"))
+    (flat-p (error "freestanding: cpu-has-avx512 requires --out-obj (it records the answer in private .bss words)"))
+    ((fx>= (string-find tname "linux" 0) 0) 'env)
+    (t 'none)))
+
+;; Private static records of the probe, numbered from `i`: ready flag, AVX-512, AVX-512 VNNI and, on Linux, `environ`.
+(def xa-s3-v512-probe-recs (mode i mk)
+  (append
+    (list (funcall mk "xa_cpu_ready" ".bss" i) (funcall mk "xa_has_avx512" ".bss" (fx+ i 1)) (funcall mk "xa_has_avx512_vnni" ".bss" (fx+ i 2)))
+    (if (eq mode 'env) (list (funcall mk "xa_environ" "*weak*" (fx+ i 3))) nil)))
+
+;; True when static record `r` names a weak external symbol instead of storage.
+(def xa-s3-v512-weak-rec-p (r) (equal (vec-ref r 3) "*weak*"))
+
+;; Static records of `rs` that own storage.
+(def xa-s3-v512-storage-recs (rs acc)
+  (if (null rs) (reverse acc) (xa-s3-v512-storage-recs (cdr rs) (if (xa-s3-v512-weak-rec-p (car rs)) acc (cons (car rs) acc)))))
+
+;; Append the probe's routine to `routines`. Its body only reads the ready flag; `xa-s3-v512-probe-subst` puts the real
+;; sequence in after compilation. Both write no register but `rax`, so callers' clobber masks hold.
+(def xa-s3-v512-add-probe (routines mode)
+  (if (null mode) routines
+    (append routines
+      (list (list 'routine (xa-s3-v512-probe-nm) nil '-> '(i64) '(attrs noguard no-tc noinline)
+              '(ret (load i64 (i64->ptr (sym-addr "xsd_xa_cpu_ready")) 0)))))))
+
+;; Append the probe's leaf metadata to `leaves`.
+(def xa-s3-v512-add-leaf (leaves mode)
+  (if (null mode) leaves (append leaves (list (list (xa-s3-v512-probe-nm) (xa-s3-v512-probe-nm) nil 0 nil t 'i64)))))
+
+;; Compare 8 bytes at `rsi` with those of `rdx`, going to label 2 on a mismatch and advancing `rsi`; `l` is its loop label.
+(def- xa-v5-probe-cmp (l) (list (list 0 l) '(38 0 6 0) '(27 0 2) '(31 0 255) '(6 "ne" 2) '(11 6 1) '(35 2 8) (list 6 "ne" l)))
+
+;; Search `environ` for `ALIEN_NO_AVX512=1`: found goes to label 8 (record nothing), otherwise falls into label 4.
+(def- xa-v5-probe-env ()
+  (append '((15 1 "xsd_xa_environ") (28 1 1) (6 "e" 4) (2 1 1 0) (28 1 1) (6 "e" 4)
+            (0 2) (2 6 1 0) (28 6 6) (6 "e" 4) (11 1 8) (4 2 5714609766954257473))
+    (append (xa-v5-probe-cmp 5) (append '((4 2 4409641090334212447)) (append (xa-v5-probe-cmp 6)
+      '((38 0 6 0) (10 0 49) (6 "ne" 2) (38 0 6 1) (28 0 0) (6 "ne" 2) (8 8)))))))
+
+;; The probe: return when ready; else save every register it uses, apply the override, require CPUID leaf 7, OSXSAVE, AVX,
+;; FMA, enabled ZMM state (XCR0 & 0xE6) and AVX2+AVX512F+DQ+BW+VL, and record AVX-512 and VNNI before setting ready.
+(def xa-s3-v512-probe-mir (mode)
+  (append (list (list 0 (xa-s3-v512-probe-nm)))
+    (append '((15 0 "xsd_xa_cpu_ready") (2 0 0 0) (28 0 0) (6 "e" 1) (21) (0 1) (18 1) (18 2) (18 3) (18 6))
+      (append (if (eq mode 'env) (xa-v5-probe-env) nil)
+        '((0 4) (27 0 0) (103) (10 0 7) (6 "b" 8)
+          (4 0 1) (27 1 1) (103) (31 1 402657280) (10 1 402657280) (6 "ne" 8)
+          (27 1 1) (104) (31 0 230) (10 0 230) (6 "ne" 8)
+          (4 0 7) (27 1 1) (103) (4 2 3221422112) (26 3 2) (22 3 2) (6 "ne" 8)
+          (35 1 11) (31 1 1) (4 2 1)
+          (15 0 "xsd_xa_has_avx512") (3 0 0 2) (15 0 "xsd_xa_has_avx512_vnni") (3 0 0 1)
+          (0 8) (4 2 1) (15 0 "xsd_xa_cpu_ready") (3 0 0 2) (19 6) (19 3) (19 2) (19 1) (4 0 1) (21))))))
+
+;; Replace the probe's compiled body in `prepped` (`(size . mir)` per leaf) with its fixed sequence.
+(def xa-s3-v512-probe-subst (prepped leaves mode acc)
+  (if (null prepped) (reverse acc)
+    (xa-s3-v512-probe-subst (cdr prepped) (cdr leaves) mode
+      (cons (if (and (not (null mode)) (equal (nth 0 (car leaves)) (xa-s3-v512-probe-nm)))
+              (let ((rel (xa-relax-code-chunk (xa-s3-v512-probe-mir mode) 0 0 nil))) (cons (nth 0 rel) (nth 2 rel)))
+              (car prepped)) acc))))
+
+;; Turn each load of a cached CPU flag in MIR `ir` into an address and load of the module's private word, the one form
+;; that object writers and verifiers accept for static storage.
+(def- xa-v5-flag-ir (ir acc)
+  (if (null ir) (reverse acc)
+    (let* ((ins (car ir)) (l (if (fx= (car ins) 16) (nth 2 ins) ""))
+           (w (cond ((equal l "rt_has_avx512vl_dq") "xsd_xa_has_avx512") ((equal l "rt_has_avx512_vnni") "xsd_xa_has_avx512_vnni") (t nil))))
+      (xa-v5-flag-ir (cdr ir) (if (null w) (cons ins acc) (let ((d (nth 1 ins))) (cons (list 2 d d 0) (cons (list 15 d w) acc))))))))
+
+;; Apply `xa-v5-flag-ir` to every leaf when the module has a probe.
+(def xa-s3-v512-flag-irs (irs mode acc)
+  (cond ((null mode) irs) ((null irs) (reverse acc)) (t (xa-s3-v512-flag-irs (cdr irs) mode (cons (xa-v5-flag-ir (car irs) nil) acc)))))
+
+;;; ============================================================================
+;;; 8. Contract Metadata
+;;; ============================================================================
+
+;; Feature bits that defined leaf metadata `lf` or imported leaf metadata `ex` demands of its callers.
+(def xa-s3-v512-leaf-bits (lf) (let ((b (nth 7 lf))) (if (null b) 0 b)))
+(def- xa-s3-v512-ext-bits (ex) (let ((b (nth 8 ex))) (if (null b) 0 b)))
+
+;; Return type `ret-ty` as the link-time signature text spells it for a leaf with contract `bits`: the contract is part of the
+;; `xa_leafsig_*` digest, so an importer that does not declare it cannot link.
+(def xa-s3-v512-sig-ret (ret-ty bits) (if (fx= bits 0) ret-ty (cat (str ret-ty) "|" (xa-v5-bits-nm bits))))
+
+;; Rows `(LABEL bits)` of the contract leaves in `leaves`, onto reversed `acc`: `xfn:` and the name of a defined leaf, or the link
+;; symbol of an imported one (`ext-p`).
+(def- xa-v5-req-rows (leaves ext-p acc)
+  (if (null leaves) acc
+    (let ((b (if ext-p (xa-s3-v512-ext-bits (car leaves)) (xa-s3-v512-leaf-bits (car leaves)))))
+      (xa-v5-req-rows (cdr leaves) ext-p
+        (if (fx= b 0) acc (cons (cat " (" (xa-ir-sexp-esc (if ext-p (nth 1 (car leaves)) (cat "xfn:" (nth 0 (car leaves))))) " " (str b) ")") acc))))))
+
+;; Index of the last `)` in `s[0..i)`.
+(def- xa-v5-last-paren (s i) (if (or (fx<= i 0) (fx= (char-code-at s (fx- i 1)) 41)) (fx- i 1) (xa-v5-last-paren s (fx- i 1))))
+
+;; Add `(cpu-req (LABEL bits) ...)` to MIR dump `mir` when a leaf of `leaves` or an import of `exts` has a contract: as the last
+;; root element, or just before the `(fs-elf-manifest-v1 ...)` element, which must stay last.
+(def xa-s3-v512-mir (mir leaves exts)
+  (let ((rows (bytes-concat (reverse (xa-v5-req-rows exts t (xa-v5-req-rows leaves nil nil))))))
+    (if (equal rows "") mir
+      (let* ((m (string-find mir "(fs-elf-manifest-v1 " 0)) (i (if (fx>= m 0) m (xa-v5-last-paren mir (len mir)))))
+        (cat (sub mir 0 i) "\n(cpu-req" rows ")" (if (fx>= m 0) " " "") (sub mir i (len mir)))))))
+
+;; Comment line that `--emit-header` puts above the prototype of a contract leaf, or "".
+(def xa-s3-v512-hdr-note (lf)
+  (case (xa-s3-v512-leaf-bits lf)
+    (0 "") (1 "/* Requires AVX-512F, BW, DQ and VL: call only after a CPU check. */\n")
+    (else "/* Requires AVX-512F, BW, DQ, VL and VNNI: call only after a CPU check. */\n")))
