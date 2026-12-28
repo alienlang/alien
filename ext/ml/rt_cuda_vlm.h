@@ -29,7 +29,7 @@
  * All GPU launch verbs are stream-ordered and CUDA-Graph capturable once VLM_PREPARE has run.
  *
  * Pure-Alien PTX overlay (rt_cuda_vlm_ptx.h) is emitted at build time by
- * ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_vlm*.aln
+ * ext/ml/kernels/emit_ml_ptx.aln from emit_vlm*.aln
  * (RT_VLM_PTX: 9 kernels, RT_VLM_FLASH_D80_PTX: 2 kernels; PTX 7.0, sm_80+;
  * 0 .local, 0 spills, 0 bytes stack frame on sm_80..sm_103a).
  * ------------------------------------------------------------------------- */

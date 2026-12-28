@@ -699,7 +699,7 @@
          (r3fs (sh/exec-cmd (list alien-bin "--target" (ch/host-target) "--lib" "--freestanding"
                                   "--hidden" "-O2" "--caps" "ffi" "--verify-ir" "--lib-dir" "lib"
                                   "--out-obj" nc-fs-o "--file"
-                                  "ext/ml/kernels/mock_libnccl_fs.aln") ""))
+                                  "ext/ml/kernels/emit_vision_mods/mock_libnccl_fs.aln") ""))
          (r3 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                 "-fPIC" "-shared" "-Iext/ml" "-o" nc-so "ext/ml/mock_libnccl.c" nc-fs-o) "")))
     (check (cat "build mock_libcuda.so: " (at r1 2)) (fx= (at r1 0) 0))

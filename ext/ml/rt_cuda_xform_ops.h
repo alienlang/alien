@@ -17,7 +17,7 @@
  * validation live in freestanding Typed Alien-S (rt_cuda_xform_leaves.aln +
  * rt_w8e_io_ckpt_leaves_c.aln, compiled via build_fs_leaf_obj.aln).
  * Pure-Alien PTX overlay (rt_cuda_xform_ops_ptx.h) is emitted at build time by
- * ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_xform_ops*.aln.
+ * ext/ml/kernels/emit_ml_ptx.aln from emit_xform_ops*.aln.
  * ------------------------------------------------------------------------- */
 
 #include "rt_cuda_bf16_gemv.h"

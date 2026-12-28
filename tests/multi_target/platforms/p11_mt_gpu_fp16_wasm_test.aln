@@ -715,7 +715,7 @@
            (spv-o (cat gen-dir "/vulkan_spirv_leaves.o"))
            (el (if (fx= (nth 0 em) 0)
                  (p11-run (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln" "--quoted-def" "xa-vulkan-spirv-leaves-src"
+                                "--src" "ext/ml/kernels/emit_vision_mods/vulkan_spirv_leaves.aln" "--quoted-def" "xa-vulkan-spirv-leaves-src"
                                 "--out" spv-o "--alien" "build/alien" "--verifier" "build/alien-ir-verify"))
                  em))
            (vkops-o (cat gen-dir "/rt_vulkan_ops_leaves.o"))

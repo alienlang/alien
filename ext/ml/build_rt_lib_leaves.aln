@@ -7,6 +7,7 @@
 ;;; --caps ffi --verify-ir into --out-dir <dir>, rejecting symlinked output dirs/targets and
 ;;; publishing exclusively staged objects via atomic sys-rename.
 
+(import devtools.mod_path :as mp)
 (import fs_safe :as fs-safe)
 (import sh :as sh)
 (import str :as s)
@@ -403,6 +404,21 @@
                      (maybe-file-sha256 ar))))
     (s/bytes-to-hex (sha256 (string-join parts ":")))))
 
+;; First topic folder of kdir among entries es that also holds file, as a path to that file, or nil.
+(def- topic-twin ((kdir str) (file str) (es (list str))) -> (? str) !fs-ro
+  (if (null es) nil
+    (let ((p (sh/path-join kdir (cat (car es) "/" file))))
+      (if (and (mp/topic-p (car es)) (sys-lstat p)) p (topic-twin kdir file (cdr es))))))
+
+;; Path of leaf source name in the kernel directory kdir or in one of its topic folders. Returns the direct path when
+;; there is no such file, so the caller reports it. Raises on a symlink or on two files with that name. Module lookup lets
+;; a direct file win over a topic file with the same extension, so that pair is refused here.
+(def- leaf-source ((kdir str) (name str)) -> str !fs-ro
+  (let* ((rel (mp/locate-in kdir name))
+         (src (sh/path-join kdir rel))
+         (twin (if (and (equal (mp/flat-path rel) rel) (sys-lstat src)) (topic-twin kdir rel (sys-readdir kdir)) nil)))
+    (if twin (error (cat "Module error: two files hold the same module: " src " and " twin)) src)))
+
 ;; Refuse non-regular siblings even on a warm W3A archive hit.
 (def- w3a-part-sha ((dir str) (name str)) -> str !fs-ro
   (let ((p (sh/path-join dir name)))
@@ -659,7 +675,7 @@
 ;; Verifies that imported helper modules for leaf under kdir are non-symlink regular files (S_IFREG).
 (def- check-leaf-imports! ((kdir str) (leaf str)) -> bool (!io !fs-ro)
   (if (equal leaf "mock_libcuda_fs")
-    (let* ((dep (sh/path-join kdir "mock_libcuda_drv_fs.aln"))
+    (let* ((dep (leaf-source kdir "mock_libcuda_drv_fs.aln"))
            (st (sys-lstat dep)))
       (if (or (null st) (symlink-stat-p st) (not (reg-stat-p st)))
         (progn
@@ -767,7 +783,7 @@
                                 (progn (print-err (cat "build_rt_lib_leaves: " (cdr bt))) 1))
                                ((and (check-leaf-imports! kdir only-leaf)
                                      (compile-leaf! alien lib-dir out-dir (cdr bt)
-                                                    (sh/path-join kdir (cat only-leaf ".aln"))
+                                                    (leaf-source kdir (cat only-leaf ".aln"))
                                                     (sh/path-join out-dir (cat only-leaf ".o"))))
                                 0)
                                (t 1)))

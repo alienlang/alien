@@ -1733,7 +1733,7 @@
                                  "-o" cu-so cu-o (sh/path-join tmpdir "mock_libcuda_fs.o") cu-shim) ""))
          (_c2 (assert-true (cat "link cu_f.so: " (at rc2 2)) (fx= (at rc2 0) 0)))
          (rc3fs (sh/exec-cmd (list alien-bin "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
-                                   "--lib-dir" "lib" "--out-obj" nc-fs-o "--file" "ext/ml/kernels/mock_libnccl_fs.aln") ""))
+                                   "--lib-dir" "lib" "--out-obj" nc-fs-o "--file" "ext/ml/kernels/emit_vision_mods/mock_libnccl_fs.aln") ""))
          (_c3fs (assert-true (cat "compile mock_nc_fs.o: " (at rc3fs 2)) (fx= (at rc3fs 0) 0)))
          (rc3 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-Iext/ml" "-DncclGroupEnd=mock_base_ncclGroupEnd" "-c" "-o" nc-o "ext/ml/mock_libnccl.c") ""))
          (_c3 (assert-true (cat "compile nc_f.o: " (at rc3 2)) (fx= (at rc3 0) 0)))

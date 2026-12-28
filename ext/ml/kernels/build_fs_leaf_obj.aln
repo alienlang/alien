@@ -1619,7 +1619,7 @@
 (def- w4-b1-leaf-specs ((sel str)) -> (list (list str))
   (let* ((want-all (or (equal sel "w4-batch1") (equal sel "w4-batch1-spirv") (equal sel "w2+w4")))
          (spv (if (or (equal sel "spirv") (equal sel "w4-batch1-spirv"))
-                (list (list "ext/ml/kernels/vulkan_spirv_leaves.aln" "xa-vulkan-spirv-leaves-src" "vulkan_spirv_leaves.o"))
+                (list (list "ext/ml/kernels/emit_vision_mods/vulkan_spirv_leaves.aln" "xa-vulkan-spirv-leaves-src" "vulkan_spirv_leaves.o"))
                 nil))
          (a-specs (if (w4a-selected-p sel)
                     (list (list "ext/ml/kernels/rt_cuda_graph_leaves.aln"

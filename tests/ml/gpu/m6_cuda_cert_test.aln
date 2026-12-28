@@ -1279,7 +1279,7 @@
   (let* ((nccl-fs-o (sh/path-join tmpdir "mock_libnccl_fs.o"))
          (alien-bin (if (sh/exec-p "build/alien") "build/alien" "alien"))
          (fs-r (sh/exec-cmd (list alien-bin "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
-                                  "--lib-dir" "lib" "--out-obj" nccl-fs-o "--file" "ext/ml/kernels/mock_libnccl_fs.aln") ""))
+                                  "--lib-dir" "lib" "--out-obj" nccl-fs-o "--file" "ext/ml/kernels/emit_vision_mods/mock_libnccl_fs.aln") ""))
          (_fsok (assert-eq (cat "build mock NCCL fs: " (at fs-r 2)) 0 (at fs-r 0)))
          (nccl-so (sh/path-join tmpdir "mock_libnccl.so"))
          (cc (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"

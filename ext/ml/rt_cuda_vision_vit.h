@@ -30,7 +30,7 @@
  * All launch verbs are stream-ordered and CUDA-Graph capturable once VITF_PREPARE has run.
  *
  * Pure-Alien PTX overlay (rt_cuda_vision_vit_ptx.h) is emitted at build time by
- * ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_vision_vit*.aln
+ * ext/ml/kernels/emit_ml_ptx.aln from emit_vision_vit*.aln
  * (PTX 7.0, sm_80+; 0 .local, 0 spills, 0 bytes stack frame on sm_80/sm_90a/sm_100a/sm_103a).
  * ------------------------------------------------------------------------- */
 
