@@ -1,0 +1,98 @@
+;;; Oracle support for the original test facade.
+
+(module bench_g4.bridge_mods.oracle
+  (export check-oracle)
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx Out StrList chk ctx-dir ctx-node has-text need pass shell src work))
+  (import bench_g4_core :as core)
+  (import games_bench_checks :as ck)
+  (import games_bench_json :as js)
+
+  ;; ---- Statistics against the former program ----
+
+  ;; Node program that prints random cases as [edits, bridge output, G4B record, compile times, G4A record]. percentile
+  ;; and both records are the code of the former program. Values repeat, sit on the limits or tie when rounded.
+  (def- oracle-source () -> str
+    (string-join
+      (list "let seed = 20261225;"
+            "const rand = (n) => (seed = (seed * 48271) % 2147483647) % n;"
+            "const NR = 'not-reached (> 250 ms)';"
+            "function percentile(sorted, p, totalSubmitted) {"
+            "  const rank = Math.ceil((p / 100) * totalSubmitted) - 1;"
+            "  if (rank < 0) return sorted[0] ?? NR;"
+            "  if (rank >= sorted.length) return NR;"
+            "  return Number(sorted[rank].toFixed(3));"
+            "}"
+            "const edges = [16.67, 16.670000000000005, 25, 25.000000000000004, 250, 249.9995, 0, 5e-324, 1e-7, 1.0005];"
+            "const draws = [() => rand(2 ** 30) / 2 ** 22.1, () => rand(5), () => edges[rand(10)],"
+            "  () => rand(4000) / 2000, () => 16 + rand(1000) / 100];"
+            "const up = (a, b) => a - b;"
+            "const cases = [];"
+            "for (let i = 0; i < 700; i++) {"
+            "  const counts = [1, 2, 3, 4, 5, 6, 7, 11, 19, 20, 21, 40, 60, 99, 100, 101, 999];"
+            "  const submitted = i > 690 ? 10000 : counts[i % 17];"
+            "  const draw = () => draws[i % 5 === 4 ? rand(5) : i % 5]();"
+            "  const all = Array.from({ length: submitted }, () => Math.min(draw(), 250));"
+            "  const n = [submitted, rand(submitted + 1), 0, Math.ceil(submitted / 2), submitted - 1][rand(5)];"
+            "  const applied = all.slice(0, n);"
+            "  const compiled = all.slice(0, n + rand(submitted - n + 1)).map((x) => x / 3);"
+            "  const raw = { runtime: 'Node v1.2.3', submitted, applied_durations: applied, compile_only: compiled,"
+            "    never_applied: submitted - n, livec_wasm_bytes: 1 + rand(1e6), livec_wasm_gzip9_bytes: 1 + rand(1e6) };"
+            "  const text = JSON.stringify(raw);"
+            "  const appliedDurations = [...applied].sort(up);"
+            "  const compileOnly = [...compiled].sort(up);"
+            "  const share = (limit) => Number((applied.filter((x) => x <= limit).length / submitted).toFixed(4));"
+            "  const live = {"
+            "    obs_window_ms: 250.0, submitted_edits: submitted, applied_within_250ms: n,"
+            "    never_applied_count: submitted - n, applied_fraction_16_67ms_all_submitted: share(16.67),"
+            "    applied_fraction_16_67ms_cutoff_cohort: null, applied_fraction_25ms_all_submitted: share(25.0),"
+            "    applied_fraction_250ms_all_submitted: share(250.0), p50_ms: percentile(appliedDurations, 50, submitted),"
+            "    p95_ms: percentile(appliedDurations, 95, submitted),"
+            "    p99_ms: percentile(appliedDurations, 99, submitted),"
+            "    max_applied_ms: n ? Number(appliedDurations[n - 1].toFixed(3)) : NR,"
+            "    livec_compile_p50_ms: compileOnly.length ? percentile(compileOnly, 50, compileOnly.length) : null,"
+            "    livec_wasm_bytes: raw.livec_wasm_bytes, livec_wasm_gzip9_bytes: raw.livec_wasm_gzip9_bytes };"
+            "  const runs = 1 + rand(12);"
+            "  const times = Array.from({ length: runs }, () => 200 + draw() * 3);"
+            "  const sorted = [...times].sort(up);"
+            "  const compile = { opt: '-O2', runs, median_ms: Number(sorted[Math.floor(runs / 2)].toFixed(2)),"
+            "    min_ms: Number(sorted[0].toFixed(2)), max_ms: Number(sorted[runs - 1].toFixed(2)),"
+            "    raw_bytes: 5000, gzip9_bytes: 200 };"
+            "  cases.push([submitted, text, JSON.stringify(live, null, 2), times, JSON.stringify(compile, null, 2)]);"
+            "}"
+            "console.log(JSON.stringify(cases));")
+      "\n"))
+
+  ;; Items of a JSON array.
+  (def- items ((v js/Json)) -> (list js/Json) (match v ((js/JArr xs) xs) (_ (error "not an array"))))
+
+  ;; Number and text of a JSON value.
+  (def- number ((v js/Json)) -> f64 (match v ((js/JNum x) x) (_ (error "not a number"))))
+
+  ;; Extract the text of a JSON value.
+  (def- text-of ((v js/Json)) -> str (match v ((js/JStr s) s) (_ (error "not a text"))))
+
+  ;; Numbers of JSON values.
+  (def- numbers ((vs (list js/Json)) (acc (list f64))) -> (list f64)
+    (if (null vs) (reverse acc) (numbers (cdr vs) (cons (number (car vs)) acc))))
+
+  ;; Compare both records of each case with those of the former program.
+  (def- cases-equal ((cases (list js/Json)) (n i64)) -> bool !io
+    (if (null cases)
+      (chk (fx= n 700) (cat "oracle printed " (str n) " cases"))
+      (let* ((c (items (car cases)))
+             (o (need (core/parse-observation (f64->int (number (car c))) (text-of (nth 1 c)))))
+             (live (js/pretty (core/live-json o)))
+             (compiled (js/pretty (core/compile-json "-O2" (numbers (items (nth 3 c)) nil) (ck/make-size 5000.0 200.0)))))
+        (and (chk (equal live (text-of (nth 2 c))) (cat "G4B record differs: got " live ", want " (text-of (nth 2 c))))
+             (chk (equal compiled (text-of (nth 4 c)))
+                  (cat "G4A record differs: got " compiled ", want " (text-of (nth 4 c))))
+             (cases-equal (cdr cases) (fx+ n 1))))))
+
+  ;; Records of random observations.
+  (def check-oracle ((c Ctx)) -> bool (!io !fs-ro !exec)
+    (let ((r (sh/exec-timeout 120 nil (list (ctx-node c) "-e" (oracle-source)) "")))
+      (and (chk (fx= (at r 0) 0) (cat "oracle: " (at r 2)))
+           (cases-equal (items (need (js/decode (at r 1)))) 0)
+           (pass "700 random observations give the records of the former program"))))
+)

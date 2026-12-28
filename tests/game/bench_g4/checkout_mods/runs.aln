@@ -1,0 +1,63 @@
+;;; Runs support for the original test facade.
+
+(module bench_g4.checkout_mods.runs
+  (export quoted run-env run-argv run-elf run-unpriv-elf expected-log out-of with-impostor)
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx EnvPairs Out StrList chk ctx-elf ctx-fake ctx-node ctx-unpriv fake has-text need shell src swap-all work))
+
+  ;; Shell word that stands for s, so that a path may hold spaces and quotes.
+  (def quoted ((s str)) -> str (cat "'" (swap-all s "'" "'\\''" 0) "'"))
+
+  ;; Environment of a stand-in run: only the stand-in tools, the stand-in TMPDIR and no inherited settings.
+  (def run-env ((c Ctx) (more EnvPairs)) -> EnvPairs
+    (let (((base EnvPairs)
+            (list (cons "PATH" (fake c "bin")) (cons "TMPDIR" (fake c "tmp")) (cons "ALIEN_SCRIPT_PATH" nil)
+                  (cons "NODE_BIN" nil) (cons "G4_LOG" (fake c "calls")))))
+      (append base more)))
+
+  ;; Empty both logs, then run a program from dir under a time limit.
+  (def run-argv ((c Ctx) (dir str) (more EnvPairs) (argv StrList)) -> Out (!fs !exec)
+    (progn
+      (write-file (fake c "log") "")
+      (write-file (fake c "calls") "")
+      (sh/exec-in-dir dir (run-env c more) (append (list "timeout" "-k" "5" "--" "120") argv) "")))
+
+  ;; Run the compiled benchmark.
+  (def run-elf ((c Ctx) (dir str) (more EnvPairs) (args StrList)) -> Out (!fs !exec)
+    (run-argv c dir more (cons (ctx-elf c) args)))
+
+  ;; Run the compiled benchmark without root capabilities when running as root.
+  (def run-unpriv-elf ((c Ctx) (dir str) (more EnvPairs) (args StrList)) -> Out (!fs !exec)
+    (run-argv c dir more (append (ctx-unpriv c) (cons (ctx-elf c) args))))
+
+  ;; ---- Commands and start directories ----
+
+  ;; Commands of a full run, with OUT for the compiled file.
+  (def expected-log ((c Ctx)) -> str
+    (let* ((node (fake c "bin/node bench/games/bench_g4.mjs "))
+           (level (lambda ((opt str)) -> str
+                    (let ((line (cat (ctx-fake c) " C unset alien --target wasm32-web " opt " --lib --strict-types "
+                                     "--wasm-compact --wasm-strip --wasm-no-eh --wasm-min-pages 16 --wasm-max-pages 512 "
+                                     "--lib-dir lib --file "
+                                     (fake c "examples/games/saucer_breaker/saucer_breaker_wasm.aln")
+                                     " --out-obj OUT\n")))
+                      (cat line line line line line node "sizes OUT\n")))))
+      (cat (funcall level "-O1") (funcall level "-O2") node
+           "g4b build/games/saucer_breaker.wasm build/games/alien_games_livec.wasm 100\n")))
+
+  ;; Path that the first command of the log compiled into.
+  (def out-of ((log str)) -> str
+    (let ((from (fx+ (string-find log "--out-obj " 0) 10))) (sub log from (string-find log "\n" from))))
+
+  ;; ---- Files ----
+
+  ;; Put an impostor in place of a file while the benchmark runs, then restore the file.
+  (def with-impostor ((c Ctx) (name str) (kind str) (args StrList)) -> Out (!io !fs !fs-ro !exec)
+    (let* ((path (fake c name)) (saved (work c "saved")))
+      (if (not (shell (cat "mv \"$1\" \"$3\"; " kind) (list path (fake c "g4a") saved))) (error "cannot plant"))
+      (let ((r (run-elf c (ctx-fake c) nil args)))
+        (if (shell "if [ -f \"$1\" ] && [ ! -L \"$1\" ]; then exit 1; fi; rm -rf \"$1\"; mv \"$2\" \"$1\""
+                   (list path saved))
+          r
+          (error (cat "impostor was replaced: " name " after " kind))))))
+)

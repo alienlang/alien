@@ -1,0 +1,78 @@
+;;; Reports support for the original test facade.
+
+(module bench_g4.checkout_mods.reports
+  (export digest expect-pass clean-p expect-fail expect-early)
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx EnvPairs Out StrList chk ctx-elf ctx-fake ctx-node ctx-unpriv fake has-text need shell src swap-all work))
+  (import games_bench_checks :as ck)
+  (import games_bench_json :as js)
+  (import games_bench_report :as rp)
+
+  ;; SHA-256 of the call log of the former program with these modules: 553 calls with all arguments.
+  (def- calls-digest () -> str "2a01c83b0657e48356ee95c7c11fa011922358603cd21bdfba2a8f6f54395e76")
+
+  ;; G4B record that the former program wrote with these modules, up to the end of the report.
+  (def- live-golden () -> str
+    (string-join
+      (list "  \"g4b_agmp_live_mutation\": {"
+            "    \"obs_window_ms\": 250,"
+            "    \"submitted_edits\": 100,"
+            "    \"applied_within_250ms\": 76,"
+            "    \"never_applied_count\": 24,"
+            "    \"applied_fraction_16_67ms_all_submitted\": 0.27,"
+            "    \"applied_fraction_16_67ms_cutoff_cohort\": null,"
+            "    \"applied_fraction_25ms_all_submitted\": 0.48,"
+            "    \"applied_fraction_250ms_all_submitted\": 0.76,"
+            "    \"p50_ms\": 25.543,"
+            "    \"p95_ms\": \"not-reached (> 250 ms)\","
+            "    \"p99_ms\": \"not-reached (> 250 ms)\","
+            "    \"max_applied_ms\": 250,"
+            "    \"livec_compile_p50_ms\": 0.625,"
+            "    \"livec_wasm_bytes\": 20,"
+            "    \"livec_wasm_gzip9_bytes\": 40"
+            "  }"
+            "}\n")
+      "\n"))
+
+  ;; SHA-256 of a file.
+  (def digest ((path str)) -> str !exec
+    (let ((r (sh/exec-cmd (list "sha256sum" "--" path) "")))
+      (if (fx= (at r 0) 0) (sub (at r 1) 0 64) (error (cat "sha256sum: " (at r 2))))))
+
+  ;; The report equals the text that the consolidated runner prints from it, has the golden G4B record, and holds the size
+  ;; of the 13 bytes at both levels.
+  (def- golden-p ((label str) (text str)) -> bool !io
+    (let ((g (need (ck/parse-g4 (need (js/decode text))))) (at-live (string-find text "  \"g4b_agmp" 0))
+          (size "    \"raw_bytes\": 13,\n    \"gzip9_bytes\": 33\n  },\n  \"g4"))
+      (and (chk (equal text (cat (js/pretty (rp/g4-json g)) "\n")) (cat label ": layout differs: " text))
+           (chk (equal (sub text at-live (len text)) (live-golden)) (cat label ": G4B record differs: " text))
+           (chk (and (has-text text (cat size "a_")) (has-text text (cat size "b_"))) (cat label ": G4A sizes: " text)))))
+
+  ;; Require a passing run that made the calls of the former program and left no scratch file. With write, the report file
+  ;; must equal stdout; otherwise it must still be the old one.
+  (def expect-pass ((c Ctx) (label str) (r Out) (write bool)) -> bool (!io !fs !fs-ro !exec)
+    (let ((file (fake c "bench/games/results_g4.json")))
+      (and (chk (fx= (at r 0) 0) (cat label ": rc=" (str (at r 0)) " " (at r 2)))
+           (golden-p label (at r 1))
+           (chk (equal (digest (fake c "calls")) (calls-digest)) (cat label ": calls differ from the former program"))
+           (chk (equal (read-file file) (if write (at r 1) "old")) (cat label ": wrong results_g4.json"))
+           (clean-p c label)
+           (write-file file "old"))))
+
+  ;; True when TMPDIR is empty and the report has no temporary file beside it.
+  (def clean-p ((c Ctx) (label str)) -> bool (!io !fs-ro)
+    (and (chk (null (sys-readdir (fake c "tmp"))) (cat label ": files left in TMPDIR"))
+         (chk (fx= (len (sys-readdir (fake c "bench/games"))) 4) (cat label ": files left beside the report"))))
+
+  ;; Require exit status 1, a message, no stdout, the old report and no scratch file.
+  (def expect-fail ((c Ctx) (label str) (r Out) (want str)) -> bool (!io !fs-ro)
+    (and (chk (and (fx= (at r 0) 1) (equal (at r 1) "") (has-text (at r 2) "[FAIL] bench_g4: ") (has-text (at r 2) want))
+              (cat label ": want rc=1 and '" want "', got rc=" (str (at r 0)) " " (at r 1) (at r 2)))
+         (chk (equal (read-file (fake c "bench/games/results_g4.json")) "old") (cat label ": touched the old report"))
+         (clean-p c label)))
+
+  ;; Like expect-fail, for a run that must fail before it starts any command.
+  (def expect-early ((c Ctx) (label str) (r Out) (want str)) -> bool (!io !fs-ro)
+    (and (expect-fail c label r want)
+         (chk (equal (read-file (fake c "log")) "") (cat label ": commands ran: " (read-file (fake c "log"))))))
+)

@@ -1,0 +1,66 @@
+;;; Parity support for the original test facade.
+
+(module jpeg.parallel_mods.parity
+  (export jpg-enc-par-eq? jpg-dec-par-eq? jpg-batch-par-loop jpg-err-par-loop)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpeg)
+  (import jpeg_enc :as jenc)
+
+  ;; Loops jpeg-encode-opts-par parity across thread counts ts.
+  (def- jpg-enc-par-loop ((im img/Image) (opts jenc/JpegEncOpts) (ref str) (ts (list i64))) -> bool
+    (if (null ts) t
+      (match (jenc/jpeg-encode-opts-par im opts (car ts))
+        ((res/Ok got) (if (equal got ref) (jpg-enc-par-loop im opts ref (cdr ts)) nil))
+        ((res/Err _) nil))))
+
+  ;; Checks jpeg-encode-opts-par wire parity against jpeg-encode-opts across T=1,2,3,4,8,16.
+  (def jpg-enc-par-eq? ((im img/Image) (opts jenc/JpegEncOpts)) -> bool
+    (match (jenc/jpeg-encode-opts im opts)
+      ((res/Err _) nil)
+      ((res/Ok ref) (jpg-enc-par-loop im opts ref (list 1 2 3 4 8 16)))))
+
+  ;; Loops jpeg-decode-par parity across thread counts ts.
+  (def- jpg-dec-par-loop ((bs str) (ref jpeg/JpegDecoded) (ts (list i64))) -> bool
+    (if (null ts) t
+      (match (jpeg/jpeg-decode-par bs (car ts))
+        ((res/Ok got)
+         (if (and (img/image-equal? (jpeg/jpegdecoded-image got) (jpeg/jpegdecoded-image ref))
+                  (fx= (jpeg/jpegdecoded-orientation got) (jpeg/jpegdecoded-orientation ref))
+                  (eq (jpeg/jpegdecoded-subsampling got) (jpeg/jpegdecoded-subsampling ref)))
+           (jpg-dec-par-loop bs ref (cdr ts)) nil))
+        ((res/Err _) nil))))
+
+  ;; Checks jpeg-decode-par pixel parity against jpeg-decode across T=1,2,3,4,8,16.
+  (def jpg-dec-par-eq? ((bs str)) -> bool
+    (match (jpeg/jpeg-decode bs)
+      ((res/Err _) nil)
+      ((res/Ok ref) (jpg-dec-par-loop bs ref (list 1 2 3 4 8 16)))))
+
+  ;; Loops batch JPEG encode/decode parity across thread counts ts.
+  (def jpg-batch-par-loop ((im1 img/Image) (im-odd img/Image) (im-256 img/Image) (im-g img/Image)
+                              (imgs8 (vec img/Image)) (eb-ref (vec str)) (ref3 img/Image) (ts (list i64))) -> bool
+    (if (null ts) t
+      (let* ((t1 (car ts))
+             (eo (match (jenc/jpeg-encode-batch-par (vec) 75 t1) ((res/Ok v) (fx= (vec-len v) 0)) ((res/Err _) nil)))
+             (e2 (match (jenc/jpeg-encode-batch-par (vec im-odd im-256) 75 t1)
+                   ((res/Ok v) (and (equal (vec-ref v 0) (vec-ref eb-ref 1)) (equal (vec-ref v 1) (vec-ref eb-ref 3))))
+                   ((res/Err _) nil)))
+             (e3 (match (jenc/jpeg-encode-batch-par (vec im1 im-odd im-g) 75 t1)
+                   ((res/Ok v) (and (fx= (vec-len v) 3) (equal (vec-ref v 2) (vec-ref eb-ref 4))))
+                   ((res/Err _) nil)))
+             (e8 (match (jenc/jpeg-encode-batch-par imgs8 75 t1) ((res/Ok v) (equal v eb-ref)) ((res/Err _) nil)))
+             (d8 (match (jpeg/jpeg-decode-image-batch-par eb-ref t1)
+                   ((res/Ok v) (and (fx= (vec-len v) 8) (fx= (img/image-width (vec-ref v 3)) 256)
+                                    (img/image-equal? (vec-ref v 3) ref3)))
+                   ((res/Err _) nil))))
+        (if (and eo e2 e3 e8 d8) (jpg-batch-par-loop im1 im-odd im-256 im-g imgs8 eb-ref ref3 (cdr ts)) nil))))
+
+  ;; Loops dual-error-order check on JPEG decode batches across thread counts ts.
+  (def jpg-err-par-loop ((dv1 (vec str)) (dv2 (vec str)) (de1 str) (de2 str) (ts (list i64))) -> bool
+    (if (null ts) t
+      (let* ((t1 (car ts))
+             (m1 (match (jpeg/jpeg-decode-batch-par dv1 t1) ((res/Err e) (equal e de1)) ((res/Ok _) nil)))
+             (m2 (match (jpeg/jpeg-decode-batch-par dv2 t1) ((res/Err e) (equal e de2)) ((res/Ok _) nil))))
+        (if (and m1 m2) (jpg-err-par-loop dv1 dv2 de1 de2 (cdr ts)) nil))))
+)

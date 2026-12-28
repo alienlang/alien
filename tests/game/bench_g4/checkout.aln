@@ -2,207 +2,51 @@
 ;;; good, a failed and a refused run must leave.
 
 (module bench_g4.checkout
-  (import games_bench_checks :as ck)
-  (import games_bench_json :as js)
-  (import games_bench_report :as rp)
-  (import sh :as sh)
-  (import bench_g4.support :only (Ctx EnvPairs Out StrList chk ctx-elf ctx-fake ctx-node ctx-unpriv fake
-                                  has-text need shell src swap-all work))
-  (export clean-p digest expect-early expect-fail expect-pass expected-log make-checkout out-of quoted run-argv
-          run-elf run-env run-unpriv-elf with-impostor)
+  (export clean-p digest expect-early expect-fail expect-pass expected-log make-checkout out-of quoted run-argv run-elf run-env run-unpriv-elf with-impostor)
+  (import bench_g4.support :only (Ctx EnvPairs Out StrList))
+  (import bench_g4.checkout_mods.host :as host)
+  (import bench_g4.checkout_mods.runs :as runs)
+  (import bench_g4.checkout_mods.reports :as reports)
 
-  ;; ---- Stand-in checkout ----
+  ;; Forward the original clean-p entry to its topic module.
+  (def clean-p ((c Ctx) (label str)) -> bool (!io !fs-ro) (reports/clean-p c label))
 
-  ;; Game host and live compiler that log every call to $G4_LOG. Each edit takes a planned time on a clock that restarts
-  ;; at every reading. Some edits fail to compile or run, give no output, no frame or an old frame, or take over 250 ms.
-  (def- fake-host () -> str
-    (string-join
-      (list "import fs from 'node:fs';"
-            "let clock = 0, edit = -6, tel = 0;"
-            "const log = (...items) => fs.appendFileSync(process.env.G4_LOG, JSON.stringify(items) + '\\n');"
-            "function now() {"
-            "  if (edit >= 0 || tel === 5) log('now');"
-            "  const time = clock;"
-            "  clock = 0;"
-            "  return time;"
-            "}"
-            "Object.defineProperty(globalThis, 'performance', { value: { now } });"
-            "const times = [16.67, 16.680000000000003, 25, 25.000000000000004, 250, 0, 250.00000000000003, 1.0005,"
-            "  1.0015, 249.9995];"
-            "export const encodeAgin = (input) => { log('agin', input); return ['agin', input]; };"
-            "export class AlienGameHost {"
-            "  constructor(options) { log('host', options); this.params = ['params']; }"
-            "  async boot(bytes, name) { log('boot', bytes.constructor.name, bytes.byteLength, name); }"
-            "  readTelemetry() { return ['telemetry', ++tel]; }"
-            "  async stepAndRender(...args) {"
-            "    log('step', ...args);"
-            "    clock = times[edit] ?? edit * 0.37 + 0.0125;"
-            "    return edit === 28 ? null : { mutatorGen: 100 + edit + (edit === 39 ? 1 : 0) };"
-            "  }"
-            "  destroy() { log('destroy'); }"
-            "}"
-            "export class AgmpLiveEngine {"
-            "  async init(bytes) { log('init', bytes.constructor.name, bytes.byteLength); }"
-            "  async compileSource(source) {"
-            "    edit++;"
-            "    log('compile', source);"
-            "    return { ok: edit % 10 !== 3, compileMs: (((edit + 5) * 7) % 11) / 8 + 0.0005 };"
-            "  }"
-            "  runActive(...args) {"
-            "    log('run', ...args);"
-            "    return { ok: edit % 10 !== 5, agov: edit === 17 ? null : ['agov', edit] };"
-            "  }"
-            "}\n")
-      "\n"))
+  ;; Forward the original digest entry to its topic module.
+  (def digest ((path str)) -> str !exec (reports/digest path))
 
-  ;; SHA-256 of the call log of the former program with these modules: 553 calls with all arguments.
-  (def- calls-digest () -> str "2a01c83b0657e48356ee95c7c11fa011922358603cd21bdfba2a8f6f54395e76")
+  ;; Forward the original expect-early entry to its topic module.
+  (def expect-early ((c Ctx) (label str) (r Out) (want str)) -> bool (!io !fs-ro) (reports/expect-early c label r want))
 
-  ;; G4B record that the former program wrote with these modules, up to the end of the report.
-  (def- live-golden () -> str
-    (string-join
-      (list "  \"g4b_agmp_live_mutation\": {"
-            "    \"obs_window_ms\": 250,"
-            "    \"submitted_edits\": 100,"
-            "    \"applied_within_250ms\": 76,"
-            "    \"never_applied_count\": 24,"
-            "    \"applied_fraction_16_67ms_all_submitted\": 0.27,"
-            "    \"applied_fraction_16_67ms_cutoff_cohort\": null,"
-            "    \"applied_fraction_25ms_all_submitted\": 0.48,"
-            "    \"applied_fraction_250ms_all_submitted\": 0.76,"
-            "    \"p50_ms\": 25.543,"
-            "    \"p95_ms\": \"not-reached (> 250 ms)\","
-            "    \"p99_ms\": \"not-reached (> 250 ms)\","
-            "    \"max_applied_ms\": 250,"
-            "    \"livec_compile_p50_ms\": 0.625,"
-            "    \"livec_wasm_bytes\": 20,"
-            "    \"livec_wasm_gzip9_bytes\": 40"
-            "  }"
-            "}\n")
-      "\n"))
+  ;; Forward the original expect-fail entry to its topic module.
+  (def expect-fail ((c Ctx) (label str) (r Out) (want str)) -> bool (!io !fs-ro) (reports/expect-fail c label r want))
 
-  ;; Shell word that stands for s, so that a path may hold spaces and quotes.
-  (def quoted ((s str)) -> str (cat "'" (swap-all s "'" "'\\''" 0) "'"))
+  ;; Forward the original expect-pass entry to its topic module.
+  (def expect-pass ((c Ctx) (label str) (r Out) (write bool)) -> bool (!io !fs !fs-ro !exec) (reports/expect-pass c label r write))
 
-  ;; Write an executable shell script that knows the stand-in checkout as $ROOT. Its PATH is fixed, because the benchmark
-  ;; gets one with only the stand-ins.
-  (def- script ((c Ctx) (name str) (body str)) -> bool (!io !fs !exec)
-    (let ((path (fake c name)))
-      (write-file path (cat "#!/bin/sh\nPATH=/usr/bin:/bin\nROOT=" (quoted (ctx-fake c)) "\n" body "\n"))
-      (chk (sh/chmod 493 path) (cat "chmod " path))))
+  ;; Forward the original expected-log entry to its topic module.
+  (def expected-log ((c Ctx)) -> str (runs/expected-log c))
 
-  ;; Build a checkout with the real bridge, the fake game modules, a compiler that logs its directory, locale and
-  ;; arguments and writes 13 bytes, and a node that logs its arguments and prints g4b.json instead of live edits when
-  ;; that exists.
-  (def make-checkout ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
-    (and (shell (cat "cd \"$1\" && mkdir -p bench/games/deep build/games ext/game/web bin tmp && : >log && "
-                     "printf abcdefghijklmnopqrst >build/games/alien_games_livec.wasm && "
-                     "printf abcdefghij >build/games/saucer_breaker.wasm && : >bench/games/bench_g4.aln && "
-                     "printf old >bench/games/results_g4.json")
-                (list (ctx-fake c)))
-         (write-file (fake c "bench/games/bench_g4.mjs") (read-file (src c "bench/games/bench_g4.mjs")))
-         (write-file (fake c "ext/game/web/alien_game_host.mjs") (fake-host))
-         (write-file (fake c "ext/game/web/game_mutator_worker.mjs")
-           "export { AgmpLiveEngine } from './alien_game_host.mjs';\n")
-         (script c "build/alien"
-                 (cat "echo \"$(pwd -P) $LC_ALL ${LANGUAGE-unset} alien $*\" >>\"$ROOT/log\"\nfor out; do :; done\n"
-                      "printf abcdefghijklm >\"$out\""))
-         (script c "bin/node"
-                 (cat "echo \"$0 $*\" >>\"$ROOT/log\"\n"
-                      "if [ \"$2\" = g4b ] && [ -e \"$ROOT/g4b.json\" ]; then exec cat \"$ROOT/g4b.json\"; fi\nexec "
-                      (quoted (ctx-node c)) " \"$@\""))))
+  ;; Forward the original make-checkout entry to its topic module.
+  (def make-checkout ((c Ctx)) -> bool (!io !fs !fs-ro !exec) (host/make-checkout c))
 
-  ;; Environment of a stand-in run: only the stand-in tools, the stand-in TMPDIR and no inherited settings.
-  (def run-env ((c Ctx) (more EnvPairs)) -> EnvPairs
-    (let (((base EnvPairs)
-            (list (cons "PATH" (fake c "bin")) (cons "TMPDIR" (fake c "tmp")) (cons "ALIEN_SCRIPT_PATH" nil)
-                  (cons "NODE_BIN" nil) (cons "G4_LOG" (fake c "calls")))))
-      (append base more)))
+  ;; Forward the original out-of entry to its topic module.
+  (def out-of ((log str)) -> str (runs/out-of log))
 
-  ;; Empty both logs, then run a program from dir under a time limit.
-  (def run-argv ((c Ctx) (dir str) (more EnvPairs) (argv StrList)) -> Out (!fs !exec)
-    (progn
-      (write-file (fake c "log") "")
-      (write-file (fake c "calls") "")
-      (sh/exec-in-dir dir (run-env c more) (append (list "timeout" "-k" "5" "--" "120") argv) "")))
+  ;; Forward the original quoted entry to its topic module.
+  (def quoted ((s str)) -> str (runs/quoted s))
 
-  ;; Run the compiled benchmark.
-  (def run-elf ((c Ctx) (dir str) (more EnvPairs) (args StrList)) -> Out (!fs !exec)
-    (run-argv c dir more (cons (ctx-elf c) args)))
+  ;; Forward the original run-argv entry to its topic module.
+  (def run-argv ((c Ctx) (dir str) (more EnvPairs) (argv StrList)) -> Out (!fs !exec) (runs/run-argv c dir more argv))
 
-  ;; Run the compiled benchmark without root capabilities when running as root.
-  (def run-unpriv-elf ((c Ctx) (dir str) (more EnvPairs) (args StrList)) -> Out (!fs !exec)
-    (run-argv c dir more (append (ctx-unpriv c) (cons (ctx-elf c) args))))
+  ;; Forward the original run-elf entry to its topic module.
+  (def run-elf ((c Ctx) (dir str) (more EnvPairs) (args StrList)) -> Out (!fs !exec) (runs/run-elf c dir more args))
 
-  ;; SHA-256 of a file.
-  (def digest ((path str)) -> str !exec
-    (let ((r (sh/exec-cmd (list "sha256sum" "--" path) "")))
-      (if (fx= (at r 0) 0) (sub (at r 1) 0 64) (error (cat "sha256sum: " (at r 2))))))
+  ;; Forward the original run-env entry to its topic module.
+  (def run-env ((c Ctx) (more EnvPairs)) -> EnvPairs (runs/run-env c more))
 
-  ;; The report equals the text that the consolidated runner prints from it, has the golden G4B record, and holds the size
-  ;; of the 13 bytes at both levels.
-  (def- golden-p ((label str) (text str)) -> bool !io
-    (let ((g (need (ck/parse-g4 (need (js/decode text))))) (at-live (string-find text "  \"g4b_agmp" 0))
-          (size "    \"raw_bytes\": 13,\n    \"gzip9_bytes\": 33\n  },\n  \"g4"))
-      (and (chk (equal text (cat (js/pretty (rp/g4-json g)) "\n")) (cat label ": layout differs: " text))
-           (chk (equal (sub text at-live (len text)) (live-golden)) (cat label ": G4B record differs: " text))
-           (chk (and (has-text text (cat size "a_")) (has-text text (cat size "b_"))) (cat label ": G4A sizes: " text)))))
+  ;; Forward the original run-unpriv-elf entry to its topic module.
+  (def run-unpriv-elf ((c Ctx) (dir str) (more EnvPairs) (args StrList)) -> Out (!fs !exec) (runs/run-unpriv-elf c dir more args))
 
-  ;; Require a passing run that made the calls of the former program and left no scratch file. With write, the report file
-  ;; must equal stdout; otherwise it must still be the old one.
-  (def expect-pass ((c Ctx) (label str) (r Out) (write bool)) -> bool (!io !fs !fs-ro !exec)
-    (let ((file (fake c "bench/games/results_g4.json")))
-      (and (chk (fx= (at r 0) 0) (cat label ": rc=" (str (at r 0)) " " (at r 2)))
-           (golden-p label (at r 1))
-           (chk (equal (digest (fake c "calls")) (calls-digest)) (cat label ": calls differ from the former program"))
-           (chk (equal (read-file file) (if write (at r 1) "old")) (cat label ": wrong results_g4.json"))
-           (clean-p c label)
-           (write-file file "old"))))
-
-  ;; True when TMPDIR is empty and the report has no temporary file beside it.
-  (def clean-p ((c Ctx) (label str)) -> bool (!io !fs-ro)
-    (and (chk (null (sys-readdir (fake c "tmp"))) (cat label ": files left in TMPDIR"))
-         (chk (fx= (len (sys-readdir (fake c "bench/games"))) 4) (cat label ": files left beside the report"))))
-
-  ;; Require exit status 1, a message, no stdout, the old report and no scratch file.
-  (def expect-fail ((c Ctx) (label str) (r Out) (want str)) -> bool (!io !fs-ro)
-    (and (chk (and (fx= (at r 0) 1) (equal (at r 1) "") (has-text (at r 2) "[FAIL] bench_g4: ") (has-text (at r 2) want))
-              (cat label ": want rc=1 and '" want "', got rc=" (str (at r 0)) " " (at r 1) (at r 2)))
-         (chk (equal (read-file (fake c "bench/games/results_g4.json")) "old") (cat label ": touched the old report"))
-         (clean-p c label)))
-
-  ;; Like expect-fail, for a run that must fail before it starts any command.
-  (def expect-early ((c Ctx) (label str) (r Out) (want str)) -> bool (!io !fs-ro)
-    (and (expect-fail c label r want)
-         (chk (equal (read-file (fake c "log")) "") (cat label ": commands ran: " (read-file (fake c "log"))))))
-
-  ;; ---- Commands and start directories ----
-
-  ;; Commands of a full run, with OUT for the compiled file.
-  (def expected-log ((c Ctx)) -> str
-    (let* ((node (fake c "bin/node bench/games/bench_g4.mjs "))
-           (level (lambda ((opt str)) -> str
-                    (let ((line (cat (ctx-fake c) " C unset alien --target wasm32-web " opt " --lib --strict-types "
-                                     "--wasm-compact --wasm-strip --wasm-no-eh --wasm-min-pages 16 --wasm-max-pages 512 "
-                                     "--lib-dir lib --file "
-                                     (fake c "examples/games/saucer_breaker/saucer_breaker_wasm.aln")
-                                     " --out-obj OUT\n")))
-                      (cat line line line line line node "sizes OUT\n")))))
-      (cat (funcall level "-O1") (funcall level "-O2") node
-           "g4b build/games/saucer_breaker.wasm build/games/alien_games_livec.wasm 100\n")))
-
-  ;; Path that the first command of the log compiled into.
-  (def out-of ((log str)) -> str
-    (let ((from (fx+ (string-find log "--out-obj " 0) 10))) (sub log from (string-find log "\n" from))))
-
-  ;; ---- Files ----
-
-  ;; Put an impostor in place of a file while the benchmark runs, then restore the file.
-  (def with-impostor ((c Ctx) (name str) (kind str) (args StrList)) -> Out (!io !fs !fs-ro !exec)
-    (let* ((path (fake c name)) (saved (work c "saved")))
-      (if (not (shell (cat "mv \"$1\" \"$3\"; " kind) (list path (fake c "g4a") saved))) (error "cannot plant"))
-      (let ((r (run-elf c (ctx-fake c) nil args)))
-        (if (shell "if [ -f \"$1\" ] && [ ! -L \"$1\" ]; then exit 1; fi; rm -rf \"$1\"; mv \"$2\" \"$1\""
-                   (list path saved))
-          r
-          (error (cat "impostor was replaced: " name " after " kind)))))))
+  ;; Forward the original with-impostor entry to its topic module.
+  (def with-impostor ((c Ctx) (name str) (kind str) (args StrList)) -> Out (!io !fs !fs-ro !exec) (runs/with-impostor c name kind args))
+)

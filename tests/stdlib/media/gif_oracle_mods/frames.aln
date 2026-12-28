@@ -1,0 +1,42 @@
+;;; Frames support for the original test facade.
+
+(module gif_oracle_mods.frames
+  (export ok alien-gif-digest synth-frame)
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import image :as img)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import crypto :as crypto)
+
+  ;; Unwraps a fixture Result where the construction parameters are valid by construction.
+  (def (ok a) ((r (res/Result a str))) -> a
+    (match r ((res/Ok x) x) ((res/Err e) (error e))))
+
+  ;; Appends each composited RGBA frame's SHA-256 digest to verify frame order and every pixel byte.
+  (def- add-frame-hash ((acc str) (frame gif/GifFrame)) -> str
+    (cat acc (sha256 (c/u8-string (img/image-bytes (gif/gifframe-image frame))))))
+
+  ;; Computes "<sha256-of-frame-hashes> <frame-count> <loop-count>" matching the Go compositor.
+  (def alien-gif-digest ((data str)) -> (res/Result str str)
+    (match (gif/gif-decode-fold data (c/codec-default-limits) "" add-frame-hash)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ans)
+       (res/Ok (cat (crypto/sha256-hex (car ans)) " " (str (fxshr (len (car ans)) 5)) " " (str (cdr ans)))))))
+
+  ;; Fills a deterministic synthetic RGBA8 test frame for Alien->Go round-trip checks.
+  (def- fill-frame ((i i64) (n i64) (seed i64) (trans bool) (out !u8-vec)) -> u8-vec
+    (if (fx= i n) out
+      (let* ((o (fxshl i 2))
+             (r (fxand (fx+ (fx* i 17) (fx* seed 31)) 255))
+             (g (fxand (fx+ (fx* i 29) (fx* seed 13)) 255))
+             (b (fxand (fx+ (fx* i 43) (fx* seed 7)) 255))
+             (a (if (and trans (fx= (fxand (fx+ i seed) 7) 0)) 0 255))
+             (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24))))))
+        (fill-frame (fx+ i 1) n seed trans (c/put-rgba out o px)))))
+
+  ;; Constructs a deterministic RGBA8 image of dimensions w x h.
+  (def synth-frame ((w i64) (h i64) (seed i64) (trans bool)) -> img/Image
+    (ok (img/image-make w h 4 8 (fill-frame 0 (fx* w h) seed trans (u8-vec-make (fx* (fx* w h) 4) 0)))))
+)

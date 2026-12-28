@@ -1,0 +1,80 @@
+;;; Host support for the original test facade.
+
+(module bench_g4.checkout_mods.host
+  (export make-checkout)
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx EnvPairs Out StrList chk ctx-elf ctx-fake ctx-node ctx-unpriv fake has-text need shell src swap-all work))
+  (import bench_g4.checkout_mods.runs :only (quoted))
+
+  ;; ---- Stand-in checkout ----
+
+  ;; Game host and live compiler that log every call to $G4_LOG. Each edit takes a planned time on a clock that restarts
+  ;; at every reading. Some edits fail to compile or run, give no output, no frame or an old frame, or take over 250 ms.
+  (def- fake-host () -> str
+    (string-join
+      (list "import fs from 'node:fs';"
+            "let clock = 0, edit = -6, tel = 0;"
+            "const log = (...items) => fs.appendFileSync(process.env.G4_LOG, JSON.stringify(items) + '\\n');"
+            "function now() {"
+            "  if (edit >= 0 || tel === 5) log('now');"
+            "  const time = clock;"
+            "  clock = 0;"
+            "  return time;"
+            "}"
+            "Object.defineProperty(globalThis, 'performance', { value: { now } });"
+            "const times = [16.67, 16.680000000000003, 25, 25.000000000000004, 250, 0, 250.00000000000003, 1.0005,"
+            "  1.0015, 249.9995];"
+            "export const encodeAgin = (input) => { log('agin', input); return ['agin', input]; };"
+            "export class AlienGameHost {"
+            "  constructor(options) { log('host', options); this.params = ['params']; }"
+            "  async boot(bytes, name) { log('boot', bytes.constructor.name, bytes.byteLength, name); }"
+            "  readTelemetry() { return ['telemetry', ++tel]; }"
+            "  async stepAndRender(...args) {"
+            "    log('step', ...args);"
+            "    clock = times[edit] ?? edit * 0.37 + 0.0125;"
+            "    return edit === 28 ? null : { mutatorGen: 100 + edit + (edit === 39 ? 1 : 0) };"
+            "  }"
+            "  destroy() { log('destroy'); }"
+            "}"
+            "export class AgmpLiveEngine {"
+            "  async init(bytes) { log('init', bytes.constructor.name, bytes.byteLength); }"
+            "  async compileSource(source) {"
+            "    edit++;"
+            "    log('compile', source);"
+            "    return { ok: edit % 10 !== 3, compileMs: (((edit + 5) * 7) % 11) / 8 + 0.0005 };"
+            "  }"
+            "  runActive(...args) {"
+            "    log('run', ...args);"
+            "    return { ok: edit % 10 !== 5, agov: edit === 17 ? null : ['agov', edit] };"
+            "  }"
+            "}\n")
+      "\n"))
+
+  ;; Write an executable shell script that knows the stand-in checkout as $ROOT. Its PATH is fixed, because the benchmark
+  ;; gets one with only the stand-ins.
+  (def- script ((c Ctx) (name str) (body str)) -> bool (!io !fs !exec)
+    (let ((path (fake c name)))
+      (write-file path (cat "#!/bin/sh\nPATH=/usr/bin:/bin\nROOT=" (quoted (ctx-fake c)) "\n" body "\n"))
+      (chk (sh/chmod 493 path) (cat "chmod " path))))
+
+  ;; Build a checkout with the real bridge, the fake game modules, a compiler that logs its directory, locale and
+  ;; arguments and writes 13 bytes, and a node that logs its arguments and prints g4b.json instead of live edits when
+  ;; that exists.
+  (def make-checkout ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (and (shell (cat "cd \"$1\" && mkdir -p bench/games/deep build/games ext/game/web bin tmp && : >log && "
+                     "printf abcdefghijklmnopqrst >build/games/alien_games_livec.wasm && "
+                     "printf abcdefghij >build/games/saucer_breaker.wasm && : >bench/games/bench_g4.aln && "
+                     "printf old >bench/games/results_g4.json")
+                (list (ctx-fake c)))
+         (write-file (fake c "bench/games/bench_g4.mjs") (read-file (src c "bench/games/bench_g4.mjs")))
+         (write-file (fake c "ext/game/web/alien_game_host.mjs") (fake-host))
+         (write-file (fake c "ext/game/web/game_mutator_worker.mjs")
+           "export { AgmpLiveEngine } from './alien_game_host.mjs';\n")
+         (script c "build/alien"
+                 (cat "echo \"$(pwd -P) $LC_ALL ${LANGUAGE-unset} alien $*\" >>\"$ROOT/log\"\nfor out; do :; done\n"
+                      "printf abcdefghijklm >\"$out\""))
+         (script c "bin/node"
+                 (cat "echo \"$0 $*\" >>\"$ROOT/log\"\n"
+                      "if [ \"$2\" = g4b ] && [ -e \"$ROOT/g4b.json\" ]; then exec cat \"$ROOT/g4b.json\"; fi\nexec "
+                      (quoted (ctx-node c)) " \"$@\""))))
+)
