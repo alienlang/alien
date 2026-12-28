@@ -110,8 +110,9 @@
          (eff (not (null (member name (effect-suites)))))
          (cli (not (null (member name (cli-suites)))))
          (fpath (sh/path-join root (cat "tests/audio_rt/" name)))
-         ;; Suites in folders import the shared helpers of tests/audio_rt/.
-         (libs (list "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt")))
+         ;; Suites in folders import the shared helpers of tests/audio_rt/, and linux_rt_test the periodic harness.
+         (libs (list "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt")
+                     "--lib-dir" (sh/path-join root "ext/audio_rt/linux")))
          (base-cmd (if cli
                      (append (list (sh/path-join root "build/alien-run") "--no-cache") (append libs (list fpath)))
                      (append (cons (sh/path-join root "build/alien") libs) (list "--file" fpath "--run" "main" "-O2"))))

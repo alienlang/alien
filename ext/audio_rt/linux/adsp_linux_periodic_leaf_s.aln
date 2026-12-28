@@ -97,6 +97,29 @@
     (field-put! adsp_periodic_sample_t rc sample 0 (bit-and rc 4294967295))
     (return 0)))
 
+;; Fold `buf[0..n)` into the 64-bit FNV-1a hash at `hash` and the largest magnitude at `peak`, where the last NaN word
+;; wins. This is `adsp_s_sh_fnv1a_f32` with the hash updated in memory, so a hosted caller never has to box it.
+(def adsp_s_periodic_hash ((hash (ptr u64 mut)) (buf (ptr u32)) (n i64) (peak (ptr u32 mut))) -> i64
+  (if (or (ptr-null? hash) (ptr-null? buf) (ptr-null? peak) (<= n 0)) (return -1))
+  (let ((h i64 (ptr-load-u64 hash 0)) (pk i64 (ptr-load-u32 peak 0)) (i i64 0))
+    (while (< i n)
+      (let* ((w i64 (ptr-load-u32 buf i)) (ab i64 (bit-and w 2147483647))
+             (pk_ab i64 (bit-and pk 2147483647)))
+        (if (> ab 2139095040)
+          (set! pk w)
+          (if (<= pk_ab 2139095040)
+            (if (and (!= (bit-and pk 2147483648) 0) (!= pk_ab 0))
+              (set! pk ab)
+              (if (> ab pk_ab) (set! pk ab)))))
+        (set! h (* (bit-xor h (bit-and w 255)) 1099511628211))
+        (set! h (* (bit-xor h (bit-and (shr w 8) 255)) 1099511628211))
+        (set! h (* (bit-xor h (bit-and (shr w 16) 255)) 1099511628211))
+        (set! h (* (bit-xor h (bit-and (shr w 24) 255)) 1099511628211)))
+      (set! i (+ i 1)))
+    (ptr-put-u64! hash 0 h)
+    (ptr-put-u32! peak 0 pk)
+    (return 0)))
+
 ;; Exact 128-bit cumulative period offset in ns with unsigned u64 overflow rejection; returns 0 or -1.
 (def adsp_s_sh_period_off ((sr i64) (frames i64) (p_ns_ov i64) (idx i64) (out_ns (ptr u64 mut))) -> i64
   (if (ptr-null? out_ns) (return -1))

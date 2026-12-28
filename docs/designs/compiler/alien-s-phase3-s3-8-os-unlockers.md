@@ -1094,14 +1094,16 @@ One file here needs nothing from S3-8, and it stays C on purpose.
 
 ### 12.3 Audio
 
-**Deletable after S3-8a with S3-1, 19 files and `3,672` lines:**
+**Deletable after S3-8a with S3-1, 17 files and `3,322` lines:**
 
 - `android/`: `adsp_aaudio.h` (210), `adsp_aaudio_core.c` (352), `adsp_aaudio_duplex.c` (290), `adsp_aaudio_duplex.h`
   (166), and `adsp_aaudio_host.c` (158). The host delegates request validation, buffer sizing, and retry decisions
   to Typed Alien-S. The C adapter owns the AAudio SDK calls and callback wiring.
 - `apple/`: `adsp_auv3.h` (316), `adsp_auv3_render_c.c` (318), `adsp_coreaudio.h` (173), `adsp_coreaudio_core.c`
   (265), `adsp_coreaudio_duplex.c` (196), `adsp_coreaudio_duplex.h` (99), and `adsp_coreaudio_host.c` (218).
-- `linux/`: `adsp_linux_periodic.c` (266) and `adsp_linux_periodic.h` (84).
+- `linux/`: nothing. The periodic harness was here, but it is a development tool rather than a stream host, so it
+  moved to hosted Alien ([`adsp_linux_periodic.aln`](../../../ext/audio_rt/linux/adsp_linux_periodic.aln)), which
+  already has C function-pointer calls and threads.
 - `native/`: `adsp_os_media_gate.c` (155) and `adsp_os_media_gate.h` (165). The leaf headers that used to sit
   here are gone already, because each build generates them with `--emit-header` beside the object it links.
 - Shared headers: `adsp_abi.h` (109), plus `adsp_fp_a64.h` (64) and `adsp_oracle_x64.h` (68), which also need S3-8d
@@ -1130,8 +1132,8 @@ Conditions:
   the render function's own dependencies, but the host no longer depends on the application doing so.
 - The host files call AAudio, CoreAudio, and pthread through `extern-c`. Each needs a run on its real platform before
   the C version is deleted.
-- `adsp_linux_periodic.c` has an optional RTSan annotation with no Alien-S form. That lane must keep working from a
-  test-only wrapper, or the file stays.
+- The hosted route doesn't extend to the other files. A hosted module carries a garbage-collected runtime, which must
+  not run on an AAudio, CoreAudio or plugin host's audio thread, and `call-c-fn` is rejected under `--freestanding`.
 
 **Also need Typed Alien-S objects for Windows x64, 10 files and `2,698` lines:**
 

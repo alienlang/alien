@@ -1,7 +1,7 @@
 ;;; tests/audio_rt/linux_rt_test.aln -- end-to-end tests for examples/audio_rt/emit_kernel.aln (including
 ;;; standalone Lean certificate verification), the Linux LD_PRELOAD RT-safety interposer
 ;;; (ext/audio_rt/linux/adsp_rt_interpose.c), the Linux periodic harness
-;;; (ext/audio_rt/linux/adsp_linux_periodic.c), RealtimeSanitizer when available, and the section 3.2
+;;; (ext/audio_rt/linux/adsp_linux_periodic.aln), RealtimeSanitizer when available, and the section 3.2
 ;;; probe reproducer (bench/audio_rt/probe/run_probe.aln) (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 3.2,
 ;;; 4.1, 6.4, 6.7, and 8.4).
 
@@ -187,12 +187,17 @@
 
 ;; Compile a Pure-Alien FFI test driver to a host relocatable object under --strict-types --verify-ir.
 (def- compile-aln-driver ((root str) (src str) (obj str)) -> i64 (!io !fs-ro !exec)
+  (compile-aln-driver-with root (sh/dirname obj) src obj))
+
+;; Like `compile-aln-driver`, looking for the periodic harness in `harness-dir` first.
+(def- compile-aln-driver-with ((root str) (harness-dir str) (src str) (obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((tgt (host-alien-target))
          (_ (assert-true (not (equal tgt "")) "linux_rt_test requires Linux x86_64 or aarch64 host"))
          (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
-                               "--lib-dir" (sh/path-join root "tests/audio_rt")
+                               "--lib-dir" (sh/path-join root "tests/audio_rt") "--lib-dir" harness-dir
                                "--lib-dir" (sh/path-join root "lib/binary_mods")
-                               "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                               "--lib-dir" (sh/path-join root "ext/audio_rt/linux")
+                               "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io,actors,net,try"
                                "--target" tgt "--file" src "--out-obj" obj)
                          "")))
     (progn
@@ -320,8 +325,10 @@
       (print "[SKIP] linux_rt_test (periodic leaf visibility and exports): readelf not found")
       (let* ((want (list "adsp_s_periodic_validate_cfg" "adsp_s_periodic_validate_frames" "adsp_s_periodic_slab_align"
                          "adsp_s_periodic_to_ns" "adsp_s_periodic_to_timespec" "adsp_s_periodic_fault_delta"
-                         "adsp_s_periodic_status" "adsp_s_periodic_record" "adsp_s_sh_period_off"
-                         "adsp_s_sh_periodic_base_ns" "adsp_s_sh_periodic_step" "adsp_s_sh_periodic_stats"))
+                         "adsp_s_periodic_status" "adsp_s_periodic_record" "adsp_s_periodic_hash" "adsp_s_sh_period_off"
+                         "adsp_s_sh_periodic_base_ns" "adsp_s_sh_periodic_step" "adsp_s_periodic_next" "adsp_s_periodic_faults"
+                         "adsp_s_sh_periodic_stats" "adsp_s_periodic_push_result" "adsp_s_periodic_publish_pushes"
+                         "adsp_s_periodic_clear_outputs" "adsp_s_periodic_finish"))
              (syms (sh/exec-cmd (list re "-sW" obj) ""))
              (missing (ip-first-missing (s/split-lines (at syms 1)) "" want nil))
              (so (sh/path-join tdir "libadsp_periodic_leaf.so")))
@@ -335,7 +342,7 @@
                        (cat "periodic leaf DSO dynamic symbol audit failed:\n" (at dyn 1) (at dyn 2)))
           (assert-true (and (fx= (at rel 0) 0) (not (s/contains (at rel 1) "JUMP_SLOT")))
                        (cat "periodic leaf DSO relocation audit failed:\n" (at rel 1) (at rel 2))))
-        (print "[OK] linux_rt_test (periodic leaf: 12 GLOBAL HIDDEN, 0 JUMP_SLOT, 0 defined .dynsym)")))
+        (print "[OK] linux_rt_test (periodic leaf: 19 GLOBAL HIDDEN, 0 JUMP_SLOT, 0 defined .dynsym)")))
     0))
 
 ;; The oracle's `main` on its own, with no includes, so both builds below run the very same checks.
@@ -585,108 +592,92 @@
                     (s/join-nonempty (append ran (list "generated header 13/13" "unit oracle (Alien-S + active standalone translation unit + inactive-copy negative control)")) ", ") ")"))
         0))))
 
-;; Type-check an ABI unit `src` that has something wrong in it, and return the diagnostics.
-;; `extra` turns source excerpts off, since those would repeat the message text.
-;; The compile has to fail, and one line per failed assertion makes the failures countable.
-(def- bad-abi-errors ((root str) (cc str) (extra (list str)) (tdir str) (src str)) -> str (!io !fs !fs-ro !exec)
+;; Type-check an ABI unit `src` and return the diagnostics. The compile has to succeed when `clean` is t and fail when
+;; it is nil. `extra` turns source excerpts off, since those would repeat the message text.
+;; One line per failed assertion makes the failures countable.
+(def- abi-errors ((root str) (cc str) (extra (list str)) (tdir str) (clean bool) (src str)) -> str (!io !fs !fs-ro !exec)
   (let ((path (sh/path-join tdir "linux_rt_abi_bad.c")))
     (write-file path src)
     (let ((rc (sh/exec-cmd (append (list cc "-fsyntax-only" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                         (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" (sh/path-join tdir "emitted")))
+                                         (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir) (cat "-I" (sh/path-join tdir "emitted")))
                                    (append extra (list path)))
                            "")))
-      (assert-true (not (fx= (at rc 0) 0)) (cat "ABI unit with a wrong layout compiled under " cc))
+      (assert-true (equal clean (fx= (at rc 0) 0))
+                   (cat (if clean "the real ABI unit failed to compile under " "ABI unit with a wrong layout compiled under ") cc ":\n" (at rc 2)))
       (at rc 2))))
 
-;; Drop `name` from `xs`.
-(def- without ((name str) (xs (list str))) -> (list str)
-  (cond ((null xs) nil) ((equal (car xs) name) (without name (cdr xs))) (t (cons (car xs) (without name (cdr xs))))))
-
-;; Slot-count negative control. The harness never calls `abi_version` or `layout_hash`, so only the count
-;; notices when one of them is missing. Each has to fail that assertion and nothing else.
-(def- check-slot-controls ((root str) (cc str) (name str) (extra (list str)) (tdir str) (drops (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (if (null drops)
-    0
-    (let ((errs (bad-abi-errors root cc extra tdir (abi/c-unit 0 0 (without (car drops) (abi/kernel-slots))))))
-      (assert-true (and (fx= (ip-count-text errs "[layout] kernel slot count" 0 0) 1) (fx= (ip-count-text errs "[layout] " 0 0) 1))
-                   (cat "ABI unit without " (car drops) " must fail only the slot count under " name ":\n" errs))
-      (check-slot-controls root cc name extra tdir (cdr drops)))))
-
 ;; Layout negative control. Shifting every expected offset by one has to trip every offset assertion
-;; and no size assertion, and shifting every expected size the reverse, so no assertion is vacuous.
+;; and no size assertion, and shifting every expected size the reverse. Shifting every libc and leaf value
+;; the harness relies on has to trip each of those alone. So no assertion is vacuous. The unshifted unit has to compile
+;; under the same compiler first, so an error that only this compiler reports can't hide among the expected ones.
 (def- check-abi-controls ((root str) (cc str) (name str) (extra (list str)) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((offs (bad-abi-errors root cc extra tdir (abi/c-unit 1 0 (abi/kernel-slots))))
-         (sizes (bad-abi-errors root cc extra tdir (abi/c-unit 0 1 (abi/kernel-slots))))
-         (nf (abi/field-count)))
+  (let* ((_ (abi-errors root cc extra tdir t (abi/c-unit 0 0 0)))
+         (offs (abi-errors root cc extra tdir nil (abi/c-unit 1 0 0)))
+         (sizes (abi-errors root cc extra tdir nil (abi/c-unit 0 1 0)))
+         (libc (abi-errors root cc extra tdir nil (abi/c-unit 0 0 1)))
+         (nf (abi/field-count))
+         (nl (abi/linux-count)))
     (assert-true (and (fx> nf 0) (fx= (ip-count-text offs "[layout] offsetof " 0 0) nf) (fx= (ip-count-text offs "[layout] sizeof " 0 0) 0))
                  (cat "shifted offsets must fail exactly " (str nf) " offset assertions under " name ":\n" offs))
     (assert-true (and (fx= (ip-count-text sizes "[layout] sizeof " 0 0) (fx+ nf (abi/struct-count)))
                       (fx= (ip-count-text sizes "[layout] offsetof " 0 0) 0))
                  (cat "shifted sizes must fail exactly " (str (fx+ nf (abi/struct-count))) " size assertions under " name ":\n" sizes))
-    (assert-true (fx= (len (abi/kernel-slots)) 12) (cat "expected exactly 12 kernel slots, got " (str (len (abi/kernel-slots)))))
-    (check-slot-controls root cc name extra tdir (list "abi_version" "layout_hash" "process"))
-    (print (cat "[OK] linux_rt_test: ABI unit under " name " rejected " (str nf) " shifted offsets and "
-                (str (fx+ nf (abi/struct-count))) " shifted sizes, and 3 missing kernel slots"))
+    (assert-true (and (fx> nl 0) (fx= (ip-count-text libc "[layout] linux " 0 0) nl) (fx= (ip-count-text libc "[layout] " 0 0) nl))
+                 (cat "shifted libc and leaf values must fail exactly " (str nl) " assertions under " name ":\n" libc))
+    (print (cat "[OK] linux_rt_test: ABI unit under " name " compiled unshifted, and rejected " (str nf) " shifted offsets and "
+                (str (fx+ nf (abi/struct-count))) " shifted sizes, and " (str nl) " shifted libc and leaf values"))
     0))
 
-;; Link the periodic driver with the emitted kernels, the real harness, and `extra` sources or flags.
+;; Run the ABI unit and its negative controls under every compiler in the PATH, which needs no more than one. The unit
+;; includes the emitted kernels' headers and the one generated with the periodic leaf, so make those first.
+(def- run-abi-checks ((root str) (clang (? str)) (gcc (? str)) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((emit-dir (sh/path-join tdir "emitted")))
+    (test-emit-one root emit-dir "gain_mix" "adsp_w1_gain_mix")
+    (test-emit-one root emit-dir "biquad8" "adsp_w1_biquad8")
+    (test-emit-one root emit-dir "svf16" "adsp_w2_svf16")
+    (test-emit-one root emit-dir "delay" "adsp_w1_delay")
+    (compile-periodic-leaf-obj root (sh/path-join tdir "adsp_linux_periodic_leaf_s.o"))
+    (if (null clang)
+      (print "[SKIP] linux_rt_test (ABI unit controls under clang): clang not found")
+      (check-abi-controls root clang "clang" (list "-ferror-limit=0" "-fno-caret-diagnostics") tdir))
+    (if (null gcc)
+      (print "[SKIP] linux_rt_test (ABI unit controls under gcc): gcc not found")
+      (check-abi-controls root gcc "gcc" (list "-fno-diagnostics-show-caret") tdir))
+    0))
+
+;; Link the periodic driver, which holds the harness, with the emitted kernels and `extra` flags.
 (def- link-rt-driver ((root str) (clang str) (tdir str) (objs (list str)) (extra (list str)) (out str)) -> i64 (!io !fs-ro !exec)
   (let* ((emit-dir (sh/path-join tdir "emitted"))
          (r (sh/exec-cmd (append (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
                                        (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir) (cat "-I" emit-dir))
-                                 (append objs
-                                   (append extra
-                                     (list (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic.c")
-                                           (sh/path-join emit-dir "adsp_w1_gain_mix.c") (sh/path-join emit-dir "adsp_w1_biquad8.c")
-                                           (sh/path-join emit-dir "adsp_w2_svf16.c") (sh/path-join emit-dir "adsp_w1_delay.c")
-                                           "-lm" "-ldl" "-pthread" "-o" out))))
+                                 (append extra objs
+                                   (list (sh/path-join emit-dir "adsp_w1_gain_mix.c") (sh/path-join emit-dir "adsp_w1_biquad8.c")
+                                         (sh/path-join emit-dir "adsp_w2_svf16.c") (sh/path-join emit-dir "adsp_w1_delay.c")
+                                         "-lm" "-ldl" "-pthread" "-o" out)))
                          "")))
     (assert-true (fx= (at r 0) 0) (cat "compile linux_rt_driver failed:\n" (at r 1) (at r 2)))
     0))
 
-;; Build a second driver with an Alien link wrapper and zero-GC callback on the audio thread.
-(def- link-fault-driver ((root str) (clang str) (tdir str) (objs (list str)) (bin str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((src-dir (sh/path-join root "tests/audio_rt"))
-         (drv (sh/path-join src-dir "linux_rt_driver.aln"))
-         (wrapped (sh/path-join tdir "linux_rt_wrapped.aln"))
-         (drv-obj (sh/path-join tdir "linux_rt_wrapped.o"))
-         (cb (sh/path-join src-dir "linux/periodic_fault_callback_s.aln"))
-         (obj (sh/path-join tdir "periodic_fault_callback.o")))
-    (write-file wrapped (cat "(import linux.periodic_fault_wrap)\n" (read-file drv)))
-    (compile-aln-driver root wrapped drv-obj)
-    (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2"
-                               "--verify-ir" "--allow-static-mut" "--target" (host-alien-target)
-                               "--file" cb "--out-obj" obj) "")))
-      (assert-true (fx= (at r 0) 0) (cat "compile periodic fault callback failed:\n" (at r 1) (at r 2))))
-    (link-rt-driver root clang tdir (cons drv-obj objs)
-      (list obj "-Wl,--wrap=adsp_linux_periodic_run"
-                "-Wl,--defsym,__wrap_adsp_linux_periodic_run=periodic_test_wrap")
-      bin)))
-
-;; Run `--bad-callback` on the wrapped driver with fault `f` and require exactly the outcome `want` on
-;; stderr along with exit code 1.
+;; Run `--bad-callback` with the driver's planted fault `f` and require exactly the outcome `want` on
+;; stderr along with exit code 1. `c` makes the callback itself fail in every timed period of the real
+;; harness. `r`, `e`, and `p` change only the status, the error count, or the period count, so each of
+;; the three checks stands alone.
 (def- check-rt-fault ((bin str) (f str) (want str)) -> i64 (!io !fs-ro !exec)
-  (let ((r (sh/exec-env (list (cons "ADSP_LRT_FAULT" f)) (list bin "--bad-callback") "")))
+  (let ((r (sh/exec-cmd (list bin "--bad-callback" "--fault" f) "")))
     (assert-true (and (fx= (at r 0) 1) (s/contains (at r 2) (cat "[FAIL] linux_rt_driver: bad callback " want "\n")))
                  (cat "--bad-callback with fault " f " must fail with " want ", got rc=" (str (at r 0)) ":\n" (at r 1) (at r 2)))
     0))
 
-;; Prove that the clean `--bad-callback` run means something: it has to finish all 4 periods with return
-;; code 0 and no callback error, and any one of those going wrong has to fail it.
-(def- check-bad-callback-clean ((root str) (clang str) (tdir str) (objs (list str)) (drv-bin str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((bin (sh/path-join tdir "linux_rt_driver_fault"))
-         (want "[OK] bad callback rc=0 periods=4/4 errors=0"))
-    (link-fault-driver root clang tdir objs bin)
-    (let ((r (sh/exec-cmd (list drv-bin "--bad-callback") ""))
-          (rw (sh/exec-cmd (list bin "--bad-callback") "")))
-      (assert-true (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) want))
-                   (cat "--bad-callback did not finish cleanly without the interposer:\n" (at r 1) (at r 2)))
-      (assert-true (and (fx= (at rw 0) 0) (equal (s/rstrip-nl (at rw 1)) want))
-                   (cat "wrapped --bad-callback without a fault did not finish cleanly:\n" (at rw 1) (at rw 2))))
-    (check-rt-fault bin "c" "rc=-17 periods=4/4 errors=4")
-    (check-rt-fault bin "r" "rc=-8 periods=4/4 errors=0")
-    (check-rt-fault bin "e" "rc=0 periods=4/4 errors=1")
-    (check-rt-fault bin "p" "rc=0 periods=3/4 errors=0")
+;; Prove that the clean `--bad-callback` run means something: it has to finish all 4 periods with status
+;; 0 and no callback error, and any one of those going wrong has to fail it.
+(def- check-bad-callback-clean ((drv-bin str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd (list drv-bin "--bad-callback") "")))
+    (assert-true (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "[OK] bad callback rc=0 periods=4/4 errors=0"))
+                 (cat "--bad-callback did not finish cleanly without the interposer:\n" (at r 1) (at r 2)))
+    (check-rt-fault drv-bin "c" "rc=-17 periods=4/4 errors=4")
+    (check-rt-fault drv-bin "r" "rc=-8 periods=4/4 errors=0")
+    (check-rt-fault drv-bin "e" "rc=0 periods=4/4 errors=1")
+    (check-rt-fault drv-bin "p" "rc=0 periods=3/4 errors=0")
     (print "[OK] linux_rt_test: --bad-callback finishes 4 periods without the interposer, and failed on all 4 planted faults")
     0))
 
@@ -703,7 +694,7 @@
         0)
       (let ((rt-bin (sh/path-join tdir "linux_rt_driver_rtsan")))
         (link-rt-driver root clang tdir objs
-                        (list "-Wno-function-effects" "-fsanitize=realtime" "-DADSP_USE_RTSAN=1") rt-bin)
+                        (list "-Wno-function-effects" "-fsanitize=realtime") rt-bin)
         (let* ((r-ok (sh/exec-cmd (list rt-bin "--periods" "32") ""))
                (r-bad (sh/exec-cmd (list rt-bin "--bad-callback") ""))
                (bad-out (cat (at r-bad 1) "\n" (at r-bad 2))))
@@ -712,7 +703,7 @@
                             (s/contains bad-out "RealtimeSanitizer")
                             (s/contains bad-out "malloc"))
                        (cat "RTSan negative --bad-callback did not report RealtimeSanitizer malloc:\n" bad-out))
-          (print "[OK] linux_rt_test: RealtimeSanitizer (-fsanitize=realtime + [[clang::nonblocking]]) passed positive and caught negative callback")
+          (print "[OK] linux_rt_test: RealtimeSanitizer (-fsanitize=realtime + its realtime scope hooks) passed positive and caught negative callback")
           0)))))
 
 ;; Run all 32 negative interposer modes plus ok and ok_forward on one compiled interpose_neg binary.
@@ -847,7 +838,7 @@
                  (cat "alien-ir-verify " src " (" tgt ") failed:\n" (at rv 1) (at rv 2)))
     0))
 
-;; Plant one deliberate bug in `orig`, the source of `periodic_probe_s.als` or `adsp_shim_leaf_s.aln`, compile the copy in
+;; Plant one deliberate bug in `orig`, the source of `periodic_probe_s.als` or `adsp_linux_periodic_leaf_s.aln`, compile the copy in
 ;; place of the real object (which `objs` must leave out), and confirm `periodic_probe` rejects it
 ;; cleanly with exit code 1 and the expected failure diagnostic (not a crash or signal).
 (def- check-probe-mutation ((root str) (clang str) (tdir str) (tgt str) (tag str)
@@ -863,8 +854,7 @@
     (let* ((rl (sh/exec-cmd (append (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-rdynamic"
                                           (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir))
                                     objs
-                                    (list mobj (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic.c")
-                                          "-lm" "-ldl" "-pthread" "-o" mbin)) ""))
+                                    (list mobj "-lm" "-ldl" "-pthread" "-o" mbin)) ""))
            (_ (assert-true (fx= (at rl 0) 0) (cat "link probe mutation " tag " failed:\n" (at rl 2))))
            (rr (sh/exec-cmd (list mbin) "")))
       (assert-true (and (fx= (at rr 0) 1) (s/contains (at rr 2) want-err))
@@ -872,25 +862,33 @@
                         (at rr 1) (at rr 2)))
       0)))
 
-;; Plant one deliberate bug in a temp copy of `adsp_linux_periodic.c:fnv1a_f32_buf` and confirm `periodic_probe`
-;; rejects it cleanly with exit code 1 and the expected failure diagnostic.
-(def- check-c-wrap-mutation ((root str) (clang str) (tdir str) (tag str)
-                             (needle str) (repl str) (want-err str) (objs (list str))) -> i64 (!fs !fs-ro !exec)
-  (let* ((orig (read-file (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic.c")))
-         (mut (s/replace-all orig needle repl))
-         (_ (assert-true (not (equal mut orig)) (cat "C wrapper mutation " tag " did not change source")))
-         (msrc (sh/path-join tdir (cat "mut_c_" tag ".c")))
-         (mbin (sh/path-join tdir (cat "mut_c_" tag "_bin"))))
-    (write-file msrc mut)
-    (let* ((rl (sh/exec-cmd (append (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-rdynamic"
-                                          (cat "-I" (sh/path-join root "ext/audio_rt"))
-                                          (cat "-I" (sh/path-join root "ext/audio_rt/linux")) (cat "-I" tdir))
-                                    objs
-                                    (list msrc "-lm" "-ldl" "-pthread" "-o" mbin)) ""))
-           (_ (assert-true (fx= (at rl 0) 0) (cat "link C wrapper mutation " tag " failed:\n" (at rl 2))))
-           (rr (sh/exec-cmd (list mbin) "")))
+;; Apply each (old . new) replacement in `edits` to `text`, requiring the old text exactly once.
+(def- plant-edits ((text str) (edits (list (pair str str))) (tag str)) -> str
+  (if (null edits)
+    text
+    (let ((old (car (car edits))))
+      (assert-true (fx= (ip-count-text text old 0 0) 1) (cat "harness mutation " tag " needs exactly one: " old))
+      (plant-edits (s/replace-all text old (cdr (car edits))) (cdr edits) tag))))
+
+;; Run a probe binary, which exits with 124 if a wait in it never ends.
+(def- run-probe ((bin str)) -> (vec any) !exec (sh/exec-cmd (list "timeout" "60" bin) ""))
+
+;; Plant one deliberate bug in a temp copy of the harness `adsp_linux_periodic.aln`, rebuild the probe driver on it,
+;; and confirm `periodic_probe` rejects it cleanly with exit code 1 and the expected failure diagnostic.
+(def- check-harness-mutation ((root str) (clang str) (tdir str) (tag str) (edits (list (pair str str)))
+                              (want-err str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((mdir (sh/path-join tdir (cat "mut_h_" tag)))
+         (mobj (sh/path-join mdir "probe.o"))
+         (mbin (sh/path-join mdir "probe")))
+    (assert-true (sh/mkdir-p mdir) (cat "cannot create " mdir))
+    (write-file (sh/path-join mdir "adsp_linux_periodic.aln")
+                (plant-edits (read-file (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic.aln")) edits tag))
+    (compile-aln-driver-with root mdir (sh/path-join root "tests/audio_rt/periodic_probe_driver.aln") mobj)
+    (let* ((rl (sh/exec-cmd (append (list clang "-O2" "-rdynamic" mobj) (append objs (list "-lm" "-ldl" "-pthread" "-o" mbin))) ""))
+           (_ (assert-true (fx= (at rl 0) 0) (cat "link harness mutation " tag " failed:\n" (at rl 2))))
+           (rr (run-probe mbin)))
       (assert-true (and (fx= (at rr 0) 1) (s/contains (at rr 2) want-err))
-                   (cat "C wrapper mutation " tag " expected rc=1 + '" want-err "', got rc=" (str (at rr 0)) ":\n"
+                   (cat "harness mutation " tag " expected rc=1 + '" want-err "', got rc=" (str (at rr 0)) ":\n"
                         (at rr 1) (at rr 2)))
       0)))
 
@@ -925,7 +923,27 @@
         (assert-true (equal bad "") (cat label " has unexpected UND symbol row: " bad "\n" (at r 1)))
         t))))
 
-;; Build and run Pure-Alien periodic_probe_driver.aln + Typed Alien-S periodic_probe_s.als (zero C bridge).
+;; Compile the C hooks around the harness's libc calls and the Typed Alien-S leaf that decides what they do, and return the
+;; objects and the linker flags. The hooks have to stay within `fault-unit-max` lines, so their policy stays in Alien.
+(def- compile-fault-unit ((root str) (clang str) (tdir str) (tgt str)) -> (list str) (!fs !fs-ro !exec)
+  (let* ((src (sh/path-join tdir "periodic_probe_faults.c"))
+         (obj (sh/path-join tdir "periodic_probe_faults.o"))
+         (leaf (sh/path-join tdir "periodic_fault_s.o"))
+         (unit (abi/c-fault-unit tgt))
+         (lines (ip-count-text unit "\n" 0 0))
+         (_ (assert-true (fx<= lines (abi/fault-unit-max))
+                         (cat "the C fault unit has " (str lines) " lines, want at most " (str (abi/fault-unit-max)))))
+         (rl (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--allow-static-mut" "--allow-tls" "-O2" "--verify-ir"
+                                "--target" tgt "--file" (sh/path-join root "tests/audio_rt/periodic_fault_s.als")
+                                "--out-obj" leaf "--emit-header" (sh/path-join tdir "periodic_fault_s.h")) ""))
+         (_ (assert-true (fx= (at rl 0) 0) (cat "compile periodic_fault_s.als failed:\n" (at rl 1) (at rl 2))))
+         (_ (write-file src unit))
+         (rc (sh/exec-cmd (list clang "-c" "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" (cat "-I" tdir) src "-o" obj) "")))
+    (assert-true (fx= (at rc 0) 0) (cat "compile the fault unit failed:\n" (at rc 2)))
+    (list obj leaf (cat "-Wl,--wrap=" (s/join-nonempty (abi/wrapped) ",--wrap=")))))
+
+;; Build and run Pure-Alien periodic_probe_driver.aln + Typed Alien-S periodic_probe_s.als, with the fault unit that
+;; plants system faults and counts what a run does about them, then check that it catches each planted bug.
 (def- run-periodic-probe ((root str) (clang str) (tdir str) (shim-obj str) (periodic-obj str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((probe-obj (sh/path-join tdir "periodic_probe_driver.o"))
          (cb-obj (sh/path-join tdir "audio_test_cb_s.o"))
@@ -946,24 +964,30 @@
                                  "--target" tgt "--file" (sh/path-join root "tests/audio_rt/audio_test_cb_s.aln")
                                  "--out-obj" cb-obj "--emit-header" (sh/path-join tdir "audio_test_cb_s.h")) ""))
          (_ (assert-true (fx= (at rcb 0) 0) (cat "compile audio_test_cb_s.aln failed:\n" (at rcb 2))))
-         (rc (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-rdynamic"
-                                (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
-                                probe-obj shim-obj periodic-obj cb-obj ps-obj
-                                (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic.c")
-                                "-lm" "-ldl" "-pthread" "-o" probe-bin)
+         (flt (compile-fault-unit root clang tdir tgt))
+         (rc (sh/exec-cmd (append (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-rdynamic"
+                                        (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
+                                        probe-obj shim-obj periodic-obj cb-obj ps-obj)
+                                  (append flt (list "-lm" "-ldl" "-pthread" "-o" probe-bin)))
                           "")))
     (progn
       (assert-true (fx= (at rc 0) 0) (cat "compile periodic_probe failed:\n" (at rc 1) (at rc 2)))
-      (let ((rr (sh/exec-cmd (list probe-bin) "")))
+      (let ((rr (run-probe probe-bin)))
         (assert-true (and (fx= (at rr 0) 0)
-                          (s/contains (at rr 1) "all 27 NaN, exact-peak, output_fnv1a, and span-overflow checks passed")
-                          (s/contains (at rr 1) "layout + 64-case k_proc and k_seq parity + 5 null-guard checks passed"))
+                          (s/contains (at rr 1) "[OK] periodic_probe: 500 periods made 0 wrapped allocator calls and took 0 Alien heap bytes")
+                          (s/contains (at rr 1) "[OK] periodic_probe: 500 periods took 0 minor and 0 major page faults")
+                          (s/contains (at rr 1) "all 28 NaN, exact-peak, output_fnv1a, and span-overflow checks passed")
+                          (s/contains (at rr 1) "14 harness status, producer retry and silencing checks passed")
+                          (s/contains (at rr 1) "64-case k_proc and k_seq parity + 5 null-guard checks passed")
+                          (s/contains (at rr 1) "13 configuration, 5 channel block, 2 event stamp, 3 mailbox, 4 thread start, 5 semaphore and 2 cancellation checks passed"))
                      (cat "periodic_probe failed:\n" (at rr 1) (at rr 2)))
         (print (s/rstrip-nl (at rr 1))))
       (let* ((orig (read-file ps-src))
-             (objs (list probe-obj shim-obj periodic-obj cb-obj))
-             (c-objs (append objs (list ps-obj)))
-             (c-call "return (uint64_t)adsp_s_sh_fnv1a_f32((int64_t)h, (const uint32_t *)(const void *)buf, (int64_t)n, (uint32_t *)(void *)max_abs);"))
+             (leaf (read-file (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic_leaf_s.aln")))
+             (objs (append (list probe-obj shim-obj periodic-obj cb-obj) flt))
+             (h-objs (append (list shim-obj periodic-obj cb-obj ps-obj) flt))
+             (l-objs (append (list probe-obj shim-obj cb-obj ps-obj) flt))
+             (h-call "(s-hash h (ffi-read-ptr outs (fx* c 8)) frames peak)"))
         (check-probe-mutation root clang tdir tgt "scale" orig "(f32* 0.5 " "(f32* 0.25 "
                               "[FAIL] periodic_probe: adsp_probe_k_proc and adsp_probe_k_seq: 64-case bit-exact parity" objs)
         ;; Write the NaN past the end of the block.
@@ -971,46 +995,118 @@
                               "[FAIL] periodic_probe: adsp_probe_k_proc and adsp_probe_k_seq: 64-case bit-exact parity" objs)
         (check-probe-mutation root clang tdir tgt "nan" orig "2143289344" "0"
                               "[FAIL] periodic_probe: harness: single NaN sample poisons max_abs_output" objs)
-        (check-c-wrap-mutation root clang tdir "fnv1a_even"
-                               "(int64_t)n, (uint32_t *)"
-                               "(int64_t)(n & ~1u), (uint32_t *)"
-                               "[FAIL] periodic_probe: harness: odd frame count (63)" c-objs)
-        (check-c-wrap-mutation root clang tdir "peak_half" c-call
-                               (cat "uint64_t r = " (sub c-call 7 (len c-call)) " *max_abs *= 0.5f; return r;")
-                               "[FAIL] periodic_probe: harness: finite kernel passes with exact peak bits" c-objs)
-        (check-c-wrap-mutation root clang tdir "peak_reset" c-call (cat "*max_abs = 0.0f; " c-call)
-                               "[FAIL] periodic_probe: harness: channel 0 peak survives" c-objs)
+        (check-harness-mutation root clang tdir "fnv1a_even" (list (cons h-call (s/replace-all h-call "frames" "(fxand frames -2)")))
+                                "[FAIL] periodic_probe: harness: odd frame count (63)" h-objs)
+        (check-harness-mutation root clang tdir "peak_half"
+                                (list (cons h-call (cat "(progn " h-call " (ffi-write-f32 peak 0 (f64* 0.5 (ffi-read-f32 peak 0))))")))
+                                "[FAIL] periodic_probe: harness: finite kernel passes with exact peak bits" h-objs)
+        (check-harness-mutation root clang tdir "peak_reset" (list (cons h-call (cat "(progn (ffi-write-i32 peak 0 0) " h-call ")")))
+                                "[FAIL] periodic_probe: harness: channel 0 peak survives" h-objs)
         ;; Fold signed values, so a dominant negative sample is lost. NaN handling stays intact.
-        (check-c-wrap-mutation root clang tdir "peak_signed" c-call
-                               (cat "float m = *max_abs; uint64_t r = " (sub c-call 7 (len c-call))
-                                    " if (*max_abs == *max_abs) { for (uint32_t i = 0u; i < n; i++) if (buf[i] > m) m = buf[i]; *max_abs = m; } return r;")
-                               "[FAIL] periodic_probe: harness: dominant negative sample" c-objs)
-        (check-c-wrap-mutation root clang tdir "peak_inf_zero" c-call
-                               (cat "uint64_t r = " (sub c-call 7 (len c-call)) " if (isinf(*max_abs)) *max_abs = 0.0f; return r;")
-                               "[FAIL] periodic_probe: harness: -Inf sample" c-objs)
+        (check-harness-mutation root clang tdir "peak_signed"
+                                (list (cons "  ;; Fold one period's output channels"
+                                            (cat "  (def- signed-max ((b int) (i i64) (n i64) (m f64)) -> f64 !ffi\n"
+                                                 "    (if (fx>= i n) m (let ((x (ffi-read-f32 b (fx* i 4)))) (signed-max b (fx+ i 1) n (if (f64> x m) x m)))))\n"
+                                                 "  ;; Fold one period's output channels"))
+                                      (cons h-call (cat "(let* ((m0 (ffi-read-f32 peak 0)) (_ " h-call "))"
+                                                        " (if (fx<= (ffi-read-u32 peak 0) 2139095040)"
+                                                        " (ffi-write-f32 peak 0 (signed-max (ffi-read-ptr outs (fx* c 8)) 0 frames m0))))")))
+                                "[FAIL] periodic_probe: harness: dominant negative sample" h-objs)
+        (check-harness-mutation root clang tdir "peak_inf_zero"
+                                (list (cons h-call (cat "(progn " h-call " (if (fx= (ffi-read-u32 peak 0) 2139095040) (ffi-write-i32 peak 0 0)))")))
+                                "[FAIL] periodic_probe: harness: -Inf sample" h-objs)
+        ;; Give up on a full ring, leave a failed block audible, or skip the second preparation after the warm-up.
+        (check-harness-mutation root clang tdir "ring_full" (list (cons "(s-push-result counts rc)" "(s-push-result counts (if (fx= rc -3) -5 rc))"))
+                                "[FAIL] periodic_probe: status: a full ring is retried" h-objs)
+        (check-harness-mutation root clang tdir "no_silence" (list (cons "(if (not (fx= rc 0)) (silence outs chans frames))" "(ffi-null-ptr)"))
+                                "[FAIL] periodic_probe: status: a failed block is counted and silenced" h-objs)
+        (check-harness-mutation root clang tdir "no_reinit" (list (cons "(prepare vt slab sr setup -9 -10)" "0"))
+                                "[FAIL] periodic_probe: status: want -9 from init" h-objs)
+        ;; Let a refused thread's error escape, return without waiting for the producer when there is no audio thread, or
+        ;; let an error on the audio thread go by. That last run has to end with a status and not hang.
+        (check-harness-mutation root clang tdir "refusal_raises" (list (cons "(equal (at (xa-try start) 0) 'ok)" "(progn (start) t)"))
+                                "Thread spawn/pool error" h-objs)
+        (check-harness-mutation root clang tdir "producer_left" (list (cons "(or (not producing) (join st" "(or (not producing) (not audio) (join st"))
+                                "[FAIL] periodic_probe: threads: want -12 with the producer stopped" h-objs)
+        ;; Never push. The refusal of the audio thread must not wait for that forever.
+        (check-harness-mutation root clang tdir "producer_silent" (list (cons "(if (or (fx>= i n) (not" "(if (or t (fx>= i n) (not"))
+                                "[FAIL] periodic_probe: threads: the producer began no push before the refusal" h-objs)
+        ;; Leave cancellation on during the waits, or off after the run.
+        (check-harness-mutation root clang tdir "cancel_on" (list (cons "(c-setcancel (abi/pthread-cancel-disable) old)" "(c-setcancel 0 old)"))
+                                "and its cancel state back, got no return" h-objs)
+        (check-harness-mutation root clang tdir "cancel_left_off" (list (cons "(c-setcancel (ffi-read-i32 old 0) (ffi-null-ptr))" "(ffi-read-i32 old 0)"))
+                                "and its cancel state back, got status 0 and state 1" h-objs)
+        (check-harness-mutation root clang tdir "audio_raises" (list (cons "(set-policy name prio audio" "(set-policy name (/ prio 0) audio"))
+                                "[FAIL] periodic_probe: harness: finite kernel passes" h-objs)
+        ;; Wait for a termination notice from the mailbox.
+        (check-harness-mutation root clang tdir "mailbox_wait"
+                                (list (cons "(def- join ((st int) (done i64) (sem i64)) -> bool !ffi" "(def- join ((st int) (done i64) (sem i64)) -> bool (!ffi !actors)")
+                                      (cons "(if (fx= (c-sem-wait (ffi-ptr-add st sem)) 0)"
+                                            (cat "(if (progn (recv-match ((list 'down _p _r) 0) ((:after 20) 0))"
+                                                 " (and (not (= (ffi-atomic-load-acq-i64 st done) 0)) (fx= (c-sem-wait (ffi-ptr-add st sem)) 0)))"))
+                                      (cons "(if (fx= err (abi/eintr))" "(if (or (= (ffi-atomic-load-acq-i64 st done) 0) (fx= err (abi/eintr)))"))
+                                "[FAIL] periodic_probe: mailbox: want the caller's 603 messages left alone" h-objs)
+        ;; Let an interrupted wait end the run once the done flag is set, or end it on any other failed wait. Both free the
+        ;; run's memory under a thread.
+        (check-harness-mutation root clang tdir "eintr_ends"
+                                (list (cons "(if (fx= err (abi/eintr))\n          (join st done sem)"
+                                            "(if (fx= err (abi/eintr))\n          (if (= (ffi-atomic-load-acq-i64 st done) 0) (join st done sem) t)"))
+                                "[FAIL] periodic_probe: semaphores: want 6 interrupted waits and nothing freed before the posts" h-objs)
+        (check-harness-mutation root clang tdir "wait_error_ends"
+                                (list (cons "(if (fx= err (abi/eintr))\n          (join st done sem)"
+                                            "(if t\n          (if (fx= err (abi/eintr)) (join st done sem) nil)"))
+                                "[FAIL] periodic_probe: semaphores: want an error and nothing freed when sem_wait fails" h-objs)
+        ;; Start the threads whatever each `sem_init` returned, or leave a semaphore behind on either way out.
+        (check-harness-mutation root clang tdir "first_unchecked" (list (cons "(not (fx= (c-sem-init producer-sem 0 0) 0))" "(fx= (c-sem-init producer-sem 0 0) 1)"))
+                                "nothing left when sem_init 1 fails" h-objs)
+        (check-harness-mutation root clang tdir "second_unchecked" (list (cons "(not (fx= (c-sem-init audio-sem 0 0) 0))" "(fx= (c-sem-init audio-sem 0 0) 1)"))
+                                "nothing left when sem_init 2 fails" h-objs)
+        (check-harness-mutation root clang tdir "first_left" (list (cons "(progn (c-sem-destroy producer-sem) (failed -18 hooked))" "(failed -18 hooked)"))
+                                "nothing left when sem_init 2 fails" h-objs)
+        (check-harness-mutation root clang tdir "sems_left" (list (cons "(c-sem-destroy audio-sem)\n" "\n"))
+                                "[FAIL] periodic_probe: semaphores: want both destroyed and no memory left after a run" h-objs)
+        ;; Look `process` up inside the measured periods, which takes 432 bytes, or allocate once in the first period, from
+        ;; the Alien heap or with `calloc`.
+        (check-harness-mutation root clang tdir "lookup_timed" (list (cons "(err (audio-loop process" "(err (audio-loop (slot vt \"process\")"))
+                                "[FAIL] periodic_probe: window: want 0 wrapped allocator calls and 0 Alien heap bytes" h-objs)
+        (check-harness-mutation root clang tdir "first_period_heap"
+                                (list (cons "(let* ((_ (call-hook enter))" "(let* ((_ (if (fx= p 0) (ffi-write-i64 clk 0 (len (str (ffi-read-i64 clk 0))))) ) (_ (call-hook enter))"))
+                                "[FAIL] periodic_probe: window: want 0 wrapped allocator calls and 0 Alien heap bytes" h-objs)
+        (check-harness-mutation root clang tdir "first_period_calloc"
+                                (list (cons "(let* ((_ (call-hook enter))" "(let* ((_ (if (fx= p 0) (c-free (c-calloc 1 8)))) (_ (call-hook enter))"))
+                                "[FAIL] periodic_probe: window: want 0 wrapped allocator calls and 0 Alien heap bytes" h-objs)
+        ;; Accept any period length, share one pointer list, keep the frame index exact, or look for the stamp at byte 12.
+        (check-harness-mutation root clang tdir "period_unchecked" (list (cons "(u32-p (config-period-ns cfg))" "t"))
+                                "[FAIL] periodic_probe: config: want -2 for period_ns -1" h-objs)
+        (check-harness-mutation root clang tdir "lists_shared" (list (cons "(ffi-ptr-add io (fx* (fx+ ci 1) 8))" "(ffi-ptr-add io (fx* ci 8))"))
+                                "[FAIL] periodic_probe: channels: a kernel without inputs" h-objs)
+        (check-harness-mutation root clang tdir "index_exact" (list (cons "(f32-round (f64 (fx+ i 1)))" "(f64 (fx+ i 1))"))
+                                "[FAIL] periodic_probe: channels: the stimulus past frame 16777216" h-objs)
+        (check-harness-mutation root clang tdir "stamp_at_12" (list (cons "(ffi-read-u32 ev (abi/event-when))" "(ffi-read-u32 ev 12)")
+                                                                   (cons "(ffi-write-i32 ev (abi/event-when)" "(ffi-write-i32 ev 12"))
+                                "[FAIL] periodic_probe: events: the audio callback sees both" h-objs)
+        ;; Box the 64-bit hash once per period, which is what made the first version of this loop fault.
+        (check-harness-mutation root clang tdir "hash_boxed" (list (cons h-call (cat "(progn " h-call " (ffi-write-u64 h 0 (ffi-read-u64 h 0)))")))
+                                "[FAIL] periodic_probe: faults: want 0 minor page faults" h-objs)
         ;; Hash NaN words as zero inside the FNV leaf itself, which a reference built on that leaf would not notice.
         (check-probe-mutation root clang tdir tgt "hash_nan_zero"
-                              (read-file (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
-                              "(set! pk w)" "(let ((z i64 0)) (set! pk w) (set! w z))"
+                              leaf "(set! pk w)" "(let ((z i64 0)) (set! pk w) (set! w z))"
                               "[FAIL] periodic_probe: harness: single NaN sample poisons max_abs_output"
-                              (list probe-obj periodic-obj cb-obj ps-obj))
+                              l-objs)
         ;; Give up the NaN payload in the hash or in the peak, or keep the first NaN. A single repeated NaN word can't show these.
         (check-probe-mutation root clang tdir tgt "hash_nan_canon"
-                              (read-file (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
-                              "(set! pk w)" "(let ((z i64 2143289344)) (set! pk w) (set! w z))"
+                              leaf "(set! pk w)" "(let ((z i64 2143289344)) (set! pk w) (set! w z))"
                               "[FAIL] periodic_probe: harness: the last of two different NaN words"
-                              (list probe-obj periodic-obj cb-obj ps-obj))
+                              l-objs)
         (check-probe-mutation root clang tdir tgt "peak_nan_canon"
-                              (read-file (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
-                              "(set! pk w)" "(set! pk 2143289344)"
+                              leaf "(set! pk w)" "(set! pk 2143289344)"
                               "[FAIL] periodic_probe: harness: the last of two different NaN words"
-                              (list probe-obj periodic-obj cb-obj ps-obj))
+                              l-objs)
         (check-probe-mutation root clang tdir tgt "peak_nan_first"
-                              (read-file (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
-                              "(set! pk w)" "(if (<= pk_ab 2139095040) (set! pk w))"
+                              leaf "(set! pk w)" "(if (<= pk_ab 2139095040) (set! pk w))"
                               "[FAIL] periodic_probe: harness: the last of two different NaN words"
-                              (list probe-obj periodic-obj cb-obj ps-obj))
-        (print (cat "[OK] periodic_probe: 12/12 planted mutations caught (scale, nan_past_end, nan, fnv1a_even, peak_half, peak_reset, peak_signed, peak_inf_zero, hash_nan_zero, hash_nan_canon, peak_nan_canon, peak_nan_first) + dual-target strict MIR verified"
+                              l-objs)
+        (print (cat "[OK] periodic_probe: 36/36 planted mutations caught (scale, nan_past_end, nan, fnv1a_even, peak_half, peak_reset, peak_signed, peak_inf_zero, ring_full, no_silence, no_reinit, refusal_raises, producer_left, producer_silent, cancel_on, cancel_left_off, audio_raises, mailbox_wait, eintr_ends, wait_error_ends, first_unchecked, second_unchecked, first_left, sems_left, lookup_timed, first_period_heap, first_period_calloc, period_unchecked, lists_shared, index_exact, stamp_at_12, hash_boxed, hash_nan_zero, hash_nan_canon, peak_nan_canon, peak_nan_first) + dual-target strict MIR verified"
                     (if (and u1 u2) " (0 UND)" " (0-UND check skipped: readelf not found)"))))
       0)))
 
@@ -1141,7 +1237,8 @@
           (print "[OK] fp_env_parity: 4/4 planted faults caught (no_enter, round_up, round_down, round_zero)"))
         0))))
 
-;; Run all Linux periodic harness + interposer + emit_kernel + probe tests inside temp dir `tdir`.
+;; Run all Linux periodic harness + interposer + emit_kernel + probe tests inside temp dir `tdir`, after `run-abi-checks`,
+;; which leaves the fused kernels and the periodic leaf object there. All of these build with clang.
 (def- run-in-tmp ((root str) (clang str) (tdir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((emit-dir (sh/path-join tdir "emitted"))
          (ip-obj (sh/path-join tdir "adsp_interpose_s.o"))
@@ -1153,12 +1250,8 @@
          (abi-c (sh/path-join tdir "linux_rt_abi.c"))
          (gcc (sh/which "gcc")))
     (progn
-      ;; 1. Test emit_kernel.aln on all 4 fused Wave 1 kernels + unfused variant + negative CLI & symlink cases.
-      (test-emit-one root emit-dir "gain_mix" "adsp_w1_gain_mix")
+      ;; 1. Test emit_kernel.aln on the unfused variant + negative CLI & symlink cases. `run-abi-checks` did the 4 fused kernels.
       (test-emit-one root emit-dir "gain_mix_unfused" "adsp_w1_gain_mix_unfused")
-      (test-emit-one root emit-dir "biquad8" "adsp_w1_biquad8")
-      (test-emit-one root emit-dir "svf16" "adsp_w2_svf16")
-      (test-emit-one root emit-dir "delay" "adsp_w1_delay")
       (test-emit-wasm root emit-dir "biquad8_unfused" "adsp_w1_biquad8_unfused")
       (test-emit-neg root tdir)
       (print "[OK] linux_rt_test: emit_kernel.aln emitted and verified 5 C11 + 1 audited wasm32 bundle + 6 negative CLI/symlink cases")
@@ -1205,22 +1298,17 @@
       (let ((shim-obj (sh/path-join tdir "adsp_shim_leaf_s.o"))
             (periodic-obj (sh/path-join tdir "adsp_linux_periodic_leaf_s.o")))
         (compile-shim-leaf-obj root shim-obj)
-        (compile-periodic-leaf-obj root periodic-obj)
         (audit-periodic-leaf clang tdir periodic-obj)
         (run-periodic-oracle root clang tdir periodic-obj)
         (run-periodic-probe root clang tdir shim-obj periodic-obj)
         (run-fp-env-parity root clang tdir)
 
         ;; 5. Build and run Pure-Alien linux_rt_driver.aln with the C unit that checks its struct offsets and holds the hidden kernels and the bad callback, on all 4 emitted Wave 1 kernels + bracketing negative test.
-        (write-file abi-c (abi/c-unit 0 0 (abi/kernel-slots)))
+        (write-file abi-c (abi/c-unit 0 0 0))
         (let ((drv-obj (sh/path-join tdir "linux_rt_driver.o")))
           (compile-aln-driver root (sh/path-join root "tests/audio_rt/linux_rt_driver.aln") drv-obj)
-          (link-rt-driver root clang tdir (list drv-obj shim-obj periodic-obj abi-c) nil drv-bin)
-          (check-bad-callback-clean root clang tdir (list shim-obj periodic-obj abi-c) drv-bin))
-        (check-abi-controls root clang "clang" (list "-ferror-limit=0" "-fno-caret-diagnostics") tdir)
-        (if (null gcc)
-          (print "[SKIP] linux_rt_test (ABI unit controls under gcc): gcc not found")
-          (check-abi-controls root gcc "gcc" (list "-fno-diagnostics-show-caret") tdir))
+          (link-rt-driver root clang tdir (list drv-obj periodic-obj abi-c) nil drv-bin)
+          (check-bad-callback-clean drv-bin))
         (let ((r-run (sh/exec-env (list (cons "LD_PRELOAD" so-path))
                                   (list drv-bin "--require-interpose" "--periods" "48") ""))
               (r-bad (sh/exec-env (list (cons "LD_PRELOAD" so-path))
@@ -1265,18 +1353,24 @@
             (print "[OK] linux_rt_test: bench/audio_rt/probe/run_probe.aln per-row and negative checks passed")))
 
         ;; 7. Run RealtimeSanitizer positive + negative verification when runtime is present (section 6.7).
-        (check-rtsan root clang tdir (list (sh/path-join tdir "linux_rt_driver.o") shim-obj periodic-obj abi-c)))
+        (check-rtsan root clang tdir (list (sh/path-join tdir "linux_rt_driver.o") periodic-obj abi-c)))
       0)))
 
-;; Suite entry point: skips cleanly on non-Linux hosts or without clang; returns 0 when all checks pass.
+;; Suite entry point: skips cleanly on non-Linux hosts, and returns 0 when all checks pass. The ABI checks run with whatever
+;; compiler there is, and the rest is skipped without clang.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((uname-r (sh/exec-cmd (list "uname" "-s") ""))
          (is-linux (and (fx= (at uname-r 0) 0) (equal (s/trim (at uname-r 1)) "Linux")))
          (root (find-root))
-         (clang (sh/which "clang")))
+         (clang (sh/which "clang"))
+         (gcc (sh/which "gcc")))
     (cond
       ((not is-linux) (progn (print "[SKIP] linux_rt_test: Linux-only suite (skipped on non-Linux host)") 0))
-      ((null clang) (progn (print "[SKIP] linux_rt_test: clang not found in PATH") 0))
+      ((and (null clang) (null gcc)) (progn (print "[SKIP] linux_rt_test: neither clang nor gcc found in PATH") 0))
       (t (sh/with-temp-dir "audio_rt_linux"
            (lambda ((tdir str)) -> i64
-             (run-in-tmp root clang tdir)))))))
+             (progn
+               (run-abi-checks root clang gcc tdir)
+               (if (null clang)
+                 (progn (print "[SKIP] linux_rt_test: clang not found in PATH; only the ABI checks ran") 0)
+                 (run-in-tmp root clang tdir)))))))))

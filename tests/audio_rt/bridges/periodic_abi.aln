@@ -1,13 +1,20 @@
-;;; tests/audio_rt/bridges/periodic_abi.aln -- the C ABI shared by the periodic test drivers, as data.
-;;; The drivers look up struct offsets here, and tests/audio_rt/linux_rt_test.aln renders the same
-;;; rows as a C unit that checks them against the real headers, so the offsets the drivers use are
-;;; the ones C checked. That unit also holds the two things Alien can't supply. The emitted kernels have
-;;; hidden visibility, so `dlsym` can't find them, and only C can take their addresses. The bad callback
-;;; has to reach `malloc` on the harness's own thread, which no Alien callback can (see the driver).
-;;; Both go in real `adsp_kernel_ops_t` values, which makes C check every signature too.
+;;; tests/audio_rt/bridges/periodic_abi.aln -- the C ABI that the Linux periodic harness and its driver rely on, as data.
+;;; tests/audio_rt/linux_rt_test.aln renders these rows as a C unit that checks them against the real
+;;; headers: the event fields the driver packs, the kernel vtable slots, and the libc and periodic leaf layouts
+;;; and constants that the harness takes from ext/audio_rt/linux/adsp_linux_abi.aln. That unit also holds the kernels' vtables.
+;;; The emitted kernels have hidden visibility, so `dlsym` can't find them, and only C can take their addresses.
+;;; The bad callback is C too. An Alien callback could call `malloc` through `extern-c`, but it would run the
+;;; callback entry code of Alien's runtime as well. With plain C, the `malloc` is the only thing that
+;;; RealtimeSanitizer or the interposer can object to. It and a callback that fails go in real
+;;; `struct adsp_kernel_vtable` values, which makes C check every signature too.
+;;; `c-fault-unit` is a second, much smaller unit for periodic_probe_driver.aln. It stands in for the libc calls in `wrapped`,
+;;; which only the linker's `--wrap` can redirect inside the harness and Alien's runtime. It has no policy of its own:
+;;; tests/audio_rt/periodic_fault_s.als decides which call to refuse or hold up, and does all the counting.
 
 (module bridges.periodic_abi
-  (export c-unit cfg-off event-fields field-count kernel-slots offset-of ops-off res-off size-of struct-count)
+  (export c-fault-unit c-unit event-fields fault-unit-max field-count linux-count offset-of size-of struct-count wrapped)
+
+  (import adsp_linux_abi :as linux)
 
   (type abi-field (tuple str i64 i64))
   (type abi-struct (pair str (pair i64 (list abi-field))))
@@ -16,37 +23,22 @@
   (def- fld ((name str) (off i64) (size i64)) -> abi-field
     (vec name off size))
 
-  ;; Every struct the driver packs or reads: its C type, total size, and the fields it touches.
+  ;; The kernel vtable's rows, with the offsets the harness itself uses.
+  (def- slot-rows ((names (list str))) -> (list abi-field)
+    (if (null names) nil (cons (fld (car names) (linux/vtable-offset (car names)) 8) (slot-rows (cdr names)))))
+
+  ;; Every struct the harness reads or the driver packs: its C type, total size, and fields.
   (def- structs () -> (list abi-struct)
     (list
-      (cons "adsp_periodic_cfg_t"
-            (cons 40 (list (fld "sample_rate" 0 4) (fld "frames" 4 4) (fld "periods" 8 4) (fld "period_ns_override" 12 4)
-                           (fld "fifo_priority" 16 4) (fld "producer_events" 24 8) (fld "producer_event_count" 32 4))))
-      (cons "adsp_periodic_result_t"
-            (cons 128 (list (fld "used_sched_fifo" 4 4) (fld "interposer_active" 12 4) (fld "periods_completed" 16 4)
-                            (fld "callback_errors" 20 4) (fld "producer_pushed" 28 4) (fld "producer_errors" 36 4)
-                            (fld "final_position" 40 4) (fld "p50_exec_ns" 56 8) (fld "p99_exec_ns" 64 8)
-                            (fld "max_exec_ns" 72 8) (fld "total_cpu_ns" 88 8) (fld "rt_minflt" 96 8) (fld "rt_majflt" 104 8)
-                            (fld "max_abs_output" 112 4) (fld "output_fnv1a" 120 8))))
-      (cons "adsp_kernel_ops_t"
-            (cons 120 (list (fld "name" 0 8) (fld "abi_version" 8 8) (fld "layout_hash" 16 8) (fld "slab_bytes" 24 8)
-                            (fld "slab_align" 32 8) (fld "channels_in" 40 8) (fld "channels_out" 48 8) (fld "max_frames" 56 8)
-                            (fld "init" 64 8) (fld "prefault" 72 8) (fld "ring_push_n" 80 8) (fld "process" 88 8)
-                            (fld "position" 96 8) (fld "replay_setup" 104 8) (fld "user_ctx" 112 8))))
+      (cons "struct adsp_kernel_vtable" (cons (linux/vtable-bytes) (slot-rows (linux/vtable-slots))))
       (cons "struct adsp_event"
-            (cons 24 (list (fld "kind" 0 2) (fld "flags" 2 2) (fld "target" 4 4) (fld "when" 8 4) (fld "group" 12 4) (fld "value" 16 8))))))
+            (cons (linux/event-bytes)
+                  (list (fld "kind" 0 2) (fld "flags" 2 2) (fld "target" 4 4) (fld "when" (linux/event-when) 4) (fld "group" 12 4) (fld "value" 16 8))))))
 
-  ;; The kernels under test, in the driver's `kind` order. One more kind follows them, the first
-  ;; kernel with the bad callback as its `process`.
+  ;; The kernels under test, in the driver's `kind` order. Two more kinds follow them, both the first
+  ;; kernel with another `process`: the bad callback, and one that fails every call after the warm-up.
   (def- kernels () -> (list str)
     (list "adsp_w1_gain_mix" "adsp_w1_biquad8" "adsp_w2_svf16" "adsp_w1_delay"))
-
-  ;; The vtable slots that a kernel fills with a `<kernel>_<slot>` function. Alien fills the rest. The C
-  ;; unit checks how many there are against the real struct, since a slot left out here would stay null
-  ;; unnoticed unless the harness happens to call it.
-  (def kernel-slots () -> (list str)
-    (list "abi_version" "layout_hash" "slab_bytes" "slab_align" "channels_in" "channels_out" "max_frames" "init"
-          "prefault" "ring_push_n" "process" "position"))
 
   ;; Find the struct row for C type `ty`, failing on a type the C unit doesn't check.
   (def- struct-of ((ty str) (xs (list abi-struct))) -> abi-struct
@@ -68,15 +60,6 @@
   (def offset-of ((ty str) (name str)) -> i64
     (field-off name (cdr (cdr (struct-of ty (structs))))))
 
-  ;; Byte offset in the kernel vtable.
-  (def ops-off ((name str)) -> i64 (offset-of "adsp_kernel_ops_t" name))
-
-  ;; Byte offset in the harness config.
-  (def cfg-off ((name str)) -> i64 (offset-of "adsp_periodic_cfg_t" name))
-
-  ;; Byte offset in the harness result.
-  (def res-off ((name str)) -> i64 (offset-of "adsp_periodic_result_t" name))
-
   ;; Native event field rows used by the C layout checks.
   (def event-fields () -> (list (tuple str i64 i64))
     (cdr (cdr (struct-of "struct adsp_event" (structs)))))
@@ -90,6 +73,12 @@
 
   ;; Number of structs.
   (def struct-count () -> i64 (len (structs)))
+
+  ;; The libc and periodic leaf facts the harness relies on.
+  (def- facts () -> (list (pair str i64)) (append (linux/libc-facts) (linux/leaf-facts)))
+
+  ;; Number of those facts.
+  (def linux-count () -> i64 (len (facts)))
 
   ;; Render every item of `xs` with `f` and join the pieces.
   (def- (render-all a) ((f (fn (a) str)) (xs (list a))) -> str
@@ -111,31 +100,94 @@
                                      (cat "sizeof " ty "." nm)))))
                   (cdr (cdr s))))))
 
-  ;; Render one kernel's typed vtable value, with `process` as its process function.
-  (def- c-kernel ((k str) (process str) (slots (list str))) -> str
-    (cat "  {" (render-all (lambda ((s str)) -> str (cat " ." s " = " (if (equal s "process") process (cat k "_" s)) ",")) slots) " },\n"))
-
-  ;; The bad callback: a well-behaved `process` function apart from allocating on the audio thread. The
+  ;; The bad callback, a well-behaved `process` function apart from allocating on the audio thread, and the
+  ;; one that fails once the warm-up is over, counting calls from when `adsp_lrt_kernel` last handed it out. The
   ;; volatile pointer keeps the compiler from dropping the `malloc`.
   (def- c-bad-process () -> str
     (cat "static int32_t adsp_lrt_bad_process(void *slab, const float *const *in, float *const *out, uint32_t frames) {\n"
          "  (void)slab; (void)in; (void)out; (void)frames;\n"
          "  unsigned char *volatile p = malloc(64);\n  if (!p) return ADSP_ERR_ARG;\n"
-         "  *(volatile unsigned char *)p = 1;\n  free(p);\n  return ADSP_OK;\n}\n"))
+         "  *(volatile unsigned char *)p = 1;\n  free(p);\n  return ADSP_OK;\n}\n"
+         "static uint32_t adsp_lrt_fail_calls;\n"
+         "static int32_t adsp_lrt_fail_timed(void *slab, const float *const *in, float *const *out, uint32_t frames) {\n"
+         "  (void)slab; (void)in; (void)out; (void)frames;\n"
+         "  return adsp_lrt_fail_calls++ ? ADSP_ERR_ARG : ADSP_OK;\n}\n"))
 
-  ;; Render the C unit. The real build passes 0, 0 and `kernel-slots`. The test passes other values to
-  ;; prove that every offset and size assertion, and the slot count, can fail.
-  (def c-unit ((d-off i64) (d-size i64) (slots (list str))) -> str
-    (cat "/* Generated by tests/audio_rt/bridges/periodic_abi.aln. */\n#include <stddef.h>\n#include <stdlib.h>\n"
-         "#include \"linux/adsp_linux_periodic.h\"\n"
+  ;; A libc function that `c-fault-unit` stands in for: its return type, name, parameters and arguments, and the one value
+  ;; that periodic_fault_s.als looks at.
+  (struct Hook (ret str) (name str) (params str) (args str) (obj str))
+
+  ;; The hooks, where the position is the `op` that periodic_fault_s.als knows a call by.
+  (def- hooks () -> (list Hook)
+    (list (make-hook "int" "pthread_create" "(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), void *p)" "(t, a, f, p)" "0")
+          (make-hook "int" "sem_init" "(sem_t *s, int shared, unsigned value)" "(s, shared, value)" "s")
+          (make-hook "int" "sem_destroy" "(sem_t *s)" "(s)" "s")
+          (make-hook "int" "sem_wait" "(sem_t *s)" "(s)" "s")
+          (make-hook "int" "sem_post" "(sem_t *s)" "(s)" "s")
+          (make-hook "int" "getrusage" "(__rusage_who_t who, struct rusage *ru)" "(who, ru)"
+                     "who == RUSAGE_THREAD ? context(160) + context(70016) - context(16) : -1")
+          (make-hook "void *" "malloc" "(size_t n)" "(n)" "0")
+          (make-hook "void *" "calloc" "(size_t n, size_t size)" "(n, size)" "0")
+          (make-hook "void *" "realloc" "(void *p, size_t n)" "(p, n)" "p")
+          (make-hook "int" "posix_memalign" "(void **out, size_t align, size_t n)" "(out, align, n)" "0")))
+
+  ;; Names of the hooks in `hs`, and `free`, whose hook `c-fault-unit` writes out because it returns nothing.
+  (def- hook-names ((hs (list Hook))) -> (list str)
+    (if (null hs) (list "free") (cons (hook-name (car hs)) (hook-names (cdr hs)))))
+
+  ;; Every libc function that `c-fault-unit` stands in for.
+  (def wrapped () -> (list str) (hook-names (hooks)))
+
+  ;; Render one line for each hook in `hs`, numbered from `op`.
+  (def- hook-lines ((hs (list Hook)) (op i64)) -> str
+    (if (null hs)
+      ""
+      (let ((h (car hs)))
+        (cat "HOOK(" (str op) ", " (hook-ret h) ", " (hook-name h) ", " (hook-params h) ", " (hook-args h) ", " (hook-obj h) ")\n"
+             (hook-lines (cdr hs) (fx+ op 1))))))
+
+  ;; Most lines that `c-fault-unit` may have.
+  (def fault-unit-max () -> i64 30)
+
+  ;; Render the unit that puts periodic_fault_s.als between the harness and libc for Alien target `tgt`. Every hook asks
+  ;; `adsp_lrt_before`, sleeps and asks again while that is negative, makes the real call if it is 0, and lets
+  ;; `adsp_lrt_after` settle the result. Which fault strikes when, how long a wait lasts and what is counted is decided
+  ;; there and in periodic_probe_driver.aln. Only C can define the linker's `__wrap_` names, call the `__real_` ones, and
+  ;; read `errno` and Alien's thread context, and `adsp_lrt_signal` gives Alien-S's signal handler the type that `signal`
+  ;; wants, `void (*)(int)`, since an Alien-S leaf always returns a value. The three words of the context (docs/air.md,
+  ;; Appendix B) give the bytes the Alien heap handed out: `gc-bytes-alloc`, plus `ffi-saved-hp` less `nursery-start`.
+  (def c-fault-unit ((tgt str)) -> str
+    (cat "/* Generated by tests/audio_rt/bridges/periodic_abi.aln. */\n#define _GNU_SOURCE\n#include <errno.h>\n#include <pthread.h>\n"
+         "#include <semaphore.h>\n#include <stdlib.h>\n#include <sys/resource.h>\n#include <periodic_fault_s.h>\n"
+         "static inline int64_t context(int64_t off) { int64_t v; __asm__ volatile(\""
+         (if (equal tgt "aarch64-linux") "ldr %0, [x28, %1]" "movq %%gs:(%1), %0") "\" : \"=r\"(v) : \"r\"(off)); return v; }\n"
+         "static int64_t refused(int64_t op, int64_t obj) {\n  int64_t no, turn = 0;\n"
+         "  while ((no = adsp_lrt_before(op, obj, (int64_t)pthread_self(), turn++)) < 0) nanosleep(&(struct timespec){ .tv_nsec = 100000 }, NULL);\n"
+         "  if (no > 1) errno = (int)no;\n  return no;\n}\n"
+         "#define HOOK(op, ret, name, params, args, obj) __typeof__(name) __real_##name, __wrap_##name; ret __wrap_##name params { \\\n"
+         "  int64_t no = refused(op, (int64_t)(obj)), rc = no ? no : (int64_t)__real_##name args; return (ret)adsp_lrt_after(op, rc, errno); }\n"
+         (hook-lines (hooks) 0)
+         "__typeof__(free) __real_free, __wrap_free;\nvoid __wrap_free(void *p) { if (refused(" (str (len (hooks))) ", (int64_t)p) == 0) __real_free(p); }\n"
+         "void adsp_lrt_signal(int sig) { (void)adsp_lrt_on_signal(sig); }\n"))
+
+  ;; Render the C unit. The real build passes 0, 0 and 0. The test passes other values to prove that every
+  ;; offset, size and libc assertion can fail.
+  (def c-unit ((d-off i64) (d-size i64) (d-linux i64)) -> str
+    (cat "/* Generated by tests/audio_rt/bridges/periodic_abi.aln. */\n#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <errno.h>\n#include <pthread.h>\n"
+         "#include <sched.h>\n#include <semaphore.h>\n#include <signal.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <sys/resource.h>\n#include <time.h>\n"
+         "#include \"native/adsp_gate.h\"\n#include <adsp_linux_periodic_leaf_s.h>\n"
          (render-all (lambda ((k str)) -> str (cat "#include \"" k ".h\"\n")) (kernels))
          (render-all (lambda ((s abi-struct)) -> str (c-struct s d-off d-size)) (structs))
-         (c-assert "ADSP_OK == 0 && ADSP_ERR_ARG == -2" "status codes")
-         (c-assert (cat "(offsetof(adsp_kernel_ops_t, replay_setup) - offsetof(adsp_kernel_ops_t, abi_version)) / sizeof(void (*)(void)) == "
-                        (str (len slots)))
-                   "kernel slot count")
+         (render-all (lambda ((r (pair str i64))) -> str
+                       (c-assert (cat (car r) " == " (str (fx+ (cdr r) d-linux))) (cat "linux " (car r))))
+                     (facts))
+         (c-assert "ADSP_OK == 0 && ADSP_ERR_ARG == -2 && ADSP_ERR_FULL == -3" "status codes")
+         (c-assert "EAGAIN == 11 && EINVAL == 22 && ENOSPC == 28 && SIGUSR1 == 10" "planted fault codes")
          (c-bad-process)
-         "const adsp_kernel_ops_t *adsp_lrt_kernel(int32_t kind) {\n  static const adsp_kernel_ops_t t[] = {\n"
-         (render-all (lambda ((k str)) -> str (c-kernel k (cat k "_process") slots)) (kernels))
-         (c-kernel (car (kernels)) "adsp_lrt_bad_process" slots)
-         "  };\n  return (kind >= 0 && kind < (int32_t)(sizeof(t) / sizeof(t[0]))) ? &t[kind] : NULL;\n}\n")))
+         "const struct adsp_kernel_vtable *adsp_lrt_kernel(int32_t kind);\n"
+         "const struct adsp_kernel_vtable *adsp_lrt_kernel(int32_t kind) {\n"
+         "  static const struct adsp_kernel_vtable t[] = {\n"
+         (render-all (lambda ((k str)) -> str (cat "    ADSP_KERNEL_VTABLE(" k "),\n")) (kernels))
+         "  };\n  static struct adsp_kernel_vtable bad;\n  const int32_t n = (int32_t)(sizeof(t) / sizeof(t[0]));\n"
+         "  if (kind >= 0 && kind < n) return &t[kind];\n  if (kind < 0 || kind > n + 1) return NULL;\n"
+         "  adsp_lrt_fail_calls = 0;\n  bad = t[0];\n  bad.process = kind == n ? adsp_lrt_bad_process : adsp_lrt_fail_timed;\n  return &bad;\n}\n")))
