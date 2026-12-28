@@ -1,0 +1,53 @@
+;;; Valid rejections checks and support for jpeg.conformance.
+
+(module jpeg.conformance_mods.valid_rejections
+  (export test-valid-jpegs test-security-rejections)
+  (import image :as img)
+  (import jpeg :as jpeg)
+  (import jpeg.fixtures :only (unhex img-adler ok-jdec jerr? check-jpeg fx-odd-1x1 fx-odd-3x19 fx-cmyk fx-gray-dri fx-exif6-le fx-ycck-prog fx-prog-dri))
+
+  ;; Tests real baseline, progressive, restart-marker, grayscale, CMYK, YCCK, odd-size, and EXIF orientation fixtures.
+  (def test-valid-jpegs () -> bool
+    (let* ((e6 (fx-exif6-le))
+           (d6-rot (ok-jdec (jpeg/jpeg-decode-opts e6 (jpeg/jpeg-opts (img/image-default-limits) t)) "e6-rot"))
+           (im6-rot (jpeg/jpegdecoded-image d6-rot))
+           (cmyk-d (ok-jdec (jpeg/jpeg-decode (fx-cmyk)) "cmyk"))
+           (ycck-d (ok-jdec (jpeg/jpeg-decode (fx-ycck-prog)) "ycck")))
+      (and (check-jpeg (fx-odd-1x1) 1 1 3 41943424 0 nil 's420)
+           (check-jpeg (fx-odd-3x19) 3 19 3 2913888529 0 t 's420)
+           (check-jpeg (fx-cmyk) 17 19 4 4146498909 0 nil 's420)
+           (fx= (jpeg/jpegdecoded-adobe-transform cmyk-d) 0)
+           (eq (img/image-colorspace (jpeg/jpegdecoded-image cmyk-d)) 'cmyk)
+           (check-jpeg (fx-ycck-prog) 17 19 4 2275457605 0 t 's420)
+           (fx= (jpeg/jpegdecoded-adobe-transform ycck-d) 2)
+           (check-jpeg (fx-gray-dri) 33 29 1 4179483322 0 nil 'gray)
+           (check-jpeg (fx-prog-dri) 33 29 3 3780693740 0 t 's420)
+           (check-jpeg e6 23 17 3 2954348454 6 nil 's420)
+           (fx= (img/image-width im6-rot) 17)
+           (fx= (img/image-height im6-rot) 23)
+           (fx= (img-adler im6-rot) 1216858022))))
+
+  ;; Tests security rejections: arithmetic/lossless/hierarchical markers, oversized SOF, zero DQT, oversubscribed DHT,
+  ;; invalid sampling factors, >10 blocks/MCU, truncated stream, and limit caps.
+  (def test-security-rejections () -> bool
+    (let* ((arith-sof9 (unhex "ffd8ffc9000b080008000801011100ffd9"))
+           (arith-dac (unhex "ffd8ffcc00040000ffd9"))
+           (lossless (unhex "ffd8ffc3000b080008000801011100ffd9"))
+           (hier (unhex "ffd8ffde000b080008000801011100ffd9"))
+           (giant (unhex "ffd8ffc0001108ffffffff03011100021100031100ffd9"))
+           (bad-samp (unhex "ffd8ffc0000b080008000801010000ffd9"))
+           (oversub-dht (unhex "ffd8ffc400160003000000000000000000000000000000000102ffd9"))
+           (trunc (sub (fx-odd-1x1) 0 (fx- (len (fx-odd-1x1)) 10)))
+           (cap-err (jerr? (jpeg/jpeg-decode-opts (fx-prog-dri) (jpeg/jpeg-opts (img/image-limits 16 16 256 1024) nil)))))
+      (and (jerr? (jpeg/jpeg-decode ""))
+           (jerr? (jpeg/jpeg-decode "not a jpeg"))
+           (jerr? (jpeg/jpeg-decode arith-sof9))
+           (jerr? (jpeg/jpeg-decode arith-dac))
+           (jerr? (jpeg/jpeg-decode lossless))
+           (jerr? (jpeg/jpeg-decode hier))
+           (jerr? (jpeg/jpeg-decode giant))
+           (jerr? (jpeg/jpeg-decode bad-samp))
+           (jerr? (jpeg/jpeg-decode oversub-dht))
+           (jerr? (jpeg/jpeg-decode trunc))
+           cap-err)))
+)

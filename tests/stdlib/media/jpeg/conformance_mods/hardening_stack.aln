@@ -1,0 +1,90 @@
+;;; Hardening stack checks and support for jpeg.conformance.
+
+(module jpeg.conformance_mods.hardening_stack
+  (export test-w10-hardening test-o1-stack-and-idct-sat)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpeg)
+  (import jpeg_color :as jcol)
+  (import jpeg_idct :as jidct)
+  (import jpeg.fixtures :only (unhex jerr? rep-s min-jpg-hdr))
+
+  ;; Tests W10 P12/P13 hardening: tight 1x1 max-bytes=64 reject / 80 accept, baseline & progressive ZRL k=48 accept / k=49 reject.
+  (def test-w10-hardening () -> bool
+    (let* (;; 1x1 baseline Gray8 JPEG (1 block -> alloc-comp-buf needs 16+4=20 i32s = 80 bytes)
+           (g1x1 (cat (min-jpg-hdr 1) (unhex "ffc0000b080001000101011100ffda0008010100003f0000ffd9")))
+           (lim64 (img/image-limits 16 16 256 64))
+           (lim80 (img/image-limits 16 16 256 80))
+           (p12-tight-ok (and (jerr? (jpeg/jpeg-decode-opts g1x1 (jpeg/jpeg-opts lim64 nil)))
+                              (not (jerr? (jpeg/jpeg-decode-opts g1x1 (jpeg/jpeg-opts lim80 nil))))))
+           ;; AC table: 1-bit 0 -> 0xF0 (ZRL), 2-bit 10 -> 0xE1 (run=14,sz=1), 3-bit 110 -> 0xF1 (run=15,sz=1)
+           (dqt1 (cat (unhex "ffdb004300") (rep-s (bytes-byte 1) 64)))
+           (dc0 (unhex "ffc40014000100000000000000000000000000000000"))
+           (ac-zrl (unhex "ffc400161001010100000000000000000000000000f0e1f1"))
+           ;; Baseline k=48 ZRL accept (bits 0 101 0 0 0 1 = 0x51) vs k=49 ZRL reject (bits 0 1101 0 0 0 = 0x68)
+           (base-pfx (cat (unhex "ffd8") dqt1 dc0 ac-zrl (unhex "ffc0000b080008000801011100ffda0008010100003f00")))
+           (base-k48 (cat base-pfx (unhex "51ffd9")))
+           (base-k49 (cat base-pfx (unhex "68ffd9")))
+           ;; Progressive k=48 ZRL accept (AC bits 101 0 0 0 11 = 0xA3) vs k=49 ZRL reject (AC bits 1101 0 0 0 1 = 0xD1)
+           (prog-pfx (cat (unhex "ffd8") dqt1 dc0 ac-zrl
+                          (unhex "ffc2000b080008000801011100ffda00080101000000007fffda0008010100013f00")))
+           (prog-k48 (cat prog-pfx (unhex "a3ffd9")))
+           (prog-k49 (cat prog-pfx (unhex "d1ffd9")))
+           (zrl-ok (and (not (jerr? (jpeg/jpeg-decode base-k48)))
+                        (jerr? (jpeg/jpeg-decode base-k49))
+                        (not (jerr? (jpeg/jpeg-decode prog-k48)))
+                        (jerr? (jpeg/jpeg-decode prog-k49)))))
+      (and p12-tight-ok zrl-ok)))
+
+  ;; Regressions for O(1) Wasm32 --wasm-no-tail-call stack safety (progressive DC/AC, generic baseline, 0xFF 0x00 flood)
+  ;; and 61-bit fixnum saturation in the scalar IDCT overflow fallback on extreme 16-bit DQT DC accumulation.
+  (def test-o1-stack-and-idct-sat () -> bool
+    (let* ((hdr (min-jpg-hdr 1))
+           (z1k (rep-s (bytes-byte 0) 1024))
+           (z4k (rep-s (bytes-byte 0) 4096))
+           ;; 1. 512x1024 Gray8 progressive JPEG (8192 blocks) with DC + AC first + AC refine scans.
+           (prog-big (cat hdr (unhex "ffc2000b080200040001011100")
+                          (unhex "ffda0008010100000001") z1k
+                          (unhex "ffda0008010100013f01") z1k
+                          (unhex "ffda0008010100013f10") z1k
+                          (unhex "ffd9")))
+           (prog-ok (match (jpeg/jpeg-decode prog-big)
+                      ((res/Ok d) (and (fx= (img/image-width (jpeg/jpegdecoded-image d)) 1024)
+                                       (fx= (img/image-height (jpeg/jpegdecoded-image d)) 512)))
+                      ((res/Err _) nil)))
+           ;; 2. 512x512 4-component CMYK generic baseline JPEG (4096 MCUs).
+           (base-cmyk (cat hdr (unhex "ffc00014080200020004011100021100031100041100")
+                           (unhex "ffda000e040100020003000400003f00") z4k (unhex "ffd9")))
+           (cmyk-ok (not (jerr? (jpeg/jpeg-decode base-cmyk))))
+           ;; 3. 15,000 stuffed 0xFF 0x00 pairs after scan before EOI.
+           (ff-flood (cat hdr (unhex "ffc0000b080008000801011100ffda0008010100003f0000")
+                          (rep-s (unhex "ff00") 15000) (unhex "ffd9")))
+           (ff-ok (not (jerr? (jpeg/jpeg-decode ff-flood))))
+           ;; 4. Scalar IDCT 61-bit saturation: huge positive DC (6.5e13) + non-zero AC must saturate to 255, never wrap to 0.
+           ((st0 !i64-vec) (i64-vec-make 144 0))
+           ((st1 !i64-vec) (i64-vec-set st0 16 65000000000000))
+           ((st2 !i64-vec) (i64-vec-set st1 17 65535))
+           ((p0 !i32-vec) (i32-vec-make 16 0))
+           ((p1 !i32-vec) (jidct/idct-full-8x8-i32-base! st2 p0 0 2))
+           (sat-pos-ok (and (fx= (fxand (i32-vec-ref p1 0) 255) 255)
+                            (fx= (fxand (fxshr (i32-vec-ref p1 15) 24) 255) 255)))
+           ;; Negative huge DC (-6.5e13) must saturate to 0, never wrap to 255.
+           ((sn0 !i64-vec) (i64-vec-make 144 0))
+           ((sn1 !i64-vec) (i64-vec-set sn0 16 -65000000000000))
+           ((sn2 !i64-vec) (i64-vec-set sn1 17 -65535))
+           ((pn0 !i32-vec) (i32-vec-make 16 0))
+           ((pn1 !i32-vec) (jidct/idct-full-8x8-i32-base! sn2 pn0 0 2))
+           (sat-neg-ok (and (fx= (fxand (i32-vec-ref pn1 0) 255) 0)
+                            (fx= (fxand (fxshr (i32-vec-ref pn1 15) 24) 255) 0)))
+           ;; 5. Direct R5 4:2:0 decoder rejects out-of-range dimensions, bad offsets, and short tables without trapping.
+           (emp64 (i64-vec-make 0 0))
+           (ok-h (i64-vec-make 2336 0))
+           (ok-q (i64-vec-make 64 1))
+           (r5-neg-ok (and (res/err-p (jcol/decode-420-r5-direct "" 0 0 65536 16 ok-h ok-h ok-h ok-h ok-q ok-q))
+                           (res/err-p (jcol/decode-420-r5-direct "" 0 0 32 65536 ok-h ok-h ok-h ok-h ok-q ok-q))
+                           (res/err-p (jcol/decode-420-r5-direct "abcd" -1 4 32 16 ok-h ok-h ok-h ok-h ok-q ok-q))
+                           (res/err-p (jcol/decode-420-r5-direct "abcd" 0 9 32 16 ok-h ok-h ok-h ok-h ok-q ok-q))
+                           (res/err-p (jcol/decode-420-r5-direct "abcd" 0 4 32 16 emp64 ok-h ok-h ok-h ok-q ok-q))
+                           (res/err-p (jcol/decode-420-r5-direct "abcd" 0 4 32 16 ok-h ok-h ok-h ok-h emp64 ok-q)))))
+      (and prog-ok cmyk-ok ff-ok sat-pos-ok sat-neg-ok r5-neg-ok)))
+)
