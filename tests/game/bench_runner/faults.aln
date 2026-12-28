@@ -2,191 +2,28 @@
 ;;; test_games_bench_runner.aln.
 
 (module bench_runner.faults
-  (import sh :as sh)
-  (import bench_runner.support :only (chk count-lines Ctx ctx-elf expect-fail has-text pass swap swap-all swaps))
-  (import bench_runner.checkout :only (bun-json g4-json go-json run-elf run-env run-logged))
   (export check-faults check-interrupts check-plants faults latency-faults plants)
+  (import bench_runner.support :only (Ctx))
+  (import bench_runner.faults_mods.build_outputs :as build)
+  (import bench_runner.faults_mods.build_outputs :only (Plant))
+  (import bench_runner.faults_mods.interrupts :as interrupts)
+  (import bench_runner.faults_mods.child_failures :as child)
+  (import bench_runner.faults_mods.child_failures :only (Fault))
 
-  ;; ---- Build outputs ----
+  ;; Require each child fault to fail without replacing existing reports.
+  (def check-faults ((ctx Ctx) (root str) (fs (list Fault)) (n i64)) -> bool (!io !fs !fs-ro !exec) (child/check-faults ctx root fs n))
 
-  ;; A stand-in that replaces a payload before some program reads it: script, text to replace, text before and after the
-  ;; planted command, payload and the number of commands that may have started when the run fails.
-  (struct Plant (file str) (old str) (before str) (after str) (payload str) (commands i64))
+  ;; Check that group signals stop the running child as well.
+  (def check-interrupts ((ctx Ctx) (root str) (signals (list str))) -> bool (!io !fs !fs-ro !exec) (interrupts/check-interrupts ctx root signals))
 
-  ;; One plant per build, and one after all builds, which the size measurement must notice.
-  (def plants () -> (list Plant)
-    (let ((livec "build/games/alien_games_livec.wasm") (saucer "build/games/saucer_breaker.wasm"))
-      (list (make-plant "build/alien-run" "echo" "" "\necho" livec 1)
-            (make-plant "build/alien-run" "echo" "" "\necho" saucer 1)
-            (make-plant "build/alien" "echo" "" "\necho" "build/games/bench_kernels.wasm" 2)
-            (make-plant "bin/go" "printf 0123456789 >\"$3\"" "" "" "build/games/bench_go.wasm" 6)
-            (make-plant "build/alien-run" "*bench_g4.aln*)" "*bench_g4.aln*) " ";" livec 8))))
+  ;; Check that build outputs must be regular files.
+  (def check-plants ((ctx Ctx) (root str) (ps (list Plant))) -> bool (!io !fs !fs-ro !exec) (build/check-plants ctx root ps))
 
-  ;; Commands that put something other than a regular file at $F, or nothing.
-  (def- impostors () -> (list str)
-    (list "mkfifo \"$F\"" "ln -s /dev/zero \"$F\"" "ln -s \"$ROOT/node.json\" \"$F\"" ":"))
+  ;; Supply child-program and output-validation faults.
+  (def faults () -> (list Fault) (child/faults))
 
-  ;; Run with one plant and one impostor. The run must fail before another command starts.
-  (def- check-plant ((ctx Ctx) (root str) (p Plant) (impostor str)) -> bool (!io !fs !fs-ro !exec)
-    (let* ((path (sh/path-join root (plant-file p)))
-           (saved (read-file path))
-           (payload (sh/path-join root (plant-payload p)))
-           (bytes (if (sh/file-p payload) (read-file payload) "0123456789"))
-           (command (cat "F=\"$ROOT/" (plant-payload p) "\"; rm -f \"$F\"; " impostor))
-           (_bug (write-file path (swap saved (plant-old p) (cat (plant-before p) command (plant-after p)))))
-           (r (run-logged ctx root))
-           (commands (count-lines (read-file (cat root "/log")) 0 0)))
-      (write-file path saved)
-      (sys-unlink payload)
-      (write-file payload bytes)
-      (and (expect-fail (cat (plant-payload p) " after " impostor) r 1
-                        (cat "missing or not a regular file: " (plant-payload p)))
-           (chk (fx= commands (plant-commands p))
-                (cat (plant-payload p) " after " impostor ": " (str commands) " commands started, want "
-                     (str (plant-commands p)))))))
+  ;; Supply cases with inconsistent latency metrics.
+  (def latency-faults () -> (list Fault) (child/latency-faults))
 
-  ;; Every impostor in one plant.
-  (def- check-impostors ((ctx Ctx) (root str) (p Plant) (kinds (list str))) -> bool (!io !fs !fs-ro !exec)
-    (or (null kinds) (and (check-plant ctx root p (car kinds)) (check-impostors ctx root p (cdr kinds)))))
-
-  ;; Every plant.
-  (def check-plants ((ctx Ctx) (root str) (ps (list Plant))) -> bool (!io !fs !fs-ro !exec)
-    (if (null ps)
-      (pass "FIFOs, devices, links and gaps left by a build are refused before the next command")
-      (and (check-impostors ctx root (car ps) (impostors)) (check-plants ctx root (cdr ps)))))
-
-  ;; ---- Signals ----
-
-  ;; Shell program that starts the benchmark ($2) in the stand-in checkout $1 as its own process group, waits until its
-  ;; child has become sleep, sends signal $3 to the group as a terminal does on Ctrl-C, and prints whether it ended. The
-  ;; child has another process group, so the watchdog must end it. A shell starts background commands with SIGINT ignored,
-  ;; unlike a terminal.
-  (def- interrupt-source () -> str
-    (string-join
-      (list "PATH=/usr/bin:/bin"
-            "cd \"$1\" && rm -f pid"
-            "env --default-signal=INT PATH=\"$1/bin\" \"$(command -v timeout)\" -k 5 -- 60 \"$2\" >/dev/null 2>&1 &"
-            "group=$!"
-            "n=0; until [ -s pid ] || [ $n -ge 600 ]; do sleep 0.05; n=$((n + 1)); done"
-            "read -r child <pid || { kill -s KILL -- \"-$group\"; exit 1; }"
-            "n=0; until read -r name <\"/proc/$child/comm\" && [ \"$name\" = sleep ] || [ $n -ge 600 ]; do"
-            "  sleep 0.05; n=$((n + 1))"
-            "done"
-            "kill -s \"$3\" -- \"-$group\""
-            "n=0; while [ -d \"/proc/$child\" ] && [ $n -lt 60 ]; do sleep 0.05; n=$((n + 1)); done"
-            "if [ -d \"/proc/$child\" ]; then kill -s KILL \"$child\"; echo survived; else echo ended; fi")
-      "\n"))
-
-  ;; A signal to the process group of the benchmark ends its child too.
-  (def check-interrupts ((ctx Ctx) (root str) (signals (list str))) -> bool (!io !fs !fs-ro !exec)
-    (if (null signals)
-      (pass "SIGINT, SIGTERM and SIGKILL to the process group end the running child")
-      (let* ((path (cat root "/bin/node"))
-             (saved (read-file path))
-             (wait (cat "echo $$ >\"$ROOT/pid.new\"; mv \"$ROOT/pid.new\" \"$ROOT/pid\"\n" "exec sleep 100\n"))
-             (_slow (write-file path (swap saved "case" (cat wait "case"))))
-             (r (sh/exec-timeout 90 (run-env root nil)
-                  (list "/bin/sh" "-c" (interrupt-source) "_" root (ctx-elf ctx) (car signals)) "")))
-        (write-file path saved)
-        (and (chk (equal (at r 1) "ended\n") (cat "child after SIG" (car signals) ": " (at r 1) (at r 2)))
-             (check-interrupts ctx root (cdr signals))))))
-
-  ;; ---- Faults ----
-
-  ;; One planted fault: a file of the stand-in checkout, text to replace (all of it when old is empty), its replacement
-  ;; and the expected error.
-  (struct Fault (file str) (old str) (new str) (want str))
-
-  ;; g4-json with other fractions of edits applied within 16.67 and 25 ms and other latencies.
-  (def- g4-late ((f16 str) (f25 str) (p95 str) (p99 str) (top str)) -> str
-    (swaps (g4-json)
-      (list (cons "\"applied_fraction_16_67ms_all_submitted\": 1,"
-                  (cat "\"applied_fraction_16_67ms_all_submitted\": " f16 ","))
-            (cons "\"applied_fraction_25ms_all_submitted\": 1,"
-                  (cat "\"applied_fraction_25ms_all_submitted\": " f25 ","))
-            (cons "\"p95_ms\": 2.5" (cat "\"p95_ms\": " p95)) (cons "\"p99_ms\": 3.5" (cat "\"p99_ms\": " p99))
-            (cons "\"max_applied_ms\": 4.5" (cat "\"max_applied_ms\": " top)))))
-
-  ;; Latencies and counts that contradict each other.
-  (def latency-faults () -> (list Fault)
-    (list (make-fault "g4.json" "" (g4-late "0.9" "0.95" "30" "35" "40") "G4B p95_ms is over 25 ms")
-          (make-fault "g4.json" "" (g4-late "0.9" "0.94" "20" "30" "40") "G4B p95_ms is under 25 ms")
-          (make-fault "g4.json" "" (g4-late "1" "1" "2.5" "3.5" "20") "G4B max_applied_ms is over 16.67 ms")
-          (make-fault "g4.json" "" (g4-late "0.99" "1" "2.5" "3.5" "4.5") "G4B max_applied_ms is under 16.67 ms")
-          (make-fault "g4.json" "" (g4-late "0.99" "1" "2.5" "3.5" "30") "G4B max_applied_ms is over 25 ms")
-          (make-fault "g4.json" "" (g4-late "0.99" "0.99" "2.5" "3.5" "20") "G4B max_applied_ms is under 25 ms")
-          (make-fault "g4.json" "" (g4-late "1" "1" "4" "3.5" "4.5") "invalid G4B latency percentile order")
-          (make-fault "g4.json" "\"p50_ms\": 1.5" "\"p50_ms\": \"not-reached (> 250 ms)\"" "G4B p50_ms must be a number")
-          (make-fault "g4.json" "\"livec_compile_p50_ms\": 0.25" "\"livec_compile_p50_ms\": 1.502"
-                      "G4B livec_compile_p50_ms exceeds p50_ms")
-          (make-fault "g4.json" ""
-            (swaps (g4-json) (list (cons "\"applied_within_250ms\": 100" "\"applied_within_250ms\": 99.5")
-                                   (cons "\"never_applied_count\": 0" "\"never_applied_count\": 0.5")))
-            "G4B invalid applied_within_250ms: 99.5")))
-
-  ;; Whole number of n nines. 309 of them exceed every double.
-  (def- nines ((n i64) (acc str)) -> str (if (fx= n 0) acc (nines (fx- n 1) (cat acc "9"))))
-
-  ;; Faults in child programs and their output.
-  (def faults () -> (list Fault)
-    (list (make-fault "node.json" "\"median_ms\": 8.125" (cat "\"median_ms\": " (nines 309 ""))
-                      "whole number overflows f64 range")
-          (make-fault "node.json" "\"median_ms\": 8.125" "\"median_ms\": 1e309" "number overflows f64 range")
-          (make-fault "g4.json" "2026-01-02T03:04:05.678Z" "2026-02-29T12:00:00.000Z" "invalid G4 timestamp_utc")
-          (make-fault "g4.json" "2026-01-02T03:04:05.678Z" "2026-99-99T99:99:99.999Z" "invalid G4 timestamp_utc")
-          (make-fault "node.json" "}}\n" "}" "malformed JSON from")
-          (make-fault "node.json" "{\"runtime\"" "{\"runtime\": \"Node v1\", \"runtime\"" "duplicate object key")
-          (make-fault "node.json" "\"runtime\"" "\"status\": \"FAIL\", \"runtime\"" "invalid Node benchmark output")
-          (make-fault "node.json" "\"max_ms\": 1.1e1" "\"max_ms\": 1e1" "G1 Node JS invalid range")
-          (make-fault "bun.json" "Bun 1.3.0" "Node v24.0.0" "invalid Bun benchmark output")
-          (make-fault "bun.json" "\"median_ms\": 8.753" "\"median_ms\": \"8.753\""
-                      "G1 Bun Alien invalid median_ms: \"8.753\"")
-          (make-fault "bun.json" "\"checksum_raw\": 6801931.069121755" "\"checksum_raw\": 6801931.0693"
-                      "G1 Bun JS checksum mismatch")
-          (make-fault "bun.json" "" (swap-all (bun-json) "6801931.06" "6801931.07" 0) "G1 Bun Alien checksum mismatch")
-          (make-fault "go.json" "" (swap-all (go-json) "335502.04" "335502.05" 0) "G2A Go checksum mismatch")
-          (make-fault "go.json" "9.5, " "" "G1 Go malformed Go samples: {\"checksums\": [6801931.069121718, ")
-          (make-fault "go.json" "[6801931.069121718, " "[6801931.069121719, " "G1 Go non-deterministic")
-          (make-fault "go.json" "{\"g1\"" "{\"status\": \"SKIP\", \"g1\"" "malformed Go bridge reply")
-          (make-fault "g4.json" "\"runs\": 5" "\"runs\": 4" "G4A -O1 invalid runs: 4")
-          (make-fault "g4.json" "\"p99_ms\": 3.5" "\"p99_ms\": 5" "p99_ms exceeds max_applied_ms")
-          (make-fault "g4.json" "05.678Z" "05Z" "invalid G4 timestamp_utc")
-          (make-fault "bin/node" "case" "exit 5; case" "exit 5 from")
-          (make-fault "bin/bun" "exec cat" "echo broken pipe >&2; exit 7; cat" "exit 7 from")
-          (make-fault "bin/bun" "exec cat" "echo half a report; exit 7; cat"
-                      " bench/games/bench_w4.mjs\nhalf a report\n")
-          (make-fault "bin/bun" "exec cat" "exit 124; cat" "timed out after 900 s: ")
-          (make-fault "bin/go" "if [" "exit 3; if [" "exit 3 from")
-          (make-fault "bin/go" "printf" "echo no compiler >&2; exit 1; printf" "no compiler")
-          (make-fault "bin/go" "printf 0123456789" ":" "invalid size of build/games/bench_go.wasm")
-          (make-fault "build/alien" "echo" "echo type error >&2; exit 1; echo" "type error")
-          (make-fault "build/alien-run" "echo" "exit 4; echo" "exit 4 from")
-          (make-fault "build/alien-run" "exec cat \"$ROOT/g4.json\"" "cat \"$ROOT/g4.json\"; exit 7"
-                      "exit 7 from ./build/alien-run --lib-dir lib bench/games/bench_g4.aln --no-write\n")
-          (make-fault "g4.json" "\"gzip9_bytes\": 40000" "\"gzip9_bytes\": 9007199254740993"
-                      "G4A -O1 invalid gzip9_bytes: 9007199254740992")
-          (make-fault "g4.json" "\"raw_bytes\": 120000" "\"raw_bytes\": 1e300" "G4A -O2 invalid raw_bytes: 1e+300")
-          (make-fault "bench/games/games_v8_bridge.mjs" "function sizes" "function" "SyntaxError")
-          (make-fault "bench/games/games_v8_bridge.mjs" "[bytes.byteLength, " "["
-                      "invalid size of build/games/plasma_rift.wasm: [21]")))
-
-  ;; Each planted fault must fail with its own error and leave both old reports alone.
-  (def check-faults ((ctx Ctx) (root str) (fs (list Fault)) (n i64)) -> bool (!io !fs !fs-ro !exec)
-    (if (null fs)
-      (pass (cat (str n) " faults in child programs and their output are refused, old reports kept"))
-      (let* ((f (car fs))
-             (path (sh/path-join root (fault-file f)))
-             (games (cat root "/bench/games"))
-             (saved (read-file path))
-             (_old (progn (write-file (cat games "/results.json") "old")
-                          (write-file (cat games "/results_g4.json") "old")))
-             (_bug (write-file path (if (equal (fault-old f) "") (fault-new f) (swap saved (fault-old f) (fault-new f)))))
-             (r (run-elf ctx root root nil nil))
-             (_back (write-file path saved)))
-        (and (expect-fail (cat (fault-file f) " fault " (str n)) r 1 (fault-want f))
-             ;; A shell may first warn on stderr that the locale of the caller is not installed.
-             (chk (has-text (at r 2) "[FAIL] run_all_benchmarks: ") (cat "no [FAIL] line: " (at r 2)))
-             (chk (and (equal (read-file (cat games "/results.json")) "old")
-                       (equal (read-file (cat games "/results_g4.json")) "old"))
-                  "a failed run touched a report")
-             (check-faults ctx root (cdr fs) (fx+ n 1)))))))
+  ;; Supply the payload replacement sites for each build step.
+  (def plants () -> (list Plant) (build/plants)))

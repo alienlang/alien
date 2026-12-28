@@ -1,0 +1,69 @@
+(module entry_mods.mutants
+  (export modes leaf-mutants core-mutants run-mutants)
+  (import str :as s)
+  (import entry_mods.builds :only (need compile-leaf build-bin run-modes))
+
+  ;; Scenarios of a full-profile binary, cheapest and most decisive first. A lifecycle fault that
+  ;; would deadlock the worker first fails the direct comparison, so no mutant has to time out.
+  (def modes () -> (list str) (list "direct" "wrap" "trap" "contract" "teardown" "failstart" "spawnfail"))
+
+  ;; Count non-overlapping occurrences, so a mutant can't drift onto a second matching site.
+  (def- count-of ((text str) (needle str) (pos i64)) -> i64
+    (let ((i (string-find text needle pos)))
+      (if (fx< i 0) 0 (fx+ 1 (count-of text needle (fx+ i (len needle)))))))
+
+  ;; Plant one fault in a source whose matching site hasn't moved.
+  (def- plant ((src str) (m (vec str))) -> str
+    (if (fx= (count-of src (at m 1) 0) 1) (s/replace-all src (at m 1) (at m 2))
+      (error (cat "core_boundary_test: mutant site drifted: " (at m 0)))))
+
+  ;; Faults in the leaf decisions. Verification alone can't catch these, which is the point.
+  (def leaf-mutants () -> (list (vec str))
+    (list (vec "empty alloc size" "(return (if (= nbytes 0) 1 nbytes)))" "(return (if (= nbytes 0) 2 nbytes)))")
+          (vec "alloc length offset" "(+ (shr (len own) 1) (shl slot 3))" "(+ (shr (len own) 2) (shl slot 3))")
+          (vec "metadata owned slots" "(return (if (= kind 8) 3 1)))" "(return (if (= kind 8) 2 1)))")
+          (vec "wake mask" "(bit-and (shr fx 16) 15)" "(bit-and (shr fx 17) 15)")
+          (vec "state width" "(bit-and fx 511)" "(bit-and fx 255)")
+          (vec "handback result" "(call-leaf amm_s_copy_cstr err req_err)\n  (return rc))"
+               "(call-leaf amm_s_copy_cstr err req_err)\n  (return 0))")
+          (vec "teardown precedence" "(and (= detach_rc 0) (= shut_rc 0))" "(= detach_rc 0)")
+          (vec "null struct" "(or (slice-null? dst) (< n 4)" "(or (< n 4)")
+          (vec "null TIFF" "(or (slice-null? tiff) (< n 8))" "(< n 8)")
+          (vec "preview option range" "(u> (ptr-load-i64 args 6) 1)" "(u> (ptr-load-i64 args 6) 2)")
+          (vec "thumbnail source bit" "(bit-and (shr ori_word 16) 1)" "(bit-and (shr ori_word 17) 1)")))
+
+  ;; Faults in the C wrapper that performs those decisions, including its argument vectors and native dispatch.
+  (def core-mutants () -> (list (vec str))
+    (list (vec "recorded length" "(int64_t)(uintptr_t)p, nbytes)" "(int64_t)(uintptr_t)p, want)")
+          (vec "discard count" "amm_s_owned_slots(r->kind)" "amm_s_owned_slots(2)")
+          (vec "teardown order" "amm_s_shutdown_outcome(why, detach_rc, shut_rc"
+               "amm_s_shutdown_outcome(why, shut_rc, detach_rc")
+          (vec "TIFF clamp" "len > 65536u ? 65536" "len > 4096u ? 4096")
+          (vec "image init size" "amm_s_zero_struct(AMM_BYTES(img))" "amm_s_zero_struct((uint8_t *)img, 24)")
+          (vec "metadata free slot" "free(m->exif_data); free(m->xmp_data);" "free(m->exif_data);")
+          (vec "trap discard" "if (rc != 0) amm_discard(r);" "if (rc > 0) amm_discard(r);")
+          (vec "region order" "w, h, 4, x, y" "w, h, 4, y, x")
+          (vec "handback refusal" "amm_s_handback(why, r.rc" "amm_s_handback(0, r.rc")
+          (vec "preview dropped" "w, h, prefer_preview }" "w, h, prefer_preview & 0 }")
+          (vec "plain thumbnail preview" "amm_decode_thumbnail_ex(in, n, w, h, 0, lim, out)"
+               "amm_decode_thumbnail_ex(in, n, w, h, 1, lim, out)")
+          (vec "read output size" "amm_run(kind, a, NULL, out, sz, NULL)" "amm_run(kind, a, NULL, out, sz ? 1 : 1, NULL)")
+          (vec "read argument order" "{ AMM_ADDR(in), (int64_t)n, AMM_ADDR(out) }"
+               "{ AMM_ADDR(in), AMM_ADDR(out), (int64_t)n }")
+          (vec "native command kind" "amm_native_execute(r->kind," "amm_native_execute(r->kind == 9 ? 2 : r->kind,")
+          (vec "native extent" "(uintptr_t)r->args, r->extent, r->limits" "(uintptr_t)r->args, 0, r->limits")))
+
+  ;; Rebuild one mutant at a time and require a scenario to reject it. Leaf mutants keep the clean
+  ;; wrapper and wrapper mutants keep the clean leaf, so a kill says which side the check covers.
+  (def run-mutants ((cc str) (root str) (tmp str) (target str) (leaf-src str) (core-src str) (leaf-o str)
+                     (leaf-side bool) (xs (list (vec str))) (killed i64)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null xs)
+      killed
+      (let* ((m (car xs)) (src (cat tmp (if leaf-side "/mutant.aln" "/mutant.c")))
+             (_1 (write-file src (plant (read-file (if leaf-side leaf-src core-src)) m)))
+             (obj (if leaf-side (compile-leaf root tmp src target nil "mutant" nil) leaf-o))
+             (bin (build-bin cc root tmp obj (if leaf-side core-src src) "1" "mutant-bin"))
+             (r (run-modes bin (modes) ""))
+             (_2 (need (not (fx= (at r 0) 0)) (cat "mutant survived: " (at m 0) "\n" (at r 1)))))
+        (print (cat "  [OK] mutant killed: " (at m 0)))
+        (run-mutants cc root tmp target leaf-src core-src leaf-o leaf-side (cdr xs) (fx+ killed 1))))))

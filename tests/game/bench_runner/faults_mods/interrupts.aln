@@ -1,0 +1,41 @@
+(module bench_runner.faults_mods.interrupts
+  (export check-interrupts)
+  (import sh :as sh)
+  (import bench_runner.support :only (chk Ctx ctx-elf pass swap))
+  (import bench_runner.checkout :only (run-env))
+
+  ;; ---- Signals ----
+
+  ;; Shell program that starts the benchmark ($2) in the stand-in checkout $1 as its own process group, waits until its
+  ;; child has become sleep, sends signal $3 to the group as a terminal does on Ctrl-C, and prints whether it ended. The
+  ;; child has another process group, so the watchdog must end it. A shell starts background commands with SIGINT ignored,
+  ;; unlike a terminal.
+  (def- interrupt-source () -> str
+    (string-join
+      (list "PATH=/usr/bin:/bin"
+            "cd \"$1\" && rm -f pid"
+            "env --default-signal=INT PATH=\"$1/bin\" \"$(command -v timeout)\" -k 5 -- 60 \"$2\" >/dev/null 2>&1 &"
+            "group=$!"
+            "n=0; until [ -s pid ] || [ $n -ge 600 ]; do sleep 0.05; n=$((n + 1)); done"
+            "read -r child <pid || { kill -s KILL -- \"-$group\"; exit 1; }"
+            "n=0; until read -r name <\"/proc/$child/comm\" && [ \"$name\" = sleep ] || [ $n -ge 600 ]; do"
+            "  sleep 0.05; n=$((n + 1))"
+            "done"
+            "kill -s \"$3\" -- \"-$group\""
+            "n=0; while [ -d \"/proc/$child\" ] && [ $n -lt 60 ]; do sleep 0.05; n=$((n + 1)); done"
+            "if [ -d \"/proc/$child\" ]; then kill -s KILL \"$child\"; echo survived; else echo ended; fi")
+      "\n"))
+
+  ;; A signal to the process group of the benchmark ends its child too.
+  (def check-interrupts ((ctx Ctx) (root str) (signals (list str))) -> bool (!io !fs !fs-ro !exec)
+    (if (null signals)
+      (pass "SIGINT, SIGTERM and SIGKILL to the process group end the running child")
+      (let* ((path (cat root "/bin/node"))
+             (saved (read-file path))
+             (wait (cat "echo $$ >\"$ROOT/pid.new\"; mv \"$ROOT/pid.new\" \"$ROOT/pid\"\n" "exec sleep 100\n"))
+             (_slow (write-file path (swap saved "case" (cat wait "case"))))
+             (r (sh/exec-timeout 90 (run-env root nil)
+                  (list "/bin/sh" "-c" (interrupt-source) "_" root (ctx-elf ctx) (car signals)) "")))
+        (write-file path saved)
+        (and (chk (equal (at r 1) "ended\n") (cat "child after SIG" (car signals) ": " (at r 1) (at r 2)))
+             (check-interrupts ctx root (cdr signals)))))))
