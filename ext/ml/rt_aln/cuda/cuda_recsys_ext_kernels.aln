@@ -1,0 +1,929 @@
+;;; ext/ml/rt_aln/cuda/cuda_recsys_ext_kernels.aln -- Launch planners of the CUDA quantization, RecSys and jagged verbs.
+;;;
+;;; QUANT_* packs weights to 4 or 8 bits and multiplies with them. RQ_* fuses activation, normalization and INT8 quantization
+;;; for quantized rankers. The unprefixed bf16 verbs (TBE, DLRM, ADAM_STEP and so on) train a mixed-precision ranker, and JBA_*
+;;; runs tensor-core attention and products over jagged batches.
+;;;
+;;; Each planner parses its tokens, checks the operands and picks the kernels, their grids and their arguments. The argument
+;;; lists follow the signatures of the entries that emit_quant, emit_recsys_quant, emit_recsys_v2 and emit_jagged_bmm_attn
+;;; produce: every kernel gets its own list, in order and with the exact parameter types. cuda_recsys_ext_test compares each of
+;;; them with the emitted PTX. Error codes and texts are those of the C runtime, so clients need no change.
+
+(module cuda_recsys_ext_kernels
+  (import cuda_recsys_ext_ctx :as c)
+  (export quant-verb-names plan-quant rq-verb-names plan-rq rv2-verb-names plan-rv2 jba-verb-names plan-jba jagged-format-id
+          jagged-scan jagged-grid-ok)
+
+  ;; ---- QUANT_*: packed weight products ----
+
+  ;; Verbs of this family.
+  (def quant-verb-names () -> (list str)
+    (list "QUANT_WARMUP" "QUANT_PACK_W8" "QUANT_PACK_W4" "QUANT_W8A16_GEMV" "QUANT_W4A16_GEMV" "QUANT_W8A16_GEMM"
+          "QUANT_W4A16_GEMM"))
+
+  ;; Tensor-core tile kernels in the order of their selection index: name, log2 of the M tile, log2 of the N tile, threads,
+  ;; shared memory and the divisor of K. The four qmmv kernels size threads and memory for each launch.
+  (def- quant-tiles () -> list
+    '(("qmma_w8_wide" 7 6 128 40960 32) ("qmma_w8_mid" 6 5 128 40960 32) ("qmma_w8_m32" 5 6 128 81920 128)
+      ("qmma_w8_skinny" 5 5 128 49152 32) ("qmma_w4_wide" 6 7 256 24576 32) ("qmma_w4_mid" 6 5 128 36864 32)
+      ("qmma_w4_skinny" 5 5 128 40960 32) ("qmmv_w8_t1" 3 4 0 0 128) ("qmmv_w8_t2" 4 4 0 0 128) ("qmmv_w4_t1" 3 4 0 0 128)
+      ("qmmv_w4_t2" 4 4 0 0 128)))
+
+  ;; Selection index for a shape. The rules come from sweeps on an A100: decode streams weights through registers, up to 32
+  ;; rows split K inside the block, and long prefills use the wide tiles unless the output is narrow.
+  (def- quant-tile-index ((w4 bool) (m int) (n int) (k int) (group int)) -> i64
+    (let ((k128 (= (mod k 128) 0)))
+      (cond
+        ((and (<= m 16) k128 (or (not w4) (= group 128)))
+         (cond
+           ((<= m 8) (if w4 9 7))
+           (w4 10)
+           (t 8)))
+        (w4 (cond ((<= m 32) 6) ((and (>= m 256) (>= n 5120) (<= k 4096)) 4) (t 5)))
+        ((<= m 32) (if (and (>= n 4096) k128) 2 3))
+        ((or (< m 256) (<= n 2048)) 1)
+        (t 0))))
+
+  ;; A tensor-core launch, or nil when the shape or the alignment calls for a fallback kernel.
+  (def- quant-tile-plan ((w4 bool) (dt i64) (m int) (n int) (k int) (group int) (groups int) (x any) (w any) (args list)) -> any
+    (if (or (not (or (fx= dt (c/dt-bf16)) (fx= dt (c/dt-f16)))) (< m 2) (not (= (mod k 32) 0))
+            (not (c/aligned (list (c/slot-ptr x) (c/slot-ptr w)) 16)) (and w4 (> (* n groups) 4294967295)))
+      nil
+      (let* ((e (nth (quant-tile-index w4 m n k group) (quant-tiles)))
+             (bm (fxshl 1 (nth 1 e)))
+             (bn (fxshl 1 (nth 2 e)))
+             (mt (c/ceil-div m bm))
+             (nt (c/ceil-div n bn))
+             (decode (fx= (nth 3 e) 0))
+             (warps
+               (cond
+                 ((< (/ k 256) 1) 1)
+                 ((> (/ k 256) 8) 8)
+                 (t (/ k 256))))
+             (gy (if decode mt nt)))
+        (if (or (> gy 65535) (not (= (mod k (nth 5 e)) 0)))
+          nil
+          (c/make-launchplan "quant" (cat (nth 0 e) (if (fx= dt (c/dt-f16)) "_f16" "_bf16")) (if decode nt mt) gy 1
+                             (if decode (* warps 32) (nth 3 e)) 1 1
+                             (if decode (* (* warps (fx/ bm 8)) 512) (nth 4 e)) args)))))
+
+  ;; True when a group size is one that the kernels know.
+  (def- group-ok ((g any)) -> bool (or (= g 32) (= g 64) (= g 128)))
+
+  ;; Overlap of the first items of two slots.
+  (def- any-meets ((out any) (ins list)) -> bool (and (not (null ins)) (or (c/slots-meet out (car ins)) (any-meets out (cdr ins)))))
+
+  ;; QUANT_PACK_W8 w packed scale N K, and QUANT_PACK_W4 w packed scale zero N K group symmetric.
+  (def- plan-quant-pack ((st c/RtState) (verb str) (a (list str)) (w4 bool)) -> (pair sym any)
+    (let* ((d (if w4 4 3)) (n (c/parse-u64 (c/tok a d))) (k (c/parse-u64 (c/tok a (fx+ d 1))))
+           (g (if w4 (c/parse-u64 (c/tok a 6)) 1)) (sy (if w4 (c/parse-u64 (c/tok a 7)) 0)))
+      (if (not (and (fx= (length a) (if w4 8 5)) n k g sy (c/in-range n 1 (c/i32-max)) (c/in-range k 1 (c/i32-max))
+                    (or (not w4) (and (= (mod k 8) 0) (group-ok g) (<= sy 1)))))
+        (c/rt-err "ERR_INVALID_ARG"
+                  (cat verb " expects W packed scale "
+                       (if w4
+                         "zero N K group(32|64|128) symmetric(0|1), with K divisible by eight"
+                         "N K")))
+        (let* ((w (c/slot-at st a 0)) (pk (c/slot-at st a 1)) (sc (c/slot-at st a 2)) (ze (if w4 (c/slot-at st a 3) nil))
+               (nk (* n k)) (meta (if w4 (* n (c/ceil-div k g)) n)) (dt (if (null w) -1 (c/tensorslot-dtype w)))
+               (gx (if w4 (c/ceil-div meta 4) n)))
+          (cond ((not (and (float-dt dt) (c/slot-exact w nk) (packed-ok pk w4 (if w4 (/ nk 8) nk)) (c/slot-exact sc meta)
+                           (c/slot-fits sc (c/dt-f32) meta 1) (not (any-meets pk (list w sc))) (not (c/slots-meet sc w))
+                           (or (not w4)
+                               (and (c/slot-exact ze meta) (c/slot-fits ze (c/dt-f32) meta 1)
+                                    (not (any-meets ze (list w pk sc)))))))
+                 (c/rt-err "ERR_INVALID_ARG"
+                           (cat verb " needs distinct CUDA slots with matching dtype and element counts")))
+                ((> gx (c/i32-max)) (c/rt-err "ERR_INVALID_ARG" (cat verb " grid exceeds CUDA grid limits")))
+                (w4 (c/plan-steps st
+                                  (list (c/launch1 "quant" "quant_pack_w4" gx 1 128
+                                                   (append (c/args-ptr (list w pk sc ze)) (c/args-u32 (list n k g sy dt)))))))
+                (t (c/plan-steps st
+                                 (list (c/launch1 "quant" "quant_pack_w8" gx 1 128
+                                                  (append (c/args-ptr (list w pk sc)) (c/args-u32 (list n k dt))))))))))))
+
+  ;; True for f32, f16 and bf16.
+  (def- float-dt ((dt i64)) -> bool (or (fx= dt 0) (fx= dt 7) (fx= dt 8)))
+
+  ;; True when a packed weight tensor has the word type of its width and exactly the right size.
+  (def- packed-ok ((s any) (w4 bool) (items int)) -> bool
+    (and (c/slot-exact s items)
+         (if w4
+           (or (fx= (c/tensorslot-dtype s) (c/dt-i32)) (fx= (c/tensorslot-dtype s) (c/dt-u32)))
+           (fx= (c/tensorslot-dtype s) (c/dt-u8)))))
+
+  ;; An optional operand by token: (t . slot-or-nil), or nil for a bad token or a stale handle.
+  (def- opt-slot ((st c/RtState) (a (list str)) (i i64)) -> any
+    (let ((h (c/parse-u64 (c/tok a i))))
+      (cond ((null h) nil) ((= h 0) (cons t nil)) (t (let ((s (c/rt-find-tensor st h))) (if (null s) nil (cons t s)))))))
+
+  ;; QUANT_W8A16_{GEMV,GEMM} x packed scale y M N K bias residual, and QUANT_W4A16_{GEMV,GEMM} with zero after scale and group
+  ;; after K. The residual may be the output itself.
+  (def- plan-quant-mul ((st c/RtState) (verb str) (a (list str)) (w4 bool) (gemv bool)) -> (pair sym any)
+    (let* ((o (if w4 4 3)) (e (if w4 9 7)) (m (c/parse-u64 (c/tok a (fx+ o 1)))) (n (c/parse-u64 (c/tok a (fx+ o 2))))
+           (k (c/parse-u64 (c/tok a (fx+ o 3)))) (g (if w4 (c/parse-u64 (c/tok a 8)) 1)))
+      (if (not (and (fx= (length a) (if w4 11 9)) m n k g (c/in-range n 1 (c/i32-max)) (c/in-range k 1 (c/i32-max))
+                    (c/in-range m 1 (if gemv 8 (c/i32-max))) (or (not w4) (and (= (mod k 8) 0) (group-ok g)))))
+        (c/rt-err "ERR_INVALID_ARG"
+                  (cat verb " expects X packed scale " (if w4 "zero Y M N K group bias residual" "Y M N K bias residual")))
+        (let* ((x (c/slot-at st a 0)) (w (c/slot-at st a 1)) (sc (c/slot-at st a 2)) (ze (if w4 (c/slot-at st a 3) nil))
+               (y (c/slot-at st a o)) (bi (opt-slot st a e)) (re (opt-slot st a (fx+ e 1))) (groups (if w4 (c/ceil-div k g) 0))
+               (meta (if w4 (* n groups) n)) (mn (* m n)) (dt (if (null x) -1 (c/tensorslot-dtype x))))
+          (if (not (and (float-dt dt) (c/slot-exact x (* m k)) (packed-ok w w4 (if w4 (/ (* n k) 8) (* n k)))
+                        (c/slot-exact sc meta) (c/slot-fits sc (c/dt-f32) meta 1)
+                        (or (not w4) (and (c/slot-exact ze meta) (c/slot-fits ze (c/dt-f32) meta 1))) (c/slot-exact y mn)
+                        (c/slot-fits y (c/dt-f32) mn 1) (not (any-meets y (list x w sc ze))) bi re
+                        (or (null (cdr bi))
+                            (and (c/slot-exact (cdr bi) n) (c/slot-fits (cdr bi) (c/dt-f32) n 1)
+                                 (not (c/slots-meet y (cdr bi)))))
+                        (or (null (cdr re))
+                            (and (c/slot-exact (cdr re) mn) (c/slot-fits (cdr re) (c/dt-f32) mn 1)
+                                 (or (= (c/slot-ptr (cdr re)) (c/slot-ptr y)) (not (c/slots-meet y (cdr re))))))))
+            (c/rt-err "ERR_INVALID_ARG"
+                      (cat verb " needs CUDA slots with matching dtype, element counts, and no output alias except residual"))
+            (quant-mul-launch st verb w4 gemv dt m n k g groups x w
+                              (append (c/args-by (if w4 "rrrrroo" "rrroroo") (list x w sc ze y (cdr bi) (cdr re)))
+                                      (c/args-u32 (list m n k groups (cond ((not w4) 0) ((= g 32) 5) ((= g 64) 6) (t 7)) dt)))))))))
+
+  ;; Picks tensor cores, then the staged decode kernel, then the scalar kernel of the verb. All of them share one signature.
+  (def- quant-mul-launch ((st c/RtState) (verb str) (w4 bool) (gemv bool) (dt i64) (m int) (n int) (k int) (g int)
+                          (groups int) (x any) (w any) (args list)) -> (pair sym any)
+    (let ((tc (quant-tile-plan w4 dt m n k g groups x w args)))
+      (if tc
+        (c/plan-steps st (c/smem-steps st tc))
+        (let* ((mma (and gemv (> m 1) (not (fx= dt 0)) (= (mod k 128) 0) (or (not w4) (= g 128))))
+               (thr (if (and (> k 4096) (<= n 4096)) 256 128))
+               (gx (cond (mma (c/ceil-div n 16)) (gemv (c/ceil-div n 4)) (t (* (c/ceil-div n 32) (c/ceil-div m 16)))))
+               (nm (cat "quant_" (if w4 "w4a16" "w8a16") (cond (mma "_mma") (gemv "_gemv") (t "_gemm")))))
+          (if (> gx (c/i32-max))
+            (c/rt-err "ERR_INVALID_ARG" (cat verb " grid exceeds CUDA grid limits"))
+            (c/plan-steps st
+                          (c/smem-steps st
+                                       (c/make-launchplan "quant" nm gx (if (or mma (not gemv)) 1 m) 1 (cond (mma thr) (gemv 128) (t 256)) 1 1
+                                                          (if mma (* (fx/ thr 32) (+ (* (if w4 80 144) 16) 512)) 0) args))))))))
+
+  ;; The function attributes that the entries fns of the quant module still need for 80 KB of shared memory.
+  (def- quant-attrs ((st c/RtState) (fns (list str))) -> list
+    (cond ((null fns) nil)
+          ((has (c/rtstate-attrs st) (cat "quant/" (car fns))) (quant-attrs st (cdr fns)))
+          (t (cons (c/make-hoststep 'fn-attr (list "quant" (car fns) 8 81920)) (quant-attrs st (cdr fns))))))
+
+  ;; Plans one QUANT_* verb. The warmup loads the module and raises the memory limit of the tiles that need it. Another verb may
+  ;; have loaded the module before, so the warmup asks for each attribute that is missing and not for the module.
+  (def plan-quant ((st c/RtState) (verb str) (a (list str))) -> (pair sym any)
+    (cond ((or (not (c/rtstate-cuda st)) (fx< (c/rtstate-sm-major st) 8))
+           (c/rt-err "ERR_UNSUPPORTED" (cat verb " requires a CUDA device with sm_80 or later")))
+          ((equal verb "QUANT_WARMUP")
+           (cond (a (c/rt-err "ERR_PARSE" "QUANT_WARMUP takes no args"))
+                 (t (c/plan-steps st (quant-attrs st (list "qmma_w8_m32_bf16" "qmma_w8_m32_f16"))))))
+          ((equal verb "QUANT_PACK_W8") (plan-quant-pack st verb a nil))
+          ((equal verb "QUANT_PACK_W4") (plan-quant-pack st verb a t))
+          (t (plan-quant-mul st verb a (string-eq-at verb 0 "QUANT_W4") (equal (sub verb 12 16) "GEMV")))))
+
+  ;; ---- RQ_*: quantized ranker layers ----
+
+  ;; Verbs with their operand grammar, in the order of the op number that the error texts use. A letter is one token: s for a
+  ;; tensor, o for one that 0 leaves out, i for a 32-bit integer, l for a 64-bit one and f for a finite float.
+  (def- rq-table () -> list
+    '(("RQ_BIAS_ACT_QUANT_S8" "soooossiii") ("RQ_BIAS_ACT_BF16" "soosiii") ("RQ_TBE_FP8_FWD_BF16" "ssssssiiiiii")
+      ("RQ_RMSNORM_QUANT" "sosooooiif") ("RQ_WUKONG_FM_BF16" "sssiiii") ("RQ_HSTU_ATTN_BF16" "ssssiiii")
+      ("RQ_ACT_BWD_BF16" "sssoiii") ("RQ_BCE_KL_GRAD" "ssosoif") ("RQ_MSE_GRAD_BF16" "ssslf")))
+
+  ;; Verbs of this family.
+  (def rq-verb-names () -> (list str) (cons "RQ_PREPARE" (firsts (rq-table))))
+
+  ;; First element of every row.
+  (def- firsts ((rows list)) -> (list str) (if (null rows) nil (cons (nth 0 (car rows)) (firsts (cdr rows)))))
+
+  ;; Index and row of a verb, or nil.
+  (def- find-row ((rows list) (verb str) (i i64)) -> any
+    (cond ((null rows) nil) ((equal (nth 0 (car rows)) verb) (cons i (car rows))) (t (find-row (cdr rows) verb (fx+ i 1)))))
+
+  ;; Parses the tokens by the grammar. The result is #(slots ints floats), or the first bad kind as a symbol.
+  (def- rq-parse ((st c/RtState) (kinds str) (a (list str)) (i i64) (ss list) (is list) (fs list)) -> any
+    (if (fx>= i (len kinds))
+      (vec (reverse ss) (reverse is) (reverse fs))
+      (case (sub kinds i (fx+ i 1))
+        ("s" (let ((s (c/slot-at st a i)))
+               (if (or (null s) (not (c/tensorslot-is-cuda s))) 'slot (rq-parse st kinds a (fx+ i 1) (cons s ss) is fs))))
+        ("o" (let ((s (opt-slot st a i)))
+               (if (or (null s) (and (cdr s) (not (c/tensorslot-is-cuda (cdr s)))))
+                 'slot
+                 (rq-parse st kinds a (fx+ i 1) (cons (cdr s) ss) is fs))))
+        ("f" (let ((v (c/parse-f32 (c/tok a i)))) (if (null v) 'float (rq-parse st kinds a (fx+ i 1) ss is (cons v fs)))))
+        (else (let ((v (if (equal (sub kinds i (fx+ i 1)) "l") (c/parse-i64 (c/tok a i)) (c/parse-i32 (c/tok a i)))))
+                (if (null v) 'int (rq-parse st kinds a (fx+ i 1) ss (cons v is) fs)))))))
+
+  ;; Plans one RQ_* verb.
+  (def plan-rq ((st c/RtState) (verb str) (a (list str))) -> (pair sym any)
+    (let ((row (find-row (rq-table) verb 0)))
+      (cond ((or (not (c/rtstate-cuda st)) (fx< (c/rtstate-sm-major st) 8))
+             (c/rt-err "ERR_UNSUPPORTED" "RQ kernels require a real NVIDIA CUDA device with sm_80 or newer"))
+            ((equal verb "RQ_PREPARE")
+             (cond (a (c/rt-err "ERR_PARSE" "RQ_PREPARE takes no args"))
+                   ((member "recsys_quant" (c/rtstate-loaded st)) (c/plan-ok st "ready"))
+                   ((c/rtstate-capturing st) (c/ptx-get-fn! st "recsys_quant" "rq_bias_act_bf16"))
+                   (t (c/plan-ok (c/rtstate-with-loaded st (cons "recsys_quant" (c/rtstate-loaded st))) "ready"))))
+            ((not (fx= (length a) (len (nth 2 row))))
+             (c/rt-err "ERR_PARSE" (cat verb " expects " (str (len (nth 2 row))) " args")))
+            (t (let* ((op (car row)) (r (rq-parse st (nth 2 row) a 0 nil nil nil)))
+                 (if (symbolp r)
+                   (c/rt-err "ERR_INVALID_ARG"
+                             (if (and (fx= op 8) (eq r 'int))
+                               "RQ_MSE_GRAD_BF16: bad N"
+                               (cat "RQ op " (str op)
+                                    (case r (slot ": invalid slot handle") (int ": bad int arg") (else ": bad float arg")))))
+                   (let ((steps (rq-steps op (at r 0) (at r 1) (at r 2))))
+                     (if (null steps)
+                       (c/rt-err "ERR_INVALID_ARG"
+                                 (cat "RQ op " (str op) ": invalid args, dtype, alignment, or aliasing"))
+                       (c/plan-steps st steps)))))))))
+
+  ;; Steps of op number op, or nil when an operand does not fit.
+  (def- rq-steps ((op i64) (ss list) (ps list) (fs list)) -> any
+    (case op
+      (0 (rq-act-quant ss (nth 0 ps) (nth 1 ps) (nth 2 ps)))
+      (1 (rq-act ss (nth 0 ps) (nth 1 ps) (nth 2 ps)))
+      (2 (rq-tbe ss ps))
+      (3 (rq-rmsnorm ss (nth 0 ps) (nth 1 ps) (nth 0 fs)))
+      (4 (rq-wukong ss (nth 0 ps) (nth 1 ps) (nth 2 ps) (nth 3 ps)))
+      (5 (rq-hstu ss (nth 0 ps) (nth 1 ps) (nth 2 ps) (nth 3 ps)))
+      (6 (rq-act-bwd ss (nth 0 ps) (nth 1 ps) (nth 2 ps)))
+      (7 (rq-bce-kl ss (nth 0 ps) (nth 0 fs)))
+      (else (rq-mse ss (nth 0 ps) (nth 0 fs)))))
+
+  ;; The tensors of op number op as arguments. The operand grammar tells which of them may be absent.
+  (def- rq-ptrs ((op i64) (ss list)) -> list (c/args-by (nth 1 (nth op (rq-table))) ss))
+
+  ;; One launch of the RQ module, or nil when its grid is out of range.
+  (def- rq-launch ((fn str) (gx int) (gy int) (args list)) -> any
+    (if (and (c/in-range gx 1 (c/i32-max)) (c/in-range gy 1 65535))
+      (list (c/launch1 "recsys_quant" fn gx gy 256 args))
+      nil))
+
+  ;; True when rows of k elements take the vector path of the row kernels, which needs 16-byte operands.
+  (def- row-vec ((k int)) -> bool (and (= (mod k 8) 0) (<= k 2048)))
+
+  ;; True when a bias is absent, or is a bf16 or f32 row of k elements.
+  (def- bias-ok ((b any) (k int) (al i64)) -> bool
+    (or (null b) (c/slot-fits b (c/dt-f32) k 4) (c/slot-fits b (c/dt-bf16) k al)))
+
+  ;; 1 when a present slot is f32, else 0.
+  (def- f32-flag ((s any)) -> i64 (if (and (not (null s)) (fx= (c/tensorslot-dtype s) (c/dt-f32))) 1 0))
+
+  ;; True when out is the same tensor as in, or does not touch it.
+  (def- same-or-clear ((out any) (in any)) -> bool
+    (or (null out) (null in) (= (c/tensorslot-handle out) (c/tensorslot-handle in)) (not (c/slots-meet out in))))
+
+  ;; x bias|0 res|0 inv_s|0 y|0 x_q x_scale M K act: bias, residual, activation and INT8 quantization of each row.
+  (def- rq-act-quant ((ss list) (m int) (k int) (act int)) -> any
+    (let* ((x (nth 0 ss)) (b (nth 1 ss)) (r (nth 2 ss)) (i (nth 3 ss)) (y (nth 4 ss)) (q (nth 5 ss)) (s (nth 6 ss)) (mk (* m k))
+           (v (row-vec k)) (al (if v 16 2)))
+      (if (and (>= m 1) (>= k 1) (c/in-range act 0 2) (c/slot-fits x (c/dt-bf16) mk al) (bias-ok b k al)
+               (c/opt-fits r (c/dt-bf16) mk al) (c/opt-fits i (c/dt-f32) k (if v 16 4)) (c/opt-fits y (c/dt-bf16) mk al)
+               (c/slot-fits q (c/dt-u8) mk (if v 8 1)) (c/slot-fits s (c/dt-f32) m 4) (not (any-meets q (list x s b r i)))
+               (not (any-meets s (list x b r i))) (not (any-meets y (list q s b r i))) (same-or-clear y x))
+        (rq-launch "rq_bias_act_quant_s8" m 1 (append (rq-ptrs 0 ss) (c/args-u32 (list m k act (f32-flag b)))))
+        nil)))
+
+  ;; x bias|0 res|0 out M K act: the same fusion without quantization, to bf16 or f32.
+  (def- rq-act ((ss list) (m int) (k int) (act int)) -> any
+    (let* ((x (nth 0 ss)) (b (nth 1 ss)) (r (nth 2 ss)) (o (nth 3 ss)) (mk (* m k)) (of (fx= (f32-flag o) 1))
+           (al (if (and (not of) (row-vec k)) 16 2)))
+      (if (and (>= m 1) (>= k 1) (c/in-range act 0 2) (c/slot-fits x (c/dt-bf16) mk al) (bias-ok b k al)
+               (c/opt-fits r (c/dt-bf16) mk al) (c/slot-fits o (if of (c/dt-f32) (c/dt-bf16)) mk (if of 4 al))
+               (same-or-clear o x) (not (c/slots-meet o b)) (same-or-clear o r))
+        (rq-launch "rq_bias_act_bf16" m 1
+                   (append (rq-ptrs 1 ss) (c/args-u32 (list m k act (f32-flag b) (f32-flag o)))))
+        nil)))
+
+  ;; True for the two index dtypes.
+  (def- index-dt ((s any)) -> bool (or (fx= (c/tensorslot-dtype s) (c/dt-i32)) (fx= (c/tensorslot-dtype s) (c/dt-i64))))
+
+  ;; q_tab row_scale row_offs indices offsets out B T D out_F out_off mean: bags of an FP8 table, eight for each block.
+  (def- rq-tbe ((ss list) (ps list)) -> any
+    (let* ((q (nth 0 ss)) (rs (nth 1 ss)) (ro (nth 2 ss)) (ix (nth 3 ss)) (of (nth 4 ss)) (o (nth 5 ss)) (b (nth 0 ps))
+           (tt (nth 1 ps)) (d (nth 2 ps)) (f (nth 3 ps)) (fo (nth 4 ps)) (tb (* tt b)))
+      (if (and (>= b 1) (>= tt 1) (>= d 1) (>= f 1) (>= fo 0) (<= (+ fo tt) f) (c/in-range (nth 5 ps) 0 1)
+               (c/slot-fits q (c/dt-u8) 0 1) (index-dt ix) (index-dt of) (c/slot-fits ix -1 0 1)
+               (c/slot-fits ro (c/dt-i64) (+ tt 1) 1) (c/slot-fits of -1 (+ tb 1) 1)
+               (c/slot-fits o (c/dt-bf16) (* (* b f) d) 1) (= (mod (c/tensorslot-numel q) d) 0)
+               (c/slot-fits rs (c/dt-f32) (/ (c/tensorslot-numel q) d) 1) (not (any-meets o (list q rs ro ix of))))
+        (rq-launch "rq_tbe_fp8_fwd_bf16" (c/ceil-div tb 8) 1
+                   (append (rq-ptrs 2 ss) (c/args-u32 ps)
+                           (c/args-u64 (list (/ (c/tensorslot-numel q) d) (c/tensorslot-numel ix)))
+                           (c/args-u32 (list (if (fx= (c/tensorslot-dtype ix) (c/dt-i64)) 1 0)
+                                             (if (fx= (c/tensorslot-dtype of) (c/dt-i64)) 1 0)))))
+        nil)))
+
+  ;; x res|0 gamma inv_s|0 out|0 x_q|0 x_scale|0 M K eps: RMSNorm to bf16, INT8 or both.
+  (def- rq-rmsnorm ((ss list) (m int) (k int) (eps f64)) -> any
+    (let* ((x (nth 0 ss)) (r (nth 1 ss)) (g (nth 2 ss)) (i (nth 3 ss)) (o (nth 4 ss)) (q (nth 5 ss)) (s (nth 6 ss)) (mk (* m k))
+           (v (row-vec k)) (al (if v 16 2)))
+      (if (and (>= m 1) (>= k 1) (not (f64< eps 0.0)) (if (null q) (and (null s) (not (null o))) (not (null s)))
+               (c/slot-fits x (c/dt-bf16) mk al) (c/opt-fits r (c/dt-bf16) mk al) (c/slot-fits g (c/dt-bf16) k al)
+               (c/opt-fits i (c/dt-f32) k (if v 16 4)) (c/opt-fits o (c/dt-bf16) mk al)
+               (c/opt-fits q (c/dt-u8) mk (if v 8 1)) (c/opt-fits s (c/dt-f32) m 4) (not (any-meets o (list g i q s)))
+               (same-or-clear o x) (same-or-clear o r) (not (any-meets q (list x g s i r))) (not (any-meets s (list x g i r))))
+        (rq-launch "rq_rmsnorm_quant_bf16" m 1 (append (rq-ptrs 3 ss) (c/args-u32 (list m k)) (list (list 'f32 eps))))
+        nil)))
+
+  ;; x y out B F Kr Dh: pairwise dot products. Tiles of 16 by 8 pairs apply when every extent divides.
+  (def- rq-wukong ((ss list) (b int) (f int) (kr int) (dh int)) -> any
+    (let* ((x (nth 0 ss)) (y (nth 1 ss)) (o (nth 2 ss)) (fk (* f kr))
+           (tile (and (= (mod f 16) 0) (= (mod kr 8) 0) (= (mod dh 16) 0))))
+      (if (and (c/in-range b 1 65535) (>= f 1) (>= kr 1) (>= dh 1) (c/slot-fits x (c/dt-bf16) (* (* b f) dh) 2)
+               (c/slot-fits y (c/dt-bf16) (* (* b kr) dh) 2) (c/slot-fits o (c/dt-bf16) (* b fk) 2)
+               (not (any-meets o (list x y))))
+        (rq-launch "rq_wukong_fm_bf16" (if tile (c/ceil-div (* b (* (/ f 16) (/ kr 8))) 8) (c/ceil-div fk 8)) (if tile 1 b)
+                   (append (rq-ptrs 4 ss) (c/args-u32 (list b f kr dh)) (list (list 'f32 (inv-sqrt dh)))))
+        nil)))
+
+  ;; 1 / sqrt(d) in binary32, as the C runtime computes it.
+  (def- inv-sqrt ((d int)) -> f64 (f32-round (f64/ 1.0 (f32-round (f64sqrt (f32-round (f64 d)))))))
+
+  ;; q k v out B S H Dh: causal pointwise attention with SiLU.
+  (def- rq-hstu ((ss list) (b int) (s int) (h int) (dh int)) -> any
+    (let ((o (nth 3 ss)) (n (* (* (* b s) h) dh)) (ins (list (nth 0 ss) (nth 1 ss) (nth 2 ss))))
+      (if (and (c/in-range b 1 65535) (>= s 1) (>= h 1) (>= dh 1) (all-fit ss (c/dt-bf16) n 2) (not (any-meets o ins)))
+        (rq-launch "rq_hstu_attn_bf16" (c/ceil-div (* s h) 8) b
+                   (append (rq-ptrs 5 ss) (c/args-u32 (list b s h dh))
+                           (list (list 'f32 (inv-sqrt dh)) (list 'f32 (f32-round (f64/ 1.0 (f32-round (f64 s))))))))
+        nil)))
+
+  ;; True when every slot fits.
+  (def- all-fit ((ss list) (dt i64) (need int) (al i64)) -> bool
+    (or (null ss) (and (c/slot-fits (car ss) dt need al) (all-fit (cdr ss) dt need al))))
+
+  ;; x_pre dy dx dbias|0 M K act: activation gradient, with one block for 256 columns.
+  (def- rq-act-bwd ((ss list) (m int) (k int) (act int)) -> any
+    (let ((x (nth 0 ss)) (dy (nth 1 ss)) (dx (nth 2 ss)) (db (nth 3 ss)) (mk (* m k)))
+      (if (and (>= m 1) (>= k 1) (c/in-range act 0 2) (all-fit (list x dy dx) (c/dt-bf16) mk 2) (c/opt-fits db (c/dt-f32) k 4)
+               (same-or-clear dx dy) (not (c/slots-meet dx x)) (not (any-meets db (list x dy dx))))
+        (rq-launch "rq_act_bwd_bf16" (c/ceil-div k 256) 1 (append (rq-ptrs 6 ss) (c/args-u32 (list m k act))))
+        nil)))
+
+  ;; logits targets teacher|0 dlogits loss|0 N kl_alpha: the kernel adds to the loss, so it is cleared first.
+  (def- rq-bce-kl ((ss list) (n int) (alpha f64)) -> any
+    (let* ((l (nth 0 ss)) (g (nth 1 ss)) (te (nth 2 ss)) (d (nth 3 ss)) (lo (nth 4 ss)) (df (fx= (f32-flag d) 1))
+           (p (if (and (>= n 1) (not (f64< alpha 0.0)) (not (f64> alpha 1.0)) (all-fit (list l g) (c/dt-f32) n 4)
+                       (c/opt-fits te (c/dt-f32) n 4) (c/slot-fits d (if df (c/dt-f32) (c/dt-bf16)) n (if df 4 2))
+                       (c/opt-fits lo (c/dt-f32) 1 4) (not (any-meets d (list l g te))) (not (any-meets lo (list l g d te))))
+                (rq-launch "rq_bce_kl_grad" (c/ceil-div n 256) 1
+                           (append (rq-ptrs 7 ss) (list (list 'u32 n) (list 'f32 alpha) (list 'u32 (if df 0 1)))))
+                nil)))
+      (if (and p lo) (cons (c/make-hoststep 'memset-u32 (list (c/slot-ptr lo) 1)) p) p)))
+
+  ;; pred ref dy N scale.
+  (def- rq-mse ((ss list) (n int) (scale f64)) -> any
+    (if (and (>= n 1) (all-fit ss (c/dt-bf16) n 2) (same-or-clear (nth 2 ss) (nth 0 ss))
+             (not (c/slots-meet (nth 2 ss) (nth 1 ss))))
+      (rq-launch "rq_mse_grad_bf16" (c/ceil-div n 256) 1 (append (rq-ptrs 8 ss) (list (list 'u64 n) (list 'f32 scale))))
+      nil))
+
+  ;; ---- mixed-precision RecSys (rt_cuda_recsys_v2.h) ----
+
+  ;; Verbs with their tensor count, integer count, float count and kernel family. BIAS_RELU_FWD_BF16 is a second name that the
+  ;; C runtime accepts for BIAS_RELU_BF16.
+  (def- rv2-table () -> list
+    '(("TBE_FWD_BF16" 5 6 0 fwd) ("TBE_FWD_F16" 5 6 0 fwd) ("TBE_BWD_ADAGRAD_BF16" 12 8 2 bwd) ("TBE_BWD_ADAGRAD_F16" 12 8 2 bwd)
+      ("DLRM_INTERACT_FWD_BF16" 4 4 0 ifwd) ("DLRM_INTERACT_BWD_BF16" 3 4 0 ibwd) ("BIAS_RELU_BF16" 3 3 0 relu)
+      ("BIAS_RELU_FWD_BF16" 3 3 0 relu) ("RELU_BIAS_BWD_BF16" 4 3 0 relubwd) ("GEMM_INTO_BF16" 3 5 0 gemm)
+      ("BCE_FWD_BWD_BF16" 4 1 1 bce) ("ADAM_STEP_BF16" 6 1 5 adam) ("COPY_2D_TO_3D_BF16" 2 4 0 to3d)
+      ("COPY_3D_TO_2D_BF16" 2 4 0 to2d) ("COPY_2D_SLICE_BF16" 2 6 1 slice) ("UNPACK_SHARDED_BF16" 2 6 0 unpack)))
+
+  ;; Verbs of this family.
+  (def rv2-verb-names () -> (list str) (firsts (rv2-table)))
+
+  ;; Tokens i to i + n - 1 as tensors, with nil for one that does not resolve.
+  (def- slots-from ((st c/RtState) (a (list str)) (i i64) (n i64)) -> list
+    (if (fx<= n 0) nil (cons (c/slot-at st a i) (slots-from st a (fx+ i 1) (fx- n 1)))))
+
+  ;; Tokens as integers, 64 bits wide where wide holds and 32 elsewhere, or nil when one is bad.
+  (def- ints-from ((a (list str)) (i i64) (n i64) (wide (list bool))) -> any
+    (let ((v (if (car wide) (c/parse-i64 (c/tok a i)) (c/parse-i32 (c/tok a i)))))
+      (cond ((null v) nil)
+            ((fx= n 1) (list v))
+            (t (let ((r (ints-from a (fx+ i 1) (fx- n 1) (if (null (cdr wide)) wide (cdr wide))))) (if (null r) nil (cons v r)))))))
+
+  ;; Tokens as finite binary32 values, or (nil) when one is not a float. A float that only fits binary64 is kept, because it
+  ;; is an invalid value and not a bad token.
+  (def- floats-from ((a (list str)) (i i64) (n i64)) -> list
+    (if (fx<= n 0) nil (cons (c/parse-f64 (c/tok a i)) (floats-from a (fx+ i 1) (fx- n 1)))))
+
+  ;; True when a float list has the ranges of its verb.
+  (def- floats-ok ((kind sym) (fs list)) -> bool
+    (and (all-f32 fs)
+         (case kind
+           (bwd (and (not (f64< (nth 0 fs) 0.0)) (f64> (f32-round (nth 1 fs)) 0.0)))
+           (bce (not (f64< (nth 0 fs) 0.0)))
+           (adam (and (not (f64< (nth 0 fs) 0.0)) (unit-p (nth 1 fs)) (unit-p (nth 2 fs)) (f64> (f32-round (nth 3 fs)) 0.0)
+                      (not (f64< (nth 4 fs) 0.0))))
+           (else t))))
+
+  ;; True when every value is finite in binary32.
+  (def- all-f32 ((fs list)) -> bool (or (null fs) (and (c/f32-finite-p (car fs)) (all-f32 (cdr fs)))))
+
+  ;; True for 0 <= v < 1 in binary32.
+  (def- unit-p ((v f64)) -> bool (and (not (f64< v 0.0)) (f64< (f32-round v) 1.0)))
+
+  ;; Plans one mixed-precision verb.
+  (def plan-rv2 ((st c/RtState) (verb str) (a (list str))) -> (pair sym any)
+    (let* ((row (cdr (find-row (rv2-table) verb 0))) (ns (nth 1 row)) (ni (nth 2 row)) (kind (nth 4 row)) (n (length a))
+           (nf (if (and (eq kind 'slice) (fx= n 8)) 0 (nth 3 row)))
+           (at-int (if (eq kind 'adam) 11 ns)) (at-f (if (eq kind 'adam) 6 (fx+ ns ni)))
+           (is (if (fx= n (fx+ ns (fx+ ni nf)))
+                 (ints-from a at-int ni (case kind (gemm (list t)) (slice (list nil t t t t nil)) (else (list nil))))
+                 nil))
+           (fs (if (null is) nil (floats-from a at-f nf))))
+      (cond ((or (null is) (member nil fs) (and (eq kind 'slice) (not (floats-ok kind fs))))
+             (c/rt-err "ERR_PARSE" (cat verb ": invalid argument count or token")))
+            ((not (c/rtstate-cuda st))
+             (c/rt-err "ERR_NO_CUDA" (if (eq kind 'gemm) "cublasGemmEx not available" "CUDA not initialized")))
+            ((not (floats-ok kind fs)) (c/rt-err "ERR_INVALID_ARG" (cat verb ": invalid float hyperparameter")))
+            (t (let* ((ss (slots-from st a 0 ns)) (half (if (string-eq-at verb (fx- (len verb) 5) "_BF16") (c/dt-bf16) (c/dt-f16)))
+                      (steps (rv2-steps kind half ss is fs)))
+                 (if (eq steps 'bad)
+                   (c/rt-err "ERR_INVALID_ARG" (cat verb ": bad dims, slots, or aliasing"))
+                   (c/plan-steps st steps)))))))
+
+  ;; Steps of a kernel family, nil when there is nothing to do, or bad.
+  (def- rv2-steps ((kind sym) (dt i64) (ss list) (is list) (fs list)) -> any
+    (case kind
+      (fwd (rv2-tbe-fwd dt ss is))
+      (bwd (rv2-tbe-bwd dt ss is fs))
+      (ifwd (rv2-inter-fwd ss is))
+      (ibwd (rv2-inter-bwd ss is))
+      (relu (rv2-relu ss is))
+      (relubwd (rv2-relu-bwd ss is))
+      (gemm (rv2-gemm ss is))
+      (bce (rv2-bce ss is fs))
+      (adam (rv2-adam ss is fs))
+      (to3d (rv2-copy-3d ss is t))
+      (to2d (rv2-copy-3d ss is nil))
+      (slice (rv2-slice ss is fs))
+      (else (rv2-unpack ss is))))
+
+  ;; One launch of the v2 module.
+  (def- rv2 ((fn str) (gx int) (gy int) (bx int) (by int) (args list)) -> c/LaunchPlan
+    (c/make-launchplan "recsys_v2" (cat "alien_v2_" fn) gx gy 1 bx by 1 0 args))
+
+  ;; True when a tensor is live CUDA bf16 with at least n elements.
+  (def- bf-ok ((s any) (n int)) -> bool (c/slot-fits s (c/dt-bf16) n 1))
+
+  ;; True when no two slots of a list overlap.
+  (def- disjoint ((ss list)) -> bool (or (null ss) (and (not (any-meets (car ss) (cdr ss))) (disjoint (cdr ss)))))
+
+  ;; Checks the bag layout of a TBE verb: tables, row offsets, indices, bag offsets and pooled tensor. The result is
+  ;; (table-rows . index-count), or nil.
+  (def- tbe-layout ((dt i64) (tb any) (ro any) (ix any) (of any) (o any) (is list)) -> any
+    (let ((b (nth 0 is)) (tt (nth 1 is)) (d (nth 2 is)) (f (nth 3 is)) (fo (nth 4 is)))
+      (if (and (>= b 1) (c/in-range tt 1 65535) (c/in-range d 1 1024) (>= f 1) (>= fo 0) (<= (+ fo tt) f)
+               (<= (* b tt) 2147483583) (c/slot-fits tb dt d 1) (c/slot-fits ro (c/dt-i64) tt 1)
+               (c/slot-fits ix (c/dt-i32) 0 1) (c/slot-fits of (c/dt-i32) (+ (* b tt) 1) 1)
+               (c/slot-fits o dt (* (* b f) d) 1) (= (mod (c/tensorslot-numel tb) d) 0)
+               (<= (c/tensorslot-numel ix) (c/i32-max)))
+        (cons (/ (c/tensorslot-numel tb) d) (c/tensorslot-numel ix))
+        nil)))
+
+  ;; tables row_offs indices offsets out B T D out_F out_off mode. The vector kernel packs small bags into one block.
+  (def- rv2-tbe-fwd ((dt i64) (ss list) (is list)) -> any
+    (let* ((tb (nth 0 ss)) (o (nth 4 ss)) (l (tbe-layout dt tb (nth 1 ss) (nth 2 ss) (nth 3 ss) o is)) (b (nth 0 is))
+           (tt (nth 1 is)) (d (nth 2 is)))
+      (if (or (null l) (any-meets o (list tb (nth 1 ss) (nth 2 ss) (nth 3 ss))))
+        'bad
+        (let* ((v (and (= (mod d 8) 0) (c/aligned (list (c/slot-ptr tb) (c/slot-ptr o)) 16))) (dv (/ d 8))
+               (fit (cond ((not v) 1) ((>= dv 128) 1) (t (/ 128 dv)))) (cap (if (> fit 32) 32 fit)) (bags (if (> cap b) b cap))
+               (nm (cat "tbe_fwd_" (if (fx= dt (c/dt-bf16)) "bf16" "f16") (if v "_vec" "_scalar"))))
+          (list (rv2 nm (if v (c/ceil-div b bags) b) tt (if v dv d) (if v bags 1)
+                     (append (c/args-ptr ss) (c/args-i32 is) (list (list 'u64 (car l)) (list 'i32 (cdr l))))))))))
+
+  ;; tables state row_offs indices offsets dout ht_keys ht_vals uniq count inverse grads B T D out_F out_off mode HT max_active
+  ;; lr eps: clear the hash table, insert and look up the rows, clear and accumulate their gradients, then apply Adagrad.
+  (def- rv2-tbe-bwd ((dt i64) (ss list) (is list) (fs list)) -> any
+    (let* ((tb (nth 0 ss)) (sq (nth 1 ss)) (ro (nth 2 ss)) (ix (nth 3 ss)) (of (nth 4 ss)) (dn (nth 5 ss)) (hk (nth 6 ss))
+           (hv (nth 7 ss)) (uq (nth 8 ss)) (ct (nth 9 ss)) (iv (nth 10 ss)) (gr (nth 11 ss)) (l (tbe-layout dt tb ro ix of dn is))
+           (b (nth 0 is)) (tt (nth 1 is)) (d (nth 2 is)) (ht (nth 6 is)) (mx (nth 7 is)))
+      (if (null l)
+        'bad
+        (let* ((rows (car l)) (nnz (cdr l)) (u (if (< nnz rows) nnz rows)))
+          (if (not (and (<= rows (c/i32-max)) (>= ht 2) (= (fxand ht (fx- ht 1)) 0) (> ht u) (>= mx 1) (>= mx u)
+                        (c/slot-fits sq (c/dt-f32) rows 1) (all-fit (list hk hv) (c/dt-i32) ht 1) (c/slot-fits uq (c/dt-i32) mx 1)
+                        (c/slot-fits ct (c/dt-i32) 1 1) (c/slot-fits iv (c/dt-i32) nnz 1)
+                        (c/slot-fits gr (c/dt-f32) (* mx d) 1) (distinct-ptrs ss)
+                        (outs-clear ss (list 0 1 6 7 8 9 10 11))))
+            'bad
+            (let* ((z4 (and (= (mod d 4) 0) (c/aligned (list (c/slot-ptr gr)) 16)))
+                   (av (and (fx= dt (c/dt-bf16)) (or (= d 64) (= d 128) (= d 256))
+                            (c/aligned (list (c/slot-ptr tb) (c/slot-ptr gr)) 16)))
+                   (cap (if (< d 256) d 256)) (dv (/ d 8)) (rpb (if av (/ 128 dv) 1)) (hx (c/ceil-div (* b tt) 8))
+                   (sfx (if (fx= dt (c/dt-bf16)) "bf16" "f16"))
+                   (row-args (list (list 'u64 rows) (list 'i32 nnz))))
+              (list (rv2 "tbe_ht_clear" (c/ceil-div ht 256) 1 256 1 (append (c/args-ptr (list hk hv ct)) (c/args-i32 (list ht))))
+                    (rv2 "tbe_dedup_insert" hx 1 16 8
+                         (append (c/args-ptr (list ro ix of hk hv uq ct)) (c/args-i32 (list b tt (- ht 1))) row-args
+                                 (c/args-i32 (list mx))))
+                    (rv2 "tbe_dedup_lookup" hx 1 16 8
+                         (append (c/args-ptr (list ro ix of hk hv iv)) (c/args-i32 (list b tt (- ht 1))) row-args))
+                    (rv2 (if z4 "tbe_bwd_zero_grads_v4" "tbe_bwd_zero_grads") (if z4 (c/ceil-div (* mx (/ d 4)) 256) mx) 1
+                         (if z4 256 cap) 1 (append (c/args-ptr (list gr ct)) (c/args-i32 (list d))))
+                    (rv2 (cat "tbe_bwd_accum_" sfx) b tt d 1
+                         (append (c/args-ptr (list dn of iv gr)) (c/args-i32 (list b tt d (nth 3 is) (nth 4 is) (nth 5 is) nnz))))
+                    (rv2 (cat "tbe_adagrad_apply_" sfx (if av "_vec" "")) (if av (c/ceil-div mx rpb) mx) 1
+                         (if av dv (pow2-from 32 cap)) rpb
+                         (append (c/args-ptr (list tb sq uq gr ct)) (c/args-i32 (list d))
+                                 (list (list 'f32 (nth 0 fs)) (list 'f32 (nth 1 fs))))))))))))
+
+  ;; The least of p, 2p, 4p and so on that is at least n, up to 256.
+  (def- pow2-from ((p int) (n int)) -> int (if (or (>= p n) (>= p 256)) p (pow2-from (* p 2) n)))
+
+  ;; True when no two slots start at one address.
+  (def- distinct-ptrs ((ss list)) -> bool
+    (or (null ss) (and (not (ptr-in (c/slot-ptr (car ss)) (cdr ss))) (distinct-ptrs (cdr ss)))))
+
+  ;; True when a slot of the list starts at p.
+  (def- ptr-in ((p int) (ss list)) -> bool (and (not (null ss)) (or (= (c/slot-ptr (car ss)) p) (ptr-in p (cdr ss)))))
+
+  ;; all_f pair_i pair_j out B F D P: one block for each row.
+  (def- rv2-inter-fwd ((ss list) (is list)) -> any
+    (let ((x (nth 0 ss)) (o (nth 3 ss)) (b (nth 0 is)) (f (nth 1 is)) (d (nth 2 is)) (p (nth 3 is)))
+      (if (and (>= b 1) (>= f 1) (>= d 1) (>= p 0) (<= (* f d) (c/i32-max)) (<= (+ d p) 2147483391) (bf-ok x (* b (* f d)))
+               (all-fit (list (nth 1 ss) (nth 2 ss)) (c/dt-i32) p 1) (bf-ok o (* b (+ d p))) (outs-clear ss (list 3)))
+        (list (rv2 "dlrm_interact_fwd_bf16" b 1 256 1 (append (c/args-ptr ss) (c/args-i32 is))))
+        'bad)))
+
+  ;; all_f dout d_all_f B F D P. A row that fits shared memory takes one block, else each feature takes one.
+  (def- rv2-inter-bwd ((ss list) (is list)) -> any
+    (let ((x (nth 0 ss)) (g (nth 1 ss)) (dx (nth 2 ss)) (b (nth 0 is)) (f (nth 1 is)) (d (nth 2 is)) (p (nth 3 is)))
+      (if (and (>= b 1) (c/in-range f 1 46340) (c/in-range d 1 1024) (>= p (/ (* f (- f 1)) 2)) (<= (+ d p) (c/i32-max))
+               (bf-ok x (* b (* f d))) (bf-ok dx (* b (* f d))) (bf-ok g (* b (+ d p))) (outs-clear ss (list 2)))
+        (list (if (and (<= (* f d) 4096) (<= (+ d p) 1024))
+                (rv2 "dlrm_interact_bwd_bf16_smem" b 1 256 1 (append (c/args-ptr ss) (c/args-i32 is)))
+                (rv2 "dlrm_interact_bwd_bf16" b f d 1 (append (c/args-ptr ss) (c/args-i32 is)))))
+        'bad)))
+
+  ;; x bias out B C relu, with a bf16 or f32 bias.
+  (def- rv2-relu ((ss list) (is list)) -> any
+    (let* ((x (nth 0 ss)) (bi (nth 1 ss)) (o (nth 2 ss)) (b (nth 0 is)) (n (nth 1 is)) (total (* b n)))
+      (if (and (>= b 1) (>= n 1) (<= total 2147483392) (bf-ok x total) (bf-ok o total) bi (bias-ok bi n 1)
+               (c/in-place o x) (if (= b 1) (c/in-place o bi) (not (c/slots-meet o bi))))
+        (list (rv2 "bias_relu_fwd_bf16" (c/ceil-div total 256) 1 256 1
+                   (append (c/args-ptr ss) (c/args-i32 (list b n (nth 2 is) (f32-flag bi))))))
+        'bad)))
+
+  ;; y dy dx dbias B C relu: one block for each column.
+  (def- rv2-relu-bwd ((ss list) (is list)) -> any
+    (let* ((y (nth 0 ss)) (dy (nth 1 ss)) (dx (nth 2 ss)) (db (nth 3 ss)) (b (nth 0 is)) (n (nth 1 is)) (total (* b n)))
+      (if (and (c/in-range b 1 2147483519) (>= n 1) (<= total (c/i32-max)) (all-fit (list y dy dx) (c/dt-bf16) total 1) db
+               (bias-ok db n 1) (c/in-place dx y) (c/in-place dx dy) (outs-clear ss (list 3)))
+        (list (rv2 "relu_bias_bwd_bf16" n 1 128 1 (append (c/args-ptr ss) (c/args-i32 (list b n (nth 2 is) (f32-flag db))))))
+        'bad)))
+
+  ;; a b out M N K trans_a trans_b through cuBLAS. An empty output needs no call, and an empty K writes zeros.
+  (def- rv2-gemm ((ss list) (is list)) -> any
+    (let* ((a (nth 0 ss)) (b (nth 1 ss)) (o (nth 2 ss)) (m (nth 0 is)) (n (nth 1 is)) (k (nth 2 is)) (ta (not (= (nth 3 is) 0)))
+           (tb (not (= (nth 4 is) 0))) (dt (if (null a) -1 (c/tensorslot-dtype a))) (of (fx= (f32-flag o) 1)))
+      (cond ((not (and (or (fx= dt (c/dt-bf16)) (fx= dt (c/dt-f16))) (c/in-range m 0 (c/i32-max)) (c/in-range n 0 (c/i32-max))
+                       (c/in-range k 0 (c/i32-max)) (c/slot-fits a dt (* m k) 1) (c/slot-fits b dt (* k n) 1)
+                       (c/slot-fits o (if of (c/dt-f32) dt) (* m n) 1) (outs-clear ss (list 2))))
+             'bad)
+            ((or (= m 0) (= n 0)) nil)
+            ((= k 0) (list (c/make-hoststep 'memset-u8 (list (c/slot-ptr o) (* (* m n) (if of 4 2))))))
+            ;; cuBLAS is column-major, so the operands change places.
+            (t (list (c/make-hoststep 'cublas-gemm
+                                      (list (list (cons 'op-a (if tb 'trans 'none)) (cons 'op-b (if ta 'trans 'none)) (cons 'm n)
+                                                  (cons 'n m) (cons 'k k) (cons 'alpha 1.0) (cons 'a (c/slot-ptr b)) (cons 'a-dtype dt)
+                                                  (cons 'lda (if tb k n)) (cons 'b (c/slot-ptr a)) (cons 'b-dtype dt)
+                                                  (cons 'ldb (if ta m k)) (cons 'beta 0.0) (cons 'c (c/slot-ptr o))
+                                                  (cons 'c-dtype (if of (c/dt-f32) dt)) (cons 'ldc n) (cons 'compute 'f32)))))))))
+
+  ;; logits labels dlogits loss B pos_weight: the kernel adds to the loss, so it is cleared first.
+  (def- rv2-bce ((ss list) (is list) (fs list)) -> any
+    (let ((b (nth 0 is)) (lb (nth 1 ss)) (lo (nth 3 ss)))
+      (if (and (c/in-range b 1 2147483392) (bf-ok (nth 0 ss) b) (c/slot-fits lb (c/dt-f32) b 1) (bf-ok (nth 2 ss) b)
+               (c/slot-fits lo (c/dt-f32) 1 1) (c/in-place (nth 2 ss) (nth 0 ss)) (not (c/slots-meet (nth 2 ss) lb)) (outs-clear ss (list 3)))
+        (list (c/make-hoststep 'memset-u32 (list (c/slot-ptr lo) 1))
+              (rv2 "bce_logits_fwd_bwd_bf16" (c/ceil-div b 256) 1 256 1
+                   (append (c/args-ptr ss) (c/args-i32 is) (list (list 'f32 (nth 0 fs))))))
+        'bad)))
+
+  ;; param_f32 param_bf16 grad m v step lr beta1 beta2 eps weight_decay coupled. Empty parameters are a no-op.
+  (def- rv2-adam ((ss list) (is list) (fs list)) -> any
+    (let* ((p (nth 0 ss)) (g (nth 2 ss)) (n (if (null p) 0 (c/tensorslot-numel p))) (gf (fx= (f32-flag g) 1)))
+      (cond ((not (and (c/slot-fits p (c/dt-f32) 0 1) (bf-ok (nth 1 ss) 0) (c/slot-fits g (if gf (c/dt-f32) (c/dt-bf16)) 0 1)
+                       (all-fit (list (nth 3 ss) (nth 4 ss)) (c/dt-f32) 0 1) (c/slot-fits (nth 5 ss) (c/dt-f32) 4 1)
+                       (same-numel (list (nth 1 ss) g (nth 3 ss) (nth 4 ss)) n) (distinct-ptrs ss) (disjoint ss)))
+             'bad)
+            ((= n 0) nil)
+            (t (let ((gx (c/ceil-div n 256)))
+                 (list (rv2 "adam_step_bf16" (if (> gx 131072) 131072 gx) 1 256 1
+                            (append (c/args-ptr ss) (list (list 'u64 n)) (f32-args fs) (c/args-i32 is)
+                                    (list (list 'i32 (if gf 1 0)))))))))))
+
+  ;; Floats as arguments.
+  (def- f32-args ((fs list)) -> list (if (null fs) nil (cons (list 'f32 (car fs)) (f32-args (cdr fs)))))
+
+  ;; True when every slot has n elements.
+  (def- same-numel ((ss list) (n int)) -> bool
+    (or (null ss) (and (= (c/tensorslot-numel (car ss)) n) (same-numel (cdr ss) n))))
+
+  ;; src dst B F D index: one feature slice between [B, D] and [B, F, D].
+  (def- rv2-copy-3d ((ss list) (is list) (to3 bool)) -> any
+    (let* ((s (nth 0 ss)) (o (nth 1 ss)) (b (nth 0 is)) (f (nth 1 is)) (d (nth 2 is)) (i (nth 3 is)) (n2 (* b d)) (n3 (* n2 f)))
+      (if (and (>= b 1) (>= f 1) (>= d 1) (>= i 0) (< i f) (<= n3 2147483392) (bf-ok s (if to3 n2 n3)) (bf-ok o (if to3 n3 n2))
+               (if (= f 1) (c/in-place o s) (not (c/slots-meet o s))))
+        (list (rv2 (if to3 "copy_2d_to_3d_bf16" "copy_3d_to_2d_bf16") (c/ceil-div n2 256) 1 256 1
+                   (append (c/args-ptr ss) (c/args-i32 is))))
+        'bad)))
+
+  ;; src dst B src_stride src_off dst_stride dst_off width [scale]. The scaled kernel serves both forms.
+  (def- rv2-slice ((ss list) (is list) (fs list)) -> any
+    (let* ((s (nth 0 ss)) (o (nth 1 ss)) (b (nth 0 is)) (sr (nth 1 is)) (so (nth 2 is)) (dr (nth 3 is)) (dof (nth 4 is))
+           (w (nth 5 is)))
+      (if (and (c/in-range b 1 65535) (>= w 1) (>= sr 0) (>= so 0) (>= dr 0) (>= dof 0) (or (= b 1) (>= dr w))
+               (bf-ok s (+ (* (- b 1) sr) (+ so w))) (bf-ok o (+ (* (- b 1) dr) (+ dof w))) (not (c/slots-meet o s)))
+        (list (rv2 "copy_2d_slice_scaled_bf16" (c/ceil-div w 256) b 256 1
+                   (append (c/args-ptr ss) (c/args-i32 (list b)) (c/args-u64 (list sr so dr dof)) (c/args-i32 (list w))
+                           (list (list 'f32 (if (null fs) 1.0 (nth 0 fs)))))))
+        'bad)))
+
+  ;; gathered all_f W B T_local D F_total f_off: the shards of an all-gather back into feature order.
+  (def- rv2-unpack ((ss list) (is list)) -> any
+    (let* ((s (nth 0 ss)) (o (nth 1 ss)) (w (nth 0 is)) (b (nth 1 is)) (tl (nth 2 is)) (d (nth 3 is)) (ft (nth 4 is)) (fo (nth 5 is))
+           (ns (* (* w b) (* tl d))) (nd (* (* b ft) d)))
+      (if (and (>= w 1) (>= b 1) (>= tl 1) (>= d 1) (>= ft 1) (>= fo 0) (<= (+ fo (* w tl)) ft) (<= ns 2147483392)
+               (<= nd (c/i32-max)) (bf-ok s ns) (bf-ok o nd) (not (c/slots-meet o s)))
+        (list (rv2 "unpack_sharded_bf16" (c/ceil-div ns 256) 1 256 1 (append (c/args-ptr ss) (c/args-i32 is))))
+        'bad)))
+
+  ;; ---- JBA_*: jagged tensor-core attention and products ----
+
+  ;; Verbs of this family.
+  (def jba-verb-names () -> (list str) (list "JBA_ATTN_FWD" "JBA_ATTN_BWD" "JBA_DENSE_BMM"))
+
+  ;; Id of an element format, or -1.
+  (def jagged-format-id ((s str)) -> i64 (case s ("bf16" 0) ("e4m3" 1) ("e5m2" 2) (else -1)))
+
+  ;; Tensor dtype of a format id.
+  (def- fmt-dt ((f i64)) -> i64 (if (fx= f 0) (c/dt-bf16) (c/dt-u8)))
+
+  ;; Checks CSR offsets, given as an i64-vec, against the packed token count. The result is the longest row, or an error text.
+  ;; Clamping bad offsets is not enough, because rows that decrease would overlap in the output.
+  ;; There is no first offset in an empty vector, so that is the first error.
+  (def jagged-scan ((offs any) (total int)) -> any (scan-part offs 0 (i64-vec-len offs) total))
+
+  ;; The same check for the offsets from i up to n, which are one tensor of a snapshot that may hold two.
+  (def- scan-part ((offs any) (i i64) (n i64) (total int)) -> any
+    (if (or (fx>= i n) (not (fx= (i64-vec-ref offs i) 0))) "jagged offsets must start at zero" (scan-go offs (fx+ i 1) n 0 0 total)))
+
+  ;; Walks the offsets from i on.
+  (def- scan-go ((offs any) (i i64) (n i64) (prev i64) (mx i64) (total int)) -> any
+    (if (fx>= i n)
+      (if (= prev total) mx "last jagged offset must equal the packed token count")
+      (let ((v (i64-vec-ref offs i)))
+        (if (or (fx< v prev) (> v total))
+          "jagged offsets must be nondecreasing and within the tensor"
+          (scan-go offs (fx+ i 1) n v (if (fx> (fx- v prev) mx) (fx- v prev) mx) total)))))
+
+  ;; True when a grid of batch * cols by the tiles of the longest row fits the driver.
+  (def jagged-grid-ok ((batch int) (cols int) (max-len int) (tile int)) -> bool
+    (and (>= batch 0) (>= cols 0) (>= max-len 0) (<= (* batch cols) (c/i32-max)) (<= max-len (* 65535 tile))))
+
+  ;; Checks one operand of a compact batch: live on the device, right dtype, natural alignment. The result is nil or an error.
+  (def- jag-slot-err ((s any) (dt i64) (opt bool) (token str)) -> any
+    (cond ((null s) (if opt nil (c/rt-err "ERR_STALE_HANDLE" (cat "stale jagged tensor handle: " token))))
+          ((not (fx= (c/tensorslot-dtype s) dt))
+           (c/rt-err "ERR_DTYPE" (cat "wrong dtype for jagged tensor handle: " token)))
+          ((not (and (c/slot-fits s dt 0 (c/dtype-bytes dt))
+                     (= (c/tensorslot-nbytes s) (* (c/tensorslot-numel s) (c/dtype-bytes dt)))))
+           (jag-bad))
+          (t nil)))
+
+  ;; The error of a shape, layout, grid or aliasing problem.
+  (def- jag-bad () -> (pair sym any)
+    (c/rt-err "ERR_INVALID_ARG" "invalid jagged operand dimensions, compact layout, grid, or aliasing"))
+
+  ;; First error among operands i to the end of the dtype list. A required operand is an o in opts, an optional one is a z.
+  (def- jag-slots-err ((ss list) (dts (list i64)) (opts str) (a (list str)) (i i64)) -> any
+    (if (null dts)
+      nil
+      (or (jag-slot-err (car ss) (car dts) (fx= (byte opts i) 122) (c/tok a i))
+          (jag-slots-err (cdr ss) (cdr dts) opts a (fx+ i 1)))))
+
+  ;; First handle token that is malformed or stale, as an error. Handle 0 is not an error here.
+  (def- jag-tokens-err ((st c/RtState) (a (list str)) (i i64) (n i64)) -> any
+    (if (fx>= i n)
+      nil
+      (let ((h (c/parse-u64 (c/tok a i))))
+        (cond ((null h) (c/rt-err "ERR_PARSE" "invalid jagged tensor handle"))
+              ((and (> h 0) (null (c/rt-find-tensor st h)))
+               (c/rt-err "ERR_STALE_HANDLE" (cat "stale jagged tensor handle: " (c/tok a i))))
+              (t (jag-tokens-err st a (fx+ i 1) n))))))
+
+  ;; True when no output, given by position, overlaps any other operand.
+  (def- outs-clear ((ss list) (outs (list i64))) -> bool
+    (or (null outs) (and (out-clear ss (nth (car outs) ss) (car outs) 0) (outs-clear ss (cdr outs)))))
+
+  ;; True when out, which sits at position o, overlaps nothing in the list from position i on.
+  (def- out-clear ((ss list) (out any) (o i64) (i i64)) -> bool
+    (or (null ss) (and (or (fx= i o) (not (c/slots-meet out (car ss)))) (out-clear (cdr ss) out o (fx+ i 1)))))
+
+  ;; Name and module of a jagged kernel. Kernels that read or write FP8 use the sm_89 module where the device has it.
+  (def- jag-fn ((st c/RtState) (stem str) (fp8 bool)) -> (pair str str)
+    (let ((new (and fp8 (sm89 st))))
+      (cons (if new "jagged_sm89" "jagged_sm80") (cat "alien_jag_" stem (if new "_sm_89" "_sm_80")))))
+
+  ;; True when the device has native FP8 conversion.
+  (def- sm89 ((st c/RtState)) -> bool
+    (or (fx> (c/rtstate-sm-major st) 8) (and (fx= (c/rtstate-sm-major st) 8) (fx>= (c/rtstate-sm-minor st) 9))))
+
+  ;; One launch of a jagged kernel.
+  (def- jag-launch ((k (pair str str)) (gx int) (gy int) (bx int) (args list)) -> c/LaunchPlan
+    (c/launch1 (car k) (cdr k) gx gy bx args))
+
+  ;; Offset of the copy of k behind the copy of q in the buffer jba-offsets. Equal tensors share one copy.
+  (def- copy-at ((q any) (k any)) -> int (if (or (null k) (= (c/slot-ptr q) (c/slot-ptr k))) 0 (c/tensorslot-nbytes q)))
+
+  ;; The first phase of a jagged verb, in the order of the C runtime: wait for all streams that may write the offsets q and k,
+  ;; reserve the buffer once for both copies, copy them, wait for the copies and read them back. more plans the rest from them.
+  (def- jag-snapshot ((st c/RtState) (q any) (k any) (more any)) -> (pair sym any)
+    (let* ((at-k (copy-at q k)) (bytes (+ (c/tensorslot-nbytes q) (if (> at-k 0) (c/tensorslot-nbytes k) 0)))
+           (copy (lambda (x at-byte) -> any
+                         (c/make-hoststep 'snapshot-offsets (list (list 'jba-offsets at-byte) (c/slot-ptr x) (c/tensorslot-nbytes x))))))
+      (c/plan-phase st
+                    (append (list (c/make-hoststep 'stream-drain nil) (c/make-hoststep 'jba-reserve (list bytes)) (copy q 0))
+                            (if (> at-k 0) (list (copy k at-k)) nil)
+                            (list (c/make-hoststep 'stream-sync nil) (c/make-hoststep 'read-back (list 'jba-offsets bytes))))
+                    more)))
+
+  ;; The last phase of a jagged verb: its launches and the wait for them. The wait stays when there is nothing to launch, and
+  ;; submit-steps! also runs it after a failed launch.
+  (def- jag-finish ((st c/RtState) (ls list)) -> (pair sym any)
+    (c/plan-steps (c/rtstate-with-data st (del (c/rtstate-data st) 'jba-offsets)) (append ls (list (c/make-hoststep 'stream-sync nil)))))
+
+  ;; Checks the copies of the offsets q and k against the token counts tq and tk. The result is the list of their longest rows,
+  ;; or an error.
+  (def- jag-scans ((st c/RtState) (q any) (k any) (tq int) (tk int)) -> any
+    (let* ((v (get (c/rtstate-data st) 'jba-offsets)) (at-k (c/fix (/ (copy-at q k) 4))) (nq (c/fix (c/tensorslot-numel q)))
+           (nk (if (null k) 0 (c/fix (c/tensorslot-numel k)))))
+      (if (or (null v) (not (= (i64-vec-len v) (+ nq (if (fx> at-k 0) nk 0)))))
+        (c/rt-err "ERR_CUDA" "failed to read jagged offset snapshot")
+        (let* ((mq (scan-part v 0 nq tq)) (mk (if (null k) 0 (scan-part v at-k (fx+ at-k nk) tk))))
+          (cond ((stringp mq) (c/rt-err "ERR_INVALID_ARG" mq)) ((stringp mk) (c/rt-err "ERR_INVALID_ARG" mk)) (t (list mq mk)))))))
+
+  ;; Arguments that point at the copied offsets of q and k.
+  (def- snap-args ((q any) (k any)) -> list
+    (list (list 'scratch "jba-offsets" 0)
+          (list 'scratch "jba-offsets" (copy-at q k))))
+
+  ;; Plans one JBA_* verb. The offsets are copied and checked on the host first, so none of these verbs can run inside a
+  ;; capture, and the kernels only see the copy that was checked.
+  (def plan-jba ((st c/RtState) (verb str) (a (list str))) -> (pair sym any)
+    (cond ((not (fx= (length a) (case verb ("JBA_ATTN_FWD" 15) ("JBA_ATTN_BWD" 23) (else 12))))
+           (c/rt-err "ERR_PARSE" "wrong argument count for jagged Tensor Core operation"))
+          ((or (not (c/rtstate-cuda st)) (fx< (c/rtstate-sm-major st) 8))
+           (c/rt-err "ERR_UNSUPPORTED" "jagged Tensor Core operations require CUDA"))
+          ((c/rtstate-capturing st)
+           (c/rt-err "ERR_INVALID_ARG" "jagged Tensor Core operations require an eager runtime stream"))
+          ((equal verb "JBA_DENSE_BMM") (plan-jba-bmm st a))
+          (t (plan-jba-attn st a (equal verb "JBA_ATTN_BWD")))))
+
+  ;; Floats from token i on, or nil when one is not finite in binary32.
+  (def- scales-at ((a (list str)) (i i64) (n i64)) -> any
+    (let ((v (c/parse-f32 (c/tok a i))))
+      (cond ((null v) nil)
+            ((fx= n 1) (list v))
+            (t (let ((r (scales-at a (fx+ i 1) (fx- n 1)))) (if (null r) nil (cons v r)))))))
+
+  ;; q k v cu_q cu_k out lse in_fmt out_fmt H Hkv D mode eff_scale out_scale, and backward
+  ;; q k v cu_q cu_k out lse dout delta dq dk dv in_fmt H Hkv D mode qk_scale dp_scale dq_scale dk_scale dv_scale o_do_scale.
+  (def- plan-jba-attn ((st c/RtState) (a (list str)) (bwd bool)) -> (pair sym any)
+    (let* ((n (if bwd 12 7)) (i (if bwd 13 9)) (in-f (jagged-format-id (c/tok a n)))
+           (out-f (if bwd 0 (jagged-format-id (c/tok a 8)))) (h (c/parse-i64 (c/tok a i))) (hk (c/parse-i64 (c/tok a (fx+ i 1))))
+           (d (c/parse-i32 (c/tok a (fx+ i 2)))) (mode (c/parse-i32 (c/tok a (fx+ i 3)))) (fs (scales-at a (fx+ i 4) (if bwd 6 2))))
+      (cond ((or (fx< in-f 0) (fx< out-f 0)) (c/rt-err "ERR_DTYPE" "unsupported jagged attention format combination"))
+            ((or (null h) (null hk) (null d) (null mode))
+             (c/rt-err "ERR_PARSE" "invalid jagged attention dimensions or mode"))
+            ((null fs) (c/rt-err "ERR_INVALID_ARG" "jagged attention scales must be finite f32 values"))
+            (t (or (jag-tokens-err st a 0 n)
+                   (cond ((not (and (fx<= in-f 1) (or bwd (fx= out-f 0) (and (fx= in-f 1) (fx= out-f 1)))))
+                          (c/rt-err "ERR_DTYPE" "unsupported jagged format/flag combination"))
+                         ((not (and (or (= d 32) (= d 64) (= d 128)) (c/in-range mode 0 3) (c/in-range h 1 (c/i32-max)) (>= hk 1)
+                                    (= (mod h hk) 0)))
+                          (jag-bad))
+                         (t (jba-attn-operands st a bwd in-f out-f h hk d mode fs))))))))
+
+  ;; Checks the attention operands and their offsets, then plans the launches.
+  (def- jba-attn-operands ((st c/RtState) (a (list str)) (bwd bool) (in-f i64) (out-f i64) (h int) (hk int) (d int) (mode int)
+                           (fs list)) -> (pair sym any)
+    (let* ((n (if bwd 12 7)) (ss (slots-from st a 0 n)) (in (fmt-dt in-f)) (hstu (>= mode 2))
+           (bad (jag-slots-err ss (append (list in in in 2 2 (fmt-dt out-f) 0) (if bwd (list in 0 8 8 8) nil))
+                               (if bwd (if hstu "ooooozzozooo" "oooooooooooo") "ooooooz") a 0)))
+      (or bad
+          (let* ((qe (c/tensorslot-numel (nth 0 ss))) (ke (c/tensorslot-numel (nth 1 ss))) (tq (/ qe (* h d))) (tk (/ ke (* hk d)))
+                 (cq (nth 3 ss)) (ck (nth 4 ss)) (b (- (c/tensorslot-numel cq) 1)) (rows (* tq h)))
+            (if (not (and (= (* tq (* h d)) qe) (= (* tk (* hk d)) ke) (<= tq (c/i32-max)) (<= tk (c/i32-max)) (c/in-range b 0 (c/i32-max))
+                          (= (c/tensorslot-numel ck) (+ b 1)) (numels ss (append (list -1 -1 ke -1 -1 qe rows) (list qe rows qe ke ke)))
+                          (jagged-grid-ok b h 0 64)
+                          (outs-clear ss (cond ((not bwd) (list 5 6)) (hstu (list 9 10 11)) (t (list 8 9 10 11))))))
+              (jag-bad)
+              (jag-snapshot st cq ck
+                            (lambda (st1) -> any (jba-attn-launch st1 ss bwd in-f out-f d b tq tk h hk mode fs))))))))
+
+  ;; Checks the copied offsets of an attention verb, then plans its launches.
+  (def- jba-attn-launch ((st c/RtState) (ss list) (bwd bool) (in-f i64) (out-f i64) (d int) (b int) (tq int) (tk int) (h int)
+                         (hk int) (mode int) (fs list)) -> (pair sym any)
+    (let ((mx (jag-scans st (nth 3 ss) (nth 4 ss) tq tk)))
+      (cond ((eq (car mx) 'err) mx)
+            ((not (and (jagged-grid-ok b h (nth 0 mx) 64) (or (not bwd) (jagged-grid-ok b hk (nth 1 mx) (if (= d 128) 32 64)))))
+             (c/rt-err "ERR_INVALID_ARG" "jagged attention exceeds CUDA grid limits"))
+            ((and (fx= out-f 1) (not (sm89 st)))
+             (c/rt-err "ERR_UNSUPPORTED" "E4M3 output requires the native FP8 (sm_89+) module"))
+            (bwd (jag-finish st (jba-bwd-launches st ss in-f d b tq tk (nth 0 mx) (nth 1 mx) h hk mode fs)))
+            (t (jag-finish st (jba-fwd-launches st ss in-f out-f d b tq tk (nth 0 mx) h hk mode fs))))))
+
+  ;; True when every present slot has the wanted number of elements. A want of -1 accepts any number.
+  (def- numels ((ss list) (want list)) -> bool
+    (or (null ss)
+        (and (or (< (car want) 0) (null (car ss)) (= (c/tensorslot-numel (car ss)) (car want))) (numels (cdr ss) (cdr want)))))
+
+  ;; Forward launch, or nil for an empty batch.
+  (def- jba-fwd-launches ((st c/RtState) (ss list) (in-f i64) (out-f i64) (d int) (b int) (tq int) (tk int) (mq int) (h int)
+                          (hk int) (mode int) (fs list)) -> list
+    (if (or (= b 0) (= tq 0) (= mq 0))
+      nil
+      (let ((k (jag-fn st (cat "attn_fwd_" (if (fx= in-f 1) "e4m3_" "bf16_") (if (fx= out-f 1) "e4m3_d" "bf16_d") (str d)) (fx= in-f 1))))
+        (list (jag-launch k (* b h) (c/ceil-div mq 64) 128
+                          (append (c/args-ptr (list (nth 0 ss) (nth 1 ss) (nth 2 ss))) (snap-args (nth 3 ss) (nth 4 ss))
+                                  (c/args-by "ro" (list (nth 5 ss) (nth 6 ss))) (c/args-i64 (list b tq tk h hk)) (f32-args fs)
+                                  (c/args-i32 (list mode))))))))
+
+  ;; Backward launches: the softmax correction, the query gradient, then the key and value gradients.
+  (def- jba-bwd-launches ((st c/RtState) (ss list) (in-f i64) (d int) (b int) (tq int) (tk int) (mq int) (mk int) (h int) (hk int)
+                          (mode int) (fs list)) -> list
+    (let* ((fp (fx= in-f 1)) (ds (str d)) (g (if fp "e4m3_e5m2_bf16_d" "bf16_bf16_bf16_d")) (q (nth 0 ss)) (k (nth 1 ss)) (v (nth 2 ss))
+           (o (nth 5 ss)) (lse (nth 6 ss)) (dn (nth 7 ss)) (de (nth 8 ss)) (dims (c/args-i64 (list b tq tk h hk)))
+           (head (append (c/args-by "rrrroo" (list q k v dn lse de)) (snap-args (nth 3 ss) (nth 4 ss)))) (qs (nth 0 fs)) (dp (nth 1 fs))
+           (gx (c/ceil-div (* tq h) 8)))
+      (if (= b 0)
+        nil
+        (append (if (or (>= mode 2) (= tq 0))
+                  nil
+                  (list (jag-launch (jag-fn st (cat "attn_bwd_delta_bf16_" (if fp "e5m2_d" "bf16_d") ds) fp) (if (> gx 65535) 65535 gx) 1 256
+                                    (append (c/args-ptr (list o dn de)) (c/args-i64 (list tq h)) (f32-args (list (nth 5 fs)))))))
+                (if (or (= tq 0) (= mq 0))
+                  nil
+                  (list (jag-launch (jag-fn st (cat "attn_bwd_dq_" g ds) fp) (* b h) (c/ceil-div mq 64) 128
+                                    (append head (c/args-ptr (list (nth 9 ss))) dims (f32-args (list qs dp (nth 2 fs)))
+                                            (c/args-i32 (list mode))))))
+                (if (or (= tk 0) (= mk 0))
+                  nil
+                  (list (jag-launch (jag-fn st (cat "attn_bwd_dkv_" g ds) fp) (* b hk) (c/ceil-div mk (if (= d 128) 32 64)) 128
+                                    (append head (c/args-ptr (list (nth 10 ss) (nth 11 ss))) dims
+                                            (f32-args (list qs dp (nth 3 fs) (nth 4 fs))) (c/args-i32 (list mode))))))))))
+
+  ;; x y offsets out in_fmt out_fmt K N trans_y silu ab_scale out_inv_scale. An empty K still launches, because the output
+  ;; must become zero.
+  (def- plan-jba-bmm ((st c/RtState) (a (list str))) -> (pair sym any)
+    (let* ((in-f (jagged-format-id (c/tok a 4))) (out-f (jagged-format-id (c/tok a 5))) (k (c/parse-i64 (c/tok a 6)))
+           (n (c/parse-i64 (c/tok a 7))) (ty (c/parse-i32 (c/tok a 8))) (si (c/parse-i32 (c/tok a 9))) (fs (scales-at a 10 2)))
+      (cond ((or (fx< in-f 0) (fx< out-f 0)) (c/rt-err "ERR_DTYPE" "invalid jagged dense BMM format"))
+            ((or (null k) (null n) (null ty) (null si))
+             (c/rt-err "ERR_PARSE" "invalid jagged dense BMM dimensions or flags"))
+            ((null fs) (c/rt-err "ERR_INVALID_ARG" "invalid jagged dense BMM scales"))
+            (t (or (jag-tokens-err st a 0 4)
+                   (cond ((not (and (c/in-range k 0 (c/i32-max)) (c/in-range n 1 (c/i32-max)) (c/in-range ty 0 1) (c/in-range si 0 1))) (jag-bad))
+                         ((null (jba-bmm-stem in-f out-f ty si)) (c/rt-err "ERR_DTYPE" "unsupported jagged format/flag combination"))
+                         (t (jba-bmm-operands st a in-f out-f k n (jba-bmm-stem in-f out-f ty si) fs))))))))
+
+  ;; Kernel stem of a format and flag combination, or nil when there is no such kernel.
+  (def- jba-bmm-stem ((in-f i64) (out-f i64) (ty int) (si int)) -> any
+    (let ((s (cond ((and (fx= in-f 0) (fx= out-f 0) (or (= ty 0) (= si 0))) "bf16_bf16_ty")
+                   ((and (fx= in-f 1) (fx= out-f 0) (= si 0)) "e4m3_bf16_ty")
+                   ((and (fx= in-f 1) (fx= out-f 1) (= ty 0) (= si 0)) "e4m3_e4m3_ty")
+                   ((and (fx= in-f 2) (fx= out-f 0) (= ty 0) (= si 0)) "e5m2_bf16_ty")
+                   (t nil))))
+      (if s (cat "dense_bmm_" s (str ty) "_b0_" (if (= si 1) "silu" "none")) nil)))
+
+  ;; Checks the operands of the product, then plans its launch.
+  (def- jba-bmm-operands ((st c/RtState) (a (list str)) (in-f i64) (out-f i64) (k int) (n int) (stem str) (fs list)) -> (pair sym any)
+    (let* ((ss (slots-from st a 0 4)) (in (fmt-dt in-f)))
+      (or (jag-slots-err ss (list in in 2 (fmt-dt out-f)) "oooo" a 0)
+          (let* ((of (nth 2 ss)) (b (- (c/tensorslot-numel of) 1)) (on (c/tensorslot-numel (nth 3 ss))) (tl (/ on n)) (nt (c/ceil-div n 64)))
+            (if (not (and (c/in-range b 0 (c/i32-max)) (= (* tl n) on) (<= tl (c/i32-max)) (= (c/tensorslot-numel (nth 0 ss)) (* tl k))
+                          (= (c/tensorslot-numel (nth 1 ss)) (* b (* k n))) (jagged-grid-ok b nt 0 64) (outs-clear ss (list 3))))
+              (jag-bad)
+              (jag-snapshot st of nil (lambda (st1) -> any (jba-bmm-launch st1 ss in-f out-f b tl k n stem fs))))))))
+
+  ;; Checks the copied offsets of a product, then plans its launch.
+  (def- jba-bmm-launch ((st c/RtState) (ss list) (in-f i64) (out-f i64) (b int) (tl int) (k int) (n int) (stem str) (fs list)) -> (pair sym any)
+    (let ((mx (jag-scans st (nth 2 ss) nil tl 0)) (nt (c/ceil-div n 64)))
+      (cond ((eq (car mx) 'err) mx)
+            ((not (jagged-grid-ok b nt (nth 0 mx) 64)) (c/rt-err "ERR_INVALID_ARG" "jagged dense BMM exceeds CUDA grid limits"))
+            ((and (fx= out-f 1) (not (sm89 st)))
+             (c/rt-err "ERR_UNSUPPORTED" "E4M3 output requires the native FP8 (sm_89+) module"))
+            ((or (= b 0) (= tl 0) (= (nth 0 mx) 0)) (jag-finish st nil))
+            (t (jag-finish st
+                           (list (jag-launch (jag-fn st stem (not (fx= in-f 0))) (* b nt) (c/ceil-div (nth 0 mx) 64) 128
+                                             (append (c/args-ptr (list (nth 0 ss) (nth 1 ss))) (list (list 'scratch "jba-offsets" 0))
+                                                     (c/args-ptr (list (nth 3 ss))) (c/args-i64 (list b tl k n)) (f32-args fs))))))))))

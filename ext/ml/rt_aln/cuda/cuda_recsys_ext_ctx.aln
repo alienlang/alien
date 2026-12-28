@@ -1,0 +1,538 @@
+;;; ext/ml/rt_aln/cuda/cuda_recsys_ext_ctx.aln -- Session model of the CUDA RecSys extension verbs.
+;;;
+;;; The handlers of this family are pure. They read a session value, return a plan of ordered driver steps, and return the next
+;;; session value. This file holds the session types, the token parsers, the operand checks and the one boundary that submits a
+;;; step.
+;;;
+;;; A poisoned session starts nothing, and neither does a session without a device or a stream: device-refusal guards every
+;;; step. A step that this file does not know, or that names a null address where one is required, is refused as well.
+;;;
+;;; Some verbs depend on data that only the device has: a received header, or the copied offsets of a jagged batch. Such a verb
+;;; has more than one phase. The last step of a phase is a read-back, submit-steps! stores what it read in the session, and the
+;;; next phase plans from there. So nothing is received or copied twice, and nothing is planned from an older copy.
+;;;
+;;; Two rules keep sizes safe. Every product of wire dimensions uses the exact integers of Alien, which grow instead of
+;;; wrapping, and a value only enters a step after a range check. So no size can pass a check because it wrapped at 61 bits.
+;;;
+;;; A step is one of two kinds:
+;;;   LaunchPlan  one kernel launch: PTX module key, entry, grid, block, shared memory and arguments. An argument is a pair
+;;;               (tag value) whose tag is the type of the PTX parameter: ptr, opt or u64 for .u64, i64 for .s64, u32 for .u32, i32
+;;;               for .s32, f32 for .f32. A ptr is an address that must not be null, and an opt is one that may be. (scratch name
+;;;               offset) is a pointer into a buffer that the core owns under that name, and (buf handle) a Metal buffer.
+;;;   HostStep    any other driver call, named by op:
+;;;     memset-u32 (ptr words)              cuMemsetD32Async with 0 on the session stream
+;;;     memset-u8 (ptr bytes)               cuMemsetD8Async with 0, for sizes that are no multiple of 4
+;;;     fn-attr (key entry attr value)      cuFuncSetAttribute, needed for more than 48 KB of shared memory
+;;;     cublas-gemm (spec)                  cublasGemmEx
+;;;     cublaslt-fp8-gemm (descriptor args) the FP8 path of cuBLASLt, with the eleven addresses as ptr or opt arguments
+;;;     stream-drain                        waits for every stream of the session, so all writes to the offsets are done
+;;;     jba-reserve (bytes)                 grows the buffer jba-offsets
+;;;     snapshot-offsets (dst src bytes)    copies offsets, so a kernel never reads the caller's buffer again
+;;;     read-back (name bytes)              copies a buffer of the core to the host. The reply is its contents: an i64-vec of the
+;;;                                         32-bit offsets in jba-offsets, or a list of the eight u32 words in kvx-hdr
+;;;     kv-tables (ptrs offs lens)          uploads the segment tables of a KV transfer to kvx-ptrs, kvx-offs and kvx-lens
+;;;     kv-reserve (bytes)                  grows the buffer kvx-stage
+;;;     kv-header (words)                   uploads eight u32 words to kvx-hdr
+;;;     stream-fence, stream-wait (name), stream-sync
+;;;     nccl-send, nccl-recv (group peer buffer bytes)
+;;;     kv-commit-wait                      waits for the posted receive
+;;;     write-tokens (seq values)           uploads input tokens from sequence seq on
+;;;     dist-preflight (group op meta error)  joins the ranks of a group before a collective change
+;;;     capture-step (batch)                rebuilds the captured step graph for a new batch
+
+(module cuda_recsys_ext_ctx
+  (import ml.bin_codec :as bc)
+  (export RtErr RtErr-p make-rterr rterr-code rterr-msg rt-ok rt-err rt-err-p
+          TensorSlot make-tensorslot tensorslot-handle tensorslot-dtype tensorslot-numel tensorslot-nbytes tensorslot-shape
+          tensorslot-is-cuda tensorslot-host-ptr tensorslot-dev-ptr tensorslot-pinned
+          RtState make-rtstate rtstate-cuda rtstate-sm-major rtstate-sm-minor rtstate-sm-count rtstate-capturing
+          rtstate-poisoned rtstate-stream rtstate-tensors rtstate-data rtstate-loaded rtstate-dyn rtstate-mig rtstate-metal
+          rtstate-attrs rtstate-next-handle rtstate-with-tensors rtstate-with-data rtstate-with-loaded rtstate-with-dyn
+          rtstate-with-mig rtstate-with-poisoned rtstate-with-capturing rtstate-with-cuda rtstate-with-attrs
+          rtstate-with-next-handle rt-empty-state
+          LaunchPlan LaunchPlan-p make-launchplan launchplan-mod-key launchplan-fn-name launchplan-gx launchplan-gy
+          launchplan-gz launchplan-bx launchplan-by launchplan-bz launchplan-smem launchplan-args
+          HostStep HostStep-p make-hoststep hoststep-op hoststep-args
+          VerbPlan make-verbplan verbplan-steps verbplan-reply verbplan-next verbplan-fail verbplan-more verbplan-lost plan-ok
+          plan-steps plan-phase launch1 smem-steps ptx-get-fn! launch-ptx! host-step! submit-step! submit-steps!
+          submit-steps-trace! steps-left
+          dt-f32 dt-f64 dt-i32 dt-u32 dt-i64 dt-u64 dt-bool dt-f16 dt-bf16 dt-u8 dtype-bytes dtype-of-name
+          parse-i64 parse-u64 parse-i32 parse-f64 parse-f32 parse-wire-f64 f32-finite-p i32s-at tok
+          rt-find-tensor slot-at slot-fits slot-exact slot-addr slots-meet in-place slot-ptr aligned
+          fix ceil-div in-range i32-max i64-max args-ptr args-by args-u32 args-i32 args-i64 args-u64 opt-fits join-ints)
+
+  ;; One protocol error: a stable code string plus a human-readable message.
+  (struct RtErr (code str) (msg str))
+
+  ;; Wraps a successful payload.
+  (def rt-ok ((v any)) -> (pair sym any) (cons 'ok v))
+
+  ;; Wraps a coded failure.
+  (def rt-err ((code str) (msg str)) -> (pair sym any) (cons 'err (make-rterr code msg)))
+
+  ;; True when a result carries an error.
+  (def rt-err-p ((r (pair sym any))) -> bool (eq (car r) 'err))
+
+  ;; One tensor allocation, in the field order of the runtime core. Handles, addresses and sizes are full 64-bit values, which a
+  ;; 61-bit i64 cannot hold, so they are exact integers here and in every signature that takes one.
+  (struct TensorSlot (handle int) (dtype i64) (numel int) (nbytes int) (shape (list int)) (is-cuda bool) (host-ptr int)
+          (dev-ptr int) (pinned bool))
+
+  ;; The session as the handlers see it. data maps a handle to the contents of a host tensor, as an i64-vec or f32-vec, and the
+  ;; name of a buffer to what a read-back found in it. loaded lists the PTX modules that are resident, because a module cannot
+  ;; load while a CUDA Graph is being captured. dyn and mig belong to cuda_recsys_ext_host. attrs maps "module/entry" to the
+  ;; shared memory that the entry may use: that is a property of each entry, so a loaded module does not imply it. next-handle is
+  ;; above every handle that this session gave to a tensor, freed ones included. The core raises it for the tensors it makes.
+  (struct RtState (cuda bool) (sm-major i64) (sm-minor i64) (sm-count i64) (capturing bool) (poisoned bool) (stream int)
+          (tensors (list TensorSlot)) (data map) (loaded (list str)) (dyn any) (mig any) (metal bool) (attrs map)
+          (next-handle int))
+
+  ;; A session with no device, no model and no allocations.
+  (def rt-empty-state () -> RtState (make-rtstate nil 0 0 0 nil nil 0 nil (map) nil nil nil nil (map) 1))
+
+  ;; ---- plans ----
+
+  ;; One kernel launch.
+  (struct LaunchPlan (mod-key str) (fn-name str) (gx int) (gy int) (gz int) (bx int) (by int) (bz int) (smem int)
+          (args list))
+
+  ;; One driver call that is not a launch.
+  (struct HostStep (op sym) (args list))
+
+  ;; What one phase of a verb does: ordered steps, the reply payload and the next session. fail is an error to report after the
+  ;; steps ran, or nil: a rank that rejects a collective change must still join its peers. more is nil in the last phase, else a
+  ;; function from the session after the steps to the plan of the next phase or an error. lost is the session after a failure of
+  ;; these steps or of more: most verbs leave the session as it was, but a receive that was waited for is gone.
+  (struct VerbPlan (steps list) (reply str) (next RtState) (fail any) (more any) (lost RtState))
+
+  ;; A verb that only runs steps and replies with an empty payload.
+  (def plan-steps ((st RtState) (steps list)) -> (pair sym any) (rt-ok (make-verbplan steps "" st nil nil st)))
+
+  ;; A verb that needs no driver call.
+  (def plan-ok ((st RtState) (reply str)) -> (pair sym any) (rt-ok (make-verbplan nil reply st nil nil st)))
+
+  ;; A phase that ends in a read-back, with the function that plans the next one.
+  (def plan-phase ((st RtState) (steps list) (more any)) -> (pair sym any) (rt-ok (make-verbplan steps "" st nil more st)))
+
+  ;; A launch over (gx, gy) blocks of bx threads without shared memory.
+  (def launch1 ((key str) (fn str) (gx int) (gy int) (bx int) (args list)) -> LaunchPlan
+    (make-launchplan key fn gx gy 1 bx 1 1 0 args))
+
+  ;; Key of an entry in the attrs of a session.
+  (def- attr-key ((key str) (fn str)) -> str (cat key "/" fn))
+
+  ;; True when the session let an entry use that much shared memory. The driver allows 48 KB without a request.
+  (def- smem-ready ((st RtState) (p LaunchPlan)) -> bool
+    (or (<= (launchplan-smem p) 49152)
+        (<= (launchplan-smem p) (or (get (rtstate-attrs st) (attr-key (launchplan-mod-key p) (launchplan-fn-name p))) 0))))
+
+  ;; The steps of a launch, with the function attribute first when its entry still needs it.
+  (def smem-steps ((st RtState) (p LaunchPlan)) -> list
+    (if (smem-ready st p)
+      (list p)
+      (list (make-hoststep 'fn-attr (list (launchplan-mod-key p) (launchplan-fn-name p) 8 (launchplan-smem p))) p)))
+
+  ;; ---- driver boundary ----
+  ;;
+  ;; The core replaces the bodies of ptx-get-fn!, launch-ptx! and host-step! with its module cache and its driver calls. Here
+  ;; they check what the driver would reject and return the checked step, so a test sees exactly what would be submitted. They
+  ;; never pretend that a session without a device ran anything.
+
+  ;; What keeps a session from starting device work, or nil.
+  (def- device-refusal ((st RtState)) -> any
+    (cond ((rtstate-poisoned st) (rt-err "ERR_SESSION_POISONED" "session is poisoned"))
+          ((not (rtstate-cuda st)) (rt-err "ERR_NO_CUDA" "CUDA not initialized"))
+          ((= (rtstate-stream st) 0) (rt-err "ERR_CUDA" "session has no live stream"))
+          (t nil)))
+
+  ;; Resolves an entry of a PTX module. A cold module is an error during a capture.
+  (def ptx-get-fn! ((st RtState) (key str) (fn str)) -> (pair sym any)
+    (or (device-refusal st)
+        (cond ((and (rtstate-capturing st) (null (member key (rtstate-loaded st))))
+               (rt-err "ERR_INVALID_ARG"
+                       (cond ((equal key "quant") "run QUANT_WARMUP before CUDA Graph capture")
+                             ((equal key "recsys_quant") "RQ_PREPARE must be called before CUDA Graph capture")
+                             (t (cat "PTX module " key " must be loaded before CUDA Graph capture")))))
+              ((fx= (len fn) 0) (rt-err "ERR_CUDA" "empty kernel name"))
+              (t (rt-ok (cons key fn))))))
+
+  ;; True when an argument has a known tag and a value that its parameter can hold. Only opt may be null.
+  (def- arg-ok ((a any)) -> bool
+    (let ((v (nth 1 a)))
+      (case (car a)
+        (ptr (and (integerp v) (in-range v 1 18446744073709551615)))
+        ((opt u64) (and (integerp v) (in-range v 0 18446744073709551615)))
+        (i64 (and (integerp v) (in-range v -9223372036854775808 (i64-max))))
+        (u32 (and (integerp v) (in-range v 0 4294967295)))
+        (i32 (and (integerp v) (in-range v -2147483648 (i32-max))))
+        (f32 (and (f64p v) (f32-finite-p v)))
+        (scratch (and (stringp v) (integerp (nth 2 a)) (>= (nth 2 a) 0)))
+        (else nil))))
+
+  ;; Index of the first argument from i on that the driver must not see, or -1.
+  (def- bad-arg ((as list) (i i64)) -> i64 (cond ((null as) -1) ((arg-ok (car as)) (bad-arg (cdr as) (fx+ i 1))) (t i)))
+
+  ;; Submits one launch after a check of the grid, block and shared memory limits of the driver and of every argument.
+  (def launch-ptx! ((st RtState) (fn any) (p LaunchPlan)) -> (pair sym any)
+    (or (device-refusal st)
+        (cond ((not (and (in-range (launchplan-gx p) 1 (i32-max)) (in-range (launchplan-gy p) 1 65535)
+                         (in-range (launchplan-gz p) 1 65535)))
+               (rt-err "ERR_INVALID_ARG" (cat (launchplan-fn-name p) " grid exceeds CUDA grid limits")))
+              ((not (and (in-range (launchplan-bx p) 1 1024) (in-range (launchplan-by p) 1 1024)
+                         (in-range (launchplan-bz p) 1 64)
+                         (<= (* (launchplan-bx p) (* (launchplan-by p) (launchplan-bz p))) 1024)))
+               (rt-err "ERR_INVALID_ARG" (cat (launchplan-fn-name p) " block exceeds 1024 threads")))
+              ((not (in-range (launchplan-smem p) 0 232448))
+               (rt-err "ERR_INVALID_ARG" (cat (launchplan-fn-name p) " shared memory exceeds the device limit")))
+              ((not (smem-ready st p))
+               (rt-err "ERR_INTERNAL" (cat (launchplan-fn-name p) " needs its shared memory attribute before the launch")))
+              ((fx>= (bad-arg (launchplan-args p) 0) 0)
+               (rt-err "ERR_INTERNAL"
+                       (cat "refused launch " (launchplan-fn-name p) ": argument " (str (bad-arg (launchplan-args p) 0))
+                            " is null or out of range")))
+              (t (rt-ok (list fn p (rtstate-stream st)))))))
+
+  ;; Submits one driver call that is not a launch. A read-back replies with the contents of its buffer. Without a device those
+  ;; are the ones that the caller put into data.
+  (def host-step! ((st RtState) (s HostStep)) -> (pair sym any)
+    (or (device-refusal st)
+        (cond ((not (step-ok (hoststep-op s) (hoststep-args s)))
+               (rt-err "ERR_INTERNAL" (cat "refused driver step " (str (hoststep-op s)) ": unknown, malformed or with a null address")))
+              ((not (eq (hoststep-op s) 'read-back)) (rt-ok s))
+              (t (let ((v (get (rtstate-data st) (nth 0 (hoststep-args s)))))
+                   (cond ((not (null v)) (rt-ok v))
+                         ((eq (nth 0 (hoststep-args s)) 'kvx-hdr) (rt-err "ERR_CUDA" "migration header DtoH failed"))
+                         (t (rt-err "ERR_CUDA" "failed to read jagged offset snapshot"))))))))
+
+  ;; True for a step of the table at the top of this file with its argument count, live addresses and sizes above 0. The
+  ;; integer 0 counts as true in a condition, so live compares it.
+  (def- step-ok ((op sym) (a list)) -> bool
+    (let ((n (length a)))
+      (case op
+        ((memset-u32 memset-u8) (and (fx= n 2) (live (nth 0 a)) (live (nth 1 a))))
+        (fn-attr (and (fx= n 4) (stringp (nth 0 a)) (stringp (nth 1 a)) (= (nth 2 a) 8) (live (nth 3 a))))
+        (cublas-gemm (and (fx= n 1) (live (get-key 'a (car a))) (live (get-key 'b (car a))) (live (get-key 'c (car a)))))
+        (cublaslt-fp8-gemm (and (fx= n 2) (fx= (length (nth 1 a)) 11) (fx< (bad-arg (nth 1 a) 0) 0)))
+        (snapshot-offsets (and (fx= n 3) (live (nth 1 a)) (live (nth 2 a))))
+        (kv-tables (and (fx= n 3) (all-live (nth 0 a))))
+        ((kv-reserve jba-reserve capture-step) (and (fx= n 1) (live (nth 0 a))))
+        (read-back (and (fx= n 2) (member (nth 0 a) '(kvx-hdr jba-offsets)) (live (nth 1 a))))
+        (kv-header (fx= n 8))
+        ((stream-fence stream-sync stream-drain kv-commit-wait) (fx= n 0))
+        (stream-wait (fx= n 1))
+        ((nccl-send nccl-recv) (and (fx= n 4) (live (nth 3 a))))
+        ((write-tokens dist-preflight) (fx= n 4))
+        (else nil))))
+
+  ;; True for an integer above 0.
+  (def- live ((v any)) -> bool (and (integerp v) (> v 0)))
+
+  ;; True when every element is live.
+  (def- all-live ((vs list)) -> bool (or (null vs) (and (live (car vs)) (all-live (cdr vs)))))
+
+  ;; Value of a key in an association list, or nil.
+  (def- get-key ((k sym) (kvs list)) -> any (let ((hit (assoc k kvs))) (if (null hit) nil (cdr hit))))
+
+  ;; Submits one step of either kind. A function attribute needs its module as much as a launch does, so resolve the module
+  ;; before touching the driver (blocking a cold load during CUDA Graph capture).
+  (def submit-step! ((st RtState) (s any)) -> (pair sym any)
+    (cond
+      ((LaunchPlan-p s)
+       (let ((f (ptx-get-fn! st (launchplan-mod-key s) (launchplan-fn-name s))))
+         (if (rt-err-p f) f (launch-ptx! st (cdr f) s))))
+      ((and (eq (hoststep-op s) 'fn-attr) (fx>= (length (hoststep-args s)) 2) (stringp (nth 0 (hoststep-args s)))
+            (stringp (nth 1 (hoststep-args s))))
+       (let ((f (ptx-get-fn! st (nth 0 (hoststep-args s)) (nth 1 (hoststep-args s)))))
+         (if (rt-err-p f) f (host-step! st s))))
+      (t (host-step! st s))))
+
+  ;; The session after a step whose reply was v: modules that became resident, attributes that were set, and data that was read.
+  (def- after-step ((st RtState) (s any) (v any)) -> RtState
+    (if (LaunchPlan-p s)
+      (with-module st (launchplan-mod-key s))
+      (let ((a (hoststep-args s)))
+        (case (hoststep-op s)
+          (fn-attr (let ((st1 (with-module st (nth 0 a))))
+                     (rtstate-with-attrs st1 (put (rtstate-attrs st1) (attr-key (nth 0 a) (nth 1 a)) (nth 3 a)))))
+          (read-back (rtstate-with-data st (put (rtstate-data st) (nth 0 a) v)))
+          (else st)))))
+
+  ;; The session with a resident module.
+  (def- with-module ((st RtState) (key str)) -> RtState
+    (if (member key (rtstate-loaded st)) st (rtstate-with-loaded st (cons key (rtstate-loaded st)))))
+
+  ;; Submits steps in order through submit-step! and stops at the first failure, since later steps read what earlier steps
+  ;; wrote. Returns (cons result trace), where trace holds (step . reply) in submission order. The cleanup step chosen by
+  ;; steps-left still runs after a failure, whatever it replies, and the original failure is preserved.
+  (def submit-steps-trace! ((st RtState) (ss list)) -> (pair (pair sym any) list) (submit-steps-trace-loop st ss nil))
+
+  ;; Collects the trace in reverse. The reply comes from the call itself, so a step that is not submitted cannot be listed.
+  (def- submit-steps-trace-loop ((st RtState) (ss list) (acc list)) -> (pair (pair sym any) list)
+    (if (null ss)
+      (cons (rt-ok st) (reverse acc))
+      (let* ((step (car ss)) (r (submit-step! st step)) (acc1 (cons (cons step r) acc)))
+        (if (not (rt-err-p r))
+          (submit-steps-trace-loop (after-step st step (cdr r)) (cdr ss) acc1)
+          (let ((rem (steps-left (cdr ss))))
+            (if (null rem)
+              (cons r (reverse acc1))
+              (cons r (reverse (cons (cons (car rem) (submit-step! st (car rem))) acc1)))))))))
+
+  ;; Submits steps in order and stops at the first failure. The result is the session after the steps.
+  (def submit-steps! ((st RtState) (ss list)) -> (pair sym any) (car (submit-steps-trace! st ss)))
+
+  ;; What remains to be done when the step before ss failed: the next stream-sync anywhere in ss (and only that sync, never
+  ;; read-back or launches), because earlier async copies or launches may still read caller memory or write shared buffers.
+  (def steps-left ((ss list)) -> list
+    (cond ((null ss) nil)
+          ((and (HostStep-p (car ss)) (eq (hoststep-op (car ss)) 'stream-sync)) (list (car ss)))
+          (t (steps-left (cdr ss)))))
+
+  ;; ---- dtypes ----
+
+  ;; Wire codes of the tensor dtypes. FP8 tensors of both formats use u8.
+  (def dt-f32 () -> i64 0)
+  (def dt-f64 () -> i64 1)
+  (def dt-i32 () -> i64 2)
+  (def dt-u32 () -> i64 3)
+  (def dt-i64 () -> i64 4)
+  (def dt-u64 () -> i64 5)
+  (def dt-bool () -> i64 6)
+  (def dt-f16 () -> i64 7)
+  (def dt-bf16 () -> i64 8)
+  (def dt-u8 () -> i64 9)
+
+  ;; Bytes per element of a dtype code, or -1 when the code is unknown.
+  (def dtype-bytes ((dt i64)) -> i64
+    (case dt ((0 2 3) 4) ((1 4 5) 8) ((7 8) 2) ((6 9) 1) (else -1)))
+
+  ;; Dtype code of a wire name, or -1.
+  (def dtype-of-name ((s str)) -> i64
+    (case s ("f32" 0) ("f64" 1) ("i32" 2) ("u32" 3) ("i64" 4) ("u64" 5) ("bool" 6) ("f16" 7) ("bf16" 8) ("u8" 9) (else -1)))
+
+  ;; ---- tokens ----
+
+  ;; Token i, or an empty string that no parser accepts.
+  (def tok ((args (list str)) (i i64)) -> str (if (fx< i (length args)) (nth i args) ""))
+
+  ;; Value of the digits of s from i on, or nil when another byte is among them. The value is exact at any length.
+  (def- digits ((s str) (i i64) (acc int)) -> any
+    (if (fx>= i (len s))
+      acc
+      (let ((c (byte s i))) (if (or (fx< c 48) (fx> c 57)) nil (digits s (fx+ i 1) (+ (* acc 10) (fx- c 48)))))))
+
+  ;; Unsigned 64-bit decimal, or nil. No sign and no space, like the wire parser.
+  (def parse-u64 ((s str)) -> any
+    (if (or (fx= (len s) 0) (fx> (len s) 64))
+      nil
+      (let ((v (digits s 0 0))) (if (or (null v) (> v 18446744073709551615)) nil v))))
+
+  ;; Signed 64-bit decimal, or nil. Only a minus sign is allowed.
+  (def parse-i64 ((s str)) -> any
+    (if (and (fx> (len s) 1) (fx= (byte s 0) 45))
+      (let ((v (parse-u64 (sub s 1 (len s))))) (if (or (null v) (> v 9223372036854775808)) nil (- 0 v)))
+      (let ((v (parse-u64 s))) (if (or (null v) (> v 9223372036854775807)) nil v))))
+
+  ;; Signed 32-bit decimal, or nil.
+  (def parse-i32 ((s str)) -> any
+    (let ((v (parse-i64 s))) (if (or (null v) (< v -2147483648) (> v 2147483647)) nil v)))
+
+  ;; The n 32-bit integers from token i on, or nil when one is bad.
+  (def i32s-at ((args (list str)) (i i64) (n i64)) -> any
+    (if (fx= n 0)
+      nil
+      (let ((v (parse-i32 (tok args i))))
+        (cond
+          ((null v) nil)
+          ((fx= n 1) (list v))
+          (t
+           (let ((r (i32s-at args (fx+ i 1) (fx- n 1)))) (if (null r) nil (cons v r))))))))
+
+  ;; End of the digit run at i.
+  (def- run-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (run-end s (fx+ i 1)) i))
+
+  ;; Position after a sign at i, if there is one.
+  (def- sign-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 43) (fx= (byte s i) 45))) (fx+ i 1) i))
+
+  ;; True for a complete decimal float such as 1, -.5, 2. or 1e-3.
+  (def- float-token-p ((s str)) -> bool
+    (let* ((n (len s)) (a (sign-end s 0)) (b (run-end s a)) (dot (and (fx< b n) (fx= (byte s b) 46)))
+           (c (if dot (run-end s (fx+ b 1)) b)) (digs (fx- (fx- c a) (if dot 1 0))))
+      (and (fx> digs 0)
+           (or (fx= c n)
+               (and (or (fx= (byte s c) 101) (fx= (byte s c) 69))
+                    (let ((d (sign-end s (fx+ c 1)))) (and (fx< d n) (fx= (run-end s d) n))))))))
+
+  ;; True when the digits before the exponent of a decimal token are not all 0.
+  (def- nonzero-digits ((s str) (i i64)) -> bool
+    (and (fx< i (len s)) (not (fx= (fxor (byte s i) 32) 101)) (or (and (fx>= (byte s i) 49) (fx<= (byte s i) 57)) (nonzero-digits s (fx+ i 1)))))
+
+  ;; Value of a hex digit, or -1.
+  (def- hex-digit ((c i64)) -> i64
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+          ((and (fx>= c 65) (fx<= c 70)) (fx- c 55)) (t -1)))
+
+  ;; The run of hex digits at i as (end . value), where the value continues acc.
+  (def- hex-run ((s str) (i i64) (acc int)) -> (pair i64 int)
+    (let ((d (if (fx< i (len s)) (hex-digit (byte s i)) -1))) (if (fx< d 0) (cons i acc) (hex-run s (fx+ i 1) (+ (* acc 16) d)))))
+
+  ;; True when 0x or 0X stands at i.
+  (def- hex-prefix ((s str) (i i64)) -> bool
+    (and (fx< (fx+ i 1) (len s)) (fx= (byte s i) 48) (fx= (fxor (byte s (fx+ i 1)) 32) 120)))
+
+  ;; Number of bits of m.
+  (def- bit-count ((m int) (n int)) -> int (if (= m 0) n (bit-count (/ m 2) (+ n 1))))
+
+  ;; 2 to the power k.
+  (def- pow2 ((k int)) -> int (if (<= k 0) 1 (let ((h (pow2 (/ k 2)))) (* (* h h) (if (= (mod k 2) 0) 1 2)))))
+
+  ;; v times 2^e, in single steps so that a subnormal result stays exact.
+  (def- times-pow2 ((v f64) (e int)) -> f64
+    (cond ((= e 0) v) ((> e 0) (times-pow2 (f64* v 2.0) (- e 1))) (t (times-pow2 (f64/ v 2.0) (+ e 1)))))
+
+  ;; m times 2^e as the nearest binary64 value, with ties to even. It is infinite above the range and 0 far below it.
+  (def- nearest-f64 ((m int) (e int)) -> f64
+    (let ((top (if (= m 0) 0 (+ e (bit-count m 0)))))
+      (cond ((or (= m 0) (< top -1074)) 0.0)
+            ((> top 1024) (f64/ 1.0 0.0))
+            (t (let* ((q (if (> top -1021) (- top 53) -1074)) (k (- q e)) (p (pow2 k)) (d (/ m p)) (r (* 2 (- m (* d p))))
+                      (up (or (> r p) (and (= r p) (= (mod d 2) 1)))))
+                 (if (<= k 0) (times-pow2 (f64 (fix (* m (pow2 (- 0 k))))) q) (times-pow2 (f64 (fix (if up (+ d 1) d))) q)))))))
+
+  ;; A C hex float such as 0x1.8p-3 as (value . true when a digit is not 0), or nil.
+  (def- hex-float ((s str)) -> any
+    (let ((a (sign-end s 0)))
+      (if (not (hex-prefix s a))
+        nil
+        (let* ((r1 (hex-run s (fx+ a 2) 0)) (b (car r1)) (dot (and (fx< b (len s)) (fx= (byte s b) 46)))
+               (r2 (if dot (hex-run s (fx+ b 1) (cdr r1)) r1)) (c (car r2)) (frac (if dot (fx- (fx- c b) 1) 0))
+               (d (if (and (fx< c (len s)) (fx= (fxor (byte s c) 32) 112)) (sign-end s (fx+ c 1)) (fx+ (len s) 1)))
+               (e (cond ((fx= c (len s)) 0) ((fx>= d (len s)) nil) (t (digits s d 0)))))
+          (if (or (null e) (fx< (fx+ (fx- (fx- b a) 2) frac) 1))
+            nil
+            (let ((v (nearest-f64 (cdr r2) (- (if (and (fx< c (len s)) (fx= (byte s (fx- d 1)) 45)) (- 0 e) e) (* 4 frac)))))
+              (cons (if (fx= (byte s 0) 45) (f64- 0.0 v) v) (> (cdr r2) 0))))))))
+
+  ;; A decimal or hex float token as (value . true when a digit is not 0), or nil. The value may be infinite.
+  (def- float-value ((s str)) -> any
+    (cond ((fx> (len s) 4096) nil) ((float-token-p s) (cons (f64 s) (nonzero-digits s 0))) (t (hex-float s))))
+
+  ;; Finite binary64 value of a decimal or C hex float token, or nil.
+  (def parse-f64 ((s str)) -> any
+    (let ((r (float-value s))) (if (or (null r) (not (f64= (f64- (car r) (car r)) 0.0))) nil (car r))))
+
+  ;; A DYN_EMB float, or nil. 0x and exactly 16 hex digits are the bits of a binary64 value, which is what the client of
+  ;; ml.dyn_emb_rt sends. Another token is a decimal or C hex float, or an infinity or NaN by name. As in the C runtime, a value
+  ;; that leaves the range is a bad token, while an infinity or NaN that the client wrote is left to the checks of the verb.
+  (def parse-wire-f64 ((s str)) -> any
+    (let* ((n (len s)) (raw (if (and (fx= n 18) (hex-prefix s 0)) (hex-run s 2 0) nil)))
+      (if (and raw (fx= (car raw) 18))
+        (bc/bits-to-f64 (cons (fix (mod (cdr raw) 4294967296)) (fix (/ (cdr raw) 4294967296))))
+        (let ((r (float-value s)))
+          (cond ((null r) (named-float (bytes-ascii-downcase (sub s (sign-end s 0) n)) (and (fx> n 0) (fx= (byte s 0) 45))))
+                ((and (f64= (f64- (car r) (car r)) 0.0) (not (and (f64= (car r) 0.0) (cdr r)))) (car r))
+                (t nil))))))
+
+  ;; An infinity or NaN by name, or nil.
+  (def- named-float ((s str) (neg bool)) -> any
+    (case s (("inf" "infinity") (f64/ (if neg -1.0 1.0) 0.0)) ("nan" (f64/ 0.0 0.0)) (else nil)))
+
+  ;; True when v rounds to a finite binary32 value. The bound is the midpoint between the largest one and 2^128.
+  (def f32-finite-p ((v f64)) -> bool
+    (and (f64= v v) (f64< v 3.4028235677973366e38) (f64> v -3.4028235677973366e38)))
+
+  ;; Finite token that is also finite in binary32, or nil, so 1e39 cannot become an infinite learning rate.
+  (def parse-f32 ((s str)) -> any
+    (let ((v (parse-f64 s))) (if (or (null v) (not (f32-finite-p v))) nil v)))
+
+  ;; ---- operands ----
+
+  ;; Finds the tensor behind a handle, or nil. Handle 0 is null.
+  (def rt-find-tensor ((st RtState) (h any)) -> any
+    (if (or (null h) (<= h 0)) nil (find-tensor-in (rtstate-tensors st) h)))
+
+  ;; Walks the tensor list for one handle.
+  (def- find-tensor-in ((xs (list TensorSlot)) (h int)) -> any
+    (cond ((null xs) nil) ((= (tensorslot-handle (car xs)) h) (car xs)) (t (find-tensor-in (cdr xs) h))))
+
+  ;; Tensor named by token i, or nil for a bad token, a null handle or a stale one.
+  (def slot-at ((st RtState) (args (list str)) (i i64)) -> any (rt-find-tensor st (parse-u64 (tok args i))))
+
+  ;; True when a slot is a CUDA tensor of dtype dt, or of any dtype for -1, with at least need elements at an address that is a
+  ;; multiple of al.
+  (def slot-fits ((s any) (dt i64) (need int) (al i64)) -> bool
+    (and (not (null s)) (tensorslot-is-cuda s) (or (fx< dt 0) (fx= (tensorslot-dtype s) dt)) (>= need 0)
+         (>= (tensorslot-numel s) need) (> (tensorslot-dev-ptr s) 0) (= (mod (tensorslot-dev-ptr s) al) 0)))
+
+  ;; Like slot-fits for an operand that may be absent.
+  (def opt-fits ((s any) (dt i64) (need int) (al i64)) -> bool (or (null s) (slot-fits s dt need al)))
+
+  ;; True when a slot is a CUDA tensor of exactly need elements.
+  (def slot-exact ((s any) (need int)) -> bool (and (slot-fits s -1 need 1) (= (tensorslot-numel s) need)))
+
+  ;; Address of a slot in the memory where it lives.
+  (def slot-addr ((s TensorSlot)) -> int (if (tensorslot-is-cuda s) (tensorslot-dev-ptr s) (tensorslot-host-ptr s)))
+
+  ;; True when the byte ranges [address, address + bytes) of two present slots overlap, whatever their handles are. An empty
+  ;; tensor overlaps nothing, and neither do a host and a device tensor.
+  (def slots-meet ((a any) (b any)) -> bool
+    (and (not (null a)) (not (null b)) (> (tensorslot-nbytes a) 0) (> (tensorslot-nbytes b) 0)
+         (eq (null (tensorslot-is-cuda a)) (null (tensorslot-is-cuda b)))
+         (< (slot-addr a) (+ (slot-addr b) (tensorslot-nbytes b))) (< (slot-addr b) (+ (slot-addr a) (tensorslot-nbytes a)))))
+
+  ;; True when an elementwise kernel may write out while it reads in: the two do not overlap, or element i of both is at one
+  ;; address.
+  (def in-place ((out any) (in any)) -> bool
+    (or (not (slots-meet out in))
+        (and (= (slot-addr out) (slot-addr in))
+             (fx= (dtype-bytes (tensorslot-dtype out)) (dtype-bytes (tensorslot-dtype in))))))
+
+  ;; Device address of a slot, or 0 when it is absent.
+  (def slot-ptr ((s any)) -> int (if (null s) 0 (tensorslot-dev-ptr s)))
+
+  ;; True when every address is a multiple of al.
+  (def aligned ((ps (list int)) (al i64)) -> bool
+    (or (null ps) (and (= (mod (car ps) al) 0) (aligned (cdr ps) al))))
+
+  ;; ---- numbers and argument lists ----
+
+  ;; An integer that a range check has bounded, as an i64. A larger one is a fault of the caller and stops the program.
+  (def fix ((n int)) -> i64 (if (fixnump n) n (error "cuda_recsys: integer out of range")))
+
+  ;; Largest value of a signed 32-bit integer, the limit of the x grid.
+  (def i32-max () -> int 2147483647)
+
+  ;; Largest value of a signed 64-bit integer.
+  (def i64-max () -> int 9223372036854775807)
+
+  ;; Quotient rounded up, for a of 0 or more and b above 0.
+  (def ceil-div ((a int) (b int)) -> int (/ (+ a (- b 1)) b))
+
+  ;; True for lo <= v <= hi.
+  (def in-range ((v int) (lo int) (hi int)) -> bool (and (>= v lo) (<= v hi)))
+
+  ;; Pairs every value with a tag.
+  (def- tagged ((tag sym) (vs list)) -> list (if (null vs) nil (cons (list tag (car vs)) (tagged tag (cdr vs)))))
+
+  ;; Slots as addresses with a tag. An absent slot becomes address 0.
+  (def- slot-args ((tag sym) (ss list)) -> list
+    (if (null ss) nil (cons (list tag (slot-ptr (car ss))) (slot-args tag (cdr ss)))))
+
+  ;; Addresses that a kernel always reads or writes, so none of them may be null.
+  (def args-ptr ((ss list)) -> list (slot-args 'ptr ss))
+
+  ;; Addresses of which some may be null: letter i of kinds is an o when slot i may be absent.
+  (def args-by ((kinds str) (ss list)) -> list
+    (if (null ss) nil (append (slot-args (if (fx= (byte kinds 0) 111) 'opt 'ptr) (list (car ss))) (args-by (sub kinds 1 (len kinds)) (cdr ss)))))
+
+  ;; Argument lists of one parameter type.
+  (def args-u32 ((vs list)) -> list (tagged 'u32 vs))
+  (def args-i32 ((vs list)) -> list (tagged 'i32 vs))
+  (def args-i64 ((vs list)) -> list (tagged 'i64 vs))
+  (def args-u64 ((vs list)) -> list (tagged 'u64 vs))
+
+  ;; Integers as a reply payload, with single spaces between them.
+  (def join-ints ((xs list)) -> str
+    (cond ((null xs) "") ((null (cdr xs)) (str (car xs))) (t (cat (str (car xs)) " " (join-ints (cdr xs)))))))

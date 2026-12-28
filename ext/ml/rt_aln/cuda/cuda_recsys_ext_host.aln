@@ -1,0 +1,602 @@
+;;; ext/ml/rt_aln/cuda/cuda_recsys_ext_host.aln -- KV migration and dynamic embedding verbs of the CUDA RecSys extension.
+;;;
+;;; LLAMA3_MIG_* moves the KV cache of a running request between two serving engines, and changes the active batch. This file
+;;; computes the cache geometry, the segment tables, the wire header, the kernel launches of emit_kv_xfer and the counters. The
+;;; core runs the NCCL transfers that the steps name and owns the transfer buffers kvx-ptrs, kvx-offs, kvx-lens, kvx-stage and
+;;; kvx-hdr.
+;;;
+;;; DYN_EMB_* serves hash-table embeddings on the host. The table itself is ml.dyn_emb, whose rows match the C runtime bit for
+;;; bit; this file adds the handles, the checks, the wire replies and the tensors that a verb returns.
+
+(module cuda_recsys_ext_host
+  (import cuda_recsys_ext_ctx :as c)
+  (import ml.dyn_emb :as de)
+  (export MigModel make-migmodel MigState make-migstate migstate-model migstate-max-batch migstate-pages migstate-counts
+          migstate-async migstate-step migmodel-batch mig-empty mig-verb-names plan-mig mig-geometry mig-tables
+          mig-launch mig-header mig-close
+          DynTab dyntab-handle dyntab-ref dyn-verb-names plan-dyn dyn-handle dyn-max-tables dyn-bags)
+
+  ;; ---- LLAMA3_MIG_*: KV cache migration ----
+
+  ;; The serving model that a migration reads: its shape, its cache pool, the byte sizes of one layer's caches, the addresses
+  ;; of the caches of each layer as (keys values key-scales value-scales), its process group and the paged-attention split.
+  ;; kv-dtype is 0 for bf16, 1 for INT8 and 2 for FP8, spec the speculative depth and mode 2 for a captured step graph.
+  (struct MigModel (layers i64) (heads i64) (kv i64) (dim i64) (dh i64) (world i64) (blocks i64) (kv-dtype i64) (spec i64)
+          (mode i64) (batch i64) (capacity i64) (vocab i64) (keys-nbytes int) (vals-nbytes int) (ksc-nbytes int)
+          (vsc-nbytes int) (layer-ptrs list) (group-id i64) (split i64))
+
+  ;; Migration state of a session. model is nil or a MigModel. pages holds the active pages of the 64 sequences. counts are
+  ;; the migrations out and in, the reclaimed pages, the moved bytes, the time in microseconds and the batch switches. async
+  ;; is nil or (blocks wire-format bytes) of a posted receive.
+  (struct MigState (model any) (max-batch i64) (pages (list i64)) (counts (list int)) (async any) (step i64))
+
+  ;; State before the first migration verb.
+  (def mig-empty () -> MigState (make-migstate nil 0 (zeros 64) (zeros 6) nil 0))
+
+  ;; n zeros.
+  (def- zeros ((n i64)) -> list (if (fx<= n 0) nil (cons 0 (zeros (fx- n 1)))))
+
+  ;; Verbs of this family.
+  (def mig-verb-names () -> (list str)
+    (list "LLAMA3_MIG_INFO" "LLAMA3_MIG_SEND" "LLAMA3_MIG_RECV" "LLAMA3_MIG_RECV_COMMIT" "LLAMA3_MIG_SET_BATCH"
+          "LLAMA3_MIG_SET_STEP" "LLAMA3_MIG_RECLAIM"))
+
+  ;; Limits of the runtime: process groups, and ranks of a group.
+  (def- max-groups () -> int 16)
+  (def- max-world () -> int 256)
+
+  ;; Largest valid sequence number plus one.
+  (def- max-seqs ((g MigState) (m MigModel)) -> int
+    (cond ((fx> (migmodel-spec m) 0) 1) ((fx> (migstate-max-batch g) 0) (migstate-max-batch g)) (t (migmodel-batch m))))
+
+  ;; Replaces element i of a list.
+  (def- set-nth ((xs list) (i i64) (v any)) -> list
+    (cond ((null xs) nil) ((fx= i 0) (cons v (cdr xs))) (t (cons (car xs) (set-nth (cdr xs) (fx- i 1) v)))))
+
+  ;; Exact sum of a list.
+  (def- total ((xs list)) -> int (if (null xs) 0 (+ (car xs) (total (cdr xs)))))
+
+  ;; Adds the pairs (index amount) to the counters.
+  (def- count-up ((cs list) (adds list)) -> list
+    (if (null adds)
+      cs
+      (let ((i (nth 0 (car adds)))) (count-up (set-nth cs i (+ (nth i cs) (nth 1 (car adds)))) (cdr adds)))))
+
+  ;; Bytes of n blocks of 16 tokens for one of the two caches of one layer, at elem bytes for each value.
+  (def- cache-bytes ((m MigModel) (n int) (elem int)) -> int
+    (* n (* (* (* (/ (migmodel-kv m) (migmodel-world m)) 16) (migmodel-dh m)) elem)))
+
+  ;; Bytes of the scales of n blocks: one binary16 pair for each head and token.
+  (def- scale-bytes ((m MigModel) (n int)) -> int (* n (* (/ (migmodel-kv m) (migmodel-world m)) 32)))
+
+  ;; Geometry of n-blocks blocks of sequence seq in wire format wire, as a map, or nil when it does not fit the pools, is not
+  ;; 16-byte aligned or needs an unsupported conversion. The keys are kv-off and sc-off (where the sequence starts), kv-bytes
+  ;; and sc-bytes (local size of a cache), wire-kv and wire-sc (size on the wire), payload, spl (segments for each layer).
+  (def mig-geometry ((m MigModel) (seqs int) (seq int) (n-blocks int) (wire int)) -> any
+    (let* ((lk (migmodel-kv-dtype m)) (w (migmodel-world m)))
+      (if (not (and (>= seq 0) (< seq seqs) (c/in-range n-blocks 1 (migmodel-blocks m)) (c/in-range wire 0 2) (fx>= w 1)
+                    (fx> (migmodel-kv m) 0) (fx= (fxmod (migmodel-kv m) w) 0) (fx> (migmodel-heads m) 0)
+                    (fx= (fxmod (migmodel-heads m) w) 0) (fx> (migmodel-dim m) 0) (fx= (fxmod (migmodel-dim m) w) 0)
+                    (fx> (migmodel-dh m) 0) (c/in-range (migmodel-layers m) 1 80) (or (= wire lk) (and (fx= lk 0) (= wire 2)))))
+        nil
+        (let* ((at-block (* seq (migmodel-blocks m))) (ko (cache-bytes m at-block (if (fx= lk 0) 2 1))) (so (scale-bytes m at-block))
+               (kb (cache-bytes m n-blocks (if (fx= lk 0) 2 1))) (sb (if (fx= lk 0) 0 (scale-bytes m n-blocks)))
+               (wk (cache-bytes m n-blocks (if (= wire 0) 2 1))) (ws (if (= wire 0) 0 (scale-bytes m n-blocks))))
+          (if (and (= (mod ko 16) 0) (= (mod kb 16) 0) (= (mod wk 16) 0) (= (mod ws 16) 0)
+                   (or (fx= lk 0) (and (= (mod so 16) 0) (= (mod sb 16) 0))) (<= (+ ko kb) (migmodel-keys-nbytes m))
+                   (<= (+ ko kb) (migmodel-vals-nbytes m))
+                   (or (fx= lk 0) (and (<= (+ so sb) (migmodel-ksc-nbytes m)) (<= (+ so sb) (migmodel-vsc-nbytes m)))))
+            (map 'kv-off ko 'sc-off so 'kv-bytes kb 'sc-bytes sb 'wire-kv wk 'wire-sc ws 'payload
+                 (* (migmodel-layers m) (* 2 (+ wk ws))) 'spl (if (and (= wire lk) (fx> lk 0)) 4 2))
+            nil)))))
+
+  ;; Segment tables of a transfer as (addresses offsets lengths). With equal formats every cache and scale range is one copied
+  ;; segment. Otherwise a segment is one cache, and its table entries say where its codes and its scales lie on the wire.
+  (def mig-tables ((m MigModel) (g map)) -> list
+    (let ((r (tables-go (migmodel-layer-ptrs m) g 0 nil))) (list (column 0 r) (column 1 r) (column 2 r))))
+
+  ;; Rows (address offset length) of the remaining layers.
+  (def- tables-go ((ps list) (g map) (cur int) (acc list)) -> list
+    (if (null ps)
+      (reverse acc)
+      (let* ((p (car ps)) (wk (get g 'wire-kv)) (ws (get g 'wire-sc)) (k (+ (nth 0 p) (get g 'kv-off)))
+             (v (+ (nth 1 p) (get g 'kv-off))) (next (+ cur (* 2 (+ wk ws)))) (two (+ cur (* 2 wk))))
+        (cond ((= (get g 'spl) 4)
+               (tables-go (cdr ps) g next
+                          (append (list (list (+ (nth 3 p) (get g 'sc-off)) (+ two ws) ws) (list (+ (nth 2 p) (get g 'sc-off)) two ws)
+                                        (list v (+ cur wk) wk) (list k cur wk))
+                                  acc)))
+              ((= ws 0) (tables-go (cdr ps) g next (append (list (list v (+ cur wk) wk) (list k cur wk)) acc)))
+              (t (tables-go (cdr ps) g next (append (list (list v (+ cur wk) (+ two ws)) (list k cur two)) acc)))))))
+
+  ;; Column i of rows.
+  (def- column ((i i64) (rows list)) -> list (if (null rows) nil (cons (nth i (car rows)) (column i (cdr rows)))))
+
+  ;; The kernel that packs all layers into the stage buffer, or unpacks them from it. Equal formats copy, else FP8 is made from
+  ;; bf16 or turned back into it. The copy kernel runs 256 threads in a block, and the two conversions run 128, which is also
+  ;; the most that their PTX allows. The result is nil when a count leaves its 32-bit parameter.
+  (def mig-launch ((m MigModel) (g map) (n-blocks int) (wire int) (unpack bool)) -> any
+    (let* ((segs (* (migmodel-layers m) (get g 'spl))) (rows (* n-blocks (* (/ (migmodel-kv m) (migmodel-world m)) 16)))
+           (tiles (if (= wire (migmodel-kv-dtype m))
+                    (least (c/ceil-div (/ (get g 'wire-kv) 16) 256) (cond ((>= segs 64) 2) ((>= segs 16) 8) (t 32)))
+                    (least (c/ceil-div rows 4) 32)))
+           (bufs (list (list 'scratch "kvx-ptrs" 0) (list 'scratch "kvx-offs" 0) (list 'scratch "kvx-lens" 0)
+                       (list 'scratch "kvx-stage" 0))))
+      (cond ((or (> segs 320) (> rows 4294967295)) nil)
+            ((= wire (migmodel-kv-dtype m))
+             (c/launch1 "kv_xfer" "alien_kvx_copy_segs" segs tiles 256 (append bufs (c/args-u32 (list segs (if unpack 1 0))))))
+            (t (c/launch1 "kv_xfer" (if unpack "alien_kvx_fp8_to_bf16" "alien_kvx_bf16_to_fp8") segs tiles 128
+                          (append bufs (c/args-u32 (list segs rows (migmodel-dh m)))))))))
+
+  ;; The smaller value, but at least 1.
+  (def- least ((a int) (b int)) -> int (let ((v (if (< a b) a b))) (if (< v 1) 1 v)))
+
+  ;; The 32-byte transfer header as eight u32 words: magic KVX1, layers, blocks, tokens, last token, wire format, local KV heads
+  ;; and head size.
+  (def mig-header ((m MigModel) (n-blocks int) (n-tokens int) (last-tok int) (wire int)) -> list
+    (list 1263949873 (migmodel-layers m) n-blocks n-tokens last-tok wire (/ (migmodel-kv m) (migmodel-world m)) (migmodel-dh m)))
+
+  ;; Eight lowercase hex digits of a u32.
+  (def- hex8 ((v int)) -> str (hex-go v 8 ""))
+
+  ;; Digits from the low end.
+  (def- hex-go ((v int) (n i64) (acc str)) -> str
+    (if (fx<= n 0) acc (let ((d (mod v 16))) (hex-go (/ v 16) (fx- n 1) (cat (sub "0123456789abcdef" d (+ d 1)) acc)))))
+
+  ;; What is wrong with a received header, or nil. The header comes from a peer, so every field has both bounds.
+  (def- header-error ((m MigModel) (h list)) -> any
+    (let ((nt (nth 3 h)) (nb (nth 2 h)) (hk (/ (migmodel-kv m) (migmodel-world m))))
+      (cond ((not (fx= (length h) 8)) "KV header must have eight words")
+            ((not (and (= (nth 0 h) 1263949873) (= (nth 1 h) (migmodel-layers m)) (= (nth 6 h) hk) (= (nth 7 h) (migmodel-dh m))))
+             (cat "KV header mismatch (magic=" (hex8 (nth 0 h)) " layers=" (str (nth 1 h)) " hkv=" (str (nth 6 h)) " dh=" (str (nth 7 h)) ")"))
+            ((not (c/in-range nt 1 (migmodel-capacity m)))
+             (cat "KV header n_tokens=" (str nt) " outside capacity " (str (migmodel-capacity m))))
+            ((or (not (= nb (c/ceil-div nt 16))) (> nb (migmodel-blocks m)))
+             (cat "KV header n_blocks=" (str nb) " inconsistent (expected " (str (c/ceil-div nt 16)) ", cap " (str (migmodel-blocks m)) ")"))
+            ((not (c/in-range (nth 4 h) 0 (- (migmodel-vocab m) 1)))
+             (cat "KV header first_tok=" (str (nth 4 h)) " outside vocab " (str (migmodel-vocab m))))
+            ((not (c/in-range (nth 5 h) 0 2)) (cat "KV header unsupported wire_kv=" (str (nth 5 h))))
+            (t nil))))
+
+  ;; An ERR_INVALID_ARG result.
+  (def- bad ((msg str)) -> (pair sym any) (c/rt-err "ERR_INVALID_ARG" msg))
+
+  ;; 32-bit integer at token i within [lo, hi], or nil.
+  (def- int-in ((a (list str)) (i i64) (lo int) (hi int)) -> any
+    (let ((v (c/parse-i32 (c/tok a i)))) (if (or (null v) (< v lo) (> v hi)) nil v)))
+
+  ;; Plans one LLAMA3_MIG_* verb. INFO also answers without a model, because a scheduler polls it before it places work. The
+  ;; times in a reply are 0 here: the core has the clock and writes the microseconds it measured.
+  (def plan-mig ((st c/RtState) (verb str) (a (list str))) -> (pair sym any)
+    (let* ((g (or (c/rtstate-mig st) (mig-empty))) (m (migstate-model g)) (n (length a))
+           (want (case verb ("LLAMA3_MIG_INFO" 0) ("LLAMA3_MIG_SEND" 7) ("LLAMA3_MIG_RECV" 5) ("LLAMA3_MIG_RECV_COMMIT" 2)
+                       ("LLAMA3_MIG_RECLAIM" 2) (else 1))))
+      (cond ((c/rtstate-capturing st) (bad "LLAMA3_MIG_* verbs are not allowed during CUDA Graph capture"))
+            ((and (equal verb "LLAMA3_MIG_INFO") (fx= n 0)) (c/plan-ok st (mig-info g)))
+            ((null m) (bad "LLAMA3_MIG_* requires an active Llama-3 model"))
+            ((not (fx= n want)) (bad "invalid LLAMA3_MIG_* verb or argument count"))
+            (t (case verb
+                 ("LLAMA3_MIG_SEND" (mig-send st g m a))
+                 ("LLAMA3_MIG_RECV" (mig-recv st g m a))
+                 ("LLAMA3_MIG_RECV_COMMIT" (mig-commit st g m a))
+                 ("LLAMA3_MIG_SET_BATCH" (mig-set-batch st g m a))
+                 ("LLAMA3_MIG_SET_STEP" (mig-set-step st g m a))
+                 (else (mig-reclaim st g m a)))))))
+
+  ;; Counters, active pages and the batch, in the order that clients parse.
+  (def- mig-info ((g MigState)) -> str
+    (let ((cs (migstate-counts g)) (m (migstate-model g)))
+      (c/join-ints (list (nth 0 cs) (nth 1 cs) (nth 2 cs) (total (migstate-pages g)) (nth 3 cs) (nth 4 cs) (nth 5 cs)
+                         (if (null m) 0 (migmodel-batch m))
+                         (cond ((null m) 0) ((fx> (migstate-max-batch g) 0) (migstate-max-batch g)) (t (migmodel-batch m)))))))
+
+  ;; The state after its model was closed. The core calls it for LLAMA3_CLOSE and at the end of a session, also of a poisoned
+  ;; one, because it only drops the record.
+  (def mig-close ((st c/RtState)) -> c/RtState (c/rtstate-with-mig st nil))
+
+  ;; A plan that ends in migration state g.
+  (def- mig-plan ((st c/RtState) (g MigState) (steps list) (reply str)) -> (pair sym any)
+    (c/rt-ok (c/make-verbplan steps reply (c/rtstate-with-mig st g) nil nil st)))
+
+  ;; Clears the pages of a sequence and counts them as reclaimed.
+  (def- reclaimed ((g MigState) (seq i64) (n int)) -> MigState
+    (migstate-with-counts (migstate-with-pages g (set-nth (migstate-pages g) seq 0)) (count-up (migstate-counts g) (list (list 2 n)))))
+
+  ;; Steps that zero the caches of n-blocks blocks of a sequence, or nil when the geometry is bad.
+  (def- scrub-steps ((g MigState) (m MigModel) (seq int) (n-blocks int)) -> any
+    (let ((q (mig-geometry m (max-seqs g m) seq n-blocks (migmodel-kv-dtype m))))
+      (if (null q) nil (append (scrub-go (migmodel-layer-ptrs m) q) (list (c/make-hoststep 'stream-sync nil))))))
+
+  ;; Clears the caches, and the scales where there are any, of the remaining layers.
+  (def- scrub-go ((ps list) (q map)) -> list
+    (if (null ps)
+      nil
+      (let* ((z (lambda (p off bytes) -> any (c/make-hoststep 'memset-u32 (list (+ p off) (/ bytes 4))))) (p (car ps))
+             (ko (get q 'kv-off)) (kb (get q 'kv-bytes)) (so (get q 'sc-off)) (sb (get q 'sc-bytes)))
+        (append (list (z (nth 0 p) ko kb) (z (nth 1 p) ko kb)) (if (= sb 0) nil (list (z (nth 2 p) so sb) (z (nth 3 p) so sb)))
+                (scrub-go (cdr ps) q)))))
+
+  ;; The error of a rejected geometry.
+  (def- geometry-bad ((seq int) (n int) (wire int)) -> (pair sym any)
+    (bad (cat "migration geometry rejected (seq=" (str seq) ", n_blocks=" (str n) ", wire=" (str wire) ")")))
+
+  ;; Table upload and stage growth, which a send needs before its kernel.
+  (def- table-steps ((m MigModel) (q map)) -> list
+    (list (c/make-hoststep 'kv-tables (mig-tables m q)) (c/make-hoststep 'kv-reserve (list (get q 'payload)))))
+
+  ;; group peer src_seq n_tokens last_token bulk|bulk_fp8 reclaim -> "us reclaim_us bytes blocks wire reclaimed".
+  (def- mig-send ((st c/RtState) (g MigState) (m MigModel) (a (list str))) -> (pair sym any)
+    (let ((pg (int-in a 0 0 (- (max-groups) 1))) (peer (int-in a 1 0 (- (max-world) 1))) (seq (int-in a 2 0 (- (max-seqs g m) 1)))
+          (nt (int-in a 3 1 (migmodel-capacity m))) (lt (int-in a 4 0 (- (migmodel-vocab m) 1))) (rc (int-in a 6 0 1)) (md (c/tok a 5)))
+      (cond ((migstate-async g) (bad "migration cannot send while an async receive is pending"))
+            ((not (and pg peer seq nt lt rc)) (bad "invalid LLAMA3_MIG_SEND arguments"))
+            ((not (or (equal md "bulk") (equal md "bulk_fp8"))) (bad "LLAMA3_MIG_SEND mode must be bulk or bulk_fp8"))
+            ((and (equal md "bulk_fp8") (fx= (migmodel-kv-dtype m) 1)) (bad "LLAMA3_MIG_SEND bulk_fp8 requires bf16 or fp8 local KV"))
+            (t (let* ((wire (if (equal md "bulk_fp8") 2 (migmodel-kv-dtype m))) (nb (c/ceil-div nt 16))
+                      (q (mig-geometry m (max-seqs g m) seq nb wire)) (l (if (null q) nil (mig-launch m q nb wire nil))))
+                 (if (null l)
+                   (geometry-bad seq nb wire)
+                   (let* ((bytes (+ (get q 'payload) 32)) (g1 (if (= rc 1) (reclaimed g seq nb) g))
+                          (g2 (migstate-with-counts g1 (count-up (migstate-counts g1) (list (list 0 1) (list 3 bytes))))))
+                     (mig-plan st g2
+                               (append (table-steps m q)
+                                       (list (c/make-hoststep 'stream-fence nil) (c/make-hoststep 'kv-header (mig-header m nb nt lt wire))
+                                             (c/make-hoststep 'nccl-send (list pg peer "kvx-hdr" 32)) l
+                                             (c/make-hoststep 'nccl-send (list pg peer "kvx-stage" (get q 'payload)))
+                                             (c/make-hoststep 'stream-wait (list "LLAMA3_MIG_SEND")))
+                                       (if (= rc 1) (scrub-steps g m seq nb) nil))
+                               (c/join-ints (list 0 0 bytes nb wire (nth 2 (migstate-counts g2))))))))))))
+
+  ;; Steps that make a received sequence the input of the next step, or an error text. Mode 0 leaves the engine alone, mode 1
+  ;; also resets its position and mode 2 changes one sequence of a running batch.
+  (def- apply-steps ((m MigModel) (seq int) (h list) (mode int)) -> any
+    (cond ((= mode 0) nil)
+          ((and (= mode 1) (>= seq (migmodel-batch m))) "migration apply_slot invalid dst_seq/n_tokens/last_tok")
+          (t (list (c/make-hoststep 'write-tokens (list (if (= mode 1) 0 seq) seq (nth 4 h) (if (= mode 1) (migmodel-batch m) 1)))))))
+
+  ;; The first phase of a receive: the steps that bring the header into kvx-hdr, and its copy to the host. more plans the rest
+  ;; from the header, so the header is received once and before anything depends on it. g is the state from here on, also when
+  ;; one of these steps or the rest fails.
+  (def- header-phase ((st c/RtState) (g MigState) (steps list) (more any)) -> (pair sym any)
+    (let ((st1 (c/rtstate-with-mig st g))) (c/plan-phase st1 (append steps (list (c/make-hoststep 'read-back (list 'kvx-hdr 32)))) more)))
+
+  ;; The last phase of a receive: tables, kernel, input tokens and counters. to is (group peer) when the payload is still to be
+  ;; received, or nil for a posted receive, whose payload is in the stage buffer already. wait is the step after the kernel, and
+  ;; posted the byte count of a posted receive or 0.
+  (def- mig-unpack ((st c/RtState) (g MigState) (m MigModel) (seq int) (mode int) (h list) (to list) (wait c/HostStep) (posted int)
+                    (reply (list int))) -> (pair sym any)
+    (let* ((nb (nth 2 h)) (wire (nth 5 h)) (q (mig-geometry m (max-seqs g m) seq nb wire))
+           (l (if (null q) nil (mig-launch m q nb wire t))) (ap (apply-steps m seq h mode)))
+      (cond ((null l) (geometry-bad seq nb wire))
+            ((stringp ap) (bad ap))
+            (t (let* ((bytes (if (null to) posted (+ (get q 'payload) 32)))
+                      (g1 (migstate-with-counts (migstate-with-pages g (set-nth (migstate-pages g) (c/fix seq) nb))
+                                                (count-up (migstate-counts g) (list (list 1 1) (list 3 bytes)))))
+                      (g2 (if (= mode 1) (migstate-with-step g1 (nth 3 h)) g1)))
+                 (mig-plan (c/rtstate-with-data st (del (c/rtstate-data st) 'kvx-hdr)) g2
+                           (append (list (c/make-hoststep 'kv-tables (mig-tables m q))) (receive-payload to (get q 'payload)) (list l wait) ap)
+                           (c/join-ints (append reply (list bytes (nth 3 h) (nth 4 h) wire) (if (null to) nil (list nb))))))))))
+
+  ;; Room for the payload and its receive, or nothing for a posted receive. Growing the stage buffer then would drop the payload.
+  (def- receive-payload ((to list) (bytes int)) -> list
+    (if (null to)
+      nil
+      (list (c/make-hoststep 'kv-reserve (list bytes)) (c/make-hoststep 'nccl-recv (list (nth 0 to) (nth 1 to) "kvx-stage" bytes)))))
+
+  ;; The header that the last read-back found.
+  (def- header-of ((st c/RtState)) -> list (get (c/rtstate-data st) 'kvx-hdr))
+
+  ;; group peer dst_seq set_step bulk -> "us bytes tokens first_token wire blocks".
+  (def- mig-recv ((st c/RtState) (g MigState) (m MigModel) (a (list str))) -> (pair sym any)
+    (let ((pg (int-in a 0 0 (- (max-groups) 1))) (peer (int-in a 1 0 (- (max-world) 1))) (seq (int-in a 2 0 (- (max-seqs g m) 1)))
+          (mode (int-in a 3 0 2)))
+      (cond ((migstate-async g) (bad "migration cannot recv while an async receive is pending"))
+            ((not (and pg peer seq mode (equal (c/tok a 4) "bulk"))) (bad "invalid LLAMA3_MIG_RECV arguments"))
+            (t (header-phase st g
+                             (list (c/make-hoststep 'nccl-recv (list pg peer "kvx-hdr" 32))
+                                   (c/make-hoststep 'stream-wait (list "LLAMA3_MIG_RECV(hdr)")))
+                             (lambda (st1) -> any
+                               (let ((why (header-error m (header-of st1))))
+                                 (if why
+                                   (bad why)
+                                   (mig-unpack st1 g m seq mode (header-of st1) (list pg peer)
+                                               (c/make-hoststep 'stream-wait (list "LLAMA3_MIG_RECV")) 0 (list 0))))))))))
+
+  ;; dst_seq set_step -> "us unpack_us bytes tokens first_token wire" for the posted receive. Once the wait for it starts, the
+  ;; receive is no longer pending, whatever comes of it: a second commit would wait for a transfer that is over.
+  (def- mig-commit ((st c/RtState) (g MigState) (m MigModel) (a (list str))) -> (pair sym any)
+    (let ((seq (int-in a 0 0 (- (max-seqs g m) 1))) (mode (int-in a 1 0 2)) (as (migstate-async g)) (g1 (migstate-with-async g nil)))
+      (cond ((null as) (bad "no pending async KV receive to commit"))
+            ((not (and seq mode)) (bad "invalid LLAMA3_MIG_RECV_COMMIT arguments"))
+            (t (header-phase st g1 (list (c/make-hoststep 'kv-commit-wait nil))
+                             (lambda (st1) -> any
+                               (let* ((h (header-of st1)) (why (header-error m h)))
+                                 (cond (why (bad why))
+                                       ((not (and (= (nth 2 h) (nth 0 as)) (= (nth 5 h) (nth 1 as))))
+                                        (bad "migration async commit header differs from posted"))
+                                       (t (mig-unpack st1 g1 m seq mode h nil (c/make-hoststep 'stream-sync nil) (nth 2 as) (list 0 0)))))))))))
+
+  ;; new_batch -> "us batch split". A rank with a bad request still joins the preflight, so its peers fail with it and do not
+  ;; wait.
+  (def- mig-set-batch ((st c/RtState) (g MigState) (m MigModel) (a (list str))) -> (pair sym any)
+    (let* ((mx (if (fx> (migstate-max-batch g) 0) (migstate-max-batch g) (migmodel-batch m))) (nb (int-in a 0 1 mx))
+           (why (cond ((null nb) (cat "LLAMA3_MIG_SET_BATCH new_batch must be in 1.." (str mx)))
+                      ((or (fx> (migmodel-spec m) 0) (not (fx= (migmodel-mode m) 2)) (migstate-async g))
+                       "LLAMA3_MIG_SET_BATCH requires non-spec step mode and idle kv_stream")
+                      (t nil)))
+           (join (c/make-hoststep 'dist-preflight (list (migmodel-group-id m) 75 (list (or nb 0) mx) (not (null why)))))
+           (reply (lambda (b) -> str (c/join-ints (list 0 b (migmodel-split m))))))
+      (cond (why (c/rt-ok (c/make-verbplan (list join) "" st (c/make-rterr "ERR_INVALID_ARG" why) nil st)))
+            ((= nb (migmodel-batch m)) (mig-plan st g (list join) (reply nb)))
+            (t (mig-plan st
+                         (migstate-with-counts (migstate-with-model g (migmodel-with-batch m (c/fix nb)))
+                                               (count-up (migstate-counts g) (list (list 5 1))))
+                         (list join (c/make-hoststep 'stream-sync nil) (c/make-hoststep 'capture-step (list nb))
+                               (c/make-hoststep 'write-tokens (list 0 nil nil nb)))
+                         (reply nb))))))
+
+  ;; step -> "step batch".
+  (def- mig-set-step ((st c/RtState) (g MigState) (m MigModel) (a (list str))) -> (pair sym any)
+    (let ((v (if (fx> (migmodel-spec m) 0) nil (int-in a 0 0 (- (migmodel-capacity m) 1)))))
+      (if (null v)
+        (bad "invalid LLAMA3_MIG_SET_STEP argument")
+        (mig-plan st (migstate-with-step g (c/fix v)) (list (c/make-hoststep 'write-tokens (list 0 nil nil (migmodel-batch m))))
+                  (c/join-ints (list v (migmodel-batch m)))))))
+
+  ;; seq n_tokens -> "us blocks reclaimed active".
+  (def- mig-reclaim ((st c/RtState) (g MigState) (m MigModel) (a (list str))) -> (pair sym any)
+    (let ((seq (int-in a 0 0 (- (max-seqs g m) 1))) (nt (int-in a 1 1 (migmodel-capacity m))))
+      (cond ((migstate-async g) (bad "migration cannot reclaim while an async receive is pending"))
+            ((not (and seq nt)) (bad "invalid LLAMA3_MIG_RECLAIM arguments"))
+            (t (let* ((nb (c/ceil-div nt 16)) (steps (scrub-steps g m seq nb)) (g1 (reclaimed g (c/fix seq) nb)))
+                 (if (null steps)
+                   (geometry-bad seq nb (migmodel-kv-dtype m))
+                   (mig-plan st g1 (cons (c/make-hoststep 'stream-fence nil) steps)
+                             (c/join-ints (list 0 nb (nth 2 (migstate-counts g1)) (total (migstate-pages g1)))))))))))
+
+  ;; ---- DYN_EMB_*: hash-table embeddings on the host ----
+
+  ;; One table: its registry index, its generation, its configuration and its contents.
+  (struct DynTab (idx i64) (gen i64) (cfg de/DynEmbConfig) (ref de/DynEmbRef))
+
+  ;; Verbs of this family.
+  (def dyn-verb-names () -> (list str)
+    (list "DYN_EMB_CREATE" "DYN_EMB_LOOKUP" "DYN_EMB_BWD_ADAGRAD" "DYN_EMB_STATS" "DYN_EMB_EXPORT" "DYN_EMB_IMPORT"
+          "DYN_EMB_FREE"))
+
+  ;; Tables that one session can hold.
+  (def dyn-max-tables () -> i64 63)
+
+  ;; Handle of a registry index and a 38-bit generation. The low 15 bits are 0, so it never equals a tensor handle, and a
+  ;; freed index gets a new generation, so an old handle stays stale.
+  (def dyn-handle ((idx i64) (gen i64)) -> i64 (fx+ (fxshl gen 21) (fxshl (fx+ idx 1) 15)))
+
+  ;; Handle of a table.
+  (def dyntab-handle ((x DynTab)) -> i64 (dyn-handle (dyntab-idx x) (dyntab-gen x)))
+
+  ;; Registry of a session: (generations by index . live tables).
+  (def- registry ((st c/RtState)) -> pair (or (c/rtstate-dyn st) (cons (map) nil)))
+
+  ;; Table behind a handle, or nil.
+  (def- find-table ((xs list) (h int)) -> any
+    (cond ((null xs) nil) ((= (dyntab-handle (car xs)) h) (car xs)) (t (find-table (cdr xs) h))))
+
+  ;; Live tables without index i.
+  (def- without ((xs list) (i i64)) -> list
+    (cond ((null xs) nil) ((fx= (dyntab-idx (car xs)) i) (cdr xs)) (t (cons (car xs) (without (cdr xs) i)))))
+
+  ;; Lowest free index from i on, or 63.
+  (def- free-index ((xs list) (i i64)) -> i64
+    (if (or (fx>= i 63) (null (index-used xs i))) i (free-index xs (fx+ i 1))))
+
+  ;; True when a live table has index i.
+  (def- index-used ((xs list) (i i64)) -> bool (and (not (null xs)) (or (fx= (dyntab-idx (car xs)) i) (index-used (cdr xs) i))))
+
+  ;; Next generation, which skips 0.
+  (def- next-gen ((g i64)) -> i64 (let ((v (fxand (fx+ g 1) 274877906943))) (if (fx= v 0) 1 v)))
+
+  ;; Session with table x in the place of its older version.
+  (def- put-table ((st c/RtState) (x DynTab)) -> c/RtState
+    (let ((r (registry st))) (c/rtstate-with-dyn st (cons (car r) (cons x (without (cdr r) (dyntab-idx x)))))))
+
+  ;; Usage text of a verb, which is the reply to a wrong argument count.
+  (def- dyn-usage ((verb str)) -> str
+    (case verb
+      ("DYN_EMB_CREATE"
+        "DYN_EMB_CREATE expects 6 args: <max_rows> <dim> <dtype> <evict_policy> <init_scale> <seed>")
+      ("DYN_EMB_LOOKUP" "DYN_EMB_LOOKUP expects 5 args: <h> <ids_h> <offsets_h> <mode> <insert_missing>")
+      ("DYN_EMB_BWD_ADAGRAD"
+        "DYN_EMB_BWD_ADAGRAD expects 8 args: <h> <dout_h> <ids_h> <offsets_h> <lr> <eps> <wd> <mode>")
+      ("DYN_EMB_IMPORT" "DYN_EMB_IMPORT expects 3 args: <h> <keys_h> <weights_h>")
+      (else (cat verb " expects 1 handle"))))
+
+  ;; Handles that lead the arguments of a verb, and its argument count.
+  (def- dyn-arity ((verb str)) -> (pair i64 i64)
+    (case verb
+      ("DYN_EMB_CREATE" (cons 0 6))
+      ("DYN_EMB_LOOKUP" (cons 3 5))
+      ("DYN_EMB_BWD_ADAGRAD" (cons 4 8))
+      ("DYN_EMB_IMPORT" (cons 3 3))
+      (else (cons 1 1))))
+
+  ;; True when the first n tokens are unsigned integers.
+  (def- handles-ok ((a (list str)) (n i64)) -> bool
+    (or (fx<= n 0) (and (c/parse-u64 (c/tok a (fx- n 1))) (handles-ok a (fx- n 1)))))
+
+  ;; Token i as 0 or 1, or nil.
+  (def- bit-at ((a (list str)) (i i64)) -> any (int-in a i 0 1))
+
+  ;; Plans one DYN_EMB_* verb. All of them finish on the host, so they have no steps.
+  (def plan-dyn ((st c/RtState) (verb str) (a (list str))) -> (pair sym any)
+    (let* ((ar (dyn-arity verb)) (bad-args (cat "bad " verb " args")))
+      (cond ((not (fx= (length a) (cdr ar))) (c/rt-err "ERR_PARSE" (dyn-usage verb)))
+            ((equal verb "DYN_EMB_CREATE") (dyn-create st a))
+            ((not (and (handles-ok a (car ar)) (or (not (equal verb "DYN_EMB_LOOKUP")) (and (bit-at a 3) (bit-at a 4)))
+                       (or (not (equal verb "DYN_EMB_BWD_ADAGRAD"))
+                           (and (c/parse-wire-f64 (c/tok a 4)) (c/parse-wire-f64 (c/tok a 5)) (c/parse-wire-f64 (c/tok a 6)) (bit-at a 7)))))
+             (c/rt-err "ERR_PARSE" (if (fx<= (cdr ar) 3) (dyn-usage verb) bad-args)))
+            (t (let ((x (find-table (cdr (registry st)) (c/parse-u64 (c/tok a 0)))))
+                 (if (null x)
+                   (c/rt-err "ERR_STALE_HANDLE" "stale DYN_EMB handle")
+                   (case verb
+                     ("DYN_EMB_LOOKUP" (dyn-lookup st x a))
+                     ("DYN_EMB_BWD_ADAGRAD" (dyn-bwd st x a))
+                     ("DYN_EMB_STATS" (c/plan-ok st (dyn-stats (dyntab-ref x))))
+                     ("DYN_EMB_EXPORT" (dyn-export st x))
+                     ("DYN_EMB_IMPORT" (dyn-import st x a))
+                     (else (dyn-free st x)))))))))
+
+  ;; max_rows dim dtype lru|lfu init_scale seed -> handle. The size limits are those of the C registry: 2^29 rows, 65,536
+  ;; values for each row and 64 GiB with metadata, of which at most 16 GiB are metadata.
+  (def- dyn-create ((st c/RtState) (a (list str))) -> (pair sym any)
+    (let* ((rows (c/parse-i64 (c/tok a 0))) (dim (c/parse-i64 (c/tok a 1))) (dt (c/dtype-of-name (c/tok a 2))) (pol (c/tok a 3))
+           (sc (c/parse-wire-f64 (c/tok a 4))) (seed (c/parse-u64 (c/tok a 5))))
+      (cond ((or (null rows) (null dim) (fx< dt 0) (null sc) (null seed)) (c/rt-err "ERR_PARSE" "bad DYN_EMB_CREATE args"))
+            ((not (or (equal pol "lru") (equal pol "lfu"))) (bad "DYN_EMB_CREATE evict_policy must be lru or lfu"))
+            ((c/rtstate-cuda st) (bad "DYN_EMB_CREATE not supported on CUDA backend"))
+            ((not (and (c/in-range rows 1 536870912) (c/in-range dim 1 65536) (or (fx= dt 0) (fx= dt 8)) (not (f64< sc 0.0))
+                       (f64= sc sc)
+                       (not (f64> sc 3.4028234663852886e38))))
+             (bad "invalid DYN_EMB_CREATE args"))
+            ((> seed 1152921504606846975) (bad "DYN_EMB_CREATE seed must be below 2^60"))
+            (t (let* ((wb (* (* rows dim) (if (fx= dt 0) 4 2))) (meta (+ (* rows 36) (* (pow2-from 16 (* rows 2)) 12))) (r (registry st))
+                      (i (free-index (cdr r) 0)))
+                 (cond ((> wb 68719476736) (c/rt-err "ERR_RANGE" "DYN_EMB_CREATE table bytes overflow"))
+                       ((or (> meta 17179869184) (> (+ (* (c/ceil-div wb 64) 64) meta) 68719476736))
+                        (c/rt-err "ERR_RANGE" "DYN_EMB_CREATE total table + metadata bytes exceed RT_MAX_SLOT_BYTES"))
+                       ((fx>= i (dyn-max-tables)) (c/rt-err "ERR_OOM" "dynamic embedding table limit reached"))
+                       (t (let* ((gen (next-gen (or (get (car r) i) 0)))
+                                 (cfg (de/dyn-emb-config rows dim (if (fx= dt 0) 'f32 'bf16) (if (equal pol "lru") 'lru 'lfu) sc seed))
+                                 (x (make-dyntab i gen cfg (de/dyn-emb-ref-create cfg))))
+                            (c/rt-ok (c/make-verbplan nil (str (dyntab-handle x))
+                                                      (c/rtstate-with-dyn st (cons (put (car r) i gen) (cons x (cdr r)))) nil nil st))))))))))
+
+  ;; The least of p, 2p, 4p and so on that is at least n.
+  (def- pow2-from ((p int) (n int)) -> int (if (>= p n) p (pow2-from (* p 2) n)))
+
+  ;; Checks bag offsets, an i64-vec, against the number of ids: they start in range and never decrease. An error text or nil.
+  (def dyn-bags ((offs any) (ids i64)) -> any
+    (cond ((fx< (i64-vec-len offs) 1) "DYN_EMB offsets must have at least 1 element")
+          ((or (fx< (i64-vec-ref offs 0) 0) (fx> (i64-vec-ref offs 0) ids)) "DYN_EMB offsets[0] out of range")
+          ((bags-rise offs 1 (i64-vec-len offs) (i64-vec-ref offs 0) ids) nil)
+          (t "DYN_EMB offsets non-monotonic or out of range")))
+
+  ;; True when the offsets from i on do not decrease and stay within the ids.
+  (def- bags-rise ((offs any) (i i64) (n i64) (prev i64) (ids i64)) -> bool
+    (or (fx>= i n)
+        (let ((v (i64-vec-ref offs i))) (and (fx>= v prev) (fx<= v ids) (bags-rise offs (fx+ i 1) n v ids)))))
+
+  ;; Contents of a host tensor, or nil when the core did not read them.
+  (def- contents ((st c/RtState) (s any)) -> any (get (c/rtstate-data st) (c/tensorslot-handle s)))
+
+  ;; The error of tensors whose contents are missing or not exactly as long as the tensor, or nil. All indexing below is within
+  ;; the sizes of the tensors, so after this check it is also within the data.
+  (def- contents-error ((st c/RtState) (ss list)) -> any
+    (if (null ss)
+      nil
+      (let ((v (contents st (car ss))))
+        (cond ((null v) (c/rt-err "ERR_INTERNAL" "DYN_EMB tensor contents are not in the session"))
+              ((not (= (if (index-p (car ss)) (i64-vec-len v) (f32-vec-len v)) (c/tensorslot-numel (car ss))))
+               (c/rt-err "ERR_INTERNAL" "DYN_EMB tensor contents do not have the length of the tensor"))
+              (t (contents-error st (cdr ss)))))))
+
+  ;; Most elements of a host vector that ml.dyn_emb makes.
+  (def- max-elems () -> int 134217724)
+
+  ;; True for an i64 or i32 tensor.
+  (def- index-p ((s any)) -> bool (or (fx= (c/tensorslot-dtype s) (c/dt-i64)) (fx= (c/tensorslot-dtype s) (c/dt-i32))))
+
+  ;; The error of an ids and offsets pair, or nil.
+  (def- csr-error ((st c/RtState) (ids any) (offs any)) -> any
+    (cond ((or (null ids) (null offs)) (c/rt-err "ERR_STALE_HANDLE" "stale DYN_EMB ids/offsets handle"))
+          ((or (c/tensorslot-is-cuda ids) (c/tensorslot-is-cuda offs)) (bad "DYN_EMB requires CPU tensors"))
+          ((not (and (index-p ids) (index-p offs))) (bad "DYN_EMB ids/offsets must be i64 or i32"))
+          (t (or (contents-error st (list ids offs))
+                 (let ((m (dyn-bags (contents st offs) (i64-vec-len (contents st ids))))) (if m (c/rt-err "ERR_RANGE" m) nil))))))
+
+  ;; Session with a new host tensor that holds v, as (handle . session). The handle is one that this session never used, so a
+  ;; handle of a freed tensor stays stale.
+  (def- add-tensor ((st c/RtState) (dt i64) (n i64) (v any)) -> (pair int c/RtState)
+    (let* ((h (fresh-handle st)) (x (c/make-tensorslot h dt n (fx* n (c/dtype-bytes dt)) (list n) nil 0 0 nil))
+           (st1 (c/rtstate-with-next-handle (c/rtstate-with-tensors st (cons x (c/rtstate-tensors st))) (+ h 1))))
+      (cons h (c/rtstate-with-data st1 (put (c/rtstate-data st1) h v)))))
+
+  ;; The next tensor handle: above the last one given out and above all live ones, which the core may have made. Its low 15 bits
+  ;; are not all 0, because those are the handles of tables.
+  (def- fresh-handle ((st c/RtState)) -> int
+    (let ((h (above (c/rtstate-tensors st) (c/rtstate-next-handle st)))) (if (= (mod h 32768) 0) (+ h 1) h)))
+
+  ;; The least number that is at least lo and above every live handle.
+  (def- above ((ts list) (lo int)) -> int
+    (if (null ts) lo (above (cdr ts) (if (>= (c/tensorslot-handle (car ts)) lo) (+ (c/tensorslot-handle (car ts)) 1) lo))))
+
+  ;; The error when n more tensors would leave the 64-bit handles, or nil.
+  (def- handles-error ((st c/RtState) (n int)) -> any
+    (if (> (+ (fresh-handle st) (* 2 n)) 18446744073709551615) (c/rt-err "ERR_OOM" "DYN_EMB has no tensor handle left") nil))
+
+  ;; h ids offsets mean insert -> handle of the pooled f32 tensor [B, dim].
+  (def- dyn-lookup ((st c/RtState) (x DynTab) (a (list str))) -> (pair sym any)
+    (let* ((ids (c/slot-at st a 1)) (offs (c/slot-at st a 2)))
+      (or (csr-error st ids offs) (handles-error st 1)
+          (let* ((ov (contents st offs)) (n (* (fx- (i64-vec-len ov) 1) (dim-of x))))
+            (if (> n (max-elems))
+              (c/rt-err "ERR_OOM" "DYN_EMB_LOOKUP output exceeds the tensor size limit")
+              (let* ((r (de/dyn-emb-ref-lookup (dyntab-ref x) (contents st ids) ov (if (equal (c/tok a 3) "1") 'mean 'sum)
+                                               (equal (c/tok a 4) "1")))
+                     (t1 (add-tensor (put-table st (dyntab-with-ref x (car r))) (c/dt-f32) (c/fix n) (cdr r))))
+                (c/plan-ok (cdr t1) (str (car t1)))))))))
+
+  ;; Row size of a table.
+  (def- dim-of ((x DynTab)) -> i64 (de/dynembconfig-dim (dyntab-cfg x)))
+
+  ;; h dout ids offsets lr eps weight_decay mean -> number of rows that changed.
+  (def- dyn-bwd ((st c/RtState) (x DynTab) (a (list str))) -> (pair sym any)
+    (let* ((d (c/slot-at st a 1)) (ids (c/slot-at st a 2)) (offs (c/slot-at st a 3)) (lr (c/parse-wire-f64 (c/tok a 4)))
+           (eps (c/parse-wire-f64 (c/tok a 5))) (wd (c/parse-wire-f64 (c/tok a 6))))
+      (cond ((null d) (c/rt-err "ERR_STALE_HANDLE" "stale DYN_EMB dout handle"))
+            ((or (c/tensorslot-is-cuda d) (not (fx= (c/tensorslot-dtype d) (c/dt-f32))) (f64< lr 0.0) (not (f64> eps 0.0)) (f64< wd 0.0)
+                 (not (and (c/f32-finite-p lr) (c/f32-finite-p eps) (c/f32-finite-p wd))))
+             (bad "invalid DYN_EMB_BWD_ADAGRAD args"))
+            ((not (f64> (f32-round eps) 0.0)) (bad "invalid narrowed DYN_EMB_BWD_ADAGRAD args"))
+            (t (or (csr-error st ids offs) (contents-error st (list d))
+                   (let ((ov (contents st offs)) (dv (contents st d)))
+                     (cond ((< (c/tensorslot-numel d) (* (fx- (i64-vec-len ov) 1) (dim-of x)))
+                            (c/rt-err "ERR_RANGE" "DYN_EMB_BWD_ADAGRAD dout size mismatch"))
+                           (t (let ((r (de/dyn-emb-ref-bwd-adagrad (dyntab-ref x) dv (contents st ids) ov lr eps wd
+                                                                   (if (equal (c/tok a 7) "1") 'mean 'sum))))
+                                (c/plan-ok (put-table st (dyntab-with-ref x (car r))) (str (cdr r))))))))))))
+
+  ;; The stats reply that clients split at spaces and equals signs.
+  (def- dyn-stats ((r de/DynEmbRef)) -> str
+    (let ((s (de/dyn-emb-ref-stats r)))
+      (cat "size=" (str (de/dynembstats-size s)) " cap=" (str (de/dynembstats-cap s)) " hits=" (str (de/dynembstats-hits s)) " misses="
+           (str (de/dynembstats-misses s)) " inserts=" (str (de/dynembstats-inserts s)) " evictions=" (str (de/dynembstats-evictions s)))))
+
+  ;; h -> "keys_handle weights_handle" of two new tensors with the live rows.
+  (def- dyn-export ((st c/RtState) (x DynTab)) -> (pair sym any)
+    (cond
+      ((c/rtstate-cuda st) (bad "invalid DYN_EMB_EXPORT args"))
+      ((> (* (de/dynembstats-size (de/dyn-emb-ref-stats (dyntab-ref x))) (dim-of x)) (max-elems))
+       (c/rt-err "ERR_OOM" "DYN_EMB_EXPORT output exceeds the tensor size limit"))
+      ((handles-error st 2) (handles-error st 2))
+      (t (let* ((r (de/dyn-emb-ref-export (dyntab-ref x))) (k (add-tensor st (c/dt-i64) (i64-vec-len (car r)) (car r)))
+                (dt (if (eq (de/dynembconfig-dtype (dyntab-cfg x)) 'f32) (c/dt-f32) (c/dt-bf16)))
+                (w (add-tensor (cdr k) dt (f32-vec-len (cdr r)) (cdr r))))
+           (c/plan-ok (cdr w) (c/join-ints (list (car k) (car w))))))))
+
+  ;; h keys weights -> number of imported rows.
+  (def- dyn-import ((st c/RtState) (x DynTab) (a (list str))) -> (pair sym any)
+    (let* ((k (c/slot-at st a 1)) (w (c/slot-at st a 2)) (r (dyntab-ref x))
+           (dt (if (eq (de/dynembconfig-dtype (dyntab-cfg x)) 'f32) (c/dt-f32) (c/dt-bf16))))
+      (cond ((or (null k) (null w)) (c/rt-err "ERR_STALE_HANDLE" "stale DYN_EMB_IMPORT keys/weights handle"))
+            ((or (c/tensorslot-is-cuda k) (c/tensorslot-is-cuda w) (not (index-p k)) (not (fx= (c/tensorslot-dtype w) dt)))
+             (bad "DYN_EMB_IMPORT requires CPU i64/i32 keys and matching-dtype weights"))
+            ((< (c/tensorslot-numel w) (* (c/tensorslot-numel k) (dim-of x)))
+             (c/rt-err "ERR_RANGE" "DYN_EMB_IMPORT weights too small"))
+            ((contents-error st (list k w)) (contents-error st (list k w)))
+            (t (c/plan-ok (put-table st (dyntab-with-ref x (de/dyn-emb-ref-import r (contents st k) (contents st w))))
+                          (str (c/tensorslot-numel k)))))))
+
+  ;; h -> "". The generation of the index stays, so the handle is stale from now on.
+  (def- dyn-free ((st c/RtState) (x DynTab)) -> (pair sym any)
+    (let ((r (registry st))) (c/plan-ok (c/rtstate-with-dyn st (cons (car r) (without (cdr r) (dyntab-idx x)))) ""))))
