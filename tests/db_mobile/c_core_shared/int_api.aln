@@ -1,0 +1,246 @@
+;;; tests/db_mobile/c_core_shared/int_api.aln -- The one place where the modules of c_core_integration_suite.aln meet the
+;;; native engine: the C calls that more than one of them makes, and the structs of adm_core.h they pass or inspect. The
+;;; suites depend only on symbols and header-checked layouts (adm_abi.aln), so the core behind them can be C or Alien.
+
+(module c_core_shared.int_api
+  (import adm_test_ffi :as tf)
+  (import adm_abi :only (abi-off abi-set! abi-size))
+  (export c-getpid c-symlink c-encode-name c-sh-new c-sh-rslots c-sh-rbytes c-vec-exp c-vec-drp
+          c-read c-pread c-pwrite c-fsync
+          c-sh-del c-sh-st c-sh-smmap c-db-prof c-admn-hdr c-ckpt-hook rand-salt8
+          c-db-create c-db-open c-db-open-o c-db-open2 c-db-close c-db-destroy
+          c-db-sfmt c-db-mgen c-db-mapped c-db-sth c-db-exec c-db-write c-db-flush c-db-ckpt c-db-sync c-db-rresp
+          c-db-get c-db-rng c-db-lost-cb c-db-sseal c-db-sopen c-vec-reo
+          new-config new-open-opts open-opts! new-open-opts2 open-defs! open-defs2! new-seal-config
+          copy-seal-config seal-key! seal-min-generation! flush-counts free-space free-space!)
+
+  (extern-c x-getpid "getpid" () -> i32)
+  (extern-c x-symlink "symlink" ((tgt c-str) (lnk c-str)) -> i32)
+  (extern-c x-encode-name "adm_encode_name" ((raw c-ptr) (out c-ptr) (cap u64)) -> i32)
+  (extern-c x-sh-new "adm_shell_create" ((cfg c-ptr) (out c-ptr)) -> i32)
+  (extern-c x-sh-rslots "adm_shell_reserved_slots" ((sh c-ptr)) -> u32)
+  (extern-c x-sh-rbytes "adm_shell_reserved_bytes" ((sh c-ptr)) -> u64)
+  (extern-c x-vec-exp "adm_db_vec_export_file" ((db c-ptr) (sid i64) (p c-str)) -> i32)
+  (extern-c x-vec-drp "adm_db_vec_drop" ((db c-ptr) (sid i64)) -> i32)
+  (extern-c x-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c x-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c x-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c x-fsync "fsync" ((fd i32)) -> i32)
+  (extern-c x-sh-del "adm_shell_destroy" ((sh c-ptr)) -> i32)
+  (extern-c x-sh-st "adm_shell_store" ((sh c-ptr)) -> c-ptr)
+  (extern-c x-sh-rand "adm_shell_random_bytes" ((buf c-ptr) (n u64)) -> i32)
+  (extern-c x-sh-smmap "adm_shell_set_mmap_enabled" ((sh c-ptr) (en bool)) -> i32)
+  (extern-c x-db-prof "adm_db_profile_level" ((sh c-ptr)) -> i32)
+  (extern-c x-admn-hdr "adm_admn_slot_header" ((slot c-ptr) (n u64) (out c-ptr)) -> i32)
+  (extern-c x-ckpt-hook "adm_test_set_ckpt_post_flush_hook" ((hook c-ptr) (ctx c-ptr)) -> void)
+  (extern-c x-db-create "adm_db_create"
+            ((sh c-ptr) (nm c-str) (dm i32) (hb u64) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c x-db-open "adm_db_open" ((sh c-ptr) (nm c-str) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
+  (extern-c x-db-open-o "adm_db_open_with_opts"
+            ((sh c-ptr) (nm c-str) (opts c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
+  (extern-c x-db-open2 "adm_db_open_with_opts2"
+            ((sh c-ptr) (nm c-str) (opts c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
+  (extern-c x-db-close "adm_db_close" ((db c-ptr)) -> i32)
+  (extern-c x-db-destroy "adm_db_destroy" ((sh c-ptr) (nm c-str)) -> i32)
+  (extern-c x-db-sfmt "adm_db_set_seg_format" ((db c-ptr) (fmt i32)) -> i32)
+  (extern-c x-db-mgen "adm_db_manifest_generation" ((db c-ptr) (og c-ptr)) -> i32)
+  (extern-c x-db-mapped "adm_db_mapped_segment_count" ((db c-ptr)) -> u32)
+  (extern-c x-db-sth "adm_db_store_handle" ((db c-ptr)) -> c-ptr)
+  (extern-c x-db-exec "adm_db_exec_raw"
+            ((db c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c x-db-write "adm_db_write_raw"
+            ((db c-ptr) (rq c-ptr) (rql u64) (fl i32) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c x-db-flush "adm_db_flush" ((db c-ptr) (ofl c-ptr)) -> i32)
+  (extern-c x-db-ckpt "adm_db_maintain_checkpoint" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c x-db-sync "adm_db_sync_step_durable"
+            ((db c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c x-db-rresp "adm_db_read_response" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c x-db-get "adm_db_get_pk" ((db c-ptr) (tid i64) (pk i64) (ob c-ptr) (oc u64) (ol c-ptr)) -> i32)
+  (extern-c x-db-rng "adm_db_range_pk"
+            ((db c-ptr) (tid i64) (lo i64) (hi i64) (lim i64) (ob c-ptr) (oc u64) (ol c-ptr)) -> i32)
+  (extern-c x-db-lost-cb "adm_db_set_durability_lost_cb" ((db c-ptr) (cb c-ptr) (ctx c-ptr)) -> i32)
+  (extern-c x-db-sseal "adm_db_sync_seal"
+            ((db c-ptr) (dir i32) (in c-ptr) (il u64) (oe c-ptr) (oc u64) (ol c-ptr)) -> i32)
+  (extern-c x-db-sopen "adm_db_sync_open"
+            ((db c-ptr) (dir i32) (in c-ptr) (il u64) (op c-ptr) (oc u64) (ol c-ptr)) -> i32)
+  (extern-c x-vec-reo "adm_db_vec_reopen_file"
+            ((db c-ptr) (sid i64) (tid i64) (p c-str) (mb u64) (fl u32) (olc c-ptr) (osc c-ptr)) -> i32)
+
+  ;; ---- Calls. A module can't export an extern-c name, so each has a function of the same signature; lengths, addresses and
+  ;; unsigned values are int, statuses i64. ----
+
+  ;; Current process ID.
+  (def c-getpid () -> i64 !ffi (x-getpid))
+  ;; Create a symbolic link at lnk pointing to tgt.
+  (def c-symlink ((tgt str) (lnk str)) -> i64 !ffi (x-symlink tgt lnk))
+  ;; Encode the raw database name into a path component.
+  (def c-encode-name ((raw int) (out int) (cap int)) -> i64 !ffi (x-encode-name raw out cap))
+  ;; Create a shell using the linked engine.
+  (def c-sh-new ((cfg int) (out int)) -> i64 !ffi (x-sh-new cfg out))
+  ;; Number of open slots reserved by the shell.
+  (def c-sh-rslots ((sh int)) -> i64 !ffi (x-sh-rslots sh))
+  ;; Bytes reserved by the shell.
+  (def c-sh-rbytes ((sh int)) -> int !ffi (x-sh-rbytes sh))
+  ;; Export a vector shard to a file.
+  (def c-vec-exp ((db int) (sid i64) (p str)) -> i64 !ffi (x-vec-exp db sid p))
+  ;; Drop a vector shard.
+  (def c-vec-drp ((db int) (sid i64)) -> i64 !ffi (x-vec-drp db sid))
+  ;; read(2).
+  (def c-read ((fd i64) (buf int) (n int)) -> i64 !ffi (x-read fd buf n))
+  ;; pread(2).
+  (def c-pread ((fd i64) (buf int) (n int) (off i64)) -> i64 !ffi (x-pread fd buf n off))
+  ;; pwrite(2).
+  (def c-pwrite ((fd i64) (buf int) (n int) (off i64)) -> i64 !ffi (x-pwrite fd buf n off))
+  ;; fsync(2).
+  (def c-fsync ((fd i64)) -> i64 !ffi (x-fsync fd))
+  ;; Destroy a shell without open databases.
+  (def c-sh-del ((sh int)) -> i64 !ffi (x-sh-del sh))
+  ;; The AdmStore of a shell.
+  (def c-sh-st ((sh int)) -> int !ffi (x-sh-st sh))
+  ;; Set the shell's default for mapping segments.
+  (def c-sh-smmap ((sh int) (en bool)) -> i64 !ffi (x-sh-smmap sh en))
+  ;; Compiled engine profile: 1 core, 2 search, 3 full.
+  (def c-db-prof ((sh int)) -> i64 !ffi (x-db-prof sh))
+  ;; Validate a manifest slot and read its AdmSlotHeader.
+  (def c-admn-hdr ((slot int) (n int) (out int)) -> i64 !ffi (x-admn-hdr slot n out))
+  ;; Install (or clear, 0 0) the test hook that runs after a checkpoint has flushed a segment.
+  (def c-ckpt-hook ((hook int) (ctx int)) -> i64 !ffi (x-ckpt-hook hook ctx) 0)
+  ;; Create a database from an OP-CREATE frame.
+  (def c-db-create ((sh int) (nm str) (dm i64) (hb int) (rq int) (rql int) (rp int) (rpc int) (rpl int)) -> i64 !ffi
+    (x-db-create sh nm dm hb rq rql rp rpc rpl))
+  ;; Open with the shell's defaults.
+  (def c-db-open ((sh int) (nm str) (rw i64) (out int) (ow int) (od int)) -> i64 !ffi (x-db-open sh nm rw out ow od))
+  ;; Open with an AdmOpenOpts.
+  (def c-db-open-o ((sh int) (nm str) (opts int) (out int) (ow int) (od int)) -> i64 !ffi (x-db-open-o sh nm opts out ow od))
+  ;; Open with an AdmOpenOptsV2.
+  (def c-db-open2 ((sh int) (nm str) (opts int) (out int) (ow int) (od int)) -> i64 !ffi (x-db-open2 sh nm opts out ow od))
+  ;; Close a database.
+  (def c-db-close ((db int)) -> i64 !ffi (x-db-close db))
+  ;; Delete a closed database.
+  (def c-db-destroy ((sh int) (nm str)) -> i64 !ffi (x-db-destroy sh nm))
+  ;; Choose the ADMS version of later checkpoints.
+  (def c-db-sfmt ((db int) (fmt i64)) -> i64 !ffi (x-db-sfmt db fmt))
+  ;; Current manifest generation.
+  (def c-db-mgen ((db int) (og int)) -> i64 !ffi (x-db-mgen db og))
+  ;; Number of mapped segments.
+  (def c-db-mapped ((db int)) -> i64 !ffi (x-db-mapped db))
+  ;; The AdmStoreHandle of a database.
+  (def c-db-sth ((db int)) -> int !ffi (x-db-sth db))
+  ;; Run a read-only ADMQ frame.
+  (def c-db-exec ((db int) (rq int) (rql int) (rp int) (rpc int) (rpl int)) -> i64 !ffi (x-db-exec db rq rql rp rpc rpl))
+  ;; Run an OP-WRITE frame, optionally with a flush.
+  (def c-db-write ((db int) (rq int) (rql int) (fl i64) (rp int) (rpc int) (rpl int)) -> i64 !ffi
+    (x-db-write db rq rql fl rp rpc rpl))
+  ;; Flush the log; ofl (may be 0) receives the durable LSN.
+  (def c-db-flush ((db int) (ofl int)) -> i64 !ffi (x-db-flush db ofl))
+  ;; Run one checkpoint.
+  (def c-db-ckpt ((db int) (rp int) (rpc int) (rpl int)) -> i64 !ffi (x-db-ckpt db rp rpc rpl))
+  ;; Run a sync frame durably.
+  (def c-db-sync ((db int) (rq int) (rql int) (rp int) (rpc int) (rpl int)) -> i64 !ffi (x-db-sync db rq rql rp rpc rpl))
+  ;; Fetch a response that did not fit.
+  (def c-db-rresp ((db int) (rp int) (rpc int) (rpl int)) -> i64 !ffi (x-db-rresp db rp rpc rpl))
+  ;; Point lookup.
+  (def c-db-get ((db int) (tid i64) (pk i64) (ob int) (oc int) (ol int)) -> i64 !ffi (x-db-get db tid pk ob oc ol))
+  ;; Key range scan.
+  (def c-db-rng ((db int) (tid i64) (lo i64) (hi i64) (lim i64) (ob int) (oc int) (ol int)) -> i64 !ffi
+    (x-db-rng db tid lo hi lim ob oc ol))
+  ;; Install (or clear, 0 0) the durability-lost callback.
+  (def c-db-lost-cb ((db int) (cb int) (ctx int)) -> i64 !ffi (x-db-lost-cb db cb ctx))
+  ;; Seal a sync frame in direction dir.
+  (def c-db-sseal ((db int) (dir i64) (in int) (il int) (oe int) (oc int) (ol int)) -> i64 !ffi
+    (x-db-sseal db dir in il oe oc ol))
+  ;; Open a sealed sync frame of direction dir.
+  (def c-db-sopen ((db int) (dir i64) (in int) (il int) (op int) (oc int) (ol int)) -> i64 !ffi
+    (x-db-sopen db dir in il op oc ol))
+  ;; Attach a vector file.
+  (def c-vec-reo ((db int) (sid i64) (tid i64) (p str) (mb int) (fl i64) (olc int) (osc int)) -> i64 !ffi
+    (x-vec-reo db sid tid p mb fl olc osc))
+
+  ;; 8 random salt bytes from the shell, checked under the label lbl.
+  (def rand-salt8 ((chk int) (lbl str)) -> str (!io !ffi)
+    (let* ((b (tf/xalloc 8)) (rc (x-sh-rand b 8)) (s (ffi-read-str b 8)))
+      (tf/xfree b)
+      (tf/chk-ok chk (fx= rc 0) lbl)
+      s))
+
+  ;; ---- Structs, by the offsets of adm_abi.aln. ----
+
+  ;; A zeroed AdmConfig with the C strings root and container.
+  (def new-config ((root int) (container int)) -> int !ffi
+    (let ((p (tf/xalloc (abi-size "AdmConfig"))))
+      (abi-set! "AdmConfig" "root_dir" p root)
+      (abi-set! "AdmConfig" "container_dir" p container)
+      p))
+
+  ;; Set access (1 writable) and mapping (0 shell default, 1 on, 2 off) of the AdmOpenOpts at p.
+  (def open-opts! ((p int) (writable i64) (mmap i64)) -> i64 !ffi
+    (abi-set! "AdmOpenOpts" "require_writable" p writable)
+    (abi-set! "AdmOpenOpts" "mmap_override" p mmap)
+    0)
+
+  ;; An AdmOpenOpts without index definitions.
+  (def new-open-opts ((writable i64) (mmap i64)) -> int !ffi
+    (let ((p (tf/xalloc (abi-size "AdmOpenOpts")))) (open-opts! p writable mmap) p))
+
+  ;; Pass the n encoded index definitions bytes at defs in the AdmOpenOpts at p.
+  (def open-defs! ((p int) (defs int) (n i64)) -> i64 !ffi
+    (abi-set! "AdmOpenOpts" "open_defs_mv" p defs)
+    (abi-set! "AdmOpenOpts" "open_defs_mv_len" p n)
+    0)
+
+  ;; An AdmOpenOptsV2 with access, mapping, verification (0 default, 1 full, 2 lazy blocks) and segment format (0 unchanged).
+  (def new-open-opts2 ((writable i64) (mmap i64) (verify i64) (fmt i64)) -> int !ffi
+    (let ((p (tf/xalloc (abi-size "AdmOpenOptsV2"))))
+      (abi-set! "AdmOpenOptsV2" "struct_size" p (abi-size "AdmOpenOptsV2"))
+      (abi-set! "AdmOpenOptsV2" "abi_version" p 2)
+      (abi-set! "AdmOpenOptsV2" "require_writable" p writable)
+      (abi-set! "AdmOpenOptsV2" "mmap_override" p mmap)
+      (abi-set! "AdmOpenOptsV2" "open_verify" p verify)
+      (abi-set! "AdmOpenOptsV2" "seg_format_override" p fmt)
+      p))
+
+  ;; Pass the n encoded index definitions bytes at defs in the AdmOpenOptsV2 at p.
+  (def open-defs2! ((p int) (defs int) (n i64)) -> i64 !ffi
+    (abi-set! "AdmOpenOptsV2" "open_defs_mv" p defs)
+    (abi-set! "AdmOpenOptsV2" "open_defs_mv_len" p n)
+    0)
+
+  ;; An AdmSealKeyConfig of three 32-byte values: database id, at-rest key and the sync key of group gid.
+  (def new-seal-config ((db-id int) (dek int) (gid int) (sync int)) -> int !ffi
+    (let ((p (tf/xalloc (abi-size "AdmSealKeyConfig"))))
+      (abi-set! "AdmSealKeyConfig" "db_id" p db-id) (abi-set! "AdmSealKeyConfig" "db_id_len" p 32)
+      (abi-set! "AdmSealKeyConfig" "dek_atrest_len" p 32) (abi-set! "AdmSealKeyConfig" "group_id" p gid)
+      (abi-set! "AdmSealKeyConfig" "dek_sync" p sync) (abi-set! "AdmSealKeyConfig" "dek_sync_len" p 32)
+      (seal-key! p dek)
+      p))
+
+  ;; A copy of the AdmSealKeyConfig at src, to be varied.
+  (def copy-seal-config ((src int)) -> int !ffi
+    (let ((p (tf/xalloc (abi-size "AdmSealKeyConfig"))))
+      (tf/mem-copy p src (abi-size "AdmSealKeyConfig"))
+      p))
+
+  ;; Replace the 32-byte at-rest key of the AdmSealKeyConfig at p.
+  (def seal-key! ((p int) (dek int)) -> i64 !ffi
+    (abi-set! "AdmSealKeyConfig" "dek_atrest" p dek)
+    0)
+
+  ;; Set the rollback floor of the AdmSealKeyConfig at p.
+  (def seal-min-generation! ((p int) (gen int)) -> i64 !ffi
+    (abi-set! "AdmSealKeyConfig" "min_generation" p gen)
+    0)
+
+  ;; File and directory flushes that the store at st has counted.
+  (def flush-counts ((st int)) -> (pair int int) !ffi
+    (let ((f (tf/faults st)))
+      (cons (ffi-read-u64 f (abi-off "AdmFaultHooks" "flush_file_count"))
+            (ffi-read-u64 f (abi-off "AdmFaultHooks" "flush_dir_count")))))
+
+  ;; The free space that the store at st is told, or -1 when it asks the system.
+  (def free-space ((st int)) -> int !ffi
+    (ffi-read-i64 (tf/faults st) (abi-off "AdmFaultHooks" "override_free_space")))
+
+  ;; Tell the store at st its free space; -1 makes it ask the system.
+  (def free-space! ((st int) (bytes int)) -> i64 !ffi
+    (ffi-write-i64 (tf/faults st) (abi-off "AdmFaultHooks" "override_free_space") bytes)
+    0))

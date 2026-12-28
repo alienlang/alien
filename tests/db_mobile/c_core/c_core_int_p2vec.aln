@@ -3,42 +3,21 @@
 
 (module c_core_int_p2vec
   (import adm_test_ffi :as tf)
+  (import adm_abi :only (abi-set!))
+  (import c_core_shared.int_api :only (c-db-close c-db-create c-db-destroy c-db-exec c-db-mapped c-db-open c-db-open-o
+                                       c-db-rresp c-db-sth c-db-write c-encode-name c-getpid c-sh-del c-sh-new
+                                       c-sh-rbytes c-sh-st c-symlink c-vec-drp c-vec-exp c-vec-reo new-config
+                                       new-open-opts rand-salt8))
   (import c_core_int_threads :as thr)
   (import c_core_int_helpers :as h)
   (export run-p2vec-serve-loop-child run-r2-p2-vector-host-tests)
 
-  (extern-c c-symlink "symlink" ((tgt c-str) (lnk c-str)) -> i32)
   (extern-c c-mkfifo "mkfifo" ((p c-str) (mode u32)) -> i32)
   (extern-c c-chmod "chmod" ((p c-str) (mode u32)) -> i32)
   (extern-c c-getcwd "getcwd" ((buf c-ptr) (sz u64)) -> c-ptr)
   (extern-c c-chdir "chdir" ((p c-str)) -> i32)
-  (extern-c c-getpid "getpid" () -> i32)
-  (extern-c c-encode-name "adm_encode_name" ((raw c-ptr) (out c-ptr) (cap u64)) -> i32)
   (extern-c c-sh-ops "adm_shell_create_with_ops" ((cfg c-ptr) (ops c-ptr) (out c-ptr)) -> i32)
-  (extern-c c-sh-new "adm_shell_create" ((cfg c-ptr) (out c-ptr)) -> i32)
-  (extern-c c-sh-del "adm_shell_destroy" ((sh c-ptr)) -> i32)
-  (extern-c c-sh-st "adm_shell_store" ((sh c-ptr)) -> c-ptr)
-  (extern-c c-sh-rand "adm_shell_random_bytes" ((buf c-ptr) (n u64)) -> i32)
-  (extern-c c-sh-rbytes "adm_shell_reserved_bytes" ((sh c-ptr)) -> u64)
-  (extern-c c-db-create "adm_db_create"
-            ((sh c-ptr) (nm c-str) (dm i32) (hb u64) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-  (extern-c c-db-open "adm_db_open" ((sh c-ptr) (nm c-str) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
-  (extern-c c-db-open-o "adm_db_open_with_opts"
-            ((sh c-ptr) (nm c-str) (opts c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
-  (extern-c c-db-mapped "adm_db_mapped_segment_count" ((db c-ptr)) -> u32)
-  (extern-c c-db-sth "adm_db_store_handle" ((db c-ptr)) -> c-ptr)
-  (extern-c c-db-exec "adm_db_exec_raw"
-            ((db c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-  (extern-c c-db-write "adm_db_write_raw"
-            ((db c-ptr) (rq c-ptr) (rql u64) (fl i32) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-  (extern-c c-db-rresp "adm_db_read_response" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-  (extern-c c-db-close "adm_db_close" ((db c-ptr)) -> i32)
-  (extern-c c-db-destroy "adm_db_destroy" ((sh c-ptr) (nm c-str)) -> i32)
-  (extern-c c-vec-exp "adm_db_vec_export_file" ((db c-ptr) (sid i64) (p c-str)) -> i32)
-  (extern-c c-vec-reo "adm_db_vec_reopen_file"
-            ((db c-ptr) (sid i64) (tid i64) (p c-str) (mb u64) (fl u32) (olc c-ptr) (osc c-ptr)) -> i32)
   (extern-c c-vec-reb "adm_db_vec_rebuild" ((db c-ptr) (sid i64) (osh c-ptr) (olv c-ptr)) -> i32)
-  (extern-c c-vec-drp "adm_db_vec_drop" ((db c-ptr) (sid i64)) -> i32)
   (extern-c c-st-fds "adm_store_handle_open_fd_count" ((h c-ptr)) -> u32)
   (extern-c c-st-vsplit "adm_store_vec_split_and_check_parent"
             ((h c-ptr) (p c-str) (op bool) (rfds u32) (opfd c-ptr) (ol c-ptr) (lcap u64)) -> i32)
@@ -75,12 +54,12 @@
     (let* ((sdir (cat tmpdir "/srv_vec"))
            (sroot (cat sdir "/AlienDB-Mobile-v1"))
            (sexp (cat sdir "/srv_out.admh"))
-           (cfg (tf/xalloc 32)) (pr (tf/xalloc-cstr sroot)) (pd (tf/xalloc-cstr sdir))
+           (pr (tf/xalloc-cstr sroot)) (pd (tf/xalloc-cstr sdir)) (cfg (new-config pr pd))
            (osh (tf/xalloc 8)) (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4))
            (resp (tf/xalloc 262144)) (rlen (tf/xalloc 8)) (lc (tf/xalloc 8)) (sc (tf/xalloc 8))
            (rsh (tf/xalloc 4)) (rlv (tf/xalloc 8)))
       (tf/chk-ok chk (tf/mkdir-700 sdir) "p2vec-srv: mkdir")
-      (ffi-write-ptr cfg 0 pr) (ffi-write-ptr cfg 8 pd) (ffi-write-u64 cfg 16 67108864)
+      (abi-set! "AdmConfig" "process_budget_bytes" cfg 67108864)
       (tf/chk-ok chk (serve-loop-shell cfg osh)
                  "p2vec-srv: adm_shell_create_with_ops(adm_serve_loop) ok")
       (let* ((sh (ffi-read-ptr osh 0))
@@ -255,7 +234,7 @@
                                      (flt-off i64) (resp int) (rcap i64)) -> i64 (!io !ffi !try !actors)
     (let* ((rsh (tf/xalloc 4)) (rlv (tf/xalloc 8)) (lc (tf/xalloc 8)) (sc (tf/xalloc 8))
            (out2 (tf/xalloc 8)) (dlen (tf/xalloc 8)) (rlen (tf/xalloc 8))
-           (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4)) (onom (tf/xalloc 24))
+           (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4)) (onom (new-open-opts 1 2))
            (m27 (tf/finish-admq 70 (strbuf-to-str (tf/mv-int! (tf/mv-int! (tf/mv-list! (strbuf-new 32) 2) 27) 12))))
            (m27p (tf/xalloc-bytes m27)) (st (c-sh-st sh)))
       (tf/chk-ok chk (fx= (c-vec-reb db 999 rsh rlv) -3) "p2vec: missing-sid adm_db_vec_rebuild returns ADM_ERR_NOT_FOUND")
@@ -280,7 +259,6 @@
           (tf/chk-ok chk (fx= (c-vec-drp dbro 7) 0) "p2vec: drop succeeds on read-only handle")
           (tf/chk-ok chk (fx= (c-db-close dbro) 0) "p2vec: close read-only db"))
         (ffi-write-i32 st flt-off 2)
-        (ffi-write-i32 onom 0 1) (ffi-write-i32 onom 4 2)
         (tf/chk-ok chk (fx= (c-db-open-o sh "p2_vec_db" onom odb ow od) 0) "p2vec: open writable with mmap_override=2")
         (tf/chk-ok chk (not (tf/file-exists-p orp)) "p2vec: writable open under exclusive flock swept vec_staging orphan")
         (tf/chk-ok chk (tf/file-exists-p exp-path) "p2vec: caller file with matching basename imp-1-7.admh outside vec_staging NEVER swept")
@@ -309,12 +287,10 @@
 
   ;; Run full R2 P2 vector host integration suite on Profile 3 shell sh.
   (def run-r2-p2-vector-host-tests ((chk int) (sh int) (root str) (tmpdir str) (flt-off i64)) -> i64 (!io !fs-ro !ffi !try !actors)
-    (let* ((resp (tf/xalloc 262144)) (rlen (tf/xalloc 8)) (sb (tf/xalloc 8))
+    (let* ((resp (tf/xalloc 262144)) (rlen (tf/xalloc 8))
            (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4))
            (lc (tf/xalloc 8)) (sc (tf/xalloc 8)) (rsh (tf/xalloc 4)) (rlv (tf/xalloc 8))
-           (src (c-sh-rand sb 8)) (salt (ffi-read-str sb 8)))
-      (tf/xfree sb)
-      (tf/chk-ok chk (fx= src 0) "p2vec: random salt")
+           (salt (rand-salt8 chk "p2vec: random salt")))
       (let* ((cm (h/build-create-3col-table "items" salt)) (cp (tf/xalloc-bytes cm)))
         (tf/chk-ok chk (fx= (c-db-create sh "p2_vec_db" 2 8388608 cp (len cm) resp 262144 rlen) 0) "p2vec: adm_db_create")
         (tf/xfree cp))

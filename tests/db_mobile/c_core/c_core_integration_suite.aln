@@ -6,6 +6,7 @@
 (import adm_test_ffi :as tf)
 (import adm_test_threads :as th)
 (import adm_abi :only (abi-off))
+(import c_core_shared.int_api :only (c-db-open c-db-prof c-sh-del c-sh-new c-sh-rbytes c-sh-rslots c-sh-st new-config))
 (import c_core_int_direct :as dir)
 (import c_core_int_core :as co)
 (import c_core_int_search_full :as sf)
@@ -13,13 +14,6 @@
 (import c_core_int_seal :as sl)
 
 (extern-c c-raw-ok "adm_raw_name_valid" ((nm c-str)) -> bool)
-(extern-c c-sh-new "adm_shell_create" ((cfg c-ptr) (out c-ptr)) -> i32)
-(extern-c c-sh-del "adm_shell_destroy" ((sh c-ptr)) -> i32)
-(extern-c c-sh-st "adm_shell_store" ((sh c-ptr)) -> c-ptr)
-(extern-c c-sh-rslots "adm_shell_reserved_slots" ((sh c-ptr)) -> u32)
-(extern-c c-sh-rbytes "adm_shell_reserved_bytes" ((sh c-ptr)) -> u64)
-(extern-c c-db-prof "adm_db_profile_level" ((sh c-ptr)) -> i32)
-(extern-c c-db-open "adm_db_open" ((sh c-ptr) (nm c-str) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
 (extern-c c-prof-lvl "adm_profile_level" () -> i64)
 
 ;; True iff adm_core.c was built with the seal engine, which every shell of it then uses.
@@ -30,9 +24,8 @@
 (def- run-expect-reject ((dir-arg str) (db-name str) (flt-off i64)) -> i64 (!io !ffi)
   (let* ((chk (tf/chk-new))
          (root (cat dir-arg "/AlienDB-Mobile-v1"))
-         (cfg (tf/xalloc 32)) (pr (tf/xalloc-cstr root)) (pd (tf/xalloc-cstr dir-arg))
+         (pr (tf/xalloc-cstr root)) (pd (tf/xalloc-cstr dir-arg)) (cfg (new-config pr pd))
          (osh (tf/xalloc 8)) (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4)))
-    (ffi-write-ptr cfg 0 pr) (ffi-write-ptr cfg 8 pd)
     (tf/chk-ok chk (fx= (c-sh-new cfg osh) 0) "reject-check: shell_create")
     (let ((sh (ffi-read-ptr osh 0)))
       (tf/chk-ok chk (fx= (c-db-prof sh) 1) "reject-check: profile_core_native level == 1")
@@ -62,9 +55,8 @@
     (if (equal tmpdir "")
       (progn (print-err "[FAIL] mkdtemp failed") (tf/chk-free chk) 1)
       (let* ((root (cat tmpdir "/AlienDB-Mobile-v1"))
-             (cfg (tf/xalloc 32)) (pr (tf/xalloc-cstr root)) (pt (tf/xalloc-cstr tmpdir))
+             (pr (tf/xalloc-cstr root)) (pt (tf/xalloc-cstr tmpdir)) (cfg (new-config pr pt))
              (osh (tf/xalloc 8)))
-        (ffi-write-ptr cfg 0 pr) (ffi-write-ptr cfg 8 pt)
         (if (not keep-root)
           (progn
             (tf/chk-ok chk (run-child-mode exe "--child-direct" tmpdir) "direct R1 shell child suite passed")

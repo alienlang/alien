@@ -226,6 +226,7 @@
     (let ((obj (sh/path-join wd (cat name ".o"))))
       (try-cmd (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" (native/host-alien-target)
                                   "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib")
+                                  "--lib-dir" (sh/path-join root "tests/db_mobile")
                                   "--file" (sh/path-join root aln-rel) "--out-obj" obj) "")
                (cat name " .aln compile") nil obj)))
 

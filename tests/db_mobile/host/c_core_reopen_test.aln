@@ -60,7 +60,8 @@
       (cons (vec (at o 0) nil
                  (append (list (sh/path-join root "build/alien") "--target" "x86-64-linux")
                          (append (at o 1)
-                                 (append (if (equal (car (at o 1)) "--alien-s") nil (list "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/db_mobile/c_core"))) (list "--file" (sh/path-join root (at o 2))
+                                 (append (if (equal (car (at o 1)) "--alien-s") nil (list "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/db_mobile/c_core")
+                                                       "--lib-dir" (sh/path-join root "tests/db_mobile"))) (list "--file" (sh/path-join root (at o 2))
                                        "--out-obj" (sh/path-join wd (cat (at o 0) ".o")))))))
             (compile-jobs root wd (cdr os))))))
 

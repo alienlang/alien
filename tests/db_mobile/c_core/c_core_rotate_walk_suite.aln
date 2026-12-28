@@ -1,14 +1,14 @@
 ;;; tests/db_mobile/c_core/c_core_rotate_walk_suite.aln -- Pure-Alien adm_s_rotate_walk differential and edge driver.
 ;;; Generates randomized WAL rotation plans (mode 0 rotate-start, mode 1 deferred open-end, mode 2 eager open-end write;
 ;;; sealed or unsealed, flush, parsed reply spans) with table-driven nonce/engine/name/store/seal outcomes, drives the
-;;; Typed Alien-S walker through the thin C bridge (rtw_walk), replays the same outcome table through the independent
+;;; Typed Alien-S walker, replays the same outcome table through the independent
 ;;; Pure-Alien legacy oracle (ref-run, a transcription of the retired adm_core.c rotation plan using the real
 ;;; adm_s_rotate_err_is_fatal leaf), and compares results, poison verdicts, published generations, and request traces.
-;;; Built and run under ASan/UBSan by c_core_test_core_s_helpers.aln (c_core_suite.aln).
+;;; Built and run by c_core_test_core_s_helpers.aln (c_core_suite.aln).
 
-(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
-(extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-walk "rtw_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
+(import c_core_shared.walk_block :only (slot sfx put put4 bump sp zero-slots copy-slots slots-eq rnd-at run-walk-suite))
+
+(extern-c c-walk "adm_s_rotate_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
 (extern-c c-fatal "adm_s_rotate_err_is_fatal" ((st i64)) -> i64)
 
 ;; Slot layout of the one i64 block m: ws[0..40) at 0, rq[0..4) at 40, plan p[0..17) at 44 ({mode, sealed, flush,
@@ -18,38 +18,13 @@
 ;; per-op replay cursors at 1156 (17 ops), and the oracle's last outcome {v0, v1} at 1173.
 (def- block-slots () -> i64 1175)
 
-;; Read slot i of block m as a signed int64.
-(def- slot ((m int) (i i64)) -> int !ffi
-  (ffi-read-i64 m (fx* i 8)))
+;; One walker step, as a function value.
+(def- step ((ws int) (rc int) (rq int)) -> int !ffi
+  (c-walk ws rc rq))
 
-;; Read small slot i of block m as a fixnum (counters, ops, and lengths; anything else reads as -1).
-(def- sfx ((m int) (i i64)) -> i64 !ffi
-  (let ((v (ffi-read-i64 m (fx* i 8))))
-    (if (fixnump v) v -1)))
-
-;; Store v into slot i of block m.
-(def- put ((m int) (i i64) (v int)) -> i64 !ffi
-  (ffi-write-i64 m (fx* i 8) v)
-  0)
-
-;; C pointer to slot i of block m.
-(def- sp ((m int) (i i64)) -> int
-  (+ m (fx* i 8)))
-
-;; Zero slots [i, end) of block m.
-(def- zero-slots ((m int) (i i64) (end i64)) -> i64 !ffi
-  (if (fx>= i end)
-    0
-    (progn (put m i 0) (zero-slots m (fx+ i 1) end))))
-
-;; Deterministic xorshift32 step over the rng slot (86); returns the next state in 1..2^32-1.
+;; Next random number from the rng slot (86).
 (def- rnd ((m int)) -> i64 !ffi
-  (let* ((x (sfx m 86))
-         (x1 (fxand (fxxor x (fxshl x 13)) 4294967295))
-         (x2 (fxxor x1 (fxshr x1 17)))
-         (x3 (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
-    (put m 86 x3)
-    x3))
+  (rnd-at m 86))
 
 ;; Random AdmStatus: fatal IO (-16), PERSIST_FAILED (-7), CORRUPT (-6), DURABILITY_DEGRADED (-9), POISONED (-13),
 ;; UNMAP_FAILED (-21), and non-fatal CAPACITY_EXCEEDED (-11) or BAD_RECORD (-2), else OK (55 in 64).
@@ -78,33 +53,25 @@
 (def- tab-slot ((op i64) (c i64)) -> i64
   (fx+ 100 (fx* 4 (fx+ (fx* op 8) c))))
 
-;; Write table entry {st, v0, v1, v2} at slot e and return e.
-(def- entry ((m int) (e i64) (st int) (v0 int) (v1 int) (v2 int)) -> i64 !ffi
-  (put m e st)
-  (put m (fx+ e 1) v0)
-  (put m (fx+ e 2) v1)
-  (put m (fx+ e 3) v2)
-  e)
-
 ;; Engine send outcome (op 1): transport failures, an ADMR refusal {0, admr, mapped}, else OK.
 (def- draw-send ((m int) (e i64) (r i64)) -> i64 !ffi
   (let ((x (fxmod r 32)))
     (cond
-      ((fx= x 0) (entry m e -16 0 0 0))
-      ((fx= x 1) (entry m e -11 0 0 0))
-      ((fx= x 2) (entry m e 0 3 -20 0))
-      ((fx= x 3) (entry m e 0 7 -12 0))
-      (t (entry m e 0 0 0 0)))))
+      ((fx= x 0) (put4 m e -16 0 0 0))
+      ((fx= x 1) (put4 m e -11 0 0 0))
+      ((fx= x 2) (put4 m e 0 3 -20 0))
+      ((fx= x 3) (put4 m e 0 7 -12 0))
+      (t (put4 m e 0 0 0 0)))))
 
 ;; Flow plan outcome (op 3) like adm_s_open_flow_plan mode 3 sub 1: an invalid reply rejects -9 (degraded) or -2,
 ;; else mostly 1 with occasional -2 / -9.
 (def- draw-flow ((m int) (e i64) (r i64)) -> i64 !ffi
   (let ((x (fxmod r 16)))
     (cond
-      ((or (= (rp m 0) 0) (not (= (rp m 1) 0)) (not (= (rp m 4) 65536))) (entry m e (if (= (rp m 1) 0) -2 -9) 0 0 0))
-      ((fx= x 0) (entry m e -2 0 0 0))
-      ((fx= x 1) (entry m e -9 0 0 0))
-      (t (entry m e 1 0 0 0)))))
+      ((or (= (rp m 0) 0) (not (= (rp m 1) 0)) (not (= (rp m 4) 65536))) (put4 m e (if (= (rp m 1) 0) -2 -9) 0 0 0))
+      ((fx= x 0) (put4 m e -2 0 0 0))
+      ((fx= x 1) (put4 m e -9 0 0 0))
+      (t (put4 m e 1 0 0 0)))))
 
 ;; Engine name outcome (op 4) {rc, copied length}: mode 0 the planned sequence (mismatched, short copy, or invalid
 ;; occasionally), mode 1 a positive adopted sequence (or 0 / -1), mode 2 validity 1 (or 0).
@@ -113,23 +80,23 @@
         (md (pl m 0))
         (n (rp m (if (= (pl m 0) 0) 1 6))))
     (cond
-      ((fx= x 0) (entry m e 0 n 0 0))
-      ((fx= x 1) (entry m e -1 n 0 0))
-      ((= md 2) (entry m e 1 n 0 0))
-      ((= md 1) (entry m e (fx+ 1 (rnd m)) n 0 0))
-      ((fx= x 2) (entry m e (+ (pl m 3) 1) n 0 0))
-      ((fx= x 3) (entry m e (pl m 3) (- n 1) 0 0))
-      (t (entry m e (pl m 3) n 0 0)))))
+      ((fx= x 0) (put4 m e 0 n 0 0))
+      ((fx= x 1) (put4 m e -1 n 0 0))
+      ((= md 2) (put4 m e 1 n 0 0))
+      ((= md 1) (put4 m e (fx+ 1 (rnd m)) n 0 0))
+      ((fx= x 2) (put4 m e (+ (pl m 3) 1) n 0 0))
+      ((fx= x 3) (put4 m e (pl m 3) (- n 1) 0 0))
+      (t (put4 m e (pl m 3) n 0 0)))))
 
 ;; Outcome of a seal header (op 11, sealed bytes 100 or 99), pair count (op 12, 0..16 or a status), slot header
 ;; (op 5, valid with a generation or 0), or commit / OP-MANIFEST-FAILED (ops 14..15, always 0).
 (def- draw-misc ((m int) (e i64) (op i64) (r i64)) -> i64 !ffi
   (let ((x (fxmod r 16)))
     (cond
-      ((fx= op 5) (if (fx= x 0) (entry m e 0 0 0 0) (entry m e 1 (fx+ 1 (fxmod (rnd m) 100000)) 0 0)))
-      ((fx= op 11) (entry m e (pick r) (if (fx= x 0) 99 100) 0 0))
-      ((fx= op 12) (entry m e (cond ((fx= x 0) -16) ((fx= x 1) -2) ((fx= x 2) 0) (t (fxmod (rnd m) 17))) 0 0 0))
-      (t (entry m e 0 0 0 0)))))
+      ((fx= op 5) (if (fx= x 0) (put4 m e 0 0 0 0) (put4 m e 1 (fx+ 1 (fxmod (rnd m) 100000)) 0 0)))
+      ((fx= op 11) (put4 m e (pick r) (if (fx= x 0) 99 100) 0 0))
+      ((fx= op 12) (put4 m e (cond ((fx= x 0) -16) ((fx= x 1) -2) ((fx= x 2) 0) (t (fxmod (rnd m) 17))) 0 0 0))
+      (t (put4 m e 0 0 0 0)))))
 
 ;; Draw the outcome of the walker's current request into the next table entry of its op; returns the entry slot or
 ;; -1 when op is out of range or its table is full.
@@ -139,16 +106,15 @@
     (let ((c (sfx m (fx+ 64 op))))
       (if (fx>= c 8)
         -1
-        (let ((e (tab-slot op c))
+        (let ((e (tab-slot op (bump m (fx+ 64 op))))
               (r (rnd m)))
-          (put m (fx+ 64 op) (fx+ c 1))
           (cond
             ((fx= op 1) (draw-send m e r))
-            ((fx= op 2) (entry m e (pl m 6) 0 0 0))
+            ((fx= op 2) (put4 m e (pl m 6) 0 0 0))
             ((fx= op 3) (draw-flow m e r))
             ((fx= op 4) (draw-name m e r))
             ((or (fx= op 5) (and (fx>= op 11) (fx<= op 15))) (draw-misc m e op r))
-            (t (entry m e (if (and (fx= op 16) (fx= (fxmod r 32) 0)) -20 (pick r)) 0 0 0))))))))
+            (t (put4 m e (if (and (fx= op 16) (fx= (fxmod r 32) 0)) -20 (pick r)) 0 0 0))))))))
 
 ;; 1 iff the walker's flow plan inputs ws[30..38) equal {1, writable, degraded, fence, slot, manifest bytes, 1, 0}.
 (def- flow-ok ((m int)) -> bool !ffi
@@ -179,20 +145,14 @@
       ((fx= op 11) (progn (put m 9 v0) st))
       (t st))))
 
-;; Copy the 4-slot request rq into slot dst.
-(def- copy-req ((m int) (dst i64) (i i64)) -> i64 !ffi
-  (if (fx>= i 4)
-    0
-    (progn (put m (fx+ dst i) (slot m (fx+ 40 i))) (copy-req m dst (fx+ i 1)))))
-
 ;; Drive adm_s_rotate_walk like the adm_core.c caller loop, drawing each outcome lazily; returns the walk result.
 (def- walk-loop ((m int) (rc int)) -> int !ffi
-  (let ((k (c-walk (sp m 0) rc (sp m 40))))
+  (let ((k (step (sp m 0) rc (sp m 40))))
     (if (not (= k 1))
       k
       (let ((n (sfx m 85))
             (op (sfx m 40)))
-        (if (fx< n 64) (copy-req m (fx+ 644 (fx* n 4)) 0) 0)
+        (if (fx< n 64) (copy-slots m (fx+ 644 (fx* n 4)) 40 4) 0)
         (put m 85 (fx+ n 1))
         (if (fx>= n 64)
           -98
@@ -255,11 +215,9 @@
 ;; replay cursor (1156 + op), and return the op's next drawn outcome status with its v0 and v1 in slots 1173..1174,
 ;; or -98 (keeping v0 and v1) once the walker never drew that many requests of op.
 (def- ref-env ((m int) (op i64) (a int) (b int) (c int)) -> int !ffi
-  (let ((n (sfx m 81))
-        (k (sfx m (fx+ 1156 op))))
-    (if (fx< n 64) (entry m (fx+ 900 (fx* n 4)) op a b c) 0)
-    (put m 81 (fx+ n 1))
-    (put m (fx+ 1156 op) (fx+ k 1))
+  (let ((n (bump m 81))
+        (k (bump m (fx+ 1156 op))))
+    (if (fx< n 64) (put4 m (fx+ 900 (fx* n 4)) op a b c) 0)
     (if (fx>= k (sfx m (fx+ 64 op)))
       -98
       (let ((e (tab-slot op k)))
@@ -407,30 +365,23 @@
     (if (= st 0) 0 (progn (put m 83 0) (put m 84 0)))
     st))
 
-;; 1 iff the first n slots of the walker and oracle traces are identical.
-(def- traces-eq ((m int) (i i64) (n i64)) -> bool !ffi
-  (cond
-    ((fx>= i n) t)
-    ((not (= (slot m (fx+ 644 i)) (slot m (fx+ 900 i)))) nil)
-    (t (traces-eq m (fx+ i 1) n))))
-
 ;; Count one plan result class (mode 0..2 success, poisoned, other reject) and its sealed writes, OP-MANIFEST-FAILED
 ;; sends, and publishes.
 (def- count-plan ((m int) (ra int) (i i64) (n i64)) -> i64 !ffi
   (if (fx>= i n)
     (let ((s (fx+ 88 (cond ((= ra 0) (sfx m 44)) ((not (= (slot m 82) 0)) 3) (t 4)))))
-      (put m s (fx+ (sfx m s) 1)))
+      (bump m s))
     (let* ((b (fx+ 900 (fx* i 4)))
            (op (sfx m b))
            (k (cond ((and (fx= op 7) (= (slot m (fx+ b 1)) 1)) 93) ((fx= op 15) 94) ((fx= op 16) 95) (t 96))))
-      (put m k (fx+ (sfx m k) 1))
+      (bump m k)
       (count-plan m ra (fx+ i 1) n))))
 
 ;; 1 iff walker result rb matches oracle result ra: poison verdict, request count, trace, and on success the
 ;; published generation and sequence.
 (def- same-p ((m int) (ra int) (rb int)) -> bool !ffi
   (let ((na (sfx m 81)))
-    (and (= ra rb) (= (slot m 10) (slot m 82)) (= na (sfx m 85)) (fx<= na 64) (traces-eq m 0 (fx* na 4))
+    (and (= ra rb) (= (slot m 10) (slot m 82)) (= na (sfx m 85)) (fx<= na 64) (slots-eq m 644 900 (fx* na 4))
          (or (not (= ra 0)) (and (= (slot m 12) (slot m 83)) (= (slot m 3) (slot m 84)))))))
 
 ;; Run one randomized plan through the walker and the legacy oracle; prints a diagnostic and returns 1 on mismatch.
@@ -447,12 +398,11 @@
                     (str rb) "/" (str (slot m 10)) "/" (str (sfx m 85))))
         1))))
 
-;; Run plans it..count; returns 0 or 1 at the first mismatch.
-(def- diff-loop ((m int) (it i64) (count i64)) -> i64 (!io !ffi)
-  (cond
-    ((fx>= it count) 0)
-    ((fx= (diff-one m it) 0) (diff-loop m (fx+ it 1) count))
-    (t 1)))
+;; Reset for edge code 0: zero ws and rq and set the mode ws[1] = a and the flags ws[2] = b.
+(def- edge-reset ((m int) (a i64) (b i64)) -> i64 !ffi
+  (zero-slots m 0 44)
+  (put m 1 a)
+  (put m 2 b))
 
 ;; Mode 0 unsealed setup (flush, sequence 5, generation 9) driven to the outstanding parse with reply {name 8 + 10,
 ;; header 80 + 36, slot 1, generation 77, manifest 400 + 65536} in a 70000-byte body.
@@ -474,10 +424,7 @@
 (def- e-m2 () -> (vec i64)
   (vec 0 2 2 1 3 7 1 6 70000 1 20 1 1 23 400 1 24 65536 1 25 8 1 26 10 1 27 80 1 28 36))
 
-;; Fail-closed edge scripts of (code a b) triples over ws/rq: code 0 zeroes ws and sets mode ws[1] = a and flags
-;; ws[2] = b; 1 sets ws[a] = b; 2 steps with rc a expecting result b; 3 expects rq[a] = b; 4 expects ws[a] = b; 5 steps
-;; with rc a ignoring the result; 6 steps with a null ws expecting b; 7 steps with a null rq expecting b. A script is
-;; the concatenation of its setup prefix (e-m0, e-m1, e-m2) and tail.
+;; Fail-closed edge scripts for run-walk-suite, whose code 0 is edge-reset.
 (def- edge-scripts () -> (list (vec i64))
   (list
     ;; 1..9: null ws/rq (latched), phase outside 0..21, mode 3, flags 4, sequence 0 / 2^60 / 2^60 - 1, a mode 1
@@ -599,46 +546,14 @@
     (vec 0 1 0 2 0 1 2 0 1 2 5 -1 4 10 2)
     (vec-append (e-m2) (vec 2 0 1 2 1 1 1 7 66 2 1 1 2 0 1 2 4 -1 4 10 0))))
 
-;; Run one edge script from triple i; returns 0 or the 1-based failing triple.
-(def- edge-run ((m int) (xs (vec i64)) (i i64)) -> i64 !ffi
-  (if (fx>= i (len xs))
-    0
-    (let* ((c (at xs i))
-           (a (at xs (fx+ i 1)))
-           (b (at xs (fx+ i 2)))
-           (ok (cond
-                 ((fx= c 0) (progn (zero-slots m 0 44) (put m 1 a) (put m 2 b) t))
-                 ((fx= c 1) (progn (put m a b) t))
-                 ((fx= c 2) (= (c-walk (sp m 0) a (sp m 40)) b))
-                 ((fx= c 3) (= (slot m (fx+ 40 a)) b))
-                 ((fx= c 4) (= (slot m a) b))
-                 ((fx= c 5) (progn (c-walk (sp m 0) a (sp m 40)) t))
-                 ((fx= c 6) (= (c-walk 0 a (sp m 40)) b))
-                 (t (= (c-walk (sp m 0) a 0) b)))))
-      (if ok (edge-run m xs (fx+ i 3)) (fx+ (fx/ i 3) 1)))))
-
-;; Run every edge script; prints a diagnostic and returns 1 at the first failure, else 0.
-(def- run-edges ((m int) (xs (list (vec i64))) (id i64)) -> i64 (!io !ffi)
-  (if (null xs)
-    0
-    (let ((r (edge-run m (car xs) 0)))
-      (if (fx= r 0)
-        (run-edges m (cdr xs) (fx+ id 1))
-        (progn (print (cat "[FAIL] core_s rotate walk edge " (str id) " step " (str r))) 1)))))
+;; The pass banner with the request statistics.
+(def- report ((m int)) -> str !ffi
+  (cat "[PASS] adm_core_s rotate walk differential (500000 plans: " (str (slot m 88)) " rotated / "
+       (str (slot m 89)) " open-end published / " (str (slot m 90)) " eager written, " (str (slot m 91))
+       " poisoned, " (str (slot m 92)) " other rejects; " (str (slot m 93)) " sealed log writes, "
+       (str (slot m 94)) " OP-MANIFEST-FAILED, " (str (slot m 95)) " publishes, " (str (slot m 96))
+       " other requests; " (str (len (edge-scripts))) " fail-closed edges)"))
 
 ;; Entrypoint: fail-closed edges, then 500000 randomized plans; exit 1 with a [FAIL] diagnostic on any mismatch.
 (def main () -> i64 (!io !ffi)
-  (let* ((m (c-calloc (block-slots) 8))
-         (edges (edge-scripts))
-         (ne (len edges)))
-    (put m 86 1103515245)
-    (let ((r (if (fx= (run-edges m edges 1) 0) (diff-loop m 0 500000) 1)))
-      (if (fx= r 0)
-        (print (cat "[PASS] adm_core_s rotate walk differential (500000 plans: " (str (slot m 88)) " rotated / "
-                    (str (slot m 89)) " open-end published / " (str (slot m 90)) " eager written, " (str (slot m 91))
-                    " poisoned, " (str (slot m 92)) " other rejects; " (str (slot m 93)) " sealed log writes, "
-                    (str (slot m 94)) " OP-MANIFEST-FAILED, " (str (slot m 95)) " publishes, " (str (slot m 96))
-                    " other requests; " (str ne) " fail-closed edges)"))
-        nil)
-      (c-free m)
-      r)))
+  (run-walk-suite "rotate walk" (block-slots) 86 1103515245 40 step edge-reset (edge-scripts) diff-one 500000 report))

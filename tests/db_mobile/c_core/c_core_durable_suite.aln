@@ -3,7 +3,7 @@
 
 (extern-c alloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c release "free" ((p c-ptr)) -> void)
-(extern-c plan "durable_step" ((op i64) (phase i64) (rc i64) (bl i64) (v c-ptr)) -> i64)
+(extern-c plan "adm_s_durable_plan" ((op i64) (phase i64) (rc i64) (bl i64) (v c-ptr)) -> i64)
 
 ;; Edge scripts: op, phase, result, body bytes, LSN, offset, length, flush, expected action.
 ;; Missing frame fields pass NULL, including on a rejected parse (no frame is readable).

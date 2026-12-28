@@ -3,7 +3,8 @@
 
 (module c_core_int_helpers
   (import adm_test_ffi :as tf)
-  (import adm_abi :only (abi-off abi-size))
+  (import adm_abi :only (abi-get abi-off abi-size))
+  (import c_core_shared.int_api :only (c-admn-hdr c-ckpt-hook c-db-exec c-db-sth c-fsync c-pread c-pwrite c-read))
   (export build-create-2col-ext build-create-2col-table build-create-3col-ext build-create-3col-table
           build-write-2col-row build-write-3col-rows
           exec-ok exec-admq-status op-get-pk-found exec-maint-1arg exec-register-search exec-op-search
@@ -11,16 +12,7 @@
           read-disk-max-manifest-gen count-disk-logs defopen-find-ed-dir cur-mv-real
           hash-dir-tree engine-ops install-tamper-mode clear-tamper-mode tamper-applied)
 
-  (extern-c c-db-exec "adm_db_exec_raw"
-            ((db c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-  (extern-c c-admn-hdr "adm_admn_slot_header" ((slot c-ptr) (n u64) (out c-ptr)) -> i32)
-  (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
-  (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
-  (extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
-  (extern-c c-fsync "fsync" ((fd i32)) -> i32)
   (extern-c c-fstat-sz "lseek" ((fd i32) (off i64) (wh i32)) -> i64)
-  (extern-c c-ckpt-hook "adm_test_set_ckpt_post_flush_hook" ((hook c-ptr) (ctx c-ptr)) -> void)
-  (extern-c c-tamper-sth "adm_db_store_handle" ((db c-ptr)) -> c-ptr)
 
   ;; A block with the AdmEngineOps of shell sh. A shell that was created without a table has that of the linked engine.
   (def engine-ops ((sh int)) -> int !ffi
@@ -57,11 +49,7 @@
 
   ;; Build OP-CREATE ADMQ frame for a 3-column FULL/POWER 8MiB table (id, title, rank).
   (def build-create-3col-table ((tbl str) (salt str)) -> str !ffi
-    (let* (((b0 !strbuf) (tf/mv-list! (tf/mv-list! (tf/mv-list! (strbuf-new 384) 9) 1) 7))
-           ((b1 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-str! (tf/mv-int! (tf/mv-str! (tf/mv-int! b0 1) tbl) 1) "id") 0) 0))
-           ((b2 !strbuf) (tf/mv-col-def! (tf/mv-col-def! (tf/mv-col-def! (tf/mv-list! b1 3) 1 "id" 0 nil nil 0) 2 "title" 3 nil nil 0) 3 "rank" 0 nil nil 0))
-           ((b3 !strbuf) (tf/mv-int! (tf/mv-bytes! (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-int! b2 1) 2) 2) 8388608) 0) 1) salt) 1)))
-      (tf/finish-admq 1 (strbuf-to-str b3))))
+    (build-create-3col-ext tbl "title" 0 nil 0 2 8388608 0 salt))
 
   ;; Build OP-WRITE ADMQ frame for a single 2-column row (optional HLC timestamp when hlc-ts >= 0).
   (def build-write-2col-row ((pk i64) (val str) (free-b i64) (hlc-ts i64)) -> str !ffi
@@ -144,12 +132,16 @@
            ((b2 !strbuf) (tf/mv-bool! (tf/mv-int! (tf/mv-bool! b1 t) 2) t)))
       (strbuf-to-str b2)))
 
+  ;; Execute OP-VECTOR-SEARCH (op=21) for the 2 best hits of [q0, q1, 0, 0], returning body-end (> 0) or -1.
+  (def- exec-vec-search ((db int) (sid i64) (q0 f64) (q1 f64) (exact bool) (resp int) (rcap i64) (rlen int)) -> i64 !ffi
+    (let* (((b0 !strbuf) (tf/mv-real! (tf/mv-real! (tf/mv-real! (tf/mv-real! (tf/mv-list! (tf/mv-int! (tf/mv-list! (strbuf-new 128) 8) sid) 4) q0) q1) 0.0) 0.0))
+           ((b1 !strbuf) (tf/mv-real! (tf/mv-null! (tf/mv-null! (tf/mv-bool! (tf/mv-int! (tf/mv-int! b0 2) 16) exact))) 60.0)))
+      (exec-ok db 21 (strbuf-to-str b1) resp rcap rlen)))
+
   ;; Execute OP-VECTOR-SEARCH (op=21) returning (ok pk1 sc1-bits pk2 sc2-bits).
   (def exec-vec-search-2hits ((db int) (sid i64) (q0 f64) (q1 f64) (exact bool) (resp int) (rcap i64) (rlen int))
       -> (tuple bool int int int int) !ffi
-    (let* (((b0 !strbuf) (tf/mv-real! (tf/mv-real! (tf/mv-real! (tf/mv-real! (tf/mv-list! (tf/mv-int! (tf/mv-list! (strbuf-new 128) 8) sid) 4) q0) q1) 0.0) 0.0))
-           ((b1 !strbuf) (tf/mv-real! (tf/mv-null! (tf/mv-null! (tf/mv-bool! (tf/mv-int! (tf/mv-int! b0 2) 16) exact))) 60.0))
-           (end (exec-ok db 21 (strbuf-to-str b1) resp rcap rlen)))
+    (let ((end (exec-vec-search db sid q0 q1 exact resp rcap rlen)))
       (if (fx< end 0)
         (vec nil 0 0 0 0)
         (let* ((l0 (tf/cur-mv-list resp end 16))
@@ -166,9 +158,7 @@
 
   ;; Execute OP-VECTOR-SEARCH (op=21, exact=false) and return (ok . top1-pk).
   (def vec-search-top1 ((db int) (sid i64) (q0 f64) (q1 f64) (resp int) (rcap i64) (rlen int)) -> (pair bool int) !ffi
-    (let* (((b0 !strbuf) (tf/mv-real! (tf/mv-real! (tf/mv-real! (tf/mv-real! (tf/mv-list! (tf/mv-int! (tf/mv-list! (strbuf-new 128) 8) sid) 4) q0) q1) 0.0) 0.0))
-           ((b1 !strbuf) (tf/mv-real! (tf/mv-null! (tf/mv-null! (tf/mv-bool! (tf/mv-int! (tf/mv-int! b0 2) 16) nil))) 60.0))
-           (end (exec-ok db 21 (strbuf-to-str b1) resp rcap rlen)))
+    (let ((end (exec-vec-search db sid q0 q1 nil resp rcap rlen)))
       (if (fx< end 0)
         (cons nil 0)
         (let* ((l0 (tf/cur-mv-list resp end 16))
@@ -202,12 +192,12 @@
         (let ((n (c-read fd buf 65536)))
           (tf/fd-close fd)
           (if (and (fx= n 65536) (fx= (c-admn-hdr buf 65536 hdr) 0))
-            (ffi-read-u64 hdr 0)
+            (abi-get "AdmSlotHeader" "generation" hdr)
             0)))))
 
   ;; Read maximum valid manifest generation across manifest.0 and manifest.1 on disk.
   (def read-disk-max-manifest-gen ((ed-dir str)) -> int !ffi
-    (let* ((buf (tf/xalloc 65536)) (hdr (tf/xalloc 24))
+    (let* ((buf (tf/xalloc 65536)) (hdr (tf/xalloc (abi-size "AdmSlotHeader")))
            (g0 (read-slot-gen (cat ed-dir "/manifest.0") buf hdr))
            (g1 (read-slot-gen (cat ed-dir "/manifest.1") buf hdr)))
       (tf/xfree buf) (tf/xfree hdr)
@@ -458,7 +448,7 @@
   (def- tamper-cb-fn ((db int) (sn-ptr int) (ts int)) -> i64 !ffi
     (if (= ts 0)
       0
-      (let* ((_ctx (tf/will-write ts 24 8)) (sth (c-tamper-sth db)) (ed-fd (if (= sth 0) -1 (tf/handle-ed-fd sth)))
+      (let* ((_ctx (tf/will-write ts 24 8)) (sth (c-db-sth db)) (ed-fd (if (= sth 0) -1 (tf/handle-ed-fd sth)))
              (mode (ffi-read-i64 ts 0))
              (sn (tf/read-cstr sn-ptr 256)))
         (if (or (fx<= mode 0) (equal sn "")

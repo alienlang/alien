@@ -119,7 +119,8 @@
 (def- ensure-e2e ((ctx (map str str))) -> bool (!io !fs-ro !exec)
   (and (ensure-engine ctx)
        (ensure-obj ctx "c_core_integration_suite" "tests/db_mobile/c_core/c_core_integration_suite.aln"
-                   (list "--strict-types" "-O2" "--lib-dir" (sh/path-join (get ctx "root") "lib")))
+                   (list "--strict-types" "-O2" "--lib-dir" (sh/path-join (get ctx "root") "lib")
+                         "--lib-dir" (sh/path-join (get ctx "root") "tests/db_mobile")))
        (ensure-store-objs ctx)))
 
 ;; Build the sealed end-to-end program from one adm_core.c, the production one or a mutant.
