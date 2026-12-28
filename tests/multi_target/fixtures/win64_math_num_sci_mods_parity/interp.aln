@@ -1,0 +1,120 @@
+;;; Regular-grid interpolation, adaptive quadrature and one-dimensional
+;;; root/minimum search, for win64_math_num_sci_mods_parity_test.aln.
+;;; References are closed forms: a linear field is exact for bilinear,
+;;; a tensor cubic is exact for bicubic, polynomials integrate exactly,
+;;; and the roots below are sqrt(2) and the unique root of x^3 - x - 2.
+
+(import result :as res)
+(import num.interp_grid :as ig)
+(import num.interp_quad :as iq)
+(import num.optim_scalar :as o)
+(import mns_show :as w)
+
+;; Quadratic integrand for quadrature.
+(def- quad-x2 ((x f64)) -> f64 (f64* x x))
+
+;; Square-root equation f(x) = x*x - 2.
+(def- sq2 ((x f64)) -> f64 (f64- (f64* x x) 2.0))
+
+;; Cubic equation f(x) = x^3 - x - 2.
+(def- cubic ((x f64)) -> f64 (f64- (f64- (f64* x (f64* x x)) x) 2.0))
+
+;; Parabola f(x) = (x - 1.5)^2 with minimum 0 at 1.5.
+(def- parab ((x f64)) -> f64 (let ((d (f64- x 1.5))) (f64* d d)))
+
+;; Quartic f(x) = (x - 1.5)^4 with minimum 0 at 1.5.
+(def- quartic ((x f64)) -> f64
+  (let* ((d (f64- x 1.5))
+         (d2 (f64* d d)))
+    (f64* d2 d2)))
+
+;; Grid interpolation: exact linear, NaN outside, extrapolation extends.
+(def- grid-cases () -> str
+  (let* ((gx (w/fv (list 0.0 1.0 2.0))) (gy (w/fv (list 0.0 1.0)))
+         (z (w/fv (list 1.0 3.0 4.0 6.0 7.0 9.0)))
+         (g (w/must (ig/interp2d-bilinear gx gy z nil)))
+         (ge (w/must (ig/interp2d-bilinear gx gy z t)))
+         (gb (w/must (ig/interp2d-bicubic gx gy z nil)))
+         (cgx (w/fv (list 0.0 1.0 2.0 3.0 4.0))) (cgy (w/fv (list 0.0 1.0 2.0 3.0)))
+         (cz (w/fv (list 0.0 1.0 8.0 27.0 1.0 3.0 13.0 37.0 8.0 13.0 32.0 71.0 27.0 37.0 71.0 135.0 64.0 81.0 136.0 235.0)))
+         (cg (w/must (ig/interp2d-bicubic cgx cgy cz nil)))
+         (pgx (w/fv (list 0.0 1.0 2.0 3.0))) (pgy (w/fv (list 0.0 1.0 2.0)))
+         (pz (w/fv (list 0.0 0.0 0.0 0.0 1.0 2.0 0.0 2.0 4.0 0.0 3.0 6.0)))
+         (pg (w/must (ig/interp2d-bilinear pgx pgy pz nil))))
+    (cat
+      (w/near "bilinear linear center" (ig/interp2d-eval g 0.5 0.5) 3.5 1.0e-12)
+      (w/near "bilinear linear corner" (ig/interp2d-eval g 1.0 1.0) 6.0 1.0e-12)
+      (w/near "bilinear linear node" (ig/interp2d-eval g 2.0 0.0) 7.0 1.0e-12)
+      (w/holds "bilinear outside is nan" (w/is-nan? (ig/interp2d-eval g 3.0 0.5)) (ig/interp2d-eval g 3.0 0.5))
+      (w/near "bilinear extrapolate" (ig/interp2d-eval ge 3.0 0.0) 10.0 1.0e-12)
+      (w/holds "bilinear nan query" (w/is-nan? (ig/interp2d-eval g (w/nan) 0.0)) (ig/interp2d-eval g (w/nan) 0.0))
+      (w/near "bicubic linear" (ig/interp2d-eval gb 0.5 0.5) 3.5 1.0e-10)
+      (w/near "bicubic curved center" (ig/interp2d-eval cg 0.5 0.5) 0.3125 1.0e-10)
+      (w/near "bicubic curved mid" (ig/interp2d-eval cg 1.5 1.5) 11.8125 1.0e-10)
+      (w/near "bicubic curved off" (ig/interp2d-eval cg 2.5 0.5) 17.3125 1.0e-10)
+      (w/near "bicubic curved far" (ig/interp2d-eval cg 3.5 2.5) 135.0625 1.0e-10)
+      (w/near "bilinear product center" (ig/interp2d-eval pg 0.5 0.5) 0.25 1.0e-12)
+      (w/near "bilinear product mid" (ig/interp2d-eval pg 1.5 1.5) 2.25 1.0e-12)
+      (w/near "bilinear product off" (ig/interp2d-eval pg 2.5 0.5) 1.25 1.0e-12)
+      (w/check "grid eval vec len" (w/must (ig/interp2d-eval-vec g (w/fv (list 0.5 1.5)) (w/fv (list 0.5 0.0)))) (w/fv (list 3.5 5.5)))
+      (w/check "grid one point err" (w/err-of (ig/interp2d-bilinear (w/fv (list 0.0)) gy (w/fv (list 1.0 3.0)) nil)) "interp2d: each axis needs at least 2 points")
+      (w/check "grid z len err" (w/err-of (ig/interp2d-bilinear gx gy (w/fv (list 1.0)) nil)) "interp2d: z length must equal nx * ny")
+      (w/check "grid nonincreasing err" (w/err-of (ig/interp2d-bilinear (w/fv (list 1.0 1.0)) gy (w/fv (list 1.0 3.0 4.0 6.0)) nil)) "interp2d: axes must be strictly increasing")
+      (w/check "grid nonfinite err" (w/err-of (ig/interp2d-bilinear gx gy (w/fv (list 1.0 3.0 4.0 (w/inf) 7.0 9.0)) nil)) "interp2d: axes and values must be finite")
+      (w/check "grid vec len err" (w/err-of (ig/interp2d-eval-vec g (w/fv (list 0.5)) (w/fv (list 0.5 1.0)))) "interp2d: query coordinate lengths differ")
+      (w/holds "grid valid entry" (ig/grid2d-p g) "ok"))))
+
+;; Quadrature: exact panels, adaptive values, infinite bounds, limit edges.
+(def- quad-cases () -> str
+  (let* ((panel (iq/gk15 quad-x2 0.0 1.0))
+         (val (iq/quadresult-value (w/must (iq/quad quad-x2 0.0 1.0 1.0e-12 1.0e-12 200))))
+         (e (iq/quad (lambda ((x f64)) -> f64 (f64/ 1.0 (f64+ 1.0 (f64* x x)))) 0.0 1.0 1.0e-11 1.0e-11 200))
+         (ex (iq/quad (lambda ((x f64)) -> f64 1.0) 0.0 1.0 1.0e-11 1.0e-11 200)))
+    (cat
+      (w/near "gk15 x2 value" (car panel) 0.3333333333333333 1.0e-14)
+      (w/holds "gk15 x2 error small" (or (f64< (cdr panel) 1.0e-9) (f64= (cdr panel) 0.0)) (cdr panel))
+      (w/near "quad x2" val 0.3333333333333333 1.0e-11)
+      (w/near "quad arctan" (iq/quadresult-value (w/must e)) 0.7853981633974483 1.0e-9)
+      (w/holds "quad status ok" (fx= (iq/quadresult-status (w/must e)) 0) (iq/quadresult-status (w/must e)))
+      (w/holds "quad neval positive" (fx> (iq/quadresult-neval (w/must e)) 0) (iq/quadresult-neval (w/must e)))
+      (w/check "quad validate ok" (iq/quad-validate-args 0.0 1.0 1.0e-12 1.0e-12 200) "")
+      (w/check "quad validate limit one" (iq/quad-validate-args 0.0 1.0 1.0e-12 1.0e-12 1) "")
+      (w/check "quad validate limit 10000" (iq/quad-validate-args 0.0 1.0 1.0e-12 1.0e-12 10000) "")
+      (w/check "quad validate limit zero" (iq/quad-validate-args 0.0 1.0 1.0e-12 1.0e-12 0) "quad: limit must be in [1, 10000]")
+      (w/check "quad validate limit 10001" (iq/quad-validate-args 0.0 1.0 1.0e-12 1.0e-12 10001) "quad: limit must be in [1, 10000]")
+      (w/check "quad validate negative tol" (iq/quad-validate-args 0.0 1.0 -1.0 1.0e-12 200) "quad: tolerances must be non-negative")
+      (w/check "quad limit zero err" (w/err-of (iq/quad quad-x2 0.0 1.0 1.0e-12 1.0e-12 0)) "quad: limit must be in [1, 10000]")
+      (w/check "quad limit 10001 err" (w/err-of (iq/quad quad-x2 0.0 1.0 1.0e-12 1.0e-12 10001)) "quad: limit must be in [1, 10000]")
+      (w/check "quad nan bound err" (w/err-of (iq/quad quad-x2 (w/nan) 1.0 1.0e-12 1.0e-12 200)) "quad: bounds must not be NaN")
+      (w/near "quad reversed flips sign" (iq/quadresult-value (w/must (iq/quad quad-x2 1.0 0.0 1.0e-12 1.0e-12 200))) -0.3333333333333333 1.0e-11)
+      (w/check "quad empty interval" (iq/quadresult-value (w/must (iq/quad quad-x2 1.0 1.0 1.0e-12 1.0e-12 200))) 0.0)
+      (w/near "quad constant one" (iq/quadresult-value (w/must ex)) 1.0 1.0e-12)
+      (w/near "quad half inf" (iq/quadresult-value (w/must (iq/quad (lambda ((x f64)) -> f64 (f64/ 1.0 (f64+ 1.0 (f64* x x)))) 0.0 (w/inf) 1.0e-11 1.0e-11 200))) 1.5707963267948966 1.0e-9)
+      (w/near "quad minus inf to one" (iq/quadresult-value (w/must (iq/quad (lambda ((x f64)) -> f64 (f64/ 1.0 (f64+ 1.0 (f64* x x)))) (f64- 0.0 (w/inf)) 1.0 1.0e-11 1.0e-11 200))) 2.356194490192345 1.0e-9)
+      (w/near "quad full shifted" (iq/quadresult-value (w/must (iq/quad (lambda ((x f64)) -> f64 (f64/ 1.0 (f64+ 1.0 (f64* (f64- x 1.0) (f64- x 1.0))))) (f64- 0.0 (w/inf)) (w/inf) 1.0e-11 1.0e-11 200))) 3.141592653589793 1.0e-9)
+      (w/holds "quad err in range" (let* ((r (w/must e)) (v (iq/quadresult-value r)) (err (iq/quadresult-abserr r)) (tol (if (f64> (f64* 1.0e-11 (if (f64< v 0.0) (f64- 0.0 v) v)) 1.0e-11) (f64* 1.0e-11 (if (f64< v 0.0) (f64- 0.0 v) v)) 1.0e-11))) (and (or (f64> err 0.0) (f64= err 0.0)) (or (f64< err tol) (f64= err tol)))) (iq/quadresult-abserr (w/must e)))
+      (w/holds "quad half err in range" (let* ((r (w/must (iq/quad (lambda ((x f64)) -> f64 (f64/ 1.0 (f64+ 1.0 (f64* x x)))) 0.0 (w/inf) 1.0e-11 1.0e-11 200))) (v (iq/quadresult-value r)) (err (iq/quadresult-abserr r)) (tol (if (f64> (f64* 1.0e-11 (if (f64< v 0.0) (f64- 0.0 v) v)) 1.0e-11) (f64* 1.0e-11 (if (f64< v 0.0) (f64- 0.0 v) v)) 1.0e-11))) (and (or (f64> err 0.0) (f64= err 0.0)) (or (f64< err tol) (f64= err tol)))) (iq/quadresult-abserr (w/must (iq/quad (lambda ((x f64)) -> f64 (f64/ 1.0 (f64+ 1.0 (f64* x x)))) 0.0 (w/inf) 1.0e-11 1.0e-11 200)))))))
+
+;; Brent root and minimum with bracket and budget edges.
+(def- optim-cases () -> str
+  (cat
+    (w/near "brent sqrt2" (w/must (o/brent-root sq2 1.0 2.0 1.0e-12 100)) 1.4142135623730951 1.0e-11)
+    (w/near "brent cubic" (w/must (o/brent-root cubic 1.0 2.0 1.0e-12 100)) 1.5213797068045676 1.0e-11)
+    (w/near "brent min parabola" (w/must (o/brent-min parab 0.0 3.0 1.0e-12 200)) 1.5 1.0e-9)
+    (w/check "brent root reversed err" (w/err-of (o/brent-root sq2 2.0 1.0 1.0e-12 100)) "brent-root: invalid bracket or tolerance")
+    (w/check "brent root zero tol err" (w/err-of (o/brent-root sq2 1.0 2.0 0.0 100)) "brent-root: invalid bracket or tolerance")
+    (w/check "brent root zero steps err" (w/err-of (o/brent-root sq2 1.0 2.0 1.0e-12 0)) "brent-root: invalid bracket or tolerance")
+    (w/check "brent root same sign err" (w/err-of (o/brent-root sq2 2.0 3.0 1.0e-12 100)) "brent-root: endpoints have the same sign")
+    (w/check "brent root equal ends err" (w/err-of (o/brent-root sq2 1.0 1.0 1.0e-12 100)) "brent-root: invalid bracket or tolerance")
+    (w/check "brent min reversed err" (w/err-of (o/brent-min parab 3.0 0.0 1.0e-12 200)) "brent-min: invalid bracket or tolerance")
+    (w/check "brent min equal ends err" (w/err-of (o/brent-min parab 1.0 1.0 1.0e-12 200)) "brent-min: invalid bracket or tolerance")
+    (w/check "brent min zero steps err" (w/err-of (o/brent-min parab 0.0 3.0 1.0e-12 0)) "brent-min: invalid bracket or tolerance")
+    (w/check "brent endpoint root" (w/must (o/brent-root (lambda ((x f64)) -> f64 (f64- x 1.5)) 1.5 2.0 1.0e-12 100)) 1.5)
+    (w/check "brent root 2 steps err" (w/err-of (o/brent-root sq2 1.0 2.0 1.0e-12 2)) "brent-root: iteration limit")
+    (w/check "brent min 2 steps err" (w/err-of (o/brent-min parab 0.0 3.0 1.0e-12 2)) "brent-min: iteration limit")
+    (w/near "brent min quartic" (w/must (o/brent-min quartic 0.0 3.0 1.0e-12 20)) 1.5 1.0e-9)
+    (let* ((r (w/must (o/brent-root sq2 1.0 2.0 1.0e-12 100))) (d0 (f64- (f64* r r) 2.0)) (d (if (f64< d0 0.0) (f64- 0.0 d0) d0))) (w/holds "brent root residual" (and (f64= d d) (or (f64< d 1.0e-9) (f64= d 1.0e-9))) r))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (grid-cases) (quad-cases) (optim-cases))))

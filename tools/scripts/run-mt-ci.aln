@@ -107,6 +107,7 @@
 (def- heavy-names () -> (list str)
   (list "win64_crypto_tls_parity_test.aln"
     "win64_num_stats_sci_parity_test.aln"
+    "win64_math_num_sci_mods_parity_test.aln"
     "win64_data_text_parity_test.aln"
     "win64_data_enc_mods_parity_test.aln"
     "leaf_cabi_test.aln"
