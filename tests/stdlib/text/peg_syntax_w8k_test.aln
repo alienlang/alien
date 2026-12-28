@@ -483,9 +483,47 @@
          ((a3 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! a2 (car p7)) (car p8)) (car p9))))
     (cons (to-hex (sha256 (strbuf-to-str a3)) 0 (strbuf-new 64)) total)))
 
+;; Checks the exact parser result at a given expression-node limit.
+(def- check-expr-budget ((grammar str) (budget i64) (want str)) -> i64
+  (let* ((lim (syn/peglimits-with-max-expr-nodes (syn/default-peg-limits) budget))
+         (got (match (syn/parse-grammar grammar lim)
+                ((r/Ok _) "success")
+                ((r/Err e) e))))
+    (assert-ok (equal got want)
+      (cat "max-expr-nodes=" (str budget) " for " grammar ": expected " want ", got " got))))
+
+;; Checks one below, at, and one above each grammar's node count.
+(def- check-expr-budget-rows ((cases (list (pair str i64))) (limit-error str)) -> i64
+  (if (null cases)
+    0
+    (let* ((row (car cases))
+           (grammar (car row))
+           (need (cdr row)))
+      (progn
+        (check-expr-budget grammar (fx- need 1) limit-error)
+        (check-expr-budget grammar need "success")
+        (check-expr-budget grammar (fx+ need 1) "success")
+        (check-expr-budget-rows (cdr cases) limit-error)))))
+
+;; Covers singleton, group and cross-rule accounting and trailing-choice error precedence.
+(def- check-expr-budgets () -> i64
+  (let ((limit-error "peg: grammar exceeds max-expr-nodes limit"))
+    (progn
+      ;; The suffix makes a singleton use two nodes, above the clamped minimum of one.
+      (check-expr-budget-rows
+        (list (cons "R <- 'a'?" 2)
+              (cons "R <- 'a' 'b'" 3)
+              (cons "R <- 'a' / 'b'" 3)
+              (cons "R <- 'a'\nS <- 'b'" 2)
+              (cons "R <- 'a' 'b'\nS <- 'c'" 4))
+        limit-error)
+      (check-expr-budget "R <- 'a' 'b' /" 2 limit-error)
+      (check-expr-budget "R <- 'a' 'b' /" 3 "peg syntax error at line 1, col 15: expected expression"))))
+
 ;; Entrypoint returning verified exact golden case count and SHA-256 parity marker.
 (def main () -> str
-  (let* ((res (run-parity-digest))
+  (let* ((_ (check-expr-budgets))
+         (res (run-parity-digest))
          (got (car res))
          (cases (cdr res))
          (want-cases 10812)
