@@ -1,0 +1,207 @@
+;;; tests/ml/rt_aln/test_cpu_rt_iface.aln -- Unit suite for cpu.rt_iface contract adapter
+;;;
+;;; Verifies:
+;;; - Disjoint cross-session handle blocks and fail-closed FFI handle exhaustion
+;;; - Exported rt-next-handle! allocator and seamless block rollover
+;;; - Running out of handles at the end of a block is ERR_OOM and keeps no slot and no memory
+;;; - Dynamic O(1) hash slot table growth past 256 & 4,096 slots, delete/tombstone rehash, free-list reuse
+;;; - Atomic rt-tensor-alloc-borrowed! ownership (never frees caller memory on free or destroy)
+;;; - Poisoned session gate (ONLY exact SHUTDOWN permitted, ERR_SESSION_POISONED for all else)
+;;; - Fail-closed verb & prefix registration (no duplicate/empty prefixes; SHUTDOWN never hits prefix)
+;;; - BigInt-safe shape-numel with zero dimensions ([0, 2^40, 2^40] valid, [0, 2^60] -> -1)
+;;; - Locale-independent C-locale arg-f64 (tested under decimal-comma locale) & C99 hex floats
+;;; - Host alloc / workspace 64 GiB upper cap
+
+(import cpu.rt_iface :as rt)
+
+(extern-c c-setlocale "setlocale" ((cat i32) (loc c-str)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+
+(def- chk! ((ok bool) (msg str)) -> i64 !io
+  (if ok 1 (progn (print (cat "[FAIL] " msg)) (error msg))))
+
+(def- exhaust-ffi-handles ((acc (list i64))) -> (list i64) !ffi
+  (let ((h (ffi-handle-new 1)))
+    (if (fx<= h 0)
+      acc
+      (exhaust-ffi-handles (cons h acc)))))
+
+(def- free-ffi-handles ((hs (list i64))) -> i64 !ffi
+  (if (null hs)
+    0
+    (progn
+      (ffi-handle-free (car hs))
+      (free-ffi-handles (cdr hs)))))
+
+;; Session st is at the end of its block and no new block is left. Both kinds of tensor must then be refused without
+;; keeping a slot, and work again once handles are back.
+(def- check-no-handles ((st rt/RtState)) -> i64 (!io !ffi !try)
+  (let* ((raw (rt/rtstate-raw st))
+         (live (rt/rt-tensor-alloc! st (rt/DT-U8) (list 32) nil))
+         (_f (rt/rt-tensor-free! st (rt/tensorslot-handle (cdr live))))
+         (_end (ffi-write-i64 raw 0 (ffi-read-i64-fx raw 112)))
+         (head (ffi-read-i64-fx raw 96))
+         (hwm (ffi-read-i64-fx raw 104))
+         (held (exhaust-ffi-handles (list)))
+         (own (xa-try (lambda () (rt/rt-tensor-alloc! st (rt/DT-U8) (list 1048576) nil))))
+         (bor (xa-try (lambda () (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) (list 0) 0))))
+         (aux (xa-try (lambda () (rt/rt-next-handle! st))))
+         (head2 (ffi-read-i64-fx raw 96))
+         (hwm2 (ffi-read-i64-fx raw 104))
+         (_r (free-ffi-handles held))
+         (oom? (lambda ((r any)) -> bool
+                 (and (eq (at r 0) 'ok) (eq (car (at r 1)) 'err) (equal (rt/rterr-code (cdr (at r 1))) "ERR_OOM")))))
+    (fx+ (chk! (and (oom? own) (oom? bor)) "tensor without a free handle is ERR_OOM")
+         (fx+ (chk! (not (eq (at aux 0) 'ok)) "rt-next-handle! raises without a free handle")
+              (fx+ (chk! (and (fx= head head2) (fx= hwm hwm2)) "a refused tensor keeps no slot")
+                   (chk! (eq (car (rt/rt-tensor-alloc! st (rt/DT-U8) (list 1) nil)) 'ok) "tensors work again once handles are back"))))))
+
+(def- alloc-n ((st rt/RtState) (i i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx>= i n)
+    acc
+    (let ((r (rt/rt-tensor-alloc! st (rt/DT-F32) (list 1) nil)))
+      (if (eq (car r) 'err)
+        (error (cat "alloc failed at " (str i)))
+        (let* ((sl (cdr r))
+               (hp (rt/tensorslot-host-ptr sl)))
+          (ffi-write-i32 hp 0 i)
+          (alloc-n st (fx+ i 1) n (cons (rt/tensorslot-handle sl) acc)))))))
+
+(def- free-every-other ((st rt/RtState) (hs (list i64)) (idx i64) (kept (list i64))) -> (list i64) !ffi
+  (if (null hs)
+    kept
+    (let ((h (car hs)))
+      (if (fx= (fxand idx 1) 0)
+        (let ((r (rt/rt-tensor-free! st h)))
+          (if (eq (car r) 'err)
+            (error (cat "free failed for " (str h)))
+            (free-every-other st (cdr hs) (fx+ idx 1) kept)))
+        (free-every-other st (cdr hs) (fx+ idx 1) (cons h kept))))))
+
+(def- verify-and-free-all ((st rt/RtState) (hs (list i64)) (cnt i64)) -> i64 !ffi
+  (if (null hs)
+    cnt
+    (let* ((h (car hs))
+           (g (rt/rt-tensor-get st h))
+           (_ (if (eq (car g) 'err) (error (cat "get failed for " (str h))) 0))
+           (f (rt/rt-tensor-free! st h))
+           (_ (if (eq (car f) 'err) (error (cat "free failed for " (str h))) 0)))
+      (verify-and-free-all st (cdr hs) (fx+ cnt 1)))))
+
+(def- try-comma-locale ((locs (list str))) -> str !ffi
+  (if (null locs)
+    ""
+    (let ((p (c-setlocale 6 (car locs))))
+      (if (not (= p 0))
+        (car locs)
+        (try-comma-locale (cdr locs))))))
+
+(def main () -> i64 (!io !ffi !dyn !try)
+  (let* (;; 1. Locale-independent arg-f64 (comma locale if installed + C locale) & C99 hex syntax
+         (comma-loc (try-comma-locale (list "de_DE.UTF-8" "en_DK.UTF-8" "fr_FR.UTF-8" "de_DE.utf8" "fr_FR.utf8")))
+         (c1 (fx+ (chk! (let ((r (rt/arg-f64 (list "1.25") 0 "x"))) (and (eq (car r) 'ok) (f64= (cdr r) 1.25))) "arg-f64 1.25")
+                  (chk! (let ((r (rt/arg-f64 (list "+1.5") 0 "x"))) (and (eq (car r) 'ok) (f64= (cdr r) 1.5))) "arg-f64 +1.5")))
+         (c2 (fx+ (chk! (let ((r (rt/arg-f64 (list "0x10") 0 "x"))) (and (eq (car r) 'ok) (f64= (cdr r) 16.0))) "arg-f64 0x10")
+                  (chk! (let ((r (rt/arg-f64 (list "0x1.8") 0 "x"))) (and (eq (car r) 'ok) (f64= (cdr r) 1.5))) "arg-f64 0x1.8")))
+         (c3 (fx+ (chk! (let ((r (rt/arg-f64 (list "-0x1.8p3") 0 "x"))) (and (eq (car r) 'ok) (f64= (cdr r) -12.0))) "arg-f64 -0x1.8p3")
+                  (chk! (let ((r (rt/arg-f64 (list "1e-400") 0 "x"))) (and (eq (car r) 'ok) (f64= (cdr r) 0.0))) "arg-f64 underflow -> 0.0")))
+         (c4 (fx+ (chk! (eq (car (rt/arg-f64 (list "1e400") 0 "x")) 'err) "arg-f64 overflow rejected")
+                  (chk! (eq (car (rt/arg-f64 (list "1,25") 0 "x")) 'err) "arg-f64 comma rejected")))
+         (_reset-loc (c-setlocale 6 "C"))
+
+         ;; 2. Disjoint cross-session handle blocks & exported rt-next-handle!
+         (s1 (rt/rt-state-new 1))
+         (s2 (rt/rt-state-new 1))
+         (h1 (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc! s1 (rt/DT-F32) (list 2) nil))))
+         (h2 (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc! s2 (rt/DT-F32) (list 2) nil))))
+         (aux1 (rt/rt-next-handle! s1))
+         (aux2 (rt/rt-next-handle! s2))
+         (c5 (fx+ (chk! (and (not (fx= h1 h2)) (not (fx= aux1 aux2)) (not (fx= h1 aux1))) "disjoint handles across sessions")
+                  (chk! (eq (car (rt/rt-tensor-get s2 h1)) 'err) "s1 handle invalid in s2")))
+         (_ds1 (rt/rt-state-destroy! s1))
+         (s3 (rt/rt-state-new 1))
+         (h3 (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc! s3 (rt/DT-F32) (list 2) nil))))
+         (c6 (chk! (and (not (fx= h3 h1)) (not (fx= h3 h2))) "unique handle after destroy+recreate"))
+         (_ds2 (rt/rt-state-destroy! s2))
+
+         ;; 3. Block rollover via rt-next-handle! when current 2^24 block ends
+         (_force-end (ffi-write-i64 (rt/rtstate-raw s3) 0 (ffi-read-i64-fx (rt/rtstate-raw s3) 112)))
+         (h-roll (rt/rt-next-handle! s3))
+         (c7 (chk! (and (fx> h-roll h3) (not (fx= h-roll h1)) (not (fx= h-roll h2))) "handle block rollover"))
+         (_ds3 (rt/rt-state-destroy! s3))
+
+         ;; 4. FFI handle exhaustion: rt-state-new fails closed and leaks 0 bytes
+         (held (exhaust-ffi-handles (list)))
+         (ex-res (xa-try (lambda () (rt/rt-state-new 1))))
+         (_free-held (free-ffi-handles held))
+         (c8 (chk! (not (eq (at ex-res 0) 'ok)) "rt-state-new fails closed when FFI handles exhausted"))
+         (sx (rt/rt-state-new 1))
+         (c18 (check-no-handles sx))
+         (_dsx (rt/rt-state-destroy! sx))
+
+         ;; 5. Dynamic O(1) slot table growth (> 4,096 slots), delete + tombstone rehash + free-list reuse
+         (sg (rt/rt-state-new 2))
+         (hs1 (alloc-n sg 0 5000 (list)))
+         (kept (free-every-other sg hs1 0 (list)))
+         (hs2 (alloc-n sg 5000 8000 (list)))
+         (n-freed (fx+ (verify-and-free-all sg kept 0) (verify-and-free-all sg hs2 0)))
+         (c9 (chk! (fx= n-freed 5500) "5000+ dynamic table growth, delete, rehash, and reuse"))
+         (_dsg (rt/rt-state-destroy! sg))
+
+         ;; 6. Atomic borrowed tensor ownership (rt-tensor-alloc-borrowed! + tensorslot-borrowed)
+         (sb (rt/rt-state-new 1))
+         (ext1 (c-calloc 16 4))
+         (ext2 (c-calloc 8 4))
+         (rb1 (rt/rt-tensor-alloc-borrowed! sb (rt/DT-F32) (list 4 4) ext1))
+         (rb2 (rt/rt-tensor-alloc-borrowed! sb (rt/DT-F32) (list 8) ext2))
+         (sl1 (cdr rb1))
+         (hb1 (rt/tensorslot-handle sl1))
+         (c10 (fx+ (chk! (and (eq (car rb1) 'ok) (rt/tensorslot-borrowed sl1) (rt/rt-tensor-borrowed? sb hb1)) "borrowed flag atomic")
+                   (chk! (rt/tensorslot-borrowed (cdr (rt/rt-tensor-get sb hb1))) "get reports borrowed")))
+         (_fb1 (rt/rt-tensor-free! sb hb1))
+         (_w1 (ffi-write-i64 ext1 0 987654))
+         (c11 (chk! (fx= (ffi-read-i64-fx ext1 0) 987654) "caller buffer alive after rt-tensor-free!"))
+         (_dsb (rt/rt-state-destroy! sb))
+         (_w2 (ffi-write-i64 ext2 0 112233))
+         (c12 (chk! (fx= (ffi-read-i64-fx ext2 0) 112233) "caller buffer alive after rt-state-destroy!"))
+         (_ce1 (c-free ext1))
+         (_ce2 (c-free ext2))
+
+         ;; 7. Shapes with zero & BigInt bounds
+         (big40 1099511627776)
+         (big60 (* 1073741824 1073741824))
+         (c13 (fx+ (chk! (fx= (rt/shape-numel (list 0 big40 big40)) 0) "[0, 2^40, 2^40] valid empty")
+                   (chk! (fx= (rt/shape-numel (list 1152921504606846975 2 0)) 0) "[2^60-1, 2, 0] valid empty")))
+         (c14 (fx+ (chk! (fx= (rt/shape-numel (list 0 big60)) -1) "[0, 2^60] -> -1 no exception")
+                   (chk! (fx= (rt/shape-numel (list 0 -1)) -1) "[0, -1] -> -1")))
+
+         ;; 8. Poison gate (ONLY exact SHUTDOWN allowed; ERR_SESSION_POISONED for all else) & fail-closed prefixes
+         (sp (rt/rt-state-new 1))
+         (r0 (rt/verb-registry-new))
+         (r1 (rt/verb-register-prefix! r0 "SH" (lambda (s a) (rt/ok-val "prefix"))))
+         (r2 (rt/verb-register! r1 "TBE_QUANT_PACK" (lambda (s a) (rt/ok-val "tbe"))))
+         (e-empty (xa-try (lambda () (rt/verb-register-prefix! r2 "" (lambda (s a) (rt/ok-val 0))))))
+         (e-dup (xa-try (lambda () (rt/verb-register-prefix! r2 "SH" (lambda (s a) (rt/ok-val 0))))))
+         (sd-no-pfx (rt/verb-dispatch r2 sp "SHUTDOWN" (list)))
+         (r3 (rt/verb-register! r2 "SHUTDOWN" (lambda (s a) (rt/ok-val "bye"))))
+         (_ps (rt/rt-set-poisoned! sp))
+         (d-sd (rt/verb-dispatch r3 sp "SHUTDOWN" (list)))
+         (d-tbe (rt/verb-dispatch r3 sp "TBE_QUANT_PACK" (list)))
+         (d-pfx (rt/verb-dispatch r3 sp "SH_TEST" (list)))
+         (c15 (fx+ (chk! (and (not (eq (at e-empty 0) 'ok)) (not (eq (at e-dup 0) 'ok))) "empty & dup prefix refused")
+                   (chk! (and (eq (car sd-no-pfx) 'err) (equal (rt/rterr-code (cdr sd-no-pfx)) "ERR_UNKNOWN_VERB")) "SHUTDOWN never hits prefix")))
+         (c16 (fx+ (chk! (and (eq (car d-sd) 'ok) (equal (cdr d-sd) "bye")) "poisoned SHUTDOWN allowed")
+                   (chk! (and (eq (car d-tbe) 'err) (equal (rt/rterr-code (cdr d-tbe)) "ERR_SESSION_POISONED")
+                              (eq (car d-pfx) 'err) (equal (rt/rterr-code (cdr d-pfx)) "ERR_SESSION_POISONED"))
+                         "poisoned non-SHUTDOWN -> ERR_SESSION_POISONED")))
+
+         ;; 9. Host alloc & workspace 64 GiB upper cap
+         (c17 (fx+ (chk! (and (eq (car (rt/rt-host-alloc! sp 68719476737)) 'err)
+                              (equal (rt/rterr-code (cdr (rt/rt-host-alloc! sp 68719476737))) "ERR_OOM")) "host alloc cap")
+                   (chk! (and (eq (car (rt/rt-host-ws! sp 68719476737)) 'err)
+                              (equal (rt/rterr-code (cdr (rt/rt-host-ws! sp 68719476737))) "ERR_OOM")) "host ws cap")))
+         (_dsp (rt/rt-state-destroy! sp))
+         (tot (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 (fx+ c5 (fx+ c6 (fx+ c7 (fx+ c8 (fx+ c9 (fx+ c10 (fx+ c11 (fx+ c12 (fx+ c13 (fx+ c14 (fx+ c15 (fx+ c16 (fx+ c17 c18)))))))))))))))))))
+    (print (cat "[PASS] test_cpu_rt_iface: " (str tot) " checks (comma-locale=" (if (equal comma-loc "") "C-only" comma-loc) ")"))
+    0))
