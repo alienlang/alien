@@ -1,0 +1,184 @@
+;;; W3C Trace Context and Baggage for win64_formats_parsers_parity_test.aln.
+;;; These headers cross machines for a living, so a byte that one target accepts
+;;; and the other refuses would break a trace in the middle. The examples and the
+;;; propagation limits come from the W3C recommendations. The raw 8,192-byte and
+;;; 128-member caps on otel-parse-tracestate are this library's own parse ceilings,
+;;; not W3C limits, and the baggage caps are the library's own too.
+
+(import otel.context :as o)
+(import result :as res)
+(import fp_show :as w)
+
+;; The traceparent of the W3C example.
+(def- example () -> str "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+
+;; Members k0=v to k(n-1)=v, for the count limits.
+(def- members ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (members (fx+ i 1) n (cat acc (if (fx= i 0) "" ",") "k" (str i) "=v"))))
+
+;; Traceparent fields, flags kept whole across versions, and a future version
+;; whose extra field the parser skips rather than refuses. The struct formatter
+;; keeps that parsed "01" and drops only the extra field, so it is not the W3C
+;; propagation route: reissuing the same header through the binary context gives
+;; the version "00" header W3C asks a vendor that does not know "01" to send.
+(def- traceparent () -> str
+  (let* ((t1 (w/must (o/otel-parse-traceparent (example))))
+         (future (w/must (o/otel-parse-traceparent "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra")))
+         (flags (w/must (o/otel-parse-traceparent "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-ff"))))
+    (w/check "otel traceparent"
+      (list (o/oteltraceparent-version t1) (o/oteltraceparent-trace-id t1) (o/oteltraceparent-parent-id t1)
+        (o/oteltraceparent-trace-flags t1) (o/otel-format-traceparent t1)
+        (o/oteltraceparent-trace-flags flags) (o/oteltraceparent-version future)
+        (o/otel-format-traceparent future)
+        (o/otel-ctx-to-traceparent
+          (w/must (o/otel-traceparent-to-ctx "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra" t)))
+        (list (o/OTEL-CTX-LEN) (o/OTEL-TRACESTATE-MAX-BYTES) (o/OTEL-TRACESTATE-MAX-MEMBERS)
+          (o/OTEL-BAGGAGE-MAX-BYTES) (o/OTEL-BAGGAGE-MAX-MEMBERS)))
+      (list "00" "4bf92f3577b34da6a3ce929d0e0e4736" "00f067aa0ba902b7" 1 (example) 255 "01"
+        "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" (res/Ok (example))
+        (list 26 512 32 8192 64)))))
+
+;; The 26-byte binary context, laid out as trace id, span id, flags and remote.
+(def- binary () -> str
+  (let ((c (w/must (o/otel-traceparent-to-ctx (example) t))))
+    (w/check "otel binary context"
+      (list (len c) (w/hex c) (o/otel-ctx-valid-p c) (o/otel-ctx-trace-id-hex c)
+        (o/otel-ctx-span-id-hex c) (o/otel-ctx-flags c) (o/otel-ctx-remote-p c)
+        (o/otel-ctx-to-traceparent c)
+        (w/hex (w/must (o/otel-ctx-from-hex "4bf92f3577b34da6a3ce929d0e0e4736" "00f067aa0ba902b7" 1 nil)))
+        (o/otel-ctx-valid-p (w/rep (bytes-byte 0) 26)) (o/otel-ctx-valid-p (sub c 0 25))
+        (o/otel-bytes-to-hex (w/raw (list 0 15 16 255))) (w/err (o/otel-hex-to-bytes "abc"))
+        (w/err (o/otel-hex-to-bytes "AB")))
+      (list 26 "4bf92f3577b34da6a3ce929d0e0e473600f067aa0ba902b70101" t
+        (res/Ok "4bf92f3577b34da6a3ce929d0e0e4736") (res/Ok "00f067aa0ba902b7") 1 t (res/Ok (example))
+        "4bf92f3577b34da6a3ce929d0e0e473600f067aa0ba902b70100" nil nil "000f10ff"
+        "otel: odd hex string length" "otel: invalid lowercase hex byte"))))
+
+;; The vendored members of the W3C example, truncation to 32 members when a
+;; header grows past the limit, and the strict validity check beside it. The
+;; 512-byte cases are built from members that are valid on their own, with values
+;; well inside 256 bytes: two members of 255 and 253 bytes make 509, and the same
+;; pair grown to 512 still passes while 513 fails on the total alone. Propagation
+;; then cuts at that same line, since W3C section 3.3.1.4 first drops members over
+;; 128 bytes and keeps the leftmost prefix that fits. A header of small members
+;; reaching exactly 512 travels whole, and one byte more loses its last member.
+;; The drop is pinned from both sides: a 129-byte member is dropped while 128-byte
+;; members stay, so neither 129 nor 250 as the drop limit can pass. The cut is pinned
+;; with nine members (past the eight-member fast path, so the general path must cut):
+;; nine 56-byte members make exactly 512 and travel whole, one member grown past it
+;; makes 513 and loses that member, and a tenth member past a full 512 loses the tenth.
+;; The raw parse caps are the library's own: 128 members parse, 129 are refused.
+(def- tracestate () -> str
+  (let* ((m509 (cat "k=" (w/rep "a" 253) ",j=" (w/rep "b" 251)))
+         (m512 (cat "k=" (w/rep "a" 253) ",j=" (w/rep "b" 254)))
+         (m513 (cat "k=" (w/rep "a" 254) ",j=" (w/rep "b" 254)))
+         (small (cat "a=" (w/rep "a" 126) ",b=" (w/rep "b" 126) ",c=" (w/rep "c" 126) ",d="))
+         (s508 (cat small (w/rep "d" 119))) (s509 (cat small (w/rep "d" 120)))
+         (a128 (cat "a=" (w/rep "a" 126))) (b128 (cat "b=" (w/rep "b" 126)))
+         (c064 (cat "c=" (w/rep "c" 62))) (d129 (cat "d=" (w/rep "d" 127)))
+         (e128 (cat "e=" (w/rep "e" 126))) (f056 (cat "f=" (w/rep "f" 54)))
+         (dropme (cat a128 "," b128 "," c064 "," d129 "," e128 "," f056))
+         (kept (cat a128 "," b128 "," c064 "," e128 "," f056))
+         (va (w/rep "x" 54)) (vb (w/rep "x" 55))
+         (p512 (cat "a=" va ",b=" va ",c=" va ",d=" va ",e=" va ",f=" va ",g=" va ",h=" va ",i=" va))
+         (p513 (cat "a=" va ",b=" va ",c=" va ",d=" va ",e=" va ",f=" va ",g=" va ",h=" va ",i=" vb))
+         (first8 (sub p512 0 455)))
+    (w/check "otel tracestate"
+      (list (o/otel-parse-tracestate "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE")
+        (o/otel-propagate-tracestate "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE")
+        (o/otel-parse-tracestate "") (o/otel-tracestate-key-p "a@b") (o/otel-tracestate-key-p "A")
+        (len (w/must (o/otel-parse-tracestate (members 0 32 ""))))
+        (o/otel-propagate-tracestate (members 0 33 ""))
+        (o/otel-tracestate-valid-strict-p (members 0 32 ""))
+        (o/otel-tracestate-valid-strict-p (members 0 33 ""))
+        (list (len m509) (len m512) (len m513) (o/otel-tracestate-valid-strict-p m509)
+          (o/otel-tracestate-valid-strict-p m512) (o/otel-tracestate-valid-strict-p m513))
+        (o/otel-propagate-tracestate m512) (o/otel-propagate-tracestate m513)
+        (o/otel-propagate-tracestate (cat s508 ",z=1")) (o/otel-propagate-tracestate (cat s509 ",z=1"))
+        (list (len a128) (len d129) (len dropme) (len kept) (o/otel-propagate-tracestate dropme))
+        (list (len p512) (len p513) (o/otel-propagate-tracestate p512) (o/otel-propagate-tracestate p513)
+          (o/otel-propagate-tracestate (cat p512 ",z=1"))
+          (o/otel-tracestate-valid-strict-p p512) (o/otel-tracestate-valid-strict-p p513))
+        (len (w/must (o/otel-parse-tracestate (members 0 128 ""))))
+        (w/err (o/otel-parse-tracestate (members 0 129 ""))))
+      (list (res/Ok (list (cons "rojo" "00f067aa0ba902b7") (cons "congo" "t61rcWkgMzE")))
+        (res/Ok "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE") (res/Ok nil) t nil 32
+        (res/Ok (members 0 32 "")) t nil (list 509 512 513 t t nil)
+        (res/Ok m512) (res/Ok "") (res/Ok (cat s508 ",z=1")) (res/Ok s509)
+        (list 128 129 638 508 (res/Ok kept))
+        (list 512 513 (res/Ok p512) (res/Ok first8) (res/Ok p512) t nil) 128
+        "otel: tracestate exceeds member parse cap"))))
+
+;; Baggage with percent escapes kept as written, last value winning for a
+;; repeated key, properties, and each count limit.
+;; One member carries the whole 8,192-byte budget, and one more byte is refused.
+(def- baggage () -> str
+  (let ((big (cat "k=" (w/rep "a" 8190))))
+   (w/check "otel baggage"
+    (list (o/otel-parse-baggage "userId=alice,serverNode=DF%2028,isProduction=false")
+      (o/otel-parse-baggage "k=1,k=2,x=3") (o/otel-format-baggage (list (cons "k" "1") (cons "k" "2")))
+      (o/otel-parse-baggage "k=v;prop=1") (o/otel-format-baggage nil)
+      (len (w/must (o/otel-parse-baggage (members 0 64 ""))))
+      (w/err (o/otel-parse-baggage (members 0 65 "")))
+      (list (len big) (len (w/must (o/otel-parse-baggage big))) (len (cdr (car (w/must (o/otel-parse-baggage big))))))
+      (w/err (o/otel-parse-baggage (cat big "a")))
+      (o/otel-baggage-valid-p "k=v") (o/otel-baggage-valid-p "k=%zz"))
+    (list (res/Ok (list (cons "userId" "alice") (cons "serverNode" "DF%2028") (cons "isProduction" "false")))
+      (res/Ok (list (cons "k" "2") (cons "x" "3"))) (res/Ok "k=2")
+      (res/Ok (list (cons "k" "v;prop=1"))) (res/Ok "") 64 "otel: baggage exceeds 64 members"
+      (list 8192 1 8190) "otel: baggage exceeds 8192 bytes" t nil))))
+
+;; The three headers as one bundle. A malformed tracestate drops only itself,
+;; as W3C section 3.3 asks, while the trace and the baggage travel on.
+(def- bundle () -> str
+  (let* ((b (w/must (o/otel-bundle-parse (example) "rojo=1" "k=v" t)))
+         (bare (w/must (o/otel-bundle-parse (example) "" "" nil))))
+    (w/check "otel propagation bundle"
+      (list (o/otel-bundle-format b) (o/otelpropbundle-tracestate b) (o/otelpropbundle-baggage b)
+        (w/hex (o/otelpropbundle-ctx b)) (o/otel-bundle-format bare)
+        (w/err (o/otel-bundle-parse "bad" "" "" t))
+        (o/otel-bundle-format (w/must (o/otel-bundle-parse (example) "a=1,a=2" "k=v" t))))
+      (list (res/Ok (cons (example) (cons "rojo=1" "k=v"))) "rojo=1" "k=v"
+        "4bf92f3577b34da6a3ce929d0e0e473600f067aa0ba902b70101"
+        (res/Ok (cons (example) (cons "" ""))) "otel: traceparent must be at least 55 bytes"
+        (res/Ok (cons (example) (cons "" "k=v")))))))
+
+;; Refusal of each traceparent.
+(def- tp-errs ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (w/err (o/otel-parse-traceparent (car xs))) (tp-errs (cdr xs)))))
+
+;; All-zero ids, uppercase hex, version ff, control bytes that would split a
+;; header, and broken escapes in the other two headers. Each line-break case sits
+;; beside the same header with a comma where the break was, because deleting the
+;; break alone would strand an "=" inside a value and fail a second rule instead.
+(def- malformed () -> str
+  (w/check "otel malformed refusals"
+    (list (tp-errs (list "" "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                     "00-00000000000000000000000000000000-00f067aa0ba902b7-01"
+                     "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"
+                     "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01"
+                     "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-1"
+                     "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra"
+                     "0g-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"))
+      (list (w/err (o/otel-parse-tracestate "a=1, a=2")) (w/err (o/otel-parse-tracestate "a="))
+        (w/err (o/otel-parse-tracestate "a =1")) (w/err (o/otel-parse-tracestate "a=1\r\nx=2"))
+        (w/err (o/otel-parse-baggage "k=%zz")) (w/err (o/otel-parse-baggage "k=%"))
+        (w/err (o/otel-parse-baggage "=v")) (w/err (o/otel-parse-baggage "k"))
+        (w/err (o/otel-parse-baggage "k=v,")) (w/err (o/otel-parse-baggage "k=v\r\nx=1")))
+      (list (o/otel-parse-tracestate "a=1,x=2") (o/otel-parse-baggage "k=v,x=1")))
+    (list (list "otel: traceparent must be at least 55 bytes" "otel: unsupported or invalid traceparent version"
+            "otel: invalid or all-zero trace-id" "otel: invalid or all-zero parent-id"
+            "otel: invalid or all-zero trace-id" "otel: traceparent must be at least 55 bytes"
+            "otel: traceparent length does not match its version"
+            "otel: unsupported or invalid traceparent version")
+      (list "otel: duplicate tracestate key" "otel: invalid tracestate value"
+        "otel: invalid tracestate key" "otel: invalid control byte in tracestate"
+        "otel: invalid baggage value" "otel: invalid baggage value"
+        "otel: baggage member missing '='" "otel: baggage member missing '='" "otel: trailing comma in baggage"
+        "otel: invalid control byte in baggage")
+      (list (res/Ok (list (cons "a" "1") (cons "x" "2"))) (res/Ok (list (cons "k" "v") (cons "x" "1")))))))
+
+;; Every trace context claim, in order.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (traceparent) (binary) (tracestate) (baggage) (bundle) (malformed))))

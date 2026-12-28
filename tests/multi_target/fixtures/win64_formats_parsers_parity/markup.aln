@@ -1,0 +1,170 @@
+;;; XML 1.0 for win64_formats_parsers_parity_test.aln.
+;;; One document carries a BOM, a declaration, every line ending, ordered attributes
+;;; and mixed content, so the canonical bytes pin end-of-line handling, attribute
+;;; normalization and character references at once. Namespaces, queries, dropped
+;;; nodes, each budget at its edge and the refusals of a strict parser follow.
+
+(import data.xml :as x)
+(import result :as res)
+(import fp_show :as w)
+
+;; UTF-8 of U+1F642, which this ASCII source spells as bytes.
+(def- face () -> str (w/raw (list 240 159 153 130)))
+
+;; UTF-8 of U+10FFFF, the last character XML allows.
+(def- max-char () -> str (w/raw (list 244 143 191 191)))
+
+;; Kind of each node, in order.
+(def- kinds ((xs (list x/XmlNode))) -> (list sym)
+  (if (null xs) nil (cons (x/xml-kind (car xs)) (kinds (cdr xs)))))
+
+;; Id attribute of each node, in order, or "" when it has none.
+(def- ids ((xs (list x/XmlNode))) -> (list str)
+  (if (null xs) nil (cons (match (x/xml-attr (car xs) "id") ((res/Some v) v) ((res/None) "")) (ids (cdr xs)))))
+
+;; Refusal of each input, in order.
+(def- errs ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (w/err (x/xml-parse (car xs))) (errs (cdr xs)))))
+
+;; The document above: canonical bytes first, then the DOM it came from. A literal
+;; tab, CR or LF in an attribute becomes a space, while the same character written
+;; as a reference survives, and CRLF and CR in text both become one LF.
+(def- canonical () -> str
+  (let* ((src (cat (w/raw (list 239 187 191))
+                "<?xml version='1.0' encoding=\"uTf-8\" standalone='yes'?>\r\n"
+                "<!--pre\rline--><?p \r\n leading  ?>"
+                "<root b=' \t\r\n \r\nx&#9;&#10;&#13;&lt;&amp;&quot;&apos;' a=\"\">"
+                "t\r\n\ru&amp;&#65;&#x1F642;&gt;&#xD;<![CDATA[&<\r\n]]><child />text<!--mid--><?q?></root ><?tail done?>"))
+         (d (w/must (x/xml-parse src))) (r (x/xmldoc-root d)) (attrs (x/xml-attrs r)))
+    (w/check "xml canonical dom"
+      (list (w/must (x/xml-format d)) (x/xml-kind r) (x/xml-name r)
+        (list (x/xmlattr-name (car attrs)) (x/xmlattr-name (car (cdr attrs))))
+        (x/xml-attr r "b") (x/xml-attr r "a") (x/xml-attr r "missing")
+        (kinds (x/xmldoc-before d)) (kinds (x/xml-children r)) (kinds (x/xmldoc-after d))
+        (x/xml-content (car (x/xmldoc-before d))) (x/xml-text r)
+        (x/xml-equal? d (w/must (x/xml-parse (w/must (x/xml-format d))))))
+      (list (cat "<!--pre\nline--><?p leading  ?><root b=\"     x&#x9;&#xA;&#xD;&lt;&amp;&quot;&apos;\" a=\"\">"
+              "t\n\nu&amp;A" (face) "&gt;&#xD;<![CDATA[&<\n]]><child/>text<!--mid--><?q?></root><?tail done?>")
+        'element (res/Some "root") (list "b" "a") (res/Some "     x\t\n\r<&\"'") (res/Some "") (res/None)
+        (list 'comment 'pi) (list 'text 'cdata 'element 'text 'comment 'pi) (list 'pi)
+        (res/Some "pre\nline") (cat "t\n\nu&A" (face) ">\r&<\ntext") t))))
+
+;; References at both ends of the Char range, a Fifth Edition name with a supplementary
+;; character, and the names that range still excludes.
+(def- unicode () -> str
+  (let* ((e-acute (w/raw (list 195 169))) (mid-dot (w/raw (list 194 183)))
+         (supp (w/raw (list 240 144 128 128))) (name (cat e-acute mid-dot supp))
+         (d (w/must (x/xml-parse (cat "<?xml-stylesheet?><" name ">&#00000000000000000065;&#x10FFFF;&lt;&apos;&quot;&#x9;</" name ">")))))
+    (w/check "xml entities and unicode names"
+      (list (w/must (x/xml-format d)) (x/xml-text (x/xmldoc-root d))
+        (errs (list (cat "<" mid-dot "bad/>") (cat "<" (max-char) "/>") "<x>&#xFFFE;</x>" "<x>&#65535;</x>"
+                    "<x>&#x110000;</x>" "<x>&#9999999999999999999999999;</x>" "<x>&#X41;</x>")))
+      (list (cat "<?xml-stylesheet?><" name ">A" (max-char) "&lt;&apos;&quot;\t</" name ">")
+        (cat "A" (max-char) "<'\"\t")
+        (list "xml: invalid element name" "xml: invalid element name" "xml: invalid character reference"
+              "xml: invalid character reference" "xml: invalid character reference"
+              "xml: invalid character reference" "xml: invalid character reference")))))
+
+;; Expanded name of a namespace element as (uri local).
+(def- expanded ((e x/XmlNsElem)) -> (list str)
+  (list (x/xmlname-uri (x/xmlnselem-name e)) (x/xmlname-local (x/xmlnselem-name e))))
+
+;; Expanded attributes as (uri local value) rows, in order.
+(def- ns-attrs ((xs (list x/XmlNsAttr))) -> (list (list str))
+  (if (null xs) nil
+    (cons (list (x/xmlname-uri (x/xmlnsattr-name (car xs))) (x/xmlname-local (x/xmlnsattr-name (car xs)))
+            (x/xmlnsattr-value (car xs))) (ns-attrs (cdr xs)))))
+
+;; A default namespace, a prefix shadowed and then restored, a default undeclared
+;; with xmlns='', and attributes, which never take the default namespace.
+(def- namespaces () -> str
+  (let* ((d (w/must (x/xml-parse (cat "<r p:a='1' a='2' xml:lang='en' xmlns='urn:d' xmlns:p='urn:p'>"
+                                   "<p:x xmlns:p='urn:local'><x xmlns=''/></p:x><p:x/><x/></r>"))))
+         (r (w/must (x/xml-resolve-ns d))) (kids (x/xmlnselem-children r))
+         (first (car kids)) (second (car (cdr kids))) (last (car (cdr (cdr kids)))))
+    (w/check "xml namespaces"
+      (list (expanded r) (ns-attrs (x/xmlnselem-attrs r)) (expanded first)
+        (expanded (car (x/xmlnselem-children first))) (expanded second) (expanded last)
+        (x/xml-name (x/xmlnselem-source second))
+        (w/err (x/xml-resolve-ns (w/must (x/xml-parse "<p:x/>"))))
+        (w/err (x/xml-resolve-ns (w/must (x/xml-parse "<r xmlns:p='u' xmlns:q='u' p:x='1' q:x='2'/>"))))
+        (w/err (x/xml-resolve-ns (w/must (x/xml-parse "<r:a:b/>"))))
+        (w/err (x/xml-resolve-ns (w/must (x/xml-parse "<r xmlns:p=''/>")))))
+      (list (list "urn:d" "r")
+        (list (list "urn:p" "a" "1") (list "" "a" "2") (list "http://www.w3.org/XML/1998/namespace" "lang" "en"))
+        (list "urn:local" "x") (list "" "x") (list "urn:p" "x") (list "urn:d" "x") (res/Some "p:x")
+        "xml: undeclared or reserved namespace prefix" "xml: duplicate expanded attribute"
+        "xml: invalid namespace-qualified name" "xml: invalid namespace declaration"))))
+
+;; Path queries anchored at the root, preorder search, and dropped comments,
+;; instructions and CDATA, which still get validated before the text coalesces.
+(def- queries () -> str
+  (let* ((d (w/must (x/xml-parse "<root><items><item id='1'><item id='nested'/></item><other/><item id='2'/></items><item id='3'/></root>")))
+         (o (x/xml-opts 1024 16 40 8 nil nil nil))
+         (bare (w/must (x/xml-parse-opts "<!--pre--><a>left<!--x--><![CDATA[]]><?p?><![CDATA[<&]]>right</a><!--post-->" o))))
+    (w/check "xml queries and dropped nodes"
+      (list (ids (x/xml-find-all d "item")) (ids (x/xml-find-path d (list "root" "items" "item")))
+        (len (x/xml-find-all d "root")) (x/xml-find-path d (list "items" "item")) (x/xml-find-path d nil)
+        (w/must (x/xml-format bare)) (len (x/xmldoc-before bare)) (len (x/xmldoc-after bare))
+        (w/err (x/xml-parse-opts "<a><!--a--b--></a>" o)) (w/err (x/xml-parse-opts "<?xML?><a/>" o)))
+      (list (list "1" "nested" "2" "3") (list "1" "2") 1 nil nil "<a>left&lt;&amp;right</a>" 0 0
+        "xml: invalid or unterminated comment" "xml: invalid or reserved PI target"))))
+
+;; Distinct attribute names a1 to an, for the attribute ceiling.
+(def- many-attrs ((n i64) (out str)) -> str
+  (if (fx= n 0) out (many-attrs (fx- n 1) (cat out " a" (str n) "=''"))))
+
+;; Every budget at its exact edge and one step past it. The ceilings are the hard
+;; ones, so a huge request clamps to depth 256 and 256 attributes rather than widening.
+;; All four ceilings are the library's own resource caps, not XML limits: 64 MiB
+;; of input, 256 depth, 500,000 nodes and 256 attributes. Nothing allocates the
+;; 500,000-node or 64 MiB budget when it is merely requested; xml-opts clamps every
+;; request to the ceiling, and the default options carry the ceilings themselves,
+;; so a document nested at the full depth parses under them at once.
+(def- limits () -> str
+  (let* ((hi (x/xml-opts 4611686018427387904 4611686018427387904 4611686018427387904 4611686018427387904 t t t))
+         (nest (cat (w/rep "<a>" 255) "<a/>" (w/rep "</a>" 255))))
+    (w/check "xml limits at and over"
+      (list (w/err (x/xml-parse-opts "<a></a>" (x/xml-opts 7 1 1 0 t t t)))
+        (w/err (x/xml-parse-opts " <a></a>" (x/xml-opts 7 1 1 0 t t t)))
+        (w/err (x/xml-parse-opts "<a>x</a>" (x/xml-opts 90 8 1 8 t t t)))
+        (w/err (x/xml-parse-opts "<a/><!--d-->" (x/xml-opts 90 8 1 8 nil nil nil)))
+        (w/err (x/xml-parse-opts "<a x=''/>" (x/xml-opts 90 8 8 0 t t t)))
+        (w/err (x/xml-parse-opts "<a><b/></a>" (x/xml-opts 90 1 8 8 t t t)))
+        (len (w/must (x/xml-format (w/must (x/xml-parse-opts nest hi)))))
+        (w/err (x/xml-parse-opts (cat "<r>" nest "</r>") hi))
+        (len (x/xml-attrs (x/xmldoc-root (w/must (x/xml-parse-opts (cat "<a" (many-attrs 256 "") "/>") hi)))))
+        (w/err (x/xml-parse-opts (cat "<a" (many-attrs 257 "") "/>") hi))
+        (w/err (x/xml-parse-opts "<a/>" (x/xml-opts -5 1 1 1 t t t)))
+        (len (w/must (x/xml-format (w/must (x/xml-parse-opts nest (x/xml-opts 67108864 256 500000 256 t t t)))))))
+      (list "accepted" "xml: input exceeds max-bytes" "xml: input exceeds max-nodes"
+        "xml: input exceeds max-nodes" "xml: element exceeds max-attrs" "xml: input exceeds max-depth"
+        1789 "xml: input exceeds max-depth" 256 "xml: element exceeds max-attrs" "xml: input exceeds max-bytes"
+        1789))))
+
+;; The refusals that matter, each with its own diagnostic: a DOCTYPE, which is how
+;; entity expansion attacks start, duplicate attributes, forbidden characters and
+;; UTF-8 that a lenient decoder would repair into something else.
+(def- malformed () -> str
+  (w/check "xml malformed refusals"
+    (errs (list "" "<a>" "<a></b>" "<a><b></a></b>" "<a x='1' x='2'/>" "<!DOCTYPE a><a/>" "<a>]]></a>"
+            "<x>&#0;</x>" "<x>&#xD800;</x>" "<x>&#31;</x>" "<x>&undefined;</x>" "<a/><b/>" "<9a/>"
+            "<?xML?><a/>" "<a><!--x--y--></a>" "<?xml version='2.0'?><a/>"
+            "<?xml version='1.0' encoding='ASCII'?><a/>" "<a x='<'/>" "<a x=1/>"
+            (cat "<x>" (w/raw (list 192 128)) "</x>") (cat "<x>" (w/raw (list 237 160 128)) "</x>")
+            (cat "<x>" (w/raw (list 11)) "</x>") (cat "<x>" (w/raw (list 239 191 190)) "</x>")
+            (cat "<x>" (w/raw (list 226)) "</x>") (cat "<x a='" (w/raw (list 244 144 128 128)) "'/>")))
+    (list "xml: expected a root element" "xml: missing closing tag" "xml: mismatched or malformed closing tag"
+      "xml: mismatched or malformed closing tag" "xml: duplicate attribute" "xml: DOCTYPE declarations are disallowed"
+      "xml: literal ]]> is forbidden in text" "xml: invalid character reference" "xml: invalid character reference"
+      "xml: invalid character reference" "xml: unknown or unterminated entity reference"
+      "xml: trailing content after root element" "xml: invalid element name" "xml: invalid or reserved PI target"
+      "xml: invalid or unterminated comment" "xml: invalid XML declaration (expected version 1.x and UTF-8)"
+      "xml: invalid XML declaration (expected version 1.x and UTF-8)" "xml: literal < is forbidden in an attribute"
+      "xml: expected quoted attribute value" "xml: invalid UTF-8 or XML character" "xml: invalid UTF-8 or XML character"
+      "xml: invalid UTF-8 or XML character" "xml: invalid UTF-8 or XML character" "xml: invalid UTF-8 or XML character"
+      "xml: invalid UTF-8 or XML character")))
+
+;; Every XML claim, in order.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (canonical) (unicode) (namespaces) (queries) (limits) (malformed))))

@@ -1,0 +1,160 @@
+;;; IP addresses and CIDR algebra for win64_formats_parsers_parity_test.aln.
+;;; Windows and Linux have historically disagreed about address text, so this
+;;; program pins the RFC 5952 spelling, the IANA special-purpose registries and
+;;; the routing answers rather than asking each system what it thinks.
+
+(import cidr :as c)
+(import result :as res)
+(import fp_show :as w)
+
+;; Address that must parse.
+(def- ip ((s str)) -> c/IpAddr (w/must (c/ip-parse s)))
+
+;; Network that must parse.
+(def- net ((s str)) -> c/Cidr (w/must (c/cidr-parse s)))
+
+;; Canonical spelling of each address.
+(def- fmts ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (c/ip-format (ip (car xs))) (fmts (cdr xs)))))
+
+;; Canonical spelling of each network.
+(def- cf ((xs (list c/Cidr))) -> (list str)
+  (if (null xs) nil (cons (c/cidr-format (car xs)) (cf (cdr xs)))))
+
+;; Refusal of each address.
+(def- errs ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (w/err (c/ip-parse (car xs))) (errs (cdr xs)))))
+
+;; Refusal of each network.
+(def- cerrs ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (w/err (c/cidr-parse (car xs))) (cerrs (cdr xs)))))
+
+;; IANA class of each address.
+(def- classes ((xs (list str))) -> (list any)
+  (if (null xs) nil (cons (c/ip-classify (ip (car xs))) (classes (cdr xs)))))
+
+;; RFC 5952: the longest zero run wins, the first one wins a tie, a single zero
+;; never compresses, and only an IPv4-mapped address keeps dotted text.
+(def- spelling () -> str
+  (let ((a (ip "2001:db8::1")))
+    (w/check "cidr address spelling"
+      (list (fmts (list "::" "::1" "2001:0DB8:0000:0000:0000:ff00:0042:8329" "2001:db8:0:1:1:1:1:1"
+                    "2001:0:0:1:0:0:0:1" "2001:0:0:1:1:0:0:1" "::ffff:192.0.2.1" "::ffff:0:0"
+                    "fe80::1ff:fe23:4567:890a" "ff02::1" "1:2:3:4:5:6:7:8" "::1.2.3.4" "0.0.0.0" "255.255.255.255"))
+        (list (c/ipaddr-width a) (c/ipaddr-w0 a) (c/ipaddr-w1 a) (c/ipaddr-w2 a) (c/ipaddr-w3 a))
+        (c/ip-format (c/ip-unwrap-mapped (ip "::ffff:192.0.2.1")))
+        (c/ip-format (c/ip-unwrap-mapped (ip "2001:db8::1")))
+        (c/ip-format (w/must (c/ipv4 3221225985))) (w/err (c/ipv4 4294967296)) (w/err (c/ipv4 -1)))
+      (list (list "::" "::1" "2001:db8::ff00:42:8329" "2001:db8:0:1:1:1:1:1" "2001:0:0:1::1"
+              "2001::1:1:0:0:1" "::ffff:192.0.2.1" "::ffff:0.0.0.0" "fe80::1ff:fe23:4567:890a"
+              "ff02::1" "1:2:3:4:5:6:7:8" "::102:304" "0.0.0.0" "255.255.255.255")
+        (list 128 536939960 0 0 1) "192.0.2.1" "2001:db8::1" "192.0.2.1"
+        "cidr: expected an unsigned IPv4 word" "cidr: expected an unsigned IPv4 word"))))
+
+;; Containment at both edges of a block, a default route in each family, and no
+;; answer at all across families. The cross-family cases use default routes on
+;; purpose, because a /0 prefix matches every address and the family check is
+;; therefore the only thing that can turn them away. A /128 is the last valid
+;; IPv6 prefix: it holds exactly its address and nothing else.
+(def- containment () -> str
+  (w/check "cidr containment"
+    (list (c/cidr-contains-ip? (net "192.0.2.0/24") (ip "192.0.2.0"))
+      (c/cidr-contains-ip? (net "192.0.2.0/24") (ip "192.0.2.255"))
+      (c/cidr-contains-ip? (net "192.0.2.0/24") (ip "192.0.3.0"))
+      (c/cidr-contains-ip? (net "0.0.0.0/0") (ip "255.255.255.255"))
+      (c/cidr-contains-ip? (net "::/0") (ip "ffff::1"))
+      (c/cidr-contains-ip? (net "0.0.0.0/0") (ip "::1"))
+      (c/cidr-contains-ip? (net "::/0") (ip "127.0.0.1"))
+      (c/cidr-contains-ip? (net "2001:db8::/32") (ip "2001:db8:ffff::1"))
+      (c/cidr-contains-ip? (net "2001:db8::/32") (ip "2001:db9::1"))
+      (c/cidr-format (net "2001:db8::1/128"))
+      (c/cidr-contains-ip? (net "2001:db8::1/128") (ip "2001:db8::1"))
+      (c/cidr-contains-ip? (net "2001:db8::1/128") (ip "2001:db8::2"))
+      (c/cidr-contains-cidr? (net "192.0.2.0/24") (net "192.0.2.128/25"))
+      (c/cidr-contains-cidr? (net "192.0.2.128/25") (net "192.0.2.0/24"))
+      (c/cidr-overlaps? (net "192.0.2.0/25") (net "192.0.2.128/25"))
+      (c/cidr-overlaps? (net "192.0.2.0/24") (net "192.0.2.255/32"))
+      (c/cidr-contains-cidr? (net "0.0.0.0/0") (net "::/0"))
+      (c/cidr-overlaps? (net "0.0.0.0/0") (net "::/0"))
+      (c/cidr-overlaps? (net "::/0") (net "0.0.0.0/0")))
+    (list t t nil t t nil nil t nil "2001:db8::1/128" t nil t nil nil t nil nil nil)))
+
+;; Splitting, joining, cutting a hole and collapsing a set that arrives out of
+;; order with a redundant member. Host bits mask away unless strict parsing asks,
+;; and a split may add exactly 16 bits while 17 bits is one bit too many. The
+;; 65,536-subnet ceiling is the library's own cap on cidr-subnets, not a standard
+;; limit: exactly 65,536 subnets fit and one more bit, which would make 131,072,
+;; is refused.
+(def- algebra () -> str
+  (w/check "cidr algebra"
+    (list (cf (w/must (c/cidr-subnets (net "192.0.2.0/24") 26)))
+      (c/cidr-format (w/must (c/cidr-supernet (net "192.0.2.128/25") 24)))
+      (cf (c/cidr-exclude (net "192.0.2.0/24") (net "192.0.2.64/26")))
+      (cf (c/cidr-exclude (net "192.0.2.0/24") (net "192.0.2.0/24")))
+      (cf (w/must (c/cidr-collapse (list (net "192.0.2.128/25") (net "192.0.2.0/25")
+                                      (net "198.51.100.0/24") (net "192.0.2.0/26")))))
+      (c/ip-format (c/cidr-network (net "192.0.2.129/25")))
+      (c/ip-format (w/must (c/cidr-broadcast (net "192.0.2.0/24"))))
+      (w/err (c/cidr-broadcast (net "2001:db8::/32")))
+      (c/cidr-format (net "192.0.2.129/25")) (w/err (c/cidr-parse-strict "192.0.2.129/25"))
+      (cf (w/must (c/cidr-subnets (net "2001:db8::/126") 128)))
+      (w/err (c/cidr-subnets (net "192.0.2.0/24") 23))
+      (len (w/must (c/cidr-subnets (net "0.0.0.0/0") 16)))
+      (w/err (c/cidr-subnets (net "0.0.0.0/0") 17))
+      (w/err (c/cidr-supernet (net "192.0.2.0/24") 25))
+      (len (w/must (c/cidr-subnets (net "192.0.2.0/24") 24))))
+    (list (list "192.0.2.0/26" "192.0.2.64/26" "192.0.2.128/26" "192.0.2.192/26") "192.0.2.0/24"
+      (list "192.0.2.0/26" "192.0.2.128/25") nil (list "192.0.2.0/24" "198.51.100.0/24")
+      "192.0.2.128" "192.0.2.255" "cidr: IPv6 has no broadcast address" "192.0.2.128/25"
+      "cidr: nonzero host bits" (list "2001:db8::/128" "2001:db8::1/128" "2001:db8::2/128" "2001:db8::3/128")
+      "cidr: invalid subnet prefix length" 65536 "cidr: too many subnets (limit 65536)"
+      "cidr: invalid supernet prefix length" 1)))
+
+;; Longest prefix wins in the trie and in the compiled table, deleting a route
+;; falls back to its parent, and the old trie keeps its answers.
+(def- routing () -> str
+  (let* ((t1 (c/lpm-insert (c/lpm-insert (c/lpm-insert (c/lpm-insert (c/lpm-empty)
+                              (net "0.0.0.0/0") 1) (net "192.0.2.0/24") 2) (net "192.0.2.128/25") 3)
+               (net "2001:db8::/32") 4))
+         (t2 (c/lpm-delete t1 (net "192.0.2.128/25"))) (f (c/lpm-compile-i64 t1 -1)))
+    (w/check "cidr longest prefix routing"
+      (list (c/lpm-size t1) (c/lpm-lookup t1 (ip "192.0.2.200")) (c/lpm-lookup t1 (ip "192.0.2.1"))
+        (c/lpm-lookup t1 (ip "8.8.8.8")) (c/lpm-lookup t1 (ip "2001:db8::1")) (c/lpm-lookup t1 (ip "2600::1"))
+        (c/lpm-size t2) (c/lpm-lookup t2 (ip "192.0.2.200")) (c/lpm-lookup t1 (ip "192.0.2.200"))
+        (c/lpm-flat-lookup-v4 f (c/ipaddr-w0 (ip "192.0.2.200")))
+        (c/lpm-flat-lookup-v4 f (c/ipaddr-w0 (ip "8.8.8.8")))
+        (c/lpm-lookup (c/lpm-insert t1 (net "192.0.2.0/24") 9) (ip "192.0.2.1")))
+      (list 4 (res/Some 3) (res/Some 2) (res/Some 1) (res/Some 4) (res/None) 3 (res/Some 2) (res/Some 3)
+        3 1 (res/Some 9)))))
+
+;; The special-purpose registries, including the edges where private space ends.
+(def- classification () -> str
+  (w/check "cidr address classes"
+    (list (classes (list "8.8.8.8" "10.0.0.1" "172.16.0.1" "172.31.255.255" "172.32.0.1" "192.168.1.1"
+                     "127.0.0.1" "169.254.1.1" "224.0.0.1" "0.0.0.0" "192.0.2.1" "198.51.100.1"
+                     "203.0.113.1" "100.64.0.1" "255.255.255.255" "::1" "::" "fe80::1" "ff02::1"
+                     "2001:db8::1" "fd00::1" "2600::1"))
+      (c/ip-is-global? (ip "8.8.8.8")) (c/ip-is-global? (ip "192.168.1.1"))
+      (c/ip-is-private? (ip "fd00::1")) (c/ip-is-loopback? (ip "::1"))
+      (c/ip-is-link-local? (ip "fe80::1")) (c/ip-is-multicast? (ip "ff02::1"))
+      (c/ip-is-unspecified? (ip "::")))
+    (list (list 'global 'private 'private 'private 'global 'private 'loopback 'link-local 'multicast
+            'unspecified 'documentation 'documentation 'documentation 'shared 'broadcast 'loopback
+            'unspecified 'link-local 'multicast 'documentation 'private 'global)
+      t nil t t t t t)))
+
+;; Text that other parsers have accepted by accident: leading zeros, a zone, a
+;; second ::, a short dotted form, and prefixes one bit past each family.
+(def- malformed () -> str
+  (let ((v4 "cidr: invalid IPv4 address") (v6 "cidr: invalid IPv6 address") (p "cidr: invalid prefix length"))
+    (w/check "cidr malformed refusals"
+      (list (errs (list "256.0.0.1" "01.2.3.4" "1.2.3" "1.2.3.4.5" "1.2.3.-1" "1.2.3.4 " "1::2::3"
+                    "12345::" "gggg::" "1:2:3:4:5:6:7:8:9" "fe80::1%eth0" "::ffff:256.0.0.1" ":" ""
+                    "1.2.3.4/24" "0x1.2.3.4"))
+        (cerrs (list "192.0.2.0/33" "2001:db8::/129" "192.0.2.0/-1" "192.0.2.0" "192.0.2.0/024" "192.0.2.0/24/1")))
+      (list (list v4 v4 v4 v4 v4 v4 v6 v6 v6 v6 v6 v6 v6 v4 v4 v4)
+        (list p p p "cidr: expected address/prefix" p p)))))
+
+;; Every addressing claim, in order.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (spelling) (containment) (algebra) (routing) (classification) (malformed))))

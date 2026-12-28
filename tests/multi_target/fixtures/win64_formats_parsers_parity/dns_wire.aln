@@ -1,0 +1,297 @@
+;;; DNS wire format for win64_formats_parsers_parity_test.aln.
+;;; Every message here is laid out by hand from RFC 1035, 3596, 4034, 6891 and
+;;; 8484, so the codec can not pass by agreeing with its own encoder. The checked
+;;; validator has its own suite, while this one covers the full message model.
+
+(import dns :as d)
+(import result :as res)
+(import fp_show :as w)
+
+;; x with chunk written over the bytes from off on.
+(def- splice ((x str) (off i64) (chunk str)) -> str
+  (cat (sub x 0 off) chunk (sub x (fx+ off (len chunk)) (len x))))
+
+;; Query 0x1234 for www.example.com, recursion desired, one A question.
+(def- query-bytes () -> str
+  (w/unhex "12340100000100000000000003777777076578616d706c6503636f6d0000010001"))
+
+;; Response for example.com: an A, an MX whose exchange compresses against the
+;; question, a two-string TXT, and an OPT offering 1232 bytes with DNSSEC wanted.
+(def- response-bytes () -> str
+  (w/unhex (cat "123481800001000300000001076578616d706c6503636f6d0000010001"
+             "c00c000100010000012c0004c0000201c00c000f00010000012c0009000a046d61696cc00c"
+             "c00c001000010000003c000c0568656c6c6f05776f726c6400002904d0000080000000")))
+
+;; Header fields in wire order.
+(def- header ((m d/DnsMessage)) -> (list any)
+  (let ((h (d/dnsmessage-header m)))
+    (list (d/dnsheader-id h) (d/dnsheader-qr h) (d/dnsheader-opcode h) (d/dnsheader-aa h)
+      (d/dnsheader-tc h) (d/dnsheader-rd h) (d/dnsheader-ra h) (d/dnsheader-rcode h)
+      (d/dnsheader-qdcount h) (d/dnsheader-ancount h) (d/dnsheader-nscount h) (d/dnsheader-arcount h))))
+
+;; One record as plain values, with names in presentation form.
+(def- rr ((r d/DnsRR)) -> (list any)
+  (list (d/dns-name-format (d/dnsrr-name r)) (d/dnsrr-rtype r) (d/dnsrr-rclass r) (d/dnsrr-ttl r)
+    (match (d/dnsrr-rdata r)
+      ((d/DnsA a) (list 'a (w/must (d/dns-ipv4-format a))))
+      ((d/DnsAAAA a) (list 'aaaa (w/must (d/dns-ipv6-format a))))
+      ((d/DnsMX p e) (list 'mx p (d/dns-name-format e)))
+      ((d/DnsTXT xs) (list 'txt xs))
+      ((d/DnsSRV p wt port target) (list 'srv p wt port (d/dns-name-format target)))
+      ((d/DnsCAA f tag v) (list 'caa f tag v))
+      ((d/DnsSOA mn rn serial refresh retry expire minimum)
+       (list 'soa (d/dns-name-format mn) (d/dns-name-format rn) serial refresh retry expire minimum))
+      ((d/DnsOPT udp ext ver ok z opts) (list 'opt udp ext ver ok z (len opts)))
+      (_ (list 'other)))))
+
+;; Records of a section, in wire order.
+(def- rrs ((xs (list d/DnsRR))) -> (list (list any))
+  (if (null xs) nil (cons (rr (car xs)) (rrs (cdr xs)))))
+
+;; Refusal of each message.
+(def- errs ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (w/err (d/dns-decode (car xs))) (errs (cdr xs)))))
+
+;; The hand-laid query parses field for field, re-encodes to the same bytes, and
+;; matches the query the constructors build for the same question.
+(def- query () -> str
+  (let* ((m (w/must (d/dns-decode (query-bytes)))) (q (car (d/dnsmessage-questions m))))
+    (w/check "dns query wire"
+      (list (header m) (d/dns-name-format (d/dnsquestion-name q)) (d/dnsquestion-qtype q)
+        (d/dnsquestion-qclass q) (d/dns-name-labels (d/dnsquestion-name q))
+        (w/hex (w/must (d/dns-encode m)))
+        (w/hex (w/must (d/dns-encode (w/must (d/dns-make-query 4660 "www.example.com" (d/dns-type-a) (d/dns-class-in))))))
+        (list (d/dns-type-name 1) (d/dns-type-name 257) (d/dns-type-name 999) (d/dns-class-name 1)
+          (d/dns-rcode-name 3) (d/dns-rcode-name 16)))
+      (list (list 4660 nil 0 nil nil t nil 0 1 0 0 0) "www.example.com." 1 1 (list "www" "example" "com")
+        "12340100000100000000000003777777076578616d706c6503636f6d0000010001"
+        "12340100000100000000000003777777076578616d706c6503636f6d0000010001"
+        (list "A" "CAA" "TYPE999" "IN" "NXDOMAIN" "BADVERS")))))
+
+;; Compression pointers in owner names and inside MX data, plus EDNS0 read as its
+;; own fields rather than as a class and a TTL.
+(def- response () -> str
+  (let ((m (w/must (d/dns-decode (response-bytes)))))
+    (w/check "dns compressed response"
+      (list (header m) (rrs (d/dnsmessage-answers m)) (rrs (d/dnsmessage-additionals m))
+        (d/dns-edns-rcode m) (w/hex (w/must (d/dns-encode-compressed m))))
+      (list (list 4660 t 0 nil nil t t 0 1 3 0 1)
+        (list (list "example.com." 1 1 300 (list 'a "192.0.2.1"))
+          (list "example.com." 15 1 300 (list 'mx 10 "mail.example.com."))
+          (list "example.com." 16 1 60 (list 'txt (list "hello" "world"))))
+        (list (list "." 41 1232 32768 (list 'opt 1232 0 0 t 0 0))) 0
+        (w/hex (response-bytes))))))
+
+;; SOA in the authority section, then SRV, AAAA and CAA. The CAA owner points
+;; into the middle of the question, which is where a sloppy pointer reader drifts.
+(def- records () -> str
+  (let* ((soa (w/must (d/dns-decode (w/unhex (cat "000784000001000000010000076578616d706c6503636f6d0000060001"
+                                               "c00c0006000100000e100026026e73c00c0a686f73746d6173746572c00c"
+                                               "78c42e3100001c2000000e100012750000000e10")))))
+         (srv (w/must (d/dns-decode (w/unhex (cat "000981800001000300000000045f736970045f746370076578616d706c6503636f6d0000210001"
+                                               "c00c0021000100000e100017000a003c13c403736970076578616d706c6503636f6d00"
+                                               "03736970076578616d706c6503636f6d00001c000100000e100010"
+                                               "20010db8000000000000000000000001"
+                                               "c0160101000100000e1000150005697373756563612e6578616d706c652e6e6574"))))))
+    (w/check "dns record varieties"
+      (list (rrs (d/dnsmessage-authorities soa)) (rrs (d/dnsmessage-answers srv))
+        (w/err (d/dns-rdata-mx -1 "mail.example.com")) (w/err (d/dns-rdata-caa 0 "bad-tag" "ca.org"))
+        (w/err (d/dns-rdata-txt nil)))
+      (list (list (list "example.com." 6 1 3600
+                    (list 'soa "ns.example.com." "hostmaster.example.com." 2026122801 7200 3600 1209600 3600)))
+        (list (list "_sip._tcp.example.com." 33 1 3600 (list 'srv 10 60 5060 "sip.example.com."))
+          (list "sip.example.com." 28 1 3600 (list 'aaaa "2001:db8::1"))
+          (list "example.com." 257 1 3600 (list 'caa 0 "issue" "ca.example.net")))
+        "dns: MX preference must be an exact integer in 0..65535" "dns: invalid CAA tag 'bad-tag'"
+        "dns: TXT RDATA requires at least one string"))))
+
+;; Comparison of each name with the next in the RFC 4034 section 6.1 vector.
+(def- order ((xs (list str))) -> (list i64)
+  (if (or (null xs) (null (cdr xs))) nil
+    (cons (d/dns-name-cmp (w/must (d/dns-name-parse (car xs))) (w/must (d/dns-name-parse (car (cdr xs)))))
+      (order (cdr xs)))))
+
+;; Escapes, case folding, canonical order, and the 63-byte label edge. The name
+;; cap is 255 wire bytes counting the root, so the encoding side takes a name of
+;; exactly 255 bytes through a whole message and refuses one of 256 however the
+;; caller spells it, whether the last label is plain, escaped or already split.
+(def- names () -> str
+  (let* ((n255 (cat (w/rep "a" 63) "." (w/rep "b" 63) "." (w/rep "c" 63) "." (w/rep "d" 61) "."))
+         (long (cat "dns: invalid domain name '" (w/rep "a" 63) "....': exceeds 255 wire bytes")))
+    (w/check "dns domain names"
+      (list (d/dns-name-format (w/must (d/dns-name-parse "a\\.b.c\\\\d.\\000\\032\\255.example.")))
+        (d/dns-name-equal? "WwW.ExAmPlE.CoM" "www.example.com.")
+        (d/dns-name-equal? "a\\.b.com" "a.b.com")
+        (d/dns-name-format (d/dns-name-canonical (w/must (d/dns-name-parse "WwW.Example.COM."))))
+        (order (list "example." "a.example." "yljkjljk.a.example." "Z.a.example." "zABC.a.EXAMPLE."
+                 "z.example." "\\001.z.example." "*.z.example." "\\200.z.example."))
+        (len (d/dns-name-wire (w/must (d/dns-name-parse (cat (w/rep "a" 63) ".com")))))
+        (list (d/dns-max-name-len) (len (d/dns-name-wire (w/must (d/dns-name-parse n255))))
+          (len (w/must (d/dns-encode (w/must (d/dns-make-query 1 n255 1 1))))))
+        (w/err (d/dns-name-parse (cat (w/rep "a" 63) "." (w/rep "b" 63) "." (w/rep "c" 63) "." (w/rep "d" 62) ".")))
+        (w/err (d/dns-name-parse (cat (w/rep "a" 63) "." (w/rep "b" 63) "." (w/rep "c" 63) "." (w/rep "d" 61) "\\..")))
+        (w/err (d/dns-name-from-labels (list (w/rep "a" 63) (w/rep "b" 63) (w/rep "c" 63) (w/rep "d" 62))))
+        (w/err (d/dns-name-parse (cat (w/rep "a" 64) ".com")))
+        (w/err (d/dns-name-parse "a..b")) (w/err (d/dns-name-parse "\\999"))
+        (d/dns-name-format (d/dns-root-name)) (w/hex (d/dns-name-wire (d/dns-root-name))))
+      (list "a\\.b.c\\\\d.\\000\\032\\255.example." t nil "www.example.com."
+        (list -1 -1 -1 -1 -1 -1 -1 -1) 69 (list 255 255 271) long long
+        "dns: domain name exceeds 255 wire bytes"
+        (cat "dns: invalid domain name '" (w/rep "a" 64) "...': label exceeds 63 bytes")
+        "dns: invalid domain name 'a..b': empty label"
+        "dns: invalid domain name '\\999': decimal escape exceeds 255" "." "00"))))
+
+;; Two-byte TCP framing with a stream of frames behind it, and the unpadded
+;; base64url of a DNS-over-HTTPS GET, whose id RFC 8484 wants at zero. The TCP
+;; frame payload limits are the library's own checks: 11 bytes is refused, 12
+;; frames, 65,535 frames, and 65,536 is refused.
+(def- transports () -> str
+  (let* ((framed (w/must (d/dns-frame-tcp (query-bytes))))
+         (stream (cat framed (w/must (d/dns-frame-tcp (response-bytes)))))
+         (all (w/must (d/dns-unframe-tcp-all stream)))
+         (doh (w/must (d/dns-doh-encode-get (w/must (d/dns-make-doh-query "www.example.com" 1 1))))))
+    (w/check "dns tcp and doh transports"
+      (list (w/hex framed) (len (car all)) (cdr all)
+        (w/hex (car (w/must (d/dns-unframe-tcp stream))))
+        (len (cdr (w/must (d/dns-unframe-tcp stream)))) doh (d/dns-doh-content-type)
+        (header (w/must (d/dns-doh-decode-get doh)))
+        (w/err (d/dns-unframe-tcp-exact (sub framed 0 20))) (w/err (d/dns-frame-tcp ""))
+        (w/err (d/dns-doh-decode-get "!!!")) (w/err (d/dns-doh-decode-get "EjQB"))
+        (w/err (d/dns-unframe-tcp-exact (cat (w/raw (list 0 11)) (w/rep "a" 11))))
+        (w/hex (w/must (d/dns-unframe-tcp-exact (w/must (d/dns-frame-tcp (w/rep "a" 12))))))
+        (len (w/must (d/dns-unframe-tcp-exact (w/must (d/dns-frame-tcp (w/rep "a" 65535))))))
+        (w/err (d/dns-frame-tcp (w/rep "a" 65536))))
+      (list (cat "0021" (w/hex (query-bytes))) 2 138 (w/hex (query-bytes)) 103 "AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB" "application/dns-message"
+        (list 0 nil 0 nil nil t nil 0 1 0 0 0) "dns: truncated TCP frame body"
+        "dns: TCP frame payload shorter than 12-byte DNS header" "dns: invalid DoH base64url character"
+        "dns: truncated header (need 12 bytes)" "dns: TCP frame shorter than 12-byte DNS header"
+        (w/rep "61" 12) 65535 "dns: TCP frame payload exceeds 65535 bytes"))))
+
+;; Compression pointer to a byte offset in the message.
+(def- ptr ((off i64)) -> str (w/raw (list (fx+ 192 (fxshr off 8)) (fxand off 255))))
+
+;; Answers numbered i to n, each 16 bytes. The first owner points at the question
+;; and every later owner points at the owner before it, so answer n takes n hops.
+(def- chain-recs ((i i64) (n i64) (acc str)) -> str
+  (if (fx> i n) acc
+    (chain-recs (fx+ i 1) n
+      (cat acc (ptr (if (fx= i 1) 12 (fx+ 19 (fx* (fx- i 2) 16)))) (w/unhex "000100010000003c0004c0000201")))))
+
+;; Response for a. whose last answer reaches its name in exactly n pointer hops.
+(def- chain ((n i64)) -> str
+  (cat (w/raw (list 18 52 129 128 0 1 (fxshr n 8) (fxand n 255) 0 0 0 0))
+    (w/unhex "01610000010001") (chain-recs 1 n "")))
+
+;; One label of the given text, as wire bytes.
+(def- lab ((s str)) -> str (cat (bytes-byte (len s)) s))
+
+;; Query whose question name is the wire bytes given, root and all.
+(def- named-query ((name str)) -> str
+  (cat (w/unhex "123401000001000000000000") name (w/unhex "00010001")))
+
+;; A name of 193 wire bytes: three 63-byte labels and the root. A label of 62 in
+;; front of it makes 256 through a compression pointer, and of 61 makes 255.
+(def- w193 () -> str
+  (cat (lab (w/rep "a" 63)) (lab (w/rep "b" 63)) (lab (w/rep "c" 63)) (bytes-byte 0)))
+
+;; Presentation form of that name.
+(def- qpres () -> str
+  (cat (w/rep "a" 63) "." (w/rep "b" 63) "." (w/rep "c" 63) "."))
+
+;; A header with the given answer count, qdcount zero, plus a question of w193.
+(def- one-q ((an i64)) -> str
+  (cat (w/unhex "123481800001") (w/raw (list (fxshr an 8) (fxand an 255) 0 0 0 0))
+       (w193) (w/unhex "00010001")))
+
+;; Names of 256 wire bytes reached only through a compression pointer, where an
+;; uncompressed 256-byte name would be refused earlier. Each wire is laid out by
+;; hand and each beside a 255-byte twin that must decode, so neither 255 nor 256
+;; can stand in for the other. The cases reach four different decoder checks: the
+;; QNAME pointer hit in an answer owner, the RDATA name fast path in an MX
+;; exchange, the single-hop pointer walker in an answer owner pointing at a
+;; 193-byte name stored in an earlier record, and the multi-hop pointer chain in
+;; an answer owner that reaches a 193-byte name through a label and a second
+;; pointer. The hop limit in the malformed suite is the library's own default of
+;; 16, not an RFC limit.
+(def- pointer-length () -> str
+  (let* ((hdr (one-q 1))
+         (a-tail (w/unhex "000100010000003c0004c0000201"))
+         (owner-256 (cat hdr (lab (w/rep "a" 62)) (w/unhex "c00c") a-tail))
+         (owner-255 (cat hdr (lab (w/rep "a" 61)) (w/unhex "c00c") a-tail))
+         (mx-256 (cat hdr (w/unhex "c00c") (w/unhex "000f00010000003c0043") (w/unhex "000a")
+                      (lab (w/rep "a" 62)) (w/unhex "c00c")))
+         (mx-255 (cat hdr (w/unhex "c00c") (w/unhex "000f00010000003c0042") (w/unhex "000a")
+                      (lab (w/rep "a" 61)) (w/unhex "c00c")))
+         (hdr2 (one-q 2))
+         (ex (cat (w/unhex "c00c") (w/unhex "000f00010000003c00c3") (w/unhex "000a") (w193)))
+         (hop-256 (cat hdr2 ex (lab (w/rep "a" 62)) (ptr 223) a-tail))
+         (hop-255 (cat hdr2 ex (lab (w/rep "a" 61)) (ptr 223) a-tail))
+         (raw1 (cat (bytes-byte 0) (w/unhex "006300010000003c0102") (w193) (lab (w/rep "a" 62)) (ptr 23)))
+         (chain-256 (cat (w/unhex "123481800000000200000000") raw1 (ptr 216) a-tail))
+         (raw2 (cat (bytes-byte 0) (w/unhex "006300010000003c0101") (w193) (lab (w/rep "a" 61)) (ptr 23)))
+         (chain-255 (cat (w/unhex "123481800000000200000000") raw2 (ptr 216) a-tail)))
+    (w/check "dns pointer name length"
+      (list (w/err (d/dns-decode owner-256)) (w/err (d/dns-decode owner-255))
+        (d/dns-name-format (d/dnsrr-name (car (d/dnsmessage-answers (w/must (d/dns-decode owner-255))))))
+        (w/err (d/dns-decode mx-256))
+        (rrs (d/dnsmessage-answers (w/must (d/dns-decode mx-255))))
+        (w/err (d/dns-decode hop-256))
+        (len (d/dnsmessage-answers (w/must (d/dns-decode hop-255))))
+        (w/err (d/dns-decode chain-256))
+        (len (d/dnsmessage-answers (w/must (d/dns-decode chain-255)))))
+      (list "dns: domain name exceeds 255 wire bytes" "accepted"
+        (cat (w/rep "a" 61) "." (qpres)) "dns: domain name exceeds 255 wire bytes"
+        (list (list (qpres) 15 1 60 (list 'mx 10 (cat (w/rep "a" 61) "." (qpres)))))
+        "dns: domain name exceeds 255 wire bytes" 2 "dns: domain name exceeds 255 wire bytes" 2))))
+
+;; Each budget at its exact edge and one past it, then the wire refusals. A cap of
+;; one question takes one question and refuses a valid message holding two, while
+;; the default hop budget takes a chain of 16 pointers and stops the same chain
+;; grown to 17, which a budget of 17 then accepts. Decoding takes a name of 255
+;; wire bytes and refuses 256, including labels that already fill the cap before
+;; a reserved byte the decoder should never reach. Pointer cycles, forward
+;; pointers, reserved labels and data whose length disagrees with its type follow.
+(def- malformed () -> str
+  (let* ((q (query-bytes)) (r (response-bytes)) (o (d/dns-default-opts))
+         (q2 (cat (splice q 4 (w/unhex "0002")) (w/unhex "01610000010001")))
+         (labels (cat (lab (w/rep "a" 63)) (lab (w/rep "b" 63)) (lab (w/rep "c" 63))))
+         (w255 (cat labels (lab (w/rep "d" 61)) (bytes-byte 0)))
+         (w256 (cat labels (lab (w/rep "d" 62)) (bytes-byte 0))))
+    (w/check "dns limits and malformed refusals"
+      (list (list (w/err (d/dns-decode-opts q (d/dnsopts-with-max-bytes o 33)))
+              (w/err (d/dns-decode-opts q (d/dnsopts-with-max-bytes o 32)))
+              (w/err (d/dns-decode-opts r (d/dnsopts-with-max-rrs o 4)))
+              (w/err (d/dns-decode-opts r (d/dnsopts-with-max-rrs o 3)))
+              (w/err (d/dns-decode-opts (cat q "x") (d/dnsopts-with-allow-trailing-bytes? o t)))
+              (w/err (d/dns-decode-opts q (d/dnsopts-with-max-name-bytes o 17)))
+              (w/err (d/dns-decode-opts q (d/dnsopts-with-max-name-bytes o 16))))
+        (list (w/err (d/dns-decode-opts q (d/dnsopts-with-max-questions o 1)))
+          (len (d/dnsmessage-questions (w/must (d/dns-decode q2))))
+          (w/err (d/dns-decode-opts q2 (d/dnsopts-with-max-questions o 1))))
+        (list (d/dnsopts-max-pointer-hops o) (len (d/dnsmessage-answers (w/must (d/dns-decode (chain 16)))))
+          (d/dns-name-format (d/dnsrr-name (car (reverse (d/dnsmessage-answers (w/must (d/dns-decode (chain 16))))))))
+          (w/err (d/dns-decode (chain 17)))
+          (w/err (d/dns-decode-opts (chain 17) (d/dnsopts-with-max-pointer-hops o 17))))
+        (list (len w255) (len w256)
+          (len (d/dns-name-wire (d/dnsquestion-name (car (d/dnsmessage-questions (w/must (d/dns-decode (named-query w255))))))))
+          (w/err (d/dns-decode (named-query w256)))
+          (w/err (d/dns-decode (named-query (cat (sub w256 0 255) (bytes-byte 128))))))
+        (errs (list "" (sub q 0 11) (sub q 0 32) (cat q "x") (splice r 29 (w/unhex "c01d"))
+                (splice r 29 (w/unhex "c030")) (splice r 29 (w/unhex "800c")) (splice r 29 (w/unhex "400c"))
+                (splice q 4 (w/unhex "0002")) (splice r 39 (w/unhex "0005")) (splice q 12 (bytes-byte 64))
+                (splice r 10 (w/unhex "0002")) (splice q 12 (w/unhex "c00c")))))
+      (list (list "accepted" "dns: message exceeds max-bytes"
+              "accepted" "dns: record count exceeds max-rrs" "accepted" "accepted"
+              "dns: total decompressed name bytes exceeds max-name-bytes")
+        (list "accepted" 2 "dns: question count exceeds max-questions")
+        (list 16 16 "a." "dns: compression pointer hop limit exceeded" "accepted")
+        (list 255 256 255 "dns: domain name exceeds 255 wire bytes" "dns: domain name exceeds 255 wire bytes")
+        (list "dns: truncated header (need 12 bytes)" "dns: truncated header (need 12 bytes)"
+          "dns: truncated question" "dns: trailing bytes after DNS message" "dns: compression pointer cycle"
+          "dns: forward compression pointer not allowed" "dns: reserved label type (0x40/0x80)"
+          "dns: reserved label type (0x40/0x80)" "dns: truncated domain name" "dns: A RDATA must be 4 bytes"
+          "dns: reserved label type (0x40/0x80)" "dns: truncated domain name" "dns: compression pointer cycle")))))
+
+;; Every DNS claim, in order.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (query) (response) (records) (names) (transports) (pointer-length) (malformed))))

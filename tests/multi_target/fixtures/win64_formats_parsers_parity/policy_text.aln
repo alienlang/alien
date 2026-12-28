@@ -1,0 +1,190 @@
+;;; Content Security Policy and download quarantine for the parity suite.
+;;; A header parser that fails open on one target is a security bug rather than
+;;; a formatting difference, so every claim here is a decision: allowed or not,
+;;; with the malformed and oversized policies all landing on the strict side.
+;;; Those decisions are this library's fail-closed policy, which is stricter than
+;;; generic Content Security Policy Level 3 and not a transcript of it. The library
+;;; drops wildcards, unsafe tokens, path-bearing hosts and cleartext hosts instead
+;;; of honoring them, denies scripts until script-src itself allows them even when
+;;; default-src would, confines data: to images, and turns an oversized header into
+;;; 'none' everywhere where a browser might keep the part it could read.
+
+(import browser.csp :as c)
+(import browser.sec_url :as u)
+(import fp_show :as w)
+
+;; Origin of a URL, through the same parser the policy uses for targets.
+(def- orig ((s str)) -> u/Origin
+  (u/safeurl-origin (w/must (u/sec-url-parse s (u/url-dev-policy)))))
+
+;; The document asking for each resource.
+(def- app () -> u/Origin (orig "https://app.example.com/"))
+
+;; Whether a policy header allows one resource for this document.
+(def- allow ((p str) (k i64) (url str)) -> bool
+  (c/csp-allows-resource? (c/csp-parse-header p) k (app) url "" ""))
+
+;; Summary of a policy that blocks scripts and framing and grants no permissions.
+(def- blocked-summary () -> str
+  (cat "{\"nosniff\":true,\"referrer_policy\":\"no-referrer\",\"script_blocked\":true,"
+    "\"frame_ancestors_none\":true,\"camera\":false,\"mic\":false,\"geo\":false,\"clipboard\":false}"))
+
+;; Sources and fallbacks: 'self' covers images but scripts stay denied until a
+;; script directive says otherwise, schemes work where they should, and the
+;; first directive of a name wins.
+(def- sources () -> str
+  (w/check "csp sources"
+    (list (allow "default-src 'self'" (c/RES-IMG) "https://app.example.com/a.png")
+      (allow "default-src 'self'" (c/RES-IMG) "https://cdn.example.com/a.png")
+      (allow "default-src 'self'" (c/RES-SCRIPT) "https://app.example.com/a.js")
+      (allow "script-src 'self'" (c/RES-SCRIPT) "https://app.example.com/a.js")
+      (allow "img-src https:" (c/RES-IMG) "https://cdn.example.com/a.png")
+      (allow "img-src data:" (c/RES-IMG) "data:image/png;base64,iVBORw0KGgo=")
+      (allow "img-src https://cdn.example.com" (c/RES-IMG) "https://cdn.example.com/a.png")
+      (allow "img-src https://cdn.example.com" (c/RES-IMG) "https://other.example.com/a.png")
+      (allow "IMG-SRC HTTPS:" (c/RES-IMG) "https://cdn.example.com/a.png")
+      (allow "img-src https:; img-src 'none'" (c/RES-IMG) "https://cdn.example.com/a.png")
+      (allow "" (c/RES-IMG) "https://app.example.com/a.png")
+      (allow "" (c/RES-SCRIPT) "https://app.example.com/a.js")
+      (allow "connect-src https://api.example.com" (c/RES-CONNECT) "https://api.example.com/v1")
+      (allow "default-src https:" (c/RES-CONNECT) "https://api.example.com/v1"))
+    (list t nil nil t t t t nil t t t nil t nil)))
+
+;; What the parser will not take as a source at all, plus 'none' absorbing the
+;; rest of its directive and a nonce that has to match exactly. The cleartext case
+;; asks for an image on purpose, and it is refused twice over: the parser runs
+;; each source through the strict URL policy, which rejects http outright, so the
+;; parsed policy already reads 'none', and the target check runs the resource URL
+;; through that same strict policy, so no http target is ever allowed in an img-src
+;; either. The first check below compares the parsed policies so that losing the
+;; parse-time ban fails, and the second uses an http document origin with img-src
+;; 'self' so that losing the target-time ban fails; neither ban can hide behind
+;; the other. The data case names data: in script-src itself and reads
+;; script_blocked back, since 'self' would turn a data URL away on its own.
+(def- refused-sources () -> str
+  (let ((p (c/csp-parse-header "script-src 'nonce-abc123'")))
+    (w/check "csp refused sources"
+      (list (allow "img-src *" (c/RES-IMG) "https://cdn.example.com/a.png")
+        (allow "script-src 'unsafe-inline'" (c/RES-SCRIPT) "https://app.example.com/a.js")
+        (allow "script-src 'unsafe-eval'" (c/RES-SCRIPT) "https://app.example.com/a.js")
+        (allow "img-src https://cdn.example.com/only/" (c/RES-IMG) "https://cdn.example.com/only/a.png")
+        (allow "img-src http://plain.example.com" (c/RES-IMG) "http://plain.example.com/a.png")
+        (equal (c/csp-parse-header "img-src http://plain.example.com") (c/csp-parse-header "img-src 'none'"))
+        (c/csp-allows-resource? (c/csp-parse-header "img-src 'self'") (c/RES-IMG)
+          (orig "http://plain.example.com/") "http://plain.example.com/a.png" "" "")
+        (allow "img-src 'none' https:" (c/RES-IMG) "https://cdn.example.com/a.png")
+        (allow "script-src data:" (c/RES-SCRIPT) "data:image/png;base64,iVBORw0KGgo=")
+        (c/csp-summary-json (c/csp-parse-header "script-src data:"))
+        (c/csp-allows-resource? p (c/RES-SCRIPT) (app) "https://app.example.com/a.js" "abc123" "")
+        (c/csp-allows-resource? p (c/RES-SCRIPT) (app) "https://app.example.com/a.js" "wrong" "")
+        (c/csp-allows-resource? p (c/RES-SCRIPT) (app) "https://app.example.com/a.js" "" ""))
+      (list nil nil nil nil nil t nil nil nil (blocked-summary) t nil nil))))
+;; Comma-joined policies and explicit intersection can only narrow, and the
+;; referrer policies that do not compare collapse to no-referrer.
+(def- intersection () -> str
+  (w/check "csp intersection"
+    (list (allow "img-src 'none', img-src https:" (c/RES-IMG) "https://cdn.example.com/a.png")
+      (allow "img-src https:, img-src https:" (c/RES-IMG) "https://cdn.example.com/a.png")
+      (c/csp-allows-resource? (c/csp-intersect (c/csp-parse-header "img-src https:")
+                                (c/csp-parse-header "img-src 'self'"))
+        (c/RES-IMG) (app) "https://cdn.example.com/a.png" "" "")
+      (c/csp-allows-framing? (c/csp-parse-header "frame-ancestors 'self'") (app) (app))
+      (c/csp-allows-framing? (c/csp-parse-header "frame-ancestors 'self'") (app) (orig "https://evil.example.com/"))
+      (c/csp-allows-framing? (c/csp-default-strict) (app) (app))
+      (c/csppolicy-referrer-policy (c/csp-intersect (c/csp-from-headers (map "Referrer-Policy" "same-origin"))
+                                      (c/csp-from-headers (map "Referrer-Policy" "strict-origin"))))
+      (c/csppolicy-referrer-policy (c/csp-intersect (c/csp-from-headers (map "Referrer-Policy" "strict-origin-when-cross-origin"))
+                                      (c/csp-from-headers (map "Referrer-Policy" "strict-origin")))))
+    (list nil t nil t nil nil "no-referrer" "strict-origin")))
+
+;; Response headers together: the CSP here allows the document to frame itself
+;; and X-Frame-Options is what takes that away, while the referrer
+;; loses its fragment and never travels down to plain HTTP, and nosniff holds
+;; each destination to its own media types.
+(def- headers () -> str
+  (let* ((csp "img-src https:; frame-ancestors 'self'")
+         (plain (c/csp-from-headers (map "Content-Security-Policy" csp)))
+         (p (c/csp-from-headers (map "Content-Security-Policy" csp "X-Frame-Options" "DENY"
+                                  "Referrer-Policy" "strict-origin")))
+         (same (c/csp-from-headers (map "Referrer-Policy" "same-origin"))) (strict (c/csp-default-strict)))
+    (w/check "csp response headers"
+      (list (c/csp-summary-json p) (c/csp-allows-framing? plain (app) (app)) (c/csp-allows-framing? p (app) (app))
+        (c/csp-referrer-for p (app) (orig "https://cdn.example.com/") "https://app.example.com/page?x=1#frag")
+        (c/csp-referrer-for p (app) (orig "http://plain.example.com/") "https://app.example.com/page")
+        (c/csp-referrer-for same (app) (app) "https://app.example.com/page?x=1#frag")
+        (c/csp-referrer-for same (app) (orig "https://cdn.example.com/") "https://app.example.com/page")
+        (list (c/csp-nosniff-mime-ok? strict (c/RES-SCRIPT) "text/javascript; charset=utf-8")
+          (c/csp-nosniff-mime-ok? strict (c/RES-SCRIPT) "text/html")
+          (c/csp-nosniff-mime-ok? strict (c/RES-STYLE) "text/css")
+          (c/csp-nosniff-mime-ok? strict (c/RES-IMG) "image/png")
+          (c/csp-nosniff-mime-ok? strict (c/RES-IMG) "text/html")
+          (c/csp-nosniff-mime-ok? strict 99 "image/png")))
+      (list (cat "{\"nosniff\":true,\"referrer_policy\":\"strict-origin\",\"script_blocked\":true,"
+              "\"frame_ancestors_none\":true,\"camera\":false,\"mic\":false,\"geo\":false,\"clipboard\":false}")
+        t nil "https://app.example.com/" "" "https://app.example.com/page?x=1" ""
+        (list t nil t t nil nil)))))
+
+;; Downloads: names lose their paths and their Windows device stems, a grant
+;; works once for the origin that minted it, and an executable does not get in
+;; by calling itself a picture. A two-byte grant takes two bytes and refuses three.
+;; The MIME type is refused on its own, too: a comma in it is not a MIME type,
+;; and an executable type is blocked even under an innocent name.
+(def- downloads () -> str
+  (let* ((o (app)) (g (c/download-ledger-mint (c/download-ledger-new) o 1024))
+         (r (w/must (c/download-ledger-stage (cdr g) (car g) o "../report.pdf" "application/pdf" "abc")))
+         (a (c/downloadledgeroutcome-artifact r))
+         (exec "ERR_DOWNLOAD_EXEC: executable MIME, extension, or binary header blocked in quarantine")
+         (two (c/downloadoutcome-artifact
+                (w/must (c/download-stage-quarantined (c/download-grant-new o 2) "x.pdf" "application/pdf" "ab")))))
+    (w/check "csp download quarantine"
+      (list (list (c/download-sanitize-filename "../../etc/passwd") (c/download-sanitize-filename "CON.txt")
+              (c/download-sanitize-filename "a b?.png") (c/download-sanitize-filename "report.pdf")
+              (c/download-sanitize-filename "C:\\windows\\evil.exe") (c/download-sanitize-filename ".hidden")
+              (c/download-sanitize-filename "trailing..."))
+        (c/downloadartifact-safe-name a) (w/hex (c/downloadartifact-sha256 a))
+        (c/downloadartifact-exec-allowed a)
+        (w/err (c/download-ledger-stage (c/downloadledgeroutcome-ledger r) (car g) o "x.pdf" "application/pdf" "abc"))
+        (w/err (c/download-ledger-stage (cdr g) (car g) (orig "https://evil.example.com/") "x.pdf" "application/pdf" "abc"))
+        (w/err (c/download-stage-quarantined (c/download-grant-new o 1024) "x.png" "image/png" (cat (bytes-byte 127) "ELF")))
+        (w/err (c/download-stage-quarantined (c/download-grant-new o 1024) "x.png" "image/png" "MZ...."))
+        (w/err (c/download-stage-quarantined (c/download-grant-new o 1024) "x.exe" "image/png" "abc"))
+        (w/err (c/download-stage-quarantined (c/download-grant-new o 1024) "x.pdf" "application/x-sh" "abc"))
+        (w/err (c/download-stage-quarantined (c/download-grant-new o 1024) "x.pdf" "application/pdf,foo" "abc"))
+        (c/downloadartifact-safe-name two)
+        (w/err (c/download-stage-quarantined (c/download-grant-new o 2) "x.pdf" "application/pdf" "abc")))
+      (list (list "passwd" "download.bin" "a_b_.png" "report.pdf" "evil.exe" "hidden" "trailing")
+        "report.pdf" "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" nil
+        "ERR_CAP_REPLAY: one-shot CAP_DOWNLOAD grant already consumed"
+        "ERR_ORIGIN: requesting origin does not match CAP_DOWNLOAD grant origin" exec exec exec exec
+        "ERR_DOWNLOAD_MIME: invalid characters in MIME type" "x.pdf"
+        "ERR_LIMIT: download payload exceeds grant max_bytes"))))
+
+;; Each cap at its exact edge and one past it, because a header this far inside
+;; a limit cannot tell a limit of 32 from one of 600. The cases run 32 and 33
+;; directives, 64 and 65 tokens counting the directive name, a header of 8,192
+;; and 8,193 bytes padded with spaces, then 16 and 17 comma-joined policies. The
+;; policy at the edge still allows the image, and one past it fails closed to
+;; 'none' everywhere rather than truncating into a policy nobody wrote. Each
+;; overflow is also asked for a same-origin image, because the library's
+;; default-strict fallback allows 'self' and would otherwise stand in for
+;; all-'none' everywhere the image came from another origin.
+(def- bounds () -> str
+  (let ((img "https://cdn.example.com/a.png") (same "https://app.example.com/a.png"))
+    (w/check "csp bounds fail closed"
+      (list (allow (cat "img-src https:" (w/rep "; x-src 'self'" 31)) (c/RES-IMG) img)
+        (allow (cat "img-src https:" (w/rep "; x-src 'self'" 32)) (c/RES-IMG) img)
+        (allow (cat "img-src" (w/rep " https:" 63)) (c/RES-IMG) img)
+        (allow (cat "img-src" (w/rep " https:" 64)) (c/RES-IMG) img)
+        (allow (cat "img-src https:" (w/rep " " 8178)) (c/RES-IMG) img)
+        (allow (cat "img-src https:" (w/rep " " 8179)) (c/RES-IMG) img)
+        (allow (cat "img-src https:" (w/rep ",img-src https:" 15)) (c/RES-IMG) img)
+        (allow (cat "img-src https:" (w/rep ",img-src https:" 16)) (c/RES-IMG) img)
+        (allow (cat "img-src https:" (w/rep "; x-src 'self'" 32)) (c/RES-IMG) same)
+        (allow (cat "img-src" (w/rep " https:" 64)) (c/RES-IMG) same)
+        (allow (cat "img-src https:" (w/rep " " 8179)) (c/RES-IMG) same)
+        (allow (cat "img-src https:" (w/rep ",img-src https:" 16)) (c/RES-IMG) same)
+        (c/csp-summary-json (c/csp-all-none)))
+      (list t nil t nil t nil t nil nil nil nil nil (blocked-summary)))))
+;; Every policy claim, in order.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (sources) (refused-sources) (intersection) (headers) (downloads) (bounds))))
