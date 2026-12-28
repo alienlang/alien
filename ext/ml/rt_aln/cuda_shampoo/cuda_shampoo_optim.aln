@@ -1,0 +1,176 @@
+;;; Pure-Alien AdamClippy and RowwiseAdagrad entry points for Phase-3 router/FFI wiring.
+(module cuda_shampoo_optim
+  (import cuda_shampoo_core :as c)
+  (import cuda_shampoo_math :as m)
+  (import cuda_shampoo :as sh)
+  (export adam rowwise optimizer-tags optimizer-dispatch)
+
+  ;; An absent optional tensor has a null device pointer in the C launch frame.
+  (def- address ((x (? c/Tensor))) -> int (if (null x) 0 (c/Tensor-address x)))
+  ;; Pairwise handle/range aliasing is refused even for read-only gradients.
+  (def- disjoint-all? ((xs (list c/Tensor))) -> bool
+    (if (null xs) t
+      (and (disjoint-one? (car xs) (cdr xs)) (disjoint-all? (cdr xs)))))
+  ;; Compare one resolved tensor against every later slot.
+  (def- disjoint-one? ((x c/Tensor) (xs (list c/Tensor))) -> bool
+    (or (null xs)
+        (and (not (= (c/Tensor-handle x) (c/Tensor-handle (car xs))))
+             (c/disjoint? (c/Tensor-address x) (c/Tensor-bytes x)
+                          (c/Tensor-address (car xs)) (c/Tensor-bytes (car xs)))
+             (disjoint-one? x (cdr xs)))))
+  ;; The caller's handle vector is ordered as the C FFI validation batch: w,g,m,v,shadow,v_max.
+  (def- adam-slots ((s sh/Session) (hs (vec int)) (i i64) (acc (list any))) -> (vec any)
+    (if (fx= i 6) (vec 0 (apply vec (reverse acc)))
+      (let* ((h (at hs i)) (x (sh/tensor-slot s h)) (code (sh/slot-code s x h (fx< i 4) (not (fx= i 1)))))
+        (if (= code 0) (adam-slots s hs (fx+ i 1) (cons x acc)) (vec code nil)))))
+  ;; Distinguish dtype from element-count and alias failures before writes.
+  (def- adam-slot-code ((slots (vec any))) -> int
+    (let* ((w (at slots 0)) (g (at slots 1)) (mm (at slots 2)) (v (at slots 3))
+           (shadow (at slots 4)) (vm (at slots 5)) (n (c/Tensor-count w)))
+      (cond
+        ((or (not (= (c/Tensor-dtype w) 0)) (> (c/Tensor-dtype g) 1)
+             (not (= (c/Tensor-dtype mm) 0)) (not (= (c/Tensor-dtype v) 0))
+             (and (not (null shadow)) (not (= (c/Tensor-dtype shadow) 1)))
+             (and (not (null vm)) (not (= (c/Tensor-dtype vm) 0)))) -8)
+        ((or (> n 4294967295) (not (= (c/Tensor-count g) n)) (not (= (c/Tensor-count mm) n)) (not (= (c/Tensor-count v) n))
+             (and (not (null shadow)) (not (= (c/Tensor-count shadow) n)))
+             (and (not (null vm)) (not (= (c/Tensor-count vm) n)))
+             (not (disjoint-all? (append (list w g mm v) (if (null shadow) nil (list shadow)) (if (null vm) nil (list vm)))))) -1)
+        (t 0))))
+  ;; Replace a tensor value without changing its checked wire backing or identity.
+  (def- replace-values ((s sh/Session) (x c/Tensor) (values (vec f64))) -> sh/Session
+    (sh/session-add-tensor s (c/make-Tensor (c/Tensor-handle x) (c/Tensor-session-id x)
+                              (c/Tensor-address x) (c/Tensor-bytes x) (c/Tensor-count x)
+                              (c/Tensor-dtype x) (c/Tensor-gpu x) (c/Tensor-flags x) values)))
+  ;; Read no optimizer arguments until the session owner and live capture guard pass.
+  (def (adam d !e :where (sh/CudaDriver d !e)) ((s sh/Session) (driver d) (owner int) (hs any) (wire any) (v3 bool)) -> (sh/Out d) !e
+    (let ((out (sh/enter s driver owner)))
+      (cond
+        ((not (= (sh/Out-code out) 0)) out)
+        ((not (and (vecp hs) (= (len hs) 6)
+                   (integerp (at hs 0)) (integerp (at hs 1)) (integerp (at hs 2))
+                   (integerp (at hs 3)) (integerp (at hs 4)) (integerp (at hs 5))))
+         (sh/make-Out s (sh/Out-driver out) -1 nil))
+        (t
+         (let* ((a (c/decode-adam wire v3)) (resolved (adam-slots s hs 0 nil))
+                (slots (at resolved 1)) (code (if (= (at resolved 0) 0) (adam-slot-code slots) (at resolved 0))))
+           (cond ((not (= code 0)) (sh/make-Out s (sh/Out-driver out) code nil))
+                 ((or (null a) (not (c/adam-valid? a))) (sh/make-Out s (sh/Out-driver out) -1 nil))
+                 (t (adam-valid out slots a))))))))
+  ;; V1 and unflagged V3 share sh_adam; tensorwise V3 uses the C reduction layout.
+  (def- (gpu-adam d !e :where (sh/CudaDriver d !e))
+        ((out (sh/Out d)) (slots (vec any)) (a c/Adam)) -> (sh/Out d) !e
+    (let* ((ready (sh/ensure-module out)) (w (at slots 0)) (g (at slots 1))
+           (wp (sh/u64 (address w))) (gp (sh/u64 (address g)))
+           (mp (sh/u64 (address (at slots 2)))) (vp (sh/u64 (address (at slots 3))))
+           (shadow (sh/u64 (address (at slots 4)))) (vm (sh/u64 (address (at slots 5))))
+           (n (c/Tensor-count w)) (count (sh/u32 n)) (dt (sh/u32 (c/Tensor-dtype g)))
+           (p (c/encode-adam-constants a)) (grid (c/grid n)))
+      (if (not (= (sh/Out-code ready) 0)) ready
+        (sh/drain
+          (if (= (c/Adam-flags a) 0)
+            (sh/launch ready "sh_adam" grid (vec wp shadow gp mp vp vm count dt p))
+            (let* ((rg (c/min grid 1024)) (rp (sh/session-get (sh/Out-session ready) "reduce" 0))
+                   (partial (sh/u64 rp)) (ratio (sh/u64 (+ rp (if (= rg 1) 0 8192))))
+                   (maxed (sh/launch ready "sh_adam_tw_max" rg (vec wp gp mp vp vm partial count dt p)))
+                   (reduced (if (= rg 1) maxed (sh/launch maxed "sh_adam_tw_reduce" 1 (vec partial ratio (sh/u32 rg))))))
+              (sh/launch reduced "sh_adam_tw_apply" grid (vec wp shadow gp mp vp vm ratio count dt p))))))))
+  ;; Store the widened BF16 shadow values while retaining the existing bits result.
+  (def- shadow-values ((bits (vec int)) (i i64) (acc (list f64))) -> (vec f64)
+    (if (fx= i (vec-len bits)) (apply vec (reverse acc))
+      (shadow-values bits (fx+ i 1) (cons (f32-bits->f64 (* 65536 (at bits i))) acc))))
+  ;; Publish every modified CPU tensor, including the optional shadow.
+  (def- (adam-valid d !e :where (sh/CudaDriver d !e)) ((out (sh/Out d)) (slots (vec any)) (a c/Adam)) -> (sh/Out d) !e
+    (let* ((s (sh/Out-session out)) (w (at slots 0)) (g (at slots 1)) (mm (at slots 2)) (v (at slots 3))
+           (shadow (at slots 4)) (vm (at slots 5))
+           (ns (sh/session-set s "cache-epoch" (+ (sh/session-get s "cache-epoch" 0) 1))))
+      (cond
+        ((= (c/Tensor-count w) 0) (sh/make-Out ns (sh/Out-driver out) 0 nil))
+        ((sh/Session-gpu s) (gpu-adam (sh/make-Out ns (sh/Out-driver out) 0 nil) slots a))
+        (t
+         (let* ((r (m/adam-step (c/Tensor-values w) (c/Tensor-values g) (c/Tensor-values mm) (c/Tensor-values v)
+                               (if (null vm) (vec) (c/Tensor-values vm)) a (not (null shadow))))
+                (s1 (replace-values (replace-values (replace-values ns w (m/AdamStep-weights r))
+                                                    mm (m/AdamStep-m r)) v (m/AdamStep-v r)))
+                (s2 (if (null vm) s1 (replace-values s1 vm (m/AdamStep-max r))))
+                (bits (m/AdamStep-shadow r))
+                (s3 (if (null shadow) s2 (replace-values s2 shadow (shadow-values bits 0 nil)))))
+           (sh/make-Out s3 (sh/Out-driver out) 0 bits))))))
+  ;; Check each host index's type before any comparison or sparse update.
+  (def- indices-valid? ((ids (vec any)) (rows int) (i i64)) -> bool
+    (or (fx= i (vec-len ids))
+        (let ((id (at ids i))) (and (integerp id) (>= id 0) (< id rows) (indices-valid? ids rows (fx+ i 1))))))
+  ;; Host indices are a value vector; CUDA indices are a registered U32/I32 tensor handle.
+  (def (rowwise d !e :where (sh/CudaDriver d !e)) ((s sh/Session) (driver d) (owner int) (hs any) (ids any) (rows any) (cols any)
+                                                   (wire any)) -> (sh/Out d) !e
+    (rowwise-entered (sh/enter s driver owner) hs ids rows cols wire))
+  ;; Direct and tag-7 calls share validation after one capture preflight.
+  (def- (rowwise-entered d !e :where (sh/CudaDriver d !e)) ((out (sh/Out d)) (hs any) (ids any) (rows any) (cols any)
+                                                           (wire any)) -> (sh/Out d) !e
+    (let* ((s (sh/Out-session out)) (gpu (sh/Session-gpu s)))
+      (cond
+        ((not (= (sh/Out-code out) 0)) out)
+        ((not (and (vecp hs) (= (len hs) 3) (integerp (at hs 0)) (integerp (at hs 1)) (integerp (at hs 2))
+                   (if gpu (integerp ids) (vecp ids)) (integerp rows) (integerp cols)))
+         (sh/make-Out s (sh/Out-driver out) -1 nil))
+        (t
+         (let* ((wh (at hs 0)) (ah (at hs 1)) (gh (at hs 2))
+                (w (sh/tensor-slot s wh)) (acc (sh/tensor-slot s ah)) (g (sh/tensor-slot s gh))
+                (ix (if gpu (sh/tensor-slot s ids) nil))
+                (wc (sh/slot-code s w wh t t)) (ac (sh/slot-code s acc ah t t))
+                (ic (if gpu (sh/slot-code s ix ids t nil) 0)) (gc (sh/slot-code s g gh t nil))
+                (o (c/decode-options wire)))
+           (cond ((not (= wc 0)) (sh/make-Out s (sh/Out-driver out) wc nil))
+                 ((not (= ac 0)) (sh/make-Out s (sh/Out-driver out) ac nil))
+                 ((not (= ic 0)) (sh/make-Out s (sh/Out-driver out) ic nil))
+                 ((not (= gc 0)) (sh/make-Out s (sh/Out-driver out) gc nil))
+                 ((or (null w) (null acc) (null g)) (sh/make-Out s (sh/Out-driver out) -7 nil))
+                 ((or (> (c/Tensor-dtype w) 2) (not (= (c/Tensor-dtype acc) 0)) (> (c/Tensor-dtype g) 2)
+                      (and (not (null ix)) (< (c/Tensor-dtype ix) 3))) (sh/make-Out s (sh/Out-driver out) -8 nil))
+                 (t (rowwise-shape out w acc ix g ids rows cols o))))))))
+  ;; Validate all dimensions and aliasing before touching cache state or a CUDA stream.
+  (def- (rowwise-shape d !e :where (sh/CudaDriver d !e)) ((out (sh/Out d)) (w c/Tensor) (acc c/Tensor) (ix (? c/Tensor))
+         (g c/Tensor) (ids any) (rows int) (cols int) (o (? c/Options))) -> (sh/Out d) !e
+    (let* ((s (sh/Out-session out)) (gpu (sh/Session-gpu s))
+           (n (if (null ix) (vec-len ids) (c/Tensor-count ix))))
+      (if (and (not (null o)) (c/sparse-options-valid? o)
+               (>= rows 0) (<= rows 4294967295) (> cols 0) (<= cols 4294967295) (<= n 2147483647)
+               (or (> rows 0) (= n 0)) (or (null ix) (not (= (c/Tensor-dtype ix) 4)) (<= rows 2147483647))
+               (= (c/Tensor-count w) (* rows cols)) (= (c/Tensor-count acc) rows) (= (c/Tensor-count g) (* n cols))
+               (<= (* rows cols) 4611686018427387903) (<= (* n cols) 4611686018427387903)
+               (or gpu (indices-valid? ids rows 0))
+               (if (null ix) (disjoint-all? (list w acc g)) (disjoint-all? (list w acc ix g))))
+        (rowwise-valid out w acc ix g ids rows cols n o)
+        (sh/make-Out s (sh/Out-driver out) -1 nil))))
+  ;; GPU sparse dispatch never copies the indices or falls back to CPU on failure.
+  (def- (rowwise-valid d !e :where (sh/CudaDriver d !e)) ((out (sh/Out d)) (w c/Tensor) (acc c/Tensor) (ix (? c/Tensor))
+         (g c/Tensor) (ids any) (rows int) (cols int) (n int) (o c/Options)) -> (sh/Out d) !e
+    (let* ((s (sh/Out-session out)) (ns (sh/session-set s "cache-epoch" (+ (sh/session-get s "cache-epoch" 0) 1)))
+           (start (sh/make-Out ns (sh/Out-driver out) 0 nil)))
+      (cond
+        ((= n 0) start)
+        ((sh/Session-gpu s)
+         (let ((ready (sh/ensure-module start)))
+           (if (not (= (sh/Out-code ready) 0)) ready
+             (sh/drain (sh/launch ready "sh_sparse" n
+                        (vec (sh/u64 (address w)) (sh/u64 (address acc)) (sh/u64 (address ix)) (sh/u64 (address g))
+                             (sh/u32 rows) (sh/u32 cols) (sh/u32 (c/Tensor-dtype w)) (sh/u32 (c/Tensor-dtype g))
+                             (c/wire-f32 (c/Options-lr o)) (c/wire-f32 (c/Options-eps o)) (c/wire-f32 (c/Options-decay o))))))))
+        (t
+         (let ((r (m/rowwise-typed (c/Tensor-values w) (c/Tensor-values acc) ids (c/Tensor-values g) cols
+                                   (c/Options-lr o) (c/Options-eps o) (c/Options-decay o) (c/Tensor-dtype w))))
+           (sh/make-Out (replace-values (replace-values ns w (at r 0)) acc (at r 1))
+                        (sh/Out-driver out) 0 nil))))))
+  ;; The fast-path verb table contains static tags only.
+  (def optimizer-tags () -> (map sym int)
+    (c/verb-tag-register! (c/verb-tag-register! (map 'adam-clippy 5) 'adam-clippy-v3 6) 'rowwise-adagrad 7))
+  ;; Tag 7 takes a [handles, ids, rows, cols] request and the option frame in wire.
+  (def (optimizer-dispatch d !e :where (sh/CudaDriver d !e))
+       ((s sh/Session) (driver d) (owner int) (tag int) (hs any) (wire any)) -> (sh/Out d) !e
+    (cond ((= tag 5) (adam s driver owner hs wire nil)) ((= tag 6) (adam s driver owner hs wire t))
+          (t (let ((out (sh/enter s driver owner)))
+               (cond ((not (= (sh/Out-code out) 0)) out)
+                     ((and (= tag 7) (vecp hs) (= (len hs) 4))
+                      (rowwise-entered out (at hs 0) (at hs 1) (at hs 2) (at hs 3) wire))
+                     (t (sh/make-Out s (sh/Out-driver out) -1 nil)))))))
+)

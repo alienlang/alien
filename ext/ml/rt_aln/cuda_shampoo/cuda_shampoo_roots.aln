@@ -1,0 +1,109 @@
+;;; Alternative host matrix-root solvers. Native Shampoo defaults to coupled Newton.
+(module cuda_shampoo_roots
+  (import cuda_shampoo_core :as c)
+  (import cuda_shampoo_math :as m)
+  (export matrix-root spectral-root cholesky-damped)
+
+  ;; Bounds narrowing is local to actual host vector access, never pointer arithmetic.
+  (def- at-int ((a (vec f64)) (i int)) -> f64
+    (if (fixnump i) (at a i) (error "matrix index overflow")))
+  ;; Small matrix update retains immutable value semantics.
+  (def- put-int ((a (vec f64)) (i int) (x f64)) -> (vec f64)
+    (if (fixnump i) (put a i x) (error "matrix index overflow")))
+  ;; Damping and symmetry are applied before either decomposition.
+  (def- damp ((a (vec f64)) (n int) (eps f64) (i int) (acc (list f64))) -> (vec f64)
+    (if (= i (* n n)) (apply vec (reverse acc))
+      (damp a n eps (+ i 1)
+        (cons (f64+ (f64* 0.5 (f64+ (at-int a i) (at-int a (+ (* (mod i n) n) (/ i n)))))
+                    (if (= (/ i n) (mod i n)) eps 0.0)) acc))))
+  ;; Locate a deterministic pivot and reject nonfinite entries rather than dropping them.
+  (def- pivot ((a &f64-vec) (n i64) (i i64) (best i64) (value f64)) -> (pair i64 f64)
+    (if (fx= i (fx* n n)) (cons best value)
+      (let ((x (f64-vec-ref a i)))
+        (cond ((not (c/finite? x)) (cons -1 x))
+              ((and (fx< (fx/ i n) (fxmod i n)) (f64> (c/absf x) value))
+               (pivot a n (fx+ i 1) i (c/absf x)))
+              (t (pivot a n (fx+ i 1) best value))))))
+  ;; V <- V G, updating only the two columns that differ from identity.
+  (def- rotate-v ((v !f64-vec) (n i64) (p i64) (q i64) (cs f64) (sn f64) (r i64)) -> !f64-vec
+    (if (fx= r n) v
+      (let* ((rp (fx+ (fx* r n) p)) (rq (fx+ (fx* r n) q))
+             (a (f64-vec-ref v rp)) (b (f64-vec-ref v rq)))
+        (rotate-v (f64-vec-set (f64-vec-set v rp (f64- (f64* cs a) (f64* sn b)))
+                               rq (f64+ (f64* sn a) (f64* cs b))) n p q cs sn (fx+ r 1)))))
+  ;; A <- G^T A G outside the pivot square, maintaining symmetry with four stores per row.
+  (def- rotate-a ((a !f64-vec) (n i64) (p i64) (q i64) (cs f64) (sn f64) (r i64)) -> !f64-vec
+    (cond ((fx= r n) a)
+          ((or (fx= r p) (fx= r q)) (rotate-a a n p q cs sn (fx+ r 1)))
+          (t (let* ((rp (fx+ (fx* r n) p)) (rq (fx+ (fx* r n) q))
+                    (x (f64-vec-ref a rp)) (y (f64-vec-ref a rq))
+                    (xp (f64- (f64* cs x) (f64* sn y))) (yq (f64+ (f64* sn x) (f64* cs y))))
+               (rotate-a (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a rp xp)
+                                       (fx+ (fx* p n) r) xp) rq yq) (fx+ (fx* q n) r) yq)
+                         n p q cs sn (fx+ r 1))))))
+  ;; Eigenvalues of a damped SPD matrix are positive, not clamped to hide invalid data.
+  (def- eigen-valid? ((a &f64-vec) (n i64) (i i64)) -> bool
+    (or (fx= i n) (and (f64> (f64-vec-ref a (fx+ (fx* i n) i)) 0.0) (eigen-valid? a n (fx+ i 1)))))
+  ;; Reconstruct V diag(lambda^(-1/p)) V^T with exact accumulation order.
+  (def- spectral-dot ((a (vec f64)) (v (vec f64)) (n int) (p int) (r int) (col int) (k int) (sum f64)) -> f64
+    (if (= k n) sum
+      (let* ((lambda (at-int a (+ (* k n) k)))
+             (den (if (= p 2) (f64sqrt lambda) (f64sqrt (f64sqrt lambda)))))
+        (spectral-dot a v n p r col (+ k 1)
+          (f64+ sum (f64/ (f64* (at-int v (+ (* r n) k)) (at-int v (+ (* col n) k))) den))))))
+  ;; Round final inverse roots to their native F32 storage format.
+  (def- spectral-store ((a (vec f64)) (v (vec f64)) (n int) (p int) (i int) (acc (list f64))) -> (vec f64)
+    (if (= i (* n n)) (apply vec (reverse acc))
+      (spectral-store a v n p (+ i 1) (cons (c/f32 (spectral-dot a v n p (/ i n) (mod i n) 0 0.0)) acc))))
+  ;; Symmetric SVD is an eigendecomposition; signed eigenvalues preserve SPD validation.
+  (def- jacobi ((a !f64-vec) (v !f64-vec) (n i64) (p int) (iter int) (limit int)) -> m/Root
+    (let ((pv (pivot a n 0 0 0.0)))
+      (cond ((fx< (car pv) 0) (m/make-Root -5 (vec) iter))
+            ((f64< (cdr pv) 1.0e-12)
+             (if (eigen-valid? a n 0)
+               (m/make-Root 0 (spectral-store (m/unpack-f64 a) (m/unpack-f64 v) n p 0 nil) iter)
+               (m/make-Root -5 (vec) iter)))
+            ((>= iter limit) (m/make-Root -5 (vec) iter))
+            (t (let* ((pp (fx/ (car pv) n)) (q (fxmod (car pv) n))
+                      (ip (fx+ (fx* pp n) pp)) (iq (fx+ (fx* q n) q))
+                      (app (f64-vec-ref a ip)) (aqq (f64-vec-ref a iq)) (apq (f64-vec-ref a (car pv)))
+                      (tau (f64/ (f64- aqq app) (f64* 2.0 apq)))
+                      (tn (f64/ (if (f64< tau 0.0) -1.0 1.0)
+                                 (f64+ (c/absf tau) (f64sqrt (f64+ 1.0 (f64* tau tau))))))
+                      (cs (f64/ 1.0 (f64sqrt (f64+ 1.0 (f64* tn tn))))) (sn (f64* tn cs))
+                      (delta (f64* tn apq))
+                      ((next !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a ip (f64- app delta))
+                                              iq (f64+ aqq delta)) (car pv) 0.0) (fx+ (fx* q n) pp) 0.0)))
+                 (jacobi (rotate-a next n pp q cs sn 0) (rotate-v v n pp q cs sn 0) n p (+ iter 1) limit))))))
+  ;; Validate common dimensions and damping before any decomposition work.
+  (def- valid? ((a (vec f64)) (n int) (p int) (limit int) (eps f64)) -> bool
+    (and (> n 0) (<= n 1024) (= (vec-len a) (* n n)) (or (= p 2) (= p 4))
+         (>= limit 0) (<= limit 64) (c/finite? eps) (c/f64>= eps 0.0)))
+  ;; A Jacobi sweep budget uses iterations times n^2 rotations, bounded by public limits.
+  (def spectral-root ((a (vec f64)) (n int) (p int) (limit int) (eps f64)) -> m/Root
+    (if (and (fixnump n) (valid? a n p limit eps))
+      (jacobi (m/pack-f64 (damp a n eps 0 nil)) (m/pack-f64 (m/identity n)) n p 0
+              (* n n (if (= limit 0) 64 limit)))
+      (m/make-Root -1 (vec) 0)))
+  ;; Cholesky dot products use previously completed lower-triangular entries only.
+  (def- chol-dot ((l (vec f64)) (n int) (r int) (col int) (k int) (sum f64)) -> f64
+    (if (= k col) sum (chol-dot l n r col (+ k 1)
+                         (f64+ sum (f64* (at-int l (+ (* r n) k)) (at-int l (+ (* col n) k)))))))
+  ;; A nonpositive or nonfinite pivot is a convergence error, never silently substituted.
+  (def- chol ((a (vec f64)) (l (vec f64)) (n int) (r int) (col int)) -> (vec f64)
+    (cond ((= r n) l) ((> col r) (chol a l n (+ r 1) 0))
+          (t (let* ((sum (f64- (at-int a (+ (* r n) col)) (chol-dot l n r col 0 0.0)))
+                    (value (if (= r col) (f64sqrt sum) (f64/ sum (at-int l (+ (* col n) col))))))
+               (if (or (not (c/finite? value)) (and (= r col) (not (f64> sum 0.0)))) (vec)
+                 (chol a (put-int l (+ (* r n) col) value) n r (+ col 1)))))))
+  ;; Cholesky verifies damped positive definiteness, then Newton computes the matrix function.
+  (def cholesky-damped ((a (vec f64)) (n int) (p int) (limit int) (eps f64)) -> m/Root
+    (if (not (valid? a n p limit eps)) (m/make-Root -1 (vec) 0)
+      (let ((l (chol (damp a n eps 0 nil) (m/zeros (* n n)) n 0 0)))
+        (if (= (vec-len l) 0) (m/make-Root -5 (vec) 0) (m/inverse-root a n p limit eps)))))
+  ;; Static method tags have no dynamic callbacks or effectful closure fields.
+  (def matrix-root ((a (vec f64)) (n int) (p int) (limit int) (eps f64) (method sym)) -> m/Root
+    (cond ((equal method 'newton) (m/inverse-root a n p limit eps))
+          ((equal method 'svd) (spectral-root a n p limit eps))
+          ((equal method 'cholesky) (cholesky-damped a n p limit eps))
+          (t (m/make-Root -1 (vec) 0)))))

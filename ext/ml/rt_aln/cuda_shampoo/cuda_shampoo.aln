@@ -1,0 +1,524 @@
+;;; Pure-Alien optimizer runtime for Phase-3 router/FFI wiring, not a wired C entry point.
+;;; Drivers are passed by traits. Callers must thread the returned driver and session on errors too.
+(module cuda_shampoo
+  (import cuda_shampoo_core :as c)
+  (import cuda_shampoo_math :as m)
+  (import ml.math_pure :as f)
+  (export CudaDriver capture-state driver-call Call make-Call Call-driver Call-code Call-value
+          Session make-Session Session-id Session-owner Session-gpu Session-meta
+          Out make-Out Out-session Out-driver Out-code Out-value
+          State make-State State-plan State-tiles State-step State-options State-rows State-cols
+          session-new session-set session-get session-poison session-add-tensor session-add-stream
+          enter work drain teardown create step destroy dispatch state-handle state-get
+          cpu-blocks scatter execute-ops ensure-module launch launch-args u32 u64 tensor-slot slot-code)
+  ;; A driver reply returns the next driver value, raw CUresult and a scalar/pure payload.
+  (struct (Call d) (driver d) (code int) (value any))
+  ;; Capture is a live control query, not a launch, sync, allocation or other work call.
+  (trait (CudaDriver d !e)
+    (capture-state ((driver d) (stream int)) -> (Call d) !e)
+    (driver-call ((driver d) (verb sym) (args (vec any))) -> (Call d) !e))
+  ;; Metadata holds only values: streams, tensors, optimizer states and resource handles.
+  (struct Session (id int) (owner int) (gpu bool) (meta (map str any)))
+  ;; Every operation returns its authoritative new session even when it fails.
+  (struct (Out d) (session Session) (driver d) (code int) (value any))
+  ;; Optimizer state is session-owned and does not store a driver or any closure.
+  (struct State (rows int) (cols int) (plan c/Plan) (tiles (list m/Tile))
+          (step int) (options (? c/Options)) (period int) (state-address int) (scratch-address int))
+
+  ;; Metadata updates preserve the immutable session identity and owner.
+  (def session-set ((s Session) (key str) (value any)) -> Session
+    (make-Session (Session-id s) (Session-owner s) (Session-gpu s) (put (Session-meta s) key value)))
+  ;; Defaults are explicit; numeric zero is never used as a boolean sentinel.
+  (def session-get ((s Session) (key str) (default any)) -> any
+    (get-or (Session-meta s) key default))
+  ;; Poison is sticky and the first raw CUDA error is retained.
+  (def session-poison ((s Session) (cu int)) -> Session
+    (session-set (session-set s "poison" t) "first-cu"
+                 (if (= (session-get s "first-cu" 0) 0) cu (session-get s "first-cu" 0))))
+  ;; Refuse invalid host ownership before any operation-specific argument inspection.
+  (def- owner-code ((s Session) (owner int)) -> int
+    (cond ((not (= (Session-owner s) owner)) -3)
+          ((session-get s "closed" nil) -3) ((session-get s "poison" nil) -10) (t 0)))
+  ;; Fresh identities come from the driver's globally monotonic allocator, not local handles.
+  (def (session-new d !e :where (CudaDriver d !e))
+       ((driver d) (owner int) (gpu bool) (stream int)) -> (Out d) !e
+    (let* ((reply (driver-call driver 'fresh-session-id (vec))) (sid (Call-value reply))
+           (s (make-Session (if (integerp sid) sid 0) owner gpu
+                  (map "stream" stream "streams" (if (> stream 0) (list stream) nil)
+                       "states" (map) "tensors" (map) "generation" 0 "resources" nil))))
+      (cond ((not (= (Call-code reply) 0)) (make-Out (session-poison s (Call-code reply)) (Call-driver reply) -10 nil))
+            ((or (<= (Session-id s) 0) (>= (Session-id s) 1048576) (and gpu (not (c/span? stream 0))))
+             (make-Out s (Call-driver reply) -1 nil))
+            (t (make-Out s (Call-driver reply) 0 nil)))))
+  ;; Track all streams, not only whichever stream is currently active.
+  (def session-add-stream ((s Session) (stream int)) -> Session
+    (let ((streams (session-get s "streams" nil)))
+      (if (or (not (c/span? stream 0)) (member stream streams)) s
+        (session-set s "streams" (append streams (list stream))))))
+  ;; Tensor registration does not call a driver, and enforces its embedded session-id.
+  (def session-add-tensor ((s Session) (x c/Tensor)) -> Session
+    (if (c/tensor-valid? x (Session-id s) (Session-gpu s) nil)
+      (session-set s "tensors" (put (session-get s "tensors" (map)) (c/Tensor-handle x) x)) s))
+  ;; Resolve a handle only from the owning session's tensor table.
+  (def tensor-slot ((s Session) (h int)) -> (? c/Tensor)
+    (if (<= h 0) nil (get (session-get s "tensors" (map)) h)))
+  ;; Keep optional zero distinct from a stale nonzero handle.
+  (def slot-code ((s Session) (x (? c/Tensor)) (h int) (required bool) (mutable bool)) -> int
+    (if (and (not required) (= h 0)) 0
+      (c/tensor-code x (Session-id s) (Session-gpu s) mutable)))
+  ;; All capture flags are checked before querying any live stream.
+  (def- capture-flags? ((s Session)) -> bool
+    (or (session-get s "capturing" nil) (session-get s "capture-stuck" nil)))
+  ;; Query all live streams before parsing: a refusal makes zero driver work calls.
+  (def (capture-streams d !e :where (CudaDriver d !e)) ((s Session) (driver d) (streams (list int))) -> (Out d) !e
+    (cond
+      ((null streams) (make-Out s driver 0 nil))
+      ((not (c/span? (car streams) 0)) (make-Out s driver -1 nil))
+      (t
+       (let* ((r (capture-state driver (car streams))) (cu (Call-code r)))
+         (cond ((c/sticky-cu? cu) (make-Out (session-poison s cu) (Call-driver r) -10 nil))
+               ((or (= cu 900) (= cu 906) (not (= (Call-value r) 0))) (make-Out s (Call-driver r) -9 nil))
+               ((not (= cu 0)) (make-Out s (Call-driver r) -11 nil))
+               (t (capture-streams s (Call-driver r) (cdr streams))))))))
+  ;; This guard is shared by every optimizer entry, including a fresh poisoned session.
+  (def (enter d !e :where (CudaDriver d !e))
+       ((s Session) (driver d) (owner int)) -> (Out d) !e
+    (let ((rc (owner-code s owner)))
+      (cond ((not (= rc 0)) (make-Out s driver rc nil))
+            ((capture-flags? s) (make-Out s driver -9 nil))
+            ((Session-gpu s) (capture-streams s driver (session-get s "streams" nil)))
+            (t (make-Out s driver 0 nil)))))
+  ;; Convert raw driver errors centrally; poison before another driver can be invoked.
+  (def- (record-call d) ((s Session) (r (Call d)) (waiting bool)) -> (Out d)
+    (let* ((cu (Call-code r))
+           (ns (if (or (c/sticky-cu? cu) (and waiting (not (= cu 0)))) (session-poison s cu) s)))
+      (make-Out (if (not (= cu 0))
+                    (session-set ns "first-cu" (if (= (session-get ns "first-cu" 0) 0) cu (session-get ns "first-cu" 0))) ns)
+                (Call-driver r) (if (= cu 0) 0 (if (session-get ns "poison" nil) -10 -11)) (Call-value r))))
+  ;; Work receives only prevalidated plans; a poisoned or refused outcome cannot dispatch.
+  (def (work d !e :where (CudaDriver d !e))
+       ((out (Out d)) (verb sym) (args (vec any))) -> (Out d) !e
+    (if (or (not (= (Out-code out) 0)) (session-get (Out-session out) "poison" nil)
+            (capture-flags? (Out-session out))) out
+      (let* ((reply (driver-call (Out-driver out) verb args))
+             (r (record-call (Out-session out) reply (equal verb 'sync))))
+        (if (and (= (Out-code r) -11) (or (equal verb 'load) (equal verb 'lt-create))
+                 (or (= (Call-code reply) 801) (= (Call-code reply) 100)))
+          (make-Out (Out-session r) (Out-driver r) -9 nil) r))))
+  ;; Each CUDA parameter is an independent little-endian byte string of its ABI width.
+  (def u32 ((x int)) -> str (c/write-uint x 4))
+  ;; CUDA device pointers are full-width even when the host uses fixnum handles.
+  (def u64 ((x int)) -> str (c/write-uint x 8))
+  ;; cuLaunchKernel envelope: name, grid xyz, block xyz, shared bytes, stream, parameters.
+  (def launch-args ((name str) (grid int) (stream int) (args (vec str))) -> (vec any)
+    (vec name grid 1 1 256 1 1 0 stream args))
+  ;; The Phase-3 driver resolves the named kernel from the loaded bundle.
+  (def (launch d !e :where (CudaDriver d !e)) ((out (Out d)) (name str) (grid int) (args (vec str))) -> (Out d) !e
+    (work out 'launch (launch-args name grid (session-get (Out-session out) "stream" 0) args)))
+  ;; Execute a static list of primitive descriptions, stopping at the first failed call.
+  (def (execute-ops d !e :where (CudaDriver d !e))
+       ((out (Out d)) (ops (list any))) -> (Out d) !e
+    (if (or (null ops) (not (= (Out-code out) 0))) out
+      (execute-ops (work out (car (car ops)) (cdr (car ops))) (cdr ops))))
+  ;; Draining is the only operation allowed after an in-flight launch failure. A failed
+  ;; wait poisons the session but must not suppress waits on the other owning streams.
+  (def- (drain-streams d !e :where (CudaDriver d !e))
+       ((out (Out d)) (streams (list int))) -> (Out d) !e
+    (if (null streams) out
+      (let* ((r (record-call (Out-session out) (driver-call (Out-driver out) 'sync (vec (car streams))) t))
+             (code (if (= (Out-code r) -10) -10 (Out-code out))))
+        (drain-streams (make-Out (Out-session r) (Out-driver r) code (Out-value out)) (cdr streams)))))
+  ;; Call only after entry succeeds; GPU work may already be queued on any tracked stream.
+  (def (drain d !e :where (CudaDriver d !e)) ((out (Out d))) -> (Out d) !e
+    (if (Session-gpu (Out-session out))
+      (drain-streams out (session-get (Out-session out) "streams" nil)) out))
+  ;; Successful allocations are recorded before any later initialization can fail.
+  (def (allocate d !e :where (CudaDriver d !e)) ((out (Out d)) (bytes int)) -> (Out d) !e
+    (cond
+      ((not (= (Out-code out) 0)) out)
+      ((= bytes 0) (make-Out (Out-session out) (Out-driver out) 0 0))
+      (t (let* ((r (work out 'alloc (vec bytes)))
+             (address (Out-value r)))
+        (cond
+          ((not (= (Out-code r) 0))
+           (if (= (Out-code r) -10) r (make-Out (Out-session r) (Out-driver r) -6 nil)))
+          ((or (not (integerp address)) (not (c/span? address bytes)))
+           (make-Out (Out-session r) (Out-driver r) -1 nil))
+          (t
+           (make-Out (session-set (Out-session r) "resources"
+                       (cons address (session-get (Out-session r) "resources" nil)))
+                     (Out-driver r) 0 address)))))))
+  ;; Unlist a successfully freed buffer and any shared alias before the next driver call.
+  (def- forget-buffer ((s Session) (address int)) -> Session
+    (let* ((ns (session-set s "resources" (remove-addresses (session-get s "resources" nil) (list address))))
+           (rs (if (= address (session-get ns "reduce" 0)) (session-set ns "reduce" 0) ns)))
+      (if (= address (session-get rs "lt-workspace" 0)) (session-set rs "lt-workspace" 0) rs)))
+  ;; Release resources after a complete drain; fatal cleanup stops immediately.
+  (def (free-list d !e :where (CudaDriver d !e)) ((out (Out d)) (addresses (list int))) -> (Out d) !e
+    (cond
+      ((or (null addresses) (not (= (Out-code out) 0))) out)
+      ((not (c/span? (car addresses) 0))
+       (make-Out (Out-session out) (Out-driver out) -1 nil))
+      (t
+       (let* ((address (car addresses)) (freed (work out 'free (vec address))))
+         (if (not (= (Out-code freed) 0)) freed
+           (free-list (make-Out (forget-buffer (Out-session freed) address) (Out-driver freed) 0 nil)
+                      (cdr addresses)))))))
+  ;; Retire every state handle and its failure marker before freeing any backing memory.
+  (def- retire-states ((s Session)) -> Session
+    (let ((meta (map-fold (lambda (m h _state) (del m (cat "failed:" (str h))))
+                          (Session-meta s) (session-get s "states" (map)))))
+      (make-Session (Session-id s) (Session-owner s) (Session-gpu s) (put meta "states" (map)))))
+  ;; A retry must see only driver handles that have not been released successfully.
+  (def- (release-handle d !e :where (CudaDriver d !e))
+        ((out (Out d)) (key str) (verb sym)) -> (Out d) !e
+    (let ((handle (session-get (Out-session out) key 0)))
+      (if (or (not (= (Out-code out) 0)) (<= handle 0)) out
+        (let ((done (work out verb (vec handle))))
+          (if (not (= (Out-code done) 0)) done
+            (make-Out (session-set (Out-session done) key 0) (Out-driver done) 0 nil))))))
+  ;; Explicit teardown may abandon poisoned device resources, but never touches their driver.
+  (def (teardown d !e :where (CudaDriver d !e))
+       ((s Session) (driver d) (owner int)) -> (Out d) !e
+    (cond ((not (= owner (Session-owner s))) (make-Out s driver -3 nil))
+          ((session-get s "closed" nil) (make-Out s driver 0 nil))
+          ((session-get s "poison" nil)
+           (make-Out (session-set s "closed" t) driver -10 nil))
+          (t (let* ((entered (enter s driver owner))
+                    (idle (if (= (Out-code entered) 0) (drain entered) entered)))
+               (if (not (= (Out-code idle) 0)) idle
+                 (let* ((retired (retire-states (Out-session idle)))
+                        (freed (free-list (make-Out retired (Out-driver idle) 0 nil) (session-get retired "resources" nil)))
+                        (lt-done (release-handle freed "lt" 'lt-destroy))
+                        (done (release-handle lt-done "module" 'unload)))
+                   (if (not (= (Out-code done) 0)) done
+                     (make-Out (session-set (Out-session done) "closed" t) (Out-driver done) 0 nil))))))))
+  ;; Disjoint 20-bit session, 24-bit generation and 16-bit slot stay below 2^60.
+  (def state-handle ((sid int) (generation int)) -> int
+    (if (and (> sid 0) (< sid 1048576) (> generation 0) (< generation 16777216))
+      (+ (* sid 1099511627776) (* generation 65536) 1) 0))
+  ;; Ownership is checked from handle bits as well as table membership.
+  (def state-get ((s Session) (handle int)) -> (? State)
+    (if (and (> handle 0) (< handle 1152921504606846976)
+             (= (/ handle 1099511627776) (Session-id s)))
+      (get (session-get s "states" (map)) handle) nil))
+  ;; Build host tile records from the already checked block plan.
+  (def- make-tiles ((blocks (list c/Block))) -> (list m/Tile)
+    (if (null blocks) nil (cons (m/tile-new (c/Block-rows (car blocks)) (c/Block-cols (car blocks)))
+                                (make-tiles (cdr blocks)))))
+  ;; Create arguments are five exact ints; inspect them only after enter has succeeded.
+  (def (create d !e :where (CudaDriver d !e)) ((s Session) (driver d) (owner int) (args any)) -> (Out d) !e
+    (let ((out (enter s driver owner)))
+      (cond
+        ((not (= (Out-code out) 0)) out)
+        ((not (and (vecp args) (= (len args) 5)
+                   (integerp (at args 0)) (integerp (at args 1)) (integerp (at args 2))
+                   (integerp (at args 3)) (integerp (at args 4))))
+         (make-Out s (Out-driver out) -1 nil))
+        (t
+         (let ((plan (c/plan-state (at args 0) (at args 1) (at args 2) (at args 3) (at args 4))))
+           (cond ((= (c/Plan-state-bytes plan) -2) (make-Out s (Out-driver out) -6 nil))
+                 ((< (c/Plan-state-bytes plan) 0) (make-Out s (Out-driver out) -1 nil))
+                 (t (create-plan out args plan))))))))
+  ;; Commit only non-null driver resources. Each stage can be retried independently.
+  (def- (remember-address d) ((out (Out d)) (key str)) -> (Out d)
+    (let ((ptr (Out-value out)))
+      (cond ((not (= (Out-code out) 0)) out)
+            ((not (and (integerp ptr) (c/span? ptr 0))) (make-Out (Out-session out) (Out-driver out) -1 nil))
+            (t (make-Out (session-set (Out-session out) key ptr) (Out-driver out) 0 nil)))))
+  ;; Module and reduction storage are shared by all three optimizers.
+  (def (ensure-module d !e :where (CudaDriver d !e)) ((out (Out d))) -> (Out d) !e
+    (let* ((s (Out-session out))
+           (loaded (if (> (session-get s "module" 0) 0) out
+                     (remember-address (work out 'load (vec 'shampoo)) "module"))))
+      (if (or (not (= (Out-code loaded) 0)) (> (session-get s "reduce" 0) 0)) loaded
+        (remember-address (allocate loaded 8208) "reduce"))))
+  ;; A loaded module or a partially initialized Lt context is not setup completion.
+  (def- (ensure-loaded d !e :where (CudaDriver d !e)) ((out (Out d))) -> (Out d) !e
+    (let* ((loaded (ensure-module out)) (s (Out-session loaded))
+           (lt (if (or (not (= (Out-code loaded) 0)) (> (session-get s "lt" 0) 0)) loaded
+                 (remember-address (work loaded 'lt-create (vec)) "lt"))))
+      (if (or (not (= (Out-code lt) 0)) (> (session-get s "lt-workspace" 0) 0)) lt
+        (remember-address (allocate lt 4194304) "lt-workspace"))))
+  ;; Free only allocations owned by this failed create, and never after a failed wait.
+  (def- (rollback-create d !e :where (CudaDriver d !e)) ((out (Out d)) (addresses (list int))) -> (Out d) !e
+    (if (= (Out-code out) -10) out
+      (let ((freed (free-list (make-Out (Out-session out) (Out-driver out) 0 nil) addresses)))
+        (make-Out (Out-session freed) (Out-driver freed)
+                  (if (= (Out-code freed) -10) -10 (Out-code out)) nil))))
+  ;; Publish the generation and handle only after the C-sized buffers are initialized.
+  (def- (create-plan d !e :where (CudaDriver d !e))
+       ((out (Out d)) (args (vec int)) (plan c/Plan)) -> (Out d) !e
+    (let* ((s (Out-session out)) (generation (+ (session-get s "generation" 0) 1))
+           (h (state-handle (Session-id s) generation)) (gpu (Session-gpu s))
+           (bytes (c/Plan-state-bytes plan)))
+      (cond
+        ((or (= h 0) (>= (len (session-get s "states" (map))) 4096)) (make-Out s (Out-driver out) -6 nil))
+        ((or (not gpu) (= bytes 0)) (publish-state out args plan h generation 0 0))
+        (t
+         (let ((a (allocate (ensure-loaded out) bytes)))
+           (if (not (= (Out-code a) 0)) a
+             (let* ((state (Out-value a)) (b (allocate a (c/Plan-scratch-bytes plan))))
+               (if (not (= (Out-code b) 0)) (rollback-create b (list state))
+                 (let* ((scratch (Out-value b))
+                        (done (drain (work b 'zero (vec state bytes (session-get s "stream" 0))))))
+                   (if (= (Out-code done) 0) (publish-state done args plan h generation state scratch)
+                     (rollback-create done (list state scratch))))))))))))
+  ;; GPU tiles live entirely in native scratch; only CPU states need host tile records.
+  (def- (publish-state d) ((out (Out d)) (args (vec int)) (plan c/Plan) (h int) (generation int)
+                         (state-address int) (scratch-address int)) -> (Out d)
+    (let* ((s (Out-session out))
+           (tiles (if (Session-gpu s) nil (make-tiles (c/Plan-blocks plan))))
+           (state (make-State (at args 0) (at args 1) plan tiles 0 nil 1 state-address scratch-address)))
+      (make-Out (session-set (session-set s "generation" generation) "states"
+                   (put (session-get s "states" (map)) h state)) (Out-driver out) 0 h)))
+  ;; Gather a strided tile into packed host storage.
+  (def- gather ((a (vec f64)) (block c/Block) (stride int) (i int) (acc (list f64))) -> (vec f64)
+    (if (= i (* (c/Block-rows block) (c/Block-cols block))) (apply vec (reverse acc))
+      (let ((j (+ (c/Block-index block) (* (/ i (c/Block-cols block)) stride) (mod i (c/Block-cols block)))))
+        (if (fixnump j) (gather a block stride (+ i 1) (cons (at a j) acc)) (error "tile index overflow")))))
+  ;; Copy weights into fresh storage without changing any caller-owned vector.
+  (def- scatter-copy ((w (vec f64)) (dst (!vec f64)) (i i64) (n i64)) -> (!vec f64)
+    (if (fx= i n) dst
+      (scatter-copy w (vec-set dst i (at w i)) (fx+ i 1) n)))
+  ;; vec-set on the unique destination writes each tile lane in place.
+  (def- scatter! ((dst (!vec f64)) (packed (vec f64)) (block c/Block) (stride int) (i i64) (n i64)) -> (!vec f64)
+    (if (fx= i n) dst
+      (let* ((cols (c/Block-cols block)) (j (+ (c/Block-index block) (* (/ i cols) stride) (mod i cols))))
+        (if (fixnump j)
+          (scatter! (vec-set dst j (at packed i)) packed block stride (fx+ i 1) n)
+          (error "tile index overflow")))))
+  ;; Standalone scatter preserves the caller's vector and all lanes outside the tile.
+  (def scatter ((w (vec f64)) (packed (vec f64)) (block c/Block) (stride int)) -> (vec f64)
+    (let ((n (vec-len packed)))
+      (if (fx= n 0) w
+        (let ((nw (vec-len w)))
+          (scatter! (scatter-copy w (vec-make nw 0.0) 0 nw) packed block stride 0 n)))))
+  ;; Owned blocks do not overlap, so gathers can read the original weights throughout.
+  (def- cpu-blocks-write ((state State) (blocks (list c/Block)) (tiles (list m/Tile))
+                         (w (vec f64)) (w-out (!vec f64)) (g (vec f64)) (o c/Options)
+                         (period int) (acc (list m/Tile))) -> (vec any)
+    (if (null blocks) (vec 0 w-out (reverse acc))
+      (let* ((block (car blocks)) (stride (State-cols state))
+             (r (m/tile-step (car tiles) (gather w block stride 0 nil) (gather g block stride 0 nil)
+                             (c/Block-rows block) (c/Block-cols block) o (+ (State-step state) 1) period)))
+        (if (not (= (m/TileStep-code r) 0)) (vec (m/TileStep-code r) w tiles)
+          (let ((packed (m/TileStep-weights r)))
+            (cpu-blocks-write state (cdr blocks) (cdr tiles) w
+                              (scatter! w-out packed block stride 0 (vec-len packed)) g o period
+                              (cons (m/TileStep-tile r) acc)))))))
+  ;; Copy once for the whole step; publish the work vector only after every tile succeeds.
+  (def cpu-blocks ((state State) (blocks (list c/Block)) (tiles (list m/Tile))
+                  (w (vec f64)) (g (vec f64)) (o c/Options) (period int) (acc (list m/Tile))) -> (vec any)
+    (let ((n (vec-len w)))
+      (cpu-blocks-write state blocks tiles w (scatter-copy w (vec-make n 0.0) 0 n) g o period acc)))
+  ;; These are the row-major inputs to rt_shampoo_gpu_gemm; the Lt adapter reverses A/B.
+  (def- (gpu-gemm d !e :where (CudaDriver d !e)) ((out (Out d)) (nr int) (nc int) (k int)
+        (ta int) (tb int) (a int) (b int) (dst int) (alpha f64) (beta f64) (dt int)) -> (Out d) !e
+    (let ((s (Out-session out)))
+      (work out 'gemm (vec nr nc k ta tb a b dst alpha beta dt (session-get s "stream" 0)
+                          (session-get s "lt" 0) (session-get s "lt-workspace" 0) 4194304))))
+  ;; Copy, widen or update a tile using the same kernel with distinct modes.
+  (def- (gpu-tile d !e :where (CudaDriver d !e)) ((out (Out d)) (a int) (b int) (nr int) (nc int)
+        (stride int) (mode int) (rate f64) (decay f64)) -> (Out d) !e
+    (launch out "sh_tile" (c/grid (* nr nc))
+      (vec (u64 a) (u64 b) (u32 nr) (u32 nc) (u32 stride) (u32 mode) (c/wire-f32 rate) (c/wire-f32 decay))))
+  ;; Mode selects damp/widen, scale, narrow, identity or damp F64 input.
+  (def- (gpu-matrix d !e :where (CudaDriver d !e)) ((out (Out d)) (a int) (b int) (n int)
+        (mode int) (scale f64) (diag f64)) -> (Out d) !e
+    (launch out "sh_matrix" (c/grid (* n n))
+      (vec (u64 a) (u64 b) (u32 n) (u32 mode) (c/wire-f64 scale) (c/wire-f64 diag))))
+  ;; Multi-block norms stage partials in the first 1024 F64 reduction slots.
+  (def- (gpu-norm d !e :where (CudaDriver d !e)) ((out (Out d)) (dst int) (a int) (count int) (dt int) (diag int)) -> (Out d) !e
+    (let* ((grid (c/max 1 (c/min 1024 (c/grid count)))) (red (session-get (Out-session out) "reduce" 0))
+           (pass (launch out "sh_norm" grid
+                   (vec (u64 a) (u64 (if (> grid 1) red dst)) (u32 count) (u32 dt) (u32 diag) (u32 0)))))
+      (if (= grid 1) pass
+        (launch pass "sh_norm" 1 (vec (u64 red) (u64 dst) (u32 grid) (u32 3) (u32 0) (u32 1))))))
+  ;; C synchronizes before copying a contiguous array of F64 sums back to the host.
+  (def- (read-sums d !e :where (CudaDriver d !e)) ((out (Out d)) (src int) (count int)) -> (Out d) !e
+    (let* ((idle (work out 'sync (vec (session-get (Out-session out) "stream" 0))))
+           (read (work idle 'read-f64 (vec src (* count 8)))) (xs (Out-value read)))
+      (if (and (= (Out-code read) 0)
+               (not (and (vecp xs) (= (len xs) count) (f64p (at xs 0)) (or (= count 1) (f64p (at xs 1))))))
+        (make-Out (Out-session read) (Out-driver read) -11 nil) read)))
+  ;; Seven F64 matrices share the root arena, with the first scale written out of place.
+  (def- (gpu-inverse-root d !e :where (CudaDriver d !e))
+       ((out (Out d)) (a int) (dst int) (n int) (limit int) (eps f64) (buf int) (pitch int) (sums int)) -> (Out d) !e
+    (if (not (= (Out-code out) 0)) out
+      (let* ((mb (* pitch 8)) (y (+ buf (* 3 mb))) (x (+ buf mb))
+             (damped (gpu-matrix out a buf n 4 0.0 eps))
+             (read (read-sums (gpu-norm damped sums buf (* n n) 3 0) sums 1)))
+        (if (not (= (Out-code read) 0)) read
+          (let ((norm (f64sqrt (at (Out-value read) 0))))
+            (if (or (not (c/finite? norm)) (not (f64> norm 0.0)))
+              (make-Out (Out-session read) (Out-driver read) -5 nil)
+              (let* ((scaled (gpu-matrix read buf y n 1 (f64/ 0.5 norm) 0.0))
+                     (initialized (gpu-matrix scaled 0 x n 3 0.0 0.0)))
+                (gpu-root-loop initialized dst n (if (= limit 0) 64 limit) norm sums
+                               y x (+ buf (* 2 mb)) buf (+ buf (* 4 mb)) (+ buf (* 5 mb)) (+ buf (* 6 mb)) 1))))))))
+  ;; Coupled fourth root follows the C pointer swaps and residual-check cadence.
+  (def- (gpu-root-loop d !e :where (CudaDriver d !e)) ((out (Out d)) (dst int) (n int) (limit int) (norm f64) (sums int)
+          (mat int) (x int) (poly int) (y int) (z int) (w int) (j int) (iter int)) -> (Out d) !e
+    (cond ((not (= (Out-code out) 0)) out)
+          ((> iter limit) (make-Out (Out-session out) (Out-driver out) -5 nil))
+          (t
+           (let* ((p (gpu-matrix out mat poly n 1 -0.125 1.25))
+                  (x1 (gpu-gemm p n n n 0 0 x poly y 1.0 0.0 1))
+                  (p2 (gpu-gemm x1 n n n 0 0 poly poly z 1.0 0.0 1))
+                  (m1 (gpu-gemm p2 n n n 0 0 z mat w 1.0 0.0 1))
+                  (done (gpu-gemm m1 n n n 0 0 w z j 1.0 0.0 1)))
+             (if (not (c/residual-due? iter limit))
+               (gpu-root-loop done dst n limit norm sums j y poly x z w mat (+ iter 1))
+               (let ((checked (read-sums (gpu-norm done sums j (* n n) 3 (+ n 1)) sums 1)))
+                 (if (not (= (Out-code checked) 0)) checked
+                   (let ((residual (at (Out-value checked) 0)))
+                     (cond ((not (c/finite? residual)) (make-Out (Out-session checked) (Out-driver checked) -5 nil))
+                           ((c/f64<= residual (f64* (f64 n) 1.0e-20))
+                            (gpu-matrix checked y dst n 2 (f64* 0.5 (f/pow norm -0.25)) 0.0))
+                           (t (gpu-root-loop checked dst n limit norm sums j y poly x z w mat (+ iter 1))))))))))))
+  ;; Separate graft and preconditioned tiles are normed in that order before applying either scale.
+  (def- (gpu-graft d !e :where (CudaDriver d !e)) ((out (Out d)) (a c/Adam) (packed int) (m0 int) (v0 int)
+          (graft int) (pre int) (sums int) (weight int) (nr int) (nc int) (stride int)) -> (Out d) !e
+    (let* ((count (* nr nc)) (o (c/Adam-options a))
+           (g (launch out "sh_graft" (c/grid count)
+                (vec (u64 packed) (u64 m0) (u64 v0) (u64 graft) (u32 count) (c/encode-adam-constants a))))
+           (gn (gpu-norm g sums graft count 0 0))
+           (pn (gpu-norm gn (+ sums 8) pre count 0 0))
+           (read (read-sums pn sums 2)))
+      (if (not (= (Out-code read) 0)) read
+        (let* ((norms (Out-value read)) (rate (m/graft-rate (at norms 0) (at norms 1) (c/Options-lr o) (c/Options-eps o))))
+          (if (not (c/finite? rate)) (make-Out (Out-session read) (Out-driver read) -5 nil)
+            (gpu-tile read weight pre nr nc stride 1 rate (f64* -1.0 (c/f32 (f64* (c/Options-lr o) (c/Options-decay o))))))))))
+  ;; Follow the C block address planner: six F32 and eight F64 scratch lanes per pitch.
+  (def- (gpu-block d !e :where (CudaDriver d !e))
+        ((out (Out d)) (state State) (block c/Block) (wp int) (gp int) (a c/Adam)) -> (Out d) !e
+    (let* ((nr (c/Block-rows block)) (nc (c/Block-cols block)) (stride (State-cols state))
+           (l (+ (State-state-address state) (c/Block-offset block))) (layout (c/block-layout nr nc))
+           (r (+ l (at layout 0))) (sc (State-scratch-address state))
+           (pitch (c/Plan-pitch (State-plan state))) (slot (* pitch 4)) (offset (* 4 (c/Block-index block)))
+           (li (+ sc slot)) (ri (+ sc (* 2 slot))) (tmp (+ sc (* 3 slot))) (pre (+ sc (* 4 slot)))
+           (graft (+ sc (* 5 slot))) (wide (+ sc (* 6 slot))) (root (+ sc (* 8 slot)))
+           (sums (+ (session-get (Out-session out) "reduce" 0) 8192))
+           (o (c/Adam-options a)) (b2 (c/Options-beta2 o)) (c2 (c/f32 (f64- 1.0 b2)))
+           (g (gpu-tile out (+ gp offset) sc nr nc stride 0 0.0 0.0))
+           (gd (gpu-tile g sc wide nr nc nc 2 0.0 0.0))
+           (left (gpu-gemm gd nr nr nc 0 1 wide wide l c2 b2 1))
+           (right (gpu-gemm left nc nc nr 1 0 wide wide r c2 b2 1))
+           (root-l (gpu-inverse-root right l li nr (c/Options-iterations o) (c/Options-eps o) root pitch sums))
+           (root-r (gpu-inverse-root root-l r ri nc (c/Options-iterations o) (c/Options-eps o) root pitch sums))
+           (pre-l (gpu-gemm root-r nr nc nr 0 0 li sc tmp 1.0 0.0 0))
+           (pre-r (gpu-gemm pre-l nr nc nc 0 0 tmp ri pre 1.0 0.0 0)))
+      (gpu-graft pre-r a sc (+ l (at layout 1)) (+ l (at layout 2)) graft pre sums (+ wp offset) nr nc stride)))
+  ;; GPU roots are recomputed for both factors on every block, regardless of CPU cadence.
+  (def- (gpu-blocks d !e :where (CudaDriver d !e))
+       ((out (Out d)) (state State) (blocks (list c/Block)) (wp int) (gp int) (a c/Adam)) -> (Out d) !e
+    (if (or (null blocks) (not (= (Out-code out) 0))) out
+      (gpu-blocks (gpu-block out state (car blocks) wp gp a) state (cdr blocks) wp gp a)))
+  ;; State metadata validation rejects changed betas/graft and u64 step overflow.
+  (def- step-options? ((state State) (o c/Options) (period int)) -> bool
+    (let ((old (State-options state)))
+      (and (c/options-valid? o) (> period 0) (< (State-step state) 18446744073709551615)
+           (or (= (State-step state) 0)
+               (and (not (null old))
+                    (f64= (c/Options-beta1 o) (c/Options-beta1 old))
+                    (f64= (c/Options-beta2 o) (c/Options-beta2 old))
+                    (= (c/Options-graft o) (c/Options-graft old)))))))
+  ;; The wire options are decoded only after owner and poison validation.
+  (def (step d !e :where (CudaDriver d !e)) ((s Session) (driver d) (owner int) (h any) (wh any) (gh any) (wire any) (period any)) -> (Out d) !e
+    (step-entered (enter s driver owner) h wh gh wire period))
+  ;; Tag 2 and the typed entry share validation without a second capture query.
+  (def- (step-entered d !e :where (CudaDriver d !e))
+        ((out (Out d)) (h any) (wh any) (gh any) (wire any) (period any)) -> (Out d) !e
+    (let ((s (Out-session out)))
+      (cond
+        ((not (= (Out-code out) 0)) out)
+        ((not (and (integerp h) (integerp wh) (integerp gh) (integerp period)))
+         (make-Out s (Out-driver out) -1 nil))
+        (t
+         (let* ((state (state-get s h)) (o (c/decode-options wire)))
+           (cond ((null state) (make-Out s (Out-driver out) -7 nil))
+                 ((or (null o) (not (step-options? state o period))
+                      (session-get s (cat "failed:" (str h)) nil)) (make-Out s (Out-driver out) -1 nil))
+                 (t (step-tensors out h state wh gh o period))))))))
+  ;; Reject stale, unsupported and wrong-dtype tensors distinctly before shape/alias validation.
+  (def- (step-tensors d !e :where (CudaDriver d !e))
+        ((out (Out d)) (h int) (state State) (wh int) (gh int) (o c/Options) (period int)) -> (Out d) !e
+    (let* ((s (Out-session out)) (w (tensor-slot s wh)) (g (tensor-slot s gh))
+           (wc (slot-code s w wh t t)) (gc (slot-code s g gh t nil)))
+      (cond ((not (= wc 0)) (make-Out s (Out-driver out) wc nil))
+            ((not (= gc 0)) (make-Out s (Out-driver out) gc nil))
+            ((or (null w) (null g)) (make-Out s (Out-driver out) -7 nil))
+            ((or (not (= (c/Tensor-dtype w) 0)) (not (= (c/Tensor-dtype g) 0))) (make-Out s (Out-driver out) -8 nil))
+            ((or (not (= (c/Tensor-count w) (* (State-rows state) (State-cols state))))
+                 (not (= (c/Tensor-count g) (c/Tensor-count w))) (= wh gh)
+                 (not (c/disjoint? (c/Tensor-address w) (c/Tensor-bytes w) (c/Tensor-address g) (c/Tensor-bytes g))))
+             (make-Out s (Out-driver out) -1 nil))
+            (t (step-valid out h state w g o period)))))
+  ;; Invalidate host packs/dense fences before a mutable write, never after a refusal.
+  (def (step-valid d !e :where (CudaDriver d !e))
+       ((out (Out d)) (h int) (state State) (w c/Tensor) (g c/Tensor) (o c/Options) (period int)) -> (Out d) !e
+    (let* ((s (session-set (Out-session out) "cache-epoch" (+ (session-get (Out-session out) "cache-epoch" 0) 1)))
+           (start (make-Out s (Out-driver out) 0 nil))
+           (gpu (Session-gpu s))
+           (host (if gpu (vec 0 (c/Tensor-values w) (State-tiles state))
+                      (cpu-blocks state (c/Plan-blocks (State-plan state)) (State-tiles state)
+                                   (c/Tensor-values w) (c/Tensor-values g) o period nil)))
+           (blocks (c/Plan-blocks (State-plan state)))
+           (done (cond ((not gpu) (make-Out s (Out-driver out) (at host 0) nil))
+                       ((null blocks) start)
+                       (t (drain (gpu-blocks start state blocks (c/Tensor-address w) (c/Tensor-address g)
+                                             (c/shampoo-adam o (+ (State-step state) 1))))))))
+      (if (not (= (Out-code done) 0))
+        (make-Out (session-set (Out-session done) (cat "failed:" (str h)) t) (Out-driver done) (Out-code done) nil)
+        (let* ((ns (Out-session done))
+               (next (make-State (State-rows state) (State-cols state) (State-plan state) (at host 2)
+                                  (+ (State-step state) 1) o period (State-state-address state) (State-scratch-address state)))
+               (nw (c/make-Tensor (c/Tensor-handle w) (c/Tensor-session-id w) (c/Tensor-address w)
+                                  (c/Tensor-bytes w) (c/Tensor-count w) (c/Tensor-dtype w) (c/Tensor-gpu w)
+                                  (c/Tensor-flags w) (at host 1))))
+          (make-Out (session-add-tensor (session-set ns "states" (put (session-get ns "states" (map)) h next)) nw)
+                    (Out-driver done) 0 nil)))))
+  ;; Destroy explicitly drains owning streams and preserves resources on wait failure.
+  (def (destroy d !e :where (CudaDriver d !e)) ((s Session) (driver d) (owner int) (h any)) -> (Out d) !e
+    (let ((out (enter s driver owner)))
+      (cond
+        ((not (= (Out-code out) 0)) out)
+        ((not (integerp h)) (make-Out s (Out-driver out) -1 nil))
+        (t
+         (let ((state (state-get s h)))
+           (if (null state)
+             (make-Out s (Out-driver out) -7 nil)
+             (let* ((idle (drain out))
+                    (addresses
+                      (if (and (Session-gpu s)
+                            (> (State-state-address state) 0))
+                        (list (State-state-address state) (State-scratch-address state))
+                        nil))
+                    (ns (Out-session idle))
+                    (retired (session-set (make-Session (Session-id ns) (Session-owner ns) (Session-gpu ns)
+                                                       (del (Session-meta ns) (cat "failed:" (str h))))
+                                          "states" (del (session-get ns "states" (map)) h))))
+               (if (not (= (Out-code idle) 0)) idle
+                 (free-list (make-Out retired (Out-driver idle) 0 nil) addresses)))))))))
+  ;; Keep other optimizers' resources during per-state destruction.
+  (def- remove-addresses ((all (list int)) (removed (list int))) -> (list int)
+    (cond
+      ((null all) nil)
+      ((member (car all) removed) (remove-addresses (cdr all) removed))
+      (t (cons (car all) (remove-addresses (cdr all) removed)))))
+  ;; Static tag dispatch has no effectful function values in a registry.
+  (def (dispatch d !e :where (CudaDriver d !e)) ((s Session) (driver d) (owner int) (tag int) (args any)) -> (Out d) !e
+    (cond
+      ((= tag 1) (create s driver owner args))
+      ((= tag 2)
+       (let ((out (enter s driver owner)))
+         (cond
+           ((not (= (Out-code out) 0)) out)
+           ((and (vecp args) (= (len args) 5))
+            (step-entered out (at args 0) (at args 1) (at args 2) (at args 3) (at args 4)))
+           (t (make-Out s (Out-driver out) -1 nil)))))
+      ((= tag 3) (destroy s driver owner args))
+      ((= tag 4) (teardown s driver owner))
+      (t (let ((out (enter s driver owner)))
+           (if (not (= (Out-code out) 0)) out (make-Out s (Out-driver out) -1 nil)))))))

@@ -1,0 +1,783 @@
+;;; Runner: alien-run
+;;; C launch oracle for the Pure-Alien optimizer runtime, before Phase-3 router/FFI wiring.
+(import cuda_shampoo_core :as c)
+(import cuda_shampoo_math :as m)
+(import cuda_shampoo :as sh)
+(import cuda_shampoo_optim :as op)
+(import cuda_shampoo_roots :as roots)
+
+;; Mock stores pure state and recorded arguments, never driver closures.
+(struct Mock (state (map str any)))
+;; Scripted mode checks each complete call and rejects unexpected or missing calls.
+(impl (sh/CudaDriver Mock)
+  (def capture-state ((driver Mock) (stream int)) -> (sh/Call Mock)
+    (let* ((s (Mock-state driver)) (rc (get-or s "capture-code" 0))
+           (caps (get-or s "caps" (map))) (cap (get-or caps stream 0)))
+      (sh/make-Call (make-Mock (put s "queries" (+ (get-or s "queries" 0) 1))) rc cap)))
+  (def driver-call ((driver Mock) (verb sym) (args (vec any))) -> (sh/Call Mock)
+    (let* ((s (Mock-state driver)) (calls (get-or s "calls" nil))
+           (statuses (get-or s "statuses" (map))) (rc (get-or statuses verb 0))
+           (n (+ (get-or s "n" 0) 1))
+           (code (if (= n (get-or s "fail-at" -1)) (get-or s "fail-code" 700) rc))
+           (recorded (put (put s "n" n) "calls" (append calls (list (cons verb args)))))
+           (next (get-or s "next-id" 1)) (addr (get-or s "addr" 9223372036854779904))
+           (expected (get-or s "expected" nil)))
+      (cond ((get-or s "strict" nil)
+             (if (and (not (null expected)) (equal verb (at (car expected) 0)) (equal args (at (car expected) 1)))
+               (sh/make-Call (make-Mock (put recorded "expected" (cdr expected))) code (at (car expected) 2))
+               (error (cat "C oracle call " (str n) " wanted " (str (if (null expected) 'end (at (car expected) 0)))
+                           ", got " (str verb) (if (equal verb 'launch) (cat " " (at args 0)) "")))))
+            ((equal verb 'fresh-session-id)
+             (sh/make-Call (make-Mock (put recorded "next-id" (+ next 1))) code next))
+            ((equal verb 'load) (sh/make-Call (make-Mock recorded) code 7))
+            ((equal verb 'lt-create) (sh/make-Call (make-Mock recorded) code 8))
+            ((equal verb 'alloc)
+             (sh/make-Call (make-Mock (put recorded "addr" (+ addr (at args 0) 4096))) code addr))
+            (t (sh/make-Call (make-Mock recorded) code 0))))))
+;; Create a clean mock, starting allocations above 2^63.
+(def mock () -> Mock (make-Mock (map)))
+;; Set a fault or live capture status without dispatching work.
+(def cfg ((d Mock) (k str) (v any)) -> Mock (make-Mock (put (Mock-state d) k v)))
+;; Reset logs only, retaining globally monotonic identity allocation.
+(def clear ((d Mock)) -> Mock (cfg (cfg (cfg d "calls" nil) "n" 0) "queries" 0))
+;; Read static operation tags without building any function-valued dispatch table.
+(def tags ((ops (list any))) -> (list sym)
+  (if (null ops) nil (cons (car (car ops)) (tags (cdr ops)))))
+;; Strict log size counts only work calls (live capture queries are counted separately).
+(def ncalls ((d Mock)) -> int (len (get-or (Mock-state d) "calls" nil)))
+;; All checks return their exact count and fail the native executable at runtime.
+(def check ((label str) (ok bool)) -> int !io
+  (if ok 1 (progn (print (cat "[FAIL] " label)) (error label))))
+;; Numerical tolerance includes F32 storage rounding, not algorithmic drift.
+(def near ((a f64) (b f64)) -> bool (f64< (c/absf (f64- a b)) 0.000002))
+;; Compare vectors componentwise with explicit count and finite checks.
+(def same ((a (vec f64)) (b (vec f64)) (i int)) -> bool
+  (and (= (vec-len a) (vec-len b))
+       (or (= i (vec-len a))
+           (and (fixnump i) (near (at a i) (at b i)) (same a b (+ i 1))))))
+;; Canonical native hyperparameters with adaptive root convergence.
+(def opts () -> c/Options (c/make-Options 0.1 0.5 0.5 0.000001 0.01 0 0))
+;; Allocate a session through the globally monotonic mock allocator.
+(def fresh ((d Mock) (gpu bool)) -> (sh/Out Mock) (sh/session-new d 17 gpu 101))
+;; Register disjoint full-width F32 weight/gradient backing.
+(def tensors ((s sh/Session) (w (vec f64)) (g (vec f64))) -> sh/Session
+  (sh/session-add-tensor
+    (sh/session-add-tensor s (c/make-Tensor 11 (sh/Session-id s) 4611686018427387904
+                             (* 4 (vec-len w)) (vec-len w) 0 (sh/Session-gpu s) 0 w))
+    (c/make-Tensor 12 (sh/Session-id s) 9223372036854775808
+                   (* 4 (vec-len g)) (vec-len g) 0 (sh/Session-gpu s) 0 g)))
+;; Require a live state when an accepting test inspects its published metadata.
+(def state! ((s sh/Session) (h int)) -> sh/State
+  (let ((v (sh/state-get s h))) (if (null v) (error "missing state") v)))
+;; Read a test tensor's host values from the runtime table.
+(def weights ((s sh/Session)) -> (vec f64)
+  (c/Tensor-values (get (sh/session-get s "tensors" (map)) 11)))
+;; Test fixtures require published tensor slots, including optional optimizer outputs.
+(def values! ((s sh/Session) (h int)) -> (vec f64)
+  (let ((x (sh/tensor-slot s h))) (if (null x) (error "missing tensor") (c/Tensor-values x))))
+
+;; Exact byte ABI roundtrips include high u64 bits and reserved-field refusal.
+(def wire-tests () -> int !io
+  (let* ((o (opts)) (wire (c/encode-options o)) (parsed (or (c/decode-options wire) o))
+         (a (c/make-Adam o 1.0 0.5 0.01 9223372036854775809 1))
+         (aw (c/encode-adam a t)) (ap (or (c/decode-adam aw t) a)))
+    (+ (check "options ABI size" (= (len wire) 28))
+       (check "options epsilon offset" (= (c/read-uint wire 12 4) (u64-and (f64->f32-bits 0.000001) 4294967295)))
+       (check "options graft offset" (= (c/read-uint wire 20 4) 0))
+       (check "options root limit offset" (= (c/read-uint wire 24 4) 0))
+       (check "options roundtrip" (equal wire (c/encode-options parsed)))
+       (check "short options" (null (c/decode-options "")))
+       (check "long options" (null (c/decode-options (cat wire "x"))))
+       (check "nonstring options" (null (c/decode-options (vec))))
+       (check "Adam V1 size" (= (len (c/encode-adam a nil)) 40))
+       (check "Adam V3 size" (= (len aw) 48))
+       (check "Adam high step exact" (= (c/Adam-step ap) 9223372036854775809))
+       (check "Adam flags offset" (= (c/read-uint aw 40 4) 1))
+       (check "Adam reserved refusal" (null (c/decode-adam (cat (substring aw 0 44) (c/write-uint 1 4)) t)))
+       (check "all byte values retained" (= (c/read-uint (c/write-uint 18446744073709551615 8) 0 8) 18446744073709551615)))))
+;; Full-width addresses, nulls, aligned ranges and aliasing are validated without a driver.
+(def address-tests () -> int !io
+  (+ (check "pointer zero" (not (c/span? 0 4)))
+     (check "negative pointer" (not (c/span? -1 4)))
+     (check "2^62" (c/span? 4611686018427387904 4))
+     (check "2^63" (c/span? 9223372036854775808 4))
+     (check "u64 endpoint" (c/span? 18446744073709551612 4))
+     (check "u64 overflow" (not (c/span? 18446744073709551612 5)))
+     (check "pointer 2^64" (not (c/span? 18446744073709551616 0)))
+     (check "negative size" (not (c/span? 1 -1)))
+     (check "adjacent ranges" (c/disjoint? 100 4 104 4))
+     (check "overlap ranges" (not (c/disjoint? 100 8 104 4)))
+     (check "zero handle" (not (c/tensor-valid? (c/make-Tensor 0 1 4096 4 1 0 nil 0 (vec 1.0)) 1 nil t)))
+     (check "zero backing" (not (c/tensor-valid? (c/make-Tensor 1 1 0 4 1 0 nil 0 (vec 1.0)) 1 nil t)))
+     (check "foreign backing" (not (c/tensor-valid? (c/make-Tensor 1 2 4096 4 1 0 nil 0 (vec 1.0)) 1 nil t)))
+     (check "readonly mutable" (not (c/tensor-valid? (c/make-Tensor 1 1 4096 4 1 0 nil 16 (vec 1.0)) 1 nil t)))
+     (check "mmap forbidden" (not (c/tensor-valid? (c/make-Tensor 1 1 4096 4 1 0 nil 1 (vec 1.0)) 1 nil nil)))
+     (check "kv forbidden" (not (c/tensor-valid? (c/make-Tensor 1 1 4096 4 1 0 nil 2 (vec 1.0)) 1 nil nil)))
+     (check "dtype alignment" (not (c/tensor-valid? (c/make-Tensor 1 1 4097 4 1 0 nil 0 (vec 1.0)) 1 nil t)))))
+;; Kronecker factors and inverse roots use independently computed analytical fixtures.
+(def math-tests () -> int !io
+  (let* ((g (vec 1.0 2.0 3.0 4.0))
+         (left (m/gram (m/zeros 4) g 2 2 nil 1.0)) (right (m/gram (m/zeros 4) g 2 2 t 1.0))
+         (root (m/inverse-root (vec 16.0 0.0 0.0 81.0) 2 4 0 0.0))
+         (coupled (m/inverse-root (vec 5.0 4.0 4.0 5.0) 2 2 0 0.0))
+         (damped (m/inverse-root (vec 0.0) 1 4 0 16.0))
+         (o (opts)) (tile (m/tile-step (m/tile-new 1 1) (vec 1.0) (vec 2.0) 1 1 o 1 1)))
+    (+ (check "L += GG^T" (same left (vec 5.0 11.0 11.0 25.0) 0))
+       (check "R += G^TG" (same right (vec 10.0 14.0 14.0 20.0) 0))
+       (check "EMA L" (same (m/gram left g 2 2 nil 0.5) left 0))
+       (check "coupled root converged" (= (m/Root-code root) 0))
+       (check "fourth root diagonal" (same (m/Root-value root) (vec 0.5 0.0 0.0 0.3333333333333333) 0))
+       (check "offdiagonal coupled convergence" (= (m/Root-code coupled) 0))
+       (check "offdiagonal inverse sqrt" (same (m/Root-value coupled) (vec 0.6666666667 -0.3333333333 -0.3333333333 0.6666666667) 0))
+       (check "damping root" (same (m/Root-value damped) (vec 0.5) 0))
+       (check "no convergence at one iteration" (= (m/Root-code (m/inverse-root (vec 1.0 0.0 0.0 100.0) 2 4 1 0.0)) -5))
+       (check "zero matrix no convergence" (= (m/Root-code (m/inverse-root (vec 0.0) 1 4 0 0.0)) -5))
+       (check "negative damping" (= (m/Root-code (m/inverse-root (vec 1.0) 1 4 0 -1.0)) -1))
+       (check "invalid p" (= (m/Root-code (m/inverse-root (vec 1.0) 1 3 0 0.0)) -1))
+       (check "first root due" (c/root-due? 1 4))
+       (check "cached root step 2" (not (c/root-due? 2 4)))
+       (check "period root step 5" (c/root-due? 5 4))
+       (check "default root every step" (c/root-due? 2 1))
+       (check "invalid root cadence" (not (c/root-due? 1 0)))
+       (check "residual early cadence" (not (c/residual-due? 7 64)))
+       (check "residual native cadence" (c/residual-due? 8 64))
+       (check "residual at limit" (c/residual-due? 9 9))
+       (check "preconditioned step" (= (m/TileStep-code tile) 0))
+       (check "Adam graft decay parity" (near (at (m/TileStep-weights tile) 0) 0.8990002))
+       (check "momentum m" (near (at (m/Tile-m (m/TileStep-tile tile)) 0) 1.0))
+       (check "momentum v" (near (at (m/Tile-v (m/TileStep-tile tile)) 0) 2.0))
+       (check "graft zero preconditioned norm uses epsilon" (f64= (m/graft-rate 4.0 0.0 1.0 0.01) -200.0)))))
+;; NaN/Inf and epsilon/damping checks must not silently clamp invalid inputs.
+(def validation-tests () -> int !io
+  (let ((nan (bits->f64 9221120237041090560)) (inf (bits->f64 9218868437227405312)))
+    (+ (check "NaN epsilon" (not (c/options-valid? (c/make-Options 0.1 0.5 0.5 nan 0.0 0 0))))
+       (check "Inf lr" (not (c/options-valid? (c/make-Options inf 0.5 0.5 0.01 0.0 0 0))))
+       (check "zero epsilon" (not (c/options-valid? (c/make-Options 0.1 0.5 0.5 0.0 0.0 0 0))))
+       (check "negative epsilon" (not (c/options-valid? (c/make-Options 0.1 0.5 0.5 -1.0 0.0 0 0))))
+       (check "beta1 endpoint" (not (c/options-valid? (c/make-Options 0.1 1.0 0.5 0.01 0.0 0 0))))
+       (check "Shampoo beta2 endpoint" (not (c/options-valid? (c/make-Options 0.1 0.5 1.0 0.01 0.0 0 0))))
+       (check "Adam cumulative beta2" (c/adam-valid? (c/make-Adam (c/make-Options 0.1 0.5 1.0 0.01 0.0 0 0) 1.0 1.0 1.0 1 0)))
+       (check "bad graft" (not (c/options-valid? (c/make-Options 0.1 0.5 0.5 0.01 0.0 2 0))))
+       (check "bad iterations" (not (c/options-valid? (c/make-Options 0.1 0.5 0.5 0.01 0.0 0 65))))
+       (check "NaN matrix" (= (m/Root-code (m/inverse-root (vec nan) 1 4 0 0.0)) -5))
+       (check "Inf matrix" (= (m/Root-code (m/inverse-root (vec inf) 1 4 0 0.0)) -5))
+       (check "NaN damping" (= (m/Root-code (m/inverse-root (vec 1.0) 1 4 0 nan)) -1))
+       (check "Inf damping" (= (m/Root-code (m/inverse-root (vec 1.0) 1 4 0 inf)) -1)))))
+;; Every fatal code is tested in both signs and in a real runtime dispatch chain.
+(def fatal-tests ((codes (list int))) -> int !io
+  (if (null codes) 0
+    (let* ((code (car codes)) (opened (fresh (mock) t)) (s (sh/Out-session opened))
+           (d (cfg (clear (sh/Out-driver opened)) "statuses" (map 'gemm code)))
+           (out (sh/execute-ops (sh/make-Out s d 0 nil)
+                   (list (cons 'gemm (vec)) (cons 'free (vec 4096)) (cons 'unload (vec 7)))))
+           (refused (sh/create (sh/Out-session out) (clear (sh/Out-driver out)) 17 (vec "bad"))))
+      (+ (check (cat "fatal classifier " (str code)) (c/sticky-cu? code))
+         (check (cat "signed fatal classifier " (str code)) (c/sticky-cu? (- 0 code)))
+         (check (cat "fatal poison " (str code)) (= (sh/Out-code out) -10))
+         (check (cat "fatal stops work " (str code)) (= (ncalls (sh/Out-driver out)) 1))
+         (check (cat "fatal first code " (str code)) (= (sh/session-get (sh/Out-session out) "first-cu" 0) code))
+         (check (cat "poison before parse " (str code)) (= (sh/Out-code refused) -10))
+         (check (cat "poison zero work " (str code)) (= (ncalls (sh/Out-driver refused)) 0))
+         (fatal-tests (cdr codes))))))
+;; Nonsticky errors stop this request but do not make later valid work impossible.
+(def nonfatal-tests ((codes (list int))) -> int !io
+  (if (null codes) 0
+    (let* ((code (car codes)) (opened (fresh (mock) t)) (s (sh/Out-session opened))
+           (d (cfg (clear (sh/Out-driver opened)) "statuses" (map 'gemm code)))
+           (out (sh/work (sh/make-Out s d 0 nil) 'gemm (vec))))
+      (+ (check (cat "nonfatal classifier " (str code)) (not (c/sticky-cu? code)))
+         (check (cat "nonfatal no poison " (str code)) (not (sh/session-get (sh/Out-session out) "poison" nil)))
+         (check (cat "nonfatal backend error " (str code)) (= (sh/Out-code out) -11))
+         (nonfatal-tests (cdr codes))))))
+;; Owner, poison and capture guards precede malformed arguments and all work calls.
+(def guard-tests () -> int !io
+  (let* ((opened (fresh (mock) t)) (s (sh/Out-session opened)) (d (clear (sh/Out-driver opened)))
+         (foreign (sh/create s d 18 (vec "malformed")))
+         (poisoned (sh/create (sh/session-poison s 700) d 17 (vec "malformed")))
+         (live (sh/create s (cfg d "caps" (map 101 1)) 17 (vec "malformed")))
+         (flag (sh/create (sh/session-set s "capturing" t) d 17 (vec "malformed")))
+         (cap900 (sh/create s (cfg d "capture-code" 900) 17 (vec "malformed")))
+         (capfatal (sh/create s (cfg d "capture-code" 700) 17 (vec "malformed")))
+         (second (fresh (sh/Out-driver opened) t)))
+    (+ (check "ownership before parsing" (= (sh/Out-code foreign) -3))
+       (check "ownership zero calls" (= (ncalls (sh/Out-driver foreign)) 0))
+       (check "ownership zero queries" (= (get-or (Mock-state (sh/Out-driver foreign)) "queries" 0) 0))
+       (check "fresh poison before parsing" (= (sh/Out-code poisoned) -10))
+       (check "fresh poison zero calls" (= (ncalls (sh/Out-driver poisoned)) 0))
+       (check "fresh poison zero queries" (= (get-or (Mock-state (sh/Out-driver poisoned)) "queries" 0) 0))
+       (check "live capture refusal" (= (sh/Out-code live) -9))
+       (check "live capture zero work" (= (ncalls (sh/Out-driver live)) 0))
+       (check "live capture queried" (= (get-or (Mock-state (sh/Out-driver live)) "queries" 0) 1))
+       (check "capture flag no query" (= (get-or (Mock-state (sh/Out-driver flag)) "queries" 0) 0))
+       (check "capture flag zero work" (= (ncalls (sh/Out-driver flag)) 0))
+       (check "capture status 900 refused" (= (sh/Out-code cap900) -9))
+       (check "capture status 900 zero work" (= (ncalls (sh/Out-driver cap900)) 0))
+       (check "capture fatal immediate poison" (= (sh/Out-code capfatal) -10))
+       (check "monotonic unique session-id" (= (sh/Session-id (sh/Out-session second)) (+ 1 (sh/Session-id s))))
+       (check "foreign state handle bits" (null (sh/state-get (sh/Out-session second) (sh/state-handle (sh/Session-id s) 1)))))))
+;; Teardown drains ALL streams before resources; failed wait abandons in-flight buffers.
+(def teardown-tests () -> int !io
+  (let* ((opened (fresh (mock) t))
+         (s (sh/session-set (sh/session-set (sh/session-add-stream (sh/Out-session opened) 202) "resources" (list 4096 8192)) "module" 7))
+         (d (clear (sh/Out-driver opened))) (done (sh/teardown s d 17))
+         (verbs (tags (get-or (Mock-state (sh/Out-driver done)) "calls" nil)))
+         (wait (sh/teardown s (cfg d "statuses" (map 'sync 900)) 17))
+         (cleanup (sh/teardown (sh/session-set s "first-cu" 704) (cfg d "statuses" (map 'free 713)) 17))
+         (abandoned (sh/teardown (sh/session-poison s 700) d 17)))
+    (+ (check "all-stream teardown order" (equal verbs (list 'sync 'sync 'free 'free 'unload)))
+       (check "teardown success" (= (sh/Out-code done) 0))
+       (check "workspace teardown resources" (null (sh/session-get (sh/Out-session done) "resources" nil)))
+       (check "workspace teardown state table" (= (len (sh/session-get (sh/Out-session done) "states" (map))) 0))
+       (check "wait 900 poisons" (= (sh/Out-code wait) -10))
+       (check "wait 900 still drains both streams, no frees" (= (ncalls (sh/Out-driver wait)) 2))
+       (check "wait 900 retains buffers" (equal (sh/session-get (sh/Out-session wait) "resources" nil) (list 4096 8192)))
+       (check "cleanup first-error preserved" (= (sh/session-get (sh/Out-session cleanup) "first-cu" 0) 704))
+       (check "poison teardown no driver" (= (ncalls (sh/Out-driver abandoned)) 0))
+       (check "poison teardown closes" (sh/session-get (sh/Out-session abandoned) "closed" nil)))))
+;; Integrated host steps preserve optimizer options, generation handles and shard boundaries.
+(def runtime-tests () -> int !io
+  (let* ((opened (fresh (mock) nil)) (s (tensors (sh/Out-session opened) (vec 1.0) (vec 2.0)))
+         (d (clear (sh/Out-driver opened))) (created (sh/create s d 17 (vec 1 1 0 0 1)))
+         (h (sh/Out-value created)) (stepped (sh/step (sh/Out-session created) d 17 h 11 12 (c/encode-options (opts)) 1))
+         (zero (sh/step (sh/Out-session created) d 17 0 11 12 (c/encode-options (opts)) 1))
+         (alias (sh/step (sh/Out-session created) d 17 h 11 11 (c/encode-options (opts)) 1))
+         (foreign (fresh (sh/Out-driver opened) nil))
+         (foreign-table (sh/session-set (sh/Out-session foreign) "states" (sh/session-get (sh/Out-session created) "states" (map))))
+         (changed (sh/step (sh/Out-session stepped) d 17 h 11 12
+                           (c/encode-options (c/make-Options 0.1 0.6 0.5 0.000001 0.01 0 0)) 1))
+         (destroyed (sh/destroy (sh/Out-session stepped) d 17 h)))
+    (+ (check "CPU create" (= (sh/Out-code created) 0))
+       (check "CPU step" (= (sh/Out-code stepped) 0))
+       (check "CPU scalar parity" (near (at (weights (sh/Out-session stepped)) 0) 0.8990002))
+       (check "CPU no driver work" (= (ncalls (sh/Out-driver stepped)) 0))
+       (check "handle 0 refused" (= (sh/Out-code zero) -7))
+       (check "alias refused" (= (sh/Out-code alias) -1))
+       (check "alias zero driver work" (= (ncalls (sh/Out-driver alias)) 0))
+       (check "cross-session handle with table collision" (null (sh/state-get foreign-table h)))
+       (check "changed betas refused" (= (sh/Out-code changed) -1))
+       (check "state step published" (= (sh/State-step (state! (sh/Out-session stepped) h)) 1))
+       (check "cache invalidated" (= (sh/session-get (sh/Out-session stepped) "cache-epoch" 0) 1))
+       (check "destroy" (= (sh/Out-code destroyed) 0))
+       (check "destroy removes handle" (null (sh/state-get (sh/Out-session destroyed) h)))
+       (check "double destroy stale" (= (sh/Out-code (sh/destroy (sh/Out-session destroyed) d 17 h)) -7)))))
+;; Packed weights are distinct exact integers, so misplaced lanes cannot compare equal.
+(def- scatter-values ((dst (!vec f64)) (i i64) (n i64)) -> (vec f64)
+  (if (fx= i n) dst
+    (scatter-values (vec-set dst i (f64 (fx+ i 1))) (fx+ i 1) n)))
+;; Independently decode every lane of the strided tile and check the original vector too.
+(def- scatter-exact? ((actual (vec f64)) (original (vec f64)) (i i64) (n i64)) -> bool
+  (if (fx= i n) t
+    (let* ((col (fxmod i 8))
+           (want (if (and (fx>= col 2) (fx< col 6)) (f64 (fx+ (fx* (fx/ i 8) 4) (fx- col 1))) -1.0)))
+      (and (= (f64->bits (at actual i)) (f64->bits want))
+           (f64= (at original i) -1.0)
+           (scatter-exact? actual original (fx+ i 1) n)))))
+;; Time the production scatter only, then consume a changed lane outside the sample.
+(def- scatter-sample ((w (vec f64)) (packed (vec f64)) (block c/Block) (n i64)) -> i64 !io
+  (let* ((start (sys-time-ns)) (out (sh/scatter w packed block n)) (ns (fx- (sys-time-ns) start)))
+    (if (f64= (at out (fx- n 1)) 3.0) ns 0)))
+;; Interleave sizes and take minima to reduce scheduler and GC noise.
+(def- scatter-samples ((small (vec f64)) (large (vec f64)) (sp (vec f64)) (lp (vec f64))
+                       (sb c/Block) (lb c/Block) (left i64) (a i64) (b i64)) -> (vec i64) !io
+  (if (fx= left 0) (vec a b)
+    (let* ((s (scatter-sample small sp sb 4096)) (l (scatter-sample large lp lb 16384)))
+      (scatter-samples small large sp lp sb lb (fx- left 1) (if (fx< s a) s a) (if (fx< l b) l b)))))
+;; A fourfold input increase must stay well below the old quadratic copy cost.
+(def- scatter-tests () -> int !io
+  (let* ((n 16384) (w (vec-make n -1.0))
+         (p (scatter-values (vec-make 8192 0.0) 0 8192))
+         (actual (sh/scatter w p (c/make-Block 2 0 2048 4) 8))
+         (exact (check "scatter 16384 exact strided parity and immutable input"
+                   (and (= (vec-len actual) n) (scatter-exact? actual w 0 n))))
+         (times (scatter-samples (vec-make 4096 -1.0) w (vec-make 4096 3.0) (vec-make n 3.0)
+                    (c/make-Block 0 0 1 4096) (c/make-Block 0 0 1 n) 5 1152921504606846975 1152921504606846975))
+         (small (at times 0)) (large (at times 1)))
+    (+ exact (check "scatter linear scaling at 16384" (and (> small 0) (> large 0) (< large (* 8 small)))))))
+;; Exact binary fractions make a zero-gradient step pure 15/16 weight decay.
+(def- cpu-block-wire () -> str
+  (c/encode-options (c/make-Options 0.125 0.5 0.5 0.25 0.5 0 0)))
+;; Shared test setup is outside the timed interval.
+(def- cpu-block-fixture ((cols i64) (w (vec f64)) (g (vec f64))) -> (sh/Out Mock)
+  (let ((opened (fresh (mock) nil)))
+    (sh/create (tensors (sh/Out-session opened) w g) (clear (sh/Out-driver opened)) 17 (vec 4 cols 4 0 1))))
+;; Compare every lane against the analytical decay oracle and the unmodified input.
+(def- cpu-block-exact? ((w (vec f64)) (out (vec f64)) (i i64) (n i64) (scale f64)) -> bool
+  (if (fx= i n) t
+    (let ((want (f64 (fx+ i 1))))
+      (and (= (f64->bits (at w i)) (f64->bits want))
+           (= (f64->bits (at out i)) (f64->bits (f64* want scale)))
+           (cpu-block-exact? w out (fx+ i 1) n scale)))))
+;; Time the production step, then verify bit parity for all lanes outside the sample.
+(def- cpu-block-sample ((created (sh/Out Mock)) (wire str)) -> i64 !io
+  (let* ((s (sh/Out-session created)) (d (sh/Out-driver created)) (h (sh/Out-value created))
+         (w (weights s)) (n (vec-len w)) (start (sys-time-ns))
+         (out (sh/step s d 17 h 11 12 wire 4)) (ns (fx- (sys-time-ns) start)))
+    (if (and (= (sh/Out-code out) 0) (cpu-block-exact? w (weights (sh/Out-session out)) 0 n 0.9375))
+      ns (error "CPU 4x4 block step bit parity"))))
+;; Interleave sizes and keep minima to reduce scheduler and GC noise.
+(def- cpu-block-samples ((fixtures (vec (sh/Out Mock))) (wire str) (left i64)
+                         (a i64) (b i64) (c0 i64)) -> (vec i64) !io
+  (if (fx= left 0) (vec a b c0)
+    (let* ((s (cpu-block-sample (at fixtures 0) wire))
+           (m (cpu-block-sample (at fixtures 1) wire))
+           (l (cpu-block-sample (at fixtures 2) wire)))
+      (cpu-block-samples fixtures wire (fx- left 1)
+        (if (fx< s a) s a) (if (fx< m b) m b) (if (fx< l c0) l c0)))))
+;; With fixed 4x4 tiles, a 16x size increase must stay near linear, not copy per tile.
+(def- cpu-block-scaling-test () -> int !io
+  (let* ((fixtures (vec (cpu-block-fixture 256 (scatter-values (vec-make 1024 0.0) 0 1024) (vec-make 1024 0.0))
+                        (cpu-block-fixture 1024 (scatter-values (vec-make 4096 0.0) 0 4096) (vec-make 4096 0.0))
+                        (cpu-block-fixture 4096 (scatter-values (vec-make 16384 0.0) 0 16384) (vec-make 16384 0.0))))
+         (times (cpu-block-samples fixtures (cpu-block-wire) 5 1152921504606846975 1152921504606846975 1152921504606846975))
+         (small (at times 0)) (medium (at times 1)) (large (at times 2)))
+    (check "CPU 4x4 blocks scale linearly through 16384 weights"
+      (and (> small 0) (> medium 0) (> large 0)
+           (< medium (* 7 small)) (< large (* 7 medium)) (< large (* 24 small))))))
+;; A NaN in block nine fails after eight writes; neither weights nor tile state may publish.
+(def- cpu-block-rollback-test () -> int !io
+  (let* ((w (scatter-values (vec-make 256 0.0) 0 256))
+         (g (vec-set (vec-make 256 0.0) 32 (bits->f64 9221120237041090560)))
+         (created (cpu-block-fixture 64 w g)) (h (sh/Out-value created))
+         (s (sh/Out-session created)) (state (state! s h))
+         (out (sh/step s (sh/Out-driver created) 17 h 11 12 (cpu-block-wire) 4))
+         (after (sh/Out-session out)))
+    (+ (check "CPU 4x4 step fails mid-block sequence" (= (sh/Out-code out) -5))
+       (check "CPU 4x4 failure leaves original and published weights bit-exact"
+         (cpu-block-exact? w (weights after) 0 256 1.0))
+       (check "CPU 4x4 failure does not publish tile state"
+         (equal (state! after h) state)))))
+;; Uneven blocks and empty distributed shards retain native layout offsets and ownership.
+(def block-tests () -> int !io
+  (let* ((p (c/plan-state 3 5 2 0 2)) (q (c/plan-state 3 5 2 1 2))
+         (empty (c/plan-state 1 1 2 1 2)) (opened (fresh (mock) t))
+         (s (tensors (sh/Out-session opened) (vec 1.0 1.0 1.0 1.0) (vec 1.0 2.0 3.0 4.0)))
+         (d (clear (sh/Out-driver opened))) (created (sh/create s d 17 (vec 2 2 2 0 1))))
+    (+ (check "rank0 tile count" (= (len (c/Plan-blocks p)) 3))
+       (check "rank1 tile count" (= (len (c/Plan-blocks q)) 3))
+       (check "rank0 cyclic index" (= (c/Block-index (car (cdr (c/Plan-blocks p)))) 4))
+       (check "rank1 cyclic index" (= (c/Block-index (car (c/Plan-blocks q))) 2))
+       (check "native pitch" (= (c/Plan-pitch p) 64))
+       (check "native scratch bytes" (= (c/Plan-scratch-bytes p) 5632))
+       (check "native block layout" (equal (c/block-layout 2 2) (vec 512 1024 1280 1536)))
+       (check "empty rank state" (= (c/Plan-state-bytes empty) 0))
+       (check "empty rank scratch" (= (c/Plan-scratch-bytes empty) 0))
+       (check "invalid rank" (< (c/Plan-state-bytes (c/plan-state 1 1 0 1 1)) 0))
+       (check "GPU create" (= (sh/Out-code created) 0))
+       (check "GPU generation published" (= (sh/session-get (sh/Out-session created) "generation" 0) 1)))))
+;; Optimizer fast paths have independent one-element analytical oracles.
+(def optimizer-tests () -> int !io
+  (let* ((o (c/make-Options 0.1 0.5 0.5 0.000001 0.01 0 0))
+         (a (c/make-Adam o 1.0 100.0 100.0 1 0))
+         (r (m/adam-step (vec 1.0) (vec 2.0) (vec 0.0) (vec 0.0) (vec) a t))
+         (clipped (m/adam-step (vec 1.0) (vec 2.0) (vec 0.0) (vec 0.0) (vec)
+                       (c/make-Adam o 1.0 0.0 0.01 1 0) nil))
+         (tw (m/adam-step (vec 1.0 2.0) (vec 2.0 2.0) (vec 0.0 0.0) (vec 0.0 0.0) (vec)
+                  (c/make-Adam o 1.0 0.0 0.01 1 1) nil))
+         (rms (m/tile-step (m/tile-new 1 1) (vec 1.0) (vec 2.0) 1 1
+                 (c/make-Options 0.1 0.5 0.5 0.000001 0.01 1 0) 1 1))
+         (row (m/rowwise-step (vec 1.0 2.0 3.0 4.0) (vec 0.0 0.0) (vec 1) (vec 3.0 4.0) 2 0.1 0.000001 0.0)))
+    (+ (check "Adam weights" (near (at (m/AdamStep-weights r) 0) 0.89900005))
+       (check "Adam moment" (near (at (m/AdamStep-m r) 0) 1.0))
+       (check "Adam variance" (near (at (m/AdamStep-v r) 0) 2.0))
+       (check "BF16 shadow" (= (at (m/AdamStep-shadow r) 0) 16230))
+       (check "elementwise clip" (near (at (m/AdamStep-weights clipped) 0) 0.989))
+       (check "tensorwise clip" (same (m/AdamStep-weights tw) (vec 0.989 1.988) 0))
+       (check "RMS graft" (near (at (m/TileStep-weights rms) 0) 0.85757885))
+       (check "rowwise mean-square accumulator" (near (at (at row 1) 1) 12.5))
+       (check "rowwise untouched row" (near (at (at row 0) 0) 1.0))
+       (check "rowwise updated row" (near (at (at row 0) 2) 2.9151472)))))
+;; Additional boundary tests exercise the accepting fast-path wrappers and deferred frees.
+(def integration-tests () -> int !io
+  (let* ((opened (fresh (mock) nil)) (base (tensors (sh/Out-session opened) (vec 1.0) (vec 2.0)))
+         (s (sh/session-add-tensor
+              (sh/session-add-tensor base (c/make-Tensor 13 (sh/Session-id base) 4096 4 1 0 nil 0 (vec 0.0)))
+              (c/make-Tensor 14 (sh/Session-id base) 8192 4 1 0 nil 0 (vec 0.0))))
+         (d (clear (sh/Out-driver opened)))
+         (a (c/make-Adam (opts) 1.0 100.0 100.0 1 0))
+         (adam (op/adam s d 17 (vec 11 12 13 14 0 0) (c/encode-adam a t) t))
+         (bad (op/adam s d 17 (vec 11 12 13 11 0 0) (c/encode-adam a t) t))
+         (poison (op/adam (sh/session-poison s 700) d 17 (vec "bad") nil t))
+         (foreign (op/adam s d 18 nil nil t))
+         (gpu (fresh (mock) t)) (gd (clear (sh/Out-driver gpu)))
+         (created (sh/create (sh/Out-session gpu) gd 17 (vec 1 1 1 0 1)))
+         (cs (sh/session-add-stream (sh/Out-session created) 202))
+         (cd (clear (sh/Out-driver created)))
+         (done (sh/teardown cs cd 17))
+         (wait (sh/create (sh/Out-session gpu) (cfg gd "statuses" (map 'sync 900)) 17 (vec 1 1 1 0 1)))
+         (alloc-zero (sh/create (sh/Out-session gpu) (cfg gd "addr" 0) 17 (vec 1 1 1 0 1)))
+         (capture2 (sh/create cs (cfg cd "caps" (map 202 1)) 17 (vec 1 1 1 0 1)))
+         (cached1 (m/tile-step (m/tile-new 1 1) (vec 1.0) (vec 2.0) 1 1 (opts) 1 4))
+         (cached2 (m/tile-step (m/TileStep-tile cached1) (m/TileStep-weights cached1) (vec 3.0) 1 1 (opts) 2 4)))
+    (+ (check "Adam FFI wrapper" (= (sh/Out-code adam) 0))
+       (check "Adam FFI weight parity" (near (at (weights (sh/Out-session adam)) 0) 0.89900005))
+       (check "Adam FFI no work" (= (ncalls (sh/Out-driver adam)) 0))
+       (check "Adam alias refused" (= (sh/Out-code bad) -1))
+       (check "Adam poison before parse" (= (sh/Out-code poison) -10))
+       (check "Adam poison zero driver" (= (ncalls (sh/Out-driver poison)) 0))
+       (check "Adam ownership before parse" (= (sh/Out-code foreign) -3))
+       (check "all owning streams and Lt teardown" (equal (tags (get-or (Mock-state (sh/Out-driver done)) "calls" nil))
+                         (list 'sync 'sync 'free 'free 'free 'free 'lt-destroy 'unload)))
+       (check "loaded workspace teardown" (= (sh/Out-code done) 0))
+       (check "loaded resources empty" (null (sh/session-get (sh/Out-session done) "resources" nil)))
+       (check "creation wait poison" (= (sh/Out-code wait) -10))
+       (check "creation wait retains allocations" (= (len (sh/session-get (sh/Out-session wait) "resources" nil)) 4))
+       (check "creation wait never frees" (not (member 'free (tags (get-or (Mock-state (sh/Out-driver wait)) "calls" nil)))))
+       (check "driver null allocation refusal" (= (sh/Out-code alloc-zero) -1))
+       (check "driver null stops allocations" (= (ncalls (sh/Out-driver alloc-zero)) 2))
+       (check "saved stream live capture refusal" (= (sh/Out-code capture2) -9))
+       (check "saved stream live capture zero work" (= (ncalls (sh/Out-driver capture2)) 0))
+       (check "cached root numerical step" (= (m/TileStep-code cached2) 0))
+       (check "cached root not recomputed" (equal (m/Tile-li (m/TileStep-tile cached1)) (m/Tile-li (m/TileStep-tile cached2))))
+       (check "cached factors still accumulate" (near (at (m/Tile-left (m/TileStep-tile cached2)) 0) 5.5)))))
+;; Alternative roots and C parameter frames are checked against analytical values.
+(def root-abi-tests () -> int !io
+  (let* ((a (vec 5.0 4.0 4.0 5.0))
+         (svd (roots/matrix-root a 2 2 0 0.0 'svd))
+         (chol (roots/matrix-root a 2 2 0 0.0 'cholesky))
+         (p (c/plan-state 2 2 2 0 1))
+         (block (c/make-Block 9223372036854775808 4611686018427387904 2 3))
+         (slot (c/make-Tensor 9223372036854775809 1 9223372036854775808 4 1 0 t 0 (vec 1.0))))
+    (+ (check "SVD root converged" (= (m/Root-code svd) 0))
+       (check "SVD root analytical" (same (m/Root-value svd) (vec 0.6666666667 -0.3333333333 -0.3333333333 0.6666666667) 0))
+       (check "Cholesky damped root converged" (= (m/Root-code chol) 0))
+       (check "Cholesky analytical parity" (same (m/Root-value chol) (m/Root-value svd) 0))
+       (check "Cholesky rejects indefinite" (= (m/Root-code (roots/cholesky-damped (vec -1.0) 1 2 0 0.0)) -5))
+       (check "SVD rejects indefinite" (= (m/Root-code (roots/spectral-root (vec -1.0) 1 2 0 0.0)) -5))
+       (check "unknown root method" (= (m/Root-code (roots/matrix-root a 2 2 0 0.0 'other)) -1))
+       (check "block ABI size" (= (len (c/encode-block block)) 24))
+       (check "block high-bit index" (= (c/read-uint (c/encode-block block) 0 8) 9223372036854775808))
+       (check "block offset ABI" (= (c/read-uint (c/encode-block block) 8 8) 4611686018427387904))
+       (check "plan ABI size" (= (len (c/encode-plan p 2 2 2 0 1)) 56))
+       (check "plan pitch offset" (= (c/read-uint (c/encode-plan p 2 2 2 0 1) 24 8) 64))
+       (check "step meta ABI size" (= (len (c/encode-step-meta 9223372036854775808 (opts) t)) 24))
+       (check "step meta failed offset" (= (c/read-uint (c/encode-step-meta 1 (opts) t) 20 4) 1))
+       (check "GEMM key ABI size" (= (len (c/encode-gemm-key 2 3 4 0 1 1 1)) 32))
+       (check "sparse ABI size" (= (len (c/encode-sparse 2 3 4 0 1 (opts))) 32))
+       (check "tensor ABI size" (= (len (c/encode-tensor slot)) 48))
+       (check "tensor high-bit handle" (= (c/read-uint (c/encode-tensor slot) 0 8) 9223372036854775809))
+       (check "tensor high-bit address" (= (c/read-uint (c/encode-tensor slot) 8 8) 9223372036854775808))
+       (check "Adam launch constants ABI" (= (len (c/encode-adam-constants (c/make-Adam (opts) 1.0 0.1 0.01 1 0))) 48)))))
+;; Independent little-endian oracle encoder, deliberately not using runtime codecs.
+(def gold-le ((x int) (bytes int)) -> str
+  (if (= bytes 0) ""
+    (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (mod x 256))) (gold-le (/ x 256) (- bytes 1)))))
+;; Oracle records hold the verb, exact arguments and independently supplied driver result.
+(def gold ((verb sym) (args (vec any)) (result any)) -> (vec any) (vec verb args result))
+;; cuLaunchKernel in rt_cuda_shampoo.h uses (grid,1,1), (256,1,1), dynamic smem=0 and stream 101.
+(def gold-k ((name str) (grid int) (args (vec str))) -> (vec any)
+  (gold 'launch (vec name grid 1 1 256 1 1 0 101 args) 0))
+;; C synchronizes the active stream before every readback, then finishes all owning streams.
+(def gold-sync ((st int)) -> (vec any) (gold 'sync (vec st) 0))
+;; Exact widths from rt_shampoo_matrix: two CUdeviceptr, two u32, two doubles.
+(def gold-matrix ((a int) (b int) (n int) (mode int) (scale f64) (diag f64)) -> (vec any)
+  (gold-k "sh_matrix" 1 (vec (gold-le a 8) (gold-le b 8) (gold-le n 4) (gold-le mode 4)
+                             (gold-le (u64-and (f64->bits scale) 18446744073709551615) 8)
+                             (gold-le (u64-and (f64->bits diag) 18446744073709551615) 8))))
+;; Tile uses F32 rate/decay bit words as supplied by the C block oracle.
+(def gold-tile ((a int) (b int) (stride int) (mode int) (rate int) (decay int)) -> (vec any)
+  (gold-k "sh_tile" 1 (vec (gold-le a 8) (gold-le b 8) (gold-le 2 4) (gold-le 3 4)
+                           (gold-le stride 4) (gold-le mode 4) (gold-le rate 4) (gold-le decay 4))))
+;; sh_norm uses an unclamped one-block path for each small fixture vector.
+(def gold-norm ((a int) (b int) (n int) (dt int) (diag int)) -> (vec any)
+  (gold-k "sh_norm" 1 (vec (gold-le a 8) (gold-le b 8) (gold-le n 4) (gold-le dt 4) (gold-le diag 4) (gold-le 0 4))))
+;; Check the C row-major GEMM request including both transpose flags and Lt work area.
+(def gold-gemm ((m int) (n int) (k int) (ta int) (tb int) (a int) (b int) (dst int) (alpha f64) (beta f64) (dt int)) -> (vec any)
+  (gold 'gemm (vec m n k ta tb a b dst alpha beta dt 101 8 16384 4194304) 0))
+;; Oracle Newton iteration has four GEMMs and swaps X/Y and M/J after every iteration.
+(def gold-iteration ((n int) (mat int) (x int) (poly int) (y int) (z int) (w int) (j int)) -> (list any)
+  (list (gold-matrix mat poly n 1 -0.125 1.25)
+        (gold-gemm n n n 0 0 x poly y 1.0 0.0 1)
+        (gold-gemm n n n 0 0 poly poly z 1.0 0.0 1)
+        (gold-gemm n n n 0 0 z mat w 1.0 0.0 1)
+        (gold-gemm n n n 0 0 w z j 1.0 0.0 1)))
+;; For this pitch=64 block, scratch=8388608, root=scratch+2048 and sums=reduce+8192.
+;; Stop at the iteration limit (2) with zero residual. Norm samples are injected, not solved.
+(def gold-root ((a int) (dst int) (n int) (sum f64) (init f64) (final f64)) -> (list any)
+  (append (list (gold-matrix a 8390656 n 4 0.0 0.25)
+                (gold-norm 8390656 12288 (* n n) 3 0) (gold-sync 101)
+                (gold 'read-f64 (vec 12288 8) (vec sum))
+                (gold-matrix 8390656 8392192 n 1 init 0.0)
+                (gold-matrix 0 8391168 n 3 0.0 0.0))
+          (gold-iteration n 8392192 8391168 8391680 8390656 8392704 8393216 8393728)
+          (gold-iteration n 8393728 8390656 8391680 8391168 8392704 8393216 8392192)
+          (list (gold-norm 8392192 12288 (* n n) 3 (+ n 1)) (gold-sync 101)
+                (gold 'read-f64 (vec 12288 8) (vec 0.0))
+                (gold-matrix 8391168 dst n 2 final 0.0))))
+;; Build the twelve independently specified u32 words of rt_shampoo_adam_args.
+(def gold-words ((xs (list int))) -> str
+  (if (null xs) "" (cat (gold-le (car xs) 4) (gold-words (cdr xs)))))
+;; 2x7, block=4, rank=1/world=2 owns the right 2x3 tile, at element 4.
+;; C state offsets: 0,512,1024,1280. lr=.125, eps=.25, wd=.5; norm squares 9 and 16.
+(def gold-shampoo ((bc int)) -> (list any)
+  (append
+    (list (gold-tile 9223372036854775824 8388608 7 0 0 0)
+          (gold-tile 8388608 8390144 3 2 0 0)
+          (gold-gemm 2 2 3 0 1 8390144 8390144 4194304 0.5 0.5 1)
+          (gold-gemm 3 3 2 1 0 8390144 8390144 4194816 0.5 0.5 1))
+    (gold-root 4194304 8388864 2 16.0 0.125 (bits->f64 4600040671590431693))
+    (gold-root 4194816 8389120 3 1.0 0.5 0.5)
+    (list (gold-gemm 2 3 2 0 0 8388864 8388608 8389376 1.0 0.0 0)
+          (gold-gemm 2 3 3 0 0 8389376 8389120 8389632 1.0 0.0 0)
+          (gold-k "sh_graft" 1
+            (vec (gold-le 8388608 8) (gold-le 4195328 8) (gold-le 4195584 8) (gold-le 8389888 8) (gold-le 6 4)
+                 (gold-words (list 1056964608 1056964608 1056964608 1056964608 bc bc
+                                   1040187392 1048576000 1031798784 1065353216 0 0))))
+          (gold-norm 8389888 12288 6 0 0) (gold-norm 8389632 12296 6 0 0)
+          (gold-sync 101) (gold 'read-f64 (vec 12288 16) (vec 9.0 16.0))
+          (gold-tile 4611686018427387920 8389632 7 1 3182736565 3179282432)
+          (gold-sync 101) (gold-sync 202))))
+;; Install an independent call tape and require it to be fully consumed.
+(def script ((calls (list any))) -> Mock (cfg (cfg (mock) "strict" t) "expected" calls))
+;; Empty expected calls alone is insufficient: a reference case must also finish with the expected status.
+(def oracle ((label str) (out (sh/Out Mock)) (code int)) -> int !io
+  (check label (and (= (sh/Out-code out) code) (null (get-or (Mock-state (sh/Out-driver out)) "expected" nil)))))
+;; Small tensor fixture constructor, with explicit byte widths and GPU-only fake device backing.
+(def tensor ((s sh/Session) (h int) (p int) (n int) (dt int) (esz int) (flags int) (vs (vec f64))) -> c/Tensor
+  (c/make-Tensor h (sh/Session-id s) p (* n esz) n dt (sh/Session-gpu s) flags vs))
+;; Wire fixture uses F32 values with exact binary fractions.
+(def parity-opts () -> c/Options (c/make-Options 0.125 0.5 0.5 0.25 0.5 0 2))
+;; Build an isolated CUDA session with two tracked streams.
+(def gpu-session () -> sh/Session (sh/session-add-stream (sh/Out-session (fresh (mock) t)) 202))
+;; Strict end-to-end dispatch checks setup sizes, C launches, and period>1 on the second step.
+(def shampoo-oracle-tests () -> int !io
+  (let* ((s0 (gpu-session))
+         (s (sh/session-add-tensor (sh/session-add-tensor s0 (tensor s0 11 4611686018427387904 14 0 4 0 (vec)))
+                                   (tensor s0 12 9223372036854775808 14 0 4 0 (vec))))
+         (created (sh/dispatch s (script (list (gold 'load (vec 'shampoo) 7) (gold 'alloc (vec 8208) 4096)
+                          (gold 'lt-create (vec) 8) (gold 'alloc (vec 4194304) 16384)
+                          (gold 'alloc (vec 1536) 4194304) (gold 'alloc (vec 5632) 8388608)
+                          (gold 'zero (vec 4194304 1536 101) 0) (gold-sync 101) (gold-sync 202))) 17 1 (vec 2 7 4 1 2)))
+         (h (sh/Out-value created)) (args (vec h 11 12 (c/encode-options (parity-opts)) 4))
+         (first (sh/dispatch (sh/Out-session created) (script (gold-shampoo 1056964608)) 17 2 args))
+         (second (sh/dispatch (sh/Out-session first) (script (gold-shampoo 1061158912)) 17 2 args))
+         (calls (gold-shampoo 1056964608))
+         (fault (cfg (cfg (script (list (car calls) (car (cdr calls)) (gold-sync 101) (gold-sync 202))) "fail-at" 2) "fail-code" 700))
+         (failed (sh/dispatch (sh/Out-session created) fault 17 2 args)))
+    (+ (oracle "strict Shampoo setup" created 0)
+       (oracle "strict Shampoo launch sequence" first 0)
+       (oracle "strict Shampoo second step recomputes both roots" second 0)
+       (oracle "sticky launch failure drains every stream" failed -10)
+       (check "dispatch enters once per stream" (= (get-or (Mock-state (sh/Out-driver second)) "queries" 0) 2))
+       (check "second step published" (= (sh/State-step (state! (sh/Out-session second) h)) 2)))))
+;; 17x17 yields two CTAs. C reduces partials into the separate F64 sum slot.
+(def wide-norm-fault-test () -> int !io
+  (let* ((s0 (gpu-session))
+         (s (sh/session-add-tensor (sh/session-add-tensor s0 (tensor s0 11 4611686018427387904 289 0 4 0 (vec)))
+                                   (tensor s0 12 9223372036854775808 289 0 4 0 (vec))))
+         (created (sh/create s (script (list (gold 'load (vec 'shampoo) 7) (gold 'alloc (vec 8208) 4096)
+                          (gold 'lt-create (vec) 8) (gold 'alloc (vec 4194304) 16384)
+                          (gold 'alloc (vec 7680) 4194304) (gold 'alloc (vec 28160) 8388608)
+                          (gold 'zero (vec 4194304 7680 101) 0) (gold-sync 101) (gold-sync 202))) 17 (vec 17 17 17 0 1)))
+         (g (gold-le 17 4)) (p (gold-le 8388608 8)) (wide (gold-le 8396288 8)) (z (gold-le 0 4))
+         (gather (gold-k "sh_tile" 2 (vec (gold-le 9223372036854775808 8) p g g g z z z)))
+         (widen (gold-k "sh_tile" 2 (vec p wide g g g (gold-le 2 4) z z)))
+         (matrix (gold-k "sh_matrix" 2 (vec (gold-le 4194304 8) (gold-le 8398848 8) g (gold-le 4 4)
+                                            (gold-le 0 8) (gold-le 4598175219545276416 8))))
+         (partial (gold-k "sh_norm" 2 (vec (gold-le 8398848 8) (gold-le 4096 8) (gold-le 289 4) (gold-le 3 4) z z)))
+         (sum (gold-k "sh_norm" 1 (vec (gold-le 4096 8) (gold-le 12288 8) (gold-le 2 4) (gold-le 3 4) z (gold-le 1 4))))
+         (calls (list gather widen (gold-gemm 17 17 17 0 1 8396288 8396288 4194304 0.5 0.5 1)
+                    (gold-gemm 17 17 17 1 0 8396288 8396288 4196864 0.5 0.5 1)
+                    matrix partial sum (gold-sync 101) (gold-sync 202)))
+         (d (cfg (cfg (script calls) "fail-at" 7) "fail-code" 1))
+         (out (sh/step (sh/Out-session created) d 17 (sh/Out-value created) 11 12 (c/encode-options (parity-opts)) 1)))
+    (+ (oracle "large norm setup" created 0)
+       (oracle "two-pass norm has distinct partial/sum ABI; failure drains" out -11))))
+;; Adam options use step=2 and distinct exact gradients, shadow and max slots.
+(def adam-gold-p () -> str
+  (gold-words (list 1056964608 1056964608 1056964608 1056964608 1061158912 1061158912
+                    1040187392 1048576000 1031798784 1052770304 1063256064 1023410176)))
+;; V1/V3 input frames are 40/48 bytes; both lower to the independently pinned 48-byte kernel constants.
+(def adam-gold-wire ((v3 bool) (flags int)) -> str
+  (cat (gold-words (list 1040187392 1056964608 1056964608 1048576000 1056964608 1052770304 1063256064 1023410176))
+       (gold-le 2 8) (if v3 (cat (gold-le flags 4) (gold-le 0 4)) "")))
+;; GPU backing is synthetic, but every pointer, count and dtype is distinct where possible.
+(def adam-gpu ((s sh/Session) (n int)) -> sh/Session
+  (sh/session-add-tensor
+    (sh/session-add-tensor
+      (sh/session-add-tensor
+        (sh/session-add-tensor
+          (sh/session-add-tensor
+            (sh/session-add-tensor s (tensor s 11 16777216 n 0 4 0 (vec))) (tensor s 12 33554432 n 1 2 0 (vec)))
+          (tensor s 13 50331648 n 0 4 0 (vec))) (tensor s 14 67108864 n 0 4 0 (vec)))
+      (tensor s 15 83886080 n 1 2 0 (vec))) (tensor s 16 100663296 n 0 4 0 (vec))))
+;; V1 and V3 flag=0 share sh_adam; small and clamped tensorwise paths have distinct ratio slots.
+(def gold-adam ((n int) (grid int) (rg int)) -> (list any)
+  (let* ((w (gold-le 16777216 8)) (g (gold-le 33554432 8)) (m0 (gold-le 50331648 8)) (v (gold-le 67108864 8))
+         (shadow (gold-le 83886080 8)) (vm (gold-le 100663296 8)) (count (gold-le n 4)) (dt (gold-le 1 4))
+         (partial (gold-le 4096 8)) (ratio (gold-le (if (= rg 1) 4096 12288) 8)) (p (adam-gold-p)))
+    (append (cond ((= rg 0) (list (gold-k "sh_adam" grid (vec w shadow g m0 v vm count dt p))))
+                  (t (append (list (gold-k "sh_adam_tw_max" rg (vec w g m0 v vm partial count dt p)))
+                       (if (= rg 1) nil (list (gold-k "sh_adam_tw_reduce" 1 (vec partial ratio (gold-le rg 4)))))
+                       (list (gold-k "sh_adam_tw_apply" grid (vec w shadow g m0 v vm ratio count dt p))))))
+            (list (gold-sync 101) (gold-sync 202)))))
+;; Strict CUDA fast-path fixtures exercise input version, all three TW kernels, and failure drain.
+(def adam-oracle-tests () -> int !io
+  (let* ((base (sh/session-set (sh/session-set (gpu-session) "module" 7) "reduce" 4096))
+         (small (adam-gpu base 17)) (large (adam-gpu base 262145)) (hs (vec 11 12 13 14 15 16))
+         (v1 (adam-gold-wire nil 0)) (v3 (adam-gold-wire t 0)) (tw (adam-gold-wire t 1))
+         (calls (gold-adam 262145 1025 1024))
+         (fault (cfg (cfg (script (list (car calls) (car (cdr calls)) (gold-sync 101) (gold-sync 202))) "fail-at" 2) "fail-code" 1)))
+    (+ (oracle "GPU Adam V1" (op/optimizer-dispatch small (script (gold-adam 17 1 0)) 17 5 hs v1) 0)
+       (oracle "GPU Adam unflagged V3" (op/optimizer-dispatch large (script (gold-adam 262145 1025 0)) 17 6 hs v3) 0)
+       (oracle "GPU Adam V3 one-block alias" (op/optimizer-dispatch small (script (gold-adam 17 1 1)) 17 6 hs tw) 0)
+       (oracle "GPU Adam V3 clamped max, full apply grid" (op/optimizer-dispatch large (script calls) 17 6 hs tw) 0)
+       (oracle "GPU Adam failure drains both streams" (op/optimizer-dispatch large fault 17 6 hs tw) -11)
+       (oracle "V3 frame is not accepted as V1" (op/optimizer-dispatch small (script nil) 17 5 hs v3) -1)
+       (oracle "V1 frame is not accepted as V3" (op/optimizer-dispatch small (script nil) 17 6 hs v1) -1))))
+;; C validates W/acc/indices/grad handles, then launches one CTA per indexed row.
+(def row-oracle-tests () -> int !io
+  (let* ((s0 (gpu-session))
+         (s (sh/session-add-tensor (sh/session-add-tensor
+               (sh/session-add-tensor (sh/session-add-tensor s0 (tensor s0 11 32768 20 1 2 0 (vec)))
+                 (tensor s0 12 65536 5 0 4 0 (vec))) (tensor s0 13 98304 3 3 4 0 (vec)))
+                 (tensor s0 14 131072 12 2 2 0 (vec))))
+         (wire (c/encode-options (parity-opts)))
+         (args (vec (vec 11 12 14) 13 5 4))
+         (kernel (gold-k "sh_sparse" 3
+                  (vec (gold-le 32768 8) (gold-le 65536 8) (gold-le 98304 8) (gold-le 131072 8)
+                       (gold-le 5 4) (gold-le 4 4) (gold-le 1 4) (gold-le 2 4) (gold-le 1040187392 4)
+                       (gold-le 1048576000 4) (gold-le 1056964608 4))))
+         (out (op/optimizer-dispatch s (script (list (gold 'load (vec 'shampoo) 7) (gold 'alloc (vec 8208) 4096)
+                                               kernel (gold-sync 101) (gold-sync 202))) 17 7 args wire))
+         (fault (cfg (cfg (script (list kernel (gold-sync 101) (gold-sync 202))) "fail-at" 1) "fail-code" 1)))
+    (+ (oracle "GPU rowwise C arguments, grid and tag 7" out 0)
+       (oracle "GPU rowwise failed launch drains" (op/optimizer-dispatch (sh/Out-session out) fault 17 7 args wire) -11)
+       (oracle "GPU rowwise host indices refused" (op/rowwise s (script nil) 17 (vec 11 12 14) (vec 1 2 3) 5 4 wire) -1)
+       (check "GPU rowwise cache epoch" (= (sh/session-get (sh/Out-session out) "cache-epoch" 0) 1)))))
+;; Inject Lt and second-allocation failures into the first create, then retry the same session.
+(def lifecycle-fault-tests () -> int !io
+  (let* ((s (gpu-session)) (dims (vec 2 7 4 1 2))
+         (mod-load (gold 'load (vec 'shampoo) 7)) (red (gold 'alloc (vec 8208) 4096))
+         (lt (gold 'lt-create (vec) 8)) (lt-bytes (gold 'alloc (vec 4194304) 16384))
+         (a (gold 'alloc (vec 1536) 4194304)) (b (gold 'alloc (vec 5632) 8388608))
+         (z (gold 'zero (vec 4194304 1536 101) 0)) (drains (list (gold-sync 101) (gold-sync 202)))
+         (free-a (gold 'free (vec 4194304) 0)) (free-b (gold 'free (vec 8388608) 0))
+         (nolib (sh/create s (cfg (script (list mod-load red lt)) "statuses" (map 'lt-create 801)) 17 dims))
+         (ds (sh/Out-session nolib))
+         (retry (sh/create ds (script (append (list lt lt-bytes a b z) drains)) 17 dims))
+         (fault (cfg (cfg (script (list mod-load red lt lt-bytes a b free-a)) "fail-at" 6) "fail-code" 2))
+         (oom (sh/create s fault 17 dims))
+         (r (sh/Out-session retry)) (h (sh/Out-value retry)) (key (cat "failed:" (str h)))
+         (free-fault (cfg (cfg (script (append drains (list free-a free-b))) "fail-at" 4) "fail-code" 1))
+         (gone (sh/dispatch (sh/session-set r key t) free-fault 17 3 h))
+         (gone-s (sh/Out-session gone)))
+    (+ (oracle "Lt unavailable" nolib -9)
+       (oracle "retry really creates Lt and workspace" retry 0)
+       (oracle "second state allocation OOM rolls back first" oom -6)
+       (check "OOM has no state or scratch leak" (equal (sh/session-get (sh/Out-session oom) "resources" nil) (list 16384 4096)))
+       (check "OOM does not publish generation" (= (sh/session-get (sh/Out-session oom) "generation" 0) 0))
+       (oracle "second free fails" gone -11)
+       (check "first buffer removed; failed free retained for teardown" (equal (sh/session-get gone-s "resources" nil) (list 8388608 16384 4096)))
+       (check "destroy clears failure marker" (not (has (sh/Session-meta gone-s) key)))
+       (oracle "double destroy is stale, not a retry of either free" (sh/dispatch gone-s (script nil) 17 3 h) -7)
+       (check "world uint32 maximum" (= (c/Plan-state-bytes (c/plan-state 1 1 1 0 4294967295)) 1536))
+       (check "world uint32 overflow" (= (sh/Out-code (sh/create s (script nil) 17 (vec 1 1 1 0 4294967296))) -1))
+       (check "maximal handle below 2^60" (= (sh/state-handle 1048575 16777215) 1152921504606781441))
+       (check "generation cannot carry into session" (= (sh/state-handle 1 16777216) 0))
+       (oracle "generation exhaustion is OOM with no work" (sh/create (sh/session-set s "generation" 16777215) (script nil) 17 dims) -6))))
+;; Reuse a real created state and thread the authoritative failed session into each retry.
+(def- teardown-fault-case ((created (sh/Out Mock)) (free-fault bool)) -> int !io
+  (let* ((h (sh/Out-value created)) (key (cat "failed:" (str h)))
+         (s (sh/Out-session created)) (d (clear (sh/Out-driver created)))
+         (before (sh/session-get s "resources" nil))
+         (fault (sh/teardown (if free-fault s (sh/session-set s key t))
+                    (cfg (cfg d "fail-at" (if free-fault 3 7)) "fail-code" 1) 17))
+         (partial (sh/Out-session fault))
+         (retry-d (cfg (clear (sh/Out-driver fault)) "fail-at" -1))
+         (stepped (sh/step partial retry-d 17 h 11 12 (c/encode-options (opts)) 1))
+         (destroyed (sh/destroy partial retry-d 17 h))
+         (retried (sh/teardown partial retry-d 17))
+         (calls (get-or (Mock-state (sh/Out-driver retried)) "calls" nil))
+         (sync-call (cons 'sync (vec 101))) (lt-call (cons 'lt-destroy (vec 8)))
+         (unload-call (cons 'unload (vec 7))))
+    (+ (check "partial teardown reports nonsticky failure" (= (sh/Out-code fault) -11))
+       (check "partial teardown step is stale and never launches"
+         (and (= (sh/Out-code stepped) -7) (= (ncalls (sh/Out-driver stepped)) 0)))
+       (check "partial teardown destroy is stale and never frees"
+         (and (= (sh/Out-code destroyed) -7) (= (ncalls (sh/Out-driver destroyed)) 0)))
+       (check "partial teardown never publishes a closed session" (not (sh/session-get partial "closed" nil)))
+       (check "partial teardown removes state failure marker" (not (has (sh/Session-meta partial) key)))
+       (check "partial teardown retains module for retry" (= (sh/session-get partial "module" 0) 7))
+       (if free-fault
+         (+ (check "second teardown free retains only unreleased buffers"
+              (equal (sh/session-get partial "resources" nil) (cdr before)))
+            (check "second teardown free retries only unreleased buffers"
+              (equal calls (list sync-call (cons 'free (vec (nth 1 before)))
+                             (cons 'free (vec (nth 2 before))) (cons 'free (vec (nth 3 before)))
+                             lt-call unload-call))))
+         (+ (check "unload failure unlists freed buffers and shared aliases"
+              (and (null (sh/session-get partial "resources" nil)) (= (sh/session-get partial "reduce" 0) 0)
+                   (= (sh/session-get partial "lt-workspace" 0) 0)))
+            (check "unload retry never destroys Lt twice" (equal calls (list sync-call unload-call)))
+            (check "failed unload unlists destroyed Lt" (= (sh/session-get partial "lt" 0) 0))))
+       (check "teardown retry closes and unlists module"
+         (and (= (sh/Out-code retried) 0) (sh/session-get (sh/Out-session retried) "closed" nil)
+              (= (sh/session-get (sh/Out-session retried) "module" 0) 0))))))
+;; Fail the second free and, separately, the unload after all frees and Lt destruction.
+(def- teardown-fault-tests () -> int !io
+  (let* ((opened (fresh (mock) t)) (s (tensors (sh/Out-session opened) (vec 1.0) (vec 2.0)))
+         (created (sh/create s (sh/Out-driver opened) 17 (vec 1 1 1 0 1))))
+    (+ (check "partial teardown fixture created four buffers"
+         (and (= (sh/Out-code created) 0) (= (len (sh/session-get (sh/Out-session created) "resources" nil)) 4)))
+       (teardown-fault-case created t) (teardown-fault-case created nil))))
+;; Host tests verify C error classification, backing counts, and shadow persistence.
+(def host-optimizer-fault-tests () -> int !io
+  (let* ((s0 (sh/Out-session (fresh (mock) nil))) (a (c/make-Adam (opts) 1.0 100.0 100.0 1 0))
+         (s (sh/session-add-tensor (sh/session-add-tensor (sh/session-add-tensor
+              (tensors s0 (vec 1.0) (vec 0.0)) (tensor s0 13 4096 1 0 4 0 (vec 0.0)))
+              (tensor s0 14 8192 1 0 4 0 (vec 0.0))) (tensor s0 15 12288 1 1 2 0 (vec 0.0))))
+         (hs (vec 11 12 13 14 15 0)) (wire (c/encode-adam a nil)) (d (script nil))
+         (success (op/adam s d 17 hs wire nil))
+         (half (sh/session-add-tensor s (tensor s0 12 16384 1 2 2 0 (vec 1.0))))
+         (ro (sh/session-add-tensor s (tensor s0 11 20480 1 0 4 16 (vec 1.0))))
+         (bad (tensor s0 12 16384 1 0 4 0 (vec)))
+         (malformed (sh/session-set s "tensors" (put (sh/session-get s "tensors" (map)) 12 bad)))
+         (huge (c/make-Options 3.0e38 0.5 0.5 0.25 2.0 0 0))
+         (huge-adam (c/encode-adam (c/make-Adam huge 1.0 1.0 1.0 1 0) nil))
+         (row (op/rowwise s d 17 (vec 11 13 12) (vec 0) 1 1
+                           (c/encode-options (c/make-Options 0.1 0.0 0.0 1.0e-8 0.5 0 0)))))
+    (+ (oracle "CPU Adam with shadow" success 0)
+       (check "CPU Adam persists BF16 shadow" (same (values! (sh/Out-session success) 15) (vec 1.0) 0))
+       (oracle "missing optional slot is stale" (op/adam s d 17 (vec 11 12 13 14 99 0) wire nil) -7)
+       (oracle "F16 Adam gradient is dtype error" (op/adam half d 17 hs wire nil) -8)
+       (oracle "read-only destination is unsupported" (op/adam ro d 17 hs wire nil) -9)
+       (check "malformed CPU tensor values rejected on registration" (not (c/tensor-valid? bad (sh/Session-id s0) nil nil)))
+       (oracle "malformed CPU tensor values rejected at dispatch" (op/adam malformed d 17 hs wire nil) -1)
+       (oracle "Adam rounded lr*decay overflow" (op/adam s d 17 hs huge-adam nil) -1)
+       (oracle "rowwise rounded lr*decay overflow" (op/rowwise s d 17 (vec 11 13 12) (vec 0) 1 1 (c/encode-options huge)) -1)
+       (oracle "noninteger CPU row id returns invalid" (op/rowwise s d 17 (vec 11 13 12) (vec "0") 1 1 (c/encode-options (opts))) -1)
+       (oracle "CPU rowwise valid" row 0)
+       (check "rowwise coupled decay: zero grad, w=1" (same (weights (sh/Out-session row)) (vec 0.9) 0))
+       (check "rowwise square includes decay" (same (values! (sh/Out-session row) 13) (vec 0.25) 0)))))
+;; NaN must survive either AMSGrad operand and tensorwise max, even with a zero clipping limit.
+(def nan-and-packed-tests () -> int !io
+  (let* ((nan (bits->f64 9221120237041090560)) (o (opts))
+         (w (vec 1.0 1.0)) (z (vec 0.0 0.0))
+         (a (m/adam-step w (vec nan 2.0) z z z (c/make-Adam o 1.0 0.0 0.0 1 1) t))
+         (b (m/adam-step w (vec 2.0 nan) z z (vec nan 0.0) (c/make-Adam o 1.0 1.0 1.0 1 0) t))
+         (a0 (at (m/AdamStep-weights a) 1)) (b0 (at (m/AdamStep-weights b) 0)) (b1 (at (m/AdamStep-weights b) 1))
+         (r (m/rowwise-step (vec 1.0 2.0) z (vec 1 1) (vec 2.0 0.0) 1 0.1 1.0e-8 0.5))
+         (invalid (vec 1.0 0.0 nan 1.0))
+         (svd (roots/spectral-root (vec 6.0 1.0 2.0 1.0 5.0 1.0 2.0 1.0 4.0) 3 2 0 0.0))
+         (newton (m/inverse-root (vec 6.0 1.0 2.0 1.0 5.0 1.0 2.0 1.0 4.0) 3 2 0 0.0)))
+    (+ (check "tensorwise zero-limit NaN propagates across lanes" (not (f64= a0 a0)))
+       (check "AMSGrad prior NaN survives" (not (f64= b0 b0)))
+       (check "elementwise gradient NaN survives clipping" (not (f64= b1 b1)))
+       (check "BF16 shadow canonical NaN" (= (at (m/AdamStep-shadow b) 1) 32767))
+       (check "SVD rejects lower offdiagonal NaN" (= (m/Root-code (roots/spectral-root invalid 2 2 0 0.0)) -5))
+       (check "Cholesky rejects lower offdiagonal NaN" (= (m/Root-code (roots/cholesky-damped invalid 2 2 0 0.0)) -5))
+       (check "Jacobi rotates non-pivot rows and eigenvectors" (and (= (m/Root-code svd) 0)
+                (same (m/Root-value svd) (m/Root-value newton) 0)))
+       (check "packed rowwise repeated rows observe updated weights" (same (at r 0) (vec 1.0 1.86981) 0))
+       (check "packed rowwise repeated rows accumulate in order" (same (at r 1) (vec 0.0 9.9025) 0)))))
+;; Exact summary is consumed by all native optimization modes and mutation runner.
+(def main () -> int !io
+  (let ((count (+ (wire-tests) (address-tests) (math-tests) (validation-tests)
+                 (fatal-tests (list 3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999))
+                 (nonfatal-tests (list 1 2 704 713 900)) (guard-tests) (teardown-tests) (teardown-fault-tests)
+                 (runtime-tests) (scatter-tests) (cpu-block-scaling-test) (cpu-block-rollback-test)
+                 (block-tests) (optimizer-tests) (integration-tests) (root-abi-tests)
+                 (shampoo-oracle-tests) (wide-norm-fault-test) (adam-oracle-tests) (row-oracle-tests)
+                 (lifecycle-fault-tests) (host-optimizer-fault-tests) (nan-and-packed-tests))))
+    (print (cat "[PASS] cuda_shampoo: " (str count) " checks")) 0))
+(main)
