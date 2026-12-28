@@ -1,0 +1,63 @@
+;;; tests/audio_rt/bench_wasm_runner_mods/bench_builds.aln -- strict compile gates for the benchmark modules.
+
+(module bench_wasm_runner_mods.bench_builds
+  (export pure-modules build-argv build-spec pure-build-specs build-specs check-build-results check-builds)
+
+  (import bench_wasm_runner_mods.bench_common :only (Ctx SubJob SubRes chk ctx-elf pass pool-run run src work))
+
+
+  ;; Modules that must compile without any capability.
+  (def pure-modules () -> (list str)
+    (list "wasm_bench_input" "wasm_bench_object" "wasm_bench_plan" "wasm_bench_report" "wasm_bench_selftest"))
+
+
+  ;; Argv of one strict-types, -O2 and IR-verified build of path with extra. The job's own 200 s budget travels as
+  ;; the spec's timeout slot, so the pool kills it the same way the serial checks did.
+  (def build-argv ((ctx Ctx) (path str) (extra (list str))) -> (list str)
+    (append (list (src ctx "build/alien") "--lib-dir" (src ctx "lib")
+                  "--strict-types" "-O2" "--verify-ir" "--file" (src ctx path))
+            extra))
+
+
+  ;; One pool spec for one build, with the 200 s budget in the spec's timeout slot and no pool-level timeout.
+  (def build-spec ((ctx Ctx) (path str) (extra (list str))) -> SubJob !exec
+    (vec path (build-argv ctx path extra) nil nil 200))
+
+
+  ;; Pool specs for the pure modules, each with --caps none and its own object file.
+  (def pure-build-specs ((ctx Ctx) (names (list str))) -> (list SubJob) !exec
+    (if (null names) nil
+        (cons (build-spec ctx (cat "bench/audio_rt/" (car names) ".aln")
+                          (list "--caps" "none" "--lib" "--out-obj" (work ctx (cat (car names) ".o"))))
+              (pure-build-specs ctx (cdr names)))))
+
+
+  ;; Every strict build this suite runs, in the order the serial checks first reported them: the pure modules, the run
+  ;; module, the benchmark and the suite itself. Each writes only its own object or binary.
+  (def build-specs ((ctx Ctx)) -> (list SubJob) !exec
+    (append (pure-build-specs ctx (pure-modules))
+            (list (build-spec ctx "bench/audio_rt/wasm_bench_run.aln"
+                              (list "--lib" "--out-obj" (work ctx "wasm_bench_run.o")))
+                  (build-spec ctx "bench/audio_rt/bench_wasm.aln" (list "--out-elf" (ctx-elf ctx)))
+                  (build-spec ctx "tests/audio_rt/bench_wasm_runner_test.aln"
+                              (list "--out-elf" (work ctx "suite"))))))
+
+
+  ;; Require every pooled build to have exited 0, reporting the first failure with the serial message.
+  (def check-build-results ((specs (list SubJob)) (rs (list SubRes))) -> bool !io
+    (if (null specs) t
+        (let ((r (car rs)))
+          (and (chk (and (equal (at r 0) (at (car specs) 0)) (fx= (at r 1) 0))
+                    (cat (at (car specs) 0) " --strict-types -O2 --verify-ir: " (at r 2) (at r 3)))
+               (check-build-results (cdr specs) (cdr rs))))))
+
+
+  ;; Compile everything, this suite included, and run the controls.
+  (def check-builds ((ctx Ctx)) -> bool (!io !fs-ro !exec !actors !try)
+    (let* ((specs (build-specs ctx)) (rs (pool-run specs)))
+      (if (null rs)
+        (progn (print-err "[FAIL] bench_wasm_runner: the build pool returned no results") nil)
+        (and (check-build-results specs rs)
+             (let ((r (run ctx (ctx-elf ctx) "/" nil (list "--self-test"))))
+               (chk (and (fx= (at r 0) 0) (equal (at r 1) "[PASS] bench_wasm self-test\n")) (cat "--self-test: " (at r 2))))
+             (pass "all modules compile with --strict-types -O2 --verify-ir, pure ones with --caps none"))))))

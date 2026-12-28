@@ -1,0 +1,99 @@
+;;; tests/audio_rt/native_shim_mods/shim_slab.aln -- slab, reference pass and CoreAudio/AAudio entry helpers.
+
+(module native_shim_mods.shim_slab
+  (export b-slab-alloc b-slab-free b-slab-init b-slab-pos b-ref-3x128-loop b-ref-3x128 b-aa-gate b-ca-u32 b-ca-extra-at b-aa-u32 b-read-stats b-ca-cb)
+
+  (import native_shim_mods.shim_common :only (b-gate-op))
+  (import driver_common :only (memory-api with-scratch write-fields! copy-u64-fields! ca-buffer! ca-buffer-list!))
+  (memory-api c-calloc c-free)
+  (extern-c c-gm-proc "adsp_w1_gain_mix_process" ((s c-ptr) (ins c-ptr) (outs c-ptr) (nf u32)) -> i32)
+  (extern-c c-gm-sbytes "adsp_w1_gain_mix_slab_bytes" () -> u32)
+  (extern-c c-gm-salign "adsp_w1_gain_mix_slab_align" () -> u32)
+  (extern-c c-gm-init "adsp_w1_gain_mix_init" ((s c-ptr) (sr u32)) -> i32)
+  (extern-c c-gm-pos "adsp_w1_gain_mix_position" ((s c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-ca-render "adsp_ca_render_callback"
+            ((c c-ptr) (fl c-ptr) (ts c-ptr) (nf u32) (in-opt c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-slab-alloc-raw "adsp_slab_alloc" ((bytes u32) (align u32) (ml c-ptr)) -> c-ptr)
+  (extern-c c-slab-free-raw "adsp_slab_free" ((s c-ptr) (bytes u32) (ml i32)) -> void)
+
+
+  ;; Pure-Alien slab alloc/free/init/pos for gain_mix (kind != 7) and dup_spy_slab (kind == 7).
+  (def b-slab-alloc ((k i64) (sr i64) (ml-out int)) -> int !ffi
+    (let* ((sb (if (fx= k 7) 8 (c-gm-sbytes)))
+           (sa (if (fx= k 7) 128 (c-gm-salign)))
+           (s (c-slab-alloc-raw sb sa ml-out)))
+      (cond
+        ((= s 0) 0)
+        ((fx= k 7) (progn (ffi-memset s 0 8) s))
+        ((fx> sr 0) (if (fx= (c-gm-init s sr) 0) s (progn (c-slab-free-raw s sb (ffi-read-i32 ml-out 0)) 0)))
+        (t s))))
+
+  (def b-slab-free ((k i64) (s int) (ml i64)) -> i64 !ffi
+    (progn (c-slab-free-raw s (if (fx= k 7) 8 (c-gm-sbytes)) ml) 0))
+
+  (def b-slab-init ((k i64) (s int) (sr i64)) -> i64 !ffi
+    (if (fx= k 7) (progn (ffi-memset s 0 8) 0) (c-gm-init s sr)))
+
+  (def b-slab-pos ((k i64) (s int) (out int)) -> i64 !ffi
+    (if (fx= k 7) (progn (if (not (= out 0)) (ffi-write-i32 out 0 0) nil) 0) (c-gm-pos s out)))
+
+
+  ;; Run 3x128-frame reference gain_mix pass directly from Pure Alien.
+  (def b-ref-3x128-loop ((s int) (i0 int) (i1 int) (i2 int) (i3 int) (r0 int) (r1 int) (ptrs int) (off i64)) -> i64 !ffi
+    (if (fx>= off 384)
+      0
+      (let ((b (fx* off 4)))
+        (write-fields! ffi-write-ptr ptrs (0 (+ i0 b)) (8 (+ i1 b)) (16 (+ i2 b)) (24 (+ i3 b))
+          (32 (+ r0 b)) (40 (+ r1 b)))
+        (let ((rc (c-gm-proc s ptrs (+ ptrs 32) 128)))
+          (if (fx= rc 0) (b-ref-3x128-loop s i0 i1 i2 i3 r0 r1 ptrs (fx+ off 128)) rc)))))
+
+
+  ;; Allocate pointer scratch and run 3x128 reference gain_mix pass.
+  (def b-ref-3x128 ((s int) (i0 int) (i1 int) (i2 int) (i3 int) (r0 int) (r1 int)) -> i64 !ffi
+    (with-scratch (ptrs (c-calloc 6 8)) c-free -1
+      (b-ref-3x128-loop s i0 i1 i2 i3 r0 r1 ptrs 0)))
+
+
+  ;; AAudio gate helper (`gate` at offset 0, `teardown_req` at offset 12 of `adsp_aa_ctx`).
+  (def b-aa-gate ((c int) (op i64)) -> i64 !ffi
+    (cond
+      ((= c 0) -1)
+      ((fx= op 3) (progn (ffi-write-i32 c 12 0) 0))
+      (t (b-gate-op c op))))
+
+
+  ;; Read `adsp_ca_ctx.last_frame0_gap` (fld=0) or `extra_out_chans` (fld=1).
+  (def b-ca-u32 ((c int) (fld i64)) -> i64 !ffi
+    (if (= c 0) 0 (ffi-read-u32 c (if (fx= fld 0) 248 224))))
+
+
+  ;; Read `adsp_ca_ctx.extra_out_buf[idx]` (ptr at offset 216).
+  (def b-ca-extra-at ((c int) (idx i64)) -> f64 !ffi
+    (if (= c 0) 0.0 (ffi-read-f32 (ffi-read-ptr c 216) (fx* idx 4))))
+
+
+  ;; Read `adsp_aa_ctx` fields: 0=last_frame0_gap@232, 1=max_frames@192, 2=sample_rate@196.
+  (def b-aa-u32 ((c int) (fld i64)) -> i64 !ffi
+    (if (= c 0) 0 (ffi-read-u32 c (cond ((fx= fld 0) 232) ((fx= fld 1) 192) (t 196)))))
+
+
+  ;; Read 4 u64 `adsp_shim_stats` counters (unready@8, ts_disc@56, chunk_err@48, restarts@80) into o4[0..3].
+  (def b-read-stats ((s int) (o4 int)) -> i64 !ffi
+    (copy-u64-fields! s o4 (list 8 56 48 80)))
+
+
+  ;; Invoke `adsp_ca_render_callback` packing buffers, buffer lists, and optional timestamp in Pure Alien.
+  (def b-ca-cb ((c int) (fl int) (hts i64) (ts f64) (tfl i64) (nf i64) (ic i64)
+                 (i0 int) (i1 int) (i2 int) (i3 int) (oc i64) (o0 int) (o1 int) (ob i64)) -> i64 !ffi
+    (with-scratch (b (c-calloc 1 160)) c-free -1
+      (let ((ib (fx* nf 4)))
+        ;; [0..64): ib[4], [64..80): ibl, [80..112): ob[2], [112..128): obl, [128..144): ts
+        (ca-buffer! b i0 ib) (ca-buffer! (+ b 16) i1 ib)
+        (ca-buffer! (+ b 32) i2 ib) (ca-buffer! (+ b 48) i3 ib)
+        (ca-buffer-list! (+ b 64) b ic)
+        (ca-buffer! (+ b 80) o0 ob) (ca-buffer! (+ b 96) o1 ob)
+        (ca-buffer-list! (+ b 112) (+ b 80) oc)
+        (ffi-write-f64 b 128 ts) (ffi-write-i32 b 136 tfl)
+        (c-ca-render c fl (if (not (fx= hts 0)) (+ b 128) (ffi-null-ptr)) nf
+                     (if (fx> ic 0) (+ b 64) (ffi-null-ptr)) (+ b 112))))))

@@ -1,0 +1,119 @@
+;;; tests/audio_rt/bench_wasm_runner_mods/bench_faults_check.aln -- fault job setup, fault results and usage checks.
+
+(module bench_wasm_runner_mods.bench_faults_check
+  (export fault-dir fault-prep fault-spec fault-specs drop-n check-fault-results check-refs-results check-faults usage-specs check-usage-results check-usage bad-lines)
+
+  (import bench_wasm_runner_mods.bench_common :only (Ctx SubJob SubRes chk ctx-dir ctx-node has-text out-of pass pool-run run-spec swap))
+  (import bench_wasm_runner_mods.bench_faults_data :only (Fault copy-engine copy-fixtures fault-engine fault-fixture-files fault-new fault-old fault-want faults make-fault write-fault-engines write-fault-files))
+  (import bench_wasm_runner_mods.bench_fixtures :only (spec-text))
+  (import bench_wasm_runner_mods.bench_reports :only (expect-report expected version-of))
+  (import sh :as sh)
+
+
+  ;; Prepare one fault directory: fixtures, the engine script the job names, fault.json, plus the fifo and the
+  ;; link some faults name. Engines write the benchmark temp directory, never this one.
+  (def fault-dir ((ctx Ctx) (spec str) (f Fault) (dir str)) -> bool (!io !fs !fs-ro !exec)
+    (and (sh/mkdir-p dir)
+         (copy-fixtures ctx dir (fault-fixture-files))
+         (copy-engine ctx dir (fault-engine f))
+         (progn (write-file (sh/path-join dir "fault.json")
+                   (if (equal (fault-old f) "") spec (swap spec (fault-old f) (fault-new f)))) t)
+         (chk (fx= (at (sh/exec-cmd (list "mkfifo" (sh/path-join dir "fifo")) "") 0) 0) "mkfifo")
+         (chk (fx= (at (sh/exec-cmd (list "ln" "-s" "w1_u.wasm" (sh/path-join dir "link.wasm")) "") 0) 0) "ln -s")))
+
+
+  ;; Prepare every fault job's directory (faults, reference variants, no-references), in job order.
+  (def fault-prep ((ctx Ctx) (spec str) (fs (list Fault)) (i i64) (acc (list str))) -> (list str) (!io !fs !fs-ro !exec)
+    (if (null fs) (reverse acc)
+        (let ((dir (sh/path-join (ctx-dir ctx) (cat "job-" (str i)))))
+          (and (fault-dir ctx spec (car fs) dir)
+               (fault-prep ctx spec (cdr fs) (fx+ i 1) (cons dir acc))))))
+
+
+  ;; Pool spec of one fault job: same argv and env as one serial run, in its own directory.
+  (def fault-spec ((ctx Ctx) (dir str) (f Fault) (i i64)) -> SubJob !exec
+    (run-spec ctx dir nil
+              (list "--engine" (cat "./" (fault-engine f)) "fault.json" "100" "2" "1") (str i)))
+
+
+  ;; Pool specs for every fault job, in job order.
+  (def fault-specs ((ctx Ctx) (dirs (list str)) (fs (list Fault)) (i i64) (acc (list SubJob))) -> (list SubJob) !exec
+    (if (null fs) (reverse acc)
+        (fault-specs ctx (cdr dirs) (cdr fs) (fx+ i 1)
+                     (cons (fault-spec ctx (car dirs) (car fs) i) acc))))
+
+
+  ;; rs without the first n results.
+  (def drop-n ((rs (list SubRes)) (n i64)) -> (list SubRes)
+    (if (or (fx<= n 0) (null rs)) rs (drop-n (cdr rs) (fx- n 1))))
+
+
+  ;; Require each fault job to have failed with exit 1, its error and no report.
+  (def check-fault-results ((fs (list Fault)) (rs (list SubRes)) (n i64)) -> bool (!io !fs !exec)
+    (if (null fs)
+      (pass (cat (str n) " planted faults are refused"))
+      (let* ((f (car fs)) (r (car rs)))
+        (and (chk (and (fx= (at r 1) 1) (equal (at r 2) "") (string-eq-at (at r 3) 0 "[FAIL] bench_wasm: ")
+                       (has-text (at r 3) (fault-want f)))
+                  (cat "fault wanted '" (fault-want f) "', got exit " (str (at r 1)) ": " (at r 2) (at r 3)))
+             (check-fault-results (cdr fs) (cdr rs) n)))))
+
+
+  ;; Require the report want with each of these files as references.
+  (def check-refs-results ((names (list str)) (rs (list SubRes)) (want str)) -> bool (!io !fs-ro !exec)
+    (or (null names)
+        (and (expect-report (cat "references " (car names)) (out-of (car rs)) want)
+             (check-refs-results (cdr names) (cdr rs) want))))
+
+
+  ;; Faults, and inputs that must still pass: other line breaks in the references, and no references at all.
+  (def check-faults ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (and (write-fault-files ctx)
+         (write-fault-engines ctx)
+         (let* ((want (expected ctx (cat "node-v" (version-of (ctx-node ctx))) (list "100" "2" "1")))
+                (fs (faults))
+                (more (list (make-fault "\"refs.txt\"" "\"crlf.txt\"" "fixed-node" "")
+                            (make-fault "\"refs.txt\"" "\"blank.txt\"" "fixed-node" "")
+                            (make-fault "\"refs.txt\"" "\"open.txt\"" "fixed-node" "")
+                            (make-fault "\"refs.txt\"" "null" "fixed-node" "")))
+                (all (append fs more))
+                (dirs (fault-prep ctx (spec-text "") all 0 nil))
+                (rs (pool-run (fault-specs ctx dirs all 0 nil))))
+           (if (null rs)
+             (progn (print-err "[FAIL] bench_wasm_runner: the fault pool returned no results") nil)
+             (and (check-fault-results fs rs (len fs))
+                  (check-refs-results (list "crlf.txt" "blank.txt" "open.txt") (drop-n rs (len fs)) want)
+                  (expect-report "no references" (out-of (nth (fx+ (len fs) 3) rs))
+                                 (swap want "\"ref_verified\": true" "\"ref_verified\": false"))
+                  (pass "references with CRLF, blank ends or no final newline and a spec without references are accepted"))))))
+
+
+  ;; Pool specs for the bad command lines, ids in order.
+  (def usage-specs ((ctx Ctx) (lines (list (list str))) (i i64) (acc (list SubJob))) -> (list SubJob) !exec
+    (if (null lines) (reverse acc)
+        (usage-specs ctx (cdr lines) (fx+ i 1)
+                     (cons (run-spec ctx (ctx-dir ctx) nil (car lines) (str i)) acc))))
+
+
+  ;; Require exit 2, usage on stderr and an empty stdout for each command line.
+  (def check-usage-results ((lines (list (list str))) (rs (list SubRes))) -> bool (!io !exec)
+    (if (null lines)
+      (pass "bad command lines exit 2")
+      (and (chk (and (fx= (at (car rs) 1) 2) (equal (at (car rs) 2) "") (has-text (at (car rs) 3) "usage: bench_wasm.aln"))
+                (cat "bad command line accepted: " (string-join (car lines) " ")))
+           (check-usage-results (cdr lines) (cdr rs)))))
+
+
+  ;; Require exit 2, usage on stderr and an empty stdout for each command line.
+  (def check-usage ((ctx Ctx) (lines (list (list str)))) -> bool (!io !fs-ro !exec !actors !try)
+    (let ((rs (pool-run (usage-specs ctx lines 0 nil))))
+      (if (null rs)
+        (progn (print-err "[FAIL] bench_wasm_runner: the usage pool returned no results") nil)
+        (check-usage-results lines rs))))
+
+
+  ;; Command lines to refuse.
+  (def bad-lines () -> (list (list str))
+    (list nil (list "--bogus") (list "spec.json" "--iters=5") (list "spec.json" "99") (list "spec.json" "100" "-1")
+          (list "spec.json" "100" "0" "21") (list "spec.json" "1e3") (list "spec.json" "100" "0" "1" "1")
+          (list "--engine") (list "--self-test" "x"))))

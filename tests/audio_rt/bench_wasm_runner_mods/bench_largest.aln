@@ -1,0 +1,82 @@
+;;; tests/audio_rt/bench_wasm_runner_mods/bench_largest.aln -- largest-count and idle-kernel checks.
+
+(module bench_wasm_runner_mods.bench_largest
+  (export idle-kernel idle-symbols idle-repeat idle-comparator-object write-idle-kernels check-largest)
+
+  (import bench_wasm_runner_mods.bench_common :only (Ctx ctx-node inside pass quoted run swap work))
+  (import bench_wasm_runner_mods.bench_fixtures :only (script spec-text))
+  (import bench_wasm_runner_mods.bench_reports :only (calculated expect-report version-of))
+  (import audio_rt.wasm_enc :as we)
+  (import sh :as sh)
+  (import sjson :as j)
+
+
+  ;; Module in the Alien ABI whose process does nothing. Input is at 1024 and the output at 4096 stays zero.
+  (def idle-kernel () -> str
+    (let ((constant (lambda ((value i64)) -> we/WasmFunc
+                      (we/make-wasmfunc 0 nil (strbuf-to-str (we/sb-i32-c! (strbuf-new 4) value)))))
+          (export-fn (lambda ((name str) (index i64)) -> we/WasmExport
+                       (we/make-wasmexport name (we/EXP-FUNC) index))))
+      (we/encode-module
+        (list (we/make-wasmtype nil (list (we/WT-I32))))
+        (list (constant 0) (constant 1024) (constant 4096)) 1 nil
+        (list (we/make-wasmexport "memory" (we/EXP-MEM) 0) (export-fn "init" 0) (export-fn "process" 0)
+              (export-fn "io_in_offset" 1) (export-fn "io_out_offset" 2)) nil)))
+
+
+  ;; Build linking symbol entries for the six relocation-free idle comparators.
+  (def idle-symbols ((names (list str)) (index i64) (acc (list str))) -> str
+    (if (null names) (bytes-concat (reverse acc))
+      (idle-symbols (cdr names) (fx+ index 1)
+        (cons (cat (bytes-byte 0) (bytes-byte 0) (we/u32-leb index) (we/wasm-name (car names))) acc))))
+
+
+  ;; Repeat a binary fragment once per comparator.
+  (def idle-repeat ((names (list str)) (fragment str) (out !strbuf)) -> str
+    (if (null names) (strbuf-to-str out)
+      (idle-repeat (cdr names) fragment (strbuf-push-str! out fragment))))
+
+
+  ;; Emit a relocatable object so the benchmark still has to discover and export the comparator symbols.
+  (def idle-comparator-object () -> str
+    (let* ((names (list "cpp_w1_biquad8_scalar" "cpp_w2_svf16_scalar" "cpp_w2_svf16_simd"
+                        "cpp_w3_synth64_scalar" "cpp_w3_synth64_simd" "cpp_w6_comp_lim_scalar"))
+           (count (we/u32-leb (len names)))
+           (symbols (cat count (idle-symbols names 0 nil)))
+           ;; Each function has type () -> () and a body consisting of zero locals and end.
+           (type-section (we/wasm-sec (we/SEC-TYPE) (bytes-u32 24577)))
+           (imports (cat (bytes-byte 1) (we/wasm-name "env") (we/wasm-name "__linear_memory") (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 0))))
+           (functions (we/wasm-sec (we/SEC-FUNC) (cat count (idle-repeat names (bytes-byte 0) (strbuf-new 6)))))
+           (code (we/wasm-sec (we/SEC-CODE) (cat count (idle-repeat names (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 11)) (strbuf-new 18)))))
+           (linking (cat (we/wasm-name "linking") (bytes-byte 2) (we/wasm-sec 8 symbols))))
+      (cat (bytes-u64 6131245312) type-section (we/wasm-sec 2 imports) functions code (we/wasm-sec 0 linking))))
+
+
+  ;; Use the same idle Alien-ABI kernel for both profiles of each benchmark work item.
+  (def write-idle-kernels ((dir str) (names (list str)) (module str)) -> i64 !fs
+    (if (null names) 0
+      (progn
+        (write-file (sh/path-join dir (cat (car names) "_u.wasm")) module)
+        (write-file (sh/path-join dir (cat (car names) "_s.wasm")) module)
+        (write-idle-kernels dir (cdr names) module))))
+
+
+  ;; The largest counts, 10000000 iterations in 20 rounds, return 350 MB of times and pass. The kernels do nothing, the
+  ;; engine makes one call per batch instead of 64 or 16, and each batch takes 0.5 ms on its clock.
+  (def check-largest ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((dir (work ctx "idle")) (counts (list "10000000" "0" "20"))
+           (_d (sh/mkdir-p dir))
+           (_c (write-file (work ctx "even.cjs") "let now = 0;\nperformance.now = () => (now += 0.5);\n"))
+           (_i (write-file (work ctx "idle/cpp.o") (idle-comparator-object)))
+           (_s (write-file (work ctx "idle/spec.json")
+                 (swap (spec-text (cat dir "/")) (j/encode (cat dir "/refs.txt")) "null")))
+           (_k (write-idle-kernels dir (list "w1" "w2" "w3" "w6") (idle-kernel)))
+           (_e (script (work ctx "brief")
+                       (cat "sed -i 's/\"calls\":[0-9]*,\"arms\"/\"calls\":1,\"arms\"/' job.json\nexec "
+                            (quoted (ctx-node ctx)) " -r " (quoted (work ctx "even.cjs")) " \"$@\"")))
+           (want (calculated ctx "even.cjs" dir (cat "node-v" (version-of (ctx-node ctx))) counts)))
+      (and (expect-report "largest counts"
+             (run ctx (inside ctx) "/" nil
+                  (append (list "--engine" (work ctx "brief") (work ctx "idle/spec.json")) counts))
+             (swap want "\"ref_verified\": true" "\"ref_verified\": false"))
+           (pass "10000000 iterations in 20 rounds pass")))))

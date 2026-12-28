@@ -1,0 +1,140 @@
+;;; tests/audio_rt/bench_wasm_runner_mods/bench_common.aln -- shared paths, pooled jobs, checks and child runs.
+
+(module bench_wasm_runner_mods.bench_common
+  (export Ctx make-ctx ctx-p ctx-root ctx-elf ctx-node ctx-dir ctx-home Out EnvPairs SubJob SubRes chk pass has-text swap-all swap quoted src home work decimal-value env-int sub-jobs pool-run base-env run inside run-spec out-of)
+
+  (import sh :as sh)
+
+
+  ;; Shared paths: checkout, compiled benchmark, Node, private work directory and stand-in checkout.
+  (struct Ctx (root str) (elf str) (node str) (dir str) (home str))
+
+
+  ;; Exit status, stdout and stderr.
+  (type Out (tuple i64 str str))
+
+
+  ;; Environment changes for a child: a value, or nil to unset.
+  (type EnvPairs (list (pair str (? str))))
+
+
+  ;; Report a failed condition and return it.
+  (def chk ((ok bool) (msg str)) -> bool !io
+    (if ok t (progn (print-err (cat "[FAIL] " msg)) nil)))
+
+
+  ;; Print a passing line.
+  (def pass ((msg str)) -> bool !io (progn (print (cat "[PASS] bench_wasm_runner: " msg)) t))
+
+
+  ;; True when s contains needle.
+  (def has-text ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+
+  ;; Replace every occurrence of old in s from pos.
+  (def swap-all ((s str) (old str) (new str) (pos i64)) -> str
+    (let ((hit (string-find s old pos)))
+      (if (fx< hit 0)
+        s
+        (swap-all (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))) old new (fx+ hit (len new))))))
+
+
+  ;; Replace the first occurrence of old in s, which must exist.
+  (def swap ((s str) (old str) (new str)) -> str
+    (let ((hit (string-find s old 0)))
+      (if (fx< hit 0) (error (cat "fixture lacks: " old)) (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))))))
+
+
+  ;; Shell word that stands for s, so that a path may hold spaces and quotes.
+  (def quoted ((s str)) -> str (cat "'" (swap-all s "'" "'\\''" 0) "'"))
+
+
+  ;; Path of a file under the checkout.
+  (def src ((ctx Ctx) (name str)) -> str (sh/path-join (ctx-root ctx) name))
+
+
+  ;; Path of a file under the stand-in checkout.
+  (def home ((ctx Ctx) (name str)) -> str (sh/path-join (ctx-home ctx) name))
+
+
+  ;; Path of a file in the work directory.
+  (def work ((ctx Ctx) (name str)) -> str (sh/path-join (ctx-dir ctx) name))
+
+
+  ;; ---- Compile gates ----
+
+  ;; A pooled subprocess job and its outcome, as handed to sh/run-parallel.
+  (type SubJob (tuple str (list str) (? EnvPairs) (? str) (? i64)))
+
+  (type SubRes (tuple str i64 str str i64))
+
+
+  ;; The decimal value of s from i, or -1 when s is empty, longer than 9 digits, or holds a non-digit.
+  (def decimal-value ((s str) (i i64) (acc i64)) -> i64
+    (cond ((or (fx= (len s) 0) (fx> (len s) 9)) -1)
+          ((fx>= i (len s)) acc)
+          ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+           (decimal-value s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+          (t -1)))
+
+
+  ;; Env `name` parsed as an integer in 1..16; 0 means unset, empty, out of range, or not one to two ASCII digits.
+  (def env-int ((name str)) -> i64 (!fs-ro !exec)
+    (let ((v (sh/getenv name)))
+      (cond ((not (stringp v)) 0)
+            ((fx< (len v) 1) 0)
+            ((fx> (len v) 2) 0)
+            ((not (and (fx>= (byte v 0) 48) (fx<= (byte v 0) 57))) 0)
+            ((and (fx> (len v) 1) (not (and (fx>= (byte v 1) 48) (fx<= (byte v 1) 57)))) 0)
+            (t (let ((n (decimal-value v 0 0))) (if (and (fx>= n 1) (fx<= n 16)) n 0))))))
+
+
+  ;; Parallel width of this suite's subprocess pools: AUDIO_RT_SUB_JOBS in 1..16, else 2 when the package runner
+  ;; already runs this suite beside others (ALIEN_AUDIO_RT_JOBS above 1, so several pooled suites on a 16 GiB runner
+  ;; never oversubscribe RAM), else min(4, nproc). OMP_NUM_THREADS never widens the pool, since every job is already
+  ;; a process and the width must not multiply.
+  (def sub-jobs () -> i64 (!fs-ro !exec)
+    (let ((n (env-int "AUDIO_RT_SUB_JOBS")))
+      (if (fx> n 0)
+        n
+        (let ((c (sh/nproc)))
+          (cond
+            ((fx> (env-int "ALIEN_AUDIO_RT_JOBS") 1) (if (fx< c 2) c 2))
+            ((fx< c 1) 1)
+            ((fx> c 4) 4)
+            (t c))))))
+
+
+  ;; Run every spec in one bounded pool and return the results in submission order, or nil when the pool did not
+  ;; return exactly one result per spec. The pool timeout stays nil, as every serial check had no budget beyond the
+  ;; one inside its own argv, so a slow job fails its own check instead of a budget nobody chose. A failed pool never
+  ;; decides pass or fail by itself; the caller reports the first real failure, or this pool failure when there is none.
+  (def pool-run ((specs (list SubJob))) -> (? (list SubRes)) (!io !fs-ro !exec !actors !try)
+    (let (((rs (list SubRes)) (sh/run-parallel (sub-jobs) specs)))
+      (if (fx= (len rs) (len specs)) rs nil)))
+
+
+  ;; ---- Runs ----
+
+  ;; Environment of a run: no script path and an absolute temporary directory, because ours may be relative.
+  (def base-env ((ctx Ctx)) -> EnvPairs
+    (list (cons "ALIEN_SCRIPT_PATH" nil) (cons "NODE_OPTIONS" nil) (cons "TMPDIR" (ctx-dir ctx))))
+
+
+  ;; Run the compiled benchmark elf from dir. more overrides the environment.
+  (def run ((ctx Ctx) (elf str) (dir str) (more EnvPairs) (args (list str))) -> Out !exec
+    (sh/exec-in-dir dir (append (base-env ctx) more) (append (list "timeout" "-k" "5" "--" "120" elf) args) ""))
+
+
+  ;; Compiled benchmark inside the stand-in checkout.
+  (def inside ((ctx Ctx)) -> str (home ctx "build/bench_wasm"))
+
+
+  ;; Pool spec running the compiled benchmark exactly like (run ctx (inside ctx) dir more args) does, in dir.
+  (def run-spec ((ctx Ctx) (dir str) (more EnvPairs) (args (list str)) (id str)) -> SubJob !exec
+    (vec id (append (list (inside ctx)) args)
+         (append (base-env ctx) more) dir 120))
+
+
+  ;; Pool result as the (exit stdout stderr) triple the checks read.
+  (def out-of ((r SubRes)) -> Out (vec (at r 1) (at r 2) (at r 3))))

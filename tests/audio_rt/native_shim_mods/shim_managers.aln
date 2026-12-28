@@ -1,0 +1,109 @@
+;;; tests/audio_rt/native_shim_mods/shim_managers.aln -- CoreAudio and AAudio manager helpers and drain loops.
+
+(module native_shim_mods.shim_managers
+  (export b-cam-set b-cam-start b-cam-stop b-cam-destroy b-cam-active b-cam-ptry b-cam-info b-aam-set b-aam-stop b-aam-destroy b-aam-free b-aam-active b-aam-info ca-drain-loop race-loop)
+
+  (import native_shim_mods.shim_common :only (b-prod-try b-sleep-ms))
+  (import native_shim_mods.shim_slab :only (b-ca-cb))
+  (import driver_common :only (memory-api write-fields!))
+  (memory-api c-calloc c-free)
+  (extern-c c-slab-free-raw "adsp_slab_free" ((s c-ptr) (bytes u32) (ml i32)) -> void)
+  (extern-c c-cam-start "adsp_ca_manager_start_or_restart" ((m c-ptr) (vt c-ptr) (sr u32) (rb c-ptr) (ru c-ptr)) -> i32)
+  (extern-c c-cam-stop "adsp_ca_manager_stop" ((m c-ptr)) -> i32)
+  (extern-c c-cam-destroy "adsp_ca_manager_destroy" ((m c-ptr)) -> void)
+  (extern-c c-aam-stop "adsp_aa_manager_stop" ((m c-ptr)) -> i32)
+  (extern-c c-aam-destroy "adsp_aa_manager_destroy" ((m c-ptr)) -> void)
+  (extern-c c-ca-destroy "adsp_ca_ctx_destroy" ((c c-ptr)) -> void)
+  (extern-c c-aa-destroy "adsp_aa_ctx_destroy" ((c c-ptr)) -> void)
+  (extern-c b-vt "ns_vt" ((k i32)) -> c-ptr)
+  (extern-c b-cam-atomic "ns_ca_mgr_atomic_info" ((e c-ptr) (o2 c-ptr)) -> void)
+
+
+  ;; CoreAudio manager helpers in Pure Alien (`ca_mgr_env`: f[8]@0, mgr@32).
+  (def b-cam-set ((e int) (fld i64) (v i64)) -> i64 !ffi
+    (if (= e 0) 0 (progn (ffi-write-i32 e (fx* fld 4) v) 0)))
+
+  (def b-cam-start ((e int) (sr i64)) -> i64 !ffi
+    (if (= e 0) -1 (c-cam-start (+ e 32) (b-vt 0) sr (ffi-null-ptr) (ffi-null-ptr))))
+
+  (def b-cam-stop ((e int)) -> i64 !ffi
+    (if (= e 0) -1 (c-cam-stop (+ e 32))))
+
+  (def b-cam-destroy ((e int) (ret i64)) -> i64 !ffi
+    (cond
+      ((= e 0) 0)
+      ((fx= ret 0) (progn (c-cam-destroy (+ e 32)) 0))
+      (t (let ((rc (ffi-read-ptr e 184)) (sl (ffi-read-ptr e 192)))
+           (if (not (= rc 0)) (c-ca-destroy rc) nil)
+           (if (not (= sl 0)) (c-slab-free-raw sl (ffi-read-u32 e 200) (ffi-read-i32 e 208)) nil)
+           0))))
+
+  (def b-cam-active ((e int)) -> int !ffi
+    (if (= e 0) 0 (ffi-read-ptr e 168)))
+
+  (def b-cam-ptry ((e int)) -> i64 !ffi
+    (if (= e 0) 0 (b-prod-try (+ e 64))))
+
+  (def b-cam-info ((e int) (o7 int)) -> i64 !ffi
+    (if (or (= e 0) (= o7 0))
+      0
+      (progn
+        (write-fields! ffi-write-u64 o7 (0 (if (= (ffi-read-ptr e 168) 0) 0 1)) (8 (ffi-read-i32 e 232))
+          (16 (if (= (ffi-read-ptr e 184) 0) 0 1)) (24 (ffi-read-i32 e 16)))
+        (b-cam-atomic e (+ o7 32))
+        (ffi-write-u64 o7 48 (ffi-read-u64 e 152))
+        0)))
+
+
+  ;; AAudio manager helpers in Pure Alien (`aa_mgr_env`: f[14]@0, last_wait_tmo@56, mgr@64).
+  (def b-aam-set ((e int) (fld i64) (v i64)) -> i64 !ffi
+    (if (= e 0)
+      0
+      (progn (if (fx= fld 7) (ffi-write-i64 e 56 v) (ffi-write-i32 e (fx* fld 4) v)) 0)))
+
+  (def b-aam-stop ((e int)) -> i64 !ffi
+    (if (= e 0) -1 (c-aam-stop (+ e 64))))
+
+  (def b-aam-destroy ((e int) (ret i64)) -> i64 !ffi
+    (cond
+      ((= e 0) 0)
+      ((fx= ret 0) (progn (c-aam-destroy (+ e 64)) 0))
+      (t (let ((rc (ffi-read-ptr e 288)) (sl (ffi-read-ptr e 296)))
+           (if (not (= rc 0)) (c-aa-destroy rc) nil)
+           (if (not (= sl 0)) (c-slab-free-raw sl (ffi-read-u32 e 304) (ffi-read-i32 e 312)) nil)
+           0))))
+
+  (def b-aam-free ((e int)) -> i64 !ffi
+    (progn (c-free e) 0))
+
+  (def b-aam-active ((e int)) -> int !ffi
+    (if (= e 0) 0 (ffi-read-ptr e 272)))
+
+  (def b-aam-info ((e int) (o9 int)) -> i64 !ffi
+    (if (or (= e 0) (= o9 0))
+      0
+      (let ((act (ffi-read-ptr e 272)))
+        (write-fields! ffi-write-i64 o9 (0 (ffi-read-i32 e 40)) (8 (ffi-read-i32 e 44))
+          (16 (ffi-read-i32 e 48)) (24 (ffi-read-i32 e 52)) (32 (ffi-read-i32 e 344))
+          (40 (if (= (ffi-read-ptr e 288) 0) 0 1)) (48 (ffi-read-i64 e 56))
+          (56 (if (= act 0) 0 (ffi-read-u32 act 196))) (64 (b-prod-try (+ e 128))))
+        0)))
+
+
+  ;; Helper loop rendering k CoreAudio callbacks with 1-2ms sleep to let live producer push events.
+  (def ca-drain-loop ((cam int) (fl-p int) (o0 int) (o1 int) (i i64) (n i64) (ms i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let ((nilp (ffi-null-ptr)))
+        (b-ca-cb (b-cam-active cam) fl-p 0 0.0 0 64 0 nilp nilp nilp nilp 2 o0 o1 256)
+        (b-sleep-ms ms)
+        (ca-drain-loop cam fl-p o0 o1 (fx+ i 1) n ms))))
+
+
+  ;; Test 7: Concurrent callback flood vs 12 CoreAudio restarts.
+  (def race-loop ((cam int) (i i64)) -> bool !ffi
+    (cond
+      ((fx>= i 12) t)
+      ((fx= (b-cam-start cam (if (fx= (fxand i 1) 0) 48000 96000)) 0)
+       (progn (b-sleep-ms 2) (race-loop cam (fx+ i 1))))
+      (t nil))))
