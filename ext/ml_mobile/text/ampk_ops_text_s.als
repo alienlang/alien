@@ -123,6 +123,19 @@
   (let ((v i64 (call-leaf view_rec (field-get Tx plan c 0) vid)))
     (return (call-leaf ten_data (call-leaf ten_rec (field-get Tx tensors c 0) v) v (field-get Tx weights c 0)))))
 
+;; Decode a 64-byte operation record into an ampk_op_rec for ampk_run.c and ampk_ops_text.c. The views, the integers and
+;; f0 move up by one word. Every word goes through an f32 lane, which keeps its bits.
+(def ampk_decode_op_rec ((o (ptr f32)) (r (ptr f32 mut))) -> usize
+  (let ((head i64 (f32->bits (load-f32 o 0))))
+    (put-f32! r 0 (bits->f32 (bit-and head 0xffff)))
+    (put-f32! r 1 (bits->f32 (shr head 16)))
+    (put-f32! r 2 (bits->f32 (bit-and (f32->bits (load-f32 o 1)) 255)))
+    (put-v128-f32! r 3 (load-v128-f32 o 2))
+    (put-v128-f32! r 7 (load-v128-f32 o 6))
+    (put-v128-f32! r 11 (load-v128-f32 o 10))
+    (put-f32! r 15 (load-f32 o 14))
+    (return 0)))
+
 ;; ---- Binary32 exponential ----
 
 ;; exp(a - b): 1 for equal operands, 0 for a non-finite or tiny difference, and infinity past the largest result.

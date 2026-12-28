@@ -32,6 +32,7 @@
 (extern-c x-getattr "pthread_getattr_np" ((thread u64) (attr c-ptr)) -> i32)
 (extern-c x-getstack "pthread_attr_getstack" ((attr c-ptr) (addr c-ptr) (size c-ptr)) -> i32)
 (extern-c x-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c x-decode-op "ampk_decode_op_rec" ((rec c-ptr) (out c-ptr)) -> u64)
 (extern-c x-free "free" ((p c-ptr)) -> void)
 (extern-c x-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
 (extern-c x-memset "memset" ((dst c-ptr) (v u64) (n u64)) -> c-ptr)
@@ -79,6 +80,28 @@
                   (fx= (x-munmap (ffi-ptr-add b 1048576) 64) -1) (fx= (x-munmap b 65) -1) (= (ffi-read-ptr b 0) 0))))
     (x-free b) (x-free k)
     ok))
+
+;; True iff words k to 14 of record o each moved up by one word at r.
+(def- moved-ok ((o int) (r int) (k i64)) -> bool !ffi
+  (or (fx= k 15) (and (= (ffi-read-u32 r (fx* 4 (fx+ k 1))) (ffi-read-u32 o (fx* 4 k))) (moved-ok o r (fx+ k 1)))))
+
+;; ampk_decode_op_rec splits the first two words, keeps every other word, even one that is a signaling NaN as a float,
+;; and writes 64 bytes. Both addresses carry the tag 0xB4 that Android puts on heap pointers, which sets bit 63.
+(def- decode-self-check () -> bool !ffi
+  (let ((b (x-calloc 1 192)) (tag 12970366926827028480))
+    (if (= b 0) nil
+      (let ((r (ffi-ptr-add b 64)))
+        (put-words b 0 2141192193) (put-words r 0 1515870810)
+        (ffi-write-u64 b 0 18422743963963097097)
+        (let ((ok (and (= (x-decode-op (+ b tag) (+ r tag)) 0)
+                       (= (ffi-read-u32 r 0) 9) (= (ffi-read-u32 r 4) 65534) (= (ffi-read-u32 r 8) 6)
+                       (moved-ok b r 2) (= (ffi-read-u32 r 64) 0))))
+          (x-free b)
+          ok)))))
+
+;; Fill the 16 words at p, from word i on, with v + i.
+(def- put-words ((p int) (i i64) (v i64)) -> i64 !ffi
+  (if (fx= i 16) 0 (progn (ffi-write-i32 p (fx* 4 i) (fx+ v i)) (put-words p (fx+ i 1) v))))
 
 ;; Static inline functions of ampk_math.h, linkable through the "meta" probe. Each f64 stands for a C float (rt_f32_abi.aln).
 (extern-c c-dot-f16 "ampk_dot_f16_f32" ((w c-ptr) (x c-ptr) (n u64)) -> f64)
@@ -356,6 +379,7 @@
               (progn (print-err "[FAIL] a64 guards alloc") 1))
              ((not (a/c-tier-self-check))
               (progn (print-err "[FAIL] a64 tier self-check") 1))
+             ((not (decode-self-check)) (progn (print-err "[FAIL] a64 op record decode") 1))
              ((not (nolibc-self-check))
               (progn (print-err "[FAIL] a64 rt_nolibc.aln self-check") 1))
              (t

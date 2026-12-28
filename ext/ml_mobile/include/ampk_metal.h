@@ -79,7 +79,6 @@ M_I void ampk_metal_test_set_footprint_hook(ampk_metal_footprint_hook_fn fn, voi
 M_I int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj, ampk_err *e); M_I int ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal);
 M_I int ampk_metal_sample_argmax(ampk_model *m, int32_t *out_token); M_I void ampk_metal_close(ampk_model *m);
 #undef M_I
-#if !defined(__wasm__)
 typedef struct {
     ampk_mtl_op_args a; uint64_t r2_off, r3_off, r0_gpu_off, kv_layer_stride, kv_side_stride, kv_head_stride;
     uint32_t kv_row_bytes, emb, heads, kvh, hd, rope_mode, kv_fmt, pos, n_rows, pad_m, pipe, gx, gy, tx, w_sp, aux_sp, w_vid, aux_vid; uint8_t op64[64];
@@ -103,5 +102,4 @@ AMPK_EXTERN_C AMPK_INTERNAL int64_t
     ampk_mtl_qual_next(AMPK_RO, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, int64_t), ampk_mtl_init_status(int64_t, int64_t),
     ampk_mtl_init_check_bufs(AMPK_RO, AMPK_RW, int64_t, int64_t), ampk_mtl_e3_fp_over_limit(int64_t, int64_t, int64_t, int64_t),
     ampk_mtl_e6_span_slice(AMPK_RO, int64_t, AMPK_RW);
-#endif
 #endif /* AMPK_METAL_H */
