@@ -13,8 +13,23 @@
   (import db_mobile.search_view :as sv)
   (import db_mobile.search_attach :as sa)
 
-  (export chk err-code StepRes make-stepres stepres-ok stepres-idx stepres-om oracle-query hits-bit-eq-oracle-p query-matches-oracle-p mk-sdef mk-doc put-step del-step rep-str i64-eq-list big-tok)
+  (export with-ok same-hits-p all-cases-p fixture-row put-rows oracle-queries-p chk err-code StepRes make-stepres stepres-ok stepres-idx stepres-om oracle-query hits-bit-eq-oracle-p query-matches-oracle-p mk-sdef mk-doc put-step del-step rep-str i64-eq-list big-tok)
 
+
+  ;; Bind successful fixture steps in order. Any failed Result fails the check.
+  (defmacro with-ok (bindings body)
+    (if (null bindings)
+      body
+      (let ((binding (car bindings)))
+        `(match ,(cadr binding)
+           ((res/Ok ,(car binding)) (with-ok ,(cdr bindings) ,body))
+           (_ nil)))))
+
+  ;; Compare scored hits only after both query calls succeed.
+  (def same-hits-p ((a sr/SearchIndex) (b sr/SearchIndex) (q str) (opts sr/SearchOpts)) -> bool
+    (with-ok ((qa (sr/search-query a q opts nil))
+              (qb (sr/search-query b q opts nil)))
+      (equal (sr/searchqueryresult-hits qa) (sr/searchqueryresult-hits qb))))
 
   ;; Fail-closed assertion helper.
   (def chk ((_name str) (ok bool)) -> bool ok)
@@ -260,14 +275,13 @@
 
   ;; Build 2-field SearchDef (col 1 title weight 2.5, col 2 body weight 1.0) with nullable i64 rank col 3.
   (def mk-sdef ((has-rk bool) (rk-desc bool)) -> sr/SearchDef
-    (let* ((fs (vec-set (vec-set (vec-make 2 (sr/make-fieldspec 1 2.5)) 0 (sr/make-fieldspec 1 2.5))
-                        1 (sr/make-fieldspec 2 1.0)))
+    (let* ((fs (vec (sr/make-fieldspec 1 2.5) (sr/make-fieldspec 2 1.0)))
            (rk (sr/make-staticrankspec has-rk 3 rk-desc)))
       (sr/make-searchdef 1 1 fs rk)))
 
   ;; Build 4-column row `(pk, title, body, rank-val)`.
   (def mk-doc ((pk i64) (title dbt/DbVal) (body dbt/DbVal) (rk dbt/DbVal)) -> (vec dbt/DbVal)
-    (vec-set (vec-set (vec-set (vec-set (vec-make 4 (dbt/DbNull)) 0 (dbt/DbInt pk)) 1 title) 2 body) 3 rk))
+    (vec (dbt/DbInt pk) title body rk))
 
   ;; Put doc into BOTH SearchIndex and oracle map, propagating ok? so errors are never silently masked.
   (def put-step ((st StepRes) (pk i64) (row (vec dbt/DbVal))) -> StepRes
@@ -276,6 +290,28 @@
       (match (sr/search-put (stepres-idx st) pk row t)
         ((res/Ok i1) (make-stepres t i1 (put (stepres-om st) pk row)))
         ((res/Err _) (make-stepres nil (stepres-idx st) (stepres-om st))))))
+
+  ;; Test each row in order and stop at the first failure.
+  (def (all-cases-p a) ((cases (list a)) (check (fn (a) bool))) -> bool
+    (or (null cases) (and (funcall check (car cases)) (all-cases-p (cdr cases) check))))
+
+  ;; One fixture row, with nil for absent text or rank.
+  (def fixture-row ((pk i64) (title (? str)) (body (? str)) (rank (? i64))) -> (pair i64 (vec dbt/DbVal))
+    (cons pk (mk-doc pk (if (null title) (dbt/DbNull) (dbt/DbText title))
+                    (if (null body) (dbt/DbNull) (dbt/DbText body))
+                    (if (null rank) (dbt/DbNull) (dbt/DbInt rank)))))
+
+  ;; Apply fixture rows in table order to both the index and the oracle.
+  (def put-rows ((st StepRes) (rows (list (pair i64 (vec dbt/DbVal))))) -> StepRes
+    (if (or (null rows) (not (stepres-ok st)))
+      st
+      (let ((row (car rows)))
+        (put-rows (put-step st (car row) (cdr row)) (cdr rows)))))
+
+  ;; Compare a table of query strings at a fixed k and prefix mode against the oracle.
+  (def oracle-queries-p ((idx sr/SearchIndex) (om (map i64 (vec dbt/DbVal))) (sd sr/SearchDef)
+                         (qs (list str)) (k i64) (all-pref bool)) -> bool
+    (all-cases-p qs (lambda ((q str)) -> bool (query-matches-oracle-p idx om sd q k all-pref))))
 
   ;; Delete pk from BOTH SearchIndex and oracle map, propagating ok?.
   (def del-step ((st StepRes) (pk i64)) -> StepRes
