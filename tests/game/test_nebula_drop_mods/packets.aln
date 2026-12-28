@@ -1,0 +1,16 @@
+;;; tests/game/test_nebula_drop_mods/packets.aln -- AGIN packets and stepping for test_nebula_drop.aln.
+
+(module test_nebula_drop_mods.packets
+  (export make-agin step-n)
+  (import nebula_drop :as nd)
+  (import game_test_helpers :only (agin))
+
+  ;; AGIN v1 packet with keys and the pointer parked at (180, 90).
+  (def make-agin ((kdown i64) (kpress i64)) -> str (agin kdown kpress 180.0 90.0 0))
+
+  (def step-n ((st nd/NdState) (n i64) (kdown i64) (kpress i64)) -> nd/NdState
+    (if (fx<= n 0) st
+      (let* ((in (make-agin kdown kpress))
+             (res (nd/nd-step st in "" 16667)))
+        (step-n (cdr res) (fx- n 1) kdown 0))))
+)

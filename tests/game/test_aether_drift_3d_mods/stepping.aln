@@ -1,0 +1,13 @@
+;;; tests/game/test_aether_drift_3d_mods/stepping.aln -- Fixed-step driver for test_aether_drift_3d.aln.
+
+(module test_aether_drift_3d_mods.stepping
+  (export step-n)
+  (import aether_drift_3d :as ad)
+
+  ;; Steps Aether Drift 3D n ticks with fixed 16667 us dt.
+  (def step-n ((st ad/AetherDriftState) (k i64) (n i64) (in-buf str) (ovr-buf str)) -> ad/AetherDriftState
+    (if (fx>= k n)
+      st
+      (let ((res (ad/ad-step st in-buf ovr-buf 16667)))
+        (step-n (cdr res) (fx+ k 1) n in-buf ovr-buf))))
+)

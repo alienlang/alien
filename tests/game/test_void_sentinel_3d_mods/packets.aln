@@ -1,0 +1,17 @@
+;;; tests/game/test_void_sentinel_3d_mods/packets.aln -- AGIN packets and stepping for test_void_sentinel_3d.aln.
+
+(module test_void_sentinel_3d_mods.packets
+  (export step-n mk-agin step-n-in)
+  (import void_sentinel_3d :as vs)
+  (import game_test_helpers :only (agin))
+
+  (def step-n ((st vs/VoidSentinelState) (k i64)) -> vs/VoidSentinelState
+    (if (fx<= k 0) st (step-n (vs/vs-step st "" "" 16667) (fx- k 1))))
+
+  ;; AGIN v1 packet with keys down, pointer (px, py) and pointer flags pf.
+  (def mk-agin ((kd i64) (px f64) (py f64) (pf i64)) -> str (agin kd 0 px py pf))
+
+  ;; Steps Void Sentinel `k` times with a fixed AGIN v1 buffer.
+  (def step-n-in ((st vs/VoidSentinelState) (in-b str) (k i64)) -> vs/VoidSentinelState
+    (if (fx<= k 0) st (step-n-in (vs/vs-step st in-b "" 16667) in-b (fx- k 1))))
+)
