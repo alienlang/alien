@@ -1,0 +1,38 @@
+;;; tests/stdlib/media/audio/wav_checks_mods/checksums.aln -- CRC/MD5 vectors and packed-sample checksum checks.
+
+(module audio.wav_checks_mods.checksums
+  (export test-checksums)
+  (import flac_crc :as fc)
+  (import audio_pcm :as pcm)
+  (import audio.fixtures :only (gen))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Checksums
+  ;; ---------------------------------------------------------------------------
+
+  ;; Absorbs s in chunks of k bytes.
+  (def- md5-chunks ((md fc/Md5) (s str) (p i64) (k i64)) -> fc/Md5
+    (if (fx>= p (len s)) md (md5-chunks (fc/md5-update md (sub s p (if (fx> (fx+ p k) (len s)) (len s) (fx+ p k)))) s (fx+ p k) k)))
+
+  ;; CRC-8, CRC-16 and MD5 against published vectors, plus exact packed sample bytes.
+  (def test-checksums () -> bool
+    (let* ((s "123456789") (tb (fc/crc16-table))
+           (long (pcm/pack-signed-le (pcm/pcm-samples (gen 4 3000 1 32 44100)) 0 3000 4)))
+      (and (fx= (fc/crc8 s 0 9) 244) (fx= (fc/crc16 tb s 0 9) 65256)
+           (equal (fc/hex-of (pcm/pack-signed-le (i64-vec-from-list (list 11 74565 -8388608 -2 99)) 1 4 3))
+                  "452301000080feffff")
+           (equal (fc/hex-of (pcm/pack-signed-le (i64-vec-from-list (list 11 74565 -2 -8388608 99)) 1 4 3))
+                  "452301feffff000080")
+           (fx= (fc/crc16 tb long 0 (len long)) (fc/crc16-update (i64-vec-make 1 0) 0 long 0 (len long)))
+           (equal (fc/md5-hex "") "d41d8cd98f00b204e9800998ecf8427e")
+           (equal (fc/md5-hex "abc") "900150983cd24fb0d6963f7d28e17f72")
+           (equal (fc/md5-hex "12345678901234567890123456789012345678901234567890123456789012345678901234567890")
+                  "57edf4a22be3c955ac49da2e2107b67a")
+           (equal (fc/md5-final (md5-chunks (fc/md5-new) long 0 7)) (fc/md5 long))
+           (equal (fc/md5-final (md5-chunks (fc/md5-new) long 0 64)) (fc/md5 long))
+           (equal (fc/md5-final (md5-chunks (fc/md5-new) long 0 1000)) (fc/md5 long))
+           (equal (pcm/md5-samples (pcm/pcm-samples (gen 4 999 2 16 8000)) 1998 16)
+                  (fc/md5 (pcm/pack-signed-le (pcm/pcm-samples (gen 4 999 2 16 8000)) 0 1998 2)))
+           (equal (pcm/md5-samples (pcm/pcm-samples (gen 4 999 1 8 8000)) 999 8)
+                  (fc/md5 (pcm/pack-signed-le (pcm/pcm-samples (gen 4 999 1 8 8000)) 0 999 1))))))
+)

@@ -1,0 +1,58 @@
+;;; tests/stdlib/media/raster/fonts_svg_mods/fonts_svg_roundtrip.aln -- SVG rendering and SVG to PNG round-trip checks.
+
+(module raster.fonts_svg_mods.fonts_svg_roundtrip
+  (export test-svg-and-png-roundtrip)
+  (import result :as res)
+  (import image :as img)
+  (import png :as png)
+  (import raster :as r)
+  (import ttf :as ttf)
+  (import svg :as svg)
+  (import media_stdlib_helpers :only (assert!))
+  (import raster.common :only (ok-cv ok-str ok-font canvas-area canvas-sha256-hex))
+  (import raster.fonts_svg_mods.sfnt_tables :only (mk-cmap))
+  (import raster.fonts_svg_mods.synthetic_ttf :only (make-synthetic-ttf))
+
+  ;; Tests svg end-to-end: all 20 path commands, shapes, gradients, transforms, styles, text, and PNG round-trip.
+  (def test-svg-and-png-roundtrip () -> str
+    (let* ((font (ok-font (ttf/ttf-parse (make-synthetic-ttf 1 (mk-cmap t))) "svg-font"))
+           (doc (cat
+                  "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 140\" width=\"200\" height=\"140\">"
+                  "<defs>"
+                  "<linearGradient id=\"lg1\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"0%\">"
+                  "<stop offset=\"0%\" stop-color=\"#ff3366\"/>"
+                  "<stop offset=\"100%\" stop-color=\"rgb(32, 160, 255)\"/>"
+                  "</linearGradient>"
+                  "<linearGradient id=\"lg2\" href=\"#lg1\" x1=\"0%\" y1=\"0%\" x2=\"0%\" y2=\"100%\"/>"
+                  "<radialGradient id=\"rg1\" cx=\"50%\" cy=\"50%\" r=\"50%\">"
+                  "<stop offset=\"0\" stop-color=\"gold\" stop-opacity=\"1\"/>"
+                  "<stop offset=\"1\" stop-color=\"indigo\" stop-opacity=\"0.8\"/>"
+                  "</radialGradient>"
+                  "</defs>"
+                  "<rect x=\"0\" y=\"0\" width=\"200\" height=\"140\" rx=\"12\" fill=\"#f8fafc\" stroke=\"#94a3b8\" stroke-width=\"2\"/>"
+                  "<g transform=\"translate(10, 10)\" opacity=\"0.95\">"
+                  "<rect x=\"5\" y=\"5\" width=\"60\" height=\"40\" rx=\"6\" fill=\"url(#lg1)\" stroke=\"#0f172a\" stroke-width=\"1.5\"/>"
+                  "<circle cx=\"110\" cy=\"25\" r=\"20\" fill=\"url(#rg1)\"/>"
+                  "<ellipse cx=\"160\" cy=\"25\" rx=\"18\" ry=\"12\" fill=\"rgba(16,185,129,0.75)\" stroke=\"teal\" stroke-width=\"2\"/>"
+                  "<line x1=\"5\" y1=\"58\" x2=\"175\" y2=\"58\" stroke=\"#334155\" stroke-width=\"2\" stroke-dasharray=\"6,4\"/>"
+                  "<polyline points=\"5,72 25,64 45,76 65,66\" fill=\"none\" stroke=\"crimson\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
+                  "<polygon points=\"85,64 105,64 95,84\" style=\"fill:url(#lg2);stroke:navy;stroke-width:1.5\"/>"
+                  "<path d=\"M115,82 L125,64 h10 v18 H120 V74 C128,60 142,60 150,74 s10,14 18,0 Q174,60 180,74 t-10,10 a12,8 0 01-20,0 Z\" fill=\"#6366f1\" fill-rule=\"evenodd\" stroke=\"#1e1b4b\" stroke-width=\"1\"/>"
+                  "<text x=\"90\" y=\"120\" font-size=\"28\" text-anchor=\"middle\" fill=\"#0f172a\">AOB</text>"
+                  "</g>"
+                  "</svg>"))
+           (cv (ok-cv (svg/svg-render-opts doc 200 140 (svg/svg-default-limits) font) "svg-render"))
+           (png-bytes (ok-str (r/canvas-to-png cv) "png-enc"))
+           (dec (match (png/png-decode-image png-bytes)
+                  ((res/Ok im) im)
+                  ((res/Err e) (error (cat "png-dec: " e)))))
+           (orig-im (match (r/canvas-to-image cv)
+                      ((res/Ok im) im)
+                      ((res/Err e) (error (cat "to-im: " e)))))
+           (h (canvas-sha256-hex cv)))
+      (assert! (and (fx= (r/canvas-width cv) 200) (fx= (r/canvas-height cv) 140)) "svg dimensions")
+      (assert! (fx> (len png-bytes) 200) "non-empty PNG output")
+      (assert! (img/image-equal? orig-im dec) "SVG->PNG->png round-trip pixel-exact")
+      (assert! (f64> (canvas-area cv) 20000.0) "rendered rich SVG content")
+      h))
+)

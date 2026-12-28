@@ -1,0 +1,30 @@
+;;; tests/stdlib/media/audio/flac_frames_mods/uniform_blocksizes.aln -- Uniform blocksize sync and blocking-strategy parity.
+
+(module audio.flac_frames_mods.uniform_blocksizes
+  (export test-flac-uniform-blocksizes)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import flac :as flac)
+  (import flac_enc :as fe)
+  (import audio.fixtures :only (gen flac-first-frame-off))
+
+  ;; Verifies RFC 9639 blocking-strategy parity: uniform blocksizes emit fixed sync (0xFF 0xF8), distinct emit 0xFF 0xF9.
+  (def test-flac-uniform-blocksizes () -> bool
+    (let* ((p (gen 2 256 1 16 44100))
+           (l5 (fe/enc-level 5))
+           (chk (lambda ((bss (list i64)) (want-min i64) (want-max i64) (want-sync2 i64)) -> bool
+                  (match (fe/flac-encode-opts p (fe/with-blocksizes l5 bss))
+                    ((res/Err _) nil)
+                    ((res/Ok bs)
+                     (let ((min-bs (fxor (fxshl (byte bs 8) 8) (byte bs 9)))
+                           (max-bs (fxor (fxshl (byte bs 10) 8) (byte bs 11)))
+                           (foff (flac-first-frame-off bs 4)))
+                       (and (fx= min-bs want-min) (fx= max-bs want-max)
+                            (fx= (byte bs foff) 255) (fx= (byte bs (fx+ foff 1)) want-sync2)
+                            (match (flac/flac-decode bs)
+                              ((res/Err _) nil)
+                              ((res/Ok dec) (pcm/pcm-equal p dec))))))))))
+      (and (funcall chk (list 64 64) 64 64 248)
+           (funcall chk (list 128) 128 128 248)
+           (funcall chk (list 64 128) 64 128 249))))
+)
