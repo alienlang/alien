@@ -78,7 +78,8 @@
 
 ;; Non-suite modules and host driver sources compiled by effectful suites.
 (def- support-files () -> (list str)
-  (list "plugin_shim/native_checks.aln" "plugin_shim/web_checks.aln"
+  (list "plugin_shim/native_checks.aln" "plugin_shim/web_checks.aln" "plugin_shim/header_checks.aln" "plugin_shim/layout.aln"
+        "plugin_shim/clap_bundle_tables.aln" "plugin_shim/clap_bundle_s.aln"
         "native/native_leaf_cases.aln" "native/native_leaf_layout.aln"
         "native/native_leaf_posix_driver.aln" "native/native_leaf_win_driver.aln"
         "native/native_leaf_thread_worker.aln"

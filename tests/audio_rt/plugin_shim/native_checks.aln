@@ -4,7 +4,7 @@
   (import sh :as sh)
   (import str :as s)
   (import audio_rt_host_helpers :only (find-tool))
-  (export host-alien-target compile-leaf-s-obj compile-clap-leaf-s-obj compile-plugin-leaf-s-obj plugin-leaf-win32-source run-disasm-ret-selftest audit-clap-so-relocs)
+  (export host-alien-target compile-leaf-s-obj compile-clap-leaf-s-obj compile-plugin-leaf-s-obj run-disasm-ret-selftest audit-clap-so-relocs)
 
   ;; Determine canonical Alien host target for --out-obj, or "" when unsupported.
   (def host-alien-target () -> str !exec
@@ -341,19 +341,6 @@
                      (print "[OK] plugin_shim_test (adsp_plugin_leaf_s.o: host+aarch64 25 STV_HIDDEN/0 UND, Mach-O 25 N_PEXT/0 UND, 0 ELF+Mach-O AArch64 x18/x28)")
                      (print "[OK] plugin_shim_test (adsp_plugin_leaf_s.o: compiled 3 targets + Mach-O N_PEXT + available disasm verified; see [SKIP] above)"))
                    obj)))))))))
-
-  ;; The Win32 boundary: a separate unit compiled with the inline leaves turned on,
-  ;; exporting wrappers for both _WIN32 inline CLAP fallbacks. Only a C unit can
-  ;; instantiate header inlines, and it holds no checks. The Alien driver calls
-  ;; these beside the hidden Typed Alien-S leaves.
-  (def plugin-leaf-win32-source () -> str
-    (cat
-      "#define _WIN32 1\n#define ADSP_WIN32_INLINE_LEAVES 1\n"
-      "#define adsp_s_plg_clap_ev_decode w32_clap_ev_decode\n"
-      "#define adsp_s_plg_clap_sr w32_clap_sr\n"
-      "#include \"clap/adsp_clap_adapter.h\"\n"
-      "int64_t w32_call_ev_decode(const uint8_t *e, int64_t el, uint8_t *o, int64_t ol) { return w32_clap_ev_decode(e, el, o, ol); }\n"
-      "int64_t w32_call_clap_sr(double sr) { return w32_clap_sr(sr); }\n"))
 
   ;; Check `readelf -rW` on a compiled CLAP `.so` to verify zero lazy PLT `JUMP_SLOT` relocations for `adsp_s_*`.
   (def- has-adsp-jump-slot-p ((lines (list str))) -> bool

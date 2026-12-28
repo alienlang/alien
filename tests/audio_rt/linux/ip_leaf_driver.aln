@@ -1,0 +1,113 @@
+;;; tests/audio_rt/linux/ip_leaf_driver.aln -- unit oracle over all 13 `adsp_s_ip_*` leaves of the interposer. The
+;;; test links this one program with the Typed Alien-S object, with the C copies that a standalone
+;;; adsp_rt_interpose.c compiles, and with a mutated copy of those. Every check has its own exit code. Code 25 is
+;;; `adsp_s_ip_fmt_violation` at a capacity of 64, which the mutated copy has to fail. The arguments are the
+;;; host's O_CREAT, O_RDWR, O_DIRECTORY and O_TMPFILE, as the test reads them from <fcntl.h>.
+
+(import bridges.leaf_abi :as abi)
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(abi/leaf in-range "adsp_s_ip_boot_in_range" ((p i64) (lo i64) (cap i64)) -> i64)
+(abi/leaf boot-alloc "adsp_s_ip_boot_alloc" ((a c-ptr) (cap i64) (used c-ptr) (len i64) (size i64) (zero i64)) -> i64)
+(abi/leaf boot-size "adsp_s_ip_boot_size" ((a c-ptr) (cap i64) (p i64) (lo i64)) -> i64)
+(abi/leaf copy-u8 "adsp_s_ip_copy_u8" ((dst c-ptr) (src c-ptr) (n i64)) -> i64)
+(abi/leaf mul-ovf "adsp_s_ip_mul_ovf" ((a i64) (b i64)) -> i64)
+(abi/leaf chk-bounds "adsp_s_ip_chk_bounds" ((count i64) (elem i64) (cap i64)) -> i64)
+(abi/leaf init-try "adsp_s_ip_init_try" ((st c-ptr) (len i64)) -> i64)
+(abi/leaf init-finish "adsp_s_ip_init_finish" ((st c-ptr) (len i64)) -> i64)
+(abi/leaf init-ready "adsp_s_ip_init_is_ready" ((st c-ptr) (len i64)) -> i64)
+(abi/leaf depth-step "adsp_s_ip_depth_step" ((depth i64) (delta i64)) -> i64)
+(abi/leaf should-trap "adsp_s_ip_should_trap" ((depth i64) (resolving i64)) -> i64)
+(abi/leaf needs-mode "adsp_s_ip_open_needs_mode" ((flags i64) (creat i64) (tmpfile i64)) -> i64)
+(abi/leaf fmt-violation "adsp_s_ip_fmt_violation" ((out c-ptr) (cap i64) (name c-ptr)) -> i64)
+
+;; Exit code of the first false check in (condition code) pairs. Later conditions don't run.
+(defmacro first-failure (&rest rows)
+  (let ((go (lambda (self rs) (if (null rs) 0 `(if (not ,(car (car rs))) ,(cadr (car rs)) ,(self self (cdr rs)))))))
+    (go go rows)))
+
+;; True when `n` bytes at `p` equal `v`.
+(def- filled? ((p int) (n i64) (v i64)) -> bool !ffi
+  (or (fx= n 0) (and (fx= (ffi-read-u8 p (fx- n 1)) v) (filled? p (fx- n 1) v))))
+
+;; True when the bytes at `p` are exactly `text`.
+(def- text? ((p int) (text str)) -> bool !ffi (equal (ffi-read-str p (len text)) text))
+
+;; The bump allocator over a 256-byte arena of 0xa5, its size lookup, and exhaustion that must not move the cursor.
+(def- check-boot ((arena int) (used int)) -> i64 !ffi
+  (first-failure
+    ((and (= (in-range 100 100 64) 1) (= (in-range 164 100 64) 0)) 1)
+    ((= (in-range -10 -20 64) 1) 2)
+    ((and (= (boot-alloc arena 256 used 8 24 1) 16) (= (boot-size arena 256 (+ arena 16) arena) 24)) 3)
+    ((filled? (+ arena 16) 24 0) 4)
+    ((= (boot-alloc arena 256 used 8 240 0) -1) 5)
+    ((and (= (boot-alloc arena 256 used 8 200 0) -1) (= (ffi-read-u64 used 0) 48)) 16)
+    ((and (= (boot-alloc arena 256 used 8 8 0) 64) (= (ffi-read-u64 used 0) 80)) 17)))
+
+;; Copies, null and empty spans, and the overflow and bounds arithmetic.
+(def- check-sizes ((dst int) (src int)) -> i64 !ffi
+  (first-failure
+    ((and (= (copy-u8 dst src 8) 8) (text? dst "12345678")) 6)
+    ((and (= (copy-u8 0 src 8) 0) (= (copy-u8 dst 0 8) 0)) 18)
+    ((and (= (copy-u8 dst src 0) 0) (= (copy-u8 dst src -4) 0)) 19)
+    ((and (= (mul-ovf 4 16) 0) (= (mul-ovf -1 2) 1)) 7)
+    ((and (= (mul-ovf 4294967296 4294967296) 1) (= (mul-ovf 4294967296 4294967295) 0)) 20)
+    ((and (= (mul-ovf -1 1) 0) (= (mul-ovf 0 -1) 0)) 21)
+    ((and (= (chk-bounds 4 8 32) 1) (= (chk-bounds 5 8 32) 0) (= (chk-bounds -1 2 100) 0)) 8)))
+
+;; The three-state init gate, the saturating callback depth, and the trap decision.
+(def- check-state ((st int)) -> i64 !ffi
+  (first-failure
+    ((and (= (init-ready st 8) 0) (= (init-try st 8) 0)) 9)
+    ((and (= (init-try st 8) 1) (= (init-finish st 8) 0)) 10)
+    ((and (= (init-ready st 8) 1) (= (init-try st 8) 2)) 11)
+    ((and (= (depth-step 0 1) 1) (= (depth-step 0 -1) 0) (= (depth-step 2 0) 1)) 12)
+    ((and (= (depth-step 2147483647 1) 2147483647) (= (depth-step 2147483646 1) 2147483647)) 22)
+    ((and (= (should-trap 1 0) 1) (= (should-trap 1 1) 0) (= (should-trap 0 0) 0)) 13)))
+
+;; Which open flags take a mode. O_TMPFILE includes O_DIRECTORY, so only all of its bits together count.
+(def- check-open ((creat i64) (rdwr i64) (directory i64) (tmpfile i64)) -> i64 !ffi
+  (first-failure
+    ((and (= (needs-mode 64 64 0) 1) (= (needs-mode 0 64 0) 0)) 14)
+    ((and (= (needs-mode (fxor tmpfile rdwr) creat tmpfile) 1) (= (needs-mode directory creat tmpfile) 0)) 23)
+    ((= (needs-mode tmpfile creat 0) 0) 24)))
+
+;; The violation message in full, truncated to exactly 64 bytes, and refused below that.
+(def- check-message ((msg int) (name int) (long int)) -> i64 !ffi
+  (let ((want "[ADSP_RT_VIOLATION] malloc called inside audio callback\n"))
+    (first-failure
+      ((and (= (fmt-violation msg 128 name) (len want)) (text? msg want)) 15)
+      ((and (= (fmt-violation msg 64 long) 64) (text? (+ msg 20) "abcdefghijklmn")) 25)
+      ((and (text? (+ msg 34) " called inside audio callback\n") (= (fmt-violation msg 63 long) 0)) 26))))
+
+;; Run the groups over one zeroed block: the arena at 0, its cursor at 256, the init gate at 264, two small spans
+;; at 272 and 280, the message at 288, and two C strings at 416 and 432.
+(def- run-checks ((m int) (flags (list i64))) -> i64 !ffi
+  (ffi-memset m 165 256)
+  (ffi-write-bytes (+ m 280) 8 "12345678")
+  (ffi-write-bytes (+ m 416) 16 "malloc")
+  (ffi-write-bytes (+ m 432) 64 "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMN")
+  (let* ((boot (check-boot m (+ m 256)))
+         (sizes (if (fx= boot 0) (check-sizes (+ m 272) (+ m 280)) boot))
+         (state (if (fx= sizes 0) (check-state (+ m 264)) sizes))
+         (open (if (fx= state 0) (check-open (nth 0 flags) (nth 1 flags) (nth 2 flags) (nth 3 flags)) state)))
+    (if (fx= open 0) (check-message (+ m 288) (+ m 416) (+ m 432)) open)))
+
+;; Parse one decimal argument, or -1 when it holds anything but digits.
+(def- parse-flag ((text str) (i i64) (acc i64)) -> i64
+  (cond ((fx= i (len text)) (if (fx= i 0) -1 acc))
+        ((and (fx>= (byte text i) 48) (fx<= (byte text i) 57)) (parse-flag text (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte text i) 48))))
+        (t -1)))
+
+;; Parse all of them.
+(def- parse-flags ((xs (list str))) -> (list i64)
+  (if (null xs) nil (cons (parse-flag (car xs) 0 0) (parse-flags (cdr xs)))))
+
+;; Entry point. Codes above 90 are setup failures.
+(def main () -> i64 (!io !ffi)
+  (if (abi/negative-request?) (abi/check-negative)
+    (let ((flags (parse-flags (cdr (sys-argv)))) (m (c-calloc 1 512)))
+      (cond ((= m 0) 91)
+            ((not (= (len flags) 4)) (c-free m) 92)
+            (t (let ((rc (run-checks m flags))) (c-free m) rc))))))

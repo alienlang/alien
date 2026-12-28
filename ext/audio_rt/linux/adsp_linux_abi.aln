@@ -1,15 +1,15 @@
 ;;; ext/audio_rt/linux/adsp_linux_abi.aln -- the C layouts and LP64 Linux constants that adsp_linux_periodic.aln
-;;; uses, as pure data. The harness reads every number from here, and tests/audio_rt/linux_rt_test.aln renders
-;;; `libc-facts`, `leaf-facts`, the vtable slots and the event layout as a C unit that checks them against the real
-;;; headers. The named layouts of adsp_linux_periodic_leaf_s.aln reach that unit through its generated header.
+;;; uses, as pure data. The harness reads every number from here, and tests/audio_rt/linux_rt_test.aln compares
+;;; `layouts`, `alignments`, `typedefs`, `constants`, the vtable slots and the event layout with the debug info and macros
+;;; of the real headers. The named layouts of adsp_linux_periodic_leaf_s.aln are in its generated header.
 
 (module adsp_linux_abi
-  (export audio-bytes audio-completed audio-fifo audio-hash audio-peak audio-policy audio-status clock-monotonic
-          clock-thread-cpu clocks-bytes clocks-cpu-finish clocks-cpu-start clocks-finish clocks-start eintr event-bytes
-          event-when leaf-facts libc-facts producer-bytes producer-pushed pthread-cancel-disable report-bytes
+  (export alignments audio-bytes audio-completed audio-fifo audio-hash audio-peak audio-policy audio-status clock-monotonic
+          clock-thread-cpu clocks-bytes clocks-cpu-finish clocks-cpu-start clocks-finish clocks-start constants eintr
+          event-bytes event-when layouts producer-bytes producer-pushed pthread-cancel-disable report-bytes
           report-offset rtld-default rusage-bytes rusage-majflt rusage-minflt rusage-thread sample-bytes sched-fifo
           sched-other sched-rr schedule-bytes schedule-release select-frame-bytes sem-bytes summary-bytes timer-abstime timespec-bytes
-          timespec-nsec timespec-sec vtable-bytes vtable-offset vtable-slots)
+          timespec-nsec timespec-sec typedefs vtable-bytes vtable-offset vtable-slots)
 
   ;; Field order of `struct adsp_kernel_vtable` in ../native/adsp_gate.h, one pointer each.
   (def vtable-slots () -> (list str)
@@ -76,72 +76,70 @@
   (def audio-peak () -> i64 32)
   (def audio-hash () -> i64 40)
 
-  ;; Size of the leaf's `periodic_report`, and its fields as name, offset and size. Only finished runs read it.
+  ;; A field's name, byte offset and C type with typedefs resolved.
+  (type c-field (tuple str i64 str))
+  ;; A C layout's name and size, and the fields that something here relies on.
+  (type c-layout (pair str (pair i64 (list c-field))))
+
+  ;; One field row.
+  (def- fld ((name str) (off i64) (type str)) -> c-field (vec name off type))
+
+  ;; One layout.
+  (def- layout ((name str) (size i64) (fields (list c-field))) -> c-layout (cons name (cons size fields)))
+
+  ;; Size of the leaf's `periodic_report`, and its fields. Only finished runs read it.
   (def report-bytes () -> i64 128)
-  (def- report-fields () -> (list (pair str (pair i64 i64)))
-    (list (cons "status" (cons 0 4)) (cons "used_sched_fifo" (cons 4 4)) (cons "sched_policy" (cons 8 4))
-          (cons "interposer_active" (cons 12 4)) (cons "periods_completed" (cons 16 4)) (cons "callback_errors" (cons 20 4))
-          (cons "missed_deadlines" (cons 24 4)) (cons "producer_pushed" (cons 28 4)) (cons "producer_full" (cons 32 4))
-          (cons "producer_errors" (cons 36 4)) (cons "final_position" (cons 40 4)) (cons "min_exec_ns" (cons 48 8))
-          (cons "p50_exec_ns" (cons 56 8)) (cons "p99_exec_ns" (cons 64 8)) (cons "max_exec_ns" (cons 72 8))
-          (cons "max_wake_jitter_ns" (cons 80 8)) (cons "total_cpu_ns" (cons 88 8)) (cons "rt_minflt" (cons 96 8))
-          (cons "rt_majflt" (cons 104 8)) (cons "max_abs_output" (cons 112 4)) (cons "output_fnv1a" (cons 120 8))))
+  (def- report-fields () -> (list c-field)
+    (list (fld "status" 0 "int") (fld "used_sched_fifo" 4 "int") (fld "sched_policy" 8 "int") (fld "interposer_active" 12 "int")
+          (fld "periods_completed" 16 "unsigned int") (fld "callback_errors" 20 "unsigned int")
+          (fld "missed_deadlines" 24 "unsigned int") (fld "producer_pushed" 28 "unsigned int")
+          (fld "producer_full" 32 "unsigned int") (fld "producer_errors" 36 "unsigned int")
+          (fld "final_position" 40 "unsigned int") (fld "min_exec_ns" 48 "unsigned long") (fld "p50_exec_ns" 56 "unsigned long")
+          (fld "p99_exec_ns" 64 "unsigned long") (fld "max_exec_ns" 72 "unsigned long")
+          (fld "max_wake_jitter_ns" 80 "unsigned long") (fld "total_cpu_ns" 88 "unsigned long") (fld "rt_minflt" 96 "long")
+          (fld "rt_majflt" 104 "long") (fld "max_abs_output" 112 "unsigned int") (fld "output_fnv1a" 120 "unsigned long")))
 
   ;; Byte offset of `name` among `xs`, failing on a field the leaf's report doesn't have.
-  (def- field-off ((name str) (xs (list (pair str (pair i64 i64))))) -> i64
+  (def- field-off ((name str) (xs (list c-field))) -> i64
     (cond ((null xs) (error (cat "adsp_linux_abi: unknown report field " name)))
-          ((equal (car (car xs)) name) (car (cdr (car xs))))
+          ((equal (at (car xs) 0) name) (at (car xs) 1))
           (t (field-off name (cdr xs)))))
 
   ;; Byte offset of report field `name`.
   (def report-offset ((name str)) -> i64 (field-off name (report-fields)))
 
-  ;; The offset and the size of field `name` in the leaf layout `ty`, as two facts in front of `rest`.
-  (def- field-facts ((ty str) (name str) (off i64) (size i64) (rest (list (pair str i64)))) -> (list (pair str i64))
-    (cons (cons (cat "offsetof(" ty ", " name ")") off) (cons (cons (cat "sizeof(((" ty " *)0)->" name ")") size) rest)))
+  ;; The alignment that the harness's semaphore slots give `sem_t`. The type of a member can't show it, because a packed
+  ;; union has the same members.
+  (def alignments () -> (list (pair str i64)) (list (cons "sem_t" 8)))
 
-  ;; The facts of each report field in `xs`, in front of `rest`.
-  (def- report-facts ((xs (list (pair str (pair i64 i64)))) (rest (list (pair str i64)))) -> (list (pair str i64))
-    (if (null xs)
-      rest
-      (field-facts "periodic_report" (car (car xs)) (car (cdr (car xs))) (cdr (cdr (car xs))) (report-facts (cdr xs) rest))))
+  ;; Every libc layout above, then every leaf layout.
+  (def layouts () -> (list c-layout)
+    (list (layout "timespec" (timespec-bytes) (list (fld "tv_sec" (timespec-sec) "long") (fld "tv_nsec" (timespec-nsec) "long")))
+          (layout "rusage" (rusage-bytes) (list (fld "ru_minflt" (rusage-minflt) "long") (fld "ru_majflt" (rusage-majflt) "long")))
+          (layout "sched_param" 4 (list (fld "sched_priority" 0 "int")))
+          (layout "sem_t" (sem-bytes) nil)
+          (layout "adsp_periodic_sample_t" (sample-bytes) nil)
+          (layout "periodic_summary" (summary-bytes) nil)
+          (layout "periodic_select_frame" (select-frame-bytes) nil)
+          (layout "periodic_timespec" (timespec-bytes)
+                  (list (fld "tv_sec" (timespec-sec) "long") (fld "tv_nsec" (timespec-nsec) "long")))
+          (layout "periodic_schedule" (schedule-bytes) (list (fld "release_ns" (schedule-release) "unsigned long")))
+          (layout "periodic_clocks" (clocks-bytes)
+                  (list (fld "start_sec" (clocks-start) "long") (fld "finish_sec" (clocks-finish) "long")
+                        (fld "cpu_start_sec" (clocks-cpu-start) "long") (fld "cpu_finish_sec" (clocks-cpu-finish) "long")))
+          (layout "periodic_producer" (producer-bytes) (list (fld "pushed" (producer-pushed) "unsigned int")))
+          (layout "periodic_audio" (audio-bytes)
+                  (list (fld "status" (audio-status) "int") (fld "used_sched_fifo" (audio-fifo) "int")
+                        (fld "sched_policy" (audio-policy) "int") (fld "periods_completed" (audio-completed) "unsigned int")
+                        (fld "peak_bits" (audio-peak) "unsigned int") (fld "output_fnv1a" (audio-hash) "unsigned long")))
+          (layout "periodic_report" (report-bytes) (report-fields))))
 
-  ;; Every leaf layout number above as C expression and value, for the generated `adsp_linux_periodic_leaf_s.h`.
-  (def leaf-facts () -> (list (pair str i64))
-    (->> (list (cons "sizeof(adsp_periodic_sample_t)" (sample-bytes)) (cons "sizeof(periodic_timespec)" (timespec-bytes))
-               (cons "sizeof(periodic_schedule)" (schedule-bytes)) (cons "sizeof(periodic_clocks)" (clocks-bytes))
-               (cons "sizeof(periodic_summary)" (summary-bytes)) (cons "sizeof(periodic_select_frame)" (select-frame-bytes))
-               (cons "sizeof(periodic_producer)" (producer-bytes)) (cons "sizeof(periodic_audio)" (audio-bytes))
-               (cons "sizeof(periodic_report)" (report-bytes)))
-         (field-facts "periodic_timespec" "tv_sec" (timespec-sec) 8)
-         (field-facts "periodic_timespec" "tv_nsec" (timespec-nsec) 8)
-         (field-facts "periodic_schedule" "release_ns" (schedule-release) 8)
-         (field-facts "periodic_clocks" "start_sec" (clocks-start) 8)
-         (field-facts "periodic_clocks" "finish_sec" (clocks-finish) 8)
-         (field-facts "periodic_clocks" "cpu_start_sec" (clocks-cpu-start) 8)
-         (field-facts "periodic_clocks" "cpu_finish_sec" (clocks-cpu-finish) 8)
-         (field-facts "periodic_producer" "pushed" (producer-pushed) 4)
-         (field-facts "periodic_audio" "status" (audio-status) 4)
-         (field-facts "periodic_audio" "used_sched_fifo" (audio-fifo) 4)
-         (field-facts "periodic_audio" "sched_policy" (audio-policy) 4)
-         (field-facts "periodic_audio" "periods_completed" (audio-completed) 4)
-         (field-facts "periodic_audio" "peak_bits" (audio-peak) 4)
-         (field-facts "periodic_audio" "output_fnv1a" (audio-hash) 8)
-         (report-facts (report-fields))))
+  ;; The types behind the libc typedefs that the FFI signatures spell as `u64` and `i32`.
+  (def typedefs () -> (list (pair str str)) (list (cons "pthread_t" "unsigned long") (cons "clockid_t" "int")))
 
-  ;; Each libc number above, plus the sizes and offsets that the FFI signatures, the 64-bit field reads and the semaphore
-  ;; slots assume, as C expression and value.
-  (def libc-facts () -> (list (pair str i64))
-    (list (cons "sizeof(struct timespec)" (timespec-bytes))
-          (cons "offsetof(struct timespec, tv_sec)" (timespec-sec)) (cons "sizeof(((struct timespec *)0)->tv_sec)" 8)
-          (cons "offsetof(struct timespec, tv_nsec)" (timespec-nsec)) (cons "sizeof(((struct timespec *)0)->tv_nsec)" 8)
-          (cons "sizeof(struct rusage)" (rusage-bytes))
-          (cons "offsetof(struct rusage, ru_minflt)" (rusage-minflt)) (cons "sizeof(((struct rusage *)0)->ru_minflt)" 8)
-          (cons "offsetof(struct rusage, ru_majflt)" (rusage-majflt)) (cons "sizeof(((struct rusage *)0)->ru_majflt)" 8)
-          (cons "sizeof(struct sched_param)" 4) (cons "offsetof(struct sched_param, sched_priority)" 0)
-          (cons "sizeof(pthread_t)" 8) (cons "sizeof(clockid_t)" 4) (cons "sizeof(sem_t)" (sem-bytes)) (cons "_Alignof(sem_t)" 8)
-          (cons "CLOCK_MONOTONIC" (clock-monotonic)) (cons "CLOCK_THREAD_CPUTIME_ID" (clock-thread-cpu))
+  ;; Each libc constant above by its C name.
+  (def constants () -> (list (pair str i64))
+    (list (cons "CLOCK_MONOTONIC" (clock-monotonic)) (cons "CLOCK_THREAD_CPUTIME_ID" (clock-thread-cpu))
           (cons "TIMER_ABSTIME" (timer-abstime)) (cons "RUSAGE_THREAD" (rusage-thread)) (cons "EINTR" (eintr))
           (cons "SCHED_OTHER" (sched-other)) (cons "SCHED_FIFO" (sched-fifo)) (cons "SCHED_RR" (sched-rr))
-          (cons "PTHREAD_CANCEL_DISABLE" (pthread-cancel-disable))
-          (cons "(intptr_t)RTLD_DEFAULT" (rtld-default)))))
+          (cons "PTHREAD_CANCEL_DISABLE" (pthread-cancel-disable)) (cons "RTLD_DEFAULT" (rtld-default)))))

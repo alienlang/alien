@@ -1,0 +1,86 @@
+;;; tests/audio_rt/plugin_shim/clap_bundle_s.aln -- the loadable CLAP v1.2 plugin the shim suite tests, in Typed
+;;; Alien-S. It wraps W1 (biquad8), W3 (synth64) and W5 (freeverb) the way a plugin vendor would, with static
+;;; descriptors, a factory, and one `clap_plugin_entry_t`. Its tables are in clap_bundle_tables.aln, which the build
+;;; puts in front of this file. The upper-case CLAP_ names stand for the C header's values. The driver links the same object for the kernel vtables of `ps_base_vt`.
+
+;; The production adapter, which turns a kernel vtable and two descriptors into a `clap_plugin_t`.
+(extern-leaf adsp_clap_plugin_create ((vt i64) (desc i64) (clap_desc i64) (host i64) (timeout_ns i64)) -> i64)
+
+;; The vtable lent to each create call.
+(static-data lent_vt (array u64 18) (0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+(const-ptr-table lent_vt_ref ((static-addr lent_vt)))
+
+;; Return 1 when the C string `s` is exactly `want`, whose last byte is its NUL.
+(def- same_cstr ((s (ptr u8)) (want (slice u8))) -> i64
+  (let ((i i64 0) (n i64 (len want)))
+    (while (< i n)
+      (if (!= (ptr-load-u8 s i) (at want i)) (return 0))
+      (set! i (+ i 1)))
+    (return 1)))
+
+;; Slot `slot` of the biquad (k = 0), synth (1) or reverb vtable.
+(def- vtable_slot ((k i64) (slot i64)) -> i64
+  (if (= k 0) (return (table-ref w1_vt slot)))
+  (if (= k 1) (return (table-ref w3_vt slot)))
+  (return (table-ref w5_vt slot)))
+
+;; Create plugin `k`, then clear the lent vtable. The adapter has to copy it, because one that kept the pointer
+;; would call address 0. The close timeout is 500 ms.
+(def- create_plugin ((k i64) (host i64)) -> i64
+  (let ((i i64 0) (j i64 0))
+    (while (< i 18)
+      (table-set! lent_vt i (call-leaf vtable_slot k i))
+      (set! i (+ i 1)))
+    (let ((plugin i64
+                  (call-leaf adsp_clap_plugin_create (table-ref lent_vt_ref 0) (table-ref plugin_descs k) (table-ref clap_descs k)
+                             host 500000000)))
+      (while (< j 18)
+        (table-set! lent_vt j 0)
+        (set! j (+ j 1)))
+      (return plugin))))
+
+;; `clap_plugin_factory_t::get_plugin_count`.
+(def- factory_count ((factory i64)) -> i64 (return 3))
+
+;; `clap_plugin_factory_t::get_plugin_descriptor`. The C index is only 32 bits wide.
+(def- factory_descriptor ((factory i64) (index i64)) -> i64
+  (let ((i i64 (bit-and index 0xFFFFFFFF)))
+    (if (>= i 3) (return 0))
+    (return (table-ref clap_descs i))))
+
+;; `clap_plugin_factory_t::create_plugin`: match the id, then create that plugin.
+(def- factory_create ((factory i64) (host i64) (id (ptr u8))) -> i64
+  (if (ptr-null? id) (return 0))
+  (if (!= (call-leaf same_cstr id w1_id) 0) (return (call-leaf create_plugin 0 host)))
+  (if (!= (call-leaf same_cstr id w3_id) 0) (return (call-leaf create_plugin 1 host)))
+  (if (!= (call-leaf same_cstr id w5_id) 0) (return (call-leaf create_plugin 2 host)))
+  (return 0))
+
+;; The factory object, and its address for `get_factory`.
+(const-ptr-table factory ((leaf-addr factory_count) (leaf-addr factory_descriptor) (leaf-addr factory_create)))
+(const-ptr-table factory_ref ((const-addr factory)))
+
+;; `clap_plugin_entry_t::init`.
+(def- entry_init ((path i64)) -> i64 (return 1))
+
+;; `clap_plugin_entry_t::deinit`. The caller ignores the result.
+(def- entry_deinit () -> i64 (return 0))
+
+;; `clap_plugin_entry_t::get_factory`, which knows only the plugin factory.
+(def- entry_get_factory ((id (ptr u8))) -> i64
+  (if (ptr-null? id) (return 0))
+  (if (= (call-leaf same_cstr id factory_id) 0) (return 0))
+  (return (table-ref factory_ref 0)))
+
+;; The entry point: the CLAP version, then init, deinit and get_factory. An exported Alien-S object is always hidden,
+;; so the build adds the public symbol `clap_entry` at this address.
+(const-ptr-table ps_clap_entry
+  (CLAP_VERSION_WORD CLAP_VERSION_REV (leaf-addr entry_init) (leaf-addr entry_deinit) (leaf-addr entry_get_factory)) :export)
+
+;; Copy the biquad (k = 0) or synth vtable to `out` for the driver's own adapters.
+(def ps_base_vt ((k i64) (out (ptr u64 mut))) -> i64
+  (let ((i i64 0) (which i64 (if (= k 0) 0 1)))
+    (while (< i 18)
+      (ptr-put-u64! out i (call-leaf vtable_slot which i))
+      (set! i (+ i 1)))
+    (return 0)))

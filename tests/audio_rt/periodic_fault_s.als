@@ -1,9 +1,9 @@
 ;;; tests/audio_rt/periodic_fault_s.als -- What the system faults planted in periodic_probe_driver.aln do, and every count of
-;;; how a run copes with them. The C hooks that `c-fault-unit` in bridges/periodic_abi.aln renders only ask `adsp_lrt_before`
-;;; whether to go on, make the real call, and report its result to `adsp_lrt_after`. An `op` is the call's place in the
-;;; `hooks` table there: 0 pthread_create, 1 sem_init, 2 sem_destroy, 3 sem_wait, 4 sem_post, 5 getrusage, 6 malloc,
-;;; 7 calloc, 8 realloc, 9 posix_memalign, 10 free.
-;;; Compiled with `--alien-s --allow-static-mut --allow-tls -O2 --verify-ir`.
+;;; how a run copes with them. The linker sends every libc call in `hooks` of bridges/periodic_abi.aln to its hook at the end
+;;; of this file. A hook only asks `adsp_lrt_before` whether to go on, makes the real call, and reports its result to
+;;; `adsp_lrt_after`. An `op` is the call's place in that list: 0 pthread_create, 1 sem_init, 2 sem_destroy, 3 sem_wait,
+;;; 4 sem_post, 5 getrusage, 6 malloc, 7 calloc, 8 realloc, 9 posix_memalign, 10 free.
+;;; Compiled with `--alien-s --allow-static-mut --allow-tls -O2 --verify-ir` and the `--allow-extern-leaf` of `hook-externs`.
 
 ;; The counts that `adsp_lrt_count` reads, 8 bytes each: 0 threads started, 1 semaphores live, 2 uses of a semaphore that
 ;; isn't live, 3 blocks allocated and not freed, 4 interrupted waits, 5 frees during a held post, 6 frees, 7 posts. The
@@ -61,8 +61,8 @@
   (static-atomic-store! fault kind)
   (return 0))
 
-;; Do nothing for SIGUSR1, so that all it does is interrupt a wait. `signal` gets the C fixture's `adsp_lrt_signal`, which
-;; calls this and has the `void (int)` type of a handler.
+;; Do nothing for SIGUSR1, so that all it does is interrupt a wait. A handler's caller ignores the register that holds the
+;; result, so this can stand in for a `void (int)` function.
 (def adsp_lrt_on_signal ((sig i64)) -> i64
   (return 0))
 
@@ -186,3 +186,123 @@
       (static-atomic-store! waiting 0)
       (if (and (= rc -1) (= err 4)) (let ((_ i64 (call-leaf bump 4 1))) (return -1)))))
   (return (if (and (>= op 1) (<= op 4) (> rc 0)) -1 rc)))
+
+;; The real functions, which `hook-asm` in bridges/periodic_abi.aln gives names that Alien-S accepts.
+(extern-leaf adsp_real_pthread_create ((thread i64) (attr i64) (start i64) (arg i64)) -> i64)
+(extern-leaf adsp_real_sem_init ((sem i64) (shared i64) (value i64)) -> i64)
+(extern-leaf adsp_real_sem_destroy ((sem i64)) -> i64)
+(extern-leaf adsp_real_sem_wait ((sem i64)) -> i64)
+(extern-leaf adsp_real_sem_post ((sem i64)) -> i64)
+(extern-leaf adsp_real_getrusage ((who i64) (usage i64)) -> i64)
+(extern-leaf adsp_real_malloc ((n i64)) -> i64)
+(extern-leaf adsp_real_calloc ((n i64) (size i64)) -> i64)
+(extern-leaf adsp_real_realloc ((p i64) (n i64)) -> i64)
+(extern-leaf adsp_real_posix_memalign ((out i64) (align i64) (n i64)) -> i64)
+(extern-leaf adsp_real_free ((p i64)) -> i64)
+
+;; The address of `errno`, the word at an offset in Alien's thread context, and two libc functions without a hook.
+(extern-leaf adsp_real_errno () -> i64)
+(extern-leaf adsp_real_context ((off i64)) -> i64)
+(extern-leaf pthread_self () -> i64)
+(extern-leaf usleep ((us i64)) -> i64)
+
+;; Turn the address of an `int` into a pointer.
+(def- int-at ((addr i64)) -> (values (ptr u32 mut) i64)
+  (return (values addr 0)))
+
+;; Read `errno`.
+(def- errno () -> i64
+  (let-mv ((p (ptr u32 mut)) (_ i64)) (call-leaf int-at (call-leaf adsp_real_errno))
+    (return (ptr-load-u32 p 0))))
+
+;; Set `errno`.
+(def- set-errno ((err i64)) -> i64
+  (let-mv ((p (ptr u32 mut)) (_ i64)) (call-leaf int-at (call-leaf adsp_real_errno))
+    (ptr-put-u32! p 0 err)
+    (return 0)))
+
+;; Widen a C `int` result, whose upper half is undefined.
+(def- int-result ((rc i64)) -> i64
+  (return (sar (shl rc 32) 32)))
+
+;; Ask `adsp_lrt_before` until it decides, sleeping 100 us between turns. Returns its answer, with `errno` set to a refusal.
+(def- refused ((op i64) (obj i64)) -> i64
+  (let ((self i64 (call-leaf pthread_self)) (turn i64 0) (no i64 -1))
+    (while (< no 0)
+      (if (> turn 0) (call-leaf usleep 100))
+      (set! no (call-leaf adsp_lrt_before op obj self turn))
+      (set! turn (+ turn 1)))
+    (if (> no 1) (call-leaf set-errno no))
+    (return no)))
+
+;; Settle the result `rc` of call `op`.
+(def- settle ((op i64) (rc i64)) -> i64
+  (return (call-leaf adsp_lrt_after op rc (call-leaf errno))))
+
+;; Hook `pthread_create`.
+(def adsp_lrt_pthread_create ((thread i64) (attr i64) (start i64) (arg i64)) -> i64
+  (let ((no i64 (call-leaf refused 0 0)))
+    (if (= no 0) (set! no (call-leaf int-result (call-leaf adsp_real_pthread_create thread attr start arg))))
+    (return (call-leaf settle 0 no))))
+
+;; Hook `sem_init`.
+(def adsp_lrt_sem_init ((sem i64) (shared i64) (value i64)) -> i64
+  (let ((no i64 (call-leaf refused 1 sem)))
+    (if (= no 0) (set! no (call-leaf int-result (call-leaf adsp_real_sem_init sem shared value))))
+    (return (call-leaf settle 1 no))))
+
+;; Hook `sem_destroy`.
+(def adsp_lrt_sem_destroy ((sem i64)) -> i64
+  (let ((no i64 (call-leaf refused 2 sem)))
+    (if (= no 0) (set! no (call-leaf int-result (call-leaf adsp_real_sem_destroy sem))))
+    (return (call-leaf settle 2 no))))
+
+;; Hook `sem_wait`.
+(def adsp_lrt_sem_wait ((sem i64)) -> i64
+  (let ((no i64 (call-leaf refused 3 sem)))
+    (if (= no 0) (set! no (call-leaf int-result (call-leaf adsp_real_sem_wait sem))))
+    (return (call-leaf settle 3 no))))
+
+;; Hook `sem_post`.
+(def adsp_lrt_sem_post ((sem i64)) -> i64
+  (let ((no i64 (call-leaf refused 4 sem)))
+    (if (= no 0) (set! no (call-leaf int-result (call-leaf adsp_real_sem_post sem))))
+    (return (call-leaf settle 4 no))))
+
+;; The bytes that this thread's Alien heap has handed out: `gc-bytes-alloc`, plus `ffi-saved-hp` less `nursery-start`
+;; (docs/air.md, Appendix B).
+(def- heap-bytes () -> i64
+  (return (- (+ (call-leaf adsp_real_context 160) (call-leaf adsp_real_context 70016)) (call-leaf adsp_real_context 16))))
+
+;; Hook `getrusage`. RUSAGE_THREAD is 1.
+(def adsp_lrt_getrusage ((who i64) (usage i64)) -> i64
+  (let ((heap i64 -1))
+    (if (= (bit-and who 0xFFFFFFFF) 1) (set! heap (call-leaf heap-bytes)))
+    (let ((no i64 (call-leaf refused 5 heap)))
+      (if (= no 0) (set! no (call-leaf int-result (call-leaf adsp_real_getrusage who usage))))
+      (return (call-leaf settle 5 no)))))
+
+;; Hook `malloc`. No fault refuses an allocator call.
+(def adsp_lrt_malloc ((n i64)) -> i64
+  (let ((_ i64 (call-leaf refused 6 0)))
+    (return (call-leaf settle 6 (call-leaf adsp_real_malloc n)))))
+
+;; Hook `calloc`.
+(def adsp_lrt_calloc ((n i64) (size i64)) -> i64
+  (let ((_ i64 (call-leaf refused 7 0)))
+    (return (call-leaf settle 7 (call-leaf adsp_real_calloc n size)))))
+
+;; Hook `realloc`.
+(def adsp_lrt_realloc ((p i64) (n i64)) -> i64
+  (let ((_ i64 (call-leaf refused 8 p)))
+    (return (call-leaf settle 8 (call-leaf adsp_real_realloc p n)))))
+
+;; Hook `posix_memalign`.
+(def adsp_lrt_posix_memalign ((out i64) (align i64) (n i64)) -> i64
+  (let ((_ i64 (call-leaf refused 9 0)))
+    (return (call-leaf settle 9 (call-leaf int-result (call-leaf adsp_real_posix_memalign out align n))))))
+
+;; Hook `free`, which keeps the block when `adsp_lrt_before` says so.
+(def adsp_lrt_free ((p i64)) -> i64
+  (if (= (call-leaf refused 10 p) 0) (call-leaf adsp_real_free p))
+  (return 0))

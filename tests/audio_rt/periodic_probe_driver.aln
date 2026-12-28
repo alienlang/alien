@@ -6,10 +6,10 @@
 ;;; via `dlsym` and run directly on the RT audio thread, as is `adsp_probe_k_play`, which repeats a fixed pattern.
 ;;; The harness setup copies the eight-word probe setup (`nan_at`, period counter, active period, active channel,
 ;;; then the 4-word pattern) into the slab. Expected hashes come from `ref-fnv1a` here, never from the leaf under test.
-;;; Linked with a `-Wl,--wrap=` for each function in `wrapped` of bridges/periodic_abi.aln, the C hooks that `c-fault-unit`
-;;; there renders, and Typed Alien-S periodic_fault_s.als, which they ask what to do. So a chosen thread start or semaphore
-;;; fails as it does when the system runs out of them, and the audio thread's wrapped allocator calls and Alien heap bytes
-;;; in the timed periods are counted.
+;;; Linked with a `-Wl,--wrap=` for each function in `hooks` of bridges/periodic_abi.aln, the jumps that `hook-asm` there
+;;; renders, and Typed Alien-S periodic_fault_s.als, which holds the hooks and decides what they do. So a chosen thread
+;;; start or semaphore fails as it does when the system runs out of them, and the audio thread's wrapped allocator calls
+;;; and Alien heap bytes in the timed periods are counted.
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io,actors,net,try`.
 
 (import adsp_linux_abi :as linux)
@@ -677,7 +677,7 @@
 
 ;; Refuse thread start `nth` of a run with `n-ev` producer events and require status `want`. The audio thread is
 ;; refused only once a push has begun, so a run that didn't stop and wait for the producer returns in the middle of it.
-;; No push may begin after the return either. `pushes` says whether any may have happened at all. The fault unit keeps
+;; No push may begin after the return either. `pushes` says whether any may have happened at all. The fault hooks keep
 ;; whatever the run frees, so a producer that a faulty run left behind still has its state until the sleep is over. The
 ;; refusal waits a second or two for that push and then goes ahead, and a push that never came is a failure of its own.
 (def- chk-refused ((nth i64) (n-ev i64) (want i64) (pushes bool) (msg str)) -> i64 (!io !ffi !actors !try)
@@ -749,7 +749,7 @@
 ;; on, so nothing is freed while a post is held. Wait for the interrupting thread to end before going on, or a late signal
 ;; could reach the next check. If it is still running after 10 seconds or more, that is a failure, and it keeps its word.
 (def- chk-interrupted () -> i64 (!io !ffi !actors !try)
-  (let* ((_ (c-signal 10 (c-dlsym (ffi-null-ptr) "adsp_lrt_signal")))
+  (let* ((_ (c-signal 10 (c-dlsym (ffi-null-ptr) "adsp_lrt_on_signal")))
          (_ (c-siginterrupt 10 1))
          (ended (c-calloc 1 4))
          (_ (c-fault 3 0 (ffi-null-ptr)))
@@ -815,7 +815,7 @@
     (ffi-atomic-store-rel-i64! lg 32 1)
     0))
 
-;; Yield until count `i` of the fault unit reaches `want`, for a second or so.
+;; Yield until count `i` of the fault hooks reaches `want`, for a second or so.
 (def- wait-fault-count ((i i64) (want i64) (tries i64)) -> bool !ffi
   (cond ((fx>= (c-count i) want) t) ((fx= tries 0) nil) (t (progn (c-usleep 100) (wait-fault-count i want (fx- tries 1))))))
 
