@@ -1,10 +1,14 @@
 #!/usr/bin/env alien-run
-;;; tests/tooling/tool_inputs_test.aln -- The Makefile lists every module that five of its tools import
+;;; tests/tooling/tool_inputs_test.aln -- The Makefile lists every module that eleven of its programs import
 ;;;
-;;; It covers alien-runner, alien-mvc, alien-pkg, alien-tv and alien-surface, which `build/alien` builds from one entry file
-;;; and its imports. The Makefile names their sources as prerequisites and again in the tool cache key. An imported
-;;; module that is missing from the first keeps the old binary in build/, and from the second brings it back from the cache.
-;;; The test follows the imports and compares them with both lists as make expands them.
+;;; It covers the rules in the root Makefile that hand one entry file with imports to `build/alien --lib-dir` and keep the
+;;; program: alien-runner, alien-mvc, alien-pkg, alien-tv, alien-surface, alien-serve, and the three tools and two servers
+;;; in build/aln. It does not cover the tools assembled from a module list, object files of leaves, or what a test recipe
+;;; compiles each time it runs. A new rule of this kind has to be added to `tools` below.
+;;;
+;;; The Makefile names the sources as prerequisites and, for the first five, again in the tool cache key. An imported module
+;;; that is missing from the prerequisites keeps the old binary in build/, and one missing from the key brings it back from
+;;; the cache. The test follows the imports and compares them with both lists as make expands them.
 ;;; Usage: ./tests/tooling/tool_inputs_test.aln
 
 (import devtools.mod_path :as mp)
@@ -17,7 +21,13 @@
 (def- tools () -> (list Tool)
   (list (make-tool "build/alien-runner" "tools/xa_run_tests.aln" t) (make-tool "build/alien-mvc" "tools/mvc/alien_mvc.aln" t)
         (make-tool "build/alien-pkg" "tools/scripts/alien-pkg.aln" t) (make-tool "build/alien-tv" "tools/tv/alien_tv_driver.aln" t)
-        (make-tool "build/alien-surface" "tools/xa_surface.aln" t)))
+        (make-tool "build/alien-surface" "tools/xa_surface.aln" t)
+        (make-tool "build/alien-serve" "tools/ml/alien_serve.aln" nil)
+        (make-tool "build/aln/aln_ckpt_tool" "tools/aln/aln_ckpt_tool.aln" nil)
+        (make-tool "build/aln/aln_scorecard_report" "tools/aln/aln_scorecard_report.aln" nil)
+        (make-tool "build/aln/aln_recsys_runner" "tools/aln/aln_recsys_runner.aln" nil)
+        (make-tool "build/aln/aln_serve_daemon" "tools/aln/aln_serve_daemon.aln" nil)
+        (make-tool "build/aln/aln_serve_engine" "tools/aln/aln_serve_engine.aln" nil)))
 
 ;; Add every word to the set acc.
 (def- word-set ((words (list str)) (acc (map str bool))) -> (map str bool)
@@ -101,6 +111,25 @@
     ((eq (car (car forms)) 'module) (imports (cdr forms) (imports (cdr (car forms)) acc)))
     (t (imports (cdr forms) acc))))
 
+;; Names of the modules that top-level forms define, added to the set acc.
+(def- defined (forms acc)
+  (cond
+    ((not (pairp forms)) acc)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'module)) (defined (cdr forms) (put acc (str (nth 1 (car forms))) t)))
+    (t (defined (cdr forms) acc))))
+
+;; Names that are not in the set known.
+(def- unknown (names known acc)
+  (cond
+    ((null names) acc)
+    ((has known (car names)) (unknown (cdr names) known acc))
+    (t (unknown (cdr names) known (cons (car names) acc)))))
+
+;; Names a file imports from other files. A module may also import one that the same file defines.
+(def- file-imports (path) !fs-ro
+  (let ((forms (parse-lisp (read-file path))))
+    (unknown (imports forms nil) (defined forms (map)) nil)))
+
 ;; Files of the named modules in front of acc, with the search state for the next names. A name without a file raises.
 (def- module-files (srch names acc) (!fs-ro !try)
   (if (null names)
@@ -116,7 +145,7 @@
     ((null todo) acc)
     ((has seen (car todo)) (closure srch (cdr todo) seen acc))
     (t
-     (let ((r (module-files srch (imports (parse-lisp (read-file (car todo))) nil) (cdr todo))))
+     (let ((r (module-files srch (file-imports (car todo)) (cdr todo))))
        (closure (car r) (cdr r) (put seen (car todo) t) (cons (car todo) acc))))))
 
 ;; Arguments that make plan every tool as if its entry had changed.
