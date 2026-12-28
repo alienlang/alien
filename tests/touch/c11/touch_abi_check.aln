@@ -72,10 +72,12 @@
 
 ;; Compile or preprocess the tracked ABI file. Only fault replays substitute an edited copy.
 (def- abi-source () -> str "tests/touch/touch_test_abi.c")
+(def- cc-exec ((cc str) (flags (list str)) (args (list str)) (stdin str)) -> any !exec
+  (sh/exec-env (list (cons "LC_ALL" "C") (cons "LANGUAGE" ""))
+    (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-Iext/touch/ios") flags args)
+    stdin))
 (def- run-cc ((cc str) (flags (list str)) (mutant (? str))) -> any !exec
-  (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-Iext/touch/ios") flags
-                       (if mutant (list "-x" "c" "-") (list (abi-source))))
-    (or mutant "")))
+  (cc-exec cc flags (if mutant (list "-x" "c" "-") (list (abi-source))) (or mutant "")))
 
 ;; Flags for the full build and for the standalone Phase 0 helper build.
 (def- full () -> (list str)
@@ -135,16 +137,25 @@
                    (if (member (cat "#" "define " (car p) " " (cdr p)) lines) nil (list (cat (car p) "=" (cdr p)))))
           needs)))))
 
-;; Preprocess the Touch headers alone with this mode's flags and with -nostdlibinc; fail on error, empty output or drift.
+;; Preprocess am_runtime.h, am_aot_rt.h and the headers they include with this mode's flags and with -nostdlibinc; fail on error, empty output or drift.
 (def- free-header-diff ((cc str) (flags (list str)) (base (list str))) -> (list any) !exec
-  (let* ((pp (lambda ((fs (list str))) -> any
-               (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-Iext/touch/ios")
-                                    fs (list "-E" "-P" "-x" "c" "/dev/null")) "")))
+  (let* ((pp (lambda ((fs (list str))) -> any (cc-exec cc fs (list "-E" "-P" "-x" "c" "/dev/null") "")))
          (a (pp flags)) (b (pp (cons "-nostdlibinc" base))))
     (cond ((not (fx= (at a 0) 0)) (list (at a 2))) ((not (fx= (at b 0) 0)) (list (at b 2)))
           ((or (fx= (len (s/trim (at a 1))) 0) (fx= (len (s/trim (at b 1))) 0)) (list "empty preprocessed headers"))
           ((equal (at a 1) (at b 1)) nil)
-          (t (list "Touch headers differ between this mode and -nostdlibinc")))))
+          (t (list "am_runtime.h, am_aot_rt.h and the headers they include differ between this mode and -nostdlibinc")))))
+
+;; True when a diagnostic line reports the failed static assertion for label.
+(def- assert-line? ((lines (list str)) (unquoted str) (quoted str)) -> bool
+  (if (null lines) nil
+    (let ((line (s/trim (car lines))))
+      (or (and (s/contains line ": error: static assertion failed")
+               (or (s/ends-with line unquoted) (s/ends-with line quoted)))
+          (assert-line? (cdr lines) unquoted quoted)))))
+(def- assert-failed? ((r any) (label str)) -> bool
+  (and (not (fx= (at r 0) 0))
+       (assert-line? (s/split-lines (at r 2)) (cat ": " label) (cat ": \"" label "\""))))
 
 ;; The freestanding build the parity drivers link: clang targets AArch64 (stub shadows on Linux, -arch arm64 on macOS), gcc the host.
 (def- check-freestanding ((cc str) (fs (list any)) (only-facts bool) (bad i64)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -169,7 +180,7 @@
                    (misplaced fs 2 (active-with cc (full-a64) flags nil)))
              (report (cat "the freestanding mode is proved by predefined macros" what) (free-missing cc flags needs))
              (if only-facts 0
-               (+ (if clang (report (cat "the Touch headers read the same as in a build without a C library" what)
+               (+ (if clang (report (cat "am_runtime.h, am_aot_rt.h and the headers they include read the same as in a build without a C library" what)
                               (free-header-diff cc flags base)) 0)
                   (report (cat "the Touch ABI assertions hold" what)
                     (append (diagnostics (compile cc (append (full-a64) flags) nil))
@@ -177,7 +188,7 @@
                   (let* ((d (car (drifts))) (dl (nth 3 d))
                          (r (compile cc (append (full-a64) flags) (changed (read-file (abi-source)) (nth 1 d) (nth 2 d)))))
                     (report (cat "a drifted assertion is rejected" what)
-                      (if (and (not (fx= (at r 0) 0)) (s/contains (at r 2) dl)) nil (list dl))))))))))))
+                      (if (assert-failed? r dl) nil (list dl))))))))))))
 
 ;; Mutate assertion tokens in the checked-in ABI file and require the intended diagnostic.
 (def- drifts () -> (list any)
