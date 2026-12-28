@@ -1,0 +1,263 @@
+;;; tests/db_mobile/native_policy_hosts/revoke_host.aln -- Revoke, quarantine and unlink policy of adm_core.c.
+;;;
+;;; The runner compiles the unmodified core at -O0, makes the static functions below global with objcopy, and
+;;; redirects the core's ext-bytes and store calls to the exports here. The RPC, the row writes and both quarantine
+;;; tables are the real ones. Each check returns the number it has always returned, so a mutant still dies on the
+;;; first check it changes. 85 is a row that the core wrote behind the 448 its table may hold.
+;;;
+;;; State (72 bytes): 0 shell, 8 row table, 16 database, 24 result the revoke hooks give, 32 force and revoke calls,
+;;; 40 unpins, 48 unlinks, 56 calls with the wrong arguments or in the wrong order, 64 live token.
+
+(import adm_test_ffi :as tf)
+(import adm_abi :only (abi-callback abi-export abi-extern abi-off abi-size))
+(import policy_common :as pc)
+
+(abi-extern c-blocked "unmap_quarantine_is_edition_blocked")
+(abi-extern c-quarantined "adm_store_is_unmap_quarantined")
+(abi-extern c-ext-revoke "ext_revoke")
+(abi-extern c-force-all "ext_db_force_revoke_all")
+(abi-extern c-revoke-name "db_revoke_mapped_seg_by_name")
+(abi-extern c-next-staged "adm_s_next_staged")
+(abi-extern c-revoke-plan "adm_s_revoke_plan")
+
+;; Two static functions with no ABI row: a uint8_t and a plain int cannot be changed into another type of the
+;; same size, so the table check would accept a changed row. Alien has no byte-wide FFI type either, and the
+;; callee reads the low byte of the register the u32 arrives in.
+(extern-c c-record "db_record_mapped_entry"
+          ((db c-ptr) (kind u32) (nm c-ptr) (stage c-ptr) (sid i64) (n u64) (tok i64)) -> bool)
+(extern-c c-attach "db_attach_mapped_seg_locked"
+          ((sh c-ptr) (db c-ptr) (h c-ptr) (eh i64) (nm c-ptr) (n u64) (kind i32) (ckpt bool) (did c-ptr)) -> i32)
+
+;; Bytes of the 448 rows that the core may use.
+(def- full-table () -> i64 (fx* 448 (abi-size "AdmMappedSegEntry")))
+
+;; The shell, the row table with room for a 449th row, and the database of this host.
+(def- sh () -> int !ffi (pc/st-ptr 0))
+(def- rows () -> int !ffi (pc/st-ptr 8))
+(def- db () -> int !ffi (pc/st-ptr 16))
+
+;; Records one call whose arguments or order were wrong.
+(def- bad! ((wrong bool)) -> i64 !ffi (if wrong (pc/st-bump 56) 0))
+
+;; The ext-bytes reservation as the core sees it: the reservation id is the length.
+(def- on-reserve ((n int) (oid int)) -> i64 (!ffi !try)
+  (pc/guard-hook "on-reserve"
+    (tf/will-write oid 8 8) (ffi-write-u64 oid 0 n) 0))
+
+;; Mapping a segment hands back the row table itself, at the length that was asked for.
+(def- on-map ((h int) (nm int) (n int) (kind int) (out int) (olen int)) -> i64 (!ffi !try)
+  (pc/guard-hook "on-map"
+    (bad! (or (not (= h (pc/store-handle (db)))) (= nm 0) (not (= kind 2))))
+    (tf/will-write out 8 8) (tf/will-write olen 8 8)
+    (ffi-write-ptr out 0 (rows)) (ffi-write-u64 olen 0 n) 0))
+
+;; Registration of that mapping, for this database and the unmap mode, gives the live token.
+(def- on-register ((p int) (n int) (tag int) (mode int) (oid int)) -> i64 (!ffi !try)
+  (pc/guard-hook "on-register"
+    (bad! (or (not (= p (rows))) (not (= n 8)) (not (= tag 71)) (not (= mode 1)) (not (= oid n))))
+    (pc/st-get 64)))
+
+;; The engine's checkpoint attach: 21 zero bytes, for the token the registration just gave.
+(def- on-attach ((eh int) (nm int) (n int) (tok int) (dst int) (cap int)) -> int (!ffi !try)
+  (pc/guard-hook "on-attach"
+    (bad! (or (not (= eh 1)) (= nm 0) (not (= n 1)) (not (= tok (pc/st-get 64))) (< cap 21)))
+    (tf/mem-set dst 0 21)
+    21))
+
+;; A tag revoke must come before any unlink, with the quarantine flag.
+(def- on-force ((tag int) (flags int)) -> i64 (!ffi !try)
+  (pc/guard-hook "on-force"
+    (bad! (or (not (= tag 71)) (not (= flags 1)) (not (fx= (pc/st-get 48) 0))))
+    (pc/st-bump 32)
+    (pc/st-get 24)))
+
+;; The unpin of a token must come before its revoke.
+(def- on-unpin ((tok int)) -> i64 (!ffi !try)
+  (pc/guard-hook "on-unpin"
+    (bad! (or (not (= tok (pc/st-get 64))) (not (fx= (pc/st-get 32) 0))))
+    (pc/st-bump 40)))
+
+;; The revoke of a token must follow exactly one unpin.
+(def- on-revoke ((tok int)) -> i64 (!ffi !try)
+  (pc/guard-hook "on-revoke"
+    (bad! (or (not (= tok (pc/st-get 64))) (not (fx= (pc/st-get 40) 1))))
+    (pc/st-bump 32)
+    (pc/st-get 24)))
+
+;; A staged copy goes only after one successful revoke, first before last.
+(def- on-unlink ((h int) (nm int)) -> i64 (!ffi !try)
+  (pc/guard-hook "on-unlink"
+    (bad! (or (not (= h (pc/store-handle (db)))) (not (fx= (pc/st-get 32) 1)) (not (fx= (pc/st-get 24) 0))
+              (not (equal (tf/read-cstr nm 96) (if (fx= (pc/st-get 48) 0) "first" "last")))))
+    (pc/st-bump 48)))
+
+(abi-export "adm_np_va_reserve" on-reserve "alien_ext_bytes_va_reserve")
+(abi-export "adm_np_register" on-register "alien_ext_bytes_register")
+(abi-export "adm_np_force" on-force "alien_ext_bytes_force_revoke_tag")
+(abi-export "adm_np_unpin" on-unpin "alien_ext_bytes_unpin")
+(abi-export "adm_np_revoke" on-revoke "alien_ext_bytes_revoke")
+(abi-export "adm_np_unlink" on-unlink "adm_store_vec_unlink_staged")
+;; No ABI row, for the plain int of the segment kind.
+(export-c "adm_np_map" on-map ((h c-ptr) (nm c-ptr) (n u64) (kind i32) (out c-ptr) (olen c-ptr)) -> i32)
+
+;; How many of the two quarantine tables hold the current edition: both, or neither.
+(def- blocked () -> i64 !ffi
+  (let* ((h (pc/store-handle (db))) (nm (ffi-ptr-add h (abi-off "AdmStoreHandle" "enc_name"))) (ed (tf/xalloc-cstr "e"))
+         (n (fx+ (if (c-blocked nm ed) 1 0)
+                 (if (c-quarantined (ffi-ptr-add (sh) (tf/host-pick (abi-off "AdmShell" "store"))) nm ed) 1 0))))
+    (tf/xfree ed)
+    n))
+
+;; Sets the edition name the quarantine checks use.
+(def- enc! ((s str)) -> i64 !ffi (tf/write-cstr-at (pc/store-handle (db)) (abi-off "AdmStoreHandle" "enc_name") s))
+
+;; Records one mapping through the core, with a staged name or with none.
+(def- record ((kind i64) (nm str) (stage (? str)) (sid i64) (tok i64)) -> bool !ffi
+  (let* ((n (tf/xalloc-cstr nm)) (s (if (null stage) 0 (tf/xalloc-cstr stage))) (ok (c-record (db) kind n s sid 8 tok)))
+    (tf/xfree n) (tf/xfree s)
+    ok))
+
+;; Revokes the mapping called nm by name.
+(def- revoke-name ((nm str)) -> i64 !ffi
+  (let* ((k (tf/xalloc-cstr nm))
+         (rc (c-revoke-name (db) k (len nm))))
+    (tf/xfree k)
+    rc))
+
+;; Resets the call counts the next check reads, and the revoke result when the check plants one.
+(def- counts! ((calls i64) (unpins (? i64)) (unlinks (? i64)) (result (? i64))) -> i64 !ffi
+  (pc/st-put 32 calls)
+  (if (null unpins) 0 (pc/st-put 40 unpins))
+  (if (null unlinks) 0 (pc/st-put 48 unlinks))
+  (if (null result) 0 (pc/st-put 24 result)))
+
+;; True iff no hook saw a wrong call. Every check that can reach a hook asks this.
+(def- clean-p () -> bool !ffi (fx= (pc/st-get 56) 0))
+
+;; The shell and database the checks share, with the store mutex the quarantine needs; false when it cannot start.
+(def- setup-p () -> bool !ffi
+  (pc/st-new 72)
+  (pc/st-ptr! 0 (pc/shell-new))
+  (pc/st-ptr! 8 (tf/xalloc (fx+ (full-table) (pc/guard-size))))
+  (pc/st-ptr! 16 (pc/db-new (sh)))
+  (pc/st-put 64 17)
+  (ffi-write-ptr (db) (tf/host-pick (abi-off "AdmDbHandle" "mapped_segs")) (rows))
+  (ffi-write-i32 (db) (tf/host-pick (abi-off "AdmDbHandle" "mapped_seg_cap")) 448)
+  (ffi-write-u64 (db) (tf/host-pick (abi-off "AdmDbHandle" "db_incarnation_tag")) 71)
+  (pc/shell-owned! (sh))
+  (let ((ok (fx= (pc/mu-init (ffi-ptr-add (sh) (tf/host-pick (abi-off "AdmShell" "store.mu")))) 0)))
+    (if ok
+      (progn (tf/write-cstr-at (pc/store-handle (db)) (abi-off "AdmStoreHandle" "ed_id") "e") (enc! "a") t)
+      nil)))
+
+;; Three real rows, then the first one again in the last place of the table and one past it.
+(def- fill-rows-p () -> bool !ffi
+  (let ((ok (and (record 1 "a" "first" 1 17) (record 2 "b" "foreign" 2 18) (record 1 "c" nil 3 19))))
+    (if ok
+      (progn
+        (tf/mem-copy (pc/seg-row (rows) 447) (rows) (abi-size "AdmMappedSegEntry"))
+        (tf/mem-copy (pc/seg-row (rows) 448) (rows) (abi-size "AdmMappedSegEntry"))
+        (tf/write-cstr-at (pc/seg-row (rows) 447) (abi-off "AdmMappedSegEntry" "stage_name") "last")
+        t)
+      nil)))
+
+;; The leaf walk over a full table and the strictness of each revoke plan, as checks 4 to 12.
+(def- check-leaves () -> i64 !ffi
+  (let ((n (fx* 449 (abi-size "AdmMappedSegEntry"))))
+    (cond
+      ((not (fx= (c-next-staged (rows) 224 0) 0)) 4)
+      ((or (not (fx= (c-next-staged (rows) 223 0) -1)) (not (fx= (c-next-staged (rows) 224 -1) -1))) 5)
+      ((not (fx= (c-next-staged (rows) n 1) 447)) 6)
+      ((not (fx= (c-next-staged (rows) n 448) -1)) 7)
+      ((not (fx= (c-revoke-plan -5 0 0) -21)) 8)
+      ((not (fx= (c-revoke-plan 0 0 1) 0)) 9)
+      ((not (fx= (c-revoke-plan 0 -2 0) -1)) 10)
+      ((not (fx= (c-revoke-plan 0 -2 1) -21)) 11)
+      ((not (fx= (c-revoke-plan 0 -13 0) -21)) 12)
+      (t 0))))
+
+;; Force revokes of a full and then a failed table, as checks 13 and 14. Only the leaf walk needs the 449th row, so from
+;; here on guard bytes take its place.
+(def- check-force () -> i64 !ffi
+  (pc/seg-count! (db) 448)
+  (pc/guard! (rows) (full-table))
+  (cond
+    ((not (and (fx= (c-force-all (db)) 0) (fx= (pc/st-get 32) 1) (fx= (pc/st-get 48) 2) (fx= (pc/st-get 40) 0)
+               (clean-p) (fx= (blocked) 0) (fx= (pc/seg-count (db)) 0))) 13)
+    ((progn (counts! 0 nil 0 -2) (pc/seg-count! (db) 3)
+            (not (and (fx= (c-force-all (db)) -21) (fx= (pc/st-get 32) 1) (fx= (pc/st-get 48) 0) (clean-p)
+                      (fx= (blocked) 2) (fx= (pc/seg-count (db)) 0)))) 14)
+    (t 0)))
+
+;; One token revoke that may be retried, one that quarantines, and the one that unlinks, as checks 15 to 17.
+(def- check-name () -> i64 !ffi
+  (enc! "b") (counts! 0 nil nil nil) (pc/seg-count! (db) 3)
+  (cond
+    ((not (and (fx= (revoke-name "a") -21) (fx= (blocked) 0) (fx= (pc/st-get 48) 0) (fx= (pc/st-get 32) 1)
+               (clean-p) (fx= (pc/seg-count (db)) 3))) 15)
+    ((progn (counts! 0 0 nil -13)
+            (not (and (fx= (revoke-name "a") -21) (fx= (blocked) 2) (fx= (pc/st-get 48) 0) (clean-p)))) 16)
+    ((progn (counts! 0 0 nil 0)
+            (not (and (fx= (revoke-name "a") 0) (fx= (pc/st-get 32) 1) (fx= (pc/st-get 48) 1) (clean-p)
+                      (fx= (pc/seg-count (db)) 2)
+                      (= (ffi-read-i64 (rows) (abi-off "AdmMappedSegEntry" "slot_tok")) 19)))) 17)
+    (t 0)))
+
+;; A worker revoke without an RPC, a caller revoke with no worker, and an empty one, as checks 18 to 20.
+(def- check-worker () -> i64 !ffi
+  (pc/shell-flag! (sh) (tf/host-pick (abi-off "AdmShell" "thread_running")) nil)
+  (counts! 0 0 0 nil) (enc! "c")
+  (let* ((stage (tf/xalloc-cstr "")) (arg (tf/xalloc (abi-size "ExtRevokeArg"))) (none (tf/xalloc (abi-size "ExtRevokeArg"))))
+    (ffi-write-i64 arg (abi-off "ExtRevokeArg" "slot_tok") 17)
+    (ffi-write-u8 arg (abi-off "ExtRevokeArg" "on_worker") 1)
+    (ffi-write-ptr arg (abi-off "ExtRevokeArg" "stage") stage)
+    (let ((rc (cond
+                ((not (and (fx= (c-ext-revoke (db) arg) 0) (fx= (pc/st-get 32) 1) (fx= (pc/st-get 48) 0)
+                           (clean-p) (fx= (blocked) 0))) 18)
+                ((progn (ffi-write-u8 arg (abi-off "ExtRevokeArg" "on_worker") 0)
+                        (not (and (fx= (c-ext-revoke (db) arg) -21) (fx= (pc/st-get 32) 1) (fx= (blocked) 2)
+                                  (fx= (pc/st-get 48) 0)))) 19)
+                ((not (and (fx= (c-ext-revoke (db) none) 0) (fx= (pc/st-get 32) 1))) 20)
+                (t 0))))
+      (tf/xfree stage) (tf/xfree arg) (tf/xfree none)
+      rc)))
+
+;; An external import with no staged copy to unlink, as check 21.
+(def- check-external () -> i64 !ffi
+  (pc/shell-flag! (sh) (tf/host-pick (abi-off "AdmShell" "thread_running")) t)
+  (counts! 0 0 nil nil) (pc/st-put 64 18)
+  (if (and (fx= (revoke-name "b") 0) (fx= (pc/st-get 48) 0) (fx= (pc/st-get 32) 1) (clean-p)) 0 21))
+
+;; Attaching to a full table, whose cleanup revoke first works and then fails, as checks 22 and 23.
+(def- check-attach ((fail i64)) -> i64 !ffi
+  (if (fx> fail 1)
+    0
+    (progn
+      (counts! 0 0 nil (fx* -2 fail)) (enc! "d")
+      (let* ((nm (tf/xalloc-cstr "x"))
+             (st (c-attach (sh) (db) (pc/store-handle (db)) 1 nm 8 2 t 0)))
+        (tf/xfree nm)
+        (if (and (fx= st (if (fx= fail 0) -11 -21)) (fx= (blocked) (fx* 2 fail)) (fx= (pc/st-get 32) 1)
+                 (fx= (pc/st-get 48) 0) (clean-p))
+          (check-attach (fx+ fail 1))
+          (fx+ 22 fail))))))
+
+;; Every check in order; the attach checks need the engine call and a full table again.
+(def- check () -> i64 !ffi
+  (pc/first-failure (if (setup-p) 0 2)
+                    (if (fill-rows-p) 0 3)
+                    (check-leaves)
+                    (check-force)
+                    (check-name)
+                    (check-worker)
+                    (check-external)
+                    (progn (ffi-write-ptr (sh) (tf/host-pick (abi-off "AdmShell" "r1_ckpt_attach_ext"))
+                                          (abi-callback "AdmShell.r1_ckpt_attach_ext" on-attach))
+                           (pc/seg-count! (db) 448)
+                           (let ((rc (check-attach 0)))
+                             (pc/mu-destroy (ffi-ptr-add (sh) (tf/host-pick (abi-off "AdmShell" "store.mu"))))
+                             rc))
+                    (pc/guarded (rows) (full-table) 85)))
+
+;; Runs the checks and prints the line the runner pins.
+(def main () -> i64 (!io !ffi) (pc/verdict "revoke" (check)))
