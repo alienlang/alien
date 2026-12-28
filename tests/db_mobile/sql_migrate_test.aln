@@ -250,7 +250,8 @@
 (def- migrate-empty-tables () -> bool
   (let* ((eng (empty-engine-at-version 1))
          (ops (list (add-column 1 "note" 4) (add-column 2 "age" 4)))
-         (plan (list (sm/make-migrationstep 1 "historical step" (list (add-column 99 "old" 4)))
+         ;; A published step need not describe a contiguous interval or name existing tables.
+         (plan (list (step 1 "historical step" (add-column 99 "old" 4) (add-column 99 "older" 5))
                      (sm/make-migrationstep 3 "empty tables" ops)))
          (r (plan-complete eng plan))
          (legacy (need-ok (apply-legacy eng plan) "legacy one-call migration")))
@@ -275,6 +276,26 @@
          (before-genesis (one-step 2 "before genesis" a b)))
     (and (bad-resumable-plan-p v2 overlap) (bad-resumable-plan-p eng gap)
          (bad-resumable-plan-p eng later-gap) (bad-resumable-plan-p eng before-genesis))))
+;; Repeating the visible column passes the partial-step check; only interval overlap makes the two-step plan bad.
+(def- reject-overlapping-applied-step ((eng en/Engine)) -> bool
+  (let* ((a (add-column 1 "note" 4)) (b (add-column 1 "age" 5))
+         (v2 (car (migrate-one-at-a-time eng (list a) nil)))
+         (overlap (list (sm/make-migrationstep 2 "already applied" (list a))
+                        (sm/make-migrationstep 3 "overlapping applied column" (list a b))))
+         (partial (one-step 3 "valid partial step" a b)))
+    (and (fx= (en/dbsnap-schema-version (en/engine-pub-snap v2)) 2)
+         (bad-resumable-plan-p v2 overlap)
+         (complete-progress-p (plan-complete v2 partial) 3 1 1))))
+;; A gap must fail before trying to skip a repeated column that is already present at genesis.
+(def- reject-gap-existing-column () -> bool
+  (let* ((tbl (local-table 1 "users" "id" (vec 1 2)
+                (list (col "id" 'i64 nil) (col "name" 'str t))
+                (vec (val/col-limit-none) (val/col-limit-bytes 64))))
+         (cr (create (list tbl) 1 1 "SALT0001" "gap genesis"))
+         (eng (reopen-checkpoint (en/createresult-genesis-bytes cr) (en/createresult-engine cr) ""))
+         (gap (one-step 4 "starts at version 3" (nullable-column 1 "name" 2 'str (val/col-limit-bytes 64)))))
+    (and (fx= (en/dbsnap-schema-version (en/engine-pub-snap eng)) 1)
+         (error-code-p 1 (apply-resumable eng gap) sm/mig-err-code))))
 ;; A failure after a valid operation on an empty table remains an engine error.
 (def- reject-non-fence-error () -> bool
   (let* ((eng (empty-engine-at-version 1))
@@ -374,6 +395,7 @@
       ((not (migrate-empty-tables)) 10)
       ((not (two-migration-steps cr t)) 11)
       ((not (reject-unmatched-version eng)) 12)
+      ((not (and (reject-overlapping-applied-step eng) (reject-gap-existing-column))) 23)
       ((not (reject-non-fence-error)) 13)
       ((not (and (reject-unapplied-genesis 2) (reject-unapplied-genesis 5))) 14)
       ((not (reject-out-of-band-migration eng)) 15)
