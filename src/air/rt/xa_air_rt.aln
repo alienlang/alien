@@ -1049,10 +1049,10 @@
                    (xa-air-rt-st-set-pcache (cdr r) (cons (cons key (car (car r))) pc)))))))))
 
 ;; Checked multi-width little-endian load for typed Alien-S `load-u16`/`load-u32`/`field-get`.
-;; Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` before adding `off`,
+;; Validates `off >= 0` and `off + w <= 16777224`, checks base idx against `off + w` before adding `off`,
 ;; and zero-extends sub-64-bit loads.
 (def- xa-air-rt-s-load-w (w off mode ptr len idx st)
-  (let* ((ok-off (if (and (numberp off) (>= off 0) (<= (+ off w) 65544))
+  (let* ((ok-off (if (and (numberp off) (>= off 0) (<= (+ off w) 16777224))
                    t
                    (error (cat "xa-air-rt: invalid Alien-S field offset " (str off)))))
          (specs (xa-air-rt-s-idx-specs mode len idx (+ off w)))
@@ -1068,10 +1068,10 @@
        (let ((k (xa-air-v-op-arg1 val))) (and (numberp k) (not (f64p k)) (>= k 0) (<= k vmax)))))
 
 ;; Checked multi-width little-endian store for typed Alien-S `put-u16!`/`put-u32!`/`put-u64!`/`field-put!`.
-;; Validates `off >= 0` and `off + w <= 65544`, checks base idx against `off + w` and unsigned value range before
+;; Validates `off >= 0` and `off + w <= 16777224`, checks base idx against `off + w` and unsigned value range before
 ;; storing; an in-range literal needs no value guard.
 (def- xa-air-rt-s-put-w (w off mode ptr len idx val st)
-  (let* ((ok-off (if (and (numberp off) (>= off 0) (<= (+ off w) 65544))
+  (let* ((ok-off (if (and (numberp off) (>= off 0) (<= (+ off w) 16777224))
                    t
                    (error (cat "xa-air-rt: invalid Alien-S field offset " (str off)))))
          (ispecs (xa-air-rt-s-idx-specs mode len idx (+ off w)))
@@ -1225,6 +1225,7 @@
     ((eq kind 's-load-u64) (xa-air-rt-s-load-u64 extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
     ((eq kind 's-sdivrem) (xa-air-rt-s-sdivrem extra (car (nth 0 vals)) (car (nth 1 vals)) st))
     ((eq kind 's-load-w) (xa-air-rt-s-load-w (nth 0 extra) (nth 1 extra) (nth 2 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
+    ((eq kind 's-fat-load) (xa-fs-s3-emit-fat-load extra vals st))
     ((eq kind 's-ptr-load-w) (xa-air-rt-s-ptr-load-w extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
     ((eq kind 's-load-fp) (xa-air-rt-s-load-fp (nth 0 extra) (nth 1 extra) (nth 2 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
     ((eq kind 's-ptr-load-fp) (xa-air-rt-s-ptr-load-fp extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
@@ -1381,6 +1382,7 @@
     ((eq kind 's-lbuf-guard) (xa-fs-p3-lower-lbuf-guard extra (car (nth 0 vals)) (car (nth 1 vals)) st))
     ((eq kind 's-byte-put) (xa-air-rt-s-byte-put extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
     ((eq kind 's-put-w) (xa-air-rt-s-put-w (nth 0 extra) (nth 1 extra) (nth 2 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
+    ((eq kind 's-fat-put) (xa-fs-s3-emit-fat-put extra vals st))
     ((eq kind 's-ptr-put-w) (xa-air-rt-s-ptr-put-w extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
     ((eq kind 's-put-fp) (xa-air-rt-s-put-fp (nth 0 extra) (nth 1 extra) (nth 2 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
     ((eq kind 's-ptr-put-fp) (xa-air-rt-s-ptr-put-fp extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
@@ -2096,6 +2098,7 @@
     ((equal hd "xa-s-load-u64") (xa-air-rt-eval-args 's-load-u64 (xa-air-rt-kw-str (nth 1 form)) (cdr (cdr form)) nil kstk st))
     ((or (equal hd "xa-s-sdiv") (equal hd "xa-s-srem")) (xa-air-rt-eval-args 's-sdivrem (if (equal hd "xa-s-sdiv") "l.sdiv" "l.srem") (cdr form) nil kstk st))
     ((equal hd "xa-s-load-w") (xa-air-rt-eval-args 's-load-w (list (nth 1 form) (nth 2 form) (xa-air-rt-kw-str (nth 3 form))) (cdr (cdr (cdr (cdr form)))) nil kstk st))
+    ((equal hd "xa-s-fat-load") (xa-air-rt-eval-args 's-fat-load (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-ptr-load-w") (xa-air-rt-eval-args 's-ptr-load-w (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-load-fp") (xa-air-rt-eval-args 's-load-fp (list (nth 1 form) (nth 2 form) (xa-air-rt-kw-str (nth 3 form))) (cdr (cdr (cdr (cdr form)))) nil kstk st))
     ((equal hd "xa-s-ptr-load-fp") (xa-air-rt-eval-args 's-ptr-load-fp (nth 1 form) (cdr (cdr form)) nil kstk st))
@@ -2384,6 +2387,7 @@
     ((equal hd "xa-s-lbuf-guard") (xa-air-rt-eval-args 's-lbuf-guard (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-byte-put") (xa-air-rt-eval-args 's-byte-put (xa-air-rt-kw-str (nth 1 form)) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-put-w") (xa-air-rt-eval-args 's-put-w (list (nth 1 form) (nth 2 form) (xa-air-rt-kw-str (nth 3 form))) (cdr (cdr (cdr (cdr form)))) t kstk st))
+    ((equal hd "xa-s-fat-put") (xa-air-rt-eval-args 's-fat-put (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-ptr-put-w") (xa-air-rt-eval-args 's-ptr-put-w (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-put-fp") (xa-air-rt-eval-args 's-put-fp (list (nth 1 form) (nth 2 form) (xa-air-rt-kw-str (nth 3 form))) (cdr (cdr (cdr (cdr form)))) t kstk st))
     ((equal hd "xa-s-ptr-put-fp") (xa-air-rt-eval-args 's-ptr-put-fp (nth 1 form) (cdr (cdr form)) t kstk st))

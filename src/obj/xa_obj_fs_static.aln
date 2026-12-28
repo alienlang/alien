@@ -88,28 +88,36 @@
     (xa-fs-s3-static-syms (cdr secs) (fx+ idx 1) base want-local
       (xa-fs-s3-member-syms (at (car secs) 4) (fx+ base idx) want-local acc))))
 
-;; Append symbols for the `(rec . off)` members of one planned section.
+;; Append symbols for the `(rec . off)` members of one planned section (handles both static records and `const-ptr-table` records).
 (def- xa-fs-s3-member-syms (ms shndx want-local acc)
   (if (null ms)
     acc
-    (let* ((r (car (car ms))) (loc-p (eq (at r 9) 'local)))
-      (xa-fs-s3-member-syms (cdr ms) shndx want-local
-        (if (eq loc-p want-local)
-          (cons (vec (at r 13) shndx (cdr (car ms)) (at r 4) (if (at r 11) 'tls 'obj) (not loc-p) (not loc-p) (at r 2)) acc)
-          acc)))))
+    (let* ((r (car (car ms))) (off (cdr (car ms))))
+      (if (fx= (vec-len r) 6)
+        (let ((loc-p (eq (at r 3) 'local)))
+          (xa-fs-s3-member-syms (cdr ms) shndx want-local
+            (if (eq loc-p want-local)
+              (cons (vec (at r 2) shndx off (* (at r 4) 8) 'obj (not loc-p) (not loc-p) (at r 1)) acc)
+              acc)))
+        (let ((loc-p (eq (at r 9) 'local)))
+          (xa-fs-s3-member-syms (cdr ms) shndx want-local
+            (if (eq loc-p want-local)
+              (cons (vec (at r 13) shndx off (at r 4) (if (at r 11) 'tls 'obj) (not loc-p) (not loc-p) (at r 2)) acc)
+              acc)))))))
 
 ;; `.rodata` const-table symbols from `ro-ldefs` (`(sym 'data off size 'obj)`) placed in section `shndx`.
 (def- xa-fs-s3-ro-syms (defs shndx acc)
   (if (null defs) (reverse acc)
     (let ((d (car defs))) (xa-fs-s3-ro-syms (cdr defs) shndx (cons (vec (nth 0 d) shndx (nth 2 d) (nth 3 d) 'obj nil nil nil) acc)))))
 
-;; Map every static label to its planned `(sec-position offset record)`.
+;; Map every static / ptr-table label to its planned `(sec-position offset record)`.
 (def xa-fs-s3-lbl-map (secs idx m)
   (if (null secs) m (xa-fs-s3-lbl-map (cdr secs) (fx+ idx 1) (xa-fs-s3-lbl-map-ms (at (car secs) 4) idx m))))
 ;; Map the labels of one section's members to `(sec-position offset record)`.
 (def- xa-fs-s3-lbl-map-ms (ms idx m)
   (if (null ms) m
-    (xa-fs-s3-lbl-map-ms (cdr ms) idx (put m (at (car (car ms)) 2) (list idx (cdr (car ms)) (car (car ms)))))))
+    (let* ((r (car (car ms))) (lbl (if (fx= (vec-len r) 6) (at r 1) (at r 2))))
+      (xa-fs-s3-lbl-map-ms (cdr ms) idx (put m lbl (list idx (cdr (car ms)) r))))))
 
 ;; Index non-static symbol names in `syms` (starting at symbol index `i`) into `m`.
 (def- xa-fs-s3-sym-index (syms i m)
@@ -125,8 +133,12 @@
 
 ;; ELF section kind -> `(sh_type . sh_flags)`.
 (def- xa-fs-s3-elf-ty (kind)
-  (cond ((eq kind 'ro) (cons 1 2)) ((eq kind 'data) (cons 1 3)) ((eq kind 'bss) (cons 8 3))
-        ((eq kind 'tdata) (cons 1 1027)) ((eq kind 'tbss) (cons 8 1027)) (t (error "xa-fs-s3: bad section kind"))))
+  (cond ((or (eq kind 'ro) (eq kind 'roptrs)) (cons 1 2))
+        ((or (eq kind 'data) (eq kind 'relro)) (cons 1 3))
+        ((eq kind 'bss) (cons 8 3))
+        ((eq kind 'tdata) (cons 1 1027))
+        ((eq kind 'tbss) (cons 8 1027))
+        (t (error "xa-fs-s3: bad section kind"))))
 
 ;; One 24-byte Elf64_Sym.
 (def- xa-fs-s3-elf-sym (name-off info other shndx val sz)
@@ -150,13 +162,16 @@
         (cons (xa-fs-s3-elf-sym soff info (if (at s 6) 2 0) (at s 1) (at s 2) (at s 3)) sacc)
         (cons (cat nm (bytes-byte 0)) tacc)))))
 
-;; Resolve one r4 `(off rtype sym addend)` to an ELF `(off type symidx addend)` tuple: direct static references use the
-;; owning section symbol plus the planned offset, TLS references the static's own STT_TLS symbol (by MIR label).
+;; Resolve one r4 `(off rtype sym addend)` to an ELF `(off type symidx addend)` tuple: direct static/ptr-table
+;; references use the owning section symbol plus planned offset, `xeo_<sym>` resolves to `UND` `<sym>`, TLS uses
+;; the static's own STT_TLS symbol (by MIR label), and `ext-leaf`/sig/trap symbols resolve via `sym-ix`.
 (def- xa-fs-s3-elf-rel (r sym-ix lbl-ix lbl-m sec-sym0 ro-pos)
   (let* ((off (nth 0 r)) (rt (nth 1 r)) (sym (nth 2 r)) (add (nth 3 r))
          (le (if (equal sym "") nil (get lbl-m sym))))
     (cond
       ((and (equal sym "") (fx>= ro-pos 0)) (list off rt (fx+ sec-sym0 ro-pos) add))
+      ((and (fx> (len sym) 4) (equal (sub sym 0 4) "xeo_") (has sym-ix (sub sym 4 (len sym))))
+       (list off rt (get sym-ix (sub sym 4 (len sym))) add))
       ((and (not (null le)) (or (fx= rt 2) (fx= rt 275) (fx= rt 277)))
        (list off rt (fx+ sec-sym0 (nth 0 le)) (+ add (nth 1 le))))
       ((and (not (null le)) (or (fx= rt 23) (fx= rt 549) (fx= rt 551)) (has lbl-ix sym)) (list off rt (get lbl-ix sym) add))
@@ -200,15 +215,18 @@
            (init (if (null (at r 7)) (xa-fs-s3-z (at r 4)) (at r 7))))
       (xa-fs-s3-sec-payload (cdr ms) (fx+ off (at r 4)) ro-bytes (cons init (cons (xa-fs-s3-z (fx- off pos)) acc))))))
 
-;; Convert the section plan into ELF section items.
-(def xa-fs-s3-elf-sec-items (secs ro-bytes acc)
+;; Convert the section plan into ELF section items (`pt-payload` supplies the prebuilt `.rodata.ptrs`/`.data.rel.ro` bytes).
+(def- xa-fs-s3-elf-sec-items-ex (secs ro-bytes pt-payload acc)
   (if (null secs) (reverse acc)
-    (let* ((s (car secs)) (ty (xa-fs-s3-elf-ty (at s 1))) (nob (fx= (car ty) 8))
-           (pay (if nob (at s 3)
-                  (let ((ro0 (if (equal (at s 0) ".rodata") ro-bytes "")))
-                    (bytes-concat (list ro0 (xa-fs-s3-sec-payload (at s 4) (len ro0) ro-bytes nil)
-                                        (xa-fs-s3-z (fx- (at s 3) (if (null (at s 4)) (len ro0) (xa-fs-s3-ms-end (at s 4) 0))))))))))
-      (xa-fs-s3-elf-sec-items (cdr secs) ro-bytes (cons (vec (at s 0) (car ty) (cdr ty) (at s 2) pay 0 0 0) acc)))))
+    (let* ((s (car secs)) (k (at s 1)) (ty (xa-fs-s3-elf-ty k)) (nob (fx= (car ty) 8))
+           (pay (cond
+                  (nob (at s 3))
+                  ((or (eq k 'roptrs) (eq k 'relro)) pt-payload)
+                  (t (let ((ro0 (if (equal (at s 0) ".rodata") ro-bytes "")))
+                       (bytes-concat (list ro0 (xa-fs-s3-sec-payload (at s 4) (len ro0) ro-bytes nil)
+                                           (xa-fs-s3-z (fx- (at s 3) (if (null (at s 4)) (len ro0) (xa-fs-s3-ms-end (at s 4) 0)))))))))))
+      (xa-fs-s3-elf-sec-items-ex (cdr secs) ro-bytes pt-payload (cons (vec (at s 0) (car ty) (cdr ty) (at s 2) pay 0 0 0) acc)))))
+(def xa-fs-s3-elf-sec-items (secs ro-bytes acc) (xa-fs-s3-elf-sec-items-ex secs ro-bytes "" acc))
 
 ;; End offset of the last member of a section's `(rec . off)` list.
 (def- xa-fs-s3-ms-end (ms e) (if (null ms) e (xa-fs-s3-ms-end (cdr ms) (let ((x (fx+ (cdr (car ms)) (at (car (car ms)) 4)))) (if (fx> x e) x e)))))
@@ -222,40 +240,63 @@
         ((eq ext-p t) (list (vec trap-sym 0 0 0 'none t nil nil)))
         (t (xa-fs-s3-und-syms (cdr ext-p) trap-sym (cons (vec (car ext-p) 0 0 0 'none t nil nil) acc)))))
 
-;; Emit and self-verify a multi-section ELF64 ET_REL object for a static-bearing freestanding module.
-(def xa-fs-s3-build-elf (is-x64 code-bytes r4s oob-off trap-sym ext-p lay sec-name leaf-align hidden-p ro-bytes ro-ldefs secs)
+;; Emit and self-verify a multi-section ELF64 ET_REL object supporting statics, `const-ptr-table`, `extern-object`,
+;; `extern-leaf`, `xa_leafsig_*`, and `xa_dsig_*` (byte-identical when S3-8a features are absent).
+(def xa-fs-s3-build-elf-ex (is-x64 code-bytes r4s oob-off trap-sym ext-p lay sec-name leaf-align hidden-p ro-bytes ro-ldefs secs sctx leaves ext-leaves ext-set emit-sigs-p stbl ro-off-m)
   (let* ((nsec (xa-list-len secs))
          (ro-pos (xa-fs-s3-sec-pos secs ".rodata" 0))
+         (pt-pos (xa-fs-s3-find-pt-sec-pos secs 0))
          (sec-sym0 2)
          (sec-syms (xa-fs-s3-sec-sym-list 0 nsec nil))
          (loc0 (if (null oob-off) nil (list (vec "rt_prim_oob" 1 oob-off (if is-x64 2 4) 'func nil nil nil))))
          (locs (xa-append-fast loc0 (xa-append-fast (xa-fs-s3-leaf-syms lay t nil nil)
                  (xa-append-fast (if (fx>= ro-pos 0) (xa-fs-s3-ro-syms ro-ldefs (fx+ 2 ro-pos) nil) nil)
                    (xa-fs-s3-static-syms secs 0 2 t nil)))))
-         (globs (xa-append-fast (xa-fs-s3-leaf-syms lay nil hidden-p nil) (xa-fs-s3-static-syms secs 0 2 nil nil)))
-         (unds (xa-fs-s3-und-syms ext-p trap-sym nil))
+         (sig-globs (xa-fs-s3-build-sig-globs lay leaves secs emit-sigs-p is-x64 stbl nil))
+         (globs (xa-append-fast (xa-fs-s3-leaf-syms lay nil hidden-p nil)
+                  (xa-append-fast (xa-fs-s3-static-syms secs 0 2 nil nil) sig-globs)))
+         (ux (xa-fs-s3-collect-all-unds is-x64 ext-p trap-sym r4s sctx ext-set stbl))
+         (unds (car ux))
+         (none-r4s (cdr ux))
+         (r4s-all (if (null none-r4s) r4s (xa-append-fast r4s none-r4s)))
          (first-g (fx+ (fx+ 2 nsec) (xa-list-len locs)))
          (named (xa-append-fast locs (xa-append-fast globs unds)))
          (sym-ix (xa-fs-s3-sym-index named (fx+ 2 nsec) (map)))
          (lbl-ix (xa-fs-s3-lbl-index named (fx+ 2 nsec) (map)))
          (lbl-m (xa-fs-s3-lbl-map secs 0 (map)))
-         (rels (xa-fs-s3-elf-rels r4s sym-ix lbl-ix lbl-m sec-sym0 ro-pos nil))
+         (rels (xa-fs-s3-elf-rels r4s-all sym-ix lbl-ix lbl-m sec-sym0 ro-pos nil))
+         (lay-m (if (fx>= pt-pos 0) (xa-fs-s3-lay-off-map lay (map)) nil))
+         (pt-pr (if (fx>= pt-pos 0)
+                  (xa-fs-s3-build-pt-elf is-x64 (at (nth pt-pos secs) 4) lay-m ro-off-m sym-ix lbl-m sec-sym0 ro-pos nil nil)
+                  (cons "" nil)))
+         (pt-pay (car pt-pr))
+         (pt-rels (cdr pt-pr))
+         (has-pt-rela (pairp pt-rels))
+         (ex-r (if has-pt-rela 1 0))
+         (sym-sh (fx+ (fx+ nsec 3) ex-r))
+         (str-sh (fx+ (fx+ nsec 4) ex-r))
+         (shs-idx (fx+ (fx+ nsec 5) ex-r))
+         (nsh (fx+ (fx+ nsec 7) ex-r))
          (sr (xa-fs-s3-elf-syms named 1 nil (list (bytes-byte 0))))
          (symtab (bytes-concat (cons (xa-fs-s3-elf-sym 0 0 0 0 0 0)
                                  (cons (xa-fs-s3-elf-sym 0 3 0 1 0 0)
                                    (xa-append-fast sec-syms (reverse (nth 0 sr)))))))
          (strtab (bytes-concat (reverse (nth 1 sr))))
-         (nsh (fx+ nsec 7))
+         (tail-items
+           (xa-append-fast
+             (if has-pt-rela
+               (list (vec (cat ".rela" sec-name) 4 64 8 (xa-fs-s3-elf-rela-bytes rels nil) sym-sh 1 24)
+                     (vec (cat ".rela" (at (nth pt-pos secs) 0)) 4 64 8 (xa-fs-s3-elf-rela-bytes pt-rels nil) sym-sh (fx+ 2 pt-pos) 24))
+               (list (vec (cat ".rela" sec-name) 4 64 8 (xa-fs-s3-elf-rela-bytes rels nil) sym-sh 1 24)))
+             (list (vec ".symtab" 2 0 8 symtab str-sh first-g 24)
+                   (vec ".strtab" 3 0 1 strtab 0 0 0)
+                   (vec ".shstrtab" 3 0 1 "" 0 0 0)
+                   (vec ".note.GNU-stack" 1 0 1 "" 0 0 0))))
          (items (xa-append-fast
-                  (cons (vec sec-name 1 6 leaf-align code-bytes 0 0 0) (xa-fs-s3-elf-sec-items secs ro-bytes nil))
-                  (list (vec (cat ".rela" sec-name) 4 64 8 (xa-fs-s3-elf-rela-bytes rels nil) (fx+ nsec 3) 1 24)
-                        (vec ".symtab" 2 0 8 symtab (fx+ nsec 4) first-g 24)
-                        (vec ".strtab" 3 0 1 strtab 0 0 0)
-                        (vec ".shstrtab" 3 0 1 "" 0 0 0)
-                        (vec ".note.GNU-stack" 1 0 1 "" 0 0 0))))
+                  (cons (vec sec-name 1 6 leaf-align code-bytes 0 0 0) (xa-fs-s3-elf-sec-items-ex secs ro-bytes pt-pay nil))
+                  tail-items))
          (l1 (xa-fs-s3-elf-lay items 64 nil nil (list (bytes-byte 0)) 1))
          (shs (bytes-concat (reverse (nth 3 l1))))
-         (shs-idx (fx+ nsec 5))
          (l2 (xa-fs-s3-elf-lay (xa-fs-s3-set-shstr items shs shs-idx 0 nil) 64 nil nil (list (bytes-byte 0)) 1))
          (shoff (xa-fs-s3-up (nth 2 l2) 8))
          (ehdr (bytes-concat (list (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (xa-fs-s3-z 9)
@@ -265,7 +306,9 @@
                                    (xa-fs-s3-le-bytes 64 2) (xa-fs-s3-le-bytes nsh 2) (xa-fs-s3-le-bytes shs-idx 2))))
          (obj (bytes-concat (list ehdr (bytes-concat (reverse (nth 0 l2))) (xa-fs-s3-z (fx- shoff (nth 2 l2)))
                                   (xa-fs-s3-elf-shdr 0 0 0 0 0 0 0 0 0) (bytes-concat (reverse (nth 1 l2)))))))
-    (xa-fs-s3-verify-elf obj code-bytes rels nsh)))
+    (xa-fs-s3-verify-elf-ex obj code-bytes rels pt-rels nsh (fx+ 2 nsec) (if has-pt-rela (fx+ 3 nsec) -1))))
+(def xa-fs-s3-build-elf (is-x64 code-bytes r4s oob-off trap-sym ext-p lay sec-name leaf-align hidden-p ro-bytes ro-ldefs secs)
+  (xa-fs-s3-build-elf-ex is-x64 code-bytes r4s oob-off trap-sym ext-p lay sec-name leaf-align hidden-p ro-bytes ro-ldefs secs nil nil nil nil nil nil nil))
 
 ;; Section symbols for planned data sections (section indices `2..`).
 (def- xa-fs-s3-sec-sym-list (i n acc)
@@ -283,18 +326,25 @@
 ;; Accumulate bytes `s[off..i]` from the most significant end.
 (def- xa-fs-s3-rd-loop (s off i acc) (if (fx< i off) acc (xa-fs-s3-rd-loop s off (fx- i 1) (+ (* acc 256) (char-code-at s i)))))
 
-;; Read back the emitted ELF: header, W^X section flags, exact `.text` bytes, and `.rela` tuples (fail-closed).
-(def- xa-fs-s3-verify-elf (obj code rels nsh)
+;; Read back the emitted ELF: header, W^X section flags, exact `.text` bytes, `.rela.text`, and optional `.rela.ptrs`.
+(def- xa-fs-s3-verify-elf-ex (obj code rels pt-rels nsh rela-sh pt-rela-sh)
   (let* ((shoff (xa-fs-s3-rd obj 40 8))
          (_h (if (and (equal (sub obj 0 4) (cat (bytes-byte 127) "ELF")) (= (xa-fs-s3-rd obj 60 2) nsh)) t
                (error "freestanding: emitted static ELF header mismatch")))
          (_wx (xa-fs-s3-verify-wx obj shoff 1 nsh))
          (t-off (xa-fs-s3-rd obj (fx+ shoff 88) 8))
          (_tx (if (equal (sub obj t-off (fx+ t-off (len code))) code) t (error "freestanding: emitted static ELF .text diverged")))
-         (rsh (fx+ shoff (fx* 64 (fx- nsh 5))))
+         (rsh (fx+ shoff (fx* 64 rela-sh)))
          (r-off (xa-fs-s3-rd obj (fx+ rsh 24) 8)) (r-sz (xa-fs-s3-rd obj (fx+ rsh 32) 8))
-         (got (xa-fs-s3-read-relas obj r-off (fx+ r-off r-sz) nil)))
-    (if (equal got rels) obj (error "freestanding: emitted static ELF relocations diverged from verified MIR"))))
+         (got (xa-fs-s3-read-relas obj r-off (fx+ r-off r-sz) nil))
+         (_tr (if (equal got rels) t (error "freestanding: emitted static ELF relocations diverged from verified MIR")))
+         (_pr (if (fx< pt-rela-sh 0) t
+                (let* ((psh (fx+ shoff (fx* 64 pt-rela-sh)))
+                       (p-off (xa-fs-s3-rd obj (fx+ psh 24) 8)) (p-sz (xa-fs-s3-rd obj (fx+ psh 32) 8))
+                       (pgot (xa-fs-s3-read-relas obj p-off (fx+ p-off p-sz) nil)))
+                  (if (equal pgot pt-rels) t
+                    (error "freestanding: emitted pointer-table ELF relocations diverged"))))))
+    obj))
 
 ;; Reject any section header combining SHF_WRITE with SHF_EXECINSTR.
 (def- xa-fs-s3-verify-wx (obj shoff i n)
@@ -339,7 +389,7 @@
       (xa-fs-s3-macho-addrs (cdr ms) (fx+ a sz) (cons a acc)))))
 
 ;; Emit and self-verify an ARM64 Mach-O64 relocatable object for a static-bearing freestanding module.
-(def xa-fs-s3-build-macho (td code-bytes r4s oob-off trap-sym ext-p lay leaf-align hidden-p ro-bytes ro-ldefs secs minos-v sdk-v)
+(def- xa-fs-s3-build-macho-core (td code-bytes r4s oob-off trap-sym ext-p lay leaf-align hidden-p ro-bytes ro-ldefs secs minos-v sdk-v extra-globs)
   (let* ((ms (xa-fs-s3-macho-secs secs ro-bytes))
          (nms (xa-list-len ms))
          (ad (xa-fs-s3-macho-addrs ms (len code-bytes) nil))
@@ -350,7 +400,8 @@
          (loc0 (if (null oob-off) nil (list (vec "rt_prim_oob" 1 oob-off 4 'func nil nil nil))))
          (locs (xa-append-fast loc0 (xa-append-fast (xa-fs-s3-leaf-syms lay t nil nil)
                  (xa-append-fast (if (fx>= rp 0) (xa-fs-s3-ro-syms ro-ldefs rp nil) nil) (xa-fs-s3-static-syms secs 0 0 t nil)))))
-         (globs (xa-fs-s3-sort-syms (xa-append-fast (xa-fs-s3-leaf-syms lay nil hidden-p nil) (xa-fs-s3-static-syms secs 0 0 nil nil))))
+         (globs (xa-fs-s3-sort-syms (xa-append-fast (xa-fs-s3-leaf-syms lay nil hidden-p nil)
+                  (xa-append-fast (xa-fs-s3-static-syms secs 0 0 nil nil) extra-globs))))
          (unds (xa-fs-s3-und-syms ext-p trap-sym nil))
          (named (xa-append-fast locs (xa-append-fast globs unds)))
          (sym-ix (xa-fs-s3-sym-index named 0 (map)))
@@ -398,6 +449,9 @@
              (equal (xa-fs-s3-macho-read-rels obj reloff (xa-list-len relocs) nil) relocs))
       obj
       (error "freestanding: emitted static Mach-O text or relocations diverged from verified MIR"))))
+
+(def xa-fs-s3-build-macho (td code-bytes r4s oob-off trap-sym ext-p lay leaf-align hidden-p ro-bytes ro-ldefs secs minos-v sdk-v)
+  (xa-fs-s3-build-macho-core td code-bytes r4s oob-off trap-sym ext-p lay leaf-align hidden-p ro-bytes ro-ldefs secs minos-v sdk-v nil))
 
 ;; Map plan positions of Mach-O data sections to their 1-based section ordinals (text is ordinal 1).
 (def- xa-fs-s3-macho-ord-map (ms ord m) (if (null ms) m (xa-fs-s3-macho-ord-map (cdr ms) (fx+ ord 1) (put m (at (car ms) 5) ord))))
@@ -459,7 +513,8 @@
            (ix (cond ((equal sym "") (let ((tnm (get ro-names add))) (if (stringp tnm) (get sym-ix tnm) nil)))
                      ((not (null le)) (get lbl-ix sym))
                      (t (get sym-ix sym))))
-           (mt (cond ((fx= rt 283) 2) ((fx= rt 275) 3) ((fx= rt 277) 4) (t -1))))
+           ;; 283 is a call and 282 the unreachable signature branch; Mach-O spells both BRANCH26.
+           (mt (cond ((or (fx= rt 282) (fx= rt 283)) 2) ((fx= rt 275) 3) ((fx= rt 277) 4) (t -1))))
       (if (or (null ix) (fx< mt 0) (and (not (equal sym "")) (not (= add 0))))
         (error (cat "freestanding: unsupported static Mach-O relocation " (format-sexp r)))
         (xa-fs-s3-macho-rels (cdr r4s) sym-ix lbl-ix lbl-m ro-names (cons (list off mt (if (fx= mt 4) 0 1) ix) acc))))))
@@ -486,12 +541,255 @@
     (let ((nm (cat "_" (at (car syms) 0))))
       (xa-fs-s3-macho-strs (cdr syms) (fx+ off (fx+ (len nm) 1)) (cons off offs) (cons (cat nm (bytes-byte 0)) acc)))))
 
-;; Serialize nlist_64 entries (N_SECT local 0x0E, external 0x0F, private-extern 0x1F, undefined external 0x01).
+;; Serialize nlist_64 entries (N_SECT local 0x0E, external 0x0F, private-extern 0x1F, undefined external 0x01;
+;; `'sig` and `'dsig` companions are `N_PEXT` symbols in `__text` with `N_ALT_ENTRY` `0x0200`, so neither starts an atom).
 (def- xa-fs-s3-macho-nlist (syms offs ord-of addrs acc)
   (if (null syms) (bytes-concat (reverse acc))
-    (let* ((s (car syms)) (und (eq (at s 4) 'none))
-           (ord (cond (und 0) ((eq (at s 4) 'func) 1) (t (get ord-of (at s 1)))))
+    (let* ((s (car syms)) (k (at s 4))
+           (und (and (eq k 'none) (fx= (at s 1) 0)))
+           (ord (cond (und 0) ((or (eq k 'func) (eq k 'sig) (eq k 'dsig)) 1) (t (get ord-of (at s 1)))))
            (ty (cond (und 1) ((at s 6) 31) ((at s 5) 15) (t 14)))
+           (desc (if (or (eq k 'sig) (eq k 'dsig)) 512 0))
            (val (if und 0 (fx+ (nth (fx- ord 1) addrs) (at s 2)))))
       (xa-fs-s3-macho-nlist (cdr syms) (cdr offs) ord-of addrs
-        (cons (bytes-concat (list (bytes-u32 (car offs)) (bytes-byte ty) (bytes-byte ord) (xa-fs-s3-le-bytes 0 2) (xa-fs-s3-le-bytes val 8))) acc)))))
+        (cons (bytes-concat (list (bytes-u32 (car offs)) (bytes-byte ty) (bytes-byte ord)
+                                  (xa-fs-s3-le-bytes desc 2) (xa-fs-s3-le-bytes val 8))) acc)))))
+
+;;; ============================================================================
+;;; 5. S3-8a Pointer-Table Relocs, External-Object / Signature Companions & --out-elf Resolution
+;;; ============================================================================
+
+;; Find planned position of `.rodata.ptrs` or `.data.rel.ro` section in `secs`, or -1.
+(def- xa-fs-s3-find-pt-sec-pos (secs i)
+  (cond
+    ((null secs) -1)
+    ((or (eq (at (car secs) 1) 'roptrs) (eq (at (car secs) 1) 'relro)) i)
+    (t (xa-fs-s3-find-pt-sec-pos (cdr secs) (fx+ i 1)))))
+
+;; Build defined hidden zero-size `xa_leafsig_*` and `xa_dsig_*` companion symbols (placed at `.text`+0 `STT_NOTYPE` `STV_HIDDEN`).
+(def- xa-fs-s3-leaf-sig-globs (lay leaves is-x64 stbl acc)
+  (if (or (null lay) (null leaves))
+    acc
+    (let ((e (car lay)) (lf (car leaves)))
+      (xa-fs-s3-leaf-sig-globs (cdr lay) (cdr leaves) is-x64 stbl
+        (if (nth 8 e) acc
+          (cons (vec (xa-fs-leaf-def-sig (nth 2 e) lf (not is-x64) stbl) 1 0 0 'none t t nil) acc))))))
+
+;; Prepend the `xa_dsig_*` definitions of exported static `r`, with symbol kind `k`, to `acc`.
+(def- xa-fs-s3-dsig-def (r cty cnt k mut-p) (vec (xa-fs-s3-dsig-sym (at r 13) (at r 4) (at r 5) cty cnt mut-p) 1 0 0 k t t nil))
+(def- xa-fs-s3-dsig-defs (r cty cnt k acc)
+  (let ((a1 (cons (xa-fs-s3-dsig-def r cty cnt k nil) acc))) (if (at r 17) (cons (xa-fs-s3-dsig-def r cty cnt k t) a1) a1)))
+(def- xa-fs-s3-static-dsig-ms (ms emit-sigs-p acc)
+  (if (null ms)
+    acc
+    (let ((r (car (car ms))))
+      (if (or (fx= (vec-len r) 6) (not (eq (at r 9) 'export)) (at r 10) (at r 11))
+        (xa-fs-s3-static-dsig-ms (cdr ms) emit-sigs-p acc)
+        (let* ((di (at r 16))
+               (typed-p (and (pairp di) (nth 2 di))))
+          (if (or emit-sigs-p typed-p)
+            (let* ((cty (if (pairp di) (nth 0 di) (xa-fs-p3-lp (symbol-to-string (at r 6)))))
+                   (cnt (if (pairp di) (nth 1 di) (at r 12))))
+              (xa-fs-s3-static-dsig-ms (cdr ms) emit-sigs-p (xa-fs-s3-dsig-defs r cty cnt 'none acc)))
+            (xa-fs-s3-static-dsig-ms (cdr ms) emit-sigs-p acc)))))))
+
+(def- xa-fs-s3-static-dsig-secs (secs emit-sigs-p acc)
+  (if (null secs) acc (xa-fs-s3-static-dsig-secs (cdr secs) emit-sigs-p (xa-fs-s3-static-dsig-ms (at (car secs) 4) emit-sigs-p acc))))
+
+(def- xa-fs-s3-build-sig-globs (lay leaves secs emit-sigs-p is-x64 stbl acc)
+  (let* ((a1 (if (and emit-sigs-p (pairp leaves)) (xa-fs-s3-leaf-sig-globs lay leaves is-x64 stbl acc) acc)))
+    (reverse (xa-fs-s3-static-dsig-secs secs emit-sigs-p a1))))
+
+;; Deduplicate `UND` symbol addition into `(cons und-list-rev seen-map)`.
+(def- xa-fs-s3-add-und (nm unds seen)
+  (if (or (not (stringp nm)) (fx= (len nm) 0) (has seen nm))
+    (cons unds seen)
+    (cons (cons (vec nm 0 0 0 'none t nil nil) unds) (put seen nm t))))
+
+;; Add `ext-p` (`t`, list of strings, or nil) into `(unds . seen)`.
+(def- xa-fs-s3-add-und-spec (ext-p trap-sym unds seen)
+  (cond
+    ((null ext-p) (cons unds seen))
+    ((eq ext-p t) (xa-fs-s3-add-und trap-sym unds seen))
+    (t (let ((r (xa-fs-s3-add-und (car ext-p) unds seen)))
+         (xa-fs-s3-add-und-spec (cdr ext-p) trap-sym (car r) (cdr r))))))
+
+;; Collect referenced `extern-leaf` symbols from `r4s` into `(list unds seen none-r4s)`. Only x86-64 gets a
+;; `R_X86_64_NONE` leaf-signature relocation, because every AArch64 calling leaf already carries the real
+;; JUMP26/BRANCH26 branch in `r4s` and older LLD releases discard `R_AARCH64_NONE` anyway.
+(def- xa-fs-s3-add-extleaf-unds (is-x64 r4s ext-set stbl unds seen nr)
+  (if (null r4s)
+    (list unds seen nr)
+    (let* ((sym (nth 2 (car r4s)))
+           (ex (if (and (mapp ext-set) (stringp sym)) (get ext-set sym) nil)))
+      (if (pairp ex)
+        (let* ((r1 (xa-fs-s3-add-und sym unds seen))
+               (sig (xa-fs-leaf-sig-sym-stbl sym (nth 2 ex) (nth 4 ex) stbl))
+               (had-sig (has (cdr r1) sig))
+               (r2 (xa-fs-s3-add-und sig (car r1) (cdr r1))))
+          (xa-fs-s3-add-extleaf-unds is-x64 (cdr r4s) ext-set stbl (car r2) (cdr r2)
+            (if (or had-sig (not is-x64)) nr (cons (list 0 0 sig 0) nr))))
+        (xa-fs-s3-add-extleaf-unds is-x64 (cdr r4s) ext-set stbl unds seen nr)))))
+
+;; Collect `extern-object` `UND` symbols and their non-`:linker` `xa_dsig_*` companions, which the code already references
+;; (`xa-fs-s3-inject-dsigs`).
+(def- xa-fs-s3-add-eo-unds (eos unds seen nr)
+  (if (null eos)
+    (list unds seen nr)
+    (let* ((eo (car eos)) (lsym (at eo 1)) (dsig (at eo 7))
+           (r1 (xa-fs-s3-add-und lsym unds seen))
+           (r2 (if (stringp dsig) (xa-fs-s3-add-und dsig (car r1) (cdr r1)) r1)))
+      (xa-fs-s3-add-eo-unds (cdr eos) (car r2) (cdr r2) nr))))
+
+;; Unreachable branches to the distinct `xa_dsig_*` companions of `eos`, and `es` with each companion marked `'sig`.
+(def- xa-fs-s3-dsig-stub (is-x64 eos es acc)
+  (if (null eos) (cons (reverse acc) es)
+    (let ((dsig (at (car eos) 7)))
+      (if (or (not (stringp dsig)) (has es dsig)) (xa-fs-s3-dsig-stub is-x64 (cdr eos) es acc)
+        (xa-fs-s3-dsig-stub is-x64 (cdr eos) (put es dsig 'sig) (cons (if is-x64 (list 7 dsig) (list 'macho-sig-b dsig)) acc))))))
+;; Anchor the `xa_dsig_*` companion of every `extern-object` in `(prepped . ext-set)`: a trap and one branch per companion
+;; after the last leaf's code. A linker must resolve a branch target, so a wrong size, alignment, element type, or count
+;; stops the link, while LLD releases discard an `R_*_NONE`. Modules without such objects are unchanged.
+(def xa-fs-s3-inject-dsigs (mi is-x64 ro-pack)
+  (let* ((sctx (if (fx> (xa-list-len ro-pack) 4) (vec-ref (nth 4 ro-pack) 0) nil))
+         (eos (if (and (vecp sctx) (fx> (vec-len sctx) 16)) (vec-ref sctx 16) nil))
+         (sr (if (null eos) nil (xa-fs-s3-dsig-stub is-x64 eos (if (mapp (cdr mi)) (cdr mi) (map)) nil))))
+    (cond
+      ((or (null sr) (null (car sr))) mi)
+      ((null (car mi)) (error "freestanding: extern-object needs a leaf to anchor its layout companion"))
+      (t (let* ((rv (reverse (car mi))) (p (car rv)) (n (xa-list-len (car sr)))
+                (stub (cons (if is-x64 (list 48 (cat (bytes-byte 15) (bytes-byte 11))) '(brk 0)) (car sr)))
+                (sz (if is-x64 (fx+ 2 (fx* 5 n)) (fx+ 4 (fx* 4 n)))))
+           (cons (reverse (cons (cons (fx+ (car p) sz) (xa-append-fast (cdr p) stub)) (cdr rv))) (cdr sr)))))))
+
+;; Gather all deduplicated `UND` symbols and `R_*_NONE` signature relocations for `xa-fs-s3-build-elf-ex`.
+(def- xa-fs-s3-collect-all-unds (is-x64 ext-p trap-sym r4s sctx ext-set stbl)
+  (let* ((r0 (xa-fs-s3-add-und-spec ext-p trap-sym nil (map)))
+         (r1 (xa-fs-s3-add-extleaf-unds is-x64 r4s ext-set stbl (car r0) (cdr r0) nil))
+         (eos (if (and (vecp sctx) (fx> (vec-len sctx) 16)) (vec-ref sctx 16) nil))
+         (r2 (xa-fs-s3-add-eo-unds eos (nth 0 r1) (nth 1 r1) (nth 2 r1))))
+    (cons (reverse (nth 0 r2)) (reverse (nth 2 r2)))))
+
+;; Encode one `const-ptr-table`'s entries into `(cons byte-chunks-rev elf-relas-rev)`.
+(def- xa-fs-s3-pt-elf-ents (is-x64 ents cur-off lay ro-off-m sym-ix lbl-m sec-sym0 ro-pos chunks rels)
+  (if (null ents)
+    (cons chunks rels)
+    (let* ((e (car ents)) (k (at e 0)) (tgt (at e 1)) (add (at e 2))
+           (rt (if is-x64 1 257)))
+      (cond
+        ((eq k 'int)
+         (xa-fs-s3-pt-elf-ents is-x64 (cdr ents) (+ cur-off 8) lay ro-off-m sym-ix lbl-m sec-sym0 ro-pos
+           (cons (xa-fs-s3-le-bytes add 8) chunks) rels))
+        ((eq k 'leaf-off)
+         (let ((d (+ (- (xa-fs-s3-lay-off (car tgt) lay) (xa-fs-s3-lay-off (cdr tgt) lay)) add)))
+           (xa-fs-s3-pt-elf-ents is-x64 (cdr ents) (+ cur-off 8) lay ro-off-m sym-ix lbl-m sec-sym0 ro-pos
+             (cons (xa-fs-s3-leb d 8) chunks) rels)))
+        ((or (eq k 'isr) (eq k 'leaf))
+         (xa-fs-s3-pt-elf-ents is-x64 (cdr ents) (+ cur-off 8) lay ro-off-m sym-ix lbl-m sec-sym0 ro-pos
+           (cons (xa-fs-s3-z 8) chunks) (cons (list cur-off rt 1 (xa-fs-s3-lay-off tgt lay)) rels)))
+        ((eq k 'static)
+         (let ((le (get lbl-m tgt)))
+           (xa-fs-s3-pt-elf-ents is-x64 (cdr ents) (+ cur-off 8) lay ro-off-m sym-ix lbl-m sec-sym0 ro-pos
+             (cons (xa-fs-s3-z 8) chunks) (cons (list cur-off rt (fx+ sec-sym0 (nth 0 le)) (+ (nth 1 le) add)) rels))))
+        ((or (eq k 'blob) (eq k 'blob-end))
+         (let ((ro (get ro-off-m tgt)))
+           (xa-fs-s3-pt-elf-ents is-x64 (cdr ents) (+ cur-off 8) lay ro-off-m sym-ix lbl-m sec-sym0 ro-pos
+             (cons (xa-fs-s3-z 8) chunks) (cons (list cur-off rt (fx+ sec-sym0 ro-pos) (+ ro add)) rels))))
+        ((eq k 'const)
+         (let* ((ro (if (mapp ro-off-m) (get ro-off-m tgt) nil))
+                (rel (if (numberp ro)
+                       (list cur-off rt (fx+ sec-sym0 ro-pos) ro)
+                       (let ((le (get lbl-m tgt))) (list cur-off rt (fx+ sec-sym0 (nth 0 le)) (nth 1 le))))))
+           (xa-fs-s3-pt-elf-ents is-x64 (cdr ents) (+ cur-off 8) lay ro-off-m sym-ix lbl-m sec-sym0 ro-pos
+             (cons (xa-fs-s3-z 8) chunks) (cons rel rels))))
+        ((eq k 'link)
+         (xa-fs-s3-pt-elf-ents is-x64 (cdr ents) (+ cur-off 8) lay ro-off-m sym-ix lbl-m sec-sym0 ro-pos
+           (cons (xa-fs-s3-z 8) chunks) (cons (list cur-off rt (get sym-ix tgt) add) rels)))
+        (t (error (cat "freestanding: unsupported ptr-table entry kind: " (str k))))))))
+
+;; Encode all `(pt . pt-off)` members of `.rodata.ptrs` / `.data.rel.ro` into `(cons payload-bytes elf-relas)`.
+(def- xa-fs-s3-build-pt-elf (is-x64 ms lay ro-off-m sym-ix lbl-m sec-sym0 ro-pos chunks rels)
+  (if (null ms)
+    (cons (bytes-concat (reverse chunks)) (reverse rels))
+    (let* ((pt (car (car ms))) (off (cdr (car ms)))
+           (r (xa-fs-s3-pt-elf-ents is-x64 (at pt 5) off lay ro-off-m sym-ix lbl-m sec-sym0 ro-pos chunks rels)))
+      (xa-fs-s3-build-pt-elf is-x64 (cdr ms) lay ro-off-m sym-ix lbl-m sec-sym0 ro-pos (car r) (cdr r)))))
+
+;; Resolve `const-ptr-table` entries to exact 64-bit VAs for standalone `--out-elf` (zero relocations!).
+(def- xa-fs-s3-resolve-pt-elf-ents (ents lay ro-off-m pt-offs t-va r-va acc)
+  (if (null ents)
+    acc
+    (let* ((e (car ents)) (k (at e 0)) (tgt (at e 1)) (add (at e 2))
+           (v (cond
+                ((eq k 'int) add)
+                ((eq k 'leaf-off) (+ (- (xa-fs-s3-lay-off (car tgt) lay) (xa-fs-s3-lay-off (cdr tgt) lay)) add))
+                ((or (eq k 'isr) (eq k 'leaf)) (+ t-va (xa-fs-s3-lay-off tgt lay)))
+                ((or (eq k 'blob) (eq k 'blob-end)) (+ r-va (+ (get ro-off-m tgt) add)))
+                ((eq k 'const)
+                 (let ((ro (if (mapp ro-off-m) (get ro-off-m tgt) nil)))
+                   (if (numberp ro) (+ r-va ro) (+ r-va (get pt-offs tgt)))))
+                (t (error (cat "freestanding: unsupported ptr-table ref in --out-elf: " (str k)))))))
+      (xa-fs-s3-resolve-pt-elf-ents (cdr ents) lay ro-off-m pt-offs t-va r-va (cons (xa-fs-s3-leb v 8) acc)))))
+
+(def- xa-fs-s3-pt-off-map (pts cur m)
+  (if (null pts) (cons m cur)
+    (let ((pt (car pts))) (xa-fs-s3-pt-off-map (cdr pts) (+ cur (* (at pt 4) 8)) (put m (at pt 1) cur)))))
+
+(def- xa-fs-s3-resolve-pts-loop (pts lay ro-off-m pt-offs t-va r-va acc)
+  (if (null pts) (bytes-concat (reverse acc))
+    (xa-fs-s3-resolve-pts-loop (cdr pts) lay ro-off-m pt-offs t-va r-va
+      (xa-fs-s3-resolve-pt-elf-ents (at (car pts) 5) lay ro-off-m pt-offs t-va r-va acc))))
+
+;; Build resolved `.rodata.ptrs` bytes and updated `ro-off-m` for standalone `--out-elf` (`pt-base` = 8-byte aligned offset after `.rodata`).
+(def xa-fs-s3-resolve-ptrs-for-elf (pts lay ro-off-m t-va r-va pt-base)
+  (let* ((lay-m (xa-fs-s3-lay-off-map lay (map)))
+         (pm (xa-fs-s3-pt-off-map pts pt-base (map)))
+         (pt-offs (car pm))
+         (bytes (xa-fs-s3-resolve-pts-loop pts lay-m ro-off-m pt-offs t-va r-va nil)))
+    (cons bytes pt-offs)))
+
+;; Build Mach-O64 private-extern `xa_leafsig_*` (`'sig` at leaf's `__text` offset with `N_ALT_ENTRY`) and `xa_dsig_*` (`'dsig` at `__text`+0).
+(def- xa-fs-s3-macho-leaf-sigs (lay leaves stbl acc)
+  (if (or (null lay) (null leaves))
+    acc
+    (let ((e (car lay)) (lf (car leaves)))
+      (xa-fs-s3-macho-leaf-sigs (cdr lay) (cdr leaves) stbl
+        (if (nth 8 e) acc
+          (cons (vec (xa-fs-leaf-def-sig (nth 2 e) lf t stbl) 1 (nth 3 e) 0 'sig t t nil) acc))))))
+
+(def- xa-fs-s3-macho-dsig-ms (ms emit-sigs-p acc)
+  (if (null ms)
+    acc
+    (let ((r (car (car ms))))
+      (if (or (fx= (vec-len r) 6) (not (eq (at r 9) 'export)) (at r 10) (at r 11))
+        (xa-fs-s3-macho-dsig-ms (cdr ms) emit-sigs-p acc)
+        (let* ((di (at r 16))
+               (typed-p (and (pairp di) (nth 2 di))))
+          (if (or emit-sigs-p typed-p)
+            (let* ((cty (if (pairp di) (nth 0 di) (xa-fs-p3-lp (symbol-to-string (at r 6)))))
+                   (cnt (if (pairp di) (nth 1 di) (at r 12))))
+              (xa-fs-s3-macho-dsig-ms (cdr ms) emit-sigs-p (xa-fs-s3-dsig-defs r cty cnt 'dsig acc)))
+            (xa-fs-s3-macho-dsig-ms (cdr ms) emit-sigs-p acc)))))))
+
+(def- xa-fs-s3-macho-dsig-secs (secs emit-sigs-p acc)
+  (if (null secs) acc (xa-fs-s3-macho-dsig-secs (cdr secs) emit-sigs-p (xa-fs-s3-macho-dsig-ms (at (car secs) 4) emit-sigs-p acc))))
+
+;; Extended ARM64 Mach-O64 static object writer supporting `--emit-leaf-sigs` (`xa_leafsig_*`/`xa_dsig_*`) and `extern-leaf`;
+;; fails closed on `const-ptr-table` and `extern-object` (not yet supported on Mach-O).
+(def xa-fs-s3-build-macho-ex (td code-bytes r4s oob-off trap-sym ext-p lay leaf-align hidden-p ro-bytes ro-ldefs secs minos-v sdk-v sctx leaves ext-leaves ext-set emit-sigs-p stbl ro-off-m)
+  (let* ((pts (if (and (vecp sctx) (fx> (vec-len sctx) 14)) (vec-ref sctx 14) nil))
+         (eos (if (and (vecp sctx) (fx> (vec-len sctx) 16)) (vec-ref sctx 16) nil)))
+    (cond
+      ((or (pairp pts) (pairp eos))
+       (error "freestanding: const-ptr-table / extern-object is not supported on Mach-O targets"))
+      ((and (null ext-leaves) (not emit-sigs-p))
+       (xa-fs-s3-build-macho-core td code-bytes r4s oob-off trap-sym ext-p lay leaf-align hidden-p ro-bytes ro-ldefs secs minos-v sdk-v
+         (reverse (xa-fs-s3-macho-dsig-secs secs nil nil))))
+      (t
+       (let* ((ux (xa-fs-s3-collect-all-unds nil ext-p trap-sym r4s sctx ext-set stbl))
+              (und-names (xa-fs-s3-und-names (car ux) nil))
+              (sig-globs (reverse (xa-fs-s3-macho-dsig-secs secs emit-sigs-p
+                                    (if (and emit-sigs-p (pairp leaves)) (xa-fs-s3-macho-leaf-sigs lay leaves stbl nil) nil)))))
+         (xa-fs-s3-build-macho-core td code-bytes r4s oob-off trap-sym und-names lay leaf-align hidden-p ro-bytes ro-ldefs secs minos-v sdk-v sig-globs))))))
+
+(def- xa-fs-s3-und-names (unds acc) (if (null unds) (reverse acc) (xa-fs-s3-und-names (cdr unds) (cons (at (car unds) 0) acc))))

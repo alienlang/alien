@@ -924,7 +924,8 @@
       ((96 98 107 115 122 128 151 292 307 327 340) (values (xav-bitm (xav-i1 ins)) 0 (xav-bitm (xav-i3 ins)) 0))
       (103 (values 3 15 0 0))               ;; cpuid
       (104 (values 2 5 0 0))                ;; xgetbv
-      ((227 228 229) (values 4 1 0 0))      ;; in8/16/32: reads rdx, writes rax
+      ((227 228) (values 5 1 0 0))          ;; in8/16: reads rdx, writes al/ax, keeps the rest of rax
+      (229 (values 4 1 0 0))                ;; in32: reads rdx, writes rax
       ((230 231 232) (values 5 0 0 0))      ;; out8/16/32: reads rax, rdx
       (233 (values 2 5 0 0))                ;; rdmsr: reads rcx, writes rax, rdx
       (234 (values 7 0 0 0))                ;; wrmsr: reads rax, rcx, rdx

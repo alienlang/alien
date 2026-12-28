@@ -2151,15 +2151,9 @@
          (ok-offs (if (and has-oob (eq trap-mode 'inline) (numberp oob-off)) (put ok0 oob-off t) ok0)))
     (xa-fs-verify-emitted-macho-obj-ext obj-bytes code-bytes r4s has-oob trap-mode trap-sym leaf-align (xa-tgt-os td) minos-v sdk-v ro-bytes ok-offs ext-set exts)))
 
-;; Format a Typed Alien-S `(ptr elem mut)` parameter spec as its C99/C++20 pointer type prefix.
+;; Format a Typed Alien-S `(ptr elem mut)` parameter spec as its C99/C++20 pointer type prefix (scalars, `c-ptr`, or `struct S`).
 (def- xa-fs-hdr-ptr-ctype (pk)
-  (let* ((elem (nth 1 pk))
-         (mut-p (nth 2 pk))
-         (base (cond ((eq elem 'u8) "uint8_t *") ((eq elem 'u16) "uint16_t *")
-                     ((eq elem 'u32) "uint32_t *") ((eq elem 'u64) "uint64_t *")
-                     ((eq elem 'f32) "float *") ((eq elem 'f64) "double *")
-                     (t "int64_t *"))))
-    (if mut-p base (cat "const " base))))
+  (xa-fs-p3-field-ctype (if (nth 2 pk) (list 'ptr (nth 1 pk) 'mut) (list 'ptr (nth 1 pk)))))
 
 ;; Parse Typed Alien-S `(def name (params...) -> i64|u64|f32|f64 ...)` parameter list into `(cons param-specs abi-words)`.
 (def- xa-fs-parse-params-meta (ps acc words)

@@ -1,0 +1,643 @@
+;;; tools/ir_verify/xa_irv_fs_array_call.aln -- Calls and whole-module driver of the S3-8a MIR verifier.
+;;;
+;;; A callee is analyzed by the same transfer functions as its caller. Its `entry` is either its default one (header rows
+;;; become tracked objects, other argument registers clean numbers, everything else unknown) or, when a tracked pointer,
+;;; tainted value, or frame address can reach it another way, one built from the caller's state. An entry and the
+;;; caller's binding of its symbols and objects are kept separate, so results are shared between equal entries.
+;;; Result of an analysis: `#(exit-state-or-nil err forwarded usable effects)`; an unproven bound leaves the exit usable, and
+;;; `effects` are the state flags 8 to 128 and 1024 of every path. `forwarded` maps each object handed to code outside the module
+;;; to true when no authorization covers it. Memo: key -> `#(done result)` or `#(busy assumed-exit used assumed-effects)`.
+;;; Pure, xas- namespace.
+
+(def- xas-arg-reg ((gi i64) (x64 bool)) -> i64
+  (cond (x64 (case gi (0 7) (1 6) (2 2) (3 1) (4 8) (5 9) (else -1))) ((and (fx>= gi 0) (fx<= gi 7)) gi) (t -1)))
+(def- xas-max-gi ((x64 bool)) -> i64 (if x64 6 8))
+(def- xas-spr ((x64 bool)) -> i64 (if x64 4 31))
+;; Known stack-pointer offset (within 4 MiB), or nil.
+(def- xas-sp-off (v) -> any (let ((c (if (xad-frame-p v) (xad-fconst (xad-form v)) nil))) (if (or (null c) (< c -4194304) (> c 4194304)) nil c)))
+;; Frame offset, from the callee's entry stack pointer, of argument word `gi`.
+(def- xas-arg-off ((gi i64) (x64 bool)) -> i64 (if x64 (fx+ 8 (fx* 8 (fx- gi 6))) (fx* 8 (fx- gi 8))))
+;; Entry symbols: `r` for register r, a separate range for stack words, lengths, and pointer offsets.
+(def- xas-slot-sym (k) -> i64 (fx+ 549759942656 k))
+(def- xas-len-sym ((n i64)) -> i64 (fx+ 300 n))
+(def- xas-off-sym ((s i64)) -> i64 (if (fx< s 64) (fx+ 100 s) (fx+ s 67108864)))
+(def- xas-gi-sym ((gi i64) (x64 bool)) -> i64 (let ((r (xas-arg-reg gi x64))) (if (fx>= r 0) r (xas-slot-sym (xas-arg-off gi x64)))))
+;; Mask of the registers an external call may write, stack pointer excluded.
+(def- xas-csave ((x64 bool)) -> i64 (if x64 4039 1074266111))
+;; True when `v` is what register `r` held on entry. The reason alone is not enough: a copy in another register has it too.
+(def- xas-own-p (v (r i64)) -> bool (and (not (xad-ptr-p v)) (equal (xad-why v) "entry-register") (equal (xad-form v) (xad-fs r))))
+
+;;; ---- Default Entry ----
+
+(def- xas-set-gi ((st vec) (gi i64) (x64 bool) v) -> vec
+  (let ((r (xas-arg-reg gi x64))) (if (fx>= r 0) (xad-set st r v) (xad-slots st (put (at st 1) (xas-arg-off gi x64) v)))))
+(def- xas-entry-regs ((r i64) (n i64) (x64 bool) (args i64) (acc map)) -> map
+  (if (fx>= r n) acc
+    (xas-entry-regs (fx+ r 1) n x64 args (put acc r (if (fx= (fxand args (fxshl 1 r)) 0) (xad-num (xad-fs r) 2 "entry-register") (xad-clean (xad-fs r)))))))
+(def- xas-entry-pp (rows (x64 bool) (st vec)) -> vec
+  (if (null rows) st
+    (let ((p (car rows))) (xas-entry-pp (cdr rows) x64 (xas-set-gi st (at p 0) x64 (xad-ptr (vec 1 (cat "p" (str (at p 0))) (at p 1) (at p 2) nil (at p 4)) (xad-fk 0)))))))
+(def- xas-entry-sp (rows (x64 bool) (st vec)) -> vec
+  (if (null rows) st
+    (let* ((p (car rows)) (ls (xas-gi-sym (at p 1) x64)))
+      (xas-entry-sp (cdr rows) x64
+        (xas-set-gi (xas-set-gi st (at p 0) x64 (xad-ptr (vec 2 (cat "s" (str (at p 0))) "slice" nil ls (at p 2)) (xad-fk 0))) (at p 1) x64 (xad-clean (xad-fs ls)))))))
+;; `live` masks the registers the function reads: an argument register it never reads is unknown, not a clean number,
+;; because it may still hold a caller's pointer when the function returns.
+(def- xas-entry ((fe vec) (x64 bool) (live i64)) -> vec
+  (let* ((regs (xas-entry-regs 0 (if x64 16 31) x64 (fxand live (if x64 966 255)) (map))))
+    (xas-entry-sp (at fe 4) x64 (xas-entry-pp (at fe 3) x64 (vec (put regs (xas-spr x64) (xad-ptr (vec 4 "fp" "frame" nil nil t) (xad-fk 0))) (map) nil (map) nil (map) (map) 0)))))
+
+;;; ---- Analysis with Memo and Recursion ----
+
+(def- xas-memo-get ((memo map) (key str)) -> any (get-or memo key nil))
+;; Final pass over narrowed states `xs`, retried once after one more narrowing pass. `lx` is the last lax worklist.
+(def- xas-settle ((m vec) (fe vec) (st0 vec) (strict bool) (lx vec) (p i64)) -> (pair vec vec)
+  (let* ((w0 (lambda ((w vec)) -> vec (vec (put (map) 0 st0) nil (map) (at w 3) (at w 4) nil "" (map) 0))) (ks (map-keys (at lx 0)))
+         (n (xas-pass (vec m fe strict t p) (funcall w0 lx) (at lx 0) ks)))
+    (if (not (equal (at n 6) "")) (cons n n)
+      (let ((f (xas-pass (vec m fe strict nil (fx+ p 1)) (funcall w0 n) (at n 0) (map-keys (at n 0)))))
+        (if (or (equal (at f 6) "") (fx>= (fxand p 7) 3)) (cons n f) (xas-settle m fe st0 strict (xas-w n 3 (at f 3)) (fx+ p 2)))))))
+;; Number of loops around loop head `h`.
+(def- xas-depth ((hs map) (h i64)) -> i64 (map-fold (lambda ((n i64) k e) -> i64 (if (and (fx< k h) (fx>= e (get hs h))) (fx+ n 1) n)) 0 hs))
+(def- xas-deeper-p ((hs map) (r i64)) -> bool (map-fold (lambda ((a bool) k _e) -> bool (or a (fx>= (xas-depth hs k) r))) nil hs))
+(def- xas-seeds ((hs map) (xs map) (r i64) (acc map)) -> map
+  (map-fold (lambda ((a map) k _e) -> map (if (and (fx> k 0) (has xs k) (fx< (xas-depth hs k) r)) (put a k (get xs k)) a)) acc hs))
+;; Solve from `w0` in round `r`; returns the last lax worklist and the checked one. An inner loop started from early states
+;; of its outer loop keeps bounds that nothing in it can lower again, so a failed check is retried with inner loops
+;; restarted from the solved states of the `r` outermost loop levels. A worklist may start from any states.
+(def- xas-solve ((m vec) (fe vec) (st0 vec) (strict bool) (w0 vec) (r i64) best) -> (pair vec vec)
+  (let ((w1 (xas-run (vec m fe strict t (fx* r 8)) w0)) (hs (at fe 8)))
+    (if (not (equal (at w1 6) "")) (if (null best) (cons w1 w1) best)
+      (let* ((p (xas-settle m fe st0 strict w1 (fx+ (fx* r 8) 1))) (f (cdr p)) (b1 (if (null best) p best)))
+        (cond
+          ((equal (at f 6) "") p)
+          ((or (fx>= r 2) (not (equal (at (car p) 6) "")) (not (xas-deeper-p hs (fx+ r 1)))) b1)
+          (t (let ((xs (xas-seeds hs (at (car p) 0) (fx+ r 1) (put (map) 0 st0))))
+               (xas-solve m fe st0 strict (vec xs (map-keys xs) (map) (at f 3) (at w0 4) nil "" (map) 0) (fx+ r 1) b1))))))))
+;; `fe` with the constants that `st0` passes in registers as further widening thresholds: a loop bound may come from the caller.
+(def- xas-entry-ks ((fe vec) (st0 vec)) -> vec
+  (vec (at fe 0) (at fe 1) (at fe 2) (at fe 3) (at fe 4) (at fe 5) (at fe 6)
+       (map-fold (lambda (a _r v) -> any (let ((k (if (xad-ptr-p v) nil (xad-fconst (xad-form v))))) (if (null k) a (cons k (cons (- k 1) a))))) (at fe 7) (at st0 0)) (at fe 8) (at fe 9)))
+;; Analyze function `nm` from `st0`; returns `(memo . result)`. A recursive call assumes `asm` (nil: no return) with effects
+;; `ea`, and the analysis repeats until the assumption covers the exit and the effects it produces.
+(def- xas-analyze ((m vec) (nm str) (st0 vec) (key str) (strict bool) (memo map) asm (ea i64) (round i64)) -> (pair map vec)
+  (let* ((fe (xas-entry-ks (get (at m 0) nm) st0)) (w0 (vec (put (map) 0 st0) (list 0) (put (map) 0 1) (put memo key (vec 'busy asm nil ea)) (fx+ 20000 (fx* 400 (at fe 2))) nil "" (map) 0))
+         (r2 (if (fx= (at fe 2) 0) (let ((w1 (xas-w w0 1 nil))) (cons w1 w1)) (xas-solve m fe st0 strict w0 0 nil))) (lx (car r2)) (w (cdr r2))
+         (ok (equal (at w 6) "")) (use (equal (at lx 6) "")) (busy (xas-memo-get (at w 3) key)) (x (if ok (at w 5) (at lx 5)))
+         (j (cond ((null x) asm) ((null asm) x) (t (xad-join asm x 4194302 0 nil t))))
+         ;; Without a complete analysis, any effect is possible.
+         (fx (if use (fxor (at (if ok w lx) 8) ea) 1272)))
+    (cond
+      ((and use (vecp busy) (eq (at busy 0) 'busy) (at busy 2) (or (not (equal j asm)) (not (fx= fx ea))))
+       (if (fx>= round 8) (let ((r (vec nil (cat nm ": recursion with tracked pointers does not reach a fixpoint") (map) nil 1272))) (cons (put memo key (vec 'done r)) r))
+         (xas-analyze m nm st0 key strict memo j fx (fx+ round 1))))
+      (t (let ((r (vec x (at w 6) (at (if ok w lx) 7) use fx))) (cons (put (at w 3) key (vec 'done r)) r))))))
+;; Look up or compute an analysis; returns `(memo . result)`.
+(def- xas-result ((m vec) (nm str) (st0 vec) (key str) (memo map)) -> (pair map vec)
+  (let ((h (xas-memo-get memo key)))
+    (cond
+      ((and (vecp h) (eq (at h 0) 'done)) (cons memo (at h 1)))
+      ((vecp h) (cons (put memo key (vec 'busy (at h 1) t (at h 3))) (vec (at h 1) "" (map) t (at h 3))))
+      ;; A recursive function can leave stale values deeper on the stack at each level, so every level gets a context of its own.
+      ((fx>= (get-or memo "#depth" 0) 64) (cons memo (vec nil (cat nm ": calling contexts nest too deeply") (map) nil 1272)))
+      ((fx>= (map-len memo) 4096) (cons memo (vec nil (cat nm ": too many calling contexts") (map) nil 1272)))
+      (t (let* ((n (get-or memo "#depth" 0)) (r (xas-analyze m nm st0 key nil (put memo "#depth" (fx+ n 1)) nil 0 0))) (cons (put (car r) "#depth" n) (cdr r)))))))
+(def- xas-default ((m vec) (nm str) (memo map)) -> (pair map vec)
+  (let ((fe (get (at m 0) nm))) (xas-result m nm (xas-entry fe (at m 1) (get-or (at m 5) nm -1)) nm memo)))
+
+;;; ---- Argument Checks ----
+
+;; Argument word `gi` at a call whose stack arguments start at caller frame offset `so`.
+(def- xas-arg ((st vec) (gi i64) (x64 bool) so) -> any
+  (let ((r (xas-arg-reg gi x64)))
+    (cond ((fx>= r 0) (xad-get st r))
+          ((null so) (if (fx= (map-fold (lambda ((a i64) _k v) -> i64 (xad-imax a (xas-loose v))) 0 (at st 1)) 0) (xad-clean nil) (xad-hard "stack-argument")))
+          (t (let ((k (+ so (fx* 8 (fx- gi (xas-max-gi x64)))))) (get-or (at st 1) k (xad-num nil (xas-range-taint (at st 1) k (+ k 8)) "slot-ld-part")))))))
+(def- xas-fits-p ((st vec) size f len) -> bool (and (xad-prove st f) (xad-prove st (xad-f+ (xad-f+ size f -1) len -1))))
+(def- xas-any-fit-p ((st vec) rs f len (mu bool)) -> bool
+  (cond ((null rs) nil) ((and (or (not mu) (cdr (car rs))) (xas-fits-p st (car (car rs)) f len)) t) (t (xas-any-fit-p st (cdr rs) f len mu))))
+;; The callee trusts `[v, v + length)`: error text unless the object proves it. A negative length grants nothing here, but
+;; the callee may pass the slice on to an external leaf, which could read the length as unsigned. So a length must be proven
+;; nonnegative, or be the whole length of the slice, which this function's own caller had to prove.
+(def- xas-slice-err ((st vec) v lv (mu bool)) -> str
+  (let* ((lf (if (or (xad-ptr-p lv) (not (xad-exact-p st (xad-form lv)))) nil (xad-form lv))) (f (xad-form v)) (o (if (xad-ptr-p v) (at v 1) nil)))
+    (cond
+      ((not (xas-frame-ok-p st v)) "stack slice argument has an unbounded offset derived from a tracked pointer")
+      ((fx= (xas-loose lv) 2) (cat "callee slice length may be a tracked pointer (" (xas-loose-why lv) ")"))
+      ((not (xad-ptr-p v))
+       (cond ((fx> (xad-taint v) 0) (cat "poisoned pointer passed as a callee slice argument (" (xad-why v) ")")) ((xas-alias-spill-p st v) "slice argument may be a stack address, and the stack holds a spilled tracked pointer") (t "")))
+      ((and (xad-frame-p v) (not (and (pairp lf) (xad-prove st lf)))) "stack slice argument length is not proven nonnegative")
+      ((xad-frame-p v)
+       (let* ((l (car (xas-span st f))) (h (if (<= l -1099511627776) 1099511627776 (xad-hi st (xad-f+ f lf 1)))))
+         (if (fx= (xas-range-taint (at st 1) l h) 0) "" "stack slice argument covers a spilled tracked pointer")))
+      ((and mu (not (at o 5)) (not (null (xad-size o)))) "read-only pointer passed to a mutable callee slice parameter")
+      ((fx= (at o 0) 1)
+       (if (and (xad-fact-p st (cat "nn:" (at o 1))) (pairp lf) (xad-prove st lf) (xas-fits-p st (xad-size o) f lf)) ""
+         "struct pointer passed as a callee slice without a proven length inside the struct"))
+      ((null (xad-size o)) (if (and (pairp lf) (xad-prove st lf) (xas-any-fit-p st (xas-ranges st (at o 1)) f lf mu)) "" "linker symbol passed as a callee slice without a verified link-range length"))
+      ((and (pairp lf) (xas-fits-p st (xad-size o) f lf) (or (xad-prove st lf) (and (fx= (at o 0) 2) (xad-prove st (xad-f+ lf (xad-size o) -1))))) "")
+      ((fx= (at o 0) 2) "callee slice argument length is not proven within the enclosing slice")
+      (t "callee slice argument length is not proven within its object"))))
+;; True when number `v` may be a stack address and some stack slot may hold a tracked pointer.
+(def- xas-alias-spill-p ((st vec) v) -> bool (and (xas-may-frame-p st v) (fx> (xas-range-taint (at st 1) -1099511627776 1099511627776) 0)))
+(def- xas-struct-err ((st vec) v (p vec)) -> str
+  (cond
+    ((not (xad-ptr-p v))
+     (cond ((fx> (xad-taint v) 0) (cat "poisoned pointer passed as a callee (ptr " (at p 1) ") argument (" (xad-why v) ")")) ((xas-alias-spill-p st v) "struct argument may be a stack address, and the stack holds a spilled tracked pointer") (t "")))
+    ((not (xas-frame-ok-p st v)) "stack struct argument has an unbounded offset derived from a tracked pointer")
+    ((xad-frame-p v)
+     (if (fx= (xas-range-taint (at st 1) (car (xas-span st (xad-form v))) (+ (cdr (xas-span st (xad-form v))) (at p 2))) 0) ""
+       "stack struct argument covers a spilled tracked pointer"))
+    ((and (fx= (xad-okind v) 1) (equal (at (at v 1) 2) (at p 1)) (equal (at (at v 1) 3) (at p 2)) (equal (xad-fconst (xad-form v)) 0) (or (at (at v 1) 5) (not (at p 4)))) "")
+    (t (cat "argument " (str (at p 0)) " does not match the callee (ptr " (at p 1) ") parameter"))))
+(def- xas-hdr-err ((st vec) (fe vec) pps sps (x64 bool) so) -> str
+  (cond
+    ((pairp pps) (let ((er (xas-struct-err st (xas-arg st (at (car pps) 0) x64 so) (car pps)))) (if (equal er "") (xas-hdr-err st fe (cdr pps) sps x64 so) er)))
+    ((pairp sps) (let ((er (xas-slice-err st (xas-arg st (at (car sps) 0) x64 so) (xas-arg st (at (car sps) 1) x64 so) (at (car sps) 2)))) (if (equal er "") (xas-hdr-err st fe nil (cdr sps) x64 so) er)))
+    (t "")))
+
+;; Slots a callee may rewrite through a header argument that addresses the stack frame: up to its length, or without limit when
+;; that is not proven nonnegative.
+(def- xas-hdr-writes ((slots map) (st vec) pps sps (x64 bool) so) -> map
+  (cond
+    ((pairp pps) (xas-hdr-writes (xas-hdr-write slots st (xas-arg st (at (car pps) 0) x64 so) (xad-fk (at (car pps) 2))) st (cdr pps) sps x64 so))
+    ((pairp sps) (let ((lv (xas-arg st (at (car sps) 1) x64 so)))
+                   (xas-hdr-writes (xas-hdr-write slots st (xas-arg st (at (car sps) 0) x64 so) (if (xad-exact-p st (xad-form lv)) (xad-form lv) nil)) st nil (cdr sps) x64 so)))
+    (t slots)))
+(def- xas-hdr-write ((slots map) (st vec) v len) -> map
+  (cond ((xad-frame-p v) (let ((r (xas-hdr-range st v len))) (xas-kill-range slots (car r) (cdr r) "slot-esc")))
+        ((xas-may-frame-p st v) (xas-kill-range slots -1099511627776 1099511627776 "slot-esc")) (t slots)))
+(def- xas-hdr-range ((st vec) v len) -> (pair any any)
+  (let ((l (car (xas-span st (xad-form v))))) (cons l (if (or (not (xad-prove st len)) (<= l -1099511627776)) 1099511627776 (xad-hi st (xad-f+ (xad-form v) len 1))))))
+;; True when such an argument reaches into the frame of this function's own caller.
+(def- xas-hdr-up-p ((st vec) pps sps (x64 bool) so) -> bool
+  (let ((up (lambda (v len) -> bool (or (xas-may-frame-p st v) (and (xad-frame-p v) (> (cdr (xas-hdr-range st v len)) 0))))))
+    (cond
+      ((pairp pps) (or (funcall up (xas-arg st (at (car pps) 0) x64 so) (xad-fk (at (car pps) 2))) (xas-hdr-up-p st (cdr pps) sps x64 so)))
+      ((pairp sps)
+       (or
+         (funcall up
+           (xas-arg st (at (car sps) 0) x64 so)
+           (let ((lv (xas-arg st (at (car sps) 1) x64 so)))
+             (cond
+               ((xad-ptr-p lv) nil)
+               ((xad-exact-p st (xad-form lv)) (xad-form lv))
+               (t nil))))
+         (xas-hdr-up-p st nil (cdr sps) x64 so)))
+      (t nil))))
+
+;;; ---- Binding a Callee Entry to the Caller ----
+;;; Binding: `#(symbol -> caller value, object id -> caller pointer)`.
+
+(def- xas-bind-hdr (pps sps (st vec) (x64 bool) so (acc vec)) -> vec
+  (cond
+    ((pairp pps) (let ((gi (at (car pps) 0))) (xas-bind-hdr (cdr pps) sps st x64 so (vec (at acc 0) (put (at acc 1) (cat "p" (str gi)) (xas-arg st gi x64 so))))))
+    ((pairp sps) (let ((gi (at (car sps) 0)))
+                   (xas-bind-hdr nil (cdr sps) st x64 so
+                     (vec (put (at acc 0) (xas-gi-sym (at (car sps) 1) x64) (xas-arg st (at (car sps) 1) x64 so)) (put (at acc 1) (cat "s" (str gi)) (xas-arg st gi x64 so))))))
+    (t acc)))
+(def- xas-bind-default ((st vec) (fe vec) (x64 bool) so) -> vec
+  (xas-bind-hdr (at fe 3) (at fe 4) st x64 so (vec (map-fold (lambda ((a map) r v) -> map (put a r v)) (map) (at st 0)) (map))))
+
+;; Translation accumulator: `#(callee-state bound-values bound-objects renamed-objects items symbols)`.
+(def- xas-tr-obj ((a vec) (st vec) (o vec)) -> vec
+  (let ((h (get-or (at a 3) (at o 1) nil)))
+    (cond
+      ((fx= (at o 0) 3) (vec o a))
+      ((vecp h) (vec h a))
+      (t (let* ((n (map-len (at a 3))) (id (cat "c" (str n))) (ls (if (null (at o 4)) nil (xas-len-sym n))) (o1 (vec (at o 0) id (at o 2) (at o 3) ls (at o 5)))
+                (cs (if (xad-fact-p st (cat "nn:" (at o 1))) (xad-fact (at a 0) (cat "nn:" id)) (at a 0))))
+           (vec o1 (vec cs (if (null ls) (at a 1) (put (at a 1) ls (xad-clean (xad-fs (at o 4))))) (put (at a 2) id (xad-ptr o (xad-fk 0))) (put (at a 3) (at o 1) o1)
+                        (at a 4) (if (null ls) (at a 5) (cons (cons ls (xad-fs (at o 4))) (at a 5))))))))))
+;; Reason of caller value `v` in the callee, where `s` names it. The reasons that mean "held on entry" are relative to one
+;; function, so only a register that nothing changed since the outermost entry keeps its own.
+(def- xas-tr-why (v (s i64)) -> str
+  (let ((y (xad-why v))) (if (or (equal y "entry-r0") (and (equal y "entry-register") (not (xas-own-p v s)))) "caller-value" y)))
+;; Translate caller value `v` for the callee; `s` names it there and `delta` maps caller frame offsets. With a nil `delta` the
+;; callee may not use a caller's frame address: it gets a hard-tainted number instead (see `xas-context`). Returns `#(value a)`.
+(def- xas-tr-val ((a vec) (st vec) v (s i64) delta) -> vec
+  (if (and (null delta) (xad-frame-p v)) (vec (vec 0 (xad-fs s) 2 "stack-alias") (vec (at a 0) (put (at a 1) s v) (at a 2) (at a 3) (at a 4) (at a 5)))
+  (let* ((f0 (xad-form v)) (f (if (xad-frame-p v) (xad-f+ f0 (xad-fk delta) -1) f0)) (k (xad-fconst f))
+         (y (if (xad-ptr-p v) (xas-off-sym s) s)) (g (if (null k) (xad-fs y) f))
+         (a1 (if (null k) (vec (at a 0) (put (at a 1) y (if (xad-ptr-p v) (xad-clean f) v)) (at a 2) (at a 3) (at a 4) (if (xad-exact-p st f) (cons (cons y f) (at a 5)) (at a 5))) a)))
+    (cond ((not (xad-ptr-p v)) (vec (vec 0 g (at v 2) (if (fx= (at v 2) 0) (at v 3) (xas-tr-why v s))) a1)) ((xad-frame-p v) (vec (xad-ptr (at v 1) g) a1))
+          (t (let ((r (xas-tr-obj a1 st (at v 1)))) (vec (xad-ptr (at r 0) g) (at r 1))))))))
+(def- xas-tr-put ((a vec) (cs vec) (key any) v) -> vec (vec cs (at a 1) (at a 2) (at a 3) (cons (list key v) (at a 4)) (at a 5)))
+(def- xas-tr-regs ((a vec) (st vec) (fe vec) (gi i64) (live i64) (x64 bool) delta) -> vec
+  (if (fx>= gi (xas-max-gi x64)) a
+    (let* ((r (xas-arg-reg gi x64)) (v (xad-get st r)) (hdr (xas-hdr-gi-p (at fe 3) (at fe 4) gi)))
+      (xas-tr-regs
+        (if (or hdr (fx= (fxand live (fxshl 1 r)) 0))
+          ;; A slice length derived from an external result keeps that taint in the callee.
+          (if (and (xas-len-gi-p (at fe 4) gi) (fx> (xas-loose v) 0)) (let ((lv (vec 0 (xad-fs r) (xas-loose v) (xas-tr-why v r)))) (xas-tr-put a (xad-set (at a 0) r lv) r lv)) a)
+          (let ((t1 (xas-tr-val a st v r delta))) (xas-tr-put (at t1 1) (xad-set (at (at t1 1) 0) r (at t1 0)) r (at t1 0))))
+        st fe (fx+ gi 1) live x64 delta))))
+;; Copy the registers of mask `m` that carry no argument (see `xas-extra-regs`).
+(def- xas-tr-extra ((a vec) (st vec) (m i64) (r i64) delta) -> vec
+  (cond ((fx>= r 31) a) ((fx= (fxand m (fxshl 1 r)) 0) (xas-tr-extra a st m (fx+ r 1) delta))
+        (t (let ((t1 (xas-tr-val a st (xad-get st r) r delta))) (xas-tr-extra (xas-tr-put (at t1 1) (xad-set (at (at t1 1) 0) r (at t1 0)) r (at t1 0)) st m (fx+ r 1) delta)))))
+(def- xas-len-gi-p (sps (gi i64)) -> bool (cond ((null sps) nil) ((fx= (at (car sps) 1) gi) t) (t (xas-len-gi-p (cdr sps) gi))))
+(def- xas-hdr-gi-p (pps sps (gi i64)) -> bool
+  (cond ((pairp pps) (or (fx= (at (car pps) 0) gi) (xas-hdr-gi-p (cdr pps) sps gi)))
+        ((pairp sps) (or (fx= (at (car sps) 0) gi) (fx= (at (car sps) 1) gi) (xas-hdr-gi-p nil (cdr sps) gi))) (t nil)))
+;; Copy caller slots `ks` that the callee could reach: every tainted or frame-address slot, and stack arguments. An x86-64
+;; call overwrites the slot at callee offset `skip` with its return address.
+(def- xas-tr-slots ((a vec) (st vec) ks delta dv (skip i64)) -> vec
+  (if (null ks) a
+    (let* ((k (car ks)) (v (get (at st 1) k)) (c (- k delta)))
+      (xas-tr-slots
+        (if (or (has (at (at a 0) 1) c) (= c skip) (and (not (xas-hot-p v)) (not (and (>= c 0) (< c 256))))) a
+          (let ((t1 (xas-tr-val a st v (xas-slot-sym c) dv))) (xas-tr-put (at t1 1) (xad-slots (at (at t1 1) 0) (put (at (at (at t1 1) 0) 1) c (at t1 0))) c (at t1 0))))
+        st (cdr ks) delta dv skip))))
+(def- xas-tr-ranges ((a vec) (st vec) ks) -> vec
+  (if (null ks) a
+    (let ((lk (get (at st 5) (car ks))) (y (fx+ 200 (map-len (at (at a 0) 5)))))
+      (xas-tr-ranges
+        (if (not (eq (at lk 0) 'range)) a
+          (vec (xad-link (at a 0) y lk) (put (at a 1) y (xad-clean (xad-fs (car ks)))) (at a 2) (at a 3) (cons (list y lk) (at a 4)) (cons (cons y (xad-fs (car ks))) (at a 5))))
+        st (cdr ks)))))
+;; Bounds of the new symbols, then the best difference between each pair, as proven by the caller.
+(def- xas-tr-bounds ((cs vec) (st vec) ys) -> vec
+  (if (null ys) cs
+    (let ((f (cdr (car ys)))) (xas-tr-bounds (xad-bound cs (car (car ys)) (xad-lb st f 1152921504606846975 2) (xad-ub st f -1152921504606846975 2)) st (cdr ys)))))
+(def- xas-tr-pairs ((cs vec) (st vec) x ys) -> vec
+  (if (null ys) cs
+    (let* ((d (xad-f+ (cdr x) (cdr (car ys)) -1)) (g (xad-f+ (xad-fs (car x)) (xad-fs (car (car ys))) -1)) (lo (xad-lo st d)) (hi (xad-hi st d))
+           (s1 (if (> lo (xad-lb cs g 1152921504606846975 0)) (xad-assume cs (xad-f+ g (xad-fk lo) -1)) cs)) (s2 (if (< hi (xad-ub cs g -1152921504606846975 0)) (xad-assume s1 (xad-f+ (xad-fk hi) g -1)) s1)))
+      (xas-tr-pairs s2 st x (cdr ys)))))
+(def- xas-tr-rels ((cs vec) (st vec) ys (n i64)) -> vec (if (or (null ys) (fx<= n 0)) cs (xas-tr-rels (xas-tr-pairs cs st (car ys) (cdr ys)) st (cdr ys) (fx- n 1))))
+;; For each pointer argument and symbol `y`: how much room `size - offset - y` leaves, which a pair cannot express.
+(def- xas-tr-room ((cs vec) (st vec) (al map) room ys) -> vec
+  (if (null ys) cs
+    (let* ((y (car (car ys))) (g (xad-f+ room (xad-fs y) -1)) (lo (xad-lo st (xad-subst g al))))
+      (xas-tr-room (if (or (fx= (xad-imax 0 (xav-list-len (cdr g))) 0) (< lo -1152921504606846975)) cs (xad-assume cs (xad-f+ g (xad-fk lo) -1))) st al room (cdr ys)))))
+(def- xas-tr-rooms ((cs vec) (st vec) ys (vals map)) -> vec
+  (let ((al (xas-alist ys (map))))
+    (map-fold (lambda ((c vec) _k v) -> vec
+                (if (or (not (xad-ptr-p v)) (xad-frame-p v) (null (xad-size (at v 1)))) c (xas-tr-room c st al (xad-f+ (xad-size (at v 1)) (xad-form v) -1) ys)))
+      cs vals)))
+(def- xas-alist (ys (m map)) -> map (if (null ys) m (xas-alist (cdr ys) (put m (car (car ys)) (cdr (car ys))))))
+;; True when a struct or slice argument with a header row lies in the caller's frame.
+(def- xas-hdr-frame-p ((st vec) pps sps (x64 bool) so) -> bool
+  (cond ((pairp pps) (or (xad-frame-p (xas-arg st (at (car pps) 0) x64 so)) (xas-hdr-frame-p st (cdr pps) sps x64 so)))
+        ((pairp sps) (or (xad-frame-p (xas-arg st (at (car sps) 0) x64 so)) (xas-hdr-frame-p st nil (cdr sps) x64 so)))
+        (t nil)))
+;; Callee entry built from the caller's state, with the registers `extra` besides the arguments: returns `#(entry key binding)`.
+;; The callee sees a header argument in this frame as an object of its own. A second address of the same bytes would let it
+;; store a pointer through one and load a plain number through the other, so it may not use any other address of this frame.
+(def- xas-context ((m vec) (st vec) (nm str) (fe vec) (live i64) (extra i64) delta so (x64 bool) (tail bool)) -> vec
+  (let* ((bd (xas-bind-default st fe x64 so)) (dv (if (xas-hdr-frame-p st (at fe 3) (at fe 4) x64 so) nil delta)) (e0 (xas-entry fe x64 live))
+         (a0 (xas-tr-ranges (vec (xad-flag e0 (fxand (at st 7) 14339)) (at bd 0) (at bd 1) (map) nil nil) st (map-keys (at st 5))))
+         (a1 (xas-tr-extra (xas-tr-regs a0 st fe 0 live x64 dv) st extra 0 dv)) (a2 (xas-tr-slots a1 st (map-keys (at st 1)) delta dv (if (and x64 (not tail)) 0 1)))
+         (cs (xas-tr-rooms (xas-tr-rels (xas-tr-bounds (at a2 0) st (at a2 5)) st (at a2 5) 12) st (at a2 5) (at (at a2 0) 0))))
+    (vec cs (cat nm "|" (format-sexp (list (reverse (at a2 4)) (xas-bnd-list cs (at a2 5) nil) (at cs 4) (map-keys (at cs 6)) (at cs 7)))) (vec (at a2 1) (at a2 2)))))
+(def- xas-bnd-list ((cs vec) ys acc) -> list (if (null ys) acc (xas-bnd-list cs (cdr ys) (cons (list (car (car ys)) (get-or (at cs 3) (car (car ys)) nil)) acc))))
+
+;;; ---- Applying a Callee's Exit ----
+
+;; Caller form of callee form `f`: `#(form taint)`, or nil when a symbol has no caller meaning.
+(def- xas-back-form (ts (bs map) acc (tn i64)) -> any
+  (if (null ts) (vec acc tn)
+    (let ((v (get-or bs (car (car ts)) nil)))
+      (if (or (null v) (xad-ptr-p v) (null (xad-form v)) (null acc)) nil (xas-back-form (cdr ts) bs (xad-f+ acc (xad-form v) (cdr (car ts))) (xad-imax tn (xad-taint v)))))))
+(def- xas-sole-sym (f) -> any (if (and (pairp f) (pairp (cdr f)) (null (cdr (cdr f))) (= (cdr (car (cdr f))) 1)) (car (car (cdr f))) nil))
+(def- xas-ptr-in-p (ts (bs map)) -> bool (cond ((null ts) nil) ((fx= (xas-loose (get-or bs (car (car ts)) (xad-clean nil))) 2) t) (t (xas-ptr-in-p (cdr ts) bs))))
+;; Rewrite callee exit value `v` for the caller. A result with an unknown form carries bounds `(lo . hi)` in slot 1.
+(def- xas-back (v (bd vec) (x vec) delta) -> vec
+  (let* ((f (xad-form v)) (bs (at bd 0)) (y (xas-sole-sym f)) (bv (if (null y) nil (get-or bs y nil)))
+         (r (cond ((null f) nil) (t (xas-back-form (cdr f) bs (xad-fk (car f)) 0))))
+         (bnd (if (or (vecp r) (null f) (not (xad-exact-p x f))) nil (cons (xad-lb x f 1152921504606846975 2) (xad-ub x f -1152921504606846975 2)))))
+    (cond
+      ;; Register 0 as an external leaf without an integer result may have left it: the caller's value, or that leaf's.
+      ((and (not (xad-ptr-p v)) (fx> (at v 2) 0) (equal (at v 3) "entry-r0"))
+       (let* ((o (get-or bs 0 (xad-hard "unset"))) (own (xas-own-p o 0)) (tn (xad-imax (xas-loose o) (if (xad-flag-p x 1) 1 0)))) (vec (vec 0 nil tn (cond ((fx= tn 0) "") (own "entry-r0") (t "call-clob"))) nil)))
+      ;; An entry value returned unchanged is the caller's own value.
+      ((and (not (xad-ptr-p v)) (vecp bv) (= (car f) 0)) (vec (if (and (not (xad-ptr-p bv)) (fx< (xad-taint bv) (xad-taint v)) (not (equal (xad-why v) "entry-register"))) (vec 0 (at bv 1) (at v 2) (at v 3)) bv) nil))
+      ((not (xad-ptr-p v))
+       (cond
+         ((and (vecp bv) (xad-ptr-p bv)) (vec (xad-ptr (at bv 1) (xad-f+ (xad-form bv) (xad-fk (car f)) 1)) nil))
+         ((and (pairp f) (xas-ptr-in-p (cdr f) bs)) (vec (xad-hard "call-ret") nil))
+         ((vecp r) (vec (vec 0 (xad-wrap (at r 0)) (xad-imax (at r 1) (at v 2)) (cond ((fx> (at v 2) 0) (xas-back-why v)) ((or (xad-fret-p v) (xas-fret-in-p (cdr f) bs)) "frame-ret") (t "call-ret"))) nil))
+         (t (vec (vec 0 nil (at v 2) (xas-back-why v)) bnd))))
+      (t
+       (let* ((o (at v 1)) (g (if (vecp r) (at r 0) nil)) (b (cond ((fx= (at o 0) 4) (xad-ptr o (xad-fk delta))) ((fx= (at o 0) 3) (xad-ptr o (xad-fk 0))) (t (xas-back-obj (get-or (at bd 1) (at o 1) nil) r)))))
+         (cond ((null b) (vec (xad-hard "call-ret") nil)) ((null delta) (vec (if (fx= (at o 0) 4) (xad-hard "call-ret") (xas-back-ptr b g)) nil)) (t (vec (xas-back-ptr b g) (if (null g) bnd nil)))))))))
+;; Caller pointer `b` to an argument object, which the callee moved by an offset whose caller form is `r`. If `b` is a stack
+;; address and nothing shows that the offset is clean, it is marked: the callee did not need to, because an access to an object
+;; always needs a proof.
+(def- xas-back-obj (b r) -> any (if (and (xad-frame-p b) (not (and (vecp r) (fx= (at r 1) 0)))) (xad-ptr (vec 4 "fp!" "frame" nil nil t) (xad-form b)) b))
+;; Reason of callee exit value `v` in the caller. A callee's `entry-register` names what its caller passed it, which may be an
+;; address that the caller put there, so only an unchanged entry value (rebound above) keeps that reason.
+(def- xas-back-why (v) -> str (if (equal (at v 3) "entry-register") "callee-value" (at v 3)))
+(def- xas-fret-in-p (ts (bs map)) -> bool (cond ((null ts) nil) ((xad-fret-p (get-or bs (car (car ts)) nil)) t) (t (xas-fret-in-p (cdr ts) bs))))
+(def- xas-back-ptr (b g) -> any
+  (let ((f (xad-f+ (xad-form b) g 1))) (if (xad-ptr-p b) (xad-ptr (at b 1) f) (vec 0 f (at b 2) (at b 3)))))
+;; Give register `r` the value `rv` from `xas-back`; a bounded unknown number gets a new symbol.
+(def- xas-back-set ((st vec) (i i64) (r i64) (rv vec)) -> vec
+  (let ((v (at rv 0)) (bn (at rv 1)))
+    (if (or (xad-ptr-p v) (not (null (xad-form v)))) (xad-set st r v)
+      (xad-fresh st i r (if (null bn) (xad-min) (car bn)) (if (null bn) (xad-max) (cdr bn)) (at v 2) (at v 3)))))
+;; Flag 512: an external leaf that declares an integer result may still have left the callee's entry value of register 0 in
+;; place. That value may not turn into an address, but it is no longer the pointer itself.
+(def- xas-back-r0 ((st vec) (st0 vec) (x vec)) -> vec
+  (let ((o (xad-get st0 0)) (v (xad-get st 0)))
+    (cond ((not (xad-flag-p x 512)) st) ((xas-own-p o 0) (xad-flag st 512))
+          ((and (fx> (xas-loose o) 0) (fx= (xas-loose v) 0)) (xad-set st 0 (vec 0 (xad-form v) 1 "call-clob"))) (t st))))
+(def- xas-back-regs ((st0 vec) (st vec) (i i64) (r i64) (n i64) (x vec) (bd vec) delta (spr i64)) -> vec
+  (cond ((fx>= r n) (xas-back-r0 st st0 x)) ((fx= r spr) (xas-back-regs st0 st i (fx+ r 1) n x bd delta spr))
+        (t (xas-back-regs st0 (xas-back-set st i r (xas-back (xad-get x r) bd x delta)) i (fx+ r 1) n x bd delta spr))))
+;; Caller slots after the call: dead stack keeps only taint, and callee stores to the caller's frame are applied.
+(def- xas-back-slots ((st vec) (x vec) (bd vec) delta sp (x64 bool)) -> map
+  (let* ((wrote (xad-flag-p x 128))
+         (base (if x64 8 0))
+         (s1
+           (map-fold
+             (lambda ((a map) k v) -> map
+               (cond
+                 ((and (>= k sp) (not wrote)) (put a k v))
+                 ((not (xas-hot-p v)) a)
+                 (t
+                  (put a k (xad-num nil (xas-loose v) (cond ((xad-fret-p v) "frame-ret") ((>= k sp) "slot-esc") (t "stale-stack")))))))
+             (map)
+             (at st 1))))
+    (map-fold (lambda ((a map) c v) -> map
+                (cond ((>= c base) (if wrote (put a (+ c delta) (at (xas-back v bd x delta) 0)) a))
+                      ((not (xas-hot-p v)) a) (t (put a (+ c delta) (xad-num nil (xas-loose v) (if (xad-fret-p v) "frame-ret" "stale-stack"))))))
+      s1 (at x 1))))
+(def- xas-back-facts ((st vec) (x vec) (bd vec)) -> vec
+  (map-fold (lambda ((s vec) id b) -> vec (if (and (xad-fact-p x (cat "nn:" id)) (fx= (xad-okind b) 1)) (xad-fact s (cat "nn:" (at (at b 1) 1))) s)) st (at bd 1)))
+(def- xas-ready-all ((st vec) (i i64) (r i64)) -> vec (if (fx>= r 32) st (xas-ready-all (xad-ready st (xad-id i r)) i (fx+ r 1))))
+
+;; An extern object, pointer table, or link-range that the callee hands to an external leaf without CLI authorization.
+(def- xas-restricted-p (v) -> bool
+  (and (fx= (xad-okind v) 3) (or (xav-arr-pfx-p (at (at v 1) 1) "xeo_") (xav-arr-pfx-p (at (at v 1) 1) "xpt_"))))
+(def- xas-fwd-bad-p ((fwd map) (bd vec)) -> bool
+  (map-fold (lambda ((a bool) id v) -> bool (or a (and v (xas-restricted-p (get-or (at bd 1) id nil))))) nil fwd))
+;; Forwarded objects map to true when some external argument that got them has no authorization.
+(def- xas-fwd-put ((fwd map) (id str) (v bool)) -> map (put fwd id (or v (get-or fwd id nil))))
+;; Lowest frame offset of this function's stack among the objects `fwd` that a callee handed to code outside the module, or
+;; nil. The callee sees a slice or struct of this frame as an object of its own, so only the binding `bd` says so.
+(def- xas-fwd-lo ((st vec) (fwd map) (bd vec)) -> any
+  (map-fold (lambda (a id _v) -> any
+              (let ((b (get-or (at bd 1) id nil))) (if (not (xad-frame-p b)) a (let ((l (car (xas-span st (xad-form b))))) (if (or (null a) (< l a)) l a))))) nil fwd))
+(def- xas-fwd-up ((w vec) (fwd map) (bd vec)) -> vec
+  (map-fold (lambda ((a vec) id v) -> vec (let ((b (get-or (at bd 1) id nil))) (if (xad-ptr-p b) (xas-w a 7 (xas-fwd-put (at a 7) (at (at b 1) 1) v)) a))) w fwd))
+
+;; Effects `fl` of a callee as effects of its caller: what lies above the callee's frame may be the caller's own unwritten bytes.
+(def- xas-up-flags ((fl i64)) -> i64 (if (fx= (fxand fl 16) 0) fl (fxor fl 8)))
+;; Effect 64 when a header argument is an unknown number. The callee may write through it, and it may be a stack address that an
+;; external leaf returned to one of this function's callers.
+(def- xas-hdr-raw ((st vec) pps sps (x64 bool) so) -> i64
+  (cond ((and (null pps) (null sps)) 0) ((fx> (xas-arg-raw (xas-arg st (at (car (if (null pps) sps pps)) 0) x64 so)) 0) 64)
+        ((null pps) (xas-hdr-raw st nil (cdr sps) x64 so)) (t (xas-hdr-raw st (cdr pps) sps x64 so))))
+;; Call or tail-call the in-module function `nm`.
+(def- xas-call-in ((e vec) (w vec) (st0 vec) (nm str) (tail bool) (i i64) (wh str)) -> vec
+  (let* ((m (at e 0)) (x64 (at m 1)) (fe (get (at m 0) nm)) (st1 (xas-ready-all (xad-cc st0 nil) i 0)) (spr (xas-spr x64)) (spv (xad-get st1 spr))
+         ;; An AArch64 call writes the return address to `x30`.
+         (st (if (or x64 tail) st1 (xad-set st1 30 (xad-clean nil))))
+         (sp (xas-sp-off spv)) (delta (cond ((null sp) nil) ((and x64 (not tail)) (- sp 8)) (t sp)))
+         (so (cond ((null sp) nil) ((and x64 tail) (+ sp 8)) (t sp))) (pre (cat wh ": A3 call to '" nm "': "))
+         (he (xas-hdr-err st fe (at fe 3) (at fe 4) x64 so)))
+    (if (not (or (equal he "") (xas-lax-p e))) (xas-bad w (cat pre he))
+      (let* ((live (get-or (at m 5) nm -1)) (d (xas-default m nm (at w 3))) (dr (cdr d)) (fl (at dr 4))
+             (extra (xas-extra-regs st live (if (and (equal (at dr 1) "") (fx= (fxand fl 1024) 0)) (xas-csave x64) -1) 0 x64 0))
+             (need (or (not (fx= extra 0)) (xas-live-taint-p st fe 0 live x64) (and (xad-flag-p st 8193) (not (fx= (fxand fl 32) 0))) (and (xad-flag-p st 2) (not (fx= (fxand fl 64) 0)))
+                       (and (xad-flag-p st 2048) (not (fx= (fxand fl 24) 0)))
+                       (and (not (fx= (fxand fl 8) 0)) (xas-slot-hit-p (at st 1) sp nil)) (and (not (fx= (fxand fl 144) 0)) (xas-slot-hit-p (at st 1) sp t))))
+             (cx (if (and need (not (null sp))) (xas-context m st nm fe live extra delta so x64 tail) nil))
+             (r (if (null cx) d (xas-result m nm (at cx 0) (at cx 1) (car d)))) (res (cdr r)) (x (at res 0)) (raw (xas-hdr-raw st (at fe 3) (at fe 4) x64 so)) (bd (if (null cx) (xas-bind-default st fe x64 so) (at cx 2))) (w1 (xas-note (xas-w w 3 (car r)) (fxor raw (xas-up-flags (at res 4))))))
+        (cond
+          ;; Nothing tainted reaches the failed code here, so assume the worst about its exit. The effects tell this function's
+          ;; callers, whose values may reach it in registers that nothing here changed, to analyze it again in their state.
+          ((and (not need) (not (equal (at dr 1) "")) (not (at dr 3)) (not (xas-live-reg-taint-p st live 0 spr)))
+           (xas-ok (xad-flag (xas-clob-regs (xad-slots st (xas-ext-slots st nil nil)) i 0 (xas-csave x64) 2 t "") (if (xas-hdr-frame-p st (at fe 3) (at fe 4) x64 so) 15610 1272)) w1))
+          ((and need (null sp)) (xas-bad w (cat pre "stack pointer is unknown while a tracked pointer or frame address reaches the callee")))
+          ((not (or (equal (at res 1) "") (and (xas-lax-p e) (at res 3)))) (xas-bad w1 (cat wh ": in call to " (at res 1))))
+          ((xas-fwd-bad-p (at res 2) bd) (xas-bad w1 (cat wh ": A5 extern-object/link-range pointer forwarded by '" nm "' to an external call")))
+          ((null x) (vec nil "" (xas-fwd-up w1 (at res 2) bd)))
+          (t (let* ((s1 (xas-back-regs st st i 0 (if x64 16 31) x bd delta spr)) (out (xas-fwd-lo st (at res 2) bd))
+                    (s3 (xad-slots s1 (xas-hdr-writes (if (null sp) (xas-kill-range (at st 1) (- 0 1099511627776) 1099511627776 "slot-call") (xas-back-slots st x bd delta sp x64)) st (at fe 3) (at fe 4) x64 so)))
+                    ;; Code outside the module may write above the address it got, and may keep it, as if this function had called it.
+                    (s2 (if (null out) s3 (xad-flag (xad-slots s3 (xas-kill-range (at s3 1) out 1099511627776 "slot-esc")) 14466))))
+               (xas-ok (xad-flag (xas-back-facts s2 x bd) (fxor (fxor raw (xas-up-flags (fxand (at x 7) 15867))) (if (xas-hdr-up-p st (at fe 3) (at fe 4) x64 so) 128 0))) (xas-fwd-up w1 (at res 2) bd)))))))))
+;; True when a tracked, tainted, or frame-address value is in an argument register the callee reads and no row covers.
+(def- xas-live-taint-p ((st vec) (fe vec) (gi i64) (live i64) (x64 bool)) -> bool
+  (if (fx>= gi (xas-max-gi x64)) nil
+    (let ((r (xas-arg-reg gi x64)))
+      (or (and (not (fx= (fxand live (fxshl 1 r)) 0)) (fx> (xas-loose (xad-get st r)) 0) (or (not (xas-hdr-gi-p (at fe 3) (at fe 4) gi)) (xas-len-gi-p (at fe 4) gi))) (xas-live-taint-p st fe (fx+ gi 1) live x64)))))
+;; Mask of the registers in `m` besides the arguments that the callee reads and that hold a tainted value or frame address of
+;; this function. The default entry already treats them as unknown and possibly a pointer, except that a system call may
+;; take the register's entry value for no argument. So the caller leaves out callee-saved registers, which nearly every
+;; callee reads just to save them, unless the default analysis failed.
+(def- xas-extra-regs ((st vec) (live i64) (m i64) (r i64) (x64 bool) (acc i64)) -> i64
+  (if (fx>= r (if x64 16 31)) acc
+    (let ((b (fxshl 1 r)) (v (xad-get st r)))
+      (xas-extra-regs st live m (fx+ r 1) x64
+        (if (or (fx= (fxand (fxand live m) b) 0) (fx= r (xas-spr x64)) (not (fx= (fxand (if x64 966 255) b) 0)) (fx= (xas-loose v) 0) (xas-own-p v r)) acc (fxor acc b))))))
+;; True when any register the callee reads, argument or not, holds a tainted value of this function.
+(def- xas-live-reg-taint-p ((st vec) (live i64) (r i64) (spr i64)) -> bool
+  (cond ((fx>= r 31) nil)
+        ((and (not (fx= r spr)) (not (fx= (fxand live (fxshl 1 r)) 0)) (let ((v (xad-get st r))) (and (fx> (xas-loose v) 0) (not (xas-own-p v r))))) t)
+        (t (xas-live-reg-taint-p st live (fx+ r 1) spr))))
+;; True when a slot at or above (`up`) or below stack offset `sp` holds a tainted value or frame address.
+(def- xas-slot-hit-p ((slots map) sp (up bool)) -> bool
+  (map-fold (lambda ((a bool) k v) -> bool (or a (and (xas-hot-p v) (or (null sp) (eq up (>= k sp)))))) nil slots))
+
+;;; ---- External Calls ----
+
+;; True when argument `gi` of the allowlisted leaf `ev` is a `:borrowed` struct pointer: one word, with no length after it.
+(def- xas-ext-one-p (ev (gi i64)) -> bool (and (fixnump ev) (not (fx= (fxand (xav-ext-val-pmask ev) (fxshl 1 gi)) 0))))
+;; Error text for argument `gi` with value `v`, or "". The word after it, `lv`, is the length of a `:borrowed` slice, and `split`
+;; says that no such word is in a register beside it. A `:borrowed` struct pointer has no size to check, so it may only be a
+;; whole struct that this function got, or a pointer that this pass doesn't track.
+(def- xas-ext-arg-err ((st vec) (nm str) ev v lv (gi i64) (split bool) (wh str)) -> str
+  (let ((bor (and (fixnump ev) (not (fx= (fxand (xav-ext-val-bmask ev) (fxshl 1 gi)) 0)))) (one (xas-ext-one-p ev gi)))
+    (cond
+      ((and (not (xad-ptr-p v)) (fx= (xad-taint v) 2)) (cat wh ": A1/A5 poisoned pointer passed to external call '" nm "' (" (xad-why v) ")"))
+      ((and bor (not (xad-ptr-p v)) (fx> (xad-taint v) 0)) (cat wh ": A5 external or unknown value passed as a :borrowed " (if one "pointer" "slice") " to external call '" nm "'"))
+      ((and one (xad-ptr-p v) (not (and (fx= (xad-okind v) 1) (equal (xad-fconst (xad-form v)) 0))))
+       (cat wh ": A5 :borrowed pointer without a length at external call '" nm "' is not a whole struct"))
+      ((and one (xas-frame-ok-p st v)) "")
+      ((not (xas-frame-ok-p st v)) (cat wh ": A1/A3 stack address with an unbounded offset derived from a tracked pointer passed to external call '" nm "'"))
+      ((and bor (xad-frame-p v) (or split (xad-ptr-p lv) (not (xad-exact-p st (xad-form lv))) (not (xad-prove st (xad-form lv)))))
+       (cat wh ": A5 stack slice length not proven nonnegative at external call '" nm "'"))
+      ((or (not (xad-ptr-p v)) (xad-frame-p v)) "")
+      ((and (xas-restricted-p v) (not (fixnump ev))) (cat wh ": A5 extern-object/link-range pointer passed to unauthorized external call '" nm "'"))
+      ((and (xas-restricted-p v) (not bor)) (cat wh ": A5 extern-object/link-range pointer passed to external leaf '" nm "' without CLI :b" (str (fxshl 1 gi)) " authorization"))
+      ((not bor) "")
+      (split (cat wh ": A5 :borrowed slice at external call '" nm "' is split between a register and the stack"))
+      ((equal (xas-slice-err st v lv nil) "") "")
+      (t
+       (cat wh
+         ": A5 "
+         (if (null (xad-size (at v 1))) "link-range" "extern-object")
+         " slice length/offset not proven within "
+         (cond
+           ((null (xad-size (at v 1))) "its range")
+           ((fx= (xad-okind v) 2) "its slice")
+           (t (cat "size " (str (at (at v 1) 3)))))
+         " at external call '"
+         nm
+         "'")))))
+(def- xas-ext-args ((lax bool) (st vec) (nm str) ev (ng i64) (x64 bool) so (gi i64) (tn i64) (fwd map) (wh str)) -> vec
+  (if (fx>= gi ng) (vec "" tn fwd)
+    (let* ((mx (xas-max-gi x64)) (v0 (xas-arg st gi x64 so))
+           ;; Without a declared argument count, a leftover entry register is not an argument.
+           (v (if (and (not (and (fixnump ev) (fx>= (xav-ext-val-ngpr ev) 0))) (xas-own-p v0 (xas-arg-reg gi x64))) (xad-clean nil) v0)) (lv (if (fx< (fx+ gi 1) ng) (xas-arg st (fx+ gi 1) x64 so) (xad-clean nil)))
+           (er (if (and (fx>= gi mx) (xas-restricted-p v)) (cat wh ": A5 stack-passed extern-object/link-range pointer at external call '" nm "'")
+                 (xas-ext-arg-err st nm ev v lv gi (or (fx= (fx+ gi 1) mx) (fx>= (fx+ gi 1) ng)) wh)))
+           (bor (and (fixnump ev) (not (fx= (fxand (xav-ext-val-bmask ev) (fxshl 1 gi)) 0)))))
+      (if (not (or lax (equal er ""))) (vec er tn fwd)
+        (xas-ext-args lax st nm ev ng x64 so (fx+ gi 1) (xad-imax tn (xad-taint v)) (if (xad-ptr-p v) (xas-fwd-put fwd (at (at v 1) 1) (or (not bor) (xas-ext-one-p ev gi))) fwd) wh)))))
+;; Lowest frame offset that argument `v` may address, or nil. A number that may be a stack address may name any slot.
+(def- xas-arg-lo ((st vec) v) -> any (cond ((xad-frame-p v) (car (xas-span st (xad-form v)))) ((xas-may-frame-p st v) -1099511627776) (t nil)))
+;; Effect 64 when argument `v` may be an address that this function knows nothing about.
+(def- xas-arg-raw (v) -> i64 (if (or (xad-ptr-p v) (not (null (xad-fconst (xad-form v))))) 0 64))
+;; Lowest frame offset that code outside the module may write, or nil. It may have kept a stack address that got out earlier.
+(def- xas-kept-lo ((st vec) lo) -> any (if (xad-flag-p st 2) -1099511627776 lo))
+;; Lowest frame offset any argument may address, or nil.
+(def- xas-frame-args ((st vec) (ng i64) (x64 bool) so (gi i64) acc) -> any
+  (if (fx>= gi ng) acc
+    (let* ((v (xas-arg st gi x64 so)) (l (xas-arg-lo st v))) (xas-frame-args st ng x64 so (fx+ gi 1) (cond ((null l) acc) ((or (null acc) (< l acc)) l) (t acc))))))
+;; Registers `cs` after a call to code outside the module: each keeps its old taint and gets at least `tn`. `ret` says that
+;; the call is declared to return an integer in register 0. Otherwise (an FP result, no result, or an unknown callee)
+;; register 0 is like any other and may still hold a pointer. `y0` is the reason of an untainted register.
+(def- xas-clob-regs ((st vec) (i i64) (r i64) (cs i64) (tn i64) (ret bool) (y0 str)) -> vec
+  (cond
+    ((fx>= r 31) st)
+    ((fx= (fxand cs (fxshl 1 r)) 0) (xas-clob-regs st i (fx+ r 1) cs tn ret y0))
+    (t
+     (let* ((v (xad-get st r)) (own (and (fx= r 0) (xas-own-p v 0)))
+            ;; A C function without a result may still be declared with one, so an old pointer leaves a soft taint.
+            (o (cond ((not (and ret (fx= r 0))) (xas-loose v)) (own 0) ((fx= (xas-loose v) 0) 0) (t 1)))
+            (t1 (xad-imax o tn)))
+       (xas-clob-regs (xad-fresh (if (and own ret) (xad-flag st 512) st) i r (xad-min) (xad-max) t1 (cond ((fx= t1 0) (if (equal y0 "") (xad-why0 v) y0)) ((and own (not ret)) "entry-r0") ((fx= o 2) "call-clob") (t "ext-call-ret"))) i (fx+ r 1) cs tn ret y0)))))
+;; `st` after a leaf with `n` declared arguments may have overwritten the stack words that carried some of them, which it owns.
+(def- xas-ext-own-args ((st vec) (n i64) (x64 bool) so) -> vec
+  (let ((k (fx- n (xas-max-gi x64)))) (if (or (null so) (fx<= k 0)) st (xad-slots st (xas-kill-range (at st 1) so (+ so (fx* 8 k)) "slot-esc")))))
+;; Stack slots after code outside the module ran: it may write from `lo` up, and only taint survives below the stack pointer.
+(def- xas-ext-slots ((st vec) sp lo) -> map
+  (let ((s1 (if (null lo) (at st 1) (xas-kill-range (at st 1) lo 1099511627776 "slot-esc")))) (xas-kill-range s1 (- 0 1099511627776) (if (null sp) 1099511627776 sp) "slot-call")))
+
+(def- xas-call-ext ((e vec) (w vec) (st0 vec) (nm str) (ind bool) (tail bool) (i i64) (wh str)) -> vec
+  (let* ((m (at e 0)) (x64 (at m 1)) (st (xad-cc st0 nil)) (ev (if (and (not ind) (mapp (at m 2))) (get-or (at m 2) nm nil) nil)) (n0 (if (fixnump ev) (xav-ext-val-ngpr ev) -1)) (ng (if (fx< n0 0) 16 n0))
+         (spv (xad-get st (xas-spr x64))) (sp (xas-sp-off spv)) (so (cond ((null sp) nil) ((and x64 tail) (+ sp 8)) (t sp)))
+         (a (xas-ext-args (xas-lax-p e) st nm ev ng x64 so 0 0 (at w 7) wh)) (lo (xas-kept-lo st (xas-frame-args st ng x64 so 0 nil))))
+    (cond
+      ((not (or (equal (at a 0) "") (xas-lax-p e))) (xas-bad w (at a 0)))
+      (t (let* ((tn (if (or (fx> (at a 1) 0) (and (not (null lo)) (fx> (xas-range-taint (at st 1) lo 1099511627776) 0))) 1 0))
+                (s1 (xas-clob-regs (xad-slots st (xas-ext-slots (xas-ext-own-args st n0 x64 so) sp lo)) i 0 (xas-csave x64) tn (and (fx>= n0 0) (not (xav-ext-val-fp-ret-p ev))) (if (or (not (null lo)) (xad-flag-p st 4096)) "frame-ret" ""))) (s2 (xad-flag s1 (if (fx= tn 0) 64 65))))
+           ;; The leaf may return a frame address it was given or store it anywhere, and may write above it into a caller's frame. In
+           ;; a caller whose frame address got out earlier, it may write any slot (effect 64).
+           (xas-ok (if (null lo) s2 (xad-flag s2 14466)) (xas-w w 7 (at a 2))))))))
+
+;; An atomics hook: the access it stands for, at its first argument, then a call that clobbers caller-saved registers. A
+;; load or read-modify-write returns the old memory word in register 0, and any other hook may leave that register alone.
+(def- xas-call-tsan ((e vec) (w vec) (st0 vec) (nm str) (i i64) (wh str)) -> vec
+  (let* ((x64 (at (at e 0) 1))
+         (st (xad-cc st0 nil))
+         (h (xav-tsan-hook-info nm))
+         (wd (car h))
+         (wr (cdr h))
+         (ar (xav-tsan-hook-arity nm))
+         (ret (xav-tsan-ret-p nm))
+         (sp-v (xad-get st (xas-spr x64)))
+         (vals (cond ((not wr) nil) ((fx= ar 5) (list (xad-get st (xas-arg-reg 2 x64)))) (t (list (xad-get st (xas-arg-reg 1 x64))))))
+         (a0 (xad-get st (xas-arg-reg 0 x64)))
+         (r (if (fx<= wd 0) (xas-ok st w) (xas-mem e w st i (xad-get st (xas-arg-reg 0 x64)) nil 1 0 wd (cond ((not wr) 0) (ret 2) (t 1)) vals (if ret (list 0) nil) (xad-min) (xad-max) nil 0 wh))))
+    (cond
+      ((and (fx> wd 0) (xad-frame-p a0) (fx> (xas-range-taint (at st 1) (car (xas-span st (xad-form a0))) (+ (cdr (xas-span st (xad-form a0))) wd)) 0))
+       (xas-bad w (cat wh ": A1/A3 atomics hook '" nm "' reads a spilled tracked pointer")))
+      ((null (at r 0))
+       (vec nil (cat (at r 1) " (atomics hook '" nm "')") (at r 2)))
+      (t
+       (let ((s1 (at r 0))) (xas-ok (xas-clob-regs (xad-slots s1 (xas-ext-slots s1 (xas-sp-off sp-v) nil)) i (if ret 1 0) (xas-csave x64) 0 nil "") (at r 2)))))))
+
+;; Any call (or tail call) to `tg`, a name or, for an indirect transfer, a register.
+(def xas-call ((e vec) (w vec) (st vec) (ins list) tg (tail bool) (i i64) (wh str)) -> vec
+  (let* ((ind (fixnump tg)) (nm (if (stringp tg) tg "<indirect>")))
+    (cond
+      ((xas-trap-p tg) (vec nil "" w))
+      ((and ind (fx> (xas-loose (xad-get st tg)) 0)) (xas-bad w (cat wh ": A1/A3 indirect call/jmp through tracked pointer")))
+      ((and (stringp tg) (has (at (at e 0) 0) tg)) (xas-call-in e w st nm tail i wh))
+      ((xav-tsan-sym-p nm) (xas-call-tsan e w st nm i wh))
+      (t (xas-call-ext e w st nm ind tail i wh)))))
+
+;; `syscall`, `svc`, and with `fw` the firmware and hypervisor calls `hvc` and `smc`: privileged code may read and write any
+;; memory it is given, like an external leaf. x86-64 loses `rcx` and `r11`, and a firmware call may write `x0` to `x17`.
+(def xas-syscall ((e vec) (w vec) (st vec) (i i64) (fw bool) (wh str)) -> vec
+  (let* ((x64 (at (at e 0) 1)) (nr (if fw (xad-clean nil) (xad-get st (if x64 0 8)))) (regs (cond (x64 (list 7 6 2 10 8 9)) (fw (list 0 1 2 3)) (t (list 0 1 2 3 4 5))))
+         (er (if (xas-lax-p e) "" (xas-sys-err st regs))) (r (xas-sys-args st regs 0 nil)) (lo (xas-kept-lo st (cdr r))))
+    (cond
+      ((and (fx> (xas-loose nr) 0) (not (xas-own-p nr (if x64 0 8)))) (xas-bad w (cat wh ": A1/A3 tracked pointer used as syscall number")))
+      ((not (equal er "")) (xas-bad w (cat wh ": A1/A3 " er " passed to a system call")))
+      (t (let* ((tn (if (or (fx> (car r) 0) (and (not (null lo)) (fx> (xas-range-taint (at st 1) lo 1099511627776) 0))) 1 0))
+                (y0 (if (or (not (null lo)) (xad-flag-p st 4096)) "frame-ret" "")) (s0 (xad-flag st (if (fx= tn 0) 64 65)))
+                (s1 (if (null lo) s0 (xad-flag (xad-slots s0 (xas-kill-range (at st 1) lo 1099511627776 "slot-esc")) 14466)))
+                (s2 (xad-fresh s1 i 0 (xad-min) (xad-max) tn (if (fx= tn 0) y0 "ext-call-ret"))))
+           (xas-ok (xad-cc (cond (x64 (xas-clob-regs s2 i 1 2050 0 nil "")) (fw (xas-clob-regs s2 i 1 262143 tn nil y0)) (t s2)) nil) w))))))
+;; Error text for an argument register that holds a tracked pointer, a value computed from one, or a stack address that such a
+;; value moved out of range. The called code checks no bounds and no write permission. A register this function never wrote is
+;; no argument.
+(def- xas-sys-err ((st vec) rs) -> str
+  (if (null rs) ""
+    (let ((v (xad-get st (car rs))))
+      (cond
+        ((xas-restricted-p v) "extern-object or pointer-table address")
+        ((and (xad-ptr-p v) (not (xad-frame-p v))) "tracked pointer")
+        ((not (xas-frame-ok-p st v)) "stack address with an unbounded offset derived from a tracked pointer")
+        ((and (not (xad-ptr-p v)) (fx= (xad-taint v) 2) (not (xas-own-p v (car rs)))) (cat "poisoned pointer (" (xad-why v) ")"))
+        (t (xas-sys-err st (cdr rs)))))))
+;; Worst taint of the argument registers `rs`, and the lowest frame offset any of them may address, or nil.
+(def- xas-sys-args ((st vec) rs (tn i64) lo) -> (pair i64 any)
+  (if (null rs) (cons tn lo)
+    (let* ((v (xad-get st (car rs))) (l (xas-arg-lo st v))) (xas-sys-args st (cdr rs) (xad-imax tn (if (xas-own-p v (car rs)) 0 (xad-taint v))) (cond ((null l) lo) ((or (null lo) (< l lo)) l) (t lo))))))
+
+;;; ---- Module Driver ----
+
+(def- xas-lbl-idx ((iv vec) (i i64) (n i64) (m map)) -> map
+  (if (fx>= i n) m
+    (let ((ins (at iv i))) (xas-lbl-idx iv (fx+ i 1) n (if (and (or (equal (car ins) 0) (eq (car ins) 'lbl)) (pairp (cdr ins))) (put m (xav-lbl-key (nth 1 ins)) i) m)))))
+;; Loop heads, each with the index of its last backward jump.
+(def- xas-loop-heads ((iv vec) (i i64) (n i64) (x64 bool) (lm map) (m map)) -> map
+  (if (fx>= i n) m
+    (let* ((c (xas-ctl (at iv i) x64)) (tg (at c 1)) (j (if (and (fx= (at c 0) 2) (not (null tg))) (get-or lm (xav-lbl-key tg) -1) -1)))
+      (xas-loop-heads iv (fx+ i 1) n x64 lm (if (and (fx>= j 0) (fx<= j i)) (put m j i) m)))))
+;; Widening thresholds: `k`, `k - 1`, `-k`, and `-k - 1` for each constant `k` of a comparison, move, mask, or addition, and
+;; for `2^k` of a right shift by `k`, whose zero test is a comparison. `rk` tracks constants built by `movk`.
+(def- xas-thresholds ((iv vec) (i i64) (n i64) (x64 bool) (rk map) acc) -> any
+  (if (fx>= i n) acc
+    (let* ((ins (at iv i)) (op (car ins)) (l (xav-list-len ins)) (a (if (fx>= l 2) (nth 1 ins) nil)) (b (if (fx>= l 3) (nth 2 ins) nil)) (c (if (fx>= l 4) (nth 3 ins) nil))
+           (k (cond
+                (x64 (case op ((4 10 11 12 31) (if (numberp b) b nil)) (14 c) (35 (if (and (fixnump b) (fx< b 63)) (xav-sd-pow2-pub b) nil)) (else nil)))
+                ((eq op 'cmp-r-lsr) (if (fx< c 63) (xav-sd-pow2-pub c) nil))
+                ((eq op 'cmp-i) b) ((eq op 'cmp-i12) (* b 4096)) ((and (eq op 'and-bm) (equal c 0)) (- (xav-sd-pow2-pub (fx+ (nth 4 ins) 1)) 1)) ((or (eq op 'subs-i) (eq op 'sub-i) (eq op 'add-i)) c)
+                ((and (eq op 'movz) (fixnump c)) (* b (xav-sd-pow2-pub (fx* c 16))))
+                ((and (eq op 'movk) (fixnump c)) (+ (get-or rk a 0) (* b (xav-sd-pow2-pub (fx* c 16))))) (t nil))))
+      (xas-thresholds iv (fx+ i 1) n x64 (if (or (eq op 'movz) (eq op 'movk)) (put rk a k) rk) (if (or (not (numberp k)) (> k (xad-max))) acc (cons (- k 1) (cons k (cons (- 0 k) (cons (- -1 k) acc)))))))))
+(def- xas-fn ((f list) (x64 bool) (meta vec) pps sps) -> vec
+  (let* ((nm (str (nth 0 f))) (iv (xav-t2-list-to-vec (nth 4 f))) (n (vec-len iv)) (lm (xas-lbl-idx iv 0 n (map))) (aas (get-or (at meta 1) nm nil)))
+    (vec iv lm n pps sps aas (xav-arr-index-aa aas) (cons 0 (cons -1 (xas-thresholds iv 0 n x64 (map) nil))) (xas-loop-heads iv 0 n x64 lm (map)) nm)))
+
+;; Live-in register masks of every function, callees first (a recursive callee reads everything).
+(def- xas-live-masks (order (fm map) (x64 bool) (sums map) (acc map)) -> map
+  (if (null order) acc
+    (let ((lv (xav-sd-livein-pub (nth 4 (get fm (car order))) x64 sums fm)))
+      (xas-live-masks (cdr order) fm x64 (put sums (car order) (vec lv 0 0 0 0 0)) (put acc (car order) lv)))))
+(def- xas-fmap (fents (m map)) -> map (if (null fents) m (xas-fmap (cdr fents) (put m (str (nth 0 (car fents))) (car fents)))))
+
+;; Build the module environment; `hdrs` maps each function to `(ptr-rows . slice-rows)`.
+(def xas-module (fents (x64 bool) (meta vec) (sd-rows any) (ext-m any) (hdrs map)) -> vec
+  (let* ((fm (xas-fmap fents (map))) (o (xav-sd-call-order-pub fents x64)) (sums0 (map-fold (lambda ((a map) k _v) -> map (put a k (vec -1 0 0 0 0 0))) (map) fm)))
+    (vec (map-fold (lambda ((a map) nm f) -> map (let ((h (get-or hdrs nm nil))) (put a nm (xas-fn f x64 meta (car h) (cdr h))))) (map) fm)
+         x64 ext-m meta sd-rows (xas-live-masks (if (null o) (map-keys fm) o) fm x64 sums0 (map)))))
+
+;; Verify function `nm` from its header with array rows enforced; returns `(memo . result)`.
+(def xas-verify ((m vec) (nm str) (memo map)) -> (pair map vec)
+  (let ((r (xas-analyze m nm (xas-entry (get (at m 0) nm) (at m 1) (get-or (at m 5) nm -1)) nm t (del memo nm) nil 0 0))) (cons (car r) (cdr r))))
+;; True when a function may leave a data-label address, or any value that is not provably unrelated to one, in a register, an
+;; FP/SIMD register, or the stack. An untouched entry register is the caller's own.
+(def xas-leaks-label-p ((r vec)) -> bool
+  (let ((x (at r 0)) (h (lambda ((a bool) _k v) -> bool (or a (fx= (xad-okind v) 3) (and (not (xad-ptr-p v)) (fx> (xad-taint v) 0) (not (equal (xad-why v) "entry-register")) (not (equal (xad-why v) "entry-r0")))))))
+    (and (vecp x) (or (xad-flag-p x 1) (map-fold h nil (at x 0)) (map-fold h nil (at x 1))))))

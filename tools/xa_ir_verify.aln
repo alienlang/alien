@@ -46,9 +46,10 @@
     (print "  --allow-syscall     With --strict-unpriv and a Linux/ELF64 *-none --target: verify raw syscall MIR in non-ISR Alien-S leaves")
     (print "  --allow-bounded-recursion With --strict-unpriv: permit certified closed bounded-recursion SCCs (1 <= N <= 64)")
     (print "  --max-stack-bytes <B>     With --strict-unpriv: whole-entry worst-case stack budget in bytes (default: 65536)")
-    (print "  --allow-extern-leaf <sym[:ngpr[:gpr|fp[:nfp]]],...> With --strict-unpriv: allowlist external Typed Alien-S call-leaf targets")
-    (print "                      (Windows: SYM:win64:SLOTS:RET:DIGEST16, SLOTS i|s|d in order or - for none, RET i|s|d)")
+    (print "  --allow-extern-leaf <sym[:ngpr[:gpr|fp[:nfp]]][:bM[:pN]],...> With --strict-unpriv: allowlist external Typed Alien-S call-leaf targets")
+    (print "                      (:pN: arguments of :bM that are (ptr S), not a slice. Windows: SYM:win64:SLOTS:RET:DIGEST16, SLOTS i|s|d in order or - for none, RET i|s|d)")
     (print "  --trap-mode <inline|extern|sym:NAME>, --export-dll <sym[:data],...>  Windows policy: trap form and exact DLL exports")
+    (print "  --allow-extern-object <sym:size:align[:mut][:linker],...> With --strict-unpriv: allowlist external objects / linker symbols")
     (print "  --allow-crc32       With --strict-unpriv: permit static HW CRC32C (SSE4.2 / ARMv8.1 CRC32) on freestanding Alien-S dumps")
     (print "  --allow-static-mut  With --strict-unpriv: permit verified (sdata-table ...) .bss/.data static storage")
     (print "  --allow-tls         With --allow-static-mut: permit Local-Exec :tls statics on hosted ELF64 Linux/Android targets")
@@ -56,6 +57,8 @@
     (print "  --tls-model <m>     TLS model of :tls statics (only local-exec is accepted)")
     (print "  --android-api <N>   Android API level of the verified object (:tls statics require 29 or newer)")
     (print "  --obj-file <path>   Also check the staged ELF64/Mach-O64 object against the verified sdata-table and MIR")
+    (print "  --sym-prefix <pfx>  With --obj-file: prefix the object adds to every leaf symbol")
+    (print "  --fs-array-fuzz <seed>:<count>  Verify random struct-array MIR modules and run the accepted ones in a checked interpreter")
     (print "  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
     (print "  --ct-check <fn>:<i,j,...>")
     (print "                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over")
@@ -179,14 +182,14 @@
          (m (put m "allow-bounded-recursion" nil))
          (m (put m "max-stack-bytes" 65536))
          (m (put m "max-stack-set" nil))
-         (m (put m "allow-extern-leaf" nil))
+         (m (put (put m "allow-extern-leaf" nil) "allow-extern-object" nil))
          (m (put m "allow-crc32" nil))
          (m (put m "allow-static-mut" nil))
          (m (put m "allow-tls" nil))
          (m (put m "tsan-atomics" nil))
          (m (put m "tls-model" nil))
          (m (put m "android-api" nil))
-         (m (put (put (put m "obj-file" nil) "trap-mode" nil) "export-dll" nil))
+         (m (put (put (put (put (put m "obj-file" nil) "trap-mode" nil) "export-dll" nil) "sym-prefix" nil) "fs-array-fuzz" nil))
          (m (put m "arch" "x86-64"))
          (m (put m "arch-explicit" nil))
          (m (put m "arch-val" nil))
@@ -268,6 +271,7 @@
          (ms (if (get cfg "check-encoder") (cons "--check-encoder" ms) ms))
          (ms (if (get cfg "x64-edge-table") (cons "--x64-edge-table" ms) ms))
          (ms (if (get cfg "elf-mir") (cons "--verify-elf-mir" ms) ms))
+         (ms (if (not (null (get cfg "fs-array-fuzz"))) (cons "--fs-array-fuzz" ms) ms))
          (ms (if (get cfg "wasm-fs") (cons "--verify-wasm-fs" ms) ms))
          (ms (if (get cfg "wasm-fs-self-test") (cons "--wasm-fs-self-test" ms) ms))
          (ms (if (not (null (get cfg "ct-leaf"))) (cons "--ct-leaf" ms) ms))
@@ -299,7 +303,7 @@
   (let* ((w (xaw-target-p (get cfg "target-val"))) (em (get cfg "allow-extern-leaf")) (mixed (and (mapp em) (map-fold (lambda ((z any) _k x) -> any (or z (not (eq (vecp x) w)))) nil em))))
     (cond ((and (not w) (or (get cfg "trap-mode") (get cfg "export-dll"))) "--trap-mode and --export-dll require --target x86-64-pc-windows-msvc")
       (mixed (if w "--allow-extern-leaf needs SYM:win64:SLOTS:RET:DIGEST16 entries on a Windows --target" "SYM:win64:... --allow-extern-leaf entries require a Windows --target"))
-      ((not w) nil) ((or (get cfg "allow-tls") (get cfg "tls-model")) "--allow-tls is not supported on a Windows --target")
+      ((not w) nil) ((get cfg "allow-extern-object") "--allow-extern-object is not supported on a Windows --target") ((or (get cfg "allow-tls") (get cfg "tls-model")) "--allow-tls is not supported on a Windows --target")
       ((get cfg "tsan-atomics") "--tsan-atomics is not supported on a Windows --target") ((null (get cfg "air-file")) "a Windows --target requires --air-file")
       (t (xaw-policy-err (get cfg "trap-mode") em)))))
 
@@ -319,6 +323,10 @@
     ((and (not (null (get cfg "allow-extern-leaf")))
           (or (get cfg "wasm-target") (get cfg "wasm-fs") (get cfg "wasm-fs-self-test")))
      (cons nil "--allow-extern-leaf is not supported on wasm32-none"))
+    ((and (not (null (get cfg "allow-extern-object"))) (not (get cfg "strict-unpriv"))) (cons nil "--allow-extern-object requires --strict-unpriv"))
+    ((and (not (null (get cfg "allow-extern-object")))
+          (or (get cfg "wasm-target") (get cfg "wasm-fs") (get cfg "wasm-fs-self-test")))
+     (cons nil "--allow-extern-object is not supported on wasm32-none"))
     ((and (get cfg "allow-priv-isa") (not (get cfg "fs-target")))
      (cons nil "--allow-priv-isa requires a freestanding *-none --target (x86-64-none, aarch64-none, or aarch64-apple-none)"))
     ((and (get cfg "allow-syscall") (not (get cfg "strict-unpriv")))
@@ -351,6 +359,7 @@
           (or (not (get cfg "strict-unpriv")) (null (get cfg "air-file")) (get cfg "image") (get cfg "elf-mir")
               (get cfg "ct-all") (not (null (get cfg "ct-specs")))))
      (cons nil "--obj-file requires --strict-unpriv with standalone --air-file MIR verification"))
+    ((and (not (null (get cfg "sym-prefix"))) (null (get cfg "obj-file"))) (cons nil "--sym-prefix requires --obj-file"))
     ((and (get cfg "fs-target") (not (get cfg "strict-unpriv")))
      (cons nil (cat "freestanding --target " (str (get cfg "target-val")) " requires --strict-unpriv")))
     ((and (not (null (get cfg "minos"))) (not (xav-target-apple-a64-p (get cfg "target-val"))))
@@ -363,11 +372,14 @@
      (cons nil "--arch/--target is not used by target-independent --check-reshape / --check-reshape-pair"))
     (t (xav-check-mode-conflicts cfg))))
 
-;; Parse one `--tls-model`, `--android-api`, or `--obj-file` key-value CLI flag into `cfg`.
+;; Parse one `--tls-model`, `--android-api`, `--obj-file`, `--sym-prefix`, or `--allow-extern-*` key-value CLI flag into `cfg`.
 (def- xav-sd-parse-kv ((a str) (rem xai-str-list) (cfg xai-cfg-map)) -> (pair bool any)
   (let ((k (sub a 2 (len a))))
     (cond
       ((null rem) (cons nil (cat "missing value for " a)))
+      ((or (equal k "allow-extern-leaf") (equal k "allow-extern-object"))
+       (let ((pr (if (equal k "allow-extern-leaf") (xav-parse-allow-extern-leaf (car rem) (get cfg k)) (xav-parse-allow-extern-object (car rem) (get cfg k)))))
+         (if (car pr) (xav-parse-args-loop (cdr rem) (put cfg k (cdr pr))) pr)))
       ((not (null (get cfg k))) (cons nil (cat "duplicate " a " flag")))
       ((and (equal k "tls-model") (not (equal (car rem) "local-exec"))) (cons nil "--tls-model supports only local-exec"))
       ((and (equal k "android-api") (null (xav-sd-parse-api (car rem)))) (cons nil (cat "invalid --android-api value: " (car rem))))
@@ -422,16 +434,12 @@
         ((equal a "--smap") (xav-parse-args-loop rem (put cfg "smap" t)))
         ((equal a "--allow-fp-simd") (xav-parse-args-loop rem (put cfg "allow-fp-simd" t)))
         ((equal a "--allow-syscall") (xav-parse-args-loop rem (put cfg "allow-syscall" t)))
-        ((equal a "--allow-extern-leaf")
-         (if (null rem)
-           (cons nil "missing value for --allow-extern-leaf")
-           (let ((pr (xav-parse-allow-extern-leaf (car rem) (get cfg "allow-extern-leaf"))))
-             (if (car pr) (xav-parse-args-loop (cdr rem) (put cfg "allow-extern-leaf" (cdr pr))) pr))))
         ((equal a "--allow-crc32") (xav-parse-args-loop rem (put cfg "allow-crc32" t)))
         ((equal a "--allow-static-mut") (xav-parse-args-loop rem (put cfg "allow-static-mut" t)))
         ((equal a "--allow-tls") (xav-parse-args-loop rem (put cfg "allow-tls" t)))
         ((equal a "--tsan-atomics") (xav-parse-args-loop rem (put cfg "tsan-atomics" t)))
-        ((or (equal a "--tls-model") (equal a "--android-api") (equal a "--obj-file") (equal a "--trap-mode") (equal a "--export-dll"))
+        ((or (equal a "--tls-model") (equal a "--android-api") (equal a "--obj-file") (equal a "--trap-mode") (equal a "--export-dll") (equal a "--sym-prefix") (equal a "--fs-array-fuzz")
+             (equal a "--allow-extern-leaf") (equal a "--allow-extern-object"))
          (xav-sd-parse-kv a rem cfg))
         ((equal a "--allow-bounded-recursion") (xav-parse-args-loop rem (put cfg "allow-bounded-recursion" t)))
         ((equal a "--max-stack-bytes") (xav-parse-max-stack-arg rem cfg))
@@ -1761,6 +1769,7 @@
           ((get cfg "help")
            (xav-print-help))
           ((get cfg "wasm-fs") (xwf-run-mode cfg t0))
+          ((not (null (get cfg "fs-array-fuzz"))) (let ((r (xaz-cli (get cfg "fs-array-fuzz")))) (xav-finish nil t0 (car r) (cdr r))))
           ((get cfg "wasm-fs-self-test")
            (let ((wr (xwf-self-test))) (xav-finish nil t0 (car wr) (cdr wr))))
           ((and (get cfg "x64-edge-table") (or (get cfg "air-file") (get cfg "elf-mir") (get cfg "file")))
@@ -1805,7 +1814,8 @@
              (bind (ok msg af mf mi) (xav-verify-air-file-bound-rt ap rt-tbls req-arch fs-p
                                        (vec (not (null (get cfg "strict-unpriv"))) (not (null (get cfg "allow-static-mut")))
                                             (not (null (get cfg "allow-tls"))) (get cfg "target-val") fs-p
-                                            (get cfg "android-api") (get cfg "tls-model") (get cfg "obj-file") (get cfg "trap-mode") (get cfg "export-dll")))
+                                            (get cfg "android-api") (get cfg "tls-model") (get cfg "obj-file")
+                                            (get cfg "allow-extern-object") (get cfg "allow-extern-leaf") (get cfg "sym-prefix") (get cfg "trap-mode") (get cfg "export-dll")))
                (if ok
                  (xav-finish nil t0 t (cat "air-file=" ap " air_fns=" (str af) " mir_fns=" (str mf) " mir_insts=" (str mi)))
                  (xav-finish nil t0 nil (cat ap ": " msg))))))
@@ -1824,11 +1834,10 @@
                           (let* ((vr0 (xav-run-validator-tests))
                                  (wr (xwf-self-test))
                                  (sd (xav-sd-selftest))
+                                 (fa (xaz-cli "1:2000"))
                                  (vr (cond
-                                       ((not (car vr0)) vr0)
-                                       ((not (car wr)) wr)
-                                       ((not (car sd)) sd)
-                                       (t (cons t (cat (cdr vr0) "; " (cdr wr) "; " (cdr sd)))))))
+                                       ((not (car vr0)) vr0) ((not (car wr)) wr) ((not (car sd)) sd) ((not (car fa)) fa)
+                                       (t (cons t (cat (cdr vr0) "; " (cdr wr) "; " (cdr sd) "; " (cdr fa)))))))
                             (if (null (car vr))
                               (xav-finish td t0 nil (cdr vr))
                               (bind (ok msg) (xav-run-self-test comp td (get cfg "verbose") (get cfg "jobs"))
@@ -1849,10 +1858,11 @@
 (def xav-ext-val-ngpr ((v i64)) -> i64 (fx- (fxand v 255) 1))
 (def xav-ext-val-fp-ret-p ((v i64)) -> bool (not (fx= (fxand v 256) 0)))
 (def xav-ext-val-nfp ((v i64)) -> i64 (fx- (fxand (fxshr v 9) 15) 1))
+(def xav-ext-val-bmask ((v i64)) -> i64 (fxand (fxshr v 13) 65535))
 
-;; Pack `(ngpr, fp-ret-p, nfp)` (`ngpr` in `-1..16`, `nfp` in `-1..8`) into a non-negative integer for `ext-m`.
-(def xav-ext-val-pack ((ngpr i64) (fp-ret bool) (nfp i64)) -> i64
-  (fxor (fx+ ngpr 1) (fxor (if fp-ret 256 0) (fxshl (fx+ nfp 1) 9))))
+;; Pack `(ngpr, fp-ret-p, nfp)` (and optional `bmask` in bits 13..28) into a non-negative integer for `ext-m`.
+(def xav-ext-val-pack-b ((ngpr i64) (fp-ret bool) (nfp i64) (bmask i64)) -> i64
+  (fxor (fx+ ngpr 1) (fxor (if fp-ret 256 0) (fxor (fxshl (fx+ nfp 1) 9) (fxshl (fxand bmask 65535) 13)))))
 
 ;; Extract optional `--allow-extern-leaf` map `{sym -> packed}` from `rt-tbls`, or nil.
 (def xav-rt-ext-leaves ((rt-tbls any)) -> any
@@ -1955,12 +1965,19 @@
 (def- xav-ext-leaf-find-byte ((s str) (i i64) (n i64) (b i64)) -> i64
   (cond ((fx>= i n) -1) ((fx= (byte s i) b) i) (t (xav-ext-leaf-find-byte s (fx+ i 1) n b))))
 
-;; Parse one `sym[:ngpr[:gpr|fp|f32|f64[:nfp]]]` entry and insert packed value into `m`.
-(def- xav-ext-leaf-add-one ((tok str) (m map)) -> (pair bool any)
-  (let* ((n (len tok)) (col (xav-ext-leaf-find-byte tok 0 n 58)))
-    (cond
+;; Split a trailing mask `k<M>` (`k` is `:b` or `:p`) off `tok`, searching back from byte `i`: `(rest . mask)`, 0 without one, -1 if bad.
+(def- xav-ext-leaf-split-mask ((tok str) (k str) (i i64)) -> (pair str i64)
+  (cond ((fx< i 0) (cons tok 0)) ((not (fx= (byte tok i) 58)) (xav-ext-leaf-split-mask tok k (fx- i 1)))
+        ((not (string-eq-at tok i k)) (cons tok 0))
+        (t (cons (sub tok 0 i) (if (fx= (fx+ i 2) (len tok)) -1 (xav-ext-leaf-parse-uint tok (fx+ i 2) (len tok) 0 65535))))))
+
+;; Parse one `sym[:ngpr[:gpr|fp|f32|f64[:nfp]]][:bM[:pN]]` or `sym:win64:SLOTS:RET:DIGEST` entry into `m`. A digest may start with `b`.
+(def- xav-ext-leaf-add-one ((tok0 str) (m map)) -> (pair bool any)
+  (let* ((w (xaw-import-tok-p tok0)) (sp (if w (cons tok0 0) (xav-ext-leaf-split-mask tok0 ":p" (fx- (len tok0) 1)))) (sb (if w sp (xav-ext-leaf-split-mask (car sp) ":b" (fx- (len (car sp)) 1))))
+         (tok (car sb)) (bm (if (xav-ext-mask-ok-p (cdr sb) (cdr sp)) (cdr sb) -1)) (n (len tok)) (col (xav-ext-leaf-find-byte tok 0 n 58)))
+    (cond ((fx< bm 0) (cons nil (cat "invalid --allow-extern-leaf :b mask: " tok0)))
       ((fx= n 0) (cons nil "invalid --allow-extern-leaf: empty symbol entry"))
-      ((xaw-import-tok-p tok)
+      (w
        (let ((x (xaw-parse-import tok)))
          (cond ((or (null x) (not (xav-ext-leaf-sym-ok-p (car x)))) (cons nil (cat "invalid --allow-extern-leaf entry: " tok)))
                ((and (has m (car x)) (not (equal (get m (car x)) (cdr x)))) (cons nil (cat "conflicting --allow-extern-leaf spec for: " (car x))))
@@ -1982,30 +1999,13 @@
                ((fx< ng 0) (cons nil (cat "invalid --allow-extern-leaf GPR count (expected 0..16): " tok)))
                ((fx= nf -2) (cons nil (cat "invalid --allow-extern-leaf entry: " tok)))
                ((and (fx>= col3 0) (fx< nf 0)) (cons nil (cat "invalid --allow-extern-leaf FP count (expected 0..8): " tok)))
-               (t (let ((pv (xav-ext-val-pack ng fp-p nf)))
-                    (if (and (has m sym) (not (equal (get m sym) pv)))
-                      (cons nil (cat "conflicting --allow-extern-leaf spec for: " sym))
-                      (cons t (put m sym pv))))))))))
+               (t (let ((pv (xav-ext-val-pack-p (xav-ext-val-pack-b ng fp-p nf bm) (cdr sp))))
+                    (if (and (has m sym) (not (equal (get m sym) pv))) (cons nil (cat "conflicting --allow-extern-leaf spec for: " sym)) (cons t (put m sym pv))))))))))
       ((not (xav-ext-leaf-sym-ok-p tok)) (cons nil (cat "invalid or reserved --allow-extern-leaf symbol: " tok)))
-      (t (let ((pv (xav-ext-val-pack -1 nil -1)))
+      (t (let ((pv (xav-ext-val-pack-p (xav-ext-val-pack-b -1 nil -1 bm) (cdr sp))))
            (if (and (has m tok) (not (equal (get m tok) pv)))
              (cons nil (cat "conflicting --allow-extern-leaf entry for: " tok))
              (cons t (put m tok pv))))))))
-
-;; Parse comma-separated `--allow-extern-leaf <sym[:ngpr[:gpr|fp[:nfp]]],...>` list into `m`.
-(def- xav-parse-allow-extern-loop ((s str) (i i64) (n i64) (m map)) -> (pair bool any)
-  (let* ((c (xav-ext-leaf-find-byte s i n 44))
-         (tok (sub s i (if (fx< c 0) n c)))
-         (r (xav-ext-leaf-add-one tok m)))
-    (cond
-      ((not (car r)) r)
-      ((fx< c 0) r)
-      (t (xav-parse-allow-extern-loop s (fx+ c 1) n (cdr r))))))
-
-(def xav-parse-allow-extern-leaf ((spec str) (cur any)) -> (pair bool any)
-  (if (or (not (stringp spec)) (fx= (len spec) 0))
-    (cons nil "missing or empty value for --allow-extern-leaf")
-    (xav-parse-allow-extern-loop spec 0 (len spec) (if (mapp cur) cur (map)))))
 
 ;; Build `{fn-name -> mc}` outgoing Tier-2 stack-argument word count map for BOTH local `fs-stack` leaves and `ext-m`.
 (def- xav-raw-s-mc-fents-loop ((arch str) (fents list) (allow-fp bool) (m xai-str-int-map)) -> xai-str-int-map

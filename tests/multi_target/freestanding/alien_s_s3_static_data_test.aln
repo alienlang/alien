@@ -1692,8 +1692,10 @@
 (def- s3-scrub-argv ((comp str) (lf-tail str) (more str)) -> (list str)
   (list comp "--call" "xa-fs-s3-scrub-rets" "--args"
         (cat "(((12 (adr-lbl 0 \"xsd_c\") (movz 1 42 0) (ret))) ((\"f\" \"f\" ((\"n\" i64) (\"q\" slice-ro)) nil nil t"
-             lf-tail ")" more ") nil nil (0 0 0 0 0))")))
+             lf-tail ")" more ") nil nil (0 0 0 0 #(#(nil nil nil nil t) nil 0)))")))
 
+;; The pack carries a real static context in slot 4, because a pack can now hold only pointer tables or
+;; extern objects and the scrub runs only when mutable statics exist.
 ;; Section 6l: The return scrub must stop with an internal compiler error on a missing or unknown return type, or when
 ;; functions and leaf records do not pair up. The three positive controls show the same call scrubs only non-result lanes.
 (def- s3-scrub-closed-suite ((comp str)) -> bool (!io !exec)
@@ -1720,7 +1722,7 @@
     (neg "three-lane (values ...)" (cat ty "(values i64 i64 i64) for leaf f") " (values i64 i64 i64)" "")
     (neg "leaf record without a function" cnt " i64" rec)
     (s3-fail "scrub metadata: function without a leaf record is an internal error" (cat "internal compiler error: " cnt)
-      (list comp "--call" "xa-fs-s3-scrub-rets" "--args" "(((4 (ret))) nil nil nil (0 0 0 0 0))"))
+      (list comp "--call" "xa-fs-s3-scrub-rets" "--args" "(((4 (ret))) nil nil nil (0 0 0 0 #(#(nil nil nil nil t) nil 0)))"))
     ;; Frame elision runs first and must not shorten either list, or the scrub would see equal lengths.
     ;; The Windows frame pass and scrub: the same declared lanes and the same errors.
     (let ((win (lambda ((ps str) (lfs str)) -> (list str) (list comp "--call" "xa-fs-s3-scrub-w64" "--args" (cat "(" ps " " lfs " (0 0 0 0 0) nil)"))))

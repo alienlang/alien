@@ -557,7 +557,7 @@
   (if (null ps) (bytes-concat (reverse acc))
     (let* ((chk (null fns)) (ir0 (cdr (car ps))) (lf (car leaves)) (ir (if chk ir0 (xa-fs-mir-x64-relabel ir0 ls nil)))
            (ev (if chk '(ev 1 (win64-v1 helper))
-                 (list 'ev 1 (list 'win64-v1 (list 'sym (nth 1 lf) (null (nth 5 lf))) (list 'sig (xa-fs-leaf-sig-str (nth 2 lf) (nth 6 lf)))
+                 (list 'ev 1 (list 'win64-v1 (list 'sym (nth 1 lf) (null (nth 5 lf))) (list 'sig (xa-fs-leaf-sig-str (nth 2 lf) (nth 6 lf) nil))
                                    (cons 'objs (xa-w64-objs (car fns) ir0)) (cons 'rdata ro))))))
       (xa-w64-mir-ents (cdr ps) (if chk nil (cdr leaves)) (if chk nil (cdr fns)) ls nil
         (cons (bytes-concat (list "(" (xa-ir-sexp-esc (if chk "xa_fs_chkstk" (cat "xfn:" (nth 0 lf)))) " 0 " (str (xa-be-x64-p3-frame-bytes ir0)) " t\n"

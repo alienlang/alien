@@ -2138,13 +2138,15 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
   - **`--allow-wasm-grow`:** On `--target wasm32-none`, permit `(wasm-memory-grow pages)` (`memory.grow 0`, `0..65535` page trap, `-1` on failure); without it `wasm32-none` keeps its zero-`memory.grow` invariant.
   - **`--allow-wasm-atomics`:** On `--target wasm32-none`, emit native WebAssembly Threads `0xFE` linear-memory atomic opcodes (`i32.atomic.load{8,16}_u`, `store{8,16}`, `rmw{8,16}.{add,xchg,cmpxchg}_u`, 32/64-bit forms, `atomic.fence`) plus `+bulk-memory` and `+atomics` target features (linking cleanly with `wasm-ld --shared-memory` without `--no-check-features`) and enable `:atomic` statics on Wasm32 (forwarded to `alien-ir-verify --verify-wasm-fs --allow-wasm-atomics`, which also permits shared linear memory with a declared maximum size). Without it, `wasm32-none` lowers slice/ptr atomics through a non-shared single-threaded fallback with zero `0xFE` opcodes.
   - **`--tsan-atomics`:** On native ELF64 and Mach-O64 `--out-obj` builds (forbidden in `(attrs isr)` leaves, `--out-elf`/`--out-bin`, `wasm32-none`, and on non-escaping stack `(local-buf ...)` slices or subslices; pass a caller-owned slice/ptr or `static-buf` instead), instrument Typed Alien-S atomics and `atomic-fence` with standard C11 ThreadSanitizer ABI hooks (`__tsan_atomic{8,16,32,64}_*` and `__tsan_atomic_thread_fence`, forwarded to `alien-ir-verify --tsan-atomics`). Verification fails closed inside bounded recursion: the external hooks have no certified stack bound. Produces bit-identical output with zero overhead when omitted.
-  - **`--allow-extern-leaf <sym[:ngpr[:gpr|fp[:nfp]]],...>`:** Repeatable opt-in integrator allowlist
+  - **`--allow-extern-leaf <sym[:ngpr[:gpr|fp[:nfp]]][:bM],...>`:** Repeatable opt-in integrator allowlist
     authorizing cross-module `(extern-leaf ...)` symbols under `--verify-ir` (every allowlisted symbol is part
     of the TCB; rejected on hosted non-`--alien-s` targets and `wasm32-none`). `build/alien` snapshots `--file`
     once in memory (zero TOCTOU re-read), cross-checks every source `(extern-leaf ...)` declaration against
     this allowlist (failing closed on any unauthorized symbol, GPR/FP count mismatch, return-class mismatch, or
-    cyclic/empty/over-budget `--quoted-def`), and forwards exact `sym:ngpr:gpr|fp:nfp` specs to
-    `alien-ir-verify --strict-unpriv`.
+    cyclic/empty/over-budget `--quoted-def`), and forwards exact `sym:ngpr:gpr|fp:nfp[:bM[:pN]]` specs to
+    `alien-ir-verify --strict-unpriv`. Bit `i` of `:bM` lets GPR argument `i` be `:borrowed`. `:pN` names those of them that are a
+    `(ptr S)`. `build/alien` adds it, so only a direct `alien-ir-verify` run needs it, and only when another argument follows the
+    pointer. Windows targets take `sym:win64:slots:ret:digest` instead, without a mask.
   - **`--emit-leaf-sigs`:** Opt-in flag (`--out-obj` only, rejected on `wasm32-none`) emitting zero-size hidden
     `xa_leafsig_<emit_sym>_<sha256_16>` link-time ABI companion symbols (`.bss` offset 0 size 0 `STT_NOTYPE`
     `STV_HIDDEN` on ELF64; `N_PEXT` `N_ALT_ENTRY` on Mach-O64) on public `def` leaves for cross-module

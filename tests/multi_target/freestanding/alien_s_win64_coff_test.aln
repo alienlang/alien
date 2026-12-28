@@ -7,7 +7,10 @@
 ;;;      accepted and rejected twins for each rule that has to tell valid code from a violation, and exact stack budgets.
 ;;;   3. Forged objects: headers, code, relocations, unwind records, storage sizes, symbols and linker directives.
 ;;;   4. Policy and command-line rejections.
-;;;   5. Optional live run: links the trap, large-frame and floating-point leaves with a MinGW clang and lld, runs them under
+;;;   5. Struct arrays, field alignment and constant layout queries compile, while pointer tables, external objects, struct
+;;;      pointers, `:borrowed` and checked array access, which have no Win64 lowering or proof yet, are rejected by the
+;;;      compiler and, in a dump, by the verifier.
+;;;   6. Optional live run: links the trap, large-frame and floating-point leaves with a MinGW clang and lld, runs them under
 ;;;      Wine, unwinds real bounds-check traps through structured exception handling, and compares every result with the
 ;;;      Linux build, or with C for leaves that have more than 8 floating-point parameters.
 ;;;      Needs `x86_64-w64-mingw32-clang` (or ALIEN_WIN64_CC), `wine` (or ALIEN_WINE) and `cc` (or CC); prints [SKIP] without
@@ -136,6 +139,43 @@
 ;; Leaves whose first bytes the forged-object tests replace: `xor eax, eax; ret` and `and rax, 0x12345678`.
 (def- code-src () -> str "(def zero ((a i64)) -> i64 (return 0))\n(def mask ((a i64)) -> i64 (return (bit-and a 305419896)))\n")
 
+;; Struct layouts with array fields, nested structs and `:align`, constant queries, scalar fields around the arrays, and slices in
+;; Win64 argument slots 1 and 2, 3 and 4, and 4 and 5 (`r9` and the stack).
+(def- lay-types () -> str
+  (w-lines (list
+    "(struct-layout Pt (x u32) (y u16) (tag u8))"
+    "(struct-layout Rec (hd u64) (key (array i16 6)) (pts (array Pt 3)) (cnt u32 :align 64) (own (ptr Pt mut)) (raw (array u8 9)) (end i32))")))
+(def- lay-src () -> str
+  (w-lines (list (lay-types)
+    "(static-buf pool 320 :align 128 :mut)"
+    "(def q () -> i64 (return (+ (sizeof Rec) (+ (* 1000 (alignof Rec)) (+ (* 1000000 (offsetof Rec end)) (* 1000000000 (+ (* 100 (countof Rec key)) (elem-sizeof Rec pts))))))))"
+    "(def get12 ((s (slice u8))) -> i64 (return (+ (field-get Rec cnt s 0) (field-get Rec end s 0))))"
+    "(def get34 ((a i64) (x f64) (s (slice u8))) -> i64 (return (field-get Rec hd s 64)))"
+    "(def put45 ((a i64) (x f64) (b i64) (s (slice u8 mut)) (v i64)) -> i64 (field-put! Rec cnt s 0 (bit-and v 65535)) (return (field-get Rec cnt s 0)))"
+    ;; An element read through the layout constants and an ordinary checked load.
+    "(def elem ((s (slice u8)) (i i64)) -> i64 (if (>= (bit-and i 255) (countof Rec pts)) (return -1)) (return (load-u32 s (+ (offsetof Rec pts) (* (bit-and i 255) (elem-sizeof Rec pts))))))"
+    "(def stat ((v i64)) -> i64 (field-put! Rec cnt pool 128 (bit-and v 255)) (return (+ (field-get Rec cnt pool 128) (call-leaf put45 v 1.0 2 pool v))))\n")))
+;; `(label source)` for each form with no Win64 lowering or proof, and the text of its rejection.
+(def- lay-bad () -> (list (list str))
+  (let ((no (cat " is not supported on Windows COFF targets")) (t (cat (lay-types) "\n")))
+    (list
+      (list "const-ptr-table" (cat "const-ptr-table" no) "(def f () -> i64 (return 0))\n(const-ptr-table tb ((leaf-addr f)))\n")
+      (list "extern-object" (cat "extern-object" no) "(extern-object g u64 :count 2)\n(def f () -> i64 (return (load-u64 g 0)))\n")
+      (list "link-addr" "is not authorized by --allow-extern-object" "(def f () -> i64 (return (link-addr __end)))\n")
+      (list "link-range" "is not authorized by --allow-extern-object" "(def f () -> i64 (link-range r __lo __hi) (return (len r)))\n")
+      (list "a struct pointer parameter" (cat "a struct pointer (ptr rec)" no) (cat t "(def f ((p (ptr Rec))) -> i64 (return (field-get Rec hd p)))\n"))
+      (list "a struct pointer parameter of a private leaf" (cat "a struct pointer (ptr rec mut)" no) (cat t "(def- g ((a i64) (p (ptr Rec mut))) -> i64 (return a))\n(def f () -> i64 (return 0))\n"))
+      (list "a struct pointer parameter of an import" (cat "a struct pointer (ptr rec)" no) (cat t "(extern-leaf g \"g_sym\" ((p (ptr Rec))) -> i64)\n(def f () -> i64 (return 0))\n"))
+      (list "a :borrowed slice parameter" (cat "a :borrowed parameter" no) "(def f ((s (slice u8) :borrowed)) -> i64 (return (load-u8 s 0)))\n")
+      (list "a :borrowed pointer parameter" (cat "a :borrowed parameter" no) "(def f ((a i64) (p (ptr u32) :borrowed)) -> i64 (return (ptr-load-u32 p 0)))\n")
+      (list "a :borrowed parameter of an import" (cat "a :borrowed parameter" no) "(extern-leaf g ((s (slice u8) :borrowed)) -> i64)\n(def f () -> i64 (return 0))\n")
+      (list "static storage beside an import" (cat "static storage in a module with extern-leaf" no) "(static-i64 cnt 7)\n(extern-leaf g ((a i64)) -> i64)\n(def f ((a i64)) -> i64 (static-set! cnt a) (return (call-leaf g a)))\n")
+      (list "field-at on a slice" (cat "field-at" no) (cat t "(def f ((s (slice u8)) (i i64)) -> i64 (return (field-at Rec key s 0 i)))\n"))
+      (list "field-at on a stack buffer" (cat "field-at" no) (cat t "(def f ((i i64)) -> i64 (local-buf b 256) (return (field-at Rec key b 0 i)))\n"))
+      (list "field-at on static storage" (cat "field-at" no) (cat t "(static-buf b 256 :mut)\n(def f ((i i64)) -> i64 (return (field-at Rec key b 0 i)))\n"))
+      (list "field-at-put!" (cat "field-at-put!" no) (cat t "(def f ((s (slice u8 mut)) (i i64)) -> i64 (field-at-put! Rec key s 0 i 7) (return 0))\n"))
+      (list "field-slice" (cat "field-slice" no) (cat t "(def f ((s (slice u8))) -> i64 (field-slice r Rec raw s 0) (return (load-u8 r 2)))\n")))))
+
 ;; Every v128 shuffle, pack, insert and widening multiply while 18 vectors stay live, so that the lowerings need spills, scratch
 ;; registers and saves of `xmm6` to `xmm15`.
 (def- vec-src () -> str
@@ -209,6 +249,9 @@
   (let* ((h (w-sec o ".text" 0)) (b (w-u32 o (fx+ h 20))) (tx (sub o b (fx+ b (w-u32 o (fx+ h 16)))))) (w-ud2-loop tx (string-find tx (ud2-raw) 0) ext)))
 (def- w-ud2-loop ((tx str) (i i64) (ext bool)) -> bool
   (cond ((fx< i 0) nil) ((or (not ext) (and (fx>= i 5) (fx= (byte tx (fx- i 5)) 232) (fx= (w-u32 tx (fx- i 4)) 0))) t) (t (w-ud2-loop tx (string-find tx (ud2-raw) (fx+ i 1)) ext))))
+;; Dump entry of leaf `fn`.
+(def- w-fn-text ((m str) (fn str)) -> str
+  (let* ((b (string-find m (cat "(\"xfn:" fn "\" 0") 0)) (e (if (fx< b 0) (error (cat "[FAIL] no dump entry for " fn)) (string-find m "\n(\"xfn:" (fx+ b 1))))) (sub m b (if (fx< e 0) (len m) e))))
 ;; Build every fixture at `opt`.
 (def- test-positives ((al str) (irv str) (d str) (opts (list str))) -> bool (!io !fs !exec)
   (if (null opts) t
@@ -221,6 +264,15 @@
       (w-build al irv (f "own") (p "own") opt '("--emit-leaf-sigs") nil)
       (w-build al irv (f "acc") (p "acc") opt nil nil)
       (w-build al irv (f "code") (p "code") opt nil nil)
+      (w-build al irv (f "lay") (p "lay") opt '("--emit-leaf-sigs") nil)
+      (let ((m (read-file (cat (p "lay") ".mir"))))
+        ;; 128 + 1000 * 64 + 1000000 * 92 + 1000000000 * (600 + 8).
+        (w-check (cat "layout constants " opt) (s/contains (w-fn-text m "q") "(4 0 608092064128)"))
+        ;; Pointer and length arrive in `rcx` and `rdx`, in `r8` and `r9`, and in `r9` and the first stack argument.
+        (w-check (cat "slices use the Win64 argument slots " opt)
+          (and (s/contains (w-fn-text m "get12") "(135 0 1 64)") (s/contains (w-fn-text m "get12") "(10 2 68)")
+               (or (s/contains (w-fn-text m "get34") "(1 2 8)") (s/contains (w-fn-text m "get34") "(2 0 8 64)")) (s/contains (w-fn-text m "get34") "(10 9 72)")
+               (s/contains (w-fn-text m "put45") "(1 8 9)") (s/contains (w-fn-text m "put45") "(2 9 4 40)"))))
       (w-build al irv (f "vec") (p "vec") opt nil nil)
       (w-build al irv (f "f32") (p "f32") opt nil nil)
       (w-check (cat "movsd copies of f32 arguments are covered " opt) (or (equal opt "-O1") (s/contains (read-file (cat (p "f32") ".mir")) "\n(94 ")))
@@ -769,6 +821,18 @@
 
 ;; Digest of import `n` in directive text `o`.
 (def- w-dig ((o str) (n str)) -> str (let ((i (fx+ (string-find o (cat "/INCLUDE:xa_leafsig_" n "_") 0) (fx+ 21 (len n))))) (sub o i (fx+ i 16))))
+;; A digest that starts with `b` is not a `:bM` mask, which no Windows import may have.
+(def- test-digest-b ((al str) (irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((src (cat d "/digb.aln")) (o0 (cat d "/digb0.obj")) (base (list al "--alien-s" "--target" "x86-64-windows" "--file" src "--out-obj")) (bad "invalid --allow-extern-leaf entry"))
+    (write-file src "(extern-leaf ext () -> u64)\n(def f () -> i64 (return (call-leaf ext)))\n")
+    (w-ok "compile an import whose digest starts with b" (append base (list o0)))
+    (let* ((g (w-dig (read-file o0) "ext")) (tok (cat "ext:win64:-:i:" g)) (mir (cat d "/digb-O2.mir")) (al1 (lambda ((s str)) -> (list str) (list "--allow-extern-leaf" (cat tok s)))))
+      (w-check "that digest starts with b" (s/starts-with g "b"))
+      (w-each (lambda ((opt str)) (w-build al irv src (cat d "/digb" opt) opt (funcall al1 "") (funcall al1 ""))) '("-O1" "-O2" "-Os"))
+      (w-each (lambda ((m str))
+          (w-fail (cat "verifier rejects " m " after a digest") bad (w-irv irv mir nil (funcall al1 m))) (w-fail (cat "alien rejects " m " after a digest") bad (append base (append (list (cat d "/digb1.obj") "--verify-ir") (funcall al1 m)))))
+        '(":b1" ":b" ":bx" ":b1:p1"))
+      (w-fail "verifier rejects a mask in place of a digest" bad (w-irv irv mir nil '("--allow-extern-leaf" "ext:win64:-:i:b1"))))))
 ;; Import policy: token syntax, slot order, digests, and the companion references of the object.
 (def- test-imports ((al str) (irv str) (d str)) -> bool (!io !fs !exec)
   (let* ((src (cat d "/imp.aln")) (o0 (cat d "/imp0.obj")) (base (list al "--alien-s" "--target" "x86-64-windows" "--allow-fp-simd" "--file" src "--out-obj")))
@@ -791,6 +855,7 @@
         (w-fail "alien rejects 17 slots" "SYM:win64:SLOTS:RET:DIGEST16" (append cli (list (cat "mix_a:win64:iiiiiiiiiiiiiiiii:d:" ga))))
         (w-fail "alien rejects an empty return" "SYM:win64:SLOTS:RET:DIGEST16" (append cli (list (cat "mix_a:win64:idi:-:" ga))))
         (w-fail "alien rejects a count-only entry" "SYM:win64:SLOTS:RET:DIGEST16" (append cli (list "mix_a:2")))
+        (test-digest-b al irv d)
         (w-fail "verifier rejects a count-only entry" "SYM:win64:SLOTS:RET:DIGEST16" (w-irv irv mir nil '("--allow-extern-leaf" "mix_a:2")))))))
 
 ;; An import called with values in `r12` and `r13`, at every level.
@@ -842,8 +907,37 @@
     (w-fail "verifier needs --allow-fp-simd" "allow-fp-simd" (list irv "--target" "x86-64-pc-windows-msvc" "--strict-unpriv" "--air-file" mir))
     (w-fail "verifier needs --allow-static-mut" "allow-static-mut" (list irv "--target" "x86-64-pc-windows-msvc" "--strict-unpriv" "--air-file" (cat d "/stat-O2.mir")))))
 
+;; The verifier rejects dump `m` with `need`.
+(def- w-mir-bad ((irv str) (d str) (label str) (need str) (m str)) -> bool (!io !fs !exec)
+  (let ((f (cat d "/mbad.mir"))) (write-file f m) (w-fail (cat "verifier rejects " label) need (w-irv irv f nil nil))))
+;; Forms with no Win64 lowering or proof: `alien` rejects each source for Windows but accepts all of them that need no flag for
+;; Linux, and the verifier rejects dumps that carry such metadata, labels or signatures.
+(def- test-struct-arrays ((al str) (irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((b0 (list al "--alien-s" "--target" "x86-64-windows" "--allow-static-mut" "--allow-fp-simd" "--out-obj" (cat d "/lb.obj"))) (lin (list al "--alien-s" "--target" "x86-64-none" "--verify-ir" "--allow-static-mut" "--out-obj" (cat d "/lb.o")))
+         (f (cat d "/lb.aln")) (m (read-file (cat d "/lay-O2.mir"))) (mut (cat d "/lb.mir")) (eo (list "--allow-extern-object" "g:16:8")))
+    (w-each (lambda ((r (list str)))
+        (w-src-bad b0 d (cat "Windows rejects " (car r)) (nth 1 r) (nth 2 r))
+        (if (or (s/starts-with (car r) "link-") (s/contains (car r) "import") (equal (car r) "extern-object")) t
+          (progn (write-file f (nth 2 r)) (w-ok (cat "Linux accepts " (car r)) (append lin (list "--file" f))))))
+      (lay-bad))
+    (write-file f (lay-src))
+    (w-fail "over-aligned C struct definitions" "--emit-struct-defs with a field :align is not supported on Windows COFF targets" (append b0 (list "--file" f "--emit-header" (cat d "/lb.h") "--emit-struct-defs")))
+    (w-fail "alien rejects --allow-extern-object" "--allow-extern-object is not supported" (append b0 (append (list "--file" f) eo)))
+    (w-fail "verifier rejects --allow-extern-object" "--allow-extern-object is not supported on a Windows --target" (w-irv irv (cat d "/lay-O2.mir") nil eo))
+    (w-fail "a :b mask of an import" "invalid --allow-extern-leaf entry" (append b0 (list "--file" (cat d "/imp.aln") "--allow-extern-leaf" "mix_a:3:fp:1:b1")))
+    (w-ok "the dump that the next cases change" (w-irv irv (cat d "/lay-O2.mir") nil nil))
+    (w-mir-bad irv d "S3-8a metadata" "s3-8a-meta is not supported in x64-win64-alien-s MIR dumps" (cat (sub m 0 (s/last-index-of m ")")) "\n(s3-8a-meta (ptr-params (\"xfn:get12\" (0 \"Rec\" 128 \"9233a68d3297bd1b\" 0)))))\n"))
+    (w-mir-bad irv d "empty S3-8a metadata" "s3-8a-meta is not supported in x64-win64-alien-s MIR dumps" (cat (sub m 0 (s/last-index-of m ")")) "\n(s3-8a-meta))\n"))
+    (w-mir-bad irv d "a function header with S3-8a rows" "[x64-win64-alien-s MIR]" (w-sub m "(\"xfn:get12\"" ") nil (ev 1" ") (s3-8a-pp (sp (0 1 0))) (ev 1"))
+    (w-mir-bad irv d "a struct pointer in a signature" "[x64-win64-alien-s MIR]" (w-sub m "(\"xfn:elem\"" "slice:u8:ro,i64" "ptr:3:Rec#9233a68d3297bd1b:ro,i64,i64"))
+    (w-mir-bad irv d "a struct pointer without a digest in a signature" "[x64-win64-alien-s MIR]" (w-sub m "(\"xfn:elem\"" "slice:u8:ro,i64" "ptr:Rec:ro,i64,i64"))
+    (w-mir-bad irv d "a :borrowed slice in a signature" "[x64-win64-alien-s MIR]" (w-sub m "(\"xfn:elem\"" "slice:u8:ro" "slice:u8:ro:borrowed"))
+    (w-each (lambda ((l str)) (w-mir-bad irv d (cat "label " l) "" (w-sub m "(\"xfn:stat\"" "\"xsd_pool\"" (cat "\"" l "\"")))) '("xeo_g" "xpt_tb"))
+    (w-fail "an S3-8a dump for Linux under a Windows target" "MIR dump mode does not match the Windows --target"
+      (progn (write-file f (nth 2 (nth 4 (lay-bad)))) (w-ok "emit an S3-8a dump for Linux" (append lin (list "--file" f "--emit-mir" mut))) (w-irv irv mut nil nil)))))
+
 ;;; ============================================================================
-;;; 5. Live run under Wine
+;;; 6. Live run under Wine
 ;;; ============================================================================
 
 ;; Absolute path of the private Wine prefix in temporary directory `d`. Links are followed before "..", as the kernel does:
@@ -997,8 +1091,8 @@
       (lambda ((d0 str)) (let ((d (or (sh/realpath d0) d0)))
         (write-file (cat d "/trap.aln") (trap-src)) (write-file (cat d "/stat.aln") (stat-src)) (write-file (cat d "/imp.aln") (imp-src)) (write-file (cat d "/own.aln") (own-src)) (write-file (cat d "/big.aln") (big-src))
         (write-file (cat d "/acc.aln") (acc-src)) (write-file (cat d "/rec.aln") (rec-src)) (write-file (cat d "/code.aln") (code-src)) (write-file (cat d "/vec.aln") (vec-src))
-        (write-file (cat d "/f32.aln") (f32-src)) (write-file (cat d "/fpn.aln") (fpn-src))
+        (write-file (cat d "/lay.aln") (lay-src)) (write-file (cat d "/f32.aln") (f32-src)) (write-file (cat d "/fpn.aln") (fpn-src))
         (test-positives al irv d '("-O1" "-O2" "-Os"))
-        (test-mir irv d) (test-precision irv d) (test-words irv d) (test-extents irv d) (test-residue irv d) (test-rmw-origin irv d) (test-partial irv d) (test-low32 irv d) (test-flags irv d) (test-fp-slots irv d) (test-frame-bits irv d) (test-names irv d) (test-budget irv d) (test-import-saves irv d) (test-objects irv d) (test-imports al irv d) (test-live-imports al irv d) (test-cli al irv d) (test-prefix al d)
+        (test-mir irv d) (test-precision irv d) (test-words irv d) (test-extents irv d) (test-residue irv d) (test-rmw-origin irv d) (test-partial irv d) (test-low32 irv d) (test-flags irv d) (test-fp-slots irv d) (test-frame-bits irv d) (test-names irv d) (test-budget irv d) (test-import-saves irv d) (test-objects irv d) (test-imports al irv d) (test-live-imports al irv d) (test-cli al irv d) (test-struct-arrays al irv d) (test-prefix al d)
         (print (if (test-live al d) "alien_s_win64_coff_test: ALL PASSED" "alien_s_win64_coff_test: PASSED-WITH-SKIPS"))
         0)))))

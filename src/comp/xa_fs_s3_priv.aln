@@ -1142,12 +1142,13 @@
             (cons (xa-fs-s3-elf-sym24 str-off (if want-loc 2 18) 1 va sz) sym-acc)
             (cons (cat nm (bytes-byte 0)) str-acc) (fx+ cnt 1)))))))
 
-;; Append local `.rodata` object symbols (`shndx = 2`, `STT_OBJECT = 1`, `STB_LOCAL = 0`, `info = 1`) for `--out-elf`.
-(def- xa-fs-s3-elf-ro-syms (ro-ldefs ro-va str-off sym-acc str-acc cnt)
+;; Append local `.rodata`/`.rodata.ptrs` object symbols (`shndx = 2`, or `3` when `both-ro` and `off >= pt-base`) for `--out-elf`.
+(def- xa-fs-s3-elf-ro-syms (ro-ldefs ro-va both-ro pt-base str-off sym-acc str-acc cnt)
   (if (null ro-ldefs) (list str-off sym-acc str-acc cnt)
-    (let* ((s (car ro-ldefs)) (nm (nth 0 s)) (off (nth 2 s)) (sz (nth 3 s)))
-      (xa-fs-s3-elf-ro-syms (cdr ro-ldefs) ro-va (fx+ str-off (fx+ (len nm) 1))
-        (cons (xa-fs-s3-elf-sym24 str-off 1 2 (+ ro-va off) sz) sym-acc)
+    (let* ((s (car ro-ldefs)) (nm (nth 0 s)) (off (nth 2 s)) (sz (nth 3 s))
+           (sh (if (and both-ro (>= off pt-base)) 3 2)))
+      (xa-fs-s3-elf-ro-syms (cdr ro-ldefs) ro-va both-ro pt-base (fx+ str-off (fx+ (len nm) 1))
+        (cons (xa-fs-s3-elf-sym24 str-off 1 sh (+ ro-va off) sz) sym-acc)
         (cons (cat nm (bytes-byte 0)) str-acc) (fx+ cnt 1)))))
 
 ;; Validate full mapped-span 48-bit canonical VA (`--base-addr`) and PA (`--phys-addr`) for single-segment `--out-elf`.
@@ -1449,15 +1450,47 @@
             "(" (str ro-len) " " (xa-ir-sexp-esc ro-sha) " (" (xa-fs-s3-fmt-ro-syms ro-ldefs nil) ")) "
             "(" (xa-fs-s3-fmt-segs segs nil) "))"))))
 
-;; Emit strict-W^X 2-PT_LOAD (RX `.text` + R `.rodata`), 6-section page-aligned `ET_EXEC` (`--out-elf`).
-;; Program headers and file segment payloads are ordered by strictly ascending `p_vaddr`.
-;; Returns `(cons elf-bytes segs-manifest-list)`.
+;; Extract `const-ptr-table` list from `ro-pack`, or `nil` when absent.
+(def xa-fs-s3-ro-pack-pts (ro-pack)
+  (if (and (fx> (xa-list-len ro-pack) 4) (vecp (nth 4 ro-pack))
+           (vecp (vec-ref (nth 4 ro-pack) 0)) (fx> (vec-len (vec-ref (nth 4 ro-pack) 0)) 14))
+    (vec-ref (vec-ref (nth 4 ro-pack) 0) 14)
+    nil))
+
+;; Sum total byte size of all `const-ptr-table` entries in `pts`.
+(def- xa-fs-s3-pts-total-bytes (pts acc)
+  (if (null pts) acc (xa-fs-s3-pts-total-bytes (cdr pts) (+ acc (* (at (car pts) 4) 8)))))
+
+;; Build numeric-only `sym -> ro-offset` map merging `.rodata` numeric offsets with resolved `pt-offs`.
+(def- xa-fs-s3-num-ro-map (ro-off-m pt-offs)
+  (map-fold (lambda (acc k v) (if (numberp v) (put acc k v) acc))
+    (if (mapp pt-offs) pt-offs (map)) ro-off-m))
+
+;; Append `const-ptr-table` local symbol records `(xpt_lbl 'data pt-off sz 'obj)` onto `ro-ldefs`.
+(def- xa-fs-s3-pts-ro-ldefs (pts pt-offs acc)
+  (if (null pts) (reverse acc)
+    (let* ((pt (car pts)) (lbl (at pt 1)))
+      (xa-fs-s3-pts-ro-ldefs (cdr pts) pt-offs (cons (list lbl 'data (get pt-offs lbl) (* (at pt 4) 8) 'obj) acc)))))
+
+;; Emit strict-W^X 2-PT_LOAD (RX `.text` + R `.rodata`/`.rodata.ptrs`), page-aligned `ET_EXEC` (`--out-elf`).
+;; Resolves `const-ptr-table` entries directly to exact 64-bit VAs with ZERO relocations.
+;; Returns `(list elf-bytes segs-manifest-list ro-bytes-final ro-ldefs-final)`.
 (def xa-fs-s3-build-elf-multiseg (is-x64 full-ir exp-sz layout oob-off leaf-align ro-pack base-opt phys-opt ro-opt ro-phys-opt entry-off)
-  (let* ((ro-bytes (nth 0 ro-pack)) (ro-ldefs (nth 1 ro-pack)) (ro-off-m (nth 2 ro-pack))
-         (ro-len (len ro-bytes))
+  (let* ((ro0-bytes (nth 0 ro-pack)) (ro0-ldefs (nth 1 ro-pack)) (ro0-off-m (nth 2 ro-pack))
+         (ro0-len (len ro0-bytes))
+         (pts (xa-fs-s3-ro-pack-pts ro-pack))
+         (has-pts (pairp pts))
+         (pt-pad (if (or (not has-pts) (fx= ro0-len 0)) 0 (fx- (xa-air-rt-s-align-up ro0-len 8) ro0-len)))
+         (pt-base (fx+ ro0-len pt-pad))
+         (pt-len (if has-pts (xa-fs-s3-pts-total-bytes pts 0) 0))
+         (ro-len (if has-pts (fx+ pt-base pt-len) ro0-len))
          (segs (xa-fs-s3-validate-elf-segs base-opt phys-opt ro-opt ro-phys-opt exp-sz ro-len entry-off is-x64))
          (t-va (nth 0 segs)) (t-pa (nth 1 segs)) (t-map (nth 2 segs))
          (r-va (nth 3 segs)) (r-pa (nth 4 segs)) (r-map (nth 5 segs))
+         (pt-res (if has-pts (xa-fs-s3-resolve-ptrs-for-elf pts layout ro0-off-m t-va r-va pt-base) nil))
+         (ro-bytes (if has-pts (bytes-concat (list ro0-bytes (xa-obj-elf-zeros-str pt-pad) (car pt-res))) ro0-bytes))
+         (ro-ldefs (if has-pts (xa-append-fast ro0-ldefs (xa-fs-s3-pts-ro-ldefs pts (cdr pt-res) nil)) ro0-ldefs))
+         (ro-off-m (if has-pts (xa-fs-s3-num-ro-map ro0-off-m (cdr pt-res)) ro0-off-m))
          (text-bytes (xa-fs-s3-enc-elf-text full-ir exp-sz is-x64 (- r-va t-va) ro-off-m))
          (e-machine (if is-x64 62 183))
          (entry-va (+ t-va entry-off))
@@ -1467,51 +1500,75 @@
          (r-off (if t-first (fx+ 4096 t-map) 4096))
          (seg-end (if t-first (fx+ r-off ro-len) (fx+ t-off exp-sz)))
          (mid-pad (if t-first (fx- r-off (fx+ t-off exp-sz)) (fx- t-off (fx+ r-off ro-len))))
-         (s0 (list (xa-fs-s3-elf-sym24 0 0 0 0 0)
-                   (xa-fs-s3-elf-sym24 0 3 1 t-va 0)
-                   (xa-fs-s3-elf-sym24 0 3 2 r-va 0)))
+         (both-ro (and has-pts (fx> ro0-len 0)))
+         (s0 (if both-ro
+               (list (xa-fs-s3-elf-sym24 0 0 0 0 0)
+                     (xa-fs-s3-elf-sym24 0 3 1 t-va 0)
+                     (xa-fs-s3-elf-sym24 0 3 2 r-va 0)
+                     (xa-fs-s3-elf-sym24 0 3 3 (+ r-va pt-base) 0))
+               (list (xa-fs-s3-elf-sym24 0 0 0 0 0)
+                     (xa-fs-s3-elf-sym24 0 3 1 t-va 0)
+                     (xa-fs-s3-elf-sym24 0 3 2 r-va 0))))
+         (base-cnt (if both-ro 4 3))
          (has-lo (not (null oob-off)))
          (str0 (if has-lo (list (cat "rt_prim_oob" (bytes-byte 0)) (bytes-byte 0)) (list (bytes-byte 0))))
          (s1 (if has-lo (cons (xa-fs-s3-elf-sym24 1 2 1 (+ t-va oob-off) oob-sz) (reverse s0)) (reverse s0)))
-         (ls (xa-fs-s3-elf-exec-syms layout t-va t (if has-lo 13 1) s1 str0 (if has-lo 4 3)))
-         (rs (xa-fs-s3-elf-ro-syms ro-ldefs r-va (nth 0 ls) (nth 1 ls) (nth 2 ls) (nth 3 ls)))
+         (ls (xa-fs-s3-elf-exec-syms layout t-va t (if has-lo 13 1) s1 str0 (if has-lo (fx+ base-cnt 1) base-cnt)))
+         (rs (xa-fs-s3-elf-ro-syms ro-ldefs r-va both-ro pt-base (nth 0 ls) (nth 1 ls) (nth 2 ls) (nth 3 ls)))
          (first-glob (nth 3 rs))
          (gs (xa-fs-s3-elf-exec-syms layout t-va nil (nth 0 rs) (nth 1 rs) (nth 2 rs) 0))
          (sym-str (bytes-concat (reverse (nth 1 gs))))
          (str-str (bytes-concat (reverse (nth 2 gs))))
-         (shstr (bytes-concat (list (bytes-byte 0) ".text" (bytes-byte 0) ".rodata" (bytes-byte 0)
-                                    ".symtab" (bytes-byte 0) ".strtab" (bytes-byte 0) ".shstrtab" (bytes-byte 0))))
+         (ro-sec-nm (if (and has-pts (fx= ro0-len 0)) ".rodata.ptrs" ".rodata"))
+         (shstr (if both-ro
+                  (bytes-concat (list (bytes-byte 0) ".text" (bytes-byte 0) ".rodata" (bytes-byte 0) ".rodata.ptrs" (bytes-byte 0)
+                                      ".symtab" (bytes-byte 0) ".strtab" (bytes-byte 0) ".shstrtab" (bytes-byte 0)))
+                  (bytes-concat (list (bytes-byte 0) ".text" (bytes-byte 0) ro-sec-nm (bytes-byte 0)
+                                      ".symtab" (bytes-byte 0) ".strtab" (bytes-byte 0) ".shstrtab" (bytes-byte 0)))))
          (sym-off (xa-obj-elf-align seg-end 8))
          (pad-sym (fx- sym-off seg-end))
          (str-off (fx+ sym-off (len sym-str)))
          (shstr-off (fx+ str-off (len str-str)))
          (shdr-off (xa-obj-elf-align (fx+ shstr-off (len shstr)) 8))
          (pad-shdr (fx- shdr-off (fx+ shstr-off (len shstr))))
+         (nsh (if both-ro 7 6))
+         (shs-ix (if both-ro 6 5))
          (ehdr (bytes-concat (list
                  (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (bytes-byte 0)
                  (xa-fs-s3-u64-le 0) (xa-fs-s3-u16-le 2) (xa-fs-s3-u16-le e-machine) (bytes-u32 1)
                  (xa-fs-s3-u64-le entry-va) (xa-fs-s3-u64-le 64) (xa-fs-s3-u64-le shdr-off) (bytes-u32 0)
-                 (xa-fs-s3-u16-le 64) (xa-fs-s3-u16-le 56) (xa-fs-s3-u16-le 2) (xa-fs-s3-u16-le 64) (xa-fs-s3-u16-le 6) (xa-fs-s3-u16-le 5))))
+                 (xa-fs-s3-u16-le 64) (xa-fs-s3-u16-le 56) (xa-fs-s3-u16-le 2) (xa-fs-s3-u16-le 64) (xa-fs-s3-u16-le nsh) (xa-fs-s3-u16-le shs-ix))))
          (ph-t (xa-fs-s3-elf-phdr56 5 t-off t-va t-pa exp-sz exp-sz))
          (ph-r (xa-fs-s3-elf-phdr56 4 r-off r-va r-pa ro-len ro-len))
          (phdrs (if t-first (cat ph-t ph-r) (cat ph-r ph-t)))
-         (shdrs (bytes-concat (list
-                  (xa-fs-s3-elf-shdr64 0 0 0 0 0 0 0 0 0 0)
-                  (xa-fs-s3-elf-shdr64 1 1 6 t-va t-off exp-sz 0 0 leaf-align 0)
-                  (xa-fs-s3-elf-shdr64 7 1 2 r-va r-off ro-len 0 0 8 0)
-                  (xa-fs-s3-elf-shdr64 15 2 0 0 sym-off (len sym-str) 4 first-glob 8 24)
-                  (xa-fs-s3-elf-shdr64 23 3 0 0 str-off (len str-str) 0 0 1 0)
-                  (xa-fs-s3-elf-shdr64 31 3 0 0 shstr-off (len shstr) 0 0 1 0))))
+         (shdrs
+           (if both-ro
+             (bytes-concat (list
+               (xa-fs-s3-elf-shdr64 0 0 0 0 0 0 0 0 0 0)
+               (xa-fs-s3-elf-shdr64 1 1 6 t-va t-off exp-sz 0 0 leaf-align 0)
+               (xa-fs-s3-elf-shdr64 7 1 2 r-va r-off ro0-len 0 0 8 0)
+               (xa-fs-s3-elf-shdr64 15 1 2 (+ r-va pt-base) (fx+ r-off pt-base) pt-len 0 0 8 0)
+               (xa-fs-s3-elf-shdr64 28 2 0 0 sym-off (len sym-str) 5 first-glob 8 24)
+               (xa-fs-s3-elf-shdr64 36 3 0 0 str-off (len str-str) 0 0 1 0)
+               (xa-fs-s3-elf-shdr64 44 3 0 0 shstr-off (len shstr) 0 0 1 0)))
+             (let ((sym-no (fx+ 8 (len ro-sec-nm))))
+               (bytes-concat (list
+                 (xa-fs-s3-elf-shdr64 0 0 0 0 0 0 0 0 0 0)
+                 (xa-fs-s3-elf-shdr64 1 1 6 t-va t-off exp-sz 0 0 leaf-align 0)
+                 (xa-fs-s3-elf-shdr64 7 1 2 r-va r-off ro-len 0 0 8 0)
+                 (xa-fs-s3-elf-shdr64 sym-no 2 0 0 sym-off (len sym-str) 4 first-glob 8 24)
+                 (xa-fs-s3-elf-shdr64 (fx+ sym-no 8) 3 0 0 str-off (len str-str) 0 0 1 0)
+                 (xa-fs-s3-elf-shdr64 (fx+ sym-no 16) 3 0 0 shstr-off (len shstr) 0 0 1 0))))))
          (seg-man (if t-first (list (list 5 t-va t-pa exp-sz exp-sz) (list 4 r-va r-pa ro-len ro-len))
                     (list (list 4 r-va r-pa ro-len ro-len) (list 5 t-va t-pa exp-sz exp-sz)))))
-    (cons
+    (list
       (bytes-concat (list ehdr phdrs (xa-obj-elf-zeros-str (fx- 4096 176))
                           (if t-first text-bytes ro-bytes)
                           (xa-obj-elf-zeros-str mid-pad)
                           (if t-first ro-bytes text-bytes)
                           (xa-obj-elf-zeros-str pad-sym) sym-str str-str shstr
                           (xa-obj-elf-zeros-str pad-shdr) shdrs))
-      seg-man)))
+      seg-man ro-bytes ro-ldefs)))
 
 ;; Hoist one `(extern-blob sym)` reference into function-entry `.rodata` base/ptr/len bindings.
 (def xa-fs-s3-hoist-extern-blob (sym-tok ctbl env fs binds seen)

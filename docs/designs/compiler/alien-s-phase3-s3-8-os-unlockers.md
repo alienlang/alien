@@ -199,8 +199,9 @@ The capstone kernel header declares 20 shared objects, such as `doms` and `g_tic
   `__bss_end`. It traps if `hi < lo`.
 - **Permission:** each name must appear in `--allow-extern-object <sym:size:align[:mut],...>`. The verifier takes that
   list from its own command line and never from the source file.
-- **Size agreement:** the importer references a hidden companion `xa_dsig_<sym>_<hash>` over size, alignment, and
-  layout digest. A definer with a different layout fails to link. Linker-script symbols have no companion; they are
+- **Size agreement:** the importer references a hidden companion `xa_dsig_<sym>_<hash>` over size, alignment, layout
+  digest, and access, through an unreachable branch that no linker may discard. A definer with a different layout fails to
+  link, and so does a `mut` importer of an object exported without `:mut`. Linker-script symbols have no companion; they are
   trusted, and so must be listed explicitly.
 - **Mixing statics with separate objects:** a module with static storage may call an `extern-leaf` and pass it a
   static slice only through a `:borrowed` parameter. All other uses stay rejected. Kernel builds that compile their
@@ -1021,7 +1022,8 @@ S3-8b to S3-8d. The S3-8a accessors extract as slice accesses.
 Each sub-wave has one primary suite under `tests/multi_target/freestanding/` (proposed), wired into
 [`tools/xa_run_tests.aln`](../../../tools/xa_run_tests.aln):
 
-- `alien_s_s3_struct_array_test.aln`
+- `alien_s_s3_struct_array_test.aln`, with `alien_s_s3_struct_array_flow_test.aln` and `alien_s_s3_struct_array_fuzz_test.aln`
+  for the [verifier's abstract domain](alien-s-struct-array-verifier-domain.md)
 - `alien_s_s3_trap_entry_test.aln`
 - `alien_s_s3_stack_pivot_test.aln`
 - `alien_s_s3_fpu_state_test.aln`

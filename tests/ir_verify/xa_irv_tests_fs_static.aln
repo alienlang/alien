@@ -648,7 +648,10 @@
          (m (lambda ((nm str) (body str) (want str)) -> list
               (list nm (xav-sd-xm (list g (list "f" "t" (cat "(15 0 'xsd_b') (163 2 2) " body " (1 2 0) (9 'xfn:g') (163 0 0) (21)"))) b) ok want)))
          (x (lambda ((nm str) (disp str) (want str)) -> list
-              (list nm (xav-sd-x1 (cat "(15 0 'xsd_b') (15 1 'xsd_b') (10 7 2) (140 'ge' 0) (141 0) (40 6 1 0 " disp ") (163 0 0) (163 1 1) (21)") b) ok want))))
+              (list nm (xav-sd-x1 (cat "(15 0 'xsd_b') (15 1 'xsd_b') (10 7 2) (140 'ge' 0) (141 0) (40 6 1 0 " disp ") (163 0 0) (163 1 1) (21)") b) ok want)))
+         ;; Arithmetic between the halves: the low byte is no longer 0 or 1, and reads 250 bytes past a 2-byte buffer.
+         (y (lambda ((nm str) (op str)) -> list
+              (list nm (xav-sd-x1 (cat "(15 0 'xsd_buf') (10 7 0) (140 'e' 0) " op " (141 0) (15 1 'xsd_buf') (23 1 0) (38 0 1 0) (163 1 1) (21)") "('xsd_buf' '.bss' 2 1 (buf rw zero (off 0) (sym 'buf')))") ok "unknown row or offset"))))
     (list
       (funcall m "sd-setcc-pair-pos" "(10 7 2) (140 'ge' 0) (141 0)" "")
       (funcall m "sd-setcc-join-pos" "(28 7 7) (6 'ne' 2) (163 0 0) (0 2) (10 7 2) (140 'ge' 0) (141 0)" "")
@@ -661,9 +664,26 @@
       (funcall m "sd-setcc-rewrite-between-neg" "(10 7 2) (140 'ge' 0) (15 0 'xsd_b') (141 0)" bad)
       (funcall m "sd-setcc-jump-between-neg" "(10 7 2) (6 'l' 3) (140 'ge' 0) (0 3) (141 0)" bad)
       (funcall m "sd-setcc-repoint-neg" "(10 7 2) (140 'ge' 0) (141 0) (28 7 7) (6 'ne' 2) (15 0 'xsd_b') (0 2)" bad)
+      (funcall y "sd-setcc-then-add-neg" "(11 0 250)") (funcall y "sd-setcc-then-sub-neg" "(12 0 6)") (funcall y "sd-setcc-then-lea-neg" "(14 0 0 250)")
       (funcall x "sd-setcc-index-pos" "14" "")
       (funcall x "sd-setcc-index-low-neg" "-1" "provably inside [0, ")
       (funcall x "sd-setcc-index-oob-neg" "15" "provably inside [0, "))))
+
+;; An atomic store or fence hook returns nothing, so register 0 may still hold a static pointer after it. A load hook replaces it.
+(def- xav-sd-cases-hooks () -> list
+  (let* ((ok (xav-sd-ok)) (b (xav-sd-rb)) (bad "caller-saved register 0")
+         (x (lambda ((nm str) (hook str) (tail str) (want str)) -> list
+              (list nm (xav-sd-x1 (cat "(12 4 8) (15 0 'xsd_b') (1 7 0) (163 6 6) (4 2 3) (9 '__tsan_atomic" hook "') (11 4 8) (163 7 7) " tail) b) ok want)))
+         (a (lambda ((nm str) (hook str) (tail str) (want str)) -> list
+              (list nm (xav-sd-a1 (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 'xsd_b') (movz 1 0 0) (movz 2 3 0) (bl '__tsan_atomic" hook "') (ldp-post 29 30 31 2) " tail) b) ok want))))
+    (list
+      (funcall x "sd-hook-store8-neg" "8_store" "(21)" bad) (funcall x "sd-hook-store16-neg" "16_store" "(21)" bad)
+      (funcall x "sd-hook-store32-neg" "32_store" "(21)" bad) (funcall x "sd-hook-store64-neg" "64_store" "(21)" bad)
+      (funcall a "sd-hook-store8-a64-neg" "8_store" "(ret)" bad) (funcall a "sd-hook-store16-a64-neg" "16_store" "(ret)" bad)
+      (funcall a "sd-hook-store32-a64-neg" "32_store" "(ret)" bad) (funcall a "sd-hook-store64-a64-neg" "64_store" "(ret)" bad)
+      (funcall x "sd-hook-store-deref-neg" "64_store" "(2 0 0 4096) (21)" "unknown row or offset")
+      (funcall x "sd-hook-store-pos" "64_store" "(163 0 0) (21)" "") (funcall a "sd-hook-store-a64-pos" "64_store" "(movz 0 0 0) (ret)" "")
+      (funcall x "sd-hook-load-pos" "64_load" "(21)" "") (funcall a "sd-hook-load-a64-pos" "64_load" "(ret)" ""))))
 
 ;; Multi-value `raw-mv` return-lane and FP-only return scrub/leak regressions on x86-64 (`rax`/`rdx`) and
 ;; AArch64 (`x0`/`x1`): clean overwritten return lanes pass without bogus scrubs, while direct leaks, interprocedural
@@ -714,6 +734,41 @@
       (list "sd-fp-x64-leak-rax" (xav-sd-x1 "(15 0 'xsd_c') (95 0 0 0) (21)" c) ok "caller-saved register 0")
       (list "sd-fp-x64-scrub-rax-pos" (xav-sd-x1 "(15 0 'xsd_c') (95 0 0 0) (163 0 0) (21)" c) ok ""))))
 
+;; Register 31 is the stack pointer as the destination of an address load or a logical immediate, so a static pointer may not
+;; count as still in its slot after one. As a source of a logical immediate it is the zero register.
+(def- xav-sd-cases-sp31 () -> list
+  (let* ((ok (xav-sd-ok)) (b (xav-sd-rb))
+         (f (lambda ((nm str) (i str) (want str)) -> list
+              (list (cat "sd-a64-sp31-" nm)
+                (xav-sd-a1 (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (adr-lbl 9 'xsd_b') (str-x 9 31 0) " i " (ldr-x 9 31 0) (ldr-x 0 9 8) (movz 9 0 0) (movz 5 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)") b) ok want))))
+    (append
+      (list (funcall f "adr-lbl" "(adr-lbl 31 'xsd_b')" "f@6: unsupported use of the stack pointer by adr-lbl") (funcall f "adr-lbl-pos" "(adr-lbl 5 'xsd_b')" "")
+            (funcall f "unknown-op" "(unknown-op 5 31)" "unsupported use of the stack pointer by unknown-op")
+            (funcall f "shift-by-31-pos" "(sbfm 5 5 31 31) (add-r-lsr 5 5 31 31) (tbz 5 31 7) (lbl 7)" "") (funcall f "compare-pos" "(cmp-sp 31 5) (cmn-i 31 16)" ""))
+      (xav-list-fold (lambda ((a list) op) -> list
+          (append a (list (funcall f op (cat "(" op " 31 5 0 7)") (cat "unsupported use of the stack pointer by " op)) (funcall f (cat op "-pos") (cat "(" op " 5 31 0 7)") ""))))
+        nil '("and-bm" "orr-bm" "eor-bm" "and-bm0" "orr-bm0" "eor-bm0")))))
+;; A read-modify-write carries bits of a spilled static address into the bytes after its slot, at a known and at an unknown
+;; frame offset, and also when the next slot holds a frame address. A plain store does not.
+(def- xav-sd-cases-carry () -> list
+  (let* ((ok (xav-sd-ok)) (b (xav-sd-rb)) (u "access through a static-derived pointer with unknown row or offset")
+         (f (lambda ((nm str) (nxt str) (i str) (want str)) -> list
+              (list (cat "sd-carry-" nm) (xav-sd-x1 (cat "(12 4 56) (15 0 'xsd_b') (14 1 4 0) (3 1 8 0) " nxt " (4 0 0) " i " (2 0 4 16) (2 0 0 4000) (163 0 0) (11 4 56) (21)") b) ok want)))
+         (g (lambda ((nm str) (i str) (want str)) -> list
+              (list (cat "sd-a64-carry-" nm) (xav-sd-a1 (cat "(sub-i 31 31 32) (adr-lbl 9 'xsd_b') (str-x 9 31 8) (str-x 31 31 16) (add-ext 3 31 1) " i " (ldr-x 0 31 16) (movz 9 0 0) (ldr-x 0 0 4000) (movz 0 0 0) (add-i 31 31 32) (ret)") b) ok want))))
+    (list
+      (funcall f "known-int" "(142 1 16 5)" "(190 1 0 0 12 23)" u) (funcall f "known-frame-address" "(3 1 16 1)" "(190 1 0 0 12 23)" u) (funcall f "known-frame-address-xadd" "(3 1 16 1)" "(72 1 12 0)" u)
+      (funcall f "unknown-int" "(142 1 16 5)" "(190 1 7 0 0 23)" u) (funcall f "unknown-frame-address" "(3 1 16 1)" "(190 1 7 0 0 23)" u) (funcall f "unknown-xadd" "(142 1 16 5) (23 1 7)" "(72 1 0 0)" u)
+      (funcall f "known-store-pos" "(142 1 16 5)" "(3 1 16 0)" "") (funcall f "unknown-store-pos" "(142 1 16 5)" "(188 1 7 0 0)" "")
+      (funcall g "unknown-ldadd" "(movz 0 0 0) (ldaddal-x 0 0 3)" u) (funcall g "unknown-store-pos" "(movz 0 0 0) (str-x 0 3 0)" ""))))
+;; An AArch64 compare-and-swap that succeeds leaves the compare register as it was, so an address stays in it.
+(def- xav-sd-cases-cas () -> list
+  (xav-list-fold (lambda ((a list) op) -> list
+      (append a (list (list (cat "sd-a64-cas-keeps-address-" op) (xav-sd-a1 (cat "(adr-lbl 2 'xsd_b') (movz 1 0 0) (" op " 2 1 0) (ret)") (xav-sd-rb)) (xav-sd-ok) "caller-saved register 2")
+                      (list (cat "sd-a64-cas-scrubbed-pos-" op) (xav-sd-a1 (cat "(adr-lbl 2 'xsd_b') (movz 1 0 0) (" op " 2 1 0) (movz 2 0 0) (ret)") (xav-sd-rb)) (xav-sd-ok) "")
+                      (list (cat "sd-a64-cas-number-pos-" op) (xav-sd-a1 (cat "(movz 2 7 0) (movz 1 0 0) (" op " 2 1 0) (ret)") (xav-sd-rb)) (xav-sd-ok) ""))))
+    nil '("casal-x" "casa-x" "casl-x" "cas-x")))
+
 ;; A `lock cmpxchg` whose compare succeeds leaves `rax` unchanged, and an 8/16-bit `xadd`/`xchg` keeps the upper bits of its
 ;; operand register, so a static address in that register survives, also in a private callee.
 (def- xav-sd-cases-rmw () -> list
@@ -740,13 +795,112 @@
               (one "sd-subword-rmw-int-pos-" op (cat "(4 0 5) " i "7 0 0) (21)") "")
               (two "sd-subword-rmw-callee-arg-" op (cat "(23 2 6) (1 0 7) " i "2 0 0) (21)") arg esc)))))
         nil '(440 441 442 443)))))
+;; `lidt` (430) and `lgdt` (431) copy 10 bytes to a system register: no spilled static or frame address may be among them.
+(def- xav-sd-cases-desc () -> list
+  (let ((c (xav-sd-rc)) (ok (xav-sd-ok)) (w "static- or frame-derived pointer in a descriptor loaded into a system register"))
+    (list
+      (list "sd-desc-static-base" (xav-sd-x1 "(12 4 24) (15 1 'xsd_c') (3 4 2 1) (14 0 4 0) (430 0) (163 1 1) (11 4 24) (21)" c) ok w)
+      (list "sd-desc-static-last-byte" (xav-sd-x1 "(12 4 24) (15 1 'xsd_c') (3 4 9 1) (14 0 4 0) (431 0) (163 1 1) (11 4 24) (21)" c) ok w)
+      (list "sd-desc-static-first-byte" (xav-sd-x1 "(12 4 24) (15 1 'xsd_c') (3 4 0 1) (14 0 4 7) (430 0) (163 1 1) (11 4 24) (21)" c) ok w)
+      (list "sd-desc-static-residue" (xav-sd-x1 "(12 4 24) (15 1 'xsd_c') (3 4 0 1) (144 4 0 2) (431 4) (163 1 1) (11 4 24) (21)" c) ok w)
+      (list "sd-desc-frame-base" (xav-sd-x1 "(12 4 24) (14 1 4 8) (3 4 2 1) (14 0 4 0) (430 0) (11 4 24) (21)" c) ok w)
+      (list "sd-desc-unknown-offset" (xav-sd-x1 "(12 4 24) (15 1 'xsd_c') (3 4 16 1) (14 0 4 0) (23 0 6) (431 0) (163 1 1) (11 4 24) (21)" c) ok w)
+      (list "sd-desc-static-row-end" (xav-sd-x1 "(15 0 'xsd_c') (430 0) (163 0 0) (21)" c) ok "is not provably inside")
+      (list "sd-desc-between-spills-pos" (xav-sd-x1 "(12 4 40) (15 1 'xsd_c') (3 4 0 1) (3 4 18 1) (3 4 10 2) (14 0 4 8) (430 0) (163 1 1) (11 4 40) (21)" c) ok "")
+      (list "sd-desc-cleared-spill-pos" (xav-sd-x1 "(12 4 24) (15 1 'xsd_c') (3 4 0 1) (3 4 0 2) (431 4) (163 1 1) (11 4 24) (21)" c) ok "")
+      (list "sd-desc-in-static-pos" (xav-sd-x1 "(15 0 'xsd_b') (430 0) (163 0 0) (21)" (xav-sd-rb)) ok ""))))
+;; `ldmxcsr` (477) does the same with 4 bytes.
+(def- xav-sd-cases-mxcsr () -> list
+  (let ((c (xav-sd-rc)) (ok (xav-sd-ok)) (w "static- or frame-derived pointer in a word loaded into MXCSR"))
+    (list
+      (list "sd-mxcsr-static-low" (xav-sd-x1 "(12 4 24) (15 1 'xsd_c') (3 4 0 1) (477 4 0) (163 1 1) (11 4 24) (21)" c) ok w)
+      (list "sd-mxcsr-static-high" (xav-sd-x1 "(12 4 24) (15 1 'xsd_c') (3 4 0 1) (477 4 4) (163 1 1) (11 4 24) (21)" c) ok w)
+      (list "sd-mxcsr-static-residue" (xav-sd-x1 "(12 4 24) (15 1 'xsd_c') (3 4 0 1) (144 4 0 2) (477 4 0) (163 1 1) (11 4 24) (21)" c) ok w)
+      (list "sd-mxcsr-frame-base" (xav-sd-x1 "(12 4 24) (14 1 4 8) (3 4 0 1) (477 4 0) (11 4 24) (21)" c) ok w)
+      (list "sd-mxcsr-unknown-offset" (xav-sd-x1 "(12 4 24) (15 1 'xsd_c') (3 4 16 1) (14 0 4 0) (23 0 6) (477 0 0) (163 1 1) (11 4 24) (21)" c) ok w)
+      (list "sd-mxcsr-static-row-end" (xav-sd-x1 "(15 0 'xsd_c') (477 0 6) (163 0 0) (21)" c) ok "is not provably inside")
+      (list "sd-mxcsr-beside-spill-pos" (xav-sd-x1 "(12 4 24) (15 1 'xsd_c') (3 4 0 1) (3 4 8 2) (477 4 8) (477 4 12) (163 1 1) (11 4 24) (21)" c) ok "")
+      (list "sd-mxcsr-in-static-pos" (xav-sd-x1 "(15 0 'xsd_b') (477 0 4) (476 0 8) (163 0 0) (21)" (xav-sd-rb)) ok ""))))
+
+;; Allowlist for the external-leaf cases: `e0`, `e1`, `e2`, `e7`, and `e9` take that many integers, `ed` returns an FP number, `eb`
+;; takes a `:borrowed` slice, `ep` a `:borrowed` struct pointer and a number, and `eu` and `ev` (`:borrowed` slice) declare no argument count.
+(def- xav-sd-ext () -> vec
+  (let ((p (lambda ((n i64) (fp bool) (b i64) (o i64)) -> i64 (xav-ext-val-pack-p (xav-ext-val-pack-b n fp 0 b) o))))
+    (vec t t nil "x86-64-none" t nil nil nil nil
+      (put (put (put (put (put (put (put (put (put (put (map) "e0" (funcall p 0 nil 0 0)) "e1" (funcall p 1 nil 0 0)) "e2" (funcall p 2 nil 0 0)) "e7" (funcall p 7 nil 0 0))
+        "e9" (funcall p 9 nil 0 0)) "ed" (funcall p 0 t 0 0)) "eb" (funcall p 2 nil 1 0)) "ep" (funcall p 2 nil 1 1)) "eu" (funcall p -1 nil 0 0)) "ev" (funcall p -1 nil 1 0)))))
+;; A static address that stays in a register or spill slot which an allowlisted leaf doesn't read is not passed to it, but it
+;; stays tainted. One in an argument is passed, and so is any for a leaf without a declared count or outside the allowlist.
+(def- xav-sd-cases-ext-x64 () -> list
+  (let ((ok (xav-sd-ext)) (c (xav-sd-rc)) (b (xav-sd-rb)) (nb "static-derived pointer passed in non-:borrowed argument to extern-leaf ") (un "unknown or indirect callee")
+        (sp (lambda ((s str)) -> str (cat "(12 4 24) (15 3 'xsd_b') (3 4 " s " (11 4 24) (21)"))))
+    (list
+      (list "sd-ext-left-in-rax-pos" (xav-sd-x1 "(15 0 'xsd_c') (1 3 0) (4 7 1) (9 'e1') (3 3 0 0) (21)" c) ok "")
+      (list "sd-ext-read-before-pos" (xav-sd-x1 "(15 1 'xsd_c') (2 3 1 0) (1 7 3) (9 'e1') (163 1 1) (21)" c) ok "")
+      (list "sd-ext-left-at-ret" (xav-sd-x1 "(15 1 'xsd_c') (4 7 1) (9 'e1') (21)" c) ok "caller-saved register 1")
+      (list "sd-ext-left-used" (xav-sd-x1 "(15 1 'xsd_c') (4 7 1) (9 'e1') (2 0 1 0) (163 1 1) (21)" c) ok "unknown row or offset")
+      (list "sd-ext-fp-keeps-rax" (xav-sd-x1 "(15 0 'xsd_c') (9 'ed') (21)" c) ok "caller-saved register 0")
+      (list "sd-ext-arg0" (xav-sd-x1 "(15 7 'xsd_c') (9 'e1') (163 7 7) (21)" c) ok (cat nb "e1"))
+      (list "sd-ext-arg1" (xav-sd-x1 "(15 6 'xsd_c') (4 7 1) (9 'e2') (163 6 6) (21)" c) ok (cat nb "e2"))
+      (list "sd-ext-arg-derived" (xav-sd-x1 "(15 0 'xsd_c') (14 7 0 4) (9 'e1') (163 7 7) (21)" c) ok (cat nb "e1"))
+      (list "sd-ext-no-count" (xav-sd-x1 "(15 0 'xsd_c') (4 7 1) (9 'eu') (163 0 0) (21)" c) ok un)
+      (list "sd-ext-no-count-borrowed-pos" (xav-sd-x1 "(15 7 'xsd_b') (4 6 16) (9 'ev') (163 7 7) (21)" b) ok "")
+      (list "sd-ext-no-count-borrowed-left" (xav-sd-x1 "(15 7 'xsd_b') (1 0 7) (4 6 16) (9 'ev') (163 7 7) (21)" b) ok (cat nb "ev"))
+      (list "sd-ext-no-count-borrowed-spill" (xav-sd-x1 (funcall sp "8 3) (1 7 3) (4 6 16) (9 'ev') (163 7 7)") b) ok (cat nb "ev"))
+      (list "sd-ext-not-listed" (xav-sd-x1 "(15 0 'xsd_c') (4 7 1) (9 'ez') (163 0 0) (21)" c) ok un)
+      (list "sd-ext-indirect" (xav-sd-x1 "(15 0 'xsd_c') (59 3) (163 0 0) (21)" c) ok un)
+      (list "sd-ext-tail-pos" (xav-sd-x1 "(15 0 'xsd_c') (2 7 0 0) (7 'e1')" c) ok "")
+      (list "sd-ext-tail-rcx" (xav-sd-x1 "(15 1 'xsd_c') (2 7 1 0) (7 'e1')" c) ok "caller-saved register 1")
+      (list "sd-ext-tail-rbx" (xav-sd-x1 "(15 3 'xsd_c') (2 7 3 0) (7 'e1')" c) ok (cat nb "e1"))
+      (list "sd-ext-tail-arg" (xav-sd-x1 "(15 7 'xsd_c') (7 'e1')" c) ok (cat nb "e1"))
+      (list "sd-ext-tail-stack-arg" (xav-sd-x1 "(15 0 'xsd_c') (3 4 8 0) (163 0 0) (7 'e7')" c) ok (cat nb "e7"))
+      (list "sd-ext-spill-pos" (xav-sd-x1 (funcall sp "0 3) (163 3 3) (4 7 1) (9 'e1') (2 3 4 0) (3 3 8 0)") b) ok "")
+      (list "sd-ext-spill-above-args-pos" (xav-sd-x1 (funcall sp "8 3) (163 3 3) (4 0 1) (3 4 0 0) (9 'e7') (2 3 4 8) (3 3 8 0)") b) ok "")
+      (list "sd-ext-stack-arg" (xav-sd-x1 (funcall sp "0 3) (9 'e7')") b) ok (cat nb "e7"))
+      (list "sd-ext-stack-arg-part" (xav-sd-x1 (funcall sp "4 3) (9 'e7')") b) ok (cat nb "e7"))
+      (list "sd-ext-stack-arg-kept-pos" (xav-sd-x1 (funcall sp "16 6) (4 1 5) (3 4 8 1) (9 'e7') (2 1 4 8) (40 0 3 1)") b) ok "")
+      (list "sd-ext-stack-arg-changed" (xav-sd-x1 (funcall sp "16 6) (4 1 5) (3 4 0 1) (9 'e7') (2 1 4 0) (40 0 3 1)") b) ok "provably inside [0, ")
+      (list "sd-ext-frame-arg-spill" (xav-sd-x1 (funcall sp "0 3) (14 7 4 8) (9 'e1')") b) ok "spilled to a stack frame whose address escapes")
+      (list "sd-ext-frame-left-pos" (xav-sd-x1 (funcall sp "0 3) (14 6 4 8) (4 7 1) (9 'e1') (2 3 4 0) (3 3 8 0)") b) ok "")
+      (list "sd-ext-frame-left-used" (xav-sd-x1 (funcall sp "16 6) (4 1 5) (3 4 0 1) (14 6 4 0) (4 7 1) (9 'e1') (142 6 0 4096) (2 1 4 0) (40 0 3 1)") b) ok "provably inside [0, ")
+      (list "sd-ext-borrowed-pos" (xav-sd-x1 (funcall sp "0 3) (1 0 3) (1 7 3) (4 6 16) (9 'eb') (163 7 7)") b) ok "")
+      (list "sd-ext-borrowed-long" (xav-sd-x1 "(15 7 'xsd_b') (4 6 17) (9 'eb') (163 7 7) (21)" b) ok "slice argument length")
+      (list "sd-ext-borrowed-pointer" (xav-sd-x1 "(15 7 'xsd_b') (4 6 16) (9 'ep') (163 7 7) (21)" b) ok (cat nb "ep"))
+      (list "sd-ext-in-helper-pos" (xav-sd-xm (list (list "h" "t" "(12 4 8) (9 'e1') (11 4 8) (21)") (list "f" "t" "(15 8 'xsd_c') (2 7 8 0) (12 4 8) (9 'xfn:h') (11 4 8) (163 8 8) (21)")) c) ok "")
+      (list "sd-ext-in-helper-arg" (xav-sd-xm (list (list "h" "t" "(12 4 8) (9 'e2') (11 4 8) (21)") (list "f" "t" "(15 7 'xsd_c') (4 6 8) (12 4 8) (9 'xfn:h') (11 4 8) (163 7 7) (21)")) c) ok (cat nb "e2"))
+      (list "sd-ext-in-helper-no-count" (xav-sd-xm (list (list "h" "t" "(12 4 8) (9 'eu') (11 4 8) (21)") (list "f" "t" "(15 8 'xsd_c') (2 7 8 0) (4 9 8) (12 4 8) (9 'xfn:h') (11 4 8) (163 8 8) (21)")) c) ok un))))
+(def- xav-sd-cases-ext-a64 () -> list
+  (let ((ok (xav-sd-ext)) (c (xav-sd-rc)) (b (xav-sd-rb)) (nb "static-derived pointer passed in non-:borrowed argument to extern-leaf ") (un "unknown or indirect callee")
+        (fr (lambda ((s str)) -> str (cat "(stp-pre 29 30 31 -6) (mov-rr 29 31) " s " (ldp-post 29 30 31 6) (ret)"))))
+    (list
+      (list "sd-ext-a64-read-before-pos" (xav-sd-a1 (funcall fr "(adr-lbl 1 'xsd_c') (ldr-x 0 1 0) (bl 'e1') (movz 1 0 0)") c) ok "")
+      (list "sd-ext-a64-write-after-pos" (xav-sd-a1 (funcall fr "(adr-lbl 19 'xsd_c') (movz 0 1 0) (bl 'e1') (str-x 0 19 0)") c) ok "")
+      (list "sd-ext-a64-left-in-x16-pos" (xav-sd-a1 (funcall fr "(adr-lbl 16 'xsd_c') (ldr-x 0 16 0) (bl 'e1') (movz 16 0 0)") c) ok "")
+      (list "sd-ext-a64-left-at-ret" (xav-sd-a1 (funcall fr "(adr-lbl 1 'xsd_c') (movz 0 1 0) (bl 'e1')") c) ok "caller-saved register 1")
+      (list "sd-ext-a64-left-used" (xav-sd-a1 (funcall fr "(adr-lbl 1 'xsd_c') (movz 0 1 0) (bl 'e1') (ldr-x 0 1 0) (movz 1 0 0)") c) ok "unknown row or offset")
+      (list "sd-ext-a64-arg0" (xav-sd-a1 (funcall fr "(adr-lbl 0 'xsd_c') (bl 'e1')") c) ok (cat nb "e1"))
+      (list "sd-ext-a64-arg1" (xav-sd-a1 (funcall fr "(adr-lbl 1 'xsd_c') (movz 0 1 0) (bl 'e2') (movz 1 0 0)") c) ok (cat nb "e2"))
+      (list "sd-ext-a64-no-count" (xav-sd-a1 (funcall fr "(adr-lbl 1 'xsd_c') (movz 0 1 0) (bl 'eu') (movz 1 0 0)") c) ok un)
+      (list "sd-ext-a64-no-count-borrowed-left" (xav-sd-a1 (funcall fr "(adr-lbl 0 'xsd_b') (mov-rr 9 0) (movz 1 16 0) (bl 'ev') (movz 9 0 0)") b) ok (cat nb "ev"))
+      (list "sd-ext-a64-not-listed" (xav-sd-a1 (funcall fr "(adr-lbl 1 'xsd_c') (movz 0 1 0) (bl 'ez') (movz 1 0 0)") c) ok un)
+      (list "sd-ext-a64-indirect" (xav-sd-a1 (funcall fr "(adr-lbl 1 'xsd_c') (blr 9) (movz 1 0 0)") c) ok un)
+      (list "sd-ext-a64-tail-pos" (xav-sd-a1 "(adr-lbl 0 'xsd_c') (ldr-x 0 0 0) (b 'e1')" c) ok "")
+      (list "sd-ext-a64-tail-arg" (xav-sd-a1 "(adr-lbl 0 'xsd_c') (b 'e1')" c) ok (cat nb "e1"))
+      (list "sd-ext-a64-tail-x19" (xav-sd-a1 "(adr-lbl 19 'xsd_c') (movz 0 1 0) (b 'e1')" c) ok (cat nb "e1"))
+      (list "sd-ext-a64-spill-pos" (xav-sd-a1 (funcall fr "(adr-lbl 1 'xsd_b') (str-x 1 29 16) (movz 1 0 0) (movz 0 1 0) (bl 'e1') (ldr-x 19 29 16) (str-x 0 19 8)") b) ok "")
+      (list "sd-ext-a64-stack-arg" (xav-sd-a1 (funcall fr "(adr-lbl 1 'xsd_b') (str-x 1 31 0) (movz 1 0 0) (bl 'e9')") b) ok (cat nb "e9"))
+      (list "sd-ext-a64-frame-arg-spill" (xav-sd-a1 (funcall fr "(adr-lbl 1 'xsd_b') (str-x 1 29 16) (movz 1 0 0) (add-i 0 29 24) (bl 'e1')") b) ok "spilled to a stack frame whose address escapes")
+      (list "sd-ext-a64-borrowed-pos" (xav-sd-a1 (funcall fr "(adr-lbl 0 'xsd_b') (str-x 0 29 16) (movz 1 16 0) (bl 'eb')") b) ok "")
+      (list "sd-ext-a64-borrowed-long" (xav-sd-a1 (funcall fr "(adr-lbl 0 'xsd_b') (movz 1 17 0) (bl 'eb')") b) ok "slice argument length")
+      (list "sd-ext-a64-borrowed-pointer" (xav-sd-a1 (funcall fr "(adr-lbl 0 'xsd_b') (movz 1 16 0) (bl 'ep')") b) ok (cat nb "ep"))
+      (list "sd-ext-a64-in-helper-pos" (xav-sd-am (list (list "h" "t" (funcall fr "(bl 'e1')")) (list "f" "t" (funcall fr "(adr-lbl 4 'xsd_c') (ldr-x 0 4 0) (bl 'h') (movz 4 0 0)"))) c) ok ""))))
 
 ;; Every self-test case `(label dump-text sdf want-substring)` ("" = must pass).
 (def- xav-sd-cases () -> list
   (append (xav-sd-cases-rows) (xav-sd-cases-basic) (xav-sd-cases-cmp) (xav-sd-cases-call) (xav-sd-cases-stack)
           (xav-sd-cases-frame) (xav-sd-cases-fp) (xav-sd-cases-rel) (xav-sd-cases-atomic) (xav-sd-cases-isr)
           (xav-sd-cases-r3) (xav-sd-cases-r4) (xav-sd-cases-r5) (xav-sd-cases-r6) (xav-sd-cases-r7)
-          (xav-sd-cases-modres) (xav-sd-cases-setcc) (xav-sd-cases-mv-scrub) (xav-sd-cases-rmw)))
+          (xav-sd-cases-modres) (xav-sd-cases-setcc) (xav-sd-cases-hooks) (xav-sd-cases-mv-scrub) (xav-sd-cases-desc) (xav-sd-cases-mxcsr) (xav-sd-cases-rmw) (xav-sd-cases-sp31) (xav-sd-cases-carry) (xav-sd-cases-cas) (xav-sd-cases-ext-x64) (xav-sd-cases-ext-a64)))
 
 ;; Run every self-test case.
 (def- xav-sd-self-loop ((cs list) (n i64)) -> (pair bool str)

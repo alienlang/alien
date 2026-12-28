@@ -1,0 +1,1017 @@
+;;; tools/ir_verify/xa_irv_fs_array.aln -- Independent MIR and staged-object verifier for Wave S3-8a
+;;; (array fields, struct pointers, relocated pointer tables, and externally defined objects).
+;;; Obligations A1 to A5 of docs/designs/compiler/alien-s-phase3-s3-8-os-unlockers.md. This file parses the command-line
+;;; policy, metadata, and function headers, and audits staged ELF64 objects. The abstract interpreter is in
+;;; tools/ir_verify/xa_irv_fs_array_dom.aln, xa_irv_fs_array_step.aln, and xa_irv_fs_array_call.aln, and its rules are in
+;;; docs/designs/compiler/alien-s-struct-array-verifier-domain.md. `xa_leafsig_*` and `xa_dsig_*` symbols bind parameter
+;;; and object types when objects are linked: this verifier checks `xa_dsig_*` references but never reads `xa_leafsig_*`.
+;;; Pure, xav-arr- namespace, zero non-tail self-recursion, every function <= 140 LOC.
+
+;; True when `x` is a proper (nil-terminated) list.
+(def- xav-arr-plist-p (x) -> bool (or (null x) (and (pairp x) (fx>= (xav-list-len x) 0))))
+
+;; True when string `s` starts with prefix `p`.
+(def xav-arr-pfx-p ((s any) (p str)) -> bool (and (stringp s) (xav-str-starts-with-p s p)))
+
+;; True when `lbl` is an S3-8a pointer-table (`xpt_*`) or external-object (`xeo_*`) label.
+(def xav-arr-lbl-p ((lbl any)) -> bool (or (xav-arr-pfx-p lbl "xpt_") (xav-arr-pfx-p lbl "xeo_")))
+
+;; True when every byte of `s[i..n)` is `[A-Za-z0-9_.-]`.
+(def- xav-arr-sym-chars-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((c (at s i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+              (fx= c 95) (fx= c 46) (fx= c 45))
+        (xav-arr-sym-chars-p s (fx+ i 1) n) nil))))
+
+;; True when `s` is 16 lowercase/uppercase hex digits.
+(def- xav-arr-hex16-p ((s any) (i i64)) -> bool
+  (cond
+    ((not (and (stringp s) (fx= (len s) 16))) nil)
+    ((fx>= i 16) t)
+    (t (let ((c (at s i)))
+         (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)) (and (fx>= c 65) (fx<= c 70)))
+           (xav-arr-hex16-p s (fx+ i 1)) nil)))))
+
+;; True when `s` is a valid non-reserved external/linker object symbol (allows leading `_`/`__`).
+(def- xav-arr-eo-sym-ok-p ((s str)) -> bool
+  (and (fx> (len s) 0) (fx<= (len s) 128)
+       (let ((c0 (at s 0)))
+         (or (and (fx>= c0 65) (fx<= c0 90)) (and (fx>= c0 97) (fx<= c0 122)) (fx= c0 95)))
+       (xav-arr-sym-chars-p s 0 (len s))
+       (not (xav-arr-pfx-p s "rt_")) (not (xav-arr-pfx-p s "xa_")) (not (xav-arr-pfx-p s "xa-"))
+       (not (xav-arr-pfx-p s "xbx_")) (not (xav-arr-pfx-p s "xsd_")) (not (xav-arr-pfx-p s "xpt_"))
+       (not (xav-arr-pfx-p s "xeo_")) (not (xav-arr-pfx-p s "xfn_")) (not (xav-arr-pfx-p s "xfn:"))
+       (not (xav-arr-pfx-p s "m4b_")) (not (xav-arr-pfx-p s "acr_")) (not (xav-arr-pfx-p s "alien_"))
+       (not (equal s "main")) (not (equal s "rt_prim_oob"))))
+
+;;; ============================================================================
+;;; 1. CLI `--allow-extern-object` Parser (`<sym:size:align[:mut][:linker],...>`)
+;;; ============================================================================
+
+;; Split `s` on byte `sep` rejecting empty segments.
+(def- xav-arr-split-b ((s str) (i i64) (st i64) (n i64) (sep i64) (acc list)) -> any
+  (cond
+    ((fx>= i n) (let ((p (sub s st n))) (if (fx= (len p) 0) nil (reverse (cons p acc)))))
+    ((fx= (at s i) sep)
+     (let ((p (sub s st i)))
+       (if (fx= (len p) 0) nil (xav-arr-split-b s (fx+ i 1) (fx+ i 1) n sep (cons p acc)))))
+    (t (xav-arr-split-b s (fx+ i 1) st n sep acc))))
+
+;; Parse unsigned decimal integer in `[0, mx]` from `s`, returning `-1` on invalid input.
+(def xav-arr-parse-uint ((s str) (i i64) (n i64) (acc i64) (mx i64)) -> i64
+  (cond
+    ((fx= n 0) -1)
+    ((fx>= i n) (if (and (fx>= acc 0) (fx<= acc mx)) acc -1))
+    (t (let ((c (at s i)))
+         (if (and (fx>= c 48) (fx<= c 57))
+           (let ((nv (fx+ (fx* acc 10) (fx- c 48))))
+             (if (fx> nv mx) -1 (xav-arr-parse-uint s (fx+ i 1) n nv mx)))
+           -1)))))
+
+;; Parse optional trailing `:mut`/`:linker` flags on one `--allow-extern-object` token.
+(def- xav-arr-eo-flags ((rem list) (mut-p bool) (lnk-p bool) (tok str)) -> (pair bool any)
+  (if (null rem)
+    (cons t (cons mut-p lnk-p))
+    (let ((p (car rem)))
+      (cond
+        ((equal p "mut")
+         (if mut-p (cons nil (cat "duplicate :mut in --allow-extern-object: " tok))
+           (xav-arr-eo-flags (cdr rem) t lnk-p tok)))
+        ((equal p "linker")
+         (if lnk-p (cons nil (cat "duplicate :linker in --allow-extern-object: " tok))
+           (xav-arr-eo-flags (cdr rem) mut-p t tok)))
+        (t (cons nil (cat "invalid --allow-extern-object flag (expected mut or linker): " tok)))))))
+
+;; Parse one `<sym>:<size>:<align>[:mut][:linker]` token into map `m` (tracking explicit `:linker` separately from `sz == 0`).
+(def- xav-arr-parse-eo-one ((tok str) (m map)) -> (pair bool any)
+  (let ((ps (xav-arr-split-b tok 0 0 (len tok) 58 nil)))
+    (if (or (null ps) (fx< (xav-list-len ps) 3) (fx> (xav-list-len ps) 5))
+      (cons nil (cat "invalid --allow-extern-object entry (expected sym:size:align[:mut][:linker]): " tok))
+      (let* ((sym (nth 0 ps))
+             (sz (xav-arr-parse-uint (nth 1 ps) 0 (len (nth 1 ps)) 0 67108864))
+             (al (xav-arr-parse-uint (nth 2 ps) 0 (len (nth 2 ps)) 0 4096)))
+        (cond
+          ((not (xav-arr-eo-sym-ok-p sym)) (cons nil (cat "invalid or reserved --allow-extern-object symbol: " sym)))
+          ((fx< sz 0) (cons nil (cat "invalid --allow-extern-object size (0..67108864): " tok)))
+          ((or (fx< al 1) (not (fx= (fxand al (fx- al 1)) 0)))
+           (cons nil (cat "invalid --allow-extern-object align (power-of-two 1..4096): " tok)))
+          (t (let ((fr (xav-arr-eo-flags (cdr (cdr (cdr ps))) nil nil tok)))
+               (if (not (car fr))
+                 fr
+                 (let ((ent (vec sz al (car (cdr fr)) (or (cdr (cdr fr)) (fx= sz 0)))))
+                   (if (and (has m sym) (not (equal (get m sym) ent)))
+                     (cons nil (cat "conflicting --allow-extern-object spec for: " sym))
+                     (cons t (put m sym ent))))))))))))
+
+;; Parse comma-separated `--allow-extern-object` specification into `{sym -> #(size align mut-p linker-p)}`.
+(def- xav-arr-parse-eo-toks ((toks list) (m map)) -> (pair bool any)
+  (if (null toks) (cons t m)
+    (let ((r (xav-arr-parse-eo-one (car toks) m)))
+      (if (not (car r)) r (xav-arr-parse-eo-toks (cdr toks) (cdr r))))))
+
+;; True when borrow mask `bm` and pointer mask `pm` are well formed: only a borrowed argument can be a one-word pointer.
+(def xav-ext-mask-ok-p ((bm i64) (pm i64)) -> bool (and (fx>= bm 0) (fx>= pm 0) (fx= (fxand pm (fxxor bm 65535)) 0)))
+;; Add the pointer mask `pm` in bits 29..44 to the packed `--allow-extern-leaf` value `v` (see `xav-ext-val-pack-b`).
+(def xav-ext-val-pack-p ((v i64) (pm i64)) -> i64 (fxor v (fxshl pm 29)))
+;; Mask of the `:borrowed` arguments of `v` that are one word, a `(ptr S)`, instead of a slice with its length in the next
+;; word. They are named by `:pN`. A borrowed last argument has no next word, so it is one as well.
+(def xav-ext-val-pmask ((v i64)) -> i64
+  (let ((ng (xav-ext-val-ngpr v))) (fxor (fxand (fxshr v 29) 65535) (if (fx> ng 0) (fxand (xav-ext-val-bmask v) (fxshl 1 (fx- ng 1))) 0))))
+
+;; Parse comma-separated `--allow-extern-leaf <sym[:ngpr[:gpr|fp[:nfp]]][:bM[:pN]],...>` list into `m`.
+(def- xav-parse-allow-extern-loop ((s str) (i i64) (n i64) (m map)) -> (pair bool any)
+  (let* ((c (xav-ext-leaf-find-byte s i n 44))
+         (tok (sub s i (if (fx< c 0) n c)))
+         (r (xav-ext-leaf-add-one tok m)))
+    (cond
+      ((not (car r)) r)
+      ((fx< c 0) r)
+      (t (xav-parse-allow-extern-loop s (fx+ c 1) n (cdr r))))))
+
+(def xav-parse-allow-extern-leaf ((spec str) (cur any)) -> (pair bool any)
+  (if (or (not (stringp spec)) (fx= (len spec) 0))
+    (cons nil "missing or empty value for --allow-extern-leaf")
+    (xav-parse-allow-extern-loop spec 0 (len spec) (if (mapp cur) cur (map)))))
+
+(def xav-parse-allow-extern-object ((spec str) (cur any)) -> (pair bool any)
+  (if (or (not (stringp spec)) (fx= (len spec) 0))
+    (cons nil "missing or empty value for --allow-extern-object")
+    (let ((toks (xav-arr-split-b spec 0 0 (len spec) 44 nil)))
+      (if (null toks)
+        (cons nil (cat "invalid --allow-extern-object value: " spec))
+        (xav-arr-parse-eo-toks toks (if (mapp cur) cur (map)))))))
+
+;;; ============================================================================
+;;; 2. `(s3-8a-meta ...)` Splitting and Fail-Closed Policy Validation (A4 & A5)
+;;; ============================================================================
+;;; Decoded meta vector (12 slots):
+;;;   0 ptr-params-map  1 arr-acc-map  2 ptr-tables-map  3 ext-objs-map  4 ext-bor-map
+;;;   5 ptr-tables-list 6 ext-objs-list 7 slice-params-map 8 mir-cnt8-map 9 mir-seq8-list
+;;;   10 fn-kind-map (`leaf`/`isr`) 11 `--sym-prefix` of the staged object's leaf symbols
+
+;; Strip optional trailing `(s3-8a-meta ...)` from dump root `form`, returning `(cons core-form raw-meta-list-or-nil)`.
+(def xav-arr-split-meta ((form any)) -> (pair any any)
+  (if (not (and (pairp form) (xav-arr-plist-p form)))
+    (cons form nil)
+    (let ((rv (reverse form)))
+      (if (and (pairp (car rv)) (symbolp (car (car rv))) (equal (str (car (car rv))) "s3-8a-meta"))
+        (cons (reverse (cdr rv)) (if (null (cdr (car rv))) (list 'empty) (cdr (car rv))))
+        (cons form nil)))))
+
+;; Compute lowercase hex SHA-256 digest of `s` (first 16 hex chars) for independent `xa_dsig_*` verification.
+(def- xav-arr-hex-dig ((b i64)) -> str
+  (let ((c (if (fx< b 10) (fx+ 48 b) (fx+ 87 b)))) (bytes-byte c)))
+(def- xav-arr-sha256-16-loop ((h str) (i i64) (acc list)) -> str
+  (if (fx>= i 8) (bytes-concat (reverse acc))
+    (let ((b (at h i)))
+      (xav-arr-sha256-16-loop h (fx+ i 1) (cons (xav-arr-hex-dig (fxand b 15)) (cons (xav-arr-hex-dig (fxshr b 4)) acc))))))
+(def xav-arr-sha256-16 ((s str)) -> str (xav-arr-sha256-16-loop (sha256 s) 0 nil))
+
+;; Parse `(ptr-params ...)` or per-function `(s3-8a-pp ...)` rows `(gi snm sz dig mut)` into `((vec ...) ...)`, rejecting duplicate `gi`.
+(def- xav-arr-parse-pp-rows ((rows list) (seen map) (acc list)) -> (pair any str)
+  (if (null rows) (cons (reverse acc) "")
+    (let ((r (car rows)))
+      (cond
+        ((not (and (pairp r) (xav-arr-plist-p r) (fx= (xav-list-len r) 5)
+                   (fixnump (nth 0 r)) (fx>= (nth 0 r) 0) (fx<= (nth 0 r) 15)
+                   (stringp (nth 1 r)) (fx> (len (nth 1 r)) 0)
+                   (fixnump (nth 2 r)) (fx>= (nth 2 r) 1) (fx<= (nth 2 r) 16777216)
+                   (xav-arr-hex16-p (nth 3 r) 0)
+                   (fixnump (nth 4 r)) (or (fx= (nth 4 r) 0) (fx= (nth 4 r) 1))))
+         (cons nil (cat "malformed ptr-params row: " (format-sexp r))))
+        ((has seen (nth 0 r))
+         (cons nil (cat "duplicate ptr-params argument index: " (str (nth 0 r)))))
+        (t (xav-arr-parse-pp-rows (cdr rows) (put seen (nth 0 r) t)
+             (cons (vec (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (fx= (nth 4 r) 1)) acc)))))))
+
+(def- xav-arr-parse-pp ((fns list) (m map)) -> (pair any str)
+  (if (null fns) (cons m "")
+    (let ((fe (car fns)))
+      (cond
+        ((not (and (pairp fe) (xav-arr-plist-p fe) (fx>= (xav-list-len fe) 2) (stringp (nth 0 fe))))
+         (cons nil (cat "malformed ptr-params entry: " (format-sexp fe))))
+        ((has m (nth 0 fe))
+         (cons nil (cat "duplicate ptr-params function entry: " (nth 0 fe))))
+        (t (let ((pr (xav-arr-parse-pp-rows (cdr fe) (map) nil)))
+             (if (null (car pr)) pr (xav-arr-parse-pp (cdr fns) (put m (nth 0 fe) (car pr))))))))))
+
+;; Parse `(array-accesses (fn (kind foff cnt stride w wr) ...) ...)` into `{fn -> ((vec ...) ...)}`.
+(def- xav-arr-parse-aa-rows ((rows list) (acc list)) -> (pair any str)
+  (if (null rows) (cons (reverse acc) "")
+    (let ((r (car rows)))
+      (if (not (and (pairp r) (xav-arr-plist-p r) (fx= (xav-list-len r) 6)
+                    (symbolp (nth 0 r)) (or (equal (str (nth 0 r)) "ptr") (equal (str (nth 0 r)) "slice"))
+                    (fixnump (nth 1 r)) (fx>= (nth 1 r) 0)
+                    (fixnump (nth 2 r)) (fx>= (nth 2 r) 1) (fx<= (nth 2 r) 16777216)
+                    (fixnump (nth 3 r)) (or (fx= (nth 3 r) 1) (fx= (nth 3 r) 2) (fx= (nth 3 r) 4) (fx= (nth 3 r) 8))
+                    (fixnump (nth 4 r)) (fx= (nth 4 r) (nth 3 r))
+                    (fixnump (nth 5 r)) (or (fx= (nth 5 r) 0) (fx= (nth 5 r) 1) (fx= (nth 5 r) 2))
+                    (<= (+ (nth 1 r) (* (nth 2 r) (nth 3 r))) 16777216)))
+        (cons nil (cat "malformed array-accesses row: " (format-sexp r)))
+        (xav-arr-parse-aa-rows (cdr rows)
+          (cons (vec (str (nth 0 r)) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r)) acc))))))
+
+(def- xav-arr-parse-aa ((fns list) (m map)) -> (pair any str)
+  (if (null fns) (cons m "")
+    (let ((fe (car fns)))
+      (cond
+        ((not (and (pairp fe) (xav-arr-plist-p fe) (fx>= (xav-list-len fe) 2) (stringp (nth 0 fe))))
+         (cons nil (cat "malformed array-accesses entry: " (format-sexp fe))))
+        ((has m (nth 0 fe))
+         (cons nil (cat "duplicate array-accesses function entry: " (nth 0 fe))))
+        (t (let ((pr (xav-arr-parse-aa-rows (cdr fe) nil)))
+             (if (null (car pr)) pr (xav-arr-parse-aa (cdr fns) (put m (nth 0 fe) (car pr))))))))))
+
+;; Validate `(ptr-tables ...)` entries `(eoff kind target addend)` enforcing unique contiguous offsets `0, 8, ...` and `link-addr` bounds.
+(def- xav-arr-parse-pt-ents ((ents list) (cur-off i64) (cnt i64) (allow-eo map) (acc list)) -> (pair any str)
+  (if (null ents)
+    (if (fx= cur-off (fx* cnt 8)) (cons (reverse acc) "") (cons nil "A4: ptr-table entry count/offset mismatch"))
+    (let ((e (car ents)))
+      (if (not (and (pairp e) (xav-arr-plist-p e) (fx= (xav-list-len e) 4)
+                    (fixnump (nth 0 e)) (fx= (nth 0 e) cur-off)
+                    (symbolp (nth 1 e)) (stringp (nth 2 e)) (numberp (nth 3 e))))
+        (cons nil (cat "A4: malformed or duplicate/non-contiguous ptr-table entry offset (expected " (str cur-off) "): " (format-sexp e)))
+        (let ((k (str (nth 1 e))) (tgt (nth 2 e)) (add (nth 3 e)))
+          (cond
+            ((not (or (equal k "int") (equal k "isr") (equal k "leaf") (equal k "static") (equal k "const")
+                      (equal k "blob") (equal k "blob-end") (equal k "link") (equal k "leaf-off")))
+             (cons nil (cat "unknown ptr-table entry kind: " k)))
+            ((and (equal k "link") (not (and (mapp allow-eo) (has allow-eo tgt))))
+             (cons nil (cat "A4/A5: ptr-table (link-addr " tgt ") is not authorized by --allow-extern-object")))
+            ((and (equal k "link")
+                  (let ((ae (get allow-eo tgt)))
+                    (not (and (fixnump add) (fx>= add 0) (fx<= add (at ae 0))))))
+             (cons nil (cat "A4/A5: ptr-table (link-addr " tgt " " (str add) ") offset exceeds --allow-extern-object size")))
+            (t (xav-arr-parse-pt-ents (cdr ents) (fx+ cur-off 8) cnt allow-eo (cons (vec (nth 0 e) k tgt add) acc)))))))))
+
+;; Validate all `(ptr-tables (lbl sym sec off cnt (ents...)) ...)` rows (A4), enforcing unique labels and symbols.
+(def- xav-arr-parse-pts ((rows list) (fs-p bool) (allow-eo map) (m map) (syms map) (acc list)) -> (pair any str)
+  (if (null rows) (cons (cons m (reverse acc)) "")
+    (let ((r (car rows)))
+      (if (not (and (pairp r) (xav-arr-plist-p r) (fx= (xav-list-len r) 6)
+                    (stringp (nth 0 r)) (xav-arr-pfx-p (nth 0 r) "xpt_") (xav-arr-sym-chars-p (nth 0 r) 0 (len (nth 0 r)))
+                    (stringp (nth 1 r)) (fx> (len (nth 1 r)) 0)
+                    (stringp (nth 2 r)) (fixnump (nth 3 r)) (fx>= (nth 3 r) 0) (fx= (fxand (nth 3 r) 7) 0)
+                    (fixnump (nth 4 r)) (fx>= (nth 4 r) 1) (fx<= (nth 4 r) 65536)
+                    (pairp (nth 5 r)) (xav-arr-plist-p (nth 5 r)) (fx= (xav-list-len (nth 5 r)) (nth 4 r))))
+        (cons nil (cat "A4: malformed ptr-tables row: " (format-sexp r)))
+        (let ((lbl (nth 0 r)) (sym (nth 1 r)) (sec (nth 2 r)) (want-sec (if fs-p ".rodata.ptrs" ".data.rel.ro")))
+          (cond
+            ((has m lbl) (cons nil (cat "A4: duplicate ptr-table label: " lbl)))
+            ((has syms sym) (cons nil (cat "A4: duplicate ptr-table symbol: " sym)))
+            ((not (equal sec want-sec))
+             (cons nil (cat "A4: ptr-table " lbl " section " sec " must be " want-sec)))
+            (t (let ((er (xav-arr-parse-pt-ents (nth 5 r) 0 (nth 4 r) allow-eo nil)))
+                 (if (null (car er)) er
+                   (let ((v (vec lbl sym sec (nth 3 r) (nth 4 r) (car er))))
+                     (xav-arr-parse-pts (cdr rows) fs-p allow-eo (put m lbl v) (put syms sym t) (cons v acc))))))))))))
+
+;; Validate `(extern-objects (lbl sym sz al mut lnk dsig cty cnt) ...)` against CLI `allow-eo` and SHA-256 `xa_dsig_*` parity (A5).
+(def- xav-arr-parse-eos ((rows list) (allow-eo map) (m map) (acc list)) -> (pair any str)
+  (if (null rows) (cons (cons m (reverse acc)) "")
+    (let* ((r (car rows)) (rl (if (and (pairp r) (xav-arr-plist-p r)) (xav-list-len r) 0)))
+      (if (not (and (fx= rl 9)
+                    (stringp (nth 0 r)) (stringp (nth 1 r)) (fixnump (nth 2 r)) (fixnump (nth 3 r))
+                    (fixnump (nth 4 r)) (or (fx= (nth 4 r) 0) (fx= (nth 4 r) 1))
+                    (fixnump (nth 5 r)) (or (fx= (nth 5 r) 0) (fx= (nth 5 r) 1))
+                    (stringp (nth 6 r)) (stringp (nth 7 r)) (fixnump (nth 8 r)) (fx>= (nth 8 r) 0)))
+        (cons nil (cat "A5: malformed extern-objects row: " (format-sexp r)))
+        (let* ((lbl (nth 0 r)) (sym (nth 1 r)) (sz (nth 2 r)) (al (nth 3 r))
+               (mut-p (fx= (nth 4 r) 1)) (lnk-p (fx= (nth 5 r) 1)) (dsig (nth 6 r))
+               (cty (nth 7 r)) (cnt (nth 8 r))
+               (want-lbl (cat "xeo_" sym)) (dsig-pfx (cat "xa_dsig_" (cat sym "_")))
+               (want-dsig (if lnk-p "" (cat dsig-pfx (xav-arr-sha256-16 (cat (str sz) ":" (str al) ":" cty ":" (str cnt) (if mut-p ":mut" ":ro")))))))
+          (cond
+            ((not (equal lbl want-lbl)) (cons nil (cat "A5: extern-object label " lbl " != " want-lbl)))
+            ((has m lbl) (cons nil (cat "A5: duplicate extern-object label: " lbl)))
+            ((and (not lnk-p) (fx= sz 0)) (cons nil (cat "A5: zero-size extern-object '" sym "' requires :linker")))
+            ((or (not (mapp allow-eo)) (not (has allow-eo sym)))
+             (cons nil (cat "A5: extern-object '" sym "' is not authorized by CLI --allow-extern-object")))
+            (t (let ((ae (get allow-eo sym)))
+                 (cond
+                   ((not (fx= sz (at ae 0)))
+                    (cons nil (cat "A5: extern-object '" sym "' size " (str sz) " != CLI --allow-extern-object size " (str (at ae 0)))))
+                   ((not (fx= al (at ae 1)))
+                    (cons nil (cat "A5: extern-object '" sym "' align " (str al) " != CLI --allow-extern-object align " (str (at ae 1)))))
+                   ((and mut-p (not (at ae 2)))
+                    (cons nil (cat "A5: mutable extern-object '" sym "' not permitted by CLI --allow-extern-object (missing :mut)")))
+                   ((and lnk-p (not (at ae 3)))
+                    (cons nil (cat "A5: :linker extern-object '" sym "' not permitted by CLI --allow-extern-object")))
+                   ((and (not lnk-p) (not (and (xav-arr-pfx-p dsig dsig-pfx)
+                                               (xav-arr-hex16-p (sub dsig (len dsig-pfx) (len dsig)) 0))))
+                    (cons nil (cat "A5: extern-object '" sym "' missing valid xa_dsig_ companion")))
+                   ((and (not lnk-p) (or (fx= (len cty) 0) (fx<= cnt 0) (not (equal dsig want-dsig))))
+                    (cons nil (cat "A5: extern-object '" sym "' xa_dsig_ hash mismatch (got " dsig ", expected " want-dsig ")")))
+                   (t (let ((v (vec lbl sym sz al mut-p lnk-p dsig)))
+                        (xav-arr-parse-eos (cdr rows) allow-eo (put m lbl v) (cons v acc)))))))))))))
+
+;; Validate `(ext-borrowed (sym bmask) ...)` strictly against CLI `--allow-extern-leaf` map `ext-m`.
+(def- xav-arr-parse-eb ((rows list) (ext-m any) (m map)) -> (pair any str)
+  (if (null rows) (cons m "")
+    (let ((r (car rows)))
+      (if (not (and (pairp r) (xav-arr-plist-p r) (fx= (xav-list-len r) 2)
+                    (stringp (nth 0 r)) (fixnump (nth 1 r)) (fx>= (nth 1 r) 0) (fx<= (nth 1 r) 65535)))
+        (cons nil (cat "malformed ext-borrowed row: " (format-sexp r)))
+        (let* ((sym (nth 0 r)) (bm (nth 1 r))
+               (cli-v (if (and (mapp ext-m) (has ext-m sym)) (get ext-m sym) nil))
+               (cli-bm (if (fixnump cli-v) (xav-ext-val-bmask cli-v) 0)))
+          (cond
+            ((null cli-v) (cons nil (cat "ext-borrowed symbol '" sym "' not authorized by --allow-extern-leaf")))
+            ((not (fx= (fxand bm (fxxor cli-bm 65535)) 0))
+             (cons nil (cat "ext-borrowed mask for '" sym "' exceeds CLI --allow-extern-leaf :b mask")))
+            (t (xav-arr-parse-eb (cdr rows) ext-m (put m sym bm)))))))))
+
+;; Parse `(slice-params (fn (base-gi len-gi mut) ...) ...)` enforcing contiguous `len-gi == base-gi + 1` and disjoint `gi`.
+(def- xav-arr-parse-sp-rows ((rows list) (seen map) (acc list)) -> (pair any str)
+  (if (null rows) (cons (reverse acc) "")
+    (let ((r (car rows)))
+      (cond
+        ((not (and (pairp r) (xav-arr-plist-p r) (fx= (xav-list-len r) 3)
+                   (fixnump (nth 0 r)) (fx>= (nth 0 r) 0) (fx<= (nth 0 r) 14)
+                   (fixnump (nth 1 r)) (fx= (nth 1 r) (fx+ (nth 0 r) 1))
+                   (fixnump (nth 2 r)) (or (fx= (nth 2 r) 0) (fx= (nth 2 r) 1))))
+         (cons nil (cat "malformed slice-params row: " (format-sexp r))))
+        ((or (has seen (nth 0 r)) (has seen (nth 1 r)))
+         (cons nil (cat "overlapping slice-params argument index: " (str (nth 0 r)))))
+        (t (xav-arr-parse-sp-rows (cdr rows) (put (put seen (nth 0 r) t) (nth 1 r) t)
+             (cons (vec (nth 0 r) (nth 1 r) (fx= (nth 2 r) 1)) acc)))))))
+
+(def- xav-arr-parse-sp ((fns list) (m map)) -> (pair any str)
+  (if (null fns) (cons m "")
+    (let ((fe (car fns)))
+      (cond
+        ((not (and (pairp fe) (xav-arr-plist-p fe) (fx>= (xav-list-len fe) 2) (stringp (nth 0 fe))))
+         (cons nil (cat "malformed slice-params entry: " (format-sexp fe))))
+        ((has m (nth 0 fe))
+         (cons nil (cat "duplicate slice-params function entry: " (nth 0 fe))))
+        (t (let ((pr (xav-arr-parse-sp-rows (cdr fe) (map) nil)))
+             (if (null (car pr)) pr (xav-arr-parse-sp (cdr fns) (put m (nth 0 fe) (car pr))))))))))
+
+;; Parse all sections of `(s3-8a-meta ...)`.
+(def- xav-arr-parse-meta-loop ((secs list) (fs-p bool) (allow-eo map) (ext-m any)
+                               (pp map) (aa map) (ptm map) (ptl list) (eom map) (eol list) (ebm map) (spm map)) -> (pair any str)
+  (cond
+    ((null secs) (cons (vec pp aa ptm eom ebm ptl eol spm (map) nil) ""))
+    ((equal (car secs) 'empty) (xav-arr-parse-meta-loop (cdr secs) fs-p allow-eo ext-m pp aa ptm ptl eom eol ebm spm))
+    ((not (and (pairp (car secs)) (xav-arr-plist-p (car secs)) (symbolp (car (car secs)))))
+     (cons nil (cat "malformed s3-8a-meta section: " (format-sexp (car secs)))))
+    (t (let ((hd (str (car (car secs)))) (tl (cdr (car secs))))
+         (cond
+           ((equal hd "ptr-params")
+            (let ((r (xav-arr-parse-pp tl pp)))
+              (if (null (car r)) r (xav-arr-parse-meta-loop (cdr secs) fs-p allow-eo ext-m (car r) aa ptm ptl eom eol ebm spm))))
+           ((equal hd "slice-params")
+            (let ((r (xav-arr-parse-sp tl spm)))
+              (if (null (car r)) r (xav-arr-parse-meta-loop (cdr secs) fs-p allow-eo ext-m pp aa ptm ptl eom eol ebm (car r)))))
+           ((equal hd "array-accesses")
+            (let ((r (xav-arr-parse-aa tl aa)))
+              (if (null (car r)) r (xav-arr-parse-meta-loop (cdr secs) fs-p allow-eo ext-m pp (car r) ptm ptl eom eol ebm spm))))
+           ((equal hd "ptr-tables")
+            (let ((r (xav-arr-parse-pts tl fs-p allow-eo ptm (map) ptl)))
+              (if (null (car r)) r (xav-arr-parse-meta-loop (cdr secs) fs-p allow-eo ext-m pp aa (car (car r)) (cdr (car r)) eom eol ebm spm))))
+           ((equal hd "extern-objects")
+            (let ((r (xav-arr-parse-eos tl allow-eo eom eol)))
+              (if (null (car r)) r (xav-arr-parse-meta-loop (cdr secs) fs-p allow-eo ext-m pp aa ptm ptl (car (car r)) (cdr (car r)) ebm spm))))
+           ((equal hd "ext-borrowed")
+            (let ((r (xav-arr-parse-eb tl ext-m ebm)))
+              (if (null (car r)) r (xav-arr-parse-meta-loop (cdr secs) fs-p allow-eo ext-m pp aa ptm ptl eom eol (car r) spm))))
+           (t (cons nil (cat "unknown s3-8a-meta section: " hd))))))))
+
+;;; ============================================================================
+;;; 3. Array Rows and Function Headers (A1 to A3)
+;;; ============================================================================
+;;; Accesses are proven in tools/ir_verify/xa_irv_fs_array_step.aln; this section holds the row index they match against.
+
+;; True for `2^k - 1`.
+(def xav-arr-low-mask-p (c) -> bool (and (>= c 0) (or (= c 0) (and (= (mod c 2) 1) (xav-arr-low-mask-p (/ (- c 1) 2))))))
+
+;; Iterative O(R log R) bottom-up merge sort for `(idx . row)` pairs by ascending `foff` (zero non-tail recursion).
+(def- xav-arr-rev-app ((a list) (b list)) -> list (if (null a) b (xav-arr-rev-app (cdr a) (cons (car a) b))))
+(def- xav-arr-merge-aa ((a list) (b list) (acc list)) -> list
+  (cond
+    ((null a) (xav-arr-rev-app acc b))
+    ((null b) (xav-arr-rev-app acc a))
+    ((<= (at (cdr (car a)) 1) (at (cdr (car b)) 1)) (xav-arr-merge-aa (cdr a) b (cons (car a) acc)))
+    (t (xav-arr-merge-aa a (cdr b) (cons (car b) acc)))))
+(def- xav-arr-mpairs-aa ((runs list) (acc list)) -> list
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xav-arr-mpairs-aa (cdr (cdr runs)) (cons (xav-arr-merge-aa (car runs) (car (cdr runs)) nil) acc)))))
+(def- xav-arr-msort-runs ((runs list)) -> list
+  (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (xav-arr-msort-runs (xav-arr-mpairs-aa runs nil)))))
+(def- xav-arr-wrap-runs ((xs list) (acc list)) -> list
+  (if (null xs) acc (xav-arr-wrap-runs (cdr xs) (cons (list (car xs)) acc))))
+(def- xav-arr-msort-aa ((xs list)) -> list (xav-arr-msort-runs (xav-arr-wrap-runs xs nil)))
+
+;; Insert `(idx . row)` into `em` and `bm` buckets for one `(kind, w, wr-str)` bucket key.
+(def- xav-arr-add-aa-bk ((it any) (bk str) (foff i64) (em map) (bm map)) -> (pair map map)
+  (let ((ek (cat bk ":" (str foff))))
+    (cons (put em ek (cons it (get-or em ek nil))) (put bm bk (cons it (get-or bm bk nil))))))
+
+;; Index `wr == 2` (`field-slice`) row across read/write and valid access widths (`1/2/4/8` for `u8`, else `stride`).
+(def- xav-arr-add-aa-fs ((it any) (knd str) (foff i64) (tot i64) (ws list) (em map) (bm map)) -> (pair map map)
+  (if (null ws) (cons em bm)
+    (let ((w1 (car ws)))
+      (if (> w1 tot)
+        (xav-arr-add-aa-fs it knd foff tot (cdr ws) em bm)
+        (let* ((p0 (xav-arr-add-aa-bk it (cat knd ":" (str w1) ":0") foff em bm))
+               (p1 (xav-arr-add-aa-bk it (cat knd ":" (str w1) ":1") foff (car p0) (cdr p0))))
+          (xav-arr-add-aa-fs it knd foff tot (cdr ws) (car p1) (cdr p1)))))))
+
+;; Pre-index `aa` rows into `#(exact-map sorted-vec-map)` in O(R log R):
+;;   `exact-map`: `"(kind):(w):(wr):(foff)" -> ((idx . row) ...)` for O(1) lookup on `elo == foff`;
+;;   `sorted-vec-map`: `"(kind):(w):(wr)" -> sorted vec of (idx . row)` for O(log R) binary search when `elo > foff`.
+(def- xav-arr-index-aa-loop ((rows list) (i i64) (em map) (bm map)) -> vec
+  (if (null rows)
+    (vec em (map-fold (lambda ((acc map) k xs) -> map (put acc k (xav-t2-list-to-vec (xav-arr-msort-aa xs)))) (map) bm))
+    (let* ((r (car rows)) (it (cons i r)) (wrm (at r 5)))
+      (if (fx= wrm 2)
+        (let* ((ws (if (fx= (at r 3) 1) '(1 2 4 8) (list (at r 3))))
+               (p (xav-arr-add-aa-fs it (at r 0) (at r 1) (* (at r 2) (at r 3)) ws em bm)))
+          (xav-arr-index-aa-loop (cdr rows) (fx+ i 1) (car p) (cdr p)))
+        (let* ((bk (cat (at r 0) ":" (str (at r 4)) ":" (str wrm)))
+               (p (xav-arr-add-aa-bk it bk (at r 1) em bm)))
+          (xav-arr-index-aa-loop (cdr rows) (fx+ i 1) (car p) (cdr p)))))))
+(def xav-arr-index-aa ((rows list)) -> vec (xav-arr-index-aa-loop rows 0 (map) (map)))
+
+;; Check whether row `r` covers `[elo, ehi]` (with access width `aw`) within `ssz`/`slack`.
+(def- xav-arr-row-ok-p ((r vec) elo ehi (aw i64) (ssz i64) (slack any) (is-ptr bool)) -> bool
+  (let* ((foff (at r 1)) (end (+ foff (* (at r 2) (at r 3))))
+         (lim-ok (if is-ptr (<= end ssz) (and (numberp slack) (>= slack end)))))
+    (if (fx= (at r 5) 2)
+      (and (>= elo foff) (<= (+ ehi aw) end) lim-ok)
+      (and (>= elo foff) (<= ehi (+ foff (* (- (at r 2) 1) (at r 3)))) lim-ok))))
+
+;; Binary search `sv` (sorted by `foff`) for the rightmost index with `foff <= elo`, returning index or `-1`.
+(def- xav-arr-bsearch ((sv vec) elo (lo i64) (hi i64) (best i64)) -> i64
+  (if (fx> lo hi) best
+    (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1))) (foff (at (cdr (at sv mid)) 1)))
+      (if (<= foff elo) (xav-arr-bsearch sv elo (fx+ mid 1) hi mid) (xav-arr-bsearch sv elo lo (fx- mid 1) best)))))
+
+;; Walk backwards from `pos` in `sv` while `foff + cnt*stride > elo` (at most the overlapping rows, O(1) for disjoint fields).
+(def- xav-arr-scan-back ((sv vec) (pos i64) elo ehi (aw i64) (ssz i64) (slack any) (is-ptr bool) (lim i64)) -> bool
+  (if (or (fx< pos 0) (fx<= lim 0)) nil
+    (let ((r (cdr (at sv pos))))
+      (cond
+        ((xav-arr-row-ok-p r elo ehi aw ssz slack is-ptr) t)
+        ((< (+ (at r 1) (* (at r 2) (at r 3))) elo) nil)
+        (t (xav-arr-scan-back sv (fx- pos 1) elo ehi aw ssz slack is-ptr (fx- lim 1)))))))
+(def- xav-arr-any-row-p ((xs list) elo ehi (aw i64) (ssz i64) (slack any) (is-ptr bool)) -> bool
+  (cond ((null xs) nil) ((xav-arr-row-ok-p (cdr (car xs)) elo ehi aw ssz slack is-ptr) t) (t (xav-arr-any-row-p (cdr xs) elo ehi aw ssz slack is-ptr))))
+;; True when a declared row of bucket `bk` contains the access: O(1) exact-offset probe, then O(log R) sorted search.
+(def xav-arr-match-aa ((aa-idx vec) (bk str) elo ehi (aw i64) (ssz i64) (slack any) (is-ptr bool)) -> bool
+  (or (xav-arr-any-row-p (get-or (at aa-idx 0) (cat bk ":" (str elo)) nil) elo ehi aw ssz slack is-ptr)
+      (let ((sv (get-or (at aa-idx 1) bk nil)))
+        (and (vecp sv) (xav-arr-scan-back sv (xav-arr-bsearch sv elo 0 (fx- (vec-len sv) 1) -1) elo ehi aw ssz slack is-ptr 8)))))
+(def xav-arr-has-kind-p ((aa list) (k str)) -> bool
+  (cond ((null aa) nil) ((equal (at (car aa) 0) k) t) (t (xav-arr-has-kind-p (cdr aa) k))))
+
+;; Check that each struct row fits a struct of its function. A row only restricts accesses, and the compiler may have removed
+;; the one it describes, so an unused row is not an error. For the same reason a slice row needs no slice here: it may
+;; describe a stack buffer or a constant whose accesses are all gone, and a used one is checked at each access.
+(def- xav-arr-chk-rows ((aa list) (pps list) (fn str)) -> str
+  (if (null aa) ""
+    (let* ((r (car aa)) (end (+ (at r 1) (* (at r 2) (at r 3)))))
+      (if (or (equal (at r 0) "slice") (xav-arr-any-size-p pps end)) (xav-arr-chk-rows (cdr aa) pps fn)
+        (cat fn ": A1/A2 array-access row (" (at r 0) " off=" (str (at r 1)) " count=" (str (at r 2)) " stride=" (str (at r 3)) ") fits no struct of this function")))))
+(def- xav-arr-any-size-p ((pps list) end) -> bool (cond ((null pps) nil) ((<= end (at (car pps) 2)) t) (t (xav-arr-any-size-p (cdr pps) end))))
+
+(def- xav-arr-insts-has-8a-lbl-p ((insts list) (x64 bool)) -> bool
+  (cond
+    ((null insts) nil)
+    ((let ((ins (car insts)))
+       (and (pairp ins) (if x64 (equal (car ins) 15) (eq (car ins) 'adr-lbl)) (fx>= (xav-list-len ins) 3) (xav-arr-lbl-p (nth 2 ins)))) t)
+    (t (xav-arr-insts-has-8a-lbl-p (cdr insts) x64))))
+
+;; Verify `pp` and `sp` argument indices are completely disjoint.
+(def- xav-arr-pp-sp-disjoint-p ((pps list) (sps list)) -> bool
+  (let ((pm (xav-arr-pp-gi-set pps (map))))
+    (xav-arr-sp-no-hit-p sps pm)))
+(def- xav-arr-pp-gi-set ((pps list) (m map)) -> map
+  (if (null pps) m (xav-arr-pp-gi-set (cdr pps) (put m (at (car pps) 0) t))))
+(def- xav-arr-sp-no-hit-p ((sps list) (pm map)) -> bool
+  (cond ((null sps) t)
+        ((or (has pm (at (car sps) 0)) (has pm (at (car sps) 1))) nil)
+        (t (xav-arr-sp-no-hit-p (cdr sps) pm))))
+
+;; Count `i64`/`ptr` GPR parameters in optional v2 MIR evidence `(ev 1 (air-fn nm (params ...) ...) ...)`, or `-1` if absent.
+(def- xav-arr-ev-ngpr ((fe list)) -> i64
+  (if (fx< (xav-list-len fe) 7) -1
+    (let ((ev (nth 6 fe)))
+      (if (and (pairp ev) (xav-arr-plist-p ev) (fx>= (xav-list-len ev) 3) (symbolp (car ev)) (equal (str (car ev)) "ev"))
+        (let ((af (nth 2 ev)))
+          (if (and (pairp af) (xav-arr-plist-p af) (fx>= (xav-list-len af) 3) (pairp (nth 2 af)) (xav-arr-plist-p (nth 2 af)))
+            (xav-arr-ev-cnt-gpr (cdr (nth 2 af)) 0) -1))
+        -1))))
+(def- xav-arr-ev-cnt-gpr ((ps list) (c i64)) -> i64
+  (if (null ps) c
+    (let* ((p (car ps)) (ty (if (and (pairp p) (pairp (cdr p))) (str (nth 1 p)) "")))
+      (xav-arr-ev-cnt-gpr (cdr ps) (if (or (equal ty "f32") (equal ty "f64")) c (fx+ c 1))))))
+
+;; Check every `gi` in `pps` and `sps` lies strictly below `ngpr` (when `ngpr >= 0`).
+(def- xav-arr-gis-in-range-p ((pps list) (sps list) (ngpr i64)) -> bool
+  (cond
+    ((fx< ngpr 0) t)
+    ((pairp pps) (if (fx< (at (car pps) 0) ngpr) (xav-arr-gis-in-range-p (cdr pps) sps ngpr) nil))
+    ((pairp sps) (if (fx< (at (car sps) 1) ngpr) (xav-arr-gis-in-range-p nil (cdr sps) ngpr) nil))
+    (t t)))
+
+;; Split per-function `(s3-8a-pp ...)` body into `(vec pp-rows sp-rows err)` supporting optional trailing `(sp ...)`.
+(def- xav-arr-parse-hdr-body ((items list) (pp-raw list) (sp-raw any) (has-sp bool)) -> vec
+  (cond
+    ((null items)
+     (let ((pr (xav-arr-parse-pp-rows (reverse pp-raw) (map) nil)))
+       (if (not (equal (cdr pr) "")) (vec nil nil (cdr pr))
+         (let ((sr (if has-sp (xav-arr-parse-sp-rows sp-raw (map) nil) (cons nil ""))))
+           (if (not (equal (cdr sr) "")) (vec nil nil (cdr sr)) (vec (car pr) (car sr) ""))))))
+    ((and (pairp (car items)) (xav-arr-plist-p (car items)) (symbolp (car (car items))) (equal (str (car (car items))) "sp"))
+     (if has-sp (vec nil nil "duplicate (sp ...) in (s3-8a-pp ...)")
+       (xav-arr-parse-hdr-body (cdr items) pp-raw (cdr (car items)) t)))
+    (t (xav-arr-parse-hdr-body (cdr items) (cons (car items) pp-raw) sp-raw has-sp))))
+
+;; Parse and cross-check per-function MIR header `(nth 5 fe)` (`(s3-8a-pp ... [(sp ...)])`) against `meta-pps` AND `meta-sps`.
+(def- xav-arr-check-fn-hdr ((fe list) (fn str) (meta-pps any) (meta-sps any)) -> vec
+  (let* ((h5 (nth 5 fe))
+         (is-pp (and (pairp h5) (xav-arr-plist-p h5) (symbolp (car h5)) (equal (str (car h5)) "s3-8a-pp")))
+         (ngpr (xav-arr-ev-ngpr fe)))
+    (cond
+      (is-pp
+       (let ((hr (xav-arr-parse-hdr-body (cdr h5) nil nil nil)))
+         (cond
+           ((not (equal (at hr 2) "")) (vec nil nil (cat fn ": " (at hr 2))))
+           ((not (equal (at hr 0) meta-pps))
+            (vec nil nil (cat fn ": A3 MIR header (s3-8a-pp ...) disagrees with s3-8a-meta ptr-params (forged or stripped metadata)")))
+           ((not (equal (at hr 1) meta-sps))
+            (vec nil nil (cat fn ": A3 MIR header (s3-8a-pp (sp ...)) disagrees with s3-8a-meta slice-params (forged or stripped metadata)")))
+           ((not (xav-arr-pp-sp-disjoint-p (at hr 0) (at hr 1)))
+            (vec nil nil (cat fn ": A3 overlapping ptr-params and slice-params argument indices")))
+           ((not (xav-arr-gis-in-range-p (at hr 0) (at hr 1) ngpr))
+            (vec nil nil (cat fn ": A3 ptr-params/slice-params argument index exceeds MIR evidence GPR parameter count")))
+           (t hr))))
+      ((or (pairp meta-pps) (pairp meta-sps))
+       (vec nil nil (cat fn ": A3 s3-8a-meta ptr-params/slice-params declared without matching MIR function header (s3-8a-pp ...)")))
+      (t (vec nil nil "")))))
+
+;; True when `x`, an operand or a list of operands, names a pointer table or extern object.
+(def- xav-arr-names-8a-p (x) -> bool
+  (cond ((pairp x) (or (xav-arr-names-8a-p (car x)) (xav-arr-names-8a-p (cdr x)))) ((null x) nil) (t (xav-arr-lbl-p (if (symbolp x) (str x) x)))))
+;; The same for instruction `ins`, apart from operand 2 when `lbl-op` says that it is the address operand.
+(def- xav-arr-stray-lbl-p (ins (lbl-op bool)) -> bool
+  (if lbl-op (or (xav-arr-names-8a-p (nth 1 ins)) (and (not (stringp (nth 2 ins))) (xav-arr-names-8a-p (nth 2 ins))) (xav-arr-names-8a-p (cdr (cdr (cdr ins))))) (xav-arr-names-8a-p ins)))
+
+;; Scan and rewrite `xpt_*`/`xeo_*` label refs in `insts`, recording verified `cnt8` and ordered `(lbl . rd)` `seq8`.
+(def- xav-arr-bind-insts ((insts list) (x64 bool) (ptm map) (eom map) (fn str) (idx i64) (cnt8 map) (seq8 list) (acc list)) -> vec
+  (if (null insts)
+    (vec (reverse acc) cnt8 seq8 "")
+    (let* ((ins (car insts))
+           (lbl-op (and (pairp ins) (if x64 (equal (car ins) 15) (eq (car ins) 'adr-lbl)) (fx>= (xav-list-len ins) 3)))
+           (lbl (if lbl-op (nth 2 ins) nil)))
+      (cond
+        ;; Only the plain address form is checked against an object's size, so no other instruction may name one.
+        ((xav-arr-stray-lbl-p ins lbl-op)
+         (vec nil cnt8 seq8 (cat fn "@" (str idx) ": A4/A5 pointer-table or extern-object label outside a plain address load: " (format-sexp ins))))
+        ((not (and lbl-op (xav-arr-lbl-p lbl)))
+         (xav-arr-bind-insts (cdr insts) x64 ptm eom fn (fx+ idx 1) cnt8 seq8 (cons ins acc)))
+        ((and (xav-arr-pfx-p lbl "xpt_") (not (has ptm lbl)))
+         (vec nil cnt8 seq8 (cat fn "@" (str idx) ": A4 undeclared pointer-table label " (str lbl))))
+        ((and (xav-arr-pfx-p lbl "xeo_") (not (has eom lbl)))
+         (vec nil cnt8 seq8 (cat fn "@" (str idx) ": A5 undeclared or unauthorized extern-object label " (str lbl))))
+        (t (let* ((rd (nth 1 ins))
+                  (rw (if x64 (list 4 rd 268435456) (list 'movz rd 4096 1))))
+             (xav-arr-bind-insts (cdr insts) x64 ptm eom fn (fx+ idx 1)
+               (put cnt8 lbl (fx+ (get-or cnt8 lbl 0) 1)) (cons (cons lbl rd) seq8) (cons rw acc))))))))
+
+;; Check every key in `m` exists in `fn-set`, returning error string or `""`.
+(def- xav-arr-chk-meta-fns ((ks list) (fn-set map) (sec str)) -> str
+  (cond
+    ((null ks) "")
+    ((not (has fn-set (car ks))) (cat "A3: s3-8a-meta " sec " references unknown MIR function " (car ks)))
+    (t (xav-arr-chk-meta-fns (cdr ks) fn-set sec))))
+
+;; Check every function's MIR header against the metadata and bind its data labels. Returns
+;; `#(functions label-counts label-sequence err kinds headers)`, where `headers` maps names to `(ptr-rows . slice-rows)`.
+(def- xav-arr-check-fents ((fents list) (x64 bool) (meta vec) (fn-set map) (hdrs map) (cnt8 map) (seq8 list) (acc list)) -> vec
+  (if (null fents)
+    (let* ((e1 (xav-arr-chk-meta-fns (map-keys (at meta 0)) fn-set "ptr-params"))
+           (e2 (if (equal e1 "") (xav-arr-chk-meta-fns (map-keys (at meta 7)) fn-set "slice-params") e1))
+           (e3 (if (equal e2 "") (xav-arr-chk-meta-fns (map-keys (at meta 1)) fn-set "array-accesses") e2)))
+      (vec (reverse acc) cnt8 (reverse seq8) e3 fn-set hdrs))
+    ;; An entry without a header slot has no header: the checks below then apply to its labels and metadata as usual.
+    (let* ((fe0 (car fents)) (fe (if (and (pairp fe0) (xav-arr-plist-p fe0) (fx= (xav-list-len fe0) 5)) (append fe0 (list nil)) fe0)))
+      (if (not (and (pairp fe) (xav-arr-plist-p fe) (fx>= (xav-list-len fe) 6) (xav-arr-plist-p (nth 4 fe))))
+        (vec nil cnt8 seq8 "A3: malformed MIR function entry in S3-8a audit" fn-set hdrs)
+        (let* ((fn (str (nth 0 fe))) (hr (xav-arr-check-fn-hdr fe fn (get-or (at meta 0) fn nil) (get-or (at meta 7) fn nil)))
+               (br (xav-arr-bind-insts (nth 4 fe) x64 (at meta 2) (at meta 3) fn 0 cnt8 seq8 nil)) (h5 (nth 5 fe))
+               (h5-new (if (and (pairp h5) (symbolp (car h5)) (equal (str (car h5)) "s3-8a-pp")) nil h5)))
+          (cond
+            ((not (equal (at hr 2) "")) (vec nil cnt8 seq8 (at hr 2) fn-set hdrs))
+            ((not (equal (at br 3) "")) (vec nil cnt8 seq8 (at br 3) fn-set hdrs))
+            (t (xav-arr-check-fents (cdr fents) x64 meta (put fn-set fn (if (xav-arr-isr-kind-p (str (nth 3 fe))) 'isr 'leaf)) (put hdrs fn (cons (at hr 0) (at hr 1)))
+                 (at br 1) (at br 2)
+                 (cons (cons (nth 0 fe) (cons (nth 1 fe) (cons (nth 2 fe) (cons (nth 3 fe) (cons (at br 0) (cons h5-new (cdr (cdr (cdr (cdr (cdr (cdr fe)))))))))))) acc)))))))))
+(def- xav-arr-isr-kind-p ((k str)) -> bool (or (equal k "isr") (equal k "hw-isr") (equal k "hw-isr-err")))
+
+;; True when a direct callee in `insts` may leave a data-label address behind. A callee without an entry in `lbls` was not
+;; verified yet (mutual recursion), so it counts; a call of `fn` itself adds nothing.
+(def- xav-arr-calls-lbl-p ((insts list) (x64 bool) (fn str) (fm map) (lbls map)) -> bool
+  (cond ((null insts) nil)
+        ((let ((tg (at (xas-ctl (car insts) x64) 1))) (and (stringp tg) (has fm tg) (not (equal tg fn)) (get-or lbls tg t))) t)
+        (t (xav-arr-calls-lbl-p (cdr insts) x64 fn fm lbls))))
+;; True when `insts` read a system register, which may hold an address that other code put there.
+(def- xav-arr-reads-sys-p ((insts list)) -> bool (cond ((null insts) nil) ((xav-sd-sys-read-p (car (car insts))) t) (t (xav-arr-reads-sys-p (cdr insts)))))
+;; True when `insts` jump through a register, as a jump table does. Neither liveness nor the call analysis follows such a jump,
+;; so its function is always checked itself, and that check rejects the jump.
+(def- xav-arr-has-ind-p ((insts list)) -> bool
+  (cond ((null insts) nil) ((or (equal (car (car insts)) 60) (eq (car (car insts)) 'br)) t) (t (xav-arr-has-ind-p (cdr insts)))))
+;; Verify the functions named by `order` (callees first). `lbls` records whether each may leave a label address behind.
+(def- xav-arr-verify-fns (order (fm map) (m vec) (hdrs map) (memo map) (lbls map)) -> str
+  (if (null order) ""
+    (let* ((fn (car order)) (fe (get fm fn)) (insts (nth 4 fe)) (x64 (at m 1)) (hd (get hdrs fn)) (aas (get-or (at (at m 3) 1) fn nil))
+           (er (xav-arr-chk-rows aas (car hd) fn))
+           (need (or (pairp (car hd)) (pairp (cdr hd)) (pairp aas) (xav-arr-insts-has-8a-lbl-p insts x64) (xav-arr-reads-sys-p insts) (xav-arr-has-ind-p insts) (xav-arr-calls-lbl-p insts x64 fn fm lbls))))
+      (if (not (equal er "")) er
+        (let* ((r (xas-verify m fn memo)) (res (cdr r)) (lb (put lbls fn (and need (xas-leaks-label-p res)))))
+          (cond
+            ((not need) (xav-arr-verify-fns (cdr order) fm m hdrs (car r) lb))
+            ((not (equal (at res 1) "")) (at res 1))
+            (t (xav-arr-verify-fns (cdr order) fm m hdrs (car r) lb))))))))
+(def- xav-arr-fent-map ((fents list) (m map)) -> map (if (null fents) m (xav-arr-fent-map (cdr fents) (put m (str (nth 0 (car fents))) (car fents)))))
+;; Verify all functions of the dump; returns the `xav-arr-check-fents` vector with the first error in slot 3.
+(def- xav-arr-verify-fents ((fents list) (x64 bool) (meta vec) (sd-rows map) (ext-m any)) -> vec
+  (let ((c (xav-arr-check-fents fents x64 meta (map) (map) (map) nil nil)))
+    (if (or (not (equal (at c 3) "")) (not (xav-arr-any-8a-p fents x64 meta))) c
+      (let* ((fm (xav-arr-fent-map fents (map))) (o (xav-sd-call-order-pub fents x64))
+             (er (xav-arr-verify-fns (if (null o) (map-keys fm) o) fm (xas-module fents x64 meta sd-rows ext-m (at c 5)) (at c 5) (map) (map))))
+        (vec (at c 0) (at c 1) (at c 2) er (at c 4) (at c 5))))))
+
+;;; ============================================================================
+;;; 4. Staged ELF64 Object Audit (A4 Payload + Relocs & A5 `.rela.text` + `xa_dsig_*`)
+;;; ============================================================================
+
+;; Little-endian unsigned read of `n` bytes at `off` in `s`.
+(def- xav-arr-rd ((s str) (off i64) (n i64)) -> any
+  (if (or (< off 0) (<= n 0) (> (+ off n) (len s))) 0 (xav-arr-rd-loop s off (fx+ off (fx- n 1)) 0)))
+(def- xav-arr-rd-loop ((s str) (off i64) (i i64) acc) -> any
+  (cond ((fx< i off) acc) ((fx>= i (len s)) 0) (t (xav-arr-rd-loop s off (fx- i 1) (+ (* acc 256) (at s i))))))
+
+;; Wrap signed/unsigned integer to exact 64-bit unsigned representation (matching ELF64 qword storage).
+(def- xav-arr-u64 ((v any)) -> any
+  (let ((r (mod v 18446744073709551616))) (if (< r 0) (+ r 18446744073709551616) r)))
+
+;; Sum exact declared byte size of all pointer tables in `ptl`, verifying contiguous 8-byte layout.
+(def- xav-arr-pts-total-sz ((ptl list) (cur i64)) -> i64
+  (if (null ptl) cur
+    (let ((pt (car ptl)))
+      (if (not (fx= (at pt 3) cur)) -1 (xav-arr-pts-total-sz (cdr ptl) (fx+ cur (fx* (at pt 4) 8)))))))
+
+;; Verify exact 8-byte payload qwords of every pointer-table entry (`int`/`leaf-off` literal, reloc slots zero) and collect `exp-m`.
+(def- xav-arr-chk-pt-payload ((s str) (fbase i64) (ptl list) (exp-m map)) -> (pair map str)
+  (if (null ptl) (cons exp-m "")
+    (let* ((pt (car ptl)) (base (at pt 3))
+           (r (xav-arr-chk-pt-ents-pay s fbase base (at pt 5) exp-m)))
+      (if (not (equal (cdr r) "")) r (xav-arr-chk-pt-payload s fbase (cdr ptl) (car r))))))
+
+(def- xav-arr-chk-pt-ents-pay ((s str) (fbase i64) (base i64) (ents list) (exp-m map)) -> (pair map str)
+  (if (null ents) (cons exp-m "")
+    (let* ((e (car ents)) (off (+ base (at e 0))) (k (at e 1)) (add (at e 3))
+           (got (xav-arr-rd s (+ fbase off) 8))
+           (is-lit (or (equal k "int") (equal k "leaf-off")))
+           (want (if is-lit (xav-arr-u64 add) 0)))
+      (if (not (= got want))
+        (cons exp-m (cat "A4: pointer-table payload mismatch at offset " (str off) " (got " (str got) ", expected " (str want) ")"))
+        (xav-arr-chk-pt-ents-pay s fbase base (cdr ents) (if is-lit exp-m (put exp-m off e)))))))
+
+;; Parse decimal integer suffix after prefix `pfx` in `s`, returning `-1` on mismatch.
+(def- xav-arr-parse-pfx-off ((s str) (pfx str)) -> i64
+  (if (not (xav-arr-pfx-p s pfx)) -1
+    (let ((tail (sub s (len pfx) (len s))))
+      (xav-arr-parse-uint tail 0 (len tail) 0 1073741824))))
+
+;; Find ALL `SHT_RELA` sections targeting section index `tgt-idx` (`-1` none, `>= 0` unique, `-2` duplicate!).
+(def- xav-arr-find-rela-for ((secs vec) (i i64) (n i64) (tgt-idx i64) (found i64)) -> i64
+  (if (fx>= i n) found
+    (let ((h (at secs i)))
+      (if (and (= (at h 1) 4) (= (at h 6) tgt-idx))
+        (if (fx>= found 0) -2 (xav-arr-find-rela-for secs (fx+ i 1) n tgt-idx i))
+        (xav-arr-find-rela-for secs (fx+ i 1) n tgt-idx found)))))
+
+;; True when a pointer-table relocation is `.rodata:<offset>` target `tgt` itself, at most one past the end of `.rodata`.
+(def- xav-arr-ro-rela-ok-p ((tgt str) (sym vec) (add any) (secs vec) (nm map)) -> bool
+  (let ((ri (get-or nm ".rodata" -1)) (wo (xav-arr-parse-pfx-off tgt ".rodata:")))
+    (and (fx>= ri 0) (= (at sym 3) ri) (= (fxand (at sym 1) 15) 3) (= (at sym 4) 0) (>= wo 0) (= add wo) (<= wo (at (at secs ri) 4)))))
+;; Verify exact `r_sym` and `r_addend` of one pointer-table relocation against declared entry `exp`.
+(def- xav-arr-chk-one-pt-rela ((exp vec) (sym vec) (add any) (secs vec) (ci i64) (pt-idx i64) (nm map) (ptm map) (sd-rows map) (ents map)) -> str
+  (let* ((k (at exp 1))
+         (tgt (at exp 2))
+         (eadd (at exp 3))
+         (snm (at sym 0))
+         (sty (fxand (at sym 1) 15))
+         (shn (at sym 3))
+         (val (at sym 4)))
+    (cond
+      ((or (equal k "isr") (equal k "leaf"))
+       (let ((want-off (xav-arr-parse-pfx-off tgt ".text:")))
+         (cond
+           ((not (and (= sty 3) (= shn ci) (= val 0) (>= want-off 0) (= add want-off)))
+            (cat "A4: ptr-table " k " reloc target/addend mismatch (expected .text+" (str want-off) ")"))
+           ((not (equal (str (get-or ents want-off "")) k))
+            (cat "A4: ptr-table " k " target .text+" (str want-off) " is not the entry of a verified " k " function"))
+           (t ""))))
+      ((equal k "link")
+       (if (and (= shn 0) (equal snm tgt) (= add eadd)) ""
+         (cat "A4: ptr-table link-addr reloc mismatch (expected UND " tgt "+" (str eadd) ")")))
+      ((equal k "static")
+       (let* ((row (if (mapp sd-rows) (get-or sd-rows tgt nil) nil))
+              (si (if (vecp row) (get-or nm (at row 1) -1) -1))
+              (want-a (if (vecp row) (+ (at row 5) eadd) -1)))
+         (cond
+           ((not (and (vecp row) (>= eadd 0) (<= eadd (at row 2)) (not (has (at row 4) "atomic")) (not (has (at row 4) "tls"))))
+            (cat "A4: ptr-table static-addr target " tgt " is out of bounds, :atomic, :tls, or undeclared"))
+           ((and (fx>= si 0) (= shn si)
+                 (or (and (= sty 3) (= val 0) (= add want-a))
+                     (and (= sty 1) (= (+ val add) want-a))))
+            "")
+           (t (cat "A4: ptr-table static-addr reloc mismatch for " tgt)))))
+      ((or (equal k "blob") (equal k "blob-end"))
+       (if (xav-arr-ro-rela-ok-p tgt sym add secs nm) "" (cat "A4: ptr-table " k " reloc mismatch for " tgt)))
+      ((equal k "const")
+       (cond
+         ((xav-arr-pfx-p tgt "xpt_")
+          (let ((pt (get-or ptm tgt nil)))
+            (if (and (vecp pt) (= shn pt-idx) (= sty 3) (= val 0) (= add (at pt 3))) ""
+              (cat "A4: ptr-table self/const-addr reloc mismatch for " tgt))))
+         ((xav-arr-ro-rela-ok-p tgt sym add secs nm) "")
+         (t (cat "A4: ptr-table const-addr reloc mismatch for " tgt))))
+      (t (cat "A4: unsupported ptr-table entry kind " k)))))
+
+;; Map `.text` offsets of `STT_FUNC` symbols that name a verified MIR function (after prefix `pfx`) to its kind (`leaf` or
+;; `isr`).
+(def- xav-arr-text-ents ((syms vec) (i i64) (n i64) (ci i64) (kinds map) (x64 bool) (pfx str) (m map)) -> map
+  (if (fx>= i n) m
+    (let* ((sym (at syms i)) (raw (at sym 0)) (nm (if (and (stringp raw) (xav-str-starts-with-p raw pfx)) (sub raw (len pfx) (len raw)) "")) (fnm (if x64 (cat "xfn:" nm) nm)))
+      (xav-arr-text-ents syms (fx+ i 1) n ci kinds x64 pfx
+        (if (and (= (at sym 3) ci) (= (fxand (at sym 1) 15) 2) (has kinds fnm)) (put m (at sym 4) (get kinds fnm)) m)))))
+
+;; Verify every Elf64_Rela in `.rela.rodata.ptrs` / `.rela.data.rel.ro` matches `exp-m` 1-to-1 including `r_sym` and `r_addend`.
+(def- xav-arr-chk-pt-relas ((s str) (p i64) (end i64) (want-rt i64) (syms vec) (secs vec) (ci i64) (pt-idx i64) (nm map) (ptm map) (sd-rows map) (ents map) (exp-m map) (seen map)) -> str
+  (if (fx>= p end)
+    (if (fx= (map-len seen) (map-len exp-m)) "" "A4: pointer-table ELF object is missing declared relocations")
+    (let* ((off (xav-arr-rd s p 8)) (info (xav-arr-rd s (fx+ p 8) 8)) (add (xav-sdo-s64-pub s (fx+ p 16)))
+           (rt (mod info 4294967296)) (si (/ info 4294967296)))
+      (cond
+        ((not (= rt want-rt)) (cat "A4: pointer-table relocation at " (str off) " has bad r_type " (str rt)))
+        ((not (has exp-m off)) (cat "A4: undeclared pointer-table relocation at offset " (str off)))
+        ((has seen off) (cat "A4: duplicate pointer-table relocation at offset " (str off)))
+        ((or (<= si 0) (>= si (vec-len syms))) (cat "A4: pointer-table relocation at " (str off) " has invalid r_sym"))
+        (t (let ((ce (xav-arr-chk-one-pt-rela (get exp-m off) (at syms si) add secs ci pt-idx nm ptm sd-rows ents)))
+             (if (not (equal ce "")) ce
+               (xav-arr-chk-pt-relas s (fx+ p 24) end want-rt syms secs ci pt-idx nm ptm sd-rows ents exp-m (put seen off t)))))))))
+
+;; Build lookup maps for `.rela.text` A4/A5 binding: `pt-off -> xpt_lbl`, `pt-sym -> xpt_lbl`, `eo-sym -> xeo_lbl`, `dsig -> t`.
+(def- xav-arr-pt-off-lbls ((ptl list) (om map) (sm map)) -> (pair map map)
+  (if (null ptl) (cons om sm)
+    (let ((pt (car ptl))) (xav-arr-pt-off-lbls (cdr ptl) (put om (at pt 3) (at pt 0)) (put sm (at pt 1) (at pt 0))))))
+
+(def- xav-arr-eo-sym-lbls ((eol list) (em map) (dm map)) -> (pair map map)
+  (if (null eol) (cons em dm)
+    (let ((eo (car eol)))
+      (xav-arr-eo-sym-lbls (cdr eol) (put em (at eo 1) (at eo 0)) (if (at eo 5) dm (put dm (at eo 6) t))))))
+
+;; True when the relocation at `off` is a companion's anchor: a zero-displacement `jmp`/`b` (`R_X86_64_PLT32` /
+;; `R_AARCH64_JUMP26`) that nothing falls through to, because a trap or another such branch comes before it. Linkers must
+;; resolve a branch target but may discard an `R_*_NONE`, and with it the size check.
+(def- xav-arr-dsig-site-ok-p ((code str) off (rt i64) (add any) (x64 bool)) -> bool
+  (if x64
+    (and (= rt 4) (= add -4) (>= off 3) (<= (+ off 4) (len code)) (fx= (at code (- off 1)) 233) (= (xav-arr-rd code off 4) 0)
+         (or (= (xav-arr-rd code (- off 3) 2) 2831)
+             (and (>= off 6) (fx= (at code (- off 6)) 233) (= (xav-arr-rd code (- off 5) 4) 0))))
+    (and (= rt 282) (= add 0) (>= off 4) (= (mod off 4) 0) (<= (+ off 4) (len code)) (= (xav-arr-rd code off 4) 335544320)
+         (or (= (xav-arr-rd code (- off 4) 4) 3558866944) (= (xav-arr-rd code (- off 4) 4) 335544320)))))
+
+;; Scan `.rela.text` binding every `xpt_*`/`xeo_*` relocation site/type/addend/rd and every required `xa_dsig_*` branch.
+(def- xav-arr-chk-text-relas ((s str) (p i64) (end i64) (syms vec) (code str) (x64 bool) (pt-idx i64)
+                              (pt-om map) (pt-sm map) (eo-sm map) (dsig-need map)
+                              (dsig-seen map) (cnt map) (hi-m map) (lo-m map) (sites list)) -> vec
+  (if (fx>= p end)
+    (let ((pe (if x64 "" (xav-sdo-check-pairs-pub hi-m lo-m))))
+      (vec dsig-seen cnt sites pe))
+    (let* ((off (xav-arr-rd s p 8)) (info (xav-arr-rd s (fx+ p 8) 8)) (add (xav-sdo-s64-pub s (fx+ p 16)))
+           (rt (mod info 4294967296)) (si (/ info 4294967296))
+           (sym (if (and (> si 0) (< si (vec-len syms))) (at syms si) nil))
+           (snm (if (null sym) "" (at sym 0))) (sty (if (null sym) -1 (fxand (at sym 1) 15))) (shn (if (null sym) -1 (at sym 3)))
+           (is-pt (and (fx>= pt-idx 0) (= shn pt-idx)))
+           (is-eo (and (= shn 0) (has eo-sm snm)))
+           (is-ds (and (= shn 0) (has dsig-need snm))))
+      (cond
+        ((and is-ds (= (fxshr (at sym 1) 4) 1) (xav-arr-dsig-site-ok-p code off rt add x64))
+         (xav-arr-chk-text-relas s (fx+ p 24) end syms code x64 pt-idx pt-om pt-sm eo-sm dsig-need
+           (put dsig-seen snm t) cnt hi-m lo-m sites))
+        (is-ds
+         (vec nil nil nil
+           (if (= (fxshr (at sym 1) 4) 1)
+             (cat "A5: extern-object companion '" snm "' at " (str off) " is not an unreachable branch (r_type " (str rt) ")")
+             (cat "A5: extern-object companion '" snm "' must be strong STB_GLOBAL (not STB_WEAK/STB_LOCAL)"))))
+        ((not (or is-pt is-eo))
+         (xav-arr-chk-text-relas s (fx+ p 24) end syms code x64 pt-idx pt-om pt-sm eo-sm dsig-need
+           dsig-seen cnt hi-m lo-m sites))
+        (t
+         (let* ((direct-r (if x64 (= rt 2) (or (= rt 275) (= rt 277))))
+                (lbl (cond
+                       ((not direct-r) nil)
+                       ((and is-pt (= sty 3)) (get-or pt-om (if x64 (+ add 4) add) nil))
+                       ((and is-pt (= sty 1) (= add (if x64 -4 0))) (get-or pt-sm snm nil))
+                       ((and is-eo (= add (if x64 -4 0))) (get eo-sm snm))
+                       (t nil)))
+                (rd (cond ((null lbl) -1) (x64 (xav-sdo-x64-direct-rd-pub code off)) (t (xav-sdo-a64-site-rd-pub code off rt)))))
+           (cond
+             ((not direct-r) (vec nil nil nil (cat "A4/A5: bad .rela.text r_type " (str rt) " against S3-8a symbol at " (str off))))
+             ((null lbl) (vec nil nil nil (cat "A4/A5: .rela.text relocation at " (str off) " has invalid S3-8a target/addend")))
+             ((fx< rd 0) (vec nil nil nil (cat "A4/A5: .rela.text relocation at " (str off) " has invalid instruction bytes")))
+             (t (let* ((hi-p (or x64 (= rt 275)))
+                       (hi1 (if (and (not x64) hi-p) (put hi-m off (vec lbl rd)) hi-m))
+                       (lo1 (if (and (not x64) (not hi-p)) (put lo-m off (vec lbl rd)) lo-m))
+                       (sites1 (if hi-p (cons (vec off lbl rd) sites) sites)))
+                  (xav-arr-chk-text-relas s (fx+ p 24) end syms code x64 pt-idx pt-om pt-sm eo-sm dsig-need
+                    dsig-seen (put cnt lbl (fx+ (get-or cnt lbl 0) 1)) hi1 lo1 sites1))))))))))
+
+;; Compare `.rela.text` S3-8a reference counts against verified MIR counts (`per` = 1 x64 / 2 a64).
+(def- xav-arr-chk-8a-counts ((ks list) (want map) (got map) (per i64)) -> str
+  (cond
+    ((null ks) "")
+    ((not (= (fx* per (get-or want (car ks) 0)) (get-or got (car ks) 0)))
+     (cat "A4/A5: S3-8a label " (car ks) " has " (str (get-or got (car ks) 0)) " object relocs vs " (str (get-or want (car ks) 0)) " verified MIR refs"))
+    (t (xav-arr-chk-8a-counts (cdr ks) want got per))))
+
+;; Verify all required `xa_dsig_*` companions had a branch relocation in `.rela.text`.
+(def- xav-arr-chk-dsig-seen ((ks list) (seen map)) -> str
+  (cond
+    ((null ks) "")
+    ((not (has seen (car ks))) (cat "A5: extern-object companion '" (car ks) "' missing branch relocation in .rela.text"))
+    (t (xav-arr-chk-dsig-seen (cdr ks) seen))))
+
+;; Verify every declared `extern-object` symbol (and its non-`:linker` `xa_dsig_*` companion) is present as a unique strong `STB_GLOBAL` `SHN_UNDEF` in `.symtab`.
+(def- xav-arr-chk-eo-syms ((eol list) (syms vec) (sm map)) -> str
+  (if (null eol) ""
+    (let* ((eo (car eol)) (sym (at eo 1)) (lnk (at eo 5)) (dsig (at eo 6))
+           (hs (get-or sm sym nil))
+           (sv (if (and (pairp hs) (null (cdr hs))) (at syms (car hs)) nil))
+           (ok-s (and (vecp sv) (= (at sv 3) 0) (= (fxshr (at sv 1) 4) 1)))
+           (hd (if lnk nil (get-or sm dsig nil)))
+           (dv (if (and (pairp hd) (null (cdr hd))) (at syms (car hd)) nil))
+           (ok-d (or lnk (and (vecp dv) (= (at dv 3) 0) (= (fxshr (at dv 1) 4) 1)))))
+      (cond
+        ((not ok-s) (cat "A5: extern-object symbol '" sym "' missing or not strong STB_GLOBAL SHN_UNDEF in staged ELF object"))
+        ((not ok-d) (cat "A5: extern-object companion '" dsig "' missing or not strong STB_GLOBAL SHN_UNDEF in staged ELF object"))
+        (t (xav-arr-chk-eo-syms (cdr eol) syms sm))))))
+
+;; Reject any undeclared `SHN_UNDEF` `xa_dsig_*` symbols or undeclared symbols defined in pointer-table section `pt-idx`.
+(def- xav-arr-chk-elf-extra-syms ((syms vec) (i i64) (n i64) (pt-idx i64) (pt-sm map) (ptm map) (dsig-need map)) -> str
+  (if (fx>= i n) ""
+    (let* ((sym (at syms i)) (nm (at sym 0)) (info (at sym 1)) (shn (at sym 3))
+           (val (at sym 4)) (sz (at sym 5)) (sty (fxand info 15)) (bind (fxshr info 4)))
+      (cond
+        ((and (= shn 0) (xav-arr-pfx-p nm "xa_dsig_") (not (has dsig-need nm)))
+         (cat "A5: undeclared SHN_UNDEF extern-object companion '" nm "' in staged ELF object"))
+        ((and (fx>= pt-idx 0) (= shn pt-idx))
+         (cond
+           ((= sty 3)
+            (if (and (= bind 0) (= val 0) (= sz 0))
+              (xav-arr-chk-elf-extra-syms syms (fx+ i 1) n pt-idx pt-sm ptm dsig-need)
+              "A4: malformed STT_SECTION symbol in pointer-table section"))
+           ((has pt-sm nm)
+            (let ((pt (get ptm (get pt-sm nm))))
+              (cond
+                ((not (and (= sty 1) (= val (at pt 3)) (= sz (fx* (at pt 4) 8)))) (cat "A4: pointer-table symbol '" nm "' offset/size mismatch in staged ELF object"))
+                ;; The metadata doesn't say whether a table is exported, but an exported one is always hidden.
+                ((not (or (= bind 0) (and (= bind 1) (= (fxand (at sym 2) 3) 2))))
+                 (cat "A4: pointer-table symbol '" nm "' is neither STB_LOCAL nor STB_GLOBAL+STV_HIDDEN in staged ELF object"))
+                (t (xav-arr-chk-elf-extra-syms syms (fx+ i 1) n pt-idx pt-sm ptm dsig-need)))))
+           (t (cat "A4: undeclared symbol '" nm "' defined in pointer-table section"))))
+        (t (xav-arr-chk-elf-extra-syms syms (fx+ i 1) n pt-idx pt-sm ptm dsig-need))))))
+
+;; Verify staged ELF64 `.rodata.ptrs`/`.data.rel.ro` (exact size, payload, relocs, symbols) AND `.rela.text` A4/A5 bindings.
+(def xav-arr-check-elf-obj ((s str) (secs vec) (nm map) (syms vec) (sm map) (ci i64) (x64 bool) (fs-p bool) (sd-rows map) (meta any)) -> str
+  (if (not (vecp meta))
+    (cond
+      ((or (has nm ".rodata.ptrs") (has nm ".data.rel.ro"))
+       "A4: undeclared pointer-table section in ELF object")
+      (t (xav-arr-chk-elf-extra-syms syms 1 (vec-len syms) -1 (map) (map) (map))))
+    (let* ((ptl (at meta 5))
+           (eol (at meta 6))
+           (ptm (at meta 2))
+           (cnt8 (if (fx> (vec-len meta) 8) (at meta 8) (map)))
+           (seq8 (if (fx> (vec-len meta) 9) (at meta 9) nil))
+           (pt-sec (if fs-p ".rodata.ptrs" ".data.rel.ro"))
+           (want-fl (if fs-p 2 3))
+           (want-rt (if x64 1 257))
+           (nsecs (vec-len secs))
+           (pi (if (null ptl) -1 (get-or nm pt-sec -1)))
+           (pt-m (xav-arr-pt-off-lbls ptl (map) (map)))
+           (eo-m (xav-arr-eo-sym-lbls eol (map) (map)))
+           (dsig-need (cdr eo-m))
+           (e-pt
+             (cond
+               ((null ptl)
+                (if (or (has nm ".rodata.ptrs") (has nm ".data.rel.ro"))
+                  "A4: undeclared pointer-table section in ELF object" ""))
+               ((fx< pi 0)
+                (cat "A4: missing " pt-sec " section in ELF object"))
+               (t
+                (let* ((h (at secs pi)) (tot-sz (xav-arr-pts-total-sz ptl 0))
+                       (ri (xav-arr-find-rela-for secs 1 nsecs pi -1)))
+                  (cond
+                    ((not (= (at h 1) 1)) (cat "A4: " pt-sec " must be SHT_PROGBITS"))
+                    ((not (= (at h 2) want-fl)) (cat "A4: " pt-sec " has wrong sh_flags (must be strictly read-only on freestanding)"))
+                    ((not (= (at h 4) tot-sz)) (cat "A4: " pt-sec " sh_size " (str (at h 4)) " != expected " (str tot-sz)))
+                    ;; Table entries are read with aligned 8-byte loads.
+                    ((not (xav-sdo-align-ok-p (at h 7) 8)) (cat "A4: " pt-sec " alignment " (str (at h 7)) " is no power of two of at least 8"))
+                    ((fx= ri -2) (cat "A4: duplicate SHT_RELA section targeting " pt-sec))
+                    (t (let ((pr (xav-arr-chk-pt-payload s (at h 3) ptl (map))))
+                         (cond
+                           ((not (equal (cdr pr) "")) (cdr pr))
+                           ((and (fx> (map-len (car pr)) 0) (fx< ri 0)) (cat "A4: missing .rela" pt-sec " relocation section"))
+                           ((and (fx= (map-len (car pr)) 0) (fx>= ri 0)) (cat "A4: unexpected .rela" pt-sec " for literal-only pointer table"))
+                           ((fx>= ri 0)
+                            (let ((rh (at secs ri)))
+                              (xav-arr-chk-pt-relas s (at rh 3) (+ (at rh 3) (at rh 4)) want-rt syms secs ci pi nm ptm sd-rows
+                                (xav-arr-text-ents syms 1 (vec-len syms) ci (if (fx> (vec-len meta) 10) (at meta 10) (map)) x64 (if (and (fx> (vec-len meta) 11) (stringp (at meta 11))) (at meta 11) "") (map)) (car pr) (map))))
+                           (t ""))))))))))
+      (if (not (equal e-pt ""))
+        e-pt
+        (let* ((e-eo (xav-arr-chk-eo-syms eol syms sm))
+               (e-ex (if (equal e-eo "") (xav-arr-chk-elf-extra-syms syms 1 (vec-len syms) pi (cdr pt-m) ptm dsig-need) e-eo)))
+          (cond
+            ((not (equal e-ex "")) e-ex)
+            ((and (null ptl) (null eol)) "")
+            (t
+             (let* ((tri (xav-arr-find-rela-for secs 1 nsecs ci -1))
+                    (code (let ((th (at secs ci))) (sub s (at th 3) (fx+ (at th 3) (at th 4))))))
+               (cond
+                 ((fx= tri -2) "A4/A5: duplicate SHT_RELA section targeting .text")
+                 ((fx< tri 0)
+                  (if (or (fx> (map-len cnt8) 0) (fx> (map-len dsig-need) 0))
+                    "A4/A5: missing .rela.text section for S3-8a references/companions" ""))
+                 (t (let* ((trh (at secs tri))
+                           (tr (xav-arr-chk-text-relas s (at trh 3) (+ (at trh 3) (at trh 4)) syms code x64 pi
+                                 (car pt-m) (cdr pt-m) (car eo-m) dsig-need (map) (map) (map) (map) nil)))
+                      (if (not (equal (at tr 3) ""))
+                        (at tr 3)
+                        (let ((ed (xav-arr-chk-dsig-seen (map-keys dsig-need) (at tr 0))))
+                          (if (not (equal ed ""))
+                            ed
+                            (let* ((all-ks (xav-arr-union-keys (map-keys cnt8) (map-keys (at tr 1)) (map) nil))
+                                   (ec (xav-arr-chk-8a-counts all-ks cnt8 (at tr 1) (if x64 1 2))))
+                              (if (not (equal ec ""))
+                                ec
+                                (xav-sdo-seq-ok-pub seq8 (xav-sdo-order-sites-pub (at tr 2)) 0)))))))))))))))))
+
+(def- xav-arr-union-keys ((a list) (b list) (seen map) (acc list)) -> list
+  (cond
+    ((pairp a) (if (has seen (car a)) (xav-arr-union-keys (cdr a) b seen acc)
+                 (xav-arr-union-keys (cdr a) b (put seen (car a) t) (cons (car a) acc))))
+    ((pairp b) (if (has seen (car b)) (xav-arr-union-keys nil (cdr b) seen acc)
+                 (xav-arr-union-keys nil (cdr b) (put seen (car b) t) (cons (car b) acc))))
+    (t acc)))
+
+;;; ============================================================================
+;;; 5. Public Audit Entrypoint (called from `xav-sd-audit`)
+;;; ============================================================================
+
+;; True when any function needs the S3-8a pass (header or metadata rows, or a tracked data label), so dumps without
+;; S3-8a forms never pay for call summaries.
+(def- xav-arr-any-8a-p ((fents any) (x64 bool) (meta vec)) -> bool
+  (cond
+    ((or (fx> (map-len (at meta 0)) 0) (fx> (map-len (at meta 1)) 0) (fx> (map-len (at meta 7)) 0)) t)
+    ((not (pairp fents)) nil)
+    ((let ((fe (car fents))) (and (pairp fe) (xav-arr-plist-p fe) (fx>= (xav-list-len fe) 5) (xav-arr-plist-p (nth 4 fe))
+                                  (xav-arr-insts-has-8a-lbl-p (nth 4 fe) x64))) t)
+    (t (xav-arr-any-8a-p (cdr fents) x64 meta))))
+
+;; Audit optional `(s3-8a-meta ...)` + MIR functions (including per-function `(s3-8a-pp ...)` header consistency).
+;; Returns `(vec new-core-form meta-or-nil err-str)`.
+(def xav-arr-audit-mir ((core any) (raw-meta any) (x64 bool) (sdf vec) (ext-m any) (sd-rows map)) -> vec
+  (let* ((strict-p (at sdf 0)) (fs-p (at sdf 4))
+         (allow-eo (if (fx> (vec-len sdf) 8) (at sdf 8) nil)))
+    (cond
+      ((and (not (null raw-meta)) (not strict-p))
+       (vec nil nil "s3-8a-meta requires --strict-unpriv"))
+      ((null raw-meta)
+       (let* ((empty-m (vec (map) (map) (map) (map) (map) nil nil (map) (map) nil))
+              (fr (xav-arr-verify-fents (nth 4 core) x64 empty-m sd-rows ext-m)))
+         (if (not (equal (at fr 3) "")) (vec nil nil (at fr 3)) (vec core nil ""))))
+      (t
+       (let ((pm (xav-arr-parse-meta-loop raw-meta fs-p (if (mapp allow-eo) allow-eo (map)) ext-m
+                   (map) (map) (map) nil (map) nil (map) (map))))
+         (if (null (car pm))
+           (vec nil nil (cdr pm))
+           (let* ((meta0 (car pm))
+                  (fr (xav-arr-verify-fents (nth 4 core) x64 meta0 sd-rows ext-m)))
+             (if (not (equal (at fr 3) ""))
+               (vec nil nil (at fr 3))
+               (let ((meta1 (vec (at meta0 0) (at meta0 1) (at meta0 2) (at meta0 3) (at meta0 4)
+                                 (at meta0 5) (at meta0 6) (at meta0 7) (at fr 1) (at fr 2) (at fr 4) (if (fx> (vec-len sdf) 10) (at sdf 10) nil))))
+                 (vec (cons (nth 0 core) (cons (nth 1 core) (cons (nth 2 core) (cons (nth 3 core)
+                        (cons (at fr 0) (cdr (cdr (cdr (cdr (cdr core))))))))))
+                      meta1 ""))))))))))

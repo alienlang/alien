@@ -1,0 +1,312 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/freestanding/alien_s_s3_struct_array_fuzz_test.aln
+;;; Completeness fuzzer for Typed Alien-S struct arrays, slices, and external objects. It generates programs that are
+;;; valid by construction (every index is in range), computes their results with an evaluator over the source, and
+;;; requires that each one compiles, passes --verify-ir, and returns those results at -O1, -O2, and -Os on x86-64 and
+;;; AArch64. With no arguments it runs a small fixed-seed sample; `<seed> <modules>` runs any range, and `<seed> 1 <dir>`
+;;; only writes that module's sources to `dir`.
+;;; Its counterpart for soundness is `alien-ir-verify --fs-array-fuzz`, which starts from arbitrary MIR.
+
+(import sh :as sh)
+(import str :as s)
+
+;;; ---- Random Choices ----
+
+(def- rmix ((x i64)) -> i64
+  (let* ((a (fx* (fxand x 1073741823) 268435399)) (b (fxxor (fxand a 1073741823) (fxshr a 29))))
+    (fxand (fxxor b (fxshr (fx* (fxand b 1073741823) 178956971) 27)) 1073741823)))
+(def- rs ((x i64) (k i64)) -> i64 (rmix (fx+ (fx* (rmix x) 31) (fx+ (fx* k 7919) 17))))
+(def- rn ((x i64) (n i64)) -> i64 (fxmod (fxshr (rmix (fx+ x 77)) 3) n))
+(def- rp ((x i64) (pct i64)) -> bool (fx< (rn x 100) pct))
+(def- pick ((x i64) (xs list)) -> any (nth (rn x (len xs)) xs))
+
+;;; ---- Generator ----
+;;; Struct S is 128 bytes. Context `g`: `#(bounded-vars slice-min depth mutable ext name-prefix)`, where a bounded variable
+;;; is `(name lo hi)` and `slice-min` is the length `s` is known to have.
+
+(def- fields () -> list '((a u64 8 8 8) (b u8 16 72 1) (c u32 6 88 4) (d i16 4 112 2)))
+(def- gput ((g vec) (i i64) v) -> vec
+  (vec (if (fx= i 0) v (at g 0)) (if (fx= i 1) v (at g 1)) (if (fx= i 2) v (at g 2)) (if (fx= i 3) v (at g 3)) (if (fx= i 4) v (at g 4)) (if (fx= i 5) v (at g 5))))
+(def- nm ((g vec) (x i64) (p str)) -> symbol (string-to-symbol (cat p (at g 5) (str (rn x 1000000)))))
+(def- fitting (vs (n i64) acc) -> list
+  (if (null vs) acc (fitting (cdr vs) n (if (and (>= (nth 1 (car vs)) 0) (< (nth 2 (car vs)) n)) (cons (car vs) acc) acc))))
+(def- g-int ((g vec) (x i64)) -> any
+  (let ((c (list 'x 'y 'n 'acc (pick (rs x 9) '(0 1 3 7 -1 -5 255 4096 65535 1000003 8589934594 281479271743489 71777214294589695 72340172838076673 -6148914691236517206)))))
+    (if (null (at g 0)) (pick (rs x 1) c) (pick (rs x 1) (cons (car (pick (rs x 2) (at g 0))) c)))))
+(def- g-exp ((g vec) (x i64) (d i64)) -> any
+  (if (or (fx<= d 0) (rp (rs x 1) 25)) (g-int g (rs x 2))
+    (let ((a (g-exp g (rs x 3) (fx- d 1))) (b (g-exp g (rs x 4) (fx- d 1))))
+      (case (rn (rs x 5) 12)
+        ((0 1 2) (list '+ a b)) (3 (list '- a b)) (4 (list '* a (pick (rs x 6) '(3 5 8 -2 17)))) (5 (list 'bit-xor a b)) (6 (list 'bit-and a b)) (7 (list 'bit-or a b))
+        (8 (list 'shl a (rn (rs x 6) 9))) (9 (list (pick (rs x 7) '(shr sar)) a (rn (rs x 6) 40))) (10 (list 'if (g-cond g (rs x 7)) a b)) (else (list 'bit-and a (pick (rs x 6) '(7 15 255 65535))))))))
+(def- g-cond ((g vec) (x i64)) -> any
+  (let ((c (list (pick (rs x 1) '(< <= > >= = != u< u>)) (g-int g (rs x 2)) (g-int g (rs x 3)))))
+    (case (rn (rs x 4) 8) (0 (list 'and c (list '< (g-int g (rs x 5)) (g-int g (rs x 6))))) (1 (list 'or c (list '> (g-int g (rs x 5)) 5))) (else c))))
+;; An index expression whose value is always in `[0, n)`.
+(def- g-ix ((g vec) (x i64) (n i64)) -> any
+  (let* ((vs (fitting (at g 0) n nil))
+         (v (if (null vs) nil (pick (rs x 1) vs))))
+    (cond
+      ((and (pairp v) (rp (rs x 2) 75))
+       (let ((slack (fx- (fx- n 1) (nth 2 v))))
+         (case (rn (rs x 3) 5) (0 (if (fx> slack 0) (list '+ (car v) (fx+ 1 (rn (rs x 4) slack))) (car v))) (1 (list '- (nth 2 v) (car v))) (else (car v)))))
+      ((rp (rs x 5) 35) (rn (rs x 6) n))
+      ((rp (rs x 7) 60)
+       (list 'bit-and
+         (g-exp g (rs x 8) 1)
+         (fx-
+           (cond
+             ((fx>= n 16) 16)
+             ((fx>= n 8) 8)
+             (t 4))
+           1)))
+      (t (list (pick (rs x 9) '(mod urem)) (list 'bit-and (g-int g (rs x 10)) 1023) n)))))
+(def- g-val ((g vec) (x i64) ty) -> any
+  (let ((e (g-exp g x 1))) (case ty (u64 e) (u8 (list 'bit-and e 255)) (u32 (list 'bit-and e 4294967295)) (else (list '- (list 'bit-and e 65535) 32768)))))
+;; Struct source: the pointer `p`, or the slice at a constant or masked offset when it is long enough.
+(def- g-src ((g vec) (x i64)) -> list
+  (if (or (fx< (at g 1) 128) (rp (rs x 1) 55)) (list 'p) (list 's (if (or (fx< (at g 1) 160) (rp (rs x 2) 50)) 0 (list 'bit-and (pick (rs x 3) '(x y n)) (pick (rs x 4) '(31 7 15)))))))
+(def- add-acc (e) -> list (list (list 'set! 'acc (list '+ 'acc e))))
+(def- with-var ((g vec) v lo hi) -> vec (gput (gput g 0 (cons (list v lo hi) (at g 0))) 2 (fx- (at g 2) 1)))
+
+(def- g-field ((g vec) (x i64)) -> list
+  (let* ((f (pick (rs x 1) (fields))) (src (g-src g (rs x 2))) (i (g-ix g (rs x 3) (nth 2 f))) (k (rn (rs x 4) 10)))
+    (cond ((and (at g 3) (fx< k 4)) (list (append (list 'field-at-put! 'S (car f)) (append src (list i (g-val g (rs x 5) (nth 1 f)))))))
+          ((fx< k 8) (add-acc (append (list 'field-at 'S (car f)) (append src (list i)))))
+          ((and (at g 3) (fx= k 8)) (list (append (list 'field-put! 'S 'tail) (append src (list (g-val g (rs x 5) 'u32))))))
+          (t (add-acc (append (list 'field-get 'S (pick (rs x 6) '(hdr tail))) src))))))
+(def- g-loop ((g vec) (x i64)) -> list
+  (let* ((i (nm g (rs x 1) "i"))
+         (k (pick (rs x 2) '(4 6 8 16)))
+         (bv (fitting (at g 0) 17 nil))
+         (lim
+           (cond
+             ((and (pairp bv) (rp (rs x 3) 35)) (car (pick (rs x 4) bv)))
+             ((fx= k 8) (pick (rs x 5) '(8 (countof S a))))
+             (t k)))
+         (hi (if (symbolp lim) 15 (fx- k 1)))
+         (g1 (with-var g i 0 hi))
+         (body (g-block g1 (rs x 6) (fx+ 1 (rn (rs x 7) 2))))
+         (step (list 'set! i (list '+ i 1))))
+    (case (rn (rs x 8) 5)
+      (0 (list (list 'let (list (list i 'i64 hi)) (append (list 'while (list '>= i 0)) (append body (list (list 'set! i (list '- i 1))))))))
+      (1 (list (list 'let (list (list i 'i64 0)) (append (list 'while (list '< i lim)) (append (list (list 'if (g-cond g (rs x 9)) '(break))) (append body (list step)))))))
+      (else (list (list 'let (list (list i 'i64 0)) (append (list 'while (list '< i lim)) (append body (list step)))))))))
+;; Scans of the whole slice: one byte, two bytes with step 2, and eight bytes with step 8.
+(def- g-scan ((g vec) (x i64)) -> list
+  (let ((i (nm g (rs x 1) "k")))
+    (case (rn (rs x 2) 5)
+      (0 (list (list 'let (list (list i 'i64 0)) (list 'while (list '< i '(len s)) (list 'set! 'acc (list '+ 'acc (list 'at 's i))) (list 'set! i (list '+ i 1))))))
+      (1 (list (list 'let (list (list i 'i64 0)) (list 'while (list '< (list '+ i 1) '(len s)) (list 'set! 'acc (list '+ 'acc (list '+ (list 'at 's i) (list 'at 's (list '+ i 1))))) (list 'set! i (list '+ i 2))))))
+      (2 (list (list 'let (list (list i 'i64 0)) (list 'while (list '<= (list '+ i 8) '(len s)) (list 'set! 'acc (list 'bit-xor 'acc (list 'load-u64 's i))) (list 'set! i (list '+ i 8))))))
+      (3 (list (list 'let (list (list i 'i64 '(- (len s) 1))) (list 'while (list '>= i 0) (list 'set! 'acc (list '+ (list '* 'acc 3) (list 'at 's i))) (list 'set! i (list '- i 1))))))
+      (else (if (at g 3) (list (list 'let (list (list i 'i64 0)) (list 'while (list '< i '(len s)) (list 'if (list '= (list 'at 's i) 7) (list 'put! 's i 9)) (list 'set! i (list '+ i 3)))))
+              (list (list 'let (list (list i 'i64 '(bit-and x 127))) (list 'if (list '< i '(len s)) (list 'set! 'acc (list '+ 'acc (list 'at 's i)))))))))))
+;; Use a byte slice `b` known to be non-negative in length and at most `hi` long.
+(def- g-use ((g vec) (x i64) b (hi i64)) -> list
+  (let ((i (nm g (rs x 1) "j")))
+    (case (rn (rs x 2) 5)
+      ((0 1) (list (list 'let (list (list i 'i64 0)) (list 'while (list '< i (list 'len b)) (list 'set! 'acc (list '+ 'acc (list '* (list 'at b i) (list '+ i 1)))) (list 'set! i (list '+ i 1))))))
+      (2 (add-acc (list 'call-leaf 'h_sum b (list 'len b))))
+      (3 (list (list 'if (list '> (list 'len b) 4) (list 'set! 'acc (list '+ 'acc (list 'load-u32 b (list 'bit-and 'x 0)))))))
+      (else (list (list 'let (list (list i 'i64 (list 'bit-and 'y 31))) (list 'if (list '< i (list 'len b)) (list 'set! 'acc (list 'bit-xor 'acc (list 'at b i))))))))))
+(def- g-sub ((g vec) (x i64)) -> list
+  (let ((b (nm g (rs x 1) "b")) (o (nm g (rs x 2) "o")) (m (nm g (rs x 3) "m")))
+    (cond
+      ((and (fx>= (at g 1) 128) (rp (rs x 4) 50))
+       (list (list 'let (list (list o 'i64 (list 'bit-and (g-int g (rs x 5)) 31)) (list m 'i64 (list 'bit-and (g-int g (rs x 6)) 63))) (cons 'progn (cons (list 'slice-sub b 's o m) (g-use g (rs x 7) b 63))))))
+      ((rp (rs x 8) 60) (list (cons 'progn (cons (list 'field-slice b 'S 'b 'p) (append (g-use g (rs x 7) b 16) (add-acc (list 'at b (g-ix g (rs x 9) 16))))))))
+      ((fx>= (at g 1) 160) (list (cons 'progn (cons (list 'field-slice b 'S 'b 's (list 'bit-and 'x 31)) (g-use g (rs x 7) b 16)))))
+      (t (g-field g (rs x 10))))))
+(def- g-local ((g vec) (x i64)) -> list
+  (let ((b (nm g (rs x 1) "l"))
+        (i (nm g (rs x 2) "q"))
+        (m (nm g (rs x 3) "m")))
+    (list
+      (append (list 'progn (list 'local-buf b 32))
+        (append
+          (cond
+            ((rp (rs x 4) 50)
+             (list (list 'let (list (list i 'i64 0)) (list 'while (list '< i 32) (list 'put! b i (list 'bit-and (list '+ i 'x) 255)) (list 'set! i (list '+ i 1))))))
+            ((fx>= (at g 1) 128)
+             (list (list 'let (list (list m 'i64 (list 'bit-and 'n 31))) (list 'slice-memcpy! b 0 's (rn (rs x 5) 64) m))))
+            (t (list (list 'put-u64! b 8 'acc))))
+          (g-use g (rs x 6) b 32))))))
+(def- g-clamp ((g vec) (x i64)) -> list
+  (let* ((t1 (nm g (rs x 1) "t")) (f (pick (rs x 2) (fields))) (n (nth 2 f)))
+    (list (list 'let (list (list t1 'i64 (g-exp g (rs x 3) 1)))
+            (list 'if (list '< t1 0) (list 'set! t1 0)) (list 'if (list '>= t1 n) (list 'set! t1 (fx- n 1))) (cons 'progn (g-block (with-var g t1 0 (fx- n 1)) (rs x 4) 2))))))
+(def- g-ext ((g vec) (x i64)) -> list
+  (let ((r (nm g (rs x 1) "r")))
+    (case (rn (rs x 2) 5)
+      (0 (list (list 'let (list (list r 'i64 '(call-leaf ext_count s))) (list 'if (list 'and (list '>= r 0) (list '< r '(len s))) (list 'set! 'acc (list '+ 'acc (list 'at 's r)))))))
+      (1 (add-acc (list 'call-leaf 'ext_mix (g-int g (rs x 3)) (g-int g (rs x 4)))))
+      (2 (add-acc (list 'load-u64 'g_tab (list '* 8 (g-ix g (rs x 5) 8)))))
+      (3 (list (list 'put-u64! 'g_tab (list 'shl (g-ix g (rs x 5) 8) 3) (g-exp g (rs x 6) 1))))
+      (else (list (list 'let (list (list r 'i64 0)) (list 'while (list '< r '(len s)) (list 'let (list (list 'got 'i64 '(call-leaf ext_step x))) (list 'set! 'acc (list '+ 'acc (list 'at 's r))) (list 'set! r (list '+ r 'got))))))))))
+(def- g-call ((g vec) (x i64)) -> list
+  (case (rn (rs x 1) 4) (0 (add-acc (list 'call-leaf 'h_get 'p (g-ix g (rs x 2) 8)))) (1 (add-acc '(call-leaf h_sum s (len s)))) (2 (add-acc (list 'call-leaf 'h_mix (g-int g (rs x 3)) (g-int g (rs x 4)) (g-int g (rs x 5)))))
+    (else (if (fx>= (at g 1) 128) (add-acc (list 'atomic-load-u64 's (fx* 8 (rn (rs x 6) 8)) ':acquire)) (add-acc (list 'call-leaf 'h_get 'p 3))))))
+
+(def- g-stmt ((g vec) (x i64)) -> list
+  (let ((k (rn (rs x 1) 100)) (r (rs x 2)) (deep (fx> (at g 2) 0)))
+    (cond ((fx< k 12) (list (list 'set! 'acc (g-exp g r 2)))) ((fx< k 42) (g-field g r)) ((and deep (fx< k 56)) (g-loop g r)) ((and deep (fx< k 63)) (g-clamp g r)) ((and deep (fx< k 71)) (g-sub g r)) ((and deep (fx< k 76)) (g-scan g r)) ((and deep (fx< k 80)) (g-local g r))
+          ((fx< k 87) (if (at g 4) (g-ext g r) (g-call g r))) ((fx< k 92) (g-call g r)) ((and deep (fx< k 98)) (list (list 'if (g-cond g (rs r 1)) (cons 'progn (g-block (gput g 2 (fx- (at g 2) 1)) (rs r 2) 2)) (cons 'progn (g-block (gput g 2 (fx- (at g 2) 1)) (rs r 3) 1)))))
+          (t (list (list 'if (list '= (g-int g (rs r 1)) 4096) '(return acc)))))))
+(def- g-block ((g vec) (x i64) (n i64)) -> list (if (fx<= n 0) nil (append (g-stmt g (rs x 1)) (g-block g (rs x 2) (fx- n 1)))))
+(def- g-fn ((x i64) (k i64)) -> list
+  (let* ((lm (pick (rs x 1) '(0 128 160 160))) (g (vec nil lm 3 t (rp (rs x 2) 60) (cat "_" (str k) "_"))) (body (g-block g (rs x 3) (fx+ 2 (rn (rs x 4) 5)))))
+    (list 'def (string-to-symbol (cat "f" (str k))) '((p (ptr S mut)) (s (slice u8 mut)) (x i64) (y i64) (n i64)) '-> 'i64
+      (append (list 'let '((acc i64 (bit-xor x y)))) (append (if (fx= lm 0) nil (list (list 'if (list '< '(len s) lm) '(return -7)))) (append body '((return acc))))))))
+(def- g-fns ((x i64) (k i64) (n i64) (acc list)) -> list (if (fx>= k n) (reverse acc) (g-fns (rs x 1) (fx+ k 1) n (cons (g-fn (rs x 2) k) acc))))
+
+(def- struct-src () -> list '(struct-layout S (hdr u64) (a (array u64 8)) (b (array u8 16)) (c (array u32 6)) (d (array i16 4)) (tail u32) (pad u32)))
+(def- helpers () -> list
+  '((def- h_sum ((b (slice u8)) (m i64)) -> i64 (let ((i i64 0) (r i64 1)) (while (< i m) (set! r (+ (* r 3) (at b i))) (set! i (+ i 1))) (return r)))
+    (def- h_get ((q (ptr S)) (i i64)) -> i64 (return (+ (field-at S a q i) (field-get S hdr q))))
+    (def- h_mix ((a1 i64) (b1 i64) (c1 i64)) -> i64 (return (bit-xor (+ (* a1 5) b1) (sar c1 3))))))
+(def- externs () -> list '((extern-leaf ext_count ((b (slice u8))) -> i64) (extern-leaf ext_mix ((a1 i64) (b1 i64)) -> i64) (extern-leaf ext_step ((a1 i64)) -> i64) (extern-object g_tab u64 :count 8 mut)))
+(def- ext-defs () -> list
+  '((def ext_count ((b (slice u8))) -> i64 (let ((i i64 0) (r i64 0)) (while (< i (len b)) (if (> (at b i) 100) (set! r (+ r 1))) (set! i (+ i 1))) (return r)))
+    (def ext_mix ((a1 i64) (b1 i64)) -> i64 (return (+ (* a1 7) (shr b1 2)))) (def ext_step ((a1 i64)) -> i64 (return (+ (bit-and a1 7) 1)))))
+(def- render (fs (acc str)) -> str (if (null fs) acc (render (cdr fs) (cat acc (format-sexp (car fs)) "\n"))))
+
+;;; ---- Evaluator ----
+;;; Values are signed 64-bit integers or `#(slice buffer offset length)`. State `#(vars mem funs)`; memory maps
+;;; `buffer * 2^20 + offset` to a byte. A statement returns `(state . signal)`: nil, `break`, or `(value)` for a return.
+
+(def- wrap ((v any)) -> any (let ((u (mod v 18446744073709551616))) (if (>= u 9223372036854775808) (- u 18446744073709551616) u)))
+(def- uns ((v any)) -> any (mod v 18446744073709551616))
+(def- ld ((m map) (a i64) (w i64)) -> any (ld-loop m a (fx- w 1) 0))
+(def- ld-loop ((m map) (a i64) (i i64) acc) -> any (if (fx< i 0) acc (ld-loop m a (fx- i 1) (+ (* acc 256) (get m (fx+ a i))))))
+(def- st ((m map) (a i64) (w i64) v) -> map (st-loop m a w (uns v)))
+(def- st-loop ((m map) (a i64) (w i64) u) -> map (if (fx= w 0) m (st-loop (put m a (mod u 256)) (fx+ a 1) (fx- w 1) (/ u 256))))
+(def- bitw (a b (o i64)) -> any (wrap (bitw-loop (uns a) (uns b) o 1 0)))
+(def- bitw-loop (a b (o i64) p acc) -> any
+  (if (and (= a 0) (= b 0)) acc (let ((x (mod a 65536)) (y (mod b 65536))) (bitw-loop (/ a 65536) (/ b 65536) o (* p 65536) (+ acc (* p (case o (0 (fxand x y)) (1 (fxor x y)) (else (fxxor x y)))))))))
+(def- pow2 ((k i64)) -> any (if (fx>= k 32) (* 4294967296 (fxshl 1 (fx- k 32))) (fxshl 1 k)))
+(def- foff (f) -> i64 (case f (a 8) (b 72) (c 88) (d 112) (hdr 0) (else 120)))
+(def- fwid (f) -> i64 (case f (a 8) (b 1) (c 4) (d 2) (hdr 8) (else 4)))
+(def- sl-addr (sv off (w i64)) -> i64
+  (if (or (< off 0) (> (+ off w) (at sv 3))) (error (cat "generator produced an out-of-range access: " (str off) "+" (str w) " of " (str (at sv 3)))) (fx+ (fx+ (fx* (at sv 1) 1048576) (at sv 2)) off)))
+
+(def- ev ((z vec) e) -> any
+  (cond
+    ((numberp e) (wrap e)) ((symbolp e) (get (at z 0) e))
+    (t
+     (let* ((op (car e)) (a (lambda ((i i64)) -> any (ev z (nth i e)))))
+       (case op
+         (+ (wrap (+ (funcall a 1) (funcall a 2)))) (- (wrap (- (funcall a 1) (funcall a 2)))) (* (wrap (* (funcall a 1) (funcall a 2)))) (bit-and (bitw (funcall a 1) (funcall a 2) 0)) (bit-or (bitw (funcall a 1) (funcall a 2) 1)) (bit-xor (bitw (funcall a 1) (funcall a 2) 2))
+         (shl (wrap (* (funcall a 1) (pow2 (funcall a 2))))) (shr (wrap (/ (uns (funcall a 1)) (pow2 (funcall a 2))))) (sar (/ (funcall a 1) (pow2 (funcall a 2)))) ((mod urem) (mod (funcall a 1) (funcall a 2)))
+         (if (if (cnd z (nth 1 e)) (funcall a 2) (funcall a 3))) (len (at (funcall a 1) 3)) (countof 8)
+         (at (ld (at z 1) (sl-addr (funcall a 1) (funcall a 2) 1) 1)) (load-u32 (ld (at z 1) (sl-addr (funcall a 1) (funcall a 2) 4) 4)) ((load-u64 atomic-load-u64) (wrap (ld (at z 1) (sl-addr (funcall a 1) (funcall a 2) 8) 8)))
+         ((field-at field-get)
+          (let* ((f (nth 2 e)) (w (fwid f)) (arr (eq op 'field-at)) (n (len e)) (ix (if arr (ev z (nth (fx- n 1) e)) 0)) (off (if (fx= n (if arr 6 5)) (ev z (nth 4 e)) 0)) (v (ld (at z 1) (sl-addr (funcall a 3) (+ (+ off (foff f)) (* ix w)) w) w)))
+            (if (eq f 'd) (if (>= v 32768) (- v 65536) v) (wrap v))))
+         (call-leaf (call z (nth 1 e) (map-ev z (cdr (cdr e)) nil)))
+         (else (error (cat "evaluator: unknown form " (format-sexp e)))))))))
+(def- map-ev ((z vec) es acc) -> list (if (null es) (reverse acc) (map-ev z (cdr es) (cons (ev z (car es)) acc))))
+(def- cnd ((z vec) c) -> bool
+  (case (car c) (and (and (cnd z (nth 1 c)) (cnd z (nth 2 c)))) (or (or (cnd z (nth 1 c)) (cnd z (nth 2 c))))
+    (else (let ((a (ev z (nth 1 c))) (b (ev z (nth 2 c)))) (case (car c) (< (< a b)) (<= (<= a b)) (> (> a b)) (>= (>= a b)) (= (= a b)) (!= (not (= a b))) (u< (< (uns a) (uns b))) (else (> (uns a) (uns b))))))))
+;; Call leaf `f` (a form in `funs`); leaves called from expressions only read memory.
+(def- call ((z vec) f args) -> any
+  (let* ((d (get (at z 2) f)) (r (run (vec (bind-args (nth 2 d) args (map)) (at z 1) (at z 2)) (cdr (cdr (cdr (cdr (cdr d)))))))) (car (cdr r))))
+(def- bind-args (ps args (m map)) -> map (if (null ps) m (bind-args (cdr ps) (cdr args) (put m (car (car ps)) (car args)))))
+(def- zv ((z vec) k v) -> vec (vec (put (at z 0) k v) (at z 1) (at z 2)))
+(def- zm ((z vec) (m map)) -> vec (vec (at z 0) m (at z 2)))
+(def- binds ((z vec) bs (y vec)) -> vec (if (null bs) y (binds z (cdr bs) (zv y (car (car bs)) (ev z (nth 2 (car bs)))))))
+(def- run ((z vec) ss) -> pair (if (null ss) (cons z nil) (let ((r (exec z (car ss)))) (if (null (cdr r)) (run (car r) (cdr ss)) r))))
+(def- loop ((z vec) w) -> pair
+  (if (not (cnd z (nth 1 w))) (cons z nil) (let ((r (run z (cdr (cdr w))))) (cond ((null (cdr r)) (loop (car r) w)) ((eq (cdr r) 'break) (cons (car r) nil)) (t r)))))
+(def- exec ((z vec) e) -> pair
+  (let* ((a (lambda ((i i64)) -> any (ev z (nth i e)))) (ok (lambda ((y vec)) -> pair (cons y nil))) (sto (lambda ((w i64)) -> pair (cons (zm z (st (at z 1) (sl-addr (ev z (nth 1 e)) (ev z (nth 2 e)) w) w (ev z (nth 3 e)))) nil))))
+    (case (car e)
+      (set! (funcall ok (zv z (nth 1 e) (funcall a 2)))) (progn (run z (cdr e))) (let (run (binds z (nth 1 e) z) (cdr (cdr e)))) (while (loop z e)) (break (cons z 'break)) (return (cons z (list (funcall a 1))))
+      (if (cond ((cnd z (nth 1 e)) (exec z (nth 2 e))) ((fx= (len e) 4) (exec z (nth 3 e))) (t (cons z nil))))
+      (put! (funcall sto 1)) (put-u64! (funcall sto 8))
+      ((field-at-put! field-put!)
+       (let* ((f (nth 2 e)) (w (fwid f)) (arr (eq (car e) 'field-at-put!)) (n (len e)) (ix (if arr (ev z (nth (fx- n 2) e)) 0)) (off (if (fx= n (if arr 7 6)) (ev z (nth 4 e)) 0)))
+         (funcall ok (zm z (st (at z 1) (sl-addr (funcall a 3) (+ (+ off (foff f)) (* ix w)) w) w (ev z (nth (fx- n 1) e)))))))
+      (slice-sub (let ((v (funcall a 2)) (o (funcall a 3)) (n (funcall a 4))) (if (or (< o 0) (< n 0) (> (+ o n) (at v 3))) (error "generator produced a bad slice-sub") (funcall ok (zv z (nth 1 e) (vec 'slice (at v 1) (+ (at v 2) o) n))))))
+      (field-slice (let ((v (funcall a 4)) (o (if (fx= (len e) 6) (funcall a 5) 0))) (funcall ok (zv z (nth 1 e) (vec 'slice (at v 1) (+ (+ (at v 2) o) 72) 16)))))
+      (local-buf (funcall ok (zm (zv z (nth 1 e) (vec 'slice 9 0 32)) (st-loop (at z 1) 9437184 32 0))))
+      (slice-memcpy! (let ((n (funcall a 5))) (funcall ok (zm z (copy (at z 1) (at z 1) (sl-addr (funcall a 1) (funcall a 2) n) (sl-addr (funcall a 3) (funcall a 4) n) n)))))
+      (else (error (cat "evaluator: unknown statement " (format-sexp e)))))))
+(def- copy ((m map) (src map) (d i64) (s1 i64) (n i64)) -> map (if (fx= n 0) m (copy (put m d (get src s1)) src (fx+ d 1) (fx+ s1 1) (fx- n 1))))
+
+;;; ---- Cases and Driver ----
+;;; Buffers: 1 struct (128 bytes), 2 slice (up to 256), 3 `g_tab` (64). `fill` matches the C driver.
+
+(def- fill ((m map) (b i64) (i i64) (n i64) (sd i64)) -> map
+  (if (fx>= i n) m (fill (put m (fx+ (fx* b 1048576) i) (fxand (fx+ (fx+ (fx* i 37) (fx* b 11)) (fx+ (fx* sd 29) (fx* (fxshr i 3) 5))) 255)) b (fx+ i 1) n sd)))
+(def- hash ((m map) (b i64) (i i64) (n i64) h) -> any (if (fx>= i n) h (hash m b (fx+ i 1) n (uns (+ (* h 31) (get m (fx+ (fx* b 1048576) i)))))))
+(def- fun-map (fs (m map)) -> map (if (null fs) m (fun-map (cdr fs) (put m (nth 1 (car fs)) (car fs)))))
+(def- c-num (v) -> str (cat "0x" (hex64 (uns v) 16 "") "ULL"))
+(def- hex64 (u (n i64) (acc str)) -> str (if (fx= n 0) acc (let ((d (mod u 16))) (hex64 (/ u 16) (fx- n 1) (cat (sub "0123456789abcdef" d (fx+ d 1)) acc)))))
+;; C line for one call of function `k` with arguments drawn from `x`.
+(def- case-line ((funs map) (k i64) (x i64)) -> str
+  (let* ((ln (pick (rs x 1) '(0 5 64 128 160 200 256))) (xs '(0 1 5 8 31 100 -1 -9 4096 123456789 -9223372036854775808 9223372036854775807)) (a (pick (rs x 2) xs)) (b (pick (rs x 3) xs)) (c (pick (rs x 4) xs)) (sd (rn (rs x 5) 50))
+         (m (fill (fill (fill (map) 1 0 128 sd) 2 0 256 sd) 3 0 64 sd)) (vars (put (put (put (put (put (put (map) 'p (vec 'slice 1 0 128)) 's (vec 'slice 2 0 ln)) 'x a) 'y b) 'n c) 'g_tab (vec 'slice 3 0 64)))
+         (d (get funs (string-to-symbol (cat "f" (str k))))) (r (run (vec vars m funs) (cdr (cdr (cdr (cdr (cdr d))))))) (mz (at (car r) 1)))
+    (bytes-concat (list "  { fill(" (str sd) "); int64_t r = f" (str k) "(P, S, " (str ln) ", (int64_t)" (c-num a) ", (int64_t)" (c-num b) ", (int64_t)" (c-num c) "); if ((uint64_t)r != " (c-num (car (cdr r)))
+                        " || hash() != " (c-num (hash mz 3 0 64 (hash mz 2 0 256 (hash mz 1 0 128 7)))) ") sys_exit(" (str (fx+ k 1)) "); }\n"))))
+(def- lines ((funs map) (k i64) (n i64) (j i64) (x i64) (acc list)) -> list
+  (cond ((fx>= k n) (reverse acc)) ((fx>= j 5) (lines funs (fx+ k 1) n 0 (rs x 1) acc)) (t (lines funs k n (fx+ j 1) (rs x 2) (cons (case-line funs k (rs x 3)) acc)))))
+(def- protos ((k i64) (n i64) (acc str)) -> str (if (fx>= k n) acc (protos (fx+ k 1) n (cat acc "int64_t f" (str k) "(void *, uint8_t *, int64_t, int64_t, int64_t, int64_t);\n"))))
+(def- driver ((funs map) (n i64) (x i64)) -> str
+  (bytes-concat (append (list
+    "#include <stdint.h>\n" (protos 0 n "")
+    "extern uint8_t g_tab[64]; static _Alignas(16) uint8_t P[128], S[256];\n"
+    "static void sys_exit(int c) {\n"
+    "#ifdef __x86_64__\n  __asm__ volatile(\"syscall\" :: \"a\"(231), \"D\"(c));\n#else\n  register long x0 __asm__(\"x0\") = c; register long x8 __asm__(\"x8\") = 94; __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8));\n#endif\n  __builtin_unreachable(); }\n"
+    "static void fill1(uint8_t *p, int b, int n, int sd) { for (int i = 0; i < n; i++) p[i] = (uint8_t)(i * 37 + b * 11 + sd * 29 + (i >> 3) * 5); }\n"
+    "static void fill(int sd) { fill1(P, 1, 128, sd); fill1(S, 2, 256, sd); fill1(g_tab, 3, 64, sd); }\n"
+    "static uint64_t h1(const uint8_t *p, int n, uint64_t h) { for (int i = 0; i < n; i++) h = h * 31 + p[i]; return h; }\n"
+    "static uint64_t hash(void) { return h1(g_tab, 64, h1(S, 256, h1(P, 128, 7))); }\n"
+    "__attribute__((force_align_arg_pointer)) void _start(void) {\n") (append (lines funs 0 n 0 x nil) (list "  sys_exit(0);\n}\n")))))
+
+(def- must ((what str) (argv list) (src str)) -> i64 (!io !exec)
+  (let ((r (sys-exec argv ""))) (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] " what " (rc=" (str (at r 0)) ")\n" (at r 1) (at r 2) "\nsource: " src)))))
+(def- tool ((env str) (name str)) -> any (!fs-ro !exec) (let ((e (sh/getenv env)) (w (sh/which name))) (cond ((and (stringp e) (sh/exec-p e)) e) ((stringp w) w) (t nil))))
+
+;; Compile, verify, link, and run one module in one configuration. Returns 1 when it ran and 0 when a tool for that is missing.
+(def- config ((d str) (seed i64) (a64 bool) (opt str) (cc any) (lld any) (qemu any)) -> i64 (!io !fs !exec)
+  (let* ((alien "build/alien") (tg (if a64 "aarch64-none" "x86-64-none")) (tag (cat "seed " (str seed) " " tg " " opt)) (src (cat d "/m.als")) (o (cat d "/m.o")) (x (cat d "/x.o")) (c (cat d "/d.o")) (exe (cat d "/m.exe")) (run (or (not a64) (stringp qemu))))
+    (must (cat tag ": compile and verify") (list alien "--alien-s" "--target" tg opt "--allow-extern-leaf" "ext_count:2:gpr:0,ext_mix:2:gpr:0,ext_step:1:gpr:0" "--allow-extern-object" "g_tab:64:8:mut" "--file" src "--out-obj" o "--verify-ir") src)
+    (if (not (and (stringp cc) (stringp lld) run)) 0
+      (progn
+        (must (cat tag ": compile extern leaves") (list alien "--alien-s" "--target" tg opt "--emit-leaf-sigs" "--file" (cat d "/x.als") "--out-obj" x) src)
+        (must (cat tag ": compile extern object") (list alien "--alien-s" "--target" tg opt "--allow-static-mut" "--emit-leaf-sigs" "--file" (cat d "/t.als") "--out-obj" (cat d "/t.o")) src)
+        (must (cat tag ": compile driver") (list cc (if a64 "--target=aarch64-linux-gnu" "--target=x86_64-linux-gnu") "-std=c11" "-ffreestanding" "-fno-builtin" "-fno-stack-protector" "-O1" "-c" (cat d "/d.c") "-o" c) src)
+        (must (cat tag ": link") (list lld "-static" "-e" "_start" c o x (cat d "/t.o") "-o" exe) src)
+        (must (cat tag ": run (exit code is 1 + the failing function)") (if a64 (list qemu exe) (list exe)) src) 1))))
+;; Write the sources and driver of module `seed` to `d`.
+(def- emit-module ((d str) (seed i64)) -> i64 (!io !fs)
+  (let* ((n 6) (x (rmix (fx+ seed 4242))) (fs (g-fns (rs x 1) 0 n nil)) (funs (fun-map fs (fun-map (helpers) (fun-map (ext-defs) (map))))))
+    (write-file (cat d "/m.als") (render (cons (struct-src) (append (externs) (append (helpers) fs))) "")) (write-file (cat d "/x.als") (render (ext-defs) ""))
+    (write-file (cat d "/t.als") "(static-buf g_tab u64 :count 8 :mut :export)\n(def tab_len () -> i64 (return (len g_tab)))\n") (write-file (cat d "/d.c") (driver funs n (rs x 2))) 0))
+;; Test module `seed` in every configuration. Returns how many of its builds ran on x86-64 and on AArch64.
+(def- one-module ((d str) (seed i64) (cc any) (lld any) (qemu any)) -> (pair i64 i64) (!io !fs !exec)
+  (progn (emit-module d seed)
+    (let* ((x1 (config d seed nil "-O1" cc lld qemu)) (x2 (config d seed nil "-O2" cc lld qemu)) (x3 (config d seed nil "-Os" cc lld qemu))
+           (a1 (config d seed t "-O1" cc lld qemu)) (a2 (config d seed t "-O2" cc lld qemu)) (a3 (config d seed t "-Os" cc lld qemu)))
+      (cons (fx+ x1 (fx+ x2 x3)) (fx+ a1 (fx+ a2 a3))))))
+(def- modules ((d str) (seed i64) (n i64) (cc any) (lld any) (qemu any) (x i64) (a i64)) -> (pair i64 i64) (!io !fs !exec)
+  (if (fx<= n 0) (cons x a) (let ((r (one-module d seed cc lld qemu))) (modules d (fx+ seed 1) (fx- n 1) cc lld qemu (fx+ x (car r)) (fx+ a (cdr r))))))
+;; What happened to the `n` builds of one target, `ran` of which also ran.
+(def- ran-text ((tg str) (ran i64) (n i64)) -> str (cat tg " " (if (fx= ran 0) "skipped" (cat (str ran) " of " (str n)))))
+
+(def- to-int ((s str) (i i64) (acc i64)) -> i64 (if (fx>= i (len s)) acc (to-int s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((av (cdr (sys-argv))) (seed (if (pairp av) (to-int (car av) 0 0) 1)) (n (if (and (pairp av) (pairp (cdr av))) (to-int (car (cdr av)) 0 0) 4)) (cc (tool "CLANG" "clang")) (lld (tool "LLD" "ld.lld")) (qemu (tool "QEMU_AARCH64" "qemu-aarch64")))
+    (if (fx= (len av) 3) (emit-module (nth 2 av) seed)
+    (sh/with-temp-dir "alien-s-s3-8a-fuzz-"
+      (lambda ((d str)) -> i64
+        (if (not (stringp cc)) (print "[SKIP] live execution: clang not found") nil)
+        (if (not (stringp lld)) (print "[SKIP] live execution: ld.lld not found") nil)
+        (if (not (stringp qemu)) (print "[SKIP] AArch64 live execution: qemu-aarch64 not found") nil)
+        (let* ((r (modules d seed n cc lld qemu 0 0)) (b (fx* 3 n)))
+          (print (cat "[PASS] " (str n) " generated modules (6 leaves each) compile and verify at -O1, -O2, and -Os on x86-64 and AArch64; live runs: "
+                      (ran-text "x86-64" (car r) b) ", " (ran-text "AArch64" (cdr r) b))) 0))))))

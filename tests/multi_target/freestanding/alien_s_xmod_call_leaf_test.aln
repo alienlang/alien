@@ -2363,7 +2363,7 @@
           (mir-x64-fn nil "w" 48 40 "(3 5 -24 14) (18 3) (19 14) (3 5 -32 14) (14 7 5 -32) (9 \"xfn:w2\") (2 14 5 -24)" sii))))
     t))
 
-;; Round 14 (R13 MED-1): entry-`rax` bit 512 in `xav-amir-s-sum-fn` must propagate surviving `rax` across callees
+;; Entry-`rax` bit 512 in `xav-amir-s-sum-fn` must propagate surviving `rax` across callees
 ;; that do not unconditionally overwrite `rax` (empty ret, tail jmp, one-path write, transitive callee, and store-through),
 ;; while accepting callees that unconditionally overwrite `rax`.
 (def- test-suite12h-r14-med1-rax ((irv str) (d str)) -> bool (!io !fs !exec)
@@ -2415,22 +2415,31 @@
         (mir-dump-x64 t (list (mir-x64-fn t "f" 0 -1 "(3 6 0 11) (4 0 0)" siii)))))
     t))
 
-;; Round 14 (R13 LOW-1): reject combining static storage (`static-buf`/`static-i64`) with `extern-leaf` or `--emit-leaf-sigs`.
+;; Static storage may combine with `--emit-leaf-sigs` and `extern-leaf` only when static slices pass through
+;; `:borrowed` parameters (passing a static slice to a non-`:borrowed` extern-leaf is rejected).
 (def- test-suite12i-r14-low1-static ((alien str) (d str)) -> bool (!io !fs !exec)
-  (let ((f-ex (cat d "/r14_stat_ext.aln")) (f-sg (cat d "/r14_stat_sig.aln"))
-        (need "static storage cannot be combined with extern-leaf or --emit-leaf-sigs"))
+  (let ((f-bad (cat d "/stat_ext_bad.aln"))
+        (f-ok (cat d "/stat_ext_ok.aln"))
+        (f-sg (cat d "/stat_sig.aln"))
+        (need "only through a :borrowed parameter"))
     (write-files! d
-      ("r14_stat_ext.aln" "(static-buf g_buf 16)" "(extern-leaf ext_add ((x i64)) -> i64)"
-                          "(def f ((x i64)) -> i64 (let ((v (call-leaf ext_add x))) (+ v (static-buf-u8 g_buf 0))))")
-      ("r14_stat_sig.aln" "(static-i64 g_cnt 0)" "(def f ((x i64)) -> i64 (+ x (static-get g_cnt)))"))
-    (xm-fail "r14-low1: static-buf + extern-leaf x86-64-none rejected" need
-      (list alien "--alien-s" "--target" "x86-64-none" "--allow-static-mut" "--file" f-ex "--out-obj" (cat d "/r14_se_x64.o")))
-    (xm-fail "r14-low1: static-i64 + --emit-leaf-sigs x86-64-none rejected" need
-      (list alien "--alien-s" "--target" "x86-64-none" "--allow-static-mut" "--emit-leaf-sigs" "--file" f-sg "--out-obj" (cat d "/r14_ss_x64.o")))
-    (xm-fail "r14-low1: static-buf + extern-leaf aarch64-none rejected" need
-      (list alien "--alien-s" "--target" "aarch64-none" "--allow-static-mut" "--file" f-ex "--out-obj" (cat d "/r14_se_a64.o")))
-    (xm-fail "r14-low1: static-i64 + --emit-leaf-sigs aarch64-none rejected" need
-      (list alien "--alien-s" "--target" "aarch64-none" "--allow-static-mut" "--emit-leaf-sigs" "--file" f-sg "--out-obj" (cat d "/r14_ss_a64.o")))
+      ("stat_ext_bad.aln" "(static-buf g_buf 16)" "(extern-leaf ext_rd ((s (slice u8))) -> i64)"
+                          "(def f ((x i64)) -> i64 (return (+ x (call-leaf ext_rd g_buf))))")
+      ("stat_ext_ok.aln" "(static-buf g_buf 16)" "(extern-leaf ext_rd ((s (slice u8) :borrowed)) -> i64)"
+                         "(def f ((x i64)) -> i64 (return (+ x (call-leaf ext_rd g_buf))))")
+      ("stat_sig.aln" "(static-i64 g_cnt 0 :export)" "(def f ((x i64)) -> i64 (return (+ x (static-get g_cnt))))"))
+    (xm-fail "s3-8a: static-buf to non-:borrowed extern-leaf x86-64-none rejected" need
+      (list alien "--alien-s" "--target" "x86-64-none" "--allow-static-mut" "--allow-extern-leaf" "ext_rd" "--file" f-bad "--out-obj" (cat d "/se_x64.o")))
+    (xm-fail "s3-8a: static-buf to non-:borrowed extern-leaf aarch64-none rejected" need
+      (list alien "--alien-s" "--target" "aarch64-none" "--allow-static-mut" "--allow-extern-leaf" "ext_rd" "--file" f-bad "--out-obj" (cat d "/se_a64.o")))
+    (xm-ok "s3-8a: static-buf to :borrowed extern-leaf x86-64-none verified"
+      (list alien "--alien-s" "--target" "x86-64-none" "--allow-static-mut" "--allow-extern-leaf" "ext_rd:b1" "--verify-ir" "--file" f-ok "--out-obj" (cat d "/ok_x64.o")))
+    (xm-ok "s3-8a: static-buf to :borrowed extern-leaf aarch64-none verified"
+      (list alien "--alien-s" "--target" "aarch64-none" "--allow-static-mut" "--allow-extern-leaf" "ext_rd:b1" "--verify-ir" "--file" f-ok "--out-obj" (cat d "/ok_a64.o")))
+    (xm-ok "s3-8a: static-i64 + --emit-leaf-sigs x86-64-none verified"
+      (list alien "--alien-s" "--target" "x86-64-none" "--allow-static-mut" "--emit-leaf-sigs" "--verify-ir" "--file" f-sg "--out-obj" (cat d "/ss_x64.o")))
+    (xm-ok "s3-8a: static-i64 + --emit-leaf-sigs aarch64-none verified"
+      (list alien "--alien-s" "--target" "aarch64-none" "--allow-static-mut" "--emit-leaf-sigs" "--verify-ir" "--file" f-sg "--out-obj" (cat d "/ss_a64.o")))
     t))
 
 ;; Every opcode in `cas` / `sub` must keep entry `rax` tainted; every `cas` must also keep a frame address in `rax` visible.
