@@ -377,7 +377,14 @@
                                              (jni-leaf-objs (sh/dirname rt-obj)) (list liba) (tc/host-link-libs)
                                              (list "-lm" "-o" out-bin))) "")
                c1)))
-    (if (fx= (at c2 0) 0) (sh/exec-timeout 300 nil (list out-bin "--faults") "") (vec 1 "" (at c2 2)))))
+    (if (fx= (at c2 0) 0)
+      (let ((signed (sh/exec-timeout 300 nil (list out-bin "--negative-rc") "")))
+        (if (and (fx= (at signed 0) 0) (equal (s/trim (at signed 1))
+                        "JNI_NEGATIVE_OK cases=208 codes=-1,-3,-5,INT_MIN messages=owned,null,empty,long success=clear")
+                 (equal (s/trim (at signed 2)) ""))
+          (sh/exec-timeout 300 nil (list out-bin "--faults") "")
+          (vec 1 (at signed 1) (at signed 2))))
+      (vec 1 "" (at c2 2)))))
 
 ;; Check that a fault run exited 0 with the pinned result and an empty stderr.
 (def- jni-faults-ok-p ((r (vec any))) -> bool
