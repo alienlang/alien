@@ -15,6 +15,7 @@
   (import ml.safetensors :as st)
   (import ml.cuda_graph :as cg)
   (import ml.cuda_cublaslt :as lt)
+  (import ml.ml_run_util :as mru)
   (export WhConfig make-whconfig whconfig-enc-layers whconfig-dec-layers whconfig-dim
           whconfig-n-heads whconfig-head-dim whconfig-ffn whconfig-n-mels whconfig-max-src
           whconfig-max-tgt whconfig-vocab whconfig-vocab-pad whconfig-eps
@@ -148,22 +149,8 @@
       (wh-call! sess (cat "FREE " (str src)))
       t))
 
-  ;; Queries driver-reported VRAM currently in use (total - free bytes) via POOL_STATS.
-  (def wh-vram-used-bytes! ((sess rt/RtSession)) -> i64 (!io !net !try)
-    (let* ((line (wh-call! sess "POOL_STATS"))
-           (toks (s/split-ws line))
-           (free-b (kv-find-int toks "driver_free_bytes=" 0))
-           (tot-b (kv-find-int toks "driver_total_bytes=" 0)))
-      (if (fx> tot-b free-b) (fx- tot-b free-b) 0)))
-
-  ;; Finds a key=int token in a whitespace-split reply.
-  (def- kv-find-int ((toks (list str)) (prefix str) (defv i64)) -> i64
-    (cond
-      ((null toks) defv)
-      ((s/starts-with (car toks) prefix)
-       (let ((v (s/parse-int-strict (sub (car toks) (len prefix) (len (car toks))))))
-         (if (null v) defv v)))
-      (t (kv-find-int (cdr toks) prefix defv))))
+  ;; Driver-reported VRAM currently in use (total - free bytes).
+  (def wh-vram-used-bytes! ((sess rt/RtSession)) -> i64 (!io !net !try) (mru/vram-used-bytes! sess "whisper_serve"))
 
   ;; Model Representation & Checkpoint Loading (Native FP16)
 

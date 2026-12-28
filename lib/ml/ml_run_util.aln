@@ -22,7 +22,7 @@
           chunk-rows to-i64-vecs chunk-rows-vec alloc-seqs expert-params
           rpc-v1! zalloc-l3! alloc-cg! zeros-rt!
           free-handles! free-events! free-graphs! alloc-events! alloc-ws! alloc-bf16-list!
-          upload-i32! update-i32-l3! update-i32-cg! update-f32-cg! download-i32-inline! download-i32-rt! info-int
+          upload-i32! update-i32-l3! update-i32-cg! update-f32-cg! download-i32-inline! download-i32-rt! info-int vram-used-bytes!
           load-w4! gen-params! check-err-slot! ws-need-w4 sample-logits! st-window! st-window-new!
           with-save-epoch! load-ckpt-common! load-dir-common! engine-new-epoch!
           run-steps-common! gen-one-common! tf-logits-common! batch-run-common!
@@ -318,6 +318,18 @@
   (def info-int ((sess rt/RtSession) (mod str) (key str)) -> i64 (!io !net !try)
     (let ((info (must-brk mod "info" (rt/rt-info sess))))
       (if (has info key) (let ((v (s/parse-int-strict (get info key)))) (if (null v) 0 v)) 0)))
+
+  ;; Byte count under key in an INFO map: nil when absent, malformed, negative or too large for a fixnum.
+  (def- info-bytes ((info (map str str)) (key str)) -> (? i64)
+    (let ((v (if (has info key) (s/parse-int-strict (get info key)) nil)))
+      (if (and (fixnump v) (fx>= v 0)) v nil)))
+
+  ;; VRAM the driver reports in use (total - free bytes), both read from one INFO reply. 0 without CUDA, and 0 unless both
+  ;; counts are usable. The CU_POOL_STATS reply counts only the runtime's own pool, so it cannot answer this.
+  (def vram-used-bytes! ((sess rt/RtSession) (mod str)) -> i64 (!io !net !try)
+    (let* ((info (must-brk mod "info" (rt/rt-info sess)))
+           (fr (info-bytes info "vram_free")) (tot (info-bytes info "vram_total")))
+      (if (or (null fr) (null tot) (fx< tot fr)) 0 (fx- tot fr))))
 
   ;; Opens a single .safetensors file or a multi-shard .index.json.
   (def- open-ckpt! ((sess rt/RtSession) (path str)) -> (pair sym any) (!io !net !try)
