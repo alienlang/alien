@@ -13,7 +13,8 @@
 ;;; definition that the edit changes, and that a claim reaches, equals the committed one. It also reuses the refutation of a
 ;;; real fault, and Lean must reject that text in its last `decide` step and nowhere else, so a broken refutation can neither
 ;;; kill nor pass for a control.
-;;; The audit also requires the representation bridges that the extractor leaves open, as compiled theorems.
+;;; The audit also requires the representation bridges that the extractor leaves open, as compiled theorems. A definition
+;;; that takes fuel in the boxed model cannot have one of that shape. The audit rejects every claim that reaches its native form.
 
 (module bind_gate
   (import sh :as sh)
@@ -25,7 +26,7 @@
   ;; One proof file over an extracted module: report name, Lean namespace, extraction and proof module names, handwritten
   ;; proof text, the part of it that statements are read in, its own lemmas, helpers of the fault list, the name that
   ;; refutations give the claim, its public theorems, its cases, the definitions that need a representation bridge, and
-  ;; the loops for which the extractor asks for one with fuel.
+  ;; the loops and other definitions that take fuel instead.
   (struct Bound (name str) (ns str) (ext str) (proof-mod str) (body str) (context str) (lemmas str) (helpers str)
                 (hyp str) (claims (list str)) (cases (list bl/Case)) (bridges (list str)) (loops (list str)))
   ;; Result of a job: name, exit status, standard output, standard error and milliseconds.
@@ -138,6 +139,8 @@
   ;; A bridge is a theorem `f (c1 x1) .. (cn xn) = c (AlienNative.f x1 .. xn)` over distinct variables, where each c is
   ;; built from the representation functions `aOf..` of the prelude and the extraction, and whose hypotheses
   ;; only say that a variable is a fixnum, is not zero, or has a size below a positive number.
+  ;; Only a definition of the extraction itself needs no bridge for its fuel, and only when `fuel : Nat` is its first
+  ;; parameter after the value model. The compiled extraction decides this: some proof files hold a copy of its text.
   (def- audit-text () -> str (cat (audit-helpers) (audit-main)))
   ;; Definitions of the audit: loading, comparing and reading constants, and the shape of a representation bridge.
   (def- audit-helpers () -> str
@@ -235,6 +238,11 @@
       "    let hyps := (List.range rev.length).filter fun i => !ls.contains (some i) && !(rev[i]?).any isModel"
       "    l.getAppFn.isConstOf f && !ls.isEmpty && !ls.contains none && ls.eraseDups.length == ls.length && ls == rs &&"
       "      hyps.all fun i => (rev[i]?).any plainHyp"
+      "def fuelFirst : Expr -> Bool"
+      "  | .mdata _ e => fuelFirst e"
+      "  | .forallE n t b _ => if t.isConstOf `AlienPrelude.AValModel then fuelFirst b else n == `fuel && t.isConstOf ``Nat"
+      "  | _ => false"
+      "def takesFuel (env : Environment) (ext : String) (f : Name) : Bool := homeOf env f == ext && (env.find? f).any fun c => fuelFirst c.type"
       "def bridged (env : Environment) (ext proof : String) (own : Name -> Bool) (f g : Name) : IO Bool := do"
       "  for c in constsOf env proof do"
       "    if isThm c && isBridge env ext f g (unfoldIn env own c.type) then"
@@ -287,8 +295,10 @@
       "        say s!\"no compiled representation bridge for {x}\""
       "    let used := reach c0 [\"GateClaims\", ext] (names.map (full \"gate_claim_\")) {}"
       "    for x in (loops.splitOn \",\").filter (. != \"\") do"
-      "      if used.contains (ns ++ \".AlienNative.\" ++ x).toName || used.contains (ext ++ \".AlienNative.\" ++ x).toName then"
-      "        say s!\"a claim is about the native loop {x}, which has no representation bridge\""
+      "      let native := [ns, ext].map fun m => (m ++ \".AlienNative.\" ++ x).toName"
+      "      unless takesFuel c0 ext (root x ++ \".\" ++ x).toName do say s!\"{x} takes no fuel, so it needs a representation bridge\""
+      "      unless native.any fun n => (c0.find? n).isSome do say s!\"the extraction has no native definition {x}\""
+      "      if native.any used.contains then say s!\"a claim is about the native definition {x}, which has no representation bridge\""
       "  else"
       "    let c1 <- load [dir, shared] \"GateClaims\""
       "    let a := constsOf c0 \"GateClaims\""

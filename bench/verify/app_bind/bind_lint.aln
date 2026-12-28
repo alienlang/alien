@@ -66,14 +66,64 @@
       (append (when-names (filter-names (s/sort-strings all) (name-set seen (map)) nil nil) "theorems not declared at the start of a line: ")
               (when-names (duplicates seen (map) nil) "theorems declared twice: "))))
 
-  ;; Names that the extractor marks in its output with head, up to the next space or bracket.
-  (def- marked ((parts (list str)) (acc (list str))) -> (list str)
-    (if (null parts) (reverse acc) (marked (cdr parts) (cons (car (s/split-ws (s/replace-all (car parts) "]" " "))) acc))))
+  ;; True for a name that alien-lean writes: ASCII letters, digits and underscores, without a digit in front.
+  (def- ident-p ((nm str) (i i64)) -> bool
+    (if (fx>= i (len nm)) (fx> i 0)
+      (let ((c (byte nm i)))
+        (and (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (and (fx>= c 48) (fx<= c 57) (fx> i 0))) (ident-p nm (fx+ i 1))))))
+  ;; Text of a line between head and tail when it is an extracted name, else "".
+  (def- name-in ((ln str) (head str) (tail str)) -> str
+    (let ((n (fx- (len ln) (fx+ (len head) (len tail)))))
+      (if (not (and (fx> n 0) (s/starts-with ln head) (s/ends-with ln tail))) ""
+        (let ((nm (sub ln (len head) (fx+ (len head) n)))) (if (ident-p nm 0) nm "")))))
+
+  ;; Name that a line declares as `def NAME (fuel : Nat)`, with fuel as the first parameter, else "".
+  (def- fueled-name ((ln str)) -> str
+    (let ((k (if (s/starts-with ln "def ") (string-find ln " (fuel : Nat)" 4) -1)))
+      (if (fx< k 0) "" (let ((nm (sub ln 4 k))) (if (ident-p nm 0) nm "")))))
+  ;; Names that code without comments and strings declares with fuel in its own namespace, which is the first that it opens.
+  ;; scope holds the open namespaces, innermost first, and "" for an open `mutual`. The native definitions are in a
+  ;; namespace within it, so they do not count. After an `end` that does not fit, nothing counts.
+  (def- fueled-in ((lines (list str)) (scope (list str)) (home str) (acc (map str bool))) -> (map str bool)
+    (if (null lines) acc
+      (let* ((nm (fueled-name (car lines))) (ln (s/trim (car lines))) (ends (or (equal ln "end") (s/starts-with ln "end "))) (what (if ends (s/trim (sub ln 3 (len ln))) "")))
+        (cond ((s/starts-with ln "namespace ")
+               (let ((ns (s/trim (sub ln 10 (len ln))))) (fueled-in (cdr lines) (cons ns scope) (if (equal home "") ns home) acc)))
+              ((equal ln "mutual") (fueled-in (cdr lines) (cons "" scope) home acc))
+              (ends (fueled-in (cdr lines) (if (and (pairp scope) (equal (car scope) what)) (cdr scope) (cons "?" scope)) home acc))
+              ((and (not (equal nm "")) (not (member home (list "" "AlienNative"))) (equal (s/trim (string-join scope " ")) home))
+               (fueled-in (cdr lines) scope home (put acc nm t)))
+              (t (fueled-in (cdr lines) scope home acc))))))
+  ;; Boxed definitions of an extraction that take fuel. Empty when a comment or a string cannot be read, so that every
+  ;; definition needs its bridge.
+  (def- fueled-defs ((ext str)) -> (map str bool)
+    (let ((pieces (code-pieces ext t 0 0 nil))) (if (null pieces) (map) (fueled-in (s/split-lines (string-join (reverse pieces) "")) nil "" (map)))))
+
+  ;; Every class of loop that xal-wf-emit-fuel-bridge in tools/lean/typed/xa_lean_loop_wf.aln can name.
+  (def- loop-classes () -> (list str)
+    (s/split-ws "list-rec shr-u64 shr-fx interval-half interval-incl nat-fold-up nat-fold-down wf-fx-up wf-fx-down wf-i64-down wf-int-up wf-int-down"))
+  ;; What an extractor comment asks for: (kind . name), where kind is "bridge" or "fuel", or "" for a form that this gate does
+  ;; not know. A definition whose boxed form takes fuel counts as "fuel" under either wording: fuel is no runtime
+  ;; value, so no theorem has the shape of a bridge for it. fueled holds these definitions. The audit in bind_gate.aln
+  ;; checks the compiled boxed form.
+  (def- request ((ln str) (fueled (map str bool))) -> (pair str str)
+    (let* ((head "-- [unbridged: manual conditional ") (plain (name-in ln (cat head "AVal bridge required; reason: ") " outside total auto-bridge fragment]"))
+           (native (name-in ln (cat head "AVal/fuel bridge required; fueled native def ") "]")) (ws (s/split-ws ln))
+           (class (if (and (fx= (len ws) 10) (member (nth 8 ws) (loop-classes))) (nth 8 ws) ""))
+           (loop (if (equal class "") "" (name-in ln (cat head "fuel bridge required; loop-class: " class " ") "]"))))
+      (cond ((not (equal plain "")) (cons (if (has fueled plain) "fuel" "bridge") plain))
+            ((not (equal native "")) (cons "fuel" native))
+            ((not (equal loop "")) (cons "fuel" loop))
+            (t (cons "" "")))))
+  ;; Names of one kind among the requests of an extraction, in order.
+  (def- requested ((lines (list str)) (fueled (map str bool)) (kind str) (acc (list str))) -> (list str)
+    (cond ((null lines) (reverse acc))
+          ((not (or (s/contains (car lines) "[unbridged") (s/contains (car lines) " bridge required"))) (requested (cdr lines) fueled kind acc))
+          (t (let ((r (request (car lines) fueled))) (requested (cdr lines) fueled kind (if (equal (car r) kind) (cons (cdr r) acc) acc))))))
   ;; Definitions that the extractor left without a representation bridge. bind_gate.aln requires a compiled theorem for each.
-  (def open-bridges ((ext str)) -> (list str) (marked (cdr (s/split-str ext "manual conditional AVal bridge required; reason: ")) nil))
-  ;; Loops for which it asks for a bridge with fuel. bind_gate.aln rejects a claim about one of them.
-  (def open-loops ((ext str)) -> (list str)
-    (marked (cdr (s/split-str (s/replace-all ext "loop-class: list-rec " "loop-class: ") "manual conditional fuel bridge required; loop-class: ")) nil))
+  (def open-bridges ((ext str)) -> (list str) (requested (s/split-lines ext) (fueled-defs ext) "bridge" nil))
+  ;; Loops and other definitions for which a bridge would need fuel. bind_gate.aln rejects a claim that reaches one of them.
+  (def open-loops ((ext str)) -> (list str) (requested (s/split-lines ext) (fueled-defs ext) "fuel" nil))
 
   ;; ---- Lean text of a fault list ----
 
@@ -171,18 +221,27 @@
           ((and (fx= (byte txt i) 45) (fx= (byte txt (fx+ i 1)) 47)) (comment-end txt (fx+ i 2) (fx- depth 1)))
           ((and (fx= (byte txt i) 47) (fx= (byte txt (fx+ i 1)) 45)) (comment-end txt (fx+ i 2) (fx+ depth 1)))
           (t (comment-end txt (fx+ i 1) depth))))
-  ;; Lean text from i on with every comment and string replaced by a space, in pieces, or nil when one does not end or a
-  ;; string holds a backslash. A backslash means different things in plain and in raw strings.
-  (def- code-pieces ((txt str) (i i64) (start i64) (acc (list str))) -> (? (list str))
+  ;; Offset of the quote that closes an ordinary string, from i on, or -1. A backslash takes the byte behind it along.
+  (def- closing-quote ((txt str) (i i64)) -> i64
+    (let ((c (if (fx< i (len txt)) (byte txt i) 0)))
+      (cond ((fx>= i (len txt)) -1) ((fx= c 34) i) (t (closing-quote txt (fx+ i (if (fx= c 92) 2 1)))))))
+  ;; Offset of the quote that closes the string of an extraction that opens at i, or -1. alien-lean writes only ordinary
+  ;; strings, behind a space or an opening bracket. Any other quote could belong to a raw string or to a character.
+  (def- extracted-end ((txt str) (i i64)) -> i64
+    (if (and (fx> i 0) (member (byte txt (fx- i 1)) (list 32 40 91))) (closing-quote txt (fx+ i 1)) -1))
+  ;; Lean text from i on with every comment and string replaced by a space, in pieces, or nil when one does not end.
+  ;; Without escapes, as for a proof text, it is also nil when a string holds a backslash, which means different things in
+  ;; plain and in raw strings. With escapes, as for an extraction, a string is read by extracted-end.
+  (def- code-pieces ((txt str) (escapes bool) (i i64) (start i64) (acc (list str))) -> (? (list str))
     (let* ((c (if (fx< i (len txt)) (byte txt i) 0)) (d (if (fx< (fx+ i 1) (len txt)) (byte txt (fx+ i 1)) 0))
            (kind (cond ((and (fx= c 45) (fx= d 45)) 1) ((and (fx= c 47) (fx= d 45)) 2) ((fx= c 34) 3) (t 0))))
       (cond
         ((fx>= i (len txt)) (cons (sub txt start (len txt)) acc))
-        ((fx= kind 0) (code-pieces txt (fx+ i 1) start acc))
-        (t (let* ((k (cond ((fx= kind 1) (string-find txt "\n" i)) ((fx= kind 2) (comment-end txt (fx+ i 2) 1)) (t (string-find txt "\"" (fx+ i 1)))))
+        ((fx= kind 0) (code-pieces txt escapes (fx+ i 1) start acc))
+        (t (let* ((k (cond ((fx= kind 1) (string-find txt "\n" i)) ((fx= kind 2) (comment-end txt (fx+ i 2) 1)) (escapes (extracted-end txt i)) (t (string-find txt "\"" (fx+ i 1)))))
                   (end (cond ((fx>= k 0) (if (fx= kind 3) (fx+ k 1) k)) ((fx= kind 1) (len txt)) (t -1))))
-             (if (or (fx< end 0) (and (fx= kind 3) (s/contains (sub txt i end) "\\"))) nil
-               (code-pieces txt end end (cons " " (cons (sub txt start i) acc)))))))))
+             (if (or (fx< end 0) (and (fx= kind 3) (not escapes) (s/contains (sub txt i end) "\\"))) nil
+               (code-pieces txt escapes end end (cons " " (cons (sub txt start i) acc)))))))))
 
   ;; Words that no proof file needs and that could change what its statements say, or what Lean accepts.
   (def- proof-words () -> (list str)
@@ -199,7 +258,7 @@
           (t (proof-word-errors (cdr ws) acc))))
   ;; Complaints about the words and the declared names of a proof text. texts are the extraction and the preludes.
   (def- proof-errors ((body str) (texts (list str))) -> (list str)
-    (let* ((pieces (code-pieces body 0 0 nil)) (code (if (null pieces) "" (string-join (reverse pieces) ""))) (ws (idents code 0 0 nil)))
+    (let* ((pieces (code-pieces body nil 0 0 nil)) (code (if (null pieces) "" (string-join (reverse pieces) ""))) (ws (idents code 0 0 nil)))
       (join-all (list (when-bad (null pieces) "the proof file has a comment or a string that this gate cannot read")
                       (when-names (proof-word-errors ws nil) "the proof file uses words that it may not: ")
                       (when-bad (s/contains code "@[") "the proof file sets an attribute")
@@ -303,7 +362,7 @@
       (join-all (list (theorem-errors body)
                       (proof-errors body (cons ext others))
                       (when-names (gate-names (declared (idents body 0 0 nil) nil) nil) "the proof file uses names of the gate: ")
-                      (when-bad (not (fx= (fx+ (len (open-bridges ext)) (len (open-loops ext))) (fx- (len (s/split-str ext " bridge required; ")) 1)))
+                      (when-bad (pairp (requested (s/split-lines ext) (map) "" nil))
                                 "the extraction asks for a bridge in a form that this gate does not know")
                       (helper-errors helpers (cons ext (cons body others)))
                       (when-names (duplicates (case-ids cs nil) (map) nil) "case ids used twice: ")

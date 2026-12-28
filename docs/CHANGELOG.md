@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Bound-proof gates now read fueled native bridge requests and every loop class emitted by `alien-lean`, restoring
+  `make verify-acr` and `make verify-domains`. Fuel-dependent wrappers use the same native-claim rejection as loops;
+  compiled representation bridges remain mandatory for other definitions. Unknown requests still fail closed, and
+  regression tests cover malformed requests, fuel handling and attempts to bypass the compiled audit.
 - **Faster and more precise checks of Alien-S struct arrays:** `--verify-ir` took about 40 seconds for some modules in which one
   leaf used `field-at` and others were large, and now takes less than one. It also accepts an AArch64 helper that checks the length
   of a slice and then reuses its register, which it used to reject with a slice bounds error.

@@ -5,10 +5,12 @@
 ;;; got past an earlier version of the gates. Some of them first disable the static checks, to show that the audit of the
 ;;; compiled files stops the attack on its own. The last step breaks every pinned caller and every pinned intermediate call
 ;;; in live_callers.sexp, one at a time and in three ways, and requires the caller check to notice. It
-;;; also checks that `make verify` runs each gate.
+;;; also checks that `make verify` runs each gate, and how the gates read the extractor's requests for bridges.
 ;;; Run from the repository root: bench/verify/app_bind/test-bind-gates.aln [--jobs N] [--only ID] [--lean PATH]
+;;; --requests checks only the reading of requests, which needs no Lean.
 (import sh :as sh)
 (import str :as s)
+(import bind_lint :as bl)
 (import bind_gate :as bg)
 (import live_callers :as lc)
 
@@ -56,6 +58,21 @@
 (def- h3-same-proof () -> str
   (cat "    (same (\"AlienNative.req_forbidden\" \"funext a\\n  simp only [AcrH3FrameExtracted.AlienNative.req_forbidden, GateEdited.AlienNative.req_forbidden, Bool.or_comm]\"))\n"
        "    (\"forbidden_frame_code\" \"h 13 true true (by decide)\")))"))
+;; Extraction of the HTTP suite, whose native loop and its caller take fuel.
+(def- http-ext () -> str "bench/verify/acr/AcrHttpLineExtracted.lean")
+;; Proof file of the HTTP suite.
+(def- http-proof () -> str "bench/verify/acr/AcrHttpLineProof.lean")
+;; Edits that add a claim about a native definition of the HTTP suite and let a fault refute it.
+(def- http-claim ((claim str)) -> (list (vec str))
+  (list (vec (http-proof) "\nend AcrHttpLineProof" (cat "\ntheorem native_claim " claim " := rfl\n\nend AcrHttpLineProof"))
+        (vec (acr-list) "(h [] 9 (by decide) (by decide))) (by decide)\"))" "(h [] 9 (by decide) (by decide))) (by decide)\") (\"native_claim\" \"h\"))")))
+;; Edits that claim that a proposition is empty, which holds because one of its constructors is about a native definition of
+;; the HTTP suite. Neither the statement nor the type of the proposition names that definition.
+(def- http-constructor () -> (list (vec str))
+  (list (vec (http-proof) "\nend AcrHttpLineProof"
+             (cat "\ninductive NativeEmpty : Prop where\n  | mk : AlienNative.wire_atom_p 9 #[] = true -> NativeEmpty\n  | dummy : False -> NativeEmpty\n\n"
+                  "theorem native_rejects_empty (h : NativeEmpty) : False := by\n  cases h with\n  | mk e => exact absurd e (by decide)\n  | dummy f => exact f\n\nend AcrHttpLineProof"))
+        (vec (acr-list) "(h [] 9 (by decide) (by decide))) (by decide)\"))" "(h [] 9 (by decide) (by decide))) (by decide)\") (\"native_rejects_empty\" \"h\"))")))
 ;; Turn the static checks off, with a definition for what replaces them.
 (def- no-lint () -> (vec str) (vec (lint) "(let ((claims (public-theorems body)))\n      (join-all (list" "(let ((claims (public-theorems body)))\n      (at (vec nil claims) 0) (ignore-all (list"))
 
@@ -109,6 +126,13 @@
       (list "the proof file uses words that it may not: local notation"))
     (make-Probe "proof-limit-behind-comment" (acr "AcrH3FrameExtracted")
       (list (vec (h3-proof) (h3-abbrev) (cat "/- -/ set_option maxHeartbeats 999999\n" (h3-abbrev)))) (list "the proof file uses words that it may not: set_option"))
+    (make-Probe "request-unknown" (acr "AcrH3FrameExtracted")
+      (list (vec "bench/verify/acr/AcrH3FrameExtracted.lean" "" "-- [unbridged: foo bridge required; bar]\n")) (list "asks for a bridge in a form that this gate does not know"))
+    (make-Probe "request-without-a-loop-name" (acr "AcrSupervisorExtracted")
+      (list (vec "bench/verify/acr/AcrSupervisorExtracted.lean" "loop-class: list-rec sup_prune_ts]" "loop-class: sup_prune_ts]"))
+      (list "asks for a bridge in a form that this gate does not know"))
+    (make-Probe "request-fueled-reworded" (acr "AcrHttpLineExtracted") (list (vec (http-ext) "fueled native def atom_loop]" "fueled atom_loop]"))
+      (list "asks for a bridge in a form that this gate does not know"))
     (make-Probe "control-without-proof" (acr "AcrH3FrameExtracted") (list (vec (acr-list) (h3-same-proof) "    (\"forbidden_frame_code\" \"h 13 true true (by decide)\")))"))
       (list "h3-90-tests-reordered: a control needs a proof that it keeps the behavior"))
     (make-Probe "through-circle" (acr "AcrSupervisorExtracted")
@@ -209,6 +233,21 @@
       (list "clean control" "no compiled representation bridge for message_frame_error"))
     (make-Probe "bridge-under-false" (acr "AcrH3FrameExtracted") (list (vec (h3-proof) "(valid response : Bool) (h : alienInFix61I64 ft) :" "(valid response : Bool) (_no : False) (h : alienInFix61I64 ft) :"))
       (list "clean control" "no compiled representation bridge for message_frame_error"))
+    (make-Probe "claim-about-a-fueled-loop" (acr "AcrHttpLineExtracted")
+      (http-claim "(fuel : Nat) : AlienNative.atom_loop (fuel + 1) #[] 0 0 = true")
+      (list "clean control" "a claim is about the native definition atom_loop, which has no representation bridge"))
+    (make-Probe "claim-about-a-caller-with-fuel" (acr "AcrHttpLineExtracted") (http-claim "(fuel : Nat) : AlienNative.wire_atom_p fuel #[] = false")
+      (list "clean control" "a claim is about the native definition atom_loop, which has no representation bridge"
+            "a claim is about the native definition wire_atom_p, which has no representation bridge"))
+    (make-Probe "claim-through-a-constructor" (acr "AcrHttpLineExtracted") (http-constructor)
+      (list "clean control" "a claim is about the native definition atom_loop, which has no representation bridge"
+            "a claim is about the native definition wire_atom_p, which has no representation bridge"))
+    (make-Probe "fuel-under-another-name" (append (acr "AcrHttpLineExtracted") (list "--lean" "stand-in/lean")) (list (vec "stand-in/lean" "" (renamed-fuel lean)))
+      (list "clean control" "wire_atom_p takes no fuel, so it needs a representation bridge"))
+    (make-Probe "bridge-waived-without-fuel" (acr "AcrH3FrameExtracted") (list (vec (lint) "\"fuel\" \"bridge\") plain)" "\"fuel\" \"fuel\") plain)"))
+      (list "clean control" "message_frame_error takes no fuel, so it needs a representation bridge"))
+    (make-Probe "loop-named-by-its-class" (acr "AcrSupervisorExtracted") (list (vec (lint) "(cons \"fuel\" loop)" "(cons \"fuel\" class)"))
+      (list "clean control" "the extraction has no native definition list-rec"))
     (make-Probe "shadow-in-proof-without-lint" (acr "AcrH3FrameExtracted")
       (list (vec (h3-proof) (h3-abbrev) (cat "/- -/ abbrev AlienNative.message_frame_error := @AcrH3FrameExtracted.AlienNative.message_frame_error\n" (h3-abbrev)))
             (vec (h3-proof) "simp only [frameError, AlienNative.message_frame_error," "simp only [frameError, AlienNative.message_frame_error, AcrH3FrameExtracted.AlienNative.message_frame_error,")
@@ -251,6 +290,12 @@
 ;; Shell script that runs Lean and replaces the exit status for one file.
 (def- stand-in ((lean str) (file str) (rc str)) -> str
   (cat "#!/bin/sh\n\"" lean "\" \"$@\"; rc=$?\nfor a in \"$@\"; do case \"$a\" in */" file ") exit " rc ";; esac; done\nexit $rc\n"))
+;; Shell script that runs Lean, and first renames the fuel of the boxed `wire_atom_p` in the clean extraction to n. The static
+;; checks have read the extraction by then.
+(def- renamed-fuel ((lean str)) -> str
+  (cat "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in */clean/AcrHttpLineExtracted.lean)\n"
+       "  sed -e 's/^def wire_atom_p (fuel : Nat)/def wire_atom_p (n : Nat)/' -e 's/(atom_loop fuel __xal_var_s (AVal.int 0)/(atom_loop n __xal_var_s (AVal.int 0)/' \"$a\" > \"$a.new\" && mv \"$a.new\" \"$a\" ;;\n"
+       "esac; done\nexec \"" lean "\" \"$@\"\n"))
 ;; A real fault whose expansion makes the case analysis of the proof exceed a low limit.
 (def- wide-edit () -> str
   (cat "\"((fx= ft 5) (if response 264 261))\" \"((or (fx= ft 5) (fx= ft 105) (fx= ft 106) (fx= ft 107) (fx= ft 108) (fx= ft 109) (fx= ft 110) (fx= ft 111)"
@@ -412,6 +457,106 @@
                 (str (cdr r)) " unnoticed"))
     (if (and (fx= (cdr r) 0) (fx> (car r) 0)) 0 1)))
 
+;; ---- Requests for bridges ----
+
+;; Extractor comment that asks for a bridge.
+(def- asks ((what str)) -> str (cat "-- [unbridged: manual conditional " what "]\n"))
+;; True when the gates read the names of bridges and of definitions with fuel from an extraction, and accept its requests or not.
+(def- reads-p ((ext str) (bridges str) (fuel str) (known bool)) -> bool
+  (and (equal (string-join (bl/open-bridges ext) " ") bridges) (equal (string-join (bl/open-loops ext) " ") fuel)
+       (eq (null (member "the extraction asks for a bridge in a form that this gate does not know" (bl/static-errors "" ext nil "" nil nil))) known)))
+;; True when the gates read NAME, and not the class, from the request for a loop of each class.
+(def- classes-read-p ((classes (list str))) -> bool
+  (or (null classes) (and (reads-p (asks (cat "fuel bridge required; loop-class: " (car classes) " foo")) "" "foo" t) (classes-read-p (cdr classes)))))
+;; True when the gates reject each of these comments, and read no name from it.
+(def- all-unknown-p ((lines (list str))) -> bool (or (null lines) (and (reads-p (car lines) "" "" nil) (all-unknown-p (cdr lines)))))
+
+;; Extraction in which the texts of the boxed and of the native definitions surround those of a request.
+(def- extraction ((boxed str) (native str) (asked str)) -> str
+  (cat "-- Generated\nimport AlienPrelude\n\nnamespace Foo\n\n" boxed "\nnamespace AlienNative\n\n" native "\n" asked "end AlienNative\n\nend Foo\n"))
+;; True when each of these boxed texts leaves foo in need of a bridge.
+(def- unfueled-p ((boxed (list str)) (asked str)) -> bool
+  (or (null boxed) (and (reads-p (extraction (car boxed) "def foo (a : _root_.Int64) : _root_.Bool :=\n" asked) "foo" "" t) (unfueled-p (cdr boxed) asked))))
+
+;; Alien source with symbols that hold a quote and end in a backslash, before a loop and its caller, which both take fuel.
+(def- escaped-source () -> str
+  (cat "(def quoted ((n i64)) -> any (if (fx> n 0) '|a\"b| nil))\n(def slashed ((n i64)) -> any (if (fx> n 0) '|c\\\\| nil))\n"
+       "(def ones-p ((s str) (i i64)) -> bool (cond ((fx>= i (len s)) t) ((fx= (byte s i) 49) (ones-p s (fx+ i 1))) (t nil)))\n"
+       "(def number-p ((s str)) -> bool (if (fx> (len s) 0) (ones-p s 0) nil))\n"))
+;; What build/alien-lean extracts from an Alien source, or "" when it fails.
+(def- extracted ((src str)) -> str (!fs !exec !try)
+  (sh/with-temp-dir "bind-requests"
+    (lambda ((dir str)) -> str
+      (let* ((in (sh/path-join dir "foo.aln")) (out (sh/path-join dir "Foo.lean")) (_w (write-file in src))
+             (r (sh/exec-cmd (list (sh/abs-path "build/alien-lean") "--file" in "--module" "Foo" "--import-prelude" "--typed" "--out" out) "")))
+        (if (fx= (at r 0) 0) (sh/read-file-or out "") "")))))
+;; True when a real extraction holds both escaped symbols, and the gates still see which of its definitions take fuel.
+(def- real-escapes-p () -> bool (!fs !exec !try)
+  (let ((ext (extracted (escaped-source))))
+    (and (s/contains ext "(AVal.sym \"a\\\"b\")") (s/contains ext "(AVal.sym \"c\\\\\")") (reads-p ext "quoted slashed" "ones_p number_p" t))))
+
+;; Report how the gates read each form that alien-lean writes, and forms that it does not. Returns the number of failures.
+(def- check-requests () -> i64 (!io !fs !exec !try)
+  (let* ((reason (asks "AVal bridge required; reason: foo outside total auto-bridge fragment")) (fueled (asks "AVal/fuel bridge required; fueled native def foo"))
+         (with-fuel "def foo (fuel : Nat) (a : AVal) : AVal :=\n") (native "def foo (a : _root_.Int64) : _root_.Bool :=\n")
+         (tail "\" ++ \"\\\"\"\n") ; leaves no string open, also for a reader that misreads the first quote
+         (ok (list
+               (cons "a definition without fuel needs a bridge" (reads-p (extraction "def foo (a : AVal) : AVal :=\n" native reason) "foo" "" t))
+               (cons "a definition with fuel has no bridge" (reads-p (extraction with-fuel native reason) "" "foo" t))
+               (cons "a definition with fuel in a mutual block has no bridge"
+                     (reads-p (extraction (cat "mutual\n/-- Alien type: Bool -/\n" with-fuel "end\n") native reason) "" "foo" t))
+               (cons "the fuel of another definition does not count"
+                     (unfueled-p (list "def foo (a : AVal) : AVal :=\n\ndef foo2 (fuel : Nat) : AVal :=\n" "def foo' (fuel : Nat) : AVal :=\n") reason))
+               (cons "fuel in a comment or a string does not count"
+                     (unfueled-p (list (cat "/-\n" with-fuel "-/\n") (cat "/- /- -/\n" with-fuel "-/\n") (cat "/-- Doc.\n" with-fuel "-/\ndef foo (a : AVal) : AVal :=\n")
+                                       (cat "def s : String := \"\n" with-fuel "\"\n") "def foo /- (fuel : Nat) -/ (a : AVal) : AVal :=\n") reason))
+               (cons "symbols with a quote or a backslash in a real extraction do not hide fuel" (real-escapes-p))
+               (cons "a string that ends in an escaped backslash does not hide fuel"
+                     (and (reads-p (extraction (cat "def s : String := \"a\\\\\"\n" with-fuel) native reason) "" "foo" t)
+                          (reads-p (extraction (cat "def s : String := \"a\\\\\\\\\"\n" with-fuel) native reason) "" "foo" t)
+                          (reads-p (extraction (cat "def s : String := \"a\\\\\\\"b\"\n" with-fuel) native reason) "" "foo" t)))
+               (cons "fuel behind an open string or an escaped quote does not count"
+                     (unfueled-p (list (cat "def s : String := \"a\n" with-fuel) (cat "def s : String := \"a\\\"\n" with-fuel) (cat "def s : String := \"a\\\\\\\"\n" with-fuel)
+                                       (cat "def s : String := \"\\\"\n" with-fuel "\"\n")) reason))
+               (cons "fuel behind a raw string or a character does not count"
+                     (unfueled-p (list (cat "def s : String := r\"\\\" ++ \"\n" with-fuel tail) (cat "def s : String := r#\"\"\"# ++ \"\n" with-fuel tail)
+                                       (cat "def s : String := f '\"' \"\n" with-fuel tail) (cat "def s : String := f '\\\"' \"\n" with-fuel tail)) reason))
+               (cons "fuel in another namespace does not count"
+                     (and (unfueled-p (list (cat "namespace AlienNative\n" with-fuel "end AlienNative\n") (cat "namespace Bar\n" with-fuel "end Bar\n") (cat "end Foo\n" with-fuel "namespace Foo\n")
+                                            (cat "end Foo\nnamespace Bar\n" with-fuel "end Bar\nnamespace Foo\n") (cat "end Bar\n" with-fuel)
+                                            (cat "  namespace Bar\n" with-fuel "  end Bar\n")) reason)
+                          (reads-p (extraction "" with-fuel reason) "foo" "" t) (reads-p (cat with-fuel reason) "foo" "" t)
+                          (reads-p (cat "namespace AlienNative\n" with-fuel reason "end AlienNative\n") "foo" "" t)))
+               (cons "only a first parameter `fuel : Nat` counts"
+                     (unfueled-p (list "def foo (n : Nat) (a : AVal) : AVal :=\n" "def foo (a : AVal) (fuel : Nat) : AVal :=\n" "def foo (fuel : AVal) : AVal :=\n"
+                                       "def foo (n : Nat) (fuel : Nat) : AVal :=\n" "  def foo (fuel : Nat) : AVal :=\n") reason))
+               (cons "a fueled loop is read by name" (reads-p fueled "" "foo" t))
+               (cons "each request counts once" (reads-p (cat reason fueled (asks "fuel bridge required; loop-class: list-rec bar")) "foo" "foo bar" t))
+               (cons "every loop class is read by name"
+                     (classes-read-p (s/split-ws (cat "list-rec shr-u64 shr-fx interval-half interval-incl nat-fold-up nat-fold-down"
+                                                      " wf-fx-up wf-fx-down wf-i64-down wf-int-up wf-int-down"))))
+               (cons "other loop classes are rejected"
+                     (all-unknown-p
+                       (list (asks "fuel bridge required; loop-class: junk foo") (asks "fuel bridge required; loop-class: list-rec2 foo") (asks "fuel bridge required; loop-class: wf-fx foo")
+                             (asks "fuel bridge required; loop-class: LIST-REC foo") (asks "fuel bridge required; loop-class: up foo") (asks "fuel bridge required; loop-class: foo list-rec"))))
+               (cons "names that alien-lean does not write are rejected"
+                     (all-unknown-p
+                       (list (asks "AVal bridge required; reason: foo' outside total auto-bridge fragment") (asks "AVal bridge required; reason: AlienNative.foo outside total auto-bridge fragment")
+                             (asks "AVal bridge required; reason: 1foo outside total auto-bridge fragment") (asks "AVal/fuel bridge required; fueled native def foo-bar")
+                             (asks "AVal/fuel bridge required; fueled native def foo.bar") (asks "fuel bridge required; loop-class: list-rec 'foo") (asks "fuel bridge required; loop-class: list-rec foo]"))))
+               (cons "names with digits and underscores are read"
+                     (reads-p (cat (asks "AVal bridge required; reason: _Foo_2 outside total auto-bridge fragment") (asks "AVal/fuel bridge required; fueled native def b_45_c")) "_Foo_2" "b_45_c" t))
+               (cons "other forms are rejected"
+                     (all-unknown-p
+                       (list "-- foo bridge required; bar\n" (asks "foo bridge required; bar") (asks "AVal/fuel bridge required; fueled foo") (asks "AVal/fuel bridge required; fueled native def foo bar")
+                             (asks "AVal/fuel bridge required; fueled native def foo,bar") (asks "AVal bridge required; reason: foo is hard") (asks "fuel bridge required; loop-class: foo")
+                             (asks "fuel bridge required; loop-class:  foo") (asks "fuel bridge required; loop-class: list-rec foo bar") (asks "note") (cat "  " fueled)))))))
+    (check-each ok 0)))
+;; Print each named check, and return the number that failed.
+(def- check-each ((xs (list (pair str bool))) (bad i64)) -> i64 !io
+  (if (null xs) bad
+    (progn (print (cat (if (cdr (car xs)) "[PASS] " "[FAIL] ") "bridge requests: " (car (car xs)))) (check-each (cdr xs) (if (cdr (car xs)) bad (fx+ bad 1))))))
+
 ;; ---- Wiring ----
 
 ;; Text of a rule of the Makefile: from its target to the next blank line.
@@ -450,7 +595,7 @@
                   (car (sh/run-parallel 1 (list (vec "callers" (list (sh/abs-path "build/alien-run") "--lib-dir" "lib" "--lib-dir" "bench/verify" "bench/verify/app_bind/test-bind-gates.aln" "--callers") nil dir 900))))
                   (vec "callers" 1 e "" 0)))
               (vec "callers" 0 "" "" 0)))
-         (_p (if callers (print (s/trim (cat (at r 2) (at r 3)))) nil)) (all (fx+ (check-wiring) (fx+ bad (if (fx= (at r 1) 0) 0 1)))))
+         (_p (if callers (print (s/trim (cat (at r 2) (at r 3)))) nil)) (all (fx+ (fx+ (check-requests) (check-wiring)) (fx+ bad (if (fx= (at r 1) 0) 0 1)))))
     (print (cat (if (fx= all 0) "[PASS] " "[FAIL] ") "bind gate attacks: " (str (fx- (len ps) bad)) "/" (str (len ps)) " rejected"))
     (if (fx= all 0) 0 1)))
 
@@ -460,6 +605,7 @@
          (lean (if (equal asked "") (or (sh/find-lean) "") asked)) (ps (select (append (static-probes) (append (source-probes) (lean-probes lean))) only nil)))
     (cond
       ((member "--callers" args) (run-callers))
+      ((member "--requests" args) (check-requests))
       ((equal lean "") (progn (print-err "[FAIL] lean not found") 1))
       ((and (null ps) (not (equal only "callers"))) (progn (print-err (cat "[FAIL] unknown probe " only)) 2))
       (t (sh/with-temp-dir "bind-gates"
