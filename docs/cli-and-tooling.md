@@ -168,9 +168,10 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `open_native_fits.o` and `open_native_proc.o` ([`ext/ml_mobile/ampk_open_fits_s.als`](../ext/ml_mobile/ampk_open_fits_s.als)),
   `metal_meta_native.o` ([`ext/ml_mobile/ampk_metal_meta_leaf_s.als`](../ext/ml_mobile/ampk_metal_meta_leaf_s.als)), `metal_e3_native.o`
   ([`ext/ml_mobile/ampk_metal_e3_s.als`](../ext/ml_mobile/ampk_metal_e3_s.als)), `host_e3_native.o`
-  ([`ext/ml_mobile/ampk_host_e3_s.als`](../ext/ml_mobile/ampk_host_e3_s.als)), `ampk_view_s.o`
-  ([`ext/ml_mobile/leaves/ampk_view_leaf_s.als`](../ext/ml_mobile/leaves/ampk_view_leaf_s.als), tensor storage, PLAN views and MEMPLAN),
-  `ampk_plan_s.o` ([`ext/ml_mobile/leaves/ampk_plan_leaf_s.als`](../ext/ml_mobile/leaves/ampk_plan_leaf_s.als), operation checks and workspace),
+  ([`ext/ml_mobile/ampk_host_e3_s.als`](../ext/ml_mobile/ampk_host_e3_s.als)), `ampk_validate_plan_s.o`
+  (one module: [`ampk_view_s.aln`](../ext/ml_mobile/ampk_view_s.aln), tensor storage, PLAN views and MEMPLAN;
+  [`ampk_plan_s.aln`](../ext/ml_mobile/ampk_plan_s.aln), operation checks and workspace; and
+  [`ampk_validate_plan_s.als`](../ext/ml_mobile/ampk_validate_plan_s.als), their C entry points, the only visible symbols),
   `ampk_run_s.o` ([`ampk_run_s.als`](../ext/ml_mobile/ampk_run_s.als), model state machines),
   `ampk_scalar_s.o` ([`ampk_scalar_s.als`](../ext/ml_mobile/ampk_scalar_s.als), A8 quantization and packed dots),
   `sample_e10_native.o` ([`ampk_sample_s.als`](../ext/ml_mobile/ampk_sample_s.als), greedy and top-k sampling),

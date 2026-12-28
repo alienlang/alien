@@ -121,6 +121,14 @@
         (cons rc nil)
         (compile-ml-wasm-objs clang opt (cdr srcs) dir (cons obj acc))))))
 
+;; The AMPK validator module: both leaf files and the C ABI, joined like the Makefile does.
+(def- join-validators ((dir str)) -> str !exec
+  (let* ((out (cat dir "/ampk_validate_plan_s.als"))
+         (r (sh/exec-cmd (list "sh" "-c" "cat \"$@\" > \"$0\"" out "ext/ml_mobile/ampk_view_s.aln"
+                               "ext/ml_mobile/ampk_plan_s.aln" "ext/ml_mobile/ampk_validate_plan_s.als") "")))
+    (if (= (at r 0) 0) out (error (cat "AMPK validator sources: " (at r 2))))))
+(def- validator-defs () -> str "xa-mlm-view-src,xa-mlm-ops-src,xa-mlm-abi-src")
+
 ;; Build ampk_text_simd128.wasm and verify 3-family C11 vs Wasm32 SIMD128 bit-exact parity.
 (def- studio-ml-wasm-gate ((dir str) (clang (? str)) (node (? str))
                            (ml-golden str) (cap-ampk str) (qwen3-ampk str) (smol-ampk str)) -> i64 (!io !exec !fs-ro
@@ -139,8 +147,7 @@
                 (hot (list "ext/ml_mobile/ampk_tier_wasm.c"
                            "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
                            "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_fenv.c"))
-                (cold (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
-                            "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_run.c"
+                (cold (list "ext/ml_mobile/ampk_run.c"
                             "ext/ml_mobile/ampk_tok.c"
                             "ext/ml_mobile/ampk_wasm.c"))
                 (r1 (compile-ml-wasm-objs clang "-O2" hot odir nil))
@@ -154,14 +161,10 @@
                               (list "sample.o" "ext/ml_mobile/ampk_sample_s.als" "" (nth 2 e10w-objs))))
                       1))
                 (out-w (cat dir "/ampk_text_simd128.wasm"))
-                (view (cat odir "/ampk_view_s.o"))
-                (vr (run "Build Wasm32 PLAN geometry"
+                (view (cat odir "/ampk_validate_plan_s.o"))
+                (vr (run "Build Wasm32 AMPK validators"
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os" "--verify-ir"
-                            "--file" "ext/ml_mobile/leaves/ampk_view_leaf_s.als" "--out-obj" view)))
-                (ops (cat odir "/ampk_plan_s.o"))
-                (pr (run "Build Wasm32 PLAN operations"
-                      (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os" "--verify-ir"
-                            "--file" "ext/ml_mobile/leaves/ampk_plan_leaf_s.als" "--out-obj" ops)))
+                            "--file" (join-validators odir) "--quoted-def" (validator-defs) "--out-obj" view)))
                 (layout (cat odir "/layout.o"))
                 (lr (run "Build Wasm32 slab layout"
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "--verify-ir" "-Os"
@@ -179,10 +182,10 @@
                             "--out-obj" xxh)))
                 (state (cat odir "/ampk_run_s.o"))
                 (sr (build-mlm-run-leaves "wasm32-none" state))
-                (lrc (if (= (+ vr pr lr tr xr sr (car r1) (car r2) r3) 0)
+                (lrc (if (= (+ vr lr tr xr sr (car r1) (car r2) r3) 0)
                        (run "Link ml_mobile Wave 3 ampk_text_simd128.wasm"
                          (append (list wld "--no-entry" "--gc-sections" "--initial-memory=10485760"
-                                       view ops layout tok xxh state
+                                       view layout tok xxh state
                                        "--export=ampk_wasm_open_begin" "--export=ampk_wasm_stage"
                                        "--export=ampk_wasm_image_ingress" "--export=ampk_wasm_open_write"
                                        "--export=ampk_wasm_open_finish" "--export=ampk_wasm_open_abort"
@@ -381,7 +384,7 @@
     0
     (let* ((s (car specs))
            (name (nth 0 s)) (src (nth 1 s)) (qdef (nth 2 s))
-           (size-opt (if (or (equal name "ampk_view_s.o") (equal name "ampk_plan_s.o")) (list "--optimize-size") nil))
+           (size-opt (if (equal qdef (validator-defs)) (list "--optimize-size") nil))
            (rc (run (cat "Build ml_mobile " name)
                  (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                "--visibility" "hidden" "--out" (nth 3 s))
@@ -510,8 +513,9 @@
              (bin (cat dir "/studio-ml-host"))
              (op-f (cat dir "/mlm_open_native_fits.o")) (op-p (cat dir "/mlm_open_native_proc.o"))
              (op-m (cat dir "/mlm_metal_meta_native.o")) (op-m3 (cat dir "/mlm_metal_e3_native.o"))
-             (op-h3 (cat dir "/mlm_host_e3_native.o")) (ffi-state (cat dir "/ampk_ffi_state_s.o")) (view (cat dir "/ampk_view_s.o"))
-             (ops (cat dir "/ampk_plan_s.o")) (packed (cat dir "/ampk_scalar_s.o"))
+             (op-h3 (cat dir "/mlm_host_e3_native.o")) (ffi-state (cat dir "/ampk_ffi_state_s.o"))
+             (view (cat dir "/ampk_validate_plan_s.o"))
+             (packed (cat dir "/ampk_scalar_s.o"))
              (e10-ma (cat dir "/mlm_e10_math.o"))
              (e10-sm (cat dir "/mlm_e10_sample.o")) (tok (cat dir "/tok_native.o"))
              (xxh (cat dir "/xxh64_native.o")) (state (cat dir "/ampk_run_s.o"))
@@ -525,8 +529,7 @@
                                   (list "metal_meta.o" "ext/ml_mobile/ampk_metal_meta_leaf_s.als" "" op-m)
                                   (list "metal_e3.o" "ext/ml_mobile/ampk_metal_e3_s.als" "" op-m3)
                                   (list "host_e3.o" "ext/ml_mobile/ampk_host_e3_s.als" "" op-h3)
-                                  (list "ampk_view_s.o" "ext/ml_mobile/leaves/ampk_view_leaf_s.als" "" view)
-                                  (list "ampk_plan_s.o" "ext/ml_mobile/leaves/ampk_plan_leaf_s.als" "" ops)
+                                  (list "ampk_validate_plan_s.o" (join-validators dir) (validator-defs) view)
                                   (list "tok_native.o" "ext/ml_mobile/leaves/ampk_tok_e9_s.als" "" tok)
                                   (list "xxh64_native.o" "ext/ml_mobile/ampk_xxh64_e11_s.als" "" xxh))
                             (darwin-minos-flags))
@@ -540,14 +543,13 @@
                        (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" (host-e10-target) ffi-state)))
              (srcs (append (touch-core-srcs)
                            (append (ios-adapter dir)
-                                   (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
-                                         "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_fenv.c"
+                                   (list "ext/ml_mobile/ampk_fenv.c"
                                          "ext/ml_mobile/ampk_tiers.c"
                                          "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_open.c"
                                          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_ops_text.c"
                                          "ext/ml_mobile/ampk_tok.c"
                                          "ext/ml_mobile/ampk_pool.c"
-                                         "ext/ml_mobile/ampk_metal_meta.c" op-f op-p op-m op-m3 op-h3 ffi-state view ops tok xxh state
+                                         "ext/ml_mobile/ampk_metal_meta.c" op-f op-p op-m op-m3 op-h3 ffi-state view tok xxh state
                                          packed e10-ma e10-sm
                                          aud-c lim-c bq-c dfb-c agc2-c
                                          (cat dir "/studio_ml_host.o")))))

@@ -756,12 +756,42 @@
             (fx/fcw (wrap-pieces-plan v 76 20) "OP_ROLE" 10 "hole [8, 12) right after a stride-wrapping prefix piece")
             (fx/fcw (wrap-pieces-plan v 72 20) "OP_ROLE" 10 "hole [28, 32) right before a stride-wrapping suffix piece"))))
 
+  ;; Address-adjacent and nested live pairs, then programs that end before a layer attends or before the rules.
+  (def- lifetime-cases ((b str) (w str)) -> (list fx/Case)
+    (let* ((b5 (append (text-role-bufs) (list (af/make-ampkbuffer nil 4288 1024 6)))) (sv (std-views 3))
+           (s0 (car (std-ops))) (s1 (cadr (std-ops))) (s2 (at (std-ops) 2)) (s3 (at (std-ops) 3)))
+      (list
+        ;; Buffer 5 starts later, directly below live buffer 4.
+        (fx/fc (custom-plan b 6336 (append (text-role-bufs) (list (af/make-ampkbuffer nil 5312 1024 6)
+                                                                  (af/make-ampkbuffer nil 4288 1024 6)))
+                         (text-roles) (list (af/make-ampkprogram 1 0 6)) (append sv (list (af/make-ampkview 5 1 0 256 256 0)))
+                         (list s0 (af/make-ampkop 7 0 (list 2 2 5) (list 64) 0 0)
+                               (af/make-ampkop 7 0 (list 2 5 2) (list 64) 0 0) s1 s2 s3))
+               "OK" "a live buffer ends where an earlier one starts")
+        ;; Buffers 7 and 8 conflict first in op order, 5 and 6 two ops later.
+        (fx/fcw (custom-plan b 7488
+                  (append b5 (list (af/make-ampkbuffer nil 5312 1024 6) (af/make-ampkbuffer nil 5376 1024 6)
+                                   (af/make-ampkbuffer nil 6400 1024 6) (af/make-ampkbuffer nil 6464 1024 6)))
+                  (text-roles) (list (af/make-ampkprogram 1 0 8))
+                  (append sv (list (af/make-ampkview 5 1 0 256 256 0) (af/make-ampkview 6 1 0 256 256 0)
+                                   (af/make-ampkview 7 1 0 256 256 0) (af/make-ampkview 8 1 0 256 256 0)))
+                  (list s0 (af/make-ampkop 7 0 (list 2 2 7) (list 64) 0 0) (af/make-ampkop 7 0 (list 7 7 8) (list 64) 0 0)
+                        (af/make-ampkop 7 0 (list 2 2 5) (list 64) 0 0) (af/make-ampkop 7 0 (list 5 5 6) (list 64) 0 0) s1 s2 s3))
+                "LIVE_OVERLAP" 6 "lowest IDs conflict after a later pair")
+        (fx/fcw (text-mod b b5 sv (list s0 s1 s3)) "DATAFLOW" 0 "layer 0 written but never attended")
+        ;; Move LOGIT_RULES, the last op of STEP, to AUDIO_ENCODE.
+        (let* ((q (fx/parts4 w)) (pl (at q 2)))
+          (fx/fcw (fx/fx-plan (at q 0) (at q 1)
+                              (fx/p32 (fx/p32 (fx/p32 pl 24 (fx- (ad/u32 pl 24) 1)) 36 (fx- (ad/u32 pl 36) 1))
+                                      40 (fx+ (ad/u32 pl 40) 1)) (at q 3))
+                  "OP_ROLE" 13 "Whisper STEP without LOGIT_RULES")))))
+
   ;; All Track 3b op/predicate negative cases.
   (def op-negative-cases ((b str) (w str) (w16 str) (v str) (i str)) -> (list fx/Case) !io
     (append (allow-sig-negatives b w v i)
             (append (operand-negatives b w v i)
                     (append (predicate-negatives b w w16)
-                            (append (speech-pad-negatives) (stride-grid-regressions v))))))
+                            (append (lifetime-cases b w) (append (speech-pad-negatives) (stride-grid-regressions v)))))))
 
   ;; ---- Scale & 1,024-buffer cap fixtures ----
 
@@ -778,6 +808,42 @@
     (if (fx<= n 0)
       (reverse acc)
       (chain-ops vid0 (fx+ vid0 1) (fx- n 1) (cons (af/make-ampkop 7 0 (list prev-vid prev-vid vid0) (list 64) 0 0) acc))))
+
+  ;; 137 buffers live at once, more than plan_live compares in pairs, so these plans reach its sweep. ADDs write buffers
+  ;; 5..140 from buffer 4, then read them all in another order, so that the ID, op and address orders all differ. In
+  ;; between, `mid` uses buffers 141 and 142, which share an address. View and buffer IDs are equal from 5 on.
+  (def- add-op ((a i64) (b i64) (out i64)) -> af/AmpkOp (af/make-ampkop 7 0 (list a b out) (list 64) 0 0))
+  (def- dense-ops ((k i64) (mul i64) (src i64) (acc (list af/AmpkOp))) -> (list af/AmpkOp)
+    (if (fx<= k 0) acc
+      (let ((v (fx+ 4 (mod (fx* k mul) 137))))
+        (dense-ops (fx- k 1) mul src (cons (if (fx= src 0) (add-op v v v) (add-op src src v)) acc)))))
+
+  ;; Buffers 4..142 fill 138 places of 1,024 bytes in a shuffled order.
+  (def- dense-offset ((id i64)) -> i64
+    (fx+ 4288 (fx* 1024 (if (fx> id 140) 137 (mod (fx* (fx- id 4) 59) 137)))))
+
+  (def- dense-bufs ((id i64) (offset (fn (i64) i64)) (acc (list af/AmpkBuffer))) -> (list af/AmpkBuffer)
+    (if (fx< id 4) acc
+      (dense-bufs (fx- id 1) offset (cons (af/make-ampkbuffer nil (funcall offset id) 1024 6) acc))))
+
+  (def- dense-plan ((b str) (offset (fn (i64) i64)) (mid (list af/AmpkOp))) -> fx/Fixture
+    (let ((ops (append (cons (car (std-ops)) (dense-ops 136 37 2 nil))
+                       (append mid (append (dense-ops 136 71 0 nil) (cdr (std-ops)))))))
+      (custom-plan b (fx+ 4288 (fx* 1024 138)) (append (text-role-bufs) (dense-bufs 142 offset nil)) (text-roles)
+                   (list (af/make-ampkprogram 1 0 (len ops))) (append (std-views 3) (chain-views 5 138 nil)) ops)))
+
+  (def- dense-cases ((b str)) -> (list fx/Case)
+    (let ((apart (list (add-op 2 2 141) (add-op 141 141 2) (add-op 2 2 142) (add-op 142 142 2))))
+      (list (fx/fc (dense-plan b dense-offset apart) "OK" "dense buffers at adjacent addresses, two of them in turn at one")
+            (fx/fcw (dense-plan b dense-offset (list (add-op 2 2 141) (add-op 141 141 142) (add-op 142 142 2)))
+                    "LIVE_OVERLAP" 142 "dense buffers share an address and one op")
+            ;; 60 meets 90 and 120 at its own address, and they meet each other. 70 and 80 overlap in part.
+            (fx/fcw (dense-plan b (lambda ((id i64)) -> i64
+                                    (cond ((or (fx= id 90) (fx= id 120)) (dense-offset 60))
+                                          ((fx= id 80) (fx- (dense-offset 70) 512)) (t (dense-offset id)))) apart)
+                    "LIVE_OVERLAP" 90 "dense buffers with several overlaps report the lowest IDs")
+            (fx/fcw (dense-plan b (lambda ((id i64)) -> i64 (if (fx= id 100) 0 (dense-offset id))) apart)
+                    "LIVE_OVERLAP" 100 "a dense buffer covers the first role"))))
 
   ;; Repeat a view record n times.
   (def- dup-views ((v af/AmpkView) (n i64) (acc (list af/AmpkView))) -> (list af/AmpkView)
@@ -805,7 +871,7 @@
            (views2 (append views (dup-views (af/make-ampkview 4 1 0 256 256 0) (fx- 8192 (len views)) nil)))
            (f2 (custom-plan b (fx/buffers-end bufs 64) bufs (text-roles)
                             (list (af/make-ampkprogram 1 0 (len ops))) views2 ops)))
-      (list (fx/fc f1 "OK" "1024 buffers (4 roles + 1020 chained non-persistent buffers), full predicates 1-7")
+      (append (dense-cases b) (list (fx/fc f1 "OK" "1024 buffers (4 roles + 1020 chained non-persistent buffers), full predicates 1-7")
             (fx/fc f2 "OK" "1024 buffers + 8192 views combined one-pass canonical check")
             (low-buffer-case b 128) (low-buffer-case b 256) (low-buffer-case b 512)
-            (low-buffer-case b 1024) (low-buffer-case b 1536) (low-buffer-case b 2048)))))
+            (low-buffer-case b 1024) (low-buffer-case b 1536) (low-buffer-case b 2048))))))

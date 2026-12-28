@@ -46,10 +46,7 @@
     (cons "attn-norms-ops"
           (list (list "ext/ml_mobile/ampk_ops_text.c" "-O2" "-march=armv8-a")))
     (cons "core-validators-state"
-          (list (list "ext/ml_mobile/ampk_validate.c" "-Oz" "-march=armv8-a")
-                (list "ext/ml_mobile/ampk_plan.c" "-Oz" "-march=armv8-a")
-                (list "ext/ml_mobile/ampk_plan_ops.c" "-Oz" "-march=armv8-a")
-                (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")
+          (list (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")
                 (list "ext/ml_mobile/ampk_metal_meta.c" "-Oz" "-march=armv8-a")
                 (list "ext/ml_mobile/ampk_fenv.c" "-O2" "-march=armv8-a")))
     (cons "sampler-tok-decode"
@@ -75,10 +72,7 @@
     (cons "attn-norms-ops"
           (list (cons "ext/ml_mobile/ampk_ops_text.c" "-Oz")))
     (cons "core-validators-state"
-          (list (cons "ext/ml_mobile/ampk_validate.c" "-Oz")
-                (cons "ext/ml_mobile/ampk_plan.c" "-Oz")
-                (cons "ext/ml_mobile/ampk_plan_ops.c" "-Oz")
-                (cons "ext/ml_mobile/ampk_run.c" "-Oz")
+          (list (cons "ext/ml_mobile/ampk_run.c" "-Oz")
                 (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")
                 (cons "ext/ml_mobile/ampk_fenv.c" "-O2")))
     (cons "sampler-tok-decode"
@@ -243,9 +237,7 @@
     (sh/exec-cmd (append args
                          (if (equal qdef "") (list "--file" src)
                            (list "--src" src "--quoted-def" qdef))
-                         (if (member (sh/basename src)
-                                     (list "ampk_view_leaf_s.als" "ampk_view_core_s.als" "ampk_plan_leaf_s.als"
-                                           "ampk_tokenize_view_s.als"))
+                         (if (or (not (equal qdef "")) (equal (sh/basename src) "ampk_tokenize_view_s.als"))
                            (list "--optimize-size") nil)) "")))
 
 ;; Build the same scalar and sampler units as the runtime archive.
@@ -308,30 +300,34 @@
                    (build-fs-leaf-obj (car sp) (cadr sp) "aarch64-none" fmt plat minos obj) status)))
       (build-fs-native-loop fmt plat minos dir sfx (cdr specs) next (cons obj paths)))))
 
+;; The validator module: both leaf files and the C ABI, joined like the Makefile does.
+(def- validator-src ((dir str)) -> str !exec
+  (let* ((out (cat dir "/ampk_validate_plan_s.als"))
+         (r (sh/exec-cmd (list "sh" "-c" "cat \"$@\" > \"$0\"" out "ext/ml_mobile/ampk_view_s.aln"
+                               "ext/ml_mobile/ampk_plan_s.aln" "ext/ml_mobile/ampk_validate_plan_s.als") "")))
+    (if (fx= (at r 0) 0) out (error (cat "validator sources: " (at r 2))))))
+
+;; Its groups. The hosted loaders add the variable META tail.
+(def- validator-defs ((hosted bool)) -> str
+  (cat (if hosted "xa-mlm-view-src" "xa-mlm-view-core-src") ",xa-mlm-ops-src,xa-mlm-abi-src"))
+
 ;; Build the portable freestanding Typed Alien-S objects (open, metal, host and PLAN geometry).
 (def- build-fs-native-objs ((fmt str) (plat str) (minos str) (dir str) (sfx str) (hosted bool))
   -> (pair (vec any) (list str)) (!io !fs !fs-ro !exec)
-  (let* ((view "ext/ml_mobile/leaves/ampk_view_leaf_s.als")
-         (src (if hosted view (cat dir "/ampk_view_core_s.als"))))
-    ;; Only hosted profiles link the variable META tail.
-    (if (not hosted)
-      (let* ((body (read-file view)) (end (string-find body ";; BEGIN AMPK META tail" 0)))
-        (if (fx< end 0) (error "missing META tail boundary") (write-file src (sub body 0 end)))))
-    (build-fs-native-loop fmt plat minos dir sfx
+  (build-fs-native-loop fmt plat minos dir sfx
     (append '(("ext/ml_mobile/ampk_open_fits_s.als" "" "open_native_fits")
               ("ext/ml_mobile/ampk_open_proc_s.als" "" "open_native_proc")
               ("ext/ml_mobile/ampk_metal_meta_leaf_s.als" "" "metal_meta_native")
               ("ext/ml_mobile/ampk_metal_e3_s.als" "" "metal_e3_native")
               ("ext/ml_mobile/ampk_host_e3_s.als" "" "host_e3_native"))
-      (list (list src "" "ampk_view_s")
-            (list "ext/ml_mobile/leaves/ampk_plan_leaf_s.als" "" "ampk_plan_s")))
-      (vec 0 "" "") nil)))
+      (list (list (validator-src dir) (validator-defs hosted) "ampk_validate_plan_s")))
+    (vec 0 "" "") nil))
 
 ;; Reserve the incremental AArch64 object bytes (including symbol overhead) for ampk_view_tail.
 ;; The freestanding image already contains the shared UTF-8 decoder and never links this hosted object.
 (def- hosted-tail-bytes ((dir str) (core str)) -> i64 (!fs-ro !exec)
   (let* ((obj (cat dir "/view_hosted.o"))
-         (r (build-fs-leaf-obj "ext/ml_mobile/leaves/ampk_view_leaf_s.als" "" "aarch64-none"
+         (r (build-fs-leaf-obj (validator-src dir) (validator-defs t) "aarch64-none"
                                "elf64" "macos" "14.0" obj)))
     (if (not (fx= (at r 0) 0)) (error (cat "hosted META tail: " (at r 2))) nil)
     (let ((extra (fx- (len (read-file obj)) (len (read-file core)))))
@@ -390,7 +386,7 @@
 
 ;; Every runtime profile includes the PLAN geometry and six-region layout leaves.
 (def- wasm-leaves ((dir str)) -> (list str)
-  (list (cat dir "/ampk_view_s.o") (cat dir "/ampk_plan_s.o") (cat dir "/layout.o")))
+  (list (cat dir "/ampk_validate_plan_s.o") (cat dir "/layout.o")))
 
 ;; Report per-component stripped wasm32 SIMD128 .wasm sizes; returns failure count.
 (def- report-wasm-comps ((cl str) (wld str) (cs (list (pair str (list (pair str str)))))
@@ -455,9 +451,10 @@
       (progn (print-err (cat "[FAIL] size_report wasm32 link " (cat out (cat ": " (at l 2))))) -1))))
 
 ;; Build a shipping Wasm validator or the tokenizer-only component object.
-(def- build-wasm-view ((src str) (obj str)) -> (vec any) (!fs-ro !exec)
-  (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
-                     "--verify-ir" "--file" src "--out-obj" obj) ""))
+(def- build-wasm-view ((src str) (root str) (obj str)) -> (vec any) (!fs-ro !exec)
+  (sh/exec-cmd (append (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
+                            "--verify-ir" "--file" src "--out-obj" obj)
+                      (if (equal root "") nil (list "--quoted-def" root))) ""))
 
 ;; Section 7.11 real WebAssembly browser (SIMD128 & Relaxed-SIMD + loader) and WASI footprint gates across text
 ;; (zero speech or vision bytes), speech (W5 speech + Whisper), the standalone vision profile (W6 vision, zero speech
@@ -474,14 +471,12 @@
                                  (list (cons "full-attn" (wasm-attn-units))
                                        (cons "speech-ops-whisper" (wasm-attn-units))
                                        (cons "vision-ops" (append (wasm-attn-units) (wasm-vision-units))))))
-              (view (build-wasm-view "ext/ml_mobile/leaves/ampk_view_leaf_s.als" (cat dir "/ampk_view_s.o")))
-              (ops (build-wasm-view "ext/ml_mobile/leaves/ampk_plan_leaf_s.als" (cat dir "/ampk_plan_s.o")))
-              (piece (build-wasm-view "ext/ml_mobile/leaves/ampk_tokenize_view_s.als" (cat dir "/piece.wasm.o")))
+              (view (build-wasm-view (validator-src dir) (validator-defs t) (cat dir "/ampk_validate_plan_s.o")))
+              (piece (build-wasm-view "ext/ml_mobile/leaves/ampk_tokenize_view_s.als" "" (cat dir "/piece.wasm.o")))
               (layout (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
                                          "--verify-ir" "--file" "ext/ml_mobile/ampk_open_wasm_s.als" "--out-obj" (cat dir "/layout.o")) ""))
               (wt (build-wt dir "w32" "wasm32-none" ""))
-              (fc (cond ((not (fx= (at view 0) 0)) (error (cat "Wasm32 PLAN geometry: " (at view 2))))
-                        ((not (fx= (at ops 0) 0)) (error (cat "Wasm32 PLAN operations: " (at ops 2))))
+              (fc (cond ((not (fx= (at view 0) 0)) (error (cat "Wasm32 validators: " (at view 2))))
                         ((not (fx= (at piece 0) 0)) (error (cat "Wasm32 tokenizer piece: " (at piece 2))))
                         ((not (fx= (at layout 0) 0)) (error (cat "Wasm32 slab layout: " (at layout 2))))
                         (e10-ok (report-wasm-comps cl wld all-comps wt e10 dir 300))
@@ -607,8 +602,7 @@
               (wt (build-wt dir "a64" "aarch64-none" ""))
               (op-objs (append (cdr fsb) (runtime-int wt)))
               (sp-objs (append (cdr fsb) wt))
-              (core-leaves (list (nth 0 op-objs) (nth 2 op-objs) (nth 3 op-objs) (nth 5 op-objs)
-                                 (nth 6 op-objs)))
+              (core-leaves (list (nth 0 op-objs) (nth 2 op-objs) (nth 3 op-objs) (nth 5 op-objs)))
               (e10 (cdr e10b))
               (all-comps (append (a64-components)
                                  (list (cons "full-attn" (a64-attn-units))
@@ -688,9 +682,6 @@
         (list "ext/ml_mobile/ampk_cpu.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_fenv.c" "-O2" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_ops_text.c" "-O2" "-march=armv8-a")
-        (list "ext/ml_mobile/ampk_validate.c" "-Oz" "-march=armv8-a")
-        (list "ext/ml_mobile/ampk_plan.c" "-Oz" "-march=armv8-a")
-        (list "ext/ml_mobile/ampk_plan_ops.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_open.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_metal_meta.c" "-Oz" "-march=armv8-a")

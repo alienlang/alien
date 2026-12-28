@@ -15,7 +15,8 @@
           e10-prof-objs e10-shipping-objs e10-member-names fs-member-names fp-link-a64 fp-link-wasm
           build-metal-native-obj build-metal-e3-obj build-metal-apple-e3-obj open-native-objs
           audit-freestanding-targets obj-symtab-hidden-ok-p disasm-audit-ok-p find-llvm-bin view-obj
-          plan-obj layout-obj build-whisper wt-obj runtime-leaves text-native-objs nolibc-objs leaf-obj counters-obj
+          validators-obj compile-validators ship-validators validator-parts validator-defs layout-obj build-whisper
+          wt-obj runtime-leaves text-native-objs nolibc-objs leaf-obj counters-obj
           counters-path wasm-mem-objs fenv-obj audit-gap strip-index first-diff at-list compare-verdicts canary-run
           mutate-source mutant-outcome memory-cap check-header-constants wasm-mem-grow-count
           wasm-opcode-counts skip-u32s rd-valtype2 skip-locals skip-memarg skip-fc-imm skip-fd-imm
@@ -166,8 +167,20 @@
   (def view-obj ((tgt str) (dir str)) -> str !exec
     (native/view-obj tgt dir))
 
-  (def plan-obj ((tgt str) (dir str)) -> str !exec
-    (native/plan-obj tgt dir))
+  (def validators-obj ((tgt str) (dir str)) -> str !exec
+    (native/validators-obj tgt dir))
+
+  (def compile-validators ((parts (list str)) (defs str) (tgt str) (obj str) (flags (list str))) -> str !exec
+    (native/compile-validators parts defs tgt obj flags))
+
+  (def ship-validators ((tgt str) (obj str)) -> str (!io !fs-ro !exec)
+    (native/ship-validators tgt obj))
+
+  (def validator-parts () -> (list str)
+    (native/validator-parts))
+
+  (def validator-defs () -> str
+    (native/validator-defs))
 
   (def layout-obj ((src str) (tgt str) (dir str)) -> str !exec
     (native/layout-obj src tgt dir))

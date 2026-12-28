@@ -10,6 +10,11 @@
 (extern-c alloc "malloc" ((n u64)) -> c-ptr)
 (extern-c release "free" ((p c-ptr)) -> void)
 (extern-c geometry "ampk_view_check" ((e c-ptr) (elen i64) (v c-ptr) (vlen i64)) -> i64)
+;; The PLAN walk uses the unpinned ampk_view_fits. `view` and `bad-type` differentially test it against
+;; ampk_view_check, which is pinned by its digest, on the boundary and random views below. The mutants of
+;; both leaves run against the same comparisons. Short records and the storage rules past the tensor type have no
+;; counterpart in this leaf: the PLAN walk passes whole records, and ampk_view_tensors has checked every tensor.
+(extern-c fits "ampk_view_fits" ((e c-ptr) (v c-ptr)) -> i64)
 (extern-c end-at "ampk_view_end" ((off i64) (st i64) (w i64) (n i64)) -> i64)
 (extern-c hit "ampk_view_hit" ((d i64) (st i64) (w i64) (n i64) (other i64)) -> i64)
 
@@ -18,12 +23,11 @@
 
 ;; Exact sizes include alignment slack, the last link and all 1024 rings at the count limits.
 (def- work-limits () -> bool !ffi
-  (and (= (work-bytes 0 65536) 8) (= (work-bytes 1 1) 123) (= (work-bytes 1 2) 143)
-       (= (work-bytes 1 1536) 43095) (= (work-bytes 1 1537) 43099) (= (work-bytes 1024 65536) 376839)))
+  (and (= (work-bytes 0 65536) 8) (= (work-bytes 1 1) 515) (= (work-bytes 1 2) 535)
+       (= (work-bytes 1 1536) 43487) (= (work-bytes 1 1537) 43491) (= (work-bytes 1024 65536) 377231)))
 
-;; The zeroed bitmap is borrowed scratch. Exercise its exact end with a binding at index 1023.
-(extern-c memory-check "ampk_view_memory" ((m c-ptr) (n i64) (a c-ptr) (k i64)
-                                         (bound c-ptr) (bytes i64) (tok i64)) -> i64)
+;; Exercise the exact end of the ownership bitmap with a binding at index 1023.
+(extern-c memory-check "ampk_view_memory" ((m c-ptr) (n i64) (a c-ptr) (tok i64)) -> i64)
 
 ;; Compare layout-only and validating calls against the independent Alien scratch calculator.
 (extern-c scratch "ampk_view_scratch" ((meta c-ptr) (bytes i64) (validate i64)) -> i64)
@@ -240,18 +244,14 @@
   (let* ((head (cat (ad/le64 4294967296) (ad/le16 1024) (ad/le16 1) (ad/le32 0)))
          (mp (cat head (buffers 1023 nil) (ad/le32 1) (ad/le32 1023))) (n (len mp))
          (meta (cat (ad/le64 1) (ad/le64 4294967296) (ad/le32 1024) (ad/le32 1)
-                    (ad/zeros 48) (ad/le32 16) (ad/zeros 72)))
-         (raw (alloc (fx+ n 277))))
+                    (ad/zeros 48) (ad/le32 16) (ad/zeros 436)))
+         (raw (alloc (fx+ n 513))))
     (if (= raw 0) (error "memory oracle allocation failed") nil)
-    (let* ((a (ffi-ptr-add raw 1)) (m (ffi-ptr-add a 148)) (bits (ffi-ptr-add m n)))
-      (ffi-write-bytes a 148 meta)
+    (let* ((a (ffi-ptr-add raw 1)) (m (ffi-ptr-add a 512)))
+      (ffi-write-bytes a 512 meta)
       (ffi-write-bytes m n mp)
-      (ffi-write-bytes bits 128 (ad/zeros 128))
-      (let ((ok (and (fx= (memory-check m 15 a 148 bits 128 0) 4196)
-                     (fx= (memory-check m n a 147 bits 128 0) 4196)
-                     (fx= (memory-check m n a 148 bits 127 0) 4196)
-                     (fx= (memory-check m n a 148 bits 128 0) (fx+ 110 (fx* 256 4)))
-                     (fx= (ffi-read-u8 bits 127) 128))))
+      (let ((ok (and (fx= (memory-check m 15 a 0) 4196) (fx= (memory-check m -1 a 0) 4196)
+                     (fx= (memory-check m n a 0) (fx+ 110 (fx* 256 4))))))
         (release raw)
         ok))))
 
@@ -312,7 +312,11 @@
 ;; Keep the tensor installed by storage, or pass a null slice for a buffer view.
 (def- view ((p int) (v int) (off str) (st i64) (width i64) (n i64) (ok bool)) -> bool !ffi
   (ffi-write-bytes v 32 (cat (ad/le64 0) off (ad/le32 st) (ad/le32 width) (ad/le32 n) (ad/le32 0)))
-  (fx= (geometry p (if (= p 0) 0 64) v 32) (if ok 0 87)))
+  (and (fx= (geometry p (if (= p 0) 0 64) v 32) (if ok 0 87)) (fx= (fits p v) (if ok 0 87))))
+
+;; Both leaves reject a tensor type before they look at the view.
+(def- bad-type ((p int) (v int) (dt i64)) -> bool !ffi
+  (and (storage p (entry dt 0 1 32 1 1 1 34 0)) (fx= (geometry p 64 v 32) 62) (fx= (fits p v) 62)))
 
 ;; Pin both sides of rank, block alignment, signed dimension and 48-bit product limits.
 (def- shape-limits ((p int)) -> bool !ffi
@@ -342,7 +346,8 @@
          (view p v zero 0 1 12 nil) (view p v (ad/le64 4294967296) 0 0 12 nil) (view p v zero 0 0 11 nil)
          (storage p (entry 8 0 2 32 3 1 1 102 0)) (view p v (ad/le64 68) 34 34 1 t)
          (view p v (ad/le64 69) 34 34 1 nil) (view p v (ad/le64 136) 34 34 1 nil)
-         (view p v (ad/le64 68) 34 34 2 nil) (view p v zero 35 34 1 nil) (view p v zero 34 33 1 nil))))
+         (view p v (ad/le64 68) 34 34 2 nil) (view p v zero 35 34 1 nil) (view p v zero 34 33 1 nil)
+         (bad-type p v 16) (bad-type p v 7))))
 
 ;; Construct legal tiles independently of the packed byte lookup, including partial final tiles.
 (def- tile ((dt i64) (layout i64) (nb i64) (rows i64)) -> str

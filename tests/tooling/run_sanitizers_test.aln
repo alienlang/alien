@@ -121,10 +121,17 @@
 (def- mlm-format-srcs ((wd str)) -> (list str)
   (mlm-validator-srcs wd))
 
-;; All harnesses that link the PLAN caller need its hidden Typed Alien-S geometry object.
+;; Every structural, PLAN and META check with its C ABI: one hidden Typed Alien-S object.
 (def- mlm-validator-srcs ((wd str)) -> (list str)
-  (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
-        (sh/path-join wd "mlm_ampk_view_s.o") (sh/path-join wd "mlm_ampk_plan_s.o")))
+  (list (sh/path-join wd "mlm_ampk_validate_plan_s.o")))
+
+;; That object's module: both leaf files and the C ABI, joined like the Makefile does.
+(def- mlm-join-validators ((wd str)) -> str !exec
+  (let* ((out (sh/path-join wd "mlm_ampk_validate_plan_s.als"))
+         (r (sh/exec-cmd (list "sh" "-c" "cat \"$@\" > \"$0\"" out "ext/ml_mobile/ampk_view_s.aln"
+                               "ext/ml_mobile/ampk_plan_s.aln" "ext/ml_mobile/ampk_validate_plan_s.als") "")))
+    (if (fx= (at r 0) 0) out (error (cat "ml_mobile validator sources: " (at r 2))))))
+(def- mlm-validator-defs () -> str "xa-mlm-view-src,xa-mlm-ops-src,xa-mlm-abi-src")
 
 ;; The ml_mobile text, speech and vision runtime units shared by rt_runtime_alien, rt_speech_e2e and rt_vision_e2e
 ;; (Section 10.2).
@@ -202,8 +209,8 @@
                      "--visibility" "hidden" "--out" (sh/path-join wd out-name))
                (if (equal qdef "") (list "--file" src) (list "--src" src "--quoted-def" qdef))
                (cond ((equal src "ext/ml_mobile/ampk_whisper_s.als") (list "--optimize-size" "--allow-fp-simd"))
-                     ((or (equal src "ext/ml_mobile/leaves/ampk_view_leaf_s.als")
-                          (equal src "ext/ml_mobile/leaves/ampk_plan_leaf_s.als")
+                     ((or (equal qdef (mlm-validator-defs))
+                          (equal src "ext/ml_mobile/leaves/ampk_view_leaf_s.als")
                           (equal src "ext/ml_mobile/ampk_xxh64_e11_s.als")) (list "--optimize-size"))
                      (t nil)))
        nil nil 300))
@@ -1006,8 +1013,8 @@
                                              (mlm-fs-leaf-spec wd "ml_mobile xxh64_native.o build"
                                                "ext/ml_mobile/ampk_xxh64_e11_s.als" ""
                                                "mlm_xxh64_native.o")
-                                             (mlm-fs-leaf-spec wd "ml_mobile ampk_plan_s.o build"
-                                               "ext/ml_mobile/leaves/ampk_plan_leaf_s.als" "" "mlm_ampk_plan_s.o"))
+                                             (mlm-fs-leaf-spec wd "ml_mobile ampk_validate_plan_s.o build"
+                                               (mlm-join-validators wd) (mlm-validator-defs) "mlm_ampk_validate_plan_s.o"))
                                        (mlm-fp-jobs wd (dbm-host-target) (mlm-fp-names))
                                        (list (touch-str-pool-emit-spec wd))
                                (cons (touch-str-pool-aln-spec wd)

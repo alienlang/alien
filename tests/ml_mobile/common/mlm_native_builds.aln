@@ -4,7 +4,8 @@
   (import sh :as sh)
   (import str :as s)
   (import common.mlm_toolchain :as tc)
-  (export build-direct-leaf build-whisper build-open-leaf-one view-obj plan-obj nolibc-objs leaf-obj counters-obj counters-path
+  (export build-direct-leaf build-whisper build-open-leaf-one view-obj validators-obj compile-validators ship-validators
+          validator-parts validator-defs nolibc-objs leaf-obj counters-obj counters-path
           audit-gap wasm-mem-objs fenv-obj layout-obj fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
           e10-shipping-objs e10-prof-objs fp-link-a64 fp-link-wasm wt-obj runtime-leaves fs-core-objs
           text-native-objs open-native-objs build-metal-native-obj build-metal-e3-obj
@@ -37,9 +38,10 @@
                           "--visibility" "hidden" "--platform" (nth 2 sp) "--minos" (nth 3 sp) "--out" out)))
           (sh/exec-cmd (append args
                                (if (equal qdef "") (list "--file" src) (list "--src" src "--quoted-def" qdef))
-                               (if (member (sh/basename src)
-                                           (list "ampk_view_leaf_s.als" "ampk_plan_leaf_s.als" "ampk_xxh64_e11_s.als"))
-                                 (list "--optimize-size") nil)
+                               (cond ((equal (sh/basename src) "ampk_whisper_s.als") (list "--optimize-size" "--allow-fp-simd"))
+                                     ((or (equal qdef (validator-defs))
+                                          (equal (sh/basename src) "ampk_xxh64_e11_s.als")) (list "--optimize-size"))
+                                     (t nil))
                                flags) "")))))
 
   ;; Build a Typed Alien-S leaf with the standard audited flags.
@@ -58,20 +60,37 @@
                                    "--file" src "--out-obj" out)
                              minos flags) ""))))
 
-  ;; Exercise the same size-optimized, IR-verified validator objects as the shipping Wasm open.
-  (def- validator-obj ((tgt str) (dir str) (unit str) (src str)) -> str !exec
-    (let* ((obj (cat dir "/" unit "-" tgt ".o"))
-           (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" tgt
-                                 "--file" src "--out-obj" obj) "")))
-      (if (fx= (at r 0) 0) obj (error (cat unit " " tgt ": " (at r 1) (at r 2))))))
+  ;; The sources of the validator module, in the Makefile's order, and the groups it compiles.
+  (def validator-parts () -> (list str)
+    (list "ext/ml_mobile/ampk_view_s.aln" "ext/ml_mobile/ampk_plan_s.aln" "ext/ml_mobile/ampk_validate_plan_s.als"))
+  (def validator-defs () -> str "xa-mlm-view-src,xa-mlm-ops-src,xa-mlm-abi-src")
 
-  ;; Structural and tokenizer entry points are also used without a full PLAN validator.
+  ;; Concatenate parts into one source file, as the Makefile does.
+  (def- join-parts ((parts (list str)) (out str)) -> str !exec
+    (let ((r (sh/exec-cmd (append (list "sh" "-c" "cat \"$@\" > \"$0\"" out) parts) "")))
+      (if (fx= (at r 0) 0) out (error (cat "validator sources: " (at r 2))))))
+
+  ;; Exercise the same size-optimized, IR-verified leaves as the shipping build. flags adds options such as a header.
+  (def compile-validators ((parts (list str)) (defs str) (tgt str) (obj str) (flags (list str))) -> str !exec
+    (let* ((src (join-parts parts (cat obj ".als")))
+           (r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" tgt
+                                         "--file" src "--quoted-def" defs "--out-obj" obj) flags) "")))
+      (if (fx= (at r 0) 0) obj (error (cat "validators " tgt ": " (at r 1) (at r 2))))))
+
+  ;; The structural and tokenizer leaves alone, for links without the PLAN validator.
   (def view-obj ((tgt str) (dir str)) -> str !exec
-    (validator-obj tgt dir "ampk_view_s" "ext/ml_mobile/leaves/ampk_view_leaf_s.als"))
+    (compile-validators (list (car (validator-parts))) "xa-mlm-view-src" tgt (cat dir "/ampk_view_s-" tgt ".o") nil))
 
-  ;; Full PLAN operation and workspace checks.
-  (def plan-obj ((tgt str) (dir str)) -> str !exec
-    (validator-obj tgt dir "ampk_plan_s" "ext/ml_mobile/leaves/ampk_plan_leaf_s.als"))
+  ;; Every validator leaf and the public C ABI.
+  (def validators-obj ((tgt str) (dir str)) -> str !exec
+    (compile-validators (validator-parts) (validator-defs) tgt (cat dir "/ampk_validate_plan_s-" tgt ".o") nil))
+
+  ;; Build the validator object as the archive does: hidden leaves behind visible C entry points.
+  (def- build-validators ((tgt str) (obj str)) -> (vec any) (!io !fs-ro !exec)
+    (build-open-leaf-one (join-parts (validator-parts) (cat obj ".als")) (validator-defs) tgt obj))
+  (def ship-validators ((tgt str) (obj str)) -> str (!io !fs-ro !exec)
+    (let ((r (build-validators tgt obj)))
+      (if (fx= (at r 0) 0) obj (error (cat "shipped validators " tgt ": " (at r 1) (at r 2))))))
 
   ;; Compile only for a harness link, never the production archive or footprint probes.
   (def- harness-obj ((src str) (target str) (dir str) (flags (list str))) -> str !exec
@@ -153,10 +172,10 @@
       ((or (equal tgt "wasm32") (equal tgt "wasm32-none")) "wasm32-none")
       (t "")))
 
-  ;; Return all sixteen freestanding Alien-S archive member names in build/ml_mobile/libampk.a.
+  ;; Return all fifteen freestanding Alien-S archive member names in build/ml_mobile/libampk.a.
   (def fs-member-names () -> (list str)
     (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o"
-                  "metal_e3_native.o" "host_e3_native.o" "ampk_view_s.o" "ampk_plan_s.o" "ampk_run_s.o"
+                  "metal_e3_native.o" "host_e3_native.o" "ampk_validate_plan_s.o" "ampk_run_s.o"
                   "tok_native.o" "ampk_whisper_s.o" "xxh64_native.o")
             (e10-member-names)))
 
@@ -259,19 +278,19 @@
 
   ;; Keep the speech-only leaf out of standalone text and vision profiles.
   (def runtime-leaves ((src str) (tgt str) (dir str) (speech bool)) -> (list str) (!io !fs-ro !exec)
-    (let ((base (list (view-obj tgt dir) (plan-obj tgt dir) (layout-obj src tgt dir)
+    (let ((base (list (validators-obj tgt dir) (layout-obj src tgt dir)
                       (wt-obj "tok" tgt dir) (wt-obj "xxh64" tgt dir) (wt-obj "run" tgt dir))))
       (if speech (cons (wt-obj "whisper" tgt dir) base) base)))
 
-  ;; Return the eleven core portable freestanding native object paths in dir (with Whisper last).
+  ;; Return the ten core portable freestanding native object paths in dir (with Whisper last).
   (def fs-core-objs ((dir str)) -> (list str)
     (append (text-native-objs dir) (list (cat dir "/ampk_whisper_s.o"))))
 
   ;; Text and vision omit the Whisper object even on linkers without dead stripping.
   (def text-native-objs ((dir str)) -> (list str)
     (list (cat dir "/open_native_fits.o") (cat dir "/open_native_proc.o") (cat dir "/metal_meta_native.o")
-          (cat dir "/metal_e3_native.o") (cat dir "/host_e3_native.o") (cat dir "/ampk_view_s.o")
-          (cat dir "/ampk_plan_s.o") (cat dir "/tok_native.o") (cat dir "/xxh64_native.o")
+          (cat dir "/metal_e3_native.o") (cat dir "/host_e3_native.o") (cat dir "/ampk_validate_plan_s.o")
+          (cat dir "/tok_native.o") (cat dir "/xxh64_native.o")
           (cat dir "/ampk_run_s.o")))
 
   ;; Hosted integration tests link all the same native objects as the archive.
@@ -291,7 +310,7 @@
   (def build-metal-apple-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
     (build-open-leaf-one "ext/ml_mobile/metal/ampk_metal_apple_e3_s.als" "" tgt out))
 
-  ;; Compile only the eleven core portable freestanding Typed Alien-S native objects into dir for target tgt.
+  ;; Compile only the ten core portable freestanding Typed Alien-S native objects into dir for target tgt.
   (def build-fs-core-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
     (let* ((r1 (build-open-leaf-one src "" tgt (cat dir "/open_native_fits.o")))
            (r2 (if (fx= (at r1 0) 0)
@@ -301,13 +320,8 @@
            (r5 (if (fx= (at r4 0) 0)
                  (build-open-leaf-one "ext/ml_mobile/ampk_host_e3_s.als" ""
                    tgt (cat dir "/host_e3_native.o")) r4))
-           (r6 (if (fx= (at r5 0) 0)
-                 (build-open-leaf-one "ext/ml_mobile/leaves/ampk_view_leaf_s.als" "" tgt (cat dir "/ampk_view_s.o"))
-                 r5))
-           (ops (if (fx= (at r6 0) 0)
-                  (build-open-leaf-one "ext/ml_mobile/leaves/ampk_plan_leaf_s.als" "" tgt (cat dir "/ampk_plan_s.o"))
-                  r6))
-           (r7 (if (fx= (at ops 0) 0) (build-wt "tok" tgt (cat dir "/tok_native.o")) ops))
+           (r6 (if (fx= (at r5 0) 0) (build-validators tgt (cat dir "/ampk_validate_plan_s.o")) r5))
+           (r7 (if (fx= (at r6 0) 0) (build-wt "tok" tgt (cat dir "/tok_native.o")) r6))
            (r8 (if (fx= (at r7 0) 0) (build-wt "xxh64" tgt (cat dir "/xxh64_native.o")) r7))
            (r9 (if (fx= (at r8 0) 0) (build-wt "run" tgt (cat dir "/ampk_run_s.o")) r8)))
       (if (fx= (at r9 0) 0) (build-wt "whisper" tgt (cat dir "/ampk_whisper_s.o")) r9)))

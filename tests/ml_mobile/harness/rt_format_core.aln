@@ -73,16 +73,16 @@
              (q (/ (- want r) 10)))
         (take-dec-digits exp n pos 0 want q r))))
 
-  ;; Five buffers and five views require 7 + 240 + 320 + 20 bytes. Exercise both sides of this public
+  ;; Five buffers and five views require 7 + 392 + 240 + 320 + 20 bytes. Exercise both sides of this public
   ;; boundary with an unaligned start, a trailing canary, and dirty diagnostics on the short call.
   (def- exact-work ((plan-fn (fn (int i64 int i64 int i64 int int i64 int) i64 !ffi))
                    (pl int) (plen i64) (m int) (mlen i64) (ts int) (tlen i64) (pi int) (w int) (d int)) -> i64 !ffi
     (ffi-memset d 255 16)
-    (ffi-write-u8 w 588 165)
-    (if (not (and (= (val-plan plan-fn pl plen m mlen ts tlen pi w 586 d) 1)
+    (ffi-write-u8 w 980 165)
+    (if (not (and (= (val-plan plan-fn pl plen m mlen ts tlen pi w 978 d) 1)
                   (= (ffi-read-u32 d 0) 0) (= (ffi-read-u64 d 8) 0))) -3
-      (let ((rc (val-plan plan-fn pl plen m mlen ts tlen pi w 587 d)))
-        (if (= (ffi-read-u8 w 588) 165) rc -3))))
+      (let ((rc (val-plan plan-fn pl plen m mlen ts tlen pi w 979 d)))
+        (if (= (ffi-read-u8 w 980) 165) rc -3))))
 
   ;; Run prefix, tensors (mode != 1), and plan (mode == 2, lazily allocating 4 MiB work); returns (rc . work).
   (def- (run-parts !e) ((alloc-fn (fn (i64) int !e)) (plan-fn (fn (int i64 int i64 int i64 int int i64 int) i64 !ffi))
