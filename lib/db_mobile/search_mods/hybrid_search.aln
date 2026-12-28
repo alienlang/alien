@@ -19,23 +19,27 @@
          (fx= (hybridquery-cursor active) (hybridquery-cursor issued))
          (equal (hybridquery-scope active) (hybridquery-scope issued))
          (equal (hybridquery-text active) (hybridquery-text issued))))
-  ;; Reversed accumulators keep each pass linear in the size of its input page.
-  (struct (Acc a) (seen (map str bool)) (left i64) (display (list (HybridHit a))) (cache (list (HybridHit a))))
-  ;; First key wins; scan past the window only to protect pending keys or to build the remote hydration list.
-  (def- (scan a) ((rows (list (HybridHit a))) (pending bool) (remote bool) (complete bool)
-                  (held (map str bool)) (s (Acc a))) -> (Acc a)
-    (if (or (null rows) (and (not complete) (fx<= (acc-left s) 0))) s
-      (let* ((hit (car rows)) (key (hybridhit-key hit)) (show (fx> (acc-left s) 0)))
-        (if (or (if pending (not (hybridhit-pending hit)) (hybridhit-pending hit))
-                (and remote (has held key)) (has (acc-seen s) key))
-          (scan (cdr rows) pending remote complete held s)
-          (scan (cdr rows) pending remote complete held
-            (make-acc (put (acc-seen s) key t) (if show (fx- (acc-left s) 1) 0)
-                      (if show (cons hit (acc-display s)) (acc-display s))
-                      (if remote (cons hit (acc-cache s)) (acc-cache s))))))))
   ;; Share the undisplayed tail with the hydration list; do not copy payloads.
   (def- (skip a) ((xs (list a)) (n i64)) -> (list a)
     (if (or (null xs) (fx<= n 0)) xs (skip (cdr xs) (fx- n 1))))
+  ;; Pass 0 takes the pending local rows, pass 1 the remote rows, pass 2 the other local rows. First key wins; scan past the
+  ;; window only to protect pending keys or to build the remote hydration list. Reversed accumulators keep each pass linear
+  ;; in the size of its page, and one loop runs all three so that `seen` is updated in place. `shown` holds the free window
+  ;; before pass 1, then the number of remote rows in it.
+  (def- (scan a) ((pass i64) (rows (list (HybridHit a))) (local (list (HybridHit a))) (remote (list (HybridHit a)))
+                  (held (map str bool)) (seen (!map str bool)) (left i64) (shown i64) (display (list (HybridHit a)))
+                  (cache (list (HybridHit a)))) -> (HybridPage a)
+    (if (or (null rows) (and (fx<= left 0) (not (fx= pass 1)) (or (fx= pass 2) (null remote))))
+      (cond
+        ((fx= pass 0) (scan 1 remote local remote held seen left left display cache))
+        ((fx= pass 1) (scan 2 local local remote held seen left (fx- shown left) display cache))
+        (t (let ((hydrate (reverse cache))) (make-hybridpage (reverse display) hydrate (skip hydrate shown)))))
+      (let* ((hit (car rows)) (key (hybridhit-key hit)) (show (fx> left 0)))
+        (if (or (if (fx= pass 0) (not (hybridhit-pending hit)) (hybridhit-pending hit))
+                (and (fx= pass 1) (has held key)) (has seen key))
+          (scan pass (cdr rows) local remote held seen left shown display cache)
+          (scan pass (cdr rows) local remote held (put seen key t) (if show (fx- left 1) 0) shown
+                (if show (cons hit display) display) (if (fx= pass 1) (cons hit cache) cache))))))
 
   ;; Stale ticket: nil. Held keys (writes the reply may predate) fence remote rows; limit <= 0 only hides display.
   (def (hybrid-merge-held a) ((active HybridQuery) (issued HybridQuery) (local (list (HybridHit a)))
@@ -43,11 +47,7 @@
     (cond
       ((not (hybrid-current-p active issued)) nil)
       ((and (null remote) (fx<= limit 0)) (make-hybridpage nil nil nil))
-      (t (let* ((left (if (fx> limit 0) limit 0))
-                (pinned (scan local t nil (not (null remote)) held (make-acc (map) left nil nil)))
-                (fresh (scan remote nil t t held pinned)) (all (scan local nil nil nil held fresh))
-                (cache (reverse (acc-cache all))) (shown (fx- (acc-left pinned) (acc-left fresh))))
-           (make-hybridpage (reverse (acc-display all)) cache (skip cache shown))))))
+      (t (scan 0 local local remote held (map) (if (fx> limit 0) limit 0) 0 nil nil))))
 
   ;; Use when pending hits cover every write the reply may predate; for deletes or ACKs since send, use held.
   (def (hybrid-merge a) ((active HybridQuery) (issued HybridQuery) (local (list (HybridHit a)))

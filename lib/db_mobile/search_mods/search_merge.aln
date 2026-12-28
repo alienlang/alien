@@ -44,22 +44,26 @@
   ;; True iff p alone needs a rewrite and fits.
   (def- rewrite-p ((p MergePrice) (max-docs i64)) -> bool (and (mergeprice-dirty p) (room-p p 0 0 max-docs)))
 
-  ;; Price of a and b merged, or nil when that breaks a cap.
+  ;; Price of a and b merged, or nil when that breaks a cap. The docs refuse most pairs, so they are added first.
   (def- join-prices ((a MergePrice) (b MergePrice) (max-docs i64)) -> (? MergePrice)
-    (let* ((docs (fx+ (mergeprice-docs a) (mergeprice-docs b))) (nt (fx+ (mergeprice-terms a) (mergeprice-terms b)))
-           (prefs (fx+ (mergeprice-prefs a) (mergeprice-prefs b)))
-           (bytes (fx+ (mergeprice-bytes a) (mergeprice-bytes b)))
-           (shared (fx+ (mergeprice-shared a) (mergeprice-shared b)))
-           (longest (_cu/imax (mergeprice-longest a) (mergeprice-longest b))))
-      (if (sizes-fit-p docs nt prefs bytes shared longest max-docs) (make-mergeprice 0 docs nt prefs bytes shared longest nil) nil)))
+    (let ((docs (fx+ (mergeprice-docs a) (mergeprice-docs b))))
+      (if (fx> docs max-docs)
+        nil
+        (let* ((nt (fx+ (mergeprice-terms a) (mergeprice-terms b))) (prefs (fx+ (mergeprice-prefs a) (mergeprice-prefs b)))
+               (bytes (fx+ (mergeprice-bytes a) (mergeprice-bytes b))) (shared (fx+ (mergeprice-shared a) (mergeprice-shared b)))
+               (longest (_cu/imax (mergeprice-longest a) (mergeprice-longest b))))
+          (if (sizes-fit-p docs nt prefs bytes shared longest max-docs)
+            (make-mergeprice 0 docs nt prefs bytes shared longest nil)
+            nil)))))
 
-  ;; For each price the smallest docs and bytes among the prices behind it, or nil for the last one: a segment that does not
-  ;; fit with these two fits with none of them (rev is reversed, tail-rec).
-  (def- suffix-mins ((rev (list MergePrice)) (docs i64) (bytes i64) (acc (list (? (pair i64 i64))))) -> (list (? (pair i64 i64)))
+  ;; For each price the smallest docs and bytes among the prices behind it, in two slots of out from i down: a segment that
+  ;; does not fit with these two fits with none of them (rev is reversed, tail-rec).
+  (def- suffix-mins ((rev (list MergePrice)) (i i64) (docs i64) (bytes i64) (out !i64-vec)) -> i64-vec
     (if (null rev)
-      acc
-      (suffix-mins (cdr rev) (_cu/imin docs (mergeprice-docs (car rev))) (_cu/imin bytes (mergeprice-bytes (car rev)))
-                   (cons (if (null acc) nil (cons docs bytes)) acc))))
+      out
+      (let ((p (car rev)))
+        (suffix-mins (cdr rev) (fx- i 2) (_cu/imin docs (mergeprice-docs p)) (_cu/imin bytes (mergeprice-bytes p))
+                     (i64-vec-set (i64-vec-set out i docs) (fx+ i 1) bytes)))))
 
   ;; Add every segment of ps that still fits the batch `acc` to picks; returns the picks and the docs of the batch (tail-rec).
   (def- pick-rest ((ps (list MergePrice)) (acc MergePrice) (max-docs i64) (picks (map i64 bool))) -> (values (map i64 bool) i64)
@@ -72,18 +76,19 @@
 
   ;; Start the batch at the first segment that needs a rewrite or has a partner behind it. A start that fits with the
   ;; minimum but with no real segment uses up one of `tries` passes over the rest. With -1 tries the first start that looks
-  ;; good is picked alone (tail-rec).
-  (def- pick-start ((ps (list MergePrice)) (mins (list (? (pair i64 i64)))) (max-docs i64) (picks (map i64 bool)) (tries i64))
+  ;; good is picked alone. The minimum behind the first segment of ps is at slot i of mins (tail-rec).
+  (def- pick-start ((ps (list MergePrice)) (mins i64-vec) (i i64) (max-docs i64) (picks (map i64 bool)) (tries i64))
       -> (map i64 bool)
     (if (null ps)
       picks
-      (let* ((p (car ps)) (lo (car mins)) (alone (rewrite-p p max-docs)))
-        (if (or alone (and (not (null lo)) (not (fx= tries 0)) (room-p p (car lo) (cdr lo) max-docs)))
+      (let* ((p (car ps)) (alone (rewrite-p p max-docs)))
+        (if (or alone (and (not (null (cdr ps))) (not (fx= tries 0))
+                           (room-p p (i64-vec-ref mins i) (i64-vec-ref mins (fx+ i 1)) max-docs)))
           (bind (more docs) (pick-rest (if (fx< tries 0) nil (cdr ps)) p max-docs (put picks (mergeprice-id p) t))
             (if (or alone (fx< tries 0) (fx> docs (mergeprice-docs p)))
               more
-              (pick-start (cdr ps) (cdr mins) max-docs picks (fx- tries 1))))
-          (pick-start (cdr ps) (cdr mins) max-docs picks tries)))))
+              (pick-start (cdr ps) mins (fx+ i 2) max-docs picks (fx- tries 1))))
+          (pick-start (cdr ps) mins (fx+ i 2) max-docs picks tries)))))
 
   ;; Choose the segments to merge: add the IDs of the first batch that drops deleted docs or joins at least two segments to
   ;; `picks`. Clean segments that fill the budget by themselves are passed over: one comparison with the suffix minimum
@@ -92,7 +97,8 @@
   ;; finds what is left over in later calls. With -1 tries the result only tells whether prices this low or higher could
   ;; ever merge. O(prices).
   (def merge-picks ((ps (list MergePrice)) (max-docs i64) (picks (map i64 bool)) (tries i64)) -> (map i64 bool)
-    (pick-start ps (suffix-mins (reverse ps) max-docs (MERGE-MAX-BYTES) nil) max-docs picks tries))
+    (let ((n (fx* 2 (len ps))))
+      (pick-start ps (suffix-mins (reverse ps) (fx- n 2) max-docs (MERGE-MAX-BYTES) (i64-vec-make n 0)) 0 max-docs picks tries)))
 
   ;; Look at the pairs (p, q) of `all`, which is in ascending ID order, with q up to p, and at p alone when q is p, behind
   ;; the pair of IDs (last, first), until one fits, the pairs end, or `left` runs out. ps starts at the current p, qs at
@@ -109,12 +115,19 @@
           ((if (fx= ip iq) (rewrite-p p max-docs) (not (null (join-prices p q max-docs)))) (values t ip iq))
           (t (sweep-loop all ps (cdr qs) max-docs top (fx- left 1) ip iq))))))
 
+  ;; True iff the IDs of ps fall from each price to the next, all below `prev`: the order of the segments of an index
+  ;; (tail-rec).
+  (def- newest-first-p ((ps (list MergePrice)) (prev i64)) -> bool
+    (or (null ps) (let ((id (mergeprice-id (car ps)))) (if (fx< id prev) (newest-first-p (cdr ps) id) nil))))
+
   ;; Find the next pair behind mark that fits by the O(1) prices ps, or the next segment that needs a rewrite: returns
   ;; whether there is one and the new mark, which holds its IDs. The caller measures it and keeps only the mark when it is
   ;; too large, so nothing is measured twice. One call looks at 64 + 16n pairs at most and later calls go on behind the
   ;; mark, so every pair has its turn. `top` is the largest ID given out so far.
   (def merge-sweep ((ps (list MergePrice)) (mark (? srch/MergeMark)) (max-docs i64) (top i64)) -> (values bool srch/MergeMark)
-    (let ((all (su/merge-sort-by ps (lambda ((a MergePrice) (b MergePrice)) -> i64 (fx- (mergeprice-id a) (mergeprice-id b)))))
+    (let ((all (if (newest-first-p ps (fx+ top 1))
+                 (reverse ps)
+                 (su/merge-sort-by ps (lambda ((a MergePrice) (b MergePrice)) -> i64 (fx- (mergeprice-id a) (mergeprice-id b))))))
           (old (if (or (null mark) (fx< (car mark) max-docs)) nil mark)))
       (bind (hit last first)
             (sweep-loop all all all max-docs top (fx+ 64 (fx* 16 (len ps))) (if (null old) 0 (car (cdr old)))
@@ -173,11 +186,12 @@
                              (fx+ acc (fx+ (fx+ 20 (len (vec-ref tvec ti)))
                                            (fx* (vec-len (vec-ref pvec ti)) (fx+ 8 (fx* nf 5))))))))
 
-  ;; Price segment `sg` for a merge of at most `docs` docs; `full` adds the payload bounds, which walk its dictionary once.
-  ;; Without it the price is O(1): a mapped segment counts its live docs and its present sections, a segment in memory only
-  ;; its docs. That is never above the full price. A merge drops tombstoned docs, so their doc records are not counted.
-  (def- seg-price ((sg srch/SearchSeg) (nf i64) (docs i64) (full bool)) -> MergePrice
-    (let* ((ln (srch/seg-live-count sg)) (stride (sa/doc-stride nf)) (recs (fx* ln stride)) (att (srch/searchseg-mapped sg))
+  ;; Price segment `sg`, which has `ln` live docs, for a merge of at most `docs` docs; `full` adds the payload bounds, which
+  ;; walk its dictionary once. Without it the price is O(1): a mapped segment counts its live docs and its present sections, a
+  ;; segment in memory only its docs. That is never above the full price. A merge drops tombstoned docs, so their doc records
+  ;; are not counted.
+  (def- seg-price ((sg srch/SearchSeg) (ln i64) (nf i64) (docs i64) (full bool)) -> MergePrice
+    (let* ((stride (sa/doc-stride nf)) (recs (fx* ln stride)) (att (srch/searchseg-mapped sg))
            (cs (srch/searchseg-compact sg)))
       (bind (nt np bytes shared longest)
             (cond
@@ -195,21 +209,26 @@
                (let* ((tvec (srch/searchseg-terms sg)) (n (vec-len tvec)) (pm (srch/searchseg-pref12-postings sg)))
                  (values n (len pm)
                          (if full
-                           (su/seg-pref12-bytes-upper (map-keys pm) pm (srch/searchseg-pref12-top200 sg)
-                             (seg-terms-bytes-upper tvec (srch/searchseg-postings sg) 0 n nf
-                                                    (fx+ recs (fx+ 8 (fx* (fx/ (fx+ n 15) 16) 12)))))
+                           (let ((tops (srch/searchseg-pref12-top200 sg)))
+                             ;; `seg-pref12-bytes-upper` as a fold: a sum needs no sorted keys.
+                             (map-fold (lambda ((acc i64) (k str) (ords (list i64))) -> i64
+                                         (fx+ acc (fx+ 28 (fx* 5 (fx+ (len ords) (len (get tops k)))))))
+                                       (seg-terms-bytes-upper tvec (srch/searchseg-postings sg) 0 n nf
+                                                              (fx+ recs (fx+ 8 (fx* (fx/ (fx+ n 15) 16) 12))))
+                                       pm))
                            recs) 0 0))))
         (make-mergeprice (srch/searchseg-seg-id sg) ln nt np bytes shared longest (fx< ln (srch/searchseg-doc-count sg))))))
 
-  ;; Price every segment of segs that has live docs, in order; returns the prices and the IDs of the other segments, which
-  ;; every merge drops (tail-rec).
+  ;; Price every segment of segs that has live docs; returns the prices, last segment first, and the IDs of the other
+  ;; segments, which every merge drops (tail-rec).
   (def- price-segs ((segs (list srch/SearchSeg)) (nf i64) (docs i64) (full bool) (acc (list MergePrice)) (dead (map i64 bool)))
       -> (values (list MergePrice) (map i64 bool))
-    (cond
-      ((null segs) (values (reverse acc) dead))
-      ((fx= (srch/seg-live-count (car segs)) 0)
-       (price-segs (cdr segs) nf docs full acc (put dead (srch/searchseg-seg-id (car segs)) t)))
-      (t (price-segs (cdr segs) nf docs full (cons (seg-price (car segs) nf docs full) acc) dead))))
+    (if (null segs)
+      (values acc dead)
+      (let* ((sg (car segs)) (ln (srch/seg-live-count sg)))
+        (if (fx= ln 0)
+          (price-segs (cdr segs) nf docs full acc (put dead (srch/searchseg-seg-id sg) t))
+          (price-segs (cdr segs) nf docs full (cons (seg-price sg ln nf docs full) acc) dead)))))
 
   ;; ---------------------------------------------------------------------------
   ;; The Maintenance Call
@@ -218,9 +237,9 @@
   ;; Price the segments of idx for a merge of at most max-docs docs, choose with `tries` false starts, and return the picks
   ;; and the prices. No segment holds more than 2^21 docs.
   (def- index-picks ((idx srch/SearchIndex) (max-docs i64) (full bool) (tries i64)) -> (values (map i64 bool) (list MergePrice))
-    (bind (ps dead) (price-segs (srch/search-index-segs idx) (vec-len (srch/searchdef-fields (srch/search-index-def idx)))
-                                (_cu/imin 2097152 (_cu/imin max-docs (srch/search-index-live-n idx))) full nil (map))
-      (values (merge-picks ps max-docs dead tries) ps)))
+    (bind (rev dead) (price-segs (srch/search-index-segs idx) (vec-len (srch/searchdef-fields (srch/search-index-def idx)))
+                                 (_cu/imin 2097152 (_cu/imin max-docs (srch/search-index-live-n idx))) full nil (map))
+      (let ((ps (reverse rev))) (values (merge-picks ps max-docs dead tries) ps))))
 
   ;; True iff `search-merge-budgeted` has nothing left to do for this budget and returns idx itself. When it is nil, call
   ;; again: a call can leave the generation as it is and still be on its way to a pair that fits. Each call merges, or gets

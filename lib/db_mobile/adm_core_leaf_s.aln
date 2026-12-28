@@ -56,7 +56,7 @@
 ;; Write 16-byte ADMQ v1 wire header ("ADMQ", ver=1, total, op) into dst[0..16).
 (def adm_s_admq_write_hdr ((dst (slice u8 mut)) (total i64) (op i64)) -> i64
   (if (< (len dst) 16) (return 0))
-  (put-u32! dst 0 1364018241) (put-u32! dst 4 1)
+  (put-u64! dst 0 5658985537) ; "ADMQ" 1
   (put-u32! dst 8 (bit-and total 4294967295)) (put-u32! dst 12 (bit-and op 4294967295))
   (return 1))
 
@@ -65,9 +65,13 @@
   (return (bit-or (bit-or (at b o) (shl (at b (+ o 1)) 8))
                   (bit-or (shl (at b (+ o 2)) 16) (shl (at b (+ o 3)) 24)))))
 
+;; View the word at address a, which need not be aligned. The caller has checked its span.
+(def- adm_s_word_at ((a i64)) -> (values (ptr i64) i64) (return (values a 0)))
+
 ;; Read little-endian i64 from non-null byte pointer b[o..o+8).
 (def adm_s_p64 ((b (ptr u8)) (o i64)) -> i64
-  (return (bit-or (call-leaf adm_s_p32 b o) (shl (call-leaf adm_s_p32 b (+ o 4)) 32))))
+  (if (or (ptr-null? b) (< o 0)) (return (at b o)))
+  (let-mv ((p (ptr i64)) (i i64)) (call-leaf adm_s_word_at (+ (ptr-addr b) o)) (return (ptr-load-i64 p i))))
 
 ;; Read tagged MvStr/MvBytes (tag 5/6, or 262 for optional MvNull|MvBytes) into out[idx..idx+1]; returns next pos or -1.
 (def adm_s_rd_span_into ((buf (ptr u8)) (n i64) (pos i64) (tag i64) (out (ptr i64 mut)) (idx i64)) -> i64
@@ -320,7 +324,7 @@
 ;; Validate 36-byte ADML log header against hardware-computed CRC32C of buf[0..32); returns 1 or 0.
 (def adm_s_suspect_log_hdr_ok ((buf (slice u8)) (calc_hdr_crc i64)) -> i64
   (if (< (len buf) 36) (return 0))
-  (if (and (= (load-u32 buf 0) 1280132161) (= (load-u32 buf 4) 1)
+  (if (and (= (load-u64 buf 0) 5575099457) ; "ADML" 1
            (= (load-u32 buf 32) (bit-and calc_hdr_crc 4294967295)))
     (return 1))
   (return 0))
@@ -394,8 +398,7 @@
 ;; Validate 100-byte sealed ADME v1 log-1 header against hardware-computed CRC32C of hdr[0..96).
 (def adm_s_adme_log_hdr_valid ((hdr (slice u8)) (calc_crc i64)) -> i64
   (if (!= (len hdr) 100) (return 0))
-  (if (and (= (load-u32 hdr 0) 1162691649) (= (at hdr 4) 1) (= (at hdr 5) 2)
-           (= (at hdr 6) 1) (= (at hdr 7) 0)
+  (if (and (= (load-u64 hdr 0) 283679457625153) ; "ADME", then the bytes 1 2 1 0
            (= (load-u32 hdr 96) (bit-and calc_crc 4294967295)))
     (return 1))
   (return 0))
@@ -403,13 +406,13 @@
 ;; Decide fast-path ADMN manifest slot winner: 0=keep guessed, 1=switch to other, -1=fallback.
 (def adm_s_admn_fast_pair_decide ((g_hdr (slice u8)) (o_hdr (slice u8)) (has_other i64)) -> i64
   (if (< (len g_hdr) 32) (return -1))
-  (if (or (!= (load-u32 g_hdr 0) 1313686593) (!= (load-u32 g_hdr 4) 1)) (return -1))
+  (if (!= (load-u64 g_hdr 0) 5608653889) (return -1)) ; "ADMN" 1
   (let ((fg i64 (load-u16 g_hdr 18))
         (gg i64 (load-u64 g_hdr 8)))
     (if (and (!= (bit-and fg 1) 0) (!= (bit-and fg 14) 0)) (return -1))
     (if (= has_other 0) (return 0))
     (if (< (len o_hdr) 32) (return -1))
-    (if (or (!= (load-u32 o_hdr 0) 1313686593) (!= (load-u32 o_hdr 4) 1)) (return -1))
+    (if (!= (load-u64 o_hdr 0) 5608653889) (return -1))
     (let ((fo i64 (load-u16 o_hdr 18))
           (go i64 (load-u64 o_hdr 8)))
       (if (or (and (!= (bit-and fo 1) 0) (!= (bit-and fo 14) 0)) (= gg go))
@@ -420,7 +423,7 @@
 (def adm_s_adrs_prefetch_targets ((hbuf (slice u8)) (file_sz i64) (out_blocks (ptr u64 mut))) -> i64
   (let ((hgot i64 (len hbuf)))
     (if (or (ptr-null? out_blocks) (< file_sz 65616) (< hgot 48)) (return 0))
-    (if (or (!= (load-u32 hbuf 0) 1397900353) (!= (load-u32 hbuf 4) 2)) (return 0))
+    (if (!= (load-u64 hbuf 0) 9987834945) (return 0)) ; "ADRS" 2
     (let ((nt i64 (load-u32 hbuf 8))
           (dir_off i64 (load-u32 hbuf 12)))
       (if (or (= nt 0) (< dir_off 24) (> (+ dir_off 24) hgot)) (return 0))
@@ -856,10 +859,8 @@
 (def adm_s_frame_single_slot_select ((slot_alloc (slice u8 mut)) (slot_idx i64)) -> i64
   (if (or (< (len slot_alloc) 65584) (and (!= slot_idx 0) (!= slot_idx 1))) (return -1))
   (let ((off i64 (if (= slot_idx 0) 6 1)))
-    (put-u32! slot_alloc off 1364018241)
-    (put-u32! slot_alloc (+ off 4) 1)
-    (put-u32! slot_alloc (+ off 8) 65571)
-    (put-u32! slot_alloc (+ off 12) 2)
+    (put-u64! slot_alloc off 5658985537) ; "ADMQ" 1, then the length and OP-OPEN-SELECT
+    (put-u64! slot_alloc (+ off 8) 8590000163)
     (put! slot_alloc (+ off 16) 7)
     (put-u32! slot_alloc (+ off 17) 2)
     (if (= slot_idx 0)
@@ -1639,7 +1640,7 @@
 (def adm_s_admq_check_op ((buf (slice u8)) (mode i64) (sealed i64) (allow_sealed i64)) -> i64
   (let ((n i64 (len buf)))
     (if (= mode 2)
-      (return (if (and (>= n 84) (<= n 67108948) (= (load-u32 buf 0) 1397572673) (= (load-u32 buf 4) 1)) 1 0)))
+      (return (if (and (>= n 84) (<= n 67108948) (= (load-u64 buf 0) 5692539969)) 1 0))) ; "ADMS" 1
     (if (or (< n 20) (> n 16777216) (!= (load-u32 buf 0) 1364018241)) (return -1))
     (let ((op i64 (load-u32 buf 12)))
       (if (= mode 0) (return (if (= op 16) 0 -1)))
