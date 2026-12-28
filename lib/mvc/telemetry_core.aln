@@ -519,7 +519,8 @@
           (fx+ (producerring-event-count ring) 1) (fx+ cur eb)
           (producerring-max-bytes ring) (producerring-dropped-local ring)))))
 
-  ;; Pop oldest events up to max-events and max-bytes from a two-list FIFO queue.
+  ;; Pop oldest events up to max-events and max-bytes from a two-list FIFO queue. max-b stays the original budget,
+  ;; because b-acc already holds the spent bytes; an oversize first event goes out alone so positive limits progress.
   (def- ring-take-loop ((front (list TelemetryEvent)) (back (list TelemetryEvent))
                         (max-ev i64) (max-b i64) (ev-acc (list TelemetryEvent))
                         (n-acc i64) (b-acc i64) (rem-n i64) (rem-b i64) (cap i64) (drop i64)) -> ProducerBatch
@@ -531,13 +532,14 @@
        (let* ((e (car front)) (eb (telemetry-event-bytes e)))
          (if (and (fx> n-acc 0) (fx> (fx+ b-acc eb) max-b))
            (make-producerbatch (reverse ev-acc) n-acc b-acc drop (make-producerring front back rem-n rem-b cap 0))
-           (ring-take-loop (cdr front) back (fx- max-ev 1) (fx- max-b eb)
+           (ring-take-loop (cdr front) back (fx- max-ev 1) max-b
              (cons e ev-acc) (fx+ n-acc 1) (fx+ b-acc eb)
              (if (fx> rem-n 0) (fx- rem-n 1) 0)
              (if (fx> rem-b eb) (fx- rem-b eb) 0)
              cap drop))))))
 
-  ;; Pop a credit-bounded batch (up to max-events and max-bytes) and drain local drop count.
+  ;; Pop a credit-bounded batch (up to max-events and max-bytes) and drain local drop count. A single first event
+  ;; larger than max-bytes goes out alone rather than blocking the queue, and zero or negative limits take nothing.
   (def producer-ring-take-batch ((ring ProducerRing) (max-events i64) (max-bytes i64)) -> ProducerBatch
     (ring-take-loop (producerring-front ring) (producerring-back ring)
       max-events max-bytes nil 0 0 (producerring-event-count ring) (producerring-bytes ring)
