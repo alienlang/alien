@@ -326,6 +326,132 @@
                     "fatal ERR_TLS_BAD_RECORD_MAC")
         (cat what "unencrypted application data")))))))))
 
+;; Application traffic secrets from hs-secret and transcript tr for the end-to-end checks below. The KAT uses fixed hex
+;; vectors instead, so a broken shared HKDF-Expand-Label helper cannot cancel out on both sides there.
+(def- indep-ap ((hs str) (tr str) (cipher i64)) -> (pair str str)
+  (let* ((hl (tc/tls-cipher-hash-len cipher))
+         (derived (tc/derive-secret-h hl hs "derived" ""))
+         (master (tc/hkdf-extract-h hl derived (tc/zero-bytes hl)))
+         (full (tc/tls-th cipher tr)))
+    (cons (tc/hkdf-expand-label-h hl master "c ap traffic" full hl)
+          (tc/hkdf-expand-label-h hl master "s ap traffic" full hl))))
+
+;; Server CertificateVerify with a bad signature is refused at the point it arrives, with or without client auth.
+(def- cli-bad-cv ((k Pki)) -> i64
+  (total (list
+    (ran (equal (cli-probe k (make-stage "after Certificate" (list 8 11) (list 15))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (corrupt (msg-of k nil (cli-tr cl) sec 15)))))
+                 "fatal ERR_NET_PROTO")
+      "client: server CertificateVerify with a bad signature")
+    (ran (equal (cli-probe k (make-stage "after Certificate (client auth)" (list 8 13 11) (list 15))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (corrupt (msg-of k nil (cli-tr cl) sec 15)))))
+                 "fatal ERR_NET_PROTO")
+      "client: server CertificateVerify with a bad signature (client auth)"))))
+
+;; Decode a fixed hex fixture to raw bytes.
+(def- hx ((s str)) -> str (must (c/hex-decode s) s))
+
+;; Fixed-hex KAT for tls13-derive-app-secrets: the library output must equal fixed literals below, not a second call to
+;; the library HKDF helpers. SHA-256 inputs and outputs are RFC 8448 Section 4 (Resumed 0-RTT Handshake)
+;; (TLS_AES_128_GCM_SHA256): master secret
+;; e2d32d4ed66dd37897a0e80c84107503ce58bf8aad4cb55a5002d77ecb890ece, handshake secret (hs input) below and
+;; Transcript-Hash below, with client_application_traffic_secret_0 / server_application_traffic_secret_0, traffic keys
+;; and IVs as listed. SHA-384 vector was computed in python3 from scratch (hashlib.sha384 + hmac implementing RFC 8446
+;; Section 7.1 HKDF-Expand-Label) from the fixed 48-byte inputs below (SHA384 of "kat-hs" and of "kat-transcript");
+;; SHA-256 bytes were cross-checked the same way with hashlib.sha256 + hmac. 4866 keys carry the trailing 0x02 suite byte.
+(def- app-secrets-kat () -> i64
+  (let* ((chk (lambda ((hsx str) (fullx str) (cipher i64) (capx str) (sapx str) (ckeyx str) (civx str)
+                       (skeyx str) (sivx str)) -> i64
+               (let ((ak (tc/tls13-derive-app-secrets (hx hsx) (hx fullx) cipher)))
+                 (total (list
+                   (ran (equal (get ak 'c-ap) (hx capx)) (cat "app secrets KAT c ap traffic " (str cipher)))
+                   (ran (equal (get ak 's-ap) (hx sapx)) (cat "app secrets KAT s ap traffic " (str cipher)))
+                   (ran (equal (get ak 'c-key) (hx ckeyx)) (cat "app secrets KAT c key " (str cipher)))
+                   (ran (equal (get ak 'c-iv) (hx civx)) (cat "app secrets KAT c iv " (str cipher)))
+                   (ran (equal (get ak 's-key) (hx skeyx)) (cat "app secrets KAT s key " (str cipher)))
+                   (ran (equal (get ak 's-iv) (hx sivx)) (cat "app secrets KAT s iv " (str cipher)))
+                   (ran (not (equal (hx capx) (hx sapx))) (cat "app secrets KAT c and s differ " (str cipher))))))))
+         (n1 (funcall chk "005cb112fd8eb4ccc623bb88a07c64b3ede1605363fc7d0df8c7ce4ff0fb4ae6"
+                      "b0aeffc46a2cfe33114e6fd7d51f9f04b1ca3c497dab08934a774a9d9ad7dbf3" 4865
+                      "2abbf2b8e381d23dbebe1dd2a7d16a8bf484cb4950d23fb7fb7fa8547062d9a1"
+                      "cc21f1bf8feb7dd5fa505bd9c4b468a9984d554a993dc49e6d285598fb672691"
+                      "3cf122f301c6358ca7989553250efd72" "ab1aec26aa78b8fc1176b9ac"
+                      "e857c690a34c5a9129d833619684f95e" "0685d6b561aab9ef1013faf9"))
+         (n2 (funcall chk "89c09209d3107cf402476daa0c207d9c4e5e4f9be3501742dbc64dfc6813886b07573e795e5315449d9656ea7f57cae2"
+                      "d7abc8bc006f6a6798dca129b661711df42d6ce808ec3f7ce5089517c35f45646e8c4cc18be24f1d8eaeceac193d1991" 4866
+                      "cb380be836dcf908e8f31fd6f38901c7958f6d1156f33188ccdb99d70b763c5b1b7bc0918f43fc35c74d5c03117258ec"
+                      "d7652efcd42f0e50221c723cbbe4fedd62aff288ee4371b17111eb9ca3ad20e327168b9495c7e5179083c586e65b1327"
+                      "1def861d86cb177fd244d0787300cca56e84d72515666e9a33651836d0ffa23b02" "d56447cf3abcf1adc6749c37"
+                      "3e465effaf1545abff8b90375fbb47c6955da16b11b20cffdb8bb5bad6983fcb02" "e89705fc1a874c06d15c56fd")))
+    (fx+ n1 n2)))
+
+;; Handshake Done context for a fresh cli-hello with messages ts.
+(def- done-ctx ((k Pki) (cl Cli) (ts (list i64))) -> core/SansIoCoreCtx
+  (let* ((sec (get (cli-hk cl) 's-hs))
+         (all (bytes-concat (script k (cli-tr cl) sec ts nil))))
+    (match (feed k (cli-ctx cl) (seal sec 0 22 all))
+      ((core/SansStepDone c1 _ _) c1)
+      ((core/SansStepFatal _ e) (error (cat "handshake: refused " e)))
+      (_ (error "unexpected handshake step")))))
+
+;; Open one app record sealed with exp-s, returning its body and the next context.
+(def- open-s-body ((c core/SansIoCoreCtx) (exp-s str)) -> (pair core/SansIoCoreCtx str)
+  (match (core/sansio-open-app c (seal exp-s 0 23 "hello") 256)
+    ((core/SansStepOk c1 body _) (cons c1 body))
+    ((core/SansStepFatal _ e) (error (cat "open-app: refused " e)))
+    (_ (error "unexpected open-app step"))))
+
+;; Seal one app plaintext, returning its wire record and the next context.
+(def- seal-c-wire ((c core/SansIoCoreCtx)) -> (pair core/SansIoCoreCtx str)
+  (match (core/sansio-seal-app c "world" 256)
+    ((core/SansStepOk c1 wire _) (cons c1 wire))
+    ((core/SansStepFatal _ e) (error (cat "seal-app: refused " e)))
+    (_ (error "unexpected seal-app step"))))
+
+;; True when one app record sealed with the client traffic secret is refused by a ready client. The library wipes its
+;; slots on fatal via fail-step, so assert that wipe here instead of scrubbing the context in the test.
+(def- wrong-dir-ok ((c core/SansIoCoreCtx) (exp-c str)) -> bool
+  (match (core/sansio-open-app c (seal exp-c 0 23 "bad") 256)
+    ((core/SansStepFatal _ code) (and (equal code "ERR_TLS_BAD_RECORD_MAC") (not (core/sansio-ctx-slots-live-p c))))
+    (_ nil)))
+
+;; End-to-end app data with independently derived secrets: server to client and client to server, plus wrong direction.
+;; Runs for one server flight, with a suffix in failure text. The wrong-direction context needs a fresh handshake
+;; because finishing the handshake consumes the handshake slots, but the traffic secrets are deterministic and reused.
+(def- cli-app-e2e-flight ((k Pki) (flight (list i64)) (suffix str)) -> i64
+  (let* ((cl (cli-hello k nil))
+         (sec (get (cli-hk cl) 's-hs))
+         (all (bytes-concat (script k (cli-tr cl) sec flight nil)))
+         (hs (get (cli-hk cl) 'hs-secret))
+         (tr (cat (cli-tr cl) all))
+         (pr (indep-ap hs tr 4865))
+         (exp-c (car pr))
+         (exp-s (cdr pr))
+         (c1 (done-ctx k cl flight))
+         (cl2 (cli-hello k nil))
+         (opened (open-s-body c1 exp-s))
+         (c2 (car opened))
+         (body (cdr opened))
+         (sealed2 (seal-c-wire c2))
+         (c3 (car sealed2))
+         (wire (cdr sealed2))
+         (u (unseal exp-c 0 wire))
+         (pt (if (null u) (error (cat "client: app data did not decrypt under the independent c ap traffic key" suffix))
+                 u))
+         (d1 (done-ctx k cl2 flight)))
+    (progn (core/sansio-scrub-ctx! c3)
+      (total (list
+        (ran (equal body "hello") (cat "client: app data with independent s ap traffic" suffix))
+        (ran (equal (sub pt 0 (fx- (len pt) 1)) "world") (cat "client: app data with independent c ap traffic" suffix))
+        (ran (wrong-dir-ok d1 exp-c) (cat "client: wrong-direction app data with c ap traffic" suffix)))))))
+
+;; Sans-I/O app-data exchange for both flights: without CertificateRequest and with client authentication.
+(def- cli-app-e2e ((k Pki)) -> i64
+  (fx+ (cli-app-e2e-flight k (list 8 11 15 20) "")
+       (cli-app-e2e-flight k (list 8 13 11 15 20) " (client auth)")))
+
 ;; The application API refuses to seal or open while the handshake is unfinished.
 (def- cli-early-app ((k Pki)) -> i64
   (let* ((c1 (car (cli-start k))) (c2 (car (cli-hrr k))) (c3 (cli-ctx (cli-hello k nil)))
@@ -538,6 +664,9 @@
     (cli-plain-sweep k nil (all-types))
     (cli-plain-sweep k t (all-types))
     (cli-ready-sweep k (all-types))
+    (fx+ (cli-bad-cv k))
+    (fx+ (app-secrets-kat))
+    (fx+ (cli-app-e2e k))
     (fx+ (cli-ccs k))
     (fx+ (fx+ (cli-early-app k) (fx+ (cli-boundaries k) (cli-ready-boundaries k))))))
 
@@ -1036,6 +1165,53 @@
     (refuse r1 (raw-hs e r1 (if whole m (sub m 0 1))) (hs-rx e (raw-tr r0) r1) (if (fx= typ (no-cert-type)) 'content 'order)
       (ep-what e s (cat "type " (str typ) (if whole "" ", first byte"))))))
 
+;; At stage s, the message of type typ with its last byte flipped: a bad server CertificateVerify or Finished.
+(def- tcp-bad ((e Ep) (s Stage) (typ i64) (what str)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((r0 (ep-open e)) (r1 (raw-script e r0 (stage-prefix s))) (sec (our-secret e r1))
+         (m (corrupt (msg-of (ep-pki e) (ep-srv e) (raw-tr r1) (if (equal sec "") (sha256 "x") sec) typ))))
+    (refuse r1 (raw-hs e r1 m) (hs-rx e (raw-tr r0) r1) 'content what)))
+
+;; End-to-end app data with independently derived secrets for the client under test: s ap traffic.
+(def- tcp-app-e2e-client ((e Ep)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((v (ep-ready e (list 8 11 15 20)))
+         (r1 (live-raw v))
+         (fd (raw-fd r1))
+         (hs (get (raw-hk r1) 'hs-secret))
+         (tr (raw-tr r1))
+         (pr (indep-ap hs tr 4865))
+         (exp-c (car pr))
+         (exp-s (cdr pr))
+         (_fin (raw-open fd (get (raw-hk r1) 'c-hs) 0)))
+    (progn
+      (raw-send fd (seal exp-s 0 23 "hello"))
+      (let ((got (report-what (await "client app e2e"))))
+        (net/acr-tcp-close fd)
+        (total (list
+          (ran (equal (live-ours v) exp-s) "client: s ap traffic end-to-end")
+          (ran (equal (live-theirs v) exp-c) "client: c ap traffic end-to-end")
+          (ran (equal got "read hello") (cat "client: app data with independent s ap traffic: " got))))))))
+
+;; End-to-end app data with independently derived secrets for the server under test: c ap traffic.
+(def- tcp-app-e2e-server ((e Ep)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((r0 (ep-open e))
+         (r1 (raw-script e r0 (list 20)))
+         (v (live-of e r1 (raw-tr r0)))
+         (fd (raw-fd r1))
+         (hs (get (raw-hk r1) 'hs-secret))
+         (tr (raw-tr r0))
+         (pr (indep-ap hs tr 4865))
+         (exp-c (car pr))
+         (exp-s (cdr pr))
+         (_nst (raw-open fd (live-theirs v) 0)))
+    (progn
+      (raw-send fd (seal exp-c 0 23 "hello"))
+      (let ((got (report-what (await "server app e2e"))))
+        (net/acr-tcp-close fd)
+        (total (list
+          (ran (equal (live-ours v) exp-c) "server: c ap traffic end-to-end")
+          (ran (equal (live-theirs v) exp-s) "server: s ap traffic end-to-end")
+          (ran (equal got "read hello") (cat "server: app data with independent c ap traffic: " got))))))))
+
 ;; At one stage, every type that is not allowed: a whole valid message, then on a new connection only its first byte,
 ;; which an order check refuses without waiting for content that it could judge instead.
 (def- tcp-sweep ((e Ep) (s Stage) (ts (list i64)) (n i64)) -> i64 (!io !fs-ro !actors !try)
@@ -1375,7 +1551,12 @@
             (tcp-stages e2 (psk-stages) 0)
             (tcp-ready e done (list 4 24) (known-types) 0)
             (tcp-ready-odd e done 0 0)
-            (tcp-split (ep-doing e 4) done (list 4 24) 4 "client")))))
+            (tcp-split (ep-doing e 4) done (list 4 24) 4 "client")
+            (tcp-bad e (make-stage "after Certificate" (list 8 11) (list 15)) 15 "client: server CertificateVerify with a bad signature")
+            (tcp-bad e (make-stage "after Certificate (client auth)" (list 8 13 11) (list 15)) 15 "client: server CertificateVerify with a bad signature (client auth)")
+            (tcp-bad e (make-stage "after CertificateVerify" (list 8 11 15) (list 20)) 20 "client: server Finished with a bad verify_data")
+            (tcp-bad e (make-stage "after CertificateVerify (client auth)" (list 8 13 11 15) (list 20)) 20 "client: server Finished with a bad verify_data (client auth)")
+            (tcp-app-e2e-client e)))))
     (net/acr-tcp-close (car lp))
     n))
 
@@ -1440,7 +1621,8 @@
             (tcp-stages opt (list (make-stage "awaiting Finished after an empty Certificate" (list none) (list 20))) 0)
             (tcp-ready e done (list 24) (known-types) 0)
             (tcp-ready-odd e done 0 0)
-            (tcp-split (ep-doing e 4) done (list 24) 24 "server")))))
+            (tcp-split (ep-doing e 4) done (list 24) 24 "server")
+            (tcp-app-e2e-server e)))))
     (net/acr-tcp-close (car lp))
     n))
 
@@ -1519,8 +1701,8 @@
     0))
 
 ;; Markers with the full case counts, so that a sweep that lost cases fails the run. Update them when cases change.
-(def- pure-marker () -> str "ORDER_PURE_OK sans-I/O TLS 5152 cases, QUIC 8238 cases")
-(def- sockets-marker () -> str "ORDER_SOCKETS_OK client 784 cases, server 645 cases")
+(def- pure-marker () -> str "ORDER_PURE_OK sans-I/O TLS 5174 cases, QUIC 8238 cases")
+(def- sockets-marker () -> str "ORDER_SOCKETS_OK client 791 cases, server 648 cases")
 
 ;; Run one built binary's part and require its marker.
 (def- run-part ((label str) (argv (list str)) (marker str)) -> bool (!io !exec)
