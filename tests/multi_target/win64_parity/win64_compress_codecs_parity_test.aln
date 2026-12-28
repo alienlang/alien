@@ -1,0 +1,69 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_compress_codecs_parity_test.aln -- the compression and archive
+;;; codecs write the same bytes, and refuse the same damage, on Linux and Windows x64
+;;; The programs below fixtures/win64_compress_codecs_parity print whole DEFLATE, zlib, gzip, Zstandard,
+;;; LZ4, Snappy, Brotli, bzip2, XZ, tar, tar.gz and zip wires, with the checked validators beside each one.
+;;; Payloads sit where the codecs change shape rather than at round sizes: empty and single bytes, both
+;;; sides of 64 KiB, a megabyte of pattern, incompressible bytes past two chunks, runs, text, and a tag
+;;; repeated at and past the DEFLATE and LZ4 window limits. Block sizes and checks that the defaults do
+;;; not reach get their own cases, and so do context reuse, concatenated streams and chunked compression.
+;;; Damage is the other half of the suite. Headers, sizes, every checksum a format carries, trailers,
+;;; truncations through each region, trailing bytes and limits at the exact edge all record their exact
+;;; error. Stored checks take damage with the bytes they cover left intact where that matters most, since a
+;;; damaged body can still fail in a decoder that has stopped checking. Where a format carries no
+;;; checksum over the damaged field, as raw DEFLATE, a raw LZ4 block, Brotli and a tar payload do not, the record is whichever exact answer the decoder gives instead of a
+;;; refusal the format cannot promise.
+;;; The older git and archive suite covers these libraries beside git, on small corpora and through
+;;; digests. That is a different question from whether a megabyte crosses the same block boundaries and
+;;; whether a damaged block checksum fails the same way, so this suite does not repeat its git cases or
+;;; its streaming inflaters and it prints wires whole rather than naming them by a hash.
+;;; Each program checks answers that are known independently, then its output on Linux at -O1 is compared
+;;; byte for byte with Linux at -O2 and with a stock Windows program at -O1 and -O2. Those answers include
+;;; wires that reference tools wrote and the exact check values the formats publish, because a checksum bug
+;;; shared by an encoder and its decoder would otherwise agree with itself on both targets. Decoded bytes at
+;;; a limit and in a concatenated stream are compared with the originals, and every checked validator has to
+;;; accept its good wires and refuse its bad ones rather than merely print a code.
+;;; What this doesn't cover is the filesystem around the codecs. No program reads a clock or a file, so
+;;; Windows paths and drive letters, file times on disk and text-mode newline translation never come up, and
+;;; the payloads live in ordinary Alien memory rather than in memory a Windows call allocated. Every
+;;; timestamp here is an argument, including the DOS fields a zip carries.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_compress_codecs_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln owns the tools, the skip policy, the object and program checks, and the
+;;; supervisor that stops Wine and removes the private prefix and the scratch directory after a signal.
+;;; Its self-test cancels copies of itself with SIGTERM and SIGINT, so this suite does not carry another
+;;; copy of that machinery. Every program is still compiled at both levels for both targets and the Linux
+;;; programs always run, while a missing linker or runner skips only the part that needs it.
+
+(import win64_parity_harness :as h)
+(import mt_test_helpers :only (tally3-check tally3-skip))
+
+;; Programs below fixtures/win64_compress_codecs_parity, slowest compile first.
+(def- programs () -> (list str) (list "frame_bounds" "block_bounds" "deflate_bounds" "archive_bounds"))
+
+;; True when the comparison sees five kinds of damage in every real reference output. These outputs run to
+;; megabytes, so a control that only ever saw the first program could miss a comparator that gave up early
+;; on one of the others.
+(def- tampered-all? ((names (list str)) (wants (map str str))) -> bool
+  (or (null names) (and (h/tampered-ok (get-or wants (car names) "")) (tampered-all? (cdr names) wants))))
+
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append (h/builds names "-O2" t) l2 (h/builds names "-O1" t) l1))
+         (st0 (h/check-compiled (list 0 0 0) env all
+                (h/compile-all env "tests/multi_target/fixtures/win64_compress_codecs_parity" all)))
+         (ref (h/references st0 env l1 (map)))
+         (st1 (tally3-check (car ref) "a tampered real output fails the comparison" (tampered-all? names (cdr ref))))
+         (st2 (h/check-outputs st1 env l2 nil nil (cdr ref))))
+    (cond
+      ((not (equal (h/tools-no-linker tools) ""))
+       (tally3-skip st2 "linking and running Windows programs" (h/tools-no-linker tools)))
+      ((not (equal (h/tools-no-runner tools) ""))
+       (tally3-skip (h/link-all st2 env wins tools) "running Windows programs" (h/tools-no-runner tools)))
+      (t (h/check-outputs (h/link-all st2 env wins tools) env wins (h/wine-vars env tools)
+                          (list (h/tools-runner tools)) (cdr ref))))))
+
+;; Seconds for all commands. The shared runners stop a suite after 600, and this leaves time to stop Wine.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_compress_codecs_parity" (cdr (sys-argv)) 520 suite))

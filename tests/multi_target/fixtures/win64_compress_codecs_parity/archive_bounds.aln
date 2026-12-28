@@ -1,0 +1,333 @@
+;;; Tar, tar.gz and zip past 512-byte blocks and 64 KiB payloads, with every archive printed whole.
+
+(import result :as res)
+(import compress.archive :as arc)
+(import tar_checked :as tar-checked)
+(import zip_checked :as zip-checked)
+(import codec_show :as g)
+
+;; One unpacked entry with every field the format carries.
+(def- entry-line ((tag str) (e arc/ArchiveEntry)) -> str
+  (cat tag " " (arc/archiveentry-path e) " = " (str (arc/archiveentry-kind e))
+       " mode=" (str (arc/archiveentry-mode e)) " mtime=" (str (arc/archiveentry-mtime e))
+       " " (str (g/digest (arc/archiveentry-data e))) "\n"))
+
+;; Every entry, asserted against what went in, times included. The zip encoder carries an extended
+;; timestamp beside the DOS fields, and the known cases below pin those DOS fields and their decoder, so
+;; no caller here gets to wave a time through.
+(def- check-entries ((tag str) (got (list arc/ArchiveEntry)) (want (list arc/ArchiveEntry))) -> str
+  (cond
+    ((and (null got) (null want)) "")
+    ((or (null got) (null want)) (error (cat "entry count " tag)))
+    (t (let ((a (car got)) (b (car want)))
+         (g/verify (cat tag " path") (equal (arc/archiveentry-path a) (arc/archiveentry-path b)))
+         (g/verify (cat tag " kind " (arc/archiveentry-path b)) (eq (arc/archiveentry-kind a) (arc/archiveentry-kind b)))
+         (g/verify (cat tag " data " (arc/archiveentry-path b)) (equal (arc/archiveentry-data a) (arc/archiveentry-data b)))
+         (g/verify (cat tag " mode " (arc/archiveentry-path b)) (fx= (arc/archiveentry-mode a) (arc/archiveentry-mode b)))
+         (g/verify (cat tag " mtime " (arc/archiveentry-path b))
+                   (fx= (arc/archiveentry-mtime a) (arc/archiveentry-mtime b)))
+         (cat (entry-line tag a) (check-entries tag (cdr got) (cdr want)))))))
+
+;; Sizes around a tar block and around 64 KiB, in one archive so the offsets after each entry move.
+(def- bounds () -> (list arc/ArchiveEntry)
+  (list (arc/archive-dir-meta "dir" 493 1700000000)
+        (arc/archive-file-meta "dir/empty" "" 420 1700000002)
+        (arc/archive-file-meta "dir/one" (bytes-byte 0) 420 1700000004)
+        (arc/archive-file-meta "dir/bytes-511" (g/pattern 511) 384 1700000006)
+        (arc/archive-file-meta "dir/bytes-512" (g/pattern 512) 420 1700000008)
+        (arc/archive-file-meta "dir/bytes-513" (g/pattern 513) 493 1700000010)
+        (arc/archive-file-meta "a/bytes-65535" (g/pattern 65535) 420 1700000012)
+        (arc/archive-file-meta "a/bytes-65536" (g/pattern 65536) 420 1700000014)
+        (arc/archive-file-meta "a/bytes-65537" (g/pattern 65537) 420 1700000016)
+        (arc/archive-file-meta "a/noise-70001" (g/noise 5 70001) 420 1700000018)))
+
+;; Payloads that make an archive span thousands of blocks, plus a window pair in the deflated members.
+(def- large-entries () -> (list arc/ArchiveEntry)
+  (list (arc/archive-file-meta "big/pattern-1048583" (g/pattern 1048583) 420 1700000100)
+        (arc/archive-file-meta "big/noise-131077" (g/noise 5 131077) 420 1700000102)
+        (arc/archive-file-meta "big/runs" (g/runs) 420 1700000104)
+        (arc/archive-file-meta "big/window-65536" (g/window 65536) 420 1700000106)
+        (arc/archive-file-meta "big/text-200003" (g/text 200003) 493 1700000108)))
+
+;; A name of exactly n bytes below a directory, for the USTAR split and the PAX record that replaces it.
+(def- deep-name ((n i64)) -> str
+  (let* ((seg "segment-with-a-fairly-long-name/")
+         (path (cat "pkg/" seg seg seg seg seg seg seg seg seg seg "leaf.bin")))
+    (sub path 0 n)))
+
+;; A 255-byte name whose slash sits exactly where USTAR needs it: a 154-byte prefix and a 100-byte name,
+;; which fills the name field and leaves one byte of the prefix field over. The known cases read both
+;; fields back out of a header, so this can't quietly turn into another PAX entry.
+(def- ustar-name () -> str
+  (cat "pkg/" (g/repeat-byte 75 97) "/" (g/repeat-byte 74 98) "/" (g/repeat-byte 96 99) ".bin"))
+
+;; Paths and timestamps the fixed tar header cannot hold, beside ordinary ones in the same archive.
+(def- paths () -> (list arc/ArchiveEntry)
+  (list (arc/archive-file-meta "with space/and-dash.txt" (g/text 4096) 420 0)
+        (arc/archive-file-meta (cat "caf" (bytes-byte 195) (bytes-byte 169) "/unicode.bin") (g/pattern 4096) 420 1700000200)
+        (arc/archive-file-meta (ustar-name) (g/pattern 65537) 420 1700000202)
+        (arc/archive-file-meta (deep-name 300) (g/noise 9 70001) 420 9000000000)
+        (arc/archive-file-meta "after.txt" "after the extended header\n" 420 4294967295)))
+
+;; Every zero-copy slice, asserted against the entry it came from and the wire it points into. An offset
+;; that's off by one fails the block alignment or the bytes themselves, where a printed offset alone would
+;; happily agree across targets.
+(def- check-slices ((tag str) (wire str) (got (list arc/TarSliceEntry)) (want (list arc/ArchiveEntry))) -> str
+  (cond
+    ((and (null got) (null want)) "")
+    ((or (null got) (null want)) (error (cat "slice count " tag)))
+    (t (let* ((a (car got)) (b (car want)) (off (arc/tarsliceentry-off a)) (n (arc/tarsliceentry-len a)))
+         (g/verify (cat tag " slice path") (equal (arc/tarsliceentry-path a) (arc/archiveentry-path b)))
+         (g/verify (cat tag " slice kind " (arc/archiveentry-path b)) (eq (arc/tarsliceentry-kind a) (arc/archiveentry-kind b)))
+         (g/verify (cat tag " slice mode " (arc/archiveentry-path b)) (fx= (arc/tarsliceentry-mode a) (arc/archiveentry-mode b)))
+         (g/verify (cat tag " slice mtime " (arc/archiveentry-path b)) (fx= (arc/tarsliceentry-mtime a) (arc/archiveentry-mtime b)))
+         (g/verify (cat tag " slice offset " (arc/archiveentry-path b))
+                   (and (fx= (fxmod off 512) 0) (fx>= off 512) (fx<= (fx+ off n) (len wire))))
+         (g/verify (cat tag " slice bytes " (arc/archiveentry-path b))
+                   (equal (sub wire off (fx+ off n)) (arc/archiveentry-data b)))
+         (cat tag " " (arc/tarsliceentry-path a) " = off=" (str off) " len=" (str n) "\n"
+              (check-slices tag wire (cdr got) (cdr want)))))))
+
+;; Pack, unpack, assert and print one tar archive whole.
+(def- tar-case ((name str) (entries (list arc/ArchiveEntry)) (flags i64)) -> str
+  (let ((wire (g/must (arc/tar-pack entries))))
+    (cat (g/wire (cat "tar " name) wire)
+         (check-entries (cat "tar-unpacked " name) (g/must (arc/tar-unpack wire)) entries)
+         (g/checked-consumes (cat "tar-checked " name)
+           (tar-checked/tar-validate (g/u8 wire) 0 (len wire) flags 64 4194304 8388608) (len wire))
+         (check-slices (cat "tar-slices " name) wire (g/must (arc/tar-unpack-slices wire)) entries))))
+
+;; Pack, unpack, assert and print one zip archive whole.
+(def- zip-case ((name str) (entries (list arc/ArchiveEntry)) (method i64) (level i64)) -> str
+  (let* ((wire (g/must (arc/zip-pack-opts entries (arc/make-zippackopts method level "window boundaries"))))
+         (flags (if (fx= method 0) (zip-checked/FLAG-STORED-ONLY) 0)))
+    (cat (g/wire (cat "zip " name) wire)
+         (check-entries (cat "zip-unpacked " name) (g/must (arc/zip-unpack wire)) entries)
+         (g/checked-consumes (cat "zip-checked " name) (zip-checked/zip-validate-archive (g/u8 wire) 0 (len wire) flags 64 8388608 100000) (len wire))
+         (g/line (cat "zip-comment " name) (g/must (arc/zip-comment wire))))))
+
+;; One executable file as GNU tar 1.35 wrote it with --format=ustar -b 1 and owner and group zero. Its
+;; mode is 0o755 (493, not the file default) and its mtime is 1700000000, so a mode or time fault shared
+;; by this encoder and decoder cannot pass by agreeing with itself. The zero runs spell the 247-byte
+;; header tail, then 485 bytes of payload padding and the two zero end blocks.
+(def- reference-tar () -> str
+  (cat (g/unhex (cat "7265662f72756e2e62696e000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                "3030303037353500303030303030300030303030303030003030303030303030303333003134353234373730343030003031"
+                "3030363000203000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                "000000000000007573746172003030"))
+       (g/repeat-byte 247 0) (g/unhex "474e5520746172207265666572656e63650a00017f80ff656e640a")
+       (g/repeat-byte 1509 0)))
+
+;; One stored and one deflated entry as Python's zipfile wrote them, with no extended timestamp. The
+;; times therefore come back through the DOS decoder alone, leap day included.
+(def- reference-zip () -> str
+  (g/unhex (cat "504b0304140000000000aab16e57cdbab6b715000000150000000a00000073746f7265642e74787448656c6c6f2c2073"
+                "746f72656420776f726c64210a504b03041400000008007dbf5d580998e8f84701000006040000100000006469722f64"
+                "65666c617465642e62696e0bc94855282ccd4cce56482aca2fcf5348cbaf50c82acd2d2856c82f4b2d5228014ae72456"
+                "552aa4e4a7eb29848c2a1e498a191899985958d9d83938b9b87978f9f8050485844544c5c42524a5a46564e5e4151495"
+                "945554d5d43534b5b47574f5f40d0c8d8c4d4ccdcc2d2cadac6d6cedec1d1c9d9c5d5cdddc3d3cbdbc7d7cfdfc030283"
+                "824342c3c22322a3a26362e3e2131293925352d3d23332b3b27372f3f20b0a8b8a4b4acbca2b2aabaa6b6aebea1b1a9b"
+                "9a5b5adbda3b3abbba7b7afbfa274c9c3479cad469d367cc9c357bcedc79f3172c5cb478c9d265cb57ac5cb57acdda75"
+                "eb376cdcb479cbd66ddb77ecdcb57bcfde7dfb0f1c3c74f8c8d163c74f9c3c75faccd973e72f5cbc74f9cad56bd76fdc"
+                "bc75fbcedd7bf71f3c7cf4f8c9d367cf5fbc7cf5facddb77ef3f7cfcf4f9cbd76fdf7ffcfcf5fbcfdf7fff877d04c3e3"
+                "0b00504b01021403140000000000aab16e57cdbab6b715000000150000000a0000000000000000000000a40100000000"
+                "73746f7265642e747874504b010214031400000008007dbf5d580998e8f8470100000604000010000000000000000000"
+                "000080013d0000006469722f6465666c617465642e62696e504b0506000000000200020076000000b20100000000")))
+
+;; Archives known from the formats: two zero tar blocks, a lone zip end record, the USTAR prefix split
+;; read back field by field, exact DOS time and date fields, and a zip another implementation wrote.
+(def- known () -> str
+  (let* ((tar (g/must (arc/tar-pack nil))) (zip (g/must (arc/zip-pack nil))) (ref (reference-zip))
+         (split-entries (list (arc/archive-file-meta (ustar-name) "ustar split\n" 420 1700000202)))
+         (split (g/must (arc/tar-pack split-entries)))
+         (dated-entries (list (arc/archive-file-meta "dated.bin" (g/reference) 420 1700000001)))
+         (dated (g/must (arc/zip-pack dated-entries)))
+         (central (bytes-u32-at dated (fx+ (fx- (len dated) 22) 16))) (tar-ref (reference-tar))
+         (targz (g/must (arc/targz-pack-level dated-entries 6)))
+         (tar-ref-entries (list (arc/archive-file-meta "ref/run.bin"
+                                  (cat "GNU tar reference\n" (bytes-byte 0) (bytes-byte 1) (bytes-byte 127)
+                                       (bytes-byte 128) (bytes-byte 255) "end\n")
+                                  493 1700000000))))
+    (g/verify "empty tar is two zero blocks" (equal tar (g/repeat-byte 1024 0)))
+    (g/verify "empty zip length" (fx= (len zip) 22))
+    (g/verify "empty zip end record" (equal (sub zip 0 4) (cat "PK" (bytes-byte 5) (bytes-byte 6))))
+    ;; One header, one data block and the two zero blocks, with the name split across the USTAR fields.
+    ;; A PAX entry would be two blocks longer and would say x where this says 0.
+    (g/verify "ustar split length" (fx= (len split) 2048))
+    (g/verify "ustar split typeflag" (fx= (byte split 156) 48))
+    (g/verify "ustar split magic" (equal (sub split 257 262) "ustar"))
+    (g/verify "ustar split name field" (equal (sub split 0 100) (sub (ustar-name) 155 255)))
+    (g/verify "ustar split prefix field"
+      (and (equal (sub split 345 499) (sub (ustar-name) 0 154)) (fx= (byte split 499) 0)))
+    ;; 1700000001 is 2023-11-14 22:13:21 UTC. DOS time holds seconds divided by two, so both copies of
+    ;; the fields say 22:13:20 while the extended timestamp keeps the odd second for the unpacker.
+    (g/verify "zip local dos time" (fx= (bytes-u16-at dated 10) 45482))
+    (g/verify "zip local dos date" (fx= (bytes-u16-at dated 12) 22382))
+    (g/verify "zip central dos time" (fx= (bytes-u16-at dated (fx+ central 12)) 45482))
+    (g/verify "zip central dos date" (fx= (bytes-u16-at dated (fx+ central 14)) 22382))
+    ;; Both extended timestamps whole: tag 0x5455, five data bytes, the mtime flag, then 1700000001
+    ;; little-endian. The name is nine bytes, so the fields follow the 30- and 46-byte headers and it.
+    (g/verify "zip local extended timestamp" (equal (sub dated 39 48) (g/unhex "555405000101f15365")))
+    (g/verify "zip central extended timestamp"
+      (equal (sub dated (fx+ central 55) (fx+ central 64)) (g/unhex "555405000101f15365")))
+    ;; The gzip member around a tar.gz carries no name, flags or mtime of its own, whatever the entries say.
+    (g/verify "targz gzip header and mtime" (equal (sub targz 0 10) (g/unhex "1f8b08000000000000ff")))
+    (cat (g/wire "zip-empty-known" zip) (g/line "tar-empty-known" (g/digest tar))
+         (g/line "tar-empty-unpacked" (len (g/must (arc/tar-unpack tar))))
+         (g/line "zip-empty-unpacked" (len (g/must (arc/zip-unpack zip))))
+         (check-entries "tar-ustar-split" (g/must (arc/tar-unpack split)) split-entries)
+         (check-entries "tar-reference" (g/must (arc/tar-unpack tar-ref))
+tar-ref-entries)
+         (check-slices "tar-reference-slices" tar-ref (g/must (arc/tar-unpack-slices tar-ref))
+tar-ref-entries)
+         (g/checked-consumes "tar-checked reference"
+           (tar-checked/tar-validate (g/u8 tar-ref) 0 (len tar-ref) 0 64 4194304 8388608) (len tar-ref))
+         (check-entries "zip-dated" (g/must (arc/zip-unpack dated)) dated-entries)
+         (check-entries "zip-reference" (g/must (arc/zip-unpack ref))
+           (list (arc/archive-file-meta "stored.txt" "Hello, stored world!\n" 420 1700000000)
+                 (arc/archive-file-meta "dir/deflated.bin" (g/reference) 384 1709251198)))
+         (g/checked-consumes "zip-checked reference"
+           (zip-checked/zip-validate-archive (g/u8 ref) 0 (len ref) 0 64 8388608 100000) (len ref)))))
+
+;; Every archive form. Stored zip carries the boundary archive whole, while the megabyte archive goes
+;; through tar, tar.gz and deflated zip, which is where its offsets and CRCs are actually at risk.
+(def- archives () -> str
+  (cat (tar-case "bounds" (bounds) 0)
+       (tar-case "large" (large-entries) 0)
+       (tar-case "paths" (paths) (tar-checked/FLAG-ALLOW-PAX))
+       (let ((wire (g/must (arc/targz-pack-level (large-entries) 6))))
+         (cat (g/wire "targz large" wire)
+              (check-entries "targz-unpacked large" (g/must (arc/targz-unpack wire)) (large-entries))))
+       (zip-case "stored bounds" (bounds) (arc/zip-method-stored) 0)
+       (zip-case "deflate-1 bounds" (bounds) (arc/zip-method-deflate) 1)
+       (zip-case "deflate-6 large" (large-entries) (arc/zip-method-deflate) 6)))
+
+;; Record an archive a decoder must refuse, with its exact error.
+(def- refused ((name str) (r (res/Result (list arc/ArchiveEntry) str))) -> str
+  (match r
+    ((res/Err e) (g/line name (cat "Err " e)))
+    ((res/Ok v) (error (cat "accepted " name ": " (str (len v)) " entries")))))
+
+;; Record a refusal and require its exact reason. A later cross-check can refuse the same wire for a
+;; different reason, and a plain refusal would not notice the first check going missing.
+(def- refused-exact ((name str) (want str) (r (res/Result (list arc/ArchiveEntry) str))) -> str
+  (match r
+    ((res/Err e) (progn (g/verify (cat name " reason: " e) (equal e want)) (g/line name (cat "Err " e))))
+    ((res/Ok v) (error (cat "accepted " name ": " (str (len v)) " entries")))))
+
+;; Record damage no checksum covers. The entries it yields still may not differ by target.
+(def- archive-outcome ((name str) (r (res/Result (list arc/ArchiveEntry) str))) -> str
+  (match r
+    ((res/Err e) (g/line name (cat "Err " e)))
+    ((res/Ok v) (cat name " = Ok " (str (len v)) "\n" (entry-lines name v)))))
+
+;; Every entry of an archive that was not refused.
+(def- entry-lines ((name str) (es (list arc/ArchiveEntry))) -> str
+  (if (null es) "" (cat (entry-line name (car es)) (entry-lines name (cdr es)))))
+
+;; Cuts that remove payload, a header or the end record.
+(def- truncations ((name str) (wire str) (cuts (list i64)) (decode (fn (str) (res/Result (list arc/ArchiveEntry) str)))) -> str
+  (if (null cuts) ""
+    (cat (refused (cat name " cut-" (str (car cuts))) (funcall decode (sub wire 0 (car cuts))))
+         (truncations name wire (cdr cuts) decode))))
+
+
+;; Sum of a tar header from i, with its checksum field already blanked.
+(def- header-sum ((header str) (i i64) (sum i64)) -> i64
+  (if (fx>= i 512) sum (header-sum header (fx+ i 1) (fx+ sum (byte header i)))))
+
+;; Six octal digits of a header checksum.
+(def- octal6 ((v i64) (digits i64)) -> str
+  (if (fx= digits 0) "" (cat (octal6 (fxshr v 3) (fx- digits 1)) (bytes-byte (fx+ 48 (fxand v 7))))))
+
+;; Copy of wire whose header at at carries a checksum that matches its damaged fields. Without this every
+;; header case would stop at the checksum and none would reach the rule it names.
+(def- rechecksum ((wire str) (at i64)) -> str
+  (let* ((blanked (g/patch (sub wire at (fx+ at 512)) 148 "        "))
+         (field (cat (octal6 (header-sum blanked 0 0) 6) (bytes-byte 0) " ")))
+    (g/patch wire (fx+ at 148) field)))
+
+;; Damaged tar. A header checksum covers each header and nothing covers a payload, so the payload flip
+;; records the entries it yields while every header case has to fail.
+(def- corrupt-tar () -> str
+  (let* ((wire (g/must (arc/tar-pack (bounds)))) (n (len wire))
+         ;; The first file entry follows the directory header, and its payload follows its own header.
+         (file 512) (payload 1536))
+    (cat (truncations "tar" wire (list 100 511 513 1024 1536 2048 (fxshr n 1) (fx- n 1025)) arc/tar-unpack)
+         (refused "tar cut-one-zero-block" (arc/tar-unpack (sub wire 0 (fx- n 512))))
+         (refused "tar cut-both-zero-blocks" (arc/tar-unpack (sub wire 0 (fx- n 1024))))
+         (refused "tar bad-name-under-checksum" (arc/tar-unpack (g/patch wire file "X")))
+         (refused "tar bad-checksum" (arc/tar-unpack (g/flip wire (fx+ file 148) 1)))
+         (refused "tar bad-magic" (arc/tar-unpack (rechecksum (g/patch wire (fx+ file 257) "xstar") file)))
+         (refused "tar bad-size" (arc/tar-unpack (rechecksum (g/patch wire (fx+ file 124) "77777777777") file)))
+         (refused "tar bad-size-digit" (arc/tar-unpack (rechecksum (g/patch wire (fx+ file 124) "z") file)))
+         (refused "tar bad-typeflag" (arc/tar-unpack (rechecksum (g/patch wire (fx+ file 156) "Z") file)))
+         (refused "tar bad-mode" (arc/tar-unpack (rechecksum (g/patch wire (fx+ file 100) "9999999") file)))
+         (archive-outcome "tar bad-payload" (arc/tar-unpack (g/flip wire (fx+ payload 60000) 255)))
+         (refused "tar garbage-after-end" (arc/tar-unpack (cat wire (g/pattern 512))))
+         (refused "tar nonzero-end-block" (arc/tar-unpack (g/patch wire (fx- n 100) "x")))
+         (refused "targz bad-crc"
+           (let ((gz (g/must (arc/targz-pack-level (bounds) 6))))
+             (arc/targz-unpack (g/flip gz (fx- (len gz) 8) 1))))
+         (g/checked-refuses "tar-checked bad-checksum"
+           (tar-checked/tar-validate (g/u8 (g/flip wire (fx+ file 148) 1)) 0 n 0 64 4194304 8388608))
+         (g/checked-refuses "tar-checked entry-cap" (tar-checked/tar-validate (g/u8 wire) 0 n 0 2 4194304 8388608)))))
+
+;; Damaged zip. Local and central records repeat the CRC, the sizes and the name, so each copy gets its
+;; own flip: a decoder that trusted only one of them would pass a shared case.
+(def- corrupt-zip () -> str
+  (let* ((entries (bounds))
+         (wire (g/must (arc/zip-pack-opts entries (arc/make-zippackopts (arc/zip-method-stored) 0 "window boundaries"))))
+         (n (len wire)) (eocd (fx- n 39)) (central (bytes-u32-at wire (fx+ eocd 16))))
+    (cat (truncations "zip" wire (list 0 3 4 30 100 (fxshr n 1) (fx- n 40) (fx- n 39) (fx- n 22) (fx- n 1)) arc/zip-unpack)
+         (refused "zip bad-local-signature" (arc/zip-unpack (g/flip wire 0 255)))
+         (refused "zip bad-method" (arc/zip-unpack (g/patch wire 8 (cat (bytes-byte 99) (bytes-byte 0)))))
+         ;; Only the central method is bad here, and the reason matters: without the central check the
+         ;; local header would still refuse this wire as a method mismatch.
+         (refused-exact "zip bad-central-method" "archive: zip unsupported compression method: 99"
+           (arc/zip-unpack (g/patch wire (fx+ central 10) (cat (bytes-byte 99) (bytes-byte 0)))))
+         (refused "zip bad-local-crc" (arc/zip-unpack (g/flip wire 14 1)))
+         (refused "zip bad-local-size" (arc/zip-unpack (g/flip wire 18 255)))
+         (refused "zip bad-name-length" (arc/zip-unpack (g/flip wire 26 255)))
+         (refused "zip mismatched-local-central-name" (arc/zip-unpack (g/patch wire 30 "X")))
+         (refused "zip bad-payload" (arc/zip-unpack (g/flip wire 60000 255)))
+         (refused "zip bad-central-signature" (arc/zip-unpack (g/flip wire central 255)))
+         (refused "zip bad-central-crc" (arc/zip-unpack (g/flip wire (fx+ central 16) 1)))
+         (refused "zip bad-central-size" (arc/zip-unpack (g/flip wire (fx+ central 24) 255)))
+         (refused "zip bad-local-offset" (arc/zip-unpack (g/flip wire (fx+ central 42) 1)))
+         (refused "zip bad-entry-count" (arc/zip-unpack (g/flip (g/flip wire (fx+ eocd 8) 1) (fx+ eocd 10) 1)))
+         (refused "zip bad-central-offset" (arc/zip-unpack (g/flip wire (fx+ eocd 16) 1)))
+         (refused "zip bad-central-length" (arc/zip-unpack (g/flip wire (fx+ eocd 12) 1)))
+         (refused "zip bad-comment-length" (arc/zip-unpack (g/flip wire (fx+ eocd 20) 1)))
+         (refused "zip bad-end-signature" (arc/zip-unpack (g/flip wire eocd 255)))
+         (refused "zip trailing" (arc/zip-unpack (cat wire "x")))
+         (g/checked-refuses "zip-checked bad-central-crc"
+           (zip-checked/zip-validate-archive (g/u8 (g/flip wire (fx+ central 16) 1)) 0 n
+                                             (zip-checked/FLAG-STORED-ONLY) 64 8388608 100000))
+         (g/checked-refuses "zip-checked entry-cap"
+           (zip-checked/zip-validate-archive (g/u8 wire) 0 n (zip-checked/FLAG-STORED-ONLY) 2 8388608 100000)))))
+
+;; Limits and duplicates at the exact edge, for both archives.
+(def- limits () -> str
+  (let* ((entries (list (arc/archive-file "a.bin" (g/pattern 65537)) (arc/archive-file "b.bin" (g/pattern 512))))
+         (tar (g/must (arc/tar-pack entries))) (zip (g/must (arc/zip-pack entries)))
+         (exact (arc/make-archiveunpackopts 2 65537 66049 t))
+         (entry (arc/make-archiveunpackopts 2 65536 66049 t))
+         (total (arc/make-archiveunpackopts 2 65537 66048 t))
+         (count (arc/make-archiveunpackopts 1 65537 66049 t))
+         (twice (list (arc/archive-file "a.bin" "one") (arc/archive-file "a.bin" "two"))))
+    (cat (check-entries "tar at-limits" (g/must (arc/tar-unpack-opts tar exact)) entries)
+         (check-entries "zip at-limits" (g/must (arc/zip-unpack-opts zip exact)) entries)
+         (refused "tar entry-limit" (arc/tar-unpack-opts tar entry))
+         (refused "zip entry-limit" (arc/zip-unpack-opts zip entry))
+         (refused "tar total-limit" (arc/tar-unpack-opts tar total))
+         (refused "zip total-limit" (arc/zip-unpack-opts zip total))
+         (refused "tar count-limit" (arc/tar-unpack-opts tar count))
+         (refused "zip count-limit" (arc/zip-unpack-opts zip count))
+         (refused "tar duplicates" (arc/tar-unpack (g/must (arc/tar-pack twice))))
+         (refused "zip duplicates" (arc/zip-unpack (g/must (arc/zip-pack twice)))))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (g/finish (cat (known) (archives) (corrupt-tar) (corrupt-zip) (limits))))

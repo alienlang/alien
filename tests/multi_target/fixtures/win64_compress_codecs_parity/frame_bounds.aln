@@ -1,0 +1,249 @@
+;;; Zstandard, LZ4 and Snappy frames and blocks past several 64 KiB chunks, with every wire whole.
+
+(import result :as res)
+(import zstd :as zst)
+(import zstd_compress :as zstc)
+(import zstd_checked :as zstd-checked)
+(import lz4 :as lz4)
+(import lz4_checked :as lz4-checked)
+(import compress.snappy :as snap)
+(import snappy_checked :as snap-checked)
+(import codec_show :as g)
+
+;; Checked verdicts for the three framed forms of one payload.
+(def- checked-lines ((name str) (zs str) (lz str) (sn str)) -> str
+  (cat (g/checked-consumes (cat name " zstd-checked") (zstd-checked/zstd-validate (g/u8 zs) 0 (len zs) 0 16777216 4194304 256) (len zs))
+       (g/checked-consumes (cat name " lz4-checked") (lz4-checked/lz4-validate-frame (g/u8 lz) 0 (len lz) 0 4194304 256) (len lz))
+       (g/checked-consumes (cat name " snappy-checked") (snap-checked/snappy-validate (g/u8 sn) 0 (len sn) 0 4194304 256) (len sn))))
+
+;; One payload through every codec. LZ4 uses 64 KiB independent blocks with both checksums, because that
+;; is the framing whose block count changes inside this corpus.
+(def- payload-case ((item (pair str str))) -> str
+  (let* ((name (car item)) (data (cdr item)) (zs (g/must (zstc/compress-level data 3)))
+         (lz (g/must (lz4/lz4-compress-opts-par data 4 t t 1))) (sn (g/must (snap/compress-framed data))))
+    (cat (g/roundtrip (cat "zstd-3 " name) data zs zst/decompress)
+         (g/roundtrip (cat "zstd-19 " name) data (g/must (zstc/compress-level data 19)) zst/decompress)
+         (g/roundtrip (cat "lz4-block " name) data (g/must (lz4/block-compress data)) lz4/block-decompress)
+         (g/roundtrip (cat "lz4-frame " name) data lz lz4/frame-decompress)
+         (g/roundtrip (cat "snappy " name) data (g/must (snap/compress data)) snap/decompress)
+         (g/roundtrip (cat "snappy-framed " name) data sn snap/decompress-framed)
+         (checked-lines name zs lz sn))))
+
+;; Run the payload case over a list.
+(def- cases ((items (list (pair str str)))) -> str
+  (if (null items) "" (cat (payload-case (car items)) (cases (cdr items)))))
+
+;; The reference payload as Zstandard 1.5.5 wrote it at level 3 with its XXH64 content checksum. The
+;; frame came from a stream, so it carries a window descriptor and no content size.
+(def- reference-zstd () -> str
+  (g/unhex (cat "28b52ffd0458f50900d41254686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c61"
+                "7a7920646f672e20000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627"
+                "28292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f5051525354555657"
+                "58595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081828384858687"
+                "88898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7"
+                "b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7"
+                "e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff0300b3ab0000bcf20435cb0e555506acb4336e")))
+
+;; The reference payload as LZ4 1.9.4 wrote it, with 64 KiB blocks and the header, block and content
+;; XXH32 checksums all switched on.
+(def- reference-lz4 () -> str
+  (g/unhex (cat "04224d187440bd42010000ff1e54686520717569636b2062726f776e20666f78206a756d7073206f7665722074686520"
+                "6c617a7920646f672e202d00ffddfff1000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+                "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f"
+                "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f"
+                "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf"
+                "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf"
+                "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffe101ce90313233343536373839a1053b"
+                "1700000000df361233")))
+
+;; The reference payload as libsnappy 1.1.10 wrote its raw block.
+(def- reference-snappy () -> str
+  (g/unhex (cat "8608b054686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f672e20"
+                "fe2d00fe2d00fe2d00fe2d00fe2d00fe2d00fe2d00ba2d00f40501000102030405060708090a0b0c0d0e0f1011121314"
+                "15161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041424344"
+                "45464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f7071727374"
+                "75767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4"
+                "a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4"
+                "d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff5468652071"
+                "75fe1c03fe1c03fe1c036a1c0320313233343536373839")))
+
+;; The libsnappy block in the framing format: the stream identifier, then one compressed chunk whose
+;; length counts the four checksum bytes and whose checksum is the masked CRC-32C of the payload.
+(def- reference-snappy-framed () -> str
+  (cat (g/unhex "ff060000") "sNaPpY" (g/unhex "006b01003067c153") (reference-snappy)))
+
+;; Magics, the exact XXH64, XXH32 and masked CRC-32C check values, and reference wires this library did
+;; not write. A checksum bug shared by an encoder and its decoder still has to face these.
+(def- known () -> str
+  (let* ((framed (g/must (snap/compress-framed ""))) (data (g/reference))
+         (zs (reference-zstd)) (lz (reference-lz4)) (sn (reference-snappy-framed)))
+    (g/verify "zstd magic" (equal (sub (g/must (zstc/compress-level "" 3)) 0 4)
+                                  (cat (bytes-byte 40) (bytes-byte 181) (bytes-byte 47) (bytes-byte 253))))
+    (g/verify "lz4 magic" (equal (sub (g/must (lz4/lz4-compress-opts-par "" 4 t t 1)) 0 4)
+                                 (cat (bytes-byte 4) (bytes-byte 34) (bytes-byte 77) (bytes-byte 24))))
+    (g/verify "snappy stream identifier"
+      (equal framed (cat (bytes-byte 255) (bytes-byte 6) (g/repeat-byte 2 0) "sNaPpY")))
+    ;; The empty and 123456789 answers are the published xxHash and CRC-32C examples, and the payload
+    ;; answers are the checksums the reference tools stored in the wires above.
+    (g/verify "xxh64 empty" (= (zst/xxh64 "") 17241709254077376921))
+    (g/verify "xxh64 of 123456789" (= (zst/xxh64 "123456789") 10139926970967174787))
+    (g/verify "xxh64 of the reference payload" (= (zst/xxh64 data) 13363072100834981036))
+    (g/verify "xxh32 empty" (fx= (lz4/xxh32 "") 46947589))
+    (g/verify "xxh32 of 123456789" (fx= (lz4/xxh32 "123456789") 2474356071))
+    (g/verify "xxh32 of the reference payload" (fx= (lz4/xxh32 data) 856831711))
+    (g/verify "crc32c of 123456789" (fx= (snap-checked/snappy-crc32c (g/u8 "123456789") 0 9) 3808858755))
+    (g/verify "snappy mask of 123456789" (fx= (snap-checked/snappy-mask-crc32c 3808858755) 3347755237))
+    (g/verify "crc32c of the reference payload"
+      (fx= (snap-checked/snappy-crc32c (g/u8 data) 0 (len data)) 1043093663))
+    (g/verify "snappy mask of the reference payload" (fx= (snap-checked/snappy-mask-crc32c 1043093663) 1405183792))
+    (cat (g/line "crc32c-123456789" (snap-checked/snappy-crc32c (g/u8 "123456789") 0 9))
+         (g/line "xxh64-empty" (zst/xxh64 "")) (g/line "xxh32-empty" (lz4/xxh32 ""))
+         (g/exact "zstd reference" (g/must (zst/decompress zs)) data)
+         (g/exact "lz4 reference" (g/must (lz4/frame-decompress lz)) data)
+         (g/exact "snappy reference" (g/must (snap/decompress (reference-snappy))) data)
+         (g/exact "snappy framed reference" (g/must (snap/decompress-framed sn)) data)
+         (checked-lines "reference" zs lz sn))))
+
+;; Little-endian 32-bit word, for hand-built skippable frames.
+(def- u32 ((v i64)) -> str (bytes-u32 v))
+
+;; A skippable frame carrying data, in the form Zstandard and LZ4 share.
+(def- skippable ((data str)) -> str (cat (u32 407710288) (u32 (len data)) data))
+
+;; The committed frame of a compression context.
+(def- cctx-wire ((c &u8-vec)) -> str
+  (progn (g/verify "cctx error" (equal (zstc/cctx-err c) ""))
+         (bytes-from-tvec (zstc/cctx-output c) 0 (zstc/cctx-compressed-len c))))
+
+;; Context reuse, concatenated and skippable frames, and thread counts. Reuse runs a megabyte, then an
+;; empty payload, then noise through one context, so state sized for the first frame has to shrink and
+;; grow again without leaking a byte of it into the next.
+(def- reused () -> str
+  (let* ((big (g/pattern 1048583)) (noise (g/noise 11 131077))
+         ((c0 zstc/CCtx) (zstc/make-cctx 3))
+         ((c1 zstc/CCtx) (zstc/compress-into-cctx! c0 big 0 (len big) 3)) (w1 (cctx-wire c1))
+         ((c2 zstc/CCtx) (zstc/compress-into-cctx-checksum! c1 "" 0 0 3 nil)) (w2 (cctx-wire c2))
+         ((c3 zstc/CCtx) (zstc/compress-into-cctx! c2 noise 0 (len noise) 19)) (w3 (cctx-wire c3))
+         (zs (cat (skippable (g/pattern 70000)) (g/must (zstc/compress-level big 3))
+                  (g/must (zstc/compress-level "" 3)) (skippable "") (g/must (zstc/compress-level noise 3))))
+         (lz (cat (skippable (g/pattern 70000)) (g/must (lz4/lz4-compress-opts-par big 4 t t 1))
+                  (g/must (lz4/lz4-compress-opts-par noise 7 nil nil 1))))
+         (threads (g/must (lz4/lz4-compress-opts-par big 4 t t 4))))
+    (g/verify "cctx first equals one-shot" (equal w1 (g/must (zstc/compress-level big 3))))
+    (g/verify "zstd concatenated payload" (equal (g/must (zst/decompress zs)) (cat big noise)))
+    (g/verify "lz4 concatenated payload" (equal (g/must (lz4/frame-decompress lz)) (cat big noise)))
+    (g/verify "snappy threads agree" (equal (g/must (snap/compress-framed-par big 4)) (g/must (snap/compress-framed big))))
+    (g/verify "lz4 threads agree" (equal threads (g/must (lz4/lz4-compress-opts-par big 4 t t 1))))
+    (cat (g/roundtrip "zstd-cctx-big" big w1 zst/decompress)
+         (g/roundtrip "zstd-cctx-empty-no-checksum" "" w2 zst/decompress)
+         (g/roundtrip "zstd-cctx-noise-19" noise w3 zst/decompress)
+         (g/exact "zstd-concatenated-skippable" (g/must (zst/decompress zs)) (cat big noise))
+         (g/exact "lz4-concatenated-skippable" (g/must (lz4/frame-decompress lz)) (cat big noise))
+         (g/line "lz4-four-threads" (g/digest threads))
+         (g/line "snappy-four-threads" (g/digest (g/must (snap/compress-framed-par big 4)))))))
+
+;; Cuts through the magic, the descriptor, the body and the trailer.
+(def- cuts ((wire str)) -> (list i64)
+  (let ((n (len wire))) (list 0 1 3 4 5 8 12 16 (fxshr n 2) (fxshr n 1) (fx- n 5) (fx- n 4) (fx- n 1))))
+
+;; Damaged Zstandard. The content checksum covers the payload, so body damage has to fail, while the
+;; same damage in a frame written without one records whichever exact answer the decoder gives.
+(def- corrupt-zstd () -> str
+  (let* ((data (g/pattern 200003)) (wire (g/must (zstc/compress-level data 3))) (n (len wire))
+         ((c0 zstc/CCtx) (zstc/make-cctx 3))
+         ((c1 zstc/CCtx) (zstc/compress-into-cctx-checksum! c0 data 0 (len data) 3 nil)) (bare (cctx-wire c1))
+         ;; A megabyte is past one segment, so byte 5 of this frame really is its window descriptor.
+         (windowed (g/must (zstc/compress-level (g/pattern 1048583) 3))))
+    (g/verify "the window case carries a window descriptor" (fx= (fxand (byte windowed 4) 32) 0))
+    (cat (g/truncations "zstd" wire (cuts wire) zst/decompress)
+         (g/rejected "zstd bad-magic" (zst/decompress (g/flip wire 0 255)))
+         (g/rejected "zstd bad-magic-high" (zst/decompress (g/flip wire 3 1)))
+         (g/rejected "zstd bad-descriptor" (zst/decompress (g/flip wire 4 255)))
+         (g/rejected "zstd bad-content-size" (zst/decompress (g/flip wire 5 255)))
+         ;; 255 is the largest window descriptor there is, and the window it declares is far past the cap.
+         (g/rejected "zstd bad-window" (zst/decompress (g/patch windowed 5 (bytes-byte 255))))
+         (g/rejected "zstd bad-body" (zst/decompress (g/flip wire (fxshr n 1) 1)))
+         (g/rejected "zstd bad-checksum" (zst/decompress (g/flip wire (fx- n 4) 1)))
+         (g/rejected "zstd bad-checksum-high" (zst/decompress (g/flip wire (fx- n 1) 128)))
+         (g/rejected "zstd trailing" (zst/decompress (cat wire (bytes-byte 0))))
+         (g/rejected "zstd truncated-skippable" (zst/decompress (sub (cat (skippable (g/pattern 70000)) wire) 0 40000)))
+         (g/outcome "zstd bare-bad-body" (zst/decompress (g/flip bare (fxshr (len bare) 1) 1)) data)
+         (g/rejected "zstd output-limit" (zst/decompress-limits wire 200002 8388608))
+         (g/exact "zstd at-limit" (g/must (zst/decompress-limits wire 200003 8388608)) data)
+         (g/checked-refuses "zstd-checked bad-magic" (zstd-checked/zstd-validate (g/u8 (g/flip wire 0 255)) 0 n 0 16777216 4194304 256))
+         (g/checked-refuses "zstd-checked cut" (zstd-checked/zstd-validate (g/u8 (sub wire 0 (fx- n 1))) 0 (fx- n 1) 0 16777216 4194304 256))
+         (g/checked-refuses "zstd-checked block-cap" (zstd-checked/zstd-validate (g/u8 wire) 0 n 0 16777216 4194304 1))
+         (g/checked-refuses "zstd-checked bad-window"
+           (zstd-checked/zstd-validate (g/u8 (g/patch windowed 5 (bytes-byte 255))) 0 (len windowed) 0 16777216 4194304 256)))))
+
+;; Damaged LZ4. The frame carries a header checksum, a block checksum and a content checksum, and each
+;; one gets its own flip, because a decoder that checked only the last would still pass the others here
+;; if they shared a case. A raw block has no checksum at all, so its body damage records the answer.
+(def- corrupt-lz4 () -> str
+  (let* ((data (g/pattern 200003)) (wire (g/must (lz4/lz4-compress-opts-par data 4 t t 1))) (n (len wire))
+         (block (g/must (lz4/block-compress data)))
+         ;; 4 magic + 10 descriptor + 1 header checksum, then 4 block size.
+         (body 19) (first (bytes-u32-at wire 15)))
+    (cat (g/truncations "lz4-frame" wire (cuts wire) lz4/frame-decompress)
+         (g/rejected "lz4 bad-magic" (lz4/frame-decompress (g/flip wire 0 255)))
+         (g/rejected "lz4 bad-version" (lz4/frame-decompress (g/flip wire 4 192)))
+         (g/rejected "lz4 bad-block-size-id" (lz4/frame-decompress (g/patch wire 5 (bytes-byte 48))))
+         (let* ((sized (g/flip wire 6 1))
+                (hc (fxand (fxshr (lz4/xxh32 (sub sized 4 14)) 8) 255)))
+           ;; Repair the header checksum, or this would only repeat the header case below.
+           (g/rejected "lz4 bad-content-size" (lz4/frame-decompress (g/patch sized 14 (bytes-byte hc)))))
+         (g/rejected "lz4 bad-header-checksum" (lz4/frame-decompress (g/flip wire 14 1)))
+         (g/rejected "lz4 bad-block-size" (lz4/frame-decompress (g/flip wire 18 128)))
+         (g/rejected "lz4 bad-body" (lz4/frame-decompress (g/flip wire (fx+ body 10) 1)))
+         (g/rejected "lz4 bad-block-checksum"
+           (lz4/frame-decompress (g/flip wire (fx+ body (fxand first 2147483647)) 1)))
+         (g/rejected "lz4 bad-end-mark" (lz4/frame-decompress (g/flip wire (fx- n 8) 1)))
+         (g/rejected "lz4 bad-content-checksum" (lz4/frame-decompress (g/flip wire (fx- n 4) 1)))
+         (g/rejected "lz4 trailing" (lz4/frame-decompress (cat wire (bytes-byte 0))))
+         (g/rejected "lz4 truncated-skippable" (lz4/frame-decompress (sub (cat (skippable (g/pattern 70000)) wire) 0 40000)))
+         (g/rejected "lz4 output-limit" (lz4/frame-decompress-limit wire 200002))
+         (g/exact "lz4 at-limit" (g/must (lz4/frame-decompress-limit wire 200003)) data)
+         (g/truncations "lz4-block" block (cuts block) lz4/block-decompress)
+         (g/outcome "lz4-block bad-body" (lz4/block-decompress (g/flip block (fxshr (len block) 1) 1)) data)
+         (g/rejected "lz4-block zero-offset"
+           (lz4/block-decompress (cat (bytes-byte 64) "abcd" (g/repeat-byte 2 0) (bytes-byte 0))))
+         (g/rejected "lz4-block offset-before-start"
+           (lz4/block-decompress (cat (bytes-byte 64) "abcd" (bytes-byte 200) (bytes-byte 0) (bytes-byte 0))))
+         (g/checked-refuses "lz4-checked bad-header-checksum"
+           (lz4-checked/lz4-validate-frame (g/u8 (g/flip wire 14 1)) 0 n 0 4194304 256))
+         (g/checked-refuses "lz4-checked cut" (lz4-checked/lz4-validate-frame (g/u8 (sub wire 0 (fx- n 1))) 0 (fx- n 1) 0 4194304 256))
+         (g/checked-refuses "lz4-checked block-cap" (lz4-checked/lz4-validate-frame (g/u8 wire) 0 n 0 4194304 1)))))
+
+;; Damaged Snappy. Each framed chunk carries a masked CRC-32C, and the stream identifier and chunk
+;; lengths get their own damage, while raw Snappy again records what body damage decodes to.
+(def- corrupt-snappy () -> str
+  (let* ((data (g/pattern 200003)) (wire (g/must (snap/compress-framed data))) (n (len wire))
+         (raw (g/must (snap/compress data))))
+    (cat (g/truncations "snappy-framed" wire (cuts wire) snap/decompress-framed)
+         (g/rejected "snappy bad-identifier" (snap/decompress-framed (g/flip wire 4 1)))
+         (g/rejected "snappy bad-identifier-type" (snap/decompress-framed (g/patch wire 0 (bytes-byte 0))))
+         (g/rejected "snappy bad-chunk-length" (snap/decompress-framed (g/flip wire 13 255)))
+         (g/rejected "snappy bad-crc" (snap/decompress-framed (g/flip wire 14 1)))
+         (g/rejected "snappy bad-body" (snap/decompress-framed (g/flip wire (fxshr n 1) 1)))
+         (g/rejected "snappy bad-last-byte" (snap/decompress-framed (g/flip wire (fx- n 1) 255)))
+         (g/rejected "snappy trailing" (snap/decompress-framed (cat wire (bytes-byte 0))))
+         (g/rejected "snappy output-limit" (snap/decompress-framed-limit wire 200002))
+         (g/exact "snappy at-limit" (g/must (snap/decompress-framed-limit wire 200003)) data)
+         (g/truncations "snappy" raw (cuts raw) snap/decompress)
+         (g/outcome "snappy raw-bad-body" (snap/decompress (g/flip raw (fxshr (len raw) 1) 1)) data)
+         (g/rejected "snappy raw-bad-varint" (snap/decompress (cat (g/repeat-byte 10 255) raw)))
+         ;; Eight bytes out: a four-byte literal, then a four-byte copy 200 bytes back, before the start.
+         (g/rejected "snappy raw-offset-before-start"
+           (snap/decompress (cat (bytes-byte 8) (bytes-byte 12) "abcd" (bytes-byte 1) (bytes-byte 200))))
+         (let* ((size (snap-checked/snappy-encode-frame-size 70001))
+                (stored (bytes-from-tvec (snap-checked/snappy-encode-frame-into (g/u8 (g/noise 3 70001)) 0 70001 (u8-vec-make size 0) 0) 0 size)))
+           ;; The checked validator verifies a CRC only for an uncompressed chunk under flag 2, so it
+           ;; gets its own canonical frame here while the decoder above checks every compressed one.
+           (cat (g/checked-consumes "snappy-checked stored" (snap-checked/snappy-validate (g/u8 stored) 0 size 2 4194304 256) size)
+                (g/checked-refuses "snappy-checked stored-bad-crc" (snap-checked/snappy-validate (g/u8 (g/flip stored 14 1)) 0 size 2 4194304 256))))
+         (g/checked-refuses "snappy-checked cut" (snap-checked/snappy-validate (g/u8 (sub wire 0 (fx- n 1))) 0 (fx- n 1) 0 4194304 256))
+         (g/checked-refuses "snappy-checked chunk-cap" (snap-checked/snappy-validate (g/u8 wire) 0 n 0 4194304 1)))))
+
+(def xa-cli-main () -> i64 (!io !exec !actors)
+  (g/finish (cat (known) (cases (g/core)) (cases (g/large)) (reused)
+                 (corrupt-zstd) (corrupt-lz4) (corrupt-snappy))))
