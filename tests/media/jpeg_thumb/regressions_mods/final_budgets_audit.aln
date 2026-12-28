@@ -5,7 +5,7 @@
   (import jpeg :as jpg)
   (import jpeg_color :as jcol)
   (import jpeg_thumb :as jth)
-  (import jpeg_thumb.jpeg_seg_helpers :only (unwrap-ok rep-byte bytes-of
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok rep-byte bytes-of
                                              jpg-sof jpg-sos jpg-dri jpg-std-hdr))
   (import jpeg_thumb.fixtures :only (check-all! check-work-errs! run-cases!))
   (import jpeg_thumb.parity :only (build-prog-dcref-gray))
@@ -65,6 +65,25 @@
              (jpg-sos '(1 2 0 0 63 0)) (bytes-of '(0 255 208 0))
              (jpg-sos '(1 3 0 0 63 0)) (bytes-of '(0 255 208 0 255 217))))))
 
+  ;; Asserts exact work with decoders sd: clean costs w and raw costs added more, both fail one unit short, and the images match.
+  (def- check-exact-added-work ((sd jth/ScaledDecoders) (raw str) (clean str) (sc i64) (lim img/ImageLimits)
+                                (w i64) (added i64) (tag str)) -> i64 (!io)
+    (let* ((run (lambda ((j str) (max-work i64)) (jth/jpeg-decode-scaled-work-with sd j sc lim nil max-work)))
+           (im-clean (car (unwrap-ok (run clean w) (cat tag " clean at exact cost"))))
+           (im-raw (car (unwrap-ok (run raw (fx+ w added)) (cat tag " added bytes at exact cost")))))
+      (check-work-errs!
+        ((run clean (fx- w 1)) (cat tag " clean one unit short"))
+        ((run raw w) (cat tag " added bytes at clean cost"))
+        ((run raw (fx- (fx+ w added) 1)) (cat tag " added bytes one unit short")))
+      (check (img/image-equal? im-clean im-raw) (cat tag " exact parity"))))
+
+  ;; Checks the decoders of this host at its own cost, then the portable decoders, so a SIMD host also guards the portable cost.
+  (def- check-added-work-by-path ((raw str) (clean str) (sc i64) (lim img/ImageLimits)
+                                  (simd-w i64) (portable-w i64) (added i64) (tag str)) -> i64 (!io)
+    (let ((hw (jcol/prog-idct-r5-hw-ok?)) (t1 (cat tag " s" (str sc))))
+      (check-exact-added-work (jth/r5-decoders) raw clean sc lim (if hw simd-w portable-w) added (cat t1 (if hw " simd" " no-simd")))
+      (check-exact-added-work (jth/portable-decoders) raw clean sc lim portable-w added (cat t1 " portable"))))
+
   ;; Seals Wave M1C 3-LLM audit findings: non-8 prog-r5 budget bypass (#1), marker-loop DRI bypass (#2), and DC 2B double-charge (#4).
   (def test-m1c-audit-seal-regressions () -> i64 (!io)
     (let* ((lim (img/image-default-limits))
@@ -82,17 +101,26 @@
            (b422-1c-clean (build-base422-dri-junk 0 nil)) (b422-1c-junk (build-base422-dri-junk 200000 nil))
            ;; Finding #4: exact 3-DC-scan grayscale refinement budget (no 2-byte terminal marker double-charge).
            (jg0 (build-prog-dcref-gray 0 (jpg-sos '(1 1 0 1 63 0)) (bytes-of '(190 255 0 15 255 255)) (bytes-of '(255 217)))))
-      ;; Clean files cost 6,006 to 21,778 and stay under each tight budget. Files with added bytes cost 119,051 or more.
+      ;; At 1/2 and 1/4 the cost depends on the SIMD IDCT. With it (ALIEN_NO_HW_MEDIA unset or 3) the probe and the whole-frame
+      ;; decoder charge. Without it (1 or 2, or no kernel) the header walk of the declined SIMD attempt is charged too, with 2,336 per
+      ;; Huffman table, and rows price each scan by its blocks and bytes. Each FF fill byte costs one unit on both paths.
+      ;; Clean work, SIMD / portable: 1a 21,778 / 25,960 at 1/2 and 21,634 / 25,816 at 1/4 (50 / 53 markers);
+      ;; 1b 19,195 / 23,364 at 1/2 and 19,051 / 23,220 at 1/4 (31 / 35 markers).
+      (let ((fee (jpg/jpeg-marker-work)))
+        (run-cases! check-added-work-by-path
+          (dc42-ff dc42-clean 2 lim (fx+ 8978 (fx* 50 fee)) (fx+ 12392 (fx* 53 fee)) 168000 "audit1a 42dc-ff")
+          (dc42-ff dc42-clean 4 lim (fx+ 8834 (fx* 50 fee)) (fx+ 12248 (fx* 53 fee)) 168000 "audit1a 42dc-ff")
+          (ac20-ff ac20-clean 2 lim (fx+ 11259 (fx* 31 fee)) (fx+ 14404 (fx* 35 fee)) 100000 "audit1b 20ac-ff")
+          (ac20-ff ac20-clean 4 lim (fx+ 11115 (fx* 31 fee)) (fx+ 14260 (fx* 35 fee)) 100000 "audit1b 20ac-ff")))
+      ;; These cost the same on every path. Clean: 6,006 (2a DC), 9,298 (2a AC), 8,866 (2b) and 10,124 (2b, one component per scan).
+      ;; The added bytes bring each to 208,866 or more.
       (run-cases! check-added-work-err
-        (dc42-ff dc42-clean 2 lim 25000 500000 "audit1a 42dc-ff")
-        (dc42-ff dc42-clean 4 lim 25000 500000 "audit1a 42dc-ff")
-        (ac20-ff ac20-clean 2 lim 25000 500000 "audit1b 20ac-ff")
-        (ac20-ff ac20-clean 4 lim 25000 500000 "audit1b 20ac-ff")
         (p420-dri-ff p420-dri-clean 8 lim 7000 10000000 "audit2a p420-dri-ff")
         (p420-dri-00 p420-dri-clean 8 lim 7000 10000000 "audit2a p420-dri-00")
         (p420-ac-dri-00 p420-ac-dri-clean 8 lim 15000 10000000 "audit2a p420-ac-dri-00")
         (b422-junk b422-clean 8 lim 15000 500000 "audit2b b422-dri-junk")
         (b422-1c-junk b422-1c-clean 8 lim 15000 500000 "audit2b b422-1c-dri-junk"))
+      ;; The clean files cost at most 20,640 here, without the probe.
       (if (jcol/prog-idct-r5-hw-ok?)
         (check-work-errs!
           ((jpg/jpeg-decode-prog-scaled-r5 dc42-ff 2 lim 25000) "audit1a direct s2 @25000")
