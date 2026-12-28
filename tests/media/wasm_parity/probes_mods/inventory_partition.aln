@@ -3,9 +3,11 @@
 (module wasm_parity.probes_mods.inventory_partition
   (export filter-probes probe-partition-check)
 
-  ;; The pinned inventory of promoted probe tags, in (promoted-probes) order. Adding, dropping, renaming or
-  ;; duplicating a probe must update this list in the same change, or the partition check fails before any
-  ;; compile: a partition built only from the current list would happily cover 36 or 38 probes.
+  ;; The pinned inventory of promoted probe tags, in (promoted-probes) order. Adding, removing, renaming or
+  ;; reordering a probe must update this list in the same change, AND wasm-a-inventory below when the ordered tag
+  ;; list of wasm-a changes: the split alternates by index, so one added, removed or moved probe can swap the side
+  ;; of every probe after it, while two wasm-b probes trading places leave wasm-a as it was. Otherwise the partition
+  ;; check fails before any compile: a partition built only from the current list would happily cover 38 or 40 probes.
   (def- probe-inventory () -> (list str)
     (list "png_geom" "png_unfilter" "png_zlib" "png_filter" "png" "webp_lossless" "webp_w7_parity" "webp_w7_soak"
           "webp_w9_encode" "deflate_w4_parity" "webp_w8_vp8_parity" "deflate_stream" "jpeg_decode" "jpeg_encode"
@@ -23,16 +25,24 @@
           "w11_decode_splits" "w11_media_exif" "w11_webp_vp8_enc_bool" "w12_webp_anim_enc" "w12_media_tile"
           "w13_jpeg_thumb" "w15_webp_rows"))
 
-  ;; True when xs has no duplicate.
-  (def- unique-strs? ((xs (list str))) -> bool
-    (cond ((null xs) t) ((member (car xs) (cdr xs)) nil) (t (unique-strs? (cdr xs)))))
+  ;; The first tag of xs in quotes, or a marker when the list has ended.
+  (def- head-tag ((xs (list str))) -> str
+    (if (null xs) "end of list" (cat "\"" (car xs) "\"")))
 
-  ;; True when xs and ys hold the same strings in the same order.
-  (def- strs-equal? ((xs (list str)) (ys (list str))) -> bool
-    (cond ((and (null xs) (null ys)) t)
-          ((or (null xs) (null ys)) nil)
-          ((equal (car xs) (car ys)) (strs-equal? (cdr xs) (cdr ys)))
-          (t nil)))
+  ;; The first tag of xs that occurs again later in xs, in quotes, or "" when every tag is unique.
+  (def- first-dup-tag ((xs (list str))) -> str
+    (cond ((null xs) "") ((member (car xs) (cdr xs)) (head-tag xs)) (t (first-dup-tag (cdr xs)))))
+
+  ;; The first tag of want that xs lacks, in quotes, or "" when xs holds them all.
+  (def- first-missing-tag ((want (list str)) (xs (list str))) -> str
+    (cond ((null want) "") ((member (car want) xs) (first-missing-tag (cdr want) xs)) (t (head-tag want))))
+
+  ;; Where got first departs from want, counting from index i, or "" when both hold the same tags in the same order.
+  (def- first-tag-diff ((want (list str)) (got (list str)) (i i64)) -> str
+    (cond ((and (null want) (null got)) "")
+          ((and (not (null want)) (not (null got)) (equal (car want) (car got)))
+           (first-tag-diff (cdr want) (cdr got) (fx+ i 1)))
+          (t (cat "first difference at index " (str i) ": pinned " (head-tag want) ", got " (head-tag got)))))
 
   ;; Tags of probes ps, in order.
   (def- probe-tags ((ps (list (list str)))) -> (list str)
@@ -58,24 +68,36 @@
           (cons (car ps) acc)
           acc))))
 
-  ;; True when some probe of ps carries tag.
-  (def- probe-tag? ((ps (list (list str))) (tag str)) -> bool
-    (cond ((null ps) nil) ((equal (nth 0 (car ps)) tag) t) (t (probe-tag? (cdr ps) tag))))
+  ;; Prints one partition failure and returns 1, or returns 0 when detail is "" because the predicate holds.
+  (def- partition-fail ((what str) (detail str)) -> i64 !io
+    (if (equal detail "") 0 (progn (print (cat "[FAIL] wasm32 probe partition: " what ": " detail)) 1)))
+
+  ;; "" when wasm-a and wasm-b together hold as many probes as the pinned inventory, else the three counts.
+  (def- count-diff ((na i64) (nb i64) (want i64)) -> str
+    (if (fx= (fx+ na nb) want) ""
+      (cat "wasm-a=" (str na) " + wasm-b=" (str nb) " = " (str (fx+ na nb)) " probes, pinned " (str want))))
 
   ;; 0 when the probes are exactly the pinned inventory with unique tags, wasm-a holds exactly its pinned tags,
   ;; wasm-a and wasm-b cover the inventory exactly once between them, and wasm-a holds the whole isolation trio; else
-  ;; 1 after printing why. This runs before any compile in every selection, and a failure stops the run.
+  ;; 1 after printing one line for each predicate that fails, because one bad probe often breaks several and the
+  ;; first line alone could hide the cause. This runs before any compile in every selection, and a failure stops the run.
+  ;; The trio is spelled out here, not read from isolation-tags, because jpeg_mods/isolation.aln opens artifacts by
+  ;; these exact names: a rename that also edits isolation-tags and both inventories must still fail.
   (def probe-partition-check ((ps (list (list str)))) -> i64 !io
-    (let* ((a (filter-probes ps 0 "wasm-a" nil))
-           (b (filter-probes ps 0 "wasm-b" nil))
-           (ok (and (strs-equal? (probe-tags ps) (probe-inventory))
-                    (unique-strs? (probe-tags ps))
-                    (strs-equal? (probe-tags a) (wasm-a-inventory))
-                    (unique-strs? (append (probe-tags a) (probe-tags b)))
-                    (fx= (fx+ (length a) (length b)) (length (probe-inventory)))
-                    (probe-tag? a "jpeg_decode") (probe-tag? a "jpeg_encode") (probe-tag? a "media_decode"))))
-      (if ok
+    (let* ((tags (probe-tags ps))
+           (a (probe-tags (filter-probes ps 0 "wasm-a" nil)))
+           (b (probe-tags (filter-probes ps 0 "wasm-b" nil)))
+           (f-inv (partition-fail "inventory mismatch" (first-tag-diff (probe-inventory) tags 0)))
+           (f-dup (partition-fail "duplicate tag in the probe list" (first-dup-tag tags)))
+           (f-both (if (fx= f-dup 0)
+                     (partition-fail "duplicate tag in combined wasm-a and wasm-b output" (first-dup-tag (append a b)))
+                     0))
+           (f-split (partition-fail "wasm-a split mismatch" (first-tag-diff (wasm-a-inventory) a 0)))
+           (f-count (partition-fail "count mismatch" (count-diff (length a) (length b) (length (probe-inventory)))))
+           (f-trio (partition-fail "isolation trio member missing from wasm-a"
+                     (first-missing-tag (list "jpeg_decode" "jpeg_encode" "media_decode") a))))
+      (if (fx= (fx+ (fx+ f-inv (fx+ f-dup f-both)) (fx+ f-split (fx+ f-count f-trio))) 0)
         (progn (print (cat "[PASS] wasm32 probe partition: wasm-a=" (str (length a)) " wasm-b=" (str (length b))
                            " of " (str (length ps)) " probes, isolation trio together")) 0)
-        (progn (print "[FAIL] wasm32 probe partition: the probes are not the pinned inventory and wasm-a split covered exactly once, isolation trio together") 1))))
+        1)))
 )
