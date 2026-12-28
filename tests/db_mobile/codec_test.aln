@@ -379,6 +379,52 @@
          (bind (_ ok3) (cd/read-i61 "12345678" 1) (not ok3)) (bind (_ ok4) (cd/read-i61 "12345678" fxmax) (not ok4))
          (bind (v5 ok5) (cd/read-i61 (cat (bytes-u32 42) (bytes-u32 0)) 0) (and ok5 (fx= v5 42))))))
 
+;; Local table with a unique unordered index before a plain ordered one.
+(def- mk-indexed-tbl () -> val/MobileTable
+  (let* ((mt (mk-local-tbl 1 "notes")) (lims (val/mobiletable-limits mt))
+         (cols (dbt/tableschema-cols (val/mobiletable-schema mt)))
+         (u (dbt/make-indexdef "u_note" "note" nil)) (o (dbt/make-indexdef "o_score" "score" t))
+         (sch (dbt/make-tableschema 1 "notes" 1 "id" cols (list u o) 'local))
+         (mis (list (val/make-mobileindex u t 1) (val/make-mobileindex o nil 2))))
+    (val/make-mobiletable sch (val/mobiletable-col-ids mt) lims (val/SyncLocal) mis 0)))
+
+;; Group 7: single-site faults of codec.aln that no other group sees: the frame size of each value
+;; kind, a first primary key at or below zero, and schema flags that every re-encoding loses alike.
+(def- g-mutation-gaps () -> bool
+  (let* ((cafe (cat "caf" (bytes-byte 195) (bytes-byte 169)))
+         (row (dbt/make-dbrow 7 (vec (dbt/DbInt 7) (dbt/DbNull) (dbt/DbReal 1.5) (dbt/DbBool t)
+                                     (dbt/DbText cafe) (dbt/DbBytes "raw"))))
+         (ops (list (cd/OpPut 1 row) (cd/OpDel 1 9))) (admw (ok-str (cd/admw-encode ops)))
+         (mt (mk-indexed-tbl)) (adsc (ok-str (cd/adsc-encode 1 (list mt))))
+         (synced (ok-str (cd/adsc-encode 1 (list (mk-synced-tbl 1 "notes" (val/SyncCell) 'cell)))))
+         (ckpt (lambda ((rows (list dbt/DbRow))) -> (res/Result str cd/CodecErr)
+                 (cd/adrs-encode synced (list (cd/make-adrstablerows 1 rows)))))
+         (below (mk-row2 -5 "below")) (zero (mk-row2 0 "zero")) (above (mk-row2 7 "above")))
+    (and ;; A frame with every value kind matches the generic encoder at its exact size limit.
+         ;; A limit one byte lower refuses it.
+         (ok-with (lg/adml-frame-encode "SALT0001" (lg/ADML-OP-WRITE) 7 admw)
+           (lambda (want)
+             (and (ok-with (cd/adml-write-frame-encode "SALT0001" 7 ops (len want))
+                    (lambda (got) (equal got want)))
+                  (err= (cd/adml-write-frame-encode "SALT0001" 7 ops (fx- (len want) 1)) 1))))
+         (ok-with (cd/admw-decode admw) (lambda (dec) (equal (ok-str (cd/admw-encode dec)) admw)))
+         ;; The first key of a table has no predecessor, so it may be zero or less. Later keys ascend.
+         (all-of (list (list below zero above) (list zero above))
+           (lambda (rows)
+             (ok-with (ckpt rows)
+               (lambda (raw)
+                 (ok-with (cd/adrs-decode raw)
+                   (lambda (p)
+                     (equal (cd/adrspayload-table-rows p)
+                            (list (cd/make-adrstablerows 1 rows)))))))))
+         (all-of (list (list zero below) (list zero zero)) (lambda (rows) (err= (ckpt rows) 1)))
+         ;; The decoded table equals its source, flags and index order included. The last index ends
+         ;; with its unique byte and a u32 version. A unique byte of 2 is refused.
+         (ok-with (cd/adsc-decode adsc)
+           (lambda (p) (cd/mt-exact-eq-p mt (car (cd/adscpayload-tables p)))))
+         (err= (cd/adsc-decode (set-b adsc (fx- (len adsc) 5) 2)) 3))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
-  (run-groups (list g-adsc g-admw g-admm-adrs g-fast-val-and-chunks g-bounds-wrap-guards g-admm-header-boundaries) 1))
+  (run-groups (list g-adsc g-admw g-admm-adrs g-fast-val-and-chunks g-bounds-wrap-guards
+                    g-admm-header-boundaries g-mutation-gaps) 1))

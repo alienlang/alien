@@ -400,9 +400,11 @@
     (cond ((null ds) (sorted acc)) ((eq (def-visible (car ds)) want) (wrong-visibility (cdr ds) want o acc))
           (t (wrong-visibility (cdr ds) want o (cons (cat o ": " (def-name (car ds)) (if want " is hidden" " is visible")) acc)))))
 
-  ;; Platform duties of adm_core.c on Apple that nothing else has taken over: the functions of adm_apple_hooks.h (hooks) and the
-  ;; call of adm_codec_s_cpu, without which the codec never uses the CRC32C instructions. objs are the objects of the build
-  ;; for tgt and c-texts the texts of adapter-sources. Only code that is sure to be compiled for tgt counts. The call must be
+  ;; Platform duties on Apple that neither objs nor c-texts fulfill: the functions of
+  ;; adm_apple_hooks.h (hooks) and the call of adm_codec_s_cpu, without which the codec never uses
+  ;; the CRC32C instructions. Their home is adm_store_posix.c. adm_core.c stays until a real Apple
+  ;; build and start test clears its removal. objs are the objects of the build for tgt and c-texts
+  ;; the texts of adapter-sources. Only code sure to be compiled for tgt counts. The call must be
   ;; in the body of a function whose definition has __attribute__((constructor)), because only that runs before the first
   ;; use of the codec. An object that needs adm_codec_s_cpu doesn't show when it calls it, so it doesn't count. No gap means
   ;; that a constructor with the call was found, and not that it runs: only a start test on Apple shows that.
