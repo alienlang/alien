@@ -20,6 +20,7 @@
     "tests/touch_kit/test_forms_list.aln"
     "tests/touch_kit/test_bundle_admission.aln"
     "tests/touch_kit/test_device_caps.aln"
+    "tests/touch_kit/ios/test_touch_kit_ios.aln"
     "tests/touch_kit/test_data_outbox.aln"
     "tests/touch_kit/test_map_canvas.aln"
     "tests/touch_kit/test_tile_cache.aln"
@@ -36,9 +37,10 @@
          (r (sh/exec-cmd (list "mktemp" "-d" "--" tpl) "")))
     (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
 
-;; Seconds a suite may run: the Lean mutant gate checks proofs, and zero-bloat may build all baseline tools on one core.
+;; Seconds a suite may run: the Lean mutant gate checks proofs, zero-bloat may build all baseline tools on one core, and the iOS suite
+;; builds and runs the Kit once for each planted fault.
 (def- suite-timeout ((path str)) -> i64
-  (cond ((s/ends-with path "_lean_mutants_test.aln") 600) ((s/ends-with path "/test_zero_bloat.aln") 900) (t 300)))
+  (cond ((s/ends-with path "_lean_mutants_test.aln") 600) ((s/ends-with path "/test_zero_bloat.aln") 900) ((s/ends-with path "/test_touch_kit_ios.aln") 900) (t 300)))
 
 ;; Represent preflight failure as a job so diagnostics and tallies stay in manifest order.
 (def- failed-job ((path str) (why str)) -> tk-job
@@ -108,6 +110,9 @@
              (tk/has-output-line text "ALL 9 STANDING UI REGRESSION SUITES PASSED!")))
         ((s/ends-with label "_lean_mutants_test.aln")
          (s/contains text "[PASS] clean replay after mutation:"))
+        ;; Off a Mac this suite skips its live run and says so in its last line.
+        ((and (s/ends-with label "/test_touch_kit_ios.aln")
+              (completion-line? (s/split-lines text) "[PASS-WITH-SKIPS] test_touch_kit_ios")) t)
         (t (completion-line? (s/split-lines text)
              (cat "[PASS] " (sub (sh/basename label) 0 (fx- (len (sh/basename label)) 4)))))))
 
@@ -185,9 +190,9 @@
              (all-jobs (car aln-built))
              (pre-fails (cdr aln-built))
              (scheduled (schedule-jobs all-jobs all-jobs 0 nil))
-             (_manifest (if (and (fx= (len (aln-suites)) 14) (fx= (len all-jobs) 14)
-                                (fx= (len scheduled) 14)) t
-                          (error "[FAIL] expected exactly 14 required suites")))
+             (_manifest (if (and (fx= (len (aln-suites)) 15) (fx= (len all-jobs) 15)
+                                (fx= (len scheduled) 15)) t
+                          (error "[FAIL] expected exactly 15 required suites")))
              (raw-results (sh/run-parallel (worker-count) scheduled))
              (results (manifest-results (aln-suites) (index-results raw-results (map))))
              (counts (report-results results 0 0 0 pre-fails))

@@ -1,0 +1,53 @@
+;;; tests/touch_kit/ios/kit_main.aln -- Runs the TouchKit probes against the attached production methods.
+;;;
+;;; The suite runs three times: as an app has it, with the host attached after the Kit, and for a class of a second image. Then come the
+;;; constructor's own cases, and cases without memory. KIT_CASE=quick is the first run and the constructor, which kill most faults.
+
+(import kit_double :as k)
+(import kit_probe :as p)
+(import startup_cases :as start)
+(import sheet_cases :as sheet)
+(import service_cases :as service)
+(import control_cases :as control)
+(import life_cases :as life)
+(import parse_cases :as parse)
+
+(def- all ((what str) (late i64) (copy i64)) -> bool (!ffi !io)
+  (progn
+    (start/begin late copy)
+    (if (= (+ late copy) 0) (progn (start/encodings) (parse/parse-cases)) t)
+    (sheet/sheet-cases) (service/service-cases) (control/control-cases) (life/life-cases)
+    (p/check (cat what " violations") (= (k/violations) 0))
+    (print (cat what " " (str (p/done-checks)) " checks, " (str (k/violations)) " violations")) t))
+
+;; One case again and again, without its first allocation, its second, and so on until it needs no more. It may do less, but it must not
+;; use what it does not have, and must give back the rest.
+(def- short-of ((i i64)) -> bool (!ffi !io)
+  (case i
+    ((0) (sheet/stock-case)) ((1) (sheet/owned-case)) ((2) (service/admission)) ((3) (service/replies)) ((4) (service/standard))
+    ((5) (service/notifications)) ((6) (service/vault))
+    ((7) (control/slider)) ((8) (control/picker)) ((9) (control/forced "touch_kit.slider" 1 2)) ((10) (control/caps)) ((11) (life/timing))
+    ((12) (life/reloads)) ((13) (life/sheets))
+    ((14) (life/tags-alone)) ((15) (life/blocks)) ((16) (service/bare)) (else (life/links))))
+(def- starve ((i i64) (n i64)) -> i64 (!ffi !io)
+  (progn
+    (p/mute! t) (k/fail n) (short-of i)
+    (let ((hit (k/failed)))
+      (k/fail 0) (k/engine! 280 0) (k/engine! 288 0) (k/engine! 216 42) (k/engine! 344 0) (k/engine! 232 0) (k/engine! 240 0)
+      (k/engine! 336 0) (k/on-main! t)
+      (if hit (starve i (+ n 1)) n))))
+(def- starve-all ((i i64) (n i64)) -> i64 (!ffi !io) (if (= i 18) n (starve-all (+ i 1) (+ n (starve i 1)))))
+
+(extern-c c-getenv "getenv" ((n c-str)) -> c-ptr)
+(def- quick () -> bool !ffi (let ((x (c-getenv "KIT_CASE"))) (and (not (= x 0)) (equal (ffi-read-cstr x 16) "quick"))))
+(def main () -> i64 (!ffi !io)
+  (progn
+    (all "app" 0 0)
+    (if (quick) t (progn (all "host attached last" 1 0) (all "second image" 0 1)))
+    (start/startup-cases)
+    (if (quick) t
+      (progn
+        (start/begin 0 0)
+        (let ((n (starve-all 0 0))) (p/check "no memory violations" (= (k/violations) 0)) (print (cat "no memory " (str n) " runs, " (str (k/violations)) " violations")))))
+    (print "done")
+    0))

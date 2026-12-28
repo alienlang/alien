@@ -4,7 +4,7 @@
   (import sh :as sh)
   (import str :as s)
   (import tk_parser_obj :as parser)
-  (export find-clang compile-and-run-driver run-ios-flat-json-driver)
+  (export find-clang compile-and-run-driver)
 
   ;; Honor an explicit compiler path, including an empty override, without falling back.
   (def find-clang () -> (? str) (!fs-ro !exec)
@@ -81,20 +81,4 @@
                                        (append (core-srcs) (append leaves (list "-o" bin)))) "")))
           (if (not (fx= (at cc 0) 0))
             (vec 1 "" (cat "clang link failed:\n" (at cc 2)))
-            (sh/exec-cmd (cons bin run-args) ""))))))
-
-  ;; Compile and run the Alien flat-JSON/vault/notify cases against the production iOS parsers.
-  (def run-ios-flat-json-driver ((cc str) (dir str)) -> (vec any) (!io !exec)
-    (let* ((nsv-o (build-nsv-leaf dir))
-           (obj (cat dir "/tk_ios_flat_json_driver.o"))
-           (parser (parser/build cc dir (cat dir "/am_native_service.h")))
-           (bin (cat dir "/tk_ios_flat_json_driver"))
-           (ar (sh/exec-cmd (list "build/alien" "--target" (host-target) "--lib-dir" "lib" "--strict-types"
-                                  "--caps" "ffi,io" "-O2" "--file" "tests/touch_kit/tk_ios_flat_json_driver.aln"
-                                  "--out-obj" obj) "")))
-      (if (not (fx= (at ar 0) 0))
-        (vec 1 "" (cat "alien compile tk_ios_flat_json_driver.aln failed:\n" (at ar 2)))
-        (let ((cr (sh/exec-cmd (list cc "-Wall" "-Wextra" "-Werror" parser obj nsv-o "-o" bin) "")))
-          (if (not (fx= (at cr 0) 0))
-            (vec 1 "" (cat "iOS parser link failed:\n" (at cr 2)))
-            (sh/exec-cmd (list bin) "")))))))
+            (sh/exec-cmd (cons bin run-args) "")))))))

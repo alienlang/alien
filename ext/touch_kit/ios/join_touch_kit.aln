@@ -1,0 +1,38 @@
+#!/usr/bin/env alien-run
+;;; Build one freestanding TouchKit object alongside the Objective-C host.
+
+(import sh :as sh)
+
+;; This is the only production source list; tests may append their own leaves.
+(def- kit ((d str)) -> (list str)
+  (list (cat d "/touch_kit_abi.als") (cat d "/touch_kit_logic.als") (cat d "/touch_kit_support.als") (cat d "/touch_kit_origin.als")
+        (cat d "/touch_kit_timers.als") (cat d "/touch_kit_services.als") (cat d "/touch_kit_controls.als")
+        (cat d "/touch_kit_controller.als") (cat d "/touch_kit_attach.als")))
+
+(def- read-sources ((paths (list str))) -> (list str) !fs-ro
+  (if (null paths) nil (cons (cat (read-file (car paths)) "\n") (read-sources (cdr paths)))))
+
+;; Paths are relative to the repository root, or redirected to a test copy for a planted fault.
+(def- join-files ((out str) (extra (list str))) -> i64 (!exec !fs !fs-ro !try)
+  (let ((kd (sh/getenv-or "TOUCH_KIT_DIR" "ext/touch_kit/ios")))
+    (sh/write-atomic out (bytes-concat (read-sources (append (kit kd) extra))) 420)
+    0))
+
+;; The object has no dependency on the Alien runtime or on the ported UIKit host. It is not --hidden, as its one exported function must be
+;; visible to an app that finds the Kit in a dynamic framework.
+(def- object ((compiler str) (target str) (minos str) (out str)) -> i64 (!exec !fs !fs-ro !io !try)
+  (let ((src (cat out ".als")))
+    (join-files src nil)
+    (let ((r (sh/exec-cmd (append (list "timeout" "120" compiler "--alien-s" "--allow-extern-c" "--allow-fp-simd"
+                                "--allow-static-mut" "-Os" "--target" target)
+                         (append (if (equal minos "-") nil (list "--minos" minos))
+                                 (list "--verify-ir" "--file" src "--out-obj" out))) "")))
+      (sh/exec-cmd (list "rm" "-f" src) "")
+      (if (= (at r 0) 0) 0 (progn (print-err (cat (at r 1) (at r 2))) 1)))))
+
+;; Join source for a probe or compile the normal object.
+(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((a (sys-argv)) (n (len a)) (mode (if (> n 1) (at a 1) "")))
+    (cond ((and (= n 6) (equal mode "object")) (object (at a 2) (at a 3) (at a 4) (at a 5)))
+          ((and (>= n 3) (equal mode "join")) (join-files (at a 2) (cdr (cdr (cdr a)))))
+          (t (print-err "usage: join_touch_kit.aln join OUT.als [EXTRA.als ...] | object ALIEN TARGET MINOS OUT.o") 1))))

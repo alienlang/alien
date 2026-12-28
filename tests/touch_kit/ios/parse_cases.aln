@@ -1,0 +1,131 @@
+;;; tests/touch_kit/ios/parse_cases.aln -- The parser of vault and notification requests, byte by byte.
+;;;
+;;; Numbers 1 to 27 are those of the C test of the old header, with the same input.
+
+(module parse_cases
+  (import str :as s)
+  (import kit_probe :as p)
+  (export parse-cases)
+
+  (extern-c c-parse "kit_parse" ((what i64) (p c-ptr) (n i64) (mem c-ptr)) -> i64)
+  (extern-c c-size "kit_flat_size" () -> i64)
+  (extern-c c-offset "kit_flat_offset" ((i i64)) -> i64)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-getenv "getenv" ((n c-str)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; The record has a canary beyond its end. Give JSON exact-size inputs; put a completion byte just beyond truncated UTF-8.
+  (def- fresh () -> int !ffi
+    (let ((r (c-calloc 1 (+ (c-size) 16))))
+      (if (= r 0) (error "caps 13: cannot allocate the parser probe record") (ffi-memset r 90 (+ (c-size) 16)))
+      r))
+  (def- parse ((r int) (what i64) (x str)) -> i64 !ffi
+    (let* ((n (len x))
+           (p (c-calloc 1 (if (or (= n 0) (= what 4)) (+ n 1) n))))
+      (cond
+        ((= p 0) (error "caps 13: cannot allocate the parser probe input"))
+        ((> n 0) (ffi-write-bytes p n x))
+        (t nil))
+      (if (= what 4) (ffi-write-u8 p n 128) nil)
+      (let ((v (c-parse what p n r))) (c-free p) v)))
+  (def- length-of ((r int) (i i64)) -> int !ffi (ffi-read-i64 r (c-offset i)))
+  (def- value-of ((r int) (i i64)) -> str !ffi (let ((n (f64->int (f64 (length-of r i))))) (if (= n 0) "" (ffi-read-str (+ r (c-offset (+ i 4))) n))))
+  (def- byte-of ((r int) (i i64) (k i64)) -> i64 !ffi (ffi-read-u8 r (+ (c-offset (+ i 4)) k)))
+  (def- guard-p ((r int) (i i64)) -> bool !ffi (or (= i 16) (and (= (ffi-read-u8 r (+ (c-size) i)) 90) (guard-p r (+ i 1)))))
+
+  ;; Answer 0 or 1 of the flat parser, and the kind of a request.
+  (def- flat ((id str) (x str) (want i64)) -> bool (!ffi !io) (let* ((r (fresh)) (v (parse r 0 x))) (p/check id (and (= v want) (guard-p r 0))) (c-free r) t))
+  (def- vault ((id str) (x str) (want i64)) -> bool (!ffi !io) (let* ((r (fresh)) (v (parse r 1 x))) (p/check id (and (= v want) (guard-p r 0))) (c-free r) t))
+  (def- notify ((id str) (x str) (want i64)) -> bool (!ffi !io) (let* ((r (fresh)) (v (parse r 2 x))) (p/check id (and (= v want) (guard-p r 0))) (c-free r) t))
+  (def- set-val ((v str)) -> str (cat "{\"op\":\"set\",\"key\":\"k1\",\"val\":\"" v "\"}"))
+  (def- a ((n i64)) -> str (s/repeat "a" n))
+
+  (def- shapes () -> bool (!ffi !io)
+    (let ((r (fresh)))
+      (p/check "caps 1" (and (= (parse r 0 "{}") 1) (= (length-of r 3) 0)))
+      (p/check "caps 2" (and (= (parse r 0 "  { \t\r\n }  ") 1) (= (length-of r 3) 0)))
+      (flat "caps 3" "{} trailing" 0)
+      (p/check "caps 4" (and (= (parse r 1 "{\"o\\u0070\":\"set\",\"key\":\"k1\",\"val\":\"ok\"}") 1) (equal (value-of r 0) "set") (= (byte-of r 0 3) 0) (equal (value-of r 1) "k1") (equal (value-of r 2) "ok")))
+      (flat "caps 5" "{\"op\":\"set\",\"o\\u0070\":\"set\"}" 0)
+      (p/check "caps 6" (and (= (parse r 1 (set-val "hi\\uD83D\\uDE00")) 1) (= (length-of r 2) 6) (= (byte-of r 2 2) 240) (= (byte-of r 2 3) 159) (= (byte-of r 2 4) 152) (= (byte-of r 2 5) 128)))
+      (flat "caps 7" "{\"op\":\"\\uD800\"}" 0) (flat "caps 8" "{\"op\":\"\\uDC00\"}" 0) (flat "caps 9" "{\"op\":\"\\uD800\\u0041\"}" 0)
+      (flat "caps 10" "{\"op\":\"\\u0000\"}" 0)
+      (flat "caps 11" "{\"unknown\":\"x\"}" 0) (flat "caps 12" "{\"op\":1}" 0)
+      (flat "comma at the end" "{\"op\":\"x\",}" 0) (flat "no comma" "{\"op\":\"x\";\"key\":\"y\"}" 0) (flat "no colon" "{\"op\";\"x\"}" 0)
+      (flat "no end" "{\"op\":\"x\"" 0) (flat "no object" "[]" 0) (flat "wrong bracket" "[\"op\":\"x\"}" 0)
+      (flat "comma and no more" "{\"op\":\"x\"," 0) (flat "more behind" "{\"op\":\"x\"} x" 0)
+      (flat "op of other letters" "{\"oq\":\"x\"}" 0) (flat "key of other letters" "{\"kez\":\"x\"}" 0)
+      (flat "op with more" "{\"ops\":\"x\"}" 0) (flat "val with more" "{\"vals\":\"x\"}" 0) (flat "nothing" "" 0)
+      (flat "spaces" " { \"op\" : \"x\" , \"key\" : \"y\" } " 1) (flat "line end in a string" "{\"op\":\"a\nb\"}" 0)
+      (flat "bad escape" "{\"op\":\"\\q\"}" 0) (flat "key of 32" (cat "{\"" (a 32) "\":\"x\"}") 0)
+      (flat "body of 8192" (cat "{" (s/repeat " " 8190) "}") 1) (flat "body of 8193" (cat "{" (s/repeat " " 8191) "}") 0)
+      (c-free r) t))
+  (def- sizes () -> bool (!ffi !io)
+    (let ((r (fresh)))
+      (p/check "caps 14" (and (= (parse r 1 (set-val (a 2048))) 1) (= (length-of r 2) 2048)))
+      (vault "caps 15" (set-val (a 2049)) 0) (p/check "caps 15 flat" (and (= (parse r 0 (set-val (a 2049))) 1) (= (length-of r 2) 2049)))
+      (vault "caps 16" (set-val (a 2056)) 0)
+      ;; The longest value ends with its NUL, and the fields behind it keep theirs.
+      (p/check "caps 16 flat" (and (= (parse r 0 (cat "{\"key\":\"k1\",\"op\":\"" (a 2056) "\"}")) 1) (= (byte-of r 0 2055) 97) (= (byte-of r 0 2056) 0) (equal (value-of r 1) "k1")))
+      (p/check "caps 16 last" (and (= (parse r 0 (set-val (a 2056))) 1) (= (length-of r 2) 2056) (= (byte-of r 2 2056) 0) (= (length-of r 0) 3) (= (length-of r 1) 2) (= (length-of r 3) 7) (guard-p r 0)))
+      (flat "caps 17" (set-val (a 2057)) 0) (vault "caps 17 vault" (set-val (a 2057)) 0) (c-free r) t))
+  (def- requests () -> bool (!ffi !io)
+    (progn
+      (vault "caps 18" (set-val "") 0) (vault "caps 19" "{\"op\":\"exists\",\"key\":\"a.b_c-1\"}" 2)
+      (vault "caps 20" "{\"op\":\"exists\",\"key\":\"k1\",\"val\":\"x\"}" 0)
+      (vault "caps 21" "{\"op\":\"delete\",\"key\":\"k1\"}" 3) (vault "caps 22" "{\"op\":\"delete\",\"key\":\"bad/key\"}" 0)
+      (vault "delete with a value" "{\"op\":\"delete\",\"key\":\"k1\",\"val\":\"x\"}" 0)
+      (vault "set without a value" "{\"op\":\"set\",\"key\":\"k1\"}" 0) (vault "another op" "{\"op\":\"sets\",\"key\":\"k1\"}" 0)
+      (vault "no key" "{\"op\":\"exists\"}" 0) (vault "no op" "{\"key\":\"k1\"}" 0) (vault "empty key" "{\"op\":\"exists\",\"key\":\"\"}" 0)
+      (vault "key of 64" (cat "{\"op\":\"exists\",\"key\":\"" (a 64) "\"}") 2)
+      (vault "key of 65" (cat "{\"op\":\"exists\",\"key\":\"" (a 65) "\"}") 0)
+      (vault "key letters" "{\"op\":\"exists\",\"key\":\"azAZ09\"}" 2) (keys 32)
+      (notify "caps 23" "{\"title\":\"Hi\",\"body\":\"L1\\nL2\",\"delay_s\":\"60\"}" 60)
+      (notify "caps 24" "{\"title\":\"Hi\",\"body\":\"Ok\"}" 0) (notify "caps 25" "{\"title\":\"Hi\\nBad\",\"body\":\"Ok\"}" -1)
+      (notify "caps 26" "{\"title\":\"Hi\",\"body\":\"Ok\",\"delay_s\":\"01\"}" -1)
+      (notify "caps 27" "{\"title\":\"Hi\",\"body\":\"Ok\",\"delay_s\":\"86401\"}" -1)
+      (notify "a day" "{\"title\":\"Hi\",\"body\":\"Ok\",\"delay_s\":\"86400\"}" 86400)
+      (notify "delay 0" "{\"title\":\"Hi\",\"body\":\"Ok\",\"delay_s\":\"0\"}" 0)
+      (notify "no delay digits" "{\"title\":\"Hi\",\"body\":\"Ok\",\"delay_s\":\"\"}" -1)
+      (notify "delay of six digits" "{\"title\":\"Hi\",\"body\":\"Ok\",\"delay_s\":\"100000\"}" -1)
+      (notify "delay of letters" "{\"title\":\"Hi\",\"body\":\"Ok\",\"delay_s\":\"1a\"}" -1)
+      (notify "body tab" "{\"title\":\"Hi\",\"body\":\"\\t\\r\"}" 0) (notify "body bell" "{\"title\":\"Hi\",\"body\":\"\\u0007\"}" -1)
+      (notify "title DEL" "{\"title\":\"\\u007f\",\"body\":\"b\"}" -1)
+      (notify "no title" "{\"title\":\"\",\"body\":\"b\"}" -1) (notify "no body" "{\"title\":\"a\",\"body\":\"\"}" -1)
+      (notify "spaces are fine" "{\"title\":\"a b!\",\"body\":\" !\"}" 0)
+      (notify "delay with a colon" "{\"title\":\"a\",\"body\":\"b\",\"delay_s\":\"1:\"}" -1)
+      (notify "title of other letters" "{\"titlf\":\"a\",\"body\":\"b\"}" -1)
+      (notify "body of other letters" "{\"title\":\"a\",\"bodz\":\"b\"}" -1)
+      (notify "delay of other letters" "{\"title\":\"a\",\"body\":\"b\",\"delay_t\":\"1\"}" -1)
+      (notify "title only" "{\"title\":\"a\"}" -1)))
+  ;; Of the printable ASCII characters only letters, digits, dot, underscore and hyphen are good in a key.
+  (def- keys ((c i64)) -> bool (!ffi !io)
+    (if (= c 127) t
+      (let* ((x (bytes-byte c)) (good (s/contains "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-" x)) (r (fresh)))
+        (if (or (= c 34) (= c 92)) t (p/check (cat "key character " (str c)) (= (parse r 1 (cat "{\"op\":\"exists\",\"key\":\"" x "\"}")) (if good 2 0))))
+        (c-free r) (keys (+ c 1)))))
+
+  ;; The slider's end point is a candidate even off the grid, and strict UTF-8 at each edge.
+  (def- snaps () -> bool (!ffi !io)
+    (p/check "slider grid" (and (= (c-parse 3 0 2 0) 0) (= (c-parse 3 0 3 0) 6) (= (c-parse 3 0 6 0) 6) (= (c-parse 3 0 7 0) 8) (= (c-parse 3 0 99 0) 8) (= (c-parse 3 0 -99 0) 0))))
+  (def- bytes-of ((xs (list i64))) -> str (if (null xs) "" (cat (bytes-byte (car xs)) (bytes-of (cdr xs)))))
+  (def- utf8 ((id str) (xs (list i64)) (want i64)) -> bool (!ffi !io) (p/check (cat "UTF-8 " id) (= (parse 0 4 (cat "a" (bytes-of xs))) want)))
+  (def- utf8-edges () -> bool (!ffi !io)
+    (progn
+      (utf8 "two" (list 194 128) 1) (utf8 "overlong two" (list 193 191) 0) (utf8 "three" (list 224 160 128) 1)
+      (utf8 "overlong three" (list 224 159 191) 0) (utf8 "before surrogates" (list 237 159 191) 1) (utf8 "surrogate" (list 237 160 128) 0)
+      (utf8 "four" (list 240 144 128 128) 1) (utf8 "overlong four" (list 240 143 191 191) 0) (utf8 "last" (list 244 143 191 191) 1)
+      (utf8 "above the last" (list 244 144 128 128) 0) (utf8 "lead 245" (list 245 128 128 128) 0)
+      (utf8 "tail alone" (list 128) 0) (utf8 "cut" (list 226 130) 0) (utf8 "bad tail" (list 226 130 65) 0)
+      (utf8 "bad second" (list 195 40) 0)))
+
+  ;; A key that is no field is gone from the stack too. Valgrind refuses to look there.
+  (def- key-wiped () -> bool (!ffi !io)
+    (if (= (c-getenv "KIT_FREE") 0) (let* ((r (fresh)) (left (parse r 5 "{\"SECRETSECRETSECRET\":\"x\"}"))) (c-free r) (p/check "wiped key" (= left 0))) t))
+  ;; A byte that starts no character is refused however many good tails follow.
+  (def- bad-starts ((xs (list i64))) -> bool (!ffi !io)
+    (if (null xs) t
+      (progn (bad-start (car xs) 8) (bad-start (car xs) 9) (bad-start (car xs) 10) (bad-start (car xs) 20) (bad-starts (cdr xs)))))
+  (def- bad-start ((c i64) (n i64)) -> bool (!ffi !io) (utf8 (cat "start " (str c) " before " (str n)) (cons c (tails n)) 0))
+  (def- tails ((n i64)) -> (list i64) (if (= n 0) nil (cons 128 (tails (- n 1)))))
+  (def parse-cases () -> bool (!ffi !io) (progn (key-wiped) (bad-starts (list 128 191 192 193 245 247 248 254 255)) (shapes) (sizes) (requests) (snaps) (utf8-edges))))

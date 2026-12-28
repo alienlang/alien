@@ -194,6 +194,8 @@ The UIKit host behind `AMUIKitViewController` is written in Typed Alien-S. Your 
   iOS warns about memory, the host lets its decoded photos and symbols go.
 - **Fewer UIKit calls:** a color, opacity, corner radius or frame that a view already has is not set again. If your own code
   changed that value on a view that the host owns, the host does not change it back.
+- **TouchKit** has a few changes of its own. The [TouchKit guide](touch-kit.md#opt-in-companion-host-adapters-exttouch_kit) lists them
+  under iOS.
 
 ---
 

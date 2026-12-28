@@ -1,4 +1,5 @@
-;;; Build the existing C11 iOS parser for the Alien FFI cases without a generated C translation unit.
+;;; Build the C11 validator of native-service requests for the Alien FFI cases without a generated C translation unit, and pin the C ABI that
+;;; the native driver reads by offset. The parsers of the iOS Kit are Typed Alien-S and have their cases in ios/parse_cases.aln.
 (module tk_parser_obj
   (import sh :as sh)
   (import str :as s)
@@ -91,26 +92,12 @@
         (pin (cat name "." (car m)) (if (equal off "") "0" off) (str (fx* (cdr m) 8)))
         (check-members facts record name (cdr members)))))
 
-  ;; Follow typedefs to the concrete debug type that owns the bit size.
-  (def- underlying ((facts (map str str)) (id str)) -> str
-    (let ((node (get-or facts id "")))
-      (if (equal (field node "tag") "DW_TAG_typedef") (underlying facts (field node "baseType")) node)))
-
   ;; DWARF reports sizes and offsets in bits and omits zero offsets.
   (def- check-layout ((facts (map str str)) (name str) (size i64) (members (list (pair str i64)))) -> bool
     (let* ((alias (get-or facts (cat "type \"" name "\"") ""))
            (record (get-or facts (field alias "baseType") "")))
       (if (fx> size 0) (pin name (field record "size") (str (fx* size 8))) t)
-      (check-members facts record name members)
-      (if (equal name "AmTkFlatJson")
-        (let* ((vals (member-node facts record "vals")) (arr (get-or facts (field vals "baseType") ""))
-               (dims (get-or facts (field arr "elements") ""))
-               (ids (if (s/starts-with dims "!{") (s/split-str (sub dims 2 (fx- (len dims) 1)) ", ") nil)))
-          (pin "AmTkFlatJson.vals dimensions" (str (len ids)) "2")
-          (pin "AmTkFlatJson.vals outer count" (field (get-or facts (car ids) "") "count") "4")
-          (pin "AmTkFlatJson.vals[0] count" (field (get-or facts (cadr ids) "") "count") "2057")
-          (pin "AmTkFlatJson.vals element bits" (field (underlying facts (field arr "baseType")) "size") "8"))
-        t)))
+      (check-members facts record name members)))
 
   ;; Pin evaluated enum constants and integer macro values, independent of U/L suffixes.
   (def- check-constants ((facts (map str str)) (kind str) (xs (list (pair str str)))) -> bool
@@ -120,12 +107,15 @@
           (pin (car p) (if (integerp got) (str got) value) (cdr p)))
         (check-constants facts kind (cdr xs)))))
 
+  ;; The engine's types, beside the header with the validator.
+  (def- engine-header () -> str "ext/touch/core/am_runtime.h")
+
   ;; AST types preserve signedness and pointee widths that the raw FFI cannot check.
   (def- check-prototypes ((cc str) (header str) (xs (list (pair str str)))) -> bool !exec
     (if (null xs) t
       (let* ((p (car xs))
              (ast (run! (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-x" "c"
-                              "-fsyntax-only" "-Xclang" "-ast-dump" "-Xclang" (cat "-ast-dump-filter=" (car p)) header)
+                              "-include" (engine-header) "-fsyntax-only" "-Xclang" "-ast-dump" "-Xclang" (cat "-ast-dump-filter=" (car p)) header)
                         "" (cat "TouchKit C11 prototype " (car p)))))
         (if (s/contains ast (cat " " (car p) " '" (cdr p) "'")) t
           (error (cat "TouchKit C11 ABI: " (car p) " prototype changed; expected " (cdr p))))
@@ -134,7 +124,6 @@
   ;; Retain the old C shim's ABI, wire constant, and prototype pins in Alien.
   (def- check-abi ((cc str) (header str) (lines (list str))) -> bool !exec
     (let ((facts (index-debug lines (map))))
-      (check-layout facts "AmTkFlatJson" 8272 '(("vals" . 0) ("lens" . 8232) ("mask" . 8264)))
       (check-layout facts "AmNativeServiceArgs" 10016 nil)
       (check-layout facts "AmTNode" 0 '(("extra_off" . 24) ("prop_count" . 28) ("field_id" . 36) ("total_items" . 68)))
       (check-layout facts "AmTProp" 0 '(("prop_id" . 0) ("is_str" . 2) ("str_off" . 8) ("str_len" . 12)))
@@ -153,35 +142,28 @@
           ("AM_PROP_NATIVE_KIND" . "108") ("AM_PROP_NATIVE_CONFIG" . "109")))
       (check-prototypes cc header
         '(("am_app_read_effects" . "int (AmApp *, const uint8_t **, uint32_t *)")
-          ("am_tk_parse_flat_json" . "int (const uint8_t *, int64_t, const char *const *, size_t, AmTkFlatJson *)")
-          ("am_tk_parse_vault_req" . "int (const uint8_t *, size_t, AmTkFlatJson *, int *)")
-          ("am_tk_parse_notify_req" . "int (const uint8_t *, size_t, AmTkFlatJson *, int *)")
           ("am_validate_native_service_json" . "int (const char *, const uint8_t *, size_t, AmNativeServiceArgs *)")))))
 
-  ;; Publish just one named parser that Clang emitted from the header as an internal function.
+  ;; Publish the one named function that Clang emitted from the header as an internal function.
   (def- expose ((ir str) (name str)) -> str
     (let* ((head (cat "\ndefine internal i32 @" name "(")) (i (s/index-of ir head)))
       (if (fx< i 0) (error (cat "TouchKit C11 parser missing from Clang output: " name))
         (cat (sub ir 0 i) "\ndefine i32 @" name "(" (sub ir (fx+ i (len head)) (len ir))))))
 
-  ;; Expose only the named entries used by the Alien drivers.
-  (def- expose-all ((ir str) (names (list str))) -> str
-    (if (null names) ir (expose-all (expose ir (car names)) (cdr names))))
-
-  ;; Emit the static parser definitions from the shipped header, then give only the four FFI entries external linkage.
+  ;; Emit the static definitions from the shipped header, then give only the validator external linkage.
   ;; Clang's final optimization drops the remaining unreferenced internal functions.
   (def build ((cc str) (dir str) (nsv-header str)) -> str !exec
     ;; Including both headers makes Clang reject drift in every emitted native-service declaration.
     (run! (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-x" "c"
                 "-include" nsv-header "-fsyntax-only" "ext/touch/ios/am_ios_leaf_s.h")
           "" "TouchKit native-service header agreement")
-    (let* ((header "ext/touch_kit/ios/AMTouchKitAdapter.h") (obj (cat dir "/tk_parser.o"))
+    (let* ((header "ext/touch/ios/am_ios_leaf_s.h") (obj (cat dir "/tk_parser.o"))
            (ir (run! (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-x" "c" "-Dinline="
                            "-O2" "-g" "-fstandalone-debug" "-fno-eliminate-unused-debug-types" "-fdebug-macro"
-                           "-Xclang" "-femit-all-decls" "-Xclang" "-disable-llvm-passes" "-S" "-emit-llvm" header "-o" "-")
+                           "-Xclang" "-femit-all-decls" "-Xclang" "-disable-llvm-passes" "-S" "-emit-llvm" "-include" (engine-header) header "-o" "-")
                      "" "TouchKit C11 parser frontend")))
       (check-abi cc header (s/split-lines ir))
       (run! (list cc "-x" "ir" "-O2" "-c" "-" "-o" obj)
-        (expose-all ir '("am_tk_parse_flat_json" "am_tk_parse_vault_req" "am_tk_parse_notify_req" "am_validate_native_service_json"))
+        (expose ir "am_validate_native_service_json")
         "TouchKit C11 parser object")
       obj)))

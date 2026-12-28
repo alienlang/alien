@@ -1,0 +1,152 @@
+;;; tests/touch_kit/ios/startup_cases.aln -- The start of the Kit: its order, methods that a category gave the class, a second copy of the class, bad input, and no memory.
+;;;
+;;; Each part starts with a new runtime, since the Kit keeps all that it knows in the class.
+
+(module startup_cases
+  (import str :as s)
+  (import kit_double :as k)
+  (import kit_probe :as p)
+  (export begin startup-cases encodings)
+
+  (def- host-class () -> int !ffi (k/named "AMUIKitViewController"))
+  (def- kit-class ((base int)) -> int !ffi (k/make-kit-class base))
+  (def- finish ((what str)) -> bool (!ffi !io) (progn (p/check (cat what " violations") (= (k/violations) 0)) (print (cat what " " (str (p/done-checks)) " checks, " (str (k/violations)) " violations")) t))
+
+  ;; A new runtime with the host, the Kit, and class App. late 1 attaches the host after the Kit, as a constructor of the ported host may.
+  ;; copy 1 makes App a class of the second image, which has a Kit and a host of its own.
+  (def begin ((late i64) (copy i64)) -> bool (!ffi !io)
+    (progn
+      (k/start)
+      (let* ((base (host-class)) (first (kit-class base)))
+        (if (= late 1) t (k/attach-base base))
+        (p/check "attach" (= (k/attach-kit first -1) 0))
+        (p/expect "protocols of the picker" (list "AMTouchKitCtrlBox adopts UIPickerViewDataSource" "AMTouchKitCtrlBox adopts UIPickerViewDelegate"))
+        (if (= late 1) (k/attach-base base) t)
+        (if (= copy 0) (progn (k/subclass "App" first) t)
+          (let* ((base2 (k/make-class "AMUIKitViewController" (k/named "UIViewController"))) (second (kit-class base2)))
+            (k/attach-base base2) (p/check "attach of a copy" (= (k/attach-kit second -1) 0)) (k/subclass "App" second) t)))))
+
+  ;; ---- Two copies of the class in one process ----
+
+  (def- on-second-layout ((o int) (sl int)) -> int !ffi (k/note "second host layout"))
+  (def- on-second-dealloc ((o int) (sl int)) -> bool (!ffi !io)
+    (progn (k/note "second host dealloc") (k/super o (k/named "UIViewController") (k/sel "dealloc") 0 0 0 0) t))
+  (def- layout ((c int) (id str) (want (list str))) -> bool (!ffi !io)
+    (let ((vc (k/new (progn (k/subclass id c) id)))) (k/send vc "viewDidLayoutSubviews") (k/release vc) (p/expect id want)))
+  ;; own is the class of the image whose constructor runs first. The app's class was loaded first either way.
+  (def- copies ((bundle-first bool)) -> bool (!ffi !io)
+    (progn
+      (k/start)
+      (let* ((base (host-class)) (app (kit-class base)) (base2 (k/make-class "AMUIKitViewController" (k/named "UIViewController"))) (test (kit-class base2)))
+        (k/attach-base base)
+        (k/add-method base2 "viewDidLayoutSubviews" (ffi-callback on-second-layout ((o c-ptr) (sl c-ptr)) -> c-ptr) "v@:")
+        (k/add-method base2 "dealloc" (ffi-callback on-second-dealloc ((o c-ptr) (sl c-ptr)) -> void) "v@:") (k/attach-base base2)
+        (p/check "first constructor" (= (k/attach-kit (if bundle-first test app) -1) 0)) (k/take-log)
+        (let ((live (k/count 16)) (imp (k/find-imp app "tkMask")) (memory (k/count 40)))
+          (p/check "second constructor" (= (k/attach-kit (if bundle-first app test) -1) 0))
+          (p/check "constructor again" (= (k/attach-kit test -1) 0)) (p/check "copies give back memory" (= memory (k/count 40)))
+          (p/expect "no second set of classes" nil)
+          (p/check "one record" (and (= live (k/count 16)) (= (k/associated app "alienTouchKitProcessAssociation") (k/associated test "alienTouchKitProcessAssociation")) (= imp (k/find-imp app "tkMask")))))
+        (p/check "the first code serves both" (same-methods app test (k/methods-of app)))
+        (p/check "no method is missing" (= (length (k/methods-of app)) (length (k/methods-of test))))
+        (p/check "one origin class" (= (k/classes-of "AMTouchKitOriginTag") 1))
+        ;; A super call starts above the class of the object's own image.
+        (layout app "InApp" (list "host layout")) (layout test "InTest" (list "second host layout" "second host dealloc")))
+      (finish (if bundle-first "copies, the bundle's constructor first" "copies"))))
+  (def- same-methods ((a int) (b int) (ns (list str))) -> bool !ffi
+    (or (null ns) (and (= (k/find-imp a (car ns)) (k/find-imp b (car ns))) (equal (k/method-types a (car ns)) (k/method-types b (car ns))) (same-methods a b (cdr ns)))))
+  ;; An app without the Kit, tested by a bundle that has the Kit and a host of its own. The class above the bundle's is not the one that
+  ;; the name of the host finds.
+  (def- bundle-only () -> bool (!ffi !io)
+    (progn
+      (k/start)
+      (k/attach-base (host-class))
+      (let* ((base2 (k/make-class "AMUIKitViewController" (k/named "UIViewController"))) (test (kit-class base2)))
+        (k/add-method base2 "viewDidLayoutSubviews" (ffi-callback on-second-layout ((o c-ptr) (sl c-ptr)) -> c-ptr) "v@:")
+        (k/attach-base base2)
+        (p/check "attach in a bundle only" (= (k/attach-kit test -1) 0)) (k/take-log) (layout test "InTest" (list "second host layout")))
+      (finish "bundle only")))
+
+  ;; ---- Release, bad input, no memory ----
+
+  (def- dev-names () -> (list str) (list "hotReloadDiffWithBytecodeData:" "hotReloadLiveWithBytecodeData:flags:" "hotReloadReplayTapeWithBytecodeData:flags:" "hotReloadDeltaAmdp:baseAmbc:flags:outAmbc:"))
+  (def- none-of ((c int) (ns (list str))) -> bool !ffi (or (null ns) (and (equal (k/method-types c (car ns)) "none") (none-of c (cdr ns)))))
+  ;; The Kit has no reload method in any build. The host's developer object has them.
+  (def- no-reload () -> bool (!ffi !io)
+    (progn (k/start) (let ((c (kit-class (host-class)))) (p/check "attach alone" (= (k/attach-kit c -1) 0)) (p/check "no reload method" (none-of c (dev-names))) (p/check "it has the rest" (equal (k/method-types c "installTouchKitDefaults") "v@:")))
+      (finish "no reload")))
+  ;; A category of the app gave the class a method of UIKit and a private one of the Kit before it starts. They stay, and the Kit adds the rest.
+  (def- on-category ((o int) (sl int)) -> int !ffi (k/note "category layout"))
+  (def- category () -> bool (!ffi !io)
+    (progn
+      (k/start)
+      (let* ((c (kit-class (progn (k/attach-base (host-class)) (host-class)))) (f (ffi-callback on-category ((o c-ptr) (sl c-ptr)) -> c-ptr)))
+        (k/add-method c "viewDidLayoutSubviews" f "v@:") (k/add-method c "tkFlushPendingInput" f "v@:")
+        (p/check "attach behind a category" (= (k/attach-kit c -1) 0)) (k/take-log)
+        (p/check "its methods stay" (and (= (k/find-imp c "viewDidLayoutSubviews") f) (= (k/find-imp c "tkFlushPendingInput") f) (not (= (k/find-imp c "dismissPresentation:") 0))))
+        (layout c "WithCategory" (list "category layout")))
+      (finish "category")))
+  ;; Word 11 is kSecRandomDefault, which is NULL.
+  (def- each-missing ((i i64)) -> bool (!ffi !io)
+    (if (= i 14) t
+      (progn
+        (k/start)
+        (let ((c (kit-class (host-class))) (live (k/count 16)))
+          (p/check (cat "missing word " (str i)) (= (k/attach-kit c i) (if (= i 11) 0 -1)))
+          (if (= i 11) t (p/check (cat "nothing left without word " (str i)) (and (= live (k/count 16)) (= (k/count 40) 0) (= (length (k/methods-of c)) 2) (= (k/classes-of "AMTouchKitOriginTag") 0)))))
+        (each-missing (+ i 1)))))
+  (def- bad-input () -> bool (!ffi !io)
+    (progn (each-missing 0) (k/start) (p/check "no input" (= (k/attach-nothing) -1)) (p/check "no class" (= (k/attach-kit (k/make-class "Other" 0) -1) -1)) (p/check "a class without a superclass" (= (k/attach-kit (kit-class 0) -1) -1)) (finish "bad input")))
+  ;; Without the nth allocation the constructor answers an error and leaves nothing but methods.
+  (def- short-start ((n i64)) -> bool (!ffi !io)
+    (progn
+      (k/start)
+      (let ((c (kit-class (host-class))) (live (k/count 16)))
+        (k/fail n)
+        (let ((rc (k/attach-kit c -1)) (hit (k/failed)))
+          (k/fail 0)
+          (if (not hit) (p/check (cat "attach with memory, after " (str n)) (and (= rc 0) (= n 16)))
+            (progn
+              (p/check (cat "attach without allocation " (str n)) (and (or (= rc -7) (= rc -3)) (= live (k/count 16)) (= (k/count 40) 0) (= (k/count 24) 0) (= (k/violations) 0)
+                        (= (+ (k/classes-of "AMTouchKitOriginTag") (k/classes-of "AMTouchKitCtrlBox") (k/classes-of "AMTouchKitSContext") (k/classes-of "AMTouchKitSStorage")) 0)))
+              (short-start (+ n 1))))))))
+
+  ;; +initialize on another thread while +load runs here.
+  (extern-c sync-depth "kit_sync_depth" () -> i64)
+  (def- two-threads () -> bool (!ffi !io)
+    (progn (k/start) (let* ((c (kit-class (host-class))) (rc (k/attach-race c))) (p/check (cat "start from two threads " (str rc)) (= rc 0)) (p/check "the start gives its lock back" (= (sync-depth) 0)) (p/check "one set of classes" (= (k/classes-of "AMTouchKitOriginTag") 1)))
+      (finish "two threads")))
+
+  ;; ---- Encodings ----
+
+  ;; Every method, as the compiler encodes its declaration for arm64, without frame offsets.
+  (def- controller-types () -> (list str)
+    (list "activeInstanceId Q@:" "tkNativeViewsMask I@:" "setAllowedNativeServices: v@:@" "setForceFailViewKinds: v@:@" "tkNotifyHandler @?@:" "setTkNotifyHandler: v@:@?"
+      "tkFlushPendingQueue @?@:" "setTkFlushPendingQueue: v@:@?" "tkCommittedTopScreenProvider @?@:" "setTkCommittedTopScreenProvider: v@:@?" "installTouchKitDefaults v@:"
+      "invalidateRuntimeInstance v@:" "dispatchCommittedEffects v@:" "registerNativeEffectService:handler: v@:@@?" "registerCapsProbeNodeId:handlerId: v@:II"
+      "stepCapsProbeForCommittedEpoch:handlerId: v@:II" "notifyCodeEpochCommitted v@:" "stampOriginTagOnView:screenId:resultingDepth:viewEpoch: @@:@III" "tkSyncPlainOverlayTags @@:"
+      "attachSheetDelegate: v@:@" "viewDidLayoutSubviews v@:" "tkPresent:done: v@:@B" "presentViewController:animated:completion: v@:@B@?" "tkTryPresent:on: B@:@@" "tkFlushPendingInput v@:" "tkPopOrigin:from: B@:@@" "tkFindOriginTagForView: @@:@"
+      "requestSerializedOriginPop:resultingDepth: B@:II" "requestSerializedOriginPop:resultingDepth:originViewEpoch: B@:III" "dismissSheet:instance:epoch:depth: v@:@QII"
+      "dismissPresentation: v@:@" "presentationControllerDidAttemptToDismiss: v@:@"))
+  ;; The properties of the class that is made at run time, as the compiler wrote them for the Objective-C one, but for the names of its variables.
+  (def- tag-properties () -> (list str) (list "screenId TI,R,N" "resultingDepth TI,R,N" "viewEpoch TI,R,N" "owningView T@\"UIView\",R,W,N" "instanceId TQ,N"))
+  (def- tag-types () -> (list str)
+    (list "initWithScreenId:resultingDepth:viewEpoch:owningView: @@:III@" "screenId I@:" "resultingDepth I@:" "viewEpoch I@:" "instanceId Q@:" "setInstanceId: v@:Q" "owningView @@:"))
+  (def- box-types () -> (list str)
+    (list "tkSliderChanged: v@:@" "layoutSubviews v@:" "numberOfComponentsInPickerView: q@:@" "pickerView:numberOfRowsInComponent: q@:@q" "pickerView:titleForRow:forComponent: @@:@qq"
+      "pickerView:didSelectRow:inComponent: v@:@qq"))
+  ;; Frame offsets are left out: the Objective-C compiler writes them.
+  (def- plain ((x str) (i i64) (acc str)) -> str
+    (if (>= i (len x)) acc (let ((b (byte x i))) (plain x (+ i 1) (if (and (>= b 48) (<= b 57)) acc (cat acc (sub x i (+ i 1))))))))
+  (def- typed ((c int) (xs (list str))) -> bool (!ffi !io)
+    (if (null xs) t
+      (let* ((x (car xs)) (i (s/index-of x " ")) (n (sub x 0 i)) (want (sub x (+ i 1) (len x))) (got (plain (k/method-types c n) 0 "")))
+        (p/check (cat "encoding of " n (if (equal got want) "" (cat " is " got))) (equal got want)) (typed c (cdr xs)))))
+  (def encodings () -> bool (!ffi !io)
+    (let ((c (k/named "AMTouchKitViewController")))
+      (typed c (controller-types)) (typed (k/named "AMTouchKitOriginTag") (tag-types)) (typed (k/named "AMTouchKitCtrlBox") (box-types))
+      (p/check (cat "properties of a tag " (str (k/properties-of (k/named "AMTouchKitOriginTag")))) (equal (k/properties-of (k/named "AMTouchKitOriginTag")) (tag-properties)))
+      (p/check "every method has its encoding checked" (and (= (length (k/methods-of c)) (length (controller-types))) (= (length (k/methods-of (k/named "AMTouchKitOriginTag"))) (length (tag-types)))
+                                                            (= (length (k/methods-of (k/named "AMTouchKitCtrlBox"))) (length (box-types)))))))
+
+  (def startup-cases () -> bool (!ffi !io) (progn (copies nil) (copies t) (bundle-only) (no-reload) (category) (two-threads) (bad-input) (short-start 1) (finish "no memory at startup"))))
