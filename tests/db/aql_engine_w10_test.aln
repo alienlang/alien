@@ -280,6 +280,17 @@
             (ck "left-null-nan-padded" (equal (len (aq/aql-filter hl (aq/AqlIsNull 3))) 3))
             (ck "merge-left-equal" (equal (aq/aql-project (canon hl) (list 0 3)) (aq/aql-project (canon ml) (list 0 3))))
             (ck "table-left-join" (and (fx= (len ed) 8) (fx= (len (aq/aql-filter ed (aq/AqlIsNull 6))) 2)))
+            (ck "null-integer-keys-join-nothing"
+                (let* ((z (dbt/DbInt 0)) (zz (vec z z)) (n0 (vec (dbt/DbNull) z)) (n1 (vec z (dbt/DbNull)))
+                       (j (lambda ((x (vec dbt/DbVal)) (rs (list (vec dbt/DbVal))) (ks (list i64))) -> i64
+                            (len (aq/aql-hash-join (aq/AqlInner) (list x) rs ks ks 2)))))
+                  ;; NULL on the left, on the right and on both sides: one key, two keys against one row, and against several.
+                  (and (fx= (j zz (list zz zz) (list 0)) 2) (fx= (j n0 (list zz n0) (list 0)) 0) (fx= (j zz (list zz n0) (list 0)) 1)
+                       (fx= (j zz (list zz) (list 0 1)) 1) (fx= (j n0 (list zz) (list 0 1)) 0) (fx= (j n1 (list zz) (list 0 1)) 0)
+                       (fx= (j zz (list n0) (list 0 1)) 0) (fx= (j zz (list n1) (list 0 1)) 0)
+                       (fx= (j zz (list zz zz) (list 0 1)) 2) (fx= (j n0 (list zz zz) (list 0 1)) 0) (fx= (j n1 (list zz zz) (list 0 1)) 0)
+                       (fx= (j zz (list zz n0) (list 0 1)) 1) (fx= (j zz (list zz n1) (list 0 1)) 1)
+                       (fx= (j n0 (list zz n0) (list 0 1)) 0) (fx= (j n1 (list zz n1) (list 0 1)) 0))))
  (ck "join-out-of-range-key-is-null" (null (aq/aql-hash-join (aq/AqlInner) l r (list 9) (list 0) 2)))
             (ck "order-out-of-range-key" (fx= (len (aq/aql-order-by l (list (cons 7 nil)))) 6))
             (ck "table-join-parity" (equal (aq/aql-project (canon ed) (list 0 6)) (aq/aql-project (canon ed2) (list 0 6)))))

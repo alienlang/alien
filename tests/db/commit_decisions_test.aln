@@ -176,10 +176,10 @@
          (p2 (ssi/ssi-put m2 (cdr b) 1 (row k2 0))) (c2 (if (res/ok-p p2) (ssi/ssi-commit (keep p2 m2) (cdr b)) p2)))
     (fx+ (if (res/ok-p c1) 1 0) (if (res/ok-p c2) 1 0))))
 
-;; Two overlapping transactions that write keys k1 and k2 before they read keys 5 to 15: number that commit.
-(def- late-skew ((k1 i64) (k2 i64)) -> i64
+;; Two overlapping transactions that write keys k1 and k2 before they read the same way: number that commit.
+(def- late-skew ((kind sym) (k1 i64) (k2 i64)) -> i64
   (let* ((a (ssi/ssi-begin (mgr))) (b (ssi/ssi-begin (car a))) (m (put-at (put-at (car b) (cdr a) 1 k1) (cdr b) 1 k2))
-         (m1 (scan-at (scan-at m (cdr a) 1 5 15) (cdr b) 1 5 15)))
+         (m1 (read-as (read-as m (cdr a) kind) (cdr b) kind)))
     (ssi/ssimgr-committed-count (commit (commit m1 (cdr a)) (cdr b)))))
 
 ;; The same two transactions one after the other: both commit.
@@ -225,7 +225,8 @@
 (def- check-ssi () -> i64 !io
   (+ (expect "write skew over a range" (list (skew 'range 5 15) (skew 'range 10 11)) '(1 1))
      (expect "writes outside the range" (list (skew 'range 4 16) (skew 'range 5 16)) '(2 2))
-     (expect "both commit after writing before a range read" (list (fx= (late-skew 5 15) 2) (fx= (late-skew 10 11) 2) (fx= (late-skew 4 16) 2)) '(nil nil t))
+     (expect "both commit after writing before a range read" (list (fx= (late-skew 'range 5 15) 2) (fx= (late-skew 'range 10 11) 2) (fx= (late-skew 'range 4 16) 2)) '(nil nil t))
+     (expect "both commit after writing before a table read" (fx= (late-skew 'table 3 30) 2) nil)
      (expect "write skew over a table" (skew 'table 3 30) 1) (expect "write skew over one key" (skew 'key 1 2) 2)
      (expect "one after the other" (list (serial 'range 5 15) (serial 'table 3 30) (serial 'key 1 2)) '(2 2 2))
      (expect "one conflict each" (list (after-commit) (after-read) (other-table)) '(3 3 2))

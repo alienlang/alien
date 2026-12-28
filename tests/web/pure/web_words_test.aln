@@ -210,7 +210,14 @@
   (let ((none (lambda ((w i64) (p str)) -> bool (finds (at rs w) p 0 nil))))
     (and (none 0 "/a/7/") (none 0 "//a/7") (none 0 "/a//7") (none 0 "/a") (none 0 "a/7") (none 0 "") (none 0 "/")
          (none 1 "/a/x/") (none 1 "/a/./x") (none 1 "/x/../a/x")
-         (none 2 "/a/7/fghijk/x/") (none 2 "/a/7//fghijk/x") (none 2 "/a/7/fghijk") (none 2 "/a/7/fghijk/"))))
+         (none 2 "/a/7/fghijk/x/") (none 2 "/a/7//fghijk/x") (none 2 "/a/7/fghijk") (none 2 "/a/7/fghijk/")
+         (test-rest-paths (match (wr/router-build (list (wr/make-routespec "GET" "/w/*rest" 1))) ((res/Ok r) r)
+                            ((res/Err e) (error (wt/web-err-msg e))))))))
+
+;; A route that takes the rest of a path takes only parts that are names.
+(def- test-rest-paths ((r wr/Router)) -> bool
+  (and (finds r "/w/a/b" 1 (list "a/b")) (finds r "/w/a/../b" 0 nil) (finds r "/w/a/./b" 0 nil) (finds r "/w/a//b" 0 nil)
+       (finds r "/w/a/b/" 0 nil) (finds r "/w/.." 0 nil)))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. Tokens

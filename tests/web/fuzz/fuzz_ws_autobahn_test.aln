@@ -483,7 +483,19 @@
                (chk1 "W4.12 zero-byte continuation fragment bomb capped with 1009"
                  (match (ws/ws-fragment-step (ws/ws-fragment-new) (ws/make-wsframedata nil 1 t "") 4096)
                    ((res/Ok st1) (fx= (zero-frag-bomb st1 4100) 1009))
-                   (_ nil)))))))
+                   (_ nil)))
+               (chk1 "W4.13 ws-fragment-step refuses a new data frame inside a message"
+                 (match (ws/ws-fragment-step (ws/ws-fragment-new) (ws/make-wsframedata nil 1 t "a") 4096)
+                   ((res/Ok st1) (and (fx= (step-code st1 t 1) 1002) (fx= (step-code st1 nil 2) 1002) (fx= (step-code st1 t 0) 0)))
+                   (_ nil)))
+               (chk1 "W4.14 a continuation without a message is refused by the step and by the decoder"
+                 (and (fx= (step-code (ws/ws-fragment-new) t 0) 1002) (fx= (step-code (ws/ws-fragment-new) nil 0) 1002)
+                      (fx= (outcome (ws/ws-decode-message-frame (mf 128 "a") t 4096 (ws/ws-fragment-new))) 1002)
+                      (fx= (outcome (ws/ws-decode-message-frame (mf 0 "a") t 4096 (ws/ws-fragment-new))) 1002)))))))
+
+;; Error code of one more frame after state st, or 0.
+(def- step-code ((st ws/WsFragment) (fin bool) (op i64)) -> i64
+  (match (ws/ws-fragment-step st (ws/make-wsframedata fin op t "a") 4096) ((res/Err c) c) ((res/Ok _) 0)))
 
 ;; Run every section, require at least 80 Autobahn-style cases, and return the case count.
 (def main () -> i64
