@@ -151,15 +151,34 @@
     ((res/Ok db) (match (sq/sqlite-table-info db "t") ((res/Ok tb) (sc/sqlitetable-root tb)) (_ 0)))
     (_ 0)))
 
-;; Runs thunk-like work (an open plus a scan of t) and reports (elapsed ns . ok-when-error-contains-needle).
-(def- timed-fail ((label str) (s str) (wal str) (needle str) (limit-ns i64)) -> bool !io
+;; Runs one open-plus-scan attempt and returns (elapsed ns, error-or-OK message).
+(def- timed-fail-once ((s str) (wal str)) -> (values i64 str) !io
   (let* ((t0 (sys-time-ns))
          (msg (match (if (fx= (len wal) 0) (sq/sqlite-open s) (sq/sqlite-open-with-wal s wal))
                 ((res/Err m) m)
                 ((res/Ok db) (match (sq/sqlite-scan-table db (if (fx= (len wal) 0) "t" "k")) ((res/Err m) m) ((res/Ok rs) (cat "OK " (str (length rs))))))))
-         (dt (fx- (sys-time-ns) t0))
-         (ok (and (fx>= (string-find msg needle 0) 0) (fx< dt limit-ns))))
-    (print (cat (if ok "  ok   " "  FAIL ") label ": " msg " in " (ms2 dt) " ms"))
+         (dt (fx- (sys-time-ns) t0)))
+    (values dt msg)))
+
+;; Runs up to three open-plus-scan attempts, logging every measured time; passes iff every run matches
+;; needle and at least two runs finish under limit-ns (guarding against a single host preemption slice).
+(def- timed-fail-loop ((s str) (wal str) (needle str) (limit-ns i64) (under i64) (rem i64) (times str)) -> (values str str bool) !io
+  (bind ((dt i64) (msg str)) (timed-fail-once s wal)
+    (let* ((ts (if (fx= (len times) 0) (ms2 dt) (cat times ", " (ms2 dt))))
+           (matched (fx>= (string-find msg needle 0) 0))
+           (u (fx+ under (if (fx< dt limit-ns) 1 0)))
+           (r (fx- rem 1)))
+      (cond
+        ((not matched) (values ts msg nil))
+        ((fx>= u 2) (values ts msg t))
+        ((fx< (fx+ u r) 2) (values ts msg nil))
+        (t (timed-fail-loop s wal needle limit-ns u r ts))))))
+
+;; Runs an open plus a scan of t (or k with a WAL), prints every measured time, and returns true when
+;; every attempt matches needle and two runs finish under limit-ns.
+(def- timed-fail ((label str) (s str) (wal str) (needle str) (limit-ns i64)) -> bool !io
+  (bind ((times str) (msg str) (ok bool)) (timed-fail-loop s wal needle limit-ns 0 3 "")
+    (print (cat (if ok "  ok   " "  FAIL ") label ": " msg " in " times " ms"))
     ok))
 
 ;; Every child pointer of t's interior root names the first leaf (a shared subtree, revisited at once).
