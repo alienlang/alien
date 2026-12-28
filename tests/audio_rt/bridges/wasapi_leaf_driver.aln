@@ -3,8 +3,9 @@
 ;;; 32-bit FNV-1a hash per section. `tests/audio_rt/windows/wasapi_leaf_s_test.aln` links this object with the real C
 ;;; shim and compares the output with hashes recorded from the C-only shim that the Typed Alien-S leaves replaced.
 
-(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
-(extern-c c-free "free" ((p c-ptr)) -> void)
+(import common.driver_common :only (memory-api write-fields! kernel-callback call-cases))
+
+(memory-api c-calloc c-free)
 (extern-c c-init "adsp_wasapi_init"
           ((sh c-ptr) (vt c-ptr) (rc c-ptr) (rr c-ptr) (cc c-ptr) (cr c-ptr) (mode u32) (hv u32) (q u64)) -> i32)
 (extern-c c-start "adsp_wasapi_start" ((sh c-ptr) (sr u32)) -> i32)
@@ -118,25 +119,21 @@
 ;; Install every COM method, then the kernel for `ci` inputs, `co` outputs and `mf` frames per chunk.
 (def- install ((e int) (ci i64) (co i64) (mf i64)) -> i64 !ffi
   (let ((a (ffi-ptr-add e (avtbl))) (r (ffi-ptr-add e (rvtbl))) (c (ffi-ptr-add e (cvtbl))) (k (ffi-ptr-add e (kvtbl))) (un (unused-fn)))
-    (ffi-write-ptr a 0 (ffi-callback cb-size ((s c-ptr) (o c-ptr)) -> i32))
-    (ffi-write-ptr a 8 (ffi-callback cb-pad ((s c-ptr) (o c-ptr)) -> i32))
-    (ffi-write-ptr a 16 (ffi-callback cb-start ((s c-ptr)) -> i32))
-    (ffi-write-ptr a 24 (ffi-callback cb-stop ((s c-ptr)) -> i32))
-    (ffi-write-ptr a 32 (ffi-callback cb-reset ((s c-ptr)) -> i32))
+    (write-fields! ffi-write-ptr a (0 (ffi-callback cb-size ((s c-ptr) (o c-ptr)) -> i32))
+      (8 (ffi-callback cb-pad ((s c-ptr) (o c-ptr)) -> i32))
+      (16 (ffi-callback cb-start ((s c-ptr)) -> i32)) (24 (ffi-callback cb-stop ((s c-ptr)) -> i32))
+      (32 (ffi-callback cb-reset ((s c-ptr)) -> i32)))
     (ffi-write-ptr r 0 (ffi-callback cb-rget ((s c-ptr) (n u32) (o c-ptr)) -> i32))
     (ffi-write-ptr r 8 (ffi-callback cb-rrel ((s c-ptr) (n u32) (fl u32)) -> i32))
-    (ffi-write-ptr c 0 (ffi-callback cb-cnext ((s c-ptr) (o c-ptr)) -> i32))
-    (ffi-write-ptr c 8 (ffi-callback cb-cget ((s c-ptr) (o c-ptr) (nf c-ptr) (fl c-ptr) (d c-ptr) (q c-ptr)) -> i32))
-    (ffi-write-ptr c 16 (ffi-callback cb-crel ((s c-ptr) (n u32)) -> i32))
+    (write-fields! ffi-write-ptr c (0 (ffi-callback cb-cnext ((s c-ptr) (o c-ptr)) -> i32))
+      (8 (ffi-callback cb-cget ((s c-ptr) (o c-ptr) (nf c-ptr) (fl c-ptr) (d c-ptr) (q c-ptr)) -> i32))
+      (16 (ffi-callback cb-crel ((s c-ptr) (n u32)) -> i32)))
     (tie e (rctl) (avtbl)) (tie e (cctl) (avtbl)) (tie e (rcli) (rvtbl)) (tie e (ccli) (cvtbl))
-    (ffi-write-ptr k 0 (konst 1)) (ffi-write-ptr k 8 (konst 3)) (ffi-write-ptr k 16 (konst 256)) (ffi-write-ptr k 24 (konst 128))
-    (ffi-write-ptr k 32 (konst mf)) (ffi-write-ptr k 40 (konst ci)) (ffi-write-ptr k 48 (konst co))
-    (ffi-write-ptr k 56 (konst 0)) (ffi-write-ptr k 64 (konst 0))
-    (ffi-write-ptr k 72 (ffi-callback cb-kinit ((sl c-ptr) (sr u32)) -> i32))
-    (ffi-write-ptr k 80 un) (ffi-write-ptr k 88 un) (ffi-write-ptr k 96 un)
-    (ffi-write-ptr k 104 (ffi-callback cb-kfault ((sl c-ptr)) -> i32))
-    (ffi-write-ptr k 112 un) (ffi-write-ptr k 120 un) (ffi-write-ptr k 128 un)
-    (ffi-write-ptr k 136 (ffi-callback cb-kproc ((sl c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+    (write-fields! ffi-write-ptr k (0 (konst 1)) (8 (konst 3)) (16 (konst 256)) (24 (konst 128))
+      (32 (konst mf)) (40 (konst ci)) (48 (konst co)) (56 (konst 0)) (64 (konst 0))
+      (72 (kernel-callback 9 cb-kinit)) (80 un) (88 un) (96 un)
+      (104 (kernel-callback 13 cb-kfault)) (112 un) (120 un) (128 un)
+      (136 (kernel-callback 17 cb-kproc)))
     (ffi-write-i32 e 16 ci) (ffi-write-i32 e 20 co)
     0))
 (def- tie ((e int) (obj i64) (vt i64)) -> i64 !ffi (ffi-write-ptr e obj (ffi-ptr-add e vt)) (ffi-write-ptr e (fx+ obj 8) e) 0)
@@ -153,13 +150,13 @@
 ;; layout: gate @0, slab @16, dimensions @24..60, FIFO @128, buffers @512..544, period counters @544, retired @552.
 (def- snapshot ((e int)) -> i64 !ffi
   (let* ((sh (ffi-ptr-add e (shim))) (ctx (ffi-read-ptr sh 288)))
-    (fold-ptr e sh 144) (fold-ptr e sh 152) (fold-ptr e sh 160) (fold-ptr e sh 168)
+    (call-cases fold-ptr (e sh) (144) (152) (160) (168))
     (fold-words e (ffi-ptr-add sh 176) 28) (fold-ptr e sh 288) (fold-ptr e sh 296)
     (if (= ctx 0) (fold e 501)
       (progn
         (fold-words e ctx 3) (fold-ptr e ctx 16) (fold e (ffi-read-u32 ctx 24)) (fold-words e (ffi-ptr-add ctx 32) 7)
         (fold-words e (ffi-ptr-add ctx 136) 3) (fold e (ffi-read-u32 ctx 256)) (fold e (ffi-read-u32 ctx 384))
-        (fold-ptr e ctx 512) (fold-ptr e ctx 520) (fold-ptr e ctx 528) (fold-ptr e ctx 536)
+        (call-cases fold-ptr (e ctx) (512) (520) (528) (536))
         (fold-words e (ffi-ptr-add ctx 544) 2) (fold-ptr e ctx 552)))))
 
 ;; Start at `sr`, fold the result, and point the kernel slab at the environment.
@@ -231,9 +228,9 @@
 (def- script-packets ((e int) (i i64) (n i64)) -> i64 !ffi
   (if (fx>= i n) 0
     (let ((p (ffi-ptr-add e (fx+ (packets) (fx* 20 i)))) (got (at (vec 0 1 31 64 100 128 129 480 700) (rnd e 9))))
-      (ffi-write-i32 p 0 (if (fx= (rnd e 12) 0) 0 (fx+ got 1))) (ffi-write-i32 p 4 got)
-      (ffi-write-i32 p 8 (at (vec 0 0 0 0 1 2 4 7 8 0) (rnd e 10)))
-      (ffi-write-i32 p 12 (if (fx= (rnd e 9) 0) 1 0)) (ffi-write-i32 p 16 (if (fx= (rnd e 25) 0) (e-fail) 0))
+      (write-fields! ffi-write-i32 p (0 (if (fx= (rnd e 12) 0) 0 (fx+ got 1))) (4 got)
+        (8 (at (vec 0 0 0 0 1 2 4 7 8 0) (rnd e 10))) (12 (if (fx= (rnd e 9) 0) 1 0))
+        (16 (if (fx= (rnd e 25) 0) (e-fail) 0)))
       (script-packets e (fx+ i 1) n))))
 
 ;; Draw one period: packets, padding, COM failures, a kernel failure and a gate word another thread could have left.
@@ -241,21 +238,17 @@
   (if (fx>= i n) 0
     (let* ((sh (ffi-ptr-add e (shim))) (ctx (ffi-read-ptr sh 288)) (np (if (fx= (rnd e 6) 0) 20 (rnd e 4))) (g (rnd e 14)))
       (script-packets e 0 np)
-      (ffi-write-i32 e (fx+ (ccli) 16) 0) (ffi-write-i32 e (fx+ (ccli) 20) np)
-      (ffi-write-i32 e (fx+ (ccli) 24) (if (fx= (rnd e 20) 0) (e-fail) 0))
-      (ffi-write-i32 e (fx+ (rctl) 20) (at (vec 0 1 (fx/ buf 2) (fx- buf 1) buf (fx+ buf 9) 0 0) (rnd e 8)))
-      (ffi-write-i32 e (fx+ (rctl) 28) (if (fx= (rnd e 15) 0) (e-fail) 0))
-      (ffi-write-i32 e (fx+ (rcli) 16) (at (vec 1 2 3 0 0 0 0 0 0 0 0 0) (rnd e 12)))
-      (ffi-write-i32 e 8 (if (fx= (rnd e 8) 0) (fx+ (rnd e 3) 1) 0)) (ffi-write-i32 e 12 (if (fx= (rnd e 10) 0) 1 0))
+      (write-fields! ffi-write-i32 e ((fx+ (ccli) 16) 0) ((fx+ (ccli) 20) np)
+        ((fx+ (ccli) 24) (if (fx= (rnd e 20) 0) (e-fail) 0))
+        ((fx+ (rctl) 20) (at (vec 0 1 (fx/ buf 2) (fx- buf 1) buf (fx+ buf 9) 0 0) (rnd e 8)))
+        ((fx+ (rctl) 28) (if (fx= (rnd e 15) 0) (e-fail) 0))
+        ((fx+ (rcli) 16) (at (vec 1 2 3 0 0 0 0 0 0 0 0 0) (rnd e 12)))
+        (8 (if (fx= (rnd e 8) 0) (fx+ (rnd e 3) 1) 0)) (12 (if (fx= (rnd e 10) 0) 1 0)))
       (if (fx< g 6) (ffi-write-i32 ctx 0 (at (vec 1 5 2 3 6 7) g)) nil)
       (if (fx= g 6) (ffi-write-i32 ctx 4 0) nil)
       (fold e (c-pump sh)) (snapshot e)
       (if (fx< g 6) (ffi-write-i32 ctx 0 (if (fx= (fxmod i 2) 0) 4 0)) nil) (ffi-write-i32 ctx 4 1)
       (pumps e (fx+ i 1) n buf))))
-
-;; Fill the capture source with words that differ everywhere.
-(def- fill-raw ((e int) (i i64)) -> i64 !ffi
-  (if (fx>= i 32768) 0 (progn (ffi-write-i32 e (fx+ (raw-data) (fx* 4 i)) (mix 99 i)) (fill-raw e (fx+ i 1)))))
 
 ;; One stream: ci, co, frames per chunk, share mode, validity channel, buffer frames, with or without capture.
 (def- stream ((e int) (cfg (vec i64)) (cap bool)) -> i64 (!io !ffi)
@@ -301,7 +294,7 @@
 (def main () -> i64 (!io !ffi)
   (let ((e (c-calloc 1 (env-bytes))))
     (if (= e 0) (error "wasapi driver: out of memory") nil)
-    (ffi-write-i32 e 0 2166136261) (ffi-write-i32 e 4 20261228) (fill-raw e 0)
+    (ffi-write-i32 e 0 2166136261) (ffi-write-i32 e 4 20261228) (fill-out (ffi-ptr-add e (raw-data)) 0 32768 99)
     (init-subsets e 0) (report e "init subsets")
     (init-dims e 0) (report e "init dims")
     (install e 2 2 64) (init e t 0 0 0)

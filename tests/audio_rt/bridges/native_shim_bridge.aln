@@ -4,39 +4,23 @@
 ;;; audio_test_cb_s.aln, and cross-thread words go through the Typed Alien-S atomics.
 ;;; The runner checks header ABI data and compiles the real gate and swap-rack inlines.
 
-(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
-(extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-create "pthread_create" ((th c-ptr) (a c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
-(extern-c c-join "pthread_join" ((th u64) (r c-ptr)) -> i32)
+(import common.driver_common :only
+  (memory-api pthread-api mock-kernel-forwarders define-linked-vtable kernel-vtable! slot! signed-u32
+   fill-f32! finite-f32-bits? ca-buffer! ca-buffer-list! start-thread join-thread start-owned-thread
+   stop-owned-thread write-fields! atomic-context-api def-c-fixture kernel-callback call-cases))
+
+(memory-api c-calloc c-free)
+(pthread-api c-create c-join)
 (extern-c c-yield "sched_yield" () -> i32)
 (extern-c c-nanosleep "nanosleep" ((q c-ptr) (r c-ptr)) -> i32)
-(extern-c ab-ctx-get "ab_ctx_get" () -> i64)
-(extern-c ab-ctx-set "ab_ctx_set" ((p i64)) -> i64)
-(extern-c ab-ld32-acq "ab_ld32_acq" ((p c-ptr)) -> i64)
-(extern-c ab-st32-rel "ab_st32_rel" ((p c-ptr) (v i64)) -> i64)
+(atomic-context-api)
 (extern-c ab-xadd32 "ab_xadd32_rlx" ((p c-ptr) (d i64)) -> i64)
 (extern-c ab-ld64-acq "ab_ld64_acq" ((p c-ptr)) -> i64)
 (extern-c ab-ld64-rlx "ab_ld64_rlx" ((p c-ptr)) -> i64)
 (extern-c ab-st64-rel "ab_st64_rel" ((p c-ptr) (v i64)) -> i64)
 (extern-c ab-xadd64 "ab_xadd64_rlx" ((p c-ptr) (d i64)) -> i64)
-(extern-c k-abi-version "adsp_w1_gain_mix_abi_version" () -> u32)
-(extern-c k-layout-hash "adsp_w1_gain_mix_layout_hash" () -> u64)
-(extern-c k-slab-bytes "adsp_w1_gain_mix_slab_bytes" () -> u32)
-(extern-c k-slab-align "adsp_w1_gain_mix_slab_align" () -> u32)
-(extern-c k-max-frames "adsp_w1_gain_mix_max_frames" () -> u32)
-(extern-c k-channels-in "adsp_w1_gain_mix_channels_in" () -> u32)
-(extern-c k-channels-out "adsp_w1_gain_mix_channels_out" () -> u32)
-(extern-c k-latency-frames "adsp_w1_gain_mix_latency_frames" () -> u32)
-(extern-c k-ring-capacity "adsp_w1_gain_mix_ring_capacity" () -> u32)
-(extern-c k-init "adsp_w1_gain_mix_init" ((s c-ptr) (r u32)) -> i32)
-(extern-c k-param-set "adsp_w1_gain_mix_param_set" ((s c-ptr) (id u32) (v f64)) -> i32)
-(extern-c k-table-set "adsp_w1_gain_mix_table_set" ((s c-ptr) (id u32) (d c-ptr) (n u32)) -> i32)
-(extern-c k-bank-set "adsp_w1_gain_mix_bank_set" ((s c-ptr) (id u32) (d c-ptr) (n u32)) -> i32)
-(extern-c k-prefault "adsp_w1_gain_mix_prefault" ((s c-ptr)) -> i32)
-(extern-c k-position "adsp_w1_gain_mix_position" ((s c-ptr) (p c-ptr)) -> i32)
-(extern-c k-rp "adsp_w1_gain_mix_ring_push_n" ((s c-ptr) (e c-ptr) (n u32)) -> i32)
-(extern-c k-proc "adsp_w1_gain_mix_process" ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32)
-(extern-c k-ilv "adsp_w1_gain_mix_process_interleaved" ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32)
+;; Bind the hidden gain_mix kernel entries through exact-signature C-ABI thunks.
+(define-linked-vtable build-base "k-" "adsp_w1_gain_mix")
 (extern-c c-ca-render "adsp_ca_render_callback" ((c c-ptr) (f c-ptr) (t c-ptr) (n u32) (a c-ptr) (b c-ptr)) -> i32)
 (extern-c c-aa-cb "adsp_aa_data_callback" ((c c-ptr) (b c-ptr) (n i32)) -> i32)
 (extern-c c-cam-init "adsp_ca_manager_init" ((m c-ptr) (o c-ptr) (h u32) (s u32) (v u32) (t u64)) -> void)
@@ -49,35 +33,24 @@
 (extern-c c-prod-leave "adsp_producer_leave" ((g c-ptr)) -> void)
 (extern-c c-sr-proc "adsp_swap_rack_process" ((r c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32)
 (extern-c c-sr-push "adsp_swap_rack_push_events" ((r c-ptr) (e c-ptr) (n u32)) -> i32)
-(extern-c s-u32-0 "atcb_u32_0" () -> i64)
-(extern-c s-u32-1 "atcb_u32_1" () -> i64)
-(extern-c s-u32-2 "atcb_u32_2" () -> i64)
-(extern-c s-u32-3 "atcb_u32_3" () -> i64)
-(extern-c s-u32-8 "atcb_u32_8" () -> i64)
-(extern-c s-u32-16 "atcb_u32_16" () -> i64)
-(extern-c s-u32-17 "atcb_u32_17" () -> i64)
-(extern-c s-u32-32 "atcb_u32_32" () -> i64)
-(extern-c s-u32-64 "atcb_u32_64" () -> i64)
-(extern-c s-u32-128 "atcb_u32_128" () -> i64)
-(extern-c s-u32-huge "atcb_u32_huge" () -> i64)
-(extern-c s-hash "atcb_hash_dup" () -> i64)
-(extern-c s-dmi-xrun "atcb_dmi_xrun" ((u c-ptr) (s c-ptr)) -> i64)
-(extern-c s-aa-gstate "atcb_aa_gstate" ((u c-ptr) (s c-ptr)) -> i64)
-(extern-c s-aa-start "atcb_aa_start" ((u c-ptr) (s c-ptr)) -> i64)
-(extern-c s-aa-rstop "atcb_aa_rstop" ((u c-ptr) (s c-ptr)) -> i64)
-(extern-c s-aa-close "atcb_aa_close" ((u c-ptr) (s c-ptr)) -> i64)
-(extern-c s-ok4 "atcb_ok4" ((a c-ptr) (b i64) (c c-ptr) (d i64)) -> i64)
-(extern-c s-bs "atcb_bs" ((a c-ptr) (b i64) (c c-ptr) (d i64)) -> i64)
-(extern-c s-err-pos4 "atcb_err_pos4" ((a c-ptr) (b c-ptr) (c c-ptr) (d i64)) -> i64)
-(extern-c s-err-unst4 "atcb_err_unst4" ((a c-ptr) (b c-ptr) (c c-ptr) (d i64)) -> i64)
-(extern-c s-ok1 "atcb_ok1" ((a c-ptr)) -> i64)
-(extern-c s-ok3 "atcb_ok3" ((a c-ptr) (b i64) (v f64)) -> i64)
-(extern-c s-rp "atcb_rp" ((a c-ptr) (b c-ptr) (n i64)) -> i64)
-(extern-c s-err-unst2 "atcb_err_unst2" ((a c-ptr) (b i64)) -> i64)
-(extern-c s-pos0 "atcb_pos_zero" ((a c-ptr) (p c-ptr)) -> i64)
-(extern-c s-zero8 "atcb_zero_8" ((a c-ptr) (r i64)) -> i64)
-(extern-c s-zero-ilv "atcb_zero_ilv2" ((a c-ptr) (b c-ptr) (o c-ptr) (n i64)) -> i64)
-(extern-c s-dmi-read "atcb_dmi_read" ((u c-ptr) (s c-ptr) (d c-ptr) (n i64)) -> i64)
+(mock-kernel-forwarders
+  (w-8 "atcb_u32_8" () i64)
+  (w-16 "atcb_u32_16" () i64)
+  (w-17 "atcb_u32_17" () i64)
+  (w-32 "atcb_u32_32" () i64)
+  (w-huge "atcb_u32_huge" () i64)
+  (w-hash "atcb_hash_dup" () i64 int)
+  (w-dmi-xrun "atcb_dmi_xrun" ((u c-ptr) (s c-ptr)) i64)
+  (w-aa-gstate "atcb_aa_gstate" ((u c-ptr) (s c-ptr)) i64)
+  (w-aa-start "atcb_aa_start" ((u c-ptr) (s c-ptr)) i64)
+  (w-aa-rstop "atcb_aa_rstop" ((u c-ptr) (s c-ptr)) i64)
+  (w-aa-close "atcb_aa_close" ((u c-ptr) (s c-ptr)) i64)
+  (w-err-pos4 "atcb_err_pos4" ((a c-ptr) (b c-ptr) (c c-ptr) (d i64)) i64)
+  (w-err-unst4 "atcb_err_unst4" ((a c-ptr) (b c-ptr) (c c-ptr) (d i64)) i64)
+  (w-err-unst2 "atcb_err_unst2" ((a c-ptr) (b i64)) i64)
+  (w-zero8 "atcb_zero_8" ((a c-ptr) (r i64)) i64)
+  (w-zero-ilv "atcb_zero_ilv2" ((a c-ptr) (b c-ptr) (o c-ptr) (n i64)) i64)
+  (w-dmi-read "atcb_dmi_read" ((u c-ptr) (s c-ptr) (d c-ptr) (n i64)) i64))
 (extern-c s-aa-wait "atcb_aa_wait" ((u c-ptr) (s c-ptr) (c i64) (n c-ptr) (t i64)) -> i64)
 (extern-c s-fill2 "atcb_fill2" ((a c-ptr) (b c-ptr) (n i64) (x f32) (y f32)) -> i64)
 (extern-c s-swap-ip "atcb_swap_ip" ((a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr) (n i64) (k i64)) -> i64)
@@ -87,37 +60,6 @@
 (extern-c s-val-spy "atcb_val_spy" ((a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr) (e c-ptr) (f c-ptr) (n i64)) -> i64)
 (extern-c s-fill1 "atcb_fill1" ((a c-ptr) (n i64) (v f32)) -> i64)
 
-;; Exact-signature wrappers over the Typed Alien-S leaves. The C ABI zero-extends
-;; every 32-bit argument here, so no leaf reads an undefined upper half.
-(def- w-0 () -> i64 !ffi (s-u32-0))
-(def- w-1 () -> i64 !ffi (s-u32-1))
-(def- w-2 () -> i64 !ffi (s-u32-2))
-(def- w-3 () -> i64 !ffi (s-u32-3))
-(def- w-8 () -> i64 !ffi (s-u32-8))
-(def- w-16 () -> i64 !ffi (s-u32-16))
-(def- w-17 () -> i64 !ffi (s-u32-17))
-(def- w-32 () -> i64 !ffi (s-u32-32))
-(def- w-64 () -> i64 !ffi (s-u32-64))
-(def- w-128 () -> i64 !ffi (s-u32-128))
-(def- w-huge () -> i64 !ffi (s-u32-huge))
-(def- w-hash () -> int !ffi (s-hash))
-(def- w-dmi-xrun ((u int) (s int)) -> i64 !ffi (s-dmi-xrun u s))
-(def- w-aa-gstate ((u int) (s int)) -> i64 !ffi (s-aa-gstate u s))
-(def- w-aa-start ((u int) (s int)) -> i64 !ffi (s-aa-start u s))
-(def- w-aa-rstop ((u int) (s int)) -> i64 !ffi (s-aa-rstop u s))
-(def- w-aa-close ((u int) (s int)) -> i64 !ffi (s-aa-close u s))
-(def- w-ok4 ((s int) (b i64) (c int) (d i64)) -> i64 !ffi (s-ok4 s b c d))
-(def- w-bs ((s int) (b i64) (c int) (d i64)) -> i64 !ffi (s-bs s b c d))
-(def- w-err-pos4 ((s int) (a int) (b int) (n i64)) -> i64 !ffi (s-err-pos4 s a b n))
-(def- w-err-unst4 ((s int) (a int) (b int) (n i64)) -> i64 !ffi (s-err-unst4 s a b n))
-(def- w-ok1 ((s int)) -> i64 !ffi (s-ok1 s))
-(def- w-ok3 ((s int) (id i64) (v f64)) -> i64 !ffi (s-ok3 s id v))
-(def- w-rp ((s int) (e int) (n i64)) -> i64 !ffi (s-rp s e n))
-(def- w-err-unst2 ((s int) (r i64)) -> i64 !ffi (s-err-unst2 s r))
-(def- w-pos0 ((s int) (p int)) -> i64 !ffi (s-pos0 s p))
-(def- w-zero8 ((s int) (r i64)) -> i64 !ffi (s-zero8 s r))
-(def- w-zero-ilv ((s int) (a int) (b int) (n i64)) -> i64 !ffi (s-zero-ilv s a b n))
-(def- w-dmi-read ((u int) (s int) (d int) (n i64)) -> i64 !ffi (s-dmi-read u s d n))
 (def- w-aa-wait ((u int) (s int) (c i64) (n int) (t int)) -> i64 !ffi (s-aa-wait u s c n t))
 
 ;; Context block: control and spy words at 0 (`c[6]` then `spy[512]` floats at 24),
@@ -131,13 +73,9 @@
         (if (not (= n 0)) (build-ctx n))
         n))))
 
-;; Signed view of an atomic 32-bit word.
-(def- s32 ((v i64)) -> i64
-  (if (fx>= v 2147483648) (fx- v 4294967296) v))
-
 ;; Next instrumented call index, from a relaxed fetch-add on c[1].
 (def- next-call () -> i64 !ffi
-  (s32 (ab-xadd32 (+ (ctx) 4) 1)))
+  (signed-u32 (ab-xadd32 (+ (ctx) 4) 1)))
 
 ;; True when call c is the primed fault (c[0] >= 0 and equal to c).
 (def- fault-p ((c i64)) -> bool !ffi
@@ -152,7 +90,7 @@
 (def- wrap-fault ((s int) (a int) (b int) (n i64)) -> i64 !ffi
   (if (fault-p (next-call))
     -2
-    (let ((rc (k-proc s a b n)))
+    (let ((rc (k-process s a b n)))
       (if (and (fx= rc 0) (not (= b 0)) (fx> n 0))
         (s-add-q2 (ffi-read-ptr b 0) (ffi-read-ptr b 8) n))
       rc)))
@@ -161,14 +99,14 @@
 (def- wrap-ilv-fault ((s int) (a int) (b int) (n i64)) -> i64 !ffi
   (if (fault-p (next-call))
     -2
-    (let ((rc (k-ilv s a b n))
+    (let ((rc (k-process_interleaved s a b n))
           (m (fxand (fx* n 2) 4294967295)))
       (if (and (fx= rc 0) (not (= b 0)) (fx> m 0)) (s-add-qn b m))
       rc)))
 
 ;; Validity spy over the real kernel. Channel 3 must exist before the leaf runs.
 (def- wrap-val-spy ((s int) (a int) (b int) (n i64)) -> i64 !ffi
-  (let ((rc (k-proc s a b n)))
+  (let ((rc (k-process s a b n)))
     (if (and (fx= rc 0) (not (= a 0)) (not (= (ffi-read-ptr a 24) 0)) (not (= b 0)) (fx> n 0))
       (s-val-spy (+ (ctx) 24) (+ (ctx) 8) (ffi-read-ptr a 0) (ffi-read-ptr a 24)
                  (ffi-read-ptr b 0) (ffi-read-ptr b 8) n))
@@ -177,7 +115,7 @@
 ;; Extra-channel marker: output 1 gets 10.0f times the one-based call index. The
 ;; counter advances even for zero frames, and the marker rounds through float.
 (def- wrap-extra ((s int) (a int) (b int) (n i64)) -> i64 !ffi
-  (let ((rc (k-proc s a b n)))
+  (let ((rc (k-process s a b n)))
     (if (and (fx= rc 0) (not (= b 0)) (not (= (ffi-read-ptr b 8) 0)))
       (let ((c (fx+ (next-call) 1))
             (o (ffi-read-ptr b 8)))
@@ -186,84 +124,34 @@
                  (s-fill1 o n (f64* (ffi-read-f32 o 0) 10.0))))))
     rc))
 
-;; Swap markers over the real kernel: constant outputs after a clean process.
-(def- swap-ka ((s int) (a int) (b int) (n i64)) -> i64 !ffi
-  (let ((rc (k-proc s a b n)))
+;; Stamp two output channels after a successful process.
+(def- swap-fill ((s int) (a int) (b int) (n i64) (x f64) (y f64)) -> i64 !ffi
+  (let ((rc (k-process s a b n)))
     (if (and (fx= rc 0) (not (= b 0)) (fx> n 0))
-      (s-fill2 (ffi-read-ptr b 0) (ffi-read-ptr b 8) n 1.0 -1.0)
+      (s-fill2 (ffi-read-ptr b 0) (ffi-read-ptr b 8) n x y)
       rc)))
-(def- swap-kb ((s int) (a int) (b int) (n i64)) -> i64 !ffi
-  (let ((rc (k-proc s a b n)))
-    (if (and (fx= rc 0) (not (= b 0)) (fx> n 0))
-      (s-fill2 (ffi-read-ptr b 0) (ffi-read-ptr b 8) n 3.0 5.0)
-      rc)))
+(def- swap-ka ((s int) (a int) (b int) (n i64)) -> i64 !ffi (swap-fill s a b n 1.0 -1.0))
+(def- swap-kb ((s int) (a int) (b int) (n i64)) -> i64 !ffi (swap-fill s a b n 3.0 5.0))
 
-;; In-place swap kernels and the duplex spy. Channel arrays get unpacked only for
-;; a nonzero frame count.
-(def- swap-ip1 ((s int) (a int) (b int) (n i64)) -> i64 !ffi
-  (if (fx= n 0) 0 (s-swap-ip (ffi-read-ptr a 0) (ffi-read-ptr a 8) (ffi-read-ptr b 0) (ffi-read-ptr b 8) n 1)))
-(def- swap-ip3 ((s int) (a int) (b int) (n i64)) -> i64 !ffi
-  (if (fx= n 0) 0 (s-swap-ip (ffi-read-ptr a 0) (ffi-read-ptr a 8) (ffi-read-ptr b 0) (ffi-read-ptr b 8) n 3)))
+;; Unpack channel arrays only when the in-place and duplex kernels have frames.
+(def- swap-ip ((a int) (b int) (n i64) (gain i64)) -> i64 !ffi
+  (if (fx= n 0) 0 (s-swap-ip (ffi-read-ptr a 0) (ffi-read-ptr a 8) (ffi-read-ptr b 0) (ffi-read-ptr b 8) n gain)))
+(def- swap-ip1 ((s int) (a int) (b int) (n i64)) -> i64 !ffi (swap-ip a b n 1))
+(def- swap-ip3 ((s int) (a int) (b int) (n i64)) -> i64 !ffi (swap-ip a b n 3))
 (def- ds-proc ((s int) (a int) (b int) (n i64)) -> i64 !ffi
   (if (fx= n 0) 0 (s-ds s (ffi-read-ptr a 16) (ffi-read-ptr b 0) (ffi-read-ptr b 8) n)))
 
 ;; Fan-out ring pushes count their events in c[4] and c[5] before the real push.
 (def- swap-pa ((s int) (e int) (n i64)) -> i64 !ffi
   (ffi-write-i32 (ctx) 16 (fx+ (ffi-read-i32 (ctx) 16) n))
-  (k-rp s e n))
+  (k-ring_push_n s e n))
 (def- swap-pb ((s int) (e int) (n i64)) -> i64 !ffi
   (ffi-write-i32 (ctx) 20 (fx+ (ffi-read-i32 (ctx) 20) n))
-  (k-rp s e n))
-
-;; Write one vtable slot.
-(def- slot ((v int) (i i64) (fn int)) -> i64 !ffi
-  (ffi-write-ptr v (fx* i 8) fn) 0)
+  (k-ring_push_n s e n))
 
 ;; Slot i of kernel table k in context c.
 (def- kslot ((c int) (k i64) (i i64) (fn int)) -> i64 !ffi
-  (slot (+ c (fx+ 2080 (fx* k 144))) i fn))
-
-;; These C-ABI callbacks forward to the hidden entries of the real C11 kernel.
-(def- g-abi-version () -> i64 !ffi (k-abi-version))
-(def- g-layout-hash () -> int !ffi (k-layout-hash))
-(def- g-slab-bytes () -> i64 !ffi (k-slab-bytes))
-(def- g-slab-align () -> i64 !ffi (k-slab-align))
-(def- g-max-frames () -> i64 !ffi (k-max-frames))
-(def- g-channels-in () -> i64 !ffi (k-channels-in))
-(def- g-channels-out () -> i64 !ffi (k-channels-out))
-(def- g-latency-frames () -> i64 !ffi (k-latency-frames))
-(def- g-ring-capacity () -> i64 !ffi (k-ring-capacity))
-(def- g-init ((s int) (r i64)) -> i64 !ffi (k-init s r))
-(def- g-param-set ((s int) (id i64) (v f64)) -> i64 !ffi (k-param-set s id v))
-(def- g-table-set ((s int) (id i64) (d int) (n i64)) -> i64 !ffi (k-table-set s id d n))
-(def- g-bank-set ((s int) (id i64) (d int) (n i64)) -> i64 !ffi (k-bank-set s id d n))
-(def- g-prefault ((s int)) -> i64 !ffi (k-prefault s))
-(def- g-position ((s int) (p int)) -> i64 !ffi (k-position s p))
-(def- g-rp ((s int) (e int) (n i64)) -> i64 !ffi (k-rp s e n))
-(def- g-proc ((s int) (a int) (b int) (n i64)) -> i64 !ffi (k-proc s a b n))
-(def- g-ilv ((s int) (a int) (b int) (n i64)) -> i64 !ffi (k-ilv s a b n))
-
-;; Build the gain_mix table in the field order pinned against adsp_kernel_vtable.
-(def- build-base ((v int)) -> i64 !ffi
-  (slot v 0 (ffi-callback g-abi-version () -> u32))
-  (slot v 1 (ffi-callback g-layout-hash () -> u64))
-  (slot v 2 (ffi-callback g-slab-bytes () -> u32))
-  (slot v 3 (ffi-callback g-slab-align () -> u32))
-  (slot v 4 (ffi-callback g-max-frames () -> u32))
-  (slot v 5 (ffi-callback g-channels-in () -> u32))
-  (slot v 6 (ffi-callback g-channels-out () -> u32))
-  (slot v 7 (ffi-callback g-latency-frames () -> u32))
-  (slot v 8 (ffi-callback g-ring-capacity () -> u32))
-  (slot v 9 (ffi-callback g-init ((s c-ptr) (r u32)) -> i32))
-  (slot v 10 (ffi-callback g-param-set ((s c-ptr) (id u32) (v f64)) -> i32))
-  (slot v 11 (ffi-callback g-table-set ((s c-ptr) (id u32) (d c-ptr) (n u32)) -> i32))
-  (slot v 12 (ffi-callback g-bank-set ((s c-ptr) (id u32) (d c-ptr) (n u32)) -> i32))
-  (slot v 13 (ffi-callback g-prefault ((s c-ptr)) -> i32))
-  (slot v 14 (ffi-callback g-position ((s c-ptr) (p c-ptr)) -> i32))
-  (slot v 15 (ffi-callback g-rp ((s c-ptr) (e c-ptr) (n u32)) -> i32))
-  (slot v 16 (ffi-callback g-proc ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-  (slot v 17 (ffi-callback g-ilv ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-  0)
+  (slot! (+ c (fx+ 2080 (fx* k 144))) i fn))
 
 ;; Copy the base table into the remaining vtable variants.
 (def- copy-base-slots ((base int) (index i64)) -> i64 !ffi
@@ -274,53 +162,23 @@
 
 ;; The all-mock duplex spy table (kind 7), in adsp_kernel_vtable field order.
 (def- build-spy ((c int)) -> i64 !ffi
-  (let ((v (+ c 3088)))
-    (slot v 0 (ffi-callback w-1 () -> u32))
-    (slot v 1 (ffi-callback w-hash () -> u64))
-    (slot v 2 (ffi-callback w-8 () -> u32))
-    (slot v 3 (ffi-callback w-128 () -> u32))
-    (slot v 4 (ffi-callback w-64 () -> u32))
-    (slot v 5 (ffi-callback w-3 () -> u32))
-    (slot v 6 (ffi-callback w-2 () -> u32))
-    (slot v 7 (ffi-callback w-0 () -> u32))
-    (slot v 8 (ffi-callback w-16 () -> u32))
-    (slot v 9 (ffi-callback w-zero8 ((s c-ptr) (r u32)) -> i32))
-    (slot v 10 (ffi-callback w-ok3 ((s c-ptr) (id u32) (x f64)) -> i32))
-    (slot v 11 (ffi-callback w-ok4 ((s c-ptr) (b u32) (d c-ptr) (n u32)) -> i32))
-    (slot v 12 (ffi-callback w-bs ((s c-ptr) (b u32) (d c-ptr) (n u32)) -> i32))
-    (slot v 13 (ffi-callback w-ok1 ((s c-ptr)) -> i32))
-    (slot v 14 (ffi-callback w-pos0 ((s c-ptr) (p c-ptr)) -> i32))
-    (slot v 15 (ffi-callback w-rp ((s c-ptr) (e c-ptr) (n u32)) -> i32))
-    (slot v 16 (ffi-callback ds-proc ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-    (slot v 17 (ffi-callback w-zero-ilv ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-    0))
+  (kernel-vtable! (+ c 3088) (w-1 w-hash w-8 w-128 w-64 w-3 w-2 w-0 w-16)
+    (w-zero8 w-ok3 w-ok4 w-bs w-ok1 w-pos0 w-rp ds-proc w-zero-ilv)))
 
-;; Instrumented variants over the base tables. Slot numbers follow the header:
-;; 3 align, 4 max frames, 5 and 6 channels, 7 latency, 9 init, 15 ring push,
-;; 16 process, and 17 interleaved process.
+;; Build the negative and instrumented variants of the base kernel.
 (def- build-variants ((c int)) -> i64 !ffi
-  (kslot c 1 4 (ffi-callback w-0 () -> u32))
-  (kslot c 2 16 (ffi-callback wrap-val-spy ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-  (kslot c 3 16 (ffi-callback wrap-fault ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-  (kslot c 3 17 (ffi-callback wrap-ilv-fault ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-  (kslot c 4 3 (ffi-callback w-huge () -> u32))
-  (kslot c 5 16 (ffi-callback wrap-extra ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-  (kslot c 6 6 (ffi-callback dyn-ch-out () -> u32))
-  (kslot c 6 16 (ffi-callback w-err-pos4 ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-  (kslot c 8 16 (ffi-callback swap-ka ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-  (kslot c 8 7 (ffi-callback w-17 () -> u32))
-  (kslot c 9 16 (ffi-callback swap-kb ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-  (kslot c 10 16 (ffi-callback w-err-unst4 ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-  (kslot c 11 9 (ffi-callback w-err-unst2 ((s c-ptr) (r u32)) -> i32))
-  (kslot c 12 16 (ffi-callback swap-ip1 ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-  (kslot c 13 16 (ffi-callback swap-ip3 ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-  (kslot c 14 16 (ffi-callback swap-ka ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-  (kslot c 14 15 (ffi-callback swap-pa ((s c-ptr) (e c-ptr) (n u32)) -> i32))
-  (kslot c 15 16 (ffi-callback swap-kb ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-  (kslot c 15 15 (ffi-callback swap-pb ((s c-ptr) (e c-ptr) (n u32)) -> i32))
-  (kslot c 16 4 (ffi-callback w-32 () -> u32))
-  (kslot c 17 5 (ffi-callback w-1 () -> u32))
-  (kslot c 18 6 (ffi-callback w-1 () -> u32))
+  (call-cases kslot (c)
+    (1 4 (kernel-callback 4 w-0)) (2 16 (kernel-callback 16 wrap-val-spy))
+    (3 16 (kernel-callback 16 wrap-fault)) (3 17 (kernel-callback 17 wrap-ilv-fault))
+    (4 3 (kernel-callback 3 w-huge)) (5 16 (kernel-callback 16 wrap-extra))
+    (6 6 (kernel-callback 6 dyn-ch-out)) (6 16 (kernel-callback 16 w-err-pos4))
+    (8 16 (kernel-callback 16 swap-ka)) (8 7 (kernel-callback 7 w-17))
+    (9 16 (kernel-callback 16 swap-kb)) (10 16 (kernel-callback 16 w-err-unst4))
+    (11 9 (kernel-callback 9 w-err-unst2)) (12 16 (kernel-callback 16 swap-ip1))
+    (13 16 (kernel-callback 16 swap-ip3)) (14 16 (kernel-callback 16 swap-ka))
+    (14 15 (kernel-callback 15 swap-pa)) (15 16 (kernel-callback 16 swap-kb))
+    (15 15 (kernel-callback 15 swap-pb)) (16 4 (kernel-callback 4 w-32)) (17 5 (kernel-callback 5 w-1))
+    (18 6 (kernel-callback 6 w-1)))
   0)
 
 ;; Fill a fresh context: control defaults, all tables, then publish it. The
@@ -334,10 +192,10 @@
   0)
 
 ;; The control and spy block the driver reads directly.
-(def ns-ctrl-ptr () -> int !ffi (ctx))
+(def-c-fixture ns-ctrl-ptr "ns_ctrl_ptr" () c-ptr !ffi (ctx))
 
 ;; Kernel table k of 19, or NULL outside that range.
-(def ns-vt ((k i64)) -> int !ffi
+(def-c-fixture ns-vt "ns_vt" ((k i32)) c-ptr !ffi
   (let ((c (ctx)))
     (if (or (= c 0) (fx< k 0) (fx> k 18)) 0 (+ c (fx+ 2080 (fx* k 144))))))
 
@@ -345,9 +203,9 @@
 ;; flags 0, buffers 8, list 40. Returns the list.
 (def- ca-outs ((b int) (b0 int) (b1 int) (bytes i64)) -> int !ffi
   (ffi-write-i32 b 0 0)
-  (ffi-write-i32 b 8 1) (ffi-write-i32 b 12 bytes) (ffi-write-ptr b 16 b0)
-  (ffi-write-i32 b 24 1) (ffi-write-i32 b 28 bytes) (ffi-write-ptr b 32 b1)
-  (ffi-write-i32 b 40 2) (ffi-write-ptr b 48 (+ b 8))
+  (ca-buffer! (+ b 8) b0 bytes)
+  (ca-buffer! (+ b 24) b1 bytes)
+  (ca-buffer-list! (+ b 40) (+ b 8) 2)
   (+ b 40))
 
 ;; Spin until the release word at offset 4 is set. This parks an admitted RT
@@ -385,7 +243,7 @@
 
 ;; Start a callback that parks after gate admission. A worker that never parks
 ;; gets joined and reported as NULL, which keeps the race tests honest.
-(def ns-pause-start ((is-aa i64) (c int) (b0 int) (b1 int) (f i64)) -> int !ffi
+(def-c-fixture ns-pause-start "ns_pause_start" ((is-aa i32) (c c-ptr) (b0 c-ptr) (b1 c-ptr) (f i32)) c-ptr !ffi
   (if (= c 0)
     0
     (let ((h (c-calloc 1 112)))
@@ -396,24 +254,20 @@
           (ffi-write-ptr h 24 c) (ffi-write-ptr h 32 b0) (ffi-write-ptr h 40 b1)
           (ffi-write-ptr c (hook-off is-aa) (ffi-callback pause-hook ((x c-ptr) (u c-ptr) (s u32)) -> void))
           (ffi-write-ptr c (fx+ (hook-off is-aa) 8) h)
-          (let ((rc (c-create (+ h 48) 0 (ffi-callback pause-worker ((u c-ptr)) -> c-ptr) h)))
+          (let ((rc (start-thread c-create h 48 pause-worker)))
             (if (fx= rc 0) (wait-entered h))
             (ffi-write-ptr c (hook-off is-aa) 0) (ffi-write-ptr c (fx+ (hook-off is-aa) 8) 0)
             (if (or (not (fx= rc 0)) (fx= (ab-ld32-acq h) 0))
-              (progn (if (fx= rc 0) (c-join (ffi-read-u64 h 48) 0)) (c-free h) 0)
+              (progn (if (fx= rc 0) (join-thread c-join h 48)) (c-free h) 0)
               h)))))))
 
 ;; Release a parked callback, join it, and free the handle.
-(def ns-pause-release ((h int)) -> i64 !ffi
-  (if (= h 0) 0 (progn (ab-st32-rel (+ h 4) 1) (c-join (ffi-read-u64 h 48) 0) (c-free h) 0)))
+(def-c-fixture ns-pause-release "ns_pause_release" ((h c-ptr)) void !ffi
+  (stop-owned-thread c-join c-free ab-st32-rel h 4 48))
 
 ;; Yield until the stale worker gets its go word.
 (def- wait-go ((e int)) -> i64 !ffi
   (if (fx= (ab-ld32-acq (+ e 268)) 0) (progn (c-yield) (wait-go e)) 0))
-
-;; Fill n floats at p with 1.0.
-(def- ones ((p int) (i i64) (n i64)) -> i64 !ffi
-  (if (fx>= i n) 0 (progn (ffi-write-f32 p (fx* i 4) 1.0) (ones p (fx+ i 1) n))))
 
 ;; Stale callback: arm, wait for dispose, then render into a retired context and
 ;; record whether it came back as silence. Separate heap buffers keep ASan and
@@ -424,7 +278,7 @@
   (let ((z0 (c-calloc 16 4)) (z1 (c-calloc 16 4)))
     (if (and (not (= z0 0)) (not (= z1 0)))
       (progn
-        (ones z0 0 16) (ones z1 0 16)
+        (fill-f32! z0 0 16 4 1.0) (fill-f32! z1 0 16 4 1.0)
         (let ((r (c-ca-render (ffi-read-ptr e 256) (+ e 1048) 0 16 0
                               (ca-outs (+ e 1048) z0 z1 64))))
           (ab-st32-rel (+ e 272)
@@ -474,7 +328,7 @@
   (ab-st64-rel (+ e 280) c)
   (ffi-write-ptr e 288 (+ e 280))
   (ab-st32-rel (+ e 296) 0)
-  (let ((rc (c-create (+ e 248) 0 (ffi-callback race-fn ((u c-ptr)) -> c-ptr) e)))
+  (let ((rc (start-thread c-create e 248 race-fn)))
     (if (fx= rc 0) (progn (ffi-write-i32 e 28 1) 0) -1)))
 
 ;; Mock stop: count it, signal the race thread, and honor the primed failure.
@@ -487,13 +341,13 @@
 ;; Join the stale thread after releasing it, when one is armed.
 (def- stale-join ((e int)) -> i64 !ffi
   (if (not (fx= (ffi-read-i32 e 20) 0))
-    (progn (ab-st32-rel (+ e 268) 1) (c-join (ffi-read-u64 e 240) 0) (ffi-write-i32 e 20 0)))
+    (progn (ab-st32-rel (+ e 268) 1) (join-thread c-join e 240) (ffi-write-i32 e 20 0)))
   0)
 
 ;; Join the race thread and unpublish its context, when one is running.
 (def- race-join ((e int)) -> i64 !ffi
   (if (not (fx= (ffi-read-i32 e 28) 0))
-    (progn (c-join (ffi-read-u64 e 248) 0) (ab-st64-rel (+ e 280) 0) (ffi-write-i32 e 28 0)))
+    (progn (join-thread c-join e 248) (ab-st64-rel (+ e 280) 0) (ffi-write-i32 e 28 0)))
   0)
 
 ;; Mock dispose: the stale callback fires here, inside dispose, on purpose.
@@ -505,22 +359,22 @@
 
 ;; CoreAudio manager env: f[8] at 0, manager at 32, threads and args from 240,
 ;; platform ops at 312, then thread scratch.
-(def ns-ca-mgr-new ((hm i64) (tmo int) (race i64)) -> int !ffi
+(def-c-fixture ns-ca-mgr-new "ns_ca_mgr_new" ((hm u32) (tmo u64) (race i32)) c-ptr !ffi
   (let ((e (c-calloc 1 1104)))
     (if (= e 0)
       0
       (progn
         (ctx)
         (ffi-write-i32 e 24 race)
-        (ffi-write-ptr e 312 e)
-        (ffi-write-ptr e 320 (ffi-callback mca-create ((u c-ptr) (c c-ptr) (r u32) (m u32) (a c-ptr) (b c-ptr) (d c-ptr)) -> i32))
-        (ffi-write-ptr e 328 (ffi-callback mca-stop ((u c-ptr) (h c-ptr)) -> i32))
-        (ffi-write-ptr e 336 (ffi-callback mca-dispose ((u c-ptr) (h c-ptr)) -> i32))
+        (write-fields! ffi-write-ptr e (312 e)
+          (320 (ffi-callback mca-create ((u c-ptr) (c c-ptr) (r u32) (m u32) (a c-ptr) (b c-ptr) (d c-ptr)) -> i32))
+          (328 (ffi-callback mca-stop ((u c-ptr) (h c-ptr)) -> i32))
+          (336 (ffi-callback mca-dispose ((u c-ptr) (h c-ptr)) -> i32)))
         (c-cam-init (+ e 32) (+ e 312) hm 2 0 tmo)
         e))))
 
 ;; Free a manager env after joining any thread the test left running.
-(def ns-ca-mgr-free ((e int)) -> i64 !ffi
+(def-c-fixture ns-ca-mgr-free "ns_ca_mgr_free" ((e c-ptr)) void !ffi
   (if (= e 0)
     0
     (progn
@@ -535,13 +389,13 @@
   (if (fx= (ab-ld32-acq (+ e 264)) 0) (progn (c-yield) (wait-armed e)) 0))
 
 ;; Arm a stale callback on the active context.
-(def ns-ca-mgr-spawn-stale ((e int)) -> i64 !ffi
+(def-c-fixture ns-ca-mgr-spawn-stale "ns_ca_mgr_spawn_stale" ((e c-ptr)) i32 !ffi
   (if (= e 0)
     -1
     (progn
       (ffi-write-ptr e 256 (ffi-read-ptr e 168))
       (ffi-write-i32 e 264 0) (ffi-write-i32 e 268 0) (ffi-write-i32 e 272 0)
-      (if (not (fx= (c-create (+ e 240) 0 (ffi-callback stale-fn ((u c-ptr)) -> c-ptr) e) 0))
+      (if (not (fx= (start-thread c-create e 240 stale-fn) 0))
         -1
         (progn (wait-armed e) (ffi-write-i32 e 20 1) 0)))))
 
@@ -571,37 +425,31 @@
   (prod-loop p))
 
 ;; Start the live producer over the manager gate, slab slot, and base kernel.
-(def ns-ca-mgr-start-prod ((e int)) -> int !ffi
+(def-c-fixture ns-ca-mgr-start-prod "ns_ca_mgr_start_prod" ((e c-ptr)) c-ptr !ffi
   (if (= e 0)
     0
-    (let ((p (c-calloc 1 232)))
-      (if (= p 0)
-        0
-        (progn
-          (ffi-write-ptr p 0 (+ e 64)) (ffi-write-ptr p 8 (+ e 192))
-          (ffi-memcpy (+ p 16) (ns-vt 0) 144)
-          (if (fx= (c-create (+ p 176) 0 (ffi-callback prod-fn ((u c-ptr)) -> c-ptr) p) 0)
-            p
-            (progn (c-free p) 0)))))))
+    (start-owned-thread (p (c-calloc 1 232)) c-create c-free 176 prod-fn
+      (ffi-write-ptr p 0 (+ e 64)) (ffi-write-ptr p 8 (+ e 192))
+      (ffi-memcpy (+ p 16) (ns-vt 0) 144))))
 
 ;; Relaxed count of successful producer pushes.
-(def ns-prod-pushes ((p int)) -> int !ffi
+(def-c-fixture ns-prod-pushes "ns_prod_pushes" ((p c-ptr)) u64 !ffi
   (if (= p 0) 0 (ab-ld64-rlx (+ p 168))))
 
 ;; Stop, join, and free the producer.
-(def ns-prod-stop ((p int)) -> i64 !ffi
-  (if (= p 0) 0 (progn (ab-st32-rel (+ p 160) 1) (c-join (ffi-read-u64 p 176) 0) (c-free p) 0)))
+(def-c-fixture ns-prod-stop "ns_prod_stop" ((p c-ptr)) void !ffi
+  (stop-owned-thread c-join c-free ab-st32-rel p 160 176))
 
 ;; Stale result and race call count, through atomic loads.
-(def ns-ca-mgr-atomic-info ((e int) (o int)) -> i64 !ffi
-  (ffi-write-u64 o 0 (s32 (ab-ld32-acq (+ e 272))))
+(def-c-fixture ns-ca-mgr-atomic-info "ns_ca_mgr_atomic_info" ((e c-ptr) (o c-ptr)) void !ffi
+  (ffi-write-u64 o 0 (signed-u32 (ab-ld32-acq (+ e 272))))
   (ffi-write-u64 o 8 (ab-ld64-rlx (+ e 304)))
   0)
 
 ;; Kernel selector that caps frames at 64 for a 96 kHz reopen.
 (def- select-alt ((u int) (eff i64) (out int)) -> i64 !ffi
   (ffi-memcpy out (ns-vt 0) 144)
-  (if (fx= eff 96000) (slot out 4 (ffi-callback w-64 () -> u32)))
+  (if (fx= eff 96000) (slot! out 4 (ffi-callback w-64 () -> u32)))
   0)
 (def- fail-sel ((u int) (eff i64) (out int)) -> i64 !ffi -1)
 
@@ -609,29 +457,26 @@
 (def- maa-open ((e int) (c int) (rr i64) (ch i64) (hm i64) (info int) (os int)) -> i64 !ffi
   (ffi-write-i32 e 36 (fx+ (ffi-read-i32 e 36) 1))
   (if (fx= (ffi-read-i32 e 28) 2) (ffi-write-i32 e 8 2))
-  (ffi-write-i32 info 0 2)
-  (ffi-write-i32 info 4 (if (fx= (ffi-read-i32 e 28) 2) rr (ffi-read-i32 e 4)))
-  (ffi-write-i32 info 8 ch)
-  (ffi-write-i32 info 24 (ffi-read-i32 e 0))
+  (write-fields! ffi-write-i32 info (0 2) (4 (if (fx= (ffi-read-i32 e 28) 2) rr (ffi-read-i32 e 4)))
+    (8 ch) (24 (ffi-read-i32 e 0)))
   (ffi-write-ptr os 0 (if (fx= (ffi-read-i32 e 28) 2) 43620 c))
   0)
 
 ;; AAudio manager env: f[14] at 0, last wait timeout at 56, manager at 64, ops at 352.
-(def ns-aa-mgr-new ((m i64) (er i64) (gt int) (st int)) -> int !ffi
+(def-c-fixture ns-aa-mgr-new "ns_aa_mgr_new" ((m i32) (er u32) (gt u64) (st u64)) c-ptr !ffi
   (let ((e (c-calloc 1 416)))
     (if (= e 0)
       0
       (progn
         (ctx)
-        (ffi-write-i32 e 28 m) (ffi-write-i32 e 4 er) (ffi-write-i32 e 0 256)
-        (ffi-write-i32 e 8 (if (fx= m 1) 2 4)) (ffi-write-i32 e 32 10)
-        (ffi-write-ptr e 352 e)
-        (ffi-write-ptr e 360 (ffi-callback maa-open ((u c-ptr) (c c-ptr) (r u32) (h u32) (m u32) (a c-ptr) (b c-ptr)) -> i32))
-        (ffi-write-ptr e 368 (ffi-callback w-aa-start ((u c-ptr) (s c-ptr)) -> i32))
-        (ffi-write-ptr e 376 (ffi-callback w-aa-gstate ((u c-ptr) (s c-ptr)) -> i32))
-        (ffi-write-ptr e 384 (ffi-callback w-aa-rstop ((u c-ptr) (s c-ptr)) -> i32))
-        (ffi-write-ptr e 392 (ffi-callback w-aa-wait ((u c-ptr) (s c-ptr) (c i32) (n c-ptr) (t i64)) -> i32))
-        (ffi-write-ptr e 400 (ffi-callback w-aa-close ((u c-ptr) (s c-ptr)) -> i32))
+        (write-fields! ffi-write-i32 e (28 m) (4 er) (0 256) (8 (if (fx= m 1) 2 4)) (32 10))
+        (write-fields! ffi-write-ptr e (352 e)
+          (360 (ffi-callback maa-open ((u c-ptr) (c c-ptr) (r u32) (h u32) (m u32) (a c-ptr) (b c-ptr)) -> i32))
+          (368 (ffi-callback w-aa-start ((u c-ptr) (s c-ptr)) -> i32))
+          (376 (ffi-callback w-aa-gstate ((u c-ptr) (s c-ptr)) -> i32))
+          (384 (ffi-callback w-aa-rstop ((u c-ptr) (s c-ptr)) -> i32))
+          (392 (ffi-callback w-aa-wait ((u c-ptr) (s c-ptr) (c i32) (n c-ptr) (t i64)) -> i32))
+          (400 (ffi-callback w-aa-close ((u c-ptr) (s c-ptr)) -> i32)))
         (c-aam-init (+ e 64) (+ e 352) 512 2 0 gt st)
         e))))
 
@@ -643,9 +488,9 @@
     (t 0)))
 
 ;; Start or restart the mock AAudio manager with the base kernel.
-(def ns-aa-mgr-start ((e int) (sr i64) (sk i64)) -> i64 !ffi
+(def-c-fixture ns-aa-mgr-start "ns_aa_mgr_start" ((e c-ptr) (sr u32) (sk i32)) i32 !ffi
   (c-aam-start (+ e 64) (ns-vt 0) sr (selector sk nil) 0 0 0))
-(def ns-aa-mgr-poll ((e int) (sr i64) (sk i64)) -> i64 !ffi
+(def-c-fixture ns-aa-mgr-poll "ns_aa_mgr_poll" ((e c-ptr) (sr u32) (sk i32)) i32 !ffi
   (c-aam-poll (+ e 64) (ns-vt 0) sr (selector sk t) 0 0 0))
 
 ;; Zero capture channels c..nc for nf frames.
@@ -661,16 +506,12 @@
   0)
 
 ;; Mock pointers for direct duplex inits: 0 capture pull, 1 AAudio read, else xrun.
-(def ns-fn ((k i64)) -> int !ffi
+(def-c-fixture ns-fn "ns_fn" ((k i32)) c-ptr !ffi
   (ctx)
   (cond
     ((fx= k 0) (ffi-callback dca-pull ((u c-ptr) (n u32) (t c-ptr) (c c-ptr) (m u32)) -> i32))
     ((fx= k 1) (ffi-callback w-dmi-read ((u c-ptr) (s c-ptr) (d c-ptr) (n i32)) -> i32))
     (t (ffi-callback w-dmi-xrun ((u c-ptr) (s c-ptr)) -> i32))))
-
-;; True when a float word is finite, from its exponent bits.
-(def- finite-p ((p int) (off i64)) -> bool !ffi
-  (not (fx= (fxand (fxshr (ffi-read-u32 p off) 23) 255) 255)))
 
 ;; Swap-rack RT loop: render 32 frames and flag any error or non-finite sample.
 (def- ss-rt-loop ((h int)) -> int !ffi
@@ -678,7 +519,7 @@
     0
     (progn
       (if (or (not (fx= (c-sr-proc (ffi-read-ptr h 0) (+ h 1056) (+ h 1088) 32) 0))
-              (not (finite-p h 544)) (not (finite-p h 924)))
+              (not (finite-f32-bits? (ffi-read-u32 h 544))) (not (finite-f32-bits? (ffi-read-u32 h 924))))
         (ab-st32-rel (+ h 12) 1))
       (ss-rt-loop h))))
 
@@ -691,9 +532,8 @@
            (ss-fill h (fx+ i 1)))))
 (def- ss-rt ((h int)) -> int !ffi
   (ss-fill h 0)
-  (ffi-write-ptr h 1056 (+ h 32)) (ffi-write-ptr h 1064 (+ h 288))
-  (ffi-write-ptr h 1072 (+ h 32)) (ffi-write-ptr h 1080 (+ h 288))
-  (ffi-write-ptr h 1088 (+ h 544)) (ffi-write-ptr h 1096 (+ h 800))
+  (write-fields! ffi-write-ptr h (1056 (+ h 32)) (1064 (+ h 288)) (1072 (+ h 32)) (1080 (+ h 288))
+    (1088 (+ h 544)) (1096 (+ h 800)))
   (ss-rt-loop h))
 
 ;; Swap-rack producer loop: push one parameter event at a time until stop.
@@ -706,45 +546,27 @@
   (ss-pr-loop h))
 
 ;; Start the RT and producer stress threads over rack r.
-(def ns-swap-stress-start ((r int)) -> int !ffi
+(def-c-fixture ns-swap-stress-start "ns_swap_stress_start" ((r c-ptr)) c-ptr !ffi
   (let ((h (c-calloc 1 1136)))
     (if (= h 0)
       0
       (progn
         (ffi-write-ptr h 0 r)
         (cond
-          ((not (fx= (c-create (+ h 16) 0 (ffi-callback ss-rt ((u c-ptr)) -> c-ptr) h) 0))
+          ((not (fx= (start-thread c-create h 16 ss-rt) 0))
            (progn (c-free h) 0))
-          ((fx= (c-create (+ h 24) 0 (ffi-callback ss-pr ((u c-ptr)) -> c-ptr) h) 0)
+          ((fx= (start-thread c-create h 24 ss-pr) 0)
            h)
           (t
-           (progn (ab-st32-rel (+ h 8) 1) (c-join (ffi-read-u64 h 16) 0) (c-free h) 0)))))))
+           (progn (ab-st32-rel (+ h 8) 1) (join-thread c-join h 16) (c-free h) 0)))))))
 
 ;; Stop both stress threads and return the RT error flag (1 for a null handle).
-(def ns-swap-stress-stop ((h int)) -> i64 !ffi
+(def-c-fixture ns-swap-stress-stop "ns_swap_stress_stop" ((h c-ptr)) i32 !ffi
   (if (= h 0)
     1
     (progn
       (ab-st32-rel (+ h 8) 1)
-      (c-join (ffi-read-u64 h 16) 0) (c-join (ffi-read-u64 h 24) 0)
+      (join-thread c-join h 16) (join-thread c-join h 24)
       (let ((err (ab-ld32-acq (+ h 12))))
         (c-free h)
         err))))
-
-(export-c "ns_ctrl_ptr" ns-ctrl-ptr () -> c-ptr)
-(export-c "ns_vt" ns-vt ((k i32)) -> c-ptr)
-(export-c "ns_pause_start" ns-pause-start ((a i32) (c c-ptr) (b c-ptr) (d c-ptr) (f i32)) -> c-ptr)
-(export-c "ns_pause_release" ns-pause-release ((h c-ptr)) -> void)
-(export-c "ns_ca_mgr_new" ns-ca-mgr-new ((h u32) (t u64) (r i32)) -> c-ptr)
-(export-c "ns_ca_mgr_free" ns-ca-mgr-free ((e c-ptr)) -> void)
-(export-c "ns_ca_mgr_spawn_stale" ns-ca-mgr-spawn-stale ((e c-ptr)) -> i32)
-(export-c "ns_ca_mgr_start_prod" ns-ca-mgr-start-prod ((e c-ptr)) -> c-ptr)
-(export-c "ns_prod_pushes" ns-prod-pushes ((p c-ptr)) -> u64)
-(export-c "ns_prod_stop" ns-prod-stop ((p c-ptr)) -> void)
-(export-c "ns_ca_mgr_atomic_info" ns-ca-mgr-atomic-info ((e c-ptr) (o c-ptr)) -> void)
-(export-c "ns_aa_mgr_new" ns-aa-mgr-new ((m i32) (r u32) (g u64) (s u64)) -> c-ptr)
-(export-c "ns_aa_mgr_start" ns-aa-mgr-start ((e c-ptr) (r u32) (k i32)) -> i32)
-(export-c "ns_aa_mgr_poll" ns-aa-mgr-poll ((e c-ptr) (r u32) (k i32)) -> i32)
-(export-c "ns_fn" ns-fn ((k i32)) -> c-ptr)
-(export-c "ns_swap_stress_start" ns-swap-stress-start ((r c-ptr)) -> c-ptr)
-(export-c "ns_swap_stress_stop" ns-swap-stress-stop ((h c-ptr)) -> i32)

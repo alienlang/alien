@@ -1,6 +1,8 @@
 ;;; Differential driver for the linked production leaves. Reference decisions come from
 ;;; the comparator and stream lifecycle before the C++ migration.
 
+(import common.driver_common :only (memory-api park-miller seeded-u64! seeded-u64-match? assert-cases def-indexed-cases))
+
 (extern-c config-ok "adsp_s_oboe_config_ok" ((cap i64) (ch i64)) -> i64)
 (extern-c validate "adsp_s_sh_aa_validate_cb" ((n i64) (cap i64) (addr i64)) -> i64)
 (extern-c admit "adsp_s_oboe_admit"
@@ -8,8 +10,7 @@
 (extern-c render-done "adsp_s_oboe_render_done" ((st c-ptr) (st-len i64) (rc i64) (n i64) (ch i64)) -> i64)
 (extern-c finish "adsp_s_oboe_finish" ((request c-ptr) (plan i64)) -> i64)
 (extern-c teardown-requested "adsp_s_oboe_teardown_requested" ((request c-ptr)) -> i64)
-(extern-c alloc "calloc" ((n u64) (size u64)) -> c-ptr)
-(extern-c free "free" ((p c-ptr)) -> void)
+(memory-api alloc free)
 (extern-c close-begin "adsp_s_oboe_close_begin" ((quiet i64) (stream i64)) -> i64)
 (extern-c stop-result "adsp_s_oboe_stop_result" ((rc i64) (disconnected i64) (closed i64)) -> i64)
 (extern-c close-result "adsp_s_oboe_close_result" ((rc i64) (closed i64)) -> i64)
@@ -20,26 +21,15 @@
         ((or (= n 0) (and (not (= addr 0)) (= (mod addr 4) 0))) 0)
         (t 2)))
 
-;; Give every 64-bit word of the 96-byte stats struct its own nonzero value.
-(def- seed-stats ((st c-ptr) (i i64)) -> i64 !ffi
-  (if (= i 12) 0 (progn (ffi-write-u64 st (* i 8) (+ 1000 i)) (seed-stats st (+ i 1)))))
-
-;; Every word must have grown by exactly its expected count. Words with no entry must not change.
-(def- stats-grew? ((st c-ptr) (i i64) (want (list i64))) -> bool !ffi
-  (cond ((= i 12) t)
-        ((= (ffi-read-u64 st (* i 8)) (+ (+ 1000 i) (if (null want) 0 (car want))))
-         (stats-grew? st (+ i 1) (if (null want) nil (cdr want))))
-        (t nil)))
-
 ;; One when the condition holds.
 (def- bit ((on bool)) -> i64 (if on 1 0))
 
 ;; Compare each effect and counter with its own predicate from the original dispatch. Absent stats
 ;; must give the same plan.
-(def- callback-ok? ((st c-ptr) (n i64) (cap i64) (addr i64) (ch i64) (gate i64) (gap i64)) -> bool !ffi
+(def- callback-ok? ((st int) (n i64) (cap i64) (addr i64) (ch i64) (gate i64) (gap i64)) -> bool !ffi
   (let* ((ve (old-validation n cap addr))
          (actual (validate n cap addr))
-         (_seed (seed-stats st 0))
+         (_seed (seeded-u64! st 0 12 1000 1))
          (plan (admit st 96 gate actual n ch gap))
          (admitted (= gate 0))
          (ready? (not (= gate 3)))
@@ -51,13 +41,13 @@
          (equal (not (= (fxand plan 4) 0)) (and admitted (or (not (= ve 0)) (and (= n 0) (= gap 1)))))
          (equal (not (= (fxand plan 8) 0)) render?)
          (= (fxshr plan 4) (if (and (= gate 2) (= ve 0)) (* n ch) 0))
-         (stats-grew? st 0
+         (seeded-u64-match? st 0 12 1000 1
            (list (bit admitted) (bit (= gate 3)) (bit (= gate 2)) (bit (= gate 1))
                  (bit (and ready? (= ve 1))) (bit (and ready? (= ve 2))) 0 0
                  (bit (and render? (= gap 1))))))))
 
 ;; Exhaust frame and pointer boundaries for six caps, five channel counts and all gate/GAP states.
-(def- boundary-case? ((st c-ptr) (i i64)) -> bool !ffi
+(def- boundary-case? ((st int) (i i64)) -> bool !ffi
   (let* ((cap (at (vec 1 3 511 512 65535 65536) (mod i 6)))
          (index (fx/ i 6))
          (n (at (vec -2147483648 -1 0 1 (- cap 1) cap (+ cap 1) 2147483647) (mod index 8)))
@@ -67,70 +57,54 @@
          (gap (fx/ index 960)))
     (callback-ok? st n cap addr ch gate gap)))
 
-;; Advance the deterministic 31-bit Park-Miller generator without fixed-width overflow.
-(def- next ((seed i64)) -> i64 (mod (* seed 48271) 2147483647))
-
 ;; Mix signed and oversized frames with in-range counts and all address alignments.
-(def- fuzz-case? ((st c-ptr) (seed i64)) -> bool !ffi
-  (let* ((b (next seed)) (c (next b)) (d (next c))
+(def- fuzz-case? ((st int) (seed i64)) -> bool !ffi
+  (let* ((b (park-miller seed)) (c (park-miller b)) (d (park-miller c))
          (cap (+ 1 (mod seed 65536)))
          (n (- (mod b (+ cap 8)) 3)))
     (callback-ok? st n cap (* (mod d 11) (mod c 8)) (+ 1 (mod c 32)) (mod d 4) (mod seed 2))))
 
 ;; Exactly 11,520 mixed-radix boundary cases and 4,096 deterministic fuzz cases.
-(def- callbacks ((st c-ptr) (i i64) (seed i64)) -> bool (!ffi !io)
+(def- callbacks ((st int) (i i64) (seed i64)) -> bool (!ffi !io)
   (cond ((= i 15616) t)
         ((if (< i 11520) (boundary-case? st i) (fuzz-case? st seed))
-         (callbacks st (+ i 1) (next seed)))
+         (callbacks st (+ i 1) (park-miller seed)))
         (t (print (cat "[FAIL] oboe leaf callback " (str i) " seed " (str seed))) nil)))
 
 ;; Compare all 8 x 8 dimension boundaries, including inputs from a uint32_t caller.
-(def- configs ((i i64)) -> bool (!ffi !io)
-  (if (= i 64)
-    t
-    (let ((cap (at (vec -1 0 1 512 65535 65536 65537 4294967295) (fx/ i 8)))
-          (ch (at (vec -1 0 1 2 31 32 33 4294967295) (mod i 8))))
-      (if (= (config-ok cap ch) (if (and (< 0 cap) (< cap 65537) (< 0 ch) (< ch 33)) 1 0))
-        (configs (+ i 1))
-        (progn (print (cat "[FAIL] oboe leaf configuration " (str i))) nil)))))
+(def-indexed-cases configs () i 64 "oboe leaf configuration "
+  (let ((cap (at (vec -1 0 1 512 65535 65536 65537 4294967295) (fx/ i 8)))
+        (ch (at (vec -1 0 1 2 31 32 33 4294967295) (mod i 8))))
+    (= (config-ok cap ch) (if (and (< 0 cap) (< cap 65537) (< 0 ch) (< ch 33)) 1 0))))
 
 ;; Cover success, positive errors and negative errors up to the maximum sample span, with the
 ;; exact plan and every counter.
-(def- renders ((st c-ptr) (i i64)) -> bool (!ffi !io)
-  (if (= i 45)
-    t
-    (let* ((rc (at (vec 0 1 -1 2147483647 -2147483648) (mod i 5)))
-           (n (at (vec 1 512 65536) (mod (fx/ i 5) 3)))
-           (ch (at (vec 1 3 32) (fx/ i 15)))
-           (_seed (seed-stats st 0))
-           (want (if (= rc 0) 2 (+ 6 (* 16 (* n ch))))))
-      (if (and (= (render-done st 96 rc n ch) want) (= (render-done st 0 rc n ch) want)
-               (stats-grew? st 0 (list 0 0 0 0 0 0 (bit (not (= rc 0))) 0 0 (if (= rc 0) n 0))))
-        (renders st (+ i 1))
-        (progn (print (cat "[FAIL] oboe leaf render " (str i))) nil)))))
+(def-indexed-cases renders ((st int)) i 45 "oboe leaf render "
+  (let* ((rc (at (vec 0 1 -1 2147483647 -2147483648) (mod i 5)))
+         (n (at (vec 1 512 65536) (mod (fx/ i 5) 3)))
+         (ch (at (vec 1 3 32) (fx/ i 15)))
+         (_seed (seeded-u64! st 0 12 1000 1))
+         (want (if (= rc 0) 2 (+ 6 (* 16 (* n ch))))))
+    (and (= (render-done st 96 rc n ch) want) (= (render-done st 0 rc n ch) want)
+             (seeded-u64-match? st 0 12 1000 1 (list 0 0 0 0 0 0 (bit (not (= rc 0))) 0 0 (if (= rc 0) n 0))))))
 
 ;; Check the stop bit independently of the other plan bits, including a nonzero silence count.
 ;; A continue preserves the request, and neither path modifies the next word.
-(def- teardown ((request c-ptr) (i i64)) -> bool (!ffi !io)
-  (if (= i 48)
-    t
-    (let* ((initial (at (vec 0 1 4294967295) (fx/ i 16)))
-           (plan (mod i 16))
-           (stop (mod plan 2))
-           (want (if (= stop 1) 1 initial))
-           (adjacent 4294967296))
-      (ffi-write-u64 request 0 (+ adjacent initial))
-      (if (and (= (teardown-requested request) (bit (> initial 0)))
-               (= (finish request (+ plan 256)) stop)
-               (= (teardown-requested request) (bit (> want 0)))
-               (= (ffi-read-u64 request 0) (+ adjacent want)))
-        (teardown request (+ i 1))
-        (progn (print (cat "[FAIL] oboe leaf teardown " (str i))) nil)))))
+(def-indexed-cases teardown ((request c-ptr)) i 48 "oboe leaf teardown "
+  (let* ((initial (at (vec 0 1 4294967295) (fx/ i 16)))
+         (plan (mod i 16))
+         (stop (mod plan 2))
+         (want (if (= stop 1) 1 initial))
+         (adjacent 4294967296))
+    (ffi-write-u64 request 0 (+ adjacent initial))
+    (and (= (teardown-requested request) (bit (> initial 0)))
+             (= (finish request (+ plan 256)) stop)
+             (= (teardown-requested request) (bit (> want 0)))
+             (= (ffi-read-u64 request 0) (+ adjacent want)))))
 
 ;; Four preflight states and a result table. Use distinct SDK codes for disconnect and closed.
 (def- lifecycle () -> bool (!ffi !io)
-  (if (and (= (close-begin 0 0) -1) (= (close-begin 0 1) -1)
-           (= (close-begin 1 0) 0) (= (close-begin 1 1) 1)
+  (if (and (assert-cases close-begin (-1 0 0) (-1 0 1) (0 1 0) (1 1 1))
            (= (stop-result 0 -899 -869) 0) (= (close-result 0 -869) 0)
            (= (stop-result -899 -899 -869) 0) (= (close-result -899 -869) -3)
            (= (stop-result -869 -899 -869) 0) (= (close-result -869 -869) 0)

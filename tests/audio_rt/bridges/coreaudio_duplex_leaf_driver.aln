@@ -1,8 +1,8 @@
 ;;; Compare the live C-ABI leaves with the pre-migration callback rules.
 
-(extern-c alloc "calloc" ((count u64) (size u64)) -> c-ptr)
-(extern-c release "free" ((p c-ptr)) -> void)
-(extern-c compare "memcmp" ((a c-ptr) (b c-ptr) (size u64)) -> i32)
+(import common.driver_common :only (memory-api lcg32 ca-buffer! with-scratch))
+
+(memory-api alloc release compare)
 (extern-c dims "adsp_s_cad_dims" ((cap i64) (far i64) (spk i64) (send i64)) -> i64)
 (extern-c clear-context "adsp_s_cad_clear" ((ctx c-ptr) (n i64)) -> i64)
 (extern-c frame-check "adsp_s_cad_frame_check" ((frames i64) (h_max i64)) -> i64)
@@ -29,9 +29,7 @@
   (if (= c 4)
       0
       (progn
-        (ffi-write-i32 p (+ 480 (* c 16)) 1)
-        (ffi-write-i32 p (+ 484 (* c 16)) 64)
-        (ffi-write-i64 p (+ 488 (* c 16)) (if (= c missing) 0 (+ p 576 (* c 64))))
+        (ca-buffer! (+ p 480 (* c 16)) (if (= c missing) 0 (+ p 576 (* c 64))) 64)
         (set-bufs p missing (+ c 1)))))
 
 ;; Fill both blocks alike. Only the addresses differ, and same? skips those.
@@ -193,7 +191,7 @@
 (def- run-cases ((p int) (ref int) (i i64) (seed i64)) -> i64 (!ffi !io)
   (if (= i 3072)
       (progn (print "3072 cases matched") 0)
-      (let* ((random (fxand (+ (* seed 1664525) 1013904223) 4294967295))
+      (let* ((random (lcg32 seed))
              (mismatch (cond ((not (config-ok i random)) "config")
                              ((not (rejection-ok p ref i random)) "rejection")
                              ((not (admission-ok p ref i random)) "admission")
@@ -207,9 +205,5 @@
 
 ;; Allocate two aligned buffers for leaves and the reference.
 (def main () -> i64 (!ffi !io)
-  (let ((p (alloc 1 4096)))
-    (if (= p 0)
-        2
-        (let ((outcome (run-cases p (+ p 2048) 0 4321)))
-          (release p)
-          outcome))))
+  (with-scratch (p (alloc 1 4096)) release 2
+    (run-cases p (+ p 2048) 0 4321)))

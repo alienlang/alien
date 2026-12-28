@@ -1,7 +1,7 @@
-;;; Host object builds and sanitizer runtime probes shared by audio shim suites.
+;;; Host target and gate inline builds shared by audio shim suites.
 
 (module bridges.shim_test_support
-  (export host-alien-target compile-driver-obj compile-alien-s-obj compile-sanitizer-probe probe-sanitizer compile-gate-inlines)
+  (export host-alien-target compile-gate-inlines)
 
   (import sh :as sh)
   (import str :as s)
@@ -14,65 +14,6 @@
             ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
             ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
             (t ""))))
-
-  ;; Compile a Pure-Alien test driver to a relocatable host object under --strict-types --verify-ir.
-  (def compile-driver-obj ((root str) (tmp str) (src str) (out str)) -> (? str) (!io !fs-ro !exec)
-    (let ((tgt (host-alien-target)))
-      (if (equal tgt "")
-        nil
-        (let* ((obj (sh/path-join tmp out))
-               (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
-                                     "--lib-dir" (sh/path-join root "tests/audio_rt")
-                                     "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
-                                     "--target" tgt
-                                     "--file" (sh/path-join root src)
-                                     "--out-obj" obj)
-                               "")))
-          (if (fx= (at r 0) 0)
-            obj
-            (progn (print-err (cat "[FAIL] compile " src ":\n" (at r 1) (at r 2))) nil))))))
-
-  ;; Compile Typed Alien-S module `rel` to a relocatable host object under `--hidden --verify-ir`.
-  ;; Also generates the module header with `--emit-header` next to the object, so the C shims in this suite
-  ;; compile against prototypes from the same compile that made the object they link.
-  (def compile-alien-s-obj ((root str) (tmp str) (rel str) (out-name str) (extra (list str))) -> (? str) (!io !fs-ro !exec)
-    (let ((tgt (host-alien-target)))
-      (if (equal tgt "")
-        nil
-        (let* ((obj (sh/path-join tmp out-name))
-               (fp
-                 (cond
-                   ((s/ends-with rel "adsp_shim_leaf_s.aln")
-                    (list "--allow-fp-simd" "--emit-leaf-sigs"))
-                   ((s/ends-with rel "adsp_native_core_leaf_s.aln")
-                    (list "--allow-fp-simd"))
-                   (t nil)))
-               (r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir")
-                                       (append fp (append (list "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj
-                                                         "--emit-header" (sh/path-join tmp (cat (sub out-name 0 (fx- (len out-name) 1)) "h")))
-                                                   extra)))
-                               "")))
-          (if (fx= (at r 0) 0)
-            obj
-            (progn (print-err (cat "[FAIL] compile " rel ":\n" (at r 1) (at r 2))) nil))))))
-
-  ;; Build an Alien main that only returns zero, independent of the suite objects.
-  (def compile-sanitizer-probe ((root str) (tmp str) (tgt str)) -> bool (!io !fs !exec)
-    (let* ((src (sh/path-join tmp "san_probe_main.aln"))
-           (obj (sh/path-join tmp "san_probe_main.o"))
-           (_ (write-file src "(def main () -> i64 0)\n"))
-           (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--strict-types" "--verify-ir" "--caps" "none"
-                                 "--target" tgt "--file" src "--out-obj" obj) "")))
-      (if (fx= (at r 0) 0)
-        t
-        (progn (print-err (cat "[FAIL] compile sanitizer probe main:\n" (at r 2))) nil))))
-
-  ;; Compile an empty C translation unit so cc supplies the sanitizer startup and runtime.
-  (def probe-sanitizer ((cc str) (tmp str) (tag str) (flags (list str))) -> bool !exec
-    (let* ((bin (sh/path-join tmp (cat "san_probe_" tag)))
-           (obj (sh/path-join tmp "san_probe_main.o"))
-           (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list "-x" "c" "/dev/null" "-x" "none" obj "-o" bin))) "")))
-      (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0))))
 
   ;; Export the real static inlines from Clang's unoptimized IR, preserving instrumentation.
   (def compile-gate-inlines ((clang str) (inc str) (tmp str) (tag str) (flags (list str))) -> (? str) (!io !exec)
