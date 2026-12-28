@@ -69,6 +69,9 @@
   ;; Items of list i of xs, or none.
   (def- list-at ((xs (vec pr/Mv)) (i i64)) -> (vec pr/Mv) (match (at xs i) ((pr/MvList ys) ys) (_ (vec))))
 
+  ;; True iff s fits the name buffers of the host whole: under 64 bytes and free of NUL.
+  (def- name-fits-p ((s str)) -> bool (and (fx< (len s) 64) (fx< (bytes-find-byte-in s 0 (len s) 0) 0)))
+
   ;; File names xs[0..n), each under 64 bytes and free of NUL, or None.
   (def short-names ((xs (vec pr/Mv)) (n i64)) -> (res/Option (list str)) (names-loop xs (fx- n 1) nil))
 
@@ -77,7 +80,7 @@
     (if (fx< i 0)
       (res/Some acc)
       (match (at xs i)
-        ((pr/MvStr s) (if (and (fx< (len s) 64) (fx< (bytes-find-byte-in s 0 (len s) 0) 0)) (names-loop xs (fx- i 1) (cons s acc)) (res/None)))
+        ((pr/MvStr s) (if (name-fits-p s) (names-loop xs (fx- i 1) (cons s acc)) (res/None)))
         (_ (res/None)))))
 
   ;; True for a manifest slot target.
@@ -240,12 +243,12 @@
   (def published-reply ((body pr/Mv)) -> (list str)
     (let ((xs (shaped= body "l"))) (if (null xs) nil (published-loop (list-at xs 0) 0 nil))))
 
-  ;; Collect names until one is not a string under 64 bytes.
+  ;; Collect names until one is not a string under 64 bytes and free of NUL.
   (def- published-loop ((xs (vec pr/Mv)) (i i64) (acc (list str))) -> (list str)
     (if (fx>= i (len xs))
       (reverse acc)
       (match (at xs i)
-        ((pr/MvStr s) (if (fx< (len s) 64) (published-loop xs (fx+ i 1) (cons s acc)) (reverse acc)))
+        ((pr/MvStr s) (if (name-fits-p s) (published-loop xs (fx+ i 1) (cons s acc)) (reverse acc)))
         (_ (reverse acc)))))
 
   ;; Last LSN replayed once every file is loaded, or nil.

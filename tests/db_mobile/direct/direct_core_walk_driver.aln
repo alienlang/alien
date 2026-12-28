@@ -1049,7 +1049,7 @@
                        ((res/Ok y) (list 0 (op/opened-active y) (op/opened-active-name y) (op/opened-next-seq y)
                                      (op/opened-deferred y) (op/opened-gen y) (salt-text (op/opened-salts y))
                                      (op/opened-lsn y) (op/opened-next-ckpt y) (b01 (op/opened-writable y))
-                                     (b01 (and (op/opened-writable y) (op/opened-fence y))) (op/opened-kept y)
+                                     (b01 (op/opened-fence y)) (op/opened-kept y)
                                      (b01 (op/opened-more y)))))
             (if (fx= (car o) 0) (list 0 (oldopen-active x) (oldopen-name x) (oldopen-next x) (oldopen-deferred x)
                                   (oldopen-gen x) (salt-text (oldopen-salts x)) (oldopen-lsn x) (oldopen-ckpt x)
