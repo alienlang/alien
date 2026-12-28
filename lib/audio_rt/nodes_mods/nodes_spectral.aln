@@ -140,36 +140,36 @@
       (let ((k (fx+ base i)))
         (ir-copy-part irv (if (fx< k n-ir) (f64-vec-set dst i (f64-vec-ref irv k)) dst) (fx+ i 1) base n-ir))))
 
-  ;; Copy bins `0..128` of one partition FFT (`cv`) into flat `[p * 129 + k]` `re`/`im` arrays.
-  (def- copy-bins129 ((src f64-vec) (dst !f64-vec) (off i64) (k i64)) -> !f64-vec
-    (if (fx>= k 129) dst (copy-bins129 src (f64-vec-set dst (fx+ off k) (f64-vec-ref src k)) off (fx+ k 1))))
+  ;; Copy bins `k .. hi` of one partition FFT into their transposed slots `off + [k / 4][p][k mod 4]` (`stride` floats per group).
+  (def- scatter-bins ((src f64-vec) (dst !f64-vec) (off i64) (stride i64) (k i64) (hi i64)) -> !f64-vec
+    (if (fx> k hi) dst
+      (scatter-bins src (f64-vec-set dst (fx+ off (fx+ (fx* stride (fxshr k 2)) (fxand k 3))) (f64-vec-ref src k))
+                    off stride (fx+ k 1) hi)))
 
-  ;; Compute all `P` partition spectra for one IR channel into flat `(re . im)` `f64-vec`s (`P * 129` each).
+  ;; Fill the transposed `[j = 0..32][p][lane = 0..3]` spectra of partitions `p .. n-parts - 1`; pad bins and the imaginary
+  ;; DC and Nyquist bins keep the zeros of `dre` and `dim`.
   (def- ir-all-parts ((irv f64-vec) (p i64) (n-parts i64) (plan fft/FftPlan)
                       (dre !f64-vec) (dim !f64-vec)) -> (pair f64-vec f64-vec)
     (if (fx>= p n-parts)
       (cons dre dim)
-      (let* ((cv (ir-part-fft irv p plan))
-             (off (fx* p 129)))
+      (let ((cv (ir-part-fft irv p plan)) (off (fx* 4 p)) (stride (fx* 4 n-parts)))
         (ir-all-parts irv (fx+ p 1) n-parts plan
-                      (copy-bins129 (fft/complexvec-re cv) dre off 0)
-                      (copy-bins129 (fft/complexvec-im cv) dim off 0)))))
+                      (scatter-bins (fft/complexvec-re cv) dre off stride 0 128)
+                      (scatter-bins (fft/complexvec-im cv) dim off stride 1 127)))))
 
-  ;; Flatten transposed `[j = 0..32][p = 0..P-1][lane = 0..3]` of partition spectra (`src`) into `ev/Val` list.
-  (def- flatten-h-transposed ((src f64-vec) (n-parts i64) (is-im bool)
-                              (j i64) (p i64) (lane i64) (acc (list ev/Val))) -> (list ev/Val)
-    (cond
-      ((fx>= j 33) (reverse acc))
-      ((fx>= p n-parts) (flatten-h-transposed src n-parts is-im (fx+ j 1) 0 0 acc))
-      ((fx>= lane 4) (flatten-h-transposed src n-parts is-im j (fx+ p 1) 0 acc))
-      (t
-       (let* ((k (fx+ (fx* j 4) lane))
-              (v (cond
-                   ((fx> k 128) 0.0)
-                   ((and is-im (or (fx= k 0) (fx= k 128))) 0.0)
-                   (t (f64-vec-ref src (fx+ (fx* p 129) k))))))
-         (flatten-h-transposed src n-parts is-im j p (fx+ lane 1)
-                               (cons (ev/VF (fe/f32-round v)) acc))))))
+  ;; Transposed `(re . im)` spectra (`132 * n-parts` floats per vector) of the left and right IR channels.
+  (def- ir-spectra ((ir-l f64-vec) (ir-r f64-vec) (n-parts i64)) -> (pair (pair f64-vec f64-vec) (pair f64-vec f64-vec))
+    (let ((plan (match (fft/fft-plan-create 256) ((res/Ok pl) pl) ((res/Err m) (error m)))) (n (fx* 132 n-parts)))
+      (cons (ir-all-parts ir-l 0 n-parts plan (f64-vec-make n 0.0) (f64-vec-make n 0.0))
+            (ir-all-parts ir-r 0 n-parts plan (f64-vec-make n 0.0) (f64-vec-make n 0.0)))))
+
+  ;; Prepend `v[0 .. i]`, rounded to f32, to `acc` as `ev/Val` constants.
+  (def- vec-vals ((v f64-vec) (i i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx< i 0) acc (vec-vals v (fx- i 1) (cons (ev/VF (fe/f32-round (f64-vec-ref v i))) acc))))
+
+  ;; Prepend `v[0 .. i]`, rounded to f32, to `acc` as plain floats for `table_set` / `sched-table-set`.
+  (def- vec-floats ((v f64-vec) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0) acc (vec-floats v (fx- i 1) (cons (fe/f32-round (f64-vec-ref v i)) acc))))
 
   ;; Emit W4 FDL push + transposed register-accumulated stereo complex MAC (`33` vector bin groups x `P` partitions).
   (def- w4-fdl-mac ((after (list ir/Stmt)) (n-parts i64) (fdl-cap i64) (fused bool)) -> (list ir/Stmt)
@@ -198,22 +198,13 @@
           (st-v "yl_r" bin-ix "alr") (st-v "yl_m" bin-ix "alm") (st-v "yr_r" bin-ix "arr") (st-v "yr_m" bin-ix "arm"))
         (st-i "fdl_pos" 0 (and (+ "pos" 1) (con cap-m1))))))
 
-  ;; Convert `ev/Val` float list to plain `f64` list for `table_set` / `sched-table-set`.
-  (def- ev-vals-to-f64 ((vs (list ev/Val)) (acc (list f64))) -> (list f64)
-    (if (null vs) (reverse acc)
-      (ev-vals-to-f64 (cdr vs) (cons (match (car vs) ((ev/VF x) x) (_ 0.0)) acc))))
-
   ;; Compute the 4 transposed partitioned stereo IR spectral tables `(h_lr, h_lm, h_rr, h_rm)` for runtime upload into `w4-conv-reverb-table-program` via `table_set` (`table_id = 0, 1, 2, 3`, length `132 * n-parts` each).
   (def w4-conv-ir-tables ((ir-l f64-vec) (ir-r f64-vec) (n-parts i64)) -> (list (list f64))
     (if (or (fx<= n-parts 0) (fx> n-parts 16384))
       (error "audio_rt.nodes_spectral: w4-conv-ir-tables requires n-parts in 1..16384")
-      (let* ((plan (match (fft/fft-plan-create 256) ((res/Ok pl) pl) ((res/Err m) (error m))))
-             (pl (ir-all-parts ir-l 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0) (f64-vec-make (fx* n-parts 129) 0.0)))
-             (pr (ir-all-parts ir-r 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0) (f64-vec-make (fx* n-parts 129) 0.0))))
-        (list (ev-vals-to-f64 (flatten-h-transposed (car pl) n-parts nil 0 0 0 nil) nil)
-              (ev-vals-to-f64 (flatten-h-transposed (cdr pl) n-parts t 0 0 0 nil) nil)
-              (ev-vals-to-f64 (flatten-h-transposed (car pr) n-parts nil 0 0 0 nil) nil)
-              (ev-vals-to-f64 (flatten-h-transposed (cdr pr) n-parts t 0 0 0 nil) nil)))))
+      (let* ((top (fx- (fx* 132 n-parts) 1)) (sp (ir-spectra ir-l ir-r n-parts)) (pl (car sp)) (pr (cdr sp)))
+        (list (vec-floats (car pl) top nil) (vec-floats (cdr pl) top nil)
+              (vec-floats (car pr) top nil) (vec-floats (cdr pr) top nil)))))
 
   ;; Shared builder for W4 stereo uniformly partitioned convolution reverb (`B = 128`, `N = 256`, `latency = 128`).
   ;; When `use-tables` is `t`, `h_lr..h_rm` are runtime-loadable `KTable`s (`table_id = 0..3`, zero baked IR bytes
@@ -226,20 +217,14 @@
              (hk (if use-tables (ir/KTable) (ir/KConst)))
              (consts (if use-tables
                        (nfft/fft-const-inits "w4" 256)
-                       (let* ((plan (match (fft/fft-plan-create 256) ((res/Ok pl) pl) ((res/Err m) (error m))))
-                              (vl (if-some (x ir-l) x (f64-vec-make 1 0.0)))
+                       (let* ((vl (if-some (x ir-l) x (f64-vec-make 1 0.0)))
                               (vr (if-some (x ir-r) x (f64-vec-make 1 0.0)))
-                              (pl (ir-all-parts vl 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0)
-                                                (f64-vec-make (fx* n-parts 129) 0.0)))
-                              (pr (ir-all-parts vr 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0)
-                                                (f64-vec-make (fx* n-parts 129) 0.0))))
+                              (top (fx- h-len 1)) (sp (ir-spectra vl vr n-parts)) (pl (car sp)) (pr (cdr sp)))
                          (append (nfft/fft-const-inits "w4" 256)
-                                 (list (sc/make-constinit "h_lr"
-                                                          (flatten-h-transposed (car pl) n-parts nil 0 0 0 nil))
-                                       (sc/make-constinit "h_lm" (flatten-h-transposed (cdr pl) n-parts t 0 0 0 nil))
-                                       (sc/make-constinit "h_rr"
-                                                          (flatten-h-transposed (car pr) n-parts nil 0 0 0 nil))
-                                       (sc/make-constinit "h_rm" (flatten-h-transposed (cdr pr) n-parts t 0 0 0 nil)))))))
+                                 (list (sc/make-constinit "h_lr" (vec-vals (car pl) top nil))
+                                       (sc/make-constinit "h_lm" (vec-vals (cdr pl) top nil))
+                                       (sc/make-constinit "h_rr" (vec-vals (car pr) top nil))
+                                       (sc/make-constinit "h_rm" (vec-vals (cdr pr) top nil)))))))
              (tables (if use-tables
                        (list (sc/make-tablespec 0 "h_lr" "h_lr" h-len 0 nil)
                              (sc/make-tablespec 1 "h_lm" "h_lm" h-len 0 nil)
