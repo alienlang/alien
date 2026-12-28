@@ -2,6 +2,7 @@
 #
 # cross-build  bootstraps the toolchain and emits every test as COFF at -O1 and -O2 through the public
 #              `build/alien --acr --target x86-64-pc-windows-msvc` CLI, plus the runner and a file test as stock Windows programs.
+#              Also emits the multicore pool and GC checks as stock COFF objects for serial fallback parity.
 #              A separate test-only builder (tests/acr/win64/win64_acr_build.aln) emits the instrumented objects.
 # native       links with the Windows SDK and runs win64_acr_live.exe, for both optimization levels and both
 #              supported link recipes: link.exe without a CRT, and lld-link with the static console CRT.
@@ -50,7 +51,7 @@ jobs:
       - name: Emit COFF objects via public CLI
         run: |
           set -euo pipefail
-          mkdir -p stage/o1 stage/o2 build/expanded
+          mkdir -p stage/o1 stage/o2 stage/stock-o1 stage/stock-o2 build/expanded
           # Full literal paths: check-test-hygiene.aln fails when one of them does not exist.
           sources=(
             tests/acr/win64/win64_fiber_abi.aln
@@ -85,11 +86,24 @@ jobs:
             tests/acr/io_uring/t66_acr_uring_p2.aln
             tests/acr/net/http/t_web_sendfile_live.aln
           )
-          for src in "${sources[@]}"; do
+          multicore_sources=(
+            tests/multicore/mc_pool_parity_test.aln
+            tests/multicore/mc_gc_parity_test.aln
+            tests/multicore/mc_acr_parity_test.aln
+          )
+          for src in "${sources[@]}" "${multicore_sources[@]}"; do
             name=$(basename "$src" .aln)
             for opt in 1 2; do
               build/alien --acr --target x86-64-pc-windows-msvc "-O$opt" --gc-size 65536 --lib-dir lib --lib-dir tests/acr \
                 --file "$src" --out-obj "stage/o$opt/$name.obj"
+            done
+          done
+          # Stock Win64 fork-join runs inline and is checked at one thread.
+          for src in tests/multicore/mc_pool_parity_test.aln tests/multicore/mc_gc_parity_test.aln; do
+            name=$(basename "$src" .aln)
+            for opt in 1 2; do
+              build/alien --target win64 "-O$opt" --gc-size 65536 --lib-dir lib \
+                --file "$src" --out-obj "stage/stock-o$opt/$name-stock.obj"
             done
           done
           # The same programs with one fault or detector inside the runtime: see win64_acr_build.aln.
@@ -159,6 +173,24 @@ jobs:
           for %%f in (obj\%OPT%\*.obj) do (
             %LINK_ACR% /out:stage\%%~nf.exe %%f %ACRLIBS% || exit /b 1
             dumpbin /nologo /headers stage\%%~nf.exe | findstr /r /c:"^ *800000 size of stack reserve" || (echo stack reserve of %%~nf.exe is not 8 MiB& exit /b 1)
+            dumpbin /nologo /imports stage\%%~nf.exe > pe-imports.txt || exit /b 1
+            findstr /i /r /c:"^ *kernel32\.dll *$" pe-imports.txt > nul || (echo kernel32.dll missing from %%~nf.exe& exit /b 1)
+            findstr /i /r /c:"\<WaitOnAddress\>" pe-imports.txt > nul || (echo WaitOnAddress missing from %%~nf.exe& exit /b 1)
+            findstr /i /r /c:"\<ConvertThreadToFiberEx\>" pe-imports.txt > nul || (echo ConvertThreadToFiberEx missing from %%~nf.exe& exit /b 1)
+          )
+          rem The stock multicore stress cases need more than the default 1 MiB stack on the calling thread.
+          if "%LINKER%"=="msvc" (set "LINK_STOCK=link.exe /nologo /subsystem:console /entry:main /nodefaultlib /stack:8388608") else (set "LINK_STOCK=lld-link.exe /nologo /subsystem:console /stack:8388608")
+          set "STOCKLIBS=%SYSLIBS%"
+          if not "%LINKER%"=="msvc" set "STOCKLIBS=%STOCKLIBS% libcmt.lib"
+          for %%f in (obj\stock-%OPT%\*.obj) do (
+            %LINK_STOCK% /out:stage\%%~nf.exe %%f %STOCKLIBS% || exit /b 1
+            dumpbin /nologo /headers stage\%%~nf.exe > pe-headers.txt || exit /b 1
+            powershell.exe -NoProfile -Command "$m = [regex]::Match((Get-Content -Raw pe-headers.txt), '(?im)^ +([0-9a-f]+) size of stack reserve'); if (-not $m.Success -or [Convert]::ToUInt64($m.Groups[1].Value, 16) -lt 8388608) { throw 'stack reserve of %%~nf.exe is below 8 MiB or missing' }" || exit /b 1
+            dumpbin /nologo /imports stage\%%~nf.exe > pe-imports.txt || exit /b 1
+            findstr /i /r /c:"^ *kernel32\.dll *$" pe-imports.txt > nul || (echo kernel32.dll missing from %%~nf.exe& exit /b 1)
+            findstr /i /r /c:"\<WaitOnAddress\>" /c:"\<ConvertThreadToFiberEx\>" pe-imports.txt > nul
+            if errorlevel 2 exit /b 1
+            if not errorlevel 1 (echo ACR API in stock %%~nf.exe& exit /b 1)
           )
           link.exe /nologo /subsystem:console /entry:main /nodefaultlib /out:stage\win64_acr_live.exe obj\win64_acr_live.obj %SYSLIBS% || exit /b 1
           link.exe /nologo /subsystem:console /entry:main /nodefaultlib /out:stage\win64_fs_parity.exe obj\win64_fs_parity-%OPT%.obj %SYSLIBS% || exit /b 1

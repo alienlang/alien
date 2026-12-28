@@ -262,6 +262,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   of checking that it exports all 21 leaves. The import check backs up the linker's undefined-reference
   errors and reports parser, `nm -u`, and leaf-symbol failures distinctly. The shared guest glue supplies
   the compiler's memory intrinsics for both images.
+- The [Windows ACR live workflow](../.github/workflows/windows-acr.yml) now runs stock pool and GC parity and
+  ACR pool, GC and actor parity at `-O1` and `-O2`. Stock parity executables reserve 8 MiB of stack for inline
+  futures. The runner checks child thread origins, resets scheduler settings between cases and reports them on
+  failure. The workflow runs on manual `workflow_dispatch` or pushes to `win-acr-live-*` branches. Ordinary
+  pushes to `main` leave it idle. See the [Windows testing guide](windows.md#how-windows-is-tested).
 - The Capstone Wave-1 and Wave-2 kernel tests now plan every action in MIR-verified Typed Alien-S
   (`capstone_ktest/kcapstone_w1w2_leaves.aln`), so C keeps only the locks, privileged instructions and
   kernel calls (355 to 305 lines across both waves). The shared context fields have compile-time offset
