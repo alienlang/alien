@@ -1,0 +1,724 @@
+;;; ext/ml/rt_aln/core/ptx_disk_cache.aln -- Verified PTX and cubin disk cache for the pure Alien ML runtime.
+;;;
+;;; New callers name an image with ptx-cache-key-full, whose hex SHA-256 commits under length prefixes to the
+;;; exact source bytes, architecture, driver version, compilation options and image kind. Changing any one of
+;;; them therefore misses an old entry instead of serving it under a bare module name, and PTX and cubin images
+;;; built from one source cannot take each other's place. The image calls also make the caller state the kind it
+;;; expects, since a key alone can't show that a well-formed file planted at that name holds the other kind. The
+;;; plain put and get stay as PTX-only wrappers for callers that only hold a key. On disk an entry uses the
+;;; design's exact end-of-file framing: an 84 byte header holding "ALNGPU1" and a NUL, a big-endian u32 image kind (1 for PTX,
+;;; 2 for cubin), the raw 32 byte key SHA-256, a big-endian u64 payload length, and the SHA-256 of that header
+;;; prefix and the payload. Payloads move by length everywhere, so a binary cubin keeps its NUL and high bytes.
+;;; This runtime has no separate route metadata type, and a full key commits to the inputs a route is picked
+;;; from, so verifying the key verifies those inputs too. Because the key sits in the header under the digest
+;;; and a read also compares it with the key that was asked for, swapping two valid entries inside the directory
+;;; reads as a miss on both names. The digest is unkeyed, which means it catches corruption, truncation and
+;;; misplacement rather than proving who wrote the file: the trust boundary is the cache directory itself, which
+;;; this module creates at 0700, requires to be owned by the effective user, and refuses when group or other
+;;; users can write it. Every access goes through one directory descriptor opened once, never through a path
+;;; built from a key, and symlinks are refused rather than followed. Closing a cache invalidates its handle
+;;; before the descriptor goes back to the kernel, so a stale handle can never touch whatever reuses that
+;;; descriptor number, although callers still must not race a close against calls on the same handle. Keys,
+;;; entry digests, reads and writes all stream in bounded chunks, so a 64 MiB source or a large entry never
+;;; needs several whole copies in memory, and a read that still can't afford its payload closes its descriptor
+;;; and misses instead of throwing. Opening a cache also reaps temporary files that have sat untouched for
+;;; over an hour, which is how a killed writer's leftovers go away without touching a live writer's work.
+;;; There is no total size cap here: entries are capped one at a time, while eviction across the whole
+;;; directory belongs to the caller or to an external cleaner, since only they know a useful budget.
+;;; The 64 MiB per-entry cap includes the 84 byte header. Closed handles retain an 8-byte cell tombstone so
+;;; stale copies stay safe; reuse handles rather than opening and closing millions of them per process.
+;;; Linux glibc on x86-64 and aarch64, because open flags and struct stat offsets differ between them.
+;;; The module imports only crypto_hash from the standard library and keeps the few result and error values
+;;; it returns locally, with the wire codes clients already match, so it does not wait on a shared core module.
+;;; Link with: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --file app.aln --link-exe app
+
+(module core.ptx_disk_cache
+  (export PtxDiskCache IMAGE-KIND-PTX IMAGE-KIND-CUBIN
+          RtErr make-RtErr RtErr-p RtErr-code RtErr-msg
+          ERR-INVALID-ARG ERR-NOT-FOUND ERR-IO rt-ok rt-err rt-ok? rt-err-code rt-err-msg
+          ptx-disk-cache-max-entry-bytes ptx-cache-key-full
+          ptx-disk-cache-open ptx-disk-cache-close! ptx-disk-cache-put! ptx-disk-cache-get
+          ptx-disk-cache-put-image! ptx-disk-cache-get-image)
+  (import crypto_hash :as h)
+
+  ;; An open cache: a native cell holding the descriptor of its directory, or -1 once the cache is closed.
+  ;; The cell is what copies of a handle share, so one close invalidates every copy, and it is never freed,
+  ;; because a stale copy still has to be able to read the -1 safely. That costs 8 bytes per open.
+  (struct PtxDiskCache (fd-cell i64))
+
+  ;; Runtime error: a stable wire code for programs and a message for people. A fallible call returns
+  ;; (ok . value) or (err . RtErr), matching the rest of the pure Alien ML runtime.
+  (struct RtErr (code str) (msg str))
+
+  ;; An argument is malformed or out of range.
+  (def ERR-INVALID-ARG () -> str "ERR_INVALID_ARG")
+
+  ;; A verified entry does not exist under the requested key and image kind.
+  (def ERR-NOT-FOUND () -> str "ERR_NOT_FOUND")
+
+  ;; A file operation failed.
+  (def ERR-IO () -> str "ERR_IO")
+
+  ;; Wraps a success value as (ok . v).
+  (def rt-ok ((v any)) -> (pair sym any)
+    (cons 'ok v))
+
+  ;; Builds the failure (err . RtErr) from a wire code and a message.
+  (def rt-err ((code str) (msg str)) -> (pair sym any)
+    (cons 'err (make-RtErr code msg)))
+
+  ;; True for a success result.
+  (def rt-ok? ((r (pair sym any))) -> bool
+    (eq (car r) 'ok))
+
+  ;; Returns the wire code of an error, or "" for a success result.
+  (def rt-err-code ((r (pair sym any))) -> str
+    (if (rt-ok? r) "" (RtErr-code (cdr r))))
+
+  ;; Returns the message of an error, or "" for a success result.
+  (def rt-err-msg ((r (pair sym any))) -> str
+    (if (rt-ok? r) "" (RtErr-msg (cdr r))))
+
+  ;; The image kinds the header can hold. A reader states the one it wants and gets no other kind back.
+  (def IMAGE-KIND-PTX () -> i64 1)
+  (def IMAGE-KIND-CUBIN () -> i64 2)
+
+  ;; The largest entry file in bytes, header included. A bigger file is refused before anything allocates, so
+  ;; a planted file cannot pick this process's memory use. Emitted modules are far smaller than this.
+  (def ptx-disk-cache-max-entry-bytes () -> i64 67108864)
+
+  ;; POSIX calls. open and openat always take a mode, which is harmless when O_CREAT is absent.
+
+  (extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-openat "openat" ((dirfd i32) (name c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-mkdir "mkdir" ((path c-str) (mode u32)) -> i32)
+  (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c c-fsync "fsync" ((fd i32)) -> i32)
+  (extern-c c-renameat "renameat" ((from-dir i32) (from c-str) (to-dir i32) (to c-str)) -> i32)
+  (extern-c c-unlinkat "unlinkat" ((dirfd i32) (name c-str) (flags i32)) -> i32)
+  (extern-c c-geteuid "geteuid" () -> u32)
+  (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-getrandom "getrandom" ((buf c-ptr) (n u64) (flags u32)) -> i64)
+  (extern-c c-fcntl "fcntl" ((fd i32) (cmd i32) (arg i64)) -> i32)
+  (extern-c c-fdopendir "fdopendir" ((fd i32)) -> c-ptr)
+  (extern-c c-readdir "readdir" ((dir c-ptr)) -> c-ptr)
+  (extern-c c-closedir "closedir" ((dir c-ptr)) -> i32)
+  (extern-c c-fstatat "fstatat" ((dirfd i32) (name c-str) (st c-ptr) (flags i32)) -> i32)
+  (extern-c c-time "time" ((p c-ptr)) -> i64)
+
+  ;; The descriptor a handle still owns, or -1 for a closed cache. Every public call starts here, so a handle
+  ;; that was closed can't reach a syscall with a descriptor number the kernel may have handed to someone else.
+  (def- cache-fd ((cache PtxDiskCache)) -> i64 !ffi
+    (let ((cell (ptxdiskcache-fd-cell cache)))
+      (if (fx= cell 0) -1 (ffi-read-i64 cell 0))))
+
+  ;; This thread's errno. Cleanup after a failure can change it, so it belongs in a message and not in a decision.
+  (def- cache-errno () -> i64 !ffi
+    (let ((ep (c-errno-loc)))
+      (if (fx= ep 0) 0 (ffi-read-i32 ep 0))))
+
+  ;; Bytes and digests
+
+  ;; One byte of v, count bytes from the most significant end of a width byte big-endian field.
+  (def- be-byte ((v i64) (shift i64)) -> str
+    (bytes-byte (fxand (fxshr v shift) 255)))
+
+  ;; v as a 4 byte big-endian field.
+  (def- u32-be ((v i64)) -> str
+    (cat (be-byte v 24) (be-byte v 16) (be-byte v 8) (be-byte v 0)))
+
+  ;; v as an 8 byte big-endian field. Callers pass lengths, which are never negative here.
+  (def- u64-be ((v i64)) -> str
+    (cat (be-byte v 56) (be-byte v 48) (be-byte v 40) (be-byte v 32) (u32-be v)))
+
+  ;; The big-endian u32 at offset i in s.
+  (def- u32-be-at ((s str) (i i64)) -> i64
+    (fx+ (fxshl (byte s i) 24)
+         (fx+ (fxshl (byte s (fx+ i 1)) 16) (fx+ (fxshl (byte s (fx+ i 2)) 8) (byte s (fx+ i 3))))))
+
+  ;; The big-endian u64 at offset i in s, or -1 when it needs more than 32 bits. Every length this format can
+  ;; legally carry fits in 32 bits, and refusing the rest here keeps a corrupt length out of the arithmetic.
+  (def- u64-be-at ((s str) (i i64)) -> i64
+    (if (fx= (u32-be-at s i) 0) (u32-be-at s (fx+ i 4)) -1))
+
+  ;; Streaming SHA-256. Nothing here ever builds the whole message, which matters at both ends of the module:
+  ;; a 64 MiB source behind a domain tag and a length prefix doesn't fit in one string at all, and a large
+  ;; entry shouldn't need a second whole copy just to check its digest.
+
+  ;; The bounded chunk every hash, read and write moves at a time.
+  (def- chunk-bytes () -> i64 65536)
+
+  ;; A digest in progress: the midstate after the whole 64 byte blocks so far, which stays "" until the first
+  ;; block fills, the tail that hasn't filled a block yet, and the total byte count the padding needs.
+  (struct ShaState (mid str) (tail str) (total i64))
+
+  ;; An empty digest.
+  (def- sha-init () -> ShaState
+    (make-shastate "" "" 0))
+
+  ;; Absorbs one bounded chunk. Only the tail plus this chunk is ever held together, every whole block in that
+  ;; goes straight into the midstate, and the first blocks of a message start from the standard initial values
+  ;; through bytes-sha256-midstate rather than a copy of those constants living here.
+  (def- sha-update ((st ShaState) (chunk str)) -> ShaState
+    (let* ((held (cat (shastate-tail st) chunk))
+           (n (len held))
+           (full (fxand n -64))
+           (total (fx+ (shastate-total st) (len chunk))))
+      (if (fx= full 0)
+        (make-shastate (shastate-mid st) held total)
+        (let ((mid (shastate-mid st)))
+          (make-shastate (if (fx= (len mid) 0)
+                           (bytes-sha256-midstate (sub held 0 full))
+                           (bytes-sha256-compress mid (sub held 0 full)))
+                         (sub held full n)
+                         total)))))
+
+  ;; Absorbs s from off on, a bounded slice at a time, however large s itself is.
+  (def- sha-update-str ((st ShaState) (s str) (off i64)) -> ShaState
+    (if (fx>= off (len s))
+      st
+      (let ((end (fx+ off (chunk-bytes))))
+        (sha-update-str (sha-update st (sub s off (if (fx> end (len s)) (len s) end))) s end))))
+
+  ;; Absorbs a field behind its big-endian u64 byte length, which is what makes the key material unambiguous:
+  ;; no two different tuples share an encoding, wherever their boundaries fall.
+  (def- sha-update-field ((st ShaState) (s str)) -> ShaState
+    (sha-update-str (sha-update st (u64-be (len s))) s 0))
+
+  ;; The 32 byte digest of everything absorbed so far. A message that never filled a block is just its tail, so
+  ;; the one-shot digest is both simpler and exactly the same answer there.
+  (def- sha-final ((st ShaState)) -> str
+    (let ((mid (shastate-mid st)) (tail (shastate-tail st)))
+      (if (fx= (len mid) 0)
+        (h/digest tail)
+        (bytes-sha256-from-midstate mid "" tail (fx- (shastate-total st) (len tail)) 32))))
+
+  ;; A 4-bit nibble as its lowercase ASCII hex byte.
+  (def- hex-nib ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Bytes s[i..] appended to sb as lowercase hex.
+  (def- hex-push ((sb !strbuf) (s str) (i i64)) -> !strbuf
+    (if (fx>= i (len s))
+      sb
+      (let* ((b (byte s i))
+             ((s1 !strbuf) (strbuf-push-byte! sb (hex-nib (fxshr b 4))))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nib (fxand b 15)))))
+        (hex-push s2 s (fx+ i 1)))))
+
+  ;; s as lowercase hex, two characters per byte.
+  (def- hex-of ((s str)) -> str
+    (strbuf-to-str (hex-push (strbuf-new (fx* (len s) 2)) s 0)))
+
+  ;; True for a kind this format can hold. Every other value fails closed before a key or a syscall exists.
+  (def- image-kind-ok-p ((image-kind i64)) -> bool
+    (or (fx= image-kind (IMAGE-KIND-PTX)) (fx= image-kind (IMAGE-KIND-CUBIN))))
+
+  ;; The key of one image, committing to every input that can change it: the exact source bytes rather than a
+  ;; module name, the architecture, the driver version, the canonical compilation options, and the image kind
+  ;; as a big-endian u32. The domain tag keeps the encoding apart from anything else that hashes a source, and
+  ;; a length prefix before each field means no two tuples share one, wherever their boundaries fall or
+  ;; whatever NUL bytes the source holds. Fields stream into the digest in bounded chunks, so a source of
+  ;; 64 MiB or more gets the same key it would have had as one string, without that string ever existing.
+  ;; Callers put every flag that isn't already visible in the source into options, along with any compiler or
+  ;; emitter build id that could change the image on its own; options may be empty only when the source,
+  ;; driver and architecture really are the whole story. An empty source, architecture or driver version, or a
+  ;; kind that isn't PTX or cubin, returns "" instead of a key, since a forgotten field mustn't produce a
+  ;; usable name for a stale image. Both put and get refuse "" before any syscall.
+  (def ptx-cache-key-full ((source-bytes str) (arch str) (driver-version str) (options str) (image-kind i64))
+      -> str
+    (if (and (fx> (len source-bytes) 0)
+             (fx> (len arch) 0)
+             (fx> (len driver-version) 0)
+             (image-kind-ok-p image-kind))
+      (hex-of (sha-final (sha-update-field
+                          (sha-update-field
+                           (sha-update-field
+                            (sha-update-field
+                             (sha-update-field (sha-update (sha-init) "alien-ptx-disk-cache-v2") source-bytes)
+                             arch)
+                            driver-version)
+                           options)
+                          (u32-be image-kind))))
+      ""))
+
+  ;; True when key has exactly the shape a key builder returns, which is the only name an entry may have. Checking it
+  ;; before any syscall is what keeps slashes, dot entries and NUL bytes away from openat altogether.
+  (def- key-ok-p ((key str) (i i64)) -> bool
+    (cond
+      ((not (fx= (len key) 64)) nil)
+      ((fx>= i 64) t)
+      (t (let ((b (byte key i)))
+           (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+                (key-ok-p key (fx+ i 1)))))))
+
+  ;; The value of one lowercase hex character. Callers check the shape first, so nothing else reaches this.
+  (def- nib-of ((b i64)) -> i64
+    (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+  ;; Key bytes from character i on, appended to sb two characters at a time.
+  (def- key-push ((sb !strbuf) (key str) (i i64)) -> !strbuf
+    (if (fx>= i 64)
+      sb
+      (let (((s1 !strbuf) (strbuf-push-byte! sb (fx+ (fxshl (nib-of (byte key i)) 4)
+                                                    (nib-of (byte key (fx+ i 1)))))))
+        (key-push s1 key (fx+ i 2)))))
+
+  ;; The raw 32 byte SHA-256 behind a checked hex key, which is how the header stores it.
+  (def- key-bytes ((key str)) -> str
+    (strbuf-to-str (key-push (strbuf-new 32) key 0)))
+
+  ;; The 8 byte magic. The version lives in it, so a later format is a different magic and not a field a reader
+  ;; of this one might ignore.
+  (def- entry-magic () -> str
+    (cat "ALNGPU1" (bytes-byte 0)))
+
+  ;; The header bytes the digest covers: the magic, the image kind, the key this entry answers to, and the
+  ;; payload length. Putting the key here is what binds the payload to its name.
+  (def- header-prefix ((image-kind i64) (key str) (n i64)) -> str
+    (cat (entry-magic) (u32-be image-kind) (key-bytes key) (u64-be n)))
+
+  ;; The 84 byte header of an entry holding payload, whose digest covers the header prefix and then the payload
+  ;; in bounded chunks. The payload itself is never copied to build this, and the writer sends the two parts
+  ;; separately for the same reason.
+  (def- entry-header ((image-kind i64) (key str) (payload str)) -> str
+    (let ((prefix (header-prefix image-kind key (len payload))))
+      (cat prefix (sha-final (sha-update-str (sha-update (sha-init) prefix) payload 0)))))
+
+  ;; True when an 84 byte header is the one this read can accept from a file of sz bytes: the magic, the kind
+  ;; that was asked for rather than merely a known kind, the key that was asked for, and a nonzero length that
+  ;; agrees with the file to the byte. Requiring the expected kind matters even though a full key already names
+  ;; one, because the digest is unkeyed and anyone who can plant a file can frame a cubin correctly under a PTX
+  ;; key. A truncated file and a file with trailing bytes both fail the length check here, before a payload
+  ;; byte is read, so there is no prefix of a good entry that this accepts.
+  (def- header-ok-p ((header str) (sz i64) (image-kind i64) (key str)) -> bool
+    (let ((want (u64-be-at header 44)))
+      (and (equal (sub header 0 8) (entry-magic))
+           (fx= (u32-be-at header 8) image-kind)
+           (equal (sub header 12 44) (key-bytes key))
+           (fx> want 0)
+           (fx= want (fx- sz 84)))))
+
+  ;; Linux architecture
+
+  ;; True on aarch64, from machine at offset 260 of struct utsname. Anything else takes the x86-64 layout.
+  (def- host-aarch64? () -> bool !ffi
+    (let* ((ub (ffi-alloc-buf 1024))
+           (rc (c-uname ub))
+           (machine (if (fx= rc 0) (ffi-read-cstr (fx+ ub 260) 65) "")))
+      (ffi-free-buf ub 1024)
+      (equal machine "aarch64")))
+
+  ;; Open flags for one job. x86-64 and aarch64 agree on O_CREAT 64, O_EXCL 128, O_NONBLOCK 2048 and O_CLOEXEC
+  ;; 524288, then part ways: O_DIRECTORY is 65536 against 16384, and O_NOFOLLOW is 131072 against 32768.
+  (def- open-flags ((a64 bool) (job i64)) -> i64
+    (cond
+      ;; O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+      ((fx= job 0) (if a64 573440 720896))
+      ;; O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, where the last flag keeps a planted fifo from
+      ;; wedging the open before fstat gets to refuse it. It changes nothing for a regular file.
+      ((fx= job 1) (if a64 559104 657408))
+      ;; O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC
+      ((fx= job 2) (if a64 557249 655553))
+      ;; O_RDONLY | O_DIRECTORY | O_CLOEXEC, for a parent directory the caller picked. A link there is their
+      ;; choice, and only an fsync ever goes through this descriptor.
+      (t (if a64 540672 589824))))
+
+  ;; What fstat says about fd, as (mode size) with the owner checked in passing, or (-1 -1) when fstat fails
+  ;; or another user owns the object. st_size sits at 48 on both hosts. On x86-64 st_mode is a word at 24 with
+  ;; st_uid at 28, and on aarch64 they sit at 16 and 24.
+  (def- fstat-owner-mode-size ((fd i64) (a64 bool)) -> (pair i64 i64) !ffi
+    (let* ((st (ffi-alloc-buf 256))
+           (rc (c-fstat fd st))
+           (mode (ffi-read-u32 st (if a64 16 24)))
+           (uid (ffi-read-u32 st (if a64 24 28)))
+           (sz (ffi-read-i64-fx st 48)))
+      (ffi-free-buf st 256)
+      (if (and (fx= rc 0) (fx= uid (c-geteuid))) (cons mode sz) (cons -1 -1))))
+
+  ;; True when mode names the wanted kind (16384 directory, 32768 regular) and gives group and other users no
+  ;; write access. Read access for others is allowed, since PTX is not a secret and only a writer can poison
+  ;; the cache, but nothing this module creates grants it.
+  (def- mode-kind-private-p ((mode i64) (kind i64)) -> bool
+    (and (fx= (fxand mode 61440) kind) (fx= (fxand mode 18) 0)))
+
+  ;; Exact descriptor I/O
+
+  ;; The read loop: EINTR retries, a short read continues, and 0 means the file ended where it ended.
+  (def- read-loop ((fd i64) (buf i64) (nbytes i64) (off i64)) -> i64 !ffi
+    (if (fx>= off nbytes)
+      nbytes
+      (let ((n (c-read fd (fx+ buf off) (fx- nbytes off))))
+        (cond
+          ((fx> n 0) (read-loop fd buf nbytes (fx+ off n)))
+          ((fx= n 0) off)
+          ((fx= (cache-errno) 4) (read-loop fd buf nbytes off))
+          (t -1)))))
+
+  ;; The write loop, following short writes and retrying EINTR. A 0 return with bytes left is an error.
+  (def- write-loop ((fd i64) (buf i64) (nbytes i64) (off i64)) -> i64 !ffi
+    (if (fx>= off nbytes)
+      nbytes
+      (let ((n (c-write fd (fx+ buf off) (fx- nbytes off))))
+        (cond
+          ((fx> n 0) (write-loop fd buf nbytes (fx+ off n)))
+          ((and (fx< n 0) (fx= (cache-errno) 4)) (write-loop fd buf nbytes off))
+          (t -1)))))
+
+  ;; Writes s from off on through the caller's bounded buffer, NUL bytes included, and returns true only when
+  ;; every byte landed. The copy through memory is what makes that true, because a c-str argument would end at
+  ;; the first NUL in the header, and moving a chunk at a time is what keeps a large payload from needing a
+  ;; second whole copy beside itself.
+  (def- write-str-chunks ((fd i64) (buf i64) (s str) (off i64)) -> bool !ffi
+    (if (fx>= off (len s))
+      t
+      (let* ((end (fx+ off (chunk-bytes)))
+             (take (fx- (if (fx> end (len s)) (len s) end) off)))
+        (ffi-write-bytes buf take (sub s off (fx+ off take)))
+        (and (fx= (write-loop fd buf take 0) take) (write-str-chunks fd buf s (fx+ off take))))))
+
+  ;; Opening the cache
+
+  ;; True when a path can go to a syscall as it stands.
+  (def- path-ok-p ((path str)) -> bool
+    (and (fx> (len path) 0) (fx< (bytes-find-byte path 0 0) 0)))
+
+  ;; The end of path with its trailing slashes dropped, stopping at 1 so a path of slashes alone stays "/".
+  (def- stripped-end ((path str) (end i64)) -> i64
+    (if (and (fx> end 1) (fx= (byte path (fx- end 1)) 47)) (stripped-end path (fx- end 1)) end))
+
+  ;; True when the last component of a stripped path is "." or "..". The kernel resolves those after following
+  ;; any link in the component before them, so O_NOFOLLOW never gets a chance to refuse that link: "link/."
+  ;; names the directory behind the link as surely as "link" would have if the flag weren't there. Refusing
+  ;; them is what leaves one last component for the flag to protect.
+  (def- final-dot-component-p ((path str)) -> bool
+    (let ((n (len path)))
+      (or (equal path ".")
+          (equal path "..")
+          (and (fx>= n 2) (equal (sub path (fx- n 2) n) "/."))
+          (and (fx>= n 3) (equal (sub path (fx- n 3) n) "/..")))))
+
+  ;; The index of the last slash in path at or before i, or -1.
+  (def- last-slash ((path str) (i i64)) -> i64
+    (cond ((fx< i 0) -1)
+          ((fx= (byte path i) 47) i)
+          (t (last-slash path (fx- i 1)))))
+
+  ;; The parent of a stripped path: "." for a bare name, "/" for a name directly under the root, and everything
+  ;; before the last slash otherwise. Repeated slashes can leave one at the end of that, which a directory open
+  ;; doesn't mind.
+  (def- parent-of ((path str)) -> str
+    (let ((i (last-slash path (fx- (len path) 1))))
+      (cond ((fx< i 0) ".") ((fx= i 0) "/") (t (sub path 0 i)))))
+
+  ;; Fsyncs the parent of a directory this call just created, since the new name lives in the parent and a
+  ;; power cut could otherwise take the whole cache directory away again, synced entries included. A racing
+  ;; creator that lost the mkdir doesn't need this, because the one that won did it.
+  (def- fsync-parent ((path str) (a64 bool)) -> bool !ffi
+    (let ((fd (c-open (parent-of path) (open-flags a64 3) 0)))
+      (if (fx< fd 0)
+        nil
+        (let ((ok (fx= (c-fsync fd) 0)))
+          (c-close fd)
+          ok))))
+
+  ;; Reaping stale temporary files
+
+  ;; How long a temporary file has to sit untouched before an open treats it as a dead writer's leftover. A
+  ;; live writer touches its file when it creates it and again as the bytes land, and no entry this cache
+  ;; accepts takes anywhere near an hour to write, so the margin is wide in both directions.
+  (def- stale-temp-seconds () -> i64 3600)
+
+  ;; True for a name of the shape a writer picks, with something after the prefix. Entry names are 64 hex
+  ;; characters, so nothing a reader could ask for can look like this.
+  (def- temp-name-p ((name str)) -> bool
+    (and (fx> (len name) 5) (equal (sub name 0 5) ".tmp.")))
+
+  ;; Unlinks name when it is this user's regular file and its modification time is more than the threshold in
+  ;; the past. The stat doesn't follow a link, so a planted link of any age stays, and a clock that puts a
+  ;; file in the future keeps it too. st_mtime sits at 88 on both hosts, while st_mode and st_uid move as they
+  ;; do for fstat. Writers never reuse a name, which is what makes the gap between the stat and the unlink
+  ;; harmless: nothing live can appear under a name that was already an hour old.
+  (def- reap-one-temp ((dir-fd i64) (a64 bool) (now i64) (name str)) -> nil !ffi
+    (let* ((st (ffi-alloc-buf 256))
+           (rc (c-fstatat dir-fd name st 256))
+           (mode (ffi-read-u32 st (if a64 16 24)))
+           (uid (ffi-read-u32 st (if a64 24 28)))
+           (mtime (ffi-read-i64-fx st 88)))
+      (ffi-free-buf st 256)
+      (if (and (fx= rc 0)
+               (fx= uid (c-geteuid))
+               (fx= (fxand mode 61440) 32768)
+               (fx> (fx- now mtime) (stale-temp-seconds)))
+        (progn (c-unlinkat dir-fd name 0) nil)
+        nil)))
+
+  ;; Walks a directory listing and offers every temporary name to the reaper. d_name starts at byte 19 of
+  ;; struct dirent on both hosts.
+  (def- reap-listing ((dir-fd i64) (a64 bool) (now i64) (dir i64)) -> nil !ffi
+    (let ((ent (c-readdir dir)))
+      (if (fx= ent 0)
+        nil
+        (let* ((raw (ffi-read-cstr (fx+ ent 19) 256)) (name (if (stringp raw) raw "")))
+          (if (temp-name-p name) (reap-one-temp dir-fd a64 now name) nil)
+          (reap-listing dir-fd a64 now dir)))))
+
+  ;; Reaps the stale temporary files behind dir-fd, on a duplicate descriptor because fdopendir takes ownership
+  ;; of the one it is given and the cache still needs its own, and F_DUPFD_CLOEXEC is what keeps the duplicate
+  ;; out of any child a concurrent thread forks in the meantime. Listing through the descriptor rather than the
+  ;; path is what keeps a renamed path from pointing the cleanup at a different directory. This is housekeeping,
+  ;; so every failure here just leaves the files for a later open instead of failing this one.
+  (def- reap-stale-temps ((dir-fd i64) (a64 bool)) -> nil !ffi
+    (let ((now (c-time 0)))
+      (if (fx<= now 0)
+        nil
+        (let ((dup-fd (c-fcntl dir-fd 1030 0)))
+          (if (fx< dup-fd 0)
+            nil
+            (let ((dir (c-fdopendir dup-fd)))
+              (if (fx= dir 0)
+                (progn (c-close dup-fd) nil)
+                (progn (reap-listing dir-fd a64 now dir) (c-closedir dir) nil))))))))
+
+  ;; Checks an opened directory descriptor and wraps it in a handle, or closes it and explains the refusal.
+  ;; Housekeeping runs only on a directory that passed, since a directory this user doesn't own isn't ours to
+  ;; clean, and a cell that can't be allocated closes the descriptor rather than handing back a handle whose
+  ;; close couldn't invalidate it.
+  (def- admit-cache-dir ((fd i64) (a64 bool)) -> (pair sym any) !ffi
+    (let ((seen (fstat-owner-mode-size fd a64)))
+      (if (not (mode-kind-private-p (car seen) 16384))
+        (progn (c-close fd)
+               (rt-err (ERR-IO)
+                         "the PTX disk cache directory is not owned by this user, or group or other users can write it"))
+        (let ((cell (c-malloc 8)))
+          (if (fx= cell 0)
+            (progn (c-close fd) (rt-err (ERR-IO) "cannot allocate a PTX disk cache handle"))
+            (progn (ffi-write-i64 cell 0 fd)
+                   (reap-stale-temps fd a64)
+                   (rt-ok (make-ptxdiskcache cell))))))))
+
+  ;; Opens a stripped path whose last component is a real name, creating and then syncing a new directory into
+  ;; its parent first.
+  (def- open-stripped ((path str) (a64 bool)) -> (pair sym any) !ffi
+    (let ((made (c-mkdir path 448)))
+      (if (and (fx= made 0) (not (fsync-parent path a64)))
+        (rt-err (ERR-IO) "the PTX disk cache directory was created, but its parent did not fsync")
+        (let ((fd (c-open path (open-flags a64 0) 0)))
+          (if (fx< fd 0)
+            (rt-err (ERR-IO)
+                      (cat "cannot open the PTX disk cache directory '" path "' (errno " (str (cache-errno)) ")"))
+            (admit-cache-dir fd a64))))))
+
+  ;; (ok . PtxDiskCache) for the cache at path, creating the directory at 0700 when it is not there yet, or
+  ;; (err . RtErr). Trailing slashes come off before anything else, because the kernel resolves "link/" by
+  ;; following the link and O_NOFOLLOW only ever protects a last component that's still there when the open
+  ;; happens, and a final "." or ".." is refused for the same reason. mkdir races are fine, because whoever
+  ;; loses still opens the same directory, and a mkdir failure that matters shows up as an open failure. Only
+  ;; the last component is protected from symlinks: the caller picks the parent, and this checks the directory
+  ;; that ends up holding the entries. A directory descriptor pins that directory, so a later rename of the
+  ;; path cannot move the cache under this process.
+  (def ptx-disk-cache-open ((path str)) -> (pair sym any) !ffi
+    (if (not (path-ok-p path))
+      (rt-err (ERR-INVALID-ARG) "the PTX disk cache path is empty or holds a NUL byte")
+      (let ((stripped (sub path 0 (stripped-end path (len path)))))
+        (if (final-dot-component-p stripped)
+          (rt-err (ERR-INVALID-ARG) "the PTX disk cache path does not end in . or ..")
+          (open-stripped stripped (host-aarch64?))))))
+
+  ;; Closes the directory descriptor and invalidates the handle first, which is the order that matters: by the
+  ;; time the kernel can hand that descriptor number to another cache, this handle and every copy of it already
+  ;; hold -1, so their puts and gets refuse before any syscall and a second close is a harmless nil. Entries
+  ;; on disk are untouched.
+  (def ptx-disk-cache-close! ((cache PtxDiskCache)) -> bool !ffi
+    (let ((fd (cache-fd cache)))
+      (if (fx< fd 0)
+        nil
+        (progn (ffi-write-i64 (ptxdiskcache-fd-cell cache) 0 -1) (fx= (c-close fd) 0)))))
+
+  ;; Writing an entry
+
+  ;; Hashes and builds the header, then writes both parts and syncs the bytes before rename. Its caller traps
+  ;; every allocation here with the descriptor and native buffer outside the trap.
+  (def- write-opened ((fd i64) (buf i64) (image-kind i64) (key str) (payload str)) -> bool !ffi
+    (let ((header (entry-header image-kind key payload)))
+      (and (write-str-chunks fd buf header 0)
+           (write-str-chunks fd buf payload 0)
+           (fx= (c-fsync fd) 0))))
+
+  ;; Writes and closes a fresh temporary descriptor. Both fd and buf live outside xa-try, so a failure while
+  ;; hashing, building the header or copying a chunk still closes fd and frees buf before reporting failure.
+  (def- fill-temp-file ((fd i64) (image-kind i64) (key str) (payload str)) -> bool (!ffi !try)
+    (let ((buf (c-malloc (chunk-bytes))))
+      (if (fx= buf 0)
+        (progn (c-close fd) nil)
+        (let* ((tried (xa-try (lambda () -> bool (write-opened fd buf image-kind key payload))))
+               (ok (and (eq (at tried 0) 'ok) (at tried 1)))
+               (closed (fx= (c-close fd) 0)))
+          (c-free buf)
+          (and ok closed)))))
+
+  ;; Renames a filled temporary file over key and fsyncs the directory, which is what makes the new name
+  ;; itself durable. Readers see either the old entry or the whole new one, never a partial write. A failure
+  ;; removes the temporary file, whose random name belongs to this call alone.
+  (def- install-temp-file ((dir-fd i64) (name str) (key str) (fd i64) (image-kind i64) (payload str))
+      -> (pair sym any) (!ffi !try)
+    (if (and (fill-temp-file fd image-kind key payload) (fx= (c-renameat dir-fd name dir-fd key) 0))
+      (if (fx= (c-fsync dir-fd) 0)
+        (rt-ok t)
+        (rt-err (ERR-IO) "the PTX disk cache entry is installed, but its directory did not fsync"))
+      (progn (c-unlinkat dir-fd name 0)
+             (rt-err (ERR-IO) "cannot write the PTX disk cache entry"))))
+
+  ;; Fills buf with 16 random bytes from off on, following short reads and retrying EINTR, and returns false for
+  ;; any other failure. Calling getrandom directly rather than through a builtin that raises is the point: a
+  ;; sandbox that answers EPERM is an ordinary I/O failure for a cache, and it shouldn't take the process down
+  ;; or push a caller into inventing a predictable temporary name.
+  (def- random-loop ((buf i64) (off i64)) -> bool !ffi
+    (if (fx>= off 16)
+      t
+      (let ((n (c-getrandom (fx+ buf off) (fx- 16 off) 0)))
+        (cond ((fx> n 0) (random-loop buf (fx+ off n)))
+              ((and (fx< n 0) (fx= (cache-errno) 4)) (random-loop buf off))
+              (t nil)))))
+
+  ;; A fresh name with 128 random bits, "" for getrandom refusal, or "!" for allocation failure. The native
+  ;; buffer stays outside xa-try, so building a name never unwinds past its free.
+  (def- temp-name () -> str (!ffi !try)
+    (let ((buf (c-malloc 16)))
+      (if (fx= buf 0)
+        "!"
+        (let ((tried (xa-try (lambda () -> str
+                              (if (random-loop buf 0) (cat ".tmp." (hex-of (ffi-read-str buf 16))) "")))))
+          (c-free buf)
+          (if (eq (at tried 0) 'ok) (at tried 1) "!")))))
+
+  ;; Creates a temporary file under a fresh random name and installs it, retrying while the name is taken.
+  ;; O_EXCL is what decides that, so no name is ever reused and nothing planted earlier is written through. A
+  ;; randomness failure stops here with ERR_IO and creates nothing at all.
+  (def- put-attempt ((dir-fd i64) (a64 bool) (key str) (image-kind i64) (payload str) (tries i64))
+      -> (pair sym any) (!ffi !try)
+    (if (fx<= tries 0)
+      (rt-err (ERR-IO) "cannot create a temporary file in the PTX disk cache directory")
+      (let ((name (temp-name)))
+        (cond
+          ((fx= (len name) 0)
+           (rt-err (ERR-IO) "the system would not give randomness for a PTX disk cache temporary file"))
+          ((equal name "!") (rt-err (ERR-IO) "cannot allocate a PTX disk cache temporary name"))
+          (t (let ((fd (c-openat dir-fd name (open-flags a64 2) 384)))
+               (cond
+                 ((fx>= fd 0) (install-temp-file dir-fd name key fd image-kind payload))
+                 ((fx= (cache-errno) 17) (put-attempt dir-fd a64 key image-kind payload (fx- tries 1)))
+                 (t (rt-err (ERR-IO) "cannot create a temporary file in the PTX disk cache directory")))))))))
+
+  ;; (ok . t) once payload is the entry of image-kind for key, replacing whatever was there, corrupt entries
+  ;; and symlinks included, because renameat replaces the name itself. The temporary file lives in the cache
+  ;; directory at 0600, which keeps the rename on one filesystem and therefore atomic. The payload moves by
+  ;; length, so a cubin keeps every NUL and high byte. A closed cache, an unknown kind, an empty payload and a
+  ;; payload that would push the entry past the cap are refused, since a read would refuse all of them anyway.
+  (def ptx-disk-cache-put-image! ((cache PtxDiskCache) (image-kind i64) (key str) (payload str))
+      -> (pair sym any) (!ffi !try)
+    (let ((dir-fd (cache-fd cache)))
+      (cond
+        ((fx< dir-fd 0) (rt-err (ERR-INVALID-ARG) "the PTX disk cache is not open"))
+        ((not (image-kind-ok-p image-kind))
+         (rt-err (ERR-INVALID-ARG) "a PTX disk cache image kind is PTX or cubin"))
+        ((not (key-ok-p key 0)) (rt-err (ERR-INVALID-ARG) "a PTX disk cache key is 64 lowercase hex characters"))
+        ((fx= (len payload) 0) (rt-err (ERR-INVALID-ARG) "a PTX disk cache payload is not empty"))
+        ((fx> (fx+ (len payload) 84) (ptx-disk-cache-max-entry-bytes))
+         (rt-err (ERR-INVALID-ARG) "a PTX disk cache entry is at most 64 MiB, header included"))
+        (t (put-attempt dir-fd (host-aarch64?) key image-kind payload 8)))))
+
+  ;; Stores PTX under key, for callers that only hold a key. New work states the kind it means.
+  (def ptx-disk-cache-put! ((cache PtxDiskCache) (key str) (payload str)) -> (pair sym any) (!ffi !try)
+    (ptx-disk-cache-put-image! cache (IMAGE-KIND-PTX) key payload))
+
+  ;; Reading an entry
+
+  ;; The single miss every refusal returns. Corruption looks exactly like absence on purpose: the caller's
+  ;; answer to both is to emit the module again, and its next put replaces the bad file atomically. Nothing
+  ;; here unlinks a bad entry, because a concurrent process may already have renamed a good one over it, and
+  ;; deleting that would turn one wasted emit into two. An entry this process can't afford to hold misses the
+  ;; same way, for the same reason: emitting again is a correct answer, and crashing isn't.
+  (def- cache-miss () -> (pair sym any)
+    (rt-err (ERR-NOT-FOUND) "PTX disk cache miss"))
+
+  ;; True when the file has no byte past the ones already read, with EINTR retried rather than read as a byte.
+  (def- at-eof-p ((fd i64) (buf i64)) -> bool !ffi
+    (let ((n (c-read fd buf 1)))
+      (cond ((fx= n 0) t)
+            ((and (fx< n 0) (fx= (cache-errno) 4)) (at-eof-p fd buf))
+            (t nil))))
+
+  ;; The rest of a payload, a bounded chunk at a time into the digest and the builder together, or "" when a
+  ;; read came up short. At the end the file has to be exactly where it started, with no byte past the payload
+  ;; and the size the read began from, and the recomputed digest has to match: a file that changed under the
+  ;; read would otherwise hand back a prefix of one version wearing the size of another.
+  (def- read-payload ((fd i64) (a64 bool) (sz i64) (buf i64) (want-digest str) (sb !strbuf) (st ShaState)
+                      (left i64))
+      -> str !ffi
+    (if (fx<= left 0)
+      (if (and (at-eof-p fd buf)
+               (fx= (cdr (fstat-owner-mode-size fd a64)) sz)
+               (equal (sha-final st) want-digest))
+        (strbuf-to-str sb)
+        "")
+      (let ((take (if (fx> left (chunk-bytes)) (chunk-bytes) left)))
+        (if (not (fx= (read-loop fd buf take 0) take))
+          ""
+          (let* ((chunk (ffi-read-str buf take)) ((sb1 !strbuf) (strbuf-push-str! sb chunk)))
+            (read-payload fd a64 sz buf want-digest sb1 (sha-update st chunk) (fx- left take)))))))
+
+  ;; The verified payload behind an opened descriptor, or "" for anything that isn't one. Owner, file kind,
+  ;; permissions and size come first, symlinks never get this far because O_NOFOLLOW refuses them at the open,
+  ;; and the header comes next, so a planted file can't make this allocate or read a payload it was never
+  ;; going to accept. The builder is the one allocation the payload's size decides, and the caller traps it.
+  (def- read-opened ((fd i64) (a64 bool) (buf i64) (image-kind i64) (key str)) -> str !ffi
+    (let* ((seen (fstat-owner-mode-size fd a64)) (sz (cdr seen)))
+      (if (not (and (mode-kind-private-p (car seen) 32768)
+                    (fx> sz 84)
+                    (fx<= sz (ptx-disk-cache-max-entry-bytes))
+                    (fx= (read-loop fd buf 84 0) 84)))
+        ""
+        (let ((header (ffi-read-str buf 84)))
+          (if (not (header-ok-p header sz image-kind key))
+            ""
+            (read-payload fd a64 sz buf (sub header 52 84) (strbuf-new (fx- sz 84))
+                          (sha-update (sha-init) (sub header 0 52)) (fx- sz 84)))))))
+
+  ;; Reads an opened entry and closes it on every path there is. The descriptor and the bounded buffer both
+  ;; live outside the trap, so an allocation failure partway through a large payload lands here as an ordinary
+  ;; miss with nothing leaked, instead of unwinding past the close and taking an uncaught error to a caller
+  ;; that only asked whether a module was cached.
+  (def- get-opened ((fd i64) (a64 bool) (image-kind i64) (key str)) -> (pair sym any) (!ffi !try)
+    (let ((buf (c-malloc (chunk-bytes))))
+      (if (fx= buf 0)
+        (progn (c-close fd) (cache-miss))
+        (let ((tried (xa-try (lambda () -> str (read-opened fd a64 buf image-kind key)))))
+          (c-free buf)
+          (c-close fd)
+          (if (and (eq (at tried 0) 'ok) (fx> (len (at tried 1)) 0)) (rt-ok (at tried 1)) (cache-miss))))))
+
+  ;; (ok . payload) for a verified entry of image-kind, (err . ERR_NOT_FOUND) for anything else that can be
+  ;; wrong with the file or with this process's memory, and (err . ERR_INVALID_ARG) for a closed cache or for a
+  ;; kind or key this cache could never have written. The key asked for, the stored key, file kind, owner,
+  ;; permissions, size, exact end of file, magic, image kind, length and digest all have to agree before a byte
+  ;; comes back, so a cubin framed perfectly under a PTX key still misses when PTX was asked for.
+  (def ptx-disk-cache-get-image ((cache PtxDiskCache) (image-kind i64) (key str)) -> (pair sym any) (!ffi !try)
+    (let ((dir-fd (cache-fd cache)))
+      (cond
+        ((fx< dir-fd 0) (rt-err (ERR-INVALID-ARG) "the PTX disk cache is not open"))
+        ((not (image-kind-ok-p image-kind))
+         (rt-err (ERR-INVALID-ARG) "a PTX disk cache image kind is PTX or cubin"))
+        ((not (key-ok-p key 0)) (rt-err (ERR-INVALID-ARG) "a PTX disk cache key is 64 lowercase hex characters"))
+        (t (let* ((a64 (host-aarch64?)) (fd (c-openat dir-fd key (open-flags a64 1) 0)))
+             (if (fx< fd 0) (cache-miss) (get-opened fd a64 image-kind key)))))))
+
+  ;; Reads PTX under key, for callers that only hold a key. A cubin at that name misses, as it always has.
+  (def ptx-disk-cache-get ((cache PtxDiskCache) (key str)) -> (pair sym any) (!ffi !try)
+    (ptx-disk-cache-get-image cache (IMAGE-KIND-PTX) key)))

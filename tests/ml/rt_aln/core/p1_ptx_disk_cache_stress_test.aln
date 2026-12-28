@@ -1,0 +1,1508 @@
+;;; tests/ml/rt_aln/core/p1_ptx_disk_cache_stress_test.aln -- Stress test for the verified PTX and cubin disk cache.
+;;; It fills a cache with 500 coexisting entries, flips every single bit of every full-key field in turn, plants
+;;; every truncation and a flipped bit in every byte of an entry plus forged headers whose digests are correct,
+;;; round-trips binary cubins full of NUL bytes beside the PTX they came from, attacks entries and the directory
+;;; itself with symlinks in every spelling and traversal keys, reuses a closed cache's descriptor number under
+;;; a stale handle, plants permissive directories and entries, a fifo and dead writers' temporary files, keys a
+;;; 64 MiB source and round-trips a 16 MiB cubin, and races four processes on one key from a cold directory and
+;;; then on a seeded key with a dedicated reader and a kernel watch that rejects every unlink gap. Forked
+;;; children exercise low-memory get/put cleanup and getrandom plus all three fsync refusals. No GPU, Linux glibc only.
+;;;
+;;; The identity groups go through the cache's own ptx-cache-key-full, so what's on test is the binding the
+;;; module promises rather than a convention a caller might follow. That distinction matters, because a key
+;;; that named a registry entry and no driver would hit the old image after a source change under an unchanged
+;;; name. A full key takes the exact source bytes, architecture, driver version, options and image kind, while
+;;; the image calls make every read state whether it wants PTX or a cubin. This file's name ends in _test.aln on
+;;; purpose: the rt_aln section of run_ml_tests.aln auto-discovers suites under tests/ml/rt_aln/ and its
+;;; immediate subdirectories, so nothing here can quietly drop out of the matrix.
+;;; Usage: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;          --file tests/ml/rt_aln/core/p1_ptx_disk_cache_stress_test.aln \
+;;;          --link-exe /tmp/p1_ptx_disk_cache_stress_test --link-lib dl --link-lib pthread --link-lib m \
+;;;          && /tmp/p1_ptx_disk_cache_stress_test
+
+(import core.ptx_disk_cache :as dc)
+(import crypto_hash :as h)
+(import str :as s)
+
+;; POSIX calls the suite needs to attack the cache from outside and to fork its storms.
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-mkdtemp "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
+(extern-c c-symlink "symlink" ((target c-str) (path c-str)) -> i32)
+(extern-c c-mkdir "mkdir" ((path c-str) (mode u32)) -> i32)
+(extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
+(extern-c c-unlink "unlink" ((path c-str)) -> i32)
+(extern-c c-chmod "chmod" ((path c-str) (mode u32)) -> i32)
+(extern-c c-rename "rename" ((from c-str) (to c-str)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-exit-now "_exit" ((rc i32)) -> void)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-pipe "pipe" ((fds c-ptr)) -> i32)
+(extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-errno-loc "__errno_location" () -> c-ptr)
+(extern-c c-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
+(extern-c c-geteuid "geteuid" () -> u32)
+(extern-c c-utimensat "utimensat" ((dirfd i32) (path c-str) (times c-ptr) (flags i32)) -> i32)
+(extern-c c-time "time" ((p c-ptr)) -> i64)
+(extern-c c-fcntl "fcntl" ((fd i32) (cmd i32) (arg i64)) -> i32)
+(extern-c c-getrlimit "getrlimit" ((resource i32) (limits c-ptr)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (limits c-ptr)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-inotify-init "inotify_init1" ((flags i32)) -> i32)
+(extern-c c-inotify-watch "inotify_add_watch" ((fd i32) (path c-str) (mask u32)) -> i32)
+
+;; Records one check. State packs the total under a million and the failures above it, as in the sibling tests.
+(def- chk ((st0 i64) (ok bool) (label str)) -> i64 !io
+  (if ok (fx+ st0 1) (progn (print (cat "[FAIL] " label)) (fx+ st0 1000001))))
+
+;; A C string the caller frees.
+(def- cstr ((s str)) -> i64 !ffi
+  (let ((p (c-malloc (fx+ (len s) 1))))
+    (ffi-write-bytes p (len s) s)
+    (ffi-write-u8 p (len s) 0)
+    p))
+
+;; This thread's errno.
+(def- last-errno () -> i64 !ffi
+  (let ((ep (c-errno-loc)))
+    (if (fx= ep 0) 0 (ffi-read-i32 ep 0))))
+
+;; A path inside a directory.
+(def- in-dir ((dir str) (name str)) -> str
+  (cat dir "/" name))
+
+;; True for the one miss every refusal returns.
+(def- miss-p ((res (pair sym any))) -> bool
+  (equal (dc/rt-err-code res) "ERR_NOT_FOUND"))
+
+;; True for an invalid argument, which is how a bad key reads rather than as a miss.
+(def- invalid-p ((res (pair sym any))) -> bool
+  (equal (dc/rt-err-code res) "ERR_INVALID_ARG"))
+
+;; True when a result is a hit carrying exactly text, byte for byte.
+(def- hit-is ((res (pair sym any)) (text str)) -> bool
+  (and (dc/rt-ok? res) (equal (cdr res) text)))
+
+;; The full st_mode of path without following a link, or -1.
+(def- mode-of ((path str)) -> i64 !fs-ro
+  (let ((st (sys-lstat path)))
+    (if (null st) -1 (nth 2 st))))
+
+;; True when path itself, not its target, has the given file kind (32768 regular, 40960 symlink).
+(def- kind-is ((path str) (kind i64)) -> bool !fs-ro
+  (fx= (fxand (mode-of path) 61440) kind))
+
+;; How many names in a listing are temporary files of the cache.
+(def- tmp-count ((names (list str))) -> i64
+  (cond ((null names) 0)
+        ((s/starts-with (car names) ".tmp") (fx+ 1 (tmp-count (cdr names))))
+        (t (tmp-count (cdr names)))))
+
+;; Removes every name in dir that a plain unlink can remove, links included.
+(def- remove-names ((dir str) (names (list str))) -> nil !ffi
+  (if (null names) nil (progn (c-unlink (in-dir dir (car names))) (remove-names dir (cdr names)))))
+
+;; Empties and removes a directory, and checks that the removal really happened.
+(def- remove-dir ((st0 i64) (dir str) (label str)) -> i64 (!io !ffi !fs-ro)
+  (remove-names dir (sys-readdir dir))
+  (chk st0 (fx= (c-rmdir dir) 0) label))
+
+;; Deterministic PTX-like payloads. The filler is comment lines whose bytes depend on the seed and the position,
+;; so a torn, reordered or stale payload cannot compare equal to the one that was asked for.
+
+;; One filler byte: "//" at the start of each 64 byte line, a newline at the end, position-dependent text between.
+(def- filler-byte ((i i64) (seed i64)) -> i64
+  (let ((col (fxmod i 64)))
+    (cond ((fx< col 2) 47)
+          ((fx= col 63) 10)
+          (t (fx+ 33 (fxmod (fx+ seed (fx+ (fx* i 31) (fxshr i 3))) 94))))))
+
+;; Filler bytes from i to n, appended to the builder.
+(def- fill-bytes ((sb !strbuf) (i i64) (n i64) (seed i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let (((next !strbuf) (strbuf-push-byte! sb (filler-byte i seed))))
+      (fill-bytes next (fx+ i 1) n seed))))
+
+;; n bytes of deterministic filler for a seed.
+(def- filler ((n i64) (seed i64)) -> str
+  (if (fx<= n 0) "" (strbuf-to-str (fill-bytes (strbuf-new n) 0 n seed))))
+
+;; A payload of exactly total bytes: a readable header, then filler. Callers keep the header shorter.
+(def- sized-payload ((header str) (total i64) (seed i64)) -> str
+  (cat header (filler (fx- total (len header)) seed)))
+
+;; Binary cubin payloads. Thirty-seven is odd, so it walks all 256 byte values inside every 256 byte block,
+;; and the block term keeps two blocks from being copies of each other. A payload that stopped at its first NUL,
+;; or that lost a high byte on the way through a C string, can't compare equal to one of these.
+
+;; One binary filler byte at position i.
+(def- binary-byte ((i i64) (seed i64)) -> i64
+  (fxmod (fx+ seed (fx+ (fx* i 37) (fx* (fx/ i 256) 11))) 256))
+
+;; Binary bytes from i to n, appended to the builder.
+(def- fill-binary ((sb !strbuf) (i i64) (n i64) (seed i64)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let (((next !strbuf) (strbuf-push-byte! sb (binary-byte i seed))))
+      (fill-binary next (fx+ i 1) n seed))))
+
+;; A cubin-shaped payload of exactly total bytes: the ELF magic a real cubin starts with, then binary filler.
+(def- cubin-payload ((total i64) (seed i64)) -> str
+  (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (bytes-byte 0)
+       (strbuf-to-str (fill-binary (strbuf-new (fx- total 8)) 0 (fx- total 8) seed))))
+
+;; Key identities
+
+;; The text fields of one image. The kind rides beside them rather than in the struct, since the same source
+;; legitimately produces both a PTX image and a cubin and the tests ask for each in turn.
+(struct Identity (source str) (arch str) (driver str) (options str))
+
+;; The cache's own full key for an identity and a kind, with nothing folded into another field on the way.
+(def- identity-key-kind ((id Identity) (image-kind i64)) -> str
+  (dc/ptx-cache-key-full (identity-source id) (identity-arch id) (identity-driver id) (identity-options id)
+                         image-kind))
+
+;; The PTX key of an identity, which is what the matrix and the one-bit walk store.
+(def- identity-key ((id Identity)) -> str
+  (identity-key-kind id (dc/IMAGE-KIND-PTX)))
+
+;; A full key for a named stress target, so even the groups that only need a name on disk use the key production
+;; would.
+(def- stress-key ((name str) (arch str)) -> str
+  (dc/ptx-cache-key-full (cat ".visible .entry " name "() { ret; }\n") arch "550.54.15" "-O2"
+                         (dc/IMAGE-KIND-PTX)))
+
+;; One of ten PTX sources, differing in the entry name and in a constant the kernel would bake in.
+(def- source-of ((i i64)) -> str
+  (cat ".visible .entry kernel_" (str i) "(.param .u64 p) {\n  mov.u32 %r1, " (str (fx+ 1000 (fx* i 7))) ";\n  ret;\n}\n"))
+
+;; One of the two architectures.
+(def- arch-of ((i i64)) -> str
+  (nth i (list "sm_80" "sm_90")))
+
+;; One of five driver stamps.
+(def- driver-of ((i i64)) -> str
+  (nth i (list "535.104.05" "550.54.15" "560.35.03" "570.86.15" "580.65.06")))
+
+;; One of five option sets.
+(def- options-of ((i i64)) -> str
+  (nth i (list "-O2" "-O3" "-O2 --maxrregcount=128" "-O2 --use_fast_math" "-O0 -G")))
+
+;; The identity of matrix entry i, where i runs over 10 sources by 2 architectures by 5 drivers by 5 option
+;; sets. Most pairs in the matrix share three fields of four, which is what makes a key that quietly dropped a
+;; field show up as a collision here rather than as a stale hit in production.
+(def- matrix-identity ((i i64)) -> Identity
+  (make-identity (source-of (fxmod i 10))
+                 (arch-of (fxmod (fx/ i 10) 2))
+                 (driver-of (fxmod (fx/ i 20) 5))
+                 (options-of (fx/ i 100))))
+
+;; The payload of matrix entry i. Its header names its own tuple and its length walks through 769 values, so
+;; serving a neighbour's entry fails on length alone most of the time and on bytes the rest of the time.
+(def- matrix-payload ((i i64)) -> str
+  (let ((id (matrix-identity i)))
+    (sized-payload (cat ".version 7.0\n.target " (identity-arch id) "\n// entry " (str i) " driver "
+                        (identity-driver id) " options " (identity-options id) "\n" (identity-source id))
+                   (fx+ 256 (fxmod (fx* i 37) 769))
+                   (fx+ 11 (fx* i 101)))))
+
+;; Stores matrix entries from i on, checking that each key is deterministic and one the cache has never seen.
+(def- put-matrix ((st0 i64) (cache dc/PtxDiskCache) (i i64) (seen (map str bool))) -> i64 (!io !ffi !fs-ro !try)
+  (if (fx>= i 500)
+    st0
+    (let* ((key (identity-key (matrix-identity i)))
+           (st1 (chk st0 (and (not (map-has seen key))
+                              (equal key (identity-key (matrix-identity i)))
+                              (dc/rt-ok? (dc/ptx-disk-cache-put-image! cache (dc/IMAGE-KIND-PTX) key (matrix-payload i))))
+                     (cat "matrix entry " (str i) " has a fresh deterministic key and stores"))))
+      (put-matrix st1 cache (fx+ i 1) (map-put seen key t)))))
+
+;; Reads matrix entries back from i on, after all 500 are already in, so coexistence is what gets tested.
+(def- read-matrix ((st0 i64) (cache dc/PtxDiskCache) (i i64)) -> i64 (!io !ffi !try)
+  (if (fx>= i 500)
+    st0
+    (read-matrix (chk st0 (hit-is (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-PTX) (identity-key (matrix-identity i)))
+                                  (matrix-payload i))
+                      (cat "matrix entry " (str i) " comes back byte for byte"))
+                 cache (fx+ i 1))))
+
+;; The 500 entry round trip, its directory listing, and a reopen that has to find the same entries.
+(def- test-matrix ((st0 i64) (base str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((dir (in-dir base "matrix")) (opened (dc/ptx-disk-cache-open dir)))
+    (if (not (dc/rt-ok? opened))
+      (chk st0 nil (cat "the matrix cache opens: " (dc/rt-err-msg opened)))
+      (let* ((cache (cdr opened))
+             (st1 (read-matrix (put-matrix st0 cache 0 (map)) cache 0))
+             (names (sys-readdir dir))
+             (st2 (chk st1 (and (fx= (len names) 500) (fx= (tmp-count names) 0))
+                       "500 entries sit in the directory and no temporary file survived"))
+             (st3 (chk st2 (dc/ptx-disk-cache-close! cache) "the matrix cache closes"))
+             (again (dc/ptx-disk-cache-open dir))
+             (st4 (chk st3 (and (dc/rt-ok? again)
+                                (hit-is (dc/ptx-disk-cache-get-image (cdr again) (dc/IMAGE-KIND-PTX) (identity-key (matrix-identity 0)))
+                                        (matrix-payload 0))
+                                (hit-is (dc/ptx-disk-cache-get-image (cdr again) (dc/IMAGE-KIND-PTX) (identity-key (matrix-identity 499)))
+                                        (matrix-payload 499))
+                                (dc/ptx-disk-cache-close! (cdr again)))
+                       "a reopen finds the first and last matrix entries")))
+        (remove-dir st4 dir "the matrix directory goes away")))))
+
+;; One-bit sensitivity. The base entry lives alone in its directory on purpose: sm_90 is itself one bit away
+;; from sm_80, so in a populated cache that flip should hit a different real entry rather than miss, and only a
+;; lone base makes "every flip misses" the right expectation for all four fields.
+
+;; The lone identity every flip starts from.
+(def- base-identity () -> Identity
+  (make-identity ".version 7.0\n.address_size 64\n.visible .entry kern(.param .u64 p) {\n  ret;\n}\n"
+                 "sm_80" "550.54.15" "-O2 --maxrregcount=128"))
+
+;; The payload stored for the base identity.
+(def- base-payload () -> str
+  (sized-payload ".version 7.0\n.target sm_80\n// lone sensitivity entry\n" 512 4242))
+
+;; Field number f of an identity.
+(def- field-of ((id Identity) (f i64)) -> str
+  (cond ((fx= f 0) (identity-source id))
+        ((fx= f 1) (identity-arch id))
+        ((fx= f 2) (identity-driver id))
+        (t (identity-options id))))
+
+;; The name of field f, for failure labels.
+(def- field-name ((f i64)) -> str
+  (nth f (list "PTX source" "architecture" "driver version" "options")))
+
+;; An identity with field f replaced.
+(def- with-field ((id Identity) (f i64) (value str)) -> Identity
+  (cond ((fx= f 0) (identity-with-source id value))
+        ((fx= f 1) (identity-with-arch id value))
+        ((fx= f 2) (identity-with-driver id value))
+        (t (identity-with-options id value))))
+
+;; Text with one bit of one byte flipped.
+(def- flip-bit-at ((text str) (pos i64) (bit i64)) -> str
+  (cat (sub text 0 pos)
+       (bytes-byte (fxxor (byte text pos) (fxshl 1 bit)))
+       (sub text (fx+ pos 1) (len text))))
+
+;; Every bit of one byte of one field, from bit on. Each flipped key must be one never seen in this walk, the
+;; base key included, and it must miss cleanly against the lone stored entry.
+(def- flip-bits ((st0 i64) (cache dc/PtxDiskCache) (f i64) (pos i64) (bit i64) (seen (map str bool)))
+    -> (pair i64 (map str bool)) (!io !ffi !try)
+  (if (fx>= bit 8)
+    (cons st0 seen)
+    (let* ((id (base-identity))
+           (key (identity-key (with-field id f (flip-bit-at (field-of id f) pos bit))))
+           (st1 (chk st0 (and (not (map-has seen key)) (miss-p (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-PTX) key)))
+                     (cat "one flipped bit in the " (field-name f) " at byte " (str pos) " bit " (str bit)
+                          " gives a new key that misses"))))
+      (flip-bits st1 cache f pos (fx+ bit 1) (map-put seen key t)))))
+
+;; Every byte of one field, from pos on.
+(def- flip-field ((st0 i64) (cache dc/PtxDiskCache) (f i64) (pos i64) (seen (map str bool)))
+    -> (pair i64 (map str bool)) (!io !ffi !try)
+  (if (fx>= pos (len (field-of (base-identity) f)))
+    (cons st0 seen)
+    (let ((after (flip-bits st0 cache f pos 0 seen)))
+      (flip-field (car after) cache f (fx+ pos 1) (cdr after)))))
+
+;; Fields from f on, sharing one seen set so a flip in one field also cannot land on a flip in another.
+(def- flip-fields ((st0 i64) (cache dc/PtxDiskCache) (f i64) (seen (map str bool)))
+    -> (pair i64 (map str bool)) (!io !ffi !try)
+  (if (fx>= f 4)
+    (cons st0 seen)
+    (let ((after (flip-field st0 cache f 0 seen)))
+      (flip-fields (car after) cache (fx+ f 1) (cdr after)))))
+
+;; Stores the lone entry, walks every one-bit neighbour of its identity, and then shows the entry still hits.
+(def- test-sensitivity ((st0 i64) (base str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((dir (in-dir base "sensitivity")) (opened (dc/ptx-disk-cache-open dir)))
+    (if (not (dc/rt-ok? opened))
+      (chk st0 nil (cat "the sensitivity cache opens: " (dc/rt-err-msg opened)))
+      (let* ((cache (cdr opened))
+             (key (identity-key (base-identity)))
+             (st1 (chk st0 (and (dc/rt-ok? (dc/ptx-disk-cache-put-image! cache (dc/IMAGE-KIND-PTX) key (base-payload)))
+                                (hit-is (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-PTX) key) (base-payload)))
+                       "the lone base entry stores and hits"))
+             (walked (flip-fields st1 cache 0 (map-put (map) key t)))
+             (sm90 (identity-key (identity-with-arch (base-identity) "sm_90")))
+             (st2 (chk (car walked) (and (not (equal sm90 key))
+                                         (miss-p (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-PTX) sm90)))
+                       "sm_90 names a different entry from sm_80 and misses"))
+             (cubin (identity-key-kind (base-identity) (dc/IMAGE-KIND-CUBIN)))
+             (st2b (chk st2 (and (not (map-has (cdr walked) cubin))
+                                 (miss-p (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-CUBIN) cubin))
+                                 (miss-p (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-CUBIN) key)))
+                        "the cubin of the same tuple is a key the walk never saw, and neither name serves PTX as it"))
+             (st3 (chk st2b (and (hit-is (dc/ptx-disk-cache-get cache key) (base-payload))
+                                (fx= (len (sys-readdir dir)) 1))
+                       "hundreds of misses neither evict nor rewrite the stored entry")))
+        (dc/ptx-disk-cache-close! cache)
+        (remove-dir st3 dir "the sensitivity directory goes away")))))
+
+;; Corruption. Forged entries are built again here rather than borrowed from the module, and their digests are
+;; correct for their bytes, so a refusal has to come from the field under test.
+
+;; One big-endian byte of v.
+(def- be ((v i64) (shift i64)) -> str
+  (bytes-byte (fxand (fxshr v shift) 255)))
+
+;; The value of one lowercase hex character.
+(def- nib ((b i64)) -> i64
+  (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+;; The raw bytes behind a hex key, from character i on.
+(def- key-raw ((key str) (i i64)) -> str
+  (if (fx>= i 64)
+    ""
+    (cat (bytes-byte (fx+ (fxshl (nib (byte key i)) 4) (nib (byte key (fx+ i 1))))) (key-raw key (fx+ i 2)))))
+
+;; The 8 byte magic of the current format.
+(def- good-magic () -> str
+  (cat "ALNGPU1" (bytes-byte 0)))
+
+;; An entry with the given magic, image kind, stored key and claimed length, under a digest that is right for
+;; those bytes. A claimed length of -1 writes eight 0xff bytes, which is the largest length the field can say.
+(def- forged ((magic str) (kind i64) (key str) (claimed i64) (payload str)) -> str
+  (let ((prefix (cat magic (be kind 24) (be kind 16) (be kind 8) (be kind 0) (key-raw key 0)
+                     (be claimed 56) (be claimed 48) (be claimed 40) (be claimed 32)
+                     (be claimed 24) (be claimed 16) (be claimed 8) (be claimed 0))))
+    (cat prefix (h/digest (cat prefix payload)) payload)))
+
+;; Plants raw at an entry, expects a clean miss, then stores the real payload and expects it back whole. The
+;; repair matters as much as the refusal, because a bad file that blocked the next put would cost an emit on
+;; every start forever.
+(def- plant-repair ((st0 i64) (cache dc/PtxDiskCache) (path str) (key str) (raw str) (payload str) (label str))
+    -> i64 (!io !ffi !fs !fs-ro !try)
+  (let ((planted (write-file path raw)))
+    (chk st0 (and planted
+                  (miss-p (dc/ptx-disk-cache-get cache key))
+                  (dc/rt-ok? (dc/ptx-disk-cache-put! cache key payload))
+                  (hit-is (dc/ptx-disk-cache-get cache key) payload))
+         label)))
+
+;; A flipped bit in every byte of the whole entry, from pos on, with the bit walking as the position does. This
+;; covers the magic, the kind, all 32 bytes of the stored key hash, the length, the digest and the payload.
+(def- corrupt-bytes ((st0 i64) (cache dc/PtxDiskCache) (path str) (key str) (good str) (payload str) (pos i64))
+    -> i64 (!io !ffi !fs !fs-ro !try)
+  (if (fx>= pos (len good))
+    st0
+    (corrupt-bytes (plant-repair st0 cache path key (flip-bit-at good pos (fxmod pos 8)) payload
+                                 (cat "one flipped bit at entry byte " (str pos) " misses and repairs"))
+                   cache path key good payload (fx+ pos 1))))
+
+;; Every truncation of the entry, from n bytes on, empty file and header alone included.
+(def- corrupt-truncations ((st0 i64) (cache dc/PtxDiskCache) (path str) (key str) (good str) (payload str) (n i64))
+    -> i64 (!io !ffi !fs !fs-ro !try)
+  (if (fx>= n (len good))
+    st0
+    (corrupt-truncations (plant-repair st0 cache path key (sub good 0 n) payload
+                                       (cat "an entry truncated to " (str n) " bytes misses and repairs"))
+                         cache path key good payload (fx+ n 1))))
+
+;; Forged entries whose claimed lengths come from a list, each under a correct digest.
+(def- corrupt-claimed ((st0 i64) (cache dc/PtxDiskCache) (path str) (key str) (payload str) (claimed (list i64)))
+    -> i64 (!io !ffi !fs !fs-ro !try)
+  (if (null claimed)
+    st0
+    (corrupt-claimed (plant-repair st0 cache path key (forged (good-magic) 1 key (car claimed) payload) payload
+                                   (cat "a claimed length of " (str (car claimed))
+                                        " under a correct digest misses and repairs"))
+                     cache path key payload (cdr claimed))))
+
+;; Forged entries whose image kinds come from a list, each under a correct digest.
+(def- corrupt-kinds ((st0 i64) (cache dc/PtxDiskCache) (path str) (key str) (payload str) (kinds (list i64)))
+    -> i64 (!io !ffi !fs !fs-ro !try)
+  (if (null kinds)
+    st0
+    (corrupt-kinds (plant-repair st0 cache path key (forged (good-magic) (car kinds) key (len payload) payload)
+                                 payload
+                                 (cat "image kind " (str (car kinds)) " under a correct digest misses and repairs"))
+                   cache path key payload (cdr kinds))))
+
+;; The named attacks, then the exhaustive walks. The payload is small on purpose: every case ends in a repairing
+;; put with two fsyncs, and a bigger payload would buy no extra coverage of the framing.
+(def- test-corruption ((st0 i64) (base str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((dir (in-dir base "corrupt")) (opened (dc/ptx-disk-cache-open dir)))
+    (if (not (dc/rt-ok? opened))
+      (chk st0 nil (cat "the corruption cache opens: " (dc/rt-err-msg opened)))
+      (let* ((cache (cdr opened))
+             (key (stress-key "corrupt_target" "sm_80"))
+             (other (stress-key "corrupt_neighbour" "sm_90"))
+             (payload (sized-payload ".version 7.0\n.target sm_80\n" 96 99))
+             (neighbour (sized-payload ".version 7.0\n.target sm_90\n" 128 7))
+             (path (in-dir dir key))
+             (st1 (chk st0 (and (dc/rt-ok? (dc/ptx-disk-cache-put! cache key payload))
+                                (dc/rt-ok? (dc/ptx-disk-cache-put! cache other neighbour)))
+                       "the corruption target and its neighbour store"))
+             (good (read-file path))
+             (st2 (chk st1 (equal good (forged (good-magic) 1 key (len payload) payload))
+                       "the file on disk is the header this suite builds independently"))
+             (st3 (plant-repair st2 cache path key
+                                (forged (cat "ALNGPU0" (bytes-byte 0)) 1 key (len payload) payload) payload
+                                "the previous format's magic ALNGPU0 under a correct digest misses and repairs"))
+             (st4 (plant-repair st3 cache path key
+                                (forged (cat "ALNGPU2" (bytes-byte 0)) 1 key (len payload) payload) payload
+                                "a later format's magic under a correct digest misses and repairs"))
+             (st5 (plant-repair st4 cache path key (forged "ALNGPU1x" 1 key (len payload) payload) payload
+                                "magic without its NUL under a correct digest misses and repairs"))
+             (st6 (plant-repair st5 cache path key (forged (good-magic) 1 other (len payload) payload) payload
+                                "another entry's key hash in the header under a correct digest misses and repairs"))
+             (st7 (plant-repair st6 cache path key (forged (good-magic) 1 key 0 "") payload
+                                "a well-formed empty payload misses and repairs"))
+             (st8 (plant-repair st7 cache path key payload payload
+                                "bare PTX with no header misses and repairs"))
+             (st9 (plant-repair st8 cache path key (cat good "x") payload
+                                "one trailing garbage byte misses and repairs"))
+             (st10 (plant-repair st9 cache path key (cat good (filler 4096 5)) payload
+                                 "4096 trailing garbage bytes miss and repair"))
+             (st11 (plant-repair st10 cache path key (cat good good) payload
+                                 "a whole second entry appended as garbage misses and repairs"))
+             (st12 (corrupt-claimed st11 cache path key payload
+                                    (list 0 1 (fx- (len payload) 1) (fx+ (len payload) 1) 67108864 4294967296 -1)))
+             (st13 (corrupt-kinds st12 cache path key payload (list 0 2 3 4294967295)))
+             (held (in-dir dir "held-aside"))
+             (st14 (chk st13 (and (fx= (c-rename path held) 0)
+                                  (fx= (c-rename (in-dir dir other) path) 0)
+                                  (fx= (c-rename held (in-dir dir other)) 0)
+                                  (miss-p (dc/ptx-disk-cache-get cache key))
+                                  (miss-p (dc/ptx-disk-cache-get cache other))
+                                  (dc/rt-ok? (dc/ptx-disk-cache-put! cache key payload))
+                                  (dc/rt-ok? (dc/ptx-disk-cache-put! cache other neighbour))
+                                  (hit-is (dc/ptx-disk-cache-get cache key) payload)
+                                  (hit-is (dc/ptx-disk-cache-get cache other) neighbour))
+                        "two valid entries swapped between names both miss, and puts repair both"))
+             (st15 (corrupt-bytes st14 cache path key good payload 0))
+             (st16 (corrupt-truncations st15 cache path key good payload 0))
+             (names (sys-readdir dir))
+             (st17 (chk st16 (and (fx= (len names) 2) (fx= (tmp-count names) 0)
+                                  (equal (read-file path) good))
+                        "after every corruption the entry is byte-identical again, with no temporary files")))
+        (dc/ptx-disk-cache-close! cache)
+        (remove-dir st17 dir "the corruption directory goes away")))))
+
+;; The full key and both image kinds. The matrix above already stores PTX under full keys, and the one-bit walk
+;; flips their text fields, so this group pins the exact encoding and then covers what a walk over ASCII can't
+;; reach: length changes, moved boundaries, NUL bytes in the source, a forgotten field, and binary cubins.
+
+;; The source the golden keys are pinned for.
+(def- golden-source () -> str
+  ".version 7.0\n.target sm_80\n.visible .entry kern() { ret; }\n")
+
+;; Keys that have to come out pairwise different. The first rows change one field of the golden tuple at a time,
+;; including its kind, an appended byte, a dropped byte and an empty options field. The rest keep the same
+;; characters and move a boundary between fields, which is the collision a length prefix exists to prevent, and
+;; then put NUL bytes in the source where a C string would have ended it.
+(def- full-key-variants () -> (list str)
+  (let ((src (golden-source)) (ptx (dc/IMAGE-KIND-PTX)))
+    (list (dc/ptx-cache-key-full src "sm_80" "550.54.15" "-O2" ptx)
+          (dc/ptx-cache-key-full src "sm_80" "550.54.15" "-O2" (dc/IMAGE-KIND-CUBIN))
+          (dc/ptx-cache-key-full (cat src " ") "sm_80" "550.54.15" "-O2" ptx)
+          (dc/ptx-cache-key-full (sub src 0 (fx- (len src) 1)) "sm_80" "550.54.15" "-O2" ptx)
+          (dc/ptx-cache-key-full src "sm_90" "550.54.15" "-O2" ptx)
+          (dc/ptx-cache-key-full src "sm_90a" "550.54.15" "-O2" ptx)
+          (dc/ptx-cache-key-full src "sm_80" "560.35.03" "-O2" ptx)
+          (dc/ptx-cache-key-full src "sm_80" "550.54.15" "-O3" ptx)
+          (dc/ptx-cache-key-full src "sm_80" "550.54.15" "" ptx)
+          (dc/ptx-cache-key-full "kern" "sm_80" "550" "-O2" ptx)
+          (dc/ptx-cache-key-full "kernsm" "_80" "550" "-O2" ptx)
+          (dc/ptx-cache-key-full "kern" "sm_805" "50" "-O2" ptx)
+          (dc/ptx-cache-key-full "kern" "sm_80" "550-" "O2" ptx)
+          (dc/ptx-cache-key-full (cat "kern" (bytes-byte 0)) "sm_80" "550" "-O2" ptx)
+          (dc/ptx-cache-key-full (cat "kern" (bytes-byte 0) "x") "sm_80" "550" "-O2" ptx)
+          (dc/ptx-cache-key-full (cat "ker" (bytes-byte 0) "n") "sm_80" "550" "-O2" ptx))))
+
+;; True when no key in a list repeats an earlier one.
+(def- all-distinct-p ((keys (list str)) (seen (map str bool))) -> bool
+  (cond ((null keys) t)
+        ((map-has seen (car keys)) nil)
+        (t (all-distinct-p (cdr keys) (map-put seen (car keys) t)))))
+
+;; The exact encoding, separation across every field, and the tuples that must not produce a key at all. The
+;; golden values come from hashing the documented bytes outside this program, so a change to the domain tag, a
+;; length prefix or the kind's width fails here rather than agreeing with itself.
+(def- test-full-keys ((st0 i64)) -> i64 !io
+  (let* ((keys (full-key-variants))
+         (st1 (chk st0 (and (equal (car keys) "c006172e886caeff98e475e3843ad01964c52cad02ca1a88f069d9765c46e591")
+                            (equal (cadr keys) "f0c0b6674fdadabf503eea270182b388f5436cdb875168a6f3daf6e1af65b875"))
+                   "a full key is the SHA-256 of the v2 domain tag and five length-prefixed fields"))
+         (st2 (chk st1 (and (equal keys (full-key-variants)) (all-distinct-p keys (map))
+                            (fx= (len (car keys)) 64))
+                   "source, length, architecture, driver, options, kind, boundaries and NULs all separate"))
+         (src (golden-source)))
+    (chk st2 (and (equal (dc/ptx-cache-key-full "" "sm_80" "550.54.15" "-O2" (dc/IMAGE-KIND-PTX)) "")
+                  (equal (dc/ptx-cache-key-full src "" "550.54.15" "-O2" (dc/IMAGE-KIND-PTX)) "")
+                  (equal (dc/ptx-cache-key-full src "sm_80" "" "-O2" (dc/IMAGE-KIND-CUBIN)) "")
+                  (equal (dc/ptx-cache-key-full src "sm_80" "550.54.15" "-O2" 0) "")
+                  (equal (dc/ptx-cache-key-full src "sm_80" "550.54.15" "-O2" 3) "")
+                  (equal (dc/ptx-cache-key-full src "sm_80" "550.54.15" "-O2" -1) "")
+                  (equal (dc/ptx-cache-key-full src "sm_80" "550.54.15" "-O2" 4294967295) "")
+                  (fx= (len (dc/ptx-cache-key-full src "sm_80" "550.54.15" "" (dc/IMAGE-KIND-CUBIN))) 64))
+         "a forgotten source, architecture or driver, or an unknown kind, yields no key; no options is a choice")))
+
+;; The identity of cubin i, over 8 sources by 2 architectures by 2 drivers by 2 option sets.
+(def- cubin-identity ((i i64)) -> Identity
+  (make-identity (source-of (fxmod i 8))
+                 (arch-of (fxmod (fx/ i 8) 2))
+                 (driver-of (fxmod (fx/ i 16) 2))
+                 (options-of (fx/ i 32))))
+
+;; The cubin of identity i. Lengths and seeds both move, so a neighbour's image is the wrong size or the wrong
+;; bytes, and every one of them crosses NUL and high bytes many times over.
+(def- cubin-matrix-payload ((i i64)) -> str
+  (cubin-payload (fx+ 1024 (fxmod (fx* i 131) 3072)) (fx+ 13 (fx* i 17))))
+
+;; Stores cubins from i on, each under a key the cache hasn't seen and that isn't its own PTX key either.
+(def- put-cubins ((st0 i64) (cache dc/PtxDiskCache) (i i64) (seen (map str bool))) -> i64 (!io !ffi !fs-ro !try)
+  (if (fx>= i 64)
+    st0
+    (let* ((id (cubin-identity i))
+           (key (identity-key-kind id (dc/IMAGE-KIND-CUBIN)))
+           (st1 (chk st0 (and (not (map-has seen key))
+                              (not (equal key (identity-key id)))
+                              (equal key (identity-key-kind id (dc/IMAGE-KIND-CUBIN)))
+                              (dc/rt-ok? (dc/ptx-disk-cache-put-image! cache (dc/IMAGE-KIND-CUBIN) key
+                                                                      (cubin-matrix-payload i))))
+                     (cat "cubin " (str i) " has a fresh deterministic key of its own and stores"))))
+      (put-cubins st1 cache (fx+ i 1) (map-put seen key t)))))
+
+;; Reads cubins back from i on. Asking for PTX by either call has to miss at every one of these names, because
+;; the file is right there and perfectly framed: only the expected kind can be what refuses it.
+(def- read-cubins ((st0 i64) (cache dc/PtxDiskCache) (i i64)) -> i64 (!io !ffi !try)
+  (if (fx>= i 64)
+    st0
+    (let ((key (identity-key-kind (cubin-identity i) (dc/IMAGE-KIND-CUBIN))))
+      (read-cubins (chk st0 (and (hit-is (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-CUBIN) key)
+                                         (cubin-matrix-payload i))
+                                 (miss-p (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-PTX) key))
+                                 (miss-p (dc/ptx-disk-cache-get cache key)))
+                        (cat "cubin " (str i) " comes back whole and never answers a PTX read"))
+                   cache (fx+ i 1)))))
+
+;; Plants raw at an entry of a given kind, expects a clean miss, then repairs it with the real payload.
+(def- plant-repair-image ((st0 i64) (cache dc/PtxDiskCache) (image-kind i64) (path str) (key str) (raw str)
+                          (payload str) (label str))
+    -> i64 (!io !ffi !fs !fs-ro !try)
+  (let ((planted (write-file path raw)))
+    (chk st0 (and planted
+                  (miss-p (dc/ptx-disk-cache-get-image cache image-kind key))
+                  (dc/rt-ok? (dc/ptx-disk-cache-put-image! cache image-kind key payload))
+                  (hit-is (dc/ptx-disk-cache-get-image cache image-kind key) payload))
+         label)))
+
+;; Forged image kinds from a list, each under a digest that is right for its bytes.
+(def- forged-image-kinds ((st0 i64) (cache dc/PtxDiskCache) (path str) (key str) (payload str) (kinds (list i64)))
+    -> i64 (!io !ffi !fs !fs-ro !try)
+  (if (null kinds)
+    st0
+    (forged-image-kinds (plant-repair-image st0 cache (dc/IMAGE-KIND-CUBIN) path key
+                                            (forged (good-magic) (car kinds) key (len payload) payload) payload
+                                            (cat "image kind " (str (car kinds))
+                                                 " under a correct digest isn't a cubin, and repairs"))
+                        cache path key payload (cdr kinds))))
+
+;; A flipped bit at each position in a list, and a truncation to each length in another. The PTX group already
+;; walks every byte and every truncation of this framing, so these pick the places a cubin adds: its kind, the
+;; ELF magic, and a NUL inside the binary.
+(def- image-flips ((st0 i64) (cache dc/PtxDiskCache) (path str) (key str) (good str) (payload str)
+                   (positions (list i64)))
+    -> i64 (!io !ffi !fs !fs-ro !try)
+  (if (null positions)
+    st0
+    (image-flips (plant-repair-image st0 cache (dc/IMAGE-KIND-CUBIN) path key
+                                     (flip-bit-at good (car positions) (fxmod (car positions) 8)) payload
+                                     (cat "one flipped bit at cubin entry byte " (str (car positions))
+                                          " misses and repairs"))
+                 cache path key good payload (cdr positions))))
+
+;; Truncations of a cubin entry to each length in a list.
+(def- image-truncations ((st0 i64) (cache dc/PtxDiskCache) (path str) (key str) (good str) (payload str)
+                         (lengths (list i64)))
+    -> i64 (!io !ffi !fs !fs-ro !try)
+  (if (null lengths)
+    st0
+    (image-truncations (plant-repair-image st0 cache (dc/IMAGE-KIND-CUBIN) path key (sub good 0 (car lengths))
+                                           payload
+                                           (cat "a cubin entry truncated to " (str (car lengths))
+                                                " bytes misses and repairs"))
+                       cache path key good payload (cdr lengths))))
+
+;; Kinds the API itself must refuse in both directions, leaving the stored cubin where it was. Refusing them as
+;; invalid arguments rather than misses is what tells a caller its own bug from a cold cache.
+(def- invalid-image-kinds ((st0 i64) (cache dc/PtxDiskCache) (key str) (payload str) (kinds (list i64)))
+    -> i64 (!io !ffi !fs-ro !try)
+  (if (null kinds)
+    st0
+    (invalid-image-kinds (chk st0 (and (invalid-p (dc/ptx-disk-cache-get-image cache (car kinds) key))
+                                       (invalid-p (dc/ptx-disk-cache-put-image! cache (car kinds) key "planted"))
+                                       (hit-is (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-CUBIN) key) payload))
+                              (cat "image kind " (str (car kinds)) " is refused before any syscall"))
+                         cache key payload (cdr kinds))))
+
+;; What can be planted at a cubin's name, or at its PTX sibling's. The cross-kind forgeries carry correct
+;; digests and the right stored key, so a cache that merely accepted kind 1 or 2 would serve both of them, and
+;; the swap at the end asks the same question of two files this cache wrote itself.
+(def- test-image-attacks ((st0 i64) (cache dc/PtxDiskCache) (dir str) (ptx-key str) (cubin-key str) (ptx str)
+                          (cubin str))
+    -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((path (in-dir dir cubin-key))
+         (good (read-file path))
+         (st1 (plant-repair-image st0 cache (dc/IMAGE-KIND-CUBIN) path cubin-key
+                                  (forged (good-magic) (dc/IMAGE-KIND-PTX) cubin-key (len cubin) cubin) cubin
+                                  "a PTX-framed entry under the cubin key, digest correct, misses and repairs"))
+         (st2 (plant-repair-image st1 cache (dc/IMAGE-KIND-PTX) (in-dir dir ptx-key) ptx-key
+                                  (forged (good-magic) (dc/IMAGE-KIND-CUBIN) ptx-key (len ptx) ptx) ptx
+                                  "a cubin-framed entry under the PTX key, digest correct, misses and repairs"))
+         (st3 (forged-image-kinds st2 cache path cubin-key cubin (list 0 3 4294967295)))
+         (st4 (plant-repair-image st3 cache (dc/IMAGE-KIND-CUBIN) path cubin-key
+                                  (forged (good-magic) (dc/IMAGE-KIND-CUBIN) ptx-key (len cubin) cubin) cubin
+                                  "the PTX sibling's key hash in a cubin header misses and repairs"))
+         (st5 (plant-repair-image st4 cache (dc/IMAGE-KIND-CUBIN) path cubin-key cubin cubin
+                                  "a bare cubin with no header misses and repairs"))
+         (st6 (plant-repair-image st5 cache (dc/IMAGE-KIND-CUBIN) path cubin-key (cat good (bytes-byte 0)) cubin
+                                  "one trailing NUL byte misses and repairs"))
+         (st7 (image-flips st6 cache path cubin-key good cubin
+                           (list 0 7 8 9 10 11 12 43 44 51 52 83 84 85 91 (bytes-find-byte good 92 0)
+                                 (fx- (len good) 1))))
+         (st8 (image-truncations st7 cache path cubin-key good cubin
+                                 (list 0 83 84 85 (fx/ (len good) 2) (fx- (len good) 1))))
+         (st9 (invalid-image-kinds st8 cache cubin-key cubin (list 0 3 -1 4294967295)))
+         (held (in-dir dir "held-aside")))
+    (chk st9 (and (fx= (c-rename path held) 0)
+                  (fx= (c-rename (in-dir dir ptx-key) path) 0)
+                  (fx= (c-rename held (in-dir dir ptx-key)) 0)
+                  (miss-p (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-CUBIN) cubin-key))
+                  (miss-p (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-PTX) ptx-key))
+                  (miss-p (dc/ptx-disk-cache-get cache ptx-key))
+                  (dc/rt-ok? (dc/ptx-disk-cache-put-image! cache (dc/IMAGE-KIND-CUBIN) cubin-key cubin))
+                  (dc/rt-ok? (dc/ptx-disk-cache-put-image! cache (dc/IMAGE-KIND-PTX) ptx-key ptx))
+                  (hit-is (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-CUBIN) cubin-key) cubin)
+                  (hit-is (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-PTX) ptx-key) ptx)
+                  (equal (read-file path) good))
+         "the PTX and its cubin swapped between names both miss, and puts restore both byte for byte")))
+
+;; One source as PTX and as a cubin side by side, 64 more cubins that coexist with them, the attacks above, and
+;; a reopen. The pair comes first because it's the case production actually has: one tuple, two images, and a
+;; reader that must never be handed the one it didn't ask for.
+(def- test-images ((st0 i64) (base str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((dir (in-dir base "images")) (opened (dc/ptx-disk-cache-open dir)))
+    (if (not (dc/rt-ok? opened))
+      (chk st0 nil (cat "the image cache opens: " (dc/rt-err-msg opened)))
+      (let* ((cache (cdr opened))
+             (id (base-identity))
+             (ptx-key (identity-key id))
+             (cubin-key (identity-key-kind id (dc/IMAGE-KIND-CUBIN)))
+             (ptx (base-payload))
+             (cubin (cubin-payload 8192 91))
+             (st1 (chk (test-full-keys st0)
+                       (and (fx= (dc/IMAGE-KIND-PTX) 1) (fx= (dc/IMAGE-KIND-CUBIN) 2)
+                            (fx= (len cubin) 8192)
+                            (fx>= (bytes-find-byte cubin 0 0) 0)
+                            (fx>= (bytes-find-byte cubin 0 255) 0)
+                            (fx>= (bytes-find-byte cubin 4000 0) 0)
+                            (not (equal ptx-key cubin-key)))
+                       "the kinds are 1 and 2, and the cubin really carries NUL and high bytes throughout"))
+             (st2 (chk st1 (and (miss-p (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-CUBIN) cubin-key))
+                                (dc/rt-ok? (dc/ptx-disk-cache-put-image! cache (dc/IMAGE-KIND-PTX) ptx-key ptx))
+                                (miss-p (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-CUBIN) cubin-key))
+                                (dc/rt-ok? (dc/ptx-disk-cache-put-image! cache (dc/IMAGE-KIND-CUBIN) cubin-key cubin)))
+                       "storing the PTX doesn't make its cubin appear, and then both are in"))
+             (st3 (chk st2 (and (hit-is (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-PTX) ptx-key) ptx)
+                                (hit-is (dc/ptx-disk-cache-get cache ptx-key) ptx)
+                                (hit-is (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-CUBIN) cubin-key) cubin)
+                                (miss-p (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-CUBIN) ptx-key))
+                                (miss-p (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-PTX) cubin-key))
+                                (miss-p (dc/ptx-disk-cache-get cache cubin-key)))
+                       "each image comes back whole for its own kind and misses for the other"))
+             (st4 (chk st3 (and (equal (read-file (in-dir dir cubin-key))
+                                       (forged (good-magic) 2 cubin-key (len cubin) cubin))
+                                (equal (read-file (in-dir dir ptx-key)) (forged (good-magic) 1 ptx-key (len ptx) ptx))
+                                (invalid-p (dc/ptx-disk-cache-put-image! cache (dc/IMAGE-KIND-CUBIN) cubin-key ""))
+                                (invalid-p (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-CUBIN) ""))
+                                (invalid-p (dc/ptx-disk-cache-put-image! cache (dc/IMAGE-KIND-CUBIN)
+                                                                        (dc/ptx-cache-key-full "" "sm_80" "550" "-O2"
+                                                                                               (dc/IMAGE-KIND-CUBIN))
+                                                                        cubin)))
+                       "the files are the headers this test builds, and an empty payload or key is refused"))
+             (st5 (read-cubins (put-cubins st4 cache 0 (map-put (map-put (map) ptx-key t) cubin-key t)) cache 0))
+             (st6 (test-image-attacks st5 cache dir ptx-key cubin-key ptx cubin))
+             (names (sys-readdir dir))
+             (st7 (chk st6 (and (fx= (len names) 66) (fx= (tmp-count names) 0) (dc/ptx-disk-cache-close! cache))
+                       "66 images sit in the directory with no temporary file, and the cache closes"))
+             (again (dc/ptx-disk-cache-open dir))
+             (st8 (chk st7 (and (dc/rt-ok? again)
+                                (hit-is (dc/ptx-disk-cache-get-image (cdr again) (dc/IMAGE-KIND-CUBIN) cubin-key) cubin)
+                                (hit-is (dc/ptx-disk-cache-get-image (cdr again) (dc/IMAGE-KIND-PTX) ptx-key) ptx)
+                                (miss-p (dc/ptx-disk-cache-get-image (cdr again) (dc/IMAGE-KIND-PTX) cubin-key))
+                                (dc/ptx-disk-cache-close! (cdr again)))
+                       "a reopen finds both images of the tuple, each only under its own kind")))
+        (remove-dir st8 dir "the image directory goes away")))))
+
+;; Symlinks and traversal. The cache protects the last component of its directory path and every entry name,
+;; which is what these checks assert; the caller still picks the parent, so a linked parent is outside the
+;; module's stated boundary and is not claimed here either way.
+
+;; Keys that reach outside the cache if anything ever builds a path from one, with their positions as labels
+;; because a failure label should not carry a host path.
+(def- traversal-keys ((key str) (victim str)) -> (list str)
+  (list ".." "../outside/victim" "../../etc/passwd" victim
+        (cat "../" (sub key 0 61))
+        (cat (sub key 0 63) "/")
+        (cat (sub key 0 32) "/" (sub key 33 64))
+        (cat (sub key 0 63) (bytes-byte 0))
+        (cat ".." (bytes-byte 47) key)))
+
+;; One check per traversal key, for both directions, from i on.
+(def- chk-traversal ((st0 i64) (cache dc/PtxDiskCache) (bad (list str)) (i i64)) -> i64 (!io !ffi !fs-ro !try)
+  (if (null bad)
+    st0
+    (chk-traversal (chk st0 (and (invalid-p (dc/ptx-disk-cache-get cache (car bad)))
+                                 (invalid-p (dc/ptx-disk-cache-put! cache (car bad) "planted")))
+                        (cat "traversal key " (str i) " of " (str (len (car bad)))
+                             " bytes is refused before any syscall"))
+                   cache (cdr bad) (fx+ i 1))))
+
+;; A link at the entry path, then a put that has to replace the link itself rather than write through it.
+(def- link-entry ((st0 i64) (cache dc/PtxDiskCache) (path str) (key str) (target str) (payload str) (label str))
+    -> i64 (!io !ffi !fs !fs-ro !try)
+  (chk st0 (and (fx= (c-unlink path) 0)
+                (fx= (c-symlink target path) 0)
+                (kind-is path 40960)
+                (miss-p (dc/ptx-disk-cache-get cache key))
+                (dc/rt-ok? (dc/ptx-disk-cache-put! cache key payload))
+                (kind-is path 32768)
+                (hit-is (dc/ptx-disk-cache-get cache key) payload))
+       label))
+
+;; Links out of the cache, inside it, dangling and looping, traversal keys, and links where the directory belongs.
+;; The outside target holds a byte-perfect valid entry at 0600, so following it would produce a hit: the miss can
+;; only come from the open refusing the link, and the unchanged target is what shows the put stayed inside.
+(def- test-links ((st0 i64) (base str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((dir (in-dir base "links"))
+         (outside (in-dir base "outside"))
+         (made (c-mkdir outside 448))
+         (opened (dc/ptx-disk-cache-open dir)))
+    (if (or (fx< made 0) (not (dc/rt-ok? opened)))
+      (chk st0 nil "the link cache and its outside directory exist")
+      (let* ((cache (cdr opened))
+             (key (stress-key "link_target" "sm_80"))
+             (other (stress-key "link_neighbour" "sm_90"))
+             (first (sized-payload ".version 7.0\n.target sm_80\n// first\n" 256 31))
+             (second (sized-payload ".version 7.0\n.target sm_80\n// second\n" 320 57))
+             (path (in-dir dir key))
+             (victim (in-dir outside "victim"))
+             (planted (in-dir outside "valid-entry"))
+             (st1 (chk st0 (and (write-file victim "do not touch\n")
+                                (dc/rt-ok? (dc/ptx-disk-cache-put! cache key first))
+                                (dc/rt-ok? (dc/ptx-disk-cache-put! cache other second)))
+                       "the outside victim and both link entries exist"))
+             (good (read-file path))
+             (st2 (chk st1 (and (write-file planted good) (fx= (c-chmod planted 384) 0)
+                                (equal (read-file planted) good))
+                       "the outside target is a valid entry for this key, byte for byte"))
+             (st3 (link-entry st2 cache path key planted second
+                              "a symlink to a valid entry outside the cache misses, and a put replaces the link"))
+             (st4 (chk st3 (and (equal (read-file planted) good) (equal (read-file victim) "do not touch\n"))
+                       "the put never wrote through the link, so both outside files are untouched"))
+             (st5 (link-entry st4 cache path key other second
+                              "a symlink to a valid entry inside the cache misses and repairs"))
+             (st6 (link-entry st5 cache path key "no-such-entry" second
+                              "a dangling symlink misses and repairs"))
+             (st7 (link-entry st6 cache path key key second
+                              "a symlink looping to itself misses and repairs"))
+             (st8 (chk-traversal st7 cache (traversal-keys key victim) 0))
+             (st9 (chk st8 (and (equal (read-file victim) "do not touch\n")
+                                (fx= (len (sys-readdir outside)) 2)
+                                (fx= (len (sys-readdir dir)) 2))
+                       "traversal keys created and changed nothing, inside or outside"))
+             (cache-link (in-dir base "cache-link"))
+             (outside-link (in-dir base "outside-link"))
+             (dangling-link (in-dir base "dangling-link"))
+             (st10 (chk st9 (and (fx= (c-symlink "links" cache-link) 0)
+                                 (equal (dc/rt-err-code (dc/ptx-disk-cache-open cache-link)) "ERR_IO"))
+                        "a symlink to the real cache directory is refused at open"))
+             (st11 (chk st10 (and (fx= (c-symlink outside outside-link) 0)
+                                  (equal (dc/rt-err-code (dc/ptx-disk-cache-open outside-link)) "ERR_IO")
+                                  (fx= (len (sys-readdir outside)) 2))
+                        "a symlink to an outside directory is refused and nothing lands in it"))
+             (st12 (chk st11 (and (fx= (c-symlink "nowhere" dangling-link) 0)
+                                  (equal (dc/rt-err-code (dc/ptx-disk-cache-open dangling-link)) "ERR_IO")
+                                  (kind-is dangling-link 40960))
+                        "a dangling symlink is not quietly turned into a cache directory")))
+        (dc/ptx-disk-cache-close! cache)
+        (c-unlink cache-link)
+        (c-unlink outside-link)
+        (c-unlink dangling-link)
+        (remove-dir (remove-dir st12 outside "the outside directory goes away")
+                    dir "the link directory goes away")))))
+
+;; Handles, path spellings, permissions, dead writers and large inputs. These are the cases a cache meets when
+;; a long-lived process closes and reopens caches, when someone hands it a path with a slash on the end, and
+;; when the directory it inherits wasn't left tidy.
+
+;; True for an I/O refusal, which is how the directory checks answer.
+(def- io-err-p ((res (pair sym any))) -> bool
+  (equal (dc/rt-err-code res) "ERR_IO"))
+
+;; True when name is in a directory listing.
+(def- present-p ((names (list str)) (name str)) -> bool
+  (and (not (null names)) (or (equal (car names) name) (present-p (cdr names) name))))
+
+;; Sets both timestamps of path to sec, following a link only when flags says to. Two timespecs, seconds first.
+(def- set-mtime ((path str) (sec i64) (flags i64)) -> bool !ffi
+  (let ((times (ffi-alloc-buf 32)))
+    (ffi-write-i64 times 0 sec)
+    (ffi-write-i64 times 8 0)
+    (ffi-write-i64 times 16 sec)
+    (ffi-write-i64 times 24 0)
+    (let ((rc (c-utimensat -100 path times flags)))
+      (ffi-free-buf times 32)
+      (fx= rc 0))))
+
+;; Descriptor reuse. B opens immediately after A closes, while nothing else in this process can claim the
+;; number, so B lands on A's old descriptor. A handle that merely remembered that number would then read and
+;; write B's entries through A and close B out from under its owner, which is exactly what these checks forbid.
+(def- test-stale-handle ((st0 i64) (base str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((dir-a (in-dir base "handle-a")) (dir-b (in-dir base "handle-b")) (opened-a (dc/ptx-disk-cache-open dir-a)))
+    (if (not (dc/rt-ok? opened-a))
+      (chk st0 nil (cat "the first handle cache opens: " (dc/rt-err-msg opened-a)))
+      (let* ((cache-a (cdr opened-a))
+             (alias cache-a)
+             (key-a (stress-key "handle_a" "sm_80"))
+             (key-b (stress-key "handle_b" "sm_90"))
+             (payload-a (sized-payload ".version 7.0\n.target sm_80\n// a\n" 256 41))
+             (payload-b (sized-payload ".version 7.0\n.target sm_90\n// b\n" 320 43))
+             (st1 (chk st0 (and (dc/rt-ok? (dc/ptx-disk-cache-put! cache-a key-a payload-a))
+                                (hit-is (dc/ptx-disk-cache-get alias key-a) payload-a))
+                       "the first cache stores its entry and a copy of the handle reads it"))
+             (closed-a (dc/ptx-disk-cache-close! cache-a))
+             (opened-b (dc/ptx-disk-cache-open dir-b)))
+        (if (not (dc/rt-ok? opened-b))
+          (chk st1 nil (cat "the second handle cache opens: " (dc/rt-err-msg opened-b)))
+          (let* ((cache-b (cdr opened-b))
+                 (st2 (chk st1 closed-a "the first cache closes before the second takes its descriptor number"))
+                 (st3 (chk st2 (and (invalid-p (dc/ptx-disk-cache-get cache-a key-a))
+                                    (invalid-p (dc/ptx-disk-cache-put! cache-a key-a payload-b))
+                                    (invalid-p (dc/ptx-disk-cache-get alias key-a))
+                                    (invalid-p (dc/ptx-disk-cache-put-image! alias (dc/IMAGE-KIND-CUBIN) key-b "x"))
+                                    (not (dc/ptx-disk-cache-close! cache-a))
+                                    (not (dc/ptx-disk-cache-close! alias)))
+                           "a closed handle and its copy refuse every call, second closes included"))
+                 (st4 (chk st3 (and (miss-p (dc/ptx-disk-cache-get cache-b key-a))
+                                    (fx= (len (sys-readdir dir-b)) 0)
+                                    (dc/rt-ok? (dc/ptx-disk-cache-put! cache-b key-b payload-b))
+                                    (hit-is (dc/ptx-disk-cache-get cache-b key-b) payload-b)
+                                    (dc/ptx-disk-cache-close! cache-b)
+                                    (not (dc/ptx-disk-cache-close! cache-b)))
+                           "the stale calls put nothing in the second cache and didn't close it"))
+                 (again-a (dc/ptx-disk-cache-open dir-a))
+                 (st5 (chk st4 (and (dc/rt-ok? again-a)
+                                    (hit-is (dc/ptx-disk-cache-get (cdr again-a) key-a) payload-a)
+                                    (dc/ptx-disk-cache-close! (cdr again-a)))
+                           "the first cache still holds its own entry, untouched by the stale handle")))
+            (remove-dir (remove-dir st5 dir-a "the first handle directory goes away")
+                        dir-b "the second handle directory goes away")))))))
+
+;; One link in every spelling, plus the dot components that would let the kernel follow it before O_NOFOLLOW
+;; could object. The real directory still opens with slashes on the end, because that's an ordinary way for a
+;; caller to write a path and refusing it would only teach people to work around this module.
+(def- test-path-shapes ((st0 i64) (base str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((dir (in-dir base "paths")) (opened (dc/ptx-disk-cache-open dir)))
+    (if (not (dc/rt-ok? opened))
+      (chk st0 nil (cat "the path cache opens: " (dc/rt-err-msg opened)))
+      (let* ((cache (cdr opened))
+             (key (stress-key "path_shapes" "sm_80"))
+             (payload (sized-payload ".version 7.0\n.target sm_80\n// paths\n" 256 53))
+             (st1 (chk st0 (and (dc/rt-ok? (dc/ptx-disk-cache-put! cache key payload))
+                                (dc/ptx-disk-cache-close! cache))
+                       "the real cache holds an entry before the link appears"))
+             (link (in-dir base "paths-link"))
+             (st2 (chk st1 (and (fx= (c-symlink "paths" link) 0)
+                                (io-err-p (dc/ptx-disk-cache-open link))
+                                (io-err-p (dc/ptx-disk-cache-open (cat link "/")))
+                                (io-err-p (dc/ptx-disk-cache-open (cat link "///"))))
+                       "a symlink as the cache directory is refused bare and with trailing slashes"))
+             (st3 (chk st2 (and (invalid-p (dc/ptx-disk-cache-open (cat link "/.")))
+                                (invalid-p (dc/ptx-disk-cache-open (cat link "/./")))
+                                (invalid-p (dc/ptx-disk-cache-open (cat link "/..")))
+                                (invalid-p (dc/ptx-disk-cache-open (cat dir "/.")))
+                                (invalid-p (dc/ptx-disk-cache-open (cat dir "/..")))
+                                (invalid-p (dc/ptx-disk-cache-open "."))
+                                (invalid-p (dc/ptx-disk-cache-open ".."))
+                                (invalid-p (dc/ptx-disk-cache-open "./")))
+                       "a final dot or dot-dot component is refused before any syscall"))
+             (slashed (dc/ptx-disk-cache-open (cat dir "/")))
+             (st4 (chk st3 (and (dc/rt-ok? slashed)
+                                (hit-is (dc/ptx-disk-cache-get (cdr slashed) key) payload)
+                                (dc/ptx-disk-cache-close! (cdr slashed)))
+                       "the real directory opens with one trailing slash and finds its entry"))
+             (slashed3 (dc/ptx-disk-cache-open (cat dir "///")))
+             (st5 (chk st4 (and (dc/rt-ok? slashed3) (dc/ptx-disk-cache-close! (cdr slashed3))
+                                (fx= (len (sys-readdir dir)) 1))
+                       "the real directory opens with three trailing slashes, and the refusals created nothing")))
+        (c-unlink link)
+        (remove-dir st5 dir "the path directory goes away")))))
+
+;; Who may write the directory and what may sit at an entry name. Group write alone is enough to refuse a
+;; directory, since a poisoned entry doesn't care which other user wrote it, and the fifo matters because an
+;; open without O_NONBLOCK would wedge there until some writer appeared.
+(def- test-permissions ((st0 i64) (base str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((wide (in-dir base "wide"))
+         (group (in-dir base "group"))
+         (st1 (chk st0 (and (fx= (c-mkdir wide 511) 0) (fx= (c-chmod wide 511) 0)
+                            (fx= (mode-of wide) (fx+ 16384 511))
+                            (io-err-p (dc/ptx-disk-cache-open wide))
+                            (fx= (len (sys-readdir wide)) 0))
+                   "a 0777 cache directory is refused and left empty"))
+         (st2 (chk st1 (and (fx= (c-mkdir group 504) 0) (fx= (c-chmod group 504) 0)
+                            (fx= (mode-of group) (fx+ 16384 504))
+                            (io-err-p (dc/ptx-disk-cache-open group))
+                            (fx= (len (sys-readdir group)) 0))
+                   "a 0770 cache directory is refused too, group write being write enough"))
+         (st3 (chk st2 (or (fx= (c-geteuid) 0) (io-err-p (dc/ptx-disk-cache-open "/")))
+                   "a directory another user owns is refused however tidy its permissions look"))
+         (dir (in-dir base "perms"))
+         (opened (dc/ptx-disk-cache-open dir)))
+    (if (not (dc/rt-ok? opened))
+      (chk st3 nil (cat "the permission cache opens: " (dc/rt-err-msg opened)))
+      (let* ((cache (cdr opened))
+             (key (stress-key "permissions" "sm_80"))
+             (payload (sized-payload ".version 7.0\n.target sm_80\n// perms\n" 512 61))
+             (path (in-dir dir key))
+             (st4 (chk st3 (and (fx= (mode-of dir) (fx+ 16384 448))
+                                (dc/rt-ok? (dc/ptx-disk-cache-put! cache key payload))
+                                (fx= (mode-of path) (fx+ 32768 384))
+                                (hit-is (dc/ptx-disk-cache-get cache key) payload))
+                       "the cache creates its directory at 0700 and its entry at 0600"))
+             (st5 (chk st4 (and (fx= (c-chmod path 438) 0)
+                                (miss-p (dc/ptx-disk-cache-get cache key))
+                                (fx= (c-chmod path 384) 0)
+                                (hit-is (dc/ptx-disk-cache-get cache key) payload))
+                       "a 0666 entry misses on its permissions alone and hits again once they're fixed"))
+             (st6 (chk st5 (and (fx= (c-unlink path) 0)
+                                (fx= (c-mkfifo path 384) 0)
+                                (kind-is path 4096)
+                                (miss-p (dc/ptx-disk-cache-get cache key)))
+                       "a fifo at an entry name misses immediately instead of wedging the open"))
+             (st7 (chk st6 (and (dc/rt-ok? (dc/ptx-disk-cache-put! cache key payload))
+                                (kind-is path 32768)
+                                (hit-is (dc/ptx-disk-cache-get cache key) payload)
+                                (dc/ptx-disk-cache-close! cache))
+                       "the next put renames over the fifo and the entry is a regular file again")))
+        (remove-dir (remove-dir (remove-dir st7 wide "the 0777 directory goes away")
+                                group "the 0770 directory goes away")
+                    dir "the permission directory goes away")))))
+
+;; Temporary files from writers that died. Two stale ones go, in the writer's own shape and in a shorter one,
+;; while a fresh file, one from half an hour ago, an old ordinary file, an old link and an old directory all
+;; stay: only age plus the temporary name plus a regular file this user owns is enough to unlink anything.
+(def- test-stale-temps ((st0 i64) (base str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((dir (in-dir base "temps")) (opened (dc/ptx-disk-cache-open dir)))
+    (if (not (dc/rt-ok? opened))
+      (chk st0 nil (cat "the temporary-file cache opens: " (dc/rt-err-msg opened)))
+      (let* ((key (stress-key "stale_temps" "sm_80"))
+             (payload (sized-payload ".version 7.0\n.target sm_80\n// temps\n" 256 71))
+             (st1 (chk st0 (and (dc/rt-ok? (dc/ptx-disk-cache-put! (cdr opened) key payload))
+                                (dc/ptx-disk-cache-close! (cdr opened)))
+                       "the cache holds a real entry before the leftovers appear"))
+             (now (c-time 0))
+             (stale (in-dir dir ".tmp.0123456789abcdef0123456789abcdef"))
+             (stale-short (in-dir dir ".tmp.deadbeef"))
+             (fresh (in-dir dir ".tmp.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+             (recent (in-dir dir ".tmp.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+             (ordinary (in-dir dir "operator-notes"))
+             (stale-link (in-dir dir ".tmp.link"))
+             (stale-dir (in-dir dir ".tmp.directory"))
+             (st2 (chk st1 (and (write-file stale "half an entry")
+                                (write-file stale-short "half")
+                                (write-file fresh "a live writer is partway through this")
+                                (write-file recent "recent")
+                                (write-file ordinary "not the cache's to delete")
+                                (fx= (c-symlink "operator-notes" stale-link) 0)
+                                (fx= (c-mkdir stale-dir 448) 0)
+                                (set-mtime stale (fx- now 7200) 0)
+                                (set-mtime stale-short (fx- now 86400) 0)
+                                (set-mtime recent (fx- now 1800) 0)
+                                (set-mtime ordinary (fx- now 86400) 0)
+                                (set-mtime stale-link (fx- now 86400) 256)
+                                (set-mtime stale-dir (fx- now 86400) 0))
+                       "two stale temporaries sit beside fresh work and things that aren't temporaries"))
+             (again (dc/ptx-disk-cache-open dir))
+             (names (sys-readdir dir))
+             (st3 (chk st2 (and (dc/rt-ok? again)
+                                (not (present-p names ".tmp.0123456789abcdef0123456789abcdef"))
+                                (not (present-p names ".tmp.deadbeef")))
+                       "opening the cache reaps both stale temporary files"))
+             (st4 (chk st3 (and (present-p names ".tmp.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                                (present-p names ".tmp.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+                                (present-p names "operator-notes")
+                                (present-p names ".tmp.link")
+                                (present-p names ".tmp.directory")
+                                (present-p names key)
+                                (equal (read-file fresh) "a live writer is partway through this"))
+                       "the reaper leaves live and recent work, ordinary files, links and directories alone"))
+             (st5 (chk st4 (and (hit-is (dc/ptx-disk-cache-get (cdr again) key) payload)
+                                (dc/ptx-disk-cache-close! (cdr again)))
+                       "the entry that was already there still hits after the cleanup")))
+        (c-rmdir stale-dir)
+        (remove-dir st5 dir "the temporary-file directory goes away")))))
+
+;; Chunk appended to the builder n times, which is how the large inputs get built without a byte loop over
+;; tens of millions of bytes or a concatenation the string limit would refuse.
+(def- repeat-chunk ((sb !strbuf) (chunk str) (n i64)) -> !strbuf
+  (if (fx<= n 0)
+    sb
+    (let (((next !strbuf) (strbuf-push-str! sb chunk)))
+      (repeat-chunk next chunk (fx- n 1)))))
+
+;; The full key of a source of exactly 64 MiB whose last byte is last. Only the key escapes, so the suite never
+;; holds two sources this size at once.
+(def- large-source-key ((last i64)) -> str
+  (let* ((chunk (filler 65536 1234))
+         ((sb !strbuf) (repeat-chunk (strbuf-new 67108864) chunk 1023))
+         ((sb1 !strbuf) (strbuf-push-slice! sb chunk 0 65535))
+         (source (strbuf-to-str (strbuf-push-byte! sb1 last))))
+    (dc/ptx-cache-key-full source "sm_80" "550.54.15" "-O2" (dc/IMAGE-KIND-PTX))))
+
+;; Inputs at the sizes where whole-string hashing and whole-file reading stop working. A 64 MiB source behind
+;; a domain tag and a length prefix doesn't fit in one string, so it used to throw instead of producing a key.
+(def- test-large ((st0 i64) (base str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((k1 (large-source-key 65))
+         (st1 (chk st0 (and (fx= (len k1) 64) (equal k1 (large-source-key 65)))
+                   "a 64 MiB source produces a deterministic full key instead of a length error"))
+         (st2 (chk st1 (not (equal k1 (large-source-key 66)))
+                   "the last byte of a 64 MiB source still changes its key, so none of it was skipped"))
+         (dir (in-dir base "large"))
+         (opened (dc/ptx-disk-cache-open dir)))
+    (if (not (dc/rt-ok? opened))
+      (chk st2 nil (cat "the large cache opens: " (dc/rt-err-msg opened)))
+      (let* ((cache (cdr opened))
+             (key (stress-key "large_cubin" "sm_90"))
+             (payload (strbuf-to-str (repeat-chunk (strbuf-new 16777216) (cubin-payload 65536 97) 256)))
+             (st3 (chk st2 (and (fx= (len payload) 16777216)
+                                (dc/rt-ok? (dc/ptx-disk-cache-put-image! cache (dc/IMAGE-KIND-CUBIN) key payload)))
+                       "a 16 MiB cubin stores"))
+             (st4 (chk st3 (and (hit-is (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-CUBIN) key) payload)
+                                (miss-p (dc/ptx-disk-cache-get cache key)))
+                       "the 16 MiB cubin comes back byte for byte and never answers a PTX read"))
+             (names (sys-readdir dir))
+             (st5 (chk st4 (and (fx= (len names) 1) (fx= (tmp-count names) 0) (dc/ptx-disk-cache-close! cache))
+                       "the large entry sits alone, with no temporary file behind it")))
+        (remove-dir st5 dir "the large directory goes away")))))
+
+;; Every hardening group in turn, each in its own directory.
+(def- test-hardening ((st0 i64) (base str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (test-large (test-stale-temps (test-permissions (test-path-shapes (test-stale-handle st0 base) base) base) base)
+              base))
+
+;; Resource and syscall failures run in children so the parent never inherits RLIMIT_AS or seccomp changes.
+
+;; Exact open descriptor count, including the transient listing descriptor on both sides of a comparison.
+(def- fd-count () -> i64 !fs-ro
+  (len (sys-readdir "/proc/self/fd")))
+
+;; A hit and a miss must each release their descriptor, checked every round rather than only at process exit.
+(def- fd-rounds ((cache dc/PtxDiskCache) (key str) (absent str) (payload str) (left i64))
+    -> bool (!ffi !fs-ro !try)
+  (if (fx<= left 0)
+    t
+    (let* ((before (fd-count))
+           (hit (dc/ptx-disk-cache-get cache key))
+           (after-hit (fd-count))
+           (miss (dc/ptx-disk-cache-get cache absent))
+           (after-miss (fd-count)))
+      (and (hit-is hit payload) (miss-p miss) (fx= before after-hit) (fx= before after-miss)
+           (fd-rounds cache key absent payload (fx- left 1))))))
+
+;; Exercises both descriptor-bearing hits and no-file misses without relying on a high descriptor limit.
+(def- test-fds ((st0 i64) (base str)) -> i64 (!io !ffi !fs-ro !try)
+  (let* ((dir (in-dir base "fds")) (opened (dc/ptx-disk-cache-open dir)))
+    (if (not (dc/rt-ok? opened))
+      (chk st0 nil "the descriptor cache opens")
+      (let* ((cache (cdr opened)) (key (stress-key "fd_hit" "sm_80"))
+             (absent (stress-key "fd_miss" "sm_80")) (payload (base-payload))
+             (st1 (chk st0 (and (dc/rt-ok? (dc/ptx-disk-cache-put! cache key payload))
+                                (fd-rounds cache key absent payload 64))
+                       "every get hit and miss preserves the exact open descriptor count")))
+        (dc/ptx-disk-cache-close! cache)
+        (remove-dir st1 dir "the descriptor directory goes away")))))
+
+;; Native architecture detection for the Linux syscall numbers used by the test-only seccomp filters.
+(def- test-a64-p () -> bool !ffi
+  (let* ((buf (ffi-alloc-buf 1024)) (rc (c-uname buf))
+         (machine (if (fx= rc 0) (ffi-read-cstr (fx+ buf 260) 65) "")))
+    (ffi-free-buf buf 1024)
+    (equal machine "aarch64")))
+
+;; Emits one classic BPF instruction into a native sock_filter array.
+(def- bpf! ((buf i64) (i i64) (code i64) (jt i64) (jf i64) (k i64)) -> nil !ffi
+  (let ((off (fx* i 8)))
+    (ffi-write-u16 buf off code)
+    (ffi-write-u8 buf (fx+ off 2) jt)
+    (ffi-write-u8 buf (fx+ off 3) jf)
+    (ffi-write-i32 buf (fx+ off 4) k)
+    nil))
+
+;; Refuses one syscall with EIO, optionally only on fd or only on descriptors different from fd. The filter
+;; lives only in a forked child; production has no injectable hooks or mutable fault switches.
+(def- deny-syscall ((nr i64) (fd i64) (which i64)) -> bool !ffi
+  (let ((buf (ffi-alloc-buf 64)) (prog (ffi-alloc-buf 16)))
+    (bpf! buf 0 32 0 0 0)
+    (bpf! buf 1 21 0 4 nr)
+    (bpf! buf 2 32 0 0 16)
+    (bpf! buf 3 21 0 1 fd)
+    (bpf! buf 4 6 0 0 (if (fx= which 2) 2147418112 327685))
+    (bpf! buf 5 6 0 0 (if (fx= which 1) 2147418112 327685))
+    (bpf! buf 6 6 0 0 2147418112)
+    (ffi-write-u16 prog 0 7)
+    (ffi-write-i64 prog 8 buf)
+    (let ((ok (and (fx= (c-prctl 38 1 0 0 0) 0) (fx= (c-prctl 22 2 prog 0 0) 0))))
+      (ffi-free-buf prog 16)
+      (ffi-free-buf buf 64)
+      ok)))
+
+;; Finds the cache's directory descriptor from the kernel, without reaching into the module's private handle.
+(def- dir-fd-of ((dir str) (names (list str))) -> i64 !fs-ro
+  (cond ((null names) -1)
+        ((equal (sys-readlink (in-dir "/proc/self/fd" (car names))) dir) (int (car names)))
+        (t (dir-fd-of dir (cdr names)))))
+
+;; Parent fsync refusal must fail open, preserving descriptors and leaving the newly made directory empty.
+(def- parent-sync-child ((dir str) (nr i64)) -> i64 (!ffi !fs-ro !try)
+  (let ((before (fd-count)))
+    (if (not (deny-syscall nr -1 0))
+      20
+      (let ((res (dc/ptx-disk-cache-open dir)))
+        (if (and (io-err-p res)
+                 (equal (dc/rt-err-msg res) "the PTX disk cache directory was created, but its parent did not fsync")
+                 (fx= before (fd-count)) (fx= (len (sys-readdir dir)) 0)) 0 21)))))
+
+;; A random refusal or file fsync failure leaves the old entry intact; a directory fsync failure reports the
+;; already installed new entry. Exact messages distinguish a getrandom refusal from an uncaught builtin error.
+(def- put-syscall-child ((dir str) (which i64) (nr i64)) -> i64 (!ffi !fs-ro !try)
+  (let* ((opened (dc/ptx-disk-cache-open dir)) (key (stress-key "syscall" "sm_80")))
+    (if (not (dc/rt-ok? opened))
+      22
+      (let* ((cache (cdr opened)) (fd (dir-fd-of dir (sys-readdir "/proc/self/fd")))
+             (before (fd-count)) (old "old image") (new "new image"))
+        (if (or (fx< fd 0)
+                (and (not (fx= which 0)) (not (dc/rt-ok? (dc/ptx-disk-cache-put! cache key old))))
+                (not (deny-syscall nr fd which)))
+          23
+          (let* ((res (dc/ptx-disk-cache-put! cache key new))
+                 (msg (cond ((fx= which 0) "the system would not give randomness for a PTX disk cache temporary file")
+                            ((fx= which 1) "the PTX disk cache entry is installed, but its directory did not fsync")
+                            (t "cannot write the PTX disk cache entry")))
+                 (ok (and (io-err-p res) (equal (dc/rt-err-msg res) msg)
+                          (if (fx= which 0)
+                            (miss-p (dc/ptx-disk-cache-get cache key))
+                            (hit-is (dc/ptx-disk-cache-get cache key) (if (fx= which 1) new old)))
+                          (fx= before (fd-count)) (fx= (tmp-count (sys-readdir dir)) 0))))
+            (dc/ptx-disk-cache-close! cache)
+            (if ok 0 24)))))))
+
+;; A separate child for each syscall failure makes skipped calls observable without weakening other paths.
+(def- test-syscall-case ((st0 i64) (base str) (which i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let* ((dir (in-dir base (cat "syscall-" (str which))))
+         (a64 (test-a64-p))
+         (nr
+           (cond
+             ((fx= which 0) (if a64 278 318))
+             (a64 82)
+             (t 74)))
+         (pid (c-fork)))
+    (if (fx= pid 0)
+      (progn (c-exit-now (if (fx= which 3) (parent-sync-child dir nr) (put-syscall-child dir which nr))) st0)
+      (let* ((code (reap-code pid))
+             (st1 (chk st0 (fx= code 0) (cat "getrandom/file/directory/parent syscall case " (str which)
+                                             " refuses cleanly (code " (str code) ")"))))
+        (remove-dir st1 dir "the syscall failure directory goes away")))))
+
+;; Low-memory calls run with only 4 MiB beyond the current address space. Restore the old limit immediately
+;; after the call, before allocating test diagnostics; there is deliberately no outer xa-try to hide a throw.
+(def- oom-child ((cache dc/PtxDiskCache) (key str) (payload str) (dir str) (put bool))
+    -> i64 (!ffi !fs-ro !try)
+  (let* ((limits (ffi-alloc-buf 32)) (before (fd-count))
+         (pages (int (car (s/split-ws (read-file "/proc/self/statm")))))
+         (cap (fx+ (fx* pages (c-sysconf 30)) 4194304)))
+    (ffi-write-i64 limits 16 cap)
+    (if (not (fx= (c-getrlimit 9 limits) 0))
+      30
+      (progn
+        (ffi-write-i64 limits 24 (ffi-read-i64 limits 8))
+        (if (not (fx= (c-setrlimit 9 (fx+ limits 16)) 0))
+          31
+          (let* ((res (if put (dc/ptx-disk-cache-put! cache key payload) (dc/ptx-disk-cache-get cache key)))
+                 (restored (fx= (c-setrlimit 9 limits) 0)))
+            (ffi-free-buf limits 32)
+            (cond ((not restored) 34)
+                  ((not (if put
+                          (or (io-err-p res)
+                              (and (fx= (len payload) 1000000) (dc/rt-ok? res)
+                                   (hit-is (dc/ptx-disk-cache-get cache key) payload)))
+                          (miss-p res))) 35)
+                  ((not (fx= before (fd-count))) 36)
+                  ((not (fx= (tmp-count (sys-readdir dir)) 0)) 37)
+                  (t 0))))))))
+
+;; Large get and put must hit their low-memory refusal paths. The 1 MB write can fit in GC64K's streaming
+;; heap, so a byte-exact success is valid too; every path must preserve descriptors and temporary names.
+(def- test-oom-case ((st0 i64) (base str) (put bool) (n i64)) -> i64 (!io !ffi !fs-ro !try)
+  (let* ((dir (in-dir base (cat "oom-" (if put "put-" "get-") (str n))))
+         (opened (dc/ptx-disk-cache-open dir)) (key (stress-key "oom" "sm_80"))
+         (payload (strbuf-to-str (repeat-chunk (strbuf-new n) (filler 1000 19) (fx/ n 1000)))))
+    (if (not (dc/rt-ok? opened))
+      (chk st0 nil "the low-memory cache opens")
+      (let* ((cache (cdr opened))
+             (seeded (dc/rt-ok? (dc/ptx-disk-cache-put! cache key (if put "old" payload)))) (pid (c-fork)))
+        (if (fx= pid 0)
+          (progn (c-exit-now (if seeded (oom-child cache key payload dir put) 33)) st0)
+          (let* ((code (reap-code pid))
+                 (st1 (chk st0 (fx= code 0) (cat "low-memory " (if put "put " "get ") (str n)
+                                                 " returns cleanly without FD or temporary leaks (code " (str code) ")"))))
+            (dc/ptx-disk-cache-close! cache)
+            (remove-dir st1 dir "the low-memory directory goes away")))))))
+
+;; Fault paths supplement the successful large round trips and remain part of the auto-discovered suite.
+(def- test-failures ((st0 i64) (base str)) -> i64 (!io !ffi !fs-ro !try)
+  (let* ((st1 (test-oom-case st0 base t 1000000))
+         (st2 (test-oom-case st1 base t 16000000))
+         (st3 (test-oom-case st2 base nil 60000000))
+         (st4 (test-fds st3 base))
+         (st5 (test-syscall-case st4 base 0))
+         (st6 (test-syscall-case st5 base 1))
+         (st7 (test-syscall-case st6 base 2)))
+    (test-syscall-case st7 base 3)))
+
+;; Multi-process storms. Children report through their exit code and never print, because four processes sharing
+;; one stdout would interleave their failures into noise nobody could read.
+;;
+;; The cold storm starts with no directory at all, so the children race the mkdir too, and a reader may legitimately
+;; miss before the first rename lands. The seeded storm is the sharper test: the key always holds one of four
+;; different payloads, and an atomic rename means a reader can never miss and never see a blend, where a writer
+;; that truncated in place would hand readers digest failures by the dozen. Allowing misses there would let
+;; exactly that bug pass.
+
+;; The one payload of the cold storm, big enough that a torn write has plenty of room to show.
+(def- cold-payload () -> str
+  (sized-payload ".version 7.0\n.target sm_80\n// cold storm\n" 49152 17))
+
+;; Child c's payload in the seeded storm. Lengths differ, so a blend of two writers is usually the wrong size too.
+(def- seeded-payload ((c i64)) -> str
+  (sized-payload (cat ".version 7.0\n.target sm_80\n// seeded writer " (str c) "\n")
+                 (fx+ 24576 (fx+ (fx* c 8192) (fx* c 13)))
+                 (fx+ 7 (fx* c 101))))
+
+;; Every payload a seeded reader may legitimately see.
+(def- seeded-payloads () -> (list str)
+  (list (seeded-payload 0) (seeded-payload 1) (seeded-payload 2) (seeded-payload 3)))
+
+;; True when text is exactly one of a list of payloads.
+(def- one-of ((text str) (payloads (list str))) -> bool
+  (and (not (null payloads)) (or (equal text (car payloads)) (one-of text (cdr payloads)))))
+
+;; True when a result is a hit carrying one of the acceptable payloads whole.
+(def- hit-one-of ((res (pair sym any)) (payloads (list str))) -> bool
+  (and (dc/rt-ok? res) (one-of (cdr res) payloads)))
+
+;; One child's rounds: read, write its own payload over the shared key, read again. Returns 0 or the code of the
+;; step that broke, where 3 and 5 are the reads and 4 is the write.
+(def- storm-rounds ((cache dc/PtxDiskCache) (key str) (mine str) (accepted (list str)) (cold bool) (left i64))
+    -> i64 (!ffi !fs-ro !try)
+  (if (fx<= left 0)
+    0
+    (let ((before (dc/ptx-disk-cache-get cache key)))
+      (cond
+        ((not (or (hit-one-of before accepted) (and cold (miss-p before)))) 3)
+        ((not (dc/rt-ok? (dc/ptx-disk-cache-put! cache key mine))) 4)
+        ((not (hit-one-of (dc/ptx-disk-cache-get cache key) accepted)) 5)
+        (t (storm-rounds cache key mine accepted cold (fx- left 1)))))))
+
+;; A dedicated seeded reader never writes or repairs the key: every read must see one complete installed
+;; image. Checking descriptor counts each round makes even a one-FD-per-get leak fail immediately.
+(def- reader-rounds ((cache dc/PtxDiskCache) (key str) (accepted (list str)) (left i64))
+    -> i64 (!ffi !fs-ro !try)
+  (if (fx<= left 0)
+    0
+    (let* ((before (fd-count)) (res (dc/ptx-disk-cache-get cache key)) (after (fd-count)))
+      (cond ((not (hit-one-of res accepted)) 8)
+            ((not (fx= before after)) 9)
+            (t (reader-rounds cache key accepted (fx- left 1)))))))
+
+;; Waits at the start barrier until the parent closes the pipe, which is what makes the children actually
+;; start together instead of in fork order.
+(def- barrier-wait ((rfd i64)) -> bool !ffi
+  (let* ((buf (ffi-alloc-buf 8)) (n (c-read rfd buf 1)))
+    (ffi-free-buf buf 8)
+    (cond ((fx= n 0) t)
+          ((and (fx< n 0) (fx= (last-errno) 4)) (barrier-wait rfd))
+          (t nil))))
+
+;; One child's whole run, as an exit code. Each child opens the directory itself, the way a real second process
+;; would, rather than sharing the descriptor it happened to inherit.
+(def- storm-child ((kind i64) (c i64) (dir str) (key str) (rfd i64) (wfd i64)) -> i64 (!ffi !fs-ro !try)
+  (c-close wfd)
+  (if (not (barrier-wait rfd))
+    7
+    (progn (c-close rfd)
+           (let ((opened (dc/ptx-disk-cache-open dir)))
+             (if (not (dc/rt-ok? opened))
+               2
+               (let* ((cache (cdr opened))
+                      (cold (fx= kind 0))
+                      (mine (if cold (cold-payload) (seeded-payload (fxmod c 4))))
+                      (accepted (if cold (list mine) (seeded-payloads)))
+                      (code (if (fx= c 4)
+                              (reader-rounds cache key accepted 2000)
+                              (storm-rounds cache key mine accepted cold 50)))
+                      (closed (dc/ptx-disk-cache-close! cache)))
+                 (cond ((not (fx= code 0)) code) (closed 0) (t 6))))))))
+
+;; Forks children from c on and returns their pids. A failed fork stays in the list as a negative pid, so the
+;; reaping check for that child fails loudly instead of the storm quietly running with three processes.
+(def- spawn-storm ((kind i64) (c i64) (dir str) (key str) (rfd i64) (wfd i64)) -> (list i64) (!ffi !fs-ro !try)
+  (if (fx>= c (if (fx= kind 0) 4 5))
+    nil
+    (let ((pid (c-fork)))
+      (if (fx= pid 0)
+        (progn (c-exit-now (storm-child kind c dir key rfd wfd)) nil)
+        (cons pid (spawn-storm kind (fx+ c 1) dir key rfd wfd))))))
+
+;; Runs four writers and, for the seeded storm, one reader-only child through the common barrier.
+(def- run-storm ((kind i64) (dir str) (key str)) -> (list i64) (!ffi !fs-ro !try)
+  (let* ((fds (ffi-alloc-buf 8)) (rc (c-pipe fds)) (rfd (ffi-read-i32 fds 0)) (wfd (ffi-read-i32 fds 4)))
+    (ffi-free-buf fds 8)
+    (if (fx< rc 0)
+      nil
+      (let ((pids (spawn-storm kind 0 dir key rfd wfd)))
+        (c-close wfd)
+        (c-close rfd)
+        pids))))
+
+;; waitpid with EINTR retries.
+(def- wait-loop ((pid i64) (status i64)) -> i64 !ffi
+  (let ((rc (c-waitpid pid status 0)))
+    (if (and (fx< rc 0) (fx= (last-errno) 4)) (wait-loop pid status) rc)))
+
+;; A child's exit code, or a negative signal number, or -999 when there was no child to reap.
+(def- reap-code ((pid i64)) -> i64 !ffi
+  (if (fx<= pid 0)
+    -999
+    (let* ((status (ffi-alloc-buf 8)) (rc (wait-loop pid status)) (raw (ffi-read-i32 status 0)))
+      (ffi-free-buf status 8)
+      (cond ((not (fx= rc pid)) -998)
+            ((fx= (fxand raw 127) 0) (fxand (fxshr raw 8) 255))
+            (t (fx- 0 (fxand raw 127)))))))
+
+;; One check per reaped child, from c on. The label carries the code, since that code is the whole diagnosis.
+(def- reap-storm ((st0 i64) (pids (list i64)) (c i64) (label str)) -> i64 (!io !ffi)
+  (if (null pids)
+    (chk st0 (fx= c (if (s/contains label "seeded") 5 4)) (cat label " ran every writer and reader"))
+    (let ((code (reap-code (car pids))))
+      (reap-storm (chk st0 (fx= code 0)
+                       (cat label (if (fx= c 4) " reader " " writer ") (str c)
+                            " finished cleanly (code " (str code) ")"))
+                  (cdr pids) (fx+ c 1) label))))
+
+;; The directory after a storm: the shared entry alone, under its key, with no orphan temporary file.
+(def- storm-listing ((st0 i64) (dir str) (key str) (label str)) -> i64 (!io !fs-ro)
+  (let ((names (sys-readdir dir)))
+    (chk st0 (and (fx= (tmp-count names) 0) (fx= (len names) 1) (equal (car names) key)) label)))
+
+;; Four processes racing a directory that does not exist yet and a key nobody has written.
+(def- test-cold-storm ((st0 i64) (base str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((dir (in-dir base "storm-cold"))
+         (key (stress-key "cold_storm" "sm_80"))
+         (st1 (reap-storm st0 (run-storm 0 dir key) 0 "the cold storm"))
+         (opened (dc/ptx-disk-cache-open dir))
+         (st2 (chk st1 (and (dc/rt-ok? opened)
+                            (hit-is (dc/ptx-disk-cache-get (cdr opened) key) (cold-payload))
+                            (dc/ptx-disk-cache-close! (cdr opened)))
+                   "the cold storm leaves the exact 49152 byte payload behind"))
+         (st3 (storm-listing st2 dir key "the cold storm leaves one entry and zero orphan temporary files")))
+    (remove-dir st3 dir "the cold storm directory goes away")))
+
+;; Checks each kernel inotify event: deletion of the seeded key is an atomic-visibility violation even if
+;; no scheduled reader caught the tiny gap. Overflow or malformed events fail rather than silently dropping data.
+(def- atomic-events ((buf i64) (n i64) (off i64) (key str) (moves i64)) -> i64 !ffi
+  (cond ((fx= off n) moves)
+        ((fx> (fx+ off 16) n) -1)
+        (t (let* ((mask (ffi-read-u32 buf (fx+ off 4))) (sz (ffi-read-u32 buf (fx+ off 12)))
+                  (end (fx+ off (fx+ 16 sz))))
+             (cond ((or (fx> end n) (not (fx= (fxand mask 16384) 0))) -1)
+                   ((fx= sz 0) (atomic-events buf n end key moves))
+                   (t (let ((name (ffi-read-cstr (fx+ buf (fx+ off 16)) sz)))
+                        (if (and (equal name key) (not (fx= (fxand mask 512) 0)))
+                          -1
+                          (atomic-events buf n end key
+                                         (if (and (equal name key) (not (fx= (fxand mask 128) 0)))
+                                           (fx+ moves 1) moves))))))))))
+
+;; Drains a nonblocking watch after all writers finish, counting installs and rejecting every key deletion.
+(def- atomic-drain ((fd i64) (buf i64) (key str) (moves i64)) -> i64 !ffi
+  (let ((n (c-read fd buf 65536)))
+    (cond ((fx> n 0)
+           (let ((next (atomic-events buf n 0 key moves)))
+             (if (fx< next 0) -1 (atomic-drain fd buf key next))))
+          ((and (fx< n 0) (fx= (last-errno) 4)) (atomic-drain fd buf key moves))
+          ((and (fx< n 0) (fx= (last-errno) 11)) moves)
+          (t -1))))
+
+;; Four writers and a reader-only process share one seeded key. Inotify independently verifies that each of
+;; the 200 installs is a move-to with zero intervening deletions, making unlink-before-rename fail reliably.
+;; Watching move-from as well prevents consecutive move-to events for the key from being coalesced.
+(def- test-seeded-storm ((st0 i64) (base str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((dir (in-dir base "storm-seeded")) (opened (dc/ptx-disk-cache-open dir)))
+    (if (not (dc/rt-ok? opened))
+      (chk st0 nil (cat "the seeded storm cache opens: " (dc/rt-err-msg opened)))
+      (let* ((cache (cdr opened))
+             (key (stress-key "seeded_storm" "sm_80"))
+             (st1 (chk st0 (dc/rt-ok? (dc/ptx-disk-cache-put! cache key (seeded-payload 0)))
+                       "the seeded storm starts from a valid entry"))
+             (watch (c-inotify-init 526336))
+             (wd (if (fx>= watch 0) (c-inotify-watch watch dir 704) -1))
+             (st1b (chk st1 (fx>= wd 0) "the seeded key's atomic visibility watch starts before the writers"))
+             (st2 (reap-storm st1b (run-storm 1 dir key) 0 "the seeded storm"))
+             (buf (ffi-alloc-buf 65536))
+             (moves (if (fx>= wd 0) (atomic-drain watch buf key 0) -1))
+             (st2b (chk st2 (fx= moves 200) "all 200 seeded installs are atomic moves, with zero key deletions"))
+             (st3 (chk st2b (hit-one-of (dc/ptx-disk-cache-get cache key) (seeded-payloads))
+                       "the seeded storm leaves one writer's whole payload, never a blend"))
+             (st4 (storm-listing st3 dir key "the seeded storm leaves one entry and zero orphan temporary files")))
+        (dc/ptx-disk-cache-close! cache)
+        (ffi-free-buf buf 65536)
+        (if (fx>= watch 0) (c-close watch) -1)
+        (remove-dir st4 dir "the seeded storm directory goes away")))))
+
+;; Every group in order, each in its own directory under one private temporary base.
+(def- run ((base str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((st0 (test-failures 0 base))
+         (st1 (test-matrix st0 base))
+         (st2 (test-sensitivity st1 base))
+         (st3 (test-corruption st2 base))
+         (st4 (test-images st3 base))
+         (st5 (test-links st4 base))
+         (st6 (test-hardening st5 base))
+         (st7 (test-cold-storm st6 base)))
+    (test-seeded-storm st7 base)))
+
+;; Makes a private temporary directory and returns 0 only when every check passed and nothing was left behind.
+(def main () -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((tmpl (cstr "/tmp/alien-p1-ptx-disk-cache-stress-XXXXXX"))
+         (made (c-mkdtemp tmpl))
+         (raw (if (fx= made 0) nil (ffi-read-cstr tmpl 256)))
+         (base (if (stringp raw) raw "")))
+    (c-free tmpl)
+    (if (fx= (len base) 0)
+      (progn (print "[FAIL] temporary directory") 1)
+      (let* ((st (chk (run base) (fx= (c-rmdir base) 0) "the temporary base is empty at the end"))
+             (fails (fx/ st 1000000))
+             (total (fxmod st 1000000)))
+        (print "  500 matrix entries, one-bit key neighbours, truncations, 64 cubins, handles, 64 MiB source, 4x50 storms")
+        (print (if (fx= fails 0)
+                 (cat "P1_PTX_DISK_CACHE_STRESS_TEST_PASSED " (str total) " checks")
+                 (cat "P1_PTX_DISK_CACHE_STRESS_TEST failed " (str fails) " of " (str total) " checks")))
+        (if (fx= fails 0) 0 1)))))
