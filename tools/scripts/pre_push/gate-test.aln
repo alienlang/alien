@@ -192,6 +192,19 @@
       (vec "a reviewed revert passes under all such settings, with comment character D" (cat rv "ci r '---' \"$tr\n$three\"; " odd "g config core.commentChar D") hook 0 "may go back to their size")
       (vec "and with comment character R" "g config core.commentChar R" hook 0 "may go back to their size"))))
 
+;; A push cannot relax the review policy that judges it. `evil NAME VALUE` makes one exported function of the candidate's perf_guard_tradeoff.aln
+;; return VALUE at once. `fooled` proves that the candidate's own gate would then accept the push. The real hook must use the trusted copy.
+(def- tradeoff-cases () -> (list any)
+  (let ((u (cat "new m0; g update-ref refs/remotes/origin/main m0; P=tools/scripts/perf_guard_tradeoff.aln; "
+                "evil() { sed -i \"s/^  (def $1 \\(.*\\)\\$/  (def $1 \\1 $2)\\n  (def- unused-$1 \\1/\" $P; [ \"$(g diff --numstat $P | cut -f1)\" = 2 ]; }; "
+                "fooled() { \"$ALIEN_TRUSTED_RUN\" --lib-dir lib tools/scripts/check_pre_push.aln --base m0 --head HEAD --trusted-ref m0 --require-ff > .git/own 2>&1 || { cat .git/own >&2; exit 1; }; }; "))
+        (hook (list "hook" "m0")))
+    (list
+      (vec "a push cannot lower its own review tier" (cat u "evil review-tier-for-path 1; ci e \"$one\"; fooled") hook 1 "Tier 3 (trigger: tools/scripts/perf_guard_tradeoff.aln)")
+      (vec "nor drop the review check" (cat u "evil check-review-tier '\"\"'; ci e; fooled") hook 1 "missing git Reviewed-By")
+      (vec "nor do so for a later commit of the same push" (cat u "evil check-review-tier '\"\"'; ci e \"$three\"; echo '(def g () -> i64 1)' > a/g.aln; ci f; fooled") hook 1 "missing git Reviewed-By")
+      (vec "the same policy change passes with three reviews" (cat u "evil review-tier-for-path 1; ci e \"$three\"") hook 0 "0 violations"))))
+
 ;; The OS D2 pins through the whole gate. os_d2_test.aln covers each pin on its own; these cases
 ;; prove that the staged and range gates both run the trusted helper and honor its verdict.
 (def- d2-cases () -> (list any)
@@ -579,7 +592,7 @@
     (if (or (not (fx= (len a) 4)) (not (stringp td)) (not (stringp root)))
       (progn (print-err "Usage: gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB") 2)
       (let* ((env (child-env (car a) (nth 1 a))) (e (sh/exec-in-dir td env (list "/bin/sh" "-c" (cat (shell-lib) (history root) "; " (old-hook root (sh/dirname (car a))))) ""))
-             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (append (d2-cases) (append (doc-link-cases root) (append (doc-link-edge-cases root) (append (pr-cases) (append (docs-cases) (coauthor-cases))))))))))))
+             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (append (tradeoff-cases) (append (d2-cases) (append (doc-link-cases root) (append (doc-link-edge-cases root) (append (pr-cases) (append (docs-cases) (coauthor-cases)))))))))))))
              (fails (if (fx= (at e 0) 0) (run-cases env td (list (car a) "--lib-dir" (nth 3 a) (nth 2 a)) cases 0)
                       (progn (print (cat "  [FAIL] gate: history: " (at e 2))) 1)))
              (_rm (sh/rm-rf td)))
