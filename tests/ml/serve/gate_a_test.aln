@@ -15,6 +15,7 @@
 (import result_io :as rio)
 (import sh :as sh)
 (import sjson :as j)
+(import str :as str)
 (import testkit :as tk)
 (import unicode_utf8 :as utf8)
 
@@ -182,43 +183,6 @@
     (write-file (cat dir "/model.safetensors") (bytes-concat (list (bytes-u32 (len header)) (bytes-u32 0) header (data-of ts nil))))
     t))
 
-;; Forwarding stub for the engine library. The gate resolves functions on the handle of the file it hashed, so a
-;; planted engine defect has to be that file, not a preload. The stub calls the production library for everything
-;; except the one answer that GATE_A_FAULT names.
-(def- stub-src () -> str
-  (cat "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <math.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
-       "static void *real_lib; static int copies, sampled, raw, dequants;\n"
-       "static const char *fault(void){const char *f=getenv(\"GATE_A_FAULT\"); return f?f:\"\";}\n"
-       "static void *sym(const char *n){if(!real_lib) real_lib=dlopen(getenv(\"GATE_A_REAL\"),2); return dlsym(real_lib,n);}\n"
-              "int64_t as_ffi_create(const char *a,int64_t b,int64_t c,int64_t d){return ((int64_t(*)(const char*,int64_t,int64_t,int64_t))sym(\"as_ffi_create\"))(a,b,c,d);}\n"
-       "void as_ffi_destroy(int64_t h){((void(*)(int64_t))sym(\"as_ffi_destroy\"))(h);}\n"
-       "int64_t as_ffi_get_info(int64_t h,int64_t a){return ((int64_t(*)(int64_t,int64_t))sym(\"as_ffi_get_info\"))(h,a);}\n"
-       "void as_ffi_reset_step(int64_t h,int64_t a,int64_t b){((void(*)(int64_t,int64_t,int64_t))sym(\"as_ffi_reset_step\"))(h,a,b);}\n"
-       "int64_t as_ffi_add_block_delta(int64_t h,int64_t a,int64_t b,int64_t c,int64_t d){return ((int64_t(*)(int64_t,int64_t,int64_t,int64_t,int64_t))sym(\"as_ffi_add_block_delta\"))(h,a,b,c,d);}\n"
-       "int64_t as_ffi_add_token(int64_t h,int64_t a,int64_t b,int64_t c,int64_t d,int64_t e){return ((int64_t(*)(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t))sym(\"as_ffi_add_token\"))(h,a,b,c,d,e);}\n"
-       "int64_t as_ffi_add_decode_row(int64_t h,int64_t a,int64_t b,int64_t c){return ((int64_t(*)(int64_t,int64_t,int64_t,int64_t))sym(\"as_ffi_add_decode_row\"))(h,a,b,c);}\n"
-       "int64_t as_ffi_add_prefill_seq(int64_t h,int64_t a,int64_t b,int64_t c,int64_t d,int64_t e){return ((int64_t(*)(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t))sym(\"as_ffi_add_prefill_seq\"))(h,a,b,c,d,e);}\n"
-       "int64_t as_ffi_add_logits_row(int64_t h,int64_t a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,int64_t g){return ((int64_t(*)(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t))sym(\"as_ffi_add_logits_row\"))(h,a,b,c,d,e,f,g);}\n"
-       "int64_t as_ffi_launch(int64_t h,int64_t a){return ((int64_t(*)(int64_t,int64_t))sym(\"as_ffi_launch\"))(h,a);}\n"
-       "int64_t as_ffi_wait(int64_t h,int64_t a){return ((int64_t(*)(int64_t,int64_t))sym(\"as_ffi_wait\"))(h,a);}\n"
-       "int64_t as_ffi_get_sampled(int64_t h,int64_t a,int64_t row){sampled++; int64_t r=((int64_t(*)(int64_t,int64_t,int64_t))sym(\"as_ffi_get_sampled\"))(h,a,row);"
-       " if(!strcmp(fault(),\"stub-topk\")&&sampled==1) return 10; if(!strcmp(fault(),\"stub-vocab\")&&sampled==1) return 256;"
-       " if(!strcmp(fault(),\"stub-padded-decode\")&&copies==15&&row==2) return 1;"
-       " if(!strcmp(fault(),\"stub-awq-row\")&&row==5) return 1; return r;}\n"
-       "int64_t as_ffi_compile_fsm(int64_t h,const char *a){return ((int64_t(*)(int64_t,const char*))sym(\"as_ffi_compile_fsm\"))(h,a);}\n"
-       "void as_ffi_fsm_release(int64_t h,int64_t a){((void(*)(int64_t,int64_t))sym(\"as_ffi_fsm_release\"))(h,a);}\n"
-       "int32_t as_engine_copy_logits_fp32(void *h,int32_t row,float *out,int32_t v){copies++; int32_t r=((int32_t(*)(void*,int32_t,float*,int32_t))sym(\"as_engine_copy_logits_fp32\"))(h,row,out,v);"
-       " if(!strcmp(fault(),\"stub-finite\")&&copies==1) out[10]=NAN;"
-       " if((!strcmp(fault(),\"stub-padded-prefill\")&&copies==10)||(!strcmp(fault(),\"stub-kernel\")&&copies==164)) out[10]=100.0f; return r;}\n"
-       "float as_engine_verify_awq_dequant(void *h,int32_t a,float *b,int32_t c,int32_t d){dequants++;"
-       " if((!strcmp(fault(),\"stub-dequant-nan\")&&dequants==2)||(!strcmp(fault(),\"stub-dequant-inf\")&&dequants==3)) return 0.0f;"
-       " return ((float(*)(void*,int32_t,float*,int32_t,int32_t))sym(\"as_engine_verify_awq_dequant\"))(h,a,b,c,d);}\n"
-       "int32_t as_engine_verify_fused_epilogues(void){if(!strcmp(fault(),\"stub-epilogue\")||!strcmp(fault(),\"stub-rollback\")) return 7; return ((int32_t(*)(void))sym(\"as_engine_verify_fused_epilogues\"))();}\n"
-       "void *as_engine_get_desc_buf(void *h,int32_t a){return ((void*(*)(void*,int32_t))sym(\"as_engine_get_desc_buf\"))(h,a);}\n"
-       "int32_t as_engine_launch_step(void *h,int32_t a){raw++; const char *f=fault();"
-       " if(!strncmp(f,\"stub-raw\",8)&&raw==f[8]-'0') return (raw==6||raw==7||raw==9)?-1:0;"
-       " return ((int32_t(*)(void*,int32_t))sym(\"as_engine_launch_step\"))(h,a);}\n"))
-
 ;; ---- Runs ----
 
 ;; Directory in which the gate runs, with links to the shared files in base.
@@ -315,32 +279,43 @@
                (cat "report: " (read-file path))))
     (require (null (sys-readdir (cat (at spec 3) "/a space"))) "files left behind")))
 
-;; First port of 52 consecutive free ones, chosen below the kernel's ephemeral range, or above it when it starts too low.
-;; Client connections take their source ports from that range by the thousand here, so a block inside it would collide with
-;; the suite itself; it is used only when it leaves no other room. A small C program scans from a start that depends on its
-;; process ID and binds every port of a block before the suite accepts it.
-(def- free-range ((base str)) -> i64 (!fs !exec)
-  (write-file (cat base "/ports.c")
-    (cat "#include <arpa/inet.h>\n#include <netinet/in.h>\n#include <stdio.h>\n#include <string.h>\n#include <sys/socket.h>\n#include <unistd.h>\n"
-         "static int bind_port(int p){int fd=socket(AF_INET,SOCK_STREAM,0);struct sockaddr_in a;memset(&a,0,sizeof a);"
-         "a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);a.sin_port=htons(p);"
-         "int ok=fd>=0&&!bind(fd,(struct sockaddr*)&a,sizeof a);if(fd>=0)close(fd);return ok;}\n"
-         "int main(void){int lo=32768,hi=60999;FILE *f=fopen(\"/proc/sys/net/ipv4/ip_local_port_range\",\"r\");"
-         "if(f){if(fscanf(f,\"%d %d\",&lo,&hi)!=2){lo=32768;hi=60999;}fclose(f);}"
-         "int from=lo>=11052?11000:1024,to=lo-52;if(to<from){from=hi+1;to=65484;}if(to<from){from=11000;to=65484;}"
-         "int span=to-from+1,start=(int)(getpid()*7919LL%span);"
-         "for(int t=0;t<span;t++){int p=from+(start+t)%span,ok=1;for(int i=0;i<52&&ok;i++)ok=bind_port(p+i);"
-         "if(ok){printf(\"%d\\n\",p);return 0;}}return 1;}\n"))
-  (tool! (list "cc" "-O2" (cat base "/ports.c") "-o" (cat base "/ports")))
-  (int (string-to-number (tool! (list (cat base "/ports"))))))
+;; Give the stock gate and mock builder a compiler that selects the suite's native target.
+(def- prepare-target-compiler ((base str) (repo str) (target str)) -> str (!fs !exec)
+  (let* ((root (cat base "/native-fixture")) (serve (cat root "/bench/ml/serve")) (compiler (cat root "/build/alien")))
+    (tool! (list "mkdir" "-p" (cat root "/build") (cat root "/lib") serve))
+    (tool! (list "ln" "-s" (cat repo "/build/alien") (cat compiler "-real")))
+    (tool! (list "cp" "bench/ml/serve/gate_a.aln" "bench/ml/serve/gate_a.py" "bench/ml/serve/gate_a_engine.aln" serve))
+    (write-file compiler
+      (cat "#!/bin/sh\nset -eu\n"
+           "real=$(readlink \"$0-real\")\nrepo=${real%/build/alien}\n"
+           "case \"${1-}\" in\n"
+           "  --caps)\n"
+           "    [ \"$#\" -eq 9 ] && [ \"$4\" = --lib-dir ] && [ \"$8\" = --out-obj ] || exit 2\n"
+           "    set -- --verify-ir \"$1\" \"$2\" \"$3\" \"$4\" \"$repo/lib\" \"$6\" \"$7\" \"$8\" \"$9\";;\n"
+           "  --acr)\n"
+           "    [ \"$#\" -eq 11 ] && [ \"$4\" = --lib-dir ] && [ \"$6\" = --lib-dir ] || exit 2\n"
+           "    set -- \"$1\" \"$2\" \"$3\" \"$4\" \"$repo/lib\" \"$6\" \"$repo/bench/ml/serve\" \"$8\" \"$9\" \"${10}\" \"${11}\";;\n"
+           "esac\nexec \"$real\" --target " target " \"$@\"\n"))
+    (tool! (list "chmod" "0700" compiler))
+    root))
+
+;; Build the forwards and their process-local state as a real shared library.
+(def- build-fault-library ((base str) (target str)) -> bool !exec
+  (let ((obj (cat base "/faults.o")) (state (cat base "/state.o")))
+    (tool! (list "build/alien" "--target" target "--verify-ir" "--lib" "-O2"
+                 "--file" "tests/ml/serve/gate_a_engine_faults.aln" "--out-obj" obj))
+    (tool! (list "build/alien" "--target" target "--verify-ir" "--allow-static-mut" "-O2"
+                 "--file" "tests/ml/serve/gate_a_fault_state.als" "--out-obj" state))
+    (tool! (list "cc" "-shared" "-Wl,-Bsymbolic" "-Wl,-z,defs" obj state "-ldl" "-o" (cat base "/stub.so")))
+    t))
 
 ;; Reuse the engine object across defect cases. Broker failure stops before compile, and two
 ;; reference failures stop before engine execution. Each case gets a fresh run directory.
-(def- prepare-engine-fixture ((base str) (repo str)) -> str (!fs !exec)
+(def- prepare-engine-fixture ((base str) (repo str) (target str)) -> str (!fs !exec)
   (let* ((root (cat base "/engine-fixture")) (compiler (cat root "/build/alien")))
     (tool! (list "mkdir" "-p" (cat root "/build")))
     (tool! (list "ln" "-s" (cat repo "/lib") (cat repo "/bench") root))
-    (tool! (list (cat repo "/build/alien") "--caps" "ffi,io,fs" "-O2" "--lib-dir" (cat repo "/lib")
+    (tool! (list (cat repo "/build/alien") "--target" target "--verify-ir" "--caps" "ffi,io,fs" "-O2" "--lib-dir" (cat repo "/lib")
                  "--file" (cat repo "/bench/ml/serve/gate_a_engine.aln") "--out-obj" (cat root "/engine.o")))
     (write-file compiler
       (cat "#!/bin/sh\nset -eu\nroot=${0%/build/alien}\n"
@@ -356,9 +331,15 @@
 (def- check-gate ((base str) (repo str) (library str)) -> bool (!io !fs !exec !actors !try)
   (let* ((libs (list "--lib-dir" "lib" "--lib-dir" "bench/ml/serve" "--lib-dir" "tests/ml/serve"))
          (strict (append (cons "build/alien" libs) (list "--strict-types" "-O2"))) (exe (cat base "/gate_a")) (mock (cat base "/build/alien-serve-stripped"))
-         (port (free-range base)))
+         (host (cat base "/broken-server"))
+         (target (str/trim (tool! (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/recsys_perf"
+                                       "tests/ml/serve/gate_a_test_target.aln"))))
+         (native-root (prepare-target-compiler base repo target))
+         (_host (tool! (list "build/alien" "--lib-dir" "lib" "--target" target "--verify-ir" "-O2"
+                         "--file" "tests/ml/serve/gate_a_test_host.aln" "--link-exe" host)))
+         (port (int (string-to-number (tool! (list host "--find-ports"))))))
     (tool! (list "mkdir" "-p" (cat base "/build") (cat base "/bin")))
-    (tool! (append strict (list "--verify-ir" "--caps" "none" "--lib" "--file" "bench/ml/serve/gate_a_core.aln" "--out-obj" (cat base "/core.o"))))
+    (tool! (append strict (list "--target" target "--verify-ir" "--caps" "none" "--lib" "--file" "bench/ml/serve/gate_a_core.aln" "--out-obj" (cat base "/core.o"))))
     (tool! (append strict (list "--acr" "--file" "bench/ml/serve/gate_a.aln" "--bin" exe)))
     (tool! (append strict (list "--acr" "--file" "tests/ml/serve/gate_a_mock.aln" "--bin" mock)))
     (tool! (list "ln" "-s" mock (cat base "/bin/python3")))
@@ -368,31 +349,25 @@
     (tool! (list "mkdir" "-p" (cat base "/other")))
     (tool! (list "cp" "--" (cat base "/build/libalien_serve_cuda.so") (cat base "/other/libalien_serve_cuda.so")))
     (write-file (cat base "/build/libalien_serve_cuda.a") "")
-    (mlc/build-mock-libcuda! "build/alien" base)
-    (write-file (cat base "/stub.c") (stub-src))
-    (tool! (list "cc" "-shared" "-fPIC" "-O2" (cat base "/stub.c") "-ldl" "-o" (cat base "/stub.so")))
-    ;; Server that passes the broker self-test and then exits, for the rollback defect.
-    (write-file (cat base "/broken.c")
-      "#include <stdio.h>\n#include <string.h>\nint main(int n,char **a){if(n>1&&!strcmp(a[1],\"--selftest-broker\")){puts(\"[selftest-broker PASS] mock\");return 0;}return 9;}\n")
-    (tool! (list "cc" "-O2" (cat base "/broken.c") "-o" (cat base "/broken-server")))
+    (mlc/build-mock-libcuda! (cat native-root "/build/alien") base)
+    (build-fault-library base target)
     (write-model (cat base "/models/Llama-3.1-8B-Instruct") nil)
     (write-model (cat base "/models/Llama-3.1-8B-Instruct-AWQ") t)
     (tool! (list "ln" "-s" "Llama-3.1-8B-Instruct" (cat base "/models/Qwen3-8B")))
     (tool! (list "ln" "-s" "Llama-3.1-8B-Instruct-AWQ" (cat base "/models/Qwen3-8B-AWQ")))
-    (check-pass base repo (list exe) port "")
-    (check-pass base repo (list exe) port "preload")
-    (check-pass base repo (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/ml/serve")
-                                (cat repo "/bench/ml/serve/gate_a.aln")) port "short-gen")
-    (run-defects base (prepare-engine-fixture base repo) (list exe) (defects) port)
+    (check-pass base native-root (list exe) port "")
+    (check-pass base native-root (list exe) port "preload")
+    (check-pass base native-root (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/ml/serve")
+                                       (cat native-root "/bench/ml/serve/gate_a.aln")) port "short-gen")
+    (run-defects base (prepare-engine-fixture base repo target) (list exe) (defects) port)
     (let ((r (sh/exec-cmd (list exe "--fast") "")))
       (require (and (fx= (at r 0) 2) (string-eq-at (at r 2) 0 "usage: gate_a.aln")) "an argument must be an error"))))
 
 ;; The operation this host can't do, or nil when it can do all of them: cc links a shared library, timeout and setsid
 ;; run a command, and the /proc entries that carry the run tag and the mapped library can be read.
 (def- missing ((base str)) -> (? str) (!fs !exec !try)
-  (write-file (cat base "/probe.c") "int probe(void) { return 0; }\n")
   (let ((ok (lambda ((args StrList)) -> bool (fx= (at (sh/exec-cmd args "") 0) 0))))
-    (cond ((not (ok (list "cc" "-shared" "-fPIC" (cat base "/probe.c") "-o" (cat base "/probe.so")))) "cc cannot link a shared library")
+    (cond ((not (ok (list "cc" "-shared" "-x" "assembler" "/dev/null" "-o" (cat base "/probe.so")))) "cc cannot link a shared library")
           ((not (ok (list "timeout" "-k" "2" "30" "cc" "--version"))) "timeout cannot run a command")
           ((not (ok (list "setsid" "timeout" "-k" "2" "30" "cc" "--version"))) "setsid cannot run a command")
           ((not (proc-p "/proc/self/maps")) "/proc/self/maps cannot be read")

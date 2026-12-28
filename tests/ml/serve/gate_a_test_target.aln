@@ -1,0 +1,6 @@
+;;; Resolve the shared native target without changing Gate A's test module search path.
+(import ml_test_target :only (host-target))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (print (host-target))
+  0)

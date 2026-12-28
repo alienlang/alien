@@ -1,0 +1,226 @@
+;;; Standalone CUDA Driver API checks of ListNet and LambdaRank.
+(import ml_cuda_driver_fixture :as cu)
+(import ml_test_native :as n)
+
+;; Native FP64 arrays used by the independent loss and gradient reference.
+(struct Oracle (scores int) (labels int) (loss int) (grad int) (sigma f64) (scale f64))
+
+;; Score at an element index.
+(def- score ((a Oracle) (i i64)) -> f64 !ffi (ffi-read-f64 (oracle-scores a) (fx* i 8)))
+
+;; Relevance at an element index.
+(def- label ((a Oracle) (i i64)) -> f64 !ffi (ffi-read-f64 (oracle-labels a) (fx* i 8)))
+
+;; Advance and normalize one sample using the upper 53 bits of the original LCG.
+(def- rnd ((state int)) -> f64
+  (let ((bits (n/small (/ state 2048))))
+    (f64- (f64* 2.0 (f64* (f64 bits) 0.00000000000000011102230246251565)) 1.0)))
+
+;; Round and decode scores as the GPU will read them, retaining original labels.
+(def- inputs! ((a Oracle) (sc int) (lab int) (dt i64) (b i64) (l i64) (extreme bool)
+               (i i64) (count i64) (rng int)) -> bool !ffi
+  (if (fx= i count) t
+    (let* ((r1 (cu/lcg-next rng)) (batch (fx/ i l))
+           (fixed (and (fx>= b 4) (fx>= batch (fx- b 2))))
+           (r2 (if fixed r1 (cu/lcg-next r1)))
+           (v (f64* (rnd r1) (if extreme 50.0 3.0)))
+           (y (if fixed (if (fx= batch (fx- b 1)) 0.0 2.0)
+                (f64 (f64->int (f64* (cu/abs-f64 (rnd r2)) 5.0)))))
+           (q (cu/pack-value! sc (fx* i (if (fx= dt 0) 4 2)) dt v nil)))
+      (ffi-write-f32 lab (fx* i 4) y)
+      (ffi-write-f64 (oracle-scores a) (fx* i 8) q)
+      (ffi-write-f64 (oracle-labels a) (fx* i 8) y)
+      (inputs! a sc lab dt b l extreme (fx+ i 1) count r2))))
+
+;; Maximum score and total relevance of one nonempty ListNet slate.
+(def- max-and-sum ((a Oracle) (i i64) (end i64) (mx f64) (sy f64)) -> (pair f64 f64) !ffi
+  (if (fx= i end) (cons mx sy)
+    (let ((x (score a i)))
+      (max-and-sum a (fx+ i 1) end (if (f64> x mx) x mx) (f64+ sy (label a i))))))
+
+;; FP64 partition and label-weighted centered logit sum.
+(def- partition ((a Oracle) (i i64) (end i64) (mx f64) (z f64) (dot f64)) -> (pair f64 f64) !ffi
+  (if (fx= i end) (cons z dot)
+    (let ((d (f64- (score a i) mx)))
+      (partition a (fx+ i 1) end mx (f64+ z (cu/exp d)) (f64+ dot (f64* (label a i) d))))))
+
+;; Fill only the active gradient span; padding remains zero.
+(def- listnet-grad! ((a Oracle) (i i64) (end i64) (mx f64) (z f64) (sy f64)) -> bool !ffi
+  (if (fx= i end) t
+    (let* ((p (f64/ (cu/exp (f64- (score a i) mx)) z))
+           (g (f64* (f64- (f64* p sy) (label a i)) (oracle-scale a))))
+      (ffi-write-f64 (oracle-grad a) (fx* i 8) g)
+      (listnet-grad! a (fx+ i 1) end mx z sy))))
+
+;; Retain the zero-loss, zero-gradient convention for nonpositive total relevance.
+(def- listnet! ((a Oracle) (b i64) (base i64) (end i64)) -> bool !ffi
+  (let* ((stats (max-and-sum a base end (score a base) 0.0)) (mx (car stats)) (sy (cdr stats)))
+    (if (not (f64> sy 0.0)) t
+      (let* ((r (partition a base end mx 0.0 0.0)) (z (car r)))
+        (ffi-write-f64 (oracle-loss a) (fx* b 8) (f64- (f64* sy (cu/log z)) (cdr r)))
+        (listnet-grad! a base end mx z sy)))))
+
+;; Stable pairwise cross-entropy and derivative, accumulating in the base loop order.
+(def- pairs ((a Oracle) (i i64) (j i64) (end i64) (loss f64) (g f64)) -> (pair f64 f64) !ffi
+  (if (fx= j end) (cons loss g)
+    (let ((yi (label a i)) (yj (label a j)) (sig (oracle-sigma a)))
+      (if (f64= yi yj) (pairs a i (fx+ j 1) end loss g)
+        (let* ((higher (f64> yi yj)) (w (cu/abs-f64 (f64- yi yj)))
+               (d (f64* sig (if higher (f64- (score a i) (score a j)) (f64- (score a j) (score a i)))))
+               (em (cu/exp (f64- 0.0 (cu/abs-f64 d))))
+               (p (f64/ (if (not (f64< d 0.0)) em 1.0) (f64+ 1.0 em))) (delta (f64* (f64* w sig) p)))
+          (if higher
+            (pairs a i (fx+ j 1) end (f64+ loss (f64* w (f64+ (if (f64< d 0.0) (f64- 0.0 d) 0.0) (cu/log1p em)))) (f64- g delta))
+            (pairs a i (fx+ j 1) end loss (f64+ g delta))))))))
+
+;; Each active slate element contributes its complete pairwise derivative.
+(def- lambda-rank! ((a Oracle) (b i64) (base i64) (i i64) (end i64) (loss f64)) -> bool !ffi
+  (if (fx= i end) (progn (ffi-write-f64 (oracle-loss a) (fx* b 8) loss) t)
+    (let ((r (pairs a i base end loss 0.0)))
+      (ffi-write-f64 (oracle-grad a) (fx* i 8) (f64* (cdr r) (oracle-scale a)))
+      (lambda-rank! a b base (fx+ i 1) end (car r)))))
+
+;; Evaluate all slates. Empty and padded entries retain the reference's zeros.
+(def- reference! ((a Oracle) (lr bool) (sl int) (b i64) (batch i64) (l i64)) -> bool !ffi
+  (if (fx= b batch)
+    t
+    (let* ((size (ffi-read-i32 sl (fx* b 4)))
+           (base (fx* b l))
+           (end (fx+ base size)))
+      (cond
+        ((fx<= size 0) nil)
+        (lr (lambda-rank! a b base base end 0.0))
+        (t (listnet! a b base end)))
+      (reference! a lr sl (fx+ b 1) batch l))))
+
+;; Check both leading and trailing guards byte for byte.
+(def- guard! ((p int) (tail i64) (size i64) (i i64)) -> bool !ffi
+  (or (fx= i size)
+      (and (fx= (ffi-read-u8 p i) 127) (fx= (ffi-read-u8 p (fx+ tail i)) 127)
+           (guard! p tail size (fx+ i 1)))))
+
+;; Check every loss/gradient element for finite values and the exact mixed tolerance.
+(def- close! ((name str) (kind str) (p int) (ref int) (dt i64) (width i64) (i i64) (size i64)
+              (atol f64) (rtol f64)) -> bool (!ffi !io)
+  (if (fx= i size) t
+    (let* ((g (cu/packed-value p (fx* i width) dt)) (r (ffi-read-f64 ref (fx* i 8)))
+           (tol (f64+ atol (f64* rtol (cu/abs-f64 r)))))
+      (if (and (cu/finite? g) (not (f64> (cu/abs-f64 (f64- g r)) tol)))
+        (close! name kind p ref dt width (fx+ i 1) size atol rtol)
+        (progn (print-err (cat kind " FAIL " name " i=" (str i) " got=" (str g) " ref=" (str r))) nil)))))
+
+;; Populate all CUDA argument words and check launch plus synchronization separately.
+(def- launch! ((lib int) (fn int) (wide (list int)) (args (list int)) (gx i64) (gy i64) (gz i64) (bx i64))
+    -> (pair i64 i64) !ffi
+  (let* ((p (cu/params! wide args)) (rc (cu/launch! lib fn gx gy gz bx (car p))) (sc (cu/sync lib)))
+    (n/free-all! (list (car p) (cdr p)))
+    (cons rc sc)))
+
+;; Preserve the ListNet/LambdaRank scalar layouts: sigma exists only for LambdaRank.
+(def- scalars ((lr bool) (b i64) (l i64) (sig i64) (scale i64)) -> (list int)
+  (if lr (list b l sig scale) (list b l scale)))
+
+;; Each normal case uses its original host guard/padding spans and exact device sizes.
+(def- test-case! ((lib int) (dir str) (name str) (lr bool) (dt i64) (b i64) (l i64) (sl int)
+                  (extreme bool) (misalign bool) (exact bool)) -> bool (!ffi !fs-ro !io)
+  (let* ((fn (cdr (cu/load! lib name (read-file (cat dir "/" name ".ptx")))))
+         (bl (fx* b l)) (eb (if (fx= dt 0) 4 2)) (sb (fx* bl eb)) (lb (fx* bl 4)) (nb (fx* b 4))
+         (g (if exact 0 64)) (pad (if (and misalign (not exact)) eb 0)) (p4 (if (and misalign (not exact)) 4 0))
+         (loss-bytes (fx+ (fx+ nb (fx* 2 g)) p4)) (grad-bytes (fx+ (fx+ sb (fx* 2 g)) pad))
+         (sc (n/malloc! sb)) (lab (n/malloc! lb)) (loss (n/malloc! (fx+ (fx+ nb (fx* 2 g)) 16)))
+         (grad (n/malloc! (fx+ (fx+ sb (fx* 2 g)) 16)))
+         (ds (n/malloc! (fx* bl 8))) (dl (n/malloc! (fx* bl 8))) (rl (n/malloc! (fx* b 8))) (rd (n/malloc! (fx* bl 8)))
+         (sig 1.25) (scale (n/f32-round (f64/ 1.0 (f64 b)))) (a (make-oracle ds dl rl rd sig scale))
+         (seed (fx+ (fx+ (fx* b 131) (fx* l 17)) (fx+ (fx* dt 7) (fx+ (if lr 3 0) (fx+ (if extreme 11 0) (if misalign 1 0))))))
+         (rng (+ 11400714819323166720 (fxxor 31765 seed))))
+    (n/fill! sc 0 sb)
+    (inputs! a sc lab dt b l extreme 0 bl rng)
+    (n/fill! rl 0 (fx* b 8)) (n/fill! rd 0 (fx* bl 8))
+    (reference! a lr sl 0 b l)
+    (n/fill! loss 127 (fx+ (fx+ nb (fx* 2 g)) 16))
+    (n/fill! grad 127 (fx+ (fx+ sb (fx* 2 g)) 16))
+    (let* ((dsc (cu/alloc! lib (fx+ sb pad))) (dlb (cu/alloc! lib (fx+ lb p4))) (dsl (cu/alloc! lib (fx+ nb p4)))
+           (dlo (cu/alloc! lib loss-bytes)) (dds (cu/alloc! lib grad-bytes))
+           (sc-p (+ dsc pad)) (lb-p (+ dlb p4)) (sl-p (+ dsl p4)) (lo-p (+ dlo (fx+ g p4))) (ds-p (+ dds (fx+ g pad))))
+      (cu/up! lib sc-p sc sb) (cu/up! lib lb-p lab lb) (cu/up! lib sl-p sl nb)
+      (cu/up! lib dlo loss loss-bytes) (cu/up! lib dds grad grad-bytes)
+      (let* ((r (launch! lib fn (list sc-p bl lb-p bl sl-p b lo-p b ds-p bl)
+                         (scalars lr b l (n/f32-bits sig) (n/f32-bits scale)) b 1 1 256))
+             (ok (and (fx= (car r) 0) (fx= (cdr r) 0)))
+             (pass (if ok
+                     (progn
+                       (cu/down! lib loss dlo loss-bytes) (cu/down! lib grad dds grad-bytes)
+                       (let* ((guards (and (guard! loss (fx+ (fx+ g p4) nb) g 0) (guard! grad (fx+ (fx+ g pad) sb) g 0)))
+                              (atol (cond ((fx= dt 0) 2e-4) ((fx= dt 2) 4e-3) (t 2e-2)))
+                              (rtol (cond ((fx= dt 0) 2e-4) ((fx= dt 2) 5e-3) (t 2e-2)))
+                              (loss-ok (close! name "LOSS" (ffi-ptr-add loss (fx+ g p4)) rl 0 4 0 b atol rtol)))
+                         (if guards nil (print-err (cat name ": output guard corrupted")))
+                         (and guards loss-ok (close! name "GRAD" (ffi-ptr-add grad (fx+ g pad)) rd dt eb 0 bl atol rtol))))
+                     (progn (print-err (cat "LAUNCH FAIL " name " rc=" (str (car r)) " src=" (str (cdr r)))) nil))))
+        (cu/free-all! lib (list dsc dlb dsl dlo dds))
+        (n/free-all! (list sc grad lab loss ds dl rl rd))
+        pass))))
+
+;; Exercise the identical mutations, expecting a deferred 719 except for mode 0.
+(def- trap! ((lib int) (dir str) (name str) (lr bool) (dt i64) (mode i64)) -> bool (!ffi !fs-ro !io)
+  (let* ((fn (cdr (cu/load! lib name (read-file (cat dir "/" name ".ptx")))))
+         (eb (if (fx= dt 0) 4 2)) (bytes (fx+ (fx* 64 eb) 16))
+         (dsc (cu/alloc! lib bytes)) (dlb (cu/alloc! lib 272)) (dsl (cu/alloc! lib 32))
+         (dlo (cu/alloc! lib 32)) (dds (cu/alloc! lib bytes))
+         (sl (n/exact-i32s (list 4 (if (fx= mode 13) -1 8) (if (fx= mode 12) 17 12) 16)))
+         (ub (cond ((fx= mode 5) 0) ((fx= mode 6) 65536) ((fx= mode 7) 4294967295) (t 4)))
+         (ul (cond ((fx= mode 8) 0) ((fx= mode 9) (if lr 257 4097)) (t 16)))
+         (sig (if (fx= mode 11) 0 (n/f32-bits 1.0))) (scale (if (fx= mode 10) 2143289344 (n/f32-bits 0.25)))
+         (huge (and (fx>= mode 5) (fx<= mode 9))) (big 18446744073709551615)
+         (nb (if huge big 4)) (bl (if huge big 64))
+         (wide (list (+ dsc (if (fx= mode 14) (if (fx= dt 0) 2 1) 0)) bl dlb bl dsl nb dlo nb
+                     (if (fx= mode 16) dsc dds) (if (fx= mode 15) 63 bl))))
+    (cu/up! lib dsl sl 16)
+    (n/free! sl)
+    (let* ((r (launch! lib fn wide (scalars lr ub ul sig scale) (if (fx= mode 4) 5 4)
+                       (if (fx= mode 2) 2 1) (if (fx= mode 3) 2 1) (if (fx= mode 1) 128 256)))
+           (ok (and (fx= (car r) 0) (fx= (cdr r) (if (fx= mode 0) 0 719)))))
+      ;; The child exits with its CUDA allocations still live, as in the base.
+      (if ok t (progn (print-err (cat "TRAP FAIL " name " mode=" (str mode) " rc=" (str (car r)) " src=" (str (cdr r)))) nil)))))
+
+;; Run the fresh-process trap matrix with the same skipped ListNet sigma mode.
+(def- traps! ((self str) (dir str) (name str) (lr bool) (dt i64) (mode i64) (acc bool)) -> bool (!exec !io)
+  (if (fx> mode 16) acc
+    (let ((ok (or (and (not lr) (fx= mode 11)) (cu/run-trap! self (list dir name (if lr "1" "0") (str dt) (str mode))))))
+      (traps! self dir name lr dt (fx+ mode 1) (and acc ok)))))
+
+;; Retain all five case shapes per dtype, or the two exact sanitizer cases.
+(def- cases! ((lib int) (dir str) (san bool) (sl int) (big int) (dt i64) (acc bool)) -> bool (!ffi !fs-ro !io)
+  (if (fx= dt 3) acc
+    (let* ((suffix (nth dt '("f32" "bf16" "f16")))
+           (ln (cat "alien_listnet_ce_fwd_bwd_" suffix)) (lr (cat "alien_lambdarank_fwd_bwd_" suffix))
+           (a (test-case! lib dir ln nil dt 8 256 sl nil nil san)) (b (test-case! lib dir lr t dt 8 256 sl nil nil san))
+           (c (or san (test-case! lib dir ln nil dt 8 256 sl t t nil)))
+           (d (or san (test-case! lib dir lr t dt 8 256 sl t t nil)))
+           (e (or san (test-case! lib dir ln nil dt 4 512 big nil nil nil))))
+      (cases! lib dir san sl big (fx+ dt 1) (and acc a b c d e)))))
+
+;; Ordinary mode and compute-sanitizer share the same numerical oracle.
+(def- run! ((lib int) (ctx int) (self str) (dir str) (san bool)) -> i64 (!ffi !fs-ro !exec !io)
+  (let* ((sl (n/exact-i32s '(0 1 7 31 32 33 130 256))) (big (n/exact-i32s '(0 1 300 512)))
+         (valid (cases! lib dir san sl big 0 t)))
+    (n/free-all! (list sl big))
+    (cu/destroy! lib ctx)
+    (let* ((t1 (or san (not valid) (traps! self dir "alien_listnet_ce_fwd_bwd_bf16" nil 1 0 t)))
+           (t2 (or san (not valid) (traps! self dir "alien_lambdarank_fwd_bwd_f32" t 0 0 t))))
+      (if (and valid t1 t2)
+        (progn (print (cat "[OK] listwise driver (6x kernels FP64 parity + var slates + extreme [-50,+50] + +2B/+4B misalign + "
+                           (if san "exact-size sanitize" "33x traps/OK controls") ")")) 0)
+        1))))
+
+;; Entry points: <dir> [--sanitize], or --trap <dir> <kernel> <lr> <dtype> <mode>.
+(def main () -> i64 (!ffi !fs-ro !exec !io)
+  (let* ((all (sys-argv)) (args (cdr all)) (mode (list-head-or args "")) (trap (equal mode "--trap")))
+    (if (or (equal mode "") (and trap (fx< (len args) 6))) 2
+      (let* ((lib (cu/open!)) (ctx (cu/context! lib)))
+        (cond
+          ((and trap (ffi-ptr-null? lib)) 3)
+          ((and trap (ffi-ptr-null? ctx)) 4)
+          ((ffi-ptr-null? ctx) (print "[SKIP] gpu_cr19_w18: no CUDA GPU available") 77)
+          (trap (if (trap! lib (nth 1 args) (nth 2 args) (equal (nth 3 args) "1") (n/small (int (nth 4 args))) (n/small (int (nth 5 args)))) 0 1))
+          (t (run! lib ctx (car all) mode (equal (list-head-or (cdr args) "") "--sanitize"))))))))

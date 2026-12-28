@@ -1,19 +1,19 @@
 ;;; tests/ml/fixtures/rt_ffi_abi.aln -- The C ABI facts that the Alien hosts of the in-process ML runtime rely on, as one table.
 ;;;
-;;; The hosts (m13_r67_runtime.aln, p8_vulkan_ffi_driver.aln, cpu_fuzz_cabi_test.aln) take every signature, struct offset and
-;;; constant from this table through the macros below, and rt_ffi_abi_check.aln turns the same rows into C11 static assertions
-;;; against ext/ml/rt_ffi_api.h and the system headers. A row that no longer matches its header therefore fails to compile.
+;;; The hosts (m13_r67_runtime.aln, p8_vulkan_ffi_driver.aln, cpu_fuzz_cabi_test.aln, smem_syncio_driver.aln) take signatures,
+;;; struct offsets and constants from this table through the macros below. rt_ffi_abi_check.aln turns the same rows into C11
+;;; static assertions against ext/ml/rt_ffi_api.h, ext/ml/rt_dlpack.h and the system headers. Header drift fails to compile.
 ;;;
 ;;; Types: i32 i64 u32 u64 f32 f64 char void, state (RtFfiState), dl (RtDLManagedTensor), any other name as spelled in C,
-;;; (* T), (*c T) for a pointer to const T, and (fn ret arg ...) for a function pointer.
+;;; (* T), (*c T) for a pointer to const T, (const T) for a const-qualified T, and (fn ret arg ...) for a function pointer.
 ;;; A condition (nil: always) is the #if expression under which a row applies, one of those that rt_ffi_abi_check.aln knows.
 ;;; Symbols fold to lower case, so any other C text is a string.
 
 (module rt_ffi_abi
-  (export abi-table call-abi call-field extern-abi abi-off abi-field abi-const)
+  (export abi-table call-abi call-field extern-abi abi-off abi-field abi-const fn-name)
 
-  ;; Rows (name ret arg ...) of alien_ml_ffi_<name>. Row names are strings: a macro argument that is a symbol would be read as a
-  ;; name of the calling module.
+  ;; Rows (name ret arg ...) of alien_ml_ffi_<name>, or alien_ml_dlpack_load_ptx for dlpack_load_ptx (see fn-name).
+  ;; Row names are strings: a symbol macro argument would be read as a name of the calling module.
   (def- fn-rows () -> (list any)
     '(("create" (* state) (*c char) i32)
       ("destroy" i32 (* state))
@@ -29,7 +29,16 @@
       ("session_id" u64 (* state))
       ("last_error" (*c char))
       ("dlpack_export" i32 (* state) u64 i32 (*c i64) (* (* dl)))
-      ("dlpack_stats" i32 (* i64) (* i64) (* i64))))
+      ("dlpack_stats" i32 (* i64) (* i64) (* i64))
+      ("gpu_create" (* state) (*c char) i32 i32)
+      ("gpu_is_cuda" i32 (* state))
+      ("exec_cmd" i64 (* state) (*c char) u64 (* char) u64)
+      ("pinned_alloc" i32 (* state) u64 (* (* void)))
+      ("pinned_free" i32 (* state) (* void))
+      ("plan_run_handles" i32 (* state) i32 (*c i64) i32 (* i64) i32 (* i32) u32)
+      ("plan_sync_io" i32 (* state) i32 (*c i64) (* (const (*c void))) (*c u64) i32
+       (* i64) (* (const (* void))) (*c u64) (* u64) i32 (* i32) u32)
+      ("dlpack_load_ptx" i32 (* state) (*c char) u32 u32 u32 u32 (*c char) u64 (* i32))))
 
   ;; Rows (member condition struct offset type).
   (def- field-rows () -> (list any)
@@ -67,6 +76,10 @@
       ("RT_FFI_E_RPC" nil -5)
       ("RT_FFI_F32" nil 0)
       ("RT_FFI_F64" nil 1)
+      ("RT_FFI_U32" nil 3)
+      ("RT_FFI_I64" nil 4)
+      ("RT_FFI_PLAN_CG_PATCH" nil 2)
+      ("RT_FFI_PLAN_REUSE_OUTS" nil 4)
       ("RT_FFI_DEVICE_CPU" nil 1)
       ("sizeof(RtDLManagedTensor)" nil 64)
       ("RTLD_NOW | RTLD_LOCAL" "__linux__" 2)
@@ -99,10 +112,14 @@
   ;; FFI type of a table type.
   (def- ffi-type ((x any)) -> any (if (pairp x) 'c-ptr x))
 
-  ;; FFI types of a list of table types, and the same as a named parameter list p<i> ...
+  ;; Raw pointers stay c-ptr, including nullable and length-delimited char buffers.
+  ;; Only an explicit caller-selected const char parameter marshals an Alien string.
   (def- ffi-types ((xs (list any))) -> (list any) (if (null xs) nil (cons (ffi-type (car xs)) (ffi-types (cdr xs)))))
-  (def- ffi-params ((xs (list any)) (i i64)) -> (list any)
-    (if (null xs) nil (cons (list (string-to-symbol (cat "p" (str i))) (ffi-type (car xs))) (ffi-params (cdr xs) (fx+ i 1)))))
+  (def- ffi-params ((xs (list any)) (i i64) (strings (list any))) -> (list any)
+    (if (null xs) nil
+      (cons (list (string-to-symbol (cat "p" (str i)))
+                  (if (and (member i strings) (equal (car xs) '(*c char))) 'c-str (ffi-type (car xs))))
+            (ffi-params (cdr xs) (fx+ i 1) strings))))
 
   ;; (abi-table): the three row lists as quoted data.
   (defmacro abi-table () `'(,(fn-rows) ,(field-rows) ,(const-rows)))
@@ -118,10 +135,14 @@
     (let* ((r (row member (field-rows))) (ty (cdr (nth 4 r))))
       `(call-c-fn (c-fn ,(ffi-types (cdr ty)) -> ,(ffi-type (car ty))) ,(list 'ffi-read-ptr p (nth 3 r)) ,@args)))
 
-  ;; (extern-abi alias "name"): binds alien_ml_ffi_<name> as alias.
-  (defmacro extern-abi (alias name)
+  ;; The PTX loader lives in the DLPack API; all other rows use the FFI API prefix.
+  (def fn-name ((name str)) -> str
+    (if (equal name "dlpack_load_ptx") "alien_ml_dlpack_load_ptx" (cat "alien_ml_ffi_" name)))
+
+  ;; (extern-abi alias "name" [string-index ...]): bind the public symbol; zero-based string indices are opt-in per host.
+  (defmacro extern-abi (alias name &rest strings)
     (let ((r (cdr (row name (fn-rows)))))
-      `(extern-c ,alias ,(cat "alien_ml_ffi_" name) ,(ffi-params (cdr r) 0) -> ,(ffi-type (car r)))))
+      `(extern-c ,alias ,(fn-name name) ,(ffi-params (cdr r) 0 strings) -> ,(ffi-type (car r)))))
 
   ;; (abi-off "member"): its offset. (abi-field "member" p): its value in the struct at p, read with the width of its type.
   (defmacro abi-off (member) (nth 3 (row member (field-rows))))

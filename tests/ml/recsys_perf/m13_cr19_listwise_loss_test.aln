@@ -3,12 +3,13 @@
 ;;; Forward + Backward Verification Suite (lib/ml/cuda_recsys_mods/cuda_listwise_rank_loss.aln).
 ;;;
 ;;; Run from the repo root:
-;;;   ./build/alien-run --lib-dir lib tests/ml/recsys_perf/m13_cr19_listwise_loss_test.aln
+;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/m13_cr19_listwise_loss_test.aln
 
 (import ml.cuda_listwise_rank_loss :as lw)
 (import ml.math_pure :as mp)
 (import ml.runtime :as rt)
 (import sh :as sh)
+(import ml_test_target :only (host-target))
 (import str :as s)
 (import ml_common_helpers :only (count-code-lines cuda-required-p f32-eq-p find-cc find-cuda-tool))
 (import ml_recsys_perf_effect_helpers :only (sanitize-enabled-p))
@@ -470,206 +471,8 @@
     t))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 2a & Gate 3: C11 CUDA Driver-API Exact-Size + Guard-Band + Traps + Sanitizer
+;; Gate 2a & Gate 3: CUDA Driver API Exact-Size + Guard-Band + Traps + Sanitizer
 ;; ---------------------------------------------------------------------------
-
-;; C11 CUDA Driver-API harness part 1: dynamic loader, fp16/bf16 codecs, FP64 reference.
-(def- c-drv-p1 () -> str
-  (string-join
-    (list
-      "#define _POSIX_C_SOURCE 200809L"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <stdint.h>"
-      "#include <string.h>"
-      "#include <math.h>"
-      "#include <dlfcn.h>"
-      "#include <unistd.h>"
-      "#include <sys/wait.h>"
-      "typedef int CUresult; typedef int CUdevice; typedef void *CUcontext; typedef void *CUmodule;"
-      "typedef void *CUfunction; typedef void *CUstream; typedef uint64_t CUdeviceptr;"
-      "static CUresult (*p_cuInit)(unsigned);"
-      "static CUresult (*p_cuDeviceGet)(CUdevice*,int);"
-      "static CUresult (*p_cuCtxCreate)(CUcontext*,unsigned,CUdevice);"
-      "static CUresult (*p_cuCtxDestroy)(CUcontext);"
-      "static CUresult (*p_cuCtxSynchronize)(void);"
-      "static CUresult (*p_cuModuleLoadDataEx)(CUmodule*,const void*,unsigned,void*,void*);"
-      "static CUresult (*p_cuModuleGetFunction)(CUfunction*,CUmodule,const char*);"
-      "static CUresult (*p_cuMemAlloc)(CUdeviceptr*,size_t);"
-      "static CUresult (*p_cuMemFree)(CUdeviceptr);"
-      "static CUresult (*p_cuMemcpyHtoD)(CUdeviceptr,const void*,size_t);"
-      "static CUresult (*p_cuMemcpyDtoH)(void*,CUdeviceptr,size_t);"
-      "static CUresult (*p_cuLaunchKernel)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,CUstream,void**,void**);"
-      "static int load_cuda(void) {"
-      "  void *h = dlopen(\"libcuda.so.1\", RTLD_LAZY); if(!h) h = dlopen(\"libcuda.so\", RTLD_LAZY); if(!h) return 0;"
-      "  *(void**)&p_cuInit = dlsym(h,\"cuInit\"); *(void**)&p_cuDeviceGet = dlsym(h,\"cuDeviceGet\");"
-      "  *(void**)&p_cuCtxCreate = dlsym(h,\"cuCtxCreate_v2\"); *(void**)&p_cuCtxDestroy = dlsym(h,\"cuCtxDestroy_v2\");"
-      "  *(void**)&p_cuCtxSynchronize = dlsym(h,\"cuCtxSynchronize\"); *(void**)&p_cuModuleLoadDataEx = dlsym(h,\"cuModuleLoadDataEx\");"
-      "  *(void**)&p_cuModuleGetFunction = dlsym(h,\"cuModuleGetFunction\"); *(void**)&p_cuMemAlloc = dlsym(h,\"cuMemAlloc_v2\");"
-      "  *(void**)&p_cuMemFree = dlsym(h,\"cuMemFree_v2\"); *(void**)&p_cuMemcpyHtoD = dlsym(h,\"cuMemcpyHtoD_v2\");"
-      "  *(void**)&p_cuMemcpyDtoH = dlsym(h,\"cuMemcpyDtoH_v2\"); *(void**)&p_cuLaunchKernel = dlsym(h,\"cuLaunchKernel\");"
-      "  return p_cuInit && p_cuDeviceGet && p_cuCtxCreate && p_cuLaunchKernel;"
-      "}"
-      "static uint32_t f2u(float x){ uint32_t u; memcpy(&u,&x,4); return u; }"
-      "static uint16_t f2bf(float x){ uint32_t u=f2u(x); u += 0x7fff + ((u>>16)&1); return (uint16_t)(u>>16); }"
-      "static float bf2f(uint16_t h){ uint32_t u=((uint32_t)h)<<16; float f; memcpy(&f,&u,4); return f; }"
-      "static uint16_t f2h(float x){"
-      "  uint32_t u=f2u(x); uint32_t s=(u>>16)&0x8000; int e=((u>>23)&0xff)-127+15; uint32_t m=u&0x7fffff;"
-      "  if(e<=0) return (uint16_t)s; if(e>=31) return (uint16_t)(s|0x7c00);"
-      "  return (uint16_t)(s|((uint32_t)e<<10)|((m+0xfff+((m>>13)&1))>>13));"
-      "}"
-      "static float h2f(uint16_t h){"
-      "  uint32_t s=((uint32_t)(h&0x8000))<<16; int e=(h>>10)&0x1f; uint32_t m=h&0x3ff;"
-      "  uint32_t u=(e==0)?s:(s|((uint32_t)(e-15+127)<<23)|(m<<13)); float f; memcpy(&f,&u,4); return f;"
-      "}"
-      "static char *read_all(const char *p){ FILE *f=fopen(p,\"rb\"); if(!f) return NULL; fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET); char *b=malloc(n+1); if(fread(b,1,n,f)!=(size_t)n){free(b);fclose(f);return NULL;} b[n]=0; fclose(f); return b; }"
-      "static double rnd(uint64_t *s){ *s=*s*6364136223846793005ULL+1442695040888963407ULL; return (double)(*s>>11)*(1.0/9007199254740992.0)*2.0-1.0; }")
-    "\n"))
-
-;; C11 CUDA Driver-API harness part 2: FP64 reference + exact-size/guard-band/NaN-prefill parity runner.
-(def- c-drv-p2 () -> str
-  (string-join
-    (list
-      "static void ref_loss(int is_lr, int B, int L, const double *sc, const double *lb, const int32_t *sl, double sigma, double scale, double *lo, double *ds) {"
-      "  memset(lo, 0, (size_t)B*sizeof(double)); memset(ds, 0, (size_t)B*L*sizeof(double));"
-      "  for(int b=0;b<B;b++){ int n=sl[b], base=b*L; if(n<=0) continue;"
-      "    if(!is_lr){"
-      "      double mx=sc[base], sy=0; for(int i=0;i<n;i++){ if(sc[base+i]>mx) mx=sc[base+i]; sy+=lb[base+i]; }"
-      "      if(sy<=0.0) continue;"
-      "      double z=0, dot=0; for(int i=0;i<n;i++){ double d=sc[base+i]-mx; z+=exp(d); dot+=lb[base+i]*d; }"
-      "      lo[b] = sy*log(z) - dot;"
-      "      for(int i=0;i<n;i++){ double p=exp(sc[base+i]-mx)/z; ds[base+i]=(p*sy - lb[base+i])*scale; }"
-      "    } else {"
-      "      double lsum=0;"
-      "      for(int i=0;i<n;i++){ double g=0;"
-      "        for(int j=0;j<n;j++){ double yi=lb[base+i], yj=lb[base+j];"
-      "          if(yi>yj){ double w=yi-yj, d=sigma*(sc[base+i]-sc[base+j]), ad=fabs(d), em=exp(-ad);"
-      "            double sig=(d>=0)?(em/(1.0+em)):(1.0/(1.0+em));"
-      "            lsum += w*((d<0?-d:0.0)+log1p(em)); g -= w*sigma*sig;"
-      "          } else if(yi<yj){ double w=yj-yi, d=sigma*(sc[base+j]-sc[base+i]), ad=fabs(d), em=exp(-ad);"
-      "            double sig=(d>=0)?(em/(1.0+em)):(1.0/(1.0+em)); g += w*sigma*sig;"
-      "          }"
-      "        } ds[base+i] = g*scale;"
-      "      } lo[b] = lsum;"
-      "    }"
-      "  }"
-      "}"
-      "static int test_case(const char *dir, const char *kn, int is_lr, int dt, int B, int L, const int32_t *sl, int extreme, int misalign, int exact_only) {"
-      "  char path[512]; snprintf(path,sizeof(path),\"%s/%s.ptx\",dir,kn); char *ptx=read_all(path); if(!ptx) return 1;"
-      "  CUmodule mod; CUfunction fn;"
-      "  if(p_cuModuleLoadDataEx(&mod,ptx,0,NULL,NULL)!=0 || p_cuModuleGetFunction(&fn,mod,kn)!=0){ free(ptx); return 1; } free(ptx);"
-      "  size_t bl=(size_t)B*L, esz=(dt==0)?4:2, sb=bl*esz, lb_b=bl*4, sl_b=(size_t)B*4;"
-      "  size_t guard = exact_only ? 0 : 64, pad = exact_only ? 0 : (misalign ? (dt==0?4:2) : 0), pad4 = exact_only ? 0 : (misalign ? 4 : 0);"
-      "  uint8_t *hsc=calloc(1,sb), *hds=malloc(sb+2*guard+16); float *hlb=malloc(lb_b), *hlo=malloc(sl_b+2*guard+16);"
-      "  double *dsc=malloc(bl*8), *dlb=malloc(bl*8), *rlo=malloc((size_t)B*8), *rds=malloc(bl*8);"
-      "  uint64_t rng=0x9e3779b97f4a7c15ULL ^ (uint64_t)(B*131+L*17+dt*7+is_lr*3+extreme*11+misalign);"
-      "  for(size_t i=0;i<bl;i++){"
-      "    double v = extreme ? (rnd(&rng)*50.0) : (rnd(&rng)*3.0);"
-      "    if(dt==0){ float f=(float)v; memcpy(hsc+i*4,&f,4); dsc[i]=(double)f; }"
-      "    else if(dt==1){ uint16_t h=f2bf((float)v); memcpy(hsc+i*2,&h,2); dsc[i]=(double)bf2f(h); }"
-      "    else { uint16_t h=f2h((float)v); memcpy(hsc+i*2,&h,2); dsc[i]=(double)h2f(h); }"
-      "    int b=(int)(i/L); float y=(b==B-1 && B>=4)?0.0f:((b==B-2 && B>=4)?2.0f:(float)((int)(fabs(rnd(&rng))*5.0)));"
-      "    hlb[i]=y; dlb[i]=(double)y;"
-      "  }"
-      "  float sigma=1.25f, scale=1.0f/(float)B;"
-      "  ref_loss(is_lr, B, L, dsc, dlb, sl, (double)sigma, (double)scale, rlo, rds);"
-      "  memset(hds, 0x7F, sb+2*guard+16); memset(hlo, 0x7F, sl_b+2*guard+16);"
-      "  CUdeviceptr dsc0,dlb0,dsl0,dlo0,dds0;"
-      "  p_cuMemAlloc(&dsc0, sb+pad); p_cuMemAlloc(&dlb0, lb_b+pad4); p_cuMemAlloc(&dsl0, sl_b+pad4);"
-      "  p_cuMemAlloc(&dlo0, sl_b+2*guard+pad4); p_cuMemAlloc(&dds0, sb+2*guard+pad);"
-      "  CUdeviceptr dsc_p=dsc0+pad, dlb_p=dlb0+pad4, dsl_p=dsl0+pad4, dlo_p=dlo0+guard+pad4, dds_p=dds0+guard+pad;"
-      "  p_cuMemcpyHtoD(dsc_p,hsc,sb); p_cuMemcpyHtoD(dlb_p,hlb,lb_b); p_cuMemcpyHtoD(dsl_p,sl,sl_b);"
-      "  p_cuMemcpyHtoD(dlo0,hlo,sl_b+2*guard+pad4); p_cuMemcpyHtoD(dds0,hds,sb+2*guard+pad);"
-      "  uint64_t lbl=bl, lb64=(uint64_t)B; uint32_t uB=B, uL=L, uSig=f2u(sigma), uSc=f2u(scale);"
-      "  void *aln[]={&dsc_p,&lbl,&dlb_p,&lbl,&dsl_p,&lb64,&dlo_p,&lb64,&dds_p,&lbl,&uB,&uL,&uSc};"
-      "  void *alr[]={&dsc_p,&lbl,&dlb_p,&lbl,&dsl_p,&lb64,&dlo_p,&lb64,&dds_p,&lbl,&uB,&uL,&uSig,&uSc};"
-      "  CUresult rc=p_cuLaunchKernel(fn,(unsigned)B,1,1,256,1,1,0,NULL,is_lr?alr:aln,NULL);"
-      "  CUresult src=p_cuCtxSynchronize();"
-      "  int fail = (rc!=0 || src!=0);"
-      "  if(!fail){"
-      "    p_cuMemcpyDtoH(hlo,dlo0,sl_b+2*guard+pad4); p_cuMemcpyDtoH(hds,dds0,sb+2*guard+pad);"
-      "    uint8_t *lo_raw=(uint8_t*)hlo, *ds_raw=hds;"
-      "    for(size_t k=0;k<guard;k++) if(lo_raw[k]!=0x7F || lo_raw[guard+pad4+sl_b+k]!=0x7F || ds_raw[k]!=0x7F || ds_raw[guard+pad+sb+k]!=0x7F) fail=1;"
-      "    float *got_lo=(float*)(lo_raw+guard+pad4); uint8_t *got_ds=ds_raw+guard+pad;"
-      "    double atol=(dt==0)?2e-4:((dt==2)?4e-3:2e-2), rtol=(dt==0)?2e-4:((dt==2)?5e-3:2e-2);"
-      "    for(int b=0;b<B;b++){ float g=got_lo[b]; if(!isfinite(g) || fabs((double)g-rlo[b]) > atol + rtol*fabs(rlo[b])) { fail=1; fprintf(stderr,\"LOSS FAIL %s b=%d got=%g ref=%g\\n\",kn,b,g,rlo[b]); break; } }"
-      "    for(size_t i=0;i<bl && !fail;i++){"
-      "      double g=(dt==0)?((float*)got_ds)[i]:((dt==1)?bf2f(((uint16_t*)got_ds)[i]):h2f(((uint16_t*)got_ds)[i]));"
-      "      if(!isfinite(g) || fabs(g-rds[i]) > atol + rtol*fabs(rds[i])) { fail=1; fprintf(stderr,\"GRAD FAIL %s i=%zu got=%g ref=%g\\n\",kn,i,g,rds[i]); }"
-      "    }"
-      "  } else fprintf(stderr,\"LAUNCH FAIL %s rc=%d src=%d\\n\",kn,rc,src);"
-      "  p_cuMemFree(dsc0); p_cuMemFree(dlb0); p_cuMemFree(dsl0); p_cuMemFree(dlo0); p_cuMemFree(dds0);"
-      "  free(hsc); free(hds); free(hlb); free(hlo); free(dsc); free(dlb); free(rlo); free(rds);"
-      "  return fail;"
-      "}")
-    "\n"))
-
-;; C11 CUDA Driver-API harness part 3: fresh-process 719 trap matrix + main.
-(def- c-drv-p3 () -> str
-  (string-join
-    (list
-      "static int exec_trap(const char *self, const char *dir, const char *kn, int is_lr, int dt, int mode) {"
-      "  pid_t pid=fork(); if(pid>0){ int st=0; waitpid(pid,&st,0); return (WIFEXITED(st)&&WEXITSTATUS(st)==0)?0:1; }"
-      "  char s1[8],s2[8],s3[8]; snprintf(s1,8,\"%d\",is_lr); snprintf(s2,8,\"%d\",dt); snprintf(s3,8,\"%d\",mode);"
-      "  execl(self,self,\"--trap\",dir,kn,s1,s2,s3,(char*)NULL); _exit(127);"
-      "}"
-      "static int run_trap(const char *dir, const char *kn, int is_lr, int dt, int mode) {"
-      "  if(!load_cuda()) return 3; CUcontext ctx; int dev=0;"
-      "  if(p_cuInit(0)!=0||p_cuDeviceGet(&dev,0)!=0||p_cuCtxCreate(&ctx,0,dev)!=0) return 4;"
-      "  char path[512]; snprintf(path,sizeof(path),\"%s/%s.ptx\",dir,kn); char *ptx=read_all(path);"
-      "  CUmodule mod; CUfunction fn; p_cuModuleLoadDataEx(&mod,ptx,0,NULL,NULL); p_cuModuleGetFunction(&fn,mod,kn); free(ptx);"
-      "  int B=4, L=16; size_t bl=64, esz=(dt==0)?4:2;"
-      "  CUdeviceptr dsc,dlb,dsl,dlo,dds; p_cuMemAlloc(&dsc,bl*esz+16); p_cuMemAlloc(&dlb,bl*4+16);"
-      "  p_cuMemAlloc(&dsl,B*4+16); p_cuMemAlloc(&dlo,B*4+16); p_cuMemAlloc(&dds,bl*esz+16);"
-      "  int32_t sl[4]={4,8,12,16};"
-      "  if(mode==12) sl[2]=17; if(mode==13) sl[1]=-1;"
-      "  p_cuMemcpyHtoD(dsl,sl,sizeof(sl));"
-      "  uint64_t lsc=bl, llb=bl, lsl=B, llo=B, lds=bl;"
-      "  uint32_t uB=B, uL=L, uSig=f2u(1.0f), uSc=f2u(0.25f); unsigned gx=B, gy=1, gz=1, bx=256;"
-      "  if(mode==1) bx=128; else if(mode==2) gy=2; else if(mode==3) gz=2; else if(mode==4) gx=B+1;"
-      "  else if(mode==5){ uB=0; lsc=llb=lsl=llo=lds=~0ULL; }"
-      "  else if(mode==6){ uB=65536; lsc=llb=lsl=llo=lds=~0ULL; }"
-      "  else if(mode==7){ uB=0xFFFFFFFFU; lsc=llb=lsl=llo=lds=~0ULL; }"
-      "  else if(mode==8){ uL=0; lsc=llb=lsl=llo=lds=~0ULL; }"
-      "  else if(mode==9){ uL=is_lr?257:4097; lsc=llb=lsl=llo=lds=~0ULL; }"
-      "  else if(mode==10) uSc=0x7FC00000U; else if(mode==11) uSig=0;"
-      "  else if(mode==14) dsc += (dt==0?2:1); else if(mode==15) lds=bl-1; else if(mode==16) dds=dsc;"
-      "  void *aln[]={&dsc,&lsc,&dlb,&llb,&dsl,&lsl,&dlo,&llo,&dds,&lds,&uB,&uL,&uSc};"
-      "  void *alr[]={&dsc,&lsc,&dlb,&llb,&dsl,&lsl,&dlo,&llo,&dds,&lds,&uB,&uL,&uSig,&uSc};"
-      "  CUresult rc=p_cuLaunchKernel(fn,gx,gy,gz,bx,1,1,0,NULL,is_lr?alr:aln,NULL);"
-      "  CUresult src=p_cuCtxSynchronize();"
-      "  int ok=(mode==0)?(rc==0&&src==0):(rc==0&&src==719);"
-      "  if(!ok) fprintf(stderr,\"TRAP FAIL %s mode=%d rc=%d src=%d\\n\",kn,mode,rc,src);"
-      "  return ok?0:1;"
-      "}"
-      "int main(int argc, char **argv) {"
-      "  if(argc>=7 && strcmp(argv[1],\"--trap\")==0) return run_trap(argv[2],argv[3],atoi(argv[4]),atoi(argv[5]),atoi(argv[6]));"
-      "  if(argc<2) return 2; const char *dir=argv[1]; int san=(argc>=3 && strcmp(argv[2],\"--sanitize\")==0);"
-      "  if(!load_cuda()){ printf(\"[SKIP] gpu_cr19_w18: libcuda.so.1 not available\\n\"); return 77; }"
-      "  CUcontext ctx; int dev=0; if(p_cuInit(0)!=0||p_cuDeviceGet(&dev,0)!=0||p_cuCtxCreate(&ctx,0,dev)!=0){ printf(\"[SKIP] gpu_cr19_w18: no CUDA GPU available\\n\"); return 77; }"
-      "  int err=0;"
-      "  const char *ln_ks[3]={\"alien_listnet_ce_fwd_bwd_f32\",\"alien_listnet_ce_fwd_bwd_bf16\",\"alien_listnet_ce_fwd_bwd_f16\"};"
-      "  const char *lr_ks[3]={\"alien_lambdarank_fwd_bwd_f32\",\"alien_lambdarank_fwd_bwd_bf16\",\"alien_lambdarank_fwd_bwd_f16\"};"
-      "  int32_t sl_var[8]={0,1,7,31,32,33,130,256};"
-      "  int32_t sl_big[4]={0,1,300,512};"
-      "  for(int dt=0;dt<3;dt++){"
-      "    err |= test_case(dir,ln_ks[dt],0,dt,8,256,sl_var,0,0,san);"
-      "    err |= test_case(dir,lr_ks[dt],1,dt,8,256,sl_var,0,0,san);"
-      "    if(!san){"
-      "      err |= test_case(dir,ln_ks[dt],0,dt,8,256,sl_var,1,1,0);"
-      "      err |= test_case(dir,lr_ks[dt],1,dt,8,256,sl_var,1,1,0);"
-      "      err |= test_case(dir,ln_ks[dt],0,dt,4,512,sl_big,0,0,0);"
-      "    }"
-      "  }"
-      "  p_cuCtxDestroy(ctx);"
-      "  if(!san && !err){"
-      "    for(int m=0;m<=16;m++) if(m!=11) err |= exec_trap(argv[0],dir,ln_ks[1],0,1,m);"
-      "    for(int m=0;m<=16;m++) err |= exec_trap(argv[0],dir,lr_ks[0],1,0,m);"
-      "  }"
-      "  if(!err) printf(\"[OK] c_driver (6x kernels FP64 parity + var slates + extreme [-50,+50] + +2B/+4B misalign + %s)\\n\", san?\"exact-size sanitize\":\"33x traps/OK controls\");"
-      "  return err;"
-      "}")
-    "\n"))
 
 ;; Runs compute-sanitizer tools (memcheck, racecheck info, initcheck, synccheck) on bpath.
 (def- run-sanitizers! ((cs str) (bpath str) (dir str) (tools (list str))) -> bool (!exec !try)
@@ -688,17 +491,19 @@
     (progn (write-file (cat dir "/" (lw/lwkspec-name (car ks)) ".ptx") (lw/lwkspec-ptx (car ks)))
            (write-all-ptx! dir (cdr ks)))))
 
-;; Builds and runs the C11 driver + optional Gate 3 compute-sanitizer.
+;; Builds and runs the Alien driver plus optional compute-sanitizer.
 (def- gate-gpu-driver! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((cc (find-cc)) (cs (find-cuda-tool "compute-sanitizer")))
     (if (equal cc "")
       (if (cuda-required-p) (error "m13_cr19_listwise_loss_test: no C compiler found")
         (progn (print "[SKIP] gpu_cr19_w18: C compiler not found") nil))
       (let* ((_wp (write-all-ptx! dir (lw/lw-all-kernels-for "sm_80")))
-             (cpath (cat dir "/cr19_w18_drv.c")) (bpath (cat dir "/cr19_w18_drv"))
-             (_wc (write-file cpath (cat (c-drv-p1) "\n" (c-drv-p2) "\n" (c-drv-p3) "\n")))
-             (rc (sh/exec-cmd (list cc "-std=c11" "-O2" cpath "-o" bpath "-ldl" "-lm") "")))
-        (check (cat "cc driver: " (at rc 2)) (fx= (at rc 0) 0))
+             (bpath (cat dir "/cr19_w18_drv"))
+             (rc (sh/exec-cmd (list "build/alien" "--target" (host-target) "--verify-ir" "-O2"
+                                    "--lib-dir" "lib" "--lib-dir" "tests/ml/recsys_perf"
+                                    "--file" "tests/ml/recsys_perf/listwise_loss_driver.aln"
+                                    "--link-lib" "dl" "--link-lib" "m" "--link-exe" bpath) "")))
+        (check (cat "build Alien driver: " (at rc 2)) (fx= (at rc 0) 0))
         (let* ((rr (sh/exec-cmd (list bpath dir) "")) (code (at rr 0)))
           (print (at rr 1))
           (cond

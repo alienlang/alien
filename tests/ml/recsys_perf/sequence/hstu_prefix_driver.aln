@@ -1,0 +1,292 @@
+;;; Standalone parity, trap and timing driver for the prefix-cached HSTU kernels.
+(import ml_cuda_driver_fixture :as cu)
+(import ml_test_native :as n)
+(import str :as s)
+
+;; The scalar tail, launch grid and tensor lengths of one test case.
+(struct Shape (dt i64) (tile i64) (b i64) (h i64) (c i64) (lp i64) (d i64) (inc i64) (sc f64) (inv f64))
+
+;; Number of candidate and prefix elements at the base, before any guard mutation.
+(def- elements ((p Shape) (n i64)) -> i64
+  (fx* (fx* (shape-b p) (shape-h p)) (fx* n (shape-d p))))
+
+;; Storage width at the device boundary.
+(def- width ((p Shape)) -> i64 (if (fx= (shape-dt p) 0) 4 2))
+
+;; Preserve grid ceil-div for the normal tiles and the generic kernel.
+(def- gx ((p Shape)) -> i64 (fx/ (fx+ (shape-c p) (fx- (shape-tile p) 1)) (shape-tile p)))
+
+;; Host packed storage and its f32 quantized reference.
+(struct Input (bits int) (decoded int))
+
+;; Each span has its own allocation, including the one-element fallback for zero-prefix cases.
+(def- input! ((count i64) (eb i64)) -> Input !ffi
+  (let ((size (if (fx= count 0) 1 count)))
+    (make-input (n/malloc! (fx* eb size)) (n/malloc! (fx* 4 size)))))
+
+;; Pack RNG values with the base f32 sample conversion and dtype-specific rounding.
+(def- sample! ((p Shape) (a Input) (i i64) (r int)) -> bool !ffi
+  (let* ((bits (n/small (/ r 8589934592)))
+         (x (n/f32-round (f64* 0.5 (f64- (f64* 2.0 (f64/ (f64 bits) 2147483648.0)) 1.0))))
+         (q (cu/pack-value! (input-bits a) (fx* i (width p)) (shape-dt p) x t)))
+    (ffi-write-f32 (input-decoded a) (fx* i 4) q)
+    t))
+
+;; Consume the LCG in exactly Q/Kcand/Vcand order for each candidate element.
+(def- candidate-inputs! ((p Shape) (q Input) (k Input) (v Input) (i i64) (count i64) (r int)) -> int !ffi
+  (if (fx= i count) r
+    (let* ((r1 (cu/lcg-next r)) (r2 (cu/lcg-next r1)) (r3 (cu/lcg-next r2)))
+      (sample! p q i r1) (sample! p k i r2) (sample! p v i r3)
+      (candidate-inputs! p q k v (fx+ i 1) count r3))))
+
+;; Continue the same stream in Kprefix/Vprefix order.
+(def- prefix-inputs! ((p Shape) (k Input) (v Input) (i i64) (count i64) (r int)) -> bool !ffi
+  (if (fx= i count) t
+    (let* ((r1 (cu/lcg-next r)) (r2 (cu/lcg-next r1)))
+      (sample! p k i r1) (sample! p v i r2)
+      (prefix-inputs! p k v (fx+ i 1) count r2))))
+
+;; Native buffers for the CPU FP64 oracle, with decoded inputs and packed output.
+(struct Ref (p Shape) (q int) (kp int) (vp int) (kc int) (vc int) (out int) (acc int))
+
+;; Independent sequential FP64 dot product over the quantized inputs.
+(def- dot ((q int) (k int) (qi i64) (ki i64) (left i64) (sum f64)) -> f64 !ffi
+  (if (fx= left 0) sum
+    (dot q k (fx+ qi 4) (fx+ ki 4) (fx- left 1) (f64+ sum (f64* (ffi-read-f32 q qi) (ffi-read-f32 k ki))))))
+
+;; Add SiLU-weighted values into the FP64 accumulator in dimension order.
+(def- weighted! ((acc int) (v int) (off i64) (w f64) (i i64) (d i64)) -> bool !ffi
+  (if (fx= i d) t
+    (let ((dst (fx* 8 i)))
+      (ffi-write-f64 acc dst (f64+ (ffi-read-f64 acc dst) (f64* w (ffi-read-f32 v (fx+ off (fx* i 4))))))
+      (weighted! acc v off w (fx+ i 1) d))))
+
+;; Evaluate one query/key row pair, preserving evaluation and normalization order.
+(def- row! ((a Ref) (k int) (v int) (q i64) (base i64) (iv f64)) -> bool !ffi
+  (let* ((d (shape-d (ref-p a))) (x (f64* (dot (ref-q a) k (fx* q 4) (fx* base 4) d 0.0) (shape-sc (ref-p a))))
+         (w (f64* (f64/ x (f64+ 1.0 (cu/exp (f64- 0.0 x)))) iv)))
+    (weighted! (ref-acc a) v (fx* base 4) w 0 d)))
+
+;; Visit all active prefix tokens; the candidate token is appended separately.
+(def- prefix! ((a Ref) (q i64) (p i64) (left i64) (iv f64)) -> bool !ffi
+  (if (fx= left 0) t
+    (progn (row! a (ref-kp a) (ref-vp a) q p iv)
+           (prefix! a q (fx+ p (shape-d (ref-p a))) (fx- left 1) iv))))
+
+;; Scan every output dimension, keeping any non-finite error sticky so NaN cannot disappear in max.
+(def- scan-row ((a Ref) (base i64) (i i64) (worst f64)) -> f64 !ffi
+  (let ((p (ref-p a)))
+    (if (fx= i (shape-d p)) worst
+      (let* ((got (cu/packed-value (ref-out a) (fx* (fx+ base i) (width p)) (shape-dt p)))
+             (e (cu/abs-f64 (f64- got (ffi-read-f64 (ref-acc a) (fx* i 8))))))
+        (scan-row a base (fx+ i 1)
+                  (if (or (not (cu/finite? worst)) (and (cu/finite? e) (f64< e worst))) worst e))))))
+
+;; Candidate dimension: zero exactly d accumulator lanes before evaluating a row.
+(def- candidates! ((a Ref) (q i64) (base i64) (lp i64) (left i64) (iv f64) (worst f64)) -> f64 !ffi
+  (if (fx= left 0) worst
+    (let* ((p (ref-p a)) (d (shape-d p)))
+      (n/fill! (ref-acc a) 0 (fx* d 8))
+      (prefix! a q base lp iv)
+      (if (fx= (shape-inc p) 0) nil (row! a (ref-kc a) (ref-vc a) q q iv))
+      (candidates! a (fx+ q d) base lp (fx- left 1) iv (scan-row a q 0 worst)))))
+
+;; Treat the batch/head pair as one outer dimension, with per-batch prefix lengths.
+(def- oracle! ((a Ref) (pl int) (i i64) (worst f64)) -> f64 !ffi
+  (let* ((p (ref-p a)) (h (shape-h p)) (d (shape-d p)) (c (shape-c p)))
+    (if (fx= i (fx* (shape-b p) h)) worst
+      (let* ((lp (ffi-read-i32 pl (fx* (fx/ i h) 4))) (denom (fx+ lp (shape-inc p)))
+             (iv (if (f64= (shape-inv p) 0.0) (f64/ 1.0 (f64 (if (fx> denom 1) denom 1))) (shape-inv p)))
+             (err (candidates! a (fx* (fx* i c) d) (fx* (fx* i (shape-lp p)) d) lp c iv worst)))
+        (oracle! a pl (fx+ i 1) err)))))
+
+;; List of all seven device bases in allocation/free order.
+(struct Dev (q int) (kp int) (vp int) (kc int) (vc int) (pl int) (out int))
+
+;; Allocate exactly the base C spans, including pointer offset and empty-prefix backing storage.
+(def- device! ((lib int) (p Shape) (off i64) (pl-extra i64) (only-q bool)) -> Dev !ffi
+  (let* ((eb (width p)) (nc (fx* (elements p (shape-c p)) eb)) (np (fx* (elements p (shape-lp p)) eb))
+         (nb (if (fx= np 0) eb np)) (other (if only-q 0 off)))
+    (make-dev (cu/alloc! lib (fx+ nc off)) (cu/alloc! lib (fx+ nb other)) (cu/alloc! lib (fx+ nb other))
+              (cu/alloc! lib (fx+ nc other)) (cu/alloc! lib (fx+ nc other))
+              (cu/alloc! lib (fx+ (fx* (shape-b p) 4) pl-extra)) (cu/alloc! lib (fx+ nc other)))))
+
+;; Free all seven original bases in the order the base ABI driver uses.
+(def- release! ((lib int) (d Dev)) -> bool !ffi
+  (cu/free-all! lib (list (dev-q d) (dev-kp d) (dev-vp d) (dev-kc d) (dev-vc d) (dev-pl d) (dev-out d))))
+
+;; Shared launch scalar packing, with the two float values encoded as raw f32 words.
+(def- scalars ((p Shape)) -> (list int)
+  (list (shape-b p) (shape-h p) (shape-c p) (shape-lp p) (shape-d p) (shape-inc p)
+        (n/f32-bits (shape-sc p)) (n/f32-bits (shape-inv p))))
+
+;; Interleave each device address with its logical element span, not its allocation size.
+(def- wide ((p Shape) (d Dev) (off i64)) -> (list int)
+  (let ((nc (elements p (shape-c p))) (np (elements p (shape-lp p))))
+    (list (+ (dev-q d) off) nc (+ (dev-kp d) off) np (+ (dev-vp d) off) np
+          (+ (dev-kc d) off) nc (+ (dev-vc d) off) nc (dev-pl d) (shape-b p) (+ (dev-out d) off) nc)))
+
+;; Launch with a real void **, then look for an asynchronous failure at synchronization.
+(def- launch! ((lib int) (f int) (wide (list int)) (scalars (list int)) (gx i64) (gy i64) (gz i64) (bx i64))
+    -> (pair i64 i64) !ffi
+  (let* ((args (cu/params! wide scalars)) (rc (cu/launch! lib f gx gy gz bx (car args))) (sync (cu/sync lib)))
+    (n/free-all! (list (car args) (cdr args)))
+    (cons rc sync)))
+
+;; Exercise one of the original 17 exact-size, mixed-dtype prefix cases.
+(def- test-one! ((lib int) (dir str) (name str) (p Shape) (pl int) (misalign bool)) -> bool (!io !fs-ro !ffi)
+  (let* ((m (cu/load! lib name (read-file (cat dir "/" name ".ptx"))))
+         (nc (elements p (shape-c p))) (np (elements p (shape-lp p))) (eb (width p)) (off (if misalign eb 0))
+         (q (input! nc eb)) (kp (input! np eb)) (vp (input! np eb)) (kc (input! nc eb)) (vc (input! nc eb))
+         (bytes (fx* nc eb)) (out (n/malloc! bytes)) (acc (n/malloc! 2048))
+         (seed (+ 1234567 (fx* 31 (shape-b p)) (fx* 17 (shape-c p)) (fx* 13 (shape-d p)) (fx* 7 (shape-inc p)) (fx* 3 (shape-dt p))))
+         (next (candidate-inputs! p q kc vc 0 nc seed)) (d (device! lib p off 0 nil)))
+    (prefix-inputs! p kp vp 0 np next)
+    (cu/up! lib (+ (dev-q d) off) (input-bits q) bytes)
+    (if (fx= np 0) nil
+      (progn (cu/up! lib (+ (dev-kp d) off) (input-bits kp) (fx* np eb))
+             (cu/up! lib (+ (dev-vp d) off) (input-bits vp) (fx* np eb))))
+    (cu/up! lib (+ (dev-kc d) off) (input-bits kc) bytes)
+    (cu/up! lib (+ (dev-vc d) off) (input-bits vc) bytes)
+    (cu/up! lib (dev-pl d) pl (fx* (shape-b p) 4))
+    (let* ((r (launch! lib (cdr m) (wide p d off) (scalars p) (gx p) (shape-h p) (shape-b p) 128))
+           (launched (and (fx= (car r) 0) (fx= (cdr r) 0)))
+           (tol (cond ((fx= (shape-dt p) 0) 1e-4) ((fx= (shape-dt p) 1) 2e-2) (t 8e-3)))
+           (err (if launched
+                    (progn (cu/down! lib out (+ (dev-out d) off) bytes)
+                           (oracle! (make-ref p (input-decoded q) (input-decoded kp) (input-decoded vp)
+                                      (input-decoded kc) (input-decoded vc) out acc) pl 0 0.0)) 0.0))
+           (ok (and launched (or (f64< err tol) (f64= err tol)))))
+      (if ok nil (print-err (cat "FAIL " name " rc=" (str (car r)) " sc=" (str (cdr r)) " max_err=" (str err)
+                                " tol=" (str tol) " B/H/C/Lp/D=" (str (list (shape-b p) (shape-h p) (shape-c p) (shape-lp p) (shape-d p)))
+                                " inc=" (str (shape-inc p)) " mis=" (str misalign))))
+      (release! lib d)
+      (cu/unload! lib (car m))
+      (n/free-all! (list (input-bits q) (input-bits kp) (input-bits vp) (input-bits kc) (input-bits vc)
+                         (input-decoded q) (input-decoded kp) (input-decoded vp) (input-decoded kc) (input-decoded vc) out acc))
+      ok)))
+
+;; Reproduce the 21 guard mutations without touching host views of device memory.
+(def- trap! ((lib int) (dir str) (name str) (mode i64)) -> bool (!io !fs-ro !ffi)
+  (let* ((f (cdr (cu/load! lib name (read-file (cat dir "/" name ".ptx")))))
+         (gen (s/contains name "gen")) (dt (if (s/contains name "f32") 0 1)) (tile (if gen 4 64))
+         (base (make-shape dt tile 2 2 64 32 64 1 0.125 0.0)) (nc (elements base 64)) (np (elements base 32))
+         (pl (n/exact-i32s (list (if (fx= mode 14) -1 16) (if (fx= mode 13) 33 32))))
+         (d (device! lib base (if (fx= mode 15) 1 0) (if (fx= mode 16) 2 0) t))
+         (overflow (fx= mode 17))
+         (b (cond (overflow 8192) ((fx= mode 5) 0) (t 2))) (h (if overflow 4096 2))
+         (c (if overflow 2147483648 64))
+         (lp (cond (overflow 2147483648) ((fx= mode 18) 16777217) (t 32)))
+         (dim (cond (overflow (if gen 256 64)) ((fx= mode 6) (if gen 257 32)) (t 64)))
+         (inc (cond (overflow 0) ((fx= mode 7) 2) (t 1)))
+         (iv-bits (cond ((fx= mode 19) (n/f32-bits -0.25)) ((fx= mode 20) 2143289344) (t 0)))
+         (pc (if overflow 0 nc)) (pp (if overflow 0 np)) (pb (if overflow 0 2)))
+    (cu/up! lib (dev-pl d) pl 8)
+    (n/free! pl)
+    (let* ((r (launch! lib f
+                 (list (+ (dev-q d) (if (fx= mode 15) 1 0)) (if (fx= mode 8) (fx- nc 1) pc)
+                       (dev-kp d) (if (fx= mode 9) (fx- np 1) pp) (dev-vp d) pp
+                       (dev-kc d) (if (fx= mode 10) (fx- nc 1) pc) (dev-vc d) pc
+                       (+ (dev-pl d) (if (fx= mode 16) 2 0)) (if (fx= mode 12) 1 pb)
+                       (dev-out d) (if (fx= mode 11) (fx- nc 1) pc))
+                 (list b h c lp dim inc (n/f32-bits 0.125) iv-bits)
+                 (cond (overflow 1) ((fx= mode 2) (fx+ (gx base) 1)) (t (gx base)))
+                 (cond (overflow 1) ((fx= mode 3) 3) (t 2))
+                 (cond (overflow 1) ((fx= mode 4) 3) (t 2)) (if (fx= mode 1) 64 128)))
+           (ok (and (fx= (car r) 0) (fx= (cdr r) (if (fx= mode 0) 0 719)))))
+      (if ok t (progn (print-err (cat "TRAP " name " MODE " (str mode) " FAILED: rc=" (str (car r)) " sc=" (str (cdr r)))) nil)))))
+
+;; Warmup and timed launches use the same packed arguments and real CUDA events.
+(def- repeat-launch! ((lib int) (fn int) (argv int) (left i64)) -> bool !ffi
+  (if (fx= left 0) t
+    (progn (n/status! (cu/launch! lib fn 4 8 16 128 argv) "benchmark cuLaunchKernel")
+           (repeat-launch! lib fn argv (fx- left 1)))))
+
+;; Retain 10 warmups, 50 timed launches, and the original shapes for both dtypes.
+(def- bench! ((lib int) (dir str) (dt i64) (label str)) -> bool (!io !fs-ro !ffi)
+  (let* ((name (cat "alien_hstu_prefix_tc_" label "_d64"))
+         (m (cu/load! lib name (read-file (cat dir "/" name ".ptx"))))
+         (p (make-shape dt 64 16 8 256 1024 64 1 0.125 0.0))
+         (pl (n/exact-i32s '(1024 1024 1024 1024 1024 1024 1024 1024 1024 1024 1024 1024 1024 1024 1024 1024)))
+         (d (device! lib p 0 0 nil)) (args (cu/params! (wide p d 0) (scalars p))))
+    (cu/up! lib (dev-pl d) pl 64)
+    (n/free! pl)
+    (repeat-launch! lib (cdr m) (car args) 10)
+    (n/status! (cu/sync lib) "benchmark cuCtxSynchronize")
+    (let ((a (cu/event! lib)) (b (cu/event! lib)))
+      (cu/event-record! lib a)
+      (repeat-launch! lib (cdr m) (car args) 50)
+      (cu/event-record! lib b)
+      (cu/event-wait! lib b)
+      (let ((ms (cu/event-time! lib a b)))
+        (print (cat "[BENCH] hstu_prefix_" label " (B=16 H=8 D=64 Lp=1024 C=256): " (str (f64/ ms 50.0)) " ms/call")))
+      (cu/event-drop! lib a) (cu/event-drop! lib b))
+    (n/free-all! (list (car args) (cdr args)))
+    (release! lib d)
+    (cu/unload! lib (car m))))
+
+;; Enumerate the primary Tensor Core traps and then alternate both secondary tiers.
+(def- traps! ((self str) (dir str) (mode i64) (acc bool)) -> bool (!io !exec)
+  (if (fx> mode 20) acc
+    (let ((ok (cu/run-trap! self (list dir "alien_hstu_prefix_tc_bf16_d64" (str mode)))))
+      (traps! self dir (fx+ mode 1) (and acc ok)))))
+
+;; F32 and generic kernels share this subset of the complete guard matrix.
+(def- other-traps! ((self str) (dir str) (modes (list i64)) (acc bool)) -> bool (!io !exec)
+  (if (null modes) acc
+    (let* ((mode (str (car modes))) (f (cu/run-trap! self (list dir "alien_hstu_prefix_f32_d64" mode)))
+           (g (cu/run-trap! self (list dir "alien_hstu_prefix_gen_bf16" mode))))
+      (other-traps! self dir (cdr modes) (and acc f g)))))
+
+;; Build the f32-rounded scalar arguments for a numerical parity case.
+(def- case! ((lib int) (dir str) (name str) (dt i64) (tile i64) (b i64) (h i64) (c i64) (lp i64) (d i64)
+             (pl int) (inc i64) (scale f64) (inv f64) (mis bool)) -> bool (!io !fs-ro !ffi)
+  (test-one! lib dir name (make-shape dt tile b h c lp d inc (n/f32-round scale) (n/f32-round inv)) pl mis))
+
+
+;; Flags, dtype, shape and order are copied from the standalone base matrix.
+(def- numeric-cases! ((lib int) (dir str)) -> bool (!io !fs-ro !ffi)
+  (let* ((pl-var (n/exact-i32s '(0 17 64 131))) (pl-zero (n/exact-i32s '(0 0)))
+         (pl-odd (n/exact-i32s '(17 131))) (pl-edge (n/exact-i32s '(1 31 32 33)))
+         (c0 (case! lib dir "alien_hstu_prefix_tc_bf16_d64" 1 64 4 2 65 131 64 pl-var 1 0.125 0.0 nil))
+         (c1 (case! lib dir "alien_hstu_prefix_tc_bf16_d64" 1 64 4 2 63 33 64 pl-edge 1 0.125 0.0 nil))
+         (c2 (case! lib dir "alien_hstu_prefix_tc_bf16_d64" 1 64 4 2 64 33 64 pl-edge 0 0.125 0.0 t))
+         (c3 (case! lib dir "alien_hstu_prefix_tc_bf16_d64" 1 64 4 2 13 131 64 pl-var 0 0.125 0.01 t))
+         (c4 (case! lib dir "alien_hstu_prefix_tc_bf16_d64" 1 64 2 2 1 0 64 pl-zero 1 0.125 0.0 nil))
+         (c5 (case! lib dir "alien_hstu_prefix_tc_bf16_d16" 1 64 4 2 63 33 16 pl-edge 1 0.25 0.0 nil))
+         (c6 (case! lib dir "alien_hstu_prefix_tc_f16_d80" 2 64 4 2 64 33 80 pl-edge 1 0.11 0.0 t))
+         (c7 (case! lib dir "alien_hstu_prefix_tc_f16_d64" 2 64 4 2 65 131 64 pl-var 1 0.125 0.0 nil))
+         (c8 (case! lib dir "alien_hstu_prefix_tc_f16_d128" 2 64 2 2 13 131 128 pl-odd 1 0.088 0.0 t))
+         (c9 (case! lib dir "alien_hstu_prefix_tc_bf16_d128" 1 64 2 2 13 131 128 pl-odd 0 0.088 0.0 nil))
+         (c10 (case! lib dir "alien_hstu_prefix_f32_d64" 0 64 4 2 65 131 64 pl-var 1 0.125 0.0 nil))
+         (c11 (case! lib dir "alien_hstu_prefix_f32_d64" 0 64 4 2 63 33 64 pl-edge 1 0.125 0.0 nil))
+         (c12 (case! lib dir "alien_hstu_prefix_f32_d64" 0 64 2 2 13 131 64 pl-odd 0 0.125 0.02 t))
+         (c13 (case! lib dir "alien_hstu_prefix_f32_d128" 0 64 2 2 13 131 128 pl-odd 1 0.088 0.0 nil))
+         (c14 (case! lib dir "alien_hstu_prefix_gen_bf16" 1 4 2 2 13 131 37 pl-odd 1 0.15 0.0 t))
+         (c15 (case! lib dir "alien_hstu_prefix_gen_f16" 2 4 2 2 13 131 24 pl-odd 1 0.20 0.0 nil))
+         (c16 (case! lib dir "alien_hstu_prefix_gen_f32" 0 4 4 2 13 131 37 pl-var 1 0.15 0.0 t)))
+    (n/free-all! (list pl-var pl-zero pl-odd pl-edge))
+    (and c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16)))
+;; Normal mode adds both benchmarks and fresh-process traps to the complete parity matrix.
+(def- run! ((lib int) (ctx int) (self str) (dir str) (san bool)) -> i64 (!io !fs-ro !ffi !exec)
+  (let ((numeric (numeric-cases! lib dir)))
+    (if (and numeric (not san)) (progn (bench! lib dir 1 "bf16") (bench! lib dir 2 "f16")) nil)
+    (cu/destroy! lib ctx)
+    (let* ((tr (or san (not numeric) (traps! self dir 0 t)))
+           (ot (or san (not numeric) (other-traps! self dir '(0 8 13 15 17 18 19 20) t))))
+      (if (and numeric tr ot)
+        (progn (print (cat "[OK] cr19_w9_driver (17x exact-size FP64 parity incl. C=63/64 Lp=0/1/31/32/33 TC D=16/80 + "
+                           (if san "sanitize" "34x 719 traps + 3x OK controls") ")")) 0)
+        1))))
+
+;; Entry points: <dir> [--sanitize], or --trap <dir> <kernel> <mode>.
+(def main () -> i64 (!io !fs-ro !ffi !exec)
+  (let* ((all (sys-argv)) (args (cdr all)) (mode (list-head-or args "")) (trap (equal mode "--trap")))
+    (if (or (equal mode "") (and trap (fx< (len args) 4))) 2
+      (let* ((lib (cu/open!)) (ctx (cu/context! lib)))
+        (cond
+          ((and trap (ffi-ptr-null? lib)) 3)
+          ((and trap (ffi-ptr-null? ctx)) 4)
+          ((ffi-ptr-null? ctx) (print "[SKIP] gpu_cr19_hstu_prefix: no CUDA GPU available") 77)
+          (trap (if (trap! lib (nth 1 args) (nth 2 args) (n/small (int (nth 3 args)))) 0 1))
+          (t (run! lib ctx (car all) mode (equal (list-head-or (cdr args) "") "--sanitize"))))))))

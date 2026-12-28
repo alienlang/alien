@@ -1,0 +1,370 @@
+;;; In-process runtime ABI driver for dynamic shared memory and plan sync I/O.
+(import ml_test_native :as n)
+(import str :as s)
+
+(import rt_ffi_abi :only (extern-abi abi-const))
+
+;; Every runtime signature and numeric ABI constant is checked against both public headers.
+;; This host alone passes Alien strings at the selected char parameters; shared callers retain raw pointers.
+(extern-abi create "create" 0)
+(extern-abi gpu-create "gpu_create" 0)
+(extern-abi gpu-is-cuda "gpu_is_cuda")
+(extern-abi destroy "destroy")
+(extern-abi last-error "last_error")
+(extern-abi command "exec_cmd" 1)
+(extern-abi upload "upload")
+(extern-abi download "download")
+(extern-abi release "free")
+(extern-abi pinned-alloc "pinned_alloc")
+(extern-abi pinned-free "pinned_free")
+(extern-abi load-ptx "dlpack_load_ptx" 1 6)
+(extern-abi plan-run "plan_run_handles")
+(extern-abi plan-sync "plan_sync_io")
+(extern-c monotonic "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+
+;; Include the runtime diagnostic when a contract is violated.
+(def- chk ((ok bool) (label str)) -> bool !ffi
+  (if ok t (error (cat label " (err=" (or (ffi-read-cstr (last-error) 512) "") ")"))))
+
+;; Read exactly the returned response bytes from the uninitialized C buffer.
+(def- exec ((st int) (cmd str)) -> (pair bool str) !ffi
+  (let* ((buf (n/malloc! 4096)) (size (command st cmd (len cmd) buf 4095))
+         (text (if (and (fx> size 0) (fx<= size 4095)) (ffi-read-str buf size) "")))
+    (n/free! buf)
+    (cons (s/starts-with text "OK ") text)))
+
+;; Require a successful RPC and return the response body.
+(def- reply! ((st int) (cmd str) (label str)) -> str !ffi
+  (let ((r (exec st cmd)))
+    (chk (car r) label)
+    (cdr r)))
+
+;; Assert the response is an error and, when specified, has the expected code.
+(def- rejects! ((st int) (cmd str) (code str) (label str)) -> bool !ffi
+  (let ((r (exec st cmd)))
+    (chk (and (not (car r)) (or (equal code "") (s/contains (cdr r) code))) label)))
+
+;; Decode the integer following the request id in a successful response.
+(def- pid! ((st int) (cmd str)) -> i64 !ffi
+  (let* ((r (reply! st cmd cmd)) (tok (s/split-ws (sub r 5 (len r)))))
+    (or (and (not (null tok)) (s/parse-int-strict (car tok))) (error (cat "missing ID: " r)))))
+
+;; Upload from an exact host buffer and return the written uint64 handle.
+(def- up! ((st int) (dt i64) (p int) (count i64) (label str)) -> int !ffi
+  (let ((h (n/exact-u64s '(0))))
+    (chk (fx= (upload st dt p count h) 0) label)
+    (let ((id (ffi-read-u64 h 0))) (n/free! h) id)))
+
+;; Write f32 CPU input sequences and their explicitly zeroed output.
+(def- cpu-inputs! ((a int) (b int) (out int) (i i64)) -> bool !ffi
+  (if (fx= i 16) t
+    (let ((off (fx* i 4)))
+      (ffi-write-f32 a off (f64 (fx+ i 1)))
+      (ffi-write-f32 b off (f64 (fx* i 2)))
+      (ffi-write-f32 out off 0.0)
+      (cpu-inputs! a b out (fx+ i 1)))))
+
+;; Check every f32 sum exactly.
+(def- cpu-values! ((out int) (i i64)) -> bool !ffi
+  (if (fx= i 16) t
+    (progn (chk (f64= (ffi-read-f32 out (fx* i 4)) (f64 (fx+ (fx* 3 i) 1))) "cpu sync_io val")
+           (cpu-values! out (fx+ i 1)))))
+
+;; This fixture exercises the runtime's c11-specific backend. The protocol
+;; accepts C11 source for that backend, not an Alien object or PTX.
+(def- cpu-kernel-source () -> str
+  (cat "int alien_kernel_nparams(void) {\n"
+       "  return 1;\n"
+       "}\n"
+       "void alien_kernel_block(uint32_t bx, uint32_t by, uint32_t bz,\n"
+       "                        uint32_t gx, uint32_t gy, uint32_t gz,\n"
+       "                        const AlienArg *args, int32_t nargs,\n"
+       "                        _Atomic uint32_t *err_flag) {\n"
+       "  (void)bx;\n"
+       "  (void)by;\n"
+       "  (void)bz;\n"
+       "  (void)gx;\n"
+       "  (void)gy;\n"
+       "  (void)gz;\n"
+       "  (void)args;\n"
+       "  (void)nargs;\n"
+       "  (void)err_flag;\n"
+       "}\n"))
+
+;; All three c11 dynamic-smem rejections, plus both parser overflow cases.
+(def- cpu-rejections! ((st int) (ha int)) -> bool (!ffi !fs)
+  (let* ((src (cpu-kernel-source))
+         (resp (reply! st (cat "BLOB_ALLOC " (str (len src))) "cpu blob alloc"))
+         (parts (s/split-ws (sub resp 5 (len resp)))))
+    (chk (and (fx>= (len parts) 2) (not (null (s/parse-int-strict (car parts))))) "cpu blob parse")
+    (write-file (at parts 1) src)
+    (let* ((kid (pid! st (cat "KERNEL_LOAD c11 r167_cpu_k 1 1 1 0 0 " (car parts))))
+           (launch (cat "KERNEL_LAUNCH " (str kid) " 1 1 1 1 1 1 0 1 r:f32:" (str ha) " smem=")))
+      (chk (fx> kid 0) "cpu kernel load")
+      (reply! st (cat launch "0") "cpu kernel smem=0 ok")
+      (rejects! st (cat launch "64") "ERR_UNSUPPORTED" "cpu eager smem=64 ERR_UNSUPPORTED")
+      (rejects! st (cat "BATCH_INLINE DONATE 0;OUTPUTS 0;NOPS 1;KERNEL_LAUNCH " (str kid)
+                       " 1 1 1 1 1 1 0 1 r:f32:h:" (str ha) " smem=64") "ERR_UNSUPPORTED" "cpu batch smem=64 ERR_UNSUPPORTED")
+      (rejects! st (cat "PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 0;NOPS 1;KERNEL_LAUNCH " (str kid)
+                       " 1 1 1 1 1 1 0 1 r:f32:p:0 smem=64") "ERR_UNSUPPORTED" "cpu plan smem=64 ERR_UNSUPPORTED")
+      (rejects! st (cat launch "-1") "ERR_PARSE" "cpu smem=-1 ERR_PARSE")
+      (rejects! st (cat launch "4294967296") "ERR_PARSE" "cpu smem=2^32 ERR_PARSE"))))
+
+;; Exercise plan_sync_io on CPU, with all native arrays at their exact widths.
+(def- test-cpu! () -> i64 (!io !ffi !fs)
+  (let* ((st (create "cpu" 0)) (_st (chk (not (ffi-ptr-null? st)) "cpu create"))
+         (a (n/malloc! 64)) (b (n/malloc! 64)) (out (n/malloc! 64))
+         (_fill (cpu-inputs! a b out 0))
+         (ha (up! st (abi-const "RT_FFI_F32") a 16 "cpu up a")) (hb (up! st (abi-const "RT_FFI_F32") b 16 "cpu up b"))
+         (pid (pid! st "PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1"))
+         (hs (n/exact-u64s (list ha hb))) (ips (n/exact-ptrs (list a b))) (ins (n/exact-u64s '(64 64)))
+         (oh (n/exact-u64s '(0))) (ops (n/exact-ptrs (list out))) (caps (n/exact-u64s '(64)))
+         (sizes (n/exact-u64s '(0))) (nout (n/exact-i32s '(0))))
+    (chk (fx> pid 0) "cpu plan create")
+    (chk (fx= (plan-sync st pid hs ips ins 2 oh ops caps sizes 1 nout 0) 0) "cpu sync_io")
+    (chk (and (fx= (ffi-read-i32 nout 0) 1) (= (ffi-read-u64 sizes 0) 64)) "cpu sync_io nout")
+    (cpu-values! out 0)
+    (chk (fx= (release st (ffi-read-u64 oh 0)) 0) "cpu free out")
+    (cpu-rejections! st ha)
+    (chk (and (fx= (release st ha) 0) (fx= (release st hb) 0)) "cpu free in")
+    (chk (fx= (destroy st) 0) "cpu destroy")
+    (n/free-all! (list a b out hs ips ins oh ops caps sizes nout))
+    (print "[OK] cpu_sync_io")
+    0))
+
+;; The same dynamic-shared-memory PTX consumed by the CUDA runtime.
+(def- dyn-smem-ptx () -> str
+  (cat ".version 7.0\n"
+       ".target sm_80\n"
+       ".address_size 64\n"
+       ".extern .shared .align 16 .b8 smem[];\n"
+       ".visible .entry cr14_dyn_smem_add(\n"
+       "  .param .u64 p_in, .param .s64 p_in_n,\n"
+       "  .param .u64 p_out, .param .s64 p_out_n,\n"
+       "  .param .u32 p_nwords\n"
+       ") {\n"
+       "  .reg .pred %p<2>; .reg .u32 %r<10>; .reg .u64 %rd<10>;\n"
+       "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out];\n"
+       "  ld.param.u32 %r0, [p_nwords];\n"
+       "  mov.u32 %r1, %tid.x; mov.u32 %r2, %ntid.x;\n"
+       "  mov.u64 %rd2, smem;\n"
+       "  mov.u32 %r3, %r1;\n"
+       "L_WR:\n"
+       "  setp.ge.u32 %p0, %r3, %r0; @%p0 bra L_SYNC;\n"
+       "  cvt.u64.u32 %rd3, %r3; shl.b64 %rd4, %rd3, 2; add.u64 %rd5, %rd2, %rd4;\n"
+       "  and.b32 %r4, %r3, 255; add.u32 %r4, %r4, 1;\n"
+       "  st.shared.u32 [%rd5], %r4;\n"
+       "  add.u32 %r3, %r3, %r2; bra L_WR;\n"
+       "L_SYNC:\n"
+       "  bar.sync 0;\n"
+       "  mov.u32 %r5, 0; mov.u32 %r3, %r1;\n"
+       "L_RD:\n"
+       "  setp.ge.u32 %p0, %r3, %r0; @%p0 bra L_OUT;\n"
+       "  sub.u32 %r6, %r0, 1; sub.u32 %r6, %r6, %r3;\n"
+       "  cvt.u64.u32 %rd3, %r6; shl.b64 %rd4, %rd3, 2; add.u64 %rd5, %rd2, %rd4;\n"
+       "  ld.shared.u32 %r7, [%rd5]; add.u32 %r5, %r5, %r7;\n"
+       "  add.u32 %r3, %r3, %r2; bra L_RD;\n"
+       "L_OUT:\n"
+       "  cvt.u64.u32 %rd6, %r1; shl.b64 %rd7, %rd6, 2;\n"
+       "  add.u64 %rd8, %rd0, %rd7; ld.global.u32 %r8, [%rd8];\n"
+       "  add.u32 %r9, %r8, %r5;\n"
+       "  add.u64 %rd9, %rd1, %rd7; st.global.u32 [%rd9], %r9;\n"
+       "  ret;\n"
+       "}\n"))
+
+;; Independent strided, reversed shared-memory sum.
+(def- smem-sum ((i i64) (end i64) (sum i64)) -> i64
+  (if (fx>= i end) sum
+    (smem-sum (fx+ i 256) end (fx+ sum (fx+ 1 (fxand (fx- (fx- end 1) i) 255))))))
+
+;; Populate both inputs, leaving the output uninitialized as in the ABI fixture.
+(def- smem-inputs! ((a int) (b int) (i i64)) -> bool !ffi
+  (if (fx= i 256) t
+    (progn (ffi-write-i32 a (fx* i 4) (fx+ 1000 i))
+           (ffi-write-i32 b (fx* i 4) (fx+ 50000 (fx* i 3)))
+           (smem-inputs! a b (fx+ i 1)))))
+
+;; All 256 output words must equal their independent reference.
+(def- smem-values! ((out int) (in int) (end i64) (i i64) (label str)) -> bool !ffi
+  (if (fx= i 256) t
+    (let ((off (fx* i 4)))
+      (chk (= (ffi-read-u32 out off) (+ (ffi-read-u32 in off) (smem-sum i end 0))) label)
+      (smem-values! out in end (fx+ i 1) label))))
+
+;; Publish a PTX kernel and verify the returned id.
+(def- load-dyn-ptx! ((st int)) -> i64 !ffi
+  (let ((kid (n/exact-i32s '(0))) (ptx (dyn-smem-ptx)))
+    (let ((rc (load-ptx st "cr14_dyn_smem_add" 256 1 1 0 ptx (len ptx) kid)) (id (ffi-read-i32 kid 0)))
+      (n/free! kid)
+      (chk (and (fx= rc 0) (fx> id 0)) "dlpack_load_ptx cr14_dyn_smem_add")
+      id)))
+
+;; Build the eager launch, including the exact scalar and dynamic smem string.
+(def- eager ((kid i64) (in int) (out int) (words str) (bytes str)) -> str
+  (cat "KERNEL_LAUNCH " (str kid) " 1 1 1 256 1 1 0 3 r:u32:" (str in) " w:u32:" (str out) " s:u32:" words " smem=" bytes))
+
+;; Build a plan with one allocated result and an explicit smem request.
+(def- smem-plan ((kid i64) (bytes str)) -> str
+  (cat "PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 2;ALLOC u32 256;KERNEL_LAUNCH " (str kid)
+       " 1 1 1 256 1 1 0 3 r:u32:p:0 w:u32:r:0 s:u32:32768 smem=" bytes))
+
+;; Run the graph against the next handle in the A/B/A/B sequence.
+(def- graph-step! ((st int) (pid i64) (h int) (in int) (out int) (oh int) (nout int) (dl int)) -> bool !ffi
+  (let ((ih (n/exact-u64s (list h))))
+    (chk (fx= (plan-run st pid ih 1 oh 1 nout (abi-const "RT_FFI_PLAN_CG_PATCH")) 0) "plan run 128k")
+    (n/free! ih)
+    (chk (fx= (ffi-read-i32 nout 0) 1) "plan nout 128k")
+    (let ((id (ffi-read-u64 oh 0)))
+      (chk (fx= (download st id out 1024 dl) 0) "dl plan 128k")
+      (smem-values! out in 32768 0 "plan val 128k")
+      (chk (fx= (release st id) 0) "free plan out 128k"))))
+
+;; Exercise both eager opt-in sizes, over-limit rejection, and graph patch/replay.
+(def- test-smem! ((st int)) -> bool (!io !ffi)
+  (let* ((kid (load-dyn-ptx! st)) (a (n/malloc! 1024)) (b (n/malloc! 1024)) (out (n/malloc! 1024))
+         (_init (smem-inputs! a b 0)) (ha (up! st (abi-const "RT_FFI_U32") a 256 "up A")) (hb (up! st (abi-const "RT_FFI_U32") b 256 "up B"))
+         (ho (up! st (abi-const "RT_FFI_U32") out 256 "up Out")) (dl (n/exact-u64s '(0))))
+    (reply! st (eager kid ha ho "16384" "65536") "eager smem=65536")
+    (chk (fx= (download st ho out 1024 dl) 0) "dl 64k")
+    (smem-values! out a 16384 0 "val 64k")
+    (reply! st (eager kid hb ho "32768" "131072") "eager smem=131072")
+    (chk (fx= (download st ho out 1024 dl) 0) "dl 128k")
+    (smem-values! out b 32768 0 "val 128k")
+    (rejects! st (eager kid ha ho "32768" "999999") "ERR_BAD_ARG" "reject smem=999999")
+    (rejects! st (smem-plan kid "999999") "" "reject plan smem=999999")
+    (let ((pid (pid! st (smem-plan kid "131072"))) (oh (n/exact-u64s '(0))) (nout (n/exact-i32s '(0))))
+      (chk (fx> pid 0) "plan create smem=131072")
+      (graph-step! st pid ha a out oh nout dl)
+      (graph-step! st pid hb b out oh nout dl)
+      (graph-step! st pid ha a out oh nout dl)
+      (graph-step! st pid hb b out oh nout dl)
+      (let ((info (reply! st (cat "PLAN_INFO " (str pid)) "plan cgraph replay")))
+        (chk (and (s/contains info "cgraph=1") (s/contains info "replays=3")) "plan cgraph replay"))
+      (reply! st (cat "PLAN_FREE " (str pid)) "plan free 128k")
+      (n/free-all! (list oh nout)))
+    (chk (and (fx= (release st ha) 0) (fx= (release st hb) 0) (fx= (release st ho) 0)) "free smem handles")
+    (n/free-all! (list a b out dl))
+    (print "[OK] gpu_dyn_smem (64K eager, 128K eager, 128K CGraph A/B/A, fail-closed >optin)")
+    t))
+
+;; Fill the sparse subset of the explicitly zeroed table.
+(def- fill-weights! ((p int) (i i64) (count i64)) -> bool !ffi
+  (if (fx>= i count) t
+    (progn (ffi-write-f32 p (fx* i 4) (f64* 0.125 (f64 (fx+ 1 (fxmod i 13)))))
+           (fill-weights! p (fx+ i 97) count))))
+
+;; Write exact int64 row/bag offsets.
+(def- fill-offsets! ((p int) (i i64) (count i64) (step i64)) -> bool !ffi
+  (if (fx= i count) t
+    (progn (ffi-write-i64 p (fx* i 8) (fx* i step)) (fill-offsets! p (fx+ i 1) count step))))
+
+;; Split unsigned 64-bit XOR into fixnum-sized words, preserving all bits.
+(def- xor64 ((a int) (b int)) -> int
+  (let ((ah (n/small (/ a 4294967296))) (bh (n/small (/ b 4294967296)))
+        (al (n/small (mod a 4294967296))) (bl (n/small (mod b 4294967296))))
+    (+ (* 4294967296 (fxxor ah bh)) (fxxor al bl))))
+
+;; Apply the base xorshift64* PRNG, including the modulo-2^64 multiply.
+(def- fill-indices! ((p int) (i i64) (count i64) (rows i64) (state int)) -> bool !ffi
+  (if (fx= i count) t
+    (let* ((a (xor64 state (/ state 4096))) (b (xor64 a (mod (* a 33554432) 18446744073709551616)))
+           (c (xor64 b (/ b 134217728))) (v (mod (mod (* c 2685821657736338717) 18446744073709551616) rows)))
+      (ffi-write-i64 p (fx* i 8) v)
+      (fill-indices! p (fx+ i 1) count rows c))))
+
+;; Allocate a pinned span at exactly the requested size.
+(def- pin! ((st int) (size i64) (label str)) -> int !ffi
+  (let ((p (n/exact-ptrs '(0))))
+    (chk (fx= (pinned-alloc st size p) 0) label)
+    (let ((out (ffi-read-ptr p 0))) (n/free! p) out)))
+
+;; Descriptors and the reused output handle for a Micro 5 synchronous launch.
+(struct SyncIo (st int) (pid i64) (hs int) (ips int) (ins int) (oh int)
+               (ops int) (caps int) (sizes int) (nout int))
+
+;; Enable both CG_PATCH and REUSE_OUTS on every timed and warm launch.
+(def- step! ((a SyncIo) (label str)) -> bool !ffi
+  (chk (fx= (plan-sync (syncio-st a) (syncio-pid a) (syncio-hs a) (syncio-ips a) (syncio-ins a) 2
+                      (syncio-oh a) (syncio-ops a) (syncio-caps a) (syncio-sizes a) 1 (syncio-nout a)
+                      (fxor (abi-const "RT_FFI_PLAN_CG_PATCH") (abi-const "RT_FFI_PLAN_REUSE_OUTS"))) 0) label))
+
+;; Warm up before checking parity and timing.
+(def- warm! ((a SyncIo) (left i64)) -> bool !ffi
+  (if (fx= left 0) t (progn (step! a "syncio warm") (warm! a (fx- left 1)))))
+
+;; Monotonic sample in nanoseconds, using a native LP64 timespec.
+(def- now ((ts int)) -> i64 !ffi
+  (n/status! (monotonic 1 ts) "clock_gettime")
+  (fx+ (fx* 1000000000 (ffi-read-i64-fx ts 0)) (ffi-read-i64-fx ts 8)))
+
+;; Record exactly the requested number of samples.
+(def- time! ((a SyncIo) (ts int) (left i64) (samples (list i64))) -> (list i64) !ffi
+  (if (fx= left 0) samples
+    (let ((start (now ts)))
+      (step! a "syncio iter")
+      (time! a ts (fx- left 1) (cons (fx- (now ts) start) samples)))))
+
+;; Insert one timer sample into a sorted list.
+(def- insert ((x i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= x (car xs))) (cons x xs) (cons (car xs) (insert x (cdr xs)))))
+
+;; Sort at most 40 samples before selecting the upper median.
+(def- ordered ((xs (list i64)) (out (list i64))) -> (list i64)
+  (if (null xs) out (ordered (cdr xs) (insert (car xs) out))))
+
+;; Allocate, run, compare and time Micro 5 with the base quick/full shapes.
+(def- test-syncio! ((st int) (quick bool)) -> bool (!io !ffi)
+  (let* ((b (if quick 256 2048)) (r (if quick 1024 50000)) (tables 26) (dim 64) (bags 20)
+         (nw (fx* (fx* tables r) dim)) (nr (fx+ tables 1)) (no (fx+ (fx* tables b) 1)) (ni (fx* (fx* tables b) bags))
+         (bytes (fx* (fx* (fx* b tables) dim) 4)) (si (fx* ni 8)) (so (fx* no 8))
+         (weights (n/malloc! (fx* nw 4))) (rows (n/malloc! (fx* nr 8))) (offs (n/malloc! so)) (idx (n/malloc! si)))
+    (n/fill! weights 0 (fx* nw 4))
+    (fill-offsets! rows 0 nr r)
+    (fill-offsets! offs 0 no bags)
+    (fill-indices! idx 0 ni r 1311768467463790320)
+    (fill-weights! weights 0 nw)
+    (let* ((hw (up! st (abi-const "RT_FFI_F32") weights nw "syncio up W")) (hr (up! st (abi-const "RT_FFI_I64") rows nr "syncio up ro"))
+           (hi (up! st (abi-const "RT_FFI_I64") idx ni "syncio up idx")) (hf (up! st (abi-const "RT_FFI_I64") offs no "syncio up off"))
+           (pid (pid! st (cat "PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;TBE_FWD h:" (str hw) " h:" (str hr)
+                             " p:0 p:1 none " (str b) " 26 64 0")))
+           (pi (pin! st si "pin idx")) (pf (pin! st so "pin off")) (po (pin! st bytes "pin out"))
+           (hs (n/exact-u64s (list hi hf))) (ips (n/exact-ptrs (list pi pf))) (ins (n/exact-u64s (list si so)))
+           (oh (n/exact-u64s '(0))) (ops (n/exact-ptrs (list po))) (caps (n/exact-u64s (list bytes)))
+           (sizes (n/exact-u64s '(0))) (nout (n/exact-i32s '(0))) (dl (n/exact-u64s '(0)))
+           (ref-out (n/malloc! bytes)) (ts (n/malloc! 16)) (iters (if quick 4 40))
+           (a (make-syncio st pid hs ips ins oh ops caps sizes nout)))
+      (n/free-all! (list weights rows))
+      (n/copy! pi idx si) (n/copy! pf offs so) (n/fill! po 0 bytes)
+      (n/free-all! (list idx offs))
+      (chk (fx= (plan-run st pid hs 2 oh 1 nout (abi-const "RT_FFI_PLAN_CG_PATCH")) 0) "syncio init")
+      (chk (fx= (download st (ffi-read-u64 oh 0) ref-out bytes dl) 0) "syncio ref dl")
+      (warm! a (if quick 2 8))
+      (chk (ffi-memeq po 0 ref-out 0 bytes) "syncio bit-identical parity")
+      (let ((info (reply! st (cat "PLAN_INFO " (str pid)) "syncio cg_patch_live")))
+        (chk (and (s/contains info "cg_patch_live=1") (s/contains info "cg_in_copies=0")) "syncio cg_patch_live"))
+      (let* ((ns (nth (fx/ iters 2) (ordered (time! a ts iters nil) nil))) (us (f64/ (f64 ns) 1000.0)))
+        (print (cat "[OK] gpu_syncio B=" (str b) " out=" (str (f64/ (f64 bytes) 1e6)) "MB med=" (str us)
+                    "us d2h=" (str (f64/ (f64 bytes) (f64 ns))) "GB/s total="
+                    (str (f64/ (f64 (fx+ (fx+ si so) bytes)) (f64 ns))) "GB/s bit_identical=1")))
+      (reply! st (cat "PLAN_FREE " (str pid)) "syncio plan free")
+      (chk (fx= (pinned-free st pi) 0) "free pin idx")
+      (chk (fx= (pinned-free st pf) 0) "free pin off")
+      (chk (fx= (pinned-free st po) 0) "free pin out")
+      (chk (fx= (release st (ffi-read-u64 oh 0)) 0) "free hOut")
+      (chk (and (fx= (release st hw) 0) (fx= (release st hr) 0) (fx= (release st hi) 0) (fx= (release st hf) 0)) "free syncio handles")
+      (n/free-all! (list hs ips ins oh ops caps sizes nout dl ref-out ts)))))
+
+;; Keep CPU, CUDA-unavailable and full/quick GPU exit statuses distinct.
+(def main () -> i64 (!io !ffi !fs)
+  (let ((mode (or (list-head-or (cdr (sys-argv)) "") "")))
+    (if (equal mode "--cpu") (test-cpu!)
+      (let ((st (gpu-create "cuda" 0 0)))
+        (if (or (ffi-ptr-null? st) (not (fx= (gpu-is-cuda st) 1)))
+          (progn (if (ffi-ptr-null? st) nil (chk (fx= (destroy st) 0) "destroy unavailable CUDA state"))
+                 (print "[SKIP] m13_cr14_smem_syncio: CUDA unavailable") 2)
+          (progn
+            (test-smem! st)
+            (test-syncio! st (equal mode "--quick"))
+            (chk (s/contains (reply! st "INFO" "zero handle leaks") "active_handles=0") "zero handle leaks")
+            (chk (fx= (destroy st) 0) "gpu destroy")
+            0))))))
