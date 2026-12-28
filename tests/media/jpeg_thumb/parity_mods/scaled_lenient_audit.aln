@@ -3,6 +3,7 @@
 (module jpeg_thumb.parity_mods.scaled_lenient_audit
   (export test-m1e-audit-regressions)
   (import image :as img)
+  (import jpeg :as jpg)
   (import jpeg_thumb :as jth)
   (import jpeg_thumb.jpeg_seg_helpers :only (unwrap-ok rep-byte bytes-of))
   (import jpeg_thumb.fixtures :only (check-all! make-test-jpeg))
@@ -22,8 +23,14 @@
            (p-str (unwrap-ok (jth/jpeg-decode-scaled-work jp-mpf 8 lim 536870912) "prog-mpf strict s8"))
            (p-len (unwrap-ok (jth/jpeg-decode-scaled-work-lenient jp-mpf 8 lim 536870912 t) "prog-mpf lenient s8"))
            ;; LOW-1 (gpt-5.6): truncated trailing COM debits remaining bytes against max-work.
+           ;; The bare FF FE control pays the same marker charge with 0 bytes left, so tcom40 costs exactly
+           ;; its 2 length bytes + 40 payload bytes more. Both take the truncated-segment branch, so the bare
+           ;; marker is also pinned to two inputs that do not: an empty valid COM and the file with no marker.
            (tcom40 (cat j420-no (bytes-of '(255 254 0 128)) (rep-byte 40 88)))
-           (pb (unwrap-ok (jth/jpeg-decode-scaled-work-lenient j420-no 4 lim 536870912 t) "tcom base s4"))
+           (tcom-bare (cat j420-no (bytes-of '(255 254)))) (tcom-valid0 (cat tcom-bare (bytes-of '(0 2))))
+           (pn (unwrap-ok (jth/jpeg-decode-scaled-work-lenient j420-no 4 lim 536870912 t) "tcom no marker s4"))
+           (pv (unwrap-ok (jth/jpeg-decode-scaled-work-lenient tcom-valid0 4 lim 536870912 t) "tcom-valid0 s4"))
+           (pb (unwrap-ok (jth/jpeg-decode-scaled-work-lenient tcom-bare 4 lim 536870912 t) "tcom-bare s4"))
            (pc (unwrap-ok (jth/jpeg-decode-scaled-work-lenient tcom40 4 lim 536870912 t) "tcom40 s4"))
            ;; Valid DC-only progressive terminated by explicit EOI still succeeds at scale 8!
            (dc-eoi (unwrap-ok (jth/jpeg-decode-scaled-lenient (cat prog-dc-only (bytes-of '(255 217))) 8 lim) "prog-dc-eoi s8")))
@@ -33,8 +40,12 @@
         ((fx= (cdr p-len) (cdr p-str))
          (cat "prog-mpf lenient s8 must match strict R5 work budget: len=" (str (cdr p-len)) " str=" (str (cdr p-str))))
         ((equal (img/image-bytes (car p-len)) (img/image-bytes (car p-str))) "prog-mpf lenient == strict pixels")
-        ((fx>= (fx- (cdr pb) (cdr pc)) 42)
-         (cat "tcom40 must debit >=42 work bytes, got " (str (fx- (cdr pb) (cdr pc))))))
+        ((fx= (fx- (cdr pb) (cdr pc)) 42)
+         (cat "tcom40 must debit exactly 42 work bytes more than a bare COM marker, got " (str (fx- (cdr pb) (cdr pc)))))
+        ((fx= (fx- (cdr pb) (cdr pv)) 2)
+         (cat "empty valid COM must debit exactly 2 work bytes more than a bare COM marker, got " (str (fx- (cdr pb) (cdr pv)))))
+        ((fx= (fx- (cdr pn) (cdr pb)) (fx+ (jpg/jpeg-marker-work) 2))
+         (cat "bare COM marker must debit the marker charge plus its 2 bytes, got " (str (fx- (cdr pn) (cdr pb))))))
       ;; HIGH-1: progressive DC-only/pre-final/truncated DHT + MEDIUM-2: 0xC8 and malformed post-scan DRI/DQT/DHT rejected at 1/2/4/8!
       (check-lenient-errs! lim
         (prog-dc-only "prog-dc-only")

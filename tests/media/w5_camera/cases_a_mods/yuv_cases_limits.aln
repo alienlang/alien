@@ -12,8 +12,8 @@
   (def tail-chain ((e2 (list str)) (fl mf/FrameLimits) (pl mf/PipelineLimits)) -> (list str)
     (let* (
            ;; 4) Ring-buffer reuse probe: 1-byte-short rejection keeping !u8-vec untouched, 2 in-place writes
-           ;;    at nonzero offset=8, padded stride=24 with max-working-bytes=128, short-dst totality guard,
-           ;;    and pre-arena destination ring2 passed into with-arena!
+           ;;    at nonzero offset=8, padded stride=24, max-working-bytes=1472 accepted and 1471 rejected,
+           ;;    short-dst totality guard, and pre-arena destination ring2 passed into with-arena!
            (e3
             (match (mf/frame-make 4 4 'nv12 (h/u8v2 (u8-vec-make 16 120) (u8-vec-make 8 140))
                                   (vec (mf/plane-make 0 0 4 1 4 4 1) (mf/plane-make 1 0 4 2 2 2 2)) fl)
