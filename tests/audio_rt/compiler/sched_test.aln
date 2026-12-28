@@ -1,6 +1,4 @@
-;;; tests/audio_rt/compiler/sched_test.aln -- pure tests of audio_rt.sched and audio_rt.guards: program validation,
-;;; program-derived work ceilings, recurrence guards, parameter/table/bank semantics, ring batch grammar and
-;;; drain (including 32-bit wraparound and 64-bit stats), and split invariance. Pure --caps none --strict-types.
+;;; Pure scheduler checks: validation, work ceilings, guards, ring grammar and drain, and split invariance.
 
 (import audio_rt.ir :as ir)
 (import audio_rt.layout :as lay)
@@ -11,6 +9,33 @@
 (import audio_rt_test_helpers :only (first-fail any-has rep-f take-n))
 (import dsp.sample_helpers :only (drop-n))
 (import audio_rt_ref_helpers :only (start mono channel))
+
+;; A 16-byte-aligned region, which is the alignment every fixture here uses.
+(def- reg ((nm str) (e ir/Elem) (n i64) (k ir/RKind) (owner str)) -> ir/Region (ir/make-region nm e n 16 k owner))
+;; Small single-step kernel for recurrence and event-kind validation.
+(def- bare-step ((nm str) (n i64) (inputs (list sc/Wire)) (co i64) (work i64) (kind ir/StepKind)
+                 (rs (list ir/Region)) (body (list ir/Stmt))) -> sc/Program
+  (let ((ci (len inputs)))
+    (sc/program-build
+      (ir/make-kernel nm n ci co (list 48000) 4 4 2 nil work rs (list (ir/make-step "n" kind ci co body)))
+      0 nil nil nil nil (list inputs) (if (fx= co 0) nil (list (sc/WireOut 0 0))) nil nil nil)))
+;; An eight-frame kernel with one frame step "n", nin inputs, and one output wired to output 0.
+(def- frame ((nm str) (nin i64) (rs (list ir/Region)) (ss (list ir/Stmt))) -> sc/Program
+  (bare-step nm 8 (if (fx= nin 0) nil (list (sc/WireIn 0))) 1 20000 (ir/SKFrame) rs ss))
+;; Copy a program with zero latency and no custom events, replacing the fields a mutant names.
+(def- variant ((p sc/Program) (k ir/Kernel) (params (list sc/ParamSpec)) (banks (list sc/BankSpec))
+               (wires (list (list sc/Wire))) (io-out str) (bufs (list (pair i64 (list str))))) -> sc/Program
+  (sc/make-program k (sc/program-layout p) 0 params (sc/program-tables p) banks (sc/program-delays p) wires
+                   (sc/program-out-wires p) (sc/program-resets p) (sc/program-consts p) nil (sc/program-io-in p) io-out
+                   (sc/program-ring p) (sc/program-event-stage p) (sc/program-stats p) (sc/program-sched p) bufs))
+;; Copy a program while keeping its output region and block buffers.
+(def- variant-of ((p sc/Program) (k ir/Kernel) (params (list sc/ParamSpec)) (banks (list sc/BankSpec))
+                  (wires (list (list sc/Wire)))) -> sc/Program
+  (variant p k params banks wires (sc/program-io-out p) (sc/program-block-bufs p)))
+;; True when validation rejects a program.
+(def- badp ((p sc/Program)) -> bool (not (null (sc/program-violations p))))
+;; True when validation rejects a program for the named reason.
+(def- viol-has ((p sc/Program) (txt str)) -> bool (any-has (sc/program-violations p) txt))
 
 ;; True when two f32 values (as f64) have identical binary32 bit patterns.
 (def- same32 ((a f64) (b f64)) -> bool (fx= (fe/f32-bits a) (fe/f32-bits b)))
@@ -25,16 +50,16 @@
 ;; 1 delay line, 1 frame step, 1 block step (B=4, guarded accumulator), and 1 control step (P=3).
 (def- rich-program ((partial-bank bool)) -> sc/Program
   (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-         (regs (list (ir/make-region "pr" (ir/EF32) 2 16 (ir/KParam) "")
-                     (ir/make-region "tb" (ir/EF32) 6 16 (ir/KTable) "")
-                     (ir/make-region "ba" (ir/EF32) 5 16 (ir/KBank) "")
-                     (ir/make-region "bt" (ir/EF32) 5 16 (ir/KBank) "")
-                     (ir/make-region "bp" (ir/EF32) 5 16 (ir/KBank) "")
-                     (ir/make-region "bs" (ir/EF32) 5 16 (ir/KStage) "")
-                     (ir/make-region "dl" (ir/EF32) 4 16 (ir/KState) "n0")
-                     (ir/make-region "st0" (ir/EF32) 2 16 (ir/KState) "n0")
-                     (ir/make-region "blk_acc" (ir/EF32) 1 16 (ir/KState) "nb")
-                     (ir/make-region "ctl_cnt" (ir/EI32) 1 16 (ir/KState) "nc")))
+         (regs (list (reg "pr" (ir/EF32) 2 (ir/KParam) "")
+                     (reg "tb" (ir/EF32) 6 (ir/KTable) "")
+                     (reg "ba" (ir/EF32) 5 (ir/KBank) "")
+                     (reg "bt" (ir/EF32) 5 (ir/KBank) "")
+                     (reg "bp" (ir/EF32) 5 (ir/KBank) "")
+                     (reg "bs" (ir/EF32) 5 (ir/KStage) "")
+                     (reg "dl" (ir/EF32) 4 (ir/KState) "n0")
+                     (reg "st0" (ir/EF32) 2 (ir/KState) "n0")
+                     (reg "blk_acc" (ir/EF32) 1 (ir/KState) "nb")
+                     (reg "ctl_cnt" (ir/EI32) 1 (ir/KState) "nc")))
          ;; Frame step: reads delay(2) before write, mixes with in0 * param[0] + bank_active[phys(0)] + table[4].
          (s0 (ir/make-step "n0" (ir/SKFrame) 1 1
                            (list (ir/SLet "d" f32 (ir/XDelayRead "dl" (ir/XInt i32 2)))
@@ -72,14 +97,6 @@
          (resets (list (sc/make-resetinit "st0" (list (ev/VF 0.125) (ev/VF 0.25))))))
     (sc/program-build k 2 params tables banks delays sws ows resets nil nil)))
 
-;; Preserve the original layout while mutating a declaration for validation.
-(def- with-layout ((p sc/Program) (k ir/Kernel) (ps (list sc/ParamSpec)) (bs (list sc/BankSpec))
-                   (wires (list (list sc/Wire))) (out str)) -> sc/Program
-  (sc/make-program k (sc/program-layout p) 0 ps (sc/program-tables p) bs (sc/program-delays p)
-    wires (sc/program-out-wires p) (sc/program-resets p) (sc/program-consts p) nil
-    (sc/program-io-in p) out (sc/program-ring p) (sc/program-event-stage p)
-    (sc/program-stats p) (sc/program-sched p) (sc/program-block-bufs p)))
-
 ;; Group 1: program-violations accepts valid programs and catches invalid declarations.
 (def- t-validation () -> bool
   (let* ((gm-f (gk/gain-mix-program "gm_f" t))
@@ -87,36 +104,30 @@
          (rp (rich-program t))
          (k0 (sc/program-kernel rp))
          ;; Parameter whose endpoint 1 - 2^-26 rounds to 1.0f and fails stab-limit 1.0 (section 5.5).
-         (bad-stab-p (with-layout rp k0
-                       (list (sc/make-paramspec 0 "g0" "pr" 0 -2.0 2.0 1.0 t 0.0)
-                             (sc/make-paramspec 1 "pole" "pr" 1 -0.5 (f64- 1.0 1.4901161193847656e-8) 0.0 t 1.0)) (sc/program-banks rp) (sc/program-step-wires rp) (sc/program-io-out rp)))
+         (bad-stab-p (variant-of rp k0 (list (sc/make-paramspec 0 "g0" "pr" 0 -2.0 2.0 1.0 t 0.0)
+                             (sc/make-paramspec 1 "pole" "pr" 1 -0.5 (f64- 1.0 1.4901161193847656e-8) 0.0 t 1.0)) (sc/program-banks rp) (sc/program-step-wires rp)))
          ;; Unstable default bank (a2 = 1.0 fails |a2| < 1 - margin).
-         (bad-bank (with-layout rp k0
-                       (sc/program-params rp) (list (sc/make-bankspec 0 "eq" "ba" "bt" "bp" "bs" 5 5 t 100.0 0.001 t
-                                             (list 4 3 2 1 0) (list 1.0 0.0 0.0 0.0 1.0) (list "st0") 0 0)) (sc/program-step-wires rp) (sc/program-io-out rp)))
+         (bad-bank (variant-of rp k0 (sc/program-params rp) (list (sc/make-bankspec 0 "eq" "ba" "bt" "bp" "bs" 5 5 t 100.0 0.001 t
+                                             (list 4 3 2 1 0) (list 1.0 0.0 0.0 0.0 1.0) (list "st0") 0 0)) (sc/program-step-wires rp)))
          ;; Non-topological wire (step 0 reading step 0's output).
-         (bad-wire (with-layout rp k0
-                       (sc/program-params rp) (sc/program-banks rp) (list (list (sc/WireOut 0 0)) (list (sc/WireOut 0 0)) nil) (sc/program-io-out rp)))
+         (bad-wire (variant-of rp k0 (sc/program-params rp) (sc/program-banks rp) (list (list (sc/WireOut 0 0)) (list (sc/WireOut 0 0)) nil)))
          ;; Negative and +Inf stab-limit must be rejected by param-violations.
-         (bad-negsl (with-layout rp k0
-                       (list (sc/make-paramspec 0 "g0" "pr" 0 -2.0 2.0 1.0 t -1.0)
-                            (sc/make-paramspec 1 "pole" "pr" 1 -0.99 0.99 0.5 t 1.0)) (sc/program-banks rp) (sc/program-step-wires rp) (sc/program-io-out rp)))
-         (bad-infsl (with-layout rp k0
-                       (list (sc/make-paramspec 0 "g0" "pr" 0 -2.0 2.0 1.0 t (f64/ 1.0 0.0))
-                            (sc/make-paramspec 1 "pole" "pr" 1 -0.99 0.99 0.5 t 1.0)) (sc/program-banks rp) (sc/program-step-wires rp) (sc/program-io-out rp)))
+         (bad-negsl (variant-of rp k0 (list (sc/make-paramspec 0 "g0" "pr" 0 -2.0 2.0 1.0 t -1.0)
+                            (sc/make-paramspec 1 "pole" "pr" 1 -0.99 0.99 0.5 t 1.0)) (sc/program-banks rp) (sc/program-step-wires rp)))
+         (bad-infsl (variant-of rp k0 (list (sc/make-paramspec 0 "g0" "pr" 0 -2.0 2.0 1.0 t (f64/ 1.0 0.0))
+                            (sc/make-paramspec 1 "pole" "pr" 1 -0.99 0.99 0.5 t 1.0)) (sc/program-banks rp) (sc/program-step-wires rp)))
          ;; Zero max_frames (negative fixture of section 8.2).
-         (bad-mf (with-layout rp (ir/make-kernel "bad" 0 1 1 (list 48000) 4 8 4 nil 1000
-                                                  (ir/kernel-regions k0) (ir/kernel-steps k0))
-                       (sc/program-params rp) (sc/program-banks rp) (sc/program-step-wires rp) (sc/program-io-out rp))))
+         (bad-mf (variant-of rp (ir/make-kernel "bad" 0 1 1 (list 48000) 4 8 4 nil 1000
+                                                  (ir/kernel-regions k0) (ir/kernel-steps k0)) (sc/program-params rp) (sc/program-banks rp) (sc/program-step-wires rp))))
     (and (null (sc/program-violations gm-f))
          (null (sc/program-violations gm-u))
          (null (sc/program-violations rp))
-         (not (null (sc/program-violations bad-stab-p)))
-         (not (null (sc/program-violations bad-negsl)))
-         (not (null (sc/program-violations bad-infsl)))
-         (not (null (sc/program-violations bad-bank)))
-         (not (null (sc/program-violations bad-wire)))
-         (not (null (sc/program-violations bad-mf))))))
+         (badp bad-stab-p)
+         (badp bad-negsl)
+         (badp bad-infsl)
+         (badp bad-bank)
+         (badp bad-wire)
+         (badp bad-mf))))
 
 ;; Group 2: init (incl. rejected re-init preserving prior state), param_set, table_set, bank_set, position,
 ;; frames=0, and atomic rejections.
@@ -246,7 +257,7 @@
          (not (null st0-r3))
          (same32 (match (vec-ref st0-r3 1) ((ev/VF x) x) (_ 0.0)) 0.25))))
 
-;; Slice elements [lo, hi) of a list.
+;; Run a sequence of split frame counts over `inp`, concatenating outputs.
 (def- run-splits ((p sc/Program) (st sc/SchedState) (inp (list f64)) (off i64) (cs (list i64)) (acc (list f64)))
     -> (pair sc/SchedState (list f64))
   (if (null cs) (cons st acc)
@@ -288,18 +299,6 @@
 (def- wire-ins ((i i64) (n i64) (acc (list sc/Wire))) -> (list sc/Wire)
   (if (fx>= i n) (reverse acc) (wire-ins (fx+ i 1) n (cons (sc/WireIn i) acc))))
 
-;; Small single-step kernel for recurrence and event-kind validation.
-(def- bare-step ((nm str) (n i64) (inputs (list sc/Wire)) (co i64) (work i64) (kind ir/StepKind)
-                 (rs (list ir/Region)) (body (list ir/Stmt))) -> sc/Program
-  (let ((ci (len inputs)))
-    (sc/program-build
-      (ir/make-kernel nm n ci co (list 48000) 4 4 2 nil work rs (list (ir/make-step "n" kind ci co body)))
-      0 nil nil nil nil (list inputs) (if (fx= co 0) nil (list (sc/WireOut 0 0))) nil nil nil)))
-
-;; A mono frame program with the recurrence-test layout and limits.
-(def- frame1 ((nm str) (rs (list ir/Region)) (body (list ir/Stmt))) -> sc/Program
-  (bare-step nm 8 (list (sc/WireIn 0)) 1 20000 (ir/SKFrame) rs body))
-
 ;; Group 5: review regressions covering program-derived work ceilings, exact f32 initializers, counter bounds,
 ;; aliased template/block storage, unsupported SKEvent/custom events, recurrence guards (self-loop, cross-region,
 ;; conditional write, 3-iteration loop chain, state BitsIF) + finite recovery, and 64-bit stats.
@@ -310,21 +309,21 @@
          ;; 1. Large partial bank (1024 coeffs) and 64-ch kernel must fail tight ceiling under derived costs.
          (k-64 (ir/make-kernel "ch64" 16 64 64 (list 48000) 4 4 2 nil 1000 nil nil))
          (p-64 (sc/program-build k-64 0 nil nil nil nil nil (wire-ins 0 64 nil) nil nil nil))
-         (bregs (list (ir/make-region "ba" (ir/EF32) 1024 16 (ir/KBank) "")
-                      (ir/make-region "bt" (ir/EF32) 1024 16 (ir/KBank) "")
-                      (ir/make-region "bp" (ir/EF32) 1024 16 (ir/KBank) "")
-                      (ir/make-region "bs" (ir/EF32) 1024 16 (ir/KStage) "")))
+         (bregs (list (reg "ba" (ir/EF32) 1024 (ir/KBank) "")
+                      (reg "bt" (ir/EF32) 1024 (ir/KBank) "")
+                      (reg "bp" (ir/EF32) 1024 (ir/KBank) "")
+                      (reg "bs" (ir/EF32) 1024 (ir/KStage) "")))
          (k-bk (ir/make-kernel "bigbk" 1 0 0 (list 48000) 4 2 2 nil 1000 bregs nil))
          (p-bk (sc/program-build k-bk 0 nil nil
                  (list (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 1024 1 t 10.0 0.0 nil (iota 0 1024 nil)
                                          (rep-f 1024 0.0 nil) nil 0 0))
                  nil nil nil nil nil nil))
          ;; 1b. Bank with large 65536-f32 state-region reset (262144 bytes) must fail tight ceiling 1000!
-         (rregs (list (ir/make-region "ba" (ir/EF32) 5 16 (ir/KBank) "")
-                      (ir/make-region "bt" (ir/EF32) 5 16 (ir/KBank) "")
-                      (ir/make-region "bp" (ir/EF32) 5 16 (ir/KBank) "")
-                      (ir/make-region "bs" (ir/EF32) 5 16 (ir/KStage) "")
-                      (ir/make-region "bigst" (ir/EF32) 65536 16 (ir/KState) "flt")))
+         (rregs (list (reg "ba" (ir/EF32) 5 (ir/KBank) "")
+                      (reg "bt" (ir/EF32) 5 (ir/KBank) "")
+                      (reg "bp" (ir/EF32) 5 (ir/KBank) "")
+                      (reg "bs" (ir/EF32) 5 (ir/KStage) "")
+                      (reg "bigst" (ir/EF32) 65536 (ir/KState) "flt")))
          (k-bkr (ir/make-kernel "bigrst" 1 0 0 (list 48000) 4 6 6 nil 1000 rregs nil))
          (p-bkr (sc/program-build k-bkr 0 nil nil
                   (list (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 5 5 t 10.0 0.001 t (list 0 1 2 3 4)
@@ -332,8 +331,8 @@
                   nil nil nil nil nil nil))
          ;; 2. Exact f32 check rejects non-f32 0.1 and f32-overflowing 1e39 in EF32 ResetInit / ConstInit.
          (k-rc (ir/make-kernel "rc" 4 0 0 (list 48000) 4 4 2 nil 10000
-                 (list (ir/make-region "s" (ir/EF32) 1 16 (ir/KState) "n")
-                       (ir/make-region "c" (ir/EF32) 1 16 (ir/KConst) "")) nil))
+                 (list (reg "s" (ir/EF32) 1 (ir/KState) "n")
+                       (reg "c" (ir/EF32) 1 (ir/KConst) "")) nil))
          (bad-r01 (sc/program-build k-rc 0 nil nil nil nil nil nil
                     (list (sc/make-resetinit "s" (list (ev/VF 0.1))))
                     (list (sc/make-constinit "c" (list (ev/VF 1.0)))) nil))
@@ -347,8 +346,7 @@
          (bad-per2 (bare-step "bp2" 4 nil 0 10000 (ir/SKControl 4294967296) nil nil))
          (bad-evst (bare-step "bev" 4 nil 0 10000 (ir/SKEvent) nil nil))
          ;; 4. Aliased io-in == io-out and aliased block buffers rejected.
-         (bad-io (with-layout rp k0
-                       (sc/program-params rp) (sc/program-banks rp) (sc/program-step-wires rp) (sc/program-io-in rp)))
+         (bad-io (variant rp k0 (sc/program-params rp) (sc/program-banks rp) (sc/program-step-wires rp) (sc/program-io-in rp) (sc/program-block-bufs rp)))
          (k-2b (ir/make-kernel "b2" 8 1 0 (list 48000) 4 4 2 nil 20000 nil
                  (list (ir/make-step "n" (ir/SKBlock 4) 2 0 nil))))
          (p-2b (sc/program-build k-2b 0 nil nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 0))) nil nil nil nil))
@@ -357,64 +355,52 @@
                    (sc/program-ring p-2b) (sc/program-event-stage p-2b) (sc/program-stats p-2b)
                    (sc/program-sched p-2b) (list (cons 0 (list "_adsp_blk_0_0" "_adsp_blk_0_0")))))
          ;; 5. Recurrence guards: unguarded self-loop, cross-region cycle, conditional write, and state BitsIF rejected.
-         (bad-cyc (frame1 "ug1"
-                  (list (ir/make-region "s" (ir/EF32) 1 16 (ir/KState) "n"))
-                (list (ir/SLet "u" f32 (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "s" (ir/IConst 0)) (ir/XIn 0)))
-                (ir/SStore f32 "s" (ir/IConst 0) (ir/XVar "u"))
-                (ir/SOut 0 (ir/XVar "u")))))
-         (bad-xcyc (frame1 "ug2"
-                  (list (ir/make-region "a" (ir/EF32) 1 16 (ir/KState) "n")
-                   (ir/make-region "b" (ir/EF32) 1 16 (ir/KState) "n"))
-                (list (ir/SLet "av" f32 (ir/XLoad f32 "a" (ir/IConst 0)))
-                (ir/SLet "bv" f32 (ir/XLoad f32 "b" (ir/IConst 0)))
-                (ir/SStore f32 "a" (ir/IConst 0) (ir/XFBin (ir/FAdd) f32 (ir/XVar "bv") (ir/XIn 0)))
-                (ir/SStore f32 "b" (ir/IConst 0) (ir/XVar "av"))
-                (ir/SOut 0 (ir/XVar "av")))))
-         (bad-bif (bare-step "ug3" 8 nil 1 20000 (ir/SKFrame)
-                  (list (ir/make-region "si" (ir/EI32) 1 16 (ir/KState) "n"))
-                (list (ir/SOut 0 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XLoad i32 "si" (ir/IConst 0)))))))
-         (bad-cond (frame1 "ug4"
-                  (list (ir/make-region "s" (ir/EF32) 1 16 (ir/KState) "n"))
-                (list (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XF32 0) (ir/XIn 0))
-                (list (ir/SStore f32 "s" (ir/IConst 0) (ir/XIn 0))) nil)
-                (ir/SOut 0 (ir/XLoad f32 "s" (ir/IConst 0))))))
-         (bad-loop3 (bare-step "ug5" 8 nil 1 20000 (ir/SKFrame)
-                  (list (ir/make-region "s" (ir/EF32) 1 16 (ir/KState) "n"))
-                (list (ir/SLet "a" f32 (ir/XF32 0)) (ir/SLet "b" f32 (ir/XF32 0)) (ir/SLet "c" f32 (ir/XF32 0))
-                (ir/SFor "i" 3
-                  (list (ir/SSet "a" (ir/XVar "b")) (ir/SSet "b" (ir/XVar "c"))
-                        (ir/SSet "c" (ir/XLoad f32 "s" (ir/IConst 0)))))
-                (ir/SStore f32 "s" (ir/IConst 0) (ir/XFBin (ir/FMul) f32 (ir/XVar "a") (ir/XF32 1073741824)))
-                (ir/SOut 0 (ir/XVar "a")))))
+         (bad-cyc (frame "ug1" 1 (list (reg "s" (ir/EF32) 1 (ir/KState) "n")) (list (ir/SLet "u" f32 (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "s" (ir/IConst 0)) (ir/XIn 0)))
+                                    (ir/SStore f32 "s" (ir/IConst 0) (ir/XVar "u"))
+                                    (ir/SOut 0 (ir/XVar "u")))))
+         (bad-xcyc (frame "ug2" 1 (list (reg "a" (ir/EF32) 1 (ir/KState) "n")
+                             (reg "b" (ir/EF32) 1 (ir/KState) "n")) (list (ir/SLet "av" f32 (ir/XLoad f32 "a" (ir/IConst 0)))
+                                     (ir/SLet "bv" f32 (ir/XLoad f32 "b" (ir/IConst 0)))
+                                     (ir/SStore f32 "a" (ir/IConst 0) (ir/XFBin (ir/FAdd) f32 (ir/XVar "bv") (ir/XIn 0)))
+                                     (ir/SStore f32 "b" (ir/IConst 0) (ir/XVar "av"))
+                                     (ir/SOut 0 (ir/XVar "av")))))
+         (bad-bif (frame "ug3" 0 (list (reg "si" (ir/EI32) 1 (ir/KState) "n")) (list (ir/SOut 0 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XLoad i32 "si" (ir/IConst 0)))))))
+         (bad-cond (frame "ug4" 1 (list (reg "s" (ir/EF32) 1 (ir/KState) "n")) (list (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XF32 0) (ir/XIn 0))
+                                       (list (ir/SStore f32 "s" (ir/IConst 0) (ir/XIn 0))) nil)
+                                     (ir/SOut 0 (ir/XLoad f32 "s" (ir/IConst 0))))))
+         (bad-loop3 (frame "ug5" 0 (list (reg "s" (ir/EF32) 1 (ir/KState) "n")) (list (ir/SLet "a" f32 (ir/XF32 0)) (ir/SLet "b" f32 (ir/XF32 0)) (ir/SLet "c" f32 (ir/XF32 0))
+                                      (ir/SFor "i" 3
+                                        (list (ir/SSet "a" (ir/XVar "b")) (ir/SSet "b" (ir/XVar "c"))
+                                              (ir/SSet "c" (ir/XLoad f32 "s" (ir/IConst 0)))))
+                                      (ir/SStore f32 "s" (ir/IConst 0) (ir/XFBin (ir/FMul) f32 (ir/XVar "a") (ir/XF32 1073741824)))
+                                      (ir/SOut 0 (ir/XVar "a")))))
          ;; 6. Independent finite recovery test on a guarded accumulator: +Inf resets to 0.0, next 0.5 outputs 0.5!
-         (ok-rec (frame1 "grec"
-                  (list (ir/make-region "s" (ir/EF32) 1 16 (ir/KState) "n"))
-                (list (ir/SLet "u" f32 (ir/XGuard f32 (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "s" (ir/IConst 0)) (ir/XIn 0))
-                (ir/XF32 0)))
-                (ir/SStore f32 "s" (ir/IConst 0) (ir/XVar "u"))
-                (ir/SOut 0 (ir/XVar "u")))))
+         (ok-rec (frame "grec" 1 (list (reg "s" (ir/EF32) 1 (ir/KState) "n")) (list (ir/SLet "u" f32 (ir/XGuard f32 (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "s" (ir/IConst 0)) (ir/XIn 0))
+                                                               (ir/XF32 0)))
+                                   (ir/SStore f32 "s" (ir/IConst 0) (ir/XVar "u"))
+                                   (ir/SOut 0 (ir/XVar "u")))))
          (rec-st0 (start ok-rec 48000))
          (rec-out (channel (mono ok-rec rec-st0 (list (f64/ 1.0 0.0) 0.5 0.25) 3) 0))
          ;; 7. 64-bit stats wrap test: seed STAT-REJECTED-CALLS to 2^60 - 1, trigger 1 rejection -> 2^60 (not -2^60!).
          (st-big (sc/schedstate-with-stats (start rp 48000)
                    (vec 1152921504606846975 0 0 0 0)))
          (st-big2 (sc/schedout-state (sc/sched-process rp st-big nil 99))))
-    (and (not (null (sc/program-violations p-64)))
-         (not (null (sc/program-violations p-bk)))
-         (not (null (sc/program-violations p-bkr)))
-         (not (null (sc/program-violations bad-r01)))
-         (not (null (sc/program-violations bad-rinf)))
-         (not (null (sc/program-violations bad-c01)))
-         (not (null (sc/program-violations bad-per1)))
-         (not (null (sc/program-violations bad-per2)))
-         (not (null (sc/program-violations bad-evst)))
-         (not (null (sc/program-violations bad-io)))
-         (not (null (sc/program-violations bad-bb)))
-         (any-has (sc/program-violations bad-cyc) "unguarded write to cyclic float state")
-         (any-has (sc/program-violations bad-xcyc) "unguarded write to cyclic float state")
-         (any-has (sc/program-violations bad-bif) "state-dependent BitsIF")
-         (any-has (sc/program-violations bad-cond) "unguarded write to cyclic float state")
-         (any-has (sc/program-violations bad-loop3) "unguarded write to cyclic float state")
+    (and (badp p-64)
+         (badp p-bk)
+         (badp p-bkr)
+         (badp bad-r01)
+         (badp bad-rinf)
+         (badp bad-c01)
+         (badp bad-per1)
+         (badp bad-per2)
+         (badp bad-evst)
+         (badp bad-io)
+         (badp bad-bb)
+         (viol-has bad-cyc "unguarded write to cyclic float state")
+         (viol-has bad-xcyc "unguarded write to cyclic float state")
+         (viol-has bad-bif "state-dependent BitsIF")
+         (viol-has bad-cond "unguarded write to cyclic float state")
+         (viol-has bad-loop3 "unguarded write to cyclic float state")
          (null (sc/program-violations ok-rec))
          (same32-list rec-out (list 0.0 0.5 0.75))
          (= (vec-ref (sc/schedstate-stats st-big2) (sc/STAT-REJECTED-CALLS)) 1152921504606846976))))
@@ -422,54 +408,50 @@
 ;; Group 6: adversarial recurrence-guard bypass regressions (KScratch cycle/BitsIF laundering and SLet/XSelect BitsFI).
 (def- t-guard-bypasses () -> bool
   (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-         (sc-cyc (frame1 "gb1"
-                  (list (ir/make-region "s" (ir/EF32) 1 16 (ir/KState) "n")
-                   (ir/make-region "tmp" (ir/EF32) 1 16 (ir/KScratch) "n"))
-                (list (ir/SStore f32 "tmp" (ir/IConst 0)
-                (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "s" (ir/IConst 0)) (ir/XIn 0)))
-                (ir/SStore f32 "s" (ir/IConst 0) (ir/XLoad f32 "tmp" (ir/IConst 0)))
-                (ir/SOut 0 (ir/XLoad f32 "s" (ir/IConst 0))))))
-         (sc-bif (bare-step "gb2" 8 nil 1 20000 (ir/SKFrame)
-                  (list (ir/make-region "si" (ir/EI32) 1 16 (ir/KState) "n")
-                   (ir/make-region "ti" (ir/EI32) 1 16 (ir/KScratch) "n"))
-                (list (ir/SStore i32 "ti" (ir/IConst 0) (ir/XLoad i32 "si" (ir/IConst 0)))
-                (ir/SOut 0 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XLoad i32 "ti" (ir/IConst 0)))))))
-         (let-bfi (frame1 "gb3"
-                  (list (ir/make-region "si" (ir/EI32) 1 16 (ir/KState) "n"))
-                (list (ir/SLet "f" f32
-                (ir/XFBin (ir/FAdd) f32
-                  (ir/XGuard f32
-                    (ir/XCvt (ir/BitsIF) i32 f32 (ir/XLoad i32 "si" (ir/IConst 0)))
-                    (ir/XF32 0))
-                  (ir/XIn 0)))
-                (ir/SLet "b" i32 (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "f"))))
-                (ir/SStore i32 "si" (ir/IConst 0) (ir/XVar "b"))
-                (ir/SOut 0 (ir/XVar "f")))))
-         (ok-bfi (frame1 "gb4"
-                  (list (ir/make-region "si" (ir/EI32) 1 16 (ir/KState) "n"))
-                (list (ir/SLet "f" f32
-                (ir/XGuard f32
-                  (ir/XFBin (ir/FAdd) f32
-                    (ir/XGuard f32
-                      (ir/XCvt (ir/BitsIF) i32 f32 (ir/XLoad i32 "si" (ir/IConst 0)))
-                      (ir/XF32 0))
-                    (ir/XIn 0))
-                  (ir/XF32 0)))
-                (ir/SLet "b" i32 (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "f"))))
-                (ir/SStore i32 "si" (ir/IConst 0) (ir/XVar "b"))
-                (ir/SOut 0 (ir/XVar "f"))))))
-    (and (any-has (sc/program-violations sc-cyc) "unguarded write to cyclic float state")
-         (any-has (sc/program-violations sc-bif) "state-dependent BitsIF")
-         (any-has (sc/program-violations let-bfi) "unguarded write to cyclic float state")
+         (sc-cyc (frame "gb1" 1 (list (reg "s" (ir/EF32) 1 (ir/KState) "n")
+                           (reg "tmp" (ir/EF32) 1 (ir/KScratch) "n")) (list (ir/SStore f32 "tmp" (ir/IConst 0)
+                                     (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "s" (ir/IConst 0)) (ir/XIn 0)))
+                                   (ir/SStore f32 "s" (ir/IConst 0) (ir/XLoad f32 "tmp" (ir/IConst 0)))
+                                   (ir/SOut 0 (ir/XLoad f32 "s" (ir/IConst 0))))))
+         (sc-bif (frame "gb2" 0 (list (reg "si" (ir/EI32) 1 (ir/KState) "n")
+                           (reg "ti" (ir/EI32) 1 (ir/KScratch) "n")) (list (ir/SStore i32 "ti" (ir/IConst 0) (ir/XLoad i32 "si" (ir/IConst 0)))
+                                   (ir/SOut 0 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XLoad i32 "ti" (ir/IConst 0)))))))
+         (let-bfi (frame "gb3" 1 (list (reg "si" (ir/EI32) 1 (ir/KState) "n")) (list (ir/SLet "f" f32
+                                      (ir/XFBin (ir/FAdd) f32
+                                        (ir/XGuard f32
+                                          (ir/XCvt (ir/BitsIF) i32 f32 (ir/XLoad i32 "si" (ir/IConst 0)))
+                                          (ir/XF32 0))
+                                        (ir/XIn 0)))
+                                    (ir/SLet "b" i32 (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "f"))))
+                                    (ir/SStore i32 "si" (ir/IConst 0) (ir/XVar "b"))
+                                    (ir/SOut 0 (ir/XVar "f")))))
+         (ok-bfi (frame "gb4" 1 (list (reg "si" (ir/EI32) 1 (ir/KState) "n")) (list (ir/SLet "f" f32
+                                     (ir/XGuard f32
+                                       (ir/XFBin (ir/FAdd) f32
+                                         (ir/XGuard f32
+                                           (ir/XCvt (ir/BitsIF) i32 f32 (ir/XLoad i32 "si" (ir/IConst 0)))
+                                           (ir/XF32 0))
+                                         (ir/XIn 0))
+                                       (ir/XF32 0)))
+                                   (ir/SLet "b" i32 (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "f"))))
+                                   (ir/SStore i32 "si" (ir/IConst 0) (ir/XVar "b"))
+                                   (ir/SOut 0 (ir/XVar "f"))))))
+    (and (viol-has sc-cyc "unguarded write to cyclic float state")
+         (viol-has sc-bif "state-dependent BitsIF")
+         (viol-has let-bfi "unguarded write to cyclic float state")
          (null (sc/program-violations ok-bfi)))))
+
+;; A mono frame program with the recurrence-test layout and limits.
+(def- frame1 ((nm str) (rs (list ir/Region)) (ss (list ir/Stmt))) -> sc/Program
+  (frame nm 1 rs ss))
 
 ;; Group 7: a loop-indexed scratch sweep rewrites one element per iteration, so a read ahead of the sweep sees
 ;; earlier values (s := 15 * (s + in) through tmp; state bits reaching BitsIF); XHadd, XIdx, and persistent integer
 ;; words (same-invocation and cross-invocation) carry raw float bits.
 (def- t-guard-bypasses-2 () -> bool
   (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
-         (fr (list (ir/make-region "s" (ir/EF32) 1 16 (ir/KState) "n")
-                   (ir/make-region "tmp" (ir/EF32) 16 16 (ir/KScratch) "n")))
+         (fr (list (reg "s" (ir/EF32) 1 (ir/KState) "n")
+                   (reg "tmp" (ir/EF32) 16 (ir/KScratch) "n")))
          (fill (ir/SFor "i" 16 (list (ir/SStore f32 "tmp" (ir/IVar "i")
                                        (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "s" (ir/IConst 0)) (ir/XIn 0))))))
          (rd (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XLoad f32 "tmp" (ir/IConst 15)))))
@@ -483,7 +465,7 @@
                                      (ir/SFor "j" 4 (list (ir/SStore v4 "tmp" (ir/IMulc 4 (ir/IVar "j")) (ir/XSplat v4 (ir/XF32 0)))
                                                           rd))
                                      (ir/SStore f32 "s" (ir/IConst 0) (ir/XVar "acc")) (ir/SOut 0 (ir/XVar "acc")))))
-         (ir2 (list (ir/make-region "si" (ir/EI32) 1 16 (ir/KState) "n") (ir/make-region "ti" (ir/EI32) 16 16 (ir/KScratch) "n")))
+         (ir2 (list (reg "si" (ir/EI32) 1 (ir/KState) "n") (reg "ti" (ir/EI32) 16 (ir/KScratch) "n")))
          (bif (frame1 "gb7" ir2
                 (list (ir/SFor "i" 16 (list (ir/SStore i32 "ti" (ir/IVar "i") (ir/XLoad i32 "si" (ir/IConst 0)))))
                       (ir/SLet "a" i32 (ir/XInt i32 0))
@@ -499,7 +481,7 @@
          (idx (frame1 "gb9" ir2 (list f-let (ir/SLet "b" i32 enc)
                                       (ir/SStore i32 "si" (ir/IConst 0) (ir/XIdx (ir/IClamp -2147483648 2147483647 (ir/IVar "b"))))
                                       (ir/SOut 0 (ir/XVar "f")))))
-         (pr2 (list (ir/make-region "sa" (ir/EI32) 1 16 (ir/KState) "n") (ir/make-region "sb" (ir/EI32) 1 16 (ir/KState) "n")))
+         (pr2 (list (reg "sa" (ir/EI32) 1 (ir/KState) "n") (reg "sb" (ir/EI32) 1 (ir/KState) "n")))
          (in-mul (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XF32 2122317824)))
          (sa-raw (ir/SStore i32 "sa" (ir/IConst 0) (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 in-mul))))
          (sa-ok (ir/SStore i32 "sa" (ir/IConst 0)
@@ -509,20 +491,20 @@
          (p-same (frame1 "gb10" pr2 (list sa-raw sb-cp (ir/SOut 0 (ir/XF32 0)))))
          (p-cross (frame1 "gb11" pr2 (list sb-cp sa-raw (ir/SOut 0 (ir/XF32 0)))))
          (p-ok (frame1 "gb12" pr2 (list sa-ok sb-cp (ir/SOut 0 (ir/XF32 0))))))
-    (and (any-has (sc/program-violations (funcall sweep w1 nil)) "unguarded write to cyclic float state")
+    (and (viol-has (funcall sweep w1 nil) "unguarded write to cyclic float state")
          (null (sc/program-violations (funcall sweep w1 t)))
-         (any-has (sc/program-violations vec) "unguarded write to cyclic float state")
-         (any-has (sc/program-violations bif) "state-dependent BitsIF")
-         (any-has (sc/program-violations hadd) "unguarded write to cyclic float state")
-         (any-has (sc/program-violations idx) "unguarded write to cyclic float state")
-         (any-has (sc/program-violations p-same) "unguarded write to cyclic float state")
-         (any-has (sc/program-violations p-cross) "unguarded write to cyclic float state")
+         (viol-has vec "unguarded write to cyclic float state")
+         (viol-has bif "state-dependent BitsIF")
+         (viol-has hadd "unguarded write to cyclic float state")
+         (viol-has idx "unguarded write to cyclic float state")
+         (viol-has p-same "unguarded write to cyclic float state")
+         (viol-has p-cross "unguarded write to cyclic float state")
          (null (sc/program-violations p-ok)))))
 
 ;; Group 8: partial bank unit validation rejects 61-bit base + unit-size wraparound past bank size.
 (def- t-bank-wrap-guard () -> bool
   (let* ((k (ir/make-kernel "bw" 8 1 1 (list 48000) 4 16 8 nil 20000
-                            (list (ir/make-region "bk" (ir/EF32) 4 16 (ir/KBank) "n"))
+                            (list (reg "bk" (ir/EF32) 4 (ir/KBank) "n"))
                             (list (ir/make-step "n" (ir/SKFrame) 1 1 (list (ir/SOut 0 (ir/XIn 0)))))))
          (bs (sc/make-bankspec 0 "bk" "ba" "bt" "bp" "bs" 1152921504606846975 4 t 10.0 0.0 nil nil nil nil 0 0))
          (p (sc/program-build k 0 nil nil (list bs) nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))

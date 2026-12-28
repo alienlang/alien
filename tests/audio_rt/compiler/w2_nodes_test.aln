@@ -1,20 +1,6 @@
-;;; tests/audio_rt/compiler/w2_nodes_test.aln -- pure tests of all nine Wave 2 synthesis and dynamics nodes
-;;; (audio_rt.nodes_synth, audio_rt.nodes_dyn, audio_rt.kernels_w2: W3 64-voice synth & W6 lookahead comp+lim).
-;;; Verifies DSP accuracy, overflow/NaN/Inf safety, DAG path-latency propagation, and C11 + audited wasm32:
-;;; - PolyBLEP saw, square (incl. exact `0.5 - 2^-25` edge regression), and piecewise-linear triangle;
-;;; - PolySine non-cardinal accuracy (`pi/6`, `pi/4`, `5*pi/6`, `7*pi/4`, fold boundary) < 2e-6;
-;;; - Xorshift32 exact Marsaglia sequence, unsigned seed `2463534242`, and `2^32` rejection;
-;;; - ADSR 4-stage trajectory, `sus = 0.0` / `sus = 1.0`, and re-trigger during release;
-;;; - Waveshaper odd symmetry, saturation, and NaN/+Inf/-Inf handling;
-;;; - Standalone NComp exact `ratio = 1.0` bypass, true dB-domain 4:1 compression (`20 dB over -> +5 dB`),
-;;;   makeup gain, and `1e37` finite-overflow NaN freedom;
-;;; - Standalone NLimiter lookahead peak-hold on isolated & asymmetric `(2.0, 0.5)` stereo transient with
-;;;   `rel = 0.0` yielding exact linked `(0.95, 0.2375)` without hard clipping;
-;;; - NMeter binary64 overflow-free `1e30` RMS and exact `10000 -> 5000` peak decay;
-;;; - W3 64-voice independent polyphony driven by `audio_rt.voice_alloc/va-pick-voice`;
-;;; - W6 exact `0.95` ceiling on fault block AND Section 5.5 recovery oracle vs clean control run;
-;;; - DAG latency: serial (32), parallel (16), unused lookahead (0), and unequal `NMix`/multi-channel `NGain`/output rejections.
-;;; Runs under --caps none --strict-types; prints 0 on pass.
+;;; Pure Wave 2 synthesis and dynamics checks (nodes_synth, nodes_dyn, kernels_w2): oscillator
+;;; and envelope accuracy, overflow safety, compressor and limiter exactness, 64-voice
+;;; polyphony, fault recovery, DAG latency, and C11 with audited wasm32.
 
 (import result :as res)
 (import audio_rt.f32_exact :as fe)
@@ -29,6 +15,30 @@
 (import compiler.backend_helpers :only (emits-c11 audits-wasm))
 (import audio_rt_ref_helpers :only (checked-state start-ok channel mono repeat-block))
 (import dsp.sample_helpers :only (near lists-near samples-near finite-p))
+(import compiler.check_helpers :only (bool-cases fields=))
+
+;; A graph parameter, in declaration order.
+(def- par ((id i64) (nm str) (lo f64) (hi f64) (d f64) (sl f64)) -> gr/GParam (gr/make-gparam id nm lo hi d sl))
+;; A graph node with its input ports.
+(def- nd ((id i64) (nm str) (nk gr/NodeKind) (ins (list gr/GPort))) -> gr/GNode (gr/make-gnode id nm nk ins))
+;; Output port q of node id.
+(def- pt ((id i64) (q i64)) -> gr/GPort (gr/GNodePort id q))
+;; Port 0 of nodes i up to n, the output list most of these graphs want.
+(def- node-outs ((i i64) (n i64)) -> (list gr/GPort)
+  (if (fx>= i n) nil (cons (pt i 0) (node-outs (fx+ i 1) n))))
+;; An unfused 64-frame 48 kHz graph with the usual budgets and no banks.
+(def- g64 ((nm str) (ci i64) (co i64) (ceil i64) (ps (list gr/GParam)) (ns (list gr/GNode))
+           (outs (list gr/GPort))) -> gr/Graph
+  (gr/make-graph nm 64 ci co (list 48000) 4 8 4 nil ceil ps nil ns outs))
+;; Wave 2 graphs use the same kernel limits for ordinary node fixtures.
+(def- node-graph ((nm str) (ci i64) (co i64) (ps (list gr/GParam)) (ns (list gr/GNode))
+                  (outs (list gr/GPort))) -> gr/Graph
+  (g64 nm ci co 65536 ps ns outs))
+;; State after setting one parameter, status checked.
+(def- setp ((q sc/Program) (st sc/SchedState) (id i64) (v f64)) -> sc/SchedState
+  (checked-state (sc/sched-param-set q st id v)))
+;; True when sample i sits within tol of the expected value.
+(def- at-is ((xs (list f64)) (i i64) (v f64) (tol f64)) -> bool (near (nth i xs) v tol))
 
 ;; True when every float in `xs` is finite and `|x| <= hi`.
 (def- all-bounded ((xs (list f64)) (hi f64)) -> bool
@@ -41,84 +51,56 @@
 (def- has-variation ((xs (list f64)) (v0 f64)) -> bool
   (if (null xs) nil (or (not (f64= (car xs) v0)) (has-variation (cdr xs) v0))))
 
-;; Wave 2 graphs use the same kernel limits for ordinary node fixtures.
-(def- node-graph ((name str) (ci i64) (co i64) (ps (list gr/GParam))
-                  (ns (list gr/GNode)) (outs (list gr/GPort))) -> gr/Graph
-  (gr/make-graph name 64 ci co (list 48000) 4 8 4 nil 65536 ps nil ns outs))
-
-;; 1. PolyBLEP (incl. exact `0.25 - 2^-26` square-edge regression!) + PolySine non-cardinal angles (`pi/6`, `pi/4`, `5*pi/6`, `7*pi/4`).
+;; 1. PolyBLEP, including the exact 0.25 - 2^-26 square edge, and PolySine at non-cardinal angles.
 (def- t-oscillators () -> bool
-  (let* (;; dt = 1/12 exercises 0, pi/6 (0.5), pi/3, pi/2 (1.0), 5*pi/6 (0.5), 7*pi/6 (-0.5), 11*pi/6 (-0.5)
-         (ps (list (gr/make-gparam 0 "dt12" 0.0001 0.45 0.08333333333333333 0.0)
-                   (gr/make-gparam 1 "dt8" 0.0001 0.45 0.125 0.0)
-                   ;; Exact square edge regression: dt = 0.25 - 2^-26 -> sample 2 hits ph = 0.5 - 2^-25!
-                   (gr/make-gparam 2 "dtsq" 0.0001 0.45 (f64- 0.25 1.4901161193847656e-8) 0.0)))
-         (n0 (gr/make-gnode 0 "saw" (gr/NPolyBlep 0 0) nil))
-         (n1 (gr/make-gnode 1 "sq" (gr/NPolyBlep 1 2) nil))
-         (n2 (gr/make-gnode 2 "tri" (gr/NPolyBlep 2 1) nil))
-         (n3 (gr/make-gnode 3 "sin12" (gr/NPolySine 0) nil))
-         (n4 (gr/make-gnode 4 "sin8" (gr/NPolySine 1) nil))
-         (g (node-graph "adsp_osc" 0 5 ps
-                           (list n0 n1 n2 n3 n4)
-                           (list (gr/GNodePort 0 0) (gr/GNodePort 1 0) (gr/GNodePort 2 0)
-                                 (gr/GNodePort 3 0) (gr/GNodePort 4 0))))
-         (p (must-lower g))
-         (st0 (start-ok p 48000))
-         (o (sc/sched-process p st0 nil 16))
-         (saw (channel o 0))
-         (sq (channel o 1))
-         (tri (channel o 2))
-         (s12 (channel o 3))
-         (s8 (channel o 4)))
+  (let* (;; dt=1/12 visits pi/6, pi/3, pi/2 and their mirrors; dtsq puts sample 2 on 0.5 - 2^-25.
+         (q (must-lower (node-graph "adsp_osc" 0 5
+                          (list (par 0 "dt12" 0.0001 0.45 0.08333333333333333 0.0)
+                                (par 1 "dt8" 0.0001 0.45 0.125 0.0)
+                                (par 2 "dtsq" 0.0001 0.45 (f64- 0.25 1.4901161193847656e-8) 0.0))
+                          (list (nd 0 "saw" (gr/NPolyBlep 0 0) nil) (nd 1 "sq" (gr/NPolyBlep 1 2) nil)
+                                (nd 2 "tri" (gr/NPolyBlep 2 1) nil) (nd 3 "sin12" (gr/NPolySine 0) nil)
+                                (nd 4 "sin8" (gr/NPolySine 1) nil)) (node-outs 0 5))))
+         (o (sc/sched-process q (start-ok q 48000) nil 16))
+         (saw (channel o 0)) (sq (channel o 1)) (tri (channel o 2)) (s12 (channel o 3)) (s8 (channel o 4)))
     (and (fx= (sc/schedout-status o) 0)
          (all-bounded saw 1.2) (has-variation saw (car saw))
-         ;; Square wave at sample 2 (`ph = 0.5 - 2^-25`) MUST be near 0.0 (NOT +2.0)!
-         (all-bounded sq 1.1) (near (nth 2 sq) 0.0 0.001)
-         (all-bounded tri 1.0001) (near (nth 0 tri) -1.0 0.0001) (near (nth 4 tri) 1.0 0.0001)
+         ;; The square edge sample must sit near 0, never at +2.
+         (all-bounded sq 1.1) (at-is sq 2 0.0 0.001)
+         (all-bounded tri 1.0001)
+         (bool-cases at-is (tri 0 -1.0 0.0001) (tri 4 1.0 0.0001))
          ;; PolySine cardinal and non-cardinal sample points.
          (samples-near s12 (list (cons 0 0.0) (cons 1 0.5) (cons 3 1.0) (cons 5 0.5) (cons 7 -0.5)) 0.000002)
          (samples-near s8 (list (cons 1 0.70710678) (cons 7 -0.70710678)) 0.000002)
-         (match (ew/emit-wasm p nil) ((res/Ok _) t) (_ nil)))))
+         (res/ok-p (ew/emit-wasm q nil)))))
 
-;; 2. Xorshift32 (unsigned seed 2463534242 + exact Marsaglia step 1), ADSR (4 stages, sus=1/0, retrigger in release),
-;; and Waveshaper (symmetry + NaN/+Inf/-Inf safety).
+;; 2. Xorshift32 with the unsigned Marsaglia seed, ADSR stages and retrigger, and waveshapers.
 (def- t-noise-adsr-shaper () -> bool
-  (let* ((ps (list (gr/make-gparam 0 "gate" 0.0 1.0 1.0 0.0)
-                   (gr/make-gparam 1 "atk" 0.001 1.0 0.25 0.0)
-                   (gr/make-gparam 2 "dec" 0.001 1.0 0.2 0.0)
-                   (gr/make-gparam 3 "sus" 0.0 1.0 0.6 0.0)
-                   (gr/make-gparam 4 "rel" 0.001 1.0 0.3 0.0)
-                   (gr/make-gparam 5 "drv" 0.1 10.0 2.0 0.0)))
-         ;; Unsigned 32-bit classic Marsaglia seed 2463534242 -> exact first xorshift32 step is 0x2B1F4D63 (723471715)!
-         (n0 (gr/make-gnode 0 "rng" (gr/NXorshift 2463534242) nil))
-         (n1 (gr/make-gnode 1 "env" (gr/NAdsr 0 1 2 3 4) nil))
-         (n2 (gr/make-gnode 2 "ws_s" (gr/NWaveshaper 1 5 0) (list (gr/GIn 0))))
-         (n3 (gr/make-gnode 3 "ws_h" (gr/NWaveshaper 1 5 1) (list (gr/GIn 0))))
-         (g (node-graph "adsp_nas" 1 4 ps
-                           (list n0 n1 n2 n3)
-                           (list (gr/GNodePort 0 0) (gr/GNodePort 1 0) (gr/GNodePort 2 0) (gr/GNodePort 3 0))))
-         (p (must-lower g))
-         (st0 (start-ok p 48000))
-         ;; Gate off at frame 8 (release), then retrigger gate ON at frame 9 during release!
-         (evs (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 8 0 0.0)
-                    (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 9 0 1.0)))
-         (st1 (checked-state (sc/sched-ring-push-n p st0 evs)))
-         (in0 (list 0.0 0.25 -0.25 (fe/nan-c) (fe/f32-of-bits 2139095040) (fe/f32-of-bits 4286578688)
-                    0.5 -0.5 1.0 0.0 0.0 0.0))
-         (o (mono p st1 in0 12))
-         (rng (channel o 0))
-         (env (channel o 1))
-         (wss (channel o 2))
-         (wsh (channel o 3)))
+  (let* ((q (must-lower (node-graph "adsp_nas" 1 4
+                          (list (par 0 "gate" 0.0 1.0 1.0 0.0) (par 1 "atk" 0.001 1.0 0.25 0.0)
+                                (par 2 "dec" 0.001 1.0 0.2 0.0) (par 3 "sus" 0.0 1.0 0.6 0.0)
+                                (par 4 "rel" 0.001 1.0 0.3 0.0) (par 5 "drv" 0.1 10.0 2.0 0.0))
+                          ;; Seed 2463534242 steps first to 0x2B1F4D63, which is 723471715.
+                          (list (nd 0 "rng" (gr/NXorshift 2463534242) nil)
+                                (nd 1 "env" (gr/NAdsr 0 1 2 3 4) nil)
+                                (nd 2 "ws_s" (gr/NWaveshaper 1 5 0) (list (gr/GIn 0)))
+                                (nd 3 "ws_h" (gr/NWaveshaper 1 5 1) (list (gr/GIn 0)))) (node-outs 0 4))))
+         ;; Gate off at frame 8, then back on at frame 9 while the envelope still releases.
+         (st1 (checked-state (sc/sched-ring-push-n q (start-ok q 48000)
+                       (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 8 0 0.0)
+                             (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 9 0 1.0)))))
+         (o (mono q st1
+              (list 0.0 0.25 -0.25 (fe/nan-c) (fe/f32-of-bits 2139095040) (fe/f32-of-bits 4286578688)
+                    0.5 -0.5 1.0 0.0 0.0 0.0) 12))
+         (rng (channel o 0)) (env (channel o 1)) (wss (channel o 2)) (wsh (channel o 3)))
     (and (fx= (sc/schedout-status o) 0)
          (all-bounded rng 1.0001) (has-variation rng (car rng))
-         ;; Exact Marsaglia xorshift32 step 1 check: 723471715 * 2^-31 = 0.33689280197...
-         (near (nth 0 rng) (f64* 723471715.0 4.656612873077393e-10) 0.0000001)
-         ;; Gate off starts release at 8, and the attack restarts from that level at 9.
+         (at-is rng 0 (f64* 723471715.0 4.656612873077393e-10) 0.0000001)
+         ;; Attack, decay to sustain, release to 0.3, then the retrigger climbs from there.
          (samples-near env (list (cons 0 0.25) (cons 3 1.0) (cons 5 0.6)
                                  (cons 8 0.3) (cons 9 0.55) (cons 10 0.8)) 0.001)
-         ;; Waveshaper symmetry + NaN/+Inf/-Inf safety (NaN -> 0, +Inf -> +1, -Inf -> -1).
-         (near (nth 0 wss) 0.0 0.000001)
+         ;; Soft and hard shapers agree on odd symmetry, NaN to 0, and infinities to +-1.
+         (at-is wss 0 0.0 0.000001)
          (near (f64+ (nth 1 wss) (nth 2 wss)) 0.0 0.000001)
          (waveshaper-edges wss) (waveshaper-edges wsh))))
 
@@ -126,130 +108,83 @@
 (def- waveshaper-edges ((xs (list f64))) -> bool
   (samples-near xs (list (cons 3 0.0) (cons 4 1.0) (cons 5 -1.0)) 0.000001))
 
-;; 3. Standalone NComp (ratio=1 bypass, true dB-domain 4:1 compression, FLT_MAX zero-NaN),
-;; standalone NLimiter (asymmetric stereo `(2.0, 0.5)` with `rel=0.0` -> exact `(0.95, 0.2375)`),
-;; and NMeter (`1e30` finite RMS + `10000 -> 5000` peak decay).
+;; 3. Standalone compressor, limiter and meter: dB-domain ratio, lookahead peak hold, and
+;; overflow-free RMS.
 (def- t-dynamics-standalone () -> bool
-  (let* (;; Standalone NComp: thr=0.1, ratio=4.0, atk=0.0, rel=0.0, makeup=1.0, la=4
-         (cp (list (gr/make-gparam 0 "thr" 0.001 1.0 0.1 0.0)
-                   (gr/make-gparam 1 "rat" 1.0 20.0 4.0 0.0)
-                   (gr/make-gparam 2 "atk" 0.0 0.999 0.0 0.0)
-                   (gr/make-gparam 3 "rel" 0.0 0.999 0.0 0.0)
-                   (gr/make-gparam 4 "mk" 0.1 16.0 1.0 0.0)))
-         (gc (node-graph "adsp_c1" 1 1 cp
-                            (list (gr/make-gnode 0 "c" (gr/NComp 1 8 4 0 1 2 3 4) (list (gr/GIn 0))))
-                            (list (gr/GNodePort 0 0))))
-         (pc (must-lower gc))
+  (let* ((pc (must-lower (node-graph "adsp_c1" 1 1
+                           (list (par 0 "thr" 0.001 1.0 0.1 0.0) (par 1 "rat" 1.0 20.0 4.0 0.0)
+                                 (par 2 "atk" 0.0 0.999 0.0 0.0) (par 3 "rel" 0.0 0.999 0.0 0.0)
+                                 (par 4 "mk" 0.1 16.0 1.0 0.0))
+                           (list (nd 0 "c" (gr/NComp 1 8 4 0 1 2 3 4) (list (gr/GIn 0)))) (list (pt 0 0)))))
          (sc0 (start-ok pc 48000))
-         ;; Constant 1.0 (+20 dB over thr=0.1) at ratio=4.0 -> output MUST be 1.0 * 0.1^0.75 = 0.177828 (+5.0 dB over thr)!
+         ;; 1.0 sits 20 dB over thr=0.1, so 4:1 must leave 0.177828; ratio 1 bypasses exactly.
          (oc1 (mono pc sc0 (rep-f 12 1.0 nil) 12))
-         (y-4to1 (nth 8 (channel oc1 0)))
-         ;; Ratio = 1.0 exact bypass!
-         (sc-byp (checked-state (sc/sched-param-set pc sc0 1 1.0)))
-         (oc-byp (mono pc sc-byp (rep-f 12 0.75 nil) 12))
-         (y-byp (nth 8 (channel oc-byp 0)))
-         ;; Finite overflow trigger: 1e37f with thr=0.001 MUST NOT produce NaN!
-         (sc-hi (checked-state (sc/sched-param-set pc sc0 0 0.001)))
-         (oc-hi (mono pc sc-hi (cons 1.0e37 (rep-f 11 0.5 nil)) 12))
-         (y-hi (channel oc-hi 0))
-         ;; Standalone stereo NLimiter: ceil=0.95, rel=0.0, la=4 with isolated asymmetric `(2.0, 0.5)` impulse at frame 0!
-         (lp (list (gr/make-gparam 0 "ce" 0.01 1.0 0.95 0.0) (gr/make-gparam 1 "rl" 0.0 0.999 0.0 0.0)))
-         (gl (node-graph "adsp_l1" 2 2 lp
-                            (list (gr/make-gnode 0 "l" (gr/NLimiter 2 8 4 0 1) (list (gr/GIn 0) (gr/GIn 1))))
-                            (list (gr/GNodePort 0 0) (gr/GNodePort 0 1))))
-         (pl (must-lower gl))
+         (oc-byp (mono pc (setp pc sc0 1 1.0) (rep-f 12 0.75 nil) 12))
+         (oc-hi (mono pc (setp pc sc0 0 0.001) (cons 1.0e37 (rep-f 11 0.5 nil)) 12))
+         (pl (must-lower (node-graph "adsp_l1" 2 2
+                           (list (par 0 "ce" 0.01 1.0 0.95 0.0) (par 1 "rl" 0.0 0.999 0.0 0.0))
+                           (list (nd 0 "l" (gr/NLimiter 2 8 4 0 1) (list (gr/GIn 0) (gr/GIn 1))))
+                           (list (pt 0 0) (pt 0 1)))))
          (sl0 (start-ok pl 48000))
-         ;; Linked limiter gain for an asymmetric impulse with a quieter second frame.
+         ;; An asymmetric (2.0, 0.5) impulse exits linked as (0.95, 0.2375). In the second run
+         ;; the hold still covers frame 4, so 0.8 comes out at 0.38 instead of escaping at 0.8.
          (ol (sc/sched-process pl sl0 (list (cons 2.0 (cons 0.4 (rep-f 6 0.0 nil)))
                                             (cons 0.5 (cons 0.4 (rep-f 6 0.0 nil)))) 8))
-         (lim-l4 (nth 4 (channel ol 0)))
-         (lim-r4 (nth 4 (channel ol 1)))
-         ;; A later peak holds the gain down as the earlier sample exits the delay.
          (ol-pre (sc/sched-process pl sl0 (list (list 0.8 2.0 0.0 0.0 0.0 0.0 0.0 0.0)
                                                 (list 0.8 0.5 0.0 0.0 0.0 0.0 0.0 0.0)) 8))
-         (lim-hold-f4 (nth 4 (channel ol-pre 0)))
-         ;; Standalone NMeter: dc=0.5 with 10000 -> 0 decay (peak 5000!) and 1e30 overload (finite non-zero RMS!)
-         ;; PLUS C11 & audited wasm32 emission covering EF64 state regions!
-         (mp (list (gr/make-gparam 0 "dec" 0.0 0.999 0.5 0.0)))
-         (gm (node-graph "adsp_m1" 1 2 mp
-                            (list (gr/make-gnode 0 "m" (gr/NMeter 1 0) (list (gr/GIn 0))))
-                            (list (gr/GNodePort 0 0) (gr/GNodePort 0 1))))
-         (pm (must-lower gm))
-         (sm0 (start-ok pm 48000))
-         (om1 (mono pm sm0 (list 10000.0 0.0 1.0e30) 3))
-         (m-pk (channel om1 0))
-         (m-rms (channel om1 1)))
-    (and (near y-4to1 0.177828 0.001)
-         (near y-byp 0.75 0.000001)
-         (all-bounded y-hi 1.0e38)
-         (near lim-l4 0.95 0.00001)
-         (near lim-r4 0.2375 0.00001)
-         (near lim-hold-f4 0.38 0.0001)
-         (near (nth 1 m-pk) 5000.0 0.01)
-         (f64< 1.0e29 (nth 2 m-rms))
-         (finite-p (nth 2 m-rms))
-         (emits-c11 pm)
-         (audits-wasm pm nil))))
+         (pm (must-lower (node-graph "adsp_m1" 1 2 (list (par 0 "dec" 0.0 0.999 0.5 0.0))
+                           (list (nd 0 "m" (gr/NMeter 1 0) (list (gr/GIn 0)))) (list (pt 0 0) (pt 0 1)))))
+         (om1 (mono pm (start-ok pm 48000) (list 10000.0 0.0 1.0e30) 3)))
+    (and (bool-cases at-is
+           ((channel oc1 0) 8 0.177828 0.001) ((channel oc-byp 0) 8 0.75 0.000001))
+         (all-bounded (channel oc-hi 0) 1.0e38)
+         (bool-cases at-is
+           ((channel ol 0) 4 0.95 0.00001) ((channel ol 1) 4 0.2375 0.00001)
+           ((channel ol-pre 0) 4 0.38 0.0001) ((channel om1 0) 1 5000.0 0.01))
+         (f64< 1.0e29 (nth 2 (channel om1 1)))
+         (finite-p (nth 2 (channel om1 1)))
+         (emits-c11 pm) (audits-wasm pm nil))))
 
 ;; Gate off voices `[i .. n)` in W3.
 (def- gate-off-range ((p sc/Program) (st sc/SchedState) (i i64) (n i64)) -> sc/SchedState
-  (if (fx>= i n) st (gate-off-range p (checked-state (sc/sched-param-set p st (fx+ 64 i) 0.0)) (fx+ i 1) n)))
+  (if (fx>= i n) st (gate-off-range p (setp p st (fx+ 64 i) 0.0) (fx+ i 1) n)))
 
-;; 4. W3 (`adsp_w3_synth64` true 64-voice polyphony with `audio_rt.voice_alloc`) & W6 (`adsp_w6_comp_lim`
-;; fault-block exact ceiling + recovery oracle vs clean control run) + C11 & audited wasm32 emission.
+;; 4. W3 64-voice polyphony through voice_alloc, and W6 ceiling plus recovery against a clean
+;; control run.
 (def- t-w3-and-w6 () -> bool
-  (let* ((w3-f (kw2/w3-synth64 t))
-         (w3-u (kw2/w3-synth64 nil))
-         (w6-f (kw2/w6-comp-lim t))
-         (w6-u (kw2/w6-comp-lim nil))
-         ;; Drive W3 voice allocation via Lean-verified `audio_rt.voice_alloc/va-pick-voice`!
+  (let* ((w3-f (kw2/w3-synth64 t)) (w3-u (kw2/w3-synth64 nil))
+         (w6-f (kw2/w6-comp-lim t)) (w6-u (kw2/w6-comp-lim nil))
          (v-raw (va/va-pick-voice (list -1 -1 -1 -1) (list 0 0 0 0) 4 60 1))
          (v-slot (if (fixnump v-raw) v-raw -1))
          (s3 (start-ok w3-u 48000))
-         ;; Independently turn off ONLY voice `v-slot` gate (id 64 + v-slot) vs gating off ALL 64 voices!
-         (s3-one (checked-state (sc/sched-param-set w3-u s3 (fx+ 64 v-slot) 0.0)))
-         (s3-all (gate-off-range w3-u s3 0 64))
+         ;; Gating off only the picked voice must differ from all-on and from silence.
          (o3-on (sc/sched-process w3-u s3 nil 16))
-         (o3-one (sc/sched-process w3-u s3-one nil 16))
-         (o3-off (sc/sched-process w3-u s3-all nil 16))
-         ;; W6 fault run (NaN, +Inf, -Inf, FLT_MAX at frames 0..3) vs clean control run (zeros at frames 0..3):
-         ;; verify BOTH fault block `o6a` stays <= 0.95 exact ceiling AND post-horizon `o6b` converges to control!
-         (s6f (start-ok w6-u 48000))
-         (s6c (start-ok w6-u 48000))
-         (fault-in (append (list (fe/nan-c) (fe/f32-of-bits 2139095040) (fe/f32-of-bits 4286578688) 10.0) (rep-f 60 0.2 nil)))
+         (o3-one (sc/sched-process w3-u (setp w3-u s3 (fx+ 64 v-slot) 0.0) nil 16))
+         (o3-off (sc/sched-process w3-u (gate-off-range w3-u s3 0 64) nil 16))
+         ;; NaN, both infinities and 10.0 at frames 0..3, against zeros in the control.
+         (fault-in (append (list (fe/nan-c) (fe/f32-of-bits 2139095040) (fe/f32-of-bits 4286578688) 10.0)
+                           (rep-f 60 0.2 nil)))
          (clean-in (append (list 0.0 0.0 0.0 0.0) (rep-f 60 0.2 nil)))
-         (o6a (sc/sched-process w6-u s6f (list fault-in fault-in) 64))
-         (c6a (sc/sched-process w6-u s6c (list clean-in clean-in) 64))
-         ;; Run 1024 settling frames (8 x 128, > 5 * tau at rel = 0.995) + 32 comparison frames after fault horizon.
+         (o6a (sc/sched-process w6-u (start-ok w6-u 48000) (list fault-in fault-in) 64))
+         (c6a (sc/sched-process w6-u (start-ok w6-u 48000) (list clean-in clean-in) 64))
+         ;; 1024 settling frames, then compare 32 frames past the fault horizon.
          (tail-in (rep-f 128 0.2 nil))
-         (o6s (repeat-block w6-u (sc/schedout-state o6a) (list tail-in tail-in) 128 8))
-         (c6s (repeat-block w6-u (sc/schedout-state c6a) (list tail-in tail-in) 128 8))
-         (o6b (sc/sched-process w6-u o6s (list (rep-f 32 0.2 nil) (rep-f 32 0.2 nil)) 32))
-         (c6b (sc/sched-process w6-u c6s (list (rep-f 32 0.2 nil) (rep-f 32 0.2 nil)) 32))
+         (cmp-in (list (rep-f 32 0.2 nil) (rep-f 32 0.2 nil)))
+         (o6b (sc/sched-process w6-u (repeat-block w6-u (sc/schedout-state o6a) (list tail-in tail-in) 128 8) cmp-in 32))
+         (c6b (sc/sched-process w6-u (repeat-block w6-u (sc/schedout-state c6a) (list tail-in tail-in) 128 8) cmp-in 32))
          (ceil32 (fe/f32-round 0.95)))
-    (and (fx= v-slot 0)
-         (fx= (sc/program-latency w3-u) 0)
-         (fx= (sc/program-latency w6-u) 32)
-         (fx= (sc/schedout-status o3-on) 0) (fx= (sc/schedout-status o3-one) 0) (fx= (sc/schedout-status o3-off) 0)
+    (and (fields= (v-slot 0) ((sc/program-latency w3-u) 0) ((sc/program-latency w6-u) 32)
+           ((sc/schedout-status o3-on) 0) ((sc/schedout-status o3-one) 0) ((sc/schedout-status o3-off) 0))
          (all-bounded (channel o3-on 0) 4.0)
-         ;; True voice independence: gating off ONLY voice 0 differs from BOTH all-on AND all-off (all-off is silent)!
          (not (equal (channel o3-on 0) (channel o3-one 0)))
          (not (equal (channel o3-one 0) (channel o3-off 0)))
          (all-bounded (channel o3-off 0) 0.0)
-         ;; W6 strict binary32 ceiling on EVERY frame of BOTH fault block o6a and recovery block o6b!
-         (fx= (sc/schedout-status o6a) 0) (fx= (sc/schedout-status o6b) 0)
-         (all-bounded (channel o6a 0) ceil32)
-         (all-bounded (channel o6a 1) ceil32)
-         (all-bounded (channel o6b 0) ceil32)
-         ;; Fault recovery oracle: post-horizon output matches clean control within 1e-3!
+         ;; The binary32 ceiling covers every fault and recovery frame.
+         (fields= ((sc/schedout-status o6a) 0) ((sc/schedout-status o6b) 0))
+         (bool-cases all-bounded ((channel o6a 0) ceil32) ((channel o6a 1) ceil32) ((channel o6b 0) ceil32))
          (lists-near (channel o6b 0) (channel c6b 0) 0.001)
-         ;; C11 + audited wasm32 emission on both W3 & W6.
-         (emits-c11 w3-f)
-         (emits-c11 w6-f)
-         (audits-wasm w3-u nil)
-         (audits-wasm w3-u t)
-         (audits-wasm w6-u nil)
-         (audits-wasm w6-u t))))
+         (bool-cases emits-c11 (w3-f) (w6-f))
+         (bool-cases audits-wasm (w3-u nil) (w3-u t) (w6-u nil) (w6-u t)))))
 
 ;; Require the first graph diagnostic to contain the expected text.
 (def- rejected-graphs ((cases (list (pair gr/Graph str)))) -> bool
@@ -257,54 +192,45 @@
       (let* ((row (car cases)) (vs (gr/graph-violations (car row))))
         (and (not (null vs)) (has (car vs) (cdr row)) (rejected-graphs (cdr cases))))))
 
-;; 5. DAG path latency propagation (parallel = 16, unused = 0, unequal `NMix`/multi-channel `NGain`/outputs rejected) + node negatives.
+;; A xorshift-only graph, for seed negatives.
+(def- seed-graph ((nm str) (seed i64)) -> gr/Graph
+  (g64 nm 0 1 4096 nil (list (nd 0 "r" (gr/NXorshift seed) nil)) (list (pt 0 0))))
+;; A four-voice bank graph with explicit dt and gate bases.
+(def- vb-graph ((nm str) (ps (list gr/GParam)) (dt i64) (gate i64)) -> gr/Graph
+  (gr/make-graph nm 128 0 2 (list 48000) 8 16 16 nil 100000 ps nil
+                 (list (nd 0 "vb" (gr/NVoiceBank 4 dt gate 0 0 0 0 0 0 (list 0.0 0.25 0.5 0.75)) nil))
+                 (list (pt 0 0) (pt 0 1))))
+
+;; 5. DAG latency, where parallel limiters cost 16 and an unused one costs 0, plus misaligned
+;; paths, bad seeds, and voice-bank wraparound.
 (def- t-latency-and-negatives () -> bool
-  (let* ((p2 (list (gr/make-gparam 0 "ce" 0.05 1.0 0.95 0.0) (gr/make-gparam 1 "rl" 0.0 0.99 0.9 0.0)))
-         ;; Two parallel 16-frame limiters -> output latency MUST be 16 (NOT 32)!
+  (let* ((p2 (list (par 0 "ce" 0.05 1.0 0.95 0.0) (par 1 "rl" 0.0 0.99 0.9 0.0)))
+         (l0 (nd 0 "l0" (gr/NLimiter 1 32 16 0 1) (list (gr/GIn 0))))
          (g-par (node-graph "adsp_par" 2 2 p2
-                               (list (gr/make-gnode 0 "l0" (gr/NLimiter 1 32 16 0 1) (list (gr/GIn 0)))
-                                     (gr/make-gnode 1 "l1" (gr/NLimiter 1 32 16 0 1) (list (gr/GIn 1))))
-                               (list (gr/GNodePort 0 0) (gr/GNodePort 1 0))))
-         ;; Unused 16-frame limiter not connected to output -> output latency MUST be 0!
-         (g-dead (node-graph "adsp_dead" 1 1 p2
-                                (list (gr/make-gnode 0 "l0" (gr/NLimiter 1 32 16 0 1) (list (gr/GIn 0)))
-                                      (gr/make-gnode 1 "g0" (gr/NGain 1 0) (list (gr/GIn 0))))
-                                (list (gr/GNodePort 1 0))))
-         ;; Misaligned dry/wet NMix (16 frames vs 0 frames) -> MUST be rejected!
-         (g-mixbad (node-graph "adsp_mb" 1 1 p2
-                                  (list (gr/make-gnode 0 "l0" (gr/NLimiter 1 32 16 0 1) (list (gr/GIn 0)))
-                                        (gr/make-gnode 1 "mx" (gr/NMix 2 1) (list (gr/GNodePort 0 0) (gr/GIn 0))))
-                                  (list (gr/GNodePort 1 0))))
-         ;; Misaligned outputs (16 frames vs 8 frames) -> MUST be rejected!
-         (g-outbad (node-graph "adsp_ob" 2 2 p2
-                                  (list (gr/make-gnode 0 "l0" (gr/NLimiter 1 32 16 0 1) (list (gr/GIn 0)))
-                                        (gr/make-gnode 1 "l1" (gr/NLimiter 1 32 8 0 1) (list (gr/GIn 1))))
-                                  (list (gr/GNodePort 0 0) (gr/GNodePort 1 0))))
-         ;; Misaligned multi-channel NGain (`lim:0` 16 frames + `GIn 1` 0 frames) -> MUST be rejected!
-         (g-gainbad (node-graph "adsp_gb" 2 2 p2
-                                   (list (gr/make-gnode 0 "l0" (gr/NLimiter 1 32 16 0 1) (list (gr/GIn 0)))
-                                         (gr/make-gnode 1 "g2" (gr/NGain 2 0) (list (gr/GNodePort 0 0) (gr/GIn 1))))
-                                   (list (gr/GNodePort 1 0) (gr/GNodePort 1 1))))
-         ;; Xorshift seed = 0 and seed = 2^32 (wraps to 0!) -> BOTH rejected!
-         (g-s0 (gr/make-graph "adsp_s0" 64 0 1 (list 48000) 4 8 4 nil 4096 nil nil
-                              (list (gr/make-gnode 0 "r" (gr/NXorshift 0) nil)) (list (gr/GNodePort 0 0))))
-         (g-s32 (gr/make-graph "adsp_s32" 64 0 1 (list 48000) 4 8 4 nil 4096 nil nil
-                               (list (gr/make-gnode 0 "r" (gr/NXorshift 4294967296) nil)) (list (gr/GNodePort 0 0))))
-         ;; NVoiceBank 61-bit wraparound: dt_base / gate_base = 2^60 - 4 with voices = 4 wraps dt_base + voices to -2^60!
-         (p1 (list (gr/make-gparam 0 "p0" 0.0 1.0 0.5 0.0)))
-         (g-vb-dt (gr/make-graph "adsp_vb_dt" 128 0 2 (list 48000) 8 16 16 nil 100000 p1 nil
-                                 (list (gr/make-gnode 0 "vb" (gr/NVoiceBank 4 1152921504606846972 0
-                                                                            0 0 0 0 0 0 (list 0.0 0.25 0.5 0.75)) nil))
-                                 (list (gr/GNodePort 0 0) (gr/GNodePort 0 1))))
-         (g-vb-gt (gr/make-graph "adsp_vb_gt" 128 0 2 (list 48000) 8 16 16 nil 100000
-                                 (list (gr/make-gparam 0 "p0" 0.0 1.0 0.5 0.0) (gr/make-gparam 1 "p1" 0.0 1.0 0.5 0.0)
-                                       (gr/make-gparam 2 "p2" 0.0 1.0 0.5 0.0) (gr/make-gparam 3 "p3" 0.0 1.0 0.5 0.0))
-                                 nil
-                                 (list (gr/make-gnode 0 "vb" (gr/NVoiceBank 4 0 1152921504606846972
-                                                                            0 0 0 0 0 0 (list 0.0 0.25 0.5 0.75)) nil))
-                                 (list (gr/GNodePort 0 0) (gr/GNodePort 0 1)))))
-    (and (fx= (sc/program-latency (must-lower g-par)) 16)
-         (fx= (sc/program-latency (must-lower g-dead)) 0)
+                  (list l0 (nd 1 "l1" (gr/NLimiter 1 32 16 0 1) (list (gr/GIn 1)))) (node-outs 0 2)))
+         (g-dead (node-graph "adsp_dead" 1 1 p2 (list l0 (nd 1 "g0" (gr/NGain 1 0) (list (gr/GIn 0))))
+                   (list (pt 1 0))))
+         ;; Dry against wet in a mix, unequal outputs, and a two-channel gain split the same way.
+         (g-mixbad
+                  (node-graph "adsp_mb" 1 1 p2
+                    (list l0 (nd 1 "mx" (gr/NMix 2 1) (list (pt 0 0) (gr/GIn 0)))) (list (pt 1 0))))
+         (g-outbad
+                  (node-graph "adsp_ob" 2 2 p2
+                    (list l0 (nd 1 "l1" (gr/NLimiter 1 32 8 0 1) (list (gr/GIn 1)))) (node-outs 0 2)))
+         (g-gainbad
+                 (node-graph "adsp_gb" 2 2 p2
+                   (list l0 (nd 1 "g2" (gr/NGain 2 0) (list (pt 0 0) (gr/GIn 1)))) (list (pt 1 0) (pt 1 1))))
+         (g-s0 (seed-graph "adsp_s0" 0))
+         (g-s32 (seed-graph "adsp_s32" 4294967296))
+         ;; A base of 2^60 - 4 with four voices wraps the 61-bit end index.
+         (g-vb-dt
+                    (vb-graph "adsp_vb_dt" (list (par 0 "p0" 0.0 1.0 0.5 0.0)) 1152921504606846972 0))
+         (g-vb-gt
+                    (vb-graph "adsp_vb_gt"
+                      (list (par 0 "p0" 0.0 1.0 0.5 0.0) (par 1 "p1" 0.0 1.0 0.5 0.0)
+                            (par 2 "p2" 0.0 1.0 0.5 0.0) (par 3 "p3" 0.0 1.0 0.5 0.0))
+                      0 1152921504606846972)))
+    (and (fields= ((sc/program-latency (must-lower g-par)) 16) ((sc/program-latency (must-lower g-dead)) 0))
          (rejected-graphs
            (list (cons g-mixbad "unequal input path latencies")
                  (cons g-outbad "graph outputs have unequal")

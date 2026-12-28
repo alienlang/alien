@@ -1,8 +1,5 @@
-;;; tests/audio_rt/compiler/c11_test.aln -- pure tests of audio_rt.emit_c11 and audio_rt.gain_kernel: rejection of
-;;; invalid programs, deterministic emission, presence of required static assertions and all 18 ABI entry
-;;; points, absence of forbidden libc calls, namespace isolation (kernel `adsp_const` with const `process`),
-;;; unused `SLet` silencing, and fused vs unfused gain_mix semantics on the section 7.1 FMA midpoint vector.
-;;; Runs under --caps none --strict-types; prints 0 on pass.
+;;; Pure C11 emitter and gain kernel checks: the full ABI, forbidden libc calls, namespaces,
+;;; deterministic output, invalid programs, and fused versus unfused rounding.
 
 (import result :as res)
 (import audio_rt.ir :as ir)
@@ -12,14 +9,8 @@
 (import audio_rt.gain_kernel :as gk)
 (import audio_rt.emit_c11 :as c11)
 (import audio_rt_test_helpers :only (first-fail has))
+(import compiler.check_helpers :only (fields= has-all has-none must-ok))
 
-;; True when every substring in `ns` occurs in `hay`.
-(def- has-all ((hay str) (ns (list str))) -> bool
-  (or (null ns) (and (has hay (car ns)) (has-all hay (cdr ns)))))
-
-;; True when none of `ns` occurs in `hay`.
-(def- has-none ((hay str) (ns (list str))) -> bool
-  (or (null ns) (and (not (has hay (car ns))) (has-none hay (cdr ns)))))
 
 ;; Require each hidden signature with the same return type and leading parameters.
 (def- has-entries ((src str) (head str) (args str) (names (list str))) -> bool
@@ -37,9 +28,7 @@
            (list "init" "param_set" "table_set" "bank_set" "ring_push_n" "process" "process_interleaved"))
          (has-entries src i32 "(const void *slab" (list "prefault" "position")))))
 
-;; Group 1: emitter accepts valid gain_mix programs deterministically, emits all 18 entries, static
-;; assertions, and FMA selection, contains no libc calls or aggregate event copies, isolates internal helper
-;; namespaces, silences unused SLet locals, and refuses invalid programs.
+;; Group 1: deterministic ABI output, FMA selection, namespace isolation, and invalid programs.
 (def- t-emit-basic () -> bool
   (let* ((pf (gk/gain-mix-program "adsp_gain_mix" t))
          (pu (gk/gain-mix-program "adsp_gain_mix_u" nil))
@@ -60,9 +49,8 @@
          (bad-p (sc/program-build bad-k 0 nil nil nil nil nil nil nil nil nil))
          (rb (c11/emit-c11 bad-p))
          (rbh (c11/emit-c11-header bad-p)))
-    (and (match r1
-           ((res/Ok src)
-            (and (match r2 ((res/Ok repeat) (equal src repeat)) (_ nil))
+    (and (must-ok r1 (lambda ((src str)) -> bool
+            (and (must-ok r2 (lambda ((repeat str)) -> bool (equal src repeat)))
                  (has-abi src "adsp_gain_mix")
                  (has-all src (list "_Static_assert(FLT_EVAL_METHOD == 0"
                                     "sizeof(struct adsp_event) == 24"
@@ -72,43 +60,27 @@
                                     "adsp_fma32("
                                     "_adsp_i_const_trim"))
                  (has-none src (list "malloc(" "free(" "printf(" "memset(" " memcpy(" "fminf(" "fmaxf("
-                                     "struct adsp_event adsp_ring_rd_ev"))))
-           (_ nil))
-         (match ru
-           ((res/Ok src) (and (has-abi src "adsp_gain_mix_u") (not (has src "adsp_fma32(in_p"))))
-           (_ nil))
-         (match r-ns
-           ((res/Ok src)
-            (and (has src "_adsp_i_const_process[")
-                 (has src "ADSP_HIDDEN int32_t adsp_const_process(")
-                 (has src "(void)v_unused_95_tmp;")))
-           (_ nil))
-         (match rh
-           ((res/Ok hdr) (has-all hdr (list "adsp_gain_mix_abi_version" "adsp_gain_mix_process_interleaved" "struct adsp_event")))
-           (_ nil))
-         (match rb ((res/Err _) t) (_ nil))
-         (match rbh ((res/Err _) t) (_ nil)))))
+                                     "struct adsp_event adsp_ring_rd_ev")))))
+         (must-ok ru (lambda ((src str)) -> bool (and (has-abi src "adsp_gain_mix_u") (not (has src "adsp_fma32(in_p")))))
+         (must-ok r-ns (lambda ((src str)) -> bool
+                         (has-all src (list "_adsp_i_const_process[" "ADSP_HIDDEN int32_t adsp_const_process(" "(void)v_unused_95_tmp;"))))
+         (must-ok rh (lambda ((hdr str)) -> bool
+                       (has-all hdr (list "adsp_gain_mix_abi_version" "adsp_gain_mix_process_interleaved" "struct adsp_event"))))
+         (res/err-p rb) (res/err-p rbh))))
 
-;; Group 2: gain_mix fused vs unfused semantics on section 7.1's FMA midpoint vector
-;; `(1 + 2^-23) * 1.5 + (-2^-149)`: fused gives 0x3fc00001 while unfused double-rounds to 0x3fc00002.
+;; Process one FMA midpoint frame after setting both gain parameters.
+(def- gain-frame ((p sc/Program) (ins (list (list f64)))) -> sc/SchedOut
+  (let* ((st0 (cdr (sc/sched-init p (sc/sched-empty p) 48000)))
+         (st1 (cdr (sc/sched-param-set p (cdr (sc/sched-param-set p st0 0 1.5)) 1 1.0))))
+    (sc/sched-process p st1 ins 1)))
+;; Group 2: fused `(1 + 2^-23) * 1.5 + (-2^-149)` gives 0x3fc00001, while unfused gives 0x3fc00002.
 (def- t-gain-semantics () -> bool
-  (let* ((pf (gk/gain-mix-program "adsp_gm_f" t))
-         (pu (gk/gain-mix-program "adsp_gm_u" nil))
-         (stf0 (cdr (sc/sched-init pf (sc/sched-empty pf) 48000)))
-         (stu0 (cdr (sc/sched-init pu (sc/sched-empty pu) 48000)))
-         (stf1 (cdr (sc/sched-param-set pf (cdr (sc/sched-param-set pf stf0 0 1.5)) 1 1.0)))
-         (stu1 (cdr (sc/sched-param-set pu (cdr (sc/sched-param-set pu stu0 0 1.5)) 1 1.0)))
-         (a (fe/f32-of-bits 1065353217))
-         (c (fe/f32-of-bits 2147483649))
-         (ins (list (list a) (list 0.0) (list c) (list 0.0)))
-         (rf (sc/sched-process pf stf1 ins 1))
-         (ru (sc/sched-process pu stu1 ins 1))
-         (bf (fe/f32-bits (car (car (sc/schedout-outs rf)))))
-         (bu (fe/f32-bits (car (car (sc/schedout-outs ru))))))
-    (and (fx= (sc/schedout-status rf) (sc/ADSP-OK))
-         (fx= (sc/schedout-status ru) (sc/ADSP-OK))
-         (fx= bf 1069547521)
-         (fx= bu 1069547522))))
+  (let* ((ins (list (list (fe/f32-of-bits 1065353217)) (list 0.0) (list (fe/f32-of-bits 2147483649)) (list 0.0)))
+         (rf (gain-frame (gk/gain-mix-program "adsp_gm_f" t) ins))
+         (ru (gain-frame (gk/gain-mix-program "adsp_gm_u" nil) ins)))
+    (fields= ((sc/schedout-status rf) (sc/ADSP-OK)) ((sc/schedout-status ru) (sc/ADSP-OK))
+      ((fe/f32-bits (car (car (sc/schedout-outs rf)))) 1069547521)
+      ((fe/f32-bits (car (car (sc/schedout-outs ru)))) 1069547522))))
 
 ;; Entry point: returns 0 when all groups pass.
 (def main () -> i64

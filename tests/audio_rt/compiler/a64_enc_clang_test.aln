@@ -15,17 +15,10 @@
 (import audio_rt.obj_elf :as oe)
 (import audio_rt.obj_macho :as om)
 (import audio_rt_test_helpers :only (hex32 u32-at))
+(import compiler.check_helpers :only (bool-cases fields= u16-at u64-at has-all))
 
 ;; Test-only Linux `svc #0` word (`0xD4000001`), intentionally excluded from production `audio_rt.a64_enc`.
 (def- test-linux-svc0 () -> i64 3556769793)
-
-;; Read unsigned 16-bit LE integer from byte string `bs` at `off`.
-(def- u16-at ((bs str) (off i64)) -> i64
-  (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
-
-;; Read unsigned 64-bit LE integer at `off`.
-(def- u64-at ((bs str) (off i64)) -> i64
-  (fxor (u32-at bs off) (fxshl (u32-at bs (fx+ off 4)) 32)))
 
 ;; Read NUL-terminated C string from byte string `bs` starting at `off`.
 (def- cstr-at ((bs str) (off i64) (cur i64)) -> str
@@ -95,210 +88,161 @@
 ;; One golden case: assembly mnemonic line + expected 32-bit word from `audio_rt.a64_enc`.
 (def- gc ((asm str) (w i64)) -> (pair str i64) (cons asm w))
 
+;; Three consecutive vector registers: builds exactly `<nm> v<r>.<arr>, v<r+1>.<arr>, v<r+2>.<arr>`.
+(def- v3 ((nm str) (arr str) (r i64) (f (fn (i64 i64 i64) i64))) -> (pair str i64)
+  (gc (cat nm " v" (str r) "." arr ", v" (str (fx+ r 1)) "." arr ", v" (str (fx+ r 2)) "." arr)
+      (funcall f r (fx+ r 1) (fx+ r 2))))
+
+;; Two consecutive vector registers, with the same exact assembly spelling as `v3`.
+(def- v2 ((nm str) (arr str) (r i64) (f (fn (i64 i64) i64))) -> (pair str i64)
+  (gc (cat nm " v" (str r) "." arr ", v" (str (fx+ r 1)) "." arr) (funcall f r (fx+ r 1))))
+
+;; Three consecutive scalar FP registers (`s` or `d`), spelling the assembly from the same numbers.
+(def- f3 ((nm str) (c str) (r i64) (f (fn (i64 i64 i64) i64))) -> (pair str i64)
+  (gc (cat nm " " c (str r) ", " c (str (fx+ r 1)) ", " c (str (fx+ r 2))) (funcall f r (fx+ r 1) (fx+ r 2))))
+
+;; Two consecutive scalar FP registers, with the same exact assembly spelling as `f3`.
+(def- f2 ((nm str) (c str) (r i64) (f (fn (i64 i64) i64))) -> (pair str i64)
+  (gc (cat nm " " c (str r) ", " c (str (fx+ r 1))) (funcall f r (fx+ r 1))))
+
+;; Print a status line and return its result code.
+(def- say-rc ((m str) (n i64)) -> i64 !io (progn (print m) n))
+
+;; Print a failure line to stderr and return its result code.
+(def- err-rc ((m str) (n i64)) -> i64 !io (progn (print-err m) n))
+
+;; Encode an instruction list as little-endian words.
+(def- insns-bs ((ws (list i64))) -> str (strbuf-to-str (enc/emit-insns! (strbuf-new 256) ws)))
+
+;; The ADRP/ADD pair and 128-bit vector load from a relocated table, shared by the ELF, qemu and Mach-O fixtures.
+(def- tbl-load () -> (list i64)
+  (list (enc/enc-adrp 9 0) (enc/enc-add-imm 1 9 9 0 0) (enc/enc-ldr-fp-imm 16 0 9 0)))
+
+;; HI21/LO12 relocations for `tbl-load` against `sym`.
+(def- tbl-rels ((sym str)) -> (list oe/ObjReloc)
+  (list (oe/make-objreloc 0 sym (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)
+        (oe/make-objreloc 4 sym (oe/R-AARCH64-ADD-ABS-LO12-NC) 0)))
+
+;; Four little-endian f32 lanes.
+(def- f32-vec ((a f64) (b f64) (c f64) (d f64)) -> str
+  (strbuf-to-str (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! (strbuf-new 16) a) b) c) d)))
+
 ;; Golden table part 1: integer moves, ALU, bitmask, shifts, bitfields, clz, mul/div, csel/cset.
 (def- golden-gpr () -> (list (pair str i64))
   (list
-    (gc "nop" (enc/enc-nop))
-    (gc "movz w3, #0x1234" (enc/enc-movz 0 3 4660 0))
+    (gc "nop" (enc/enc-nop)) (gc "movz w3, #0x1234" (enc/enc-movz 0 3 4660 0))
     (gc "movz x7, #0xabcd, lsl #32" (enc/enc-movz 1 7 43981 2))
     (gc "movk w5, #0x4321, lsl #16" (enc/enc-movk 0 5 17185 1))
     (gc "movk x12, #0x9999, lsl #48" (enc/enc-movk 1 12 39321 3))
-    (gc "movn w2, #0x00ff" (enc/enc-movn 0 2 255 0))
-    (gc "movn x9, #0x1111, lsl #16" (enc/enc-movn 1 9 4369 1))
+    (gc "movn w2, #0x00ff" (enc/enc-movn 0 2 255 0)) (gc "movn x9, #0x1111, lsl #16" (enc/enc-movn 1 9 4369 1))
     (gc "add x1, x2, #4095" (enc/enc-add-imm 1 1 2 4095 0))
     (gc "add sp, sp, #64" (enc/enc-add-imm 1 (enc/REG-SP) (enc/REG-SP) 64 0))
     (gc "add x4, x5, #3, lsl #12" (enc/enc-add-imm 1 4 5 3 1))
     (gc "sub sp, sp, #128" (enc/enc-sub-imm 1 (enc/REG-SP) (enc/REG-SP) 128 0))
-    (gc "sub w8, w9, #17" (enc/enc-sub-imm 0 8 9 17 0))
-    (gc "adds w1, w2, #10" (enc/enc-adds-imm 0 1 2 10 0))
-    (gc "cmp x6, #42" (enc/enc-subs-imm 1 (enc/REG-ZR) 6 42 0))
-    (gc "add w1, w2, w3" (enc/enc-add-reg 0 1 2 3))
-    (gc "sub x4, x5, x6" (enc/enc-sub-reg 1 4 5 6))
-    (gc "adds x7, x8, x9" (enc/enc-adds-reg 1 7 8 9))
+    (gc "sub w8, w9, #17" (enc/enc-sub-imm 0 8 9 17 0)) (gc "adds w1, w2, #10" (enc/enc-adds-imm 0 1 2 10 0))
+    (gc "cmp x6, #42" (enc/enc-subs-imm 1 (enc/REG-ZR) 6 42 0)) (gc "add w1, w2, w3" (enc/enc-add-reg 0 1 2 3))
+    (gc "sub x4, x5, x6" (enc/enc-sub-reg 1 4 5 6)) (gc "adds x7, x8, x9" (enc/enc-adds-reg 1 7 8 9))
     (gc "cmp w10, w11" (enc/enc-subs-reg 0 (enc/REG-ZR) 10 11))
     (gc "add x1, x2, x3, lsl #4" (enc/enc-add-lsl 1 1 2 3 4))
-    (gc "sub w4, w5, w6, lsl #2" (enc/enc-sub-lsl 0 4 5 6 2))
-    (gc "and w1, w2, w3" (enc/enc-and-reg 0 1 2 3))
-    (gc "orr x4, x5, x6" (enc/enc-orr-reg 1 4 5 6))
-    (gc "mov x7, x8" (enc/enc-orr-reg 1 7 (enc/REG-ZR) 8))
+    (gc "sub w4, w5, w6, lsl #2" (enc/enc-sub-lsl 0 4 5 6 2)) (gc "and w1, w2, w3" (enc/enc-and-reg 0 1 2 3))
+    (gc "orr x4, x5, x6" (enc/enc-orr-reg 1 4 5 6)) (gc "mov x7, x8" (enc/enc-orr-reg 1 7 (enc/REG-ZR) 8))
     (gc "eor w9, w10, w11" (enc/enc-eor-reg 0 9 10 11))
     (gc "mvn x12, x13" (enc/enc-orn-reg 1 12 (enc/REG-ZR) 13))
     (gc "bic w14, w15, w16" (enc/enc-bic-reg 0 14 15 16))
     (gc "and w1, w2, #0x3f" (enc/enc-and-imm-mask 0 1 2 6))
-    (gc "and x3, x4, #0xfff" (enc/enc-and-imm-mask 1 3 4 12))
-    (gc "lsl w1, w2, w3" (enc/enc-lslv 0 1 2 3))
-    (gc "lsr x4, x5, x6" (enc/enc-lsrv 1 4 5 6))
-    (gc "asr w7, w8, w9" (enc/enc-asrv 0 7 8 9))
-    (gc "lsl w1, w2, #5" (enc/enc-lsl-imm 0 1 2 5))
-    (gc "lsl x3, x4, #12" (enc/enc-lsl-imm 1 3 4 12))
-    (gc "lsr w5, w6, #7" (enc/enc-lsr-imm 0 5 6 7))
-    (gc "lsr x7, x8, #32" (enc/enc-lsr-imm 1 7 8 32))
-    (gc "asr w9, w10, #16" (enc/enc-asr-imm 0 9 10 16))
-    (gc "asr x11, x12, #63" (enc/enc-asr-imm 1 11 12 63))
-    (gc "sxtw x1, w2" (enc/enc-sxtw 1 2))
-    (gc "sxth w3, w4" (enc/enc-sxth 0 3 4))
-    (gc "uxth w5, w6" (enc/enc-uxth 5 6))
-    (gc "clz w1, w2" (enc/enc-clz 0 1 2))
-    (gc "clz x3, x4" (enc/enc-clz 1 3 4))
-    (gc "madd w1, w2, w3, w4" (enc/enc-madd 0 1 2 3 4))
-    (gc "msub x5, x6, x7, x8" (enc/enc-msub 1 5 6 7 8))
-    (gc "mul w9, w10, w11" (enc/enc-mul 0 9 10 11))
-    (gc "smulh x1, x2, x3" (enc/enc-smulh 1 2 3))
-    (gc "umulh x4, x5, x6" (enc/enc-umulh 4 5 6))
-    (gc "smull x7, w8, w9" (enc/enc-smull 7 8 9))
-    (gc "umull x10, w11, w12" (enc/enc-umull 10 11 12))
-    (gc "sdiv w1, w2, w3" (enc/enc-sdiv 0 1 2 3))
-    (gc "udiv x4, x5, x6" (enc/enc-udiv 1 4 5 6))
+    (gc "and x3, x4, #0xfff" (enc/enc-and-imm-mask 1 3 4 12)) (gc "lsl w1, w2, w3" (enc/enc-lslv 0 1 2 3))
+    (gc "lsr x4, x5, x6" (enc/enc-lsrv 1 4 5 6)) (gc "asr w7, w8, w9" (enc/enc-asrv 0 7 8 9))
+    (gc "lsl w1, w2, #5" (enc/enc-lsl-imm 0 1 2 5)) (gc "lsl x3, x4, #12" (enc/enc-lsl-imm 1 3 4 12))
+    (gc "lsr w5, w6, #7" (enc/enc-lsr-imm 0 5 6 7)) (gc "lsr x7, x8, #32" (enc/enc-lsr-imm 1 7 8 32))
+    (gc "asr w9, w10, #16" (enc/enc-asr-imm 0 9 10 16)) (gc "asr x11, x12, #63" (enc/enc-asr-imm 1 11 12 63))
+    (gc "sxtw x1, w2" (enc/enc-sxtw 1 2)) (gc "sxth w3, w4" (enc/enc-sxth 0 3 4))
+    (gc "uxth w5, w6" (enc/enc-uxth 5 6)) (gc "clz w1, w2" (enc/enc-clz 0 1 2))
+    (gc "clz x3, x4" (enc/enc-clz 1 3 4)) (gc "madd w1, w2, w3, w4" (enc/enc-madd 0 1 2 3 4))
+    (gc "msub x5, x6, x7, x8" (enc/enc-msub 1 5 6 7 8)) (gc "mul w9, w10, w11" (enc/enc-mul 0 9 10 11))
+    (gc "smulh x1, x2, x3" (enc/enc-smulh 1 2 3)) (gc "umulh x4, x5, x6" (enc/enc-umulh 4 5 6))
+    (gc "smull x7, w8, w9" (enc/enc-smull 7 8 9)) (gc "umull x10, w11, w12" (enc/enc-umull 10 11 12))
+    (gc "sdiv w1, w2, w3" (enc/enc-sdiv 0 1 2 3)) (gc "udiv x4, x5, x6" (enc/enc-udiv 1 4 5 6))
     (gc "csel w1, w2, w3, lt" (enc/enc-csel 0 1 2 3 (enc/CC-LT)))
     (gc "csel x4, x5, x6, hi" (enc/enc-csel 1 4 5 6 (enc/CC-HI)))
-    (gc "cset w7, eq" (enc/enc-cset 0 7 (enc/CC-EQ)))
-    (gc "cset x8, ge" (enc/enc-cset 1 8 (enc/CC-GE)))))
+    (gc "cset w7, eq" (enc/enc-cset 0 7 (enc/CC-EQ))) (gc "cset x8, ge" (enc/enc-cset 1 8 (enc/CC-GE)))))
 
 ;; Golden table part 2: branches, GPR/FP loads/stores, pairs (including -512/+504 boundaries), atomics, and scalar FP.
 (def- golden-mem-fp () -> (list (pair str i64))
   (list
-    (gc "b .+16" (enc/enc-b 4))
-    (gc "b .-8" (enc/enc-b -2))
-    (gc "b.ne .+12" (enc/enc-bcond (enc/CC-NE) 3))
-    (gc "b.le .-16" (enc/enc-bcond (enc/CC-LE) -4))
-    (gc "cbz w1, .+20" (enc/enc-cbz 0 1 5))
-    (gc "cbnz x2, .-12" (enc/enc-cbnz 1 2 -3))
-    (gc "ret" (enc/enc-ret (enc/REG-LR)))
-    (gc "ldr w1, [x2, #12]" (enc/enc-ldr-imm 0 1 2 12))
-    (gc "ldr x1, [x2, #16]" (enc/enc-ldr-imm 1 1 2 16))
+    (gc "b .+16" (enc/enc-b 4)) (gc "b .-8" (enc/enc-b -2)) (gc "b.ne .+12" (enc/enc-bcond (enc/CC-NE) 3))
+    (gc "b.le .-16" (enc/enc-bcond (enc/CC-LE) -4)) (gc "cbz w1, .+20" (enc/enc-cbz 0 1 5))
+    (gc "cbnz x2, .-12" (enc/enc-cbnz 1 2 -3)) (gc "ret" (enc/enc-ret (enc/REG-LR)))
+    (gc "ldr w1, [x2, #12]" (enc/enc-ldr-imm 0 1 2 12)) (gc "ldr x1, [x2, #16]" (enc/enc-ldr-imm 1 1 2 16))
     (gc "str w3, [x4, #8]" (enc/enc-str-imm 0 3 4 8))
     (gc "str x3, [sp, #24]" (enc/enc-str-imm 1 3 (enc/REG-SP) 24))
-    (gc "ldr w4, [x5, x6]" (enc/enc-ldr-reg 0 4 5 6))
-    (gc "ldr x4, [x5, x6]" (enc/enc-ldr-reg 1 4 5 6))
-    (gc "str w7, [x8, x9]" (enc/enc-str-reg 0 7 8 9))
-    (gc "str x7, [x8, x9]" (enc/enc-str-reg 1 7 8 9))
-    (gc "ldrsh w1, [x2, #6]" (enc/enc-ldrsh-imm 1 2 6))
-    (gc "strh w3, [x4, #14]" (enc/enc-strh-imm 3 4 14))
-    (gc "ldrsh w5, [x6, x7]" (enc/enc-ldrsh-reg 5 6 7))
-    (gc "strh w8, [x9, x10]" (enc/enc-strh-reg 8 9 10))
+    (gc "ldr w4, [x5, x6]" (enc/enc-ldr-reg 0 4 5 6)) (gc "ldr x4, [x5, x6]" (enc/enc-ldr-reg 1 4 5 6))
+    (gc "str w7, [x8, x9]" (enc/enc-str-reg 0 7 8 9)) (gc "str x7, [x8, x9]" (enc/enc-str-reg 1 7 8 9))
+    (gc "ldrsh w1, [x2, #6]" (enc/enc-ldrsh-imm 1 2 6)) (gc "strh w3, [x4, #14]" (enc/enc-strh-imm 3 4 14))
+    (gc "ldrsh w5, [x6, x7]" (enc/enc-ldrsh-reg 5 6 7)) (gc "strh w8, [x9, x10]" (enc/enc-strh-reg 8 9 10))
     (gc "stp x29, x30, [sp, #-512]!" (enc/enc-stp-pre 29 30 (enc/REG-SP) -512))
     (gc "stp x19, x20, [sp, #504]" (enc/enc-stp-off 19 20 (enc/REG-SP) 504))
     (gc "ldp x19, x20, [sp, #16]" (enc/enc-ldp-off 19 20 (enc/REG-SP) 16))
     (gc "ldp x29, x30, [sp], #64" (enc/enc-ldp-post 29 30 (enc/REG-SP) 64))
-    (gc "ldar w0, [x1]" (enc/enc-ldar-w 0 1))
-    (gc "stlr w2, [x3]" (enc/enc-stlr-w 2 3))
-    (gc "mrs x10, fpcr" (enc/enc-mrs-fpcr 10))
-    (gc "msr fpcr, x10" (enc/enc-msr-fpcr 10))
-    (gc "mrs x11, fpsr" (enc/enc-mrs-fpsr 11))
-    (gc "msr fpsr, x11" (enc/enc-msr-fpsr 11))
+    (gc "ldar w0, [x1]" (enc/enc-ldar-w 0 1)) (gc "stlr w2, [x3]" (enc/enc-stlr-w 2 3))
+    (gc "mrs x10, fpcr" (enc/enc-mrs-fpcr 10)) (gc "msr fpcr, x10" (enc/enc-msr-fpcr 10))
+    (gc "mrs x11, fpsr" (enc/enc-mrs-fpsr 11)) (gc "msr fpsr, x11" (enc/enc-msr-fpsr 11))
     (gc "ldr s0, [x1, #16]" (enc/enc-ldr-fp-imm 4 0 1 16))
     (gc "str s0, [x1, #16]" (enc/enc-str-fp-imm 4 0 1 16))
     (gc "ldr d2, [x3, #32]" (enc/enc-ldr-fp-imm 8 2 3 32))
     (gc "str d2, [x3, #32]" (enc/enc-str-fp-imm 8 2 3 32))
     (gc "ldr q4, [x5, #48]" (enc/enc-ldr-fp-imm 16 4 5 48))
     (gc "str q4, [x5, #48]" (enc/enc-str-fp-imm 16 4 5 48))
-    (gc "ldr q6, [x7, x8]" (enc/enc-ldr-fp-reg 16 6 7 8))
-    (gc "str q6, [x7, x8]" (enc/enc-str-fp-reg 16 6 7 8))
+    (gc "ldr q6, [x7, x8]" (enc/enc-ldr-fp-reg 16 6 7 8)) (gc "str q6, [x7, x8]" (enc/enc-str-fp-reg 16 6 7 8))
     (gc "ldr s9, [x10, x11]" (enc/enc-ldr-fp-reg 4 9 10 11))
     (gc "str s9, [x10, x11]" (enc/enc-str-fp-reg 4 9 10 11))
     (gc "ldr d12, [x13, x14]" (enc/enc-ldr-fp-reg 8 12 13 14))
     (gc "str d12, [x13, x14]" (enc/enc-str-fp-reg 8 12 13 14))
     (gc "stp d8, d9, [sp, #32]" (enc/enc-stp-d-off 8 9 (enc/REG-SP) 32))
-    (gc "ldp d10, d11, [sp, #48]" (enc/enc-ldp-d-off 10 11 (enc/REG-SP) 48))
-    (gc "fadd s0, s1, s2" (enc/enc-fadd-s 0 1 2))
-    (gc "fsub s3, s4, s5" (enc/enc-fsub-s 3 4 5))
-    (gc "fmul s6, s7, s8" (enc/enc-fmul-s 6 7 8))
-    (gc "fdiv s9, s10, s11" (enc/enc-fdiv-s 9 10 11))
-    (gc "fsqrt s12, s13" (enc/enc-fsqrt-s 12 13))
-    (gc "fmadd s0, s1, s2, s3" (enc/enc-fmadd-s 0 1 2 3))
-    (gc "fneg s4, s5" (enc/enc-fneg-s 4 5))
-    (gc "fabs s6, s7" (enc/enc-fabs-s 6 7))
-    (gc "fmov s8, s9" (enc/enc-fmov-s 8 9))
-    (gc "fcmp s1, s2" (enc/enc-fcmp-s 1 2))
-    (gc "fcmp s3, #0.0" (enc/enc-fcmp-s-zero 3))
-    (gc "fcsel s0, s1, s2, mi" (enc/enc-fcsel-s 0 1 2 (enc/CC-MI)))
-    (gc "fadd d0, d1, d2" (enc/enc-fadd-d 0 1 2))
-    (gc "fsub d3, d4, d5" (enc/enc-fsub-d 3 4 5))
-    (gc "fmul d6, d7, d8" (enc/enc-fmul-d 6 7 8))
-    (gc "fdiv d9, d10, d11" (enc/enc-fdiv-d 9 10 11))
-    (gc "fsqrt d12, d13" (enc/enc-fsqrt-d 12 13))
-    (gc "fmadd d0, d1, d2, d3" (enc/enc-fmadd-d 0 1 2 3))
-    (gc "fneg d4, d5" (enc/enc-fneg-d 4 5))
-    (gc "fabs d6, d7" (enc/enc-fabs-d 6 7))
-    (gc "fmov d8, d9" (enc/enc-fmov-d 8 9))
-    (gc "fcmp d1, d2" (enc/enc-fcmp-d 1 2))
-    (gc "fcmp d3, #0.0" (enc/enc-fcmp-d-zero 3))
-    (gc "fcsel d0, d1, d2, gt" (enc/enc-fcsel-d 0 1 2 (enc/CC-GT)))
-    (gc "fmov s1, w2" (enc/enc-fmov-w-to-s 1 2))
-    (gc "fmov w3, s4" (enc/enc-fmov-s-to-w 3 4))
-    (gc "fmov d5, x6" (enc/enc-fmov-x-to-d 5 6))
-    (gc "fmov x7, d8" (enc/enc-fmov-d-to-x 7 8))
-    (gc "scvtf s0, w1" (enc/enc-scvtf-w-to-s 0 1))
-    (gc "scvtf s2, x3" (enc/enc-scvtf-x-to-s 2 3))
-    (gc "scvtf d4, w5" (enc/enc-scvtf-w-to-d 4 5))
-    (gc "scvtf d6, x7" (enc/enc-scvtf-x-to-d 6 7))
-    (gc "ucvtf s8, w9" (enc/enc-ucvtf-w-to-s 8 9))
-    (gc "ucvtf s10, x11" (enc/enc-ucvtf-x-to-s 10 11))
-    (gc "ucvtf d12, w13" (enc/enc-ucvtf-w-to-d 12 13))
-    (gc "ucvtf d14, x15" (enc/enc-ucvtf-x-to-d 14 15))
-    (gc "fcvtzs w1, s2" (enc/enc-fcvtzs-s-to-w 1 2))
-    (gc "fcvtzs w3, d4" (enc/enc-fcvtzs-d-to-w 3 4))
-    (gc "fcvt d5, s6" (enc/enc-fcvt-s-to-d 5 6))
+    (gc "ldp d10, d11, [sp, #48]" (enc/enc-ldp-d-off 10 11 (enc/REG-SP) 48)) (f3 "fadd" "s" 0 enc/enc-fadd-s)
+    (f3 "fsub" "s" 3 enc/enc-fsub-s) (f3 "fmul" "s" 6 enc/enc-fmul-s) (f3 "fdiv" "s" 9 enc/enc-fdiv-s)
+    (f2 "fsqrt" "s" 12 enc/enc-fsqrt-s) (gc "fmadd s0, s1, s2, s3" (enc/enc-fmadd-s 0 1 2 3))
+    (f2 "fneg" "s" 4 enc/enc-fneg-s) (f2 "fabs" "s" 6 enc/enc-fabs-s) (f2 "fmov" "s" 8 enc/enc-fmov-s)
+    (f2 "fcmp" "s" 1 enc/enc-fcmp-s) (gc "fcmp s3, #0.0" (enc/enc-fcmp-s-zero 3))
+    (gc "fcsel s0, s1, s2, mi" (enc/enc-fcsel-s 0 1 2 (enc/CC-MI))) (f3 "fadd" "d" 0 enc/enc-fadd-d)
+    (f3 "fsub" "d" 3 enc/enc-fsub-d) (f3 "fmul" "d" 6 enc/enc-fmul-d) (f3 "fdiv" "d" 9 enc/enc-fdiv-d)
+    (f2 "fsqrt" "d" 12 enc/enc-fsqrt-d) (gc "fmadd d0, d1, d2, d3" (enc/enc-fmadd-d 0 1 2 3))
+    (f2 "fneg" "d" 4 enc/enc-fneg-d) (f2 "fabs" "d" 6 enc/enc-fabs-d) (f2 "fmov" "d" 8 enc/enc-fmov-d)
+    (f2 "fcmp" "d" 1 enc/enc-fcmp-d) (gc "fcmp d3, #0.0" (enc/enc-fcmp-d-zero 3))
+    (gc "fcsel d0, d1, d2, gt" (enc/enc-fcsel-d 0 1 2 (enc/CC-GT))) (gc "fmov s1, w2" (enc/enc-fmov-w-to-s 1 2))
+    (gc "fmov w3, s4" (enc/enc-fmov-s-to-w 3 4)) (gc "fmov d5, x6" (enc/enc-fmov-x-to-d 5 6))
+    (gc "fmov x7, d8" (enc/enc-fmov-d-to-x 7 8)) (gc "scvtf s0, w1" (enc/enc-scvtf-w-to-s 0 1))
+    (gc "scvtf s2, x3" (enc/enc-scvtf-x-to-s 2 3)) (gc "scvtf d4, w5" (enc/enc-scvtf-w-to-d 4 5))
+    (gc "scvtf d6, x7" (enc/enc-scvtf-x-to-d 6 7)) (gc "ucvtf s8, w9" (enc/enc-ucvtf-w-to-s 8 9))
+    (gc "ucvtf s10, x11" (enc/enc-ucvtf-x-to-s 10 11)) (gc "ucvtf d12, w13" (enc/enc-ucvtf-w-to-d 12 13))
+    (gc "ucvtf d14, x15" (enc/enc-ucvtf-x-to-d 14 15)) (gc "fcvtzs w1, s2" (enc/enc-fcvtzs-s-to-w 1 2))
+    (gc "fcvtzs w3, d4" (enc/enc-fcvtzs-d-to-w 3 4)) (gc "fcvt d5, s6" (enc/enc-fcvt-s-to-d 5 6))
     (gc "fcvt s7, d8" (enc/enc-fcvt-d-to-s 7 8))))
 
 ;; Golden table part 3: 128-bit AdvSIMD vector ops (4S, 2D, 16B, 8H, lane dup/umov/smov/ins/uzp).
 (def- golden-simd () -> (list (pair str i64))
   (list
-    (gc "fadd v0.4s, v1.4s, v2.4s" (enc/enc-vfadd-4s 0 1 2))
-    (gc "fsub v3.4s, v4.4s, v5.4s" (enc/enc-vfsub-4s 3 4 5))
-    (gc "fmul v6.4s, v7.4s, v8.4s" (enc/enc-vfmul-4s 6 7 8))
-    (gc "fdiv v9.4s, v10.4s, v11.4s" (enc/enc-vfdiv-4s 9 10 11))
-    (gc "fsqrt v12.4s, v13.4s" (enc/enc-vfsqrt-4s 12 13))
-    (gc "fmla v0.4s, v1.4s, v2.4s" (enc/enc-vfmla-4s 0 1 2))
-    (gc "fneg v3.4s, v4.4s" (enc/enc-vfneg-4s 3 4))
-    (gc "fabs v5.4s, v6.4s" (enc/enc-vfabs-4s 5 6))
-    (gc "fcmeq v7.4s, v8.4s, v9.4s" (enc/enc-vfcmeq-4s 7 8 9))
-    (gc "fcmgt v10.4s, v11.4s, v12.4s" (enc/enc-vfcmgt-4s 10 11 12))
-    (gc "fcmge v13.4s, v14.4s, v15.4s" (enc/enc-vfcmge-4s 13 14 15))
-    (gc "faddp v0.4s, v1.4s, v2.4s" (enc/enc-vfaddp-4s 0 1 2))
-    (gc "fcvtzs v3.4s, v4.4s" (enc/enc-vfcvtzs-4s 3 4))
-    (gc "scvtf v5.4s, v6.4s" (enc/enc-vscvtf-4s 5 6))
-    (gc "fadd v0.2d, v1.2d, v2.2d" (enc/enc-vfadd-2d 0 1 2))
-    (gc "fsub v3.2d, v4.2d, v5.2d" (enc/enc-vfsub-2d 3 4 5))
-    (gc "fmul v6.2d, v7.2d, v8.2d" (enc/enc-vfmul-2d 6 7 8))
-    (gc "fdiv v9.2d, v10.2d, v11.2d" (enc/enc-vfdiv-2d 9 10 11))
-    (gc "fsqrt v12.2d, v13.2d" (enc/enc-vfsqrt-2d 12 13))
-    (gc "fmla v0.2d, v1.2d, v2.2d" (enc/enc-vfmla-2d 0 1 2))
-    (gc "fneg v3.2d, v4.2d" (enc/enc-vfneg-2d 3 4))
-    (gc "fabs v5.2d, v6.2d" (enc/enc-vfabs-2d 5 6))
-    (gc "fcmeq v7.2d, v8.2d, v9.2d" (enc/enc-vfcmeq-2d 7 8 9))
-    (gc "fcmgt v10.2d, v11.2d, v12.2d" (enc/enc-vfcmgt-2d 10 11 12))
-    (gc "fcmge v13.2d, v14.2d, v15.2d" (enc/enc-vfcmge-2d 13 14 15))
-    (gc "faddp v0.2d, v1.2d, v2.2d" (enc/enc-vfaddp-2d 0 1 2))
-    (gc "and v0.16b, v1.16b, v2.16b" (enc/enc-vand-16b 0 1 2))
-    (gc "orr v3.16b, v4.16b, v5.16b" (enc/enc-vorr-16b 3 4 5))
-    (gc "eor v6.16b, v7.16b, v8.16b" (enc/enc-veor-16b 6 7 8))
-    (gc "bic v9.16b, v10.16b, v11.16b" (enc/enc-vbic-16b 9 10 11))
-    (gc "mvn v12.16b, v13.16b" (enc/enc-vmvn-16b 12 13))
-    (gc "bsl v0.16b, v1.16b, v2.16b" (enc/enc-vbsl-16b 0 1 2))
-    (gc "bit v3.16b, v4.16b, v5.16b" (enc/enc-vbit-16b 3 4 5))
-    (gc "bif v6.16b, v7.16b, v8.16b" (enc/enc-vbif-16b 6 7 8))
-    (gc "add v0.4s, v1.4s, v2.4s" (enc/enc-vadd-4s 0 1 2))
-    (gc "sub v3.4s, v4.4s, v5.4s" (enc/enc-vsub-4s 3 4 5))
-    (gc "mul v6.4s, v7.4s, v8.4s" (enc/enc-vmul-4s 6 7 8))
-    (gc "sqadd v9.4s, v10.4s, v11.4s" (enc/enc-vsqadd-4s 9 10 11))
-    (gc "sqsub v12.4s, v13.4s, v14.4s" (enc/enc-vsqsub-4s 12 13 14))
-    (gc "cmeq v0.4s, v1.4s, v2.4s" (enc/enc-vcmeq-4s 0 1 2))
-    (gc "cmgt v3.4s, v4.4s, v5.4s" (enc/enc-vcmgt-4s 3 4 5))
-    (gc "cmhi v6.4s, v7.4s, v8.4s" (enc/enc-vcmhi-4s 6 7 8))
-    (gc "addp v9.4s, v10.4s, v11.4s" (enc/enc-vaddp-4s 9 10 11))
-    (gc "add v0.8h, v1.8h, v2.8h" (enc/enc-vadd-8h 0 1 2))
-    (gc "sub v3.8h, v4.8h, v5.8h" (enc/enc-vsub-8h 3 4 5))
-    (gc "mul v6.8h, v7.8h, v8.8h" (enc/enc-vmul-8h 6 7 8))
-    (gc "sqadd v9.8h, v10.8h, v11.8h" (enc/enc-vsqadd-8h 9 10 11))
-    (gc "sqsub v12.8h, v13.8h, v14.8h" (enc/enc-vsqsub-8h 12 13 14))
-    (gc "cmeq v0.8h, v1.8h, v2.8h" (enc/enc-vcmeq-8h 0 1 2))
-    (gc "cmgt v3.8h, v4.8h, v5.8h" (enc/enc-vcmgt-8h 3 4 5))
-    (gc "cmhi v6.8h, v7.8h, v8.8h" (enc/enc-vcmhi-8h 6 7 8))
-    (gc "addp v9.8h, v10.8h, v11.8h" (enc/enc-vaddp-8h 9 10 11))
-    (gc "dup v0.4s, w1" (enc/enc-vdup-4s-gpr 0 1))
-    (gc "dup v2.8h, w3" (enc/enc-vdup-8h-gpr 2 3))
-    (gc "dup v4.2d, x5" (enc/enc-vdup-2d-gpr 4 5))
+    (v3 "fadd" "4s" 0 enc/enc-vfadd-4s) (v3 "fsub" "4s" 3 enc/enc-vfsub-4s) (v3 "fmul" "4s" 6 enc/enc-vfmul-4s)
+    (v3 "fdiv" "4s" 9 enc/enc-vfdiv-4s) (v2 "fsqrt" "4s" 12 enc/enc-vfsqrt-4s)
+    (v3 "fmla" "4s" 0 enc/enc-vfmla-4s) (v2 "fneg" "4s" 3 enc/enc-vfneg-4s) (v2 "fabs" "4s" 5 enc/enc-vfabs-4s)
+    (v3 "fcmeq" "4s" 7 enc/enc-vfcmeq-4s) (v3 "fcmgt" "4s" 10 enc/enc-vfcmgt-4s)
+    (v3 "fcmge" "4s" 13 enc/enc-vfcmge-4s) (v3 "faddp" "4s" 0 enc/enc-vfaddp-4s)
+    (v2 "fcvtzs" "4s" 3 enc/enc-vfcvtzs-4s) (v2 "scvtf" "4s" 5 enc/enc-vscvtf-4s)
+    (v3 "fadd" "2d" 0 enc/enc-vfadd-2d) (v3 "fsub" "2d" 3 enc/enc-vfsub-2d) (v3 "fmul" "2d" 6 enc/enc-vfmul-2d)
+    (v3 "fdiv" "2d" 9 enc/enc-vfdiv-2d) (v2 "fsqrt" "2d" 12 enc/enc-vfsqrt-2d)
+    (v3 "fmla" "2d" 0 enc/enc-vfmla-2d) (v2 "fneg" "2d" 3 enc/enc-vfneg-2d) (v2 "fabs" "2d" 5 enc/enc-vfabs-2d)
+    (v3 "fcmeq" "2d" 7 enc/enc-vfcmeq-2d) (v3 "fcmgt" "2d" 10 enc/enc-vfcmgt-2d)
+    (v3 "fcmge" "2d" 13 enc/enc-vfcmge-2d) (v3 "faddp" "2d" 0 enc/enc-vfaddp-2d)
+    (v3 "and" "16b" 0 enc/enc-vand-16b) (v3 "orr" "16b" 3 enc/enc-vorr-16b) (v3 "eor" "16b" 6 enc/enc-veor-16b)
+    (v3 "bic" "16b" 9 enc/enc-vbic-16b) (v2 "mvn" "16b" 12 enc/enc-vmvn-16b) (v3 "bsl" "16b" 0 enc/enc-vbsl-16b)
+    (v3 "bit" "16b" 3 enc/enc-vbit-16b) (v3 "bif" "16b" 6 enc/enc-vbif-16b) (v3 "add" "4s" 0 enc/enc-vadd-4s)
+    (v3 "sub" "4s" 3 enc/enc-vsub-4s) (v3 "mul" "4s" 6 enc/enc-vmul-4s) (v3 "sqadd" "4s" 9 enc/enc-vsqadd-4s)
+    (v3 "sqsub" "4s" 12 enc/enc-vsqsub-4s) (v3 "cmeq" "4s" 0 enc/enc-vcmeq-4s)
+    (v3 "cmgt" "4s" 3 enc/enc-vcmgt-4s) (v3 "cmhi" "4s" 6 enc/enc-vcmhi-4s) (v3 "addp" "4s" 9 enc/enc-vaddp-4s)
+    (v3 "add" "8h" 0 enc/enc-vadd-8h) (v3 "sub" "8h" 3 enc/enc-vsub-8h) (v3 "mul" "8h" 6 enc/enc-vmul-8h)
+    (v3 "sqadd" "8h" 9 enc/enc-vsqadd-8h) (v3 "sqsub" "8h" 12 enc/enc-vsqsub-8h)
+    (v3 "cmeq" "8h" 0 enc/enc-vcmeq-8h) (v3 "cmgt" "8h" 3 enc/enc-vcmgt-8h) (v3 "cmhi" "8h" 6 enc/enc-vcmhi-8h)
+    (v3 "addp" "8h" 9 enc/enc-vaddp-8h) (gc "dup v0.4s, w1" (enc/enc-vdup-4s-gpr 0 1))
+    (gc "dup v2.8h, w3" (enc/enc-vdup-8h-gpr 2 3)) (gc "dup v4.2d, x5" (enc/enc-vdup-2d-gpr 4 5))
     (gc "dup v6.4s, v7.s[3]" (enc/enc-vdup-4s-elem 6 7 3))
     (gc "dup v8.2d, v9.d[1]" (enc/enc-vdup-2d-elem 8 9 1))
     (gc "fmov s0, #1.0" (enc/enc-fmov-s-imm 0 (enc/f32-to-imm8 1065353216)))
@@ -307,21 +251,14 @@
     (gc "fmov v0.4s, #1.0" (enc/enc-vfmov-4s-imm 0 (enc/f32-to-imm8 1065353216)))
     (gc "fmov v1.4s, #2.0" (enc/enc-vfmov-4s-imm 1 (enc/f32-to-imm8 1073741824)))
     (gc "fmov v4.4s, #-1.0" (enc/enc-vfmov-4s-imm 4 (enc/f32-to-imm8 3212836864)))
-    (gc "dup v10.8h, v11.h[5]" (enc/enc-vdup-8h-elem 10 11 5))
-    (gc "umov w1, v2.s[2]" (enc/enc-vumov-s 1 2 2))
-    (gc "umov x3, v4.d[1]" (enc/enc-vumov-d 3 4 1))
-    (gc "smov w5, v6.h[7]" (enc/enc-vsmov-h-w 5 6 7))
-    (gc "umov w7, v8.h[4]" (enc/enc-vumov-h 7 8 4))
-    (gc "ins v1.s[3], w2" (enc/enc-vins-s-gpr 1 3 2))
-    (gc "ins v3.d[1], x4" (enc/enc-vins-d-gpr 3 1 4))
-    (gc "ins v5.h[6], w6" (enc/enc-vins-h-gpr 5 6 6))
+    (gc "dup v10.8h, v11.h[5]" (enc/enc-vdup-8h-elem 10 11 5)) (gc "umov w1, v2.s[2]" (enc/enc-vumov-s 1 2 2))
+    (gc "umov x3, v4.d[1]" (enc/enc-vumov-d 3 4 1)) (gc "smov w5, v6.h[7]" (enc/enc-vsmov-h-w 5 6 7))
+    (gc "umov w7, v8.h[4]" (enc/enc-vumov-h 7 8 4)) (gc "ins v1.s[3], w2" (enc/enc-vins-s-gpr 1 3 2))
+    (gc "ins v3.d[1], x4" (enc/enc-vins-d-gpr 3 1 4)) (gc "ins v5.h[6], w6" (enc/enc-vins-h-gpr 5 6 6))
     (gc "ins v7.s[2], v8.s[1]" (enc/enc-vins-s-elem 7 2 8 1))
     (gc "ins v9.d[1], v10.d[0]" (enc/enc-vins-d-elem 9 1 10 0))
-    (gc "ins v11.h[5], v12.h[3]" (enc/enc-vins-h-elem 11 5 12 3))
-    (gc "uzp1 v0.8h, v1.8h, v2.8h" (enc/enc-vuzp1-8h 0 1 2))
-    (gc "uzp2 v3.8h, v4.8h, v5.8h" (enc/enc-vuzp2-8h 3 4 5))
-    (gc "uzp1 v6.4s, v7.4s, v8.4s" (enc/enc-vuzp1-4s 6 7 8))
-    (gc "uzp2 v9.4s, v10.4s, v11.4s" (enc/enc-vuzp2-4s 9 10 11))
+    (gc "ins v11.h[5], v12.h[3]" (enc/enc-vins-h-elem 11 5 12 3)) (v3 "uzp1" "8h" 0 enc/enc-vuzp1-8h)
+    (v3 "uzp2" "8h" 3 enc/enc-vuzp2-8h) (v3 "uzp1" "4s" 6 enc/enc-vuzp1-4s) (v3 "uzp2" "4s" 9 enc/enc-vuzp2-4s)
     (gc "ext v15.16b, v15.16b, v15.16b, #12" (enc/enc-vext-16b 15 15 15 12))
     (gc "ext v0.16b, v1.16b, v2.16b, #4" (enc/enc-vext-16b 0 1 2 4))
     (gc "ext v31.16b, v30.16b, v29.16b, #15" (enc/enc-vext-16b 31 30 29 15))))
@@ -362,10 +299,9 @@
 (def- run-clang-golden ((tdir str) (od-bin (? str))) -> i64 (!io !fs !fs-ro !exec)
   (let ((cc (sh/which "clang")))
     (cond
-      ((null cc)
-       (progn (print "[SKIP] a64_enc_clang_test (golden): clang not found") 0))
+      ((null cc) (say-rc "[SKIP] a64_enc_clang_test (golden): clang not found" 0))
       ((not (probe-clang-target cc "aarch64-linux-gnu" tdir "a64"))
-       (progn (print "[SKIP] a64_enc_clang_test (golden): clang lacks aarch64-linux-gnu target") 0))
+       (say-rc "[SKIP] a64_enc_clang_test (golden): clang lacks aarch64-linux-gnu target" 0))
       (t
        (let* ((cases (golden-cases))
               (stem (sh/path-join tdir "golden"))
@@ -414,10 +350,8 @@
                                       (str (len f-insns)) " forbidden opcodes rejected"))
                           (if (null od-bin)
                             (progn (print "[SKIP] a64_enc_clang_test (adrp decode): AArch64-capable objdump not found") 0)
-                            (let* ((acode (strbuf-to-str
-                                            (enc/emit-insns! (strbuf-new 16)
-                                              (list (enc/enc-adrp 9 0) (enc/enc-adrp 10 2) (enc/enc-adrp 11 -1)
-                                                    (enc/enc-ret (enc/REG-LR))))))
+                            (let* ((acode (insns-bs (list (enc/enc-adrp 9 0) (enc/enc-adrp 10 2) (enc/enc-adrp 11 -1)
+                                                          (enc/enc-ret (enc/REG-LR)))))
                                    (aobj-p (sh/path-join tdir "adrp_dec.o")))
                               (match (oe/emit-elf64-reloc acode "" 16
                                        (list (oe/make-objsym "adsp_adrp" (oe/SEC-TEXT) 0 16 t)) nil)
@@ -440,72 +374,62 @@
 (def- must-throw ((th (fn () i64))) -> bool !try
   (not (eq (at (xa-try th) 0) 'ok)))
 
+;; A two-argument encoder must throw; its constant arguments are evaluated first, the encoder under `!try`.
+(def- bad2 ((f (fn (i64 i64) i64)) (a i64) (b i64)) -> bool !try
+  (must-throw (lambda () -> i64 (funcall f a b))))
+
+;; A three-argument encoder must throw, on the same terms as `bad2`.
+(def- bad3 ((f (fn (i64 i64 i64) i64)) (a i64) (b i64) (c i64)) -> bool !try
+  (must-throw (lambda () -> i64 (funcall f a b c))))
+
+;; A four-argument encoder must throw, on the same terms as `bad2`.
+(def- bad4 ((f (fn (i64 i64 i64 i64) i64)) (a i64) (b i64) (c i64) (d i64)) -> bool !try
+  (must-throw (lambda () -> i64 (funcall f a b c d))))
+
+;; A five-argument encoder must throw, on the same terms as `bad2`.
+(def- bad5 ((f (fn (i64 i64 i64 i64 i64) i64)) (a i64) (b i64) (c i64) (d i64) (e i64)) -> bool !try
+  (must-throw (lambda () -> i64 (funcall f a b c d e))))
+
 ;; Test 2: negative `!try` encoder checks (`x18`, SP/ZR role separation, `cset` AL/NV, UNPREDICTABLE pairs, bounds).
 (def- run-neg-enc () -> i64 (!io !try)
-  (let ((ok (and ;; x18 forbidden
-                 (must-throw (lambda () -> i64 (enc/enc-add-reg 1 18 0 1)))
-                 (must-throw (lambda () -> i64 (enc/enc-add-reg 1 0 18 1)))
-                 (must-throw (lambda () -> i64 (enc/enc-ldr-imm 0 18 0 0)))
-                 ;; Distinct REG-SP (32) vs REG-ZR (31) role checks!
-                 (must-throw (lambda () -> i64 (enc/enc-add-imm 1 (enc/REG-ZR) 0 8 0)))
-                 (must-throw (lambda () -> i64 (enc/enc-add-imm 0 (enc/REG-SP) 0 8 0))) ;; 32-bit WSP forbidden!
-                 (must-throw (lambda () -> i64 (enc/enc-ldr-imm 1 0 (enc/REG-ZR) 0)))
-                 (must-throw (lambda () -> i64 (enc/enc-add-reg 1 (enc/REG-SP) 0 1)))
-                 (must-throw (lambda () -> i64 (enc/enc-orr-reg 1 0 (enc/REG-SP) 1)))
-                 (must-throw (lambda () -> i64 (enc/enc-fmov-x-to-d 0 (enc/REG-SP))))
-                 (must-throw (lambda () -> i64 (enc/enc-and-imm-mask 0 (enc/REG-ZR) 2 6)))
-                 (must-throw (lambda () -> i64 (enc/enc-and-imm-mask 1 (enc/REG-SP) 2 6)))
+  (let ((ok (and
+                 ;; x18 forbidden
+                 (bad4 enc/enc-add-reg 1 18 0 1) (bad4 enc/enc-add-reg 1 0 18 1) (bad4 enc/enc-ldr-imm 0 18 0 0)
+                 ;; Distinct REG-SP (32) vs REG-ZR (31) role checks! (32-bit WSP forbidden)
+                 (bad5 enc/enc-add-imm 1 (enc/REG-ZR) 0 8 0) (bad5 enc/enc-add-imm 0 (enc/REG-SP) 0 8 0)
+                 (bad4 enc/enc-ldr-imm 1 0 (enc/REG-ZR) 0) (bad4 enc/enc-add-reg 1 (enc/REG-SP) 0 1)
+                 (bad4 enc/enc-orr-reg 1 0 (enc/REG-SP) 1) (bad2 enc/enc-fmov-x-to-d 0 (enc/REG-SP))
+                 (bad4 enc/enc-and-imm-mask 0 (enc/REG-ZR) 2 6) (bad4 enc/enc-and-imm-mask 1 (enc/REG-SP) 2 6)
                  (must-throw (lambda () -> i64 (enc/enc-ret (enc/REG-ZR))))
                  (must-throw (lambda () -> i64 (enc/enc-ret (enc/REG-SP))))
                  ;; Condition code bounds: cset rejects CC-AL (14) & NV (15); csel/bcond/fcsel reject NV (15)!
-                 (must-throw (lambda () -> i64 (enc/enc-cset 1 0 (enc/CC-AL))))
-                 (must-throw (lambda () -> i64 (enc/enc-cset 0 0 15)))
-                 (must-throw (lambda () -> i64 (enc/enc-csel 1 0 1 2 15)))
-                 (must-throw (lambda () -> i64 (enc/enc-bcond 15 1)))
-                 (must-throw (lambda () -> i64 (enc/enc-fcsel-s 0 1 2 15)))
-                 (must-throw (lambda () -> i64 (enc/enc-fcsel-d 0 1 2 15)))
+                 (bad3 enc/enc-cset 1 0 (enc/CC-AL)) (bad3 enc/enc-cset 0 0 15) (bad5 enc/enc-csel 1 0 1 2 15)
+                 (bad2 enc/enc-bcond 15 1) (bad4 enc/enc-fcsel-s 0 1 2 15) (bad4 enc/enc-fcsel-d 0 1 2 15)
                  ;; CONSTRAINED UNPREDICTABLE load/store pairs!
-                 (must-throw (lambda () -> i64 (enc/enc-ldp-off 1 1 (enc/REG-SP) 0)))
-                 (must-throw (lambda () -> i64 (enc/enc-ldp-d-off 8 8 (enc/REG-SP) 0)))
-                 (must-throw (lambda () -> i64 (enc/enc-stp-pre 1 2 1 -16)))
-                 (must-throw (lambda () -> i64 (enc/enc-ldp-post 1 2 2 16)))
+                 (bad4 enc/enc-ldp-off 1 1 (enc/REG-SP) 0) (bad4 enc/enc-ldp-d-off 8 8 (enc/REG-SP) 0)
+                 (bad4 enc/enc-stp-pre 1 2 1 -16) (bad4 enc/enc-ldp-post 1 2 2 16)
                  ;; Immediate, alignment, width & lane edges
-                 (must-throw (lambda () -> i64 (enc/enc-ldr-imm 0 1 2 2)))
-                 (must-throw (lambda () -> i64 (enc/enc-ldr-imm 0 1 2 -4)))
-                 (must-throw (lambda () -> i64 (enc/enc-ldr-fp-imm 16 0 1 8)))
-                 (must-throw (lambda () -> i64 (enc/enc-stp-pre 29 30 (enc/REG-SP) -4)))
-                 (must-throw (lambda () -> i64 (enc/enc-stp-pre 29 30 (enc/REG-SP) -520)))
-                 (must-throw (lambda () -> i64 (enc/enc-add-imm 1 0 1 4096 0)))
-                 (must-throw (lambda () -> i64 (enc/enc-movz 0 0 1 2)))
-                 (must-throw (lambda () -> i64 (enc/enc-and-imm-mask 0 1 2 32)))
-                 (must-throw (lambda () -> i64 (enc/enc-vdup-4s-elem 0 1 4)))
-                 (must-throw (lambda () -> i64 (enc/enc-vumov-d 0 1 2)))
-                 (must-throw (lambda () -> i64 (enc/enc-vins-h-gpr 0 8 1)))
-                 (must-throw (lambda () -> i64 (enc/enc-vfadd-4s 32 0 1)))
+                 (bad4 enc/enc-ldr-imm 0 1 2 2) (bad4 enc/enc-ldr-imm 0 1 2 -4)
+                 (bad4 enc/enc-ldr-fp-imm 16 0 1 8) (bad4 enc/enc-stp-pre 29 30 (enc/REG-SP) -4)
+                 (bad4 enc/enc-stp-pre 29 30 (enc/REG-SP) -520) (bad5 enc/enc-add-imm 1 0 1 4096 0)
+                 (bad4 enc/enc-movz 0 0 1 2) (bad4 enc/enc-and-imm-mask 0 1 2 32)
+                 (bad3 enc/enc-vdup-4s-elem 0 1 4) (bad3 enc/enc-vumov-d 0 1 2) (bad3 enc/enc-vins-h-gpr 0 8 1)
+                 (bad3 enc/enc-vfadd-4s 32 0 1)
                  (must-throw (lambda () -> i64 (buf/buf-off (buf/b-add-off (buf/buf-new) 0 1 16777216 (enc/REG-ZR))))))))
-    (if ok 0 (progn (print-err "[FAIL] a64_enc negative rejection test failed") 1))))
+    (if ok 0 (err-rc "[FAIL] a64_enc negative rejection test failed" 1))))
 
 ;; Test 3: `readelf -aW` (checking stderr for zero warnings) + AArch64 `objdump -dr` verification of `obj_elf`.
 (def- run-elf-tool-check ((tdir str) (od-bin (? str))) -> i64 (!io !fs !fs-ro !exec)
   (let ((re-bin (sh/which "readelf")))
     (if (null re-bin)
-      (progn (print "[SKIP] a64_enc_clang_test (readelf): readelf not found") 0)
-      (let* ((code (strbuf-to-str
-                     (enc/emit-insns! (strbuf-new 32)
-                       (list (enc/enc-adrp 9 0)
-                             (enc/enc-add-imm 1 9 9 0 0)
-                             (enc/enc-ldr-fp-imm 16 0 9 0)
-                             (enc/enc-vfmla-4s 0 0 0)
-                             (enc/enc-ldar-w 10 0)
-                             (enc/enc-stlr-w 10 0)
-                             (enc/enc-ret (enc/REG-LR))))))
-             (ro (strbuf-to-str (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! (strbuf-new 16) 1.5) -2.25) 3.5) 4.0)))
+      (say-rc "[SKIP] a64_enc_clang_test (readelf): readelf not found" 0)
+      (let* ((code (insns-bs (append (tbl-load) (list (enc/enc-vfmla-4s 0 0 0) (enc/enc-ldar-w 10 0)
+                                                        (enc/enc-stlr-w 10 0) (enc/enc-ret (enc/REG-LR))))))
+             (ro (f32-vec 1.5 -2.25 3.5 4.0))
              (syms (list (oe/make-objsym "adsp_probe_fn" (oe/SEC-TEXT) 0 (len code) t)
                          (oe/make-objsym ".Lconst0" (oe/SEC-RODATA) 0 16 nil)))
-             (rels (list (oe/make-objreloc 0 ".Lconst0" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)
-                         (oe/make-objreloc 4 ".Lconst0" (oe/R-AARCH64-ADD-ABS-LO12-NC) 0)))
              (obj-p (sh/path-join tdir "adsp_probe.o")))
-        (match (oe/emit-elf64-reloc code ro 16 syms rels)
+        (match (oe/emit-elf64-reloc code ro 16 syms (tbl-rels ".Lconst0"))
           ((res/Err m) (progn (print-err (cat "[FAIL] emit-elf64-reloc: " m)) 1))
           ((res/Ok bs)
             (progn
@@ -514,24 +438,16 @@
                      (o1 (at r1 1))
                      (e1 (at r1 2)))
                 (cond
-                  ((not (and (fx= (at r1 0) 0)
-                             (not (s/contains e1 "Warning"))
-                             (s/contains o1 "AArch64")
-                             (s/contains o1 ".note.GNU-stack")
-                             (s/contains o1 "$x")
-                             (s/contains o1 "$d")
-                             (s/contains o1 "HIDDEN")
-                             (s/contains o1 "adsp_probe_fn")
-                             (s/contains o1 "R_AARCH64_ADR_PREL_PG_HI21")
-                             (s/contains o1 "R_AARCH64_ADD_ABS_LO12_NC")
+                  ((not (and (fx= (at r1 0) 0) (not (s/contains e1 "Warning"))
+                             (has-all o1 (list "AArch64" ".note.GNU-stack" "$x" "$d" "HIDDEN"
+                                               "adsp_probe_fn" "R_AARCH64_ADR_PREL_PG_HI21" "R_AARCH64_ADD_ABS_LO12_NC"))
                              (not (s/contains o1 ".eh_frame"))))
                    (progn (print-err (cat "[FAIL] readelf -aW check failed:\n" o1 "\nstderr=" e1)) 1))
-                  ((null od-bin)
-                   (progn (print "[SKIP] a64_enc_clang_test (objdump -dr): AArch64-capable objdump not found") 0))
+                  ((null od-bin) (say-rc "[SKIP] a64_enc_clang_test (objdump -dr): AArch64-capable objdump not found" 0))
                   (t
                    (let* ((r2 (sh/exec-cmd (list od-bin "-dr" obj-p) ""))
                           (o2 (at r2 1)))
-                     (if (and (fx= (at r2 0) 0) (s/contains o2 "fmla") (s/contains o2 "ldar") (s/contains o2 "stlr"))
+                     (if (and (fx= (at r2 0) 0) (has-all o2 (list "fmla" "ldar" "stlr")))
                        (progn (print "[OK] obj_elf ET_REL verified by readelf -aW (0 warnings) + objdump -dr") 0)
                        (progn (print-err (cat "[FAIL] objdump -dr check failed:\n" o2)) 1)))))))))))))
 
@@ -539,38 +455,20 @@
 ;; `qemu-aarch64`, and verify exact 20-byte stdout from NEON `fmla` on `.rodata` + `stlr`/`ldar`!
 (def- run-qemu-exec ((tdir str)) -> i64 (!io !fs !fs-ro !exec)
   (if-some (qemu (sh/which "qemu-aarch64"))
-      (let* ((insns (list (enc/enc-adrp 9 0)
-                          (enc/enc-add-imm 1 9 9 0 0)
-                          (enc/enc-ldr-fp-imm 16 0 9 0)
-                          (enc/enc-vorr-16b 1 0 0)
-                          (enc/enc-vfmla-4s 1 0 0)
-                          (enc/enc-movz 1 10 80 1) ;; 0x500000
-                          (enc/enc-str-fp-imm 16 1 10 0)
-                          (enc/enc-movz 0 11 22136 0)
-                          (enc/enc-movk 0 11 4660 1)
-                          (enc/enc-add-imm 1 12 10 64 0)
-                          (enc/enc-stlr-w 11 12)
-                          (enc/enc-ldar-w 13 12)
-                          (enc/enc-str-imm 0 13 10 16)
-                          (enc/enc-movz 1 0 1 0)
-                          (enc/enc-orr-reg 1 1 (enc/REG-ZR) 10)
-                          (enc/enc-movz 1 2 20 0)
-                          (enc/enc-movz 1 8 64 0)
-                          (test-linux-svc0)
-                          (enc/enc-movz 1 0 0 0)
-                          (enc/enc-movz 1 8 94 0)
-                          (test-linux-svc0)))
-             (code (strbuf-to-str (enc/emit-insns! (strbuf-new 96) insns)))
-             (ro (strbuf-to-str (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! (strbuf-new 16) 1.5) -2.25) 3.5) 4.0)))
+      (let* ((code (insns-bs (append (tbl-load)
+                                     (list (enc/enc-vorr-16b 1 0 0) (enc/enc-vfmla-4s 1 0 0) (enc/enc-movz 1 10 80 1) ;; x10 = 0x500000
+                                           (enc/enc-str-fp-imm 16 1 10 0) (enc/enc-movz 0 11 22136 0)
+                                           (enc/enc-movk 0 11 4660 1) (enc/enc-add-imm 1 12 10 64 0)
+                                           (enc/enc-stlr-w 11 12) (enc/enc-ldar-w 13 12)
+                                           (enc/enc-str-imm 0 13 10 16) (enc/enc-movz 1 0 1 0)
+                                           (enc/enc-orr-reg 1 1 (enc/REG-ZR) 10) (enc/enc-movz 1 2 20 0)
+                                           (enc/enc-movz 1 8 64 0) (test-linux-svc0) (enc/enc-movz 1 0 0 0)
+                                           (enc/enc-movz 1 8 94 0) (test-linux-svc0)))))
+             (ro (f32-vec 1.5 -2.25 3.5 4.0))
              (syms (list (oe/make-objsym ".Lvec" (oe/SEC-RODATA) 0 16 nil)))
-             (rels (list (oe/make-objreloc 0 ".Lvec" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)
-                         (oe/make-objreloc 4 ".Lvec" (oe/R-AARCH64-ADD-ABS-LO12-NC) 0)))
              (exe-p (sh/path-join tdir "a64_neon_live"))
-             (want (strbuf-to-str
-                     (enc/emit-u32!
-                       (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! (strbuf-new 20) 3.75) 2.8125) 15.75) 20.0)
-                       305419896))))
-        (match (oe/emit-elf64-exec code 0 ro 16 syms rels 5242880 "" 4096)
+             (want (cat (f32-vec 3.75 2.8125 15.75 20.0) (insns-bs (list 305419896)))))
+        (match (oe/emit-elf64-exec code 0 ro 16 syms (tbl-rels ".Lvec") 5242880 "" 4096)
           ((res/Err m) (progn (print-err (cat "[FAIL] emit-elf64-exec: " m)) 1))
           ((res/Ok bs)
            (progn
@@ -582,11 +480,9 @@
                         (out (at r 1)))
                    (if (and (fx= (at r 0) 0) (equal out want))
                      (progn (print "[OK] obj_elf ET_EXEC live on qemu-aarch64: NEON fmla + adrp/add + ldar/stlr bit-exact") 0)
-                     (progn
-                       (print-err (cat "[FAIL] qemu-aarch64 live run rc=" (str (at r 0))
-                                       " outlen=" (str (len out)) " err=" (at r 2)))
-                       1)))))))))
-    (progn (print "[SKIP] a64_enc_clang_test (qemu-aarch64): qemu-aarch64 not found") 0)))
+                     (err-rc (cat "[FAIL] qemu-aarch64 live run rc=" (str (at r 0))
+                                  " outlen=" (str (len out)) " err=" (at r 2)) 1)))))))))
+    (say-rc "[SKIP] a64_enc_clang_test (qemu-aarch64): qemu-aarch64 not found" 0)))
 
 ;; Find Mach-O `nlist_64` index of symbol named `want-nm` (exact C string in `strtab`), or `-1`.
 (def- find-macho-sym ((bs str) (sym-off i64) (nsyms i64) (str-off i64) (want-nm str) (i i64)) -> i64
@@ -595,6 +491,17 @@
            (strx (u32-at bs p))
            (nm (cstr-at bs (fx+ str-off strx) (fx+ str-off strx))))
       (if (equal nm want-nm) i (find-macho-sym bs sym-off nsyms str-off want-nm (fx+ i 1))))))
+
+;; The same u32 field at `off` in both objects.
+(def- same32 ((a str) (b str) (off i64)) -> bool (fx= (u32-at a off) (u32-at b off)))
+
+;; The same u64 field at `off` in both objects.
+(def- same64 ((a str) (b str) (off i64)) -> bool (fx= (u64-at a off) (u64-at b off)))
+
+;; A Mach-O `nlist_64` at differing offsets matches on `n_type`, then `n_sect`, then `n_value`.
+(def- nlist= ((a str) (ao i64) (b str) (bo i64)) -> bool
+  (and (fx= (byte a (fx+ ao 4)) (byte b (fx+ bo 4))) (fx= (byte a (fx+ ao 5)) (byte b (fx+ bo 5)))
+       (fx= (u64-at a (fx+ ao 8)) (u64-at b (fx+ bo 8)))))
 
 ;; Test 5: full Mach-O Clang comparison across macOS 14, iOS 17, and iOS Sim 17.
 ;; Probes target support separately first; compares header (incl. flags=0x2000), LC_SEGMENT_64, sections,
@@ -613,18 +520,10 @@
       (if (not (fx= (at r 0) 0))
         (progn (print-err (cat "[FAIL] clang assemble Mach-O fixture(" tag ") failed:\n" (at r 2))) -1)
         (let* ((cb (read-file (cat stem ".o")))
-               (code (strbuf-to-str
-                       (enc/emit-insns! (strbuf-new 16)
-                         (list (enc/enc-adrp 9 0)
-                               (enc/enc-add-imm 1 9 9 0 0)
-                               (enc/enc-ldr-fp-imm 16 0 9 0)
-                               (enc/enc-ret (enc/REG-LR))))))
-               (ro (strbuf-to-str (enc/emit-insns! (strbuf-new 16) (list 0 0 0 0))))
+               (code (insns-bs (append (tbl-load) (list (enc/enc-ret (enc/REG-LR))))))
                (syms (list (oe/make-objsym "adsp_m" (oe/SEC-TEXT) 0 16 t)
-                           (oe/make-objsym "tbl0" (oe/SEC-RODATA) 0 16 nil)))
-               (rels (list (oe/make-objreloc 0 "tbl0" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)
-                           (oe/make-objreloc 4 "tbl0" (oe/R-AARCH64-ADD-ABS-LO12-NC) 0))))
-          (match (om/emit-macho64-reloc plat code ro 16 syms rels)
+                           (oe/make-objsym "tbl0" (oe/SEC-RODATA) 0 16 nil))))
+          (match (om/emit-macho64-reloc plat code (insns-bs (list 0 0 0 0)) 16 syms (tbl-rels "tbl0"))
             ((res/Err m) (progn (print-err (cat "[FAIL] emit-macho64-reloc(" tag "): " m)) -1))
             ((res/Ok ob)
              (let* ((c-reloff (u32-at cb 160)) (o-reloff (u32-at ob 160))
@@ -640,42 +539,22 @@
                     (o-exp (find-macho-sym ob o-symoff o-nsym o-stroff "_adsp_m" 0))
                     (c-ep (if (fx>= c-exp 0) (fx+ c-symoff (fx* c-exp 16)) 0))
                     (o-ep (if (fx>= o-exp 0) (fx+ o-symoff (fx* o-exp 16)) 0)))
-               (if (and (fx= (u32-at cb 0) (u32-at ob 0))     ;; MH_MAGIC_64
-                        (fx= (u32-at cb 4) (u32-at ob 4))     ;; CPU_TYPE_ARM64
-                        (fx= (u32-at cb 8) (u32-at ob 8))     ;; CPU_SUBTYPE_ARM64_ALL
-                        (fx= (u32-at cb 12) (u32-at ob 12))   ;; MH_OBJECT
-                        (fx= (u32-at cb 16) (u32-at ob 16))   ;; ncmds == 4
-                        (fx= (u32-at cb 20) (u32-at ob 20))   ;; sizeofcmds == 360
-                        (fx= (u32-at cb 24) (u32-at ob 24))   ;; flags == MH_SUBSECTIONS_VIA_SYMBOLS (0x2000)!
-                        (fx= (u64-at cb 64) (u64-at ob 64))   ;; LC_SEGMENT_64 vmsize
-                        (fx= (u64-at cb 80) (u64-at ob 80))   ;; LC_SEGMENT_64 filesize
-                        (fx= (u32-at cb 168) (u32-at ob 168)) ;; __text flags
-                        (fx= (u64-at cb 216) (u64-at ob 216)) ;; __const addr == 16
-                        (fx= (u32-at cb 236) (u32-at ob 236)) ;; __const align == 4
-                        (fx= (u32-at cb 264) (u32-at ob 264)) ;; LC_BUILD_VERSION
-                        (fx= (u32-at cb 272) (u32-at ob 272)) ;; platform
-                        (fx= (u32-at cb 276) (u32-at ob 276)) ;; minos
-                        (fx= (u32-at cb 280) (u32-at ob 280)) ;; sdk == 0
-                        (fx= (u32-at cb 284) (u32-at ob 284)) ;; ntools == 0
+               (if (and ;; Header: magic, CPU type/subtype, MH_OBJECT, ncmds, sizeofcmds, flags 0x2000
+                        (bool-cases (lambda ((o i64)) -> bool (same32 cb ob o)) (0) (4) (8) (12) (16) (20) (24))
+                        (bool-cases (lambda ((o i64)) -> bool (same64 cb ob o)) (64) (80)) ;; segment vmsize/filesize
+                        (same32 cb ob 168) (same64 cb ob 216) ;; __text flags, __const addr == 16
+                        ;; __const align, LC_BUILD_VERSION, platform, minos, sdk, ntools
+                        (bool-cases (lambda ((o i64)) -> bool (same32 cb ob o)) (236) (264) (272) (276) (280) (284))
                         ;; LC_DYSYMTAB: nlocalsym, nextdefsym, nundefsym == 0
-                        (fx= (u32-at ob 320) 0) (fx= (u32-at ob 324) 1)
-                        (fx= (u32-at ob 328) 1) (fx= (u32-at ob 332) 1)
-                        (fx= (u32-at ob 336) 2) (fx= (u32-at ob 340) 0)
-                        (fx= (u32-at cb 340) 0)
-                        ;; Relocations match address, flags, AND resolved target symbol (n_type=0x0E, n_sect=2, n_value=16)!
-                        (fx= (u32-at cb c-reloff) (u32-at ob o-reloff))
-                        (fx= (fxshr c-rw0 24) (fxshr o-rw0 24))
-                        (fx= (u32-at cb (fx+ c-reloff 8)) (u32-at ob (fx+ o-reloff 8)))
-                        (fx= (fxshr c-rw1 24) (fxshr o-rw1 24))
-                        (fx= o-r0s o-r1s)
-                        (fx= (byte cb (fx+ c-t0 4)) (byte ob (fx+ o-t0 4)))   ;; n_type == 0x0E
-                        (fx= (byte cb (fx+ c-t0 5)) (byte ob (fx+ o-t0 5)))   ;; n_sect == 2
-                        (fx= (u64-at cb (fx+ c-t0 8)) (u64-at ob (fx+ o-t0 8))) ;; n_value == 16
-                        ;; Exported `_adsp_m` nlist matches Clang (`n_type == 0x1F`, `n_sect == 1`, `n_value == 0`)!
+                        (fields= ((u32-at ob 320) 0) ((u32-at ob 324) 1) ((u32-at ob 328) 1) ((u32-at ob 332) 1)
+                                 ((u32-at ob 336) 2) ((u32-at ob 340) 0) ((u32-at cb 340) 0))
+                        ;; Relocations match address and flags, and resolve to one target symbol
+                        (fields= ((u32-at cb c-reloff) (u32-at ob o-reloff)) ((fxshr c-rw0 24) (fxshr o-rw0 24))
+                                 ((u32-at cb (fx+ c-reloff 8)) (u32-at ob (fx+ o-reloff 8)))
+                                 ((fxshr c-rw1 24) (fxshr o-rw1 24)) (o-r0s o-r1s))
+                        (nlist= cb c-t0 ob o-t0) ;; target: n_type 0x0E, n_sect 2, n_value 16
                         (fx>= c-exp 0) (fx>= o-exp 0)
-                        (fx= (byte cb (fx+ c-ep 4)) (byte ob (fx+ o-ep 4)))   ;; 0x1F private extern
-                        (fx= (byte cb (fx+ c-ep 5)) (byte ob (fx+ o-ep 5)))   ;; n_sect == 1
-                        (fx= (u64-at cb (fx+ c-ep 8)) (u64-at ob (fx+ o-ep 8)))) ;; n_value == 0
+                        (nlist= cb c-ep ob o-ep)) ;; exported: 0x1F private extern, n_sect 1, n_value 0
                  1
                  (progn (print-err (cat "[FAIL] obj_macho vs clang mismatch for " tag)) -1))))))))))
 
@@ -693,10 +572,9 @@
                                             (if (fx= r3 1) (list "iOS Sim 14") nil)))
                             " / ")))
             (if (equal ok-plats "") 0
-              (progn
-                (print (cat "[OK] obj_macho MH_OBJECT verified vs clang (hdr/flags/seg/build/dysym/nlist/reloc-sym) across " ok-plats))
-                0)))))
-    (progn (print "[SKIP] a64_enc_clang_test (macho): clang not found") 0)))
+              (say-rc (cat "[OK] obj_macho MH_OBJECT verified vs clang (hdr/flags/seg/build/dysym/nlist/reloc-sym) across "
+                           ok-plats) 0)))))
+    (say-rc "[SKIP] a64_enc_clang_test (macho): clang not found" 0)))
 
 ;; Main test entrypoint; prints 0 on pass.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)

@@ -1,22 +1,6 @@
-;;; tests/audio_rt/compiler/xfade_feedback_test.aln -- pure tests of dual-instance bank crossfade warm-up and
-;;; graph-level delayed feedback cycles (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.3, 5.4, 5.5, 6.1, 6.3, and 9).
-;;; Pure (--caps none --strict-types); prints 0 on pass.
-;;; Covers:
-;;;   1. Linear crossfade blend accuracy, exact final-frame handoff, warm-up replay (`H_w = 16` vs `H_w = 0`)
-;;;      on non-constant signal, three partial bank groups coalescing into one pending bank during an active
-;;;      crossfade, exact-retirement-boundary split (`[10, 8, 6]` + group stamped AT exact retirement frame 10),
-;;;      full `bank_set` cancellation (checking `hp = 0, prog = 0, fading = nil, has-pending = nil`, plus reset
-;;;      of `xf_eq` and `hist_eq`), and coincident control-tick + crossfade retirement Phase 2 order matching Lean;
-;;;   2. W1 (`adsp_w1_biquad8`) alternating banks + genuine 20 Hz high-Q (`Q = 10`, `fs = 48000`, `margin = 0.0001`)
-;;;      biquad crossfade with transient check and update verification;
-;;;   3. Graph-level delayed feedback cycles: crossfaded biquad inside `NDelayInt` feedback loop with non-zero
-;;;      internal `fb = 0.25` verified against exact recurrence, cross-coupled stereo `NDelayFrac` ping-pong
-;;;      delay, mixed acyclic `NLimiter(la=4) -> NDelayInt` alongside an unrelated feedback cycle (`latency = 4`),
-;;;      genuine `FLT_MAX`/`+Inf` fault recovery inside a feedback loop verifying finite guarded state & recovery,
-;;;      and C11 + audited wasm32 emission;
-;;;   4. Program-level & graph-level negative controls: zero-delay algebraic cycles, lookahead feeding cyclic
-;;;      delay, cross-step delay `wr`-before-`rd`, and `bank-xf-error` isolation checks (shared extra KState,
-;;;      sibling-step `sb` read, non-zero `hist` `ResetInit`, and mismatched `active`/`xf` `ResetInit`).
+;;; Pure dual-instance bank crossfade and delayed feedback checks (docs/ALIEN-AUDIO-DSP-DESIGN.md
+;;; 5.3-5.5, 6.1, 6.3, 9): warm-up and retirement boundaries, high-Q and feedback cycles
+;;; with fault recovery, program negatives, LICM hygiene, and blend bounds.
 
 (import result :as res)
 (import audio_rt.ir :as ir)
@@ -33,8 +17,60 @@
 (import audio_rt_test_helpers :only (first-fail rep-f has take-n))
 (import audio_rt_lower_helpers :only (must-lower))
 (import compiler.backend_helpers :only (emits-c11 audits-wasm))
+(import compiler.check_helpers :only (bool-cases check-cases))
 (import dsp.sample_helpers :only (near all-finite drop-n sample-list samples-near impulse))
 (import audio_rt_ref_helpers :only (checked-state start-ok channel first-sample mono push-groups section-events))
+
+;; A graph parameter, in declaration order.
+(def- par ((id i64) (nm str) (lo f64) (hi f64) (d f64) (sl f64)) -> gr/GParam (gr/make-gparam id nm lo hi d sl))
+;; A graph node with its input ports.
+(def- nd ((id i64) (nm str) (nk gr/NodeKind) (ins (list gr/GPort))) -> gr/GNode (gr/make-gnode id nm nk ins))
+;; Output port q of node id.
+(def- pt ((id i64) (q i64)) -> gr/GPort (gr/GNodePort id q))
+;; An unfused 48 kHz graph; the caller still names every budget and the ceiling.
+(def- graph ((nm str) (mf i64) (ci i64) (co i64) (ring i64) (bud i64) (grp i64) (ceil i64)
+             (ps (list gr/GParam)) (bs (list gr/GBank)) (ns (list gr/GNode)) (outs (list gr/GPort))) -> gr/Graph
+  (gr/make-graph nm mf ci co (list 48000) ring bud grp nil ceil ps bs ns outs))
+;; An unfused 48 kHz IR kernel with explicit budgets.
+(def- kern ((nm str) (mf i64) (ci i64) (co i64) (ring i64) (bud i64) (grp i64) (ceil i64)
+            (regs (list ir/Region)) (steps (list ir/Step))) -> ir/Kernel
+  (ir/make-kernel nm mf ci co (list 48000) ring bud grp nil ceil regs steps))
+;; A 16-byte-aligned IR region.
+(def- reg ((nm str) (e ir/Elem) (n i64) (k ir/RKind) (owner str)) -> ir/Region (ir/make-region nm e n 16 k owner))
+;; A program with no latency, tables, constants, or custom events.
+(def- prog ((k ir/Kernel) (ps (list sc/ParamSpec)) (bs (list sc/BankSpec)) (ds (list sc/DelaySpec))
+            (wires (list (list sc/Wire))) (outs (list sc/Wire)) (resets (list sc/ResetInit))) -> sc/Program
+  (sc/program-build k 0 ps nil bs ds wires outs resets nil nil))
+;; State after queueing one event group, status checked.
+(def- push ((q sc/Program) (st sc/SchedState) (evs (list sc/Event))) -> sc/SchedState
+  (checked-state (sc/sched-ring-push-n q st evs)))
+;; True when sample i sits within tol of the expected value, with near's finite checks.
+(def- at-is ((xs (list f64)) (i i64) (v f64) (tol f64)) -> bool (near (nth i xs) v tol))
+;; True when a violation list is non-empty and its first entry names the reason. The and
+;; matters here, since it keeps car away from an empty list.
+(def- viol-is ((v (list str)) (txt str)) -> bool (and (not (null v)) (has (car v) txt)))
+;; The four bank regions every hand-built crossfade fixture shares.
+(def- bank-regs () -> (list ir/Region)
+  (list (reg "ba" (ir/EF32) 5 (ir/KBank) "") (reg "bt" (ir/EF32) 5 (ir/KBank) "")
+        (reg "bp" (ir/EF32) 5 (ir/KBank) "") (reg "bs" (ir/EF32) 5 (ir/KStage) "")))
+;; A five-coefficient crossfading bank spec over the named state regions.
+(def- bank-spec ((states (list str)) (hist i64)) -> sc/BankSpec
+  (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 5 5 t 100.0 0.001 t
+                    (list 0 1 2 3 4) (list 1.0 0.0 0.0 0.0 0.0) states 4 hist))
+;; An f32 local.
+(def- letf ((nm str) (e ir/Expr)) -> ir/Stmt (ir/SLet nm (ir/TF32) e))
+;; An i32 local.
+(def- leti ((nm str) (e ir/Expr)) -> ir/Stmt (ir/SLet nm (ir/TI32) e))
+;; An f32 addition.
+(def- fadd ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) (ir/TF32) a b))
+;; Slot 0 of an f32 region.
+(def- ld0 ((nm str)) -> ir/Expr (ir/XLoad (ir/TF32) nm (ir/IConst 0)))
+;; The filter step the crossfade fixtures share: y = in * ba[0], guarded into its state.
+(def- filt-step ((nm str) (state str)) -> ir/Step
+  (ir/make-step nm (ir/SKFrame) 1 1
+    (list (letf "y" (ir/XFBin (ir/FMul) (ir/TF32) (ir/XIn 0) (ld0 "ba")))
+          (ir/SStore (ir/TF32) state (ir/IConst 0) (ir/XGuard (ir/TF32) (ir/XVar "y") (ir/XF32 0)))
+          (ir/SOut 0 (ir/XVar "y")))))
 
 ;; True when `xs` is non-empty and every element is finite.
 (def- all-finite-nonempty ((xs (list f64))) -> bool (and (not (null xs)) (all-finite xs)))
@@ -50,13 +86,15 @@
     (and (match (at v i) ((ev/VF x) (f64= x 0.0)) (_ nil))
          (vec-all-zero-f v (fx+ i 1) n))))
 
-;; Build a 2-section mono biquad graph with configurable crossfade `(fl, hw)`.
+;; A state region that exists and holds only zeros; the and guards the optional.
+(def- zero-region ((v (? (vec ev/Val)))) -> bool (and (not (null v)) (vec-all-zero-f v 0 (len v))))
+
+;; A two-section mono biquad graph with crossfade length fl and warm-up history hw.
 (def- bq2-xf-graph ((fl i64) (hw i64)) -> gr/Graph
-  (let* ((defs (list 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0))
-         (bk (gr/make-gbank 0 "bq2" 2 t 100.0 0.001 defs fl hw))
-         (n0 (gr/make-gnode 0 "eq" (gr/NBiquad 1 2 0) (list (gr/GIn 0)))))
-    (gr/make-graph "adsp_bq2_xf" 64 1 1 (list 48000) 6 32 8 nil 196608 nil (list bk) (list n0)
-                   (list (gr/GNodePort 0 0)))))
+  (graph "adsp_bq2_xf" 64 1 1 6 32 8 196608 nil
+         (list (gr/make-gbank 0 "bq2" 2 t 100.0 0.001
+                              (list 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0) fl hw))
+         (list (nd 0 "eq" (gr/NBiquad 1 2 0) (list (gr/GIn 0)))) (list (pt 0 0))))
 
 ;; Run split chunks `cs` on 1-channel input `in0` starting at offset `off`, concatenating outputs.
 (def- run-splits-1ch ((p sc/Program) (st sc/SchedState) (in0 (list f64)) (off i64) (cs (list i64)) (acc (list f64)))
@@ -74,353 +112,243 @@
 (def- gain-event ((sec i64) (frame i64) (gain f64)) -> (list sc/Event)
   (section-events 0 sec frame (impulse 5 gain)))
 
-;; 1. Dual-instance crossfade warm-up (`H_w = 16` vs `H_w = 0` on non-constant signal), exact linear ramp,
-;;    3 partial groups coalescing during one active crossfade, EXACT-RETIREMENT-BOUNDARY split `[10, 8, 6]`
-;;    + bank group stamped AT exact retirement frame 10, and FULL `bank_set` cancel verification!
+;; 1. Warm-up against cold start, the exact ramp, coalescing groups, retirement-boundary
+;; splits, and full bank_set cancellation.
 (def- t-crossfade-core () -> bool
   (let* ((p-warm (must-lower (bq2-xf-graph 8 16)))
          (p-cold (must-lower (bq2-xf-graph 8 0)))
-         ;; Non-constant input signal fed into lowpass (b0=0.25, a1=-0.75 -> DC gain 1.0):
-         ;; warmed Instance B starts near steady filtered output (> 0.85), cold Instance B drops sharply (< 0.78)!
+         ;; A non-constant signal into a lowpass: the warmed instance starts near steady state.
          (lp-ev (section-events 0 0 20 (list 0.25 0.0 0.0 -0.75 0.0)))
          (sig32 (nonconst-sig 32))
-         (sw0 (checked-state (sc/sched-ring-push-n p-warm (start-ok p-warm 48000) lp-ev)))
-         (sc0 (checked-state (sc/sched-ring-push-n p-cold (start-ok p-cold 48000) lp-ev)))
-         (ow (mono p-warm sw0 sig32 32))
-         (oc (mono p-cold sc0 sig32 32))
-         (yw (channel ow 0))
-         (yc (channel oc 0))
-         ;; Exact steady-state lowpass reference on the same non-constant signal: warm-up error at frame 27 << cold error!
+         (yw (channel (mono p-warm (push p-warm (start-ok p-warm 48000) lp-ev) sig32 32) 0))
+         (yc (channel (mono p-cold (push p-cold (start-ok p-cold 48000) lp-ev) sig32 32) 0))
          (p-ref (must-lower (bq2-xf-graph 0 0)))
          (s-ref (checked-state (sc/sched-bank-set p-ref (start-ok p-ref 48000) 0
                          (list 0.25 0.0 0.0 -0.75 0.0 1.0 0.0 0.0 0.0 0.0))))
-         (yref (nth 0 (sc/schedout-outs (mono p-ref s-ref sig32 32))))
-         (err-warm (fe/f-abs (f64- (nth 27 yw) (nth 27 yref))))
-         (err-cold (fe/f-abs (f64- (nth 27 yc) (nth 27 yref))))
-         ;; Exact linear ramp + 3 partial groups coalescing + exact retirement boundary split `[10, 8, 6]`:
-         ;; f2: sec0 -> b0=0.5 (fade #1 runs f2..f9, retires at boundary 10!).
-         ;; f4,f5,f6: 3 partial groups coalesce to pending [0.25, 0.8] (fade #2 auto-starts at f10..f17, retires at 18!).
-         ;; f10: group stamped AT EXACT retirement frame 10 (sec0 -> 0.4, queues pending [0.4, 0.8] -> fade #3 f18..f25!).
+         (yref (channel (mono p-ref s-ref sig32 32) 0))
+         ;; Fade 1 runs f2..f9; groups at f4, f5 and f6 coalesce into the pending bank for
+         ;; fade 2 (f10..f17), and the group stamped at retirement frame 10 queues fade 3.
          (st-u4 (push-groups p-warm (start-ok p-warm 48000)
-                  (list (gain-event 0 2 0.5) (gain-event 1 4 0.5)
-                        (gain-event 0 5 0.25) (gain-event 1 6 0.8))))
+                  (list (gain-event 0 2 0.5)
+                        (gain-event 1 4 0.5)
+                        (gain-event 0 5 0.25)
+                        (gain-event 1 6 0.8))))
          (st-u5 (push-groups p-warm st-u4 (list (gain-event 0 10 0.4))))
          (in24 (rep-f 24 1.0 nil))
          (ou (mono p-warm st-u5 in24 24))
          (yu (channel ou 0))
-         ;; Split right ON exact retirement boundaries 10 and 18 (`[10, 8, 6]`) MUST match unsplit bit-exact!
          (sp (run-splits-1ch p-warm st-u5 in24 0 (list 10 8 6) nil))
-         (ys (cdr sp))
-         ;; Full `bank_set` cancel verification during active fade + pending: check ALL 4 BankRt words + `xf_eq` + `hist_eq`!
+         ;; Cancel during an active fade with a pending bank, then inspect every runtime word.
          (st-mid (sc/schedout-state (mono p-warm st-u4 (rep-f 7 1.0 nil) 7)))
          (br-mid (map-get (sc/schedstate-banks st-mid) 0))
          (st-set (checked-state (sc/sched-bank-set p-warm st-mid 0 (list 0.6 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0))))
          (br-set (map-get (sc/schedstate-banks st-set) 0))
-         (xf-v (ev/slab-get (sc/schedstate-slab st-set) "xf_eq"))
-         (hs-v (ev/slab-get (sc/schedstate-slab st-set) "hist_eq"))
          (o-set (mono p-warm st-set (rep-f 4 1.0 nil) 4)))
-    (and ;; Warm-up error vs exact steady-state lowpass (< 0.005) is >10x smaller than cold start (> 0.05)!
-      (f64< err-warm 0.005)
-      (f64< 0.05 err-cold)
-      ;; Fade endpoints and the first blends of the two pending fades.
-      (samples-near yu (list (cons 1 1.0) (cons 2 0.9375) (cons 9 0.5) (cons 17 0.2)) 1.0e-6)
-      (samples-near yu (list (cons 10 (f64+ (f64* 0.875 0.5) (f64* 0.125 0.2)))
-                             (cons 18 (f64+ (f64* 0.875 0.2) (f64* 0.125 0.32)))) 1.0e-5)
-      ;; Exact-retirement-boundary split `[10, 8, 6]` == unsplit bit-exact on every sample & BankRt!
-      (equal yu ys)
-      (equal (sc/schedstate-banks (sc/schedout-state ou)) (sc/schedstate-banks (car sp)))
-      ;; Full bank_set cancellation check: ALL 4 BankRt words + xf_eq + hist_eq reset to 0!
-      (not (null br-mid))
-      (sc/bankrt-fading br-mid)
-      (sc/bankrt-has-pending br-mid)
-      (not (null br-set))
-      (fx= (sc/bankrt-active br-set) 0)
-      (not (sc/bankrt-fading br-set))
-      (fx= (sc/bankrt-prog br-set) 0)
-      (not (sc/bankrt-has-pending br-set))
-      (not (null xf-v))
-      (vec-all-zero-f xf-v 0 (len xf-v))
-      (not (null hs-v))
-      (vec-all-zero-f hs-v 0 (len hs-v))
-      (near (first-sample o-set 0) 0.6 1.0e-6)
-      ;; C11 + audited wasm32 emission succeeds!
-      (emits-c11 p-warm)
-      (audits-wasm p-warm nil)
-      (audits-wasm p-warm t))))
+    (and (f64< (fe/f-abs (f64- (nth 27 yw) (nth 27 yref))) 0.005)
+         (f64< 0.05 (fe/f-abs (f64- (nth 27 yc) (nth 27 yref))))
+         (bool-cases at-is
+           (yu 1 1.0 1.0e-6) (yu 2 0.9375 1.0e-6) (yu 9 0.5 1.0e-6)
+           (yu 10 (f64+ (f64* 0.875 0.5) (f64* 0.125 0.2)) 1.0e-5) (yu 17 0.2 1.0e-6)
+           (yu 18 (f64+ (f64* 0.875 0.2) (f64* 0.125 0.32)) 1.0e-5))
+         ;; Splitting on retirement boundaries 10 and 18 must match the unsplit run exactly.
+         (equal yu (cdr sp))
+         (equal (sc/schedstate-banks (sc/schedout-state ou)) (sc/schedstate-banks (car sp)))
+         ;; These stay in sequence, because each existence check guards the fields after it.
+         (not (null br-mid)) (sc/bankrt-fading br-mid) (sc/bankrt-has-pending br-mid)
+         (not (null br-set)) (fx= (sc/bankrt-active br-set) 0) (not (sc/bankrt-fading br-set))
+         (fx= (sc/bankrt-prog br-set) 0) (not (sc/bankrt-has-pending br-set))
+         (zero-region (ev/slab-get (sc/schedstate-slab st-set) "xf_eq"))
+         (zero-region (ev/slab-get (sc/schedstate-slab st-set) "hist_eq"))
+         (near (first-sample o-set 0) 0.6 1.0e-6)
+         (emits-c11 p-warm) (audits-wasm p-warm nil) (audits-wasm p-warm t))))
 
-;; 2. Genuine 20 Hz high-Q (`Q = 10`, `fs = 48000`, `margin = 0.0001`), W1 alternating banks, AND coincident
-;;    control-tick + crossfade-retirement Phase 2 ordering check (crossfade retires BEFORE control step runs!).
+;; 2. A genuine 20 Hz high-Q biquad, W1 alternating banks, and coincident Phase 2 ordering,
+;; where crossfade retirement and a control tick land on the same frame.
 (def- t-highq-and-phase2-order () -> bool
-  (let* (
-         ;; Genuine 20 Hz Q=10 lowpass at 48 kHz: w0=2*pi*20/48000=0.002617994, alpha=sin(w0)/20=0.0001308995
-         ;; a0=1.0001309, b0=b2=1.713e-6, b1=3.426e-6, a1=-1.9997313, a2=0.9997382 (passes margin 0.0001!).
-         (bk20 (gr/make-gbank 0 "hq20" 1 t 100.0 0.000001 (list 1.0 0.0 0.0 0.0 0.0) 16 64))
-         (g20 (gr/make-graph "adsp_hq20" 128 1 1 (list 48000) 6 16 8 nil 131072 nil (list bk20)
-                             (list (gr/make-gnode 0 "eq" (gr/NBiquad 1 1 0) (list (gr/GIn 0))))
-                             (list (gr/GNodePort 0 0))))
-         (p20 (must-lower g20))
-         (ev20 (section-events 0 0 8 (list 0.000001713 0.000003426 0.000001713 -1.9997313 0.9997382)))
-         (s20 (checked-state (sc/sched-ring-push-n p20 (start-ok p20 48000) ev20)))
+  (let* (;; 20 Hz, Q=10 at 48 kHz; the coefficients pass the 0.0001 stability margin.
+         (p20 (must-lower (graph "adsp_hq20" 128 1 1 6 16 8 131072 nil
+                            (list (gr/make-gbank 0 "hq20" 1 t 100.0 0.000001 (list 1.0 0.0 0.0 0.0 0.0) 16 64))
+                            (list (nd 0 "eq" (gr/NBiquad 1 1 0) (list (gr/GIn 0)))) (list (pt 0 0)))))
+         (s20 (push p20 (start-ok p20 48000) (section-events 0 0 8 (list 0.000001713 0.000003426 0.000001713 -1.9997313 0.9997382))))
          (o20 (mono p20 s20 (rep-f 64 1.0 nil) 64))
          (y20 (channel o20 0))
-         ;; Verify W1 alternating banks stay finite & compile cleanly!
          (w1 (kw1/w1-biquad8 nil))
          (sw1 (push-groups w1 (start-ok w1 48000)
-                (list (section-events 0 0 8 (list 0.5 0.0 0.0 -0.2 0.1))
-                      (section-events 0 0 40 (list 0.25 0.0 0.0 -0.1 0.05)))))
+                (list (section-events 0 0 8 (list 0.5 0.0 0.0 -0.2 0.1)) (section-events 0 0 40 (list 0.25 0.0 0.0 -0.1 0.05)))))
          (ow1 (sc/sched-process w1 sw1 (list (impulse 128 1.0) (impulse 128 1.0)) 128))
-         ;; Coincident Phase 2 test: crossfade (`L_x = 4`, retiring at end of f3) + `SKControl 4` (firing at end of f3)
-         ;; running cleanly together across `sched`, C11, and audited wasm32.
-         (f32 (ir/TF32))
-         (regs (list (ir/make-region "ba" (ir/EF32) 5 16 (ir/KBank) "")
-                     (ir/make-region "bt" (ir/EF32) 5 16 (ir/KBank) "")
-                     (ir/make-region "bp" (ir/EF32) 5 16 (ir/KBank) "")
-                     (ir/make-region "bs" (ir/EF32) 5 16 (ir/KStage) "")
-                     (ir/make-region "st_f" (ir/EF32) 1 16 (ir/KState) "flt")
-                     (ir/make-region "xf_f" (ir/EF32) 1 16 (ir/KState) "flt")
-                     (ir/make-region "ctl_cnt" (ir/EI32) 1 16 (ir/KState) "ctl")))
-         (st-f (ir/make-step "flt" (ir/SKFrame) 1 1
-                 (list (ir/SLet "y" f32 (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XLoad f32 "ba" (ir/IConst 0))))
-                       (ir/SStore f32 "st_f" (ir/IConst 0) (ir/XGuard f32 (ir/XVar "y") (ir/XF32 0)))
-                       (ir/SOut 0 (ir/XVar "y")))))
+         ;; Fade length 4 and SKControl 4 both finish at the end of frame 3.
+         (regs (append (bank-regs)
+                 (list (reg "st_f" (ir/EF32) 1 (ir/KState) "flt")
+                       (reg "xf_f" (ir/EF32) 1 (ir/KState) "flt")
+                       (reg "ctl_cnt" (ir/EI32) 1 (ir/KState) "ctl"))))
          (st-c (ir/make-step "ctl" (ir/SKControl 4) 0 0
                  (list (ir/SStore (ir/TI32) "ctl_cnt" (ir/IConst 0)
-                         (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XLoad (ir/TI32) "ctl_cnt" (ir/IConst 0)) (ir/XInt (ir/TI32) 1))))))
-         (k-co (ir/make-kernel "adsp_coinc" 32 1 1 (list 48000) 5 16 8 nil 65536 regs (list st-f st-c)))
-         (bk-co (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 5 5 t 100.0 0.001 t
-                                  (list 0 1 2 3 4) (list 1.0 0.0 0.0 0.0 0.0) (list "st_f" "xf_f") 4 0))
-         (p-co (sc/program-build k-co 0 nil nil (list bk-co) nil (list (list (sc/WireIn 0)) nil)
-                                 (list (sc/WireOut 0 0)) nil nil nil))
-         (s-co (push-groups p-co (start-ok p-co 48000) (list (gain-event 0 0 0.25))))
-         (o-co (mono p-co s-co (rep-f 4 1.0 nil) 4))
+                         (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XLoad (ir/TI32) "ctl_cnt" (ir/IConst 0))
+                                   (ir/XInt (ir/TI32) 1))))))
+         (p-co (prog (kern "adsp_coinc" 32 1 1 5 16 8 65536 regs (list (filt-step "flt" "st_f") st-c))
+                     nil (list (bank-spec (list "st_f" "xf_f") 0)) nil
+                     (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 0 0)) nil))
+         (o-co (mono p-co (push-groups p-co (start-ok p-co 48000) (list (gain-event 0 0 0.25)))
+                                 (rep-f 4 1.0 nil) 4))
          (cnt-v (ev/slab-get (sc/schedstate-slab (sc/schedout-state o-co)) "ctl_cnt"))
          (br-co (map-get (sc/schedstate-banks (sc/schedout-state o-co)) 0)))
-    (and (fx= (sc/schedout-status o20) 0)
-      (all-finite-nonempty y20)
-      ;; 20 Hz Q=10 lowpass actually took effect (attenuating DC step before slow 20 Hz settling: y20[24] < 0.05)!
-      (near (nth 7 y20) 1.0 1.0e-5)
-      (f64< (nth 24 y20) 0.05)
-      (fx= (sc/schedout-status ow1) 0)
-      (all-finite-nonempty (channel ow1 0))
-      ;; Coincident Phase 2: BOTH crossfade retired (`fading == nil`) AND control step fired (`ctl_cnt == 1`)!
-      (null (sc/program-violations p-co))
-      (not (null br-co))
-      (not (sc/bankrt-fading br-co))
-      (not (null cnt-v))
-      (= (match (at cnt-v 0) ((ev/VI i) i) (_ 0)) 1)
-      (emits-c11 p-co)
-      (audits-wasm p-co nil))))
+    (and (fx= (sc/schedout-status o20) 0) (all-finite-nonempty y20)
+         ;; The lowpass really took effect, holding the DC step down before it can settle.
+         (at-is y20 7 1.0 1.0e-5) (f64< (nth 24 y20) 0.05)
+         (fx= (sc/schedout-status ow1) 0) (all-finite-nonempty (channel ow1 0))
+         ;; Both events happened, and the existence checks still guard the reads after them.
+         (null (sc/program-violations p-co))
+         (not (null br-co)) (not (sc/bankrt-fading br-co))
+         (not (null cnt-v)) (= (match (at cnt-v 0) ((ev/VI i) i) (_ 0)) 1)
+         (emits-c11 p-co) (audits-wasm p-co nil))))
 
-;; 3. Graph-level delayed feedback cycles:
-;;    (a) Crossfaded biquad inside `NDelayInt` feedback loop WITH non-zero internal `fb = 0.25`,
-;;    (b) Cross-coupled stereo `NDelayFrac` ping-pong delay WITH non-zero internal `fb = 0.25`,
-;;    (c) Mixed graph: acyclic `NLimiter(la=4) -> NDelayInt` alongside an unrelated feedback cycle (`latency = 4`),
-;;    (d) Genuine `1e37`/`+Inf` fault injection inside feedback cycle verifying guarded finite state & recovery!
+;; 3. Delayed feedback cycles: a crossfaded biquad in a loop, fault recovery, a cycle beside
+;; an acyclic limiter tail, and a stereo fractional-delay ping-pong.
 (def- t-delayed-feedback-cycles () -> bool
-  (let* (;; (a) Crossfaded biquad inside 4-sample feedback delay WITH internal `fb = 0.25`:
-         ;;     dl writes `0.25 * y + (in0 + 0.5 * y) = in0 + 0.75 * y` -> exact echoes f0=1.0, f4=0.75 (out=0.5),
-         ;;     f8: dl=0.75 -> bq=0.375 -> out=0.375, dl writes 0.25*0.75 + 0.375 = 0.5625!
-         (g-fb (xf-fb-graph nil 16 0.25 4 4))
-         (p-fb (must-lower g-fb))
-         (st-fb0 (start-ok p-fb 48000))
-         (o-fb (mono p-fb st-fb0 (impulse 16 1.0) 16))
-         (y-fb (channel o-fb 0))
-         ;; (b) Genuine `1e37` + `+Inf` fault injection inside feedback cycle -> guarded delay & state stay finite & recover!
-         (fault16 (cons 1.0e37 (cons (f64/ 1.0 0.0) (rep-f 14 0.0 nil))))
-         (o-flt1 (mono p-fb st-fb0 fault16 16))
+  (let* (;; Internal fb=0.25 plus the graph loop gives echoes f0=1, f4=0.5, f8=0.375, f12=0.28125.
+         (p-fb (must-lower (xf-fb-graph nil 16 0.25 4 4)))
+         (st-fb (start-ok p-fb 48000))
+         (y-fb (channel (mono p-fb st-fb (impulse 16 1.0) 16) 0))
+         ;; 1e37 and +Inf inside the cycle: guarded state stays finite and the loop recovers.
+         (o-flt1 (mono p-fb st-fb (cons 1.0e37 (cons (f64/ 1.0 0.0) (rep-f 14 0.0 nil))) 16))
          (o-flt2 (mono p-fb (sc/schedout-state o-flt1) (rep-f 64 0.0 nil) 64))
          (dl-v (ev/slab-get (sc/schedstate-slab (sc/schedout-state o-flt1)) "dl_dl_0"))
-         ;; (c) Mixed graph: feedback loop (`dl_cyc -> g0 -> mx`) feeding an acyclic `NLimiter(la=4) -> NDelayInt(acyc)` tail (`latency == 4`).
-         (ps-m (list (gr/make-gparam 0 "d" 1.0 16.0 2.0 0.0)
-                     (gr/make-gparam 1 "fb" -0.9 0.9 0.0 1.0)
-                     (gr/make-gparam 2 "g" 0.0 2.0 0.5 0.0)
-                     (gr/make-gparam 3 "ce" 0.1 1.0 0.95 0.0)
-                     (gr/make-gparam 4 "rl" 0.0 0.99 0.9 0.0)))
-         (g-mix (gr/make-graph "adsp_cyc_and_acyc" 64 1 1 (list 48000) 5 16 8 nil 65536 ps-m nil
-                               (list (gr/make-gnode 0 "dl_cyc" (gr/NDelayInt 1 16 0 1) (list (gr/GNodePort 2 0)))
-                                     (gr/make-gnode 1 "g0" (gr/NGain 1 2) (list (gr/GNodePort 0 0)))
-                                     (gr/make-gnode 2 "mx" (gr/NMix 2 1) (list (gr/GIn 0) (gr/GNodePort 1 0)))
-                                     (gr/make-gnode 3 "lim" (gr/NLimiter 1 16 4 3 4) (list (gr/GNodePort 2 0)))
-                                     (gr/make-gnode 4 "dl_acyc" (gr/NDelayInt 1 16 0 1) (list (gr/GNodePort 3 0))))
-                               (list (gr/GNodePort 4 0))))
+         ;; Only dl_cyc belongs to the cycle; the limiter tail keeps latency 4.
+         (g-mix (graph "adsp_cyc_and_acyc" 64 1 1 5 16 8 65536
+                  (list (par 0 "d" 1.0 16.0 2.0 0.0) (par 1 "fb" -0.9 0.9 0.0 1.0)
+                        (par 2 "g" 0.0 2.0 0.5 0.0) (par 3 "ce" 0.1 1.0 0.95 0.0)
+                        (par 4 "rl" 0.0 0.99 0.9 0.0)) nil
+                  (list (nd 0 "dl_cyc" (gr/NDelayInt 1 16 0 1) (list (pt 2 0)))
+                        (nd 1 "g0" (gr/NGain 1 2) (list (pt 0 0)))
+                        (nd 2 "mx" (gr/NMix 2 1) (list (gr/GIn 0) (pt 1 0)))
+                        (nd 3 "lim" (gr/NLimiter 1 16 4 3 4) (list (pt 2 0)))
+                        (nd 4 "dl_acyc" (gr/NDelayInt 1 16 0 1) (list (pt 3 0)))) (list (pt 4 0))))
          (p-mix (must-lower g-mix))
-         ;; (d) Cross-coupled stereo `NDelayFrac` ping-pong delay WITH non-zero internal `fb = 0.25`!
-         (ps-pp (list (gr/make-gparam 0 "dl" 1.0 16.0 2.0 0.0)
-                      (gr/make-gparam 1 "dr" 1.0 16.0 3.0 0.0)
-                      (gr/make-gparam 2 "fb" -0.9 0.9 0.25 1.0)
-                      (gr/make-gparam 3 "g" 0.0 2.0 0.5 0.0)))
-         (g-pp (ping-pong-graph ps-pp))
-         (p-pp (must-lower g-pp))
-         (o-pp (sc/sched-process p-pp (start-ok p-pp 48000)
-                                 (list (impulse 12 1.0) (rep-f 12 0.0 nil)) 12))
-         (pp-l (channel o-pp 0))
-         (pp-r (channel o-pp 1)))
-    (and ;; (a) Exact non-zero internal fb + cyclic feedback recurrence: f0=1.0, f4=0.5, f8=0.375, f12=0.28125!
-         (samples-near y-fb (list (cons 0 1.0) (cons 4 0.5) (cons 8 0.375) (cons 12 0.28125)) 1.0e-6)
-         ;; (b) Guarded delay state stays strictly finite even after 1e37 + +Inf fault, and decays cleanly!
-         (not (null dl-v))
-         (all-finite-nonempty (channel o-flt2 0))
+         ;; Cross-coupled stereo delays with internal fb=0.25 on both sides.
+         (p-pp (must-lower (ping-pong-graph
+                             (list (par 0 "dl" 1.0 16.0 2.0 0.0) (par 1 "dr" 1.0 16.0 3.0 0.0)
+                                   (par 2 "fb" -0.9 0.9 0.25 1.0) (par 3 "g" 0.0 2.0 0.5 0.0)))))
+         (o-pp (sc/sched-process p-pp (start-ok p-pp 48000) (list (impulse 12 1.0) (rep-f 12 0.0 nil)) 12)))
+    (and (samples-near y-fb (list (cons 0 1.0) (cons 4 0.5) (cons 8 0.375) (cons 12 0.28125)) 1.0e-6)
+         (not (null dl-v)) (all-finite-nonempty (channel o-flt2 0))
          (f64< (fe/f-abs (nth 63 (channel o-flt2 0))) 1.0e-4)
-         ;; (c) Mixed graph splits ONLY `dl_cyc` (id 0), NOT `dl_acyc` (id 4), and preserves `latency == 4`!
-         (equal (gr/graph-cyclic-delays g-mix) (list 0))
-         (fx= (sc/program-latency p-mix) 4)
-         ;; (d) Ping-pong with internal fb=0.25: L[0]=1.0 -> R[2]=0.5 (dl_l=1.0, writes 0.25), R[4]=0.125 (dl_l=0.25), L[5]=0.25!
-         (samples-near pp-l (list (cons 0 1.0) (cons 5 0.25)) 1.0e-6)
-         (samples-near pp-r (list (cons 2 0.5) (cons 4 0.125)) 1.0e-6)
-         ;; C11 + audited wasm32 emission on all 3 cyclic graphs!
-         (emits-c11 p-fb)
-         (emits-c11 p-mix)
-         (emits-c11 p-pp)
-         (audits-wasm p-fb nil)
-         (audits-wasm p-mix nil)
-         (audits-wasm p-pp nil))))
+         (equal (gr/graph-cyclic-delays g-mix) (list 0)) (fx= (sc/program-latency p-mix) 4)
+         ;; L[0]=1 reaches R[2]=0.5, returns through internal feedback as R[4], then L[5].
+         (bool-cases at-is
+           ((channel o-pp 0) 0 1.0 1.0e-6) ((channel o-pp 1) 2 0.5 1.0e-6)
+           ((channel o-pp 1) 4 0.125 1.0e-6) ((channel o-pp 0) 5 0.25 1.0e-6))
+         (bool-cases emits-c11 (p-fb) (p-mix) (p-pp))
+         (bool-cases audits-wasm (p-fb nil) (p-mix nil) (p-pp nil)))))
 
-;; 4. Graph-level & Program-level negative controls (zero-delay cycles, lookahead in cycle, cross-step wr-before-rd,
-;;    and ALL `bank-xf-error` isolation checks).
+;; Violations of one hand-built crossfading program, wired to output 0.
+(def- xf-violations ((nm str) (regs (list ir/Region)) (bk sc/BankSpec) (steps (list ir/Step))
+                     (wires (list (list sc/Wire))) (resets (list sc/ResetInit))) -> (list str)
+  (sc/program-violations
+    (prog (kern nm 16 1 1 4 8 8 32768 regs steps) nil (list bk) nil wires (list (sc/WireOut 0 0)) resets)))
+
+;; 4. Negatives: zero-delay and lookahead cycles, cross-step write-before-read, and every
+;; bank-xf-error isolation check.
 (def- t-negatives () -> bool
-  (let* ((f32 (ir/TF32))
-         (p1 (list (gr/make-gparam 0 "g" 0.0 2.0 0.5 0.0)))
-         ;; Graph negatives: zero-delay cycles & lookahead in cycle & bad fade/hist.
-         (v-z (gr/graph-violations
-                (gr/make-graph "zcyc" 64 1 1 (list 48000) 4 8 4 nil 16384 p1 nil
-                  (list (gr/make-gnode 0 "g0" (gr/NGain 1 0) (list (gr/GNodePort 1 0)))
-                        (gr/make-gnode 1 "mx" (gr/NMix 2 1) (list (gr/GIn 0) (gr/GNodePort 0 0))))
-                  (list (gr/GNodePort 1 0)))))
+  (let* ((v-z (gr/graph-violations (graph "zcyc" 64 1 1 4 8 4 16384 (list (par 0 "g" 0.0 2.0 0.5 0.0)) nil
+                                     (list (nd 0 "g0" (gr/NGain 1 0) (list (pt 1 0)))
+                                           (nd 1 "mx" (gr/NMix 2 1) (list (gr/GIn 0) (pt 0 0)))) (list (pt 1 0)))))
          (v-l (gr/graph-violations
-                (gr/make-graph "lcyc" 64 1 1 (list 48000) 4 8 4 nil 32768
-                  (list (gr/make-gparam 0 "d" 1.0 16.0 4.0 0.0) (gr/make-gparam 1 "fb" -0.9 0.9 0.0 1.0)
-                        (gr/make-gparam 2 "ce" 0.1 1.0 0.95 0.0) (gr/make-gparam 3 "rl" 0.0 0.99 0.9 0.0)) nil
-                  (list (gr/make-gnode 0 "dl" (gr/NDelayInt 1 16 0 1) (list (gr/GNodePort 1 0)))
-                        (gr/make-gnode 1 "lm" (gr/NLimiter 1 16 4 2 3) (list (gr/GNodePort 0 0))))
-                  (list (gr/GNodePort 0 0)))))
-         ;; Program-level negative A: cross-step delay `wr` BEFORE `rd` -> rejected!
-         (k-wrd (ir/make-kernel "adsp_wrd" 16 1 1 (list 48000) 4 8 4 nil 8192
-                  (list (ir/make-region "dl0" (ir/EF32) 8 16 (ir/KState) "d"))
-                  (list (ir/make-step "d" (ir/SKFrame) 1 0 (list (ir/SDelayWrite "dl0" (ir/XGuard f32 (ir/XIn 0) (ir/XF32 0)))))
-                        (ir/make-step "d" (ir/SKFrame) 0 1 (list (ir/SOut 0 (ir/XDelayRead "dl0" (ir/XInt (ir/TI32) 1))))))))
+                (graph "lcyc" 64 1 1 4 8 4 32768
+                  (list (par 0 "d" 1.0 16.0 4.0 0.0) (par 1 "fb" -0.9 0.9 0.0 1.0)
+                        (par 2 "ce" 0.1 1.0 0.95 0.0) (par 3 "rl" 0.0 0.99 0.9 0.0)) nil
+                  (list (nd 0 "dl" (gr/NDelayInt 1 16 0 1) (list (pt 1 0)))
+                        (nd 1 "lm" (gr/NLimiter 1 16 4 2 3) (list (pt 0 0)))) (list (pt 0 0)))))
+         ;; A delay written by an earlier step than the one that reads it.
+         (k-wrd (kern "adsp_wrd" 16 1 1 4 8 4 8192 (list (reg "dl0" (ir/EF32) 8 (ir/KState) "d"))
+                  (list (ir/make-step "d" (ir/SKFrame) 1 0
+                          (list (ir/SDelayWrite "dl0" (ir/XGuard (ir/TF32) (ir/XIn 0) (ir/XF32 0)))))
+                        (ir/make-step "d" (ir/SKFrame) 0 1
+                          (list (ir/SOut 0 (ir/XDelayRead "dl0" (ir/XInt (ir/TI32) 1))))))))
          (v-wrd (sc/program-violations
-                  (sc/program-build k-wrd 0 nil nil nil (list (sc/make-delayspec "dl0" "d"))
-                                    (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0)) nil nil nil)))
-         ;; Program-level negative B: crossfading step touches an extra uncloned KState `st_extra`!
-         (b-regs (list (ir/make-region "ba" (ir/EF32) 5 16 (ir/KBank) "")
-                       (ir/make-region "bt" (ir/EF32) 5 16 (ir/KBank) "")
-                       (ir/make-region "bp" (ir/EF32) 5 16 (ir/KBank) "")
-                       (ir/make-region "bs" (ir/EF32) 5 16 (ir/KStage) "")
-                       (ir/make-region "sa" (ir/EF32) 1 16 (ir/KState) "f")
-                       (ir/make-region "sb" (ir/EF32) 1 16 (ir/KState) "f")
-                       (ir/make-region "sx" (ir/EF32) 1 16 (ir/KState) "f")
-                       (ir/make-region "sh" (ir/EF32) 4 16 (ir/KState) "f")))
-         (bk-base (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 5 5 t 100.0 0.001 t
-                                    (list 0 1 2 3 4) (list 1.0 0.0 0.0 0.0 0.0) (list "sa" "sb" "sh") 4 4))
+                  (prog k-wrd nil nil (list (sc/make-delayspec "dl0" "d"))
+                        (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0)) nil)))
+         (b-regs (append (bank-regs)
+                   (list (reg "sa" (ir/EF32) 1 (ir/KState) "f") (reg "sb" (ir/EF32) 1 (ir/KState) "f")
+                         (reg "sx" (ir/EF32) 1 (ir/KState) "f") (reg "sh" (ir/EF32) 4 (ir/KState) "f"))))
+         (bk (bank-spec (list "sa" "sb" "sh") 4))
+         ;; The crossfading step also touches sx, a state region nobody cloned.
          (st-ext (ir/make-step "f" (ir/SKFrame) 1 1
-                   (list (ir/SLet "y" f32 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XLoad f32 "ba" (ir/IConst 0)))
-                                                    (ir/XLoad f32 "sx" (ir/IConst 0))))
-                         (ir/SStore f32 "sa" (ir/IConst 0) (ir/XGuard f32 (ir/XVar "y") (ir/XF32 0)))
-                         (ir/SStore f32 "sx" (ir/IConst 0) (ir/XGuard f32 (ir/XVar "y") (ir/XF32 0)))
+                   (list (letf "y" (fadd (ir/XFBin (ir/FMul) (ir/TF32) (ir/XIn 0) (ld0 "ba")) (ld0 "sx")))
+                         (ir/SStore (ir/TF32) "sa" (ir/IConst 0) (ir/XGuard (ir/TF32) (ir/XVar "y") (ir/XF32 0)))
+                         (ir/SStore (ir/TF32) "sx" (ir/IConst 0) (ir/XGuard (ir/TF32) (ir/XVar "y") (ir/XF32 0)))
                          (ir/SOut 0 (ir/XVar "y")))))
-         (v-ext (sc/program-violations
-                  (sc/program-build (ir/make-kernel "adsp_ext" 16 1 1 (list 48000) 4 8 8 nil 32768 b-regs (list st-ext))
-                                    0 nil nil (list bk-base) nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
-         ;; Program-level negative C: sibling step reads `sb` (Instance B state)!
-         (st-ok (ir/make-step "f" (ir/SKFrame) 1 1
-                  (list (ir/SLet "y" f32 (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XLoad f32 "ba" (ir/IConst 0))))
-                        (ir/SStore f32 "sa" (ir/IConst 0) (ir/XGuard f32 (ir/XVar "y") (ir/XF32 0)))
-                        (ir/SOut 0 (ir/XVar "y")))))
-         (st-peek (ir/make-step "f" (ir/SKFrame) 0 1 (list (ir/SOut 0 (ir/XLoad f32 "sb" (ir/IConst 0))))))
-         (v-peek (sc/program-violations
-                   (sc/program-build (ir/make-kernel "adsp_pk" 16 1 1 (list 48000) 4 8 8 nil 32768 b-regs (list st-ok st-peek))
-                                     0 nil nil (list bk-base) nil (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 0 0)) nil nil nil)))
-         ;; Program-level negative D: non-zero `ResetInit` on `hist_state` (`sh`)!
-         (v-hrst (sc/program-violations
-                   (sc/program-build (ir/make-kernel "adsp_hr" 16 1 1 (list 48000) 4 8 8 nil 32768 b-regs (list st-ok))
-                                     0 nil nil (list bk-base) nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0))
-                                     (list (sc/make-resetinit "sh" (list (ev/VF 1.0) (ev/VF 0.0) (ev/VF 0.0) (ev/VF 0.0)))) nil nil)))
-         ;; Program-level negative E: mismatched `ResetInit` between `sa` and `sb`!
-         (v-mrst (sc/program-violations
-                   (sc/program-build (ir/make-kernel "adsp_mr" 16 1 1 (list 48000) 4 8 8 nil 32768 b-regs (list st-ok))
-                                     0 nil nil (list bk-base) nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0))
-                                     (list (sc/make-resetinit "sa" (list (ev/VF 0.5)))) nil nil))))
-    (and (not (null v-z)) (has (car v-z) "zero-delay cycle")
-         (not (null v-l)) (has (car v-l) "lookahead dynamics node cannot feed a cyclic delay path")
-         (not (null v-wrd)) (has (car v-wrd) "after an earlier step wrote it")
-         (not (null v-ext)) (has (car v-ext) "must access active_state exclusively")
-         (not (null v-peek)) (has (car v-peek) "no other step may access a crossfading bank")
-         (not (null v-hrst)) (has (car v-hrst) "unaccessed zero-initialized EF32 KState")
-         (not (null v-mrst)) (has (car v-mrst) "must share the same reset image"))))
+         (st-ok (filt-step "f" "sa"))
+         (in1 (list (list (sc/WireIn 0))))
+         (v-ext (xf-violations "adsp_ext" b-regs bk (list st-ext) in1 nil))
+         ;; A sibling step peeking at Instance B, a non-zero history reset, and reset images
+         ;; that disagree between the two instances.
+         (st-peek (ir/make-step "f" (ir/SKFrame) 0 1 (list (ir/SOut 0 (ld0 "sb")))))
+         (v-peek (xf-violations "adsp_pk" b-regs bk (list st-ok st-peek) (list (list (sc/WireIn 0)) nil) nil))
+         (v-hrst (xf-violations "adsp_hr" b-regs bk (list st-ok) in1
+                   (list (sc/make-resetinit "sh" (list (ev/VF 1.0) (ev/VF 0.0) (ev/VF 0.0) (ev/VF 0.0))))))
+         (v-mrst (xf-violations "adsp_mr" b-regs bk (list st-ok) in1
+                   (list (sc/make-resetinit "sa" (list (ev/VF 0.5)))))))
+    (bool-cases viol-is
+      (v-z "zero-delay cycle")
+      (v-l "lookahead dynamics node cannot feed a cyclic delay path")
+      (v-wrd "after an earlier step wrote it")
+      (v-ext "must access active_state exclusively")
+      (v-peek "no other step may access a crossfading bank")
+      (v-hrst "unaccessed zero-initialized EF32 KState")
+      (v-mrst "must share the same reset image"))))
 
-;; 5. Segment-level LICM & hygienic unrolling (`audio_rt.opt_licm/step-split-licm`):
-;;    - Hoists KParam/KConst/KBank invariants on W2 SVF16 (>= 24 hoisted SLets).
-;;    - Never hoists SSet-mutated locals, KState/XIn loads, or non-hoisted shadowed SLets (evicts shadowed names).
-;;    - Valid checked-IR regression tests for:
-;;      (a) SIf branch name collision (`t_a` vs `SIf` binding `a`),
-;;      (b) outer `u0_0_x` collision against unrolled `SFor` binding `x`,
-;;      (c) unrolled `SFor` binding an `i32` index local `j` referenced via `IVar` inside `(IMask 1 (IVar "j"))`!
+;; A 16-frame mono frame-step kernel for the LICM fixtures, with the caller's ceiling.
+(def- n0-kernel ((nm str) (ceil i64) (regs (list ir/Region)) (body (list ir/Stmt))) -> ir/Kernel
+  (kern nm 16 1 1 4 8 4 ceil regs (list (ir/make-step "n0" (ir/SKFrame) 1 1 body))))
+;; Split a kernel's only step into hoisted invariants and the remaining body.
+(def- split1 ((k ir/Kernel)) -> (pair (list ir/Stmt) (list ir/Stmt))
+  (licm/step-split-licm k (car (ir/kernel-steps k))))
+
+;; 5. Segment LICM and hygienic unrolling: W2 invariants, SSet and shadow exclusion, SIf and
+;; unrolled-loop name collisions, an i32 index local, and loop counters shadowed by locals.
 (def- t-opt-licm () -> bool
-  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-         (p-sv (kw1/w2-svf16 nil))
-         (k-sv (sc/program-kernel p-sv))
-         (sp-sv (licm/step-split-licm k-sv (car (ir/kernel-steps k-sv))))
-         ;; Case 1: valid checked IR testing hoisting, SSet exclusion, and KState/XIn exclusion.
-         (regs1 (list (ir/make-region "pr" (ir/EF32) 2 16 (ir/KParam) "")
-                      (ir/make-region "st" (ir/EF32) 2 16 (ir/KState) "n0")))
-         (body1 (list (ir/SLet "c" f32 (ir/XLoad f32 "pr" (ir/IConst 0)))
-                      (ir/SLet "acc" f32 (ir/XF32 0))
-                      (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XIn 0)))
-                      (ir/SLet "s" f32 (ir/XLoad f32 "st" (ir/IConst 0)))
-                      (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XFBin (ir/FAdd) f32 (ir/XVar "s") (ir/XVar "c"))))))
-         (st1 (ir/make-step "n0" (ir/SKFrame) 1 1 body1))
-         (k1 (ir/make-kernel "licm_t1" 16 1 1 (list 48000) 4 8 4 nil 8192 regs1 (list st1)))
-         (sp1 (licm/step-split-licm k1 st1))
-         ;; Case 2: valid checked IR combining SIf `t_a` vs `a`, outer `u0_0_x` vs `SFor` `x`,
-         ;; and `i32` `j` inside `(IMask 1 (IVar "j"))` in `SFor`, verified end-to-end through `emit-wasm` + audit!
+  (let* ((sp-sv (split1 (sc/program-kernel (kw1/w2-svf16 nil))))
+         (regs1 (list (reg "pr" (ir/EF32) 2 (ir/KParam) "") (reg "st" (ir/EF32) 2 (ir/KState) "n0")))
+         ;; Checked IR: only the KParam load may hoist, never the SSet, KState or XIn values.
+         (k1 (n0-kernel "licm_t1" 8192 regs1
+               (list (letf "c" (ld0 "pr")) (letf "acc" (ir/XF32 0))
+                     (ir/SSet "acc" (fadd (ir/XVar "acc") (ir/XIn 0)))
+                     (letf "s" (ld0 "st"))
+                     (ir/SOut 0 (fadd (ir/XVar "acc") (fadd (ir/XVar "s") (ir/XVar "c")))))))
+         (sp1 (split1 k1))
+         ;; t_a against the SIf binding a, outer u0_0_x against the unrolled x, and i32 j inside
+         ;; (IMask 1 (IVar "j")), checked through wasm emission and its audit.
          (body2 (append (licm-hyg-loop 2 (ir/XVar "a"))
-                        (list (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "u0_0_x") (ir/XVar "outv"))))))
+                        (list (ir/SOut 0 (fadd (ir/XVar "u0_0_x") (ir/XVar "outv"))))))
          (p2 (licm-hyg-build nil regs1 body2))
-         (v2 (sc/program-violations p2))
-         ;; Case 3: direct unit test of `partition-licm` eviction when a non-hoisted SLet shadows an invariant name.
-         (body3 (list (ir/SLet "c" f32 (ir/XLoad f32 "pr" (ir/IConst 0)))
-                      (ir/SLet "c" f32 (ir/XIn 0))
-                      (ir/SLet "d" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "c") (ir/XF32 (fe/f32-bits 1.0))))
-                      (ir/SOut 0 (ir/XVar "d"))))
-         (st3 (ir/make-step "n0" (ir/SKFrame) 1 1 body3))
-         (k3 (ir/make-kernel "licm_sh" 16 1 1 (list 48000) 4 8 4 nil 8192 regs1 (list st3)))
-         (sp3 (licm/step-split-licm k3 st3))
-         ;; Case 4 (R239): SFor body shadowing loop counter "i" via inner `(SLet "i" i32 ...)` must bind subsequent
-         ;; XVar/IVar "i" to the alpha-renamed local, NOT the loop iteration constant `k`!
-         (body4 (list (ir/SLet "acc" f32 (ir/XF32 0))
-                      (ir/SFor "i" 2
-                        (list (ir/SLet "i" i32 (ir/XInt i32 1))
-                              (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc")
-                                               (ir/XLoad f32 "pr" (ir/IMask 1 (ir/IVar "i")))))))
-                      (ir/SOut 0 (ir/XVar "acc"))))
-         (st4 (ir/make-step "n0" (ir/SKFrame) 1 1 body4))
-         (k4 (ir/make-kernel "licm_loop_sh" 16 1 1 (list 48000) 4 8 4 nil 8192 regs1 (list st4)))
-         (sp4 (licm/step-split-licm k4 st4))
+         ;; A non-hoisted SLet shadows c, which must evict c and keep d in the body.
+         (sp3 (split1 (n0-kernel "licm_sh" 8192 regs1
+                        (list (letf "c" (ld0 "pr")) (letf "c" (ir/XIn 0))
+                              (letf "d" (fadd (ir/XVar "c") (ir/XF32 (fe/f32-bits 1.0))))
+                              (ir/SOut 0 (ir/XVar "d"))))))
+         ;; An inner SLet shadows counter i, so IVar and XVar reads must bind the renamed local.
+         (sp4 (split1 (n0-kernel "licm_loop_sh" 8192 regs1
+                        (list (letf "acc" (ir/XF32 0))
+                              (ir/SFor "i" 2
+                                (list (leti "i" (ir/XInt (ir/TI32) 1))
+                                      (ir/SSet "acc" (fadd (ir/XVar "acc")
+                                                       (ir/XLoad (ir/TF32) "pr" (ir/IMask 1 (ir/IVar "i")))))))
+                              (ir/SOut 0 (ir/XVar "acc"))))))
          (sh4-ok (match (car (cdr (cdr sp4)))
-                   ((ir/SSet _ (ir/XFBin _ _ _ (ir/XLoad _ _ (ir/IMask _ (ir/IVar nm)))))
-                    (not (equal nm "i")))
+                   ((ir/SSet _ (ir/XFBin _ _ _ (ir/XLoad _ _ (ir/IMask _ (ir/IVar nm))))) (not (equal nm "i")))
                    (_ nil)))
-         ;; Case 4b (R426): an XVar read of the shadowed counter must also bind the alpha-renamed local.
-         (body4b (list (ir/SLet "ai" i32 (ir/XInt i32 0))
-                       (ir/SFor "i" 2
-                         (list (ir/SLet "i" i32 (ir/XInt i32 5))
-                               (ir/SSet "ai" (ir/XIBin (ir/IAddW) i32 (ir/XVar "ai") (ir/XVar "i")))))
-                       (ir/SOut 0 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "ai")))))
-         (st4b (ir/make-step "n0" (ir/SKFrame) 1 1 body4b))
-         (k4b (ir/make-kernel "licm_loop_sh_x" 16 1 1 (list 48000) 4 8 4 nil 8192 regs1 (list st4b)))
-         (sp4b (licm/step-split-licm k4b st4b))
-         (sh4b-ok (r426-sset-ok (append (car sp4b) (cdr sp4b)) 0)))
+         (sp4b (split1 (n0-kernel "licm_loop_sh_x" 8192 regs1
+                         (list (leti "ai" (ir/XInt (ir/TI32) 0))
+                               (ir/SFor "i" 2
+                                 (list (leti "i" (ir/XInt (ir/TI32) 5))
+                                       (ir/SSet "ai" (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "ai") (ir/XVar "i")))))
+                               (ir/SOut 0 (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XVar "ai"))))))))
     (and (fx>= (len (car sp-sv)) 24)
          (null (chk/kernel-check-violations k1))
-         (fx= (len (car sp1)) 1)
-         (fx= (len (cdr sp1)) 4)
-         (null v2)
-         (audits-wasm p2 nil)
-         ;; Shadowed `c` evicted from `inv`, so `d` (which depends on shadowed `c`) MUST NOT be hoisted!
-         (fx= (len (car sp3)) 1)
-         (fx= (len (cdr sp3)) 3)
-         sh4-ok
-         sh4b-ok)))
+         (fx= (len (car sp1)) 1) (fx= (len (cdr sp1)) 4)
+         (null (sc/program-violations p2)) (audits-wasm p2 nil)
+         (fx= (len (car sp3)) 1) (fx= (len (cdr sp3)) 3)
+         sh4-ok (r426-sset-ok (append (car sp4b) (cdr sp4b)) 0))))
 
 ;; True when both unrolled `SSet "ai"` adds read the alpha-renamed shadowing local, never the counter or its constant.
 (def- r426-sset-ok ((ss (list ir/Stmt)) (seen i64)) -> bool
@@ -435,19 +363,13 @@
            (_ nil))))
       (_ (r426-sset-ok (cdr ss) seen)))))
 
-;; Adversarial check: xf-blend-f32 must avoid div-by-zero on fade-len <= 0, 61-bit wrap at FX_MAX, and negative prog extrapolation.
+;; Blend bounds: no division by zero, no 61-bit wrap at FX_MAX, no negative extrapolation.
 (def- t-xf-blend-bounds () -> bool
-  (let* ((fxmax 1152921504606846975)
-         (fxmin -1152921504606846976)
-         (z0 (xf/xf-blend-f32 -2 0 1.0 2.0))
-         (zn (xf/xf-blend-f32 -5 -10 1.0 2.0))
-         (zm (xf/xf-blend-f32 0 fxmin 1.0 2.0))
-         (hi (xf/xf-blend-f32 fxmax 64 1.0 2.0))
-         (neg (xf/xf-blend-f32 -5 64 1.0 2.0))
-         (mid (xf/xf-blend-f32 1 4 1.0 3.0))
-         (end (xf/xf-blend-f32 3 4 1.0 3.0)))
-    (and (f64= z0 2.0) (f64= zn 2.0) (f64= zm 2.0) (f64= hi 2.0)
-         (f64= neg 1.0) (near mid 2.0 1.0e-6) (f64= end 3.0))))
+  (and (check-cases f64= xf/xf-blend-f32
+         (-2 0 1.0 2.0 2.0) (-5 -10 1.0 2.0 2.0) (0 -1152921504606846976 1.0 2.0 2.0)
+         (1152921504606846975 64 1.0 2.0 2.0) (-5 64 1.0 2.0 1.0))
+       (near (xf/xf-blend-f32 1 4 1.0 3.0) 2.0 1.0e-6)
+       (f64= (xf/xf-blend-f32 3 4 1.0 3.0) 3.0)))
 
 ;; Main entry point.
 (def main () -> i64

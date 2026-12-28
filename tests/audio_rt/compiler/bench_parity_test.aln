@@ -1,24 +1,21 @@
-;;; tests/audio_rt/compiler/bench_parity_test.aln -- 0-ULP matched-algorithm C++ & reference-evaluator parity gate
-;;; for bench/audio_rt/run_bench.aln across native x86-64, V8 (Node), and JSC (Bun).
-;;; Verifies W1 (biquad8), W2 (svf16), W3 (synth64), and W6 (comp_lim) match `audio_rt.sched` AND the C++
-;;; scalar/SIMD comparators bit-for-bit (`BIT_EXACT_0ULP`, `ref_verified: true`), and forwards any `[SKIP]`
-;;; lines from `run_bench.aln` transparently so missing tools surface honestly. Prints 0 on pass.
+;;; Zero-ULP parity gate for bench/audio_rt/run_bench.aln across native x86-64, V8 and JSC.
+;;; W1, W2, W3 and W6 must match audio_rt.sched and the C++ comparators bit for bit, and
+;;; [SKIP] lines pass through untouched so missing tools stay visible. Prints 0 on pass.
 
 (import sh :as sh)
 (import str :as s)
+(import compiler.check_helpers :only (has-all))
 (import audio_rt_host_helpers :only (find-root-at))
 
-;; Extract the JSON slice for cohort key `key` up to `next-key` (or end of string).
+;; Extract the JSON slice for key, up to next-key or the end of the string.
 (def- slice-cohort ((txt str) (key str) (next-key str)) -> str
   (let ((i0 (string-find txt key 0)))
-    (cond
-      ((fx< i0 0) "")
-      ((equal next-key "") (sub txt i0 (len txt)))
-      (t
-       (let ((i1 (string-find txt next-key i0)))
-         (if (fx< i1 0) (sub txt i0 (len txt)) (sub txt i0 i1)))))))
+    (cond ((fx< i0 0) "")
+          ((equal next-key "") (sub txt i0 (len txt)))
+          (t (let ((i1 (string-find txt next-key i0)))
+               (if (fx< i1 0) (sub txt i0 (len txt)) (sub txt i0 i1)))))))
 
-;; Forward every line starting with `[SKIP]` from `ls` to stdout and collect them into one string.
+;; Forward every [SKIP] line to stdout as it comes, and collect them in the same order.
 (def- forward-skips-ls ((ls (list str)) (acc str)) -> str !io
   (if (null ls) acc
     (let ((ln (s/trim (car ls))))
@@ -26,82 +23,67 @@
         (progn (print ln) (forward-skips-ls (cdr ls) (cat acc ln "\n")))
         (forward-skips-ls (cdr ls) acc)))))
 
-;; Forward every `[SKIP]` line in `out` and return the concatenated `[SKIP]` lines.
-(def- forward-skips ((out str)) -> str !io
-  (forward-skips-ls (s/split-lines out) ""))
-
-;; Require each arm to appear next to its workload in the cohort's JSON format.
+;; Require each arm beside its workload in the cohort's JSON format.
 (def- has-arm-rows ((sl str) (workload str) (sep str) (arms (list str))) -> bool
   (or (null arms)
-      (and (s/contains sl (cat workload sep (car arms) "\""))
-           (has-arm-rows sl workload sep (cdr arms)))))
+      (and (s/contains sl (cat workload sep (car arms) "\"")) (has-arm-rows sl workload sep (cdr arms)))))
 
-;; Both formats require three arms per workload, with a SIMD arm for W2 and W3.
+;; Both formats want three arms per workload, with a SIMD arm for W2 and W3.
 (def- has-bench-rows ((sl str) (wasm bool)) -> bool
   (let* ((sep (if wasm "\",\n      \"arm\": \"" "\",\"arm\":\""))
          (prefix (if wasm "\"workload\": \"" "\"workload\":\""))
          (common (if wasm (list "alien_wasm_unshared" "alien_wasm_shared" "cpp_wasm_scalar")
                    (list "alien_c11" "cpp_scalar" "cpp_fastmath")))
-         (with-simd (cons (if wasm "cpp_wasm_simd128" "cpp_simd") common)))
-    (and (has-arm-rows sl (cat prefix "W1_biquad8") sep common)
-         (has-arm-rows sl (cat prefix "W2_svf16") sep with-simd)
-         (has-arm-rows sl (cat prefix "W3_synth64") sep with-simd)
-         (has-arm-rows sl (cat prefix "W6_comp_lim") sep common))))
+         (with-simd (cons (if wasm "cpp_wasm_simd128" "cpp_simd") common))
+         (row (lambda ((w str) (arms (list str))) -> bool (has-arm-rows sl (cat prefix w) sep arms))))
+    (and (row "W1_biquad8" common) (row "W2_svf16" with-simd)
+         (row "W3_synth64" with-simd) (row "W6_comp_lim" common))))
 
-;; Validate one cohort slice (`"null"` means skipped and must have a matching `[SKIP]` line in `skip-lines`;
-;; otherwise must carry BIT_EXACT_0ULP, ref_verified, ref_frames: 512, and EVERY required workload+arm pair).
+;; Report a cohort failure and return its code.
+(def- cohort-fail ((msg str)) -> i64 !io (progn (print-err (cat "[FAIL] " msg)) -1))
+
+;; Validate one cohort slice. A null cohort counts as skipped only with a matching [SKIP]
+;; line; anything else must carry BIT_EXACT_0ULP, a verified reference, and every row.
 (def- check-cohort ((name str) (skip-tag str) (sl str) (skip-lines str) (wasm bool)) -> i64 !io
-  (cond
-    ((equal sl "") (progn (print-err (cat "[FAIL] missing cohort section " name)) -1))
-    ((s/contains sl (cat "\"" name "\": null"))
-     (if (and (s/contains skip-lines "[SKIP]") (s/contains skip-lines skip-tag))
-       0
-       (progn (print-err (cat "[FAIL] cohort " name " is null without an explicit [SKIP] line")) -1)))
-    ((and (s/contains sl "\"parity\": \"BIT_EXACT_0ULP\"")
-          (s/contains sl "\"ref_verified\": true")
-          (s/contains sl "\"ref_frames\": 512")
-          (has-bench-rows sl wasm))
-     1)
-    (t (progn (print-err (cat "[FAIL] cohort " name " missing required parity / workload / arm entries")) -1))))
+  (cond ((equal sl "") (cohort-fail (cat "missing cohort section " name)))
+        ((s/contains sl (cat "\"" name "\": null"))
+         (if (has-all skip-lines (list "[SKIP]" skip-tag)) 0
+           (cohort-fail (cat "cohort " name " is null without an explicit [SKIP] line"))))
+        ((and (has-all sl (list "\"parity\": \"BIT_EXACT_0ULP\"" "\"ref_verified\": true" "\"ref_frames\": 512"))
+              (has-bench-rows sl wasm)) 1)
+        (t (cohort-fail (cat "cohort " name " missing required parity / workload / arm entries")))))
 
-;; Run smoke benchmark parity test (128 iters, 16 warmup, 1 round); returns 0 on pass.
+;; Check the cohort named name, which runs until the next cohort's key or the end.
+(def- check-named-cohort ((out str) (skip-lines str) (name str) (skip-tag str) (next str) (wasm bool)) -> i64 !io
+  (check-cohort name skip-tag
+    (slice-cohort out (cat "\"" name "\":") (if (equal next "") "" (cat "\"" next "\":"))) skip-lines wasm))
+
+;; A cohort's name when it ran, and nothing when it skipped.
+(def- ran-name ((c i64) (name str)) -> (list str) (if (fx= c 1) (list name) nil))
+
+;; Run the smoke benchmark: 128 iterations, 16 warmup, one round. Returns 0 on pass.
 (def main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((marker "bench/audio_rt/run_bench.aln")
          (root (find-root-at (sh/cwd) marker)))
     (if (not (sh/file-p (sh/path-join root marker)))
       (progn (print-err "[FAIL] could not locate Alien repo root") 1)
-      (let* ((runner (sh/path-join root "build/alien-run"))
-             (cmd
-              (list runner "--lib-dir" (sh/path-join root "lib")
-                    (sh/path-join root marker)
-                    "--iters" "128" "--warmup" "16" "--rounds" "1"))
-             (r (sh/exec-cmd cmd ""))
-             (rc (at r 0))
-             (out (at r 1))
-             (err (at r 2)))
+      (let* ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                   (sh/path-join root marker)
+                                   "--iters" "128" "--warmup" "16" "--rounds" "1") ""))
+             (rc (at r 0)) (out (at r 1)) (err (at r 2)))
         (if (not (fx= rc 0))
-          (progn
-            (print-err (cat "[FAIL] bench_parity_test: run_bench.aln rc=" (str rc)))
-            (print-err out)
-            (print-err err)
-            1)
-          (let* ((skip-lines (forward-skips out))
-                 (c-nat (check-cohort "native_x86_64" "native_x86_64"
-                                      (slice-cohort out "\"native_x86_64\":" "\"wasm32_v8_node\":") skip-lines nil))
-                 (c-v8 (check-cohort "wasm32_v8_node" "node"
-                                     (slice-cohort out "\"wasm32_v8_node\":" "\"wasm32_jsc_bun\":") skip-lines t))
-                 (c-jsc (check-cohort "wasm32_jsc_bun" "bun"
-                                      (slice-cohort out "\"wasm32_jsc_bun\":" "") skip-lines t)))
-            (if (or (fx< c-nat 0) (fx< c-v8 0) (fx< c-jsc 0))
-              1
-              (let ((ran
-                     (s/join-nonempty
-                      (append (if (fx= c-nat 1) (list "native_x86_64") nil)
-                              (append (if (fx= c-v8 1) (list "v8_node") nil)
-                                      (if (fx= c-jsc 1) (list "jsc_bun") nil)))
-                      " + ")))
+          (progn (print-err (cat "[FAIL] bench_parity_test: run_bench.aln rc=" (str rc)))
+                 (print-err out) (print-err err) 1)
+          ;; Cohorts check in output order, and let* keeps each report in that order too.
+          (let* ((skip-lines (forward-skips-ls (s/split-lines out) ""))
+                 (c-nat (check-named-cohort out skip-lines "native_x86_64" "native_x86_64" "wasm32_v8_node" nil))
+                 (c-v8 (check-named-cohort out skip-lines "wasm32_v8_node" "node" "wasm32_jsc_bun" t))
+                 (c-jsc (check-named-cohort out skip-lines "wasm32_jsc_bun" "bun" "" t)))
+            (if (or (fx< c-nat 0) (fx< c-v8 0) (fx< c-jsc 0)) 1
+              (let ((ran (s/join-nonempty
+                           (append (ran-name c-nat "native_x86_64")
+                                   (append (ran-name c-v8 "v8_node") (ran-name c-jsc "jsc_bun"))) " + ")))
                 (if (equal ran "")
                   (progn (print "[SKIP] bench_parity_test: all benchmark cohorts skipped (missing toolchain)") 0)
-                  (progn
-                    (print (cat "[OK] bench_parity_test: W1/W2/W3/W6 0-ULP bit-exact vs audio_rt.sched + C++ (" ran ")"))
-                    0))))))))))
+                  (progn (print (cat "[OK] bench_parity_test: W1/W2/W3/W6 0-ULP bit-exact vs audio_rt.sched + C++ (" ran ")"))
+                         0))))))))))
