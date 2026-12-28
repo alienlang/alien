@@ -1,0 +1,62 @@
+;;; tests/media/runner/support_mods/pools_collect.aln -- Pool inventory checks and unit output collection.
+
+(module runner.support_mods.pools_collect
+  (export order-problem spec-names result-for collect-units collect-units* inventory-ok?)
+  (import runner.support_mods.records :only (show))
+  (import runner.support_mods.pools_verdict :only (unit-verdict drop-terminal))
+
+
+  ;; True when xs has no duplicate.
+  (def- pool-unique? ((xs (list str))) -> bool
+    (cond ((null xs) t) ((member (car xs) (cdr xs)) nil) (t (pool-unique? (cdr xs)))))
+
+  ;; True when every string of xs appears in ys.
+  (def- pool-in? ((xs (list str)) (ys (list str))) -> bool
+    (cond ((null xs) t) ((member (car xs) ys) (pool-in? (cdr xs) ys)) (t nil)))
+
+  ;; The unit names of pool specs, in submission order.
+  (def spec-names ((specs (list (vec any)))) -> (list str)
+    (if (null specs) nil (cons (str (at (car specs) 0)) (spec-names (cdr specs)))))
+
+  ;; The pool result named name, or nil when the pool returned none.
+  (def result-for ((rs (list any)) (name str)) -> any
+    (cond ((null rs) nil)
+          ((equal (str (at (car rs) 0)) name) (car rs))
+          (t (result-for (cdr rs) name))))
+
+  ;; Prints each unit's output in the canonical names order, however the pool scheduled it, and sums the
+  ;; validated failure and skip counts. A missing, crashed or malformed child is one failure.
+  (def collect-units ((rs (list any)) (names (list str)) (fails i64) (skips i64)) -> (list i64) !io
+    (collect-units* rs names fails skips t))
+
+  ;; collect-units with output suppressed when emit is nil, which lets the self-check feed bad children
+  ;; through the real aggregation without printing their failures into a passing log.
+  (def collect-units* ((rs (list any)) (names (list str)) (fails i64) (skips i64) (emit bool)) -> (list i64) !io
+    (if (null names)
+      (list fails skips)
+      (let* ((name (car names)) (r (result-for rs name)))
+        (if (null r)
+          (progn (if emit (print (cat "[FAIL] media unit " name ": the pool returned no result")) nil)
+                 (collect-units* rs (cdr names) (+ fails 1) skips emit))
+          (let ((v (unit-verdict r name)))
+            (if emit (show (if (fx< (nth 0 v) 0) (at r 2) (drop-terminal (at r 2))) (at r 3)) nil)
+            (if (and emit (fx< (nth 0 v) 0))
+              (print (cat "[FAIL] media unit " name ": exit " (str (at r 1))
+                          " without its exact MEDIA_UNIT_RESULT record"))
+              nil)
+            (collect-units* rs (cdr names)
+                            (+ fails (if (fx< (nth 0 v) 0) 1 (nth 0 v))) (+ skips (nth 1 v)) emit))))))
+
+  ;; True when jobs is positive and submitted is exactly the canonical names, once each.
+  (def inventory-ok? ((jobs i64) (names (list str)) (submitted (list str))) -> bool
+    (and (fx>= jobs 1) (pool-unique? names) (pool-unique? submitted)
+         (fx= (length names) (length submitted))
+         (pool-in? names submitted) (pool-in? submitted names)))
+
+  ;; "" when order names no duplicate and nothing outside stems, else the problem. A stem the order
+  ;; does not name yet is fine (a new suite submits first), but a typo or repeat must fail closed like
+  ;; every other pool inventory instead of silently changing the schedule.
+  (def order-problem ((order (list str)) (stems (list str))) -> str
+    (cond ((not (pool-unique? order)) "a suite appears twice in (suite-order)")
+          ((not (pool-in? order stems)) "a (suite-order) stem names no suite")
+          (t ""))))

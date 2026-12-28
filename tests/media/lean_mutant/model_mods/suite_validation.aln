@@ -1,0 +1,56 @@
+;;; tests/media/lean_mutant/model_mods/suite_validation.aln -- Suite validation for duplicate edits, extractions and reviewed coverage.
+
+(module lean_mutant.model_mods.suite_validation
+  (export source-of effect-error extract-error suite-error)
+  (import verify_mutants :as vm)
+  (import lean_mutant.model_mods.records :only (Case Case-file Case-needle Case-repl Case-id Control-preserve
+          Slot Slot-defs Suite Suite-cases Suite-slots Suite-control Suite-modules Suite-mutants))
+  (import lean_mutant.model_mods.support :only (each control-case first-text all-cases keep-if))
+  (import lean_mutant.model_mods.inventory :only (slot-keys case-key first-dup case-ids slot-files
+          missing-from))
+  (import lean_mutant.model_mods.proof_scripts :only (script-error scripts-error))
+
+  ;; Text of source `file`, or "".
+  (def source-of ((srcs (list (pair str str))) (file str)) -> str
+    (cond ((null srcs) "") ((equal (car (car srcs)) file) (cdr (car srcs))) (t (source-of (cdr srcs) file))))
+
+  ;; Two cases that write the same production file are one mutation, however their edits are spelled. `seen` maps each
+  ;; edited file to the case that wrote it. Returns "" or a diagnostic. Edits that differ only in blanks or comments pass
+  ;; here and are caught by `extract-error` once they are extracted.
+  (def effect-error ((cs (list Case)) (srcs (list (pair str str))) (seen (map str str))) -> str
+    (if (null cs) ""
+      (let ((c (car cs)))
+        (bind ((ok bool) (text str)) (vm/replace-unique (source-of srcs (Case-file c)) (Case-needle c) (Case-repl c))
+          (let ((key (cat (Case-file c) "\n" text)))
+            (cond ((not ok) (cat (Case-id c) ": edit is not unique in " (Case-file c)))
+                  ((has seen key) (cat "duplicate effective mutation: " (get seen key) " and " (Case-id c) " write the same " (Case-file c)))
+                  (t (effect-error (cdr cs) srcs (put seen key (Case-id c))))))))))
+
+  ;; Two cases that extract the same Lean file are one mutation, even when their sources differ. `exts` pairs each case id
+  ;; with its extraction; `seen` maps each extraction to its first owner. Returns "" or a diagnostic naming both and `rel`.
+  (def extract-error ((exts (list (pair str str))) (rel str) (seen (map str str))) -> str
+    (if (null exts) ""
+      (let ((id (car (car exts))) (text (cdr (car exts))))
+        (if (has seen text) (cat "duplicate extracted mutation: " (get seen text) " and " id " extract the same " rel)
+          (extract-error (cdr exts) rel (put seen text id))))))
+
+  ;; Reject an empty suite, duplicate identifiers or mutations, refused scripts, and any difference from the reviewed inventory.
+  (def suite-error ((su Suite) (srcs (list (pair str str)))) -> str
+    (let* ((cs (Suite-cases su)) (keys (slot-keys (Suite-slots su))) (probed (each case-key cs))
+           (dup-id (first-dup (cons (Case-id (control-case su)) (case-ids cs)) (make-map)))
+           (ctl-bad (script-error (Control-preserve (Suite-control su))))
+           (bad (first-text (list (scripts-error (all-cases su)) (effect-error (all-cases su) srcs (make-map)))))
+           (dup-slot (first-dup (append (slot-files su) keys) (make-map)))
+           (unprobed (missing-from keys probed nil)) (unlisted (missing-from probed keys nil)))
+      (cond ((null cs) "the suite has no mutants")
+            ((not (equal dup-id "")) (cat "duplicate mutant id: " dup-id))
+            ((not (equal ctl-bad "")) (cat "control proof script refused: " ctl-bad))
+            ((not (equal bad "")) bad)
+            ((not (equal dup-slot "")) (cat "duplicate inventory entry: " dup-slot))
+            ((not (null unprobed)) (cat "inventory definitions without a mutant: " (string-join unprobed ", ")))
+            ((not (null unlisted)) (cat "mutants outside the reviewed inventory: " (string-join unlisted ", ")))
+            ((pairp (keep-if (lambda ((sl Slot)) (null (Slot-defs sl))) (Suite-slots su) nil)) "a module has no probed definition")
+            ((not (fx= (len (Suite-slots su)) (Suite-modules su))) "module count differs from the reviewed count")
+            ((not (fx= (len cs) (Suite-mutants su))) "mutant count differs from the reviewed count")
+            (t ""))))
+)

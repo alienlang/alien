@@ -1,0 +1,52 @@
+;;; tests/media/runner/support_mods/pools_guard.aln -- Pool judge self-check that every guard rejects its bad case.
+
+(module runner.support_mods.pools_guard
+  (export pool-guard-ok?)
+  (import runner.support_mods.pools_verdict :only (unit-verdict))
+  (import runner.support_mods.pools_collect :only (result-for inventory-ok? order-problem collect-units*))
+  (import runner.support_mods.pools_stages :only (run-unit-stages*))
+
+
+  ;; True when every pool judge guard rejects the child or inventory it exists for: a nonzero exit that
+  ;; is not the clean failure exit, a wrong unit name, a crash confused with exit 0 (and a failure
+  ;; report confused with success), an inventory that drops, repeats or invents a unit, and a missing
+  ;; result line or missing pool result. Exact-spelling cases ride along because the record is
+  ;; machine-written. The runner self-check calls this, so removing a guard fails every run.
+  (def pool-guard-ok? () -> bool (!io !fs-ro !exec !actors !try)
+    (let ((ok (vec "u" 0 "[PASS] x\n[SKIP] y\nMEDIA_UNIT_RESULT u 0 1\n" ""))
+          (bad (list (vec "u" 2 "MEDIA_UNIT_RESULT u 0 0\n" "")
+                     (vec "u" 0 "MEDIA_UNIT_RESULT v 0 0\n" "")
+                     (vec "u" 0 "MEDIA_UNIT_RESULT u 1 0\n" "")
+                     (vec "u" 1 "MEDIA_UNIT_RESULT u 0 0\n" "")
+                     (vec "u" 137 "" "killed")
+                     (vec "u" 0 "[PASS] x\n" "")
+                     (vec "u" 0 "\"MEDIA_UNIT_RESULT u 0 0\"\n" "")
+                     (vec "u" 0 "MEDIA_UNIT_RESULT  u 0 0\n" "")
+                     (vec "u" 0 "MEDIA_UNIT_RESULT u 00 0\n" "")
+                     (vec "u" 0 "MEDIA_UNIT_RESULT u 0 0 \n" "")
+                     (vec "u" 0 "MEDIA_UNIT_RESULT u 0 1\n" "")
+                     (vec "u" 0 "MEDIA_UNIT_RESULT u 0 0" ""))))
+      (and (equal (unit-verdict ok "u") (list 0 1))
+           (equal (unit-verdict (vec "u" 1 "[SKIP] y\nMEDIA_UNIT_RESULT u 2 0\n" "") "u") (list 2 1))
+           (all-rejected? bad)
+           (null (result-for (list ok) "missing"))
+           (inventory-ok? 2 (list "a" "b") (list "b" "a"))
+           (not (inventory-ok? 2 (list "a" "b") (list "a")))
+           (not (inventory-ok? 2 (list "a" "b") (list "a" "a")))
+           (not (inventory-ok? 2 (list "a" "b") (list "a" "c")))
+           (not (inventory-ok? 0 (list "a") (list "a")))
+           (equal (order-problem (list "a") (list "a" "b")) "")
+           (fx> (len (order-problem (list "a" "a") (list "a" "b"))) 0)
+           (fx> (len (order-problem (list "c") (list "a" "b"))) 0)
+           ;; The aggregation itself, not just the verdict: each bad pool must come back with failures.
+           (equal (collect-units* (list (vec "u" 0 "[SKIP] y\n\nMEDIA_UNIT_RESULT u 0 1\n" "")) (list "u") 0 0 nil) (list 0 1))
+           (fx> (nth 0 (collect-units* (list (vec "u" 137 "" "killed")) (list "u") 0 0 nil)) 0)
+           (fx> (nth 0 (collect-units* nil (list "u") 0 0 nil)) 0)
+           (fx> (nth 0 (collect-units* (list (vec "u" 1 "MEDIA_UNIT_RESULT u 2 0\n" "")) (list "u") 0 0 nil)) 0)
+           (fx> (nth 0 (collect-units* (list (vec "u" 0 "MEDIA_UNIT_RESULT v 0 0\n" "")) (list "u") 0 0 nil)) 0)
+           (fx> (nth 0 (collect-units* (list (vec "v" 0 "MEDIA_UNIT_RESULT v 0 0\n" "")) (list "u") 0 0 nil)) 0)
+           (fx> (nth 0 (run-unit-stages* "self-check" (list "u") (list (vec 1 (list (vec "u" (list "sh" "-c" "printf '\\nMEDIA_UNIT_RESULT u 0 0\\n'") nil "." 60) (vec "v" (list "true") nil "." 60)))) nil)) 0))))
+
+  ;; True when the unit judge rejects every child in rs.
+  (def- all-rejected? ((rs (list any))) -> bool
+    (cond ((null rs) t) ((fx< (nth 0 (unit-verdict (car rs) "u")) 0) (all-rejected? (cdr rs))) (t nil))))

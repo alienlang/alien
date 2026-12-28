@@ -1,0 +1,34 @@
+;;; tests/media/lean_mutant/model_mods/records.aln -- Records for mutant suites, frozen inputs, job results and verdict evidence.
+
+(module lean_mutant.model_mods.records
+  (export Case make-Case Case-id Case-file Case-thm Case-def-name Case-needle Case-repl Case-helpers
+          Case-witness Control make-Control Control-edit Control-preserve Slot make-Slot Slot-file Slot-defs
+          Suite make-Suite Suite-tag Suite-dir Suite-ext-mod Suite-proof-mod Suite-contract Suite-extract-flag
+          Suite-prefix Suite-modules Suite-mutants Suite-slots Suite-cases Suite-control Ctx make-Ctx
+          Ctx-suite Ctx-root Ctx-tmp Ctx-lean Ctx-jobs Ctx-sources Ctx-ext Ctx-proof Ctx-spans Ctx-contract
+          Ctx-sigs Evidence make-Evidence Evidence-stale Evidence-regen Evidence-olean Evidence-proof
+          Evidence-refute Evidence-old-def Evidence-new-def Evidence-drift JobResult Results)
+  (import verify_mutants :as vm)
+
+  ;; One production edit: the generated definition it must change, private lemmas of the target proof in which the
+  ;; failure may surface, and a tactic script closing `False` from `h : TargetClaim`.
+  (struct Case (id str) (file str) (thm str) (def-name str) (needle str) (repl str) (helpers (list str)) (witness str))
+  ;; Behavior-preserving edit plus a proof that the frozen claim still holds on its extraction.
+  (struct Control (edit Case) (preserve str))
+  ;; Reviewed coverage: one extracted production module and the generated definitions its mutants must change.
+  (struct Slot (file str) (defs (list str)))
+  ;; Frozen Lean files, extraction flag, claim binder prefix and reviewed case set of one package.
+  (struct Suite (tag str) (dir str) (ext-mod str) (proof-mod str) (contract str) (extract-flag str) (prefix str)
+                (modules i64) (mutants i64) (slots (list Slot)) (cases (list Case)) (control Control))
+  ;; Resolved tools and frozen inputs shared by every stage.
+  (struct Ctx (suite Suite) (root str) (tmp str) (lean str) (jobs i64) (sources (list (pair str str))) (ext str)
+              (proof (list str)) (spans (map str vm/ThmSpan)) (contract (list str)) (sigs (map str str)))
+  ;; Everything a verdict depends on, so classification stays pure and self-checkable.
+  (struct Evidence (stale JobResult) (regen JobResult) (olean JobResult) (proof JobResult) (refute JobResult)
+                   (old-def str) (new-def str) (drift (list str)))
+
+  ;; `sh/run-parallel` result: id, exit status, stdout, stderr, milliseconds.
+  (type JobResult (tuple str i64 str str i64))
+  (type Results (map str JobResult))
+
+)
