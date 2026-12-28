@@ -588,7 +588,7 @@
          (shared (sh/path-join dir "libalien_ml_rt.so.pure.sha256"))
          (original (sub (read-file daemon) 0 64))
          (shim (put-file root "different-alien" "#!/bin/sh\nexec \"$P3_TEST_REAL_ALIEN\" \"$@\"\n")))
-    (check "daemon key includes daemon build mode" (equal original (expected-published-key root alien compiler "daemon")))
+    (check "daemon key matches runtime-build-v4 stamp format" (equal original (expected-published-key root alien compiler "daemon")))
     (check "DSO key includes shared build mode"
       (equal (sub (read-file shared) 0 64) (expected-published-key root alien compiler "shared")))
     (run! (list "chmod" "+x" shim))

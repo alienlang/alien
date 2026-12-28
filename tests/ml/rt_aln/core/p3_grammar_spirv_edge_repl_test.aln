@@ -1,0 +1,163 @@
+;;; Phase 3 deletion gates for emitted grammar PTX, SPIR-V and numeric edges.
+;;; Auto-discovered by tests/ml/run_ml_tests.aln rt_aln. No GPU or C fixture.
+;;; Run from the repo root with build/alien -O2 --lib-dir lib --lib-dir ext/ml/kernels
+;;;   --lib-dir ext/ml/rt_aln/submods --file tests/ml/rt_aln/core/p3_grammar_spirv_edge_repl_test.aln --run main
+
+(import emit_grammar :as gram)
+(import emit_vulkan_spirv :as sp)
+(import ml.bin_codec :as bc)
+(import ml.mixed_precision :as mp)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import ml.tensor :as ten)
+(import str :as s)
+(import submods_vk_core :as vk)
+
+;; Stops the suite at the first mismatched boundary.
+(def- check ((label str) (good bool)) -> bool
+  (if good t (error (cat "p3 edge replacements: " label))))
+
+;; Gives the exact expected and actual values for a failed check.
+(def- same ((label str) (want any) (got any)) -> bool
+  (if (equal want got) t
+    (error (cat "p3 edge replacements: " label "; want " (format-sexp want) "; got " (format-sexp got)))))
+
+;; Isolates one real entry (including its ABI) for the single-entry interpreter.
+(def- grammar-entry ((ptx str) (name str)) -> str
+  (let ((start (s/index-of ptx (cat ".visible .entry " name "("))))
+    (check (cat "grammar entry " name) (fx>= start 0))
+    (let* ((tail (sub ptx start (len ptx))) (end (s/index-of tail "\n}\n")))
+      (check (cat "grammar entry end " name) (fx>= end 0))
+      (sub tail 0 (fx+ end 3)))))
+
+;; Copies literal lanes into the interpreter's persistent buffer storage.
+(def- grammar-lanes ((lanes (list i64)) (out (pvec i64))) -> (pvec i64)
+  (if (null lanes) out (grammar-lanes (cdr lanes) (pvec-push out (car lanes)))))
+
+;; Wraps a typed buffer as a raw C-ABI pointer argument.
+(def- grammar-buf ((ty sym) (lanes (list i64))) -> (list any)
+  (pi/ptx-arg-ptr (sim/make-simbuf -1 ty (grammar-lanes lanes (pvec-empty)))))
+
+;; Executes the emitted entry without depending on any register or label spelling.
+(def- grammar-launch ((label str) (entry str) (grid (list i64)) (block (list i64)) (args (list any))) -> any
+  (let ((r (pi/ptx-launch (cat ".version 7.0\n.target sm_80\n.address_size 64\n" entry) grid block args 10000)))
+    (if (eq (car r) 'ok) (cadr (cdr r)) (error (cat label ": " (str (cdr r)))))))
+
+;; Uses the same mask entry at row limit B=2 or sequence limit max_seqs=2.
+;; All three rows have backing storage so a missed guard writes a visible canary.
+(def- check-mask-edge ((name str) (entry str) (ty sym) (ninf i64) (seq-bound bool)) -> bool
+  (let* ((label (cat name (if seq-bound " sequence limit" " row limit")))
+         (out (grammar-launch label entry '(1 3 1) '(1 1 1)
+                (list (grammar-buf ty '(1 2 3)) (grammar-buf 'i32 '(0 0 0)) (grammar-buf 'u32 '(0))
+                      (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u32 (if seq-bound 3 2))
+                      (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 1)
+                      (sim/sim-arg-scalar 'u32 (if seq-bound 2 3)) (grammar-buf 'u32 '(0)))))
+         (logits (sim/buf-i32-to-list (get out "logits"))))
+    (same (cat label ": row 1 is masked, row 2 is untouched") (list ninf ninf 3) logits)
+    (same (cat label ": error bits") (list (if seq-bound 1 0)) (sim/buf-i32-to-list (get out "err_out")))))
+
+;; Both rows are in bounds; row_map selects max_seqs-1 and max_seqs respectively.
+(def- check-advance-edge ((entry str)) -> bool
+  (let ((out (grammar-launch "grammar advance sequence limit" entry '(1 1 1) '(2 1 1)
+               (list (grammar-buf 'i32 '(0 0 0)) (grammar-buf 'i32 '(0 0)) (grammar-buf 'i32 '(1 1))
+                     (grammar-buf 'i32 '(1 2)) (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 1)
+                     (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 2) (grammar-buf 'u32 '(0))))))
+    (same "grammar advance sequence limit: seq 1 advances, seq 2 is untouched"
+      '(0 1 0) (sim/buf-i32-to-list (get out "states")))
+    (same "grammar advance sequence limit: error bits" '(1) (sim/buf-i32-to-list (get out "err_out")))))
+
+;; Checks equality at each guard independently so one correct guard cannot mask another.
+(def- check-grammar-edges ((ptx str)) -> bool
+  (let ((f32 (grammar-entry ptx "grammar_apply_mask_f32"))
+        (bf16 (grammar-entry ptx "grammar_apply_mask_bf16")))
+    (check-mask-edge "grammar f32 mask" f32 'u32 4286578688 nil)
+    (check-mask-edge "grammar bf16 mask" bf16 'u16 65408 nil)
+    (check-mask-edge "grammar f32 mask" f32 'u32 4286578688 t)
+    (check-mask-edge "grammar bf16 mask" bf16 'u16 65408 t)
+    (check-advance-edge (grammar-entry ptx "grammar_advance_state"))))
+
+;; Copies the prefix through the last block, leaving room for OpFunctionEnd.
+(def- copy-spv-prefix ((w i64-vec) (out !i64-vec) (i i64) (ret i64)) -> !i64-vec
+  (if (fx= i ret) out (copy-spv-prefix w (put out i (at w i)) (fx+ i 1) ret)))
+
+;; Drops the final OpReturn, retaining OpFunctionEnd and the otherwise-valid shader.
+(def- check-spv-open-block () -> bool
+  (let* ((tab (vk/spv-op-table)) (w (i64-vec-from-list (sp/emit-spv-kernel 0)))
+         (end (fx- (len w) 1)) (ret (fx- end 1)))
+    (same "spv open block fixture starts valid" nil (vk/spv-verify w tab))
+    (same "spv ends with one-word OpReturn and OpFunctionEnd" '(65789 65592) (list (at w ret) (at w end)))
+    (let* (((out !i64-vec) (copy-spv-prefix w (i64-vec-make end 0) 0 ret))
+           (bad (put out ret (at w end))))
+      (same "spv rejects an open block at OpFunctionEnd"
+        (cat "word " (str ret) ": block not terminated before OpFunctionEnd") (vk/spv-verify bad tab)))))
+
+;; Insists on the scale validation diagnostic rather than accepting any exception.
+(def- refuses-scale ((label str) (why str) (thunk (fn () any))) -> bool !try
+  (let ((r (xa-try thunk)))
+    (check label (and (eq (at r 0) 'err) (s/contains (str (at r 1)) why)))))
+
+;; A negative gradient scale must not silently change the sign of loss or gradients.
+(def- check-negative-scale () -> bool !try
+  (let ((sc (mp/make-gradscaler -2.0 2.0 0.5 1 0 1.0 4.0))
+        (loss (ten/tensor-full '() 'f32 1.0))
+        (grads (list (ten/tensor-from-f32-list '(2) '(1.0 -2.0)))))
+    (refuses-scale "scaler init rejects -2.0" "init-scale must be finite and positive"
+      (lambda () (mp/grad-scaler-init -2.0)))
+    (refuses-scale "unscale gradients rejects -2.0" "invalid non-positive/non-finite scale"
+      (lambda () (mp/grad-scaler-unscale-grads sc grads)))
+    (refuses-scale "scale loss rejects -2.0" "invalid non-positive/non-finite scale"
+      (lambda () (mp/grad-scaler-scale-loss sc loss)))
+    (refuses-scale "scaler update rejects -2.0" "scale must be finite and positive"
+      (lambda () (mp/grad-scaler-update sc nil)))))
+
+;; An empty keep list is allowed and does not disable the requested f16 conversion.
+(def- check-empty-autocast () -> bool
+  (let* ((policy (mp/make-autocastpolicy 'f16 nil))
+         (half (mp/autocast-cast-in policy (ten/tensor-full '(1) 'f32 1.00048828125))))
+    (same "f16 policy keeps no ops" nil (mp/autocastpolicy-keep-fp32-ops policy))
+    (same "empty keep list still casts to f16" 'f16 (ten/tensor-dtype half))
+    ;; Halfway between 1 and its f16 successor; the cast rounds to even.
+    (same "empty keep list still rounds to f16" '(1.0) (ten/tensor-to-list (mp/autocast-cast-out half)))))
+
+;; One binary64 ULP below the f32 overflow midpoint still rounds to FLT_MAX.
+;; At the midpoint (ties to even), the scaler is already f64-only.
+(def- check-scaler-f32-edge () -> bool
+  (let* ((top (bits->f64 5183643170566569984)) ;; 0x47efffffe0000000
+         (just-below (bits->f64 5183643170835005439))
+         (midpoint (bits->f64 5183643170835005440)) ;; 0x47effffff0000000
+         (narrow (mp/grad-scaler-update (mp/make-gradscaler just-below 2.0 0.5 1 0 1.0 midpoint) nil))
+         (wide (mp/grad-scaler-update (mp/make-gradscaler midpoint 2.0 0.5 1 0 1.0 midpoint) nil)))
+    (same "f32-safe scaler clips to exact FLT_MAX" top (mp/gradscaler-scale narrow))
+    (same "f32-safe scaler records exact FLT_MAX cap" top (mp/gradscaler-max-scale narrow))
+    (same "f64-only scaler is not clipped to FLT_MAX" midpoint (mp/gradscaler-scale wide))
+    (same "f64-only scaler retains its cap" midpoint (mp/gradscaler-max-scale wide))
+    (same "f64 loss scales at the binary32 overflow midpoint" (list midpoint)
+      (ten/tensor-to-list (mp/grad-scaler-scale-loss wide (ten/tensor-full '() 'f64 1.0))))))
+
+;; Lane 4095 carries a signed payload NaN just before the 16 KiB bulk copy boundary.
+;; Independent input and expected bytes catch bypasses of either NaN guard.
+(def- check-bulk-f32-nan () -> bool
+  (let* ((before (cat (s/repeat (s/hex-to-bytes "0000c03f0000a0bf0000008001000000") 1023)
+                      (s/hex-to-bytes "0000c03f0000a0bf00000080")))
+         (after (s/hex-to-bytes "00000040000000c0000000000000807f"))
+         (payload (cat before (s/hex-to-bytes "4200c0ff") after))
+         (canonical (cat before (s/hex-to-bytes "0000c07f") after))
+         (xs (bytes-to-f32-vec payload 0 4100))
+         (decoded (bc/unpack-f32-vec-le (u8-vec-copy-str (u8-vec-make (len payload) 0) 0 payload))))
+    (check "f32 long pack canonicalizes a payload NaN"
+      (equal canonical (bc/u8-vec-to-bytes (bc/pack-f32-vec-le xs))))
+    (same "f32 long unpack retains all lanes" 4100 (len decoded))
+    ;; Inspect stored bytes directly so the packer cannot hide an unpacker bug.
+    (check "f32 long unpack canonicalizes a payload NaN"
+      (equal canonical (bytes-from-tvec decoded 0 4100)))))
+
+;; Runs every boundary check without a GPU or legacy runtime object.
+(def main () -> i64 (!io !try)
+  (check-grammar-edges (gram/emit-grammar-ptx))
+  (check-spv-open-block)
+  (check-negative-scale)
+  (check-empty-autocast)
+  (check-scaler-f32-edge)
+  (check-bulk-f32-nan)
+  (print "P3_GRAMMAR_SPIRV_EDGE_REPLACEMENTS_PASSED")
+  0)

@@ -3,15 +3,17 @@
 ;;; - m12_rt_daemon_freshness_test: The linter rejecting tests that start an
 ;;;   old prebuilt daemon stays in that test.
 ;;; - m15_wave3_fs_leaves_test (fs = freestanding): Pure Vulkan and SPIR-V
-;;;   invariants are covered here. Serving state
+;;;   invariants are covered here. submods_vk_metal_test.aln checks the six
+;;;   Vulkan refusals and also accepts all emitted shaders. Serving state
 ;;;   machine, Vulkan runtime slots/transfers, embedding ids, pack_info, mock
 ;;;   cuBLAS/CUDA probes, leaf-builder refusals, and the m13 [SKIP] relay count
-;;;   stay in legacy/other suites until separately covered. The accept verdict
-;;;   for all emitted Vulkan kernels is also checked by the Vulkan/Metal suite.
+;;;   stay in legacy/other suites until separately covered.
 ;;; - m7_mixed_prec_test: Pure scaling, unscaling, loss widening and backoff
 ;;;   are covered here. Half-precision GEMM/BMM, the UBSan ABI check, bf16
 ;;;   training and TCP/NCCL reductions stay in legacy/integration suites.
 ;;; Codec, path guard, runtime build fingerprint and grammar PTX checks are separate.
+;;; p3_grammar_spirv_edge_repl_test.aln covers exact grammar limits, an open
+;;; SPIR-V block at function end, and the remaining scaler, autocast and codec edges.
 ;;; This change deletes no legacy tests and does not by itself authorize
 ;;; deleting any of those three suites. No legacy leaf or C source is compiled.
 ;;;
