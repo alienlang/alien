@@ -1,0 +1,1051 @@
+;;; Pure, zero-alloc RFC 3986 URI wire validator and component span extractor with
+;;; checked percent-encoding and validated URL assembler (`--caps none
+;;; --strict-types`, Wasm32 `--wasm-no-tail-call` safe).
+;;; Security profile deviations from raw RFC 3986 (strict checked-wire profile):
+;;; - Accepted per RFC 3986 generic syntax: empty host only for file and for
+;;;   other or unknown schemes (for example file:///tmp/a and custom:///a,
+;;;   kind 0 with empty span [hp,hp)), IPvFuture IP-literal (for example
+;;;   x://[v1.example]/, kind 4), and empty port (for example http://h:/ and
+;;;   http://[::1]:/, empty span [a-end,a-end) with value -1, distinct from
+;;;   absent port -1 -1 -1).
+;;; - Rejected as deliberate anti-confusion profile rules (valid per raw RFC but
+;;;   rejected here): empty host for http, https, ws, wss and ftp (scheme
+;;;   compared case-insensitively, for example https:///a and HTTP:///a fail
+;;;   with -8), ambiguous numeric hosts such as 256.0.0.1, 01.2.3.4,
+;;;   2130706433, 0x7f000001 and example.123 (otherwise RFC reg-names),
+;;;   leading-zero ports such as 00 and 080 (RFC port is *DIGIT), ports
+;;;   greater than 65535, and dot-only hosts such as http://./ and http://../
+;;;   (only dots, otherwise RFC reg-names). Any percent byte inside brackets
+;;;   returns -7 at the opening bracket, for example http://a%ZZ[b]/
+;;;   returns -7 at offset 7 because the bracket check runs before
+;;;   percent-encoding validation.
+;;; - Forbidden: any percent triple in host (for example a%2Fb, a%20b and
+;;;   192.0.2.%EF%BC%91); any % in host fails with -8 at the % index (with -4/-5
+;;;   first for an invalid or non-canonical triple) so a downstream parser can
+;;;   never decode the host into a different host, delimiter or IP. This
+;;;   matches strict uri-parse and standard URL security profiles. The URL
+;;;   assembler preserves caller casing and path segments as-is and never
+;;;   normalizes.
+;;; Error codes: -1 bounds/config/meta, -2 invalid scheme, -3 illegal byte
+;;; (CTL 0x00..0x1f, 0x7f, SP 0x20, non-ASCII >=0x80, backslash), -4 invalid %XX,
+;;; -5 non-canonical %XX (lowercase hex or %XX for unreserved), -6 invalid userinfo,
+;;; -7 invalid IPv6/IPvFuture literal, -8 invalid host, -9 invalid port,
+;;; -10 invalid path, -11 invalid query or fragment, -12 exceeds max-bytes,
+;;; -13 exceeds max-segments, -14 exceeds max-query-params.
+;;; Meta `!i64-vec` layout (length exactly 18, enforced with (= len 18)): [0]=rc,
+;;; [1]=err-offset, [2..3]=scheme span, [4..5]=userinfo span or -1,
+;;; [6..7]=host span or -1, [8]=host kind (0=none,1=reg, 2=ipv4,3=ipv6,
+;;; 4=ipvfuture), [9..10]=port span or -1, [11]=port value or -1,
+;;; [12..13]=path span, [14..15]=query span or -1, [16..17]=fragment span
+;;; or -1. Spans are [start,end) in `buf`. Slots 0..17 are written on every
+;;; call; extra slots do not exist because only exact length 18 is accepted.
+;;; On error all spans are cleared to -1 with kind 0. Err offsets: -1 is 0,
+;;; -2 is scheme start (or bad scheme byte), -3 is the bad byte index, -4 and
+;;; -5 are the '%' index, -6 is the bad userinfo byte or second '@', -7 is host
+;;; start, -8 is the exact bad reg-name byte or '%' index (host start only for
+;;; structural host errors such as ambiguous numeric hosts), -9 is port start,
+;;; -10 and -11 are the bad byte index, -12 is pos + max-bytes, -13 is path
+;;; end, -14 is query end.
+;;; Every scanning loop is strictly direct self-recursion with exact `rem` fuel, so a
+;;; valid input never expires early and native stack stays O(1).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module url_checked
+  (import result :as res)
+  (export url-meta-len url-meta-new url-meta-rc url-meta-err-offset
+          url-meta-scheme-start url-meta-scheme-end
+          url-meta-userinfo-start url-meta-userinfo-end
+          url-meta-host-start url-meta-host-end url-meta-host-kind
+          url-meta-port-start url-meta-port-end url-meta-port-value
+          url-meta-path-start url-meta-path-end
+          url-meta-query-start url-meta-query-end
+          url-meta-frag-start url-meta-frag-end
+          url-unreserved? url-validate-pct
+          url-ipv4-valid? url-ipv6-valid? url-regname-valid?
+          url-validate-into url-validate url-validate-checked
+          url-pct-encoded-len-for url-pct-encoded-len url-pct-encode-check
+          url-pct-encode-into url-pct-encode-checked
+          url-port-digits url-encode-size url-encode-check
+          url-encode-into url-encode-checked)
+
+  ;; 1. Span, Byte, Meta Accessors & Overflow-Free Helpers
+
+  ;; True when `[pos, pos + k)` lies within `[0, n]` without overflow.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Safe byte load preserving static bounds for Lean extraction.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe byte store into affine `!u8-vec` preserving static bounds.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe `i64` load from metadata vector.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Safe `i64` store into metadata vector.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Maximum 61-bit signed fixnum (`2^60 - 1`).
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  ;; Bounded addition returning `-1` on 61-bit overflow.
+  (def- add-bounded ((a i64) (b i64)) -> i64
+    (if (or (< a 0) (< b 0) (> a (- (max-fixnum) b))) -1 (+ a b)))
+
+  ;; Exact metadata length required by `url-validate-into` (18 slots).
+  (def url-meta-len () -> i64 18)
+
+  ;; Fresh reusable 18-slot metadata vector initialized to `-1`.
+  (def url-meta-new () -> !i64-vec
+    (i64-vec-make 18 -1))
+
+  ;; Status code in slot 0 without consuming `meta` (`-1` when length is not exactly 18).
+  (def url-meta-rc ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 0)))
+
+  ;; Absolute error byte offset in slot 1 (`-1` on success).
+  (def url-meta-err-offset ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 1)))
+
+  ;; Scheme span start in slot 2.
+  (def url-meta-scheme-start ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 2)))
+
+  ;; Scheme span end exclusive (colon index) in slot 3.
+  (def url-meta-scheme-end ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 3)))
+
+  ;; Userinfo span start in slot 4, `-1` when absent.
+  (def url-meta-userinfo-start ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 4)))
+
+  ;; Userinfo span end exclusive in slot 5, `-1` when absent.
+  (def url-meta-userinfo-end ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 5)))
+
+  ;; Host span start in slot 6, `-1` when no authority.
+  (def url-meta-host-start ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 6)))
+
+  ;; Host span end exclusive (brackets included for IP-literals) in slot 7.
+  (def url-meta-host-end ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 7)))
+
+  ;; Host kind in slot 8 (0=none, 1=reg-name, 2=ipv4, 3=ipv6, 4=ipvfuture).
+  (def url-meta-host-kind ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 8)))
+
+  ;; Port span start in slot 9, `-1` when absent.
+  (def url-meta-port-start ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 9)))
+
+  ;; Port span end exclusive in slot 10, `-1` when absent.
+  (def url-meta-port-end ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 10)))
+
+  ;; Port value `0..65535` in slot 11, `-1` when absent or empty-port.
+  (def url-meta-port-value ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 11)))
+
+  ;; Path span start in slot 12 (equal to end when empty).
+  (def url-meta-path-start ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 12)))
+
+  ;; Path span end exclusive in slot 13.
+  (def url-meta-path-end ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 13)))
+
+  ;; Query span start in slot 14, `-1` when absent.
+  (def url-meta-query-start ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 14)))
+
+  ;; Query span end exclusive in slot 15, `-1` when absent.
+  (def url-meta-query-end ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 15)))
+
+  ;; Fragment span start in slot 16, `-1` when absent.
+  (def url-meta-frag-start ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 16)))
+
+  ;; Fragment span end exclusive in slot 17, `-1` when absent.
+  (def url-meta-frag-end ((meta &i64-vec)) -> i64
+    (if (not (= (i64-vec-len meta) 18)) -1 (get-i64 meta 17)))
+
+  ;; Write all 18 slots; caller must ensure length is exactly 18 (no-op otherwise).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                    (s4 i64) (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)
+                    (s10 i64) (s11 i64) (s12 i64) (s13 i64) (s14 i64)
+                    (s15 i64) (s16 i64) (s17 i64)) -> !i64-vec
+    (if (not (= (i64-vec-len meta) 18))
+      meta
+      (let* (((m0 !i64-vec) (put-i64 meta 0 s0))
+             ((m1 !i64-vec) (put-i64 m0 1 s1))
+             ((m2 !i64-vec) (put-i64 m1 2 s2))
+             ((m3 !i64-vec) (put-i64 m2 3 s3))
+             ((m4 !i64-vec) (put-i64 m3 4 s4))
+             ((m5 !i64-vec) (put-i64 m4 5 s5))
+             ((m6 !i64-vec) (put-i64 m5 6 s6))
+             ((m7 !i64-vec) (put-i64 m6 7 s7))
+             ((m8 !i64-vec) (put-i64 m7 8 s8))
+             ((m9 !i64-vec) (put-i64 m8 9 s9))
+             ((m10 !i64-vec) (put-i64 m9 10 s10))
+             ((m11 !i64-vec) (put-i64 m10 11 s11))
+             ((m12 !i64-vec) (put-i64 m11 12 s12))
+             ((m13 !i64-vec) (put-i64 m12 13 s13))
+             ((m14 !i64-vec) (put-i64 m13 14 s14))
+             ((m15 !i64-vec) (put-i64 m14 15 s15))
+             ((m16 !i64-vec) (put-i64 m15 16 s16)))
+        (put-i64 m16 17 s17))))
+
+  ;; Write a failed result with code `rc` and offset `off`, spans cleared.
+  (def- meta-fail ((meta !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (meta-write meta rc off -1 -1 -1 -1 -1 -1 0 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; 2. RFC 3986 Character Classes, Illegal Bytes & Percent Triples
+
+  ;; ASCII alphabetic predicate.
+  (def- ascii-alpha? ((b i64)) -> bool
+    (or (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122))))
+
+  ;; ASCII decimal digit predicate.
+  (def- ascii-digit? ((b i64)) -> bool
+    (and (>= b 48) (<= b 57)))
+
+  ;; ASCII hex digit predicate (either case).
+  (def- ascii-hex? ((b i64)) -> bool
+    (or (and (>= b 48) (<= b 57)) (and (>= b 65) (<= b 70)) (and (>= b 97) (<= b 102))))
+
+  ;; Hex value `0..15` or `-1`.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((and (>= b 48) (<= b 57)) (- b 48))
+      ((and (>= b 65) (<= b 70)) (- b 55))
+      ((and (>= b 97) (<= b 102)) (- b 87))
+      (t -1)))
+
+  ;; Lowercase `a..f` predicate for canonical case checks.
+  (def- hex-lower? ((b i64)) -> bool
+    (and (>= b 97) (<= b 102)))
+
+  ;; Uppercase hex ASCII for value `0..15`.
+  (def- hex-upper-char ((v i64)) -> i64
+    (cond ((and (>= v 0) (<= v 9)) (+ v 48)) ((and (>= v 10) (<= v 15)) (+ v 55)) (t 48)))
+
+  ;; RFC 3986 `unreserved` (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
+  (def url-unreserved? ((b i64)) -> bool
+    (or (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122))
+        (and (>= b 48) (<= b 57)) (= b 45) (= b 46) (= b 95) (= b 126)))
+
+  ;; RFC 3986 `sub-delims` (`"!" / "$" / "&" / "'" / "(" / ")" / "*" / "+" / "," / ";" / "="`).
+  (def- url-sub-delim? ((b i64)) -> bool
+    (case b
+      (33 t) (36 t) (38 t) (39 t) (40 t) (41 t) (42 t) (43 t) (44 t) (59 t) (61 t) (else nil)))
+
+  ;; Path/query plain chars: unreserved plus `sub-delims` plus `:` and `@`.
+  (def- url-pchar-plain? ((b i64)) -> bool
+    (or (url-unreserved? b) (url-sub-delim? b) (= b 58) (= b 64)))
+
+  ;; RFC 3986 scheme tail chars (`ALPHA / DIGIT / "+" / "-" / "."`).
+  (def- url-scheme-char? ((b i64)) -> bool
+    (or (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122))
+        (and (>= b 48) (<= b 57)) (= b 43) (= b 45) (= b 46)))
+
+  ;; Illegal byte: CTL, SP, DEL, non-ASCII, backslash.
+  (def- url-illegal-byte? ((b i64)) -> bool
+    (or (<= b 32) (>= b 127) (= b 92)))
+
+  ;; Byte predicate by class id for generic scans.
+  (def- url-byte-in-class? ((cls i64) (b i64)) -> bool
+    (case cls
+      (0 (url-illegal-byte? b))
+      (1 (not (url-scheme-char? b)))
+      (2 (not (ascii-hex? b)))
+      (3 (not (or (ascii-digit? b) (= b 46))))
+      (4 (or (= b 91) (= b 93)))
+      (5 (or (= b 47) (= b 63) (= b 35)))
+      (6 (or (= b 63) (= b 35)))
+      (7 (or (url-unreserved? b) (url-sub-delim? b)))
+      (8 (or (url-unreserved? b) (url-sub-delim? b) (= b 58)))
+      (9 (url-pchar-plain? b))
+      (10 (or (url-pchar-plain? b) (= b 47) (= b 63)))
+      (11 (url-unreserved? b))
+      (12 (not (ascii-digit? b)))
+      (13 (or (url-pchar-plain? b) (= b 47)))
+      (else nil)))
+
+  ;; First index in `[i, end)` matching class, or `end`.
+  (def- scan-stop-loop ((buf &u8-vec) (i i64) (end i64) (cls i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) i)
+      ((<= rem 0) i)
+      ((url-byte-in-class? cls (get-u8 buf i)) i)
+      (t (scan-stop-loop buf (+ i 1) end cls (- rem 1)))))
+
+  ;; First illegal byte index in `[i, end)`, or `-1`.
+  (def- find-illegal-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) -1)
+      ((<= rem 0) -1)
+      ((url-illegal-byte? (get-u8 buf i)) i)
+      (t (find-illegal-loop buf (+ i 1) end (- rem 1)))))
+
+  ;; First illegal byte index in `[pos, end)`, or `-1`.
+  (def- find-illegal ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (< pos 0) (> pos end)) -1 (find-illegal-loop buf pos end (- end pos))))
+
+  ;; Strict canonical `%XX` check at `buf[pos..end)` (`0` valid, `-1` bounds, `-4` bad hex, `-5` non-canonical).
+  (def url-validate-pct ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (cond
+      ((or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf))) -1)
+      ((or (>= pos end) (not (= (get-u8 buf pos) 37)) (< (- end pos) 3)) -4)
+      (t
+       (let* ((b1 (get-u8 buf (+ pos 1)))
+              (b2 (get-u8 buf (+ pos 2)))
+              (h1 (hex-val b1))
+              (h2 (hex-val b2)))
+         (if (or (< h1 0) (< h2 0))
+           -4
+           (let ((dec (+ (* h1 16) h2)))
+             (if (or (hex-lower? b1) (hex-lower? b2) (url-unreserved? dec)) -5 0)))))))
+
+  ;; Error index or `-1` over span with pct triples and class `cls`.
+  (def- validate-pct-class-loop ((buf &u8-vec) (i i64) (end i64) (cls i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) -1)
+      ((<= rem 0) -1)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((= b 37)
+            (if (< (url-validate-pct buf i end) 0)
+              i
+              (validate-pct-class-loop buf (+ i 3) end cls (- rem 1))))
+           ((url-byte-in-class? cls b)
+            (validate-pct-class-loop buf (+ i 1) end cls (- rem 1)))
+           (t i))))))
+
+  ;; Error index or `-1` for span `buf[pos..end)` with pct triples, class `cls`.
+  (def- validate-pct-class ((buf &u8-vec) (pos i64) (end i64) (cls i64)) -> i64
+    (if (or (< pos 0) (> pos end)) -1 (validate-pct-class-loop buf pos end cls (- end pos))))
+
+  ;; Map a pct-class error index to an exact code (`-4`/`-5` for `%`, else `err`).
+  (def- pct-class-err ((buf &u8-vec) (idx i64) (end i64) (err i64)) -> i64
+    (if (and (>= idx 0) (< idx end) (= (get-u8 buf idx) 37))
+      (url-validate-pct buf idx end)
+      err))
+
+  ;; 3. Scheme, IPv4, IPv6, Reg-Name & Port Validators
+
+  ;; Colon index or `-1` when scheme has no terminating colon.
+  (def- find-colon ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (< pos 0) (> pos end))
+      -1
+      (let ((j (scan-stop-loop buf pos end 1 (- end pos))))
+        (if (and (< j end) (= (get-u8 buf j) 58)) j -1))))
+
+  ;; One IPv4 byte step packing next `(octs, dlen, val)` or `-1`.
+  (def- ipv4-step ((b i64) (octs i64) (dlen i64) (val i64)) -> i64
+    (cond
+      ((= b 46)
+       (if (and (>= dlen 1) (<= val 255) (< octs 3)) (* (+ octs 1) 1024) -1))
+      ((ascii-digit? b)
+       (if (or (and (= dlen 1) (= val 0)) (>= dlen 3))
+         -1
+         (let ((nv (+ (* val 10) (- b 48))))
+           (if (> nv 255) -1 (+ (* (+ (* octs 4) (+ dlen 1)) 256) nv)))))
+      (t -1)))
+
+  ;; Recursive IPv4 dotted-quad scan.
+  (def- ipv4-loop ((buf &u8-vec) (i i64) (end i64) (octs i64) (dlen i64) (val i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (and (= octs 3) (>= dlen 1) (<= val 255)))
+      ((<= rem 0) nil)
+      (t
+       (let ((st (ipv4-step (get-u8 buf i) octs dlen val)))
+         (if (< st 0)
+           nil
+           (ipv4-loop buf (+ i 1) end (/ st 1024) (mod (/ st 256) 4) (mod st 256) (- rem 1)))))))
+
+  ;; Strict IPv4 (`0..255` per octet, no leading zeros).
+  (def url-ipv4-valid? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf))
+            (< (- end pos) 7) (> (- end pos) 15))
+      nil
+      (ipv4-loop buf pos end 0 0 0 (- end pos))))
+
+  ;; One IPv6 hex-group step packing next position or `-1`/`-2`.
+  (def- ipv6-step ((buf &u8-vec) (base i64) (i i64) (end i64) (groups i64) (has-dc bool)) -> i64
+    (if (or (>= i end) (>= groups 8))
+      -1
+      (let* ((j (scan-stop-loop buf i end 2 (- end i)))
+             (hlen (- j i)))
+        (cond
+          ((and (< j end) (= (get-u8 buf j) 46))
+           (if (and (url-ipv4-valid? buf i end)
+                    (if has-dc (< (+ groups 2) 8) (= (+ groups 2) 8)))
+             -2
+             -1))
+          ((or (< hlen 1) (> hlen 4)) -1)
+          (t
+           (let ((ng (+ groups 1)))
+             (cond
+               ((>= j end) (if (if has-dc (< ng 8) (= ng 8)) -2 -1))
+               ((not (= (get-u8 buf j) 58)) -1)
+               ((>= (+ j 1) end) -1)
+               ((= (get-u8 buf (+ j 1)) 58)
+                (cond
+                  (has-dc -1)
+                  ((>= (+ j 2) end) (if (< ng 8) -2 -1))
+                  ((= (get-u8 buf (+ j 2)) 58) -1)
+                  (t (+ (* (- (+ j 2) base) 32) (+ (* ng 2) 1)))))
+               (t (+ (* (- (+ j 1) base) 32) (+ (* ng 2) (if has-dc 1 0)))))))))))
+
+  ;; Recursive IPv6 scan with single `::` and optional IPv4 tail.
+  (def- ipv6-loop ((buf &u8-vec) (base i64) (i i64) (end i64) (groups i64) (has-dc bool) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (if has-dc (< groups 8) (= groups 8)))
+      ((<= rem 0) nil)
+      (t
+       (let ((st (ipv6-step buf base i end groups has-dc)))
+         (cond
+           ((= st -2) t)
+           ((< st 0) nil)
+           (t (ipv6-loop buf base (+ base (/ st 32)) end (mod (/ st 2) 16) (= (mod st 2) 1) (- rem 1))))))))
+
+  ;; Strict RFC 3986 IPv6 address without brackets.
+  (def url-ipv6-valid? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (cond
+      ((or (< pos 0) (< end 0) (>= pos end) (> end (u8-vec-len buf)) (> (- end pos) 45)) nil)
+      ((= (get-u8 buf pos) 58)
+       (cond
+         ((or (>= (+ pos 1) end) (not (= (get-u8 buf (+ pos 1)) 58))) nil)
+         ((= (+ pos 2) end) t)
+         ((= (get-u8 buf (+ pos 2)) 58) nil)
+         (t (ipv6-loop buf pos (+ pos 2) end 0 t 9))))
+      (t (ipv6-loop buf pos pos end 0 nil 9))))
+
+  ;; IPvFuture tail scan (unreserved / sub-delims / ":").
+  (def- ipvfuture-tail-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) t)
+      ((<= rem 0) nil)
+      (t
+       (let ((b (get-u8 buf i)))
+         (if (or (url-unreserved? b) (url-sub-delim? b) (= b 58))
+           (ipvfuture-tail-loop buf (+ i 1) end (- rem 1))
+           nil)))))
+
+  ;; Strict RFC 3986 IPvFuture without brackets ("v" 1*HEXDIG "." 1*tail).
+  (def- url-ipvfuture-valid? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (cond
+      ((or (< pos 0) (< end 0) (>= pos end) (> end (u8-vec-len buf))
+           (< (- end pos) 4))
+       nil)
+      ((not (or (= (get-u8 buf pos) 118) (= (get-u8 buf pos) 86))) nil)
+      (t
+       (let ((j (scan-stop-loop buf (+ pos 1) end 2 (- (- end pos) 1))))
+         (cond
+           ((>= j end) nil)
+           ((= j (+ pos 1)) nil)
+           ((not (= (get-u8 buf j) 46)) nil)
+           ((>= (+ j 1) end) nil)
+           (t (ipvfuture-tail-loop buf (+ j 1) end (- end (+ j 1)))))))))
+
+  ;; First index of '%' (37) in `[i, end)` or `-1`.
+  (def- first-pct-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) -1)
+      ((<= rem 0) -1)
+      ((= (get-u8 buf i) 37) i)
+      (t (first-pct-loop buf (+ i 1) end (- rem 1)))))
+
+  ;; First '%' index in `[pos, end)` or `-1`.
+  (def- first-pct ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (< pos 0) (> pos end)) -1 (first-pct-loop buf pos end (- end pos))))
+
+  ;; First '%' with an invalid or non-canonical triple in `[i, end)` or `-1`.
+  (def- first-bad-pct-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) -1)
+      ((<= rem 0) -1)
+      ((not (= (get-u8 buf i) 37)) (first-bad-pct-loop buf (+ i 1) end (- rem 1)))
+      ((< (url-validate-pct buf i end) 0) i)
+      (t (first-bad-pct-loop buf (+ i 3) end (- rem 1)))))
+
+  ;; First bad percent triple index in `[pos, end)` or `-1`.
+  (def- first-bad-pct ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (< pos 0) (> pos end)) -1 (first-bad-pct-loop buf pos end (- end pos))))
+
+  ;; Case-insensitive letter equality (expected is a lowercase ASCII letter byte).
+  (def- sch-eq? ((b i64) (c i64)) -> bool
+    (or (= b c) (= b (- c 32))))
+
+  ;; True when scheme `buf[s..e)` is http, https, ws, wss or ftp case-insensitively.
+  (def- scheme-host-required? ((buf &u8-vec) (s i64) (e i64)) -> bool
+    (let ((n (- e s)))
+      (cond
+        ((= n 2) (and (sch-eq? (get-u8 buf s) 119) (sch-eq? (get-u8 buf (+ s 1)) 115)))
+        ((= n 3) (or (and (sch-eq? (get-u8 buf s) 119) (sch-eq? (get-u8 buf (+ s 1)) 115)
+                          (sch-eq? (get-u8 buf (+ s 2)) 115))
+                    (and (sch-eq? (get-u8 buf s) 102) (sch-eq? (get-u8 buf (+ s 1)) 116)
+                         (sch-eq? (get-u8 buf (+ s 2)) 112))))
+        ((= n 4) (and (sch-eq? (get-u8 buf s) 104) (sch-eq? (get-u8 buf (+ s 1)) 116)
+                      (sch-eq? (get-u8 buf (+ s 2)) 116) (sch-eq? (get-u8 buf (+ s 3)) 112)))
+        ((= n 5) (and (sch-eq? (get-u8 buf s) 104) (sch-eq? (get-u8 buf (+ s 1)) 116)
+                      (sch-eq? (get-u8 buf (+ s 2)) 116) (sch-eq? (get-u8 buf (+ s 3)) 112)
+                      (sch-eq? (get-u8 buf (+ s 4)) 115)))
+        (t nil))))
+
+  ;; Index after last dot or start when none.
+  (def- last-label-start-loop ((buf &u8-vec) (i i64) (end i64) (ls i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) ls)
+      ((<= rem 0) ls)
+      ((= (get-u8 buf i) 46) (last-label-start-loop buf (+ i 1) end (+ i 1) (- rem 1)))
+      (t (last-label-start-loop buf (+ i 1) end ls (- rem 1)))))
+
+  ;; Numeric label predicate (all digits or `0x` hex).
+  (def- label-is-numeric? ((buf &u8-vec) (ls i64) (le i64)) -> bool
+    (cond
+      ((or (< ls 0) (>= ls le) (> le (u8-vec-len buf))) nil)
+      ((= (scan-stop-loop buf ls le 12 (- le ls)) le) t)
+      ((and (>= (- le ls) 2)
+            (= (get-u8 buf ls) 48)
+            (let ((b1 (get-u8 buf (+ ls 1)))) (or (= b1 120) (= b1 88)))
+            (= (scan-stop-loop buf (+ ls 2) le 2 (- (- le ls) 2)) le))
+       t)
+      (t nil)))
+
+  ;; Numeric last-label predicate with one trailing dot skipped.
+  (def- host-last-label-numeric? ((buf &u8-vec) (h-start i64) (h-end i64)) -> bool
+    (if (or (< h-start 0) (>= h-start h-end) (> h-end (u8-vec-len buf)))
+      nil
+      (let* ((eff-end (if (= (get-u8 buf (- h-end 1)) 46) (- h-end 1) h-end))
+             (ls (if (< h-start eff-end)
+                   (last-label-start-loop buf h-start eff-end h-start (- eff-end h-start))
+                   eff-end)))
+        (label-is-numeric? buf ls eff-end))))
+
+  ;; Reg-name predicate without percent triples (host forbids %).
+  (def url-regname-valid? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (or (< pos 0) (>= pos end) (> end (u8-vec-len buf)))
+      nil
+      (let ((e (validate-pct-class buf pos end 7)))
+        (if (= e -1)
+          (and (< (first-pct buf pos end) 0)
+               (not (< (scan-stop-loop buf pos end 4 (- end pos)) end)))
+          nil))))
+
+  ;; Host kind (`1`=reg, `2`=ipv4, `3`=ipv6, `4`=ipvfuture, `0`=empty) or negative error code.
+  (def- validate-host ((buf &u8-vec) (h-start i64) (h-end i64)) -> i64
+    (cond
+      ((or (< h-start 0) (< h-end h-start) (> h-end (u8-vec-len buf))) -8)
+      ((and (< h-start h-end) (= (get-u8 buf h-start) 91))
+       (cond
+         ((and (> (- h-end h-start) 2)
+               (= (get-u8 buf (- h-end 1)) 93)
+               (url-ipv6-valid? buf (+ h-start 1) (- h-end 1)))
+          3)
+         ((and (> (- h-end h-start) 2)
+               (= (get-u8 buf (- h-end 1)) 93)
+               (url-ipvfuture-valid? buf (+ h-start 1) (- h-end 1)))
+          4)
+         (t -7)))
+      ((< (scan-stop-loop buf h-start h-end 4 (- h-end h-start)) h-end) -7)
+      ((= h-start h-end) 0)
+      ((url-ipv4-valid? buf h-start h-end) 2)
+      (t
+       (let ((bp (first-bad-pct buf h-start h-end)))
+         (cond
+           ((>= bp 0) (url-validate-pct buf bp h-end))
+           ((= (scan-stop-loop buf h-start h-end 3 (- h-end h-start)) h-end)
+            -8)
+           ((host-last-label-numeric? buf h-start h-end) -8)
+           (t
+            (let ((e (validate-pct-class buf h-start h-end 7)))
+              (if (= e -1)
+                (if (>= (first-pct buf h-start h-end) 0) -8 1)
+                (pct-class-err buf e h-end -8)))))))))
+
+  ;; Exact bad-byte offset for a host error (earliest of '%' and class error).
+  (def- host-err-offset ((buf &u8-vec) (h-start i64) (h-end i64) (hk i64)) -> i64
+    (cond
+      ((= hk -7) h-start)
+      ((or (= hk -4) (= hk -5))
+       (let ((p (first-bad-pct buf h-start h-end)))
+         (if (>= p 0) p h-start)))
+      ((= hk -8)
+       (let* ((p (first-pct buf h-start h-end))
+              (e (validate-pct-class buf h-start h-end 7)))
+         (cond
+           ((and (>= p 0) (>= e 0)) (if (< p e) p e))
+           ((>= p 0) p)
+           ((>= e 0) e)
+           (t h-start))))
+      (t h-start)))
+
+  ;; Recursive port digit accumulation (`0..65535`).
+  (def- parse-port-loop ((buf &u8-vec) (i i64) (end i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (if (and (>= acc 0) (<= acc 65535)) acc -9))
+      ((<= rem 0) (if (and (>= acc 0) (<= acc 65535)) acc -9))
+      (t
+       (let ((b (get-u8 buf i)))
+         (if (ascii-digit? b)
+           (parse-port-loop buf (+ i 1) end (+ (* acc 10) (- b 48)) (- rem 1))
+           -9)))))
+
+  ;; Port value `0..65535` or `-9` (no leading zeros except single `0`; empty port is handled by caller).
+  (def- validate-port ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (< pos 0) (>= pos end) (> end (u8-vec-len buf))
+            (> (- end pos) 5)
+            (and (> (- end pos) 1) (= (get-u8 buf pos) 48)))
+      -9
+      (parse-port-loop buf pos end 0 (- end pos))))
+
+  ;; 4. Delimiters, Segment and Query-Param Counts, Tail Validators
+
+  ;; Authority end (first `/`, `?` or `#`) or `end`.
+  (def- find-auth ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (< pos 0) (> pos end)) end (scan-stop-loop buf pos end 5 (- end pos))))
+
+  ;; Path end (first `?` or `#`) or `end`.
+  (def- find-path ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (< pos 0) (> pos end)) end (scan-stop-loop buf pos end 6 (- end pos))))
+
+  ;; First index of byte `ch` in span or `-1`.
+  (def- find-byte-loop ((buf &u8-vec) (i i64) (end i64) (ch i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) -1)
+      ((<= rem 0) -1)
+      ((= (get-u8 buf i) ch) i)
+      (t (find-byte-loop buf (+ i 1) end ch (- rem 1)))))
+
+  ;; First index of byte `ch` in `[pos, end)` or `-1`.
+  (def- find-byte ((buf &u8-vec) (pos i64) (end i64) (ch i64)) -> i64
+    (if (or (< pos 0) (> pos end)) -1 (find-byte-loop buf pos end ch (- end pos))))
+
+  ;; Non-empty segment count over `buf[i..end)`.
+  (def- count-segments-loop ((buf &u8-vec) (i i64) (end i64) (in-seg bool) (segs i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) segs)
+      ((<= rem 0) segs)
+      ((= (get-u8 buf i) 47) (count-segments-loop buf (+ i 1) end nil segs (- rem 1)))
+      (in-seg (count-segments-loop buf (+ i 1) end t segs (- rem 1)))
+      (t (count-segments-loop buf (+ i 1) end t (+ segs 1) (- rem 1)))))
+
+  ;; Count of non-empty path segments in `[pos, end)`.
+  (def- count-segments ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (< pos 0) (> pos end)) 0 (count-segments-loop buf pos end nil 0 (- end pos))))
+
+  ;; Ampersand count over `buf[i..end)`.
+  (def- count-amp-loop ((buf &u8-vec) (i i64) (end i64) (cnt i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) cnt)
+      ((<= rem 0) cnt)
+      ((= (get-u8 buf i) 38) (count-amp-loop buf (+ i 1) end (+ cnt 1) (- rem 1)))
+      (t (count-amp-loop buf (+ i 1) end cnt (- rem 1)))))
+
+  ;; Query param count (`&` plus one when non-empty).
+  (def- count-params ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (< pos 0) (>= pos end) (> end (u8-vec-len buf)))
+      0
+      (+ 1 (count-amp-loop buf pos end 0 (- end pos)))))
+
+  ;; Zero-alloc tail writer: path, query, fragment with budget checks.
+  (def- validate-tail-into ((buf &u8-vec) (scheme-start i64) (scheme-end i64) (u-start i64) (u-end i64)
+                            (h-start i64) (h-end i64) (h-kind i64)
+                            (port-start i64) (port-end i64) (port-val i64)
+                            (p-start i64) (end i64)
+                            (max-segments i64) (max-qparams i64)
+                            (meta !i64-vec)) -> !i64-vec
+    (let* ((p-end (find-path buf p-start end))
+           (pe (validate-pct-class buf p-start p-end 13)))
+      (cond
+        ((and (>= h-start 0) (< p-start p-end) (not (= (get-u8 buf p-start) 47)))
+         (meta-fail meta -10 p-start))
+        ((>= pe 0) (meta-fail meta (pct-class-err buf pe p-end -10) pe))
+        ((> (count-segments buf p-start p-end) max-segments) (meta-fail meta -13 p-end))
+        (t
+         (let* ((has-q (and (< p-end end) (= (get-u8 buf p-end) 63)))
+                (q-start (if has-q (+ p-end 1) -1))
+                (q-end (if has-q
+                         (let ((hf (find-byte buf q-start end 35)))
+                           (if (>= hf 0) hf end))
+                         -1)))
+           (if (and has-q (> (count-params buf q-start q-end) max-qparams))
+             (meta-fail meta -14 q-end)
+             (let ((qe (if has-q (validate-pct-class buf q-start q-end 10) -1)))
+               (cond
+                 ((>= qe 0) (meta-fail meta (pct-class-err buf qe q-end -11) qe))
+                 (t
+                  (let* ((next (if has-q q-end p-end))
+                         (has-f (and (< next end) (= (get-u8 buf next) 35))))
+                    (cond
+                      (has-f
+                       (let* ((f-start (+ next 1))
+                              (fe (validate-pct-class buf f-start end 10)))
+                         (cond
+                           ((>= fe 0) (meta-fail meta (pct-class-err buf fe end -11) fe))
+                           (t (meta-write meta 0 -1 scheme-start scheme-end u-start u-end h-start h-end h-kind
+                                          port-start port-end port-val
+                                          p-start p-end q-start q-end f-start end)))))
+                      (t (meta-write meta 0 -1 scheme-start scheme-end u-start u-end h-start h-end h-kind
+                                      port-start port-end port-val
+                                      p-start p-end q-start q-end -1 -1)))))))))))))
+
+  ;; 5. Authority Parser Writing Full Metadata
+
+  ;; Authority span writer: userinfo, host, port, then tail.
+  (def- validate-authority-into ((buf &u8-vec) (scheme-start i64) (scheme-end i64) (a-start i64) (end i64)
+                                 (max-segments i64) (max-qparams i64)
+                                 (meta !i64-vec)) -> !i64-vec
+    (let* ((a-end (find-auth buf a-start end))
+           (at-pos (if (and (< a-start a-end) (= (get-u8 buf a-start) 91)) -1 (find-byte buf a-start a-end 64))))
+      (cond
+        ((and (>= at-pos 0) (>= (find-byte buf (+ at-pos 1) a-end 64) 0))
+         (meta-fail meta -6 (find-byte buf (+ at-pos 1) a-end 64)))
+        (t
+         (let* ((u-start (if (>= at-pos 0) a-start -1))
+                (u-end (if (>= at-pos 0) at-pos -1))
+                (ue (if (>= at-pos 0) (validate-pct-class buf a-start at-pos 8) -1)))
+           (cond
+             ((>= ue 0) (meta-fail meta (pct-class-err buf ue at-pos -6) ue))
+             (t
+              (let ((hp-start (if (>= at-pos 0) (+ at-pos 1) a-start)))
+                (if (and (< hp-start a-end) (= (get-u8 buf hp-start) 91))
+                  (let ((cb (find-byte buf (+ hp-start 1) a-end 93)))
+                    (cond
+                      ((< cb 0) (meta-fail meta -7 hp-start))
+                      ((not (or (url-ipv6-valid? buf (+ hp-start 1) cb)
+                                 (url-ipvfuture-valid? buf (+ hp-start 1) cb)))
+                       (meta-fail meta -7 hp-start))
+                      (t
+                       (let ((hk (if (url-ipv6-valid? buf (+ hp-start 1) cb) 3 4)))
+                         (cond
+                           ((= (+ cb 1) a-end)
+                            (validate-tail-into buf scheme-start scheme-end u-start u-end hp-start (+ cb 1) hk -1 -1 -1 a-end end max-segments max-qparams meta))
+                           ((= (get-u8 buf (+ cb 1)) 58)
+                            (if (= (+ cb 2) a-end)
+                              (validate-tail-into buf scheme-start scheme-end u-start u-end hp-start (+ cb 1) hk (+ cb 2) a-end -1 a-end end max-segments max-qparams meta)
+                              (let ((pv (validate-port buf (+ cb 2) a-end)))
+                                (if (< pv 0)
+                                  (meta-fail meta -9 (+ cb 2))
+                                  (validate-tail-into buf scheme-start scheme-end u-start u-end hp-start (+ cb 1) hk (+ cb 2) a-end pv a-end end max-segments max-qparams meta)))))
+                           (t (meta-fail meta -7 hp-start)))))))
+                  (let* ((cp (find-byte buf hp-start a-end 58))
+                         (h-end (if (>= cp 0) cp a-end))
+                         (hk (validate-host buf hp-start h-end)))
+                    (cond
+                      ((< hk 0) (meta-fail meta hk (host-err-offset buf hp-start h-end hk)))
+                      ((and (= hk 0) (scheme-host-required? buf scheme-start scheme-end))
+                       (meta-fail meta -8 hp-start))
+                      ((>= cp 0)
+                       (if (= (+ cp 1) a-end)
+                         (validate-tail-into buf scheme-start scheme-end u-start u-end hp-start h-end hk (+ cp 1) a-end -1 a-end end max-segments max-qparams meta)
+                         (let ((pv (validate-port buf (+ cp 1) a-end)))
+                           (if (< pv 0)
+                             (meta-fail meta -9 (+ cp 1))
+                             (validate-tail-into buf scheme-start scheme-end u-start u-end hp-start h-end hk (+ cp 1) a-end pv a-end end max-segments max-qparams meta)))))
+                      (t (validate-tail-into buf scheme-start scheme-end u-start u-end hp-start h-end hk -1 -1 -1 a-end end max-segments max-qparams meta)))))))))))))
+
+  ;; 6. Zero-Alloc Validator & Wrappers
+
+  ;; Zero-alloc URI validator writing all 18 slots into caller-owned `meta`.
+  (def url-validate-into ((buf &u8-vec) (pos i64) (n i64)
+                          (max-bytes i64) (max-segments i64) (max-query-params i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((not (= (i64-vec-len meta) 18)) meta)
+      ((or (not (check-span (u8-vec-len buf) pos n))
+           (< max-bytes 1) (> max-bytes (max-fixnum))
+           (< max-segments 0) (> max-segments (max-fixnum))
+           (< max-query-params 0) (> max-query-params (max-fixnum)))
+       (meta-fail meta -1 0))
+      ((> n max-bytes) (meta-fail meta -12 (+ pos max-bytes)))
+      ((= n 0) (meta-fail meta -2 pos))
+      (t
+       (let* ((end (+ pos n))
+              (il (find-illegal buf pos end)))
+         (cond
+           ((>= il 0) (meta-fail meta -3 il))
+           (t
+            (let ((colon (find-colon buf pos end)))
+              (cond
+                ((< colon 0) (meta-fail meta -2 pos))
+                ((not (ascii-alpha? (get-u8 buf pos))) (meta-fail meta -2 pos))
+                (t
+                 (let ((j (scan-stop-loop buf (+ pos 1) colon 1 (- (- colon pos) 1))))
+                   (cond
+                     ((< j colon) (meta-fail meta -2 j))
+                     (t
+                      (let ((after (+ colon 1)))
+                        (cond
+                          ((and (<= (+ after 2) end)
+                                (= (get-u8 buf after) 47)
+                                (= (get-u8 buf (+ after 1)) 47))
+                           (validate-authority-into buf pos colon (+ after 2) end max-segments max-query-params meta))
+                          (t (validate-tail-into buf pos colon -1 -1 -1 -1 0 -1 -1 -1 after end max-segments max-query-params meta))))))))))))))))
+
+  ;; Convenience validator returning `0` on success or exact error `-1..-14`.
+  (def url-validate ((buf &u8-vec) (pos i64) (n i64)
+                     (max-bytes i64) (max-segments i64) (max-query-params i64)) -> i64
+    (cond
+      ((or (not (check-span (u8-vec-len buf) pos n))
+           (< max-bytes 1) (> max-bytes (max-fixnum))
+           (< max-segments 0) (> max-segments (max-fixnum))
+           (< max-query-params 0) (> max-query-params (max-fixnum)))
+       -1)
+      ((> n max-bytes) -12)
+      (t (url-meta-rc (url-validate-into buf pos n max-bytes max-segments max-query-params (url-meta-new))))))
+
+  ;; Human-readable message for an error code.
+  (def- url-err-msg ((r i64)) -> str
+    (case r
+      (-1 "url_checked: invalid bounds or config")
+      (-2 "url_checked: invalid scheme")
+      (-3 "url_checked: illegal byte")
+      (-4 "url_checked: invalid percent triple")
+      (-5 "url_checked: non-canonical percent triple")
+      (-6 "url_checked: invalid userinfo")
+      (-7 "url_checked: invalid IPv6/IPvFuture literal")
+      (-8 "url_checked: invalid host")
+      (-9 "url_checked: invalid port")
+      (-10 "url_checked: invalid path")
+      (-11 "url_checked: invalid query or fragment")
+      (-12 "url_checked: exceeds max-bytes")
+      (-13 "url_checked: exceeds max-segments")
+      (-14 "url_checked: exceeds max-query-params")
+      (else "url_checked: malformed URL")))
+
+  ;; Checked Result validator (`Ok 0` on success).
+  (def url-validate-checked ((buf &u8-vec) (pos i64) (n i64)
+                             (max-bytes i64) (max-segments i64) (max-query-params i64)) -> (res/Result i64 str)
+    (let ((r (url-validate buf pos n max-bytes max-segments max-query-params)))
+      (if (= r 0) (res/Ok r) (res/Err (url-err-msg r)))))
+
+  ;; 7. Percent Encoder & Checked URL Assembler
+
+  ;; Exact length for `raw-len` bytes with `non-unreserved` needing triples, or `-1`.
+  (def url-pct-encoded-len-for ((raw-len i64) (non-unreserved i64)) -> i64
+    (if (or (< raw-len 0) (< non-unreserved 0) (> non-unreserved raw-len)
+            (> raw-len (max-fixnum))
+            (> non-unreserved (/ (- (max-fixnum) raw-len) 2)))
+      -1
+      (+ raw-len (* 2 non-unreserved))))
+
+  ;; Encoded length accumulator over `src[i..end)`.
+  (def- pct-len-loop ((src &u8-vec) (i i64) (end i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) acc)
+      ((<= rem 0) acc)
+      (t
+       (let ((step (if (url-byte-in-class? 11 (get-u8 src i)) 1 3)))
+         (if (> acc (- (max-fixnum) step)) -1 (pct-len-loop src (+ i 1) end (+ acc step) (- rem 1)))))))
+
+  ;; Exact percent-encoded length for `src[pos..pos+n)`, or `-1`.
+  (def url-pct-encoded-len ((src &u8-vec) (pos i64) (n i64)) -> i64
+    (if (not (check-span (u8-vec-len src) pos n)) -1 (pct-len-loop src pos (+ pos n) 0 n)))
+
+  ;; Encoded length plus destination capacity check (`>=0`, `-1` bounds, `-5` undersized).
+  (def url-pct-encode-check ((src &u8-vec) (pos i64) (n i64) (dst-len i64) (dst-off i64)) -> i64
+    (let ((elen (url-pct-encoded-len src pos n)))
+      (cond
+        ((< elen 0) -1)
+        ((or (< dst-len 0) (< dst-off 0) (> dst-off dst-len) (> elen (- dst-len dst-off))) -5)
+        (t elen))))
+
+  ;; Zero-alloc percent-encode loop into `dst[wp..)`.
+  (def- pct-encode-loop ((src &u8-vec) (i i64) (end i64) (dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) dst)
+      ((<= rem 0) dst)
+      (t
+       (let ((b (get-u8 src i)))
+         (if (url-byte-in-class? 11 b)
+           (pct-encode-loop src (+ i 1) end (put-u8 dst wp b) (+ wp 1) (- rem 1))
+           (let* (((d0 !u8-vec) (put-u8 dst wp 37))
+                  ((d1 !u8-vec) (put-u8 d0 (+ wp 1) (hex-upper-char (/ b 16))))
+                  ((d2 !u8-vec) (put-u8 d1 (+ wp 2) (hex-upper-char (mod b 16)))))
+             (pct-encode-loop src (+ i 1) end d2 (+ wp 3) (- rem 1))))))))
+
+  ;; Zero-alloc percent-encoder into `dst[dst-off..)`, unchanged on error.
+  (def url-pct-encode-into ((src &u8-vec) (pos i64) (n i64) (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (let ((elen (url-pct-encode-check src pos n (u8-vec-len dst) dst-off)))
+      (if (or (< elen 0) (< n 0)) dst (pct-encode-loop src pos (+ pos n) dst dst-off n))))
+
+  ;; Checked percent-encoder (`Ok encoded` or `Err msg`, 16 MiB cap).
+  (def url-pct-encode-checked ((src &u8-vec) (pos i64) (n i64)) -> (res/Result u8-vec str)
+    (let ((elen (url-pct-encoded-len src pos n)))
+      (cond
+        ((< elen 0) (res/Err "url_checked: invalid encode span or overflow"))
+        ((> elen 16777216) (res/Err "url_checked: encoded output exceeds 16 MiB cap"))
+        (t (res/Ok (url-pct-encode-into src pos n (u8-vec-make elen 0) 0))))))
+
+  ;; Decimal digit count for port (`-1 -> 0`, `0..65535 -> 1..5`, else `-9`).
+  (def url-port-digits ((port i64)) -> i64
+    (cond
+      ((= port -1) 0)
+      ((and (>= port 0) (<= port 9)) 1)
+      ((and (>= port 10) (<= port 99)) 2)
+      ((and (>= port 100) (<= port 999)) 3)
+      ((and (>= port 1000) (<= port 9999)) 4)
+      ((and (>= port 10000) (<= port 65535)) 5)
+      (t -9)))
+
+  ;; Overflow-safe length for `scheme://host[:port]path[?query][#frag]`.
+  (def url-encode-size ((scheme-len i64) (host-len i64) (port i64)
+                        (path-len i64) (query-len i64) (frag-len i64)) -> i64
+    (let ((pdig (url-port-digits port)))
+      (if (or (< scheme-len 1) (< host-len 0) (< pdig 0)
+              (< path-len 0) (< query-len -1) (< frag-len -1))
+        -1
+        (let* ((s0 (add-bounded scheme-len 3))
+               (s1 (add-bounded s0 host-len))
+               (s2 (if (= pdig 0) s1 (add-bounded (add-bounded s1 1) pdig)))
+               (s3 (add-bounded s2 path-len))
+               (s4 (if (< query-len 0) s3 (add-bounded (add-bounded s3 1) query-len))))
+          (if (< frag-len 0) s4 (add-bounded (add-bounded s4 1) frag-len))))))
+
+  ;; Copy `src[0..n)` into `dst[wp..wp+n)`.
+  (def- copy-u8-loop ((src &u8-vec) (i i64) (n i64) (dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i n) dst)
+      ((<= rem 0) dst)
+      (t (copy-u8-loop src (+ i 1) n (put-u8 dst wp (get-u8 src i)) (+ wp 1) (- rem 1)))))
+
+  ;; Decimal port digits into `dst[wp..wp+digits)`.
+  (def- write-port-into ((dst !u8-vec) (wp i64) (port i64) (digits i64)) -> !u8-vec
+    (case digits
+      (1 (put-u8 dst wp (+ 48 port)))
+      (2 (let (((d0 !u8-vec) (put-u8 dst wp (+ 48 (/ port 10)))))
+           (put-u8 d0 (+ wp 1) (+ 48 (mod port 10)))))
+      (3 (let* (((d0 !u8-vec) (put-u8 dst wp (+ 48 (/ port 100))))
+                ((d1 !u8-vec) (put-u8 d0 (+ wp 1) (+ 48 (mod (/ port 10) 10)))))
+           (put-u8 d1 (+ wp 2) (+ 48 (mod port 10)))))
+      (4 (let* (((d0 !u8-vec) (put-u8 dst wp (+ 48 (/ port 1000))))
+                ((d1 !u8-vec) (put-u8 d0 (+ wp 1) (+ 48 (mod (/ port 100) 10))))
+                ((d2 !u8-vec) (put-u8 d1 (+ wp 2) (+ 48 (mod (/ port 10) 10)))))
+           (put-u8 d2 (+ wp 3) (+ 48 (mod port 10)))))
+      (5 (let* (((d0 !u8-vec) (put-u8 dst wp (+ 48 (/ port 10000))))
+                ((d1 !u8-vec) (put-u8 d0 (+ wp 1) (+ 48 (mod (/ port 1000) 10))))
+                ((d2 !u8-vec) (put-u8 d1 (+ wp 2) (+ 48 (mod (/ port 100) 10))))
+                ((d3 !u8-vec) (put-u8 d2 (+ wp 3) (+ 48 (mod (/ port 10) 10)))))
+           (put-u8 d3 (+ wp 4) (+ 48 (mod port 10)))))
+      (else dst)))
+
+  ;; Validate scheme, host, path, query and capacity before writing.
+  (def url-encode-check ((scheme &u8-vec) (host &u8-vec) (port i64) (path &u8-vec)
+                         (has-query bool) (query &u8-vec) (has-frag bool) (frag &u8-vec)
+                         (dst-len i64) (dst-off i64)) -> i64
+    (let ((sl (u8-vec-len scheme))
+          (hl (u8-vec-len host))
+          (pl (u8-vec-len path))
+          (ql (if has-query (u8-vec-len query) -1))
+          (fl (if has-frag (u8-vec-len frag) -1)))
+      (cond
+        ((or (< dst-len 0) (< dst-off 0) (> dst-off dst-len)) -1)
+        ((>= (find-illegal scheme 0 sl) 0) -3)
+        ((>= (find-illegal host 0 hl) 0) -3)
+        ((>= (find-illegal path 0 pl) 0) -3)
+        ((and has-query (>= (find-illegal query 0 (u8-vec-len query)) 0)) -3)
+        ((and has-frag (>= (find-illegal frag 0 (u8-vec-len frag)) 0)) -3)
+        ((or (= sl 0) (not (ascii-alpha? (get-u8 scheme 0)))
+             (< (scan-stop-loop scheme 1 sl 1 (- sl 1)) sl))
+         -2)
+        (t
+         (let ((hk (validate-host host 0 hl)))
+           (cond
+             ((< hk 0) hk)
+             ((and (= hk 0) (scheme-host-required? scheme 0 sl)) -8)
+             ((and (> pl 0) (not (= (get-u8 path 0) 47))) -10)
+             ((< (url-port-digits port) 0) -9)
+             (t
+              (let ((pe (validate-pct-class path 0 pl 13)))
+                (cond
+                  ((>= pe 0) (pct-class-err path pe pl -10))
+                  (t
+                   (let ((qe (if has-query (validate-pct-class query 0 (u8-vec-len query) 10) -1)))
+                     (cond
+                       ((>= qe 0) (pct-class-err query qe (u8-vec-len query) -11))
+                       (t
+                        (let ((fe (if has-frag (validate-pct-class frag 0 (u8-vec-len frag) 10) -1)))
+                          (if (>= fe 0)
+                            (pct-class-err frag fe (u8-vec-len frag) -11)
+                            (let ((total (url-encode-size sl hl port pl ql fl)))
+                              (if (or (< total 0) (> total (- dst-len dst-off))) -1 total)))))))))))))))))
+
+  ;; Zero-alloc URL assembler into `dst[dst-off..)`, unchanged on error.
+  (def url-encode-into ((scheme &u8-vec) (host &u8-vec) (port i64) (path &u8-vec)
+                        (has-query bool) (query &u8-vec) (has-frag bool) (frag &u8-vec)
+                        (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (let ((total (url-encode-check scheme host port path has-query query has-frag frag (u8-vec-len dst) dst-off)))
+      (if (< total 0)
+        dst
+        (let* ((sl (u8-vec-len scheme))
+               (hl (u8-vec-len host))
+               (pl (u8-vec-len path))
+               (ql (u8-vec-len query))
+               (fl (u8-vec-len frag))
+               (pdig (url-port-digits port))
+               ((d0 !u8-vec) (copy-u8-loop scheme 0 sl dst dst-off sl))
+               (p1 (+ dst-off sl))
+               ((d1 !u8-vec) (put-u8 (put-u8 (put-u8 d0 p1 58) (+ p1 1) 47) (+ p1 2) 47))
+               (p2 (+ p1 3))
+               ((d2 !u8-vec) (copy-u8-loop host 0 hl d1 p2 hl))
+               (p3 (+ p2 hl))
+               ((d3 !u8-vec) (if (> pdig 0) (write-port-into (put-u8 d2 p3 58) (+ p3 1) port pdig) d2))
+               (p4 (if (> pdig 0) (+ (+ p3 1) pdig) p3))
+               ((d4 !u8-vec) (copy-u8-loop path 0 pl d3 p4 pl))
+               (p5 (+ p4 pl))
+               ((d5 !u8-vec) (if has-query (copy-u8-loop query 0 ql (put-u8 d4 p5 63) (+ p5 1) ql) d4))
+               (p6 (if has-query (+ (+ p5 1) ql) p5)))
+          (if has-frag (copy-u8-loop frag 0 fl (put-u8 d5 p6 35) (+ p6 1) fl) d5)))))
+
+  ;; Checked URL assembler (`Ok url` or `Err msg`, 16 MiB cap).
+  (def url-encode-checked ((scheme &u8-vec) (host &u8-vec) (port i64) (path &u8-vec)
+                           (has-query bool) (query &u8-vec) (has-frag bool) (frag &u8-vec)) -> (res/Result u8-vec str)
+    (let ((total (url-encode-check scheme host port path has-query query has-frag frag (max-fixnum) 0)))
+      (cond
+        ((< total 0) (res/Err "url_checked: invalid URL component or capacity"))
+        ((> total 16777216) (res/Err "url_checked: encoded URL exceeds 16 MiB cap"))
+        (t (res/Ok (url-encode-into scheme host port path has-query query has-frag frag (u8-vec-make total 0) 0)))))))
