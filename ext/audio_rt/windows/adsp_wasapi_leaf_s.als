@@ -1,6 +1,6 @@
 ;;; ext/audio_rt/windows/adsp_wasapi_leaf_s.als -- Typed Alien-S state and decisions of the WASAPI shim (zero GC,
 ;;; zero libc, zero undefined symbols). `adsp_wasapi.c` keeps what the dialect cannot express: COM and kernel
-;;; calls through function pointers, allocation, and the FIFO and render copies that race detectors watch.
+;;; calls through function pointers, the allocation calls, and the FIFO and render copies that race detectors watch.
 ;;; The layouts below mirror the public structs of the same name, and the C file pins every field used here against
 ;;; the offsets in the generated header. `tests/audio_rt/windows/wasapi_leaf_s_test.aln` drives the real C ABI on top
 ;;; of this object. Build with `--hidden` on ELF, or `--target x86-64-windows` for COFF. A default `_WIN32` build
@@ -60,14 +60,6 @@
 (def- count ((sh (slice u8 mut)) (at i64) (n i64)) -> i64
   (return (atomic-xadd-u64! sh (+ (offsetof adsp_wasapi_shim stats) at) n :relaxed)))
 
-;; Count one discontinuity that invalidates `n` capture frames.
-(def- lose ((sh (slice u8 mut)) (ctx (slice u8 mut)) (n i64)) -> i64
-  (call-leaf count sh (offsetof adsp_shim_stats ts_discontinuities) 1)
-  (call-leaf count sh (offsetof adsp_shim_stats gap_frames_marked) n)
-  (field-put! adsp_wasapi_active_ctx last_discontinuity_frames ctx 0
-    (bit-and (+ (field-get adsp_wasapi_active_ctx last_discontinuity_frames ctx 0) n) 4294967295))
-  (return 0))
-
 ;; Leave a gap mark for the next admitted period.
 (def- mark-gap ((ctx (slice u8 mut))) -> i64
   (return (atomic-fetch-or-u32! ctx (offsetof adsp_gate word) 4 :relaxed)))
@@ -95,12 +87,36 @@
     (if (or (< ci 0) (> ci 32) (<= co 0) (> co 32)) (return 0))
     (return (if (and (!= (field-get adsp_wasapi_shim has_validity_ch sh 0) 0) (= ci 0)) 0 1))))
 
-;; Capture FIFO frames for a render buffer of 1..16384 frames: the next power of two at or above four
-;; buffers, and at least 256. Returns 0 for a size the shim refuses.
-(def adsp_s_wasapi_fifo_cap ((buf_frames i64)) -> i64
-  (if (or (<= buf_frames 0) (> buf_frames 16384)) (return 0))
+;; Capture ring frames for a render buffer of 1..16384 frames: the next power of two at or above four
+;; buffers, and at least 256.
+(def- ring-frames ((buf_frames i64)) -> i64
   (let ((cap i64 (shl 1 (- 64 (clz (- (shl buf_frames 2) 1))))))
     (return (if (< cap 256) 256 cap))))
+
+;; Bytes of one chunk of `frames` by `chans` samples, rounded up to a 128-byte line.
+(def- chunk-bytes ((frames i64) (chans i64)) -> i64
+  (return (bit-and (+ (shl (* frames chans) 2) 127) -128)))
+
+;; Lay out the sample memory of one start: render chunk, then with inputs the input chunk, pack scratch and ring.
+;; Returns the bytes to allocate, or 0 for dimensions the shim refuses. Once `out_chunk_buf` holds that block, a
+;; second call points the other buffers into it and sets up the FIFO, whose indices the zeroed context already clears.
+(def adsp_s_wasapi_buffers ((ctx (slice u8 mut))) -> i64
+  (let* ((mf i64 (field-get adsp_wasapi_active_ctx max_frames ctx 0)) (buf_frames i64 (field-get adsp_wasapi_active_ctx buffer_frames ctx 0))
+         (ci i64 (field-get adsp_wasapi_active_ctx channels_in ctx 0)) (co i64 (field-get adsp_wasapi_active_ctx channels_out ctx 0))
+         (base i64 (field-get adsp_wasapi_active_ctx out_chunk_buf ctx 0)) (fifo i64 (offsetof adsp_wasapi_active_ctx cap_fifo)))
+    (if (or (u> (- buf_frames 1) 16383) (u> (- mf 1) 4095) (u> (- co 1) 31) (u> ci 32)) (return 0))
+    (let* ((cap i64 (call-leaf ring-frames buf_frames)) (in_at i64 (call-leaf chunk-bytes mf co))
+           (pack_at i64 (+ in_at (call-leaf chunk-bytes mf ci))) (ring_at i64 (+ pack_at (- pack_at in_at))))
+      (if (and (!= base 0) (!= ci 0))
+        (progn
+          (field-put! adsp_wasapi_active_ctx in_chunk_buf ctx 0 (+ base in_at))
+          (field-put! adsp_wasapi_active_ctx cap_pack_buf ctx 0 (+ base pack_at))
+          (field-put! adsp_wasapi_active_ctx cap_fifo_mem ctx 0 (+ base ring_at))
+          (field-put! adsp_spsc_fifo buf ctx fifo (+ base ring_at))
+          (field-put! adsp_spsc_fifo cap_frames ctx fifo cap)
+          (field-put! adsp_spsc_fifo chans ctx fifo ci)
+          (field-put! adsp_spsc_fifo mask ctx fifo (- cap 1))))
+      (return (+ ring_at (shl (* cap ci) 2))))))
 
 ;; Admit one period: returns the gap mark it consumed (0 or 1), or -1 after counting why it was refused. The ready
 ;; word is read first, with acquire, and the swap to BUSY acquires. A busy gate gets a gap mark for its owner. Every
@@ -127,11 +143,19 @@
       (set! cur prev)))
   (return -1))
 
-;; Account one capture packet of `got` frames: any AUDCLNT_BUFFERFLAGS bit makes all of it a discontinuity.
-(def adsp_s_wasapi_packet ((sh (slice u8 mut)) (ctx (slice u8 mut)) (got i64) (flags i64)) -> i64
-  (if (!= (bit-and flags 7) 0) (return (call-leaf lose sh ctx got)))
-  (field-put! adsp_wasapi_active_ctx last_clean_frames ctx 0
-    (bit-and (+ (field-get adsp_wasapi_active_ctx last_clean_frames ctx 0) got) 4294967295))
+;; Account `n` capture frames. `flags` 0 counts them clean. An AUDCLNT_BUFFERFLAGS bit makes them one discontinuity,
+;; and so does 8, which stands for frames the FIFO had no room for and leaves the next period a gap.
+(def adsp_s_wasapi_tally ((sh (slice u8 mut)) (ctx (slice u8 mut)) (n i64) (flags i64)) -> i64
+  (if (= flags 0)
+    (progn
+      (field-put! adsp_wasapi_active_ctx last_clean_frames ctx 0
+        (bit-and (+ (field-get adsp_wasapi_active_ctx last_clean_frames ctx 0) n) 4294967295))
+      (return 0)))
+  (if (= flags 8) (call-leaf mark-gap ctx))
+  (call-leaf count sh (offsetof adsp_shim_stats ts_discontinuities) 1)
+  (call-leaf count sh (offsetof adsp_shim_stats gap_frames_marked) n)
+  (field-put! adsp_wasapi_active_ctx last_discontinuity_frames ctx 0
+    (bit-and (+ (field-get adsp_wasapi_active_ctx last_discontinuity_frames ctx 0) n) 4294967295))
   (return 0))
 
 ;; Pack packet frames [off, off + frames) (`span` = off | frames << 32) into interleaved FIFO order, adding the
@@ -141,7 +165,7 @@
   (let* ((ci i64 (field-get adsp_wasapi_active_ctx channels_in ctx 0))
          (has_val i64 (if (= (field-get adsp_wasapi_active_ctx has_validity_ch ctx 0) 0) 0 1))
          (audio i64 (- ci has_val)) (off i64 (bit-and span 4294967295)) (frames i64 (shr span 32)))
-    (if (or (<= ci 0) (> ci 32) (<= frames 0) (> frames 16384) (> off 1073741823)) (return 0))
+    (if (or (<= ci 0) (> ci 32) (u> (- frames 1) 16383) (u> off 1073741823)) (return 0))
     (if (< (len dst) (shl (* frames ci) 2)) (return 0))
     (let* ((src i64 (shl (* off audio) 2)) (bytes i64 (shl (* frames audio) 2))
            (silent i64 (if (or (!= (bit-and flags 2) 0) (< (len raw) (+ src bytes))) 1 0))
@@ -156,12 +180,6 @@
         (if (!= has_val 0) (progn (put-u32! dst d valid) (set! d (+ d 4))))
         (set! f (+ f 1)))
       (return frames))))
-
-;; After a FIFO push of `asked` frames: frames that did not fit are lost, and the next period starts with a gap.
-(def adsp_s_wasapi_pushed ((sh (slice u8 mut)) (ctx (slice u8 mut)) (asked i64) (pushed i64)) -> i64
-  (if (>= pushed asked) (return 0))
-  (call-leaf mark-gap ctx)
-  (return (call-leaf lose sh ctx (- asked pushed))))
 
 ;; Complete a kernel input chunk after the FIFO gave `popped` frames: zero the rest, and clear the validity of
 ;; frame 0 when the gate left a gap. With a validity channel, count each frame invalidated here.
