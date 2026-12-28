@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/platforms/win64_db_storage_parity_test.aln -- Win64 vs Linux bit-for-bit DB & storage parity
+;;; tests/multi_target/win64_parity/win64_db_storage_parity_test.aln -- Win64 vs Linux bit-for-bit DB & storage parity
 ;;; Compiles five embedded database/storage fixtures for Linux x64 and Win64 at both -O1 and -O2:
 ;;;   1. codec_wal_btree: db.types (LE codecs, 61-bit checked math, Castagnoli CRC32C), db.rowpack, db.btree
 ;;;      (OrdTree AVL & IntOrdTree packed B+Tree), db.wal (ADBM/ADBC/ADBW frame codec, replay FSM, torn-tail,
@@ -14,7 +14,7 @@
 ;;;   5. storage_wal_disk: live on-disk db.storage & db.pitr multi-epoch checkpoints, Windows atomic temp-file +
 ;;;      MoveFileExW rename over MANIFEST, torn-WAL epoch rollover, binary NUL/CRLF/ftruncate/error semantics,
 ;;;      hot backup & PITR, byte-for-byte MANIFEST/ckpt/wal parity, and bidirectional Linux <-> Win64 roundtrip.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_db_storage_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_db_storage_parity_test.aln [--no-skip]
 ;;; Env:
 ;;;   WIN64_LINK (wrapper `<obj> <exe>`) or LLD_LINK / lld-link on PATH with WIN64_IMPORT_LIBS / WIN64_LIBS / MinGW.
 ;;;   WIN64_RUN, ALIEN_WINE, WINE (runner, else wine/wine64 on PATH), WINESERVER, WINEPREFIX (private if unset),
