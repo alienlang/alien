@@ -1509,6 +1509,7 @@
                    "SELECT id, r FROM $ ORDER BY r, id DESC LIMIT 40"
                    "SELECT x.id, c.reg, x.q FROM $ x JOIN c ON x.a = c.id WHERE x.b > 9 ORDER BY x.q DESC, c.tier LIMIT 30"
                    "SELECT id, q FROM $ WHERE q >= 990 OR q < 5 LIMIT 9 OFFSET 4"
+                   "SELECT id, q FROM $ LIMIT 3 OFFSET 700" "SELECT * FROM $ LIMIT 2 OFFSET 511"
                    "SELECT id, s, r FROM $ WHERE b = 11"
                    "SELECT x.id, c.reg FROM $ x JOIN c ON x.a = c.id WHERE x.q > 700 AND c.act = 1"
                    "SELECT EXISTS(SELECT 1 FROM $ WHERE id = 1299 AND q >= -9999999999999999)")))
@@ -1552,6 +1553,136 @@
   (if (> lo hi) (string-join (reverse acc) ",")
     (int-triples (+ lo 1) hi (cons (cat "(" (str lo) "," (str (mod (- 200 lo) 10)) "," (str lo) ")") acc))))
 
+;; INSERT with a column list, NULL, escaped quotes and repeated headers: the rows, one result per statement, and the errors.
+(def- t-insert-lists ((tl Tally)) -> Tally
+  (let* ((ddl "CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER, c REAL, n TEXT NOT NULL); CREATE TABLE p (x, y TEXT DEFAULT 'dd'); ")
+         (db (run (sql/sql-open) ddl))
+         (each (lambda ((mr i64) (q str)) -> str
+                 (let ((st (sql/sql-exec-each (sql/sql-open-limits mr 0) (cat ddl q))))
+                   (cat (qdb (sql/sqlsteps-db st) "SELECT COUNT(*), MAX(id) FROM u") " " (str (len (sql/sqlsteps-results st))) " " (sql/sqlsteps-error st))))))
+    (->> tl
+      (ck "ins-list" "1, NULL, 0.0, 'x''y'; 2, 7, 2.0, ''; 3, NULL, NULL, 'z'; 4, -5, 1.5, 'w'"
+          (qdb db "INSERT INTO u (n, c, a) VALUES ('x''''y', -0, null), ('', 2, 7), ('z', NULL, NULL);\nINSERT INTO u (n, c, a) VALUES ('w', 1.5, -5); SELECT * FROM u"))
+      (ck "ins-list-full" "1, 2, 3.0, 'a'; 9, NULL, 4.0, 'b'"
+          (qdb db "INSERT INTO u(ID,a,C,n)VALUES(1,2,3,'a');INSERT INTO u(ID,a,C,n)VALUES(9,NULL,4,'b');SELECT * FROM u"))
+      (ck "ins-list-default" "1, 'dd'; NULL, 'dd'" (qdb db "INSERT INTO p (x) VALUES (1), (NULL); SELECT x, y FROM p"))
+      (ck "ins-list-repeat" "1, 'k'" (qdb db "INSERT INTO u (a, n, a) VALUES (1, 'k', 2); SELECT a, n FROM u"))
+      (ck "ins-changes" "1 2 3"
+          (match (sql/sql-exec db "INSERT INTO p VALUES (1, 'a'); INSERT INTO p VALUES (2, 'b'), (3, 'c'); INSERT INTO p VALUES (4, 'd'), (5, 'e'), (6, 'f')")
+            ((r/Ok x) (string-join (map-changes (sql/sqlrun-results x) nil) " ")) ((r/Err e) e)))
+      (cke "ins-list-unknown" "table u has no column named zz" (qdb db "INSERT INTO u (n, zz) VALUES ('a', 1)"))
+      (cke "ins-list-count" "1 values for 2 columns" (qdb db "INSERT INTO u (n, a) VALUES ('a', 1); INSERT INTO u (n, a) VALUES ('b')"))
+      (cke "ins-null-nn" "NOT NULL constraint failed: u.n" (qdb db "INSERT INTO u (a, n) VALUES (1, 'a'), (2, NULL)"))
+      (cke "ins-unlisted-nn" "NOT NULL constraint failed: u.n" (qdb db "INSERT INTO u (a) VALUES (1)"))
+      (cke "ins-dup-first" "UNIQUE constraint failed: u.id" (qdb db "INSERT INTO u (id, n) VALUES (1, 'a'); INSERT INTO u (id, n) VALUES (1, 'b'); INSERT INTO u (id, n) VALUES (oops)"))
+      (ck "ins-each-stops" "1, 1 3 sql: UNIQUE constraint failed: u.id" (funcall each 0 "INSERT INTO u (id, n) VALUES (1, 'a'); INSERT INTO u (id, n) VALUES (1, 'b')"))
+      (ck "ins-each-limit" "3, 3 4 sql: row limit exceeded" (funcall each 3 "INSERT INTO u (n) VALUES ('a'); INSERT INTO u (n) VALUES ('b'), ('c'); INSERT INTO u (n) VALUES ('d')"))
+      (cke "ins-limit" "row limit exceeded" (qdb (sql/sql-open-limits 3 0) (cat ddl "INSERT INTO p VALUES (1, 'a'); INSERT INTO p VALUES (2, 'b'), (3, 'c'); INSERT INTO p VALUES (4, 'd')")))
+      (cke "ins-limit-order" "UNIQUE constraint failed: u.id" (qdb (sql/sql-open-limits 3 0) (cat ddl "INSERT INTO u (id, n) VALUES (1, 'a'); INSERT INTO u (id, n) VALUES (1, 'b'); INSERT INTO u (id, n) VALUES (3, 'c'), (4, 'd')")))
+      (cke "ins-late-syntax" "near \"x\": syntax error" (qdb db "INSERT INTO p VALUES (1, 'a'); INSERT INTO p VALUES (2, 'b') x")))))
+
+;; Row counts of results, in order.
+(def- map-changes ((rs (list sql/SqlResult)) (acc (list str))) -> (list str)
+  (if (null rs) (reverse acc) (map-changes (cdr rs) (cons (str (sql/sqlresult-changes (car rs))) acc))))
+
+;; n spaces.
+(def- spaces ((n i64)) -> str
+  (if (fx<= n 0) "" (let ((h (spaces (fxshr n 1)))) (cat h h (if (fx= (fxand n 1) 1) " " "")))))
+
+;; The fast INSERT scanners pack a value above a 24-bit text index. Statements that start before, at and after byte 2^24,
+;; and scripts of 2^24 - 1, 2^24 and 2^24 + 4 bytes, must store the same rows as short scripts. A leading comment repeats
+;; their text 2^24 bytes earlier, so an index that wraps finds valid SQL there: it stores wrong values, or runs the script
+;; again until a duplicate key stops it.
+(def- t-insert-offsets ((tl Tally)) -> Tally
+  (let* ((db (run (sql/sql-open)
+               (cat "CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER, c REAL, n TEXT); CREATE TABLE v (id INTEGER PRIMARY KEY, s TEXT, a INTEGER, b INTEGER);"
+                    " CREATE TABLE w (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER, r REAL, s TEXT); CREATE TABLE x (a INTEGER, b INTEGER)")))
+         (ins (cat "INSERT INTO u (a, n, c) VALUES (1000, 'x''y', NULL), (20, NULL, 5);INSERT INTO u (a, n, c) VALUES (33, 'z', 1234567);"
+                   "INSERT INTO v VALUES (1, 'q', 44, 55);INSERT INTO v VALUES (2, 'r', 66, 777777);INSERT INTO w VALUES (1, 2, 3, 4, 0.5, 'k');"
+                   "INSERT INTO w VALUES (2, 123456, 6, 7, 10.25, 'k');INSERT INTO x VALUES (8, 9), (NULL, 10);"))
+         (sel "SELECT * FROM u UNION ALL SELECT * FROM v UNION ALL SELECT a, b, r, s FROM w UNION ALL SELECT a, b, 0, 0 FROM x")
+         (want (cat "1, 1000, NULL, 'x'y'; 2, 20, 5.0, NULL; 3, 33, 1234567.0, 'z'; 1, 'q', 44, 55; 2, 'r', 66, 777777; 2, 3, 0.5, 'k'; 123456, 6, 10.25, 'k';"
+                    " 8, 9, 0, 0; NULL, 10, 0, 0"))
+         (n (string-length ins)))
+    (insert-at-each db ins sel want (list 0 (fx- 16777215 n) (fx- 16777216 n) (fx- 16777220 n) 16777150 16777200 16777216 16777300) tl)))
+
+;; Checks the rows that ins stores from each byte offset in ps, run as one script and statement by statement.
+(def- insert-at-each ((db sql/SqlDb) (ins str) (sel str) (want str) (ps (list i64)) (tl Tally)) -> Tally
+  (if (null ps) tl
+    (let* ((p (car ps)) (k (fx- 16777216 p)) (n (string-length ins))
+           (head (cond ((fx= p 0) "") ((fx<= k -2) (cat "--" (spaces (fx- -2 k)) ins)) ((fx< (fx+ k 2) n) (cat "--" (sub ins (fx+ k 2) n))) (t "--")))
+           (first (if (fx= p 0) "" (cat head "\nSELECT 1;"))) (s (cat first (spaces (fx- p (string-length first))) ins)) (st (sql/sql-exec-each db s)))
+      (insert-at-each db ins sel want (cdr ps)
+        (->> tl
+          (ck (cat "ins-at-" (str p)) want (match (sql/sql-exec db s) ((r/Ok x) (qdb (sql/sqlrun-db x) sel)) ((r/Err e) e)))
+          (ck (cat "ins-each-at-" (str p)) want (cat (sql/sqlsteps-error st) (qdb (sql/sqlsteps-db st) sel))))))))
+
+;; Neighbours of ORDER BY key order are compared again in WHERE, so sorting by rank is checked against plain comparisons:
+;; NULLs, integers around 2^53, reals, and texts with common prefixes that end at every length. Values that share a rank
+;; (neighbours above 2^53, a text and the same text with a NUL) must not count as ties.
+(def- t-rank-sort ((tl Tally)) -> Tally
+  (let* ((db (run (sql/sql-open)
+               (cat "CREATE TABLE s (i INTEGER); INSERT INTO s VALUES " (th/numbered "(" ")" 0 1200 ",")
+                    "; CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v); INSERT INTO t (g, v) SELECT i * 7 % 3, CASE i * 5 % 7 WHEN 0 THEN 'prefix ' || (i * 37 % 101)"
+                    " WHEN 1 THEN 9007199254740990 + i % 6 WHEN 2 THEN 9007199254740992.0 - i % 3 * 2 WHEN 3 THEN NULL WHEN 4 THEN i * 13 % 90 * -0.5 WHEN 5 THEN i % 9 - 4"
+                    " ELSE substr('prefix aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, i * 11 % 47) END FROM s")))
+         (near (cat "CREATE TABLE n (i INTEGER); INSERT INTO n VALUES " (th/numbered "(" ")" 0 100 ",")
+                    "; CREATE TABLE r (p INTEGER PRIMARY KEY, v, i INTEGER); INSERT INTO r (v, i) SELECT CASE i % 2 WHEN 0 THEN ?1 ELSE ?2 END, i FROM n ORDER BY 1, 2;"
+                    " SELECT v, i FROM r WHERE p = 1 OR p = 51"))
+         (order (lambda ((keys str) (bad str)) -> str
+                  (qdb db (cat "CREATE TABLE r (p INTEGER PRIMARY KEY, g INTEGER, v, id INTEGER); INSERT INTO r (g, v, id) SELECT g, v, id FROM t ORDER BY " keys
+                               "; SELECT (SELECT COUNT(*) FROM r), (SELECT COUNT(*) FROM r a JOIN r b ON b.p = a.p + 1 WHERE " bad ")")))))
+    (->> tl
+      (ck "rank-asc" "1200, 0" (funcall order "v, id" "a.v > b.v OR (b.v IS NULL AND a.v IS NOT NULL) OR (a.v IS b.v AND a.id > b.id)"))
+      (ck "rank-desc" "1200, 0" (funcall order "v DESC, id DESC" "a.v < b.v OR (a.v IS NULL AND b.v IS NOT NULL) OR (a.v IS b.v AND a.id < b.id)"))
+      (ck "rank-stable" "1200, 0" (funcall order "v DESC NULLS FIRST" "a.v < b.v OR (b.v IS NULL AND a.v IS NOT NULL) OR (a.v IS b.v AND a.id > b.id)"))
+      (ck "rank-second" "1200, 0" (funcall order "g, v" "a.g > b.g OR (a.g = b.g AND (a.v > b.v OR (b.v IS NULL AND a.v IS NOT NULL) OR (a.v IS b.v AND a.id > b.id)))"))
+      (ck "rank-groups" "250, 1200" (qdb db "SELECT COUNT(*), SUM(n) FROM (SELECT v, COUNT(*) AS n FROM t GROUP BY v)"))
+      (ck "rank-near-ints" "9007199254740992, 1; 9007199254740993, 0" (qp near (vec (sql/sql-int 9007199254740993) (sql/sql-int 9007199254740992))))
+      (ck "rank-near-texts" (cat "'p', 1; 'p" (bytes-byte 0) "', 0") (qp near (vec (sql/sql-text (cat "p" (bytes-byte 0))) (sql/sql-text "p"))))
+      (ck "rank-set" "250" (qdb db "SELECT COUNT(*) FROM (SELECT v FROM t UNION SELECT v FROM t WHERE g = 1)")))))
+
+;; Comparisons with an enclosing row, a parameter or a leading constant, and scans that may stop early, against joins and
+;; full scans, with and without an index and after a DELETE.
+(def- t-scan-binding ((tl Tally)) -> Tally
+  (let* ((mk (cat "CREATE TABLE a (k INTEGER, s TEXT, r REAL); INSERT INTO a VALUES " (th/numbered "(" ", 'v', 0.5)" 0 90 ",")
+                  "; UPDATE a SET s = 'v' || (k % 10), r = k * 0.25; INSERT INTO a VALUES (NULL, NULL, NULL), ('x', '7', 3)"))
+         (db (run (sql/sql-open) mk)) (ix (run db "CREATE INDEX ak ON a (k)")) (dl (run db "DELETE FROM a WHERE k % 3 = 0"))
+         (both (lambda ((nm str) (want str) (q str) (tl0 Tally)) -> Tally (ck (cat nm "-ix") want (qdb ix q) (ck nm want (qdb db q) tl0)))))
+    (->> tl
+      (funcall both "bind-eq" "81" "SELECT COUNT(*) FROM a WHERE EXISTS (SELECT 1 FROM a b WHERE b.k = a.k + 10)")
+      (funcall both "bind-flip" "4005, 44.5" "SELECT SUM((SELECT COUNT(*) FROM a b WHERE a.k > b.k)), MAX((SELECT AVG(k) FROM a b WHERE a.k >= b.k)) FROM a WHERE typeof(k) = 'integer'")
+      (funcall both "bind-text" "9; 9; 9" "SELECT (SELECT COUNT(*) FROM a b WHERE b.s = a.s AND b.k IS NOT NULL) FROM a WHERE k < 3")
+      (funcall both "bind-mixed" "12, 1" "SELECT k, (SELECT COUNT(*) FROM a b WHERE b.r = a.k AND b.k > a.k) FROM a WHERE k = 12")
+      (funcall both "bind-null" "0, NULL" "SELECT (SELECT COUNT(*) FROM a b WHERE b.k = a.k), (SELECT s FROM a b WHERE b.k < a.k) FROM a WHERE k IS NULL")
+      (funcall both "bind-first" "'v5'" "SELECT (SELECT s FROM a b WHERE b.k > a.k) FROM a WHERE k = 4")
+      (funcall both "bind-two-deep" "9" "SELECT COUNT(*) FROM a WHERE k < 10 AND EXISTS (SELECT 1 FROM a b WHERE b.k = 5 AND EXISTS (SELECT 1 FROM a c WHERE c.k < a.k AND c.k < b.k))")
+      (ck "limit-stop" "61; 62; 64" (qdb dl "SELECT k FROM a WHERE k > 59 LIMIT 3"))
+      (ck "limit-skip" "4; 5" (qdb dl "SELECT k FROM a LIMIT 2 OFFSET 2"))
+      (ck "limit-const-first" "88; 89; 'x'" (qdb db "SELECT k FROM a WHERE 87 < k LIMIT 9"))
+      (ck "limit-sub-out" "0, 91; 1, 91" (qdb db "SELECT k, (SELECT COUNT(k) FROM a) FROM a WHERE k >= 0 LIMIT 2"))
+      (ck "bind-param" "2, 41" (qp (cat mk "; SELECT COUNT(*), MIN(k) FROM a WHERE k BETWEEN ?1 + 1 AND 60 AND ?2 >= k AND s <> 'v2' AND r < 11") (vec (sql/sql-int 40) (sql/sql-real 43.5)))))))
+
+;; A UNION ALL column has the affinity of its first term whatever the other terms hold, so beside an INTEGER first term a
+;; comparison converts text on both sides and '01' equals '1'. A correlated subquery must count the same rows as a join,
+;; on row and column tables.
+(def- t-union-affinity ((tl Tally)) -> Tally
+  (let* ((db (run (sql/sql-open)
+               (cat "CREATE TABLE i (x INTEGER); INSERT INTO i VALUES (1), (7); CREATE TABLE s (x TEXT); INSERT INTO s VALUES ('01'), ('b'), (NULL);"
+                    " CREATE TABLE t (y TEXT); INSERT INTO t VALUES ('1'), ('b'), (NULL), ('1.0'), ('01'); CREATE TABLE c (id INTEGER PRIMARY KEY, y TEXT, p INTEGER, q INTEGER);"
+                    " INSERT INTO c VALUES (1, '1', 0, 0); INSERT INTO c VALUES (2, 'b', 0, 0); INSERT INTO c VALUES (3, '1.0', 0, 0); INSERT INTO c VALUES (4, '01', 0, 0)")))
+         (each (lambda ((nm str) (terms str) (op str) (want str) (tl0 Tally)) -> Tally
+                 (let ((from (cat " FROM (" terms ") u")))
+                   (->> tl0
+                     (ck (cat nm "-sub") want (qdb db (cat "SELECT k, (SELECT COUNT(*) FROM t WHERE y " op " u.k)" from " ORDER BY 1")))
+                     (ck (cat nm "-sub-col") want (qdb db (cat "SELECT k, (SELECT COUNT(*) FROM c WHERE u.k " op " y)" from " ORDER BY 1")))
+                     (ck (cat nm "-join") want (qdb db (cat "SELECT k, COUNT(y)" from " LEFT JOIN t ON y " op " k GROUP BY k"))))))))
+    (->> tl
+      (funcall each "union-int-eq" "SELECT x AS k FROM i UNION ALL SELECT x FROM s" "=" "NULL, 0; 1, 3; 7, 0; '01', 3; 'b', 1")
+      (funcall each "union-int-ne" "SELECT x AS k FROM i UNION ALL SELECT x FROM s" "<>" "NULL, 0; 1, 1; 7, 4; '01', 1; 'b', 3")
+      (funcall each "union-text-eq" "SELECT x AS k FROM s UNION ALL SELECT x FROM i" "=" "NULL, 0; 1, 0; 7, 0; '01', 1; 'b', 1")
+      (funcall each "union-text-ne" "SELECT x AS k FROM s UNION ALL SELECT x FROM i" "<>" "NULL, 0; 1, 4; 7, 4; '01', 3; 'b', 3"))))
+
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
               (fx-expr-fixtures)
@@ -1590,7 +1721,12 @@
               (t-swar-bounds)
               (t-nan-params)
               (t-columnar)
-              (t-sort-runs))))
+              (t-sort-runs)
+              (t-insert-lists)
+              (t-insert-offsets)
+              (t-rank-sort)
+              (t-scan-binding)
+              (t-union-affinity))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

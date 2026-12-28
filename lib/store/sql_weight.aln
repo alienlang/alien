@@ -416,130 +416,18 @@
       ((fx>= i n) -1)
       ((let ((s (at dt i))) (and (fx= (string-length s) 4) (fx= (bytes-u32-at s 0) w0))) i)
       (t (dict-find-u32 dt w0 (fx+ i 1) n))))
-  ;; Chunk-hoisted 512-byte L1-resident ColPred mask evaluator (dict u8-vec fast paths + 0 PWF fallbacks!).
+  ;; Sets m[i..n) to v.
   (def- cm-fill ((m !u8-vec) (i i64) (n i64) (v i64)) -> !u8-vec
     (if (fx>= i n) m (cm-fill (u8-vec-set m i v) (fx+ i 1) n v)))
-  (def- cm-deq ((dc u8-vec) (code i64) (neg bool) (am bool) (i i64) (n i64) (m !u8-vec)) -> !u8-vec
-    (cond ((fx>= i n) m)
-          ((and am (fx= (u8-vec-ref m i) 0)) (cm-deq dc code neg am (fx+ i 1) n m))
-          (t (let ((q (fx= (u8-vec-ref dc i) code)))
-               (cm-deq dc code neg am (fx+ i 1) n (u8-vec-set m i (if (if neg (not q) q) 1 0)))))))
-  (def- cm-dlut-and ((dc u8-vec) (lut u8-vec) (i i64) (n i64) (m !u8-vec)) -> !u8-vec
-    (if (fx>= i n) m (cm-dlut-and dc lut (fx+ i 1) n (u8-vec-set m i (fxand (u8-vec-ref m i) (u8-vec-ref lut (u8-vec-ref dc i)))))))
-  (def- cm-ic ((op i64) (iv i64-vec) (ci i64) (am bool) (i i64) (n i64) (m !u8-vec)) -> !u8-vec
-    (cond ((fx>= i n) m)
-          ((and am (fx= (u8-vec-ref m i) 0)) (cm-ic op iv ci am (fx+ i 1) n m))
-          (t (cm-ic op iv ci am (fx+ i 1) n (u8-vec-set m i (if (col-cmp-i64 op (i64-vec-ref iv i) ci) 1 0))))))
-  (def- cm-fc ((op i64) (fv f64-vec) (cr f64) (am bool) (i i64) (n i64) (m !u8-vec)) -> !u8-vec
-    (cond ((fx>= i n) m)
-          ((and am (fx= (u8-vec-ref m i) 0)) (cm-fc op fv cr am (fx+ i 1) n m))
-          (t (cm-fc op fv cr am (fx+ i 1) n (u8-vec-set m i (if (col-cmp-f64 op (f64-vec-ref fv i) cr) 1 0))))))
-  (def- cm-ir ((iv i64-vec) (lo i64) (hi i64) (neg bool) (am bool) (i i64) (n i64) (m !u8-vec)) -> !u8-vec
-    (cond ((fx>= i n) m)
-          ((and am (fx= (u8-vec-ref m i) 0)) (cm-ir iv lo hi neg am (fx+ i 1) n m))
-          (t (let* ((x (i64-vec-ref iv i)) (q (and (fx>= x lo) (fx<= x hi))))
-               (cm-ir iv lo hi neg am (fx+ i 1) n (u8-vec-set m i (if (if neg (not q) q) 1 0)))))))
-  (def- cm-fr ((fv f64-vec) (lo f64) (hi f64) (neg bool) (am bool) (i i64) (n i64) (m !u8-vec)) -> !u8-vec
-    (cond ((fx>= i n) m)
-          ((and am (fx= (u8-vec-ref m i) 0)) (cm-fr fv lo hi neg am (fx+ i 1) n m))
-          (t (let* ((x (f64-vec-ref fv i)) (q (and (not (f64< x lo)) (not (f64> x hi)))))
-               (cm-fr fv lo hi neg am (fx+ i 1) n (u8-vec-set m i (if (if neg (not q) q) 1 0)))))))
-  (def- cm-s4 ((sv (vec str)) (w0 i64) (neg bool) (am bool) (i i64) (n i64) (m !u8-vec)) -> !u8-vec
-    (cond ((fx>= i n) m)
-          ((and am (fx= (u8-vec-ref m i) 0)) (cm-s4 sv w0 neg am (fx+ i 1) n m))
-          (t (let* ((s (at sv i)) (q (and (fx= (string-length s) 4) (fx= (bytes-u32-at s 0) w0))))
-               (cm-s4 sv w0 neg am (fx+ i 1) n (u8-vec-set m i (if (if neg (not q) q) 1 0)))))))
-  (def- cm-seq-hit ((s str) (tgt str) (tn i64) (w0 i64) (w1 i64) (w2 i64)) -> bool
-    (or (eq s tgt)
-        (and (fx= (string-length s) tn)
-             (cond ((fx= tn 4) (fx= (bytes-u32-at s 0) w0))
-                   ((and (fx> tn 4) (fx<= tn 8)) (and (fx= (bytes-u32-at s 0) w0) (fx= (bytes-u32-at s (fx- tn 4)) w1)))
-                   ((and (fx> tn 8) (fx<= tn 12)) (and (fx= (bytes-u32-at s 0) w0) (fx= (bytes-u32-at s 4) w1) (fx= (bytes-u32-at s (fx- tn 4)) w2)))
-                   (t (string-eq-at s 0 tgt))))))
-  (def- cm-se ((sv (vec str)) (tgt str) (tn i64) (w0 i64) (w1 i64) (w2 i64) (neg bool) (am bool) (i i64) (n i64) (m !u8-vec)) -> !u8-vec
-    (cond ((fx>= i n) m)
-          ((and am (fx= (u8-vec-ref m i) 0)) (cm-se sv tgt tn w0 w1 w2 neg am (fx+ i 1) n m))
-          (t (let ((q (cm-seq-hit (at sv i) tgt tn w0 w1 w2)))
-               (cm-se sv tgt tn w0 w1 w2 neg am (fx+ i 1) n (u8-vec-set m i (if (if neg (not q) q) 1 0)))))))
-  (def- cm-so2 ((sv (vec str)) (t1 str) (n1 i64) (a0 i64) (a1 i64) (a2 i64) (t2 str) (n2 i64) (b0 i64) (b1 i64) (b2 i64)
-                (am bool) (i i64) (n i64) (m !u8-vec)) -> !u8-vec
-    (cond ((fx>= i n) m)
-          ((and am (fx= (u8-vec-ref m i) 0)) (cm-so2 sv t1 n1 a0 a1 a2 t2 n2 b0 b1 b2 am (fx+ i 1) n m))
-          (t (let ((s (at sv i)))
-               (cm-so2 sv t1 n1 a0 a1 a2 t2 n2 b0 b1 b2 am (fx+ i 1) n
-                       (u8-vec-set m i (if (or (cm-seq-hit s t1 n1 a0 a1 a2) (cm-seq-hit s t2 n2 b0 b1 b2)) 1 0)))))))
-  (def- cm-gen-ch ((cp ColPred) (ch ColChunk) (am bool) (i i64) (n i64) (m !u8-vec)) -> !u8-vec
-    (cond ((fx>= i n) m)
-          ((and am (fx= (u8-vec-ref m i) 0)) (cm-gen-ch cp ch am (fx+ i 1) n m))
-          (t (cm-gen-ch cp ch am (fx+ i 1) n (u8-vec-set m i (if (col-eval-cp-ch cp ch i) 1 0))))))
-  (def- col-mask-leaf ((cp ColPred) (ch ColChunk) (n i64) (am bool) (m !u8-vec)) -> !u8-vec
-    (let ((ic (colchunk-icols ch)) (fc (colchunk-fcols ch)))
-      (match cp
-        ((CpTrue) (if am m (cm-fill m 0 n 1)))
-        ((CpFalse) (cm-fill m 0 n 0))
-        ((CpIntCmp op c ci) (cm-ic op (at ic c) ci am 0 n m))
-        ((CpRealCmp op c cr) (cm-fc op (at fc c) cr am 0 n m))
-        ((CpIntRng c lo hi neg) (cm-ir (at ic c) lo hi neg am 0 n m))
-        ((CpRealRng c lo hi neg) (cm-fr (at fc c) lo hi neg am 0 n m))
-        ((CpStrEq4 c w0 neg)
-         (let* ((dt (at (colchunk-dicts ch) c)) (nd (vec-len dt)))
-           (if (fx> nd 0)
-             (let ((id (dict-find-u32 dt w0 0 nd)))
-               (if (fx< id 0) (if neg (if am m (cm-fill m 0 n 1)) (cm-fill m 0 n 0))
-                 (cm-deq (at (colchunk-dcols ch) c) id neg am 0 n m)))
-             (cm-s4 (at (colchunk-scols ch) c) w0 neg am 0 n m))))
-        ((CpStrEq c tgt tn w0 w1 w2 neg)
-         (let* ((dt (at (colchunk-dicts ch) c)) (nd (vec-len dt)))
-           (if (fx> nd 0)
-             (let ((id (cb-dict-find dt tgt 0 nd)))
-               (if (fx< id 0) (if neg (if am m (cm-fill m 0 n 1)) (cm-fill m 0 n 0))
-                 (cm-deq (at (colchunk-dcols ch) c) id neg am 0 n m)))
-             (cm-se (at (colchunk-scols ch) c) tgt tn w0 w1 w2 neg am 0 n m))))
-        ((CpStrOr2 c t1 n1 a0 a1 a2 t2 n2 b0 b1 b2)
-         (let ((dt (at (colchunk-dicts ch) c)))
-           (if (fx> (vec-len dt) 0)
-             (let ((lut (cb-dict-lut-or2 dt t1 t2)) (dc (at (colchunk-dcols ch) c)))
-               (if am (cm-dlut-and dc lut 0 n m) (u8-vec-lut256 m 0 dc 0 lut n)))
-             (cm-so2 (at (colchunk-scols ch) c) t1 n1 a0 a1 a2 t2 n2 b0 b1 b2 am 0 n m))))
-        ((CpInS c vs neg)
-         (let ((dt (at (colchunk-dicts ch) c)))
-           (if (fx> (vec-len dt) 0)
-             (let ((lut (cb-dict-lut-in dt vs neg)) (dc (at (colchunk-dcols ch) c)))
-               (if am (cm-dlut-and dc lut 0 n m) (u8-vec-lut256 m 0 dc 0 lut n)))
-             (cm-gen-ch cp ch am 0 n m))))
-        (_ (cm-gen-ch cp ch am 0 n m)))))
-  (def- col-eval-mask-ch ((cp ColPred) (ch ColChunk) (n i64) (m !u8-vec)) -> !u8-vec
-    (match cp
-      ((CpAnd2 a b) (col-mask-leaf b ch n t (col-mask-leaf a ch n nil m)))
-      ((CpAnd3 a b c) (col-mask-leaf c ch n t (col-mask-leaf b ch n t (col-mask-leaf a ch n nil m))))
-      (_ (col-mask-leaf cp ch n nil m))))
   ;; Tombstone-aware chunk mask helpers: zero overhead when dels is nil, clears deleted slots when chunk ci has tombstones!
   (def- col-del-ch ((dels (? (pvec (? u8-vec)))) (ci i64)) -> (? u8-vec)
     (if (and (not (null dels)) (fx< ci (pvec-len dels))) (pvec-ref dels ci) nil))
-  (def- col-mask-dels ((dch u8-vec) (i i64) (n i64) (m !u8-vec)) -> !u8-vec
-    (cond ((fx>= i n) m)
-          ((fx= (u8-vec-ref dch i) 0) (col-mask-dels dch (fx+ i 1) n m))
-          (t (col-mask-dels dch (fx+ i 1) n (u8-vec-set m i 0)))))
   (def- col-eval-mask-ch-d ((hp bool) (cp ColPred) (ch ColChunk) (dels (? (pvec (? u8-vec)))) (ci i64) (n i64) (m !u8-vec)) -> !u8-vec
     (if (null dels)
-      (if hp (col-eval-mask-ch cp ch n m) m)
-      (let* (((m1 !u8-vec) (if hp (col-eval-mask-ch cp ch n m) (cm-fill m 0 n 1)))
+      (if hp (col-mask-into cp ch n m) m)
+      (let* (((m1 !u8-vec) (if hp (col-mask-into cp ch n m) (cm-fill m 0 n 1)))
              (dch (col-del-ch dels ci)))
         (if (null dch) m1 (col-mask-dels dch 0 n m1)))))
-  ;; Tombstone-aware ColBank base-table extractor (keeps single-table scans fast after DELETE!).
-  (def- (col-base-src-d v n) ((s (Src v)) (sc (Schema v n))) -> (values bool (? ColBank) (? (pvec (? u8-vec))) (list (BExpr v)))
-    (match s
-      ((SrcTable name lookup lkc _a)
-       (let ((tb (find-table sc name)))
-         (if (and (pairp lookup) (fx> (table-live tb) 0) (find-index (table-indexes tb) lkc)) (values nil nil nil nil)
-           (bind (cb dels) (table-colbank-dels tb)
-             (if (and cb (table-sorted-ok? tb)) (values t cb dels nil) (values nil nil nil nil))))))
-      ((SrcFilter (SrcTable name lookup lkc _a) fc)
-       (let ((tb (find-table sc name)))
-         (if (and (pairp lookup) (fx> (table-live tb) 0) (find-index (table-indexes tb) lkc)) (values nil nil nil nil)
-           (bind (cb dels) (table-colbank-dels tb)
-             (if (and cb (table-sorted-ok? tb)) (values t cb dels fc) (values nil nil nil nil))))))
-      (_ (values nil nil nil nil))))
   ;; Unboxed WHERE filter scan on a ColBank table using chunk-hoisted masks (O(1) on CpFalse!).
   (def- (col-filt-ch-m v) ((ks i32-vec) (ch ColChunk) (msk &u8-vec) (nc i64) (is6 bool) (i i64) (n i64)
                            (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v) (acc (list (vec v)))) -> (list (vec v))
@@ -551,7 +439,7 @@
                             (msk !u8-vec) (acc (list (vec v)))) -> (list (vec v))
     (if (fx>= ci nch) (reverse acc)
       (let* ((ch (pvec-ref chs ci)) (n (colchunk-nlen ch))
-             ((m1 !u8-vec) (col-eval-mask-ch cp ch n msk))
+             ((m1 !u8-vec) (col-mask-into cp ch n msk))
              (acc1 (col-filt-ch-m ks ch m1 nc is6 0 n mk-i mk-r mk-t dflt acc)))
         (col-filt-chs-m ks chs (fx+ ci 1) nch cp nc is6 mk-i mk-r mk-t dflt m1 acc1))))
   (def (col-try-filter-rows v n) ((tb (Table v n)) (cb ColBank) (fconds (list (BExpr v)))
@@ -729,28 +617,12 @@
                      (values nil s -1 nil nil em 0))))))
            (values nil s -1 nil nil em 0)))
         (_ (values nil s -1 nil nil em 0)))))
-  ;; Extracts a ColBank-backed sorted base table (with optional tombstones dels) for zero-flatten ColSpine.
-  (def- (col-base-src-d0-w v n) ((s (Src v)) (sc (Schema v n))) -> (values bool (? ColBank) (? (pvec (? u8-vec))) (list (BExpr v)))
-    (bind (tb fc)
-      (match s
-        ((SrcTable name lookup lkc _a)
-         (let ((tb (find-table sc name))) (if (and (pairp lookup) (fx> (table-live tb) 0) (find-index (table-indexes tb) lkc)) (values nil nil) (values tb nil))))
-        ((SrcFilter (SrcTable name lookup lkc _a) fc)
-         (let ((tb (find-table sc name))) (if (and (pairp lookup) (fx> (table-live tb) 0) (find-index (table-indexes tb) lkc)) (values nil nil) (values tb fc))))
-        (_ (values nil nil)))
-      (if (null tb) (values nil nil nil nil)
-        (bind (cb dels) (table-colbank-dels tb) (if (and cb (table-sorted-ok? tb)) (values t cb dels fc) (values nil nil nil nil))))))
-  ;; Resolves base table row count along a 0..2 SrcJoin spine for the O(|L|) right-join Big-O guard.
-  (def- (col-spine-base-n-w v n) ((s (Src v)) (sc (Schema v n)) (rem i64)) -> i64
-    (bind (ok cb _d _fc) (col-base-src-d0-w s sc)
-      (cond ((and ok cb) (colbank-nlen cb)) ((fx<= rem 0) -1)
-            (t (match s ((SrcJoin 1 l _r _lw _rw _lk _rk _ka nil probe) (if (fx>= probe 0) (col-spine-base-n-w l sc (fx- rem 1)) -1)) (_ -1))))))
   ;; Prepares a tombstone-aware ColSpine plus unflattened right ColBanks (cb1, cb2) without flattening multi-chunk tables.
   (def- (col-prepare-cb-spine v n) ((src (Src v)) (sc (Schema v n)) (maxr i64) (ext (fn (v) (values i64 i64 f64 str))))
                                     -> (values bool (? ColSpine) (? ColBank) (? ColBank))
-    (let ((bn (col-spine-base-n-w src sc 2)) (eks (col-empty-ks)) (ech (col-empty-ch)) (em (u8-vec-make 0 0)))
+    (let ((bn (col-spine-base-n src sc 2)) (eks (col-empty-ks)) (ech (col-empty-ch)) (em (u8-vec-make 0 0)))
       (if (or (fx<= bn 0) (fx> bn 10000000)) (values nil nil nil nil)
-        (bind (ok0 cb0 d0 fc0) (col-base-src-d0-w src sc)
+        (bind (ok0 cb0 d0 fc0) (col-base-src-d src sc)
           (if (and ok0 cb0)
             (bind (pok cp0) (col-compile-cp fc0 cb0 ext)
               (let ((w0 (i32-vec-len (colbank-kinds cb0))))
@@ -759,7 +631,7 @@
               (if (or (not ok1) (null cb1)) (values nil nil nil nil)
                 (let ((w1 (fxshr rwlw1 16)) (lw1 (fxand rwlw1 65535)) (k1s (colbank-kinds cb1))
                       (ch1 (if (fx= (pvec-len (colbank-chunks cb1)) 1) (pvec-ref (colbank-chunks cb1) 0) ech)))
-                  (bind (okb1 cb0 d0 fc0) (col-base-src-d0-w l1 sc)
+                  (bind (okb1 cb0 d0 fc0) (col-base-src-d l1 sc)
                     (if (and okb1 cb0 (fx= (i32-vec-len (colbank-kinds cb0)) lw1) (fx< lk1 lw1) (fx= (i32-vec-ref (colbank-kinds cb0) lk1) 1))
                       (bind (pok cp0) (col-compile-cp fc0 cb0 ext)
                         (if pok (values t (make-colspine cb0 cp0 (pairp fc0) d0 lw1 1 lk1 k1s ch1 hm1 m1 w1 (fx+ lw1 w1) -1 eks ech nil em 0 (fx+ lw1 w1) maxr) cb1 nil) (values nil nil nil nil)))
@@ -767,7 +639,7 @@
                         (if (or (not ok2) (null cb2)) (values nil nil nil nil)
                           (let ((w2 (fxshr rwlw2 16)) (lw2 (fxand rwlw2 65535)) (k2s (colbank-kinds cb2))
                                 (ch2 (if (fx= (pvec-len (colbank-chunks cb2)) 1) (pvec-ref (colbank-chunks cb2) 0) ech)))
-                            (bind (okb2 cb0 d0 fc0) (col-base-src-d0-w l2 sc)
+                            (bind (okb2 cb0 d0 fc0) (col-base-src-d l2 sc)
                               (if (and okb2 cb0 (fx= (i32-vec-len (colbank-kinds cb0)) lw2) (fx< lk2 lw2) (fx= (i32-vec-ref (colbank-kinds cb0) lk2) 1)
                                        (fx< lk1 lw2) (fx= (i32-vec-ref (colbank-kinds cb0) lk1) 1))
                                 (bind (pok cp0) (col-compile-cp fc0 cb0 ext)
@@ -950,14 +822,14 @@
         (col-q3-emit-rows (cdr sorted) sp cb1 cb2 ns cds sls acc mk-i mk-r mk-t dflt (cons row out)))))
   ;; Unpacks non-empty Q3 flat PTW groups into exact sorted SQLite output rows with ZERO temp arrays!
   (def- (col-q3-emit v) ((sp ColSpine) (cb1 (? ColBank)) (cb2 (? ColBank)) (ns i64) (cds i32-vec) (sls i32-vec) (k1v (vec str)) (k2v (vec str)) (d1 i64) (d2 i64)
-                         (acc f64-vec) (vcmp (fn (v v) i64)) (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)) -> (values bool (list (vec v)))
+                         (acc f64-vec) (vcmp (VOrd v)) (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)) -> (values bool (list (vec v)))
     (let ((ng (fx* d1 d2)))
       (if (not (f64= (f64-vec-ref acc (fxshl ng 3)) 0.0)) (values nil nil)
         (bind (ok krev) (col-q3-keys 0 0 0 ng d2 k1v k2v acc mk-t nil)
           (if (not ok) (values nil nil)
             (let ((m (length krev)))
               (if (fx= m 0) (values t nil)
-                (bind (sorted _r) (col-sort-gids krev m vcmp)
+                (let ((sorted (eval-sort-keyed krev m vcmp)))
                   (values t (col-q3-emit-rows sorted sp cb1 cb2 ns cds sls acc mk-i mk-r mk-t dflt nil))))))))))
   ;; True when every chunk ci..nch-1 shares the exact same non-empty dictionary dt0 on column sl.
   (def- cb-all-same-dict? ((chs (pvec ColChunk)) (ci i64) (nch i64) (sl i64) (dt0 (vec str))) -> bool
@@ -1034,11 +906,11 @@
         (col-q4-emit-rows (cdr sorted) sp cb1 ns cds sls acc mk-i mk-r mk-t dflt (cons row out)))))
   ;; Unpacks exact f64-vec Q4 flat GROUP BY results into sorted SQLite output rows with ZERO temp vectors!
   (def- (col-q4-emit v) ((ng i64) (k1v i64-vec) (sd (vec str)) (acc f64-vec) (sp ColSpine) (cb1 (? ColBank)) (ns i64) (cds i32-vec) (sls i32-vec)
-                         (vcmp (fn (v v) i64)) (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)) -> (values bool (list (vec v)))
+                         (vcmp (VOrd v)) (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)) -> (values bool (list (vec v)))
     (if (not (f64= (f64-vec-ref acc (fxshl ng 2)) 0.0)) (values nil nil)
       (let* ((krev (col-q4-keys 0 ng k1v sd acc mk-i mk-t nil)) (m (length krev)))
         (if (fx= m 0) (values t nil)
-          (bind (sorted _r) (col-sort-gids krev m vcmp)
+          (let ((sorted (eval-sort-keyed krev m vcmp)))
             (values t (col-q4-emit-rows sorted sp cb1 ns cds sls acc mk-i mk-r mk-t dflt nil)))))))
   ;; Small 8-slot pointer-eq string dictionary probe (fallback for non-dict Q4 tables).
   (def- col-sdict-find ((sd (vec str)) (k i64) (nsd i64) (s str)) -> i64
@@ -1218,7 +1090,7 @@
                                    (t (values t (col-q5-topk-drain need d1 has2 d2 acc sp ns cds sls mk-i mk-r mk-t dflt proj h nil)))))))))))))))))
   ;; High-speed PTW Flat GROUP BY front-end (dispatches Q3/Q4/Q5 shapes including tombstoned tables, falls back to col-try-agg!).
   (def (col-try-agg-fast v n) ((src (Src v)) (sc (Schema v n)) (gb (list (BExpr v))) (specs (list (AggSpec v))) (maxr i64)
-                               (ext (fn (v) (values i64 i64 f64 str))) (fail-fn (fn (str) bool)) (vcmp (fn (v v) i64))
+                               (ext (fn (v) (values i64 i64 f64 str))) (fail-fn (fn (str) bool)) (vcmp (VOrd v))
                                (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)) -> (values bool (list (vec v)))
     (let ((ns (length specs)))
       (if (or (null gb) (and (pairp (cdr gb)) (pairp (cddr gb))) (fx= ns 0) (fx> ns 16))
@@ -1719,21 +1591,23 @@
              (funcall mkr (cond ((fx= op 1) (f64+ (f64 a) (f64 b))) ((fx= op 2) (f64- (f64 a) (f64 b))) (t (f64* (f64 a) (f64 b))))))))))
 
   ;; Evaluates a compiled ColPExpr vector at chunk row j into dst[0..np).
-  (def- (col-eval-pe-row v) ((pes (vec (ColPExpr v))) (ch ColChunk)
-                             (j i64) (k i64) (np i64) (mki (fn (i64) v)) (mkr (fn (f64) v)) (mkt (fn (str) v)) (dst (!vec v))) -> (vec v)
+  (def- (col-eval-pe-row v) ((pes (vec (ColPExpr v))) (pk i32-vec) (ch ColChunk) (ic (vec i64-vec)) (fc (vec f64-vec))
+                             (j i64) (k i64) (np i64) (mki (fn (i64) v)) (mkr (fn (f64) v)) (mkt (fn (str) v)) (dflt v) (dst (!vec v))) -> (vec v)
     (if (fx>= k np) dst
-      (let* ((ic (colchunk-icols ch)) (fc (colchunk-fcols ch))
-             (val (match (at pes k)
-                    ((PeCol c kd) (cond ((fx= kd 1) (funcall mki (i64-vec-ref (at ic c) j)))
-                                        ((fx= kd 2) (funcall mkr (f64-vec-ref (at fc c) j)))
-                                        (t (funcall mkt (colchunk-str-at ch c j)))))
-                    ((PeConst cv) cv)
-                    ((PeIntOpC op c kv rev)
-                     (let ((x (i64-vec-ref (at ic c) j)))
-                       (if rev (col-pe-i64-op op kv x mki mkr) (col-pe-i64-op op x kv mki mkr))))
-                    ((PeIntOp2 op c1 c2)
-                     (col-pe-i64-op op (i64-vec-ref (at ic c1) j) (i64-vec-ref (at ic c2) j) mki mkr)))))
-        (col-eval-pe-row pes ch j (fx+ k 1) np mki mkr mkt (vec-set dst k val)))))
+      (let* ((q (i32-vec-ref pk k)) (c (fxshr q 2)) (kd (fxand q 3))
+             (val (cond
+                    ((fx= kd 1) (funcall mki (i64-vec-ref (at ic c) j)))
+                    ((fx= kd 2) (funcall mkr (f64-vec-ref (at fc c) j)))
+                    ((fx= kd 3) (funcall mkt (colchunk-str-at ch c j)))
+                    (t (match (at pes k)
+                       ((PeConst cv) cv)
+                       ((PeIntOpC op c kv rev)
+                        (let ((x (i64-vec-ref (at ic c) j)))
+                          (if rev (col-pe-i64-op op kv x mki mkr) (col-pe-i64-op op x kv mki mkr))))
+                       ((PeIntOp2 op c1 c2)
+                        (col-pe-i64-op op (i64-vec-ref (at ic c1) j) (i64-vec-ref (at ic c2) j) mki mkr))
+                       (_ dflt))))))
+        (col-eval-pe-row pes pk ch ic fc j (fx+ k 1) np mki mkr mkt dflt (vec-set dst k val)))))
 
   ;; Fast 2-col (BCol i64, BArith op (BCol i64) (BConst i64)) chunk projector (SELECT id, q+1 -> 3x+ faster, overflow-safe!).
   (def- (col-pe2-ch v) ((c0 i64-vec) (c1 i64-vec) (op i64) (kv i64) (rev bool) (hp bool) (msk &u8-vec) (j i64)
@@ -1756,22 +1630,40 @@
                   (rev (col-pe-i64-op op kv x mki mkr))
                   (t (col-pe-i64-op op x kv mki mkr)))))
          (col-pe2-ch c0 c1 op kv rev hp msk (fx- j 1) mki mkr icache (cons (vec va vb) acc))))))
-  (def- (col-pe-gen-ch v) ((pes (vec (ColPExpr v))) (np i64) (hp bool) (msk &u8-vec) (ch ColChunk)
+  (def- (col-pe-gen-ch v) ((pes (vec (ColPExpr v))) (pk i32-vec) (np i64) (hp bool) (msk &u8-vec) (ch ColChunk) (ic (vec i64-vec)) (fc (vec f64-vec))
                            (j i64) (mki (fn (i64) v)) (mkr (fn (f64) v)) (mkt (fn (str) v)) (dflt v) (acc (list (vec v)))) -> (list (vec v))
     (if (fx< j 0) acc
-      (col-pe-gen-ch pes np hp msk ch (fx- j 1) mki mkr mkt dflt
-        (if (and hp (fx= (u8-vec-ref msk j) 0)) acc (cons (col-eval-pe-row pes ch j 0 np mki mkr mkt (vec-make np dflt)) acc)))))
-  (def- (col-pe-chs v) ((pes (vec (ColPExpr v))) (np i64) (is2 bool) (p0 i64) (p1 i64) (op i64) (kv i64) (rev bool)
+      (col-pe-gen-ch pes pk np hp msk ch ic fc (fx- j 1) mki mkr mkt dflt
+        (if (and hp (fx= (u8-vec-ref msk j) 0)) acc (cons (col-eval-pe-row pes pk ch ic fc j 0 np mki mkr mkt dflt (vec-make np dflt)) acc)))))
+  ;; Specialized single-pass chunk projector for 2-column (i64, i64) queries without chunk materialization.
+  (def- (col-proj2i-ch v) ((c0 i64-vec) (c1 i64-vec) (hm bool) (msk &u8-vec) (j i64) (mki (fn (i64) v)) (acc (list (vec v)))) -> (list (vec v))
+    (if (fx< j 0) acc
+      (col-proj2i-ch c0 c1 hm msk (fx- j 1) mki
+        (if (and hm (fx= (u8-vec-ref msk j) 0)) acc (cons (vec (funcall mki (i64-vec-ref c0 j)) (funcall mki (i64-vec-ref c1 j))) acc)))))
+  ;; Specialized single-pass chunk projector for 6-column (4*i64, f64, str) SELECT * queries.
+  (def- (col-proj6-ch v) ((c0 i64-vec) (c1 i64-vec) (c2 i64-vec) (c3 i64-vec) (c4 f64-vec)
+                          (hm bool) (msk &u8-vec) (ch ColChunk)
+                          (j i64) (mki (fn (i64) v)) (mkr (fn (f64) v)) (mkt (fn (str) v)) (acc (list (vec v)))) -> (list (vec v))
+    (if (fx< j 0) acc
+      (col-proj6-ch c0 c1 c2 c3 c4 hm msk ch (fx- j 1) mki mkr mkt
+        (if (and hm (fx= (u8-vec-ref msk j) 0)) acc
+          (cons (vec (funcall mki (i64-vec-ref c0 j)) (funcall mki (i64-vec-ref c1 j)) (funcall mki (i64-vec-ref c2 j))
+                     (funcall mki (i64-vec-ref c3 j)) (funcall mkr (f64-vec-ref c4 j)) (funcall mkt (colchunk-str-at ch 5 j))) acc)))))
+  ;; Projects chunks backward: mode 1 is (column, column op constant), 2 two integer columns, 6 the whole six-column row, else 0.
+  (def- (col-pe-chs v) ((pes (vec (ColPExpr v))) (pk i32-vec) (np i64) (mode i64) (p0 i64) (p1 i64) (op i64) (kv i64) (rev bool)
                         (hp bool) (cp ColPred) (dels (? (pvec (? u8-vec)))) (chs (pvec ColChunk)) (ci i64) (mki (fn (i64) v)) (mkr (fn (f64) v)) (mkt (fn (str) v))
                         (dflt v) (icache (vec v)) (msk !u8-vec) (acc (list (vec v)))) -> (list (vec v))
     (if (fx< ci 0) acc
       (let* ((ch (pvec-ref chs ci)) (n (colchunk-nlen ch)) (ic (colchunk-icols ch))
              (hm (or hp (not (null dels))))
              ((m1 !u8-vec) (col-eval-mask-ch-d hp cp ch dels ci n msk))
-             (acc1 (if is2 (col-pe2-ch (at ic p0) (at ic p1) op kv rev hm m1 (fx- n 1) mki mkr icache acc)
-                     (col-pe-gen-ch pes np hm m1 ch (fx- n 1) mki mkr mkt dflt acc))))
-        (col-pe-chs pes np is2 p0 p1 op kv rev hp cp dels chs (fx- ci 1) mki mkr mkt dflt icache m1 acc1))))
-  (def- (col-pe-lim-fwd v) ((pes (vec (ColPExpr v))) (np i64) (hp bool) (cp ColPred) (dels (? (pvec (? u8-vec))))
+             (acc1 (case mode
+                     (1 (col-pe2-ch (at ic p0) (at ic p1) op kv rev hm m1 (fx- n 1) mki mkr icache acc))
+                     (2 (col-proj2i-ch (at ic p0) (at ic p1) hm m1 (fx- n 1) mki acc))
+                     (6 (col-proj6-ch (at ic 0) (at ic 1) (at ic 2) (at ic 3) (at (colchunk-fcols ch) 4) hm m1 ch (fx- n 1) mki mkr mkt acc))
+                     (else (col-pe-gen-ch pes pk np hm m1 ch ic (colchunk-fcols ch) (fx- n 1) mki mkr mkt dflt acc)))))
+        (col-pe-chs pes pk np mode p0 p1 op kv rev hp cp dels chs (fx- ci 1) mki mkr mkt dflt icache m1 acc1))))
+  (def- (col-pe-lim-fwd v) ((pes (vec (ColPExpr v))) (pk i32-vec) (np i64) (hp bool) (cp ColPred) (dels (? (pvec (? u8-vec))))
                             (chs (pvec ColChunk)) (ci i64) (nch i64) (j i64) (n i64) (ch ColChunk)
                             (skip i64) (rem i64) (mki (fn (i64) v)) (mkr (fn (f64) v)) (mkt (fn (str) v)) (dflt v)
                             (msk !u8-vec) (acc (list (vec v)))) -> (list (vec v))
@@ -1782,12 +1674,16 @@
          (if (fx>= ci1 nch) (reverse acc)
            (let* ((ch1 (pvec-ref chs ci1)) (n1 (colchunk-nlen ch1))
                   ((m1 !u8-vec) (col-eval-mask-ch-d hp cp ch1 dels ci1 n1 msk)))
-             (col-pe-lim-fwd pes np hp cp dels chs ci1 nch 0 n1 ch1 skip rem mki mkr mkt dflt m1 acc)))))
+             (col-pe-lim-fwd pes pk np hp cp dels chs ci1 nch 0 n1 ch1 skip rem mki mkr mkt dflt m1 acc)))))
       ((and (or hp (not (null dels))) (fx= (u8-vec-ref msk j) 0))
-       (col-pe-lim-fwd pes np hp cp dels chs ci nch (fx+ j 1) n ch skip rem mki mkr mkt dflt msk acc))
-      ((fx> skip 0) (col-pe-lim-fwd pes np hp cp dels chs ci nch (fx+ j 1) n ch (fx- skip 1) rem mki mkr mkt dflt msk acc))
-      (t (let ((r (col-eval-pe-row pes ch j 0 np mki mkr mkt (vec-make np dflt))))
-           (col-pe-lim-fwd pes np hp cp dels chs ci nch (fx+ j 1) n ch 0 (fx- rem 1) mki mkr mkt dflt msk (cons r acc))))))
+       (col-pe-lim-fwd pes pk np hp cp dels chs ci nch (fx+ j 1) n ch skip rem mki mkr mkt dflt msk acc))
+      ((fx> skip 0) (col-pe-lim-fwd pes pk np hp cp dels chs ci nch (fx+ j 1) n ch (fx- skip 1) rem mki mkr mkt dflt msk acc))
+      (t (let ((r (col-eval-pe-row pes pk ch (colchunk-icols ch) (colchunk-fcols ch) j 0 np mki mkr mkt dflt (vec-make np dflt))))
+           (col-pe-lim-fwd pes pk np hp cp dels chs ci nch (fx+ j 1) n ch 0 (fx- rem 1) mki mkr mkt dflt msk (cons r acc))))))
+
+  ;; First row from i on that mask m marks, or n.
+  (def- mask-next ((m &u8-vec) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (u8-vec-ref m i) 0)) (mask-next m (fx+ i 1) n) i))
 
   ;; Extended 1-join projector supporting BOTH INNER JOIN (kind=1) & LEFT JOIN (kind=2) AND early-stopping LIMIT/OFFSET!
   (def- (col-j1-cols v) ((outs (list (BExpr v))) (nc i64) (i i64) (dst !i32-vec)) -> (values bool i32-vec)
@@ -1813,20 +1709,21 @@
                                (t (funcall mkt (colchunk-str-at chr rc ro)))))))))
         (col-j1-row ksl ksr lw pc np chl j has-r chr ro mki mkr mkt dflt (fx+ k 1) (vec-set dst k val)))))
   (def- (col-j1-fwd v) ((is-left bool) (ksl i32-vec) (ksr i32-vec) (lw i64) (lkc i64) (pc i32-vec) (np i64)
-                        (hpl bool) (cpl ColPred) (hpr bool) (cpr ColPred) (delsl (? (pvec (? u8-vec)))) (dch (? u8-vec))
+                        (hpl bool) (cpl ColPred) (hpr bool) (cpr ColPred) (delsl (? (pvec (? u8-vec))))
                         (chsl (pvec ColChunk)) (cil i64) (ncl i64) (j i64) (nl i64) (chl ColChunk) (lkv i64-vec)
                         (chsr (pvec ColChunk)) (rn i64) (skip i64) (rem i64) (rcnt i64) (maxr i64) (fail-fn (fn (str) bool))
-                        (mki (fn (i64) v)) (mkr (fn (f64) v)) (mkt (fn (str) v)) (dflt v) (acc (list (vec v)))) -> (list (vec v))
+                        (mki (fn (i64) v)) (mkr (fn (f64) v)) (mkt (fn (str) v)) (dflt v) (msk !u8-vec) (acc (list (vec v)))) -> (list (vec v))
     (cond
       ((fx= rem 0) (reverse acc))
       ((fx>= j nl)
        (let ((ci1 (fx+ cil 1)))
          (if (fx>= ci1 ncl) (reverse acc)
-           (let* ((ch (pvec-ref chsl ci1)) (ic1 (colchunk-icols ch)))
-             (col-j1-fwd is-left ksl ksr lw lkc pc np hpl cpl hpr cpr delsl (col-del-ch delsl ci1) chsl ci1 ncl 0 (colchunk-nlen ch) ch (at ic1 lkc)
-                         chsr rn skip rem rcnt maxr fail-fn mki mkr mkt dflt acc)))))
-      ((or (and (not (null dch)) (not (fx= (u8-vec-ref dch j) 0))) (and hpl (not (col-eval-cp-ch cpl chl j))))
-       (col-j1-fwd is-left ksl ksr lw lkc pc np hpl cpl hpr cpr delsl dch chsl cil ncl (fx+ j 1) nl chl lkv chsr rn skip rem rcnt maxr fail-fn mki mkr mkt dflt acc))
+           (let* ((ch (pvec-ref chsl ci1)) (ic1 (colchunk-icols ch)) (n1 (colchunk-nlen ch))
+                  ((m1 !u8-vec) (col-eval-mask-ch-d hpl cpl ch delsl ci1 n1 msk)))
+             (col-j1-fwd is-left ksl ksr lw lkc pc np hpl cpl hpr cpr delsl chsl ci1 ncl 0 n1 ch (at ic1 lkc)
+                         chsr rn skip rem rcnt maxr fail-fn mki mkr mkt dflt m1 acc)))))
+      ((and (or hpl (not (null delsl))) (fx= (u8-vec-ref msk j) 0))
+       (col-j1-fwd is-left ksl ksr lw lkc pc np hpl cpl hpr cpr delsl chsl cil ncl (mask-next msk (fx+ j 1) nl) nl chl lkv chsr rn skip rem rcnt maxr fail-fn mki mkr mkt dflt msk acc))
       (t
        (let* ((k1 (fx- (i64-vec-ref lkv j) 1))
               (in-r (and (fx>= k1 0) (fx< k1 rn)))
@@ -1834,16 +1731,16 @@
               (ro (if in-r (fxand k1 511) 0))
               (hit (and in-r (or (not hpr) (col-eval-cp-ch cpr chr ro)))))
          (if (and (not hit) (not is-left))
-           (col-j1-fwd is-left ksl ksr lw lkc pc np hpl cpl hpr cpr delsl dch chsl cil ncl (fx+ j 1) nl chl lkv chsr rn skip rem rcnt maxr fail-fn mki mkr mkt dflt acc)
+           (col-j1-fwd is-left ksl ksr lw lkc pc np hpl cpl hpr cpr delsl chsl cil ncl (fx+ j 1) nl chl lkv chsr rn skip rem rcnt maxr fail-fn mki mkr mkt dflt msk acc)
            (let ((rc2 (fx+ rcnt 1)))
              (cond
                ((and (fx< rem 0) (fx> rc2 maxr))
                 (progn (funcall fail-fn "row limit exceeded") nil))
                ((fx> skip 0)
-                (col-j1-fwd is-left ksl ksr lw lkc pc np hpl cpl hpr cpr delsl dch chsl cil ncl (fx+ j 1) nl chl lkv chsr rn (fx- skip 1) rem rc2 maxr fail-fn mki mkr mkt dflt acc))
+                (col-j1-fwd is-left ksl ksr lw lkc pc np hpl cpl hpr cpr delsl chsl cil ncl (fx+ j 1) nl chl lkv chsr rn (fx- skip 1) rem rc2 maxr fail-fn mki mkr mkt dflt msk acc))
                (t
                 (let ((row (col-j1-row ksl ksr lw pc np chl j hit chr ro mki mkr mkt dflt 0 (vec-make np dflt))))
-                  (col-j1-fwd is-left ksl ksr lw lkc pc np hpl cpl hpr cpr delsl dch chsl cil ncl (fx+ j 1) nl chl lkv chsr rn 0 (if (fx> rem 0) (fx- rem 1) rem) rc2 maxr fail-fn mki mkr mkt dflt (cons row acc)))))))))))
+                  (col-j1-fwd is-left ksl ksr lw lkc pc np hpl cpl hpr cpr delsl chsl cil ncl (fx+ j 1) nl chl lkv chsr rn 0 (if (fx> rem 0) (fx- rem 1) rem) rc2 maxr fail-fn mki mkr mkt dflt msk (cons row acc)))))))))))
 
   ;; Attempts extended 1-join ColBank projection (INNER & LEFT JOIN, with or without LIMIT/OFFSET & tombstones!).
   (def- (col-try-project-j1-ext v n) ((src (Src v)) (sc (Schema v n)) (outs (list (BExpr v))) (np i64) (sk i64) (take i64) (maxr i64)
@@ -1875,10 +1772,11 @@
                                         ((or (fx= take 0) (col-cp-false? cpl) (and (fx= kind 1) (col-cp-false? cpr))) (values t nil))
                                         (t (let* ((chsl (colbank-chunks cbl)) (ncl (pvec-len chsl)))
                                              (if (fx= ncl 0) (values t nil)
-                                               (let* ((ch0 (pvec-ref chsl 0)) (ic0 (colchunk-icols ch0)) (rem (if (fx>= take 0) take -1)))
+                                               (let* ((ch0 (pvec-ref chsl 0)) (ic0 (colchunk-icols ch0)) (rem (if (fx>= take 0) take -1)) (n0 (colchunk-nlen ch0))
+                                                      ((m0 !u8-vec) (col-eval-mask-ch-d (pairp fcl) cpl ch0 delsl 0 n0 (u8-vec-make 512 1))))
                                                  (values t (col-j1-fwd (fx= kind 2) (colbank-kinds cbl) (colbank-kinds cbr) lw lkc pc np
-                                                                       (pairp fcl) cpl (pairp fcr) cpr delsl (col-del-ch delsl 0) chsl 0 ncl 0 (colchunk-nlen ch0)
-                                                                       ch0 (at ic0 lkc) (colbank-chunks cbr) rn sk rem 0 maxr fail-fn mk-i mk-r mk-t dflt nil)))))))))))))
+                                                                       (pairp fcl) cpl (pairp fcr) cpr delsl chsl 0 ncl 0 n0
+                                                                       ch0 (at ic0 lkc) (colbank-chunks cbr) rn sk rem 0 maxr fail-fn mk-i mk-r mk-t dflt m0 nil)))))))))))))
                            (_ (values nil nil)))))))))))))
       (_ (values nil nil))))
 
@@ -1886,53 +1784,51 @@
   (def (col-try-project-ext v n) ((src (Src v)) (sc (Schema v n)) (outs (list (BExpr v))) (skip0 i64) (take i64) (maxr i64)
                                   (ext (fn (v) (values i64 i64 f64 str))) (fail-fn (fn (str) bool))
                                   (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)) -> (values bool (list (vec v)))
-    (bind (ok1 r1)
-      (col-try-project src sc outs skip0 take maxr ext fail-fn mk-i mk-r mk-t dflt)
-      (if ok1
-        (values t r1)
-        (let ((np (length outs))
-              (sk (if (fx< skip0 0) 0 skip0)))
-          (if (or (fx= np 0) (fx> np 16))
-            (values nil nil)
-            (bind (ok cb dels fc) (col-base-src-d src sc)
-              (cond
-                ((or (not ok) (null cb))
-                 (col-try-project-j1-ext src sc outs np sk take maxr ext fail-fn mk-i mk-r mk-t dflt))
-                ((fx> (colbank-nlen cb) maxr) (values nil nil))
-                (t
-                 (let* ((ks (colbank-kinds cb))
-                        (nc (i32-vec-len ks))
-                        (nlen (colbank-nlen cb)))
-                   (bind (pok pes)
-                     (col-comp-pes outs ks nc ext dflt 0 (vec-make np (PeConst dflt)))
-                     (if (not pok)
-                       (values nil nil)
-                       (bind (cok cp) (col-compile-cp fc cb ext)
-                         (cond
-                           ((not cok) (values nil nil))
-                           ((or (fx= take 0) (col-cp-false? cp)) (values t nil))
-                           (t
-                            (let* ((chs (colbank-chunks cb))
-                                   (nch (pvec-len chs))
-                                   (hp (pairp fc)))
-                              (cond
-                                ((fx= nch 0) (values t nil))
-                                ((or (fx> sk 0) (fx> take 0))
-                                 (let* ((rem (if (fx> take 0) take nlen)) (ch0 (pvec-ref chs 0)) (n0 (colchunk-nlen ch0))
-                                        ((m0 !u8-vec) (col-eval-mask-ch-d hp cp ch0 dels 0 n0 (u8-vec-make 512 (if (or hp (not (null dels))) 0 1)))))
-                                   (values t (col-pe-lim-fwd pes np hp cp dels chs 0 nch 0 n0 ch0 sk rem mk-i mk-r mk-t dflt m0 nil))))
-                                (t
-                                 (let* ((big (fx>= nlen 512))
-                                        (icache (if big (make-int-cache 0 256 mk-i (vec-make 256 dflt)) (vec)))
-                                        (mki2 (if big (lambda ((x i64)) -> v (if (and (fx>= x 0) (fx< x 256)) (at icache x) (funcall mk-i x))) mk-i))
-                                        (is2 (and big (fx= np 2) (match (at pes 0) ((PeCol _ 1) t) (_ nil)) (match (at pes 1) ((PeIntOpC _ _ _ _) t) (_ nil))))
-                                        (p0 (if is2 (match (at pes 0) ((PeCol c _) c) (_ 0)) 0))
-                                        (p1 (if is2 (match (at pes 1) ((PeIntOpC _ c _ _) c) (_ 0)) 0))
-                                        (op (if is2 (match (at pes 1) ((PeIntOpC o _ _ _) o) (_ 1)) 1))
-                                        (kv (if is2 (match (at pes 1) ((PeIntOpC _ _ k _) k) (_ 0)) 0))
-                                        (rev (if is2 (match (at pes 1) ((PeIntOpC _ _ _ rv) rv) (_ nil)) nil)))
-                                   (values t (col-pe-chs pes np is2 p0 p1 op kv rev hp cp dels chs (fx- nch 1)
-                                                         mki2 mk-r mk-t dflt icache (u8-vec-make 512 (if (or hp (not (null dels))) 0 1)) nil))))))))))))))))))))
+    (let ((np (length outs)) (sk0 (if (fx< skip0 0) 0 skip0)))
+      (if (or (fx= np 0) (fx> np 16))
+        (values nil nil)
+        (bind (ok cb dels fc) (col-base-src-d src sc)
+          (cond
+            ((or (not ok) (null cb)) (col-try-project-j1-ext src sc outs np sk0 take maxr ext fail-fn mk-i mk-r mk-t dflt))
+            ((fx> (colbank-nlen cb) maxr) (values nil nil))
+            (t
+             (let* ((ks (colbank-kinds cb)) (nc (i32-vec-len ks)) (nlen (colbank-nlen cb)))
+               (bind (pok pes) (col-comp-pes outs ks nc ext dflt 0 (vec-make np (PeConst dflt)))
+                 (if (not pok) (values nil nil)
+                   (bind (cok cp) (col-compile-cp fc cb ext)
+                     (cond
+                       ((not cok) (values nil nil))
+                       ((or (fx= take 0) (col-cp-false? cp)) (values t nil))
+                       (t (values t (col-project-pes pes np ks nlen (colbank-chunks cb) dels (pairp fc) cp sk0 take mk-i mk-r mk-t dflt))))))))))))))
+
+  ;; Column and kind (4 * column + kind) of each plain column in pes, 0 for other expressions.
+  (def- (pe-codes v) ((pes (vec (ColPExpr v))) (k i64) (dst !i32-vec)) -> i32-vec
+    (if (fx>= k (vec-len pes)) dst
+      (pe-codes pes (fx+ k 1) (match (at pes k) ((PeCol c kd) (i32-vec-set dst k (fx+ (fxshl c 2) kd))) (_ dst)))))
+
+  ;; True when pes[k..] are the columns k.. in order.
+  (def- (pes-star? v) ((pes (vec (ColPExpr v))) (k i64)) -> bool
+    (or (fx>= k (vec-len pes)) (and (match (at pes k) ((PeCol c _k) (fx= c k)) (_ nil)) (pes-star? pes (fx+ k 1)))))
+
+  ;; Rows of the compiled projection pes over nlen rows in chs, cut by OFFSET sk and LIMIT take when positive.
+  (def- (col-project-pes v) ((pes (vec (ColPExpr v))) (np i64) (ks i32-vec) (nlen i64) (chs (pvec ColChunk)) (dels (? (pvec (? u8-vec)))) (hp bool)
+                             (cp ColPred) (sk i64) (take i64) (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v)) (dflt v)) -> (list (vec v))
+    (let* ((pk (pe-codes pes 0 (i32-vec-make np 0))) (nch (pvec-len chs)) (hm (or hp (not (null dels)))) (jump (if hm 0 (fxshr sk 9))))
+      (cond
+        ((fx>= jump nch) nil)
+        ((or (fx> sk 0) (fx> take 0))
+         (let* ((ch0 (pvec-ref chs jump)) (n0 (colchunk-nlen ch0)) (j0 (if hm 0 (fxand sk 511)))
+                ((m0 !u8-vec) (col-eval-mask-ch-d hp cp ch0 dels jump n0 (u8-vec-make 512 (if hm 0 1)))))
+           (col-pe-lim-fwd pes pk np hp cp dels chs jump nch j0 n0 ch0 (if hm sk 0) (if (fx> take 0) take nlen) mk-i mk-r mk-t dflt m0 nil)))
+        (t
+         (let* ((big (fx>= nlen 512)) (c0 (match (at pes 0) ((PeCol c 1) c) (_ -1)))
+                (mode (cond
+                        ((and (fx= np 2) (fx>= c0 0)) (match (at pes 1) ((PeCol _ 1) 2) ((PeIntOpC _ _ _ _) (if big 1 0)) (_ 0)))
+                        ((and (fx= np 6) (fx= (i32-vec-len ks) 6) (cb-kinds-match? ks 6) (pes-star? pes 0)) 6)
+                        (t 0)))
+                (icache (if (fx= mode 1) (make-int-cache 0 256 mk-i (vec-make 256 dflt)) (vec))))
+           (bind (p1 op kv rev) (match (at pes (if (fx> np 1) 1 0)) ((PeCol c _k) (values c 1 0 nil)) ((PeIntOpC o c k rv) (values c o k rv)) (_ (values 0 1 0 nil)))
+             (col-pe-chs pes pk np mode c0 p1 op kv rev hp cp dels chs (fx- nch 1) mk-i mk-r mk-t dflt icache (u8-vec-make 512 (if hm 0 1)) nil)))))))
 
   ;; Chunk-hoisted forward LIMIT/OFFSET scan for arbitrary uncompilable WHERE predicates (tombstone-aware, 3x faster than rs-ref-mask!).
   (def- (col-slim6-ch v) ((c0 i64-vec) (c1 i64-vec) (c2 i64-vec) (c3 i64-vec) (c4 f64-vec) (c5 (vec str)) (dch (? u8-vec)) (m6 i64)

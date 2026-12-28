@@ -935,6 +935,34 @@
                 (null (sv/decode-fields d rec1 2 fxmax))
                 (null (sv/cursor-of d (sv/raw-shape) rec1 -1 3 nil))))))
 
+;; Expected columns c.. of an nc-column row whose record holds 10, 11, ... in k fields: column 2 is the rowid 7, column 1 is
+;; REAL, column c reads field nc-1-c when rev and field c otherwise, and a missing field is the default 90 + c.
+(def- want-cols ((k i64) (nc i64) (rev bool) (c i64) (acc (list sv/SqliteValue))) -> (vec sv/SqliteValue)
+  (if (fx>= c nc) (apply vec (reverse acc))
+    (let* ((f (if rev (fx- (fx- nc 1) c) c)) (n (if (fx< f k) (fx+ f 10) (fx+ c 90))))
+      (want-cols k nc rev (fx+ c 1) (cons (cond ((fx= c 2) (sv/SqlInt 7)) ((fx= c 1) (sv/SqlReal (f64 n))) (t (sv/SqlInt n))) acc)))))
+
+;; (f i), ..., (f (n-1)).
+(def- (gen a) ((i i64) (n i64) (f (fn (i64) a))) -> (list a)
+  (if (fx>= i n) nil (cons (funcall f i) (gen (fx+ i 1) n f))))
+
+;; Records of k fields read as raw rows and as rows of nc columns, in order and through a reversed field map.
+(def- field-counts-ok? ((d sv/Dec) (k i64) (nc i64)) -> bool
+  (let* ((s (cat (bytes-byte (fx+ k 1)) (th/rep-byte 1 k (strbuf-new 16)) (string-join (gen 0 k (lambda ((i i64)) -> str (bytes-byte (fx+ i 10)))) "")))
+         (ints (lambda ((n i64) (a i64)) -> (vec sv/SqliteValue) (apply vec (gen 0 n (lambda ((i i64)) -> sv/SqliteValue (sv/SqlInt (fx+ a i)))))))
+         (real (i64-vec-from-list (gen 0 nc (lambda ((i i64)) -> i64 (if (fx= i 1) 1 0)))))
+         (row (lambda ((fm i64-vec)) -> (? (vec sv/SqliteValue)) (sv/decode-record d (sv/make-shape nc 2 (funcall ints nc 90) real fm) s 0 (len s) 7))))
+    (and (equal (sv/decode-fields d s 0 (len s)) (funcall ints k 10))
+         (equal (funcall row (i64-vec-make 0 0)) (want-cols k nc nil 0 nil))
+         (equal (funcall row (i64-vec-from-list (gen 0 nc (lambda ((i i64)) -> i64 (fx- (fx- nc 1) i))))) (want-cols k nc t 0 nil)))))
+
+;; field-counts-ok? for up to eleven fields and columns, which covers both sides of the four and eight column limits.
+(def- test-field-counts ((k i64) (nc i64)) -> bool
+  (cond ((fx> k 11) t) ((fx> nc 11) (test-field-counts (fx+ k 1) 0))
+        (t (and (check (cat "record of " (str k) " fields as " (str nc) " columns")
+                       (field-counts-ok? (sv/dec-of (h/make-pager "" "" (i64-vec-make 0 0) 4096 4096 0 0 262145 1 (h/pow2-table) (h/default-limits) (map) (i64-vec-make 0 0))) k nc))
+                (test-field-counts k (fx+ nc 1))))))
+
 ;; Verifies forged SQLite structs and invalid geometry inputs fail closed without div0, OOM, or OOB traps.
 (def- test-forged-struct-guards () -> bool
   (let* ((bad-pg (h/make-pager "" "" (i64-vec-make 0 0) 0 4 1 1 0 1 (f64-vec-make 0 0.0)
@@ -1028,14 +1056,16 @@
 (def- wide-ints ((k i64) (p int) (u int) (acc (list int))) -> (list int)
   (if (fx> k 62) (reverse acc) (wide-ints (fx+ k 1) (* p 2) (* u 2) (cons (+ p (* u 3)) (cons (+ p u) acc)))))
 
+;; Database holding table w of the given CREATE statement with one row, rowid 1, whose record stores no field.
+(def- short-row-db ((fx str) (sql str)) -> str
+  (let ((d (put-be16 (put-be16 (put-be16 (th/sqlite-schema-db fx sql) 65539 1) 65541 65000) 65544 65000)))
+    (put-byte (put-byte (put-byte d 130536 1) 130537 1) 130538 1)))
+
 ;; The power-of-two table an opened database carries: a REAL column whose DEFAULT is an integer above 2^53 is scaled by
 ;; it when a row is too short to hold the column. The reserved bytes of the header must also reach the page accessor.
 (def- test-open-tables ((fx str)) -> bool
   (let* ((xs (wide-ints 53 9007199254740992 1 nil)) (n (length xs))
-         (d0 (th/sqlite-schema-db fx (cat "CREATE TABLE w(" (real-default-cols xs 0 nil) ")")))
-         (d1 (put-be16 (put-be16 (put-be16 d0 65539 1) 65541 65000) 65544 65000))
-         (d2 (put-byte (put-byte (put-byte d1 130536 1) 130537 1) 130538 1))
-         (db (db-of "open REAL defaults" (sq/sqlite-open d2)))
+         (db (db-of "open REAL defaults" (sq/sqlite-open (short-row-db fx (cat "CREATE TABLE w(" (real-default-cols xs 0 nil) ")")))))
          (rows (rows-of "scan REAL defaults" (sq/sqlite-scan-table db "w"))))
     (and (check "one short row" (fx= (length rows) 1))
          (check "integer defaults above 2^53 read as the nearest reals"
@@ -1043,13 +1073,51 @@
          (check "reserved bytes shrink the usable page" (t-fails? (put-byte fx 20 32) "corrupt cell"))
          (check "zero-byte file has no pages" (fx= (sq/sqlite-page-count (db-of "open empty" (sq/sqlite-open ""))) 0)))))
 
+;; True when value pick of each projected row is value i of the full row beside it.
+(def- column-agrees? ((full (list sv/SqliteRow)) (part (list sv/SqliteRow)) (i i64) (pick i64)) -> bool
+  (cond ((null full) (null part)) ((null part) nil)
+        ((equal (at (vals (car full)) i) (at (vals (car part)) pick)) (column-agrees? (cdr full) (cdr part) i pick))
+        (t nil)))
+
+;; True when scans of the columns {i, last} (read field by field) and of {i, i, i, i, last} (read from the whole decoded
+;; record) agree with the full scan for every column i.
+(def- projections-agree? ((db sq/SqliteDb) (tab str) (cols (list str)) (full (list sv/SqliteRow)) (i i64)) -> bool
+  (if (fx< i 0) t
+    (let* ((c (nth i cols)) (z (nth (fx- (length cols) 1) cols))
+           (scan (lambda ((cs (list str))) -> (list sv/SqliteRow) (rows-of "projection" (sq/sqlite-scan-table-opts db tab (sq/make-sqlitescan -1 cs)))))
+           (two (funcall scan (list c z))) (five (funcall scan (list c c c c z))))
+      (and (column-agrees? full two i 0) (column-agrees? full two (fx- (length cols) 1) 1)
+           (column-agrees? full five i 3) (column-agrees? full five (fx- (length cols) 1) 4)
+           (projections-agree? db tab cols full (fx- i 1))))))
+
+;; projections-agree? for every readable table of a database.
+(def- tables-agree? ((db sq/SqliteDb) (tabs (list str))) -> bool
+  (or (null tabs)
+      (and (match (sq/sqlite-table-columns db (car tabs))
+             ((res/Ok cols) (match (sq/sqlite-scan-table db (car tabs)) ((res/Ok rows) (projections-agree? db (car tabs) cols rows (fx- (length cols) 1))) (_ t)))
+             (_ t))
+           (tables-agree? db (cdr tabs)))))
+
+;; Projections of every fixture table, and of an empty record under a twelve-column table with defaults.
+(def- test-projections ((fx str) (u16 str) (rg str)) -> bool
+  (let* ((wide (db-of "open wide" (sq/sqlite-open (short-row-db fx (cat "CREATE TABLE w(a REAL, b INT DEFAULT 3, c REAL DEFAULT 4, d DEFAULT 'x', "
+                                                                               "e, f, g, h, i, j, k INTEGER PRIMARY KEY, l REAL DEFAULT -1)")))))
+         (row (vals (car (rows-of "scan wide" (sq/sqlite-scan-table wide "w"))))))
+    (and (check "short wide record" (and (fx= (len row) 12) (int? (at row 1) 3) (real? (at row 2) 4.0) (text? (at row 3) "x") (null? (at row 9)) (real? (at row 11) -1.0)))
+         (check "projections agree (short wide record)" (tables-agree? wide (sq/sqlite-tables wide)))
+         (check "projections agree" (every-db? (list fx u16 rg))))))
+
+;; tables-agree? for every database in ds.
+(def- every-db? ((ds (list str))) -> bool
+  (or (null ds) (let ((db (db-of "open" (sq/sqlite-open (car ds))))) (and (tables-agree? db (sq/sqlite-tables db)) (every-db? (cdr ds))))))
+
 ;; Runs every group; prints nothing (the result marker is the return value).
 (def main ((fx str) (wdb str) (wal str) (u16 str) (rg str)) -> str
   (if (and (test-varints) (test-reals) (test-utf16) (test-records) (test-header fx) (test-affinity) (test-ddl) (test-fixture fx)
            (test-wal wdb wal) (test-utf16-db u16) (test-hostile fx) (test-sparse-wal wdb) (test-wal-frame-limit wdb wal)
            (test-review-tables fx rg) (test-overflow-chain rg) (test-hostile-schemas fx) (test-without-rowid-key fx) (test-strict-schema fx)
-           (test-r58-generated-type fx) (test-open-tables fx)
+           (test-r58-generated-type fx) (test-open-tables fx) (test-projections fx u16 rg)
            (test-leaf-5k-stack fx) (test-bounds-wrap-guards) (test-eof-overlong-varint)
-           (test-record-near-end-of-buf) (test-forged-struct-guards) (test-long-text-to-number))
+           (test-record-near-end-of-buf) (test-field-counts 0 0) (test-forged-struct-guards) (test-long-text-to-number))
     "ALL_TESTS_PASSED sqlite"
     "FAIL sqlite"))
