@@ -15,18 +15,9 @@
 ;; Return the playground_core ABI version (4: controller orchestration via pg_step_json step machines).
 (def pg-version () -> i64 4)
 
-;; Write a 32-bit unsigned little-endian integer v to ptr+off.
+;; Store the low 32 bits, converting to the signed range accepted by ffi-write-i32.
 (def- write-u32-le! ((ptr int) (off i64) (v i64)) -> i64 !ffi
-  (ffi-write-u8 ptr off (fxand v 255))
-  (ffi-write-u8 ptr (fx+ off 1) (fxand (fxshr v 8) 255))
-  (ffi-write-u8 ptr (fx+ off 2) (fxand (fxshr v 16) 255))
-  (ffi-write-u8 ptr (fx+ off 3) (fxand (fxshr v 24) 255))
-  0)
-
-;; Write a 64-bit unsigned little-endian non-negative integer v to ptr+off.
-(def- write-u64-le! ((ptr int) (off i64) (v i64)) -> i64 !ffi
-  (write-u32-le! ptr off (fxand v 4294967295))
-  (write-u32-le! ptr (fx+ off 4) (fxand (fxshr v 32) 4294967295))
+  (ffi-write-i32 ptr off (fx- (fxxor (fxand v 4294967295) 2147483648) 2147483648))
   0)
 
 ;; Read bounded raw string from ptr[0..n) with fail-closed null and max-len checks.
@@ -106,17 +97,13 @@
       (add-concept-weights! a1 (ffi-read-str head-ptr tok-len) tok-len grps 0)
       a1)))
 
-;; Stream raw bytes in-ptr[pos..n) updating !f64-vec acc and persisting tokenizer state in st-ptr[0..20)
-;; Layout of st-ptr: [0]=in_tok, [1]=tok_len (0..17), [2]=prev1, [3]=prev2, [4..19]=tok_head[0..15].
+;; Stream bytes into the embedding, using out[4..20) as the bounded token prefix scratch area.
 (def- embed-stream-loop! ((acc !f64-vec) (in-ptr int) (pos i64) (n i64) (st-ptr int)
                           (in-tok i64) (tok-len i64) (prev1 i64) (prev2 i64)
                           (grps (vec (vec str)))) -> !f64-vec !ffi
   (if (fx>= pos n)
-    (progn
-      (ffi-write-u8 st-ptr 0 in-tok)
-      (ffi-write-u8 st-ptr 1 tok-len)
-      (ffi-write-u8 st-ptr 2 prev1)
-      (ffi-write-u8 st-ptr 3 prev2)
+    (if (fx= in-tok 1)
+      (flush-stream-tok! acc (ffi-ptr-add st-ptr 4) tok-len prev1 prev2 grps)
       acc)
     (let* ((raw-b (ffi-read-u8 in-ptr pos))
            (c (if (and (fx>= raw-b 65) (fx<= raw-b 90)) (fx+ raw-b 32) raw-b)))
@@ -131,11 +118,11 @@
                          (progn (ffi-write-u8 st-ptr (fx+ 4 tok-len) c) (fx+ tok-len 1))
                          17)))
              (embed-stream-loop! a1 in-ptr (fx+ pos 1) n st-ptr 1 nlen prev2 c grps))))
-        ((fx= in-tok 1)
-         (let (((a1 !f64-vec) (flush-stream-tok! acc (ffi-ptr-add st-ptr 4) tok-len prev1 prev2 grps)))
-           (embed-stream-loop! a1 in-ptr (fx+ pos 1) n st-ptr 0 0 32 32 grps)))
         (t
-         (embed-stream-loop! acc in-ptr (fx+ pos 1) n st-ptr 0 0 32 32 grps))))))
+         (let (((a1 !f64-vec) (if (fx= in-tok 1)
+                                (flush-stream-tok! acc (ffi-ptr-add st-ptr 4) tok-len prev1 prev2 grps)
+                                acc)))
+           (embed-stream-loop! a1 in-ptr (fx+ pos 1) n st-ptr 0 0 32 32 grps)))))))
 
 ;; Normalize, round to 1e-6, and write 32 IEEE-754 f64 lanes into out[0..256).
 (def- write-norm-vec32! ((acc f64-vec) (inv f64) (zero-fallback bool) (out int) (i i64)) -> i64 !ffi
@@ -148,8 +135,7 @@
       (ffi-write-f64 out (fx* i 8) val)
       (write-norm-vec32! acc inv zero-fallback out (fx+ i 1)))))
 
-;; Exported: compute the deterministic 32-dim L2-normalized embedding of in-ptr[0..in-len) (any length, streamed
-;; with O(1) tokenizer state kept in out[0..20)) into the 256-byte f64 buffer out.
+;; Write the deterministic 32-lane embedding into out with O(1) streaming tokenizer state.
 (def pg-embed-text32 ((in-ptr int) (in-len i64) (out int) (out-cap i64)) -> i64 !ffi
   (cond
     ((or (ffi-ptr-null? out) (fx< out-cap 256) (fx< in-len 0)) -1)
@@ -158,17 +144,10 @@
      (let* ((grps (concept-groups))
             ((v0 !f64-vec) (f64-vec-make 32 0.0))
             ((v1 !f64-vec) (embed-stream-loop! v0 in-ptr 0 in-len out 0 0 32 32 grps))
-            (in-tok (ffi-read-u8 out 0))
-            (tok-len (ffi-read-u8 out 1))
-            (prev1 (ffi-read-u8 out 2))
-            (prev2 (ffi-read-u8 out 3))
-            (v2 (if (fx= in-tok 1)
-                  (flush-stream-tok! v1 (ffi-ptr-add out 4) tok-len prev1 prev2 grps)
-                  v1))
-            (nsq (f64-vec-dot v2 v2))
+            (nsq (f64-vec-dot v1 v1))
             (zfb (f64< nsq 1.0e-12))
             (inv (if zfb 1.0 (f64/ 1.0 (f64sqrt nsq)))))
-       (write-norm-vec32! v2 inv zfb out 0)))))
+       (write-norm-vec32! v1 inv zfb out 0)))))
 
 ;; Fill deterministic payload bytes 'A' + (i % 26) at out[16..48).
 (def- fill-admc-payload! ((out int) (i i64)) -> i64 !ffi
@@ -183,19 +162,13 @@
   (if (or (ffi-ptr-null? out) (fx< cap 68) (fx< kind 0) (fx> kind 255))
     -1
     (progn
-      (ffi-write-u8 out 0 65)
-      (ffi-write-u8 out 1 68)
-      (ffi-write-u8 out 2 77)
-      (ffi-write-u8 out 3 67)
-      (ffi-write-u8 out 4 1)
-      (ffi-write-u8 out 5 kind)
-      (ffi-write-u8 out 6 0)
-      (ffi-write-u8 out 7 0)
-      (write-u32-le! out 8 (fxand group-lo 4294967295))
-      (write-u32-le! out 12 (fxand group-hi 4294967295))
+      (ffi-write-bytes out 4 "ADMC")
+      (write-u32-le! out 4 (fxor 1 (fxshl kind 8)))
+      (write-u32-le! out 8 group-lo)
+      (write-u32-le! out 12 group-hi)
       (fill-admc-payload! out 0)
-      (write-u64-le! out 48 1)
-      (write-u64-le! out 56 1)
+      (ffi-write-u64 out 48 1)
+      (ffi-write-u64 out 56 1)
       (write-u32-le! out 64 (ffi-crc32c out 64))
       68)))
 
@@ -272,20 +245,10 @@
   (let ((b0 (ffi-read-u8 ptr i)))
     (cond
       ((or (fx= b0 32) (and (fx>= b0 9) (fx<= b0 13))) 1)
-      ((and (fx= b0 194) (fx<= (fx+ i 2) n) (fx= (ffi-read-u8 ptr (fx+ i 1)) 160)) 2)
-      ((fx> (fx+ i 3) n) 0)
-      ((and (fx= b0 225) (fx= (ffi-read-u8 ptr (fx+ i 1)) 154) (fx= (ffi-read-u8 ptr (fx+ i 2)) 128)) 3)
-      ((and (fx= b0 227) (fx= (ffi-read-u8 ptr (fx+ i 1)) 128) (fx= (ffi-read-u8 ptr (fx+ i 2)) 128)) 3)
-      ((and (fx= b0 239) (fx= (ffi-read-u8 ptr (fx+ i 1)) 187) (fx= (ffi-read-u8 ptr (fx+ i 2)) 191)) 3)
-      ((fx= b0 226)
-       (let ((b1 (ffi-read-u8 ptr (fx+ i 1))) (b2 (ffi-read-u8 ptr (fx+ i 2))))
-         (cond
-           ((and (fx= b1 128)
-                 (or (and (fx>= b2 128) (fx<= b2 138)) (fx= b2 168) (fx= b2 169) (fx= b2 175)))
-            3)
-           ((and (fx= b1 129) (fx= b2 159)) 3)
-           (t 0))))
-      (t 0))))
+      ((fx< b0 128) 0)
+      (t (ecma-ws-len b0
+                      (if (fx< (fx+ i 1) n) (ffi-read-u8 ptr (fx+ i 1)) 0)
+                      (if (fx< (fx+ i 2) n) (ffi-read-u8 ptr (fx+ i 2)) 0))))))
 
 ;; Advance index past leading ECMAScript Unicode whitespace in linear memory ptr[i..n) without heap allocation.
 (def- trim-ws-lo-ptr ((ptr int) (i i64) (n i64)) -> i64 !ffi
@@ -324,13 +287,10 @@
   (let ((n (write-str-fit out cap msg)))
     (if (fx< n 0) -1 (fx- 0 (fx+ n 100)))))
 
-;; Format oversize UTF-8 byte-limit error for text kind (0..2) and actual byte count n.
-(def- write-oversize-err ((kind i64) (n i64) (out int) (cap i64)) -> i64 !ffi
-  (cond
-    ((fx= kind 0) (write-val-err out cap (cat "Note title exceeds 256 UTF-8 bytes (got " (str n) " B)")))
-    ((or (fx= kind 1) (fx= kind 2))
-     (write-val-err out cap (cat "Note body exceeds 512 UTF-8 bytes (got " (str n) " B)")))
-    (t -1)))
+;; Return the over-limit diagnostic for a title or body.
+(def- text-too-long ((title bool) (limit i64) (n i64)) -> str
+  (cat (if title "Note title exceeds " "Note body exceeds ")
+       (str limit) " UTF-8 bytes (got " (str n) " B)"))
 
 ;; Exported: validate and normalize note text inputs (0=note title, 1=note body, 2=edit body) directly over linear
 ;; memory with zero Alien heap copies; the seal secret is validated on the host and never enters the core.
@@ -338,66 +298,43 @@
   (cond
     ((or (ffi-ptr-null? out) (fx< cap 64) (fx< in-len 0) (fx> in-len 16777216)) -1)
     ((and (fx> in-len 0) (ffi-ptr-null? in-ptr)) -1)
-    ((and (fx> in-len 0) (not (utf8-valid-loop in-ptr 0 in-len))) -1)
-    ((or (fx= kind 0) (fx= kind 1) (fx= kind 2))
-     (let* ((lo (if (fx> in-len 0) (trim-ws-lo-ptr in-ptr 0 in-len) 0))
-            (hi (if (fx> in-len 0) (trim-ws-hi-ptr in-ptr lo in-len) 0))
-            (tlen (fx- hi lo)))
+    ((not (utf8-valid-loop in-ptr 0 in-len)) -1)
+    ((and (fx>= kind 0) (fx<= kind 2))
+     (let* ((lo (trim-ws-lo-ptr in-ptr 0 in-len))
+            (hi (trim-ws-hi-ptr in-ptr lo in-len))
+            (tlen (fx- hi lo))
+            (title (fx= kind 0))
+            (limit (if title 256 512)))
        (cond
-         ((fx= kind 0)
-          (cond
-            ((fx= tlen 0) (write-val-err out cap "Note title cannot be empty"))
-            ((fx> tlen 256) (write-oversize-err 0 tlen out cap))
-            (t (copy-slice-fit! in-ptr lo hi out cap))))
-         ((fx= kind 1)
-          (cond
-            ((fx= tlen 0) (write-str-fit out cap "Offline edit"))
-            ((fx> tlen 512) (write-oversize-err 1 tlen out cap))
-            (t (copy-slice-fit! in-ptr lo hi out cap))))
-         (t
-          (if (fx> tlen 512) (write-oversize-err 2 tlen out cap) (copy-slice-fit! in-ptr lo hi out cap))))))
+         ((fx> tlen limit) (write-val-err out cap (text-too-long title limit tlen)))
+         ((and (fx= tlen 0) title) (write-val-err out cap "Note title cannot be empty"))
+         ((and (fx= tlen 0) (fx= kind 1)) (write-str-fit out cap "Offline edit"))
+         (t (copy-slice-fit! in-ptr lo hi out cap)))))
     (t -1)))
 
-;; Check whether byte b is a UTF-8 continuation byte (0x80..0xBF).
-(def- utf8-cont-p ((b i64)) -> bool
-  (and (fx>= b 128) (fx<= b 191)))
-
-;; Validate RFC 3629 UTF-8 byte sequence at ptr[i..n); returns true iff well-formed UTF-8.
+;; Validate leading and continuation byte ranges, then advance one code point.
 (def- utf8-valid-loop ((ptr int) (i i64) (n i64)) -> bool !ffi
   (if (fx>= i n)
     t
-    (let ((b0 (ffi-read-u8 ptr i)))
+    (let* ((b (ffi-read-u8 ptr i))
+           (width (cond ((fx< b 128) 1) ((fx< b 194) 0) ((fx< b 224) 2)
+                        ((fx< b 240) 3) ((fx<= b 244) 4) (t 0)))
+           (end (fx+ i width)))
       (cond
-        ((fx< b0 128) (utf8-valid-loop ptr (fx+ i 1) n))
-        ((and (fx>= b0 194) (fx<= b0 223))
-         (if (and (fx<= (fx+ i 2) n) (utf8-cont-p (ffi-read-u8 ptr (fx+ i 1))))
-           (utf8-valid-loop ptr (fx+ i 2) n)
-           nil))
-        ((and (fx>= b0 224) (fx<= b0 239))
-         (if (fx> (fx+ i 3) n)
-           nil
-           (let ((b1 (ffi-read-u8 ptr (fx+ i 1))) (b2 (ffi-read-u8 ptr (fx+ i 2))))
-             (if (and (utf8-cont-p b2)
-                      (cond
-                        ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
-                        ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
-                        (t (utf8-cont-p b1))))
-               (utf8-valid-loop ptr (fx+ i 3) n)
-               nil))))
-        ((and (fx>= b0 240) (fx<= b0 244))
-         (if (fx> (fx+ i 4) n)
-           nil
-           (let ((b1 (ffi-read-u8 ptr (fx+ i 1)))
-                 (b2 (ffi-read-u8 ptr (fx+ i 2)))
-                 (b3 (ffi-read-u8 ptr (fx+ i 3))))
-             (if (and (utf8-cont-p b2) (utf8-cont-p b3)
-                      (cond
-                        ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
-                        ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
-                        (t (utf8-cont-p b1))))
-               (utf8-valid-loop ptr (fx+ i 4) n)
-               nil))))
-        (t nil)))))
+        ((or (fx= width 0) (fx> end n)) nil)
+        ((fx= width 1) (utf8-valid-loop ptr end n))
+        (t
+         (let ((lo (cond ((fx= b 224) 160) ((fx= b 240) 144) (t 128)))
+               (hi (cond ((fx= b 237) 159) ((fx= b 244) 143) (t 191)))
+               (second (ffi-read-u8 ptr (fx+ i 1))))
+           (and (fx>= second lo) (fx<= second hi)
+                (utf8-tail-p ptr (fx+ i 2) end)
+                (utf8-valid-loop ptr end n))))))))
+
+;; Check the remaining continuation bytes after the restricted second byte.
+(def- utf8-tail-p ((ptr int) (i i64) (end i64)) -> bool !ffi
+  (or (fx>= i end)
+      (and (fx= (fxand (ffi-read-u8 ptr i) 192) 128) (utf8-tail-p ptr (fx+ i 1) end))))
 
 ;; Parse the JSON object in in-ptr[0..in-len) and write its UI patch (view-str kind obj), or, when step is true, its
 ;; next step (act-str for the "act" plan, else step-str) into out[0..cap); returns the byte length, or -1 on a

@@ -1,0 +1,52 @@
+;;; Inventory and filesystem checks shared by the playground builder and publisher.
+(module bundle_files
+  (export find-root reject-symlink-prefix bundle-assets bundle-modules bundle-files wasm-filename sha256-hex csp-directives)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Locate the nearest ancestor containing marker.
+  (def find-root ((dir (? str)) (marker str)) -> (? str) !fs-ro
+    (cond
+      ((or (null dir) (equal dir "")) nil)
+      ((sh/file-p (sh/path-join dir marker)) dir)
+      (t (let ((parent (sh/dirname dir)))
+           (if (or (equal parent dir) (equal parent "")) nil (find-root parent marker))))))
+
+  ;; Reject an existing symbolic link anywhere along absolute path path.
+  (def reject-symlink-prefix ((path str) (pos i64) (message str)) -> bool !fs-ro
+    (if (fx>= pos (len path))
+      t
+      (let* ((slash (bytes-find-byte path pos 47))
+             (end (if (fx< slash 0) (len path) slash))
+             (prefix (if (fx> end 0) (sub path 0 end) "/")))
+        (if (sh/symlink-p prefix)
+          (error (cat message prefix))
+          (reject-symlink-prefix path (fx+ end 1) message)))))
+
+  ;; Return ordered bundle assets, starting with the generated HTML shell.
+  (def bundle-assets () -> (list str)
+    (list "index.html" "playground.css" "playground_app.mjs" "index.mjs"
+          "worker.mjs" "wasm_bridge.mjs" "opfs_adapter.mjs" "admp_codec.mjs"))
+
+  ;; Return ordered manifest.modules keys. The codec has a separate manifest entry.
+  (def bundle-modules () -> (list str)
+    (list "profile_full" "profile_seal" "playground_core"))
+
+  ;; Resolve the codec's exceptional filename alongside the regular module filenames.
+  (def wasm-filename ((key str)) -> str
+    (if (equal key "codec") "web_codec.wasm" (cat key ".wasm")))
+
+  ;; Return the complete bundle inventory in publication order.
+  (def bundle-files () -> (list str)
+    (append (bundle-assets) (list (wasm-filename "profile_full") (wasm-filename "profile_seal") (wasm-filename "playground_core"))
+            (list (wasm-filename "codec") "playground_manifest.json")))
+
+  ;; Compute the lowercase SHA-256 digest used in the manifest.
+  (def sha256-hex ((raw str)) -> str
+    (s/bytes-to-hex (sha256 raw)))
+
+  ;; Ordered CSP directives shared by the HTML shell and verifier.
+  (def csp-directives () -> (list (pair str str))
+    (list (cons "default-src" "'none'") (cons "script-src" "'self' 'wasm-unsafe-eval'")
+          (cons "style-src" "'self'") (cons "img-src" "'self'") (cons "connect-src" "'self'")
+          (cons "worker-src" "'self'") (cons "base-uri" "'none'") (cons "form-action" "'none'"))))

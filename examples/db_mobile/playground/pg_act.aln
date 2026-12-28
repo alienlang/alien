@@ -67,10 +67,13 @@
   (def- unbusy ((id str)) -> Tok
     (tok "busy" id "off" 1))
 
-  ;; The Panel 3 sync flow: busy sync button, sync, outcome patch, replica refresh, and restore.
+  ;; Wrap a controller method with a busy transition and outcome tokens.
+  (def- busy-call ((id str) (method str) (outcome (list Tok)) (after (list Tok))) -> (list Tok)
+    (append (list (tok "busy" id "" 0) (tok "call" method "" 0)) outcome (cons (unbusy id) after)))
+
+  ;; Refresh sync outcome and replica notes before restoring the button.
   (def- sync-toks () -> (list Tok)
-    (list (tok "busy" "btn-sync-replicas" "" 0) (tok "call" "sync" "" 0) (tok "show" "sync" "latencyMs" 0)
-          (tok "notes" "" "" 0) (unbusy "btn-sync-replicas")))
+    (busy-call "btn-sync-replicas" "sync" (list (tok "show" "sync" "latencyMs" 0) (tok "notes" "" "" 0)) nil))
 
   ;; The post-note-write flow: diverged refresh, then the sync flow unless the offline toggle is checked.
   (def- after-note-toks () -> (list Tok)
@@ -91,18 +94,15 @@
                       (tok "setv" (cat p "-title") "" 0) (tok "setv" (cat p "-body") "" 0))
                 (after-note-toks) (list (unbusy (cat "btn-" p "-submit")))))))
 
-  ;; Seal flows: toggle (patch with the tamper prompt, readback, plain patch on failure), write, and tamper check.
+  ;; Seal flows share busy cleanup, with only the applicable readback and error patch.
   (def- seal-toks ((a str)) -> (list Tok)
     (cond
       ((equal a "seal")
-       (list (tok "busy" "seal-toggle" "" 0) (tok "call" "seal" "" 0) (tok "show" "seal" "" 0) (tok "readback" "" "" 0)
-             (tok "show" "seal0" "" 2) (unbusy "seal-toggle")))
+       (busy-call "seal-toggle" a
+                  (list (tok "show" "seal" "" 0) (tok "readback" "" "" 0) (tok "show" "seal0" "" 2)) nil))
       ((equal a "write")
-       (list (tok "busy" "btn-seal-write" "" 0) (tok "call" "write" "" 0) (tok "show" "sealw" "" 0)
-             (tok "readback" "" "" 0) (unbusy "btn-seal-write")))
-      (t
-       (list (tok "busy" "btn-tamper-test" "" 0) (tok "call" "tamper" "" 0) (tok "show" "tamper" "" 0)
-             (tok "show" "tamper-err" "" 2) (unbusy "btn-tamper-test")))))
+       (busy-call "btn-seal-write" a (list (tok "show" "sealw" "" 0) (tok "readback" "" "" 0)) nil))
+      (t (busy-call "btn-tamper-test" a (list (tok "show" "tamper" "" 0) (tok "show" "tamper-err" "" 2)) nil))))
 
   ;; Return the token script of action a (unknown actions run nothing).
   (def- (script a) ((s a)) -> (list Tok)
@@ -112,8 +112,7 @@
         ((equal act "p2") (search-toks s "p2" "hybrid-input"))
         ((equal act "mode") (list (tok "search" "p2" "" 0)))
         ((equal act "scale")
-         (list (tok "busy" "btn-scale-10k" "" 0) (tok "call" "scale" "" 0) (tok "show" "scale-final" "" 3)
-               (unbusy "btn-scale-10k") (tok "search" "p1" "" 3)))
+         (busy-call "btn-scale-10k" act (list (tok "show" "scale-final" "" 3)) (list (tok "search" "p1" "" 3))))
         ((equal act "add") (add-toks (jstr s "x")))
         ((equal act "edit") (cons (tok "note" "" "" 0) (cons (tok "call" "edit" "" 0) (after-note-toks))))
         ((equal act "sync") (sync-toks))
@@ -123,8 +122,7 @@
                (tok "notes" "" "Diverged (Reset)" 0) (unbusy "btn-reset-playground")))
         ((or (equal act "seal") (equal act "write") (equal act "tamper")) (seal-toks act))
         ((equal act "bench")
-         (list (tok "busy" "btn-run-bench" "" 0) (tok "call" "bench" "" 0) (tok "show" "tel" "rrfMs" 0)
-               (unbusy "btn-run-bench")))
+         (busy-call "btn-run-bench" act (list (tok "show" "tel" "rrfMs" 0)) nil))
         ((equal act "boot")
          (list (tok "call" "boot" "" 0) (tok "show" "seal0" "" 0) (tok "search" "p1" "" 0) (tok "search" "p2" "" 0)
                (tok "notes" "" "Ready to Sync" 0) (tok "show" "boot" "" 0)))
@@ -139,27 +137,15 @@
         ((fx= g 3) (not (or (act-err x) (act-cnc x))))
         (t (not (act-err x))))))
 
-  ;; Return the byte length of an ECMAScript whitespace sequence at s[i..n), or 0.
-  (def- ws-len ((s str) (i i64) (n i64)) -> i64
-    (let ((b0 (byte s i))
-          (b1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0))
-          (b2 (if (fx< (fx+ i 2) n) (byte s (fx+ i 2)) 0)))
-      (cond
-        ((or (fx= b0 32) (and (fx>= b0 9) (fx<= b0 13))) 1)
-        ((and (fx= b0 194) (fx= b1 160)) 2)
-        ((or (and (fx= b0 225) (fx= b1 154) (fx= b2 128)) (and (fx= b0 227) (fx= b1 128) (fx= b2 128))
-             (and (fx= b0 239) (fx= b1 187) (fx= b2 191)) (and (fx= b0 226) (fx= b1 129) (fx= b2 159))
-             (and (fx= b0 226) (fx= b1 128)
-                  (or (and (fx>= b2 128) (fx<= b2 138)) (fx= b2 168) (fx= b2 169) (fx= b2 175))))
-         3)
-        (t 0))))
-
   ;; True when s[i..) holds only ECMAScript whitespace (JS `!s.trim()`).
   (def- blank-from ((s str) (i i64)) -> bool
-    (cond
-      ((fx>= i (len s)) t)
-      ((fx= (ws-len s i (len s)) 0) nil)
-      (t (blank-from s (fx+ i (ws-len s i (len s)))))))
+    (let ((n (len s)))
+      (if (fx>= i n)
+        t
+        (let ((w (ecma-ws-len (byte s i)
+                              (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)
+                              (if (fx< (fx+ i 2) n) (byte s (fx+ i 2)) 0))))
+          (and (fx> w 0) (blank-from s (fx+ i w)))))))
 
   ;; Serialize a busy patch request for button id: busy label on, or restored (with the controller snapshot, and
   ;; the scale label kept after a completed scale).
@@ -242,7 +228,7 @@
         ((fx= j 0) (act-go (act-with-j x 1) (step-op "note" (list (kt "w" w) (kt "i" (jstr s "y"))))))
         ((and (fx= j 1) (not (mapp r))) (step-fin nil))
         ((and (fx= j 1) (not (int-in r "pk" (fx- 0 (fx+ (max-fix) 1)) (max-fix))))
-         (step-go 99 nil (fail-op "bad-argument" "note pk outside the i61 fixnum range")))
+         (fail-step "bad-argument" "note pk outside the i61 fixnum range"))
         ((fx= j 1)
          (act-go (act-with-j (act-with-b (act-with-pk x (jn r "pk" 0)) (jstr r "body")) 2) (step-op "time" nil)))
         (t
@@ -277,7 +263,7 @@
       (cond
         ((fx> end 0)
          (act-go (act-with-bz x (sub bz (fx+ end 1) (len bz))) (step-op "enable" (list (kt "id" (sub bz 1 end))))))
-        ((act-err x) (step-go 99 nil (rethrow)))
+        ((act-err x) (rethrow-step))
         (t (step-fin nil)))))
 
   ;; Run one active token tk of script toks.
@@ -299,7 +285,7 @@
         ((equal k "readback") (act-run s toks (act-next x) r))
         ((equal k "read") (read-tok s toks tk x r))
         ((equal k "note") (note-tok s toks x r))
-        (t (step-go 99 nil (fail-op "protocol-error" (cat "unknown act token " k)))))))
+        (t (fail-step "protocol-error" (cat "unknown act token " k))))))
 
   ;; Run script toks from act state x: skip gated-off tokens, emit the next op, or finish (rethrowing a failure).
   (def- (act-run a b) ((s a) (toks (list Tok)) (x Act) (r b)) -> str

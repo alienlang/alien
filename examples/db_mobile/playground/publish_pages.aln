@@ -7,7 +7,10 @@
 
 (import cli :as cli)
 (import json :as json)
+(import binfmt_wire :as bin)
+(import result :as res)
 (import sh :as sh)
+(import bundle_files)
 (import str :as s)
 
 ;; Declare CLI flags for the GitHub Pages publisher and verifier.
@@ -16,43 +19,9 @@
         (list "check-only" 'flag "" nil "Verify an existing output directory without rebuilding")
         (list "help" 'flag "-h" nil "Show usage")))
 
-;; Locate Alien checkout root containing examples/db_mobile/playground/build_playground.aln.
-(def- find-root ((dir (? str))) -> (? str) !fs-ro
-  (cond
-    ((or (null dir) (equal dir "")) nil)
-    ((sh/file-p (sh/path-join dir "examples/db_mobile/playground/build_playground.aln")) dir)
-    (t (let ((p (sh/dirname dir)))
-         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
-
 ;; Abort with a clear message when condition ok is false.
 (def- need ((ok bool) (msg str)) -> bool
   (if ok t (error (cat "db_mobile publish_pages: " msg))))
-
-;; Return the exact 8 required offline static text asset filenames.
-(def- required-assets () -> (list str)
-  (list "index.html" "playground.css" "playground_app.mjs" "index.mjs"
-        "worker.mjs" "wasm_bridge.mjs" "opfs_adapter.mjs" "admp_codec.mjs"))
-
-;; Return the exact 3 required module key -> filename pairs.
-(def- required-modules () -> (list (pair str str))
-  (list (cons "profile_full" "profile_full.wasm")
-        (cons "profile_seal" "profile_seal.wasm")
-        (cons "playground_core" "playground_core.wasm")))
-
-;; Return the exact 13 filenames permitted inside the deployed bundle directory.
-(def- expected-inventory () -> (list str)
-  (list "index.html" "playground.css" "playground_app.mjs" "index.mjs"
-        "worker.mjs" "wasm_bridge.mjs" "opfs_adapter.mjs" "admp_codec.mjs"
-        "profile_full.wasm" "profile_seal.wasm" "playground_core.wasm" "web_codec.wasm"
-        "playground_manifest.json"))
-
-;; Compute lowercase hex SHA-256 digest of raw bytes.
-(def- sha256-hex ((raw str)) -> str
-  (s/bytes-to-hex (sha256 raw)))
-
-;; Convert ASCII uppercase characters in src to lowercase via native bytes-ascii-downcase.
-(def- ascii-lower ((src str)) -> str
-  (bytes-ascii-downcase src))
 
 ;; Check whether byte c matches [a-z0-9_.-].
 (def- safe-fname-byte-p ((c i64)) -> bool
@@ -81,24 +50,11 @@
     ((equal x (car xs)) t)
     (t (str-member-p x (cdr xs)))))
 
-;; Walk every prefix of absolute path p[pos..n) and reject any existing symlink component.
-(def- reject-symlink-prefix-loop ((p str) (pos i64) (n i64)) -> bool !fs-ro
-  (if (fx>= pos n)
-    t
-    (let* ((sl (bytes-find-byte p pos 47))
-           (end (if (fx< sl 0) n sl))
-           (nxt (if (fx< sl 0) n (fx+ sl 1)))
-           (pref (if (fx> end 0) (sub p 0 end) "/"))
-           (st (sys-lstat pref)))
-      (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))
-        (error (cat "db_mobile publish_pages: symlink component forbidden in path: " pref))
-        (reject-symlink-prefix-loop p nxt n)))))
-
 ;; Verify output directory exists as a regular non-symlink directory with no symlinked ancestors.
 (def- verify-out-dir ((raw-out str)) -> str !fs-ro
   (let ((abs-out (sh/abs-path raw-out)))
     (need (and (stringp abs-out) (fx> (len abs-out) 1)) (cat "invalid output directory: " raw-out))
-    (reject-symlink-prefix-loop abs-out 1 (len abs-out))
+    (reject-symlink-prefix abs-out 1 "db_mobile publish_pages: symlink component forbidden in path: ")
     (let ((st (sys-lstat abs-out)))
       (need (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384))
             (cat "output path is missing or not a regular directory: " abs-out)))
@@ -110,7 +66,7 @@
     (need (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))
           (cat "missing, symlinked, or non-regular file: " label))))
 
-;; Verify every non-dot entry in sys-readdir matches ^[a-z0-9_.-]+$, is in expected-inventory, and is S_IFREG.
+;; Verify every non-dot entry in sys-readdir matches ^[a-z0-9_.-]+$, is in bundle-files, and is S_IFREG.
 (def- check-dir-entries-loop ((out-dir str) (ents (list str)) (exp (list str)) (cnt i64)) -> i64 !fs-ro
   (if (null ents)
     cnt
@@ -134,7 +90,7 @@
 ;; Enforce exact 13-file directory inventory with zero stray files, zero subdirs, and zero symlinks.
 (def- verify-exact-inventory ((out-dir str)) -> bool !fs-ro
   (let* ((ents (sys-readdir out-dir))
-         (exp (expected-inventory)))
+         (exp (bundle-files)))
     (need (not (null ents)) (cat "cannot read directory: " out-dir))
     (let ((n (check-dir-entries-loop out-dir ents exp 0)))
       (check-all-expected-present ents exp)
@@ -157,58 +113,55 @@
 (def- lower-alpha-p ((c i64)) -> bool
   (and (fx>= c 97) (fx<= c 122)))
 
-;; Collapse runs of ASCII whitespace in s[i..n) into single spaces via linear !strbuf, trimming ends.
-(def- norm-ws-loop ((s str) (i i64) (n i64) (in-ws bool) (sb !strbuf)) -> str
-  (if (fx>= i n)
-    (s/trim (strbuf-to-str sb))
+;; Collapse ASCII whitespace runs, including VT and FF only for CSS.
+(def- collapse-ws-loop ((s str) (i i64) (css bool) (in-ws bool) (sb !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str sb)
     (let ((c (byte s i)))
-      (if (ws-byte-p c)
-        (norm-ws-loop s (fx+ i 1) n t (if in-ws sb (strbuf-push-byte! sb 32)))
-        (norm-ws-loop s (fx+ i 1) n nil (strbuf-push-byte! sb c))))))
+      (if (or (ws-byte-p c) (and css (or (fx= c 11) (fx= c 12))))
+        (collapse-ws-loop s (fx+ i 1) css t (if in-ws sb (strbuf-push-byte! sb 32)))
+        (collapse-ws-loop s (fx+ i 1) css nil (strbuf-push-byte! sb c))))))
 
-;; Normalize internal whitespace in s.
+;; Normalize internal CSP whitespace and trim both ends.
 (def- norm-ws ((s str)) -> str
-  (let ((t0 (s/trim s)))
-    (norm-ws-loop t0 0 (len t0) nil (strbuf-new (len t0)))))
+  (let ((trimmed (s/trim s)))
+    (s/trim (collapse-ws-loop trimmed 0 nil nil (strbuf-new (len trimmed))))))
 
 ;; Extract an HTML attribute value (quoted with " or ') from tag string tag-raw using lowercased tag-lo, or "".
 (def- extract-html-attr ((tag-raw str) (tag-lo str) (attr-name str)) -> str
   (let* ((needle (cat " " attr-name "="))
-         (idx (string-find tag-lo needle 0)))
-    (if (fx< idx 0)
+         (idx (string-find tag-lo needle 0))
+         (start (fx+ idx (len needle))))
+    (if (or (fx< idx 0) (fx>= start (len tag-raw)))
       ""
-      (let ((val-start (fx+ idx (len needle))))
-        (if (fx>= val-start (len tag-raw))
-          ""
-          (let ((q (byte tag-raw val-start)))
-            (if (or (fx= q 34) (fx= q 39))
-              (let ((close-i (bytes-find-byte tag-raw (fx+ val-start 1) q)))
-                (if (fx< close-i 0) "" (sub tag-raw (fx+ val-start 1) close-i)))
-              "")))))))
+      (let* ((q (byte tag-raw start))
+             (end (if (or (fx= q 34) (fx= q 39)) (bytes-find-byte tag-raw (fx+ start 1) q) -1)))
+        (if (fx< end 0) "" (sub tag-raw (fx+ start 1) end))))))
 
 ;; Find closing '>' of an HTML tag starting at pos, ignoring '>' inside single- or double-quoted attributes.
-(def- find-tag-end ((s str) (i i64) (n i64) (quote i64)) -> i64
+(def- find-tag-end ((s str) (i i64) (n i64)) -> i64
   (if (fx>= i n)
     -1
     (let ((c (byte s i)))
       (cond
-        ((fx> quote 0) (find-tag-end s (fx+ i 1) n (if (fx= c quote) 0 quote)))
         ((fx= c 62) i)
-        ((or (fx= c 34) (fx= c 39)) (find-tag-end s (fx+ i 1) n c))
-        (t (find-tag-end s (fx+ i 1) n 0))))))
+        ((or (fx= c 34) (fx= c 39))
+         (let ((end (bytes-find-byte s (fx+ i 1) c)))
+           (if (fx< end 0) -1 (find-tag-end s (fx+ end 1) n))))
+        (t (find-tag-end s (fx+ i 1) n))))))
 
 ;; Collect all <meta ...> CSP content values from html into acc.
 (def- find-csp-metas-loop ((html str) (lo str) (pos i64) (acc (list str))) -> (list str)
   (let ((m (string-find lo "<meta" pos)))
     (if (fx< m 0)
       acc
-      (let ((gt (find-tag-end lo (fx+ m 5) (len lo) 0)))
+      (let ((gt (find-tag-end lo (fx+ m 5) (len lo))))
         (if (fx< gt 0)
           (error "db_mobile publish_pages: unclosed <meta> tag in index.html")
           (let* ((tag-raw (sub html m (fx+ gt 1)))
                  (tag-lo (sub lo m (fx+ gt 1)))
                  (heq (extract-html-attr tag-raw tag-lo "http-equiv"))
-                 (acc2 (if (equal (ascii-lower (s/trim heq)) "content-security-policy")
+                 (acc2 (if (equal (bytes-ascii-downcase (s/trim heq)) "content-security-policy")
                          (let ((cv (extract-html-attr tag-raw tag-lo "content")))
                            (need (fx> (len (s/trim cv)) 0)
                                  "CSP <meta> tag missing non-empty content attribute")
@@ -225,7 +178,7 @@
         (parse-csp-directives (cdr parts) acc)
         (let* ((sp (bytes-find-byte item 0 32))
                (_ok (need (fx> sp 0) (cat "malformed CSP directive: " item)))
-               (dname (ascii-lower (sub item 0 sp)))
+               (dname (bytes-ascii-downcase (sub item 0 sp)))
                (dval (s/trim (sub item (fx+ sp 1) (len item)))))
           (need (not (has acc dname)) (cat "duplicate CSP directive: " dname))
           (parse-csp-directives (cdr parts) (put acc dname dval)))))))
@@ -233,10 +186,6 @@
 ;; Check whether byte c separates HTML5 tag/attribute tokens (ASCII whitespace or '/').
 (def- attr-sep-p ((c i64)) -> bool
   (or (ws-byte-p c) (fx= c 47)))
-
-;; Advance index past HTML5 attribute separators (ASCII whitespace and '/').
-(def- skip-attr-seps ((s str) (i i64) (n i64)) -> i64
-  (if (and (fx< i n) (attr-sep-p (byte s i))) (skip-attr-seps s (fx+ i 1) n) i))
 
 ;; Advance index past an HTML5 attribute name (stops at separator, '=', '"', or '\'').
 (def- skip-attr-name ((s str) (i i64) (n i64)) -> i64
@@ -248,7 +197,7 @@
 
 ;; Advance index past an HTML5 attribute value (quoted or unquoted), returning the next attribute boundary.
 (def- skip-attr-val ((s str) (i i64) (n i64)) -> i64
-  (let ((j (skip-ws s i n)))
+  (let ((j (skip-ws s i n nil)))
     (if (fx>= j n)
       n
       (let ((q (byte s j)))
@@ -260,12 +209,12 @@
 ;; Scan attributes in tag-lo[i..n) for forbidden inline event handlers (on[a-z]+=) or style= attributes,
 ;; honoring HTML5 quote-adjacent and slash-separated attribute boundaries.
 (def- check-tag-attrs-loop ((tag-lo str) (i i64) (n i64)) -> bool
-  (let ((j (skip-attr-seps tag-lo i n)))
+  (let ((j (skip-ws tag-lo i n t)))
     (if (fx>= j n)
       t
       (let* ((ne (skip-attr-name tag-lo j n))
              (name (sub tag-lo j ne))
-             (k (skip-ws tag-lo ne n))
+             (k (skip-ws tag-lo ne n nil))
              (has-eq (and (fx< k n) (fx= (byte tag-lo k) 61))))
         (if has-eq
           (progn
@@ -277,9 +226,11 @@
             (check-tag-attrs-loop tag-lo (skip-attr-val tag-lo (fx+ k 1) n) n))
           (check-tag-attrs-loop tag-lo (if (fx> ne j) ne (fx+ j 1)) n))))))
 
-;; Advance index past ASCII whitespace bytes.
-(def- skip-ws ((s str) (i i64) (n i64)) -> i64
-  (if (and (fx< i n) (ws-byte-p (byte s i))) (skip-ws s (fx+ i 1) n) i))
+;; Skip ASCII whitespace, including '/' when scanning between attributes.
+(def- skip-ws ((s str) (i i64) (n i64) (attr bool)) -> i64
+  (if (and (fx< i n) (if attr (attr-sep-p (byte s i)) (ws-byte-p (byte s i))))
+    (skip-ws s (fx+ i 1) n attr)
+    i))
 
 ;; Advance index past ASCII lowercase letters [a-z].
 (def- skip-alpha ((s str) (i i64) (n i64)) -> i64
@@ -296,7 +247,7 @@
            (error "db_mobile publish_pages: unclosed HTML comment in index.html")
            (verify-html-tags-loop lo (fx+ ce 3)))))
       (t
-       (let ((gt (find-tag-end lo (fx+ lt 1) (len lo) 0)))
+       (let ((gt (find-tag-end lo (fx+ lt 1) (len lo))))
          (if (fx< gt 0)
            (error "db_mobile publish_pages: unclosed HTML tag in index.html")
            (let* ((tag (sub lo lt gt))
@@ -312,7 +263,7 @@
       (progn
         (need (fx>= count 1) "index.html must contain at least one local <script> tag")
         t)
-      (let* ((gt (find-tag-end lo (fx+ sc 7) (len lo) 0))
+      (let* ((gt (find-tag-end lo (fx+ sc 7) (len lo)))
              (_ok1 (need (fx> gt sc) "unclosed <script> opening tag"))
              (tag-raw (sub html sc (fx+ gt 1)))
              (tag-lo (sub lo sc (fx+ gt 1)))
@@ -326,147 +277,105 @@
         (need (equal body "") "inline <script> body forbidden under strict CSP")
         (verify-scripts-loop html lo (fx+ end-sc 9) (fx+ count 1))))))
 
-;; Quote- and tag-aware linear-time removal of HTML <!-- ... --> comments (preserves <!-- inside quoted attrs).
-(def- strip-html-comments-loop ((s str) (i i64) (n i64) (in-tag bool) (q i64) (sb any)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let ((c (byte s i)))
+;; Remove comments outside HTML tags or CSS strings, keeping a separator for each.
+(def- strip-comments ((s str) (css bool) (start str) (end str) (i i64) (in-tag bool)
+                      (quote i64) (out !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str out)
+    (let* ((c (byte s i))
+           (escaped (and css (fx= c 92) (fx< (fx+ i 1) (len s))))
+           (quoted (not (fx= quote 0))))
       (cond
-        ((not (fx= q 0))
-         (strip-html-comments-loop s (fx+ i 1) n in-tag (if (fx= c q) 0 q) (strbuf-push-byte! sb c)))
-        (in-tag
-         (cond
-           ((or (fx= c 34) (fx= c 39))
-            (strip-html-comments-loop s (fx+ i 1) n t c (strbuf-push-byte! sb c)))
-           ((fx= c 62)
-            (strip-html-comments-loop s (fx+ i 1) n nil 0 (strbuf-push-byte! sb c)))
-           (t (strip-html-comments-loop s (fx+ i 1) n t 0 (strbuf-push-byte! sb c)))))
-        ((and (fx<= (fx+ i 4) n) (string-eq-at s i "<!--"))
-         (let ((en (string-find s "-->" (fx+ i 4))))
-           (need (fx>= en 0) "unclosed HTML comment")
-           (strip-html-comments-loop s (fx+ en 3) n nil 0 (strbuf-push-byte! sb 32))))
-        ((fx= c 60)
-         (strip-html-comments-loop s (fx+ i 1) n t 0 (strbuf-push-byte! sb c)))
-        (t (strip-html-comments-loop s (fx+ i 1) n nil 0 (strbuf-push-byte! sb c)))))))
+        (escaped
+         (strip-comments s css start end (fx+ i 2) in-tag quote (strbuf-push-str! out (sub s i (fx+ i 2)))))
+        ((and (not quoted) (not in-tag) (string-eq-at s i start))
+         (let ((close (string-find s end (fx+ i (len start)))))
+           (need (fx>= close 0) (if css "unclosed CSS comment" "unclosed HTML comment"))
+           (strip-comments s css start end (fx+ close (len end)) nil 0 (strbuf-push-byte! out 32))))
+        (t
+         (let ((next-tag
+                 (cond
+                   ((or css quoted) in-tag)
+                   (in-tag (not (fx= c 62)))
+                   (t (fx= c 60))))
+               (next-quote (cond
+                             (quoted (if (fx= c quote) 0 quote))
+                             ((and (or css in-tag) (or (fx= c 34) (fx= c 39))) c)
+                             (t 0))))
+           (strip-comments s css start end (fx+ i 1) next-tag next-quote (strbuf-push-byte! out c))))))))
 
-;; Strip HTML <!-- ... --> comments outside tag attribute quotes in linear time, failing closed if unclosed.
-(def- strip-html-comments ((html str)) -> str
-  (strip-html-comments-loop html 0 (len html) nil 0 (strbuf-new (len html))))
-
-;; Quote- and escape-aware linear-time removal of CSS /* ... */ comments (preserves /* inside CSS strings).
-(def- strip-css-comments-loop ((s str) (i i64) (n i64) (q i64) (sb any)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let ((c (byte s i)))
-      (cond
-        ((not (fx= q 0))
-         (cond
-           ((and (fx= c 92) (fx< (fx+ i 1) n))
-            (let* ((s1 (strbuf-push-byte! sb c))
-                   (s2 (strbuf-push-byte! s1 (byte s (fx+ i 1)))))
-              (strip-css-comments-loop s (fx+ i 2) n q s2)))
-           ((fx= c q)
-            (strip-css-comments-loop s (fx+ i 1) n 0 (strbuf-push-byte! sb c)))
-           (t (strip-css-comments-loop s (fx+ i 1) n q (strbuf-push-byte! sb c)))))
-        ((and (fx<= (fx+ i 2) n) (fx= c 47) (fx= (byte s (fx+ i 1)) 42))
-         (let ((en (string-find s "*/" (fx+ i 2))))
-           (need (fx>= en 0) "unclosed CSS comment")
-           (strip-css-comments-loop s (fx+ en 2) n 0 (strbuf-push-byte! sb 32))))
-        ((and (fx= c 92) (fx< (fx+ i 1) n))
-         (let* ((s1 (strbuf-push-byte! sb c))
-                (s2 (strbuf-push-byte! s1 (byte s (fx+ i 1)))))
-           (strip-css-comments-loop s (fx+ i 2) n 0 s2)))
-        ((or (fx= c 34) (fx= c 39))
-         (strip-css-comments-loop s (fx+ i 1) n c (strbuf-push-byte! sb c)))
-        (t (strip-css-comments-loop s (fx+ i 1) n 0 (strbuf-push-byte! sb c)))))))
-
-;; Strip CSS /* ... */ comments outside string literals in linear time, failing closed if unclosed.
-(def- strip-css-comments ((css str)) -> str
-  (strip-css-comments-loop css 0 (len css) 0 (strbuf-new (len css))))
+;; Enforce each expected CSP directive in order, preserving the diagnostic for the first mismatch.
+(def- verify-directives ((actual (map str str)) (expected (list (pair str str)))) -> bool
+  (if (null expected)
+    t
+    (let* ((d (car expected))
+           (key (car d))
+           (value (cdr d)))
+      (need (equal (get-or actual key "") value) (cat "CSP " key " must be " value))
+      (verify-directives actual (cdr expected)))))
 
 ;; Parse and validate exact <meta http-equiv="Content-Security-Policy" content="..."> and HTML hygiene.
-(def- verify-csp ((html str)) -> bool
-  (let* ((clean (strip-html-comments html))
-         (lo (ascii-lower clean))
-         (metas (find-csp-metas-loop clean lo 0 nil)))
+(def- verify-csp ((clean str) (lo str)) -> bool
+  (let ((metas (find-csp-metas-loop clean lo 0 nil)))
     (need (fx= (len metas) 1) "index.html must contain exactly one Content-Security-Policy <meta> tag")
     (let* ((csp-raw (car metas))
-           (csp-lo (ascii-lower csp-raw)))
+           (csp-lo (bytes-ascii-downcase csp-raw)))
       (reject-needles csp-lo (list "'unsafe-inline'" "'unsafe-eval'" "*" "blob:" "data:") "index.html CSP")
       (let ((dirs (parse-csp-directives (s/split-str csp-raw ";") (make-map))))
         (need (not (has dirs "frame-ancestors"))
               "frame-ancestors is ignored in <meta> CSP (enforce via HTTP header only)")
         (need (fx= (len (map-keys dirs)) 8) "unexpected CSP directive count in index.html")
-        (need (equal (get-or dirs "default-src" "") "'none'") "CSP default-src must be 'none'")
-        (need (equal (get-or dirs "script-src" "") "'self' 'wasm-unsafe-eval'")
-              "CSP script-src must be 'self' 'wasm-unsafe-eval'")
-        (need (equal (get-or dirs "style-src" "") "'self'") "CSP style-src must be 'self'")
-        (need (equal (get-or dirs "img-src" "") "'self'") "CSP img-src must be 'self'")
-        (need (equal (get-or dirs "connect-src" "") "'self'") "CSP connect-src must be 'self'")
-        (need (equal (get-or dirs "worker-src" "") "'self'") "CSP worker-src must be 'self'")
-        (need (equal (get-or dirs "base-uri" "") "'none'") "CSP base-uri must be 'none'")
-        (need (equal (get-or dirs "form-action" "") "'none'") "CSP form-action must be 'none'")
+        (verify-directives dirs
+          (list (cons "default-src" "'none'") (cons "script-src" "'self' 'wasm-unsafe-eval'")
+                (cons "style-src" "'self'") (cons "img-src" "'self'") (cons "connect-src" "'self'")
+                (cons "worker-src" "'self'") (cons "base-uri" "'none'") (cons "form-action" "'none'")))
         (need (not (s/contains lo "<style")) "inline <style> tag forbidden under strict CSP")
         (verify-html-tags-loop lo 0)
         (verify-scripts-loop clean lo 0 0)
         t))))
 
-;; Collapse runs of ASCII whitespace in s into single spaces for whitespace-tolerant CSS contract matching.
-(def- collapse-ws-loop ((s str) (i i64) (n i64) (in-ws bool) (sb any)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let ((c (byte s i)))
-      (if (or (fx= c 32) (and (fx>= c 9) (fx<= c 13)))
-        (if in-ws
-          (collapse-ws-loop s (fx+ i 1) n t sb)
-          (collapse-ws-loop s (fx+ i 1) n t (strbuf-push-byte! sb 32)))
-        (collapse-ws-loop s (fx+ i 1) n nil (strbuf-push-byte! sb c))))))
-
-;; Normalize ASCII whitespace runs to single spaces in s.
+;; Normalize CSS whitespace while retaining spaces at the endpoints.
 (def- collapse-ws ((s str)) -> str
-  (collapse-ws-loop s 0 (len s) nil (strbuf-new (len s))))
+  (collapse-ws-loop s 0 t nil (strbuf-new (len s))))
 
 ;; Extract CSS declaration block for selector sel followed immediately by '{' in normalized CSS, or "".
 (def- extract-css-block ((css str) (sel str)) -> str
-  (let ((p1 (string-find css (cat sel " {") 0))
-        (p2 (string-find css (cat sel "{") 0)))
-    (let ((p (cond ((and (fx>= p1 0) (fx>= p2 0)) (if (fx< p1 p2) p1 p2)) ((fx>= p1 0) p1) (t p2))))
-      (if (fx< p 0)
-        ""
-        (let ((ob (bytes-find-byte css (fx+ p (len sel)) 123)))
-          (if (fx< ob 0)
-            ""
-            (let ((cb (bytes-find-byte css (fx+ ob 1) 125)))
-              (if (fx< cb 0) "" (sub css (fx+ ob 1) cb)))))))))
+  (let* ((a (string-find css (cat sel " {") 0))
+         (b (string-find css (cat sel "{") 0))
+         (p (cond ((fx< a 0) b) ((fx< b 0) a) (t (if (fx< a b) a b)))))
+    (if (fx< p 0)
+      ""
+      (let* ((open (bytes-find-byte css (fx+ p (len sel)) 123))
+             (close (bytes-find-byte css (fx+ open 1) 125)))
+        (if (fx< close 0) "" (sub css (fx+ open 1) close))))))
 
-;; Verify playground.css responsive, accessibility, and iOS Safari layout contracts (comment-stripped, non-vacuous).
+;; Read one required rule while preserving selector-specific errors.
+(def- need-css-block ((css str) (selector str)) -> str
+  (let ((block (extract-css-block css selector)))
+    (need (not (equal block "")) (cat "playground.css missing " selector " rule block"))
+    block))
+
+;; Find either accepted spelling of a normalized property and value.
+(def- css-decl-p ((block str) (property str) (value str)) -> bool
+  (or (s/contains block (cat property ": " value)) (s/contains block (cat property ":" value))))
+
+;; Verify CSS responsive, touch-target, and accessibility contracts in order.
 (def- verify-css-contracts ((css str)) -> bool
-  (let* ((cc (collapse-ws (strip-css-comments css)))
-         (hid (extract-css-block cc "[hidden]"))
-         (mini (extract-css-block cc ".btn-mini"))
-         (inp (extract-css-block cc ".text-input"))
-         (tv (extract-css-block cc ".tele-val"))
-         (hb (extract-css-block cc "html, body")))
-    (need (not (equal hid "")) "playground.css missing [hidden] rule block")
-    (need (or (s/contains hid "display: none !important")
-              (s/contains hid "display:none !important")
-              (s/contains hid "display:none!important"))
+  (let* ((clean (collapse-ws (strip-comments css t "/*" "*/" 0 nil 0 (strbuf-new (len css)))))
+         (hidden (need-css-block clean "[hidden]")))
+    (need (or (css-decl-p hidden "display" "none !important") (s/contains hidden "display:none!important"))
           "playground.css must enforce [hidden] { display: none !important; }")
-    (need (not (equal mini "")) "playground.css missing .btn-mini rule block")
-    (need (or (s/contains mini "min-height: 44px") (s/contains mini "min-height:44px"))
+    (need (css-decl-p (need-css-block clean ".btn-mini") "min-height" "44px")
           "playground.css .btn-mini must have min-height: 44px")
-    (need (not (equal inp "")) "playground.css missing .text-input rule block")
-    (need (or (s/contains inp "font-size: 16px") (s/contains inp "font-size:16px"))
+    (need (css-decl-p (need-css-block clean ".text-input") "font-size" "16px")
           "playground.css .text-input must use font-size: 16px")
-    (need (not (equal tv "")) "playground.css missing .tele-val rule block")
-    (need (or (s/contains tv "overflow-wrap: anywhere") (s/contains tv "overflow-wrap:anywhere"))
-          "playground.css .tele-val must wrap with overflow-wrap: anywhere")
-    (need (and (not (s/contains tv "white-space: nowrap")) (not (s/contains tv "white-space:nowrap")))
-          "playground.css .tele-val must not use nowrap clipping")
-    (need (not (equal hb "")) "playground.css missing html, body rule block")
-    (need (and (not (s/contains hb "overflow-x: hidden")) (not (s/contains hb "overflow-x:hidden")))
-          "playground.css html, body must not hide horizontal overflow")
-    t))
+    (let ((value (need-css-block clean ".tele-val")))
+      (need (css-decl-p value "overflow-wrap" "anywhere")
+            "playground.css .tele-val must wrap with overflow-wrap: anywhere")
+      (need (not (css-decl-p value "white-space" "nowrap"))
+            "playground.css .tele-val must not use nowrap clipping"))
+    (need (not (css-decl-p (need-css-block clean "html, body") "overflow-x" "hidden"))
+          "playground.css html, body must not hide horizontal overflow")))
 
 ;; Reject UTF-8 em dash (U+2014 = 0xE2 0x80 0x94) inside raw text asset.
 (def- verify-no-em-dash ((fname str) (raw str)) -> bool
@@ -484,7 +393,7 @@
 ;; createElementNS, never fetched; first or last line included) is exempted before case-folding; indented,
 ;; re-cased, or second copies are scanned.
 (def- verify-text-offline ((fname str) (raw str)) -> bool
-  (let ((lo (ascii-lower (if (equal fname "playground_app.mjs")
+  (let ((lo (bytes-ascii-downcase (if (equal fname "playground_app.mjs")
                            (drop-first (cat "\n" raw "\n") "\nconst SVG_NS = 'http://www.w3.org/2000/svg';\n" "\n")
                            raw))))
     (reject-needles lo
@@ -496,9 +405,9 @@
       t)
     (cond
       ((equal fname "index.html")
-       (verify-csp raw)
-       (let* ((clean (strip-html-comments raw))
-              (clo (ascii-lower clean)))
+       (let* ((clean (strip-comments raw nil "<!--" "-->" 0 nil 0 (strbuf-new (len raw))))
+              (clo (bytes-ascii-downcase clean)))
+         (verify-csp clean clo)
          (need (s/contains clo "<noscript>") "index.html must include a <noscript> notice")
          (need (and (s/contains clo "id=\"pg-top\"") (s/contains clo "id=\"pg-main\""))
                "index.html must provide the #pg-top and #pg-main core layout mount slots")
@@ -506,15 +415,11 @@
       ((equal fname "playground.css") (verify-css-contracts raw))
       (t t))))
 
-;; Decode unsigned LEB128 u32 at raw[pos..n); returns (cons value next-pos) or (cons -1 pos) on overflow/truncation.
-(def- read-uleb32 ((raw str) (pos i64) (n i64) (shift i64) (acc i64)) -> (pair i64 i64)
-  (cond
-    ((or (fx>= pos n) (fx> shift 28)) (cons -1 pos))
-    (t (let* ((b (byte raw pos))
-              (v (fxor acc (fxshl (fxand b 127) shift))))
-         (if (fx= (fxand b 128) 0)
-           (if (and (fx= shift 28) (fx> (fxand b 127) 15)) (cons -1 pos) (cons v (fx+ pos 1)))
-           (read-uleb32 raw (fx+ pos 1) n (fx+ shift 7) v))))))
+;; Decode a Wasm u32 with its five-byte limit, retaining the verifier's failure sentinel.
+(def- read-uleb32 ((raw str) (pos i64) (end i64)) -> (pair i64 i64)
+  (match (bin/read-uleb128-u32 raw pos (if (fx< end (fx+ pos 5)) end (fx+ pos 5)))
+    ((res/Ok decoded) decoded)
+    ((res/Err _) (cons -1 pos))))
 
 ;; Walk Wasm32 sections starting at pos=8 and enforce 0 host imports (section id 2 must be absent or count=0).
 (def- verify-wasm-zero-imports ((raw str) (pos i64) (n i64) (fname str)) -> bool
@@ -522,13 +427,13 @@
     ((fx= pos n) t)
     ((fx> pos n) (error (cat "db_mobile publish_pages: truncated wasm section in " fname)))
     (t (let* ((sid (byte raw pos))
-              (szp (read-uleb32 raw (fx+ pos 1) n 0 0))
+              (szp (read-uleb32 raw (fx+ pos 1) n))
               (sz (car szp))
               (body (cdr szp))
               (nxt (fx+ body sz)))
          (need (and (fx>= sz 0) (fx<= nxt n)) (cat "malformed wasm section size in " fname))
          (if (fx= sid 2)
-           (let ((cntp (read-uleb32 raw body nxt 0 0)))
+           (let ((cntp (read-uleb32 raw body nxt)))
              (need (and (fx= (car cntp) 0) (fx= (cdr cntp) nxt))
                    (cat "wasm module must have 0 host imports: " fname)))
            t)
@@ -542,11 +447,7 @@
     (let ((raw (read-file fp)))
       (need (fx= (len raw) exp-bytes) (cat "byte mismatch for " fname))
       (need (equal (sha256-hex raw) exp-sha) (cat "sha256 mismatch for " fname))
-      (need (and (fx>= (len raw) 8)
-                 (fx= (byte raw 0) 0) (fx= (byte raw 1) 97)
-                 (fx= (byte raw 2) 115) (fx= (byte raw 3) 109)
-                 (fx= (byte raw 4) 1) (fx= (byte raw 5) 0)
-                 (fx= (byte raw 6) 0) (fx= (byte raw 7) 0))
+      (need (string-eq-at raw 0 (cat (bytes-byte 0) "asm" (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
             (cat "invalid wasm32 magic header in " fname))
       (verify-wasm-zero-imports raw 8 (len raw) fname)
       t)))
@@ -568,22 +469,24 @@
         (verify-text-offline k raw)
         (fx+ 1 (verify-assets-loop out-dir (cdr req) assets))))))
 
+;; Verify a Wasm manifest entry against its inventory filename and deployed bytes.
+(def- verify-module-entry ((out-dir str) (ent any) (expected str) (label str) (mapping-error str)) -> bool !fs-ro
+  (let ((fname (json/get-str ent "file" "")))
+    (need (equal fname expected) mapping-error)
+    (if (and (mapp ent) (has ent "gzip9_bytes"))
+      (need (fx> (json/get-int ent "gzip9_bytes" -1) 0) (cat label " gzip9_bytes must be > 0"))
+      t)
+    (verify-wasm-file out-dir fname (json/get-int ent "bytes" -1) (json/get-str ent "sha256" ""))))
+
 ;; Verify exact required Wasm32 module entries in manifest against deployed files.
-(def- verify-modules-loop ((out-dir str) (req (list (pair str str))) (mods any)) -> i64 !fs-ro
+(def- verify-modules-loop ((out-dir str) (req (list str)) (mods any)) -> i64 !fs-ro
   (if (null req)
     0
-    (let* ((k (car (car req)))
-           (exp-fname (cdr (car req)))
-           (_has (need (and (mapp mods) (has mods k)) (cat "manifest missing required module: " k)))
-           (ent (get mods k))
-           (fname (json/get-str ent "file" ""))
-           (_fn (need (equal fname exp-fname) (cat "module " k " must map to " exp-fname)))
-           (exp-b (json/get-int ent "bytes" -1))
-           (exp-s (json/get-str ent "sha256" "")))
-      (if (and (mapp ent) (has ent "gzip9_bytes"))
-        (need (fx> (json/get-int ent "gzip9_bytes" -1) 0) (cat "module " k " gzip9_bytes must be > 0"))
-        t)
-      (verify-wasm-file out-dir fname exp-b exp-s)
+    (let* ((k (car req))
+           (fname (wasm-filename k))
+           (label (cat "module " k)))
+      (need (and (mapp mods) (has mods k)) (cat "manifest missing required module: " k))
+      (verify-module-entry out-dir (get mods k) fname label (cat label " must map to " fname))
       (fx+ 1 (verify-modules-loop out-dir (cdr req) mods)))))
 
 ;; Verify manifest scorecard provenance fields when present.
@@ -614,16 +517,9 @@
 ;; Verify manifest top-level codec entry for web_codec.wasm (bytes, sha256, optional gzip9_bytes, 0 imports).
 (def- verify-codec-module ((out-dir str) (doc any)) -> i64 !fs-ro
   (need (and (mapp doc) (has doc "codec") (mapp (get doc "codec"))) "manifest missing codec object")
-  (let* ((ent (get doc "codec"))
-         (fname (json/get-str ent "file" ""))
-         (_fn (need (equal fname "web_codec.wasm") "manifest codec must map to web_codec.wasm"))
-         (exp-b (json/get-int ent "bytes" -1))
-         (exp-s (json/get-str ent "sha256" "")))
-    (if (has ent "gzip9_bytes")
-      (need (fx> (json/get-int ent "gzip9_bytes" -1) 0) "manifest codec gzip9_bytes must be > 0")
-      t)
-    (verify-wasm-file out-dir fname exp-b exp-s)
-    1))
+  (verify-module-entry out-dir (get doc "codec") (wasm-filename "codec")
+                       "manifest codec" "manifest codec must map to web_codec.wasm")
+  1)
 
 ;; Verify manifest schema, exact module/asset sets, exact 13-file directory inventory, CSP, and 0-import Wasm32.
 (def- verify-bundle ((out-dir str)) -> i64 (!io !fs-ro !try)
@@ -643,9 +539,9 @@
              (_ak (need (and (mapp assets) (fx= (len (map-keys assets)) 8))
                         "manifest assets must contain exact 8 entries"))
              (_scv (verify-scorecard doc))
-             (nm (fx+ (verify-modules-loop abs-out (required-modules) mods)
+             (nm (fx+ (verify-modules-loop abs-out (bundle-modules) mods)
                       (verify-codec-module abs-out doc)))
-             (na (verify-assets-loop abs-out (required-assets) assets)))
+             (na (verify-assets-loop abs-out (bundle-assets) assets)))
         (print (cat "[PASS] db_mobile publish_pages: verified " (str nm) " wasm32 modules + "
                     (str na) " offline CSP-clean assets (exact 13-file inventory) in " abs-out))
         0))))
@@ -659,7 +555,7 @@
       (progn (print-err (cdr parsed)) 2)
       (let* ((opts (cdr parsed))
              (script (sh/getenv "ALIEN_SCRIPT_PATH"))
-             (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+             (root (or (if (null script) nil (find-root (sh/dirname script) "examples/db_mobile/playground/build_playground.aln")) (find-root (sh/cwd) "examples/db_mobile/playground/build_playground.aln"))))
         (cond
           ((get opts "help")
            (print (cli/format-usage "publish_pages.aln" "Verify AlienDB Mobile /db-mobile/ Pages bundle" specs)) 0)
