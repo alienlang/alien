@@ -1,6 +1,6 @@
 # AlienTouch UIKit SDK App
 
-This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alien-S, over the C11 engine, with native UIKit widgets. It loads `pulse_feed.ambc` from the app bundle by default, falls back to `counter.ambc`, or registers an embedded AOT module when you build `app_aot.aln`. The app and scene delegates are Pure Alien: `app_scene.aln` creates their Objective-C classes at launch, so the app target has no Objective-C source of its own. It runs on arm64 devices and simulators only.
+This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alien-S, over the C11 engine, with native UIKit widgets. It loads `pulse_feed.ambc` from the app bundle by default, falls back to `counter.ambc`, or registers an embedded AOT module when you build `app_aot.als`. The app and scene delegates are Typed Alien-S: `app_scene.als` creates their Objective-C classes at launch. The app target needs neither Objective-C source of its own nor an Alien runtime. It runs on arm64 devices and simulators only.
 
 ## Build in Xcode
 
@@ -12,18 +12,17 @@ This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alie
    ```
 
 2. Create an Objective-C iOS app target, remove the storyboard and generated app delegate, then add:
-   - `Info.plist`, and the app object from `ext/touch/ios/sdk/app_main.aln`:
+   - `Info.plist`, and the app entry and symbol companion. Use a compiler with Alien-S `extern-c` support:
 
      ```sh
-     build/alien --lib --strict-types --strict-c-abi --caps ffi,try --target aarch64-apple-ios --minos 17.0 --lib-dir lib \
-       -O2 --file ext/touch/ios/sdk/app_main.aln --out-obj /tmp/sdk_app.o
+     build/alien-run --lib-dir lib ext/touch/ios/sdk/build_app.aln "${S31A_ALIEN:-build/alien}" \
+       aarch64-apple-ios /tmp/sdk_app.o ext/touch/ios/sdk ext/touch/ios/sdk/app_main.als
      build/alien --alien-s --hidden --allow-extern-c --target aarch64-apple-ios --minos 17.0 -O2 \
        --file ext/touch/ios/sdk/sdk_symbols.als --out-obj /tmp/sdk_symbols.o
      ```
 
-     Link both, and set Other Linker Flags to `-Wl,-e,_am_touch_sdk_main`, because an Alien library can't export
-     `main`. For an embedded AOT module, compile `app_aot.aln` instead and emit the module with the symbol prefix
-     `alien_touch_aot`.
+     Link both objects and set Other Linker Flags to `-Wl,-e,_am_touch_sdk_main`. For an embedded AOT module,
+     build `app_aot.als` instead and emit the module with the symbol prefix `am_touch_aot`.
    - `ext/touch/ios/AMUIKitHost.{h,m}`, `am_ios_reconciler.{h,c}`, and `am_ios_leaf_s.h`
    - `uikit_host.o` and `uikit_host_symbols.o`, the methods of `AMUIKitViewController` in Typed Alien-S. A debug build also links
      `uikit_host_dev.o`, which has hot reload, gesture tapes and the error label:
@@ -93,13 +92,13 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 \
   /tmp/SimSmoke.o -lpthread -lm -o /tmp/sim_smoke
 ```
 
-The runner builds and signs both list-only apps in a fresh output directory. The UIKit smoke builds
-`sim_projection.aln` in place of `app_main.aln`. It checks the actual UIKit registry, list windows, hit order, modal bodies,
+The runner builds and signs both list-only apps in a fresh output directory. The UIKit debug smoke builds `sim_entry.als` with `sim_access.als` and links the hosted `sim_projection.aln`.
+The release leg uses `app_main.als` and links none of those test files. The debug leg checks the actual UIKit registry, list windows, hit order, modal bodies,
 visibility and dev HUD before the smoke report can be written. It requires a key window and accepted scroll turns from each app before taking screenshots. Each run owns its bundle IDs and removes only its apps. It shuts down the selected simulator only if it successfully booted it. The bounded worker logs to `simulator.log` and can finish cleanup after the launcher receives a normal interrupt. A forced kill of the worker itself can still leave its apps installed or the simulator booted.
 
 UIKit `--bench-scroll` reports percentiles for synchronous batches of 100 offset requests (30 batches after 32 warmups), not frame times. `accepted_scroll_turns` counts committed frames during the requests. The SwiftUI smoke confirms observed scroll positions but does not time them. `cold` and `warm_module_cache` both recompile the SwiftUI source from scratch; only the SDK module cache is reused in the latter.
 
-Each measured turn reads the content size and bounds through `NSInvocation`, because an Alien call can't receive a struct.
+Each measured turn reads the content size and bounds through `NSInvocation`, to read the UIKit structs without depending on their return-register ABI.
 Times from builds that still had an Objective-C `main.m` are not comparable.
 
 `tests/touch/ios_sdk/test_ios_sdk_app.aln` runs the app modules on Linux against a double of the Objective-C runtime and

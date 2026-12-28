@@ -21,7 +21,7 @@ targets:
     sources:
       - path: AlienPicApp
         excludes:
-          - "*.aln"
+          - "*.als"
       - path: ../../../ext/touch/core/am_runtime.c
       - path: ../../../ext/touch/ios/AMUIKitHost.m
       - path: ../../../ext/touch/ios/am_ios_reconciler.c

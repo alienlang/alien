@@ -8,20 +8,20 @@
   ;; the same one throughout the row, so that renaming a local breaks nothing. White space matches any other white space.
   (def source-contracts () -> (list (vec str))
     (list
-      (vec "am_uikit_projection_checks" "app_scene.aln" ""
-        "(step (s-visible-step b (+ b 40) (ffi-read-f64 b 72)")
-      (vec "runScrollBenchmarkWhenReady" "app_scene.aln" ""
-        "((not (= (s-sort-samples samples (runs)) 0)) 0)")
-      (vec "runScrollBenchmarkWhenReady" "app_scene.aln" ""
-        "(scroll-turns s 0 (warmup))")
-      (vec "runScrollBenchmarkWhenReady" "app_scene.aln" ""
-        "(scroll-turns s 0 (turns-per-run))")
+      (vec "am_uikit_projection_checks" "app_bench.als" ""
+        "(app-visible-step mem anc (ptr-load-f64 r 0) flags)")
+      (vec "runScrollBenchmarkWhenReady" "app_bench.als" ""
+        "(app-sort a (call-leaf runs))")
+      (vec "runScrollBenchmarkWhenReady" "app_bench.als" ""
+        "(call-leaf scroll-turns h v (call-leaf warmup))")
+      (vec "runScrollBenchmarkWhenReady" "app_bench.als" ""
+        "(call-leaf scroll-turns h v (call-leaf turns-per-run))")
       (vec "run_dev_reload" "am_ios_reconciler.c" ""
         "$rc = owned_host_ready($h, $kind == 2 ?")
       (vec "host_ready_guard" "am_ios_reconciler.c" ""
         "return $rc != AM_OK ? $rc : owned_host_ready($h, $valid);")
-      (vec "scroll batch offset" "app_scene.aln" ""
-        "(scroll-turn s (fx+ (mod i (turns-per-run)) 1) (turns-per-run))")
+      (vec "scroll batch offset" "app_bench.als" ""
+        "(call-leaf scroll-turn h v (+ (mod i width) 1) width)")
       (vec "window output after the owner check" "am_ios_reconciler.c" "int am_ios_host_varlist_window("
         "int $rc = owner_status($h);\n  if ($rc != AM_OK) return $rc;"
         "*$out = (AmVarListWindow){0};")
