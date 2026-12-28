@@ -620,39 +620,58 @@
         (reload/reload-server-stop live 2000)))
     (reload/reload-registry-stop reg)))
 
-;; Keep timing work observable in optimized builds.
-(def- calibrated-spin ((n i64)) -> i64
-  (pure-spin n 1))
+;; Wait until the monotonic clock reaches target, re-arming the timer if it ever wakes early, so the
+;; wait is a true lower bound no matter how fast or contended the host is.
+(def- wait-until-ns ((target i64)) -> bool (!io !actors)
+  (let ((remaining (fx- target (sys-time-ns))))
+    (if (fx<= remaining 0)
+      t
+      (progn
+        (recv-match ((:after (fx+ 1 (/ (fx- remaining 1) 1000000))) t))
+        (wait-until-ns target)))))
 
-;; Take the fastest duration across `reps` samples so VM preemption or cold clocks cannot under-estimate cycles.
-(def- min-spin-ns ((n i64) (reps i64) (best i64)) -> i64 !io
-  (if (fx<= reps 0)
-    (if (fx> best 0) best 1)
-    (let* ((start (sys-time-ns))
-           (sample (calibrated-spin n))
-           (elapsed (- (sys-time-ns) start))
-           (ns (if (fx> elapsed 0) elapsed 1))
-           (next-best (if (or (fx<= best 0) (fx< ns best)) ns best)))
-      (assert-ok "timing calibration" (fx> sample 1))
-      (min-spin-ns n (fx- reps 1) next-best))))
+;; Hold one upgrade phase for at least 340 ms of wall time, which no calibrated spin can promise when
+;; steal inflates its samples or a fast sample missed the time that long spins lose to yields.
+(def- slow-phase-wait () -> bool (!io !actors)
+  (wait-until-ns (fx+ (sys-time-ns) 340000000)))
 
-;; Give code-change and health check identical work, calibrated on this host/target.
-(def- register-slow-spec ((reg AppReg)) -> i64 (!io !actors !try)
-  (let* (((meta (map sym str)) (map))
-         (warm (calibrated-spin 1000000))
-         ;; Sample 1M cycles (~0.8 ms < Linux CFS 4 ms quantum) 40x so CPU overcommit cannot inflate min-spin-ns.
-         (ns (min-spin-ns 1000000 40 0))
-         (cycles (/ (* 1000000 500000000) ns))
-         ((change (fn (sym AppState str) (res/Result AppState str) !pure))
-          (lambda ((v sym) (st AppState) (x str)) -> (res/Result AppState str)
-            (if (fx> (calibrated-spin cycles) 1) (v2-code-change v st x) (res/Err "missing migration work"))))
-         ((health (fn (AppState) (res/Result bool str) !pure))
-          (lambda ((st AppState)) -> (res/Result bool str)
-            (if (fx> (calibrated-spin cycles) 1) (v2-health st) (res/Err "missing health work")))))
-    (assert-ok "timing calibration" (fx> warm 1))
+;; Migration that takes at least 340 ms, well inside the 650 ms budget unless a host stall stretches
+;; that lower bound past it, which the deadline check below retries rather than mistaking for sharing.
+(def- slow-code-change ((v sym) (st AppState) (x str)) -> (res/Result AppState str) (!io !actors)
+  (slow-phase-wait)
+  (v2-code-change v st x))
+
+;; Health check that also takes at least 340 ms, so the two phases together (at least 680 ms) exceed
+;; the shared 650 ms budget by little enough that a fresh health budget still answers within grace.
+(def- slow-health ((st AppState)) -> (res/Result bool str) (!io !actors)
+  (slow-phase-wait)
+  (v2-health st))
+
+;; Register v2-slow; the spec's polymorphic effect row lets its callbacks wait on the clock, while
+;; CPU preemption of a spinning handler stays covered separately by the hanging-change checks.
+(def- register-slow-spec ((reg AppReg)) -> bool (!io !actors !try)
+  (let (((meta (map sym str)) (map)))
     (require-ok "slow version" (reload/reload-register-version reg
-                                  (reload/make-version-spec 'v2-slow v2-call v2-cast change nil health meta)))
-    cycles))
+                                  (reload/make-version-spec 'v2-slow v2-call v2-cast slow-code-change
+                                                            nil slow-health meta)))
+    t))
+
+;; Accept only a health timeout at or past 650 ms, which proves migration spent part of the same full
+;; budget; retry a stalled migration, and fail on anything else, final expired-deadline guard included.
+(def- assert-shared-upgrade-budget ((srv AppSrv) (tries i64)) -> bool (!io !actors !try)
+  (let* ((t0 (sys-time-ns))
+         (err (require-err "shared migration + health budget" (reload/reload-upgrade srv 'v2-slow "" 650 0)))
+         (elapsed (fx- (sys-time-ns) t0)))
+    (cond
+      ((and (equal err "health-check timed out") (fx>= elapsed 650000000)) t)
+      ((equal err "health-check timed out")
+       (error (cat "t45 FAIL: health check timed out after only " (str (/ elapsed 1000000))
+                   " ms, so it never held the shared 650 ms budget")))
+      ((and (equal err "code-change timed out") (fx> tries 1))
+       (assert-shared-upgrade-budget srv (fx- tries 1)))
+      ((equal err "code-change timed out")
+       (error "t45 FAIL: shared migration + health budget inconclusive, migration stalled on every try"))
+      (t (error (cat "t45 FAIL: shared migration + health budget gave " err))))))
 
 ;; Spin forever at ACR safepoints, so only worker timeout/cancellation can stop a handler.
 (def- spin-forever ((n i64)) -> i64
@@ -682,7 +701,7 @@
 ;; Verify one operation deadline, stale queued requests, status during rollback, handler isolation,
 ;; bounded FIFO draining, explicit overflow and lease recovery after a controller exits.
 (def- regression-deadlines-and-mailbox ((reg AppReg)) -> bool (!io !actors !try)
-  (let* ((_cycles (register-slow-spec reg))
+  (let* ((_slow (register-slow-spec reg))
          ((meta (map sym str)) (map))
          ((inbox (pid (reload/ReloadSrvReply str))) (self)))
     (require-ok "hanging version" (reload/reload-register-version reg
@@ -691,7 +710,7 @@
                                      (reload/make-version-spec 'v2-hang-hook canary-crash-call v2-cast
                                                                v2-code-change hanging-hook nil meta)))
     (let ((srv (require-ok "deadline server" (reload/reload-server-start reg 'v1 (StateV1 0 0)))))
-      (require-err "shared migration + health budget" (reload/reload-upgrade srv 'v2-slow "" 650 0))
+      (assert-shared-upgrade-budget srv 5)
       (recv-match ((:after 500) t))
       (assert-ok "deadline not committed late" (equal (reload/reload-call srv "get" 2000) "v1:get:0:0"))
       (require-err "infinite migration cancelled" (reload/reload-upgrade srv 'v1-hang "hang" 60 0))
