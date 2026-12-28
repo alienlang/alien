@@ -1,0 +1,55 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_quic_h2_wire_parity_test.aln -- QUIC, HTTP/2, HTTP/3 and
+;;; gRPC wire bytes and state machines print the same bytes on Linux and Windows x64
+;;; The programs in fixtures/win64_quic_h2_wire_parity cover what win64_http_wire_codec_parity leaves
+;;; alone. That suite owns HTTP/1.1, the message and frame codecs on their own, forms, cookies, routes
+;;; and WebSocket frames. This one owns the state machines that consume wire bytes: QUIC
+;;; packet headers, frame validation, acknowledgements, packet number recovery, out-of-order reassembly
+;;; under flow control, transport parameters and loss arithmetic, and the sans-I/O HTTP/2 connection with
+;;; its stream lifecycle and windows. HPACK, QPACK, HTTP/3 frames and gRPC messages appear because those
+;;; state machines consume them, and a state result means little when its input bytes go unpinned.
+;;; Every case asserts an answer known from RFC 7541, RFC 9000, RFC 9002, RFC 9113, RFC 9114, RFC 9204,
+;;; RFC 9369 or the gRPC wire format, apart from two library policies the QUIC cases name as policies
+;;; rather than requirements. The cases include explicit refusals of non-minimal, truncated and malformed
+;;; frames. Nothing rests on one library function vouching for another, and no case merely prints a
+;;; result, so a bug shared by both targets still fails. Only then does the suite compare Linux at -O1
+;;; byte for byte with Linux at -O2 and with a stock Windows program at -O1 and -O2, and a tampered copy
+;;; of each real output must not compare equal. No program opens a socket, reads a clock or draws a random
+;;; number, because every timestamp and identifier in it is an argument.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_quic_h2_wire_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
+;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
+;;; objects are always compiled and checked.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite, slowest compile first.
+(def- programs () -> (list str) (list "http3_grpc" "http2" "quic"))
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_quic_h2_wire_parity")
+
+;; Negative control: the comparison must refuse damaged copies of the output of each build, including one
+;; with a byte added, which `h/tampered-ok` doesn't try by itself.
+(def- check-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") ""))
+           (ok (and (h/tampered-ok out) (not (h/same-bytes? out (cat out "x"))) (fx> (len out) 1000))))
+      (check-damage (tally3-check st (cat (h/label b) " fails when its output is changed") ok) env (cdr bs)))))
+
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow. When a tool is
+;; missing, the harness counts the skip.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil)) (w1 (h/builds names "-O1" t)) (w2 (h/builds names "-O2" t))
+         (wins (append w1 w2)) (all (append w2 l2 w1 l1)) (st1 (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (ref (h/references st1 env l1 (map))) (st2 (check-damage (h/check-outputs (car ref) env l2 nil nil (cdr ref)) env (append l1 l2))))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (h/link-all st2 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (check-damage (h/check-outputs st3 env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref)) env wins))))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_quic_h2_wire_parity" (cdr (sys-argv)) 520 suite))

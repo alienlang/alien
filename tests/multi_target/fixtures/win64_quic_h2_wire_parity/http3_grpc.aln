@@ -1,0 +1,204 @@
+;;; QPACK, HTTP/3 frames and gRPC messages for win64_quic_h2_wire_parity_test.aln.
+;;; RFC 9204 Appendix B supplies the dynamic table exchange, RFC 9114 Sections 7 and 8 supply frame
+;;; layouts and error codes, and the gRPC wire format supplies the length-prefixed messages, status
+;;; trailers, deadlines and metadata. Literal bytes go in; nothing is checked against its own encoder.
+
+(import acr_grpc_codec :as grpc)
+(import acr_h3 :as h3)
+(import acr_h3_qpack :as qp)
+(import acr_huff :as huff)
+(import http.http2_frame :as fr)
+(import qh_show :as w)
+(import result :as res)
+(import str :as s)
+
+;; Header lists as pairs.
+(type Pairs (list (pair str str)))
+
+;; Table after encoder stream bytes that must be whole and valid.
+(def- fed ((t qp/QpackTable) (digits str)) -> qp/QpackTable
+  (let ((r (qp/qpack-apply-encoder-stream t (w/unhex digits))))
+    (if (and (fx= (qp/qpackstreamres-err r) 0) (equal (qp/qpackstreamres-rest r) "")) (qp/qpackstreamres-tbl r)
+      (error (cat "encoder stream refused: " digits)))))
+
+;; Capacity, size, inserts, drops and known-received count.
+(def- table ((t qp/QpackTable)) -> (list i64)
+  (list (qp/qpacktable-cap t) (qp/qpacktable-size t) (qp/qpacktable-insert-count t)
+        (qp/qpacktable-dropped-count t) (qp/qpacktable-known-received t)))
+
+;; Live entries from an absolute index on.
+(def- entries ((t qp/QpackTable) (i i64)) -> Pairs
+  (if (fx>= i (qp/qpacktable-insert-count t)) nil
+    (let ((e (qp/qpack-table-get-abs t i)))
+      (if (null e) (entries t (fx+ i 1))
+        (cons (cons (qp/qpackentry-name e) (qp/qpackentry-value e)) (entries t (fx+ i 1)))))))
+
+;; Status, fields, required insert count and error of a field section.
+(def- section ((t qp/QpackTable) (digits str)) -> any
+  (let ((r (qp/qpack-decode-section-dyn t (w/unhex digits))))
+    (list (qp/qpackdecres-status r) (qp/qpackdecres-fields r) (qp/qpackdecres-ric r) (qp/qpackdecres-err r))))
+
+;; The Appendix B exchange: a literal, two inserts, a third, a duplicate, then an insert that evicts the
+;; authority. Blocked and evicted references must not guess at fields.
+(def- p1 () -> str
+  (let* ((t0 (qp/qpack-table-new 220 8))
+         (t2 (fed t0 "3fbd01c00f7777772e6578616d706c652e636f6dc10c2f73616d706c652f70617468"))
+         (t3 (fed t2 "4a637573746f6d2d6b65790c637573746f6d2d76616c7565")) (t4 (fed t3 "02"))
+         (t5 (fed t4 "810d637573746f6d2d76616c756532")) (ht (huff/acr-huff-rfc-table))
+         (authority (cons ":authority" "www.example.com")) (sample (cons ":path" "/sample/path"))
+         (custom (cons "custom-key" "custom-value")))
+    (cat (w/check "P1 table" (list (table t2) (table t3) (table t4) (table t5) (entries t5 0))
+           (list (list 220 106 2 0 0) (list 220 160 3 0 0) (list 220 217 4 0 0) (list 220 215 5 1 0)
+                 (list sample custom authority (cons "custom-key" "custom-value2"))))
+         (w/check "P1 sections"
+           (list (section t0 "0000510b2f696e6465782e68746d6c") (section t2 "03811011") (section t4 "050080c181"))
+           (list (list 0 (list (cons ":path" "/index.html")) 0 0)
+                 (list 0 (list authority sample) 2 0)
+                 (list 0 (list authority (cons ":path" "/") custom) 4 0)))
+         (w/check "P1 instructions"
+           (list (w/hex (qp/qpack-enc-set-cap 220))
+                 (w/hex (qp/qpack-enc-insert-name-ref t 0 "www.example.com" nil ht))
+                 (w/hex (qp/qpack-enc-insert-literal "custom-key" "custom-value" nil ht))
+                 (w/hex (qp/qpack-enc-duplicate 2)) (w/hex (qp/qpack-enc-section-ack 4))
+                 (w/hex (qp/qpack-enc-stream-cancel 8)) (qp/qpack-static-count) (qp/qpack-static-entry 17)
+                 (qp/qpack-static-entry 98) (w/hex (qp/qpack-encode-int 0 5 1337)))
+           (list "3fbd01" "c00f7777772e6578616d706c652e636f6d"
+                 "4a637573746f6d2d6b65790c637573746f6d2d76616c7565" "02" "84" "48" 99
+                 (cons ":method" "GET") (cons "x-frame-options" "sameorigin") "1f9a0a"))
+         (w/check "P1 refusals"
+           (list (section t0 "03811011") (section t5 "03811011") (section t0 "0000ff24")
+                 (qp/qpackstreamres-err (qp/qpack-apply-encoder-stream t0 (w/unhex "3fbd02")))
+                 (qp/qpack-decode-int (w/unhex "1f9a") 0 5))
+           (list (list 1 nil 2 0) (list 2 nil 0 512) (list 2 nil 0 512) 513 nil))
+         ;; A capacity of 220 wraps the required insert count every 12 entries. With 13 inserts, an
+         ;; encoded 12 comes back as 11 rather than 23. A delta base below zero is a decompression
+         ;; failure in both sections here, including the one that would decode if a negative base were allowed.
+         (w/check "P1 count wrap and negative base"
+           (list (qp/qpack-decode-ric 220 13 12) (section t2 "03821011") (section t2 "03821211"))
+           (list 11 (list 2 nil 0 512) (list 2 nil 0 512))))))
+
+;; Frames as tagged fields.
+(def- tagged ((xs (list h3/H3Frame))) -> (list any)
+  (if (null xs) nil
+    (cons (match (car xs)
+            ((h3/H3Data d) (list "DATA" (w/hex d)))
+            ((h3/H3Headers b) (list "HEADERS" (w/hex b)))
+            ((h3/H3Settings ps) (list "SETTINGS" ps))
+            ((h3/H3Goaway id) (list "GOAWAY" id))
+            ((h3/H3CancelPush id) (list "CANCEL" id))
+            ((h3/H3MaxPushId id) (list "MAXPUSH" id))
+            ((h3/H3Unknown ty p) (list "UNKNOWN" ty (w/hex p))))
+          (tagged (cdr xs)))))
+
+;; Decoded frames, or nil for a stream the reader refuses.
+(def- frames ((digits str)) -> any
+  (let ((r (h3/h3-decode-frames (w/unhex digits)))) (if (null r) nil (tagged r))))
+
+;; A request as its method, path, authority, regular fields and body, or nil.
+(def- request ((digits str)) -> any
+  (let ((r (h3/h3-parse-request (w/unhex digits))))
+    (if (null r) nil
+      (list (h3/h3request-method r) (h3/h3request-path r) (h3/h3request-authority r)
+            (h3/h3request-headers r) (h3/h3request-body r)))))
+
+;; Literal HEADERS frame for GET https://a.example/ : indexed method, scheme and path, then a literal
+;; authority under its static name.
+(def- get-headers () -> str "01100000d1d7c15009612e6578616d706c65")
+
+;; Frame layouts, a whole request, and the control stream rules with their RFC 9114 Section 8.1 codes.
+(def- p2 () -> str
+  (cat (w/check "P2 frame bytes"
+         (w/hex (h3/h3-encode-frames (list (h3/H3Data "ab") (h3/H3Headers (w/unhex "0000d1")) (h3/H3CancelPush 1)
+                                           (h3/H3Settings (list (cons 1 220) (cons 7 8))) (h3/H3Goaway 4)
+                                           (h3/H3MaxPushId 16384) (h3/H3Unknown 33 "x"))))
+         "0002616201030000d103010104050140dc07080701040d0480004000210178")
+       (w/check "P2 frames read"
+         (frames "0002616201030000d103010104050140dc07080701040d0480004000210178")
+         (list (list "DATA" "6162") (list "HEADERS" "0000d1") (list "CANCEL" 1)
+               (list "SETTINGS" (list (cons 1 220) (cons 7 8))) (list "GOAWAY" 4) (list "MAXPUSH" 16384)
+               (list "UNKNOWN" 33 "78")))
+       (w/check "P2 request" (list (request (cat (get-headers) "0003616263" "000163"))
+                                    (h3/h3-scan-data-bytes (list (w/unhex (cat (get-headers) "000361")) (w/unhex "6263"))))
+         (list (list "GET" "/" "a.example" nil "abcc") 3))
+       (w/check "P2 control"
+         (list (h3/h3-control-check (w/unhex "04050140dc0708070104")) (h3/h3-control-check (w/unhex "070104"))
+               (h3/h3-control-check (w/unhex "04000400")) (h3/h3-control-check (w/unhex "0400070108070104"))
+               (h3/h3-control-check (w/unhex "0400070104070108")) (h3/h3-control-check-client (w/unhex "04000d0101"))
+               (h3/h3-uni-check nil 0) (h3/h3-uni-check (list 0) 0) (h3/h3-uni-check nil 1) (h3/h3-uni-check (list 2) 33))
+         (list 0 266 261 0 264 261 0 259 259 0))
+       (w/check "P2 refusals"
+         (list (frames "0200") (frames "04020201") (frames "00056162")
+               (h3/h3-request-frame-check (w/unhex "0400") nil) (h3/h3-request-frame-check (w/unhex "0500") t)
+               (h3/h3-request-frame-check (w/unhex "000561") nil) (request "0003616263")
+               (request (cat (get-headers) (get-headers))))
+         (list nil nil nil 261 264 262 nil nil))
+       ;; The duplicate SETTINGS frame carries a correct four-byte length, so only the repeated
+       ;; identifier 1 can be why the reader refuses it. One identifier 1 on its own is fine.
+       (w/check "P2 duplicate SETTINGS" (list (frames "04020101") (frames "040401010102"))
+         (list (list (list "SETTINGS" (list (cons 1 1)))) nil))))
+
+;; Messages as compressed flags and hex bodies.
+(def- bodies ((xs (list fr/GrpcMessage))) -> (list any)
+  (if (null xs) nil
+    (cons (list (fr/grpcmessage-compressed (car xs)) (w/hex (fr/grpcmessage-data (car xs)))) (bodies (cdr xs)))))
+
+;; Decoded messages, or the error.
+(def- messages ((digits str) (max-message i64) (encoding str)) -> any
+  (match (fr/grpc-frame-decode-all (w/unhex digits) max-message encoding)
+    ((res/Ok ms) (bodies ms))
+    ((res/Err e) e)))
+
+;; Error text of a body the reader must refuse, or "" when it decodes.
+(def- message-error ((digits str) (max-message i64) (encoding str)) -> str
+  (match (fr/grpc-frame-decode-all (w/unhex digits) max-message encoding)
+    ((res/Ok _) "")
+    ((res/Err e) e)))
+
+;; One message at an offset, naming how much more a cut prefix needs.
+(def- one ((digits str) (off i64)) -> any
+  (match (fr/grpc-frame-decode (w/unhex digits) off 1024 "identity")
+    ((fr/GrpcNeedMore n) (list "more" n))
+    ((fr/GrpcGot m next) (list "got" (fr/grpcmessage-compressed m) (fr/grpcmessage-data m) next))
+    ((fr/GrpcErr e) (list "err" e))))
+
+;; Length-prefixed messages beside the trailers, deadlines and metadata a call carries. The gzip body is
+;; a standard RFC 1952 stream for "hello hello", so the inflater answers to bytes it did not write.
+(def- g1 () -> str
+  (let ((two "000000000268690000000004000a0d1a")
+        (gzip "010000001c1f8b08000000000002ffcb48cdc9c957c800910040a62d010b000000")
+        (bomb "010000001a1f8b08000000000002ff4b4c4a4e49c48301806b052420000000"))
+    (cat (w/check "G1 messages"
+           (list (w/hex (cat (fr/grpc-frame-encode "hi" nil) (fr/grpc-frame-encode (w/unhex "000a0d1a") nil)))
+                 (messages two 1024 "identity") (messages gzip 1024 "gzip") (one two 7)
+                 (one "00000000" 0) (one "00000000056869" 0) (w/hex (fr/grpc-frame-encode "" nil)))
+           (list two (list (list nil "6869") (list nil "000a0d1a")) (list (list t "68656c6c6f2068656c6c6f"))
+                 (list "got" nil (w/unhex "000a0d1a") 16) (list "more" 5) (list "more" 10) "0000000000"))
+         (w/check "G1 status and deadlines"
+           (list (grpc/status-pairs 14 "down %" (map)) (grpc/parse-status "14") (grpc/parse-status "17")
+                 (grpc/grpc-http-status-to-code 404) (grpc/grpc-http-status-to-code 503)
+                 (grpc/grpc-parse-timeout "5S") (grpc/grpc-parse-timeout "100m") (grpc/grpc-parse-timeout "2H")
+                 (grpc/grpc-parse-timeout "1500u") (grpc/grpc-format-timeout 250)
+                 (grpc/grpc-pct-encode (w/unhex "61250ac3a9")) (w/hex (grpc/grpc-pct-decode "%00%0D%0A%FF"))
+                 (grpc/grpc-base64-encode (w/unhex "00ff0a")) (grpc/grpc-base64-decode "AP8K")
+                 (grpc/grpc-content-type-p "application/grpc+proto") (grpc/grpc-content-type-p "text/plain")
+                 (grpc/grpc-path-ok "/pkg.Service/Method"))
+           (list (list (cons "grpc-status" "14") (cons "grpc-message" "down %25")) 14 -1 12 14 5000 100
+                 7200000 2 "250m" "a%25%0A%C3%A9" "000d0aff" "AP8K" (w/unhex "00ff0a") t nil t))
+         (w/check "G1 refusals"
+           (list (messages "020000000168" 1024 "identity") (messages "00000000056869" 1024 "identity")
+                 (messages two 3 "identity") (messages gzip 4 "gzip")
+                 (s/contains (message-error gzip 1024 "identity")
+                             "compressed message without a supported grpc-encoding (identity)")
+                 (one two 17) (grpc/grpc-parse-timeout "12X") (grpc/grpc-parse-timeout "123456789S")
+                 (grpc/grpc-base64-decode "A!8K") (grpc/grpc-path-ok "pkg.Service/Method"))
+           (list "grpc: reserved compressed-flag bits set" "grpc: truncated message 0"
+                 "grpc: message length 4 exceeds max-message-size" "grpc: message length 28 exceeds max-message-size"
+                 t (list "err" "grpc: offset outside the buffer") -1 -1 nil nil))
+         ;; The 26-byte gzip body fits a 28-byte limit on the wire but inflates to 32 bytes of "abcd",
+         ;; so the limit has to cover the inflated message as well. At 32 the same body decodes.
+         (w/check "G1 inflate limit"
+           (list (messages bomb 32 "gzip") (s/contains (message-error bomb 28 "gzip") "output exceeds limit"))
+           (list (list (list t "6162636461626364616263646162636461626364616263646162636461626364")) t)))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (p1) (p2) (g1))))
