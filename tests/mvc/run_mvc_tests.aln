@@ -639,7 +639,8 @@
 (def- build-plan ((env runner) (dir str) (fast bool) (a64 bool)) -> mvc-plan (!io !exec !fs !fs-ro !try)
   (let ((tools (if fast nil
                  (append (mk-cli-jobs env) (list (cons "" (mk-token-job env)) (cons "" (mk-ct-job env "mvc_w8_live_grant_ct_test" "LIVE_GRANT_CT_PASSED"))
-                      (cons "" (mk-ct-job env "mvc_auth_session_ct_test" "AUTH_SESSION_CT_PASSED")))))))
+                      (cons "" (mk-ct-job env "mvc_auth_session_ct_test" "AUTH_SESSION_CT_PASSED"))
+                      (cons "" (mk-ct-job env "mvc_stream_ct_test" "MVC_STREAM_CT_PASSED")))))))
     (join-plans
       (append
         (list (cons (list (prod-build env dir)) nil) (acr-o2-long-plan env dir) (cons nil tools) (pure-plan env dir fast) (acr-o2-plan env dir)
