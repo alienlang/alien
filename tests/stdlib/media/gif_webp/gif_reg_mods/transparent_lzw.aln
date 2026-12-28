@@ -1,0 +1,171 @@
+;;; tests/stdlib/media/gif_webp/gif_reg_mods/transparent_lzw.aln -- Transparent background, disposal, LZW tolerance and entropy budget regressions.
+
+(module gif_webp.gif_reg_mods.transparent_lzw
+  (import image :as img)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import gif_encode :as ge)
+  (import gif_quant :as gq)
+  (import gif_lzw :as lzw)
+  (import gif_webp.common :only (all-calls? err-eq? err? hex ok rasters-ok? rgb32 rgba rgba32 samples-ok? u32s-ok?
+            when-ok when-oks))
+  (import gif_webp.bmp_gif :only (gif-frame gif-hdr gif-img gif-lzw-blocks gif-lzw-subblocks mk-gce-d rep-str))
+  (export gif-lzw-out-of-range-indices gif-disposal2-transparent-bg gif-transparent-bg-mode gif-lzw-eoi-and-trailing gif-fold-entropy-budget)
+
+  ;; Verifies lzw-encode rejects out-of-range palette indices (>= clear) when min-bits < 8, and round-trips valid indices.
+  (def gif-lzw-out-of-range-indices () -> bool
+    (let* ((ok2-src (u8-vec-from-list (list 0 1 2 3 3 2 1 0)))
+           (ok2-raw (lzw/lzw-encode ok2-src 2))
+           (ok2-blk (cat (bytes-byte (len ok2-raw)) ok2-raw (bytes-byte 0))))
+      (and (fx= (len (lzw/lzw-encode (u8-vec-from-list (list 0 1 4 2)) 2)) 0)
+           (fx= (len (lzw/lzw-encode (u8-vec-from-list (list 0 15 16)) 4)) 0)
+           (fx= (len (lzw/lzw-encode (u8-vec-from-list (list 0 127 128)) 7)) 0)
+           (fx> (len ok2-raw) 0)
+           (when-ok (dec (lzw/lzw-decode ok2-blk 0 (len ok2-blk) 8 2))
+             (u8-vec-eq-range dec 0 ok2-src 0 8)))))
+
+  ;; Verifies GIF89a Disposal-2 (RESTORE_TO_BACKGROUND) clears to transparent [0,0,0,0] when has_transparency=1
+  ;; and transparent_index == logical_screen_bg_index, and clears to opaque GCT[bg] otherwise.
+  (def gif-disposal2-transparent-bg () -> bool
+    (let* (;; GCT: idx 0 = magenta (255,0,128), idx 1 = red, idx 2 = green, idx 3 = blue; bg_index = 0
+           (hdr (gif-hdr 2 2 129 (hex "ff0080ff000000ff000000ff")))
+           (dec (lambda ((body str)) -> (list gif/GifFrame)
+                  (gif/gifanimation-frames (ok (gif/gif-decode-frames (cat hdr body ";"))))))
+           (g1 (gif-frame 0 -1 1 1 1 1 (list 2)))
+           ;; Case 1: disp=2 trans=0==bg then opaque Frame 1; Case 2: full disp=2 trans=0 -> disp=3 -> disp=0.
+           (fa (funcall dec (cat (gif-frame 2 0 0 0 1 1 (list 1)) (gif-frame 1 -1 1 1 1 1 (list 2)))))
+           (fb (funcall dec (cat (gif-frame 2 0 0 0 2 2 (list 1 1 1 1)) (gif-frame 3 -1 0 0 1 1 (list 3)) g1)))
+           ;; Case 3: disp=2 trans=3!=bg -> opaque GCT[0]; Case 4: disp=2 has_trans=0 -> opaque GCT[0].
+           (fc (funcall dec (cat (gif-frame 2 3 0 0 2 2 (list 1 1 1 1)) g1)))
+           (fd (funcall dec (cat (gif-frame 2 -1 0 0 1 1 (list 1)) g1)))
+           ;; Case 5 (G1): Frame-0 disp=3 trans=0 -> stays [0,0,0,0]; Case 6 (G2): Frame-0 disp=3 opaque -> stays GCT[0].
+           (fe (funcall dec (cat (gif-frame 3 0 0 0 1 1 (list 1)) g1)))
+           (ff (funcall dec (cat (gif-frame 3 -1 0 0 1 1 (list 1)) (gif-frame 0 0 1 1 1 1 (list 2)))))
+           (a0 (gif/gifframe-image (nth 0 fa))) (a1 (gif/gifframe-image (nth 1 fa)))
+           (b1 (gif/gifframe-image (nth 1 fb))) (b2 (gif/gifframe-image (nth 2 fb)))
+           (c1 (gif/gifframe-image (nth 1 fc))) (d1 (gif/gifframe-image (nth 1 fd)))
+           (e1 (gif/gifframe-image (nth 1 fe))) (f1 (gif/gifframe-image (nth 1 ff))))
+      (samples-ok?
+        ;; Case 1: initial (1,0) and disposed (0,0) are [0,0,0,0].
+        (a0 0 0 0 255) (a0 0 0 3 255) (a0 1 0 0 0) (a0 1 0 3 0)
+        (a1 0 0 0 0 0 0) (a1 1 1 1 255) (a1 1 1 3 255)
+        ;; Case 2: full-canvas disp=2 cleared to [0,0,0,0] before disp=3; disp=3 restores (0,0) to [0,0,0,0].
+        (b1 0 0 2 255) (b1 1 0 3 0) (b2 0 0 0 0) (b2 0 0 2 0) (b2 0 0 3 0) (b2 1 1 1 255)
+        ;; Case 3 & 4: trans != bg_index or has_trans=0 -> opaque GCT[0] = (255,0,128,255).
+        (c1 0 0 255 0 128 255) (d1 0 0 255 0 128 255)
+        ;; Case 5 (G1): Frame-0 disp=3 preserves initial transparent canvas even when Frame-1 has no GCE transparency.
+        (e1 0 0 0 0) (e1 0 0 3 0) (e1 1 0 0 0) (e1 1 0 3 0) (e1 1 1 1 255) (e1 1 1 3 255)
+        ;; Case 6 (G2): Frame-0 disp=3 preserves initial opaque GCT[0] canvas even when Frame-1 has trans=0.
+        (f1 0 0 255 0 128 255) (f1 1 0 0 255) (f1 1 0 2 128) (f1 1 0 3 255) (f1 1 1 1 255))))
+
+  ;; Verifies opt-in web/mobile transparent-bg mode vs default spec GIF89a across initial canvas,
+  ;; disposal-2 (with trans != bg_index and no-transparency frames), disposal-3, and fold APIs.
+  (def gif-transparent-bg-mode () -> bool
+    (let* ((lim (c/codec-default-limits))
+           (opts-spec (gif/gif-decode-opts-make lim nil))
+           (opts-web (gif/gif-decode-opts-make lim t))
+           (hdr (gif-hdr 2 2 129 (hex "ff0080ff000000ff000000ff")))
+           (a1 (gif-frame 0 -1 1 1 1 1 (list 2)))
+           ;; Case A: disp=2 opaque idx 0; Case B: full 2x2 disp=2 trans=3!=bg; Case C: disp=3 opaque red.
+           (raw-a (cat hdr (gif-frame 2 -1 0 0 1 1 (list 0)) a1 ";"))
+           (raw-b (cat hdr (gif-frame 2 3 0 0 2 2 (list 1 3 1 1)) a1 ";"))
+           (raw-c (cat hdr (gif-frame 3 -1 0 0 1 1 (list 1)) a1 ";"))
+           (fr-at (lambda ((raw str) (opts gif/GifDecodeOpts) (idx i64)) -> img/Image
+                    (gif/gifframe-image (nth idx (gif/gifanimation-frames (ok (gif/gif-decode-frames-ex raw opts)))))))
+           (ex0-s (ok (gif/gif-decode-ex raw-a opts-spec))) (ex0-w (ok (gif/gif-decode-ex raw-a opts-web)))
+           (fa1-s (funcall fr-at raw-a opts-spec 1)) (fa1-w (funcall fr-at raw-a opts-web 1))
+           (fb0-s (funcall fr-at raw-b opts-spec 0)) (fb0-w (funcall fr-at raw-b opts-web 0))
+           (fb1-s (funcall fr-at raw-b opts-spec 1)) (fb1-w (funcall fr-at raw-b opts-web 1))
+           (fc1-s (funcall fr-at raw-c opts-spec 1)) (fc1-w (funcall fr-at raw-c opts-web 1))
+           (last-alpha (lambda ((acc i64) (fr gif/GifFrame)) -> i64
+                         (let ((a (img/image-sample-at (gif/gifframe-image fr) 0 0 3))) (if (fx>= acc -1) a a))))
+           (fold-s (car (ok (gif/gif-decode-fold-ex raw-a opts-spec -1 last-alpha))))
+           (fold-w (car (ok (gif/gif-decode-fold-ex raw-a opts-web -1 last-alpha)))))
+      (and (not (gif/gifdecodeopts-transparent-bg opts-spec))
+           (gif/gifdecodeopts-transparent-bg opts-web)
+           (fx= (c/codeclimits-max-bytes (gif/gifdecodeopts-limits opts-web)) (c/codeclimits-max-bytes lim))
+           (samples-ok?
+             ;; Case A: painted idx 0 stays opaque magenta; uncovered/disposed become [0,0,0,0] in web mode.
+             (ex0-s 1 0 0 255) (ex0-s 1 0 3 255)
+             (ex0-w 0 0 0 255) (ex0-w 0 0 2 128) (ex0-w 0 0 3 255) (ex0-w 1 0 0 0) (ex0-w 1 0 3 0)
+             (fa1-s 0 0 0 255) (fa1-s 0 0 3 255) (fa1-w 0 0 0 0) (fa1-w 0 0 3 0) (fa1-w 1 1 1 255)
+             ;; Case B (trans != bg_index): web mode clears both transparent (1,0) and disposed (0,0) to [0,0,0,0].
+             (fb0-s 1 0 0 255) (fb0-s 1 0 3 255) (fb0-w 1 0 3 0) (fb1-s 0 0 3 255) (fb1-w 0 0 3 0)
+             ;; Case C (disposal-3 from initial canvas): web mode restores [0,0,0,0], spec mode restores GCT[0].
+             (fc1-s 0 0 3 255) (fc1-w 0 0 3 0))
+           ;; Case D (fold-ex parity).
+           (fx= fold-s 255) (fx= fold-w 0))))
+
+  ;; Verifies missing-EOI and trailing-code/sub-block LZW tolerance while rejecting truncated, malformed, and OOB frames.
+  (def gif-lzw-eoi-and-trailing () -> bool
+    (let* ((gct (hex "000000ff000000ff000000ff"))
+           (hdr (gif-hdr 2 2 129 gct)) (hdr3 (gif-hdr 3 1 129 gct))
+           (hdr2c (gif-hdr 2 2 128 (hex "000000ffffff")))
+           (want (hex "ff0000ff00ff00ff0000ffffff0000ff")) (want3 (hex "ff0000ff00ff00ff0000ffff"))
+           (mk-raw (lambda ((h str) (w i64) (ht i64) (blk-hex str)) -> str
+                     (cat h (gif-img 0 0 w ht 0 (cat (bytes-byte 2) (hex blk-hex))) ";")))
+           ;; 3. Trailing garbage codes in same sub-block + extra trailing sub-block before 0x00 + valid frame 2.
+           (trail-f0 (gif-img 0 0 2 2 0 (cat (bytes-byte 2) (hex "048c16ffff0301020300"))))
+           (trail-f1 (gif-img 0 0 1 1 0 (gif-lzw-blocks (u8-vec-from-list (list 2)) 2))))
+      (and
+        ;; 1-2. Missing EOI ([4,1,2,3,1], padded [4,1,2,3]), and no initial CLEAR + missing EOI ([1,2,3,1]).
+        (rasters-ok?
+          ((gif/gif-decode (funcall mk-raw hdr 2 2 "028c1600")) 2 2 4 8 want)
+          ((gif/gif-decode (funcall mk-raw hdr3 3 1 "028cf600")) 3 1 4 8 want3)
+          ((gif/gif-decode (funcall mk-raw hdr 2 2 "02d10200")) 2 2 4 8 want))
+        (when-ok (an (gif/gif-decode-frames (cat hdr trail-f0 trail-f1 ";")))
+          (let ((fs (gif/gifanimation-frames an)))
+            (and (fx= (len fs) 2)
+                 (equal (c/u8-string (img/image-bytes (gif/gifframe-image (nth 0 fs)))) want)
+                 (fx= (img/image-sample-at (gif/gifframe-image (nth 1 fs)) 0 0 1) 255))))
+        ;; 4-8. Reject genuinely truncated, early EOI, code > next, overflowing single phrase, and OOB palette index.
+        (err? (gif/gif-decode (funcall mk-raw hdr 2 2 "018c00")))
+        (err? (gif/gif-decode (funcall mk-raw hdr 2 2 "028c5600")))
+        (err? (gif/gif-decode (funcall mk-raw hdr 2 2 "02cc0100")))
+        (err? (gif/gif-decode (funcall mk-raw hdr3 3 1 "024c0c00")))
+        (err? (gif/gif-decode (funcall mk-raw hdr2c 2 2 "028c1600"))))))
+
+  ;; Builds a deterministic noisy 32x32 index vector for realistic delta-cinemagraph LZW testing.
+  (def- fill-delta-idx ((i i64) (st i64) (v !u8-vec)) -> u8-vec
+    (if (fx>= i 1024) v
+      (let ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+        (fill-delta-idx (fx+ i 1) ns (u8-vec-set v i (fxand (fxshr ns 16) 3))))))
+
+  ;; Verifies real-LZW entropy fold budget: accepts legitimate >256:1 flat-art and delta cinemagraphs
+  ;; (<= 4096 B/LZW-byte) while rejecting >4096 B/byte bombs, comment-padded bombs, and >64*max-bytes streams.
+  (def gif-fold-entropy-budget () -> bool
+    (let* ((lim (c/codec-limits 256 256 65536 262144 1048576 256 16384))
+           (hdr (gif-hdr 256 256 129 (hex "000000ff000000ff000000ff")))
+           ;; Solid 256x256 flat-art frame (~410 B LZW -> ~639 B/byte) and noisy 32x32 delta frame (~300+ B LZW).
+           (flat-f (gif-img 0 0 256 256 0 (gif-lzw-subblocks (u8-vec-make 65536 1) 2)))
+           (delta-f (gif-img 16 16 32 32 0 (gif-lzw-subblocks (fill-delta-idx 0 1337 (u8-vec-make 1024 0)) 2)))
+           ;; Hostile 1x1 delta frame (2 B LZW -> 131,072 B/byte >> 4096).
+           (tiny-f (gif-img 0 0 1 1 0 (gif-lzw-blocks (u8-vec-from-list (list 2)) 2)))
+           (cnt (lambda ((acc i64) (_fr gif/GifFrame)) -> i64 (fx+ acc 1)))
+           (flat-12 (cat hdr (rep-str flat-f 12 (strbuf-new 8192)) ";"))
+           (cinema-20 (cat hdr flat-f (rep-str delta-f 19 (strbuf-new 8192)) ";"))
+           (bomb-12 (cat hdr (rep-str tiny-f 12 (strbuf-new 512)) ";"))
+           ;; Comment-padded bomb (4 KB comment + 12 tiny frames) & trailing-sub-block LZW padding bomb (capped at 6 B credit).
+           (cmt-blk (cat (bytes-byte 200) (rep-str "A" 200 (strbuf-new 200))))
+           (cmt-ext (cat "!" (bytes-byte 254) (rep-str cmt-blk 20 (strbuf-new 4200)) (bytes-byte 0)))
+           (bomb-padded (cat hdr cmt-ext (rep-str tiny-f 12 (strbuf-new 512)) ";"))
+           (junk-blk (cat (bytes-byte 255) (rep-str (bytes-byte 255) 255 (strbuf-new 255))))
+           (tiny-junk-f (gif-img 0 0 1 1 0 (cat (bytes-byte 2) (bytes-byte 2) (lzw/lzw-encode (u8-vec-from-list (list 2)) 2)
+                                                (rep-str junk-blk 16 (strbuf-new 4200)) (bytes-byte 0))))
+           (bomb-lzw-pad (cat hdr tiny-junk-f (rep-str tiny-f 11 (strbuf-new 512)) ";"))
+           ;; Over 64*max-bytes hard cap: 65 solid 256x256 frames (<= 4096 B/byte, but > 64*mb -> Err).
+           (over-cap (cat hdr (rep-str flat-f 65 (strbuf-new 32768)) ";"))
+           (no-eoi-raw (hex "028c1600")) (trunc-sub-raw (hex "028c1605")))
+      (and (fx> (fx* 12 262144) (fx* (len flat-12) 256))
+           (fx> (fx* 20 262144) (fx* (len cinema-20) 256))
+           (when-ok (p (gif/gif-decode-fold flat-12 lim 0 cnt)) (fx= (car p) 12))
+           (when-ok (p (gif/gif-decode-fold cinema-20 lim 0 cnt)) (fx= (car p) 20))
+           (err? (gif/gif-decode-fold bomb-12 lim 0 cnt))
+           (err? (gif/gif-decode-fold bomb-padded lim 0 cnt))
+           (err? (gif/gif-decode-fold bomb-lzw-pad lim 0 cnt))
+           (err? (gif/gif-decode-fold over-cap lim 0 cnt))
+           ;; Strict lzw-decode rejects missing-EOI and truncated trailing sub-blocks; lzw-decode-bytes accepts missing-EOI.
+           (err? (lzw/lzw-decode no-eoi-raw 0 4 4 2))
+           (err? (lzw/lzw-decode trunc-sub-raw 0 4 4 2))
+           (when-ok (b (lzw/lzw-decode-bytes no-eoi-raw 0 4 4 2)) (fx= (len b) 4)))))
+)

@@ -1,0 +1,72 @@
+;;; tests/stdlib/media/gif_webp/gif_reg_mods/simd_paint.aln -- SIMD paint-trans, opaque promotion and lzw-decode-u8 parity regressions.
+
+(module gif_webp.gif_reg_mods.simd_paint
+  (import image :as img)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import gif_encode :as ge)
+  (import gif_quant :as gq)
+  (import gif_lzw :as lzw)
+  (import gif_webp.common :only (all-calls? err-eq? err? hex ok rasters-ok? rgb32 rgba rgba32 samples-ok? u32s-ok?
+            when-ok when-oks))
+  (import gif_webp.bmp_gif :only (gif-frame gif-hdr gif-img gif-lzw-blocks gif-lzw-subblocks mk-gce-d rep-str))
+  (export gif-simd-trans-and-lzw-u8)
+
+  ;; Fills a 99x19 pattern exercising >=32-px transparent runs, >=32-px opaque runs, mixed 16-px masks, and unaligned tail.
+  (def- fill-gif-simd-idx ((w i64) (h i64) (mode i64) (i i64) (n i64) (v !u8-vec)) -> u8-vec
+    (if (fx>= i n) v
+      (let* ((x (fxmod i w)) (y (fx/ i w))
+             (c (cond
+                  ((fx= mode 0) (fx+ 1 (fxmod (fx+ x y) 3)))
+                  ((fx= mode 1) (cond ((fx< x 35) 0) ((fx< x 70) (fx+ 1 (fxmod (fx+ x y) 3))) ((fx= (fxand (fx+ x y) 3) 0) 0) (t 2)))
+                  ((fx= mode 3) (fxand (fx+ (fx* x 13) (fx+ (fx* y 29) (fxshr (fx* x y) 3))) 3))
+                  (t (fx+ 1 (fxmod (fx+ x (fxshl y 1)) 3))))))
+        (fill-gif-simd-idx w h mode (fx+ i 1) n (u8-vec-set v i c)))))
+
+  ;; Verifies every pixel of decoded RGBA frame fb matches expected color table indices against previous frame prev-fb.
+  (def- check-gif-simd-frame ((fb u8-vec) (prev-fb u8-vec) (idx u8-vec) (trans i64) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((c (u8-vec-ref idx i)) (o (fxshl i 2))
+             (exp (cond ((and (fx>= trans 0) (fx= c trans)) (u8-vec-u32-at prev-fb o))
+                        ((fx= c 0) 4278190080) ((fx= c 1) 4278190335) ((fx= c 2) 4278255360) (t 4294901760))))
+        (and (fx= (u8-vec-u32-at fb o) exp) (check-gif-simd-frame fb prev-fb idx trans (fx+ i 1) n)))))
+
+  ;; Tests Gap #4A: lzw-decode-u8 vs lzw-decode-bytes parity (>510-byte multi-subblock stream) and SIMD paint-trans / opaque-promotion / disposal.
+  (def gif-simd-trans-and-lzw-u8 () -> bool
+    (let* ((w 99) (h 19) (n (fx* w h)) (n3 6000)
+           (hdr (gif-hdr w h 129 (hex "000000ff000000ff000000ff")))
+           (i0 (fill-gif-simd-idx w h 0 0 n (u8-vec-make n 0)))
+           (i1 (fill-gif-simd-idx w h 1 0 n (u8-vec-make n 0)))
+           (i2 (fill-gif-simd-idx w h 2 0 n (u8-vec-make n 0)))
+           ;; High-entropy 100x60 pattern yields >1200 LZW bytes (>=5 sub-blocks) exercising multi-subblock refill.
+           (i3 (fill-gif-simd-idx 100 60 3 0 n3 (u8-vec-make n3 0)))
+           (b0 (gif-lzw-subblocks i0 2)) (b1 (gif-lzw-subblocks i1 2))
+           (b2 (gif-lzw-subblocks i2 2)) (b3 (gif-lzw-subblocks i3 2))
+           ;; Direct lzw-decode-u8 vs lzw-decode-bytes parity on >=5-subblock (>510 B) stream.
+           (lzw-ok (and (fx> (len b3) 510)
+                        (when-oks ((v1 (lzw/lzw-decode-u8 b3 1 (len b3) n3 2))
+                                   (s2 (lzw/lzw-decode-bytes b3 1 (len b3) n3 2)))
+                          (and (fx>= (u8-vec-len v1) n3)
+                               (equal (bytes-from-tvec v1 0 n3) s2)
+                               (equal (bytes-from-tvec v1 0 n3) (bytes-from-tvec i3 0 n3))))))
+           ;; Frame 2: trans=0 with ZERO 0-bytes triggers u8-vec-find opaque promotion + disposal=2; Frame 3 paints over cleared bg.
+           (raw (cat hdr
+                     (mk-gce-d 1 -1 4) (gif-img 0 0 w h 0 b0)
+                     (mk-gce-d 3 0 4) (gif-img 0 0 w h 0 b1)
+                     (mk-gce-d 2 0 4) (gif-img 0 0 w h 0 b2)
+                     (mk-gce-d 1 0 4) (gif-img 0 0 w h 0 b1) ";"))
+           (bg-row (u8-vec-make (fxshl n 2) 0)))
+      (when-ok (anim (gif/gif-decode-frames raw))
+        (let ((fs (gif/gifanimation-frames anim)))
+          (and lzw-ok (fx= (len fs) 4)
+               (let ((fb0 (img/image-bytes (gif/gifframe-image (at fs 0))))
+                     (fb1 (img/image-bytes (gif/gifframe-image (at fs 1))))
+                     (fb2 (img/image-bytes (gif/gifframe-image (at fs 2))))
+                     (fb3 (img/image-bytes (gif/gifframe-image (at fs 3)))))
+                 (and (check-gif-simd-frame fb0 bg-row i0 -1 0 n)
+                      (check-gif-simd-frame fb1 fb0 i1 0 0 n)
+                      (check-gif-simd-frame fb2 fb0 i2 0 0 n)
+                      ;; Frame 3 transparent pixels see cleared bg (0x00000000 in GIF89a disposal-2 transparent mode).
+                      (u32s-ok? (fb3 0 0) (fb3 (fxshl 34 2) 0))
+                      (not (fx= (u8-vec-u32-at fb3 (fxshl 35 2)) 0)))))))))
+)

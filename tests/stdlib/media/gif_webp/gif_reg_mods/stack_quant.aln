@@ -1,0 +1,110 @@
+;;; tests/stdlib/media/gif_webp/gif_reg_mods/stack_quant.aln -- GIF stack safety, LZW cap and quantizer regressions.
+
+(module gif_webp.gif_reg_mods.stack_quant
+  (import image :as img)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import gif_encode :as ge)
+  (import gif_quant :as gq)
+  (import gif_lzw :as lzw)
+  (import gif_webp.common :only (all-calls? err-eq? err? hex ok rasters-ok? rgb32 rgba rgba32 samples-ok? u32s-ok?
+            when-ok when-oks))
+  (import gif_webp.bmp_gif :only (gif-frame gif-hdr gif-img gif-lzw-blocks gif-lzw-subblocks mk-gce-d rep-str))
+  (export gif-many-frames-stack-safe gif-lzw-cap-and-quant-o1-stack gif-m3b-enc-quant-regressions)
+
+  ;; Builds k copies of im and 1-cs delays for multi-frame GIF encoder stack-safety testing.
+  (def- mk-gif-frames ((im img/Image) (k i64) (fs (list img/Image)) (ds (list i64))) -> (pair (list img/Image) (list i64))
+    (if (fx<= k 0) (cons fs ds) (mk-gif-frames im (fx- k 1) (cons im fs) (cons 1 ds))))
+
+  ;; Verifies multi-frame gif_encode runs in O(1) stack on Wasm32 --wasm-no-tail-call (4000 frames).
+  (def gif-many-frames-stack-safe () -> bool
+    (let* ((im (rgba 1 1 (hex "ff0000ff")))
+           (fd (mk-gif-frames im 4000 nil nil))
+           (lim (c/codec-limits 16384 16384 16777216 16777216 16777216 4096 100000)))
+      (when-ok (bs (ge/encode (car fd) (cdr fd) 0 nil lim)) (fx> (len bs) 100000))))
+
+  ;; Fills a 16x16 RGBA8 raster with 256 distinct RGB444 colors to exercise all 256 palette selections.
+  (def- fill-256-colors ((i i64) (v !u8-vec)) -> u8-vec
+    (if (fx= i 256) v
+      (let ((px (rgb32 (fxshl (fxand i 7) 5) (fxshl (fxand (fxshr i 3) 7) 5) (fxshl (fxand (fxshr i 6) 3) 6))))
+        (fill-256-colors (fx+ i 1) (u8-vec-set-u32 v (fxshl i 2) px)))))
+
+  ;; Verifies gif_encode fails closed above GIF LZW's 8,388,608-pixel ceiling under codec-limits-webp,
+  ;; and that 256-color quantization + GIF roundtrip stays O(1) stack on Wasm32 --wasm-no-tail-call.
+  (def gif-lzw-cap-and-quant-o1-stack () -> bool
+    (let* ((wlim (c/codec-limits-webp 16384 16384 16777216 67108864 67108864 2048 524288))
+           (cap-rej (when-ok (big (img/image-make 4096 2049 4 8 (u8-vec-make 33570816 255)))
+                      (err-eq? (gif/gif-encode-opts big nil wlim) "gif: dimensions or output exceed limits")))
+           (q256-ok (when-oks ((im256 (img/image-make 16 16 4 8 (fill-256-colors 0 (u8-vec-make 1024 0))))
+                               (gb (gif/gif-encode im256)) (dec (gif/gif-decode gb)))
+                      (and (fx= (img/image-width dec) 16) (fx= (img/image-height dec) 16)))))
+      (and cap-rej q256-ok)))
+
+  ;; Builds an RGBA8 u8-vec of w*h pixels with deterministic multi-color noise (triggers LZW 12-bit Clear codes when large).
+  (def- mk-gif-noisy-rgba ((dst !u8-vec) (i i64) (n i64) (st i64) (with-trans bool)) -> u8-vec
+    (if (fx>= i n) dst
+      (let* ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+             (a (if (and with-trans (fx= (fxand i 7) 0)) 0 255))
+             (px (rgba32 (fxand (fxshr ns 16) 255) (fxand (fxshr ns 8) 255) (fxand ns 255) a)))
+        (mk-gif-noisy-rgba (u8-vec-set-u32 dst (fxshl i 2) px) (fx+ i 1) n ns with-trans))))
+
+  ;; Checks that decoded RGBA pixels match the quantized palette-expanded reference byte for byte.
+  (def- gif-quant-matches? ((dec u8-vec) (q gq/Quant) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((idx (u8-vec-ref (gq/quant-indices q) i))
+             (tr (and (gq/quant-transparent q) (fx= idx 0)))
+             (want (if tr 0 (fxor (i64-vec-ref (gq/quant-palette q) idx) (fxshl 255 24)))))
+        (and (fx= (u8-vec-u32-at dec (fxshl i 2)) want) (gif-quant-matches? dec q (fx+ i 1) n)))))
+
+  ;; Round-trips one odd-width RGBA frame through gif-encode-anim-opts and gif-decode, verifying exact quantized parity.
+  (def- check-gif-odd-w ((w i64) (h i64) (dither bool) (with-trans bool)) -> bool
+    (let* ((raw (mk-gif-noisy-rgba (u8-vec-make (fxshl (fx* w h) 2) 0) 0 (fx* w h) (fx+ (fx* w 31) 7) with-trans))
+           (im (ok (img/image-make-cs w h 4 8 'rgba raw)))
+           (q (gq/quantize raw w dither)))
+      (when-oks ((enc (gif/gif-encode-anim-opts (list im) (list 5) 0 dither (c/codec-default-limits)))
+                 (dec (gif/gif-decode enc)))
+        (and (fx= (img/image-width dec) w) (fx= (img/image-height dec) h)
+             (gif-quant-matches? (img/image-bytes dec) q 0 (fx* w h))))))
+
+  ;; Verifies odd widths 1..65 across dither on/off and opaque/transparent.
+  (def- check-gif-odd-widths ((ws (list i64))) -> bool
+    (if (null ws) t
+      (let ((w (car ws)))
+        (and (all-calls? check-gif-odd-w (w 9 nil nil) (w 9 t nil) (w 9 nil t) (w 9 t t))
+             (check-gif-odd-widths (cdr ws))))))
+
+  ;; Builds a 64x32 UI frame with a movable solid bar at row y0 (exercises same-palette AVX2 delta-same & 1x1 unchanged).
+  (def- mk-gif-bar-frame ((dst !u8-vec) (y i64) (x i64) (y0 i64) (accent i64)) -> u8-vec
+    (cond
+      ((fx>= y 32) dst)
+      ((fx>= x 64) (mk-gif-bar-frame dst (fx+ y 1) 0 y0 accent))
+      (t (let* ((in-bar (and (fx>= y y0) (fx< y (fx+ y0 4)) (fx>= x 8) (fx< x 48)))
+                (px (if in-bar accent (rgb32 240 240 248))))
+           (mk-gif-bar-frame (u8-vec-set-u32 dst (fxshl (fx+ (fx* y 64) x) 2) px) y (fx+ x 1) y0 accent)))))
+
+  ;; Verifies Wave M3B GIF encode regressions: LZW 12-bit Clear-code boundary, odd widths 1..65, all-transparent frame,
+  ;; and multi-frame same-palette (delta-same + 1x1 unchanged) and differing-palette (delta-diff) exact decoded roundtrip.
+  (def gif-m3b-enc-quant-regressions () -> bool
+    (let* (;; 128x128 high-entropy 256-color frame -> >16K pixels, exceeds 4096 LZW codes and exercises Clear-code resets!
+           (ok-lzw12 (and (check-gif-odd-w 128 128 nil nil) (check-gif-odd-w 128 128 t nil)))
+           ;; 100% transparent frame edge case (npal == first == 1).
+           (all-tr (ok (img/image-make-cs 13 7 4 8 'rgba (u8-vec-make (fx* (fx* 13 7) 4) 0))))
+           (ok-tr (when-oks ((enc (gif/gif-encode-anim-opts (list all-tr) (list 5) 0 nil (c/codec-default-limits)))
+                             (dec (gif/gif-decode enc)))
+                    (and (fx= (img/image-width dec) 13) (fx= (img/image-height dec) 7)
+                         (fx= (img/image-sample-at dec 0 0 3) 0))))
+           ;; Multi-frame same-palette (f0 -> f1 moved bar -> f1 unchanged 1x1 delta) + differing-palette (f2 new accent).
+           (c1 (rgb32 32 128 240)) (c2 (rgb32 224 48 48))
+           (f0 (ok (img/image-make-cs 64 32 4 8 'rgba (mk-gif-bar-frame (u8-vec-make 8192 0) 0 0 6 c1))))
+           (f1 (ok (img/image-make-cs 64 32 4 8 'rgba (mk-gif-bar-frame (u8-vec-make 8192 0) 0 0 18 c1))))
+           (f2 (ok (img/image-make-cs 64 32 4 8 'rgba (mk-gif-bar-frame (u8-vec-make 8192 0) 0 0 12 c2))))
+           (ok-anim (when-oks ((enc (gif/gif-encode-anim (list f0 f1 f1 f2) (list 5 5 5 5) 0))
+                               (anim (gif/gif-decode-frames enc)))
+                      (let ((frs (gif/gifanimation-frames anim)))
+                        (and (fx= (length frs) 4)
+                             (img/image-equal? (gif/gifframe-image (nth 0 frs)) f0)
+                             (img/image-equal? (gif/gifframe-image (nth 1 frs)) f1)
+                             (img/image-equal? (gif/gifframe-image (nth 2 frs)) f1)
+                             (img/image-equal? (gif/gifframe-image (nth 3 frs)) f2))))))
+      (and ok-lzw12 ok-tr ok-anim (check-gif-odd-widths (list 1 3 7 13 33 65)))))
+)
