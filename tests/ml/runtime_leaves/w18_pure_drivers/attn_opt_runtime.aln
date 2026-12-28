@@ -1,0 +1,238 @@
+;;; The optimizer guard, DLRM interaction and Kimi code of ext/ml/alien_ml_rt.c on top of its leaves, called from Alien: CPU
+;;; optimizer steps against attn_opt_refs.als and wire lines on a CPU session, then the same dispatchers on a session whose
+;;; CUDA driver is strict_cuda.aln. m18_w10c_cuda_attn_opt_fs_test.aln builds the C source with trapping UBSan and once more
+;;; for Valgrind.
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+(import w18_pure_drivers.c_abi :as c)
+(import w18_pure_drivers.attn_opt_steps :as o)
+(import w18_pure_drivers.strict_cuda :as cuda)
+
+(extern-c ref-f16-leaf "w10c_og_cpu_adagrad"
+  ((w c-ptr) (wn i64) (g c-ptr) (gn i64) (s c-ptr) (sn i64) (c c-ptr) (cn i64) (t c-ptr) (tn i64) (inv i64) (kind i64)) -> i64)
+
+;; Fills slot i of session st with a tensor on the CPU or on the device and returns the slot.
+(def- tensor! ((st int) (i i64) (cuda bool) (dtype i64) (numel int) (nbytes int) (at int)) -> int !ffi
+  (let ((s (c/c-fill! (c/c-in-at st "RtState.slots[0]" i) "RtSlot" "in_use" 1 "gen" 1 "is_cuda" (if cuda 1 0) "dtype" dtype
+                      "numel" numel "nbytes" nbytes)))
+    (if cuda (c/c-fill! s "RtSlot" "dev_ptr" (cuda/grant! at nbytes)) (c/c-fill! s "RtSlot" "host_ptr" at))))
+
+;; A CPU tensor in slot i that fills block p.
+(def- host! ((st int) (i i64) (dtype i64) (numel i64) (p int)) -> int !ffi (tensor! st i nil dtype numel (k/size p) p))
+
+;; The handle of slot i as a token.
+(def- handle ((i i64)) -> str !ffi (str (c/c-call "rt_make_handle" i 1)))
+
+;; Handles of n slots from slot i on.
+(def- handles ((i i64) (n i64)) -> (list str) !ffi (if (fx= n 0) nil (cons (handle i) (handles (fx+ i 1) (fx- n 1)))))
+
+;; A C array with the addresses of the strings ss.
+(def- argv ((ss (list str))) -> int !ffi (k/i64s (k/listing (lambda ((i i64)) -> any (k/cstr (nth i ss))) (len ss))))
+
+;; Sends a wire line, a verb and its arguments, to dispatcher which: g for the guard, b for the interaction, k for Kimi. The
+;; result is what it returned and the error code.
+(def- send ((which str) (st int) (line (list str))) -> (pair i64 str) !ffi
+  (k/scope
+    (let* ((verb (k/cstr (car line))) (toks (argv (cons "id" (cons "0" line)))) (n (fx+ 2 (len line))) (reply (k/zbuf 512))
+           (code (k/zbuf 64))
+           (msg (k/zbuf 256))
+           (rc (cond ((equal which "g") (c/c-call "rt_og_try_dispatch" st verb toks n reply 512 code msg 256))
+                     ((equal which "b") (c/c-call "rt_cuda_interact_bmm_try_dispatch" st verb toks n reply 512 code msg 256))
+                     (t (c/c-call "rt_cuda_kimi_try_dispatch" st verb toks n reply 512 code msg 256)))))
+      (cons rc (k/cstr-at code 64)))))
+
+;; Whether that line is accepted.
+(def- accepted? ((which str) (st int) (line (list str))) -> bool !ffi (fx= (car (send which st line)) 1))
+
+;; Whether that line fails with the error code want.
+(def- fails? ((which str) (st int) (line (list str)) (want str)) -> bool !ffi
+  (let ((r (send which st line))) (and (fx= (car r) -1) (equal (cdr r) want))))
+
+;; ---------------------------------------------------------------------------
+;; CPU session
+;; ---------------------------------------------------------------------------
+
+;; Runs AdamW on the slots p, g, m, v and flag, with a step state and a scale where they are not 0. The result is the
+;; error code, or "" after a step.
+(def- adamw ((st int) (cfg int) (p int) (g int) (m int) (v int) (flag int) (state int) (inv int)) -> str !ffi
+  (let ((code (k/zbuf 64))
+        (args (c/c-make "RtOgAdamArgs" "p" p "g" g "m" m "v" v "flag" flag "state" state "inv" inv)))
+    (if (c/c-call "rt_og_adamw" st args cfg 0 code (k/zbuf 256) 256) "" (cat "refused " (k/cstr-at code 64)))))
+
+;; Element i of the gradient of kind 0 to 2 for the AdamW check, stored in g.
+(def- put-gradient! ((g int) (kind i64) (i i64)) -> any !ffi
+  (if (fx= kind 0) (k/f32! g i (f64+ -0.3 (f64* 0.11 (f64 i))))
+      (ffi-write-u16 g (fx* 2 i) (fx+ (fx* 16 i) (if (fx= kind 1) 15936 14400)))))
+
+;; Step 3 of AdamW on 8 weights with unequal betas. The step number and the scale come from the configuration, or from
+;; a state tensor and a scale tensor. The result must have the bytes of the reference.
+(def- check-adamw ((st int) (kind i64) (resident bool)) -> bool !ffi
+  (k/scope
+    (let* ((f32 (c/c-const "DT_F32")) (dtype (nth kind (list f32 (c/c-const "DT_BF16") (c/c-const "DT_F16"))))
+           (fill (lambda ((base f64) (step f64)) -> any
+                   (let ((x (k/buf 32))) (k/times (i 0 8) (k/f32! x i (f64+ base (f64* step (f64 i))))) x)))
+           (p (fill 1.5 0.1)) (m (fill -0.15 0.05)) (v (fill 0.02 0.02)) (p2 (o/twin p)) (m2 (o/twin m)) (v2 (o/twin v))
+           (g (k/buf (if (fx= kind 0) 32 16))) (cfg (o/config '(0.01 0.75 0.95 0.000001 0.02) 3 0 0)))
+      (k/times (i 0 8) (put-gradient! g kind i))
+      (if (not resident) (c/c-fill! cfg "RtOgCfg" "has_inv_lit" 1 "inv_lit" (f64->f32-bits 0.5)) nil)
+      (k/chk! "AdamW step"
+        (equal (adamw st cfg (host! st 1 f32 8 p) (host! st 2 dtype 8 g) (host! st 3 f32 8 m) (host! st 4 f32 8 v)
+                      (host! st 5 (c/c-const "DT_I32") 1 (k/i32s '(0)))
+                      (if resident (host! st 6 (c/c-const "DT_F64") 3 (k/f64s '(2.0 0.5625 0.9025))) 0)
+                      (if resident (host! st 7 f32 1 (k/f32s '(0.5))) 0)) ""))
+      (o/ref-adamw! cfg p2 g m2 v2 kind 3 0.5)
+      (k/chk! "AdamW step is bit-exact" (and (o/same-rows? p p2) (o/same-rows? m m2) (o/same-rows? v v2))))))
+
+;; A decay factor of exactly zero wipes the weight, and empty tensors may not share a slot with each other.
+(def- check-cpu-refusals ((st int)) -> bool !ffi
+  (k/scope
+    (let* ((f32 (c/c-const "DT_F32")) (e 7.450580596923828e-9)
+           (cfg (o/config (list (f64+ 1.0 e) 0.9 0.999 1e-8 (f64- 1.0 e)) 1 0 0))
+           (weight (k/f32s '(3.0))) (one (lambda ((i i64)) -> any (host! st i f32 1 (k/f32s '(0.0)))))
+           (flag (host! st 5 (c/c-const "DT_I32") 1 (k/i32s '(0)))))
+      (k/chk! "decay is not fused"
+        (and (equal (adamw st cfg (host! st 1 f32 1 weight) (one 2) (one 3) (one 4) flag 0 0) "")
+             (f64= (ffi-read-f32 weight 0) 0.0)))
+      (let ((a (host! st 10 f32 0 0)) (b (host! st 11 f32 0 0)) (d (host! st 12 f32 0 0))
+            (rows (o/config '(0.01 0.0 0.0 0.000001 0.0) 0 0 4)))
+        (k/chk! "empty weights alias the moments" (equal (adamw st cfg a b a d flag 0 0) "refused BAD_ARG"))
+        (k/chk! "empty weights alias the gradient" (equal (adamw st cfg a a b d flag 0 0) "refused BAD_ARG"))
+        (k/each ((other (list int)) (list (list a b) (list b a)))
+          (let ((code (k/zbuf 64)) (args (c/c-make "RtOgAdagradArgs" "w" a "g" (nth 0 other) "s" (nth 1 other) "flag" flag)))
+            (k/chk! "empty Adagrad rows alias"
+              (and (not (c/c-call "rt_og_adagrad" st args rows 0 code (k/zbuf 256) 256))
+                   (equal (k/cstr-at code 64) "BAD_ARG")))))))))
+
+;; AdamW lines with a token of 70 KB, with more than 64 KB in all, and with a stale handle before a bad step number.
+(def- check-token-limits ((st int)) -> bool !ffi
+  (let ((line (lambda ((p str) (g str) (rest str) (step str)) -> any
+                (list "ADAMW_STEP_GUARDED" p g rest rest rest "0.001" "0.9" "0.999" "1e-8" "0.01" step)))
+        (half (s/repeat "1" 35000)))
+    (k/chk! "token of 70 KB" (fails? "g" st (line "1" "2" "3" (s/repeat "9" 71680)) "ERR_PARSE"))
+    (k/chk! "tokens of 70 KB in all" (fails? "g" st (line half half "3" "1") "ERR_PARSE"))
+    (k/chk! "stale handle before a bad step" (fails? "g" st (line "9999" "9999" "9999" "notanint") "ERR_STALE_HANDLE"))))
+
+;; Subnormal F16 gradients through the dispatcher and straight through the leaf give the same rows.
+(def- check-adagrad-line ((st int)) -> bool !ffi
+  (k/scope
+    (let* ((f32 (c/c-const "DT_F32")) (wg (o/subnormal-rows)) (w (car wg)) (g (cdr wg)) (s (k/f32s '(0.25 0.5 0.75)))
+           (w2 (o/twin w)) (s2 (o/twin s)))
+      (host! st 20 f32 111 w)
+      (host! st 21 (c/c-const "DT_F16") 111 g)
+      (host! st 22 f32 3 s)
+      (host! st 23 (c/c-const "DT_I32") 1 (k/i32s '(0)))
+      (host! st 24 f32 1 (k/f32s '(0.5)))
+      (k/chk! "Adagrad line"
+        (accepted? "g" st (cons "ROWWISE_ADAGRAD_GUARDED"
+                                (append (handles 20 4) (list "3" "37" "0.01" "0.01" "1e-6" (cat "h:" (handle 24)))))))
+      (k/chk! "Adagrad leaf"
+        (fx= (ref-f16-leaf w2 444 g 222 s2 12 (o/config '(0.01 0.0 0.0 0.000001 0.01) 0 3 37) 80 (k/buf 128) 128
+                           (f64->f32-bits 0.5) 18) 1))
+      (k/chk! "Adagrad line and leaf agree" (and (o/same-rows? w w2) (o/same-rows? s s2))))))
+
+;; Every group on one CPU session.
+(def- check-cpu () -> bool !ffi
+  (k/scope
+    (let ((st (c/c-new "RtState")))
+      (k/times (kind 0 3) (k/each (resident (list nil t)) (check-adamw st kind resident)))
+      (check-cpu-refusals st)
+      (check-token-limits st)
+      (check-adagrad-line st)
+      (c/c-call "rt_og_chain_teardown" st)
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; CUDA session
+;; ---------------------------------------------------------------------------
+
+;; A device tensor in slot i at address at.
+(def- device! ((st int) (i i64) (dtype i64) (numel int) (nbytes int) (at int)) -> int !ffi (tensor! st i t dtype numel nbytes at))
+
+;; Guard lines: a flag cleared, a gradient checked, an AdamW step and a new scale.
+(def- check-guard-lines ((st int)) -> bool !ffi
+  (let ((f32 (c/c-const "DT_F32")))
+    (k/times (i 1 5) (device! st i f32 16 64 (fx+ 61440 (fx* 4096 i))))
+    (device! st 5 (c/c-const "DT_I32") 1 4 81920)
+    (device! st 6 (c/c-const "DT_F64") 3 24 86016)
+    (device! st 7 f32 1 4 90112)
+    (k/chk! "flag cleared" (and (accepted? "g" st (list "GRAD_FINITE_INIT" (handle 5))) (= (cuda/memsets) 1)))
+    (k/chk! "gradient checked" (and (accepted? "g" st (list "GRAD_FINITE_CHECK" (handle 2) (handle 5))) (= (cuda/launches) 1)))
+    (k/chk! "AdamW launched"
+      (and (accepted? "g" st (cons "ADAMW_STEP_GUARDED" (append (handles 1 5) '("0.001" "0.9" "0.999" "1e-8" "0.01" "1"))))
+           (= (cuda/launches) 2)))
+    (k/chk! "scale set" (and (accepted? "g" st (list "GRAD_GUARD_SCALE_SET" (handle 7) "0.5")) (= (cuda/memsets) 2)))))
+
+;; Interaction lines for a batch of 2: workspace, forward and backward products and a slice copy.
+(def- check-bmm-lines ((st int)) -> bool !ffi
+  (let ((f32 (c/c-const "DT_F32")) (i32 (c/c-const "DT_I32")))
+    (device! st 10 f32 64 256 131072)
+    (device! st 11 i32 6 24 135168)
+    (device! st 12 i32 6 24 139264)
+    (device! st 13 f32 28 112 143360)
+    (device! st 14 f32 64 256 147456)
+    (k/chk! "workspace prepared" (accepted? "b" st '("INTERACT_BMM_PREPARE" "4096")))
+    (k/chk! "forward product"
+      (and (accepted? "b" st (cons "INTERACT_BMM_FWD" (append (handles 10 4) '("2" "4" "8" "6")))) (= (cuda/products) 1)))
+    (k/chk! "backward product"
+      (and (accepted? "b" st (list "INTERACT_BMM_BWD" (handle 10) (handle 13) (handle 14) "2" "4" "8" "6"))
+           (= (cuda/products) 2)))
+    (k/chk! "slice copy" (accepted? "b" st (list "COPY_2D_SLICE" (handle 10) (handle 14) "2" "8" "0" "8" "0" "8" "0.5")))))
+
+;; Whether ok holds and n kernels were launched after before.
+(def- launched? ((ok bool) (before int) (n i64)) -> bool !ffi (and ok (= (- (cuda/launches) before) n)))
+
+;; The largest batch, 2^31 - 1, takes 32769 launches per kernel without a 32-bit overflow.
+(def- check-largest-batch ((st int)) -> bool !ffi
+  (k/scope
+    (let* ((f32 (c/c-const "DT_F32")) (n 2147483647) (code (k/zbuf 64)) (msg (k/zbuf 256))
+           (feats (device! st 15 f32 n (fx* 4 n) 4294967296)) (out (device! st 16 f32 n (fx* 4 n) 17179869184))
+           (grad (device! st 17 f32 n (fx* 4 n) 30064771072)) (row (c/c-in-at st "RtState.slots[0]" 11))
+           (col (c/c-in-at st "RtState.slots[0]" 12)))
+      (let ((l0 (cuda/launches)))
+        (k/chk! "largest forward batch"
+          (launched? (c/c-call "rt_interact_bmm_fwd" st f32 feats row col out n 1 1 0 code msg 256) l0 32769)))
+      (let ((l0 (cuda/launches)))
+        (k/chk! "largest backward batch"
+          (launched? (c/c-call "rt_interact_bmm_bwd" st f32 feats out grad n 1 1 0 code msg 256) l0 65538)))
+      (let ((l0 (cuda/launches)))
+        (k/chk! "largest slice copy"
+          (launched? (c/c-call "rt_interact_bmm_copy_2d_slice_scaled" st f32 feats out n 1 0 1 0 1 1.0 t code msg 256)
+                     l0 32769))))))
+
+;; An FP8 conversion that passes its plan reaches the module guard, one into 2 bytes does not, and an unknown verb fails.
+(def- check-kimi-lines ((st int)) -> bool !ffi
+  (let ((_a (device! st 20 (c/c-const "DT_U8") 16384 16384 196608)) (_b (device! st 21 (c/c-const "DT_F32") 1 4 229376))
+        (out (device! st 22 (c/c-const "DT_BF16") 16384 32768 262144))
+        (line (cons "DS_FP8_TO_BF16" (append (handles 20 3) '("128" "128")))))
+    (k/chk! "conversion reaches the module" (fails? "k" st line "ERR_NO_CUDA"))
+    (c/c-fill! out "RtSlot" "nbytes" 2)
+    (k/chk! "conversion into 2 bytes" (fails? "k" st line "ERR_INVALID_ARG"))
+    (c/c-fill! out "RtSlot" "nbytes" 32768)
+    (k/chk! "unknown Kimi verb" (fails? "k" st '("KIMI_UNKNOWN") "ERR_PARSE"))))
+
+;; Every group on one session with the strict driver, which must have everything back at the end.
+(def- check-cuda () -> bool (!io !ffi)
+  (k/scope
+    (let ((st (c/c-new "RtState")))
+      (cuda/install! st (k/zbuf 1024))
+      (check-guard-lines st)
+      (check-bmm-lines st)
+      (check-largest-batch st)
+      (check-kimi-lines st)
+      (c/c-call "rt_cuda_interact_bmm_teardown" st)
+      (c/c-call "rt_og_chain_teardown" st)
+      (c/c-call "rt_km_cleanup" st)
+      (let ((late (ffi-read-ptr (c/c-in st "RtState.cu.sampling_teardown") 0)))
+        (if (= late 0) nil (call-c-fn (c-fn (c-ptr) -> void) late st)))
+      (k/chk! "driver objects returned" (cuda/settled?))
+      (print (cat "ATTN_OPT_CUDA launches=" (str (cuda/launches)) " products=" (str (cuda/products)) " fills=" (str (cuda/memsets))
+                  " copies=" (str (cuda/copies)) " waits=" (str (cuda/waits))))
+      t)))
+
+;; Both sessions in turn. The runner pins the last line: the number of checks and the hash of every driver call.
+(def main () -> i64 (!io !ffi)
+  (check-cpu)
+  (check-cuda)
+  (print (cat "ATTN_OPT_RUNTIME_OK checks=" (str (k/checks)) " trace=" (str (cuda/trace))))
+  0)

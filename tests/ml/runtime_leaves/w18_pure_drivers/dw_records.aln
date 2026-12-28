@@ -1,0 +1,56 @@
+;;; The C structs that the AlienDW stream leaves share with ext/ml/rt_dw_stream.c, by member name.
+
+(module w18_pure_drivers.dw_records
+  (import w18_pure_drivers.driver_kit :as k)
+  (export get put! size-of stream-config)
+
+  ;; Structs with their size, then each member with its offset and type.
+  (def- structs () -> (list any)
+    '((queue 48 (produced 0 u64) (host-done 8 u64) (published 16 u64) (acquired 24 u64) (input-status 32 i32)
+             (final-status 36 i32)
+             (stopping 43 u8) (input-ended 44 u8) (finished 45 u8) (faulted 46 u8))
+      (out 312 (slab 0 u64) (slab-bytes 8 u64) (sequence 16 u64) (state 272 i32) (released 296 u8) (compute 304 u64))
+      (host 24 (data 0 u64) (sparse-ids 8 u64) (uhm-ids 16 u64))
+      (source 48 (fd 0 i32) (kind 4 i32) (pos 8 u64) (end 16 u64) (memory 24 u64) (at 32 u64) (len 40 u64))
+      (read 56 (done 16 u64) (want 24 u64) (nfds 44 i32) (timeout 48 i32))
+      (pollfd 8 (fd 0 i32) (events 4 u16) (revents 6 u16))
+      (step 40 (act 0 i32) (notify 8 i32) (rc 12 i32) (host 16 u64) (out 24 u64) (sequence 32 u64))
+      (submit 656 (operands 168 u64) (blocks 344 i32) (fault 360 u64) (args 368 u64))
+      (target 32 (slot 0 u64) (handle 8 u64) (nbytes 16 u64) (dtype 24 i32) (writable 28 i32))
+      (config 96 (backend 24 i32) (offset-dtype 32 i32) (max-sparse 40 u64) (max-uhm 48 u64) (max-frame 56 u64) (rows 64 u64)
+              (seed 72 u64) (mean 80 u64) (inv-std 88 u64))))
+
+  ;; Row of name in xs.
+  (def- row-of ((name any) (xs (list any))) -> any
+    (cond ((null xs) (error (cat "dw_records: no " (str name)))) ((eq (car (car xs)) name) (car xs)) (t (row-of name (cdr xs)))))
+
+  ;; Offset and type of a member.
+  (def- member-of ((type any) (name any)) -> any (cdr (row-of name (cdr (cdr (row-of type (structs)))))))
+
+  ;; (size-of type): bytes of a struct.
+  (defmacro size-of (type) (nth 1 (row-of type (structs))))
+
+  ;; (get p type member): that member of the struct at p.
+  (defmacro get (p type name)
+    (let ((m (member-of type name)))
+      (list (nth 1 (assoc (nth 1 m) '((u64 ffi-read-u64) (i32 ffi-read-i32) (u16 ffi-read-u16) (u8 ffi-read-u8)))) p (nth 0 m))))
+
+  ;; (put! p type member v ...): stores each v in the member before it and gives p.
+  (defmacro put! (p type &rest xs)
+    (let ((r `record#)) `(let ((,r ,p)) ,@(stores r type xs) ,r)))
+
+  ;; Code that stores the member and value pairs xs.
+  (def- stores ((p any) (type any) (xs (list any))) -> (list any)
+    (if (null xs) nil
+      (let ((m (member-of type (car xs))))
+        (cons (list (nth 1 (assoc (nth 1 m) '((u64 ffi-write-u64) (i32 ffi-write-i32) (u16 ffi-write-u16) (u8 ffi-write-u8))))
+                    p (nth 0 m) (car (cdr xs)))
+              (stores p type (cdr (cdr xs)))))))
+
+  ;; A stream configuration: the eight counts of its first words, its limits on sparse ids, UHM ids and frame bytes, the rows
+  ;; of its tables, the hash seed, and the mean and inverse deviation of each dense column. Offsets are 64-bit integers.
+  (def stream-config ((counts (list i64)) (limits (list int)) (rows int) (seed int) (mean int) (inv int)) -> int !ffi
+    (let ((c (k/zbuf (size-of config))))
+      (k/times (i 0 8) (k/w32! c i (nth i counts)))
+      (put! c config offset-dtype 4 max-sparse (nth 0 limits) max-uhm (nth 1 limits) max-frame (nth 2 limits)
+            rows rows seed seed mean mean inv-std inv))))

@@ -1,0 +1,495 @@
+;;; Checks of the 8 AlienDW stream leaves that replaced loops and tables of ext/ml/rt_dw_stream.c: the frame reader, the
+;;; producer and uploader steps, and the texts, gates, target checks and configuration of the FFI layer. Each runs beside the
+;;; code it replaced, written again here, on the same scripted system calls and callback results.
+;;; m18_c7d_dw_stream_hsoc_fs_test.aln builds and runs it.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w18_pure_drivers.dw_records :as d)
+
+(extern-c read-step "dw_fs_read_step"
+  ((s c-ptr) (r c-ptr) (buf c-ptr) (cap u64) (stop i32) (n i64) (err i32) (frame c-ptr) (len c-ptr)) -> i32)
+(extern-c rewind "dw_fs_rewind" ((s c-ptr)) -> i32)
+(extern-c produce-next "dw_fs_produce_next" ((q c-ptr) (again u32) (step c-ptr) (rc i32)) -> i32)
+(extern-c upload-next "dw_fs_upload_next" ((q c-ptr) (outs c-ptr) (size u64) (gpu i32) (step c-ptr) (rc i32)) -> i32)
+(extern-c ffi-msg "dw_fs_ffi_msg" ((id i32) (rc i32) (buf c-ptr) (n i32)) -> i32)
+(extern-c cuda-gate "dw_fs_ffi_cuda_gate" ((flags u32) (copy i32)) -> i32)
+(extern-c check-targets "dw_fs_ffi_targets" ((ts c-ptr) (want c-ptr)) -> i32)
+(extern-c convert-config "dw_fs_ffi_config" ((f c-ptr) (rows c-ptr) (norm c-ptr) (floats c-ptr) (cuda i32) (cfg c-ptr)) -> i32)
+(extern-c plan-of "dw_fs_plan" ((plan c-ptr) (cfg c-ptr)) -> i32)
+(extern-c submit-plan "dw_fs_cuda_submit_plan"
+  ((plan c-ptr) (cfg c-ptr) (stage u64) (options u64) (host c-ptr) (view c-ptr) (out c-ptr)) -> i32)
+
+;; Random numbers below n.
+(def- rnd ((n i64)) -> i64 !ffi (k/below64 n))
+
+;; Whether one of n cases happens.
+(def- one-in? ((n i64)) -> bool !ffi (fx= (k/below64 n) 0))
+
+;; ---------------------------------------------------------------------------
+;; The scripted system calls. Both readers draw the same results from the same state and log their calls.
+;; ---------------------------------------------------------------------------
+
+;; Words of the script at s: 0 random state, 1 log, 2 calls, 3 whether calls fail or fall short, 4 bytes on the wire, 5 how
+;; far a pipe was read, 6 the wire, 7 the last errno: 1 for an interrupted call, 2 for one that would block, 3 for others.
+(def- noisy? ((s int)) -> bool !ffi (= (k/w s 3) 1))
+
+;; Next scripted number below n.
+(def- draw ((s int) (n i64)) -> i64 !ffi
+  (ffi-write-u64 s 0 (u64+ (u64* (ffi-read-u64 s 0) 6364136223846793005) 1442695040888963407))
+  (fxmod (k/low32 (u64-shr (ffi-read-u64 s 0) 33)) n))
+
+;; Logs a call and its arguments vs.
+(def- log! ((s int) (vs (list int))) -> bool !ffi
+  (if (null vs) (progn (k/w! s 2 (+ (k/w s 2) 1)) t)
+    (progn (k/w! s 1 (mod (+ (* (k/w s 1) 1000003) (car vs)) 2305843009213693951)) (log! s (cdr vs)))))
+
+;; Fails with errno e.
+(def- fail ((s int) (e i64)) -> i64 !ffi (progn (k/w! s 7 e) -1))
+
+;; poll on the n descriptors at fds, of which the first one stops the stream.
+(def- sim-poll ((s int) (fds int) (n i64) (timeout i64)) -> i64 !ffi
+  (let ((data (+ fds 8)) (_quiet (d/put! fds pollfd revents 0)))
+    (log! s (list 1000 (d/get fds pollfd fd) (d/get fds pollfd events) n timeout))
+    (if (fx> n 1) (progn (log! s (list (d/get data pollfd fd) (d/get data pollfd events))) (d/put! data pollfd revents 0) nil)
+        nil)
+    (let ((r (if (noisy? s) (draw s 40) 39)))
+      (cond
+        ((fx< r 6) (fail s (if (fx< r 2) (fx- 3 r) 1)))
+        ((fx= r 6) (d/put! fds pollfd revents 16) 1)
+        ((fx= n 1) 1)
+        ((and (fx> r 7) (fx< r 12)) 0)
+        (t (d/put! data pollfd revents (cond ((fx= r 7) 32) ((fx= r 12) 16) (t 1))) 1)))))
+
+;; read of up to want bytes to p, at pos of a file (kind 0) or from a pipe.
+(def- sim-read ((s int) (kind i64) (p int) (want int) (pos int)) -> i64 !ffi
+  (log! s (list 2000 kind want pos))
+  (let ((r (if (noisy? s) (draw s 30) 29)) (at (if (fx= kind 0) pos (k/w s 5))))
+    (if (fx< r 5) (fail s (cond ((fx= r 0) 3) ((fx< r 3) 1) (t 2)))
+      (let* ((left (if (> (k/w s 4) at) (- (k/w s 4) at) 0)) (most (k/low32 (if (< want left) want left)))
+             (n (if (and (noisy? s) (fx> most 1)) (fx+ 1 (draw s most)) most)))
+        (k/copy! p (+ (ffi-read-ptr s 48) at) n)
+        (if (fx= kind 0) nil (k/w! s 5 (+ at n)))
+        n))))
+
+;; ---------------------------------------------------------------------------
+;; The reader
+;; ---------------------------------------------------------------------------
+
+;; What the source src says after a wait: 0 read on, 1 wait again, or an error.
+(def- ref-wait ((s int) (src int)) -> i64 !ffi
+  (let* ((file (fx= (d/get src source kind) 0)) (fds (d/put! (k/buf 16) pollfd fd 9 events 1))
+         (data (d/put! (+ fds 8) pollfd fd (d/get src source fd) events 1 revents 0))
+         (r (sim-poll s fds (if file 1 2) (if file 0 -1))))
+    (cond
+      ((fx< r 0) (if (= (k/w s 7) 1) 1 -2))
+      ((not (fx= (d/get fds pollfd revents) 0)) -9)
+      ((fx= (d/get data pollfd revents) 32) -2)
+      ((and (not file) (fx= (d/get data pollfd revents) 0)) 1)
+      (t 0))))
+
+;; Fills len bytes at p from byte done on, with the loop that the leaf replaced. An end before the first byte is 2 at a
+;; boundary between frames and an error elsewhere.
+(def- ref-exact ((s int) (src int) (p int) (len int) (done int) (boundary bool)) -> i64 !ffi
+  (if (>= done len) 0
+    (let ((w (ref-wait s src)) (file (fx= (d/get src source kind) 0)) (end (if (and boundary (= done 0)) 2 -3))
+          (pos (d/get src source pos)))
+      (cond
+        ((fx= w 1) (ref-exact s src p len done boundary))
+        ((fx< w 0) w)
+        ((and file (>= pos (d/get src source end))) end)
+        (t
+         (let* ((rest (if file (- (d/get src source end) pos) (- len done))) (want (if (< rest (- len done)) rest (- len done)))
+                (n (sim-read s (d/get src source kind) (+ p done) want pos)))
+           (cond
+             ((and (fx< n 0) (< (k/w s 7) 3)) (ref-exact s src p len done boundary))
+             ((fx< n 0) -2)
+             ((fx= n 0) (if file -3 end))
+             (t
+              (if file (d/put! src source pos (+ pos n)) nil)
+              (ref-exact s src p len (+ done n) boundary)))))))))
+
+;; Reads one frame into the cap bytes at buf: its header, then the rest. Stores its address and length.
+(def- ref-read ((s int) (src int) (buf int) (cap i64) (frame int) (len int)) -> i64 !ffi
+  (if (fx< cap 120) -4
+    (let ((rc (ref-exact s src buf 120 0 t)))
+      (cond
+        ((not (fx= rc 0)) rc)
+        ((or (not (fx= (k/w32 buf 0) 1464093761)) (not (fx= (k/w32 buf 1) 1)) (not (fx= (k/w32 buf 2) 120))
+             (< (ffi-read-u64 buf 56) 120)) -3)
+        ((> (ffi-read-u64 buf 56) cap) -4)
+        (t
+         (k/w! len 0 (k/w buf 7))
+         (let ((rest (ref-exact s src (+ buf 120) (- (k/w len 0) 120) 0 nil)))
+           (if (fx= rest 0) (k/w! frame 0 buf) nil)
+           rest))))))
+
+;; Runs the steps of the leaf until it returns a result. Call 16 is a poll and 17 to 19 are reads by kind of source.
+(def- step-read ((s int) (src int) (r int) (buf int) (cap i64) (n i64) (err i64) (frame int) (len int)) -> i64 !ffi
+  (let ((call (read-step src r buf cap 9 n err frame len)) (kind (d/get src source kind)))
+    (k/w! s 7 0)
+    (cond
+      ((fx< call 16) call)
+      ((fx= call 16)
+       (let ((got (sim-poll s r (d/get r read nfds) (d/get r read timeout))))
+         (step-read s src r buf cap got (k/wfx s 7) frame len)))
+      ((fx= call (nth kind '(17 19 18)))
+       (let ((got (sim-read s kind (+ buf (d/get r read done)) (d/get r read want) (d/get src source pos))))
+         (step-read s src r buf cap got (k/wfx s 7) frame len)))
+      (t 99))))
+
+;; Puts frame number i of n on the wire. Some have a bad magic word, version, header size or length.
+(def- put-frames! ((s int) (n i64) (first i64)) -> i64 !ffi
+  (if (fx= n 0) first
+    (let* ((at (k/w s 4)) (len (fx+ 120 (rnd 300))) (p (k/fill64! (+ (ffi-read-ptr s 48) at) len)) (bad (rnd 12)))
+      (k/w32! p 0 (if (fx= bad 0) 7 1464093761)) (k/w32! p 1 (if (fx= bad 1) 2 1)) (k/w32! p 2 (if (fx= bad 2) 121 120))
+      (k/w! p 7 (cond ((fx= bad 3) (rnd 120)) ((fx= bad 4) 120) (t len)))
+      (k/w! s 4 (+ at len))
+      (put-frames! s (fx- n 1) (if (fx= first 0) len first)))))
+
+;; Both readers read the next frame from equal sources with the same random state. They must return the same, make the same
+;; calls and leave the same bytes. The result is what they returned.
+(def- check-one-read ((s int) (s1 int) (s2 int) (cap i64) (seed int) (at int)) -> i64 !ffi
+  (let* ((b1 (k/zbuf cap)) (b2 (k/zbuf cap)) (f1 (k/zbuf 8)) (f2 (k/zbuf 8)) (n1 (k/zbuf 8)) (n2 (k/zbuf 8))
+         (start (lambda () -> any (progn (k/w! s 0 seed) (k/w! s 1 0) (k/w! s 2 0) (k/w! s 5 at)))))
+    (start)
+    (let* ((r1 (ref-read s s1 b1 cap f1 n1)) (log (k/w s 1)) (calls (k/w s 2)) (end (k/w s 5)) (_again (start))
+           (r2 (step-read s s2 (k/zbuf (d/size-of read)) b2 cap 0 0 f2 n2)))
+      (k/chk! "reader result" (fx= r1 r2))
+      (k/chk! "reader calls" (and (= log (k/w s 1)) (= calls (k/w s 2)) (= end (k/w s 5))))
+      (k/chk! "reader position and length" (and (= (d/get s1 source pos) (d/get s2 source pos)) (= (k/w n1 0) (k/w n2 0))))
+      (k/chk! "reader bytes" (k/same-bytes? b1 b2 cap))
+      (k/chk! "reader frame" (and (eq (= (ffi-read-ptr f1 0) b1) (= (ffi-read-ptr f2 0) b2))
+                                  (or (= (ffi-read-ptr f2 0) b2) (= (ffi-read-ptr f2 0) 0))))
+      r1)))
+
+;; Reads up to four frames from one source, and marks each result in tally 20 to 31.
+(def- check-reads-on ((s int) (s1 int) (s2 int) (cap i64) (seed int) (n i64)) -> bool !ffi
+  (or (fx= n 4)
+      (let ((r (check-one-read s s1 s2 cap (+ seed n) (if (fx= n 0) 0 (k/w s 5)))))
+        (k/tally! (fx+ r 29) 1)
+        (or (not (fx= r 0)) (check-reads-on s s1 s2 cap seed (fx+ n 1))))))
+
+;; Random files, pipes and sockets with up to two frames, whole or cut short, then a borrowed frame in memory.
+(def- check-reader ((rounds i64)) -> bool !ffi
+  (let ((s (k/zbuf 64)) (wire (k/buf 1024)))
+    (k/w! s 6 wire)
+    (k/times (it 0 rounds)
+      (k/scope
+        (k/w! s 4 0)
+        (let* ((first (put-frames! s (rnd 3) 0)) (kind (rnd 3)) (cap (if (one-in? 8) (fx+ 100 (rnd 200)) 1024))
+               (full (k/wfx s 4)))
+          (if (and (one-in? 4) (fx> full 0)) (k/w! s 4 (if (one-in? 3) first (fx- full (rnd full)))) nil)
+          (let ((s1 (d/put! (k/zbuf 48) source fd 5 kind kind end (cond ((fx> kind 0) 0) ((one-in? 5) full) (t (k/w s 4))))))
+            (k/w! s 3 (rnd 2))
+            (check-reads-on s s1 (k/copy! (k/buf 48) s1 48) cap (rnd 1073741824) 0)))))
+    (k/each ((r i64) '(-9 -4 -3 -2 0 2)) (k/chk! "every reader result" (= (k/tally (fx+ r 29)) 1)))
+    (k/w32! wire 0 1464093761) (k/w32! wire 1 1) (k/w32! wire 2 120) (k/w! wire 7 130)
+    (let* ((m (d/put! (k/zbuf 48) source fd -1 kind 3 memory wire len 130 pos 77)) (r (k/zbuf 56)) (frame (k/zbuf 8))
+           (len (k/zbuf 8))
+           (next (lambda ((cap i64)) -> any (read-step m r 0 cap 9 0 0 frame len))))
+      (k/chk! "borrowed frame" (and (fx= (next 130) 0) (= (ffi-read-ptr frame 0) wire) (= (k/w len 0) 130)
+                                    (= (d/get m source at) 130)))
+      (k/chk! "end and rewind" (and (fx= (next 130) 2) (fx= (rewind m) 0) (= (d/get m source at) 0) (= (d/get m source pos) 0)))
+      (k/chk! "borrowed frame above the limit" (and (fx= (next 129) -4) (= (d/get m source at) 0))))))
+
+;; ---------------------------------------------------------------------------
+;; The producer and uploader threads
+;; ---------------------------------------------------------------------------
+
+;; Whether the queues a and b are equal.
+(def- same-queue? ((a int) (b int)) -> bool !ffi (k/same-bytes? a b 48))
+
+;; Marks in queue w that the input ended with status, or with -9 when the stream stops. The result is the action 2.
+(def- ref-end-input! ((w int) (status i64)) -> i64 !ffi
+  (d/put! w queue input-status (if (fx= (d/get w queue stopping) 1) -9 status) input-ended 1)
+  2)
+
+;; Next action of the producer on queue w when it may look for a slot: 1 wait, 3 produce, or 2 at an end.
+(def- ref-select! ((w int)) -> i64 !ffi
+  (cond
+    ((fx= (d/get w queue stopping) 1) (ref-end-input! w -9))
+    ((= (u64- (d/get w queue produced) (d/get w queue host-done)) 3) 1)
+    ((= (d/get w queue produced) (k/u64max)) (ref-end-input! w -4))
+    (t 3)))
+
+;; The producer loop that the leaf replaced: its next action on w after action act, whose callback returned rc. any? says
+;; whether this pass has a frame yet. 4 rewinds the source.
+(def- ref-produce! ((w int) (act i64) (rc i64) (any? bool) (again bool)) -> i64 !ffi
+  (let ((r (if (and (fx> rc 0) (or (fx= act 4) (not (fx= rc 2)))) -2 rc)))
+    (cond
+      ((and (fx= act 3) (fx= rc 2) any? again) 4)
+      ((and (fx= act 3) (or (not (fx= r 0)) (fx= (d/get w queue stopping) 1))) (ref-end-input! w r))
+      ((fx= act 3) (d/put! w queue produced (+ (d/get w queue produced) 1)) (ref-select! w))
+      ((and (fx= act 4) (not (fx= r 0))) (ref-end-input! w r))
+      (t (ref-select! w)))))
+
+;; One producer step from action act: the leaf on q must do what the old loop does, and say when others have to wake up.
+(def- check-producer-steps ((q int) (w int) (x int) (again bool) (any? bool) (act i64) (rc i64) (n i64)) -> bool !ffi
+  (or (fx= n 40) (fx= act 2)
+      (let* ((before (progn (k/copy! w q 48) (d/get q queue produced))) (want (ref-produce! w act rc any? again))
+             (more (not (= (d/get w queue produced) before))) (got (produce-next q (if again 1 0) x rc)) (c (rnd 10)))
+        (k/chk! "producer step" (and (fx= got want) (fx= (d/get x step act) want) (same-queue? q w)))
+        (k/chk! "producer wakes others" (fx= (d/get x step notify) (if (or more (fx= want 2)) 1 0)))
+        (k/chk! "producer slot" (or (not (fx= want 3)) (= (d/get x step host) (mod (d/get q queue produced) 3))))
+        (k/tally! got (+ (k/tally got) 1))
+        (if (and (fx= got 1) (fx> (rnd 3) 0)) (d/put! q queue host-done (+ (d/get q queue host-done) 1)) nil)
+        (if (one-in? 12) (d/put! q queue stopping 1) nil)
+        (check-producer-steps q w x again (cond (more t) ((fx= act 4) nil) (t any?)) got
+                              (cond ((fx< c 6) 0) ((fx< c 8) 2) (t (fx- (rnd 12) 6))) (fx+ n 1)))))
+
+;; Tally i, starting again from 0.
+(def- take! ((i i64)) -> int !ffi (let ((v (k/tally i))) (k/tally! i 0) v))
+
+;; Producers from empty queues and from queues near their last frame number. Every kind of action has to be frequent.
+(def- check-producer ((rounds i64)) -> bool !ffi
+  (let ((q (k/buf 48)) (w (k/buf 48)) (x (k/buf 40)))
+    (k/times (it 0 rounds)
+      (let ((done (if (fx= (fxmod it 7) 0) (- (k/u64max) (rnd 3)) (rnd 9))))
+        (k/fill-byte! q 0 48) (k/fill-byte! x 0 40)
+        (d/put! q queue produced done host-done done)
+        (let ((again (fx= (rnd 2) 1))) (check-producer-steps q w x again nil 0 (fx- (rnd 5) 2) 0))))
+    (let ((ends (take! 2)) (rewinds (take! 4)) (waits (take! 1)) (least (fx/ rounds 20)))
+      (k/chk! "producer actions" (and (> ends least) (> rewinds least) (> waits least))))))
+
+;; What the uploader does next on w and the slot states st, when it may look for work: 1 wait, 2 end, 3 upload.
+(def- ref-find-work! ((w int) (st int)) -> i64 !ffi
+  (let ((slot (k/low32 (mod (d/get w queue published) 2))))
+    (cond
+      ((fx= (d/get w queue stopping) 1) 2)
+      ((= (d/get w queue host-done) (d/get w queue produced)) (if (fx= (d/get w queue input-ended) 1) 2 1))
+      ((not (fx= (k/i32-at st slot) 0)) 1)
+      (t (k/w32! st slot 1) 3))))
+
+;; The uploader loop that the leaf replaced, after action act with result rc. 4 waits for the device copies.
+(def- ref-upload! ((w int) (st int) (gpu i64) (act i64) (rc i64)) -> i64 !ffi
+  (let ((slot (k/low32 (mod (d/get w queue published) 2))) (failed (not (fx= rc 0))))
+    (if (and (fx= act 3) (not failed)) (progn (k/w32! st slot 2) (d/put! w queue published (+ (d/get w queue published) 1)) nil)
+        nil)
+    (if (or (fx= act 4) (and (fx= act 3) (not failed) (fx= gpu 0)))
+        (progn (d/put! w queue host-done (+ (d/get w queue host-done) 1)) nil) nil)
+    (cond (failed 2) ((and (fx= act 3) (fx= gpu 1)) 4) (t (ref-find-work! w st)))))
+
+;; Status that the uploader ends with: that of a failed call, or that of the input once all of it is uploaded.
+(def- ref-upload-status ((w int) (rc i64)) -> i64 !ffi
+  (cond ((not (fx= rc 0)) rc) ((fx= (d/get w queue stopping) 1) 0) (t (d/get w queue input-status))))
+
+;; Random events between two uploader steps: a new frame, the end of the input, slots handed back and a stop.
+(def- stir-uploader! ((q int) (outs int)) -> bool !ffi
+  (if (and (< (- (d/get q queue produced) (d/get q queue host-done)) 3) (fx= (rnd 2) 1) (fx= (d/get q queue input-ended) 0))
+    (d/put! q queue produced (+ (d/get q queue produced) 1)) nil)
+  (if (one-in? 15) (d/put! q queue input-ended 1 input-status (fx- (rnd 12) 9)) nil)
+  (k/times (i 0 2)
+    (let ((o (+ outs (fx* 312 i)))) (if (and (fx= (d/get o out state) 2) (fx= (rnd 2) 1)) (d/put! o out state 0) nil)))
+  (if (one-in? 25) (d/put! q queue stopping 1) nil)
+  t)
+
+;; One uploader step from action act: the leaf on q and outs must do what the old loop does on their copies w and st.
+(def- check-uploader-steps ((q int) (w int) (outs int) (st int) (x int) (gpu i64) (act i64) (rc i64) (n i64)) -> bool !ffi
+  (or (fx= n 40) (fx= act 2)
+      (let ((out2 (+ outs 312)))
+        (k/copy! w q 48) (k/w32! st 0 (d/get outs out state)) (k/w32! st 1 (d/get out2 out state))
+        (let* ((want (ref-upload! w st gpu act rc)) (freed (not (= (d/get w queue host-done) (d/get q queue host-done))))
+               (got (upload-next q outs 312 gpu x rc)))
+          (k/chk! "uploader step" (and (fx= got want) (fx= (d/get x step act) want) (same-queue? q w)))
+          (k/chk! "uploader slot states" (and (fx= (d/get outs out state) (k/i32-at st 0))
+                                              (fx= (d/get out2 out state) (k/i32-at st 1))))
+          (k/chk! "uploader wakes others" (fx= (d/get x step notify) (if freed 1 0)))
+          (k/chk! "uploader end status" (or (not (fx= got 2)) (fx= (d/get x step rc) (ref-upload-status w rc))))
+          (k/chk! "uploader work"
+            (or (not (fx= got 3))
+                (and (= (d/get x step host) (mod (d/get q queue host-done) 3))
+                     (= (d/get x step out) (mod (d/get q queue published) 2))
+                     (= (d/get x step sequence) (d/get q queue published)))))
+          (k/tally! got (+ (k/tally got) 1))
+          (let ((next (if (and (fx> got 2) (one-in? 20)) -6 0)))
+            (stir-uploader! q outs)
+            (check-uploader-steps q w outs st x gpu got next (fx+ n 1)))))))
+
+;; Uploaders on the CPU and on a device from empty queues, one in ten after a failed call.
+(def- check-uploader ((rounds i64)) -> bool !ffi
+  (let ((q (k/buf 48)) (w (k/buf 48)) (outs (k/buf 624)) (st (k/buf 8)) (x (k/buf 40)))
+    (k/times (it 0 rounds)
+      (k/fill-byte! q 0 48) (k/fill-byte! outs 0 624) (k/fill-byte! x 0 40)
+      (let ((gpu (rnd 2))) (check-uploader-steps q w outs st x gpu 0 (if (one-in? 10) -6 0) 0)))
+    (let ((ends (take! 2)) (waits (take! 1)) (drains (take! 4)) (least (fx/ rounds 20)))
+      (k/chk! "uploader actions" (and (> ends least) (> waits least) (> drains least))))))
+
+;; ---------------------------------------------------------------------------
+;; The FFI layer
+;; ---------------------------------------------------------------------------
+
+;; Code and text for status rc of operation op, as the old switch gave them.
+(def- ref-status ((op str) (rc i64)) -> (pair i64 str)
+  (let ((row (assoc rc '((-1 -1 "ERR_INVALID_ARG") (-4 -4 "ERR_TOO_LARGE") (-5 -6 "ERR_OOM") (-6 -11 "ERR_CUDA")
+                         (-7 -9 "ERR_UNSUPPORTED")
+                         (-8 -2 "ERR_BUSY") (-3 -5 "ERR_FORMAT")))))
+    (cond
+      ((and (fx>= rc 0) (fx<= rc 2)) (cons (if (fx= rc 0) 0 (fx+ rc 1)) ""))
+      (row (cons (nth 1 row) (cat (nth 2 row) " ALDW " op)))
+      (t (cons -5 (cat "ERR_IO ALDW " op " (status " (str rc) ")"))))))
+
+;; Message id for status rc in a buffer of n bytes must have this code and this text, cut to fit, and leave the next byte.
+(def- check-message ((id i64) (rc i64) (n i64) (want (pair i64 str))) -> bool !ffi
+  (k/scope
+    (let ((buf (k/dirty (fx+ n 1) 120)) (text (cdr want)))
+      (k/chk! "message code" (fx= (ffi-msg id rc buf n) (car want)))
+      (k/chk! "message text" (equal (k/cstr-at buf n) (if (fx< (len text) n) text (sub text 0 (fx- n 1)))))
+      (k/chk! "byte after a message" (fx= (ffi-read-u8 buf n) 120)))))
+
+;; Messages with a status of their own, for every status of the call.
+(def- check-fixed-messages () -> bool !ffi
+  (k/each ((row (list any))
+           '((1 -1 "missing open argument") (2 -8 "session already has an open stream") (3 -4 "stream IDs exhausted")
+             (4 -7 "stream backend does not match the session") (5 -7 "Vulkan sessions are not supported")
+             (6 -5 "allocating stream entry") (7 -1 "expected six targets and batch output")
+             (8 -6 "copying a device batch") (16 -6 "cannot bind the session context")
+             (17 -6 "wrong current CUDA context") (18 -7 "requires the uncaptured session compute stream")
+             (19 -7 "requires CUDA stream capture query and asynchronous device copies")
+             (20 -6
+                                                                                             "could not query CUDA capture state")
+             (21 -7 "cannot run during CUDA stream capture")))
+    (k/times (rc -12 12) (check-message (nth 0 row) rc 128 (ref-status (nth 2 row) (nth 1 row))))))
+
+;; Messages that take the status of the call, for known and odd ones. Two of them are cut to every size.
+(def- check-status-messages () -> bool !ffi
+  (k/each ((row (list any)) '((9 "invalid stream configuration") (10 "opening or starting stream") (11 "polling a batch")
+                              (12 "releasing a batch")
+                              (13 "releasing the last batch") (14 "closing stream")))
+    (k/each ((rc i64) (append '(-2147483648 -1000000007 -100 100 2147483647) (k/listing (lambda ((i i64)) -> any (fx- i 12)) 24)))
+      (let ((want (ref-status (nth 1 row) rc)))
+        (if (or (fx= rc -12) (fx= rc -2147483648)) (k/times (n 1 129) (check-message (nth 0 row) rc n want))
+          (progn (check-message (nth 0 row) rc 1 want) (check-message (nth 0 row) rc 128 want)))))))
+
+;; No message, a stale stream, and the five faults of each of the six targets.
+(def- check-target-messages () -> bool !ffi
+  (check-message 0 0 128 (cons 0 ""))
+  (check-message 15 0 128 (cons -7 "ERR_STALE_HANDLE ALDW stream"))
+  (k/each ((row (list any)) '((33 -7 "ERR_STALE_HANDLE ALDW target " "") (34 -8 "ERR_BAD_DTYPE ALDW target " "")
+                              (35 -9 "ERR_UNSUPPORTED ALDW target " " storage")
+                              (36 -4 "ERR_TOO_LARGE ALDW target " " capacity")
+                              (37 -1 "ERR_INVALID_ARG duplicate ALDW target " "")))
+    (k/times (i 0 6) (check-message (fx+ (nth 0 row) (fx* 256 i)) 0 128
+                                    (cons (nth 1 row) (cat (nth 2 row) (str i) (nth 3 row)))))))
+
+;; Whether bit m is set in f.
+(def- on? ((f i64) (m i64)) -> bool (not (fx= (fxand f m) 0)))
+
+;; The CUDA gate for all 128 flag words, with and without device copies: which message, or 0 to go on.
+(def- check-gate () -> bool !ffi
+  (k/times (f 0 128)
+    (k/times (copy 0 2)
+      (k/chk! "CUDA gate"
+        (fx= (cuda-gate f copy)
+             (cond ((not (on? f 1)) 16) ((not (on? f 2)) 17) ((or (on? f 4) (and (fx= copy 1) (on? f 8))) 18) ((fx= copy 0) 0)
+                   ((not (on? f 16)) 19) ((on? f 32) 20) ((on? f 64) 21) (t 0)))))))
+
+;; Fault of target i of the six at ts for the wanted capacities and types, or 0. An empty target nobody wants is fine.
+(def- ref-fault ((ts int) (want int) (i i64)) -> i64 !ffi
+  (let ((at (+ ts (fx* 32 i))) (cap (ffi-read-u64 want (fx* 8 i))))
+    (cond
+      ((and (= (d/get at target handle) 0) (= cap 0)) 0)
+      ((= (d/get at target slot) 0) 33)
+      ((not (= (d/get at target dtype) (k/w want (fx+ 6 i)))) 34)
+      ((fx= (d/get at target writable) 0) 35)
+      ((< (d/get at target nbytes) cap) 36)
+      ((slot-before? ts (d/get at target slot) i) 37)
+      (t 0))))
+
+;; Whether one of the first n targets has this slot.
+(def- slot-before? ((ts int) (slot int) (n i64)) -> bool !ffi
+  (and (fx> n 0) (or (= (d/get (+ ts (fx* 32 (fx- n 1))) target slot) slot) (slot-before? ts slot (fx- n 1)))))
+
+;; First fault from target i on, with the number of its target in the second byte.
+(def- ref-targets ((ts int) (want int) (i i64)) -> i64 !ffi
+  (if (fx= i 6) 0
+    (let ((f (ref-fault ts want i))) (if (fx= f 0) (ref-targets ts want (fx+ i 1)) (fx+ f (fx* 256 i))))))
+
+;; Random target i for a random capacity and type, with one of the faults now and then.
+(def- put-target! ((ts int) (want int) (slots int) (i i64)) -> any !ffi
+  (let* ((r (rnd 40)) (cap (if (one-in? 6) 0 (fx+ 1 (rnd 1000)))) (dtype (fx* 4 (rnd 3)))
+         (at (d/put! (+ ts (fx* 32 i)) target slot (+ slots i) handle (fx+ 100 (rnd 9)) nbytes (fx+ cap (rnd 5))
+                     dtype dtype writable 1)))
+    (k/w! want i cap) (k/w! want (fx+ 6 i) dtype)
+    (cond
+      ((or (fx= r 0) (and (fx= cap 0) (fx< r 20))) (d/put! at target handle 0 slot 0))
+      ((fx= r 21) (d/put! at target slot 0))
+      ((fx= r 22) (d/put! at target dtype (fxor dtype 1)))
+      ((fx= r 23) (d/put! at target writable 0))
+      ((and (fx= r 24) (fx> cap 0)) (d/put! at target nbytes (fx- cap 1)))
+      ((fx= r 25) (d/put! at target slot (+ slots (rnd 6)))))))
+
+;; Random target lists, some with capacities at the end of the 64-bit range. Every fault has to turn up.
+(def- check-target-lists ((rounds i64)) -> bool !ffi
+  (let ((ts (k/buf 192)) (want (k/buf 96)) (slots (k/buf 8)))
+    (k/times (i 0 6) (k/tally! i 0))
+    (k/times (it 0 rounds)
+      (k/times (i 0 6) (put-target! ts want slots i))
+      (if (one-in? 50) (progn (k/w! want 3 (k/u64max)) (d/put! (+ ts 96) target nbytes (- (k/u64max) (rnd 2)))) nil)
+      (let ((f (ref-targets ts want 0)))
+        (k/chk! "target check" (fx= (check-targets ts want) f))
+        (k/tally! (if (fx= f 0) 0 (fx- (fxand f 255) 32)) 1)))
+    (k/times (i 0 6) (k/chk! "every target fault" (= (k/tally i) 1)))))
+
+;; Doubles whose conversion to float needs care.
+(def- hard-doubles () -> (list f64)
+  (list 0.0 -0.0 0.1 -1e-46 1e-40 3.4028234663852886e38 -3.4028234663852886e38 1.0000000596046448 1.00000005960464489 16777217.0))
+
+;; Random configurations of 64-bit words: the leaf narrows the counts, sets the backend, converts the means and deviations to
+;; floats and points to them. dense is the number of columns.
+(def- check-config ((dense i64) (cuda i64)) -> bool !ffi
+  (k/scope
+    (let* ((n (fx* 2 dense)) (norm (k/buf (fx* 8 n))) (got (k/dirty (fx* 4 (fx+ n 1)) 90)) (want (k/buf (fx* 4 n)))
+           (rows (k/i64s '(1)))
+           ((counts (list int)) (list (rnd (k/two32)) dense (rnd (k/two32)) (rnd (k/two32)) 4294967295 (rnd (k/two32)) (rnd 3)
+                                      (rnd 2) (fx+ 2 (fx* 2 (rnd 2)))))
+           ((limits (list int)) (list (rnd 8589934592) (rnd 8589934592) (rnd 68719476736)))
+           (seed (k/next64)) (cfg (k/dirty 96 90)))
+      (k/times (i 0 n)
+        (let ((x (if (fx= (rnd 3) 0) (nth (rnd 10) (hard-doubles))
+                     (f64/ (f64- (f64 (rnd 1073741824)) 5e8) (f64+ 1.0 (f64 (rnd 1000)))))))
+          (k/f64! norm i x) (k/f32! want i x)))
+      (k/chk! "configuration"
+        (fx= (convert-config (k/i64s (append counts (append limits (list seed)))) rows (if (fx= n 0) 0 norm)
+                             (if (fx= n 0) 0 got) cuda cfg) 0))
+      (k/chk! "converted floats" (and (k/same-bytes? got want (fx* 4 n)) (fx= (k/w32 got n) 1515870810)))
+      (k/times (i 0 9) (k/chk! "narrowed counts" (= (k/w32 cfg i) (if (fx= i 6) (fx+ 1 cuda) (nth i counts)))))
+      (k/chk! "limits" (k/same-words? (+ cfg 40) limits))
+      (k/chk! "table rows and seed" (and (= (d/get cfg config rows) rows) (= (d/get cfg config seed) seed)))
+      (k/chk! "means and deviations"
+        (and (= (d/get cfg config mean) (if (fx= n 0) 0 got))
+             (= (d/get cfg config inv-std) (if (fx= n 0) 0 (+ got (fx* 4 dense)))))))))
+
+;; The parameters of the three kernels point into the plan in the order of the PTX. Operand -1 is the fault word and -2 the
+;; last block count.
+(def- check-kernel-parameters () -> bool !ffi
+  (let* ((plan (k/zbuf 240)) (p (k/dirty 656 90)) (norm (k/f32s '(0.0 1.0)))
+         (cfg (d/stream-config '(2 1 2 1 3 0 2 0) '(8 8 4096) (k/i64s '(3 5)) 0 norm norm)))
+    (k/chk! "submission plan"
+      (and (fx= (plan-of plan cfg) 0) (fx= (submit-plan plan cfg 32768 36864 (k/i64s '(4096 3 4)) (k/zbuf 272) p) 0)
+           (= (d/get p submit fault) 0)
+           (fx= (k/i32-at p 89) 1)))
+    (k/times (kernel 0 3)
+      (let ((want (nth kernel '((0 4 1 5 2 5 3 4 -1) (6 11 7 12 8 13 9 11 14 10 -2 -1) (15 18 16 19 17 20 21 -1)))))
+        (k/times (i 0 (len want))
+          (let ((o (nth i want)))
+            (k/chk! "kernel parameter"
+              (= (ffi-read-ptr p (fx+ 368 (fx+ (fx* 96 kernel) (fx* 8 i))))
+                 (+ p (cond ((fx= o -1) 360) ((fx= o -2) 356) (t (fx+ 168 (fx* 8 o)))))))))))))
+
+;; Every group in turn on one random stream. With an argument only one random round in 20 runs, which is enough for Valgrind to
+;; see every branch. The runner pins the count in the last line for both.
+(def main () -> i64 (!io !ffi)
+  (let ((part (if (fx> (len (sys-argv)) 1) 20 1)))
+    (k/seed64! 88172645463325252)
+    (k/scope (check-reader (fx/ 60000 part)))
+    (k/scope (check-producer (fx/ 20000 part)))
+    (k/scope (check-uploader (fx/ 20000 part)))
+    (check-fixed-messages)
+    (check-status-messages)
+    (check-target-messages)
+    (check-gate)
+    (k/scope (check-target-lists (fx/ 200000 part)))
+    (k/times (it 0 (fx/ 20000 part)) (check-config (rnd 9) (rnd 2)))
+    (k/scope (check-kernel-parameters))
+    (print (cat "DW_STREAM_STEPS_OK checks=" (str (k/checks))))
+    0))

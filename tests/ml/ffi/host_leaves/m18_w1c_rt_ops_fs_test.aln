@@ -618,7 +618,7 @@
         (cons "tests/ml/ffi/host_leaves/m18_c7b_interact_recsys_fs_test.aln" "expects #error from a -fsyntax-only check of alien_ml_rt.c; links the runtime only through make ml-runtime")
         (cons "tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln" "names the C path only as an ignored input in scratch trees; compiles no C")
         (cons "tests/ml/rt_aln/core/p3_core_leaf_replacements_test.aln" "names the C path only as a file of scratch trees whose freshness it tests; compiles no C")
-        (cons "tests/ml/runtime_leaves/w18_pure_drivers/c_rows.aln" "only returns C text; both importers, the W8A and W10B suites, link the w2+w4 leaves and are scanned")
+        (cons "tests/ml/runtime_leaves/w18_pure_drivers/c_rows.aln" "only returns C text; its importers, the W8A, W10B and W10C suites, link the w2+w4 leaves and are scanned")
         (cons "tests/tooling/perf_guard_tradeoff_test.aln" "lists runtime source paths as inputs of the change classifier; compiles no C")
         (cons "tests/ml/m13_vulkan_ml_test.aln" "source audit only: reads alien_ml_rt.c text and runs no compile of it")
         (cons "tests/ml/ffi/host_leaves/m18_w2e_video_jagged_deltanet_fs_test.aln" "audits the Wave 2 E batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")

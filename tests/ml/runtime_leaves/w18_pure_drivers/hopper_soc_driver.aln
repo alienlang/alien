@@ -1,0 +1,127 @@
+;;; Checks of the 13 Hopper leaves of rt_hopper_soc_leaves.aln through their C ABI: gates, module commits and releases, error
+;;; texts for every buffer size, and launch plans. m18_c7d_dw_stream_hsoc_fs_test.aln builds and runs it.
+
+(import w18_pure_drivers.driver_kit :as k)
+
+(extern-c env-enabled "hsoc_fs_env_enabled" ((v c-ptr)) -> i32)
+(extern-c is-sm90 "hsoc_fs_is_sm90" ((major i32) (minor i32)) -> i32)
+(extern-c rms-gate "hsoc_fs_rms_gate" ((on i32) (state i32) (off c-ptr) (ptx i32)) -> i32)
+(extern-c rms-cc-step "hsoc_fs_rms_cc_step" ((ok i32) (major i32) (minor i32) (step i32)) -> i32)
+(extern-c rms-commit "hsoc_fs_rms_commit" ((block c-ptr) (m u64) (f u64) (g u64) (out-f c-ptr) (out-g c-ptr)) -> i32)
+(extern-c rms-err "hsoc_fs_rms_err" ((cr i32) (code c-ptr) (msg c-ptr) (n u64)) -> i32)
+(extern-c free-action "hsoc_fs_free_action" ((m i32) (u i32) (c i32) (d i32)) -> i32)
+(extern-c init-guard "hsoc_fs_init_guard" ((s c-ptr) (on i32) (fns c-ptr)) -> i32)
+(extern-c init-finish "hsoc_fs_init_finish" ((s c-ptr) (m u64) (ok i32)) -> i32)
+(extern-c plan-rms "hsoc_fs_plan_rms" ((ps c-ptr) (rows i32) (cols i32) (eps c-ptr) (plan c-ptr)) -> i32)
+(extern-c select-launch "hsoc_fs_select_launch"
+  ((launch u64) (st u64) (s c-ptr) (kind i32) (a u64) (b u64) (c u64) (d u64) (gx u32) (fn c-ptr)) -> i32)
+(extern-c plan-fa3 "hsoc_fs_plan_fa3_4d"
+  ((fp8 i32) (ps c-ptr) (batch u64) (q u64) (k u64) (heads u64) (kv u64) (maps c-ptr)) -> i32)
+(extern-c plan-dense "hsoc_fs_plan_dense_fp8"
+  ((off c-ptr) (s c-ptr) (ps c-ptr) (m u64) (n u64) (k u64) (alpha c-ptr) (maps c-ptr)) -> i32)
+
+;; Environment switches, architectures and the residual norm gates.
+(def- check-gates () -> bool !ffi
+  (let ((one (k/cstr "1")))
+    (k/chk! "environment switch"
+      (and (fx= (env-enabled 0) 1) (fx= (env-enabled (k/cstr "")) 1) (fx= (env-enabled (k/cstr "0")) 1) (fx= (env-enabled one) 0)
+           (fx= (env-enabled (k/cstr "10")) 1)))
+    (k/chk! "sm_90 devices" (and (fx= (is-sm90 9 0) 1) (fx= (is-sm90 9 1) 0) (fx= (is-sm90 8 0) 0) (fx= (is-sm90 10 0) 0)))
+    (k/chk! "norm gate by state" (and (fx= (rms-gate 0 0 0 1) 0) (fx= (rms-gate 1 1 0 1) 1) (fx= (rms-gate 1 -1 0 1) 0)))
+    (k/chk! "norm gate of a new session" (and (fx= (rms-gate 1 0 one 1) 3) (fx= (rms-gate 1 0 0 0) 3) (fx= (rms-gate 1 0 0 1) 2)))
+    (k/chk! "norm gate by device"
+      (and (fx= (rms-cc-step 0 9 0 0) 0) (fx= (rms-cc-step 1 10 0 1) 0) (fx= (rms-cc-step 1 9 0 1) 1)
+           (fx= (rms-cc-step 1 9 0 0) 2)))))
+
+;; A committed norm module keeps its handles, also when a later commit brings none.
+(def- check-commit () -> bool !ffi
+  (let ((block (k/zbuf 32)) (f (k/zbuf 8)) (g (k/zbuf 8)))
+    (k/chk! "commit"
+      (and (fx= (rms-commit block 256 512 768 f g) 1) (= (ffi-read-ptr block 0) 256) (fx= (ffi-read-u8 block 24) 1)
+           (= (ffi-read-ptr f 0) 512) (= (ffi-read-ptr g 0) 768)))
+    (k/w! f 0 0) (k/w! g 0 0)
+    (k/chk! "commit again" (and (fx= (rms-commit block 0 0 0 f g) 1) (= (ffi-read-ptr f 0) 512) (= (ffi-read-ptr g 0) 768)))))
+
+;; The error text for status cr cut to every size up to 64 bytes, as snprintf cuts it, and its length. The next byte stays as
+;; it was.
+(def- check-error-text ((cr i64)) -> bool !ffi
+  (k/times (n 0 65)
+    (k/scope
+      (let* ((code (k/dirty 9 90)) (msg (k/dirty (fx+ n 1) 90)) (text (cat "hopper_soc residual_rmsnorm launch failed: " (str cr)))
+             (want (cond ((fx= n 0) "") ((fx< (len text) n) text) (t (sub text 0 (fx- n 1))))))
+        (k/chk! "length of the error text" (fx= (rms-err cr code msg n) (len want)))
+        (k/chk! "error code" (equal (k/cstr-at code 9) "ERR_CUDA"))
+        (k/chk! "error text" (or (fx= n 0) (equal (k/cstr-at msg n) want)))
+        (k/chk! "byte after the error text" (fx= (ffi-read-u8 msg n) 90))))))
+
+;; What to do with a module on teardown, for all 16 states: nothing, unload it (1) or hand it on (2).
+(def- check-free-actions () -> bool !ffi
+  (k/times (i 0 16)
+    (let ((m (fxshr i 3)) (u (fxand (fxshr i 2) 1)) (c (fxand (fxshr i 1) 1)) (d (fxand i 1)))
+      (k/chk! "teardown action"
+        (fx= (free-action m u c d)
+             (cond ((fx= m 0) 0) ((and (fx= u 1) (fx= c 0)) 1) ((and (fx= c 1) (fx= d 1)) 2) (t 0)))))))
+
+;; The kernel record of a session: one module, four functions and a ready flag. It is cleared unless everything is there.
+(def- check-kernels ((s int)) -> bool !ffi
+  (let ((fns (k/i64s '(1 2 3))) (fn (k/zbuf 8)))
+    (k/chk! "no record" (fx= (init-guard 0 1 fns) 0))
+    (k/chk! "record without a device" (and (fx= (init-guard s 0 fns) 0) (= (ffi-read-ptr s 0) 0) (fx= (ffi-read-u8 s 40) 0)))
+    (k/w! fns 1 0)
+    (k/chk! "record without a driver function" (fx= (init-guard s 1 fns) 0))
+    (k/w! fns 1 2)
+    (k/chk! "record" (fx= (init-guard s 1 fns) 1))
+    (k/times (i 1 5) (k/w! s i (fx* 16 i)))
+    (k/chk! "ready record" (and (fx= (init-finish s 153 1) 1) (= (ffi-read-ptr s 0) 153) (fx= (ffi-read-u8 s 40) 1)))
+    (k/times (kind 0 4) (k/chk! "launch kernel" (and (fx= (select-launch 1 2 s kind 3 4 5 6 8 fn) 1)
+                                                     (= (ffi-read-ptr fn 0) (fx* 16 (fx+ kind 1))))))
+    (k/chk! "unknown launch kernel" (fx= (select-launch 1 2 s 4 3 4 5 6 8 fn) 0))
+    (k/chk! "launch without blocks" (fx= (select-launch 1 2 s 0 3 4 5 6 0 fn) 0))
+    (k/chk! "failed record" (and (fx= (init-finish s 153 0) 0) (= (ffi-read-ptr s 0) 0) (fx= (ffi-read-u8 s 40) 0)))))
+
+;; Residual norm plans for 16 rows. Without the fourth address the general kernel runs, and a negative or NaN epsilon is refused.
+(def- check-norm-plans () -> bool !ffi
+  (let* ((ps (k/i64s '(4096 8192 12288 16384 20480))) (plan (k/buf 12))
+         (run (lambda ((cols i64) (eps f64)) -> any (plan-rms ps 16 cols (k/f32s (list eps)) plan))))
+    (k/chk! "norm plan of 8192 columns"
+      (and (fx= (run 8192 0.000001) 1) (fx= (k/w32 plan 0) 512) (fx= (k/i32-at plan 1) 1024)
+           (fx= (k/w32 plan 2) (f64->f32-bits (f64/ 1.0 8192.0)))))
+    (k/w! ps 3 0)
+    (k/chk! "general norm plan" (and (fx= (run 8192 0.000001) 2) (fx= (k/w32 plan 0) 256) (fx= (k/i32-at plan 1) 1024)))
+    (k/chk! "norm plan with -0" (fx= (run 2048 -0.0) 2))
+    (k/chk! "norm plan with a negative epsilon" (fx= (run 2048 -0.000001) 0))
+    (k/chk! "norm plan with a NaN" (fx= (run 2048 (k/nan)) 0))))
+
+;; Tensor map i at maps, of 96 bytes: 32-bit word 20 is the rank, 21 the type and 22 the swizzle mode.
+(def- map-word ((maps int) (i i64) (word i64)) -> i64 !ffi (k/i32-at maps (fx+ (fx* 24 i) word)))
+
+;; Tensor maps of attention and of FP8 products with the kernel record s.
+(def- check-map-plans ((s int)) -> bool !ffi
+  (let ((maps (k/buf 384)) (ps (k/i64s '(65536 131072 196608 262144))) (dp (k/i64s '(4096 8192 12288 16388 20488))))
+    (k/chk! "attention maps"
+      (and (fx= (plan-fa3 0 ps 2 128 256 8 2 maps) 2) (fx= (map-word maps 0 21) 9) (fx= (map-word maps 0 22) 3)
+           (= (ffi-read-ptr maps 344) 262144)))
+    (k/chk! "FP8 attention maps"
+      (and (fx= (plan-fa3 1 ps 2 127 256 8 2 maps) 1) (fx= (map-word maps 0 21) 0) (fx= (map-word maps 0 22) 2)
+           (fx= (map-word maps 2 22) 0)))
+    (ffi-write-u8 s 40 1) (k/w! s 2 32)
+    (k/chk! "product maps"
+      (and (fx= (plan-dense 0 s dp 2048 2048 2048 (k/f32s '(1.0)) maps) 1) (fx= (map-word maps 1 20) 3)
+           (= (ffi-read-ptr maps 224) 4096)))
+    (k/chk! "product too wide for maps" (fx= (plan-dense 0 s dp 2048 8256 2048 (k/f32s '(1.0)) maps) 3))
+    (k/chk! "product maps switched off" (fx= (plan-dense (k/cstr "1") s dp 2048 2048 2048 (k/f32s '(1.0)) maps) 0))
+    (k/chk! "product with an infinite scale" (fx= (plan-dense 0 s dp 2048 2048 2048 (k/f32s (list (k/inf))) maps) 0))))
+
+;; Every group in turn. The runner pins the count in the last line.
+(def main () -> i64 (!io !ffi)
+  (k/scope
+    (check-gates)
+    (check-commit)
+    (k/each ((cr i64) '(0 1 700 12345 2147483647 -1 -700 -2147483648)) (check-error-text cr))
+    (check-free-actions)
+    (let ((s (k/dirty 48 170)))
+      (check-kernels s)
+      (check-norm-plans)
+      (check-map-plans s)))
+  (print (cat "HOPPER_SOC_LEAVES_OK checks=" (str (k/checks))))
+  0)

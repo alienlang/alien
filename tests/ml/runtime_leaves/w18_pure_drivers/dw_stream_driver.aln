@@ -1,0 +1,281 @@
+;;; Checks of 28 of the 36 AlienDW stream leaves of rt_dw_stream_leaves.aln through their C ABI: frame headers, one frame
+;;; decoded and transformed on the CPU, the plan of a CUDA submission, the slot queue, and the scalar references. The other 8
+;;; exports are in dw_steps_driver.aln. m18_c7d_dw_stream_hsoc_fs_test.aln builds and runs both.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w18_pure_drivers.dw_records :as d)
+
+(extern-c dense-bits "dw_fs_dense_bits" ((x u32) (mean u32) (inv u32)) -> u32)
+(extern-c hash-ref "dw_fs_hash_ref" ((id u64) (seed u64) (rows u64)) -> u64)
+(extern-c uhm-ref "dw_fs_uhm_ref" ((out c-ptr) (n u64) (ids c-ptr) (have u64)) -> i32)
+(extern-c options-bytes "dw_fs_options_bytes" ((dense u32) (tables u32)) -> u64)
+(extern-c pack-options "dw_fs_pack_options" ((out c-ptr) (cfg c-ptr)) -> i32)
+(extern-c plan-of "dw_fs_plan" ((plan c-ptr) (cfg c-ptr)) -> i32)
+(extern-c init-slots "dw_fs_init_slots" ((plan c-ptr) (ring c-ptr) (slabs u64) (backend u32) (hosts c-ptr) (outs c-ptr)
+                                         (size u64)) -> i32)
+(extern-c decode-column "dw_fs_decode_column"
+  ((out c-ptr) (n u64) (width u32) (codec u32) (signed i32) (p c-ptr) (bytes u64)) -> i32)
+(extern-c decode "dw_fs_decode" ((plan c-ptr) (cfg c-ptr) (indices c-ptr) (host c-ptr) (frame c-ptr) (n u64)) -> i32)
+(extern-c bind-view "dw_fs_bind_view" ((plan c-ptr) (dtype i32) (host c-ptr) (view c-ptr) (sequence u64)) -> i32)
+(extern-c cpu-transform "dw_fs_cpu_transform" ((plan c-ptr) (cfg c-ptr) (options c-ptr) (host c-ptr) (view c-ptr)) -> i32)
+(extern-c frame-size "dw_fs_frame_size" ((p c-ptr) (n u64) (out c-ptr)) -> i32)
+(extern-c mem-next "dw_fs_mem_next" ((p c-ptr) (n u64) (at c-ptr) (cap u64) (frame c-ptr) (len c-ptr)) -> i32)
+(extern-c read-want "dw_fs_read_want" ((kind i32) (len u64) (done u64) (pos u64) (end u64) (chunk u64) (boundary i32) (out c-ptr))
+          -> i32)
+(extern-c mem-open-ok "dw_fs_mem_open_ok" ((p c-ptr) (n u64)) -> i32)
+(extern-c alloc-sizes "dw_fs_alloc_sizes" ((plan c-ptr) (cfg c-ptr) (out c-ptr)) -> i32)
+(extern-c cuda-caps-ok "dw_fs_cuda_caps_ok" ((one c-ptr) (ctx u64) (major i32)) -> i32)
+(extern-c submit-plan "dw_fs_cuda_submit_plan"
+  ((plan c-ptr) (cfg c-ptr) (stage u64) (options u64) (host c-ptr) (view c-ptr) (out c-ptr)) -> i32)
+(extern-c produce-step "dw_fs_produce_step" ((q c-ptr) (slot c-ptr)) -> i32)
+(extern-c norm-cb-rc "dw_fs_norm_cb_rc" ((rc i32) (rewind i32)) -> i32)
+(extern-c produce-finish "dw_fs_produce_finish" ((q c-ptr) (rc i32) (got i32)) -> i32)
+(extern-c upload-step "dw_fs_upload_step" ((q c-ptr) (outs c-ptr) (size u64) (meta c-ptr)) -> i32)
+(extern-c upload-done "dw_fs_upload_done" ((q c-ptr) (rc i32)) -> i32)
+(extern-c acquire-step "dw_fs_acquire_step" ((q c-ptr) (slot c-ptr)) -> i32)
+(extern-c acquire-commit "dw_fs_acquire_commit" ((q c-ptr) (outs c-ptr) (size u64) (slot u32) (stream u64) (view c-ptr)) -> i32)
+(extern-c release-match "dw_fs_release_match" ((outs c-ptr) (size u64) (view c-ptr) (slot c-ptr)) -> i32)
+(extern-c release-commit "dw_fs_release_commit" ((q c-ptr) (outs c-ptr) (size u64) (slot u32) (faulted i32)) -> i32)
+(extern-c any-leased "dw_fs_any_leased" ((outs c-ptr) (size u64)) -> i32)
+(extern-c c-log1p "log1p" ((x f64)) -> f64)
+
+;; x rounded to a 32-bit float.
+(def- r32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+;; BF16 bits of a dense value: log1p of the value within 0 and a million, normalized, within -10 and 10, rounded to even.
+(def- ref-dense ((x f64) (mean f64) (inv f64)) -> i64 !ffi
+  (let* ((v (cond ((not (k/finite? x)) 0.0) ((f64< x 0.0) 0.0) ((f64> x 1000000.0) 1000000.0) (t x)))
+         (z (r32 (f64* (r32 (f64- (r32 (c-log1p v)) mean)) inv)))
+         (u (f64->f32-bits (if (or (k/nan? z) (f64< z -10.0)) -10.0 (if (f64> z 10.0) 10.0 z)))))
+    (fxand (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16) 65535)))
+
+;; Table row of a sparse id: the 64-bit finalizer of Murmur3 modulo the number of rows.
+(def- ref-hash ((id int) (seed int) (rows int)) -> int
+  (if (= rows 0) 0
+    (let* ((x (u64-xor id seed)) (a (u64* (u64-xor x (u64-shr x 33)) 18397679294719823053))
+           (b (u64* (u64-xor a (u64-shr a 33)) 14181476777654086739)))
+      (mod (u64-xor b (u64-shr b 33)) rows))))
+
+;; Stores a frame header of 120 bytes at p: magic word, version, header size and frame size.
+(def- header! ((p int) (bytes i64)) -> int !ffi
+  (k/w32! p 0 1464093761) (k/w32! p 1 1) (k/w32! p 2 120) (k/w! p 7 bytes)
+  p)
+
+;; An arm64 address with a tag in its top byte comes back from a cell as it was stored, and calls accept it. k/w reads a signed
+;; word, so it is for numbers only.
+(def- check-tagged-address () -> bool !ffi
+  (let* ((tagged 12970366926827094016) (cell (k/i64s (list tagged))))
+    (k/chk! "tagged address" (= (ffi-read-ptr cell 0) tagged))
+    (k/chk! "tagged address in a record" (= (d/get (d/put! (k/zbuf 24) host data tagged) host data) tagged))
+    (k/chk! "tagged address in a call" (= (k/fill64! (ffi-read-ptr cell 0) 0) tagged))
+    (k/chk! "tagged address as a signed word" (= (k/w cell 0) (- tagged 18446744073709551616)))))
+
+;; Frame sizes, then two frames in one buffer that is cut at every boundary that matters.
+(def- check-frames () -> bool !ffi
+  (let ((p (k/zbuf 300)) (n (k/zbuf 8)) (at (k/zbuf 8)) (frame (k/zbuf 8)))
+    (k/chk! "frame size without a buffer" (and (fx= (frame-size 0 300 n) -1) (fx= (frame-size p 300 0) -1)))
+    (k/chk! "frame without a header" (fx= (frame-size p 300 n) -3))
+    (header! p 119)
+    (k/chk! "frame below its header" (fx= (frame-size p 300 n) -3))
+    (header! p 150)
+    (k/chk! "frame above the limit" (fx= (frame-size p 149 n) -4))
+    (k/chk! "frame size" (and (fx= (frame-size p 150 n) 0) (= (k/w n 0) 150)))
+    (header! (+ p 150) 120)
+    (k/chk! "first frame" (and (fx= (mem-next p 270 at 300 frame n) 0) (= (ffi-read-ptr frame 0) p) (= (k/w n 0) 150)
+                               (= (k/w at 0) 150)))
+    (k/chk! "second frame"
+      (and (fx= (mem-next p 270 at 300 frame n) 0) (= (ffi-read-ptr frame 0) (+ p 150)) (= (k/w n 0) 120) (= (k/w at 0) 270)))
+    (k/chk! "end of the frames" (fx= (mem-next p 270 at 300 frame n) 2))
+    (k/each ((row (list int)) (list (list p 140) (list p 119) (list 0 120)))
+      (k/w! at 0 0)
+      (k/chk! "frame cut short" (fx= (mem-next (nth 0 row) (nth 1 row) at 300 frame n) -3)))))
+
+;; How many bytes to read next, for files (kind 0) and pipes, and the largest memory source.
+(def- check-reads () -> bool !ffi
+  (let ((want (k/dirty 8 90)) (p (k/buf 1)))
+    (k/chk! "end at a boundary" (fx= (read-want 0 100 0 50 50 4096 1 want) 2))
+    (k/chk! "end inside a frame" (and (fx= (read-want 0 100 0 50 50 4096 0 want) -3)
+                                      (fx= (read-want 0 100 10 50 50 4096 1 want) -3)))
+    (k/chk! "rest of a file" (and (fx= (read-want 0 100 10 20 50 4096 0 want) 0) (= (k/w want 0) 30)))
+    (k/chk! "chunk of a pipe" (and (fx= (read-want 1 10000 100 0 0 4096 0 want) 0) (= (k/w want 0) 4096)))
+    (k/chk! "memory source"
+      (and (fx= (mem-open-ok 0 0) 1) (fx= (mem-open-ok 0 1) 0) (fx= (mem-open-ok p (k/imax)) 1)
+           (fx= (mem-open-ok p (+ (k/imax) 1)) 0)))))
+
+;; Decodes 4 values of width 4 from p. The result is the return value and the values.
+(def- column ((codec i64) (signed i64) (p int) (n i64)) -> (list i64) !ffi
+  (let ((out (k/zbuf 16)))
+    (cons (decode-column out 4 4 codec signed p n) (k/listing (lambda ((i i64)) -> any (k/w32 out i)) 4))))
+
+;; Raw, run-length and bit-packed columns, with a short input, an unknown codec and packed signed values.
+(def- check-columns () -> bool !ffi
+  (let ((raw (k/u32s '(10 20 30 40))) (packed (k/bytes-of (cat (bytes-byte 4) "!C"))))
+    (k/chk! "raw column" (equal (column 0 0 raw 16) '(1 10 20 30 40)))
+    (k/chk! "raw column cut short" (fx= (car (column 0 0 (k/copy! (k/buf 15) raw 15) 15)) 0))
+    (k/chk! "unknown codec" (fx= (car (column 7 0 raw 16)) 0))
+    (k/chk! "run-length column" (equal (column 1 0 (k/u32s '(2 2 77 2 88)) 20) '(1 77 77 88 88)))
+    (k/chk! "packed signed column" (fx= (car (column 4 1 packed 3)) 0))
+    (k/chk! "packed column" (equal (column 4 0 packed 3) '(1 1 2 3 4)))))
+
+;; The seven columns of the test frame: dense values, sparse offsets and ids, UHM lengths and ids, labels and weights.
+(def- frame-columns () -> (list (pair int i64)) !ffi
+  (list (cons (k/f32s '(1.5 -3.0 4.0 0.25 5.0 -0.5)) 24) (cons (k/i64s '(0 1 2 3 4)) 40) (cons (k/i64s '(11 22 33 44)) 32)
+        (cons (k/u32s '(4 1)) 8)
+        (cons (k/i64s '(100 200 300 400 500)) 40) (cons (k/f32s '(1.0 0.0 0.5 1.0)) 16) (cons (k/f32s '(2.0 3.0 4.0 5.0)) 16)))
+
+;; Copies the columns behind the header of the frame at p from byte at on, and stores where column i starts.
+(def- put-columns! ((p int) (cs (list (pair int i64))) (i i64) (at i64)) -> i64 !ffi
+  (if (null cs) at
+    (progn
+      (k/w! p (fx+ 8 i) at)
+      (k/copy! (+ p at) (car (car cs)) (cdr (car cs)))
+      (put-columns! p (cdr cs) (fx+ i 1) (fx+ at (cdr (car cs)))))))
+
+;; Address of part i of a slab: 3 dense values, 4 offsets, 5 table rows, 6 UHM ids, 7 labels, 8 weights.
+(def- part ((view int) (i i64)) -> int !ffi (ffi-read-ptr view (fx* 8 i)))
+
+;; Decodes the test frame into host, a slot of the ring, and transforms it into view, a slab.
+(def- check-transform ((plan int) (cfg int) (options int) (indices int) (host int) (view int)) -> bool !ffi
+  (let* ((cs (frame-columns)) (frame (header! (k/zbuf 296) 296)) (seed (d/get cfg config seed)) (rows (d/get cfg config rows)))
+    (k/times (i 0 6) (k/w32! frame (fx+ 4 i) (k/w32 cfg i)))
+    (k/w! frame 5 4) (k/w! frame 6 5)
+    (k/chk! "frame bytes" (fx= (put-columns! frame cs 0 120) 296))
+    (k/chk! "decode" (and (fx= (decode plan cfg indices host frame 296) 0) (= (d/get host host sparse-ids) 4)
+                          (= (d/get host host uhm-ids) 5)))
+    (k/chk! "decode a short frame" (fx= (decode plan cfg indices host (k/copy! (k/buf 295) frame 295) 295) -3))
+    (k/chk! "bind" (and (fx= (bind-view plan 4 host view 42) 0) (= (k/w view 2) 42)))
+    (k/chk! "transform" (fx= (cpu-transform plan cfg options host view) 0))
+    (k/times (i 0 6)
+      (k/chk! "dense values"
+        (fx= (ffi-read-u16 (part view 3) (fx* 2 i))
+             (ref-dense (ffi-read-f32 (car (nth 0 cs)) (fx* 4 i)) (ffi-read-f32 (d/get cfg config mean) (fx* 4 (fxmod i 3)))
+                        (ffi-read-f32 (d/get cfg config inv-std) (fx* 4 (fxmod i 3)))))))
+    (k/chk! "offsets" (k/same-words? (part view 4) '(0 1 2 3 4)))
+    (k/times (i 0 4)
+      (k/chk! "table rows" (= (ffi-read-u64 (part view 5) (fx* 8 i))
+                              (ref-hash (fx* 11 (fx+ i 1)) seed (ffi-read-u64 rows (fx* 8 (fx/ i 2)))))))
+    (k/chk! "UHM ids" (k/same-words? (part view 6) '(200 300 400 500 0 0)))
+    (k/chk! "labels and weights" (and (k/same-bytes? (part view 7) (car (nth 5 cs)) 16)
+                                      (k/same-bytes? (part view 8) (car (nth 6 cs)) 16)))))
+
+;; Sizes of the rings and of the options, then the slots laid out in them and one frame through the first slot.
+(def- check-pipeline ((plan int) (cfg int)) -> bool !ffi
+  (k/scope
+    (let ((sz (k/buf 40)) (options (k/buf 40)))
+      (k/chk! "buffer sizes"
+        (and (fx= (alloc-sizes plan cfg sz) 0) (= (k/w sz 0) 40) (= (options-bytes 3 2) 40) (= (k/w sz 2) (* 3 (k/w plan 7)))
+             (= (k/w sz 3) (* 2 (k/w plan 15))) (= (k/w sz 4) (k/w plan 23))))
+      (k/chk! "options"
+        (and (fx= (pack-options options cfg) 0) (k/same-bytes? options (d/get cfg config mean) 12)
+             (k/same-bytes? (+ options 12) (d/get cfg config inv-std) 12)
+             (k/same-bytes? (+ options 24) (d/get cfg config rows) 16)))
+      (let* ((ring (k/zbuf (k/wfx sz 2))) (slabs (k/zbuf (k/wfx sz 3))) (hosts (k/zbuf 72)) (outs (k/zbuf 624)))
+        (k/chk! "slots" (fx= (init-slots plan ring slabs 1 hosts outs 312) 0))
+        (k/times (i 0 3) (k/chk! "host slot" (= (d/get (+ hosts (fx* 24 i)) host data) (+ ring (* i (k/w plan 7))))))
+        (k/times (i 0 2)
+          (let ((o (+ outs (fx* 312 i))))
+            (k/chk! "device slot" (and (= (d/get o out slab) (+ slabs (* i (k/w plan 15))))
+                                       (= (d/get o out slab-bytes) (k/w plan 15))))))
+        (check-transform plan cfg options (k/zbuf (k/wfx sz 1)) hosts outs)))))
+
+;; What a CUDA submission copies, its kernel operands and its grid. Work of 2^64 - 1 items is clamped.
+(def- check-submission ((plan int) (cfg int)) -> bool !ffi
+  (k/scope
+    (let* ((big (k/buf 4)) (mem (k/buf 64)) (host (d/put! (k/buf 24) host data mem sparse-ids 19 uhm-ids 23)) (view (k/zbuf 272))
+           (sp (k/buf 656))
+           (submit (lambda () -> any (submit-plan plan cfg 8388608 9437184 host view sp)))
+           (operand (lambda ((i i64)) -> any (ffi-read-ptr sp (fx* 8 (fx+ 21 i)))))
+           (grid (lambda () -> any (k/listing (lambda ((i i64)) -> any (k/w32 sp (fx+ 86 i))) 4))))
+      (ffi-write-u8 big 0 0) (ffi-write-u8 big 1 0) (ffi-write-u8 big 2 0) (ffi-write-u8 big 3 1)
+      (k/chk! "device capabilities"
+        (and (fx= (cuda-caps-ok (k/u32s '(1)) 4096 8) 1) (fx= (cuda-caps-ok (k/u32s '(1)) 4096 7) 0)
+             (fx= (cuda-caps-ok (k/u32s '(1)) 0 9) 0)
+             (fx= (cuda-caps-ok big 4096 9) 0)))
+      (k/times (i 0 6) (k/w! view (fx+ 3 i) (fx+ 5242880 (fx* 4096 i))))
+      (k/chk! "submission" (fx= (submit) 0))
+      (k/chk! "copy targets and sources" (and (= (ffi-read-ptr sp 0) (+ 8388608 (k/w plan 16)))
+                                              (= (ffi-read-ptr sp 8) (ffi-read-ptr view 32))
+                                              (= (ffi-read-ptr sp 56) (+ mem (k/w plan 0)))))
+      (k/chk! "copy sizes" (k/same-words? (+ sp 112) '(24 40 152 24 184 16 16)))
+      (k/chk! "operands"
+        (and (= (operand 1) 9437184) (= (operand 2) 9437196) (= (operand 8) 9437208) (= (operand 10) (d/get cfg config seed))
+             (equal (grid) '(1 1 1 1))))
+      (d/put! host host sparse-ids (k/u64max))
+      (k/w! plan 24 (k/u64max)) (k/w! plan 27 (k/u64max))
+      (k/chk! "clamped work" (and (fx= (submit) 0) (equal (sub-list (grid) 3) '(65535 65535 65535)))))))
+
+;; The first n elements of xs.
+(def- sub-list ((xs (list i64)) (n i64)) -> (list i64) (if (fx= n 0) nil (cons (car xs) (sub-list (cdr xs) (fx- n 1)))))
+
+;; Three frames fill the ring. A slot is uploaded, leased and released, and a leased one is quarantined after a device fault.
+(def- check-queue () -> bool !ffi
+  (k/scope
+    (let* ((q (k/zbuf 48)) (outs (k/zbuf 624)) (out2 (+ outs 312)) (slot (k/dirty 4 99)) (meta (k/dirty 24 90))
+           (view (k/zbuf 272))
+           (reset (lambda () -> any (k/fill-byte! q 0 48))))
+      (d/put! outs out slab 4096) (d/put! out2 out slab 8192)
+      (k/times (i 0 3)
+        (k/chk! "slot to produce" (and (fx= (produce-step q slot) 0) (fx= (k/w32 slot 0) i)))
+        (k/chk! "slot produced" (and (fx= (produce-finish q 0 1) 0) (= (d/get q queue produced) (fx+ i 1)))))
+      (k/chk! "ring full" (fx= (produce-step q slot) 2))
+      (k/chk! "callback results"
+        (and (fx= (norm-cb-rc 5 0) -2) (fx= (norm-cb-rc 2 0) 2) (fx= (norm-cb-rc 2 1) -2) (fx= (norm-cb-rc -3 0) -3)))
+      (k/chk! "upload" (and (fx= (upload-step q outs 312 meta) 0) (k/same-words? meta '(0 0 0)) (fx= (d/get outs out state) 1)))
+      (d/put! outs out sequence 0 state 2) (d/put! q queue published 1 host-done 1)
+      (k/chk! "slot to lease" (and (fx= (acquire-step q slot) 0) (fx= (k/w32 slot 0) 0)))
+      (k/chk! "lease"
+        (and (fx= (acquire-commit q outs 312 0 21845 view) 0) (fx= (d/get outs out state) 3) (= (d/get outs out compute) 21845)
+             (= (d/get q queue acquired) 1) (= (ffi-read-ptr view 0) 4096)))
+      (k/chk! "slot is leased" (fx= (any-leased outs 312) 1))
+      (k/chk! "slot of a view" (and (fx= (release-match outs 312 view slot) 1) (fx= (k/w32 slot 0) 0)))
+      (k/w! view 0 39321)
+      (k/chk! "view of no slot" (fx= (release-match outs 312 view slot) 0))
+      (k/chk! "release"
+        (and (fx= (release-commit q outs 312 0 0) 0) (fx= (d/get outs out state) 0) (fx= (d/get outs out released) 1)
+             (fx= (any-leased outs 312) 0)))
+      (reset) (d/put! q queue finished 1) (k/w32! slot 0 77)
+      (k/chk! "finished without a status" (and (fx= (acquire-step q slot) -9) (fx= (k/w32 slot 0) 77)))
+      (reset) (d/put! out2 out state 3 sequence 1) (k/w! view 0 8192) (k/w! view 2 1)
+      (k/chk! "second slot of a view" (and (fx= (release-match outs 312 view slot) 1) (fx= (k/w32 slot 0) 1)))
+      (k/chk! "release after a fault" (fx= (release-commit q outs 312 1 1) -6))
+      (k/chk! "slot quarantined"
+        (and (fx= (d/get out2 out state) 4) (fx= (d/get out2 out released) 0) (fx= (d/get q queue faulted) 1)
+             (fx= (d/get q queue stopping) 1)
+             (fx= (d/get q queue final-status) -6)))
+      (k/chk! "lease after a fault" (fx= (acquire-step q slot) -6))
+      (k/chk! "upload ends after a fault"
+        (and (fx= (upload-done q 0) 0) (fx= (d/get q queue finished) 1) (fx= (d/get q queue final-status) -6)))
+      (reset) (d/put! q queue produced (k/u64max) host-done (k/u64max))
+      (k/chk! "frame count at its limit" (fx= (produce-step q slot) -4)))))
+
+;; The scalar references against the ones above: hashes, dense values around every edge, and right-aligned UHM ids.
+(def- check-scalars () -> bool !ffi
+  (k/times (i 0 256)
+    (let ((id (u64-xor (u64-shl i 56) (u64* i 11400714819323198485))) (seed (u64-xor 3735928559 i))
+          (rows (if (fx= i 0) 0 (u64+ (u64-shl 1 (fxmod i 62)) i))))
+      (k/chk! "hash" (= (hash-ref id seed rows) (ref-hash id seed rows)))))
+  (k/each ((x f64) (list 0.0 -0.0 1.0 -1.0 1.00390625 1.01171875 1e-38 3.4e38 (k/inf) (f64- 0.0 (k/inf)) (k/nan)))
+    (k/chk! "dense value" (fx= (dense-bits (f64->f32-bits x) (f64->f32-bits 0.25) (f64->f32-bits 1.5))
+                               (ref-dense (r32 x) 0.25 1.5))))
+  (let ((ids (k/i64s '(10 20 30 40 50))) (out (k/i64s '(-1 -1 -1 -1))))
+    (k/chk! "last UHM ids" (and (fx= (uhm-ref out 4 ids 5) 0) (k/same-words? out '(20 30 40 50))))
+    (k/chk! "padded UHM ids" (and (fx= (uhm-ref out 4 ids 2) 0) (k/same-words? out '(10 20 0 0))))))
+
+;; Every group in turn. The runner pins the count in the last line.
+(def main () -> i64 (!io !ffi)
+  (k/scope
+    (let ((plan (k/zbuf 240))
+          (cfg (d/stream-config '(2 3 2 1 3 2 1 0) '(32 64 4096) (k/i64s '(17 1000000007)) 1311768467463790320
+                                (k/f32s '(0.5 -1.0 2.0))
+                                (k/f32s '(1.0 0.25 2.0)))))
+      (check-tagged-address)
+      (check-frames)
+      (check-reads)
+      (check-columns)
+      (k/chk! "plan" (fx= (plan-of plan cfg) 0))
+      (check-pipeline plan cfg)
+      (check-submission plan cfg)
+      (check-queue)
+      (check-scalars)))
+  (print (cat "DW_STREAM_LEAVES_OK checks=" (str (k/checks))))
+  0)

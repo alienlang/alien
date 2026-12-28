@@ -6,14 +6,17 @@
 ;;; Verifies:
 ;;;   1. 3-target cross-compile & visibility audit (x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O 64):
 ;;;      0 UND, 100% GLOBAL HIDDEN / N_PEXT, exact 36 + 13 symbol census, fail-closed 0 .dynsym leaks.
-;;;   2. Differential C11 oracles exercising all 49/49 leaves (36 dw_fs_* + 13 hsoc_fs_*) including full
-;;;      errsz 0..64 snprintf parity under trapping-UBSan plus GCC -Wall -Wextra -Werror build check.
-;;;      The step oracle replays the retired C source reader, worker loops and FFI checks on scripted I/O.
+;;;   2. Pure Alien drivers for all 49/49 leaves (36 dw_fs_* + 13 hsoc_fs_*), built from
+;;;      tests/ml/runtime_leaves/w18_pure_drivers/ and run plain and under Valgrind (0 errors, 0 leaks):
+;;;      dw_stream_driver.aln, hopper_soc_driver.aln and dw_steps_driver.aln, which replays the retired
+;;;      source reader, worker loops and FFI checks on scripted I/O.
 ;;;   3. GCC & Clang -std=c11 -Wall -Wextra -Werror compile matrix on rt_dw_stream.c and
 ;;;      rt_cuda_hopper_soc.{c,h} (with/without ALIEN_ML_WITH_HOPPER_SOC & RT_HSOC_HAVE_GENERATED_PTX).
 
 (import sh :as sh)
 (import str :as s)
+(import testkit :as tk)
+(import valgrind_support :as vgs)
 (import ml.cabi_harness :as ch)
 (import ml_ffi_test_helpers :only (find-tool))
 (import ml_ffi_pure_helpers :only (rd-cstr rd-u16-le rd-u32-le rd-u64-le strip-us))
@@ -474,606 +477,61 @@
         (if (sh/file-p dylib) (audit-elf-runtime-bin! dylib) t)
         (audit-elf-runtime-bin! bin)))))
 
-;; Generates the C11 differential + hostile-input oracle test driver covering 28 dw_fs_* and all 13 hsoc_fs_* leaves.
-(def- c11-diff-oracle-src () -> str
-  (string-join
-    (list
-      "#include <limits.h>"
-      "#include <math.h>"
-      "#include <stdbool.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#define CK(x) do { if (!(x)) { fprintf(stderr, \"FAIL oracle line %d: %s\\n\", __LINE__, #x); return 1; } } while (0)"
-      "/* DW stream leaf prototypes (the other 8 exports are in the step oracle) */"
-      "typedef struct { uint32_t batch_size, d_dense, n_tables, n_uhm_seqs, uhm_max_len, n_task_labels, backend, repeat;"
-      "  int32_t sparse_offset_dtype; uint64_t max_sparse_ids, max_uhm_ids; size_t max_frame_bytes;"
-      "  const uint64_t *table_rows; uint64_t hash_seed; const float *mean, *inv_std; } Cfg;"
-      "typedef struct { uint64_t options, indices, host_ring, slab_ring, stage; } AllocSz;"
-      "typedef struct { uint8_t *data; size_t sparse_ids, uhm_ids; } Host;"
-      "typedef struct { uint64_t copy[3][7], a[22]; uint32_t blk[4]; uint64_t fault; void *args[3][12]; } SubmitPlan;"
-      "typedef struct { uint64_t produced, host_done, published, acquired; int32_t input_status, final_status;"
-      "  uint8_t started, have_prod, have_up, stopping, input_ended, finished, cuda_faulted, pad_; } Queue;"
-      "typedef struct { uint64_t view_u64[34]; int32_t state; uint32_t p0; uint64_t ev[2]; uint8_t released, p1[7]; uint64_t compute; } Out;"
-      "extern uint32_t dw_fs_dense_bits(uint32_t, uint32_t, uint32_t);"
-      "extern uint64_t dw_fs_hash_ref(uint64_t, uint64_t, uint64_t);"
-      "extern int32_t dw_fs_uhm_ref(int64_t *, uint64_t, const int64_t *, uint64_t);"
-      "extern uint64_t dw_fs_options_bytes(uint32_t, uint32_t);"
-      "extern int32_t dw_fs_pack_options(uint8_t *, const Cfg *);"
-      "extern int32_t dw_fs_plan(void *, const Cfg *);"
-      "extern int32_t dw_fs_init_slots(const void *, void *, uint64_t, uint32_t, Host *, Out *, uint64_t);"
-      "extern int32_t dw_fs_decode_column(uint8_t *, uint64_t, uint32_t, uint32_t, int32_t, const uint8_t *, uint64_t);"
-      "extern int32_t dw_fs_decode(const void *, const Cfg *, uint8_t *, Host *, const uint8_t *, uint64_t);"
-      "extern int32_t dw_fs_bind_view(const void *, int32_t, const Host *, void *, uint64_t);"
-      "extern int32_t dw_fs_cpu_transform(const void *, const Cfg *, const uint8_t *, const Host *, const void *);"
-      "extern int32_t dw_fs_frame_size(const uint8_t *, uint64_t, size_t *);"
-      "extern int32_t dw_fs_mem_next(const uint8_t *, uint64_t, size_t *, uint64_t, const uint8_t **, size_t *);"
-      "extern int32_t dw_fs_read_want(int32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, int32_t, uint64_t *);"
-      "extern int32_t dw_fs_mem_open_ok(const void *, uint64_t);"
-      "extern int32_t dw_fs_alloc_sizes(const void *, const Cfg *, AllocSz *);"
-      "extern int32_t dw_fs_cuda_caps_ok(const uint32_t *, uint64_t, int32_t);"
-      "extern int32_t dw_fs_cuda_submit_plan(const void *, const Cfg *, uint64_t, uint64_t, const Host *, const void *, SubmitPlan *);"
-      "extern int32_t dw_fs_produce_step(const void *, uint32_t *);"
-      "extern int32_t dw_fs_norm_cb_rc(int32_t, int32_t);"
-      "extern int32_t dw_fs_produce_finish(void *, int32_t, int32_t);"
-      "extern int32_t dw_fs_upload_step(const void *, Out *, uint64_t, uint64_t *);"
-      "extern int32_t dw_fs_upload_done(void *, int32_t);"
-      "extern int32_t dw_fs_acquire_step(const void *, uint32_t *);"
-      "extern int32_t dw_fs_acquire_commit(void *, Out *, uint64_t, uint32_t, uint64_t, void *);"
-      "extern int32_t dw_fs_release_match(const Out *, uint64_t, const void *, uint32_t *);"
-      "extern int32_t dw_fs_release_commit(void *, Out *, uint64_t, uint32_t, int32_t);"
-      "extern int32_t dw_fs_any_leased(const Out *, uint64_t);"
-      "/* Hopper SoC leaf prototypes (all 13 exports) */"
-      "typedef struct { uint32_t block_x; int32_t width; uint32_t invd_bits; } RmsPlan;"
-      "typedef struct { uint64_t gdim[4], gstr[3], addr; uint32_t box[4], rank; int32_t dt, swz, pad_; } TmapDesc;"
-      "typedef struct { uint64_t mod, f0, f1, f2, f3; uint8_t ready, pad_[7]; } Soc90a;"
-      "typedef struct { uint64_t mod, d8192, gen; int8_t state; } RmsBlk;"
-      "extern int32_t hsoc_fs_env_enabled(const char *);"
-      "extern int32_t hsoc_fs_is_sm90(int32_t, int32_t);"
-      "extern int32_t hsoc_fs_rms_gate(int32_t, int32_t, const char *, int32_t);"
-      "extern int32_t hsoc_fs_rms_cc_step(int32_t, int32_t, int32_t, int32_t);"
-      "extern int32_t hsoc_fs_rms_commit(void *, uint64_t, uint64_t, uint64_t, void *, void *);"
-      "extern int32_t hsoc_fs_rms_err(int32_t, char *, char *, uint64_t);"
-      "extern int32_t hsoc_fs_free_action(int32_t, int32_t, int32_t, int32_t);"
-      "extern int32_t hsoc_fs_init_guard(Soc90a *, int32_t, const uint64_t *);"
-      "extern int32_t hsoc_fs_init_finish(Soc90a *, uint64_t, int32_t);"
-      "extern int32_t hsoc_fs_plan_rms(const uint64_t *, int32_t, int32_t, const float *, RmsPlan *);"
-      "extern int32_t hsoc_fs_select_launch(uint64_t, uint64_t, const Soc90a *, int32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t *);"
-      "extern int32_t hsoc_fs_plan_fa3_4d(int32_t, const uint64_t *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, TmapDesc *);"
-      "extern int32_t hsoc_fs_plan_dense_fp8(const char *, const Soc90a *, const uint64_t *, uint64_t, uint64_t, uint64_t, const float *, TmapDesc *);"
-      "static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }"
-      "static uint16_t ref_dense_bf16(float x, float mean, float inv_std) {"
-      "  float x0 = isfinite(x) ? x : 0.0f;"
-      "  if (x0 < 0.0f) x0 = 0.0f;"
-      "  if (x0 > 1000000.0f) x0 = 1000000.0f;"
-      "  float logged = (float)log1p((double)x0);"
-      "  float scaled = (logged - mean) * inv_std;"
-      "  if (!(scaled == scaled) || scaled < -10.0f) scaled = -10.0f;"
-      "  else if (scaled > 10.0f) scaled = 10.0f;"
-      "  uint32_t u = f2u(scaled);"
-      "  uint32_t round = 0x7fffu + ((u >> 16) & 1u);"
-      "  return (uint16_t)((u + round) >> 16);"
-      "}"
-      "static uint64_t ref_hash(uint64_t id, uint64_t seed, uint64_t rows) {"
-      "  if (!rows) return 0;"
-      "  uint64_t x = id ^ seed;"
-      "  x ^= x >> 33;"
-      "  x *= UINT64_C(0xff51afd7ed558ccd);"
-      "  x ^= x >> 33;"
-      "  x *= UINT64_C(0xc4ceb9fe1a85ec53);"
-      "  x ^= x >> 33;"
-      "  return x % rows;"
-      "}"
-      "static void put_le(uint8_t *p, uint64_t x, unsigned w) { for (unsigned i = 0; i < w; ++i) p[i] = (uint8_t)(x >> (8u * i)); }"
-      "static int test_dw_leaves(void) {"
-      "  /* 1. Frame size & mem_next */"
-      "  uint8_t buf[300]; memset(buf, 0, sizeof(buf)); size_t n = 0;"
-      "  CK(dw_fs_frame_size(NULL, 300, &n) == -1 && dw_fs_frame_size(buf, 300, NULL) == -1);"
-      "  CK(dw_fs_frame_size(buf, 300, &n) == -3);"
-      "  put_le(buf, 0x57444c41u, 4); put_le(buf+4, 1, 4); put_le(buf+8, 120, 4); put_le(buf+56, 119, 8);"
-      "  CK(dw_fs_frame_size(buf, 300, &n) == -3);"
-      "  put_le(buf+56, 150, 8); CK(dw_fs_frame_size(buf, 149, &n) == -4);"
-      "  CK(dw_fs_frame_size(buf, 150, &n) == 0 && n == 150);"
-      "  put_le(buf+150, 0x57444c41u, 4); put_le(buf+154, 1, 4); put_le(buf+158, 120, 4); put_le(buf+206, 120, 8);"
-      "  size_t at = 0; const uint8_t *fr = NULL;"
-      "  CK(dw_fs_mem_next(buf, 270, &at, 300, &fr, &n) == 0 && fr == buf && n == 150 && at == 150);"
-      "  CK(dw_fs_mem_next(buf, 270, &at, 300, &fr, &n) == 0 && fr == buf + 150 && n == 120 && at == 270);"
-      "  CK(dw_fs_mem_next(buf, 270, &at, 300, &fr, &n) == 2);"
-      "  at = 0; CK(dw_fs_mem_next(buf, 140, &at, 300, &fr, &n) == -3);"
-      "  at = 0; CK(dw_fs_mem_next(buf, 119, &at, 300, &fr, &n) == -3);"
-      "  at = 0; CK(dw_fs_mem_next(NULL, 120, &at, 300, &fr, &n) == -3);"
-      "  /* 2. read_want & mem_open_ok */"
-      "  uint64_t want = 0;"
-      "  CK(dw_fs_read_want(0, 100, 0, 50, 50, 4096, 1, &want) == 2);"
-      "  CK(dw_fs_read_want(0, 100, 0, 50, 50, 4096, 0, &want) == -3);"
-      "  CK(dw_fs_read_want(0, 100, 10, 50, 50, 4096, 1, &want) == -3);"
-      "  CK(dw_fs_read_want(0, 100, 10, 20, 50, 4096, 0, &want) == 0 && want == 30);"
-      "  CK(dw_fs_read_want(1, 10000, 100, 0, 0, 4096, 0, &want) == 0 && want == 4096);"
-      "  CK(dw_fs_mem_open_ok(NULL, 0) == 1 && dw_fs_mem_open_ok(NULL, 1) == 0);"
-      "  CK(dw_fs_mem_open_ok(buf, (uint64_t)PTRDIFF_MAX) == 1);"
-      "  CK(dw_fs_mem_open_ok(buf, (uint64_t)PTRDIFF_MAX + 1u) == 0);"
-      "  /* 3. Plan, pack_options, alloc_sizes, init_slots, decode_column, decode, bind_view, cpu_transform */"
-      "  uint64_t trows[2] = { 17, 1000000007ULL }; float mean[3] = {0.5f, -1.0f, 2.0f}, inv[3] = {1.0f, 0.25f, 2.0f};"
-      "  Cfg cfg = { .batch_size=2, .d_dense=3, .n_tables=2, .n_uhm_seqs=1, .uhm_max_len=3, .n_task_labels=2,"
-      "              .backend=1, .repeat=0, .sparse_offset_dtype=4, .max_sparse_ids=32, .max_uhm_ids=64,"
-      "              .max_frame_bytes=4096, .table_rows=trows, .hash_seed=0x123456789abcdef0ULL, .mean=mean, .inv_std=inv };"
-      "  uint64_t plan[32]; memset(plan, 0, sizeof(plan));"
-      "  CK(dw_fs_plan(plan, &cfg) == 0);"
-      "  AllocSz sz; memset(&sz, 0, sizeof(sz));"
-      "  CK(dw_fs_alloc_sizes(plan, &cfg, &sz) == 0);"
-      "  CK(sz.options == 40 && sz.options == dw_fs_options_bytes(3, 2));"
-      "  CK(sz.host_ring == plan[7] * 3 && sz.slab_ring == plan[15] * 2 && sz.stage == plan[23]);"
-      "  uint8_t opt_buf[64]; memset(opt_buf, 0xaa, sizeof(opt_buf));"
-      "  CK(dw_fs_pack_options(opt_buf, &cfg) == 0);"
-      "  for (int i = 0; i < 3; ++i) {"
-      "    float m_got, iv_got; memcpy(&m_got, opt_buf + i * 4, 4); memcpy(&iv_got, opt_buf + 12 + i * 4, 4);"
-      "    CK(f2u(m_got) == f2u(mean[i]) && f2u(iv_got) == f2u(inv[i]));"
-      "  }"
-      "  for (int i = 0; i < 2; ++i) {"
-      "    uint64_t r_got; memcpy(&r_got, opt_buf + 24 + i * 8, 8); CK(r_got == trows[i]);"
-      "  }"
-      "  /* dw_fs_init_slots */"
-      "  uint8_t *hring = calloc(1, (size_t)sz.host_ring);"
-      "  uint8_t *sring = calloc(1, (size_t)sz.slab_ring);"
-      "  uint8_t *idx_buf = calloc(1, (size_t)sz.indices);"
-      "  CK(hring && sring && idx_buf);"
-      "  Host hosts[3]; Out outs_init[2]; memset(hosts, 0, sizeof(hosts)); memset(outs_init, 0, sizeof(outs_init));"
-      "  CK(dw_fs_init_slots(plan, hring, (uint64_t)(uintptr_t)sring, 1u, hosts, outs_init, sizeof(Out)) == 0);"
-      "  for (int i = 0; i < 3; ++i) CK(hosts[i].data == hring + (size_t)i * plan[7]);"
-      "  for (int i = 0; i < 2; ++i) {"
-      "    CK(outs_init[i].view_u64[0] == (uint64_t)(uintptr_t)(sring + (size_t)i * plan[15]));"
-      "    CK(outs_init[i].view_u64[1] == plan[15]);"
-      "  }"
-      "  /* dw_fs_decode_column: RAW, RLE, BITPACK, and hostile inputs */"
-      "  uint32_t raw_in[4] = {10, 20, 30, 40}, raw_out[4] = {0};"
-      "  CK(dw_fs_decode_column((uint8_t *)raw_out, 4, 4, 0, 0, (const uint8_t *)raw_in, 16) == 1);"
-      "  CK(memcmp(raw_in, raw_out, 16) == 0);"
-      "  CK(dw_fs_decode_column((uint8_t *)raw_out, 4, 4, 0, 0, (const uint8_t *)raw_in, 15) == 0);"
-      "  CK(dw_fs_decode_column((uint8_t *)raw_out, 4, 4, 7, 0, (const uint8_t *)raw_in, 16) == 0);"
-      "  uint8_t rle_in[20]; put_le(rle_in, 2, 4); put_le(rle_in + 4, 2, 4); put_le(rle_in + 8, 77, 4);"
-      "  put_le(rle_in + 12, 2, 4); put_le(rle_in + 16, 88, 4);"
-      "  memset(raw_out, 0, sizeof(raw_out));"
-      "  CK(dw_fs_decode_column((uint8_t *)raw_out, 4, 4, 1, 0, rle_in, sizeof(rle_in)) == 1);"
-      "  CK(raw_out[0] == 77 && raw_out[1] == 77 && raw_out[2] == 88 && raw_out[3] == 88);"
-      "  uint8_t bp_in[3] = { 4, 0x21, 0x43 };"
-      "  memset(raw_out, 0, sizeof(raw_out));"
-      "  CK(dw_fs_decode_column((uint8_t *)raw_out, 4, 4, 4, 1, bp_in, sizeof(bp_in)) == 0);"
-      "  CK(dw_fs_decode_column((uint8_t *)raw_out, 4, 4, 4, 0, bp_in, sizeof(bp_in)) == 1);"
-      "  CK(raw_out[0] == 1 && raw_out[1] == 2 && raw_out[2] == 3 && raw_out[3] == 4);"
-      "  /* dw_fs_decode + dw_fs_bind_view + dw_fs_cpu_transform end-to-end differential oracle */"
-      "  float d_in[6] = {1.5f, -3.0f, 4.0f, 0.25f, 5.0f, -0.5f};"
-      "  uint64_t sp_offs[5] = {0, 1, 2, 3, 4};"
-      "  uint64_t sp_ids[4] = {11, 22, 33, 44};"
-      "  uint32_t uhm_lens[2] = {4, 1};"
-      "  int64_t uhm_ids[5] = {100, 200, 300, 400, 500};"
-      "  float lbl_in[4] = {1.0f, 0.0f, 0.5f, 1.0f}, wt_in[4] = {2.0f, 3.0f, 4.0f, 5.0f};"
-      "  uint8_t frame[512]; memset(frame, 0, sizeof(frame));"
-      "  size_t csz[7] = {sizeof(d_in), sizeof(sp_offs), sizeof(sp_ids), sizeof(uhm_lens), sizeof(uhm_ids), sizeof(lbl_in), sizeof(wt_in)};"
-      "  const void *csrc[7] = {d_in, sp_offs, sp_ids, uhm_lens, uhm_ids, lbl_in, wt_in};"
-      "  size_t cur = 120;"
-      "  for (int c = 0; c < 7; ++c) { put_le(frame + 64 + c * 8, cur, 8); memcpy(frame + cur, csrc[c], csz[c]); cur += csz[c]; }"
-      "  put_le(frame, 0x57444c41u, 4); put_le(frame + 4, 1, 4); put_le(frame + 8, 120, 4); put_le(frame + 12, 0, 4);"
-      "  put_le(frame + 16, cfg.batch_size, 4); put_le(frame + 20, cfg.d_dense, 4); put_le(frame + 24, cfg.n_tables, 4);"
-      "  put_le(frame + 28, cfg.n_uhm_seqs, 4); put_le(frame + 32, cfg.uhm_max_len, 4); put_le(frame + 36, cfg.n_task_labels, 4);"
-      "  put_le(frame + 40, 4, 8); put_le(frame + 48, 5, 8); put_le(frame + 56, cur, 8);"
-      "  CK(dw_fs_decode(plan, &cfg, idx_buf, &hosts[0], frame, cur) == 0);"
-      "  CK(hosts[0].sparse_ids == 4 && hosts[0].uhm_ids == 5);"
-      "  CK(dw_fs_decode(plan, &cfg, idx_buf, &hosts[0], frame, cur - 1) == -3);"
-      "  CK(dw_fs_bind_view(plan, cfg.sparse_offset_dtype, &hosts[0], outs_init[0].view_u64, 42u) == 0);"
-      "  CK(outs_init[0].view_u64[2] == 42u);"
-      "  CK(dw_fs_cpu_transform(plan, &cfg, opt_buf, &hosts[0], outs_init[0].view_u64) == 0);"
-      "  const uint16_t *bf_got = (const uint16_t *)(uintptr_t)outs_init[0].view_u64[3];"
-      "  for (int i = 0; i < 6; ++i) CK(bf_got[i] == ref_dense_bf16(d_in[i], mean[i % 3], inv[i % 3]));"
-      "  const uint64_t *off_got = (const uint64_t *)(uintptr_t)outs_init[0].view_u64[4];"
-      "  for (int i = 0; i < 5; ++i) CK(off_got[i] == sp_offs[i]);"
-      "  const uint64_t *bkt_got = (const uint64_t *)(uintptr_t)outs_init[0].view_u64[5];"
-      "  CK(bkt_got[0] == ref_hash(11, cfg.hash_seed, trows[0]) && bkt_got[1] == ref_hash(22, cfg.hash_seed, trows[0]));"
-      "  CK(bkt_got[2] == ref_hash(33, cfg.hash_seed, trows[1]) && bkt_got[3] == ref_hash(44, cfg.hash_seed, trows[1]));"
-      "  const int64_t *uhm_got = (const int64_t *)(uintptr_t)outs_init[0].view_u64[6];"
-      "  CK(uhm_got[0] == 200 && uhm_got[1] == 300 && uhm_got[2] == 400 && uhm_got[3] == 500 && uhm_got[4] == 0 && uhm_got[5] == 0);"
-      "  const float *lbl_got = (const float *)(uintptr_t)outs_init[0].view_u64[7];"
-      "  const float *wt_got = (const float *)(uintptr_t)outs_init[0].view_u64[8];"
-      "  CK(memcmp(lbl_got, lbl_in, sizeof(lbl_in)) == 0 && memcmp(wt_got, wt_in, sizeof(wt_in)) == 0);"
-      "  free(hring); free(sring); free(idx_buf);"
-      "  /* 4. CUDA caps & submit plan */"
-      "  uint32_t one = 1, be = 0x01000000u;"
-      "  CK(dw_fs_cuda_caps_ok(&one, 0x1000, 8) == 1 && dw_fs_cuda_caps_ok(&one, 0x1000, 7) == 0);"
-      "  CK(dw_fs_cuda_caps_ok(&one, 0, 9) == 0 && dw_fs_cuda_caps_ok(&be, 0x1000, 9) == 0);"
-      "  uint8_t hmem[64]; Host h = { .data = hmem, .sparse_ids = 19, .uhm_ids = 23 };"
-      "  uint64_t view[34]; memset(view, 0, sizeof(view));"
-      "  for (int i = 0; i < 6; ++i) view[3 + i] = 0x500000ULL + (uint64_t)i * 0x1000ULL;"
-      "  SubmitPlan sp; memset(&sp, 0, sizeof(sp));"
-      "  CK(dw_fs_cuda_submit_plan(plan, &cfg, 0x800000ULL, 0x900000ULL, &h, view, &sp) == 0);"
-      "  CK(sp.copy[0][0] == 0x800000ULL + plan[16] && sp.copy[0][1] == view[4]);"
-      "  CK(sp.copy[1][0] == (uintptr_t)hmem + plan[0] && sp.copy[2][0] == 6u * 4u);"
-      "  CK(sp.copy[2][1] == 5u * 8u && sp.copy[2][2] == 19u * 8u && sp.copy[2][3] == 3u * 8u && sp.copy[2][4] == 23u * 8u);"
-      "  CK(sp.copy[2][5] == 4u * 4u && sp.copy[2][6] == 4u * 4u);"
-      "  CK(sp.a[1] == 0x900000ULL && sp.a[2] == 0x900000ULL + 12u && sp.a[8] == 0x900000ULL + 24u);"
-      "  CK(sp.a[10] == cfg.hash_seed && sp.blk[0] == 1 && sp.blk[1] == 1 && sp.blk[2] == 1 && sp.blk[3] == 1);"
-      "  /* Huge work clamping without overflow */"
-      "  h.sparse_ids = UINT64_MAX; plan[24] = UINT64_MAX; plan[27] = UINT64_MAX;"
-      "  CK(dw_fs_cuda_submit_plan(plan, &cfg, 0x800000ULL, 0x900000ULL, &h, view, &sp) == 0);"
-      "  CK(sp.blk[0] == 65535 && sp.blk[1] == 65535 && sp.blk[2] == 65535);"
-      "  /* 5. Queue state machine transitions */"
-      "  Queue q; Out outs[2]; memset(&q, 0, sizeof(q)); memset(outs, 0, sizeof(outs));"
-      "  outs[0].view_u64[0] = 0x1000; outs[1].view_u64[0] = 0x2000;"
-      "  uint32_t sl = 99; uint64_t meta[3] = {0};"
-      "  CK(dw_fs_produce_step(&q, &sl) == 0 && sl == 0);"
-      "  CK(dw_fs_produce_finish(&q, 0, 1) == 0 && q.produced == 1);"
-      "  CK(dw_fs_produce_step(&q, &sl) == 0 && sl == 1);"
-      "  CK(dw_fs_produce_finish(&q, 0, 1) == 0 && q.produced == 2);"
-      "  CK(dw_fs_produce_step(&q, &sl) == 0 && sl == 2);"
-      "  CK(dw_fs_produce_finish(&q, 0, 1) == 0 && q.produced == 3);"
-      "  CK(dw_fs_produce_step(&q, &sl) == 2); /* ring full */"
-      "  CK(dw_fs_norm_cb_rc(5, 0) == -2 && dw_fs_norm_cb_rc(2, 0) == 2 && dw_fs_norm_cb_rc(2, 1) == -2 && dw_fs_norm_cb_rc(-3, 0) == -3);"
-      "  CK(dw_fs_upload_step(&q, outs, sizeof(Out), meta) == 0 && meta[0] == 0 && meta[1] == 0 && meta[2] == 0 && outs[0].state == 1);"
-      "  outs[0].view_u64[2] = 0; outs[0].state = 2; q.published = 1; q.host_done = 1;"
-      "  CK(dw_fs_acquire_step(&q, &sl) == 0 && sl == 0);"
-      "  uint64_t vcopy[34]; memset(vcopy, 0, sizeof(vcopy));"
-      "  CK(dw_fs_acquire_commit(&q, outs, sizeof(Out), sl, 0x5555ULL, vcopy) == 0);"
-      "  CK(outs[0].state == 3 && outs[0].compute == 0x5555ULL && q.acquired == 1 && vcopy[0] == 0x1000);"
-      "  CK(dw_fs_any_leased(outs, sizeof(Out)) == 1);"
-      "  CK(dw_fs_release_match(outs, sizeof(Out), vcopy, &sl) == 1 && sl == 0);"
-      "  vcopy[0] = 0x9999; CK(dw_fs_release_match(outs, sizeof(Out), vcopy, &sl) == 0); vcopy[0] = 0x1000;"
-      "  CK(dw_fs_release_commit(&q, outs, sizeof(Out), 0, 0) == 0 && outs[0].state == 0 && outs[0].released == 1);"
-      "  CK(dw_fs_any_leased(outs, sizeof(Out)) == 0);"
-      "  /* Defensive clamp: finished=1 with final_status=0 returns RT_DW_STOPPED (-9), never 0 */"
-      "  memset(&q, 0, sizeof(q)); q.finished = 1; q.final_status = 0; sl = 77;"
-      "  CK(dw_fs_acquire_step(&q, &sl) == -9 && sl == 77);"
-      "  /* Faulted release quarantine */"
-      "  memset(&q, 0, sizeof(q)); outs[1].state = 3; outs[1].view_u64[2] = 1; vcopy[0] = 0x2000; vcopy[2] = 1;"
-      "  CK(dw_fs_release_match(outs, sizeof(Out), vcopy, &sl) == 1 && sl == 1);"
-      "  CK(dw_fs_release_commit(&q, outs, sizeof(Out), 1, 1) == -6);"
-      "  CK(outs[1].state == 4 && outs[1].released == 0 && q.cuda_faulted == 1 && q.stopping == 1 && q.final_status == -6);"
-      "  CK(dw_fs_acquire_step(&q, &sl) == -6);"
-      "  CK(dw_fs_upload_done(&q, 0) == 0 && q.finished == 1 && q.final_status == -6);"
-      "  /* UINT64_MAX producer guard */"
-      "  memset(&q, 0, sizeof(q)); q.produced = UINT64_MAX; q.host_done = UINT64_MAX;"
-      "  CK(dw_fs_produce_step(&q, &sl) == -4);"
-      "  /* 6. Scalar refs parity (dense BF16 RNE, Murmur3 hash, UHM right-align) */"
-      "  for (uint64_t k = 0; k < 256; ++k) {"
-      "    uint64_t id = (k << 56) ^ (k * 0x9e3779b97f4a7c15ULL);"
-      "    uint64_t r = (k == 0) ? 0 : (1ULL << (k % 62)) + k;"
-      "    CK(dw_fs_hash_ref(id, 0xdeadbeefULL ^ k, r) == ref_hash(id, 0xdeadbeefULL ^ k, r));"
-      "  }"
-      "  const float xs[] = {0.0f, -0.0f, 1.0f, -1.0f, 1.00390625f, 1.01171875f, 1e-38f, 3.4e38f, INFINITY, -INFINITY, NAN};"
-      "  for (size_t i = 0; i < sizeof(xs)/sizeof(xs[0]); ++i)"
-      "    CK(dw_fs_dense_bits(f2u(xs[i]), f2u(0.25f), f2u(1.5f)) == ref_dense_bf16(xs[i], 0.25f, 1.5f));"
-      "  int64_t ids[5] = {10,20,30,40,50}, uo[4] = {-1,-1,-1,-1};"
-      "  dw_fs_uhm_ref(uo, 4, ids, 5); CK(uo[0]==20 && uo[1]==30 && uo[2]==40 && uo[3]==50);"
-      "  dw_fs_uhm_ref(uo, 4, ids, 2); CK(uo[0]==10 && uo[1]==20 && uo[2]==0 && uo[3]==0);"
-      "  return 0; }"
-      "static int test_hsoc_leaves(void) {"
-      "  CK(hsoc_fs_env_enabled(NULL)==1 && hsoc_fs_env_enabled(\"\")==1 && hsoc_fs_env_enabled(\"0\")==1 && hsoc_fs_env_enabled(\"1\")==0 && hsoc_fs_env_enabled(\"10\")==1);"
-      "  CK(hsoc_fs_is_sm90(9,0)==1 && hsoc_fs_is_sm90(9,1)==0 && hsoc_fs_is_sm90(8,0)==0 && hsoc_fs_is_sm90(10,0)==0);"
-      "  CK(hsoc_fs_rms_gate(0,0,NULL,1)==0 && hsoc_fs_rms_gate(1,1,NULL,1)==1 && hsoc_fs_rms_gate(1,-1,NULL,1)==0);"
-      "  CK(hsoc_fs_rms_gate(1,0,\"1\",1)==3 && hsoc_fs_rms_gate(1,0,NULL,0)==3 && hsoc_fs_rms_gate(1,0,NULL,1)==2);"
-      "  CK(hsoc_fs_rms_cc_step(0,9,0,0)==0 && hsoc_fs_rms_cc_step(1,10,0,1)==0 && hsoc_fs_rms_cc_step(1,9,0,1)==1 && hsoc_fs_rms_cc_step(1,9,0,0)==2);"
-      "  RmsBlk rb; memset(&rb, 0, sizeof(rb)); uint64_t o8=0, og=0;"
-      "  CK(hsoc_fs_rms_commit(&rb, 0x100, 0x200, 0x300, &o8, &og) == 1 && rb.mod == 0x100 && rb.state == 1 && o8 == 0x200 && og == 0x300);"
-      "  o8 = og = 0; CK(hsoc_fs_rms_commit(&rb, 0, 0, 0, &o8, &og) == 1 && o8 == 0x200 && og == 0x300);"
-      "  /* Exact byte-for-byte snprintf differential sweep across ALL errsz=0..64 */"
-      "  const int32_t crs[] = {0, 1, 700, 12345, INT32_MAX, -1, -700, INT32_MIN};"
-      "  for (size_t i = 0; i < sizeof(crs)/sizeof(crs[0]); ++i) {"
-      "    for (size_t sz = 0; sz <= 64; ++sz) {"
-      "      char ec[64], eb[128], ref[128]; memset(ec, 0x5a, sizeof(ec)); memset(eb, 0x5a, sizeof(eb)); memset(ref, 0x5a, sizeof(ref));"
-      "      hsoc_fs_rms_err(crs[i], ec, eb, sz);"
-      "      CK(strcmp(ec, \"ERR_CUDA\") == 0);"
-      "      if (sz == 0) {"
-      "        CK((unsigned char)eb[0] == 0x5a);"
-      "      } else {"
-      "        snprintf(ref, sz, \"hopper_soc residual_rmsnorm launch failed: %d\", crs[i]);"
-      "        CK(strcmp(eb, ref) == 0);"
-      "        CK((unsigned char)eb[sz] == 0x5a);"
-      "      }"
-      "    }"
-      "  }"
-      "  /* Full 16-entry free_action truth table */"
-      "  for (int m = 0; m < 2; ++m)"
-      "    for (int u = 0; u < 2; ++u)"
-      "      for (int c = 0; c < 2; ++c)"
-      "        for (int d = 0; d < 2; ++d) {"
-      "          int want = !m ? 0 : (u && !c) ? 1 : (c && d) ? 2 : 0;"
-      "          CK(hsoc_fs_free_action(m, u, c, d) == want);"
-      "        }"
-      "  /* init_guard / init_finish / select_launch */"
-      "  Soc90a s; memset(&s, 0xaa, sizeof(s)); uint64_t fns[3] = {1, 2, 3};"
-      "  CK(hsoc_fs_init_guard(NULL, 1, fns) == 0);"
-      "  CK(hsoc_fs_init_guard(&s, 0, fns) == 0 && s.mod == 0 && s.ready == 0);"
-      "  fns[1] = 0; CK(hsoc_fs_init_guard(&s, 1, fns) == 0); fns[1] = 2;"
-      "  CK(hsoc_fs_init_guard(&s, 1, fns) == 1);"
-      "  s.f0 = 0x10; s.f1 = 0x20; s.f2 = 0x30; s.f3 = 0x40;"
-      "  CK(hsoc_fs_init_finish(&s, 0x99, 1) == 1 && s.mod == 0x99 && s.ready == 1);"
-      "  uint64_t fn = 0;"
-      "  for (int k = 0; k < 4; ++k) { CK(hsoc_fs_select_launch(1, 2, &s, k, 3, 4, 5, 6, 8, &fn) == 1 && fn == (uint64_t)(k + 1) * 0x10u); }"
-      "  CK(hsoc_fs_select_launch(1, 2, &s, 4, 3, 4, 5, 6, 8, &fn) == 0);"
-      "  CK(hsoc_fs_select_launch(1, 2, &s, 0, 3, 4, 5, 6, 0, &fn) == 0);"
-      "  CK(hsoc_fs_init_finish(&s, 0x99, 0) == 0 && s.mod == 0 && s.ready == 0);"
-      "  /* plan_rms */"
-      "  uint64_t rp[5] = {0x1000, 0x2000, 0x3000, 0x4000, 0x5000}; float eps = 1e-6f; RmsPlan rpl;"
-      "  CK(hsoc_fs_plan_rms(rp, 16, 8192, &eps, &rpl) == 1 && rpl.block_x == 512 && rpl.width == 1024 && rpl.invd_bits == f2u(1.0f / 8192.0f));"
-      "  rp[3] = 0; CK(hsoc_fs_plan_rms(rp, 16, 8192, &eps, &rpl) == 2 && rpl.block_x == 256 && rpl.width == 1024);"
-      "  eps = -0.0f; CK(hsoc_fs_plan_rms(rp, 16, 2048, &eps, &rpl) == 2);"
-      "  eps = -1e-6f; CK(hsoc_fs_plan_rms(rp, 16, 2048, &eps, &rpl) == 0);"
-      "  eps = NAN; CK(hsoc_fs_plan_rms(rp, 16, 2048, &eps, &rpl) == 0);"
-      "  /* plan_fa3_4d & plan_dense_fp8 */"
-      "  TmapDesc req[4]; uint64_t fp[4] = {0x10000, 0x20000, 0x30000, 0x40000};"
-      "  CK(hsoc_fs_plan_fa3_4d(0, fp, 2, 128, 256, 8, 2, req) == 2 && req[0].dt == 9 && req[0].swz == 3 && req[3].addr == 0x40000);"
-      "  CK(hsoc_fs_plan_fa3_4d(1, fp, 2, 127, 256, 8, 2, req) == 1 && req[0].dt == 0 && req[0].swz == 2 && req[2].swz == 0);"
-      "  s.ready = 1; s.f1 = 0x20; float alpha = 1.0f; uint64_t dp[5] = {0x1000, 0x2000, 0x3000, 0x4004, 0x5008};"
-      "  CK(hsoc_fs_plan_dense_fp8(NULL, &s, dp, 2048, 2048, 2048, &alpha, req) == 1 && req[1].rank == 3 && req[2].gstr[0] == 4096);"
-      "  CK(hsoc_fs_plan_dense_fp8(NULL, &s, dp, 2048, 8256, 2048, &alpha, req) == 3);"
-      "  CK(hsoc_fs_plan_dense_fp8(\"1\", &s, dp, 2048, 2048, 2048, &alpha, req) == 0);"
-      "  alpha = INFINITY; CK(hsoc_fs_plan_dense_fp8(NULL, &s, dp, 2048, 2048, 2048, &alpha, req) == 0);"
-      "  return 0; }"
-      "int main(void) {"
-      "  if (test_dw_leaves() || test_hsoc_leaves()) return 1;"
-      "  puts(\"[PASS] C7D C11 differential + UBSan oracle (41 leaves, errsz 0..64)\"); return 0; }")
-    "\n"))
+;; Runs argv, whose last line of output must be want.
+(def- run-line! ((argv (list str)) (want str)) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd argv "")) (lines (reverse (s/split-lines (s/trim (at r 1))))))
+    (chk! (cat (string-join argv " ") " (rc=" (str (at r 0)) "), want " want ": " (at r 1) (at r 2))
+          (and (fx= (at r 0) 0) (not (null lines)) (equal (car lines) want)))))
 
-;; C11 oracle part 1: the retired dw_read_exact over a scripted kernel, against dw_fs_read_step.
-(def- step-oracle-reader-src () -> str
-  (string-join
-    (list
-      "#include <float.h>"
-      "#include <math.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#define CK(x) do { if (!(x)) { fprintf(stderr, \"FAIL step oracle line %d: %s\\n\", __LINE__, #x); return 1; } } while (0)"
-      "typedef struct { int32_t fd, kind; int64_t pos, end; const uint8_t *memory; size_t at, len; } Src;"
-      "typedef struct { int32_t fd; int16_t events, revents; } Pfd;"
-      "typedef struct { Pfd fds[2]; uint64_t done, want, total; int32_t call, nfds, timeout, phase; } Rd;"
-      "typedef struct { int32_t act; uint32_t nonempty, notify; int32_t rc; uint64_t host, out, sequence; } Step;"
-      "typedef struct { uint64_t produced, host_done, published, acquired; int32_t input_status, final_status;"
-      "  uint8_t started, have_prod, have_up, stopping, input_ended, finished, cuda_faulted, pad_; } Queue;"
-      "typedef struct { uint64_t view[34]; int32_t state; uint32_t p0; uint64_t ev[2]; uint8_t released, p1[7]; uint64_t compute; } Out;"
-      "extern int32_t dw_fs_read_step(Src *, Rd *, uint8_t *, size_t, int32_t, int64_t, int32_t, const uint8_t **, size_t *);"
-      "extern int32_t dw_fs_rewind(void *);"
-      "extern int32_t dw_fs_produce_next(void *, uint32_t, Step *, int32_t);"
-      "extern int32_t dw_fs_upload_next(void *, Out *, uint64_t, int32_t, Step *, int32_t);"
-      "static uint64_t rs = 88172645463325252u;"
-      "static uint64_t rnd(uint64_t n) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs % n; }"
-      "static void put_le(uint8_t *p, uint64_t x, unsigned w) { for (unsigned i = 0; i < w; ++i) p[i] = (uint8_t)(x >> (8u * i)); }"
-      "/* Scripted kernel: both readers draw the same results from io_seed and log their calls. */"
-      "static uint8_t wire[4096]; static size_t wire_len, wire_at; static uint64_t io_state, io_log; static int io_noise, io_calls;"
-      "static uint64_t io_rnd(uint64_t n) { io_state = io_state * 6364136223846793005u + 1442695040888963407u; return (io_state >> 33) % n; }"
-      "static void io_note(uint64_t v) { io_log = (io_log ^ v) * 1099511628211u; ++io_calls; }"
-      "static int sim_poll(Pfd *f, int n, int timeout, int *err) {"
-      "  io_note(1000u + (uint64_t)(f[0].fd * 7 + f[0].events * 3 + n * 11 + timeout * 13) + (n > 1 ? (uint64_t)(f[1].fd * 5 + f[1].events) : 0u)); f[0].revents = f[1].revents = 0;"
-      "  uint64_t r = io_noise ? io_rnd(40) : 39;"
-      "  if (r < 6) { *err = r < 2 ? 3 - (int)r : 1; return -1; }"
-      "  if (r == 6) { f[0].revents = 16; return 1; }"
-      "  if (n > 1 && r == 7) { f[1].revents = 32; return 1; }"
-      "  if (n > 1 && r < 12) return 0;"
-      "  if (n > 1) f[1].revents = r == 12 ? 16 : 1;"
-      "  return 1; }"
-      "static int64_t sim_read(int kind, uint8_t *p, uint64_t want, int64_t pos, int *err) {"
-      "  io_note(2000u + (uint64_t)kind + want * 31u + (uint64_t)pos * 17u);"
-      "  uint64_t r = io_noise ? io_rnd(30) : 29;"
-      "  if (r < 5) { *err = r == 0 ? 3 : r < 3 ? 1 : 2; return -1; }"
-      "  size_t at = kind == 0 ? (size_t)pos : wire_at, left = wire_len > at ? wire_len - at : 0;"
-      "  size_t n = want < left ? (size_t)want : left; if (io_noise && n > 1) n = 1 + (size_t)io_rnd(n);"
-      "  memcpy(p, wire + at, n); if (kind) { wire_at += n; }"
-      "  return (int64_t)n; }"
-      "/* The C reader that dw_fs_read_step replaced, over the scripted kernel. */"
-      "static int ref_exact(Src *s, int stop, uint8_t *p, size_t len, int boundary) {"
-      "  size_t done = 0; int err = 0;"
-      "  while (done < len) {"
-      "    Pfd f[2] = {{stop, 1, 0}, {s->fd, 1, 0}};"
-      "    int r = sim_poll(f, s->kind == 0 ? 1 : 2, s->kind == 0 ? 0 : -1, &err);"
-      "    if (r < 0 && err == 1) continue;"
-      "    if (r < 0) return -2;"
-      "    if (f[0].revents) return -9;"
-      "    if (f[1].revents & 32) return -2;"
-      "    if (s->kind != 0 && !f[1].revents) continue;"
-      "    uint64_t want = len - done;"
-      "    if (s->kind == 0) {"
-      "      if (s->pos >= s->end) return boundary && !done ? 2 : -3;"
-      "      if (want > (uint64_t)(s->end - s->pos)) want = (uint64_t)(s->end - s->pos);"
-      "    }"
-      "    int64_t n = sim_read(s->kind, p + done, want, s->pos, &err);"
-      "    if (s->kind == 0 && n == 0) return -3;"
-      "    if (n < 0 && err < 3) continue;"
-      "    if (n < 0) return -2;"
-      "    if (!n) return boundary && !done ? 2 : -3;"
-      "    if (s->kind == 0) s->pos += n;"
-      "    done += (size_t)n;"
-      "  }"
-      "  return 0; }"
-      "static int ref_read(Src *s, uint8_t *buf, size_t cap, int stop, const uint8_t **frame, size_t *len) {"
-      "  if (cap < 120) return -4;"
-      "  int rc = ref_exact(s, stop, buf, 120, 1); uint32_t w[3]; uint64_t bytes;"
-      "  if (rc) return rc;"
-      "  memcpy(w, buf, 12); memcpy(&bytes, buf + 56, 8);"
-      "  if (w[0] != 0x57444c41u || w[1] != 1 || w[2] != 120 || bytes < 120) return -3;"
-      "  if (bytes > cap) return -4;"
-      "  *len = (size_t)bytes; rc = ref_exact(s, stop, buf + 120, *len - 120, 0);"
-      "  if (!rc) *frame = buf;"
-      "  return rc; }"
-      "static int new_read(Src *s, uint8_t *buf, size_t cap, int stop, const uint8_t **frame, size_t *len) {"
-      "  Rd r; memset(&r, 0, sizeof(r)); int64_t n = 0; int err = 0, call;"
-      "  while ((call = dw_fs_read_step(s, &r, buf, cap, stop, n, err, frame, len)) >= 16) {"
-      "    int want = s->kind == 0 ? 17 : s->kind == 2 ? 18 : 19;"
-      "    if (call != 16 && call != want) return 99;"
-      "    err = 0; n = call == 16 ? sim_poll(r.fds, r.nfds, r.timeout, &err) : sim_read(s->kind, buf + r.done, r.want, s->pos, &err); }"
-      "  return call; }"
-      "static int test_read_step(void) {"
-      "  static uint8_t b1[1024], b2[1024]; int seen[12] = {0};"
-      "  for (int it = 0; it < 60000; ++it) {"
-      "    wire_len = 0; int frames = (int)rnd(3); size_t first = 0;"
-      "    for (int i = 0; i < frames; ++i) { uint64_t n = 120 + rnd(300); uint8_t *f = wire + wire_len; for (uint64_t j = 0; j < n; ++j) f[j] = (uint8_t)rnd(256);"
-      "      uint64_t bad = rnd(12); put_le(f, bad == 0 ? 7 : 0x57444c41u, 4); put_le(f + 4, bad == 1 ? 2 : 1, 4); put_le(f + 8, bad == 2 ? 121 : 120, 4); put_le(f + 56, bad == 3 ? rnd(120) : bad == 4 ? 120 : n, 8); wire_len += (size_t)n; if (!i) first = wire_len; }"
-      "    int kind = (int)rnd(3); size_t cap = rnd(8) ? 1024 : 100 + (size_t)rnd(200), full = wire_len;"
-      "    if (!rnd(4) && wire_len) wire_len = rnd(3) ? wire_len - (size_t)rnd(wire_len) : first;"
-      "    Src s1 = {.fd = 5, .kind = kind, .end = kind == 0 ? (int64_t)(rnd(5) ? wire_len : full) : 0}, s2 = s1; uint64_t seed = rnd(1u << 30); io_noise = (int)rnd(2); size_t at0 = 0;"
-      "    for (int k = 0; k < 4; ++k) {"
-      "      const uint8_t *f1 = NULL, *f2 = NULL; size_t n1 = 0, n2 = 0; memset(b1, 0, sizeof(b1)); memset(b2, 0, sizeof(b2));"
-      "      io_state = seed + (uint64_t)k; io_log = 0; io_calls = 0; wire_at = at0; int r1 = ref_read(&s1, b1, cap, 9, &f1, &n1); uint64_t l1 = io_log; int c1 = io_calls; size_t a1 = wire_at;"
-      "      io_state = seed + (uint64_t)k; io_log = 0; io_calls = 0; wire_at = at0; int r2 = new_read(&s2, b2, cap, 9, &f2, &n2);"
-      "      CK(r1 == r2 && l1 == io_log && c1 == io_calls && a1 == wire_at && s1.pos == s2.pos && n1 == n2 && !memcmp(b1, b2, sizeof(b1)) && (f1 == b1) == (f2 == b2) && (f2 == b2 || !f2));"
-      "      seen[r1 + 9] = 1; at0 = a1; if (r1) break; } }"
-      "  CK(seen[0] && seen[5] && seen[6] && seen[7] && seen[9] && seen[11]);"
-      "  /* Memory sources: borrowed frames, no scratch, and rewind. */"
-      "  put_le(wire, 0x57444c41u, 4); put_le(wire + 4, 1, 4); put_le(wire + 8, 120, 4); put_le(wire + 56, 130, 8);"
-      "  Src m = {.fd = -1, .kind = 3, .memory = wire, .len = 130, .pos = 77}; Rd r; memset(&r, 0, sizeof(r)); const uint8_t *f = NULL; size_t n = 0;"
-      "  CK(dw_fs_read_step(&m, &r, NULL, 130, 9, 0, 0, &f, &n) == 0 && f == wire && n == 130 && m.at == 130);"
-      "  CK(dw_fs_read_step(&m, &r, NULL, 130, 9, 0, 0, &f, &n) == 2 && dw_fs_rewind(&m) == 0 && m.at == 0 && m.pos == 0);"
-      "  CK(dw_fs_read_step(&m, &r, NULL, 129, 9, 0, 0, &f, &n) == -4 && m.at == 0);"
-      "  return 0; }")
-    "\n"))
+;; Compiles driver name.aln, links it with its state and the leaf object, and runs it plain and, with an argument that asks for
+;; fewer random rounds, under Valgrind, which may find no error and no block left. want and vg-want are the last lines.
+(def- run-driver! ((alien str) (cc str) (tmp str) (name str) (leaf-o str) (want str) (vg-want str)) -> bool (!io !fs-ro !exec)
+  (let* ((dir "tests/ml/runtime_leaves/w18_pure_drivers") (exe (sh/path-join tmp name)) (obj (cat exe ".o"))
+         (state (cat exe "_state.o")) (vg (sh/which "valgrind")) (target (ch/host-target)))
+    (chk! (cat "compile " name)
+          (ch/run-step! name (list alien "--target" target "-O2" "--verify-ir" "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves"
+                                   "--file" (sh/path-join dir (cat name ".aln")) "--out-obj" obj)))
+    (chk! (cat "compile the state of " name)
+          (ch/run-step! name (list alien "--target" target "--allow-static-mut" "-O2" "--verify-ir"
+                                   "--file" (sh/path-join dir "driver_state.als") "--out-obj" state)))
+    (chk! (cat "link " name) (ch/run-step! name (list cc "-O2" obj state leaf-o "-o" exe "-pthread" "-ldl" "-lm")))
+    (run-line! (list exe) want)
+    (if (null vg) (print (cat "[SKIP] Valgrind not installed on host: " name " ran without it"))
+      (run-line! (vgs/valgrind-argv (str vg) tmp
+                   (list "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all" "--quiet" exe "quick"))
+                 vg-want))
+    (print (cat "[PASS] C7D driver " want))
+    t))
 
-;; C11 oracle part 2: the retired producer and uploader loops against dw_fs_produce_next / dw_fs_upload_next.
-(def- step-oracle-workers-src () -> str
-  (string-join
-    (list
-      "/* Workers: replays the retired loops, one scripted callback result at a time. */"
-      "static int test_workers(void) {"
-      "  int exits = 0, rewinds = 0, waits = 0;"
-      "  for (int it = 0; it < 20000; ++it) {"
-      "    Queue q; Step x; memset(&q, 0, sizeof(q)); memset(&x, 0, sizeof(x)); q.produced = q.host_done = it % 7 ? rnd(9) : UINT64_MAX - rnd(3); uint32_t repeat = (uint32_t)rnd(2);"
-      "    int nonempty = 0, rc = (int)rnd(5) - 2, act = 0;"
-      "    for (int k = 0; k < 40 && act != 2; ++k) {"
-      "      Queue w = q; int want, fin = 0, status = 0, note = 0, select = 1;"
-      "      if (act == 3) {"
-      "        if (rc == 2 && nonempty && repeat) { want = 4; select = 0; }"
-      "        else { int r = rc > 0 && rc != 2 ? -2 : rc; if (r || q.stopping) { fin = 1; status = r; } else { ++w.produced; nonempty = 1; note = 1; } }"
-      "      } else if (act == 4) { nonempty = 0; if (rc) { fin = 1; status = rc > 0 ? -2 : rc; } }"
-      "      if (select && !fin) {"
-      "        if (w.stopping) { fin = 1; status = -9; } else if (w.produced - w.host_done == 3) want = 1; else if (w.produced == UINT64_MAX) { fin = 1; status = -4; } else want = 3; }"
-      "      if (fin) { want = 2; note = 1; w.input_status = w.stopping ? -9 : status; w.input_ended = 1; }"
-      "      act = dw_fs_produce_next(&q, repeat, &x, rc);"
-      "      CK(act == want && x.act == want && !memcmp(&q, &w, sizeof(q)) && (int)x.notify == note && (want != 3 || x.host == q.produced % 3));"
-      "      exits += act == 2; rewinds += act == 4; waits += act == 1;"
-      "      if (act == 1 && rnd(3)) ++q.host_done;"
-      "      if (!rnd(12)) q.stopping = 1;"
-      "      uint64_t c = rnd(10); rc = c < 6 ? 0 : c < 8 ? 2 : (int)rnd(12) - 6; } }"
-      "  CK(exits > 1000 && rewinds > 1000 && waits > 1000);"
-      "  exits = waits = 0; int drains = 0;"
-      "  for (int it = 0; it < 20000; ++it) {"
-      "    Queue q; Step x; Out o[2]; memset(&q, 0, sizeof(q)); memset(&x, 0, sizeof(x)); memset(o, 0, sizeof(o)); int gpu = (int)rnd(2), act = 0, rc = rnd(10) ? 0 : -6;"
-      "    for (int k = 0; k < 40 && act != 2; ++k) {"
-      "      Queue w = q; int st[2] = {o[0].state, o[1].state}, want = 0, status = 0, note = 0; uint64_t slot = q.published & 1;"
-      "      if (act == 4) { ++w.host_done; note = 1; }"
-      "      if (rc) { want = 2; status = rc; }"
-      "      else if (act == 3) { st[slot] = 2; ++w.published; if (gpu) want = 4; else { ++w.host_done; note = 1; } }"
-      "      if (!want) { slot = w.published & 1;"
-      "        if (w.stopping) want = 2; else if (w.host_done == w.produced) { want = w.input_ended ? 2 : 1; status = w.input_ended ? w.input_status : 0; } else if (st[slot]) want = 1; else { want = 3; st[slot] = 1; } }"
-      "      act = dw_fs_upload_next(&q, o, sizeof(Out), gpu, &x, rc);"
-      "      CK(act == want && x.act == want && !memcmp(&q, &w, sizeof(q)) && o[0].state == st[0] && o[1].state == st[1] && (int)x.notify == note);"
-      "      CK((act != 2 || x.rc == status) && (act != 3 || (x.host == q.host_done % 3 && x.out == (q.published & 1) && x.sequence == q.published)));"
-      "      exits += act == 2; waits += act == 1; drains += act == 4; rc = act > 2 && !rnd(20) ? -6 : 0;"
-      "      if (q.produced - q.host_done < 3 && rnd(2) && !q.input_ended) ++q.produced;"
-      "      if (!rnd(15)) { q.input_ended = 1; q.input_status = (int)rnd(12) - 9; }"
-      "      for (int i = 0; i < 2; ++i) if (o[i].state == 2 && rnd(2)) o[i].state = 0;"
-      "      if (!rnd(25)) q.stopping = 1; } }"
-      "  CK(exits > 1000 && waits > 1000 && drains > 1000);"
-      "  return 0; }")
-    "\n"))
-
-;; C11 oracle part 3: FFI messages, CUDA gate, target checks, config conversion and kernel parameter tables.
-(def- step-oracle-ffi-src () -> str
-  (string-join
-    (list
-      "typedef struct { uint32_t batch_size, d_dense, n_tables, n_uhm_seqs, uhm_max_len, n_task_labels, backend, repeat; int32_t sparse_offset_dtype; uint64_t max_sparse_ids, max_uhm_ids; size_t max_frame_bytes;"
-      "  const uint64_t *table_rows; uint64_t hash_seed; const float *mean, *inv_std; } Cfg;"
-      "typedef struct { uint64_t batch_size, d_dense, n_tables, n_uhm_seqs, uhm_max_len, n_task_labels, backend, repeat, sparse_offset_dtype, max_sparse_ids, max_uhm_ids, max_frame_bytes, hash_seed; } FfiCfg;"
-      "typedef struct { const void *slot; uint64_t handle, nbytes; int32_t dtype, writable; } Target;"
-      "typedef struct { uint64_t caps[6]; int64_t dtypes[6]; } Want;"
-      "typedef struct { uint64_t copy[3][7], a[22]; uint32_t blk[4]; uint64_t fault; void *args[3][12]; } SubmitPlan;"
-      "extern int32_t dw_fs_ffi_msg(int32_t, int32_t, char *, int32_t);"
-      "extern int32_t dw_fs_ffi_cuda_gate(uint32_t, int32_t);"
-      "extern int32_t dw_fs_ffi_targets(Target *, const Want *);"
-      "extern int32_t dw_fs_ffi_config(const FfiCfg *, const uint64_t *, const double *, float *, int32_t, Cfg *);"
-      "extern int32_t dw_fs_plan(void *, const Cfg *);"
-      "extern int32_t dw_fs_cuda_submit_plan(const void *, const Cfg *, uint64_t, uint64_t, const void *, const void *, SubmitPlan *);"
-      "/* The retired status switch: fmt gets op, and rc for unclassified failures. */"
-      "static int ref_status(char *b, size_t n, const char *op, int rc) {"
-      "  static const struct { int rc, code; const char *pre; } m[] = {{-1, -1, \"ERR_INVALID_ARG\"}, {-4, -4, \"ERR_TOO_LARGE\"}, {-5, -6, \"ERR_OOM\"}, {-6, -11, \"ERR_CUDA\"},"
-      "    {-7, -9, \"ERR_UNSUPPORTED\"}, {-8, -2, \"ERR_BUSY\"}, {-3, -5, \"ERR_FORMAT\"}};"
-      "  b[0] = 0; if (rc >= 0 && rc <= 2) return rc ? rc + 1 : 0;"
-      "  for (size_t i = 0; i < sizeof(m) / sizeof(m[0]); ++i) if (m[i].rc == rc) { snprintf(b, n, \"%s ALDW %s\", m[i].pre, op); return m[i].code; }"
-      "  snprintf(b, n, \"ERR_IO ALDW %s (status %d)\", op, rc); return -5; }"
-      "static int test_ffi_msg(void) {"
-      "  static const struct { int id, rc; const char *op; } fixed[] = {{1, -1, \"missing open argument\"}, {2, -8, \"session already has an open stream\"}, {3, -4, \"stream IDs exhausted\"},"
-      "    {4, -7, \"stream backend does not match the session\"}, {5, -7, \"Vulkan sessions are not supported\"}, {6, -5, \"allocating stream entry\"}, {7, -1, \"expected six targets and batch output\"},"
-      "    {8, -6, \"copying a device batch\"}, {16, -6, \"cannot bind the session context\"}, {17, -6, \"wrong current CUDA context\"}, {18, -7, \"requires the uncaptured session compute stream\"},"
-      "    {19, -7, \"requires CUDA stream capture query and asynchronous device copies\"}, {20, -6, \"could not query CUDA capture state\"}, {21, -7, \"cannot run during CUDA stream capture\"}};"
-      "  static const char *const ops[] = {\"invalid stream configuration\", \"opening or starting stream\", \"polling a batch\", \"releasing a batch\", \"releasing the last batch\", \"closing stream\"};"
-      "  static const int odd[] = {INT32_MIN, -1000000007, -100, 100, 2147483647};"
-      "  char g[160], w[160];"
-      "  for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); ++i) for (int rc = -12; rc < 12; ++rc) {"
-      "    int c = ref_status(w, sizeof(w), fixed[i].op, fixed[i].rc); memset(g, 'x', sizeof(g)); CK(dw_fs_ffi_msg(fixed[i].id, rc, g, 128) == c && c < 0 && !strcmp(g, w)); }"
-      "  for (int id = 9; id < 15; ++id) for (int k = -12; k < 17; ++k) { int rc = k < 12 ? k : odd[k - 12], c = ref_status(w, sizeof(w), ops[id - 9], rc);"
-      "    for (int cap = 1; cap <= 128; cap += k == -12 || k == 12 ? 1 : 127) { memset(g, 'x', sizeof(g)); CK(dw_fs_ffi_msg(id, rc, g, cap) == c && !strncmp(g, w, (size_t)cap - 1) && strlen(g) == (strlen(w) < (size_t)cap ? strlen(w) : (size_t)cap - 1) && g[cap] == 'x'); } }"
-      "  CK(dw_fs_ffi_msg(0, 0, g, 128) == 0 && !g[0] && dw_fs_ffi_msg(15, 0, g, 128) == -7 && !strcmp(g, \"ERR_STALE_HANDLE ALDW stream\"));"
-      "  static const struct { int code; const char *fmt; } tm[] = {{-7, \"ERR_STALE_HANDLE ALDW target %u\"}, {-8, \"ERR_BAD_DTYPE ALDW target %u\"}, {-9, \"ERR_UNSUPPORTED ALDW target %u storage\"},"
-      "    {-4, \"ERR_TOO_LARGE ALDW target %u capacity\"}, {-1, \"ERR_INVALID_ARG duplicate ALDW target %u\"}};"
-      "  for (unsigned k = 0; k < 5; ++k) for (unsigned i = 0; i < 6; ++i) { snprintf(w, sizeof(w), tm[k].fmt, i); CK(dw_fs_ffi_msg((int)(33 + k + 256 * i), 0, g, 128) == tm[k].code && !strcmp(g, w)); }"
-      "  return 0; }"
-      "static int test_ffi_checks(void) {"
-      "  for (uint32_t f = 0; f < 128; ++f) for (int copy = 0; copy < 2; ++copy) {"
-      "    int w = !(f & 1) ? 16 : !(f & 2) ? 17 : (f & 4) || (copy && (f & 8)) ? 18 : !copy ? 0 : !(f & 16) ? 19 : (f & 32) ? 20 : (f & 64) ? 21 : 0;"
-      "    CK(dw_fs_ffi_cuda_gate(f, copy) == w); }"
-      "  int seen[6] = {0}; static char slots[8];"
-      "  for (int it = 0; it < 200000; ++it) {"
-      "    Target t[6]; Want c; int w = 0;"
-      "    for (int i = 0; i < 6; ++i) { uint64_t r = rnd(40); c.caps[i] = rnd(6) ? 1 + rnd(1000) : 0; c.dtypes[i] = (int64_t)(rnd(3) * 4);"
-      "      t[i] = (Target){&slots[i], 100 + rnd(9), c.caps[i] + rnd(5), (int32_t)c.dtypes[i], 1};"
-      "      if (r == 0 || (!c.caps[i] && r < 20)) t[i].handle = 0, t[i].slot = NULL; else if (r == 21) t[i].slot = NULL; else if (r == 22) t[i].dtype ^= 1; else if (r == 23) t[i].writable = 0; else if (r == 24 && c.caps[i]) t[i].nbytes = c.caps[i] - 1; else if (r == 25) t[i].slot = &slots[rnd(6)]; }"
-      "    if (!rnd(50)) { c.caps[3] = UINT64_MAX; t[3].nbytes = UINT64_MAX - rnd(2); }"
-      "    for (int i = 0; i < 6 && !w; ++i) { if (!t[i].handle && !c.caps[i]) continue;"
-      "      int k = !t[i].slot ? 33 : t[i].dtype != c.dtypes[i] ? 34 : !t[i].writable ? 35 : t[i].nbytes < c.caps[i] ? 36 : 0;"
-      "      for (int j = 0; j < i && !k; ++j) if (t[j].slot == t[i].slot) k = 37;"
-      "      if (k) w = k + 256 * i; }"
-      "    CK(dw_fs_ffi_targets(t, &c) == w); seen[w ? (w & 255) - 32 : 0] = 1; }"
-      "  for (int i = 0; i < 6; ++i) CK(seen[i]);"
-      "  static const double sp[] = {0.0, -0.0, 0.1, -1e-46, 1e-40, FLT_MAX, -FLT_MAX, 1.0000000596046448, 1.00000005960464489, 16777217.0};"
-      "  for (int it = 0; it < 20000; ++it) {"
-      "    uint32_t d = (uint32_t)rnd(9); double nm[16]; float got[17], want[16]; uint64_t rows[1] = {1}; int cuda = (int)rnd(2);"
-      "    for (uint32_t i = 0; i < 2 * d; ++i) { nm[i] = rnd(3) ? ((double)rnd(1u << 30) - 5e8) / (1.0 + (double)rnd(1000)) : sp[rnd(10)]; want[i] = (float)nm[i]; }"
-      "    got[2 * d] = 7.0f;"
-      "    FfiCfg f = {rnd(1ull << 32), d, rnd(1ull << 32), rnd(1ull << 32), UINT32_MAX, rnd(1ull << 32), rnd(3), rnd(2), 2 + 2 * rnd(2), rnd(1ull << 33), rnd(1ull << 33), rnd(1ull << 36), rs};"
-      "    Cfg w = {(uint32_t)f.batch_size, d, (uint32_t)f.n_tables, (uint32_t)f.n_uhm_seqs, (uint32_t)f.uhm_max_len, (uint32_t)f.n_task_labels, cuda ? 2 : 1, (uint32_t)f.repeat, (int32_t)f.sparse_offset_dtype,"
-      "      f.max_sparse_ids, f.max_uhm_ids, (size_t)f.max_frame_bytes, rows, f.hash_seed, d ? got : NULL, d ? got + d : NULL}, g; memset(&g, 0x5a, sizeof(g));"
-      "    CK(dw_fs_ffi_config(&f, rows, d ? nm : NULL, d ? got : NULL, cuda, &g) == 0 && !memcmp(got, want, 8u * d) && got[2 * d] == 7.0f);"
-      "    CK(!memcmp(&g, &w, 36) && !memcmp((char *)&g + 40, (char *)&w + 40, 56)); }"
-      "  /* Kernel parameter tables point into the plan in the PTX parameter order. */"
-      "  uint64_t plan[32] = {0}, host[3] = {0x1000, 3, 4}, view[34] = {0}, rows[2] = {3, 5}; float ms[2] = {0, 1};"
-      "  Cfg c = {.batch_size = 2, .d_dense = 1, .n_tables = 2, .n_uhm_seqs = 1, .uhm_max_len = 3, .backend = 2, .sparse_offset_dtype = 4, .max_sparse_ids = 8, .max_uhm_ids = 8, .max_frame_bytes = 4096, .table_rows = rows, .mean = ms, .inv_std = ms};"
-      "  SubmitPlan p; memset(&p, 0x5a, sizeof(p)); CK(dw_fs_plan(plan, &c) == 0 && dw_fs_cuda_submit_plan(plan, &c, 0x8000, 0x9000, host, view, &p) == 0 && p.fault == 0 && p.blk[3] == 1);"
-      "  static const int8_t ix[3][12] = {{0, 4, 1, 5, 2, 5, 3, 4, -1}, {6, 11, 7, 12, 8, 13, 9, 11, 14, 10, -2, -1}, {15, 18, 16, 19, 17, 20, 21, -1}};"
-      "  static const int na[3] = {9, 12, 8};"
-      "  for (int k = 0; k < 3; ++k) for (int i = 0; i < na[k]; ++i) CK(p.args[k][i] == (ix[k][i] == -1 ? (void *)&p.fault : ix[k][i] == -2 ? (void *)&p.blk[3] : (void *)&p.a[ix[k][i]]));"
-      "  return 0; }"
-      "int main(void) {"
-      "  if (test_read_step() || test_workers() || test_ffi_msg() || test_ffi_checks()) return 1;"
-      "  puts(\"[PASS] C7D step oracle: source reader, worker state machines, FFI messages/gates/targets/config vs retired C\"); return 0; }")
-    "\n"))
-
-;; Generates a C11 probe TU exercising all 9 rt_cuda_hopper_soc.h public APIs without ALIEN_ML_WITH_HOPPER_SOC.
+;; A C caller of the 9 public functions of rt_cuda_hopper_soc.h. Without ALIEN_ML_WITH_HOPPER_SOC they are static inline stubs,
+;; so only a C compiler can check their signatures.
 (def- hsoc-no-flag-probe-src () -> str
   (string-join
     (list
-      "#include <stddef.h>"
       "#include \"rt_common.h\""
       "#include \"rt_cuda_hopper_soc.h\""
-      "int hsoc_probe_all_9(RtState *st, RtHopperSoc90a *s, RtHopperSocSetAttrFn sa, RtHopperSocTmapEncodeFn tm) {"
-      "  bool cf = false; CUmodule dm = NULL; char ec[64], eb[64];"
+      "int hsoc_probe_all_9(RtState *st, RtHopperSoc90a *s, RtHopperSocSetAttrFn sa,"
+      "                     RtHopperSocTmapEncodeFn tm) {"
+      "  bool cf = false;"
+      "  CUmodule dm = NULL;"
+      "  char ec[64];"
+      "  char eb[64];"
       "  rt_hopper_soc_rms_clear_host(st);"
       "  int r = rt_hopper_soc_fa3_enabled() ? 1 : 0;"
-      "  r += rt_hopper_soc_res_rmsnorm_bf16(st, 0, 0, 0, 0, 0, 1, 1, 1e-5f, false, &cf, ec, eb, sizeof(eb));"
+      "  r += rt_hopper_soc_res_rmsnorm_bf16(st, 0, 0, 0, 0, 0, 1, 1, 1e-5f, false, &cf, ec, eb, 64);"
       "  rt_hopper_soc_90a_free_ex(st, s, &dm);"
       "  rt_hopper_soc_90a_init(st, s, sa);"
-      "  r += (int)rt_hopper_soc_fa3_bf16_launch(st, s, NULL, NULL, NULL, NULL, 0, 0, 0, 1, 1, 1, 1, 1, 1.f, 0, 0, 1u);"
-      "  r += (int)rt_hopper_soc_fa3_fp8_launch(st, s, NULL, NULL, NULL, NULL, 0, 0, 1, 1, 1, 1, 1, 1.f, 1.f, 0, 0, 1u);"
-      "  r += (int)rt_hopper_soc_ggemm_launch(st, s, false, NULL, NULL, NULL, 0, 0, 0, 0, 1, 1, 1, 1, 1.f, 1.f, 0, 0, 0, 1u);"
-      "  r += (int)rt_hopper_soc_fa3_4d_dispatch(st, s, tm, false, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1.f, 1.f, 0, 1u);"
+      "  r += (int)rt_hopper_soc_fa3_bf16_launch(st, s, NULL, NULL, NULL, NULL, 0, 0, 0, 1, 1, 1, 1, 1,"
+      "                                          1.f, 0, 0, 1u);"
+      "  r += (int)rt_hopper_soc_fa3_fp8_launch(st, s, NULL, NULL, NULL, NULL, 0, 0, 1, 1, 1, 1, 1, 1.f,"
+      "                                         1.f, 0, 0, 1u);"
+      "  r += (int)rt_hopper_soc_ggemm_launch(st, s, false, NULL, NULL, NULL, 0, 0, 0, 0, 1, 1, 1, 1,"
+      "                                       1.f, 1.f, 0, 0, 0, 1u);"
+      "  r += (int)rt_hopper_soc_fa3_4d_dispatch(st, s, tm, false, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1.f,"
+      "                                          1.f, 0, 1u);"
       "  r += (int)rt_hopper_soc_dense_fp8_dispatch(st, s, tm, 1u, 0, 0, 0, 0, 0, 1, 1, 1, 1.f);"
       "  return r;"
-      "}")
+      "}\n")
     "\n"))
 
 ;; Compiles rt_dw_stream.c, rt_cuda_hopper_soc.c (with/without PTX), and #else stub probe under cc -Werror.
@@ -1097,32 +555,6 @@
          (ch/run-step! (cat cc " -Werror rt_cuda_hopper_soc.h (#else 9-API stubs)")
                        (append (cons cc flags) (list "-DALIEN_ML_HAVE_W2H_LEAVES" "-c" probe-c "-o" pr-o))))))
 
-;; Probes trapping-UBSan flag pairs (zero libubsan runtime dependency) across available compilers.
-(def- probe-trap-ubsan ((probe-c str) (probe-bin str) (cands (list (list str)))) -> (list str) (!fs-ro !exec)
-  (if (null cands)
-    (error "m18_c7d_dw_stream_hsoc_fs_test FAIL: no C compiler supports trapping UBSan")
-    (let* ((cand (car cands))
-           (r (sh/exec-cmd (append cand (list probe-c "-o" probe-bin)) "")))
-      (if (fx= (at r 0) 0)
-        cand
-        (probe-trap-ubsan probe-c probe-bin (cdr cands))))))
-
-;; Selects (cc trap-flag-1 trap-flag-2) supporting zero-libubsan trapping UBSan.
-(def- pick-trapping-ubsan-cc! ((tmp str) (clang any) (gcc any)) -> (list str) (!fs !fs-ro !exec)
-  (let* ((pc (sh/path-join tmp "ub_probe.c"))
-         (pb (sh/path-join tmp "ub_probe"))
-         (_w (write-file pc "int main(void){return 0;}\n"))
-         (c0 (list (list "cc" "-fsanitize=undefined" "-fsanitize-trap=undefined")
-                   (list "cc" "-fsanitize=undefined" "-fsanitize-undefined-trap-on-error")))
-         (c1 (if (stringp gcc)
-               (cons (list (str gcc) "-fsanitize=undefined" "-fsanitize-trap=undefined")
-                     (cons (list (str gcc) "-fsanitize=undefined" "-fsanitize-undefined-trap-on-error") c0))
-               c0))
-         (c2 (if (stringp clang)
-               (cons (list (str clang) "-fsanitize=undefined" "-fsanitize-trap=undefined") c1)
-               c1)))
-    (probe-trap-ubsan pc pb c2)))
-
 ;; Extracts the live dw_fs_{read_step,rewind} extern declarations from ext/ml/rt_dw_stream.c.
 (def- extract-dw-wire-protos ((lines (list str)) (acc (list str))) -> (list str)
   (if (null lines)
@@ -1133,36 +565,35 @@
         (extract-dw-wire-protos (cdr lines) (cons ln acc))
         (extract-dw-wire-protos (cdr lines) acc)))))
 
-;; Verifies live rt_dw_stream.c wire prototypes compile cleanly under clang -target arm64-apple-macos14.
+;; Output of clang with args for arm64 macOS, which must accept them.
+(def- darwin-clang! ((clang str) (args (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-cmd (append (list clang "-target" "arm64-apple-macos14" "-std=c11") args) "")))
+    (chk! (cat "clang -target arm64-apple-macos14 failed: " (at r 2)) (fx= (at r 0) 0))
+    (cat (at r 1) (at r 2))))
+
+;; The wire prototypes of rt_dw_stream.c as clang resolves them for arm64 macOS. There size_t is an unsigned long and uint64_t
+;; an unsigned long long of the same size, so an address of the wrong one is an error in C. short and float stand for the two
+;; structs.
 (def- check-darwin-arm64-protos! ((clang str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((protos (extract-dw-wire-protos (s/split-lines (read-file "ext/ml/rt_dw_stream.c")) nil))
-         (_okn (chk! "expected 2 dw_fs wire prototypes in ext/ml/rt_dw_stream.c" (fx= (len protos) 2)))
-         (pc (sh/path-join tmp "darwin_arm64_protos.c"))
-         (src (string-join
-                (append
-                  (list
-                    "typedef __UINT8_TYPE__ uint8_t;"
-                    "typedef __INT32_TYPE__ int32_t;"
-                    "typedef __INT64_TYPE__ int64_t;"
-                    "typedef __UINT64_TYPE__ uint64_t;"
-                    "typedef __SIZE_TYPE__ size_t;"
-                    "typedef struct DwSource DwSource;"
-                    "typedef struct DwRead DwRead;"
-                    "_Static_assert(sizeof(size_t) == 8 && _Alignof(size_t) == 8 && sizeof(uint64_t) == 8, \"LP64\");"
-                    "_Static_assert(_Generic((size_t *)0, unsigned long *: 1, default: 0) == 1, \"Darwin size_t\");"
-                    "_Static_assert(_Generic((uint64_t *)0, unsigned long long *: 1, default: 0) == 1, \"Darwin u64\");")
-                  protos
-                  (list
-                    "int32_t darwin_arm64_chk(DwSource *s, DwRead *r, uint8_t *b, size_t cap, const uint8_t **f, size_t *n) {"
-                    "  int (*rewind)(void *) = dw_fs_rewind;"
-                    "  return dw_fs_read_step(s, r, b, cap, 0, 0, 0, f, n) + rewind(s);"
-                    "}"))
-                "\n"))
-         (_w (write-file pc src)))
-    (ch/run-step! "clang -target arm64-apple-macos14 dw_fs_* size_t* prototypes"
-                  (list clang "-target" "arm64-apple-macos14" "-std=c11"
-                        "-Wall" "-Wextra" "-Werror" "-Wincompatible-pointer-types"
-                        "-fsyntax-only" pc))))
+         (hdr (sh/path-join tmp "darwin_arm64_protos.h"))
+         (_w (write-file hdr (cat (string-join protos "\n") "\n")))
+         (macros (darwin-clang! clang (list "-dM" "-E" "-x" "c" "/dev/null")))
+         (ast (darwin-clang! clang
+                (list "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-Xclang" "-ast-dump" "-fno-color-diagnostics"
+                      "-Duint8_t=__UINT8_TYPE__" "-Dint32_t=__INT32_TYPE__" "-Dint64_t=__INT64_TYPE__" "-Duint64_t=__UINT64_TYPE__"
+                      "-Dsize_t=__SIZE_TYPE__" "-DDwSource=short" "-DDwRead=float" "-x" "c" hdr))))
+    (chk! "expected 2 dw_fs wire prototypes in ext/ml/rt_dw_stream.c" (fx= (len protos) 2))
+    (chk! "Darwin size_t is an 8-byte unsigned long"
+          (and (s/contains macros "#define __SIZE_TYPE__ long unsigned int\n") (s/contains macros "#define __SIZEOF_SIZE_T__ 8\n")))
+    (chk! "Darwin uint64_t is an 8-byte unsigned long long"
+          (and (s/contains macros "#define __UINT64_TYPE__ long long unsigned int\n") (s/contains macros "#define __SIZEOF_LONG_LONG__ 8\n")))
+    (chk! "Darwin aligns 64-bit integers to 8 bytes"
+          (s/contains (darwin-clang! clang (list "-S" "-emit-llvm" "-x" "c" "/dev/null" "-o" "-")) "-i64:64-"))
+    (chk! (cat "Darwin type of dw_fs_read_step: " ast)
+          (s/contains ast (cat "dw_fs_read_step 'int (short *, float *, unsigned char *, unsigned long, int, long long, int, "
+                               "const unsigned char **, unsigned long *)'")))
+    (chk! (cat "Darwin type of dw_fs_rewind: " ast) (s/contains ast "dw_fs_rewind 'int (void *)'"))))
 
 ;; Finds byte offset of LC_SYMTAB (cmd == 2) load command in Mach-O 64 image b, or -1 if absent.
 (def- macho-find-symtab-cmd-off ((b str) (i i64) (ncmds i64) (off i64)) -> i64
@@ -1356,134 +787,78 @@
           (and (not (eq (at r7 0) 'ok)) (s/contains (str (at r7 1)) "unterminated string")))
     (audit-macho-runtime-bin-pure! f-ok)))
 
+;; Objects for arm64 macOS: a leaf name with default and with hidden visibility, and a public function that is no leaf.
+(def- build-macho-probes! ((alien str) (tmp str)) -> (vec str) (!io !exec)
+  (let* ((dir "tests/ml/runtime_leaves/w18_pure_drivers/")
+         (build (lambda ((src str) (out str) (flags (list str))) -> str
+                  (let ((o (sh/path-join tmp out)))
+                    (chk! (cat "compile arm64 Mach-O " out)
+                          (ch/run-step! out (append (list alien "--target" "aarch64-apple-darwin" "-O2" "--verify-ir")
+                                                    (append flags (list "--file" (cat dir src) "--out-obj" o)))))
+                    o))))
+    (vec (build "leaf_leak_probe.als" "macho_bad.o" nil) (build "leaf_leak_probe.als" "macho_hidden.o" (list "--hidden"))
+         (build "export_probe.als" "macho_public.o" nil))))
+
+;; The full audit must reject the stripped library bad, naming the leaf it exports, and accept ok, where the leaf is hidden.
+(def- audit-stripped-pair! ((bad str) (ok str)) -> bool (!io !fs-ro !exec !try)
+  (let ((r (xa-try (lambda () -> bool (audit-macho-runtime-bin! bad)))))
+    (chk! "stripped Mach-O dylib exporting _dw_fs_read_want MUST be rejected fail-closed" (not (eq (at r 0) 'ok)))
+    (chk! "stripped Mach-O rejection must name dw_fs_read_want" (s/contains (str (at r 1)) "dw_fs_read_want"))
+    (audit-macho-runtime-bin! ok)))
+
+;; Strips the libraries bad.dylib and ok.dylib in tmp with tool and its flags, or without one drops their symbol tables, and
+;; audits both.
+(def- strip-and-audit! ((tmp str) (tool any) (flags (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((strip (lambda ((name str)) -> str
+                  (let ((dy (sh/path-join tmp (cat name ".dylib"))) (st (sh/path-join tmp (cat name "_stripped.dylib"))))
+                    (if (stringp tool)
+                      (chk! (cat "strip " name ".dylib") (ch/run-step! (cat "strip " name) (cons (str tool) (append flags (list "-o" st dy)))))
+                      (strip-macho-symtab! dy st))
+                    st))))
+    (audit-stripped-pair! (strip "bad") (strip "ok"))))
+
 ;; Native Darwin fallback when ld64.lld is absent: clang -dynamiclib + strip -x / llvm-strip
 ;; exercised end-to-end through full audit-macho-runtime-bin! (including Apple /usr/bin/dyld_info -exports).
-(def- check-macho-darwin-dylib-controls! ((clang str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((bad-c (sh/path-join tmp "darwin_bad.c"))
-         (ok-c (sh/path-join tmp "darwin_ok.c"))
-         (bad-dy (sh/path-join tmp "darwin_bad.dylib"))
-         (ok-dy (sh/path-join tmp "darwin_ok.dylib"))
-         (bad-st (sh/path-join tmp "darwin_bad_stripped.dylib"))
-         (ok-st (sh/path-join tmp "darwin_ok_stripped.dylib"))
-         (strp (sh/which "strip"))
-         (lstrp (sh/which "llvm-strip"))
-         (_w1 (write-file bad-c "int dw_fs_read_want(void) { return 42; }\n"))
-         (_w2 (write-file ok-c "__attribute__((visibility(\"hidden\"))) int dw_fs_read_want(void) { return 42; }\nint c7d_ok_pub(void) { return dw_fs_read_want(); }\n")))
+(def- check-macho-darwin-dylib-controls! ((alien str) (clang str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((os (build-macho-probes! alien tmp)) (strp (sh/which "strip")))
     (chk! "link Darwin bad.dylib via clang -dynamiclib"
-          (ch/run-step! "clang -dynamiclib bad.dylib" (list clang "-dynamiclib" "-O2" bad-c "-o" bad-dy)))
+          (ch/run-step! "clang -dynamiclib bad.dylib" (list clang "-dynamiclib" (at os 0) "-o" (sh/path-join tmp "bad.dylib"))))
     (chk! "link Darwin ok.dylib via clang -dynamiclib"
-          (ch/run-step! "clang -dynamiclib ok.dylib" (list clang "-dynamiclib" "-O2" ok-c "-o" ok-dy)))
-    (cond
-      ((stringp strp)
-       (chk! "strip -x bad.dylib"
-             (ch/run-step! "strip -x bad.dylib" (list (str strp) "-x" "-o" bad-st bad-dy)))
-       (chk! "strip -x ok.dylib"
-             (ch/run-step! "strip -x ok.dylib" (list (str strp) "-x" "-o" ok-st ok-dy))))
-      ((stringp lstrp)
-       (chk! "llvm-strip -x bad.dylib"
-             (ch/run-step! "llvm-strip -x bad.dylib" (list (str lstrp) "-x" bad-dy "-o" bad-st)))
-       (chk! "llvm-strip -x ok.dylib"
-             (ch/run-step! "llvm-strip -x ok.dylib" (list (str lstrp) "-x" ok-dy "-o" ok-st))))
-      (t
-       (strip-macho-symtab! bad-dy bad-st)
-       (strip-macho-symtab! ok-dy ok-st)))
-    (let ((tr-bad (xa-try (lambda () -> bool (audit-macho-runtime-bin! bad-st)))))
-      (chk! "Darwin stripped dylib exporting _dw_fs_read_want MUST be rejected fail-closed"
-            (not (eq (at tr-bad 0) 'ok)))
-      (chk! "Darwin stripped dylib rejection must name dw_fs_read_want"
-            (s/contains (str (at tr-bad 1)) "dw_fs_read_want")))
-    (audit-macho-runtime-bin! ok-st)))
+          (ch/run-step! "clang -dynamiclib ok.dylib" (list clang "-dynamiclib" (at os 1) (at os 2) "-o" (sh/path-join tmp "ok.dylib"))))
+    (strip-and-audit! tmp (if (stringp strp) strp (sh/which "llvm-strip")) (list "-x"))))
 
-;; Live clang + ld64.lld + llvm-strip negative + positive control (runs whenever clang & ld64.lld are on PATH).
-(def- check-macho-stripped-dylib-controls! ((clang str) (lld str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((bad-c (sh/path-join tmp "macho_bad.c"))
-         (ok-c (sh/path-join tmp "macho_ok.c"))
-         (bad-o (sh/path-join tmp "macho_bad.o"))
-         (ok-o (sh/path-join tmp "macho_ok.o"))
-         (bad-dy (sh/path-join tmp "macho_bad.dylib"))
-         (ok-dy (sh/path-join tmp "macho_ok.dylib"))
-         (bad-st (sh/path-join tmp "macho_bad_stripped.dylib"))
-         (ok-st (sh/path-join tmp "macho_ok_stripped.dylib"))
-         (lstrp (sh/which "llvm-strip"))
-         (_w1 (write-file bad-c "int dw_fs_read_want(void) { return 42; }\n"))
-         (_w2 (write-file ok-c "__attribute__((visibility(\"hidden\"))) int dw_fs_read_want(void) { return 42; }\nint c7d_ok_pub(void) { return dw_fs_read_want(); }\n")))
-    (chk! "compile arm64 Mach-O bad control"
-          (ch/run-step! "arm64 Mach-O bad.o" (list clang "-target" "arm64-apple-macos14" "-O2" "-c" bad-c "-o" bad-o)))
-    (chk! "compile arm64 Mach-O ok control"
-          (ch/run-step! "arm64 Mach-O ok.o" (list clang "-target" "arm64-apple-macos14" "-O2" "-c" ok-c "-o" ok-o)))
-    (chk! "link arm64 Mach-O bad.dylib"
-          (ch/run-step! "ld64.lld bad.dylib"
-                        (list lld "-dylib" "-arch" "arm64" "-platform_version" "macos" "14.0" "14.0"
-                              "-S" "-x" bad-o "-o" bad-dy)))
-    (chk! "link arm64 Mach-O ok.dylib"
-          (ch/run-step! "ld64.lld ok.dylib"
-                        (list lld "-dylib" "-arch" "arm64" "-platform_version" "macos" "14.0" "14.0"
-                              "-S" "-x" ok-o "-o" ok-dy)))
-    (if (stringp lstrp)
-      (progn
-        (chk! "llvm-strip --strip-all bad.dylib"
-              (ch/run-step! "llvm-strip bad.dylib" (list (str lstrp) "--strip-all" bad-dy "-o" bad-st)))
-        (chk! "llvm-strip --strip-all ok.dylib"
-              (ch/run-step! "llvm-strip ok.dylib" (list (str lstrp) "--strip-all" ok-dy "-o" ok-st))))
-      (progn
-        (strip-macho-symtab! bad-dy bad-st)
-        (strip-macho-symtab! ok-dy ok-st)))
-    (let ((tr-bad (xa-try (lambda () -> bool (audit-macho-runtime-bin! bad-st)))))
-      (chk! "stripped Mach-O dylib exporting _dw_fs_read_want MUST be rejected fail-closed"
-            (not (eq (at tr-bad 0) 'ok)))
-      (chk! "stripped Mach-O rejection must name dw_fs_read_want"
-            (s/contains (str (at tr-bad 1)) "dw_fs_read_want")))
-    (audit-macho-runtime-bin! ok-st)))
+;; Live ld64.lld + llvm-strip negative + positive control (runs whenever ld64.lld is on PATH).
+(def- check-macho-stripped-dylib-controls! ((alien str) (lld str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((os (build-macho-probes! alien tmp))
+         (link (lambda ((name str) (objs (list str))) -> bool
+                 (chk! (cat "link arm64 Mach-O " name)
+                       (ch/run-step! (cat "ld64.lld " name)
+                                     (append (list lld "-dylib" "-arch" "arm64" "-platform_version" "macos" "14.0" "14.0" "-S" "-x")
+                                             (append objs (list "-o" (sh/path-join tmp name)))))))))
+    (link "bad.dylib" (list (at os 0)))
+    (link "ok.dylib" (list (at os 1) (at os 2)))
+    (strip-and-audit! tmp (sh/which "llvm-strip") (list "--strip-all"))))
 
 ;; Runs the complete Wave C7D certification suite inside tmp.
 (def- run-all! ((alien str) (arun str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((dw-o (audit-leaf-3targets! alien tmp "rt_dw_stream_leaves" "ext/ml/kernels/rt_core_mods/rt_dw_stream_leaves.aln" (dw-syms)))
          (hs-o (audit-leaf-3targets! alien tmp "rt_hopper_soc_leaves" "ext/ml/kernels/rt_cuda_mods/rt_hopper_soc_leaves.aln" (hsoc-syms)))
          (_dyn (audit-runtime-exports!))
-         (orc-c (sh/path-join tmp "c7d_oracle.c"))
-         (orc-bin (sh/path-join tmp "c7d_oracle"))
-         (orc-gcc-bin (sh/path-join tmp "c7d_oracle_gcc"))
          (probe-c (sh/path-join tmp "hsoc_else_probe.c"))
-         (step-c (sh/path-join tmp "c7d_step_oracle.c"))
-         (step-bin (sh/path-join tmp "c7d_step_oracle"))
-         (_w1 (write-file orc-c (c11-diff-oracle-src)))
-         (_w3 (write-file step-c (string-join (list (step-oracle-reader-src) (step-oracle-workers-src) (step-oracle-ffi-src) "") "\n")))
          (_w2 (write-file probe-c (hsoc-no-flag-probe-src)))
          (clang (sh/which "clang"))
          (gcc (sh/which "gcc"))
-         (ub-cmd (pick-trapping-ubsan-cc! tmp clang gcc))
-         (cc-ub (nth 0 ub-cmd))
-         (ok-ub (and (ch/run-step! (cat "build trapping-UBSan oracle (" cc-ub " " (nth 2 ub-cmd) ")")
-                                   (append ub-cmd
-                                           (list "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
-                                                 "-Wall" "-Wextra" "-Werror"
-                                                 orc-c dw-o hs-o "-lm" "-o" orc-bin)))
-                     (let ((r (sh/exec-cmd (list orc-bin) "")))
-                       (if (fx> (len (at r 1)) 0) (print (s/trim-right (at r 1))) nil)
-                       (if (fx> (len (at r 2)) 0) (print-err (s/trim-right (at r 2))) nil)
-                       (fx= (at r 0) 0))))
-         (ok-step (and (ch/run-step! (cat "build trapping-UBSan step oracle (" cc-ub ")")
-                                     (append ub-cmd
-                                             (list "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
-                                                   "-Wall" "-Wextra" "-Werror" step-c dw-o "-lm" "-o" step-bin)))
-                       (let ((r (sh/exec-cmd (list step-bin) "")))
-                         (if (fx> (len (at r 1)) 0) (print (s/trim-right (at r 1))) nil)
-                         (if (fx> (len (at r 2)) 0) (print-err (s/trim-right (at r 2))) nil)
-                         (fx= (at r 0) 0))))
-         (ok-orc-gcc (if (and (stringp gcc) (not (equal cc-ub (str gcc))))
-                       (ch/run-step! "build oracle (gcc -Werror)"
-                                     (list (str gcc) "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                           "-Wall" "-Wextra" "-Werror"
-                                           orc-c dw-o hs-o "-lm" "-o" orc-gcc-bin))
-                       t))
+         (cc (str (cond ((stringp gcc) gcc) ((stringp clang) clang) (t (find-tool "cc")))))
+         (_dw (run-driver! alien cc tmp "dw_stream_driver" dw-o "DW_STREAM_LEAVES_OK checks=350" "DW_STREAM_LEAVES_OK checks=350"))
+         (_st (run-driver! alien cc tmp "dw_steps_driver" dw-o "DW_STREAM_STEPS_OK checks=1972806" "DW_STREAM_STEPS_OK checks=106180"))
+         (_hs (run-driver! alien cc tmp "hopper_soc_driver" hs-o "HOPPER_SOC_LEAVES_OK checks=2126" "HOPPER_SOC_LEAVES_OK checks=2126"))
          (ok-mac-proto (if (stringp clang) (check-darwin-arm64-protos! (str clang) tmp) t))
          (ok-mac-syn (check-macho-synthetic-stripped-controls! tmp))
          (lld (sh/which "ld64.lld"))
          (ok-mac-ctl (cond
-                       ((and (stringp clang) (stringp lld))
-                        (check-macho-stripped-dylib-controls! (str clang) (str lld) tmp))
+                       ((stringp lld) (check-macho-stripped-dylib-controls! alien (str lld) tmp))
                        ((and (stringp clang) (is-darwin-host?))
-                        (check-macho-darwin-dylib-controls! (str clang) tmp))
+                        (check-macho-darwin-dylib-controls! alien (str clang) tmp))
                        (t t)))
          (ptx-dir (sh/path-join tmp "ptx"))
          (_mk (sh/mkdir-p ptx-dir))
@@ -1495,11 +870,20 @@
                                     "--emit-c" (sh/path-join ptx-dir "rt_cuda_hopper_soc_ptx.c"))))
          (ok-gcc (if (stringp gcc) (check-cc-werror! (str gcc) tmp ptx-dir probe-c) t))
          (ok-clg (if (stringp clang) (check-cc-werror! (str clang) tmp ptx-dir probe-c) t)))
-    (and ok-ub ok-step ok-orc-gcc ok-mac-proto ok-mac-syn ok-mac-ctl ok-p1 ok-p2 ok-gcc ok-clg)))
+    (and ok-mac-proto ok-mac-syn ok-mac-ctl ok-p1 ok-p2 ok-gcc ok-clg)))
 
-;; Entrypoint: runs Wave C7D 3-target audit, UBSan differential oracle, and GCC/Clang -Werror matrix.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((alien (find-tool "alien"))
+;; The compiler: ALIEN_BIN when it is set, else the one built here.
+(def- alien-bin () -> str (!fs-ro !exec)
+  (let ((e (sh/getenv "ALIEN_BIN"))) (if (and (stringp e) (fx> (len e) 0)) e (find-tool "alien"))))
+
+;; System and machine of a host for which Alien has no native target, else nil.
+(def- unsupported-host () -> (? str) !exec
+  (let ((host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (if (member host '("Linux x86_64" "Linux amd64" "Linux aarch64" "Linux arm64" "Darwin arm64")) nil host)))
+
+;; Runs the suite in a temporary directory and removes it. The result is the exit status.
+(def- run-in-temp-dir! () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((alien (alien-bin))
         (arun (find-tool "alien-run"))
         (raw-tmp (sh/mktemp-dir "m18_c7d_fs_")))
     (if (null raw-tmp)
@@ -1516,3 +900,10 @@
            (print "M18_C7D_DW_STREAM_HSOC_FS_OK")
            0)
           (t 1))))))
+
+;; Entrypoint: runs Wave C7D 3-target audit, the leaf drivers, and GCC/Clang -Werror matrix.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((other (unsupported-host)))
+    (if (stringp other)
+      (progn (tk/skip-suite! "m18_c7d_dw_stream_hsoc_fs_test" (cat "no native Alien target for " other)) 0)
+      (run-in-temp-dir!))))
