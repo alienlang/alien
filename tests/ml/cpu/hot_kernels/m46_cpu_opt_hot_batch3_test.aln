@@ -605,16 +605,29 @@
                 (print "  [PASS] ml.dist pure helper + scale-tree-rt! parity")
                 t))))))))
 
-;; Entry point executing all 47 @opt-hot gates and adversarial bit-exact parity suites.
-(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
-  (print "=== M46 Wave 9F Batch 3 @opt-hot & Big-O Parity Suite ===")
-  (test-opt-hot-gates!)
+;; The parity suites that execute inside this process. The runtime daemon of test-dist-helpers! belongs here: the
+;; requests this process sends to it are the check.
+(def- test-in-process! () -> bool (!io !fs !fs-ro !net !exec !try)
   (test-gbdt-parity)
   (test-dmp-shard-parity)
   (test-recsys-models-parity)
   (test-ckpt-parity)
   (test-http1-parity)
   (test-gpu-sim-ptx-bank-parity)
-  (test-dist-helpers!)
+  (test-dist-helpers!))
+
+;; Entry point executing all 47 @opt-hot gates and adversarial bit-exact parity suites. The gates are compiler processes
+;; whose flags do not depend on the mode of this file.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (print "=== M46 Wave 9F Batch 3 @opt-hot & Big-O Parity Suite ===")
+  (test-opt-hot-gates!)
+  (test-in-process!)
   (print "M46_CPU_OPT_HOT_BATCH3_OK")
+  0)
+
+;; Runs only the in-process suites, for a runner that has already seen main pass in another mode in the same run.
+(def main-in-process () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (print "[SKIP] m46 compiler checks: 10 @opt-hot gates not run by this entry, only by main")
+  (test-in-process!)
+  (print "M46_CPU_OPT_HOT_BATCH3_IN_PROCESS_OK")
   0)

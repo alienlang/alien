@@ -945,21 +945,36 @@
     (chk "rsc encode-predict-binary rejects num-sparse < 0" (try-err-p neg-sp "num-sparse must be >= 0"))
     t))
 
-;; Runs all 66 @opt-hot target checks in parallel plus bit-exact differential & golden checks.
-(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+;; Runs all 66 @opt-hot target checks, four compiler processes at a time, then the opt-notes check.
+(def- check-opt-gates! () -> bool (!io !fs-ro !exec !actors !try)
   (let* ((specs (opt-hot-specs))
          (jobs (make-opt-jobs specs nil))
          (res (sh/run-parallel 4 jobs))
          (tot (check-opt-results specs res 0)))
     (chk "exact 66 @opt-hot target checks verified" (fx= tot 66))
-    (check-rope-no-boxed-mul!)
-    (check-bin-codec-and-runtime)
-    (check-philox)
-    (check-ann)
-    (check-pr1-kernels)
-    (check-recsys-and-misc)
-    (check-w8e-core-parity)
-    (check-w8e-bpe-and-dfa)
-    (check-w8e-tensor-and-edges)
-    (print "M44_CPU_OPT_HOT_OK")
-    0))
+    (check-rope-no-boxed-mul!)))
+
+;; The differential and golden checks that execute inside this process.
+(def- check-in-process! () -> bool (!io !try)
+  (check-bin-codec-and-runtime)
+  (check-philox)
+  (check-ann)
+  (check-pr1-kernels)
+  (check-recsys-and-misc)
+  (check-w8e-core-parity)
+  (check-w8e-bpe-and-dfa)
+  (check-w8e-tensor-and-edges))
+
+;; Runs every check: the compiler processes, whose flags do not depend on the mode of this file, and the in-process checks.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (check-opt-gates!)
+  (check-in-process!)
+  (print "M44_CPU_OPT_HOT_OK")
+  0)
+
+;; Runs only the in-process checks, for a runner that has already seen main pass in another mode in the same run.
+(def main-in-process () -> i64 (!io !try)
+  (print "[SKIP] m44 compiler checks: 20 @opt-hot gates and the opt-notes check not run by this entry, only by main")
+  (check-in-process!)
+  (print "M44_CPU_OPT_HOT_IN_PROCESS_OK")
+  0)

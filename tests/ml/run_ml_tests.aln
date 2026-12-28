@@ -500,7 +500,11 @@
 ;; has a second entry, main-in-process, with everything except those children; run-gate-rows decides when it is enough. A
 ;; suite that is not listed here runs everything in every mode.
 (def- m0-gate-suites () -> (list str)
-  '("m45_cpu_opt_hot_batch2_test"))
+  '("m44_cpu_opt_hot_test"
+    "m45_cpu_opt_hot_batch2_test"
+    "m46_cpu_opt_hot_batch3_test"
+    "m47_cpu_opt_hot_batch4_test"
+    "m51_cpu_opt_hot_batch7_test"))
 
 ;; The name of a suite file: its base name without ".aln".
 (def- suite-name ((file str)) -> str
