@@ -1,14 +1,14 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch/leaf_s/test_android_leaf_s.aln -- 4-target ELF64 symbol audit (0 UND, every leaf GLOBAL+HIDDEN),
-;;; AArch64 x18/x28 disassembly check, --emit-header parity with the prototypes inside the generated JNI wrapper
-;;; C (gen_android_leaf_jni.aln), jni.h + off-NDK shim compiles of that C, shared-object visibility, an
+;;; AArch64 x18/x28 disassembly check, --emit-header prototype parity with the hosted Alien JNI bridge,
+;;; JNI vtable fault injection, strict bridge compiles and shared-object visibility, an
 ;;; O2 + ASan/UBSan + Valgrind unit/fuzz suite (incl. NULL-slice / negative-length C-ABI rejects) for
 ;;; `ext/touch/android/am_android_leaf_s.aln`, fresh-JVM -Xcheck:jni (plain + ASan/UBSan) lazy-bind,
 ;;; mismatched-array-class and AMBP allocation probes, and a prebuilt-only CMake configure. This file only runs the
 ;;; checks. They live in tests/touch/leaf_s/android_cases/: native.aln (ELF, JNI wrapper, C unit and fuzz),
 ;;; packaging.aln (touch_cli, APK, Studio and CMake), jvm.aln (fresh-JVM probes and Java mutants) and common.aln
 ;;; (status, chaining and fixture text macros). The leaf mutant gate,
-;;; direct-pin JNI harness, fake-runtime AlienTouchHost probes (HostProbe, TurnProbe, CommitProbe and SettleProbe +
+;;; mock JNIEnv driver, fake-runtime AlienTouchHost probes (HostProbe, TurnProbe, CommitProbe and SettleProbe +
 ;;; host Java mutants, StaleProbe), staging-plan, overlap, turn, commit and settle unit C, column 4 staging JVM probe
 ;;; and JNI mutant tables live in tests/touch/leaf_s/android_leaf_s_helpers.aln and (the event settle part)
 ;;; tests/touch/leaf_s/android_leaf_s_settle_helpers.aln.
@@ -20,6 +20,7 @@
 (import android_leaf_s_track_helpers :as tr)
 (import android_cases.common :only (chain-ok! log-fail))
 (import android_cases.native :as native)
+(import android_cases.jni_checks :as jni)
 (import android_cases.packaging :as packaging)
 (import android_cases.jvm :as jvm)
 
@@ -53,15 +54,14 @@
        (sh/with-temp-dir "am-android-leaf-s"
          (lambda ((tmp str)) -> i64
            (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
-                  (hdr (sh/path-join wd "am_android_leaf_s.h")) (jc (sh/path-join wd "am_android_leaf_jni.c"))
-                  (e0 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--emit-header" hdr
+                  (hdr (sh/path-join wd "am_android_leaf_s.h")) (jc (sh/path-join wd "am_touch_jni_host.o"))
+                  (e0 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--allow-static-mut" "--emit-header" hdr
                                          "--file" src "--out-obj" (sh/path-join wd "hdr.o")) ""))
-                  (g0 (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
-                                         (sh/path-join root "ext/touch/android/gen_android_leaf_jni.aln") jc) ""))
+                  (g0 (jni/compile-bridge root htgt (sh/path-join root "ext/touch/android/am_touch_jni_host.aln") jc))
                   (s0 (cond
                         ((not (= (at e0 0) 0)) (log-fail (cat "--emit-header:\n" (at e0 2))))
-                        ((not (= (at g0 0) 0)) (log-fail (cat "wrapper emit:\n" (at g0 2))))
-                        (t (native/run-wrapper-checks root wd jc hdr))))
+                        ((not (= (at g0 0) 0)) (log-fail (cat "JNI bridge compile:\n" (at g0 2))))
+                        (t (jni/run-wrapper-checks root wd jc htgt))))
                   (extra (append (alsh/settle-leaf-mutants) (tr/track-leaf-mutants)))
                   (sk (chain-ok! s0 (native/run-targets alien src wd re want specs) (native/audit-a64 wd)
                                  (native/run-host-checks root wd re htgt) (alh/check-leaf-gates root wd htgt extra)

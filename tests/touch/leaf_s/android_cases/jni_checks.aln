@@ -1,0 +1,165 @@
+;;; Compile and exercise the production host bridge through a JNI 1.6 mock, never through an emitted wrapper.
+(module android_cases.jni_checks
+  (import android_cases.common :only (chain-ok! gate! log-fail log-skip))
+  (import android_leaf_s_helpers :as alh)
+  (import sh :as sh)
+  (import str :as s)
+  (export compile-bridge run-wrapper-checks)
+
+  ;; The live bridge and each one-change variant use strict C ABI and a separate hosted runtime.
+  (def compile-bridge ((root str) (target str) (src str) (obj str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (list (cat root "/build/alien") "--no-macro-cache" "--no-stdlib-cache" "--lib" "--strict-types"
+                       "--strict-c-abi" "--caps" "ffi,try" "--lib-prefix" "am_touch_" "--function-sections" "-Os"
+                       "--target" target "--lib-dir" (cat root "/ext/touch/android") "--file" src "--out-obj" obj) ""))
+
+  ;; Only production bridge code changes between mutants; the leaf and the mock are identical.
+  (def- run-model ((cc str) (wd str) (bridge str)) -> (tuple i64 str str) !exec
+    (let* ((bin (cat wd "/jni_driver"))
+           (r (sh/exec-cmd (list cc (cat wd "/jni_driver.o") bridge (cat wd "/hdr.o") "-pthread" "-lm"
+                                 "-Wl,--wrap=am_and_s_scalar,--defsym=__wrap_am_and_s_scalar=test_wrap_am_and_s_scalar"
+                                 "-Wl,--wrap=am_and_s_call,--defsym=__wrap_am_and_s_call=test_wrap_am_and_s_call"
+                                 "-Wl,--wrap=am_and_s_plan,--defsym=__wrap_am_and_s_plan=test_wrap_am_and_s_plan" "-o" bin) "")))
+      (if (= 0 (at r 0)) (sh/exec-cmd (list bin) "") r)))
+
+  ;; Mutations replay the previous wrapper fault classes without replacing the actual leaf.
+  (def- mutants () -> (list (vec str))
+    (list
+      (vec "host" "(if (< pl 0) pl -1)" "(progn (j/new-longs env 1) (if (< pl 0) pl -1))" "23" "allocate on reject")
+      (vec "host" "(if (< pl 0) pl -1)" "-1" "23" "collapse planner status")
+      (vec "host" "(if (<= an nh) h 0)" "0" "35" "loan header-only input")
+      (vec "host" "(>= r 0) (not (and (transfer" "t (not (and (transfer" "2" "copy back on failure")
+      (vec "host" "(j/get-longs env arr 0 (fxshr bytes 3) p)" "(j/get-longs env arr 0 (j/length-of env arr) p)" "3" "copy beyond planned extent")
+      (vec "host" "(fx<= ns 20480)" "(fx<= ns 0)" "10" "abandon small staging")
+      (vec "host" "(fx<= ns 20480)" "(fx<= ns 32768)" "19" "skip required large staging")
+      (vec "host" "(plan-stage env op a off alen ea b bn eb c cn ec s0 s1 s2 s3 s4 s5)"
+                  "(direct-run env op a off alen ea b bn eb c cn ec s0 s1 s2 s3 s4 s5 0)" "2" "bypass staging")
+      (vec "host" "(if (and (fx>= dl 0) (fx= mode 1)) (j/length-of env src) 0)"
+                  "(if (fx= mode 1) (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (ffi-read-ptr (ffi-read-ptr env 0) 1368) env src) 0)"
+                  "101" "query length after failure")
+      (vec "host" "(fx< dl 0) (fx< sl 0)" "(fx< dl 0)" "102" "ignore second AMEV length failure")
+      (vec "host" "(or (j/same? env dst src) (j/pending? env))" "(j/pending? env)" "21" "ignore AMEV alias")
+      (vec "host" "(or (j/same? env dst src) (j/pending? env))" "(j/same? env dst src)" "103" "ignore AMEV alias exception")
+      (vec "host" "(j/same? env a b) (j/pending? env)" "(j/same? env a b)" "114" "ignore first alias exception")
+      (vec "host" "(j/same? env a c) (j/pending? env)" "(j/same? env a c)" "115" "ignore second alias exception")
+      (vec "host" "(j/same? env b c) (j/pending? env)" "(j/same? env b c)" "116" "ignore third alias exception")
+      (vec "host" "(j/same? env a b) (j/pending? env)" "nil (j/pending? env)" "7" "ignore a/b alias")
+      (vec "host" "(j/same? env a c) (j/pending? env)" "(progn (j/same? env a c) nil) (j/pending? env)" "143" "ignore a/c alias")
+      (vec "host" "(j/same? env b c) (j/pending? env)" "(progn (j/same? env b c) nil) (j/pending? env)" "144" "ignore b/c alias")
+      (vec "abi" "(and (not (pending? env)) (not (null?ptr cls)))" "(not (null?ptr cls))" "131" "use class after FindClass exception")
+      (vec "abi" "(drop-local env cls)" "(if (pending? env) nil (drop-local env cls))" "131" "leak a pending class ref")
+      (vec "abi" "(drop-local env cls)" "(if (pending? env) (drop-local env cls) nil)" "135" "leak successful class ref")
+      (vec "abi" "(drop-local env cls)" "(call-c-fn (c-fn (c-ptr c-ptr) -> void) (slot env 23) env cls)" "132" "delete null class ref")
+      (vec "abi" "env arr off n p)\n    (not (pending? env))" "env arr off n p)\n    t" "104" "unchecked region call")
+      (vec "host" "(leaf-scalar op a b c d e f g))) (if (j/pending? env) -1 r)"
+                  "(leaf-scalar op a b c d e f g))) r" "151" "skip nativeLeafScalar trailing exception")
+      (vec "host" "(if (j/pending? env) -1 r))))))))" "r)))))))" "152" "skip nativeLeafCall trailing exception")
+      (vec "host" "(result-word op (leaf-call op ap an" "(progn op (leaf-call op ap an" "153" "skip direct jint range check")
+      (vec "host" "(result-word op (leaf-call op ap (if copied" "(progn op (leaf-call op ap (if copied" "154" "skip staged jint range check")
+      (vec "host" "(or (fx= nh 0) (j/get-bytes env a off nh h))"
+                  "(progn (if (fx= nh 0) t (j/get-bytes env a off nh h)) t)" "155" "plan after failed header copy")
+      (vec "host" "(j/release-elements env c cp ec (if (< r 0) 2 0))" "nil" "153" "leak caller output loan")
+      (vec "host" "(if (and (transfer env b eb bp bn nil) (transfer env c ec cp cn nil))"
+                  "(if (progn (transfer env b eb bp bn nil) (transfer env c ec cp cn nil) t)"
+                  "162" "ignore second staged copy-in failure")))
+
+  ;; Accept only a build that runs and fails at the designated mock assertion, not a compiler or linker failure.
+  (def- mutation-runs ((cc str) (root str) (wd str) (target str) (ms (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null ms) 0
+      (let* ((m (car ms)) (kind (at m 0)) (needle (at m 1)) (what (at m 4))
+             (android (cat root "/ext/touch/android/")) (dir (cat wd "/jni-mutant"))
+             (host-file (cat dir "/am_touch_jni_host.aln")) (abi-file (cat dir "/am_touch_jni_abi.aln"))
+             (host (read-file (cat android "am_touch_jni_host.aln"))) (abi (read-file (cat android "am_touch_jni_abi.aln")))
+             (src (if (equal kind "host") host abi))
+             (obj (cat dir "/bridge.o")) (i (string-find src needle 0)))
+        (if (or (< i 0) (>= (string-find src needle (+ i 1)) 0)) (log-fail (cat "JNI mutant drift: " what))
+          (let* ((patched (s/replace-all src needle (at m 2)))
+                 (_ (sh/mkdir-p dir)) (_ (write-file host-file (if (equal kind "host") patched host)))
+                 (_ (write-file abi-file (if (equal kind "abi") patched abi)))
+                 (build (compile-bridge root target host-file obj))
+                 (r (if (= 0 (at build 0)) (run-model cc wd obj) build)))
+            (if (and (= 1 (at r 0)) (s/contains (at r 2) (cat "JNI_MOCK_FAIL " (at m 3) "\n")))
+              (progn (print (cat "[OK] JNI bridge mutant killed: " what " (" (at m 3) ")"))
+                     (mutation-runs cc root wd target (cdr ms)))
+              (log-fail (cat "JNI mutant " what " expected " (at m 3) " got exit " (str (at r 0)) "\n" (at r 1) (at r 2)))))))))
+
+  ;; C pointer arguments may have const qualifiers, but all scalar arguments must be int64_t.
+  (def- c-types ((args (list str))) -> (list sym)
+    (if (null args) nil
+      (let ((a (s/trim (car args))))
+        (cons (cond ((or (s/contains a "uint8_t *") (s/contains a "int64_t *") (s/contains a "uint16_t *")) 'c-ptr)
+                    ((s/starts-with a "int64_t ") 'i64) (t 'other))
+              (c-types (cdr args))))))
+
+  ;; Drop the names from the hosted bridge's ABI declarations.
+  (def- alien-types ((args (list any))) -> (list sym)
+    (if (null args) nil (cons (cadr (car args)) (alien-types (cdr args)))))
+
+  ;; Match each of the bridge's extern declarations against the compiler's independent leaf header.
+  (def- header-signature ((header (list str)) (name str)) -> (list sym)
+    (if (null header) nil
+      (let* ((line (car header)) (prefix (cat "int64_t " name "(")) (end (string-find line ");" 0)))
+        (if (and (s/starts-with line prefix) (fx>= end 0))
+          (c-types (s/split-str (sub line (len prefix) end) ","))
+          (header-signature (cdr header) name)))))
+
+  ;; Only pointer-vs-integer shapes affect the calling convention; C const does not.
+  (def- abi-arg-ok? ((a sym) (c sym)) -> bool
+    (or (eq a c) (and (eq a 'c-ptr) (eq c 'i64))))
+  (def- abi-args-ok? ((as (list sym)) (cs (list sym))) -> bool
+    (cond ((and (null as) (null cs)) t)
+          ((or (null as) (null cs)) nil)
+          ((abi-arg-ok? (car as) (car cs)) (abi-args-ok? (cdr as) (cdr cs)))
+          (t nil)))
+  (def- leaf-imports ((forms (list any)) (header (list str)) (n i64)) -> i64
+    (if (null forms)
+      n
+      (let ((f (car forms)))
+        (cond
+          ((not (and (pairp f) (eq (car f) 'extern-c)))
+           (leaf-imports (cdr forms) header n))
+          ((and (or (eq (at f 5) 'i64) (eq (at f 5) 'c-ptr))
+                (abi-args-ok? (alien-types (at f 3)) (header-signature header (at f 2))))
+           (leaf-imports (cdr forms) header (fx+ n 1)))
+          (t -1)))))
+
+  ;; Compare exact occurrence counts, not merely the presence of one copy of a guard or release.
+  (def- occurrences ((src str) (needle str)) -> i64 (fx- (len (s/split-str src needle)) 1))
+
+  ;; Keep wire sizing and critical slots out of the bridge, and check extern declarations against the emitted header.
+  (def- hardening ((root str) (wd str)) -> i64 (!io !fs-ro)
+    (let* ((android (cat root "/ext/touch/android/")) (host (read-file (cat android "am_touch_jni_host.aln")))
+           (abi (read-file (cat android "am_touch_jni_abi.aln"))) (sdk (read-file (cat android "am_touch_jni_sdk.aln")))
+           (forms (parse-lisp host)) (abi-forms (parse-lisp abi))
+           (hdr (s/split-lines (read-file (cat wd "/am_android_leaf_s.h")))))
+      (gate! (and (= (leaf-imports (cddr (car forms)) hdr 0) 9)
+                  (= (leaf-imports (cddr (car abi-forms)) hdr 0) 2)
+                  (= (occurrences host "(if (j/pending? env) -1 r)") 2) (= (occurrences host "(not (j/i32? r))") 1)
+                  (= (occurrences host "(result-word op (leaf-call") 2) (= (occurrences host "(j/get-bytes env a off nh h)") 1)
+                  (= (occurrences sdk "((< r 0) (j/narrow-i32 r))") 1)
+                  (= (occurrences host "(j/release-elements env a a0 ea 2)") 2)
+                  (= (occurrences host "(j/release-elements env b bp") 1) (= (occurrences host "(j/release-elements env c cp") 1)
+                  (= (occurrences host "(j/release-elements ") 6) (= (occurrences sdk "(j/release-elements ") 4)
+                  (= (occurrences sdk "(unwind-protect") 0) (= (occurrences host "(xa-try") 0)
+                  (not (s/contains host "(fx= op "))
+                  (not (s/contains host "0x50424d41")) (not (s/contains host "0x514d4d41"))
+                  (not (s/contains host "0x46454d41")) (not (s/contains abi " 222")) (not (s/contains abi " 223"))
+                  (s/contains abi "env arr off n p)") (s/contains abi "(not (pending? env))")
+                  (s/contains sdk "(j/same? env st out)") (s/contains sdk "(fx= fn 10)"))
+             "(JNI hardening: leaf-owned sizing, no critical calls, checked regions and range guards)"
+             "host/SDK JNI hardening drift")))
+
+  ;; Test the exact host object loaded by the JVM, then rerun fault variants through the same executable checks.
+  (def run-wrapper-checks ((root str) (wd str) (jc str) (target str)) -> i64 (!io !exec !fs !fs-ro)
+    (let ((cc (or (alh/find-tool "clang") (alh/find-tool "gcc"))))
+      (if (null cc) (log-skip "(JNI mock and mutants): C linker driver not found")
+        (let* ((dir (cat root "/tests/touch/leaf_s"))
+               (r (sh/exec-cmd (list (cat root "/build/alien") "--no-macro-cache" "--no-stdlib-cache" "--strict-types"
+                                     "--target" target "-O2" "--caps" "ffi,io" "--lib-dir" dir
+                                     "--file" (cat dir "/android_cases/jni_driver.aln") "--out-obj" (cat wd "/jni_driver.o")) ""))
+               (model (if (= 0 (at r 0)) (run-model cc wd jc) r)))
+          (chain-ok!
+            (hardening root wd)
+            (gate! (and (= 0 (at model 0)) (equal (at model 1) "TOUCH_JNI_MOCK_OK\n") (equal (at model 2) ""))
+                   "(mock JNIEnv: exact wire results, array staging, aliases and injected exceptions)"
+                   (cat "JNI mock: " (at model 1) (at model 2)))
+            (mutation-runs cc root wd target (mutants))))))))

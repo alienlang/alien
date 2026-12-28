@@ -1,8 +1,8 @@
 ;;; Column 4 staging JVM probe and the staging and base JNI mutant tables.
 
 (module android_helpers_mods.staging
-  (import helpers.android_leaf_s_fixture_macros :only (sjoin code! jni-mutants!))
-  (export jvm-probe-staging jni-staging-mutants jni-base-mutants)
+  (import helpers.android_leaf_s_fixture_macros :only (code!))
+  (export jvm-probe-staging)
 
   ;; LeafJvmProbe Java, column 4 staging on a real JVM (300-op AMBP heap stage + 512-record AMMQ stack).
   (def jvm-probe-staging () -> str
@@ -57,51 +57,4 @@
             "chk(w == 0 || alloc(t) - a0 < 16384L, \"no output-sized temporary: \" + (alloc(t) - a0));"
             "java.util.Arrays.fill(recs, CANARY);"
             "java.util.Arrays.fill(r, (byte) 0);")))))
-
-  ;; Column 4 staging JNI mutants [label needle replacement diag].
-  (def jni-staging-mutants () -> (list (vec str))
-    (jni-mutants!
-      (:row "plan reject collapsed to -1" "return pl < 0 ? pl : -1;" "return -1;"
-            "leaf_stage: am_and_s_plan reject not returned before staging")
-      (:row "heap stage pinned critically" "(*env)->GetLongArrayElements(env, big, NULL)"
-            "(jlong *)(*env)->GetPrimitiveArrayCritical(env, big, NULL)"
-            "leaf_stage: heap stage not held via GetLongArrayElements")
-      (:row "byte-typed stack stage" "  jlong small[2560];\n" "  _Alignas(8) uint8_t small[20480];\n"
-            "leaf_stage: stack stage not a 20 KiB jlong[] (C11 effective type)")
-      (:row "header-only input pinned" "uint8_t *const in = ext[2] <= nh ? hdr : NULL;" "uint8_t *const in = NULL;"
-            "leaf_stage: plan input extent not read from the header copy")
-      (:group "leaf_staged: outputs not staged with bounded region copies (in, then back only on success)"
-              ("output b pinned in place" "!leaf_xfer(env, b, esz[1], stg, ext[0], false) ||"
-               "!leaf_pin(env, b, 0, (jint)ext[0], esz[1], &pa) ||")
-              ("copy-back on failure" "  if (r >= 0 && !(leaf_xfer(" "  if (!(leaf_xfer("))
-      (:row "unbounded long[] copy-in" "GetLongArrayRegion(env, (jlongArray)arr, 0, k,"
-            "GetLongArrayRegion(env, (jlongArray)arr, 0, (*env)->GetArrayLength(env, arr),"
-            "leaf_xfer: region copy not bounded to the extent")
-      (:row "hand-written AMMQ sizing" "  const int64_t ns = ((ext[0] + 7)"
-            "  if (op == 4 && ext[1] > 12288) ext[1] = 12288;\n  const int64_t ns = ((ext[0] + 7)"
-            "hand-written AMBP / AMMQ / AMEF header or sizing rule in C: op == 4")
-      (:row "column 4 bypass"
-            "? leaf_stage(env, op, a, aoff, alen, b, c, esz, (int64_t)bl * eb, (int64_t)cl * ec, s)"
-            "? leaf_run(env, op, a, aoff, alen, b, bl, c, cl, esz, s)"
-            "nativeLeafCall: column 4 ops not routed through leaf_stage")))
-
-  ;; Region-copy, trailing-check, jint-range and alias JNI mutants [label needle replacement diag].
-  (def jni-base-mutants () -> (list (vec str))
-    (jni-mutants!
-      (:row "nativeLeafCall trailing check" "  return (*env)->ExceptionCheck(env) ? -1 : (jlong)r;\n"
-            "  return (jlong)r;\n" "nativeLeafCall: no trailing ExceptionCheck")
-      (:row "nativeLeafScalar trailing check" "  return (*env)->ExceptionCheck(env) ? -1 : r;\n"
-            "  return r;\n" "nativeLeafScalar: no trailing ExceptionCheck")
-      (:row "header copy check" (sjoin "(jbyte *)hdr);\n" "    if ((*env)->ExceptionCheck(env)) return -1;\n")
-            "(jbyte *)hdr);\n" "unchecked array/string region copy (1 of 8)")
-      (:row "leaf_staged jint range" "  int64_t r = leaf_res(op, am_and_s_call(op, pa.p, pa.n, stg,"
-            "  int64_t r = (am_and_s_call(op, pa.p, pa.n, stg,"
-            "leaf_run / leaf_staged: no jint range check before write-back")
-      (:group "nativeLeafCall: IsSameObject alias check missing or after the first pin"
-              ("a / c alias pair" "(a && c && (*env)->IsSameObject(env, a, c))" "0")
-              ("pin before the alias checks" "  /* Distinct arrays only:"
-               (sjoin "  (void)leaf_run(env, op, a, aoff, alen, b, bl, c, cl, NULL, NULL);\n"
-                      "  /* Distinct arrays only:")))
-      (:row "AMEV alias guard" "  if (dst && str && (*env)->IsSameObject(env, dst, str)) return -1;\n" ""
-            "nativeLeafAmev: IsSameObject alias check missing or after the first region read")))
 )

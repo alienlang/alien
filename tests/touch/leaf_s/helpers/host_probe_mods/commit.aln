@@ -366,9 +366,9 @@
         "}"
         "return commit_real_leaf_scalar(env, k, op, a, b, c, d, e, f, g);")))
 
-  ;; The generated wrapper's nativeLeafScalar renamed so the CommitProbe fake runtime can interpose on op 26.
+  ;; The probe-only object rename lets CommitProbe interpose on op 26.
   (def commit-ren () -> str
-    "-DJava_com_alien_touch_AlienJniBridge_nativeLeafScalar=commit_real_leaf_scalar")
+    "--redefine-sym=Java_com_alien_touch_AlienJniBridge_nativeLeafScalar=commit_real_leaf_scalar")
 
   ;; Fresh -Xcheck:jni JVM run of CommitProbe against wd/jvm-commit; returns 0 ok, -1 failure.
   (def check-commit-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str))

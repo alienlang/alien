@@ -1,0 +1,399 @@
+;;; JNI entry points for com.alien.touch.sdk.TextMeasureCache. Logic stays in the Typed Alien-S SDK leaves.
+(module am_touch_jni_sdk
+  (import am_touch_jni_abi :as j)
+
+  (extern-c s-ltr "am_sdk_s_is_simple_ltr" ((p c-ptr) (n i64)) -> i64)
+  (extern-c s-role "am_sdk_s_chrome_role_id" ((p c-ptr) (n i64)) -> i64)
+  (extern-c s-hash "am_sdk_s_tcache_hash" ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64)
+  (extern-c s-tint "am_sdk_s_m3_tint_plan" ((a i64)) -> i64)
+  (extern-c s-color "am_sdk_s_color_math_op" ((a i64) (b i64) (c i64)) -> i64)
+  (extern-c s-flags "am_sdk_s_chrome_flags" ((a i64)) -> i64)
+  (extern-c s-ease "am_sdk_s_anim_ease_f32" ((a i64) (b i64)) -> i64)
+  (extern-c s-transition "am_sdk_s_chrome_transition" ((a i64) (b i64) (c i64)) -> i64)
+  (extern-c s-scalar "am_sdk_s_scalar_plan" ((a i64) (b i64) (c i64) (d i64)) -> i64)
+  (extern-c s-measured "am_sdk_s_measured_q4" ((a i64) (b i64) (c i64) (d i64)) -> i64)
+  (extern-c s-asset "am_sdk_s_asset_op" ((p c-ptr) (n i64) (op i64) (a i64) (b i64) (d i64)) -> i64)
+  (extern-c s-alpha "am_sdk_s_alpha_plan" ((p c-ptr) (n i64) (a i64) (b i64) (f i64) (d i64) (out c-ptr)) -> i64)
+  (extern-c s-cache "am_sdk_s_tcache_op" ((p c-ptr) (n i64) (op i64) (h i64) (a i64) (b i64) (c i64) (d i64)) -> i64)
+  (extern-c s-xform "am_sdk_s_xform_op"
+    ((p c-ptr) (n i64) (op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (out c-ptr)) -> i64)
+  (extern-c s-prop "am_sdk_s_prop_int_op" ((p c-ptr) (n i64) (id i64) (v i64) (ex i64) (out c-ptr)) -> i64)
+  (extern-c s-reset "am_sdk_s_node_reset" ((p c-ptr) (n i64) (kind i64)) -> i64)
+  (extern-c s-chrome "am_sdk_s_chrome_apply_d" ((p c-ptr) (n i64) (a i64) (b i64) (d i64) (out c-ptr)) -> i64)
+  (extern-c s-clip "am_sdk_s_bg_clip_plan" ((p c-ptr) (n i64) (d i64) (f i64) (out c-ptr)) -> i64)
+  (extern-c s-pool "am_sdk_s_pool_typo_op" ((p c-ptr) (n i64) (op i64) (idx i64) (a i64) (b i64)) -> i64)
+  (extern-c s-motion "am_sdk_s_motion_plan"
+    ((p c-ptr) (n i64) (op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (out c-ptr) (copy c-ptr) (cn i64)) -> i64)
+  (extern-c s-gesture "am_sdk_s_gesture_op"
+    ((p c-ptr) (n i64) (op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (out c-ptr)) -> i64)
+  (extern-c s-text "am_sdk_s_text_rev_op" ((p c-ptr) (n i64) (op i64) (a i64) (b i64) (c i64)) -> i64)
+  (extern-c s-surface "am_sdk_s_surface_op" ((p c-ptr) (n i64) (op i64) (a i64) (b i64) (c i64) (d i64)) -> i64)
+  (extern-c s-layout "am_sdk_s_layout_op"
+    ((op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (out c-ptr)) -> i64)
+  (extern-c s-modal "am_sdk_s_modal_geom" ((op i64) (a i64) (b i64) (c i64) (d i64) (out c-ptr)) -> i64)
+  (extern-c s-diff "am_sdk_s_modal_diff"
+    ((prev c-ptr) (pn i64) (curr c-ptr) (cn i64) (nav i64) (root i64) (out c-ptr)) -> i64)
+  (extern-c s-image "am_sdk_s_img_asset_op" ((p c-ptr) (n i64) (op i64) (a i64) (b i64) (c i64) (out c-ptr)) -> i64)
+  (extern-c s-frame "am_sdk_s_child_frame_plan" ((x i64) (y i64) (w i64) (h i64) (p i64) (s i64) (m i64) (b i64) (f i64)) -> i64)
+  (extern-c s-apply "am_sdk_s_xform_apply"
+    ((tx i64) (ty i64) (rot i64) (sc i64) (cx i64) (cy i64) (cr i64) (sx i64) (sy i64) (d i64)) -> i64)
+  (extern-c s-compositor "am_sdk_s_compositor_plan"
+    ((p c-ptr) (n i64) (d i64) (x i64) (y i64) (r i64) (sx i64) (sy i64) (f i64) (out c-ptr)) -> i64)
+  (extern-c s-viewport "am_sdk_s_viewport_op"
+    ((p c-ptr) (n i64) (op i64) (w i64) (h i64) (f i64) (d i64) (out c-ptr)) -> i64)
+  (extern-c s-scroll "am_sdk_s_scroll_host_op" ((p c-ptr) (n i64) (op i64) (a i64) (b i64) (c i64) (d i64) (out c-ptr)) -> i64)
+  (extern-c s-window "am_sdk_s_list_window_op"
+    ((p c-ptr) (n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (db i64) (out c-ptr)) -> i64)
+  (extern-c s-stats "am_sdk_s_bench_stats" ((p c-ptr) (n i64) (out c-ptr)) -> i64)
+
+  ;; Native, aligned scratch for one SDK call.
+  (def- frame-alloc ((n i64)) -> int !ffi (ffi-alloc-buf n))
+  ;; Return the native scratch to the runtime.
+  (def- frame-free ((p int) (n i64)) -> bool !ffi (ffi-free-buf p n) nil)
+  ;; Checked JNI operations and non-trapping leaves return normally; no GC closures while scratch is live.
+  (defmacro with-frame (p size &rest body)
+    `(let* ((,p (frame-alloc ,size)) (reply# (progn ,@body))) (frame-free ,p ,size) reply#))
+
+  ;; Output arrays may be absent only when the operation writes nothing.
+  (def- out-ok? ((env int) (out int) (n i64)) -> bool !ffi
+    (or (fx= n 0) (fx>= (j/length-of env out) n)))
+
+  ;; Same word indices on either side of a sliced state transfer.
+  (def- read-part ((env int) (st int) (p int) (i i64) (n i64)) -> bool !ffi
+    (j/get-longs env st i n (j/at-word p i)))
+  ;; Publish a slice without copying the rest of the Java state.
+  (def- write-part ((env int) (st int) (p int) (i i64) (n i64)) -> bool !ffi
+    (j/set-longs env st i n (j/at-word p i)))
+
+  ;; Fetch a string only after its length has admitted it, and always release the chars.
+  (def- sdk-string ((env int) (s int) (role? bool)) -> int !ffi
+    (if (or (j/null?ptr s) (j/pending? env))
+      0
+      (let ((n (j/string-length env s role?)))
+        (cond
+          ((and (not role?) (fx= n 0)) 1)
+          ((or (fx<= n 0) (and role? (or (fx< n 10) (fx> n 18)))) 0)
+          (t
+           (let* ((p (j/string-chars env s role?))
+                  (r (cond ((or (j/pending? env) (j/null?ptr p)) 0) (role? (s-role p n)) (t (s-ltr p n)))))
+             (j/release-string env s p role?)
+             r))))))
+
+  ;; UTF-16 classifier used by TextMeasureCache.
+  (def- sdk-ltr ((env int) (_cls int) (s int)) -> bool (!ffi !try) (not (= (sdk-string env s nil) 0)))
+  ;; Exact chrome role lookup on modified UTF-8.
+  (def- sdk-role ((env int) (_cls int) (s int)) -> i64 (!ffi !try) (j/narrow-i32 (sdk-string env s t)))
+
+  ;; Scalar operations forward exact Java long words; only density arguments are narrowed to unsigned float bits.
+  (def- sdk-scalar ((_env int) (_cls int) (fn i64) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int)) -> int !ffi
+    (cond ((fx= fn 0) (s-hash a0 a1 a2 a3 a4)) ((fx= fn 1) (s-tint a0)) ((fx= fn 2) (s-color a0 a1 a2))
+          ((fx= fn 3) (s-flags a0)) ((fx= fn 4) (s-ease a0 a1)) ((fx= fn 5) (s-transition a0 a1 a2))
+          ((fx= fn 6) (s-scalar a0 a1 a2 (j/u32-bits a3))) ((fx= fn 7) (s-measured a0 a1 a2 (j/u32-bits a3))) (t 0)))
+
+  ;; Asset admission touches flags, buckets and (for read-only op 6) the frame dimensions.
+  (def- asset-slice ((env int) (st int) (op int) (a int) (b int) (db int)) -> i64 (!ffi !try)
+    (with-frame p 288
+      (j/zero-words p 36)
+      (let ((marks (>= op 8)))
+        (if (not (and (read-part env st p 1 1) (or (not (= op 6)) (read-part env st p 24 2))
+                      (or marks (read-part env st p 35 1)))) -1
+          (let ((r (s-asset p 36 op a b (j/u32-bits db))))
+            (if (and (<= 0 r) (j/i32? r)
+                     (or (= op 6) (and (write-part env st p 1 1) (or marks (write-part env st p 35 1)))))
+              (j/narrow-i32 r) -1))))))
+
+  ;; Dirty flags are preserved on failure: no action bits set and no output write.
+  (def- alpha-noop ((dirty int)) -> i64 (fxshl (fxand (j/u32-bits dirty) 67108863) 3))
+
+  ;; Alpha only reads flags and animation duration. Only an animated result publishes one word.
+  (def- alpha-slice ((env int) (st int) (tb int) (cb int) (flags int) (dirty int) (out int)) -> i64 (!ffi !try)
+    (let ((noop (alpha-noop dirty)))
+      (if (not (out-ok? env out 1)) noop
+        (with-frame p 296
+          (j/zero-words p 37)
+          (if (not (and (read-part env st p 1 1) (read-part env st p 22 1))) noop
+            (let* ((ob (j/at-word p 36)) (r (s-alpha p 36 (j/u32-bits tb) (j/u32-bits cb) flags dirty ob)))
+              (if (and (<= 0 r) (j/i32? r)
+                       (or (= (mod r 8) (mod r 4)) (j/set-longs env out 0 1 ob)))
+                (j/narrow-i32 r) noop)))))))
+
+  ;; A cache access copies one bucket plus its clock, never all 256 buckets.
+  (def- cache-bucket ((env int) (st int) (n i64) (op int) (h int) (a int) (b int) (c int) (d int)) -> i64 (!ffi !try)
+    (if (or (fx< n 3328) (and (not (= op 0)) (not (= op 1)))) -1
+      (with-frame p 104
+        (let* ((bucket (fxand (j/u32-bits h) 255)) (base (fx* bucket 12)) (clock (fx+ 3072 bucket))
+               (tail (j/at-word p 12)))
+          (ffi-write-i64 tail 0 0)
+          (if (not (and (j/get-longs env st base 12 p) (or (= op 0) (j/get-longs env st clock 1 tail)))) -1
+            (let ((r (s-cache p 13 op h a b c d)))
+              (cond
+                ((not (j/i32? r)) -1)
+                ((and (= op 1) (<= 0 r) (< r 4))
+                 (let ((i (fx* 3 (j/narrow-i32 r))))
+                   (if (and (j/set-longs env st (fx+ base i) 3 (j/at-word p i))
+                            (j/set-longs env st clock 1 tail)) (fx+ (fx* bucket 4) (j/narrow-i32 r)) -1)))
+                (t (j/narrow-i32 r)))))))))
+
+  ;; Transform selects just the state words needed by op 2 (read) and op 3 (frame update).
+  (def- xform-slice ((env int) (st int) (op int) (a int) (b int) (c int) (d int) (e int) (out int)) -> i64 (!ffi !try)
+    (cond
+      ((and (= op 1) (not (out-ok? env out 2))) -1)
+      ((and (not (= op 1)) (not (= op 2)) (not (= op 3))) 0)
+      (t (with-frame p 304
+           (j/zero-words p 38)
+           (let ((ob (j/at-word p 36)))
+             (if (not (cond ((= op 2) (and (read-part env st p 0 3) (read-part env st p 18 4)))
+                            ((= op 3) (and (read-part env st p 1 1) (read-part env st p 18 4) (read-part env st p 24 3)))
+                            (t t))) -1
+               (let ((r (s-xform p 36 op a b c d e ob)))
+                 (if (and (<= 0 r) (j/i32? r)
+                          (or (not (= op 1)) (j/set-longs env out 0 2 ob))
+                          (or (not (= op 3)) (= r 0) (and (write-part env st p 1 1) (write-part env st p 24 3))))
+                   (j/narrow-i32 r) -1))))))))
+
+  ;; Indices for unconditional property writes; -1 selects the other paths.
+  (def- prop-index ((id int)) -> i64
+    (cond ((= id 19) 30) ((= id 22) 31) ((= id 29) 27)
+          ((and (<= 23 id) (<= id 28)) (fx- (j/narrow-i32 id) 5)) (t -1)))
+
+  ;; Only flags and/or one value move for common integer property writes; other ops need the full node.
+  (def- prop-slice ((env int) (st int) (id int) (val int) (extra int) (out int)) -> i64 (!ffi !try)
+    (let* ((out? (not (j/null?ptr out))) (required? (or (= id -9) (= id 1) (= id 18) (= id 30) (= id 31)))
+           (idx (prop-index id)) (flags (or (= id 20) (= id 21))))
+      (if (and (or required? out?) (not (out-ok? env out 2))) -1
+        (with-frame p 304
+          (j/zero-words p 38)
+          (let ((ob (j/at-word p 36)))
+            (if (not (cond ((fx>= idx 0) t) (flags (read-part env st p 1 1)) (t (j/get-longs env st 0 36 p)))) -1
+              (let ((r (s-prop p 36 id val extra ob)))
+                (if (and (<= 0 r) (j/i32? r)
+                         (cond ((fx>= idx 0) (write-part env st p idx 1))
+                               (flags (and (write-part env st p 1 1) (or (not (= id 21)) (write-part env st p 28 1))))
+                               (t (j/set-longs env st 0 36 p)))
+                         (or (not out?) (j/set-longs env out 0 2 ob)))
+                  (j/narrow-i32 r) -1))))))))
+
+  ;; Number of returned words for the general state operation.
+  (def- general-out-words ((fn i64) (op int)) -> i64
+    (cond ((fx= fn 2) 3) ((fx= fn 3) 5) ((and (fx= fn 7) (or (= op 4) (= op 7))) 4) (t 0)))
+
+  ;; The motion plan reads handler/epoch pairs but commits only the five FSM words.
+  (def- general-leaf ((fn i64) (p int) (n i64) (op int) (a int) (b int) (c int) (d int) (e int) (ob int)) -> int !ffi
+    (cond
+      ((fx= fn 1) (s-reset p n op))
+      ((fx= fn 2) (s-chrome p n op a (j/u32-bits b) ob))
+      ((fx= fn 3) (s-clip p n op a ob))
+      ((fx= fn 6) (s-pool p n op a b c))
+      ((and (fx= fn 7) (or (= op 7) (= op 8)))
+       (if (fx= n 13) (s-motion p n op a b c d e ob (j/at-word p 13) 13) -1))
+      ((fx= fn 7) (s-gesture p n op a b c d e ob))
+      ((and (fx= fn 11) (fx>= n 3)) (s-text p n op a b c))
+      ((and (fx= fn 12) (fx= n 4)) (s-surface p n op a b c d))
+      (t -1)))
+
+  ;; Bounded snapshot for small state records. Rejections never copy state or output back.
+  (def- general-state ((env int) (fn i64) (st int) (n i64) (op int) (a int) (b int) (c int) (d int) (e int) (out int))
+                      -> i64 (!ffi !try)
+    (let ((on (general-out-words fn op)))
+      (if (or (fx< fn 1) (and (fx> fn 7) (not (fx= fn 11)) (not (fx= fn 12))) (fx<= n 0) (fx> n 36)
+              (not (out-ok? env out on))) -1
+        (with-frame p 328
+          (let ((ob (j/at-word p 36)))
+            (j/zero-words ob 5)
+            (if (not (j/get-longs env st 0 n p)) -1
+              (let* ((r (general-leaf fn p n op a b c d e ob))
+                     (count (if (and (fx= fn 7) (or (= op 7) (= op 8))) 5 n))
+                     (ro (and (fx= fn 6) (or (= op 3) (= op 4)))))
+                (cond
+                  ((not (j/i32? r)) -1)
+                  ((< r 0) (j/narrow-i32 r))
+                  ((and (or ro (j/set-longs env st 0 count p)) (or (fx= on 0) (j/set-longs env out 0 on ob)))
+                   (j/narrow-i32 r))
+                  (t -1)))))))))
+
+  ;; Choose the exact state slice and preserve alpha's packed fallback on invalid input.
+  (def- sdk-state ((env int) (_cls int) (fn i64) (st int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int) (out int))
+                   -> i64 (!ffi !try)
+    (let* ((bad (if (fx= fn 10) (alpha-noop a3) -1))
+           (n (if (or (j/pending? env) (j/same? env st out)) -1 (j/length-of env st))))
+      (cond
+        ((fx<= n 0) bad)
+        ((fx= fn 0) (cache-bucket env st n a0 a1 a2 a3 a4 a5))
+        ((fx= fn 4) (if (fx= n 36) (prop-slice env st a0 a1 a2 out) bad))
+        ((fx= fn 5) (if (fx= n 36) (xform-slice env st a0 a1 a2 a3 a4 a5 out) bad))
+        ((fx= fn 9) (if (fx= n 36) (asset-slice env st a0 a1 a2 a3) bad))
+        ((fx= fn 10) (if (fx= n 36) (alpha-slice env st a0 a1 a2 a3 out) bad))
+        (t (general-state env fn st n a0 a1 a2 a3 a4 a5 out)))))
+
+  ;; Plan operations share four words of output. Selection clamping uses a scratch node.
+  (def- sdk-plan ((env int) (_cls int) (fn i64) (op i64) (a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int) (out int))
+                  -> i64 (!ffi !try)
+    (let ((on (cond ((fx= fn 1) (if (fx= op 2) 4 2)) ((fx= fn 2) (if (fx= op 0) 4 3)) ((and (fx= fn 3) (fx= op 1)) 2) (t 0))))
+      (if (or (fx= on 0) (not (out-ok? env out on))) 0
+        (with-frame ob 32
+          (j/zero-words ob 4)
+          (let ((r (cond ((fx= fn 1) (s-layout op a b c d e f g h ob))
+                         ((fx= fn 2) (s-modal op a b c d ob))
+                         (t (with-frame p 288 (j/zero-words p 36) (s-xform p 36 1 a b c d 0 ob))))))
+            (if (j/set-longs env out 0 on ob) (j/narrow-i32 r) 0))))))
+
+  ;; Borrow modal input records only after size and alias checks. No publication until both loans are released.
+  (def- diff-result ((env int) (prev int) (pn i64) (curr int) (cn i64) (nav i64) (active int) (ob int)) -> bool !ffi
+    (let* ((pp (if (fx= pn 0) 0 (j/elements env prev 8)))
+           (ok (if (or (j/pending? env) (and (fx> pn 0) (j/null?ptr pp))) nil
+                 (let* ((cp (if (fx= cn 0) 0 (j/elements env curr 8)))
+                        (good (not (or (j/pending? env) (and (fx> cn 0) (j/null?ptr cp))))))
+                   (if good (ffi-write-i64 ob 16 (s-diff pp pn cp cn nav active ob)) nil)
+                   (j/release-elements env curr cp 8 2)
+                   good))))
+      (j/release-elements env prev pp 8 2)
+      ok))
+
+  ;; Validate count times stride without signed overflow.
+  (def- diff-input? ((env int) (arr int) (n i64)) -> bool !ffi
+    (or (fx= n 0) (fx>= (j/length-of env arr) (fx* n 3))))
+
+  ;; Modal diff returns two result words even when the accepted diff is empty.
+  (def- sdk-diff ((env int) (_cls int) (prev int) (pn i64) (curr int) (cn i64) (nav i64) (active int) (out int)) -> i64 (!ffi !try)
+    (if (or (fx< pn 0) (fx< cn 0) (not (out-ok? env out 2)) (j/same? env out prev) (j/same? env out curr)
+            (j/pending? env) (not (diff-input? env prev pn)) (not (diff-input? env curr cn))) 0
+      (with-frame ob 24
+        (j/zero-words ob 2)
+        (if (and (diff-result env prev pn curr cn nav active ob) (j/set-longs env out 0 2 ob))
+          (j/narrow-i32 (ffi-read-i64 ob 16)) 0))))
+
+  ;; A sniffer follows only forward, in-bounds chunk offsets and never copies a whole image.
+  (def- image-sniff ((env int) (data int) (n i64) (off i64) (k i64) (p int) (ob int)) -> i64 !ffi
+    (if (not (j/get-bytes env data off k p)) 0
+      (let* ((r (s-image p k 0 off n 0 ob)) (next (- 0 r)))
+        (cond ((>= r 0) (if (> r 0) 1 0))
+              ((or (< next 8) (<= next off) (> next (fx- n 8))) 0)
+              (t (image-sniff env data n (j/narrow-i32 next) 8 p ob))))))
+
+  ;; Asset bytes beyond the small copy threshold use a read-only JNI loan.
+  (def- image-data ((env int) (data int) (op i64) (a i64) (b i64) (c i64) (ob int)) -> int !ffi
+    (let ((n (j/length-of env data)))
+      (cond
+        ((fx<= n 0) 0)
+        ((fx<= n 512) (with-frame p 512 (if (j/get-bytes env data 0 n p) (s-image p n op a b c ob) 0)))
+        (t (let* ((p (j/elements env data 1)) (r (if (or (j/pending? env) (j/null?ptr p)) 0 (s-image p n op a b c ob))))
+             (j/release-elements env data p 1 2)
+             r)))))
+
+  ;; Publish dimensions only on success, and do not even read data for scalar image operations.
+  (def- sdk-image ((env int) (_cls int) (data int) (op i64) (a i64) (b i64) (c i64) (out int)) -> i64 (!ffi !try)
+    (let ((on (if (or (fx= op 2) (fx= op 3) (fx= op 5)) 2 0)))
+      (cond
+        ((or (j/pending? env) (not (out-ok? env out on))) 0)
+        ((or (fx= op 1) (fx= op 6)) (j/narrow-i32 (s-image 0 0 op a b c 0)))
+        (t
+         (with-frame ob 16
+           (j/zero-words ob 2)
+           (if (fx= op 0)
+             (let ((n (j/length-of env data)))
+               (if (fx< n 3) 0 (with-frame p 8 (image-sniff env data n 0 (if (fx< n 8) n 8) p ob))))
+             (let ((r (if (or (fx= op 2) (fx= op 3)) (s-image 0 0 op a b c ob) (image-data env data op a b c ob))))
+               (if (and (not (j/pending? env)) (or (fx= on 0) (<= r 0) (j/set-longs env out 0 on ob))) (j/narrow-i32 r) 0))))))))
+
+  ;; Two signed 32-bit quantities packed in C's low/high word order.
+  (def- packed32 ((lo i64) (hi i64)) -> int
+    (u64->i64 (u64-or (j/u32-bits lo) (u64-shl (j/u32-bits hi) 32))))
+
+  ;; Child frame planning is scalar even for negative margins and extreme measures.
+  (def- sdk-frame ((_env int) (_cls int) (x i64) (y i64) (w i64) (h i64) (lx i64) (ly i64) (lw i64) (lh i64)
+                   (mw i64) (mh i64) (bw i64) (bh i64) (flags i64)) -> i64 !ffi
+    (j/narrow-i32 (s-frame x y w h (packed32 lx ly) (packed32 lw lh) (packed32 mw mh) (packed32 bw bh) flags)))
+
+  ;; The single-field ABI carriers below are passed exactly as scalar floats on both supported ABIs. Read their
+  ;; original bits instead of widening through f64, which could quiet a signaling NaN.
+  (def- bits ((p int)) -> i64 !ffi (ffi-read-u32 p 0))
+
+  ;; Decide which Android setters need to run, preserving negative zero and float payloads.
+  (def- sdk-xform ((_env int) (_cls int) (tx int) (ty int) (rot int) (sc int) (cx int) (cy int) (cr int) (sx int) (sy int) (dirty i64))
+                   -> i64 !ffi
+    (j/narrow-i32 (s-apply (bits tx) (bits ty) (bits rot) (bits sc) (bits cx) (bits cy) (bits cr) (bits sx) (bits sy) dirty)))
+
+  ;; The caller sees four or six plan words before optional latch writes. A short output raises in the VM.
+  (def- sdk-compositor ((env int) (_cls int) (st int) (db int) (cx int) (cy int) (cr int) (sx int) (sy int) (flags i64) (out int))
+                        -> i64 (!ffi !try)
+    (if (or (j/null?ptr out) (not (fx= (j/length-of env st) 36)) (j/same? env st out) (j/pending? env)) 0
+      (with-frame p 336
+        (let ((ob (j/at-word p 36)))
+          (j/zero-words ob 6)
+          (if (not (j/get-longs env st 0 36 p)) 0
+            (let ((r (s-compositor p 36 (bits db) (bits cx) (bits cy) (bits cr) (bits sx) (bits sy) flags ob)))
+              (if (and (<= 0 r) (j/i32? r)
+                       (j/set-longs env out 0 (if (= (mod r 2) 1) 6 4) ob)
+                       (or (< (mod r 16) 8) (and (write-part env st p 1 1) (write-part env st p 32 3))))
+                (j/narrow-i32 r) 0)))))))
+
+  ;; Viewport rejections may clear its posted flag. Only the selected op's slice is ever published.
+  (def- sdk-viewport ((env int) (_cls int) (vp int) (op i64) (w i64) (h i64) (flags i64) (db int) (out int)) -> i64 (!ffi !try)
+    (if (or (fx< op 0) (fx> op 3) (not (fx= (j/length-of env vp) 22)) (not (out-ok? env out 8))
+            (j/same? env vp out) (j/pending? env)) -1
+      (with-frame p 240
+        (let ((ob (j/at-word p 22)))
+          (j/zero-words ob 8)
+          (if (not (j/get-longs env vp 0 22 p)) -1
+            (let* ((r (s-viewport p 22 op w h flags (bits db) ob))
+                   (wb (cond ((fx= op 0) 12) ((fx= op 1) 5) ((fx= op 2) 19) (t 21)))
+                   (wn (cond ((fx= op 0) 10) ((fx= op 1) 7) ((fx= op 2) 3) (t 1))))
+              (if (and (write-part env vp p wb wn)
+                       (or (not (and (fx= op 0) (or (= r 1) (= r 3)))) (j/set-longs env out 0 8 ob)))
+                (j/narrow-i32 r) -1)))))))
+
+  ;; Scroll may store a deferred target on -1; only a bad call (-2) leaves the state untouched.
+  (def- sdk-scroll ((env int) (_cls int) (ss int) (op i64) (a int) (b int) (c int) (d int) (e int) (f int)
+                    (g int) (h int) (i int) (db int) (out int)) -> i64 (!ffi !try)
+    (let ((on (cond ((and (fx>= op 3) (fx<= op 5)) 4) ((fx= op 7) 3) (t 0))))
+      (if (or (fx< op 0) (fx> op 7) (not (fx= (j/length-of env ss) 14))
+              (and (fx> on 0) (or (not (out-ok? env out on)) (j/same? env ss out) (j/pending? env)))) -2
+        (with-frame p 144
+          (let ((ob (j/at-word p 14)))
+            (j/zero-words ob 4)
+            (if (not (j/get-longs env ss 0 14 p)) -2
+              (let ((r (if (fx= op 5) (s-window p 14 a b c d e f g h i (bits db) ob)
+                         (s-scroll p 14 op a b c (bits db) ob))))
+                (if (and (not (= r -2)) (j/i32? r) (j/set-longs env ss 0 14 p)
+                         (or (fx= on 0) (not (or (fx= op 5) (= r 1))) (j/set-longs env out 0 on ob)))
+                  (j/narrow-i32 r) -2))))))))
+
+  ;; Bench-only sort: release with commit, then publish the six statistics words.
+  (def- sdk-stats ((env int) (_cls int) (arr int) (n i64) (out int)) -> i64 (!ffi !try)
+    (if (or (fx<= n 0) (fx> n 16777216) (not (out-ok? env out 6)) (j/same? env arr out) (fx< (j/length-of env arr) n)) -1
+      (with-frame ob 48
+        (let* ((p (j/elements env arr 8))
+               (r (if (or (j/pending? env) (j/null?ptr p)) -1 (s-stats p n ob))))
+          (j/release-elements env arr p 8 (if (< r 0) 2 0))
+          (if (and (>= r 0) (not (j/pending? env)) (j/set-longs env out 0 6 ob)) (j/narrow-i32 r) -1)))))
+
+  (export-c "Java_com_alien_touch_sdk_TextMeasureCache_isSimpleLtr" sdk-ltr ((env c-ptr) (cls c-ptr) (s c-ptr)) -> bool)
+  (export-c "Java_com_alien_touch_sdk_TextMeasureCache_chromeRoleId" sdk-role ((env c-ptr) (cls c-ptr) (s c-ptr)) -> i32 :on-error 0)
+  (export-c "Java_com_alien_touch_sdk_TextMeasureCache_scalarOp" sdk-scalar
+    ((env c-ptr) (cls c-ptr) (fn i32) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i64 :on-error 0)
+  (export-c "Java_com_alien_touch_sdk_TextMeasureCache_stateOp" sdk-state
+    ((env c-ptr) (cls c-ptr) (fn i32) (st c-ptr) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (out c-ptr)) -> i32 :on-error -1)
+  (export-c "Java_com_alien_touch_sdk_TextMeasureCache_planOp" sdk-plan
+    ((env c-ptr) (cls c-ptr) (fn i32) (op i32) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (out c-ptr)) -> i32 :on-error 0)
+  (export-c "Java_com_alien_touch_sdk_TextMeasureCache_modalDiff" sdk-diff
+    ((env c-ptr) (cls c-ptr) (prev c-ptr) (pn i32) (curr c-ptr) (cn i32) (nav i32) (root i64) (out c-ptr)) -> i32 :on-error 0)
+  (export-c "Java_com_alien_touch_sdk_TextMeasureCache_imgAssetOp" sdk-image
+    ((env c-ptr) (cls c-ptr) (data c-ptr) (op i32) (a i32) (b i32) (c i32) (out c-ptr)) -> i32 :on-error 0)
+  (export-c "Java_com_alien_touch_sdk_TextMeasureCache_childFramePlan" sdk-frame
+    ((env c-ptr) (cls c-ptr) (x i32) (y i32) (w i32) (h i32) (lx i32) (ly i32) (lw i32) (lh i32) (mw i32) (mh i32) (bw i32) (bh i32) (f i32)) -> i32 :on-error 0)
+  (export-c "Java_com_alien_touch_sdk_TextMeasureCache_xformApply" sdk-xform
+    ((env c-ptr) (cls c-ptr) (tx (c-struct "AmJniFloat" (v f32))) (ty (c-struct "AmJniFloat" (v f32)))
+     (rot (c-struct "AmJniFloat" (v f32))) (sc (c-struct "AmJniFloat" (v f32))) (cx (c-struct "AmJniFloat" (v f32)))
+     (cy (c-struct "AmJniFloat" (v f32))) (cr (c-struct "AmJniFloat" (v f32))) (sx (c-struct "AmJniFloat" (v f32)))
+     (sy (c-struct "AmJniFloat" (v f32))) (dirty i32)) -> i32 :on-error 0)
+  (export-c "Java_com_alien_touch_sdk_TextMeasureCache_compositorPlan" sdk-compositor
+    ((env c-ptr) (cls c-ptr) (st c-ptr) (d (c-struct "AmJniFloat" (v f32))) (cx (c-struct "AmJniFloat" (v f32)))
+     (cy (c-struct "AmJniFloat" (v f32))) (cr (c-struct "AmJniFloat" (v f32))) (sx (c-struct "AmJniFloat" (v f32)))
+     (sy (c-struct "AmJniFloat" (v f32))) (flags i32) (out c-ptr)) -> i32 :on-error 0)
+  (export-c "Java_com_alien_touch_sdk_TextMeasureCache_viewportOp" sdk-viewport
+    ((env c-ptr) (cls c-ptr) (vp c-ptr) (op i32) (w i32) (h i32) (flags i32) (d (c-struct "AmJniFloat" (v f32))) (out c-ptr)) -> i32 :on-error -1)
+  (export-c "Java_com_alien_touch_sdk_TextMeasureCache_scrollHostOp" sdk-scroll
+    ((env c-ptr) (cls c-ptr) (ss c-ptr) (op i32) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64)
+     (db (c-struct "AmJniFloat" (v f32))) (out c-ptr)) -> i32 :on-error -2)
+  (export-c "Java_com_alien_touch_sdk_TextMeasureCache_benchStats" sdk-stats
+    ((env c-ptr) (cls c-ptr) (samples c-ptr) (n i32) (out c-ptr)) -> i32 :on-error -1))

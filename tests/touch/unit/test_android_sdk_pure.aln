@@ -1072,11 +1072,11 @@
            (expect (same-prototypes txt) (cat tgt " C ABI prototypes differ from the reference")))
         (+ skips (if (> abi 0) 1 0))))))
 
-;; Compare the mutation roster to the actual difference between SDK exports and JNI call sites.
+;; Compare the mutation roster to the SDK leaves not imported by the shipped JNI module.
 (def- non-jni ((names (list str)) (jni str)) -> (list str)
   (if (null names) nil
     (let ((rest (non-jni (cdr names) jni)))
-      (if (s/contains jni (cat "am_sdk_s_" (car names) "(")) rest (cons (car names) rest)))))
+      (if (s/contains jni (cat "\"am_sdk_s_" (car names) "\"")) rest (cons (car names) rest)))))
 
 ;; Extract the leaf name from each mutation row.
 (def- fault-names ((rows (list (vec str)))) -> (list str)
@@ -1095,7 +1095,7 @@
 
 ;; Reject duplicate or stale rows, and do not replay faults on a skipped baseline.
 (def- check-faults ((dir str) (names (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((rows (faults/non-jni-faults)) (jni (read-file "ext/touch/android/sdk/gen_sdk_jni.aln"))
+  (let* ((rows (faults/non-jni-faults)) (jni (read-file "ext/touch/android/am_touch_jni_sdk.aln"))
          (want (non-jni names jni)) (got (fault-names rows))
          (a64 (equal (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)) "aarch64")))
     (if (not (and (= (len want) 22) (= (len got) 22) (equal (s/sort-strings want) (s/sort-strings got))))

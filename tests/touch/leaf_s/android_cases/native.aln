@@ -1,18 +1,14 @@
-;;; ELF, generated JNI wrapper, and native C unit and fuzz checks for the Android host leaf. The checks
-;;; live in android_cases/native_mods/: elf_wrapper (ELF64 targets, wrapper and header, AArch64 registers),
+;;; ELF and native C unit and fuzz checks for the Android host leaf. The checks
+;;; live in android_cases/native_mods/: elf_wrapper (ELF64 targets, header, AArch64 registers),
 ;;; unit_wire, unit_models and unit_host (the unit C text), and host (the host C11 runner). This facade
 ;;; keeps the android_cases.native exports callers already use.
 (module android_cases.native
   (import android_cases.native_mods.elf_wrapper :as ew)
   (import android_cases.native_mods.host :as host)
-  (export count-leaf-defs run-wrapper-checks run-targets audit-a64 run-host-checks)
+  (export count-leaf-defs run-targets audit-a64 run-host-checks)
 
   ;; Count `(def am_and_s_` leaf definitions in the module source text.
   (def count-leaf-defs ((text str) (pos i64) (acc i64)) -> i64 (ew/count-leaf-defs text pos acc))
-
-  ;; Audit the emitted header and wrapper text before compiling the wrapper with both JNI headers.
-  (def run-wrapper-checks ((root str) (wd str) (jc str) (hdr str)) -> i64 (!io !exec !fs-ro)
-    (ew/run-wrapper-checks root wd jc hdr))
 
   ;; Compile every target spec with --verify-ir and audit its symbol table.
   (def run-targets ((alien str) (src str) (wd str) (re str) (want i64) (xs (list (vec any)))) -> i64 (!io !fs-ro !exec)

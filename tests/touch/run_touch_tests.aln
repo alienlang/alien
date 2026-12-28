@@ -330,31 +330,23 @@
          (htgt (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
          (leaf-obj (cat dir "/am_jni_leaf_s.o"))
          (sdk-leaf-obj (cat dir "/am_sdk_leaf_s.o"))
-         (sdk-leaf-h (cat dir "/am_sdk_leaf_s.h"))
-         (sdk-jni-c (cat dir "/am_sdk_jni.c"))
+         (bridge (cat dir "/am_touch_jni_bridge.o"))
+         (flags (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"))
          (f0a (+ (run "Android Typed Alien-S JNI leaf compile"
-                  (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
-                        "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-obj))
-                (+ (run "Android SDK Typed Alien-S leaf compile"
-                     (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir" "--allow-fp-simd"
-                           "--emit-header" sdk-leaf-h
-                           "--file" "ext/touch/android/sdk/am_sdk_leaf_s.aln" "--out-obj" sdk-leaf-obj))
-                   (run "Android SDK JNI shim emit"
-                     (list "build/alien-run" "--lib-dir" "lib"
-                           "ext/touch/android/sdk/gen_sdk_jni.aln" sdk-jni-c)))))
+                   (append flags (list "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-obj)))
+                 (run "Android SDK Typed Alien-S leaf compile"
+                   (append flags (list "--allow-fp-simd" "--file" "ext/touch/android/sdk/am_sdk_leaf_s.aln" "--out-obj" sdk-leaf-obj)))))
          (host-obj (cat dir "/am_android_leaf_s.o"))
-         (host-jni-c (cat dir "/am_android_leaf_jni.c"))
-         (f0 (+ f0a (+ (run "Android Typed Alien-S host leaf compile (am_android_leaf_s)"
-                         (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
-                               "--file" "ext/touch/android/am_android_leaf_s.aln" "--out-obj" host-obj))
-                       (run "Android host leaf JNI wrapper emit"
-                         (list "build/alien-run" "--lib-dir" "lib"
-                               "ext/touch/android/gen_android_leaf_jni.aln" host-jni-c)))))
+         (bflags (list "build/alien" "--lib" "--strict-types" "--strict-c-abi" "--caps" "ffi,try"
+                       "--lib-prefix" "am_touch_" "--function-sections" "-Os" "--file" "ext/touch/android/am_touch_jni_bridge.aln"))
+         (f0 (+ f0a (run "Android Typed Alien-S host leaf compile (am_android_leaf_s)"
+                      (append flags (list "--allow-static-mut" "--file" "ext/touch/android/am_android_leaf_s.aln" "--out-obj" host-obj)))
+                   (run "Android JNI bridge compile" (append bflags (list "--target" htgt "--out-obj" bridge)))))
          (jni-common
            (list clang "-shared" "-fPIC" "-std=c11" "-Wall" "-Wextra"
                  "-Werror" "-O2" "-Iext/touch/core" (cat "-I" dir)
                  (cat "-I" java-home "/include") (cat "-I" java-home "/include/linux")
-                 "ext/touch/android/am_jni_bridge.c" host-jni-c sdk-jni-c
+                 "-Wl,-z,nodelete" "ext/touch/android/am_jni_bridge.c" bridge
                  leaf-obj sdk-leaf-obj host-obj))
          (f1 (if (= f0 0) (run "Android DEV JNI compile"
                (append jni-common (append (jni-core-link dir) (list "-pthread" "-o" dev-so)))) 1))
@@ -393,14 +385,16 @@
          (layout-a64 (cat cross-dir "/am_layout_leaf_s_a64.o"))
          (f9 (+ (cross-loop "Android aarch64 PIC cross-compile"
                   "aarch64-linux-android29" "-DALIEN_TOUCH_ANDROID_SHIM" t
-                  (cons "ext/touch/android/am_jni_bridge.c"
-                        (cons host-jni-c (core-srcs))) cross-dir 0 0)
+                  (cons "ext/touch/android/am_jni_bridge.c" (core-srcs)) cross-dir 0 0)
+                (run "Android aarch64 JNI bridge cross-compile"
+                  (append bflags (list "--target" "aarch64-linux-android" "--android-api" "29"
+                                       "--out-obj" (cat cross-dir "/am_touch_jni_bridge.o"))))
                 (run "Android aarch64 Typed Alien-S JNI leaf cross-compile"
                   (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
                         "-O2" "--verify-ir" "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-a64))
                 (run "Android aarch64 Typed Alien-S host leaf cross-compile"
                   (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
-                        "-O2" "--verify-ir" "--file" "ext/touch/android/am_android_leaf_s.aln" "--out-obj" host-a64))
+                        "-O2" "--verify-ir" "--allow-static-mut" "--file" "ext/touch/android/am_android_leaf_s.aln" "--out-obj" host-a64))
                 (run "Android aarch64 animation engine cross-compile"
                   (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" "aarch64-linux-android" "--android-api" "29"
                         "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_abi.als" "--out-obj" anim-a64))
@@ -701,8 +695,8 @@
       "tests/touch/unit/android_sdk/jni_build.aln"
       "tests/touch/unit/android_sdk/guard_cases.als"
       "tests/touch/unit/android_sdk/layout_cases.aln"
-      "tests/touch/unit/android_sdk/jni_forward.als"
-      "tests/touch/unit/android_sdk/jni_probe.als"
+      "tests/touch/unit/android_sdk/am_touch_jni_test_hooks.aln"
+      "tests/touch/unit/android_sdk/jni_probe_state.aln"
       "tests/touch/unit/android_sdk/java_source.aln"
       "tests/touch/unit/android_sdk/java_rows.aln"
       "tests/touch/unit/android_sdk/java_style_syntax.aln"
@@ -749,9 +743,11 @@
       "lib/touch/am_ios_leaf_s.aln"
       "lib/touch/am_jni_leaf_s.aln"
       "ext/touch/android/sdk/am_sdk_leaf_s.aln"
-      "ext/touch/android/sdk/gen_sdk_jni.aln"
+      "ext/touch/android/am_touch_jni_sdk.aln"
       "ext/touch/android/am_android_leaf_s.aln"
-      "ext/touch/android/gen_android_leaf_jni.aln"
+      "ext/touch/android/am_touch_jni_abi.aln"
+      "ext/touch/android/am_touch_jni_host.aln"
+      "ext/touch/android/am_touch_jni_bridge.aln"
       "lib/touch/gen_proto_ids.aln"
       "tests/touch/leaf_s/test_core_leaf_s.aln"
       "tests/touch/leaf_s/test_runtime_leaf_s.aln"
@@ -872,13 +868,11 @@
       "tests/touch/leaf_s/android_cases/packaging.aln"
       "tests/touch/leaf_s/android_cases/jvm.aln"
       "tests/touch/leaf_s/test_android_leaf_s.aln"
-      "tests/touch/leaf_s/android_cases/common.aln"
-      "tests/touch/leaf_s/android_cases/native.aln"
-      "tests/touch/leaf_s/android_cases/packaging.aln"
-      "tests/touch/leaf_s/android_cases/jvm.aln"
+      "tests/touch/leaf_s/android_cases/jni_checks.aln"
+      "tests/touch/leaf_s/android_cases/jni_driver.aln"
+      "tests/touch/leaf_s/android_cases/jni_mock.aln"
       "tests/touch/leaf_s/test_android_reconciler_leaf_s.aln"
       "tests/touch/leaf_s/android_leaf_s_helpers.aln"
-      "tests/touch/leaf_s/android_helpers_mods/direct_pin.aln"
       "tests/touch/leaf_s/android_helpers_mods/leaf_gates.aln"
       "tests/touch/leaf_s/android_helpers_mods/unit_plan.aln"
       "tests/touch/leaf_s/android_helpers_mods/staging.aln"
@@ -2075,7 +2069,7 @@
 
 ;; Shard 9 (private scratch): the SDK JVM owns its build inputs, independent of the Android host shard.
 (def- run-shard-9 () -> i64 (!io !exec)
-  (run-sdk-shard "Android SDK live JVM, sanitizers and exact-exit mutants"
+  (run-sdk-shard "Android SDK live JVM, JNI checker and exact-exit mutants"
     (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch"
           "tests/touch/unit/test_android_sdk_jvm.aln" "--build" "--mutants")))
 

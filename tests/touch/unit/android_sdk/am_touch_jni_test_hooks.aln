@@ -1,0 +1,33 @@
+;;; Test-only crossings and scalar reply fault seam for the actual SDK JNI module.
+(module am_touch_jni_test_hooks
+  (export enter scalar)
+  (extern-c get-probe "am_test_sdk_probe_get" ((i i64)) -> i64)
+  (extern-c put-probe "am_test_sdk_probe_set" ((i i64) (v i64)) -> i64)
+  (extern-c plan "am_sdk_s_scalar_plan" ((op i64) (a i64) (b i64) (d i64)) -> i64)
+
+  ;; Count every crossing, and chrome role lookups separately.
+  (def enter ((role bool)) -> int !ffi
+    (put-probe 0 (+ (get-probe 0) 1))
+    (if role (put-probe 1 (+ (get-probe 1) 1)) 0))
+
+  ;; Inject a reply after the requested number of matching calls, else run the actual leaf.
+  (def scalar ((op int) (a int) (b int) (d i64)) -> int !ffi
+    (if (= op 12) (put-probe 2 (+ (get-probe 2) 1)) 0)
+    (let ((on (get-probe 3)) (arg (get-probe 4)))
+      (if (and (not (= on 0)) (= op (- on 1)) (or (< arg 0) (= b arg)))
+        (let ((skip (get-probe 5)))
+          (put-probe 5 (- skip 1))
+          (if (<= skip 0) (get-probe 6) (plan op a b d)))
+        (plan op a b d))))
+
+  ;; Probe JNI: read crossing counters and configure an injected scalar reply.
+  (def- calls ((_env int) (_cls int)) -> int !ffi (get-probe 0))
+  (def- roles ((_env int) (_cls int)) -> int !ffi (get-probe 1))
+  (def- themes ((_env int) (_cls int)) -> int !ffi (get-probe 2))
+  (def- reject ((_env int) (_cls int) (op int) (arg int) (skip int) (reply int)) -> int !ffi
+    (put-probe 4 arg) (put-probe 5 skip) (put-probe 6 reply) (put-probe 3 (+ op 1)))
+
+  (export-c "Java_com_alien_touch_sdk_SdkLeafJniProbe_calls" calls ((e c-ptr) (c c-ptr)) -> i64)
+  (export-c "Java_com_alien_touch_sdk_SdkLeafJniProbe_roleIdCalls" roles ((e c-ptr) (c c-ptr)) -> i64)
+  (export-c "Java_com_alien_touch_sdk_SdkLeafJniProbe_themeCalls" themes ((e c-ptr) (c c-ptr)) -> i64)
+  (export-c "Java_com_alien_touch_sdk_SdkLeafJniProbe_reject" reject ((e c-ptr) (c c-ptr) (op i64) (a i64) (s i64) (r i64)) -> void))

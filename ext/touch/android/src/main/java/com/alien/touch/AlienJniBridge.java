@@ -1,6 +1,6 @@
 package com.alien.touch;
 
-/** Low-level JNI binding to ext/touch/android/am_jni_bridge.c + am_android_leaf_jni.c (libalien_touch_jni.so, or
+/** Low-level JNI binding to ext/touch/android/am_jni_bridge.c + am_touch_jni_host.aln (libalien_touch_jni.so, or
  * libalientouch.so in an exported AAR). */
 public final class AlienJniBridge {
     public static final int META_STATUS           = 0;

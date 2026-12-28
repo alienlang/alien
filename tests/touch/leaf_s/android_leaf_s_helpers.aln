@@ -1,5 +1,5 @@
-;;; Android Leaf-S test helpers for tool discovery, leaf mutations, the direct-pin JNI harness,
-;;; C unit probes, the staging JVM probe and JNI mutant specs. The AlienTouchHost JVM probes
+;;; Android Leaf-S test helpers for tool discovery, leaf mutations, C unit probes and the staging JVM probe.
+;;; The AlienTouchHost JVM probes
 ;;; and shared fixture emitters are defined under helpers/.
 ;;; Tool discovery, leaf gates and the fixture tables live by topic under
 ;;; tests/touch/leaf_s/android_helpers_mods/; this facade keeps the original module name and exports for callers.
@@ -11,8 +11,8 @@
   (import android_helpers_mods.staging :as staging)
   (import android_helpers_mods.turn_commit :as turn)
   (export find-tool java-home build-leaf-so jni-clean replace-once host-mutant-runs host-probe-java check-leaf-gates check-host-probe
-          unit-c-plan unit-c-plan-fuzz unit-c-overlap unit-c-turn unit-c-commit jvm-probe-staging jni-base-mutants
-          jni-staging-mutants turn-probe-java check-turn-probe check-turn-mutants commit-probe-java check-commit-probe
+          unit-c-plan unit-c-plan-fuzz unit-c-overlap unit-c-turn unit-c-commit jvm-probe-staging
+          turn-probe-java check-turn-probe check-turn-mutants commit-probe-java check-commit-probe
           check-commit-mutants stale-op-probe stale-probe-java check-stale-leaf)
 
   ;; Probe a host binary on PATH.
@@ -23,7 +23,7 @@
   (def java-home () -> str (!fs-ro !exec)
     (gates/java-home))
 
-  ;; Link the generated wrappers + host leaf into dir/libalien_touch_jni.so (the production DSO name); the JNI
+  ;; Link the hosted JNI object and host leaf into dir/libalien_touch_jni.so (the production DSO name); the JNI
   ;; plan leaf is compiled for host target htgt.
   (def build-leaf-so ((cc str) (jh str) (root str) (jc str) (obj str) (dir str) (htgt str) (extra (list str)))
                      -> (tuple i64 str str) (!fs !exec)
@@ -92,7 +92,7 @@
                         (!io !fs !fs-ro !exec)
     (host/check-stale-leaf tl root jc wd cls srcs pdir))
 
-  ;; Host leaf C gates: raw exit-status self-test, unmutated baseline, leaf mutants, and direct-pin harness.
+  ;; Host leaf C gates: raw exit-status self-test, unmutated baseline, and leaf mutants.
   (def check-leaf-gates ((root str) (wd str) (htgt str) (extra (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
     (gates/check-leaf-gates root wd htgt extra))
 
@@ -111,14 +111,6 @@
   ;; LeafJvmProbe Java, column 4 staging on a real JVM (300-op AMBP heap stage + 512-record AMMQ stack).
   (def jvm-probe-staging () -> str
     (staging/jvm-probe-staging))
-
-  ;; Column 4 staging JNI mutants [label needle replacement diag].
-  (def jni-staging-mutants () -> (list (vec str))
-    (staging/jni-staging-mutants))
-
-  ;; Region-copy, trailing-check, jint-range and alias JNI mutants [label needle replacement diag].
-  (def jni-base-mutants () -> (list (vec str))
-    (staging/jni-base-mutants))
 
   ;; Host leaf unit C, turn state machine: pre-port reference, vectors, and 1,000,000-case differential.
   (def unit-c-turn () -> str

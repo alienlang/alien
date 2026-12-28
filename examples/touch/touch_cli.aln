@@ -398,12 +398,15 @@
        "<intent-filter><action android:name=\"android.intent.action.MAIN\"/><category android:name=\"android.intent.category.LAUNCHER\"/></intent-filter>"
        "</activity></application></manifest>"))
 
-;; Compile the hidden Java-host Typed Alien-S leaf and emit the C11 JNI wrappers behind AlienJniBridge.nativeLeaf*,
-;; so every Android DSO links both and no leaf-backed Java call can throw UnsatisfiedLinkError.
-(def- android-host-leaf ((alien str) (alien-run str) (obj str) (jni-c str)) -> bool (!io !exec)
-  (and (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
-                  "-O2" "--verify-ir" "--file" "ext/touch/android/am_android_leaf_s.aln" "--out-obj" obj))
-       (run (list alien-run "--lib-dir" "lib" "ext/touch/android/gen_android_leaf_jni.aln" jni-c))))
+;; Compile the host leaf and the JNI object. Studio ships just the Java host; APKs also ship the SDK entry points.
+(def- android-host-leaf ((alien str) (obj str) (bridge str) (sdk bool)) -> bool (!io !exec)
+  (let ((target (list "--target" "aarch64-linux-android" "--android-api" "29")))
+    (and (run (append (list alien "--alien-s" "--hidden") target
+                    (list "-O2" "--verify-ir" "--allow-static-mut" "--file" "ext/touch/android/am_android_leaf_s.aln" "--out-obj" obj)))
+         (run (append (list alien "--lib" "--strict-types" "--strict-c-abi" "--caps" "ffi,try" "--lib-prefix" "am_touch_"
+                            "--function-sections" "-Os") target
+                    (list "--file" (if sdk "ext/touch/android/am_touch_jni_bridge.aln" "ext/touch/android/am_touch_jni_host.aln")
+                          "--out-obj" bridge))))))
 
 ;; Version script that exports only the JNI names ART binds, plus the AOT registry entry point when the
 ;; library carries it. Everything else stays local, which is what lets --gc-sections drop unreachable core
@@ -447,10 +450,8 @@
          (c (cat dir "/apk-aot.c"))
          (leaf-o (cat dir "/am_jni_leaf_s.o"))
          (sdk-o (cat dir "/am_sdk_leaf_s.o"))
-         (sdk-h (cat dir "/am_sdk_leaf_s.h"))
-         (sdk-c (cat dir "/am_sdk_jni.c"))
          (host-o (cat dir "/am_android_leaf_s.o"))
-         (host-c (cat dir "/am_android_leaf_jni.c"))
+         (bridge (cat dir "/am_touch_jni_bridge.o"))
          (core-o (cat dir "/am_core_leaf_s.o"))
          (aot-o (cat dir "/am_core_aot_leaf_s.o"))
          (anim-o (cat dir "/am_anim_abi.o"))
@@ -461,7 +462,6 @@
          (rl-o (cat dir "/am_core_reload_leaf_s.o"))
          (delta-o (cat dir "/am_reload_leaf_s.o"))
          (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
-         (alien-run (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
          (jni-map (cat dir "/alien_touch_jni.map"))
          (_map (write-file jni-map (android-jni-map t)))
          (ok-leaf
@@ -469,11 +469,9 @@
                            "--android-api" "29" "-Os" "--verify-ir"
                            "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-o))
                 (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
-                           "--android-api" "29" "-O2" "--verify-ir" "--allow-fp-simd" "--emit-header" sdk-h
+                           "--android-api" "29" "-O2" "--verify-ir" "--allow-fp-simd"
                            "--file" "ext/touch/android/sdk/am_sdk_leaf_s.aln" "--out-obj" sdk-o))
-                (run (list alien-run "--lib-dir" "lib"
-                           "ext/touch/android/sdk/gen_sdk_jni.aln" sdk-c))
-                (android-host-leaf alien alien-run host-o host-c)
+                (android-host-leaf alien host-o bridge t)
                 (pack-leaves alien dir ".o" (list "--target" "aarch64-linux-android" "--android-api" "29")
                              (append (pack-common-leaves)
                                      (list (vec "ext/touch/core/am_vm_leaf_s.aln" "am_vm_leaf_s" nil))))
@@ -488,10 +486,10 @@
            (append (list cc "-shared" "-fPIC" "-mno-outline-atomics" "-Wl,-z,max-page-size=16384"
                          "-Wl,--no-undefined" "-ffunction-sections" "-fdata-sections"
                          "-fvisibility=hidden" "-fno-ident" "-Wl,--gc-sections" "-Wl,--as-needed"
-                         "-Wl,--build-id=sha1" "-Wl,-soname,libalien_touch_jni.so"
+                         "-Wl,--build-id=sha1" "-Wl,-z,nodelete" "-Wl,-soname,libalien_touch_jni.so"
                          (cat "-Wl,--version-script=" jni-map) (cat "-I" dir))
                    (cflags release) (pack-core-sources)
-                   (list "ext/touch/android/am_jni_bridge.c" sdk-c host-c
+                   (list "ext/touch/android/am_jni_bridge.c" bridge
                          leaf-o sdk-o host-o core-o aot-o anim-o layout-o rec-o codec-o vm-o "-o" lib))))
     (cond
       ((not ok-leaf) nil)
@@ -1933,47 +1931,50 @@
                               "  implementation 'androidx.compose.runtime:runtime:1.7.0'\n"
                               "  implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.8.4'\n"
                               "  implementation 'androidx.savedstate:savedstate-ktx:1.2.1'\n}\n"))
-                 (mf "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" />\n")
-                 (c-srcs (cat (cmake-c-basenames c-files nil) " am_android_leaf_jni.c"))
-                 (host-o (cat and-dir "/src/main/jni/alien_touch_runtime/am_android_leaf_s_android_arm64.o"))
-                 (host-c (cat dir "/am_android_leaf_jni.c"))
-                 (leaf-o (cat and-dir "/src/main/jni/alien_touch_runtime/am_jni_leaf_s_android_arm64.o"))
-                 (rt-dir (cat and-dir "/src/main/jni/alien_touch_runtime"))
-                 (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
-                 (alien-run (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
-                 (platform (list "--target" "aarch64-linux-android" "--android-api" "29"))
-                 (ok-leaf (and (run (append (list alien "--alien-s" "--hidden") platform
-                                      (list "-Os" "--verify-ir" "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-o)))
-                               (android-host-leaf alien alien-run host-o host-c)
-                               (safe-copy-file host-c (cat cpp-dir "/am_android_leaf_jni.c"))
-                               (pack-leaves alien rt-dir "_android_arm64.o" platform (pack-common-leaves))))
-                 (cm (cat "cmake_minimum_required(VERSION 3.22)\nproject(alientouch_" slug " C)\n"
-                          "if(DEFINED CMAKE_ANDROID_ARCH_ABI AND NOT \"${CMAKE_ANDROID_ARCH_ABI}\" STREQUAL \"\")\n"
-                          "  set(ALIENTOUCH_ABI \"${CMAKE_ANDROID_ARCH_ABI}\")\nelse()\n"
-                          "  set(ALIENTOUCH_ABI \"${ANDROID_ABI}\")\nendif()\n"
-                          "if(NOT ALIENTOUCH_ABI STREQUAL \"arm64-v8a\")\n"
-                          "  message(FATAL_ERROR \"alientouch requires arm64-v8a (its objects are arm64); got '${ALIENTOUCH_ABI}'\")\n"
-                          "endif()\n"
-                          "add_library(alientouch SHARED " c-srcs ")\n"
-                          "target_compile_definitions(alientouch PRIVATE ALIEN_TOUCH_RELEASE ALIEN_TOUCH_AOT_ONLY "
-                          "ALIEN_TOUCH_ANDROID_EMBED_AOT)\n"
-                          "target_compile_options(alientouch PRIVATE -Os -ffunction-sections -fdata-sections "
-                          "-mno-outline-atomics -fvisibility=hidden -fno-ident)\n"
-                          "target_link_options(alientouch PRIVATE -Wl,--gc-sections -Wl,--as-needed "
-                          "-Wl,--build-id=sha1 -Wl,-z,max-page-size=16384 "
-                          "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/alientouch.map)\n"
-                          "set_target_properties(alientouch PROPERTIES LINK_DEPENDS "
-                          "${CMAKE_CURRENT_SOURCE_DIR}/alientouch.map)\n"
-                          "target_link_libraries(alientouch ${CMAKE_CURRENT_SOURCE_DIR}/../../../Artifacts/" slug "_android_arm64.o "
-                          "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_jni_leaf_s_android_arm64.o "
-                          "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_android_leaf_s_android_arm64.o "
-                          "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_core_leaf_s_android_arm64.o "
-                          "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_anim_abi_android_arm64.o "
-                          "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_layout_leaf_s_android_arm64.o "
-                          "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_reconcile_leaf_s_android_arm64.o "
-                          "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_codec_leaf_s_android_arm64.o "
-                          "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_core_aot_leaf_s_android_arm64.o log)\n"))
-                 (final-o (cat art-dir "/" slug "_android_arm64.o")))
+                  (mf "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" />\n")
+                  (c-srcs (cmake-c-basenames c-files nil))
+                  (host-o (cat and-dir "/src/main/jni/alien_touch_runtime/am_android_leaf_s_android_arm64.o"))
+                  (bridge-o (cat and-dir "/src/main/jni/alien_touch_runtime/am_touch_jni_host_android_arm64.o"))
+                  (leaf-o (cat and-dir "/src/main/jni/alien_touch_runtime/am_jni_leaf_s_android_arm64.o"))
+                  (rt-dir (cat and-dir "/src/main/jni/alien_touch_runtime"))
+                  (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
+                  (platform (list "--target" "aarch64-linux-android" "--android-api" "29"))
+                  (ok-leaf
+                    (and
+                      (run (append (list alien "--alien-s" "--hidden") platform
+                             (list "-Os" "--verify-ir" "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-o)))
+                      (not (sh/symlink-p bridge-o))
+                      (not (sh/dir-p bridge-o))
+                      (android-host-leaf alien host-o bridge-o nil)
+                      (pack-leaves alien rt-dir "_android_arm64.o" platform (pack-common-leaves))))
+                  (cm (cat "cmake_minimum_required(VERSION 3.22)\nproject(alientouch_" slug " C)\n"
+                           "if(DEFINED CMAKE_ANDROID_ARCH_ABI AND NOT \"${CMAKE_ANDROID_ARCH_ABI}\" STREQUAL \"\")\n"
+                           "  set(ALIENTOUCH_ABI \"${CMAKE_ANDROID_ARCH_ABI}\")\nelse()\n"
+                           "  set(ALIENTOUCH_ABI \"${ANDROID_ABI}\")\nendif()\n"
+                           "if(NOT ALIENTOUCH_ABI STREQUAL \"arm64-v8a\")\n"
+                           "  message(FATAL_ERROR \"alientouch requires arm64-v8a (its objects are arm64); got '${ALIENTOUCH_ABI}'\")\n"
+                           "endif()\n"
+                           "add_library(alientouch SHARED " c-srcs ")\n"
+                           "target_compile_definitions(alientouch PRIVATE ALIEN_TOUCH_RELEASE ALIEN_TOUCH_AOT_ONLY "
+                           "ALIEN_TOUCH_ANDROID_EMBED_AOT)\n"
+                           "target_compile_options(alientouch PRIVATE -Os -ffunction-sections -fdata-sections "
+                           "-mno-outline-atomics -fvisibility=hidden -fno-ident)\n"
+                           "target_link_options(alientouch PRIVATE -Wl,--gc-sections -Wl,--as-needed "
+                           "-Wl,--build-id=sha1 -Wl,-z,max-page-size=16384 -Wl,-z,nodelete "
+                           "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/alientouch.map)\n"
+                           "set_target_properties(alientouch PROPERTIES LINK_DEPENDS "
+                           "${CMAKE_CURRENT_SOURCE_DIR}/alientouch.map)\n"
+                           "target_link_libraries(alientouch ${CMAKE_CURRENT_SOURCE_DIR}/../../../Artifacts/" slug "_android_arm64.o "
+                           "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_jni_leaf_s_android_arm64.o "
+                           "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_android_leaf_s_android_arm64.o "
+                           "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_touch_jni_host_android_arm64.o "
+                           "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_core_leaf_s_android_arm64.o "
+                           "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_anim_abi_android_arm64.o "
+                           "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_layout_leaf_s_android_arm64.o "
+                           "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_reconcile_leaf_s_android_arm64.o "
+                           "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_codec_leaf_s_android_arm64.o "
+                           "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_core_aot_leaf_s_android_arm64.o log)\n"))
+                  (final-o (cat art-dir "/" slug "_android_arm64.o")))
              (cond
                ((not ok-leaf) (fail "pack android: failed to compile runtime leaves or JNI wrappers"))
                ((or (sh/symlink-p final-o) (sh/dir-p final-o)

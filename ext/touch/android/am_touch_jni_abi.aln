@@ -1,0 +1,129 @@
+;;; JNI 1.6 table operations shared by the Touch host and SDK adapters (64-bit little-endian targets).
+(module am_touch_jni_abi
+  (export pending? null?ptr length-of length-clean same? both-refs? array-is? drop-local new-longs elements release-elements
+          get-bytes set-bytes get-longs set-longs string-length string-region string-chars release-string
+          at-word i32? u32-bits narrow-i32 zero-words)
+
+  ;; JNIEnv* points to a pointer to the JNI function table. Slots are from the JNI specification.
+  (def- slot ((env int) (index i64)) -> int !ffi
+    (ffi-read-ptr (ffi-read-ptr env 0) (fx* index 8)))
+
+  ;; JNI boolean is an unsigned byte.
+  (def pending? ((env int)) -> bool !ffi
+    (not (fx= 0 (call-c-fn (c-fn (c-ptr) -> u8) (slot env 228) env))))
+
+  ;; A JNI reference or native pointer is absent.
+  (def null?ptr ((p int)) -> bool !ffi (ffi-ptr-null? p))
+
+  ;; Host dispatch has already checked pending, so absent operands need no JNI call.
+  (def length-clean ((env int) (arr int)) -> i64 !ffi
+    (if (null?ptr arr) 0
+      (let ((n (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (slot env 171) env arr)))
+        (if (pending? env) -1 n))))
+
+  ;; Guard callers that have not yet checked the incoming exception state.
+  (def length-of ((env int) (arr int)) -> i64 !ffi
+    (if (pending? env) -1 (length-clean env arr)))
+
+  ;; A non-null pair needs an identity check; absent operands need no JNI call.
+  (def both-refs? ((a int) (b int)) -> bool !ffi (and (not (null?ptr a)) (not (null?ptr b))))
+
+  ;; IsSameObject compares JVM identity, not native handle addresses.
+  (def same? ((env int) (a int) (b int)) -> bool !ffi
+    (and (both-refs? a b)
+         (not (fx= 0 (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> u8) (slot env 24) env a b)))))
+
+  ;; Local references do not outlive the call or retain a VM/class loader.
+  (def drop-local ((env int) (ref int)) -> bool !ffi
+    (if (null?ptr ref) nil (call-c-fn (c-fn (c-ptr c-ptr) -> void) (slot env 23) env ref))
+    nil)
+
+  (extern-c array-class-load "am_and_s_array_class_load" ((kind i64)) -> c-ptr)
+  (extern-c array-class-publish "am_and_s_array_class_publish" ((kind i64) (ref c-ptr)) -> c-ptr)
+
+  ;; Bootstrap primitive arrays live for the life of the VM. Delete unpublished globals on failure or a lost race.
+  (def- init-array-class ((env int) (kind i64) (name str)) -> int !ffi
+    (let* ((cls (call-c-fn (c-fn (c-ptr c-str) -> c-ptr) (slot env 6) env name))
+           (ref (if (and (not (pending? env)) (not (null?ptr cls)))
+                  (call-c-fn (c-fn (c-ptr c-ptr) -> c-ptr) (slot env 21) env cls) 0))
+           (failed (pending? env))
+           (old (if (and (not failed) (not (null?ptr ref))) (array-class-publish kind ref) 0)))
+      (drop-local env cls)
+      (if (and (not (null?ptr ref)) (or failed (not (null?ptr old))))
+        (call-c-fn (c-fn (c-ptr c-ptr) -> void) (slot env 22) env ref) nil)
+      (cond (failed 0) ((null?ptr old) ref) (t old))))
+
+  ;; The caller has checked pending. Resolve lazily per kind and validate before any array access.
+  (def array-is? ((env int) (arr int) (kind i64)) -> bool !ffi
+    (let* ((cached (array-class-load kind))
+           (cls (if (null?ptr cached) (init-array-class env kind (cond ((fx= kind 49) "[B") ((fx= kind 50) "[J") (t "[C"))) cached)))
+      (and (not (null?ptr cls))
+           (not (fx= 0 (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> u8) (slot env 32) env arr cls)))
+           (not (pending? env)))))
+
+  ;; A large transactional host stage uses a temporary JVM long array.
+  (def new-longs ((env int) (n i64)) -> int !ffi
+    (call-c-fn (c-fn (c-ptr i32) -> c-ptr) (slot env 180) env n))
+
+  ;; Ordinary elements can be held across other calls, unlike critical array pins.
+  (def elements ((env int) (arr int) (esz i64)) -> int !ffi
+    (let ((index (cond ((fx= esz 1) 184) ((fx= esz 2) 185) (t 188))))
+      (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> c-ptr) (slot env index) env arr 0)))
+
+  ;; Release even when the VM is already handling an exception.
+  (def release-elements ((env int) (arr int) (p int) (esz i64) (mode i64)) -> bool !ffi
+    (if (null?ptr p) nil
+      (let ((index (cond ((fx= esz 1) 192) ((fx= esz 2) 193) (t 196))))
+        (call-c-fn (c-fn (c-ptr c-ptr c-ptr i32) -> void) (slot env index) env arr p mode)))
+    nil)
+
+  ;; Every JNI region transfer is followed immediately by ExceptionCheck.
+  (def- region ((env int) (index i64) (arr int) (off i64) (n i64) (p int)) -> bool !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr i32 i32 c-ptr) -> void) (slot env index) env arr off n p)
+    (not (pending? env)))
+
+  ;; Copy only the requested Java byte range.
+  (def get-bytes ((env int) (arr int) (off i64) (n i64) (p int)) -> bool !ffi (region env 200 arr off n p))
+  ;; Publish only the requested Java byte range.
+  (def set-bytes ((env int) (arr int) (off i64) (n i64) (p int)) -> bool !ffi (region env 208 arr off n p))
+  ;; Copy only the requested Java long range.
+  (def get-longs ((env int) (arr int) (off i64) (n i64) (p int)) -> bool !ffi (region env 204 arr off n p))
+  ;; Publish only the requested Java long range.
+  (def set-longs ((env int) (arr int) (off i64) (n i64) (p int)) -> bool !ffi (region env 212 arr off n p))
+
+  ;; Copy a bounded UTF-16 region without pinning the string.
+  (def string-region ((env int) (s int) (off i64) (n i64) (p int)) -> bool !ffi (region env 220 s off n p))
+
+  ;; Count UTF-16 code units or modified UTF-8 bytes; a pending exception wins.
+  (def string-length ((env int) (s int) (utf bool)) -> i64 !ffi
+    (let ((n (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (slot env (if utf 168 164)) env s)))
+      (if (pending? env) -1 n)))
+
+  ;; Borrow UTF-16 code units or modified UTF-8 bytes for a single leaf call.
+  (def string-chars ((env int) (s int) (utf bool)) -> int !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> c-ptr) (slot env (if utf 169 165)) env s 0))
+
+  ;; End the string loan, including on a pending exception.
+  (def release-string ((env int) (s int) (p int) (utf bool)) -> bool !ffi
+    (if (null?ptr p) nil
+      (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> void) (slot env (if utf 170 166)) env s p))
+    nil)
+
+  ;; Address of a word inside native scratch storage.
+  (def at-word ((p int) (i i64)) -> int !ffi (ffi-ptr-add p (fx* i 8)))
+
+  ;; A full-width leaf result fits a Java int without truncation.
+  (def i32? ((r int)) -> bool (and (<= -2147483648 r) (<= r 2147483647)))
+
+  ;; Interpret the low 32 bits of a signed JNI word as unsigned (e.g. density bits).
+  (def u32-bits ((r int)) -> i64
+    (let ((u (u64-and (u64+ r 0) 4294967295))) (if (fixnump u) (fx+ u 0) 0)))
+
+  ;; Reinterpret the low word as signed, as a JNI jint result expects.
+  (def narrow-i32 ((r int)) -> i64
+    (let ((u (u32-bits r))) (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Only scratch that a leaf may read before writing is initialized.
+  (def zero-words ((p int) (n i64)) -> bool !ffi
+    (if (fx> n 0) (ffi-memset p 0 (fx* n 8)) nil)
+    nil))

@@ -1492,7 +1492,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             int ap = TextMeasureCache.alphaPlan(rec.state, targetA, v.getAlpha(),
                 (rec.alphaEndAction != null ? 1 : 0) | (AndroidViewChromeStyle.animatorsEnabled(v) ? 2 : 0),
                 rec.dirtyFlags, propOut);
-            // Alpha plan: 1 cancel, 2 set, 4 animate, ap >>> 3 gives the new dirty flags.
+            if (ap < 0) return; // JNI thread attach failed.
             if ((ap & 1) != 0) AndroidViewChromeStyle.cancelAlphaAnimation(rec);
             if (nodes.get(id) != rec || rec.view != v) return;
             if ((ap & 2) != 0) v.setAlpha(targetA);

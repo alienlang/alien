@@ -13,7 +13,7 @@
     (if (null ps) nil (cons (sh/path-join root (car ps)) (join-paths root (cdr ps)))))
 
   ;; Compile core leaves once into `wd` for host target (dev reload leaf for non-release links, Android host leaf
-  ;; and its generated JNI wrapper C, which the link line compiles in place) plus the animation engine and layout leaf.
+  ;; and its hosted JNI object) plus the animation engine and layout leaf.
   ;; Also builds `am_vm_leaf_s_host.o`, which only non-AOT-only links add (see `check-one-so`).
   (def- ensure-core-leaves ((root str) (wd str)) -> (list str) (!io !exec !fs-ro)
     (let ((co (sh/path-join wd "am_core_leaf_s_host.o"))
@@ -26,7 +26,7 @@
           (delta (sh/path-join wd "am_reload_leaf_s_host.o"))
           (vo (sh/path-join wd "am_vm_leaf_s_host.o"))
           (ho (sh/path-join wd "am_android_leaf_s_host.o"))
-          (jc (sh/path-join wd "am_android_leaf_jni.c"))
+          (jc (sh/path-join wd "am_touch_jni_host.o"))
           (alien (sh/path-join root "build/alien"))
           (tgt (host-target)))
       (if (sh/file-p co) nil
@@ -71,13 +71,14 @@
           (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] VM leaf build:\n" (at r 2))) nil)))
       (if (sh/file-p ho) nil
         (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                    "--file" (sh/path-join root "ext/touch/android/am_android_leaf_s.aln")
+                                    "--allow-static-mut" "--file" (sh/path-join root "ext/touch/android/am_android_leaf_s.aln")
                                     "--out-obj" ho) "")))
           (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] Android host leaf build:\n" (at r 2))) nil)))
       (if (sh/file-p jc) nil
-        (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
-                                    (sh/path-join root "ext/touch/android/gen_android_leaf_jni.aln") jc) "")))
-          (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] Android host leaf JNI wrapper emit:\n" (at r 2))) nil)))
+        (let ((r (sh/exec-cmd (list alien "--no-macro-cache" "--no-stdlib-cache" "--lib" "--strict-types" "--strict-c-abi"
+                                    "--caps" "ffi,try" "--lib-prefix" "am_touch_" "--function-sections" "-Os" "--target" tgt
+                                    "--file" (sh/path-join root "ext/touch/android/am_touch_jni_host.aln") "--out-obj" jc) "")))
+          (if (not (fx= (at r 0) 0)) (error (cat "Android host leaf JNI object:\n" (at r 2))) nil)))
       (list co ao no codec yo rec ro delta ho jc)))
 
   ;; Mirror the Android SDK CMake project: release links drop the dev-only reload leaves, AOT-only also am_reload.c.
@@ -106,7 +107,7 @@
                        "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
            (cpaths (join-paths root (if aot (drop-suffix core "/am_reload.c") core)))
            (cmd (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror"
-                              "-DALIEN_TOUCH_ANDROID_SHIM" (cat "-I" root "/ext/touch/android")
+                              "-pthread" "-Wl,-z,nodelete" "-DALIEN_TOUCH_ANDROID_SHIM" (cat "-I" root "/ext/touch/android")
                               (cat "-I" (sh/path-join root "ext/touch/core")))
                         (append extra (cons (sh/path-join root "ext/touch/android/am_jni_bridge.c")
                                             (append cpaths (cons obj (append core-os

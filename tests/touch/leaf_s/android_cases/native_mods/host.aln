@@ -47,8 +47,7 @@
     (let* ((inc (cat root "/ext/touch/android")) (hdr (cat wd "/bridge_emit.h")) (obj (cat wd "/bridge.o"))
            (src (read-file (cat root "/lib/touch/am_jni_leaf_s.aln"))) (leaf (cat wd "/bridge.aln"))
            (csrc (read-file (cat inc "/am_jni_bridge.c"))) (cfile (cat wd "/am_jni_bridge.c"))
-           (host (read-file (cat wd "/am_android_leaf_jni.c"))) (host-file (cat wd "/host_probe.c"))
-           (_host (write-file host-file host)) (killed "leaf mutant killed: JNI bridge")
+           (killed "leaf mutant killed: JNI bridge")
            (cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--verify-ir" "--target" htgt "-O2"
                       "--emit-header" hdr "--file" leaf "--out-obj" obj))
            (probe (cat wd "/bridge_probe.c")) (_ (write-file probe (bridge/bridge-plan-c)))
@@ -58,8 +57,6 @@
       (chain-zero!
         (bridge/bridge-plan-runs cmd link wd leaf src killed (list (vec "baseline" "" "0")))
         (check-header-parity (cat inc "/am_jni_leaf_s.h") hdr)
-        (bridge/bridge-plan-runs cmd link wd host-file host "JNI wrapper mutant killed: pending exception"
-                                 (bridge/wrapper-mutants))
         (bridge/bridge-plan-runs cmd link wd cfile csrc "JNI bridge mutant killed:" (bridge/bridge-guard-mutants))
         (bridge/bridge-plan-runs cmd link wd leaf src killed (bridge/bridge-plan-mutants)))))
 
