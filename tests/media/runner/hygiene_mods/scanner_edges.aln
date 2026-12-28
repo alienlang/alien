@@ -14,6 +14,32 @@
   (def rep-body-lines ((n i64) (acc str)) -> str
     (if (fx<= n 0) acc (rep-body-lines (fx- n 1) (cat acc "\n  1"))))
 
+  ;; True iff the scanner reports a definition over 150 lines in head, then n body lines, then tail.
+  (def- flags? ((head str) (n i64) (tail str)) -> bool
+    (fx> (len (longest-def-src (cat head (rep-body-lines n "") tail))) 0))
+
+  ;; Pins "#\" to Alien's reader, which has no character literals: "#" and "\" are ordinary atom bytes, so a quote, paren, or
+  ;; semicolon after them keeps its usual meaning. Also covers 150- and 151-line definitions left open at end of file.
+  (def- hash-eof-selftest () -> str
+    (cond
+      ((not (and (fx= (length (parse-lisp "(a #\\) b")) 2) (fx= (length (parse-lisp "(a #\\() b)")) 1)
+                 (fx= (length (parse-lisp "(a #\\\")\" b) c")) 2) (fx= (length (parse-lisp "(a #\\;)\n b)")) 1)
+                 (fx= (length (parse-lisp "(a #\\\\) b")) 2) (fx= (length (parse-lisp "(a #\\|) b")) 2)))
+       "scanner self-test failed: the reader's \"#\\\" rules changed, so longest-def-scan must follow")
+      ((not (and (flags? "(def big () #\\\")\"" 149 "\n)") (flags? "(def big () #\\()" 149 "\n)")
+                 (flags? "(def big () #\\;)" 149 "\n)") (flags? "(def big () #\\\\" 149 "\n)")
+                 (flags? "(def ok () #\\)\n(def big ()" 149 "\n)") (flags? "'#\\\"a\" (def big ()" 149 "\n)")))
+       "scanner self-test failed: \"#\\\" hid a 151-line def")
+      ((or (flags? "(def ok () #\\\")\"" 148 "\n)") (flags? "(def ok () #\\()" 148 "\n)")
+           (flags? "(def ok () #\\;)" 148 "\n)") (flags? "(def ok () #\\\\" 148 "\n)")
+           (flags? "(def ok () #\\)" 160 "") (flags? "(def ok () #\\\\)" 160 "") (flags? "(def ok () #\\|)" 160 "")
+           (flags? "(x #\\\"\n(def no ()" 160 "\n)\")"))
+       "scanner self-test failed: false positive on a 150-line or closed def with \"#\\\"")
+      ((not (and (flags? "(def big ()" 150 "") (flags? "(def big ()" 150 "\n")))
+       "scanner self-test failed: missed an unclosed 151-line def at end of file")
+      ((flags? "(def ok ()" 149 "") "scanner self-test failed: flagged an unclosed 150-line def at end of file")
+      (t "")))
+
   ;; Extra edge-case fixtures for longest-def-src (empty comment/bar, unmatched paren, CR, escaped bar, multiline str).
   (def size-caps-scanner-selftest-b ((pad str)) -> str
     (let* ((s-ecmt (cat ";\n(def big ()\n" pad "\n)"))
@@ -48,5 +74,5 @@
                    (fx= (len (longest-def-src "(def")) 0) (fx= (len (longest-def-src "(|")) 0)
                    (fx= (len (longest-def-src "(|def")) 0) (fx= (len (longest-def-src "(|de\\")) 0)))
          "scanner self-test failed: kw-at?/bar-kw-match? end-of-buffer bounds check failed")
-        (t ""))))
+        (t (hash-eof-selftest)))))
 )
