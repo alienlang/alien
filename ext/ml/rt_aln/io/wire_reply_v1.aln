@@ -42,7 +42,7 @@
   (import cpu.rt_iface :as rt)
   (import io.gguf :as gguf)
   (import io.wire_codec :as wire)
-  (import ml.safetensors :as st)
+  (import common_util :as cu)
   (import str :as s)
   (import macros :as m)
   (export format-v1-reply format-v1-ok format-v1-err map-legacy-err-code sanitize-v1-token parse-v1-reply-line
@@ -234,6 +234,10 @@
   (def- push-map ((a Acc) (m (map any any)) (keys (list any))) -> Acc
     (if (or (null keys) (not (fx= (acc-why a) 0))) a (push-map (push-field a (car keys) (get m (car keys))) m (cdr keys))))
 
+  ;; Formats GGUF dimensions for V1: "s" for a scalar, otherwise decimal dimensions joined by "x".
+  (def- shape-spec ((dims (list i64))) -> str
+    (if (null dims) "s" (string-join (cu/join-ints-loop dims nil) "x")))
+
   ;; Tokens of a value at the top level of a reply.
   (def- value-acc ((v any)) -> Acc
     (cond
@@ -243,7 +247,7 @@
        (push (push-field (push-field (push-field (empty-acc) "name" (gguf/gguftensor-name v))
                                      "type" (gguf/gguftensor-type v))
                          "offset" (gguf/gguftensor-offset v))
-             (cat "nbytes=" (str (gguf/gguftensor-nbytes v)) " dims=" (st/st-shape-spec (gguf/gguftensor-dims v)))))
+             (cat "nbytes=" (str (gguf/gguftensor-nbytes v)) " dims=" (shape-spec (gguf/gguftensor-dims v)))))
       ((gguf-meta? v)
        (push-field (push-field (empty-acc) "type" (gguf/ggufmeta-type v)) "value" (gguf/ggufmeta-value v)))
       (t (push-single (empty-acc) v))))
