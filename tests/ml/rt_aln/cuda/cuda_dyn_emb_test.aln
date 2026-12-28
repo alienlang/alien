@@ -1,0 +1,550 @@
+;;; Runner: alien-run
+;;; Native strict mock and bit-level CPU parity checks for the DYN_EMB runtime.
+(import cuda_dyn_emb :as rt)
+(import cuda_dyn_emb_driver :as d)
+(import cuda_dyn_emb_table :as tde)
+(import cuda_dyn_emb_math :as dm)
+(import cuda_dyn_emb_wire :as w)
+(import str :as s)
+
+;; A driver call must match the next expected operation and every exact argument.
+;; Capture observations are tracked independently from driver commands.
+(struct Call (op sym) (args list) (status int) (value any))
+(struct Mock (todo (list Call)) (seen list) (probes (list int)) (capture int) (probe-status int))
+
+(impl (d/Driver Mock)
+  (def capture-state ((m Mock) (stream int)) -> (pair Mock (pair int bool))
+    (if (not (d/handle? stream)) (error "strict mock: capture probe with invalid stream")
+      (cons (mock-with-probes m (cons stream (mock-probes m))) (cons (mock-probe-status m) (= stream (mock-capture m))))))
+  (def driver-call! ((m Mock) (op sym) (args list)) -> (pair Mock (pair int any))
+    (let ((todo (mock-todo m)))
+      (if (null todo) (error (cat "strict mock: unexpected command " (str op)))
+        (let ((e (car todo)))
+          (if (and (eq op (call-op e)) (equal args (call-args e)))
+            (cons (mock-with-seen (mock-with-todo m (cdr todo)) (cons op (mock-seen m))) (cons (call-status e) (call-value e)))
+            (error (cat "strict mock: got " (str (list op args)) ", expected " (str (list (call-op e) (call-args e)))))))))))
+
+;; Print every semantic assertion; a mutation kill requires a named failure.
+(def check ((name str) (yes bool)) -> bool !io
+  (if yes (progn (print (cat "[OK] " name)) t) (progn (print (cat "[FAIL] " name)) (error name))))
+
+(def- clean () -> Mock (make-mock nil nil nil 0 0))
+(def- expecting ((calls (list Call))) -> Mock (mock-with-todo (clean) calls))
+(def- owner () -> int 79)
+(def- compute () -> int 9223372036854775808)
+(def- copy-stream () -> int 4611686018427387904)
+(def- alloc-ptr () -> int 18446744073709551612)
+(def- session! ((s0 (? d/Session))) -> d/Session (if (null s0) (error "expected session") s0))
+(def- tensor! ((v (? d/Tensor))) -> d/Tensor (if (null v) (error "expected tensor") v))
+(def- table! ((v (? tde/Table))) -> tde/Table (if (null v) (error "expected table") v))
+(def- fresh ((gpu bool)) -> d/Session (session! (cdr (d/open-session (d/session-ids) (owner) gpu (if gpu (compute) 0)))))
+(def- host ((s0 d/Session) (dt int) (raw (vec int))) -> (pair d/Session int)
+  (let ((r (d/bind-host s0 (owner) dt raw))) (if (= (cdr r) 0) (error "test host tensor") r)))
+(def- dev ((s0 d/Session) (dt int) (n int) (ptr int)) -> (pair d/Session int)
+  (let ((r (d/bind-device s0 (owner) dt n ptr))) (if (= (cdr r) 0) (error "test device tensor") r)))
+(def- raw ((s0 d/Session) (h int)) -> (vec int) (d/tensor-data (tensor! (d/find-tensor s0 h))))
+(def- op ((s0 d/Session) (name str) (args (list str))) -> (d/Reply Mock) (rt/dispatch! s0 (owner) (clean) name args 512))
+(def- require-ok ((r (d/Reply Mock))) -> (d/Reply Mock)
+  (if (null (d/reply-error r)) r (error (cat "test setup failed: " (str (d/reply-error r))))))
+(def- float! ((x (? f64))) -> f64 (if (null x) (error "expected parsed float") x))
+(def- parse-h ((txt str)) -> int (let ((h (w/parse-u64 txt))) (if (null h) (error "expected wire handle") h)))
+(def- value-h ((r (d/Reply Mock))) -> int (parse-h (d/reply-value (require-ok r))))
+(def- code ((r (d/Reply Mock))) -> str (if (null (d/reply-error r)) "" (car (d/reply-error r))))
+(def- msg ((r (d/Reply Mock))) -> str (if (null (d/reply-error r)) "" (cdr (d/reply-error r))))
+(def- silent? ((r (d/Reply Mock))) -> bool
+  (and (null (mock-seen (d/reply-driver r))) (null (mock-probes (d/reply-driver r)))))
+(def- done? ((r (d/Reply Mock))) -> bool (null (mock-todo (d/reply-driver r))))
+(def- create ((s0 d/Session) (cap str) (dim str) (dt str) (policy str) (scale str) (seed str)) -> (d/Reply Mock)
+  (require-ok (op s0 "DYN_EMB_CREATE" (list cap dim dt policy scale seed))))
+(def- direct-table ((cap int) (policy sym)) -> tde/Table
+  (tde/table-new cap 1 0 policy 0.0 0 (cdr (tde/table-plan cap 1 0 policy 0.0))))
+(def- insert ((tab tde/Table) (key int) (word int)) -> tde/Table (car (tde/table-step tab key t (vec word))))
+(def- touch ((tab tde/Table) (key int)) -> tde/Table (car (tde/table-step tab key nil nil)))
+(def- sync-call ((stream int) (rc int)) -> Call (make-call 'stream-sync (list stream) rc nil))
+(def- dual ((s0 d/Session)) -> d/Session (session! (d/bind-stream s0 (owner) (copy-stream) t)))
+
+;; Full-width Murmur fmix and a wrapped linear probe cluster across bucket 15 -> 0.
+(def- test-hash () -> bool !io
+  (let* ((a (direct-table 3 'lru)) (b (insert (insert (insert a 29 1) 33 2) 53 3))
+         (c (insert b 57 4)) (separate-home (insert b 6 4))
+         (grown (cdr (tde/table-resize c 20)))
+         (j (insert grown 9223372036854775808 5))
+         (shrunk (cdr (tde/table-resize j 2))))
+    (and
+      (check "fmix64 full width" (and (= (tde/hash64 4611686018427387904) 7301644554408135072)
+        (= (tde/hash64 9223372036854775808) 10338021812380738707) (= (tde/hash64 -1) 7256831767414464289)))
+      (check "wrapped collision slots" (and (= (tde/table-find b 29) 0) (= (tde/table-find b 33) 1) (= (tde/table-find b 53) 2)))
+      (check "backshift preserves wrapped collision chain" (and (= (tde/table-find c 29) -1) (= (tde/table-find c 57) 0)
+        (= (tde/table-find c 33) 1) (= (tde/table-find c 53) 2)
+        (= (tde/table-find separate-home 33) 1) (= (tde/table-find separate-home 53) 2)))
+      (check "rehash preserves slots and raises bucket capacity" (and (= (tde/table-buckets grown) 64)
+        (= (tde/table-find grown 57) 0) (= (tde/table-find grown 33) 1) (= (tde/table-find grown 53) 2)))
+      (check "rehash upper and lower limits" (and (not (null (car (tde/table-rehash grown 16))))
+        (not (null (car (tde/table-rehash grown 2147483648)))) (not (null (car (tde/table-rehash grown 96))))))
+      (check "shrink evicts by rank and compacts in slot order" (and (= (tde/table-cap shrunk) 2) (= (tde/table-buckets shrunk) 16)
+        (= (tde/table-find shrunk 57) 0) (= (tde/table-find shrunk 9223372036854775808) 1) (= (tde/table-find shrunk 53) -1)))
+      (check "capacity enforces rows bytes and metadata limits" (and (not (null (car (tde/table-plan 536870913 1 0 'lru 0.0))))
+        (not (null (car (tde/table-plan 536870912 1 0 'lru 0.0)))) (not (null (car (tde/table-plan 1048576 65536 0 'lru 0.0)))))))))
+
+;; Identical access streams diverge for LRU and LFU; score uses recency as a tie-break.
+(def- rank-fixture ((pol sym)) -> tde/Table
+  (let* ((a (insert (insert (direct-table 2 pol) 10 1) 20 2)) (b (touch (touch (touch a 10) 10) 20))) (insert b 30 3)))
+(def- test-rank () -> bool !io
+  (let* ((lru (rank-fixture 'lru)) (lfu (rank-fixture 'lfu))
+         (base (insert (insert (direct-table 2 'score) 10 1) 20 2))
+         (scored (table! (tde/table-set-score base 10 5.0))) (ev (insert scored 30 3)))
+    (and (check "LRU evicts oldest even when frequent" (and (= (tde/table-find lru 10) -1) (= (tde/table-find lru 20) 1)))
+         (check "LFU evicts least frequent even when recently used" (and (= (tde/table-find lfu 20) -1) (= (tde/table-find lfu 10) 0)))
+         (check "score evicts lower score first" (and (= (tde/table-find ev 20) -1) (= (tde/table-find ev 10) 0)))
+         (check "LFU and score tie selects oldest" (and (= (tde/table-find (insert base 30 3) 10) -1)
+           (= (tde/table-find (insert (insert (insert (direct-table 2 'lfu) 10 1) 20 2) 30 3) 10) -1))))))
+
+;; Full V1 golden CREATE, STATS, FREE and errors. Trailing LF is literal and exact.
+(def- test-wire () -> bool !io
+  (let* ((s0 (fresh nil)) (m (clean))
+         (r (rt/request! s0 (owner) m "V1\t18446744073709551615 DYN_EMB_CREATE 2 1 f32 lru 0x1p-1 18446744073709551615\n"))
+         (s1 (d/reply-session r)) (h "4398048641024")
+         (stats (rt/request! s1 (owner) m (cat "V1 0 DYN_EMB_STATS " h)))
+         (free (rt/request! s1 (owner) m (cat "V1 2 DYN_EMB_FREE " h "\n")))
+         (dead (rt/request! (d/reply-session free) (owner) m (cat "V1 3 DYN_EMB_STATS " h))))
+    (and
+      (check "V1 create uint64 reply and C handle layout" (equal (d/reply-value r) (cat "OK 18446744073709551615 " h "\n")))
+      (check "legacy stats field order and frame" (equal (d/reply-value stats) "OK 0 size=0 cap=2 hits=0 misses=0 inserts=0 evictions=0\n"))
+      (check "empty success payload has no extra space" (equal (d/reply-value free) "OK 2\n"))
+      (check "stale handle error frame" (equal (d/reply-value dead) "ERR 3 0 ERR_STALE_HANDLE stale DYN_EMB handle\n"))
+      (check "stale handle never aliases recreated slot" (not (= (parse-h h) (value-h (create (d/reply-session free) "2" "1" "f32" "lru" "0" "0")))))
+      (check "reply buffer requires legacy 192 bytes" (equal (msg (rt/dispatch! s1 (owner) m "DYN_EMB_STATS" (list h) 191)) "DYN_EMB reply buffer too small"))
+      (check "arity precedes stale resolution" (equal (msg (op s1 "DYN_EMB_STATS" '("0" "1"))) "DYN_EMB_STATS expects 1 handle"))
+      (check "foreign and unknown dynamic verb differ" (and (null (d/reply-value (rt/request! s1 (owner) m "V1 5 PING")))
+        (equal (d/reply-value (rt/request! s1 (owner) m "V1 5 DYN_EMB_UNKNOWN")) "ERR 5 0 ERR_PARSE unknown DYN_EMB verb\n")))
+      (check "strict V1 header and token boundary" (and (equal (d/reply-value (rt/request! s1 (owner) m "V1 +1 DYN_EMB_FREE 1")) "ERR 0 0 ERR_PARSE invalid req_id\n")
+        (equal (d/reply-value (rt/request! s1 (owner) m "V1 1 DYN_EMB_")) "ERR 1 0 ERR_PARSE malformed or overlong verb\n")
+        (equal (d/reply-value (rt/request! s1 (owner) m "V1 1 DYN_EMB_STATS\r\n")) "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n")))
+      (check "uint64 and int64 grammar and range" (and (= (w/parse-u64 "18446744073709551615") 18446744073709551615)
+        (null (w/parse-u64 "18446744073709551616")) (null (w/parse-u64 "-0")) (= (w/parse-i64 "-9223372036854775808") -9223372036854775808)
+        (null (w/parse-i64 "9223372036854775808"))))
+      (check "float grammar accepts C decimals hex and nonfinite tokens" (and (f64= (float! (w/parse-f64 "+.50")) 0.5)
+        (f64= (float! (w/parse-f64 "0x1.aP-4")) 0.1015625) (f64= (float! (w/parse-f64 "0x1p-1074")) (bits->f64 1))
+        (null (w/parse-f64 "0x1p-1075")) (null (w/parse-f64 "1e")) (null (w/parse-f64 "1e400"))
+        (not (null (w/parse-f64 "NaN(tag_1)")))))
+      (check "create validation precedence" (and (equal (msg (op s0 "DYN_EMB_CREATE" '("1" "1" "bad" "bad" "0" "0"))) "bad DYN_EMB_CREATE args")
+        (equal (msg (op s0 "DYN_EMB_CREATE" '("1" "1" "f32" "bad" "0" "0"))) "DYN_EMB_CREATE evict_policy must be lru or lfu")
+        (equal (code (op s0 "DYN_EMB_CREATE" '("1" "1" "f64" "lru" "0" "0"))) "ERR_INVALID_ARG"))))))
+
+;; Independently calculated Philox golden words, using high key and seed bits.
+(def- test-philox () -> bool !io
+  (let* ((tab (tde/table-new 3 4 0 'lru 0.5 18446744073709551615 (cdr (tde/table-plan 3 4 0 'lru 0.5))))
+         (r (dm/lookup-rows tab (vec 4611686018427387904 9223372036854775808 18446744073709551615) 4 (vec 0 3) 2 2 t)))
+    (check "Philox bit parity with full-width keys and seed"
+      (equal (cdr r) (vec 1047826760 3195371324 1012906816 3202132756 1056170634 3198526246 3203512234 1043294876
+                          1052952744 3188967288 3196170944 3163624256)))))
+
+;; Legacy export pairs are typed keys/weights handles; duplicates import last value in the original slot.
+(def- test-forward () -> bool !io
+  (let* ((cr (create (fresh nil) "4" "2" "f32" "lru" "0" "0")) (h (value-h cr)) (hs (str h))
+         (ks (host (d/reply-session cr) 4 (vec 0 4611686018427387904 0 9223372036854775808)))
+         (ws (host (car ks) 0 (vec 1065353216 1073741824 1073741824 1082130432 1077936128 1086324736 1082130432 1090519040)))
+         (im (require-ok (op (car ws) "DYN_EMB_IMPORT" (list hs (str (cdr ks)) (str (cdr ws))))))
+         (s0 (d/reply-session im)) (exp (require-ok (op s0 "DYN_EMB_EXPORT" (list hs)))) (s1 (d/reply-session exp))
+         (outs (s/split-ws (d/reply-value exp))) (kh (parse-h (car outs))) (wh (parse-h (cadr outs)))
+         (ids (host s1 4 (vec 42 0 0 777 9223372036854775808 4611686018427387904)))
+         (off (host (car ids) 2 (vec 1 4 4 5))) (s2 (car off))
+         (args (list hs (str (cdr ids)) (str (cdr off))))
+         (sum (require-ok (op s2 "DYN_EMB_LOOKUP" (append args '("0" "0")))))
+         (mean (require-ok (op s2 "DYN_EMB_LOOKUP" (append args '("1" "0")))))
+         (unpool (require-ok (op s2 "DYN_EMB_LOOKUP_UNPOOLED" (append args '("0")))))
+         (empty (host s2 4 (vec))) (eo (host (car empty) 2 (vec 0 0)))
+         (zero (require-ok (op (car eo) "DYN_EMB_LOOKUP" (list hs (str (cdr empty)) (str (cdr eo)) "1" "1"))))
+         (ei (require-ok (op (car eo) "DYN_EMB_IMPORT" (list hs (str (cdr empty)) (str wh)))))
+         (cr2 (create s1 "4" "2" "f32" "lfu" "0" "0")) (h2 (value-h cr2))
+         (im2 (require-ok (op (d/reply-session cr2) "DYN_EMB_IMPORT" (list (str h2) (str kh) (str wh)))))
+         (next (table! (rt/table-snapshot (d/reply-session im2) (owner) h2)))
+         (orig (table! (rt/table-snapshot s1 (owner) h)))
+         (snap (rt/restore-snapshot! s1 (owner) (clean) orig)))
+    (and
+      (check "import counts duplicates, not unique keys" (equal (d/reply-value im) "4"))
+      (check "import leaves hit and miss counters alone" (equal (tde/table-stats orig) "size=3 cap=4 hits=0 misses=0 inserts=3 evictions=0"))
+      (check "export exact slot order and raw bits" (and (equal (raw s1 kh) (vec 0 4611686018427387904 9223372036854775808))
+        (equal (raw s1 wh) (vec 1077936128 1086324736 1073741824 1082130432 1082130432 1090519040))))
+      (check "pooled sum skips missing keys, accepts nonzero first offset" (equal (raw (d/reply-session sum) (value-h sum))
+        (vec 1086324736 1094713344 0 0 1082130432 1090519040)))
+      (check "mean includes misses in denominator" (equal (raw (d/reply-session mean) (value-h mean))
+        (vec 1073741824 1082130432 0 0 1082130432 1090519040)))
+      (check "unpooled output preserves order" (equal (raw (d/reply-session unpool) (value-h unpool))
+        (vec 1077936128 1086324736 1077936128 1086324736 0 0 1082130432 1090519040)))
+      (check "empty keys lookup and import" (and (equal (raw (d/reply-session zero) (value-h zero)) (vec 0 0)) (equal (d/reply-value ei) "0")))
+      (check "export/import exact unsigned round trip" (equal (dm/export-rows orig) (dm/export-rows next)))
+      (check "snapshot restore mints a different handle and preserves stats" (and (null (d/reply-error snap)) (not (= h (d/reply-value snap)))
+        (equal (tde/table-stats orig) (tde/table-stats (table! (d/find-table (d/reply-session snap) (d/reply-value snap))))))))))
+
+;; Exact binary32 scalar fixtures: mean-reduced duplicate gradient = 2, Adagrad accum = 4.
+(def- test-training () -> bool !io
+  (let* ((a (insert (direct-table 2 'lru) 9223372036854775808 1082130432))
+         (sp (dm/sparse-grad a (vec 9223372036854775808 9223372036854775808 99) 4 (vec 0 3) 2 (vec 1077936128) 1))
+         (ada (dm/apply-grad a sp (dm/make-opt 'adagrad 0.75 1.0 0.0 0.0 0.0)))
+         (sgd (dm/apply-grad a sp (dm/make-opt 'sgd 0.5 1.0 0.25 0.0 0.0)))
+         (adam1 (dm/apply-grad a sp (dm/make-opt 'adam 0.75 1.0 0.0 0.5 0.5)))
+         (adam2 (dm/apply-grad adam1 sp (dm/make-opt 'adam 0.75 1.0 0.0 0.5 0.5)))
+         (reset (insert adam2 9223372036854775808 0))
+         (unpool (dm/sparse-grad a (vec 42 9223372036854775808 9223372036854775808) 4 (vec 1 3) 2 (vec 1065353216 1073741824) 2)))
+    (and
+      (check "sparse gradient dedup and full-width row identity" (and (= (dm/sparse-size sp) 1)
+        (equal (dm/sparse-keys a sp) (list 9223372036854775808)) (f64= (at (car (dm/sparse-values sp)) 0) 2.0)))
+      (check "RowwiseAdagrad f32 update and sum of squares" (and (f64= (tde/row-acc (tde/table-row ada 0)) 4.0)
+        (= (at (tde/row-weights (tde/table-row ada 0)) 0) 1080033280)))
+      (check "SGD coupled weight decay" (= (at (tde/row-weights (tde/table-row sgd 0)) 0) 1075838976))
+      (check "Adam bias correction and row-local step" (and (= (tde/row-step (tde/table-row adam2 0)) 2)
+        (= (at (tde/row-weights (tde/table-row adam2 0)) 0) 1077936128)
+        (f64= (at (tde/row-m (tde/table-row adam2 0)) 0) 1.5) (f64= (at (tde/row-v (tde/table-row adam2 0)) 0) 3.0)))
+      (check "import resets Adagrad and Adam row state" (and (= (tde/row-step (tde/table-row reset 0)) 0)
+        (= (len (tde/row-m (tde/table-row reset 0))) 0) (f64= (tde/row-acc (tde/table-row (insert ada 9223372036854775808 0) 0)) 0.0)))
+      (check "unpooled gradient uses each occurrence" (f64= (at (car (dm/sparse-values unpool)) 0) 3.0))
+      (check "backward preserves eviction and counters" (equal (tde/table-stats a) (tde/table-stats adam2))))))
+
+;; 33 columns distinguish 16-lane float32 reduction from naive left-to-right summation.
+(def- test-adagrad-lanes () -> bool !io
+  (let* ((plan (tde/table-plan 1 33 0 'lru 0.0))
+         (t0 (tde/table-new 1 33 0 'lru 0.0 0 (cdr plan)))
+         (tab (dm/import-rows t0 (vec 1) 4 (vec-make 33 0) 0))
+         (grad (put (vec-make 33 1082130432) 0 1182793728))
+         (sp (dm/sparse-grad tab (vec 1) 4 (vec 0 1) 2 grad 0))
+         (updated (dm/apply-grad tab sp (dm/make-opt 'adagrad 1.0 1.0 0.0 0.0 0.0))))
+    (check "Adagrad binary32 16-lane and scalar-tail reduction" (= (tde/weight-bits (tde/row-acc (tde/table-row updated 0)) 0) 1257782831))))
+
+;; Raw BF16 payloads must survive import/export; backward state uses float32.
+(def- test-bf16 () -> bool !io
+  (let* ((base (tde/table-new 3 1 8 'lfu 0.0 0 (cdr (tde/table-plan 3 1 8 'lfu 0.0))))
+         (a (dm/import-rows base (vec 4294967295 2 3) 2 (vec 16384 32768 32709) 0))
+         (got (dm/export-rows a))
+         (sp (dm/sparse-grad a (vec 18446744073709551615) 4 (vec 0 1) 2 (vec 1065353216) 0))
+         (b (dm/apply-grad a sp (dm/make-opt 'adagrad 0.5 1.0 0.0 0.0 0.0))))
+    (and (check "BF16 export preserves signed zero and NaN payload" (equal got (cons (vec 18446744073709551615 2 3) (vec 16384 32768 32709))))
+         (check "BF16 Adagrad narrowing" (= (at (tde/row-weights (tde/table-row b 0)) 0) 16352))
+         (check "BF16 narrowing ties to even" (and (= (tde/weight-bits (f32-bits->f64 1065385984) 8) 16256)
+           (= (tde/weight-bits (f32-bits->f64 1065451520) 8) 16258))))))
+
+;; Validation precedence across output, hyperparameters, and malformed offset data.
+(def- test-backward-wire () -> bool !io
+  (let* ((r0 (create (fresh nil) "2" "1" "f32" "lru" "0" "0")) (h (str (value-h r0)))
+         (ks (host (d/reply-session r0) 4 (vec 1 1)))
+         (w0 (host (car ks) 0 (vec 1082130432 1082130432)))
+         (ir (require-ok (op (car w0) "DYN_EMB_IMPORT" (list h (str (cdr ks)) (str (cdr w0))))))
+         (offs (host (d/reply-session ir) 2 (vec 0 2))) (bad (host (car offs) 2 (vec 0 -1)))
+         (grad (host (car bad) 0 (vec 1065353216))) (s0 (car grad))
+         (args (list h (str (cdr grad)) (str (cdr ks)) (str (cdr offs))))
+         (r (op s0 "DYN_EMB_BWD_ADAGRAD" (append args '("0.75" "1" "0" "0"))))
+         (sg (op s0 "DYN_EMB_BWD_SGD" (append args '("0.5" "0" "0"))))
+         (ad (op s0 "DYN_EMB_BWD_ADAM" (append args '("0.75" "1" "0" "0.5" "0.5" "0"))))
+         (tab (table! (rt/table-snapshot (d/reply-session r) (owner) (parse-h h)))))
+    (and
+      (check "backward wire returns active count and updates live table" (and (equal (d/reply-value r) "1")
+        (= (at (tde/row-weights (tde/table-row tab 0)) 0) 1080033280)))
+      (check "SGD and Adam static wire routes" (and (equal (d/reply-value sg) "1") (equal (d/reply-value ad) "1")))
+      (check "backward stale dout wins over hyperparameter error" (equal (msg (op s0 "DYN_EMB_BWD_ADAGRAD" (list h "0" "0" "0" "-1" "0" "0" "0")))
+        "stale DYN_EMB dout handle"))
+      (check "narrowed epsilon validation wins over bad offset" (equal (msg (op s0 "DYN_EMB_BWD_ADAGRAD"
+        (list h (str (cdr grad)) (str (cdr ks)) (str (cdr bad)) "1" "1e-46" "0" "0"))) "invalid narrowed DYN_EMB_BWD_ADAGRAD args"))
+      (check "valid hyperparameters reach CSR monotonicity check" (equal (msg (op s0 "DYN_EMB_BWD_ADAGRAD"
+        (list h (str (cdr grad)) (str (cdr ks)) (str (cdr bad)) "1" "1" "0" "0"))) "DYN_EMB offsets non-monotonic or out of range")))))
+
+;; Session checks precede the header parser, and a table handle carries its own session id.
+(def- test-ownership () -> bool !io
+  (let* ((a (d/open-session (d/session-ids) (owner) t (compute)))
+         (b (d/open-session (car a) (owner) t (compute))) (s0 (session! (cdr a))) (s1 (session! (cdr b)))
+         (x (create s0 "1" "1" "f32" "lru" "0" "0")) (y (create s1 "1" "1" "f32" "lru" "0" "0"))
+         (h (value-h x)) (other (value-h y))
+         (p (d/poison-session s0 700)) (m (clean))
+         (owner-r (rt/request! p (+ (owner) 1) m "bad header and args"))
+         (poison-r (rt/request! p (owner) m "bad header and args"))
+         (cross (op (d/reply-session y) "DYN_EMB_LOOKUP" (list (str h) "bad" "bad" "bad" "bad")))
+         (zero (op (d/reply-session x) "DYN_EMB_LOOKUP" '("0" "bad" "bad" "bad" "bad")))
+         (dev0 (dev s0 4 1 (compute))) (dev1 (dev s1 4 1 (compute))))
+    (and
+      (check "ownership before poison and parse with zero observations or commands" (and (equal (d/reply-value owner-r)
+        "ERR 0 0 ERR_OWNER foreign DYN_EMB session\n") (= (d/reply-status owner-r) 0) (silent? owner-r)))
+      (check "fresh poison before any token parse" (and (equal (d/reply-value poison-r) "ERR 0 0 ERR_SESSION_POISONED session is poisoned\n")
+        (= (d/reply-status poison-r) 700) (silent? poison-r)))
+      (check "session ids monotone and packed into table handle" (and (= (+ (d/session-id s0) 1) (d/session-id s1))
+        (= (/ h 4398046511104) (d/session-id s0)) (= (/ other 4398046511104) (d/session-id s1)) (not (= h other))))
+      (check "foreign table handle before remaining parse" (and (equal (code cross) "ERR_STALE_HANDLE") (silent? cross)))
+      (check "zero wire handle refused without probing CUDA" (and (equal (code zero) "ERR_STALE_HANDLE") (silent? zero)))
+      (check "cross-session tensor with same slot is stale without driver calls"
+        (let ((tr (d/read-tensor! (car dev1) (owner) m (cdr dev0))))
+          (and (not (= (cdr dev0) (cdr dev1))) (equal (code tr) "ERR_STALE_HANDLE") (silent? tr)))))))
+
+;; A full-width address is passed through unmodified; boundary ends equal to 2^64 are legal.
+(def- test-span () -> bool !io
+  (let* ((s0 (fresh t)) (a (dev s0 4 1 (+ (copy-stream) 8))) (b (dev (car a) 4 1 (+ (compute) 16)))
+         (lo (d/read-tensor! (car b) (owner) (expecting (list (make-call 'read (list (+ (copy-stream) 8) 8 4 1 (compute)) 0 (vec 4611686018427387904)))) (cdr a)))
+         (hi (d/read-tensor! (car b) (owner) (expecting (list (make-call 'read (list (+ (compute) 16) 8 4 1 (compute)) 0 (vec 9223372036854775808)))) (cdr b)))
+         (zero (d/read-tensor! (car b) (owner) (clean) 0))
+         (write0 (d/publish-tensor! s0 (owner) (expecting (list (make-call 'alloc '(4) 0 0))) 0 (vec 0)))
+         (write-over (d/publish-tensor! s0 (owner) (expecting (list (make-call 'alloc '(8) 0 (alloc-ptr)))) 4 (vec 0)))
+         (write-max (d/publish-tensor! s0 (owner) (expecting (list (make-call 'alloc '(4) 0 (alloc-ptr))
+           (make-call 'write (list (alloc-ptr) 4 0 (vec 0) (compute)) 0 nil))) 0 (vec 0))))
+    (and
+      (check "zero handle and zero pointer and fd rules" (and (not (d/handle? 0)) (not (d/span? 0 0)) (not (d/fd-valid? -1)) (d/fd-valid? 0)))
+      (check "pointer admitted at both exact large ranges" (and (done? lo) (done? hi)
+        (equal (d/reply-value lo) (vec 4611686018427387904)) (equal (d/reply-value hi) (vec 9223372036854775808))))
+      (check "u64 span end equality, overflow and negative size" (and (d/span? (alloc-ptr) 4) (not (d/span? (alloc-ptr) 5))
+        (not (d/span? 18446744073709551616 0)) (not (d/span? (compute) -1))))
+      (check "zero and overflow spans refused at registration" (and (= (cdr (d/bind-device s0 (owner) 0 1 0)) 0)
+        (= (cdr (d/bind-device s0 (owner) 4 1 (alloc-ptr))) 0) (null (d/bind-stream s0 (owner) 0 t)) (null (d/bind-module s0 (owner) 0))))
+      (check "read handle zero produces no driver or observation" (and (equal (code zero) "ERR_STALE_HANDLE") (silent? zero)))
+      (check "invalid allocation results never get passed to write or free" (and (equal (code write0) "ERR_CUDA") (equal (code write-over) "ERR_CUDA") (done? write0) (done? write-over)))
+      (check "write accepts end exactly 2^64" (and (null (d/reply-error write-max)) (done? write-max)
+        (= (d/tensor-addr (tensor! (d/find-tensor (d/reply-session write-max) (d/reply-value write-max)))) (alloc-ptr)))))))
+
+;; Exhaust the sticky list with real driver errors, both signed conventions.
+(def- fatal-case ((rc int)) -> bool !io
+  (let* ((a (dev (fresh t) 4 1 (compute)))
+         (r (d/read-tensor! (car a) (owner) (expecting (list (make-call 'read (list (compute) 8 4 1 (compute)) rc nil))) (cdr a)))
+         (next (d/reply-session r)))
+    (check (cat "sticky CUDA " (str rc))
+      (and (equal (code r) "ERR_SESSION_POISONED") (= (d/reply-status r) rc) (= (d/session-poison next) rc) (done? r)
+           (silent? (d/close! next (owner) (clean))) (silent? (rt/request! next (owner) (clean) "malformed"))))))
+(def- fatal-cases ((xs (list int))) -> bool !io
+  (if (null xs) t (and (fatal-case (car xs)) (fatal-case (- 0 (car xs))) (fatal-cases (cdr xs)))))
+
+;; Nonsticky launch/driver failures leave the session live; 900 is a separate refusal.
+(def- nonfatal-case ((rc int)) -> bool !io
+  (let* ((a (dev (fresh t) 4 1 (compute)))
+         (r (d/read-tensor! (car a) (owner) (expecting (list (make-call 'read (list (compute) 8 4 1 (compute)) rc nil))) (cdr a)))
+         (q (d/read-tensor! (d/reply-session r) (owner)
+              (expecting (list (make-call 'read (list (compute) 8 4 1 (compute)) 0 (vec 0)))) (cdr a))))
+    (check (cat "nonsticky CUDA " (str rc)) (and (equal (code r) (if (= rc 900) "ERR_CAPTURE" "ERR_CUDA"))
+      (= (d/reply-status r) rc) (= (d/session-poison (d/reply-session r)) 0) (done? r) (done? q) (null (d/reply-error q))))))
+
+;; Live recording on a secondary owning stream must prevent every command.
+(def- test-capture () -> bool !io
+  (let* ((s0 (dual (fresh t))) (m (mock-with-capture (clean) (copy-stream)))
+         (a (d/publish-tensor! s0 (owner) m 0 (vec 0)))
+         (b (d/publish-tensor! (d/session-with-capturing s0 t) (owner) (clean) 0 (vec 0)))
+         (c (d/close! (d/session-with-capture-stuck s0 t) (owner) (clean)))
+         (f (d/publish-tensor! s0 (owner) (mock-with-probe-status (clean) 719) 0 (vec 0)))
+         (g (d/publish-tensor! s0 (owner) (mock-with-probe-status (clean) 900) 0 (vec 0))))
+    (and
+      (check "live capture denies command on secondary stream" (and (equal (code a) "ERR_CAPTURE")
+        (null (mock-seen (d/reply-driver a))) (equal (mock-probes (d/reply-driver a)) (list (copy-stream) (compute)))))
+      (check "local capture and stuck flags refuse even capture probe" (and (equal (code b) "ERR_CAPTURE") (silent? b) (equal (code c) "ERR_CAPTURE") (silent? c)))
+      (check "fatal live-capture-query status poisons immediately" (and (= (d/reply-status f) 719) (= (d/session-poison (d/reply-session f)) 719)
+        (equal (mock-probes (d/reply-driver f)) (list (compute))) (null (mock-seen (d/reply-driver f)))))
+      (check "live capture query status 900 has no follow-up calls" (and (equal (code g) "ERR_CAPTURE") (= (d/reply-status g) 900)
+        (equal (mock-probes (d/reply-driver g)) (list (compute))) (null (mock-seen (d/reply-driver g))))))))
+
+;; Test the driver's designated owning streams and effect order with a real published tensor.
+(def- test-lifecycle () -> bool !io
+  (let* ((s0 (session! (d/bind-module (dual (fresh t)) (owner) 9223372036854775901)))
+         (put-r (require-ok (d/publish-tensor! s0 (owner) (expecting (list (make-call 'alloc '(4) 0 (alloc-ptr))
+           (make-call 'write (list (alloc-ptr) 4 0 (vec 0) (compute)) 0 nil))) 0 (vec 0))))
+         (s1 (d/reply-session put-r)) (h (d/reply-value put-r))
+         (drains (list (sync-call (compute) 0) (sync-call (copy-stream) 0)))
+         (freed (d/release-tensor! s1 (owner) (expecting (append drains (list (make-call 'free (list (alloc-ptr)) 0 nil)))) h))
+         (closed (d/close! s1 (owner) (expecting (append drains (list (make-call 'free (list (alloc-ptr)) 0 nil)
+           (make-call 'module-unload (list 9223372036854775901) 0 nil) (make-call 'stream-destroy (list (copy-stream)) 0 nil))))))
+         (bad (d/release-tensor! s1 (owner) (expecting (list (sync-call (compute) 0) (sync-call (copy-stream) 900))) h)))
+    (and
+      (check "all streams drain before tensor free" (and (done? freed) (null (d/reply-error freed)) (null (d/find-tensor (d/reply-session freed) h))))
+      (check "all streams drain before free, unload, and owned stream destruction" (and (done? closed) (null (d/reply-error closed))
+        (equal (reverse (mock-seen (d/reply-driver closed))) '(stream-sync stream-sync free module-unload stream-destroy))))
+      (check "close is idempotent with zero calls" (silent? (require-ok (d/close! (d/reply-session closed) (owner) (clean)))))
+      (check "wait status 900 poisons and retains in-flight buffer" (and (done? bad) (= (d/reply-status bad) 900)
+        (= (d/session-poison (d/reply-session bad)) 900) (not (null (d/find-tensor (d/reply-session bad) h)))
+        (equal (code bad) "ERR_SESSION_POISONED") (silent? (d/close! (d/reply-session bad) (owner) (clean))))))))
+
+;; A failed publish rolls back on ordinary error, but fatal and capture statuses stop immediately.
+(def- test-rollback () -> bool !io
+  (let* ((s0 (dual (fresh t)))
+         (base (list (make-call 'alloc '(4) 0 (alloc-ptr))))
+         (wr (list (alloc-ptr) 4 0 (vec 0) (compute)))
+         (f (d/publish-tensor! s0 (owner) (expecting (append base (list (make-call 'write wr 704 nil)
+              (sync-call (compute) 0) (sync-call (copy-stream) 0) (make-call 'free (list (alloc-ptr)) 719 nil)))) 0 (vec 0)))
+         (g (d/publish-tensor! s0 (owner) (expecting (append base (list (make-call 'write wr 900 nil)))) 0 (vec 0)))
+         (p (d/publish-tensor! s0 (owner) (expecting (append base (list (make-call 'write wr 46 nil)))) 0 (vec 0))))
+    (and
+      (check "cleanup failure preserves first CUDA status and records actual poison" (and (done? f) (= (d/reply-status f) 704)
+        (equal (code f) "ERR_CUDA") (= (d/session-poison (d/reply-session f)) 719)))
+      (check "CUDA status 900 skips cleanup and does not immediately poison outside wait" (and (done? g) (equal (code g) "ERR_CAPTURE")
+        (= (d/session-poison (d/reply-session g)) 0) (= (len (mock-probes (d/reply-driver g))) 2)))
+      (check "fatal write skips cleanup, including capture observations" (and (done? p) (= (d/reply-status p) 46)
+        (= (d/session-poison (d/reply-session p)) 46) (= (len (mock-probes (d/reply-driver p))) 2))))))
+
+;; A second export output fails, then its cleanup also fails. The outer rollback
+;; must preserve the first status but may not issue a further command after 900.
+(def- test-export-rollback () -> bool !io
+  (let* ((cr (create (dual (fresh t)) "1" "1" "f32" "lru" "0" "0"))
+         (h (value-h cr)) (base (d/reply-session cr)) (tab (insert (table! (d/find-table base h)) 1 0))
+         (state (d/replace-table base h tab)) (p0 (+ (compute) 128)) (p1 (+ (compute) 256))
+         (ops (list (make-call 'alloc '(8) 0 p0) (make-call 'write (list p0 8 4 (vec 1) (compute)) 0 nil)
+                (make-call 'alloc '(4) 0 p1) (make-call 'write (list p1 4 0 (vec 0) (compute)) 704 nil)
+                (sync-call (compute) 0) (sync-call (copy-stream) 0) (make-call 'free (list p1) 900 nil)))
+         (r (rt/dispatch! state (owner) (expecting ops) "DYN_EMB_EXPORT" (list (str h)) 512)))
+    (check "nested export rollback stops on cleanup status 900 but reports first 704"
+      (and (done? r) (equal (code r) "ERR_CUDA") (= (d/reply-status r) 704) (d/reply-cleanup-blocked r)
+           (= (d/session-poison (d/reply-session r)) 0)))))
+
+;; Device IDs and offsets traverse the actual runtime entry point, then GPU output is published.
+(def- test-device-forward () -> bool !io
+  (let* ((c (create (fresh t) "1" "1" "f32" "lru" "0" "0")) (h (value-h c))
+         (tab (table! (d/find-table (d/reply-session c) h))) (t1 (insert tab 9223372036854775808 1082130432))
+         (s0 (d/replace-table (d/reply-session c) h t1)) (id-p (+ (compute) 64)) (of-p (+ (copy-stream) 64))
+         (i (dev s0 4 1 id-p)) (o (dev (car i) 2 2 of-p))
+         (m (expecting (list (make-call 'read (list of-p 8 2 2 (compute)) 0 (vec 0 1))
+           (make-call 'read (list id-p 8 4 1 (compute)) 0 (vec 9223372036854775808))
+           (make-call 'alloc '(4) 0 (alloc-ptr)) (make-call 'write (list (alloc-ptr) 4 0 (vec 1082130432) (compute)) 0 nil))))
+         (r (rt/dispatch! (car o) (owner) m "DYN_EMB_LOOKUP" (list (str h) (str (cdr i)) (str (cdr o)) "0" "0") 512)))
+    (check "CUDA wire forward reads two wide spans and publishes the exact row" (and (done? r) (null (d/reply-error r))
+      (= (d/tensor-addr (tensor! (d/find-tensor (d/reply-session r) (value-h r)))) (alloc-ptr))))))
+
+;; Exercise epoch promotion/sweep and the exact 63-table live registry limit.
+(def- fill-tables ((s0 d/Session) (tab tde/Table) (n int)) -> d/Session
+  (if (= n 0) s0 (let ((r (d/attach-table s0 tab))) (if (= (cdr r) 0) (error "early table exhaustion") (fill-tables (car r) tab (- n 1))))))
+(def- test-epoch () -> bool !io
+  (let* ((s0 (d/session-with-epoch (fresh nil) 4)) (tab (direct-table 1 'lru))
+         (a (d/attach-table s0 tab)) (b (d/attach-table (car a) tab))
+         (s1 (d/promote-table (d/session-with-epoch (car b) 3) (owner) (cdr a) 4))
+         (sw (d/sweep-tables! s1 (owner) (clean) 4))
+         (keep (session! (d/keep-table (d/reply-session sw) (owner) (cdr a))))
+         (fill (fill-tables keep tab 62)) (full (op fill "DYN_EMB_CREATE" '("1" "1" "f32" "lru" "0" "0"))))
+    (and
+      (check "epoch sweep respects promotion and keep" (and (= (d/reply-value sw) 1) (null (d/find-table (d/reply-session sw) (cdr b)))
+        (= (d/reply-value (d/sweep-tables! keep (owner) (clean) 1)) 0)))
+      (check "63 active tables and accounting" (and (= (d/active-tables fill) 63) (= (d/active-bytes fill) (* 63 292))
+        (equal (code full) "ERR_OOM") (silent? full))))))
+
+
+
+;; Find a key k >= start whose hash64(k) mod cap == target.
+(def- sess! ((v (? d/Session))) -> d/Session (if (null v) (error "expected session") v))
+
+(def- key-at-bucket ((start int) (cap int) (target int)) -> int
+  (if (= (mod (tde/hash64 start) cap) target) start (key-at-bucket (+ start 1) cap target)))
+
+;; M1: >4M sessions & handles never exhaust the process/session; wrap preserves valid lookup.
+;; M2: kills all 7 Claude R2 mutants:
+;;   (1) no wrap in next-tensor-seq, (2) no wrap in next-table-seq,
+;;   (3) no full-handle compare in find-tensor, (4) no full-handle compare in table-entry,
+;;   (5) counter not stored in install-tensor, (6) shift-hole always moves,
+;;   (7) preflight instead of wait! in sweep-tables!.
+(def- test-r3-regressions () -> bool !io
+  (let* ((cr (create (fresh nil) "4" "2" "f32" "lru" "0.5" "7")) (h (value-h cr)) (hs (str h))
+         ;; M1: open-session succeeds past 2,047 and 262,143 (wraps to 1 so 4M+ open/close cycles never exhaust),
+         ;; AND the largest possible tensor & table handles (max session 262,143 + max generation) stay strictly < 2^60!
+         (o-2048 (d/open-session (d/make-sessionids 2047) (owner) nil 0))
+         (o-max (d/open-session (d/make-sessionids 262142) (owner) nil 0))
+         (o-wrap (d/open-session (d/make-sessionids 262143) (owner) nil 0))
+         (s-max (d/session-with-tensor-seq (d/session-with-table-seq (sess! (cdr o-max)) 2097150) 134217726))
+         (max-t (host s-max 4 (vec 1))) (max-th (cdr max-t))
+         (max-tab (d/attach-table (car max-t) (direct-table 2 'lru))) (max-tabh (cdr max-tab))
+         ;; Mutant 1 & 2: wrapped tensor & table handles MUST be findable & usable over the wire!
+         (s-tw (d/session-with-tensor-seq (d/session-with-table-seq (d/reply-session cr) 2097151) 134217727))
+         (t-wrap (host s-tw 4 (vec 77))) (ht-wrap (cdr t-wrap))
+         (o-wrap-off (host (car t-wrap) 2 (vec 0 1)))
+         (tab-wrap (d/attach-table (car o-wrap-off) (direct-table 2 'lru))) (hth-wrap (cdr tab-wrap))
+         (lk-wrap (require-ok (op (car tab-wrap) "DYN_EMB_LOOKUP" (list (str hth-wrap) (str ht-wrap) (str (cdr o-wrap-off)) "0" "1"))))
+         (st-wrap (require-ok (op (d/reply-session lk-wrap) "DYN_EMB_STATS" (list (str hth-wrap)))))
+         ;; Mutant 3 & 5: bind tensor h1 (slot 1), release h1, bind h2 (reusing slot 1):
+         ;; h1 != h2, find-tensor(h1) MUST be nil, wire lookup with h1 MUST return ERR_STALE_HANDLE, h2 MUST work!
+         (bt1 (host (d/reply-session cr) 4 (vec 10))) (ht1 (cdr bt1))
+         (rel1 (d/release-tensor! (car bt1) (owner) (clean) ht1))
+         (bt2 (host (d/reply-session rel1) 4 (vec 20))) (ht2 (cdr bt2))
+         (bo2 (host (car bt2) 2 (vec 0 1)))
+         (stale-t-op (op (car bo2) "DYN_EMB_LOOKUP" (list hs (str ht1) (str (cdr bo2)) "0" "1")))
+         (fresh-t-op (require-ok (op (car bo2) "DYN_EMB_LOOKUP" (list hs (str ht2) (str (cdr bo2)) "0" "1"))))
+         ;; Mutant 4: create table th1 (slot 1), free th1, create th2 (reusing slot 1):
+         ;; th1 != th2, find-table(th1) MUST be nil, wire DYN_EMB_STATS(th1) MUST return ERR_STALE_HANDLE, th2 MUST work!
+         (fr-th1 (require-ok (op (d/reply-session cr) "DYN_EMB_FREE" (list hs))))
+         (cr-th2 (create (d/reply-session fr-th1) "4" "2" "f32" "lru" "0.5" "7")) (th2 (value-h cr-th2))
+         (stale-tab-op (op (d/reply-session cr-th2) "DYN_EMB_STATS" (list hs)))
+         (fresh-tab-op (require-ok (op (d/reply-session cr-th2) "DYN_EMB_STATS" (list (str th2)))))
+         ;; Mutant 6: shift-hole must NOT move an entry sitting at its own home slot!
+         ;; Table cap=2 -> buckets=8. Insert k0 (home=0) then k1 (home=1), then k2 (home=5) which evicts k0 (slot 0, bucket 0).
+         ;; shift-hole visits bucket 1 containing k1 (home=1). If shift-hole always moves, k1 moves to bucket 0 and table-find(k1) breaks!
+         (k0 (key-at-bucket 100 8 0)) (k1 (key-at-bucket 100 8 1)) (k2 (key-at-bucket 100 8 5))
+         (sh0 (direct-table 2 'lru))
+         (sh1 (insert (insert sh0 k0 1) k1 2))
+         (sh2 (insert sh1 k2 3))
+         ;; Mutant 7: sweep-tables! on CUDA dual-stream session MUST call wait! (draining BOTH streams), NOT preflight!
+         (cu-sw0 (create (dual (fresh t)) "2" "1" "f32" "lru" "0" "0")) (cwh (value-h cu-sw0))
+         (drains (list (sync-call (compute) 0) (sync-call (copy-stream) 0)))
+         (cu-sw (d/sweep-tables! (d/reply-session cu-sw0) (owner) (expecting drains) 0))
+         ;; Earlier R2 M2 checks: wire lookup persistence, RESIZE vs REHASH, SCORE eviction, CUDA drain on RESIZE & FREE.
+         (ids1 (host (d/reply-session cr) 4 (vec 100 200 100))) (off1 (host (car ids1) 2 (vec 0 3)))
+         (lk1 (require-ok (op (car off1) "DYN_EMB_LOOKUP" (list hs (str (cdr ids1)) (str (cdr off1)) "0" "1"))))
+         (st1 (require-ok (op (d/reply-session lk1) "DYN_EMB_STATS" (list hs))))
+         (exp1 (require-ok (op (d/reply-session lk1) "DYN_EMB_EXPORT" (list hs))))
+         (outs1 (s/split-ws (d/reply-value exp1)))
+         (rsz (require-ok (op (d/reply-session lk1) "DYN_EMB_RESIZE" (list hs "8"))))
+         (st-rsz (require-ok (op (d/reply-session rsz) "DYN_EMB_STATS" (list hs))))
+         (reh (require-ok (op (d/reply-session rsz) "DYN_EMB_REHASH" (list hs "32"))))
+         (st-reh (require-ok (op (d/reply-session reh) "DYN_EMB_STATS" (list hs))))
+         (sc-cr (create (fresh nil) "2" "1" "f32" "score" "0" "0")) (sh (value-h sc-cr)) (shs (str sh))
+         (sc-k (host (d/reply-session sc-cr) 4 (vec 10 20))) (sc-w (host (car sc-k) 0 (vec 1065353216 1073741824)))
+         (sc-im (require-ok (op (car sc-w) "DYN_EMB_IMPORT" (list shs (str (cdr sc-k)) (str (cdr sc-w))))))
+         (sc-s1 (require-ok (op (d/reply-session sc-im) "DYN_EMB_SCORE" (list shs "10" "9.5"))))
+         (sc-s2 (require-ok (op (d/reply-session sc-s1) "DYN_EMB_SCORE" (list shs "20" "1.0"))))
+         (sc-id (host (d/reply-session sc-s2) 4 (vec 30))) (sc-of (host (car sc-id) 2 (vec 0 1)))
+         (sc-lk (require-ok (op (car sc-of) "DYN_EMB_LOOKUP" (list shs (str (cdr sc-id)) (str (cdr sc-of)) "0" "1"))))
+         (sc-ex (require-ok (op (d/reply-session sc-lk) "DYN_EMB_EXPORT" (list shs))))
+         (sc-kh (parse-h (car (s/split-ws (d/reply-value sc-ex)))))
+         (cu-cr (create (dual (fresh t)) "2" "1" "f32" "lru" "0" "0")) (ch (value-h cu-cr)) (chs (str ch))
+         (cu-rsz (rt/dispatch! (d/reply-session cu-cr) (owner) (expecting drains) "DYN_EMB_RESIZE" (list chs "4") 512))
+         (cu-fr (rt/dispatch! (d/reply-session cu-rsz) (owner) (expecting drains) "DYN_EMB_FREE" (list chs) 512)))
+    (and
+      (check "M1 open-session wraps at 262,143 and largest tensor/table handles stay strictly below 2^60"
+        (and (not (null (cdr o-2048))) (= (d/session-id (sess! (cdr o-2048))) 2048)
+             (not (null (cdr o-max))) (= (d/session-id (sess! (cdr o-max))) 262143)
+             (not (null (cdr o-wrap))) (= (d/session-id (sess! (cdr o-wrap))) 1)
+             (> max-th 0) (< max-th 1152921504606846976)
+             (> max-tabh 0) (< max-tabh 1152921504606846976)
+             (not (null (d/find-tensor (car max-tab) max-th)))
+             (not (null (d/find-table (car max-tab) max-tabh)))))
+      (check "M2.1-2 wrapped tensor and table handles stay findable and work over wire"
+        (and (= (/ ht-wrap 4398046511104) (d/session-id (d/reply-session cr)))
+             (= (/ (mod ht-wrap 4398046511104) 32768) 1)
+             (not (null (d/find-tensor (car tab-wrap) ht-wrap)))
+             (= (/ hth-wrap 4398046511104) (d/session-id (d/reply-session cr)))
+             (= (/ (mod hth-wrap 4398046511104) 2097152) 1)
+             (not (null (d/find-table (car tab-wrap) hth-wrap)))
+             (equal (d/reply-value st-wrap) "size=1 cap=2 hits=0 misses=1 inserts=1 evictions=0")))
+      (check "M2.3&5 released tensor handle is refused after slot reuse and seq advances"
+        (and (= (mod ht1 32768) (mod ht2 32768)) (not (= ht1 ht2))
+             (null (d/find-tensor (car bo2) ht1)) (not (null (d/find-tensor (car bo2) ht2)))
+             (equal (code stale-t-op) "ERR_STALE_HANDLE") (null (d/reply-error fresh-t-op))))
+      (check "M2.4 released table handle is refused after slot reuse"
+        (and (= (mod (/ h 32768) 64) (mod (/ th2 32768) 64)) (not (= h th2))
+             (null (d/find-table (d/reply-session cr-th2) h)) (not (null (d/find-table (d/reply-session cr-th2) th2)))
+             (equal (code stale-tab-op) "ERR_STALE_HANDLE") (null (d/reply-error fresh-tab-op))))
+      (check "M2.6 shift-hole does not move an entry sitting at its own home slot"
+        (and (= (tde/table-find sh2 k0) -1) (>= (tde/table-find sh2 k1) 0) (>= (tde/table-find sh2 k2) 0)))
+      (check "M2.7 sweep-tables! on CUDA drains all owning streams via wait! (not preflight)"
+        (and (done? cu-sw) (null (d/reply-error cu-sw))
+             (equal (reverse (mock-seen (d/reply-driver cu-sw))) '(stream-sync stream-sync))
+             (= (d/reply-value cu-sw) 1) (null (d/find-table (d/reply-session cu-sw) cwh))))
+      (check "M2 wire lookup with insert_missing=1 persists rows and updates hits/misses/inserts"
+        (and (equal (d/reply-value st1) "size=2 cap=4 hits=1 misses=2 inserts=2 evictions=0")
+             (equal (raw (d/reply-session exp1) (parse-h (car outs1))) (vec 100 200))))
+      (check "M2 wire DYN_EMB_RESIZE changes capacity and preserves rows (distinct from rehash)"
+        (and (equal (d/reply-value st-rsz) "size=2 cap=8 hits=1 misses=2 inserts=2 evictions=0")
+             (= (tde/table-cap (table! (d/find-table (d/reply-session rsz) h))) 8)))
+      (check "M2 wire DYN_EMB_REHASH preserves capacity/rows and updates bucket count"
+        (and (equal (d/reply-value st-reh) "size=2 cap=8 hits=1 misses=2 inserts=2 evictions=0")
+             (= (tde/table-buckets (table! (d/find-table (d/reply-session reh) h))) 32)))
+      (check "M2 wire DYN_EMB_SCORE controls eviction order on score-policy table"
+        (equal (raw (d/reply-session sc-ex) sc-kh) (vec 10 30)))
+      (check "M2 CUDA wire DYN_EMB_RESIZE and DYN_EMB_FREE drain all owning streams"
+        (and (done? cu-rsz) (null (d/reply-error cu-rsz))
+             (equal (reverse (mock-seen (d/reply-driver cu-rsz))) '(stream-sync stream-sync))
+             (done? cu-fr) (null (d/reply-error cu-fr))
+             (equal (reverse (mock-seen (d/reply-driver cu-fr))) '(stream-sync stream-sync))
+             (null (d/find-table (d/reply-session cu-fr) ch)))))))
+
+;; Run the same entry in alien-run and in each native optimization mode.
+(def xa-cli-main () -> int !io
+  (if (and (test-hash) (test-rank) (test-wire) (test-philox) (test-forward) (test-training) (test-bf16)
+           (test-adagrad-lanes) (test-backward-wire) (test-ownership) (test-span)
+           (fatal-cases '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911))
+           (nonfatal-case 704) (nonfatal-case 713) (nonfatal-case 900) (nonfatal-case 999)
+           (test-capture) (test-lifecycle) (test-rollback) (test-export-rollback) (test-device-forward) (test-epoch) (test-r3-regressions))
+    (progn (print "[PASS] cuda_dyn_emb strict mock and numerical suite") 0) 1))
+(def main () -> int !io (xa-cli-main))

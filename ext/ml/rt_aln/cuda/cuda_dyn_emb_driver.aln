@@ -1,0 +1,414 @@
+;;; Closure-free CUDA adapter contract and resource ownership. The embedding
+;;; daemon serializes commands against its current session and threads a single
+;;; SessionIds authority through every open (including after close). The caller
+;;; binds its CUDA context before entering; this module never switches contexts.
+
+(module cuda_dyn_emb_driver
+  (import cuda_dyn_emb_table :as tde)
+  (export Driver capture-state driver-call!
+          Session SessionIds make-sessionids session-ids open-session session-id session-poison session-epoch session-cuda
+          session-with-epoch session-with-capturing session-with-capture-stuck session-with-tensor-seq session-with-table-seq poison-session
+          owner-error session-error handle? span? fd-valid? fatal-cuda?
+          Reply reply-ok reply-fail reply-with-value reply-preserve-failure reply-cleanup-blocked
+          reply-session reply-driver reply-value reply-error reply-status
+          Tensor tensor-type tensor-count tensor-addr tensor-data find-tensor tensor-reserve?
+          bind-host bind-device bind-stream bind-module attach-table find-table replace-table
+          active-tables active-bytes keep-table promote-table sweep-tables!
+          preflight! read-tensor! publish-tensor! release-tensor! release-table! wait! close!)
+
+  ;; capture-state is a read-only observation for a stream: (status . active?).
+  ;; Command operations are alloc(bytes), write(ptr, bytes, dtype, words, stream),
+  ;; read(ptr, bytes, dtype, count, stream), stream-sync(stream), free(ptr),
+  ;; module-unload(handle), stream-destroy(stream). A read returns completed words;
+  ;; write may enqueue. A driver must not hide follow-up CUDA calls after a failure.
+  ;; Each method returns (next-driver . (CUresult . value)). No driver is stored in Session.
+  (trait (Driver d !e)
+    (capture-state ((d0 d) (stream int)) -> (pair d (pair int bool)) !e)
+    (driver-call! ((d0 d) (op sym) (args list)) -> (pair d (pair int any)) !e))
+
+  ;; An immutable allocator state, owned by the serialized daemon registry.
+  (struct SessionIds (last int))
+  (def session-ids () -> SessionIds (make-sessionids 0))
+
+  ;; ptr=0 denotes an Alien-owned host vector, never a CUDA or host FFI pointer.
+  ;; Device views may be borrowed; only buffers allocated here are freed here.
+  (struct Tensor (type int) (count int) (addr int) (data (vec int)) (owned bool))
+  (struct TableEntry (handle int) (epoch int) (table tde/Table))
+  (struct TensorEntry (handle int) (view Tensor))
+
+  ;; Streams are kept in registration order for deterministic drain and retry.
+  (struct Session (id int) (owner int) (stream int) (cuda bool) (closed bool)
+    (poison int) (capturing bool) (capture-stuck bool) (epoch int)
+    (streams (list int)) (owned-streams (map int bool)) (mod int)
+    (table-seq int) (tensor-seq int) (tables (map int TableEntry)) (tensors (map int TensorEntry)))
+
+  ;; Reserve disjoint 60-bit positive wire handle ranges per session (rt_common.h: handles stay
+  ;; strictly below 2^60 = 1,152,921,504,606,846,976 to fit Alien's signed 61-bit i64):
+  ;; session id occupies bits 42..59 (18 bits, 1..262,143, wrapping to 1 so closed sessions
+  ;; never exhaust the process; if session 1 stays open across 262,143 other sessions, a wrapped
+  ;; session 1 would share the prefix); tensors use 27-bit generation (bits 15..41, 1..134,217,727,
+  ;; wrapping to 1) above 15 slot bits; tables use 21-bit generation (bits 21..41, 1..2,097,151,
+  ;; wrapping to 1) above 6 slot + 15 zero bits (C wraps generations at 45/38 bits).
+  (def open-session ((ids SessionIds) (owner int) (cuda bool) (stream int)) -> (pair SessionIds (? Session))
+    (let* ((last (sessionids-last ids))
+           (id (if (>= last 262143) 1 (+ 1 last))))
+      (if (or (not (handle? owner)) (if cuda (not (handle? stream)) (not (= stream 0))))
+        (cons ids nil)
+        (cons (make-sessionids id)
+          (make-session id owner stream cuda nil 0 nil nil 0 (if cuda (list stream) nil) (map) 0 0 0 (map) (map))))))
+
+  ;; The original CUDA status, if any, is retained alongside the wire error.
+  (struct (Reply d) (session Session) (driver d) (value any) (error any) (status int) (cleanup-blocked bool))
+  (def (reply-ok d) ((s Session) (d0 d) (v any)) -> (Reply d) (make-reply s d0 v nil 0 nil))
+  (def (reply-fail d) ((s Session) (d0 d) (err any) (rc int)) -> (Reply d)
+    (make-reply s d0 nil err rc (or (not (= (session-poison s) 0)) (= rc 900) (= rc -900) (equal (car err) "ERR_CAPTURE"))))
+
+  ;; Preserve the initiating error, but let either stage stop outer cleanup.
+  (def (reply-preserve-failure d) ((first (Reply d)) (cleanup (Reply d))) -> (Reply d)
+    (make-reply (reply-session cleanup) (reply-driver cleanup) nil (reply-error first) (reply-status first)
+      (or (reply-cleanup-blocked first) (reply-cleanup-blocked cleanup))))
+
+  ;; Exact preflight arithmetic; fd 0 is present, unlike a CUDA handle or pointer.
+  (def handle? ((h int)) -> bool (and (> h 0) (< h (tde/u64-limit))))
+  (def span? ((addr int) (bytes int)) -> bool
+    (and (handle? addr) (>= bytes 0) (<= (+ addr bytes) (tde/u64-limit))))
+  (def fd-valid? ((fd int)) -> bool (>= fd 0))
+
+  ;; 999 is not a sticky CUDA code in this API. Negative forms are also accepted
+  ;; so a forwarding adapter can return -CUresult without losing the classification.
+  (def fatal-cuda? ((rc int)) -> bool
+    (not (null (member (if (< rc 0) (- 0 rc) rc) '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911)))))
+
+  ;; Never replace a previously recorded poison code.
+  (def poison-session ((s Session) (rc int)) -> Session
+    (if (or (= rc 0) (not (= (session-poison s) 0))) s (session-with-poison s rc)))
+
+  ;; Caller authentication is a data check, always before parsing any request args.
+  (def owner-error ((s Session) (owner int)) -> any
+    (if (and (handle? owner) (= (session-owner s) owner)) nil (tde/fault "ERR_OWNER" "foreign DYN_EMB session")))
+
+  ;; A poisoned session refuses even its first request.
+  (def session-error ((s Session) (owner int)) -> any
+    (let ((e (owner-error s owner)))
+      (cond
+        ((not (null e)) e)
+        ((not (= (session-poison s) 0)) (tde/fault "ERR_SESSION_POISONED" "session is poisoned"))
+        ((session-closed s) (tde/fault "ERR_STALE_HANDLE" "closed DYN_EMB session"))
+        (t nil))))
+
+  ;; Do not call CUDA on a graph capture refusal, or try to abort the capture.
+  (def- capture-error () -> (pair str str) (tde/fault "ERR_CAPTURE" "DYN_EMB is not allowed during CUDA Graph capture"))
+  (def- stale () -> (pair str str) (tde/fault "ERR_STALE_HANDLE" "stale DYN_EMB handle"))
+  (def- exhausted () -> (pair str str) (tde/fault "ERR_OOM" "DYN_EMB tensor slot limit reached"))
+
+  ;; Status 900 is a capture refusal except at a completion wait, where it leaves
+  ;; work in flight. Any failed stream wait quarantines everything in the context.
+  (def- (from-status d) ((s Session) (d0 d) (rc int) (op sym) (v any)) -> (Reply d)
+    (let ((code (if (< rc 0) (- 0 rc) rc)))
+      (cond
+        ((= rc 0) (reply-ok s d0 v))
+        ((or (eq op 'stream-sync) (fatal-cuda? rc))
+         (reply-fail (poison-session s rc) d0 (tde/fault "ERR_SESSION_POISONED" (cat "DYN_EMB CUDA " (str op) " failed (" (str rc) ")")) rc))
+        ((= code 900) (reply-fail s d0 (capture-error) rc))
+        (t (reply-fail s d0 (tde/fault "ERR_CUDA" (cat "DYN_EMB CUDA " (str op) " failed (" (str rc) ")")) rc)))))
+
+  ;; Stream descriptors are validated before the first observation or command.
+  (def- streams-valid? ((ss (list int))) -> bool
+    (or (null ss) (and (handle? (car ss)) (streams-valid? (cdr ss)))))
+
+  ;; Live capture inspection is an observation, not a CUDA command or cleanup.
+  (def- (probe-capture! d !e :where (Driver d !e))
+      ((s Session) (d0 d) (ss (list int))) -> (Reply d) !e
+    (if (null ss) (reply-ok s d0 nil)
+      (let* ((r (capture-state d0 (car ss))) (status (car (cdr r))))
+        (cond
+          ((not (= status 0)) (from-status s (car r) status 'capture-state nil))
+          ((cdr (cdr r)) (reply-fail s (car r) (capture-error) 0))
+          (t (probe-capture! s (car r) (cdr ss)))))))
+
+  ;; Check ownership, poison, local capture flags, and every live stream in order.
+  (def (preflight! d !e :where (Driver d !e)) ((s Session) (owner int) (d0 d)) -> (Reply d) !e
+    (let ((err (session-error s owner)))
+      (cond
+        ((not (null err)) (reply-fail s d0 err (if (null (owner-error s owner)) (session-poison s) 0)))
+        ((or (session-capturing s) (session-capture-stuck s)) (reply-fail s d0 (capture-error) 0))
+        ((not (session-cuda s)) (reply-ok s d0 nil))
+        ((or (not (handle? (session-stream s))) (not (streams-valid? (session-streams s))))
+         (reply-fail s d0 (tde/fault "ERR_INVALID_ARG" "invalid DYN_EMB stream") 0))
+        (t (probe-capture! s d0 (session-streams s))))))
+
+  ;; All semantic driver calls go through this single status and poison boundary.
+  (def- (command! d !e :where (Driver d !e)) ((s Session) (d0 d) (op sym) (args list)) -> (Reply d) !e
+    (if (not (= (session-poison s) 0)) (reply-fail s d0 (tde/fault "ERR_SESSION_POISONED" "session is poisoned") (session-poison s))
+      (let* ((r (driver-call! d0 op args)) (ret (cdr r)))
+        (from-status s (car r) (car ret) op (cdr ret)))))
+
+  ;; Attach borrowed or owned streams before submitting work to them; duplicate
+  ;; registrations cannot turn borrowed streams into owned streams or vice versa.
+  (def bind-stream ((s Session) (owner int) (stream int) (owned bool)) -> (? Session)
+    (if (and (null (session-error s owner)) (session-cuda s) (handle? stream)
+             (null (member stream (session-streams s))))
+      (session-with-owned-streams (session-with-streams s (append (session-streams s) (list stream)))
+        (if owned (put (session-owned-streams s) stream t) (session-owned-streams s)))
+      nil))
+
+  ;; An adapter may transfer ownership of a CUDA module that uses these streams.
+  (def bind-module ((s Session) (owner int) (mod-h int)) -> (? Session)
+    (if (and (null (session-error s owner)) (session-cuda s) (handle? mod-h) (= (session-mod s) 0))
+      (session-with-mod s mod-h) nil))
+
+  ;; Tensor slot 0 is reserved by the legacy runtime.
+  (def- empty-slot ((m map) (i int) (end int)) -> int
+    (cond ((>= i end) 0) ((has m i) (empty-slot m (+ i 1) end)) (t i)))
+
+  ;; Advance the 27-bit tensor generation counter (1..134,217,727), wrapping cleanly to 1.
+  (def- next-tensor-seq ((seq int)) -> int
+    (if (>= seq 134217727) 1 (+ seq 1)))
+
+  ;; Capacity check ahead of any allocation or transfer (live slots only; released handles never exhaust the session).
+  (def tensor-reserve? ((s Session) (n int)) -> bool
+    (<= (+ (len (session-tensors s)) n) 32767))
+
+  ;; Mint a tensor capability from a free slot and the advancing 27-bit generation.
+  (def- install-tensor ((s Session) (view Tensor)) -> (pair Session int)
+    (let* ((idx (empty-slot (session-tensors s) 1 32768))
+           (seq (next-tensor-seq (session-tensor-seq s)))
+           (h (+ (* (session-id s) 4398046511104) (* seq 32768) idx))
+           (tensors (put (session-tensors s) idx (make-tensorentry h view))))
+      (cons (session-with-tensors (session-with-tensor-seq s seq) tensors) h)))
+
+  ;; Check the embedded session id first, then the exact live handle/generation.
+  (def find-tensor ((s Session) (h int)) -> (? Tensor)
+    (if (and (handle? h) (= (/ h 4398046511104) (session-id s)))
+      (let ((e (get-or (session-tensors s) (mod h 32768) nil)))
+        (if (and (not (null e)) (= h (tensorentry-handle e))) (tensorentry-view e) nil))
+      nil))
+
+  ;; Drivers exchange vectors of raw words, never references into Alien memory.
+  (def- raw-limit ((dt int)) -> int
+    (cond ((= dt 4) (tde/u64-limit)) ((= dt 8) 65536) ((or (= dt 0) (= dt 2)) 4294967296) (t 0)))
+
+  ;; Host callers can supply signed index values as well as their bit patterns.
+  (def- normalize ((src (vec int)) (lim int) (low int) (i int) (dst (!vec int))) -> (? (vec int))
+    (if (>= i (len src)) dst
+      (let* ((ix (tde/host-index i)) (v (at src ix)))
+        (if (and (integerp v) (>= v low) (< v lim))
+          (normalize src lim low (+ i 1) (put dst ix (if (< v 0) (+ v lim) v))) nil))))
+
+  ;; Register an Alien vector as an existing CPU tensor, with no driver activity.
+  (def bind-host ((s Session) (owner int) (dt int) (words (vec int))) -> (pair Session int)
+    (if (and (null (session-error s owner)) (> (raw-limit dt) 0) (tensor-reserve? s 1))
+      (let* ((lim (raw-limit dt)) (low (if (tde/index-dtype? dt) (- 0 (/ lim 2)) 0))
+             (raw (normalize words lim low 0 (vec-make (len words) 0))))
+        (if (null raw) (cons s 0) (install-tensor s (make-tensor dt (len words) 0 raw nil))))
+      (cons s 0)))
+
+  ;; Register a borrowed CUDA range. Even empty tensors must have a non-null address.
+  (def bind-device ((s Session) (owner int) (dt int) (count int) (ptr int)) -> (pair Session int)
+    (if (and (null (session-error s owner)) (session-cuda s) (> (dtype-count-bytes dt count) -1)
+             (span? ptr (dtype-count-bytes dt count)) (tensor-reserve? s 1))
+      (install-tensor s (make-tensor dt count ptr (vec) nil)) (cons s 0)))
+
+  ;; Validate sizes once for both allocations and transfers, before calling CUDA.
+  (def- dtype-count-bytes ((dt int) (count int)) -> int
+    (let* ((size (tde/dtype-bytes dt)) (n (* size count)))
+      (if (or (= size 0) (< count 0) (> n 68719476736)) -1 n)))
+
+  ;; Advance the 21-bit table generation counter (1..2,097,151), wrapping cleanly to 1.
+  (def- next-table-seq ((seq int)) -> int
+    (if (>= seq 2097151) 1 (+ seq 1)))
+
+  ;; Legacy table slot is the 1-based 6-bit field (low 15 bits stay zero); released tables never exhaust the session.
+  (def attach-table ((s Session) (tab tde/Table)) -> (pair Session int)
+    (let ((idx (empty-slot (session-tables s) 1 64)))
+      (if (= idx 0) (cons s 0)
+        (let* ((seq (next-table-seq (session-table-seq s)))
+               (h (+ (* (session-id s) 4398046511104) (* seq 2097152) (* idx 32768)))
+               (e (make-tableentry h (session-epoch s) tab)))
+          (cons (session-with-tables (session-with-table-seq s seq) (put (session-tables s) idx e)) h)))))
+
+  ;; Handle form matches C and carries the allocating session id.
+  (def- table-entry ((s Session) (h int)) -> (? TableEntry)
+    (if (and (handle? h) (= (mod h 32768) 0) (= (/ h 4398046511104) (session-id s)))
+      (let ((e (get-or (session-tables s) (mod (/ h 32768) 64) nil)))
+        (if (and (not (null e)) (= h (tableentry-handle e))) e nil)) nil))
+
+  ;; Resolve only table handles minted by this session.
+  (def find-table ((s Session) (h int)) -> (? tde/Table)
+    (let ((e (table-entry s h))) (if (null e) nil (tableentry-table e))))
+
+  ;; Replace a live table without changing handle, epoch, or slot.
+  (def replace-table ((s Session) (h int) (tab tde/Table)) -> Session
+    (let ((e (table-entry s h)))
+      (if (null e) s
+        (session-with-tables s (put (session-tables s) (mod (/ h 32768) 64) (tableentry-with-table e tab))))))
+
+  ;; Epoch markers mirror the daemon's dynamic-embedding KEEP/PROMOTE semantics.
+  (def- mark-epoch ((s Session) (h int) (e TableEntry) (epoch int)) -> Session
+    (session-with-tables s (put (session-tables s) (mod (/ h 32768) 64) (tableentry-with-epoch e epoch))))
+  (def keep-table ((s Session) (owner int) (h int)) -> (? Session)
+    (let ((e (if (null (session-error s owner)) (table-entry s h) nil)))
+      (if (null e) nil (mark-epoch s h e 0))))
+  (def promote-table ((s Session) (owner int) (h int) (cur-epoch int)) -> Session
+    (let ((e (if (null (session-error s owner)) (table-entry s h) nil)))
+      (if (and (not (null e)) (= (tableentry-epoch e) cur-epoch)) (mark-epoch s h e (session-epoch s)) s)))
+
+  ;; Accounting is scoped to the owner session and uses the legacy byte formula.
+  (def active-tables ((s Session)) -> int (len (session-tables s)))
+  (def active-bytes ((s Session)) -> int
+    (map-fold (lambda ((n int) (idx int) (e TableEntry)) -> int (+ n (tde/table-byte-size (tableentry-table e)))) 0 (session-tables s)))
+
+  ;; Validate adapter read-back before publishing the words to the pure kernel.
+  (def- valid-words? ((v (vec int)) (lim int) (i int)) -> bool
+    (or (>= i (len v)) (let ((w (at v (tde/host-index i)))) (and (integerp w) (>= w 0) (< w lim) (valid-words? v lim (+ i 1))))))
+
+  ;; Resolve and check the entire span before even probing live capture state.
+  (def (read-tensor! d !e :where (Driver d !e)) ((s Session) (owner int) (d0 d) (h int)) -> (Reply d) !e
+    (let* ((error0 (session-error s owner))
+           (view (if (null error0) (find-tensor s h) nil)))
+      (cond
+        ((not (null error0)) (reply-fail s d0 error0 (if (null (owner-error s owner)) (session-poison s) 0)))
+        ((null view) (reply-fail s d0 (stale) 0))
+        ((= (tensor-addr view) 0) (reply-ok s d0 (tensor-data view)))
+        (t
+         (let* ((ptr (tensor-addr view))
+                (dt (tensor-type view))
+                (n (tensor-count view))
+                (bytes (dtype-count-bytes dt n)))
+           (if (or (not (span? ptr bytes)) (> n 134217724))
+             (reply-fail s d0 (tde/fault "ERR_RANGE" "invalid DYN_EMB tensor span") 0)
+             (let ((g (preflight! s owner d0)))
+               (cond
+                 ((not (null (reply-error g))) g)
+                 ((= n 0) (reply-ok s (reply-driver g) (vec)))
+                 (t
+                  (let* ((r (command! s (reply-driver g) 'read (list ptr bytes dt n (session-stream s))))
+                         (words (reply-value r)))
+                    (cond
+                      ((not (null (reply-error r))) r)
+                      ((and (vecp words) (= (len words) n) (valid-words? words (raw-limit dt) 0)) r)
+                      (t (reply-fail s (reply-driver r) (tde/fault "ERR_CUDA" "invalid DYN_EMB tensor readback") 0)))))))))))))
+
+  ;; Drain every registered live stream before using a destructively scoped command.
+  (def- (drain! d !e :where (Driver d !e)) ((s Session) (d0 d) (streams (list int))) -> (Reply d) !e
+    (if (null streams) (reply-ok s d0 nil)
+      (let ((r (command! s d0 'stream-sync (list (car streams)))))
+        (if (null (reply-error r)) (drain! s (reply-driver r) (cdr streams)) r))))
+
+  ;; A completion wait never performs buffer or module cleanup on failure.
+  (def (wait! d !e :where (Driver d !e)) ((s Session) (owner int) (d0 d)) -> (Reply d) !e
+    (let ((g (preflight! s owner d0)))
+      (if (null (reply-error g)) (drain! s (reply-driver g) (session-streams s)) g)))
+
+  ;; Remove a tracked view after its owning streams have all drained.
+  (def- (drop-tensor! d !e :where (Driver d !e)) ((s Session) (d0 d) (idx int) (view Tensor)) -> (Reply d) !e
+    (let* ((ptr (tensor-addr view))
+           (r (if (tensor-owned view)
+                (if (span? ptr (dtype-count-bytes (tensor-type view) (tensor-count view)))
+                  (command! s d0 'free (list ptr))
+                  (reply-fail s d0 (tde/fault "ERR_RANGE" "invalid DYN_EMB tensor span") 0))
+                (reply-ok s d0 nil))))
+      (if (null (reply-error r))
+        (reply-ok (session-with-tensors s (del (session-tensors s) idx)) (reply-driver r) nil) r)))
+
+  ;; Free even a failed publish's owned allocation only after guarded all-stream drain.
+  (def (release-tensor! d !e :where (Driver d !e)) ((s Session) (owner int) (d0 d) (h int)) -> (Reply d) !e
+    (let* ((err (session-error s owner)) (view (if (null err) (find-tensor s h) nil)))
+      (cond
+        ((not (null err)) (reply-fail s d0 err (if (null (owner-error s owner)) (session-poison s) 0)))
+        ((null view) (reply-fail s d0 (stale) 0))
+        (t (let ((r (wait! s owner d0)))
+             (if (null (reply-error r)) (drop-tensor! s (reply-driver r) (mod h 32768) view) r))))))
+
+  ;; Preserve the initiating failure even if rollback poisons or also fails.
+  (def- (failed-publish! d !e :where (Driver d !e)) ((r (Reply d)) (owner int) (h int)) -> (Reply d) !e
+    (if (reply-cleanup-blocked r) r
+      (reply-preserve-failure r (release-tensor! (reply-session r) owner (reply-driver r) h))))
+
+  ;; Install ownership before enqueueing the write, so a fatal write quarantines it.
+  (def- (write-new! d !e :where (Driver d !e))
+      ((s Session) (owner int) (d0 d) (dt int) (words (vec int)) (bytes int) (ptr int)) -> (Reply d) !e
+    (if (not (span? ptr bytes)) (reply-fail s d0 (tde/fault "ERR_CUDA" "invalid DYN_EMB allocation address") 0)
+      (let* ((r (install-tensor s (make-tensor dt (len words) ptr (vec) t)))
+             (next (car r)) (h (cdr r))
+             (wr (if (= bytes 0) (reply-ok next d0 nil)
+                   (command! next d0 'write (list ptr bytes dt words (session-stream s))))))
+        (if (null (reply-error wr)) (reply-ok next (reply-driver wr) h) (failed-publish! wr owner h)))))
+
+  ;; Publish a native output handle, either an Alien vector or a CUDA tensor.
+  (def (publish-tensor! d !e :where (Driver d !e))
+      ((s Session) (owner int) (d0 d) (dt int) (words (vec int))) -> (Reply d) !e
+    (let* ((err (session-error s owner)) (n (len words)) (bytes (dtype-count-bytes dt n)))
+      (cond
+        ((not (null err)) (reply-fail s d0 err (if (null (owner-error s owner)) (session-poison s) 0)))
+        ((or (< bytes 0) (not (valid-words? words (raw-limit dt) 0)))
+         (reply-fail s d0 (tde/fault "ERR_RANGE" "invalid DYN_EMB output tensor") 0))
+        ((not (tensor-reserve? s 1)) (reply-fail s d0 (exhausted) 0))
+        (t (let ((g (preflight! s owner d0)))
+             (cond
+               ((not (null (reply-error g))) g)
+               ((or (= n 0) (not (session-cuda s)))
+                (let ((r (install-tensor s (make-tensor dt n 0 words nil)))) (reply-ok (car r) (reply-driver g) (cdr r))))
+               (t (let ((r (command! s (reply-driver g) 'alloc (list bytes))))
+                    (if (not (null (reply-error r))) r
+                      (let ((ptr (reply-value r)))
+                        (write-new! s owner (reply-driver r) dt words bytes (if (integerp ptr) ptr 0))))))))))))
+
+  ;; Table destruction also drains every live stream in case the adapter has consumers.
+  (def (release-table! d !e :where (Driver d !e)) ((s Session) (owner int) (d0 d) (h int)) -> (Reply d) !e
+    (let ((err (session-error s owner)))
+      (cond
+        ((not (null err)) (reply-fail s d0 err (if (null (owner-error s owner)) (session-poison s) 0)))
+        ((null (table-entry s h)) (reply-fail s d0 (stale) 0))
+        (t (let ((r (wait! s owner d0)))
+             (if (null (reply-error r))
+               (reply-ok (session-with-tables s (del (session-tables s) (mod (/ h 32768) 64))) (reply-driver r) nil) r))))))
+
+  ;; Sweep all eligible tables after one successful drain, not one per row/table.
+  (def (sweep-tables! d !e :where (Driver d !e)) ((s Session) (owner int) (d0 d) (epoch int)) -> (Reply d) !e
+    (let ((r (wait! s owner d0)))
+      (if (not (null (reply-error r))) r
+        (let* ((old (session-tables s))
+               (left (map-fold (lambda ((m map) (idx int) (e TableEntry)) -> map
+                                 (if (>= (tableentry-epoch e) epoch) (del m idx) m)) old old)))
+          (reply-ok (session-with-tables s left) (reply-driver r) (- (len old) (len left)))))))
+
+  ;; Forget only successful frees. Retain the allocation list on a failed wait.
+  (def- (drop-views! d !e :where (Driver d !e)) ((s Session) (d0 d) (indices (list int))) -> (Reply d) !e
+    (if (null indices) (reply-ok s d0 nil)
+      (let* ((i (car indices)) (e (get (session-tensors s) i)) (r (drop-tensor! s d0 i (tensorentry-view e))))
+        (if (null (reply-error r)) (drop-views! (reply-session r) (reply-driver r) (cdr indices)) r))))
+
+  ;; Remove the successfully destroyed stream from the ordered live set.
+  (def- remove-stream ((ss (list int)) (h int)) -> (list int)
+    (cond ((null ss) nil) ((= (car ss) h) (cdr ss)) (t (cons (car ss) (remove-stream (cdr ss) h)))))
+
+  ;; Destroy only owned streams, removing each successful handle from the live set.
+  (def- (drop-streams! d !e :where (Driver d !e)) ((s Session) (d0 d) (remain (list int))) -> (Reply d) !e
+    (if (null remain) (reply-ok (session-with-closed (session-with-tables (session-with-streams s nil) (map)) t) d0 nil)
+      (let ((h (car remain)))
+        (if (not (has (session-owned-streams s) h)) (drop-streams! s d0 (cdr remain))
+          (let ((r (command! s d0 'stream-destroy (list h))))
+            (if (not (null (reply-error r))) r
+              (drop-streams! (session-with-owned-streams
+                               (session-with-streams s (remove-stream (session-streams s) h))
+                               (del (session-owned-streams s) h)) (reply-driver r) (cdr remain))))))))
+
+  ;; An explicit close is idempotent. Poisoned sessions quarantine CUDA resources
+  ;; for the context owner; no attempt is made to free in-flight buffers or unload.
+  (def (close! d !e :where (Driver d !e)) ((s Session) (owner int) (d0 d)) -> (Reply d) !e
+    (let ((err (owner-error s owner)))
+      (cond
+        ((not (null err)) (reply-fail s d0 err 0))
+        ((session-closed s) (reply-ok s d0 nil))
+        (t (let ((done (wait! s owner d0)))
+             (if (not (null (reply-error done))) done
+               (let* ((indices (map-fold (lambda ((xs (list int)) (idx int) (v TensorEntry)) -> (list int) (cons idx xs)) nil (session-tensors s)))
+                      (views (drop-views! s (reply-driver done) indices))
+                      (next (reply-session views)) (m (session-mod next)))
+                 (if (not (null (reply-error views))) views
+                   (let ((unload (cond ((= m 0) (reply-ok next (reply-driver views) nil))
+                                       ((handle? m) (command! next (reply-driver views) 'module-unload (list m)))
+                                       (t (reply-fail next (reply-driver views) (tde/fault "ERR_INVALID_ARG" "invalid DYN_EMB module") 0)))))
+                     (if (not (null (reply-error unload))) unload
+                       (drop-streams! (session-with-mod next 0) (reply-driver unload) (session-streams next)))))))))))))

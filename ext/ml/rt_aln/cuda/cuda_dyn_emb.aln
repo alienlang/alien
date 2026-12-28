@@ -1,0 +1,274 @@
+;;; Dynamic embedding runtime entry points. The seven legacy DYN_EMB verbs keep
+;;; their V1 framing. GPU sessions stage tensor words through the driver trait;
+;;; all hash, reduction, and optimizer state is host-authoritative Pure Alien.
+;;; The embedding daemon supplies authentication, the session-id authority,
+;;; and a context-bound driver; this module is not a daemon or a GPU kernel.
+
+(module cuda_dyn_emb
+  (import cuda_dyn_emb_driver :as drv)
+  (import cuda_dyn_emb_table :as tde)
+  (import cuda_dyn_emb_math :as dm)
+  (import cuda_dyn_emb_wire :as w)
+  (import str :as s)
+  (export dispatch! request! table-snapshot restore-snapshot!)
+
+  ;; Resolve a snapshot after session validation. An immutable table is a complete
+  ;; snapshot, including raw weights, row state, eviction ranks and counters.
+  (def table-snapshot ((s0 drv/Session) (owner int) (h int)) -> (? tde/Table)
+    (if (null (drv/session-error s0 owner)) (drv/find-table s0 h) nil))
+
+  ;; Restoring a trusted in-process snapshot mints a fresh handle, never reuses the old one.
+  (def (restore-snapshot! d !e :where (drv/Driver d !e))
+      ((s0 drv/Session) (owner int) (d0 d) (tab tde/Table)) -> (drv/Reply d) !e
+    (let ((err (drv/session-error s0 owner)))
+      (if (not (null err)) (refused s0 owner d0 err)
+        (let ((r (drv/attach-table s0 tab)))
+          (if (= (cdr r) 0) (fail s0 d0 "ERR_OOM" "dynamic embedding table limit reached")
+            (let ((g (drv/preflight! s0 owner d0)))
+              (if (not (null (drv/reply-error g))) g
+                (drv/reply-ok (car r) (drv/reply-driver g) (cdr r)))))))))
+
+  ;; Error results keep the unchanged session and driver unless an earlier stage did work.
+  (def- (fail d) ((s0 drv/Session) (d0 d) (code str) (msg str)) -> (drv/Reply d)
+    (drv/reply-fail s0 d0 (tde/fault code msg) 0))
+
+  ;; Ownership must win over poison for a foreign caller, without leaking the poison code.
+  (def- (refused d) ((s0 drv/Session) (owner int) (d0 d) (err any)) -> (drv/Reply d)
+    (drv/reply-fail s0 d0 err (if (null (drv/owner-error s0 owner)) (drv/session-poison s0) 0)))
+
+  ;; CREATE parses dtype/policy separately so an unknown policy is not a parse error.
+  (def- (create! d !e :where (drv/Driver d !e)) ((s0 drv/Session) (owner int) (d0 d) (a vec)) -> (drv/Reply d) !e
+    (let* ((cap (at a 0))
+           (dim (at a 1))
+           (dt (at a 2))
+           (pol (at a 3))
+           (scale (at a 4)))
+      (if (eq pol 'invalid)
+        (fail s0 d0 "ERR_INVALID_ARG" "DYN_EMB_CREATE evict_policy must be lru or lfu")
+        (let ((p (tde/table-plan cap dim dt pol scale)))
+          (cond
+            ((not (null (car p))) (drv/reply-fail s0 d0 (car p) 0))
+            ((>= (drv/active-tables s0) 63)
+             (fail s0 d0 "ERR_OOM" "dynamic embedding table limit reached"))
+            (t
+             (restore-snapshot! s0 owner d0 (tde/table-new cap dim dt pol scale (at a 5) (cdr p)))))))))
+
+  ;; Only index views are legal; checking metadata does not query the driver.
+  (def- bag-meta-error ((ids (? drv/Tensor)) (offs (? drv/Tensor))) -> any
+    (cond
+      ((or (null ids) (null offs)) (tde/fault "ERR_STALE_HANDLE" "stale DYN_EMB ids/offsets handle"))
+      ((not (and (tde/index-dtype? (drv/tensor-type ids)) (tde/index-dtype? (drv/tensor-type offs))))
+       (tde/fault "ERR_INVALID_ARG" "DYN_EMB ids/offsets must be i64 or i32"))
+      ((= (drv/tensor-count offs) 0) (tde/fault "ERR_RANGE" "DYN_EMB offsets must have at least 1 element"))
+      (t nil)))
+
+  ;; Read offsets first and validate against the ID count before reading the ID data.
+  (def- (boundaries! d !e :where (drv/Driver d !e))
+      ((s0 drv/Session) (owner int) (d0 d) (oh int) (ids drv/Tensor) (offs drv/Tensor)) -> (drv/Reply d) !e
+    (let ((r (drv/read-tensor! s0 owner d0 oh)))
+      (if (not (null (drv/reply-error r))) r
+        (let ((e (dm/bag-error (drv/reply-value r) (drv/tensor-type offs) (drv/tensor-count ids))))
+          (if (null e) r (drv/reply-fail s0 (drv/reply-driver r) e 0))))))
+
+  ;; Only the unpooled extension uses the number of selected IDs as the output row count.
+  (def- output-rows ((offs (vec int)) (dt int) (mode int)) -> int
+    (let ((n (- (len offs) 1)))
+      (if (= mode 2) (- (dm/signed-index (at offs (tde/host-index n)) dt) (dm/signed-index (at offs 0) dt)) n)))
+
+  ;; Commit the table update only after the result tensor exists successfully.
+  (def- (finish-lookup! d !e :where (drv/Driver d !e))
+      ((s0 drv/Session) (owner int) (d0 d) (h int) (r (pair tde/Table (vec int)))) -> (drv/Reply d) !e
+    (let ((out (drv/publish-tensor! s0 owner d0 0 (cdr r))))
+      (if (not (null (drv/reply-error out))) out
+        (drv/reply-ok (drv/replace-table (drv/reply-session out) h (car r)) (drv/reply-driver out) (str (drv/reply-value out))))))
+
+  ;; Forward validates all tensor handles, bounds, and output capacity before insertion.
+  (def- (lookup! d !e :where (drv/Driver d !e))
+      ((s0 drv/Session) (owner int) (d0 d) (tab tde/Table) (a vec) (unpooled bool)) -> (drv/Reply d) !e
+    (let* ((h (at a 0)) (ih (at a 1)) (oh (at a 2)) (ids (drv/find-tensor s0 ih)) (offs (drv/find-tensor s0 oh))
+           (e (bag-meta-error ids offs)) (mode (if unpooled 2 (at a 3)))
+           (insert (= (at a (if unpooled 3 4)) 1)))
+      (cond
+        ((or (null ids) (null offs) (not (null e))) (drv/reply-fail s0 d0 e 0))
+        (t (let ((g (drv/preflight! s0 owner d0)))
+             (if (not (null (drv/reply-error g))) g
+               (let* ((br (boundaries! s0 owner (drv/reply-driver g) oh ids offs)) (bounds (drv/reply-value br)))
+                 (cond
+                   ((not (null (drv/reply-error br))) br)
+                   ((not (dm/output-size-ok? (output-rows bounds (drv/tensor-type offs) mode) (tde/table-dim tab)))
+                    (fail s0 (drv/reply-driver br) "ERR_RANGE" "DYN_EMB_LOOKUP output overflow"))
+                   ((not (drv/tensor-reserve? s0 1)) (fail s0 (drv/reply-driver br) "ERR_OOM" "DYN_EMB tensor slot limit reached"))
+                   (t (let* ((width (drv/tensor-type offs))
+                             (ir (if (= (output-rows bounds width 2) 0)
+                                   (drv/reply-ok s0 (drv/reply-driver br) (vec))
+                                   (drv/read-tensor! s0 owner (drv/reply-driver br) ih))))
+                        (if (not (null (drv/reply-error ir))) ir
+                          (finish-lookup! s0 owner (drv/reply-driver ir) h
+                            (dm/lookup-rows tab (drv/reply-value ir) (drv/tensor-type ids) bounds width mode insert)))))))))))))
+
+  ;; Validate hyperparameters before bag values, including C's separate f32-narrowing check.
+  (def- opt-for ((tag sym) (a vec)) -> (pair any dm/Opt)
+    (let* ((lr (at a 4)) (eps (if (eq tag 'sgd) 1.0 (at a 5))) (wd (at a (if (eq tag 'sgd) 5 6)))
+           (b1 (if (eq tag 'adam) (at a 7) 0.0)) (b2 (if (eq tag 'adam) (at a 8) 0.0))
+           (err (dm/adagrad-error lr eps wd)))
+      (cons (if (and (null err) (eq tag 'adam) (not (dm/adam-params-ok? b1 b2)))
+              (tde/fault "ERR_INVALID_ARG" "invalid DYN_EMB_BWD_ADAM betas") err)
+        (dm/make-opt tag lr eps wd b1 b2))))
+
+  ;; Find active slots, then update each once; no row can be inserted by backward.
+  (def- (train! d !e :where (drv/Driver d !e))
+      ((s0 drv/Session) (owner int) (d0 d) (tab tde/Table) (a vec) (opts dm/Opt)
+       (mode int) (ids drv/Tensor) (odt int) (bounds (vec int))) -> (drv/Reply d) !e
+    (let ((ir (drv/read-tensor! s0 owner d0 (at a 2))))
+      (if (not (null (drv/reply-error ir))) ir
+        (let ((dr (drv/read-tensor! s0 owner (drv/reply-driver ir) (at a 1))))
+          (if (not (null (drv/reply-error dr))) dr
+            (let* ((sp (dm/sparse-grad tab (drv/reply-value ir) (drv/tensor-type ids) bounds odt (drv/reply-value dr) mode))
+                   (next (dm/apply-grad tab sp opts)))
+              (drv/reply-ok (drv/replace-table s0 (at a 0) next) (drv/reply-driver dr) (str (dm/sparse-size sp)))))))))
+
+  ;; Check dout's type first, bag metadata second, and dout length after validating offsets.
+  (def- (backward! d !e :where (drv/Driver d !e))
+      ((s0 drv/Session) (owner int) (d0 d) (tab tde/Table) (a vec) (tag sym)) -> (drv/Reply d) !e
+    (let* ((dout (drv/find-tensor s0 (at a 1))) (ids (drv/find-tensor s0 (at a 2))) (offs (drv/find-tensor s0 (at a 3)))
+           (opt (opt-for tag a)) (me (bag-meta-error ids offs)) (mode (at a (tde/host-index (- (len a) 1)))))
+      (cond
+        ((null dout) (fail s0 d0 "ERR_STALE_HANDLE" "stale DYN_EMB dout handle"))
+        ((not (= (drv/tensor-type dout) 0)) (fail s0 d0 "ERR_INVALID_ARG" "invalid DYN_EMB_BWD_ADAGRAD args"))
+        ((not (null (car opt))) (drv/reply-fail s0 d0 (car opt) 0))
+        ((or (null ids) (null offs) (not (null me))) (drv/reply-fail s0 d0 me 0))
+        (t (let ((g (drv/preflight! s0 owner d0)))
+             (if (not (null (drv/reply-error g))) g
+               (let* ((br (boundaries! s0 owner (drv/reply-driver g) (at a 3) ids offs))
+                      (odt (drv/tensor-type offs)) (bounds (drv/reply-value br)))
+                 (cond
+                   ((not (null (drv/reply-error br))) br)
+                   ((< (drv/tensor-count dout) (* (output-rows bounds odt mode) (tde/table-dim tab)))
+                    (fail s0 (drv/reply-driver br) "ERR_RANGE" "DYN_EMB_BWD_ADAGRAD dout size mismatch"))
+                   ((or (= (output-rows bounds odt 2) 0) (= (tde/table-size tab) 0))
+                    (drv/reply-ok s0 (drv/reply-driver br) "0"))
+                   (t (train! s0 owner (drv/reply-driver br) tab a (cdr opt) mode ids odt bounds))))))))))
+
+  ;; Import accepts trailing unused weight elements; never touch one before validating shape.
+  (def- (import! d !e :where (drv/Driver d !e))
+      ((s0 drv/Session) (owner int) (d0 d) (tab tde/Table) (a vec)) -> (drv/Reply d) !e
+    (let* ((kh (at a 1)) (wh (at a 2)) (keys (drv/find-tensor s0 kh)) (weights (drv/find-tensor s0 wh)))
+      (cond
+        ((or (null keys) (null weights)) (fail s0 d0 "ERR_STALE_HANDLE" "stale DYN_EMB_IMPORT keys/weights handle"))
+        ((not (and (tde/index-dtype? (drv/tensor-type keys)) (= (drv/tensor-type weights) (tde/table-dtype tab))))
+         (fail s0 d0 "ERR_INVALID_ARG" "DYN_EMB_IMPORT requires CPU i64/i32 keys and matching-dtype weights"))
+        ((< (drv/tensor-count weights) (* (drv/tensor-count keys) (tde/table-dim tab)))
+         (fail s0 d0 "ERR_RANGE" "DYN_EMB_IMPORT weights too small"))
+        (t (let ((g (drv/preflight! s0 owner d0)))
+             (cond
+               ((not (null (drv/reply-error g))) g)
+               ((= (drv/tensor-count keys) 0) (drv/reply-ok s0 (drv/reply-driver g) "0"))
+               (t (let ((kr (drv/read-tensor! s0 owner (drv/reply-driver g) kh)))
+                    (if (not (null (drv/reply-error kr))) kr
+                      (let ((wr (drv/read-tensor! s0 owner (drv/reply-driver kr) wh)))
+                        (if (not (null (drv/reply-error wr))) wr
+                          (let ((next (dm/import-rows tab (drv/reply-value kr) (drv/tensor-type keys) (drv/reply-value wr) 0)))
+                            (drv/reply-ok (drv/replace-table s0 (at a 0) next) (drv/reply-driver wr) (str (drv/tensor-count keys)))))))))))))))
+
+  ;; If publishing weights fails, release the keys only when it is safe to do so.
+  (def- (export-rollback! d !e :where (drv/Driver d !e))
+      ((r (drv/Reply d)) (owner int) (keys int)) -> (drv/Reply d) !e
+    (if (drv/reply-cleanup-blocked r) r
+      (drv/reply-preserve-failure r (drv/release-tensor! (drv/reply-session r) owner (drv/reply-driver r) keys))))
+
+  ;; Publish legacy I64 keys and matching-dtype weights as separate handles.
+  (def- (export! d !e :where (drv/Driver d !e)) ((s0 drv/Session) (owner int) (d0 d) (tab tde/Table)) -> (drv/Reply d) !e
+    (cond
+      ((not (dm/output-size-ok? (tde/table-size tab) (tde/table-dim tab))) (fail s0 d0 "ERR_RANGE" "DYN_EMB_EXPORT overflow"))
+      ((not (drv/tensor-reserve? s0 2)) (fail s0 d0 "ERR_OOM" "DYN_EMB tensor slot limit reached"))
+      (t (let ((g (drv/preflight! s0 owner d0)))
+           (if (not (null (drv/reply-error g))) g
+             (let* ((rows (dm/export-rows tab)) (kr (drv/publish-tensor! s0 owner (drv/reply-driver g) 4 (car rows))))
+               (if (not (null (drv/reply-error kr))) kr
+                 (let* ((kh (drv/reply-value kr))
+                        (wr (drv/publish-tensor! (drv/reply-session kr) owner (drv/reply-driver kr) (tde/table-dtype tab) (cdr rows))))
+                   (if (not (null (drv/reply-error wr))) (export-rollback! wr owner kh)
+                     (drv/reply-ok (drv/reply-session wr) (drv/reply-driver wr) (cat (str kh) " " (str (drv/reply-value wr)))))))))))))
+
+  ;; Resize and rehash are explicit extensions with transactional replacement.
+  (def- (reshape! d !e :where (drv/Driver d !e))
+      ((s0 drv/Session) (owner int) (d0 d) (tag sym) (h int) (tab tde/Table) (cap int)) -> (drv/Reply d) !e
+    (let ((r (if (eq tag 'resize) (tde/table-resize tab cap) (tde/table-rehash tab cap))))
+      (if (not (null (car r))) (drv/reply-fail s0 d0 (car r) 0)
+        (let ((g (drv/wait! s0 owner d0)))
+          (if (not (null (drv/reply-error g))) g
+            (drv/reply-ok (drv/replace-table s0 h (cdr r)) (drv/reply-driver g) ""))))))
+
+  ;; Static dispatch: there are no runtime callbacks in the registry.
+  (def- (execute! d !e :where (drv/Driver d !e))
+      ((s0 drv/Session) (owner int) (d0 d) (tag sym) (a vec) (tab (? tde/Table))) -> (drv/Reply d) !e
+    (cond
+      ((eq tag 'create)
+       (let ((r (create! s0 owner d0 a)))
+         (if (null (drv/reply-error r)) (drv/reply-ok (drv/reply-session r) (drv/reply-driver r) (str (drv/reply-value r))) r)))
+      ((null tab) (fail s0 d0 "ERR_STALE_HANDLE" "stale DYN_EMB handle"))
+      (t (let ((h (at a 0)))
+        (case tag
+          ((lookup unpooled) (lookup! s0 owner d0 tab a (eq tag 'unpooled)))
+          ((adagrad sgd adam) (backward! s0 owner d0 tab a tag))
+          ((import) (import! s0 owner d0 tab a))
+          ((export) (export! s0 owner d0 tab))
+          ((stats) (let ((g (drv/preflight! s0 owner d0)))
+                     (if (null (drv/reply-error g)) (drv/reply-ok s0 (drv/reply-driver g) (tde/table-stats tab)) g)))
+          ((free) (let ((r (drv/release-table! s0 owner d0 h)))
+                    (if (null (drv/reply-error r)) (drv/reply-ok (drv/reply-session r) (drv/reply-driver r) "") r)))
+          ((resize rehash) (reshape! s0 owner d0 tag h tab (at a 1)))
+          ((score) (let ((next (tde/table-set-score tab (at a 1) (at a 2))))
+                     (if (null next) (fail s0 d0 "ERR_INVALID_ARG" "invalid DYN_EMB_SCORE key, policy or score")
+                       (let ((g (drv/preflight! s0 owner d0)))
+                         (if (null (drv/reply-error g))
+                           (drv/reply-ok (drv/replace-table s0 h next) (drv/reply-driver g) "") g)))))
+          (t (fail s0 d0 "ERR_PARSE" "unknown DYN_EMB verb")))))))
+
+  ;; Check the table handle before parsing any remaining arguments. A valid
+  ;; foreign or stale table capability never reaches a tensor request or CUDA.
+  (def- (parse-dispatch! d !e :where (drv/Driver d !e))
+      ((s0 drv/Session) (owner int) (d0 d) (verb w/Verb) (tokens (list str)) (reply-cap int)) -> (drv/Reply d) !e
+    (let* ((tag (w/verb-tag verb)) (create (eq tag 'create)) (h (if create nil (w/parse-u64 (car tokens))))
+           (tab (if (null h) nil (drv/find-table s0 h))))
+      (cond
+        ((and (not create) (null h)) (fail s0 d0 "ERR_PARSE" (w/verb-bad verb)))
+        ((and (not create) (null tab)) (fail s0 d0 "ERR_STALE_HANDLE" "stale DYN_EMB handle"))
+        (t (let ((a (w/parse-args (w/verb-kinds verb) tokens nil)))
+             (cond
+               ((null a) (fail s0 d0 "ERR_PARSE" (w/verb-bad verb)))
+               ((< reply-cap 192) (fail s0 d0 "ERR_RANGE" "DYN_EMB reply buffer too small"))
+               (t (execute! s0 owner d0 tag a tab))))))))
+
+  ;; Unrelated verbs return nil so the hosting runtime can try another dispatch family.
+  (def (dispatch! d !e :where (drv/Driver d !e))
+      ((s0 drv/Session) (owner int) (d0 d) (name str) (tokens (list str)) (reply-cap int)) -> (drv/Reply d) !e
+    (let ((err (drv/session-error s0 owner)))
+      (cond
+        ((not (null err)) (refused s0 owner d0 err))
+        ((not (s/starts-with name "DYN_EMB_")) (drv/reply-ok s0 d0 nil))
+        (t (let ((v (get-or (w/verbs) name nil)))
+             (cond
+               ((null v) (fail s0 d0 "ERR_PARSE" "unknown DYN_EMB verb"))
+               ((not (= (len tokens) (len (w/verb-kinds v)))) (fail s0 d0 "ERR_PARSE" (w/verb-usage v)))
+               (t (parse-dispatch! s0 owner d0 v tokens reply-cap))))))))
+
+  ;; Reframe a result without dropping the original driver status or ownership state.
+  (def- (framed d) ((r (drv/Reply d)) (id int)) -> (drv/Reply d)
+    (let ((e (drv/reply-error r)) (v (drv/reply-value r)))
+      (drv/reply-with-value r
+        (cond ((not (null e)) (w/error-line id e)) ((null v) nil) (t (w/ok-line id v))))))
+
+  ;; Accept a full V1 request after session validation. Pre-header refusal uses id 0.
+  (def (request! d !e :where (drv/Driver d !e))
+      ((s0 drv/Session) (owner int) (d0 d) (line str)) -> (drv/Reply d) !e
+    (let ((err (drv/session-error s0 owner)))
+      (if (not (null err)) (framed (refused s0 owner d0 err) 0)
+        (let ((tokens (if (> (len line) 16777216) nil (w/request-tokens line))))
+          (if (or (< (len tokens) 3) (not (equal (car tokens) "V1")))
+            (framed (fail s0 d0 "ERR_PARSE" "expected V1 <req_id> <VERB>") 0)
+            (let ((id (w/parse-u64 (nth 1 tokens))) (verb (nth 2 tokens)))
+              (cond
+                ((null id) (framed (fail s0 d0 "ERR_PARSE" "invalid req_id") 0))
+                ((not (w/valid-verb? verb)) (framed (fail s0 d0 "ERR_PARSE" "malformed or overlong verb") id))
+                (t (framed (dispatch! s0 owner d0 verb (cdr (cddr tokens)) 512) id))))))))))

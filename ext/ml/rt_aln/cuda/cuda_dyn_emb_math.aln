@@ -1,0 +1,261 @@
+;;; Host-authoritative reference arithmetic for dynamic embedding tables.
+;;; Transfers are outside this module. Row-wise Adagrad follows the C runtime's
+;;; binary32 reduction order; SGD and Adam are additional sparse optimizers.
+
+(module cuda_dyn_emb_math
+  (import cuda_dyn_emb_table :as tde)
+  (export signed-index bag-error output-size-ok? lookup-rows import-rows export-rows
+          sparse-grad sparse-keys sparse-values sparse-size apply-grad
+          Opt make-opt adagrad-error adam-params-ok?)
+
+  ;; Narrow only when indexing or allocating bounded host vectors.
+  (def- word ((v (vec int)) (i int)) -> int (at v (tde/host-index i)))
+  (def- flane ((v f32-vec) (i int)) -> f64 (at v (tde/host-index i)))
+  (def- words ((n int)) -> (!vec int) (vec-make (tde/host-index n) 0))
+  (def- zeros ((n int)) -> !f32-vec (f32-vec-make (tde/host-index n) 0.0))
+
+  ;; Interpret the raw little-endian tensor word as signed (offsets only).
+  (def signed-index ((v int) (dt int)) -> int
+    (let ((half (if (= dt 2) 2147483648 9223372036854775808)))
+      (if (>= v half) (- v (* half 2)) v)))
+
+  ;; I32 keys sign extend to the same 64-bit representation as I64 keys.
+  (def- key-at ((ids (vec int)) (dt int) (i int)) -> int
+    (tde/key-bits (if (= dt 2) (signed-index (word ids i) dt) (word ids i))))
+
+  ;; Validate every boundary before indexing IDs or changing table state.
+  (def- monotonic? ((offs (vec int)) (dt int) (n int) (i int) (prev int)) -> bool
+    (if (>= i (len offs)) t
+      (let ((v (signed-index (word offs i) dt)))
+        (and (>= v prev) (<= v n) (monotonic? offs dt n (+ i 1) v)))))
+
+  ;; Bounds are not required to start at zero or to cover all of ids.
+  (def bag-error ((offs (vec int)) (dt int) (n int)) -> any
+    (if (= (len offs) 0) (tde/fault "ERR_RANGE" "DYN_EMB offsets must have at least 1 element")
+      (let ((first (signed-index (at offs 0) dt)))
+        (cond
+          ((or (< first 0) (> first n)) (tde/fault "ERR_RANGE" "DYN_EMB offsets[0] out of range"))
+          ((not (monotonic? offs dt n 1 first)) (tde/fault "ERR_RANGE" "DYN_EMB offsets non-monotonic or out of range"))
+          (t nil)))))
+
+  ;; Host materialization must also fit the runtime's flat Alien vector.
+  (def output-size-ok? ((rows int) (dim int)) -> bool (<= (* rows dim) 134217724))
+
+  ;; Read each row before the next key can evict that slot.
+  (def- add-row ((dst (!vec int)) (w (vec int)) (dt int) (base int) (j int)) -> (!vec int)
+    (if (>= j (len w)) dst
+      (let* ((i (+ base j))
+             (sum (tde/f32-add (tde/weight-value (at dst (tde/host-index i)) 0) (tde/weight-value (word w j) dt))))
+        (add-row (put dst (tde/host-index i) (tde/weight-bits sum 0)) w dt base (+ j 1)))))
+
+  ;; Apply mean scaling after accumulation, including misses in denominator.
+  (def- scale-row ((dst (!vec int)) (i int) (end int) (s f64)) -> (!vec int)
+    (if (>= i end) dst
+      (let ((bits (tde/weight-bits (tde/f32-mul (tde/weight-value (at dst (tde/host-index i)) 0) s) 0)))
+        (scale-row (put dst (tde/host-index i) bits) (+ i 1) end s))))
+
+  ;; Unpooled outputs are direct rows; do not add +0 and lose signed zeros.
+  (def- copy-f32 ((dst (!vec int)) (w (vec int)) (dt int) (base int) (i int)) -> (!vec int)
+    (if (>= i (len w)) dst
+      (copy-f32 (put dst (tde/host-index (+ base i)) (if (= dt 0) (word w i) (* (word w i) 65536))) w dt base (+ i 1))))
+
+  ;; The loop cursor stays on a bag until its last ID has been processed.
+  (def- gather ((tab tde/Table) (ids (vec int)) (id-dt int) (offs (vec int)) (off-dt int)
+                (mode int) (insert bool) (b int) (k int) (dst (!vec int))) -> (pair tde/Table (vec int))
+    (let ((dim (tde/table-dim tab)))
+      (if (>= (+ b 1) (len offs)) (cons tab dst)
+        (let* ((s (signed-index (word offs b) off-dt)) (e (signed-index (word offs (+ b 1)) off-dt))
+               (base (* b dim)))
+          (if (< k e)
+            (let* ((r (tde/table-step tab (key-at ids id-dt k) insert nil)) (next (car r)) (slot (cdr r))
+                   ((out (!vec int))
+                    (if (< slot 0) dst
+                      (let* ((row (tde/row-weights (tde/table-row next slot))) (dt (tde/table-dtype tab)))
+                        (if (= mode 2)
+                          (copy-f32 dst row dt (* (- k (signed-index (at offs 0) off-dt)) dim) 0)
+                          (add-row dst row dt base 0))))))
+              (gather next ids id-dt offs off-dt mode insert b (+ k 1) out))
+            (gather tab ids id-dt offs off-dt mode insert (+ b 1) e
+              (if (and (= mode 1) (> (- e s) 1))
+                (scale-row dst base (+ base dim) (tde/f32-div 1.0 (tde/f32 (f64 (- e s))))) dst)))))))
+
+  ;; Mode 0=sum, 1=mean, 2=unpooled over the offset window.
+  (def lookup-rows ((tab tde/Table) (ids (vec int)) (id-dt int) (offs (vec int)) (off-dt int)
+                     (mode int) (insert bool)) -> (pair tde/Table (vec int))
+    (let* ((first (signed-index (at offs 0) off-dt)) (nb (- (len offs) 1))
+           (rows (if (= mode 2) (- (signed-index (word offs nb) off-dt) first) nb)))
+      (gather tab ids id-dt offs off-dt mode insert 0 first (words (* rows (tde/table-dim tab))))))
+
+  ;; Copy a single raw row out of a flat buffer.
+  (def- slice-row ((src (vec int)) (base int) (j int) (dst (!vec int))) -> (vec int)
+    (if (>= j (len dst)) dst (slice-row src base (+ j 1) (put dst (tde/host-index j) (word src (+ base j))))))
+
+  ;; C import touches rows in input order, accepts duplicates (last wins), and resets state.
+  (def import-rows ((tab tde/Table) (keys (vec int)) (dt int) (weights (vec int)) (i int)) -> tde/Table
+    (if (>= i (len keys)) tab
+      (let* ((dim (tde/table-dim tab)) (row (slice-row weights (* i dim) 0 (words dim)))
+             (next (tde/table-step tab (key-at keys dt i) t row)))
+        (import-rows (car next) keys dt weights (+ i 1)))))
+
+  ;; Copy one raw row into a flat export without a float round-trip.
+  (def- copy-row ((row (vec int)) (base int) (j int) (dst (!vec int))) -> (!vec int)
+    (if (>= j (len row)) dst (copy-row row base (+ j 1) (put dst (tde/host-index (+ base j)) (word row j)))))
+
+  ;; Export keys and raw weights in increasing row-slot order.
+  (def- export-loop ((tab tde/Table) (i int) (keys (!vec int)) (weights (!vec int))) -> (pair (vec int) (vec int))
+    (if (>= i (tde/table-size tab)) (cons keys weights)
+      (let ((row (tde/table-row tab i)))
+        (export-loop tab (+ i 1) (put keys (tde/host-index i) (tde/row-key row))
+          (copy-row (tde/row-weights row) (* i (tde/table-dim tab)) 0 weights)))))
+
+  ;; In-memory Table values are immutable snapshots; the legacy export projects just these tensors.
+  (def export-rows ((tab tde/Table)) -> (pair (vec int) (vec int))
+    (let ((n (tde/table-size tab)))
+      (export-loop tab 0 (words n) (words (* n (tde/table-dim tab))))))
+
+  ;; Dedup by live slot; order records first appearance, not map iteration order.
+  (struct Sparse (order (list int)) (grads (map int f32-vec)) (size int))
+
+  ;; Accumulate binary32 gradients, starting a new row at +0.
+  (def- add-grad ((dst !f32-vec) (prev f32-vec) (dout (vec int)) (base int) (scale f64) (i int)) -> f32-vec
+    (if (>= i (len dst)) dst
+      (let ((g (tde/weight-value (word dout (+ base i)) 0)))
+        (add-grad (put dst (tde/host-index i) (tde/f32-add (flane prev i) (tde/f32-mul g scale))) prev dout base scale (+ i 1)))))
+
+  ;; Absent keys do not contribute and do not touch the table. The mean denominator is full bag size.
+  (def- grad-loop ((tab tde/Table) (ids (vec int)) (dt int) (offs (vec int)) (odt int) (dout (vec int))
+                   (mode int) (b int) (k int) (sp Sparse)) -> Sparse
+    (if (>= (+ b 1) (len offs)) (sparse-with-order sp (reverse (sparse-order sp)))
+      (let* ((end (signed-index (word offs (+ b 1)) odt)) (dim (tde/table-dim tab)))
+        (if (>= k end) (grad-loop tab ids dt offs odt dout mode (+ b 1) end sp)
+          (let* ((slot (tde/table-find tab (key-at ids dt k)))
+                 (next (if (< slot 0) sp
+                         (let* ((scale (if (= mode 1) (tde/f32-div 1.0 (tde/f32 (f64 (- end (signed-index (word offs b) odt))))) 1.0))
+                                (base (* (if (= mode 2) (- k (signed-index (at offs 0) odt)) b) dim))
+                                (old (get-or (sparse-grads sp) slot nil))
+                                (prev (if (null old) (zeros dim) old))
+                                (grads (put (sparse-grads sp) slot (add-grad (zeros dim) prev dout base scale 0))))
+                           (if (null old) (make-sparse (cons slot (sparse-order sp)) grads (+ 1 (sparse-size sp)))
+                             (sparse-with-grads sp grads))))))
+            (grad-loop tab ids dt offs odt dout mode b (+ k 1) next))))))
+
+  ;; Build a sparse gradient in first-appearance order.
+  (def sparse-grad ((tab tde/Table) (ids (vec int)) (dt int) (offs (vec int)) (odt int) (dout (vec int)) (mode int)) -> Sparse
+    (grad-loop tab ids dt offs odt dout mode 0 (signed-index (at offs 0) odt) (make-sparse nil (map) 0)))
+
+  ;; Collect sparse rows in first-appearance order without per-row closures.
+  (def- sparse-keys-loop ((tab tde/Table) (slots (list int)) (acc (list int))) -> (list int)
+    (if (null slots) (reverse acc)
+      (sparse-keys-loop tab (cdr slots) (cons (tde/row-key (tde/table-row tab (car slots))) acc))))
+  (def- sparse-values-loop ((sp Sparse) (slots (list int)) (acc (list f32-vec))) -> (list f32-vec)
+    (if (null slots) (reverse acc)
+      (sparse-values-loop sp (cdr slots) (cons (get (sparse-grads sp) (car slots)) acc))))
+
+  ;; Sparse gradient accessors preserve deterministic row order.
+  (def sparse-keys ((tab tde/Table) (sp Sparse)) -> (list int)
+    (sparse-keys-loop tab (sparse-order sp) nil))
+  (def sparse-values ((sp Sparse)) -> (list f32-vec)
+    (sparse-values-loop sp (sparse-order sp) nil))
+
+  ;; Hyperparameters are narrowed at the math boundary, before any update.
+  (struct Opt (kind sym) (lr f64) (eps f64) (wd f64) (beta1 f64) (beta2 f64))
+
+  ;; Preserve C's distinction between invalid f64 and invalid narrowed epsilon.
+  (def adagrad-error ((lr f64) (eps f64) (wd f64)) -> any
+    (cond
+      ((not (and (tde/nonnegative-f32? lr) (tde/nonnegative-f32? eps) (f64> eps 0.0) (tde/nonnegative-f32? wd)))
+       (tde/fault "ERR_INVALID_ARG" "invalid DYN_EMB_BWD_ADAGRAD args"))
+      ((f64= (tde/f32 eps) 0.0) (tde/fault "ERR_INVALID_ARG" "invalid narrowed DYN_EMB_BWD_ADAGRAD args"))
+      (t nil)))
+
+  ;; A beta which narrows to 1 would make the bias correction singular.
+  (def adam-params-ok? ((b1 f64) (b2 f64)) -> bool
+    (and (tde/nonnegative-f32? b1) (tde/nonnegative-f32? b2) (f64< (tde/f32 b1) 1.0) (f64< (tde/f32 b2) 1.0)))
+
+  ;; Coupled weight decay, with an explicit zero fast path to avoid 0 * inf.
+  (def- effective ((row tde/Row) (g f32-vec) (dt int) (wd f64) (i int)) -> f64
+    (if (f64= wd 0.0) (flane g i)
+      (tde/f32-add (flane g i) (tde/f32-mul wd (tde/weight-value (word (tde/row-weights row) i) dt)))))
+
+  ;; Use seventeen accumulators: sixteen lane-wise prefixes plus a sequential tail.
+  (def- squares ((row tde/Row) (g f32-vec) (dt int) (wd f64) (i int) (stop int) (lanes !f32-vec)) -> f32-vec
+    (if (>= i stop) lanes
+      (let* ((j (mod i 16)) (x (effective row g dt wd i)) (sum (tde/f32-add (at lanes (tde/host-index j)) (tde/f32-mul x x))))
+        (squares row g dt wd (+ i 1) stop (put lanes (tde/host-index j) sum)))))
+
+  ;; C sums the 16 lanes in ascending order before accumulating the remaining tail.
+  (def- lane-sum ((v f32-vec) (i int) (s f64)) -> f64
+    (if (>= i 16) s (lane-sum v (+ i 1) (tde/f32-add s (flane v i)))))
+  (def- tail-sum ((row tde/Row) (g f32-vec) (dt int) (wd f64) (i int) (s f64)) -> f64
+    (if (>= i (len g)) s
+      (let ((x (effective row g dt wd i))) (tail-sum row g dt wd (+ i 1) (tde/f32-add s (tde/f32-mul x x))))))
+
+  ;; Underflow of all squared terms does not imply all gradients were zero.
+  (def- nonzero? ((g f32-vec) (i int)) -> bool
+    (and (< i (len g)) (or (not (f64= (flane g i) 0.0)) (nonzero? g (+ i 1)))))
+
+  ;; SGD and Adagrad share the non-fused row update; Adagrad has a safe-div fallback.
+  (def- update-weights ((row tde/Row) (g f32-vec) (dt int) (wd f64) (lr f64) (denom f64) (step f64)
+                        (fallback bool) (i int) (dst (!vec int))) -> (vec int)
+    (if (>= i (len g)) dst
+      (let* ((ge (effective row g dt wd i)) (w (tde/weight-value (word (tde/row-weights row) i) dt))
+             (u (if fallback (tde/f32-mul lr (tde/f32-div ge denom)) (tde/f32-mul ge step))))
+        (update-weights row g dt wd lr denom step fallback (+ i 1) (put dst (tde/host-index i) (tde/weight-bits (tde/f32-sub w u) dt))))))
+
+  ;; Apply RowwiseAdagrad, including zero-gradient and step overflow/underflow cases.
+  (def- adagrad ((row tde/Row) (grad f32-vec) (dt int) (h Opt)) -> tde/Row
+    (let* ((dim (len grad)) (stop (- dim (mod dim 16))) (wd (tde/f32 (opt-wd h))) (lr (tde/f32 (opt-lr h)))
+           (lanes (squares row grad dt wd 0 stop (f32-vec-make 16 0.0)))
+           (sum (tail-sum row grad dt wd stop (if (= stop 0) 0.0 (lane-sum lanes 0 0.0))))
+           (acc (tde/row-acc row))
+           (next (if (f64= sum 0.0) acc (tde/f32-add acc (tde/f32-mul sum (tde/f32-div 1.0 (tde/f32 (f64 dim))))))))
+      (if (and (f64= sum 0.0) (f64= wd 0.0) (not (nonzero? grad 0))) row
+        (let* ((denom (tde/f32-add (tde/f32 (f64sqrt next)) (tde/f32 (opt-eps h)))) (step (tde/f32-div lr denom))
+               (fallback (or (not (tde/finite? step)) (and (f64= step 0.0) (not (f64= lr 0.0)))))
+               (weights (update-weights row grad dt wd lr denom step fallback 0 (words dim))))
+          (tde/row-trained row weights next (tde/row-m row) (tde/row-v row) (tde/row-step row))))))
+
+  ;; Integer exponentiation for per-row Adam bias correction (no float step cast).
+  (def- power ((x f64) (n int) (acc f64)) -> f64
+    (if (= n 0) acc
+      (power (f64* x x) (/ n 2) (if (= (mod n 2) 0) acc (f64* acc x)))))
+
+  ;; Adam uses per-row step counts, binary32 moments and coupled weight decay.
+  (def- adam-loop ((row tde/Row) (g f32-vec) (dt int) (h Opt) (i int) (c1 f64) (c2 f64) (n int)
+                   (w (!vec int)) (m !f32-vec) (v !f32-vec)) -> tde/Row
+    (if (>= i (len g)) (tde/row-trained row w (tde/row-acc row) m v n)
+      (let* ((b1 (tde/f32 (opt-beta1 h))) (b2 (tde/f32 (opt-beta2 h)))
+             (ge (effective row g dt (tde/f32 (opt-wd h)) i))
+             (pm (if (= n 1) 0.0 (flane (tde/row-m row) i))) (pv (if (= n 1) 0.0 (flane (tde/row-v row) i)))
+             (nm (tde/f32-add (tde/f32-mul b1 pm) (tde/f32-mul (tde/f32-sub 1.0 b1) ge)))
+             (nv (tde/f32-add (tde/f32-mul b2 pv) (tde/f32-mul (tde/f32-sub 1.0 b2) (tde/f32-mul ge ge))))
+             (denom (tde/f32-add (tde/f32 (f64sqrt (tde/f32-div nv c2))) (tde/f32 (opt-eps h))))
+             (delta (tde/f32-mul (tde/f32 (opt-lr h)) (tde/f32-div (tde/f32-div nm c1) denom)))
+             (cur (tde/weight-value (word (tde/row-weights row) i) dt)) (ix (tde/host-index i)))
+        (adam-loop row g dt h (+ i 1) c1 c2 n (put w ix (tde/weight-bits (tde/f32-sub cur delta) dt))
+          (put m ix nm) (put v ix nv)))))
+
+  ;; Compute the next row's moments and bias denominators once per active row.
+  (def- adam ((row tde/Row) (g f32-vec) (dt int) (h Opt)) -> tde/Row
+    (let* ((n (+ 1 (tde/row-step row))) (d (len g))
+           (c1 (tde/f32 (f64- 1.0 (power (tde/f32 (opt-beta1 h)) n 1.0))))
+           (c2 (tde/f32 (f64- 1.0 (power (tde/f32 (opt-beta2 h)) n 1.0)))))
+      (adam-loop row g dt h 0 c1 c2 n (words d) (zeros d) (zeros d))))
+
+  ;; SGD has no state; preserve any state belonging to the other optimizers.
+  (def- sgd ((row tde/Row) (g f32-vec) (dt int) (h Opt)) -> tde/Row
+    (let* ((lr (tde/f32 (opt-lr h)))
+           (w (update-weights row g dt (tde/f32 (opt-wd h)) lr 1.0 lr nil 0 (vec-make (len g) 0))))
+      (tde/row-trained row w (tde/row-acc row) (tde/row-m row) (tde/row-v row) (tde/row-step row))))
+
+  ;; Apply one optimizer update per unique live slot in encounter order.
+  (def- apply-loop ((tab tde/Table) (sp Sparse) (slots (list int)) (h Opt)) -> tde/Table
+    (if (null slots) tab
+      (let* ((slot (car slots)) (row (tde/table-row tab slot)) (g (get (sparse-grads sp) slot)) (dt (tde/table-dtype tab))
+             (next (case (opt-kind h) ((sgd) (sgd row g dt h)) ((adam) (adam row g dt h)) (t (adagrad row g dt h)))))
+        (apply-loop (tde/table-set-row tab slot next) sp (cdr slots) h))))
+
+  ;; Backward never modifies hit counters or eviction metadata.
+  (def apply-grad ((tab tde/Table) (sp Sparse) (h Opt)) -> tde/Table
+    (apply-loop tab sp (sparse-order sp) h))
+)
