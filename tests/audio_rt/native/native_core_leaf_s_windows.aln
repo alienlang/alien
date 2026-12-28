@@ -1,0 +1,182 @@
+;;; tests/audio_rt/native/native_core_leaf_s_windows.aln -- Windows inline-header parity, audits and mutants for native_core_leaf_s_test.aln.
+
+(module native.native_core_leaf_s_windows
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (find-tool))
+  (import native.native_core_leaf_s_host :only (ok run-driver))
+  (export check-windows)
+
+  ;; Select the Windows leaf configuration without changing the headers' inline linkage.
+  (def- windows-args ((cc str) (dialect str)) -> (list str)
+    (list cc (cat "-std=" dialect) "-D_WIN32" "-DADSP_WIN32_INLINE_LEAVES"
+          "-x" (if (equal dialect "c++17") "c++" "c")))
+
+  ;; Compile the existing Windows headers as the translation unit for the Alien driver.
+  (def- header-args ((cc str) (root str) (dialect str)) -> (list str)
+    (append (windows-args cc dialect)
+            (list "-include" (sh/path-join root "ext/audio_rt/native/adsp_fifo.h")
+                  "-include" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h"))))
+
+  ;; Link and exercise the header object without adding a C translation unit to call it.
+  (def- windows-parity ((cc str) (root str) (dir str) (dialect str) (flags (list str)) (tag str) (tgt str)) -> bool (!io !exec)
+    (let ((obj (sh/path-join dir (cat tag ".o"))))
+      (and (ok (cat "compile " tag)
+               (append (header-args cc root dialect)
+                       (append flags (list "-Dstatic=" "-Dinline=" "-O2" "-Wall" "-Wextra" "-Werror"
+                                           "-fstrict-aliasing" "-ffunction-sections" "-c" "/dev/null" "-o" obj))))
+           (run-driver cc dir tag (list (if (s/contains tgt "darwin") "-Wl,-dead_strip" "-Wl,--gc-sections")
+                                   (sh/path-join dir "core_driver.o") (sh/path-join dir "register_probe.o") obj) ""))))
+
+  ;; Extract one LLVM IR definition with its body, including load/store alias metadata.
+  (def- ir-definition ((ir str) (sym str)) -> str
+    (let* ((start (string-find ir (cat "@" sym "(") 0))
+           (end (if (fx< start 0) -1 (string-find ir "\n}" start))))
+      (if (fx< end 0) "" (sub ir start end))))
+
+  ;; Reject integer TBAA on loads, stores and byte intrinsics. LLVM can fold a typed
+  ;; loop into either llvm.memset or llvm.memcpy and retain its alias metadata.
+  (def- alias-safe ((lines (list str))) -> bool
+    (or (null lines)
+        (let ((line (car lines)))
+          (and (not (and (s/contains line "!tbaa")
+                         (or (s/contains line "@llvm.memset.") (s/contains line "@llvm.memcpy.")
+                             (s/contains line "load i") (s/contains line "store i"))))
+               (alias-safe (cdr lines))))))
+
+  ;; Use Clang's AST to pin the pragma scope and LLVM IR to pin byte-based access to float storage
+  ;; and arrays of float pointers. These checks exercise the actual header under strict aliasing.
+  (def- header-audit ((clang str) (root str)) -> bool (!io !exec)
+    (let* ((args (header-args clang root "c11"))
+           (ast (sh/exec-cmd (append args (list "-ffp-contract=off" "-fsyntax-only" "-Xclang" "-ast-dump" "/dev/null")) ""))
+           (out (at ast 1)) (blend (string-find out " adsp_s_core_swap_blend " 0))
+           (next (if (fx< blend 0) -1 (string-find out " adsp_s_core_swap_proc_begin " blend)))
+           (ir (sh/exec-cmd (append args (list "-Dstatic=" "-Dinline=" "-O2" "-fstrict-aliasing" "-S" "-emit-llvm" "/dev/null" "-o" "-")) ""))
+           (move (ir-definition (at ir 1) "adsp_s_core_swap_u32_move"))
+           (chan (ir-definition (at ir 1) "adsp_s_chan64"))
+           (mix (ir-definition (at ir 1) "adsp_s_core_swap_blend")))
+      (if (and (fx= (at ast 0) 0) (fx>= next 0)
+               (not (s/contains (sub out 0 blend) "FPContractMode="))
+               (s/contains (sub out blend next) "FPContractMode=0")
+               (not (s/contains (sub out blend next) "FPContractMode=1"))
+               (not (s/contains (sub out next (len out)) "FPContractMode="))
+               (fx= (at ir 0) 0) (s/contains move "llvm.memset") (s/contains move "llvm.memcpy")
+               (s/contains chan "load i64") (s/contains mix "store float")
+               (alias-safe (s/split-lines (cat move "\n" chan "\n" mix))))
+          (progn (print "[OK] native_core_leaf_s_test (Windows header FP pragma scope and alias metadata)") t)
+          (progn (print-err (cat "[FAIL] native_core_leaf_s_test Windows header FP pragma scope or alias metadata\n"
+                                (at ast 2) (at ir 2))) nil))))
+
+  ;; Eight float words expose typed zero and copy stores even without IPA modref.
+  ;; The volatile operands differ by 2^-46 between fused and unfused evaluation.
+  (def- header-smoke-source () -> str
+    (cat
+      "#if defined(__clang__)\n"
+      "#pragma STDC FP_CONTRACT OFF\n"
+      "#endif\n"
+      "#include \"adsp_swap_rack.h\"\n"
+      "#ifdef __cplusplus\n"
+      "extern \"C\" { ADSP_DECLARE_KERNEL(adsp_w1_gain_mix); }\n"
+      "static_assert(sizeof(adsp_kernel_vtable ADSP_KERNEL_VTABLE(adsp_w1_gain_mix)) == sizeof(adsp_kernel_vtable));\n"
+      "#endif\n"
+      "static __attribute__((noinline)) float mul_add(float a, float b, float c) {\n"
+      "  return a * b + c;\n"
+      "}\n"
+      "int main(void) {\n"
+      "  static struct adsp_swap_rack rack;\n"
+      "  rack.swap_state = ADSP_SWAP_DONE;\n"
+      "  rack.active_idx = 1;\n"
+      "  if (adsp_swap_rack_state(&rack) != ADSP_SWAP_DONE || adsp_swap_rack_active_idx(&rack) != 1) return 1;\n"
+      "  float d[8] = {1, 2, 3, 4, 5, 6, 7, 8}, s[8] = {4, 8, 12, 16, 20, 24, 28, 32};\n"
+      "  if (adsp_s_core_swap_u32_move((uint32_t *)d, 0, NULL, 0, 8) != 8) return 2;\n"
+      "  for (int i = 0; i < 8; i++) if (d[i] != 0.f) return 2;\n"
+      "  float *outs[] = {d}, *xfs[] = {s};\n"
+      "  if (adsp_s_core_swap_blend((const uint64_t *)outs, (const uint64_t *)xfs,\n"
+      "                            ((int64_t)1 << 32) | 16, 1, 2, 1) != 1) return 3;\n"
+      "  if (d[0] != 2.f || d[1] != 8.f) return 3;\n"
+      "  if (adsp_s_core_swap_u32_move((uint32_t *)d, 0, (const uint32_t *)s, 0, 8) != 8) return 4;\n"
+      "  for (int i = 0; i < 8; i++) if (d[i] != s[i]) return 4;\n"
+      "  volatile float a = 0x1.000002p0f, b = 0x1.fffffcp-1f, c = -1.f;\n"
+      "  return mul_add(a, b, c) == 0.f ? 0 : 5;\n"
+      "}\n"))
+
+  ;; Compile and run the same caller in each dialect. Clang honors the STDC pragma;
+  ;; GCC needs the command-line setting for the caller's unfused baseline.
+  (def- run-header-smoke ((cc str) (root str) (dir str) (dialect str) (flags (list str)) (fault str) (expected i64)) -> bool (!io !exec)
+    (let* ((bin (sh/path-join dir "header_smoke")) (tag (cat (sh/basename cc) " " dialect fault))
+           (version (sh/exec-cmd (list cc "--version") ""))
+           (fp-flags (if (s/contains (at version 1) "clang") nil (list "-ffp-contract=off"))))
+      (and (ok (cat "compile header smoke " tag)
+               (append (windows-args cc dialect)
+                       (append (append flags fp-flags) (list "-O2" "-fstrict-aliasing" "-Wall" "-Wextra" "-Werror"
+                                           "-pedantic-errors" (cat "-I" (sh/path-join root "ext/audio_rt/native"))
+                                           (cat bin ".c") "-o" bin))))
+           (let ((rc (at (sh/exec-cmd (list bin) "") 0)))
+             (if (fx= rc expected)
+                 (progn (print (cat "[OK] native_core_leaf_s_test header smoke " tag
+                                    (if (fx= expected 0) "" (cat " rejected (rc=" (str rc) ")")))) t)
+                 (progn (print-err (cat "[FAIL] native_core_leaf_s_test header smoke " tag
+                                        " rc=" (str rc) " expected=" (str expected))) nil))))))
+
+  ;; Run the caller without removing inline linkage, even on hosts without FMA.
+  (def- check-header-smoke ((cc str) (root str) (dir str) (fma bool)) -> bool (!io !fs !exec)
+    (let ((cxx (find-tool "clang++")) (gcc (find-tool "gcc")) (gxx (find-tool "g++"))
+          (flags (if fma (list "-mfma") nil)))
+      (write-file (sh/path-join dir "header_smoke.c") (header-smoke-source))
+      (and (run-header-smoke cc root dir "c11" flags "" 0)
+           (if cxx (run-header-smoke cxx root dir "c++17" flags "" 0)
+               (progn (print "[SKIP] native_core_leaf_s_test header smoke C++17: clang++ not found") t))
+           (if gcc
+               (and (run-header-smoke gcc root dir "c11" nil "" 0)
+                    (if fma (run-header-smoke gcc root dir "gnu11" flags "" 0)
+                        (progn (print "[SKIP] native_core_leaf_s_test header smoke GCC GNU11: needs x86-64 FMA") t)))
+               (progn (print "[SKIP] native_core_leaf_s_test header smoke C11 and GNU11: gcc not found") t))
+           (if gxx (run-header-smoke gxx root dir "c++17" nil "" 0)
+               (progn (print "[SKIP] native_core_leaf_s_test header smoke C++17: g++ not found") t)))))
+
+  ;; Shadow the production header only for this compile. Require the designated assertion.
+  (def- run-header-mutant ((cc str) (root str) (dir str) (scratch str) (src str)
+                          (flags (list str)) (name str) (expected i64)) -> bool (!io !fs !exec)
+    (write-file (sh/path-join scratch "adsp_swap_rack.h") src)
+    (run-header-smoke cc root dir "c11" (cons (cat "-I" scratch) flags) (cat " " name) expected))
+
+  ;; Compile each fault in isolation so the zero check cannot mask a copy regression.
+  (def- check-header-mutants ((clang (? str)) (gcc (? str)) (root str) (dir str) (tgt str) (fma bool)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((src (read-file (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h")))
+           (scratch (sh/path-join dir "header_mutants"))
+           (zero (s/replace-all src "else memset((uint8_t *)d + doff * 4, 0, (size_t)n * 4u);"
+                                "else for (int64_t i = 0; i < n; i++) d[doff + i] = 0;"))
+           (copy (s/replace-all src "if (s) memcpy((uint8_t *)d + doff * 4, (const uint8_t *)s + soff * 4, (size_t)n * 4u);"
+                                "if (s) { for (int64_t i = 0; i < n; i++) d[doff + i] = s[soff + i]; }")))
+      (and (sh/mkdir-p scratch)
+           (if (and gcc (equal tgt "x86-64-linux")
+                    (let ((version (sh/exec-cmd (list gcc "--version") "")))
+                      (and (fx= (at version 0) 0)
+                           (not (s/contains (string-downcase (cat (at version 1) (at version 2))) "clang")))))
+               (and (run-header-mutant gcc root dir scratch zero nil "typed zero" 2)
+                    (run-header-mutant gcc root dir scratch copy nil "typed copy" 4))
+               (progn (print "[SKIP] native_core_leaf_s_test header typed zero and copy mutants: needs GCC on x86-64 Linux") t))
+           (if (and clang fma)
+               (and (run-header-mutant clang root dir scratch (cat src "\n#pragma STDC FP_CONTRACT ON\n")
+                                      (list "-mfma") "FP_CONTRACT ON" 5)
+                    (run-header-mutant clang root dir scratch (cat src "\n#pragma STDC FP_CONTRACT DEFAULT\n")
+                                      (list "-mfma") "FP_CONTRACT DEFAULT" 5))
+               (progn (print "[SKIP] native_core_leaf_s_test header FP_CONTRACT mutants: needs clang and x86-64 FMA") t)))))
+
+  ;; Run the portable C11 copies everywhere and retain the FMA dialect checks on suitable hosts.
+  (def check-windows ((cc str) (root str) (dir str) (tgt str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((clang (find-tool "clang")) (cxx (find-tool "clang++")) (gcc (find-tool "gcc"))
+          (fma (and (equal tgt "x86-64-linux") (s/contains (read-file "/proc/cpuinfo") " fma"))))
+      (and (check-header-smoke cc root dir fma)
+           (check-header-mutants clang gcc root dir tgt fma)
+           (windows-parity cc root dir "c11" (list "-ffp-contract=off") "windows_c11" tgt)
+           (if clang (header-audit clang root)
+               (progn (print "[SKIP] native_core_leaf_s_test Windows header scope and alias audit: clang not found") t))
+           (if (and clang fma) (windows-parity clang root dir "c11" (list "-mfma") "windows_clang_fma" tgt)
+               (progn (print "[SKIP] native_core_leaf_s_test Windows C11 FMA: needs clang and x86-64 FMA") t))
+           (if (and cxx fma) (windows-parity cxx root dir "c++17" (list "-mfma") "windows_cxx_fma" tgt)
+               (progn (print "[SKIP] native_core_leaf_s_test Windows C++17 FMA: needs clang++ and x86-64 FMA") t))
+           (if (and gcc fma)
+               (and (windows-parity gcc root dir "c11" nil "windows_gcc_c11" tgt)
+                    (windows-parity gcc root dir "gnu11" (list "-mfma") "windows_gcc_fma" tgt))
+               (progn (print "[SKIP] native_core_leaf_s_test Windows GCC aliasing and FMA: needs gcc and x86-64 FMA") t))))))

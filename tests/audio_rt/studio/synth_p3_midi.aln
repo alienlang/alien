@@ -1,0 +1,172 @@
+;;; tests/audio_rt/studio/synth_p3_midi.aln -- MIDI 1.0, UMP and MPE allocator checks for synth_p3_test.aln.
+
+(module studio.synth_p3_midi
+  (import audio_rt.midi_ump :as mu)
+  (import studio.synth_p3_common :only (need))
+  (export test-midi1-parser test-ump-parser test-mpe-allocator)
+
+  ;; ---- 4. MIDI 1.0, MIDI 2.0 UMP (MT 0x2 & 0x4), & MPE Generation-Tracked Allocator Tests ----
+
+  ;; Test MIDI 1.0 byte-stream framing (2-byte, 3-byte, running status, inline realtime, SysEx/Common cancel, vel=0->Off).
+  (def test-midi1-parser () -> i64 !io
+    (let* (;; Stream:
+           ;; - 0x90 60 100        -> NoteOn(ch=0, 60, vel=100)
+           ;; - 64 0xF8 80         -> inline Realtime 0xF8 mid-running-status + NoteOn(ch=0, 64, vel=80)
+           ;; - 60 0               -> running status NoteOn vel=0 -> NoteOff(ch=0, 60)
+           ;; - 0xC2 42 43         -> 2-byte ProgChange(ch=2, 42) + running status ProgChange(ch=2, 43)
+           ;; - 0xD1 90            -> 2-byte ChanPress(ch=1, 90)
+           ;; - 0xF0 1 2 0xFA 3 0xF7 50 51 -> SysEx cancels running status (0xFA emitted inline; 50 51 ignored!)
+           ;; - 0xE3 0 64          -> PitchBend(ch=3, center=0.0)
+           ;; - 0xF2 1 2 10 20     -> System Common Song Position cancels running status (1 2 payload, 10 20 ignored!)
+           ;; - 0xB0 123 0         -> CC123 All Notes Off
+           (bs (list 144 60 100 64 248 80 60 0 194 42 43 209 90
+                     240 1 2 250 3 247 50 51
+                     227 0 64
+                     242 1 2 10 20
+                     176 123 0))
+           (res (mu/midi1-parse-bytes (mu/midi1-init) bs))
+           (evs (cdr res))
+           (_0 (need (fx= (len evs) 10) (cat "midi1 expected 10 events, got " (str (len evs)))))
+           (e0 (nth 0 evs)) (e1 (nth 1 evs)) (e2 (nth 2 evs)) (e3 (nth 3 evs))
+           (e4 (nth 4 evs)) (e5 (nth 5 evs)) (e6 (nth 6 evs)) (e7 (nth 7 evs))
+           (e8 (nth 8 evs)) (e9 (nth 9 evs))
+           (_1 (need (match e0 ((mu/MidiNoteOn 0 0 60 _ 100) t) (_ nil)) "e0 NoteOn 60"))
+           (_2 (need (match e1 ((mu/MidiRealtime 248) t) (_ nil)) "e1 inline RT 0xF8"))
+           (_3 (need (match e2 ((mu/MidiNoteOn 0 0 64 _ 80) t) (_ nil)) "e2 running-status NoteOn 64"))
+           (_4 (need (match e3 ((mu/MidiNoteOff 0 0 60 _ 0) t) (_ nil)) "e3 NoteOn vel=0 -> NoteOff 60"))
+           (_5 (need (match e4 ((mu/MidiProg 0 2 42) t) (_ nil)) "e4 2-byte Prog 42"))
+           (_6 (need (match e5 ((mu/MidiProg 0 2 43) t) (_ nil)) "e5 running 2-byte Prog 43"))
+           (_7 (need (match e6 ((mu/MidiChanPress 0 1 _) t) (_ nil)) "e6 2-byte ChanPress"))
+           (_8 (need (match e7 ((mu/MidiRealtime 250) t) (_ nil)) "e7 inline RT 0xFA inside SysEx"))
+           (_9 (need (match e8 ((mu/MidiPitchBend 0 3 b 8192) (f64= b 0.0)) (_ nil)) "e8 PitchBend center"))
+           (_10 (need (match e9 ((mu/MidiCC 0 0 123 _ 0) t) (_ nil)) "e9 CC123 after SysCommon cancel")))
+      (print "  [OK] MIDI 1.0 parser: 2/3-byte, running status, inline RT 0xF8/FA, SysEx/Common cancel, vel=0->Off")
+      0))
+
+  ;; Test MIDI 2.0 UMP MT 0x2 & MT 0x4 (vel16=0 stays NoteOn, piecewise 32-bit pitch-bend norm in [-1, 1]).
+  (def test-ump-parser () -> i64 !io
+    (let* (;; Piecewise 32-bit pitch-bend exact endpoints & center
+           (_p0 (need (f64= (mu/midi2-pb32-norm 0) -1.0) "pb32(0) != -1.0"))
+           (_p1 (need (f64< (mu/midi2-pb32-norm 2147483647) 0.0) "pb32(2^31-1) not < 0"))
+           (_p2 (need (f64= (mu/midi2-pb32-norm 2147483648) 0.0) "pb32(2^31) != 0.0"))
+           (_p3 (need (f64> (mu/midi2-pb32-norm 2147483649) 0.0) "pb32(2^31+1) not > 0"))
+           (_p4 (need (f64= (mu/midi2-pb32-norm 4294967295) 1.0) "pb32(2^32-1) != +1.0"))
+           (_v0 (need (and (f64= (mu/midi2-vel16-norm 0) 0.0) (f64= (mu/midi2-vel16-norm 65535) 1.0)) "vel16 norm"))
+           ;; UMP word stream:
+           ;; 1) MT 0x2 group=1 NoteOn ch=2 note=60 vel=0 -> NoteOff (MIDI 1.0 in UMP)
+           (w-mt2-off (fxor (fxshl 2 28) (fxor (fxshl 1 24) (fxor (fxshl 9 20) (fxor (fxshl 2 16) (fxshl 60 8))))))
+           ;; 2) MT 0x4 group=3 NoteOn ch=4 note=67 vel16=0 -> STAYS VALID NoteOn!
+           (w-mt4-on0 (fxor (fxshl 4 28) (fxor (fxshl 3 24) (fxor (fxshl 9 20) (fxor (fxshl 4 16) (fxshl 67 8))))))
+           (w-mt4-on1 0)
+           ;; 3) MT 0x4 group=3 Per-Note Pitch Bend ch=4 note=67 val=0xFFFFFFFF -> +1.0
+           (w-mt4-pb0 (fxor (fxshl 4 28) (fxor (fxshl 3 24) (fxor (fxshl 6 20) (fxor (fxshl 4 16) (fxshl 67 8))))))
+           (w-mt4-pb1 4294967295)
+           ;; 4) MT 0x4 group=3 Per-Note Registered Ctrl ch=4 note=67 ctrl=74 val=0xFFFFFFFF -> 1.0
+           (w-mt4-cc0 (fxor (fxshl 4 28) (fxor (fxshl 3 24) (fxor (fxshl 0 20) (fxor (fxshl 4 16) (fxor (fxshl 67 8) 74))))))
+           (w-mt4-cc1 4294967295)
+           (evs (mu/ump-parse-words (list w-mt2-off w-mt4-on0 w-mt4-on1 w-mt4-pb0 w-mt4-pb1 w-mt4-cc0 w-mt4-cc1)))
+           (_0 (need (fx= (len evs) 4) (cat "ump expected 4 events, got " (str (len evs)))))
+           (_1 (need (match (nth 0 evs) ((mu/MidiNoteOff 1 2 60 _ 0) t) (_ nil)) "MT 0x2 vel=0 -> NoteOff"))
+           (_2 (need (match (nth 1 evs) ((mu/MidiNoteOn 3 4 67 v 0) (f64= v 0.0)) (_ nil)) "MT 0x4 vel16=0 MUST stay NoteOn!"))
+           (_3 (need (match (nth 2 evs) ((mu/MidiPerNoteBend 3 4 67 b) (f64= b 1.0)) (_ nil)) "MT 0x4 per-note bend +1.0"))
+           (_4 (need (match (nth 3 evs) ((mu/MidiPerNoteCtrl 3 4 67 t 74 v) (f64= v 1.0)) (_ nil)) "MT 0x4 per-note ctrl 74")))
+      (print "  [OK] MIDI 2.0 UMP: MT 0x2/0x4, vel16=0 stays NoteOn, piecewise pb32 exact in [-1, 1]")
+      0))
+
+  ;; Test MPE/UMP allocator: composite (group,ch,note) keying, generation-steal stale-release rejection,
+  ;; `2^50` rollover reset-all guard, `CC123` All Notes Off, and `CC121` Reset All Controllers.
+  (def test-mpe-allocator () -> i64 !io
+    (let* (
+           ;; 2-voice allocator to exercise stealing deterministically
+           (a0 (mu/mpe-init 2))
+           ;; Composite key test: same note 60 on ch 1 and ch 2 MUST get two distinct slots!
+           (r1 (mu/mpe-note-on a0 0 1 60 0.8))
+           (a1 (car r1))
+           (r2 (mu/mpe-note-on a1 0 2 60 0.9))
+           (a2 (car r2))
+           (s-c1 (mu/mpe-find-voice a2 0 1 60))
+           (s-c2 (mu/mpe-find-voice a2 0 2 60))
+           (_1 (need (and (fx>= s-c1 0) (fx>= s-c2 0) (not (fx= s-c1 s-c2))) "composite (group,ch,note) failed"))
+           ;; Stale-release rejection test (Theorem 20):
+           ;; 1) Translate NoteOff for (0, 1, 60) -> stamps VoiceRelease(s-c1, gen=1)
+           (rel-cmd (mu/mpe-translate-note-off a2 0 1 60))
+           (_2 (need (not (null rel-cmd)) "translate-note-off returned nil"))
+           ;; 2) Before rel-cmd is applied, a 3rd note (0, 3, 72) steals oldest slot `s-c1` and bumps its gen to 2!
+           (r3 (mu/mpe-note-on a2 0 3 72 0.7))
+           (a3 (car r3))
+           (s-new (mu/mpe-find-voice a3 0 3 72))
+           (_3 (need (fx= s-new s-c1) "steal did not pick oldest slot"))
+           (slot-stolen (mu/mpe-slot-at a3 s-c1))
+           (_4 (need (if-some (sl slot-stolen) (fx= (mu/mpeslot-gen sl) 2) nil) "steal did not increment gen to 2"))
+           ;; 3) Applying stale `rel-cmd` (stamped gen=1) MUST be rejected, leaving replacement voice 72 ACTIVE!
+           (ar (mu/mpe-apply-release a3 (if-some (c rel-cmd) c (mu/VoiceResetAll))))
+           (_5 (need (not (cdr ar)) "stale VoiceRelease was erroneously applied!"))
+           (_6 (need (fx= (mu/mpe-find-voice (car ar) 0 3 72) s-c1) "replacement voice was killed by stale release!"))
+           ;; 4) Fresh translation for (0, 3, 72) stamps gen=2 and releases cleanly!
+           (rel2 (mu/mpe-translate-note-off (car ar) 0 3 72))
+           (ar2 (mu/mpe-apply-release (car ar) (if-some (c rel2) c (mu/VoiceResetAll))))
+           (_7 (need (and (cdr ar2) (fx< (mu/mpe-find-voice (car ar2) 0 3 72) 0)) "fresh release failed"))
+           ;; 5) CC121 Reset All Controllers & CC123 All Notes Off
+           (b0 (car (mu/mpe-process-event (car ar2) (mu/MidiPitchBend 0 2 0.75 14000))))
+           (b1 (car (mu/mpe-process-event b0 (mu/MidiCC 0 2 74 0.6 76))))
+           (sl-m (mu/mpe-slot-at b1 s-c2))
+           (_8
+             (need
+               (if-some (sl sl-m)
+                 (and (f64= (mu/mpeslot-bend sl) 0.75) (f64= (mu/mpeslot-timbre sl) 0.6))
+                 nil)
+               "MPE bend/CC74 update failed"))
+           (b2 (car (mu/mpe-process-event b1 (mu/MidiCC 0 2 121 0.0 0))))
+           (sl-r (mu/mpe-slot-at b2 s-c2))
+           (_9
+             (need
+               (if-some (sl sl-r)
+                 (and (f64= (mu/mpeslot-bend sl) 0.0) (f64= (mu/mpeslot-timbre sl) 0.0))
+                 nil)
+               "CC121 Reset All Controllers failed"))
+           (b3-p (mu/mpe-process-event b2 (mu/MidiCC 0 2 123 0.0 0)))
+           (_10 (need (and (fx= (len (cdr b3-p)) 1) (fx< (mu/mpe-find-voice (car b3-p) 0 2 60) 0))
+                      "CC123 All Notes Off failed"))
+           ;; 6) `2^50` generation rollover fail-closed reset-all-voices guard
+           (lim-slot (mu/make-mpeslot nil 0 0 -1 0.0 (mu/MPE-GEN-LIMIT) 0 0.0 0.0 0.0))
+           (ov-st (mu/make-mpealloc (list lim-slot lim-slot) 2 10 15 0
+                                    (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+                                    (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+                                    (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0))
+           (ov-r (mu/mpe-note-on ov-st 0 1 64 1.0))
+           (_11 (need (and (fx= (mu/mpealloc-rollovers (car ov-r)) 1)
+                           (match (car (cdr ov-r)) ((mu/VoiceResetAll) t) (_ nil)))
+                      "2^50 rollover fail-closed reset guard failed"))
+           ;; 6b) Forged `make-mpealloc` with huge `n-voices` clamps to 128 on rollover instead of OOM
+           (ov-big (mu/make-mpealloc (list lim-slot) 1000000000 10 15 0 nil nil nil 0))
+           (ov-big-r (mu/mpe-note-on ov-big 0 1 64 1.0))
+           (_11b (need (and (fx= (mu/mpealloc-n-voices (car ov-big-r)) 128)
+                            (fx= (len (mu/mpealloc-slots (car ov-big-r))) 128))
+                       "forged n-voices rollover failed to clamp to 128"))
+           ;; 7) Security/soundness regressions: NaN clamping, cross-group isolation, mpe-set-zones bounds, PerNoteMgmt reset
+           (nan (f64/ 0.0 0.0))
+           (inf (f64/ 1.0 0.0))
+           (g-iso0 (mu/mpe-init 4))
+           (g-iso1 (car (mu/mpe-process-event g-iso0 (mu/MidiPitchBend 2 1 0.9 15000))))
+           (g-iso2 (car (mu/mpe-note-on g-iso1 0 1 60 nan)))
+           (sl-g0 (mu/mpe-slot-at g-iso2 (mu/mpe-find-voice g-iso2 0 1 60)))
+           (_12 (need (if-some (sl sl-g0)
+                        (and (f64= (mu/mpeslot-bend sl) 0.0) (f64= (mu/mpeslot-vel sl) 0.0))
+                        nil)
+                      "group-2 bend leaked into group-0 or NaN velocity not clamped"))
+           (g-iso3 (car (mu/mpe-process-event g-iso2 (mu/MidiPerNoteBend 0 1 60 0.5))))
+           (g-iso4 (car (mu/mpe-process-event g-iso3 (mu/MidiPerNoteMgmt 0 1 60 1))))
+           (sl-mgmt (mu/mpe-slot-at g-iso4 (mu/mpe-find-voice g-iso4 0 1 60)))
+           (_13 (need (if-some (sl sl-mgmt) (f64= (mu/mpeslot-bend sl) 0.0) nil)
+                      "MidiPerNoteMgmt reset flag failed to clear per-note bend"))
+           (z15 (mu/mpe-set-zones g-iso0 15 5))
+           (z0 (mu/mpe-set-zones g-iso0 0 15))
+           (_14 (need (and (fx= (mu/mpealloc-upper-members z15) 0)
+                           (fx= (mu/mpealloc-upper-members z0) 15)
+                           (fx= (mu/mpealloc-n-voices (mu/mpe-init 500)) 128))
+                      "mpe-set-zones negative upper-members or voice cap failed"))
+           (f-nan (mu/mpe-note-freq-hz 99999 nan inf))
+           (_15 (need (and (f64= (f64- f-nan f-nan) 0.0) (f64> f-nan 0.0))
+                      "mpe-note-freq-hz returned non-finite on NaN/Inf/OOB inputs")))
+      (print "  [OK] MPE allocator: (group,ch,note) keying, gen-steal stale-release, 2^50 guard, CC121/123 & NaN/group/zone hardening")
+      0)))

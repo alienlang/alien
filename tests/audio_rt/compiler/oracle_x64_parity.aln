@@ -1,0 +1,190 @@
+;;; tests/audio_rt/compiler/oracle_x64_parity.aln -- Dispatcher race, RNN parity and timing record of the direct oracle in ../oracle_x64_driver.aln.
+
+(module compiler.oracle_x64_parity
+  (import compiler.oracle_x64_abi :only (ox-fn ox-meta ox-init ox-proc ox-proci with-mem zalloc alloc-kslab wr-ptrs ptrs))
+  (import compiler.oracle_x64_words :only (hex32 wr-u32 print-mono diff-u32 earliest diff-ilv eq-u32 eq-ilv))
+  (import compiler.oracle_x64_direct :only (xv-need xv-hostile))
+  (export xv-fallback-and-race xv-rnn xv-timing)
+
+  ;; Spin until the u32 at `p` reaches `n`, as the C barrier did.
+  (def- xv-wait-u32 ((p int) (n i64)) -> i64 !ffi
+    (if (fx>= (ffi-read-u32 p 0) n) 0 (xv-wait-u32 p n)))
+
+  ;; One race argument block, in the layout the encoded worker reads: ready and go
+  ;; pointers, the dispatcher's init and process, this thread's slab and channel
+  ;; arrays, and the result slot. Reading row 25 here only copies function pointers
+  ;; out of the table, so it doesn't enter the dispatcher. The slab comes from row 24
+  ;; for the same reason. That row is the always-fallback wrapper for the very same
+  ;; gain-mix program, and its object carries no cached ISA state and no probe, whereas
+  ;; asking the dispatcher for its alignment or size on the main thread would warm the
+  ;; state before either worker exists.
+  (def- xv-race-arg ((ctl int) (slab int) (ins int) (outs int)) -> int (!io !ffi)
+    (let ((arg (zalloc 1 64)))
+      (wr-ptrs arg 0 0 (list ctl (+ ctl 8) (ox-fn 25 72) (ox-fn 25 128) slab ins outs))
+      (wr-u32 arg 56 4294967197)
+      arg))
+
+  ;; The wrapped SSE2 fallback under a trap-enabled MXCSR, then two real threads
+  ;; racing the cached dispatcher. Nothing earlier in this driver calls row 25, and
+  ;; the worker signals ready and spins on the shared go flag before it inits its own
+  ;; slab, so the first dispatcher entry of either thread happens after the flag.
+  ;; Both threads therefore reach the cached probe together, which is the race this
+  ;; test exists to create.
+  (def xv-fallback-and-race ((i0 int) (i1 int) (o0 int) (pout2 int)) -> i64 (!io !ffi)
+    (with-mem ((sgm (alloc-kslab 24)) (p4 (ptrs 0 i0 i1 i0 i1)) ((ctl th) 2 8) ((ta0o0 ta0o1 ta1o0 ta1o1) 64 4)
+               ((s0 s1) (alloc-kslab 24)) (outs0 (ptrs 0 ta0o0 ta0o1)) (outs1 (ptrs 0 ta1o0 ta1o1))
+               (arg0 (xv-race-arg ctl s0 p4 outs0)) (arg1 (xv-race-arg ctl s1 p4 outs1)))
+      (ox-init 24 sgm 48000 0)
+      (xv-need (xv-hostile 24 sgm p4 pout2 64 32832) 0 30)
+      (print-mono "GM_WRAP" o0 16)
+      (xv-need (c-pthread-create th 0 (ox-fn 31 8) arg0) 0 34)
+      (xv-need (c-pthread-create (+ th 8) 0 (ox-fn 31 8) arg1) 0 34)
+      (xv-wait-u32 ctl 2)
+      (wr-u32 ctl 8 1)
+      (c-pthread-join (ffi-read-ptr th 0) 0)
+      (c-pthread-join (ffi-read-ptr th 8) 0)
+      (xv-need (ffi-read-u32 arg0 56) 0 35)
+      (xv-need (ffi-read-u32 arg1 56) 0 35)
+      (xv-need (diff-u32 ta0o0 4 o0 4 0 64) -1 36)
+      (xv-need (diff-u32 ta1o0 4 o0 4 0 64) -1 36)
+      ;; Only now is it safe to ask the dispatcher about its slab, and the answer has to
+      ;; match the row the slabs actually came from.
+      (if (and (= (ox-meta 25 2) (ox-meta 24 2)) (= (ox-meta 25 3) (ox-meta 24 3))) 0 (progn (c-exit 50) 0))))
+
+  ;; One xorshift32 step, kept in the low 32 bits.
+  (def- xv-rng ((r i64)) -> i64
+    (let* ((a (fxxor r (fxand (fxshl r 13) 4294967295)))
+           (b (fxxor a (fxshr a 17))))
+      (fxxor b (fxand (fxshl b 5) 4294967295))))
+
+  ;; Fill 240 RNN input samples from the xorshift state, returning the final state.
+  ;; The scale is the exact binary64 value of the binary32 reciprocal of 40000, and
+  ;; the integer part is exact, so the stored sample matches the C binary32 product.
+  (def- xv-rnn-fill ((dst int) (i i64) (rng i64)) -> i64 !ffi
+    (if (fx>= i 240) rng
+      (let ((r (xv-rng rng)))
+        (ffi-write-f32 dst (fx* i 4)
+                       (f64* (f64- (f64 (fxand r 65535)) 32768.0) 2.499999936844688e-05))
+        (xv-rnn-fill dst (fx+ i 1) r))))
+
+  ;; Scale samples `i..n-1` by 32768, an exact power of two, for the trace kernel.
+  (def- xv-scale ((dst int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (ffi-write-f32 dst (fx* i 4) (f64* (ffi-read-f32 dst (fx* i 4)) 32768.0))
+             (xv-scale dst (fx+ i 1) n))))
+
+  ;; Exit `code` with `msg` unless two buffers match bit for bit.
+  (def- xv-need-eq ((ok bool) (msg str) (code i64)) -> i64 (!io !ffi)
+    (if ok 0 (progn (print-err msg) (c-exit code) 0)))
+
+  ;; Append ` label=word` for each labeled address of `words`.
+  (def- xv-label-words ((words (list (pair str int))) (acc str)) -> str !ffi
+    (if (null words) acc
+      (xv-label-words (cdr words) (cat acc " " (car (car words)) "=" (hex32 (ffi-read-u32 (cdr (car words)) 0))))))
+
+  ;; A parity failure in full: the block, the first sample `i` that differs, and the labeled words at that sample.
+  ;; A bare block number wouldn't say which entry diverged, and the state carries across blocks.
+  (def- xv-detail ((tag str) (blk i64) (i i64) (words (list (pair str int)))) -> str !ffi
+    (let ((head (cat tag " blk=" (str blk) " i=")))
+      (if (fx< i 0) (cat head "none") (xv-label-words words (cat head (str i))))))
+
+  ;; The W7 parity failure, with the direct, interleaved and C11 words.
+  (def- xv-w7-detail ((b (list int)) (blk i64)) -> str !ffi
+    (let* ((x (nth 1 b)) (xi (nth 5 b)) (c (nth 3 b))
+           (i (earliest (diff-u32 x 4 c 4 0 160) (diff-u32 xi 4 c 4 0 160))) (o (fx* i 4)))
+      (xv-detail "RNN_W7_DIFF" blk i (list (cons "x" (+ x o)) (cons "xi" (+ xi o)) (cons "c" (+ c o))))))
+
+  ;; The W10b parity failure, with both channels of the direct, interleaved and C11 results.
+  (def- xv-w10-detail ((b (list int)) (blk i64)) -> str !ffi
+    (let* ((x0 (nth 1 b)) (x1 (nth 2 b)) (ci (nth 6 b)) (c0 (nth 3 b)) (c1 (nth 4 b))
+           (i (earliest (earliest (diff-u32 x0 4 c0 4 0 160) (diff-u32 x1 4 c1 4 0 160)) (diff-ilv ci c0 c1 160)))
+           (o (fx* i 4)) (io (+ ci (fx* i 8))))
+      (xv-detail "RNN_W10BF_DIFF" blk i
+        (list (cons "x0" (+ x0 o)) (cons "x1" (+ x1 o)) (cons "ci0" io) (cons "ci1" (+ io 4)) (cons "c0" (+ c0 o)) (cons "c1" (+ c1 o))))))
+
+  ;; The features-trace parity failure, with the direct and C11 words.
+  (def- xv-trace-detail ((b (list int)) (blk i64)) -> str !ffi
+    (let* ((i (diff-u32 (nth 1 b) 4 (nth 3 b) 4 0 240)) (o (fx* i 4)))
+      (xv-detail "RNN_TRACE_DIFF" blk i (list (cons "x" (+ (nth 1 b) o)) (cons "c" (+ (nth 3 b) o))))))
+
+  ;; Process one slab through `k` and through its C11 comparator, on planar I/O.
+  (def- xv-pair ((k i64) (c i64) (sx int) (sc int) (ins int) (qx int) (qc int) (frames i64) (code i64))
+      -> i64 (!io !ffi)
+    (xv-need (ox-proc k sx ins qx frames 0) 0 code)
+    (xv-need (ox-proc c sc ins qc frames 0) 0 code)
+    0)
+
+  ;; Sixteen blocks of direct-versus-C11 RNN parity. `b` holds the buffers (in1 xo0
+  ;; xo1 co0 co1 xi ci pin1 qx1 qc1 qx2 qc2) and then the slabs (x7 c7 xi7 x10 c10
+  ;; xi10 xtr ctr), whose state carries across blocks.
+  (def- xv-rnn-blocks ((b (list int)) (blk i64) (rng i64)) -> i64 (!io !ffi)
+    (if (fx>= blk 16) 0
+      (let ((r (xv-rnn-fill (nth 0 b) 0 rng)) (in1 (nth 0 b)))
+        (xv-pair 8 27 (nth 12 b) (nth 13 b) (nth 7 b) (nth 8 b) (nth 9 b) 160 44)
+        (xv-need (ox-proci 8 (nth 14 b) in1 (nth 5 b) 160) 0 44)
+        (xv-need-eq (and (eq-u32 (nth 1 b) (nth 3 b) 160) (eq-u32 (nth 5 b) (nth 3 b) 160)) (xv-w7-detail b blk) 45)
+        (xv-pair 9 28 (nth 15 b) (nth 16 b) (nth 7 b) (nth 10 b) (nth 11 b) 160 46)
+        (xv-need (ox-proci 9 (nth 17 b) in1 (nth 6 b) 160) 0 46)
+        (xv-need-eq (and (eq-u32 (nth 1 b) (nth 3 b) 160) (eq-u32 (nth 2 b) (nth 4 b) 160)
+                         (eq-ilv (nth 6 b) (nth 3 b) (nth 4 b) 160)) (xv-w10-detail b blk) 47)
+        (xv-scale in1 0 240)
+        (xv-pair 29 30 (nth 18 b) (nth 19 b) (nth 7 b) (nth 8 b) (nth 9 b) 240 48)
+        (xv-need-eq (eq-u32 (nth 1 b) (nth 3 b) 240) (xv-trace-detail b blk) 49)
+        (xv-rnn-blocks b (fx+ blk 1) r))))
+
+  ;; Init one fresh slab per `(kernel rate exit-code)` row.
+  (def- xv-init-slabs ((rows (list (list i64)))) -> (list int) (!io !ffi)
+    (if (null rows) nil
+      (let* ((k (nth 0 (car rows))) (sl (alloc-kslab k)))
+        (xv-need (ox-init k sl (nth 1 (car rows)) 0) 0 (nth 2 (car rows)))
+        (cons sl (xv-init-slabs (cdr rows))))))
+
+  ;; Multi-block 0-ULP parity between the direct and emitted-C11 RNN kernels,
+  ;; including their interleaved entries.
+  (def xv-rnn () -> i64 (!io !ffi)
+    (with-mem (((in1 xo0 xo1 co0 co1) 240 4) ((xi ci) 480 4) (pin1 (ptrs 0 in1)) (qx1 (ptrs 0 xo0)) (qc1 (ptrs 0 co0))
+               (qx2 (ptrs 0 xo0 xo1)) (qc2 (ptrs 0 co0 co1)))
+      (let ((slabs (xv-init-slabs '((8 16000 41) (27 16000 41) (8 16000 41) (9 16000 42) (28 16000 42) (9 16000 42)
+                                    (29 24000 43) (30 24000 43)))))
+        (xv-rnn-blocks (append (list in1 xo0 xo1 co0 co1 xi ci pin1 qx1 qc1 qx2 qc2) slabs) 0 324508639)
+        (xv-free-all slabs))))
+
+  ;; Free every allocation in `ps`.
+  (def- xv-free-all ((ps (list int))) -> i64 !ffi
+    (if (null ps) 0 (progn (c-free (car ps)) (xv-free-all (cdr ps)))))
+
+  ;; Monotonic nanoseconds from `clock_gettime`, using `ts` as the timespec.
+  (def- xv-now ((ts int)) -> int !ffi
+    (c-clock 1 ts)
+    (+ (* (ffi-read-u64 ts 0) 1000000000) (ffi-read-u64 ts 8)))
+
+  ;; Process 128 frames 2000 times, the timing loop's whole body.
+  (def- xv-time-loop ((k i64) (sl int) (ins int) (outs int) (i i64)) -> i64 (!io !ffi)
+    (if (fx>= i 2000) 0
+      (progn (ox-proc k sl ins outs 128 0) (xv-time-loop k sl ins outs (fx+ i 1)))))
+
+  ;; Nanoseconds per iteration with one decimal, from a 2000-iteration total.
+  (def- xv-ns-str ((total int)) -> str
+    (let ((t (/ (+ total 100) 200)))
+      (cat (str (/ t 10)) "." (str (mod t 10)))))
+
+  ;; A ratio with two decimals.
+  (def- xv-ratio-str ((a int) (b int)) -> str
+    (let* ((h (/ (+ (* a 100) (/ b 2)) b)) (r (mod h 100)))
+      (cat (str (/ h 100)) "." (if (< r 10) "0" "") (str r))))
+
+  ;; Time the direct biquad8 against its C11 AVX2 comparator, 2000 blocks of 128
+  ;; frames each, and report the record verify_hw_leaves requires.
+  (def xv-timing ((sbq int) (pin2 int) (pout2 int)) -> i64 (!io !ffi)
+    (with-mem ((sc11 (alloc-kslab 26)) (ts 1 16))
+      (ox-init 26 sc11 48000 0)
+      (ox-init 0 sbq 48000 0)
+      (let* ((t0 (xv-now ts))
+             (_x (xv-time-loop 0 sbq pin2 pout2 0))
+             (t1 (xv-now ts))
+             (_c (xv-time-loop 26 sc11 pin2 pout2 0))
+             (t2 (xv-now ts))
+             (dx (- t1 t0)) (dc (- t2 t1)))
+        (print-err (cat "TIMING_W1_BIQUAD8_128FR: direct_x64=" (xv-ns-str dx) "ns c11_avx2="
+                        (xv-ns-str dc) "ns ratio=" (xv-ratio-str dc dx) "x"))
+        0))))

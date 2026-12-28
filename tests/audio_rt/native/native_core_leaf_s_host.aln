@@ -1,0 +1,117 @@
+;;; tests/audio_rt/native/native_core_leaf_s_host.aln -- Host builds, ELF audits and driver runs for native_core_leaf_s_test.aln.
+
+(module native.native_core_leaf_s_host
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (find-tool))
+  (export ok compile-leaf compile-driver run-driver plant-fault build-leaves compile-register-probe)
+
+  ;; Run a command, reporting its output when it fails.
+  (def ok ((what str) (cmd (list str))) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd cmd "")))
+      (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] native_core_leaf_s_test " what ":\n" (at r 1) (at r 2))) nil))))
+
+  ;; Compile one leaf source under the strict gate, generating its header beside the object.
+  (def compile-leaf ((root str) (src str) (tgt str) (extra (list str)) (obj str) (hdr str)) -> bool (!io !exec)
+    (ok (cat "compile " tgt)
+        (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" tgt)
+                (append extra (list "--file" src "--out-obj" obj "--emit-header" hdr)))))
+
+  ;; The leaves the core object has to define, all of them hidden.
+  (def- core-syms () -> (list str)
+    (list "adsp_s_core_fifo_avail" "adsp_s_core_fifo_clear" "adsp_s_core_monotonic_ns" "adsp_s_core_stats_record"
+          "adsp_s_core_producer_try_enter" "adsp_s_core_swap_u32_move" "adsp_s_core_swap_slot_begin"
+          "adsp_s_core_swap_abort" "adsp_s_core_swap_push_fanout" "adsp_s_core_swap_blend" "adsp_s_core_swap_proc_begin"))
+
+  ;; Whether one readelf line defines `sym` as a global hidden symbol.
+  (def- hidden-line-p ((lines (list str)) (sym str)) -> bool
+    (cond ((null lines) nil)
+          ((and (s/contains (car lines) " GLOBAL ") (s/contains (car lines) " HIDDEN ")
+                (s/ends-with (s/trim (car lines)) (cat " " sym))) t)
+          (t (hidden-line-p (cdr lines) sym))))
+
+  ;; Whether every expected leaf shows up hidden in the readelf lines.
+  (def- all-hidden-p ((lines (list str)) (syms (list str))) -> bool
+    (or (null syms) (and (hidden-line-p lines (car syms)) (all-hidden-p lines (cdr syms)))))
+
+  ;; How many core leaves the readelf lines define at all, so an extra or visible one can't slip by.
+  (def- count-core-syms ((lines (list str)) (acc i64)) -> i64
+    (if (null lines) acc
+      (count-core-syms (cdr lines) (if (s/contains (car lines) " adsp_s_core_") (fx+ acc 1) acc))))
+
+  ;; Audit one ELF core object: nothing undefined, and exactly the expected hidden leaves.
+  (def- audit-obj ((obj str)) -> bool (!io !exec)
+    (let* ((re (or (find-tool "llvm-readelf") (find-tool "readelf")))
+           (nm (find-tool "nm"))
+           (und (if-some (n nm)
+                  (let ((r (sh/exec-cmd (list n "-u" obj) "")))
+                    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")))
+                  (progn (print "[SKIP] native_core_leaf_s_test (undefined symbols): nm not found") t)))
+           (vis (if-some (r0 re)
+                  (let ((r (sh/exec-cmd (list r0 "-sW" obj) "")))
+                    (and (fx= (at r 0) 0)
+                         (let ((lines (s/split-lines (at r 1))))
+                           (and (fx= (count-core-syms lines 0) 11) (all-hidden-p lines (core-syms))))))
+                  (progn (print "[SKIP] native_core_leaf_s_test (hidden leaves): readelf not found") t))))
+      (and und vis)))
+
+  ;; Serialize the Alien forms for object compilation, one top-level form per line.
+  (def- driver-source ((forms (list any))) -> str
+    (if (null forms) "" (cat (str (car forms)) "\n" (driver-source (cdr forms)))))
+
+  ;; Build a hosted Alien driver once and relink it against each implementation.
+  (def compile-driver ((root str) (dir str) (tgt str) (name str) (flags (list str)) (forms (list any))) -> bool (!io !fs !exec)
+    (let ((src (sh/path-join dir (cat name ".aln"))))
+      (write-file src (driver-source forms))
+      (ok (cat "compile " name)
+          (append (list (sh/path-join root "build/alien") "--target" tgt "-O2" "--file" src
+                        "--out-obj" (sh/path-join dir (cat name ".o"))) flags))))
+
+  ;; Run a linked driver. A planted fault must reach a real assertion, not fail to build or crash.
+  (def run-driver ((cc str) (dir str) (tag str) (args (list str)) (expected str)) -> bool (!io !exec)
+    (let ((bin (sh/path-join dir tag)))
+      (and (ok (cat "link " tag) (append (cons cc args) (list "-o" bin)))
+           (let* ((r (sh/exec-cmd (list bin) "")) (output (cat (at r 1) (at r 2)))
+                  (pass (if (equal expected "")
+                            (and (fx= (at r 0) 0) (equal (at r 2) "")
+                                 (or (equal (s/trim (at r 1)) "native core parity ok")
+                                     (equal (s/trim (at r 1)) "native wrapper parity ok")))
+                            (and (fx= (at r 0) 1) (s/contains output (cat "native core assertion " expected " case "))))))
+             (if pass
+               (progn (print (cat "[OK] native_core_leaf_s_test " tag
+                                  (if (equal expected "") "" (cat " rejected by " expected)))) t)
+               (progn (print-err (cat "[FAIL] native_core_leaf_s_test " tag " rc=" (str (at r 0)) "\n" output)) nil))))))
+
+  ;; Copy and patch a source in scratch space. Refuse a disappeared mutation anchor.
+  (def plant-fault ((src str) (out str) (old str) (new str) (tag str)) -> bool (!io !fs)
+    (let ((mutated (s/replace-all src old new)))
+      (if (equal mutated src)
+          (progn (print-err (cat "[FAIL] native_core_leaf_s_test mutation anchor missing for " tag)) nil)
+          (progn (write-file out mutated) t))))
+
+  ;; Compile all original target configurations and check the host and Android ELF symbol tables.
+  (def build-leaves ((root str) (dir str) (tgt str) (leaf str)) -> bool (!io !exec)
+    (let ((hdr (sh/path-join dir "adsp_native_core_leaf_s.h")))
+      (and (compile-leaf root leaf "x86-64-linux" nil (sh/path-join dir "core_x64.o") hdr)
+           (compile-leaf root leaf "aarch64-linux" nil (sh/path-join dir "core_a64.o") hdr)
+           (compile-leaf root leaf "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "core_android.o") hdr)
+           (compile-leaf root leaf "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "core_macos.o") hdr)
+           (compile-leaf root leaf tgt nil (sh/path-join dir "core_host.o") hdr)
+           (compile-leaf root (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln") tgt nil (sh/path-join dir "native_host.o")
+                         (sh/path-join dir "adsp_native_leaf_s.h"))
+           (audit-obj (sh/path-join dir "core_android.o"))
+           (or (not (s/contains tgt "linux")) (audit-obj (sh/path-join dir "core_host.o"))))))
+
+  ;; Bind the shared ABI probe to swap abort without making the hidden leaf public.
+  (def compile-register-probe ((cc str) (root str) (dir str) (tgt str)) -> bool (!io !fs !exec)
+    (let* ((x64 (equal tgt "x86-64-linux"))
+           (probe (if x64 "cs_x64.S" "cs_a64.S"))
+           (src (sh/path-join dir "register_probe.S")))
+      (write-file src
+        (if x64
+            ".text\n.globl lh_target\nlh_target:\n  leaq adsp_s_core_swap_abort(%rip), %rax\n  ret\n"
+            ".text\n.globl CS_SYM(lh_target)\nCS_SYM(lh_target):\n  CS_ADDR x0, CS_SYM(adsp_s_core_swap_abort)\n  ret\n"))
+      (ok "compile register probe"
+          (list cc "-DCS_FULL_PROBE" "-include"
+                (sh/path-join root (cat "tests/multi_target/fixtures/leaf_cabi/" probe))
+                "-c" src "-o" (sh/path-join dir "register_probe.o"))))))

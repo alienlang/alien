@@ -1,0 +1,68 @@
+;;; tests/audio_rt/studio/synth_p3_swap_programs.aln -- Gain programs and Wasm bundles for the hot-swap check of synth_p3_test.aln.
+
+(module studio.synth_p3_swap_programs
+  (import result :as res)
+  (import sh :as sh)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.manifest :as mf)
+  (import studio.synth_p3_common :only (need))
+  (export stereo-gain-program mono-gain-program dual-gain-program write-swap-bundle)
+
+  ;; ---- 5. AudioWorklet Dual-Slot Modular Hot-Swap Test (`adsp_processor.mjs`) ----
+
+  ;; Build a simple 2->2 stereo gain Program with configurable declared `latency` (`0` or `513` for admission tests).
+  (def stereo-gain-program ((kname str) (lat i64) (def-g f64)) -> sc/Program
+    (let* ((f32 (ir/TF32))
+           (ps (list (sc/make-paramspec 0 "gain" "g_params" 0 0.0 2.0 def-g t 0.0)))
+           (regs (list (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "")))
+           (body (list (ir/SLet "g" f32 (ir/XLoad f32 "g_params" (ir/IConst 0)))
+                       (ir/SOut 0 (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XVar "g")))
+                       (ir/SOut 1 (ir/XFBin (ir/FMul) f32 (ir/XIn 1) (ir/XVar "g")))))
+           (st0 (ir/make-step "g" (ir/SKFrame) 2 2 body))
+           (k (ir/make-kernel kname 128 2 2 (list 48000) 6 16 8 nil 16384 regs (list st0))))
+      (sc/program-build k lat ps nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)))
+                        (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
+
+  ;; Build a 1->1 mono gain Program for channel-mismatch swap admission rejection test.
+  (def mono-gain-program () -> sc/Program
+    (let* ((f32 (ir/TF32))
+           (ps (list (sc/make-paramspec 0 "gain" "g_params" 0 0.0 2.0 1.0 t 0.0)))
+           (regs (list (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "")))
+           (body (list (ir/SLet "g" f32 (ir/XLoad f32 "g_params" (ir/IConst 0)))
+                       (ir/SOut 0 (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XVar "g")))))
+           (st0 (ir/make-step "gm" (ir/SKFrame) 1 1 body))
+           (k (ir/make-kernel "adsp_mono_g" 128 1 1 (list 48000) 6 16 8 nil 16384 regs (list st0))))
+      (sc/program-build k 0 ps nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
+
+  ;; Build a 2->2 stereo independent-gain Program with configurable param ID order (`swap-ids`) for
+  ;; shared-mode dual-slot event-mirroring & `_paramMapAtoB` permutation tests.
+  (def dual-gain-program ((kname str) (swap-ids bool) (def-l f64) (def-r f64)) -> sc/Program
+    (let* ((f32 (ir/TF32))
+           (id-l (if swap-ids 1 0))
+           (id-r (if swap-ids 0 1))
+           (ps (if swap-ids
+                 (list (sc/make-paramspec 0 "gain_r" "g_params" 0 0.0 2.0 def-r t 0.0)
+                       (sc/make-paramspec 1 "gain_l" "g_params" 1 0.0 2.0 def-l t 0.0))
+                 (list (sc/make-paramspec 0 "gain_l" "g_params" 0 0.0 2.0 def-l t 0.0)
+                       (sc/make-paramspec 1 "gain_r" "g_params" 1 0.0 2.0 def-r t 0.0))))
+           (regs (list (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "")))
+           (body (list (ir/SLet "gl" f32 (ir/XLoad f32 "g_params" (ir/IConst id-l)))
+                       (ir/SLet "gr" f32 (ir/XLoad f32 "g_params" (ir/IConst id-r)))
+                       (ir/SOut 0 (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XVar "gl")))
+                       (ir/SOut 1 (ir/XFBin (ir/FMul) f32 (ir/XIn 1) (ir/XVar "gr")))))
+           (st0 (ir/make-step "dg" (ir/SKFrame) 2 2 body))
+           (k (ir/make-kernel kname 128 2 2 (list 48000) 6 16 8 nil 16384 regs (list st0))))
+      (sc/program-build k 0 ps nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)))
+                        (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
+
+  ;; Emit one audited WasmBundle (unshared + shared + manifest) to `tdir` under key `key`.
+  (def write-swap-bundle ((tdir str) (model str) (key str) (p sc/Program)) -> i64 (!fs)
+    (match (mf/build-wasm-bundle p model)
+      ((res/Err m) (error (cat "build-wasm-bundle(" key "): " m)))
+      ((res/Ok b)
+       (let* ((_v (need (mf/verify-wasm-bundle b) (cat "verify-wasm-bundle failed: " key)))
+              (_1 (write-file (sh/path-join tdir (cat key ".wasm")) (mf/wbundle-unshared b)))
+              (_2 (write-file (sh/path-join tdir (cat key "_shared.wasm")) (mf/wbundle-shared b)))
+              (_3 (write-file (sh/path-join tdir (cat key ".json")) (mf/wbundle-manifest b))))
+         0)))))

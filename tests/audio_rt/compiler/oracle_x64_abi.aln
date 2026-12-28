@@ -1,0 +1,162 @@
+;;; tests/audio_rt/compiler/oracle_x64_abi.aln -- Libc and wrapper bindings, guarded kernel calls, and the heap and check macros of ../oracle_x64_driver.aln.
+;;; C bindings are never module-qualified, so the other oracle_x64_*.aln modules use them without importing them.
+
+(module compiler.oracle_x64_abi
+  (import oracle_x64_offsets :as oo)
+  (export ox-fn ox-meta ox-init ox-pset ox-bset ox-push ox-proc ox-tset ox-pf ox-pos ox-proci chk to-fx ox-off zeros?
+    total every? with-mem zalloc alloc-kslab wr-ptrs ptr-array ptrs)
+
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-posix-memalign "posix_memalign" ((out c-ptr) (align u64) (sz u64)) -> i32)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-exit "exit" ((code i32)) -> void)
+  (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+  (extern-c ox-has-fma "adsp_x64_has_usable_fma" () -> i32)
+  (extern-c ox-has-avx2 "adsp_x64_has_usable_avx2_fma" () -> i32)
+  (extern-c c-pthread-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+  (extern-c c-pthread-join "pthread_join" ((th u64) (ret c-ptr)) -> i32)
+  (extern-c c-clock "clock_gettime" ((id i32) (ts c-ptr)) -> i32)
+  (extern-c ox-vt "ox_vt_ptr" ((k i32)) -> c-ptr)
+  (extern-c c-get-mxcsr "adsp_x64_get_mxcsr" () -> u32)
+  (extern-c c-set-mxcsr "adsp_x64_set_mxcsr" ((m u32)) -> void)
+  (extern-c c-fp-enter "adsp_x64_fp_enter" () -> u32)
+  (extern-c c-fp-leave "adsp_x64_fp_leave" ((saved u32)) -> void)
+
+  ;; ---- Direct `call-c-fn` calls through the emitted table (18 slots of 8 B, in ABI suffix order) ----
+
+  ;; Function pointer in byte slot `off` of kernel `k`'s row.
+  (def ox-fn ((k i64) (off i64)) -> int !ffi (ffi-read-ptr (ox-vt k) off))
+
+  ;; Metadata getter `w` (0 abi, 1 hash (u64), 2 slab bytes, 3 align, 4 max frames, 5 in, 6 out, 7 latency, else ring cap).
+  (def ox-meta ((k i64) (w i64)) -> int !ffi
+    (if (fx= w 1)
+      (call-c-fn (c-fn () -> u64) (ox-fn k 8))
+      (call-c-fn (c-fn () -> u32) (ox-fn k (fx* 8 (if (and (fx>= w 0) (fx< w 8)) w 8))))))
+
+  ;; True when this call should run under a hostile MXCSR. Valgrind doesn't model MXCSR faithfully,
+  ;; so the runner's `--valgrind` run makes the same calls without the hostile state, as before.
+  (def- ox-hostile-p ((h i64)) -> bool !io
+    (and (not (fx= h 0)) (not (has-vg-arg (sys-argv)))))
+
+  ;; Install hostile MXCSR `h`, enter the wrapper under test, and pack the caller's MXCSR below
+  ;; the word that the wrapper saved.
+  (def- ox-hostile-enter ((h i64)) -> int !ffi
+    (let ((orig (c-get-mxcsr)))
+      (c-set-mxcsr h)
+      (+ orig (* (c-fp-enter) 4294967296))))
+
+  ;; Leave the wrapper, report the MXCSR it restored, and then put the caller's back. `oo/fault`
+  ;; is zero in a real build; the planted faults flip one sticky or control bit in the observation.
+  (def- ox-hostile-leave ((st int)) -> i64 !ffi
+    (c-fp-leave (to-fx (/ st 4294967296)))
+    (let ((a (c-get-mxcsr)))
+      (c-set-mxcsr (to-fx (mod st 4294967296)))
+      (fxxor a (oo/fault))))
+
+  ;; Finish a hostile call: the wrapper restores its saved MXCSR and the caller's, and this checks
+  ;; that what it restored still carries the hostile control bits (0xFFC0) and sticky bits (0x003F).
+  (def- ox-finish ((st int) (rc i64)) -> i64 !ffi
+    (let ((a (ox-hostile-leave st)))
+      (if (or (not (fx= (fxand a 65472) (fxand 65505 65472)))
+              (not (fx= (fxand a 63) (fxand 65505 63))))
+        -99
+        rc)))
+
+  ;; Make `call` under hostile MXCSR 0xFFE1 when `h` asks for it and check what the wrapper restored.
+  (defmacro ox-guarded (h call)
+    `(if (ox-hostile-p ,h)
+       (let* ((st# (ox-hostile-enter 65505)) (rc# ,call)) (ox-finish st# rc#))
+       ,call))
+
+  ;; Kernel `k`'s init, param_set, bank_set, ring_push_n and process, under a hostile MXCSR when `h` asks for it.
+  (def ox-init ((k i64) (s int) (r i64) (h i64)) -> i64 (!io !ffi)
+    (let ((fn (ox-fn k 72))) (ox-guarded h (call-c-fn (c-fn (c-ptr u32) -> i32) fn s r))))
+  (def ox-pset ((k i64) (s int) (i i64) (v f64) (h i64)) -> i64 (!io !ffi)
+    (let ((fn (ox-fn k 80))) (ox-guarded h (call-c-fn (c-fn (c-ptr u32 f64) -> i32) fn s i v))))
+  (def ox-bset ((k i64) (s int) (i i64) (c int) (n i64) (h i64)) -> i64 (!io !ffi)
+    (let ((fn (ox-fn k 96))) (ox-guarded h (call-c-fn (c-fn (c-ptr u32 c-ptr u32) -> i32) fn s i c n))))
+  (def ox-push ((k i64) (s int) (e int) (n i64) (h i64)) -> i64 (!io !ffi)
+    (let ((fn (ox-fn k 120))) (ox-guarded h (call-c-fn (c-fn (c-ptr c-ptr u32) -> i32) fn s e n))))
+  (def ox-proc ((k i64) (s int) (i int) (o int) (n i64) (h i64)) -> i64 (!io !ffi)
+    (let ((fn (ox-fn k 128))) (ox-guarded h (call-c-fn (c-fn (c-ptr c-ptr c-ptr u32) -> i32) fn s i o n))))
+
+  ;; table_set@88, prefault@104, position@112, process_interleaved@136 (never hostile-wrapped).
+  (def ox-tset ((k i64) (s int) (i i64) (d int) (n i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u32 c-ptr u32) -> i32) (ox-fn k 88) s i d n))
+  (def ox-pf ((k i64) (s int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (ox-fn k 104) s))
+  (def ox-pos ((k i64) (s int) (p int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (ox-fn k 112) s p))
+  (def ox-proci ((k i64) (s int) (i int) (o int) (n i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr c-ptr u32) -> i32) (ox-fn k 136) s i o n))
+
+  ;; Abort check helper returning 0 on pass and 1 with diagnostic on failure.
+  (def chk ((ok bool) (msg str)) -> i64 !io
+    (if ok 0 (progn (print-err (cat "ORACLE_FAIL: " msg)) 1)))
+
+  ;; Convert exact integer `x` to fixnum `i64`.
+  (def to-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Read certified layout value `i` from the module that the runner generated for this build.
+  (def ox-off ((i i64)) -> i64 (nth i (oo/vals)))
+
+  ;; True when every call returns 0, stopping at the first one that doesn't.
+  (defmacro zeros? (&rest calls) (cons 'and (map-forms (lambda (call) (list 'fx= call 0)) calls)))
+
+  ;; Add up the failure counts of `counts`, evaluating them in order.
+  (defmacro total (&rest counts) (if (null (cdr counts)) (car counts) (list 'fx+ (car counts) (cons 'total (cdr counts)))))
+
+  ;; True when every one of `conds` holds. They all run in order, so a failure never hides the probes after it.
+  (defmacro every? (&rest conds) (list 'fx= (cons 'total (map-forms (lambda (c) (list 'if c 0 1)) conds)) 0))
+
+  ;; Map a macro-time list of forms.
+  (def- map-forms (f xs) (if (null xs) nil (cons (funcall f (car xs)) (map-forms f (cdr xs)))))
+
+  ;; The `let*` bindings of one `with-mem` entry.
+  (def- mem-bindings (entry)
+    (let ((init (if (null (cdr (cdr entry))) (nth 1 entry) (cons 'zalloc (cdr entry)))))
+      (map-forms (lambda (name) (list name init)) (if (pairp (car entry)) (car entry) (list (car entry))))))
+
+  ;; Bind the heap blocks of `entries` in order, run `body`, and free them. An entry is `(names count size)` for
+  ;; zeroed blocks or `(names allocation)`, where `names` is one name or a list of names that each get a block.
+  (defmacro with-mem (entries &rest body)
+    (let ((bindings (apply append (map-forms mem-bindings entries))))
+      `(let* ,bindings
+         (let ((result# (progn ,@body)))
+           ,@(map-forms (lambda (binding) (list 'c-free (car binding))) bindings)
+           result#))))
+
+  ;; Fail-closed zeroed allocation aborting before any NULL FFI dereference.
+  (def zalloc ((nmemb i64) (sz i64)) -> int (!io !ffi)
+    (let ((p (c-calloc nmemb sz)))
+      (if (= p 0) (progn (print-err "ORACLE_FAIL: calloc returned NULL") (c-exit 1) 0) p)))
+
+  ;; Allocate aligned slab filled with 0xA5 poison byte, aborting on NULL.
+  (def- alloc-slab ((align i64) (bytes i64)) -> int (!io !ffi)
+    (let* ((slot (zalloc 1 8))
+           (al (if (fx< align 8) 8 align))
+           (rc (c-posix-memalign slot al bytes))
+           (p (if (fx= rc 0) (ffi-read-ptr slot 0) 0)))
+      (c-free slot)
+      (if (= p 0)
+        (progn (print-err "ORACLE_FAIL: posix_memalign returned NULL") (c-exit 1) 0)
+        (progn (ffi-memset p 165 bytes) p))))
+
+  ;; Allocate slab for kernel `k`.
+  (def alloc-kslab ((k i64)) -> int (!io !ffi)
+    (alloc-slab (to-fx (ox-meta k 3)) (to-fx (ox-meta k 2))))
+
+  ;; Write a pointer list, each moved by `off` bytes, into `dst` from slot `i` on.
+  (def wr-ptrs ((dst int) (i i64) (off i64) (ps (list int))) -> i64 !ffi
+    (if (null ps) 0 (progn (ffi-write-ptr dst (fx* i 8) (+ (car ps) off)) (wr-ptrs dst (fx+ i 1) off (cdr ps)))))
+
+  ;; Heap pointer array holding `ps` moved by `off` bytes, one slot per channel.
+  (def ptr-array ((off i64) (ps (list int))) -> int (!io !ffi)
+    (let ((dst (zalloc (len ps) 8))) (wr-ptrs dst 0 off ps) dst))
+  (defmacro ptrs (off &rest ps) `(ptr-array ,off (list ,@ps)))
+
+  ;; True when `"--valgrind"` occurs in `args`.
+  (def- has-vg-arg ((args (list str))) -> bool
+    (cond ((null args) nil)
+          ((equal (car args) "--valgrind") t)
+          (t (has-vg-arg (cdr args))))))

@@ -1,0 +1,118 @@
+;;; tests/audio_rt/studio/synth_p3_backends.aln -- Static audits and cross-backend sample parity for synth_p3_test.aln.
+
+(module studio.synth_p3_backends
+  (import result :as res)
+  (import sh :as sh)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.emit_c11 :as c11)
+  (import audio_rt.emit_wasm :as ew)
+  (import audio_rt.wasm_audit :as wa)
+  (import audio_rt.emit_a64 :as ea)
+  (import audio_rt.a64_audit :as aa)
+  (import audio_rt.emit_x64 :as ex64)
+  (import audio_rt.x64_audit :as ax64)
+  (import audio_rt.cert :as cert)
+  (import audio_rt.cert_emit :as ce)
+  (import studio.spatial_studio_test :as studio-trace)
+  (import audio_rt_host_helpers :only (find-qemu-with-cross-gcc))
+  (import studio.synth_p3_common :only (need))
+  (export verify-kernel-all-backends make-SynthCase run-cross-backend-parity)
+
+  ;; ---- 1. Static Verification & Audited Codegen Across All 4 Backends ----
+
+  ;; Verify one kernel Program pair (`fused` and `unfused`) across IR, C11, Wasm32 (unshared+shared),
+  ;; AArch64 NEON ELF64, x86-64 AVX2/FMA ELF64, and profile-qualified Lean 4 certificate emission.
+  (def verify-kernel-all-backends ((label str) (pf sc/Program) (pu sc/Program)) -> i64 !io
+    (let* ((vf (sc/program-violations pf))
+           (vu (sc/program-violations pu))
+           (_1 (need (null vf) (cat label " fused violations: " (if (null vf) "" (car vf)))))
+           (_2 (need (null vu) (cat label " unfused violations: " (if (null vu) "" (car vu)))))
+           (cf (c11/emit-c11 pf))
+           (cu (c11/emit-c11 pu))
+           (_3 (need (and (res/ok-p cf) (res/ok-p cu)) (cat label " emit-c11 failed")))
+           (wu (ew/emit-wasm pu nil))
+           (ws (ew/emit-wasm pu t))
+           (_4 (need (and (res/ok-p wu) (res/ok-p ws)) (cat label " emit-wasm failed")))
+           (wvu (wa/audit-wasm pu nil (res/ok-val wu)))
+           (wvs (wa/audit-wasm pu t (res/ok-val ws)))
+           (_5 (need (and (null wvu) (null wvs)) (cat label " wasm_audit failed: " (if (null wvu) (if (null wvs) "" (car wvs)) (car wvu)))))
+           (af (ea/emit-a64-elf pf))
+           (_6 (need (res/ok-p af) (cat label " emit-a64-elf failed")))
+           (avs (aa/audit-a64-elf pf (res/ok-val af)))
+           (_7 (need (null avs) (cat label " a64_audit failed: " (if (null avs) "" (car avs)))))
+           (xf (ex64/emit-x64-elf pf))
+           (_8 (need (res/ok-p xf) (cat label " emit-x64-elf failed")))
+           (xvs (ax64/audit-x64-elf pf (res/ok-val xf)))
+           (_9 (need (null xvs) (cat label " x64_audit failed: " (if (null xvs) "" (car xvs)))))
+           (lf (ce/cert-for-program-profile pf))
+           (lu (ce/cert-for-program-profile pu))
+           (_10 (need (and (res/ok-p lf) (res/ok-p lu)) (cat label " cert-for-program-profile failed")))
+           (_11 (need (and (null (cert/cert-source-violations (res/ok-val lf)))
+                           (null (cert/cert-source-violations (res/ok-val lu))))
+                      (cat label " Lean cert source violation"))))
+      (print (cat "  [CERT] " label ": IR/C11/Wasm32(" (str (len (res/ok-val wu))) " B)/A64("
+                  (str (len (res/ok-val af))) " B)/x64(" (str (len (res/ok-val xf))) " B)/LeanCert OK"))
+      0))
+
+  ;; The same setup and two blocks run on every backend for one kernel.
+  (struct SynthCase (fused sc/Program) (unfused sc/Program) (params (list (pair i64 f64)))
+    (table (list f64)) (inputs (list (list f64))))
+
+  ;; Compare all sample bits directly, including signed zero.
+  (def- same-trace ((label str) (want str) (got str)) -> bool
+    (need (equal want got) (cat label " sample bits differ (" (str (len got)) " bytes, expected " (str (len want)) ")")))
+
+  ;; Compare the reference with C11, direct native ELF, and the two real Wasm engines.
+  (def- check-parity ((dir str) (driver str) (arm (? str)) (qemu (? str)) (engines (list str))
+                      (cs (list SynthCase))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null cs) 0
+      (let* ((c (car cs)) (f (synthcase-fused c)) (u (synthcase-unfused c))
+             (table (synthcase-table c)) (inputs (synthcase-inputs c))
+             (bs (list (studio-trace/make-Block 128 (synthcase-params c) inputs) (studio-trace/make-Block 128 nil inputs)))
+             (name (ir/kernel-name (sc/program-kernel f)))
+             (ref-f (studio-trace/trace-ref f 48000 table bs)) (ref-u (studio-trace/trace-ref u 48000 table bs))
+             (f11 (studio-trace/native-kernel dir driver "c11" f)))
+        (same-trace (cat name " fused C11/scheduler") ref-f
+          (studio-trace/trace-native dir (list f11) "plain" f 48000 table (list bs)))
+        (let ((x (studio-trace/native-kernel dir driver "x64" f)))
+          (same-trace (cat name " direct x86-64/scheduler") ref-f
+            (studio-trace/trace-native dir (list x) "plain" f 48000 table (list bs))))
+        (if-some ((target arm) (emulator qemu))
+          (let ((a (studio-trace/native-kernel dir target "a64" f)))
+            (same-trace (cat name " direct AArch64/scheduler") ref-f
+              (studio-trace/trace-native dir (list emulator a) "plain" f 48000 table (list bs))))
+          nil)
+        (let ((u11 (studio-trace/native-kernel dir driver "c11" u)))
+          (same-trace (cat name " unfused C11/scheduler") ref-u
+            (studio-trace/trace-native dir (list u11) "plain" u 48000 table (list bs))))
+        (check-wasm-parity dir u name table bs engines ref-u)
+        (check-parity dir driver arm qemu engines (cdr cs)))))
+
+  ;; Run the unfused trace on each available Wasm engine.
+  (def- check-wasm-parity ((dir str) (p sc/Program) (name str) (table (list f64)) (bs (list studio-trace/Block))
+                          (engines (list str)) (want str)) -> bool (!fs !fs-ro !exec)
+    (or (null engines)
+        (and (same-trace (cat name " Wasm32/scheduler (" (car engines) ")") want
+               (studio-trace/trace-wasm dir (car engines) p 48000 table (list bs)))
+             (check-wasm-parity dir p name table bs (cdr engines) want))))
+
+  ;; Report individual engine availability and return the executables for the parity trace.
+  (def- wasm-engines ((names (list str)) (acc (list str))) -> (list str) (!io !fs-ro !exec)
+    (if (null names) (reverse acc)
+      (if-some (bin (sh/which (car names)))
+        (wasm-engines (cdr names) (cons bin acc))
+        (progn (print (cat "  [SKIP] synth_p3_test (wasm32): " (car names) " not found"))
+               (wasm-engines (cdr names) acc)))))
+
+  ;; Replay the score on both arithmetic profiles and all available target engines.
+  (def run-cross-backend-parity ((dir str) (cs (list SynthCase))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((driver (studio-trace/build-driver dir "x86-64-linux"))
+           (qemu (find-qemu-with-cross-gcc "synth_p3_test"))
+           (arm (if (null qemu) nil (studio-trace/build-driver dir "aarch64-linux")))
+           (engines (wasm-engines (list "node" "bun") nil)))
+      (check-parity dir driver arm qemu engines cs)
+      (print "  [OK] Six synth/FX kernels match the scheduler at 0 ULP (C11 fused/unfused, direct x86-64 AVX2/FMA)")
+      (if (null engines) nil (print "  [OK] Wasm32 SIMD128 matches the unfused scheduler at 0 ULP on each available engine"))
+      (if (null qemu) nil (print "  [OK] Direct AArch64 NEON matches the fused scheduler at 0 ULP"))
+      0)))

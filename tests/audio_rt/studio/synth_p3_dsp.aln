@@ -1,0 +1,208 @@
+;;; tests/audio_rt/studio/synth_p3_dsp.aln -- Tape FIR, stability and hostile-input checks for synth_p3_test.aln.
+
+(module studio.synth_p3_dsp
+  (import ml.math_pure :as mp)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.nodes_synth_p3 :as ns3)
+  (import audio_rt.nodes_fx_p3 :as nf3)
+  (import studio.synth_p3_common :only (need fabs64 fin64? ok-st const-f64s all-bounded? sum-abs))
+  (export test-tape-sat-spec test-dsp-invariants)
+
+  ;; ---- 2. Signal, FIR Stopband, Group Delay, Stability & NaN Stress Checks ----
+
+  ;; Sum a list of f64 values.
+  (def- sum-f64s ((xs (list f64)) (acc f64)) -> f64
+    (if (null xs) acc (sum-f64s (cdr xs) (f64+ acc (car xs)))))
+
+  ;; Verify FIR list symmetry `h[i] == h[n - 1 - i]`.
+  (def- check-sym-loop ((v f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i (fx/ n 2)) t)
+      ((f64< (fabs64 (f64- (at v i) (at v (fx- (fx- n 1) i)))) 1.0e-12)
+       (check-sym-loop v (fx+ i 1) n))
+      (t nil)))
+
+  ;; Compute squared DFT magnitude of 31-tap FIR `v` at normalized radian frequency `w` (`w in [0, pi]`).
+  (def- fir-dft-mag2 ((v f64-vec) (w f64) (i i64) (re f64) (im f64)) -> f64
+    (if (fx>= i 31) (f64+ (f64* re re) (f64* im im))
+      (let ((ang (f64* w (f64 i))) (h (at v i)))
+        (fir-dft-mag2 v w (fx+ i 1) (f64+ re (f64* h (mp/cos ang))) (f64- im (f64* h (mp/sin ang)))))))
+
+  ;; Sweep 256 points across stopband `[0.68, 1.0] * pi` and return max squared magnitude.
+  (def- fir-stopband-max2 ((v f64-vec) (k i64) (best f64)) -> f64
+    (if (fx> k 256) best
+      (let* ((f (f64+ 0.68 (f64* 0.32 (f64/ (f64 k) 256.0))))
+             (m2 (fir-dft-mag2 v (f64* 3.141592653589793 f) 0 0.0 0.0)))
+        (fir-stopband-max2 v (fx+ k 1) (if (f64> m2 best) m2 best)))))
+
+  ;; Build a list of `n` f64 samples with `1.0` at index `pos` and `0.0` elsewhere.
+  (def- make-impulse ((n i64) (pos i64) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc)
+      (make-impulse n pos (fx+ i 1) (cons (if (fx= i pos) 1.0 0.0) acc))))
+
+  ;; Find index of maximum absolute value in an f64 list.
+  (def- argmax-abs ((xs (list f64)) (i i64) (bi i64) (bm f64)) -> i64
+    (if (null xs) bi
+      (let ((a (fabs64 (car xs))))
+        (if (f64> a bm) (argmax-abs (cdr xs) (fx+ i 1) i a) (argmax-abs (cdr xs) (fx+ i 1) bi bm)))))
+
+  ;; Test `tape_sat`: 31-tap Kaiser FIR symmetry/unity sum, stopband <= -64 dB on [0.68, 1.0]*Nyq, and impulse delay == 15.
+  (def test-tape-sat-spec ((pt sc/Program)) -> i64 !io
+    (let* ((hs (nf3/tape-sat-hb31-coeffs))
+           (_1 (need (fx= (len hs) 31) "hb31 must have 31 taps"))
+           (hv (list->f64-vec hs))
+           (_2 (need (check-sym-loop hv 0 31) "hb31 must be symmetric"))
+           (_3 (need (f64= (at hv 15) 0.5) "hb31 center tap h[15] must be 0.5"))
+           (hsum (sum-f64s hs 0.0))
+           (_4 (need (f64< (fabs64 (f64- hsum 1.0)) 1.0e-7) (cat "hb31 sum != 1.0: " (str hsum))))
+           (sb-m2 (fir-stopband-max2 hv 0 0.0))
+           ;; 10*log10(sb_m2) <= -64.0 dB <=> sb_m2 <= 10^(-6.4) = 3.9810717e-7
+           (sb-db (f64* 4.342944819032518 (mp/log (if (f64> sb-m2 1.0e-30) sb-m2 1.0e-30))))
+           (_5 (need (not (f64> sb-db -64.0)) (cat "hb31 stopband attenuation > -64 dB: " (str sb-db))))
+           (_6 (need (fx= (sc/program-latency pt) 15) "tape_sat program latency_frames != 15"))
+           ;; Run impulse through live sched-process (drive=1.0, bias=0.0, mix=1.0) and verify peak at exact index 15!
+           (s0 (ok-st (sc/sched-init pt (sc/sched-empty pt) 48000) "tape init"))
+           (s1 (ok-st (sc/sched-param-set pt s0 0 1.0) "tape p0"))
+           (s2 (ok-st (sc/sched-param-set pt s1 1 0.0) "tape p1"))
+           (s3 (ok-st (sc/sched-param-set pt s2 2 1.0) "tape p2"))
+           (imp (make-impulse 64 0 0 nil))
+           (ro (sc/sched-process pt s3 (list imp imp) 64))
+           (_7 (need (fx= (sc/schedout-status ro) (sc/ADSP-OK)) "tape impulse process failed"))
+           (out-l (car (sc/schedout-outs ro)))
+           (pk-i (argmax-abs out-l 0 0 -1.0))
+           (_8 (need (fx= pk-i 15) (cat "tape_sat impulse group delay != 15, got " (str pk-i)))))
+      (print (cat "  [OK] tape_sat spec: 31-tap Kaiser symmetric/unity, stopband=" (str sb-db) " dB <= -64 dB, impulse delay=" (str pk-i)))
+      0))
+
+  ;; Convert a list of f64 into an f64-vec.
+  (def- list->f64-vec ((xs (list f64))) -> f64-vec
+    (list->f64-vec-loop xs 0 (f64-vec-make (len xs) 0.0)))
+
+  ;; Fill `v` from `xs` starting at `i`.
+  (def- list->f64-vec-loop ((xs (list f64)) (i i64) (v f64-vec)) -> f64-vec
+    (if (null xs) v (list->f64-vec-loop (cdr xs) (fx+ i 1) (f64-vec-set v i (car xs)))))
+
+  ;; Verify [5/4] Pade tan(pi*fc/48000) accuracy < 1e-4 across [20, 18000] Hz, ZDF k=3.85 boundedness (`|s_i| <= 4.0`),
+  ;; shimmer_delay `|fb_out| <= 0.92`, FM4 4-algorithm & `|beta| <= 0.85` clamp, WT morphing, granular cloud, and NaN safety.
+  (def test-dsp-invariants ((pfm sc/Program) (pwt sc/Program) (pgr sc/Program)
+                             (pzd sc/Program) (ptp sc/Program) (psh sc/Program)) -> i64 !io
+    (let* (;; 1. Pade tan accuracy check on [20, 18000] Hz @ 48 kHz
+           (max-te (check-pade-tan 20.0 0.0))
+           (_1 (need (f64< max-te 1.0e-4) (cat "zdf Pade tan error >= 1e-4: " (str max-te))))
+           ;; 2. ZDF k=3.85 extreme square-wave + NaN/Inf stress -> |s_i| <= 4.0 & finite output
+           (z0 (ok-st (sc/sched-init pzd (sc/sched-empty pzd) 48000) "zdf init"))
+           (z1 (ok-st (sc/sched-param-set pzd z0 0 18000.0) "zdf fc"))
+           (z2 (ok-st (sc/sched-param-set pzd z1 1 3.85) "zdf k"))
+           (z3 (ok-st (sc/sched-param-set pzd z2 2 4.0) "zdf drv"))
+           (nan (f64/ 0.0 0.0))
+           (pinf (f64/ 1.0 0.0))
+           (hostile (append (list nan pinf (f64- 0.0 pinf) 4.0 -4.0) (const-f64s 123 3.5 nil)))
+           (zr (sc/sched-process pzd z3 (list hostile hostile) 128))
+           (_2 (need (fx= (sc/schedout-status zr) (sc/ADSP-OK)) "zdf stress failed"))
+           (_3 (need (all-bounded? (car (sc/schedout-outs zr)) 4.0001) "zdf output exceeded 4.0 or non-finite"))
+           (zst (ev/slab-get (sc/schedstate-slab (sc/schedout-state zr)) "zdf_st"))
+           (_4 (need (check-zdf-state-box zst 0) "zdf state box |s_i| <= 4.0 violated"))
+           ;; 3. Shimmer delay `|fb_out| <= 0.92` under extreme burst + feedback=2.0 (clamped to 0.92) + NaN
+           ;; Run 16 blocks (2048 samples > 1500-sample delay @ 240 BPM * 0.125) so echo hits limiter live!
+           (sh0 (ok-st (sc/sched-init psh (sc/sched-empty psh) 48000) "shim init"))
+           (sh1 (ok-st (sc/sched-param-set psh sh0 0 240.0) "shim bpm"))
+           (sh2 (ok-st (sc/sched-param-set psh sh1 1 0.125) "shim bdiv"))
+           (sh3 (ok-st (sc/sched-param-set psh sh2 2 2.0) "shim fb"))
+           (sh4 (ok-st (sc/sched-param-set psh sh3 3 0.6) "shim mix"))
+           (sh-r1 (sc/sched-process psh sh4 (list hostile hostile) 128))
+           (sh-max-fb (run-shimmer-echo-check psh (sc/schedout-state sh-r1) 15 0.0))
+           (_5 (need (and (f64> sh-max-fb 0.05) (not (f64> sh-max-fb 0.920001)))
+                     (cat "shimmer_delay live echo |fb_out| out of (0.05, 0.92]: " (str sh-max-fb))))
+           ;; 4. FM4: all 4 algorithms via EV_PARAM produce non-zero distinct output & |beta| <= 0.85 clamp
+           (e-a0 (fm4-algo-energy pfm 0.0))
+           (e-a1 (fm4-algo-energy pfm 1.0))
+           (e-a2 (fm4-algo-energy pfm 2.0))
+           (e-a3 (fm4-algo-energy pfm 3.0))
+           (_7 (need (and (f64> e-a0 0.01) (f64> e-a1 0.01) (f64> e-a2 0.01) (f64> e-a3 0.01)
+                          (f64> (fabs64 (f64- e-a0 e-a3)) 1.0e-4)
+                          (f64> (fabs64 (f64- e-a1 e-a2)) 1.0e-4))
+                     "fm4 algorithms 0..3 must produce distinct non-zero audio"))
+           ;; 5. WT synth: stopped-only `_table_set` with 2048-float atlas + live EV_PARAM morphing 0 -> 5.5
+           (at (ns3/wt-default-atlas))
+           (_8 (need (fx= (len at) 2048) "wt-default-atlas length != 2048"))
+           (w0 (ok-st (sc/sched-init pwt (sc/sched-empty pwt) 48000) "wt init"))
+           (w1 (ok-st (sc/sched-table-set pwt w0 0 at) "wt table_set"))
+           (w2 (ok-st (sc/sched-param-set pwt w1 8 1.0) "wt v0 gate"))
+           (w3 (ok-st (sc/sched-ring-push-n pwt w2 (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 16 16 0 5.5)))
+                      "wt ev_param morph"))
+           (wr (sc/sched-process pwt w3 nil 128))
+           (_9 (need (and (fx= (sc/schedout-status wr) (sc/ADSP-OK))
+                          (all-bounded? (car (sc/schedout-outs wr)) 4.0)
+                          (f64> (sum-abs (car (sc/schedout-outs wr)) 0.0) 0.1))
+                     "wt_synth output invalid"))
+           ;; 6. Granular & tape_sat NaN/Inf resilience
+           (g0 (ok-st (sc/sched-init pgr (sc/sched-empty pgr) 48000) "gran init"))
+           (gr1 (sc/sched-process pgr g0 (list hostile hostile) 128))
+           (_10 (need (and (fx= (sc/schedout-status gr1) (sc/ADSP-OK))
+                           (all-bounded? (car (sc/schedout-outs gr1)) 16.0))
+                      "granular NaN/Inf check failed"))
+           (t0 (ok-st (sc/sched-init ptp (sc/sched-empty ptp) 48000) "tape nan init"))
+           (tr1 (sc/sched-process ptp t0 (list hostile hostile) 128))
+           (_11 (need (and (fx= (sc/schedout-status tr1) (sc/ADSP-OK))
+                           (all-bounded? (car (sc/schedout-outs tr1)) 8.0))
+                      "tape_sat NaN/Inf check failed")))
+      (print (cat "  [OK] DSP invariants: Pade tan err=" (str max-te)
+                  ", ZDF |s_i|<=4.0 @ k=3.85, Shimmer live max|fb|=" (str sh-max-fb)
+                  " <= 0.92, FM4(4 algos)/WT(EV_PARAM)/Gran/Tape OK"))
+      0))
+
+  ;; Check [5/4] Pade tan(pi*fc/48000) against exact sin/cos across [20, 18000] Hz.
+  (def- check-pade-tan ((fc f64) (best f64)) -> f64
+    (if (f64> fc 18000.0) best
+      (let* ((x (f64/ (f64* 3.141592653589793 fc) 48000.0))
+             (x2 (f64* x x)) (x4 (f64* x2 x2))
+             (ap (f64/ (f64* x (f64+ (f64- 945.0 (f64* 105.0 x2)) x4))
+                       (f64+ (f64- 945.0 (f64* 420.0 x2)) (f64* 15.0 x4))))
+             (ex (f64/ (mp/sin x) (mp/cos x)))
+             (err (fabs64 (f64- ap ex))))
+        (check-pade-tan (f64+ fc 250.0) (if (f64> err best) err best)))))
+
+  ;; Verify all 16 floats in `zdf_st` satisfy `|s_i| <= 4.0` and finite.
+  (def- check-zdf-state-box ((v (? (vec ev/Val))) (i i64)) -> bool
+    (if-some (vs v)
+      (if (fx>= i 16) t
+        (match (at vs i)
+          ((ev/VF x) (if (and (fin64? x) (not (f64> (fabs64 x) 4.00001))) (check-zdf-state-box v (fx+ i 1)) nil))
+          (_ nil)))
+      nil))
+
+  ;; Run `rem` zero-input blocks on `shimmer_delay`, tracking peak `|sh_fb_last[0..1]|` and checking finiteness.
+  (def- run-shimmer-echo-check ((psh sc/Program) (st sc/SchedState) (rem i64) (peak f64)) -> f64
+    (if (fx<= rem 0) peak
+      (let* ((zs (const-f64s 128 0.0 nil))
+             (r (sc/sched-process psh st (list zs zs) 128))
+             (_1 (need (and (fx= (sc/schedout-status r) (sc/ADSP-OK))
+                            (all-bounded? (car (sc/schedout-outs r)) 16.0))
+                       "shimmer_delay echo block failed"))
+             (fb-v (ev/slab-get (sc/schedstate-slab (sc/schedout-state r)) "sh_fb_last"))
+             (m (shimmer-fb-max fb-v)))
+        (run-shimmer-echo-check psh (sc/schedout-state r) (fx- rem 1) (if (f64> m peak) m peak)))))
+
+  ;; Return max `|sh_fb_last[0..1]|` (or `99.0` if non-finite).
+  (def- shimmer-fb-max ((v (? (vec ev/Val)))) -> f64
+    (if-some (vs v)
+      (let ((val-at (lambda ((k i64)) -> f64
+                      (match (at vs k)
+                        ((ev/VF x) (if (fin64? x) (fabs64 x) 99.0))
+                        (_ 99.0)))))
+        (let ((a (funcall val-at 0)) (b (funcall val-at 1))) (if (f64> a b) a b)))
+      99.0))
+
+  ;; Run 128 frames of `fm4_synth` at `alg` (set via `EV_PARAM`) with voice 0 active and feedback=10.0 (clamped to 0.85).
+  (def- fm4-algo-energy ((pfm sc/Program) (alg f64)) -> f64
+    (let* ((s0 (ok-st (sc/sched-init pfm (sc/sched-empty pfm) 48000) "fm4 init"))
+           (s1 (ok-st (sc/sched-param-set pfm s0 0 0.01) "fm4 dt"))
+           (s2 (ok-st (sc/sched-param-set pfm s1 8 1.0) "fm4 gate"))
+           (s3 (ok-st (sc/sched-ring-push-n pfm s2 (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 16 0 0 alg)))
+                      "fm4 ev_param alg"))
+           (s4 (ok-st (sc/sched-param-set pfm s3 17 10.0) "fm4 fb"))
+           (r (sc/sched-process pfm s4 nil 128)))
+      (if (and (fx= (sc/schedout-status r) (sc/ADSP-OK)) (all-bounded? (car (sc/schedout-outs r)) 4.0))
+        (sum-abs (car (sc/schedout-outs r)) 0.0)
+        -1.0))))
