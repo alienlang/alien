@@ -1,0 +1,39 @@
+;;; tests/stdlib/media/webp_checked_mods/fixtures_checks.aln -- Validation helpers, magic flips and short-meta checks.
+
+(module webp_checked_mods.fixtures_checks
+  (export val-def check-magic-flips check-short-metas)
+  (import webp_checked :as webp)
+  (import webp_checked_mods.fixtures_bytes :only (clone-u8))
+
+  ;; True iff all `n` slots of `v` equal `-1`.
+  (def- all-i64-neg1? ((v i64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (i64-vec-ref v i) -1)) nil)
+      (t (all-i64-neg1? v (fx+ i 1) n))))
+
+  ;; Default permissive validation helper over full buffer `buf`.
+  (def val-def ((buf u8-vec) (flags i64)) -> i64
+    (webp/webp-validate buf 0 (u8-vec-len buf) flags 16384 268435456 1024 268435456 4096))
+
+  ;; Verify flipping any byte in `"RIFF"` (0..3) or `"WEBP"` (8..11) returns `-2`.
+  (def check-magic-flips ((base u8-vec) (i i64)) -> bool
+    (cond
+      ((fx>= i 12) t)
+      ((and (fx>= i 4) (fx< i 8)) (check-magic-flips base (fx+ i 1)))
+      (t
+       (let* (((mut !u8-vec) (clone-u8 base))
+              ((bad !u8-vec) (u8-vec-set mut i (fxxor (u8-vec-ref mut i) 1))))
+         (and (fx= (val-def bad 0) -2)
+              (check-magic-flips base (fx+ i 1)))))))
+
+  ;; Verify undersized `0..9`-slot `meta` filled with `777` is cleared to ALL `-1`.
+  (def check-short-metas ((ok u8-vec) (k i64)) -> bool
+    (if (fx>= k 10)
+      t
+      (let (((sm !i64-vec) (webp/webp-validate-into ok 0 (u8-vec-len ok) 0 16384 268435456 16 268435456 64
+                                                    (i64-vec-make k 777))))
+        (and (fx= (webp/webp-meta-rc sm) -1)
+             (all-i64-neg1? sm 0 k)
+             (check-short-metas ok (fx+ k 1))))))
+)

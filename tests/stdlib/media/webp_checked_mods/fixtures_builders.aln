@@ -1,0 +1,47 @@
+;;; tests/stdlib/media/webp_checked_mods/fixtures_builders.aln -- RIFF chunk and VP8/VP8L/VP8X/ANIM/ANMF payload builders.
+
+(module webp_checked_mods.fixtures_builders
+  (export mk-chunk mk-riff mk-vp8-pay mk-vp8l-pay mk-vp8x-pay mk-anim-pay mk-anmf)
+  (import webp_checked_mods.fixtures_bytes :only (u8-from-str u8-of u8-concat le32))
+
+  ;; Build a 3-byte LE24 `u8-vec`.
+  (def- le24 ((v i64)) -> u8-vec
+    (u8-of (list (fxand v 255) (fxand (fxshr v 8) 255) (fxand (fxshr v 16) 255))))
+
+  ;; Wrap `payload` in a RIFF chunk with FourCC `tag` and automatic 0 pad byte if odd.
+  (def mk-chunk ((tag str) (payload u8-vec)) -> u8-vec
+    (let* ((sz (u8-vec-len payload))
+           (pad (if (fx= (fxand sz 1) 1) (u8-of (list 0)) (u8-vec-make 0 0))))
+      (u8-concat (list (u8-from-str tag) (le32 sz) payload pad))))
+
+  ;; Wrap chunk list `chunks` in a `"RIFF" <size> "WEBP"` container.
+  (def mk-riff ((chunks (list u8-vec))) -> u8-vec
+    (let* ((body (u8-concat chunks))
+           (rsz (fx+ 4 (u8-vec-len body))))
+      (u8-concat (list (u8-from-str "RIFF") (le32 rsz) (u8-from-str "WEBP") body))))
+
+  ;; Build a valid minimal 10-byte `VP8 ` keyframe payload of dimensions `(w, h)`.
+  (def mk-vp8-pay ((w i64) (h i64)) -> u8-vec
+    (u8-of (list 16 0 0 157 1 42
+                 (fxand w 255) (fxand (fxshr w 8) 63)
+                 (fxand h 255) (fxand (fxshr h 8) 63))))
+
+  ;; Build a valid minimal 6-byte `VP8L` payload of dimensions `(w, h)` and `alpha` (`0|1`).
+  (def mk-vp8l-pay ((w i64) (h i64) (alpha i64)) -> u8-vec
+    (let ((hd (fxor (fxor (fx- w 1) (fxshl (fx- h 1) 14)) (fxshl alpha 28))))
+      (u8-concat (list (u8-of (list 47)) (le32 hd) (u8-of (list 0))))))
+
+  ;; Build a 10-byte `VP8X` payload with `fl` byte and canvas `(cw, ch)`.
+  (def mk-vp8x-pay ((fl i64) (cw i64) (ch i64)) -> u8-vec
+    (u8-concat (list (u8-of (list fl 0 0 0)) (le24 (fx- cw 1)) (le24 (fx- ch 1)))))
+
+  ;; Build a 6-byte `ANIM` payload.
+  (def mk-anim-pay () -> u8-vec
+    (u8-of (list 0 0 0 255 0 0)))
+
+  ;; Build an `ANMF` chunk with `(x2, y2, fw, fh, flags_byte)` and nested sub-chunks.
+  (def mk-anmf ((x2 i64) (y2 i64) (fw i64) (fh i64) (af i64) (subs (list u8-vec))) -> u8-vec
+    (let ((hdr (u8-concat (list (le24 x2) (le24 y2) (le24 (fx- fw 1)) (le24 (fx- fh 1))
+                                (le24 50) (u8-of (list af))))))
+      (mk-chunk "ANMF" (u8-concat (cons hdr subs)))))
+)

@@ -1,0 +1,33 @@
+;;; tests/game/android_native_game_driver_mods/entry.aln -- Fixture allocation, playthrough driver and cleanup.
+
+(module android_native_game_driver_mods.entry
+  (export main)
+  (import android_mock_env :only (mk-env mk-mock-arr))
+  (import android_native_game_driver_mods.game_loop :only (chk play))
+
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c state-block "ag_state_block" () -> c-ptr)
+  (extern-c set-state-block "ag_state_set_block" ((p c-ptr)) -> i64)
+
+  ;; Allocate the fixtures, play 320 frames and release everything, including the entry's own state block.
+  (def main () -> i64 (!io !ffi)
+    (let* ((env (mk-env))
+           (raw (c-calloc 64 1))
+           (input (mk-mock-arr 64 raw))
+           (rec (c-calloc 131 8))
+           (arg (c-calloc 6 8))
+           (fails (if (or (= env 0) (= input 0) (= rec 0) (= arg 0))
+                    (chk nil "fixture allocation")
+                    (play env input rec arg))))
+      (c-free (state-block))
+      (set-state-block 0)
+      (c-free arg)
+      (c-free rec)
+      (c-free input)
+      (c-free raw)
+      (c-free env)
+      (if (fx= fails 0)
+        (progn (print "[PASS] test_android_native_game: 320 frames on two threads match the pure game") 0)
+        1)))
+)
