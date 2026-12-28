@@ -305,12 +305,13 @@
       (check "h2c 3 conns opened" (fx= (hpool/httppoolstats-h2-conns-opened (hpool/http-pool-stats pool)) 3))
       ;; A capped dial gets its own connection whose H2 max-body stops the oversized body; the stream reset keeps
       ;; that connection healthy for the next capped request.
-      (let ((dc (hpool/make-httppooldial "127.0.0.1" auth "https://site-a.test" (map) 4)))
+      (let ((dc (hpool/make-httppooldial "127.0.0.1" auth "https://site-a.test" (map) 4)) (n0 (cnt-read cnt 'reqs)))
         (check "h2c cap 1 -> nil" (equal (get-body pool "h2c" dc port "/cap" (map)) "<nil>"))
         (check "h2c cap 2 -> nil" (equal (get-body pool "h2c" dc port "/cap" (map)) "<nil>"))
         (check "h2c capped conn reused after body overflow"
           (and (fx= (cnt-read cnt 'accepts) 4)
-               (fx= (hpool/httppoolstats-h2-conns-opened (hpool/http-pool-stats pool)) 4)))))
+               (fx= (hpool/httppoolstats-h2-conns-opened (hpool/http-pool-stats pool)) 4)))
+        (check "h2c a body over the cap is asked for once" (fx= (cnt-read cnt 'reqs) (fx+ n0 2)))))
     (finish "h2c" pool port (car lp) cnt)))
 
 ;; Pin bytes or "" when the certificate public key is unavailable.

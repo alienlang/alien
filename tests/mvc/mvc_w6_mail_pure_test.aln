@@ -80,6 +80,16 @@
                       (and (fx>= b 32) (fx< b 127))))
            (all-header-bytes (fx+ b 1)))))
 
+;; A date, a message ID and an EHLO name with one stray byte are refused.
+(def- stray-bytes ((bs (list i64)) (date str) (id str)) -> bool
+  (or (null bs)
+      (let ((x (bytes-byte (car bs))) (n (fx- (len id) 1)))
+        (check (cat "stray byte " (str (car bs)))
+          (and (mc/mail-date-p date) (not (mc/mail-date-p (cat date x))) (not (mc/mail-date-p (cat date x "Bcc: b@example.com")))
+               (mc/mail-msg-id-p id) (not (mc/mail-msg-id-p (cat id x))) (not (mc/mail-msg-id-p (cat (sub id 0 2) x (sub id 2 (fx+ n 1)))))
+               (mc/mail-ehlo-domain-p "a.example") (not (mc/mail-ehlo-domain-p (cat "a.example" x))) (not (mc/mail-ehlo-domain-p (cat "a" x ".example")))))
+        (stray-bytes (cdr bs) date id))))
+
 ;; Assert envelope-only Bcc, bounded header folding, sanitized fields and exact JSON round-trip.
 (def main () -> i64
   (let* ((date "Thu, 01 Jan 1970 00:00:00 +0000") (id "<abc@example.com>")
@@ -126,6 +136,9 @@
     (check "EHLO with a space or a control" (and (not (mc/mail-ehlo-domain-p "a b.example"))
                                                   (not (mc/mail-ehlo-domain-p (cat "a" (bytes-byte 13) "b")))
                                                   (mc/mail-ehlo-domain-p "mail.example") (mc/mail-ehlo-domain-p "[127.0.0.1]")))
+    ;; Each byte that could end a header line, and a space in an id, by itself: in the text and at its end.
+    (stray-bytes (list 0 9 10 13 127) date id)
+    (check "message ID with a space" (and (mc/mail-msg-id-p id) (not (mc/mail-msg-id-p "<a b@example.com>")) (not (mc/mail-msg-id-p (cat id " ")))))
     (check "SASL DEL" (not (mc/mail-sasl-credential-p (cat "user" (bytes-byte 127)))))
     (check "SASL NUL" (not (mc/mail-sasl-credential-p (cat "user" (bytes-byte 0) "pass"))))
     (check "SASL bytes" (sasl-bytes 0))

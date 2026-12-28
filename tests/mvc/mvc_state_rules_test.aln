@@ -328,6 +328,16 @@
          (chk "sealed tree stops at depth 128" (and (fx= (count-of sealed "<div>" 0 0) 128) (fx= (count-of sealed "</div>" 0 0) 128)))
          (chk "a program opens nothing at depth 128, interpreted or compiled"
               (and (equal (built (h/html-sb-run at128 one (vec))) (built at128)) (equal (built (h/html-sb-run warm one (vec))) (built warm))))
+         ;; What is ignored at the limit leaves no trace: a void element, and an element with its close. An attribute over the
+         ;; cap overflows the builder, which then stays as it is.
+         (chk "an open at depth 128 is undone by its close"
+              (and (equal (built (h/html-sb-attr (h/html-sb-open (h/html-sb-close (h/html-sb-close (h/html-sb-open at128 'br))) 'div) 'id "z"))
+                          (built (h/html-sb-attr (h/html-sb-open (h/html-sb-close at128) 'div) 'id "z")))
+                   (equal (built (h/html-sb-attr (h/html-sb-open (h/html-sb-close (h/html-sb-close (h/html-sb-open at128 'div))) 'div) 'id "z"))
+                          (built (h/html-sb-attr (h/html-sb-open (h/html-sb-close at128) 'div) 'id "z")))))
+         (chk "an overflowed builder stays as it is"
+              (let ((full (h/html-sb-attr (nested (h/html-builder-new-with-limit 4096) 128) 'title (rep "x" 4096))))
+                (and (equal (h/html-sb-open full 'div) full) (equal (h/html-sb-open full 'br) full))))
          (chk "the live root is refused at depth 128" (equal (built (h/html-sb-live-root-open at128)) (built at128)))
          (chk "leaf at 127 fits and leaf at 128 does not"
               (and (fx= (count-of leaf127 "<p></p>" 0 0) 1) (fx= (count-of leaf128 "<p>" 0 0) 0)))
@@ -479,13 +489,14 @@
   (let* ((inc (lambda ((c i64)) -> (core/BeforeOutcome i64 str) (core/BeforeContinue (fx+ c 1))))
          (halt (lambda ((c i64)) -> (core/BeforeOutcome i64 str) (core/BeforeHalt (cat "halt" (str c)))))
          (never (lambda ((c i64)) -> (core/BeforeOutcome i64 str) (error "FAIL: a guard after a halt ran")))
-         (act (lambda ((c i64)) -> str (cat "acted" (str c)))))
+         (act (lambda ((c i64)) -> str (cat "acted" (str c))))
+         (loud (lambda ((_c i64)) -> str (error "FAIL: the action ran after a halt"))))
     (and (chk "universal guards"
-              (and (equal (u/mvc-run-guards (list halt never) 0 act) "halt0")
+              (and (equal (u/mvc-run-guards (list halt never) 0 loud) "halt0")
                    (equal (u/mvc-run-guards (list inc halt never) 0 act) "halt1")
                    (equal (u/mvc-run-guards (list inc inc) 0 act) "acted2") (equal (u/mvc-run-guards nil 3 act) "acted3")))
          (chk "touch guards"
-              (and (equal (tm/run-before-actions (list halt never) 0 act) "halt0")
+              (and (equal (tm/run-before-actions (list halt never) 0 loud) "halt0")
                    (equal (tm/run-before-actions (list inc halt never) 0 act) "halt1")
                    (equal (tm/run-before-actions (list inc inc) 0 act) "acted2"))))))
 

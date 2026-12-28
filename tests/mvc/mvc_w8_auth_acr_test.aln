@@ -816,16 +816,23 @@
     (chk "three same-shard sids" (fx= (len sids) 3))
     (chk (cat "three same-shard concurrent begins all commit: " (str rs)) (and (fx= (len rs) 3) (fx= (count-of rs 1 0) 3)))))
 
+;; How many rows each of the seven tables of the store has.
+(def- store-counts ((s as/AuthStore)) -> (list i64) (!io !actors) (counts-from s 6 nil))
+(def- counts-from ((s as/AuthStore) (i i64) (acc (list i64))) -> (list i64) (!io !actors)
+  (if (fx< i 0) acc
+    (counts-from s (fx- i 1) (cons (must "count" (mdl/repo-count (as/authstore-repo s) (fx+ (as/authstore-base s) i))) acc))))
+
 ;; A begin over a challenge row of another owner tag (a pk collision) fails closed and leaves the row as it is.
 (def- test-begin-collision ((rt af/AuthRt)) -> bool (!io !actors !try !fs-ro !fs)
   (let* ((s (af/authrt-store rt)) (tid (fx+ (as/authstore-base s) (mf/T-CHAL)))
          (pk (ac/auth-chal-pk (as/authstore-keys s) "pk-auth" "taken-sid"))
          (c (mf/make-chalobs pk 5 "foreign-owner-tag" "bind" "nonce" "pk-auth" 1 1 "" "x" 1800000100))
          (_w (must "foreign challenge" (mdl/repo-write-batch-sync (as/authstore-repo s) nil (list (mdl/OpPutRow tid (mf/chal-row c) 0)))))
-         (before (must "row before" (as/st-get s tid pk)))
+         (before (must "row before" (as/st-get s tid pk))) (n0 (store-counts s))
          (r (as/st-begin s "pk-auth" "taken-sid" 42 1 "" (lambda ((_p i64) (_r i64)) -> (res/Result str str) (res/Ok "x"))
               1800000200 (mf/plan-empty))))
     (chk "a begin over a foreign owner tag answers 503" (match r ((res/Err x) (fx= x 503)) (_ nil)))
+    (chk "a refused begin leaves no row" (and (fx> (nth 2 n0) 0) (equal n0 (store-counts s))))
     (chk "the foreign challenge is untouched" (and (not (null before)) (equal before (must "row after" (as/st-get s tid pk)))))))
 
 ;; A standalone revocation over a slot held by another owner tag (a pk collision) fails closed and writes nothing.

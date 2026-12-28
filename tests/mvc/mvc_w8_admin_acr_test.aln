@@ -612,6 +612,14 @@
     (chk "revoked request left the target unchanged" (equal (doc-title (doc-of repo pk)) "before"))
     (st-is "valid no-step-up mutation redirects" (put-form h (login-as h 10) path tag fields nil) 303)))
 
+;; A change whose guard halts is answered by the guard, and nothing of it is done.
+(def- test-guard-halt-write ((h app/MvcAppHandle) (repo mdl/MvcRepo)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((pk (put-doc repo 1 "before" (sentinel))) (before (audit-count repo))
+         (r (put-form h (login-as h 10) (cat "/admin/doc/" (str pk)) (im 40 pk 1) (list (cons "u-title" "after") (cons "u-body" "b"))
+                      (list (cons "X-Test-Guard" "halt")))))
+    (st-is "a change whose guard halts" r 403)
+    (chk "a halted change leaves the row and the log" (and (equal (doc-title (doc-of repo pk)) "before") (fx= before (audit-count repo))))))
+
 ;; Caller-keyed tables are listed and shown read-only; edit form, PUT and DELETE answer 405 with a fixed body.
 (def- test-caller-keyed ((h app/MvcAppHandle) (repo mdl/MvcRepo)) -> bool (!io !actors !try !fs-ro !fs)
   (let* ((_w (wr repo (list (mdl/OpPutRow (invite-table-id) (invite->dbrow (make-invite 5001 1 "a@example.org" 1700000000 1)) 0))))
@@ -808,6 +816,7 @@
     (test-caller-keyed h repo)
     (test-stepup-first h repo)
     (test-no-step-sid-pin h repo)
+      (test-guard-halt-write h repo)
     (test-pages h repo)
     (test-audit h repo)
     (test-noninterference h repo)
