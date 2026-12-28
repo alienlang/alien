@@ -4,6 +4,7 @@
 (import bpe_hf_guard :as bhg)
 (import bpe_model :as m)
 (import bpe_pretok :as pre)
+(import bpe_short :as sh)
 (import text.wordpiece :as wp)
 (import crypto :as crypto)
 (import result :as res)
@@ -534,6 +535,153 @@
          (check (equal (ok (b/bpe-encode-packed (ok (m/build-model entries nil nil (pre/Cl100k) 0 l)) text (b/Ordinary))) want)
            "cl100k four-byte cached miss"))))
 
+;; Requires the exact packed IDs of one encode, so a wrong split or merge cannot pass as a round trip.
+(def- packed-ids? ((m b/BpeModel) (s str) (policy b/SpecialPolicy) (want (list i64))) -> bool
+  (match (b/bpe-encode-packed m s policy)
+    ((res/Ok got) (ids=? (bm/packed-to-ids got) want 0)) ((res/Err _) nil)))
+
+;; Requires an exact error string from any fallible operation.
+(def- (fails-with a) ((r (res/Result a str)) (want str)) -> bool
+  (match r ((res/Err why) (equal why want)) ((res/Ok _) nil)))
+
+;; Appends the distinct GPT-2 pieces " aaa", " baa" and so on up to the 256th, " ppa".
+(def- nibble-pieces ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (nibble-pieces (fx+ i 1) n
+      (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out 32)
+        (fx+ 97 (fxand i 15))) (fx+ 97 (fxshr i 4))) 97))))
+
+;; Returns the bytes of the first learned merge.
+(def- first-merge ((r (res/Result b/BpeModel str))) -> str
+  (ok (b/bpe-decode-bytes (ok r) (i32-vec-make 1 256))))
+
+;; The first learned merge depends on every piece count, including the last counter before the lanes
+;; double at 256 pieces. Pair key 0 (two NUL bytes) is a real pair, not an absent one.
+(def- training-count-tests ((l b/BpeLimits)) -> bool
+  (let* ((full (cat (nibble-pieces 0 256 (strbuf-new 1024)) (th/rep-into " ppa" 256 (strbuf-new 1024))))
+         (at-cap (ok (b/bpe-train full 257 (pre/Gpt2) l)))
+         (grown (ok (b/bpe-train (cat full " abc") 257 (pre/Gpt2) l)))
+         (after (ok (b/bpe-train (cat full " abc" (th/rep-into " qqa" 300 (strbuf-new 1200))) 257 (pre/Gpt2) l)))
+         (front (ok (b/bpe-train (cat (th/rep-into " qqa" 300 (strbuf-new 1200)) (nibble-pieces 0 256 (strbuf-new 1024)) " abc") 257 (pre/Gpt2) l)))
+         (once (ok (b/bpe-train " xab yab zab cd cd cd cd" 257 (pre/Gpt2) l)))
+         (twice (ok (b/bpe-train " zz aa zz" 257 (pre/Gpt2) l)))
+         (nul (th/rep-pow2 (bytes-byte 0) 2))
+         (nuls (ok (b/bpe-train nul 258 (pre/Raw) l)))
+         (tight (b/make-bpe-limits 4096 8 2 260 266 16 258 8 16)))
+    (and (check (packed-ids? at-cap " ppa" (b/Ordinary) (list 32 112 256)) "first merge pa with 256 distinct pieces")
+         (check (packed-ids? grown " ppa a" (b/Ordinary) (list 32 112 256 32 97)) "first merge pa after the counters grow")
+         (check (packed-ids? after " qqa pa" (b/Ordinary) (list 256 113 97 32 112 97)) "first merge space-q counts past the old capacity")
+         (check (packed-ids? front " qqa" (b/Ordinary) (list 256 113 97)) "first merge space-q keeps the first counter")
+         (check (packed-ids? once " cd ab" (b/Ordinary) (list 256 100 32 97 98)) "four repeats outweigh three single pieces")
+         (check (packed-ids? twice " zz aa" (b/Ordinary) (list 256 122 32 97 97)) "a repeated piece outweighs a smaller pair")
+         ;; "yz" occurs three times in three pieces and " a" twice in one, so counting a repeat twice picks " a".
+         (check (equal (first-merge (b/bpe-train " ab ab xyz uyz vyz" 257 (pre/Gpt2) l)) "yz") "a repeated piece adds exactly one")
+         (check (packed-ids? nuls nul (b/Ordinary) (list 257)) "pair key 0 merges twice")
+         (check (packed-ids? (ok (b/bpe-train "aa" 257 (pre/Raw) tight)) "aa" (b/Ordinary) (list 256)) "piece at the training limit")
+         (check (fails-with (b/bpe-train "aaa" 257 (pre/Raw) tight) "bpe: training piece exceeds limit") "piece over the training limit"))))
+
+;; ID 0 is a real ID in the duplicate checks, and IDs past the byte range conflict too. A special may repeat a
+;; base token exactly.
+(def- id-conflict-tests ((l b/BpeLimits)) -> bool
+  (let ((dup "bpe: duplicate token or conflicting ID"))
+    (and (check (fails-with (m/build-model (list (cons "a" 0) (cons "b" 0)) nil nil (pre/Raw) 2 l) dup) "two base tokens share ID 0")
+         (check (fails-with (m/build-model (list (cons "a" 0)) (list (cons "b" 0)) nil (pre/Raw) 2 l) dup) "special reuses base ID 0")
+         (check (fails-with (m/build-model (list (cons "a" 300) (cons "b" 300)) nil nil (pre/Raw) 2 l) dup) "two base tokens share ID 300")
+         (check (fails-with (m/build-model (list (cons "a" 300)) (list (cons "b" 300)) nil (pre/Raw) 2 l) dup) "special reuses base ID 300")
+         (check (packed-ids? (ok (m/build-model (list (cons "a" 0)) (list (cons "a" 0)) nil (pre/Raw) 2 l)) "aa" (b/AllowAll) (list 0 0))
+           "special equal to its base token")
+         (check (packed-ids? (ok (m/build-model (list (cons "a" 0)) (list (cons "bc" 524288)) nil (pre/Raw) 2 (b/make-bpe-limits 64 64 64 64 524288 64 67108864 8 64))) "abca" (b/AllowAll) (list 0 524288 0))
+           "special ID in the top bit of a match record"))))
+
+;; Lists the 256 single-byte tokens with IDs equal to their bytes, in front of more.
+(def- byte-ranks ((i i64) (more (list (pair str i64)))) -> (list (pair str i64))
+  (if (fx= i 256) more (byte-ranks (fx+ i 1) (cons (cons (bytes-byte i) i) more))))
+
+;; The packed table holds ranks up to 262141 and sends higher ones to the full dictionary. A key reads
+;; the same at the end of the text as it does in front of more bytes.
+(def- short-rank-boundary ((l b/BpeLimits)) -> bool
+  (let* ((ranks (list (cons "abc" 262141) (cons "xyz" 262142) (cons "bcde" 0)))
+         (tab (sh/short35-index ranks)) (mask (fx- (i64-vec-len tab) 1))
+         (m (ok (m/build-model (byte-ranks 0 (list (cons "abc" 262141) (cons "xyz" 262142))) nil nil (pre/Cl100k) 0 l))))
+    (and (check (and (fx= (sh/short35-rank-fast tab mask "abc" 3 0 3) 262141) (fx= (sh/short35-rank-fast tab mask "?abc\nXYZ" 8 1 4) 262141)) "rank 262141 stays in the table")
+         (check (and (fx= (sh/short35-rank-fast tab mask "xyz" 3 0 3) -2) (fx= (sh/short35-rank-fast tab mask "?xyz\nXYZ" 8 1 4) -2)) "rank 262142 needs the dictionary")
+         (check (and (fx= (sh/short35-rank-fast tab mask "bcde" 4 0 4) 0) (fx= (sh/short35-rank-fast tab mask "abd" 3 0 3) -1)) "rank 0 and a miss")
+         (check (packed-ids? m "abc\nxyz" (b/Ordinary) (list 262141 10 262142)) "three-byte tokens at IDs 262141 and 262142"))))
+
+;; Each split keeps its own piece ends, on the plain path and beside a special.
+(def- split-choice-tests ((l b/BpeLimits)) -> bool
+  (let* ((ranks (byte-ranks 0 (list (cons "1234567" 256) (cons "123" 257) (cons "456" 258) (cons "abcdefghijk" 259) (cons "def" 260))))
+         (sp (list (cons "XYZ" 300)))
+         (gpt (ok (m/build-model ranks sp nil (pre/Gpt2) 0 l))) (cl (ok (m/build-model ranks sp nil (pre/Cl100k) 0 l)))
+         (raw (ok (m/build-model ranks sp nil (pre/Raw) 0 l))))
+    (check (and (packed-ids? gpt "1234567" (b/Ordinary) (list 256)) (packed-ids? gpt "XYZ1234567" (b/AllowAll) (list 300 256))
+                (packed-ids? raw "1234567" (b/Ordinary) (list 256)) (packed-ids? raw "XYZ1234567" (b/AllowAll) (list 300 256))
+                (packed-ids? cl "1234567" (b/Ordinary) (list 257 258 55)) (packed-ids? cl "XYZ1234567" (b/AllowAll) (list 300 257 258 55))
+                (packed-ids? cl "abcdefghijkXYZdef" (b/AllowAll) (list 259 300 260)))
+      "digits and special boundaries per split")))
+
+;; A model without specials still validates its allowlist, and an empty one encodes ordinary text.
+(def- no-special-policy-tests ((m b/BpeModel)) -> bool
+  (let ((bad "bpe: unknown allowed special"))
+    (and (check (and (fails-with (b/bpe-encode-packed m "ab" (b/AllowSpecial (list "?"))) bad)
+                     (fails-with (b/bpe-encode-packed m "" (b/AllowSpecial (list "?"))) bad)
+                     (fails-with (b/bpe-encode-packed m "ab" (b/AllowSpecial (list ""))) bad)) "unknown allowed name without specials")
+         (check (and (packed-ids? m "abb" (b/AllowSpecial nil) (list 259 98)) (packed-ids? m "abb" (b/AllowAll) (list 259 98))
+                     (packed-ids? m "abb" (b/RejectSpecial) (list 259 98))) "every policy encodes ordinary text without specials"))))
+
+;; Gives s, then s with 1, 2 and more units added, their own IDs base + n for n up to 40, each followed by tail.
+;; The IDs then show exactly where a run was cut.
+(def- run-ranks ((n i64) (s str) (unit str) (tail str) (base i64) (out (list (pair str i64)))) -> (list (pair str i64))
+  (if (fx> n 40) out (run-ranks (fx+ n 1) (cat s unit) unit tail base (cons (cons (cat s tail) (fx+ base n)) out))))
+
+;; Encodes the pieces of the independent splitter one at a time.
+(def- by-piece ((m b/BpeModel) (s str) (xs (list (pair i64 i64))) (out !strbuf)) -> str
+  (if (null xs) (strbuf-to-str out)
+    (let* ((i (car (car xs))) (j (cdr (car xs))) (id (m/rank-at m s i j)))
+      (by-piece m s (cdr xs) (strbuf-push-str! out (if (fx>= id 0) (bytes-u32 id) (ok (bm/encode-piece m s i j))))))))
+
+;; Compares every prefix of fill up to 40 bytes and every follower at both cl100k scanner entries: the
+;; plain loop, and the generic loop that a special match selects.
+(def- runs ((m b/BpeModel) (fill str) (tails (vec str)) (n i64) (k i64)) -> bool
+  (cond
+    ((fx> n 40) t)
+    ((fx= k (len tails)) (runs m fill tails (fx+ n 1) 0))
+    (t (let* ((s (cat (sub fill 0 n) (at tails k)))
+              (want (by-piece m s (pre/pretokenize (pre/Cl100k) s) (strbuf-new 256))))
+         (and (check (and (equal (ok (b/bpe-encode-packed m s (b/Ordinary))) want)
+                          (equal (ok (b/bpe-encode-packed m (cat "<x>" s) (b/AllowAll))) (cat (bytes-u32 299) want)))
+                (cat "cl100k run of " (str n) " bytes, last " (sub fill 1 2) ", before tail " (str k)))
+              (runs m fill tails n (fx+ k 1)))))))
+
+;; Follows space runs with the end of the text, letters, digits, punctuation, control bytes, newlines,
+;; Unicode spaces and letters, and invalid UTF-8, each both short and with seven more bytes to load.
+(def- space-run-tests ((l b/BpeLimits)) -> bool
+  (let* ((nbsp (th/fixture-bytes (list 194 160))) (ea (th/fixture-bytes (list 195 169))) (pad "bcdefgh ij")
+         (m (ok (m/build-model (byte-ranks 0 (run-ranks 2 "  " " " "" 300 nil)) (list (cons "<x>" 299)) nil (pre/Cl100k) 0 l)))
+         (tails (vec "" "a" "1" "!" "~" "\n" "\t" nbsp ea (bytes-byte 1) (bytes-byte 127) (bytes-byte 255)
+                     (cat "a" pad) (cat "1" pad) (cat "!" pad) (cat "~" pad) (cat "\n" pad) (cat "\n  " pad) (cat "\t" pad)
+                     (cat nbsp pad) (cat ea pad) (cat (bytes-byte 1) pad) (cat (bytes-byte 127) pad) (cat (bytes-byte 255) pad))))
+    (and (check (packed-ids? m (cat (sub (th/rep-pow2 " " 6) 0 10) "a") (b/Ordinary) (list 309 32 97)) "a space run keeps its last space for the word")
+         (runs m (th/rep-pow2 " " 6) tails 0 0))))
+
+;; Follows punctuation runs, with and without a leading space, with letters, marks and punctuation outside
+;; ASCII, line breaks, and mixes of them. A letter ends the run, but punctuation and line breaks join it.
+(def- punct-run-tests ((l b/BpeLimits)) -> bool
+  (let* ((ea (th/fixture-bytes (list 195 169))) (inv (th/fixture-bytes (list 194 161))) (nbsp (th/fixture-bytes (list 194 160)))
+         (mark (th/fixture-bytes (list 204 129))) (two (th/fixture-bytes (list 194 178))) (pad "bcdefgh ij") (fill (th/rep-pow2 "!" 6))
+         ;; No split produces these pieces, so a scan that runs past the line break shows up as one of their IDs.
+         (cut (run-ranks 1 "!" "!" "\n!" 1100 (run-ranks 1 "!" "!" (cat "\n" inv) 1200 nil)))
+         (bang (run-ranks 2 "!!" "!" "" 400 (run-ranks 1 "!" "!" "\n" 500 (run-ranks 1 "!" "!" inv 600 (run-ranks 1 "!" "!" "'" 700 cut)))))
+         (all (run-ranks 2 " !" "!" "" 800 (run-ranks 2 " !" "!" "\n" 900 (run-ranks 2 " !" "!" inv 1000 bang))))
+         (m (ok (m/build-model (byte-ranks 0 (cons (cons (cat ea "X") 298) (cons (cons (cat "!" ea "X") 297) all)))
+                  (list (cons "<x>" 299)) nil (pre/Cl100k) 0 l)))
+         (tails (vec "" (cat ea "X") (cat inv "!") (cat inv ea) (cat mark "a") (cat two "1") (cat nbsp "!") (bytes-byte 255) "a" "1" " " "'s" "\n" "\r\n\n!"
+                     (cat ea "X " pad) (cat inv pad) (cat inv "!\n" pad) (cat "\n!" pad) (cat mark pad) (cat two pad) (cat nbsp pad) (cat (bytes-byte 255) pad)
+                     (cat "a" pad) (cat "1" pad) (cat " " pad) (cat "'s" pad) (cat "\n" ea pad) (cat "\r\n\n!" pad) (cat "\n" inv pad) (cat (bytes-byte 127) pad))))
+    (and (check (packed-ids? m (cat (sub fill 0 10) ea "X" (sub fill 0 32) ea "X") (b/Ordinary) (list 410 298 432 298)) "a letter outside ASCII ends a punctuation run")
+         (check (packed-ids? m (cat (sub fill 0 10) inv "a") (b/Ordinary) (list 610 97)) "punctuation outside ASCII joins the run before it")
+         (runs m fill tails 0 0) (runs m (cat " " fill) tails 0 0))))
+
 ;; Runs all cases under the same no-capabilities compile and execution path.
 (def main () -> str
   (let* ((data (ranks 0 (strbuf-new 2048))) (l (b/bpe-default-limits))
@@ -542,5 +690,6 @@
     (if (and (split-tests) (roundtrips (vec gpt cl o) 0) (codec-tests raw cl) (long-test raw)
              (files data l) (training l) (explicit-rule-tests l) (rerank-mutant-tests l) (wordpiece) (w3f-wordpiece-par-tests) (review-allowlist) (review-hf) (review-blank) (review-range) (review-nbsp)
              (special-automaton) (review-rule-bounds) (wasm-o1-stack) (decode-edge-tests) (oversized-piece-tests raw)
-             (four-byte-cache-tests l))
+             (four-byte-cache-tests l) (training-count-tests l) (id-conflict-tests l) (short-rank-boundary l)
+             (split-choice-tests l) (no-special-policy-tests raw) (space-run-tests l) (punct-run-tests l))
       "ALL_TESTS_PASSED" (error "failed BPE tests"))))

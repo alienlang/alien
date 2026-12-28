@@ -61,24 +61,24 @@
 
   ;; Encodes one pre-token at a time, keeping flat scratch and memo entries across special boundaries.
   ;; The short rank cache starts empty and stores solved three- or four-byte misses.
-  (def- encode-range ((b BpeModel) (pat pre/Pattern) (mode i64) (max-piece i64)
-                      (s str) (i i64) (end i64) (n i64) (size i64) (id i64)
+  ;; split is nil for cl100k, whose piece ends come from this module's own ASCII scanner.
+  (def- encode-range ((b BpeModel) (split (? pre/Pattern)) (mode i64) (max-piece i64)
+                      (s str) (i i64) (end i64) (n i64) (code i64)
                       (matches i32-vec) (out !strbuf) (memo (!map str str)) (scr !i32-vec) (pc !i64-vec)) -> (res/Result str str)
     (cond
       ((fx= i end)
-       (if (fx= size 0) (res/Ok (strbuf-to-str out))
-         (let* ((ni (fx+ end size)) (j (first-match matches ni n))
-                (code (if (fx= j n) 0 (i32-vec-ref matches j))))
-           (encode-range b pat mode max-piece s ni j n (special/code-size code) (special/code-id code)
-             matches (strbuf-push-u32! out id) memo scr pc))))
+       (if (fx= code 0) (res/Ok (strbuf-to-str out))
+         (let* ((ni (fx+ end (special/code-size code))) (j (first-match matches ni n)))
+           (encode-range b split mode max-piece s ni j n (if (fx= j n) 0 (i32-vec-ref matches j))
+             matches (strbuf-push-u32! out (special/code-id code)) memo scr pc))))
       (t
-       (let* ((j (pre/next-piece pat s i end)) (width (fx- j i))
+       (let* ((j (if (null split) (cl-end s end i) (pre/next-piece split s i end))) (width (fx- j i))
               (key (if (and (fx= mode 0) (fx>= width 3) (fx<= width 4)) (short-piece-key s i width) 0))
               (slot (if (and (fx> key 0) (fx> (i64-vec-len pc) 0)) (short-piece-slot pc key) -1)))
          (cond
            ((fx> width max-piece) (res/Err "bpe: piece exceeds limit"))
            ((and (fx>= slot 0) (fx= (i64-vec-ref pc slot) key))
-            (encode-range b pat mode max-piece s j end n size id matches
+            (encode-range b split mode max-piece s j end n code matches
               (pc-emit-range! out (i64-vec-ref pc (fx+ slot 1)) (m/bpemodel-initial b) key) memo scr pc))
            (t
             (let ((hit (cond ((fx= width 1) (i32-vec-ref (m/bpemodel-initial b) (byte s i)))
@@ -86,7 +86,7 @@
                              (t -1))))
               (cond
                 ((fx>= hit 0)
-                 (encode-range b pat mode max-piece s j end n size id matches (strbuf-push-u32! out hit) memo scr pc))
+                 (encode-range b split mode max-piece s j end n code matches (strbuf-push-u32! out hit) memo scr pc))
                 ((and (fx= mode 0) (fx<= width 4))
                  (let* (((scr1 !i32-vec) (merge/flat-solve-ctx! b s i j scr))
                         (used (i32-vec-ref scr1 191))
@@ -97,23 +97,23 @@
                                (let ((slot1 (short-piece-slot started key)))
                                  (pc-put started slot1 key scr1 width))))
                            pc)))
-                   (encode-range b pat mode max-piece s j end n size id matches (merge/flat-emit! scr1 out) memo scr1 pc1)))
+                   (encode-range b split mode max-piece s j end n code matches (merge/flat-emit! scr1 out) memo scr1 pc1)))
                 (t
                  (let* ((keep (and (fx> width 1) (fx<= width 96))) (piece (if keep (sub s i j) ""))
-                        (cached (if keep (get-or memo piece "") "")))
-                   (if (fx> (len cached) 0)
-                     (encode-range b pat mode max-piece s j end n size id matches (strbuf-push-str! out cached) memo scr pc)
+                        (cached (if keep (get memo piece) nil)))
+                   (if (not (null cached))
+                     (encode-range b split mode max-piece s j end n code matches (strbuf-push-str! out cached) memo scr pc)
                      (let* ((flat (and (fx> width 4) (fx<= width 48)))
                             ((scr1 !i32-vec) (if flat (merge/encode-flat! b s i j scr) scr))
                             (space (fx< (len memo) 4096)))
                        ;; Only a result the memo will keep needs its own packed string.
                        (if (and flat (fx>= (i32-vec-ref scr1 194) 0)
                                 (not (and space (or (fx= mode 1) (fx> (i32-vec-ref scr1 191) 1)))))
-                         (encode-range b pat mode max-piece s j end n size id matches (merge/flat-emit! scr1 out) memo scr1 pc)
+                         (encode-range b split mode max-piece s j end n code matches (merge/flat-emit! scr1 out) memo scr1 pc)
                          (match (if flat (merge/flat-result scr1 width) (merge/encode-piece b s i j))
                            ((res/Err e) (res/Err e))
                            ((res/Ok ids)
-                            (encode-range b pat mode max-piece s j end n size id matches (strbuf-push-str! out ids)
+                            (encode-range b split mode max-piece s j end n code matches (strbuf-push-str! out ids)
                               (if (and keep space (or (fx= mode 1) (fx> (len ids) 4)))
                                 (put memo piece ids) memo) scr1 pc))))))))))))))))
 
@@ -242,30 +242,24 @@
   (defmacro is-ascii-dig? (b)
     `(let ((c# (fx- ,b 48))) (and (fx>= c# 0) (fx< c# 10))))
 
-  ;; Scans consecutive ASCII 0x20 spaces starting at j; returns j - 1 when followed by printable non-space ASCII, else delegates.
-  (def- scan-sp32 ((s str) (slen i64) (orig-i i64) (j i64)) -> i64
-    (if (fx>= j slen)
-      (pre/cl100k-next s slen orig-i)
-      (let ((b (byte s j)))
-        (cond
-          ((fx= b 32) (scan-sp32 s slen orig-i (fx+ j 1)))
-          ((and (fx> b 32) (fx< b 128)) (fx- j 1))
-          (t (pre/cl100k-next s slen orig-i))))))
+  ;; Ends a run of two or more spaces that reaches j, seven at a time. An ASCII byte above 0x20 after the
+  ;; run keeps its last space. Anything else, or fewer than seven bytes left, restarts the full scanner from
+  ;; the last two spaces confirmed so far. They need not end the run, but they decide the same piece end.
+  (def- scan-sp ((s str) (slen i64) (j i64)) -> i64
+    (let ((w (if (fx<= (fx+ j 7) slen) (fxxor (bytes-u56-at s j) 9042521604759584) -1)))
+      (if (fx= w 0) (scan-sp s slen (fx+ j 7))
+        (let* ((z (fxand (i64-ctz w) 56)) (k (fx+ j (fxshr z 3))) (b (fxxor (fxand (fxshr w z) 255) 32)))
+          (if (and (fx> b 32) (fx< b 128)) (fx- k 1) (pre/cl100k-next s slen (fx- k 2)))))))
 
-  ;; Consumes trailing CR/LF bytes after an ASCII punctuation run.
-  (def- scan-crlf ((s str) (slen i64) (j i64)) -> i64
+  ;; Scans an ASCII punctuation run (class 'B' = 66), then its CR/LF run (class 'z' = 122). k is the class of
+  ;; the byte before j. A non-ASCII byte hands over at j, so the bytes before it are never classified again.
+  (def- scan-ascii ((s str) (slen i64) (j i64) (k i64)) -> i64
     (if (fx>= j slen) j
-      (let ((b (byte s j)))
-        (if (or (fx= b 10) (fx= b 13)) (scan-crlf s slen (fx+ j 1)) j))))
-
-  ;; Scans an ASCII punctuation run (class 'B'=66) + trailing CR/LF; delegates to pre/cl100k-next on any non-ASCII byte.
-  (def- scan-ascii ((s str) (slen i64) (orig-i i64) (j i64)) -> i64
-    (if (fx>= j slen) j
-      (let ((b (byte s j)))
+      (let* ((b (byte s j)) (c (if (fx< b 128) (byte (fast-ascii-cls) b) 0)))
         (cond
-          ((fx>= b 128) (pre/cl100k-next s slen orig-i))
-          ((fx= (byte (fast-ascii-cls) b) 66) (scan-ascii s slen orig-i (fx+ j 1)))
-          ((or (fx= b 10) (fx= b 13)) (scan-crlf s slen (fx+ j 1)))
+          ((fx= c k) (scan-ascii s slen (fx+ j 1) k))
+          ((fx= c 122) (scan-ascii s slen (fx+ j 1) c))
+          ((and (fx= c 0) (fx= k 66)) (pre/cl100k-punct s slen j))
           (t j)))))
 
   ;; Scans up to 14 ASCII letters via two 7-byte SWAR steps before falling back to pre/cl100k-letters.
@@ -304,17 +298,22 @@
            (let ((b1 (byte s (fx+ i 1))))
              (cond
                ((is-ascii-let? b1) (swar-letters-m s slen (fx+ i 2)))
+               ((fx>= b1 128) (pre/cl100k-next s slen i))
                ((fx= b0 32)
-                (cond ((fx= b1 32) (scan-sp32 s slen i (fx+ i 2)))
-                      ((and (fx< b1 128) (fx= (byte (fast-ascii-cls) b1) 66)) (scan-ascii s slen i (fx+ i 2)))
+                (cond ((fx= b1 32) (scan-sp s slen (fx+ i 2)))
+                      ((fx= (byte (fast-ascii-cls) b1) 66) (scan-ascii s slen (fx+ i 2) 66))
                       (t (pre/cl100k-next s slen i))))
                ((fx= (byte (fast-ascii-cls) b0) 66)
-                (if (and (fx< b1 128) (not (fx= b1 10)) (not (fx= b1 13)) (not (fx= (byte (fast-ascii-cls) b1) 66)))
-                  (fx+ i 1)
-                  (scan-ascii s slen i (fx+ i 1))))
+                (let ((k1 (byte (fast-ascii-cls) b1)))
+                  (if (or (fx= k1 66) (fx= k1 122)) (scan-ascii s slen (fx+ i 2) k1) (fx+ i 1))))
                (t (pre/cl100k-next s slen i)))))
           (t (pre/cl100k-next s slen i))))
       (pre/cl100k-next s slen i)))
+
+  ;; Out-of-line cl100k piece end for encode-range. The unreachable (fx< end 0) branch is a terminating
+  ;; self-recursion anti-inlining guard, so the scanner does not bloat the loop shared by every pattern.
+  (def- cl-end ((s str) (end i64) (i i64)) -> i64
+    (if (fx< end 0) (cl-end s 0 i) (fast-cl100k-next s end i)))
 
   ;; Cold cache-miss piece solver for encode-cl100k-fast: stores 1 token (scr[0]=hit, scr[191]=1) on rank hit,
   ;; runs flat-solve-ctx! for width <= 48 misses, or stores scr[191]=-1 when width > 48 needs heap-piece.
@@ -423,15 +422,15 @@
 
   ;; Fast path that does not inspect special literals at all.
   (def- ordinary-packed ((b BpeModel) (s str)) -> (res/Result str str)
-    (let* ((n (len s)) (pat (m/bpemodel-pattern b)) (mode (m/bpemodel-mode b))
+    (let* ((n (len s)) (pat (m/bpemodel-pattern b)) (split (match pat ((pre/Cl100k) nil) (_ pat))) (mode (m/bpemodel-mode b))
            (max-piece (m/bpelimits-piece (m/bpemodel-limits b)))
            (cap (out-cap n)))
-      (if (and (fx= mode 0) (fx>= max-piece 48) (match pat ((pre/Cl100k) t) (_ nil)))
+      (if (and (fx= mode 0) (fx>= max-piece 48) (null split))
         (let* ((stab (m/bpemodel-short b)) (s35 (m/bpemodel-hot35 b))
                (m35 (fx- (i64-vec-len s35) 1)) (sm (fx- (fxshr (i64-vec-len stab) 1) 1))
                (ctx (make-encctx b (m/bpemodel-initial b) (m/bpemodel-pair2 b) s35 m35 stab sm)))
           (encode-cl100k-fast (strbuf-new cap) ctx s 0 (i64-vec-make 0 0) (i32-vec-make 196 0)))
-        (encode-range b pat mode max-piece s 0 n n 0 -1 (i32-vec-make 0 0) (strbuf-new cap) (map) (i32-vec-make 0 0) (i64-vec-make 0 0)))))
+        (encode-range b split mode max-piece s 0 n n 0 (i32-vec-make 0 0) (strbuf-new cap) (map) (i32-vec-make 0 0) (i64-vec-make 0 0)))))
 
   ;; Checks forbidden literals before producing any text or special IDs, including overlapping shorter literals.
   (def- checked-packed ((b BpeModel) (s str) (bad u8-vec) (reject bool)) -> (res/Result str str)
@@ -439,19 +438,17 @@
       ((res/Err e) (res/Err e))
       ((res/Ok hits)
        (if (fx= (i32-vec-len hits) 0) (ordinary-packed b s)
-         (let* ((n (len s)) (j (first-match hits 0 n))
-                (code (if (fx= j n) 0 (i32-vec-ref hits j))))
-           (encode-range b (m/bpemodel-pattern b) (m/bpemodel-mode b) (m/bpelimits-piece (m/bpemodel-limits b))
-             s 0 j n (special/code-size code) (special/code-id code) hits
+         (let* ((n (len s)) (j (first-match hits 0 n)) (pat (m/bpemodel-pattern b)))
+           (encode-range b (match pat ((pre/Cl100k) nil) (_ pat)) (m/bpemodel-mode b) (m/bpelimits-piece (m/bpemodel-limits b))
+             s 0 j n (if (fx= j n) 0 (i32-vec-ref hits j)) hits
              (strbuf-new (out-cap n)) (map) (i32-vec-make 0 0) (i64-vec-make 0 0)))))))
 
-  ;; Encodes bytes into little-endian u32 IDs, failing closed on unlisted specials.
+  ;; Encodes bytes into little-endian u32 IDs, failing closed on unlisted specials. A model without
+  ;; specials takes the ordinary path under every policy once its allowlist validates.
   (def bpe-encode-packed ((b BpeModel) (s str) (policy SpecialPolicy)) -> (res/Result str str)
     (let ((known (m/bpemodel-specials b)))
       (if (fx> (len s) (m/bpelimits-input (m/bpemodel-limits b))) (res/Err "bpe: input exceeds limit")
         (match policy
-          ((Ordinary) (ordinary-packed b s))
-          ((OrdinarySpecial) (ordinary-packed b s))
           ((RejectSpecial)
            (if (fx= (len known) 0) (ordinary-packed b s) (checked-packed b s (u8-vec-make 0 0) t)))
           ((AllowAll)
@@ -461,7 +458,8 @@
              ((res/Err e) (res/Err e))
              ((res/Ok allow)
               (if (fx= (len known) 0) (ordinary-packed b s)
-                (checked-packed b s (special/reject-table (m/bpemodel-machine b) allow) nil)))))))))
+                (checked-packed b s (special/reject-table (m/bpemodel-machine b) allow) nil)))))
+          (_ (ordinary-packed b s))))))
 
   ;; Returns a compact, indexable sequence, applying the explicit special-token policy.
   (def bpe-encode-with-special ((b BpeModel) (s str) (p SpecialPolicy)) -> (res/Result i32-vec str)

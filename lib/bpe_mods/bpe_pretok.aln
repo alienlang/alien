@@ -1,6 +1,6 @@
 ;;; Regex-free, lossless byte spans for the GPT-2, cl100k and o200k split patterns.
 (module bpe_pretok
-  (export Pattern Gpt2 Cl100k O200k Raw next-piece hf-next-piece cl100k-next cl100k-letters pretokenize bytes-to-gpt2-unicode gpt2-unicode-to-bytes)
+  (export Pattern Gpt2 Cl100k O200k Raw next-piece hf-next-piece cl100k-next cl100k-letters cl100k-punct pretokenize bytes-to-gpt2-unicode gpt2-unicode-to-bytes)
   (import result :as res)
   (import unicode_utf8 :as u)
   (import unicode_data_prop :as prop)
@@ -238,6 +238,11 @@
   ;; Returns i unchanged if the half-open range fails 0 <= i < n <= (len s) (wrap-free, bounds-safe).
   (def cl100k-letters ((s str) (n i64) (i i64)) -> i64
     (if (or (fx< i 0) (fx>= i n) (fx> n (len s))) i (letters s n i)))
+
+  ;; Direct cl100k punctuation continuation for callers that already classified the piece up to i.
+  ;; Needs 0 <= i and n <= (len s), and at least one punctuation byte before i in the same piece.
+  (def cl100k-punct ((s str) (n i64) (i i64)) -> i64
+    (punct-tail s n (run-other s n i) nil))
 
   ;; Direct cl100k pre-token step for callers that already enforce 0 <= i < n <= (len s).
   ;; Returns i unchanged if the half-open range fails 0 <= i < n <= (len s) (wrap-free, bounds-safe).
