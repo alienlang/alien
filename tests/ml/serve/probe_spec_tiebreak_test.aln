@@ -135,17 +135,36 @@
 
 ;; ---- Runs ----
 
+;; Keep the probe's compile command and per-run link for fault and signal cases. Its replay object was already built by
+;; build! with the same source and flags. The complete run still resolves the compiler from the real checkout.
+(def- fixture-probe ((repo str) (dir str)) -> str (!fs !exec)
+  (let* ((root (cat dir "/probe-fixture")) (here (cat root "/bench/ml/serve")) (compiler (cat root "/build/alien"))
+         (source (cat here "/probe_spec_tiebreak.aln")))
+    (tool! (list "mkdir" "-p" here (cat root "/build")))
+    (tool! (list "cp" (cat repo "/bench/ml/serve/probe_spec_tiebreak.aln") source))
+    (tool! (list "ln" "-s" (cat repo "/lib") root))
+    (tool! (list "ln" "-s" (cat repo "/bench/ml/serve/probe_spec_tiebreak_replay.aln") here))
+    (write-file compiler
+      (cat "#!/bin/sh\nset -eu\nhere=${0%/../../../build/alien}\n"
+           "if [ \"$#\" -eq 10 ] && [ \"$1\" = --acr ] && [ \"$2\" = -O2 ] && "
+           "[ \"$3\" = --lib-dir ] && [ \"$4\" = \"$here/../../../lib\" ] && [ \"$5\" = --lib-dir ] && [ \"$6\" = \"$here\" ] && "
+           "[ \"$7\" = --file ] && [ \"$8\" = \"$here/probe_spec_tiebreak_replay.aln\" ] && [ \"$9\" = --out-obj ]; then\n"
+           "  case \"${10}\" in /*/replay.o) exec cp -- \"$here/../../../../replay.o\" \"${10}\";; esac\nfi\n"
+           "printf 'Unexpected probe compiler arguments: %s\\n' \"$*\" >&2\nexit 2\n"))
+    (tool! (list "chmod" "0700" compiler))
+    source))
+
 ;; Run the probe from a first port with a defect of the engine ("" for none), in its own session like GNU timeout
 ;; would, so a test may signal its process group without touching this one. Its scratch files are below root/tmp.
-(def- probe-at ((repo str) (root str) (fault str) (port str)) -> (tuple i64 str str) (!fs-ro !exec)
+(def- probe-at ((repo str) (source str) (root str) (fault str) (port str)) -> (tuple i64 str str) (!fs-ro !exec)
   (sh/exec-cmd (list "setsid" "env" (cat "ALIEN_SERVE_ROOT=" root) (cat "PROBE_PORT=" port) (cat "PROBE_TEST_FAULT=" fault)
                      (cat "TMPDIR=" root "/tmp")
-                     (cat repo "/build/alien-run") (cat repo "/bench/ml/serve/probe_spec_tiebreak.aln")) ""))
+                     (cat repo "/build/alien-run") source) ""))
 
 ;; The same on two random ports.
-(def- probe ((repo str) (root str) (fault str)) -> (tuple i64 str str) (!fs-ro !exec)
+(def- probe ((repo str) (source str) (root str) (fault str)) -> (tuple i64 str str) (!fs-ro !exec)
   (let* ((r (sh/rand-hex 2)) (n (fxmod (fx+ (fx* 4096 (byte r 0)) (fx+ (fx* 256 (byte r 1)) (fx+ (fx* 16 (byte r 2)) (byte r 3)))) 10000)))
-    (probe-at repo root fault (str (fx+ 10000 (fx* 2 n))))))
+    (probe-at repo source root fault (str (fx+ 10000 (fx* 2 n))))))
 
 ;; True when a process in the list runs a program below a directory.
 (def- running-p ((pids (list str)) (dir str)) -> bool !fs-ro
@@ -170,7 +189,8 @@
 ;; fixture, where the whole traces matched byte for byte once only the cosines were recomputed in binary64, because the
 ;; last digit from binary32 depends on the BLAS library. It says nothing about a run on the production engine.
 (def- check-run ((repo str) (root str) (path str)) -> bool (!fs-ro !exec)
-  (let* ((r (probe repo root "")) (text (if (fx= (at r 0) 0) (read-file path) "")) (at-cases (s/index-of text "\"cases\": [")))
+  (let* ((r (probe repo (cat repo "/bench/ml/serve/probe_spec_tiebreak.aln") root ""))
+         (text (if (fx= (at r 0) 0) (read-file path) "")) (at-cases (s/index-of text "\"cases\": [")))
     (require (and (fx= (at r 0) 0) (equal (at r 2) "") (equal (at r 1) (cat text "\n"))) (cat "run: " (str (at r 0)) " " (at r 1) (at r 2)))
     (require (s/contains text (cat "\"binary_sha256\": \"" (digest (cat root "/build/alien-serve-stripped")) "\",\n  \"lib_so_sha256\": \""
                                    (digest (cat root "/build/libalien_serve_cuda.so")) "\",")) "digests in the trace")
@@ -180,8 +200,8 @@
                     "15f48c58ffaeb49f06c2a9beda360f53be8166489b19509b92c832165fe5965b") (cat "cases of the trace:\n" text))))
 
 ;; A run that must fail with a message, without a trace.
-(def- check-failure ((repo str) (root str) (path str) (fault str) (message str)) -> bool (!fs !exec)
-  (let ((r (probe repo root fault)))
+(def- check-failure ((repo str) (source str) (root str) (path str) (fault str) (message str)) -> bool (!fs !exec)
+  (let ((r (probe repo source root fault)))
     (require (and (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) message) (null (sys-stat path)))
              (cat "failure \"" message "\": " (str (at r 0)) " " (at r 1) (at r 2)))))
 
@@ -200,10 +220,10 @@
            (cat label ": " (str (at r 0)) " " (at r 1) (at r 2))))
 
 ;; The guards around the server, against the stand-in. Every signal goes to a pid this test started.
-(def- check-servers ((repo str) (dir str) (root str) (path str)) -> bool (!fs !exec)
+(def- check-servers ((repo str) (source str) (dir str) (root str) (path str)) -> bool (!fs !exec)
   (let ((worker (cat dir "/replay")))
     ;; Something already answers where the probe would start its server, so the whole run is refused.
-    (let* ((server (start-standin dir "ok" "0")) (r (probe-at repo root "" (at server 1))))
+    (let* ((server (start-standin dir "ok" "0")) (r (probe-at repo source root "" (at server 1))))
       (stop-standin server)
       (expect "occupied port" r 1 "something already accepts connections")
       (require (null (sys-stat path)) "an occupied port left a trace"))
@@ -237,17 +257,17 @@
 
 ;; All runs with the fixture.
 (def- check-runs ((repo str) (dir str)) -> bool (!fs !exec)
-  (let* ((root (cat dir "/root")) (path (cat root "/results/w3_spec_tiebreak_trace.json")) (server (cat root "/build/alien-serve-stripped")))
-    (build! repo dir root)
+  (let* ((dir (sh/abs-path dir)) (root (cat dir "/root")) (path (cat root "/results/w3_spec_tiebreak_trace.json")) (server (cat root "/build/alien-serve-stripped"))
+         (_built (build! repo dir root)) (source (fixture-probe repo dir)))
     (check-run repo root path)
     (sys-unlink path)
-    (check-failure repo root path "token" "ERROR: Target code_edit[0] replay mismatch")
-    (check-failure repo root path "argmax" "ERROR: Non-argmax m1_decode row: token 56, argmax 77")
-    (check-failure repo root path "verify" "ERROR: Non-argmax spec_verify row: token 220, argmax 77")
-    (check-failure repo root path "launch" "ERROR: step failed")
-    (check-failure repo root path "count" "ERROR: invalid speculative acceptance count")
-    (check-failure repo root path "refused" "ERROR: the engine refused a token (-2)")
-    (check-failure repo root path "nan" "ERROR: logits are not finite")
+    (check-failure repo source root path "token" "ERROR: Target code_edit[0] replay mismatch")
+    (check-failure repo source root path "argmax" "ERROR: Non-argmax m1_decode row: token 56, argmax 77")
+    (check-failure repo source root path "verify" "ERROR: Non-argmax spec_verify row: token 220, argmax 77")
+    (check-failure repo source root path "launch" "ERROR: step failed")
+    (check-failure repo source root path "count" "ERROR: invalid speculative acceptance count")
+    (check-failure repo source root path "refused" "ERROR: the engine refused a token (-2)")
+    (check-failure repo source root path "nan" "ERROR: logits are not finite")
     ;; The probe writes both token ID files itself, so a wrong run count goes through the worker the fixture built.
     (write-file (cat dir "/eight.json") "[[1],[1],[1],[1],[1],[1],[1],[1]]")
     (write-file (cat dir "/nine.json") "[[1],[1],[1],[1],[1],[1],[1],[1],[1]]")
@@ -260,26 +280,26 @@
                                 (cat dir "/empty.json") (cat dir "/nine.json") "a" "b") "")))
       (require (and (fx= (at r 0) 1) (s/contains (at r 2) "ERROR: a run in the token IDs file is not a non-empty array"))
                (cat "empty recorded case: " (str (at r 0)) " " (at r 1) (at r 2))))
-    (check-servers repo dir root path)
+    (check-servers repo source dir root path)
     (write-server! server "exit 3\n")
-    (check-failure repo root path "" "ERROR: server exited early")
+    (check-failure repo source root path "" "ERROR: server exited early")
     (require (and (gone-p root 200) (null (sys-readdir (cat root "/tmp")))) "a failed probe left a server or scratch files")
     ;; This server is a wrapper with a child, and kills the probe, which is the parent of its parent. Only stopping the
     ;; whole process group removes the child. The scratch directory is not checked here: SIGKILL leaves it behind.
     (tool! (list "cp" "/bin/sleep" (cat root "/build/sleep")))
     (write-server! server "\"${0%/*}/sleep\" 60 2>/dev/null &\nread -r _ _ _ probe _ < \"/proc/$PPID/stat\"\nkill -9 \"$probe\"\nwait\n")
-    (require (not (fx= (at (probe repo root "") 0) 0)) "a killed probe succeeded")
+    (require (not (fx= (at (probe repo source root "") 0) 0)) "a killed probe succeeded")
     (require (gone-p root 200) "a killed probe left a process of the server")
     ;; This wrapper sends SIGTERM to the probe's whole process group, which holds the watchdog as well, like GNU
     ;; timeout or a terminal hangup. The watchdog has to outlive that signal to stop the server's session.
     (write-server! server (cat "\"${0%/*}/sleep\" 60 2>/dev/null &\n\"${0%/*}/sleep\" 1\n"
                                "read -r _ _ _ _ pgid _ < \"/proc/$PPID/stat\"\nkill -s TERM -- \"-$pgid\"\nwait\n"))
-    (require (not (fx= (at (probe repo root "") 0) 0)) "a terminated probe succeeded")
+    (require (not (fx= (at (probe repo source root "") 0) 0)) "a terminated probe succeeded")
     (require (gone-p root 200) "a SIGTERM to the probe's group left a process of the server")
     ;; The same signal at once, while the supervisor may still be waiting for the server's group to appear.
     (write-server! server (cat "\"${0%/*}/sleep\" 60 2>/dev/null &\n"
                                "read -r _ _ _ _ pgid _ < \"/proc/$PPID/stat\"\nkill -s TERM -- \"-$pgid\"\nwait\n"))
-    (require (not (fx= (at (probe repo root "") 0) 0)) "a probe terminated at startup succeeded")
+    (require (not (fx= (at (probe repo source root "") 0) 0)) "a probe terminated at startup succeeded")
     (require (gone-p root 200) "a SIGTERM at startup left a process of the server")))
 
 ;; Entry point.
