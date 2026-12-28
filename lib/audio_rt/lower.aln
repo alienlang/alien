@@ -13,304 +13,164 @@
   (import audio_rt.ir :as ir)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
+  (import audio_rt.fft_common :as fc)
+  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x ty-x stmts onto let-f let-v let-i let-m let-t set-f set-v st-f
+    out for stmt))
   (import audio_rt.sched :as sc)
   (import audio_rt.graph :as gr)
   (import audio_rt.nodes_synth :as ns)
   (import audio_rt.nodes_dyn :as nd)
 
+  (ir-builders)
+
   ;; Prepend elements of `xs` in reverse onto `acc` (O(|xs|) tail-recursive).
   (def- rev-onto ((xs (list a)) (acc (list a))) -> (list a)
     (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
 
-  ;; Exact f32 constant expression from an f64 literal.
-  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
-
-  ;; Fused multiply-add (`fma(a, b, c)`) when `fused`, else `(a * b) + c`, for `ty` (`TF32` or `TF32x4`).
-  (def- mac ((fused bool) (ty ir/Ty) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
-    (if fused (ir/XFma ty a b c) (ir/XFBin (ir/FAdd) ty (ir/XFBin (ir/FMul) ty a b) c)))
-
-  ;; Guarded + denormal-flushed float expression (`flush(guard(u, 0))`).
-  (def- safe-f ((ty ir/Ty) (u ir/Expr)) -> ir/Expr
-    (let ((z (if (ir/ty-vector-p ty) (ir/XSplat ty (kf32 0.0)) (kf32 0.0))))
-      (ir/XFUn (ir/FFlush) ty (ir/XGuard ty u z))))
-
-  ;; Load parameter `pid` from `"g_params"`.
-  (def- ld-param ((pid i64)) -> ir/Expr (ir/XLoad (ir/TF32) "g_params" (ir/IConst pid)))
+  ;; Emit `SOut c (in_c * g)` for `c .. chans - 1`.
+  (def- gain-outs ((c i64) (chans i64)) -> (list ir/Stmt)
+    (if (fx>= c chans) nil (onto (gain-outs (fx+ c 1) chans) (out c (* (ir/XIn c) "g")))))
 
   ;; Lower `NGain chans pid`.
   (def- lower-gain ((chans i64) (pid i64)) -> (list ir/Stmt)
-    (cons (ir/SLet "g" (ir/TF32) (ld-param pid)) (gain-outs 0 chans nil)))
-
-  ;; Emit `SOut c (in_c * g)` for `c .. chans - 1`.
-  (def- gain-outs ((c i64) (chans i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (fx>= c chans) (reverse acc)
-      (gain-outs (fx+ c 1) chans
-                 (cons (ir/SOut c (ir/XFBin (ir/FMul) (ir/TF32) (ir/XIn c) (ir/XVar "g"))) acc))))
-
-  ;; Lower `NMix n-buses chans`.
-  (def- lower-mix ((nb i64) (chans i64)) -> (list ir/Stmt) (mix-outs 0 nb chans nil))
+    (onto (gain-outs 0 chans) (let-f "g" (fc/ld-param pid))))
 
   ;; Sum inputs `c, c+chans, ..., c+(nb-1)*chans`.
   (def- mix-sum ((b i64) (nb i64) (c i64) (chans i64) (acc ir/Expr)) -> ir/Expr
-    (if (fx>= b nb) acc
-      (mix-sum (fx+ b 1) nb c chans
-               (ir/XFBin (ir/FAdd) (ir/TF32) acc (ir/XIn (fx+ (fx* b chans) c))))))
+    (if (fx>= b nb) acc (mix-sum (fx+ b 1) nb c chans (f-x (+ acc (ir/XIn (fx+ (fx* b chans) c)))))))
 
-  ;; Emit mix outputs for `c .. chans - 1`.
-  (def- mix-outs ((c i64) (nb i64) (chans i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (fx>= c chans) (reverse acc)
-      (mix-outs (fx+ c 1) nb chans (cons (ir/SOut c (mix-sum 1 nb c chans (ir/XIn c))) acc))))
+  ;; Lower `NMix nb chans` for channels `c .. chans - 1`.
+  (def- lower-mix ((c i64) (nb i64) (chans i64)) -> (list ir/Stmt)
+    (if (fx>= c chans) nil (onto (lower-mix (fx+ c 1) nb chans) (out c (mix-sum 1 nb c chans (ir/XIn c))))))
 
   ;; Lower `NPan pid`: exact constant-power pan `L = x * sqrt(1 - t)`, `R = x * sqrt(t)`, `t = clamp((p + 1) * 0.5, 0, 1)`.
   (def- lower-pan ((pid i64)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)))
-      (list (ir/SLet "raw" f32 (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FAdd) f32 (ld-param pid) (kf32 1.0)) (kf32 0.5)))
-            (ir/SLet "pan_t" f32 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 (ir/XVar "raw") (kf32 0.5)) (kf32 0.0)) (kf32 1.0)))
-            (ir/SLet "gl" f32 (ir/XFUn (ir/FSqrt) f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "pan_t"))))
-            (ir/SLet "gr" f32 (ir/XFUn (ir/FSqrt) f32 (ir/XVar "pan_t")))
-            (ir/SOut 0 (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XVar "gl")))
-            (ir/SOut 1 (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XVar "gr"))))))
+    (stmts
+      (let-f "raw" (* (+ (fc/ld-param pid) 1.0) 0.5)) (let-f "pan_t" (min (max (guard "raw" 0.5) 0.0) 1.0))
+      (let-f "gl" (sqrt (- 1.0 "pan_t"))) (let-f "gr" (sqrt "pan_t"))
+      (out 0 (* (ir/XIn 0) "gl")) (out 1 (* (ir/XIn 0) "gr"))))
+
+  ;; Emit DC blocker body for channels `c .. chans - 1`.
+  (def- dc-chans ((fused bool) (st str) (c i64) (chans i64)) -> (list ir/Stmt)
+    (if (fx>= c chans)
+      nil
+      (let* ((s0 (ir/IConst (fx* c 2))) (s1 (ir/IConst (fx+ (fx* c 2) 1)))
+             (xn (cat "x" (str c))) (dn (cat "df" (str c))) (yn (cat "y" (str c))))
+        (onto (dc-chans fused st (fx+ c 1) chans)
+          (let-f xn (ir/XIn c)) (let-f dn (- (ir/XVar xn) (ld st s0)))
+          (let-f yn (safe (ma fused "r" (ld st s1) (ir/XVar dn))))
+          (st-f st s0 (safe (ir/XVar xn))) (st-f st s1 (ir/XVar yn)) (out c (ir/XVar yn))))))
 
   ;; Lower `NDcBlock chans pole-pid` using state region `st`.
   (def- lower-dcblock ((fused bool) (st str) (chans i64) (pid i64)) -> (list ir/Stmt)
-    (cons (ir/SLet "r" (ir/TF32) (ld-param pid)) (dc-chans fused st 0 chans nil)))
-
-  ;; Emit DC blocker body for channels `c .. chans - 1`.
-  (def- dc-chans ((fused bool) (st str) (c i64) (chans i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (fx>= c chans) (reverse acc)
-      (let* ((f32 (ir/TF32)) (s0 (fx* c 2)) (s1 (fx+ s0 1)) (yn (cat "y" (str c)))
-             (ss (list (ir/SLet (cat "x" (str c)) f32 (ir/XIn c))
-                       (ir/SLet (cat "df" (str c)) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar (cat "x" (str c)))
-                                                                 (ir/XLoad f32 st (ir/IConst s0))))
-                       (ir/SLet yn f32
-                                (safe-f f32 (mac fused f32 (ir/XVar "r") (ir/XLoad f32 st (ir/IConst s1))
-                                                 (ir/XVar (cat "df" (str c))))))
-                       (ir/SStore f32 st (ir/IConst s0) (safe-f f32 (ir/XVar (cat "x" (str c)))))
-                       (ir/SStore f32 st (ir/IConst s1) (ir/XVar yn))
-                       (ir/SOut c (ir/XVar yn)))))
-        (dc-chans fused st (fx+ c 1) chans (rev-onto ss acc)))))
+    (onto (dc-chans fused st 0 chans) (let-f "r" (fc/ld-param pid))))
 
   ;; Lower `NSmooth pid coeff` using 1-element state region `st`: exact identity when rounded coeff == 1.0,
   ;; otherwise overflow-free convex combination `(1 - c) * s + c * target` (never overflows on opposite signs).
   (def- lower-smooth ((fused bool) (st str) (pid i64) (coeff f64)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32))
-           (rc (fe/f32-round coeff)))
+    (let ((rc (fe/f32-round coeff)) (done (stmts (st-f st 0 "sn") (out 0 "sn"))))
       (if (f64= rc 1.0)
-        (list (ir/SLet "sn" f32 (safe-f f32 (ld-param pid)))
-              (ir/SStore f32 st (ir/IConst 0) (ir/XVar "sn"))
-              (ir/SOut 0 (ir/XVar "sn")))
-        (let ((omc (fe/f32-sub 1.0 rc)))
-          (list (ir/SLet "s" f32 (ir/XLoad f32 st (ir/IConst 0)))
-                (ir/SLet "sn" f32 (safe-f f32 (mac fused f32 (kf32 rc) (ld-param pid)
-                                                   (ir/XFBin (ir/FMul) f32 (kf32 omc) (ir/XVar "s")))))
-                (ir/SStore f32 st (ir/IConst 0) (ir/XVar "sn"))
-                (ir/SOut 0 (ir/XVar "sn")))))))
+        (onto done (let-f "sn" (safe (fc/ld-param pid))))
+        (onto done
+          (let-f "s" (ld st 0))
+          (let-f "sn" (safe (ma fused (con rc) (fc/ld-param pid) (* (con (fe/f32-sub 1.0 rc)) "s"))))))))
 
-  ;; Lower `NBiquad chans sections bank-id` using state region `st` and active bank region `bk`.
-  (def- lower-biquad ((fused bool) (st str) (bk str) (chans i64) (sections i64)) -> (list ir/Stmt)
-    (biquad-chans fused st bk 0 chans sections nil))
-
-  ;; Emit TDF-II biquad cascade for channels `c .. chans - 1`.
-  (def- biquad-chans ((fused bool) (st str) (bk str) (c i64) (chans i64) (secs i64) (acc (list ir/Stmt)))
-      -> (list ir/Stmt)
-    (if (fx>= c chans) (reverse acc)
-      (let* ((f32 (ir/TF32)) (xn (cat "x" (str c))) (vn (cat "s" (str c)))
+  ;; Lower `NBiquad chans secs bank-id` (state region `st`, active bank region `bk`): TDF-II cascade for channels `c .. chans - 1`.
+  (def- lower-biquad ((fused bool) (st str) (bk str) (c i64) (chans i64) (secs i64)) -> (list ir/Stmt)
+    (if (fx>= c chans)
+      nil
+      (let* ((xn (cat "x" (str c))) (vn (cat "s" (str c))) (x (ir/XVar xn)) (v (ir/IVar vn))
              (base (fx* (fx* c secs) 2))
-             (c0 (ir/IMulc 5 (ir/IVar vn)))
-             (z1i (ir/IAdd (ir/IMulc 2 (ir/IVar vn)) (ir/IConst base)))
-             (z2i (ir/IAdd (ir/IMulc 2 (ir/IVar vn)) (ir/IConst (fx+ base 1))))
-             (loop-body
-               (list (ir/SLet "b0" f32 (ir/XLoad f32 bk c0))
-                     (ir/SLet "b1" f32 (ir/XLoad f32 bk (ir/IAdd c0 (ir/IConst 1))))
-                     (ir/SLet "b2" f32 (ir/XLoad f32 bk (ir/IAdd c0 (ir/IConst 2))))
-                     (ir/SLet "a1" f32 (ir/XLoad f32 bk (ir/IAdd c0 (ir/IConst 3))))
-                     (ir/SLet "a2" f32 (ir/XLoad f32 bk (ir/IAdd c0 (ir/IConst 4))))
-                     (ir/SLet "z1" f32 (ir/XLoad f32 st z1i))
-                     (ir/SLet "z2" f32 (ir/XLoad f32 st z2i))
-                     (ir/SLet "y" f32 (mac fused f32 (ir/XVar "b0") (ir/XVar xn) (ir/XVar "z1")))
-                     (ir/SLet "nz1" f32
-                              (safe-f f32 (ir/XFBin (ir/FSub) f32
-                                            (mac fused f32 (ir/XVar "b1") (ir/XVar xn) (ir/XVar "z2"))
-                                            (ir/XFBin (ir/FMul) f32 (ir/XVar "a1") (ir/XVar "y")))))
-                     (ir/SLet "nz2" f32
-                              (safe-f f32 (ir/XFBin (ir/FSub) f32
-                                            (ir/XFBin (ir/FMul) f32 (ir/XVar "b2") (ir/XVar xn))
-                                            (ir/XFBin (ir/FMul) f32 (ir/XVar "a2") (ir/XVar "y")))))
-                     (ir/SStore f32 st z1i (ir/XVar "nz1"))
-                     (ir/SStore f32 st z2i (ir/XVar "nz2"))
-                     (ir/SSet xn (ir/XVar "y"))))
-             (ss (list (ir/SLet xn f32 (ir/XIn c))
-                       (ir/SFor vn secs loop-body)
-                       (ir/SOut c (ir/XVar xn)))))
-        (biquad-chans fused st bk (fx+ c 1) chans secs (rev-onto ss acc)))))
+             (c0 (ix-x (* 5 v)))
+             (z1i (ix-x (+ (* 2 v) (ir/IConst base)))) (z2i (ix-x (+ (* 2 v) (ir/IConst (fx+ base 1))))))
+        (onto (lower-biquad fused st bk (fx+ c 1) chans secs)
+          (let-f xn (ir/XIn c))
+          (for vn secs
+            (let-f "b0" (ld bk c0)) (let-f "b1" (ld bk (+ c0 1))) (let-f "b2" (ld bk (+ c0 2)))
+            (let-f "a1" (ld bk (+ c0 3))) (let-f "a2" (ld bk (+ c0 4)))
+            (let-f "z1" (ld st z1i)) (let-f "z2" (ld st z2i)) (let-f "y" (ma fused "b0" x "z1"))
+            (let-f "nz1" (safe (- (ma fused "b1" x "z2") (* "a1" "y")))) (let-f "nz2" (safe (- (* "b2" x) (* "a2" "y"))))
+            (st-f st z1i "nz1") (st-f st z2i "nz2") (set-f xn "y"))
+          (out c x)))))
 
-  ;; Tap expression for a TPT SVF given `mode`, `ty`, and locals `v0`, `v1`, `v2`, `kv`.
-  (def- svf-tap ((mode gr/SvfMode) (ty ir/Ty)) -> ir/Expr
+  ;; Tap expression for a TPT SVF given `mode`, type code `c`, and locals `v0`, `v1`, `v2`, `kv`.
+  (def- svf-tap ((mode gr/SvfMode) (c i64)) -> ir/Expr
     (match mode
       ((gr/SvfLP) (ir/XVar "v2"))
       ((gr/SvfBP) (ir/XVar "v1"))
-      ((gr/SvfHP) (ir/XFBin (ir/FSub) ty
-                    (ir/XFBin (ir/FSub) ty (ir/XVar "v0") (ir/XFBin (ir/FMul) ty (ir/XVar "kv") (ir/XVar "v1")))
-                    (ir/XVar "v2")))))
+      ((gr/SvfHP) (ty-x c (- (- "v0" (* "kv" "v1")) "v2")))))
 
-  ;; Replace NaN with `fallback` while letting signed infinities pass through for subsequent saturation clamp.
-  (def- denan ((ty ir/Ty) (x ir/Expr) (fallback ir/Expr)) -> ir/Expr
-    (ir/XSelect ty (ir/XFCmp (ir/FEq) ty x x) x fallback))
+  ;; Shared SVF tick in type code `c`: from `v0`, `gv`, `kv` and the states at `i1`, `i2` to `v1`, `v2` and the next states.
+  (def- svf-tick ((after (list ir/Stmt)) (fused bool) (c i64) (st str) (i1 ir/IExpr) (i2 ir/IExpr) (one ir/Expr) (two ir/Expr))
+    -> (list ir/Stmt)
+    (let ((n1 (ty-x c (safe (- (* two "v1") "ic1")))) (n2 (ty-x c (safe (- (* two "v2") "ic2")))) (ty (if (fx= c 1) (ir/TF32x4) (ir/TF32))))
+      (onto after
+        (let-t c "ic1" (ld st i1)) (let-t c "ic2" (ld st i2))
+        (let-t c "den" (ma fused "gv" (+ "gv" "kv") one)) (let-t c "a1" (/ one "den"))
+        (let-t c "a2" (* "gv" "a1")) (let-t c "a3" (* "gv" "a2")) (let-t c "v3" (- "v0" "ic2"))
+        (let-t c "v1" (ma fused "a1" "ic1" (* "a2" "v3"))) (let-t c "v2" (+ "ic2" (ma fused "a2" "ic1" (* "a3" "v3"))))
+        (stmt (ir/SStore ty st i1 n1)) (stmt (ir/SStore ty st i2 n2)))))
 
   ;; Lower `NSvf` (scalar when `nf == 1`, lane-packed `f32x4` loop over `nf / 4` groups when `nf >= 4`).
   ;; NaN inputs fall back to defaults while finite overflow saturates monotonically to `[0.0001, 4.0]`.
   (def- lower-svf ((fused bool) (st str) (ct str) (nf i64) (gp i64) (kp i64) (mode gr/SvfMode)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)))
+    (let ((kv (fc/clamp-f (ir/XVar "kp0") 0.05 4.0 1.0)) (q4 (ix-x (* 4 "q"))))
       (if (fx= nf 1)
-        (list (ir/SLet "v0" f32 (ir/XIn 0))
-              (ir/SLet "gv0" f32 (ir/XFBin (ir/FMul) f32 (ld-param gp) (ir/XLoad f32 ct (ir/IConst 0))))
-              (ir/SLet "gv" f32 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (denan f32 (ir/XVar "gv0") (kf32 0.1)) (kf32 0.0001)) (kf32 4.0)))
-              (ir/SLet "kp0" f32 (ld-param kp))
-              (ir/SLet "kv" f32 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (denan f32 (ir/XVar "kp0") (kf32 1.0)) (kf32 0.05)) (kf32 4.0)))
-              (ir/SLet "ic1" f32 (ir/XLoad f32 st (ir/IConst 0)))
-              (ir/SLet "ic2" f32 (ir/XLoad f32 st (ir/IConst 1)))
-              (ir/SLet "den" f32 (mac fused f32 (ir/XVar "gv") (ir/XFBin (ir/FAdd) f32 (ir/XVar "gv") (ir/XVar "kv")) (kf32 1.0)))
-              (ir/SLet "a1" f32 (ir/XFBin (ir/FDiv) f32 (kf32 1.0) (ir/XVar "den")))
-              (ir/SLet "a2" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "gv") (ir/XVar "a1")))
-              (ir/SLet "a3" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "gv") (ir/XVar "a2")))
-              (ir/SLet "v3" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "v0") (ir/XVar "ic2")))
-              (ir/SLet "v1" f32 (mac fused f32 (ir/XVar "a1") (ir/XVar "ic1") (ir/XFBin (ir/FMul) f32 (ir/XVar "a2") (ir/XVar "v3"))))
-              (ir/SLet "v2" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "ic2")
-                                          (mac fused f32 (ir/XVar "a2") (ir/XVar "ic1") (ir/XFBin (ir/FMul) f32 (ir/XVar "a3") (ir/XVar "v3")))))
-              (ir/SStore f32 st (ir/IConst 0) (safe-f f32 (ir/XFBin (ir/FSub) f32 (ir/XFBin (ir/FMul) f32 (kf32 2.0) (ir/XVar "v1")) (ir/XVar "ic1"))))
-              (ir/SStore f32 st (ir/IConst 1) (safe-f f32 (ir/XFBin (ir/FSub) f32 (ir/XFBin (ir/FMul) f32 (kf32 2.0) (ir/XVar "v2")) (ir/XVar "ic2"))))
-              (ir/SOut 0 (svf-tap mode f32)))
-        (let ((idx (ir/IMulc 4 (ir/IVar "q")))
-              (idx2 (ir/IAdd (ir/IMulc 4 (ir/IVar "q")) (ir/IConst nf))))
-          (list (ir/SLet "v0" v4 (ir/XSplat v4 (ir/XIn 0)))
-                (ir/SLet "gp0" f32 (ld-param gp))
-                (ir/SLet "gpv" v4 (ir/XSplat v4 (denan f32 (ir/XVar "gp0") (kf32 0.1))))
-                (ir/SLet "kp0" f32 (ld-param kp))
-                (ir/SLet "kv" v4 (ir/XSplat v4 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (denan f32 (ir/XVar "kp0") (kf32 1.0)) (kf32 0.05)) (kf32 4.0))))
-                (ir/SLet "one" v4 (ir/XSplat v4 (kf32 1.0)))
-                (ir/SLet "two" v4 (ir/XSplat v4 (kf32 2.0)))
-                (ir/SLet "sum" v4 (ir/XSplat v4 (kf32 0.0)))
-                (ir/SFor "q" (fx/ nf 4)
-                  (list (ir/SLet "gv0" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "gpv") (ir/XLoad v4 ct idx)))
-                        (ir/SLet "gv" v4 (ir/XFBin (ir/FPmin) v4 (ir/XFBin (ir/FPmax) v4 (denan v4 (ir/XVar "gv0") (ir/XSplat v4 (kf32 0.1))) (ir/XSplat v4 (kf32 0.0001))) (ir/XSplat v4 (kf32 4.0))))
-                        (ir/SLet "ic1" v4 (ir/XLoad v4 st idx))
-                        (ir/SLet "ic2" v4 (ir/XLoad v4 st idx2))
-                        (ir/SLet "den" v4 (mac fused v4 (ir/XVar "gv") (ir/XFBin (ir/FAdd) v4 (ir/XVar "gv") (ir/XVar "kv")) (ir/XVar "one")))
-                        (ir/SLet "a1" v4 (ir/XFBin (ir/FDiv) v4 (ir/XVar "one") (ir/XVar "den")))
-                        (ir/SLet "a2" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "gv") (ir/XVar "a1")))
-                        (ir/SLet "a3" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "gv") (ir/XVar "a2")))
-                        (ir/SLet "v3" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "v0") (ir/XVar "ic2")))
-                        (ir/SLet "v1" v4 (mac fused v4 (ir/XVar "a1") (ir/XVar "ic1") (ir/XFBin (ir/FMul) v4 (ir/XVar "a2") (ir/XVar "v3"))))
-                        (ir/SLet "v2" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "ic2")
-                                                   (mac fused v4 (ir/XVar "a2") (ir/XVar "ic1") (ir/XFBin (ir/FMul) v4 (ir/XVar "a3") (ir/XVar "v3")))))
-                        (ir/SStore v4 st idx (safe-f v4 (ir/XFBin (ir/FSub) v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "two") (ir/XVar "v1")) (ir/XVar "ic1"))))
-                        (ir/SStore v4 st idx2 (safe-f v4 (ir/XFBin (ir/FSub) v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "two") (ir/XVar "v2")) (ir/XVar "ic2"))))
-                        (ir/SSet "sum" (ir/XFBin (ir/FAdd) v4 (ir/XVar "sum") (svf-tap mode v4)))))
-                (ir/SOut 0 (ir/XHadd v4 (ir/XVar "sum"))))))))
+        (stmts
+          (let-f "v0" (ir/XIn 0)) (let-f "gv0" (* (fc/ld-param gp) (ld ct 0)))
+          (let-f "gv" (fc/clamp-f (ir/XVar "gv0") 0.0001 4.0 0.1)) (let-f "kp0" (fc/ld-param kp)) (let-f "kv" kv)
+          (svf-tick fused 0 st (ir/IConst 0) (ir/IConst 1) (f-x 1.0) (f-x 2.0))
+          (out 0 (svf-tap mode 0)))
+        (stmts
+          (let-v "v0" (splat (ir/XIn 0))) (let-f "gp0" (fc/ld-param gp)) (let-v "gpv" (splat (sel (f= "gp0" "gp0") "gp0" 0.1)))
+          (let-f "kp0" (fc/ld-param kp)) (let-v "kv" (splat kv)) (let-v "one" 1.0) (let-v "two" 2.0) (let-v "sum" 0.0)
+          (for "q" (fx/ nf 4)
+            (let-v "gv0" (* "gpv" (ld ct q4)))
+            (let-v "gv" (min (max (sel (v= "gv0" "gv0") "gv0" 0.1) 0.0001) 4.0))
+            (svf-tick fused 1 st q4 (ix-x (+ q4 (ir/IConst nf))) (ir/XVar "one") (ir/XVar "two"))
+            (set-v "sum" (+ "sum" (svf-tap mode 1))))
+          (out 0 (hadd "sum"))))))
 
-  ;; Lower `NDelayInt chans cap dp fp`.
-  (def- lower-delay-int ((fused bool) (nm str) (chans i64) (dp i64) (fp i64)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
-      (append (list (ir/SLet "di" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ld-param dp)))
-                    (ir/SLet "fb" f32 (ld-param fp)))
-              (dint-chans fused nm 0 chans nil))))
+  ;; Delay line region of channel `c` of node `nm`.
+  (def- line-name ((nm str) (c i64)) -> str (cat "dl_" nm "_" (str c)))
 
-  ;; Emit integer delay channels `c .. chans - 1`.
-  (def- dint-chans ((fused bool) (nm str) (c i64) (chans i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (fx>= c chans) (reverse acc)
-      (let* ((f32 (ir/TF32)) (ln (cat "dl_" nm "_" (str c))) (yn (cat "y" (str c))))
-        (dint-chans fused nm (fx+ c 1) chans
-          (rev-onto
-            (list (ir/SLet yn f32 (ir/XDelayRead ln (ir/XVar "di")))
-                  (ir/SDelayWrite ln (safe-f f32 (mac fused f32 (ir/XVar "fb") (ir/XVar yn) (ir/XIn c))))
-                  (ir/SOut c (ir/XVar yn)))
-            acc)))))
+  ;; Emit delay channels `c .. chans - 1`: read tap `di` (interpolated with `di1` when `frac`), then write the feedback sum unless
+  ;; `rd-only` (the read half of a cycle-breaking delay node).
+  (def- delay-chans ((fused bool) (frac bool) (rd-only bool) (nm str) (c i64) (chans i64)) -> (list ir/Stmt)
+    (if (fx>= c chans)
+      nil
+      (let* ((ln (line-name nm c)) (yn (cat "y" (str c))) (t0 (cat "t0_" (str c))) (t1 (cat "t1_" (str c)))
+             (d0 (ir/XDelayRead ln (ir/XVar "di")))
+             (tap (if frac (f-x (sel "is0" (ir/XVar t0) (ma fused "fr" (ir/XVar t1) (* "omf" (ir/XVar t0))))) d0))
+             (rest (delay-chans fused frac rd-only nm (fx+ c 1) chans))
+             (body (if rd-only
+                     (onto rest (out c tap))
+                     (onto rest
+                       (let-f yn tap) (stmt (ir/SDelayWrite ln (f-x (safe (ma fused "fb" (ir/XVar yn) (ir/XIn c))))))
+                       (out c (ir/XVar yn))))))
+        (if frac (onto body (let-f t0 d0) (let-f t1 (ir/XDelayRead ln (ir/XVar "di1")))) body))))
 
-  ;; Lower `NDelayFrac chans cap dp fp`: admits full read-before-write range `[1, cap]`, returns exact tap at
+  ;; Lower `NDelayInt chans cap dp fp`, or only its read half.
+  (def- lower-delay-int ((fused bool) (rd-only bool) (nm str) (chans i64) (dp i64) (fp i64)) -> (list ir/Stmt)
+    (let ((body (delay-chans fused nil rd-only nm 0 chans)))
+      (onto (if rd-only body (onto body (let-f "fb" (fc/ld-param fp)))) (let-i "di" (f->i (fc/ld-param dp))))))
+
+  ;; Lower `NDelayFrac chans cap dp fp`, or only its read half: admits full read-before-write range `[1, cap]`, returns exact tap at
   ;; integral delays (`fr == 0`), and uses overflow-free convex interpolation `(1 - fr) * t0 + fr * t1` so
   ;; opposite-sign finite taps (`+-FLT_MAX`) never overflow or produce NaN.
-  (def- lower-delay-frac ((fused bool) (nm str) (chans i64) (cap i64) (dp i64) (fp i64)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
-      (append (list (ir/SLet "d0" f32 (ld-param dp))
-                    (ir/SLet "d_c" f32 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (denan f32 (ir/XVar "d0") (kf32 1.0)) (kf32 1.0))
-                                                 (kf32 (f64 cap))))
-                    (ir/SLet "di" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "d_c")))
-                    (ir/SLet "di1" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "di") (ir/XInt i32 1)))
-                    (ir/SLet "fr" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "d_c") (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "di"))))
-                    (ir/SLet "omf" f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "fr")))
-                    (ir/SLet "is0" (ir/TMask) (ir/XFCmp (ir/FEq) f32 (ir/XVar "fr") (kf32 0.0)))
-                    (ir/SLet "fb" f32 (ld-param fp)))
-              (dfrac-chans fused nm 0 chans nil))))
+  (def- lower-delay-frac ((fused bool) (rd-only bool) (nm str) (chans i64) (cap i64) (dp i64) (fp i64)) -> (list ir/Stmt)
+    (let ((body (delay-chans fused t rd-only nm 0 chans)))
+      (onto (if rd-only body (onto body (let-f "fb" (fc/ld-param fp))))
+        (let-f "d0" (fc/ld-param dp)) (let-f "d_c" (fc/clamp-f (ir/XVar "d0") 1.0 (f64 cap) 1.0))
+        (let-i "di" (f->i "d_c")) (let-i "di1" (+ "di" 1)) (let-f "fr" (- "d_c" (i->f "di")))
+        (let-f "omf" (- 1.0 "fr")) (let-m "is0" (f= "fr" 0.0)))))
 
-  ;; Emit interpolated delay channels `c .. chans - 1`.
-  (def- dfrac-chans ((fused bool) (nm str) (c i64) (chans i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (fx>= c chans) (reverse acc)
-      (let* ((f32 (ir/TF32)) (ln (cat "dl_" nm "_" (str c))) (yn (cat "y" (str c)))
-             (t0 (cat "t0_" (str c))) (t1 (cat "t1_" (str c))))
-        (dfrac-chans fused nm (fx+ c 1) chans
-          (rev-onto
-            (list (ir/SLet t0 f32 (ir/XDelayRead ln (ir/XVar "di")))
-                  (ir/SLet t1 f32 (ir/XDelayRead ln (ir/XVar "di1")))
-                  (ir/SLet yn f32
-                           (ir/XSelect f32 (ir/XVar "is0") (ir/XVar t0)
-                             (mac fused f32 (ir/XVar "fr") (ir/XVar t1)
-                                  (ir/XFBin (ir/FMul) f32 (ir/XVar "omf") (ir/XVar t0)))))
-                  (ir/SDelayWrite ln (safe-f f32 (mac fused f32 (ir/XVar "fb") (ir/XVar yn) (ir/XIn c))))
-                  (ir/SOut c (ir/XVar yn)))
-            acc)))))
-
-  ;; Emit integer delay read-only step (`0` ins -> `chans` outs) for a cycle-breaking delay node.
-  (def- dint-rd-chans ((nm str) (c i64) (chans i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (fx>= c chans) (reverse acc)
-      (let ((ln (cat "dl_" nm "_" (str c))))
-        (dint-rd-chans nm (fx+ c 1) chans (cons (ir/SOut c (ir/XDelayRead ln (ir/XVar "di"))) acc)))))
-
-  ;; Lower read-half of cyclic `NDelayInt`.
-  (def- lower-delay-int-rd ((nm str) (chans i64) (dp i64)) -> (list ir/Stmt)
-    (cons (ir/SLet "di" (ir/TI32) (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (ld-param dp)))
-          (dint-rd-chans nm 0 chans nil)))
-
-  ;; Emit fractional delay read-only channels (`0` ins -> `chans` outs) for a cycle-breaking delay node.
-  (def- dfrac-rd-chans ((fused bool) (nm str) (c i64) (chans i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (fx>= c chans) (reverse acc)
-      (let* ((f32 (ir/TF32)) (ln (cat "dl_" nm "_" (str c)))
-             (t0 (cat "t0_" (str c))) (t1 (cat "t1_" (str c))))
-        (dfrac-rd-chans fused nm (fx+ c 1) chans
-          (rev-onto
-            (list (ir/SLet t0 f32 (ir/XDelayRead ln (ir/XVar "di")))
-                  (ir/SLet t1 f32 (ir/XDelayRead ln (ir/XVar "di1")))
-                  (ir/SOut c (ir/XSelect f32 (ir/XVar "is0") (ir/XVar t0)
-                               (mac fused f32 (ir/XVar "fr") (ir/XVar t1)
-                                    (ir/XFBin (ir/FMul) f32 (ir/XVar "omf") (ir/XVar t0))))))
-            acc)))))
-
-  ;; Lower read-half of cyclic `NDelayFrac`.
-  (def- lower-delay-frac-rd ((fused bool) (nm str) (chans i64) (cap i64) (dp i64)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
-      (append (list (ir/SLet "d0" f32 (ld-param dp))
-                    (ir/SLet "d_c" f32 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (denan f32 (ir/XVar "d0") (kf32 1.0)) (kf32 1.0))
-                                                 (kf32 (f64 cap))))
-                    (ir/SLet "di" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "d_c")))
-                    (ir/SLet "di1" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "di") (ir/XInt i32 1)))
-                    (ir/SLet "fr" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "d_c") (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "di"))))
-                    (ir/SLet "omf" f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "fr")))
-                    (ir/SLet "is0" (ir/TMask) (ir/XFCmp (ir/FEq) f32 (ir/XVar "fr") (kf32 0.0))))
-              (dfrac-rd-chans fused nm 0 chans nil))))
-
-  ;; Emit write-half delay statements (`2 * chans` ins = `[x0..x_{c-1}, y0..y_{c-1}]` -> `0` outs).
-  (def- delay-wr-chans ((fused bool) (nm str) (c i64) (chans i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (fx>= c chans) (reverse acc)
-      (let ((f32 (ir/TF32)) (ln (cat "dl_" nm "_" (str c))))
-        (delay-wr-chans fused nm (fx+ c 1) chans
-          (cons (ir/SDelayWrite ln (safe-f f32 (mac fused f32 (ir/XVar "fb") (ir/XIn (fx+ chans c)) (ir/XIn c)))) acc)))))
-
-  ;; Lower write-half of cyclic `NDelayInt`/`NDelayFrac` (`2 * chans` ins -> `0` outs).
-  (def- lower-delay-wr ((fused bool) (nm str) (chans i64) (fp i64)) -> (list ir/Stmt)
-    (cons (ir/SLet "fb" (ir/TF32) (ld-param fp)) (delay-wr-chans fused nm 0 chans nil)))
-
-  ;; Convert f64 list into exact f32 `ev/Val` list for `ConstInit`.
-  (def- f32-vals ((xs (list f64)) (acc (list ev/Val))) -> (list ev/Val)
-    (if (null xs) (reverse acc) (f32-vals (cdr xs) (cons (ev/VF (fe/f32-round (car xs))) acc))))
+  ;; Lower write-half of cyclic `NDelayInt`/`NDelayFrac` (`2 * chans` ins = `[x0..x_{c-1}, y0..y_{c-1}]` -> `0` outs).
+  (def- delay-wr-chans ((fused bool) (nm str) (c i64) (chans i64)) -> (list ir/Stmt)
+    (if (fx>= c chans)
+      nil
+      (cons (ir/SDelayWrite (line-name nm c) (f-x (safe (ma fused "fb" (ir/XIn (fx+ chans c)) (ir/XIn c)))))
+            (delay-wr-chans fused nm (fx+ c 1) chans))))
 
   ;; Build `ParamSpec` list from `GParam` list (stored in `"g_params"`).
   (def- build-params ((ps (list gr/GParam)) (acc (list sc/ParamSpec))) -> (list sc/ParamSpec)
@@ -339,18 +199,16 @@
 
   ;; Find the state region list owned by the `NBiquad` node using bank `bid` (using disjoint `xf_`/`hist_` prefixes).
   (def- bank-state-of ((ns (list gr/GNode)) (bid i64) (fl i64) (hw i64)) -> (list str)
-    (if (null ns) nil
-      (let ((nd (car ns)))
-        (match (gr/gnode-kind nd)
-          ((gr/NBiquad _ _ b)
-           (if (fx= b bid)
-             (let ((nm (gr/gnode-name nd)))
-               (cond
-                 ((fx<= fl 0) (list (cat "st_" nm)))
-                 ((fx<= hw 0) (list (cat "st_" nm) (cat "xf_" nm)))
-                 (t (list (cat "st_" nm) (cat "xf_" nm) (cat "hist_" nm)))))
-             (bank-state-of (cdr ns) bid fl hw)))
-          (_ (bank-state-of (cdr ns) bid fl hw))))))
+    (if (null ns)
+      nil
+      (match (gr/gnode-kind (car ns))
+        ((gr/NBiquad _ _ b)
+         (if (fx= b bid)
+           (let ((nm (gr/gnode-name (car ns))))
+             (cons (cat "st_" nm)
+                   (if (fx<= fl 0) nil (cons (cat "xf_" nm) (if (fx<= hw 0) nil (list (cat "hist_" nm)))))))
+           (bank-state-of (cdr ns) bid fl hw)))
+        (_ (bank-state-of (cdr ns) bid fl hw)))))
 
   ;; Build `BankSpec` list from `GBank` declarations (including dual-instance crossfade parameters).
   (def- build-banks ((bs (list gr/GBank)) (ns (list gr/GNode)) (acc (list sc/BankSpec))) -> (list sc/BankSpec)
@@ -408,123 +266,69 @@
   (def- nodes-to-pvec ((ns (list gr/GNode)) (acc (pvec gr/GNode))) -> (pvec gr/GNode)
     (if (null ns) acc (nodes-to-pvec (cdr ns) (pvec-push acc (car ns)))))
 
+  ;; Prepend one frame step of node `nm` with its input wires, regions, delay lines, reset values and constants to `acc`.
+  (def- add-step ((acc LAcc) (nm str) (ins i64) (outs i64) (ws (list sc/Wire)) (body (list ir/Stmt)) (regs (list ir/Region))
+                  (dls (list sc/DelaySpec)) (rsts (list sc/ResetInit)) (cts (list sc/ConstInit)) (fbs (list gr/GNode))) -> LAcc
+    (make-lacc (rev-onto regs (lacc-regs acc)) (cons (ir/make-step nm (ir/SKFrame) ins outs body) (lacc-steps acc))
+               (cons ws (lacc-wires acc)) (rev-onto dls (lacc-delays acc)) (rev-onto rsts (lacc-resets acc))
+               (rev-onto cts (lacc-consts acc)) (rev-onto fbs (lacc-fb-wrs acc))))
+
   ;; Lower one node `nd` onto reversed `acc` lists (splitting cyclic delay nodes into read-first + deferred write-last steps).
   (def- lower-one-node ((fused bool) (gbanks (list gr/GBank)) (cyc-set (map i64 bool)) (id-map (map i64 i64))
                         (nd gr/GNode) (acc LAcc)) -> LAcc
     (let* ((nm (gr/gnode-name nd))
            (nk (gr/gnode-kind nd))
            (is-cyc (map-has cyc-set (gr/gnode-id nd)))
-           (st-nm (cat "st_" nm))
-           (ct-nm (cat "ct_" nm "_sc"))
-           (ins (gr/node-kind-ins nk))
-           (outs (gr/node-kind-outs nk))
-           (ws (if is-cyc nil (ports-to-wires id-map (gr/gnode-inputs nd) nil)))
-           (rs (lacc-regs acc)) (ss (lacc-steps acc)) (wrs (lacc-wires acc))
-           (dls (lacc-delays acc)) (rsts (lacc-resets acc)) (cts (lacc-consts acc))
-           (fbs (lacc-fb-wrs acc)))
+           (st (cat "st_" nm))
+           (ct (cat "ct_" nm "_sc"))
+           (reg (lambda ((rn str) (n i64)) -> ir/Region (ir/make-region rn (ir/EF32) n 16 (ir/KState) nm)))
+           (add (lambda ((body (list ir/Stmt)) (regs (list ir/Region)) (dls (list sc/DelaySpec)) (rsts (list sc/ResetInit))
+                         (cts (list sc/ConstInit))) -> LAcc
+                  (add-step acc nm (if is-cyc 0 (gr/node-kind-ins nk)) (gr/node-kind-outs nk)
+                            (if is-cyc nil (ports-to-wires id-map (gr/gnode-inputs nd) nil)) body regs dls rsts cts
+                            (if is-cyc (list nd) nil)))))
       (match nk
-        ((gr/NGain c pid)
-         (make-lacc rs (cons (ir/make-step nm (ir/SKFrame) ins outs (lower-gain c pid)) ss)
-                    (cons ws wrs) dls rsts cts fbs))
-        ((gr/NMix nb c)
-         (make-lacc rs (cons (ir/make-step nm (ir/SKFrame) ins outs (lower-mix nb c)) ss)
-                    (cons ws wrs) dls rsts cts fbs))
-        ((gr/NPan pid)
-         (make-lacc rs (cons (ir/make-step nm (ir/SKFrame) ins outs (lower-pan pid)) ss)
-                    (cons ws wrs) dls rsts cts fbs))
-        ((gr/NDcBlock c pid)
-         (make-lacc (cons (ir/make-region st-nm (ir/EF32) (fx* 2 c) 16 (ir/KState) nm) rs)
-                    (cons (ir/make-step nm (ir/SKFrame) ins outs (lower-dcblock fused st-nm c pid)) ss)
-                    (cons ws wrs) dls rsts cts fbs))
-        ((gr/NSmooth pid co)
-         (make-lacc (cons (ir/make-region st-nm (ir/EF32) 1 16 (ir/KState) nm) rs)
-                    (cons (ir/make-step nm (ir/SKFrame) ins outs (lower-smooth fused st-nm pid co)) ss)
-                    (cons ws wrs) dls rsts cts fbs))
+        ((gr/NGain c pid) (add (lower-gain c pid) nil nil nil nil))
+        ((gr/NMix nb c) (add (lower-mix 0 nb c) nil nil nil nil))
+        ((gr/NPan pid) (add (lower-pan pid) nil nil nil nil))
+        ((gr/NDcBlock c pid) (add (lower-dcblock fused st c pid) (list (reg st (fx* 2 c))) nil nil nil))
+        ((gr/NSmooth pid co) (add (lower-smooth fused st pid co) (list (reg st 1)) nil nil nil))
         ((gr/NBiquad c secs bid)
-         (let* ((scnt (fx* (fx* 2 c) secs))
-                (gb (find-gbank gbanks bid))
-                (fl (if (null gb) 0 (gr/gbank-fade-len gb)))
-                (hw (if (null gb) 0 (gr/gbank-warm-hist gb)))
-                (st-regs
-                  (cond
-                    ((fx<= fl 0) (list (ir/make-region st-nm (ir/EF32) scnt 16 (ir/KState) nm)))
-                    ((fx<= hw 0)
-                     (list (ir/make-region st-nm (ir/EF32) scnt 16 (ir/KState) nm)
-                           (ir/make-region (cat "xf_" nm) (ir/EF32) scnt 16 (ir/KState) nm)))
-                    (t (list (ir/make-region st-nm (ir/EF32) scnt 16 (ir/KState) nm)
-                             (ir/make-region (cat "xf_" nm) (ir/EF32) scnt 16 (ir/KState) nm)
-                             (ir/make-region (cat "hist_" nm) (ir/EF32) (fx* c hw) 16 (ir/KState) nm))))))
-           (make-lacc (rev-onto st-regs rs)
-                      (cons (ir/make-step nm (ir/SKFrame) ins outs (lower-biquad fused st-nm (cat "bk_" (str bid) "_act") c secs)) ss)
-                      (cons ws wrs) dls rsts cts fbs)))
+         (let* ((gb (find-gbank gbanks bid))
+                (fl (if (null gb) 0 (gr/gbank-fade-len gb))) (hw (if (null gb) 0 (gr/gbank-warm-hist gb)))
+                (sz (fx* (fx* 2 c) secs)))
+           (add (lower-biquad fused st (cat "bk_" (str bid) "_act") 0 c secs)
+                (cons (reg st sz)
+                      (if (fx<= fl 0) nil
+                        (cons (reg (cat "xf_" nm) sz) (if (fx<= hw 0) nil (list (reg (cat "hist_" nm) (fx* c hw)))))))
+                nil nil nil)))
         ((gr/NSvf nf gp kp mode scs)
-         (make-lacc (cons (ir/make-region ct-nm (ir/EF32) nf 16 (ir/KConst) "")
-                          (cons (ir/make-region st-nm (ir/EF32) (fx* 2 nf) 16 (ir/KState) nm) rs))
-                    (cons (ir/make-step nm (ir/SKFrame) ins outs (lower-svf fused st-nm ct-nm nf gp kp mode)) ss)
-                    (cons ws wrs) dls rsts (cons (sc/make-constinit ct-nm (f32-vals scs nil)) cts) fbs))
+         (add (lower-svf fused st ct nf gp kp mode) (list (reg st (fx* 2 nf)) (ir/make-region ct (ir/EF32) nf 16 (ir/KConst) ""))
+              nil nil (list (sc/make-constinit ct (fc/vf-list scs nil)))))
         ((gr/NDelayInt c cap dp fp)
          (let ((dr (make-delay-regs nm 0 c cap nil nil)))
-           (if is-cyc
-             (make-lacc (rev-onto (car dr) rs)
-                        (cons (ir/make-step nm (ir/SKFrame) 0 outs (lower-delay-int-rd nm c dp)) ss)
-                        (cons nil wrs) (rev-onto (cdr dr) dls) rsts cts (cons nd fbs))
-             (make-lacc (rev-onto (car dr) rs)
-                        (cons (ir/make-step nm (ir/SKFrame) ins outs (lower-delay-int fused nm c dp fp)) ss)
-                        (cons ws wrs) (rev-onto (cdr dr) dls) rsts cts fbs))))
+           (add (lower-delay-int fused is-cyc nm c dp fp) (car dr) (cdr dr) nil nil)))
         ((gr/NDelayFrac c cap dp fp)
          (let ((dr (make-delay-regs nm 0 c cap nil nil)))
-           (if is-cyc
-             (make-lacc (rev-onto (car dr) rs)
-                        (cons (ir/make-step nm (ir/SKFrame) 0 outs (lower-delay-frac-rd fused nm c cap dp)) ss)
-                        (cons nil wrs) (rev-onto (cdr dr) dls) rsts cts (cons nd fbs))
-             (make-lacc (rev-onto (car dr) rs)
-                        (cons (ir/make-step nm (ir/SKFrame) ins outs (lower-delay-frac fused nm c cap dp fp)) ss)
-                        (cons ws wrs) (rev-onto (cdr dr) dls) rsts cts fbs))))
-        ((gr/NPolyBlep w dp)
-         (make-lacc (cons (ir/make-region st-nm (ir/EF32) 1 16 (ir/KState) nm) rs)
-                    (cons (ir/make-step nm (ir/SKFrame) ins outs (ns/lower-polyblep fused st-nm w dp)) ss)
-                    (cons ws wrs) dls rsts cts fbs))
-        ((gr/NPolySine dp)
-         (make-lacc (cons (ir/make-region st-nm (ir/EF32) 1 16 (ir/KState) nm) rs)
-                    (cons (ir/make-step nm (ir/SKFrame) ins outs (ns/lower-polysine fused st-nm dp)) ss)
-                    (cons ws wrs) dls rsts cts fbs))
+           (add (lower-delay-frac fused is-cyc nm c cap dp fp) (car dr) (cdr dr) nil nil)))
+        ((gr/NPolyBlep w dp) (add (ns/lower-polyblep fused st w dp) (list (reg st 1)) nil nil nil))
+        ((gr/NPolySine dp) (add (ns/lower-polysine fused st dp) (list (reg st 1)) nil nil nil))
         ((gr/NXorshift sd)
-         (make-lacc (cons (ir/make-region st-nm (ir/EI32) 1 16 (ir/KState) nm) rs)
-                    (cons (ir/make-step nm (ir/SKFrame) ins outs (ns/lower-xorshift st-nm sd)) ss)
-                    (cons ws wrs) dls
-                    (cons (sc/make-resetinit st-nm (list (ev/VI (ev/wrap32 sd)))) rsts) cts fbs))
-        ((gr/NAdsr gp ap dp sp rp)
-         (make-lacc (cons (ir/make-region st-nm (ir/EF32) 2 16 (ir/KState) nm) rs)
-                    (cons (ir/make-step nm (ir/SKFrame) ins outs (ns/lower-adsr st-nm gp ap dp sp rp)) ss)
-                    (cons ws wrs) dls rsts cts fbs))
-        ((gr/NWaveshaper c dp md)
-         (make-lacc rs (cons (ir/make-step nm (ir/SKFrame) ins outs (ns/lower-waveshaper fused c dp md)) ss)
-                    (cons ws wrs) dls rsts cts fbs))
+         (add (ns/lower-xorshift st sd) (list (ir/make-region st (ir/EI32) 1 16 (ir/KState) nm)) nil
+              (list (sc/make-resetinit st (list (ev/VI (ev/wrap32 sd))))) nil))
+        ((gr/NAdsr gp ap dp sp rp) (add (ns/lower-adsr st gp ap dp sp rp) (list (reg st 2)) nil nil nil))
+        ((gr/NWaveshaper c dp md) (add (ns/lower-waveshaper fused c dp md) nil nil nil nil))
         ((gr/NVoiceBank vs dtb gtb gp kp ap dp sp rp iphs)
-         (let ((rst-vals (append (f32-vals iphs nil) (pad-f32-zeros (fx* 4 vs) nil))))
-           (make-lacc (cons (ir/make-region st-nm (ir/EF32) (fx* 5 vs) 16 (ir/KState) nm) rs)
-                      (cons (ir/make-step nm (ir/SKFrame) ins outs
-                                          (ns/lower-voicebank fused st-nm vs dtb gtb gp kp ap dp sp rp)) ss)
-                      (cons ws wrs) dls
-                      (cons (sc/make-resetinit st-nm rst-vals) rsts) cts fbs)))
+         (add (ns/lower-voicebank fused st vs dtb gtb gp kp ap dp sp rp) (list (reg st (fx* 5 vs))) nil
+              (list (sc/make-resetinit st (append (fc/vf-list iphs nil) (pad-f32-zeros (fx* 4 vs) nil)))) nil))
         ((gr/NComp c cap la tp rp ap relp mp)
-         (let* ((dr (make-delay-regs nm 0 c cap nil nil))
-                (dl-ns (delay-names (cdr dr) nil)))
-           (make-lacc (rev-onto (car dr) (cons (ir/make-region st-nm (ir/EF32) 2 16 (ir/KState) nm) rs))
-                      (cons (ir/make-step nm (ir/SKFrame) ins outs
-                                          (nd/lower-comp fused st-nm dl-ns c la tp rp ap relp mp)) ss)
-                      (cons ws wrs) (rev-onto (cdr dr) dls) rsts cts fbs)))
+         (let ((dr (make-delay-regs nm 0 c cap nil nil)))
+           (add (nd/lower-comp fused st (delay-names (cdr dr) nil) c la tp rp ap relp mp) (cons (reg st 2) (car dr)) (cdr dr) nil nil)))
         ((gr/NLimiter c cap la cp relp)
-         (let* ((dr (make-delay-regs nm 0 c cap nil nil))
-                (dl-ns (delay-names (cdr dr) nil)))
-           (make-lacc (rev-onto (car dr) (cons (ir/make-region st-nm (ir/EF32) 2 16 (ir/KState) nm) rs))
-                      (cons (ir/make-step nm (ir/SKFrame) ins outs
-                                          (nd/lower-limiter st-nm dl-ns c la cp relp)) ss)
-                      (cons ws wrs) (rev-onto (cdr dr) dls) rsts cts fbs)))
+         (let ((dr (make-delay-regs nm 0 c cap nil nil)))
+           (add (nd/lower-limiter st (delay-names (cdr dr) nil) c la cp relp) (cons (reg st 2) (car dr)) (cdr dr) nil nil)))
         ((gr/NMeter c dp)
-         (make-lacc (cons (ir/make-region st-nm (ir/EF64) 2 16 (ir/KState) nm) rs)
-                    (cons (ir/make-step nm (ir/SKFrame) ins outs (nd/lower-meter st-nm c dp)) ss)
-                    (cons ws wrs) dls rsts cts fbs)))))
+         (add (nd/lower-meter st c dp) (list (ir/make-region st (ir/EF64) 2 16 (ir/KState) nm)) nil nil nil)))))
 
   ;; Build `WireOut rd-si 0 .. chans - 1`.
   (def- rd-out-wires ((rd-si i64) (c i64) (chans i64) (acc (list sc/Wire))) -> (list sc/Wire)
@@ -532,21 +336,18 @@
 
   ;; Append deferred write steps for cyclic delay nodes onto reversed `acc` after all forward steps have been emitted.
   (def- lower-fb-writes ((fused bool) (id-map (map i64 i64)) (fbs (list gr/GNode)) (acc LAcc)) -> LAcc
-    (if (null fbs) acc
+    (if (null fbs)
+      acc
       (let* ((nd (car fbs))
              (nm (gr/gnode-name nd))
              (nk (gr/gnode-kind nd))
-             (rd-si (or (map-get id-map (gr/gnode-id nd)) 0))
              (chans (gr/node-kind-ins nk))
              (fp (match nk ((gr/NDelayInt _ _ _ f) f) ((gr/NDelayFrac _ _ _ f) f) (_ 0)))
-             (x-ws (ports-to-wires id-map (gr/gnode-inputs nd) nil))
-             (y-ws (rd-out-wires rd-si 0 chans nil))
-             (wr-step (ir/make-step nm (ir/SKFrame) (fx* 2 chans) 0 (lower-delay-wr fused nm chans fp))))
+             (ws (append (ports-to-wires id-map (gr/gnode-inputs nd) nil)
+                         (rd-out-wires (or (map-get id-map (gr/gnode-id nd)) 0) 0 chans nil))))
         (lower-fb-writes fused id-map (cdr fbs)
-          (make-lacc (lacc-regs acc)
-                     (cons wr-step (lacc-steps acc))
-                     (cons (append x-ws y-ws) (lacc-wires acc))
-                     (lacc-delays acc) (lacc-resets acc) (lacc-consts acc) nil)))))
+          (add-step acc nm (fx* 2 chans) 0 ws (onto (delay-wr-chans fused nm 0 chans) (let-f "fb" (fc/ld-param fp)))
+                    nil nil nil nil nil)))))
 
   ;; Lower nodes in topological order `order` using O(1) pvec node lookup.
   (def- lower-order ((fused bool) (gbanks (list gr/GBank)) (cyc-set (map i64 bool)) (nvec (pvec gr/GNode))

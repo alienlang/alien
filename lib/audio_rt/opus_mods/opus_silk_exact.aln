@@ -3,16 +3,15 @@
 ;;; `silk_LPC_inverse_pred_gain`, and `silk_NLSF2A`). Pure (`--caps none --strict-types`).
 (module audio_rt.opus_silk_exact
   (export
-    silk-smmul silk-div32-varq-exact silk-inv32-varq-exact silk-nlsf2a-exact silk-nlsf2a-exact-fast)
+    silk-smmul silk-div32-varq-exact silk-inv32-varq-exact silk-nlsf2a-exact silk-nlsf2a-exact-fast
+    wrap-s32-u64 tap-dot ltp-dot add-sat32 shl-sat32 round-shr lpc-analysis-into scale-smulww copy-self-i64
+    ltp-history set-ltp-q14 interp-nlsf)
 
   (import audio_rt.opus_rc :as rc)
   (import common_util :as _cu)
+  (import common_util :only (imin imax wrap-s32))
+  (import audio_rt.opus_common :only (copy-i64-slice))
   (import audio_rt.opus_silk_tables :as st)
-
-  ;; Wrap integer to signed 32-bit.
-  (def- wrap-s32 ((x i64)) -> i64
-    (let ((u (fxand x 4294967295)))
-      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
 
   ;; Signed 32-bit saturating left shift (`silk_LSHIFT_SAT32`).
   (def- lshift-sat32 ((a i64) (sh i64)) -> i64
@@ -35,10 +34,6 @@
   (def- sub-sat32 ((a i64) (b i64)) -> i64
     (let ((d (fx- a b)))
       (cond ((fx> d 2147483647) 2147483647) ((fx< d -2147483648) -2147483648) (t d))))
-
-  ;; Small integer clamping helpers.
-  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
-  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
 
   ;; Exact `silk_SMMUL(a32, b32) = ((int64)a * b) >> 32` via single unboxed 64-bit multiply (zero 16-bit limb split).
   (def silk-smmul ((a-in i64) (b-in i64)) -> i64
@@ -101,44 +96,6 @@
                 ((fx< lsh 32) (fxshr r1 lsh))
                 (t 0))))))))
 
-  ;; Copy `src[0..n)` into `dst[0..n)`.
-  (def- clone-i64 ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) dst (clone-i64 src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
-
-  ;; Bit-exact `silk_bwexpander_32` loop (`ar[i] = silk_SMULWW(chirp, ar[i])`).
-  (def- bwe32-loop ((ar !i64-vec) (i i64) (d i64) (chirp i64) (cm1 i64)) -> i64-vec
-    (let ((nv (st/silk-smulww chirp (i64-vec-ref ar i))))
-      (if (fx>= (fx+ i 1) d)
-        (i64-vec-set ar i nv)
-        (let ((nc (fx+ chirp (st/silk-rshift-round (fx* chirp cm1) 16))))
-          (bwe32-loop (i64-vec-set ar i nv) (fx+ i 1) d nc cm1)))))
-
-  ;; Bit-exact `silk_bwexpander_32(ar, d, chirp_Q16)`.
-  (def- silk-bwexpander-32 ((ar i64-vec) (d i64) (chirp-q16 i64)) -> i64-vec
-    (bwe32-loop (clone-i64 ar (i64-vec-make d 0) 0 d) 0 d chirp-q16 (fx- chirp-q16 65536)))
-
-  ;; Round `a32` (Q17) to `a12` (Q12) and optionally saturate + write back `a32` on iteration 10.
-  (def- a32-to-q12 ((a i64-vec) (k i64) (d i64) (clip-p bool) (a12 !i64-vec) (a32-o !i64-vec)) -> (values i64-vec i64-vec)
-    (if (fx>= k d)
-      (values a12 a32-o)
-      (let* ((r (st/silk-rshift-round (i64-vec-ref a k) 5))
-             (q (if clip-p (st/silk-sat16 r) r))
-             (a32v (if clip-p (fxshl q 5) (i64-vec-ref a k))))
-        (a32-to-q12 a (fx+ k 1) d clip-p (i64-vec-set a12 k q) (i64-vec-set a32-o k a32v)))))
-
-  ;; Bit-exact `silk_LPC_fit` returning `(values a_Q12 modified_a32_QA1)`.
-  (def- lpc-fit-exact ((a i64-vec) (d i64) (it i64)) -> (values i64-vec i64-vec)
-    (if (fx>= it 10)
-      (a32-to-q12 a 0 d t (i64-vec-make d 0) (i64-vec-make d 0))
-      (bind (mx0 idx) (st/a32-maxabs a 0 d 0 0)
-        (let ((mx (st/silk-rshift-round mx0 5)))
-          (if (fx<= mx 32767)
-            (a32-to-q12 a 0 d nil (i64-vec-make d 0) (i64-vec-make d 0))
-            (let* ((mxc (imin mx 163838))
-                   (den (imax 1 (fxshr (fx* mxc (fx+ idx 1)) 2)))
-                   (chirp (fx- 65470 (fx/ (fxshl (fx- mxc 32767) 14) den))))
-              (lpc-fit-exact (silk-bwexpander-32 a d chirp) d (fx+ it 1))))))))
-
   ;; Inner AR update loop of `LPC_inverse_pred_gain_QA_c` in-place on unique `!i64-vec` `a` (stores `ok` at `a[d]`).
   (def- inv-pg-inner ((a !i64-vec) (d i64) (n i64) (half i64) (k i64) (rc-q31 i64) (rc-m2 i64) (m2q i64)) -> !i64-vec
     (if (fx>= n half)
@@ -185,16 +142,151 @@
   (def- lpc-stabilize-exact ((a-q12 i64-vec) (a32 i64-vec) (d i64) (i i64)) -> i64-vec
     (if (or (fx>= i 16) (lpc-inv-pg-ok a-q12 d))
       a-q12
-      (let ((na32 (silk-bwexpander-32 a32 d (fx- 65536 (fxshl 2 i)))))
-        (bind (na12 _a32o) (a32-to-q12 na32 0 d nil (i64-vec-make d 0) (i64-vec-make d 0))
-          (lpc-stabilize-exact na12 na32 d (fx+ i 1))))))
+      (let ((na32 (st/silk-bwexpander-32 a32 d (fx- 65536 (fxshl 2 i)))))
+        (lpc-stabilize-exact (st/a32-to-q12 na32 0 d (i64-vec-make d 0)) na32 d (fx+ i 1)))))
 
   ;; Bit-exact `silk_NLSF2A(a_Q12, NLSF, d)` using precomputed cosine table `ctab`.
   (def silk-nlsf2a-exact-fast ((ctab i64-vec) (nlsf i64-vec) (d i64)) -> i64-vec
     (let ((a32 (st/silk-nlsf2a-q17 ctab nlsf d)))
-      (bind (a12 a32-fit) (lpc-fit-exact a32 d 0)
+      (bind (a12 a32-fit) (st/lpc-fit-loop a32 d 0)
         (lpc-stabilize-exact a12 a32-fit d 0))))
 
   ;; Bit-exact `silk_NLSF2A(a_Q12, NLSF, d)` matching `silk/NLSF2A.c`, `LPC_fit.c`, and `LPC_inv_pred_gain.c`.
   (def silk-nlsf2a-exact ((nlsf i64-vec) (d i64)) -> i64-vec
-    (silk-nlsf2a-exact-fast (st/silk-lsf-cos-q12) nlsf d)))
+    (silk-nlsf2a-exact-fast (st/silk-lsf-cos-q12) nlsf d))
+
+  ;; Fixed-Point Steps Shared by the SILK Decoder and the Encoder's Noise-Shaping Quantizer
+
+  ;; Zero-call exact signed 32-bit wrap from unboxed u64 (biased u32 mask: exact for negatives, zero BigInt/Wasm pull-in).
+  (defmacro wrap-s32-u64 (x)
+    `(let ((u# (u64-and (u64+ ,x 2147483648) 4294967295)))
+       (fx- (if (fixnump u#) u# 0) 2147483648)))
+
+  ;; Saturating signed 32-bit add (`silk_ADD_SAT32`).
+  (defmacro add-sat32 (a b)
+    `(let ((s# (fx+ ,a ,b)))
+       (cond ((fx> s# 2147483647) 2147483647) ((fx< s# -2147483648) -2147483648) (t s#))))
+
+  ;; Signed 32-bit left shift that saturates to the full range (`lshift-sat32` keeps the low `sh` bits zero).
+  (defmacro shl-sat32 (a sh)
+    `(let* ((a# ,a)
+            (sh# ,sh)
+            (hi# (fxshr 2147483647 sh#))
+            (lo# (fx- 0 (fxshr 2147483648 sh#))))
+       (cond ((fx> a# hi#) 2147483647) ((fx< a# lo#) -2147483648) (t (fxshl a# sh#)))))
+
+  ;; `silk_RSHIFT_ROUND` for `sh >= 2`.
+  (defmacro round-shr (a sh)
+    `(fxshr (fx+ (fxshr ,a (fx- ,sh 1)) 1) 1))
+
+  ;; Balanced u64 sum of the products `(buf[p - 1 - i] * a[i]) >> sh` over the 2 or 4 taps `i` of `is`.
+  (def- tap-sum (buf p a sh is)
+    (cond
+      ((null (cdr is))
+       (let ((prod `(u64* (i64-vec-ref ,buf (fx- ,p ,(fx+ (car is) 1))) (i64-vec-ref ,a ,(car is)))))
+         (if (fx= sh 0) prod `(u64-sar ,prod ,sh))))
+      ((null (cdr (cdr is)))
+       `(u64+ ,(tap-sum buf p a sh (list (car is))) ,(tap-sum buf p a sh (cdr is))))
+      (t
+       `(u64+ ,(tap-sum buf p a sh (list (car is) (nth 1 is))) ,(tap-sum buf p a sh (cdr (cdr is)))))))
+
+  ;; Unboxed u64 dot product `bias + sum((buf[p - 1 - i] * a[i]) >> sh)` for order `ord` in `{10, 16}`. The variables `buf`, `p`, `a`
+  ;; and `ord` are read many times, and `sh` is a literal. Inlining eliminates 320 calls/frame & breaks the serial add chain.
+  (defmacro tap-dot (buf p a ord sh bias)
+    `(let ((s10# (u64+ (u64+ ,(tap-sum buf p a sh '(0 1 2 3)) ,(tap-sum buf p a sh '(4 5 6 7)))
+                       (u64+ ,bias ,(tap-sum buf p a sh '(8 9))))))
+       (if (fx= ,ord 16)
+         (u64+ s10# (u64+ ,(tap-sum buf p a sh '(10 11 12 13)) ,(tap-sum buf p a sh '(14 15))))
+         s10#)))
+
+  ;; Unboxed 5-tap LTP prediction `2 + sum((buf[p - i] * b[off + i]) >> 16)`, wrapped to signed 32-bit.
+  (defmacro ltp-dot (buf p b off)
+    `(wrap-s32-u64
+       (u64+ (u64+ (u64+ 2 (u64-sar (u64* (i64-vec-ref ,buf ,p) (i64-vec-ref ,b ,off)) 16))
+                   (u64-sar (u64* (i64-vec-ref ,buf (fx- ,p 1)) (i64-vec-ref ,b (fx+ ,off 1))) 16))
+             (u64+ (u64-sar (u64* (i64-vec-ref ,buf (fx- ,p 2)) (i64-vec-ref ,b (fx+ ,off 2))) 16)
+                   (u64+ (u64-sar (u64* (i64-vec-ref ,buf (fx- ,p 3)) (i64-vec-ref ,b (fx+ ,off 3))) 16)
+                         (u64-sar (u64* (i64-vec-ref ,buf (fx- ,p 4)) (i64-vec-ref ,b (fx+ ,off 4))) 16))))))
+
+  ;; LPC analysis output at `src[p]`: 0 for the first `d` samples (`ix < d`), else the rounded and saturated Q12 residual.
+  (def- lpc-residual ((src &i64-vec) (a i64-vec) (p i64) (ix i64) (d i64)) -> i64
+    (if (or (fx< ix d) (fx< (i64-vec-len a) d))
+      0
+      (st/silk-sat16 (round-shr (wrap-s32-u64 (u64- (u64-shl (i64-vec-ref src p) 12) (tap-dot src p a d 0 0))) 12))))
+
+  ;; Run `silk_LPC_analysis_filter` from immutable `in[in-off..in-off+len)` into `buf[out-off..out-off+len)`.
+  (def lpc-analysis-into ((buf !i64-vec) (in i64-vec) (in-off i64) (a i64-vec) (ix i64) (len i64) (d i64) (out-off i64)) -> !i64-vec
+    (if (fx>= ix len)
+      buf
+      (let ((v (lpc-residual in a (fx+ in-off ix) ix d)))
+        (lpc-analysis-into (i64-vec-set buf (fx+ out-off ix) v) in in-off a (fx+ ix 1) len d out-off))))
+
+  ;; Run `silk_LPC_analysis_filter` from `buf[in-off..in-off+len)` into `buf[out-off..out-off+len)` in-place.
+  (def- lpc-analysis-self ((buf !i64-vec) (in-off i64) (a i64-vec) (ix i64) (len i64) (d i64) (out-off i64)) -> !i64-vec
+    (if (fx>= ix len)
+      buf
+      (let ((v (lpc-residual buf a (fx+ in-off ix) ix d)))
+        (lpc-analysis-self (i64-vec-set buf (fx+ out-off ix) v) in-off a (fx+ ix 1) len d out-off))))
+
+  ;; Scale `v[off..off+n)` by `g` via unboxed `u64` `silk_SMULWW`.
+  (def scale-smulww ((v !i64-vec) (off i64) (i i64) (n i64) (g i64)) -> !i64-vec
+    (if (fx>= i n)
+      v
+      (let* ((p (fx+ off i))
+             (x (u64-sar (u64-shl (i64-vec-ref v p) 32) 32))
+             (ug (u64-sar (u64-shl g 32) 32)))
+        (scale-smulww (i64-vec-set v p (wrap-s32-u64 (u64-sar (u64* ug x) 16))) off (fx+ i 1) n g))))
+
+  ;; Copy `buf[s-off..s-off+n)` into `buf[d-off..d-off+n)` in-place on unique `!i64-vec` (non-overlapping).
+  (def copy-self-i64 ((buf !i64-vec) (d-off i64) (s-off i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      buf
+      (let ((x (i64-vec-ref buf (fx+ s-off i))))
+        (copy-self-i64 (i64-vec-set buf (fx+ d-off i) x) d-off s-off (fx+ i 1) n))))
+
+  ;; Fill `buf[s-idx - 1 - i] = silk_SMULWB(inv-g, buf[raw-end - 1 - i])` in-place on unique `!i64-vec`.
+  (def- fill-sltp-self ((buf !i64-vec) (s-idx i64) (raw-end i64) (i i64) (cnt i64) (inv-g i64)) -> !i64-vec
+    (if (fx>= i cnt)
+      buf
+      (let ((v (st/silk-smulwb inv-g (i64-vec-ref buf (fx- (fx- raw-end i) 1)))))
+        (fill-sltp-self (i64-vec-set buf (fx- (fx- s-idx i) 1) v) s-idx raw-end (fx+ i 1) cnt inv-g))))
+
+  ;; Bring the last `lag + 2` LTP states before `buf[s-idx]` to the gain `gk` of voiced subframe `k`: whiten the past output again
+  ;; with `a` when `rewhite`, else rescale by `g-adj` (Q16). The past output is `out-buf`, then this frame's samples from
+  ;; `buf[xq-b]` on. `buf[raw-b..]` holds `ltp-m` whitened samples and then `ltp-m` samples of filter input as scratch space.
+  (def ltp-history ((buf !i64-vec) (out-buf i64-vec) (a i64-vec) (k i64) (slen i64) (ord i64) (ltp-m i64) (lag i64) (rewhite bool)
+                    (gk i64) (g-adj i64) (ltp-sc-q14 i64) (xq-b i64) (s-idx i64) (raw-b i64)) -> !i64-vec
+    (cond
+      (rewhite
+       (let* ((win-b (fx+ raw-b ltp-m))
+              (st-ix (imax 0 (fx- (fx- (fx- ltp-m lag) ord) 2)))
+              (win-len (fx- ltp-m st-ix))
+              (inv-g0 (silk-inv32-varq-exact gk 47))
+              (inv-g (if (fx= k 0) (fxshl (st/silk-smulwb inv-g0 ltp-sc-q14) 2) inv-g0))
+              ((ba !i64-vec)
+                (if (fx= k 2)
+                  (let* ((start (fx+ st-ix (fxshl slen 1)))
+                         (from-ob (imax 0 (fx- ltp-m start)))
+                         ((bw0 !i64-vec) (if (fx> from-ob 0) (copy-i64-slice buf win-b out-buf start 0 from-ob) buf))
+                         ((bw1 !i64-vec) (copy-self-i64 bw0 (fx+ win-b from-ob) (fx+ xq-b (imax 0 (fx- start ltp-m))) 0 (fx- win-len from-ob))))
+                    (lpc-analysis-self bw1 win-b a 0 win-len ord (fx+ raw-b st-ix)))
+                  (lpc-analysis-into buf out-buf (fx+ st-ix (fx* k slen)) a 0 win-len ord (fx+ raw-b st-ix)))))
+         (fill-sltp-self ba s-idx win-b 0 (fx+ lag 2) inv-g)))
+      ((not (fx= g-adj 65536)) (scale-smulww buf (fx- s-idx (fx+ lag 2)) 0 (fx+ lag 2) g-adj))
+      (t buf)))
+
+  ;; Unpack the 5 taps of LTP codebook entry `vq[vo..]` into Q14 `q14[bo..bo+4]`.
+  (def set-ltp-q14 ((q14 !i64-vec) (bo i64) (vq i64-vec) (vo i64)) -> !i64-vec
+    (let* (((q0 !i64-vec) (i64-vec-set q14 bo (fxshl (i64-vec-ref vq vo) 7)))
+           ((q1 !i64-vec) (i64-vec-set q0 (fx+ bo 1) (fxshl (i64-vec-ref vq (fx+ vo 1)) 7)))
+           ((q2 !i64-vec) (i64-vec-set q1 (fx+ bo 2) (fxshl (i64-vec-ref vq (fx+ vo 2)) 7)))
+           ((q3 !i64-vec) (i64-vec-set q2 (fx+ bo 3) (fxshl (i64-vec-ref vq (fx+ vo 3)) 7))))
+      (i64-vec-set q3 (fx+ bo 4) (fxshl (i64-vec-ref vq (fx+ vo 4)) 7))))
+
+  ;; Interpolate Q15 NLSFs `prev + ((coef * (cur - prev)) >> 2)`.
+  (def interp-nlsf ((prev i64-vec) (cur i64-vec) (coef i64) (i i64) (ord i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= i ord)
+      dst
+      (let ((p (i64-vec-ref prev i)))
+        (interp-nlsf prev cur coef (fx+ i 1) ord
+                     (i64-vec-set dst i (fx+ p (fxshr (fx* coef (fx- (i64-vec-ref cur i) p)) 2))))))))

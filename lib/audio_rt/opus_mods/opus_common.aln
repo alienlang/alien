@@ -1,0 +1,84 @@
+;;; audio_rt.opus_common -- Struct copies, hex ROM table decoders, and integer vector copies shared by the `audio_rt.opus_*`
+;;; modules. Pure (`--caps none --strict-types`).
+(module audio_rt.opus_common
+  (export copy-with hex->u8-vec hex->i8-vec hex->i16-vec copy-i64-slice clone-i64)
+
+  ;; Index in `s` right after its last slash at or before `i`, or 0.
+  (def- base-at (s i)
+    (cond ((fx< i 0) 0) ((fx= (byte s i) 47) (fx+ i 1)) (t (base-at s (fx- i 1)))))
+
+  ;; Name of symbol `x` without its module prefix.
+  (def- base-name (x) (let ((s (str x))) (sub s (base-at s (fx- (len s) 1)) (len s))))
+
+  ;; The pair of `changes` for accessor name `acc` (`<name>-<field>`), or nil.
+  (def- change-of (acc name changes)
+    (cond ((null changes) nil)
+          ((equal (cat name "-" (base-name (car (car changes)))) acc) (car changes))
+          (t (change-of acc name (cdr changes)))))
+
+  ;; Constructor arguments of `copy-with`: the new value of each changed field, else its accessor applied to `x`.
+  (def- field-args (name accs x changes)
+    (if (null accs)
+      nil
+      (let ((c (change-of (base-name (car accs)) name changes)))
+        (cons (if c (car (cdr c)) (list (car accs) x)) (field-args name (cdr accs) x changes)))))
+
+  ;; True when the unqualified accessor name `name` occurs in `accs`.
+  (def- has-accessor (name accs)
+    (cond ((null accs) nil)
+          ((equal name (base-name (car accs))) t)
+          (t (has-accessor name (cdr accs)))))
+
+  ;; Reject unknown and repeated fields before generating the constructor call.
+  (def- validate-changes (name accs changes)
+    (if (null changes)
+      nil
+      (let* ((field (base-name (car (car changes))))
+             (acc (cat name "-" field)))
+        (cond
+          ((not (has-accessor acc accs)) (error (cat "copy-with: unknown field " field)))
+          ((change-of acc name (cdr changes)) (error (cat "copy-with: duplicate field " field)))
+          (t (validate-changes name accs (cdr changes)))))))
+
+  ;; Copy struct variable `x` through constructor `make` and all accessors `accs` in field order, replacing the fields in
+  ;; the `(field value)` pairs `changes`. A module wraps this in one macro per struct.
+  (defmacro copy-with (make accs x &rest changes)
+    (let* ((m (base-name make))
+           (name (sub m 5 (len m))))
+      (validate-changes name accs changes)
+      (cons make (field-args name accs x changes))))
+
+  ;; Read `w` lowercase hex digits of `s` from `p` on.
+  (def- hex-at ((s str) (p i64) (w i64) (acc i64)) -> i64
+    (if (fx<= w 0)
+      acc
+      (let ((b (byte s p)))
+        (hex-at s (fx+ p 1) (fx- w 1) (fxor (fxshl acc 4) (fx- b (if (fx<= b 57) 48 87)))))))
+
+  ;; Decode `dst[i..n)` from `w` hex digits each. `half` is half the value range of signed values, or 0.
+  (def- hex-loop ((s str) (w i64) (half i64) (i i64) (n i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= i n)
+      dst
+      (hex-loop s w half (fx+ i 1) n (i64-vec-set dst i (fx- (fxxor (hex-at s (fx* i w) w 0) half) half)))))
+
+  ;; Decode lowercase hex string `s` into an `i64-vec` of unsigned 8-bit values.
+  (def hex->u8-vec ((s str)) -> i64-vec
+    (let ((n (fxshr (len s) 1))) (hex-loop s 2 0 0 n (i64-vec-make n 0))))
+
+  ;; Decode lowercase hex string `s` into an `i64-vec` of signed 8-bit values.
+  (def hex->i8-vec ((s str)) -> i64-vec
+    (let ((n (fxshr (len s) 1))) (hex-loop s 2 128 0 n (i64-vec-make n 0))))
+
+  ;; Decode lowercase hex string `s` into an `i64-vec` of big-endian signed 16-bit values.
+  (def hex->i16-vec ((s str)) -> i64-vec
+    (let ((n (fxshr (len s) 2))) (hex-loop s 4 32768 0 n (i64-vec-make n 0))))
+
+  ;; Copy `src[s-off..s-off+n)` into `dst[d-off..d-off+n)` (`i` counts from 0).
+  (def copy-i64-slice ((dst !i64-vec) (d-off i64) (src i64-vec) (s-off i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      dst
+      (copy-i64-slice (i64-vec-set dst (fx+ d-off i) (i64-vec-ref src (fx+ s-off i))) d-off src s-off (fx+ i 1) n)))
+
+  ;; Copy `src[0..n)` into a fresh unique vector.
+  (def clone-i64 ((src i64-vec) (n i64)) -> !i64-vec
+    (copy-i64-slice (i64-vec-make n 0) 0 src 0 0 n)))

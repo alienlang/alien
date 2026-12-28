@@ -2,18 +2,14 @@
 ;;; for `audio_rt.opus_celt_dec` and `audio_rt.opus_celt_enc`. Pure (`--caps none --strict-types`).
 (module audio_rt.celt_common
   (export
-    copy-f64-slice build-thresh-trim alloc-bsearch-row build-bits12
+    copy-f64-slice slice-f64 clone-f64 sanitize-pcm build-thresh-trim alloc-bsearch-row build-bits12
     interp-bisect interp-fill distrib-left split-fine-pvq
     compute-qn fit-pulses-budget celt-exp2 celt-log2
-    alloc-pre-skip alloc-post-skip theta-delta)
+    alloc-pre-skip skip-band-bits alloc-post-skip theta-delta transient-delta)
 
   (import audio_rt.opus_celt_tables :as ct)
-
-  ;; Minimum of two fixnums.
-  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
-
-  ;; Maximum of two fixnums.
-  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  (import audio_rt.opus_common :only (clone-i64))
+  (import common_util :only (imin imax))
 
   ;; Scalar tail for `copy-f64-slice`.
   (def- copy-f64-tail ((dst !f64-vec) (d-off i64) (src f64-vec) (s-off i64) (i i64) (n i64)) -> !f64-vec
@@ -30,6 +26,22 @@
              ((d0 !f64-vec) (f64-vec-set dst di (f64-vec-ref src si))))
         (copy-f64-slice (f64-vec-set d0 (fx+ di 1) (f64-vec-ref src (fx+ si 1)))
                         d-off src s-off (fx+ i 2) n))))
+
+  ;; Copy `src[off .. off + n)` into a fresh unique vector.
+  (def slice-f64 ((src f64-vec) (off i64) (n i64)) -> !f64-vec
+    (copy-f64-slice (f64-vec-make n 0.0) 0 src off 0 n))
+
+  ;; Copy `src[i..n)` into `dst` one element at a time, which beats `copy-f64-slice` on the short vectors of most bands.
+  (def clone-f64 ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (clone-f64 src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Sanitize PCM sample: maps NaN to 0.0 and clamps Inf/extreme magnitudes to [-1e4, 1e4].
+  (def sanitize-pcm ((x f64)) -> f64
+    (cond
+      ((not (f64= x x)) 0.0)
+      ((f64< x -10000.0) -10000.0)
+      ((f64> x 10000.0) 10000.0)
+      (t x)))
 
   ;; Build `thresh` and `trim_offset` vectors for `clt_compute_allocation`.
   (def build-thresh-trim ((j i64) (end i64) (eb i64-vec) (ch i64) (lm i64) (trim i64)
@@ -121,15 +133,19 @@
              (tmp2 (imin tmp1 (i64-vec-ref cap j))))
         (interp-fill (fx- j 1) start lo b1 b2 th cap fl ndone (i64-vec-set bits j tmp2) (fx+ psum tmp2)))))
 
-  ;; Distribute remaining `left` bits across `[start, coded-bands)`.
-  (def distrib-left ((j i64) (cb i64) (eb i64-vec) (per i64) (left i64) (bits !i64-vec)) -> i64-vec
+  ;; Distribute remaining `left` bits while retaining ownership of the scratch buffer.
+  (def- distrib-left-into ((j i64) (cb i64) (eb i64-vec) (per i64) (left i64) (bits !i64-vec)) -> !i64-vec
     (if (fx>= j cb)
       bits
       (let* ((bw (fx- (i64-vec-ref eb (fx+ j 1)) (i64-vec-ref eb j)))
              (add2 (imin left bw))
              (cur (i64-vec-ref bits j)))
-        (distrib-left (fx+ j 1) cb eb per (fx- left add2)
-                      (i64-vec-set bits j (fx+ cur (fx+ (fx* per bw) add2)))))))
+        (distrib-left-into (fx+ j 1) cb eb per (fx- left add2)
+                           (i64-vec-set bits j (fx+ cur (fx+ (fx* per bw) add2)))))))
+
+  ;; Distribute remaining `left` bits across `[start, coded-bands)`.
+  (def distrib-left ((j i64) (cb i64) (eb i64-vec) (per i64) (left i64) (bits !i64-vec)) -> i64-vec
+    (distrib-left-into j cb eb per left bits))
 
   ;; Split `bits[start..end)` into `pulses`, `ebits`, `fine_priority`, and final `balance`.
   (def split-fine-pvq ((j i64) (cb i64) (end i64) (eb i64-vec) (logn i64-vec) (cap i64-vec)
@@ -297,9 +313,17 @@
               (bind (bits0 psum0) (interp-fill (fx- end 1) start ilo b1 b2 th cap fl nil (i64-vec-make 21 0) 0)
                 (values skip-rsv int-rsv ds-rsv tot3 th skip-st bits0 psum0))))))))
 
-  ;; Clone `src[0..n)` into a fresh mutable `!i64-vec`.
-  (def- copy-i64 ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) dst (copy-i64 src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
+  ;; Bits that band `cb - 1` would get if the skip loop stopped at `cb`, and whether its skip decision is coded in the stream.
+  (def skip-band-bits ((cb i64) (start i64) (eb i64-vec) (th i64-vec) (fl i64) (total i64) (psum i64) (bits &i64-vec))
+    -> (values i64 bool)
+    (let* ((j (fx- cb 1))
+           (left0 (fx- total psum))
+           (span (fx- (i64-vec-ref eb cb) (i64-vec-ref eb start)))
+           (per (fx/ left0 span))
+           (rem (imax (fx- (fx- left0 (fx* span per)) (fx- (i64-vec-ref eb j) (i64-vec-ref eb start))) 0))
+           (bw (fx- (i64-vec-ref eb cb) (i64-vec-ref eb j)))
+           (bb (fx+ (fx+ (i64-vec-ref bits j) (fx* per bw)) rem)))
+      (values bb (fx>= bb (imax (i64-vec-ref th j) (fx+ fl 8))))))
 
   ;; Shared post-skip phase of `clt_compute_allocation`: distribute leftover bits and split into pulses/ebits/fprio.
   (def alloc-post-skip ((eb i64-vec) (logn i64-vec) (cap i64-vec) (start i64) (cb i64) (end i64)
@@ -309,8 +333,8 @@
            (span (fx- (i64-vec-ref eb cb) (i64-vec-ref eb start)))
            (per (fx/ left0 span))
            (left1 (fx- left0 (fx* span per)))
-           ((bits2 !i64-vec) (copy-i64 bits1 (i64-vec-make 21 0) 0 21))
-           ((bits3 !i64-vec) (copy-i64 (distrib-left start cb eb per left1 bits2) (i64-vec-make 21 0) 0 21)))
+           ((bits2 !i64-vec) (clone-i64 bits1 21))
+           ((bits3 !i64-vec) (distrib-left-into start cb eb per left1 bits2)))
       (split-fine-pvq start cb end eb logn cap ch (if (fx> ch 1) 1 0) lm dual-st intens 0
                       bits3 (i64-vec-make 21 0) (i64-vec-make 21 0))))
 
@@ -322,4 +346,12 @@
       (t (let* ((imid (ct/celt-bitexact-cos itheta))
                 (iside (ct/celt-bitexact-cos (fx- 16384 itheta)))
                 (delta (ct/celt-frac-mul16 (fxshl (fx- n 1) 7) (ct/celt-bitexact-log2tan iside imid))))
-           (values imid iside delta))))))
+           (values imid iside delta)))))
+
+  ;; Adjust the split `delta` of a partition with several short blocks (`b0 > 1`) for its transient energy (`nh` bins per half at
+  ;; split level `lm`).
+  (def transient-delta ((delta i64) (itheta i64) (b0 i64) (nh i64) (lm i64)) -> i64
+    (cond
+      ((or (fx<= b0 1) (fx= (fxand itheta 16383) 0)) delta)
+      ((fx> itheta 8192) (fx- delta (fxshr delta (fx- 4 lm))))
+      (t (imin 0 (fx+ delta (fxshr (fxshl nh 3) (fx- 5 lm))))))))
