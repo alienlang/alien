@@ -1,0 +1,46 @@
+;;; Build and run the tagged-pointer ABI probe with the native leaves and freestanding Linux startup.
+(module runtime.tagged_heap
+  (import sh :as sh)
+  (import mlm_fixture_lib :as fx)
+  (import mlm_test_common :as tc)
+  (import common.mlm_native_builds :as nb)
+  (export run)
+
+  ;; Link only the leaves exercised by the probe, using the shared AArch64 object builders.
+  (def- objects ((src str) (mem str) (io str) (dir str)) -> (list str) (!io !fs-ro !exec)
+    (let* ((tgt "aarch64-linux") (main (cat dir "/tagged-main.o"))
+           (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
+                                "--caps" "ffi,io,fs" "--target" tgt "--file" src "--out-obj" main) "")))
+      (if (not (fx= (at r 0) 0))
+        (error (cat "tagged heap driver: " (at r 1) (at r 2)))
+        (append (list main (tc/validators-obj tgt dir))
+                (tc/nolibc-objs mem io dir)
+                (tc/metal-objs "ext/ml_mobile/ampk_metal_meta_s.als" tgt dir)
+                (list (tc/wt-obj "whisper" tgt dir) (tc/wt-obj "xxh64" tgt dir) (tc/wt-obj "tok" tgt dir))
+                (compile-leaves (list "open/ampk_open_layout_s" "ampk_sample_s" "ampk_scalar_s"
+                                      "neon/ampk_neon_fp_s" "metal/ampk_metal_apple_e3_s") tgt dir)))))
+
+  ;; The portable E3 object contains only the footprint check. Build the Apple E3 view leaf as ELF for the probe.
+  (def- compile-leaves ((names (list str)) (tgt str) (dir str)) -> (list str) (!io !fs-ro !exec)
+    (if (null names) nil
+      (let* ((name (car names)) (out (cat dir "/" (sh/basename name) ".o"))
+             (r (nb/build-direct-leaf (cat "ext/ml_mobile/" name ".als") tgt out
+                                     (not (member name (list "open/ampk_open_layout_s" "metal/ampk_metal_apple_e3_s"))))))
+        (if (fx= (at r 0) 0) (cons out (compile-leaves (cdr names) tgt dir))
+          (error (cat "tagged heap leaf " name ": " (at r 1) (at r 2)))))))
+
+  ;; QEMU's AArch64 userspace loads ignore the top byte. Keep the check in the fast runtime suite.
+  (def run ((src str) (mem str) (io str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((q (sh/find-qemu-aarch64)) (ld (tc/find-lld)) (cl (sh/which "clang")))
+      (if (not (and q ld cl))
+        (tc/skip "AArch64 0xb4 tagged heap: clang, ld.lld or qemu-aarch64 unavailable")
+        (let* ((_ (sh/mkdir-p dir))
+               (bin (cat dir "/tagged-heap")) (pkg (cat dir "/tagged.ampk"))
+               (_0 (write-file pkg (fx/base-package)))
+               (c (sh/exec-cmd (append (list ld "-static" "--gc-sections" "-o" bin) (objects src mem io dir)) ""))
+               (r (if (fx= (at c 0) 0) (sh/exec-cmd (list q "-cpu" "max" bin pkg) "") c)))
+          (if (and (fx= (at r 0) 0) (equal (at r 1)
+                       "[PASS] AArch64 0xb4 tagged heap: validators, layout, Whisper, XXH64, sampler, tokenizer, Metal META/E3, scalar/NEON\n"))
+            (progn (print (at r 1)) 0)
+            (progn (print-err (cat "[FAIL] AArch64 0xb4 tagged heap (exit " (str (at r 0)) "): "
+                                   (at r 1) (at r 2))) 1)))))))
