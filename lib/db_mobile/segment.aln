@@ -233,10 +233,6 @@
   (def- read-u16 ((raw str) (off i64)) -> i64
     (bytes-u16-at raw off))
 
-  ;; Push a 16-bit LE integer into sb.
-  (defmacro push-u16! (sb v)
-    `(strbuf-push-u16! ,sb ,v))
-
   ;; Push n zero bytes into sb (28 B/iter unrolled via strbuf-push-u56!).
   (def push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
     (cond
@@ -345,7 +341,7 @@
     (if (not (fx= (len slot) (ADMN-SLOT-BYTES))) (res/Err (SegBadLength)) (admn-slot-header-at slot 0)))
 
   ;; Validate local structure entries for encoding or decoding (unique positive IDs, def-version >= 1, kind 1..3).
-  (def check-structs ((xs (list StructEntry)) (seen (map i64 bool))) -> (? SegErr)
+  (def check-structs ((xs (list StructEntry)) (seen (!map i64 bool))) -> (? SegErr)
     (if (null xs)
       nil
       (let* ((e (car xs))
@@ -359,7 +355,7 @@
 
   ;; Validate segment entries (valid kind/filename/version-aware length cap/crc/cut <= manifest-cut/owner, unique
   ;; filenames, genesis.adms present; ADMS v2 67,113,060 B cap gated strictly on feat-flags bit 0 && SEG-KIND-ROWS).
-  (def- check-segs ((xs (list SegEntry)) (manifest-cut i64) (feat-flags i64) (seen (map str bool))
+  (def- check-segs ((xs (list SegEntry)) (manifest-cut i64) (feat-flags i64) (seen (!map str bool))
                     (has-gen bool) (has-rows bool)) -> (? SegErr)
     (if (null xs)
       (cond
@@ -447,7 +443,7 @@
              ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb (structentry-id e)) (structentry-def-version e)))
              ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s1 (structentry-kind e))
                                               (if (structentry-available e) 1 0))))
-        (push-structs! (push-u16! s2 0) (cdr xs)))))
+        (push-structs! (strbuf-push-u16! s2 0) (cdr xs)))))
 
   ;; Push segment entries into sb (72 bytes each).
   (def push-segs! ((sb !strbuf) (xs (list SegEntry))) -> !strbuf
@@ -457,8 +453,8 @@
              (nm (segentry-name e))
              (nlen (len nm))
              ((s1 !strbuf) (push-zeros! (strbuf-push-byte! sb (segentry-kind e)) 3))
-             ((s2 !strbuf) (push-zeros! (strbuf-push-str! (push-u16! s1 nlen) nm) (fx- 32 nlen)))
-             ((s3 !strbuf) (strbuf-push-u64! (push-u16! s2 0) (segentry-length e)))
+             ((s2 !strbuf) (push-zeros! (strbuf-push-str! (strbuf-push-u16! s1 nlen) nm) (fx- 32 nlen)))
+             ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u16! s2 0) (segentry-length e)))
              ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 (segentry-crc32c e)) 0))
              ((s5 !strbuf) (strbuf-push-u64! s4 (segentry-cut-lsn e)))
              ((s6 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s5 (segentry-owner-id e)) (segentry-def-version e))))
@@ -474,7 +470,7 @@
              ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u64! sb (logentry-seq e)) (logentry-salt e)))
              ((s2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! s1 (logentry-first-lsn e))
                                              (logentry-replay-end-lsn e)))
-             ((s3 !strbuf) (push-zeros! (strbuf-push-str! (push-u16! s2 nlen) nm) (fx- 30 nlen))))
+             ((s3 !strbuf) (push-zeros! (strbuf-push-str! (strbuf-push-u16! s2 nlen) nm) (fx- 30 nlen))))
         (push-logs! s3 (cdr xs)))))
 
   ;; Append n >= 0 zero bytes: bulk-copy a non-empty zero chunk, then word-fill the sub-chunk tail.
@@ -497,7 +493,7 @@
                (pad (fx- (fx- (ADMN-SLOT-BYTES) 4) used))
                ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (ADMN-SLOT-BYTES)) "ADMN") (ADMN-VERSION)))
                ((s1 !strbuf)
-                (push-u16! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u64! s0 (manifest-generation m))
+                (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u64! s0 (manifest-generation m))
                                                                  (manifest-dur-mode m))
                                               (manifest-dur-class m))
                            (manifest-feat-flags m)))
@@ -507,7 +503,7 @@
                ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! s2 (manifest-cut-lsn m))
                                                                  (manifest-durable-frontier m))
                                                (manifest-active-log-seq m)))
-               ((s4 !strbuf) (push-u16! (push-u16! (push-u16! (push-u16! s3 ns) ng) nl) 0))
+               ((s4 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! s3 ns) ng) nl) 0))
                ((s5 !strbuf) (push-zero-run! (push-logs! (push-segs! (push-structs! s4 (manifest-structs m))
                                                                      (manifest-segs m))
                                                          (manifest-logs m))
@@ -627,26 +623,27 @@
     (let ((fl (read-u16 slot 18)))
       (and (not (fx= (fxand fl 1) 0)) (not (fx= (fxand fl 14) 0)))))
 
-  ;; Select the current manifest slot from (slot0, slot1) using the shared admn-structurally-valid-p predicate
+  ;; Header of a structurally valid slot, or nil.
+  (def- valid-header ((slot str)) -> (? SlotHeader)
+    (match (admn-slot-header slot) ((res/Ok h) h) (_ nil)))
+
+  ;; Select the current manifest slot from (slot0, slot1) using the shared admn-structurally-valid-p rules
   ;; (storage design section 3.2 and parent section 6.7): highest generation wins; equal generation with differing
   ;; bytes fails closed with SegSlotConflict; mixed sealed/plaintext slot pairs fail closed with SegBadPadding.
+  ;; Each slot is checksummed once: a valid slot has generation >= 1, so generation 0 stands for an invalid one.
   (def admn-select ((slot0 str) (slot1 str)) -> (res/Result SlotPick SegErr)
-    (let ((v0 (admn-structurally-valid-p slot0))
-          (v1 (admn-structurally-valid-p slot1)))
+    (let* ((h0 (valid-header slot0)) (h1 (valid-header slot1))
+           (g0 (if (null h0) 0 (slotheader-generation h0))) (g1 (if (null h1) 0 (slotheader-generation h1))))
       (cond
-        ((and (not v0) (not v1)) (res/Err (SegNoValidSlot)))
-        ((or (and v0 (admn-slot-sealed-p slot0)) (and v1 (admn-slot-sealed-p slot1))) (res/Err (SegBadPadding)))
+        ((or (and (fx> g0 0) (admn-slot-sealed-p slot0)) (and (fx> g1 0) (admn-slot-sealed-p slot1)))
+         (res/Err (SegBadPadding)))
+        ((and (fx= g0 g1) (fx> g0 0) (not (equal slot0 slot1))) (res/Err (SegSlotConflict)))
         (t
-         (let ((pick (cond
-                       ((not v1) 0)
-                       ((not v0) 1)
-                       (t (let ((g0 (read-u60 slot0 8)) (g1 (read-u60 slot1 8)))
-                            (cond ((fx> g0 g1) 0) ((fx> g1 g0) 1) ((equal slot0 slot1) 0) (t -1)))))))
-           (if (fx< pick 0)
-             (res/Err (SegSlotConflict))
-             (match (admn-decode (if (fx= pick 0) slot0 slot1))
-               ((res/Err e) (res/Err e))
-               ((res/Ok m) (res/Ok (make-slotpick pick m))))))))))
+         (let* ((second? (fx> g1 g0)) (hdr (if second? h1 h0)))
+           (if (null hdr) (res/Err (SegNoValidSlot))
+             (match (admn-decode-body (if second? slot1 slot0) 0 hdr nil)
+               ((res/Err e) (seg-err e))
+               ((res/Ok m) (res/Ok (make-slotpick (if second? 1 0) m))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; ADMS v1 Segment Envelope (80-byte header + payload + 4-byte CRC32C)
