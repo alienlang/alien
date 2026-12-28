@@ -1,0 +1,19 @@
+;;; Winsock ABI boundary for the native loopback peer.
+
+(extern-c native-socket "socket" ((family i32) (kind i32) (proto i32)) -> i64)
+(extern-c native-close "closesocket" ((fd i64)) -> i32)
+(extern-c winsock-start "WSAStartup" ((version u32) (data c-ptr)) -> i32)
+(extern-c winsock-stop "WSACleanup" () -> i32)
+
+;; Winsock uses Windows socket constants, millisecond timeouts, and two u16s for linger.
+(def- native-windows-p () -> bool t)
+
+;; Hold a separate Winsock reference for the peer's sockets.
+(def- native-start () -> bool !ffi
+  (let* ((data (ffi-alloc-buf 408)) (rc (winsock-start 514 data)))
+    (ffi-free-buf data 408)
+    (fx= rc 0)))
+
+;; Release the peer's Winsock reference after all native sockets closed.
+(def- native-stop () -> bool !ffi
+  (fx= (winsock-stop) 0))

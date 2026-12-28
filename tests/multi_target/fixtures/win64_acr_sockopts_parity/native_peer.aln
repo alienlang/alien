@@ -1,0 +1,228 @@
+;;; Stock Alien peer for native socket controls absent from the public ACR API.
+;;; Built on both platforms so the Win64 arm actually calls Winsock under Wine.
+
+(extern-c native-bind "bind" ((fd i64) (addr c-ptr) (size i32)) -> i32)
+(extern-c native-connect "connect" ((fd i64) (addr c-ptr) (size i32)) -> i32)
+(extern-c native-name "getsockname" ((fd i64) (addr c-ptr) (size c-ptr)) -> i32)
+(extern-c native-peer "getpeername" ((fd i64) (addr c-ptr) (size c-ptr)) -> i32)
+(extern-c native-setopt "setsockopt" ((fd i64) (level i32) (opt i32) (value c-ptr) (size i32)) -> i32)
+(extern-c native-getopt "getsockopt" ((fd i64) (level i32) (opt i32) (value c-ptr) (size c-ptr)) -> i32)
+(extern-c native-send "send" ((fd i64) (data c-ptr) (size i32) (flags i32)) -> i32)
+(extern-c native-recv "recv" ((fd i64) (data c-ptr) (size i32) (flags i32)) -> i32)
+
+;; Name the failed assertion in the fixture transcript.
+(def- check ((label str) ok) -> bool
+  (if ok t (error (cat "ACR socket parity: " label))))
+
+;; Select the native AF_INET or AF_INET6 value.
+(def- af ((v6 bool)) -> i64
+  (if v6 (if (native-windows-p) 23 10) 2))
+
+;; Select a POSIX or Winsock socket-level constant.
+(def- platform-option ((linux i64) (windows i64)) -> i64
+  (if (native-windows-p) windows linux))
+
+;; SOL_SOCKET differs between Linux and Winsock.
+(def- sol-socket () -> i64
+  (platform-option 1 65535))
+
+;; Encode a loopback sockaddr with a network-order port.
+(def- sockaddr ((v6 bool) (port i64)) -> i64 !ffi
+  (let ((buf (ffi-alloc-buf 32)))
+    (ffi-write-i64 buf 0 0)
+    (ffi-write-i64 buf 8 0)
+    (ffi-write-i64 buf 16 0)
+    (ffi-write-i64 buf 24 0)
+    (ffi-write-u8 buf 0 (af v6))
+    (ffi-write-u8 buf 2 (fxshr port 8))
+    (ffi-write-u8 buf 3 (fxand port 255))
+    (if v6 (ffi-write-u8 buf 23 1)
+      (progn (ffi-write-u8 buf 4 127) (ffi-write-u8 buf 7 1)))
+    buf))
+
+;; Socket address length, excluding unrelated bytes in backing storage.
+(def- sockaddr-len ((v6 bool)) -> i64
+  (if v6 28 16))
+
+;; Bind or connect the raw peer using the same family and address as ACR.
+(def- native-address ((fd i64) (v6 bool) (port i64) (bind-p bool)) -> i64 !ffi
+  (let* ((addr (sockaddr v6 port))
+         (rc (if bind-p (native-bind fd addr (sockaddr-len v6)) (native-connect fd addr (sockaddr-len v6)))))
+    (ffi-free-buf addr 32)
+    rc))
+
+;; Read a native local or remote address and verify its family and loopback bytes.
+(def- named-port ((fd i64) (v6 bool) (peer bool)) -> i64 !ffi
+  (let* ((addr (ffi-alloc-buf 32)) (size (ffi-alloc-buf 4)) (expected (sockaddr v6 0))
+         (_ (ffi-write-i32 size 0 32)) (n (sockaddr-len v6))
+         (rc (if peer (native-peer fd addr size) (native-name fd addr size)))
+         (port (fx+ (fx* (ffi-read-u8 addr 2) 256) (ffi-read-u8 addr 3))))
+    (check (if peer "native getpeername" "native getsockname")
+      (and (fx= rc 0) (fx= (ffi-read-i32 size 0) n) (fx> port 0)
+        (equal (ffi-read-str addr 2) (ffi-read-str expected 2))
+        (equal (ffi-read-str (fx+ addr 4) (fx- n 4)) (ffi-read-str (fx+ expected 4) (fx- n 4)))))
+    (ffi-free-buf expected 32)
+    (ffi-free-buf size 4)
+    (ffi-free-buf addr 32)
+    port))
+
+;; Open a native TCP or UDP socket and bound its blocking receive calls.
+(def- native-open ((v6 bool) (udp bool) (timeout-secs i64)) -> i64 !ffi
+  (let* ((fd (native-socket (af v6) (if udp 2 1) (if udp 17 6)))
+         (buf (ffi-alloc-buf 16)) (size (if (native-windows-p) 4 16)))
+    (check "native socket" (fx>= fd 0))
+    (ffi-write-i64 buf 0 (platform-option timeout-secs (fx* timeout-secs 1000)))
+    (ffi-write-i64 buf 8 0)
+    (check "native receive timeout"
+      (fx= (native-setopt fd (sol-socket) (platform-option 20 4102) buf size) 0))
+    (ffi-free-buf buf 16)
+    fd))
+
+;; Write an integer socket option and require the OS to accept it.
+(def- set-option ((fd i64) (level i64) (op i64) (value i64)) -> bool !ffi
+  (let ((buf (ffi-alloc-buf 4)))
+    (ffi-write-i32 buf 0 value)
+    (let ((rc (native-setopt fd level op buf 4)))
+      (ffi-free-buf buf 4)
+      (check (cat "setsockopt " (str op)) (fx= rc 0)))))
+
+;; Wine can return a one-byte boolean. Buffer options must return full integers.
+(def- read-option ((fd i64) (level i64) (op i64) (boolean bool)) -> i64 !ffi
+  (let ((buf (ffi-alloc-buf 4)) (size (ffi-alloc-buf 4)))
+    (ffi-write-i32 size 0 4)
+    (let* ((rc (native-getopt fd level op buf size)) (actual (ffi-read-i32 size 0)))
+      (check (cat "getsockopt " (str op) " rc=" (str rc) " size=" (str actual))
+        (and (fx= rc 0) (or (fx= actual 4) (and (native-windows-p) boolean (fx= actual 1)))))
+      (let ((value (if (fx= actual 1) (ffi-read-u8 buf 0) (ffi-read-i32 buf 0))))
+        (ffi-free-buf size 4)
+        (ffi-free-buf buf 4)
+        value))))
+
+;; Toggle each boolean both ways so defaults cannot satisfy the assertion.
+(def- toggle-option ((fd i64) (level i64) (op i64)) -> bool !ffi
+  (set-option fd level op 1)
+  (check (cat "option enabled " (str op)) (not (fx= (read-option fd level op t) 0)))
+  (set-option fd level op 0)
+  (check (cat "option disabled " (str op)) (fx= (read-option fd level op t) 0)))
+
+;; Linux counts bookkeeping by doubling its buffer values. Check both values with a consistent scale.
+(def- resize-buffer ((fd i64) (op i64)) -> bool !ffi
+  (let ((level (sol-socket)))
+    (set-option fd level op 16384)
+    (let ((smaller (read-option fd level op nil)))
+      (set-option fd level op 32768)
+      (let ((bigger (read-option fd level op nil)))
+        (check (cat "buffer round trip " (str op))
+          (and (or (fx= smaller 16384) (fx= smaller 32768)) (fx= bigger (fx* smaller 2))))))))
+
+;; Request a zero-linger abort. Winsock uses two u16 fields where Linux uses two ints.
+(def- set-abort ((fd i64)) -> bool !ffi
+  (let ((buf (ffi-alloc-buf 8)) (size (if (native-windows-p) 4 8)))
+    (ffi-write-i64 buf 0 1)
+    (let ((rc (native-setopt fd (sol-socket) (platform-option 13 128) buf size)))
+      (ffi-free-buf buf 8)
+      (check "SO_LINGER abort" (fx= rc 0)))))
+
+;; Receive exactly the requested number of control bytes from a stream.
+(def- receive-exact ((fd i64) (left i64) (acc (list str))) -> str !ffi
+  (if (fx= left 0) (bytes-concat (reverse acc))
+    (let* ((buf (ffi-alloc-buf left)) (n (native-recv fd buf left 0)))
+      (check "native control read" (fx> n 0))
+      (let ((data (ffi-read-str buf n)))
+        (ffi-free-buf buf left)
+        (receive-exact fd (fx- left n) (cons data acc))))))
+
+;; Send the whole control frame even if the OS accepts a short stream write.
+(def- send-control ((fd i64) (data str)) -> bool !ffi
+  (let* ((size (len data)) (buf (ffi-alloc-buf size))
+         (_ (ffi-write-bytes buf size data)) (n (native-send fd buf size 0)))
+    (ffi-free-buf buf size)
+    (check "native control write" (fx> n 0))
+    (or (fx= n size) (send-control fd (sub data n size)))))
+
+;; Write a port as five decimal digits, independent of host byte order.
+(def- send-port ((fd i64) (port i64)) -> bool !ffi
+  (let ((digits (str port)))
+    (send-control fd (cat (sub "00000" (len digits) 5) digits))))
+
+;; Read a fixed-width port from the control stream.
+(def- receive-port ((fd i64)) -> i64 !ffi
+  (let ((port (int (receive-exact fd 5 nil))))
+    (check "native control port" (and (fx> port 0) (fx<= port 65535)))
+    port))
+
+;; Check the kernel's native address and option round trips on a TCP connection to ACR.
+(def- names-and-options ((ctl i64) (v6 bool)) -> bool !ffi
+  (let* ((port (receive-port ctl)) (fd (native-open v6 nil 5)) (reuse (platform-option 2 4)))
+    (toggle-option fd (sol-socket) reuse)
+    (set-option fd (sol-socket) reuse 1)
+    (check "SO_REUSEADDR cannot take a live ACR listener port" (not (fx= (native-address fd v6 port t) 0)))
+    (check "native bind port zero" (fx= (native-address fd v6 0 t) 0))
+    (let ((local (named-port fd v6 nil)))
+      (check "native connect to ACR bound port" (fx= (native-address fd v6 port nil) 0))
+      (check "native source port stays bound" (fx= (named-port fd v6 nil) local))
+      (check "native peer port matches ACR listener" (fx= (named-port fd v6 t) port))
+      (toggle-option fd 6 1)
+      (toggle-option fd (sol-socket) (platform-option 9 8))
+      (resize-buffer fd (platform-option 8 4098))
+      (resize-buffer fd (platform-option 7 4097))
+      (send-port ctl local)
+      (check "native peer close" (fx= (native-close fd) 0)))))
+
+;; Verify the TCP byte is queued without removing it from the receive buffer.
+(def- peek-unread ((fd i64)) -> bool !ffi
+  (let* ((buf (ffi-alloc-buf 1)) (n (native-recv fd buf 1 2)))
+    (check "peer has unread data (MSG_PEEK)" (and (fx= n 1) (fx= (ffi-read-u8 buf 0) 114)))
+    (ffi-free-buf buf 1)
+    t))
+
+;; Alternate explicit zero-linger aborts and closes with data left queued.
+(def- resets ((ctl i64) (v6 bool) (port i64) (i i64)) -> bool !ffi
+  (if (fx= i 100) t
+    (let ((fd (native-open v6 nil 5)))
+      (check "reset peer connect" (fx= (native-address fd v6 port nil) 0))
+      (check "reset peer is accepted" (equal (receive-exact ctl 1 nil) "r"))
+      (if (fx= (fxand i 1) 0) (set-abort fd) (peek-unread fd))
+      (check "reset peer close" (fx= (native-close fd) 0))
+      (send-control ctl "R")
+      (resets ctl v6 port (fx+ i 1)))))
+
+;; Read or write a connected native UDP packet. The fixture sends three bytes each way.
+(def- native-udp-payload ((fd i64) (out bool)) -> bool !ffi
+  (let ((buf (ffi-alloc-buf 16)))
+    (if out (ffi-write-bytes buf 3 "udp") nil)
+    (let ((n (if out (native-send fd buf 3 0) (native-recv fd buf 16 0))))
+      (check "connected UDP payload" (and (fx= n 3) (or out (equal (ffi-read-str buf 3) "ack"))))
+      (ffi-free-buf buf 16)
+      t)))
+
+;; A connected UDP peer must see only the reply from the remote endpoint it selected.
+(def- udp-exchange ((ctl i64) (v6 bool)) -> bool !ffi
+  (let* ((port (receive-port ctl)) (fd (native-open v6 t 5)))
+    (check "UDP native connect" (fx= (native-address fd v6 port nil) 0))
+    (check "UDP native remote port" (fx= (named-port fd v6 t) port))
+    (send-port ctl (named-port fd v6 nil))
+    (native-udp-payload fd t)
+    (native-udp-payload fd nil)
+    (check "UDP native close" (fx= (native-close fd) 0))
+    (send-control ctl "U")))
+
+;; Follow the same exchange sequence for either loopback family.
+(def- family ((ctl i64) (v6 bool)) -> bool !ffi
+  (names-and-options ctl v6)
+  (resets ctl v6 (receive-port ctl) 0)
+  (udp-exchange ctl v6))
+
+;; Connect to the ACR process once and report completion of every native assertion.
+(def main () -> i64 (!io !ffi)
+  (check "native socket startup" (native-start))
+  ;; Allow for the 10 s phase waits while staying below the 60 s pair deadline.
+  (let ((ctl (native-open nil nil 30)) (port (int (nth 1 (sys-argv)))))
+    (check "native control connect" (fx= (native-address ctl nil port nil) 0))
+    (set-option ctl 6 1 1)
+    (family ctl nil)
+    (family ctl t)
+    (check "native control close" (fx= (native-close ctl) 0)))
+  (check "native socket teardown" (native-stop))
+  (print "native peer complete")
+  0)
