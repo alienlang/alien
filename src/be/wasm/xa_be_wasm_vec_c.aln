@@ -2778,7 +2778,7 @@
          (sp-unwind-p (and allow-br (xa-fs-wasm-any-alloca-p lfuncs)))
          (bodies0 (xa-fs-wasm-compile-all lfuncs leaves fn-map ro-map ext-p (if allow-at (cons allow-fp t) allow-fp) opt-sz sp-unwind-p nil))
          (wb (if sp-unwind-p (xa-be-wasm-p3-wrap-exports leaves bodies0 allow-fp) (cons leaves bodies0)))
-         (all-leaves (car wb)) (bodies1 (cdr wb))
+         (all-leaves (car wb)) (bodies1 (if opt-sz (xa-fs-wasm-size-bodies all-leaves (cdr wb) fn-map allow-fp) (cdr wb)))
          (sc (xa-fs-wasm-scan-bodies bodies1 nil nil nil nil 0 nil))
          (has-chk (and opt-sz (not ext-p) (fx>= (nth 5 sc) 6)))
          (has-tr (nth 0 sc)) (has-sp (nth 1 sc)) (blens0 (nth 2 sc)) (has-simd (nth 3 sc)) (has-spr (nth 4 sc))

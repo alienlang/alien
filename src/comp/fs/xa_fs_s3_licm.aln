@@ -1,4 +1,4 @@
-;;; src/comp/fs/xa_fs_s3_licm.aln -- General-Purpose Typed Alien-S -O2 Loop Check Hoisting
+;;; src/comp/fs/xa_fs_s3_licm.aln -- General-Purpose Typed Alien-S -O2 Loop Check Hoisting and Wasm32 -Os Bodies (Section 8)
 ;;; Hoists loop-invariant pointer-NULL / length guards and range-proven monotonic affine bounds &
 ;;; index-overflow checks out of inner loops into guarded preheaders across x86-64, AArch64, and Wasm32.
 ;;; Strict fail-closed soundness:
@@ -1184,3 +1184,644 @@
     (if (not (cdr r))
       (cons lmod nil)
       (cons (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) (car r) (xa-air-mod-attrs lmod)) t))))
+
+;;; ============================================================================
+;;; 8. Final Wasm32 `-Os` Leaf Body Pass (`xa-wsz-`)
+;;; ============================================================================
+;;; Runs on finished instruction bodies, after instruction selection, so it needs no knowledge of how a body was made:
+;;;   1. Split every local into independent live ranges (a slot may hold an address first and data later).
+;;;   2. Move a single-use value into its use.
+;;;   3. Give an i64 range whose values always fit in 32 unsigned bits an i32 local, and drop the extend/wrap pairs.
+;;;   4. Coalesce copies and share slots, including parameter slots, by exact liveness.
+;;; A body is decoded to expression trees and replaced only when the result is smaller. Unknown instructions, value-typed
+;;; blocks, branches to the function label and unreachable tails keep the original body.
+;;;
+;;; The stack-pointer rules of `alien-ir-verify --verify-wasm-fs` hold: a prologue keeps its exact instructions, or goes away
+;;; whole when nothing reads its frame. No value moves across a `global.set`. A frame base never shares its slot, even on a
+;;; path that no longer reads it, such as an endless loop.
+
+;;; ============================================================================
+;;; 8.1 Expression trees
+;;; ============================================================================
+
+;; A node is `(op imm kids type size rank)`; liveness appends the locals live after a statement. Pseudo opcodes: -1 leaves
+;; its operand on the Wasm stack, -2 consumes such an operand, -3 falls off the end with the results.
+(def- xa-wsz-n (op imm kids ty)
+  (list op imm kids ty (fx+ (xa-wsz-kids-sum kids 0) (xa-wsz-own-size op imm)) (xa-wsz-kids-rank kids (xa-wsz-rank op))))
+
+;; Encoded size of operands `ks`.
+(def- xa-wsz-kids-sum (ks n) (if (null ks) n (xa-wsz-kids-sum (cdr ks) (fx+ n (nth 4 (car ks))))))
+;; Highest effect rank among operands `ks`.
+(def- xa-wsz-kids-rank (ks r)
+  (if (null ks) r (xa-wsz-kids-rank (cdr ks) (let ((k (nth 5 (car ks)))) (if (fx> k r) k r)))))
+
+;; Encoded size of opcode `op` with immediate `imm`, used to compare alternatives. A relocated immediate takes 5 bytes.
+(def- xa-wsz-own-size (op imm)
+  (cond ((fx< op 0) 0)
+        ((pairp imm) (if (and (fx>= op 40) (fx<= op 62)) 3 6))
+        ((null imm) 1)
+        ((or (fx= op 65) (fx= op 66)) (xa-wsz-sleb-size imm 2))
+        (t (if (< imm 128) 2 3))))
+;; Opcode byte plus signed LEB128 size of `v`.
+(def- xa-wsz-sleb-size (v n)
+  (if (and (>= v -64) (< v 64)) n (xa-wsz-sleb-size (/ (- v (mod v 128)) 128) (fx+ n 1))))
+
+;; Effect rank: 0 pure, 1 may trap or read state, 2 writes state or calls, 3 pinned to its place in the body.
+(def- xa-wsz-rank (op)
+  (cond ((or (fx= op -2) (fx= op 35)) 3)
+        ((or (fx= op 27) (fx= op 32) (and (fx>= op 65) (fx<= op 108)) (and (fx>= op 113) (fx<= op 126))
+             (and (fx>= op 131) (fx<= op 167)) (fx= op 172) (fx= op 173) (fx>= op 178)) 0)
+        ((or (and (fx>= op 40) (fx<= op 53)) (fx= op 63) (fx>= op 109)) 1)
+        (t 2)))
+
+;; Operand count of a value-producing or memory opcode.
+(def- xa-wsz-arity (op)
+  (cond ((fx= op 63) 0) ((fx= op 27) 3)
+        ((or (fx<= op 53) (fx= op 64) (fx= op 69) (fx= op 80) (and (fx>= op 103) (fx<= op 105)) (and (fx>= op 121) (fx<= op 123))
+             (and (fx>= op 139) (fx<= op 145)) (and (fx>= op 153) (fx<= op 159)) (fx>= op 167)) 1)
+        (t 2)))
+
+;; Result valtype of a value-producing opcode other than select, locals, globals, constants and calls.
+(def- xa-wsz-type (op)
+  (cond ((or (fx= op 40) (and (fx>= op 44) (fx<= op 47)) (and (fx>= op 63) (fx<= op 120)) (and (fx>= op 167) (fx<= op 171))
+             (fx= op 188) (fx= op 192) (fx= op 193)) 127)
+        ((or (fx= op 42) (and (fx>= op 139) (fx<= op 152)) (and (fx>= op 178) (fx<= op 182)) (fx= op 190)) 125)
+        ((or (fx= op 43) (and (fx>= op 153) (fx<= op 166)) (and (fx>= op 183) (fx<= op 187)) (fx= op 191)) 124)
+        (t 126)))
+
+;; Add every local read by `n` to set `m`.
+(def- xa-wsz-reads (n m)
+  (if (fx= (car n) 32) (put m (cadr n) t) (xa-wsz-reads-ks (nth 2 n) m)))
+;; Add every local read by operands `ks` to set `m`.
+(def- xa-wsz-reads-ks (ks m) (if (null ks) m (xa-wsz-reads-ks (cdr ks) (xa-wsz-reads (car ks) m))))
+
+;; Count reads of local `v` in operands `ks`.
+(def- xa-wsz-count (ks v c)
+  (if (null ks) c
+    (let ((n (car ks)))
+      (xa-wsz-count (cdr ks) v (if (fx= (car n) 32) (if (equal (cadr n) v) (fx+ c 1) c) (xa-wsz-count-in n v c))))))
+;; Count reads of local `v` below node `n`.
+(def- xa-wsz-count-in (n v c) (xa-wsz-count (nth 2 n) v c))
+
+;;; ============================================================================
+;;; 8.2 Decoding and encoding
+;;; ============================================================================
+
+;; Decode one instruction of forward tokens `xs` into `(op imm . rest)`, or nil when the pass does not model it.
+(def- xa-wsz-decode (xs)
+  (let ((op (car xs)) (r (cdr xs)))
+    (cond
+      ((pairp op) (if (eq (car op) 'lc) (cons (nth 1 op) (cons (nth 2 op) r)) nil))
+      ((or (and (fx>= op 69) (fx<= op 196)) (fx<= op 1) (fx= op 5) (fx= op 11) (fx= op 15) (fx= op 26) (fx= op 27)) (cons op (cons nil r)))
+      ((and (fx>= op 2) (fx<= op 4)) (if (equal (car r) 64) (cons op (cons nil (cdr r))) nil))
+      ((or (fx= op 65) (fx= op 66)) (cons op (if (pairp (car r)) r (xa-obj-wasm-pp-sleb r 0 1))))
+      ((or (fx= op 12) (fx= op 13) (fx= op 16) (and (fx>= op 32) (fx<= op 36)) (fx= op 63) (fx= op 64))
+       (cons op (if (pairp (car r)) r (xa-obj-wasm-pp-uleb r 0 1))))
+      ((and (fx>= op 40) (fx<= op 62))
+       (let* ((a (xa-obj-wasm-pp-uleb r 0 1)) (o (if (pairp (cadr a)) (cdr a) (xa-obj-wasm-pp-uleb (cdr a) 0 1))))
+         (cons op (cons (cons (car a) (car o)) (cdr o)))))
+      ((fx= op 14) (let ((k (xa-obj-wasm-pp-uleb r 0 1))) (cons 14 (xa-wsz-lebs (cdr k) (fx+ (car k) 1) nil))))
+      ((or (fx= op 67) (fx= op 68)) (cons op (xa-obj-wasm-pp-split r (if (fx= op 67) 4 8) nil)))
+      (t nil))))
+;; Read `k` unsigned LEB128 values, returning `(values . rest)`.
+(def- xa-wsz-lebs (xs k acc)
+  (if (fx= k 0) (cons (reverse acc) xs)
+    (let ((u (xa-obj-wasm-pp-uleb xs 0 1))) (xa-wsz-lebs (cdr u) (fx- k 1) (cons (car u) acc)))))
+
+;; Build statement trees from forward tokens `xs`, or nil when a body is not modelled. `cx` is `(sigs types results)`,
+;; `stk` the pending values (newest first), `acc` the reversed statements, `dead` whether the end is unreachable, and
+;; `ctl` the open `(op cond stk acc then)` constructs.
+(def- xa-wsz-parse (xs cx stk acc dead ctl)
+  (if (null xs)
+    (cond ((pairp ctl) nil)
+          (dead (reverse acc))
+          ((fx= (xa-list-len stk) (nth 2 cx)) (reverse (cons (xa-wsz-n -3 nil (reverse stk) 0) acc)))
+          (t nil))
+    (let* ((i (xa-wsz-decode xs)) (op (if (null i) -1 (car i))) (rest (if (null i) nil (cddr i))))
+      (cond
+        ((or (fx= op 5) (fx= op 11))
+         (if (or (null ctl) (pairp stk)) nil
+           (let* ((f (car ctl)) (k (car f)) (b (reverse (if (and (pairp acc) (not (fx= k 3)) (fx= (car (car acc)) 12) (equal (cadr (car acc)) 0)) (cdr acc) acc))))
+             (cond
+               ((fx= op 11)
+                (let ((imm (cond ((not (fx= k 4)) b) ((eq (nth 4 f) 'open) (cons b 'none)) (t (cons (nth 4 f) b)))))
+                  (xa-wsz-parse rest cx (nth 2 f) (cons (xa-wsz-n k imm (nth 1 f) 0) (nth 3 f)) nil (cdr ctl))))
+               ((and (fx= k 4) (eq (nth 4 f) 'open))
+                (xa-wsz-parse rest cx nil nil nil (cons (list 4 (nth 1 f) (nth 2 f) (nth 3 f) b) (cdr ctl))))
+               (t nil)))))
+        ((or (null i) dead) nil)
+        ((and (fx>= op 2) (fx<= op 4))
+         (if (or (and (fx= op 4) (null stk)) (and (fx= op 3) (fx> (xa-wsz-loops ctl 0) 7))) nil
+           (let ((fl (xa-wsz-flush (reverse (if (fx= op 4) (cdr stk) stk)) nil acc)))
+             (xa-wsz-parse rest cx nil nil nil (cons (list op (if (fx= op 4) (list (car stk)) nil) (car fl) (cdr fl) 'open) ctl)))))
+        (t (let ((r (xa-wsz-step op (cadr i) cx stk acc (xa-list-len ctl))))
+             (if (null r) nil (xa-wsz-parse rest cx (car r) (cdr r) (or (fx= op 0) (fx= op 12) (fx= op 14) (fx= op 15)) ctl))))))))
+
+;; Count the open loops of `ctl`. Liveness walks a loop body twice per level, so deeper nests keep their body.
+(def- xa-wsz-loops (ctl n) (if (null ctl) n (xa-wsz-loops (cdr ctl) (if (fx= (car (car ctl)) 3) (fx+ n 1) n))))
+
+;; Leave every pending value (oldest first) on the Wasm stack: `(stk . acc)`.
+(def- xa-wsz-flush (vs stk acc)
+  (if (null vs) (cons stk acc)
+    (let ((v (car vs)))
+      (if (fx= (car v) -2) (xa-wsz-flush (cdr vs) (cons v stk) acc)
+        (xa-wsz-flush (cdr vs) (cons (xa-wsz-n -2 nil nil (nth 3 v)) stk) (cons (xa-wsz-n -1 nil (list v) 0) acc))))))
+;; Pending values may stay unevaluated past a statement that writes local `wr` when they are pure and do not read it.
+(def- xa-wsz-delay-p (vs wr)
+  (or (null vs)
+      (and (or (fx= (car (car vs)) -2) (and (fx= (nth 5 (car vs)) 0) (or (null wr) (fx= (xa-wsz-count (list (car vs)) wr 0) 0))))
+           (xa-wsz-delay-p (cdr vs) wr))))
+;; Append statement `n` after settling the values pending below it.
+(def- xa-wsz-stmt (n vs wr acc)
+  (let ((fl (if (and (not (fx= (car n) 36)) (xa-wsz-delay-p vs wr)) (cons vs acc) (xa-wsz-flush (reverse vs) nil acc))))
+    (cons (car fl) (cons n (cdr fl)))))
+;; Split `k` operands off `stk`: `(operands-forward . rest)`, or nil on underflow.
+(def- xa-wsz-take (stk k acc)
+  (cond ((fx= k 0) (cons acc stk)) ((null stk) nil) (t (xa-wsz-take (cdr stk) (fx- k 1) (cons (car stk) acc)))))
+
+;; Apply one non-structured instruction at nesting `depth`, returning `(stk . acc)` or nil.
+(def- xa-wsz-step (op imm cx stk acc depth)
+  (case op
+    (1 (cons stk acc))
+    (32 (cons (cons (xa-wsz-n 32 imm nil (get (nth 1 cx) imm)) stk) acc))
+    ((33 34)
+     (if (null stk) nil
+       (let ((r (xa-wsz-stmt (xa-wsz-n 33 imm (list (car stk)) 0) (cdr stk) imm acc)))
+         (if (fx= op 33) r (cons (cons (xa-wsz-n 32 imm nil (get (nth 1 cx) imm)) (car r)) (cdr r))))))
+    (35 (cons (cons (xa-wsz-n 35 imm nil 127) stk) acc))
+    ((65 66 67 68) (cons (cons (xa-wsz-n op imm nil (fx- 192 op)) stk) acc))
+    (26 (cond ((null stk) nil) ((fx= (nth 5 (car stk)) 0) (cons (cdr stk) acc)) (t (xa-wsz-stmt (xa-wsz-n 26 nil (list (car stk)) 0) (cdr stk) nil acc))))
+    (16 (let* ((sg (if (pairp imm) (get (car cx) (if (eq (car imm) 'r-fn) (nth 1 imm) (car imm))) nil)) (tk (if (null sg) nil (xa-wsz-take stk (car sg) nil))))
+          (cond
+            ((null tk) nil)
+            ((and (pairp (cdr sg)) (null (cddr sg))) (cons (cons (xa-wsz-n 16 imm (car tk) (cadr sg)) (cdr tk)) acc))
+            (t (let ((fl (xa-wsz-flush (reverse (cdr tk)) nil acc)))
+                 (cons (xa-wsz-pops (cdr sg) (car fl)) (cons (xa-wsz-n 16 imm (car tk) 0) (cdr fl))))))))
+    ((0 12 13 14 15)
+     (let ((tk (xa-wsz-take stk (case op (13 1) (14 1) (15 (nth 2 cx)) (else 0)) nil)))
+       (if (or (null tk) (and (not (fx= op 13)) (fx> (xa-wsz-kids-rank (cdr tk) 0) 0)) (not (xa-wsz-labels-p (if (fx= op 14) imm (list (if (null imm) -1 imm))) depth))) nil
+         (let ((n (xa-wsz-n op imm (car tk) 0)))
+           (if (fx= op 13) (xa-wsz-stmt n (cdr tk) nil acc) (cons nil (cons n acc)))))))
+    (else
+     (let ((tk (xa-wsz-take stk (xa-wsz-arity op) nil)))
+       (cond ((null tk) nil)
+             ((or (fx= op 36) (and (fx>= op 54) (fx<= op 62))) (xa-wsz-stmt (xa-wsz-n op imm (car tk) 0) (cdr tk) nil acc))
+             (t (cons (cons (xa-wsz-n op imm (car tk) (if (fx= op 27) (nth 3 (car (car tk))) (xa-wsz-type op))) (cdr tk)) acc)))))))
+;; Push one stack result per type of a multi-value call.
+(def- xa-wsz-pops (ts stk) (if (null ts) stk (xa-wsz-pops (cdr ts) (cons (xa-wsz-n -2 nil nil (car ts)) stk))))
+;; Every branch target must be a construct inside the body.
+(def- xa-wsz-labels-p (ls depth) (or (null ls) (and (fx< (car ls) depth) (xa-wsz-labels-p (cdr ls) depth))))
+
+;; True when reversed `acc` ends in a write of local `v`. The write of a frame base has a mark: only the `global.set` that
+;; commits the frame may turn it into a tee, because the verifier matches the exact prologue.
+(def- xa-wsz-last-set-p (acc v commit)
+  (let ((x (if (pairp acc) (car acc) nil)))
+    (and (pairp x) (eq (car x) 'lc) (fx= (nth 1 x) 33) (fx= (nth 2 x) v) (or commit (null (cddr (cdr x)))))))
+
+;; True when `e` computes a frame base from the stack pointer: `sp - F` or `(sp - F) & -A`.
+(def- xa-wsz-frame-p (e)
+  (and (or (fx= (car e) 107) (fx= (car e) 113))
+       (let ((a (car (nth 2 e)))) (or (fx= (car a) 35) (xa-wsz-frame-p a)))))
+
+;; Append the tokens of statements `ss` to reversed `acc`, renaming locals through `m`.
+(def- xa-wsz-flat (ss m acc) (if (null ss) acc (xa-wsz-flat (cdr ss) m (xa-wsz-flat-n (car ss) m acc))))
+;; Emit one node after its operands. A read directly after a write of the same local becomes a tee, a copy onto itself
+;; vanishes, and a conditional that only leaves an outer construct becomes a conditional branch.
+(def- xa-wsz-flat-n (n m acc)
+  (let* ((op (car n)) (imm (cadr n)) (ks (nth 2 n)))
+    (case op
+      (32 (let ((v (get m imm)))
+            (if (xa-wsz-last-set-p acc v nil) (cons (list 'lc 34 v) (cdr acc)) (cons (list 'lc 32 v) acc))))
+      (33 (let ((v (get m imm)) (k (car ks)))
+            (if (and (fx= (car k) 32) (fx= (get m (cadr k)) v)) acc
+              (cons (if (xa-wsz-frame-p k) (list 'lc 33 v t) (list 'lc 33 v)) (xa-wsz-flat ks m acc)))))
+      (36 (let* ((k (car ks)) (v (if (fx= (car k) 32) (get m (cadr k)) -1)))
+            (cons imm (cons 36 (if (xa-wsz-last-set-p acc v t) (cons (list 'lc 34 v) (cdr acc)) (xa-wsz-flat ks m acc))))))
+      ((2 3) (cons 11 (xa-wsz-flat imm m (cons 64 (cons op acc)))))
+      (4 (let* ((a1 (xa-wsz-flat ks m acc)) (el (cdr imm)) (a2 (cons 64 (cons 4 a1))) (a3 (xa-wsz-flat (car imm) m a2)))
+           (cond ((not (or (eq el 'none) (null el))) (cons 11 (xa-wsz-flat el m (cons 5 a3))))
+                 ((and (not (pairp (car a3))) (equal (cadr a3) 12) (eq (cddr a3) a2)) (xa-obj-wasm-br-if (fx- (car a3) 1) a1))
+                 (t (cons 11 a3)))))
+      ((-3 -2 -1) (xa-wsz-flat ks m acc))
+      (14 (let ((r (reverse imm))) (xa-obj-wasm-br-table (reverse (cdr r)) (car r) (xa-wsz-flat ks m acc))))
+      ((67 68) (xa-rev-prepend imm (cons op acc)))
+      (else
+       (let ((a1 (cons op (xa-wsz-flat ks m acc))))
+         (cond ((null imm) a1)
+               ((and (fx>= op 40) (fx<= op 62))
+                (let ((a2 (xa-obj-wasm-uleb (car imm) a1))) (if (pairp (cdr imm)) (cons (cdr imm) a2) (xa-obj-wasm-uleb (cdr imm) a2))))
+               ((pairp imm) (cons imm a1))
+               ((fx= op 65) (xa-obj-wasm-i32-const imm (cdr a1)))
+               ((fx= op 66) (xa-obj-wasm-i64-const imm (cdr a1)))
+               (t (xa-obj-wasm-uleb imm a1))))))))
+
+;;; ============================================================================
+;;; 8.3 Liveness
+;;; ============================================================================
+
+;; Annotate reversed statements `rs` with the locals live after each one and return `(live-in . statements)`. `labs` holds
+;; the live set at every enclosing label, innermost first. Dead writes go away when `cut` holds, and so does the whole
+;; prologue of a frame that nothing reads. A loop is annotated with
+;; its header set, which one pass with an empty header finds. That pass must keep every write: an update that only the
+;; next iteration reads looks dead there, but its operands are live.
+(def- xa-wsz-live (rs l labs cut acc)
+  (if (null rs) (cons l acc)
+    (let* ((n (car rs)) (op (car n)))
+      (case op
+        (2 (let ((b (xa-wsz-live-body (cadr n) l (cons l labs) cut)))
+             (xa-wsz-live (cdr rs) (car b) labs cut (cons (list 2 (cdr b) nil 0 0 2 l) acc))))
+        (3 (let* ((h (car (xa-wsz-live-body (cadr n) l (cons (map) labs) nil))) (b (xa-wsz-live-body (cadr n) l (cons h labs) cut)))
+             (xa-wsz-live (cdr rs) h labs cut (cons (list 3 (cdr b) nil 0 0 2 h) acc))))
+        (4 (let* ((el (cdr (cadr n))) (a (xa-wsz-live-body (car (cadr n)) l (cons l labs) cut))
+                  (b (if (eq el 'none) (cons l el) (xa-wsz-live-body el l (cons l labs) cut))) (j (map-merge (car a) (car b))))
+             (xa-wsz-live (cdr rs) (xa-wsz-reads-ks (nth 2 n) j) labs cut
+               (cons (list 4 (cons (cdr a) (cdr b)) (nth 2 n) 0 0 2 l j) acc))))
+        (else
+         (let* ((o (xa-wsz-live-out op (cadr n) l labs)) (k (if (pairp (nth 2 n)) (car (nth 2 n)) nil))
+                (gone (and cut (fx= op 33) (not (has o (cadr n))))))
+           (cond
+             ((and gone (or (fx= (nth 5 k) 0) (xa-wsz-frame-p k))) (xa-wsz-live (cdr rs) o labs cut acc))
+             (gone (xa-wsz-live (cdr rs) (xa-wsz-reads k o) labs cut (cons (xa-wsz-note (xa-wsz-n 26 nil (list k) 0) o) acc)))
+             (t (xa-wsz-live (cdr rs) (xa-wsz-reads-ks (nth 2 n) (if (fx= op 33) (del o (cadr n)) o)) labs cut
+                  (cons (xa-wsz-note n o) acc))))))))))
+;; Annotate forward statements `ss`; same result as `xa-wsz-live`.
+(def- xa-wsz-live-body (ss l labs cut) (xa-wsz-live (reverse ss) l labs cut nil))
+;; Attach live set `o` to simple statement `n`.
+(def- xa-wsz-note (n o) (list (nth 0 n) (nth 1 n) (nth 2 n) (nth 3 n) (nth 4 n) (nth 5 n) o))
+;; Locals live after simple statement `op`, given `l` live at the next one.
+(def- xa-wsz-live-out (op imm l labs)
+  (case op (12 (nth imm labs)) (13 (map-merge l (nth imm labs))) (14 (xa-wsz-live-labs imm labs (map))) ((0 15) (map)) (else l)))
+;; Union of the live sets of `br_table` targets `ks`.
+(def- xa-wsz-live-labs (ks labs m) (if (null ks) m (xa-wsz-live-labs (cdr ks) labs (map-merge m (nth (car ks) labs)))))
+
+;;; ============================================================================
+;;; 8.4 Live-range splitting
+;;; ============================================================================
+
+;; Rename every definition to a fresh local and unify the names that reach a common use. `s` maps a local to its current
+;; name, `u` is `(next parents types)` with every parent smaller than its child, and `labs` holds `(names . live)` per
+;; enclosing label. Returns `(statements s u last-op)`.
+(def- xa-wsz-split (ss s u labs acc)
+  (if (null ss)
+    (list (reverse acc) s u (if (pairp acc) (car (car acc)) -3))
+    (let* ((n (car ss))
+           (op (car n)))
+      (case op
+        (3 (let ((b (xa-wsz-split-body (cadr n) s u (cons (cons s (nth 6 n)) labs))))
+             (xa-wsz-split (cdr ss) (nth 1 b) (nth 2 b) labs (cons (list 3 (nth 0 b) nil 0 0 2) acc))))
+        ((2 4)
+          (let* ((lv (nth 6 n))
+                 (jn (map-fold (lambda (r v _t) (let ((x (xa-wsz-fresh v (cdr r)))) (cons (put (car r) v (car x)) (cdr x)))) (cons (map) u) lv))
+                 (lab (cons (car jn) lv))
+                 (el (if (fx= op 4) (cdr (cadr n)) 'none))
+                 (a (xa-wsz-split-arm (if (fx= op 4) (car (cadr n)) (cadr n)) s (cdr jn) lab labs))
+                 (b
+                   (cond
+                     ((fx= op 2) a)
+                     ((eq el 'none) (cons el (xa-wsz-unify lab s (cdr a))))
+                     (t (xa-wsz-split-arm el s (cdr a) lab labs)))))
+            (xa-wsz-split (cdr ss) (map-merge s (car jn)) (cdr b) labs
+              (cons (list op (if (fx= op 2) (car a) (cons (car a) (car b))) (xa-wsz-ren-ks (nth 2 n) s nil) 0 0 2) acc))))
+        (33 (let ((x (xa-wsz-fresh (cadr n) u)))
+              (xa-wsz-split (cdr ss) (put s (cadr n) (car x)) (cdr x) labs (cons (xa-wsz-n 33 (car x) (xa-wsz-ren-ks (nth 2 n) s nil) 0) acc))))
+        (else
+         (xa-wsz-split (cdr ss) s
+           (case op ((12 13) (xa-wsz-unify (nth (cadr n) labs) s u)) (14 (xa-wsz-unify-all (cadr n) labs s u)) (else u))
+           labs (cons (xa-wsz-n op (cadr n) (xa-wsz-ren-ks (nth 2 n) s nil) 0) acc)))))))
+;; Split forward statements `ss` under labels `labs`.
+(def- xa-wsz-split-body (ss s u labs) (xa-wsz-split ss s u labs nil))
+;; Split one arm of a construct whose end label is `lab`, returning `(statements . u)`.
+(def- xa-wsz-split-arm (ss s u lab labs)
+  (let* ((r (xa-wsz-split-body ss s u (cons lab labs))))
+    (cons (nth 0 r) (if (case (nth 3 r) ((0 12 14 15) t) (else nil)) (nth 2 r) (xa-wsz-unify lab (nth 1 r) (nth 2 r))))))
+;; New name for local `v`: `(name . u)`.
+(def- xa-wsz-fresh (v u)
+  (let ((k (nth 0 u)) (tm (nth 2 u))) (cons k (list (fx+ k 1) (nth 1 u) (put tm k (get tm v))))))
+;; Unify the names of label `lab` with current names `s` for the locals live there.
+(def- xa-wsz-unify (lab s u)
+  (map-fold (lambda (a v _t) (xa-wsz-union a (get (car lab) v) (get s v))) u (cdr lab)))
+;; Unify current names `s` with every `br_table` target in `ks`.
+(def- xa-wsz-unify-all (ks labs s u) (if (null ks) u (xa-wsz-unify-all (cdr ks) labs s (xa-wsz-unify (nth (car ks) labs) s u))))
+;; Representative of `x` under parent map `p`.
+(def- xa-wsz-find (p x) (let ((y (get p x))) (if (null y) x (xa-wsz-find p y))))
+;; Join the classes of names `x` and `y`; the smaller name represents both, so a parameter keeps its index.
+(def- xa-wsz-union (u x y)
+  (let* ((p (nth 1 u)) (a (xa-wsz-find p x)) (b (xa-wsz-find p y)))
+    (cond ((fx= a b) u) ((fx< a b) (list (nth 0 u) (put p b a) (nth 2 u))) (t (list (nth 0 u) (put p a b) (nth 2 u))))))
+;; Rename the locals read by operands `ks` through `s`.
+(def- xa-wsz-ren-ks (ks s acc) (if (null ks) (reverse acc) (xa-wsz-ren-ks (cdr ks) s (cons (xa-wsz-ren (car ks) s) acc))))
+;; Rename the locals read by node `n` through `s`.
+(def- xa-wsz-ren (n s)
+  (cond ((fx= (car n) 32) (xa-wsz-n 32 (get s (cadr n)) nil (nth 3 n)))
+        ((null (nth 2 n)) n)
+        (t (xa-wsz-n (car n) (cadr n) (xa-wsz-ren-ks (nth 2 n) s nil) (nth 3 n)))))
+;; Map names `i..n-1` to their representatives.
+(def- xa-wsz-roots (i n p m) (if (fx>= i n) m (xa-wsz-roots (fx+ i 1) n p (put m i (xa-wsz-find p i)))))
+
+;;; ============================================================================
+;;; 8.5 Single-use forwarding
+;;; ============================================================================
+
+;; Move `x = e` into the next statement when that reads `x` once, `x` is dead afterwards, and everything evaluated before
+;; the read commutes with `e`. Two operations that can both trap keep their order.
+(def- xa-wsz-fwd (ss acc)
+  (if (null ss) (reverse acc)
+    (let* ((n (car ss)) (op (car n)))
+      (xa-wsz-fwd (cdr ss)
+        (case op
+          ((2 3) (cons (list op (xa-wsz-fwd-body (cadr n)) nil 0 0 2) acc))
+          (4 (let ((el (cdr (cadr n))))
+               (xa-wsz-pull (list 4 (cons (xa-wsz-fwd-body (car (cadr n))) (if (eq el 'none) el (xa-wsz-fwd-body el))) (nth 2 n) 0 0 2) (nth 7 n) acc)))
+          (else (xa-wsz-pull n (if (fx= op 33) (del (nth 6 n) (cadr n)) (nth 6 n)) acc)))))))
+;; Forward values within the nested statements `ss`.
+(def- xa-wsz-fwd-body (ss) (xa-wsz-fwd ss nil))
+;; Pull preceding definitions from reversed `acc` into statement `n`, where `after` is live once its operands are read.
+(def- xa-wsz-pull (n after acc)
+  (let* ((d (if (pairp acc) (car acc) nil)) (v (if (and (pairp d) (fx= (car d) 33) (not (fx= (car n) 36))) (cadr d) nil)) (e (if (null v) nil (car (nth 2 d)))))
+    (if (or (null v) (has after v) (fx> (nth 5 e) 2) (not (fx= (xa-wsz-count (nth 2 n) v 0) 1))) (cons n acc)
+      (let ((r (xa-wsz-place-ks (nth 2 n) v e nil)))
+        (if (fx= (car r) 1) (xa-wsz-pull (list (nth 0 n) (nth 1 n) (cdr r) (nth 3 n) (nth 4 n) (nth 5 n)) after (cdr acc)) (cons n acc))))))
+;; Replace the read of `v` in operands `ks` by `e`: `(status . operands)` with status 0 not reached, 1 replaced, 2 blocked.
+(def- xa-wsz-place-ks (ks v e acc)
+  (if (null ks) (cons 0 (reverse acc))
+    (let ((r (xa-wsz-place (car ks) v e)))
+      (case (car r) (0 (xa-wsz-place-ks (cdr ks) v e (cons (cdr r) acc))) (1 (cons 1 (xa-rev-prepend acc (cons (cdr r) (cdr ks))))) (else r)))))
+;; Replace the read of `v` below node `n` by `e`; see `xa-wsz-place-ks`.
+(def- xa-wsz-place (n v e)
+  (if (fx= (car n) 32) (if (equal (cadr n) v) (cons 1 e) (cons 0 n))
+    (let* ((r (xa-wsz-place-ks (nth 2 n) v e nil)) (re (nth 5 e)) (ro (if (fx= (car n) -2) 0 (xa-wsz-rank (car n)))))
+      (cond ((fx= (car r) 1) (cons 1 (xa-wsz-n (car n) (cadr n) (cdr r) (nth 3 n))))
+            ((fx= (car r) 2) r)
+            ((or (fx= re 0) (fx= ro 0)) (cons 0 n))
+            (t (cons 2 nil))))))
+;;; ============================================================================
+;;; 8.6 Unsigned bounds and i32 narrowing
+;;; ============================================================================
+
+;; Collect the `(local . value)` writes of statements `ss`, except writes of parameters.
+(def- xa-wsz-defs (ss np acc)
+  (if (null ss) acc
+    (let* ((n (car ss)) (op (car n)))
+      (xa-wsz-defs (cdr ss) np
+        (case op
+          ((2 3) (xa-wsz-defs-in (cadr n) np acc))
+          (4 (let ((a (xa-wsz-defs-in (car (cadr n)) np acc))) (if (eq (cdr (cadr n)) 'none) a (xa-wsz-defs-in (cdr (cadr n)) np a))))
+          (33 (if (fx>= (cadr n) np) (cons (cons (cadr n) (car (nth 2 n))) acc) acc))
+          (else acc))))))
+;; Collect the writes of nested statements `ss`.
+(def- xa-wsz-defs-in (ss np acc) (xa-wsz-defs ss np acc))
+
+;; Unsigned upper bound of node `n`, or nil at 2^32 and above. `r` maps written locals to a bound or `'top`; an absent
+;; local has only its initial zero.
+(def- xa-wsz-ub (n r np)
+  (let* ((op (car n)) (ks (nth 2 n)) (w32 (fx= (nth 3 n) 127)) (top (if w32 4294967295 nil)))
+    (case op
+      (32 (if (fx< (cadr n) np) top (let ((v (get r (cadr n)))) (cond ((null v) 0) ((eq v 'top) top) (t v)))))
+      ((65 66) (let ((k (cadr n))) (cond ((pairp k) top) ((and w32 (< k 0)) (+ k 4294967296)) ((and (>= k 0) (<= k 4294967295)) k) (t nil))))
+      ((45 49) 255) ((47 51) 65535) (53 4294967295)
+      (173 (xa-wsz-ub-k ks 0 r np))
+      (172 (let ((a (xa-wsz-ub-k ks 0 r np))) (if (and a (<= a 2147483647)) a nil)))
+      (167 (let ((a (xa-wsz-ub-k ks 0 r np))) (if a a top)))
+      ((113 131) (let ((a (xa-wsz-ub-k ks 0 r np)) (b (xa-wsz-ub-k ks 1 r np))) (cond ((null a) b) ((null b) a) (t (if (< a b) a b)))))
+      ((114 115 132 133 27)
+       (let ((a (xa-wsz-ub-k ks 0 r np)) (b (xa-wsz-ub-k ks 1 r np))) (if (and a b) (let ((m (if (< a b) b a))) (if (fx= op 27) m (xa-wsz-fill m 1))) top)))
+      ((106 124) (let ((a (xa-wsz-ub-k ks 0 r np)) (b (xa-wsz-ub-k ks 1 r np))) (if (and a b (<= (+ a b) 4294967295)) (+ a b) top)))
+      ((116 118 134 136)
+       (let ((a (xa-wsz-ub-k ks 0 r np)) (k (xa-wsz-amount (nth 1 ks) (if w32 32 64))))
+         (cond ((null k) top)
+               ((or (fx= op 118) (fx= op 136)) (cond (a (if (fx>= k 32) 0 (fxshr a k))) ((fx>= k 32) (fx- (fxshl 1 (fx- 64 k)) 1)) (t nil)))
+               ((and a (<= k 31) (<= (* a (fxshl 1 k)) 4294967295)) (* a (fxshl 1 k)))
+               (t top))))
+      (else (if (and (fx>= op 69) (fx<= op 102)) 1 top)))))
+;; Bound of operand `i` of `ks`.
+(def- xa-wsz-ub-k (ks i r np) (xa-wsz-ub (nth i ks) r np))
+;; Constant shift amount of node `n` modulo `bits`, or nil.
+(def- xa-wsz-amount (n bits)
+  (if (and (or (fx= (car n) 65) (fx= (car n) 66)) (not (pairp (cadr n)))) (mod (cadr n) bits) nil))
+;; Smallest value of the form 2^j - 1 that is at least `v`.
+(def- xa-wsz-fill (v m) (if (<= v m) m (xa-wsz-fill v (+ (* m 2) 1))))
+
+;; Round a bound up to one of a few levels, so that the fixpoint below needs few sweeps.
+(def- xa-wsz-round (a)
+  (cond ((null a) 'top) ((<= a 1) a) ((<= a 255) 255) ((<= a 65535) 65535) ((<= a 2147483647) 2147483647) (t 4294967295)))
+;; Raise bounds `r` over writes `ds` until they hold for every write, or return nil after `fuel` sweeps.
+(def- xa-wsz-bounds (ds r np fuel)
+  (let ((w (xa-wsz-sweep ds r np nil)))
+    (cond ((null (cdr w)) r) ((fx= fuel 0) nil) (t (xa-wsz-bounds ds (car w) np (fx- fuel 1))))))
+;; One pass over writes `ds`: `(bounds . changed)`.
+(def- xa-wsz-sweep (ds r np chg)
+  (if (null ds) (cons r chg)
+    (let* ((v (car (car ds))) (old (get r v)) (a (if (eq old 'top) old (xa-wsz-round (xa-wsz-ub (cdr (car ds)) r np)))))
+      (if (or (eq old 'top) (and (not (eq a 'top)) (<= a (if (null old) 0 old)))) (xa-wsz-sweep (cdr ds) r np chg)
+        (xa-wsz-sweep (cdr ds) (put r v a) np t)))))
+
+;; Rewrite node `n` into `(value low32 shifted)`: its value in its own type, an i32 expression for its low 32 bits, and
+;; for `x << 32` the low bits of `x`. `cx` is `(bounds np types)`. Each node is visited once.
+;; A tree that consumes values already on the stack keeps its shape: a conversion between two of them would apply to the
+;; wrong one. A constant that needs five bytes stays an i64: `alien-ir-verify` must take such an `i32.const` for a relocatable
+;; address, and it rejects an operand that more than 16 of them reach.
+(def- xa-wsz-rw (n cx)
+  (let* ((op (car n)) (imm (cadr n)) (ty (nth 3 n)) (ks (nth 2 n)) (rk (xa-wsz-rw-ks ks cx nil))
+         (a (if (pairp rk) (car rk) nil)) (b (if (and (pairp rk) (pairp (cdr rk))) (cadr rk) nil))
+         (plain (if (null ks) n (xa-wsz-n op imm (xa-wsz-firsts rk nil) ty))))
+    (case (if (fx= (nth 5 n) 3) 0 op)
+      (32 (if (not (xa-wsz-narrow-p imm cx)) (xa-wsz-both n)
+            (let ((g (xa-wsz-n 32 imm nil 127))) (list (xa-wsz-n 173 nil (list g) 126) g))))
+      (66 (let ((k (xa-wsz-n 65 (xa-obj-wasm-norm-i32 imm) nil 127))) (list n (if (fx> (nth 4 k) 5) (xa-wsz-n 167 nil (list n) 127) k))))
+      ((172 173) (list plain (car a)))
+      (167 (list (cadr a) (cadr a)))
+      ((124 125 126 131 132 133 134 135 136) (xa-wsz-rw-alu op ks a b plain cx))
+      ((48 49 50 51 52 53) (list plain (xa-wsz-n (case op (48 44) (49 45) (50 46) (51 47) (else 40)) imm (list (car a)) 127)))
+      (27 (let* ((c (xa-wsz-bool (car (nth 2 rk)))) (v (xa-wsz-n 27 nil (list (car a) (car b) c) ty)))
+            (if (fx= ty 126) (list v (xa-wsz-smaller (xa-wsz-n 27 nil (list (cadr a) (cadr b) c) 127) (xa-wsz-n 167 nil (list v) 127))) (list v v))))
+      (80 (xa-wsz-both (if (xa-wsz-ub-k ks 0 (car cx) (cadr cx)) (xa-wsz-smaller (xa-wsz-n 69 nil (list (cadr a)) 127) plain) plain)))
+      ((81 82 83 84 85 86 87 88 89 90)
+       (xa-wsz-both
+         (if (and (xa-wsz-ub-k ks 0 (car cx) (cadr cx)) (xa-wsz-ub-k ks 1 (car cx) (cadr cx)))
+           (xa-wsz-smaller (xa-wsz-n (case op (81 70) (82 71) ((83 84) 73) ((85 86) 75) ((87 88) 77) (else 79)) nil (list (cadr a) (cadr b)) 127) plain)
+           plain)))
+      ((60 61 62) (xa-wsz-both (xa-wsz-smaller (xa-wsz-n (case op (60 58) (61 59) (else 54)) imm (list (car a) (cadr b)) 0) plain)))
+      (else (xa-wsz-both plain)))))
+;; Rewrite operands `ks` into triples.
+(def- xa-wsz-rw-ks (ks cx acc) (if (null ks) (reverse acc) (xa-wsz-rw-ks (cdr ks) cx (cons (xa-wsz-rw (car ks) cx) acc))))
+;; The value of each triple in `rs`.
+(def- xa-wsz-firsts (rs acc) (if (null rs) (reverse acc) (xa-wsz-firsts (cdr rs) (cons (car (car rs)) acc))))
+;; The first of two equivalent nodes unless the second is shorter.
+(def- xa-wsz-smaller (x y) (if (fx<= (nth 4 x) (nth 4 y)) x y))
+;; Triple of node `n` whose low half is a plain wrap.
+(def- xa-wsz-both (n) (list n (if (fx= (nth 3 n) 126) (xa-wsz-n 167 nil (list n) 127) n)))
+;; Drop pairs of `i32.eqz` where only zero or nonzero matters.
+(def- xa-wsz-bool (n) (if (and (fx= (car n) 69) (fx= (car (car (nth 2 n))) 69)) (xa-wsz-bool (car (nth 2 (car (nth 2 n))))) n))
+;; True when i64 local `v` holds only values below 2^32.
+(def- xa-wsz-narrow-p (v cx)
+  (and (fx>= v (cadr cx)) (fx= (get (nth 2 cx) v) 126) (not (eq (get (car cx) v) 'top))))
+
+;; Rewrite i64 arithmetic whose low half depends only on the low halves of its operands, plus masks and constant shifts.
+(def- xa-wsz-rw-alu (op ks a b plain cx)
+  (let* ((kb (nth 1 ks)) (k (if (and (fx= (car kb) 66) (fx>= op 131)) (cadr kb) nil)) (ua (if k (xa-wsz-ub-k ks 0 (car cx) (cadr cx)) nil))
+         (sh (if (and k (fx>= op 134)) (mod k 64) nil)) (x (cadr a)) (wrap (xa-wsz-n 167 nil (list plain) 127))
+         (low (cond ((fx<= op 133) (xa-wsz-n (fx- op 18) nil (list x (cadr b)) 127))
+                    ((or (null sh) (fx>= sh 32) (and (null ua) (not (fx= op 134)))) nil)
+                    (t (xa-wsz-n (if (fx= op 134) 116 118) nil (list x (xa-wsz-n 65 sh nil 127)) 127)))))
+    (cond
+      ((and (fx= op 131) (equal k 4294967295)) (list (xa-wsz-n 173 nil (list x) 126) x))
+      ((and (fx= op 131) k ua (>= k ua) (= k (xa-wsz-fill k 1))) (list (car a) x))
+      ((and sh (fx= sh 32) (fx> op 134) (pairp (cddr a))) (list (xa-wsz-n (if (fx= op 135) 172 173) nil (cddr a) 126) (nth 2 a)))
+      ((and sh ua (fx>= sh 32) (fx> op 134) (fx= (nth 5 (car ks)) 0)) (list (xa-wsz-n 66 0 nil 126) (xa-wsz-n 65 0 nil 127)))
+      ((and (fx= op 134) (equal sh 32)) (list plain wrap x))
+      (t (list plain (if (and low (fx< (nth 4 low) (nth 4 wrap))) low wrap))))))
+
+;; Rewrite statements `ss`, deleting conditionals whose condition became zero.
+(def- xa-wsz-rw-ss (ss cx acc)
+  (if (null ss) (reverse acc)
+    (let* ((n (car ss)) (op (car n)))
+      (case op
+        ((2 3) (xa-wsz-rw-ss (cdr ss) cx (cons (list op (xa-wsz-rw-in (cadr n) cx) nil 0 0 2) acc)))
+        ((4 13)
+         (let* ((c (xa-wsz-bool (car (xa-wsz-rw (car (nth 2 n)) cx)))) (off (and (fx= (car c) 65) (equal (cadr c) 0))) (el (if (fx= op 4) (cdr (cadr n)) 'none)))
+           (xa-wsz-rw-ss (cdr ss) cx
+             (cond ((and off (eq el 'none)) acc)
+                   (off (cons (list 2 (xa-wsz-rw-in el cx) nil 0 0 2) acc))
+                   (t (cons (list op (if (fx= op 13) (cadr n) (cons (xa-wsz-rw-in (car (cadr n)) cx) (if (eq el 'none) el (xa-wsz-rw-in el cx)))) (list c) 0 0 2) acc))))))
+        (33 (let ((r (xa-wsz-rw (car (nth 2 n)) cx)))
+              (xa-wsz-rw-ss (cdr ss) cx (cons (xa-wsz-n 33 (cadr n) (list (if (xa-wsz-narrow-p (cadr n) cx) (cadr r) (car r))) 0) acc))))
+        (else (xa-wsz-rw-ss (cdr ss) cx (cons (car (xa-wsz-rw n cx)) acc)))))))
+;; Rewrite nested statements `ss`.
+(def- xa-wsz-rw-in (ss cx) (xa-wsz-rw-ss ss cx nil))
+
+;; Narrow every i64 local of `ss` whose values fit in 32 unsigned bits: `(statements . types)`.
+(def- xa-wsz-narrow (ss tm np)
+  (let ((r (xa-wsz-bounds (xa-wsz-defs ss np nil) (map) np 64)))
+    (if (null r) (cons ss tm)
+      (let ((cx (list r np tm)))
+        (cons (xa-wsz-rw-in ss cx) (map-fold (lambda (m v ty) (put m v (if (xa-wsz-narrow-p v cx) 127 ty))) (map) tm))))))
+
+;;; ============================================================================
+;;; 8.7 Coalescing and slot assignment
+;;; ============================================================================
+
+;; Fold annotated statements into `st` = `(interference copies seen order types)`: same-type locals that are live where
+;; another is written, the `(dst . src)` copies, and locals in first-use order.
+(def- xa-wsz-scan (ss st)
+  (if (null ss) st
+    (let* ((n (car ss)) (op (car n)) (s1 (if (null (nth 2 n)) st (xa-wsz-order-ks (nth 2 n) st))))
+      (xa-wsz-scan (cdr ss)
+        (case op
+          ((2 3) (xa-wsz-scan-in (cadr n) s1))
+          (4 (let ((s2 (xa-wsz-scan-in (car (cadr n)) s1))) (if (eq (cdr (cadr n)) 'none) s2 (xa-wsz-scan-in (cdr (cadr n)) s2))))
+          (33 (let* ((s2 (xa-wsz-order (cadr n) s1)) (d (cadr n)) (e (car (nth 2 n))) (src (if (fx= (car e) 32) (cadr e) -1)) (tm (nth 4 s2)) (ty (get tm d)))
+                (list (map-fold (lambda (g v _t) (if (or (fx= v d) (fx= v src) (not (fx= (get tm v) ty))) g (xa-wsz-edge v d g))) (nth 0 s2) (nth 6 n))
+                      (if (fx>= src 0) (cons (cons d src) (nth 1 s2)) (nth 1 s2)) (nth 2 s2) (nth 3 s2) tm)))
+          (else s1))))))
+;; Fold nested statements `ss` into `st`.
+(def- xa-wsz-scan-in (ss st) (xa-wsz-scan ss st))
+;; Record the first use of local `v`.
+(def- xa-wsz-order (v st)
+  (if (has (nth 2 st) v) st (list (nth 0 st) (nth 1 st) (put (nth 2 st) v t) (cons v (nth 3 st)) (nth 4 st))))
+;; Record first uses in operands `ks`.
+(def- xa-wsz-order-ks (ks st)
+  (if (null ks) st (xa-wsz-order-ks (cdr ks) (if (fx= (car (car ks)) 32) (xa-wsz-order (cadr (car ks)) st) (xa-wsz-order-in (car ks) st)))))
+;; Record first uses below node `n`.
+(def- xa-wsz-order-in (n st) (xa-wsz-order-ks (nth 2 n) st))
+;; Add interference edge `a`-`b` to graph `g`.
+(def- xa-wsz-edge (a b g)
+  (let ((g1 (put g a (put (let ((x (get g a))) (if (null x) (map) x)) b t)))) (put g1 b (put (let ((x (get g1 b))) (if (null x) (map) x)) a t))))
+;; Merge the two sides of each copy when they never hold different live values: `(interference . parents)`.
+(def- xa-wsz-coalesce (cs g p np)
+  (if (null cs) (cons g p)
+    (let* ((x (xa-wsz-find p (car (car cs)))) (y (xa-wsz-find p (cdr (car cs)))) (a (if (fx< x y) x y)) (b (if (fx< x y) y x)) (gb (get g b)))
+      (if (or (fx= a b) (fx< b np) (and gb (has gb a)))
+        (xa-wsz-coalesce (cdr cs) g p np)
+        (xa-wsz-coalesce (cdr cs) (if (null gb) g (map-fold (lambda (h v _t) (xa-wsz-edge a (xa-wsz-find p v) h)) g gb)) (put p b a) np)))))
+
+;; Give each representative of `us` the first slot of its type that no interfering local has, trying parameters first.
+;; Slot `np + 5k + i` is the `k`th extra local of type group `i`, and `cs` maps a group to its slot count.
+(def- xa-wsz-assign (us g p np tm col cs)
+  (if (null us) (cons col cs)
+    (let ((u (xa-wsz-find p (car us))))
+      (if (or (fx< u np) (has col u)) (xa-wsz-assign (cdr us) g p np tm col cs)
+        (let* ((ty (get tm u)) (i (xa-wsz-group ty)) (cnt (let ((c (get cs i))) (if (null c) 0 c))) (gu (get g u))
+               (bad (if (null gu) (map)
+                      (map-fold (lambda (m v _t) (let* ((w (xa-wsz-find p v)) (c (if (fx< w np) w (get col w)))) (if (null c) m (put m c t)))) (map) gu)))
+               (q (xa-wsz-free-param 0 np ty tm bad)) (k (if (fx>= q 0) -1 (xa-wsz-free np i 0 bad))))
+          (xa-wsz-assign (cdr us) g p np tm (put col u (if (fx>= q 0) q (fx+ np (fx+ (fx* 5 k) i)))) (if (fx>= k cnt) (put cs i (fx+ k 1)) cs)))))))
+;; Declaration group of a valtype.
+(def- xa-wsz-group (ty) (case ty (126 0) (127 1) (124 2) (125 3) (else 4)))
+;; First extra slot number of group `i`, from `k`, outside `bad`.
+(def- xa-wsz-free (np i k bad) (if (has bad (fx+ np (fx+ (fx* 5 k) i))) (xa-wsz-free np i (fx+ k 1) bad) k))
+;; First parameter of type `ty`, from `q`, outside `bad`, or -1.
+(def- xa-wsz-free-param (q np ty tm bad)
+  (cond ((fx>= q np) -1) ((and (fx= (get tm q) ty) (not (has bad q))) q) (t (xa-wsz-free-param (fx+ q 1) np ty tm bad))))
+
+;; Interference between every parameter and the other values at function entry.
+(def- xa-wsz-entry-edges (q np l tm g)
+  (if (fx>= q np) g
+    (xa-wsz-entry-edges (fx+ q 1) np l tm (map-fold (lambda (h v _t) (if (or (fx= v q) (not (fx= (get tm v) (get tm q)))) h (xa-wsz-edge v q h))) g l))))
+;; Reserve the slot of every frame base in top-level statements `ss`: it interferes with each other local of its type,
+;; copies and parameters included, whatever is live.
+(def- xa-wsz-pin (ss tm g)
+  (if (null ss) g
+    (let* ((n (car ss)) (d (cadr n)))
+      (xa-wsz-pin (cdr ss) tm
+        (if (and (fx= (car n) 33) (xa-wsz-frame-p (car (nth 2 n))))
+          (map-fold (lambda (h v ty) (if (or (fx= v d) (not (fx= ty (get tm d)))) h (xa-wsz-edge d v h))) g tm)
+          g)))))
+;; First local index of each type group: `(starts . locals-forward)`.
+(def- xa-wsz-layout (i next cs m ls)
+  (if (fx= i 5) (cons m (reverse ls))
+    (let ((c (let ((x (get cs i))) (if (null x) 0 x))))
+      (xa-wsz-layout (fx+ i 1) (fx+ next c) cs (put m i next) (xa-wsz-repeat (nth i '(126 127 124 125 123)) c ls)))))
+;; Prepend `k` copies of `x` to `acc`.
+(def- xa-wsz-repeat (x k acc) (if (fx<= k 0) acc (xa-wsz-repeat x (fx- k 1) (cons x acc))))
+;; Final index of every local in `us`.
+(def- xa-wsz-slots (us p col np starts m)
+  (if (null us) m
+    (let* ((u (xa-wsz-find p (car us))) (c (if (fx< u np) u (get col u))) (o (fx- c np)))
+      (xa-wsz-slots (cdr us) p col np starts (put m (car us) (if (fx< o 0) c (fx+ (get starts (fx- o (fx* 5 (fx/ o 5)))) (fx/ o 5))))))))
+
+;; Assign slots to annotated statements `ss` with `l` live at entry: `(slot-map . locals-forward)`.
+(def- xa-wsz-color (ss l np tm)
+  (let* ((st (xa-wsz-scan ss (list (xa-wsz-entry-edges 0 np l tm (map)) nil (map) nil tm))) (us (reverse (nth 3 st)))
+         (cg (xa-wsz-coalesce (reverse (nth 1 st)) (xa-wsz-pin ss tm (nth 0 st)) (map) np))
+         (r (xa-wsz-assign us (car cg) (cdr cg) np tm (map) (map))) (y (xa-wsz-layout 0 np (cdr r) (map) nil)))
+    (cons (xa-wsz-slots us (cdr cg) (car r) np (car y) (map)) (cdr y))))
+
+;;; ============================================================================
+;;; 8.8 Driver
+;;; ============================================================================
+
+;; Encode local instructions of reversed tokens into forward bytes.
+(def- xa-wsz-bytes (rs acc)
+  (if (null rs) acc
+    (let ((x (car rs)))
+      (xa-wsz-bytes (cdr rs) (if (and (pairp x) (eq (car x) 'lc)) (cons (nth 1 x) (xa-rev-prepend (xa-obj-wasm-uleb (nth 2 x) nil) acc)) (cons x acc))))))
+;; Byte length of forward tokens, with 5 bytes for a relocated immediate.
+(def- xa-wsz-length (xs n) (if (null xs) n (xa-wsz-length (cdr xs) (fx+ n (if (pairp (car xs)) 5 1)))))
+;; Number consecutive locals of types `ts` from `i`.
+(def- xa-wsz-number (ts i m) (if (null ts) m (xa-wsz-number (cdr ts) (fx+ i 1) (put m i (car ts)))))
+;; Map every index `i..n-1` to itself.
+(def- xa-wsz-identity (i n m) (if (fx>= i n) m (xa-wsz-identity (fx+ i 1) n (put m i i))))
+
+;; Optimize one body `(locals tokens simd)` with parameter types `pvts` and `nres` results. The original body stays unless
+;; the new one is smaller and still makes every outlined address check.
+(def- xa-wsz-body (b pvts nres sigs)
+  (let* ((toks (nth 1 b)) (old (xa-wsz-length toks 0)) (np (xa-list-len pvts)) (tm (xa-wsz-number (nth 0 b) np (xa-wsz-number pvts 0 (map)))) (n (map-len tm))
+         (s0 (if (fx<= old 65536) (xa-wsz-parse toks (list sigs tm nres) nil nil nil nil) nil)))
+    (if (null s0) b
+      (let* ((w (xa-wsz-split-body (cdr (xa-wsz-live-body s0 (map) nil t)) (xa-wsz-identity 0 n (map)) (list n (map) tm) nil)) (u (nth 2 w))
+             (s1 (xa-wsz-parse (reverse (xa-wsz-flat (car w) (xa-wsz-roots 0 (nth 0 u) (nth 1 u) (map)) nil)) (list sigs (nth 2 u) nres) nil nil nil nil))
+             (nr (xa-wsz-narrow (xa-wsz-fwd-body (cdr (xa-wsz-live-body s1 (map) nil t))) (nth 2 u) np))
+             (lv (xa-wsz-live-body (car nr) (map) nil t)) (c (xa-wsz-color (cdr lv) (car lv) np (cdr nr)))
+             (out (xa-wsz-bytes (xa-wsz-flat (cdr lv) (car c) nil) nil)))
+        (if (and (fx< (xa-wsz-length out 0) old) (fx= (xa-fs-wasm-count-rchk out 0) (xa-fs-wasm-count-rchk toks 0))) (list (cdr c) out (nth 2 b)) b)))))
+
+;; Optimize every body of a module. `fn-map` holds the signature of each callee index.
+(def xa-fs-wasm-size-bodies (leaves bodies fn-map allow-fp)
+  (let ((sigs (map-fold (lambda (m _k f) (put m (nth 0 f) (cons (xa-list-len (nth 1 f)) (nth 2 f)))) (map 'r-chk '(1 127) 'r-trap '(0)) fn-map)))
+    (xa-wsz-all leaves bodies sigs allow-fp nil)))
+;; Optimize bodies `bs` of leaves `ls` in order.
+(def- xa-wsz-all (ls bs sigs allow-fp acc)
+  (if (null bs) (reverse acc)
+    (let ((lf (car ls)))
+      (xa-wsz-all (cdr ls) (cdr bs) sigs allow-fp
+        (cons (xa-wsz-body (car bs) (xa-fs-wasm-abi-vts-pub (nth 2 lf) allow-fp nil) (xa-list-len (xa-be-wasm-p3-ret-vts (nth 6 lf) (nth 5 lf) allow-fp (nth 0 lf))) sigs) acc)))))

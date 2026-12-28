@@ -215,6 +215,7 @@
       "tests/multi_target/wasm32/wasm32_leaf_inline_test.aln"
       "tests/multi_target/wasm32/wasm32_wave4ub_opt_test.aln"
       "tests/multi_target/wasm32/wasm32_wave4uc_opt_test.aln"
+      "tests/multi_target/wasm32/wasm32_leaf_body_test.aln"
     ))
 
   ;; Formatter manifest chunk 02 (kept well below the 150-LOC function cap).
