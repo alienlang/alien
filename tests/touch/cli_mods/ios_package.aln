@@ -432,7 +432,9 @@
                        (and (= (at r-plain 0) 0)
                             (equal mmap (cat "module AlienTouchCore {\n    header \"AMTouchConfig.h\"\n"
                                              "    header \"AMUIKitHost.h\"\n    header \"am_ios_reconciler.h\"\n"
-                                             "    header \"AMTouchApp.h\"\n    export *\n}\n"))
+                                             "    header \"AMTouchApp.h\"\n    textual header \"AMTouchKitAdapter.h\"\n    export *\n}\n"))
+                            (equal (read-file (cat plain "/ios/Sources/AlienTouchCore/ios/AMTouchKitAdapter.h")) (read-file "ext/touch_kit/ios/AMTouchKitAdapter.h"))
+                            (not (s/contains pkg "Security"))
                             (s/contains (read-file (cat plain "/ios/Sources/AlienTouchCore/ios/AMTouchConfig.h"))
                                         "#define ALIEN_TOUCH_AOT_ONLY 1")
                             (s/contains (read-file (cat plain "/ios/Sources/AlienTouchCore/ios/AMTouchApp.h"))
@@ -448,6 +450,10 @@
                           (s/contains guide "-unexported_symbol _am_https_url_valid")
                           (s/contains guide "-unexported_symbol _am_nsv_*")
                           (s/contains guide "ld -r -arch arm64 -keep_private_externs ")
+                          (s/contains guide "All these objects are for a device. This package has none for the simulator")
+                          (s/contains guide "4. Only for an app that uses TouchKit: import `AMTouchKitAdapter.h` from exactly one Objective-C file")
+                          (s/contains guide "link `am_native_service_ios_arm64.o` to the app as well")
+                          (sh/file-p (cat plain "/ios/Artifacts/alien_touch_runtime/touch_kit_ios_arm64.o"))
                           (sh/file-p (cat plain "/ios/Artifacts/alien_touch_runtime/am_native_service_ios_arm64.o"))
                           (sh/file-p (cat plain "/ios/Artifacts/alien_touch_runtime/am_uikit_node_index_ios_arm64.o"))
                           (sh/file-p (cat plain "/ios/Artifacts/alien_touch_runtime/am_ambp_stream_ios_arm64.o"))
@@ -478,6 +484,8 @@
                            (equal (manifest-sources published)
                                   (list "core/am_reload.c" "core/am_runtime.c"
                                         "ios/AMUIKitHost.m" "ios/am_ios_reconciler.c"))
+                           (not (s/contains published "Security"))
+                           (s/contains (read-file "ext/touch/ios/build_leaf_xcframework.aln") "\"ext/touch_kit/ios/join_touch_kit.aln\" \"object\"")
                            (s/contains (read-file "ext/touch/ios/am_ios_reconciler.h") "__building_module(AlienTouchUIKit)"))
                       "published iOS package drops reload in Release and carries no unsafe flags")))
       (+ f1 f2 f3 f5 f4 (ios-ambc-link-check out published) (ios-gcc-header-check out) (ios-module-state-check out)))))

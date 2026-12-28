@@ -621,29 +621,9 @@
                     (chk (and (fx= (at run 0) 0) (stress-reports? (at run 1)))
                          "Pure-Alien native-service leaf + -23 cap denial + exactly 9 AM_SLAB_FEED stress turns"))))))))))))
 
-;; Verify production AMTouchKitAdapter.h flat-JSON/vault/notify helpers via Pure-Alien driver.
-(def- test-ios-adapter-flat-json () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((hdr (read-file "ext/touch_kit/ios/AMTouchKitAdapter.h"))
-         (f-hdr (chk (and (s/contains hdr "am_nsv_string")
-                          (s/contains hdr "am_nsv_ws")
-                          (s/contains hdr "am_tk_parse_vault_req")
-                          (s/contains hdr "tkJsonDict"))
-                     "AMTouchKitAdapter.h delegates flat-JSON to native-service leaf"))
-         (cc (find-compiler)))
-    (if (null cc)
-      (progn (print "[SKIP] C11 AMTouchKitAdapter flat-JSON harness: clang not found") f-hdr)
-      (fx+ f-hdr
-           (sh/with-temp-dir "tk-ios-flat-json"
-             (lambda ((dir str)) -> i64
-               (let ((er (nh/run-ios-flat-json-driver cc dir)))
-                 (chk (fx= (at er 0) 0)
-                      (cat "Pure-Alien AMTouchKitAdapter flat-JSON driver failed:\n" (at er 1) (at er 2))))))))))
-
-;; Entrypoint executing device service wire corpus, iOS flat-JSON harness, C11 -23 denial, and AM_SLAB_FEED stress checks.
+;; Run the device wire, URL and UTF-8, cap denial and AM_SLAB_FEED stress checks. The iOS parser corpus moved to ios/parse_cases.aln.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((fails (fx+ (fx+ (test-pure-device-corpus) (test-scanner-boundaries))
-                    (fx+ (test-url-and-utf8-exhaustive)
-                         (fx+ (test-ios-adapter-flat-json) (test-c11-runtime-and-stress))))))
+  (let ((fails (fx+ (fx+ (test-pure-device-corpus) (test-scanner-boundaries)) (fx+ (test-url-and-utf8-exhaustive) (test-c11-runtime-and-stress)))))
     (if (fx= fails 0)
-      (progn (print "[PASS] test_device_caps (native-service leaf + iOS flat-JSON + -23 denial + 255/256/257/258 esc + AM_SLAB_FEED)") 0)
+      (progn (print "[PASS] test_device_caps (native-service leaf + -23 denial + 255/256/257/258 esc + AM_SLAB_FEED)") 0)
       (progn (print-err (cat "[FAIL] test_device_caps: " (str fails) " failures")) 1))))

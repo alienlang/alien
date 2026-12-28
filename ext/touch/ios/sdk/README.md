@@ -69,9 +69,25 @@ and the linker then leaves reload, gesture tapes and the error label out.
 
 - `@import AlienTouchUIKit;` or `import AlienTouchUIKit` shows the reload methods in Debug only, so a call in Release does not compile.
 - `#import "AMUIKitHost.h"` in your own target knows nothing of the package's defines. Set `ALIEN_TOUCH_RELEASE=1` in that target's Release
-  configuration too. Without it, a call to a reload method in an optimized target stops with an error that says so. A debug build that you compile
-  with optimization defines `ALIEN_TOUCH_DEBUG=1`.
-Rebuild the XCFrameworks after changes to `am_ios_leaf_s.h`, `ext/touch/ios/host`, or any iOS or core leaf module.
+  configuration too. Without it, a call to a reload method stops with an error that says so. A debug build defines `DEBUG=1`, as Xcode does, or
+  `ALIEN_TOUCH_DEBUG=1`. `DEBUG=0` is none.
+Rebuild the XCFrameworks after changes to `am_ios_leaf_s.h`, `ext/touch/ios/host`, TouchKit, or any iOS or core leaf module.
+
+## TouchKit
+
+[TouchKit](../../../../docs/touch-kit.md) is opt-in. Import [`AMTouchKitAdapter.h`](../../../touch_kit/ios/AMTouchKitAdapter.h) from exactly one
+Objective-C file of the app, compiled with ARC, and link `Security.framework`. It is the same for every configuration.
+
+- With the package or its archive there is nothing more to link: `AlienTouchIosLeafS` has the code. The import refers to it, so `-ObjC` and
+  `-force_load` aren't needed. Without the import, the linker leaves it out.
+- If you make a dynamic framework of the host, link the archive to the app as well, or put `touch_kit.o` into the framework.
+- A build that links the leaf objects one by one also needs the Kit's object, and `am_native_service.o`:
+
+  ```sh
+  build/alien-run --lib-dir lib ext/touch_kit/ios/join_touch_kit.aln object build/alien aarch64-apple-ios 17.0 /tmp/touch_kit.o
+  ```
+
+  Use `aarch64-apple-ios-sim` for the simulator. A link without the object fails on `_am_touch_kit_attach`.
 
 ## Simulator smoke and measurement
 

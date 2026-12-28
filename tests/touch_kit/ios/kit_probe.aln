@@ -1,0 +1,130 @@
+;;; tests/touch_kit/ios/kit_probe.aln -- What the TouchKit probes share: checks, a balanced case, app classes and app blocks.
+;;;
+;;; - A check prints `FAIL <id>` and goes on. An id that is a number is the check of that number in the Objective-C test of the old
+;;;   header (test_touch_kit_ios.aln has the list).
+;;; - A case runs in its own pool and must give back every object, block, weak reference, timer source and native block.
+;;; - The app's side is in a World: the controller, its views and sheets, and a record that its blocks read. `on-flush` and `on-ask`
+;;;   are what the app changes from its pending-input hook and from its top-screen provider.
+
+(module kit_probe
+  (import str :as s)
+  (import kit_double :as k)
+  (export World Span make-World World-vc World-c World-ov World-b World-low World-sheet World-fresh World-other World-pc
+    check expect mute! quiet begin-case end-case app-class world end-world end-rest hooks change-at tap explicit current swipe native-swipe stamp top-overlay top-sheet no-top
+    button-in sheet-with tags epoch! frame! hook! done-checks pending ctx-get ctx-put)
+
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; ---- Checks ----
+
+  (def check ((id str) (ok bool)) -> bool (!ffi !io)
+    (progn (k/engine! 512 (+ (k/count 512) 1)) (if (or ok (= (k/count 520) 1)) nil (print (cat "FAIL " id))) ok))
+  ;; While memory runs out, only the balance of a case and the violations count, not what it did.
+  (def mute! ((yes0 bool)) -> bool !ffi (k/engine! 520 (if yes0 1 0)))
+  (def done-checks () -> int !ffi (k/count 512))
+  ;; The log since the last look must be these lines.
+  (def expect ((id str) (lines (list str))) -> bool (!ffi !io)
+    (let* ((got (k/take-log)) (want (joined lines)) (ok (equal got want)))
+      (check id ok) (if (or ok (= (k/count 520) 1)) nil (print (cat "  want: " (shown want) "\n  got:  " (shown got)))) ok))
+  (def- joined ((xs (list str))) -> str (if (null xs) "" (cat (car xs) "\n" (joined (cdr xs)))))
+  (def- shown ((x str)) -> str (s/replace-all x "\n" " | "))
+  ;; Nothing was logged and no origin tag was made since `tags` was read.
+  (def quiet ((id str) (before int)) -> bool (!ffi !io) (and (expect id nil) (check (cat id " tags") (= before (tags)))))
+  (def tags () -> int !ffi (k/count 152))
+
+  (def- counts () -> (list int) !ffi (list (k/count 16) (k/count 24) (k/count 32) (k/count 144) (k/count 40)))
+  (struct Span (name str) (before (list int)) (bad int) (pool int))
+  (def begin-case ((name str)) -> Span !ffi (progn (k/take-log) (k/engine! 200 31) (k/engine! 208 7) (k/engine! 216 42) (make-Span name (counts) (k/violations) (k/push))))
+  (def end-case ((s0 Span)) -> bool (!ffi !io)
+    (progn
+      (k/drain) (k/pop (Span-pool s0)) (k/drain) (k/take-log) (mute! nil)
+      (compare (Span-name s0) (list "objects" "blocks" "weak references" "timer sources" "native blocks") (Span-before s0) (counts))
+      (check (cat (Span-name s0) " errors in the double") (= (k/count 528) 0)) (k/engine! 528 0)
+      (check (cat (Span-name s0) " violations") (= (Span-bad s0) (k/violations)))))
+  (def- compare ((name str) (what (list str)) (a (list int)) (b (list int))) -> bool (!ffi !io)
+    (if (null a) t (progn (check (cat name " " (car what) " " (str (car a)) " -> " (str (car b))) (= (car a) (car b))) (compare name (cdr what) (cdr a) (cdr b)))))
+
+  ;; ---- The app ----
+
+  ;; A record of the app's blocks: flushes 0, questions 8, change in the flush 16, change in the provider 24, provider's answer 32, then
+  ;; the objects of the World from 40.
+  (struct World (vc int) (c int) (ov int) (b int) (low int) (sheet int) (fresh int) (other int) (pc int))
+  (def ctx-get ((c int) (at0 i64)) -> int !ffi (ffi-read-ptr c at0))
+  (def ctx-put ((c int) (at0 i64) (v int)) -> bool !ffi (progn (ffi-write-ptr c at0 v) t))
+  (def app-class () -> int !ffi (k/named "App"))
+  (def- owned-view ((n str) (on bool)) -> int !ffi (let ((v (k/new n))) (k/attach! v on) v))
+  (def sheet-with ((view int)) -> int (!ffi !io) (let ((vc (k/new "UIViewController"))) (k/put-prop vc "view" 2 view) vc))
+  (def button-in ((v int)) -> int (!ffi !io) (let ((b (k/autorelease (k/new "UIButton")))) (k/add-view v b) b))
+  ;; Everything at +1; end-world gives it back.
+  (def world () -> World (!ffi !io)
+    (let* ((c (c-calloc 1 160)) (vc (k/new "App")) (ov (owned-view "UIView" t)) (b (k/new "UIButton")) (low (owned-view "UIView" t)) (sv (owned-view "UIView" t))
+           (sheet (sheet-with sv)) (fresh (sheet-with 0)) (other (owned-view "UIView" t)) (pc (k/new "UIPresentationController")))
+      (k/add-view ov b) (k/release sv)
+      (fill c (list vc ov b low sheet fresh other) 40) (epoch! 31) (frame! 7)
+      (make-World vc c ov b low sheet fresh other pc)))
+  (def- fill ((c int) (xs (list int)) (at0 i64)) -> bool !ffi (if (null xs) t (progn (ctx-put c at0 (car xs)) (fill c (cdr xs) (fx+ at0 8)))))
+  (def end-world ((w World)) -> bool (!ffi !io)
+    (progn (hook! w "setTkFlushPendingQueue:" 0) (hook! w "setTkCommittedTopScreenProvider:" 0)
+      (k/release (World-vc w)) (end-rest w)))
+  ;; The same for a controller that has gone already.
+  (def end-rest ((w World)) -> bool (!ffi !io)
+    (progn (k/release (World-ov w)) (k/release (World-b w)) (k/release (World-low w)) (k/release (World-sheet w))
+      (k/release (World-fresh w))
+      (k/release (World-other w)) (k/release (World-pc w)) (c-free (World-c w)) t))
+
+  (def epoch! ((n int)) -> bool !ffi (k/engine! 200 n))
+  (def frame! ((n int)) -> bool !ffi (k/engine! 208 n))
+  (def pending () -> bool !ffi (k/effects! (list (k/effect 3 1 "light"))))
+
+  ;; What the app or the host changes while the Kit waits for a hook.
+  (def- change ((c int) (mode int)) -> bool (!ffi !io)
+    (let ((vc (ctx-get c 40)) (ov (ctx-get c 48)) (b (ctx-get c 56)) (low (ctx-get c 64)) (sheet (ctx-get c 72)) (fresh (ctx-get c 80)) (other (ctx-get c 88))
+          (top (k/prop (ctx-get c 40) "topTag")) (ep (k/prop (ctx-get c 40) "topEpoch")))
+      (cond ((= mode 0) t)
+            ((= mode 1) (k/present! vc (+ top 16) ep ov 0))
+            ((= mode 2) (epoch! (+ (k/count 200) 1)))
+            ((= mode 3) (k/send vc "invalidateRuntimeInstance") t)
+            ((= mode 4) (k/present! vc top ep other 0))
+            ((= mode 5) (k/present! vc 1409 ep low 0))
+            ((= mode 6) (k/attach! ov nil))
+            ((= mode 7) (k/reparent! b low))
+            ((= mode 8) (k/present! vc (+ top 1) ep ov 0))
+            ((= mode 9) (k/attach! ov t))
+            ((= mode 10) (k/reparent! b ov))
+            ((= mode 11) (k/present! vc 0 0 0 0))
+            ((= mode 12) (k/present! vc top ep 0 fresh))
+            ((= mode 13) (k/present! vc 1409 ep 0 0))
+            ((= mode 14) (k/present! vc 354 31 0 sheet))
+            ((= mode 17) (frame! (+ (k/count 208) 1)) (k/present! vc 11217 1 0 sheet))
+            (t (check "a change of no kind" nil)))))
+  (def- on-flush ((b int)) -> bool (!ffi !io)
+    (let ((c (ffi-read-ptr b 32))) (k/note "flush") (change c (ctx-get c 16))))
+  (def- on-ask ((b int)) -> int (!ffi !io)
+    (let ((c (ffi-read-ptr b 32))) (k/note "ask") (change c (ctx-get c 24)) (k/wide (ctx-get c 32))))
+  (def hook! ((w World) (setter str) (b int)) -> int (!ffi !io) (k/send-1 (World-vc w) setter b))
+  (def change-at ((w World) (flush int) (ask int)) -> bool !ffi (progn (ctx-put (World-c w) 16 flush) (ctx-put (World-c w) 24 ask)))
+  ;; Installs the flush hook, and a provider that answers top unless top is negative. The stack blocks go away at once.
+  (def hooks ((w World) (top int) (flush int) (ask int)) -> bool (!ffi !io)
+    (let ((f (k/make-block (ffi-callback on-flush ((b c-ptr)) -> void) (World-c w))) (p (k/make-block (ffi-callback on-ask ((b c-ptr)) -> c-ptr) (World-c w))))
+      (hook! w "setTkFlushPendingQueue:" f) (hook! w "setTkCommittedTopScreenProvider:" (if (< top 0) 0 p))
+      (k/free-block f) (k/free-block p) (ctx-put (World-c w) 32 (if (< top 0) 0 top)) (change-at w flush ask)))
+
+  ;; ---- Requests ----
+
+  (def tap ((w World) (sender int)) -> int (!ffi !io) (k/send-1 (World-vc w) "dismissPresentation:" sender))
+  (def- low-byte ((x int)) -> bool (not (= (mod x 256) 0)))
+  (def explicit ((w World) (sid int) (depth int) (ep int)) -> bool (!ffi !io)
+    (low-byte (k/send-3 (World-vc w) "requestSerializedOriginPop:resultingDepth:originViewEpoch:" (k/wide sid) (k/wide depth) (k/wide ep))))
+  (def current ((w World) (sid int) (depth int)) -> bool (!ffi !io) (low-byte (k/send-2 (World-vc w) "requestSerializedOriginPop:resultingDepth:" (k/wide sid) (k/wide depth))))
+  ;; A swipe that the app's presentation controller reports, and one that the host's delegate for its own sheet does.
+  (def swipe ((w World) (shown int)) -> int (!ffi !io)
+    (progn (k/put-prop (World-pc w) "presentedViewController" 2 shown) (k/send-1 (World-vc w) "presentationControllerDidAttemptToDismiss:" (World-pc w))))
+  (def native-swipe ((w World) (sheet int) (inst int) (ep int) (depth int)) -> int (!ffi !io)
+    (k/send-4 (World-vc w) "dismissSheet:instance:epoch:depth:" sheet inst (k/wide ep) (k/wide depth)))
+  (def stamp ((w World) (v int) (sid int) (depth int) (ep int)) -> int (!ffi !io)
+    (k/send-4 (World-vc w) "stampOriginTagOnView:screenId:resultingDepth:viewEpoch:" v (k/wide sid) (k/wide depth) (k/wide ep)))
+  ;; Screen sid at depth 1 on top, presented in epoch ep: an overlay, a sheet, or nothing.
+  (def top-overlay ((w World) (sid int) (ep int)) -> bool (!ffi !io) (k/present! (World-vc w) (+ (* sid 16) 2) ep (World-ov w) 0))
+  (def top-sheet ((w World) (sid int) (ep int) (sheet int)) -> bool (!ffi !io) (k/present! (World-vc w) (+ (* sid 16) 2) ep 0 sheet))
+  (def no-top ((w World)) -> bool (!ffi !io) (k/present! (World-vc w) 0 0 0 0)))

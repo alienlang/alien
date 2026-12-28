@@ -177,7 +177,7 @@ Description: No compiler blocker today (convertible now with --allow-fp-simd / c
       22 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_internal.h | signals=[none]
       19 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_tier_dotprod.c | signals=[none]
       17 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_tier_wasm_relaxed.c | signals=[none]
-      16 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/am_ios_index.h | signals=[none]
+      16 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/am_ios_index.h (deleted since) | signals=[none]
       15 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_tier_wasm.c | signals=[none]
       14 LOC | ML & GPU | ext_ml_embed           | ext/ml/embed/ae_lease_abi.c | signals=[none]
       14 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_tier_neon.c | signals=[none]
@@ -294,8 +294,8 @@ Description: Genuinely irreducible arch boot/IRQ/HAL assembly & Apple ObjC/UIKit
      424 LOC | ML & GPU | ext_ml_mobile_ch_js    | examples/ml_mobile/android/ampk_jni.c | signals=[bss/data_static(2),host_sdk_objc_jni]
      422 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/unified_x64/entry.S | signals=[arch_boot_asm_mmio]
      405 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/smp_net_x64/smp_entry.S | signals=[arch_boot_asm_mmio]
-     405 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/AMUIKitHostPresent.h | signals=[host_sdk_objc_jni]
-     398 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/AMUIKitHostChrome.h | signals=[bss/data_static(6),host_sdk_objc_jni]
+     405 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/AMUIKitHostPresent.h (deleted since) | signals=[host_sdk_objc_jni]
+     398 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/AMUIKitHostChrome.h (deleted since) | signals=[bss/data_static(6),host_sdk_objc_jni]
      362 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/desktop_hw/desktop_hw_entry.S | signals=[syscall/os/threading,arch_boot_asm_mmio]
      317 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/boot_x64/boot_entry.S | signals=[arch_boot_asm_mmio]
      315 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/apple/adsp_auv3.h | signals=[host_sdk_objc_jni]
@@ -306,7 +306,7 @@ Description: Genuinely irreducible arch boot/IRQ/HAL assembly & Apple ObjC/UIKit
      261 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/apple/adsp_coreaudio_core.c | signals=[cross_mod_typed_s_link,host_sdk_objc_jni]
      247 LOC | Mobile   | ext_media_mobile_ch    | ext/media_mobile/android/jni/amm_jni.c | signals=[cross_mod_typed_s_link,host_sdk_objc_jni]
      245 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/smp_net_x64/vmm_vnet.h | signals=[none]
-     237 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/AMUIKitMockRuntime.c | signals=[cross_mod_typed_s_link,host_sdk_objc_jni]
+     237 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/AMUIKitMockRuntime.c (deleted since) | signals=[cross_mod_typed_s_link,host_sdk_objc_jni]
      228 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/unified_a64/unified_a64.h | signals=[none]
      218 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/apple/adsp_coreaudio_host.c | signals=[syscall/os/threading,host_sdk_objc_jni]
      209 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/boot_x64/ring3/user_domain.c | signals=[syscall/os/threading,arch_boot_asm_mmio]
@@ -317,7 +317,7 @@ Description: Genuinely irreducible arch boot/IRQ/HAL assembly & Apple ObjC/UIKit
      181 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/unified_x64/unified.h | signals=[none]
      173 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/apple/adsp_coreaudio.h | signals=[extern_fn/call_indirect,syscall/os/threading,host_sdk_objc_jni]
      172 LOC | Mobile   | ext_touch_ch           | ext/touch/android/am_jni_v2_prim.h | signals=[host_sdk_objc_jni]
-     172 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/AMUIKitHostAnim.h | signals=[host_sdk_objc_jni]
+     172 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/AMUIKitHostAnim.h (deleted since) | signals=[host_sdk_objc_jni]
      168 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/unified_x64/kernel.h | signals=[arch_boot_asm_mmio]
      166 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/smp_net_x64/smp_net.h | signals=[none]
      158 LOC | OS & XR  | examples_browser_c_mjs | examples/alien_browser/mobile/smoke_v17.c | signals=[bss/data_static(3),cross_mod_typed_s_link,host_sdk_objc_jni]
@@ -335,7 +335,7 @@ Description: Genuinely irreducible arch boot/IRQ/HAL assembly & Apple ObjC/UIKit
      105 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/unified_x64/kvm_unified.c | signals=[syscall/os/threading,arch_boot_asm_mmio]
      101 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/am_ios_leaf_s.h | signals=[host_sdk_objc_jni]
       99 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/apple/adsp_coreaudio_duplex.h | signals=[extern_fn/call_indirect,host_sdk_objc_jni]
-      97 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/am_uikit_node_map.h | signals=[host_sdk_objc_jni]
+      97 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/am_uikit_node_map.h (deleted since) | signals=[host_sdk_objc_jni]
       95 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/smp_net_x64/smp_kernel.c | signals=[arch_boot_asm_mmio]
       86 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/boot_stage1/stage1_kvm_vmm.c | signals=[syscall/os/threading,arch_boot_asm_mmio]
       79 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/boot_stage1/stage1_kvm_entry.S | signals=[arch_boot_asm_mmio]
@@ -344,7 +344,7 @@ Description: Genuinely irreducible arch boot/IRQ/HAL assembly & Apple ObjC/UIKit
       66 LOC | OS & XR  | examples_browser_c_mjs | examples/alien_browser/mobile/smoke_v18.c | signals=[none]
       66 LOC | Mobile   | tests_mobile_c         | tests/game/test_android_jni_lifecycle.c (deleted after this inventory; see tests/game/android_jni_callbacks_s.aln and tests/game/test_android_gles3_draw_driver.aln)
       62 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/desktop_hw/desktop_hw_abi.h | signals=[none]
-      57 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/AMUIKitMockRuntime.h | signals=[host_sdk_objc_jni]
+      57 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/AMUIKitMockRuntime.h (deleted since) | signals=[host_sdk_objc_jni]
       56 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/unified_x64/user_start.S | signals=[syscall/os/threading,arch_boot_asm_mmio]
       54 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/smp_net_x64/wire_frames.h | signals=[syscall/os/threading]
       49 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/unified_x64/capstone_fs_policy.h | signals=[none]
@@ -380,7 +380,7 @@ SECTION 3: IRREDUCIBLE EXEMPT C FILES (44 FILES, 19,648 LOC)
      575 LOC | exempt:tests_interop_oracle    | tests/multi_target/fixtures/leaf_cabi/host_w4b_a64.c
      460 LOC | exempt:tests_interop_oracle    | tests/multi_target/fixtures/leaf_cabi/w64_probe.S
      457 LOC | exempt:cabi_header             | lib/crypto_cabi.h
-     376 LOC | shim:ext_touch_kit_platform    | ext/touch_kit/ios/AMTouchKitAdapter.h
+     376 LOC | shim:ext_touch_kit_platform    | ext/touch_kit/ios/AMTouchKitAdapter.h (now a shell of 75 LOC)
      360 LOC | exempt:tests_interop_oracle    | tests/multi_target/fixtures/leaf_cabi/host_w4b_x64.c
      239 LOC | exempt:tests_interop_oracle    | tests/multi_target/fixtures/leaf_cabi/w4b_w64_cb.c
      216 LOC | exempt:tests_interop_oracle    | tests/multi_target/fixtures/leaf_cabi/w4a3_cs_a64.S
@@ -425,7 +425,7 @@ SECTION 4: NON-C HOST / SDK / SCRIPT / JS FLOOR (205 FILES, 65,398 LOC)
 
   Bucket: shim:ext_touch_platform (42 files, 15,936 LOC)
       2240 LOC | .java  | Shim/Exempt | ext/touch/android/sdk/java/com/alien/touch/sdk/AndroidViewBackend.java
-      1794 LOC | .m     | Shim/Exempt | ext/touch/ios/AMUIKitHost.m
+      1794 LOC | .m     | Shim/Exempt | ext/touch/ios/AMUIKitHost.m (now a shell of 64 LOC)
       1193 LOC | .java  | Shim/Exempt | ext/touch/android/src/main/java/com/alien/touch/AlienTouchHost.java
       1066 LOC | .java  | Shim/Exempt | ext/touch/android/sdk/java/com/alien/touch/sdk/AndroidViewTypes.java
        961 LOC | .java  | Shim/Exempt | ext/touch/android/src/main/java/com/alien/touch/AlienViewReconciler.java
@@ -442,12 +442,12 @@ SECTION 4: NON-C HOST / SDK / SCRIPT / JS FLOOR (205 FILES, 65,398 LOC)
        262 LOC | .java  | Shim/Exempt | ext/touch/android/sdk/java/com/alien/touch/sdk/TextMeasureCache.java
        222 LOC | .java  | Shim/Exempt | ext/touch/android/src/main/java/com/alien/touch/AlienImageLruCache.java
        202 LOC | .mjs   | Shim/Exempt | ext/touch/web/am_web_reconciler.mjs
-       188 LOC | .m     | Shim/Exempt | ext/touch/ios/sdk/SimProjectionChecks.m
+       188 LOC | .m     | Shim/Exempt | ext/touch/ios/sdk/SimProjectionChecks.m (deleted since)
        187 LOC | .mjs   | Shim/Exempt | ext/touch/web/am_web_dev_client.mjs
        183 LOC | .mjs   | Shim/Exempt | ext/touch/web/am_web_host.mjs
        179 LOC | .swift | Shim/Exempt | ext/touch/ios/swiftui/AMSwiftUIBridge.swift
        178 LOC | .java  | Shim/Exempt | ext/touch/android/src/main/java/com/alien/touch/AlienInsetsTracker.java
-       168 LOC | .m     | Shim/Exempt | ext/touch/ios/sdk/main.m
+       168 LOC | .m     | Shim/Exempt | ext/touch/ios/sdk/main.m (deleted since)
        151 LOC | .java  | Shim/Exempt | ext/touch/android/sdk/java/com/alien/touch/sdk/AlienLayoutViewGroup.java
        139 LOC | .js    | Shim/Exempt | ext/touch/web/sw.js
        124 LOC | .java  | Shim/Exempt | ext/touch/android/src/main/java/com/alien/touch/AlienDeepLinkQueue.java

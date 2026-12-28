@@ -68,7 +68,8 @@ Every screenshot below renders the exact same single-source pure-Alien
 All measurements come from [`bench/touch/results_touch_kit.json`](../bench/touch/results_touch_kit.json) (code + runtime + UI chrome only, excluding demo assets):
 
 - **Zero Core Bloat (`0 B` Impact on Non-Users; [`test_zero_bloat.aln`](../tests/touch_kit/test_zero_bloat.aln)):**
-  - Zero edits to [`src/`](../src/), `lib/touch/`, or `ext/touch/`.
+  - Zero edits to [`src/`](../src/), `lib/touch/`, or the runtime in `ext/touch/`. The iOS package script there adds the Kit's object to
+    its archive. The linker takes it only for an app that imports the Kit's header, and an app without the Kit stays byte-exact.
   - Non-importing targets ([`examples/hello_pure.aln`](../examples/hello_pure.aln), [`examples/touch/counter.aln`](../examples/touch/counter.aln), [`examples/touch/pulse_feed.aln`](../examples/touch/pulse_feed.aln) across `AMBC`, `aot_wasm32`, `aot_swift`, `aot_kotlin`, `aot_arm64`, plus all 16 stripped `make tools` binaries) stay byte-exact identical with zero transitive `lib/touch_kit/*` inputs.
   - All 19 core Kit `.aln` modules measure **3,430 LOC** total (**2,508** standard + **922** `MIR-Mob`, within the `<= 3,440` / `<= 950` budgets).
   - The opt-in add-on tier has its own caps: [`map_canvas.aln`](../lib/touch_kit/map_canvas.aln) `<= 600` LOC and
@@ -398,12 +399,40 @@ Every standard module under [`lib/touch_kit/`](../lib/touch_kit/) compiles under
     [`tkGestureStep`](../ext/touch_kit/web/touch_kit_scroll.mjs),
     [`tkCollapseStepJs`](../ext/touch_kit/web/touch_kit_scroll.mjs)).
 - **iOS ([`AMTouchKitAdapter.h`](../ext/touch_kit/ios/AMTouchKitAdapter.h)):**
-  - [`AMTouchKitViewController`](../ext/touch_kit/ios/AMTouchKitAdapter.h) (`AMUIKitViewController`
-    subclass) with sole-owner [`dispatchCommittedEffects`](../ext/touch_kit/ios/AMTouchKitAdapter.h),
-    runtime-instance guard, Keychain vault, FIFO timers, haptics, native `UISlider` / `UIPickerView` views
-    ([`AMTouchKitCtrlBox`](../ext/touch_kit/ios/AMTouchKitAdapter.h)), reload gating
-    ([`tkRunReload:`](../ext/touch_kit/ios/AMTouchKitAdapter.h)), and serialized sheet-delegate +
-    [`dismissPresentation:`](../ext/touch_kit/ios/AMTouchKitAdapter.h) dismissal.
+  - `AMTouchKitViewController` (`AMUIKitViewController` subclass) with sole-owner
+    [`dispatchCommittedEffects`](../ext/touch_kit/ios/touch_kit_controller.als), runtime-instance guard,
+    [Keychain vault and native services](../ext/touch_kit/ios/touch_kit_services.als),
+    [FIFO timers](../ext/touch_kit/ios/touch_kit_timers.als), haptics, native `UISlider` / `UIPickerView`
+    [views](../ext/touch_kit/ios/touch_kit_controls.als), reload gating, and serialized sheet-delegate + `dismissPresentation:`
+    [dismissal](../ext/touch_kit/ios/touch_kit_origin.als). The header is a small shell. The code is Typed Alien-S without a runtime
+    of its own.
+  - **Setup:** import the header from exactly one Objective-C file of the app, link the archive `AlienTouchIosLeafS` (the
+    `AlienTouchUIKit` package does) and `Security.framework`, and call `installTouchKitDefaults`. A Swift app imports the header in its
+    bridging header too, for the declarations. The [SDK guide](../ext/touch/ios/sdk/README.md#touchkit) has builds without the archive.
+  - **When the methods exist:** the class gets them in its own `+load`, before the `+load` of your categories and subclasses, or with the
+    first message that it receives, if that comes earlier. A method that your category defines wins over the Kit's.
+  - **Hot reload:** the Kit has no reload methods of its own and is the same in every build. The host runs them, and tells the Kit of new code
+    through `notifyCodeEpochCommitted` before it runs the effects of that code.
+  - **Unit tests inside the app:** if the test bundle links the Kit as well, the runtime warns about two copies of the class. Both work.
+    The copy that loads first serves both with its code, and every other copy gets the same methods.
+  - **Exceptions:** an Objective-C exception raised below a Kit method ends the app, for example in a service handler, a notification
+    hook or `valueForKey:`. It can't pass through the Kit's code, so a `@catch` around a Kit call doesn't see it. Catch it in the handler.
+    `presentViewController:animated:completion:` is the exception: what UIKit throws there reaches your `@catch`.
+  - **Origin tags:** `AMTouchKitOriginTag` is made at run time. Use a tag that a method returned, or `NSClassFromString`. An app's own sheet
+    may give `screenId`, `resultingDepth` and `viewEpoch` as `uint32_t` or as `NSNumber`. `nil` reads as 0. With any other type
+    the sheet gets no tag, so it can't dismiss through the Kit.
+  - **Malformed controls:** numeric and boolean config fields that cannot be converted are treated as missing. For example,
+    a slider `min` array uses the default minimum, and a picker `disabled` dictionary leaves the picker enabled. These fields
+    no longer raise an Objective-C exception, and they do not by themselves trigger a native-view fallback event.
+  - **What stays of a vault request:** the Kit makes no string of the text and clears each buffer that held the request or its JSON
+    before it frees it. Two copies are out of its reach. The app's own state keeps what the app put there. The engine's effect buffer
+    keeps the request, the value included, until a later turn overwrites it. Don't treat process memory as free of the secret.
+  - **Differences from the Objective-C Kit:** the share sheet comes up on top of what the controller shows, and fails at once with -31 if it
+    does not come up, while another share in the window has no answer yet, or while another sheet is still coming up. One that the app takes
+    down answers -30. A keychain error on `exists` answers no detail, where it said `0`. An exception from UIKit while it makes a slider or
+    a picker ends the app, where the Kit used to show its placeholder. UIKit documents none for these calls.
+  - **Names:** `installTouchKitDefaults` makes the Kit serve its own names, `touch_kit.secure_store` too. Without it, an app's own handler
+    may serve them.
 - **Android ([`TouchKitAndroidAdapter.java`](../ext/touch_kit/android/TouchKitAndroidAdapter.java)):**
   - An app that shrinks its release build needs [`consumer-rules.pro`](../ext/touch/android/consumer-rules.pro) in
     `proguardFiles`, unless it has the module from `touch_cli.aln pack`. With `shrinkResources`, see the

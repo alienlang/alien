@@ -1,0 +1,218 @@
+;;; tests/touch_kit/ios/sheet_cases.aln -- Dismissal: every check of the Kit in the Objective-C sheet test, under its old number.
+;;;
+;;; An action logs `flush` for the app's input hook, `ask` for its provider and `pop` for the event that the engine gets. A haptic
+;;; effect waits in the engine, so `ack` and the haptic lines show that a pop dispatched its effects once.
+
+(module sheet_cases
+  (import str :as s)
+  (import kit_double :as k)
+  (import kit_probe :as p)
+  (export sheet-cases stock-case owned-case)
+
+  (def- popped ((ep int) (depth int)) -> (list str) (list (cat "pop epoch " (str ep) " depth " (str depth)) "ack" "haptic prepare" "haptic impact 0"))
+  (def- flushed ((xs (list str))) -> (list str) (cons "flush" xs))
+  (def- asked ((xs (list str))) -> (list str) (cons "flush" (cons "ask" xs)))
+  (def- with-world ((name str) (f (fn (p/World) bool (!ffi !io)))) -> bool (!ffi !io)
+    (let ((s0 (p/begin-case name)) (w (p/world))) (f w) (p/end-world w) (p/end-case s0)))
+  ;; How often a word is in a log.
+  (def- times ((x str) (y str)) -> i64 (let ((i (s/index-of x y))) (if (or (null i) (< i 0)) 0 (+ 1 (times (sub x (+ i (len y)) (len x)) y)))))
+  ;; Removes what a refused pop left in the engine.
+  (def- fresh () -> bool (!ffi !io) (progn (p/pending) (k/take-log) t))
+
+  ;; ---- 16 to 31 and 56 to 59: a host overlay's buttons ----
+
+  ;; place 0 is Dismiss and 1 is Back, both in a card. 2 is the backdrop, a child of the overlay itself.
+  (def- place-button ((w p/World) (place i64)) -> int (!ffi !io)
+    (if (= place 2) (p/World-b w)
+      (let ((card (k/autorelease (k/new "UIView"))) (b (p/World-b w))) (k/add-view (p/World-ov w) card) (k/add-view card b) b)))
+  (def- taps ((w p/World) (sid int) (place i64)) -> bool (!ffi !io)
+    (let* ((b (place-button w place)) (tag (+ (* sid 16) 2)) (at0 (if (= sid 0) 40 0)) (id (lambda ((n i64)) -> str (str (+ n (+ at0 place))))) (made (p/tags)))
+      (p/epoch! 31) (p/top-overlay w sid 31) (k/send-1 b "setTag:" tag) (p/hooks w -1 0 0) (fresh) (p/tap w b)
+      (let ((got (k/take-log)))
+        (p/check (id 16) (and (= (times got "flush") 1) (= (times got "pop ") 1) (= (times got "ack") 1) (= (times got "haptic impact") 1)))
+        (p/check (str (+ at0 19)) (s/contains got "pop epoch 31 depth 1\n")))
+      (p/check (cat (id 16) " stamps once") (= (+ made 1) (p/tags)))
+      (if (= sid 0) t (tap-refusals w b (k/prop b "tag")))))
+  (def- tap-refusals ((w p/World) (b int) (tag int)) -> bool (!ffi !io)
+    (let ((ov (p/World-ov w)) (low (p/World-low w)) (home (k/send b "superview")) (made (p/tags)) (sid (/ tag 16)))
+      (fresh) (p/change-at w 9 0) (k/attach! ov nil) (p/tap w b) (k/attach! ov t) (p/quiet "81" made)
+      (k/reparent! b low) (p/change-at w 10 0) (p/tap w b) (k/reparent! b home) (p/quiet "82" made)
+      (p/change-at w 0 0) (k/attach! ov nil) (p/tap w b) (k/attach! ov t) (p/quiet "20" made)
+      (k/send-1 b "setTag:" (+ tag 16)) (p/tap w b) (k/send-1 b "setTag:" tag) (p/quiet "21" made)
+      (k/reparent! b low) (p/tap w b) (k/reparent! b home) (p/quiet "22" made)
+      (p/hooks w 88 0 0) (p/tap w b) (p/expect "23" (asked nil))
+      (p/hooks w -1 0 0) (changes w b sid 1)
+      (p/hooks w -1 0 0) (p/check "29" (not (p/explicit w sid 0 31))) (p/expect "29 p/quiet" nil)
+      (p/check "30" (p/explicit w sid 1 31)) (p/expect "31" (flushed (popped 31 1)))))
+  ;; 24 the screen changes in the flush, 25 the epoch, 26 the instance, 27 the overlay under the same tag, 28 the depth.
+  (def- changes ((w p/World) (b int) (sid int) (mode i64)) -> bool (!ffi !io)
+    (if (> mode 5) (progn (fresh) (p/change-at w 8 0) (p/tap w b) (p/expect "28 depth" (flushed nil)) (p/top-overlay w sid 31))
+      (progn
+        (fresh) (if (= mode 3) (restamp w sid) t) (p/change-at w mode 0) (p/tap w b) (p/expect (str (+ 23 mode)) (flushed nil))
+        (p/epoch! 31) (p/top-overlay w sid 31) (if (= mode 3) (restamp w sid) t) (changes w b sid (+ mode 1)))))
+  ;; An overlay keeps its first tag, so a new instance needs a new overlay association.
+  (def- restamp ((w p/World) (sid int)) -> bool (!ffi !io)
+    (let ((tag (k/associated (p/World-ov w) "alienTouchKitStampAssociation"))) (k/send-1 tag "setInstanceId:" (k/send (p/World-vc w) "activeInstanceId")) t))
+
+  ;; ---- 60 to 73 and 89: epochs, the live top against the provider, and what goes stale in between ----
+
+  (def- went-stale ((id str) (asked0 i64)) -> bool (!ffi !io)
+    (let ((got (k/take-log))) (p/check id (and (= (times got "flush") 1) (= (times got "pop ") 0) (= (times got "ack") 0))) (p/check "89" (= (times got "ask") asked0))))
+  (def- revalidate ((w p/World)) -> bool (!ffi !io)
+    (let ((b (p/World-b w)) (ov (p/World-ov w)) (vc (p/World-vc w)))
+      (p/epoch! 30) (p/top-overlay w 22 31) (k/send-1 b "setTag:" 354) (k/send vc "tkSyncPlainOverlayTags") (p/epoch! 31) (p/hooks w -1 0 0)
+      (fresh)
+      (p/tap w b) (p/expect "60" (flushed (popped 31 1)))
+      ;; Detached or moved in the flush: 71 and 72, and then the provider is not asked, 89. Detached by the provider: 73, and it was.
+      (fresh) (p/hooks w 22 6 0) (p/tap w b) (went-stale "71" 0) (k/attach! ov t)
+      (p/hooks w 22 7 0) (p/tap w b) (went-stale "72" 0) (k/reparent! b ov)
+      (p/hooks w 22 0 6) (p/tap w b) (went-stale "73" 1) (k/attach! ov t)
+      (p/hooks w 22 0 0) (k/send vc "invalidateRuntimeInstance") (let ((made (p/tags))) (p/tap w b) (p/quiet "67" made))
+      (natives w)))
+  (def- natives ((w p/World)) -> bool (!ffi !io)
+    (let ((made (p/tags)))
+      (p/top-sheet w 22 31 0) (p/hooks w 22 0 0) (p/check "61" (not (p/explicit w 22 0 31))) (p/expect "61 p/quiet" nil)
+      (p/check "62" (p/explicit w 22 1 31)) (p/expect "62 pop" (asked (popped 31 1))) (fresh)
+      (p/hooks w 33 0 0) (p/check "63" (not (p/explicit w 33 1 31))) (p/expect "63 p/quiet" nil)
+      (p/top-sheet w 0 31 0) (p/hooks w 0 0 0) (p/check "64 depth" (not (p/explicit w 0 0 31))) (p/check "64" (p/explicit w 0 1 31))
+      (p/expect "64 pop" (asked (popped 31 1)))
+      (fresh) (p/no-top w) (p/check "65" (not (p/explicit w 0 0 31))) (p/expect "65 asked" (asked nil))
+      (p/hooks w -1 0 0) (p/check "65 no provider" (not (p/explicit w 0 0 31))) (p/expect "65 no pop" (flushed nil))
+      (p/check "66 no provider" (not (p/explicit w 44 0 31))) (p/expect "66 no pop" (flushed nil))
+      (p/hooks w 44 0 0) (p/check "66" (p/explicit w 44 0 31)) (p/expect "66 pop" (asked (popped 31 0)))
+      (p/check "61 p/tags" (= (+ made 9) (p/tags))) (own-sheet w)))
+  ;; 68 to 70: the app's own sheet, whose view has a tag.
+  (def- own-sheet ((w p/World)) -> bool (!ffi !io)
+    (let* ((root (k/autorelease (k/new "UIView"))) (shown (k/autorelease (p/sheet-with root))) (vc (p/World-vc w)))
+      (k/attach! root t) (p/top-sheet w 22 31 0) (p/hooks w -1 0 0) (p/stamp w root 22 1 31) (ctx-ov w root) (fresh)
+      (p/swipe w shown) (p/expect "69" (flushed (popped 31 1)))
+      (fresh) (p/change-at w 6 0) (p/swipe w shown) (p/expect "70" (flushed nil)) (k/attach! root t)
+      (p/change-at w 0 0) (k/send vc "invalidateRuntimeInstance") (p/swipe w shown) (p/expect "68" nil)))
+  ;; Makes the changes of a hook act on another view.
+  (def- ctx-ov ((w p/World) (v int)) -> bool !ffi (progn (ffi-write-ptr (p/World-c w) 48 v) t))
+
+  ;; ---- 72 and 75 to 84: the host's own sheet, through its delegate ----
+
+  (def- stock ((w p/World)) -> bool (!ffi !io)
+    (let* ((sheet (p/World-sheet w)) (vc (p/World-vc w)) (inst (k/send vc "activeInstanceId")))
+      (p/epoch! 31) (p/top-sheet w 22 31 sheet) (p/hooks w -1 0 0) (fresh)
+      (p/native-swipe w sheet inst 31 1) (p/expect "75" (flushed (popped 31 1)))
+      (fresh) (p/hooks w 88 0 0) (p/native-swipe w sheet inst 31 1) (p/expect "76" (asked nil))
+      (p/hooks w -1 0 0) (p/top-sheet w 22 31 (p/World-fresh w))
+      (let ((made (p/tags))) (p/native-swipe w sheet inst 31 1) (p/quiet "77" made))
+      (p/top-sheet w 22 31 sheet)
+      (let ((made (p/tags))) (p/native-swipe w sheet (+ inst 1) 31 1) (p/native-swipe w sheet 0 31 1) (p/quiet "78" made))
+      (p/change-at w 12 0) (p/native-swipe w sheet inst 31 1) (p/expect "79" (flushed nil))
+      (p/top-sheet w 22 31 sheet) (p/change-at w 13 0) (p/native-swipe w sheet inst 31 1) (p/expect "80" (flushed nil))
+      (p/top-sheet w 22 31 sheet) (p/hooks w 22 11 0) (p/check "72 sheet" (not (p/explicit w 22 1 31)))
+      (p/expect "72 sheet removed" (flushed nil))
+      (p/hooks w -1 0 0) (p/no-top w)
+      (let ((made (p/tags)) (bare (p/button-in (p/World-low w)))) (p/tap w bare) (p/check "83 nil" (= (k/send vc "tkSyncPlainOverlayTags") 0)) (p/quiet "83" made))
+      (p/top-sheet w 22 31 sheet)
+      (let ((made (p/tags))) (p/check "84" (and (= (k/send vc "tkSyncPlainOverlayTags") 0) (= (p/stamp w 0 22 1 31) 0))) (p/quiet "84 p/quiet" made))))
+
+  ;; ---- 85 to 96: refusals that cost nothing, and stacks that change under a request ----
+
+  (def- still ((w p/World) (inst int) (id str) (sheet int) (ep int) (depth int)) -> bool (!ffi !io)
+    (let ((made (p/tags))) (p/native-swipe w sheet inst ep depth) (p/quiet id made)))
+  (def- guards ((w p/World)) -> bool (!ffi !io)
+    (let* ((sheet (p/World-sheet w)) (vc (p/World-vc w)) (inst (k/send vc "activeInstanceId")) (ov (p/World-ov w)) (b (p/World-b w)))
+      (p/epoch! 31) (p/hooks w 22 0 0) (fresh) (k/present! vc 354 31 ov (p/World-fresh w)) (still w inst "85" 0 31 1)
+      (p/top-sheet w 22 31 (p/World-fresh w)) (still w inst "86" 0 31 1)
+      (p/top-sheet w 22 31 0) (still w inst "87" 0 31 1)
+      (k/present! vc 354 31 ov sheet) (still w inst "90" sheet 31 0) (still w inst "91" sheet 31 1)
+      (p/top-sheet w 22 31 sheet) (still w inst "92" sheet 31 0) (still w inst "93" sheet 30 1)
+      (let ((made (p/tags))) (p/native-swipe w sheet inst 31 1) (p/expect "96" (asked (popped 31 1))) (p/check "96 one tag" (= (+ made 1) (p/tags))))
+      (fresh) (k/send-1 b "setTag:" 354) (p/top-overlay w 22 31) (k/send vc "tkSyncPlainOverlayTags") (p/top-overlay w 22 32)
+      (let ((made (p/tags))) (p/tap w b) (p/quiet "88" made))
+      (p/no-top w) (p/hooks w 44 14 0) (p/check "94" (not (p/explicit w 44 0 31))) (p/expect "94 not asked" (flushed nil))
+      (p/top-sheet w 22 31 sheet) (p/hooks w 22 0 11) (p/check "95" (not (p/explicit w 22 1 31))) (p/expect "95 asked" (asked nil))))
+
+  ;; ---- 97 to 99: a foreign sheet with the identity of the host's top view ----
+
+  (def- foreign ((w p/World)) -> bool (!ffi !io)
+    (let* ((vc (p/World-vc w)) (ov (p/World-ov w)) (custom (p/World-other w)) (sheet (p/World-sheet w)) (own (k/prop sheet "view")) (made (p/tags))
+           (theirs (k/autorelease (p/sheet-with custom))) (on-ov (k/autorelease (p/sheet-with ov))))
+      (p/epoch! 31) (p/hooks w 22 0 0) (p/top-overlay w 22 31) (p/stamp w custom 22 1 31) (p/stamp w own 22 1 31)
+      (k/send vc "tkSyncPlainOverlayTags") (fresh)
+      (p/swipe w theirs) (p/expect "97" nil)
+      (p/swipe w on-ov) (p/expect "99 overlay" (asked (popped 31 1))) (fresh)
+      (p/top-sheet w 22 31 sheet) (p/swipe w theirs) (p/expect "98" nil)
+      (p/swipe w sheet) (p/expect "99" (asked (popped 31 1))) (p/check "99 p/tags" (= (+ made 3) (p/tags)))))
+
+  ;; ---- 100 to 107: a stack of the app's own ----
+
+  (def- none ((w p/World) (id str) (v int)) -> bool (!ffi !io) (let ((made (p/tags))) (p/tap w v) (p/quiet id made)))
+  (def- owned ((w p/World)) -> bool (!ffi !io)
+    (let* ((vc (p/World-vc w)) (root (p/World-low w)) (stale (p/World-other w)) (b (p/button-in root)) (old (p/button-in stale)) (own (k/autorelease (k/new "UIButton")))
+           (bare (k/autorelease (k/new "UIButton"))) (mine (k/autorelease (k/new "UIView"))) (sheet (p/World-sheet w)))
+      (k/attach! own t) (k/attach! bare t) (k/attach! mine t) (p/epoch! 31) (p/no-top w)
+      (p/stamp w root 44 0 31) (p/stamp w own 44 0 31) (p/stamp w stale 44 0 30) (p/hooks w 44 0 0) (fresh)
+      (let ((made (p/tags))) (p/tap w b) (p/expect "100" (asked (popped 31 0))) (fresh) (p/tap w own) (p/expect "101" (asked (popped 31 0))) (p/check "100 p/tags" (= made (p/tags))))
+      (fresh) (none w "102" bare) (none w "103" old) (k/attach! root nil) (none w "104" b)
+      (k/reparent! b mine) (p/stamp w mine 22 1 31) (p/top-overlay w 22 31) (k/send vc "tkSyncPlainOverlayTags") (p/hooks w 22 0 0)
+      (k/send-1 b "setTag:" 0) (none w "105 overlay" b) (k/send-1 b "setTag:" 354) (none w "105 overlay tag" b)
+      (p/top-sheet w 22 31 sheet) (k/send-1 b "setTag:" 0) (none w "105 sheet" b) (k/send-1 b "setTag:" 354) (none w "105" b)))
+
+  ;; 106 a plain view as sender, 108 to 111 a commit that leaves the stack alone, 107 the app's own plain view and a sender of no view.
+  (def- plain ((w p/World)) -> bool (!ffi !io)
+    (let* ((vc (p/World-vc w)) (ov (p/World-ov w)) (b (p/World-b w)) (sheet (p/World-sheet w)) (inst (k/send vc "activeInstanceId")) (view (k/autorelease (k/new "UIView")))
+           (mine (p/World-low w)) (no-view (k/autorelease (k/new "NSObject"))))
+      (k/add-view ov view) (k/send-1 view "setTag:" 354) (k/send-1 b "setTag:" 354) (p/epoch! 31) (p/top-overlay w 22 31)
+      (k/send vc "tkSyncPlainOverlayTags")
+      (p/hooks w -1 0 0) (fresh) (p/tap w view) (p/expect "106" (flushed (popped 31 1)))
+      (fresh) (p/epoch! 32) (p/tap w b) (p/expect "108" (flushed (popped 32 1)))
+      (fresh) (p/change-at w 2 0) (p/tap w b) (p/expect "110" (flushed nil))
+      (p/epoch! 32) (p/hooks w 22 0 2) (p/tap w b) (p/expect "111" (asked nil))
+      (p/epoch! 32) (p/hooks w -1 0 0) (p/top-sheet w 22 31 sheet) (p/native-swipe w sheet inst 31 1)
+      (p/expect "109" (flushed (popped 32 1)))
+      (fresh) (p/no-top w) (p/epoch! 31) (p/hooks w 44 0 0) (p/stamp w mine 44 0 31) (p/tap w mine) (p/expect "107" (asked (popped 31 0)))
+      (fresh) (let ((made (p/tags))) (p/tap w no-view) (p/tap w 0) (p/quiet "107 no view" made))))
+
+  ;; 112 to 114: the request without an epoch.
+  (def- two-arg ((w p/World)) -> bool (!ffi !io)
+    (progn
+      (p/epoch! 32) (p/top-sheet w 22 31 0) (p/hooks w -1 0 0) (fresh) (p/check "112" (p/current w 22 1))
+      (p/expect "112 pop" (flushed (popped 32 1)))
+      (fresh) (p/check "113" (not (p/current w 22 0))) (p/check "113 epoch" (not (p/explicit w 22 1 32))) (p/expect "113 p/quiet" nil)
+      (p/change-at w 2 0) (p/check "113 flush" (not (p/current w 22 1))) (p/expect "113 flush only" (flushed nil))
+      (p/epoch! 32) (p/hooks w 22 0 2) (p/check "113 ask" (not (p/current w 22 1))) (p/expect "113 asked" (asked nil))
+      (p/epoch! 32) (p/no-top w) (p/hooks w 44 0 0) (p/check "114" (p/current w 44 0)) (p/expect "114 pop" (asked (popped 32 0)))))
+
+  ;; ---- 115 to 119: levels that keep the epoch in which they were pushed ----
+
+  (def- levels ((w p/World)) -> bool (!ffi !io)
+    (let* ((vc (p/World-vc w)) (a (p/World-low w)) (b (p/World-ov w)) (back-a (p/button-in a)) (back-b (p/World-b w)) (sheet (p/World-sheet w)) (inst (k/send vc "activeInstanceId")))
+      (p/hooks w -1 0 0) (k/send-1 back-a "setTag:" 1409) (k/send-1 back-b "setTag:" 354)
+      (p/epoch! 31) (k/present! vc 1409 31 a 0) (p/check "115" (not (= (k/send vc "tkSyncPlainOverlayTags") 0)))
+      (p/epoch! 32) (k/present! vc 354 32 b 0) (p/check "115 second" (not (= (k/send vc "tkSyncPlainOverlayTags") 0)))
+      (fresh) (p/tap w back-b) (p/expect "116" (flushed (popped 32 1)))
+      (p/epoch! 33) (k/present! vc 1409 31 a 0) (k/send vc "tkSyncPlainOverlayTags") (fresh) (p/tap w back-a)
+      (p/expect "117" (flushed (popped 33 0)))
+      (p/epoch! 34) (k/send vc "tkSyncPlainOverlayTags") (fresh) (p/tap w back-a) (p/expect "118" (flushed (popped 34 0)))
+      (p/epoch! 35) (k/present! vc 529 35 (p/World-other w) 0) (fresh) (let ((made (p/tags))) (p/tap w back-a) (p/quiet "119" made))
+      (p/epoch! 36) (k/present! vc 705 36 0 sheet) (p/native-swipe w sheet inst 36 0) (p/expect "119 sheet" (flushed (popped 36 0)))
+      (p/epoch! 37) (k/present! vc 705 37 0 (p/World-fresh w)) (fresh)
+      (let ((made (p/tags))) (p/native-swipe w sheet inst 36 0) (p/native-swipe w sheet inst 37 0) (p/quiet "119 stale" made))))
+
+  ;; ---- 120 to 122: a new frame of the same epoch puts a sheet of the same screen on top ----
+
+  (def- frames ((w p/World) (by i64)) -> bool (!ffi !io)
+    (let* ((vc (p/World-vc w)) (sheet (p/World-sheet w)) (own (k/prop sheet "view")) (b (p/button-in own)) (inst (k/send vc "activeInstanceId")))
+      (p/epoch! 1) (p/frame! 1) (p/no-top w) (p/stamp w own 701 0 1) (p/hooks w 701 (if (= by 0) 17 0) (if (= by 0) 0 17)) (fresh)
+      (p/tap w b) (p/expect (str (+ 120 by)) (if (= by 0) (flushed nil) (asked nil)))
+      (p/hooks w -1 0 0) (p/native-swipe w sheet inst 1 0) (p/expect "122" (flushed (popped 1 0)))))
+
+  (def stock-case () -> bool (!ffi !io) (with-world "stock" stock))
+  (def owned-case () -> bool (!ffi !io) (with-world "owned" owned))
+  (def sheet-cases () -> bool (!ffi !io)
+    (progn
+      (each-place 4294967295 0) (each-place 0 0)
+      (with-world "revalidate" revalidate) (stock-case) (with-world "guards" guards) (with-world "foreign" foreign) (owned-case)
+      (with-world "plain" plain) (with-world "two-arg" two-arg) (with-world "levels" levels)
+      (with-world "frame in the flush" (lambda ((w p/World)) -> bool (frames w 0)))
+      (with-world "frame from the provider" (lambda ((w p/World)) -> bool (frames w 1)))))
+  (def- tap-case ((sid int) (place i64)) -> bool (!ffi !io)
+    (let ((s0 (p/begin-case (cat "taps " (str sid) " " (str place)))) (w (p/world))) (taps w sid place) (p/end-world w) (p/end-case s0)))
+  (def- each-place ((sid int) (place i64)) -> bool (!ffi !io)
+    (if (= place 3) t (progn (tap-case sid place) (each-place sid (+ place 1))))))
