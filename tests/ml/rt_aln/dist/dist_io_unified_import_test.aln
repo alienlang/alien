@@ -15,6 +15,7 @@
 
 (import cpu.rt_iface :as rt)
 (import io.register :as io)
+(import io.safetensors :as st-io)
 (import dist_io_core :as d)
 (import dist_io_wire_mixed :as mixed)
 (import dist_io_mixed_helper :as h)
@@ -64,13 +65,16 @@
 (def- dist-stale? (got) -> bool
   (and (pairp got) (eq (car got) 'err) (h/stale? (d/rterr-code (cdr got)) (d/rterr-msg (cdr got)))))
 
-;; Both files open at once: each side issues its own file id, refuses the id of the other, and lists and closes its
-;; own file only. io/register.aln draws safetensors ids from a per-context generation block, while the dist wire uses
-;; its own range. The file on disk loses its name once it is open.
+;; Both files open at once: each side refuses the id of the other and lists and closes its own file only. The plain
+;; side starts a fresh generation block, the dist side its first id past the base, so without separate ranges the ids
+;; would collide. The file on disk loses its name once it is open.
 (def- files ((reg rt/VerbRegistry) (host rt/RtState) st (path str)) -> bool (!ffi !dyn !actors)
   (let* ((a (host-id "open a" (host-rpc reg host (cat "SAFETENSORS_OPEN " path))))
          (_ (x-unlink path)) (b (h/first-word "open b" (dist st "DIST_SAFETENSORS_OPEN /data/b"))))
-    (h/check "each side issues a distinct file id" (not (equal a b)))
+    (h/check "both are the first file of their side"
+      (and (fx< 0 (int a)) (fx< (int a) (d/dist-io-mixed-id-base))
+           (fx= (fxand (fx- (int a) 1) 16777215) 0)
+           (equal b (str (fx+ 1 (d/dist-io-mixed-id-base))))))
     (h/check "dist refuses the plain id" (and (dist-stale? (dist st (cat "DIST_SAFETENSORS_LIST " a " 0 9")))
                                               (dist-stale? (dist st (cat "DIST_SAFETENSORS_INFO " a " #0")))
                                               (dist-stale? (dist st (cat "DIST_SAFETENSORS_LOAD " a " #0 raw")))
@@ -113,9 +117,20 @@
     (h/check "teardown" (eq (car (io/io-teardown-all! host)) 'ok))
     (h/check "destroy" (fx= (rt/rt-state-destroy! host) 0))))
 
+;; Exact generation boundary against the real plain side. safetensors-id-block numbers plain files and writers by
+;; (handle generation << 24) + 1, so generation 65536 starts at 1099511627777 and the largest block ends at 2^59 - 1.
+;; Both must stay below the mixed base, so no plain id ever names a mixed file or writer here.
+(def- gen-boundary () -> bool
+  (h/check "mixed base is 2^59" (fx= (d/dist-io-mixed-id-base) 576460752303423488))
+  (h/check "gen 65536 plain block" (fx= (st-io/safetensors-id-block (fxshl 65536 8)) 1099511627777))
+  (h/check "gen 65536 below base" (fx< (st-io/safetensors-id-block (fxshl 65536 8)) (d/dist-io-mixed-id-base)))
+  (h/check "largest plain block" (fx= (st-io/safetensors-id-block (fxshl 34359738367 8)) 576460752286646273))
+  (h/check "largest plain below base" (fx< (fx+ (st-io/safetensors-id-block (fxshl 34359738367 8)) 16777214) (d/dist-io-mixed-id-base))))
+
 ;; Suite entry point.
 (def xa-cli-main () -> i64 (!io !ffi !dyn !try !fs !actors)
   (let ((total (tables)))
+    (gen-boundary)
     (dispatches (cat "/tmp/alien_ml_dist_io_" (str (sys-time-ns)) ".safetensors"))
     (print (cat "[PASS] dist_io_unified_import_test: " (str total) " verbs in one table, 0 collisions, disjoint ids"))
     0))
