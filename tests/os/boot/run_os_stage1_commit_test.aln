@@ -28,6 +28,13 @@
 (def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
   (if ok passed (progn (print-err (cat "[FAIL] os_stage1_commit: " msg)) nil)))
 
+;; x as any, for malformed witnesses and verdicts the constructors won't build.
+(def- any-id ((x any)) -> any x)
+
+;; r with raw slot i replaced by v (slot 0 is the tag).
+(def- with-slot ((r any) (i i64) (v any)) -> any
+  (any-id (vec-set r i v)))
+
 ;; 16-bit little-endian.
 (def- u16le ((v i64)) -> str (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
 
@@ -417,6 +424,7 @@
          (rec-notok (cm/bpk-commit-issue-token srec sw1 t 3 3 0 2000 1200 500 1000 (sha256 "C") (sha256 "G") t t t t))
          (rec-wdt-ok (cm/bpk-wdt-recovery-confirm-ok-p srec (s/repeat "R" 16) 42 3 3 0 2000 1200 500 1000 t t t))
          (rec-wdt-bn (cm/bpk-wdt-recovery-confirm-ok-p srec (s/repeat "X" 16) 42 3 3 0 2000 1200 500 1000 t t t))
+         (rec-wdt-bn31 (cm/bpk-wdt-recovery-confirm-ok-p srec (cat (s/repeat "R" 15) "Q") 42 3 3 0 2000 1200 500 1000 t t t))
          (rec-wdt-dl (cm/bpk-wdt-recovery-confirm-ok-p srec (s/repeat "R" 16) 42 3 3 0 61000 60000 500 1000 t t t))
          (rec-wdt-sys (cm/bpk-wdt-recovery-confirm-ok-p svc0 (s/repeat "B" 16) 42 3 3 0 2000 1200 500 1000 t t t))
          (rec-c6-no (cm/bpk-commit-c6 srec sw1 t (cm/bpk-token-digest (cm/bootcommitsvc-token srec))))
@@ -438,8 +446,8 @@
                        (res/err-p ro-bad-ho) (res/err-p ro-bad-tpm) (res/ok-p ok-tpm-frz)
                        (equal (bc/releasemanifest-version-label slim-m) "") (null (bc/releasemanifest-apps slim-m))
                        (fx= (cm/commitres-status t-dl-last) 0) (not (fx= (cm/commitres-status t-dl-eq) 0))
-                       (not (fx= (cm/commitres-status rec-notok) 0)) rec-wdt-ok (not rec-wdt-bn) (not rec-wdt-dl)
-                       (not rec-wdt-sys) (not (fx= (cm/commitres-status rec-c6-no) 0)))
+                       (not (fx= (cm/commitres-status rec-notok) 0)) rec-wdt-ok (not rec-wdt-bn) (not rec-wdt-bn31)
+                       (not rec-wdt-dl) (not rec-wdt-sys) (not (fx= (cm/commitres-status rec-c6-no) 0)))
                   "C2: T3-Wasm, strict < dl, ro-T2 (0,0)->C6, ro+TPM refused, recovery WDT confirm without token/C6" ok)))
     ok))
 
@@ -467,8 +475,12 @@
          (pv-stale-bn (cm/make-peerverdict 1 1 9 2 1 (s/repeat "X" 16) 42 (sha256 "RB") 5))
          (pv-contra (cm/make-peerverdict 1 1 9 2 5 bn16 42 (sha256 "RB") 5))
          (sc-ok (cm/make-slotcheck 0 (sha256 au) 7 7 t)) (sc-bad (cm/make-slotcheck 0 (sha256 au) 8 7 t))
+         ;; The SlotCheck that would otherwise succeed, with only its aosu1 wrong (last byte flipped). The slot, write
+         ;; generation and full-ok all match, so only the aosu1 comparison can refuse it.
+         (sc-bad-au (cm/make-slotcheck 0 (cat (sub (sha256 au) 0 31) (bytes-byte (fxxor (byte (sha256 au) 31) 1))) 7 7 t))
          ;; Phase-order + SlotCheck + pre-claim-cut + stale-service/replacement-token ClaimPort refusal!
          (c2-badsc (cm/bpk-commit-c2 svc-tok (bm-be) (bcbm-seed r0) cp cp-st0 sc-bad))
+         (c2-bad-au (cm/bpk-commit-c2 svc-tok (bm-be) (bcbm-seed r0) cp cp-st0 sc-bad-au))
          (c2-dead (cm/bpk-commit-c2 svc-tok (bm-be) (bcbm-seed r0) cp cp-dead sc-ok))
          (sw2 (cm/bpk-store-publish-mount (cm/bpk-store-invalidate sw1)))
          (tok2 (cm/bootcommitsvc-token (cm/commitres-svc (cm/bpk-commit-issue-token (cm/bpk-commit-invalidate-token svc-tok sw2) sw2 t
@@ -518,8 +530,22 @@
          ;; C4r (0 -> 3): refuses mismatched RecWitness (bad boot-nonce / bad aosu1); succeeds on rw-ok (claim_seq 6->9)!
          (c4r-bad1 (cm/bpk-commit-c4r svc-c4 fp-rec sm1 cp cp-st2 rw-bad-bn))
          (c4r-bad2 (cm/bpk-commit-c4r svc-c4 fp-rec sm1 cp cp-st2 rw-bad-dg))
+         ;; The witness that would otherwise succeed, with an integer boot-nonce (slot 6) or aosu1 (slot 3). Every
+         ;; cheap public check runs before a comparison, so both get a clean refusal; the base raised, so this is a
+         ;; fail-closed improvement.
+         (c4r-nonst-bn (cm/bpk-commit-c4r svc-c4 fp-rec sm1 cp cp-st2 (with-slot rw-ok 6 7)))
+         (c4r-nonst-au (cm/bpk-commit-c4r svc-c4 fp-rec sm1 cp cp-st2 (with-slot rw-ok 3 7)))
+         ;; Wrong nonce or digest with nil in an integer slot (boot-index slot 7, trust-epoch slot 4, svn slot 5).
+         ;; The base refused these because the nonce comparison decided first; the guards keep that refusal.
+         (c4r-nil7 (cm/bpk-commit-c4r svc-c4 fp-rec sm1 cp cp-st2 (with-slot rw-bad-bn 7 nil)))
+         (c4r-nil4 (cm/bpk-commit-c4r svc-c4 fp-rec sm1 cp cp-st2 (with-slot rw-bad-bn 4 nil)))
+         (c4r-nil5 (cm/bpk-commit-c4r svc-c4 fp-rec sm1 cp cp-st2 (with-slot rw-bad-dg 5 nil)))
          (c4r-ok (cm/bpk-commit-c4r svc-c4 fp-rec sm1 cp cp-st2 rw-ok))
          (cp-st3 (cdr (car c4r-ok))) (svc-c4r (cm/commitres-svc (cdr c4r-ok)))
+         ;; The R0-ready service with only its anchor pin wrong (last byte flipped). The committed anchor bytes are
+         ;; unchanged, so only the pin comparison can refuse it.
+         (svc-bad-pin (with-slot svc-c4r 1 (with-slot ho-n 28 (cat (sub (sha256 "ANC-COMM") 0 31) (bytes-byte (fxxor (byte (sha256 "ANC-COMM") 31) 1))))))
+         (r0-bad-pin (cm/bpk-commit-r0 svc-bad-pin (lambda ((s any) (idx i64) (w str)) -> (pair any bool) (cons s t)) nil cp cp-st3))
          ;; C5 BEFORE R0 refused; R0 partial (A ok, B fail -> claim_seq 9->11) then retry B (claim_seq 11->12)!
          (c5-prer0 (cm/bpk-commit-c5 svc-c4r (bm-be) bcb-g cp cp-st3 pv-ok))
          (r0-part (cm/bpk-commit-r0 svc-c4r (lambda ((s any) (idx i64) (w str)) -> (pair any bool)
@@ -545,13 +571,29 @@
          (c5-badg (cm/bpk-commit-c5 svc-r0 (bm-be) bcb-g cp cp-st5 pv-badg))
          (c5-stale (cm/bpk-commit-c5 svc-r0 (bm-be) bcb-g cp cp-st5 pv-stale-bn))
          (c5-contra (cm/bpk-commit-c5 svc-r0 (bm-be) bcb-g cp cp-st5 pv-contra))
+         ;; svc-r0's Stage 1 peer is admitted (tag 0), and this row differs from pv-ok only in its aosu1. The nonce
+         ;; matches, so a C5 that read match-bits bit 0 where bit 1 belongs would retire the slot instead.
+         (c5-bad-au (cm/bpk-commit-c5 svc-r0 (bm-be) bcb-g cp cp-st5
+                                      (cm/make-peerverdict 1 1 9 2 1 bn16 42 (sha256 "WRONG") 5)))
+         ;; Integers where the boot-nonce (slot 6) or aosu1 (slot 8) belongs, on the verdict that would otherwise
+         ;; succeed. The public checks decide first, so each gets a clean refusal; the base raised, so this is a
+         ;; fail-closed improvement.
+         (c5-nonst-bn (cm/bpk-commit-c5 svc-r0 (bm-be) bcb-g cp cp-st5 (with-slot pv-ok 6 7)))
+         (c5-nonst-au (cm/bpk-commit-c5 svc-r0 (bm-be) bcb-g cp cp-st5 (with-slot pv-ok 8 7)))
+         ;; Wrong nonce with nil in an integer slot (boot-index slot 7, trust-epoch slot 4). The base refused these
+         ;; because the nonce comparison decided first; the guards keep that refusal.
+         (c5-nil7 (cm/bpk-commit-c5 svc-r0 (bm-be) bcb-g cp cp-st5 (with-slot pv-stale-bn 7 nil)))
+         (c5-nil4 (cm/bpk-commit-c5 svc-r0 (bm-be) bcb-g cp cp-st5 (with-slot pv-stale-bn 4 nil)))
          (c5-ok (cm/bpk-commit-c5 svc-r0 (bm-be) bcb-g cp cp-st5 pv-ok))
          (svc-c5 (cm/commitres-svc (cdr c5-ok)))
          (c6-inv-live (cm/bpk-commit-c6 svc-c5 (cm/bootcommitsvc-sw svc-c5) nil td-tok))
          (c6-stale-dg (cm/bpk-commit-c6 svc-c5 (cm/bootcommitsvc-sw svc-c5) t (sha256 "OTHER-TOK")))
          (c6-ok (cm/bpk-commit-c6 svc-c5 (cm/bootcommitsvc-sw svc-c5) t td-tok))
          (ok t)
-         (ok (chk (and (not (fx= (cm/commitres-status (cdr c2-badsc)) 0)) (not (fx= (cm/commitres-status (cdr c2-dead)) 0))
+         (ok (chk (and (not (fx= (cm/commitres-status (cdr c2-badsc)) 0)) (not (fx= (cm/commitres-status (cdr c2-bad-au)) 0))
+                       (equal (cm/commitres-err (cdr c2-bad-au))
+                              "ERR_STATE: C2 requires fresh full-slot verification with stable running write-gen")
+                       (not (fx= (cm/commitres-status (cdr c2-dead)) 0))
                        (not (fx= (cm/commitres-status (cdr c2-stale-tok)) 0)) (fx= (cm/commitres-status (cdr c2-recerr)) 2)
                        wdt-p-ok (not wdt-p-dead) (not (fx= (cm/commitres-status (cdr c4-pre)) 0))
                        (not (fx= (cm/commitres-status (cdr r0-pre)) 0)) (not (fx= (cm/commitres-status (cdr c5-pre)) 0))
@@ -567,10 +609,22 @@
          (ok (chk (and (fx= (cm/commitres-status (cdr c4-r)) 0)
                        (fx= (cm/storestatusword-claim-seq (cm/bootcommitsvc-sw svc-c4)) 6)
                        (not (fx= (cm/commitres-status (cdr c4r-bad1)) 0)) (not (fx= (cm/commitres-status (cdr c4r-bad2)) 0))
+                       (fx= (cm/commitres-status (cdr c4r-nonst-bn)) 1) (fx= (cm/commitres-status (cdr c4r-nonst-au)) 1)
+                       (equal (cm/commitres-err (cdr c4r-nonst-bn))
+                              "ERR_STATE: C4r requires boot/digest/floor-bound verified RecWitness")
+                       (equal (cm/commitres-err (cdr c4r-nonst-au)) (cm/commitres-err (cdr c4r-nonst-bn)))
+                       (fx= (cm/commitres-status (cdr c4r-nil7)) 1) (fx= (cm/commitres-status (cdr c4r-nil4)) 1)
+                       (fx= (cm/commitres-status (cdr c4r-nil5)) 1)
+                       (equal (cm/commitres-err (cdr c4r-nil7)) (cm/commitres-err (cdr c4r-bad1)))
+                       (equal (cm/commitres-err (cdr c4r-nil4)) (cm/commitres-err (cdr c4r-bad1)))
+                       (equal (cm/commitres-err (cdr c4r-nil5)) (cm/commitres-err (cdr c4r-bad2)))
                        (fx= (cm/commitres-status (cdr c4r-ok)) 0)
                        (fx= (cm/storestatusword-claim-seq (cm/bootcommitsvc-sw svc-c4r)) 9))
                   "C4: per-step claimed C4 (0->5) & typed RecWitness C4r (0->3) advance claim_seq 1->6->9" ok))
          (ok (chk (and (not (fx= (cm/commitres-status (cdr c5-prer0)) 0))
+                       (fx= (cm/commitres-status (cdr r0-bad-pin)) 1)
+                       (equal (cm/commitres-err (cdr r0-bad-pin))
+                              "ERR_CORRUPT: committed anchor bytes mismatch anchor pin")
                        (fx= (cm/commitres-status (cdr r0-part)) 2) (fx= (cm/bootcommitsvc-copy-a svc-r0p) 1)
                        (fx= (cm/bootcommitsvc-copy-b svc-r0p) 0) (fx= (cm/commitres-status (cdr r0-fin)) 0)
                        (equal (car (car r0-fin)) (list 1)) (fx= (cm/bootcommitsvc-copy-b svc-r0) 1)
@@ -580,10 +634,22 @@
                   "C5: claimed R0 (9->11->12), frozen complete-scan pred-tag=1 PERMITS R0, UNKNOWN pred-tag=0 DEFERS R0" ok))
          (ok (chk (and (not (fx= (cm/commitres-status (cdr c5-skip)) 0)) (not (fx= (cm/commitres-status (cdr c5-adm)) 0))
                        (not (fx= (cm/commitres-status (cdr c5-badg)) 0)) (not (fx= (cm/commitres-status (cdr c5-stale)) 0))
-                       (not (fx= (cm/commitres-status (cdr c5-contra)) 0)) (fx= (cm/commitres-status (cdr c5-ok)) 0)
+                       (not (fx= (cm/commitres-status (cdr c5-contra)) 0))
+                       (fx= (cm/commitres-status (cdr c5-bad-au)) 1)
+                       (equal (cm/commitres-err (cdr c5-bad-au))
+                              "ERR_STATE: C5 refused: Stage-1-admitted peer still admits at applicable floor")
+                       (fx= (cm/commitres-status (cdr c5-nonst-bn)) 1)
+                       (equal (cm/commitres-err (cdr c5-nonst-bn))
+                              "ERR_STATE: C5 refused: peer verdict not bound to this boot/slot/gen/epoch/floor")
+                       (fx= (cm/commitres-status (cdr c5-nonst-au)) 1)
+                       (equal (cm/commitres-err (cdr c5-nonst-au)) (cm/commitres-err (cdr c5-bad-au)))
+                       (fx= (cm/commitres-status (cdr c5-nil7)) 1) (fx= (cm/commitres-status (cdr c5-nil4)) 1)
+                       (equal (cm/commitres-err (cdr c5-nil7)) (cm/commitres-err (cdr c5-stale)))
+                       (equal (cm/commitres-err (cdr c5-nil4)) (cm/commitres-err (cdr c5-stale)))
+                       (fx= (cm/commitres-status (cdr c5-ok)) 0)
                        (not (fx= (cm/commitres-status c6-inv-live) 0)) (not (fx= (cm/commitres-status c6-stale-dg) 0))
                        (fx= (cm/commitres-status c6-ok) 0))
-                  "C6a: TPM PeerVerdict C5 & live+digest-bound C6" ok)))
+                  "C6a: TPM PeerVerdict C5 (tag-0 peer with only its aosu1 wrong, and non-string nonce/aosu1, by exact text) & live+digest-bound C6" ok)))
     ok))
 
 ;; Test non-TPM T2-HOST C4/C4r N/A (-1) & C5 floor cross-checks + sticky C3 single-reboot fence!
@@ -624,6 +690,16 @@
          (sh-fc2 (cm/bpk-commit-c2 sh-f0 (bm-be) (bcbm-seed r0) cp-hf (cons sw1 t) sc-au1))
          (sh-fc5-ok (cm/bpk-commit-c5 (cm/commitres-svc (cdr sh-fc2)) (bm-be) (car (car sh-fc2)) cp-hf (cdr (car sh-fc2))
                                       (cm/make-peerverdict 1 1 9 1 5 kn16 42 "" 1)))
+         ;; The same failed peer (Stage 1 tag=1, empty aosu1 on both sides) with the boot nonce's last byte flipped.
+         ;; The aosu1 verdict matches and the Stage-1-admitted check doesn't apply to a tag=1 peer, so only the
+         ;; nonce bit can refuse this row, and a C5 that read the two match-bits verdicts the other way round would
+         ;; retire the slot instead.
+         (sh-fc5-stale (cm/bpk-commit-c5 (cm/commitres-svc (cdr sh-fc2)) (bm-be) (car (car sh-fc2)) cp-hf (cdr (car sh-fc2))
+                                         (cm/make-peerverdict 1 1 9 1 5 (cat (s/repeat "K" 15) "J") 42 "" 1)))
+         ;; The successful row again, with an integer aosu1 (slot 8). Stage 1 already failed this peer, so the
+         ;; aosu1 decides nothing and plain equal never read it; comparing it anyway would raise here.
+         (sh-fc5-nonst-au (cm/bpk-commit-c5 (cm/commitres-svc (cdr sh-fc2)) (bm-be) (car (car sh-fc2)) cp-hf (cdr (car sh-fc2))
+                                            (with-slot (cm/make-peerverdict 1 1 9 1 5 kn16 42 "" 1) 8 7)))
          ;; GOOD boot where Step 7 spent bcb_seq=BA-MAX-ID -> C2 refresh hits REFUSED, latches bcb-frozen, C4 succeeds!
          (r-term (ctl/make-bootcontrol 0 (ba/BA-MAX-ID) 5 0 (ctl/BPK-ST-GOOD) 2 (ctl/BPK-ST-EMPTY) 0 (sha256 "RA") (bc/bpk-zero32) 5 0 5 0))
          (ho-gt (sample-handoff (s/repeat "T" 16) segs 0 0 0 (ctl/BPK-ST-GOOD) 2 (ctl/bpk-aosc-encode r-term) au 1 0 (bc/bpk-empty-rv 1)))
@@ -670,7 +746,12 @@
                        (not (cm/bootcommitsvc-token-live (cm/commitres-svc (cdr sh-ar0-dead))))
                        (fx= (cm/commitres-status (cdr sh-ar0-badsw)) 1)
                        (not (cm/bootcommitsvc-r0-done (cm/commitres-svc (cdr sh-ar0-badsw))))
-                       (fx= (cm/commitres-status (cdr sh-fc5-ok)) 0)
+                       (fx= (cm/commitres-status (cdr sh-fc5-ok)) 0) (fx= (cm/commitres-status (cdr sh-fc5-nonst-au)) 0)
+                       (fx= (cm/commitres-status (cdr sh-fc5-stale)) 1)
+                       (equal (cm/commitres-err (cdr sh-fc5-stale))
+                              "ERR_STATE: C5 refused: peer verdict not bound to this boot/slot/gen/epoch/floor")
+                       (equal (cm/commitres-err (cdr sh-ac5-ref))
+                              "ERR_STATE: C5 refused: Stage-1-admitted peer still admits at applicable floor")
                        (not (fx= (cm/commitres-status (cdr sgt-c2)) 0))
                        (cm/bootcommitsvc-bcb-frozen (cm/commitres-svc (cdr sgt-c2)))
                        (not (cm/bootcommitsvc-c2-durable (cm/commitres-svc (cdr sgt-c2))))
@@ -680,7 +761,7 @@
                        (fx= (cm/commitres-status (cdr sc3-re)) 2) (cm/bootcommitsvc-need-c3-reboot sc3-re-s)
                        (cm/bootcommitsvc-claim-unresolved sc3-re-s) (not (fx= (cm/commitres-status (cdr sc3-re-c4)) 0))
                        (fx= (cm/bootcommitsvc-copy-b r0-re-s) 1) (cm/bootcommitsvc-claim-unresolved r0-re-s))
-                  "C6b: T2-HOST C4/C5, terminal GOOD C2->restricted C4, sticky C3 fence, C2/R0 cp-rec err latch & MATCH" ok)))
+                  "C6b: T2-HOST C4/C5 (both C5 refusals by exact text, tag=1 empty-aosu1 flipped nonce included), terminal GOOD C2->restricted C4, sticky C3 fence, C2/R0 cp-rec err latch & MATCH" ok)))
     ok))
 
 ;; Test Section 8.6 / 8.7 phase-2 formatter decision table (incl. BA-MAX-ID & unknown verdict) & pin-first AOSFB1!
@@ -712,8 +793,13 @@
                        (res/err-p (cm/bpk-format-check-aosfb1 fb-ok 65536 (sha256 "BAD") cids 4096))
                        (res/err-p (cm/bpk-format-check-aosfb1 fb-miss 65536 pin cids 4096))
                        (res/err-p (cm/bpk-format-check-aosfb1 fb-ok 65536 pin (list (car cids)) 4096))
+                       ;; Correct objects with one expected CID flipped in its last byte: the objects still pass
+                       ;; their BlobRef checks, so only the CID comparison can refuse this.
+                       (res/err-p (cm/bpk-format-check-aosfb1 fb-ok 65536 pin
+                                      (list (cat (sub (car cids) 0 31) (bytes-byte (fxxor (byte (car cids) 31) 1)))
+                                            (car (cdr cids))) 4096))
                        (res/err-p (cm/bpk-format-check-aosfb1 fb-tamp 65536 pin cids 4096)))
-                  "F2: pin-first AOSFB1 rejects wrong pin, missing object, extra object, and same-length tampered object" ok))
+                  "F2: pin-first AOSFB1 rejects wrong pin, missing object, extra object, wrong CID value, and same-length tampered object" ok))
          (ok (chk (and (fx= (cm/bpk-format-next-step 2 1 1 t) 0) (fx= (cm/bpk-format-next-step 2 2 1 nil) 0)
                        (fx= (cm/bpk-format-next-step 2 2 2 t) 2))
                   "F3: phase-2 milestone progression & rewind" ok)))

@@ -9,10 +9,22 @@
 ;;; rollover Steps 1 to 4), the BootBackend execution wrappers (the read-slice/write-slice/erase-block/is-range-blank/
 ;;; flush subset of AlienFS FsBackend), the injected FloorPort floor sequencing of Section 7.3, and the anchor-copy
 ;;; planner of Section 7.4. AOSC is untrusted steering (P1): nothing here grants authority, so a hostile medium can
-;;; only deny service. Imports result, os.boot_access and os.boot_sm only: no keystore, no crypto, no codec.
+;;; only deny service. Imports result, ct, os.boot_access and os.boot_sm only: no keystore, no crypto primitives,
+;;; no codec.
+;;;
+;;; Equality between byte strings here uses ct/ct-eq, which scans the whole public length with no early exit (the
+;;; erased-byte and CRC checks on untrusted media aren't string equality and keep their own shapes). None of these
+;;; values is a secret or a cryptographic signature, though: AOSC records and bpk-scan-sig snapshots (the s0 and s1
+;;; of the SCAN op) are untrusted media a hostile medium can read, and release and anchor digests are public SHA-256
+;;; values. They share the commit service's comparison discipline anyway, so a verdict doesn't show where two values
+;;; first differ. Cheap public guards such as the steering scalars, the epoch and a 32-byte length still decide
+;;; first, so no oversized input is scanned before a refusal, and paired fixed comparisons that pass them both run
+;;; together before either verdict is used (match-bits). Plain equal remains only for empty-string checks, which
+;;; read public length, and for the internally produced ERR_LIMIT prefix.
 
 (module os.boot_ctl
   (import result :as res)
+  (import ct :as ct)
   (import os.boot_access :as ba)
   (import os.boot_sm :as sm)
   (export
@@ -103,6 +115,21 @@
   ;; True when d is a non-zero 32-byte digest.
   (def- digest-ok-p ((d str)) -> bool
     (and (fx= (len d) 32) (not (all-zero-p d))))
+
+  ;; Verdict bits for two byte-string comparisons: bit 0 when a matches a1, bit 1 when b matches b1. Both
+  ;; comparisons always run and the bits combine arithmetically, so one verdict can't skip the other comparison.
+  (def- match-bits ((a str) (a1 str) (b str) (b1 str)) -> i64
+    (let ((x (ct/ct-eq a a1)) (y (ct/ct-eq b b1)))
+      (fx+ (if x 1 0) (if y 2 0))))
+
+  ;; Raw struct slot i of v (slot 0 is the tag), or nil when v has no such slot. The typed accessors raise on a
+  ;; malformed field before a guard can see it, so a public boundary that must answer nil reads slots here first.
+  (def- raw-slot ((v any) (i i64)) -> any
+    (if (and (vecp v) (fx>= i 0) (fx< i (vec-len v))) (vec-ref v i) nil))
+
+  ;; True when slot i holds the same integer in a and b. A nil or non-integer slot is a mismatch, never a raise.
+  (def- int-slot-eq-p ((a any) (b any) (i i64)) -> bool
+    (let ((x (raw-slot a i)) (y (raw-slot b i))) (and (fixnump x) (fixnump y) (fx= x y))))
 
   ;; Castagnoli CRC32C of all of b (the runtime builtin).
   (def bpk-crc32c ((b str)) -> i64
@@ -275,7 +302,7 @@
 
   ;; True when every record in rs encodes identically to r (identical duplicates count as one).
   (def- all-same-p ((rs (list BootControl)) (r BootControl)) -> bool
-    (or (null rs) (and (equal (bpk-aosc-encode (car rs)) (bpk-aosc-encode r)) (all-same-p (cdr rs) r))))
+    (or (null rs) (and (ct/ct-eq (bpk-aosc-encode (car rs)) (bpk-aosc-encode r)) (all-same-p (cdr rs) r))))
 
   ;; The signature a re-classification of one block's reads must reproduce exactly: the block's class, selected record
   ;; and highest VALID bcb_seq and boot_seq, then every slot in order with its class and, for a complete data read,
@@ -322,7 +349,7 @@
   (def bpk-select ((b0 BlockScan) (b1 BlockScan)) -> Selection
     (let* ((h0 (blockscan-high b0)) (h1 (blockscan-high b1)) (h (max2 h0 h1)) (c0 (blockscan-class b0)) (c1 (blockscan-class b1))
            (v0 (fx= c0 (BPK-BK-VALID))) (v1 (fx= c1 (BPK-BK-VALID))) (both (and v0 v1))
-           (same (and both (equal (bpk-aosc-encode (blockscan-record b0)) (bpk-aosc-encode (blockscan-record b1)))))
+           (same (and both (ct/ct-eq (bpk-aosc-encode (blockscan-record b0)) (bpk-aosc-encode (blockscan-record b1)))))
            (w (sm/sm-ctl-mirror-winner (if v0 1 0) h0 (if v1 1 0) h1 (if same 1 0)))
            (row (cond
                   ((or (fx= c0 (BPK-BK-UNKNOWN)) (fx= c1 (BPK-BK-UNKNOWN))) 1)
@@ -353,7 +380,7 @@
   ;; the ordinary protocol).
   (def bpk-predecessor-ok-p ((s0 Selection) (expected BootControl)) -> bool
     (and (bpk-aosc-valid-p expected) (fx>= (selection-block s0) 0) (not (fx= (selection-row s0) 1))
-         (equal (bpk-aosc-encode (selection-record s0)) (bpk-aosc-encode expected))))
+         (ct/ct-eq (bpk-aosc-encode (selection-record s0)) (bpk-aosc-encode expected))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. BCB-RESET, the publication ledger and the record transitions (Sections 6.2 step 7, 7.2 and 7.4)
@@ -434,14 +461,19 @@
                                        (if aa (envelope-rel-seq ea) 0) (if ab (envelope-rel-seq eb) 0)))))))
 
   ;; True when two records agree on every steering field (everything except bcb_seq and boot_seq), compared field by
-  ;; field, so a publication from a to b would be a no-op and is not made.
+  ;; field, so a publication from a to b would be a no-op and is not made. All ten public scalars decide first, read
+  ;; as raw slots because the typed accessors would raise on a malformed one (flags 1, active 4, state-a 5,
+  ;; tries-a 6, state-b 7, tries-b 8, svn-a 11, svn-b 12, rel-seq-a 13, rel-seq-b 14; release-a and release-b are
+  ;; slots 9 and 10). A nil or non-integer scalar, or a release that isn't a string, answers nil instead of raising,
+  ;; which keeps the old plain-equal answer for a record whose releases already differed ahead of a bad trailing
+  ;; scalar. Only records that pass every guard reach match-bits, where both release comparisons then run together.
   (def bpk-steering-equal-p ((a BootControl) (b BootControl)) -> bool
-    (and (fx= (bootcontrol-flags a) (bootcontrol-flags b)) (fx= (bootcontrol-active a) (bootcontrol-active b))
-         (fx= (bootcontrol-state-a a) (bootcontrol-state-a b)) (fx= (bootcontrol-tries-a a) (bootcontrol-tries-a b))
-         (fx= (bootcontrol-state-b a) (bootcontrol-state-b b)) (fx= (bootcontrol-tries-b a) (bootcontrol-tries-b b))
-         (equal (bootcontrol-release-a a) (bootcontrol-release-a b)) (equal (bootcontrol-release-b a) (bootcontrol-release-b b))
-         (fx= (bootcontrol-svn-a a) (bootcontrol-svn-a b)) (fx= (bootcontrol-svn-b a) (bootcontrol-svn-b b))
-         (fx= (bootcontrol-rel-seq-a a) (bootcontrol-rel-seq-a b)) (fx= (bootcontrol-rel-seq-b a) (bootcontrol-rel-seq-b b))))
+    (and (int-slot-eq-p a b 1) (int-slot-eq-p a b 4) (int-slot-eq-p a b 5) (int-slot-eq-p a b 6)
+         (int-slot-eq-p a b 7) (int-slot-eq-p a b 8) (int-slot-eq-p a b 11) (int-slot-eq-p a b 12)
+         (int-slot-eq-p a b 13) (int-slot-eq-p a b 14)
+         (stringp (raw-slot a 9)) (stringp (raw-slot b 9)) (stringp (raw-slot a 10)) (stringp (raw-slot b 10))
+         (fx= (match-bits (bootcontrol-release-a a) (bootcontrol-release-a b)
+                          (bootcontrol-release-b a) (bootcontrol-release-b b)) 3)))
 
   ;; r with flags, bcb_seq, boot_seq and active replaced.
   (def- with-header ((r BootControl) (flags i64) (bcb i64) (boot i64) (active i64)) -> BootControl
@@ -652,7 +684,7 @@
   (def- last-holding ((rs (list SlotRead)) (w str) (i i64) (found i64)) -> i64
     (cond
       ((null rs) found)
-      ((and (fx= (slotread-status (car rs)) 1) (equal (slotread-bytes (car rs)) w)) (last-holding (cdr rs) w (fx+ i 1) i))
+      ((and (fx= (slotread-status (car rs)) 1) (ct/ct-eq (slotread-bytes (car rs)) w)) (last-holding (cdr rs) w (fx+ i 1) i))
       (t (last-holding (cdr rs) w (fx+ i 1) found))))
 
   ;; True when some slot of rs after index v is INVALID (readable, not a VALID record).
@@ -872,12 +904,12 @@
                   ((fx= k (BPK-OP-READBACK))
                    (let ((rd ((bootbackend-read-slice be) st off stride)))
                      (cons st (if (res/err-p rd) (res/Err (res/err-err rd))
-                                (res/Ok (and (fx= (len (res/ok-val rd)) stride) (equal (sub (res/ok-val rd) 0 128) w)))))))
+                                (res/Ok (and (fx= (len (res/ok-val rd)) stride) (ct/ct-eq (sub (res/ok-val rd) 0 128) w)))))))
                   ((fx= k (BPK-OP-SCAN))
                    (let ((s0 (bpk-scan-sig g (bpk-exec-scan-block be st 0))) (s1 (bpk-scan-sig g (bpk-exec-scan-block be st 1))))
                      (cons st (if (or (fx= (byte s0 0) (BPK-BK-UNKNOWN)) (fx= (byte s1 0) (BPK-BK-UNKNOWN)))
                                   (res/Err "re-classification found UNKNOWN block")
-                                (res/Ok (and (equal s0 (bootop-sig0 o)) (equal s1 (bootop-sig1 o))))))))
+                                (res/Ok (fx= (match-bits s0 (bootop-sig0 o) s1 (bootop-sig1 o)) 3))))))
                   ((or (fx= k (BPK-OP-BLANK)) (fx= k (BPK-OP-BLANK-SLOT)))
                    (let ((b ((bootbackend-is-range-blank be) st off (if (fx= k (BPK-OP-BLANK)) (bootgeom-block-size g) stride))))
                      (cons st (res/Ok (and (res/ok-p b) (res/ok-val b))))))
@@ -1106,13 +1138,19 @@
         ((and (fx= act 1) okb) rot-b)
         (t ""))))
 
-  ;; Classify one anchor copy digest against hw-epoch, hw-aost1 and res-aost1.
+  ;; Classify one anchor copy digest against hw-epoch, hw-aost1 and res-aost1. A match or a reservation needs a
+  ;; 32-byte digest on the other side, so the public length of the copy decides first and an oversized copy is
+  ;; never scanned; a 32-byte copy then runs both comparisons together in match-bits, with the epoch and digest
+  ;; guards applied to the finished bits, because a reservation doesn't depend on the epoch.
   (def- copy-state ((hw-epoch i64) (hw-aost1 str) (copy str) (res-aost1 str)) -> i64
-    (cond
-      ((and (fx>= hw-epoch 2) (fx<= hw-epoch (ba/BA-MAX-U32)) (digest-ok-p hw-aost1) (equal copy hw-aost1))
-       (BPK-ANC-MATCH))
-      ((and (digest-ok-p res-aost1) (equal copy res-aost1)) (BPK-ANC-RESERVED))
-      (t (BPK-ANC-FREE))))
+    (if (not (fx= (len copy) 32))
+        (BPK-ANC-FREE)
+      (let ((m (match-bits copy hw-aost1 copy res-aost1)))
+        (cond
+          ((and (fx>= hw-epoch 2) (fx<= hw-epoch (ba/BA-MAX-U32)) (digest-ok-p hw-aost1) (fx= (fxand m 1) 1))
+           (BPK-ANC-MATCH))
+          ((and (digest-ok-p res-aost1) (fx= (fxand m 2) 2)) (BPK-ANC-RESERVED))
+          (t (BPK-ANC-FREE))))))
 
   ;; Compute per-copy anchor states (st-a . st-b) from Section 7.4: at epoch 1 no copy is matching; if both copies
   ;; hash to the reserving rotation, copy B is reserved and copy A is free.
@@ -1128,22 +1166,28 @@
   ;; 7.4). At epoch 1, once a reservation ends, stateless re-evaluation reaches (free, free) and selects copy A (safe
   ;; because both copies are free and no copy matches at epoch 1).
   (def bpk-anchor-plan ((hw-epoch i64) (hw-aost1 str) (copy-a str) (copy-b str) (res-aost1 str) (prep-aost1 str)) -> AnchorPlan
+    ;; The public epoch and digest guards decide first, so a refusal never scans an oversized prep-aost1. Once they
+    ;; pass, prep-aost1 is empty or 32 bytes, and the duplicate check and both copy comparisons run before any of
+    ;; their verdicts is used.
     (if (or (fx< hw-epoch 1) (fx> hw-epoch (ba/BA-MAX-U32))
             (and (fx>= hw-epoch 2) (not (digest-ok-p hw-aost1)))
             (and (not (equal res-aost1 "")) (not (digest-ok-p res-aost1)))
-            (and (not (equal prep-aost1 ""))
-                 (or (not (digest-ok-p prep-aost1)) (and (fx>= hw-epoch 2) (equal prep-aost1 hw-aost1)))))
+            (and (not (equal prep-aost1 "")) (not (digest-ok-p prep-aost1))))
         (make-anchorplan (BPK-ANC-FREE) (BPK-ANC-FREE) nil (BPK-ANC-REFUSED))
-      (let* ((sts (bpk-anchor-states hw-epoch hw-aost1 copy-a copy-b res-aost1))
-             (sa (car sts)) (sb (cdr sts)) (rv (BPK-ANC-RESERVED))
-             (fa (fx= (sm/sm-ctl-anchor-copy-safe sa) 1)) (fb (fx= (sm/sm-ctl-anchor-copy-safe sb) 1))
-             ;; R0 rewrites exactly the FREE copies at epoch >= 2.
-             (r0 (cond ((fx< hw-epoch 2) nil) (fa (if fb (list 0 1) (list 0))) (fb (list 1)) (t nil))))
-        (make-anchorplan sa sb r0
-                         (cond
-                           ((equal prep-aost1 "") (BPK-ANC-NONE))
-                           ((or (fx= sa rv) (fx= sb rv))
-                            (if (equal (if (fx= sa rv) copy-a copy-b) prep-aost1) (BPK-ANC-NONE) (BPK-ANC-REFUSED)))
-                           ((not (null r0)) (BPK-ANC-WAIT-R0))
-                           ((fx< hw-epoch 2) 0)
-                           (t 1)))))))
+      (let* ((dup (ct/ct-eq prep-aost1 hw-aost1)) (pm (match-bits copy-a prep-aost1 copy-b prep-aost1)))
+        (if (and (not (equal prep-aost1 "")) (fx>= hw-epoch 2) dup)
+            (make-anchorplan (BPK-ANC-FREE) (BPK-ANC-FREE) nil (BPK-ANC-REFUSED))
+          (let* ((sts (bpk-anchor-states hw-epoch hw-aost1 copy-a copy-b res-aost1))
+               (sa (car sts)) (sb (cdr sts)) (rv (BPK-ANC-RESERVED))
+               (fa (fx= (sm/sm-ctl-anchor-copy-safe sa) 1)) (fb (fx= (sm/sm-ctl-anchor-copy-safe sb) 1))
+               ;; R0 rewrites exactly the FREE copies at epoch >= 2.
+               (r0 (cond ((fx< hw-epoch 2) nil) (fa (if fb (list 0 1) (list 0))) (fb (list 1)) (t nil))))
+          (make-anchorplan sa sb r0
+                           (cond
+                             ((equal prep-aost1 "") (BPK-ANC-NONE))
+                             ((or (fx= sa rv) (fx= sb rv))
+                              (let ((bit (if (fx= sa rv) 1 2)))
+                                (if (fx= (fxand pm bit) bit) (BPK-ANC-NONE) (BPK-ANC-REFUSED))))
+                             ((not (null r0)) (BPK-ANC-WAIT-R0))
+                             ((fx< hw-epoch 2) 0)
+                             (t 1)))))))))
