@@ -1,0 +1,76 @@
+;;; Static Alien symbolization over synthetic ELF64 bytes. These are data, never executed.
+(import devtools.prof_elf :as elf)
+(import result :as r)
+(import str :as s)
+(import cu_show :as w)
+
+;; Unsigned 16-bit field in ELF little-endian order.
+(def- le16 ((n i64)) -> str (sub (bytes-u32 n) 0 2))
+
+;; The low 32 bits represent a signed relative displacement in BTBL3.
+(def- rel32 ((n i64)) -> str (bytes-u32 (fxand n 4294967295)))
+
+;; ELF64 header with two PT_LOAD entries and no section or dynamic tables.
+(def- header () -> str
+  (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (s/repeat (bytes-byte 0) 9)
+    (le16 2) (le16 62) (bytes-u32 1) (bytes-u64 4194480) (bytes-u64 64) (bytes-u64 0) (bytes-u32 0)
+    (le16 64) (le16 56) (le16 2) (s/repeat (bytes-byte 0) 6)))
+
+;; File-backed segment, aligned at 256 bytes. memsz may include one zero-fill byte at the file end.
+(def- load ((flags i64) (off i64) (addr i64) (files i64) (mem i64)) -> str
+  (cat (bytes-u32 1) (bytes-u32 flags) (bytes-u64 off) (bytes-u64 addr) (bytes-u64 addr)
+    (bytes-u64 files) (bytes-u64 mem) (bytes-u64 256)))
+
+;; A pair stores name and function addresses. BTBL3 measures each displacement from its own field.
+;; The special name 1 is a runtime barrier, not an address.
+(def- entry ((rel bool) (offset i64) (name i64) (fn-addr i64)) -> str
+  (if rel
+    (let ((va (fx+ 4194304 offset)))
+      (cat (rel32 (if (fx= name 1) 1 (fx- name va))) (rel32 (fx- fn-addr (fx+ va 4)))))
+    (cat (bytes-u64 name) (bytes-u64 fn-addr))))
+
+;; The table marker is at file offset 200; the first record starts at 224. Code spans [0,320).
+;; One name is behind its record, one ahead in a second, read-only segment. Records are not in address order.
+(def- image ((rel bool) (east str) (name-filesz i64) (east-code i64)) -> str
+  (let* ((nul (bytes-byte 0)) (width (if rel 8 16))
+         (head (cat (header) (load 5 0 4194304 320 320) (load 4 512 5242880 name-filesz (fx+ (len east) 1))))
+         (body (cat head (s/repeat nul 16) "west" (s/repeat nul 4)
+                 (bytes-u64 0) (bytes-u64 (if rel 1112817988 1112817987)) (bytes-u64 0)
+                 (entry rel 224 5242880 east-code)
+                 (entry rel (fx+ 224 width) 4194496 4194480)
+                 (entry rel (fx+ 224 (fx* 2 width)) 1 4194490)
+                 (s/repeat nul width))))
+    (cat body (s/repeat nul (fx- 512 (len body))) east nul)))
+
+;; Serialize the symbol vector in returned order, leaving empty names visible.
+(def- entries ((syms (vec (pair i64 str))) (i i64)) -> (list str)
+  (if (fx>= i (len syms)) nil
+    (let ((sym (at syms i)))
+      (cons (cat (str (car sym)) "=" (cdr sym)) (entries syms (fx+ i 1))))))
+
+;; Show every returned address and name, including empty names, or the exact refusal.
+(def- report ((bytes str)) -> str
+  (match (elf/parse-symtab bytes t)
+    ((r/Err e) (cat "err|" e))
+    ((r/Ok syms) (cat "ok|" (string-join (entries syms 0) ",")))))
+
+;; Each format returns address-sorted values; the absolute frame also checks the file-span and address edges.
+(def- check-layout () -> nil !io
+  (progn
+    (w/check "btbl2-absolute-last-code-byte" (report (image nil "east" 5 4194623)) "ok|4194480=west,4194490=,4194623=east,4194624=")
+    (w/check "btbl3-relative-plus-minus" (report (image t "east" 5 4194488)) "ok|4194480=west,4194488=east,4194490=,4194624=")
+    (w/check "btbl2-code-one-past" (report (image nil "east" 5 4194624)) "err|malformed BTBL2 function pointer")
+    (w/check "btbl2-code-in-read-only-segment" (report (image nil "east" 5 5242881)) "err|malformed BTBL2 function pointer")
+    (w/check "btbl2-nul-in-zero-fill" (report (image nil "east" 4 4194623)) "err|malformed BTBL2 name pointer")))
+
+;; Both names are printable and fully mapped including the NUL. Only the 4097-byte name exceeds the limit.
+(def- check-name-bound () -> nil !io
+  (let ((max-name (s/repeat "n" 4096)))
+    (progn
+      (w/check "btbl3-name-4096" (report (image t max-name 4097 4194488))
+        (cat "ok|4194480=west,4194488=" max-name ",4194490=,4194624="))
+      (w/check "btbl3-name-4097" (report (image t (cat max-name "n") 4098 4194488)) "err|malformed BTBL3 name pointer"))))
+
+;; Run the same fixed ELF data through the static parser on either host.
+(def xa-cli-main () -> i64 !io
+  (progn (check-layout) (check-name-bound) (print "complete") 0))

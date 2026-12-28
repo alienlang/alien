@@ -156,6 +156,7 @@
     "win64_audio_parity_test.aln"
     "win64_jpeg_containers_parity_test.aln"
     "win64_media_codec_dsp_parity_test.aln"
+    "win64_core_utils_mods_parity_test.aln"
     "win64_machine_wire_stats_parity_test.aln"
     "win64_checked_formats_parity_test.aln"
     "win64_compress_zstd_bzip2_lzma_parity_test.aln"

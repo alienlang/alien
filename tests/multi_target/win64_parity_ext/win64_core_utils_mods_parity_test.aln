@@ -1,0 +1,72 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare pure sharding, proof-catalog and static symbolization utilities on Linux and Win64.
+;;; Each probe checks independently derived answers, prints the actual values, and ends with complete.
+;;; Run from the repository root. Unset WINEPREFIX; --no-skip requires Wine and a Windows linker.
+;;; Not covered: check-proof-catalog, find-dup-str, run-shard-items, slice-receipt, the older BTBL1 format, and a file that is not ELF.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; The independent programs, largest compile first.
+(def- programs () -> (list str) (list "catalog" "symbols" "shards"))
+
+;; The probes may print; they may not read the host, open files, or start workers.
+(def- builds ((opt str) (win bool)) -> (list h/Build)
+  (h/with-more (h/builds (programs) opt win) (h/make-more "" (list "--caps" "io") nil nil 0)))
+
+;; Run each executable in a bounded job with its own stdout and stderr files.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Require exit 0, empty stderr and a complete transcript that rejects all planted byte damage.
+;; For each probe, keep only a valid Linux -O1 baseline; compare all other builds against it.
+(def- collect ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str)) (baseline bool))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs)) (r (car rs)) (label (h/label b)) (got (at r 1))
+           (ran (h/check-run st (cat label " passes the known answers") r))
+           (quiet (equal (at r 2) ""))
+           (damages (and (fx= (at r 0) 0) quiet (h/tampering-refused? got)))
+           (st1 (tally3-check ran (cat label " has empty stderr") quiet))
+           (st2 (tally3-check st1 (cat label " is complete and rejects tampering") damages)))
+      (if (not quiet) (print-err (at r 2)) nil)
+      (if baseline
+        (collect st2 (cdr bs) (cdr rs) (if damages (put refs (h/title b) got) refs) baseline)
+        (collect (tally3-check st2 (cat label " prints the same bytes")
+                   (and damages (h/same? (get-or refs (h/title b) "") got)))
+          (cdr bs) (cdr rs) refs baseline)))))
+
+;; Use the harness's PE checks, including the exact system DLL allowlist, before running Wine.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (not (equal (h/tools-no-linker tools) "")) st
+    (let ((linked (h/link-all st env bs tools)))
+      (if (or (not (equal (h/tools-no-runner tools) "")) (fx> (nth 1 linked) 0)) linked
+        (let* ((work (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools))))
+               ;; Let the first process initialize this prefix before starting other Windows probes.
+               (first-run (h/run-files env 1 (list (car work))))
+               (first-check (collect linked (list (car bs)) first-run refs nil)))
+          (if (fx> (nth 1 (car first-check)) 0) (car first-check)
+            (car (collect (car first-check) (cdr bs) (h/run-files env (h/compilers) (cdr work)) refs nil))))))))
+
+;; Compile all four variants with the shared compiler budget. On tool-less hosts the harness counts any skip.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((l1 (builds "-O1" nil)) (l2 (builds "-O2" nil))
+         (wins (append (builds "-O1" t) (builds "-O2" t)))
+         (all (append l1 l2 wins))
+         (compiled (h/check-compiled (list 0 0 0) env all
+                     (h/compile-all env "tests/multi_target/fixtures/win64_core_utils_mods_parity" all))))
+    (if (fx> (nth 1 compiled) 0) compiled
+      (let* ((refs (collect compiled l1 (h/run-files env (h/compilers) (jobs env l1 nil nil)) (map) t))
+             (linux (collect (car refs) l2 (h/run-files env (h/compilers) (jobs env l2 nil nil)) (cdr refs) nil)))
+        (windows (car linux) env tools wins (cdr refs))))))
+
+;; Refuse a caller's prefix so the harness always owns teardown when Wine is used.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_core_utils_mods_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_core_utils_mods_parity: unset WINEPREFIX for private Wine cleanup") 1)))

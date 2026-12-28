@@ -1,0 +1,85 @@
+;;; Lean theorem inventory, proof-catalog validation, and precise option limits.
+(import verify_mutants_guard :as vg)
+(import cu_show :as w)
+
+;; Show the result tag, explicit count, sorted theorem names, and error text.
+(def- scan ((src str)) -> str
+  (bind ((ok bool) (pub (map str bool)) (count i64) (err str))
+    (vg/collect-public-thms src)
+    (cat (w/bit ok) "|" (str count) "|" (string-join (map-keys pub) ",") "|" err)))
+
+;; Well-formed comments, visibility and an attribute around the actual declarations.
+(def- proof () -> str
+  (cat "/- outer /- theorem nested : True := trivial -/ still a comment -/\n"
+    "theorem Zed.endCase : True := trivial\n"
+    "private theorem hiddenCase : True := trivial\n"
+    "-- theorem lineComment : True := trivial\n"
+    "@[simp] theorem Alpha.firstCase : True := trivial\n"))
+
+;; Preserve a useful contrast: each bad input adds exactly one prohibited construct.
+(def- check-scan () -> nil !io
+  (let ((base (proof)))
+    (progn
+      (w/check "scan-nested-comment-depth"
+        (scan "/- outer /- inner -/ theorem hidden : True := trivial -/\n") "1|0||")
+      (w/check "scan-private-attribute"
+        (scan "private @[simp] theorem hidden : True := trivial\n") "1|0||")
+      (w/check "scan-public-theorems" (scan base) "1|2|Alpha.firstCase,Zed.endCase|")
+      (w/check "scan-duplicate-theorem" (scan (cat base "theorem Alpha.firstCase : True := trivial\n"))
+        "0|0||duplicate public theorem in proof file: Alpha.firstCase")
+      (w/check "scan-open-comment" (scan (cat base "/- unfinished\n"))
+        "0|0||unterminated block comment in proof file")
+      (w/check "scan-module-header" (scan (cat "module\n" base))
+        "0|0||Lean module header not supported by catalog guard"))))
+
+;; Read the actual success bit and diagnostic from exact catalog validation.
+(def- validate ((entries (list (pair str str))) (expected-thms i64)) -> str
+  (bind ((_ok bool) (pub (map str bool)) (count i64) (_err str))
+    (vg/collect-public-thms (proof))
+    (let ((r (vg/validate-catalog-pairs entries 3 expected-thms pub count)))
+      (cat (w/bit (car r)) "|" (cdr r)))))
+
+;; The fourth entry has a unique ID and a public target, so only the count is wrong.
+(def- check-catalog () -> nil !io
+  (let* ((a (cons "m-a" "Alpha.firstCase")) (b (cons "m-b" "Zed.endCase"))
+         (c (cons "m-c" "Zed.endCase")) (d (cons "m-d" "Alpha.firstCase")))
+    (progn
+      (w/check "catalog-count-3" (validate (list a b c) 2) "1|")
+      (w/check "catalog-uncovered-theorem" (validate (list a (cons "m-b" "Alpha.firstCase") d) 2)
+        "0|expected 2 covered public theorems, found 1")
+      (w/check "catalog-public-count" (validate (list a b c) 3)
+        "0|expected 3 public theorems in proof file, found 2")
+      (w/check "catalog-too-few-mutants" (validate (list a b) 2) "0|expected 3 mutants, found 2")
+      (w/check "catalog-count-4" (validate (list a b c d) 2) "0|expected 3 mutants, found 4")
+      (w/check "catalog-duplicate-id" (validate (list a b b) 2) "0|duplicate mutant id: m-b")
+      (w/check "catalog-private-target" (validate (list a b (cons "m-c" "hiddenCase")) 2)
+        "0|target theorem not public in proof file: hiddenCase"))))
+
+;; Serialize every field from the option splitter, including forwarded argument order.
+(def- fuzz ((args (list str))) -> str
+  (bind ((ok bool) (f bool) (m bool) (n i64) (rest (list str)) (err str))
+    (vg/split-fuzz-args args 23)
+    (cat (w/bit ok) (w/bit f) (w/bit m) "|" (str n) "|" (string-join rest ",") "|" err)))
+
+;; Decimal width is checked independently of the minimum iteration rule.
+(def- check-options () -> nil !io
+  (progn
+    (w/check "fuzz-iters-missing-value" (fuzz (list "--fuzz-iters")) "000|23||missing value after --fuzz-iters")
+    (w/check "fuzz-lean-missing-value" (fuzz (list "--lean")) "000|23||missing value after --lean")
+    (w/check "fuzz-18-digits" (fuzz (list "--fuzz-iters" "999999999999999999")) "100|999999999999999999||")
+    (w/check "fuzz-19-digits" (fuzz (list "--fuzz-iters" "1000000000000000000"))
+      "000|23||invalid --fuzz-iters value: 1000000000000000000")
+    (w/check "fuzz-minimum-5" (fuzz (list "--fuzz-iters" "5")) "100|5||")
+    (w/check "fuzz-below-minimum-4" (fuzz (list "--fuzz-iters" "4")) "000|4||--fuzz-iters must be >= 5 when fuzzing runs")
+    (w/check "fuzz-forward-options" (fuzz (list "--fuzz-only" "--jobs" "7" "--lean" "lean" "--only" "m-b"))
+      "110|23|--jobs,7,--lean,lean,--only,m-b|")
+    (w/check "fuzz-mutants-only-4" (fuzz (list "--mutants-only" "--fuzz-iters" "4")) "101|4||")
+    (w/check "fuzz-jobs-missing-value" (fuzz (list "--jobs" "--lean")) "000|23||missing value after --jobs")
+    (w/check "fuzz-conflicting-modes" (fuzz (list "--fuzz-only" "--mutants-only"))
+      "000|23||cannot combine --fuzz-only and --mutants-only")
+    (w/check "jobs-clamp-and-invalid" (cat (str (vg/parse-strict-jobs "0" 3)) "," (str (vg/parse-strict-jobs "16" 3)) ","
+      (str (vg/parse-strict-jobs "17" 3)) "," (str (vg/parse-strict-jobs "99999999999999999999x" 3))) "1,16,16,3")))
+
+;; Run the pure scanner, validator, and option parser on in-memory data.
+(def xa-cli-main () -> i64 !io
+  (progn (check-scan) (check-catalog) (check-options) (print "complete") 0))
