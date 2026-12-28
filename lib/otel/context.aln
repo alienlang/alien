@@ -359,7 +359,7 @@
 
   ;; Decode 26-byte OtelCtx via 8-byte u64 hi4/lo4 LUT trees into sb (zero fixnum shift/untag, fewer spills, 3x u64 + 1x u16).
   (def- tp-decode-lut ((hdr str) (remote bool)) -> str
-    (if (fx< (len hdr) 55)
+    (if (fx< (string-length hdr) 55)
       ""
       (let* ((hlut (HEX-DEC-LUT))
              ((sb0 !strbuf) (strbuf-new 26))
@@ -407,7 +407,7 @@
 
   ;; Fast direct traceparent -> 26-byte binary OtelCtx decoder returning "" on invalid header (zero Result alloc).
   (def- tp-to-ctx-raw ((hdr str) (remote bool)) -> str
-    (let ((n (len hdr)))
+    (let ((n (string-length hdr)))
       (cond
         ((fx< n 55) "")
         ((and (fx= n 55)
@@ -433,7 +433,7 @@
   ;; Syntactic res/Ok / res/Err returns on every arm enable return-value SROA (zero Result heap alloc on W6 hot path).
   (def otel-traceparent-to-ctx ((hdr str) (remote bool)) -> (res/Result str str)
     (let ((ctx (tp-to-ctx-raw hdr remote)))
-      (if (fx= (len ctx) 26)
+      (if (fx= (string-length ctx) 26)
         (res/Ok ctx)
         (match (otel-parse-traceparent hdr)
           ((res/Err e) (res/Err e))
@@ -450,7 +450,7 @@
   ;; Inline u64/u56 pushes using HEX2-LUT (8 stores, zero byte splits, zero movabs, 1 write-barrier check).
   (def- ctx-to-tp-raw ((ctx str)) -> str
     (cond
-      ((not (fx= (len ctx) 26)) "")
+      ((not (fx= (string-length ctx) 26)) "")
       ((or (u64= (u64-or (bytes-u64-at ctx 0) (bytes-u64-at ctx 8)) 0)
            (u64= (bytes-u64-at ctx 16) 0)
            (fx> (byte ctx 25) 1))
@@ -506,7 +506,7 @@
   ;; Format a valid 26-byte binary OtelCtx as a canonical version-00 W3C traceparent header.
   (def otel-ctx-to-traceparent ((ctx str)) -> (res/Result str str)
     (let ((tp (ctx-to-tp-raw ctx)))
-      (if (fx= (len tp) 55)
+      (if (fx= (string-length tp) 55)
         (res/Ok tp)
         (match (otel-ctx-decode ctx)
           ((res/Err e) (res/Err e))

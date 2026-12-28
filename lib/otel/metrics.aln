@@ -133,7 +133,7 @@
 
   ;; True iff x is a finite f64 (neither NaN nor +/-Infinity).
   (def- f64-finite-p ((x f64)) -> bool
-    (let ((d (f64- x x))) (f64= d d)))
+    (f64= (f64- x x) 0.0))
 
   ;; Convert an f64 into exact IEEE-754 (hi32, lo32) OtelU64 limbs directly via f64->bits (zero heap buffer).
   (def otel-f64-to-u64 ((x f64)) -> pw/OtelU64
@@ -179,16 +179,17 @@
       ((fx< v 1000000000) 9)
       (t 10)))
 
-  ;; Lexicographic byte-wise comparison helper for str-le-p.
-  (def- str-le-loop ((a str) (b str) (i i64) (lim i64)) -> bool
+  ;; Lexicographic byte-wise comparison helper for str-le-p; le decides the shared-prefix case.
+  (def- str-le-loop ((a str) (b str) (i i64) (lim i64) (le bool)) -> bool
     (if (fx>= i lim)
-      (fx<= (len a) (len b))
+      le
       (let ((ca (byte a i)) (cb (byte b i)))
-        (cond ((fx< ca cb) t) ((fx> ca cb) nil) (t (str-le-loop a b (fx+ i 1) lim))))))
+        (cond ((fx< ca cb) t) ((fx> ca cb) nil) (t (str-le-loop a b (fx+ i 1) lim le))))))
 
   ;; True iff string a is lexicographically <= string b by unsigned byte order.
   (def- str-le-p ((a str) (b str)) -> bool
-    (let ((la (len a)) (lb (len b))) (str-le-loop a b 0 (if (fx< la lb) la lb))))
+    (let ((la (string-length a)) (lb (string-length b)))
+      (str-le-loop a b 0 (if (fx< la lb) la lb) (fx<= la lb))))
 
   ;; Merge two sorted attribute lists by key (O(n)).
   (def- merge-attrs ((a (list pw/OtelAttr)) (b (list pw/OtelAttr)) (acc (list pw/OtelAttr))) -> (list pw/OtelAttr)
@@ -211,9 +212,39 @@
       (let ((halves (split-attrs xs nil nil)))
         (merge-attrs (sort-attrs (car halves)) (sort-attrs (cdr halves)) nil))))
 
-  ;; Convert (vec OtelAttr) to list for sorting.
-  (def- vec-to-attr-list ((xs (vec pw/OtelAttr)) (i i64) (acc (list pw/OtelAttr))) -> (list pw/OtelAttr)
-    (if (fx< i 0) acc (vec-to-attr-list xs (fx- i 1) (cons (at xs i) acc))))
+  ;; Insert one attribute into a sorted list. Depth stays within the small-set caller bound.
+  (def- insert-attr ((a pw/OtelAttr) (xs (list pw/OtelAttr))) -> (list pw/OtelAttr)
+    (if (or (null xs) (str-le-p (pw/otelattr-key a) (pw/otelattr-key (car xs))))
+      (cons a xs)
+      (cons (car xs) (insert-attr a (cdr xs)))))
+
+  ;; Insertion sort for small mixed sets, where merge sort would spend more on splitting,
+  ;; reversing, and appending lists than on comparisons. The caller feeds this the end that
+  ;; the endpoints say is larger, so nearly sorted sets in either direction insert near the
+  ;; front, and it bounds the set to 8 entries so the quadratic term cannot grow.
+  (def- insert-sort-attrs ((xs (list pw/OtelAttr)) (acc (list pw/OtelAttr))) -> (list pw/OtelAttr)
+    (if (null xs) acc (insert-sort-attrs (cdr xs) (insert-attr (car xs) acc))))
+
+  ;; Convert (vec OtelAttr) to a list, noting whether the deduplicated keys already run in
+  ;; lexicographic order or exactly backwards. Callers build attribute sets in a fixed order,
+  ;; so the first flag usually saves the whole sort, while the second reduces a reversed set
+  ;; to one reverse. Checking neighbours here costs no extra pass, comparisons stop once both
+  ;; flags have fallen, and keys are unique here, so <= means < and its negation means >.
+  (def- vec-to-attr-list ((xs (vec pw/OtelAttr)) (i i64) (acc (list pw/OtelAttr)) (asc bool) (desc bool))
+    -> (values (list pw/OtelAttr) bool bool)
+    (if (fx< i 0)
+      (values acc asc desc)
+      (let ((a (at xs i)))
+        (if (or (null acc) (and (not asc) (not desc)))
+          (vec-to-attr-list xs (fx- i 1) (cons a acc) asc desc)
+          (let ((le (str-le-p (pw/otelattr-key a) (pw/otelattr-key (car acc)))))
+            (vec-to-attr-list xs (fx- i 1) (cons a acc) (and asc le) (and desc (not le))))))))
+
+  ;; Framed byte count of a 64-bit limb pair, shared by the int and double key arms.
+  (def- u64-key-need ((u pw/OtelU64) (rem i64)) -> (values bool i64)
+    (let ((need (fx+ 3 (fx+ (dec-digits (fxand (pw/otelu64-hi32 u) 4294967295))
+                            (dec-digits (fxand (pw/otelu64-lo32 u) 4294967295))))))
+      (values (fx<= need rem) need)))
 
   ;; Zero-alloc size check for unambiguous length-prefixed value framing, failing fast above rem bytes or depth > 4.
   (def- measure-val-key ((v pw/OtelVal) (depth i64) (rem i64)) -> (values bool i64)
@@ -221,32 +252,22 @@
       (values nil 0)
       (match v
         ((pw/OVStr s)
-         (let ((need (fx+ (fx+ 3 (dec-digits (len s))) (len s))))
-           (values (fx<= need rem) need)))
+         (let* ((n (string-length s)) (need (fx+ (fx+ 3 (dec-digits n)) n))) (values (fx<= need rem) need)))
         ((pw/OVBool _b) (values (fx<= 3 rem) 3))
-        ((pw/OVInt64 u)
-         (let ((hi (fxand (pw/otelu64-hi32 u) 4294967295))
-               (lo (fxand (pw/otelu64-lo32 u) 4294967295)))
-           (let ((need (fx+ 3 (fx+ (dec-digits hi) (dec-digits lo)))))
-             (values (fx<= need rem) need))))
-        ((pw/OVDoubleBits u)
-         (let ((hi (fxand (pw/otelu64-hi32 u) 4294967295))
-               (lo (fxand (pw/otelu64-lo32 u) 4294967295)))
-           (let ((need (fx+ 3 (fx+ (dec-digits hi) (dec-digits lo)))))
-             (values (fx<= need rem) need))))
+        ((pw/OVInt64 u) (u64-key-need u rem))
+        ((pw/OVDoubleBits u) (u64-key-need u rem))
         ((pw/OVBytes b)
-         (let ((need (fx+ (fx+ 3 (dec-digits (len b))) (len b))))
-           (values (fx<= need rem) need)))
+         (let* ((n (string-length b)) (need (fx+ (fx+ 3 (dec-digits n)) n))) (values (fx<= need rem) need)))
         ((pw/OVArray xs)
-         (let ((hdr (fx+ 4 (dec-digits (len xs)))))
+         (let ((hdr (fx+ 4 (dec-digits (vec-len xs)))))
            (if (or (fx>= depth 4) (fx> hdr rem))
              (values nil 0)
-             (measure-arr-key xs 0 (len xs) (fx+ depth 1) (fx- rem hdr) hdr))))
+             (measure-arr-key xs 0 (vec-len xs) (fx+ depth 1) (fx- rem hdr) hdr))))
         ((pw/OVKvList xs)
-         (let ((hdr (fx+ 4 (dec-digits (len xs)))))
+         (let ((hdr (fx+ 4 (dec-digits (vec-len xs)))))
            (if (or (fx>= depth 4) (fx> hdr rem))
              (values nil 0)
-             (measure-kvl-key xs 0 (len xs) (fx+ depth 1) (fx- rem hdr) hdr)))))))
+             (measure-kvl-key xs 0 (vec-len xs) (fx+ depth 1) (fx- rem hdr) hdr)))))))
 
   ;; Zero-alloc size check worker for OVArray items.
   (def- measure-arr-key ((xs (vec pw/OtelVal)) (i i64) (n i64) (depth i64) (rem i64) (acc i64)) -> (values bool i64)
@@ -260,7 +281,7 @@
     (if (fx>= i n)
       (values t acc)
       (let* ((a (at xs i))
-             (kl (len (pw/otelattr-key a)))
+             (kl (string-length (pw/otelattr-key a)))
              (kneed (fx+ (fx+ 2 (dec-digits kl)) kl)))
         (if (fx> kneed rem)
           (values nil 0)
@@ -274,7 +295,7 @@
     (if (null xs)
       (values t acc)
       (let* ((a (car xs))
-             (kl (len (pw/otelattr-key a)))
+             (kl (string-length (pw/otelattr-key a)))
              (kneed (fx+ (fx+ 2 (dec-digits kl)) kl)))
         (if (fx> kneed rem)
           (values nil 0)
@@ -283,31 +304,30 @@
               (values nil 0)
               (measure-sorted-attrs-key (cdr xs) (fx- rem (fx+ kneed vused)) (fx+ acc (fx+ kneed vused)))))))))
 
+  ;; Append a tagged 64-bit limb pair to a framed key, shared by the int and double arms.
+  (def- push-u64-key ((sb !strbuf) (tag i64) (u pw/OtelU64)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb tag)
+        (fxand (pw/otelu64-hi32 u) 4294967295)) 58)
+        (fxand (pw/otelu64-lo32 u) 4294967295)) 59))
+
   ;; Append unambiguous length-prefixed framed representation of pre-checked OtelVal into sb.
   (def- push-val-key ((sb !strbuf) (v pw/OtelVal)) -> !strbuf
     (match v
       ((pw/OVStr s)
-       (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb 115) (len s)) 58) s) 59))
+       (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb 115) (string-length s)) 58) s) 59))
       ((pw/OVBool b) (strbuf-push-str! sb (if b "b1;" "b0;")))
-      ((pw/OVInt64 u)
-       (strbuf-push-byte!
-         (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb 105)
-           (fxand (pw/otelu64-hi32 u) 4294967295)) 58)
-           (fxand (pw/otelu64-lo32 u) 4294967295)) 59))
-      ((pw/OVDoubleBits u)
-       (strbuf-push-byte!
-         (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb 100)
-           (fxand (pw/otelu64-hi32 u) 4294967295)) 58)
-           (fxand (pw/otelu64-lo32 u) 4294967295)) 59))
+      ((pw/OVInt64 u) (push-u64-key sb 105 u))
+      ((pw/OVDoubleBits u) (push-u64-key sb 100 u))
       ((pw/OVBytes b)
-       (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb 120) (len b)) 58) b) 59))
+       (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb 120) (string-length b)) 58) b) 59))
       ((pw/OVArray xs)
-       (let* (((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! sb 97) (len xs)) ":["))
-              ((s2 !strbuf) (push-arr-key s1 xs 0 (len xs))))
+       (let* (((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! sb 97) (vec-len xs)) ":["))
+              ((s2 !strbuf) (push-arr-key s1 xs 0 (vec-len xs))))
          (strbuf-push-str! s2 "];")))
       ((pw/OVKvList xs)
-       (let* (((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! sb 107) (len xs)) ":{"))
-              ((s2 !strbuf) (push-kvl-key s1 xs 0 (len xs))))
+       (let* (((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! sb 107) (vec-len xs)) ":{"))
+              ((s2 !strbuf) (push-kvl-key s1 xs 0 (vec-len xs))))
          (strbuf-push-str! s2 "};")))))
 
   ;; Append framed array items into sb.
@@ -320,7 +340,7 @@
       sb
       (let* ((a (at xs i))
              (k (pw/otelattr-key a))
-             ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! sb (len k)) 58) k) 61)))
+             ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! sb (string-length k)) 58) k) 61)))
         (push-kvl-key (push-val-key s1 (pw/otelattr-val a)) xs (fx+ i 1) n))))
 
   ;; Append framed sorted attribute list into sb.
@@ -329,22 +349,34 @@
       (strbuf-to-str sb)
       (let* ((a (car xs))
              (k (pw/otelattr-key a))
-             ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! sb (len k)) 58) k) 61)))
+             ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! sb (string-length k)) 58) k) 61)))
         (push-sorted-attrs-key (cdr xs) (push-val-key s1 (pw/otelattr-val a))))))
+
+  ;; Choose the ordering for deduplicated attrs xs: already sorted or reversed sets need
+  ;; no sort, mixed sets of 8 and below take the bounded insertion sort fed from the
+  ;; larger end, and larger mixed sets take the merge sort.
+  (def- ordered-attr-list ((xs (list pw/OtelAttr)) (ded (vec pw/OtelAttr)) (dn i64) (asc bool) (desc bool))
+    -> (list pw/OtelAttr)
+    (cond (asc xs)
+          (desc (reverse xs))
+          ((fx<= dn 8) (insert-sort-attrs (if (str-le-p (pw/otelattr-key (car xs)) (pw/otelattr-key (at ded (fx- dn 1)))) (reverse xs) xs) nil))
+          (t (sort-attrs xs))))
 
   ;; Compute collision-free length-prefixed canonical key for attrs (short-circuits > 128 attrs or > 1024 B with O(1) alloc).
   (def otel-canonical-attr-key ((attrs (vec pw/OtelAttr))) -> str
-    (let ((n (len attrs)))
+    (let ((n (vec-len attrs)))
       (cond
         ((fx= n 0) "")
         ((fx> n 128) "__overflow__")
         (t
-         (let* ((ded (pw/otel-dedup-attrs attrs))
-                (sorted (sort-attrs (vec-to-attr-list ded (fx- (len ded) 1) nil))))
+         (let* ((ded (pw/otel-dedup-attrs attrs)) (dn (vec-len ded)))
+           (bind ((xs (list pw/OtelAttr)) (asc bool) (desc bool))
+                 (vec-to-attr-list ded (fx- dn 1) nil t t)
+             (let ((sorted (ordered-attr-list xs ded dn asc desc)))
            (bind ((ok bool) (tot i64)) (measure-sorted-attrs-key sorted 1024 0)
              (if (not ok)
                "__overflow__"
-               (push-sorted-attrs-key sorted (strbuf-new tot)))))))))
+               (push-sorted-attrs-key sorted (strbuf-new tot)))))))))))
 
   ;; OTLP standard overflow marker attribute attached to the reserved "__overflow__" series.
   (def- overflow-attrs () -> (vec pw/OtelAttr)
@@ -356,15 +388,16 @@
 
   ;; True iff bounds[i..n) are all finite and strictly increasing.
   (def- bounds-sorted-finite-p ((bs (vec f64)) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (f64-finite-p (at bs i))) nil)
-      ((and (fx> i 0) (not (f64< (at bs (fx- i 1)) (at bs i)))) nil)
-      (t (bounds-sorted-finite-p bs (fx+ i 1) n))))
+    (if (fx>= i n)
+      t
+      (let ((b (at bs i)))
+        (and (f64-finite-p b)
+             (or (fx= i 0) (f64< (at bs (fx- i 1)) b))
+             (bounds-sorted-finite-p bs (fx+ i 1) n)))))
 
   ;; Construct a validated ExplicitBucketHistogram with <= 128 strictly increasing finite boundaries.
   (def otel-explicit-hist-new ((bounds (vec f64))) -> (res/Result ExplicitHistState str)
-    (let ((n (len bounds)))
+    (let ((n (vec-len bounds)))
       (cond
         ((fx> n 128) (res/Err "otel: explicit histogram exceeds 128 boundaries"))
         ((not (bounds-sorted-finite-p bounds 0 n))
@@ -386,7 +419,7 @@
     (if (not (f64-finite-p v))
       h
       (let* ((bs (explicithiststate-bounds h))
-             (idx (explicit-bucket-idx bs v 0 (len bs)))
+             (idx (explicit-bucket-idx bs v 0 (vec-len bs)))
              (cs (explicithiststate-counts h))
              (cs2 (pvec-set cs idx (fx+ (pvec-ref cs idx) 1)))
              (had (explicithiststate-has-minmax h))
@@ -602,16 +635,15 @@
   (def- instrument-name-tail-p ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
-      (let ((b (byte s i)))
-        (and (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
-                 (and (fx>= b 45) (fx<= b 57)) (fx= b 95))
+      (let* ((b (byte s i)) (c (fx- (fxand b 223) 65)))
+        (and (or (and (fx>= c 0) (fx<= c 25)) (and (fx>= b 45) (fx<= b 57)) (fx= b 95))
              (instrument-name-tail-p s (fx+ i 1) n)))))
 
   ;; True iff nm matches ALPHA 0*254 ("_" / "." / "-" / "/" / ALPHA / DIGIT), the instrument name syntax.
   (def- instrument-name-p ((nm str)) -> bool
-    (let ((n (len nm)))
+    (let ((n (string-length nm)))
       (and (fx>= n 1) (fx<= n 255)
-           (let ((b (byte nm 0))) (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+           (let ((c (fx- (fxand (byte nm 0) 223) 65))) (and (fx>= c 0) (fx<= c 25)))
            (instrument-name-tail-p nm 1 n))))
 
   ;; Register an instrument inside meter, enforcing <= 256 instruments and valid unique names.
@@ -620,9 +652,9 @@
            (nm (metricinstrument-name inst)))
       (cond
         ((not (instrument-name-p nm)) (res/Err "otel: invalid metric instrument name"))
-        ((has im nm) (res/Err "otel: duplicate metric instrument name"))
-        ((fx>= (len im) 256) (res/Err "otel: meter exceeds 256 instrument cap"))
-        (t (res/Ok (make-otelmeter (put im nm inst)))))))
+        ((map-has im nm) (res/Err "otel: duplicate metric instrument name"))
+        ((fx>= (map-len im) 256) (res/Err "otel: meter exceeds 256 instrument cap"))
+        (t (res/Ok (make-otelmeter (map-put im nm inst)))))))
 
   ;; Validate temporality code (DELTA=1 or CUMULATIVE=2).
   (def- temp-valid-p ((temp i64)) -> bool (or (fx= temp 1) (fx= temp 2)))
@@ -666,18 +698,18 @@
          (register-inst m (make-metricinstrument name desc unit (IKExpHist) temp (vec) max-buckets scale (map) 0))))))
 
   ;; Resolve canonical series key, effective attrs, overflow flag, and existing entry in ONE map lookup on hits,
-  ;; reserving slot 2048 for "__overflow__" so (len sm) NEVER exceeds 2048.
+  ;; reserving slot 2048 for "__overflow__" so (map-len sm) NEVER exceeds 2048.
   (def- resolve-series-key ((sm (map str SeriesEntry)) (attrs (vec pw/OtelAttr)))
     -> (values str (vec pw/OtelAttr) bool (? SeriesEntry))
     (let* ((k0 (otel-canonical-attr-key attrs))
            (is-ov (equal k0 "__overflow__"))
-           (old (if is-ov nil (get sm k0))))
+           (old (if is-ov nil (map-get sm k0))))
       (cond
         ((not (null old)) (values k0 attrs nil old))
         ((and (not is-ov)
-              (let ((n (len sm))) (or (fx< n 2047) (and (fx= n 2047) (has sm "__overflow__")))))
+              (let ((n (map-len sm))) (or (fx< n 2047) (and (fx= n 2047) (map-has sm "__overflow__")))))
          (values k0 attrs nil nil))
-        (t (values "__overflow__" (overflow-attrs) t (get sm "__overflow__"))))))
+        (t (values "__overflow__" (overflow-attrs) t (map-get sm "__overflow__"))))))
 
   ;; Replace inst's series map and overflow counter cleanly.
   (def- inst-with-series ((inst MetricInstrument) (sm (map str SeriesEntry)) (ov bool)) -> MetricInstrument
@@ -690,7 +722,7 @@
   ;; Record one numeric delta/value into a registered Counter, UpDownCounter, or Gauge instrument.
   (def otel-meter-record-num ((m OtelMeter) (name str) (attrs (vec pw/OtelAttr)) (v f64))
     -> (res/Result OtelMeter str)
-    (let ((inst (get (otelmeter-instruments m) name)))
+    (let ((inst (map-get (otelmeter-instruments m) name)))
       (cond
         ((null inst) (res/Err "otel: unknown metric instrument"))
         ((not (f64-finite-p v)) (res/Err "otel: non-finite metric sample"))
@@ -712,13 +744,13 @@
         (let* ((next-v (if (or replace (null old)) v
                          (match (seriesentry-val old) ((SVNum cur) (f64+ cur v)) (_ v))))
                (entry (make-seriesentry (if (null old) eff-attrs (seriesentry-attrs old)) (SVNum next-v))))
-          (make-otelmeter (put (otelmeter-instruments m) (metricinstrument-name inst)
-                            (inst-with-series inst (put sm k entry) ov)))))))
+          (make-otelmeter (map-put (otelmeter-instruments m) (metricinstrument-name inst)
+                            (inst-with-series inst (map-put sm k entry) ov)))))))
 
   ;; Record one sample into a registered ExplicitBucketHistogram or ExponentialHistogram instrument.
   (def otel-meter-record-hist ((m OtelMeter) (name str) (attrs (vec pw/OtelAttr)) (v f64))
     -> (res/Result OtelMeter str)
-    (let ((inst (get (otelmeter-instruments m) name)))
+    (let ((inst (map-get (otelmeter-instruments m) name)))
       (cond
         ((null inst) (res/Err "otel: unknown metric instrument"))
         ((not (f64-finite-p v)) (res/Err "otel: non-finite histogram sample"))
@@ -731,10 +763,10 @@
                   (let* ((bs (metricinstrument-bounds inst))
                          (h0 (match (if (null old) nil (seriesentry-val old))
                                ((SVExplicit eh) eh)
-                               (_ (make-explicithiststate bs (pvec-zeros (fx+ (len bs) 1)) 0 0.0 nil nil 0.0 0.0))))
+                               (_ (make-explicithiststate bs (pvec-zeros (fx+ (vec-len bs) 1)) 0 0.0 nil nil 0.0 0.0))))
                          (entry (make-seriesentry eattrs (SVExplicit (otel-explicit-hist-record h0 v)))))
-                    (res/Ok (make-otelmeter (put (otelmeter-instruments m) name
-                                              (inst-with-series inst (put sm k entry) ov))))))
+                    (res/Ok (make-otelmeter (map-put (otelmeter-instruments m) name
+                                              (inst-with-series inst (map-put sm k entry) ov))))))
                  ((IKExpHist)
                   (let* ((h0 (match (if (null old) nil (seriesentry-val old))
                                ((SVExp eh) eh)
@@ -742,8 +774,8 @@
                                     (make-exphiststate (metricinstrument-exp-scale inst)
                                       (metricinstrument-exp-max-buckets inst) 0.0 0 0.0 nil nil 0.0 0.0 0 eb eb)))))
                          (entry (make-seriesentry eattrs (SVExp (otel-exp-hist-record h0 v)))))
-                    (res/Ok (make-otelmeter (put (otelmeter-instruments m) name
-                                              (inst-with-series inst (put sm k entry) ov))))))
+                    (res/Ok (make-otelmeter (map-put (otelmeter-instruments m) name
+                                              (inst-with-series inst (map-put sm k entry) ov))))))
                  (_ (res/Err "otel: instrument is not a histogram"))))))))))
 
   ;; Convert series map entries of a numeric instrument to (vec OtelNumberPoint).
@@ -751,46 +783,58 @@
                          (i i64) (dst (!vec pw/OtelNumberPoint))) -> (vec pw/OtelNumberPoint)
     (if (null ks)
       dst
-      (let* ((e (get sm (car ks)))
+      (let* ((e (map-get sm (car ks)))
              (fv (if (null e) 0.0 (match (seriesentry-val e) ((SVNum x) x) (_ 0.0))))
              (atrs (if (null e) (vec) (seriesentry-attrs e)))
              (pt (pw/make-otelnumberpoint atrs start-ns time-ns t (otel-f64-to-u64 fv) 0)))
         (collect-num-pts (cdr ks) sm start-ns time-ns (fx+ i 1) (put dst i pt)))))
 
   ;; Convert series map entries of an explicit histogram instrument to (vec OtelHistPoint) (omits sum if has-neg).
+  ;; ibs is the instrument bounds. cached starts nil in the caller and converts ibs to wire
+  ;; form on the FIRST series that actually holds that exact bounds vector, then shares the
+  ;; result with every later series holding it, so an instrument whose series all carry their
+  ;; own bounds never pays for the unused instrument conversion. A series holding other
+  ;; bounds still reports its own.
   (def- collect-explicit-pts ((ks (list str)) (sm (map str SeriesEntry)) (start-ns pw/OtelU64) (time-ns pw/OtelU64)
+                              (ibs (vec f64)) (cached (? (vec pw/OtelU64)))
                               (i i64) (dst (!vec pw/OtelHistPoint))) -> (vec pw/OtelHistPoint)
     (if (null ks)
       dst
-      (let* ((e (get sm (car ks)))
+      (let* ((e (map-get sm (car ks)))
              (atrs (if (null e) (vec) (seriesentry-attrs e)))
-             (pt (match (seriesentry-val e)
-                   ((SVExplicit h)
-                    (let ((cs (explicithiststate-counts h))
-                          (bs (explicithiststate-bounds h))
-                          (emit-sum (and (fx> (explicithiststate-count h) 0) (not (explicithiststate-has-neg h)))))
-                      (pw/make-otelhistpoint atrs start-ns time-ns
-                        (count-to-u64 (explicithiststate-count h)) emit-sum (otel-f64-to-u64 (explicithiststate-sum h))
-                        (pvec-counts-to-u64 cs 0 (pvec-len cs) (vec-make (pvec-len cs) (pw/otel-u64-zero)))
-                        (bounds-to-u64-vec bs 0 (len bs) (vec-make (len bs) (pw/otel-u64-zero)))
-                        (explicithiststate-has-minmax h) (otel-f64-to-u64 (explicithiststate-min h))
-                        (explicithiststate-has-minmax h) (otel-f64-to-u64 (explicithiststate-max h)))))
-                   (_ (pw/make-otelhistpoint atrs start-ns time-ns (pw/otel-u64-zero) nil (pw/otel-u64-zero)
-                        (vec) (vec) nil (pw/otel-u64-zero) nil (pw/otel-u64-zero))))))
-        (collect-explicit-pts (cdr ks) sm start-ns time-ns (fx+ i 1) (put dst i pt)))))
+             (h (match (seriesentry-val e)
+                    ((SVExplicit hh) hh)
+                    (_ nil)))
+             (shared (if (null h) nil (eq (explicithiststate-bounds h) ibs)))
+             (ibw (cond (shared (if (null cached) (let ((nb (vec-len ibs))) (bounds-to-u64-vec ibs 0 nb (vec-make nb (pw/otel-u64-zero)))) cached))
+                        ((null h) (vec))
+                        (t (let* ((bs (explicithiststate-bounds h)) (nb (vec-len bs))) (bounds-to-u64-vec bs 0 nb (vec-make nb (pw/otel-u64-zero)))))))
+             (next (if shared ibw cached))
+             (pt (if (null h)
+                   (pw/make-otelhistpoint atrs start-ns time-ns (pw/otel-u64-zero) nil (pw/otel-u64-zero) (vec) (vec) nil (pw/otel-u64-zero) nil (pw/otel-u64-zero))
+                   (let* ((cs (explicithiststate-counts h))
+                          (emit-sum (and (fx> (explicithiststate-count h) 0) (not (explicithiststate-has-neg h))))
+                          (nc (pvec-len cs)))
+                     (pw/make-otelhistpoint atrs start-ns time-ns
+                       (count-to-u64 (explicithiststate-count h)) emit-sum (otel-f64-to-u64 (explicithiststate-sum h))
+                       (pvec-counts-to-u64 cs 0 nc (vec-make nc (pw/otel-u64-zero)))
+                       ibw
+                       (explicithiststate-has-minmax h) (otel-f64-to-u64 (explicithiststate-min h))
+                       (explicithiststate-has-minmax h) (otel-f64-to-u64 (explicithiststate-max h)))))))
+        (collect-explicit-pts (cdr ks) sm start-ns time-ns ibs next (fx+ i 1) (put dst i pt)))))
 
   ;; Convert ExpBucketStore to wire OtelExpBuckets.
   (def- exp-store-to-wire ((b ExpBucketStore)) -> pw/OtelExpBuckets
-    (let ((cs (expbucketstore-counts b)))
+    (let* ((cs (expbucketstore-counts b)) (n (pvec-len cs)))
       (pw/make-otelexpbuckets (expbucketstore-offset b)
-        (pvec-counts-to-u64 cs 0 (pvec-len cs) (vec-make (pvec-len cs) (pw/otel-u64-zero))))))
+        (pvec-counts-to-u64 cs 0 n (vec-make n (pw/otel-u64-zero))))))
 
   ;; Convert series map entries of an exponential histogram instrument to (vec OtelExpHistPoint) (omits sum if has-neg).
   (def- collect-exp-pts ((ks (list str)) (sm (map str SeriesEntry)) (start-ns pw/OtelU64) (time-ns pw/OtelU64)
                          (i i64) (dst (!vec pw/OtelExpHistPoint))) -> (vec pw/OtelExpHistPoint)
     (if (null ks)
       dst
-      (let* ((e (get sm (car ks)))
+      (let* ((e (map-get sm (car ks)))
              (atrs (if (null e) (vec) (seriesentry-attrs e)))
              (pt (match (seriesentry-val e)
                    ((SVExp h)
@@ -812,32 +856,35 @@
   (def- inst-to-wire ((inst MetricInstrument) (start-ns pw/OtelU64) (time-ns pw/OtelU64)) -> pw/OtelWireMetric
     (let* ((sm (metricinstrument-series inst))
            (ks (map-keys sm))
-           (n (len sm))
+           (n (map-len sm))
            (z (pw/otel-u64-zero))
            (data
              (match (metricinstrument-kind inst)
-               ((IKGauge)
-                (pw/OMGauge (collect-num-pts ks sm start-ns time-ns 0
-                              (vec-make n (pw/make-otelnumberpoint (vec) start-ns time-ns t z 0)))))
-               ((IKCounter)
-                (pw/OMSum (collect-num-pts ks sm start-ns time-ns 0
-                            (vec-make n (pw/make-otelnumberpoint (vec) start-ns time-ns t z 0)))
-                  (metricinstrument-temporality inst) t))
-               ((IKUpDownCounter)
-                (pw/OMSum (collect-num-pts ks sm start-ns time-ns 0
-                            (vec-make n (pw/make-otelnumberpoint (vec) start-ns time-ns t z 0)))
-                  (metricinstrument-temporality inst) nil))
                ((IKExplicitHist)
-                (pw/OMHistogram
-                  (collect-explicit-pts ks sm start-ns time-ns 0
-                    (vec-make n (pw/make-otelhistpoint (vec) start-ns time-ns z nil z (vec) (vec) nil z nil z)))
-                  (metricinstrument-temporality inst)))
+                ;; An idle histogram returns before its bounds convert, since it has no
+                ;; series to share them with and converting anyway dwarfed the collect.
+                ;; Otherwise the instrument bounds convert lazily on first use, so an
+                ;; instrument whose only series carry their own bounds pays nothing extra.
+                (if (fx= n 0)
+                  (pw/OMHistogram (vec) (metricinstrument-temporality inst))
+                  (let* ((ibs (metricinstrument-bounds inst)))
+                    (pw/OMHistogram
+                      (collect-explicit-pts ks sm start-ns time-ns ibs nil 0
+                        (vec-make n (pw/make-otelhistpoint (vec) start-ns time-ns z nil z (vec) (vec) nil z nil z)))
+                      (metricinstrument-temporality inst)))))
                ((IKExpHist)
                 (pw/OMExpHistogram
                   (collect-exp-pts ks sm start-ns time-ns 0
                     (vec-make n (pw/make-otelexphistpoint (vec) start-ns time-ns z nil z 0 z z
                                   (pw/make-otelexpbuckets 0 (vec)) (pw/make-otelexpbuckets 0 (vec)) nil z nil z)))
-                  (metricinstrument-temporality inst))))))
+                  (metricinstrument-temporality inst)))
+               (k
+                (let ((pts (collect-num-pts ks sm start-ns time-ns 0
+                             (vec-make n (pw/make-otelnumberpoint (vec) start-ns time-ns t z 0)))))
+                  (match k
+                    ((IKGauge) (pw/OMGauge pts))
+                    ((IKCounter) (pw/OMSum pts (metricinstrument-temporality inst) t))
+                    (_ (pw/OMSum pts (metricinstrument-temporality inst) nil))))))))
       (pw/make-otelwiremetric (metricinstrument-name inst) (metricinstrument-description inst)
         (metricinstrument-unit inst) data)))
 
@@ -848,7 +895,7 @@
     (if (null ks)
       (cons (make-otelmeter next-im) dst)
       (let* ((k (car ks))
-             (inst (get im k))
+             (inst (map-get im k))
              (wm (inst-to-wire inst start-ns time-ns))
              (inst2 (if (fx= (metricinstrument-temporality inst) 1)
                       (make-metricinstrument (metricinstrument-name inst) (metricinstrument-description inst)
@@ -857,14 +904,14 @@
                         (metricinstrument-exp-max-buckets inst) (metricinstrument-exp-scale inst)
                         (map) 0)
                       inst)))
-        (collect-loop (cdr ks) im start-ns time-ns (fx+ i 1) (put dst i wm) (put next-im k inst2)))))
+        (collect-loop (cdr ks) im start-ns time-ns (fx+ i 1) (put dst i wm) (map-put next-im k inst2)))))
 
   ;; Snapshot all metrics in m for [start-ns, time-ns], returning (next-meter . wire-metrics) with Delta series reset.
   (def otel-meter-collect ((m OtelMeter) (start-ns pw/OtelU64) (time-ns pw/OtelU64))
     -> (pair OtelMeter (vec pw/OtelWireMetric))
     (let* ((im (otelmeter-instruments m))
            (ks (map-keys im))
-           (n (len im))
+           (n (map-len im))
            (dummy (pw/make-otelwiremetric "" "" "" (pw/OMGauge (vec)))))
       (collect-loop ks im start-ns time-ns 0 (vec-make n dummy) (map))))
 
@@ -881,7 +928,7 @@
                             (severity-num i64) (severity-text str) (body pw/OtelVal)
                             (attrs (vec pw/OtelAttr))) -> pw/OtelWireLog
     (let* ((sev (cond ((fx< severity-num 0) 0) ((fx> severity-num 24) 24) (t severity-num)))
-           (n (len attrs))
+           (n (vec-len attrs))
            (kept (if (fx<= n 128) attrs
                    (take-attrs-loop attrs 0 128 (vec-make 128 (pw/make-otelattr "" (pw/OVBool nil))))))
            (dropped (if (fx> n 128) (fx- n 128) 0))

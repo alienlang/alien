@@ -220,7 +220,7 @@
 
   ;; Decode a drained vector of OTEL_RAW_V1 span records into (spans . decode-error-count).
   (def otel-decode-raw-batch ((raws (vec str))) -> (pair (vec pw/OtelRawSpan) i64)
-    (decode-raw-loop raws 0 (len raws) nil 0))
+    (decode-raw-loop raws 0 (vec-len raws) nil 0))
 
   ;; Single-pass O(N) greedy Protobuf trace packer encoding each span once and checking exact O(1) framing overhead.
   (def- pack-pb-loop ((env pw/OtelPbTraceEnv) (spans (vec pw/OtelRawSpan)) (i i64) (n i64)
@@ -232,7 +232,7 @@
                    acc)))
         (res/Ok (reverse out)))
       (let* ((ef (pw/otel-pb-encode-span-field (at spans i)))
-             (elen (len ef))
+             (elen (string-length ef))
              (next-len (fx+ cur-len elen))
              (bounded (fx> max-bytes 0)))
         (cond
@@ -255,7 +255,7 @@
                    acc)))
         (res/Ok (reverse out)))
       (let* ((es (pj/otel-json-encode-span (at spans i)))
-             (elen (len es))
+             (elen (string-length es))
              (single-sz (fx+ base-ov elen)))
         (if (and (fx> max-bytes 0) (fx> single-sz max-bytes))
           (res/Err "span-exceeds-wasm-staging-cap")
@@ -275,7 +275,7 @@
   (def otel-subbatch-encode ((r pw/OtelResource) (sc pw/OtelScope) (schema-url str) (fmt i64)
                              (spans (vec pw/OtelRawSpan)) (max-bytes i64))
                             -> (res/Result (list (pair str i64)) str)
-    (let ((n (len spans)))
+    (let ((n (vec-len spans)))
       (cond
         ((fx= n 0) (res/Ok nil))
         ((fx= fmt 1)
@@ -284,7 +284,7 @@
                 (suff (cdr ps)))
            (if (fx<= max-bytes 0)
              (res/Ok (list (cons (pj/otel-json-trace-env-wrap pref suff spans) n)))
-             (let* ((ov (fx+ (len pref) (len suff)))
+             (let* ((ov (fx+ (string-length pref) (string-length suff)))
                     ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ ov 256)) pref)))
                (pack-json-loop pref suff ov spans 0 n max-bytes sb0 0 0 nil)))))
         (t
@@ -307,7 +307,7 @@
       (otelwasmstaging-front stg)
       (cons batch (otelwasmstaging-back stg))
       (fx+ (otelwasmstaging-count stg) 1)
-      (fx+ (otelwasmstaging-total-bytes stg) (len batch))))
+      (fx+ (otelwasmstaging-total-bytes stg) (string-length batch))))
 
   ;; Push a list of (payload . span-count) sub-batches onto stg in FIFO order.
   (def- staging-push-all ((stg OtelWasmStaging) (sbs (list (pair str i64)))) -> OtelWasmStaging
@@ -322,13 +322,13 @@
          (let ((b (car fr)))
            (cons b (make-otelwasmstaging (cdr fr) bk
                      (fx- (otelwasmstaging-count stg) 1)
-                     (fx- (otelwasmstaging-total-bytes stg) (len b))))))
+                     (fx- (otelwasmstaging-total-bytes stg) (string-length b))))))
         ((not (null bk))
          (let* ((rev (reverse bk))
                 (b (car rev)))
            (cons b (make-otelwasmstaging (cdr rev) nil
                      (fx- (otelwasmstaging-count stg) 1)
-                     (fx- (otelwasmstaging-total-bytes stg) (len b))))))
+                     (fx- (otelwasmstaging-total-bytes stg) (string-length b))))))
         (t (cons nil stg)))))
 
   ;; ---------------------------------------------------------------------------
@@ -337,7 +337,7 @@
 
   ;; Compact non-inlined sink export helper so K-unrolled otel-ack-sbs-inline keeps Wasm32 stripped size lean.
   (def- (export-one-sb !e) ((sink (OtelSink !e)) (pay str)) -> str (!e)
-    (if (fx< (len pay) 0) (export-one-sb sink "")
+    (if (fx< (string-length pay) 0) (export-one-sb sink "")
       (match (funcall sink pay)
         ((res/Err _) "flush-sink-error")
         ((res/Ok okv) (if okv "" "sink-rejected")))))
@@ -357,7 +357,7 @@
                     `(if (null ,s-var)
                        (res/Ok (cons ,sp-var ,bt-var))
                        (let* ((h# (car ,s-var)) (,tl-s (cdr ,s-var)) (em# (export-one-sb ,sink (car h#))))
-                         (if (fx> (len em#) 0)
+                         (if (fx> (string-length em#) 0)
                            (res/Err em#)
                            (let* ((sn# (cdr h#)) (ak# (,ack-op ,tok sn#)))
                              (if (not (car ak#))
@@ -492,7 +492,7 @@
                      (if (not (car dr))
                        (cons t (StepErr (pair-err-str (cdr dr))))
                        (let ((raws (cdr dr)))
-                         (if (fx= (len raws) 0)
+                         (if (fx= (vec-len raws) 0)
                            (cons t (check-fence-step cap fid 0 0 0))
                            (match (decode-and-subbatch p raws (if unbounded 0 mb))
                              ((res/Err e) (cons t (StepErr e)))
@@ -542,7 +542,7 @@
                      (if (not (car dr))
                        (cons t (StepErr (pair-err-str (cdr dr))))
                        (let ((raws (cdr dr)))
-                         (if (fx= (len raws) 0)
+                         (if (fx= (vec-len raws) 0)
                            (cons t (check-fence-step cap fid 0 0 0))
                            (match (decode-and-subbatch p raws cap-b)
                              ((res/Err e) (cons t (StepErr e)))
@@ -605,7 +605,7 @@
                      (if (not (car dr))
                        (cons t (cons stg (res/Err (pair-err-str (cdr dr)))))
                        (let* ((raws (cdr dr))
-                              (n (len raws)))
+                              (n (vec-len raws)))
                          (if (fx= n 0)
                            (let ((fc (otel-flush-fence-check cap fid)))
                              (cons t (otel-wasm-stage-post-ack stg (car fc) (not (null (cdr fc)))
@@ -675,7 +675,7 @@
                    (if (not (car dr))
                      (let ((_fi (otel-finish-shutdown-op tok nil inc))) (cons t (ShErr (pair-err-str (cdr dr)))))
                      (let ((raws (cdr dr)))
-                       (if (fx= (len raws) 0)
+                       (if (fx= (vec-len raws) 0)
                          (shutdown-empty-step cap tok inc base-disc base-mat had-derrs)
                          (match (decode-and-subbatch p raws (if unbounded 0 mb))
                            ((res/Err e) (let ((_fi (otel-finish-shutdown-op tok nil inc))) (cons t (ShErr e))))
@@ -749,7 +749,7 @@
                    (if (not (car dr))
                      (let ((_fi (otel-finish-shutdown-op tok nil inc))) (cons t (ShErr (pair-err-str (cdr dr)))))
                      (let ((raws (cdr dr)))
-                       (if (fx= (len raws) 0)
+                       (if (fx= (vec-len raws) 0)
                          (shutdown-empty-step cap tok inc base-disc base-mat had-derrs)
                          (match (decode-and-subbatch p raws cap-b)
                            ((res/Err e) (let ((_fi (otel-finish-shutdown-op tok nil inc))) (cons t (ShErr e))))

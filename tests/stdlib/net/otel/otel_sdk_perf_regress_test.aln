@@ -1,4 +1,4 @@
-;;; tests/stdlib/net/otel/otel_sdk_perf_regress_test.aln -- Regression tests for Wave 7 Pure-Alien lib/otel/ optimizations
+;;; tests/stdlib/net/otel/otel_sdk_perf_regress_test.aln -- Regression tests for Wave 7 and 8 Pure-Alien lib/otel/ optimizations
 ;;; Pure (--caps none --strict-types): runs on x86-64 (-O1, -O2, GC64K, -Os), AArch64, and compact Wasm32.
 
 (import result :as res)
@@ -45,6 +45,9 @@
   (if (fx>= i n)
     h
     (record-vec-loop (met/otel-exp-hist-record h (at vs i)) vs (fx+ i 1) n)))
+
+(def- fill-128-bounds-loop ((i i64) (dst (!vec f64))) -> (vec f64)
+  (if (fx>= i 128) dst (fill-128-bounds-loop (fx+ i 1) (put dst i (f64 (fx+ i 1))))))
 
 (def- exp-downscale-parity-p ((max-b i64) (start-sc i64) (vs (vec f64))) -> bool
   (let* ((h0 (match (met/otel-exp-hist-new max-b start-sc 0.0) ((res/Ok h) h) ((res/Err e) (error e))))
@@ -307,11 +310,358 @@
                           (fx= (ohttp/otel-http-parse-retry-after-ms "5abc") 0))))))
     c))
 
+;; Build n attributes with zero-padded keys, in key order or exactly reversed.
+(def- wave8-attrs ((i i64) (n i64) (rev bool) (dst (!vec pw/OtelAttr))) -> (vec pw/OtelAttr)
+  (if (fx>= i n)
+    dst
+    (let* ((k (if rev (fx- (fx- n 1) i) i))
+           (key (cat "k" (if (fx< k 10) "0" "") (str k))))
+      (wave8-attrs (fx+ i 1) n rev (put dst i (pw/make-otelattr key (pw/OVInt64 (pw/make-otelu64 0 k))))))))
+
+;; Attributes covering string, negative int, and bytes values for the wire goldens.
+(def- wave8-a4 () -> (vec pw/OtelAttr)
+  (vec (pw/make-otelattr "k1" (pw/OVStr "v")) (pw/make-otelattr "k2" (pw/OVInt64 (pw/make-otelu64 4294967295 4294967295)))
+       (pw/make-otelattr "k3" (pw/OVBytes "xy"))))
+;; Resource with dropped attributes for the wire goldens.
+(def- wave8-r0 () -> pw/OtelResource (pw/make-otelresource (wave8-a4) 2))
+;; Scope with a version and dropped attributes for the wire goldens.
+(def- wave8-s0 () -> pw/OtelScope (pw/make-otelscope "sc" "1" (wave8-a4) 3))
+;; Short constructor for exact 64-bit limbs in the Wave 8 fixtures.
+(def- wave8-u ((a i64) (b i64)) -> pw/OtelU64 (pw/make-otelu64 a b))
+;; Gauge, sum, histogram, and exponential histogram metrics for exact output checks.
+(def- wave8-metrics () -> (vec pw/OtelWireMetric)
+  (vec
+    (pw/make-otelwiremetric "g" "d" "1" (pw/OMGauge (vec (pw/make-otelnumberpoint (wave8-a4) (wave8-u 9 9) (wave8-u 10 1) nil (wave8-u 4294967295 4294967295) 1))))
+    (pw/make-otelwiremetric "c" "" "1" (pw/OMSum (vec (pw/make-otelnumberpoint (vec) (wave8-u 9 9) (wave8-u 10 1) t (wave8-u 1072693248 0) 0)) 1 t))
+    (pw/make-otelwiremetric "h" "" "ms" (pw/OMHistogram (vec (pw/make-otelhistpoint (wave8-a4) (wave8-u 9 9) (wave8-u 10 1) (wave8-u 0 123) t (wave8-u 1072693248 5) (vec (wave8-u 0 1) (wave8-u 1 2) (wave8-u 4294967295 3)) (vec (wave8-u 1072693248 0) (wave8-u 1080033280 0)) t (wave8-u 0 0) t (wave8-u 1072693248 0))
+                                                              (pw/make-otelhistpoint (vec) (wave8-u 9 9) (wave8-u 10 1) (wave8-u 0 0) nil (wave8-u 0 0) (vec) (vec) nil (wave8-u 0 0) nil (wave8-u 0 0))) 2))
+    (pw/make-otelwiremetric "x" "" "ms" (pw/OMExpHistogram (vec (pw/make-otelexphistpoint (wave8-a4) (wave8-u 9 9) (wave8-u 10 1) (wave8-u 0 99) t (wave8-u 1072693248 0) -3 (wave8-u 0 4) (wave8-u 1069128089 2576980378) (pw/make-otelexpbuckets -8 (vec (wave8-u 0 1) (wave8-u 0 300) (wave8-u 2 0))) (pw/make-otelexpbuckets 5 (vec (wave8-u 0 7))) t (wave8-u 0 0) t (wave8-u 1072693248 0))) 2))))
+;; Populated and sparse log records for exact output checks.
+(def- wave8-logs () -> (vec pw/OtelWireLog)
+  (vec (pw/make-otelwirelog (wave8-u 9 9) (wave8-u 10 1) 17 "ERROR" (pw/OVStr "boom") (wave8-a4) 4 1 "0123456789abcdef" "01234567")
+       (pw/make-otelwirelog (wave8-u 0 1) (wave8-u 0 2) 0 "" (pw/OVInt64 (wave8-u 4294967295 4294967295)) (vec) 0 0 "" "")))
+;; Slow-path span with events, links, status, and dropped counts for the trace golden.
+(def- wave8-span () -> pw/OtelRawSpan
+  (pw/make-otelrawspan "0123456789abcdef" "01234567" "89abcdef" 1 t t 2 2 "bad" "rojo=00f067aa0ba902b7" "op" (wave8-u 9 9) (wave8-u 10 1) 1 2 3 (wave8-a4)
+    (vec (pw/make-otelevent (wave8-u 9 10) "ev" 5 (wave8-a4)))
+    (vec (pw/make-otellink "fedcba9876543210" "76543210" 1 t "rojo=abc" 6 (wave8-a4)))))
+
+;; Build n sorted attributes whose only out-of-order neighbours are the final pair.
+(def- wave8-attrs-late-swap ((i i64) (n i64) (dst (!vec pw/OtelAttr))) -> (vec pw/OtelAttr)
+  (if (fx>= i n)
+    dst
+    (let* ((k (cond ((fx= i (fx- n 2)) (fx- n 1)) ((fx= i (fx- n 1)) (fx- n 2)) (t i)))
+           (key (cat "k" (if (fx< k 10) "0" "") (str k))))
+      (wave8-attrs-late-swap (fx+ i 1) n (put dst i (pw/make-otelattr key (pw/OVInt64 (pw/make-otelu64 0 k))))))))
+
+;; Build n distinct 64-bit values, so packed fields cannot hide a dropped or repeated entry.
+(def- wave8-u64-vec ((i i64) (n i64) (base i64) (dst (!vec pw/OtelU64))) -> (vec pw/OtelU64)
+  (if (fx>= i n) dst (wave8-u64-vec (fx+ i 1) n base (put dst i (pw/make-otelu64 (fx+ base i) (fx+ i 1))))))
+
+;; Histogram with 17 counts and 16 bounds, making both packed lengths exceed one varint byte.
+(def- wave8-wide-hist () -> (vec pw/OtelWireMetric)
+  (vec (pw/make-otelwiremetric "h" "" "ms"
+         (pw/OMHistogram
+           (vec (pw/make-otelhistpoint (vec) (wave8-u 0 1) (wave8-u 0 2) (wave8-u 0 153) nil (wave8-u 0 0)
+                  (wave8-u64-vec 0 17 0 (vec-make 17 (pw/make-otelu64 0 0)))
+                  (wave8-u64-vec 0 16 100 (vec-make 16 (pw/make-otelu64 0 0)))
+                  nil (wave8-u 0 0) nil (wave8-u 0 0))) 2))))
+
+;; Canonical key whose framed length is n + 21, for the exact 1024-byte cap check.
+(def- wave8-cap-key ((n i64)) -> str
+  (met/otel-canonical-attr-key
+    (vec (pw/make-otelattr "a" (pw/OVInt64 (wave8-u 9 10)))
+         (pw/make-otelattr "b" (pw/OVStr (make-seq-bytes 0 n (strbuf-new n)))))))
+
+;; Wave 8 canonical-key ordering at every size class, plus the small rewritten guards.
+(def- test-wave8-keys () -> i64
+  (let* ((c 0)
+         (ff (bytes-byte 255))
+         (fffd (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189)))
+         (nan (bits->f64 (u64-shl (u64 2146959360) 32)))
+         (inf (bits->f64 (u64-shl (u64 2146435072) 32)))
+         ;; Canonical keys: prefix keys, sorted, small unsorted, and the 16/17 sort boundary.
+         (c (fx+ c (chk "w8 canon prefix keys"
+                     (equal (met/otel-canonical-attr-key
+                              (vec (pw/make-otelattr "aa" (pw/OVStr "2")) (pw/make-otelattr "a" (pw/OVStr "1"))
+                                   (pw/make-otelattr "aaa" (pw/OVStr "3"))))
+                            "1:a=s1:1;2:aa=s1:2;3:aaa=s1:3;"))))
+         (c (fx+ c (chk "w8 canon 16 reverse"
+                     (equal (met/otel-canonical-attr-key (wave8-attrs 0 16 t (vec-make 16 (pw/make-otelattr "" (pw/OVBool nil)))))
+                            (met/otel-canonical-attr-key (wave8-attrs 0 16 nil (vec-make 16 (pw/make-otelattr "" (pw/OVBool nil)))))))))
+         (c (fx+ c (chk "w8 canon 17 reverse"
+                     (equal (met/otel-canonical-attr-key (wave8-attrs 0 17 t (vec-make 17 (pw/make-otelattr "" (pw/OVBool nil)))))
+                            (met/otel-canonical-attr-key (wave8-attrs 0 17 nil (vec-make 17 (pw/make-otelattr "" (pw/OVBool nil)))))))))
+         (c (fx+ c (chk "w8 canon 17 sorted exact head"
+                     (equal (sub (met/otel-canonical-attr-key (wave8-attrs 0 17 nil (vec-make 17 (pw/make-otelattr "" (pw/OVBool nil))))) 0 20)
+                            "3:k00=i0:0;3:k01=i0:"))))
+         (c (fx+ c (chk "w8 canon first pair sorted only"
+                     (equal (met/otel-canonical-attr-key
+                              (vec (pw/make-otelattr "k1" (pw/OVInt64 (wave8-u 0 1)))
+                                   (pw/make-otelattr "k3" (pw/OVInt64 (wave8-u 0 3)))
+                                   (pw/make-otelattr "k2" (pw/OVInt64 (wave8-u 0 2)))))
+                            "2:k1=i0:1;2:k2=i0:2;2:k3=i0:3;"))))
+         (c (fx+ c (chk "w8 canon 20 late inversion"
+                     (equal (met/otel-canonical-attr-key (wave8-attrs-late-swap 0 20 (vec-make 20 (pw/make-otelattr "" (pw/OVBool nil)))))
+                            (met/otel-canonical-attr-key (wave8-attrs 0 20 nil (vec-make 20 (pw/make-otelattr "" (pw/OVBool nil)))))))))
+         (c (fx+ c (chk "w8 canon 16 late inversion"
+                     (equal (met/otel-canonical-attr-key (wave8-attrs-late-swap 0 16 (vec-make 16 (pw/make-otelattr "" (pw/OVBool nil)))))
+                            (met/otel-canonical-attr-key (wave8-attrs 0 16 nil (vec-make 16 (pw/make-otelattr "" (pw/OVBool nil)))))))))
+         (c (fx+ c (chk "w8 canon dup empty and many"
+                     (and (equal (pw/otel-dedup-attrs (vec)) (vec))
+                          (fx= (vec-len (pw/otel-dedup-attrs (wave8-attrs 0 17 nil (vec-make 17 (pw/make-otelattr "" (pw/OVBool nil)))))) 17)))))
+         ;; Decimal digit counts at every tree boundary, through int and double key arms.
+         (c (fx+ c (chk "w8 digits int"
+                     (equal (met/otel-canonical-attr-key (vec (pw/make-otelattr "a" (pw/OVInt64 (wave8-u 9 10)))
+                                                              (pw/make-otelattr "b" (pw/OVInt64 (wave8-u 99999 100000)))
+                                                              (pw/make-otelattr "c" (pw/OVInt64 (wave8-u 999999999 4294967295)))))
+                            "1:a=i9:10;1:b=i99999:100000;1:c=i999999999:4294967295;"))))
+         (c (fx+ c (chk "w8 digits double"
+                     (equal (met/otel-canonical-attr-key (vec (pw/make-otelattr "a" (pw/OVDoubleBits (wave8-u 99 1000)))
+                                                              (pw/make-otelattr "b" (pw/OVDoubleBits (wave8-u 9999999 100000000)))))
+                            "1:a=d99:1000;1:b=d9999999:100000000;"))))
+         (c (fx+ c (chk "w8 canon exact 1024 cap"
+                     (and (fx= (string-length (wave8-cap-key 1003)) 1024)
+                          (equal (wave8-cap-key 1004) "__overflow__")))))
+         ;; Short-string ASCII check, including ill-formed two and three byte strings.
+         (c (fx+ c (chk "w8 sanitize short"
+                     (and (equal (pw/otel-sanitize-utf8 "") "") (equal (pw/otel-sanitize-utf8 "a") "a")
+                          (equal (pw/otel-sanitize-utf8 "ab") "ab") (equal (pw/otel-sanitize-utf8 "abc") "abc")
+                          (equal (pw/otel-sanitize-utf8 (cat "a" ff)) (cat "a" fffd))
+                          (equal (pw/otel-sanitize-utf8 (cat "ab" ff)) (cat "ab" fffd))
+                          (equal (pw/otel-sanitize-utf8 ff) fffd)))))
+         (c (fx+ c (chk "w8 u64 nonzero dirty limbs"
+                     (and (not (pw/otel-u64-nonzero-p (wave8-u 4294967296 8589934592)))
+                          (pw/otel-u64-nonzero-p (wave8-u 4294967297 0))
+                          (pw/otel-u64-nonzero-p (wave8-u 0 1))
+                          (pw/otel-u64-nonzero-p (wave8-u 1 1))
+                          (not (pw/otel-u64-nonzero-p (wave8-u 0 0)))))))
+         ;; Instrument names at the folded-letter edges; high bytes must stay rejected.
+         (c (fx+ c (chk "w8 inst name letters"
+                     (and (ok-p (met/otel-meter-register-gauge (met/otel-meter-new) "Az" "" "1"))
+                          (ok-p (met/otel-meter-register-gauge (met/otel-meter-new) "zA09_.-/" "" "1"))
+                          (not (ok-p (met/otel-meter-register-gauge (met/otel-meter-new) "a[" "" "1")))
+                          (not (ok-p (met/otel-meter-register-gauge (met/otel-meter-new) "a`" "" "1")))
+                          (not (ok-p (met/otel-meter-register-gauge (met/otel-meter-new) "a{" "" "1")))
+                          (not (ok-p (met/otel-meter-register-gauge (met/otel-meter-new) (cat "a" (bytes-byte 193)) "" "1")))
+                          (not (ok-p (met/otel-meter-register-gauge (met/otel-meter-new) (cat (bytes-byte 193) "a") "" "1")))))))
+         (c (fx+ c (chk "w8 finite and bounds order"
+                     (and (not (ok-p (met/otel-explicit-hist-new (vec 1.0 nan))))
+                          (not (ok-p (met/otel-explicit-hist-new (vec inf))))
+                          (not (ok-p (met/otel-explicit-hist-new (vec 1.0 1.0))))
+                          (not (ok-p (met/otel-explicit-hist-new (vec 2.0 1.0))))
+                          (ok-p (met/otel-explicit-hist-new (vec -1.0 0.0 1.0)))))))
+         (h0 (match (met/otel-explicit-hist-new (vec 1.0 2.0)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (c (fx+ c (chk "w8 hist nonfinite samples dropped"
+                     (fx= (met/explicithiststate-count (met/otel-explicit-hist-record (met/otel-explicit-hist-record h0 nan) inf)) 0)))))
+    c))
+
+;; Wave 8 histogram collection, including idle, shared, and hand-built bounds.
+(def- test-wave8-collect () -> i64
+  (let* ((c 0)
+         ;; Shared bounds across collected series, and a hand-built series with its own bounds.
+         (m0 (match (met/otel-meter-register-histogram (met/otel-meter-new) "lat" "" "ms" 2 (vec 1.0 2.0 4.0)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (m1 (match (met/otel-meter-record-hist m0 "lat" (vec (pw/make-otelattr "id" (pw/OVStr "a"))) 1.5) ((res/Ok x) x) ((res/Err e) (error e))))
+         (m2 (match (met/otel-meter-record-hist m1 "lat" (vec (pw/make-otelattr "id" (pw/OVStr "b"))) 3.5) ((res/Ok x) x) ((res/Err e) (error e))))
+         (c (fx+ c (chk "w8 collect idle histogram"
+                     (match (pw/otelwiremetric-data (at (cdr (met/otel-meter-collect m0 (wave8-u 0 1) (wave8-u 0 2))) 0))
+                       ((pw/OMHistogram pts temp) (and (fx= (vec-len pts) 0) (fx= temp 2)))
+                       (_ nil)))))
+         (col (cdr (met/otel-meter-collect m2 (wave8-u 0 1) (wave8-u 0 2))))
+         (c (fx+ c (chk "w8 collect shared bounds"
+                     (match (pw/otelwiremetric-data (at col 0))
+                       ((pw/OMHistogram pts _)
+                        (and (fx= (vec-len pts) 2)
+                             (equal (pw/otelhistpoint-bounds-bits (at pts 0)) (pw/otelhistpoint-bounds-bits (at pts 1)))
+                             (fx= (pw/otelu64-hi32 (at (pw/otelhistpoint-bounds-bits (at pts 0)) 0)) 1072693248)
+                             (fx= (pw/otelu64-hi32 (at (pw/otelhistpoint-bounds-bits (at pts 0)) 2)) 1074790400)))
+                       (_ nil)))))
+         (own (met/make-explicithiststate (vec 9.0) (pvec-push (pvec-push (pvec-empty) 1) 2) 3 27.0 nil t 1.0 20.0))
+         (inst (met/make-metricinstrument "lat" "" "ms" (met/IKExplicitHist) 2 (vec 1.0 2.0) 0 0
+                 (map "k" (met/make-seriesentry (vec) (met/SVExplicit own))) 0))
+         (col-own (cdr (met/otel-meter-collect (met/make-otelmeter (map "lat" inst)) (wave8-u 0 1) (wave8-u 0 2))))
+         (c (fx+ c (chk "w8 collect hand-built bounds"
+                     (match (pw/otelwiremetric-data (at col-own 0))
+                       ((pw/OMHistogram pts _)
+                        (and (fx= (vec-len pts) 1)
+                             (fx= (vec-len (pw/otelhistpoint-bounds-bits (at pts 0))) 1)
+                             (fx= (pw/otelu64-hi32 (at (pw/otelhistpoint-bounds-bits (at pts 0)) 0)) 1075970048)
+                             (fx= (vec-len (pw/otelhistpoint-bucket-counts (at pts 0))) 2)))
+                       (_ nil)))))
+         ;; A 128-bound instrument with one hand-built series carrying its own single
+         ;; bound checks that collect reports the series bound (9.0 with two bucket
+         ;; counts) even though the instrument carries 128 bounds. Converting the
+         ;; 128 instrument bounds eagerly would also pass this check, so it pins
+         ;; only the reported series bounds value and does not prove lazy or
+         ;; cached conversion speed.
+         (b128 (fill-128-bounds-loop 0 (vec-make 128 0.0)))
+         (own128 (met/make-explicithiststate (vec 9.0) (pvec-push (pvec-push (pvec-empty) 1) 2) 3 27.0 nil t 1.0 20.0))
+         (inst128 (met/make-metricinstrument "lat" "" "ms" (met/IKExplicitHist) 2 b128 0 0
+                 (map "k" (met/make-seriesentry (vec) (met/SVExplicit own128))) 0))
+         (col-own128 (cdr (met/otel-meter-collect (met/make-otelmeter (map "lat" inst128)) (wave8-u 0 1) (wave8-u 0 2))))
+         (c (fx+ c (chk "w8 collect hand-built bounds on 128-bound instrument"
+                     (match (pw/otelwiremetric-data (at col-own128 0))
+                       ((pw/OMHistogram pts _)
+                        (and (fx= (vec-len pts) 1)
+                             (fx= (vec-len (pw/otelhistpoint-bounds-bits (at pts 0))) 1)
+                             (fx= (pw/otelu64-hi32 (at (pw/otelhistpoint-bounds-bits (at pts 0)) 0)) 1075970048)
+                             (fx= (vec-len (pw/otelhistpoint-bucket-counts (at pts 0))) 2)))
+                       (_ nil)))))
+         ;; Shared, own, shared interleaving: one instrument with three series keyed
+         ;; a (shared bounds), b (own bounds), c (shared bounds). Map keys sort, so
+         ;; collect visits them in that order and must keep the shared cached
+         ;; bounds for the two shared series while the own series keeps its own
+         ;; bounds. Exact bounds bits of all three are asserted, so reusing the
+         ;; shared cache for the own series or overwriting the cache with the
+         ;; own bounds fails the check.
+         (ibs-mix (vec 1.0 2.0 4.0))
+         (sh-a (met/make-explicithiststate ibs-mix (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) 1) 2) 3) 4) 100 200.0 nil t 0.5 10.0))
+         (own-mix (met/make-explicithiststate (vec 9.0) (pvec-push (pvec-push (pvec-empty) 1) 2) 3 27.0 nil t 1.0 20.0))
+         (sh-c (met/make-explicithiststate ibs-mix (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) 1) 2) 3) 4) 7 35.0 nil t 0.25 8.0))
+         (inst-mix (met/make-metricinstrument "lat" "" "ms" (met/IKExplicitHist) 2 ibs-mix 0 0
+                 (map "a" (met/make-seriesentry (vec (pw/make-otelattr "id" (pw/OVStr "a"))) (met/SVExplicit sh-a))
+                      "b" (met/make-seriesentry (vec (pw/make-otelattr "id" (pw/OVStr "b"))) (met/SVExplicit own-mix))
+                      "c" (met/make-seriesentry (vec (pw/make-otelattr "id" (pw/OVStr "c"))) (met/SVExplicit sh-c))) 0))
+         (col-mix (cdr (met/otel-meter-collect (met/make-otelmeter (map "lat" inst-mix)) (wave8-u 0 1) (wave8-u 0 2))))
+         (c (fx+ c (chk "w8 collect shared own shared bounds"
+                     (match (pw/otelwiremetric-data (at col-mix 0))
+                       ((pw/OMHistogram pts _)
+                        (and (fx= (vec-len pts) 3)
+                             (fx= (vec-len (pw/otelhistpoint-bounds-bits (at pts 0))) 3)
+                             (fx= (pw/otelu64-hi32 (at (pw/otelhistpoint-bounds-bits (at pts 0)) 0)) 1072693248)
+                             (fx= (pw/otelu64-hi32 (at (pw/otelhistpoint-bounds-bits (at pts 0)) 1)) 1073741824)
+                             (fx= (pw/otelu64-hi32 (at (pw/otelhistpoint-bounds-bits (at pts 0)) 2)) 1074790400)
+                             (fx= (vec-len (pw/otelhistpoint-bounds-bits (at pts 1))) 1)
+                             (fx= (pw/otelu64-hi32 (at (pw/otelhistpoint-bounds-bits (at pts 1)) 0)) 1075970048)
+                             (fx= (vec-len (pw/otelhistpoint-bounds-bits (at pts 2))) 3)
+                             (fx= (pw/otelu64-hi32 (at (pw/otelhistpoint-bounds-bits (at pts 2)) 0)) 1072693248)
+                             (fx= (pw/otelu64-hi32 (at (pw/otelhistpoint-bounds-bits (at pts 2)) 1)) 1073741824)
+                             (fx= (pw/otelu64-hi32 (at (pw/otelhistpoint-bounds-bits (at pts 2)) 2)) 1074790400)))
+                       (_ nil)))))
+         ;; Gauge, counter, and up-down collection arms.
+         (n0 (match (met/otel-meter-register-gauge (met/otel-meter-new) "a.g" "" "1") ((res/Ok x) x) ((res/Err e) (error e))))
+         (n1 (match (met/otel-meter-register-counter n0 "b.c" "" "1" 2) ((res/Ok x) x) ((res/Err e) (error e))))
+         (n2 (match (met/otel-meter-register-updown n1 "c.u" "" "1" 1) ((res/Ok x) x) ((res/Err e) (error e))))
+         (n3 (match (met/otel-meter-record-num n2 "a.g" (vec) 2.0) ((res/Ok x) x) ((res/Err e) (error e))))
+         (n4 (match (met/otel-meter-record-num n3 "b.c" (vec) 3.0) ((res/Ok x) x) ((res/Err e) (error e))))
+         (n5 (match (met/otel-meter-record-num n4 "c.u" (vec) -4.0) ((res/Ok x) x) ((res/Err e) (error e))))
+         (ncol (cdr (met/otel-meter-collect n5 (wave8-u 0 1) (wave8-u 0 2))))
+         (c (fx+ c (chk "w8 collect numeric kinds"
+                     (and (match (pw/otelwiremetric-data (at ncol 0)) ((pw/OMGauge pts) (fx= (vec-len pts) 1)) (_ nil))
+                          (match (pw/otelwiremetric-data (at ncol 1)) ((pw/OMSum _ temp mono) (and (fx= temp 2) mono)) (_ nil))
+                          (match (pw/otelwiremetric-data (at ncol 2)) ((pw/OMSum _ temp mono) (and (fx= temp 1) (not mono))) (_ nil))))))
+         ;; Tail buffer map paths.
+         (pol (match (smp/otel-tail-policy-new 2 2 100 150 10 t nil) ((res/Ok x) x) ((res/Err e) (error e))))
+         (tb1 (smp/otel-tail-buffer-admit (smp/otel-tail-buffer-new pol) "t1" 100 5 nil nil))
+         (tb2 (smp/otel-tail-buffer-admit (car tb1) "t1" 1 5 nil nil))
+         (tb3 (smp/otel-tail-buffer-admit (car tb2) "t2" 51 5 t nil))
+         (tb4 (smp/otel-tail-buffer-evict (car tb3) "t1"))
+         (tb5 (smp/otel-tail-buffer-evict (car tb4) "missing"))
+         (c (fx+ c (chk "w8 tail buffer caps"
+                     (and (cdr tb1) (not (cdr tb2)) (not (cdr tb3)) (not (cdr tb4)) (not (cdr tb5))
+                          (fx= (smp/tailbuffer-total-bytes (car tb5)) 0)
+                          (fx= (smp/tailbuffer-dropped-spans (car tb5)) 2)
+                          (fx= (smp/tailbuffer-dropped-traces (car tb5)) 1))))))
+    c))
+
+;; Wave 8 exact Protobuf and JSON goldens, including packed lengths past one varint byte.
+(def- test-wave8-goldens () -> i64
+  (let* ((c 0)
+         (c (fx+ c (chk "w8 pb metrics golden" (equal (ctx/otel-bytes-to-hex (pw/otel-pb-encode-metrics-request-ex (wave8-r0) (wave8-s0) (wave8-metrics) "res-url" "scope-url")) (cat                        "0ad1040a2c0a090a026b3112030a01760a110a026b32120b18ffffffffffffffffff010a0a0a026b3312043a02"
+                       "787910021297040a330a0273631201311a090a026b3112030a01761a110a026b32120b18ffffffffffffffffff"
+                       "011a0a0a026b3312043a027879200312540a01671201641a01312a490a473a090a026b3112030a01763a110a02"
+                       "6b32120b18ffffffffffffffffff013a0a0a026b3312043a02787911090000000900000019010000000a000000"
+                       "31ffffffffffffffff400112290a01631a01313a210a1b11090000000900000019010000000a00000021000000"
+                       "000000f03f1001180112b8010a01681a026d734aae010a8c014a090a026b3112030a01764a110a026b32120b18"
+                       "ffffffffffffffffff014a0a0a026b3312043a02787911090000000900000019010000000a000000217b000000"
+                       "0000000029050000000000f03f32180100000000000000020000000100000003000000ffffffff3a1000000000"
+                       "0000f03f000000000000604059000000000000000061000000000000f03f0a1b11090000000900000019010000"
+                       "000a00000021000000000000000010021298010a01781a026d73528e010a89010a090a026b3112030a01760a11"
+                       "0a026b32120b18ffffffffffffffffff010a0a0a026b3312043a02787911090000000900000019010000000a00"
+                       "000021630000000000000029000000000000f03f3005390400000000000000420c080f120801ac028080808020"
+                       "4a05080a12010761000000000000000069000000000000f03f719a9999999999b93f10021a0973636f70652d75"
+                       "726c1a077265732d75726c")))))
+         (c (fx+ c (chk "w8 pb wide histogram packed varint golden" (equal (ctx/otel-bytes-to-hex (pw/otel-pb-encode-metrics-request (wave8-r0) (wave8-s0) (wave8-wide-hist) "")) (cat                        "0aa1030a2c0a090a026b3112030a01760a110a026b32120b18ffffffffffffffffff010a0a0a026b3312043a02"
+                       "7879100212f0020a330a0273631201311a090a026b3112030a01761a110a026b32120b18ffffffffffffffffff"
+                       "011a0a0a026b3312043a027879200312b8020a01681a026d734aae020aa9021101000000000000001902000000"
+                       "000000002199000000000000003288010100000000000000020000000100000003000000020000000400000003"
+                       "000000050000000400000006000000050000000700000006000000080000000700000009000000080000000a00"
+                       "0000090000000b0000000a0000000c0000000b0000000d0000000c0000000e0000000d0000000f0000000e0000"
+                       "00100000000f00000011000000100000003a800101000000640000000200000065000000030000006600000004"
+                       "0000006700000005000000680000000600000069000000070000006a000000080000006b000000090000006c00"
+                       "00000a0000006d0000000b0000006e0000000c0000006f0000000d000000700000000e000000710000000f0000"
+                       "007200000010000000730000001002")))))
+         (c (fx+ c (chk "w8 pb logs golden" (equal (ctx/otel-bytes-to-hex (pw/otel-pb-encode-logs-request-ex (wave8-r0) (wave8-s0) (wave8-logs) "res-url" "scope-url")) (cat                        "0a8d020a2c0a090a026b3112030a01760a110a026b32120b18ffffffffffffffffff010a0a0a026b3312043a02"
+                       "7879100212d3010a330a0273631201311a090a026b3112030a01761a110a026b32120b18ffffffffffffffffff"
+                       "011a0a0a026b3312043a0278792003127009090000000900000010111a054552524f522a060a04626f6f6d3209"
+                       "0a026b3112030a017632110a026b32120b18ffffffffffffffffff01320a0a026b3312043a0278793804450100"
+                       "00004a10303132333435363738396162636465665208303132333435363759010000000a000000121f09010000"
+                       "00000000002a0b18ffffffffffffffffff015902000000000000001a0973636f70652d75726c1a077265732d75"
+                       "726c")))))
+         (c (fx+ c (chk "w8 pb trace slow golden" (equal (ctx/otel-bytes-to-hex (pw/otel-pb-encode-trace-request (wave8-r0) (wave8-s0) (vec (wave8-span) (wave8-span)) "u")) (cat                        "0ac2050a2c0a090a026b3112030a01760a110a026b32120b18ffffffffffffffffff010a0a0a026b3312043a02"
+                       "78791002128e050a330a0273631201311a090a026b3112030a01761a110a026b32120b18ffffffffffffffffff"
+                       "011a0a0a026b3312043a027879200312a8020a1030313233343536373839616263646566120830313233343536"
+                       "371a15726f6a6f3d30306630363761613062613930326237220838396162636465662a026f7030023909000000"
+                       "0900000041010000000a0000004a090a026b3112030a01764a110a026b32120b18ffffffffffffffffff014a0a"
+                       "0a026b3312043a02787950015a39090a00000009000000120265761a090a026b3112030a01761a110a026b3212"
+                       "0b18ffffffffffffffffff011a0a0a026b3312043a027879200560026a570a1066656463626139383736353433"
+                       "323130120837363534333231301a08726f6a6f3d61626322090a026b3112030a017622110a026b32120b18ffff"
+                       "ffffffffffffff01220a0a026b3312043a0278792806350103000070037a071203626164180285010103000012"
+                       "a8020a1030313233343536373839616263646566120830313233343536371a15726f6a6f3d3030663036376161"
+                       "3062613930326237220838396162636465662a026f70300239090000000900000041010000000a0000004a090a"
+                       "026b3112030a01764a110a026b32120b18ffffffffffffffffff014a0a0a026b3312043a02787950015a39090a"
+                       "00000009000000120265761a090a026b3112030a01761a110a026b32120b18ffffffffffffffffff011a0a0a02"
+                       "6b3312043a027879200560026a570a1066656463626139383736353433323130120837363534333231301a0872"
+                       "6f6a6f3d61626322090a026b3112030a017622110a026b32120b18ffffffffffffffffff01220a0a026b331204"
+                       "3a0278792806350103000070037a07120362616418028501010300001a01751a0175")))))
+         (c (fx+ c (chk "w8 json logs golden" (equal (pj/otel-json-encode-logs-request-ex (wave8-r0) (wave8-s0) (wave8-logs) "res-url" "scope-url") (cat                        "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"k1\",\"value\":{\"stringValue\":\"v\"}},{\"key"
+                       "\":\"k2\",\"value\":{\"intValue\":\"-1\"}},{\"key\":\"k3\",\"value\":{\"bytesValue\":\"eHk=\"}}],\"droppedAttr"
+                       "ibutesCount\":2},\"scopeLogs\":[{\"scope\":{\"name\":\"sc\",\"version\":\"1\",\"attributes\":[{\"key\":\"k1\""
+                       ",\"value\":{\"stringValue\":\"v\"}},{\"key\":\"k2\",\"value\":{\"intValue\":\"-1\"}},{\"key\":\"k3\",\"value\":{"
+                       "\"bytesValue\":\"eHk=\"}}],\"droppedAttributesCount\":3},\"logRecords\":[{\"timeUnixNano\":\"38654705"
+                       "673\",\"observedTimeUnixNano\":\"42949672961\",\"severityNumber\":17,\"severityText\":\"ERROR\",\"body"
+                       "\":{\"stringValue\":\"boom\"},\"attributes\":[{\"key\":\"k1\",\"value\":{\"stringValue\":\"v\"}},{\"key\":\"k2"
+                       "\",\"value\":{\"intValue\":\"-1\"}},{\"key\":\"k3\",\"value\":{\"bytesValue\":\"eHk=\"}}],\"droppedAttribute"
+                       "sCount\":4,\"flags\":1,\"traceId\":\"30313233343536373839616263646566\",\"spanId\":\"303132333435363"
+                       "7\"},{\"timeUnixNano\":\"1\",\"observedTimeUnixNano\":\"2\",\"severityNumber\":0,\"body\":{\"intValue\":\""
+                       "-1\"}}],\"schemaUrl\":\"scope-url\"}],\"schemaUrl\":\"res-url\"}]}")))))
+         (c (fx+ c (chk "w8 pb empty golden"
+                     (and (equal (ctx/otel-bytes-to-hex (pw/otel-pb-encode-metrics-request (wave8-r0) (wave8-s0) (vec) "")) (cat                        "0a650a2c0a090a026b3112030a01760a110a026b32120b18ffffffffffffffffff010a0a0a026b3312043a0278"
+                       "79100212350a330a0273631201311a090a026b3112030a01761a110a026b32120b18ffffffffffffffffff011a"
+                       "0a0a026b3312043a0278792003"))
+                          (equal (ctx/otel-bytes-to-hex (pw/otel-pb-encode-logs-request (wave8-r0) (wave8-s0) (vec) "")) (cat                        "0a650a2c0a090a026b3112030a01760a110a026b32120b18ffffffffffffffffff010a0a0a026b3312043a0278"
+                       "79100212350a330a0273631201311a090a026b3112030a01761a110a026b32120b18ffffffffffffffffff011a"
+                       "0a0a026b3312043a0278792003"))))))
+         (c (fx+ c (chk "w8 json metrics golden" (equal (pj/otel-json-encode-metrics-request (wave8-r0) (wave8-s0) (wave8-metrics) "u") (cat                        "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"k1\",\"value\":{\"stringValue\":\"v\"}},{\""
+                       "key\":\"k2\",\"value\":{\"intValue\":\"-1\"}},{\"key\":\"k3\",\"value\":{\"bytesValue\":\"eHk=\"}}],\"droppedA"
+                       "ttributesCount\":2},\"scopeMetrics\":[{\"scope\":{\"name\":\"sc\",\"version\":\"1\",\"attributes\":[{\"key"
+                       "\":\"k1\",\"value\":{\"stringValue\":\"v\"}},{\"key\":\"k2\",\"value\":{\"intValue\":\"-1\"}},{\"key\":\"k3\",\"va"
+                       "lue\":{\"bytesValue\":\"eHk=\"}}],\"droppedAttributesCount\":3},\"metrics\":[{\"name\":\"g\",\"descripti"
+                       "on\":\"d\",\"unit\":\"1\",\"gauge\":{\"dataPoints\":[{\"startTimeUnixNano\":\"38654705673\",\"timeUnixNano"
+                       "\":\"42949672961\",\"attributes\":[{\"key\":\"k1\",\"value\":{\"stringValue\":\"v\"}},{\"key\":\"k2\",\"value\""
+                       ":{\"intValue\":\"-1\"}},{\"key\":\"k3\",\"value\":{\"bytesValue\":\"eHk=\"}}],\"asInt\":\"-1\",\"flags\":1}]}}"
+                       ",{\"name\":\"c\",\"unit\":\"1\",\"sum\":{\"dataPoints\":[{\"startTimeUnixNano\":\"38654705673\",\"timeUnixN"
+                       "ano\":\"42949672961\",\"asDouble\":1.0}],\"aggregationTemporality\":1,\"isMonotonic\":true}},{\"name"
+                       "\":\"h\",\"unit\":\"ms\",\"histogram\":{\"dataPoints\":[{\"startTimeUnixNano\":\"38654705673\",\"timeUnixN"
+                       "ano\":\"42949672961\",\"count\":\"123\",\"bucketCounts\":[\"1\",\"4294967298\",\"18446744069414584323\"],"
+                       "\"explicitBounds\":[1.0,128.0],\"attributes\":[{\"key\":\"k1\",\"value\":{\"stringValue\":\"v\"}},{\"key\""
+                       ":\"k2\",\"value\":{\"intValue\":\"-1\"}},{\"key\":\"k3\",\"value\":{\"bytesValue\":\"eHk=\"}}],\"sum\":1.00000"
+                       "0000000001,\"min\":0.0,\"max\":1.0},{\"startTimeUnixNano\":\"38654705673\",\"timeUnixNano\":\"4294967"
+                       "2961\",\"count\":\"0\",\"bucketCounts\":[],\"explicitBounds\":[]}],\"aggregationTemporality\":2}},{\"n"
+                       "ame\":\"x\",\"unit\":\"ms\",\"exponentialHistogram\":{\"dataPoints\":[{\"startTimeUnixNano\":\"386547056"
+                       "73\",\"timeUnixNano\":\"42949672961\",\"count\":\"99\",\"scale\":-3,\"zeroCount\":\"4\",\"positive\":{\"offs"
+                       "et\":-8,\"bucketCounts\":[\"1\",\"300\",\"8589934592\"]},\"negative\":{\"offset\":5,\"bucketCounts\":[\"7\""
+                       "]},\"attributes\":[{\"key\":\"k1\",\"value\":{\"stringValue\":\"v\"}},{\"key\":\"k2\",\"value\":{\"intValue\":"
+                       "\"-1\"}},{\"key\":\"k3\",\"value\":{\"bytesValue\":\"eHk=\"}}],\"sum\":1.0,\"min\":0.0,\"max\":1.0,\"zeroThre"
+                       "shold\":0.1}],\"aggregationTemporality\":2}}],\"schemaUrl\":\"u\"}],\"schemaUrl\":\"u\"}]}"))))))
+    c))
+
 (def main () -> str
   (let* ((n1 (test-proto-json))
          (n2 (test-metrics))
          (n3 (test-sampler))
          (n4 (test-context))
          (n5 (test-sdk-and-http))
-         (tot (fx+ (fx+ n1 n2) (fx+ (fx+ n3 n4) n5))))
+         (n6 (fx+ (test-wave8-keys) (fx+ (test-wave8-collect) (test-wave8-goldens))))
+         (tot (fx+ (fx+ n1 n2) (fx+ (fx+ n3 n4) (fx+ n5 n6)))))
     (cat "OTEL_SDK_PERF_REGRESS checks=" (str tot) " ALL_TESTS_PASSED")))
