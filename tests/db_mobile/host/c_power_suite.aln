@@ -20,7 +20,6 @@
 (import result :as res)
 (import db_mobile.proto :as pr)
 (import db_mobile.segment :as sg)
-(import posix_fault_fixture :as fx)
 (import posix_fault_engine :as eng)
 
 (extern-c raw-readlink "readlink" ((path c-ptr) (out c-ptr) (n u64)) -> i64)
@@ -145,40 +144,59 @@
 (def- dir-of ((p str)) -> str (parent p (len p)))
 (def- base-of ((p str)) -> str (let ((d (len (dir-of p)))) (sub p (fx+ d 1) (len p))))
 
+;; Empty disk, and the exact store directory that is reset between groups and during restore.
+(def- empty-disk () -> Disk (make-disk (map) (map) (map)))
+(def- store-root ((dir str)) -> str (cat dir "/AlienDB-Mobile-v1"))
+
 ;; Zero bytes.
 (def- zeros ((n i64)) -> str (tf/repeat-byte 0 n))
 ;; Bytes s with data written at off.
 (def- splice ((s str) (off i64) (data str)) -> str
   (let* ((n (len s)) (end (fx+ off (len data))))
-    (cat (if (fx<= off n) (sub s 0 off) (cat s (zeros (fx- off n)))) data (if (fx< end n) (sub s end n) ""))))
+    (cat (if (fx<= off n) (sub s 0 off) (cat s (zeros (fx- off n))))
+         data
+         (if (fx< end n) (sub s end n) ""))))
 
-;; Flush the entries of directory dir.
-(def- flush-entries ((ks (list str)) (dir str) (m (map str File))) -> (map str File)
-  (if (null ks) m
-    (let ((f (get m (car ks))))
-      (flush-entries (cdr ks) dir (if (and (not (file-entry f)) (equal (dir-of (car ks)) dir)) (put m (car ks) (make-file (file-seen f) (file-kept f) t)) m)))))
-(def- flush-dirs ((ks (list str)) (dir str) (m (map str bool))) -> (map str bool)
-  (if (null ks) m (flush-dirs (cdr ks) dir (if (equal (dir-of (car ks)) dir) (put m (car ks) t) m))))
-(def- flush-gone ((ks (list str)) (dir str) (m (map str str))) -> (map str str)
-  (if (null ks) m (flush-gone (cdr ks) dir (if (equal (dir-of (car ks)) dir) (del m (car ks)) m))))
+;; Commit entries, created directories and removals below one flushed directory.
+;; Keep the source key order, so rebuilding the map does not change replay order.
+(def- (flush-under a) ((ks (list str)) (dir str) (image (map str a))
+                      (update (fn ((map str a) str) (map str a)))) -> (map str a)
+  (if (null ks) image
+    (let ((p (car ks)))
+      (flush-under (cdr ks) dir (if (equal (dir-of p) dir) (funcall update image p) image) update))))
 
-;; The disk after one event.
+;; The live bytes of a file change without changing its entry or flushed bytes.
+(def- seen-as ((f File) (bytes str)) -> File (make-file bytes (file-kept f) (file-entry f)))
+
+;; Writes, truncation and file flushes only replace one file in the disk image.
+(def- replace-file ((d Disk) (p str) (f File)) -> Disk
+  (make-disk (put (disk-files d) p f) (disk-dirs d) (disk-gone d)))
+
+;; The disk after one event. A flush of a directory, unlike a file flush, commits entries and removals.
 (def- after ((d Disk) (e Ev)) -> Disk
-  (let* ((k (ev-kind e)) (p (ev-path e)) (fs (disk-files d)) (f (get-or fs p nil)))
-    (cond
-      ((fx= k 67) (make-disk (put fs p (make-file "" nil nil)) (disk-dirs d) (disk-gone d)))
-      ((fx= k 68) (make-disk fs (put (disk-dirs d) p nil) (disk-gone d)))
-      ((fx= k 83)
-       (if (null f)
-         (make-disk (flush-entries (map-keys fs) p fs) (flush-dirs (map-keys (disk-dirs d)) p (disk-dirs d)) (flush-gone (map-keys (disk-gone d)) p (disk-gone d)))
-         (make-disk (put fs p (make-file (file-seen f) (file-seen f) (file-entry f))) (disk-dirs d) (disk-gone d))))
-      ((null f) d)
-      ((fx= k 87) (make-disk (put fs p (make-file (splice (file-seen f) (ev-off e) (ev-data e)) (file-kept f) (file-entry f))) (disk-dirs d) (disk-gone d)))
-      ((fx= k 84)
-       (let ((s (file-seen f)) (n (ev-off e)))
-         (make-disk (put fs p (make-file (if (fx<= n (len s)) (sub s 0 n) (cat s (zeros (fx- n (len s))))) (file-kept f) (file-entry f))) (disk-dirs d) (disk-gone d))))
-      ((fx= k 85) (make-disk (del fs p) (disk-dirs d) (if (file-entry f) (put (disk-gone d) p (or (file-kept f) "")) (disk-gone d))))
-      (t d))))
+  (let* ((k (ev-kind e))
+         (p (ev-path e))
+         (fs (disk-files d))
+         (ds (disk-dirs d))
+         (gone (disk-gone d))
+         (f (get-or fs p nil)))
+    (cond ((fx= k 67) (replace-file d p (make-file "" nil nil)))
+          ((fx= k 68) (make-disk fs (put ds p nil) gone))
+          ((and (fx= k 83) (null f))
+           (make-disk (flush-under (map-keys fs) p fs (lambda ((m (map str File)) (name str))
+                        (let ((file (get m name)))
+                          (if (file-entry file) m
+                            (put m name (make-file (file-seen file) (file-kept file) t))))))
+                      (flush-under (map-keys ds) p ds (lambda ((m (map str bool)) (name str)) (put m name t)))
+                      (flush-under (map-keys gone) p gone (lambda ((m (map str str)) (name str)) (del m name)))))
+          ((null f) d)
+          ((fx= k 83) (replace-file d p (make-file (file-seen f) (file-seen f) (file-entry f))))
+          ((fx= k 87) (replace-file d p (seen-as f (splice (file-seen f) (ev-off e) (ev-data e)))))
+          ((fx= k 84)
+           (let ((s (file-seen f)) (n (ev-off e)))
+             (replace-file d p (seen-as f (if (fx<= n (len s)) (sub s 0 n) (cat s (zeros (fx- n (len s)))))))))
+          ((fx= k 85) (make-disk (del fs p) ds (if (file-entry f) (put gone p (or (file-kept f) "")) gone)))
+          (t d))))
 
 ;; Small hash of a path and a number.
 (def- pick ((s str) (i i64) (h i64)) -> bool
@@ -189,13 +207,14 @@
   (if (null ks) acc (let ((s (get m (car ks)))) (settled (cdr ks) m (put acc (car ks) (make-file s s t))))))
 ;; Byte i of s, 0 past its end.
 (def- byte-at ((s str) (i i64)) -> i64 (if (fx< i (len s)) (char-code-at s i) 0))
-;; First index from i on, or last one down from i, where a and b differ (n or -1: none).
-(def- differs-from ((a str) (b str) (i i64) (n i64)) -> i64 (if (or (fx>= i n) (not (fx= (byte-at a i) (byte-at b i)))) i (differs-from a b (fx+ i 1) n)))
-(def- differs-to ((a str) (b str) (i i64)) -> i64 (if (or (fx< i 0) (not (fx= (byte-at a i) (byte-at b i)))) i (differs-to a b (fx- i 1))))
+;; First differing byte in [i, end), going forwards or backwards (end when none).
+(def- differs ((a str) (b str) (i i64) (end i64) (step i64)) -> i64
+  (if (or (fx= i end) (not (fx= (byte-at a i) (byte-at b i)))) i (differs a b (fx+ i step) end step)))
 ;; A file of which the device wrote back only the first half of the bytes that differ. It has its new length already.
 (def- torn ((seen str) (kept str)) -> str
-  (let* ((n (len seen)) (a (differs-from seen kept 0 n)) (b (differs-to seen kept (fx- n 1))) (m (fx+ a (fx/ (fx+ (fx- b a) 1) 2))) (k (len kept)))
-    (if (fx>= a n) seen (cat (sub seen 0 m) (if (fx< m k) (sub kept m (if (fx< k n) k n)) "") (zeros (fx- n (if (fx< m k) (if (fx< k n) k n) m)))))))
+  (let* ((n (len seen)) (a (differs seen kept 0 n 1)) (b (differs seen kept (fx- n 1) -1 -1)) (m (fx+ a (fx/ (fx+ (fx- b a) 1) 2)))
+         (k (len kept)) (end (if (fx< m k) (if (fx< k n) k n) m)))
+    (if (fx>= a n) seen (cat (sub seen 0 m) (if (fx< m k) (sub kept m end) "") (zeros (fx- n end))))))
 ;; What a power cut leaves of the files ks: the flushed bytes of flushed entries. The device also wrote back by itself all of
 ;; the files `whole` and a part of file `part`.
 (def- remains ((ks (list str)) (m (map str File)) (whole (map str bool)) (part str) (acc (map str str))) -> (map str str)
@@ -242,7 +261,7 @@
       (tf/xfree p) (write-files (cdr ks) m))))
 ;; Replace the store root under container dir by what d holds.
 (def- restore ((dir str) (d Disk)) -> i64 (!fs-ro !ffi !try)
-  (if (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) 0 (progn (error "cannot clear the store") 0))
+  (if (tf/rm-rf-ok (store-root dir)) 0 (progn (error "cannot clear the store") 0))
   (make-dirs (map-keys (disk-dirs d)) 1)
   (write-files (map-keys (disk-files d)) (disk-files d)))
 
@@ -260,33 +279,49 @@
 (def- ROWS () -> i64 9)
 (def- title ((n i64)) -> str (cat "row-" (str n)))
 
+;; Start a new process view on the shared shell and clear the three output fields before opening.
+(def- prepare-open ((u Setup) (out int)) -> i64 !ffi (tf/mem-set out 0 24) (new-process u))
+
+;; Close an optional handle without asserting success; checks that require a successful close call raw-close themselves.
+(def- close-if-open ((db int)) -> i64 !ffi (if (= db 0) 0 (raw-close db)))
+
 ;; Open with require_writable rw: the status. At out: the database, or 0; from byte 8 whether it is writable, and from 12
 ;; whether its durability is degraded.
 (def- open-as ((u Setup) (rw i64) (out int)) -> i64 !ffi
-  (tf/mem-set out 0 24) (new-process u)
-  (if (= (setup-seal u) 0) (raw-open (eng/engine-shell (setup-e u)) "power" rw out (ffi-ptr-add out 8) (ffi-ptr-add out 12))
-    (raw-open-sealed (eng/engine-shell (setup-e u)) "power" rw (setup-seal u) out (ffi-ptr-add out 8) (ffi-ptr-add out 12))))
+  (prepare-open u out)
+  (let ((sh (eng/engine-shell (setup-e u))) (w (ffi-ptr-add out 8)) (d (ffi-ptr-add out 12)) (seal (setup-seal u)))
+    (if (= seal 0) (raw-open sh "power" rw out w d) (raw-open-sealed sh "power" rw seal out w d))))
 (def- try-open ((u Setup) (out int)) -> i64 !ffi (open-as u 1 out))
 
 ;; Send one maintenance request that must succeed.
-(def- maintain ((e eng/Engine) (db int) (body str)) -> bool !ffi
-  (let* ((req (tf/finish-admq 70 body)) (p (tf/xalloc-bytes req)) (rc (raw-exec db p (len req) (eng/engine-buf e) 4194304 (eng/engine-n e))))
-    (tf/xfree p) (and (fx= rc 0) (tf/admr-ok-status (eng/engine-buf e) (tf/read-size-bounded (eng/engine-n e) 4194304)))))
-;; Text index 1 on the titles, and vector index 100 with one vector of row 1.
-(def- text-index () -> str
-  (let* (((b0 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-int! (tf/mv-list! (strbuf-new 128) 7) 10) 1) 1))
-         ((b1 !strbuf) (tf/mv-real! (tf/mv-int! (tf/mv-list! (tf/mv-list! b0 1) 2) 1) 1.5)))
-    (strbuf-to-str (tf/mv-bool! (tf/mv-int! (tf/mv-bool! b1 nil) 0) nil))))
-(def- ints! ((sb !strbuf) (xs (list i64))) -> !strbuf (if (null xs) sb (ints! (tf/mv-int! sb (car xs)) (cdr xs))))
-(def- request ((xs (list i64))) -> str (strbuf-to-str (ints! (tf/mv-list! (strbuf-new 128) (len xs)) xs)))
-(def- one-vector () -> str
-  (let* (((b0 !strbuf) (ints! (tf/mv-list! (strbuf-new 128) 6) (list 21 100 1)))
-         ((b1 !strbuf) (tf/mv-real! (tf/mv-real! (tf/mv-list! b0 4) 1.0) 0.0)))
-    (strbuf-to-str (tf/mv-int! (tf/mv-int! (tf/mv-real! (tf/mv-real! b1 0.0) 0.0) 1) 0))))
-;; Build the local structures of the profile.
+(def- maintain ((e eng/Engine) (db int) (items (vec pr/Mv))) -> bool !ffi
+  (match (pr/admq-encode 70 (pr/MvList items)) ((res/Ok req) (and (fx= (run-frame e db req nil) 0) (reply-ok e))) (_ nil)))
+
+;; Issue a request without flushing, using the same engine scratch for every reply.
+(def- run-frame ((e eng/Engine) (db int) (req str) (write bool)) -> i64 !ffi
+  (let* ((p (tf/xalloc-bytes req)) (rp (eng/engine-buf e)) (rl (eng/engine-n e)) (n (len req))
+         (rc (if write (raw-write db p n 0 rp 4194304 rl) (raw-exec db p n rp 4194304 rl))))
+    (tf/xfree p) rc))
+
+;; Validate the reply status within the shared output allocation.
+(def- reply-ok ((e eng/Engine)) -> bool !ffi
+  (tf/admr-ok-status (eng/engine-buf e) (tf/read-size-bounded (eng/engine-n e) 4194304)))
+;; Build text index 1 on the titles, and vector index 100 with one vector of row 1, when supported.
 (def- build-indexes ((u Setup) (e eng/Engine) (db int)) -> bool !ffi
-  (and (or (fx< (setup-level u) 2) (and (maintain e db (text-index)) (maintain e db (request (list 11 1)))))
-       (or (fx< (setup-level u) 3) (and (maintain e db (request (list 20 100 2 4 1048576 1))) (maintain e db (one-vector))))))
+  (and (or (fx< (setup-level u) 2)
+           (and (maintain e db
+                  (vec (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1)
+                       (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvReal 1.5)))))
+                       (pr/MvBool nil) (pr/MvInt 0) (pr/MvBool nil)))
+                (maintain e db (vec (pr/MvInt 11) (pr/MvInt 1)))))
+       (or (fx< (setup-level u) 3)
+           (and (maintain e db
+                  (vec (pr/MvInt 20) (pr/MvInt 100) (pr/MvInt 2) (pr/MvInt 4)
+                       (pr/MvInt 1048576) (pr/MvInt 1)))
+                (maintain e db
+                  (vec (pr/MvInt 21) (pr/MvInt 100) (pr/MvInt 1)
+                       (pr/MvList (vec (pr/MvReal 1.0) (pr/MvReal 0.0) (pr/MvReal 0.0) (pr/MvReal 0.0)))
+                       (pr/MvInt 1) (pr/MvInt 0)))))))
 
 ;; Mark every row that the open database shows.
 (def- mark-rows ((e eng/Engine) (db int) (n i64)) -> i64 !ffi
@@ -297,10 +332,8 @@
   (or (fx<= n 0)
       (let* (((b0 !strbuf) (tf/mv-list! (tf/mv-int! (tf/mv-int! (tf/mv-list! (tf/mv-list! (tf/mv-list! (strbuf-new 1100000) 3) 1) 3) 2) 1) 2))
              ((b1 !strbuf) (tf/mv-str! (tf/mv-int! (tf/mv-list! (tf/mv-int! b0 100) 3) 100) (tf/repeat-byte 120 1000000)))
-             (req (tf/finish-admq 16 (strbuf-to-str (ints! b1 (list n 67108864 3000))))) (p (tf/xalloc-bytes req))
-             (rc (raw-write db p (len req) 0 (eng/engine-buf e) 4194304 (eng/engine-n e))))
-        (tf/xfree p)
-        (and (fx= rc 0) (tf/admr-ok-status (eng/engine-buf e) (tf/read-size-bounded (eng/engine-n e) 4194304)) (write-big e db (fx- n 1))))))
+             (req (tf/finish-admq 16 (strbuf-to-str (tf/mv-int! (tf/mv-int! (tf/mv-int! b1 n) 67108864) 3000)))))
+        (and (fx= (run-frame e db req t) 0) (reply-ok e) (write-big e db (fx- n 1))))))
 
 ;; One step of a session: writes a row (0 < s < 100), flushes (100), makes a checkpoint (200), builds the local indexes (300),
 ;; fills the log (400) or makes the write that starts a new one (401). 500 only leaves a mark. Marks what it promised.
@@ -330,10 +363,12 @@
     (lambda ()
       (let* ((e (setup-e u)) (out (tf/xalloc 24)) (rc (try-open u out)) (db (ffi-read-ptr out 0)))
         (if (fx= rc 0) (progn (mark-rows e db 1) (mark "o" 0) (mark "g" (tf/i64-of (eng/generation e db)))) 0)
-        (let* ((ok (and (fx= rc 0) (do-steps u e db xs))) (shut (or (= db 0) (fx= (raw-close db) 0))))
-          (if (and ok shut) (mark "f" 0) 0)
-          (tf/xfree out)
-          (and ok shut))))))
+        (let* ((ok (and (fx= rc 0) (do-steps u e db xs))) (shut (fx= (close-if-open db) 0)) (flushed (and ok shut)))
+          (if flushed (mark "f" 0) 0) (tf/xfree out) flushed)))))
+
+;; Restore the exact disk image before recording a new session on the shared shell.
+(def- session-on ((u Setup) (d Disk) (xs (list i64))) -> (pair bool (list Ev)) (!io !fs-ro !ffi !try)
+  (restore (setup-dir u) d) (session u xs))
 
 ;; ---------------------------------------------------------------------------
 ;; Rules
@@ -367,22 +402,12 @@
         nm (unflushed (cdr ks) m old slot bytes)))))
 ;; Broken order at event e on disk d, or "": a slot is written after what it rests on is flushed, and so it is flushed.
 (def- order-rule ((old (map str File)) (d Disk) (e Ev)) -> str
-  (let* ((k (ev-kind e))
-         (p (ev-path e))
-         (f (get-or (disk-files d) p nil)))
-    (if (or (not (tf/str-starts-with (base-of p) "manifest.")) (and (not (fx= k 87)) (or (not (fx= k 83)) (null f))))
-      ""
-      (let ((s
-              (unflushed (map-keys (disk-files d))
-                (disk-files d)
-                old
-                p
-                (cond
-                  ((fx= k 87) (ev-data e))
-                  ((null f) "")
-                  (t (file-seen f))))))
-        (if (or (equal s "") (and (fx= k 83) (tf/str-starts-with s "manifest."))) ""
-          (cat (base-of p) (if (fx= k 87) " is written" " is flushed") " before " s " is flushed"))))))
+  (let* ((p (ev-path e)) (m (disk-files d)) (f (get-or m p nil)) (name (base-of p)) (write (fx= (ev-kind e) 87)))
+    (if (and (tf/str-starts-with name "manifest.") (or write (and (fx= (ev-kind e) 83) (not (null f)))))
+      (let ((s (unflushed (map-keys m) m old p (cond (write (ev-data e)) ((null f) "") (t (file-seen f))))))
+        (if (or (equal s "") (and (not write) (tf/str-starts-with s "manifest."))) ""
+          (cat name (if write " is written" " is flushed") " before " s " is flushed")))
+      "")))
 ;; First broken order of the events before the first write of a slot, or "".
 (def- order-before ((old (map str File)) (d Disk) (evs (list Ev))) -> str
   (if (or (null evs) (slot-write-p (car evs))) ""
@@ -394,7 +419,7 @@
   (if (= (setup-seal u) 0) 0 (eng/set-min-generation (setup-seal u) (told-gen s)))
   (let* ((out (tf/xalloc 24)) (rc (try-open u out)) (db (ffi-read-ptr out 0))
          (why (if (fx= rc 0) (check-rows (setup-e u) db s 1) (cat "the database does not open: status " (str rc)))))
-    (if (= db 0) 0 (raw-close db))
+    (close-if-open db)
     (if (= (setup-seal u) 0) 0 (eng/set-min-generation (setup-seal u) 0))
     (tf/xfree out) why))
 (def- check-rows ((e eng/Engine) (db int) (s Told) (n i64)) -> str !ffi
@@ -411,6 +436,7 @@
 ;; Totals: power cuts, process crashes, opens for writing that wrote a manifest and those that flushed an old file first, the
 ;; most old files one open flushed, and the first broken rule.
 (struct Sum (cuts i64) (kills i64) (opens i64) (stable i64) (most i64) (why str))
+(def- empty-sum () -> Sum (make-sum 0 0 0 0 0 ""))
 (def- failed ((s Sum) (at str) (why str)) -> Sum
   (if (or (equal why "") (not (equal (sum-why s) ""))) s
     (make-sum (sum-cuts s) (sum-kills s) (sum-opens s) (sum-stable s) (sum-most s) (cat at ": " why))))
@@ -434,7 +460,7 @@
     ((or (null evs) (and (fx= (ev-kind (car evs)) 77) (equal (ev-path (car evs)) "o"))) (cons n slot))
     (t (let* ((e (car evs)) (nm (base-of (ev-path e))) (old (and (fx= (ev-kind e) 83) (not slot) (has (disk-files d) (ev-path e))
                                                               (or (tf/str-starts-with nm "manifest.") (tf/str-starts-with nm "log-")))))
-         (old-flushes (cdr evs) d (if old (fx+ n 1) n) (or slot (and (fx= (ev-kind e) 87) (tf/str-starts-with nm "manifest."))))))))
+         (old-flushes (cdr evs) d (if old (fx+ n 1) n) (or slot (slot-write-p e)))))))
 
 ;; Kill the process after events i, i + 1, ... of the first session. A second session, one of two in turn, opens what is
 ;; there, and the power goes off at every point of it.
@@ -442,12 +468,18 @@
   (let ((s1 (if (or (not (cut-here evs)) (not (equal (sum-why s) ""))) s (killed u d told0 i s))))
     (if (null evs) s1 (kills u (after d (car evs)) (cdr evs) (told told0 (car evs)) (fx+ i 1) s1))))
 (def- killed ((u Setup) (d Disk) (told0 Told) (i i64) (s Sum)) -> Sum (!io !fs-ro !ffi !try)
-  (restore (setup-dir u) d)
-  (let* ((at (cat "crash " (str i))) (r (session u (if (fx= (fxand i 1) 0) (list 7 100 8) (list 200 7)))) (evs (cdr r))
-         (o (old-flushes evs d 0 nil)) (n (car o))
-         (a (make-sum (sum-cuts s) (fx+ (sum-kills s) 1) (if (cdr o) (fx+ (sum-opens s) 1) (sum-opens s)) (if (fx> n 0) (fx+ (sum-stable s) 1) (sum-stable s))
+  (let* ((at (cat "crash " (str i)))
+         (r (session-on u d (if (fx= (fxand i 1) 0) (list 7 100 8) (list 200 7))))
+         (evs (cdr r))
+         (o (old-flushes evs d 0 nil))
+         (n (car o))
+         (a (make-sum (sum-cuts s) (fx+ (sum-kills s) 1)
+                      (if (cdr o) (fx+ (sum-opens s) 1) (sum-opens s))
+                      (if (fx> n 0) (fx+ (sum-stable s) 1) (sum-stable s))
                       (if (fx> n (sum-most s)) n (sum-most s)) (sum-why s))))
-    (cuts u (disk-files d) d evs told0 0 at (failed (failed a at (if (car r) "" "the second session fails")) at (kept-rows evs (map-keys (told-wrote told0)))))))
+    (cuts u (disk-files d) d evs told0 0 at
+          (failed (failed a at (if (car r) "" "the second session fails"))
+                  at (kept-rows evs (map-keys (told-wrote told0)))))))
 ;; A crash of the process alone loses no written row.
 (def- kept-rows ((evs (list Ev)) (ns (list i64))) -> str
   (cond ((null ns) "") ((shown evs (car ns)) (kept-rows evs (cdr ns))) (t (cat "the crash lost row " (str (car ns))))))
@@ -475,6 +507,10 @@
                     (t ""))))
       (if (equal s "") (creation-order (after d e) (cdr evs)) (cat nm " is written before " s " is flushed")))))
 
+;; Start with the same first session: flush rows, build indexes, checkpoint twice, and leave the last row for close.
+(def- first-session ((u Setup)) -> (pair bool (list Ev)) (!io !ffi)
+  (session u (list 1 100 300 2 200 3 4 100 5 200 6)))
+
 ;; Create the database on an empty store.
 (def- created ((u Setup)) -> (pair bool (list Ev)) (!io !ffi)
   (recorded
@@ -485,11 +521,10 @@
 ;; One database: create it, run the first session, and crash it everywhere. The session writes with and without a flush,
 ;; checkpoints twice, and ends with rows that only the close flushes.
 (def- database ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
-  (let* ((none (make-disk (map) (map) (map))) (c (created u))
-         (d0 (after-all none (cdr c))) (r (session u (list 1 100 300 2 200 3 4 100 5 200 6))) (evs (cdr r))
+  (let* ((none (empty-disk)) (c (created u)) (d0 (after-all none (cdr c))) (r (first-session u)) (evs (cdr r))
          (lbl (cat "power: " (at (vec "local" "core" "search" "full") (setup-level u)) (if (= (setup-seal u) 0) "" " sealed")
                    (if (fx= (setup-mode u) 1) " normal" " full")))
-         (order (creation-order none (cdr c))) (s0 (make-sum 0 0 0 0 0 "")) (s1 (cuts u (disk-files d0) d0 evs (nothing) 0 "one session" s0)) (s2 (kills u d0 evs (nothing) 0 s1)))
+         (order (creation-order none (cdr c))) (s1 (cuts u (disk-files d0) d0 evs (nothing) 0 "one session" (empty-sum))) (s2 (kills u d0 evs (nothing) 0 s1)))
     (print (cat lbl ": " (str (sum-kills s2)) " crashes, " (str (sum-cuts s2)) " power cuts, " (str (sum-opens s2)) " opens wrote a manifest, "
                 (str (sum-stable s2)) " flushed an old file first, at most " (str (sum-most s2)) " of them; " (sum-why s2)))
     (tf/chk-ok chk (and (car c) (all-flushed (map-keys (disk-files d0)) (disk-files d0))) (cat lbl ": a new database is flushed"))
@@ -498,15 +533,20 @@
     (tf/chk-ok chk (equal (sum-why s2) "") (cat lbl ": " (sum-why s2)))
     (tf/chk-ok chk (and (fx= (sum-opens s2) (sum-stable s2)) (fx= (sum-most s2) 1) (fx> (sum-opens s2) 20)) (cat lbl ": one old file flushed per open that writes"))))
 
-;; The events after mark tag, with the disk and promises at that point.
-(def- from-mark ((d Disk) (evs (list Ev)) (s Told) (tag str)) -> (pair (pair Disk Told) (list Ev))
-  (cond ((null evs) (cons (cons d s) nil))
-        ((and (fx= (ev-kind (car evs)) 77) (equal (ev-path (car evs)) tag)) (cons (cons d s) (cdr evs)))
-        (t (from-mark (after d (car evs)) (cdr evs) (told s (car evs)) tag))))
+;; Seek an event, keeping the disk and promises just before it. A mark is consumed; a slot write is not.
+(def- seek-event ((d Disk) (evs (list Ev)) (s Told) (mark (? str))) -> (pair (pair Disk Told) (list Ev))
+  (if (null evs) (cons (cons d s) nil)
+    (let ((e (car evs)))
+      (cond ((if (null mark) (slot-write-p e) (and (fx= (ev-kind e) 77) (equal (ev-path e) mark)))
+             (cons (cons d s) (if (null mark) evs (cdr evs))))
+            (t (seek-event (after d e) (cdr evs) (told s e) mark))))))
+;; Replay a recorded creation on an initially empty disk.
+(def- created-disk ((c (pair bool (list Ev)))) -> Disk (after-all (empty-disk) (cdr c)))
+
 ;; Cut the power at every point of a write that starts a new log.
 (def- rotation ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
-  (let* ((c (created u)) (r (session u (list 1 400 401 2))) (f (from-mark (after-all (make-disk (map) (map) (map)) (cdr c)) (cdr r) (nothing) "full"))
-         (s (cuts u (disk-files (car (car f))) (car (car f)) (cdr f) (cdr (car f)) 0 "new log" (make-sum 0 0 0 0 0 ""))))
+  (let* ((c (created u)) (r (session u (list 1 400 401 2))) (f (seek-event (created-disk c) (cdr r) (nothing) "full"))
+         (s (cuts u (disk-files (car (car f))) (car (car f)) (cdr f) (cdr (car f)) 0 "new log" (empty-sum))))
     (print (cat "power: new log" (if (= (setup-seal u) 0) "" " sealed") ": " (str (sum-cuts s)) " power cuts; " (sum-why s)))
     (tf/chk-ok chk (and (car c) (car r) (fx> (new-logs (cdr f) 0) 0)) "power: a write starts a new log")
     (tf/chk-ok chk (equal (sum-why s) "") (cat "power: " (sum-why s)))))
@@ -521,26 +561,27 @@
     ((slot-write-p (car evs)) (append (reverse acc) evs))
     (t (as-before (cdr evs) d (if (and (fx= (ev-kind (car evs)) 83) (has (disk-files d) (ev-path (car evs)))) acc (cons (car evs) acc))))))
 (def- slot-write-p ((e Ev)) -> bool (and (fx= (ev-kind e) 87) (tf/str-starts-with (base-of (ev-path e)) "manifest.")))
-;; The events from the first write of a slot on, with the disk and promises at that point.
-(def- from-slot ((d Disk) (evs (list Ev)) (s Told)) -> (pair (pair Disk Told) (list Ev))
-  (if (or (null evs) (slot-write-p (car evs))) (cons (cons d s) evs) (from-slot (after d (car evs)) (cdr evs) (told s (car evs)))))
 ;; Run the steps on disk d and stop dead at mark "stop". With `before` the open flushes as little as in an older build.
 (def- stopped ((u Setup) (d Disk) (s Told) (xs (list i64)) (before bool)) -> (pair (pair Disk Told) (list Ev)) (!io !fs-ro !ffi !try)
-  (restore (setup-dir u) d)
-  (let ((evs (cdr (session u xs)))) (from-mark d (if before (as-before evs d nil) evs) s "stop")))
+  (let ((evs (cdr (session-on u d xs)))) (seek-event d (if before (as-before evs d nil) evs) s "stop")))
 ;; Kill an older build after events i, i + 1, ... of a session. This build then opens the files, and from its first write of
 ;; a slot on the power goes off at every point: by then it has flushed also what the older build left.
 (def- updates ((u Setup) (d Disk) (evs (list Ev)) (told0 Told) (i i64) (s Sum)) -> Sum (!io !fs-ro !ffi !try)
   (let ((s1 (if (or (not (cut-here evs)) (not (equal (sum-why s) ""))) s
-              (let* ((at (cat "older build, crash " (str i))) (r (progn (restore (setup-dir u) d) (session u (list 9)))) (f (from-slot d (cdr r) told0)))
+              (let* ((at (cat "older build, crash " (str i))) (r (session-on u d (list 9))) (f (seek-event d (cdr r) told0 nil)))
                 (cuts u (disk-files d) (car (car f)) (cdr f) (cdr (car f)) 0 at
                       (failed (make-sum (sum-cuts s) (fx+ (sum-kills s) 1) 0 0 0 (sum-why s)) at (if (car r) (order-before (disk-files d) d (cdr r)) "the open after the update fails")))))))
     (if (null evs) s1 (updates u (after d (car evs)) (cdr evs) (told told0 (car evs)) (fx+ i 1) s1))))
+;; Two sessions die with one unflushed row each. The second simulates an older build that did not flush the first log.
+(def- killed-once ((u Setup) (d Disk)) -> (pair (pair Disk Told) (list Ev)) (!io !fs-ro !ffi !try)
+  (stopped u d (nothing) (list 1 100 2 500) nil))
+(def- killed-again ((u Setup) (a (pair (pair Disk Told) (list Ev)))) -> (pair (pair Disk Told) (list Ev)) (!io !fs-ro !ffi !try)
+  (stopped u (car (car a)) (cdr (car a)) (list 3 500) t))
+
 ;; Two sessions of an older build die with an unflushed row each, and a third one anywhere. Then the app is updated.
 (def- update ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
-  (let* ((c (created u)) (a (stopped u (after-all (make-disk (map) (map) (map)) (cdr c)) (nothing) (list 1 100 2 500) nil))
-         (b (stopped u (car (car a)) (cdr (car a)) (list 3 500) t)) (d (car (car b)))
-         (r (progn (restore (setup-dir u) d) (session u (list 7 100 8)))) (s (updates u d (as-before (cdr r) d nil) (cdr (car b)) 0 (make-sum 0 0 0 0 0 ""))))
+  (let* ((c (created u)) (b (car (killed-again u (killed-once u (created-disk c))))) (d (car b))
+         (r (session-on u d (list 7 100 8))) (s (updates u d (as-before (cdr r) d nil) (cdr b) 0 (empty-sum))))
     (print (cat "power: after an older build" (if (= (setup-seal u) 0) "" " sealed") ": " (str (sum-kills s)) " crashes, " (str (sum-cuts s)) " power cuts; " (sum-why s)))
     (tf/chk-ok chk (and (car c) (car r) (fx> (sum-kills s) 8) (fx> (sum-cuts s) 100)) "power: sessions of an older build")
     (tf/chk-ok chk (equal (sum-why s) "") (cat "power: " (sum-why s)))))
@@ -562,7 +603,7 @@
 (def- opens-as ((v Setup) (rw i64) (rc i64) (ns (list i64)) (out int)) -> bool !ffi
   (let* ((got (open-as v rw out)) (db (ffi-read-ptr out 0))
          (ok (if (= db 0) (not (fx= rc 0)) (and (fx= rc 0) (fx= (ffi-read-i32 out 8) 0) (fx= (ffi-read-i32 out 12) 1) (all-shown (setup-e v) db ns)))))
-    (if (= db 0) 0 (raw-close db))
+    (close-if-open db)
     (and ok (fx= got rc))))
 ;; True when an open of disk d with require_writable rw fails with PERSIST_FAILED and gives no database, because the flush of
 ;; `what` (word 3 of pw-sync) fails. The next open that does not need to write reads every written row, and one that does gets
@@ -581,22 +622,22 @@
 ;; Every file that an open flushes first: the slot that a killed open wrote and did not flush, the log with a killed session's
 ;; rows, and that log and an older one after two sessions of an older build.
 (def- flush-fails ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
-  (let* ((d0 (after-all (make-disk (map) (map) (map)) (cdr (created u)))) (e (from-slot d0 (cdr (session u (list 500))) (nothing))) (a (stopped u d0 (nothing) (list 1 100 2 500) nil))
-         (b (stopped u (car (car a)) (cdr (car a)) (list 3 500) t)))
+  (let* ((d0 (created-disk (created u))) (e (seek-event d0 (cdr (session u (list 500))) (nothing) nil))
+         (a (killed-once u d0)) (b (killed-again u a)))
     (tf/chk-ok chk (and (not (null (cdr e))) (open-stops chk u (after (car (car e)) (car (cdr e))) (nothing) 1)) "power: an open stops when the flush of its slot fails")
     (tf/chk-ok chk (open-stops chk u (car (car a)) (cdr (car a)) 2) "power: an open stops when the flush of its log fails")
     (tf/chk-ok chk (and (open-stops chk u (car (car b)) (cdr (car b)) 2) (open-stops chk u (car (car b)) (cdr (car b)) 3)) "power: an open stops when the flush of any listed log fails")))
 ;; Status of an open of disk d with other bytes in file p, 1 for a broken promise. An open that succeeds shows row 1 and deletes
 ;; the file, and the next open succeeds too. One that fails writes, creates and deletes nothing.
 (def- open-with ((u Setup) (d Disk) (p str) (bytes str)) -> i64 (!io !fs-ro !ffi !try)
-  (restore (setup-dir u) (make-disk (put (disk-files d) p (make-file bytes bytes t)) (disk-dirs d) (disk-gone d)))
+  (restore (setup-dir u) (with-bytes d p bytes))
   (let* ((out (tf/xalloc 24)) (r (recorded (lambda () (row-one u out)))) (rc (ffi-read-i32 out 16))
          (ok (if (fx= rc 0) (and (car r) (not (tf/file-exists-p p)) (row-one u out)) (and (null (cdr r)) (tf/file-exists-p p)))))
     (tf/xfree out) (if ok rc 1)))
 ;; True when an open for writing succeeds and shows row 1. Its status goes to byte 16 of out.
 (def- row-one ((u Setup) (out int)) -> bool !ffi
   (let* ((rc (try-open u out)) (db (ffi-read-ptr out 0)) (ok (and (fx= rc 0) (eng/row-is (setup-e u) db 1 (title 1) 1))))
-    (if (= db 0) 0 (raw-close db))
+    (close-if-open db)
     (ffi-write-i32 out 16 rc) ok))
 ;; First length from k on at which a cut in the write of header h keeps the database shut, -1 for none. The rest of the file
 ;; is missing or zero.
@@ -614,8 +655,8 @@
 ;; A longer file with a damaged header may hold rows, and stays refused. So does a whole header that is not right for this log:
 ;; its checksum is good, so no power cut made it.
 (def- torn-header ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
-  (let* ((d (after-all (make-disk (map) (map) (map)) (cdr (created u)))) (a (progn (restore (setup-dir u) d) (session u (list 1)))) (d1 (after-all d (cdr a)))
-         (b (progn (restore (setup-dir u) d1) (session u (list 500)))) (d2 (car (car (from-slot d1 (cdr b) (nothing))))) (p (new-log (map-keys (disk-files d2)) (disk-files d1)))
+  (let* ((d (created-disk (created u))) (a (session-on u d (list 1))) (d1 (after-all d (cdr a)))
+         (b (session-on u d1 (list 500))) (d2 (car (car (seek-event d1 (cdr b) (nothing) nil)))) (p (new-log (map-keys (disk-files d2)) (disk-files d1)))
          (h (file-seen (get (disk-files d2) p))) (at (shut-at u d2 p h 0)))
     (tf/chk-ok chk (and (car a) (car b) (not (equal p "")) (fx= (len h) (if (= (setup-seal u) 0) 36 100))) "power: a new log that no slot names")
     (tf/chk-ok chk (fx= at -1) (cat "power: a new log with " (str at) " bytes of its header keeps the database shut"))
@@ -632,23 +673,23 @@
 (def- header-with ((h str) (i i64) (b i64)) -> str
   (let ((x (cat (sub h 0 i) (bytes-byte b) (sub h (fx+ i 1) 96)))) (cat x (bytes-u32 (bytes-crc32c x 0 96)))))
 
-;; First file that the events flush, "" for none.
-(def- first-flushed ((evs (list Ev))) -> str (cond ((null evs) "") ((fx= (ev-kind (car evs)) 83) (base-of (ev-path (car evs)))) (t (first-flushed (cdr evs)))))
-;; First slot that the events write, "" for none.
-(def- first-slot ((evs (list Ev))) -> str (cond ((null evs) "") ((slot-write-p (car evs)) (base-of (ev-path (car evs)))) (t (first-slot (cdr evs)))))
+;; First filename the events flush, or first slot they write, "" for none.
+(def- first-name ((evs (list Ev)) (slot bool)) -> str
+  (cond ((null evs) "") ((if slot (slot-write-p (car evs)) (fx= (ev-kind (car evs)) 83)) (base-of (ev-path (car evs))))
+        (t (first-name (cdr evs) slot))))
 ;; An open after a checkpoint leaves its new log and slot to the first change. That change first flushes the selected slot,
 ;; and fails before it writes anything when this flush fails.
 (def- deferred ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
-  (let* ((d (after-all (make-disk (map) (map) (map)) (cdr (created u)))) (a (progn (restore (setup-dir u) d) (session u (list 1 200)))) (d1 (after-all d (cdr a)))
-         (b (progn (restore (setup-dir u) d1) (session u (list 500 2)))) (f (from-mark d1 (cdr b) (nothing) "stop")) (slot (first-slot (cdr f))) (out (tf/xalloc 24)))
-    (tf/chk-ok chk (and (car a) (car b) (equal (first-slot (cdr b)) slot) (untouched (cdr (recorded (lambda () (progn (restore (setup-dir u) d1) (raw-close (progn (try-open u out) (ffi-read-ptr out 0))) t)))))) "power: a deferred open writes nothing")
-    (tf/chk-ok chk (and (not (equal slot "")) (equal (first-flushed (cdr f)) (if (equal slot "manifest.0") "manifest.1" "manifest.0")) (equal (order-before (disk-files d1) (car (car f)) (cdr f)) "")) "power: the first change flushes the selected slot first")
+  (let* ((d (created-disk (created u))) (a (session-on u d (list 1 200))) (d1 (after-all d (cdr a)))
+         (b (session-on u d1 (list 500 2))) (f (seek-event d1 (cdr b) (nothing) "stop")) (slot (first-name (cdr f) t)) (out (tf/xalloc 24)))
+    (tf/chk-ok chk (and (car a) (car b) (equal (first-name (cdr b) t) slot) (untouched (cdr (recorded (lambda () (progn (restore (setup-dir u) d1) (raw-close (progn (try-open u out) (ffi-read-ptr out 0))) t)))))) "power: a deferred open writes nothing")
+    (tf/chk-ok chk (and (not (equal slot "")) (equal (first-name (cdr f) nil) (if (equal slot "manifest.0") "manifest.1" "manifest.0")) (equal (order-before (disk-files d1) (car (car f)) (cdr f)) "")) "power: the first change flushes the selected slot first")
     (tf/chk-ok chk
       (fresh chk u d1
         (lambda ((v Setup))
           (let* ((rc (try-open v out)) (db (ffi-read-ptr out 0)) (r (recorded (lambda () (progn (tf/set-word! 3 1) (eng/write-row (setup-e v) db 2 (title 2) 2 nil))))))
             (tf/set-word! 3 0)
-            (if (= db 0) 0 (raw-close db))
+            (close-if-open db)
             (and (fx= rc 0) (not (car r)) (untouched (cdr r))))))
       "power: the first change stops when the flush of the slot fails")
     (tf/xfree out) t))
@@ -656,19 +697,17 @@
 ;; Open with options: `rw`, an open-verify option, a segment format and a seal configuration or 0.
 (def- try-opts ((u Setup) (rw i64) (verify i64) (fmt i64) (seal int) (out int)) -> i64 !ffi
   (let ((o (tf/xalloc 40)))
-    (tf/mem-set out 0 24) (new-process u)
+    (prepare-open u out)
     (ffi-write-i32 o 0 40) (ffi-write-i32 o 4 2) (ffi-write-i32 o 8 rw) (ffi-write-i32 o 32 verify) (ffi-write-i32 o 36 fmt)
     (let ((rc (raw-open-opts (eng/engine-shell (setup-e u)) "power" o seal out (ffi-ptr-add out 8) (ffi-ptr-add out 12)))) (tf/xfree o) rc)))
 ;; Open for a rescue, with `rw` 1 as an open that must write.
 (def- try-rescue ((u Setup) (rw i64) (out int)) -> i64 !ffi (try-opts u rw 3 0 (setup-seal u) out))
 ;; Last log number that the open database shows (6) or that its manifest calls durable (7), from its statistics.
 (def- stat ((e eng/Engine) (db int) (i i64)) -> i64 !ffi
-  (let* ((req (tf/finish-admq (pr/OP-STATS) (tf/bytes-of (list 0)))) (p (tf/xalloc-bytes req)) (rc (raw-exec db p (len req) (eng/engine-buf e) 4194304 (eng/engine-n e))))
-    (tf/xfree p)
-    (if (not (fx= rc 0)) -1
-      (match (pr/admr-decode (ffi-read-str (eng/engine-buf e) (tf/i64-of (tf/read-size-bounded (eng/engine-n e) 4194304))) 67108864)
-        ((res/Ok m) (match (pr/msg-body m) ((pr/MvList xs) (match (vec-ref xs 0) ((pr/MvList ys) (match (vec-ref ys i) ((pr/MvInt n) n) (_ -1))) (_ -1))) (_ -1)))
-        (_ -1)))))
+  (if (not (fx= (run-frame e db (tf/finish-admq (pr/OP-STATS) (tf/bytes-of (list 0))) nil) 0)) -1
+    (match (pr/admr-decode (ffi-read-str (eng/engine-buf e) (tf/i64-of (tf/read-size-bounded (eng/engine-n e) 4194304))) 67108864)
+      ((res/Ok m) (match (pr/msg-body m) ((pr/MvList xs) (match (vec-ref xs 0) ((pr/MvList ys) (match (vec-ref ys i) ((pr/MvInt n) n) (_ -1))) (_ -1))) (_ -1)))
+      (_ -1))))
 ;; Rows that were ever written, in their order: every session writes higher numbers than the ones before it, and each write
 ;; takes the next log number.
 (def- in-order ((s Told) (n i64)) -> (list i64) (cond ((fx> n (ROWS)) nil) ((has (told-wrote s) n) (cons n (in-order s (fx+ n 1)))) (t (in-order s (fx+ n 1)))))
@@ -717,7 +756,7 @@
 ;; Status of an open for writing of disk d, and of the files that are there.
 (def- open-status ((u Setup) (d Disk)) -> i64 (!io !fs-ro !ffi !try) (restore (setup-dir u) d) (open-as-is u))
 (def- open-as-is ((u Setup)) -> i64 !ffi
-  (let* ((out (tf/xalloc 24)) (rc (try-open u out)) (db (ffi-read-ptr out 0))) (if (= db 0) 0 (raw-close db)) (tf/xfree out) rc))
+  (let* ((out (tf/xalloc 24)) (rc (try-open u out))) (close-if-open (ffi-read-ptr out 0)) (tf/xfree out) rc))
 (def- told-all ((s Told) (evs (list Ev))) -> Told (if (null evs) s (told-all (told s (car evs)) (cdr evs))))
 ;; Rescue everything that a power cut can leave after events i, i + 1, ... of a session; s knows all rows of its end.
 (def- rescue-cuts ((u Setup) (d Disk) (evs (list Ev)) (s Told) (i i64) (at str) (v Saved)) -> Saved (!io !fs-ro !ffi !try)
@@ -736,13 +775,13 @@
     (restore (setup-dir u) d)
     (tf/mkdir-700 dir)
     (let* ((made (tf/write-file-exact f p 1)) (rc (try-rescue u 0 out)) (db (ffi-read-ptr out 0)))
-      (if (= db 0) 0 (raw-close db))
+      (close-if-open db)
       (let ((kept (tf/file-exists-p f)) (usual (open-as-is u)))
         (tf/xfree out) (tf/xfree p)
         (and made (fx= rc 0) kept (fx= usual 0) (not (tf/file-exists-p f)))))))
 (def- slot-path ((ks (list str))) -> str (cond ((null ks) "") ((equal (base-of (car ks)) "manifest.0") (car ks)) (t (slot-path (cdr ks)))))
 (def- rescues ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
-  (let* ((d (after-all (make-disk (map) (map) (map)) (cdr (created u)))) (r (session u (list 1 100 300 2 200 3 4 100 5 200 6)))
+  (let* ((d (created-disk (created u))) (r (first-session u))
          (v (rescue-kills u d (as-before (cdr r) d nil) (nothing) 0 (make-saved 0 0 0 ""))) (out (tf/xalloc 24)) (rc (try-rescue u 1 out)))
     (print (cat "power: rescue" (if (= (setup-seal u) 0) "" " sealed") (if (fx= (setup-mode u) 1) " normal" " full") ": " (str (saved-hurt v)) " databases that only a rescue opens, " (str (saved-blank v)) " without the last manifest, "
                 (str (saved-well v)) " healthy ones; " (saved-why v)))
@@ -757,7 +796,7 @@
   (cond ((null ks) p)
         ((and (tf/str-starts-with (base-of (car ks)) "log-") (or (equal p "") (fx> (len (file-seen (get m (car ks)))) (len (file-seen (get m p)))))) (fullest-log (cdr ks) m (car ks)))
         (t (fullest-log (cdr ks) m p))))
-(def- with-bytes ((d Disk) (p str) (b str)) -> Disk (make-disk (put (disk-files d) p (make-file b b t)) (disk-dirs d) (disk-gone d)))
+(def- with-bytes ((d Disk) (p str) (b str)) -> Disk (replace-file d p (make-file b b t)))
 ;; Where the frame of log b at off ends, and the log number that it carries. A sealed frame is 36 bytes longer than
 ;; its ciphertext and a plain one 24 bytes longer than its payload, and both lengths stand at the start.
 (def- frame-end ((u Setup) (b str) (off i64)) -> i64 (fx+ off (fx+ (bytes-u32-at b off) (if (= (setup-seal u) 0) 24 36))))
@@ -770,7 +809,7 @@
   (let* ((out (tf/xalloc 24)) (rc (if rescue (try-rescue u 0 out) (try-open u out))) (db (ffi-read-ptr out 0))
          (ok (and (fx= rc 0) (not (= db 0)) (all-shown (setup-e u) db (list 1 2 4)) (eng/row-absent (setup-e u) db 3)
                   (fx= (stat (setup-e u) db 6) 3) (fx= (stat (setup-e u) db 7) (if rescue 2 3)))))
-    (if (= db 0) 0 (raw-close db))
+    (close-if-open db)
     (tf/xfree out) (cond ((not (fx= rc 0)) rc) (ok 0) (t 1))))
 ;; Sealed log b with a byte of the ciphertext of the frame at off flipped and both salted checksums made to fit
 ;; again, so only the authentication can tell. The salt stands in the header.
@@ -785,10 +824,10 @@
 ;; the sealed open are checked here too, and a sealed rescue still refuses a frame that does not authenticate,
 ;; instead of treating it as the gap that it is looking for.
 (def- rescue-trailing ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
-  (let* ((c (created u)) (d0 (after-all (make-disk (map) (map) (map)) (cdr c))) (a (session u (list 1 2 3)))
+  (let* ((c (created u)) (d0 (created-disk c)) (a (session u (list 1 2 3)))
          (d1 (after-all d0 (cdr a))) (p (fullest-log (map-keys (disk-files d1)) (disk-files d1) "")) (whole (file-seen (get (disk-files d1) p)))
          (hdr (if (= (setup-seal u) 0) 36 100)) (off2 (frame-end u whole hdr)) (cut (frame-end u whole off2))
-         (short (with-bytes d1 p (sub whole 0 cut))) (b (progn (restore (setup-dir u) short) (session u (list 4))))
+         (short (with-bytes d1 p (sub whole 0 cut))) (b (session-on u short (list 4)))
          (d (with-bytes (after-all short (cdr b)) p whole)) (out (tf/xalloc 24)) (got (trailing-rows u d t))
          (lbl (cat "power: rescue of a closed log with a whole frame behind its recorded end" (if (= (setup-seal u) 0) "" " sealed"))))
     (tf/chk-ok chk (and (car c) (car a) (car b) (not (equal p "")) (fx= (frame-lsn u whole hdr) 1) (fx= (frame-lsn u whole off2) 2)
@@ -796,7 +835,7 @@
       (cat lbl ": the files"))
     (tf/chk-ok chk (fx= got 0) (cat lbl ": status " (str got)))
     (tf/chk-ok chk (fx= (trailing-rows u d nil) 0) (cat lbl ": the usual open"))
-    (restore (setup-dir u) d) (tf/mem-set out 0 24) (new-process u)
+    (restore (setup-dir u) d) (prepare-open u out)
     (tf/chk-ok chk (fx= (raw-open-opts (eng/engine-shell (setup-e u)) "power" 0 (setup-seal u) out (ffi-ptr-add out 8) (ffi-ptr-add out 12)) -1)
       "power: an open without options is refused")
     (if (= (setup-seal u) 0) t
@@ -806,14 +845,14 @@
           "power: a sealed open takes neither lazy blocks nor the second segment format")
         (restore (setup-dir u) (with-bytes d p (tampered whole off2 cut)))
         (let ((rc (try-rescue u 0 out)))
-          (if (= (ffi-read-ptr out 0) 0) 0 (raw-close (ffi-read-ptr out 0)))
+          (close-if-open (ffi-read-ptr out 0))
           (tf/chk-ok chk (fx= rc -18) (cat "power: a sealed rescue refuses a tampered frame: status " (str rc))))))
     (tf/xfree out) t))
 
 ;; A read-only open shows the row that a killed process left unflushed. It flushes nothing, and calls only the two rows
 ;; flushed that its manifest calls durable.
 (def- read-only ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
-  (let* ((d (after-all (make-disk (map) (map) (map)) (cdr (created u)))) (a (progn (restore (setup-dir u) d) (session u (list 1 3))))
+  (let* ((d (created-disk (created u))) (a (session-on u d (list 1 3)))
          (b (stopped u (after-all d (cdr a)) (nothing) (list 2 500) nil)) (out (tf/xalloc 24)))
     (restore (setup-dir u) (car (car b)))
     (eng/set-readonly (setup-e u) t)
@@ -822,10 +861,33 @@
                (lambda ()
                  (let* ((rc (raw-open (eng/engine-shell (setup-e u)) "power" 0 out (ffi-ptr-add out 8) (ffi-ptr-add out 12))) (db (ffi-read-ptr out 0))
                         (ok (and (fx= rc 0) (fx= (ffi-read-i32 out 8) 0) (eng/row-is (setup-e u) db 2 (title 2) 2) (= (eng/flushed-count (setup-e u) db) 2))))
-                   (if (= db 0) 0 (raw-close db))
+                   (close-if-open db)
                    ok)))))
       (eng/set-readonly (setup-e u) nil) (tf/xfree out)
-      (tf/chk-ok chk (and (car a) (car r) (equal (first-flushed (cdr r)) "") (untouched (cdr r))) "power: a read-only open flushes nothing and says so"))))
+      (tf/chk-ok chk (and (car a) (car r) (equal (first-name (cdr r) nil) "") (untouched (cdr r))) "power: a read-only open flushes nothing and says so"))))
+
+;; Run a group and report cleanup even if its assertions failed. The next group keeps the same engine and seal.
+(def- group-and-clean ((chk int) (u Setup) (group (fn (int Setup) bool (!io !fs-ro !ffi !try)))) -> bool (!io !fs-ro !ffi !try)
+  (funcall group chk u)
+  (tf/chk-ok chk (tf/rm-rf-ok (store-root (setup-dir u))) "power: clean store"))
+
+;; Compile each (group mode) row once; the mode prefix lets a group run in both modes.
+(def- power-rows (chk e dir seal level rows seen)
+  (if (null rows) nil
+    (let ((r (car rows)))
+      (if (and (pairp r) (symbolp (car r)) (not (null (car r))) (pairp (cdr r))
+               (or (equal (cadr r) 1) (equal (cadr r) 2)) (null (cddr r)))
+        (let ((key (cat (str (cadr r)) ":" (str (car r)))))
+          (if (has seen key)
+            (error (cat "power-groups: duplicate (group mode): " (str r)))
+            (cons `(group-and-clean ,chk (make-setup ,e ,dir ,seal ,(cadr r) ,level) ,(car r))
+                  (power-rows chk e dir seal level (cdr rows) (put seen key t)))))
+        (error "power-groups: expected (group mode), with mode 1 or 2")))))
+
+;; Run every group in table order, not a short-circuiting conjunction.
+(defmacro power-groups (chk e dir seal level &rest rows)
+  (if (null rows) (error "power-groups: empty table")
+    (cons 'progn (power-rows chk e dir seal level rows (map)))))
 
 ;; Run both durability modes of the linked profile.
 (def main () -> i64 (!io !fs-ro !ffi !try)
@@ -833,27 +895,20 @@
          (seal (if sealed (eng/make-seal) 0)) (e (eng/shell-open chk dir nil "power: shell")) (level (raw-profile (eng/engine-shell e))))
     (tf/set-word! 1 (tf/xalloc-dirty (JOURNAL)))
     (tf/chk-ok chk (and (fx>= level 0) (fx<= level 3)) "power: profile level")
-    (rescue-trailing chk (make-setup e dir seal 1 level))
-    (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
-    (database chk (make-setup e dir seal 1 level))
-    (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
-    (database chk (make-setup e dir seal 2 level))
-    (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
-    (rotation chk (make-setup e dir seal 1 level))
-    (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
-    (update chk (make-setup e dir seal 1 level))
-    (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
-    (rescues chk (make-setup e dir seal 1 level))
-    (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
-    (rescues chk (make-setup e dir seal 2 level))
-    (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
-    (torn-header chk (make-setup e dir seal 1 level))
-    (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
-    (flush-fails chk (make-setup e dir seal 1 level))
-    (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
+    (power-groups chk e dir seal level
+      (rescue-trailing 1)
+      (database 1)
+      (database 2)
+      (rotation 1)
+      (update 1)
+      (rescues 1)
+      (rescues 2)
+      (torn-header 1)
+      (flush-fails 1))
     (if sealed nil
-      (progn (deferred chk (make-setup e dir 0 1 level)) (tf/chk-ok chk (tf/rm-rf-ok (cat dir "/AlienDB-Mobile-v1")) "power: clean store")
-             (read-only chk (make-setup e dir 0 1 level))))
+      (progn
+        (power-groups chk e dir 0 level (deferred 1))
+        (read-only chk (make-setup e dir 0 1 level))))
     (eng/shell-close chk e "power: shell close")
     (tf/rm-rf dir)
     (if (fx= (tf/chk-fails chk) 0) (progn (print "[PASS] c_power_suite") 0) 1)))
