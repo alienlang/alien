@@ -1,0 +1,657 @@
+;;; Linux LP64 shared-library regressions. From the repo root, link this file with
+;;; build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --link-lib dl --link-lib pthread
+;;;   --link-lib m --link-exe <bin> --file tests/ml/rt_aln/ffi/p3_shared_abi_c7a_repl_test.aln
+;;; and run <bin>. ALIEN_ML_C7A_MODE=o1 or gc64 selects the same mode for the companion DSO.
+;;; The same source builds the DSO: its test exports drive landed components, not a stand-in
+;;; for the absent Pure-Alien public ML shared-library entrypoint. The native host resolves
+;;; those exports with dlsym and runs four joined pthreads on 128 KiB stacks.
+;;; Set ALIEN_ML_RT_SO_CANDIDATE to exercise a production DSO; otherwise use ext/ml/build/
+;;; libalien_ml_rt.so when present. Missing production DSO is a reported partial skip.
+;;; Covered: per-thread errors and arena ownership, fork stamps/stale sessions, DLPack
+;;; transfer/borrow/reentry, alias pins, aligned arena rollback and release, strict u64 bounds,
+;;; and CPU pool shutdown. The public lane adds tensor/verb isolation, reply canaries,
+;;; automatic atfork before/after first use, a truncated-file mmap SIGBUS, and host signal
+;;; chaining through dlclose, CPU ZERO_ONCE and pointer-plan rollback, and in-process
+;;; rejection of SHM control/DMA verbs. Retain the full SIGBUS handler/race matrix, CUDA
+;;; context, DMA/control-page execution and graph ZERO_ONCE, W32B scaling/SoC, timing,
+;;; sanitizers, foreign export-deleter races, C7A object/slot audits, and public ABI consumers. This suite does
+;;; not certify retirement of any of those gates.
+
+(import core.fork_guard :as fg)
+(import cpu.buf_arena :as ba)
+(import cpu.rt_iface :as rt)
+(import cpu.thread_pool :as tp)
+(import io.dlpack :as dp)
+(import io.wire_codec :as wire)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-open "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+(extern-c c-sym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-close "dlclose" ((lib c-ptr)) -> i32)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-wait "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-mincore "mincore" ((p c-ptr) (n u64) (vec c-ptr)) -> i32)
+(extern-c c-attr-init "pthread_attr_init" ((p c-ptr)) -> i32)
+(extern-c c-attr-stack "pthread_attr_setstacksize" ((p c-ptr) (size u64)) -> i32)
+(extern-c c-attr-destroy "pthread_attr_destroy" ((p c-ptr)) -> i32)
+(extern-c c-thread "pthread_create" ((out c-ptr) (attr c-ptr) (f c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((thread u64) (out c-ptr)) -> i32)
+(extern-c c-yield "sched_yield" () -> i32)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-raise "raise" ((sig i32)) -> i32)
+(extern-c c-sigaction "sigaction" ((sig i32) (new c-ptr) (old c-ptr)) -> i32)
+(extern-c c-truncate "truncate" ((path c-str) (size i64)) -> i32)
+
+;; A successful assertion contributes one to the reported count.
+(def- check! ((label str) (want any) (got any)) -> i64 !io
+  (if (equal want got) 1
+    (let ((msg (cat label ": expected " (format-sexp want) ", got " (format-sexp got))))
+      (print-err (cat "[FAIL] shared ABI: " msg))
+      (error msg))))
+
+;; Allocate initialized native memory; allocation failures cannot turn into passing probes.
+(def- block! ((n i64)) -> int !ffi
+  (let ((p (c-calloc 1 n))) (if (= p 0) (error "fixture allocation") p)))
+
+;; Open a DSO from a C string without conflicting with the guard's nullable dlopen binding.
+(def- open! ((path str)) -> int !ffi
+  (let ((p (block! (fx+ 1 (len path)))))
+    (ffi-write-bytes p (len path) path)
+    (let ((h (c-open p 2)))
+      (c-free p)
+      h)))
+
+;; Each C call is bound to this library handle, not the process-global namespace.
+(def- symbol! ((lib int) (name str)) -> int !ffi
+  (let ((p (c-sym lib name))) (if (= p 0) (error (cat "missing ABI symbol " name)) p)))
+
+;; Build a proper list of forms during macro expansion.
+(def- map-forms (f xs acc)
+  (if (null xs) (reverse acc) (map-forms f (cdr xs) (cons (f (car xs)) acc))))
+
+;; Keep the binding types next to the public header's symbol names.
+(defmacro abi (lib &rest rows)
+  `(progn ,@(map-forms (lambda (row)
+                         (let ((ret (nth 2 row)) (args (nth 3 row)) (names (map-forms car (nth 3 row) nil)))
+                           `(def- ,(car row)
+                              ((,lib int) ,@(map-forms (lambda (a) (list (car a) (cond ((eq (cadr a) 'c-str) 'str) ((member (cadr a) '(i32 u32)) 'i64) (t 'int)))) args nil)) -> int !ffi
+                              (call-c-fn (c-fn ,(map-forms cadr args nil) -> ,ret) (symbol! ,lib ,(cadr row)) ,@names)))) rows nil)))
+
+(abi lib
+  (session-new "alien_ml_ffi_create" c-ptr ((backend c-str) (threads i32)))
+  (context-new "alien_ml_ffi_gpu_create" c-ptr ((backend c-str) (device i32) (threads i32)))
+  (session-drop "alien_ml_ffi_destroy" i32 ((st c-ptr)))
+  (last-error "alien_ml_ffi_last_error" c-ptr ())
+  (upload "alien_ml_ffi_upload" i32 ((st c-ptr) (dt i32) (src c-ptr) (n i64) (out c-ptr)))
+  (download "alien_ml_ffi_download" i32 ((st c-ptr) (h u64) (out c-ptr) (cap u64) (n c-ptr)))
+  (tensor-drop "alien_ml_ffi_free" i32 ((st c-ptr) (h u64)))
+  (stats "alien_ml_ffi_stats" i32 ((st c-ptr) (handles c-ptr) (bytes c-ptr) (blobs c-ptr)))
+  (rpc "alien_ml_ffi_rpc" i32 ((st c-ptr) (cmd c-str) (n u64) (out c-ptr) (cap u64) (nout c-ptr)))
+  (dl-import "alien_ml_dlpack_from_dlpack" i32 ((st c-ptr) (mt c-ptr) (own i32) (out c-ptr)))
+  (plan-ptrs "alien_ml_dlpack_plan_run_ptrs" i32
+    ((st c-ptr) (plan i64) (stream u64) (ni i32) (ins c-ptr) (no i32) (outs c-ptr) (flags u32))))
+
+;; Limit native error text reads to the ABI's bounded C string.
+(def- public-error ((lib int)) -> str !ffi
+  (or (ffi-read-cstr (last-error lib) 1024) "<missing last error>"))
+
+;; Normalize production result tags without flattening the underlying error code.
+(def- outcome ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) r (cons 'err (rt/rterr-code (cdr r)))))
+
+;; Unwrap success so unexpected failures include the actual error tag.
+(def- must ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (format-sexp (outcome r)))))
+
+;; Synthetic C7A-style caller: bounded NUL search, never publish an output on parse failure.
+(def- parse-u64 ((p int) (n i64) (out int)) -> i64 (!ffi !try)
+  (let ((read (xa-try (lambda () (ffi-read-cstr p n)))))
+    (if (not (eq (at read 0) 'ok)) -1
+      (let ((r (wire/parse-u64-strict (at read 1))))
+        (if (eq (car r) 'err) -5
+          (let ((v (cdr r)))
+            (ffi-write-i64 out 0 (if (> v 9223372036854775807) (- v 18446744073709551616) v))
+            0))))))
+(export-c "p3_parse_u64" parse-u64 ((p c-ptr) (n i32) (out c-ptr)) -> i32 :on-error -99)
+
+;; Check full-width values and prove refusal leaves the output and adjacent bytes unchanged.
+(def- decimal-case! ((f int) (p int) (tok str) (bound i64) (status i64) (val int)) -> i64 (!ffi !io)
+  (ffi-memset p 165 64)
+  (ffi-write-bytes p (len tok) tok)
+  (ffi-write-u8 p (len tok) 0)
+  (+ (check! (cat "u64 status " tok) status (call-c-fn (c-fn (c-ptr i32 c-ptr) -> i32) f p bound (+ p 40)))
+     (check! "u64 output" val (ffi-read-u64 p 40))
+     (check! "u64 output canary" 11936128518282651045 (ffi-read-u64 p 48))))
+
+;; Drive the strict parser through the machine-level shared-object call.
+(def- decimal! ((lib int) (p int)) -> i64 (!ffi !io)
+  (let ((f (symbol! lib "p3_parse_u64")) (poison 11936128518282651045))
+    (+ (decimal-case! f p "0" 2 0 0)
+       (decimal-case! f p "9223372036854775808" 20 0 9223372036854775808)
+       (decimal-case! f p "18446744073709551614" 21 0 18446744073709551614)
+       (decimal-case! f p "18446744073709551615" 21 0 18446744073709551615)
+       (decimal-case! f p "18446744073709551616" 21 -5 poison)
+       (decimal-case! f p "184467440737095516150" 22 -5 poison)
+       (decimal-case! f p "18446744073709551615" 20 -1 poison)
+       (decimal-case! f p "1844674407370955161x" 21 -5 poison))))
+
+;; Foreign producer fixture (DLManagedTensor v0.8 layout); keep the descriptor mapped so a
+;; duplicate deleter yields a count, not a use-after-free in the probe itself.
+(def- descriptor! ((p int) (deleter int)) -> int !ffi
+  (ffi-memset p 0 128)
+  (ffi-write-ptr p 0 (+ p 72))
+  (ffi-write-i32 p 8 1)
+  (ffi-write-i32 p 16 1)
+  (ffi-write-u8 p 20 2)
+  (ffi-write-u8 p 21 32)
+  (ffi-write-u16 p 22 1)
+  (ffi-write-ptr p 24 (+ p 64))
+  (ffi-write-ptr p 48 (+ p 80))
+  (ffi-write-ptr p 56 deleter)
+  (ffi-write-i64 p 64 2)
+  (ffi-write-i32 p 72 1065353216)
+  (ffi-write-i32 p 76 -1073741824)
+  p)
+
+;; Count the callback without freeing the descriptor; reenter through the actual owner path.
+(def- foreign-delete ((p int)) -> i64 !ffi
+  (let* ((ctx (ffi-read-ptr p 48)) (lib (ffi-read-ptr ctx 8)) (st (ffi-read-ptr ctx 16))
+         (h (ffi-read-i64-fx ctx 24)))
+    (ffi-write-i32 ctx 0 (fx+ 1 (ffi-read-i32 ctx 0)))
+    (ffi-write-i32 ctx 4
+      (if (= lib 0)
+        (if (equal (outcome (dp/dlpack-release! (rt/make-rtstate st) h)) '(err . "ERR_NOT_FOUND")) 1 -1)
+        (tensor-drop lib st h)))
+    0))
+
+;; Borrow never transfers ownership; the caller can still release its unconsumed capsule.
+(def- borrowed! ((st rt/RtState) (p int)) -> i64 (!ffi !io)
+  (let ((h (rt/tensorslot-handle (must (dp/dlpack-import-native! st p 8 nil)))))
+    (+ (check! "borrowed drop" 'ok (car (dp/dlpack-free-tensor! st h)))
+       (check! "borrowed descriptor retains its deleter" 0 (ffi-read-i32 p 80)))))
+
+;; Import, re-export the same bytes, and require refusal until the exported loan is dropped.
+(def- owned! ((st rt/RtState) (p int)) -> i64 (!ffi !io !try)
+  (let* ((h (rt/tensorslot-handle (must (dp/dlpack-import-native! st p 8 t))))
+         (mt (must (dp/dlpack-export-native! st h 8)))
+         (data (ffi-read-ptr mt 0))
+         (n (+ (check! "zero-copy round trip" (+ p 72) data)
+               (check! "round-trip exact bytes" '(1065353216 3221225472)
+                 (list (ffi-read-u32 data 0) (ffi-read-u32 data 4)))
+               (check! "export pins source" '(err . "ERR_BUSY") (outcome (dp/dlpack-free-tensor! st h)))
+               (check! "export pins teardown" '(err . "ERR_BUSY") (outcome (dp/dlpack-close-all! st)))
+               (check! "pin refusal keeps ownership" 0 (ffi-read-i32 p 80)))))
+    (ffi-write-ptr p 96 (rt/rtstate-raw st))
+    (ffi-write-i64 p 104 h)
+    (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr mt 56) mt)
+    (+ n (check! "owned drop" 'ok (car (dp/dlpack-free-tensor! st h)))
+       (check! "foreign deleter invocation count" 1 (ffi-read-i32 p 80))
+       (check! "reentrant drop sees retired import" 1 (ffi-read-i32 p 84))
+       (check! "repeat drop is refused" 'err (car (dp/dlpack-free-tensor! st h)))
+       (check! "repeat drop does not delete" 1 (ffi-read-i32 p 80)))))
+
+;; Refuse invalid capsules before transfer, then reuse the same fixture successfully.
+(def- dlpack! ((p int)) -> i64 (!ffi !io !try)
+  (let ((st (rt/rt-state-new 1)))
+    (descriptor! p (ffi-callback foreign-delete ((p c-ptr)) -> void))
+    (ffi-write-i64 p 40 1)
+    (let ((n (+ (check! "NULL capsule" '(err . "ERR_INVALID_ARG") (outcome (dp/dlpack-import-native! st 0 8 t)))
+                (check! "misaligned capsule" '(err . "ERR_INVALID_ARG") (outcome (dp/dlpack-import-native! st p 8 t)))
+                (check! "rejected capsule is not adopted" 0 (ffi-read-i32 p 80)))))
+      (ffi-write-i64 p 40 0)
+      (let ((total (+ n (borrowed! st p) (owned! st p)
+                     (check! "ownership ledger drained" '(ok . 0) (dp/dlpack-close-all! st)))))
+        (rt/rt-state-destroy! st)
+        total))))
+
+;; One page per block lets mincore witness release. Reserve a 13-byte prefix, then
+;; round up to the requested alignment so page alignment cannot hide a weak request.
+(def- arena-map ((out int) (align int) (n int)) -> i64 !ffi
+  (if (and (= align 64) (= n 256)) 12
+    (let ((p (c-mmap 0 4096 3 34 -1 0))
+          (off (+ 13 (mod -13 align))))
+      (if (or (= p -1) (= p 18446744073709551615)) 12
+        (progn (ffi-write-ptr out 0 (+ p off)) 0)))))
+
+;; Recover the mapping base from an interior fixture pointer.
+(def- arena-page ((p int)) -> int (- p (mod p 4096)))
+
+;; Every fixture buffer and metadata request fits in its page after the prefix.
+(def- arena-unmap ((p int)) -> i64 !ffi (c-munmap (arena-page p) 4096))
+
+;; Check that a real page has disappeared, not just a decrement in the arena's statistics.
+(def- unmapped? ((p int) (out int)) -> bool !ffi
+  (let ((errno (call-c-fn (c-fn () -> c-ptr) (symbol! 0 "__errno_location"))))
+    (and (= (c-mincore (arena-page p) 1 out) -1) (= (ffi-read-i32 errno 0) 12))))
+
+;; Report the first nonzero byte, or zero only after checking all 64 bytes.
+(def- workspace-nonzero ((p int) (i i64)) -> i64 !ffi
+  (if (fx= i 64) 0
+    (let ((b (ffi-read-u8 p i)))
+      (if (fx= b 0) (workspace-nonzero p (fx+ i 1)) b))))
+
+;; Failure on a second acquisition must not publish a lease or lose the first workspace.
+(def- workspace! ((p int)) -> i64 (!ffi !io)
+  (let* ((a (must (ba/arena-create-via! 1024 128
+                    (ffi-callback arena-map ((out c-ptr) (align u64) (n u64)) -> i32)
+                    (ffi-callback arena-unmap ((p c-ptr)) -> void))))
+         (other (must (ba/arena-create 1024 0)))
+         (first (must (ba/arena-alloc a 65)))
+         (dirty (must (ba/arena-alloc a 64)))
+         (cached (progn
+                   (ffi-memset dirty 165 64)
+                   (check! "cache dirty workspace" '(ok . 64) (ba/arena-release a dirty))))
+         (second (must (ba/arena-alloc-zeroed a 64)))
+         (n (+ cached
+               (check! "reuse dirty workspace address" dirty second)
+               (check! "64-byte alignment" '(0 0) (list (mod first 64) (mod second 64)))
+               (check! "workspace is not page-aligned" t (not (= (mod second 4096) 0)))
+               (check! "exclusive live workspace spans" t (or (<= (+ first 128) second) (<= (+ second 64) first)))
+               (check! "workspace zero fill" 0 (workspace-nonzero second 0))
+               (check! "overlapping interior alias refused" '(err . "ERR_INVALID_ARG") (outcome (ba/arena-release a (+ first 64))))
+               (check! "foreign owner refuses release" '(err . "ERR_INVALID_ARG") (outcome (ba/arena-release other first))))))
+    (ffi-write-i32 first 4 305419896)
+    (let* ((failure (check! "mid-operation host allocation failure" '(err . "ERR_OOM") (outcome (ba/arena-alloc a 256))))
+           (st (must (ba/arena-stats a)))
+           (preserved (+ (check! "failed acquisition preserves prior workspace" 305419896 (ffi-read-u32 first 4))
+                         (check! "no partial lease" '(2 192) (list (ba/arenastats-live-count st) (ba/arenastats-live-bytes st)))))
+           (released (check! "rollback releases first lease" '(ok . 128) (ba/arena-release a first)))
+           (repeat (check! "double arena release" '(err . "ERR_DOUBLE_FREE") (outcome (ba/arena-release a first)))))
+      (+ n failure preserved released repeat
+         (check! "destroy reclaims cached and live workspace" '(ok . 1) (ba/arena-destroy! a))
+         (check! "cached workspace was actually unmapped" t (unmapped? first p))
+         (check! "live workspace was actually unmapped" t (unmapped? second p))
+         (check! "post-teardown call" '(err . "ERR_ARENA_CLOSED") (outcome (ba/arena-alloc a 64)))
+         (check! "only its owner had a lease" '(ok . 0) (ba/arena-destroy! other))))))
+
+;; Reap a real fork child and check exit status (including any signal); child arms its own alarm.
+(def- reap! ((pid i64) (p int) (tag str)) -> i64 (!io !ffi)
+  (+ (check! (cat tag " fork") t (> pid 0))
+     (check! (cat tag " waitpid") pid (c-wait pid p 0))
+     (check! (cat tag " child status") 0 (ffi-read-i32 p 0))))
+
+;; Exercise the landed guard over real fork. The production DSO lane separately drives
+;; automatic pthread_atfork registration; here the test calls the three component hooks.
+(def- fork-guard! ((g i64) (p int)) -> i64 (!ffi !io)
+  (let* ((h (fg/session-create! g 47 nil)) (stamp (fg/guard-stamp g)))
+    (fg/fork-prepare! g)
+    (let ((pid (c-fork)))
+      (if (= pid 0)
+        (progn
+          (c-alarm 5)
+          (fg/fork-child! g)
+          (let* ((new (fg/guard-stamp g)) (a (+ (check! "fork generation advanced" (fx+ (fg/forkstamp-gen stamp) 1) (fg/forkstamp-gen new))
+                                               (check! "fork PID changed" (c-getpid) (fg/forkstamp-pid new))
+                                               (check! "inherited stamp invalid" nil (fg/stamp-current? g stamp))
+                                               (check! "stale parent session refused" -3 (fg/session-enter! g h))
+                                               (check! "stale parent error" "ERR_CLOSED not a live in-process runtime" (fg/last-error-text g))))
+                 (fresh (fg/session-create! g 93 nil)))
+            (c-exit (if (= (+ a (check! "fresh child session teardown" 93 (fg/session-destroy! g fresh))) 6) 0 1)))
+          0)
+        (progn
+          (fg/fork-parent! g)
+          (+ (reap! pid p "guard")
+             6 ; Included only after a successful child exit.
+             (check! "parent stamp unchanged" t (fg/stamp-current? g stamp))
+             (check! "parent session unaffected" 47 (fg/session-destroy! g h))
+             (check! "destroy twice refused" -3 (fg/session-destroy! g h))))))))
+
+;; Verify CPU worker pool release from a fresh state; no GPU pool is implied.
+(def- pool! () -> i64 (!actors !ffi !io !try)
+  (let* ((p (tp/cpu-pool-create 2))
+         (n (+ (check! "CPU pool opens" t (tp/cpu-pool-open? p))
+               (check! "CPU pool has a parked worker" 2 (tp/cpu-pool-threads p))))
+         (stop (check! "CPU pool joins its worker" 1 (tp/cpu-pool-destroy! p))))
+    (+ n stop (check! "CPU pool stopped" nil (tp/cpu-pool-open? p))
+       (check! "no duplicate worker teardown" 0 (tp/cpu-pool-destroy! p)))))
+
+;; Execute the component lifecycle inside the loaded library and return an exact check count.
+(def- components ((g i64) (p int)) -> i64 (!ffi !io !try !actors)
+  (+ (fork-guard! g p) (dlpack! p) (workspace! p) (pool!)))
+(export-c "p3_components" components ((g i64) (p c-ptr)) -> i32 :on-error -99)
+(export-c "p3_guard_open" fg/guard-open () -> i64 :on-error 0)
+
+;; Linux pthread_barrier_wait returns 0 or PTHREAD_BARRIER_SERIAL_THREAD (-1).
+(def- rendezvous! ((b int)) -> i64 !ffi
+  (let ((rc (call-c-fn (c-fn (c-ptr) -> i32) (symbol! 0 "pthread_barrier_wait") b)))
+    (if (or (= rc 0) (= rc -1)) 0 (error "pthread_barrier_wait"))))
+
+;; Order publication to make a shared-error mutant fail deterministically, not probabilistically.
+(def- wait-turn! ((p int) (id i64)) -> i64 !ffi
+  (if (= (ffi-atomic-load-acq-u32 p 0) id) 0
+    (progn (c-yield) (wait-turn! p id))))
+
+;; Guard status/text come from each real thread's record, not from simulated thread IDs.
+(def- guard-worker! ((g i64) (id i64) (p int) (b int) (turn int) (peer int)) -> i64 (!ffi !io)
+  (let* ((a (must (ba/arena-create 256 64))) (w (must (ba/arena-alloc a 64)))
+         (msg (cat "worker diagnostic " (str id))))
+    (ffi-write-ptr p 48 w)
+    (wait-turn! turn id)
+    (let ((status (fg/report-error! g -7 msg)) (error-ptr (fg/last-error g)))
+      (ffi-atomic-store-rel-u32! turn 0 (fx+ id 1))
+      (rendezvous! b)
+      (let ((n (+ (check! "guard error status" -7 status)
+                  (check! "cross-thread error isolation" msg (fg/last-error-text g))
+                  (check! "saved thread error pointer" msg (ffi-read-cstr error-ptr 512))
+                  (check! "another thread's workspace cannot be released" '(err . "ERR_INVALID_ARG")
+                    (outcome (ba/arena-release a (ffi-read-ptr peer 48)))))))
+        (rendezvous! b)
+        (let* ((state (rt/rt-state-new 1)) (raw (rt/rtstate-raw state))
+               (h (fg/session-create! g (if (fixnump raw) raw (error "state pointer is not a fixnum")) nil))
+               (entered (fg/session-enter! g h))
+               (n2 (check! "worker entered its own state" raw entered))
+               (left (fg/session-leave! g))
+               (end (fg/session-destroy! g h)))
+          (rt/rt-state-destroy! state)
+          (+ n n2
+             (check! "worker leaves registry lock" 0 left)
+             (check! "worker closes its own state" raw end)
+             (check! "worker workspace teardown" '(ok . 1) (ba/arena-destroy! a))))))))
+
+;; Use the raw RPC ABI, including the exact reply length and request identifier.
+(def- ping! ((lib int) (st int) (p int) (id i64)) -> i64 (!ffi !io)
+  (let* ((cmd (cat "V1 " (str id) " PING\n")) (want (cat "OK " (str id) " PONG\n"))
+         (rc (rpc lib st cmd (len cmd) p 96 (+ p 104))))
+    (+ (check! "PING status" 0 rc)
+       (check! "PING exact reply size" (len want) (ffi-read-u64 p 104))
+       (check! "PING exact reply" want (ffi-read-str p (len want))))))
+
+;; Different per-thread payloads and handles make any session/slot contamination observable.
+(def- public-work! ((lib int) (st int) (p int) (peer int) (id i64) (b int) (iter i64)) -> i64 (!ffi !io)
+  (if (fx= iter 0) 0
+    (let ((value (fx+ (fx* id 100) iter)))
+      (ffi-write-i32 p 0 value)
+      (let* ((a (check! "upload" 0 (upload lib st 2 p 1 (+ p 8))))
+             (h (ffi-read-u64 p 8)))
+        (rendezvous! b)
+        (let* ((foreign (ffi-read-u64 peer 8))
+               (n (+ a (check! "peer tensor handle is foreign" -7 (tensor-drop lib st foreign))
+                       (check! "own tensor download" 0 (download lib st h (+ p 16) 4 (+ p 24)))
+                       (check! "own tensor length" 4 (ffi-read-u64 p 24))
+                       (check! "own tensor contents" value (ffi-read-i32 p 16))
+                       (ping! lib st (+ p 32) (fx+ value 1)))))
+          (rendezvous! b)
+          (+ n (check! "own tensor free" 0 (tensor-drop lib st h))
+             (check! "stale tensor refused" -7 (tensor-drop lib st h))
+             (public-work! lib st p peer id b (fx- iter 1))))))))
+
+;; Observe distinct last-error bytes after every other thread has published its own message.
+(def- public-worker! ((lib int) (id i64) (p int) (b int) (turn int) (peer int)) -> i64 (!ffi !io)
+  (let* ((st (context-new lib "cpu" -1 1)) (backend (cat "bad-" (str id)))
+         (msg (cat "ERR_INVALID_ARG invalid backend: " backend))
+         (a (check! (if (= st 0) (cat "worker creates CPU session: " (public-error lib)) "worker creates CPU session") t (not (= st 0)))))
+    (wait-turn! turn id)
+    (let* ((bad (session-new lib backend 1)) (saved (last-error lib)))
+      (ffi-atomic-store-rel-u32! turn 0 (fx+ id 1))
+      (rendezvous! b)
+      (let ((n (+ a (check! "invalid backend rejected" 0 bad)
+                  (check! "public cross-thread last-error isolation" msg (public-error lib))
+                  (check! "public saved error pointer" msg (ffi-read-cstr saved 1024)))))
+        (rendezvous! b)
+        (+ n (public-work! lib st p peer id b 16)
+           (if (= id 0) (public-dlpack! lib st p) 0)
+           (check! "worker CPU session destroy" 0 (session-drop lib st))
+           (check! "worker post-destroy refusal" -3 (session-drop lib st)))))))
+
+;; Direct pthread start address is a C export from the DSO, so the Alien library attaches it.
+;; Native row layout: config [0,8), ID [8,16), result [16,24), scratch [64,256).
+(def- worker ((row int)) -> int (!ffi !io)
+  (let* ((cfg (ffi-read-ptr row 0)) (id (ffi-read-i64-fx row 8)) (p (+ row 64))
+         (lib (ffi-read-ptr cfg 0)) (g (ffi-read-i64-fx cfg 8))
+         (b (+ cfg 64)) (turn (+ cfg 16)) (peer (+ p (* (- (mod (+ id 1) 4) id) 256)))
+         (n (if (= lib 0) (guard-worker! g id p b turn peer) (public-worker! lib id p b turn peer))))
+    (ffi-write-i64 row 16 n)
+    0))
+(export-c "p3_worker" worker ((row c-ptr)) -> c-ptr :on-error 1)
+
+;; Create the full cohort before joining any member, and collect only joined observations.
+(def- spawn! ((f int) (cfg int) (rows int) (id i64)) -> i64 (!ffi !io)
+  (if (fx= id 4) 0
+    (let ((row (+ rows (* id 256))))
+      (ffi-write-ptr row 0 cfg)
+      (ffi-write-i64 row 8 id)
+      (+ (check! "pthread_create" 0 (c-thread (+ row 24) (+ cfg 128) f row))
+         (spawn! f cfg rows (fx+ id 1))))))
+
+;; The pthread result detects C-export traps even if they occurred before the worker stored counts.
+(def- join! ((rows int) (out int) (id i64)) -> i64 (!ffi !io)
+  (if (fx= id 4) 0
+    (let* ((row (+ rows (* id 256)))
+           (a (check! "pthread_join" 0 (c-join (ffi-read-u64 row 24) out)))
+           (b (check! "pthread C export returned normally" 0 (ffi-read-ptr out 0)))
+           (n (ffi-read-i64-fx row 16)))
+      (+ a b n (check! "worker ran checks" t (> n 0)) (join! rows out (fx+ id 1))))))
+
+;; Join and destroy every pthread resource before returning from either lane.
+(def- threads! ((fixture int) (g i64) (public int)) -> i64 (!ffi !io)
+  (let ((cfg (block! 256)) (rows (block! 1024)))
+    (ffi-write-ptr cfg 0 public)
+    (ffi-write-i64 cfg 8 g)
+    (let* ((f (symbol! fixture "p3_worker"))
+           (a (+ (check! "barrier init" 0
+                  (call-c-fn (c-fn (c-ptr c-ptr u32) -> i32) (symbol! 0 "pthread_barrier_init") (+ cfg 64) 0 4))
+                 (check! "pthread attr init" 0 (c-attr-init (+ cfg 128)))
+                 (check! "128 KiB pthread stack" 0 (c-attr-stack (+ cfg 128) 131072))))
+           (s (spawn! f cfg rows 0))
+           (j (join! rows (+ cfg 24) 0))
+           (d (+ (check! "pthread attr destroy" 0 (c-attr-destroy (+ cfg 128)))
+                 (check! "barrier destroy" 0
+                  (call-c-fn (c-fn (c-ptr) -> i32) (symbol! 0 "pthread_barrier_destroy") (+ cfg 64))))))
+      (c-free rows)
+      (c-free cfg)
+      (+ a s j d))))
+
+;; The public ABI installs atfork itself. Before first use the child can create a session;
+;; after first use it must refuse the parent's token but still create and use a fresh one.
+(def- public-fork! ((lib int) (st int) (p int)) -> i64 (!ffi !io)
+  (let ((pid (c-fork)))
+    (if (= pid 0)
+      (progn
+        (c-alarm 5)
+        (let* ((a (if (= st 0) 0
+                    (+ (check! "automatic atfork rejects parent" -3 (session-drop lib st))
+                       (check! "automatic atfork exact diagnostic" "ERR_CLOSED not a live in-process runtime" (public-error lib)))))
+               (fresh (session-new lib "cpu" 1))
+               (n (+ a (check! "child can create CPU session" t (not (= fresh 0)))
+                     (ping! lib fresh p 7)
+                     (check! "child can close CPU session" 0 (session-drop lib fresh)))))
+          (c-exit (if (= n (if (= st 0) 5 7)) 0 1)))
+        0)
+      (+ (if (= st 0) 5 7) (reap! pid p "public DSO")))))
+
+;; Exercise public framing errors, good request recovery, and reply output atomicity on stale calls.
+(def- public-frames! ((lib int) (st int) (p int)) -> i64 (!ffi !io)
+  (let* ((over "V1 18446744073709551616 SHM_CP_PREPARE") (want "ERR 0 0 ERR_PARSE invalid req_id\n")
+         (f (rpc lib st over (len over) p 96 (+ p 104)))
+         (a (+ (check! "C7A overflow is a wire error" 0 f)
+               (check! "C7A request ID overflow reply length" (len want) (ffi-read-u64 p 104))
+               (check! "C7A request ID overflow reply" want (ffi-read-str p (len want))))))
+    (ffi-memset p 165 112)
+    (let ((rc (rpc lib st "V1 8 PING" 9 (+ p 1) 1 (+ p 104))))
+      (+ a (check! "short reply overflow" -4 rc)
+         (check! "short reply left canary" 165 (ffi-read-u8 p 0))
+         (check! "short reply right canary" 165 (ffi-read-u8 p 2))
+         (wire-reply! lib st p "V1 18446744073709551615 SHM_CP_PREPARE"
+           "ERR 18446744073709551615 0 ERR_UNSUPPORTED SHM transport verbs are not available in-process\n")
+         (wire-reply! lib st p "V1 8 SHM_DMA_SYNC 0"
+           "ERR 8 0 ERR_UNSUPPORTED SHM transport verbs are not available in-process\n")
+         (wire-reply! lib st p "V1 8 PING\nX" "ERR 0 0 ERR_PARSE embedded LF not allowed\n")
+         (ping! lib st p 8)))))
+
+;; Pin framing status and bytes independently of the in-process dispatcher.
+(def- wire-reply! ((lib int) (st int) (p int) (cmd str) (want str)) -> i64 (!ffi !io)
+  (+ (check! "wire reply status" 0 (rpc lib st cmd (len cmd) p 96 (+ p 104)))
+     (check! "wire reply length" (len want) (ffi-read-u64 p 104))
+     (check! "wire reply bytes" want (ffi-read-str p (len want)))))
+
+;; Run on a pthread: successful import owns the descriptor, and its foreign deleter
+;; reenters the public ABI on that same thread, after the runtime releases its lock.
+(def- public-dlpack! ((lib int) (st int) (p int)) -> i64 (!ffi !io)
+  (descriptor! p (ffi-callback foreign-delete ((p c-ptr)) -> void))
+  (ffi-write-i64 p 40 1)
+  (let ((n (+ (check! "public NULL capsule" -1 (dl-import lib st 0 1 (+ p 128)))
+              (check! "public unaligned capsule" -1 (dl-import lib st p 1 (+ p 128)))
+              (check! "public invalid capsule does not transfer" 0 (ffi-read-i32 p 80)))))
+    (ffi-write-i64 p 40 0)
+    (let* ((a (check! "public transfer" 0 (dl-import lib st p 1 (+ p 128))))
+           (h (ffi-read-u64 p 128)))
+      (ffi-write-ptr p 88 lib)
+      (ffi-write-ptr p 96 st)
+      (ffi-write-i64 p 104 h)
+      (+ n a (check! "public download imported tensor" 0 (download lib st h (+ p 136) 8 (+ p 144)))
+         (check! "public foreign tensor bytes" '(1065353216 3221225472) (list (ffi-read-u32 p 136) (ffi-read-u32 p 140)))
+         (check! "public free imported tensor" 0 (tensor-drop lib st h))
+         (check! "public foreign deleter count" 1 (ffi-read-i32 p 80))
+         (check! "public reentrant free sees stale tensor" -7 (ffi-read-i32 p 84))
+         (check! "public double free refused" -7 (tensor-drop lib st h))
+         (check! "public stats" 0 (stats lib st (+ p 152) (+ p 160) (+ p 168)))
+         (check! "public no handles, bytes or blobs leaked" '(0 0 0)
+           (list (ffi-read-i64-fx p 152) (ffi-read-i64-fx p 160) (ffi-read-i64-fx p 168)))))))
+
+;; Build a 24-byte RtDlPtrArg with one scalar type and no extra flags.
+(def- ptr-arg! ((p int) (data int) (n i64)) -> nil !ffi
+  (ffi-write-ptr p 0 data)
+  (ffi-write-i64 p 8 n)
+  (ffi-write-i32 p 16 0)
+  (ffi-write-i32 p 20 0)
+  nil)
+
+;; Execute a successful ZERO_ONCE CPU plan and then force failure after its ops have run,
+;; by supplying a valid descriptor whose shape disagrees with the compiled result.
+(def- public-plan! ((lib int) (st int) (p int)) -> i64 (!ffi !io)
+  (let* ((cmd "V1 11 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 1;NOPS 2;ALLOC f32 4 ZERO_ONCE;EW_BINARY add p:0 r:0")
+         (a (check! "create ZERO_ONCE plan RPC" 0 (rpc lib st cmd (len cmd) p 96 (+ p 104))))
+         (reply (ffi-read-str p (ffi-read-i64-fx p 104))) (words (s/split-ws reply))
+         (plan (if (equal (car words) "OK") (s/parse-uint (nth 2 words)) nil))
+         (b (check! (cat "created ZERO_ONCE plan: " reply) t (and (integerp plan) (> plan 0))))
+         (ins (+ p 112)) (outs (+ p 136)) (src (+ p 160)) (dst (+ p 176)))
+    (ptr-arg! ins src 4)
+    (ptr-arg! outs (+ dst 1) 4)
+    (ffi-memset src 0 16)
+    (ffi-write-i32 src 0 1065353216)
+    (ffi-memset dst 165 16)
+    (let* ((misaligned (check! "misaligned plan workspace refused" -1 (plan-ptrs lib st plan 0 1 ins 1 outs 0)))
+           (_arg (ptr-arg! outs dst 3))
+           (mismatch (check! "mid-plan output mismatch" -1 (plan-ptrs lib st plan 0 1 ins 1 outs 0)))
+           (exact (check! "mid-plan exact error" "ERR_INVALID_ARG eager output[0] mismatch" (public-error lib)))
+           (untouched (check! "mid-plan refusal leaves output untouched" 11936128518282651045 (ffi-read-u64 dst 0)))
+           (sc (check! "post-failure plan stats" 0 (stats lib st p (+ p 8) (+ p 16))))
+           (clean (check! "mid-plan failure releases scratch tensors" '(0 0 0)
+                    (list (ffi-read-i64-fx p 0) (ffi-read-i64-fx p 8) (ffi-read-i64-fx p 16)))))
+      (ptr-arg! outs dst 4)
+      (+ a b misaligned mismatch exact untouched sc clean
+         (check! "ZERO_ONCE plan recovers" 0 (plan-ptrs lib st plan 0 1 ins 1 outs 0))
+         (check! "ZERO_ONCE output exactly input plus zero" (ffi-read-bytes src 16) (ffi-read-bytes dst 16))
+         (wire-reply! lib st p (cat "V1 12 PLAN_FREE " (str plan)) "OK 12\n")))))
+
+;; Test shutdown semantics separately from destroy: an overflowed acknowledgement still closes.
+(def- public-close! ((lib int) (st int) (p int)) -> i64 (!ffi !io)
+  (let* ((cmd "V1 9 SHUTDOWN")
+         (a (check! "shutdown acknowledgement overflow" -4 (rpc lib st cmd (len cmd) (+ p 1) 1 (+ p 104))))
+         (_fill (ffi-memset p 165 112))
+         (n (+ a (check! "post-shutdown RPC" -3 (rpc lib st cmd (len cmd) p 96 (+ p 104)))
+                 (check! "post-shutdown exact diagnostic" "ERR_CLOSED session was shut down" (public-error lib))
+                 (check! "closed call leaves reply untouched" 11936128518282651045 (ffi-read-u64 p 0))
+                 (check! "closed call leaves out-length untouched" 11936128518282651045 (ffi-read-u64 p 104)))))
+    (+ n (check! "destroy after shutdown" 0 (session-drop lib st))
+       (check! "post-destroy status" -3 (session-drop lib st))
+       (check! "post-destroy exact diagnostic" "ERR_CLOSED not a live in-process runtime" (public-error lib)))))
+
+;; Truncate a mapped file then force a kernel SIGBUS via typed download; the guard must
+;; return the exact diagnostic without touching destination data or leaking the mapped handle.
+(def- bus-fault! ((lib int) (st int) (p int) (dir str)) -> i64 (!ffi !io !fs)
+  (let* ((path (sh/path-join dir "mapped-floats.bin"))
+         (cmd (cat "V1 10 TBE_MMAP_OPEN " path " f32 64"))
+         (buf (block! 264)))
+    (write-file path (ffi-read-str buf 256))
+    (let* ((a (check! "mmap RPC status" 0 (rpc lib st cmd (len cmd) p 96 (+ p 104))))
+           (n (ffi-read-i64-fx p 104))
+           (reply (if (and (fx> n 0) (fx<= n 96)) (ffi-read-str p n) ""))
+           (words (s/split-ws reply))
+           (h (if (equal (car words) "OK") (s/parse-uint (nth 2 words)) nil))
+           (b (check! (cat "mmap reply: " reply) t (and (integerp h) (> h 0))))
+           (cut (check! "truncate live mapping" 0 (c-truncate path 0))))
+      (ffi-memset buf 165 264)
+      (let* ((before (ffi-read-bytes buf 256))
+             (c (+ (check! "physical SIGBUS maps to RPC error" -5 (download lib st h buf 256 (+ buf 256)))
+                  (check! "physical SIGBUS exact diagnostic" "ERR_IO download mmap I/O error (SIGBUS: backing file truncated)"
+                    (public-error lib))
+                  (check! "fault leaves destination intact" before (ffi-read-bytes buf 256))
+                  (check! "runtime installed a SIGBUS action" 0 (c-sigaction 7 0 p))
+                  (check! "runtime replaced SIG_IGN" t (> (ffi-read-ptr p 0) 1))
+                  (check! "host SIGBUS chains through installed guard" 0 (c-raise 7))
+                  (check! "faulted mapping can be freed" 0 (tensor-drop lib st h)))))
+        (c-free buf)
+        (+ a b cut c)))))
+
+;; The host installs SIG_IGN and verifies that the actual guard restores it after destroy.
+(def- public! ((fixture int) (path str) (p int) (tmp str)) -> i64 (!ffi !io !fs)
+  (let* ((old (c-signal 7 1)) (lib (open! path))
+         (a (check! "open production DSO" t (not (= lib 0))))
+         (cold (public-fork! lib 0 p))
+         (st (session-new lib "cpu" 2))
+         (b (check! "main public session live" t (not (= st 0))))
+         (hot (+ (public-fork! lib st p) (ping! lib st p 7)))
+         (live (bus-fault! lib st p tmp))
+         (tests (+ (public-frames! lib st p) (public-plan! lib st p) (threads! fixture 0 lib)))
+         (end (public-close! lib st p)))
+    (+ a cold b hot live tests end
+       (check! "production dlclose" 0 (c-close lib))
+       (check! "host SIGBUS survives dlclose" 0 (c-raise 7))
+       (check! "host disposition restored" 1 (c-signal 7 old)))))
+
+;; Select only the documented codegen configurations for the companion object.
+(def- compiler-mode () -> (list str) !exec
+  (let ((mode (sh/getenv-or "ALIEN_ML_C7A_MODE" "o2")))
+    (cond ((equal mode "o2") (list "-O2"))
+          ((equal mode "o1") (list "-O1"))
+          ((equal mode "gc64") (list "-O1" "--gc-size" "65536"))
+          (t (error "ALIEN_ML_C7A_MODE must be o2, o1, or gc64")))))
+
+;; Build and load a fresh companion from this exact source; never reuse an old fixture.
+(def- run! ((tmp str)) -> i64 (!exec !fs !fs-ro !io !ffi !try)
+  (let* ((so (sh/path-join tmp "libc7a_test.so"))
+         (cmd (append (list "build/alien") (compiler-mode)
+                (list "--lib" "--lib-prefix" "c7a_" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln"
+                      "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m" "--link-shared" so
+                      "--file" "tests/ml/rt_aln/ffi/p3_shared_abi_c7a_repl_test.aln")))
+         (build (sh/exec-cmd cmd "")))
+    (if (= (at build 0) 0) nil (error (cat "fixture build failed: " (at build 2))))
+    (c-alarm 60)
+    (let* ((lib (open! so)) (a (check! "load fixture shared object" t (not (= lib 0))))
+           (init (call-c-fn (c-fn () -> i32) (symbol! lib "c7a_alien_lib_init")))
+           (b (check! "fixture runtime init" 0 init))
+           (g (call-c-fn (c-fn () -> i64) (symbol! lib "p3_guard_open")))
+           (c (check! "fixture guard initialized" t (> g 0)))
+           (p (block! 256))
+           (n (call-c-fn (c-fn (i64 c-ptr) -> i32) (symbol! lib "p3_components") g p))
+           (d (check! "fixture lifecycle completed through ABI" t (> n 0)))
+           (pure (+ a b c n d (decimal! lib p) (threads! lib g 0)))
+           (candidate (sh/getenv-or "ALIEN_ML_RT_SO_CANDIDATE" ""))
+           (default "ext/ml/build/libalien_ml_rt.so")
+           (native (cond ((not (equal candidate "")) (public! lib candidate p tmp))
+                         ((sh/file-p default) (public! lib default p tmp))
+                         (t (print "[SKIP] production shared-library lane: set ALIEN_ML_RT_SO_CANDIDATE") 0)))
+           (detach (check! "detach main fixture caller" 0 (call-c-fn (c-fn () -> i32) (symbol! lib "c7a_alien_lib_thread_detach"))))
+           (shut (check! "fixture runtime shutdown" 0 (call-c-fn (c-fn () -> i32) (symbol! lib "c7a_alien_lib_shutdown"))))
+           (close (check! "fixture dlclose" 0 (c-close lib))))
+      (c-free p)
+      (c-alarm 0)
+      (print (cat "[PASS] shared ABI and C7A: " (str (+ pure detach shut close)) " component checks, " (str native) " public checks"))
+      0)))
+
+;; Linux LP64 provides the pthread, wait status and signal ABIs used above.
+(def main () -> i64 (!io !ffi !exec !fs !fs-ro !try)
+  (let ((os (sh/exec-cmd '("uname" "-sm") "")))
+    (check! "uname" 0 (at os 0))
+    (if (member (s/trim (at os 1)) '("Linux x86_64" "Linux aarch64"))
+      (sh/with-temp-dir "shared-abi-c7a" run!)
+      (progn (print "[SKIP-SUITE] shared ABI and C7A: requires Linux LP64") 0))))
