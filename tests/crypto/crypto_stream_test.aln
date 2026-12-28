@@ -1,4 +1,4 @@
-;;; tests/crypto/crypto_stream_test.aln -- Verification suite for lib/crypto_stream.aln
+;;; tests/crypto/crypto_stream_test.aln -- Verification suite for lib/secret_mods/crypto_stream.aln
 ;;;
 ;;; Covers:
 ;;;   1. Constant-time PKCS#7 padding & unpadding (all lengths 0..64, all invalid pad bytes 0 and

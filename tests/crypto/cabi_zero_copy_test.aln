@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/crypto/cabi_zero_copy_test.aln -- Wave 2 verification for zero-copy C-ABI crypto entry points
-;;; (`lib/crypto_cabi.aln`, `lib/crypto_cabi.h`, TC-free leaf shims on x86-64 gs/r15 and AArch64,
+;;; (`lib/secret_mods/crypto_cabi.aln`, `lib/crypto_cabi.h`, TC-free leaf shims on x86-64 gs/r15 and AArch64,
 ;;; Win64/Wasm32 general fallbacks, OpenSSL 3.5.9 parity, error/overlap/wipe/MT/disasm checks).
 ;;; Run: build/alien-run --lib-dir lib tests/crypto/cabi_zero_copy_test.aln
 
@@ -642,7 +642,7 @@
            " deep=" r-deep " cbz=" r-cbz " blr=" r-blr " off=" r-off " gbl=" r-guard-bl " env=" r-getenv
            " 2bne=" r-2bne " emp=" r-empty " pth=" r-pth " rtc=" r-real-tc " extra=" r-extra))))
 
-;; Compile `lib/crypto_cabi.aln` across targets, check zero-bloat dead-stripping and no-TC disassembly.
+;; Compile `lib/secret_mods/crypto_cabi.aln` across targets, check zero-bloat dead-stripping and no-TC disassembly.
 (def- check-targets-and-disasm ((wd str) (odx (? str)) (oda (? str)) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((gs1 (sh/path-join wd "cabi_gs_o1.o"))
          (gs2 (sh/path-join wd "cabi_gs_o2.o"))
@@ -657,27 +657,27 @@
          (w32 (sh/path-join wd "cabi_w32.wasm"))
          (hdr (sh/path-join wd "cabi_gen.h"))
          (_1 (must-run (list "./build/alien" "-O1" "-g" "--lib" "--lib-tc=gs" "--strict-types" "--strict-c-abi" "--verify-ir"
-                             "--file" "lib/crypto_cabi.aln" "--out-obj" gs1) "gs -O1"))
+                             "--file" "lib/secret_mods/crypto_cabi.aln" "--out-obj" gs1) "gs -O1"))
          (_2 (must-run (list "./build/alien" "-O2" "-g" "--lib" "--lib-tc=gs" "--strict-types" "--strict-c-abi" "--verify-ir"
-                             "--file" "lib/crypto_cabi.aln" "--out-obj" gs2 "--emit-header" hdr) "gs -O2"))
+                             "--file" "lib/secret_mods/crypto_cabi.aln" "--out-obj" gs2 "--emit-header" hdr) "gs -O2"))
          (_3 (must-run (list "./build/alien" "-O1" "-g" "--lib" "--lib-tc=r15" "--strict-types" "--strict-c-abi" "--verify-ir"
-                             "--file" "lib/crypto_cabi.aln" "--out-obj" r151) "r15 -O1"))
+                             "--file" "lib/secret_mods/crypto_cabi.aln" "--out-obj" r151) "r15 -O1"))
          (_4 (must-run (list "./build/alien" "-O2" "-g" "--lib" "--lib-tc=r15" "--strict-types" "--strict-c-abi" "--verify-ir"
-                             "--file" "lib/crypto_cabi.aln" "--out-obj" r152) "r15 -O2"))
+                             "--file" "lib/secret_mods/crypto_cabi.aln" "--out-obj" r152) "r15 -O2"))
          (_5 (must-run (list "./build/alien" "-O2" "-g" "--lib" "--target" "x86-64-linux-android" "--strict-types" "--strict-c-abi"
-                             "--verify-ir" "--file" "lib/crypto_cabi.aln" "--out-obj" xand) "x64-android"))
+                             "--verify-ir" "--file" "lib/secret_mods/crypto_cabi.aln" "--out-obj" xand) "x64-android"))
          (_6 (must-run (list "./build/alien" "-O1" "-g" "--lib" "--target" "aarch64-linux" "--strict-types" "--strict-c-abi"
-                             "--verify-ir" "--file" "lib/crypto_cabi.aln" "--out-obj" a641) "a64 -O1"))
+                             "--verify-ir" "--file" "lib/secret_mods/crypto_cabi.aln" "--out-obj" a641) "a64 -O1"))
          (_7 (must-run (list "./build/alien" "-O2" "-g" "--lib" "--target" "aarch64-linux" "--strict-types" "--strict-c-abi"
-                             "--verify-ir" "--file" "lib/crypto_cabi.aln" "--out-obj" a642) "a64 -O2"))
+                             "--verify-ir" "--file" "lib/secret_mods/crypto_cabi.aln" "--out-obj" a642) "a64 -O2"))
          (_8 (must-run (list "./build/alien" "-O2" "-g" "--lib" "--target" "aarch64-linux-android" "--strict-types" "--strict-c-abi"
-                             "--verify-ir" "--file" "lib/crypto_cabi.aln" "--out-obj" aand) "a64-android"))
+                             "--verify-ir" "--file" "lib/secret_mods/crypto_cabi.aln" "--out-obj" aand) "a64-android"))
          (_9 (must-run (list "./build/alien" "-O2" "-g" "--lib" "--target" "aarch64-apple-darwin" "--strict-types" "--strict-c-abi"
-                             "--verify-ir" "--file" "lib/crypto_cabi.aln" "--out-obj" mac) "a64-apple"))
+                             "--verify-ir" "--file" "lib/secret_mods/crypto_cabi.aln" "--out-obj" mac) "a64-apple"))
          (_10 (must-run (list "./build/alien" "-O2" "--lib" "--target" "x86-64-pc-windows-msvc" "--strict-types" "--strict-c-abi"
-                              "--verify-ir" "--file" "lib/crypto_cabi.aln" "--out-obj" win) "win64"))
+                              "--verify-ir" "--file" "lib/secret_mods/crypto_cabi.aln" "--out-obj" win) "win64"))
          (_11 (must-run (list "./build/alien" "-O2" "--lib" "--target" "wasm32" "--wasm-strip" "--strict-types" "--strict-c-abi"
-                              "--verify-ir" "--file" "lib/crypto_cabi.aln" "--out-obj" w32) "wasm32"))
+                              "--verify-ir" "--file" "lib/secret_mods/crypto_cabi.aln" "--out-obj" w32) "wasm32"))
          (htxt (read-file hdr))
          (st1 (chk st (and (has-sub htxt "alien_aes128_gcm_seal") (has-sub htxt "alien_hmac_sha256")
                            (has-sub htxt "alien_chacha20_block") (has-sub htxt "alien_chacha20_hp_mask")
@@ -1942,7 +1942,7 @@
                          "ex.alien_wasm_free(base, 4096);\n"
                          "console.log('WASM32_CABI_OK FP=' + fp.toString(16).padStart(16, '0'));\n")))
              (w32-noeh (sh/path-join wd "cabi_w32_noeh.wasm"))
-             (_bnoeh (must-run (list "./build/alien" "--lib" "--target" "wasm32" "--wasm-no-eh" "-O2" "--file" "lib/crypto_cabi.aln" "--lib-dir" "lib" "--out-obj" w32-noeh) "wasm32 no-eh build"))
+             (_bnoeh (must-run (list "./build/alien" "--lib" "--target" "wasm32" "--wasm-no-eh" "-O2" "--file" "lib/secret_mods/crypto_cabi.aln" "--lib-dir" "lib" "--out-obj" w32-noeh) "wasm32 no-eh build"))
              (rn (sh/exec-cmd (list node js w32) ""))
              (rn2 (sh/exec-cmd (list node js w32-noeh) ""))
              (wfp (extract-fp (at rn 1)))

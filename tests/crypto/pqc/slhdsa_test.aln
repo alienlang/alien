@@ -336,7 +336,7 @@
                    (not (core/slh-verify-internal p128f (slh/slhdsa-export-pk vk-f) mp-over sig-max)))
               "SLHDSA-MAX-MSG-BYTES (67100000 + ctx=255) & cap rejections")))))
 
-;; Test Wave 3 OS CSPRNG + wipeable SecretBuf wrapper (lib/crypto_slhdsa_secret.aln) including hostile inputs.
+;; Test Wave 3 OS CSPRNG + wipeable SecretBuf wrapper (lib/secret_mods/crypto_slhdsa_secret.aln) including hostile inputs.
 (def- test-secret-wrapper () -> i64 (!io !fs-ro !ffi)
   (let* ((p (slh/SlhShake_128f))
          (p192 (slh/SlhSha2_192f))

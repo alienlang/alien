@@ -3,7 +3,7 @@
 ;;; of an inline `ffi-read-*` / `ffi-write-*` live across the loop header, where `--acr` then puts a preemption poll
 ;;; (a GC safepoint). AIR rule P1 must keep rejecting any GC heap `ptr` live across that poll, so the ACR pass
 ;;; rematerializes the foreign pointer from its `i64` address instead. This fixture covers the SecretBuf loops of
-;;; lib/crypto_secret.aln that first hit the rule-P1 rejection (`count-nonzero` through `secret-retired-residue`,
+;;; lib/secret_mods/crypto_secret.aln that first hit the rule-P1 rejection (`count-nonzero` through `secret-retired-residue`,
 ;;; `ct-diff-loop` through `secret-ct-eq`, `ct-diff-str-loop`, `ct-or-loop`, `secret-wipe!`) plus user `!ffi` loop
 ;;; shapes: nested, early exit, two-buffer copy, wide and big-endian accesses, branchy bodies, `ffi-ptr-add` bases,
 ;;; pointer walks, allocation inside the loop and a closure. Every result is checked against a pure reference,
@@ -132,7 +132,7 @@
     (ffi-free-buf b (fx+ n 64))
     (and ok1 ok2)))
 
-;; SecretBuf loops of lib/crypto_secret.aln: constant-time compares, wipe, retire residue and zero scans.
+;; SecretBuf loops of lib/secret_mods/crypto_secret.aln: constant-time compares, wipe, retire residue and zero scans.
 (def- secret-loops () -> bool (!ffi !fs-ro)
   (let* ((a (cs/secret-from-bytes "0123456789abcdef0123456789abcdef"))
          (b (cs/secret-from-bytes "0123456789abcdef0123456789abcdef"))

@@ -1,10 +1,10 @@
 /*
  * lib/crypto_cabi.h -- Zero-copy C99/C++ ABI for Alien `--lib` crypto static libraries
  *
- * Companion header for `lib/crypto_cabi.aln`.
+ * For `lib/secret_mods/crypto_cabi.aln`.
  *
- * Build a static library:
- *   alien -O2 --lib --strict-types --strict-c-abi --file lib/crypto_cabi.aln \
+ * Build a library:
+ *   alien -O2 --lib --strict-types --strict-c-abi --file lib/secret_mods/crypto_cabi.aln \
  *         --out-obj alien_crypto.o
  *   ar rcs libalien_crypto.a alien_crypto.o
  *

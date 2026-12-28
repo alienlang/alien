@@ -111,7 +111,7 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 
 ## 5. Post-Quantum by Default at Native Speed (+ Compact Wasm32)
 
-- **Complete NIST post-quantum triad:** FIPS 203 ML-KEM (`lib/crypto_mlkem*.aln`), FIPS 204 ML-DSA (`lib/crypto_mldsa*.aln`), and FIPS 205 SLH-DSA (`lib/crypto_slhdsa*.aln`, all 12 SHA2/SHAKE parameter sets, Pure + Pre-Hash `HashSLH-DSA`, 344/344 bit-exact OpenSSL 3.5.9 differential checks). TLS 1.3 and QUIC negotiate `X25519MLKEM768` (`0x11EC`) by default with ML-DSA-44/65/87 certificate support.
+- **Complete NIST post-quantum triad:** FIPS 203 ML-KEM (`lib/crypto_mlkem*.aln`), FIPS 204 ML-DSA (`lib/crypto_mldsa*.aln`), and FIPS 205 SLH-DSA (`lib/secret_mods/crypto_slhdsa*.aln`, all 12 SHA2/SHAKE parameter sets, Pure + Pre-Hash `HashSLH-DSA`, 344/344 bit-exact OpenSSL 3.5.9 differential checks). TLS 1.3 and QUIC negotiate `X25519MLKEM768` (`0x11EC`) by default with ML-DSA-44/65/87 certificate support.
 - **Native throughput vs OpenSSL 3.5.9 & Go 1.27.3** (single-source [`bench/crypto/results.json`](../bench/crypto/results.json) & [`bench/crypto/tls_results.json`](../bench/crypto/tls_results.json), plus separate pinned measurements noted below):
   - **Core suite without the [withdrawn](../bench/crypto/README.md#baseline-measurements) comparisons (pinned core 91, 11 interleaved rounds): faster than OpenSSL 3.5.9 on 10/11
     (`1.04x-3.50x`) and faster than Go 1.27.3 on 10/11 (`1.18x-3.97x`), with SHA-NI hardware-floor parity on

@@ -1688,6 +1688,7 @@
       (s/starts-with p "lib/acr_quic")
       (s/starts-with p "lib/x509")
       (s/starts-with p "lib/pki_mods/")
+      (s/starts-with p "lib/secret_mods/")
       (and (s/starts-with p "lib/")
            (or (s/contains p "crypto") (s/contains p "tls"))
            (not (s/starts-with p "lib/os/")))

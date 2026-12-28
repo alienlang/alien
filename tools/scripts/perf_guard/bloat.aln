@@ -6,6 +6,7 @@
           scan-ext-ml-tu-bytes scan-dir-source-stats scan-tests-loc scan-examples-non-aln-loc collect-repo-bloat)
   (import sh :as sh)
   (import str :as s)
+  (import devtools.mod_path :as mp)
   (import non_aln_scope :as nas)
   (import perf_guard.catalog :as pgc)
   (import perf_guard.formats :as pgf)
@@ -13,13 +14,14 @@
   ;; lib/ subsystem classifier (O(N) single pass over already-scanned lib_recs)
   ;; ===========================================================================
   ;; Maps a relative path under lib/ (e.g. "ml/foo.aln", "ml/foo.als", "os_net.aln") to its subsystem metric id, or "".
-  (def classify-lib-subsys ((rel str)) -> str (cond ((s/starts-with rel "ml/") "size.lib_ml.loc")
+  ;; A topic folder is not part of a module name, so "secret_mods/crypto_p256.aln" counts as "crypto_p256.aln".
+  (def classify-lib-subsys ((path str)) -> str (let ((rel (mp/flat-path path))) (cond ((s/starts-with rel "ml/") "size.lib_ml.loc")
       ((or (s/starts-with rel "os/") (s/starts-with rel "os_") (equal rel "os.aln") (equal rel "os.als")) "size.lib_os.loc") ((s/starts-with rel "audio_rt/") "size.lib_audio_rt.loc")
       ((s/starts-with rel "browser/") "size.lib_browser.loc") ((s/starts-with rel "dw/") "size.lib_dw.loc")
       ((or (s/starts-with rel "touch/") (s/starts-with rel "touch_kit/")) "size.lib_touch.loc") ((s/starts-with rel "db_mobile/") "size.lib_db_mobile.loc")
       ((s/starts-with rel "db/") "size.lib_db.loc") ((s/starts-with rel "mvc/") "size.lib_mvc.loc") ((s/starts-with rel "web/") "size.lib_web.loc")
       ((or (s/starts-with rel "crypto/") (s/starts-with rel "crypto_") (equal rel "crypto.aln") (equal rel "crypto.als")) "size.lib_crypto.loc")
-      ((s/starts-with rel "ml_mobile/") "size.lib_ml_mobile.loc") (t "")))
+      ((s/starts-with rel "ml_mobile/") "size.lib_ml_mobile.loc") (t ""))))
   ;; Initializes a zeroed map keyed by every metric id in ids.
   (def- zero-count-map ((ids (list str)) (acc any)) -> any (if (null ids) acc (zero-count-map (cdr ids) (put acc (car ids) 0))))
   ;; Accumulates #(name lines rel) lib records into a map of subsystem metric id -> total LOC.

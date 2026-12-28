@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; bench/crypto/run_cabi.aln -- Paired C-ABI zero-copy crypto benchmark:
-;;; Alien `--lib` (`lib/crypto_cabi.aln`, both `--lib-tc=gs` and `--lib-tc=r15`) vs OpenSSL 3.5.9 EVP one-shot
+;;; Alien `--lib` (`lib/secret_mods/crypto_cabi.aln`, both `--lib-tc=gs` and `--lib-tc=r15`) vs OpenSSL 3.5.9 EVP one-shot
 ;;; across 48 workloads (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 seal/open, SHA-256, HMAC-SHA256 at 16B..16KiB).
 ;;; Usage: ./bench/crypto/run_cabi.aln <scratch-dir> <cpu-pin> [rounds] [--out-json <path>]
 
@@ -105,7 +105,7 @@
         (lib (sh/path-join dir (cat "libcrypto_cabi_" tc ".a")))
         (bin (sh/path-join dir (cat "cabi_bench_" tc))))
     (step (list alien "-O2" "--lib" (cat "--lib-tc=" tc) "--strict-types" "--strict-c-abi" "--verify-ir"
-                "--file" "lib/crypto_cabi.aln" "--out-obj" obj))
+                "--file" "lib/secret_mods/crypto_cabi.aln" "--out-obj" obj))
     (step (list ar "rcs" lib obj))
     (step (list gcc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
                 "-Ilib" "bench/crypto/cabi_bench.c" lib "-lcrypto" "-pthread" "-o" bin))
@@ -147,7 +147,7 @@
          "    \"rounds\": " (str rounds) ",\n"
          "    \"openssl_version\": \"" (json-esc ossl) "\",\n"
          "    \"openssl_mode\": \"one-shot EVP (key + IV + AAD + payload per call, matching C-ABI one-shot surface)\",\n"
-         "    \"api\": \"lib/crypto_cabi.aln + lib/crypto_cabi.h (zero-copy TC-free C-ABI)\",\n"
+         "    \"api\": \"lib/secret_mods/crypto_cabi.aln + lib/crypto_cabi.h (zero-copy TC-free C-ABI)\",\n"
          "    \"parity\": \"" (str n) "/" (str n) " bit-exact vs OpenSSL EVP\",\n"
          "    \"gs_faster_ge_2pct\": " (str (int (at st 0))) ",\n"
          "    \"gs_parity_within_2pct\": " (str (int (at st 1))) ",\n"

@@ -1,4 +1,4 @@
-;;; tests/crypto/crypto_xeddsa_test.aln -- Unit, KAT, and adversarial tests for lib/crypto_xeddsa.aln
+;;; tests/crypto/crypto_xeddsa_test.aln -- Unit, KAT, and adversarial tests for lib/secret_mods/crypto_xeddsa.aln
 
 (import crypto :as c)
 (import crypto_field25519 :as f)

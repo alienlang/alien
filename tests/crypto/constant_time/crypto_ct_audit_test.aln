@@ -237,7 +237,7 @@
        "  (def neg-cc-seal-span-sub1 ((k str) (n str) (ad str) (pt str)) -> str\n"
        "    (bytes-chacha20-poly1305-seal k n ad (sub pt 1 2)))\n"))
 
-;; Test-only probes injected into lib/crypto_p256.aln (limbs-be32, fe-to-bytes, Montgomery/scalar helpers + negative).
+;; Test-only probes injected into lib/secret_mods/crypto_p256.aln (limbs-be32, fe-to-bytes, Montgomery/scalar helpers + negative).
 (def- p256-probes () -> str
   (cat (spin-src)
        "  (def ct-p256-limbs-be32 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> str (limbs-be32 a0 a1 a2 a3 a4))\n"
@@ -282,7 +282,7 @@
                "ed-bound-commit ct-cc-seal-span1 ct-cc-open-span neg-ed-expand-bytes-byte neg-cc-seal-span-sub1"
                (crypto-probes))
        "\n"
-       (inject (sh/read-file-or "lib/crypto_p256.aln" "")
+       (inject (sh/read-file-or "lib/secret_mods/crypto_p256.aln" "")
                (cat "p256-public-key-core sign-rs-zero? sign-finish rfc6979-seed-buf rfc6979-v0-buf "
                     "ct-p256-limbs-be32 ct-p256-fe-to-bytes ct-p256-fe-canon ct-p256-fe-from-mont ct-p256-fe-to-mont "
                     "ct-p256-fe-lt-p ct-p256-fe-csel ct-p256-fe-neg ct-p256-fe-addl ct-p256-fe-mulk ct-p256-sn-add "

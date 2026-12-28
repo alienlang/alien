@@ -568,7 +568,7 @@
 
 ;; Account for committed, staged and untracked files under the fenced source paths.
 (def- source-fence ((ref str)) -> bool (!io !fs-ro !exec)
-  (let* ((git (sh/which "git")) (paths (list "src/" ":(glob)lib/crypto*" ":(glob)lib/crypto*/**" ".github/workflows/")))
+  (let* ((git (sh/which "git")) (paths (list "src/" ":(glob)lib/crypto*" ":(glob)lib/crypto*/**" ":(glob)lib/secret_mods/**" ".github/workflows/")))
     (if (null git) (error "git not found for the requested source fence")
       (let* ((rev (sh/exec-cmd (list git "rev-parse" "--verify" "--end-of-options" (cat ref "^{commit}")) ""))
              (_ (require (fx= (at rev 0) 0) "invalid source fence reference"))

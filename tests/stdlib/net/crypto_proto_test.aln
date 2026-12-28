@@ -1,5 +1,5 @@
 ;;; tests/stdlib/net/crypto_proto_test.aln -- Pure standards-vector regression suite for
-;;; lib/bech32.aln, lib/argon2.aln, lib/noise.aln, and lib/age.aln
+;;; lib/bech32.aln, lib/argon2.aln, lib/secret_mods/noise.aln, and lib/age.aln
 ;;;
 ;;; Runs with `--strict-types --caps none` across -O1, -O2, GC64K, and aarch64-linux (qemu-aarch64).
 ;;; Verifies BIP-173/BIP-350 official valid and invalid vectors, RFC 7693 BLAKE2b, RFC 9106

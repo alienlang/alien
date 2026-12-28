@@ -1,7 +1,7 @@
 ;;; bench/alien_os/aliennet_wl_crypto_bench.aln -- Live C-WL1..C-WL6 Wireless Crypto Benchmark (Alien -O2)
 ;;;
 ;;; Measures p50 us/op and exact output byte checksums for the pure --caps none wireless crypto suite
-;;; (lib/crypto_wl.aln + lib/crypto_wl_ecc.aln):
+;;; (lib/crypto_wl.aln + lib/secret_mods/crypto_wl_ecc.aln):
 ;;;   1. aes128_cmac_64b       (RFC 4493 AES-128-CMAC, 64 B msg)
 ;;;   2. aes128_ccm_star_128b  (RFC 3610 AES-128-CCM* seal+open, 128 B payload, 13 B nonce, 8 B tag)
 ;;;   3. aes256_kw_32b         (RFC 3394 AES-256-KW wrap+unwrap, 32 B key)

@@ -87,7 +87,7 @@ cold-boot Wasm fetch).*
     `-O2`, Level A AIR-L + Level B post-RA MIR) `--ct-check-all` checks passing on
     [`lib/crypto_wl.aln`](../../lib/crypto_wl.aln) (both ISAs wired into `make verify-aliennet`), plus
     **52/52** dual-ISA (`26/26` x86-64 + `26/26` AArch64, `-O1` and `-O2`) `--ct-check-all` P-256 and P-384 VM checks passing
-    on [`lib/crypto_wl_ecc.aln`](../../lib/crypto_wl_ecc.aln) (and covered in
+    on [`lib/secret_mods/crypto_wl_ecc.aln`](../../lib/secret_mods/crypto_wl_ecc.aln) (and covered in
     [`tests/crypto/constant_time/ct_taint_test.aln`](../../tests/crypto/constant_time/ct_taint_test.aln)), plus **15/15** multi-target
     parity runs passing across x86-64 `-O1`, `-O2`, `-O2 GC64K`, AArch64 `-O2` HW and portable fallback
     (`ALIEN_NO_HW_AEAD=1` / `ALIEN_NO_HW_ECC=1` under `qemu-aarch64`), and the P-256
@@ -126,7 +126,7 @@ cold-boot Wasm fetch).*
   - Every published scan entry carries `CLS-SENSITIVE` provenance confinement so location-revealing BSSID/BLE advertisement lists cannot leak to untrusted sinks.
 - **Zero Inline Cryptography (`CRYPTO_HITS = 0`):**
   - All wireless modules contain zero inline cryptographic primitives. Secret key material stays inside opaque, port-bound locked `SecretBuf` handles (`KeySlotId`) mediated by [`lib/os/net_wl_mods/net_wl_crypto_port.aln`](../../lib/os/net_wl_mods/net_wl_crypto_port.aln).
-  - **Live `C-WL1..C-WL6` cryptography (`lib/crypto_wl.aln` + `lib/crypto_wl_ecc.aln`):** Pure
+  - **Live `C-WL1..C-WL6` cryptography (`lib/crypto_wl.aln` + `lib/secret_mods/crypto_wl_ecc.aln`):** Pure
     `--caps none --strict-types` constant-time RFC 4493 AES-128-CMAC, Bluetooth Core 5.4 LESC
     (`f4`/`f5`/`f6`/`g2`/`ah`/RPA), RFC 3610 AES-128-CCM*, hardware-accelerated AES-NI / ARMv8 AES
     ECB/CBC-MAC/CTR32BE (with portable CT fallback) + RFC 3394 AES-128/256 Key Wrap, RFC 4231 HMAC-SHA-384 /

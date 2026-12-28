@@ -290,9 +290,9 @@
 (def- op-of ((id i64) (os (list Op))) -> Op
   (cond ((null os) (error (cat "ct_trace: unknown op " (str id)))) ((fx= (op-id (car os)) id) (car os)) (t (op-of id (cdr os)))))
 
-;; lib/crypto_p256.aln with the nonce inversion program switched to the variable-time opcode variant (f = 0), or "".
+;; lib/secret_mods/crypto_p256.aln with the nonce inversion program switched to the variable-time opcode variant (f = 0), or "".
 (def- p256-vartime () -> str (!fs-ro !try)
-  (let* ((src (sh/read-file-or "lib/crypto_p256.aln" "")) (from "'combinv (list (vm/ecc-w 1 'invn ") (k (string-find src from 0)))
+  (let* ((src (sh/read-file-or "lib/secret_mods/crypto_p256.aln" "")) (from "'combinv (list (vm/ecc-w 1 'invn ") (k (string-find src from 0)))
     (if (fx< k 0) "" (cat (sub src 0 k) "'combinv (list (vm/ecc-w 0 'invn " (sub src (fx+ k (len from)) (len src))))))
 
 ;; Library file path with the one occurrence of from replaced by to.
@@ -392,7 +392,7 @@
 ;; Build the guests side by side, then run every job: (fails . checks).
 (def- suite ((qemu str) (self str) (root str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
   (let* ((mlib (cat root "/mutlib")) (_m (run (list "mkdir" "-p" mlib))) (msrc (p256-vartime))
-         (_w (if (equal msrc "") (error "ct_trace: the nonce inversion program was not found in lib/crypto_p256.aln")
+         (_w (if (equal msrc "") (error "ct_trace: the nonce inversion program was not found in lib/secret_mods/crypto_p256.aln")
                (write-file (cat mlib "/crypto_p256.aln") msrc)))
          ;; Decoders that take the path for output over the size limit: the bad character must not show there either.
          (llib (cat root "/limlib")) (_l (run (list "mkdir" "-p" llib)))

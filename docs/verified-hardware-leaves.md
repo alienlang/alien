@@ -115,7 +115,7 @@ It provides reusable conditional refinement and dispatch laws that future and re
     separation or reporting `[SKIP]` if absent; plus `--call digests-quick` 328 lengths and
     `--call aes-modes` bit-exact across all 4 tiers)
 - **`crypto-cbc-stream`** (bit-exact):
-  - **Ref:** [`lib/crypto_stream.aln`](../lib/crypto_stream.aln), `lib/crypto_aes_ct.aln`, [`src/air/rt/xa_air_rt_w1_data_sha1.aln`](../src/air/rt/xa_air_rt_w1_data_sha1.aln)
+  - **Ref:** [`lib/secret_mods/crypto_stream.aln`](../lib/secret_mods/crypto_stream.aln), `lib/crypto_aes_ct.aln`, [`src/air/rt/xa_air_rt_w1_data_sha1.aln`](../src/air/rt/xa_air_rt_w1_data_sha1.aln)
   - **Fast:** [`src/be/x64/xa_be_x64.aln`](../src/be/x64/xa_be_x64.aln), `src/comp/xa_comp_aead_a64.aln`
   - **Probe / Switch:** `rt_aead_hw_probe` (`ALIEN_NO_HW_AEAD={unset,1}`)
   - **Domain Lean Proofs:** `AesCtExtractedProof.lean` (via `make verify-crypto`)
@@ -133,7 +133,7 @@ It provides reusable conditional refinement and dispatch laws that future and re
   - **Domain Lean Proofs:** None yet (covered by live 3-tier parity, OpenSSL differential testing, and MIR `--ct-leaf`/`--ct-check` under `make verify-crypto`)
   - **Live Harness Check:** [`tests/crypto/sha512_hw_parity_test.aln`](../tests/crypto/sha512_hw_parity_test.aln) (`hw-auto` == `=2` BMI2 == `=1` portable, 4,101 lengths)
 - **`crypto-ecc-25519-p256`** (bit-exact):
-  - **Ref:** [`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln), [`lib/crypto_scalar25519.aln`](../lib/crypto_scalar25519.aln), [`lib/crypto_p256.aln`](../lib/crypto_p256.aln), [`lib/crypto_xeddsa.aln`](../lib/crypto_xeddsa.aln)
+  - **Ref:** [`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln), [`lib/crypto_scalar25519.aln`](../lib/crypto_scalar25519.aln), [`lib/secret_mods/crypto_p256.aln`](../lib/secret_mods/crypto_p256.aln), [`lib/secret_mods/crypto_xeddsa.aln`](../lib/secret_mods/crypto_xeddsa.aln)
   - **Fast:** `src/xa_comp_aead_x64.aln`, `src/comp/xa_comp_aead_a64.aln` (X25519 ladder only), `src/air/rt/xa_air_rt_w1_data_aead.aln`
   - **Probe / Switch:** `rt_ecc_hw_probe` (`ALIEN_NO_HW_ECC={unset,1}`)
   - **Domain Lean Proofs:** `Field25519ExtractedProof.lean`, `Scalar25519ExtractedProof.lean`, `P256ExtractedProof.lean` (via `make verify-crypto`)

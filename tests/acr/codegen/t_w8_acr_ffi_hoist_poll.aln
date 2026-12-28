@@ -2,7 +2,7 @@
 ;;; At -O2 LICM and FFI loop versioning hoist the raw foreign pointer of `ffi-read-u8` / `ffi-write-u8` out of a
 ;;; counted loop. The ACR pass then puts a preemption poll (a GC safepoint) at every loop header, so it must
 ;;; rematerialize the pointer inside the loop (AIR rule P1) instead of failing AIR verification. Exercises module
-;;; and top-level scan, reduce and store loops (lib/crypto_secret.aln shape) across O1/O2 and W=1/W=4, with
+;;; and top-level scan, reduce and store loops (lib/secret_mods/crypto_secret.aln shape) across O1/O2 and W=1/W=4, with
 ;;; allocation-heavy actors forcing preemption and GC while the loops run.
 ;;; Run: alien --acr -O2 --strict-types --lib-dir lib --file tests/acr/codegen/t_w8_acr_ffi_hoist_poll.aln
 
@@ -78,7 +78,7 @@
       (spawn (lambda () (churn 200000 nil)) nil)
       (spawn-all self k (fx+ i 1)))))
 
-;; SecretBuf scans from lib/crypto_secret.aln (module loops with hoisted foreign pointers).
+;; SecretBuf scans from lib/secret_mods/crypto_secret.aln (module loops with hoisted foreign pointers).
 (def- test-secretbuf () -> bool (!ffi !fs-ro)
   (let* ((s (cs/secret-new 4096))
          (z (cs/secret-all-zero-p s))

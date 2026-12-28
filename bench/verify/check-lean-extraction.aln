@@ -104,7 +104,7 @@
       "./bench/verify/crypto/check-mldsa-extraction.aln --generate")
     (script-entry "crypto-p256" "bench/verify/crypto/check-p256-extraction.aln" (list "--check")
       (list "bench/verify/crypto/P256Extracted.lean")
-      (list "lib/crypto_p256.aln")
+      (list "lib/secret_mods/crypto_p256.aln")
       (list "bench/verify/crypto/P256ExtractedProof.lean")
       "./bench/verify/crypto/check-p256-extraction.aln --generate")
     (rv-entry "crypto-tls-quic" "TlsQuicKeyScheduleExtracted"
@@ -124,13 +124,13 @@
       "make crypto-extract")
     (rv-entry "crypto-noise" "NoiseExtracted"
       "bench/verify/crypto/NoiseExtracted.lean"
-      (list "bench/verify/crypto/check-noise-extraction.aln" "lib/noise.aln")
+      (list "bench/verify/crypto/check-noise-extraction.aln" "lib/secret_mods/noise.aln")
       (list "bench/verify/crypto/NoiseExtractedProof.lean")
       "make crypto-extract")
     (rv-entry "crypto-slhdsa" "SlhDsaExtracted"
       "bench/verify/crypto/SlhDsaExtracted.lean"
       (list "bench/verify/crypto/check-slhdsa-extraction.aln"
-            "lib/crypto_slhdsa_hash.aln" "lib/crypto_slhdsa.aln" "lib/crypto_slhdsa_internal.aln")
+            "lib/secret_mods/crypto_slhdsa_hash.aln" "lib/secret_mods/crypto_slhdsa.aln" "lib/secret_mods/crypto_slhdsa_internal.aln")
       (list "bench/verify/crypto/SlhDsaExtractedProof.lean")
       "make crypto-extract")
     (rv-entry "crypto-asn1-der" "Asn1DerExtracted"

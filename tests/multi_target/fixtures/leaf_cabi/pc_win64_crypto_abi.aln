@@ -1,7 +1,7 @@
 ;;; tests/multi_target/fixtures/leaf_cabi/pc_win64_crypto_abi.aln
 ;;; Windows x64 calling-convention checks for the crypto code. win64_crypto_tls_parity_test.aln appends this file to
 ;;; pc_win64_crypto_parity.aln, builds the result for Windows only, and links it with a library built from
-;;; lib/crypto_cabi.aln whose functions it exports.
+;;; lib/secret_mods/crypto_cabi.aln whose functions it exports.
 ;;; Usage: <program> -- vectors | random | abi | faults
 ;;; `abi` calls the checks of the other file and the C interface of the library through machine code that fills every
 ;;; nonvolatile register (rbx, rbp, rdi, rsi, r12 to r15, and all of xmm6 to xmm15) and compares them after the call. It

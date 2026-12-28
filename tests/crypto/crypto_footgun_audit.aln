@@ -20,6 +20,7 @@
 (import ct :as ct)
 (import str :as s)
 (import sh :as sh)
+(import devtools.mod_path :as mp)
 
 ;; --- The files that rules are about ---
 
@@ -30,19 +31,20 @@
 (def- path-table () -> any
   '(("security" (prefix "lib/acr_") (prefix "lib/web/") (prefix "lib/mvc/") (prefix "lib/db/")
      (prefix "lib/db_mobile/") (prefix "lib/dw/") (prefix "lib/browser/") (prefix "lib/privacy/") (prefix "lib/os")
-     (prefix "lib/crypto") (exact "lib/ml/serve_mods/serve_gpu.aln") (exact "lib/net_mods/websocket.aln")
+     (prefix "lib/crypto") (prefix "lib/secret_mods/crypto_") (exact "lib/ml/serve_mods/serve_gpu.aln") (exact "lib/net_mods/websocket.aln")
      (exact "lib/touch/host_mods/dev_server.aln"))
-    ("secret-crypto" (exact "lib/ct.aln") (exact "lib/crypto.aln") (exact "lib/argon2.aln") (exact "lib/noise.aln")
+    ("secret-crypto" (exact "lib/ct.aln") (exact "lib/crypto.aln") (exact "lib/argon2.aln") (exact "lib/secret_mods/noise.aln")
      (exact "lib/age.aln") (exact "lib/bech32.aln") (exact "lib/acr_tls_crypto.aln") (prefix "lib/crypto_")
-     (prefix "lib/noise_") (later-prefix "lib/age_") (later-prefix "lib/age/"))
+     (prefix "lib/secret_mods/crypto_") (prefix "lib/secret_mods/noise_") (later-prefix "lib/noise_") (later-prefix "lib/age_") (later-prefix "lib/age/"))
     ("crypto-family" (exact "lib/ct.aln") (exact "lib/crypto.aln") (exact "lib/asn1.aln") (exact "lib/argon2.aln")
-     (exact "lib/noise.aln") (exact "lib/age.aln") (exact "lib/webauth.aln") (exact "lib/x509.aln")
+     (exact "lib/secret_mods/noise.aln") (exact "lib/age.aln") (exact "lib/secret_mods/webauth.aln") (exact "lib/x509.aln")
      (exact "lib/pem.aln") (exact "lib/bech32.aln") (prefix "lib/crypto_") (prefix "lib/x509_")
-     (prefix "lib/webauth_") (prefix "lib/asn1_") (prefix "lib/noise_") (later-prefix "lib/age_")
+     (prefix "lib/secret_mods/crypto_") (prefix "lib/secret_mods/webauth_") (later-prefix "lib/webauth_") (prefix "lib/asn1_")
+     (prefix "lib/secret_mods/noise_") (later-prefix "lib/noise_") (later-prefix "lib/age_")
      (later-prefix "lib/age/"))
-    ("crypto-with-effects" (exact "lib/crypto_secret.aln") (exact "lib/crypto_slhdsa_secret.aln")
-     (exact "lib/crypto_cabi.aln"))
-    ("jose" (prefix "lib/webauth") (part "/jwt") (part "/oidc") (part "/auth.") (later-part "/jose")
+    ("crypto-with-effects" (exact "lib/secret_mods/crypto_secret.aln") (exact "lib/secret_mods/crypto_slhdsa_secret.aln")
+     (exact "lib/secret_mods/crypto_cabi.aln"))
+    ("jose" (prefix "lib/secret_mods/webauth") (later-prefix "lib/webauth") (part "/jwt") (part "/oidc") (part "/auth.") (later-part "/jose")
      (later-part "/oauth"))
     ("tls-or-quic" (part "tls") (part "quic"))
     ("git-hashes" (exact "lib/git/git_obj.aln") (exact "lib/git/git_index.aln") (exact "lib/git/git_pack.aln"))
@@ -69,9 +71,9 @@
     ("crypto-hash" (exact "lib/crypto_hash.aln"))
     ("crypto-mldsa" (exact "lib/crypto_mldsa.aln"))
     ("crypto-mlkem" (exact "lib/crypto_mlkem.aln"))
-    ("crypto-p256" (exact "lib/crypto_p256.aln"))
+    ("crypto-p256" (exact "lib/secret_mods/crypto_p256.aln"))
     ("crypto-safe" (exact "lib/crypto_safe.aln"))
-    ("crypto-slhdsa" (exact "lib/crypto_slhdsa.aln"))
+    ("crypto-slhdsa" (exact "lib/secret_mods/crypto_slhdsa.aln"))
     ("crypto-wl" (exact "lib/crypto_wl.aln"))
     ("embed-wasm" (exact "lib/db/embed_mods/embed_wasm.aln"))
     ("flac-frame" (exact "lib/sound_mods/flac_frame.aln"))
@@ -99,7 +101,7 @@
     ("touch-app" (exact "lib/touch/runtime_mods/app.aln"))
     ("ui-hw-sm" (exact "lib/os/ui_hw_sm.aln"))
     ("vault-store-v2" (exact "lib/os/vault_mods/vault_store_v2.aln"))
-    ("webauth" (exact "lib/webauth.aln"))
+    ("webauth" (exact "lib/secret_mods/webauth.aln"))
     ("webhook-core" (exact "lib/web/webhook_core.aln"))
     ("websocket" (exact "lib/net_mods/websocket.aln"))
     ("wm" (exact "lib/os/wm.aln"))
@@ -1118,7 +1120,7 @@
          (and (equal fnm "ws-accept-key") (equal n "ws-sha1"))))
     ((in? p "websocket") (and (equal fnm "ws-accept-key") (equal n "sha1-pair")))
     ((in? p "net-ws") (and (equal fnm "os-net-ws-compute-accept") (equal n "sha1")))
-    ;; RFC 4226 / RFC 6238 HMAC-SHA1 OTP (PRF security, >= 128-bit key enforced in lib/webauth.aln).
+    ;; RFC 4226 / RFC 6238 HMAC-SHA1 OTP (PRF security, >= 128-bit key enforced in lib/secret_mods/webauth.aln).
     ((member n '("hotp-sha1" "totp-sha1" "totp-verify-sha1")) t)
     ((in? p "webauth")
      (and (member fnm '("hotp-sha1" "totp-sha1" "totp-verify-sha1")) (equal n "bytes-hmac-sha1")))
@@ -1870,11 +1872,11 @@
                 "shutdown-route: non-ct-compare (equal)")
          (equal (scan tls "(def acr-tls-connect-opts (opts) (get-or opts 'insecure-skip-verify \"true\"))") "tls-default")
          (equal (scan "lib/crypto_hash.aln" "(def leak () -> str !fs-ro (read-file path))") "pure-module-effect")
-         (equal (scan "lib/crypto_slhdsa_hash.aln" "(def leak () -> str !io (print \"x\"))") "pure-module-effect")
-         (equal (scan "lib/crypto_slhdsa_internal.aln" "(def leak () -> str !ffi (ffi-zeroize! 0 0))") "pure-module-effect")
-         (equal (scan "lib/crypto_slhdsa.aln" "(def leak () -> str !fs-ro (read-file path))") "pure-module-effect")
+         (equal (scan "lib/secret_mods/crypto_slhdsa_hash.aln" "(def leak () -> str !io (print \"x\"))") "pure-module-effect")
+         (equal (scan "lib/secret_mods/crypto_slhdsa_internal.aln" "(def leak () -> str !ffi (ffi-zeroize! 0 0))") "pure-module-effect")
+         (equal (scan "lib/secret_mods/crypto_slhdsa.aln" "(def leak () -> str !fs-ro (read-file path))") "pure-module-effect")
          (equal (scan "lib/web/auth.aln" "(import crypto_slhdsa_internal :as bad)") "slhdsa-internal-import")
-         (null (scan "lib/crypto_slhdsa.aln" "(import crypto_slhdsa_internal :as core)"))
+         (null (scan "lib/secret_mods/crypto_slhdsa.aln" "(import crypto_slhdsa_internal :as core)"))
          (equal (scan auth "(let* ((a (hmac-sha256 secret msg)) (b (trim-ows a))) (= b got))") "<top>: non-ct-compare (=)")
          (equal (scan auth "(let* ((a (hmac-sha256 secret msg)) (ok (= a got))) ok)") "<top>: non-ct-compare (=)")
          (equal (scan auth "(let (((salt str) (hex (sys-wall-seconds)))) salt)") "<top>: clock-rng (salt)")
@@ -1895,7 +1897,7 @@
          (equal (scan "lib/x509_verify.aln"
                   "(def verifyopts-with-trust-alien-rt (o v) (make-verifyopts (verifyopts-max-bytes o) (verifyopts-require-guard o) (verifyopts-allow-unguarded-cycles o) (verifyopts-allow-guarded-cycles o) (verifyopts-allow-external-calls o) (verifyopts-allow-indirect o) (verifyopts-allow-runtime-unwind o) (verifyopts-entry o) v))")
                 "verifyopts-with-trust-alien-rt: sha1-default (make-verifyopts)")
-         (equal (scan "lib/noise_core.aln" "(def leak () (read-file path))") "pure-module-effect")
+         (equal (scan "lib/secret_mods/noise_core.aln" "(def leak () (read-file path))") "pure-module-effect")
          (equal (scan auth "(def broken (") "reader-error")
          (equal (scan auth "(bytes-span-eq hmac-tag 0 got)") "<top>: non-ct-compare (bytes-span-eq)")
          (equal (scan auth "(!= expected-mac got)") "<top>: non-ct-compare (!=)")
@@ -1947,7 +1949,7 @@
   (cond
     ((null files) (cons i (bytes-concat acc)))
     ((not (pure-module-p (src-of (car files)))) (imports (cdr files) i acc))
-    (t (let* ((p (car files)) (m (s/replace-all (sub p 4 (fx- (len p) 4)) "/" ".")))
+    (t (let* ((p (mp/flat-path (car files))) (m (s/replace-all (sub p 4 (fx- (len p) 4)) "/" ".")))
          (imports (cdr files) (fx+ i 1)
            (cons (cat "(import " (format-sexp (sym m)) " :as m" (str i) ")\n") acc))))))
 
@@ -2073,19 +2075,19 @@
       (sc "r1-kw-unwrap-rev" "lib/crypto_wl.aln"
           "(def- kw-unwrap-loop (a-hi a-lo) (if (fx= 0 (fxxor (fxxor a-hi 2795939494) (fxxor a-lo 2795939494))) 1 0))"
           "kw-unwrap-loop: ct-mask-xor-fold (fx=)")
-      (sc "r1-mid30-not-ff" "lib/crypto_xeddsa.aln"
+      (sc "r1-mid30-not-ff" "lib/secret_mods/crypto_xeddsa.aln"
           "(def- mid30-not-ff (u i diff) (mid30-not-ff u (fx+ i 1) (fxxor diff (fxxor (byte u i) 255))))"
           "mid30-not-ff: ct-mask-xor-fold (fxxor)")
-      (sc "r1-pkcs7-scan-ct" "lib/crypto_stream.aln"
+      (sc "r1-pkcs7-scan-ct" "lib/secret_mods/crypto_stream.aln"
           "(def- pkcs7-scan-ct (padded base pad i acc) (let ((in-pad 1) (diff (fxxor (byte padded i) pad))) (pkcs7-scan-ct padded base pad (fx+ i 1) (fxxor acc (fxand in-pad diff)))))"
           "pkcs7-scan-ct: ct-mask-xor-fold (fxxor)")
       (sc "r1-variadic-fxxor" c
           "(def- ct-tag16-eq (a b c d) (let ((d0 (fxxor a b))) (fxxor c d d0)))"
           "ct-tag16-eq: ct-mask-xor-fold (fxxor)")
-      (sc "r1-r-zero-s-zero" "lib/crypto_p256.aln"
+      (sc "r1-r-zero-s-zero" "lib/secret_mods/crypto_p256.aln"
           "(def- sign-finish (r-zero s-zero) (fx= (fxxor r-zero s-zero) -1))"
           "sign-finish: ct-mask-xor-fold (fxxor)")
-      (sc "r1-funcall-ct-zero-mask" "lib/crypto_p256.aln"
+      (sc "r1-funcall-ct-zero-mask" "lib/secret_mods/crypto_p256.aln"
           "(def- check-rs (a b c d) (fxxor (funcall ct-zero-mask a b) (funcall ct-zero-mask c d)))"
           "check-rs: ct-mask-xor-fold (fxxor)")
       (sc "r1-ok-ct-eq-byte-raw-d" c
@@ -2310,7 +2312,7 @@
   (let ((c "lib/crypto.aln") (auth "lib/web/auth.aln"))
     (list
       ;; M1: Local alias of CT mask producer across mixed funcall/apply.
-      (sc "r2-ct-mask-alias-mixed" "lib/crypto_p256.aln"
+      (sc "r2-ct-mask-alias-mixed" "lib/secret_mods/crypto_p256.aln"
           "(def- check-alias (a b c d) (let ((producer ct-zero-mask)) (fxxor (funcall producer a b) (apply producer (list c d)))))"
           "check-alias: ct-mask-xor-fold (fxxor)")
       ;; M2: LUT macro exemption bound to exact defmacro form (rejects list/cons quote and plain def).
@@ -2634,7 +2636,7 @@
 
 ;; Negative and positive self-tests for Rule 1: fxxor mask-fold footgun (ct-tag16-eq, sign-finish, ct-zero-mask).
 (def- v2-ct-xor-cases () -> (list SelfCase)
-  (let ((c "lib/crypto.aln") (p256 "lib/crypto_p256.aln"))
+  (let ((c "lib/crypto.aln") (p256 "lib/secret_mods/crypto_p256.aln"))
     (list
       ;; Negative cases: synthetic vulnerable code MUST fire ct-mask-xor-fold.
       (sc "ct-xor-tag16-d0-d1" c
@@ -2695,7 +2697,7 @@
 
 ;; Negative and positive self-tests for Rule 2: bytes-byte and 1-byte sub intern-table side channels.
 (def- v2-intern-cases () -> (list SelfCase)
-  (let ((c "lib/crypto.aln") (p256 "lib/crypto_p256.aln") (auth "lib/web/auth.aln"))
+  (let ((c "lib/crypto.aln") (p256 "lib/secret_mods/crypto_p256.aln") (auth "lib/web/auth.aln"))
     (list
       ;; Negative cases: dynamic bytes-byte and 1-byte sub MUST fire.
       (sc "intern-bytes-byte-p256" p256

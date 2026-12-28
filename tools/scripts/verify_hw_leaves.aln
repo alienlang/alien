@@ -106,7 +106,7 @@
       "tests/crypto/hw_aead_v2_test.aln" "bit-exact" "make verify-crypto")
     (make-LeafFamily
       "crypto-cbc-stream" "crypto"
-      (list "lib/crypto_stream.aln" "lib/crypto_aes_ct.aln" "src/air/rt/xa_air_rt_w1_data_sha1.aln")
+      (list "lib/secret_mods/crypto_stream.aln" "lib/crypto_aes_ct.aln" "src/air/rt/xa_air_rt_w1_data_sha1.aln")
       (list "src/be/x64/xa_be_x64.aln" "src/comp/xa_comp_aead_a64.aln")
       "src/xa_comp_aead_x64.aln" "rt_aead_hw_probe"
       (list "bench/verify/crypto/AesCtExtractedProof.lean")
@@ -128,7 +128,7 @@
     (make-LeafFamily
       "crypto-ecc-25519-p256" "crypto"
       (list "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln"
-            "lib/crypto_p256.aln" "lib/crypto_xeddsa.aln")
+            "lib/secret_mods/crypto_p256.aln" "lib/secret_mods/crypto_xeddsa.aln")
       (list "src/xa_comp_aead_x64.aln" "src/comp/xa_comp_aead_a64.aln" "src/air/rt/xa_air_rt_w1_data_aead.aln")
       "src/xa_comp_aead_x64.aln" "rt_ecc_hw_probe"
       (list "bench/verify/crypto/Field25519ExtractedProof.lean"

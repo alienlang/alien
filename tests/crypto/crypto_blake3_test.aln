@@ -1,4 +1,4 @@
-;;; tests/crypto/crypto_blake3_test.aln -- Unit, official KAT, streaming, XOF seek, and O(1) live-state tests for lib/crypto_blake3.aln
+;;; tests/crypto/crypto_blake3_test.aln -- Unit, official KAT, streaming, XOF seek, and O(1) live-state tests for lib/secret_mods/crypto_blake3.aln
 
 (import crypto :as c)
 (import crypto_blake3 :as b3)

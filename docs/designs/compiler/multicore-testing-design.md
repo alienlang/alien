@@ -510,7 +510,7 @@ Target modules: [`lib/dw/exec_par.aln`](../../../lib/dw/exec_par.aln),
   callback thread-safety under `tests/audio_rt/`.
 - **Crypto (Read-Only Functional and Lifecycle Verification):** independent known-answer
   fixtures across `T=8` concurrent threads (`lib/crypto*.aln`), OS-entropy availability checks
-  (`lib/crypto_secret.aln`), and independent single-owner TLS sessions (`lib/acr_tls.aln`
+  (`lib/secret_mods/crypto_secret.aln`), and independent single-owner TLS sessions (`lib/acr_tls.aln`
   per-socket owner epochs) with concurrent teardown. Claims are scoped strictly to observed
   functional correctness and lifecycle isolation (not exhaustive proof of race freedom); any
   defect in `@crypto` modules is reported to the crypto owner without unilateral edits.

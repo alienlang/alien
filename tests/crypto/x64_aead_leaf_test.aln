@@ -229,7 +229,7 @@
 (def- suite ((gcc (? str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (cat dir "/guest.aln")) (exe (cat dir "/guest")) (gs (cat dir "/gs.o")) (r15 (cat dir "/r15.o")) (c (cat dir "/probe.c")) (probe (cat dir "/probe"))
          (lib (lambda ((tc str) (obj str)) -> str
-                (run (list "./build/alien" "-O2" "-g" "--lib" tc "--strict-types" "--strict-c-abi" "--file" "lib/crypto_cabi.aln" "--out-obj" obj)))))
+                (run (list "./build/alien" "-O2" "-g" "--lib" tc "--strict-types" "--strict-c-abi" "--file" "lib/secret_mods/crypto_cabi.aln" "--out-obj" obj)))))
     (write-file src (guest-src))
     (run (list "./build/alien" "-O2" "-g" "--file" src "--bin" exe))
     (let ((want (level exe "1")))

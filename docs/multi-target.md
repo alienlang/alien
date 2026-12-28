@@ -652,7 +652,7 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
 - **`(ffi-secret-alloc n)`:**
   - **Signature:** `i64 -> int`
   - **Cap:** `!ffi`
-  - **Behavior:** Page-aligned anonymous mapping outside the GC heap (`0 < n <= 256 MiB`, freed via `ffi-free-buf`), with best-effort Linux `MADV_DONTDUMP`/`MADV_WIPEONFORK`. Negative `n` maps `-n` bytes and tries `mlock(2)` (status stored in the first 8 bytes). Backs `SecretBuf` in [`lib/crypto_secret.aln`](../lib/crypto_secret.aln).
+  - **Behavior:** Page-aligned anonymous mapping outside the GC heap (`0 < n <= 256 MiB`, freed via `ffi-free-buf`), with best-effort Linux `MADV_DONTDUMP`/`MADV_WIPEONFORK`. Negative `n` maps `-n` bytes and tries `mlock(2)` (status stored in the first 8 bytes). Backs `SecretBuf` in [`lib/secret_mods/crypto_secret.aln`](../lib/secret_mods/crypto_secret.aln).
 - **`(ffi-zeroize! ptr n)`:**
   - **Signature:** `int i64 -> i64`
   - **Cap:** `!ffi`
@@ -661,14 +661,14 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
   - **Signature:** 12 `int` arguments (AEAD), 4/6 `int` arguments (SHA-256 / HMAC-SHA256 / ChaCha20 QUIC HP mask), 7 `int` arguments (`ffi-chacha20-block`), or 9 `int` arguments (`ffi-chacha20-xor`) `-> i64` (tagged fixnum subtype of `int`, exported in C as `int64_t`)
   - **Cap:** `!ffi`
   - **Behavior:** Zero-copy borrowed-buffer cryptographic operations packaged for C callers in
-    [`lib/crypto_cabi.aln`](../lib/crypto_cabi.aln) with companion header
+    [`lib/secret_mods/crypto_cabi.aln`](../lib/secret_mods/crypto_cabi.aln) with companion header
     [`lib/crypto_cabi.h`](../lib/crypto_cabi.h). Direct `(c-ptr, i64)` forwarder `export-c` wrappers compile
     to TC-free leaf fast paths (`alien_*` -> `xa_lf_fast_alien_*` -> `rt_zc_*`, with `.note.alien.leaf`
     metadata and `-g` DWARF CFI) on x86-64 SysV (`--lib-tc=gs` and `--lib-tc=r15`, Linux/Android) and
     AArch64 (Linux, Android, Apple Darwin/iOS); Windows x64 (`x86-64-pc-windows-msvc`) and `wasm32` fall
     back cleanly through their general export trampolines (with live linear-memory span bounds checks on
     `wasm32`). Full contract:
-    [`docs/cryptography.md#8-zero-copy-c-abi-static-library-libcrypto_cabialn`](cryptography.md#8-zero-copy-c-abi-static-library-libcrypto_cabialn).
+    [`docs/cryptography.md#8-zero-copy-c-abi-static-library-libsecret_modscrypto_cabialn`](cryptography.md#8-zero-copy-c-abi-static-library-libsecret_modscrypto_cabialn).
 - **`(ffi-find-json-special ptr start end)`:**
   - **Signature:** `int i64 i64 -> i64`
   - **Cap:** `!ffi`
@@ -1029,7 +1029,7 @@ alien-fmt.exe -i script.aln
 
 **What is refused:**
 
-- **Some macros.** The compiler evaluates macros in a bounded interpreter of its own and hands the rest to an in-process sandbox, which Windows does not have. The native compiler stops with `this program uses a macro that the native Windows compiler cannot evaluate`. This affects 336 of the 2,050 library modules. The largest groups import [`crypto_p256`](../lib/crypto_p256.aln) (144), [`html5_ent`](../lib/document_mods/html5_ent.aln) (54) or [`zstd_fse`](../lib/compressors_mods/zstd_fse.aln) (43), directly or not. Cross-compile those programs.
+- **Some macros.** The compiler evaluates macros in a bounded interpreter of its own and hands the rest to an in-process sandbox, which Windows does not have. The native compiler stops with `this program uses a macro that the native Windows compiler cannot evaluate`. This affects 336 of the 2,050 library modules. The largest groups import [`crypto_p256`](../lib/secret_mods/crypto_p256.aln) (144), [`html5_ent`](../lib/document_mods/html5_ent.aln) (54) or [`zstd_fse`](../lib/compressors_mods/zstd_fse.aln) (43), directly or not. Cross-compile those programs.
 - **Everything else outside the option list above:** libraries, other targets, `-O0`, `-Os`, debug information, `--caps`, the compile cache and daemon, and the formatter self-test.
 
 **How the build stays in step:** [`prepare_windows_host.aln`](../tools/scripts/prepare_windows_host.aln) adapts copies of the shared sources. The Windows files name each shared definition that they replace or rely on, with a digest of its text unless the replacement only raises an error. When such a definition is renamed, edited or defined a second time, in any spelling that the compiler accepts, the build stops and names it. Compare the two versions, then copy the new digest. Edits tagged `TEMPORARY(win64-readdir)` and `TEMPORARY(win64-pool)` stand in for runtime features and go away with them.

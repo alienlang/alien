@@ -2488,7 +2488,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
       reproduced via [`run_wl_crypto_bench.aln`](../bench/alien_os/run_wl_crypto_bench.aln), **8/8
       single-call SHA-256 byte-exact output digest parity** across all 5 ABBA rounds, **64/64**
       [`lib/crypto_wl.aln`](../lib/crypto_wl.aln) + **52/52**
-      [`lib/crypto_wl_ecc.aln`](../lib/crypto_wl_ecc.aln) dual-ISA `--ct-check-all` PASS, faster on **6/6**
+      [`lib/secret_mods/crypto_wl_ecc.aln`](../lib/secret_mods/crypto_wl_ecc.aln) dual-ISA `--ct-check-all` PASS, faster on **6/6**
       vs maximally pre-bound OpenSSL 3.5.9 and on **2/2** (SAE) vs our own code on OpenSSL's big-number functions):
       - `AES-128-CMAC` (64 B, pre-bound subkeys): **0.13 us** vs OpenSSL `0.14 us` (**1.08x faster**).
       - `AES-128-CCM*` (128 B seal+open, fused single-expand AES-NI CBC-MAC+CTR32BE + branchless CT output mask): **0.58 us** vs OpenSSL `0.69 us` (**1.19x faster**).

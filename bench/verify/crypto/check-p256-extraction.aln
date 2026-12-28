@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Regenerate or compare the alien-lean extraction of the P-256 field and scalar core of lib/crypto_p256.aln.
+;;; Regenerate or compare the alien-lean extraction of the P-256 field and scalar core of lib/secret_mods/crypto_p256.aln.
 ;;; The listed declaration blocks are sliced verbatim from the unchanged production module (the rest of the module
 ;;; builds strings and point tables the extractor does not model), macro-expanded by build/alien and extracted by
 ;;; build/alien-lean; the result must equal bench/verify/crypto/P256Extracted.lean byte for byte. The same slice,
@@ -53,7 +53,7 @@
 
 ;; Slice the module, expand its macros with build/alien, extract with build/alien-lean, then compare.
 (def- extract ((alien str) (lean str) (dir str) (update bool)) -> i64 (!io !fs !exec !try)
-  (let* ((src (sh/read-file-or "lib/crypto_p256.aln" ""))
+  (let* ((src (sh/read-file-or "lib/secret_mods/crypto_p256.aln" ""))
          (slice (blocks (s/split-lines src) (source-heads) nil nil))
          (input (sh/path-join dir "P256Extracted.slice.aln"))
          (expanded (sh/path-join dir "P256Extracted.expanded.aln"))

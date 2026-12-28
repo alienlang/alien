@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_crypto_wl_test.aln -- Official RFC/NIST/Bluetooth SIG/IEEE/OpenSSL vector suite for C-WL1..C-WL6.
-;;; Verifies lib/crypto_wl.aln and lib/crypto_wl_ecc.aln against RFC 4493, Bluetooth Core 5.4 Appendix D,
+;;; Verifies lib/crypto_wl.aln and lib/secret_mods/crypto_wl_ecc.aln against RFC 4493, Bluetooth Core 5.4 Appendix D,
 ;;; RFC 3610, RFC 3394, RFC 4231, RFC 9380 SSWU, IEEE 802.11 SAE-H2E/KDF, and OpenSSL P-256/P-384 ECDH.
 
 (import result :as res)
@@ -1448,7 +1448,7 @@
     (cat (bytes-byte (byte h 2)) (bytes-byte (byte h 1)) (bytes-byte (byte h 0))
          (bytes-byte (byte prand3 2)) (bytes-byte (byte prand3 1)) (bytes-byte (byte prand3 0)))))
 
-;; Group 14: Hostile-input & boundary matrix for lib/crypto_wl.aln and lib/crypto_wl_ecc.aln.
+;; Group 14: Hostile-input & boundary matrix for lib/crypto_wl.aln and lib/secret_mods/crypto_wl_ecc.aln.
 (def- test-wl-and-ecc-hostile () -> bool !io
   (let* ((k16 (mk-rep 1 16)) (k32 (mk-rep 2 32)) (b32 (mk-rep 3 32)) (b48 (mk-rep 4 48))
          (a7 (mk-rep 5 7)) (io3 (mk-rep 6 3)) (n12 (mk-rep 7 12))
