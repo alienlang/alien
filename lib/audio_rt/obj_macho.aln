@@ -1,22 +1,8 @@
-;;; audio_rt.obj_macho -- freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`) writer for macOS 11+,
-;;; iOS 12+, and iOS 14+ Simulator (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.5, 6.6, and 7.4; TOUCH-WAVE3 B.2/B.5).
-;;; Pure (--caps none --strict-types).
-;;; Canonical structure (4 load commands, 2 sections, zero unwind, zero undefined symbols):
-;;; - Header: `CPU_TYPE_ARM64` (`0x0100000C`), `CPU_SUBTYPE_ARM64_ALL` (`0`, never `arm64e`), `MH_OBJECT` (`1`),
-;;;   flags = `MH_SUBSECTIONS_VIA_SYMBOLS` (`0x2000`).
-;;; - Load commands: (1) `LC_SEGMENT_64` containing `__TEXT,__text` (`align=2`) and `__TEXT,__const`
-;;;   (`align=log2(const-align) >= 4`), (2) `LC_BUILD_VERSION` (default platform 1 macOS 11.0, 2 iOS 12.0,
-;;;   or 7 iOS Sim 14.0, configurable via `emit-macho64-reloc-minos`; `sdk=0`, `ntools=0`),
-;;;   (3) `LC_SYMTAB`, (4) `LC_DYSYMTAB` (`nundefsym=0`).
-;;; - Symbol/atom discipline under `MH_SUBSECTIONS_VIA_SYMBOLS`: every `__TEXT,__text` symbol must be an exported
-;;;   top-level ABI entry (no interior local labels), every symbol has positive non-overlapping size within its
-;;;   section, any non-empty symbolized section anchors offset 0, and `PAGE21`/`PAGEOFF12` pairs must be adjacent
-;;;   within the same atom. Full decoded CFG / cross-atom-branch & allowlist audits land in Wave 3 Slice 3 (`a64_audit`).
-;;; - Symbols: printable ASCII C `_` prefix; locals (`N_SECT = 0x0E`) first, then lexicographically sorted exported
-;;;   ABI entries (`N_SECT | N_EXT | N_PEXT = 0x1F`); string table padded to 8 bytes (matching Apple Clang/LLVM).
-;;; - Relocations: descending `r_address` order, closed adjacent pair `ARM64_RELOC_PAGE21` (`3`, pcrel=1) and
-;;;   `ARM64_RELOC_PAGEOFF12` (`4`, pcrel=0), `r_extern=1`, `r_length=2`, zero addend, no `x18`/`x31`.
-;;; - Enforces `a64-text-forbidden-err` (`svc`/`hvc`/`smc`/`brk`/`hlt`/`udf`/`fmin*`/`fmax*`/`frecpe`/`frsqrte`).
+;;; audio_rt.obj_macho -- Freestanding arm64 MH_OBJECT writer for macOS 11+, iOS 12+, and iOS Simulator 14+ (audio DSP design sections 6.5-6.6, 7.4).
+;;; Four commands: LC_SEGMENT_64 (__text and __const), LC_BUILD_VERSION (sdk=0), LC_SYMTAB, and LC_DYSYMTAB (no undefineds).
+;;; MH_SUBSECTIONS_VIA_SYMBOLS requires non-overlapping atoms anchored at zero with no local __text interiors.
+;;; Locals come before sorted private extern ABI entries; string table pads to eight bytes. Relocations are descending,
+;;; external, zero-addend PAGE21/PAGEOFF12 pairs in the same atom. The downstream a64_audit checks decoded control flow.
 (module audio_rt.obj_macho
   (export
     PLAT-MACOS PLAT-IOS PLAT-IOSSIM
@@ -25,6 +11,7 @@
     emit-macho64-reloc emit-macho64-reloc-minos)
 
   (import result :as res)
+  (import macros :only (->))
   (import audio_rt.a64_enc :as enc)
   (import audio_rt.obj_elf :as oe)
   (import audio_rt.obj_common :as oc)
@@ -75,37 +62,26 @@
           (let ((nxt (fx+ (fx* acc 10) (fx- c 48))))
             (if (fx> nxt max-v) -1 (parse-dec-u s (fx+ i 1) end max-v nxt)))))))
 
-  ;; Find next `.` byte in `s[i..n)`, or `n` if none.
+  ;; Find next `.` or the end, using the same bound for both version separators.
   (def- find-dot ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((fx= (byte s i) 46) i)
-      (t (find-dot s (fx+ i 1) n))))
+    (let ((p (bytes-find-byte s i 46))) (if (fx< p 0) n p)))
 
-  ;; Parse `"major.minor"` or `"major.minor.patch"` into a packed Mach-O `minos` word, rejecting malformed strings.
+  ;; Parse an exact major.minor[.patch] with platform wire widths and stable refusal order.
   (def parse-minos ((s str)) -> (res/Result i64 str)
-    (let* ((n (len s))
-           (d1 (find-dot s 0 n)))
-      (if (or (fx<= d1 0) (fx>= d1 (fx- n 1)))
-        (res/Err (cat "invalid --minos version (expected major.minor[.patch]): " s))
-        (let* ((d2 (find-dot s (fx+ d1 1) n))
-               (maj (parse-dec-u s 0 d1 65535 0)))
-          (cond
-            ((fx< maj 0) (res/Err (cat "invalid --minos major version: " s)))
-            ((fx= d2 n)
-             (let ((mn (parse-dec-u s (fx+ d1 1) n 255 0)))
-               (if (fx< mn 0)
-                 (res/Err (cat "invalid --minos minor version: " s))
-                 (res/Ok (encode-minos maj mn 0)))))
-            ((or (fx<= d2 (fx+ d1 1)) (fx>= d2 (fx- n 1)))
+    (let* ((n (len s)) (d1 (find-dot s 0 n)))
+      (cond ((or (fx<= d1 0) (fx>= d1 (fx- n 1)))
              (res/Err (cat "invalid --minos version (expected major.minor[.patch]): " s)))
-            (t
-             (let* ((d3 (find-dot s (fx+ d2 1) n))
-                    (mn (parse-dec-u s (fx+ d1 1) d2 255 0))
-                    (pt (parse-dec-u s (fx+ d2 1) n 255 0)))
-               (if (or (not (fx= d3 n)) (fx< mn 0) (fx< pt 0))
-                 (res/Err (cat "invalid --minos version (expected major.minor[.patch]): " s))
-                 (res/Ok (encode-minos maj mn pt))))))))))
+            (t (let* ((d2 (find-dot s (fx+ d1 1) n)) (maj (parse-dec-u s 0 d1 65535 0))
+                      (patch-p (fx< d2 n)))
+                 (cond ((fx< maj 0) (res/Err (cat "invalid --minos major version: " s)))
+                       ((and patch-p (or (fx<= d2 (fx+ d1 1)) (fx>= d2 (fx- n 1))))
+                        (res/Err (cat "invalid --minos version (expected major.minor[.patch]): " s)))
+                       (t (let ((mn (parse-dec-u s (fx+ d1 1) d2 255 0))
+                                (pt (if patch-p (parse-dec-u s (fx+ d2 1) n 255 0) 0)))
+                            (if (or (fx< mn 0) (fx< pt 0))
+                              (res/Err (cat (if patch-p "invalid --minos version (expected major.minor[.patch]): "
+                                               "invalid --minos minor version: ") s))
+                              (res/Ok (encode-minos maj mn pt)))))))))))
 
   ;; Maximum safe single-object byte budget (32 MiB, well below Mach-O 32-bit offsets and strbuf cap).
   (def- MAX-OBJ-BYTES () -> i64 33554432)
@@ -126,26 +102,18 @@
 
   ;; ---- Validation & deterministic sorting (O(n log n) / O(n) with exact diagnostic parity) ----
 
-  ;; True when any symbol in `syms` belongs to section `sec` and starts at offset `0`.
-  (def- has-sec-anchor0 ((syms (list oe/ObjSym)) (sec i64)) -> bool
-    (cond
-      ((null syms) nil)
-      ((and (fx= (oe/objsym-sec (car syms)) sec) (fx= (oe/objsym-offset (car syms)) 0)) t)
-      (t (has-sec-anchor0 (cdr syms) sec))))
-
-  ;; True when any symbol in `syms` belongs to section `sec`.
-  (def- has-sec-sym ((syms (list oe/ObjSym)) (sec i64)) -> bool
-    (cond
-      ((null syms) nil)
-      ((fx= (oe/objsym-sec (car syms)) sec) t)
-      (t (has-sec-sym (cdr syms) sec))))
+  ;; Find a section symbol, optionally requiring its offset-zero atom anchor.
+  (def- has-sec-sym ((syms (list oe/ObjSym)) (sec i64) (anchor bool)) -> bool
+    (and (not (null syms))
+         (let ((s (car syms))) (or (and (fx= (oe/objsym-sec s) sec) (or (not anchor) (fx= (oe/objsym-offset s) 0)))
+                                  (has-sec-sym (cdr syms) sec anchor)))))
 
   ;; Require offset-0 atom anchor for any non-empty section that defines symbols (prevents anonymous dead-stripped prefix).
   (def- check-anchors ((syms (list oe/ObjSym)) (tlen i64) (rlen i64)) -> (? str)
     (cond
-      ((and (fx> tlen 0) (has-sec-sym syms (oe/SEC-TEXT)) (not (has-sec-anchor0 syms (oe/SEC-TEXT))))
+      ((and (fx> tlen 0) (has-sec-sym syms (oe/SEC-TEXT) nil) (not (has-sec-sym syms (oe/SEC-TEXT) t)))
        "__TEXT,__text requires a symbol at offset 0 under MH_SUBSECTIONS_VIA_SYMBOLS")
-      ((and (fx> rlen 0) (has-sec-sym syms (oe/SEC-RODATA)) (not (has-sec-anchor0 syms (oe/SEC-RODATA))))
+      ((and (fx> rlen 0) (has-sec-sym syms (oe/SEC-RODATA) nil) (not (has-sec-sym syms (oe/SEC-RODATA) t)))
        "__TEXT,__const requires a symbol at offset 0 under MH_SUBSECTIONS_VIA_SYMBOLS")
       (t nil)))
 
@@ -159,93 +127,66 @@
                           (map-put toffs (oe/objsym-offset s) t)
                           toffs)))))
 
-  ;; Tail-recursively prepend reversed relocation prefix `pre` onto `tail`.
-  (def- rev-app-rels ((pre (list oe/ObjReloc)) (tail (list oe/ObjReloc))) -> (list oe/ObjReloc)
-    (if (null pre) tail (rev-app-rels (cdr pre) (cons (car pre) tail))))
+  ;; Share the bottom-up mergesort between relocations and symbols without runtime comparator dispatch.
+  (defmacro define-object-sort (ty le sort singleton pass merge onto rounds)
+    `(progn
+       (def- ,onto ((rev (list ,ty)) (tail (list ,ty))) -> (list ,ty)
+         (if (null rev) tail (,onto (cdr rev) (cons (car rev) tail))))
+       (def- ,merge ((a (list ,ty)) (b (list ,ty)) (acc (list ,ty))) -> (list ,ty)
+         (cond ((null a) (,onto acc b)) ((null b) (,onto acc a))
+               ((,le (car a) (car b)) (,merge (cdr a) b (cons (car a) acc)))
+               (t (,merge a (cdr b) (cons (car b) acc)))))
+       (def- ,singleton ((xs (list ,ty)) (acc (list (list ,ty)))) -> (list (list ,ty))
+         (if (null xs) acc (,singleton (cdr xs) (cons (list (car xs)) acc))))
+       (def- ,pass ((runs (list (list ,ty))) (acc (list (list ,ty)))) -> (list (list ,ty))
+         (cond ((null runs) acc) ((null (cdr runs)) (cons (car runs) acc))
+               (t (,pass (cdr (cdr runs)) (cons (,merge (car runs) (cadr runs) nil) acc)))))
+       (def- ,rounds ((runs (list (list ,ty)))) -> (list ,ty)
+         (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (,rounds (,pass runs nil)))))
+       (def- ,sort ((xs (list ,ty))) -> (list ,ty)
+         (if (or (null xs) (null (cdr xs))) xs (,rounds (,singleton xs nil))))))
 
-  ;; Tail-recursive merge of two descending-offset relocation runs.
-  (def- merge-rels-desc ((a (list oe/ObjReloc)) (b (list oe/ObjReloc)) (acc (list oe/ObjReloc))) -> (list oe/ObjReloc)
-    (cond
-      ((null a) (rev-app-rels acc b))
-      ((null b) (rev-app-rels acc a))
-      ((fx>= (oe/objreloc-offset (car a)) (oe/objreloc-offset (car b)))
-       (merge-rels-desc (cdr a) b (cons (car a) acc)))
-      (t (merge-rels-desc a (cdr b) (cons (car b) acc)))))
+  ;; Mach-O relocation entries are in descending address order after offset validation.
+  (def- rel-before-p ((a oe/ObjReloc) (b oe/ObjReloc)) -> bool
+    (fx>= (oe/objreloc-offset a) (oe/objreloc-offset b)))
 
-  ;; Wrap relocations into singleton runs for O(n log n) bottom-up merge sort.
-  (def- wrap-rel-runs ((xs (list oe/ObjReloc)) (acc (list (list oe/ObjReloc)))) -> (list (list oe/ObjReloc))
-    (if (null xs) acc (wrap-rel-runs (cdr xs) (cons (list (car xs)) acc))))
+  ;; External names sort bytewise, with prefixes before their extensions.
+  (def- name-le-p ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond ((fx>= i na) t) ((fx>= i nb) nil)
+          (t (let ((left (byte a i)) (right (byte b i)))
+               (if (fx= left right) (name-le-p a b (fx+ i 1) na nb) (fx< left right))))))
 
-  ;; Merge adjacent pairs of relocation runs in one pass.
-  (def- merge-pass-rels ((runs (list (list oe/ObjReloc))) (acc (list (list oe/ObjReloc)))) -> (list (list oe/ObjReloc))
-    (cond
-      ((null runs) acc)
-      ((null (cdr runs)) (cons (car runs) acc))
-      (t (merge-pass-rels (cdr (cdr runs))
-                          (cons (merge-rels-desc (car runs) (car (cdr runs)) nil) acc)))))
+  ;; Ordering external symbols determines the symbol indices written to relocations.
+  (def- sym-before-p ((a oe/ObjSym) (b oe/ObjSym)) -> bool
+    (let ((an (oe/objsym-name a)) (bn (oe/objsym-name b))) (name-le-p an bn 0 (len an) (len bn))))
 
-  ;; Iterative O(n log n) merge sort on relocation runs.
-  (def- sort-rel-runs ((runs (list (list oe/ObjReloc)))) -> (list oe/ObjReloc)
-    (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (sort-rel-runs (merge-pass-rels runs nil)))))
+  (define-object-sort oe/ObjReloc rel-before-p merge-sort-rel singleton-rel pass-rel merge-rel onto-rel rounds-rel)
+  (define-object-sort oe/ObjSym sym-before-p sort-sym singleton-sym pass-sym merge-sym onto-sym rounds-sym)
 
-  ;; Sort relocations in deterministic descending `r_address` order (O(n log n), required by Apple ld64).
-  (def- sort-rels-desc ((rels (list oe/ObjReloc)) (_acc (list oe/ObjReloc))) -> (list oe/ObjReloc)
-    (sort-rel-runs (wrap-rel-runs rels nil)))
+  ;; Validated relocations have unique offsets; check if they are already monotone in either direction.
+  (def- ordered-relocs-p ((xs (list oe/ObjReloc)) (desc bool)) -> bool
+    (or (null (cdr xs))
+        (and (equal desc (rel-before-p (car xs) (cadr xs))) (ordered-relocs-p (cdr xs) desc))))
 
-  ;; Lexicographic byte comparison `a <= b` for deterministic symbol sorting (matching Apple ld64/LLVM).
-  (def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
-    (cond
-      ((fx>= i na) t)
-      ((fx>= i nb) nil)
-      ((fx< (byte a i) (byte b i)) t)
-      ((fx> (byte a i) (byte b i)) nil)
-      (t (str-le-loop a b (fx+ i 1) na nb))))
+  ;; Emission-order relocations need at most one reversal; retain the O(n log n) path for arbitrary input.
+  (def- sort-rel ((xs (list oe/ObjReloc))) -> (list oe/ObjReloc)
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((desc (rel-before-p (car xs) (cadr xs))))
+        (if (ordered-relocs-p (cdr xs) desc) (if desc xs (reverse xs)) (merge-sort-rel xs)))))
 
-  ;; Tail-recursively prepend reversed symbol prefix `pre` onto `tail`.
-  (def- rev-app-syms ((pre (list oe/ObjSym)) (tail (list oe/ObjSym))) -> (list oe/ObjSym)
-    (if (null pre) tail (rev-app-syms (cdr pre) (cons (car pre) tail))))
+  ;; Compute string offsets by walking the same underscore-prefixed entries as the symbol table.
+  (def- emit-strtab ((sb !strbuf) (syms (list oe/ObjSym)) (i i64) (indexed bool) (idxs (map str i64)))
+      -> (values str (map str i64))
+    (if (null syms)
+      (let ((end (oc/align-up (strbuf-len sb) 8))) (values (strbuf-to-str (oc/pad-to! sb end)) idxs))
+      (let ((nm (oe/objsym-name (car syms))))
+        (emit-strtab (-> sb (strbuf-push-byte! 95) (strbuf-push-str! nm) (strbuf-push-byte! 0))
+                     (cdr syms) (fx+ i 1) indexed (if indexed (map-put idxs nm i) idxs)))))
 
-  ;; Tail-recursive merge of two ascending-name symbol runs.
-  (def- merge-syms-asc ((a (list oe/ObjSym)) (b (list oe/ObjSym)) (acc (list oe/ObjSym))) -> (list oe/ObjSym)
-    (cond
-      ((null a) (rev-app-syms acc b))
-      ((null b) (rev-app-syms acc a))
-      ((str-le-loop (oe/objsym-name (car a)) (oe/objsym-name (car b))
-                    0 (len (oe/objsym-name (car a))) (len (oe/objsym-name (car b))))
-       (merge-syms-asc (cdr a) b (cons (car a) acc)))
-      (t (merge-syms-asc a (cdr b) (cons (car b) acc)))))
-
-  ;; Wrap symbols into singleton runs for O(n log n) bottom-up merge sort.
-  (def- wrap-sym-runs ((xs (list oe/ObjSym)) (acc (list (list oe/ObjSym)))) -> (list (list oe/ObjSym))
-    (if (null xs) acc (wrap-sym-runs (cdr xs) (cons (list (car xs)) acc))))
-
-  ;; Merge adjacent pairs of symbol runs in one pass.
-  (def- merge-pass-syms ((runs (list (list oe/ObjSym))) (acc (list (list oe/ObjSym)))) -> (list (list oe/ObjSym))
-    (cond
-      ((null runs) acc)
-      ((null (cdr runs)) (cons (car runs) acc))
-      (t (merge-pass-syms (cdr (cdr runs))
-                          (cons (merge-syms-asc (car runs) (car (cdr runs)) nil) acc)))))
-
-  ;; Iterative O(n log n) merge sort on symbol runs.
-  (def- sort-sym-runs ((runs (list (list oe/ObjSym)))) -> (list oe/ObjSym)
-    (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (sort-sym-runs (merge-pass-syms runs nil)))))
-
-  ;; Sort symbol list ascending by name in O(n log n).
-  (def- sort-syms-asc ((syms (list oe/ObjSym)) (_acc (list oe/ObjSym))) -> (list oe/ObjSym)
-    (sort-sym-runs (wrap-sym-runs syms nil)))
-
-  ;; Serialize all `nlist_64` entries (16 bytes each).
-  (def- emit-nlists! ((sb !strbuf) (ordered (list oe/ObjSym)) (offs (map str i64)) (const-vmaddr i64)) -> !strbuf
+  ;; Serialize each nlist_64 (16 bytes); strx advances by the prefixed name and its NUL.
+  (def- emit-nlists! ((sb !strbuf) (ordered (list oe/ObjSym)) (strx i64) (const-vmaddr i64)) -> !strbuf
     (if (null ordered) sb
       (let* ((s (car ordered))
-             (strx (or (map-get offs (oe/objsym-name s)) 0))
              ;; Exported ABI entries: N_SECT (0x0E) | N_EXT (0x01) | N_PEXT (0x10) = 0x1F (31). Constant-table local symbols: N_SECT = 0x0E (14).
              (ntype (if (oe/objsym-exported s) 31 14))
              (nsect (if (fx= (oe/objsym-sec s) (oe/SEC-TEXT)) 1 2))
@@ -254,7 +195,7 @@
                      (fx+ const-vmaddr (oe/objsym-offset s)))))
         (emit-nlists!
           (oc/push-u64! (oc/push-u16! (strbuf-push-byte! (strbuf-push-byte! (oc/push-u32! sb strx) ntype) nsect) 0) nval)
-          (cdr ordered) offs const-vmaddr))))
+          (cdr ordered) (fx+ strx (fx+ (len (oe/objsym-name s)) 2)) const-vmaddr))))
 
   ;; Serialize all 8-byte Mach-O `relocation_info` entries (already sorted descending).
   (def- emit-relocs! ((sb !strbuf) (rels (list oe/ObjReloc)) (idxs (map str i64))) -> !strbuf
@@ -272,27 +213,16 @@
   ;; Serialize one 80-byte `section_64`.
   (def- push-sect64! ((sb !strbuf) (sectname str) (segname str) (addr i64) (sz i64)
                       (off i64) (al-log2 i64) (reloff i64) (nreloc i64) (flags i64)) -> !strbuf
-    (oc/push-u32!
-      (oc/push-u32!
-        (oc/push-u32!
-          (oc/push-u32!
-            (oc/push-u32!
-              (oc/push-u32!
-                (oc/push-u32!
-                  (oc/push-u32!
-                    (oc/push-u64!
-                      (oc/push-u64!
-                        (push-name16! (push-name16! sb sectname) segname)
-                        addr)
-                      sz)
-                    off)
-                  al-log2)
-                reloff)
-              nreloc)
-            flags)
-          0)
-        0)
-      0))
+    (-> sb (push-name16! sectname) (push-name16! segname) (oc/push-u64! addr) (oc/push-u64! sz)
+           (oc/push-u32! off) (oc/push-u32! al-log2) (oc/push-u32! reloff) (oc/push-u32! nreloc)
+           (oc/push-u32! flags) (oc/push-zeros! 12)))
+
+  ;; Expand neighboring u32 commands into direct affine writes, without constructing a word list at runtime.
+  (def- write-words (sb words)
+    (if (null words) sb (write-words `(oc/push-u32! ,sb ,(car words)) (cdr words))))
+
+  ;; Coalesce adjacent 32-bit command fields without losing their wire order.
+  (defmacro words32! (sb &rest words) (write-words sb words))
 
   ;; Emit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`) for `platform` (`PLAT-MACOS`, `PLAT-IOS`, or `PLAT-IOSSIM`) with explicit packed `minos` version word. `const-align` must be a power of two in `[16, 4096]`.
   (def emit-macho64-reloc-minos ((platform i64) (minos i64) (text str) (rodata str) (const-align i64)
@@ -310,23 +240,18 @@
                     (oe/check-object-symbol-names t syms (map))
                     (oe/check-object-symbol-spans t syms (len text) (len rodata))
                     (check-anchors syms (len text) (len rodata))
-                    (let ((maps (build-sym-maps syms (map) (map))))
-                     (oe/check-object-relocs t rels (car maps) (cdr maps) text)))))
+                    (if (null rels) nil
+                      (let ((maps (build-sym-maps syms (map) (map))))
+                        (oe/check-object-relocs t rels (car maps) (cdr maps) text))))))
       (if (not (null err))
         (res/Err (cat "obj_macho: " err))
         (let* ((sp (oe/split-object-symbols syms nil nil))
                (locs (reverse (car sp)))
-               (glbs (sort-syms-asc (cdr sp) nil))
-               (ordered (append locs glbs))
-               (nloc (len locs))
+               (glbs (sort-sym (cdr sp)))
+               (ordered (append locs glbs)) (nloc (len locs))
                (nglb (len glbs))
                (nsym (fx+ nloc nglb))
-               (st-res (oe/build-object-strtab t ordered 0 (strbuf-push-byte! (strbuf-new 64) 0) (map) (map)))
-               (strtab (car st-res))
-               (sym-offs (car (cdr st-res)))
-               (sym-idxs (cdr (cdr st-res)))
-               (srels (sort-rels-desc rels nil))
-               (nrel (len srels))
+               (srels (sort-rel rels)) (nrel (len srels))
                (sizeofcmds 360)
                (hdr-end 392)
                (text-off (oc/align-up hdr-end const-align))
@@ -335,31 +260,28 @@
                (seg-size (fx+ const-vmaddr (len rodata)))
                (rel-off (oc/align-up (fx+ text-off seg-size) 8))
                (sym-off (oc/align-up (fx+ rel-off (fx* nrel 8)) 8))
-               (str-off (fx+ sym-off (fx* nsym 16)))
-               (total-sz (fx+ str-off (len strtab))))
-          (if (fx> total-sz (MAX-OBJ-BYTES))
-            (res/Err "obj_macho: serialized Mach-O exceeds 32 MiB limit")
-            (let* ((nlists (strbuf-to-str (emit-nlists! (strbuf-new (fx+ 16 (fx* nsym 16))) ordered sym-offs const-vmaddr)))
-                   (relbytes (strbuf-to-str (emit-relocs! (strbuf-new (fx+ 8 (fx* nrel 8))) srels sym-idxs)))
-                   ((sb0 !strbuf) (strbuf-new total-sz))
-                   ((h1 !strbuf) (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! sb0 4277009103) 16777228) 0) 1))
-                   ((h2 !strbuf) (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! h1 4) sizeofcmds) 8192) 0))
-                   ((sg1 !strbuf) (push-name16! (oc/push-u32! (oc/push-u32! h2 25) 232) ""))
-                   ((sg2 !strbuf) (oc/push-u64! (oc/push-u64! (oc/push-u64! (oc/push-u64! sg1 0) seg-size) text-off) seg-size))
-                   ((sg3 !strbuf) (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! sg2 7) 7) 2) 0))
-                   ((sc1 !strbuf) (push-sect64! sg3 "__text" "__TEXT" 0 (len text) text-off 2
-                                                (if (fx> nrel 0) rel-off 0) nrel 2147484672))
-                   ((sc2 !strbuf) (push-sect64! sc1 "__const" "__TEXT" const-vmaddr (len rodata) const-off al-log2 0 0 0))
-                   ((bv1 !strbuf) (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! sc2 50) 24) platform) minos) 0) 0))
-                   ((st1 !strbuf) (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! bv1 2) 24) sym-off) nsym) str-off) (len strtab)))
-                   ((ds1 !strbuf) (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! st1 11) 80) 0) nloc))
-                   ((ds2 !strbuf) (oc/push-zeros! (oc/push-u32! (oc/push-u32! (oc/push-u32! (oc/push-u32! ds1 nloc) nglb) nsym) 0) 48))
-                   ((p1 !strbuf) (strbuf-push-str! (oc/pad-to! ds2 text-off) text))
-                   ((p2 !strbuf) (strbuf-push-str! (oc/pad-to! p1 const-off) rodata))
-                   ((p3 !strbuf) (strbuf-push-str! (oc/pad-to! p2 rel-off) relbytes))
-                   ((p4 !strbuf) (strbuf-push-str! (oc/pad-to! p3 sym-off) nlists))
-                   ((p5 !strbuf) (strbuf-push-str! p4 strtab)))
-              (res/Ok (strbuf-to-str p5))))))))
+               (str-off (fx+ sym-off (fx* nsym 16))))
+          (bind ((strtab str) (sym-idxs (map str i64)))
+              (emit-strtab (strbuf-push-byte! (strbuf-new 64) 0) ordered 0 (fx> nrel 0) (map))
+            (let ((total-sz (fx+ str-off (len strtab))))
+              (if (fx> total-sz (MAX-OBJ-BYTES))
+                (res/Err "obj_macho: serialized Mach-O exceeds 32 MiB limit")
+                (res/Ok
+                  (-> (strbuf-new total-sz)
+                      ;; mach_header_64 and LC_SEGMENT_64.
+                      (words32! 4277009103 16777228 0 1 4 sizeofcmds 8192 0 25 232) (push-name16! "")
+                      (oc/push-u64! 0) (oc/push-u64! seg-size) (oc/push-u64! text-off) (oc/push-u64! seg-size)
+                      (words32! 7 7 2 0)
+                      (push-sect64! "__text" "__TEXT" 0 (len text) text-off 2
+                                    (if (fx> nrel 0) rel-off 0) nrel 2147484672)
+                      (push-sect64! "__const" "__TEXT" const-vmaddr (len rodata) const-off al-log2 0 0 0)
+                      ;; LC_BUILD_VERSION, LC_SYMTAB and LC_DYSYMTAB.
+                      (words32! 50 24 platform minos 0 0 2 24 sym-off nsym str-off (len strtab))
+                      (words32! 11 80 0 nloc nloc nglb nsym 0) (oc/push-zeros! 48)
+                      (oc/pad-to! text-off) (strbuf-push-str! text) (oc/pad-to! const-off) (strbuf-push-str! rodata)
+                      (oc/pad-to! rel-off) (emit-relocs! srels sym-idxs)
+                      (oc/pad-to! sym-off) (emit-nlists! ordered 1 const-vmaddr)
+                      (strbuf-push-str! strtab) strbuf-to-str)))))))))
 
   ;; Emit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`) for `platform` using freestanding defaults (`macOS 11.0`, `iOS 12.0`, `iOS Simulator 14.0`).
   (def emit-macho64-reloc ((platform i64) (text str) (rodata str) (const-align i64)
