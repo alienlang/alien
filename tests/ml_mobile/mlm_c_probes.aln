@@ -80,7 +80,7 @@
           "#ifdef AMPK_TEST_WRONG_QUANT_RETURN"
           "static ptrdiff_t wrong_quant(const float *x, size_t k, uint8_t *out) {"
           "    return (ptrdiff_t)ampk_quant_a8_32_scalar(x, k, out); }"
-          "#define HX_QUANT(f) (f = (ampk_quant_a8_32_fn)wrong_quant)"
+          "#define HX_QUANT(f) (f = (ampk_quant_a8_32_fn *)wrong_quant)"
           "#else"
           "#define HX_QUANT(f) f"
           "#endif"))

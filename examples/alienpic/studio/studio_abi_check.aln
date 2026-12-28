@@ -148,8 +148,7 @@
       (append (pair-rows (faulty-rows (nth 0 row) (nth 1 row) nil (cddr row)) (cdr (car pairs)))
               (all-faulty (cdr pairs))))))
 
-;; TypedefDecl lines of an exact typedef. An alias of it, like ampk_quant_a8_256_fn, quotes the name instead of
-;; declaring it, so it doesn't count.
+;; TypedefDecl lines of an exact typedef. An alias of it quotes the name instead of declaring it, so it doesn't count.
 (def- typedef-lines ((lines (list str)) (name str)) -> (list str)
   (cond ((null lines) nil)
         ((and (s/contains (car lines) "TypedefDecl ") (s/contains (car lines) (cat " " name " '")))
@@ -157,7 +156,7 @@
         (t (typedef-lines (cdr lines) name))))
 
 ;; Check that each typedef's own line ends with its name and canonical type, which pins the return type and every
-;; parameter type of the function pointer.
+;; parameter type of the function.
 (def- check-typedefs ((rows (list (list str))) (lines (list str))) -> bool !io
   (if (null rows)
     t
@@ -296,7 +295,7 @@
       (need! (fx= mask (fpcr-clear-mask)) (cat "ADSP_A64_FPCR_CLEAR_MASK is " (str mask)))
       (print (cat "[PASS] studio_abi: " (str (len rows)) " structs by exact tag or typedef match the C headers, "
                   (str (len faults)) " faulty rows rejected, " (str (len (ampk-fn-types)))
-                  " AMPK function pointer typedefs, "
+                  " AMPK function typedefs, "
                   (str (fx+ (len (mock-enum-constants)) (len (mock-macro-constants))))
                   " mock constants, FPCR clear mask " (str mask)))
       0)))

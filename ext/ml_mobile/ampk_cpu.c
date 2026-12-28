@@ -45,7 +45,7 @@ static int apple_feat(const char *k) { int v = 0; size_t l = sizeof(v); return s
 ampk_cpu_features ampk_cpu_detect(void) { return (ampk_cpu_features){apple_feat("hw.optional.arm.FEAT_DotProd"), apple_feat("hw.optional.arm.FEAT_I8MM")}; }
 #elif defined(__aarch64__) && defined(__linux__)
 unsigned long getauxval(unsigned long);
-ampk_cpu_features ampk_cpu_detect(void) { return ampk_cpu_from_hwcap(getauxval(AMPK_AT_HWCAP), getauxval(AMPK_AT_HWCAP2)); }
+ampk_cpu_features ampk_cpu_detect(void) { return ampk_cpu_from_hwcap(getauxval(16) /* AT_HWCAP */, getauxval(26) /* AT_HWCAP2 */); }
 #else
 ampk_cpu_features ampk_cpu_detect(void) { return (ampk_cpu_features){0, 0}; }
 #endif

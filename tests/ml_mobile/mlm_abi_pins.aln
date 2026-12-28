@@ -249,6 +249,9 @@
           (cons "ampk_budget_info" "88 total_bytes 0 8 wasm_retained_bytes 80 8")
           (cons "ampk_wasm_read_req" "24 id 0 4 stage 4 4 offset 8 8 length 16 8")
           (cons "ampk_wasm_reads" "3080 count 0 4 structural_count 4 4 reqs 8 3072")
+          (cons "ampk_wasm_io"
+                (cat "88 size 0 8 off 8 8 total 16 8 buf 24 4 got 28 4 n 32 4 gen 36 4 req 40 4 pos 44 4 kind 48 4 "
+                     "seq 52 4 state 56 4 pass 60 4 width 64 4 height 68 4 model 72 4 out_w 76 4 out_h 80 4"))
           (cons "ampk_layout"
                 (cat "296 r0_gpu_off 16 8 r1_off 24 8 r1_size 32 8 r2_off 40 8 r2_size 48 8 r3_off 56 8 r3_size 64 8 r4_off 72 8 r4_size 80 8 "
                      "r5_off 88 8 r5_size 96 8 slab_size 104 8 meta_off 216 8 tensors_off 224 8 plan_off 232 8 "

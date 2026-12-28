@@ -62,18 +62,8 @@ AMPK_INTERNAL int ampk_open_path_raw(const char *path, const ampk_open_opts *opt
 AMPK_INTERNAL int ampk_metal_prefix_eligible(const ampk_prefix_info *pi, uint32_t wmode, int is_ios_on_mac, const ampk_budget_info *cpu_bi, const ampk_open_opts *opts, ampk_metal_qual_entry *out_qe, ampk_budget_info *out_metal_bi, uint32_t *out_reason);
 
 enum { AMPK_STATE_EMPTY = 0, AMPK_STATE_READY = 1, AMPK_STATE_NO_LOGITS = 2, AMPK_STATE_POISONED = 3 };
-#if defined(__GNUC__) || defined(__clang__)
-#define AMPK_ALWAYS_INLINE static inline __attribute__((always_inline))
 #define AMPK_NOINLINE static __attribute__((noinline))
-#else
-#define AMPK_ALWAYS_INLINE static inline
-#define AMPK_NOINLINE static
-#endif
-#if defined(__has_include)
 #define AMPK_HAS_HEADER(h) __has_include(h)
-#else
-#define AMPK_HAS_HEADER(h) (__STDC_HOSTED__ == 1)
-#endif
 #define AMPK_BOUNCE_BYTES 65536u
 #define AMPK_MARGIN_FLOOR (32ull * 1024ull * 1024ull)
 #define AMPK_MIN_WORKER_STACK 65536u
@@ -142,10 +132,6 @@ typedef struct ampk_wasm_io {
     uint32_t n, gen, req, pos, kind, seq, state, pass, width, height;
     size_t model, out_w, out_h;
 } ampk_wasm_io;
-_Static_assert(sizeof(ampk_wasm_io) == 88 && offsetof(ampk_wasm_io, buf) == 24 && offsetof(ampk_wasm_io, got) == 28 &&
-    offsetof(ampk_wasm_io, n) == 32 && offsetof(ampk_wasm_io, kind) == 48 && offsetof(ampk_wasm_io, state) == 56 &&
-    offsetof(ampk_wasm_io, model) == 72 && offsetof(ampk_wasm_io, out_h) == 80, "Wasm open I/O ABI");
-
 typedef int64_t ampk_wasm_step_fn(uint8_t *, int64_t, uint8_t *, int64_t, const uint32_t *, uint32_t *, ptrdiff_t);
 AMPK_INTERNAL ampk_wasm_step_fn ampk_wasm_s_step, ampk_wasm_s_image_step;
 AMPK_INTERNAL uint64_t ampk_wasm_initial_extent(void);
@@ -188,11 +174,7 @@ static inline uint32_t ampk_view_rows_static(const ampk_model *m, uint32_t vid) 
 static inline const uint8_t *ampk_plan_ops_base(const ampk_model *m) {
     return m->plan_sec + AMPK_PLAN_HEADER + 16ull * ampk_le32(m->plan_sec + AMPK_P_PROGRAMS) + 32ull * ampk_le32(m->plan_sec + AMPK_P_VIEWS);
 }
-static inline void ampk_decode_op_rec(const uint8_t *o, ampk_op_rec *r) {
-    r->op = ampk_le16(o + AMPK_O_OPCODE); r->fl = ampk_le16(o + AMPK_O_FLAGS); r->n_ops = o[AMPK_O_OPERANDS];
-    for (uint32_t k = 0u; k < 6u; k++) { r->v[k] = ampk_le32(o + AMPK_O_VIEWS + 4u * k); r->i[k] = ampk_le32(o + AMPK_O_INTS + 4u * k); }
-    r->f0 = ampk_bits_f32(ampk_le32(o + AMPK_O_F32));
-}
+AMPK_INTERNAL size_t ampk_decode_op_rec(const uint8_t *o, ampk_op_rec *r);
 /* Typed Alien-S leaves of ampk_ops_text_s.o. Lengths count lanes, and x_ptrs holds m rows. */
 int64_t ampk_tx_view_ten(int64_t tensors, int64_t plan, int64_t weights, int64_t vid, AMPK_RW),
     ampk_expdiff_row_f32(float *sc, float m_t, int64_t tlen),
@@ -251,9 +233,6 @@ int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t layer,
 int ampk_exec_audio_encode(ampk_model *m);
 int ampk_exec_vad_step(ampk_model *m);
 int ampk_full_attn(const ampk_model *m, uint32_t v_q, const float *q_fixed, uint32_t v_k, uint32_t v_v, uint32_t v_out, uint32_t rows, float scale);
-#ifdef __cplusplus
-extern "C"
-#endif
 AMPK_INTERNAL int64_t ampk_full_attn_rows(AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RW, AMPK_RO, AMPK_RW, AMPK_RW, int64_t begin, int64_t end, float);
 static inline int ampk_check_finite_f32(const float *x, size_t n) {
     for (size_t i = 0u; i < n; i++) if (!ampk_is_finite(x[i])) return AMPK_ERR_NONFINITE;
@@ -277,9 +256,6 @@ static inline int ampk_validate_sampling_params(const ampk_sampling *s, uint32_t
 }
 /* Typed Alien-S sampler ABI: logits (count), mask, history, scratch, sampling, then error message storage. */
 #define AMPK_SAMPLE_TEXTS "invalid sampling arguments\0sampler scratch too small\0non-finite logit in sampler\0all tokens masked"
-#ifdef __cplusplus
-extern "C"
-#endif
 size_t ampk_sample_core(AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RW, AMPK_RO, uint64_t philox_pos, int32_t *out_token, ampk_err *e, const char *texts);
 size_t ampk_pool_struct_bytes(uint32_t eff_threads);
 int ampk_pool_init(void *mem, uint32_t eff_threads, size_t stack_bytes, int disable_pinning, uint32_t *out_stack_used);

@@ -3,7 +3,7 @@
 ;;; The harnesses touch these structs directly, by the offsets below. studio_abi_check.aln compares every row with the
 ;;; layout that clang computes for that exact struct tag or typedef in the production headers: struct size, and offset, C
 ;;; type and name of each member. For a callback member the type is its whole signature, which the callbacks in
-;;; studio_uikit.aln and studio_db_v10_worker.aln implement, and the AMPK kernel pointers get their own typedef rows. The
+;;; studio_uikit.aln and studio_db_v10_worker.aln implement, and the AMPK kernel types get their own typedef rows. The
 ;;; same check covers the mock constants and the FPCR mask.
 
 (module studio_abi
@@ -39,8 +39,8 @@
        "128 int (*)(void *, uint32_t, int64_t, uint32_t, uint64_t, _Bool) scroll_to")
       ("ampk_cpu_features" "8" "0 unsigned int dotprod" "4 unsigned int i8mm")
       ("ampk_tier" "176"
-       "0 const char * name" "8 ampk_quant_a8_32_fn quant_a8_32" "24 ampk_dot_qa8_fn dot_q8_0"
-       "168 ampk_dot_f32_fn dot_f32")
+       "0 const char * name" "8 ampk_quant_a8_32_fn * quant_a8_32" "24 ampk_dot_qa8_fn * dot_q8_0"
+       "168 ampk_dot_f32_fn * dot_f32")
       ("ampk_section" "32" "8 uint64_t offset" "16 uint64_t size")
       ("ampk_prefix_info" "576" "16 ampk_section[16] sec" "528 int[7] idx")
       ("ampk_diag" "16" "0 uint32_t check" "8 uint64_t where")
@@ -56,13 +56,13 @@
   ;; ADSP_A64_FPCR_CLEAR_MASK of adsp_fp_a64.h: the FPCR bits that adsp_a64_fp_enter clears.
   (def fpcr-clear-mask () -> i64 130596615)
 
-  ;; The three AMPK kernel pointers that studio_ml_host.aln calls through, as (typedef canonical-C-type). The type is what
-  ;; clang prints on the typedef's own TypedefDecl line, so the return type and every parameter type are pinned: the tier
-  ;; row above only proves where each pointer sits.
+  ;; The function types of the three AMPK kernels that studio_ml_host.aln calls, as (typedef canonical-C-type). The type
+  ;; is what clang prints on the typedef's own TypedefDecl line, so the return type and every parameter type are pinned:
+  ;; the tier row above only proves where each pointer sits.
   (def ampk-fn-types () -> (list (list str))
-    '(("ampk_quant_a8_32_fn" "size_t (*)(const float *, size_t, uint8_t *)")
-      ("ampk_dot_qa8_fn" "float (*)(const uint8_t *, const uint8_t *, size_t)")
-      ("ampk_dot_f32_fn" "float (*)(const float *, const float *, size_t)")))
+    '(("ampk_quant_a8_32_fn" "size_t (const float *, size_t, uint8_t *)")
+      ("ampk_dot_qa8_fn" "float (const uint8_t *, const uint8_t *, size_t)")
+      ("ampk_dot_f32_fn" "float (const float *, const float *, size_t)")))
 
   ;; Enum constants the mock callbacks rely on, as (name value), including the view kinds that
   ;; studio_uikit_check.aln tells apart by number.
