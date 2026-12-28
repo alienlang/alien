@@ -1,0 +1,112 @@
+;;; tests/media/png_mutants_mods/mutators.aln -- Structure-aware PNG mutators for png_mutants_test.aln.
+
+(module png_mutants_mods.mutators
+  (import result :as res)
+  (import deflate :as z)
+  (import png_mutants_mods.common :only (be32 byte-str chunk-end chunk-offsets find-type flip-bits idat-data last-idat-end lcg make-chunk pick rewrite-chunk set-byte))
+  (export mutate mutator-of seed-of)
+
+  ;; Inflates the image data, edits the scanline bytes (filter-type bytes included), resizes it by a few bytes or
+  ;; not, recompresses it as a valid zlib stream, and stores it in a single IDAT, so the mutant reaches the filters.
+  (def- mutate-scanlines ((s str) (offs (list i64)) (st i64)) -> str
+    (let ((ip (find-type s offs "IDAT" 0)) (ie (last-idat-end s offs -1)))
+      (if (fx< ip 0)
+        s
+        (match (z/zlib-decompress-limit (idat-data s offs "") 16777216)
+          ((res/Err _) s)
+          ((res/Ok raw)
+           (if (fx= (len raw) 0)
+             s
+             (let* ((s1 (lcg st)) (s2 (lcg s1)) (s3 (lcg s2))
+                    (edited (if (fx= (pick s1 4) 0)
+                              (set-byte raw (pick s2 (len raw)) (fx+ 5 (pick s3 251)))
+                              (flip-bits raw (fx+ 1 (pick s2 4)) 0 (len raw) s3)))
+                    (sized (cond
+                             ((fx= (pick s1 7) 0) (sub edited 0 (fx- (len edited) 1)))
+                             ((fx= (pick s1 7) 1) (cat edited (byte-str 0)))
+                             (t edited))))
+               (cat (sub s 0 ip) (make-chunk "IDAT" (z/zlib-compress sized)) (sub s ie (len s))))))))))
+
+  ;; Applies mutator k (0..10) to s using random state st.
+  (def mutate ((s str) (k i64) (st i64)) -> str
+    (let* ((offs (chunk-offsets s 8 nil))
+           (nc (length offs))
+           (s1 (lcg st)) (s2 (lcg s1)) (s3 (lcg s2))
+           (p (if (fx> nc 0) (nth (pick s1 nc) offs) 8))
+           (pe (chunk-end s p))
+           (plen (fx- pe (fx+ p 12))))
+      (cond
+        ((fx= k 0) (flip-bits s (fx+ 1 (pick s2 4)) 8 (len s) s3))
+        ((fx= k 1) (cat (sub s 0 p) (be32 (pick s2 4294967295)) (sub s (fx+ p 4) (len s))))
+        ((fx= k 2) (let ((nl (pick s2 (fx+ (fx* 2 (if (fx> plen 0) plen 1)) 8))))
+                     (rewrite-chunk s p (if (fx<= nl plen) (sub s (fx+ p 8) (fx+ (fx+ p 8) nl))
+                                          (cat (sub s (fx+ p 8) (fx+ (fx+ p 8) plen)) (sub s 0 (if (fx< (fx- nl plen) 8) (fx- nl plen) 8)))))))
+        ((fx= k 3) (cat (sub s 0 pe) (sub s p pe) (sub s pe (len s))))
+        ((fx= k 4) (cat (sub s 0 p) (sub s pe (len s))))
+        ((fx= k 5) (let* ((ip1 (find-type s offs "IDAT" (pick s2 2)))
+                          (ip (if (fx< ip1 0) (find-type s offs "IDAT" 0) ip1)))
+                     (if (fx< ip 0)
+                       s
+                       (let* ((ie (chunk-end s ip)) (dl (fx- ie (fx+ ip 12)))
+                              (lo (if (fx= ip (find-type s offs "IDAT" 0)) 2 0)))
+                         (if (fx<= dl lo)
+                           s
+                           (rewrite-chunk s ip (flip-bits (sub s (fx+ ip 8) (fx- ie 4)) (fx+ 1 (pick s3 3)) lo dl s3)))))))
+        ((fx= k 6) (let ((hp (find-type s offs "IHDR" 0)))
+                     (if (or (fx< hp 0) (fx< (fx- (chunk-end s hp) hp) 25))
+                       s
+                       (let* ((pl (sub s (fx+ hp 8) (fx+ hp 21)))
+                              (field (pick s2 5))
+                              (pl2 (cond
+                                     ((fx= field 0) (cat (be32 (pick s3 70000)) (sub pl 4 13)))
+                                     ((fx= field 1) (cat (sub pl 0 4) (be32 (pick s3 70000)) (sub pl 8 13)))
+                                     ((fx= field 2) (set-byte pl 8 (nth (pick s3 7) (list 0 1 2 4 8 16 3))))
+                                     ((fx= field 3) (set-byte pl 9 (pick s3 8)))
+                                     (t (set-byte pl 12 (pick s3 3))))))
+                         (rewrite-chunk s hp pl2)))))
+        ((fx= k 7) (sub s 0 (pick s2 (len s))))
+        ((fx= k 8) (if (fx< nc 2)
+                     (flip-bits s 1 8 (len s) s3)
+                     (let* ((i (pick s2 (fx- nc 1)))
+                            (j (fx+ i (fx+ 1 (pick s3 (fx- (fx- nc 1) i)))))
+                            (a (nth i offs)) (ae (chunk-end s a))
+                            (b (nth j offs)) (be (chunk-end s b)))
+                       (cat (sub s 0 a) (sub s b be) (sub s ae b) (sub s a ae) (sub s be (len s))))))
+        ((fx= k 10) (mutate-scanlines s offs s3))
+        ((fx= k 11) (huffman-limit s offs s2))
+        (t (let ((ip (find-type s offs "IDAT" 0)))
+             (if (fx< ip 0)
+               s
+               (let ((zs (sub s (fx+ ip 8) (fx- (chunk-end s ip) 4))))
+                 (if (fx< (len zs) 3)
+                   s
+                   (rewrite-chunk s ip (cat (sub zs 0 2) (byte-str (pick s2 256)) (sub zs 3 (len zs))))))))))))
+
+  ;; The number of mutators.
+  (def- mutators () -> i64 12)
+
+  ;; The mutator of mutant i (every seed meets every mutator: the mutator cycles fastest).
+  (def mutator-of ((i i64)) -> i64
+    (fxmod i (mutators)))
+
+  ;; The seed file of mutant i.
+  (def seed-of ((cv (vec str)) (i i64)) -> str
+    (vec-ref cv (fxmod (fx/ i (mutators)) (vec-len cv))))
+
+  ;; Mutator 11, Huffman tables at their size limits: rewrites the first DEFLATE block header of the first IDAT as a
+  ;; dynamic block with HLIT, HDIST, and HCLEN at or just past their limits (286 and 30 codes are the largest valid
+  ;; alphabets, 287, 288, 31, and 32 are invalid; 19 code-length codes is the maximum), with the chunk CRC fixed so the
+  ;; mutant reaches the inflater's table parser.
+  (def- huffman-limit ((s str) (offs (list i64)) (st i64)) -> str
+    (let ((ip (find-type s offs "IDAT" 0)))
+      (if (or (fx< ip 0) (fx< (fx- (chunk-end s ip) (fx+ ip 12)) 5))
+        s
+        (let* ((pl (sub s (fx+ ip 8) (fx- (chunk-end s ip) 4)))
+               (mode (pick st 4))
+               (hlit (if (fx= mode 1) (fx+ 30 (pick (lcg st) 2)) 29))
+               (hdist (if (fx= mode 2) (fx+ 30 (pick (lcg st) 2)) 29))
+               (b0 (fxor (fxand (byte pl 2) 1) (fxor 4 (fxshl hlit 3))))
+               (b1 (fxor (fxand (byte pl 3) (if (fx= mode 3) 0 224)) (fxor hdist (if (fx= mode 3) 224 0))))
+               (b2 (if (fx= mode 3) (fxor (byte pl 4) 1) (byte pl 4))))
+          (rewrite-chunk s ip (cat (sub pl 0 2) (byte-str b0) (byte-str b1) (byte-str b2) (sub pl 5 (len pl))))))))
+)

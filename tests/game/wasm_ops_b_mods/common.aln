@@ -1,0 +1,30 @@
+;;; tests/game/wasm_ops_b_mods/common.aln -- Shared web core and AGDL frame helpers for games_wasm_ops_b.aln.
+
+(module wasm_ops_b_mods.common
+  (import game_bridge :as b)
+  (export core-bytes frame-hex hex-words log-call)
+
+  ;; Linear memory size of the shared web core in bytes.
+  (def core-bytes () -> any (b/rp (list "gh" "webCore" "ex" "memory" "buffer" "byteLength")))
+
+  ;; Lowercase hex of the 32-bit words xs in little-endian order.
+  (def- hex-byte ((b i64)) -> str
+    (cat (sub "0123456789abcdef" (fxshr b 4) (fx+ (fxshr b 4) 1)) (sub "0123456789abcdef" (fxand b 15) (fx+ (fxand b 15) 1))))
+
+  (def hex-words ((xs (list i64)) (acc str)) -> str
+    (if (null xs)
+      acc
+      (let ((w (car xs)))
+        (hex-words (cdr xs) (cat acc (hex-byte (fxand w 255)) (hex-byte (fxand (fxshr w 8) 255))
+                                 (hex-byte (fxand (fxshr w 16) 255)) (hex-byte (fxand (fxshr w 24) 255)))))))
+
+  ;; Context method that logs its name, five arguments and the property prop it would paint with.
+  (def log-call ((name str) (prop str)) -> any
+    (cons name (b/jfn (list "a" "b" "c" "d" "e")
+                 (list (b/s-push "log" (b/jlist (list name (b/r "a") (b/r "b") (b/r "c") (b/r "d") (b/r "e") (b/rp (list "$this" prop))))))
+                 (b/jundef))))
+
+  ;; Hex bytes of the AGDL v1 frame with cc records on a 100 x 50 view, from the record words xs.
+  (def frame-hex ((cc i64) (xs (list i64))) -> any
+    (b/hex (hex-words (append (list 1279543105 1 cc (fx+ 40 (fx* 4 (len xs))) 100 50 0 0 5 0) xs) "")))
+)

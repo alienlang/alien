@@ -1,0 +1,67 @@
+;;; tests/game/wasm_ops_b_mods/shell_and_agov.aln -- Canvas2D shell replay and override packet steps for games_wasm_ops_b.aln.
+
+(module wasm_ops_b_mods.shell_and_agov
+  (import game_bridge :as b)
+  (import wasm_ops_b_mods.common :only (frame-hex hex-words log-call))
+  (export subsystems-agov-steps subsystems-shell-steps)
+
+  ;; One 204-byte AGDL v1 frame (theme, clear, outlined round rect, additive disc, plain disc, centered text, sound, buzz)
+  ;; replayed twice on a logging context with the same commit, a 301-row share link, and a coalesced touch packet.
+  (def subsystems-shell-steps () -> (list any)
+    (let ((words (list 12 4278190335 65535 0 0  1 0  2097154 1065353216 1073741824 1101004800 1086324736 4278190335 4294967295
+                       259 1084227584 1086324736 1088421888 4278190335 0  3 1084227584 1086324736 1088421888 4294967295 0
+                       262406 1065353216 1073741824 1096810496 4294967295 0 1145258561
+                       1802 1069547520 1056964608 3204448256 0  1966091 1065353216 0)))
+      (list
+        (b/s-let "log" (b/jvec))
+        (b/s-let "grad" (b/jmap (list (cons "addColorStop" (b/jfn (list "p" "c") (list (b/s-push "log" (b/jlist (list "stop" (b/r "p") (b/r "c"))))) (b/jundef))))))
+        (b/s-let "sctx" (b/jmap (list (cons "globalCompositeOperation" "source-over")
+          (log-call "beginPath" "globalCompositeOperation") (log-call "roundRect" "globalCompositeOperation") (log-call "arc" "globalCompositeOperation")
+          (log-call "fill" "fillStyle") (log-call "stroke" "strokeStyle") (log-call "fillRect" "lineWidth") (log-call "fillText" "textAlign")
+          (cons "createLinearGradient" (b/jfn nil nil (b/r "grad"))))))
+        (b/s-let "sfx" (b/jmap (list (log-call "trigger" "none"))))
+        (b/s-let "sbytes" (frame-hex 8 words))
+        (b/s-call "sframe" (list "gh" "validateAgdl") (list (b/r "sbytes")))
+        (b/s-let "last" (b/jmap (list (cons "seq" -1))))
+        (b/s-call0 (list "gl" "renderAgdlToCanvas2D") (list (b/r "sctx") (b/r "sframe") (b/r "sfx") (b/jf) (b/r "last")))
+        (b/s-let "first" (b/jlen (b/r "log")))
+        (b/s-set "out" "shellLog" (b/jstr (b/r "log")))
+        (b/s-call0 (list "gl" "renderAgdlToCanvas2D") (list (b/r "sctx") (b/r "sframe") (b/r "sfx") (b/jf) (b/r "last")))
+        (b/s-set "out" "shellReplay" (b/jsub (b/jmul (b/r "first") 2) (b/jlen (b/r "log"))))
+        (b/s-let "rows" (b/jvec))
+        (b/s-for "i" 0 301 (list (b/s-push "rows" (b/jlist (list (b/r "i") 0 0 0 16670)))))
+        (b/s-call "longU" (list "gs" "encodeReplayShareUrl") (list "https://example.com/" 1 (b/r "rows")))
+        (b/s-new "longUrl" "URL" (list (b/r "longU")))
+        (b/s-call "longD" (list "gs" "decodeReplayFromLocation") (list (b/rp (list "longUrl" "search"))))
+        (b/s-set "out" "longRows" (b/jlen (b/rp (list "longD" "inputs"))))
+        (b/s-call "touch" (list "gh" "encodeAgin") (list (b/jmap (list (cons "touches" (b/jlist (list
+          (b/jmap (list (cons "id" 9) (cons "phase" 1) (cons "coalesced" (b/jt)) (cons "x" 1) (cons "y" 2))))))))))
+        (b/s-set "out" "touchHex" (b/hexof (b/r "touch")))
+        (b/s-call "noTouch" (list "gh" "encodeAgin") nil)
+        (b/s-call "negTouch" (list "gh" "encodeAgin") (list (b/jmap (list (cons "touches" (b/jmap (list (cons "length" -3))))))))
+        (b/s-set "out" "negTouchOk" (b/jbufeq (b/r "negTouch") (b/r "noTouch"))))))
+
+  ;; Encode params64 over a staging buffer full of 7.5 and compare with the packet whose first value words are given.
+  (def- agov-case ((params any) (words (list i64))) -> (list any)
+    (list
+      (b/s-new "dirty" (list "global" "Float64Array") (list (b/rp (list "gh" "webCore" "ex" "memory" "buffer")) (b/rp (list "gh" "webCore" "bufPtr")) 256))
+      (b/s-call0 (list "dirty" "fill") (list 7.5))
+      (b/s-call "agov" (list "gh" "encodeAgovParamsOnly") (list 5 params))
+      (b/s-new "want" (list "global" "Uint8Array") (list 528))
+      (b/s-call0 (list "want" "set") (list (b/hex (hex-words (append (list 1448036161 65537 5 0) words) ""))))
+      (b/s-push "agovOk" (b/jbufeq (b/r "agov") (b/r "want")))))
+
+  ;; Override packets from short, long and mixed arrays: missing, extra and non-number values never reach the packet.
+  (def subsystems-agov-steps () -> (list any)
+    (append
+      (list (b/s-let "agovOk" (b/jvec)) (b/s-new "long" "Array" (list 65)) (b/s-call0 (list "long" "fill") (list 1.5)))
+      (append (agov-case (b/jlist (list 1.5 2.5)) (list 0 1073217536 0 1074003968))
+        (append (agov-case (b/r "long") (repeat-words 64 nil))
+          (append (agov-case (b/jlist (list "3" (b/jn) (b/jt) (b/jnan) (b/jinf 1) 2.5)) (list 0 0 0 0 0 0 0 0 0 0 0 1074003968))
+            (append (agov-case (b/jundef) nil)
+              (list (b/s-set "out" "agovOk" (b/jstr (b/r "agovOk"))))))))))
+
+  ;; Words of n values 1.5.
+  (def- repeat-words ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx= n 0) acc (repeat-words (fx- n 1) (cons 0 (cons 1073217536 acc)))))
+)

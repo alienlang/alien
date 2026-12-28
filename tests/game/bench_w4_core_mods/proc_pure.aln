@@ -1,0 +1,32 @@
+;;; tests/game/bench_w4_core_mods/proc_pure.aln -- Pure write-admission and stat PPID checks for bench_w4_core_checks.aln.
+
+(module bench_w4_core_mods.proc_pure
+  (import bench_w4_core :as core)
+  (import bench_w4_core_mods.common :only (expect))
+  (export check-proc-pure)
+
+  ;; ---- 5. Pure Write-Admission Arithmetic & /proc/<pid>/stat PPID Checks ----
+
+  ;; Verifies admits-write boundaries and /proc/<pid>/stat PPID parsing (including spaces/parens in comm).
+  (def check-proc-pure () -> bool
+    (and
+      ;; Unlimited (-1) admits any non-negative count; rejects negative inputs.
+      (expect (core/admits-write -1 0 nil 0 999999999999) "unlimited admits large")
+      (expect (not (core/admits-write -1 -1 nil 0 1)) "negative pos rejected")
+      (expect (not (core/admits-write -1 0 nil -1 1)) "negative file-size rejected")
+      (expect (not (core/admits-write -1 0 nil 0 -1)) "negative count rejected")
+      ;; Effective limit 0 admits count=0, rejects count=1.
+      (expect (core/admits-write 0 0 nil 0 0) "eff=0 admits count=0")
+      (expect (not (core/admits-write 0 0 nil 0 1)) "eff=0 rejects count=1")
+      ;; Overwrite (append=nil): uses pos=5 (ignores file-size=50). 5+95<=100 ok, 5+96>100 rejected.
+      (expect (core/admits-write 100 5 nil 50 95) "overwrite 5+95<=100")
+      (expect (not (core/admits-write 100 5 nil 50 96)) "overwrite 5+96>100")
+      ;; Append (append=t): uses file-size=95 (ignores pos=0). 95+5<=100 ok, 95+6>100 rejected.
+      (expect (core/admits-write 100 0 t 95 5) "append 95+5<=100")
+      (expect (not (core/admits-write 100 0 t 95 6)) "append 95+6>100")
+      ;; /proc/self/stat PPID parsing (including spaces and nested parens inside comm).
+      (expect (equal (core/parse-stat-ppid "1234 (alien-run) S 987 100\n") "987") "parse-stat-ppid normal")
+      (expect (equal (core/parse-stat-ppid "1234 (my ) (proc) S 42 100\n") "42") "parse-stat-ppid parens in comm")
+      (expect (null (core/parse-stat-ppid "1234 (bad) S 0 100\n")) "parse-stat-ppid rejects 0")
+      (expect (null (core/parse-stat-ppid "malformed")) "parse-stat-ppid rejects no rparen")))
+)

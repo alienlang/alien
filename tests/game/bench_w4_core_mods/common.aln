@@ -1,0 +1,16 @@
+;;; tests/game/bench_w4_core_mods/common.aln -- Shared assertion helpers for bench_w4_core_checks.aln.
+
+(module bench_w4_core_mods.common
+  (import result :as res)
+  (export err-has? expect)
+
+  ;; Raises with a clear diagnostic when a pure check fails.
+  (def expect ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "bench_w4_core_checks: " msg))))
+
+  ;; True when Result is Err and its message contains needle.
+  (def (err-has? a) ((r (res/Result a str)) (needle str)) -> bool
+    (match r
+      ((res/Ok _) nil)
+      ((res/Err e) (fx>= (string-find e needle 0) 0))))
+)

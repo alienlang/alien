@@ -1,0 +1,84 @@
+;;; tests/media/png_mutants_mods/outcomes.aln -- Decode outcome checks, transcript lines and digests for png_mutants_test.aln.
+
+(module png_mutants_mods.outcomes
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (export hex-of outcome-digest outcome-line outcome-ok set-digest transcript)
+
+  ;; "" when the decode outcome is typed and in bounds, else a reason.
+  (def outcome-ok ((r (res/Result img/Image str))) -> str
+    (match r
+      ((res/Err e) (if (fx> (len e) 0) "" "empty error message"))
+      ((res/Ok im)
+       (let* ((w (img/image-width im)) (h (img/image-height im))
+              (ch (img/image-channels im)) (d (img/image-depth im)))
+         (cond
+           ((not (and (fx>= w 1) (fx<= w 16384) (fx>= h 1) (fx<= h 16384))) "dimensions outside the default limits")
+           ((fx> (fx* w h) 268435456) "pixel count outside the default limits")
+           ((fx> (img/image-total-bytes im) 1073741824) "raster bytes outside the default limits")
+           ((not (and (fx>= ch 1) (fx<= ch 4))) "channel count out of range")
+           ((not (or (fx= d 8) (fx= d 16))) "depth out of range")
+           ((not (fx= (img/image-total-bytes im) (fx* (fx* w h) (fx* ch (fxshr d 3))))) "byte count does not match geometry")
+           (t ""))))))
+
+  ;; Lowercase hex of the bytes of d, appended to acc.
+  (def hex-of ((d str) (i i64) (acc str)) -> str
+    (if (fx>= i (len d))
+      acc
+      (hex-of d (fx+ i 1) (cat acc (sub "0123456789abcdef" (fxshr (byte d i) 4) (fx+ (fxshr (byte d i) 4) 1))
+                               (sub "0123456789abcdef" (fxand (byte d i) 15) (fx+ (fxand (byte d i) 15) 1))))))
+
+  ;; One transcript line: the mutant index and its exact typed outcome (geometry, colorspace, and the SHA-256 of the
+  ;; decoded bytes, or the error message), so runs on different targets and modes can be compared input by input.
+  (def outcome-line ((i i64) (r (res/Result img/Image str))) -> str
+    (match r
+      ((res/Ok im) (cat (str i) " ok " (str (img/image-width im)) " " (str (img/image-height im)) " " (str (img/image-channels im))
+                        " " (str (img/image-depth im)) " " (symbol-to-string (img/image-colorspace im)) " "
+                        (hex-of (sha256 (c/u8-string (img/image-bytes im))) 0 "")))
+      ((res/Err e) (cat (str i) " err " e))))
+
+  ;; The SHA-256 (hex) of the newline-joined sorted 16-hex digests of the tagged pairs.
+  (def set-digest ((pairs (list str))) -> str
+    (hex-of (sha256 (join-sorted (merge-sort (digest-parts pairs nil)) "")) 0 ""))
+
+  ;; The SHA-256 (hex) of the newline-joined sorted "<digest> <acc|rej>" pairs.
+  (def outcome-digest ((pairs (list str))) -> str
+    (hex-of (sha256 (join-sorted (merge-sort pairs) "")) 0 ""))
+
+  ;; The 16-hex digest of each pair.
+  (def- digest-parts ((pairs (list str)) (acc (list str))) -> (list str)
+    (if (null pairs) acc (digest-parts (cdr pairs) (cons (sub (car pairs) 0 16) acc))))
+
+  ;; SHA-256 (hex) of the transcript lines in mutant order.
+  (def transcript ((rev-lines (list str))) -> str
+    (hex-of (sha256 (join-rev rev-lines "")) 0 ""))
+
+  ;; Joins reversed lines back into mutant order, one per line.
+  (def- join-rev ((xs (list str)) (acc str)) -> str
+    (if (null xs) acc (join-rev (cdr xs) (cat (car xs) "\n" acc))))
+
+  ;; Newline-joined strings in order (the results validator hashes the same text for its frozen mutant-set digest).
+  (def- join-sorted ((xs (list str)) (acc str)) -> str
+    (cond ((null xs) acc) ((fx= (len acc) 0) (join-sorted (cdr xs) (car xs))) (t (join-sorted (cdr xs) (cat acc "\n" (car xs))))))
+
+  ;; Bytewise ascending merge sort of strings.
+  (def- merge-sort ((xs (list str))) -> (list str)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((h (halves xs nil nil))) (merge-strs (merge-sort (car h)) (merge-sort (cdr h)) nil))))
+
+  ;; Splits xs into two lists of near-equal length.
+  (def- halves ((xs (list str)) (a (list str)) (b (list str))) -> (pair (list str) (list str))
+    (if (null xs) (cons a b) (halves (cdr xs) b (cons (car xs) a))))
+
+  ;; Merges two sorted lists.
+  (def- merge-strs ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+    (cond ((null a) (append (reverse acc) b)) ((null b) (append (reverse acc) a))
+          ((str-le (car a) (car b) 0) (merge-strs (cdr a) b (cons (car a) acc)))
+          (t (merge-strs a (cdr b) (cons (car b) acc)))))
+
+  ;; True when a sorts at or before b bytewise from index i.
+  (def- str-le ((a str) (b str) (i i64)) -> bool
+    (cond ((fx>= i (len a)) t) ((fx>= i (len b)) nil) ((fx< (byte a i) (byte b i)) t) ((fx> (byte a i) (byte b i)) nil) (t (str-le a b (fx+ i 1)))))
+)

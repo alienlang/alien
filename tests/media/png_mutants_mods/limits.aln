@@ -1,0 +1,70 @@
+;;; tests/media/png_mutants_mods/limits.aln -- Deterministic alphabet-limit cases for png_mutants_test.aln.
+
+(module png_mutants_mods.limits
+  (import result :as res)
+  (import image :as img)
+  (import png :as png)
+  (import png_mutants_mods.common :only (byte-str chunk-end chunk-offsets find-type rewrite-chunk))
+  (import png_mutants_mods.outcomes :only (outcome-line))
+  (export corpus-labels limit-cases)
+
+  ;; The deterministic alphabet-limit cases, run in every tier on each Huffman-limit vector (the rows with a deflate=
+  ;; label: one has HLIT 286 and HDIST 30, the largest valid alphabets, the other 15-bit codes): mode 0 keeps the vector (it must
+  ;; decode), 1 declares 287 literal/length codes, 2 declares 31 distance codes, and 3 declares 288 and 32 (each past the
+  ;; limit, which the inflater's table parser must reject). Every edit keeps the zlib header and the rest of the block in
+  ;; place and fixes the chunk CRC.
+  (def- alphabet-limit ((s str) (offs (list i64)) (mode i64)) -> str
+    (let ((ip (find-type s offs "IDAT" 0)))
+      (if (or (fx= mode 0) (fx< ip 0))
+        s
+        (let* ((pl (sub s (fx+ ip 8) (fx- (chunk-end s ip) 4)))
+               (hlit
+                 (cond
+                   ((fx= mode 2) 29)
+                   ((fx= mode 1) 30)
+                   (t 31)))
+               (hdist
+                 (cond
+                   ((fx= mode 1) 29)
+                   ((fx= mode 2) 30)
+                   (t 31)))
+               (b0 (fxor (fxand (byte pl 2) 7) (fxshl hlit 3)))
+               (b1 (fxor (fxand (byte pl 3) 224) hdist)))
+          (rewrite-chunk s ip (cat (sub pl 0 2) (byte-str b0) (byte-str b1) (sub pl 4 (len pl))))))))
+
+  ;; "" when an alphabet-limit mutant has its designed outcome (mode 0 decodes; the others are the table parser's
+  ;; rejection), else the reason.
+  (def- limit-outcome ((mode i64) (r (res/Result img/Image str))) -> str
+    (match r
+      ((res/Ok _) (if (fx= mode 0) "" "an alphabet-limit edit decoded"))
+      ((res/Err e) (cond ((fx= mode 0) (cat "the valid alphabet-limit vector was rejected: " e))
+                         ((equal e "png: deflate: too many length or distance codes") "")
+                         (t (cat "alphabet-limit mode " (str mode) " was rejected outside the table parser: " e))))))
+
+  ;; 1 for each corpus row of a Huffman-limit vector (it has a deflate= label), else 0.
+  (def corpus-labels ((lines (list str)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null lines) (reverse acc))
+      ((and (fx> (len (car lines)) 4) (string-eq-at (car lines) 0 "png "))
+       (corpus-labels (cdr lines) (cons (if (fx>= (find-from (car lines) " deflate=" 0) 0) 1 0) acc)))
+      (t (corpus-labels (cdr lines) acc))))
+
+  ;; Runs the four alphabet-limit modes on every flagged seed from index j: (parsed rejected total failure) and the
+  ;; transcript lines (prefixed "limit") consed onto lines.
+  (def limit-cases ((cv (vec str)) (lv (vec i64)) (j i64) (mode i64) (acc (list i64)) (lines (list str))) -> (pair (list str) (list str))
+    (cond
+      ((fx>= j (vec-len cv)) (cons (list (str (nth 0 acc)) (str (nth 1 acc)) (str (nth 2 acc)) "") lines))
+      ((or (fx= (vec-ref lv j) 0) (fx> mode 3)) (limit-cases cv lv (fx+ j 1) 0 acc lines))
+      (t (let* ((src (vec-ref cv j)) (r (png/png-decode-image (alphabet-limit src (chunk-offsets src 8 nil) mode)))
+                (why (limit-outcome mode r)) (ln (cat "limit " (str j) "." (str mode) " " (outcome-line 0 r))))
+           (if (fx> (len why) 0)
+             (cons (list "0" "0" "0" (cat "seed " (str j) " mode " (str mode) ": " why)) lines)
+             (limit-cases cv lv j (fx+ mode 1)
+                          (list (if (fx= mode 0) (fx+ (nth 0 acc) 1) (nth 0 acc)) (if (fx> mode 0) (fx+ (nth 1 acc) 1) (nth 1 acc))
+                                (fx+ (nth 2 acc) 1))
+                          (cons ln lines)))))))
+
+  ;; The index of x in s at or after i, or -1.
+  (def- find-from ((s str) (x str) (i i64)) -> i64
+    (cond ((fx> (fx+ i (len x)) (len s)) -1) ((string-eq-at s i x) i) (t (find-from s x (fx+ i 1)))))
+)
