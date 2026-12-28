@@ -31,9 +31,11 @@
 (def- harness-parts () -> (list str) (list "base" "symbols" "pq_env" "pq_gen" "pq_drive" "pq_probe"))
 
 ;; Flags that turn calls of the reader into calls of the harness: libc, the four programs and the runtime. A path always opens
-;; file 77, because the path guard has suites of its own.
+;; file 77, because the path guard has suites of its own. Disable _FORTIFY_SOURCE so glibc <bits/unistd.h> on Ubuntu 24.04
+;; does not bypass -Dpread=h_pread via __glibc_fortify(pread, ...) -> __pread_alias (__asm__("pread")).
 (def- renames () -> (list str)
-  (list "-Dpread=h_pread" "-Dclose=h_close" "-Dmalloc=h_malloc" "-Drealloc=h_realloc" "-Dfree=h_free" "-Dlog1p(x)=h_log1p(x)"
+  (list "-U_FORTIFY_SOURCE" "-D_FORTIFY_SOURCE=0"
+        "-Dpread=h_pread" "-Dclose=h_close" "-Dmalloc=h_malloc" "-Drealloc=h_realloc" "-Dfree=h_free" "-Dlog1p(x)=h_log1p(x)"
         "-D__errno_location=h_errno_at" "-D__error=h_errno_at"
         "-Dpqw_window=h_window" "-Dpqw_footer=h_footer" "-Dpqa_open=h_open" "-Dpqa_batch=h_batch"
         "-Drt_alloc_slot_ex=h_slot" "-Drt_free_slot_idx=h_free_slot"
