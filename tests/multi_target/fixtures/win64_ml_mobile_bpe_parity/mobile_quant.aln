@@ -1,0 +1,290 @@
+;;; Quantization, rounding and scales for win64_ml_mobile_bpe_parity_test.aln.
+;;; Tiny inputs carry exact bit answers; float comparisons use the shared
+;;; positive-tolerance helper so NaN can never pass.
+
+(import mb_show :as w)
+(import ml_mobile.kernels_q8 :as kq)
+(import ml_mobile.ref_numerics :as rn)
+(import ml_mobile.safetensors_stream :as st)
+
+;; Floats as bits, for exact checks.
+(def- bits-of ((x f64)) -> i64 (rn/f32-bits x))
+
+;; F32 byte payload from f64 values.
+(def- f32-payload ((xs (list f64))) -> str
+  (if (null xs) "" (cat (bytes-f32 (car xs)) (f32-payload (cdr xs)))))
+
+;; Byte payload from f32 values via bits.
+(def- bytes-f32 ((x f64)) -> str (bytes-u32 (rn/f32-bits x)))
+
+;; Repeat one byte value n times, for packed dot vectors.
+(def- rep-i64 ((v i64) (n i64)) -> (list i64)
+  (if (fx<= n 0) nil (cons v (rep-i64 v (fx- n 1)))))
+
+;; Little-endian f16 bytes of one scale.
+(def- f16le ((x f64)) -> (list i64)
+  (let ((h (rn/f32-to-f16-bits x))) (list (fxand h 255) (fxshr h 8))))
+
+;; Little-endian f32 bytes of one value.
+(def- f32le ((x f64)) -> (list i64)
+  (let ((b (rn/f32-bits x))) (list (fxand b 255) (fxand (fxshr b 8) 255) (fxand (fxshr b 16) 255) (fxshr b 24))))
+
+;; Little-endian signed 16-bit bytes of one sum.
+(def- s16le ((v i64)) -> (list i64)
+  (let ((u (fxand v 65535))) (list (fxand u 255) (fxshr u 8))))
+
+;; Concatenated little-endian sums.
+(def- s16list ((vs (list i64))) -> (list i64)
+  (if (null vs) nil (append (s16le (car vs)) (s16list (cdr vs)))))
+
+;; One Q4_K weight super-block from scales and one quant byte.
+(def- q4k-block ((dw f64) (dmin f64) (sc i64) (qb i64)) -> (list i64)
+  (append (append (f16le dw) (f16le dmin)) (append (rep-i64 sc 12) (rep-i64 qb 128))))
+
+;; One A8_256 activation super-block from scale, sums and quants.
+(def- a256-block ((da f64) (bsums (list i64)) (aq (list i64))) -> (list i64)
+  (append (f32le da) (append (s16list bsums) aq)))
+
+;; One Q6_K weight super-block from quant byte, scales and d scale.
+(def- q6k-block ((qb i64) (sc0 i64) (sc1 i64) (dw f64)) -> (list i64)
+  (append (rep-i64 qb 192) (append (rep-i64 sc0 8) (append (rep-i64 sc1 8) (f16le dw)))))
+
+;; Q8 weight bytes for one block: f16 scale bits plus 32 quants.
+(def- q8-block ((scale f64) (quants (list i64))) -> (list i64)
+  (let ((sb (rn/f32-to-f16-bits scale)))
+    (append (list (fxand sb 255) (fxshr sb 8)) (map-u8 quants))))
+
+;; Map quants to 0..255 bytes.
+(def- map-u8 ((xs (list i64))) -> (list i64)
+  (if (null xs) nil (cons (fxand (car xs) 255) (map-u8 (cdr xs)))))
+
+;; A8 block bytes: f16 scale, i16 bsum, then quants.
+(def- a8-block ((scale f64) (bsum i64) (quants (list i64))) -> (list i64)
+  (let ((sb (rn/f32-to-f16-bits scale)))
+    (append (list (fxand sb 255) (fxshr sb 8) (fxand bsum 255) (fxshr (fxand bsum 65535) 8)) (map-u8 quants))))
+
+;; Ones quants for one block.
+(def- ones ((n i64)) -> (list i64)
+  (if (fx<= n 0) nil (cons 1 (ones (fx- n 1)))))
+
+;; Zeros quants for one block.
+(def- zeros-q ((n i64)) -> (list i64)
+  (if (fx<= n 0) nil (cons 0 (zeros-q (fx- n 1)))))
+
+;; F64 list of zeros.
+(def- fzeros ((n i64)) -> (list f64)
+  (if (fx<= n 0) nil (cons 0.0 (fzeros (fx- n 1)))))
+
+;; F64 list of ones.
+(def- fones ((n i64)) -> (list f64)
+  (if (fx<= n 0) nil (cons 1.0 (fones (fx- n 1)))))
+
+;; U8 vector from byte list.
+(def- u8v ((xs (list i64))) -> u8-vec (u8-vec-from-list xs))
+
+;; I32 vector from list.
+(def- i32v ((xs (list i64))) -> i32-vec (i32-vec-from-list xs))
+
+;; F32 vector from list.
+(def- f32v ((xs (list f64))) -> f32-vec (f32-vec-from-list xs))
+
+;; Binary32 rounding basics.
+(def- r32-cases () -> str
+  (cat
+    (w/check "err ok" (rn/err-ok) 0)
+    (w/check "err arg" (rn/err-arg) 1)
+    (w/check "err nonfinite" (rn/err-nonfinite) 5)
+    (w/check "err range" (rn/err-range) 6)
+    (w/check "r32 one" (bits-of (rn/r32 1.5)) (bits-of 1.5))
+    (w/check "r32 add" (bits-of (rn/r32-add 1.5 2.25)) (bits-of (rn/r32 3.75)))
+    (w/check "r32 sub" (bits-of (rn/r32-sub 2.25 1.5)) (bits-of (rn/r32 0.75)))
+    (w/check "r32 mul" (bits-of (rn/r32-mul 2.0 3.0)) (bits-of 6.0))
+    (w/check "r32 div" (bits-of (rn/r32-div 6.0 2.0)) (bits-of 3.0))
+    (w/check "r32 div f64 bits" (f64->bits (rn/r32-div 1.0 3.0)) 4599676419600023552)
+    (w/check "r32 third" (bits-of (rn/r32-div 1.0 3.0)) 1051372203)
+    (w/check "r32 add large" (bits-of (rn/r32-add 10000000000.0 1.0)) 1343554297)
+    (w/check "f16 widen one" (bits-of (rn/f16-bits-to-f32 15360)) (bits-of 1.0))
+    (w/check "f16 widen neg" (bits-of (rn/f16-bits-to-f32 48128)) 3212836864)
+    (w/check "f16 widen zero" (bits-of (rn/f16-bits-to-f32 0)) (bits-of 0.0))
+    (w/check "f32 roundtrip bits" (rn/f32-from-bits (rn/f32-bits 3.25)) 3.25)
+    (w/check "f32 to f16 one" (rn/f32-to-f16-bits 1.0) 15360)
+    (w/check "f32 from bits one" (bits-of (rn/f32-from-bits 1065353216)) 1065353216)
+    (w/check "fmax" (rn/fmax32 1.0 2.0) 2.0)
+    (w/check "fmin" (rn/fmin32 1.0 2.0) 1.0)
+    (w/check "fmax zero sign" (bits-of (rn/fmax32 -0.0 0.0)) (bits-of 0.0))
+    (w/check "fmin zero sign" (bits-of (rn/fmin32 -0.0 0.0)) (bits-of -0.0))
+    (w/check "relu pos" (rn/relu32 2.5) 2.5)
+    (w/check "relu neg" (rn/relu32 -2.5) 0.0)
+    (w/check "finite true" (rn/all-finite-p (list 1.0 2.0)) t)
+    (w/check "finite false" (rn/all-finite-p (list 1.0 (/ 1.0 0.0))) nil)
+    (w/check "sum8 ones" (bits-of (rn/sum8-f32 (list 1.0 2.0 3.0))) (bits-of 6.0))
+    (w/check "dot f32" (bits-of (rn/dot-f32 (list 1.0 2.0) (list 3.0 4.0))) (bits-of 11.0))
+    (w/check "r32 nan canon" (rn/f32-bits (* 0.0 (/ 1.0 0.0))) 2143289344)))
+
+;; Quantization of activations.
+(def- quant-cases () -> str
+  (let ((z (rn/quant-a8-32 (fzeros 32)))
+        (o (rn/quant-a8-32 (fones 32))))
+    (cat
+      (w/check "quant zero status" (car z) (rn/err-ok))
+      (w/check "quant zero len" (len (cdr z)) 36)
+      (w/check "quant wrong len" (car (rn/quant-a8-32 (list 1.0 2.0))) (rn/err-arg))
+      (w/check "quant 256 wrong" (car (rn/quant-a8-256 (fones 32))) (rn/err-arg))
+      (w/check "quant 256 ok status" (car (rn/quant-a8-256 (fones 256))) (rn/err-ok))
+      (w/check "quant 256 len" (len (cdr (rn/quant-a8-256 (fones 256)))) 276)
+      (w/check "quant nonfinite" (car (rn/quant-a8-32 (cons (/ 1.0 0.0) (fzeros 31)))) (rn/err-nonfinite))
+      (w/check "quant nan" (car (rn/quant-a8-32 (cons (/ 0.0 0.0) (fzeros 31)))) (rn/err-nonfinite))
+      (w/check "quant ones bytes" (cdr o) (list 8 32 224 15 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127 127))
+      (w/check "quant zero scale" (car (cdr z)) 0)
+      (w/check "quant spike" (nth 4 (cdr (rn/quant-a8-32 (cons 10.0 (fzeros 31))))) 127)
+      (w/check "quant 256 zero len" (len (cdr (rn/quant-a8-256 (fzeros 256)))) 276)
+      (w/check "quant ties status" (car (rn/quant-a8-32 (list 0.5 1.5 2.5 3.5 4.5 5.5 -0.5 -1.5 -2.5 -3.5 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 -1.0 -2.0 -3.0 -4.0 0.25 0.75 1.25 2.75 6.25 127.0 -127.0))) 0)
+      (w/check "quant ties bytes" (cdr (rn/quant-a8-32 (list 0.5 1.5 2.5 3.5 4.5 5.5 -0.5 -1.5 -2.5 -3.5 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 -1.0 -2.0 -3.0 -4.0 0.25 0.75 1.25 2.75 6.25 127.0 -127.0))) (list 0 60 66 0 0 2 2 4 4 6 0 254 254 252 0 1 2 3 4 5 6 7 8 9 10 255 254 253 252 0 1 1 3 6 127 129))
+      (w/check "quant round bytes" (cdr (rn/quant-a8-32 (list 5.0 1.0 0.5 10.0 -5.0 2.5 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))) (list 10 45 178 0 64 13 6 127 192 32 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+      (w/check "quant 32 range" (car (rn/quant-a8-32 (cons 9000000.0 (fzeros 31)))) 6)
+      (w/check "quant 32 tiny" (cdr (rn/quant-a8-32 (list 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001 0.0000001))) (rep-i64 0 36))
+      (w/check "quant 256 range" (car (rn/quant-a8-256 (cons 30000000000000000000.0 (fzeros 255)))) 6)
+      (w/check "quant 256 at 2^64 status" (car (rn/quant-a8-256 (cons (rn/f32-from-bits 1602224128) (fzeros 255)))) 0)
+      (w/check "quant 256 at 2^64 len" (len (cdr (rn/quant-a8-256 (cons (rn/f32-from-bits 1602224128) (fzeros 255))))) 276)
+      (w/check "quant 256 tiny" (cdr (rn/quant-a8-256 (fzeros 256))) (rep-i64 0 276))
+      (w/check "quant 256 tiny small" (cdr (rn/quant-a8-256 (cons 1e-25 (fzeros 255)))) (rep-i64 0 276))
+      (w/check "quant 256 at 2^-80 status" (car (rn/quant-a8-256 (cons (rn/f32-from-bits 394264576) (fzeros 255)))) 0)
+      (w/check "quant 256 at 2^-80 len" (len (cdr (rn/quant-a8-256 (cons (rn/f32-from-bits 394264576) (fzeros 255))))) 276)
+      (w/check "quant 256 at 2^-80 spike" (nth 20 (cdr (rn/quant-a8-256 (cons (rn/f32-from-bits 394264576) (fzeros 255))))) 127)
+      (w/check "quant 256 ones payload" (cdr (rn/quant-a8-256 (fones 256))) (append (list 4 2 1 60 224 15 224 15 224 15 224 15 224 15 224 15 224 15 224 15) (rep-i64 127 256))))))
+
+;; Dot products over quantized blocks with hand isums.
+(def- dot-cases () -> str
+  (let ((w1 (q8-block 1.0 (ones 32)))
+        (a1 (a8-block 1.0 32 (ones 32)))
+        (w0 (q8-block 1.0 (zeros-q 32)))
+        (a0 (a8-block 1.0 0 (zeros-q 32))))
+    (cat
+      (w/check "dot q8 ones" (bits-of (rn/dot-q8-0-a8-32 w1 a1 1)) (bits-of 32.0))
+      (w/check "dot q8 zeros" (bits-of (rn/dot-q8-0-a8-32 w0 a0 1)) (bits-of 0.0))
+      (w/check "dot q8 half scale" (bits-of (rn/dot-q8-0-a8-32 (q8-block 0.5 (ones 32)) a1 1)) (bits-of 16.0))
+      (w/check "dot q8 two blocks" (bits-of (rn/dot-q8-0-a8-32 (append w1 w1) (append a1 a1) 2)) (bits-of 64.0))
+      (w/check "dot q4 zeros" (bits-of (rn/dot-q4-0-a8-32 (append (list 0 60) (zeros-q 16)) a0 1)) (bits-of 0.0))
+      (w/check "dot f32 lanes" (bits-of (rn/dot-f32 (fones 16) (fones 16))) 1098907648)
+      (w/check "sum8 lanes" (bits-of (rn/sum8-f32 (fones 16))) 1098907648)
+      (w/check "dot8 small" (bits-of (rn/dot8-f32v (f32v (fones 8)) 0 (f32v (fones 8)) 0 8)) 1090519040)
+      (w/check "mat pack len" (len (rn/mat-pack-new (list (list 1.0 2.0)) 2 0 t t 2)) 3)
+      (w/check "mat pack exact" (bits-of (f32-vec-ref (rn/mat-pack-new (list (list 1.0 2.0)) 2 0 t t 2) 1)) 1073741824))))
+
+;; Mixed signs, per-block scales and K kernels, with Python bit answers.
+(def- dot-extra-cases () -> str
+  (let* ((w0 (q8-block 0.1 (rep-i64 56 32)))
+         (a0 (a8-block 0.1 0 (rep-i64 56 32)))
+         (w1 (q8-block 0.1 (rep-i64 56 32)))
+         (a1 (a8-block 0.1 0 (rep-i64 200 32)))
+         (w2 (q8-block 0.1 (rep-i64 1 32)))
+         (a2 (a8-block 0.1 0 (rep-i64 1 32)))
+         (qw1 (append (f16le 1.0) (rep-i64 153 16)))
+         (aq05 (a8-block 0.5 32 (rep-i64 1 32)))
+         (qw0 (append (f16le 1.0) (rep-i64 0 16)))
+         (aqneg (a8-block 1.0 0 (rep-i64 255 32)))
+         (w0k (q4k-block 1.0 0.5 1 34))
+         (a0k (a256-block 1.0 (list 10 -5 3 0 1 2 -1 0) (append (rep-i64 1 192) (rep-i64 255 64))))
+         (w1k (q4k-block 0.5 0.25 2 119))
+         (a1k (a256-block 0.5 (list -3 7 -2 4 0 -6 5 1) (append (rep-i64 255 64) (rep-i64 1 192))))
+         (w06 (q6k-block 0 1 1 1.0))
+         (a06 (a256-block 1.0 (list 0 0 0 0 0 0 0 0) (rep-i64 1 256)))
+         (w16 (q6k-block 255 2 3 0.5))
+         (qw-uneq (append (f16le 1.0) (rep-i64 33 16)))
+         (aq-uneq (a8-block 0.5 32 (append (rep-i64 1 16) (rep-i64 3 16))))
+         (whigh (append (append (f16le 1.0) (f16le 0.5)) (append (list 192 0 0 0 0 0 0 0 255 255 255 255) (rep-i64 34 128))))
+         (wvar (append (append (f16le 0.5) (f16le 0.25)) (append (list 1 2 3 4 5 6 7 8 9 10 11 12) (rep-i64 119 128))))
+         (w6high (append (rep-i64 0 192) (append (rep-i64 127 8) (append (rep-i64 128 8) (f16le 1.0)))))
+         (w6var (append (rep-i64 255 192) (append (list 2 4 6 8 10 12 14 16) (append (list 112 113 114 115 116 117 118 119) (f16le 0.5)))))
+         (a16 (a256-block 0.5 (list 0 0 0 0 0 0 0 0) (rep-i64 255 256))))
+    (cat
+      (w/check "dot q8 cancel" (bits-of (rn/dot-q8-0-a8-32 (append w0 (append w1 w2)) (append a0 (append a1 a2)) 3)) 1050918912)
+      (w/check "dot q8 diff scale" (bits-of (rn/dot-q8-0-a8-32 (append (q8-block 1.0 (ones 32)) (q8-block 0.5 (ones 32))) (append (a8-block 1.0 32 (ones 32)) (a8-block 1.0 32 (ones 32))) 2)) 1111490560)
+      (w/check "dot q4 mixed" (bits-of (rn/dot-q4-0-a8-32 qw1 aq05 1)) 1098907648)
+      (w/check "dot q4 neg" (bits-of (rn/dot-q4-0-a8-32 qw0 aqneg 1)) 1132462080)
+      (w/check "dot q4 two scale" (bits-of (rn/dot-q4-0-a8-32 (append qw1 qw0) (append aq05 aqneg) 2)) 1132986368)
+      (w/check "dot q4k one" (bits-of (rn/dot-q4-k-a8-256 w0k a0k 1)) 1132199936)
+      (w/check "dot q4k two" (bits-of (rn/dot-q4-k-a8-256 (append w0k w1k) (append a0k a1k) 2)) 1143906304)
+      (w/check "dot q6k one" (bits-of (rn/dot-q6-k-a8-256 w06 a06 1)) 3321888768)
+      (w/check "dot q6k two" (bits-of (rn/dot-q6-k-a8-256 (append w06 w16) (append a06 a16) 2)) 3326967808)
+      (w/check "dot q4 unequal halves" (bits-of (rn/dot-q4-0-a8-32 qw-uneq aq-uneq 1)) 3276275712)
+      (w/check "dot q4k high bits" (bits-of (rn/dot-q4-k-a8-256 whigh a0k 1)) 1161760768)
+      (w/check "dot q4k varied scales" (bits-of (rn/dot-q4-k-a8-256 wvar a1k 1)) 1159767552)
+      (w/check "dot q6k high bits" (bits-of (rn/dot-q6-k-a8-256 w6high a06 1)) 1166016512)
+      (w/check "dot q6k varied scales" (bits-of (rn/dot-q6-k-a8-256 w6var a16 1)) 3354474496))))
+
+;; Native Q8 kernels: sizes, isum, row dot and GEMV.
+(def- kernel-cases () -> str
+  (let ((wq (u8v (q8-block 1.0 (ones 32))))
+        (aq (u8v (a8-block 1.0 32 (ones 32))))
+        (wq0 (u8v (q8-block 1.0 (zeros-q 32))))
+        (aq0 (u8v (a8-block 1.0 0 (zeros-q 32))))
+        (wq2 (u8v (append (q8-block 1.0 (ones 32)) (q8-block 1.0 (ones 32)))))
+        (aq2 (u8v (append (a8-block 1.0 32 (ones 32)) (a8-block 1.0 32 (ones 32)))))
+        (wn (u8v (append (q8-block 0.5 (rep-i64 200 32)) (q8-block 1.0 (rep-i64 1 32)))))
+        (an (u8v (append (a8-block 1.5 0 (rep-i64 200 32)) (a8-block 2.25 0 (rep-i64 255 32)))))
+        (wg (u8v (append (q8-block 28.0 (rep-i64 10 32)) (q8-block 15.0 (append (rep-i64 255 16) (rep-i64 0 16))))))
+        (ag (u8v (a8-block 0.5 32 (ones 32)))))
+    (cat
+      (w/check "q8 block bytes" (kq/q8-0-block-bytes) 34)
+      (w/check "a8 block bytes" (kq/a8-32-block-bytes) 36)
+      (w/check "block elems" (kq/q8-0-block-elems) 32)
+      (w/check "isum ones" (kq/q8-0-block-isum wq 2 aq 4) 32)
+      (w/check "isum zeros" (kq/q8-0-block-isum wq0 2 aq0 4) 0)
+      (w/check "dot row ones" (bits-of (kq/q8-0-dot-row wq aq 1)) (bits-of 32.0))
+      (w/check "dot row zeros" (bits-of (kq/q8-0-dot-row wq0 aq0 1)) (bits-of 0.0))
+      (w/check "dot row bits" (kq/q8-0-dot-row-bits wq aq 1) (rn/f32-bits 32.0))
+      (w/check "dot row two" (bits-of (kq/q8-0-dot-row wq2 aq2 2)) (bits-of 64.0))
+      (w/check "dot row empty" (bits-of (kq/q8-0-dot-row wq aq 0)) (bits-of 0.0))
+      (w/check "dot row at offset" (bits-of (kq/q8-0-dot-row-at wq2 34 aq2 1)) (bits-of 32.0))
+      (w/check "gemv one row" (bits-of (f32-vec-ref (kq/q8-0-gemv wq aq 1 1) 0)) 1107296256)
+      (w/check "gemv two rows" (bits-of (f32-vec-ref (kq/q8-0-gemv wq2 aq 2 1) 1)) 1107296256)
+      (w/check "gemv empty" (len (kq/q8-0-gemv wq aq 0 1)) 0)
+      (w/check "isum i32" (kq/q8-0-block-isum-i32 (i32v (ones 32)) (i32v (ones 32)) 0 32) 32)
+      (w/check "unpack q8" (i32-vec-ref (cdr (kq/q8-0-unpack-q8-row! wq 0 1 (i32-vec-make 32 0) (i32-vec-make 1 0))) 0) 15360)
+      (w/check "unpack a8" (i32-vec-ref (cdr (kq/q8-0-unpack-a8-row! aq 1 (i32-vec-make 32 0) (i32-vec-make 1 0))) 0) 15360)
+      (w/check "dot i32 row" (bits-of (kq/q8-0-dot-row-i32
+                   (car (kq/q8-0-unpack-q8-row! wq 0 1 (i32-vec-make 32 0) (i32-vec-make 1 0)))
+                   (cdr (kq/q8-0-unpack-q8-row! wq 0 1 (i32-vec-make 32 0) (i32-vec-make 1 0)))
+                   (car (kq/q8-0-unpack-a8-row! aq 1 (i32-vec-make 32 0) (i32-vec-make 1 0)))
+                   (cdr (kq/q8-0-unpack-a8-row! aq 1 (i32-vec-make 32 0) (i32-vec-make 1 0)))
+                   1)) 1107296256)
+      (w/check "f16 widen one" (bits-of (kq/q8-0-f16-widen 15360)) 1065353216)
+      (w/check "f32 bits one" (kq/q8-0-f32-bits 1.0) 1065353216)
+      (w/check "dot row neg two blocks" (bits-of (kq/q8-0-dot-row wn an 2)) 1200806912)
+      (w/check "dot row neg two blocks i32" (bits-of (kq/q8-0-dot-row-i32
+                   (car (kq/q8-0-unpack-q8-row! wn 0 2 (i32-vec-make 64 0) (i32-vec-make 2 0)))
+                   (cdr (kq/q8-0-unpack-q8-row! wn 0 2 (i32-vec-make 64 0) (i32-vec-make 2 0)))
+                   (car (kq/q8-0-unpack-a8-row! an 2 (i32-vec-make 64 0) (i32-vec-make 2 0)))
+                   (cdr (kq/q8-0-unpack-a8-row! an 2 (i32-vec-make 64 0) (i32-vec-make 2 0)))
+                   2)) 1200806912)
+      (w/check "gemv row big" (bits-of (f32-vec-ref (kq/q8-0-gemv wg ag 2 1) 0)) 1166802944)
+      (w/check "gemv row neg" (bits-of (f32-vec-ref (kq/q8-0-gemv wg ag 2 1) 1)) 3270508544))))
+
+;; Safetensors quantization and scale checks.
+(def- safe-cases () -> str
+  (let ((f32-row (f32-payload (fones 32)))
+        (f32-64 (f32-payload (fones 64))))
+    (cat
+      (w/check "quant row len" (len (st/q8-0-quantize-row f32-row 0 1)) 34)
+      (w/check "quant row zero" (len (st/q8-0-quantize-row (f32-payload (fzeros 32)) 0 1)) 34)
+      (w/check "quant row bad off" (st/q8-0-quantize-row f32-row -1 1) "")
+      (w/check "quant row bad nb" (st/q8-0-quantize-row f32-row 0 0) "")
+      (w/check "quant row bad nb big" (st/q8-0-quantize-row f32-row 0 2) "")
+      (w/check "quant matrix len" (len (st/q8-0-quantize f32-64 32 2)) 68)
+      (w/check "quant matrix bad k" (st/q8-0-quantize f32-64 31 2) "")
+      (w/check "quant matrix bad rows" (st/q8-0-quantize f32-64 32 0) "")
+      (w/check "quant matrix overflow" (st/q8-0-quantize f32-64 32 3) "")
+      (w/check "f32 to f16 len" (len (cdr (st/f32-bytes-to-f16 f32-row))) 64)
+      (w/check "f32 to f16 ok" (car (st/f32-bytes-to-f16 f32-row)) t)
+      (w/check "f32 to f16 bad len" (car (st/f32-bytes-to-f16 "abc")) nil)
+      (w/check "scales finite ok" (st/q8-0-scales-finite-p (st/q8-0-quantize-row f32-row 0 1)) t)
+      (w/check "scales finite bad len" (st/q8-0-scales-finite-p "abc") nil)
+      (w/check "quant ones scale bits" (ad-u16 (st/q8-0-quantize-row f32-row 0 1) 0) (rn/f32-to-f16-bits (rn/r32-div 1.0 127.0))))))
+
+;; Little-endian u16 helper for byte payloads.
+(def- ad-u16 ((b str) (i i64)) -> i64 (bytes-u16-at b i))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (r32-cases) (quant-cases) (dot-cases) (dot-extra-cases) (kernel-cases) (safe-cases))))

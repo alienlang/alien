@@ -1,0 +1,250 @@
+;;; Tensor layout, strides and tiling for win64_ml_mobile_bpe_parity_test.aln.
+;;; Small patterned buffers carry exact pack and unpack answers by hand, and every
+;;; geometry helper carries its exact edge and one past it.
+
+(import mb_show :as w)
+(import ml_mobile.ampk_defs :as ad)
+(import ml_mobile.ampk_format :as af)
+(import ml_mobile.ggml_stream :as gm)
+(import ml_mobile.gguf_stream :as gs)
+(import ml_mobile.ref_layout :as rl)
+(import ml_mobile.safetensors_stream :as st)
+
+;; Pattern with a seed.
+(def- seeded ((seed i64) (n i64)) -> str
+  (if (fx<= n 0) "" (w/raw (w/ints seed n 256))))
+
+;; Roundtrip of one pack pair.
+(def- rt-pack ((packed (pair str str)) (unpack (fn (str str i64 i64) str)) (rows i64) (nb i64) (raw str)) -> bool
+  (equal (unpack (car packed) (cdr packed) rows nb) raw))
+
+;; Pack then unpack Q4_0 layout 1.
+(def- q4-l1-rt ((rows i64) (nb i64)) -> bool
+  (let* ((raw (seeded (+ rows (* nb 3)) (fx* (fx* rows nb) 18)))
+         (p (rl/pack-layout1-q4-0 raw rows nb)))
+    (rt-pack p (lambda ((a str) (b str) (r i64) (n i64)) -> str (rl/unpack-layout1-q4-0 a b r n)) rows nb raw)))
+
+;; Pack then unpack Q8_0 layout 1.
+(def- q8-l1-rt ((rows i64) (nb i64)) -> bool
+  (let* ((raw (seeded (+ rows (* nb 5)) (fx* (fx* rows nb) 34)))
+         (p (rl/pack-layout1-q8-0 raw rows nb)))
+    (rt-pack p (lambda ((a str) (b str) (r i64) (n i64)) -> str (rl/unpack-layout1-q8-0 a b r n)) rows nb raw)))
+
+;; Pack then unpack Q4_0 layout 2.
+(def- q4-l2-rt ((rows i64) (nb i64)) -> bool
+  (let* ((raw (seeded (+ rows (* nb 7)) (fx* (fx* rows nb) 18)))
+         (p (rl/pack-layout2-q4-0 raw rows nb)))
+    (rt-pack p (lambda ((a str) (b str) (r i64) (n i64)) -> str (rl/unpack-layout2-q4-0 a b r n)) rows nb raw)))
+
+;; Pack then unpack Q8_0 layout 2.
+(def- q8-l2-rt ((rows i64) (nb i64)) -> bool
+  (let* ((raw (seeded (+ rows (* nb 11)) (fx* (fx* rows nb) 34)))
+         (p (rl/pack-layout2-q8-0 raw rows nb)))
+    (rt-pack p (lambda ((a str) (b str) (r i64) (n i64)) -> str (rl/unpack-layout2-q8-0 a b r n)) rows nb raw)))
+
+;; Pack then unpack Q4_K layout 3.
+(def- q4k-l3-rt ((rows i64) (nb i64)) -> bool
+  (let* ((raw (seeded (+ rows (* nb 13)) (fx* (fx* rows nb) 144)))
+         (p (rl/pack-layout3-q4-k raw rows nb)))
+    (rt-pack p (lambda ((a str) (b str) (r i64) (n i64)) -> str (rl/unpack-layout3-q4-k a b r n)) rows nb raw)))
+
+;; Pack then unpack Q6_K layout 3.
+(def- q6k-l3-rt ((rows i64) (nb i64)) -> bool
+  (let* ((raw (seeded (+ rows (* nb 17)) (fx* (fx* rows nb) 210)))
+         (p (rl/pack-layout3-q6-k raw rows nb)))
+    (rt-pack p (lambda ((a str) (b str) (r i64) (n i64)) -> str (rl/unpack-layout3-q6-k a b r n)) rows nb raw)))
+
+;; Constants, magic and counts from ampk_defs.
+(def- defs-cases () -> str
+  (cat
+    (w/check "magic" (ad/magic) 1263553857)
+    (w/check "major" (ad/major-version) 1)
+    (w/check "minor" (ad/minor-version) 0)
+    (w/check "slots" (ad/slots) 16)
+    (w/check "slot bytes" (ad/slot-bytes) 32)
+    (w/check "header bytes" (ad/header-bytes) 128)
+    (w/check "meta offset" (ad/meta-offset) 640)
+    (w/check "prefix bytes" (ad/prefix-bytes) 1152)
+    (w/check "value limit" (ad/value-limit) 281474976710656)
+    (w/check "sec meta" (ad/sec-meta) 1)
+    (w/check "sec tensors" (ad/sec-tensors) 2)
+    (w/check "sec weights" (ad/sec-weights) 3)
+    (w/check "sec plan" (ad/sec-plan) 4)
+    (w/check "sec memplan" (ad/sec-memplan) 5)
+    (w/check "sec tokenizer" (ad/sec-tokenizer) 6)
+    (w/check "block elems f32" (ad/block-elems 0) 1)
+    (w/check "block bytes f32" (ad/block-bytes 0) 4)
+    (w/check "block elems q4" (ad/block-elems 2) 32)
+    (w/check "block bytes q4" (ad/block-bytes 2) 18)
+    (w/check "block elems q8" (ad/block-elems 8) 32)
+    (w/check "block bytes q8" (ad/block-bytes 8) 34)
+    (w/check "block elems k" (ad/block-elems 12) 256)
+    (w/check "block bytes k" (ad/block-bytes 12) 144)
+    (w/check "block elems q6" (ad/block-elems 14) 256)
+    (w/check "block bytes q6" (ad/block-bytes 14) 210)
+    (w/check "block unknown elems" (ad/block-elems 99) 256)
+    (w/check "block unknown bytes" (ad/block-bytes 99) 210)
+    (w/check "geom unknown" (ad/block-geometry 99) nil)
+    (w/check "layout f32 zero" (ad/layout-ok 0 0) t)
+    (w/check "layout f32 one" (ad/layout-ok 0 1) nil)
+    (w/check "layout q4 two" (ad/layout-ok 2 2) t)
+    (w/check "layout q4 three" (ad/layout-ok 2 3) nil)
+    (w/check "layout k three" (ad/layout-ok 12 3) t)
+    (w/check "layout k two" (ad/layout-ok 12 2) nil)
+    (w/check "tensor count max" (ad/tensor-count-max) 16384)
+    (w/check "span count max" (ad/span-count-max) 1024)
+    (w/check "program count max" (ad/program-count-max) 8)
+    (w/check "role count max" (ad/role-count-max) 32)))
+
+;; Little-endian and arithmetic helpers.
+(def- arith-cases () -> str
+  (let ((s (w/raw (list 1 2 3 4 5 6 7 8 9 10))))
+    (cat
+      (w/check "u16" (ad/u16 s 0) 513)
+      (w/check "u32" (ad/u32 s 0) 67305985)
+      (w/check "u64 lo" (ad/u64-at s 0) 576460752370729473)
+      (w/check "u64 eq" (ad/u64-eq s 0 578437695752307201) t)
+      (w/check "u64 eq false" (ad/u64-eq s 0 123) nil)
+      (w/check "le16" (ad/le16 513) (w/raw (list 1 2)))
+      (w/check "le32" (ad/le32 67305985) (w/raw (list 1 2 3 4)))
+      (w/check "align up" (ad/align-up 17 16) 32)
+      (w/check "align exact" (ad/align-up 32 16) 32)
+      (w/check "align zero" (ad/align-up 0 16) 0)
+      (w/check "mul48 ok" (ad/mul48 1000 2000) 2000000)
+      (w/check "mul48 overflow" (ad/mul48 281474976710656 1) -1)
+      (w/check "mul48 huge" (ad/mul48 100000000 100000000) -1)
+      (w/check "mul48 zero" (ad/mul48 0 999999) 0)
+      (w/check "mul48 edge pass" (ad/mul48 3 93824992236885) 281474976710655)
+      (w/check "mul48 edge fail" (ad/mul48 3 93824992236886) -1)
+      (w/check "mul48 big zero" (ad/mul48 281474976710656 0) -1)
+      (w/check "member hit" (ad/member-p 3 (list 1 2 3)) t)
+      (w/check "member miss" (ad/member-p 9 (list 1 2 3)) nil)
+      (w/check "zeros empty" (ad/zeros 0) "")
+      (w/check "zeros len" (len (ad/zeros 8)) 8)
+      (w/check "zeros all" (ad/zeros-p (ad/zeros 8) 0 8) t)
+      (w/check "zeros mixed" (ad/zeros-p (w/raw (list 0 1 0)) 0 3) nil)
+      (w/check "bytes lt" (ad/bytes-lt-p "a" "b") t)
+      (w/check "bytes gt" (ad/bytes-lt-p "b" "a") nil)
+      (w/check "bytes eq" (ad/bytes-lt-p "a" "a") nil)
+      (w/check "bytes prefix" (ad/bytes-lt-p "a" "ab") t)
+      (w/check "utf8 ascii" (ad/utf8-ok-p "abc" 0 3) t)
+      (w/check "utf8 euro" (ad/utf8-ok-p (w/utf8 (list 8364)) 0 3) t)
+      (w/check "utf8 lone" (ad/utf8-ok-p (w/raw (list 128)) 0 1) nil)
+      (w/check "utf8 overlong" (ad/utf8-ok-p (w/raw (list 192 128)) 0 2) nil)
+      (w/check "utf8 surrogate" (ad/utf8-ok-p (w/raw (list 237 160 128)) 0 3) nil)
+      (w/check "utf8 trunc" (ad/utf8-ok-p (w/raw (list 226 130)) 0 2) nil)
+      (w/check "utf8 empty range" (ad/utf8-ok-p "abc" 1 1) t)
+      (w/check "sort simple" (ad/sort-merges (list (list 2 1) (list 1 2))) (list (list 1 2) (list 2 1)))
+      (w/check "sort dup" (ad/sort-merges (list (list 1 1) (list 1 1))) (list (list 1 1) (list 1 1)))
+      (w/check "msort" (ad/msort (list 3 1 2) (lambda ((a i64) (b i64)) -> bool (fx< a b))) (list 1 2 3))
+      (w/check "enc u32s" (ad/enc-u32s (list 1 2)) (w/raw (list 1 0 0 0 2 0 0 0))))))
+
+;; Tensor sizes by layout with N and N+1 edges.
+(def- sizes-cases () -> str
+  (cat
+    (w/check "size f32 l0" (af/tensor-sizes 0 0 (list 4 3)) (cons 48 0))
+    (w/check "size q4 l0" (af/tensor-sizes 2 0 (list 32 5)) (cons 90 0))
+    (w/check "size q4 l1" (af/tensor-sizes 2 1 (list 32 5)) (cons 128 16))
+    (w/check "size q8 l2" (af/tensor-sizes 8 2 (list 64 7)) (cons 512 32))
+    (w/check "size q4k l3" (af/tensor-sizes 12 3 (list 256 3)) (cons 384 48))
+    (w/check "size q6k l0" (af/tensor-sizes 14 0 (list 256 2)) (cons 420 0))
+    (w/check "size bad dtype" (af/tensor-sizes 99 0 (list 256 2)) (cons -1 -1))
+    (w/check "size bad layout" (af/tensor-sizes 2 3 (list 32 2)) (cons -1 -1))
+    (w/check "size bad empty" (af/tensor-sizes 0 0 nil) (cons -1 -1))
+    (w/check "size bad align" (af/tensor-sizes 2 0 (list 33 2)) (cons -1 -1))
+    (w/check "size bad zero dim" (af/tensor-sizes 0 0 (list 0 2)) (cons -1 -1))
+    (w/check "size f16 l0" (af/tensor-sizes 1 0 (list 5 4)) (cons 40 0))
+    (w/check "gguf bytes f32" (gs/gguf-tensor-bytes 0 (list 4 3)) 48)
+    (w/check "gguf bytes q8" (gs/gguf-tensor-bytes 8 (list 32 5)) 170)
+    (w/check "gguf bytes bad" (gs/gguf-tensor-bytes 2 (list 33 1)) -1)
+    (w/check "ggml bytes f32" (gm/ggml-tensor-bytes 0 (list 4 3)) 48)
+    (w/check "ggml bytes q8" (gm/ggml-tensor-bytes 8 (list 32 5)) 170)
+    (w/check "ggml bytes scalar" (gm/ggml-tensor-bytes 0 nil) 4)
+    (w/check "ggml magic" (gm/ggml-magic) 1734831468)
+    (w/check "gguf dtype name" (gs/gguf-dtype-name 8) "Q8_0")
+    (w/check "gguf dtype name unknown" (gs/gguf-dtype-name 99) "GGUF_TYPE_99")
+    (w/check "ggml dtype name" (gm/ggml-dtype-name 12) "Q4_K")
+    (w/check "gguf supported" (gs/gguf-supported-dtype-p 30) t)
+    (w/check "gguf unsupported" (gs/gguf-supported-dtype-p 3) nil)
+    (w/check "ggml supported" (gm/ggml-supported-dtype-p 8) t)
+    (w/check "ggml unsupported" (gm/ggml-supported-dtype-p 2) nil)
+    (w/check "st dtype f32" (st/st-dtype-size "F32") 4)
+    (w/check "st dtype f16" (st/st-dtype-size "F16") 2)
+    (w/check "st dtype unknown" (st/st-dtype-size "X9") 0)
+    (w/check "st numel" (st/st-numel (list 2 3 4)) 24)
+    (w/check "st numel scalar" (st/st-numel nil) 1)
+    (w/check "st numel zero" (st/st-numel (list 0 5)) 0)
+    (w/check "st numel negative" (st/st-numel (list -1 5)) -1)
+    (w/check "f16 widen one" (ad/u32 (cdr (gs/f16-to-f32-bytes (w/raw (list 0 60)))) 0) 1065353216)
+    (w/check "bf16 widen" (ad/u32 (cdr (gs/bf16-to-f32-bytes (w/raw (list 128 63)))) 0) 1065353216)
+    (w/check "f16 odd" (car (gs/f16-to-f32-bytes "x")) nil)))
+
+;; Layout pack and unpack answers for tiny buffers.
+(def- layout-cases () -> str !try
+  (let ((raw-q4 (w/raw (w/ints 11 (fx* 1 18) 256))))
+    (cat
+      (w/check "l1 q4 roundtrip" (rl/unpack-layout1-q4-0 (car (rl/pack-layout1-q4-0 raw-q4 1 1)) (cdr (rl/pack-layout1-q4-0 raw-q4 1 1)) 1 1) raw-q4)
+      (w/check "l1 q4 roundtrip 4x2" (rl/unpack-layout1-q4-0 (car (rl/pack-layout1-q4-0 (seeded 25 (fx* (fx* 4 2) 18)) 4 2)) (cdr (rl/pack-layout1-q4-0 (seeded 25 (fx* (fx* 4 2) 18)) 4 2)) 4 2) (seeded 25 (fx* (fx* 4 2) 18)))
+      (w/check "l1 q8 roundtrip" (rl/unpack-layout1-q8-0 (car (rl/pack-layout1-q8-0 (seeded 21 34) 1 1)) (cdr (rl/pack-layout1-q8-0 (seeded 21 34) 1 1)) 1 1) (seeded 21 34))
+      (w/check "l2 q4 roundtrip" (rl/unpack-layout2-q4-0 (car (rl/pack-layout2-q4-0 (seeded 24 (fx* 8 18)) 8 1)) (cdr (rl/pack-layout2-q4-0 (seeded 24 (fx* 8 18)) 8 1)) 8 1) (seeded 24 (fx* 8 18)))
+      (w/check "l2 q8 roundtrip" (rl/unpack-layout2-q8-0 (car (rl/pack-layout2-q8-0 (seeded 33 (fx* (fx* 3 2) 34)) 3 2)) (cdr (rl/pack-layout2-q8-0 (seeded 33 (fx* (fx* 3 2) 34)) 3 2)) 3 2) (seeded 33 (fx* (fx* 3 2) 34)))
+      (w/check "l3 q4k roundtrip" (rl/unpack-layout3-q4-k (car (rl/pack-layout3-q4-k (seeded 33 144) 1 1)) (cdr (rl/pack-layout3-q4-k (seeded 33 144) 1 1)) 1 1) (seeded 33 144))
+      (w/check "l3 q6k roundtrip" (rl/unpack-layout3-q6-k (car (rl/pack-layout3-q6-k (seeded 44 (fx* 2 210)) 2 1)) (cdr (rl/pack-layout3-q6-k (seeded 44 (fx* 2 210)) 2 1)) 2 1) (seeded 44 (fx* 2 210)))
+      (w/check "l1 q4 quant len" (len (car (rl/pack-layout1-q4-0 raw-q4 1 1))) 64)
+      (w/check "l1 q4 scale len" (len (cdr (rl/pack-layout1-q4-0 raw-q4 1 1))) 8)
+      (w/check "l1 q8 quant len" (len (car (rl/pack-layout1-q8-0 (seeded 21 34) 1 1))) 128)
+      (w/check "l1 q8 scale len" (len (cdr (rl/pack-layout1-q8-0 (seeded 21 34) 1 1))) 8)
+      (w/check "l3 q4k quant len" (len (car (rl/pack-layout3-q4-k (seeded 33 144) 1 1))) 128)
+      (w/check "l3 q4k hdr len" (len (cdr (rl/pack-layout3-q4-k (seeded 33 144) 1 1))) 16)
+      (w/check "empty pack" (rl/pack-layout1-q4-0 "" 0 1) (cons "" ""))
+      (w/check "pack trunc refused" (w/threw (lambda () -> any (rl/pack-layout1-q4-0 "short" 1 1))) t)
+      (w/check "unpack trunc refused" (w/threw (lambda () -> any (rl/unpack-layout1-q4-0 "a" "b" 1 1))) t)
+      (w/check "wide roundtrip 5x1" (rl/unpack-layout1-q4-0 (car (rl/pack-layout1-q4-0 (seeded 99 (fx* 5 18)) 5 1)) (cdr (rl/pack-layout1-q4-0 (seeded 99 (fx* 5 18)) 5 1)) 5 1) (seeded 99 (fx* 5 18)))
+      (w/check "wide roundtrip 1x2" (rl/unpack-layout1-q4-0 (car (rl/pack-layout1-q4-0 (seeded 99 (fx* 2 18)) 1 2)) (cdr (rl/pack-layout1-q4-0 (seeded 99 (fx* 2 18)) 1 2)) 1 2) (seeded 99 (fx* 2 18))))))
+
+;; Exact packed bytes for two distinct rows per layout and dtype.
+(def- packed-cases () -> str !try
+  (cat
+    (w/check "l1 q4 bytes one quant" (car (rl/pack-layout1-q4-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18)) 1 1)) (w/raw (list 139 140 141 142 143 128 129 130 131 132 133 134 135 152 153 154 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+    (w/check "l1 q4 bytes one scales" (cdr (rl/pack-layout1-q4-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18)) 1 1)) (w/raw (list 1 2 0 0 0 0 0 0)))
+    (w/check "l1 q4 bytes two quant" (car (rl/pack-layout1-q4-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36)) 2 1)) (w/raw (list 139 140 141 142 143 128 129 130 131 132 133 134 135 152 153 154 157 158 159 144 145 146 147 148 149 150 151 168 169 170 171 172 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+    (w/check "l1 q4 bytes two scales" (cdr (rl/pack-layout1-q4-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36)) 2 1)) (w/raw (list 1 2 19 20 0 0 0 0)))
+    (w/check "l1 q8 bytes one quant" (car (rl/pack-layout1-q8-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34)) 1 1)) (w/raw (list 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+    (w/check "l1 q8 bytes one scales" (cdr (rl/pack-layout1-q8-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34)) 1 1)) (w/raw (list 1 2 0 0 0 0 0 0)))
+    (w/check "l1 q8 bytes two quant" (car (rl/pack-layout1-q8-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68)) 2 1)) (w/raw (list 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+    (w/check "l1 q8 bytes two scales" (cdr (rl/pack-layout1-q8-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68)) 2 1)) (w/raw (list 1 2 35 36 0 0 0 0)))
+    (w/check "l2 q4 bytes one quant" (car (rl/pack-layout2-q4-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18)) 1 1)) (w/raw (list 139 140 141 142 143 128 129 130 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 131 132 133 134 135 152 153 154 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+    (w/check "l2 q4 bytes one scales" (cdr (rl/pack-layout2-q4-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18)) 1 1)) (w/raw (list 1 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+    (w/check "l2 q4 bytes two quant" (car (rl/pack-layout2-q4-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36)) 2 1)) (w/raw (list 139 140 141 142 143 128 129 130 157 158 159 144 145 146 147 148 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 131 132 133 134 135 152 153 154 149 150 151 168 169 170 171 172 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+    (w/check "l2 q4 bytes two scales" (cdr (rl/pack-layout2-q4-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36)) 2 1)) (w/raw (list 1 2 19 20 0 0 0 0 0 0 0 0 0 0 0 0)))
+    (w/check "l2 q8 bytes one quant" (car (rl/pack-layout2-q8-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34)) 1 1)) (w/raw (list 3 4 5 6 7 8 9 10 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 11 12 13 14 15 16 17 18 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 19 20 21 22 23 24 25 26 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 27 28 29 30 31 32 33 34 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+    (w/check "l2 q8 bytes one scales" (cdr (rl/pack-layout2-q8-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34)) 1 1)) (w/raw (list 1 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+    (w/check "l2 q8 bytes two quant" (car (rl/pack-layout2-q8-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68)) 2 1)) (w/raw (list 3 4 5 6 7 8 9 10 37 38 39 40 41 42 43 44 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 11 12 13 14 15 16 17 18 45 46 47 48 49 50 51 52 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 19 20 21 22 23 24 25 26 53 54 55 56 57 58 59 60 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 27 28 29 30 31 32 33 34 61 62 63 64 65 66 67 68 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+    (w/check "l2 q8 bytes two scales" (cdr (rl/pack-layout2-q8-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68)) 2 1)) (w/raw (list 1 2 35 36 0 0 0 0 0 0 0 0 0 0 0 0)))
+    (w/check "l3 q4k bytes 1 quant" (car (rl/pack-layout3-q4-k (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144)) 1 1)) (w/raw (list 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144)))
+    (w/check "l3 q4k bytes 1 scales" (cdr (rl/pack-layout3-q4-k (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144)) 1 1)) (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)))
+    (w/check "l3 q4k bytes 2 quant" (car (rl/pack-layout3-q4-k (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)) 2 1)) (w/raw (list 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)))
+    (w/check "l3 q4k bytes 2 scales" (cdr (rl/pack-layout3-q4-k (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)) 2 1)) (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160)))
+    (w/check "l3 q6k bytes 1 quant" (car (rl/pack-layout3-q6-k (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210)) 1 1)) (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192)))
+    (w/check "l3 q6k bytes 1 scales" (cdr (rl/pack-layout3-q6-k (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210)) 1 1)) (w/raw (list 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210)))
+    (w/check "l3 q6k bytes 2 quant" (car (rl/pack-layout3-q6-k (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164)) 2 1)) (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146)))
+    (w/check "l3 q6k bytes 2 scales" (cdr (rl/pack-layout3-q6-k (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164)) 2 1)) (w/raw (list 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164)))
+    (w/check "l1 q4 bytes 1x2 quant" (car (rl/pack-layout1-q4-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36)) 1 2)) (w/raw (list 139 140 141 142 143 128 129 130 131 132 133 134 135 152 153 154 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 157 158 159 144 145 146 147 148 149 150 151 168 169 170 171 172 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+    (w/check "l1 q4 bytes 1x2 scales" (cdr (rl/pack-layout1-q4-0 (w/raw (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36)) 1 2)) (w/raw (list 1 2 0 0 0 0 0 0 19 20 0 0 0 0 0 0)))
+    ))
+
+;; Section lookup and metadata errors.
+(def- section-cases () -> str
+  (cat
+    (w/check "slot off" (ad/slot-off 0 0) 128)
+    (w/check "slot off one" (ad/slot-off 1 0) 160)
+    (w/check "has kind absent" (ad/has-kind (ad/zeros 1152) 1 16) nil)
+    (w/check "kind index absent" (ad/kind-index (ad/zeros 1152) 1 0 16) -1)
+    (w/check "kind size absent" (ad/kind-size (ad/zeros 1152) 1 16) -1)
+    (w/check "container rule ids" (len (ad/container-rule-ids)) 43)
+    (w/check "meta error ok" (af/meta-error nil 100) nil)
+    (w/check "meta error range" (af/meta-error nil -1) "META static region size out of range")))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish (cat (defs-cases) (arith-cases) (sizes-cases) (layout-cases) (packed-cases) (section-cases))))

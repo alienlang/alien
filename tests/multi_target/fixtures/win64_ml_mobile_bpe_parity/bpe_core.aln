@@ -1,0 +1,311 @@
+;;; BPE encode, decode, merges, specials and UTF-8 boundaries for
+;;; win64_ml_mobile_bpe_parity_test.aln. A tiny vocabulary is spelled whole in
+;;; this file, so every token ID below comes from a literal in the source
+;;; rather than from a captured transcript.
+
+(import bpe :as b)
+(import bpe_hf_guard :as guard)
+(import bpe_merge :as merge)
+(import bpe_model :as m)
+(import bpe_pretok :as pre)
+(import bpe_short :as short)
+(import bpe_special :as special)
+(import mb_show :as w)
+(import result :as res)
+
+;; Byte entries for one byte value each, 0 through 255.
+(def- byte-ents ((i i64)) -> (list (pair str i64))
+  (if (fx>= i 256) nil (cons (cons (bytes-byte i) i) (byte-ents (fx+ i 1)))))
+
+;; Tiny rank vocabulary: all bytes plus ab, bc, abc and longer probes.
+(def- tiny-ents () -> (list (pair str i64))
+  (append (byte-ents 0)
+    (list (cons "ab" 256) (cons "bc" 257) (cons "abc" 258)
+          (cons "abcd" 259) (cons "abcde" 260) (cons "abcdef" 261)
+          (cons "abcdefgh" 262))))
+
+;; Specials for the same model.
+(def- tiny-specs () -> (list (pair str i64))
+  (list (cons "<|x|>" 263) (cons "<|ab|>" 264) (cons "<|e|>" 8364)))
+
+;; One shared rank model on GPT-2 pieces.
+(def- tiny () -> b/BpeModel (w/must (m/build-model (tiny-ents) (tiny-specs) nil (pre/Gpt2) 0 (m/bpe-default-limits))))
+
+;; Pair key of two IDs, for merge-rule checks.
+(def- pair ((mod b/BpeModel) (a i64) (c i64)) -> i64 (m/rule-at mod a c))
+
+;; Rank lookup of a byte range.
+(def- rank-of ((mod b/BpeModel) (s str)) -> i64 (m/rank-at mod s 0 (len s)))
+
+;; Rank lookup through the fast path.
+(def- rank-fast ((mod b/BpeModel) (s str)) -> i64 (m/rank-at-fast mod s (len s) 0 (len s)))
+
+;; One encode result as its ID vector or exact error.
+(def- enc ((mod b/BpeModel) (s str)) -> any
+  (match (b/bpe-encode mod s) ((res/Ok v) v) ((res/Err e) e)))
+
+;; One packed encode result as hex or exact error.
+(def- packed ((mod b/BpeModel) (s str)) -> any
+  (match (b/bpe-encode-packed mod s (b/Ordinary)) ((res/Ok v) v) ((res/Err e) e)))
+
+;; One decode result as bytes or exact error.
+(def- dec ((mod b/BpeModel) (ids i32-vec)) -> any
+  (match (b/bpe-decode-bytes mod ids) ((res/Ok v) v) ((res/Err e) e)))
+
+;; One decode-with-repair result.
+(def- dec-rep ((mod b/BpeModel) (ids i32-vec) (rep bool)) -> any
+  (match (b/bpe-decode mod ids rep) ((res/Ok v) v) ((res/Err e) e)))
+
+;; ID vector from literals.
+(def- ids ((xs (list i64))) -> i32-vec (i32-vec-from-list xs))
+
+;; Limits by field, for edge checks.
+(def- lim-view ((l b/BpeLimits)) -> any
+  (list (m/bpelimits-file l) (m/bpelimits-input l) (m/bpelimits-piece l)
+    (m/bpelimits-entries l) (m/bpelimits-id l) (m/bpelimits-token l)
+    (m/bpelimits-table l) (m/bpelimits-specials l) (m/bpelimits-batch l)))
+
+;; Model view: maximum, byte length and token lookups.
+(def- model-view ((mod b/BpeModel)) -> any
+  (list (m/bpemodel-maximum mod) (len (m/bpemodel-bytes mod))
+    (m/token-by-id mod 97) (m/token-by-id mod 256) (m/token-by-id mod 999999)))
+
+;; Pretoken spans as nested pairs.
+(def- spans-of ((p pre/Pattern) (s str)) -> any (pre/pretokenize p s))
+
+;; Encode then decode the same text.
+(def- roundtrip ((mod b/BpeModel) (s str)) -> any
+  (match (b/bpe-encode mod s)
+    ((res/Err e) e)
+    ((res/Ok v) (match (b/bpe-decode-bytes mod v) ((res/Ok x) x) ((res/Err e) e)))))
+
+;; Wire roundtrip: encode, decode, and equality of the re-encoded bytes.
+(def- wire-rt ((mod b/BpeModel)) -> any
+  (match (b/bpe-encode-binary mod)
+    ((res/Err e) e)
+    ((res/Ok s)
+     (match (b/bpe-decode-binary s (m/bpe-default-limits))
+       ((res/Err e) e)
+       ((res/Ok mod2)
+        (match (b/bpe-encode-binary mod2)
+          ((res/Ok s2) (equal s s2)) ((res/Err e) e)))))))
+
+;; Build a model error or its maximum.
+(def- build-view ((ents (list (pair str i64))) (specs (list (pair str i64)))
+                   (merges (list (tuple i64 i64 i64))) (mode i64) (l b/BpeLimits)) -> any
+  (match (m/build-model ents specs merges (pre/Gpt2) mode l)
+    ((res/Ok mod) (m/bpemodel-maximum mod)) ((res/Err e) e)))
+
+;; Limits that pass exactly at each bound and fail one past it.
+(def- limits-cases () -> str
+  (let ((d (m/bpe-default-limits)))
+    (cat
+      (w/check "default limits"
+        (lim-view d)
+        (list 16777216 8388608 1048576 300000 300000 1024 33554432 512 33554432))
+      (w/check "limits ok default" (m/limits-ok? d) t)
+      (w/check "limits ok zero file" (m/limits-ok? (b/make-bpe-limits 0 0 1 1 0 1 1 0 0)) t)
+      (w/check "limits file max" (m/limits-ok? (b/make-bpe-limits 67108864 16777216 1048576 1048576 1048575 1024 67108864 4096 67108864)) t)
+      (w/check "limits file max plus one" (m/limits-ok? (b/make-bpe-limits 67108865 0 1 1 0 1 1 0 0)) nil)
+      (w/check "limits input max plus one" (m/limits-ok? (b/make-bpe-limits 0 16777217 1 1 0 1 1 0 0)) nil)
+      (w/check "limits piece zero" (m/limits-ok? (b/make-bpe-limits 0 0 0 1 0 1 1 0 0)) nil)
+      (w/check "limits piece max plus one" (m/limits-ok? (b/make-bpe-limits 0 0 1048577 1 0 1 1 0 0)) nil)
+      (w/check "limits entries zero" (m/limits-ok? (b/make-bpe-limits 0 0 1 0 0 1 1 0 0)) nil)
+      (w/check "limits id max" (m/limits-ok? (b/make-bpe-limits 0 0 1 1 1048575 1 1 0 0)) t)
+      (w/check "limits id max plus source" (m/limits-ok? (b/make-bpe-limits 0 0 1 1 1048576 1 1 0 0)) nil)
+      (w/check "limits token zero" (m/limits-ok? (b/make-bpe-limits 0 0 1 1 0 0 1 0 0)) nil)
+      (w/check "limits table zero" (m/limits-ok? (b/make-bpe-limits 0 0 1 1 0 1 0 0 0)) nil)
+      (w/check "limits specials max plus one" (m/limits-ok? (b/make-bpe-limits 0 0 1 1 0 1 1 4097 0)) nil)
+      (w/check "limits batch max plus one" (m/limits-ok? (b/make-bpe-limits 0 0 1 1 0 1 1 0 67108865)) nil)
+      (w/check "limits negative" (m/limits-ok? (b/make-bpe-limits -1 0 1 1 0 1 1 0 0)) nil)
+      (w/check "limits entries max" (m/limits-ok? (b/make-bpe-limits 16777216 8388608 1048576 1048576 300000 1024 33554432 512 33554432)) t)
+      (w/check "limits entries max plus one" (m/limits-ok? (b/make-bpe-limits 16777216 8388608 1048576 1048577 300000 1024 33554432 512 33554432)) nil)
+      (w/check "limits token max" (m/limits-ok? (b/make-bpe-limits 16777216 8388608 1048576 300000 300000 1024 33554432 512 33554432)) t)
+      (w/check "limits token max plus one" (m/limits-ok? (b/make-bpe-limits 16777216 8388608 1048576 300000 300000 1025 33554432 512 33554432)) nil)
+      (w/check "limits table max" (m/limits-ok? (b/make-bpe-limits 16777216 8388608 1048576 300000 300000 1024 67108864 512 33554432)) t)
+      (w/check "limits table max plus one" (m/limits-ok? (b/make-bpe-limits 16777216 8388608 1048576 300000 300000 1024 67108865 512 33554432)) nil)
+      (w/check "build entries N" (build-view (tiny-ents) nil nil 0 (b/make-bpe-limits 16777216 8388608 1048576 263 300000 1024 33554432 512 33554432)) 8)
+      (w/check "build entries N1" (build-view (tiny-ents) nil nil 0 (b/make-bpe-limits 16777216 8388608 1048576 262 300000 1024 33554432 512 33554432)) "bpe: vocabulary exceeds limits")
+      (w/check "build token N" (build-view (tiny-ents) nil nil 0 (b/make-bpe-limits 16777216 8388608 1048576 300000 300000 8 33554432 512 33554432)) 8)
+      (w/check "build token N1" (build-view (tiny-ents) nil nil 0 (b/make-bpe-limits 16777216 8388608 1048576 300000 300000 7 33554432 512 33554432)) "bpe: vocabulary exceeds limits")
+      (w/check "build table N" (build-view (tiny-ents) nil nil 0 (b/make-bpe-limits 16777216 8388608 1048576 300000 300000 1024 286 512 33554432)) 8)
+      (w/check "build table N1" (build-view (tiny-ents) nil nil 0 (b/make-bpe-limits 16777216 8388608 1048576 300000 300000 1024 285 512 33554432)) "bpe: vocabulary exceeds limits"))))
+
+;; Exact merge and rank answers for the tiny vocabulary.
+(def- merge-cases () -> str
+  (let ((mod (tiny))
+        (hole-mod (w/must (m/build-model (append (byte-ents 0) (list (cons "xyz" 300))) nil nil (pre/Gpt2) 0 (m/bpe-default-limits)))))
+    (cat
+      (w/check "pair key" (m/pair-key 97 98) (fxor (fxshl 97 20) 98))
+      (w/check "rank single" (rank-of mod "a") 97)
+      (w/check "rank double" (rank-of mod "ab") 256)
+      (w/check "rank triple" (rank-of mod "abc") 258)
+      (w/check "rank quadruple" (rank-of mod "abcd") 259)
+      (w/check "rank long" (rank-of mod "abcdefgh") 262)
+      (w/check "rank miss" (rank-of mod "zz") -1)
+      (w/check "rank fast miss" (rank-fast mod "qq") -1)
+      (w/check "rank fast triple" (rank-fast mod "abc") 258)
+      (w/check "token by id" (m/token-by-id mod 256) "ab")
+      (w/check "token by hole" (m/token-by-id mod 300) "")
+      (w/check "token by hole oor" (m/token-by-id mod 99999) "")
+      (w/check "hole token" (m/token-by-id hole-mod 256) "")
+      (w/check "hole decode" (dec hole-mod (ids (list 256))) "bpe: token ID is not assigned")
+      (w/check "model maximum" (m/bpemodel-maximum mod) 8)
+      (w/check "rank fast equals rank" (w/all (lambda ((s str)) -> bool (fx= (rank-of mod s) (rank-fast mod s)))
+          (list "" "a" "ab" "abc" "abcd" "abcde" "abcdef" "abcdefgh" "zz" "hello" " abc")) t)
+      (w/check "short index miss" (short/short-rank (short/short-index (tiny-ents)) "ab" 0 2) 256)
+      (w/check "long index miss" (rank-of mod "abcdefgh") 262)
+      (w/check "build duplicate" (build-view (list (cons "a" 1) (cons "a" 2)) nil nil 0 (m/bpe-default-limits)) "bpe: duplicate token or conflicting ID")
+      (w/check "build empty" (build-view nil nil nil 0 (m/bpe-default-limits)) "bpe: invalid model or limits")
+      (w/check "build bad mode" (build-view (byte-ents 0) nil nil 9 (m/bpe-default-limits)) "bpe: invalid model or limits")
+      (w/check "build rank merges" (build-view (byte-ents 0) nil (list (vec 97 98 256)) 0 (m/bpe-default-limits)) "bpe: invalid model or limits")
+      (w/check "build bad limits" (build-view (byte-ents 0) nil nil 0 (b/make-bpe-limits -1 0 1 1 0 1 1 0 0)) "bpe: invalid model or limits"))))
+
+;; Pretoken spans for every pattern, including UTF-8 boundaries.
+(def- pretok-cases () -> str
+  (let ((s1 "Hello world")
+        (s2 (cat "caf" (w/utf8 (list 233)) " " (w/utf8 (list 128512)))))
+    (cat
+      (w/check "pretok raw" (spans-of (pre/Raw) "ab") (list (cons 0 2)))
+      (w/check "pretok gpt2 words" (spans-of (pre/Gpt2) "ab cd") (list (cons 0 2) (cons 2 5)))
+      (w/check "pretok gpt2 empty" (spans-of (pre/Gpt2) "") nil)
+      (w/check "pretok cl100k words" (spans-of (pre/Cl100k) "ab cd") (list (cons 0 2) (cons 2 5)))
+      (w/check "pretok o200k words" (spans-of (pre/O200k) "ab cd") (list (cons 0 2) (cons 2 5)))
+      (w/check "pretok bad range" (pre/next-piece (pre/Gpt2) "ab" 5 2) -1)
+      (w/check "pretok at end" (pre/next-piece (pre/Gpt2) "ab" 2 2) 2)
+      (w/check "hf digits bad" (pre/hf-next-piece "ab" 0 2 2) -1)
+      (w/check "hf digits one" (pre/hf-next-piece "ab" 0 2 1) 2)
+      (w/check "pretok gpt2 cover" (let ((sp (spans-of (pre/Gpt2) s2))) (list (car (car sp)) (cdr (car sp)))) (list 0 5))
+      (w/check "pretok cl100k cover" (let ((sp (spans-of (pre/Cl100k) s2))) (and (fx= (car (car sp)) 0) (fx> (len sp) 1))) t)
+      (w/check "pretok o200k cover" (let ((sp (spans-of (pre/O200k) s2))) (and (fx= (car (car sp)) 0) (fx> (len sp) 1))) t)
+      (w/check "pretok spans utf8" (let ((sp (spans-of (pre/Gpt2) s2))) (and (not (null sp)) (fx= (car (car sp)) 0))) t)
+      (let ((u8form (w/utf8 (list 8364)))) (w/check "euro utf8 bytes" (len u8form) 3))
+      (w/check "gpt2 unicode passthrough" (pre/bytes-to-gpt2-unicode "A") (res/Ok "A"))
+      (w/check "gpt2 unicode roundtrip"
+        (match (pre/bytes-to-gpt2-unicode s1)
+          ((res/Ok m2) (match (pre/gpt2-unicode-to-bytes m2) ((res/Ok back) back) ((res/Err e) e)))
+          ((res/Err e) e)) s1)
+      (w/check "pretok single" (spans-of (pre/Gpt2) "a") (list (cons 0 1)))
+      (w/check "pretok gpt2 num5" (spans-of (pre/Gpt2) "12345") (list (cons 0 5)))
+      (w/check "pretok cl num5" (spans-of (pre/Cl100k) "12345") (list (cons 0 3) (cons 3 5)))
+      (w/check "pretok o num5" (spans-of (pre/O200k) "12345") (list (cons 0 3) (cons 3 5)))
+      (w/check "pretok gpt2 apos" (spans-of (pre/Gpt2) "don't") (list (cons 0 3) (cons 3 5)))
+      (w/check "pretok cl apos" (spans-of (pre/Cl100k) "don't") (list (cons 0 3) (cons 3 5)))
+      (w/check "pretok o apos" (spans-of (pre/O200k) "don't") (list (cons 0 5)))
+      (w/check "pretok gpt2 slash" (spans-of (pre/Gpt2) "a/b") (list (cons 0 1) (cons 1 2) (cons 2 3)))
+      (w/check "pretok cl slash" (spans-of (pre/Cl100k) "a/b") (list (cons 0 1) (cons 1 3)))
+      (w/check "pretok o slash" (spans-of (pre/O200k) "a/b") (list (cons 0 1) (cons 1 3)))
+      (w/check "pretok gpt2 euro num" (spans-of (pre/Gpt2) (cat (w/utf8 (list 8364)) "12345")) (list (cons 0 3) (cons 3 8)))
+      (w/check "pretok cl euro num" (spans-of (pre/Cl100k) (cat (w/utf8 (list 8364)) "12345")) (list (cons 0 3) (cons 3 6) (cons 6 8)))
+      (w/check "pretok o euro num" (spans-of (pre/O200k) (cat (w/utf8 (list 8364)) "12345")) (list (cons 0 3) (cons 3 6) (cons 6 8))))))
+
+;; One heap-merged piece whose whole token is absent from the vocabulary.
+(def- merge-heap-cases () -> str
+  (let ((mod (w/must (m/build-model (append (byte-ents 0) (list (cons "ab" 256))) nil nil (pre/Gpt2) 0 (m/bpe-default-limits))))
+        (mod2 (w/must (m/build-model (append (byte-ents 0) (list (cons "aa" 256))) nil nil (pre/Gpt2) 0 (m/bpe-default-limits)))))
+    (cat
+      (w/check "heap merge" (match (b/bpe-encode mod "abc") ((res/Ok v) v) ((res/Err e) e)) (ids (list 256 99)))
+      (w/check "heap long" (match (b/bpe-encode mod2 (w/rep "a" 60)) ((res/Ok v) (i32-vec-ref v 0)) ((res/Err e) e)) 256)
+      (w/check "heap long len" (len (w/must (b/bpe-encode mod2 (w/rep "a" 60)))) 30))))
+
+;; Encode, batch, decode and specials policy.
+(def- encode-cases () -> str
+  (let ((mod (tiny)))
+    (cat
+      (w/check "encode empty" (enc mod "") (i32-vec-from-list nil))
+      (w/check "encode single" (enc mod "a") (ids (list 97)))
+      (w/check "encode merge" (enc mod "abc") (ids (list 258)))
+      (w/check "encode split" (enc mod "ab c") (ids (list 256 32 99)))
+      (w/check "encode decode roundtrip" (w/all (lambda ((s str)) -> bool (equal (roundtrip mod s) s))
+          (list "" "a" "abc" "hello world" "abc abc" (w/utf8 (list 233)))) t)
+      (w/check "decode bytes" (dec mod (ids (list 97 98))) "ab")
+      (w/check "decode merge bytes" (dec mod (ids (list 256))) "ab")
+      (w/check "decode three" (dec mod (ids (list 258))) "abc")
+      (w/check "decode three len" (len (dec mod (ids (list 258)))) 3)
+      (w/check "decode hole" (dec mod (ids (list 300))) "bpe: token ID is not assigned")
+      (w/check "decode oor" (dec mod (ids (list 999999))) "bpe: token ID is out of range")
+      (w/check "decode utf8 strict" (dec-rep mod (ids (list 255)) nil) "bpe: decoded bytes are not valid UTF-8")
+      (w/check "decode utf8 repair" (dec-rep mod (ids (list 255)) t) (w/utf8 (list 65533)))
+      (w/check "encode special ordinary" (match (b/bpe-encode-with-special mod "<|x|>" (b/Ordinary)) ((res/Ok v) v) ((res/Err e) e)) (ids (list 60 124 120 124 62)))
+      (w/check "encode special all" (match (b/bpe-encode-with-special mod "<|x|>" (b/AllowAll)) ((res/Ok v) v) ((res/Err e) e)) (ids (list 263)))
+      (w/check "encode special reject" (match (b/bpe-encode-with-special mod "<|x|>" (b/RejectSpecial)) ((res/Ok v) v) ((res/Err e) e)) "bpe: encountered disallowed special")
+      (w/check "encode unknown allow" (match (b/bpe-encode-with-special mod "a" (b/AllowSpecial (list "<|nope|>"))) ((res/Ok v) v) ((res/Err e) e)) "bpe: unknown allowed special")
+      (w/check "encode batch" (match (b/bpe-encode-batch mod (vec "a" "abc") (b/Ordinary)) ((res/Ok v) (list (at v 0) (at v 1))) ((res/Err e) e)) (list (ids (list 97)) (ids (list 258))))
+      (w/check "packed len" (len (w/must (b/bpe-encode-packed mod "ab" (b/Ordinary)))) 4))))
+
+;; Explicit-pair mode: rules are (left right merged-id) triples.
+(def- explicit-cases () -> str
+  (let ((ents (append (byte-ents 0) (list (cons "ab" 256))))
+        (mod2 (w/must (m/build-model (append (byte-ents 0) (list (cons "ab" 256))) nil
+                                      (list (vec 97 98 256)) (pre/Gpt2) 1 (m/bpe-default-limits)))))
+    (cat
+      (w/check "explicit rule" (pair mod2 97 98) (fxor (fxshl 0 20) 256))
+      (w/check "explicit miss" (pair mod2 97 99) -1)
+      (w/check "explicit encode" (enc mod2 "ab") (ids (list 256)))
+      (w/check "explicit bad dup" (build-view (append (byte-ents 0) (list (cons "ab" 256))) nil (list (vec 97 98 256) (vec 97 98 256)) 1 (m/bpe-default-limits)) "bpe: invalid or duplicate merge rule")
+      (w/check "explicit decode" (dec mod2 (ids (list 256))) "ab")
+      (let ((s (w/must (b/bpe-encode-binary mod2))))
+        (cat
+          (w/check "wire magic" (sub s 0 8) "ALNBPE1\n")
+          (w/check "decode binary empty" (match (b/bpe-decode-binary "" (m/bpe-default-limits)) ((res/Ok _) 'ok) ((res/Err e) e)) "bpe: invalid binary file header or limit exceeded")
+          (w/check "decode binary trailing" (match (b/bpe-decode-binary (cat s "x") (m/bpe-default-limits)) ((res/Ok _) 'ok) ((res/Err e) e)) "bpe: truncated or trailing binary data")
+          (w/check "decode binary counts" (match (b/bpe-decode-binary (cat "ALNBPE1\n" (w/raw (list 99 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))) (m/bpe-default-limits)) ((res/Ok _) 'ok) ((res/Err e) e)) "bpe: invalid binary counts or enums")
+          (w/check "wire roundtrip" (wire-rt mod2) t)
+          (w/check "file N" (match (b/bpe-decode-binary s (b/make-bpe-limits (len s) 8388608 1048576 300000 300000 1024 33554432 512 33554432)) ((res/Ok _) 'ok) ((res/Err e) e)) 'ok)
+          (w/check "file N1" (match (b/bpe-decode-binary s (b/make-bpe-limits (fx- (len s) 1) 8388608 1048576 300000 300000 1024 33554432 512 33554432)) ((res/Ok _) 'ok) ((res/Err e) e)) "bpe: invalid binary file header or limit exceeded"))))))
+
+;; Special machine scan and reject tables.
+(def- special-cases () -> str
+  (let ((mach (special/build (tiny-specs))))
+    (cat
+      (w/check "code size" (special/code-size 263) 0)
+      (w/check "code size tagged" (special/code-size (fxor (fxshl 5 20) 263)) 5)
+      (w/check "code id" (special/code-id 263) 263)
+      (w/check "scan hit" (match (special/scan mach "a<|x|>b" (u8-vec-make 0 0) nil) ((res/Ok v) (i32-vec-ref v 1)) ((res/Err e) e)) (fxor (fxshl 5 20) 263))
+      (w/check "scan miss" (match (special/scan mach "ab" (u8-vec-make 0 0) nil) ((res/Ok v) (i32-vec-len v)) ((res/Err e) e)) 0)
+      (w/check "scan reject" (match (special/scan mach "<|x|>" (u8-vec-make 0 0) t) ((res/Ok v) 'ok) ((res/Err e) e)) "bpe: encountered disallowed special")
+      (w/check "reject table empty" (let ((tab (special/reject-table mach (map)))) (u8-vec-ref tab 1)) 1))))
+
+;; Tiktoken and HF loaders with exact refusals and limit edges.
+(def- loader-cases () -> str
+  (let ((defl (m/bpe-default-limits))
+         (ttok (cat "YQ== 256" "\n" "Yg== 257" "\n"))
+         (mod (tiny)))
+    (cat
+      (w/check "tiktoken code" (match (b/bpe-load-tiktoken ttok (pre/Gpt2) defl) ((res/Ok _) 'ok) ((res/Err e) e)) "bpe: tiktoken vocabulary lacks a byte token")
+      (w/check "tiktoken bad b64" (match (b/bpe-load-tiktoken "!!!! 99\n" (pre/Gpt2) defl) ((res/Ok _) 'ok) ((res/Err e) e)) "bpe: invalid rank token Base64")
+      (w/check "tiktoken bad line" (match (b/bpe-load-tiktoken "YQ==\n" (pre/Gpt2) defl) ((res/Ok _) 'ok) ((res/Err e) e)) "bpe: invalid tiktoken rank line or limit exceeded")
+      (w/check "tiktoken over file" (match (b/bpe-load-tiktoken ttok (pre/Gpt2) (b/make-bpe-limits 2 10 10 10 10 10 100 4 100)) ((res/Ok _) 'ok) ((res/Err e) e)) "bpe: file exceeds limit or limits are invalid")
+      (w/check "tiktoken empty vocab" (match (b/bpe-load-tiktoken "" (pre/Gpt2) defl) ((res/Ok _) 'ok) ((res/Err e) e)) "bpe: invalid model or limits")
+      (w/check "hf guard empty" (guard/preflight "" defl) nil)
+      (w/check "hf guard braces" (guard/preflight "{}" defl) t)
+      (w/check "hf guard junk" (guard/preflight "not json" defl) nil)
+      (w/check "hf load bad" (match (b/bpe-load-hf-json "not json" defl) ((res/Ok _) 'ok) ((res/Err e) e)) "bpe: invalid tokenizer JSON or limit exceeded")
+      (w/check "with specials bad" (match (b/bpe-with-specials mod (list (cons "b" 97))) ((res/Ok _) 'ok) ((res/Err e) e)) "bpe: duplicate token or conflicting ID")
+      (w/check "train tiny" (match (b/bpe-train "ab ab ab" 260 (pre/Gpt2) defl) ((res/Ok m3) (fx>= (m/bpemodel-maximum m3) 2)) ((res/Err e) e)) t)
+      (w/check "train bad target" (match (b/bpe-train "ab" 0 (pre/Gpt2) defl) ((res/Ok _) 'ok) ((res/Err e) e)) "bpe: training size or limits out of bounds")
+      (w/check "train piece limit" (match (b/bpe-train "abc" 260 (pre/Gpt2) (b/make-bpe-limits 16777216 8388608 2 300000 300000 1024 33554432 512 33554432)) ((res/Ok _) 'ok) ((res/Err e) e)) "bpe: training piece exceeds limit")
+      (w/check "merge piece" (match (merge/encode-piece mod "ab" 0 2) ((res/Ok s) (len s)) ((res/Err e) e)) 8)
+      (w/check "flat piece" (match (merge/encode-piece mod "abc" 0 3) ((res/Ok s) (len s)) ((res/Err e) e)) 8))))
+
+;; Input and batch limit edges: exact N passes, N+1 fails with one rule broken.
+(def- edge-cases () -> str
+  (let ((mod (tiny))
+        (tiny-lim (b/make-bpe-limits 16777216 4 1048576 300000 300000 1024 33554432 512 6))
+        (pmod (w/must (m/build-model (tiny-ents) nil nil (pre/Gpt2) 0 (b/make-bpe-limits 16777216 8388608 2 300000 300000 1024 33554432 512 33554432)))))
+    (let ((mod2 (w/must (m/build-model (tiny-ents) (tiny-specs) nil (pre/Gpt2) 0 tiny-lim))))
+      (cat
+        (w/check "edge input ok" (len (w/must (b/bpe-encode mod2 "abcd"))) 1)
+        (w/check "edge input fail" (match (b/bpe-encode mod2 "abcde") ((res/Ok _) 'ok) ((res/Err e) e)) "bpe: input exceeds limit")
+        (w/check "edge batch ok" (len (w/must (b/bpe-encode-batch mod2 (vec "a" "b") (b/Ordinary)))) 2)
+        (w/check "edge batch six" (len (w/must (b/bpe-encode-batch mod2 (vec "a" "b" "c" "d" "e" "f") (b/Ordinary)))) 6)
+        (w/check "edge batch fail" (match (b/bpe-encode-batch mod2 (vec "a" "b" "c" "d" "e" "f" "g") (b/Ordinary)) ((res/Ok _) 'ok) ((res/Err e) e)) "bpe: batch exceeds limit")
+        (w/check "edge piece at" (enc pmod "ab") (ids (list 256)))
+        (w/check "edge piece above" (enc pmod "abc") "bpe: piece exceeds limit")
+        (w/check "edge decode ok" (match (b/bpe-decode-bytes (w/must (m/build-model (list (cons "a" 0) (cons "ab" 1)) nil nil (pre/Gpt2) 1 (b/make-bpe-limits 100 100 100 100 100 10 3 4 100))) (ids (list 1))) ((res/Ok v) v) ((res/Err e) e)) "ab")
+        (w/check "edge decode exact" (match (b/bpe-decode-bytes (w/must (m/build-model (list (cons "a" 0) (cons "ab" 1)) nil nil (pre/Gpt2) 1 (b/make-bpe-limits 100 100 100 100 100 10 3 4 100))) (ids (list 1 0))) ((res/Ok v) v) ((res/Err e) e)) "aba")
+        (w/check "edge decode limit" (match (b/bpe-decode-bytes (w/must (m/build-model (list (cons "a" 0) (cons "ab" 1)) nil nil (pre/Gpt2) 1 (b/make-bpe-limits 100 100 100 100 100 10 3 4 100))) (ids (list 1 1))) ((res/Ok _) 'ok) ((res/Err e) e)) "bpe: decoded bytes exceed limit")))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (limits-cases) (merge-cases) (pretok-cases) (special-cases) (merge-heap-cases) (encode-cases) (explicit-cases) (loader-cases) (edge-cases))))
