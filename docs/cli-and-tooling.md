@@ -1087,7 +1087,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `#print axioms` audited; see [AlienKey Vault Design](designs/os/alien-os-vault-design.md),
   [AlienKey v2 Amendment](designs/os/alien-os-vault-v2-design.md), and
   [AlienKey v2.1 PQ Hybrid Amendment](designs/os/alien-os-vault-v2-pq-design.md)).
-- **`make verify-alienboot`:**
+- **`make verify-alienboot`:** needs `qemu-aarch64` for the AArch64 legs (skips without it on direct runs, fails with `--no-skip`).
   - Runs [`tests/os/run_os_boot_access_test.aln`](../tests/os/run_os_boot_access_test.aln) `--require-lean`,
     [`tests/os/boot/run_os_boot_sm_test.aln`](../tests/os/boot/run_os_boot_sm_test.aln) `--require-lean`, and
     [`tests/os/boot/run_os_boot_m5_sm_test.aln`](../tests/os/boot/run_os_boot_m5_sm_test.aln) `--require-lean`: checks
