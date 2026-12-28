@@ -1,0 +1,321 @@
+;;; Raw OpenTelemetry header admission and the pure privacy decision kernel.
+(import otel.raw_guard :as rg)
+(import otel.proto_wire :as pw)
+(import privacy.policy :as pp)
+(import privacy.erasure :as er)
+(import guard_show :as w)
+(import result :as res)
+(import str :as s)
+
+;; Set exactly one reserved flag bit per input, including each range's ends.
+(def- reserved-bits ((bit i64) (last i64)) -> str
+  (if (fx> bit last) ""
+    (cat (w/check (cat "OTel reserved flag bit " (str bit))
+           (rg/raw-hdr-ok-p (fxshl 1 bit) 0 0 0 0 80) nil)
+      (reserved-bits (fx+ bit 1) last))))
+
+;; Reserved bits must not be confused with valid enum, count or trace flags.
+(def- raw-flags () -> str
+  (cat (w/check "OTel zero flags" (rg/raw-hdr-ok-p 0 0 0 0 0 80) t)
+    (w/check "OTel combined maxima" (rg/raw-hdr-ok-p 68486143 0 1024 2048 16384 19536) t)
+    (reserved-bits 10 15) (reserved-bits 21 23) (reserved-bits 27 31)
+    (w/check "OTel remote absent" (rg/raw-hdr-ok-p 512 0 0 0 0 80) nil)
+    (w/check "OTel remote present false" (rg/raw-hdr-ok-p 256 0 0 0 0 80) t)
+    (w/check "OTel kind N+1" (rg/raw-hdr-ok-p 393216 0 0 0 0 80) nil)
+    (w/check "OTel status N+1" (rg/raw-hdr-ok-p 1572864 0 0 0 0 80) nil)
+    (w/check "OTel inline count N+1" (rg/raw-hdr-ok-p 83886080 0 0 0 0 80) nil)
+    (w/check "OTel reserved word high bit" (rg/raw-hdr-ok-p 0 2147483648 0 0 0 80) nil)))
+
+;; All extra bytes are accounted for in the declared record size; only one
+;; length crosses its own limit in each failing case.
+(def- raw-extents () -> str
+  (cat (w/check "OTel name N" (rg/raw-hdr-ok-p 0 0 1024 0 0 1104) t)
+    (w/check "OTel name N+1" (rg/raw-hdr-ok-p 0 0 1025 0 0 1105) nil)
+    (w/check "OTel inline bytes N" (rg/raw-hdr-ok-p 0 0 0 2048 0 2128) t)
+    (w/check "OTel inline bytes N+1" (rg/raw-hdr-ok-p 0 0 0 2049 0 2129) nil)
+    (w/check "OTel dynamic bytes N" (rg/raw-hdr-ok-p 0 0 0 0 16384 16464) t)
+    (w/check "OTel dynamic bytes N+1" (rg/raw-hdr-ok-p 0 0 0 0 16385 16465) nil)
+    (w/check "OTel one byte missing" (rg/raw-hdr-ok-p 0 0 1 2 4 86) nil)
+    (w/check "OTel one byte extra" (rg/raw-hdr-ok-p 0 0 1 2 4 88) nil)
+    (w/check "OTel exact size" (rg/raw-hdr-ok-p 0 0 1 2 4 87) t)))
+
+;; A Python-packed OTR1 with unsigned timestamps at 2^63 and 2^64-1.
+(def- raw () -> str
+  (w/hex "4f545231ff0315000102030405060708090a0b0c0d0e0f10616263646566676841424344454647480000000000000080ffffffffffffffffffff0080ff000000030000000000000000000000000000004100ff"))
+
+;; Project all returned fields, without letting binary strings into stdout.
+;; The TLV arrays are required to be empty in this header-only vector.
+(def- decoded ((b str)) -> any
+  (match (pw/otel-raw-v1-decode b)
+    ((res/Err e) (list 'err e))
+    ((res/Ok sp)
+     (list (s/bytes-to-hex (pw/otelrawspan-trace-id sp)) (pw/otelrawspan-span-id sp) (pw/otelrawspan-parent-span-id sp)
+       (pw/otelrawspan-trace-flags sp) (pw/otelrawspan-has-is-remote sp) (pw/otelrawspan-is-remote sp)
+       (pw/otelrawspan-span-kind sp) (pw/otelrawspan-status-code sp) (pw/otelrawspan-status-msg sp) (pw/otelrawspan-tracestate sp)
+       (s/bytes-to-hex (pw/otelrawspan-name sp)) (pw/otelrawspan-start-ns sp) (pw/otelrawspan-end-ns sp)
+       (pw/otelrawspan-dropped-attrs sp) (pw/otelrawspan-dropped-events sp) (pw/otelrawspan-dropped-links sp)
+       (len (pw/otelrawspan-attrs sp)) (len (pw/otelrawspan-events sp)) (len (pw/otelrawspan-links sp))))))
+
+;; Verify the live decoder actually uses the header guard. The negative at
+;; each count changes the declared count but not the rest of the record.
+(def- decoder-header () -> str
+  (let* ((b (raw)) (bad (list 'err "malformed-otel-raw-v1")))
+    (cat (w/check "OTel decoder Python OTR1" (decoded b)
+           (list "0102030405060708090a0b0c0d0e0f10" "abcdefgh" "ABCDEFGH" 255 t t 5 2 "" "" "4100ff"
+             (cons 2147483648 0) (cons 4294967295 4294967295) 65535 32768 255 0 0 0))
+      (w/check "OTel decoder short header" (decoded (sub b 0 79)) bad)
+      (w/check "OTel decoder magic" (decoded (cat "X" (sub b 1 83))) bad)
+      (w/check "OTel decoder high flag" (decoded (bytes-patch-u32 b 4 2148860927)) bad)
+      (w/check "OTel decoder empty trace ID" (decoded (cat (sub b 0 8) (w/zeros 16) (sub b 24 83))) bad)
+      (w/check "OTel decoder empty span ID" (decoded (cat (sub b 0 24) (w/zeros 8) (sub b 32 83))) bad)
+      (w/check "OTel decoder inline count disagrees" (decoded (bytes-patch-u32 b 4 18154495)) bad)
+      (w/check "OTel decoder event count disagrees" (decoded (bytes-patch-u32 b 60 65791)) bad)
+      (w/check "OTel decoder inline TLV header short"
+        (decoded (cat (bytes-patch-u32 b 68 1) (bytes-byte 4))) bad)
+      (w/check "OTel decoder dynamic TLV header short"
+        (decoded (cat (bytes-patch-u32 b 72 1) (bytes-byte 4))) bad))))
+
+;; A tag-4 TLV with a three-byte key and tag-5 (byte string) value. Python
+;; packed the canonical lengths: 15 bytes of overhead before the value.
+(def- attr-tlv ((key str) (n i64)) -> str
+  (cat (bytes-byte 4) (bytes-u32 (fx+ 10 n)) (w/hex "0300") key (bytes-byte 5) (bytes-u32 n) (w/zeros n)))
+
+;; Add independently framed TLVs to the fixed OTR1 header and name.
+(def- with-tlvs ((count i64) (inline str) (dynamic str)) -> str
+  (cat (bytes-patch-u32 (bytes-patch-u32 (bytes-patch-u32 (raw) 4 (fx+ 1377279 (fxshl count 24)))
+         68 (len inline)) 72 (len dynamic)) inline dynamic))
+
+;; Look at every byte of every value as well as its type, length and key.
+;; Report a compact ordered witness after validating the entire byte value.
+(def- attr-witness ((attrs (vec pw/OtelAttr)) (i i64) (out (list any))) -> (list any)
+  (if (fx>= i (len attrs)) (reverse out)
+    (let* ((a (at attrs i)) (k (pw/otelattr-key a))
+           (v (match (pw/otelattr-val a)
+                ((pw/OVBytes b) (list k (len b) (equal b (w/zeros (len b)))))
+                (_ (list k 'wrong-type)))))
+      (attr-witness attrs (fx+ i 1) (cons v out)))))
+
+;; Inspect the decoded attribute vector or retain its exact refusal text.
+(def- wire-attrs ((raw str)) -> any
+  (match (pw/otel-raw-v1-decode raw)
+    ((res/Err e) (list 'err e))
+    ((res/Ok sp) (attr-witness (pw/otelrawspan-attrs sp) 0 nil))))
+
+;; Exact count and byte limits at the live decoder, not just its helper.
+;; The over-limit sections still carry well-formed, fully present TLVs.
+(def- tlv-extents () -> str
+  (let* ((a (attr-tlv "one" 497)) (b (attr-tlv "two" 497)) (c (attr-tlv "tri" 497)) (d (attr-tlv "for" 497))
+         (inline (cat a b c d))
+         (dynamic (cat (attr-tlv "one" 4081) (attr-tlv "two" 4081) (attr-tlv "tri" 4081) (attr-tlv "for" 4081)))
+         (bad (list 'err "malformed-otel-raw-v1")))
+    (cat (w/check "OTel decoder inline bytes and count N" (wire-attrs (with-tlvs 4 inline ""))
+           (list (list "one" 497 t) (list "two" 497 t) (list "tri" 497 t) (list "for" 497 t)))
+      (w/check "OTel decoder inline bytes N+1" (wire-attrs (with-tlvs 4 (cat a b c (attr-tlv "for" 498)) "")) bad)
+      (w/check "OTel decoder dynamic bytes N" (wire-attrs (with-tlvs 0 "" dynamic))
+        (list (list "one" 4081 t) (list "two" 4081 t) (list "tri" 4081 t) (list "for" 4081 t)))
+      (w/check "OTel decoder dynamic bytes N+1"
+        (wire-attrs (with-tlvs 0 "" (cat (sub dynamic 0 12288) (attr-tlv "for" 4082)))) bad)
+      (w/check "OTel decoder inline count N+1"
+        (wire-attrs (with-tlvs 5 (cat (attr-tlv "one" 0) (attr-tlv "two" 0) (attr-tlv "tri" 0) (attr-tlv "for" 0) (attr-tlv "fiv" 0)) "")) bad)
+      (w/check "OTel decoder inline wrong tag" (wire-attrs (with-tlvs 1 (cat (bytes-byte 5) (sub a 1 (len a))) "")) bad)
+      (w/check "OTel decoder inline outside its section" (wire-attrs (with-tlvs 1 (sub a 0 (fx- (len a) 1)) "")) bad)
+      (w/check "OTel decoder inline unconsumed byte" (wire-attrs (with-tlvs 1 (cat (bytes-patch-u32 a 1 508) "x") "")) bad)
+      (w/check "OTel decoder dynamic unknown tag" (wire-attrs (with-tlvs 0 "" (w/hex "ff00000000"))) bad)
+      (w/check "OTel decoder dynamic outside its section" (wire-attrs (with-tlvs 0 "" (sub a 0 (fx- (len a) 1)))) bad))))
+
+;; Keep every classifier output in input order.
+(def- purposes ((xs (list i64))) -> (list bool)
+  (if (null xs) nil (cons (pp/privacy-single-purpose-p (car xs)) (purposes (cdr xs)))))
+
+;; Decimal IDs use a 52-bit cap; purpose/role masks have independent caps.
+(def- privacy-ranges () -> str
+  (cat (w/check "privacy ID first" (pp/privacy-valid-id-p 1) t)
+    (w/check "privacy ID zero" (pp/privacy-valid-id-p 0) nil)
+    (w/check "privacy ID N" (pp/privacy-valid-id-p 4503599627370495) t)
+    (w/check "privacy ID N+1" (pp/privacy-valid-id-p 4503599627370496) nil)
+    (w/check "privacy purpose mask zero" (pp/privacy-valid-purp-mask-p 0) t)
+    (w/check "privacy purpose mask signed" (pp/privacy-valid-purp-mask-p -1) nil)
+    (w/check "privacy purpose mask N" (pp/privacy-valid-purp-mask-p 63) t)
+    (w/check "privacy purpose mask N+1" (pp/privacy-valid-purp-mask-p 64) nil)
+    (w/check "privacy role mask zero" (pp/privacy-valid-role-mask-p 0) t)
+    (w/check "privacy role mask signed" (pp/privacy-valid-role-mask-p -1) nil)
+    (w/check "privacy role mask N" (pp/privacy-valid-role-mask-p 1073741823) t)
+    (w/check "privacy role mask N+1" (pp/privacy-valid-role-mask-p 1073741824) nil)
+    (w/check "privacy all six single purposes" (purposes (list 1 2 4 8 16 32)) (list t t t t t t))
+    (w/check "privacy other purpose bits" (purposes (list -1 0 3 31 33 63 64)) (list nil nil nil nil nil nil nil))))
+
+;; Visibility is a closed vocabulary; role-based checks require every bit.
+(def- visibility () -> str
+  (cat (w/check "privacy visibility public anonymous" (pp/privacy-vis-code-ok 0 0 0 0 0) t)
+    (w/check "privacy visibility viewer roles validate unconditionally" (pp/privacy-vis-code-ok 0 0 0 -1 0) nil)
+    (w/check "privacy visibility required roles validate unconditionally" (pp/privacy-vis-code-ok 0 0 0 0 1073741824) nil)
+    (w/check "privacy visibility auth proper viewer" (pp/privacy-vis-code-ok 1 1 0 0 0) t)
+    (w/check "privacy visibility auth anonymous" (pp/privacy-vis-code-ok 1 0 0 0 0) nil)
+    (w/check "privacy visibility owner with matching ID" (pp/privacy-vis-code-ok 2 7 7 0 0) t)
+    (w/check "privacy visibility owner different ID" (pp/privacy-vis-code-ok 2 7 8 0 0) nil)
+    (w/check "privacy visibility owner invalid viewer" (pp/privacy-vis-code-ok 2 0 0 0 0) nil)
+    (w/check "privacy visibility owner-or-role owner" (pp/privacy-vis-code-ok 3 7 7 0 4) t)
+    (w/check "privacy visibility owner-or-role full roles" (pp/privacy-vis-code-ok 3 7 8 7 5) t)
+    (w/check "privacy visibility owner-or-role partial roles" (pp/privacy-vis-code-ok 3 7 8 3 5) nil)
+    (w/check "privacy visibility owner-or-role no roles requested" (pp/privacy-vis-code-ok 3 7 8 0 0) nil)
+    (w/check "privacy visibility owner-or-role invalid viewer" (pp/privacy-vis-code-ok 3 0 8 7 5) nil)
+    (w/check "privacy visibility role all bits" (pp/privacy-vis-code-ok 4 7 8 7 5) t)
+    (w/check "privacy visibility role missing bit" (pp/privacy-vis-code-ok 4 7 8 3 5) nil)
+    (w/check "privacy visibility role no bits requested" (pp/privacy-vis-code-ok 4 7 8 0 0) nil)
+    (w/check "privacy visibility role needs viewer" (pp/privacy-vis-code-ok 4 0 8 7 5) nil)
+    (w/check "privacy visibility explicit deny" (pp/privacy-vis-code-ok 5 7 7 7 5) nil)
+    (w/check "privacy visibility unknown" (pp/privacy-vis-code-ok 6 7 7 7 5) nil)))
+
+;; Purpose membership, consent exemptions and all three call-site gates.
+(def- consent-and-sinks () -> str
+  (cat (w/check "privacy purpose bit present" (pp/privacy-purpose-ok 34 2) t)
+    (w/check "privacy purpose bit missing" (pp/privacy-purpose-ok 32 2) nil)
+    (w/check "privacy purpose invalid mask" (pp/privacy-purpose-ok 66 2) nil)
+    (w/check "privacy purpose request must be one bit" (pp/privacy-purpose-ok 63 3) nil)
+    (w/check "privacy consent core exemption" (pp/privacy-consent-ok 1 0 1) t)
+    (w/check "privacy consent security exemption" (pp/privacy-consent-ok 1 0 32) t)
+    (w/check "privacy consent not required" (pp/privacy-consent-ok 0 0 2) t)
+    (w/check "privacy consent opted in" (pp/privacy-consent-ok 1 2 2) t)
+    (w/check "privacy consent opted out" (pp/privacy-consent-ok 1 1 2) nil)
+    (w/check "privacy consent flag must be boolean" (pp/privacy-consent-ok 2 2 2) nil)
+    (w/check "privacy consent mask validated under exemption" (pp/privacy-consent-ok 0 64 1) nil)
+    (w/check "privacy consent single purpose validated under exemption" (pp/privacy-consent-ok 0 63 3) nil)
+    (w/check "privacy field admits" (pp/privacy-field-allowed-core 2 2 0 1 7 7 0 2 2) t)
+    (w/check "privacy field rejects visibility" (pp/privacy-field-allowed-core 2 2 0 1 7 8 0 2 2) nil)
+    (w/check "privacy field rejects purpose" (pp/privacy-field-allowed-core 2 1 0 1 7 7 0 2 2) nil)
+    (w/check "privacy field rejects consent" (pp/privacy-field-allowed-core 2 2 0 1 7 7 0 2 0) nil)
+    (w/check "privacy field partial roles, viewer below owner" (pp/privacy-field-allowed-core 4 2 5 1 7 8 1 2 2) nil)
+    (w/check "privacy field role superset, viewer below owner" (pp/privacy-field-allowed-core 4 2 5 1 7 8 7 2 2) t)
+    (w/check "privacy field partial roles, viewer above owner" (pp/privacy-field-allowed-core 4 2 5 1 8 7 1 2 2) nil)
+    (w/check "privacy field role superset, viewer above owner" (pp/privacy-field-allowed-core 4 2 5 1 8 7 7 2 2) t)
+    (w/check "privacy field roles do not authenticate viewer" (pp/privacy-field-allowed-core 4 2 5 1 0 8 7 2 2) nil)
+    (w/check "privacy field role does not require an owner ID" (pp/privacy-field-allowed-core 4 2 5 1 8 0 7 2 2) t)
+    (w/check "privacy public sink admits public" (pp/privacy-public-sink-allowed-core 0 2 1 2 2) t)
+    (w/check "privacy public sink rejects auth" (pp/privacy-public-sink-allowed-core 1 2 1 2 2) nil)
+    (w/check "privacy public sink rejects purpose" (pp/privacy-public-sink-allowed-core 0 1 1 2 2) nil)
+    (w/check "privacy public sink rejects consent" (pp/privacy-public-sink-allowed-core 0 2 1 2 0) nil)
+    (w/check "privacy shared export admits public" (pp/privacy-shared-export-allowed-core 0 2 1 2 2) t)
+    (w/check "privacy shared export admits auth" (pp/privacy-shared-export-allowed-core 1 2 1 2 2) t)
+    (w/check "privacy shared export rejects owner" (pp/privacy-shared-export-allowed-core 2 2 1 2 2) nil)
+    (w/check "privacy shared export rejects purpose" (pp/privacy-shared-export-allowed-core 1 1 1 2 2) nil)
+    (w/check "privacy shared export rejects consent" (pp/privacy-shared-export-allowed-core 1 2 1 2 0) nil)))
+
+;; Canonical text parsing refuses high bits and leading syntax before a row
+;; can claim an owner. These are decimal strings, not rounded floats.
+(def- owner-text () -> str
+  (cat (w/check "privacy decimal ID N" (pp/privacy-parse-canonical-id "4503599627370495") 4503599627370495)
+    (w/check "privacy decimal ID first" (pp/privacy-parse-canonical-id "1") 1)
+    (w/check "privacy decimal ID first upper digit" (pp/privacy-parse-canonical-id "9") 9)
+    (w/check "privacy decimal ID N+1" (pp/privacy-parse-canonical-id "4503599627370496") nil)
+    (w/check "privacy decimal ID prefix overflow" (pp/privacy-parse-canonical-id "4503599627370500") nil)
+    (w/check "privacy decimal ID non-digit lower" (pp/privacy-parse-canonical-id "7/") nil)
+    (w/check "privacy decimal ID non-digit upper" (pp/privacy-parse-canonical-id "7:") nil)
+    (w/check "privacy decimal ID empty" (pp/privacy-parse-canonical-id "") nil)
+    (w/check "privacy decimal ID leading zero" (pp/privacy-parse-canonical-id "07") nil)
+    (w/check "privacy decimal ID sign" (pp/privacy-parse-canonical-id "+7") nil)
+    (w/check "privacy decimal ID whitespace" (pp/privacy-parse-canonical-id "7 ") nil)
+    (w/check "privacy decimal ID len N+1" (pp/privacy-parse-canonical-id "10000000000000000") nil)
+    (w/check "privacy decimal ID full u64" (pp/privacy-parse-canonical-id "18446744073709551615") nil)))
+
+;; The projection's order and default-deny result are calculated from the
+;; supplied rules, including an allowed empty value and duplicate input keys.
+(def- projection () -> str
+  (let* ((rules (list (cons "public" (cons 0 (cons 2 (cons 0 0)))) (cons "private" (cons 2 (cons 2 (cons 0 1))))))
+         (pairs (list (cons "private" "p") (cons "unknown" "x") (cons "public" "") (cons "private" "q"))))
+    (cat (w/check "privacy projection owner consent" (pp/privacy-filter-field-pairs rules pairs 7 7 0 2 2)
+           (list (cons "private" "p") (cons "public" "") (cons "private" "q")))
+      (w/check "privacy projection wrong owner" (pp/privacy-filter-field-pairs rules pairs 8 7 0 2 2) (list (cons "public" "")))
+      (w/check "privacy projection no rules" (pp/privacy-filter-field-pairs nil pairs 7 7 0 2 2) nil)
+      (w/check "privacy projection no pairs" (pp/privacy-filter-field-pairs rules nil 7 7 0 2 2) nil))))
+
+;; The public pair survives each refusal, while both copies of the role-gated
+;; pair survive only when its purpose, consent and roles all pass.
+(def- projection-gates () -> str
+  (let* ((rules (list (cons "public" (cons 0 (cons 6 (cons 0 0)))) (cons "role" (cons 4 (cons 2 (cons 5 1))))))
+         (pub (cons "public" "")) (only-public (list pub))
+         (pairs (list (cons "role" "p") pub (cons "unknown" "x") (cons "role" "q"))))
+    (cat (w/check "privacy projection consent withheld" (pp/privacy-filter-field-pairs rules pairs 7 8 7 2 0) only-public)
+      (w/check "privacy projection purpose not allowed" (pp/privacy-filter-field-pairs rules pairs 7 8 7 4 4) only-public)
+      (w/check "privacy projection role missing" (pp/privacy-filter-field-pairs rules pairs 7 8 1 2 2) only-public)
+      (w/check "privacy projection role present" (pp/privacy-filter-field-pairs rules pairs 7 8 7 2 2)
+        (list (cons "role" "p") pub (cons "role" "q"))))))
+
+;; Return the fingerprint of an admitted policy or its exact error text.
+(def- new-policy ((name str) (id i64) (owner str) (rules (list pp/FieldPrivacyRule))) -> any
+  (match (pp/privacy-policy-new name id owner rules)
+    ((res/Ok pol) (list 'ok (pp/privacy-policy-fingerprint pol)))
+    ((res/Err msg) (list 'err msg))))
+
+;; Each constructor negative changes one field. The successful digest is
+;; hashlib.sha256 over the documented length-delimited policy fields.
+(def- policy-construction () -> str
+  (let* ((r (pp/privacy-rule-new "role" 3 63 1073741823 t)) (pub (pp/privacy-rule-new "public" 0 0 0 nil))
+         (rules (list r pub)) (nl (bytes-byte 10)))
+    (cat (w/check "privacy policy fingerprint" (new-policy "cards" 0 "owner" rules)
+           (list 'ok "a81a6c8238f3b3d6ec395eb0e29967cf760f1d7b497010f3780a417ca3eeb17b"))
+      (w/check "privacy policy empty name" (new-policy "" 0 "owner" rules) (list 'err "privacy-policy: empty or control-char policy name"))
+      (w/check "privacy policy control name" (new-policy (cat "cards" nl) 0 "owner" rules) (list 'err "privacy-policy: empty or control-char policy name"))
+      (w/check "privacy policy negative table" (new-policy "cards" -1 "owner" rules) (list 'err "privacy-policy: table-id must be >= 0"))
+      (w/check "privacy policy empty owner column" (new-policy "cards" 0 "" rules) (list 'err "privacy-policy: empty or control-char owner-field"))
+      (w/check "privacy policy control owner column" (new-policy "cards" 0 (cat "owner" nl) rules) (list 'err "privacy-policy: empty or control-char owner-field"))
+      (w/check "privacy policy empty rules" (new-policy "cards" 0 "owner" nil) (list 'err "privacy-policy: rules list must be non-empty"))
+      (w/check "privacy policy duplicate field" (new-policy "cards" 0 "owner" (list r pub r)) (list 'err "privacy-policy: duplicate field 'role'"))
+      (w/check "privacy policy empty field" (new-policy "cards" 0 "owner" (list (pp/privacy-rule-new "" 0 0 0 nil)))
+        (list 'err "privacy-policy: empty or control-char field name"))
+      (w/check "privacy policy control field" (new-policy "cards" 0 "owner" (list (pp/privacy-rule-new (cat "x" nl) 0 0 0 nil)))
+        (list 'err "privacy-policy: empty or control-char field name"))
+      (w/check "privacy policy visibility below range" (new-policy "cards" 0 "owner" (list (pp/privacy-rule-new "x" -1 0 0 nil)))
+        (list 'err "privacy-policy: invalid vis for 'x'"))
+      (w/check "privacy policy visibility N+1" (new-policy "cards" 0 "owner" (list (pp/privacy-rule-new "x" 6 0 0 nil)))
+        (list 'err "privacy-policy: invalid vis for 'x'"))
+      (w/check "privacy policy purpose mask N+1" (new-policy "cards" 0 "owner" (list (pp/privacy-rule-new "x" 0 64 0 nil)))
+        (list 'err "privacy-policy: invalid purposes mask for 'x'"))
+      (w/check "privacy policy role mask N+1" (new-policy "cards" 0 "owner" (list (pp/privacy-rule-new "x" 3 0 1073741824 nil)))
+        (list 'err "privacy-policy: invalid req-roles mask for 'x'"))
+      (w/check "privacy policy owner-or-role needs roles" (new-policy "cards" 0 "owner" (list (pp/privacy-rule-new "x" 3 0 0 nil)))
+        (list 'err "privacy-policy: role-gated field 'x' requires req-roles > 0"))
+      (w/check "privacy policy role-only needs roles" (new-policy "cards" 0 "owner" (list (pp/privacy-rule-new "x" 4 0 0 nil)))
+        (list 'err "privacy-policy: role-gated field 'x' requires req-roles > 0")))))
+
+;; A deterministic journal intent; the target list intentionally includes
+;; reserved table IDs to verify that the guard refuses legacy bad entries.
+(def- intent ((kind str) (purpose i64) (ack i64)) -> er/CleanupIntent
+  (er/make-cleanupintent 21 4503599627370495 kind 33 purpose
+    (list (er/make-cleanuptarget 8 2) (er/make-cleanuptarget 10 4) (er/make-cleanuptarget 65500 4)
+      (er/make-cleanuptarget 65510 4) (er/make-cleanuptarget 65511 4)) 3 ack))
+
+;; Check complete receipt fields, including the independently hashed payload.
+(def- receipt ((ack i64)) -> any
+  (match (er/privacy-issue-receipt (intent "erasure" 0 ack) 2)
+    ((res/Err msg) (list 'err msg))
+    ((res/Ok r)
+     (list 'ok (er/erasurereceipt-intent-id r) (er/erasurereceipt-subject-id r) (er/erasurereceipt-epoch r)
+       (er/erasurereceipt-oltp-deleted r) (er/erasurereceipt-required-sinks r) (er/erasurereceipt-acked-sinks r)
+       (er/erasurereceipt-receipt-sha256 r)))))
+
+;; Reject stale revocations and reserve the three internal tables even when
+;; the intent specifically names one. Two sink bits are needed for a receipt.
+(def- cleanup () -> str
+  (let ((i (intent "consent_revoke" 2 0)))
+    (cat (w/check "erasure target exact pair in tail" (er/privacy-intent-has-target-p i 10 4) t)
+      (w/check "erasure target same table wrong key" (er/privacy-intent-has-target-p i 10 2) nil)
+      (w/check "erasure target same key wrong table" (er/privacy-intent-has-target-p i 11 4) nil)
+      (w/check "erasure denies sync table" (er/privacy-intent-has-target-p i 65500 4) nil)
+      (w/check "erasure denies tombstone table" (er/privacy-intent-has-target-p i 65510 4) nil)
+      (w/check "erasure denies journal table" (er/privacy-intent-has-target-p i 65511 4) nil)
+      (w/check "erasure revoked purpose absent" (er/privacy-consent-revoke-still-active-p i 61) t)
+      (w/check "erasure consent was restored" (er/privacy-consent-revoke-still-active-p i 63) nil)
+      (w/check "erasure malformed live mask remains fail-closed" (er/privacy-consent-revoke-still-active-p i 66) t)
+      (w/check "erasure malformed compound purpose" (er/privacy-consent-revoke-still-active-p (intent "consent_revoke" 3 0) 0) nil)
+      (w/check "erasure full deletion is not a revocation" (er/privacy-consent-revoke-still-active-p (intent "erasure" 2 0) 0) nil)
+      (w/check "erasure receipt one sink pending" (receipt 1) (list 'err "privacy-issue-receipt: pending sinks remain (req=3, ack=1)"))
+      (w/check "erasure receipt different sink cannot substitute" (receipt 5) (list 'err "privacy-issue-receipt: pending sinks remain (req=3, ack=5)"))
+      (w/check "erasure receipt exact ack mask" (receipt 3)
+        (list 'ok 21 4503599627370495 33 2 3 3 "c00be96e35e1dbe65751b8b1560d345c3e1292dd2f726793795e8ff41d124b9a"))
+      (w/check "erasure receipt ack superset" (receipt 7)
+        (list 'ok 21 4503599627370495 33 2 3 7 "64f1c1eda014ff008395c9d9487c4d547b18d4ba64cb0d7fe237be9dc616b31f")))))
+
+;; Print only asserted results and the completion marker.
+(def xa-cli-main () -> i64 (!io !exec)
+  (progn (write-stdout (cat (raw-flags) (raw-extents) (decoder-header) (tlv-extents) (privacy-ranges) (visibility)
+                         (consent-and-sinks) (owner-text) (projection) (projection-gates) (policy-construction) (cleanup) "complete\n")) 0))

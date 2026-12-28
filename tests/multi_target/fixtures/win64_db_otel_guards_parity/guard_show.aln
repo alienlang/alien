@@ -1,0 +1,24 @@
+;;; Checked ASCII transcripts for the DB, OpenTelemetry and privacy fixtures.
+(module guard_show
+  (export check holds hex zeros put-u64)
+  (import str :as s)
+
+  ;; Record a value only after checking it against an independent answer.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (cat name " = " (str got) "\n")
+      (error (cat "wrong " name ": " (str got) ", expected " (str want)))))
+
+  ;; Record a checked witness, not just a success marker.
+  (def holds ((name str) (ok bool) (witness any)) -> str
+    (if ok (cat name " = " (str witness) "\n")
+      (error (cat "wrong " name ": " (str witness)))))
+
+  ;; Decode an embedded reference vector; a malformed literal is a fixture error.
+  (def hex ((text str)) -> str (or (s/hex-to-bytes text) (error "invalid fixture hex")))
+
+  ;; Zero-fill an opaque fixture region; callers supply all meaningful fields.
+  (def zeros ((n i64)) -> str (bytes-from-tvec (u8-vec-make n 0) 0 n))
+
+  ;; Replace a complete little-endian word, including values beyond fixnum range.
+  (def put-u64 ((s str) (off i64) (n int)) -> str
+    (cat (sub s 0 off) (bytes-u64 n) (sub s (fx+ off 8) (len s)))))

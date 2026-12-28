@@ -1,0 +1,336 @@
+;;; In-memory ADBW and APWS admission. Independent hex vectors come from
+;;; Python struct.pack and the reflected Castagnoli polynomial.
+(import db.wal :as wal)
+(import db.pitr :as pitr)
+(import db.store :as st)
+(import db.types :as dbt)
+(import result :as res)
+(import str :as s)
+(import guard_show :as w)
+
+;; One fixed database identity used by both formats.
+(def- uuid () -> str "0123456789ABCDEF")
+
+;; Seed for ADBF payload CRC32C, distinct from the header CRC seed.
+(def- wal-seed () -> i64 1214729159)
+
+;; A result error carries the actual discriminant, offset and original text.
+(def- refusal ((e dbt/DbErr)) -> any
+  (match e
+    ((dbt/DbErrCorruptWal off msg) (list 'wal off msg))
+    ((dbt/DbErrRange msg) (list 'range msg))
+    ((dbt/DbErrConstraint msg) (list 'constraint msg))
+    (_ (list 'other (dbt/db-err-msg e)))))
+
+;; Patch a frame/header without accidentally invalidating its checksum.
+(def- seal ((body str)) -> str (cat body (bytes-u32 (crc32c-str 0 body 0 (len body)))))
+
+;; Fixed ADBW epoch-one header, and a transaction with no user operations.
+(def- wal-head () -> str (w/hex "4144425701000000303132333435363738394142434445460100000000000000c90c279b"))
+
+;; Fixed ADBF BEGIN and COMMIT for transaction one (84 bytes).
+(def- txn-one () -> str
+  (w/hex "4144424601000000010000000000000001000000000000000000000090e7aa12c74b67484144424604000000020000000000000001000000000000000c0000001688a09e010000000000000000000000da4e0173"))
+
+;; Build only the ADBF header; legal but incomplete reads test admission to
+;; the payload stage without running another guard on dummy payload data.
+(def- frame-head ((magic str) (op i64) (reserved i64) (lsn int) (tx int) (n i64)) -> str
+  (seal (cat magic (bytes-u32 (fx+ op reserved)) (bytes-u64 lsn) (bytes-u64 tx) (bytes-u32 n))))
+
+;; Emit a complete frame with independent field encodings and both CRC slots.
+(def- frame ((op i64) (lsn int) (tx int) (payload str)) -> str
+  (cat (frame-head "ADBF" op 0 lsn tx (len payload)) payload
+    (bytes-u32 (crc32c-str (wal-seed) payload 0 (len payload)))))
+
+;; Only the identity, transaction, LSN and table count can change in these fixtures.
+(def- snap-fields ((snap st/DbSnap)) -> any
+  (list (st/dbsnap-db-uuid snap) (st/dbsnap-tx-id snap) (st/dbsnap-lsn snap)
+    (len (st/dbsnap-tables snap)) (len (st/dbsnap-name-to-id snap))))
+
+;; Project the complete recovery decision, including rollover and truncation.
+(def- recover-wire ((base st/DbSnap) (wire str)) -> any
+  (match (wal/wal-replay base 1 wire)
+    ((res/Err e) (refusal e))
+    ((res/Ok r) (list 'ok (snap-fields (wal/walrecovery-snap r))
+                  (wal/walrecovery-last-valid-off r) (wal/walrecovery-truncated-bytes r) (wal/walrecovery-needs-rollover r)))))
+
+;; Attach the epoch-one header to small frame sequences.
+(def- recover-from ((base st/DbSnap) (frames str)) -> any
+  (recover-wire base (cat (wal-head) frames)))
+
+;; The ordinary recovery starts at LSN and transaction zero.
+(def- recover ((frames str)) -> any (recover-from (st/db-empty-snap (uuid)) frames))
+
+;; ADBW version, reserved high flag bit, identity, epoch and CRC are independent.
+(def- header-result ((raw str) (id str) (epoch i64)) -> any
+  (match (wal/wal-header-decode raw id epoch) ((res/Ok value) value) ((res/Err e) (refusal e))))
+
+;; Check both codecs against independent bytes before constructing negatives.
+(def- file-header () -> str
+  (let* ((head (wal-head)) (body (sub head 0 32))
+         (maxhex "414442570100000030313233343536373839414243444546ffffffffffffff0fd6e73ae5")
+         (maxhead (w/hex maxhex)))
+    (cat (w/check "WAL header encode at epoch N"
+           (match (wal/wal-header-encode (uuid) 1152921504606846975)
+             ((res/Ok b) (s/bytes-to-hex b)) ((res/Err e) (refusal e))) maxhex)
+      (w/check "WAL encode invalid UUID length" (match (wal/wal-header-encode "short" 1) ((res/Err e) (refusal e)) (_ 'ok))
+        (list 'constraint "wal header db_uuid must be 16 bytes"))
+      (w/check "WAL encode negative epoch" (match (wal/wal-header-encode (uuid) -1) ((res/Err e) (refusal e)) (_ 'ok))
+        (list 'range "u60 out of range: -1"))
+      (w/check "WAL header epoch N" (header-result maxhead (uuid) 1152921504606846975) t)
+      (w/check "WAL header epoch N+1" (header-result (seal (w/put-u64 body 24 1152921504606846976)) (uuid) 1)
+        (list 'range "u60 top 4 bits nonzero"))
+      (w/check "WAL header short" (header-result (sub head 0 35) (uuid) 1) (list 'wal 0 "wal header truncated (<36B)"))
+      (w/check "WAL header magic" (header-result (seal (cat "X" (sub body 1 32))) (uuid) 1) (list 'wal 0 "wal header bad magic"))
+      (w/check "WAL header CRC" (header-result (cat (sub head 0 35) (bytes-byte 154)) (uuid) 1) (list 'wal 0 "wal header crc32c mismatch"))
+      (w/check "WAL header version" (header-result (seal (bytes-patch-u32 body 4 2)) (uuid) 1) (list 'wal 0 "wal unsupported version"))
+      (w/check "WAL header high flag" (header-result (seal (bytes-patch-u32 body 4 2147483649)) (uuid) 1) (list 'wal 0 "wal nonzero flags"))
+      (w/check "WAL header UUID" (header-result head "1123456789ABCDEF" 1) (list 'wal 0 "wal db_uuid mismatch"))
+      (w/check "WAL header different epoch" (header-result head (uuid) 2) (list 'wal 0 "wal epoch mismatch")))))
+
+;; Header CRC protects frame admission. Payload CRC protects the actual replay.
+(def- frame-envelope () -> str
+  (let* ((txn (txn-one)) (begin (sub txn 0 36)) (end (sub txn 36 84)))
+    (cat (w/check "WAL Python transaction bytes" (s/bytes-to-hex (cat (frame 1 1 1 "") (frame 4 2 1 (cat (bytes-u64 1) (bytes-u32 0)))))
+           (s/bytes-to-hex txn))
+      (w/check "WAL clean commit" (recover txn) (list 'ok (list (uuid) 1 2 0 0) 120 0 nil))
+      (w/check "WAL truncated frame header" (recover (sub begin 0 31)) (list 'ok (list (uuid) 0 0 0 0) 36 31 t))
+      (w/check "WAL truncated frame payload" (recover (cat begin (sub end 0 43))) (list 'ok (list (uuid) 0 0 0 0) 36 79 t))
+      (w/check "WAL frame header CRC" (recover (cat (bytes-patch-u32 begin 28 1) end)) (list 'wal 36 "frame header_crc32c mismatch"))
+      (w/check "WAL frame payload CRC" (recover (cat begin (bytes-patch-u32 end 44 1))) (list 'wal 72 "frame payload_crc32c mismatch"))
+      (w/check "WAL frame magic" (recover (frame-head "XDBF" 1 0 1 1 0)) (list 'wal 36 "frame bad magic"))
+      (w/check "WAL frame reserved byte 5" (recover (frame-head "ADBF" 1 32768 1 1 0)) (list 'wal 36 "frame nonzero reserved bytes"))
+      (w/check "WAL frame reserved byte 6" (recover (frame-head "ADBF" 1 8388608 1 1 0)) (list 'wal 36 "frame nonzero reserved bytes"))
+      (w/check "WAL frame reserved byte 7" (recover (frame-head "ADBF" 1 2147483648 1 1 0)) (list 'wal 36 "frame nonzero reserved bytes"))
+      (w/check "WAL LSN u64 high bit" (recover (frame-head "ADBF" 1 0 9223372036854775808 1 0)) (list 'wal 36 "frame invalid u60 lsn"))
+      (w/check "WAL txid u64 high bit" (recover (frame-head "ADBF" 1 0 1 9223372036854775808 0)) (list 'wal 36 "frame invalid u60 tx_id")))))
+
+;; Pin opcode lengths on both sides, with valid surrounding state. Positive
+;; header-only cases must reach the distinct torn-payload path.
+(def- opcode-lengths () -> str
+  (let* ((begin (frame 1 1 1 "")) (idle (list 'ok (list (uuid) 0 0 0 0) 36 32 t))
+         (active (list 'ok (list (uuid) 0 0 0 0) 36 68 t))
+         (bad "frame illegal opcode or payload length"))
+    (cat (w/check "WAL BEGIN exact" (recover (frame-head "ADBF" 1 0 1 1 0)) idle)
+      (w/check "WAL BEGIN plus one" (recover (frame-head "ADBF" 1 0 1 1 1)) (list 'wal 36 bad))
+      (w/check "WAL PUT minimum" (recover (cat begin (frame-head "ADBF" 2 0 2 1 12))) active)
+      (w/check "WAL PUT below minimum" (recover (cat begin (frame-head "ADBF" 2 0 2 1 11))) (list 'wal 72 bad))
+      (w/check "WAL DEL minimum" (recover (cat begin (frame-head "ADBF" 3 0 2 1 8))) active)
+      (w/check "WAL DEL below minimum" (recover (cat begin (frame-head "ADBF" 3 0 2 1 7))) (list 'wal 72 bad))
+      (w/check "WAL COMMIT exact" (recover (cat begin (frame-head "ADBF" 4 0 2 1 12))) active)
+      (w/check "WAL COMMIT minus one" (recover (cat begin (frame-head "ADBF" 4 0 2 1 11))) (list 'wal 72 bad))
+      (w/check "WAL COMMIT plus one" (recover (cat begin (frame-head "ADBF" 4 0 2 1 13))) (list 'wal 72 bad))
+      (w/check "WAL SCHEMA_REG minimum" (recover (cat begin (frame-head "ADBF" 5 0 2 1 14))) active)
+      (w/check "WAL SCHEMA_REG below minimum" (recover (cat begin (frame-head "ADBF" 5 0 2 1 13))) (list 'wal 72 bad))
+      (w/check "WAL SINGLE_OP minimum" (recover (frame-head "ADBF" 6 0 1 1 9)) idle)
+      (w/check "WAL SINGLE_OP below minimum" (recover (frame-head "ADBF" 6 0 1 1 8)) (list 'wal 36 bad))
+      (w/check "WAL unknown opcode" (recover (frame-head "ADBF" 128 0 1 1 0)) (list 'wal 36 bad))
+      (w/check "WAL payload cap N" (recover (cat begin (frame-head "ADBF" 2 0 2 1 16777216))) active)
+      (w/check "WAL payload cap N+1" (recover (cat begin (frame-head "ADBF" 2 0 2 1 16777217)))
+        (list 'wal 72 "frame payload exceeds 16 MiB")))))
+
+;; Transaction sequence and legal ordering, including actual u60 wrap refusal.
+(def- transaction-order () -> str
+  (let* ((begin (frame 1 1 1 "")) (tail (uuid))
+         (lsn-base (st/make-dbsnap tail 0 1152921504606846974 (map) (map)))
+         (tx-base (st/make-dbsnap tail 1152921504606846974 0 (map) (map))))
+    (cat (w/check "WAL start LSN gap" (recover (frame-head "ADBF" 1 0 2 1 0)) (list 'wal 36 "frame non-consecutive lsn"))
+      (w/check "WAL start txid gap" (recover (frame-head "ADBF" 1 0 1 2 0)) (list 'wal 36 "non-monotonic tx_id at transaction start"))
+      (w/check "WAL idle PUT" (recover (frame-head "ADBF" 2 0 1 1 12)) (list 'wal 36 "expected TXN_BEGIN or WAL-F-SINGLE-OP while IDLE"))
+      (w/check "WAL nested BEGIN" (recover (cat begin (frame-head "ADBF" 1 0 2 1 0))) (list 'wal 72 "nested TXN_BEGIN forbidden"))
+      (w/check "WAL nested SINGLE_OP" (recover (cat begin (frame-head "ADBF" 6 0 2 1 9))) (list 'wal 72 "WAL-F-SINGLE-OP forbidden inside transaction"))
+      (w/check "WAL interleaved txid" (recover (cat begin (frame-head "ADBF" 4 0 2 2 12))) (list 'wal 72 "interleaved tx_id inside transaction"))
+      (w/check "WAL LSN N" (recover-from lsn-base (frame-head "ADBF" 1 0 1152921504606846975 1 0))
+        (list 'ok (list tail 0 1152921504606846974 0 0) 36 32 t))
+      (w/check "WAL LSN N+1" (recover-from lsn-base (frame-head "ADBF" 1 0 1152921504606846976 1 0)) (list 'wal 36 "frame invalid u60 lsn"))
+      (w/check "WAL LSN exhausted" (recover-from (st/make-dbsnap tail 0 1152921504606846975 (map) (map)) (frame-head "ADBF" 1 0 0 1 0))
+        (list 'wal 36 "frame non-consecutive lsn"))
+      (w/check "WAL txid N" (recover-from tx-base (frame-head "ADBF" 1 0 1 1152921504606846975 0))
+        (list 'ok (list tail 1152921504606846974 0 0 0) 36 32 t))
+      (w/check "WAL txid N+1" (recover-from tx-base (frame-head "ADBF" 1 0 1 1152921504606846976 0)) (list 'wal 36 "frame invalid u60 tx_id"))
+      (w/check "WAL txid exhausted" (recover-from (st/make-dbsnap tail 1152921504606846975 0 (map) (map)) (frame-head "ADBF" 1 0 1 0 0))
+        (list 'wal 36 "non-monotonic tx_id at transaction start")))))
+
+;; A COMMIT footer binds the transaction to the first LSN and the number of
+;; operations since that BEGIN, independently of the frame checksums.
+(def- commit-fields () -> str
+  (let* ((begin (frame 1 1 1 ""))
+         (replay (lambda ((lsn int) (count i64)) -> any
+                   (recover (cat begin (frame 4 2 1 (cat (bytes-u64 lsn) (bytes-u32 count))))))))
+    (cat (w/check "WAL COMMIT first LSN u64 overflow" (funcall replay 18446744073709551615 0)
+           (list 'wal 72 "TXN_COMMIT invalid first_lsn"))
+      (w/check "WAL COMMIT wrong first LSN" (funcall replay 0 0) (list 'wal 72 "TXN_COMMIT range/op_count mismatch"))
+      (w/check "WAL COMMIT wrong operation count" (funcall replay 1 1) (list 'wal 72 "TXN_COMMIT range/op_count mismatch")))))
+
+;; A valid large PUT payload: table 1, 8-byte key, one DbBytes value in the
+;; row. Replay does not need a table for a transaction that never commits.
+(def- put-body ((n i64)) -> str
+  (let ((k (fx- n 39)))
+    (cat (bytes-u32 1) (bytes-u32 8) (bytes-u64 7) (bytes-u32 (fx- n 20))
+      (bytes-u32 1) (bytes-u64 7) (w/hex "0100") (bytes-byte 5) (bytes-u32 k) (w/zeros k))))
+
+;; One table with a single integer key column at schema version 1.
+(def- replay-base () -> st/DbSnap
+  (let ((schema (dbt/make-tableschema 1 "rows" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "")) nil 'wal)))
+    (match (st/db-create-table (st/db-empty-snap (uuid)) schema)
+      ((res/Ok snap) snap) ((res/Err e) (error (dbt/db-err-msg e))))))
+
+;; Read back the count and the entire row at key 7, rather than only the replay LSN.
+(def- replay-row ((base st/DbSnap) (frames str)) -> any
+  (match (wal/wal-replay base 1 (cat (wal-head) frames))
+    ((res/Err e) (refusal e))
+    ((res/Ok r)
+     (let* ((snap (wal/walrecovery-snap r)) (tab (get (st/dbsnap-tables snap) 1))
+            (row (get (st/tabledata-rows tab) 7))
+            (data (if (null row) nil (list (dbt/dbrow-pk row) (dbt/dbrow-vals row)))))
+       (list 'ok (st/dbsnap-tx-id snap) (st/dbsnap-lsn snap) (len (st/tabledata-rows tab)) data
+         (wal/walrecovery-last-valid-off r) (wal/walrecovery-truncated-bytes r) (wal/walrecovery-needs-rollover r))))))
+
+;; Exercise compact PUT, framed PUT, FIFO PUT/DEL and an overlong PUT body
+;; whose framing and checksums are valid. Keep its declared row length unchanged.
+(def- committed-ops () -> str
+  (let* ((base (replay-base)) (key (cat (bytes-u32 1) (bytes-u32 8) (bytes-u64 7)))
+         (row (cat (bytes-u32 1) (bytes-u64 7) (w/hex "010002") (bytes-u64 7)))
+         (body (cat key (bytes-u32 23) row)) (begin (frame 1 1 1 ""))
+         (put (frame 2 2 1 body)) (del (frame 3 3 1 key))
+         (single (frame 6 1 1 (cat (bytes-byte 2) body)))
+         (one (frame 4 3 1 (cat (bytes-u64 1) (bytes-u32 1))))
+         (two (frame 4 4 1 (cat (bytes-u64 1) (bytes-u32 2))))
+         (present (list 7 (vec (dbt/DbInt 7)))))
+    (cat (w/check "WAL single-operation PUT replay" (replay-row base single) (list 'ok 1 1 1 present 116 0 nil))
+      (w/check "WAL framed PUT commit replay" (replay-row base (cat begin put one)) (list 'ok 1 3 1 present 199 0 nil))
+      (w/check "WAL PUT then DEL commit replay" (replay-row base (cat begin put del two)) (list 'ok 1 4 0 nil 251 0 nil))
+      (w/check "WAL PUT body trailing byte" (replay-row base (cat begin (frame 2 2 1 (cat body "x")) one))
+        (list 'wal 72 "PUT payload length mismatch")))))
+
+;; Fill the pending transaction in 15 full rows and one partial row. The
+;; failing frame changes only the last declared payload length, by one byte.
+(def- pending-prefix ((body str) (lsn i64) (out (list str))) -> (list str)
+  (if (fx= lsn 17) out (pending-prefix body (fx+ lsn 1) (cons (frame 2 lsn 1 body) out))))
+
+;; Admission sums the already-decoded payload sizes and the final declared
+;; size before checking EOF. Keep the last body absent in both cases: the
+;; full wire at N would exceed Alien's 64 MiB string cap due to its headers.
+(def- pending-budget () -> str
+  (let* ((pieces (reverse (pending-prefix (put-body 4194324) 2 (list (frame 1 1 1 "") (wal-head)))))
+         (last (frame-head "ADBF" 2 0 17 1 4194004))
+         (too-large (frame-head "ADBF" 2 0 17 1 4194005))
+         (base (st/db-empty-snap (uuid))))
+    (cat (w/check "WAL pending N" (recover-wire base (bytes-concat (append pieces (list last))))
+           (list 'ok (list (uuid) 0 0 0 0) 36 62915468 t))
+      (w/check "WAL pending N+1" (recover-wire base (bytes-concat (append pieces (list too-large))))
+        (list 'wal 62915472 "pending transaction exceeds 64 MiB budget")))))
+
+;; Python-packed APWS header (max u32 segment ID), and two APWR records.
+;; Records end at LSN 2/4 and unsigned-60 timestamps max-1/max.
+(def- apws () -> str (w/hex "4150575301000000303132333435363738394142434445460100000000000000ffffffff7d65140e"))
+
+;; The first record holds txn-one. Its two CRCs were computed separately in Python.
+(def- record-one () -> str
+  (w/hex "41505752010000000000000002000000000000000100000000000000feffffffffffff0f540000001bbe27574144424601000000010000000000000001000000000000000000000090e7aa12c74b67484144424604000000020000000000000001000000000000000c0000001688a09e010000000000000000000000da4e01738e4933f2"))
+
+;; The second record advances LSN/txid and reaches the last legal timestamp.
+(def- record-two () -> str
+  (w/hex "41505752030000000000000004000000000000000200000000000000ffffffffffffff0f540000003fa4429a41444246010000000300000000000000020000000000000000000000ba74bf2fc74b67484144424604000000040000000000000002000000000000000c000000c8c5ba7e030000000000000000000000bae6e2118e4933f2"))
+
+;; Decode a replay result without discarding its typed refusal.
+(def- replay ((base st/DbSnap) (wire str) (target pitr/PitrTarget)) -> any
+  (match (pitr/pitr-replay-wal-tail base wire target)
+    ((res/Ok snap) (snap-fields snap)) ((res/Err e) (refusal e))))
+
+;; The exact target is inclusive. A target in a transaction stops before
+;; it, not after some frames from it. Neither an old nor a future target
+;; may be silently treated as an exact recovery.
+(def- pitr-targets () -> str
+  (let* ((wire (cat (apws) (record-one) (record-two)))
+         (empty (st/db-empty-snap (uuid))) (base (st/make-dbsnap (uuid) 1 2 (map) (map)))
+         (zero (list (uuid) 0 0 0 0)) (first (list (uuid) 1 2 0 0)) (second (list (uuid) 2 4 0 0)))
+    (cat (w/check "PITR latest" (replay empty wire (pitr/PitrTargetLatest)) second)
+      (w/check "PITR LSN just before first commit" (replay empty wire (pitr/PitrTargetLsn 1)) zero)
+      (w/check "PITR LSN equal first commit" (replay empty wire (pitr/PitrTargetLsn 2)) first)
+      (w/check "PITR LSN between commits" (replay empty wire (pitr/PitrTargetLsn 3)) first)
+      (w/check "PITR LSN equal tip" (replay empty wire (pitr/PitrTargetLsn 4)) second)
+      (w/check "PITR LSN tip N+1" (replay empty wire (pitr/PitrTargetLsn 5)) (list 'range "recovery target not reached"))
+      (w/check "PITR LSN equal base" (replay base wire (pitr/PitrTargetLsn 2)) first)
+      (w/check "PITR LSN precedes base" (replay base wire (pitr/PitrTargetLsn 1)) (list 'range "target-lsn precedes base-lsn"))
+      (w/check "PITR TS before first commit" (replay empty wire (pitr/PitrTargetTs 1152921504606846973)) zero)
+      (w/check "PITR TS equal first commit" (replay empty wire (pitr/PitrTargetTs 1152921504606846974)) first)
+      (w/check "PITR TS equal tip" (replay empty wire (pitr/PitrTargetTs 1152921504606846975)) second)
+      (w/check "PITR TS not reached" (replay empty (cat (apws) (record-one)) (pitr/PitrTargetTs 1152921504606846975))
+        (list 'range "recovery target not reached"))
+      (w/check "PITR TS equal already-applied commit" (replay base wire (pitr/PitrTargetTs 1152921504606846974)) first)
+      (w/check "PITR TS precedes already-applied commit" (replay base wire (pitr/PitrTargetTs 1152921504606846973))
+        (list 'range "target-ts precedes base snapshot")))))
+
+;; Python-packed transaction ending at the last representable LSN. A
+;; CRC-valid record declaring the next LSN must not wrap or admit it.
+(def- pitr-lsn-limit () -> str
+  (let* ((base (st/make-dbsnap (uuid) 0 1152921504606846973 (map) (map)))
+         (raw (w/hex "41505752feffffffffffff0fffffffffffffff0f0100000000000000ffffffffffffff0f540000007f6c8d214144424601000000feffffffffffff0f0100000000000000000000009593c2fdc74b67484144424604000000ffffffffffffff0f01000000000000000c00000069134f1ffeffffffffffff0f000000007b2230198e4933f2"))
+         (wire (cat (apws) raw)))
+    (cat (w/check "PITR record ends at LSN N" (replay base wire (pitr/PitrTargetLsn 1152921504606846975))
+           (list (uuid) 1 1152921504606846975 0 0))
+      (w/check "PITR stops before LSN N" (replay base wire (pitr/PitrTargetLsn 1152921504606846974))
+        (list (uuid) 0 1152921504606846973 0 0))
+      (w/check "PITR record ends at LSN N+1"
+        (replay base (cat (apws) (seal-record (w/put-u64 raw 12 1152921504606846976))) (pitr/PitrTargetLatest))
+        (list 'range "u60 top 4 bits nonzero")))))
+
+;; Rebuild the two APWR CRC fields after changing metadata, not the embedded WAL.
+(def- seal-record ((r str)) -> str (seal (cat (seal (sub r 0 40)) (sub r 44 (fx- (len r) 4)))))
+
+;; Keep the surrounding segment and both CRCs valid except when testing that
+;; exact CRC. The second valid record distinguishes corruption from torn EOF.
+(def- pitr-envelope () -> str
+  (let* ((a (apws)) (h (sub a 0 36)) (r (record-one)) (r2 (record-two)) (empty (st/db-empty-snap (uuid)))
+         (go (lambda ((wire str)) -> any (replay empty wire (pitr/PitrTargetLatest)))))
+    (cat (w/check "PITR empty segment exact header" (go a) (list (uuid) 0 0 0 0))
+      (w/check "PITR segment short" (go (sub a 0 39)) (list 'wal 0 "APWS segment header truncated"))
+      (w/check "PITR segment magic" (go (seal (cat "X" (sub h 1 36)))) (list 'wal 0 "APWS segment bad magic"))
+      (w/check "PITR segment CRC" (go (bytes-patch-u32 a 36 1)) (list 'wal 0 "APWS segment header crc32c mismatch"))
+      (w/check "PITR segment UUID" (go (seal (cat (sub h 0 8) "X" (sub h 9 36)))) (list 'wal 8 "APWS segment db-uuid mismatch"))
+      (w/check "PITR segment version" (go (seal (bytes-patch-u32 h 4 2))) (list 'wal 4 "APWS segment unsupported version"))
+      (w/check "PITR segment defined flag" (go (seal (bytes-patch-u32 h 4 65537))) (list (uuid) 0 0 0 0))
+      (w/check "PITR segment high flag" (go (seal (bytes-patch-u32 h 4 2147483649))) (list 'wal 6 "APWS segment unsupported flags"))
+      (w/check "PITR segment epoch zero" (go (seal (w/put-u64 h 24 0))) (list 'wal 24 "APWS segment epoch must be >= 1"))
+      (w/check "PITR segment epoch max" (go (seal (w/put-u64 h 24 1152921504606846975))) (list (uuid) 0 0 0 0))
+      (w/check "PITR segment epoch N+1" (go (seal (w/put-u64 h 24 1152921504606846976))) (list 'range "u60 top 4 bits nonzero"))
+      (w/check "PITR record partial header at EOF" (go (cat a (sub r 0 47))) (list (uuid) 0 0 0 0))
+      (w/check "PITR zero-filled EOF" (go (cat a (w/zeros 48))) (list (uuid) 0 0 0 0))
+      (w/check "PITR record magic" (go (cat a (seal-record (cat "X" (sub r 1 132))) r2)) (list 'wal 40 "bad APWR record magic"))
+      (w/check "PITR record header CRC" (go (cat a (seal (bytes-patch-u32 (sub r 0 128) 40 1)) r2))
+        (list 'wal 40 "APWR record header crc32c mismatch"))
+      (w/check "PITR record trailing CRC" (go (cat a (bytes-patch-u32 r 128 1) r2)) (list 'wal 40 "APWR record crc32c mismatch"))
+      (w/check "PITR record TS N+1" (go (cat a (seal-record (w/put-u64 r 28 1152921504606846976)))) (list 'range "u60 top 4 bits nonzero"))
+      (w/check "PITR record LSN u64 overflow" (go (cat a (seal-record (w/put-u64 r 12 18446744073709551615)))) (list 'range "u60 top 4 bits nonzero"))
+      (w/check "PITR record reverse LSN span" (go (cat a (seal-record (w/put-u64 r 4 3)))) (list 'wal 40 "APWR start-lsn > end-lsn"))
+      (w/check "PITR record start gap" (go (cat a (seal-record (w/put-u64 r 4 2)))) (list 'wal 40 "APWR start-lsn gap against snapshot LSN"))
+      (w/check "PITR record frame LSN disagrees" (go (cat a (seal-record (w/put-u64 r 12 3)))) (list 'wal 40 "APWR frame end-lsn mismatch"))
+      (w/check "PITR record frame txid disagrees" (go (cat a (seal-record (w/put-u64 r 20 2)))) (list 'wal 40 "APWR frame tx-id mismatch"))
+      (w/check "PITR record uncommitted WAL"
+        (go (cat a (seal-record (cat (bytes-patch-u32 (sub r 0 44) 36 36) (sub (txn-one) 0 36) (w/zeros 4)))))
+        (list 'wal 40 "APWR embedded frames truncated or uncommitted"))
+      (w/check "PITR record incomplete payload at EOF" (go (cat a (sub r 0 131))) (list (uuid) 0 0 0 0))
+      (w/check "PITR record incomplete payload before valid record"
+        (go (cat a (seal (bytes-patch-u32 (sub r 0 40) 36 400)) (sub r 44 132) r2))
+        (list 'wal 40 "truncated APWR record payload")))))
+
+;; Build a CRC-valid APWR slice, even if it is not a whole transaction.
+(def- apwr-slice ((lsn i64) (frames str)) -> str
+  (seal (cat (seal (cat "APWR" (bytes-u64 lsn) (bytes-u64 lsn) (bytes-u64 1) (bytes-u64 1) (bytes-u32 (len frames)))) frames)))
+
+;; A record straddling the snapshot is neither old nor contiguous. Adjacent
+;; record slices must not be stitched together to disguise an unfinished txn.
+(def- pitr-record-boundaries () -> str
+  (let* ((base (st/make-dbsnap (uuid) 1 1 (map) (map))) (empty (st/db-empty-snap (uuid)))
+         (txn (txn-one)) (begin (apwr-slice 1 (sub txn 0 36))) (commit (apwr-slice 2 (sub txn 36 84))))
+    (cat (w/check "PITR record straddles snapshot LSN" (replay base (cat (apws) (record-one)) (pitr/PitrTargetLatest))
+           (list 'wal 40 "APWR start-lsn gap against snapshot LSN"))
+      (w/check "PITR next record cannot finish open transaction"
+        (replay empty (cat (apws) begin commit) (pitr/PitrTargetLatest))
+        (list 'wal 40 "APWR embedded frames truncated or uncommitted")))))
+
+;; Print only checked results; a fixture error cannot emit the completion marker.
+(def xa-cli-main () -> i64 (!io !exec)
+  (progn (write-stdout (cat (file-header) (frame-envelope) (opcode-lengths) (transaction-order) (commit-fields) (committed-ops)
+                         (pending-budget) (pitr-targets) (pitr-lsn-limit) (pitr-envelope) (pitr-record-boundaries) "complete\n")) 0))
