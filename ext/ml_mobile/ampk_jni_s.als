@@ -1,4 +1,6 @@
-;;; Android JNI handle and buffer leaves.
+;;; Android JNI handle transitions and marshalling.
+;;; The bridge operation enum and the text table both use rows of five
+;;; diagnostics: argument, buffer, runtime error, missing result, and full.
 
 (def ampk_jni_slot ((slots (slice u8 mut)) (arg i64) (op i64)) -> i64
   (if (or (slice-null? slots) (!= (len slots) 1024)) (return 0))
@@ -72,7 +74,7 @@
   (let ((size i64 (* n width)))
     (return (if (> size cap) -2 size))))
 
-;; Status methods return positive AMPK errors; value methods return their negation.
+;; Status methods preserve any signed runtime error; value methods negate it in 64 bits.
 (def ampk_jni_result ((rc i64) (value i64) (status i64)) -> i64
   (return
     (cond
@@ -90,3 +92,56 @@
             (and (!= (shl minp 1) 0) (u> minp one)) (< penalty one) (> penalty 4621819117588971520))
       (return 1))
     (return 0)))
+
+;; Transition with a bridge diagnostic. Install returns a handle, acquire and
+;; close return a model address, and the release return is discarded.
+(def ampk_jni_transition ((slots (slice u8 mut)) (arg i64) (op i64)) -> (values i64 i64)
+  ;; Diagnostic layout is named and statically pinned in ampk_jni.c: five causes,
+  ;; OPEN=11, HANDLE=12. Install uses OPEN/FULL; lookup uses HANDLE/ARGUMENT or BUFFER.
+  (let ((model i64 (call-leaf ampk_jni_slot slots arg op)) (open_row i64 (* 11 5)) (handle_row i64 (* 12 5)))
+    (if (= op 0) (return (values model (if (u<= (- model 1) 2147483646) -1 (+ open_row 4)))))
+    (if (or (= op 3) (u> model 1)) (return (values model -1)))
+    (return
+      (values 0
+        (cond
+          ((= model 1) (+ handle_row 1))
+          ((= op 2) -1)
+          (t handle_row))))))
+
+;; Check the bridge's direct buffers. A negative result is the complemented diagnostic row.
+(def ampk_jni_prepare ((op i64) (p i64) (cap i64) (src i64) (scap i64) (n i64) (flags i64)) -> i64
+  (if (or (u<= op 5) (= op 7))
+    (let ((checked i64 (call-leaf ampk_jni_buffers (if (= op 7) 1 op) p cap src scap n flags)))
+      (return (if (< checked 0) (- checked (* op 5)) checked))))
+  (return 0))
+
+;; Translate runtime output into the JNI return and a copy plan. The second word
+;; is a positive byte count, zero, or the complemented diagnostic row on failure.
+;; C performs the copy while the model's buffer is still leased.
+(def ampk_jni_reply ((op i64) (rc i64) (value i64) (data i64) (n i64) (cap i64)) -> (values i64 i64)
+  (let ((status i64 (if (or (= op 1) (= op 5) (>= op 7)) 1 0)))
+    (if (!= rc 0)
+      (return (values (call-leaf ampk_jni_result rc value status)
+                      (- 0 (+ (* op 5) 3)))))
+    (if (and (>= op 2) (<= op 4))
+      (let ((count i64 (if (= op 3) n value))
+            (width i64 (if (= op 3) 1 4)))
+        (let ((bytes i64 (call-leaf ampk_jni_bytes data count cap width)))
+          (if (< bytes 0) (return (values -1 (+ (- 0 (* op 5)) (- bytes 3)))))
+          (return (values count bytes)))))
+    (return (values (call-leaf ampk_jni_result 0 value status) (if (= op 5) 4 0)))))
+
+;; Copy and validate the path, then fill the non-default members of the
+;; zero-initialized LP64 ampk_open_opts supplied by the bridge.
+(def ampk_jni_open_path ((src (slice u8)) (dst (slice u8 mut)) (opts (slice u8 mut)) (n i64)
+                        (threads i64) (weights i64) (ceiling i64) (no_pin i64) (no_avail i64)) -> i64
+  ;; OPEN/ARGUMENT and OPEN/BUFFER share the layout pinned above and in C.
+  (let ((open_row i64 (* 11 5)) (rc i64 (call-leaf ampk_jni_path src dst n threads weights ceiling)))
+    (if (!= rc 0) (return (- rc open_row)))
+    (if (or (slice-null? opts) (< (len opts) 40)) (return (- 0 (+ open_row 1)))))
+  (put-u32! opts 0 weights)
+  (put-u32! opts 8 threads)
+  (put-u64! opts 16 ceiling)
+  (put-u32! opts 32 (if (= no_avail 0) 0 1))
+  (put-u32! opts 36 (if (= no_pin 0) 0 1))
+  (return 0))

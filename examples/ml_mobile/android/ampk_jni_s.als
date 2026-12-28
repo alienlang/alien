@@ -39,7 +39,8 @@ stale or busy handle
 
 ;; Line of each diagnostic, 0 where the bridge has none. Rows follow the operations of the enum in ampk_jni.c. Columns are
 ;; its causes: bad argument, unsuitable buffer, runtime failure without a message, no result, and destination or table full.
-;; For a handle the first two are invalid, and stale or busy.
+;; OPEN=11 and HANDLE=12, with five causes, are named and statically pinned in ampk_jni.c and mirrored by the native
+;; leaf. Open uses ARGUMENT/BUFFER/FAILED/FULL; handle uses ARGUMENT (invalid) and BUFFER (stale or busy).
 (const-table AMPK_JNI_ROWS (array u8 65)
   (1 2 0 0 0 ; tokenize
    3 4 0 0 0 ; prefill

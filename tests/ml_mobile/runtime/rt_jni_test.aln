@@ -4,8 +4,9 @@
 ;;; Whisper/Silero VAD speech entry points, Vision imageEmbed, and bit-exact parity with direct ampk_* calls.
 ;;; --faults instead links the bridge against a model JVM, runtime and mutex (the jm_* exports below) and runs every entry
 ;;; point through each modelled success and failure. test_mobile.aln pins the resulting traces.
+;;; --negative-rc covers signed runtime failures and success clearing outside that pinned path enumeration.
 ;;; A model run also checks the leaf of examples/ml_mobile/ios/ampk_timing_host.aln, which has no other host test.
-;;; Usage: rt_jni_test --faults [--dump] | rt_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]
+;;; Usage: rt_jni_test --negative-rc | rt_jni_test --faults [--dump] | rt_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]
 
 (import jni_paths)
 (import rt_ffi_common :as fc)
@@ -768,6 +769,14 @@
 (def- o-called () -> i64 64)
 (def- o-buf ((k i64)) -> i64 (fx+ 88 (fx* 24 k)))
 (def- o-read ((k i64)) -> i64 (fx+ 136 (fx* 8 k)))
+;; Deterministic signed runtime cases use separate state, never choices in the pinned --faults search.
+(def- o-negative () -> i64 152)
+(def- o-rc () -> i64 160)
+(def- o-message () -> i64 168)
+;; These totals lie outside start-path's cleared region and survive every case reset.
+(def- o-negative-cases () -> i64 176)
+(def- o-negative-bad () -> i64 184)
+(def- o-negative-failed () -> i64 192)
 (def- model-at ((k i64)) -> i64 (fx+ 10112 (fx* 16 k)))
 (def- handle-at ((k i64)) -> i64 (fx+ 15360 (fx* 8 k)))
 ;; Runtime results (64 bytes), its two messages, the output buffer, and the last diagnostic.
@@ -867,7 +876,7 @@
     (if (fx= (g c (o-locked)) 0) nil (bad c "mutex locked twice"))
     (s! c (o-locked) 1)
     ;; Another thread could close the model from here on, so its result and messages are lost.
-    (if (and (fx= (g c (o-quiet)) 0) (fx= (g c (o-called)) 1)) (ffi-memset (ffi-ptr-add c (at-sdk)) 63 392) nil)
+    (if (and (or (fx= (g c (o-quiet)) 0) (fx= (g c (o-negative)) 1)) (fx= (g c (o-called)) 1)) (ffi-memset (ffi-ptr-add c (at-sdk)) 63 392) nil)
     0))
 (def jm-unlock ((m int)) -> i64 !ffi
   (let ((c (ctx-get)))
@@ -888,15 +897,28 @@
 (export-c "jm_unlock" jm-unlock ((m c-ptr)) -> i32)
 (export-c "jm_memcpy" jm-memcpy ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
 
+;; The fault model returns real allocation addresses with top byte 0xb4.
+;; The test host can carry those bits through the JNI bridge, then removes the
+;; tag here before dereferencing. Trace labels describe the backing record.
+(def- model-tag () -> int 12970367472593272832)
+
+;; Check that the bridge preserved the exact tag and that the raw address
+;; belongs to the fixture before any mock dereferences it.
+(def- model-backing ((c int) (m int)) -> int !ffi
+  (let ((p (- m (model-tag))))
+    (if (and (>= p (ffi-ptr-add c (model-at 0))) (< p (ffi-ptr-add c (model-at (g c (o-models))))))
+      p
+      (progn (bad c "model address or tag lost") 0))))
+
 ;; Starts one runtime call: checks the model, the zeroed error record (0 when the function takes none) and the lease, and
 ;; traces the arguments.
 (def- enter ((c int) (name str) (m int) (err int) (args str)) -> i64 !ffi
-  (progn
+  (let ((p (if (= m 0) 0 (model-backing c m))))
     (leaving c name)
-    (note c (cat " " name "(" (where c m) args ")"))
+    (note c (cat " " name "(" (where c p) args ")"))
     (cond
       ((= m 0) nil)
-      ((and (= m (ffi-ptr-add c (model-at 0))) (fx= (ffi-read-i32 m 0) 1))
+      ((and (= p (ffi-ptr-add c (model-at 0))) (fx= (ffi-read-i32 p 0) 1))
        (need-busy c))
       (t (bad c "not the open model")))
     (if (or (= err 0) (and (fx= (ffi-read-i32 err 0) 0) (= (ffi-read-ptr err 8) 0))) 0 (bad c "error record not cleared"))))
@@ -904,16 +926,31 @@
 ;; Picks a result: a success variant in 0..oks-1, or a negative code after a failure with a message, without one, or with
 ;; one longer than the bridge keeps. The last success variant leaves a message that the bridge must not report.
 (def- outcome ((c int) (err int) (oks i64)) -> i64 !ffi
-  (let* ((k (choose c (fx+ oks 4))) (e (fx- k oks)) (r (cond ((fx<= e 0) (if (fx= e 0) 0 k)) ((fx= e 1) -3) ((fx= e 2) -4) (t -8))))
+  (if (fx= (g c (o-negative)) 1)
+    (progn
+      (if (= err 0) nil
+        (progn
+          (ffi-write-i32 err 0 (g c (o-rc)))
+          (ffi-write-ptr err 8 (cond ((fx= (g c (o-message)) 1) 0)
+                                    ((fx= (g c (o-message)) 2) (ffi-ptr-add c (fx+ (at-msg) 15)))
+                                    ((fx= (g c (o-message)) 3) (ffi-ptr-add c (at-long)))
+                                    (t (ffi-ptr-add c (at-msg)))))))
+      (s! c (o-called) 1)
+      (g c (o-rc)))
+    (let* ((k (choose c (fx+ oks 4))) (e (fx- k oks)) (r (cond ((fx<= e 0) (if (fx= e 0) 0 k)) ((fx= e 1) -3) ((fx= e 2) -4) (t -8))))
     (if (or (fx< e 0) (= err 0)) nil
       (progn
         (ffi-write-i32 err 0 (fx- 0 r))
         (ffi-write-ptr err 8 (cond ((fx= e 2) 0) ((fx= e 3) (ffi-ptr-add c (at-long))) (t (ffi-ptr-add c (at-msg)))))))
     (note c (cat "=" (str k) ";"))
     (if (fx= (g c (o-quiet)) 0) (s! c (o-called) 1) nil)
-    r))
+    r)))
 ;; C return code of an outcome.
-(def- code ((r i64)) -> i64 (if (fx< r 0) (fx- 0 r) 0))
+(def- code ((r i64)) -> i64 !ffi
+  (cond
+    ((fx= (g (ctx-get) (o-negative)) 1) r)
+    ((fx< r 0) (fx- 0 r))
+    (t 0)))
 
 ;; Runtime functions without a result of their own. The failing ones still write to their outputs.
 (def jm-prefill ((m int) (p int) (n i64) (e int)) -> i64 !ffi
@@ -954,13 +991,17 @@
 (def jm-logits ((m int) (on int)) -> int !ffi
   (let ((c (ctx-get)))
     (enter c "logits" m 0 (if (= on 0) ",null" (cat ":" (str (ffi-read-i32 on 0)))))
-    (if (= on 0)
-      (let ((k (choose c 2))) (note c (cat "=" (str k) ";")) (if (fx= k 0) 0 (ffi-ptr-add c (at-sdk))))
-      (let ((k (count-variant (choose c 9))))
-        (note c (cat "=" (str k) ";"))
-        (s! c (o-called) 1)
-        (ffi-write-i32 on 0 (result-size k))
-        (result-ptr c k)))))
+    ;; Logits has no runtime rc or ampk_err. Its failure is a NULL result.
+    (cond
+      ((and (fx= (g c (o-negative)) 1) (not (fx= (g c (o-rc)) 0))) 0)
+      ((= on 0)
+       (let ((k (choose c 2))) (note c (cat "=" (str k) ";")) (if (fx= k 0) 0 (ffi-ptr-add c (at-sdk)))))
+      (t
+       (let ((k (count-variant (choose c 9))))
+         (note c (cat "=" (str k) ";"))
+         (s! c (o-called) 1)
+         (ffi-write-i32 on 0 (result-size k))
+         (result-ptr c k))))))
 (def jm-token-bytes ((m int) (tok i64) (bp int) (np int)) -> i64 !ffi
   (let ((c (ctx-get)))
     (enter c "token_bytes" m 0 (cat "," (str tok) "," (where c (ffi-read-ptr bp 0)) ":" (str (ffi-read-ptr np 0))))
@@ -995,14 +1036,17 @@
                              (words o (list 0 4 8 12 16 20 24 28 32 36 40 48 52 56) "") "," (where c (ffi-read-ptr mp 0))))
     (let ((r (outcome c e 1)) (k (g c (o-models))))
       (if (fx< r 0) nil
-        (progn (ffi-write-i32 c (model-at k) 1) (ffi-write-ptr mp 0 (ffi-ptr-add c (model-at k))) (s! c (o-models) (fx+ k 1))))
+        (progn
+          (ffi-write-i32 c (model-at k) 1)
+          (ffi-write-ptr mp 0 (+ (model-tag) (ffi-ptr-add c (model-at k))))
+          (s! c (o-models) (fx+ k 1))))
       (code r))))
 (def jm-close ((m int)) -> i64 !ffi
-  (let ((c (ctx-get)))
+  (let* ((c (ctx-get)) (p (model-backing c m)))
     (leaving c "close")
-    (note c (cat " close(" (where c m) ");"))
-    (if (and (>= m (ffi-ptr-add c (model-at 0))) (< m (ffi-ptr-add c (model-at (g c (o-models))))) (fx= (ffi-read-i32 m 0) 1))
-      (ffi-write-i32 m 0 0)
+    (note c (cat " close(" (where c p) ");"))
+    (if (and (not (= p 0)) (fx= (ffi-read-i32 p 0) 1))
+      (ffi-write-i32 p 0 0)
       (bad c "close of a model that is not open"))
     0))
 (export-c "jm_prefill" jm-prefill ((m c-ptr) (p c-ptr) (n i32) (e c-ptr)) -> i32)
@@ -1174,6 +1218,91 @@
           (make-Scenario "image" (vec 4 4 12) "" 48 16) (make-Scenario "image" (vec -1 lo hi) "" 48 16)
           (make-Scenario "vad" (vec 0) "" 2048 4) (make-Scenario "vad-reset" (vec 0) "" -1 -1))))
 
+;; Valid arguments for all 11 dispatch operations, decode, and open. Logits has no signed return code or message.
+(def- negative-scenarios () -> (list Scenario)
+  (list (make-Scenario "open" (vec 1 1 0 0 0 0) "x" 1 -1)
+        (make-Scenario "tokenize" (vec 5 1) "" 5 16) (make-Scenario "prefill" (vec 3) "" -1 12)
+        (make-Scenario "logits" (vec 0) "" -1 16) (make-Scenario "bytes" (vec 77) "" -1 4)
+        (make-Scenario "image" (vec 4 4 12) "" 48 16) (make-Scenario "vad" (vec 0) "" 2048 4)
+        (make-Scenario "sample" (vec 0) "" -1 -1) (make-Scenario "decode" (vec 0) "" -1 -1)
+        (make-Scenario "audio" (vec 3) "" -1 12) (make-Scenario "vad-reset" (vec 0) "" -1 -1)
+        (make-Scenario "append" (vec 5) "" -1 -1) (make-Scenario "reset" (vec 0) "" -1 -1)))
+
+;; Exact fallback text for FAILED, independent of the bridge's row table.
+(def- negative-fallback ((op str)) -> str
+  (cond ((equal op "open") "ampk_open_path failed") ((equal op "bytes") "tokenBytes failed or dst too small")
+        ((equal op "image") "imageEmbed failed") ((equal op "vad") "vadStep failed")
+        ((equal op "audio") "audioEncode failed") ((equal op "vad-reset") "vadReset failed") (t "")))
+
+;; Independent expected prefix of the long runtime message, even after release poisons its backing memory.
+(def- long-message ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (long-message (fx- n 1) (cat acc "x"))))
+
+;; Check one signed code/message, then success with a message still present. o-quiet=1 disables need-busy's lease checks
+;; here; poisoning owned messages at the next lock enforces their lifetime. Empty non-NULL messages suppress the fallback.
+;; Record and print every failed case before start-path clears its violations and trace.
+(def- negative-case ((c int) (sc Scenario) (rc i64) (msg i64)) -> i64 (!ffi !io)
+  (start-path c sc)
+  (s! c (o-quiet) 1) (s! c (o-negative) 1) (s! c (o-rc) rc) (s! c (o-message) msg)
+  (let* ((op (Scenario-op sc)) (opening (equal op "open")) (logits (equal op "logits"))
+         (status (or (equal op "prefill") (equal op "vad") (equal op "audio") (equal op "vad-reset")
+                     (equal op "append") (equal op "reset")))
+         (h (if opening 0 (g c (handle-at 0))))
+         (i (if (fx< (Scenario-in-len sc) 0) 0 (ref-in))) (o (if (fx< (Scenario-out-len sc) 0) 0 (ref-out)))
+         (r (call-entry c op (Scenario-args sc) h i o))
+         ;; jint value methods narrow the 64-bit negation to 32 bits; open returns jlong.
+         (want (cond (logits -1) (status rc) ((and (not opening) (fx= rc -2147483648)) -2147483648) (t (fx- 0 rc))))
+         (text (cond (logits "logits unavailable") ((equal op "bytes") (negative-fallback op))
+                     ((fx= msg 1) (negative-fallback op)) ((fx= msg 2) "")
+                     ((fx= msg 3) (long-message 159 "")) (t "runtime: detail"))))
+    (if (and (fx= r want) (equal (last-text c) text)) nil
+      (bad c (cat op " rc=" (str rc) " message=" (str msg) " got=" (str r) " text=" (last-text c))))
+    (s! c (o-rc) 0) (s! c (o-read 0) 0) (s! c (o-read 1) 0)
+    (let* ((ok (call-entry c op (Scenario-args sc) h i o))
+           (value (cond (opening ok) (status 0) ((equal op "tokenize") 3)
+                        ((or (equal op "sample") (equal op "decode")) 41) (t 4))))
+      (if (and (fx= ok value) (or (not opening) (fx> ok 0)) (equal (last-text c) "")) nil
+        (bad c (cat op " success did not clear diagnostic")))
+      (if opening (jni-close c 0 ok) nil))
+    (s! c (o-negative) 0)
+    (close-models c 0 nil)
+    (if (fx= (open-count c 0 0) 0) 0 (bad c "negative case leaked model"))
+    (let ((n (g c (o-bad))))
+      (add! c (o-negative-cases) 1)
+      (add! c (o-negative-bad) n)
+      (if (fx> n 0)
+        (progn
+          (add! c (o-negative-failed) 1)
+          (print-err (cat "JNI_NEGATIVE_CASE op=" op " rc=" (str rc) " message=" (str msg) "\n" (trace-text c)))) nil)
+      n)))
+
+;; All four signed codes against owned, absent, empty and long messages for each entry point.
+(def- negative-codes ((c int) (sc Scenario) (codes (list i64)) (msg i64)) -> i64 (!ffi !io)
+  (cond ((null codes) 0) ((fx>= msg 4) (negative-codes c sc (cdr codes) 0))
+        (t (negative-case c sc (car codes) msg) (negative-codes c sc codes (fx+ msg 1)))))
+(def- negative-entries ((c int) (xs (list Scenario))) -> i64 (!ffi !io)
+  (if (null xs) 0
+    (progn (negative-codes c (car xs) (list -1 -3 -5 -2147483648) 0) (negative-entries c (cdr xs)))))
+
+;; A separate mode keeps the existing --faults digest byte-identical while extending the same runtime model.
+(def- run-negative () -> i64 (!ffi !io)
+  (let ((c (fc/xalloc (fx+ (block-bytes) (in-room)))))
+    (if (= c 0) (fail "negative model alloc failed")
+      (let ((v (ffi-ptr-add c 8192)))
+        (ctx-set c)
+        (ffi-write-ptr c 0 v)
+        (ffi-write-ptr v (jni-new-string) (ffi-callback jm-new-string ((c c-ptr) (u c-ptr)) -> c-ptr))
+        (ffi-write-ptr v (jni-buf-addr) (ffi-callback jm-buf-addr ((c c-ptr) (r c-ptr)) -> c-ptr))
+        (ffi-write-ptr v (jni-buf-cap) (ffi-callback jm-buf-cap ((c c-ptr) (r c-ptr)) -> i64))
+        (s! c (o-negative-cases) 0) (s! c (o-negative-bad) 0) (s! c (o-negative-failed) 0)
+        (negative-entries c (negative-scenarios))
+        (let ((n (g c (o-negative-bad))) (cases (g c (o-negative-cases))))
+          (if (fx= n 0)
+            (print (cat "JNI_NEGATIVE_OK cases=" (str cases) " codes=-1,-3,-5,INT_MIN messages=owned,null,empty,long success=clear"))
+            (print (cat "JNI_NEGATIVE_BAD cases=" (str cases) " failed_cases=" (str (g c (o-negative-failed))) " violations=" (str n))))
+          (fc/xfree c)
+          (if (fx= n 0) 0 1))))))
+
 ;; The last diagnostic belongs to one thread. Another thread that calls nativeLastError after a failure here must read an
 ;; empty one, and leave ours. The thread runs no Alien code: its start routine and its NewStringUTF, which copies the text
 ;; over the environment that it receives, are the two C functions of the "jni" probe of mlm_c_probes.aln.
@@ -1215,10 +1344,11 @@
   (let* ((argv (sys-argv))
          (argc (len argv)))
     (cond
+      ((and (fx= argc 2) (equal (nth 1 argv) "--negative-rc")) (run-negative))
       ((and (fx= argc 2) (equal (nth 1 argv) "--faults")) (run-faults nil))
       ((and (fx= argc 3) (equal (nth 1 argv) "--faults") (equal (nth 2 argv) "--dump")) (run-faults t))
       ((or (and (fx>= argc 2) (equal (nth 1 argv) "--faults")) (not (or (fx= argc 2) (fx= argc 4) (fx= argc 5))))
-       (print-err "usage: rt_jni_test --faults [--dump] | rt_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]")
+       (print-err "usage: rt_jni_test --negative-rc | rt_jni_test --faults [--dump] | rt_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]")
        2)
       (t
        (let ((env (make-mock-env)))
