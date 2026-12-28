@@ -34,13 +34,15 @@ lives in [`AGENTS.md`](../AGENTS.md), the [role briefs](../AGENTS.md#role-playbo
   enforces tiered `3 / 2 / 1` cross-family review by taking the maximum tier across all touched paths:
   Tier 3 (`>= 3` distinct designated panel families, unanimous `0C/0H/0M`) for [`src/`](../src/),
   crypto/TLS/QUIC/Noise/sealing/keychain/auth/security/sandbox/ACR modules,
-  hooks/CI/`Makefile`/`GNUmakefile`, release/packaging/deployer scripts, Perf-Guard budgets/ledger/Debt-Bank
+  `tests/crypto*`, `tests/security*`, `tests/ci/`, every `ext/` path with `crypt` or `security`, the
+  [Tier 1 burn-down list](../tools/scripts/pre_push/tier1_burndown_allowlist.txt), hooks/CI/`Makefile`/`GNUmakefile`, release/packaging/deployer scripts, Perf-Guard budgets/ledger/Debt-Bank
   and every file under `bench/verify/` except non-crypto `*.lean` and `*.md` (plus crypto `*.lean` proofs),
   external PRs (`--require-3-llm`) and wave consolidations; Tier 2
-  (`>= 2` distinct families) for standard `lib/` (including non-auth `lib/web/`), leaf [`ext/`](../ext/), `tools/`,
-  [`tests/`](../tests/), `examples/`, non-crypto `*.lean` proofs and non-exempt `bench/`; and
-  Tier 1 (`>= 1` distinct family) for `docs/`, non-benchmark Markdown/SVGs and verified same-tier/same-area/same-extension
-  byte-identical non-Tier-3 mechanical moves. A Tier 3 provider block can use the
+  (`>= 2` distinct families) for standard `lib/` (including non-auth `lib/web/`), [`ext/`](../ext/) and [`tests/`](../tests/)
+  files that are not on that list, `tools/`, `examples/`, non-crypto `*.lean` proofs and non-exempt `bench/`; and
+  Tier 1 (`>= 1` distinct family) for `docs/`, non-benchmark Markdown/SVGs, the exact files on that list (read from the
+  trusted ref, never from the change; a new burn-down wave first lands one Tier 3 commit that adds its paths) and
+  verified same-tier/same-area/same-extension byte-identical non-Tier-3 mechanical moves. A Tier 3 provider block can use the
   [provider fallback trailer](agents/review.md#5-reviewed-by-commit-trailers--mechanical-git-hooks)
   with two distinct clean designated reviewer families and at least three families across the two trailers.
   Round 2+ uses delta-only re-review of `REQUEST_CHANGES`

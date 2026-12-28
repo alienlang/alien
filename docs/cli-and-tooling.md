@@ -1504,6 +1504,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `Reviewed-By:` while keeping oracles/pins/configs/proofs/source gated; pass `--verify-affected-lean` or
   `ALIEN_PRE_PUSH_VERIFY_LEAN=1` to also kernel-check affected Lean proofs locally when `lean` is
   installed).
+  The `Reviewed-By:` check takes the highest [review tier](agents/review.md) of all paths in a commit (3, 2 or 1 distinct families):
+  - **Tier 1 burn-down list:** [`tools/scripts/pre_push/tier1_burndown_allowlist.txt`](../tools/scripts/pre_push/tier1_burndown_allowlist.txt) is the only list of the leaf files that one review can land, by exact path. It is Tier 3 itself and is read from `--trusted-ref`, so a new wave first lands one Tier 3 commit that adds its paths. The [review protocol](agents/review.md) has the rules.
+  - **Tier 3 paths outside `lib/` and `src/` (any letter case):** `tests/crypto*`, `tests/security*`, `tests/ci/` and every `ext/` path that contains `crypt` or `security`.
 - **`make deploy-oss-playground` / `make check-oss-playground-drift`:** Run the idempotent Pure-Alien OSS Playground deploy tool [`tools/scripts/deploy_oss_playground.aln`](../tools/scripts/deploy_oss_playground.aln) for `https://alienlang.github.io/alien/playground/`.
   - **Fingerprint:** a deterministic SHA-256 over Git's raw NUL-delimited `git ls-tree -r -z` traversal of
     every tracked build input (`examples/alienpic/playground/`, `examples/alienpic/assets/`,

@@ -19,6 +19,7 @@
           has-ctl-ws-p raw-review-ctl-err raw-log-has-modify-p
           move-bag-key
           release-path-p template-hook-p bench-data-doc-p review-tier-for-path classify-review-paths
+          tier1-list-path parse-tier1-list listed-review-tier tier1-self-test
           parse-perf-policy-changes parse-maint-approvals parse-budget-reconciles)
   (import str :as s)
   (import sjson :as js)
@@ -1202,10 +1203,16 @@
   (def- tier3-verify-tooling-p ((lo str)) -> bool
     (and (s/starts-with lo "bench/verify/")
          (not (or (s/ends-with lo ".lean") (s/ends-with lo ".md")))))
+  ;; True for the crypto, security and CI tests (`tests/crypto*`, `tests/security*`, `tests/ci/`) and for each `ext/` path that
+  ;; contains `crypt` or `security`.
+  (def- tier3-test-ext-p ((lo str)) -> bool
+    (or (starts-any-p lo (list "tests/crypto" "tests/security" "tests/ci/"))
+        (and (s/starts-with lo "ext/") (contains-any-p lo (list "crypt" "security")))))
   ;; True when repo path `p` requires Tier 3 review (3 distinct designated panel families).
   (def- tier3-path-at-p ((p str)) -> bool
     (let ((lo (lower-ascii p)))
       (or (release-path-p lo) (template-hook-p lo) (tier3-security-lib-p p lo) (tier3-verify-tooling-p lo)
+          (tier3-test-ext-p lo)
           (starts-any-p lo
             (list "src/" ".githooks/" ".github/" "tools/ci/" "tools/repo-template/"
                   "tools/crypto/" "tools/alienkey" "tools/scripts/release/"
@@ -1244,6 +1251,83 @@
     (let* ((t1 (review-tier-at p)) (fp (flatten-topic-path p))
            (t2 (if (equal fp p) t1 (review-tier-at fp))))
       (if (fx> t2 t1) t2 t1)))
+  ;; The list of the files that one review can land. The file itself is a Tier 3 path.
+  (def tier1-list-path () -> str "tools/scripts/pre_push/tier1_burndown_allowlist.txt")
+  ;; Tier of `p` for a change of regular 100644 files (`mode-ok`): an exact path in `listed` lowers Tier 2 to Tier 1, and nothing else does.
+  (def listed-review-tier ((p str) (listed (map str bool)) (mode-ok bool)) -> i64
+    (let ((tier (review-tier-for-path p))) (if (and (fx= tier 2) mode-ok (has listed p)) 1 tier)))
+  ;; True when each byte of `s0[i..n)` is in the range `lo-b`..126.
+  (def- bytes-from-p ((s0 str) (lo-b i64) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (fx>= (at s0 i) lo-b) (fx<= (at s0 i) 126) (bytes-from-p s0 lo-b (fx+ i 1) n))))
+  ;; True when `a` comes before `b` in byte order.
+  (def- byte-order-p ((a str) (b str) (i i64)) -> bool
+    (cond ((fx>= i (len b)) nil) ((fx>= i (len a)) t) ((fx= (at a i) (at b i)) (byte-order-p a b (fx+ i 1))) (t (fx< (at a i) (at b i)))))
+  ;; Why `p` cannot follow the entry `prev` in the Tier 1 list, or "". Only an exact file path that Git can store may stand there.
+  (def- tier1-entry-err ((p str) (prev str)) -> str
+    (cond
+      ((not (bytes-from-p p 33 0 (len p))) "has a space or a byte outside printable ASCII")
+      ((contains-any-p p (list "*" "?" "[" "]" "\\")) "has a wildcard or a backslash")
+      ((or (s/contains p "..") (contains-any-p (cat "/" p "/") (list "//" "/./"))) "is not an exact path below the repository root")
+      ((equal p prev) "is listed twice")
+      ((not (byte-order-p prev p 0)) "is not in byte order")
+      ((fx= (review-tier-for-path p) 3) "needs three reviews, so it cannot be listed")
+      ((not (starts-any-p p (list "ext/" "tests/"))) "is not below ext/ or tests/")
+      (t "")))
+  ;; Reads the lines `ls` of the list from line `n`. `prev` is the last entry.
+  (def- tier1-lines ((ls (list str)) (n i64) (prev str) (m (map str bool)) (errs (list str))) -> (vec any)
+    (if (null ls)
+      (vec (if (null errs) m (make-map)) (reverse errs))
+      (let* ((l (car ls)) (note (or (equal l "") (s/starts-with l "#")))
+             (e (cond ((not note) (tier1-entry-err l prev)) ((bytes-from-p l 32 0 (len l)) "") (t "has a byte outside printable ASCII"))))
+        (tier1-lines (cdr ls) (fx+ n 1) (if note prev l) (if note m (put m l t))
+          (if (equal e "") errs (cons (cat "line " (str n) (if (bytes-from-p l 32 0 (len l)) (cat " `" l "`") "") " " e) errs))))))
+  ;; Parses the text of the Tier 1 list: one path per line, blank lines and lines that start with `#` are skipped.
+  ;; Returns `#(listed errors)`. A list with any error lists nothing.
+  (def parse-tier1-list ((text str)) -> (vec any) (tier1-lines (split-byte-tf text 10 0 (len text) nil) 1 "" (make-map) nil))
+  ;; Lines that the list refuses, each with the reason.
+  (def- tier1-bad-lines () -> (list any)
+    (let ((bytes "has a space or a byte outside printable ASCII") (wild "has a wildcard or a backslash")
+          (inexact "is not an exact path below the repository root") (three "needs three reviews, so it cannot be listed")
+          (outside "is not below ext/ or tests/"))
+      (list (vec " ext/b/b.c" bytes) (vec "ext/b/b.c " bytes) (vec "ext/b/b.c # note" bytes) (vec " # note" bytes) (vec " " bytes)
+            (vec (cat "ext/b/b" (s/hex-to-bytes "09") ".c") bytes) (vec (cat "ext/b/b.c" (s/hex-to-bytes "0d")) bytes) (vec (cat "ext/b/b" (s/hex-to-bytes "00") ".c") bytes)
+            (vec (cat "ext/b/b" (s/hex-to-bytes "7f") ".c") bytes) (vec (cat "ext/b/" (s/hex-to-bytes "c3a9") ".c") bytes)
+            (vec (cat "# " (s/hex-to-bytes "c3a9")) "has a byte outside printable ASCII")
+            (vec "ext/b/*.c" wild) (vec "ext/b/?.c" wild) (vec "ext/b/[ab.c" wild) (vec "ext/b/a].c" wild) (vec "ext\\b.c" wild)
+            (vec "/ext/b/b.c" inexact) (vec "ext/b/" inexact) (vec "ext//b.c" inexact) (vec "ext/./b.c" inexact) (vec "./ext/b.c" inexact) (vec "ext/b/." inexact)
+            (vec "../ext/b.c" inexact) (vec "ext/../b.c" inexact) (vec "ext/b/.." inexact) (vec "ext/b..c" inexact)
+            (vec "ext/a/a.c" "is listed twice") (vec "ext/a/a.C" "is not in byte order") (vec "ext/a/a" "is not in byte order")
+            (vec (tier1-list-path) three) (vec "src/a.aln" three) (vec "tools/scripts/perf_guard_tradeoff.aln" three) (vec "lib/crypto/a.aln" three) (vec "lib/x_mods/hmac.aln" three)
+            (vec "tests/crypto/a.aln" three) (vec "tests/crypto_test.aln" three) (vec "tests/security/a.aln" three) (vec "tests/security_test.aln" three) (vec "tests/ci/a.aln" three)
+            (vec "ext/ml/xcrypta.c" three) (vec "ext/ml/mysecurity.c" three) (vec "makefile" three)
+            (vec "ext/ml/XCRYPTA.c" three) (vec "ext/ml/MySecurity.c" three) (vec "tests/Crypto/a.aln" three) (vec "tests/SECURITY_test.aln" three) (vec "tests/CI/a.aln" three)
+            (vec "sRC/a.aln" three) (vec "tools/scripts/PRE_PUSH/a.txt" three) (vec "lib/a.aln" outside) (vec "tools/a.aln" outside) (vec "zz/a.c" outside) (vec "extra/a.c" outside))))
+  ;; Returns the first line of `cs` that the list accepts, or refuses for another reason than the given one, or "".
+  (def- tier1-bad-line-kept ((cs (list any))) -> str
+    (if (null cs)
+      ""
+      (let* ((l (at (car cs) 0)) (r (parse-tier1-list (cat "ext/a/a.c\n" l "\n"))) (errs (at r 1)))
+        (if (and (fx= (map-len (at r 0)) 0) (pairp errs) (null (cdr errs)) (s/starts-with (car errs) "line 2") (s/ends-with (car errs) (at (car cs) 1)))
+          (tier1-bad-line-kept (cdr cs))
+          (cat "the line `" l "` must fail because it " (at (car cs) 1))))))
+  ;; Checks the parser and the lookup of the Tier 1 list, then the list `text` itself. Returns the first problem, or "".
+  (def tier1-self-test ((text str)) -> str
+    (let* ((r (parse-tier1-list "# note\n\next/a/B.c\next/a/a.c\n#ext/a/b.c\next/a/c.c")) (m (at r 0)) (kept (tier1-bad-line-kept (tier1-bad-lines)))
+           (tier (lambda ((p str) (mode-ok bool)) -> i64 (listed-review-tier p m mode-ok))) (own (parse-tier1-list text)))
+      (cond
+        ((not (equal kept "")) kept)
+        ((not (and (null (at r 1)) (fx= (map-len m) 3) (has m "ext/a/B.c") (has m "ext/a/a.c") (has m "ext/a/c.c"))) "a good list must parse without its comments and blank lines")
+        ((or (null (at (parse-tier1-list "Makefile") 1)) (null (at (parse-tier1-list "SRC/a.aln") 1)) (null (at (parse-tier1-list "EXT/a/a.c") 1))) "a first line must be checked like every other")
+        ((null (at (parse-tier1-list "ext/a/c.c\n# note\n\next/a/a.c\n") 1)) "the order must hold across comments and blank lines")
+        ((not (and (fx= (tier "ext/a/a.c" t) 1) (fx= (tier "ext/a/c.c" t) 1))) "a listed file must be Tier 1")
+        ((not (fx= (tier "ext/a/a.c" nil) 2)) "a listed file with another mode than 100644 must stay Tier 2")
+        ((not (and (fx= (tier "ext/a/A.c" t) 2) (fx= (tier "ext/a/b.c" t) 2) (fx= (tier "ext/a/a.cc" t) 2) (fx= (tier "ext/a/a" t) 2) (fx= (tier "x/ext/a/a.c" t) 2) (fx= (tier "ext/a/x_mods/a.c" t) 2)))
+         "a file next to a listed one must stay Tier 2")
+        ((not (and (fx= (listed-review-tier "src/a.aln" (map "src/a.aln" t) t) 3) (fx= (listed-review-tier "docs/a.md" m t) 1) (fx= (listed-review-tier "lib/a.aln" m t) 2)))
+         "the list must not change any other tier")
+        ((not (fx= (review-tier-for-path (tier1-list-path)) 3)) "the list itself must be Tier 3")
+        ((pairp (at own 1)) (cat (tier1-list-path) ": " (car (at own 1))))
+        (t ""))))
   ;; Tail-recursively computes `#(max-tier trigger-path)` across all paths in `ps`.
   (def- classify-paths-loop ((ps (list str)) (best i64) (trig str)) -> (vec any)
     (if (null ps)

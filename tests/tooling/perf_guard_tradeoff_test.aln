@@ -3,7 +3,7 @@
 ;;; Covers compiler_size .loc/Debt-Bank split, waived Rule 2b/3 blo-db retention,
 ;;; parse-dec-f64 300-digit precision and malformed decimals, fmt-f64-2/3 fixnum and
 ;;; negative-zero and half-up rounding guards, f64-log-ratio precision and invalid inputs,
-;;; two-bucket error retention, and reviewer canonicalization and panel enforcement.
+;;; two-bucket error retention, reviewer canonicalization and panel enforcement, and the checked-in list of Tier 1 files.
 
 (import sh :as sh)
 (import str :as s)
@@ -1077,6 +1077,91 @@
            (vec "double colon space" two "Provider-Block-Fallback:  gemini" "malformed or duplicate"))))
     (check-provider-fallback-cases fixtures fails)))
 
+;; Files that must stay out of the Tier 1 list although they are next to listed ones: VM, GC, allocator, file and network access, key and
+;; digest code, model package checks, preloaded libraries, the ABI core, generators and build files, and tests of the ABI, bounds and compiler.
+(def- tier1-held-files () -> (list str)
+  (list "ext/touch/core/am_vm.c" "ext/touch/core/am_vm_leaf_s.aln" "ext/touch/core/am_rt_gc.h" "ext/touch/core/am_rt_slab.h" "ext/touch/core/am_val.h"
+        "ext/touch/core/am_arena.h" "ext/touch/core/am_mem.h" "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_ambp_stream.h" "ext/touch/core/am_reconcile_leaf_s.aln"
+        "ext/touch/core/am_runtime.c" "ext/touch/core/am_runtime.h" "ext/touch/core/am_reload.c" "ext/touch/core/am_reload_leaf_s.aln" "ext/touch/core/am_codec.c"
+        "ext/touch/core/am_codec_leaf_s.aln" "ext/touch/core/am_native_service_val.h" "ext/touch/web/am_wasm_memory_s.als" "ext/touch/web/am_wasm_exports.c"
+        "ext/touch/web/am_wasm_aot_exports.c" "ext/touch/web/am_wasm_exports_s.als" "ext/touch/android/am_jni_bridge.c" "ext/touch/android/am_jni_v2_prim.h"
+        "ext/touch/android/am_android_leaf_s.aln" "ext/touch/ios/AMUIKitHost.m" "ext/touch/ios/AMUIKitHostChrome.h" "ext/touch/ios/am_ios_reconciler.c"
+        "ext/touch/ios/am_uikit_leaf_s.aln" "ext/touch/ios/sdk/main.m" "ext/db_mobile/core/adm_core.c" "ext/db_mobile/core/adm_core_s.aln" "ext/db_mobile/core/adm_codec_s.als"
+        "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "ext/db_mobile/core/adm_apple_hooks.m" "ext/db_mobile/android/adm_jni.c"
+        "ext/db_mobile/android/adm_jni_shell_leaf_s.aln" "ext/ml/alien_ml_rt.c" "ext/ml/alien_ml_rt_lib.c" "ext/ml/alien_ml_dlpack.c" "ext/ml/alien_recsys_e2e.c" "ext/ml/rt_shm.h"
+        "ext/ml/rt_dw_stream.c" "ext/ml/rt_metal_ops.m" "ext/ml/rt_vulkan_ops.c" "ext/ml/mock_libcuda.c" "ext/ml/mock_libcublas.c" "ext/ml/mock_libnccl.c"
+        "ext/ml/kernels/rt_safetensors_parse_leaves.aln" "ext/ml/kernels/rt_vulkan_ops_leaves.aln" "ext/ml/kernels/rt_vk_metal_leaves.aln" "ext/ml/kernels/build_fs_leaf_obj.aln"
+        "ext/ml/kernels/emit_metal_msl.aln" "ext/ml/diffusion/ad_malloc_interpose.c" "ext/ml/diffusion/ad_cupti_gate.cpp" "ext/ml/dw_gpu/dw_gate_z_preload.c"
+        "ext/ml/diffusion/gen_unicode_tables.aln" "ext/ml/moe/moe_deps.aln" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_view_s.aln"
+        "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_plan_s.aln" "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_whisper.c"
+        "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_wasm.c" "ext/ml_mobile/ampk_wasi.c" "ext/ml_mobile/ampk_ffi.c" "ext/media_mobile/core/amm_core.c"
+        "ext/audio_rt/adsp_abi.h" "ext/audio_rt/linux/adsp_rt_interpose.c" "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "ext/audio_rt/native/adsp_interpose_s.aln"
+        "ext/audio_rt/native/adsp_gate.c" "ext/audio_rt/native/adsp_os_media_gate.c" "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln" "ext/game/native/alien_game_abi.h"
+        "ext/touch/android/gen_android_leaf_jni.aln" "ext/touch/android/sdk/gen_sdk_jni.aln" "ext/db_mobile/ios/gen_swift_admp.aln" "ext/db_mobile/ios/build_xcframework.aln"
+        "ext/media_mobile/android/build_aar.aln" "ext/db_mobile/Package.swift" "tests/db/embed_c_abi_test.aln" "tests/db_mobile/abi_shell_test.aln" "tests/ml_mobile/test_abi_pins.aln"
+        "tests/audio_rt/native_shim_test.aln" "tests/audio_rt/native_leaf_s_test.aln" "tests/db/vector/vector_oob_test.aln" "tests/touch/unit/test_inc_compile.aln"
+        "tests/mvc/mvc_core_test.aln" "tests/game/native_host/android_driver.aln" "tests/game/native_host/native_host_test.aln" "tests/media/jni_fault_test.aln" "ext/ml/rt_dist.h"
+        "ext/ml/kernels/rt_dist_leaves.aln" "ext/ml/rt_cuda_kernels.h" "ext/ml/kernels/rt_cuda_kernels_leaves.aln" "ext/ml/rt_safetensors.h" "ext/touch/core/am_aot_rt.h"
+        "tests/media/memcheck/support.aln" "tests/ml_mobile/test_bench_protocol.aln"))
+
+;; Return the first held file that is listed or is not Tier 2, or "".
+(def- tier1-held-err ((ps (list str)) (listed (map str bool))) -> str
+  (cond ((null ps) "")
+    ((and (not (has listed (car ps))) (fx= (pgt/listed-review-tier (car ps) listed t) 2)) (tier1-held-err (cdr ps) listed))
+    (t (car ps))))
+
+;; Return unlisted names around the listed path `p`: siblings, other letter case, other extensions, folders below and above it.
+(def- tier1-near-names ((p str)) -> (list str)
+  (let* ((sl (s/last-index-of p "/")) (dir (sub p 0 (fx+ sl 1))) (base (sub p (fx+ sl 1) (len p))) (dot (s/last-index-of p ".")))
+    (list (cat dir "x" base) (cat p "x") (cat p "/x.c") (cat dir "sub/" base) (cat dir "part_mods/" base) (cat (sub p 0 dot) "_new" (sub p dot (len p))) (cat (sub p 0 dot) ".rs")
+          (sub p 0 dot) (sub p 0 (fx- (len p) 1)) (cat "./" p) (cat "x/" p) (cat "E" (sub p 1 (len p))) (cat dir "new_leaf_s.aln"))))
+
+;; Return the first name of `ps` that is Tier 1, or "".
+(def- first-tier1 ((ps (list str)) (listed (map str bool))) -> str
+  (cond ((null ps) "") ((fx= (pgt/listed-review-tier (car ps) listed t) 1) (car ps)) (t (first-tier1 (cdr ps) listed))))
+
+;; Return the first listed path that is not Tier 1 itself, or a name near it that is, or "".
+(def- tier1-listed-err ((ps (list str)) (listed (map str bool))) -> str
+  (if (null ps) ""
+    (let* ((p (car ps)) (near (first-tier1 (tier1-near-names p) listed)))
+      (cond ((not (and (fx= (pgt/listed-review-tier p listed t) 1) (fx= (pgt/listed-review-tier p listed nil) 2) (fx= (pgt/review-tier-for-path p) 2))) p)
+            ((not (equal near "")) near) (t (tier1-listed-err (cdr ps) listed))))))
+
+;; Return the first tracked path that is Tier 1 for any other reason than the list, docs/, Markdown or SVG, or "".
+(def- tier1-tracked-err ((ps (list str)) (listed (map str bool))) -> str
+  (if (null ps) ""
+    (let* ((p (car ps)) (one (fx= (pgt/listed-review-tier p listed t) 1)) (doc (or (s/starts-with p "docs/") (s/ends-with p ".md") (s/ends-with p ".svg"))))
+      (if (and one (not doc) (not (has listed p))) p (tier1-tracked-err (cdr ps) listed)))))
+
+;; Split NUL-terminated `git ls-files -z` output into paths.
+(def- split-nul ((x str) (i i64) (acc (list str))) -> (list str)
+  (let ((z (bytes-find-byte-in x i (len x) 0))) (if (fx< z 0) acc (split-nul x (fx+ z 1) (cons (sub x i z) acc)))))
+
+;; Return the first `git ls-files -s` record of `ls` whose mode is not 100644, or "". The gate would never take it as Tier 1.
+(def- odd-mode-record ((ls (list str))) -> str (cond ((null ls) "") ((s/starts-with (car ls) "100644 ") (odd-mode-record (cdr ls))) (t (car ls))))
+
+;; The checked-in Tier 1 list: every listed file takes one review, every name next to it and every held file two, and no tracked file
+;; is Tier 1 by name.
+(def- test-tier1-list ((fails i64)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((r (pgt/parse-tier1-list (read-file (pgt/tier1-list-path))))
+         (listed (at r 0))
+         (ps (map-fold (lambda ((a (list str)) (p str) (_v bool)) -> (list str) (cons p a)) nil listed))
+         (held (tier1-held-err (tier1-held-files) listed))
+         (near (tier1-listed-err ps listed))
+         (g (sh/exec-cmd (list "git" "ls-files" "-z") ""))
+         (bad (if (fx= (at g 0) 0) (tier1-tracked-err (split-nul (at g 1) 0 nil) listed) "git ls-files failed"))
+         (gm (sh/exec-cmd (append (list "git" "ls-files" "-s" "-z" "--") ps) ""))
+         (odd (if (fx= (at gm 0) 0) (odd-mode-record (split-nul (at gm 1) 0 nil)) "git ls-files failed")))
+    (->> fails
+      (chk (equal odd "") (cat "Tier 1 list: listed file needs mode 100644: " odd))
+      (chk (and (null (at r 1)) (pairp ps))
+        (cat "Tier 1 list: " (str (at r 1))))
+      (chk (equal near "") (cat "Tier 1 list: wrong tier for " near))
+      (chk (equal held "")
+        (cat "Tier 1 list: held file is listed or not Tier 2: " held))
+      (chk (equal bad "")
+        (cat "Tier 1 list: Tier 1 without being listed: " bad)))))
+
 ;; Run all perf_guard_tradeoff regression checks and return failure count.
 (def- run-all-tradeoff-checks () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((pt (if (sh/file-p "bench/perf_guard/tradeoff.json")
@@ -1102,7 +1187,8 @@
         (test-compiler-self-size-policy pol)
         test-size-tier-split
         test-r3-crypto-move-and-trailer-hardening
-        test-provider-fallback))))
+        test-provider-fallback
+        test-tier1-list))))
 
 ;; Entry point for tests/run_pkg_test.aln and --run main invocations.
 (def main () -> str (!io !fs-ro !fs !exec !try)

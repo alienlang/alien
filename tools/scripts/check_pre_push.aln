@@ -28,7 +28,8 @@
 ;;;      env-isolated detached-worktree checks (`env -u` over all `git rev-parse --local-env-vars`)
 ;;;   7. Strict per-trailer git `Reviewed-By:` validation on every introduced commit (including merges): unified 4-family allowlist
 ;;;      {Gemini:1, Claude:2, OpenAI:4, Muse:8} (exact bare `muse` only) + fail-closed Tiered 3 / 2 / 1 path classification (Tier 3
-;;;      review or valid `Provider-Block-Fallback:`, >=2 distinct or >=1 families) + exact `(0C/0H/0M[/<N>L])`. Every push also checks `Co-authored-by:` (pre_push/coauthor.aln)
+;;;      review or valid `Provider-Block-Fallback:`, >=2 distinct or >=1 families; pre_push/tier1_burndown_allowlist.txt on the trusted ref
+;;;      names the leaf files for one family) + exact `(0C/0H/0M[/<N>L])`. Every push also checks `Co-authored-by:` (pre_push/coauthor.aln)
 ;;;   8. Targeted zero-Lean extraction-drift enforcement (`bench/verify/check-lean-extraction.aln`) whenever any
 ;;;      extracted .aln source, *Extracted.lean, *roots*.txt, check-*-extraction.aln, or tools/lean/** changes
 ;;;      (zero overhead on non-verified pushes; opt-in --verify-affected-lean or ALIEN_PRE_PUSH_VERIFY_LEAN=1)
@@ -820,10 +821,10 @@
   (cond ((null raws) nil)
     ((let ((r (car raws))) (and (not (zero-oid-p (at r 3))) (not (zero-oid-p (at r 4))))) t)
     (t (range-modifies-existing-p (cdr raws)))))
-;; Computes the maximum review tier and trigger from both endpoints of each change.
+;; Computes the maximum review tier and trigger from both endpoints of each change. `listed` holds the files that one review can land.
 ;; Git rename detection is disabled so exact moves can be proved by matching delete/add bags.
 (def- parse-raw-commit-loop ((recs (list str)) (live (list str)) (max-t i64) (trig str)
-                             (bpairs (list any)) (gls (list str)) (syms (list str))
+                             (bpairs (list any)) (gls (list str)) (syms (list str)) (listed (map str bool))
                              (mv-ok bool) (del-bag (map str i64)) (add-bag (map str i64))) -> (vec any)
   (if (or (null recs) (null (cdr recs)))
     (let* ((pure-mv (and (fx= max-t 2) mv-ok (fx> (map-len del-bag) 0) (oid-bag-equal-p del-bag add-bag)))
@@ -835,7 +836,7 @@
            (new-m (if ok-hdr (sub meta 8 14) "")) (is-del (equal new-m "000000"))
            (mode-ok (and ok-hdr (regular-data-mode-p old-m new-m))) (is-bd (bench-data-doc-p p))
            (is-ev (and (s/starts-with (ascii-lower p) "bench/verify/") (or (equal old-m "100755") (equal new-m "100755"))))
-           (p-tier (let ((bt (pgt/review-tier-for-path p))) (cond (is-ev 3) ((and is-bd (not mode-ok) (fx< bt 2)) 2) (t bt))))
+           (p-tier (let ((bt (pgt/listed-review-tier p listed mode-ok))) (cond (is-ev 3) ((and is-bd (not mode-ok) (fx< bt 2)) 2) (t bt))))
            (mt1 (if (fx> p-tier max-t) p-tier max-t)) (tr1 (if (fx> p-tier max-t) p trig))
            (sp3 (if ok-hdr (bytes-find-byte-in meta 15 ml 32) -1))
            (sp4 (if (fx> sp3 15) (bytes-find-byte-in meta (fx+ sp3 1) ml 32) -1))
@@ -853,11 +854,11 @@
                   (cons (cons p new-sha) bpairs) bpairs))
            (gls1 (if (equal new-m "160000") (cons p gls) gls))
            (syms1 (if (and (equal new-m "120000") (symlink-forbidden-p p)) (cons p syms) syms)))
-      (parse-raw-commit-loop rest (if is-del live (cons p live)) mt1 tr1 bp1 gls1 syms1 mv1 db1 ab1))))
+      (parse-raw-commit-loop rest (if is-del live (cons p live)) mt1 tr1 bp1 gls1 syms1 listed mv1 db1 ab1))))
 ;; Parses NUL-delimited `git diff-tree --raw --no-abbrev --no-renames -r -z` pairs into `#(live any-code need-3 bpairs gitlinks symlinks eff-tier trigger)`.
 (def- parse-raw-commit-z ((recs (list str)) (live (list str)) (any-c bool) (need-3 bool)
                           (bpairs (list any)) (gls (list str)) (syms (list str))) -> (vec any)
-  (parse-raw-commit-loop recs live (cond (need-3 3) (any-c 1) (t 0)) "" bpairs gls syms t (make-map) (make-map)))
+  (parse-raw-commit-loop recs live (cond (need-3 3) (any-c 1) (t 0)) "" bpairs gls syms (make-map) t (make-map) (make-map)))
 ;; Resolves trusted `alien-run` executable path (honoring ALIEN_TRUSTED_RUN installed outside working tree).
 (def- resolve-run-bin ((repo-cwd str)) -> str (!io !fs-ro !exec !try)
   (let ((env-r (sh/getenv-or "ALIEN_TRUSTED_RUN" ""))) (cond ((and (fx> (len env-r) 0) (sh/exec-p env-r)) env-r)
@@ -1526,6 +1527,20 @@
                                              (if (at br-r 0) (at br-r 1) (make-map)) tmap has-3llm nil)))
       (check-commit-budget-all-pols sha parents tree-s live (cdr pols) (at bp-r 0) tr-meta pc-map tmap has-3llm
                                     (or bud-r (at bp-r 1)) (append (at bp-r 2) acc-errs)))))
+;; Reads the Tier 1 list at commit `rev`, or in the index for "": #(listed errors). A missing file lists nothing.
+(def- read-tier1-list ((rev str)) -> (vec any) (!io !fs-ro !exec !try)
+  (let* ((f (pgt/tier1-list-path)) (es (load-blob-entries rev (list f))) (m (if (has (at es 1) f) (get (at es 1) f) ""))
+         (r (if (equal m "100644") (sh/exec-cmd (list "git" "show" (cat rev ":" f)) "") (vec 1 "" ""))))
+    (cond ((fx= (at r 0) 0) (pgt/parse-tier1-list (at r 1))) ((and (at es 0) (equal m "")) (vec (make-map) nil))
+          (t (vec (make-map) (list "cannot be read as a regular file with mode 100644"))))))
+;; The files that one review can land, always from the trusted commit, so that a change cannot list its own files. A bad list lists nothing.
+(def- load-tier1-list ((trusted-sha str)) -> (map str bool) (!io !fs-ro !exec !try)
+  (let ((r (read-tier1-list trusted-sha))) (if (pairp (at r 1)) (print (cat "[WARN] trusted " (pgt/tier1-list-path) " ignored, so no file is Tier 1 by name: " (car (at r 1)))) nil) (at r 0)))
+;; Checks a change of the Tier 1 list itself at commit `rev`, or in the index for "".
+(def- check-tier1-list ((rev str) (del-paths (list str)) (all-paths (list str)) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (let ((f (pgt/tier1-list-path)))
+    (cond ((contains-str-p del-paths f) (cons (cat "forbidden deletion of " f) errs)) ((not (contains-str-p all-paths f)) errs)
+          (t (let ((bad (at (read-tier1-list rev) 1))) (if (null bad) errs (cons (cat "invalid " f ": " (string-join bad "; ")) errs)))))))
 ;; Validates staged `bench/perf_guard/tradeoff.json` edits (honoring `ALIEN_ALLOW_POLICY_CHANGE=1` for valid JSON; pre-push enforces commit trailers!).
 (def- check-staged-tradeoff-policy ((trusted-sha str) (del-paths (list str)) (all-paths (list str)) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
   (let ((tf "bench/perf_guard/tradeoff.json") (allow-pol (equal (sh/getenv-or "ALIEN_ALLOW_POLICY_CHANGE" "") "1")))
@@ -1570,11 +1585,11 @@
 (def- split-values-onto ((sha str) (vs (list str)) (acc (list str))) -> (list str)
   (if (null vs) acc (split-values-onto sha (cdr vs) (cons "--split" (cons sha (cons (car vs) acc))))))
 ;; Validates EVERY introduced commit in `<base>..<head>` in topological parent-first order using per-ancestor policy & tight-abs state `pol-by-sha`, running unified per-commit budget replay symmetrically under ALL active pre-commit parent policies BEFORE trailer validation so real replay `bud-raised` enforces additive Tier B obligations on EVERY budget-raising commit and 2-parent merges satisfy ALL active parents' policies symmetrically.
-(def- check-commits-history ((shas (list str)) (trailers (map str (list str))) (splits (map str (list str))) (skip-review bool) (force-3 bool) (allow-mv bool) (pol-by-sha (map str any))
+(def- check-commits-history ((shas (list str)) (listed (map str bool)) (trailers (map str (list str))) (splits (map str (list str))) (skip-review bool) (force-3 bool) (allow-mv bool) (pol-by-sha (map str any))
                              (last-act bool) (valid-ids (map str bool)) (tr-meta (vec any)) (pats (list str))
                              (em-cfg (vec any)) (errs (list str))) -> (pair bool (list str)) (!io !fs-ro !fs !exec !try) (if (null shas)
     (cons last-act errs) (let ((sha (s/trim (car shas)))) (if (fx= (len sha) 0)
-        (check-commits-history (cdr shas) trailers splits skip-review force-3 allow-mv pol-by-sha last-act valid-ids tr-meta pats em-cfg errs)
+        (check-commits-history (cdr shas) listed trailers splits skip-review force-3 allow-mv pol-by-sha last-act valid-ids tr-meta pats em-cfg errs)
         (let* ((r1 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "--ignore-submodules=none" "-m" "--first-parent"
                            "--no-commit-id" "--no-renames" "--raw" "--no-abbrev" "-r" "-z" "--root" sha) "")) (r2b (sh/exec-cmd (list "git" "show" "-s"
                             "--encoding=UTF-8" "--format=%P%n%T%n%ae%n%ce"
@@ -1584,8 +1599,8 @@
                (r4 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "--ignore-submodules=none" "-m" "--first-parent"
                            "--no-commit-id" "--no-renames" "--numstat" "-r" "-z" "--root" sha) "")))
           (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2b 0) 0)) (not (fx= (at r3 0) 0)) (not (fx= (at r4 0) 0)))
-            (check-commits-history (cdr shas) trailers splits skip-review force-3 allow-mv pol-by-sha last-act valid-ids tr-meta pats em-cfg (cons (cat "failed to inspect outgoing commit " sha) errs))
-            (let* ((rc (parse-raw-commit-loop (split-nul (at r1 1)) nil 0 "" nil nil nil allow-mv (make-map) (make-map)))
+            (check-commits-history (cdr shas) listed trailers splits skip-review force-3 allow-mv pol-by-sha last-act valid-ids tr-meta pats em-cfg (cons (cat "failed to inspect outgoing commit " sha) errs))
+            (let* ((rc (parse-raw-commit-loop (split-nul (at r1 1)) nil 0 "" nil nil nil listed allow-mv (make-map) (make-map)))
                    (live (at rc 0)) (bpairs (at rc 3)) (gls (at rc 4)) (syms (at rc 5))
                    (bmap (if (null bpairs) (map) (read-git-blobs-batch bpairs)))
                    (e0 (check-blobs-nul-loop (cat "outgoing commit " sha) bpairs bmap
@@ -1628,7 +1643,7 @@
                               (validate-trailers-all-pols eval-pols sha parents tree-s tmap has-3llm has-rev need-3 valid-ids bud-raised e4))
                              ((fx> (len parents) 2) (cons (cat "commit " sha ": octopus merges (> 2 parents) are rejected fail-closed") e4))
                              (t e4))) (pbs1 (put pol-by-sha sha (vec n-act n-ref n-pol n-tabs))))
-              (check-commits-history (cdr shas) trailers splits skip-review force-3 allow-mv pbs1 n-act valid-ids tr-meta1 pats em-cfg e5))))))))
+              (check-commits-history (cdr shas) listed trailers splits skip-review force-3 allow-mv pbs1 n-act valid-ids tr-meta1 pats em-cfg e5))))))))
 ;; Builds sparse checkout path list for detached worktree checks when full docs checkout is not required.
 (def- sparse-wt-checkout-paths ((need-budget bool) (need-gpu bool)) -> (list str)
   (let ((p0 (if need-budget (list "bench/perf_guard") nil))) (if need-gpu (append p0 (list "ext/ml" "tools" "lib")) p0)))
@@ -2026,7 +2041,7 @@
                      (e4 (run-batched-fmt-check "" (drop-pure-moves tr-sha (list "--staged") (filter-fmt-aln check-paths layout nil) del-paths base-layout) blobs e3)) (bud "bench/perf_guard/budgets.json")
                      (e5 (cond ((contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e4))
                            ((contains-str-p all-paths bud) (run-staged-budget-check tr-sha e4)) (t e4)))
-                     (e6 (check-staged-tradeoff-policy tr-sha del-paths all-paths e5))
+                     (e6 (check-tier1-list "" del-paths all-paths (check-staged-tradeoff-policy tr-sha del-paths all-paths e5)))
                      (e6b (check-os-d2 tr-sha (list "--staged") all-paths (check-dir-density tr-sha (list "--staged") (pgv/cov-check-gate tr-sha "" del-paths all-paths (run-ci-coverage-check tr-sha "" del-paths all-paths e6)))))
                      (e7 (run-staged-lean-extract-check tr-sha live-paths del-paths all-paths modes shas verify-lean e6b))
                      (errs (reverse (check-doc-links tr-sha (list "--staged") (provenance-gate tr-sha "HEAD" ":index" nil e7))))) (if (null errs)
@@ -2071,7 +2086,7 @@
                              (cons "direct README.md edit/deletion blocked (route via alien docs or set ALIEN_ALLOW_README=1 for update-bench-docs)" e00)
                              e00)) (e1 (check-blob-paths-loop head-sha check-paths modes blobs layout e0))
                        (e2 (run-freeze-gate (split-nul (at r-st 1)) (split-nul (at r-rw 1)) blobs e1))
-                       (e3 (scan-unified-diff (s/split-lines (at r-df 1)) "" nil nil nil nil nil pats e2))
+                       (e3 (scan-unified-diff (s/split-lines (at r-df 1)) "" nil nil nil nil nil pats (check-tier1-list head-sha del-paths all-paths e2)))
                        (pol-r (load-protected-policy trusted-sha head-sha)) (pol (at pol-r 1)) (e3b (cond ((equal (at pol-r 0) "error")
                                    (cons (cat "fail-closed: invalid protected bench/perf_guard/tradeoff.json: " (get pol "error")) e3))
                                   ((contains-str-p del-paths "bench/perf_guard/tradeoff.json")
@@ -2086,7 +2101,7 @@
                        (r-mv (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "log" "--format=" "--raw" "--no-abbrev" "--no-renames" "--diff-merges=first-parent" "-z" rng) ""))
                        (allow-mv (and (fx= (at r-mv 0) 0) (not (range-modifies-existing-p (parse-raw-diff-z (split-nul (at r-rw 1)) nil)))
                                       (not (pgt/raw-log-has-modify-p (split-nul (at r-mv 1))))))
-                       (hist-r (check-commits-history (s/split-lines (at r-lg 1)) (at tr-r 1) (splits-of (at tr-r 1)) skip-review force-3 allow-mv pbs0 trusted-has-tf
+                       (hist-r (check-commits-history (s/split-lines (at r-lg 1)) (load-tier1-list trusted-sha) (at tr-r 1) (splits-of (at tr-r 1)) skip-review force-3 allow-mv pbs0 trusted-has-tf
                                                       vids tr-meta pats em-cfg e3c)) (end-pol-act (car hist-r)) (e4 (cdr hist-r))
                        ;; When Wave 2 policy is active, unified per-commit budget replay has already validated EVERY budget transition per-parent; only invoke legacy range-wide --check-budget-diff when pre-Wave-2 policy is absent.
                        (run-legacy-bud (and bud-changed (not end-pol-act)))
@@ -2915,7 +2930,9 @@
                            (md-table-line-p "a <span title=x> <table><tr><td>x</td></tr></table> `" nil)
                            (not (md-table-line-p "path `<table_dir>` and `<table_name>`" nil)))
                      "HTML table tag check fails closed on unclosed, escaped and code-span lookalikes" f8))
-         (f8c (st-chk (dl/run-self-test) "docs/ layout: folders, kebab-case names and point-in-time names" f8b))
+         (t1-err (pgt/tier1-self-test (if (sh/file-p (pgt/tier1-list-path)) (read-file (pgt/tier1-list-path)) "")))
+         (f8c (st-chk (dl/run-self-test) "docs/ layout: folders, kebab-case names and point-in-time names"
+                (st-chk (equal t1-err "") (if (equal t1-err "") "Tier 1 list: exact paths, refused lines and the checked-in file" (cat "Tier 1 list: " t1-err)) f8b)))
          (f9 (st-chk-legacy-archive (st-chk-tradeoff (st-chk-ci-coverage-staged (st-chk-pre-push-helpers (st-chk-ci-coverage (st-chk (pgv/cov-run-self-test (resolve-commit-sha "HEAD")) "perf_guard benchmark coverage hook policy & trusted-snapshot checks pass" f8c)))))))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
 ;; Self-test verifying a minimal gate archive (lib, check_pre_push.aln, its perf_guard_*, coauthor, docs_layout and oss_hygiene modules) runs `--self-test` without `tools/scripts/perf_guard/`.
 (def- st-chk-legacy-archive ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)

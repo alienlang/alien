@@ -1,0 +1,135 @@
+# Files that one review can land (Tier 1), one exact path per line in byte order.
+#
+# check_pre_push.aln reads this list from the trusted ref, never from the change it checks. Other than docs/ and
+# .md/.svg documents (which are Tier 1 by their own rule), a file that is not listed keeps two or three reviews, also
+# when it is next to a listed one. An edit of this list needs three reviews, so a new burn-down wave first lands one
+# commit that adds its paths.
+#
+# The list holds C and Objective-C shims, compute kernels, their Alien replacements and the parity tests of those leaves.
+# A shim that checks its own arguments, keeps its own handle or allocates only its own state may be listed.
+# A name that ends in _leaf_s.aln may not exist yet: it is then the planned replacement of the listed file with that stem.
+# Leave out virtual machines, garbage collectors, allocators and buffer pools, code that opens files, sockets or URLs,
+# model package checks, key and digest code, preloaded libraries, generators, build and packaging files, and tests
+# whose main purpose is to guard the ABI, bounds, sanitizers or the compiler. A parity test that also checks the limits
+# of its leaf may be listed.
+
+# Audio device and plugin shims
+ext/audio_rt/android/adsp_aaudio.h
+ext/audio_rt/android/adsp_aaudio_core.c
+ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln
+ext/audio_rt/android/adsp_aaudio_duplex.c
+ext/audio_rt/android/adsp_aaudio_duplex.h
+ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln
+ext/audio_rt/android/adsp_aaudio_host.c
+ext/audio_rt/android/adsp_aaudio_host_leaf_s.aln
+ext/audio_rt/android/adsp_oboe_host.hpp
+ext/audio_rt/android/adsp_oboe_host_leaf_s.aln
+ext/audio_rt/apple/adsp_auv3.h
+ext/audio_rt/apple/adsp_auv3.m
+ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln
+ext/audio_rt/apple/adsp_auv3_render_c.c
+ext/audio_rt/apple/adsp_auv3_render_leaf_s.aln
+ext/audio_rt/apple/adsp_coreaudio.h
+ext/audio_rt/apple/adsp_coreaudio_core.c
+ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln
+ext/audio_rt/apple/adsp_coreaudio_duplex.c
+ext/audio_rt/apple/adsp_coreaudio_duplex.h
+ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln
+ext/audio_rt/apple/adsp_coreaudio_host.c
+ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln
+ext/audio_rt/clap/adsp_clap_adapter.c
+ext/audio_rt/clap/adsp_clap_adapter.h
+ext/audio_rt/clap/adsp_clap_leaf_s.aln
+ext/audio_rt/native/adsp_plugin_leaf_s.aln
+ext/audio_rt/native/adsp_shim_leaf_s.aln
+ext/audio_rt/windows/adsp_wasapi.c
+ext/audio_rt/windows/adsp_wasapi.h
+ext/audio_rt/windows/adsp_wasapi_leaf_s.aln
+
+# Game host shims
+ext/game/android/jni/alien_game_gles3.c
+ext/game/ios/DemoApp/ag_native_bridge.c
+ext/game/native/ag_bridge_s.aln
+ext/game/native/ag_gles3_draw_s.aln
+
+# CPU kernels and pure mock GPU library kernels
+ext/ml/kernels/mock_libcublas_fs.aln
+ext/ml/kernels/mock_libcuda_tbe_sr.aln
+ext/ml/kernels/rt_c7b_interact_leaves.aln
+ext/ml/kernels/rt_cpu_bf16_leaves.aln
+ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln
+ext/ml/kernels/rt_cpu_pr1_leaves.aln
+ext/ml/kernels/rt_hstu_ops.aln
+ext/ml/kernels/rt_neon_leaves.aln
+ext/ml/kernels/rt_tbe_cpu_leaves.aln
+ext/ml/kernels/rt_w7_interact_leaves.aln
+
+# Mobile model kernels and CPU tiers
+ext/ml_mobile/ampk_apple.m
+ext/ml_mobile/ampk_apple_leaf_s.aln
+ext/ml_mobile/ampk_cpu.c
+ext/ml_mobile/ampk_cpu_leaf_s.aln
+ext/ml_mobile/ampk_fenv.c
+ext/ml_mobile/ampk_fenv_leaf_s.aln
+ext/ml_mobile/ampk_ops_full_attn.c
+ext/ml_mobile/ampk_ops_full_attn_leaf_s.aln
+ext/ml_mobile/ampk_sample.c
+ext/ml_mobile/ampk_sample_leaf_s.aln
+ext/ml_mobile/ampk_scalar_s.aln
+ext/ml_mobile/ampk_tier_dotprod.c
+ext/ml_mobile/ampk_tier_dotprod_leaf_s.aln
+ext/ml_mobile/ampk_tier_i8mm.c
+ext/ml_mobile/ampk_tier_i8mm_leaf_s.aln
+ext/ml_mobile/ampk_tier_neon.c
+ext/ml_mobile/ampk_tier_neon_leaf_s.aln
+ext/ml_mobile/ampk_tier_scalar.c
+ext/ml_mobile/ampk_tier_wasm.c
+ext/ml_mobile/ampk_tier_wasm_leaf_s.aln
+ext/ml_mobile/ampk_tier_wasm_relaxed.c
+ext/ml_mobile/ampk_tier_wasm_relaxed_leaf_s.aln
+ext/ml_mobile/ampk_tiers.c
+ext/ml_mobile/ampk_tiers_leaf_s.aln
+ext/ml_mobile/include/ampk_fenv.h
+ext/ml_mobile/include/ampk_kernels.h
+ext/ml_mobile/include/ampk_math.h
+ext/ml_mobile/include/ampk_neon_f16.h
+ext/ml_mobile/include/ampk_neon_impl.h
+ext/ml_mobile/include/ampk_numerics.h
+ext/ml_mobile/include/ampk_text_gemm.h
+ext/ml_mobile/include/ampk_wasm_f16.h
+ext/ml_mobile/include/ampk_wasm_impl.h
+
+# Touch layout, reconciler and widget leaves
+ext/touch/core/am_layout_v2.c
+ext/touch/core/am_layout_v2.h
+ext/touch/core/am_primitives.c
+ext/touch/core/am_primitives.h
+ext/touch/core/am_primitives_leaf_s.aln
+ext/touch/core/am_reconcile.c
+ext/touch/ios/AMUIKitHostAnim.h
+ext/touch/ios/AMUIKitHostPresent.h
+ext/touch/ios/sdk/SimProjectionChecks.m
+
+# Audio parity drivers
+tests/audio_rt/bridges/aaudio_duplex_leaf_driver.aln
+tests/audio_rt/bridges/auv3_objc_leaf_driver.aln
+tests/audio_rt/bridges/auv3_render_leaf_driver.aln
+tests/audio_rt/bridges/coreaudio_core_leaf_driver.aln
+tests/audio_rt/bridges/coreaudio_duplex_leaf_driver.aln
+tests/audio_rt/bridges/oboe_host_leaf_driver.aln
+
+# Game host parity drivers
+tests/game/native_host/bridge_driver.aln
+tests/game/native_host/game_driver.aln
+tests/game/native_host/nh_trace.aln
+tests/game/test_android_gles3_draw_driver.aln
+
+# Kernel parity test
+tests/ml_mobile/harness/rt_kernels_wasm.aln
+
+# Touch leaf parity tests
+tests/touch/c11/test_touch_layout_v2_c.aln
+tests/touch/c11/test_varlist_prim_e2e.aln
+tests/touch/leaf_s/android_sdk_leaf_s_fixtures.aln
+tests/touch/leaf_s/android_sdk_leaf_s_gesture_image_fixtures.aln
+tests/touch/leaf_s/android_sdk_leaf_s_style_jvm_fixtures.aln

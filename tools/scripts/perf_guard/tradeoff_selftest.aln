@@ -1337,6 +1337,34 @@
              (vec "space before colon" two "Provider-Block-Fallback : gemini" "malformed or duplicate"))))
       (check-provider-fallback-cases fixtures fails)))
 
+  ;; Returns the first path of `ps` whose review tier is not `tier`, or "".
+  (def- first-other-tier ((ps (list str)) (tier i64)) -> str
+    (cond ((null ps) "") ((fx= (pgt/review-tier-for-path (car ps)) tier) (first-other-tier (cdr ps) tier)) (t (car ps))))
+  ;; The directory `d` before every file name of `fs`, put on `acc`.
+  (def- join-dir ((d str) (fs (list str)) (acc (list str))) -> (list str) (if (null fs) acc (join-dir d (cdr fs) (cons (cat d (car fs)) acc))))
+  ;; Every directory of `ds` joined with every file name of `fs`.
+  (def- join-all ((ds (list str)) (fs (list str)) (acc (list str))) -> (list str) (if (null ds) acc (join-all (cdr ds) fs (join-dir (car ds) fs acc))))
+  ;; Reports one tier expectation for a list of paths and names the first path that breaks it.
+  (def- tier-case ((ps (list str)) (tier i64) (msg str) (fails i64)) -> i64 !io
+    (let ((bad (first-other-tier ps tier)))
+      (csa-case (equal bad "") (if (equal bad "") msg (cat msg ": " bad " has tier " (str (pgt/review-tier-for-path bad)))) fails)))
+  ;; No name rule makes a file under `ext/` or `tests/` Tier 1. Only the exact list does. Crypto, security and CI paths are Tier 3.
+  (def- test-leaf-review-tiers ((fails i64)) -> i64 !io
+    (let* ((ds (list "ext/" "ext/audio_rt/" "ext/audio_rt/native/" "ext/db_mobile/core/" "ext/game/native/" "ext/media_mobile/core/" "ext/ml/" "ext/ml/kernels/" "ext/ml_mobile/"
+                     "ext/touch/core/" "ext/touch/ios/" "ext/touch_kit/" "ext/new_component/" "tests/" "tests/audio_rt/" "tests/browser/" "tests/data/" "tests/db/" "tests/db_mobile/"
+                     "tests/dw/" "tests/game/" "tests/media/" "tests/ml/" "tests/ml_mobile/" "tests/multi_target/" "tests/mvc/" "tests/otel/" "tests/stdlib/" "tests/touch/leaf_s/"
+                     "tests/touch_kit/" "tests/new_suite/" "ext/ml/x_mods/" "tests/ml/x_mods/"))
+           (f1 (tier-case (join-all ds (list "a.c" "a.h" "a.hpp" "a.m" "a.mm" "a.cpp" "a.cc" "a.s" "a.S" "a.als" "a.aln" "a_leaf_s.aln" "a_s.aln" "a_leaves.aln" "a_leaf_s_test.aln" "a_parity_test.aln"
+                                             "a.rs" "a.zig" "a.cu" "a.metal" "a.swift" "a.kt" "a.java" "a.js" "a.mjs" "a.py" "a.sh" "a.lean" "a.json" "a.yml" "a.txt" "a.map" "CMakeLists.txt" "Makefile" "a") nil) 2
+                          "no file under ext/ or tests/ is Tier 1 by directory, name or extension" fails))
+           (f2 (tier-case (list "tests/crypto/a.aln" "tests/crypto_test.aln" "tests/crypto_pqc/a.aln" "tests/cryptography.aln" "tests/crypto/README.md" "tests/security/a.aln" "tests/security_test.aln"
+                                "tests/ci/a.aln" "Tests/Crypto/a.aln" "tests/x_mods/crypto_test.aln" "ext/crypto_shim/a.c" "ext/crypto_shim/CMakeLists.txt" "ext/ml/xcrypta.c" "ext/ml/mysecurity.c"
+                                "EXT/ml/Security.c" "ext/x_mods/security.c" "ext/ml/tls.c" "ext/db_mobile/core/seal.c" (pgt/tier1-list-path)) 3
+                          "crypto, security and CI tests, ext/ paths with crypt or security and the Tier 1 list are Tier 3" f1))
+           (f3 (tier-case (list "tests/cidr_test.aln" "tests/cipher.aln" "tests/stdlib/crypto/a.aln" "tests/stdlib/security/a.aln" "x/tests/crypto/a.aln" "lib/ext/crypt_a.aln") 2
+                          "the Tier 3 rule for tests holds only at the top of tests/" f2))
+           (err (pgt/tier1-self-test "")))
+      (csa-case (equal err "") (cat "Tier 1 list: exact paths and refused lines" (if (equal err "") "" (cat ": " err))) f3)))
   ;; Unified review policy self-test: 4-family allowlist {Gemini:1, Claude:2, OpenAI:4, Muse:8}
   ;; (strict literal lowercase `muse` only, direct helper boundary fail-closed, strict syntax,
   ;; Tier 3 frontier-family diversity) and Perf-Exempt-Confirmed integration.
@@ -1470,7 +1498,7 @@
                           "perf-exempt-confirmed" (list "o2_compile_time gemini-4-neon, claude-opus-5-6, muse-foo")
                           "reviewed-by" (list "gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)"))
                      t t t (make-map)))
-           (f4 (test-unified-review-r4 (test-unified-review-paths f3b))))
+           (f4 (test-leaf-review-tiers (test-unified-review-r4 (test-unified-review-paths f3b)))))
       (csa-case (and (null ex-ok) (pairp ex-bad))
                 "Perf-Exempt-Confirmed: accepts bare muse as 3rd panel family and rejects muse-foo" f4)))
   ;; Runs all Wave 2 Tradeoff Framework self-tests; returns 0 on PASS, non-zero on failure.
