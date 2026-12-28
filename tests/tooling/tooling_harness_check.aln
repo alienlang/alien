@@ -149,10 +149,10 @@
                       "test \"$(run)\" = CACHE_ROUTE_OK; test ! -e \"$p/other-disk/scripts\"; rm \"$p/.build_cache\""
                       "bin=$(run --build-only); test -x \"$bin\"; test \"$(dirname \"$bin\")\" = \"$p/.build_cache/scripts\""
                       "test ! -e scripts; test ! -e \"$p/scripts\""
-                      "mark=\"$p/.build_cache/.alien-cache-marker\"; test -f \"$mark\"; test ! -L \"$mark\"; test \"$(ls -l \"$mark\" | cut -c1-10)\" = -rw-------"
+                      "mark=\"$p/.build_cache/.alien-cache-marker\"; test ! -e \"$mark\"; test ! -L \"$mark\""
                       "if command -v make >/dev/null; then"
                       "  clean() { (cd \"$p\" && env -u MAKEFLAGS -u MFLAGS -u BUILD_CACHE_DIR -u ALIEN_DERIVED_CACHE make -s -f \"$root/Makefile\" \"$@\" XAO_CACHE_DIR=\"$p/none\" DERIVED_CACHE_DIR=\"$p/none\" clean-cache); }"
-                      "  clean; test ! -e \"$p/.build_cache\"; test -d \"$p/build\""
+                      "  clean; test -d \"$p/.build_cache\"; rm -rf \"$p/.build_cache\"; test -d \"$p/build\""
                       "else clean() { :; }; echo '[SKIP] clean-cache of an alien-run cache: make not found'; fi"
                       ;; However the path is spelled, a directory that was already there gets no marker and outlives clean-cache.
                       "pre=\"$p/pre\"; mkdir -m 700 \"$pre\"; echo keep > \"$pre/keep.txt\""
@@ -161,11 +161,11 @@
                       "  test ! -e \"$pre/.alien-cache-marker\"; test ! -e \"$pre/missing\"; test ! -e \"$pre/a\""
                       "  clean BUILD_CACHE_DIR=\"$c\"; clean BUILD_CACHE_DIR=\"$pre\"; test \"$(cat \"$pre/keep.txt\")\" = keep; rm -rf \"$pre/scripts\""
                       "done"
-                      ;; A cache root that the runner creates, here with its parent, gets the marker, and only that root goes.
+                      ;; A cache root that the runner creates, here with its parent, is never marked and clean-cache refuses it.
                       "for c in \"$p/fresh/sub\" \"$p/fresh/missing/../sub/\"; do"
                       "  BUILD_CACHE_DIR=$c; bin=$(run --build-only); test \"$(dirname \"$bin\")\" = \"$p/fresh/sub/scripts\""
-                      "  test -f \"$p/fresh/sub/.alien-cache-marker\"; test ! -e \"$p/fresh/missing\"; clean BUILD_CACHE_DIR=\"$p/fresh/sub\""
-                      "  if command -v make >/dev/null; then test ! -e \"$p/fresh/sub\"; else rm -rf \"$p/fresh/sub\"; fi; test -d \"$p/fresh\""
+                      "  test ! -e \"$p/fresh/sub/.alien-cache-marker\"; test ! -e \"$p/fresh/missing\"; clean BUILD_CACHE_DIR=\"$p/fresh/sub\""
+                      "  if command -v make >/dev/null; then test -d \"$p/fresh/sub\"; else rm -rf \"$p/fresh/sub\"; fi; test -d \"$p/fresh\""
                       "done"
                       "BUILD_CACHE_DIR=relative; bin=$(run --build-only); test -x \"$bin\"; test \"$(dirname \"$bin\")\" = \"$p/relative/scripts\""
                       "test ! -e relative; chmod a+w,a-st \"$p/shared\"; BUILD_CACHE_DIR=shared/cache"
