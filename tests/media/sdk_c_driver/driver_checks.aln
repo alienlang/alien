@@ -1,0 +1,89 @@
+;;; tests/media/sdk_c_driver/driver_checks.aln -- Worker result, host allocator, diagnostic input and admission error checks.
+
+(module sdk_c_driver.driver_checks
+  (export test-worker-result test-host-alloc test-diagnostic-as-input test-admission-errors)
+  (import sdk_c_driver.support :only (e-ok e-arg pix-rgb fmt-png png-n chk zalloc free-all dup-buf mem-eq cstr last-err
+          u32@ u64@ ptr@ u32! ptr! u64! img-data img-w img-new lim-with))
+  (import sdk_c_driver.full_profile :only (enc))
+
+  (extern-c amm-buffer-free "amm_buffer_free" ((b c-ptr)) -> void)
+  (extern-c amm-last-error "amm_last_error" () -> c-ptr)
+  (extern-c amm-decode "amm_decode" ((in c-ptr) (n u64) (lim c-ptr) (out c-ptr)) -> i32)
+  (extern-c amm-exif "amm_exif_orientation" ((in c-ptr) (n u64) (ori c-ptr)) -> i32)
+  ;; Direct C-ABI call: quality is in 0..100, matching uint8_t on SysV x86-64 (stack slot) and AAPCS64 (w6).
+  (extern-c amm-encode "amm_encode"
+            ((px c-ptr) (n u64) (w u32) (h u32) (pf u32) (fmt u32) (q u32) (lim c-ptr) (ob c-ptr) (ol c-ptr)) -> i32)
+  (extern-c amm-nv21 "amm_camera_nv21_grade"
+            ((nv c-ptr) (n u64) (sw u32) (sh u32) (ys u32) (uvs u32) (dw u32) (dh u32) (preset u32) (seed u32)
+             (out c-ptr) (cap u64)) -> i32)
+  (extern-c amm-region "amm_decode_region"
+            ((d c-ptr) (n u64) (rx u32) (ry u32) (rw u32) (rh u32) (lim c-ptr) (out c-ptr)) -> i32)
+  (extern-c amm-host-alloc "amm_host_alloc" ((ctx c-ptr) (n i64)) -> c-ptr)
+  (extern-c leaf-result "amm_s_result" ((kind i64) (raw i64) (own c-ptr) (n i64) (wire c-ptr) (m i64)) -> i64)
+  (extern-c leaf-publish "amm_s_publish"
+    ((kind i64) (rc i64) (raw i64) (own c-ptr) (n i64) (wire c-ptr) (m i64) (out c-ptr) (sz i64)
+     (olen c-ptr) (osz i64) (err c-ptr) (cap i64)) -> i64)
+
+  ;; Distinguish a command's explicit -8 from a sticky runtime trap and reject mismatched ownership twice.
+  (def test-worker-result () -> i64 (!io !ffi)
+    (let* ((own (zalloc 48)) (wire (zalloc 32)) (out (img-new)) (err (zalloc 80))
+           (result (lambda ((kind i64) (raw i64)) -> i64 (leaf-result kind raw own 48 wire 32))))
+      (chk (and (= (result 1 8) 0) (= (result 1 9) -1) (= (result 2 -8) 8) (= (result 2 0) -1) (= (result 2 -10) -1)) "worker trap classification")
+      (ptr! own 0 err)
+      (u64! own 8 9)
+      (u32! wire 20 9)
+      (chk (= (result 7 1) 0) "worker exact image length")
+      (u32! wire 20 8)
+      (u32! out 24 999)
+      (chk (and (= (result 7 1) -1)
+                (= (leaf-publish 7 0 1 own 48 wire 32 out 48 0 0 err 80) -8)
+                (= (img-data out) 0) (= (img-w out) 0) (= (u32@ out 0) 48)
+                (equal (cstr err) "amm: internal image output length mismatch")) "worker rejects length drift")
+      (chk (= (result 8 1) -1) "worker rejects unexpected metadata ownership")
+      (free-all (list own wire out err))))
+
+  ;; The exported allocator callback keeps its 16-byte {pointer, length} context: one allocation, never a second.
+  (def test-host-alloc () -> i64 (!io !ffi)
+    (let* ((ctx (zalloc 16)) (p (amm-host-alloc ctx 5)))
+      (chk (and (not (= p 0)) (= (ptr@ ctx 0) p) (= (u64@ ctx 8) 5) (= (amm-host-alloc ctx 5) 0) (= (amm-host-alloc 0 5) 0))
+           "amm_host_alloc context")
+      (free-all (list p ctx))))
+
+  ;; Leaves a known diagnostic in this thread's amm_last_error() text and returns its address.
+  (def- fresh-error ((png int)) -> int (!io !ffi)
+    (progn (chk (= (amm-exif png (png-n) 0) (e-arg)) "fresh diagnostic") (amm-last-error)))
+
+  ;; amm_last_error() is readable input like any other: commands must see it unchanged until they have read it, so results
+  ;; must equal those from a private copy, down to the pixels, file bytes and diagnostics.
+  (def test-diagnostic-as-input ((png int) (prof i64)) -> i64 (!io !ffi)
+    (let* ((n 24) (copy (dup-buf (fresh-error png) n)) (img (img-new))
+           (rc (amm-decode copy n 0 img)) (text (last-err))
+           (ori (zalloc 1)) (rc-exif (amm-exif copy n ori)) (text-exif (last-err)))
+      (chk (and (= (amm-decode (fresh-error png) n 0 img) rc) (equal (last-err) text)) "decode of the diagnostic")
+      (chk (and (= (amm-exif (fresh-error png) n ori) rc-exif) (equal (last-err) text-exif)) "exif of the diagnostic")
+      (if (fx>= prof 1)
+        (let* ((a (zalloc 16)) (b (zalloc 16))
+               (f (enc copy 6 2 1 (pix-rgb) (fmt-png) 75 0)) (g (enc (fresh-error png) 6 2 1 (pix-rgb) (fmt-png) 75 0)))
+          (chk (= (amm-nv21 copy 6 2 2 2 2 2 2 0 1 a 16) (e-ok)) "nv21 from a copy")
+          (chk (= (amm-nv21 (fresh-error png) 6 2 2 2 2 2 2 0 1 b 16) (e-ok)) "nv21 from the diagnostic")
+          (chk (mem-eq a b 16) "nv21 pixels from the diagnostic")
+          (chk (and (= (at f 0) (e-ok)) (= (at g 0) (e-ok)) (= (at f 2) (at g 2)) (ffi-memeq (at f 1) 0 (at g 1) 0 (at f 2)))
+               "encoded bytes from the diagnostic")
+          (amm-buffer-free (at f 1))
+          (amm-buffer-free (at g 1))
+          (free-all (list a b)))
+        0)
+      (free-all (list copy img ori))))
+
+  ;; Match exact caller TLS strings and preserve the distinction between early and deferred output reset.
+  (def test-admission-errors ((png int) (prof i64)) -> i64 (!io !ffi)
+    (let* ((out (u32! (img-new) 24 987)) (lim (lim-with 32 0)) (ob (zalloc 8)) (ol (zalloc 8)))
+      (chk (and (= (amm-region png (png-n) 0 0 1 1 lim out) (if (= prof 0) 7 1)) (= (img-w out) 987)
+                (equal (last-err) (if (= prof 0) "amm: decode_region disabled in AMM_PROFILE=0 (decode-only)"
+                                      "amm: invalid AmmLimits"))) "region admission preserves output")
+      (chk (and (= (amm-decode png (png-n) lim out) 1) (= (img-w out) 0)
+                (equal (last-err) "amm: invalid AmmLimits")) "decode admission resets output")
+      (chk (and (= (amm-encode png 3 1 1 2 99 75 0 ob ol) (if (= prof 0) 7 2))
+                (equal (last-err) (if (= prof 0) "amm: encode disabled in AMM_PROFILE=0 (decode-only)"
+                                      "amm: unsupported destination container format"))) "encode diagnostic precedence")
+      (free-all (list out lim ob ol)))))

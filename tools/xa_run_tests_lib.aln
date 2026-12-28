@@ -1429,7 +1429,21 @@
       "tests/stdlib/media/raster/scenes_boundaries_mods/svg_bounds.aln"
       "tests/stdlib/media/vision_mods/fixtures_bytes.aln"
       "tests/stdlib/media/vision_mods/fixtures_checks.aln"
-      "tests/stdlib/media/vision_mods/fixtures_scenes.aln"))
+      "tests/stdlib/media/vision_mods/fixtures_scenes.aln"
+      "tests/media/sdk_c_driver/driver_checks.aln"
+      "tests/media/sdk_c_driver/driver_dispatch.aln"
+      "tests/media/sdk_c_driver/driver_modes.aln"
+      "tests/media/sdk_contract_mods/ffi_contracts_constants.aln"
+      "tests/media/sdk_contract_mods/ffi_contracts_scan.aln"
+      "tests/media/sdk_contract_mods/ffi_contracts_wire.aln"
+      "tests/stdlib/media/raster/svg_math_mods/atan_accuracy.aln"
+      "tests/stdlib/media/raster/svg_math_mods/gradient_href.aln"
+      "tests/stdlib/media/raster/svg_math_mods/math_stroke.aln"
+      "tests/stdlib/media/raster/svg_math_mods/opacity_units.aln"
+      "tests/stdlib/media/vision_oracle_mods/oracle_python_features.aln"
+      "tests/stdlib/media/vision_oracle_mods/oracle_python_filters.aln"
+      "tests/stdlib/media/vision_oracle_mods/oracle_python_resize_morph.aln"
+      "tests/stdlib/media/vision_oracle_mods/oracle_python_scipy.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

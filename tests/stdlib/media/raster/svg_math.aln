@@ -4,184 +4,19 @@
 (module raster.svg_math
   (export test-svg-grad-href-inheritance test-svg-opacity-and-f64-strict test-math-stroke-grad-regress
             test-atan-accuracy)
-  (import result :as res)
-  (import raster_math :as m)
-  (import raster :as r)
-  (import svg_parse :as sp)
-  (import svg :as svg)
-  (import media_stdlib_helpers :only (assert!))
-  (import raster.common :only (ok-cv near? canvas-sha256-hex))
+  (import raster.svg_math_mods.gradient_href :as href)
+  (import raster.svg_math_mods.opacity_units :as opacity)
+  (import raster.svg_math_mods.math_stroke :as stroke)
+  (import raster.svg_math_mods.atan_accuracy :as atan)
 
-  ;; Regression: cross-kind gradient href preserves own geometry and radial child cx/cy defaults unset fx/fy to itself.
-  (def test-svg-grad-href-inheritance () -> bool
-    (let* ((svg-r-from-l
-             (cat "<svg width=\"20\" height=\"20\"><defs>"
-                  "<linearGradient id=\"lg\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\">"
-                  "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></linearGradient>"
-                  "<radialGradient id=\"rg\" href=\"#lg\"/></defs>"
-                  "<rect width=\"20\" height=\"20\" fill=\"url(#rg)\"/></svg>"))
-           (svg-r-direct
-             (cat "<svg width=\"20\" height=\"20\"><defs>"
-                  "<radialGradient id=\"rg\">"
-                  "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></radialGradient></defs>"
-                  "<rect width=\"20\" height=\"20\" fill=\"url(#rg)\"/></svg>"))
-           (svg-l-from-r
-             (cat "<svg width=\"20\" height=\"20\"><defs>"
-                  "<radialGradient id=\"rg\" cx=\"0.5\" cy=\"0.5\" r=\"0.5\">"
-                  "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></radialGradient>"
-                  "<linearGradient id=\"lg\" href=\"#rg\"/></defs>"
-                  "<rect width=\"20\" height=\"20\" fill=\"url(#lg)\"/></svg>"))
-           (svg-l-direct
-             (cat "<svg width=\"20\" height=\"20\"><defs>"
-                  "<linearGradient id=\"lg\">"
-                  "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></linearGradient></defs>"
-                  "<rect width=\"20\" height=\"20\" fill=\"url(#lg)\"/></svg>"))
-           (svg-r-child-cx
-             (cat "<svg width=\"20\" height=\"20\"><defs>"
-                  "<radialGradient id=\"rp\" cx=\"0.8\" cy=\"0.8\" r=\"0.4\">"
-                  "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></radialGradient>"
-                  "<radialGradient id=\"rc\" cx=\"0.2\" cy=\"0.2\" href=\"#rp\"/></defs>"
-                  "<rect width=\"20\" height=\"20\" fill=\"url(#rc)\"/></svg>"))
-           (svg-r-child-direct
-             (cat "<svg width=\"20\" height=\"20\"><defs>"
-                  "<radialGradient id=\"rc\" cx=\"0.2\" cy=\"0.2\" r=\"0.4\">"
-                  "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></radialGradient></defs>"
-                  "<rect width=\"20\" height=\"20\" fill=\"url(#rc)\"/></svg>"))
-           (cv-rl (ok-cv (svg/svg-render svg-r-from-l) "grad-rl"))
-           (cv-rd (ok-cv (svg/svg-render svg-r-direct) "grad-rd"))
-           (cv-lr (ok-cv (svg/svg-render svg-l-from-r) "grad-lr"))
-           (cv-ld (ok-cv (svg/svg-render svg-l-direct) "grad-ld"))
-           (cv-rc (ok-cv (svg/svg-render svg-r-child-cx) "grad-rc"))
-           (cv-rcd (ok-cv (svg/svg-render svg-r-child-direct) "grad-rcd")))
-      (assert! (equal (canvas-sha256-hex cv-rl) (canvas-sha256-hex cv-rd))
-               "radialGradient href=#linearGradient keeps default radial center")
-      (assert! (equal (canvas-sha256-hex cv-lr) (canvas-sha256-hex cv-ld))
-               "linearGradient href=#radialGradient keeps default linear x1/y1")
-      (assert! (equal (canvas-sha256-hex cv-rc) (canvas-sha256-hex cv-rcd))
-               "radialGradient child overriding cx/cy defaults unset fx/fy to child center")))
+  ;; Forwards the cross-kind gradient href checks.
+  (def test-svg-grad-href-inheritance () -> bool (href/test-svg-grad-href-inheritance))
 
-  ;; Regression: SVG opacity accepts CSS percentages, rejects trailing junk, and stroke-dashoffset honors length units.
-  (def test-svg-opacity-and-f64-strict () -> bool
-    (let* ((svg-pct "<svg width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"#ff0000\" fill-opacity=\"50%\"/></svg>")
-           (svg-bad "<svg width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"#ff0000\" opacity=\"0.2px\"/></svg>")
-           (svg-stop-pct
-             (cat "<svg width=\"10\" height=\"10\"><defs><linearGradient id=\"g\">"
-                  "<stop offset=\"0\" stop-color=\"#ff0000\" stop-opacity=\"50%\"/>"
-                  "<stop offset=\"1\" stop-color=\"#ff0000\" stop-opacity=\"50%\"/>"
-                  "</linearGradient></defs><rect width=\"10\" height=\"10\" fill=\"url(#g)\"/></svg>"))
-           (svg-doff-pct
-             (cat "<svg width=\"20\" height=\"10\" viewBox=\"0 0 20 10\">"
-                  "<line x1=\"0\" y1=\"5\" x2=\"20\" y2=\"5\" stroke=\"#00ff00\" stroke-width=\"4\" "
-                  "stroke-dasharray=\"10 10\" stroke-dashoffset=\"10px\"/></svg>"))
-           (svg-so-pct "<svg width=\"10\" height=\"10\"><line x1=\"0\" y1=\"5\" x2=\"10\" y2=\"5\" stroke=\"#ff0000\" stroke-width=\"10\" stroke-opacity=\"50%\"/></svg>")
-           (svg-doff-in
-             (cat "<svg width=\"20\" height=\"10\" viewBox=\"0 0 20 10\">"
-                  "<line x1=\"0\" y1=\"5\" x2=\"20\" y2=\"5\" stroke=\"#00ff00\" stroke-width=\"4\" "
-                  "stroke-dasharray=\"96 96\" stroke-dashoffset=\"1in\"/></svg>"))
-           (cv-pct (ok-cv (svg/svg-render svg-pct) "op-pct"))
-           (cv-bad (ok-cv (svg/svg-render svg-bad) "op-bad"))
-           (cv-stop (ok-cv (svg/svg-render svg-stop-pct) "op-stop-pct"))
-           (cv-so (ok-cv (svg/svg-render svg-so-pct) "op-so-pct"))
-           (cv-dp (ok-cv (svg/svg-render svg-doff-pct) "doff-px"))
-           (cv-di (ok-cv (svg/svg-render svg-doff-in) "doff-in"))
-           (ap (r/color-a (r/canvas-pixel-at cv-pct 5 5)))
-           (ab (r/color-a (r/canvas-pixel-at cv-bad 5 5)))
-           (as (r/color-a (r/canvas-pixel-at cv-stop 5 5)))
-           (aso (r/color-a (r/canvas-pixel-at cv-so 5 5)))
-           (gp (r/color-g (r/canvas-pixel-at cv-dp 5 5)))
-           (gi (r/color-g (r/canvas-pixel-at cv-di 5 5))))
-      (assert! (and (fx>= ap 126) (fx<= ap 129)) "fill-opacity=50% renders ~50% alpha, not clamped 100%")
-      (assert! (fx= ab 255) "invalid opacity=0.2px falls back to default 1.0")
-      (assert! (and (fx>= as 126) (fx<= as 129)) "stop-opacity=50% renders ~50% alpha")
-      (assert! (and (fx>= aso 126) (fx<= aso 129)) "stroke-opacity=50% renders ~50% alpha")
-      (assert! (fx= gp 0) "stroke-dashoffset=10px shifts first 10px into gap")
-      (assert! (fx= gi 0) "stroke-dashoffset=1in resolves 96px unit and shifts into gap")
-      (assert! (f64= (sp/svg-parse-f64-default "0.5px" 1.0) 1.0) "svg-parse-f64-default rejects trailing unit")
-      (assert! (f64= (sp/svg-parse-f64-default "  0.25  " 1.0) 0.25) "svg-parse-f64-default accepts trimmed float")))
+  ;; Forwards the opacity, dash offset and strict number checks.
+  (def test-svg-opacity-and-f64-strict () -> bool (opacity/test-svg-opacity-and-f64-strict))
 
-  ;; Regressions for exact decimal parsing, scale-invariant mat-invert, stroke-path overflow, and extreme linear gradients.
-  (def test-math-stroke-grad-regress () -> bool
-    (let* ((chk-dec (lambda ((s str)) -> bool
-                      (bind (ok v np) (m/parse-f64-scan s 0 (len s))
-                        (and ok (fx= np (len s)) (u64= (f64->bits v) (f64->bits (f64 s)))))))
-           (i1 (m/mat-invert (m/mat-scale 1.0e-10 1.0e-10)))
-           (i2 (m/mat-invert (m/mat-scale 1.0e200 1.0e200)))
-           (i3 (m/mat-invert (m/make-matrix 1.0e200 0.0 0.0 1.0e200 1.0e200 1.0e200)))
-           (i4 (m/mat-invert (m/make-matrix 1.0e100 0.0 0.0 1.0e100 1.0e250 0.0)))
-           (is (m/mat-invert (m/make-matrix 1.0 0.0 0.0 1.0e-20 0.0 0.0)))
-           (st-res (r/stroke-path (r/path-line (r/path-empty) -1.0e308 0.0 1.0e308 0.0)
-                                  (r/stroke-style 4.0 'round 'miter 4.0 nil 0.0)
-                                  (r/raster-default-limits)))
-           (st-dash-res (r/stroke-path (r/path-line (r/path-empty) 1.2e308 0.0 1.2e308 1.0e300)
-                                       (r/stroke-style 1.6e308 'butt 'miter 4.0 (list 1.0e300 1.0e300) 0.0)
-                                       (r/raster-default-limits)))
-           (stops (list (r/grad-stop 0.0 (r/rgb 0 0 0)) (r/grad-stop 1.0 (r/rgb 255 0 0))))
-           (cv0 (ok-cv (r/canvas-new 10 10) "lin-ext-cv"))
-           (cv1 (ok-cv (r/canvas-fill-path cv0 (r/path-rect (r/path-empty) 0.0 0.0 10.0 10.0) 'nonzero
-                                           (r/paint-linear -1.0e200 0.0 1.0e200 0.0 stops 'pad)) "lin-ext-fill"))
-           (lr (r/color-r (r/canvas-pixel-at cv1 5 5)))
-           (cv2 (ok-cv (r/canvas-fill-path cv0 (r/path-rect (r/path-empty) 0.0 0.0 10.0 10.0) 'nonzero
-                                           (r/paint-linear 0.0 0.0 1.0e-12 0.0 stops 'repeat)) "lin-tiny-fill"))
-           (cv3 (ok-cv (r/canvas-fill-path cv0 (r/path-rect (r/path-empty) 0.0 0.0 10.0 10.0) 'nonzero
-                                           (r/paint-linear 0.0 0.0 9.0e-10 0.0 stops 'repeat)) "lin-band-fill")))
-      (assert! (and (funcall chk-dec "0.3") (funcall chk-dec "0.6") (funcall chk-dec "0.7")
-                    (funcall chk-dec "1.2") (funcall chk-dec "2.3") (funcall chk-dec "-0.3")
-                    (funcall chk-dec "-0.0") (funcall chk-dec "-0")
-                    (funcall chk-dec "12.3456789012") (funcall chk-dec "19.99") (funcall chk-dec "1.15"))
-               "parse-f64-scan matches exact IEEE-754 rounding and -0.0 sign without double-rounding error")
-      (assert! (and (not (null i1)) (f64< (m/f64-abs (f64- (m/matrix-a i1) 1.0e10)) 1.0e-4))
-               "mat-invert inverts scale(1e-10)")
-      (assert! (and (not (null i2)) (f64< (m/f64-abs (f64- (m/matrix-a i2) 1.0e-200)) 1.0e-214))
-               "mat-invert inverts scale(1e200)")
-      (assert! (and (not (null i3)) (f64< (m/f64-abs (f64+ (m/matrix-e i3) 1.0)) 1.0e-12))
-               "mat-invert inverts scale(1e200)+translate(1e200)")
-      (assert! (and (not (null i4)) (f64< (m/f64-abs (f64+ (m/matrix-e i4) 1.0e150)) 1.0e136))
-               "mat-invert avoids d*e overflow on scale(1e100)+translate(1e250)")
-      (assert! (null is) "mat-invert still rejects ill-conditioned singular matrix")
-      (assert! (res/err-p st-res) "stroke-path rejects extreme-coordinate NaN overflow cleanly")
-      (assert! (match st-dash-res ((res/Err e) (equal e "raster: stroke coordinate overflow")) (_ nil))
-               "dashed stroke-path rejects coordinate overflow cleanly")
-      (assert! (and (fx>= lr 126) (fx<= lr 129)) "extreme linear gradient [-1e200, 1e200] renders midpoint at x=5")
-      (assert! (and (fx= (r/color-r (r/canvas-pixel-at cv2 0 5)) 255)
-                    (fx= (r/color-r (r/canvas-pixel-at cv2 5 5)) 255)
-                    (fx= (r/color-r (r/canvas-pixel-at cv2 9 5)) 255)
-                    (fx= (r/color-r (r/canvas-pixel-at cv3 0 5)) 255)
-                    (fx= (r/color-r (r/canvas-pixel-at cv3 5 5)) 255)
-                    (fx= (r/color-r (r/canvas-pixel-at cv3 9 5)) 255))
-               "tiny linear gradients (2e-15..1e-9) paint solid last stop instead of repeat noise")))
+  ;; Forwards the decimal scan, matrix, stroke and gradient range checks.
+  (def test-math-stroke-grad-regress () -> bool (stroke/test-math-stroke-grad-regress))
 
-  ;; Sum odd powers through degree 25. For |z| < 0.2 the tail is below 5e-21.
-  (def- atan-series ((z2 f64) (p f64) (k i64) (acc f64)) -> f64
-    (if (fx> k 25)
-      acc
-      (atan-series z2 (f64* p z2) (fx+ k 2) (f64+ acc (f64/ p (f64 k))))))
-
-  ;; Halve the angle without using the production pi/6 reduction.
-  (def- atan-half ((x f64)) -> f64
-    (f64/ x (f64+ 1.0 (f64sqrt (f64+ 1.0 (f64* x x))))))
-
-  ;; Three halvings bring even the widest test angle below atan(0.2).
-  (def- atan-ref ((x f64)) -> f64
-    (let ((z (atan-half (atan-half (atan-half x)))))
-      (f64* 8.0 (atan-series (f64* (f64- 0.0 z) z) z 1 0.0))))
-
-  ;; Check both signs and both sides of the reciprocal reduction.
-  (def- atan-grid? ((i i64) (step f64)) -> bool
-    (if (fx> i 2000)
-      t
-      (let ((x (f64* (f64 i) step)))
-        (and (near? (m/f64-atan x) (atan-ref x) 1.0e-14)
-             (atan-grid? (fx+ i 1) step)))))
-
-  ;; Diagonals reach the largest reduced argument in every quadrant.
-  (def test-atan-accuracy () -> bool
-    (assert! (atan-grid? -2000 0.0005) "atan on [-1, 1]")
-    (assert! (atan-grid? -2000 0.025) "atan on [-50, 50]")
-    ;; At z = tan(pi/12), z^23/23 - z^25/25 bounds the excess from below.
-    ;; Adding z^27/27 bounds it from above. Allow for rounding of z and pi/12.
-    (let ((excess (f64- (m/f64-atan 0.2679491924311227) 0.2617993877991494)))
-      (assert! (near? excess 2.85e-15 1.5e-16) "atan series at tan(pi/12)"))
-    (assert! (near? (m/f64-atan2 1.0 1.0) 0.7853981633974483 1.0e-14) "atan2 NE")
-    (assert! (near? (m/f64-atan2 -1.0 1.0) -0.7853981633974483 1.0e-14) "atan2 SE")
-    (assert! (near? (m/f64-atan2 1.0 -1.0) 2.356194490192345 1.0e-14) "atan2 NW")
-    (assert! (near? (m/f64-atan2 -1.0 -1.0) -2.356194490192345 1.0e-14) "atan2 SW")))
+  ;; Forwards the arctangent sweeps and quadrant pins.
+  (def test-atan-accuracy () -> bool (atan/test-atan-accuracy)))

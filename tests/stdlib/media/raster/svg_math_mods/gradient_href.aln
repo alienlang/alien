@@ -1,0 +1,55 @@
+;;; tests/stdlib/media/raster/svg_math_mods/gradient_href.aln -- SVG gradient href inheritance between linear and radial kinds.
+
+(module raster.svg_math_mods.gradient_href
+  (export test-svg-grad-href-inheritance)
+  (import svg :as svg)
+  (import media_stdlib_helpers :only (assert!))
+  (import raster.common :only (ok-cv canvas-sha256-hex))
+
+  ;; Regression: cross-kind gradient href preserves own geometry and radial child cx/cy defaults unset fx/fy to itself.
+  (def test-svg-grad-href-inheritance () -> bool
+    (let* ((svg-r-from-l
+             (cat "<svg width=\"20\" height=\"20\"><defs>"
+                  "<linearGradient id=\"lg\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\">"
+                  "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></linearGradient>"
+                  "<radialGradient id=\"rg\" href=\"#lg\"/></defs>"
+                  "<rect width=\"20\" height=\"20\" fill=\"url(#rg)\"/></svg>"))
+           (svg-r-direct
+             (cat "<svg width=\"20\" height=\"20\"><defs>"
+                  "<radialGradient id=\"rg\">"
+                  "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></radialGradient></defs>"
+                  "<rect width=\"20\" height=\"20\" fill=\"url(#rg)\"/></svg>"))
+           (svg-l-from-r
+             (cat "<svg width=\"20\" height=\"20\"><defs>"
+                  "<radialGradient id=\"rg\" cx=\"0.5\" cy=\"0.5\" r=\"0.5\">"
+                  "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></radialGradient>"
+                  "<linearGradient id=\"lg\" href=\"#rg\"/></defs>"
+                  "<rect width=\"20\" height=\"20\" fill=\"url(#lg)\"/></svg>"))
+           (svg-l-direct
+             (cat "<svg width=\"20\" height=\"20\"><defs>"
+                  "<linearGradient id=\"lg\">"
+                  "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></linearGradient></defs>"
+                  "<rect width=\"20\" height=\"20\" fill=\"url(#lg)\"/></svg>"))
+           (svg-r-child-cx
+             (cat "<svg width=\"20\" height=\"20\"><defs>"
+                  "<radialGradient id=\"rp\" cx=\"0.8\" cy=\"0.8\" r=\"0.4\">"
+                  "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></radialGradient>"
+                  "<radialGradient id=\"rc\" cx=\"0.2\" cy=\"0.2\" href=\"#rp\"/></defs>"
+                  "<rect width=\"20\" height=\"20\" fill=\"url(#rc)\"/></svg>"))
+           (svg-r-child-direct
+             (cat "<svg width=\"20\" height=\"20\"><defs>"
+                  "<radialGradient id=\"rc\" cx=\"0.2\" cy=\"0.2\" r=\"0.4\">"
+                  "<stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></radialGradient></defs>"
+                  "<rect width=\"20\" height=\"20\" fill=\"url(#rc)\"/></svg>"))
+           (cv-rl (ok-cv (svg/svg-render svg-r-from-l) "grad-rl"))
+           (cv-rd (ok-cv (svg/svg-render svg-r-direct) "grad-rd"))
+           (cv-lr (ok-cv (svg/svg-render svg-l-from-r) "grad-lr"))
+           (cv-ld (ok-cv (svg/svg-render svg-l-direct) "grad-ld"))
+           (cv-rc (ok-cv (svg/svg-render svg-r-child-cx) "grad-rc"))
+           (cv-rcd (ok-cv (svg/svg-render svg-r-child-direct) "grad-rcd")))
+      (assert! (equal (canvas-sha256-hex cv-rl) (canvas-sha256-hex cv-rd))
+               "radialGradient href=#linearGradient keeps default radial center")
+      (assert! (equal (canvas-sha256-hex cv-lr) (canvas-sha256-hex cv-ld))
+               "linearGradient href=#radialGradient keeps default linear x1/y1")
+      (assert! (equal (canvas-sha256-hex cv-rc) (canvas-sha256-hex cv-rcd))
+               "radialGradient child overriding cx/cy defaults unset fx/fy to child center"))))

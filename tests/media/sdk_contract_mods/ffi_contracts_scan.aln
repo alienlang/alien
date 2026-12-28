@@ -1,0 +1,98 @@
+;;; tests/media/sdk_contract_mods/ffi_contracts_scan.aln -- Source scanner for amm_* export-c forms and their :on-error sentinels.
+
+(module sdk_contract_mods.ffi_contracts_scan
+  (import sdk_contract_mods.common :only (chk))
+  (export test-ffi-on-error-contracts)
+
+  ;; Skips ASCII whitespace and ; line comments in src starting at i.
+  (def- skip-ws-cmt ((src str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte src i)))
+        (cond
+          ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws-cmt src (fx+ i 1) n))
+          ((fx= b 59)
+           (let ((nl (bytes-find-byte-in src i n 10)))
+             (if (fx< nl 0) n (skip-ws-cmt src (fx+ nl 1) n))))
+          (t i)))))
+
+  ;; Advances past a double-quoted string starting after opening quote; returns index after closing quote or n.
+  (def- skip-quoted ((src str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte src i)))
+        (cond
+          ((fx= b 34) (fx+ i 1))
+          ((fx= b 92) (skip-quoted src (fx+ i 2) n))
+          (t (skip-quoted src (fx+ i 1) n))))))
+
+  ;; Finds the index right after the closing ) balancing an opening ( at depth=1, skipping strings and ; comments.
+  (def- find-form-end ((src str) (i i64) (n i64) (depth i64)) -> i64
+    (if (or (fx>= i n) (fx<= depth 0))
+      i
+      (let ((b (byte src i)))
+        (cond
+          ((fx= b 34) (find-form-end src (skip-quoted src (fx+ i 1) n) n depth))
+          ((fx= b 59)
+           (let ((nl (bytes-find-byte-in src i n 10)))
+             (if (fx< nl 0) n (find-form-end src (fx+ nl 1) n depth))))
+          ((fx= b 40) (find-form-end src (fx+ i 1) n (fx+ depth 1)))
+          ((fx= b 41) (find-form-end src (fx+ i 1) n (fx- depth 1)))
+          (t (find-form-end src (fx+ i 1) n depth))))))
+
+  ;; Advances past a non-whitespace, non-comment token in s[i..n).
+  (def- scan-tok-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 59))
+          i
+          (scan-tok-end s (fx+ i 1) n)))))
+
+  ;; Extracts all non-comment tokens from s[i..n) in order, skipping whitespace and ; line comments.
+  (def- tokenize-no-cmt ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let ((p (skip-ws-cmt s i n)))
+      (if (fx>= p n)
+        (reverse acc)
+        (let ((e (scan-tok-end s p n)))
+          (tokenize-no-cmt s e n (cons (sub s p e) acc))))))
+
+  ;; Scans top-level forms in src checking every (export-c "amm_..." ... -> i64 ...) :on-error contract.
+  (def- scan-ffi-exports ((rel str) (src str) (i i64) (n i64) (cnt i64) (errs (list str))) -> (values i64 (list str))
+    (let ((p (skip-ws-cmt src i n)))
+      (cond
+        ((fx>= p n) (values cnt errs))
+        ((not (fx= (byte src p) 40))
+         (scan-ffi-exports rel src (fx+ p 1) n cnt errs))
+        (t
+         (let ((end (find-form-end src (fx+ p 1) n 1)))
+           (if (not (and (fx<= (fx+ p 10) end) (string-eq-at src p "(export-c ")))
+             (scan-ffi-exports rel src end n cnt errs)
+             (let* ((q0 (skip-ws-cmt src (fx+ p 10) end))
+                    (q1 (if (and (fx< q0 end) (fx= (byte src q0) 34)) (skip-quoted src (fx+ q0 1) end) q0))
+                    (nm (if (fx> q1 (fx+ q0 1)) (sub src (fx+ q0 1) (fx- q1 1)) "")))
+               (if (not (and (fx>= (len nm) 4) (string-eq-at nm 0 "amm_")))
+                 (scan-ffi-exports rel src end n cnt errs)
+                 (let* ((form-s (sub src p (fx- end 1)))
+                        (arr (string-find form-s "-> i64" 0))
+                        (toks (if (fx>= arr 0) (tokenize-no-cmt form-s (fx+ arr 6) (len form-s) nil) (list "MISSING")))
+                        (want (cond
+                                ((or (equal nm "amm_profile_level") (equal nm "amm_wasm_last_error_len")) nil)
+                                ((equal nm "amm_wasm_last_error_copy") (list ":on-error" "-8"))
+                                (t (list ":on-error" "0")))))
+                   (scan-ffi-exports rel src end n (fx+ cnt 1)
+                                     (chk (equal toks want)
+                                          (cat rel ": " nm " bad :on-error tokens")
+                                          errs)))))))))))
+
+  ;; Checks all 4 lib/media_mods/media_ffi_*.aln files for exact 30 amm_* export-c declarations and :on-error sentinels.
+  (def test-ffi-on-error-contracts ((files (list str)) (cnt i64) (errs (list str))) -> (list str) !fs-ro
+    (if (null files)
+      (let ((cmt-src "(export-c \"amm_x\" f () -> i64 ; comment\n :on-error 0)\n"))
+        (bind (c-ok e-ok) (scan-ffi-exports "selftest" cmt-src 0 (len cmt-src) 0 nil)
+          (chk (and (fx= cnt 30) (fx= c-ok 1) (null e-ok))
+               (cat "expected 30 amm_* export-c declarations + comment self-test, got " (str cnt)) errs)))
+      (let* ((rel (car files))
+             (src (read-file rel)))
+        (bind (c1 e1) (scan-ffi-exports rel src 0 (len src) cnt errs)
+          (test-ffi-on-error-contracts (cdr files) c1 e1))))))
