@@ -17,6 +17,21 @@
     t
     (error (cat "FAIL [" name "]: got " (format-sexp got) ", expected " (format-sexp expected)))))
 
+;; Checks trim at the end of a VT/FF run and where scanning resumes on the next byte.
+(def- check-trim-vt-ff ()
+  (let* ((vt (bytes-byte 11))
+         (ff (bytes-byte 12))
+         (edge (cat (bytes-byte 14) "body"))
+         (nul (cat (bytes-byte 0) "body")))
+    (assert-eq "trim single VT" (s/trim vt) "")
+    (assert-eq "trim single FF" (s/trim ff) "")
+    (assert-eq "trim VT before body" (s/trim (cat vt "body")) "body")
+    (assert-eq "trim FF before body" (s/trim (cat ff "body")) "body")
+    (assert-eq "trim VT/LF/FF before body" (s/trim (cat vt "\n" ff "body")) "body")
+    (assert-eq "trim FF/CR/VT before body" (s/trim (cat ff "\r" vt "body")) "body")
+    (assert-eq "trim VT/FF preserves byte 14" (s/trim (cat vt ff edge)) edge)
+    (assert-eq "trim FF/VT preserves NUL" (s/trim (cat ff vt nul)) nul)))
+
 ;; Asserts an f64 value is NaN (not equal to itself).
 (def- assert-nan (name v)
   (if (and (f64p v) (not (f64= v v)))
@@ -140,6 +155,7 @@
          (_27 (assert-eq "digits-hi" (s/digits-p ":") nil))
          (_28 (assert-eq "trim" (s/trim "  \t hello \r\n ") "hello"))
          (_29 (assert-eq "trim-empty" (s/trim "   \t\n") ""))
+         (_vtff (check-trim-vt-ff))
          (_ws (let ((gap (cat "\t\r\n " (bytes-byte 11) (bytes-byte 12))))
                 (assert-eq "split all six whitespace bytes" (s/split-ws (cat gap "a" gap "b" gap)) '("a" "b"))
                 (assert-eq "trim all six whitespace bytes" (s/trim (cat gap "body" gap)) "body")))

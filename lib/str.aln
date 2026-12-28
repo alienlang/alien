@@ -219,6 +219,12 @@
 
   ;; ---- Trimming ----
 
+  ;; Advances over VT and FF before returning to the native whitespace scanner.
+  (def- skip-vt-ff ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx<= (fxand (fx- (byte s i) 11) 511) 1))
+      (skip-vt-ff s (fx+ i 1) n)
+      i))
+
   ;; Advances past ASCII whitespace with an inline 1-byte fast reject before SIMD bytes-skip-ws.
   (def- trim-left-idx ((s str) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (not (ws-byte-p (byte s i))))
@@ -226,7 +232,7 @@
       (let ((j (bytes-skip-ws s i)))
         (if (and (fx< j n)
                  (let ((b (byte s j))) (or (fx= b 11) (fx= b 12))))
-          (trim-left-idx s (fx+ j 1) n)
+          (trim-left-idx s (skip-vt-ff s (fx+ j 1) n) n)
           j))))
 
   ;; Scalar trailing-whitespace scan over s[lo..hi).
