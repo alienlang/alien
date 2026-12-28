@@ -772,31 +772,9 @@
   (def json-diff-ops ((a jp/JVal) (b jp/JVal)) -> (res/Result (list jp/JPatchOp) str)
     (res/Ok (sdiff a b "" 0 0 nil)))
 
-  ;; Encodes a forward-order op list directly into a JArr vector (zero reverse list allocation).
-  (def- ops-fwd-to-jval ((ops (list jp/JPatchOp))) -> jp/JVal
-    (let ((n (length ops)))
-      (if (fx= n 0)
-        (jp/JArr (vec))
-        (jp/JArr (ops-fwd-fill ops 0 (vec-make n (jp/JNull)) (jp/JStr "add") (jp/JStr "remove") (jp/JStr "replace"))))))
-
-  ;; Writes forward-order ops into affine dst[i..n-1] reusing shared op-name JStr constants.
-  ;; @opt-hot
-  (def- ops-fwd-fill ((ops (list jp/JPatchOp)) (i i64) (dst (!vec jp/JVal))
-                      (ja jp/JVal) (jr jp/JVal) (jp0 jp/JVal)) -> (vec jp/JVal)
-    (if (null ops)
-      (let ((done dst)) done)
-      (let ((obj (jp/JObj (match (car ops)
-                            ((jp/PAdd p v) (map "op" ja "path" (jp/JStr p) "value" v))
-                            ((jp/PRemove p) (map "op" jr "path" (jp/JStr p)))
-                            ((jp/PReplace p v) (map "op" jp0 "path" (jp/JStr p) "value" v))
-                            ((jp/PMove f p) (map "op" (jp/JStr "move") "from" (jp/JStr f) "path" (jp/JStr p)))
-                            ((jp/PCopy f p) (map "op" (jp/JStr "copy") "from" (jp/JStr f) "path" (jp/JStr p)))
-                            ((jp/PTest p v) (map "op" (jp/JStr "test") "path" (jp/JStr p) "value" v))))))
-        (ops-fwd-fill (cdr ops) (fx+ i 1) (put dst i obj) ja jr jp0))))
-
   ;; Computes the patch document turning a into b in time linear in their sizes; applying it to a reproduces b exactly (integer versus float and the sign of zero included).
   (def json-diff ((a jp/JVal) (b jp/JVal)) -> (res/Result jp/JVal str)
-    (res/Ok (ops-fwd-to-jval (sdiff a b "" 0 0 nil))))
+    (res/Ok (jp/jpatch-to-jval (sdiff a b "" 0 0 nil))))
 
   ;; Typed operations of a minimal edit script: a longest-common-subsequence diff of arrays with moves for renamed or relocated values (jsonpath's diff; more work than json-diff-ops, shorter patches for reordered arrays).
   (def json-diff-lcs-ops ((a jp/JVal) (b jp/JVal)) -> (res/Result (list jp/JPatchOp) str)
