@@ -19,7 +19,7 @@
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
   (import audio_rt.fft_common :as rfft)
-  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x v-x ty-x stmts onto b-when let-f let-v let-i let-t set-v st-f st-v st-i
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x v-x ty-x stmts onto b-when let-f let-v let-i let-t set-v st-f st-v st-i
     out for splice))
   (import ml.math_pure :as mp)
 

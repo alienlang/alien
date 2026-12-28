@@ -14,7 +14,7 @@
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.fft_common :as fc)
-  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x ty-x stmts onto let-f let-v let-i let-m let-t set-f set-v st-f
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x ty-x stmts onto let-f let-v let-i let-m let-t set-f set-v st-f
     out for stmt))
   (import audio_rt.sched :as sc)
   (import audio_rt.graph :as gr)
