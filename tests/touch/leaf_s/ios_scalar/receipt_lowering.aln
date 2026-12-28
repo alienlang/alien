@@ -1,0 +1,43 @@
+;;; Lower the receipt loop from UIKit into the hosted test adapter. Reject any syntax not covered here.
+(module ios_scalar.receipt_lowering
+  (import str :as s)
+  (import ios_leaf_s_common :only (c-fn-body))
+  (export lower-receipt)
+
+  ;; These productions cover the platform boundary, branches and queue hop of the extracted function.
+  ;; No segment is copied through as executable text: a changed source production fails the build.
+  (def- productions () -> (list (tuple str str))
+    (list
+      (vec "static void deliverReceipt(AMUIKitViewController *vc, int kind, uint32_t eid, uint32_t epoch, int32_t status, NSData *data, uint16_t len, int flags, unsigned retries) { AmIosHost *h = vc.alienHost;"
+           "(def deliver ((r int) (h int) (kind i64) (eid i64) (ep i64) (status i64) (data int) (n i64) (flags i64) (retries i64)) -> i64 !ffi\n")
+      (vec "while (h && epoch == am_app_committed_code_epoch(am_ios_host_app(h))) { int rc;"
+           "(if (and (> h 0) (= ep (host/epoch r h)))\n  (let ((rc\n")
+      (vec "if (!flags && kind == AM_EV_EFFECT_RESULT) rc = am_ios_host_send_effect_result(h, eid, status, epoch, data.bytes, len, 0); else {"
+           "    (if (and (= flags 0) (= kind 9)) (host/send r h eid status ep data n 0)\n")
+      (vec "uint8_t ev[AM_AMEV_HDR_SIZE + AM_AMEV_REC_HDR_SIZE]; int64_t hdr[] = {flags, am_ios_host_view_epoch(h), am_ios_host_frame_seq(h), 1}; int64_t rec[] = {kind, 0, 0, 0, 0, eid, 0, epoch, 0, 0}; if (am_ios_s_amev_write(ev, sizeof ev, NULL, 0, hdr, rec) != sizeof ev) return; rc = am_ios_host_step_raw(h, ev, sizeof ev); }"
+           "      (if (= (host/event r h flags kind eid ep) 64) (host/raw r h (ffi-ptr-add r 128) 64) nil))))\n")
+      (vec "if (rc == AM_ERR_BUSY) { __weak AMUIKitViewController *owner = vc; if (retries) dispatch_async(dispatch_get_main_queue(), ^{ deliverReceipt(owner, kind, eid, epoch, status, data, len, flags, retries - 1); }); return; }"
+           "    (cond ((null rc) 0) ((= rc -21) (if (> retries 0) (host/enqueue r h kind eid ep status data n flags (- retries 1)) 0))\n")
+      (vec "if (rc == AM_OK || flags) { [vc dispatchCommittedEffects]; return; }"
+           "          ((or (= rc 0) (not (= flags 0))) (host/drain r))\n")
+      (vec "flags = AM_EV_FLAG_QUARANTINE_ASYNC; }"
+           "          (t (deliver r h kind eid ep status data n 2 retries)))) 0))\n")))
+
+  ;; Consume each production in order after normalizing indentation, and reject unused input.
+  (def- lower ((text str) (rules (list (tuple str str))) (acc (list str))) -> str
+    (if (null rules)
+      (if (equal text "") (s/join-nonempty (reverse acc) "") (error "Unlowered UIKit receipt source"))
+      (let* ((rule (car rules)) (prefix (at rule 0)))
+        (if (s/starts-with text prefix)
+          (lower (s/trim (sub text (len prefix) (len text))) (cdr rules) (cons (at rule 1) acc))
+          (error (cat "Unsupported UIKit receipt source at: " prefix))))))
+
+  ;; Strip indentation before matching productions that span multiple source lines.
+  (def- strip-lines ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (strip-lines (cdr xs) (cons (s/trim (car xs)) acc))))
+
+  ;; Read the complete shipped function, not a checked-in copy of the turn loop.
+  (def lower-receipt ((host str)) -> str
+    (let ((src (s/join-nonempty (strip-lines (s/split-lines (c-fn-body host "static void deliverReceipt(")) nil) " ")))
+      (cat "(module ios_receipt_loop\n(import ios_receipt_host :as host)\n(export deliver)\n"
+           (lower src (productions) nil) ")\n"))))

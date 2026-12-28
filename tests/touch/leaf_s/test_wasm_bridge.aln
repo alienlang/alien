@@ -46,7 +46,7 @@
 
 ;; Use the production builder for untouched and mutated sources.
 (def- build-one ((web str) (out str) (mode str)) -> (tuple i64 str str) !exec
-  (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" (cat web "/build_wasm.aln")
+  (sh/exec-cmd (list "build/alien-run" "--no-cache" "--lib-dir" "lib" (cat web "/build_wasm.aln")
                     (if (equal mode "aot") "--aot-core" (cat "--" mode)) "--out-dir" out) ""))
 
 ;; Only an explicit missing-tool exit from the builder can skip the runtime test.
@@ -68,7 +68,7 @@
       (cat "(caps log)\n(def init () -> i64 0)\n"
            "(def update ((s i64) (ev Event)) (cons s (vec (make-effect 2 \"wire log\"))))\n"
            "(def view ((s i64)) (v-spacer 1 (default-style)))\n"))
-    (command (list "build/alien" "--lib-dir" "lib" "--file" "examples/touch/emit_bytecode.aln" "--bin" emit))
+    (command (list "build/alien" "--no-macro-cache" "--lib-dir" "lib" "--file" "examples/touch/emit_bytecode.aln" "--bin" emit))
     (command (list emit "examples/touch/counter.aln" counter))
     (command (list emit src effects))
     (list counter effects)))
@@ -112,19 +112,18 @@
     (vec "swapped AOT capability and row values" "aot" 3 "(int64_t)cap, (int64_t)rrow"
          "(int64_t)rrow, (int64_t)cap")))
 
-;; Prefix all staged filenames with the original source directory.
+;; Prefix the staged source names for one copy command.
 (def- source-paths ((dir str) (names (vec str)) (i i64)) -> (list str)
-  (if (= i (len names)) nil
-    (cons (cat dir (at names i)) (source-paths dir names (+ i 1)))))
+  (if (= i (len names)) nil (cons (cat dir (at names i)) (source-paths dir names (+ i 1)))))
 
-;; Use a private miniature source tree for mutants, sharing the unchanged core and driver by symlink.
-(def- mutation-tree ((root str) (dir str)) -> str (!exec !fs)
-  (let ((web (cat dir "/ext/touch/web")) (original (cat root "/ext/touch/web/")))
+;; Stage only the files that faults can affect; share the rest by symlink.
+(def- mutation-tree ((root str) (dir str)) -> str !exec
+  (let ((web (cat dir "/ext/touch/web")))
     (command (list "mkdir" "-p" web (cat dir "/lib")))
     (command (list "ln" "-s" (cat root "/ext/touch/core") (cat dir "/ext/touch/core")))
     (command (list "ln" "-s" (cat root "/lib/touch") (cat dir "/lib/touch")))
     (command (list "ln" "-s" (cat root "/build") (cat dir "/build")))
-    (command (append (cons "cp" (source-paths original (sources) 0)) (list web)))
+    (command (append (cons "cp" (source-paths (cat root "/ext/touch/web/") (sources) 0)) (list web)))
     web))
 
 ;; Count a fault only when a verified, linkable mutant fails a parity assertion with the reserved exit code.
@@ -148,7 +147,7 @@
           (progn (print (cat "[OK] mutation detected: " (at m 0))) 0)
           (error (cat "Mutation was not detected by parity checks " (at m 0))))))))
 
-;; Reuse the private tree sequentially to keep compilation and memory bounded.
+;; Replay faults serially in the private tree so no two builds can see each other's edits.
 (def- plant-all ((path str) (out str) (normal str) (node str) (bc (list str)) (ms (list (tuple str str i64 str str))))
   -> i64 (!fs !fs-ro !io !exec)
   (if (null ms) 0

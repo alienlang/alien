@@ -1,31 +1,10 @@
 ;;; The ELF64 symbol audit, the 8-target -O2 and -Os runs and the AArch64 x18/x28 disassembly check
-;;; for the JNI leaf. The protocol mutants reuse the little-endian readers and the leaf names here.
+;;; for the JNI leaf.
 (module jni_cases.object_audit
   (import sh :as sh)
   (import str :as s)
-  (import jni_cases.support :only (find-tool))
-  (export rd-u16 rd-u32 rd-u64 expected-jni-leaf-names run-target-specs audit-a64-disasm)
-
-  ;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
-  (def rd-u16 ((bs str) (off i64)) -> i64
-    (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
-
-  ;; Read little-endian unsigned 32-bit integer from byte string `bs` at offset `off`.
-  (def rd-u32 ((bs str) (off i64)) -> i64
-    (fxor (rd-u16 bs off) (fxshl (rd-u16 bs (fx+ off 2)) 16)))
-
-  ;; Read little-endian unsigned 64-bit integer from `bs` at `off`; fail closed (-1) if bits 60..63 are set.
-  (def rd-u64 ((bs str) (off i64)) -> i64
-    (let ((hi (rd-u32 bs (fx+ off 4))))
-      (if (fx> hi 268435455) -1 (fxor (rd-u32 bs off) (fxshl hi 32)))))
-
-  ;; Advance index `p` in `bs` until NUL byte or `lim`.
-  (def- cstr-end ((bs str) (p i64) (lim i64)) -> i64
-    (if (or (fx>= p lim) (fx= (byte bs p) 0)) p (cstr-end bs (fx+ p 1) lim)))
-
-  ;; Extract NUL-terminated ASCII string from `bs` starting at `off` bounded by `lim`.
-  (def- cstr-at ((bs str) (off i64) (lim i64)) -> str
-    (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
+  (import leaf_obj_audit :as oa)
+  (export expected-jni-leaf-names run-target-specs audit-a64-disasm)
 
   ;; Canonical list of the expected `am_jni_s_*` Typed Alien-S leaf symbols.
   (def expected-jni-leaf-names () -> (list str)
@@ -34,85 +13,12 @@
           "am_jni_s_pack_receipts" "am_jni_s_anim_op" "am_jni_s_pack_v2"
           "am_jni_s_sticky_op" "am_jni_s_protocol"))
 
-  ;; Map `nm` to its index in `names`, or -1 if unexpected.
-  (def- jni-leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
-    (cond
-      ((null names) -1)
-      ((equal nm (car names)) idx)
-      (t (jni-leaf-bit nm (cdr names) (fx+ idx 1)))))
-
-  ;; Mark `nm` in the `seen` mask; returns -1 on unexpected or duplicate leaf symbol.
-  (def- mark-jni-leaf-sym ((nm str) (seen i64)) -> i64
-    (let ((b (jni-leaf-bit nm (expected-jni-leaf-names) 0)))
-      (if (fx< b 0)
-        -1
-        (let ((bit (fxshl 1 b)))
-          (if (not (fx= (fxand seen bit) 0)) -1 (fxor seen bit))))))
-
-  ;; Walk SHT_SYMTAB entries: reject undefined symbols and require hidden global leaf functions.
-  (def- scan-elf-syms ((bs str) (symoff i64) (entsz i64) (nsyms i64) (stroff i64) (strend i64) (i i64) (seen i64)) -> i64
-    (if (fx>= i nsyms)
-      seen
-      (let* ((e (fx+ symoff (fx* i entsz)))
-             (st-name (rd-u32 bs e))
-             (st-info (byte bs (fx+ e 4)))
-             (st-other (byte bs (fx+ e 5)))
-             (st-shndx (rd-u16 bs (fx+ e 6))))
-        (if (fx= st-shndx 0)
-          -1
-          (let ((nm (cstr-at bs (fx+ stroff st-name) strend)))
-            (if (s/starts-with nm "am_jni_s_")
-              (let ((nseen (if (and (fx= st-info 18) (fx= (fxand st-other 3) 2))
-                             (mark-jni-leaf-sym nm seen)
-                             -1)))
-                (if (fx< nseen 0) -1 (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen)))
-              (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen)))))))
-
-  ;; Locate SHT_SYMTAB and require exactly one STB_GLOBAL/STT_FUNC/STV_HIDDEN entry per expected leaf.
-  (def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> i64
-    (if (fx>= i shnum)
-      -1
-      (let* ((sh (fx+ shoff (fx* i shent)))
-             (shtype (rd-u32 bs (fx+ sh 4))))
-        (if (not (fx= shtype 2))
-          (audit-elf-symtab bs shoff shent shnum (fx+ i 1))
-          (let* ((symoff (rd-u64 bs (fx+ sh 24)))
-                 (symsz (rd-u64 bs (fx+ sh 32)))
-                 (stridx (rd-u32 bs (fx+ sh 40)))
-                 (entsz (rd-u64 bs (fx+ sh 56)))
-                 (blen (len bs)))
-            (if (or (fx< symoff 0) (fx< symsz 0) (fx< entsz 24) (fx>= stridx shnum)
-                    (fx> symoff blen) (fx> symsz (fx- blen symoff)))
-              -1
-              (let* ((str-sh (fx+ shoff (fx* stridx shent)))
-                     (stroff (rd-u64 bs (fx+ str-sh 24)))
-                     (strsz (rd-u64 bs (fx+ str-sh 32))))
-                (cond
-                  ((or (fx< stroff 0) (fx< strsz 0) (fx> stroff blen) (fx> strsz (fx- blen stroff))) -1)
-                  ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz) stroff (fx+ stroff strsz) 1 0)
-                        (fx- (fxshl 1 (len (expected-jni-leaf-names))) 1)) 0)
-                  (t -1)))))))))
-
-  ;; Verify ELF64 magic, e_machine, zero UND and the hidden leaf set (0=ok, 1=skip, -1=fail).
-  (def- verify-elf-obj ((obj str) (want-mach i64) (nm (? str))) -> i64 (!fs-ro !exec)
-    (let* ((bs (read-file obj))
-           (blen (len bs)))
-      (cond
-        ((fx< blen 64) -1)
-        ((not (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))) -1)
-        ((not (and (fx= (byte bs 4) 2) (fx= (byte bs 5) 1) (fx= (rd-u16 bs 16) 1) (fx= (rd-u16 bs 18) want-mach))) -1)
-        (t
-         (let ((shoff (rd-u64 bs 40))
-               (shent (rd-u16 bs 58))
-               (shnum (rd-u16 bs 60)))
-           (cond
-             ((or (fx< shoff 0) (fx< shent 64) (fx> shoff blen) (fx> (fx* shnum shent) (fx- blen shoff))
-                  (not (fx= (audit-elf-symtab bs shoff shent shnum 0) 0)))
-              -1)
-             ((null nm) 1)
-             (t
-              (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
-                (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1)))))))))
+  ;; Require shared ELF inspection, plus the independent nm check when available.
+  (def- verify-elf-obj ((obj str) (mach i64) (nm (? str))) -> i64 (!fs-ro !exec)
+    (cond ((< (oa/audit-elf (vec "am_jni_s_" (expected-jni-leaf-names)) (read-file obj) mach) 0) -1)
+          ((null nm) 1)
+          (t (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
+               (if (and (= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1)))))
 
   ;; Compile and verify each ELF64 target spec `(tgt extra e_machine)`; returns -1 on fail, else skip count.
   (def run-target-specs ((alien str) (src str) (wd str) (hdr str) (nm (? str))
@@ -134,42 +40,13 @@
                         (str (len (expected-jni-leaf-names))) " hidden)"))
             (run-target-specs alien src wd hdr nm (cdr xs) nil (fx+ skips vr)))))))
 
-  ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
-  (def- has-reg-token-p ((text str) (reg str) (pos i64)) -> bool
-    (let ((i (string-find text reg pos)))
-      (if (fx< i 0)
-        nil
-        (let* ((prev (if (fx> i 0) (byte text (fx- i 1)) 32))
-               (next-i (fx+ i (len reg)))
-               (nxt (if (fx< next-i (len text)) (byte text next-i) 32))
-               (is-alnum (lambda ((c i64)) -> bool
-                           (or (and (fx>= c 48) (fx<= c 57))
-                               (and (fx>= c 65) (fx<= c 90))
-                               (and (fx>= c 97) (fx<= c 122))
-                               (fx= c 95)))))
-          (if (and (not (is-alnum prev)) (not (is-alnum nxt)))
-            t
-            (has-reg-token-p text reg (fx+ i 1)))))))
-
-  ;; Probe an AArch64-capable disassembler on PATH.
-  (def- find-a64-objdump () -> (? str) !exec
-    (if-some (lo (find-tool "llvm-objdump"))
-      lo
-      (if-some (ao (find-tool "aarch64-linux-gnu-objdump"))
-        ao
-        (if-some (od (find-tool "objdump"))
-          (let ((ir (sh/exec-cmd (list od "--info") "")))
-            (if (and (fx= (at ir 0) 0) (s/contains (at ir 1) "aarch64")) od nil))
-          nil))))
-
   ;; Audit AArch64 disassembly for 0 x18/w18/x28/w28 register touches; returns 0 ok, 1 skip, -1 fail.
-  (def audit-a64-disasm ((wd str)) -> i64 (!io !exec)
-    (if-some (aod (find-a64-objdump))
+  (def audit-a64-disasm ((wd str)) -> i64 (!io !exec !fs-ro)
+    (if-some (aod (oa/find-a64-objdump))
       (let* ((ra (sh/exec-cmd (list aod "-d" (sh/path-join wd "am_jni_leaf_s_aarch64-linux.o")) ""))
              (oa (at ra 1))
              (ok (and (fx= (at ra 0) 0)
-                      (not (has-reg-token-p oa "x18" 0)) (not (has-reg-token-p oa "w18" 0))
-                      (not (has-reg-token-p oa "x28" 0)) (not (has-reg-token-p oa "w28" 0)))))
+                      (null (oa/reserved-reg oa)))))
         (if ok
           (progn (print "[OK] test_jni_leaf_s (AArch64 disasm: 0 x18/x28)") 0)
           (progn (print-err "[FAIL] test_jni_leaf_s: AArch64 disassembly touches x18/x28") -1)))

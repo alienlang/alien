@@ -1,0 +1,138 @@
+;;; Drive the native mock vtable and check the reconciler's NULL and owner-thread contracts.
+(module ios_mock_host
+  (import touch_ffi_core :as fc)
+  (import touch_ios_ffi :as ios)
+  (import touch_abi :only (abi-size abi-const extern-abi))
+  (import ios_patch_fixture :as p)
+  (export run)
+
+  (extern-c gesture "am_ios_host_send_gesture" ((h c-ptr) (ev u32) (id u32) (hd u32) (ep u32) (a c-ptr) (ts u32)) -> i32)
+  (extern-c mock-ops "am_t_mock_ops" ((o c-ptr)) -> void)
+  (extern-c hot-live "am_ios_host_hot_reload_live" ((h c-ptr) (b c-ptr) (n u64) (flags u32) (r c-ptr)) -> i32)
+  (extern-c load-bc "am_ios_host_load_bytecode" ((h c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-abi tape-start "am_ios_host_tape_start")
+  (extern-abi tape-stop "am_ios_host_tape_stop")
+  (extern-abi tape-count "am_ios_host_tape_count")
+  (extern-abi tape-replay "am_ios_host_tape_replay_reload")
+  (extern-abi hot-auth "am_ios_host_hot_reload_authenticated")
+  (extern-c c-exit "exit" ((status i32)) -> void)
+
+  ;; Use the old parity IDs even when several calls share an assertion.
+  (def- ck ((id i64) (ok bool)) -> i64 (!io !ffi)
+    (if ok 0 (progn (print-err (cat "MOCK FAIL " (str id))) (c-exit id) 1)))
+
+  ;; Every byte of an untouched or cleared output buffer must match `want`.
+  (def- filled? ((p int) (n i64) (want i64) (i i64)) -> bool !ffi
+    (or (= i n) (and (= (ffi-read-u8 p i) want) (filled? p n want (+ i 1)))))
+
+  ;; Keep native output buffers valid so the owner check, not a bad address, must win.
+  (def- off-owner ((h int) (b int) (a int) (w int) (tape int) (mac int)) -> bool !ffi
+    (and (= (load-bc h 0 0) -20) (= (load-bc 0 0 0) -1)
+         (= (load-bc h b 0) -20) (= (load-bc h b 4) -20)
+         (= (ios/c-ios-apply-ambs h 0 0 0) -20) (= (ios/c-ios-apply-ambs h b 0 0) -20)
+         (= (ios/c-ios-apply-ambs 0 0 0 0) -1)
+         (= (gesture h 2 1 1 0 a 0) -20) (= (gesture h 2 1 1 0 0 0) -20)
+         (= (gesture h 6 1 1 0 a 0) -20) (= (gesture 0 6 1 1 0 0 0) -1)
+         (= (ios/c-ios-varlist-win h 0 16 0 w) -20) (filled? w (abi-size "AmVarListWindow") 165 0)
+         (= (ios/c-ios-varlist-win h 0 16 0 0) -20)
+         (= (tape-replay h b 4 0 tape) -20) (filled? tape 24 165 0)
+         (= (hot-auth h 0 b 4 0 0 mac) -20) (filled? mac 32 165 0)))
+
+  ;; Separate exact-size heap blocks catch 1-byte overruns on NULL, empty and wrong-thread paths.
+  (def- host-cases ((m int)) -> i64 (!io !ffi !actors)
+    (let* ((wsz (abi-size "AmVarListWindow")) (b (fc/xalloc 4)) (a (fc/xalloc 16))
+           (live (fc/xalloc 16)) (tape (fc/xalloc 24)) (mac (fc/xalloc 32)) (w (fc/xalloc wsz))
+           (x (fc/xalloc 8)) (y (fc/xalloc 8)) (n (fc/xalloc 4)) (reset (fc/xalloc 1))
+           (vt (fc/xalloc (abi-size "AmAotVTable"))))
+      (ffi-write-ptr x 0 b) (ffi-memset n 165 4)
+      (ck 40 (and (= (load-bc 0 b 4) -1) (= (ios/c-ios-reg-aot 0 vt) -1)))
+      (ck 41 (and (= (tape-start 0) -1) (= (tape-stop 0) -1) (= (tape-count 0) 0)))
+      (ck 42 (and (= (ios/c-ios-read-eff 0 x n) -1) (= (ffi-read-ptr x 0) b) (filled? n 4 165 0)
+                  (= (ios/c-ios-ve 0) 0)))
+      (ck 43 (and (= (ios/c-ios-send-dismiss 0 0 0 0) -1) (= (ios/c-ios-send-eff-res 0 1 0 0 b 1 0) -1)))
+      (ck 44 (= (ios/c-ios-send-native-ev 0 1 1 0 0 0 0 b 1 0) -1))
+      (ck 45 (and (= (ios/c-ios-apply-ambs 0 b 4 0) -1) (= (ios/c-ios-varlist-init 0 4 16) -1)))
+      (ffi-memset x 165 8) (ffi-memset y 165 8)
+      (ck 46 (and (= (ios/c-ios-varlist-set-h 0 0 1 0 0 0 x y) -1) (filled? x 8 165 0) (filled? y 8 165 0)))
+      (ffi-memset w 165 wsz)
+      (ck 54 (and (= (ios/c-ios-varlist-win 0 0 16 0 w) -1) (filled? w wsz 165 0)
+                  (= (ios/c-ios-varlist-win 0 0 16 0 0) -1)))
+      (ios/c-ios-destroy 0)
+      (let* ((h (ios/c-ios-create 0 m)) ((parent (pid bool)) (self)))
+        (ck 47 (> h 0))
+        (ck 48 (and (= (load-bc h 0 0) -1) (= (load-bc h b 0) -1)))
+        (ck 49 (and (= (ios/c-ios-reg-aot h 0) -1) (= (ios/c-ios-apply-ambs h 0 0 0) -1)))
+        (ck 50 (= (ios/c-ios-apply-ambs h b 0 0) -1))
+        (ffi-memset w 165 wsz) (ffi-memset tape 165 24) (ffi-memset mac 165 32)
+        (spawn (lambda () -> bool (send parent (off-owner h b a w tape mac)) t) nil)
+        (ck 53 (recv-match (ok ok) ((:after 5000) nil)))
+        (ffi-memset reset 165 1)
+        (let ((rc (ios/c-ios-apply-ambs h b 4 reset)))
+          (ck 51 (and (not (= rc 0)) (= (ffi-read-u8 reset 0) 0) (= (ios/c-ios-apply-ambs h b 4 0) rc))))
+        (ffi-memset live 165 16)
+        (let ((rc (hot-live h b 4 0 live)))
+          (ck 52 (and (not (= rc 0)) (filled? live 16 0 0) (= (hot-live h b 4 0 0) rc))))
+        (ios/c-ios-destroy h))
+      (fc/xfree vt) (fc/xfree reset) (fc/xfree n) (fc/xfree y) (fc/xfree x)
+      (fc/xfree w) (fc/xfree mac) (fc/xfree tape) (fc/xfree live) (fc/xfree a) (fc/xfree b)
+      (ios/c-mock-init m)))
+
+  ;; Traverse both directions of every expected edge.
+  (def- kids ((m int) (v int) (xs str) (i i64)) -> bool !ffi
+    (or (= i (len xs))
+        (let ((id (- (byte xs i) 48)))
+          (and (= (ios/c-mock-view-child v i) id) (= (ios/c-mock-view-get (ios/c-mock-find m id) 3) 1)
+               (kids m v xs (+ i 1))))))
+
+  ;; Each row is (diagnostic, vtable slot, first arg, second arg, third arg, rc).
+  (def- ops ((m int) (o int) (rows (list (vec i64)))) -> i64 (!io !ffi)
+    (if (null rows) 0
+      (let* ((r (car rows)) (slot (at r 1)) (f (ffi-read-ptr o slot)) (a (at r 2)) (b (at r 3))
+             (rc (cond ((= slot 8) (ios/c-call-create-view f m a b))
+                       ((= slot 16) (call-c-fn (c-fn (c-ptr u32) -> i32) f m a))
+                       ((= slot 40) (call-c-fn (c-fn (c-ptr u32 u32) -> i32) f m a b))
+                       (t (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) f m a b (at r 4))))))
+        (ck (at r 0) (= rc (at r 5))) (ops m o (cdr rows)))))
+
+  ;; Check the same ordered inserts, moves, removals, invalid operations and slot reuse.
+  (def- edges ((m int) (o int)) -> i64 (!io !ffi)
+    (ops m o (list (vec 2 8 1 1 0 0) (vec 2 8 2 4 0 0) (vec 2 8 3 4 0 0) (vec 2 8 4 4 0 0)
+                   (vec 3 8 3 4 0 -1) (vec 3 8 0 4 0 -1)
+                   (vec 4 32 1 2 0 0) (vec 4 32 1 3 1 0) (vec 4 32 1 4 0 0)))
+    (let ((v (ios/c-mock-find m 1)))
+      (ck 5 (and (= (ios/c-mock-view-get v 4) 3) (kids m v "423" 0)))
+      (ops m o (list (vec 6 32 1 4 0 -1) (vec 6 32 9 4 0 -1) (vec 7 8 5 4 0 0)
+                     (vec 7 32 1 5 4 -1) (vec 8 32 1 5 4294967295 -1)))
+      (ck 8 (= (ios/c-mock-view-get (ios/c-mock-find m 5) 3) 0))
+      (ops m o (list (vec 9 48 1 4 2 0))) (ck 9 (and (= (ios/c-mock-view-get v 4) 3) (kids m v "234" 0)))
+      (ops m o (list (vec 10 48 1 4 0 0))) (ck 10 (and (= (ios/c-mock-view-get v 4) 3) (kids m v "423" 0)))
+      (ops m o (list (vec 11 48 1 2 1 0))) (ck 11 (and (= (ios/c-mock-view-get v 4) 3) (kids m v "423" 0)))
+      (ops m o (list (vec 12 48 1 4 3 -1) (vec 12 48 1 5 0 -1) (vec 13 40 1 2 0 0)))
+      (ck 13 (and (= (ios/c-mock-view-get v 4) 2) (kids m v "43" 0) (= (ios/c-mock-view-get (ios/c-mock-find m 2) 3) 0))))
+    (ops m o (list (vec 14 40 1 2 0 -1) (vec 14 40 1 5 0 -1) (vec 15 16 4 0 0 -1) (vec 15 16 2 0 0 0)))
+    (ck 15 (= (ios/c-mock-find m 2) 0)) (ops m o (list (vec 16 8 2 4 0 0))) (ck 16 (> (ios/c-mock-find m 2) 0)))
+
+  ;; Fill the index to capacity and exercise backward-shift erase without disturbing attached views.
+  (def- capacity ((m int) (o int)) -> i64 (!io !ffi)
+    (let ((cap (abi-const "AM_MOCK_MAX_CHILDREN")) (v (ios/c-mock-find m 1)))
+      (p/for-range k 0 (- cap 2) (ops m o (list (vec 17 8 (+ 100 k) 4 0 0) (vec 17 32 1 (+ 100 k) (+ 2 k) 0))))
+      (ck 18 (= (ios/c-mock-view-get v 4) cap)) (ops m o (list (vec 18 32 1 5 0 -1)))
+      (ck 19 (= (ios/c-mock-view-child v (- cap 1)) (+ 100 (- cap 3))))
+      (let* ((n (abi-const "AM_MOCK_MAX_VIEWS")) (next (+ 5000 (- n (ios/c-mock-get m 4)))))
+        (p/for-range id 5000 next (ops m o (list (vec 20 8 id 4 0 0))))
+        (ops m o (list (vec 21 8 next 4 0 -7)))
+        (p/for-range id 5000 next (if (= (fxand id 1) 0) (ops m o (list (vec 22 16 id 0 0 0))) 0))
+        (p/for-range id 5000 next
+          (let ((f (ios/c-mock-find m id)))
+            (if (= (fxand id 1) 0) (ck 24 (= f 0)) (ck 23 (= (ios/c-mock-view-get f 1) id))))))
+      (p/for-range k 0 (- cap 2) (ck 25 (= (ios/c-mock-view-get (ios/c-mock-find m (+ 100 k)) 3) 1)))
+      (ck 26 (and (= (call-c-fn (c-fn (c-ptr) -> i32) (ffi-read-ptr o 0) m) 0)
+                  (= (ios/c-mock-find m 1) 0) (= (ios/c-mock-find m 5001) 0) (= (ios/c-mock-get m 4) 0)))
+      (ops m o (list (vec 27 8 7 4 0 0))) (ck 27 (= (ios/c-mock-view-get (ios/c-mock-find m 7) 1) 7))))
+
+  ;; The host and mock checks share just the mock allocation, not their state.
+  (def run () -> i64 (!io !ffi !actors)
+    (let ((m (fc/c-calloc 1 (ios/c-mock-sizeof))) (o (fc/xalloc (abi-size "AMUIKitOps"))))
+      (ck 1 (> m 0)) (ios/c-mock-init m) (host-cases m) (mock-ops o)
+      (edges m o) (capacity m o) (fc/xfree o) (fc/xfree m)
+      (print "[OK] test_ios_leaf_s (AMUIKitMockRuntime index + child-array leaf parity)") 0)))

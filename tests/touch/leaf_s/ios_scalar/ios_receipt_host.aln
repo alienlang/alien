@@ -1,0 +1,82 @@
+;;; Adapter for the extracted UIKit receipt loop: native turns and a one-slot main queue.
+(module ios_receipt_host
+  (import touch_ffi_core :as fc)
+  (import touch_ios_ffi :as ios)
+  (export epoch view seq send raw event enqueue drain next-turn queued? drained? drains set-mock! mock-epoch! calls retired bad?)
+
+  (extern-c amev "am_ios_s_amev_write" ((ev c-ptr) (n i64) (d c-ptr) (size i64) (hdr c-ptr) (rec c-ptr)) -> i64)
+  (extern-c abort "abort" () -> void)
+
+  ;; Fixture storage: queue words 0..7, drains 8, mock/epoch/mode/kind/calls/retired/bad 9..15.
+  (def- word ((p int) (i i64)) -> i64 !ffi (ffi-read-i64 p (* 8 i)))
+  (def- save ((p int) (i i64) (v i64)) -> i64 !ffi (ffi-write-i64 p (* 8 i) v) 0)
+  (def- mock? ((r int)) -> bool !ffi (= (word r 9) 1))
+  (def calls ((r int)) -> i64 !ffi (word r 13))
+  (def retired ((r int)) -> i64 !ffi (word r 14))
+  (def bad? ((r int)) -> bool !ffi (not (= (word r 15) 0)))
+  (def drains ((r int)) -> i64 !ffi (word r 8))
+  (def queued? ((r int) (h int) (flags i64) (retries i64)) -> bool !ffi
+    (and (= (ffi-read-ptr r 0) h) (= (word r 6) flags) (= (word r 7) retries)))
+  (def drained? ((r int)) -> bool !ffi (= (ffi-read-ptr r 0) 0))
+  (def mock-epoch! ((r int) (ep i64)) -> i64 !ffi (save r 10 ep) 0)
+
+  ;; Zero the counters for each stubbed turn scenario.
+  (def set-mock! ((r int) (ep i64) (mode i64) (kind i64)) -> i64 !ffi
+    (ffi-memset r 0 128) (save r 9 1) (save r 10 ep) (save r 11 mode) (save r 12 kind) 0)
+  (def epoch ((r int) (h int)) -> i64 !ffi (if (mock? r) (word r 10) (fc/c-am-ce (ios/c-ios-app h))))
+  (def view ((r int) (h int)) -> i64 !ffi (if (mock? r) 17 (ios/c-ios-ve h)))
+  (def seq ((r int) (h int)) -> i64 !ffi (if (mock? r) (+ 41 (calls r)) (ios/c-ios-fseq h)))
+
+  ;; The stub can fail, advance the code epoch, or remain busy across a queue hop.
+  (def- turn ((r int)) -> i64 !ffi
+    (save r 13 (+ 1 (calls r)))
+    (if (> (calls r) 4) (abort) nil)
+    (let ((mode (word r 11)))
+      (cond ((= mode 0) 0) ((= mode 4) -21) ((= mode 2) (save r 10 (+ 1 (word r 10))) -1) (t -1))))
+
+  ;; Record the typed result call before returning the injected turn outcome.
+  (def send ((r int) (h int) (id i64) (status i64) (ep i64) (p int) (n i64) (ts i64)) -> i64 !ffi
+    (if (not (mock? r)) (ios/c-ios-send-eff-res h id status ep p n ts)
+      (progn
+        (if (not (and (= (word r 12) 9) (= id 2271560481) (= status -5) (= ep 9)
+                      (> p 0) (= n 1) (= (ffi-read-u8 p 0) 120) (= ts 0) (= (calls r) 0))) (save r 15 1) nil)
+        (turn r))))
+
+  ;; Check the exact AMEV identity in synthetic turns, otherwise submit to the real host.
+  (def raw ((r int) (h int) (ev int) (n i64)) -> i64 !ffi
+    (if (not (mock? r)) (ios/c-ios-step-raw h ev n)
+      (progn
+        (if (not (= n 64)) (abort) nil)
+        (if (not (and (= (ffi-read-u16 ev 6) (if (= (calls r) 0) 0 2))
+                      (= (ffi-read-u32 ev 8) 17) (= (ffi-read-u32 ev 12) (+ 41 (calls r))) (= (ffi-read-u32 ev 16) 1)
+                      (= (ffi-read-u8 ev 20) (word r 12)) (= (ffi-read-u32 ev 44) 2271560481) (= (ffi-read-u32 ev 52) 9)))
+          (save r 15 1) nil)
+        (if (= (calls r) 0)
+          (progn (if (not (= (word r 12) 8)) (save r 15 1) nil) (turn r))
+          (progn (save r 14 (+ 1 (retired r))) (if (= (word r 11) 3) (turn r) 0))))))
+
+  ;; The lowered stack arrays borrow these independent buffers for one synchronous writer call.
+  (def event ((r int) (h int) (flags i64) (kind i64) (id i64) (ep i64)) -> i64 !ffi
+    (let ((ev (ffi-ptr-add r 128)) (hdr (ffi-ptr-add r 192)) (rec (ffi-ptr-add r 224)))
+      (ffi-memset rec 0 80)
+      (save hdr 0 flags) (save hdr 1 (view r h)) (save hdr 2 (seq r h)) (save hdr 3 1)
+      (save rec 0 kind) (save rec 5 id) (save rec 7 ep)
+      (amev ev 64 0 0 hdr rec)))
+
+  ;; Record one deferred turn. The caller owns the byte span across the hop.
+  (def enqueue ((r int) (h int) (kind i64) (id i64) (ep i64) (status i64) (p int) (n i64) (flags i64) (retry i64))
+    -> i64 !ffi
+    (if (not (= (ffi-read-ptr r 0) 0)) (abort) nil)
+    (ffi-write-ptr r 0 h) (save r 1 kind) (save r 2 id) (save r 3 ep) (save r 4 status)
+    (ffi-write-ptr r 40 p)
+    (save r 6 flags) (save r 7 retry) (save r 38 n) 0)
+
+  ;; Count notifications without invoking UIKit, which is not present on the host.
+  (def drain ((r int)) -> i64 !ffi (save r 8 (+ 1 (drains r))) 0)
+
+  ;; Release the slot before a synchronous retry can schedule the next turn.
+  (def next-turn ((r int) (deliver (fn (int int i64 i64 i64 i64 int i64 i64 i64) i64 !ffi))) -> i64 !ffi
+    (let ((h (ffi-read-ptr r 0)))
+      (ffi-write-ptr r 0 0)
+      (funcall deliver r h (word r 1) (word r 2) (word r 3) (word r 4) (ffi-read-ptr r 40)
+               (word r 38) (word r 6) (word r 7)))))

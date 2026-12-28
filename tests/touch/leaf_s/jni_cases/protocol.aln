@@ -6,7 +6,7 @@
   (import leaf_obj_audit :as oa)
   (import san_probe :as sp)
   (import jni_cases.support :only (find-tool host-target skip-leg exact))
-  (import jni_cases.object_audit :only (rd-u16 rd-u32 rd-u64 expected-jni-leaf-names))
+  (import jni_cases.object_audit :only (expected-jni-leaf-names))
   (export protocol-suite)
 
   ;; Production mutation, replacement, seven scalar inputs and expected plan. Each row is also a positive baseline.
@@ -84,15 +84,15 @@
 
   ;; Offset of the first SHT_SYMTAB section header of ELF64 `bs` from index `i`, or -1.
   (def- elf-symtab-hdr ((bs str) (i i64)) -> i64
-    (if (>= i (rd-u16 bs 60)) -1
-      (let ((h (+ (rd-u64 bs 40) (* i (rd-u16 bs 58)))))
-        (if (= (rd-u32 bs (+ h 4)) 2) h (elf-symtab-hdr bs (+ i 1))))))
+    (if (>= i (oa/rd-u16 bs 60)) -1
+      (let ((h (+ (oa/rd-u64 bs 40) (* i (oa/rd-u16 bs 58)))))
+        (if (= (oa/rd-u32 bs (+ h 4)) 2) h (elf-symtab-hdr bs (+ i 1))))))
 
   ;; Offset of the LC_SYMTAB command of Mach-O64 `bs`, scanning `k` load commands from `p`, or -1.
   (def- macho-symtab-cmd ((bs str) (p i64) (k i64)) -> i64
     (cond ((<= k 0) -1)
-          ((= (rd-u32 bs p) 2) p)
-          (t (macho-symtab-cmd bs (+ p (rd-u32 bs (+ p 4))) (- k 1)))))
+          ((= (oa/rd-u32 bs p) 2) p)
+          (t (macho-symtab-cmd bs (+ p (oa/rd-u32 bs (+ p 4))) (- k 1)))))
 
   ;; Offset of the first `st`-byte entry in [p, end) whose byte `k` equals `want`, or -1.
   (def- find-entry ((bs str) (p i64) (end i64) (st i64) (k i64) (want i64)) -> i64
@@ -112,8 +112,8 @@
   ;; ELF64 mutants: a leaf typed STT_OBJECT and a weak non-leaf function must both be rejected.
   (def- elf-mutants ((lf (tuple str (list str))) (bs str)) -> i64 !io
     (let* ((h (elf-symtab-hdr bs 0))
-           (so (rd-u64 bs (+ h 24)))
-           (end (+ so (rd-u64 bs (+ h 32))))
+           (so (oa/rd-u64 bs (+ h 24)))
+           (end (+ so (oa/rd-u64 bs (+ h 32))))
            (leaf (find-entry bs so end 24 4 18))
            (helper (find-entry bs so end 24 4 2)))
       (verdict "ELF baseline" (oa/audit-elf lf bs 183) 0)
@@ -123,9 +123,9 @@
   ;; Mach-O mutants: N_WEAK_REF / N_WEAK_DEF on a leaf are rejected (the baseline proves both bits clear),
   ;; N_ALT_ENTRY set or clear stays accepted.
   (def- macho-mutants ((lf (tuple str (list str))) (bs str)) -> i64 !io
-    (let* ((c (macho-symtab-cmd bs 32 (rd-u32 bs 16)))
-           (so (rd-u32 bs (+ c 8)))
-           (e (find-entry bs so (+ so (* 16 (rd-u32 bs (+ c 12)))) 16 4 31))
+    (let* ((c (macho-symtab-cmd bs 32 (oa/rd-u32 bs 16)))
+           (so (oa/rd-u32 bs (+ c 8)))
+           (e (find-entry bs so (+ so (* 16 (oa/rd-u32 bs (+ c 12)))) 16 4 31))
            (lo (byte bs (+ e 6))))
       (verdict "Mach-O baseline" (oa/audit-macho lf bs) 0)
       (verdict "Mach-O N_WEAK_REF" (oa/audit-macho lf (patch-byte bs (+ e 6) (fxor lo 64))) -1)

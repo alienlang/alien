@@ -1,0 +1,80 @@
+;;; Build the receipt and OOM drivers with the shipped native host objects.
+(module ios_scalar.host_driver
+  (import sh :as sh)
+  (import str :as s)
+  (import ios_leaf_s_common)
+  (import ios_mock_leaf_common :as mockleaf)
+  (import ios_scalar.receipt_lowering :as receipt)
+  (export compile-driver compile-parity host-driver run-oom-check)
+
+  ;; Compile hosted Alien drivers separately from the native adapters under test.
+  (def compile-driver ((root str) (src str) (obj str) (dirs (list str))) -> (tuple i64 str str) !exec
+    (sh/exec-cmd
+      (append (list (sh/path-join root "build/alien") "--no-macro-cache" "--target" (host-target)
+                    "--lib-dir" (sh/path-join root "lib") "--strict-types" "--caps" "ffi,io" "-O2")
+              dirs (list "--file" src "--out-obj" obj)) ""))
+
+  ;; Both parity modes use the existing host ABI bridge, and mock mode spawns an off-owner check.
+  (def compile-parity ((root str) (obj str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd
+      (list (sh/path-join root "build/alien") "--no-macro-cache" "--target" (host-target)
+            "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/touch/c11")
+            "--strict-types" "--caps" "ffi,io,actors" "-O2"
+            "--file" (sh/path-join root "tests/touch/leaf_s/ios_scalar/ios_parity_driver.aln") "--out-obj" obj) ""))
+
+  ;; Compile addressable definitions directly from the freestanding protocol header without emitted C or objcopy.
+  (def- header-object ((cc str) (root str) (obj str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd
+      (list cc "-ffreestanding" "-DAM_NO_HOST_ALLOC" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+            "-x" "c" "-Dstatic=" "-Dinline=" "-ffunction-sections" "-c"
+            (sh/path-join root "ext/touch/core/am_protocol.h") "-o" obj) ""))
+
+  ;; Do not wrap allocators in the sanitizer runtime itself.
+  (def- wraps ((linux bool) (oom bool)) -> (list str)
+    (cond (oom (list "-Wl,--gc-sections,--wrap=calloc,--wrap=realloc,--wrap=am_ambp_next_op_profile"
+                    "-Wl,--defsym=__wrap_calloc=touch_oom_calloc,--defsym=__wrap_realloc=touch_oom_realloc"
+                    "-Wl,--defsym=__wrap_am_ambp_next_op_profile=touch_oom_next"))
+          (linux (list "-Wl,--gc-sections")) (t (list "-Wl,-dead_strip"))))
+
+  ;; The generated sources are Alien: a lowered production loop and a selector for the two suites.
+  (def host-driver ((cc str) (root str) (wd str) (obj str) (bin str) (san (list str)))
+    -> (tuple i64 str str) (!io !exec !fs !fs-ro)
+    (let* ((linux (not (equal (host-target) "aarch64-apple-darwin")))
+           (oom (and linux (null san)))
+           (ios (sh/path-join root "ext/touch/ios"))
+           (protocol (cat bin "-protocol.o"))
+           (objects (append (list obj (mockleaf/mock-leaf-obj root wd)) (ensure-core-leaves root wd t)))
+           (sources (prefix-paths root (cons "tests/touch/touch_test_abi.c"
+                       (cons "ext/touch/ios/am_ios_reconciler.c" (mock-host-srcs)))))
+           (driver (cat bin ".aln")) (drv (cat bin ".o")))
+      (write-file (sh/path-join wd "ios_receipt_loop.aln") (receipt/lower-receipt (read-file (sh/path-join ios "AMUIKitHost.m"))))
+      (write-file driver (cat "(import ios_receipt_cases :as rc)\n"
+        (if oom "(import ios_oom :as oom)\n(def main () -> i64 (!io !ffi) (if (= (len (sys-argv)) 1) (rc/run) (oom/run)))\n"
+          "(def main () -> i64 (!io !ffi) (rc/run))\n")))
+      (let* ((r (header-object cc root protocol))
+             (c (if (not (= (at r 0) 0)) r
+                  (compile-driver root driver drv
+                    (list "--lib-dir" (sh/path-join root "tests/touch/c11")
+                          "--lib-dir" (sh/path-join root "tests/touch/leaf_s/ios_scalar"))))))
+        (if (not (= (at c 0) 0)) c
+          (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffunction-sections"
+                                     "-fdata-sections" "-DAM_TEST_WITH_IOS" (cat "-I" ios)
+                                     (cat "-I" (sh/path-join root "ext/touch/core")))
+                               san (wraps linux oom) (list drv protocol) sources objects (list "-lpthread" "-lm" "-o" bin)) "")))))
+
+  ;; Run the same OOM driver under Memcheck so failed-patch cleanup is observable.
+  (def run-oom-check ((bin str)) -> i64 (!io !exec)
+    (if (equal (host-target) "aarch64-apple-darwin")
+      (progn (print "[SKIP] test_ios_leaf_s (realloc OOM wrap): -Wl,--wrap requires GNU/ELF linker") 1)
+      (let ((want (cat "[OK] test_ios_leaf_s (patch BUSY -> deferred result + failure quarantine, pending=0)\n"
+                       "[OK] test_ios_leaf_s (allocation-failure sweep + re-entrant deep-link drain + rejected live-reload report)\n"))
+            (er (sh/exec-cmd (list bin "oom") "")))
+        (if (not (and (= (at er 0) 0) (equal (at er 1) want)))
+          (progn (print-err (cat "[FAIL] OOM wrap run:\n" (at er 1) (at er 2))) -1)
+          (progn (print (s/trim (at er 1)))
+                 (if-some (vg (find-tool "valgrind"))
+                   (let ((r (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" bin "oom") "")))
+                     (if (and (= (at r 0) 0) (equal (at r 1) want))
+                       (progn (print "[OK] test_ios_leaf_s (OOM wrap Valgrind Memcheck: 0 errors, 0 leaks)") 0)
+                       (progn (print-err (cat "[FAIL] OOM wrap Valgrind:\n" (at r 1) (at r 2))) -1)))
+                   (progn (print "[SKIP] test_ios_leaf_s (OOM wrap Valgrind): valgrind not found") 1))))))))

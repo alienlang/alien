@@ -2,7 +2,8 @@
 (module uikit_cases.source_scans
   (import sh :as sh)
   (import str :as s)
-  (import ios_uikit_leaf_s_fixtures_b :as ufxb)
+  (import ios_uikit_parity_refs :as refs)
+  (import helpers.ios_uikit_leaf_s_parity_fixtures :as parity)
   (import ios_uikit_leaf_s_fixtures_c :as ufxc)
   (import ios_uikit_leaf_s_fixtures_d :as ufxd)
   (import helpers.ios_uikit_accessibility_cases)
@@ -223,12 +224,12 @@
   ;; Pin the live registry, delta cap, deep-link route, and UIKit walker, scroll and reuse adapters.
   (def- w13e-pinned ((ios str) (m str) (h str)) -> bool (!fs-ro)
     (let ((p (read-file (sh/path-join ios "AMUIKitHostPresent.h")))
-          (drv (cat (ufxb/uikit-drv-ref-21) (ufxb/uikit-drv-ref-24))))
+          (drv (cat (refs/uikit-drv-ref-21) (refs/uikit-drv-ref-24))))
       (and (ufxc/uikit-write-pins m p)
            (node-registry-wired m)
-           (w13e-pins-ok ios drv (ufxb/uikit-w13e-pins))
-           (w13e-pins-ok ios (ufxb/uikit-drv-ref-25) (ufxb/uikit-w13j-pins))
-           (w13e-pins-ok ios (ufxb/uikit-drv-ref-26) (ufxb/uikit-w13n-pins))
+           (w13e-pins-ok ios drv (refs/uikit-w13e-pins))
+           (w13e-pins-ok ios (refs/uikit-drv-ref-25) (refs/uikit-w13j-pins))
+           (w13e-pins-ok ios (parity/uikit-drv-ref-26) (parity/uikit-w13n-pins))
            (s/contains m (cat "am_ios_host_send_gesture(_alienHost, (uint8_t)ev, n.nodeId, "
                               "(uint32_t)(ev >> 24), viewEpoch(self), q, 0);"))
            (s/contains h (cat "  if (cf >= 3) {\n    n.blurView.layer.cornerRadius = io[4];\n"

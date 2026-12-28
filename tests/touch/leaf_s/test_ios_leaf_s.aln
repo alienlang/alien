@@ -16,30 +16,10 @@
 (import ios_leaf_cases.mutants :only (tree-mutants))
 (import ios_leaf_cases.host_checks :only (run-host-checks gcc-check))
 
-;; Link ios_tree_cases.aln to the host leaf, run it plainly and under Valgrind, then require each planted fault to fail its
-;; own check.
+;; Replay each tree mutant against the same driver used for the baseline and Memcheck.
 (def- tree-cases-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((target (host-target)) (cc (or (find-tool "clang") (find-tool "gcc"))))
-    (if (or (equal target "") (null cc))
-      (progn (print "[SKIP] test_ios_leaf_s (tree steps): no host target or C compiler to link with") 1)
-      (let* ((alien (sh/path-join root "build/alien"))
-             (drv (sh/path-join wd "ios_tree_cases.o"))
-             (bin (sh/path-join wd "ios_tree_cases"))
-             (co (sh/exec-cmd (list alien "--target" target "--lib-dir" (sh/path-join root "lib") "--strict-types" "--caps"
-                                    "ffi,io" "-O2" "--file" (sh/path-join root "tests/touch/leaf_s/ios_tree_cases.aln")
-                                    "--out-obj" drv) ""))
-             (li (if (fx= (at co 0) 0)
-                   (sh/exec-cmd (list cc drv (sh/path-join wd (cat "am_ios_leaf_s_" target ".o")) "-lm" "-o" bin) "") co))
-             (rr (if (fx= (at li 0) 0) (sh/exec-cmd (list bin) "") li))
-             (vg (find-tool "valgrind"))
-             (vr (if (or (null vg) (not (fx= (at rr 0) 0))) rr
-                   (sh/exec-cmd (list vg "--error-exitcode=99" "-q" bin) ""))))
-        (cond
-          ((not (fx= (at vr 0) 0)) (progn (print-err (cat "[FAIL] tree steps:\n" (at vr 1) (at vr 2))) -1))
-          ((not (fx= (leaf-mutant-loop alien cc wd (read-file (sh/path-join root "lib/touch/am_ios_leaf_s.aln")) drv
-                                       (tree-mutants) nil 100 0) 0)) -1)
-          (t (progn (print (s/trim (at rr 1)))
-                    (if (null vg) (progn (print "[SKIP] test_ios_leaf_s (tree steps, Valgrind): valgrind not found") 1) 0))))))))
+  (mockleaf/cases-check root wd "ios_tree_cases" (sh/path-join wd (cat "am_ios_leaf_s_" (host-target) ".o"))
+                        "lib/touch/am_ios_leaf_s.aln" (tree-mutants) 100))
 
 ;; Run the reconciler ABI, host, sanitizer and compiler checks in a private directory.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -51,7 +31,7 @@
       (lambda ((tmp str)) -> i64
         (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
                (hdr (sh/path-join wd "am_ios_leaf_s_x86-64-linux.h"))
-               (names (leaf-set (expected-leaf-names) (map)))
+               (names (expected-leaf-names))
                (s1 (if (fx= (len names) 30) (leaf-targets alien src wd specs names nil) -1))
                (s1b (if (fx>= s1 0) (check-elf-hi-bit-reject wd names) -1))
                (s2 (if (fx>= s1b 0)

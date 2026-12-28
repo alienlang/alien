@@ -4,7 +4,7 @@
   (import sh :as sh)
   (import str :as s)
   (import ios_leaf_s_common :as common)
-  (export mock-leaf-obj mock-leaf-for leaf-cases-check)
+  (export mock-leaf-obj mock-leaf-for leaf-cases-check cases-check)
 
   ;; Compile ext/touch/ios/am_mock_leaf_s.aln for `tgt` once into `wd`, and return the object path whether or
   ;; not the compile worked, so the link that needs it reports the failure.
@@ -76,7 +76,7 @@
 
   ;; Link one pure Alien case driver to a leaf object, run it plainly and under Valgrind, then require each
   ;; planted fault in that leaf to fail its own check.
-  (def- cases-check ((root str) (wd str) (stem str) (leaf-obj str) (leaf-src str)
+  (def cases-check ((root str) (wd str) (stem str) (leaf-obj str) (leaf-src str)
                      (mutants (list (vec str))) (from i64)) -> i64 (!io !fs !fs-ro !exec)
     (let ((target (common/host-target)) (cc (or (common/find-tool "clang") (common/find-tool "gcc"))))
       (if (or (equal target "") (null cc))
