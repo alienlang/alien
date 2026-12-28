@@ -1,0 +1,328 @@
+;;; The cuBLAS policy leaves against references written from the C code they replaced, over every flag and every value that
+;;; decides something: engine choice, library search, FP8 and FP4 features, algorithm and workspace of a launch. Then wait
+;;; steps, wire tokens and descriptors at the values that once went wrong.
+
+(module w18_pure_drivers.cublas_oracles
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w18_pure_drivers.c_abi :as c)
+  (import w18_pure_drivers.cublas_leaves :as l)
+  (import w18_pure_drivers.cublas_units :only (graphs graph-use! graph-geometry env policy-of lt-policy-of))
+  (export argv check-oracles)
+
+  (extern-c c-wire-tokens "lt_as_wire_tokens" ((p c-ptr) (n i64) (argc i64)) -> i64)
+
+  ;; A C array with the addresses of the strings ss.
+  (def argv ((ss (list str))) -> int !ffi (k/i64s (k/listing (lambda ((i i64)) -> any (k/cstr (nth i ss))) (len ss))))
+
+  ;; Whether any bit of m is set in f.
+  (def- has? ((f i64) (m i64)) -> bool (not (fx= (fxand f m) 0)))
+
+  ;; The epilogues in the order of the reference: none, bias, ReLU, both, GELU, both, SiLU, both, and two backward ones.
+  (def- epilogues () -> (list i64) !ffi
+    (list (c/c-const "RT_LT_NONE") (c/c-const "RT_LT_BIAS") (c/c-const "RT_LT_RELU") (c/c-const "RT_LT_RELU_BIAS")
+          (c/c-const "RT_LT_GELU") (c/c-const "RT_LT_GELU_BIAS") (c/c-const "RT_LT_SILU") (c/c-const "RT_LT_SILU_BIAS")
+          (c/c-const "RT_LT_BGRADB") (c/c-const "RT_LT_DRELU_BGRAD")))
+
+  ;; What the symmetric engine does for epilogue number e: 0 nothing, 1 to 5 its own code, -1 it has none.
+  (def- sym-code ((e i64)) -> i64 (nth e (list 0 1 2 3 -1 -1 4 5 -1 -1)))
+
+  ;; Engine for flags f: 0 cuBLASLt, 1 unsupported, 2 a bucketed algorithm, 3 the symmetric engine. sym? and bucket? say
+  ;; which of them can run the product, on? that the symmetric one is forced, silu its state for SiLU.
+  (def- ref-route ((f i64) (sym? bool) (bucket? bool) (on? bool) (silu i64)) -> i64
+    (let ((det (has? f 4)) (hit (has? f 8)) (det-hit (has? f 16)))
+      (cond
+        ((and (not sym?) (not bucket?)) 0)
+        ((not (has? f 128)) (if (has? f 64) 0 1))
+        ((and sym? on?) 3)
+        ((has? f 1) 0)
+        ((has? f 256) 1)
+        ((and hit (or (not det) det-hit)) 0)
+        ((and (not det) (has? f 32) (or (fx= silu 1) (and (not sym?) (fx= silu 0)))) 0)
+        (bucket? 2)
+        (t 3))))
+
+  ;; Engine choice for every flag word of one key. meta is what the leaf must report about the key.
+  (def- check-routes ((key int) (mode i64) (sym? bool) (forward? bool) (silu i64) (meta i64)) -> bool !ffi
+    (let ((on? (fx= mode (c/c-const "RT_SYM_MODE_ON"))))
+      (k/times (f 0 512)
+        (k/scope
+          (let* ((o (k/buf 8)) (got (l/sym-route f mode silu key o)))
+            (k/chk! "engine choice"
+              (and (= got (ref-route f sym? (and (has? f 2) forward?) on? silu)) (= (k/w o 0) meta))))))))
+
+  ;; Engine choice for every mode, epilogue, accumulation and tf32 flag, then a forced engine against a cache hit.
+  (def- check-engine-choice () -> bool !ffi
+    (let ((off (c/c-const "RT_SYM_MODE_OFF")) (on (c/c-const "RT_SYM_MODE_ON")) (auto (c/c-const "RT_SYM_MODE_AUTO")) (eps (epilogues)))
+      (k/each ((mode i64) (list off on auto))
+        (k/times (e 0 10)
+          (k/times (acc 0 2)
+            (k/times (tf32 0 2)
+              (k/scope
+                (let* ((ep (nth e eps)) (code (if (fx= tf32 1) -1 (sym-code e))) (forward (c/c-call "rt_lt_ep_forward" ep))
+                       (sym? (and (fx= acc 0) (not (fx= mode off)) (fx>= code 0)))
+                       (word (if (fx>= (sym-code e) 0) (sym-code e) 0))
+                       (key (c/c-make "RtLtKey" "m" 64 "n" 64 "k" 64 "dtype" (c/c-const "DT_BF16") "ep" ep "tf32" tf32 "acc" acc)))
+                  (k/each ((silu i64) (list -1 0 1))
+                    (check-routes key mode sym? forward silu (fxor word (if sym? 256 0))))))))))
+      (k/scope
+        (let ((key (c/c-make "RtLtKey" "m" 64 "n" 64 "k" 64 "dtype" (c/c-const "DT_BF16") "ep" (c/c-const "RT_LT_NONE"))) (o (k/buf 8)))
+          (k/chk! "forced engine on a cache hit" (= (l/sym-route 136 on 0 key o) 3))
+          (k/chk! "cache hit" (= (l/sym-route 136 auto 0 key o) 0))
+          (k/chk! "cold miss" (= (l/sym-route 128 auto 0 key o) 3))))))
+
+  ;; A driver error at or after the deadline is an error, never a timeout. Epilogues yield 64 times and then sleep 50 us,
+  ;; plain products always sleep 20 us.
+  (def- check-waits () -> bool !ffi
+    (k/chk! "error past the deadline, epilogue" (= (l/wait-step 250 200 1 700 0) 2))
+    (k/chk! "error past the deadline, plain" (= (l/wait-step 250 200 3 700 0) 2))
+    (k/chk! "error at the deadline" (= (l/wait-step 200 200 1 700 64) 2))
+    (k/chk! "epilogue pause" (and (= (l/wait-step 100 200 1 600 0) 4) (= (l/wait-step 100 200 1 600 64) 5)))
+    (k/chk! "plain pause" (and (= (l/wait-step 100 200 3 600 0) 7) (= (l/wait-step 100 200 3 600 99) 7)))
+    (k/chk! "deadline before the query" (and (= (l/wait-step 250 200 1 -1 0) 0) (= (l/wait-step 100 200 1 -1 0) 6)))
+    (k/chk! "late success" (and (= (l/wait-step 250 200 3 0 0) 1) (= (l/wait-step 250 200 1 0 0) 0))))
+
+  ;; Library search for every value of the environment variables and every set of loaded libraries.
+  (def- check-library-search () -> bool !ffi
+    (let ((vs (list "" "0" "1")) (paths (list "" "libmock.so")))
+      (k/each ((off str) vs)
+        (k/each ((mock str) vs)
+          (k/each ((path str) paths)
+            (k/each ((full str) paths)
+              (k/times (f 0 16)
+                (let* ((allow (equal mock "1")) (mocked (and allow (not (equal path "")))) (whole (and allow (not (equal full "")))))
+                  (k/chk! "cuBLAS search"
+                    (= (policy-of off mock path full f)
+                       (cond
+                         ((or (equal off "1") (not (fx= (fxand f 3) 3))) 0)
+                         (mocked 1)
+                         ((or (has? f 4) whole) 0)
+                         ((has? f 8) 2)
+                         (t 3))))))))))
+      (k/each ((mock str) vs)
+        (k/each ((path str) paths)
+          (k/each ((off str) vs)
+            (k/times (v13 0 2)
+              (k/chk! "cuBLASLt search"
+                (= (lt-policy-of mock path off v13)
+                   (fx+ (cond ((and (equal mock "1") (not (equal path ""))) 0) ((fx= v13 1) 1) (t 2)) (if (equal off "1") 0 16))))))))))
+
+  ;; FP8 and FP4 features of every GPU generation around the first ones that have them.
+  (def- check-features () -> bool !ffi
+    (let ((versions (list 0 120899 120900 120901 130000)) (outer (c/c-const "RT_FP8_LT_OUTER_VEC_VER")))
+      (k/each (gpu (list (cons 7 5) (cons 8 0) (cons 8 6) (cons 8 8) (cons 8 9) (cons 9 0) (cons 10 0)))
+        (k/each ((v i64) versions)
+          (k/each ((off str) (list "" "0" "1" "10"))
+            (let ((hw (and (not (equal off "1")) (or (> (car gpu) 8) (and (= (car gpu) 8) (>= (cdr gpu) 9))))))
+              (k/scope
+                (k/chk! "FP8 features"
+                  (= (l/fp8-caps (car gpu) (cdr gpu) v (env off)) (fx+ (if hw 1 0) (if (and hw (fx>= v outer)) 2 0)))))))))
+      (k/scope
+        (k/chk! "SM89 without the outer vector" (= (l/fp8-caps 8 9 120899 (env "")) 1))
+        (k/chk! "SM89 with the outer vector" (= (l/fp8-caps 8 9 120900 (env "")) 3))
+        (k/chk! "SM86" (= (l/fp8-caps 8 6 120900 (env "")) 0))
+        (k/times (major 8 13)
+          (k/each ((v i64) versions)
+            (k/chk! "FP4 features" (= (l/fp4-caps major v (k/zbuf 24)) (if (and (fx>= major 10) (fx>= v 120800)) 1 0))))))))
+
+  ;; Algorithm, workspace and accumulator of FP8 launches, then those of FP4 launches with and without a graph workspace.
+  (def- check-algorithms () -> bool !ffi
+    (k/times (f 0 32)
+      (k/scope
+        (let* ((o (k/zbuf 24)) (det (has? f 1)) (ws (has? f 4)) (ok (or ws (has? f 2))) (got (l/fp8-algo f 1024 2048 o)))
+          (k/chk! "FP8 algorithm"
+            (and (= got (if ok 1 0))
+                 (or (not ok)
+                     (k/same-words? o (list (cond ((not ws) 2) (det 1) (t 0)) (cond ((not ws) 0) (det 2048) (t 1024))
+                                            (cond ((has? f 8) 0) ((has? f 16) 1) (t 2))))))))))
+    (k/times (f 0 8)
+      (k/times (g 0 2)
+        (k/scope
+          (let* ((o (k/zbuf 24)) (det (has? f 1)) (short (and (has? f 2) (fx= g 0))) (free (has? f 4))
+                 (got (l/fp4-ws f 1024 2048 4096 (if (fx= g 1) 8192 0) o)))
+            (k/chk! "FP4 workspace"
+              (and (= got (if (and short (not free)) 0 1))
+                   (k/same-words? o
+                     (if (and short free) (list 2 0 0)
+                       (list (cond (short -1) (det 1) (t 0)) (if det 2048 1024) (cond ((not (has? f 2)) 4096) ((fx= g 1) 8192) (t 0)))))))))))
+    t)
+
+  ;; Launch plan of the entry e with a deterministic, a classic and a workspace-free choice, for one key.
+  (def- check-launch-flags ((ep i64) (plain bool) (tb i64) (tf32 i64) (det i64) (classic i64) (free i64) (bytes i64)) -> bool !ffi
+    (k/scope
+      (let ((e (c/c-make "RtLtEntry" "workspace_size" 1024 "det_workspace_size" 2048 "has_no_workspace_algo" free "has_det_algo" det
+                         "prefer_classic" classic))
+            (key (c/c-make "RtLtKey" "m" 64 "n" 32 "k" 16 "tb" tb "dtype" (c/c-const "DT_BF16") "ep" ep "tf32" tf32)))
+        (k/times (f 0 64)
+          (k/scope
+            (let* ((o (k/zbuf 40)) (rc (l/launch-plan e key f o)) (d (and (has? f 2) (fx= det 1)))
+                   (cl (and (not (has? f 3)) (fx= classic 1) plain (fx= tf32 0) (has? f 4) (not (has? f 8)) (or (not (has? f 16)) (has? f 32)))))
+              (k/chk! "launch accepted" (= rc 1))
+              (k/chk! "launch plan"
+                (k/same-words? o
+                  (list (if d 1 0) (if d 2048 1024) (if cl 1 0) (if (and (has? f 16) (fx= free 0)) 1 0) bytes)))))))))
+
+  ;; Every launch flag for three epilogues and every combination of key and entry flags.
+  (def- check-launches () -> bool !ffi
+    (let ((none (c/c-const "RT_LT_NONE")) (back (c/c-const "RT_LT_BGRADB")))
+      (k/each ((ep i64) (list none (c/c-const "RT_LT_BIAS") back))
+        (k/times (i 0 32)
+          (let ((bit (fxand i 1)))
+            (check-launch-flags ep (fx= ep none) bit (fxand (fxshr i 1) 1) (fxand (fxshr i 2) 1) (fxand (fxshr i 3) 1) (fxshr i 4)
+                                (if (and (fx= ep back) (fx= bit 1)) 1024 0)))))))
+
+  ;; Forty bytes of handle and offset, the longest that fit.
+  (def- long-handle () -> str "18446744073709551615+1000000000000000000")
+  ;; 64 with 43 zeros before it.
+  (def- padded-64 () -> str "000000000000000000000000000000000000000000064")
+  ;; 45 zeros.
+  (def- padded-0 () -> str "000000000000000000000000000000000000000000000")
+  ;; -7 with 43 zeros after the sign.
+  (def- padded-minus-7 () -> str "-00000000000000000000000000000000000000000007")
+
+  ;; Packs count tokens of toks from first on with the runtime's packer: text, spans and the bytes used.
+  (def- packed ((toks (list str)) (first i64) (count i64)) -> (tuple int int i64) !ffi
+    (let* ((text (k/buf 128)) (spans (k/buf (fx* count (c/c-size "RtLtTokSpan"))))
+           (n (c/c-call "rt_lt_pack_tok_spans" (argv toks) first count text 128 spans)))
+      (vec text spans n)))
+
+  ;; Parses a wire line of verb whose numbers start at token first into a new RtLtVerbOut, and returns the status with it.
+  (def- parsed ((verb str) (toks (list str)) (first i64)) -> (pair int int) !ffi
+    (let* ((a (packed toks first 5)) (out (c/c-make "RtLtVerbOut")) (n (at a 2)))
+      (cons (l/verb-parse (env verb) (len toks) (k/copy! (k/buf n) (at a 0) n) (at a 1) out) out)))
+
+  ;; Handles with offsets, numbers with leading zeros, and what the packer makes of each.
+  (def- check-tokens () -> bool !ffi
+    (let ((h (long-handle)) (z (padded-64)))
+      (k/chk! "40-byte handle" (fx= (len h) 40))
+      (let ((id (k/zbuf 8)) (off (k/zbuf 8)) (has (k/zbuf 1)))
+        (k/chk! "handle and offset"
+          (and (c/c-call "rt_lt_parse_handle_off" (k/cstr h) id off has) (= (ffi-read-u64 id 0) (k/u64max))
+               (= (k/w off 0) 1000000000000000000) (fx= (ffi-read-u8 has 0) 1))))
+      (let* ((a (parsed "LT_GEMM" (list "0" "0" "LT_GEMM" "bias" h h h z "128" "256" "0" "1" h h) 7)) (o (cdr a)))
+        (k/chk! "LT_GEMM line"
+          (and (= (car a) 5) (= (c/c-get o "RtLtVerbOut.v0") 64) (= (c/c-get o "RtLtVerbOut.v1") 128) (= (c/c-get o "RtLtVerbOut.v2") 256)
+               (= (c/c-get o "RtLtVerbOut.v4") 1))))
+      (let* ((a (parsed "LT_GEMM_ACC" (list "0" "0" "LT_GEMM_ACC" "none" h h h h z "32" "16" "1" "0" h) 8)) (o (cdr a)))
+        (k/chk! "LT_GEMM_ACC line"
+          (and (= (car a) 3) (= (c/c-get o "RtLtVerbOut.v0") 64) (= (c/c-get o "RtLtVerbOut.v1") 32) (= (c/c-get o "RtLtVerbOut.v2") 16)
+               (= (c/c-get o "RtLtVerbOut.is_acc") 1))))
+      (let ((v (k/zbuf 24)))
+        (k/chk! "FP4 numbers with zeros"
+          (and (c/c-call "rt_fp4_parse_toks" (argv (list z (padded-minus-7) (padded-0))) 3 1 v) (k/same-words? v (list 64 -7 0))))
+        (k/chk! "FP4 sign inside" (not (c/c-call "rt_fp4_parse_toks" (argv (list "000-42")) 1 0 v)))
+        (k/chk! "FP4 2^64" (not (c/c-call "rt_fp4_parse_toks" (argv (list "0000000000000000000018446744073709551616")) 1 1 v))))
+      (let ((a (packed (list "-0007" "0" "012" "000-42" "1234567890123456789012345") 0 5)))
+        (k/chk! "tokens normalized or dropped"
+          (and (fx= (at a 2) 9) (equal (ffi-read-str (at a 0) 9) "-70120-42")
+               (= (c/c-get (+ (at a 1) (fx* 4 (c/c-size "RtLtTokSpan"))) "RtLtTokSpan.slen") 0))))))
+
+  ;; 1 when x holds.
+  (def- one ((x bool)) -> i64 (if x 1 0))
+
+  ;; Token ranges, heuristic counts, and the tune and retry policies over all their inputs.
+  (def- check-small-policies () -> bool !ffi
+    (k/chk! "token ranges"
+      (and (= (l/wire-tokens (env "LT_GEMM_ACC") 14) 2053) (= (l/wire-tokens (env "LT_GEMM") 14) 1797)
+           (= (c-wire-tokens 0 3 14) 0)))
+    (k/times (n -2 70) (k/chk! "heuristic count" (= (l/query-count n 64) (cond ((fx< n 0) 0) ((fx> n 64) 64) (t n)))))
+    (k/times (i 0 32)
+      (let ((a (has? i 1)) (b (has? i 2)) (c (has? i 4)) (d (has? i 8)) (hits (if (has? i 16) 2 1)))
+        (k/chk! "immediate tuning"
+          (= (l/tune-now (one a) (one b) (one c) (one d) hits) (one (and (not a) (or b (and (not c) (or d (fx<= hits 1))))))))
+        (k/chk! "retry without workspace" (= (l/retry? (one a) (if b 15 14) (one c) (one d)) (one (and a b c d)))))))
+
+  ;; Attributes and layouts of a descriptor for key, as the leaf status, attributes and layouts.
+  (def- descriptor ((key int) (ld i64) (flags i64) (bias i64) (aux i64) (auxld i64) (first i64)) -> (tuple int int int) !ffi
+    (let ((geom (c/c-make "RtLtDescGeom")) (attrs (k/buf (fx* 6 (c/c-size "RtLtDescAttr")))) (lays (k/buf (fx* 4 (c/c-size "RtLtDescLay")))))
+      (k/chk! "geometry"
+        (and (= (l/desc-geom key geom) 0) (or (fx< first 0) (= (c/c-get geom "RtLtDescGeom.transpose_first") first))))
+      (vec (l/desc-attrs geom ld flags bias aux auxld attrs lays) attrs lays)))
+
+  ;; Whether attribute i of a descriptor is id with value v.
+  (def- attr? ((d (tuple int int int)) (i i64) (id i64) (v int)) -> bool !ffi
+    (let ((a (+ (at d 1) (fx* i (c/c-size "RtLtDescAttr"))))) (and (= (c/c-get a "RtLtDescAttr.attr") id) (= (c/c-get a "RtLtDescAttr.val") v))))
+
+  ;; Whether a descriptor has four layouts of which the last is rows by cols with leading dimension ld.
+  (def- layout? ((d (tuple int int int)) (rows i64) (cols i64) (ld i64)) -> bool !ffi
+    (let ((a (+ (at d 2) (fx* 3 (c/c-size "RtLtDescLay")))))
+      (and (= (mod (/ (at d 0) 256) 256) 4) (= (c/c-get a "RtLtDescLay.rows") rows) (= (c/c-get a "RtLtDescLay.cols") cols)
+           (= (c/c-get a "RtLtDescLay.ld") ld))))
+
+  ;; The flags alone say whether a bias and an auxiliary output exist, and a backward epilogue takes the shape of its own
+  ;; operand for the fourth layout.
+  (def- check-descriptors () -> bool !ffi
+    (let* ((key (c/c-make "RtLtKey" "m" 64 "n" 64 "k" 64 "lda" 64 "ldb" 64 "ldc" 64 "dtype" (c/c-const "DT_F32")
+                          "ep" (c/c-const "RT_LT_RELU_AUX_BIAS")))
+           (d (descriptor key 64 3 0 0 128 -1)))
+      (k/chk! "bias and aux at address 0"
+        (and (= (mod (at d 0) 256) 6) (attr? d 3 (c/c-const "RT_LT_DESC_AUX_LD") 128) (attr? d 4 (c/c-const "RT_LT_DESC_BIAS_POINTER") 0)
+             (attr? d 5 (c/c-const "RT_LT_DESC_AUX_POINTER") 0)))
+      (k/chk! "no bias and aux despite addresses" (= (mod (at (descriptor key 64 0 4096 8192 128 -1) 0) 256) 3)))
+    (let* ((bf (c/c-const "DT_BF16"))
+           (a (c/c-make "RtLtKey" "m" 48 "n" 16 "k" 32 "ta" 0 "tb" 0 "lda" 32 "ldb" 16 "ldc" 16 "dtype" bf "ep" (c/c-const "RT_LT_BGRADA")))
+           (b (c/c-make "RtLtKey" "m" 48 "n" 16 "k" 32 "ta" 0 "tb" 1 "lda" 32 "ldb" 32 "ldc" 16 "dtype" bf "ep" (c/c-const "RT_LT_BGRADB"))))
+      (k/chk! "gradient of the left operand" (layout? (descriptor a 32 1 16384 0 0 2) 32 48 32))
+      (k/chk! "gradient of the right operand" (layout? (descriptor b 32 1 16384 0 0 1) 32 16 32))))
+
+  ;; The classic engine, a deterministic capture, and a transpose that needs scratch.
+  (def- check-launch-cases () -> bool !ffi
+    (let ((e (c/c-make "RtLtEntry" "has_det_algo" 1 "prefer_classic" 1 "workspace_size" 1024 "det_workspace_size" 2048))
+          (key (c/c-make "RtLtKey" "m" 64 "n" 64 "k" 64 "tb" 1 "dtype" (c/c-const "DT_F32") "ep" (c/c-const "RT_LT_NONE"))) (o (k/zbuf 40)))
+      (k/chk! "classic launch"
+        (and (= (l/launch-plan e key 4 o) 1) (= (k/w o 0) 0) (= (k/w o 1) 1024) (= (k/w o 2) 1) (= (k/w o 4) 0)))
+      (k/chk! "deterministic capture"
+        (and (= (l/launch-plan e key 22 o) 1) (= (k/w o 0) 1) (= (k/w o 1) 2048) (= (k/w o 2) 0) (= (k/w o 3) 1)))
+      (c/c-fill! key "RtLtKey" "ep" (c/c-const "RT_LT_BGRADB") "k" 16 "n" 32 "dtype" (c/c-const "DT_BF16"))
+      (k/chk! "transpose bytes" (and (= (l/launch-plan e key 0 o) 1) (= (k/w o 4) 1024)))))
+
+  ;; Sweep states past their own limits.
+  (def- check-sweep-limits () -> bool !ffi
+    (let ((tiles (k/u32s (list 1 2))) (stages (k/u32s (list 3 4))))
+      (k/each (v (list (list 2 0 0) (list 0 6 0) (list 0 0 1)))
+        (let ((s (c/c-make "RtLtSweepState" "inited" 1 "nt" 2 "ns" 2 "swz" 0 "ti" 1 "g" (nth 0 v) "si" (nth 1 v) "sw" (nth 2 v))))
+          (k/chk! "sweep state refused" (= (l/sweep-step tiles stages s) 0))))))
+
+  ;; Descriptors of FP8 and FP4 keys with a negative or a zero dimension, and scratch at the end of the address space.
+  (def- check-dimensions () -> bool !ffi
+    (let ((lays (k/buf (fx* 4 (c/c-size "RtLtDescLay")))) (attrs (k/buf (fx* 13 (c/c-size "RtLtDescAttr")))) (h (c/c-const "CUDA_R_16BF"))
+          (e4 28))
+      (k/chk! "FP8 rows below zero"
+        (= (l/fp8-attrs (c/c-make "RtFp8CacheKey" "m" -1 "n" 64 "k" 64 "a_cu_dt" e4 "b_cu_dt" e4 "c_cu_dt" h "d_cu_dt" h) attrs lays) 0))
+      (k/chk! "FP8 no inner dimension"
+        (= (l/fp8-attrs (c/c-make "RtFp8CacheKey" "m" 64 "n" 64 "k" 0 "a_cu_dt" e4 "b_cu_dt" e4 "c_cu_dt" h "d_cu_dt" h) attrs lays) 0))
+      (k/chk! "FP4 columns below zero"
+        (= (l/fp4-desc (c/c-make "RtFp4LtKey" "m" 64 "n" -16 "k" 64 "d_cu_dt" h "scale_mode" 1) 256 512 attrs lays) 0))))
+
+  ;; Scratch smaller than the request is not installed, and six dead graphs beside a live one give back what fits.
+  (def- check-fp8-pool () -> bool !ffi
+    (let ((pool (c/c-make "RtFp8PoolState" "n_streams" 1 "streams[0].scratch" 36864 "streams[0].sc_bytes" 1024)) (gs (graphs))
+          (geom (graph-geometry)) (freed (k/zbuf (fx* 8 (c/c-const "RT_MAX_CGRAPHS")))))
+      (k/chk! "undersized scratch"
+        (and (= (l/fp8-scratch pool gs geom (k/i64s (list 0 4096 0 0 0 40960 2048)) (k/i64s (list 0 0))) -2)
+             (= (c/c-get pool "RtFp8PoolState.streams[0].sc_bytes") 1024)))
+      (graph-use! gs 3 1)
+      (k/times (i 1 8)
+        (c/c-set-at! pool "RtFp8PoolState.graph_scratch[0]" i (fx* 4096 i))
+        (c/c-set-at! pool "RtFp8PoolState.graph_sc_bytes[0]" i (fx* 1024 i))
+        (c/c-set-at! pool "RtFp8PoolState.graph_ws[0]" i (fx+ 20480 i)))
+      (let ((r (l/fp8-reclaim pool gs geom 3 freed)))
+        (k/chk! "dead graphs reclaimed"
+          (and (= (mod r 65536) 2) (= (mod (/ r 65536) 65536) 0) (= (c/c-get pool "RtFp8PoolState.n_spare_graph_scratch") 4)
+               (= (c/c-get pool "RtFp8PoolState.n_spare_graph_ws") 4) (not (= (c/c-get-at pool "RtFp8PoolState.graph_scratch[0]" 3) 0))
+               (not (= (c/c-get-at pool "RtFp8PoolState.graph_ws[0]" 3) 0)))))))
+
+  ;; Every group.
+  (def check-oracles () -> bool !ffi
+    (check-engine-choice)
+    (check-waits)
+    (check-library-search)
+    (check-features)
+    (check-algorithms)
+    (check-launches)
+    (k/scope (check-tokens))
+    (k/scope (check-small-policies))
+    (k/scope (check-descriptors))
+    (k/scope (check-launch-cases))
+    (k/scope (check-sweep-limits))
+    (k/scope (check-dimensions))
+    (k/scope (check-fp8-pool))))

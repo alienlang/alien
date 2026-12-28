@@ -1,0 +1,361 @@
+;;; References for the path, migration and RecSys leaves, written from the C parsers those leaves replaced and independent of
+;;; them, with the differential and fuzz rounds that use them. Numbers are checked with exact integers, where the C code
+;;; tested for overflow digit by digit.
+
+(module w18_pure_drivers.path_cluster_refs
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w18_pure_drivers.path_cluster_leaves :as p)
+  (export ref-commit-verdict ref-stat-step ref-map-rc ref-val-f32 check-references check-fuzz)
+
+  ;; Whether bit b is set in the flags f.
+  (def- bit? ((f i64) (b i64)) -> bool (fx= (fxand (fxshr f b) 1) 1))
+
+  ;; Outcome of a commit for its eight status bits. Higher bits mean nothing.
+  (def ref-commit-verdict ((flags int)) -> i64
+    (let ((f (k/low8 flags)))
+      (cond
+        ((bit? f 6) 3)
+        ((bit? f 7) 4)
+        ((and (not (bit? f 0)) (bit? f 1) (not (and (bit? f 2) (bit? f 3)))) 1)
+        ((and (not (bit? f 0)) (not (bit? f 1)) (not (bit? f 4))) 2)
+        ((bit? f 5) 0)
+        (t 1))))
+
+  ;; Whether the device and inode at s are those from word i on.
+  (def- same-file? ((s int) (i i64)) -> bool !ffi (and (= (k/w s 0) (k/w s i)) (= (k/w s 1) (k/w s (fx+ i 1)))))
+
+  ;; What the seven words at s say about a file: unchanged, committed, watched, and both of the last two.
+  (def ref-stat-step ((s int)) -> i64 !ffi
+    (let* ((f (k/low8 (k/w s 6))) (staged (and (bit? f 0) (bit? f 3) (same-file? s 2)))
+           (committed (and (bit? f 1) (bit? f 3) (same-file? s 4))))
+      (fx+ (if staged 1 0)
+           (fx+ (if committed 2 0) (fx+ (if (bit? f 2) 4 0) (if (and committed (bit? f 2)) 8 0))))))
+
+  ;; Status of an unpacked module: rc for the plain caller, a CUDA status for the driver call.
+  (def ref-map-rc ((rc int) (got int) (want int) (cuda int)) -> int
+    (cond
+      ((= cuda 0) (if (and (= rc 0) (not (fx= (k/low32 got) (k/low32 want)))) -4 rc))
+      ((= rc 0) 0)
+      ((= rc -3) 2)
+      (t 200)))
+
+  ;; Float i of the n bytes at p. One that the bytes do not cover counts as zero.
+  (def- float-at ((p int) (n i64) (i i64)) -> f64 !ffi (if (fx<= (fx* 4 (fx+ i 1)) n) (ffi-read-f32 p (fx* 4 i)) 0.0))
+
+  ;; Whether x is a finite number of at least zero.
+  (def- rate? ((x f64)) -> bool (and (k/finite? x) (not (f64< x 0.0))))
+
+  ;; Whether x is a rate below one.
+  (def- beta? ((x f64)) -> bool (and (rate? x) (f64< x 1.0)))
+
+  ;; Whether x is finite and positive.
+  (def- step? ((x f64)) -> bool (and (k/finite? x) (f64> x 0.0)))
+
+  ;; Whether the floats in the n bytes at p fit RecSys verb v.
+  (def ref-val-f32 ((v i64) (p int) (n i64)) -> i64 !ffi
+    (let* ((a (float-at p n 0)) (b (float-at p n 1)) (c (float-at p n 2)) (d (float-at p n 3)) (e (float-at p n 4)))
+      (if (cond
+            ((or (fx= v 3) (fx= v 4)) (and (fx>= n 8) (rate? a) (step? b)))
+            ((fx= v 10) (and (fx>= n 4) (rate? a)))
+            ((fx= v 11) (and (fx>= n 20) (rate? a) (beta? b) (beta? c) (step? d) (rate? e)))
+            ((fx= v 14) (and (fx>= n 4) (k/finite? a)))
+            (t (and (fx>= v 1) (fx<= v 15)))) 1 0)))
+
+  ;; Value of the digits of s from i on, or -1 when one of them is no digit.
+  (def- digits ((s str) (i i64) (acc int)) -> int
+    (cond
+      ((fx>= i (len s)) acc)
+      ((or (fx< (byte s i) 48) (fx> (byte s i) 57)) -1)
+      (t (digits s (fx+ i 1) (+ (* acc 10) (fx- (byte s i) 48))))))
+
+  ;; The decimal number s with an optional minus sign, or nil when it is not one or does not fit 32 or 64 bits.
+  (def- ref-dec ((s str) (narrow bool)) -> (? int)
+    (let* ((neg (and (fx> (len s) 0) (fx= (byte s 0) 45)))
+           (mag (if (fx= (len s) (if neg 1 0)) -1 (digits s (if neg 1 0) 0)))
+           (v (if neg (- 0 mag) mag))
+           (lim (if narrow (k/two31) 9223372036854775808)))
+      (if (or (< mag 0) (< v (- 0 lim)) (>= v lim)) nil v)))
+
+  ;; The 32-bit number s when it is from lo to hi, else nil.
+  (def- ref-rng ((s str) (lo int) (hi int)) -> (? int)
+    (let ((v (ref-dec s t))) (if (or (null v) (< v lo) (> v hi)) nil v)))
+
+  ;; What a word of a buffer filled with A5h bytes holds.
+  (def- unset () -> int -6510615555426900571)
+
+  ;; rc 0 with the eight result words vs, or rc bad when one of them is nil. Words past the list stay as they were.
+  (def- result8 ((vs (list any)) (bad i64)) -> (pair i64 (list int))
+    (if (member nil vs) (cons bad nil)
+      (cons 0 (append vs (list-of-unset (fx- 8 (len vs)))))))
+
+  ;; n words that nobody has written.
+  (def- list-of-unset ((n i64)) -> (list int) (if (fx<= n 0) nil (cons (unset) (list-of-unset (fx- n 1)))))
+
+  ;; Arguments of a send: guest, way, slot, tokens, last token, mode and flag.
+  (def- ref-send ((s any) (c any)) -> (pair i64 (list int))
+    (let ((r (result8 (list (ref-rng (s 0) 0 (- (c 0) 1)) (ref-rng (s 1) 0 (- (c 1) 1)) (ref-rng (s 2) 0 (- (c 2) 1))
+                            (ref-rng (s 3) 1 (c 3)) (ref-rng (s 4) 0 (- (c 4) 1))
+                            (cond ((equal (s 5) "bulk_fp8") 1) ((equal (s 5) "bulk") 0) (t -1))
+                            (ref-rng (s 6) 0 1)) -2)))
+      (cond
+        ((or (<= (c 0) 0) (<= (c 1) 0) (<= (c 2) 0) (<= (c 3) 0) (<= (c 4) 0)) (cons -2 nil))
+        ((and (fx= (car r) 0) (= (nth 5 (cdr r)) -1)) (cons -3 nil))
+        (t r))))
+
+  ;; Result of migration verb v on the tokens toks in context ctx: rc and, when it is 0, the eight result words.
+  (def- ref-mig ((v i64) (toks (list str)) (ctx (list int))) -> (pair i64 (list int))
+    (let* ((c (lambda ((i i64)) -> any (nth i ctx)))
+           (s (lambda ((i i64)) -> any (nth i toks)))
+           (pending (not (= (c 7) 0))))
+      (cond
+        ((and (or (fx= v 3) (fx= v 4) (fx= v 8)) pending) (cons -1 nil))
+        ((and (fx= v 5) (not pending)) (cons -1 nil))
+        ((fx= v 3) (ref-send s c))
+        ((fx= v 4)
+         (if (or (<= (c 0) 0) (<= (c 1) 0) (<= (c 2) 0) (not (equal (s 4) "bulk"))) (cons -2 nil)
+           (result8 (list (ref-rng (s 0) 0 (- (c 0) 1)) (ref-rng (s 1) 0 (- (c 1) 1)) (ref-rng (s 2) 0 (- (c 2) 1))
+                          (ref-rng (s 3) 0 2)) -2)))
+        ((fx= v 5)
+         (if (<= (c 2) 0) (cons -2 nil) (result8 (list (ref-rng (s 0) 0 (- (c 2) 1)) (ref-rng (s 1) 0 2)) -2)))
+        ((fx= v 6) (if (<= (c 5) 0) (cons -2 nil) (result8 (list (ref-rng (s 0) 1 (c 5))) -2)))
+        ((fx= v 7)
+         (if (or (not (= (c 6) 0)) (<= (c 3) 0)) (cons -2 nil) (result8 (list (ref-rng (s 0) 0 (- (c 3) 1))) -2)))
+        ((fx= v 8)
+         (if (or (<= (c 2) 0) (<= (c 3) 0)) (cons -2 nil)
+           (result8 (list (ref-rng (s 0) 0 (- (c 2) 1)) (ref-rng (s 1) 1 (c 3))) -2)))
+        (t (cons -2 nil)))))
+
+  ;; RecSys verbs 1 to 15: argument count, slots, first float slot, floats, dtype, operation, first integer and integers.
+  (def- rv2-rows () -> (list (list i64))
+    (list (list 11 5 0 0 8 0 5 6) (list 11 5 0 0 7 0 5 6) (list 22 12 20 2 8 1 12 8) (list 22 12 20 2 7 1 12 8)
+          (list 8 4 0 0 0 2 4 4) (list 7 3 0 0 0 3 3 4) (list 6 3 0 0 0 4 3 3) (list 7 4 0 0 0 5 4 3)
+          (list 8 3 0 0 0 6 3 5) (list 6 4 5 1 0 7 4 1) (list 12 6 6 5 0 8 11 1) (list 6 2 0 0 0 9 2 4)
+          (list 6 2 0 0 0 9 2 4) (list 8 2 0 0 0 10 2 6) (list 8 2 0 0 0 11 2 6)))
+
+  ;; The row of verb v.
+  (def- rv2-row ((v i64)) -> (list i64) (nth (fx- v 1) (rv2-rows)))
+
+  ;; Whether argument i of verb v is a 64-bit number: strides and offsets are, dimensions are not.
+  (def- wide? ((v i64) (i i64)) -> bool
+    (or (and (fx= v 9) (fx>= i 3) (fx<= i 7)) (and (fx= v 14) (fx>= i 3) (fx<= i 6))))
+
+  ;; The n integers of verb v from argument i on, with nil for each that does not parse.
+  (def- rv2-ints ((v i64) (toks (list str)) (i i64) (n i64)) -> (list any)
+    (if (fx= n 0) nil
+      (cons (ref-dec (nth i toks) (not (wide? v i))) (rv2-ints v toks (fx+ i 1) (fx- n 1)))))
+
+  ;; vs with zeros up to n words.
+  (def- padded ((vs (list int)) (n i64)) -> (list int)
+    (if (fx= n 0) nil (cons (if (null vs) 0 (car vs)) (padded (if (null vs) nil (cdr vs)) (fx- n 1)))))
+
+  ;; 1 when v is not zero.
+  (def- flag ((v int)) -> i64 (if (= v 0) 0 1))
+
+  ;; The words of the allocation request of verb v for its integers a, after the operation.
+  (def- rv2-request ((v i64) (dtype i64) (a (list int))) -> (list int)
+    (let ((n (lambda ((i i64)) -> any (nth i a))))
+      (cond
+        ((fx<= v 4) (cons dtype a))
+        ((or (fx= v 7) (fx= v 8)) (list (n 0) (n 1)))
+        ((fx= v 9) (list (n 0) (n 1) (n 2) (flag (n 3)) (flag (n 4))))
+        ((or (fx= v 12) (fx= v 13)) (cons (if (fx= v 12) 1 0) a))
+        ((fx= v 11) nil)
+        (t a))))
+
+  ;; Result of RecSys verb v on argc of the tokens toks: rc and, when it is 0, the sixteen command and request words.
+  (def- ref-rv2 ((v i64) (toks (list str)) (argc i64)) -> (vec any)
+    (let* ((d (rv2-row v)) (scaled (and (fx= v 14) (fx= argc 9)))
+           (a (rv2-ints v toks (nth 6 d) (nth 7 d))))
+      (if (or (and (not (fx= argc (nth 0 d))) (not scaled)) (not (null (member nil a)))) (vec -1 nil nil)
+        (vec 0
+             (padded (append (list v (nth 1 d) (if scaled 8 (nth 2 d)) (if scaled 1 (nth 3 d)) (nth 4 d) (nth 5 d)) a) 16)
+             (padded (cons (nth 5 d) (rv2-request v (nth 4 d) a)) 16)))))
+
+  ;; Compares verb v of the migration parser with the reference, all result words included. Returns whether it accepted.
+  (def- diff-mig ((v i64) (toks (list str)) (ctx (list int))) -> bool !ffi
+    (k/scope
+      (let* ((o (k/dirty 64 165)) (rc (p/parse-mig v toks ctx o)) (want (ref-mig v toks ctx)))
+        (k/chk! "migration parser result" (= rc (car want)))
+        (if (= rc 0) (k/chk! "migration parser words" (k/same-words? o (cdr want))) nil))))
+
+  ;; The same for RecSys verb v with argc arguments.
+  (def- diff-rv2 ((v i64) (toks (list str)) (argc i64)) -> bool !ffi
+    (k/scope
+      (let* ((cmd (k/buf 128)) (req (k/buf 128)) (rc (p/parse-rv2 v toks argc cmd req)) (want (ref-rv2 v toks argc)))
+        (k/chk! "recsys parser result" (= rc (at want 0)))
+        (if (= rc 0)
+          (k/chk! "recsys parser words" (and (k/same-words? cmd (at want 1)) (k/same-words? req (at want 2))))
+          nil))))
+
+  ;; Whether v is an unsigned 32-bit number.
+  (def- u32? ((v int)) -> bool (and (>= v 0) (< v (k/two32))))
+
+  ;; Whether the 32 bytes at o are the frame of the twelve words b.
+  (def- batch-frame? ((o int) (b any)) -> bool !ffi
+    (and (= (k/w32 o 0) (b 0)) (= (k/w32 o 1) (if (= (b 10) 0) 75 4294967295)) (= (k/w o 1) (b 6))
+         (= (k/w o 2) (mod (+ (b 7) 18446744073709551616) 9223372036854775808)) (= (k/w32 o 6) (b 8)) (= (k/w32 o 7) (b 9))))
+
+  ;; Whether a batch change with the twelve words b must be framed.
+  (def- batch-ok? ((b any)) -> bool
+    (and (not (= (b 1) 0)) (= (b 2) (b 4)) (>= (b 5) 1) (= (b 3) (b 5)) (u32? (b 0)) (u32? (b 8)) (u32? (b 9))))
+
+  ;; Compares a batch change with the reference. A refused one must leave its output alone.
+  (def- diff-batch ((ws (list int))) -> bool !ffi
+    (k/scope
+      (let* ((b (lambda ((i i64)) -> any (nth i ws))) (o (k/dirty 32 165)) (ok (batch-ok? b))
+             (rc (p/mig-batch (k/i64s ws) 96 o 32)))
+        (k/chk! "batch change"
+          (and (= rc (if ok 0 -1)) (if ok (batch-frame? o b) (k/filled? o 165 0 32))))
+        (= rc 0))))
+
+  ;; A distinct value for argument i of verb v, so that swapped fields show.
+  (def- marked ((v i64) (i i64)) -> str
+    (let ((n (if (wide? v i) (fx+ 1099511627776 i) (fx+ 100 i)))) (str (if (fx= (fxand i 1) 1) (fx- 0 n) n))))
+
+  ;; toks with token i replaced by s.
+  (def- with-token ((toks (list str)) (i i64) (s str)) -> (list str)
+    (if (fx= i 0) (cons s (cdr toks)) (cons (car toks) (with-token (cdr toks) (fx- i 1) s))))
+
+  ;; ws with word i replaced by v.
+  (def- with-word ((ws (list int)) (i i64) (v int)) -> (list int)
+    (if (fx= i 0) (cons v (cdr ws)) (cons (car ws) (with-word (cdr ws) (fx- i 1) v))))
+
+  ;; Differential checks on accepted requests, then each field of a batch change just out of range.
+  (def check-references () -> bool !ffi
+    (k/times (v 1 16)
+      (let ((toks (k/listing (lambda ((i i64)) -> any (marked v i)) 24)))
+        (k/chk! "recsys accepted" (diff-rv2 v toks (nth 0 (rv2-row v))))
+        (cond
+          ((fx= v 9) (k/chk! "GEMM flags accepted" (diff-rv2 v (with-token (with-token toks 6 "0") 7 "5") 8)))
+          ((fx= v 14) (k/chk! "scaled copy accepted" (diff-rv2 v toks 9)))
+          (t nil))))
+    (k/each (row (list (list 3 "7" "5" "3" "64" "123" "bulk_fp8" "1") (list 4 "7" "5" "3" "2" "bulk" "" "")
+                       (list 5 "3" "2" "" "" "" "" "") (list 6 "3" "" "" "" "" "" "") (list 7 "1022" "" "" "" "" "" "")
+                       (list 8 "3" "64" "" "" "" "" "")))
+      (k/chk! "migration accepted"
+        (diff-mig (car row) (cdr row) (list 16 8 4 1024 32000 4 0 (if (fx= (car row) 5) 1 0) 0 0))))
+    (let ((ok (list 4294967295 1 0 4 0 4 9 -1 4294967295 4294967295 0 0)))
+      (k/chk! "largest batch change" (diff-batch ok))
+      (k/each (bad (list (cons 0 4294967297) (cons 8 4294967298) (cons 9 4294967304)))
+        (k/each (v (list (cdr bad) -1))
+          (k/scope
+            (k/chk! "batch change range"
+              (= (p/mig-batch (k/i64s (with-word ok (car bad) v)) 96 (k/buf 32) 32) -1)))))))
+
+  ;; Tokens that a parser could get wrong.
+  (def- odd-tokens () -> (list str)
+    (list "0" "1" "-1" "-0" "007" "" "+1" " 1" "1 " "12a" "-" "bulk" "bulk_fp8" "bulk_fp" "2147483647" "2147483648"
+          "-2147483648" "-2147483649" "4294967297" "9223372036854775807" "-9223372036854775808" "9223372036854775808"
+          "-9223372036854775809" "18446744073709551617"))
+
+  ;; Words at the limits of the integer types.
+  (def- edges () -> (list int)
+    (list 0 1 -1 2 75 2147483647 2147483648 4294967295 4294967296 4294967297 (k/imax) (k/imin)))
+
+  ;; A random one of the 24 odd tokens.
+  (def- odd-token () -> str !ffi (nth (k/below64 24) (odd-tokens)))
+
+  ;; A random one of the 12 edge words.
+  (def- edge () -> int !ffi (nth (k/below64 12) (edges)))
+
+  ;; A random argument i for RecSys verb v, one in 24 of them odd.
+  (def- fuzz-token ((v i64) (i i64)) -> str !ffi
+    (let ((s (str (if (wide? v i) (k/next-i64) (k/signed32 (k/next64)))))) (if (fx= (k/below64 24) 0) (odd-token) s)))
+
+  ;; How far argument i of migration verb v ranges: a little past what the context allows.
+  (def- mig-limit ((v i64) (i i64)) -> i64
+    (nth i (nth (fx- v 3) (list (list 17 9 5 1026 32002 2 3) (list 17 9 5 4 2 1 1) (list 5 4 1 1 1 1 1)
+                                (list 6 1 1 1 1 1 1) (list 1026 1 1 1 1 1 1) (list 5 1026 1 1 1 1 1)))))
+
+  ;; A random argument i for migration verb v, one in twelve of them odd.
+  (def- fuzz-mig-token ((v i64) (i i64)) -> str !ffi
+    (let* ((n (k/below64 (mig-limit v i)))
+           (s (cond
+                ((and (fx= v 3) (fx= i 5)) (if (fx= (k/below64 2) 1) "bulk_fp8" "bulk"))
+                ((and (fx= v 4) (fx= i 4)) "bulk")
+                (t (str n)))))
+      (if (fx= (k/below64 12) 0) (odd-token) s)))
+
+  ;; Counts an accepted request in word i of the tally.
+  (def- tally! ((counts int) (i i64) (ok bool)) -> i64 !ffi (if ok (k/w! counts i (fx+ (k/wfx counts i) 1)) 0))
+
+  ;; Round it of the parser fuzz: mostly valid requests with some corruption, so that both outcomes occur.
+  (def- fuzz-parsers ((it i64) (counts int)) -> i64 !ffi
+    (let* ((v (fx+ 1 (fxmod it 15))) (mv (fx+ 3 (fxmod it 6)))
+           (n (fx+ (nth 0 (rv2-row v)) (if (fx= v 14) (k/below64 2) 0)))
+           (toks (k/listing (lambda ((i i64)) -> any (fuzz-token v i)) 24))
+           (argc (if (fx= (k/below64 16) 0) (if (fx= (k/below64 2) 1) (fx+ n 1) (fx- n 1)) n)))
+      (tally! counts (fx+ 5 v) (diff-rv2 v toks argc))
+      (let* ((spec (if (fx= (k/below64 4) 0) 1 0)) (flip (fx= (k/below64 8) 0))
+             (ctx (list 16 8 4 1024 32000 4 spec (if (eq (fx= mv 5) flip) 0 1) 0 0))
+             (hostile (if (fx= (k/below64 8) 0) (let ((v (edge))) (with-word ctx (k/below64 8) v)) ctx)))
+        (tally! counts (fx- mv 3) (diff-mig mv (k/listing (lambda ((i i64)) -> any (fuzz-mig-token mv i)) 7) hostile)))
+      (let* ((b0 (edge)) (b8 (edge)) (b9 (edge)) (b6 (k/next-i64)) (b7 (k/next-i64)) (b10 (k/below64 2))
+             (ws (list b0 1 0 4 0 4 b6 b7 b8 b9 b10 0))
+             (bad (if (fx= (k/below64 4) 0) (let ((v (edge))) (with-word ws (fx+ 1 (k/below64 5)) v)) ws)))
+        (tally! counts 21 (diff-batch bad)))))
+
+  ;; What state operation op must return for the arguments at a, or nil when only the leaf knows.
+  (def- state-want ((op i64) (gn i64) (a int) (an i64)) -> (? i64) !ffi
+    (cond
+      ((or (fx< an 48) (and (not (fx= op 1)) (fx< gn 832)) (fx> op 5)) -1)
+      ((fx= op 5) 1)
+      ((fx= op 0) (if (= (k/w a 0) 0) 0 (k/i32-at a 2)))
+      (t nil)))
+
+  ;; Leaves of the path guard and the PTX pool on random bytes: in, out and tab make new blocks: n input bytes,
+  ;; m undefined bytes and an m-byte table with random contents.
+  (def- fuzz-path ((in (fn () int !ffi)) (out (fn () int !ffi)) (tab (fn () int !ffi)) (n i64) (m i64) (f0 int) (f1 int) (f2 int)) -> bool !ffi
+    (let ((a (in)))
+      (k/chk! "fuzz commit verdict" (= (p/pg-verdict f0) (ref-commit-verdict f0)))
+      (k/chk! "fuzz stat step" (= (p/pg-stat-step a n) (if (fx< n 56) -1 (ref-stat-step a))))
+      (k/chk! "fuzz status map" (= (p/z-map-rc f0 f1 f2 (fxand (k/low8 f0) 1)) (ref-map-rc f0 f1 f2 (fxand (k/low8 f0) 1))))
+      (k/chk! "fuzz posted header"
+        (= (p/mig-async a n f1 f2) (if (and (fx>= n 32) (= (k/w32 a 2) f1) (= (k/w32 a 5) f2)) 1 0)))
+      (let ((v (k/below64 18)))
+        (k/chk! "fuzz float operands" (= (p/rv2-f32 v a n) (ref-val-f32 v a n)))
+        (let* ((kind (k/below64 4)) (old (k/below64 3)))
+          (k/chk! "fuzz slab plan" (>= (p/pg-slab old kind f0 (in) n (out) m) -2)))
+        (k/chk! "fuzz committed names" (>= (p/pg-collect (in) n f0 (out) m) -1))
+        (k/chk! "fuzz parent directory" (>= (p/pg-unsafe-dir (in) n f0 (out) m) -1))
+        (k/chk! "fuzz blob plan" (let ((r (p/z-plan (in) n f0 (fxand (k/low8 f1) 1) (out) m))) (or (= r 0) (= r -1))))
+        (k/chk! "fuzz pool lookup"
+          (let ((r (p/z-pool f0 f1 f2 (in) n (k/next-i64)))) (and (>= r 0) (if (<= f2 0) (= r 0) (<= r f2)))))
+        (k/chk! "fuzz module slots"
+          (>= (p/z-slot (in) n (tab) m (tab) m f0 f1 f2 (fxand (k/low8 f0) 1)) -1))
+        (fuzz-wire in out tab n m f0 f1 v))))
+
+  ;; Migration and RecSys leaves on random bytes.
+  (def- fuzz-wire ((in (fn () int !ffi)) (out (fn () int !ffi)) (tab (fn () int !ffi)) (n i64) (m i64) (f0 int) (f1 int) (v i64)) -> bool !ffi
+    (k/chk! "fuzz migration verb" (let ((r (p/mig-verb (in) n f0 (fxand (k/low8 f1) 1)))) (and (>= r -2) (<= r 8))))
+    (k/chk! "fuzz migration arguments"
+      (let ((r (p/mig-args (k/below64 10) (in) n (in) n (in) n (out) m))) (and (>= r -3) (<= r 0))))
+    (k/chk! "fuzz migration header" (let ((r (p/mig-hdr (in) n (out) m))) (or (= r 0) (= r -1))))
+    (let* ((gn (fx- (k/below64 900) 16)) (op (k/below64 8)) (a (in)) (want (state-want op gn a n))
+           (r (p/mig-state (k/zbuf (k/size-of gn)) gn op a n)))
+      (if (null want) nil (k/chk! "fuzz migration state" (= r want))))
+    (k/chk! "fuzz batch change" (let ((r (p/mig-batch (in) n (out) m))) (or (= r 0) (= r -1))))
+    (k/chk! "fuzz recsys verb" (let ((r (p/rv2-verb (in) n))) (and (>= r 0) (<= r 15))))
+    (k/chk! "fuzz recsys arguments"
+      (let ((r (p/rv2-cmd v (in) n (in) n (fx- (k/below64 30) 2) (out) m (out) m))) (or (= r 0) (= r -1))))
+    (k/chk! "fuzz aliasing"
+      (let ((r (p/rv2-alias v (in) n (fx- (k/below64 16) 2) (tab) m))) (or (= r 0) (= r -1))))
+    (k/chk! "fuzz launches" (let ((r (p/rv2-launch v (in) n (in) n (out) m))) (or (= r -1) (= r 1) (= r 6))))
+    (k/chk! "fuzz GEMM config" (let ((r (p/rv2-gemm (in) n (in) n f0 (out) m))) (and (>= r -1) (<= r 2)))))
+
+  ;; 2,000 rounds over the parsers and over every leaf. Each parser must have accepted enough requests to count.
+  (def check-fuzz () -> bool !ffi
+    (k/seed64! 5871781006564002453)
+    (k/scope
+      (let ((counts (k/zbuf 176)))
+        (k/times (it 0 2000)
+          (fuzz-parsers it counts)
+          (k/scope
+            (let* ((raw (k/i64s (k/listing (lambda ((_i i64)) -> any (k/next64)) 32)))
+                   (n (fx- (k/below64 256) 16)) (m (fx- (k/below64 336) 16))
+                   (f0 (k/next-i64)) (f1 (k/next-i64)) (f2 (k/next-i64)))
+              (fuzz-path (lambda () -> int (k/copy! (k/buf (k/size-of n)) raw n)) (lambda () -> int (k/buf (k/size-of m)))
+                         (lambda () -> int (k/copy! (k/zbuf (k/size-of m)) raw (if (fx< m 256) m 256))) n m f0 f1 f2))))
+        (k/times (i 0 6) (k/chk! "enough migration requests accepted" (>= (k/w counts i) 20)))
+        (k/times (i 6 21) (k/chk! "enough recsys requests accepted" (>= (k/w counts i) 10)))
+        (k/chk! "enough batch changes accepted" (>= (k/w counts 21) 50))))))

@@ -1,0 +1,94 @@
+;;; Builds and runs the pure Alien drivers in this directory for the leaf suites of tests/ml/runtime_leaves/.
+;;;
+;;; Valgrind checks the leaves, the driver's reads of what they wrote and, in a production driver, the C runtime. UBSan
+;;; instruments only that C runtime: neither the leaves nor the drivers are C.
+
+(module w18_pure_drivers.driver_build
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_harness :as ch)
+  (export driver-dir build-leaf! build-driver! run-driver! memcheck-driver! production-argv preprocess-refused!)
+
+  ;; Where the drivers are, from the root of the repository.
+  (def driver-dir () -> str "tests/ml/runtime_leaves/w18_pure_drivers")
+
+  ;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+  (def- must-run! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Compiles the Typed Alien-S file src of the driver directory to obj, with the machine code verified. imports are the
+  ;; functions it may call outside, as name:words. Returns obj.
+  (def build-leaf! ((alien str) (src str) (imports (list str)) (obj str)) -> str !exec
+    (must-run! (cat "compile " src)
+      (append (list alien "--target" (ch/host-target) "--allow-static-mut" "--allow-fp-simd" "-O2" "--verify-ir" "--file"
+                    (sh/path-join (driver-dir) src) "--out-obj" obj)
+              (if (null imports) nil (list "--allow-extern-leaf" (string-join imports ",")))))
+    obj)
+
+  ;; Linker flags that define the signature symbols obj asks for. Only an Alien-S file has such symbols, not a C function
+  ;; or an export of a driver.
+  (def- signature-flags ((lines (list str))) -> (list str)
+    (cond
+      ((null lines) nil)
+      ((s/contains (car lines) "xa_leafsig_")
+       (cons (cat "-Wl,--defsym=" (car (reverse (s/split-ws (s/trim (car lines))))) "=0") (signature-flags (cdr lines))))
+      (t (signature-flags (cdr lines)))))
+
+  ;; Objects and linker flags for the Typed Alien-S files srcs, each a file name and the functions it imports.
+  (def- build-leaves! ((alien str) (dir str) (srcs (list str))) -> (list str) !exec
+    (if (null srcs) nil
+      (let* ((ws (s/split-ws (car srcs))) (obj (build-leaf! alien (car ws) (cdr ws) (sh/path-join dir (cat (car ws) ".o")))))
+        (append (cons obj (if (null (cdr ws)) nil (signature-flags (s/split-lines (must-run! "nm" (list "nm" "-u" obj))))))
+                (build-leaves! alien dir (cdr srcs))))))
+
+  ;; Links driver name.aln with the Typed Alien-S files leaves (each a name, then name:words of every function it calls
+  ;; outside) and with link, which are objects and linker flags. The program is dir/name, or dir/name-tag. Returns its path.
+  (def build-driver! ((alien str) (cc str) (dir str) (name str) (tag str) (leaves (list str)) (link (list str))) -> str !exec
+    (let* ((exe (sh/path-join dir (if (equal tag "") name (cat name "-" tag)))) (obj (cat exe ".o")))
+      (must-run! (cat "compile " name)
+        (list alien "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves" "--file"
+              (sh/path-join (driver-dir) (cat name ".aln")) "--out-obj" obj))
+      (must-run! (cat "link " name)
+        (append (list cc "-O2" obj)
+                (append (build-leaves! alien dir (cons "driver_state.als" leaves))
+                        (append link (list "-o" exe "-pthread" "-ldl" "-lm")))))
+      exe))
+
+  ;; Fails unless the run r ended with status 0 and printed exactly want as its last line.
+  (def- expect-line! ((what str) (r (vec any)) (want str)) -> bool
+    (let ((lines (reverse (s/split-lines (s/trim (at r 1))))))
+      (if (and (fx= (at r 0) 0) (not (null lines)) (equal (car lines) want)) t
+        (error (cat what " failed (rc=" (str (at r 0)) "), want " want ": " (at r 1) (at r 2))))))
+
+  ;; Runs the driver exe on args. Its last line must be want.
+  (def run-driver! ((exe str) (args (list str)) (want str)) -> bool !exec
+    (expect-line! exe (sh/exec-cmd (cons exe args) "") want))
+
+  ;; Runs exe under Valgrind: no error, and no block of any kind left. False when Valgrind is missing. A debuginfod
+  ;; server would only slow the run down, so its address is taken away.
+  (def memcheck-driver! ((exe str) (want str)) -> bool (!fs-ro !exec)
+    (let ((vg (sh/which "valgrind")))
+      (if (null vg) nil
+        (expect-line! (cat "Valgrind " exe)
+          (sh/exec-env (list (cons "DEBUGINFOD_URLS" nil))
+            (list (str vg) "--quiet" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all"
+                  "--errors-for-leak-kinds=all" exe) "")
+          want))))
+
+  ;; Compiler command for a C file that includes the whole runtime: src to obj with the leaf flags defs. Without
+  ;; optimization every static function keeps the calling convention of the C ABI. extra comes last but for the files.
+  (def production-argv ((cc str) (src str) (obj str) (defs (list str)) (extra (list str))) -> (list str)
+    (append (list cc "-std=c11" "-O0" "-g" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                  "-Wno-unused-function" "-I." "-Iext/ml" "-Dmain=alien_ml_rt_main")
+            (append defs (append extra (list "-c" src "-o" obj)))))
+
+  ;; Whether the preprocessor refuses header hdr after the headers before, naming the missing macro want.
+  (def preprocess-refused! ((cc str) (defs (list str)) (before (list str)) (hdr str) (want str)) -> (vec any) !exec
+    (let ((r (sh/exec-cmd (append (list cc "-std=c11" "-I." "-Iext/ml" "-E")
+                                  (append defs (append (includes before) (list "-include" hdr "-x" "c" "/dev/null")))) "")))
+      (vec (and (not (fx= (at r 0) 0)) (s/contains (at r 2) want)) (at r 2))))
+
+  ;; Compiler flags that include each of the headers hs.
+  (def- includes ((hs (list str))) -> (list str)
+    (if (null hs) nil (cons "-include" (cons (car hs) (includes (cdr hs)))))))

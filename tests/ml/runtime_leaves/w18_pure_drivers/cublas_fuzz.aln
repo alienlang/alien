@@ -1,0 +1,133 @@
+;;; Random structs for all 52 cuBLAS leaves. Even rounds give every slice its full size, so that each leaf runs its body on
+;;; garbage. Odd rounds claim short and negative lengths. Every slice is a block of exactly the size it claims, so under
+;;; Valgrind a read or write past any of them fails, and without it a trap ends the driver.
+
+(module w18_pure_drivers.cublas_fuzz
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w18_pure_drivers.c_abi :as c)
+  (import w18_pure_drivers.cublas_leaves :as l)
+  (import w18_pure_drivers.cublas_units :only (graph-geometry))
+  (export check-fuzz)
+
+  ;; State of one round: whether slices have full size, its number r, a graph number, the packed row geometry, the four
+  ;; random words x, y, z and q, the big tables lease, graphs, entries and pool, and the three hostile lengths a, b and c.
+  (struct Round (full bool) (r i64) (gid int) (geom int) (x int) (y int) (z int) (q int) (lease int) (graphs int) (entries int) (pool int)
+    (a i64) (b i64) (c i64))
+
+  ;; Hostile length i.
+  (def- hostile ((i i64)) -> i64 (nth (fxmod i 9) (list -7 -1 0 1 7 16 48 64 256)))
+
+  ;; n in a full round, else the other number.
+  (def- pick ((s Round) (n int) (other int)) -> int (if (round-full s) n other))
+
+  ;; A random block of n bytes in a full round, else one of a hostile length.
+  (def- block ((s Round) (n int) (other i64)) -> int !ffi (k/claiming (pick s n other)))
+
+  ;; Low bits of v under the mask m.
+  (def- low ((v int) (m i64)) -> i64 (fxand (k/low8 v) m))
+
+  ;; Module A: stuck workspaces and graph leases.
+  (def- fuzz-a ((s Round)) -> bool !ffi
+    (let ((x (round-x s)) (y (round-y s)) (z (round-z s)) (r (round-r s)) (a (round-a s)) (b (round-b s)) (d (round-c s)) (gid (round-gid s))
+          (geom (round-geom s)) (lease (round-lease s)) (gs (round-graphs s)))
+      (l/cb-stuck-bytes x y z)
+      (l/cb-stuck-cap x y z)
+      (l/cb-policy (block s 1 a) (block s 1 b) (block s 4 d) (k/claiming a) x)
+      (l/cb-ws-add (block s 256 a) (pick s (fxmod r 15) x) (pick s 16 y) z r)
+      (l/cb-bmm-cfg (low x 7) (low y 1) z r (block s 48 a))
+      (l/reap-gid lease gs gid geom (block s 320 d))
+      (l/graph-freed lease gid (block s 16 b))
+      (l/drain-next (block s 4272 a) (low x 1) y)
+      (l/recycle-ws lease gs geom)
+      (l/extract-sc lease gid y (block s 24 b))
+      (l/claim-ws lease gs gid z geom (block s 8 d))
+      (l/claim-sc lease gs (block s 720 d) geom (block s 48 a))
+      (l/prepare-sc lease (pick s 4096 x) y (block s 18 b))
+      (l/buf-op (block s 400 a) (pick s 10 x) y (low z 3) (block s 40 b))
+      (l/warm-ws x y z r)
+      (l/pending (round-entries s) x (low y 1) (block s 512 b))
+      t))
+
+  ;; Module B: algorithm choice, descriptors, families, routes and wire lines.
+  (def- fuzz-b ((s Round)) -> bool !ffi
+    (let ((x (round-x s)) (y (round-y s)) (z (round-z s)) (r (round-r s)) (a (round-a s)) (b (round-b s)) (d (round-c s)))
+      (l/heur-scan (block s 720 a) (pick s 7 x) y (block s 32 b))
+      (l/heur-plan (block s 48 a) x y (block s 32 b))
+      (l/commit-algo (block s 320 a) (block s 96 b) (block s 96 d) x)
+      (l/install-algo (block s 320 a) (block s 64 b) x (block s 64 d) y)
+      (l/hot-tune (block s 320 a) x y z)
+      (l/sweep-step (block s 256 a) (block s 256 b) (block s 64 d))
+      (l/wait-step x y (low z 3) (round-q s) r)
+      (l/lt-policy (block s 1 a) (block s 4 b) (block s 1 d) x)
+      (l/cand-filter (block s 720 a) (pick s 7 x) (pick s 0 y) z (block s 64 b) (block s 64 d))
+      (l/desc-attrs (block s 128 a) x (low y 3) z r x (block s 96 b) (block s 128 d))
+      (l/fam-order x y (block s 17 a))
+      (l/fam-warm (block s 1160 a) x (block s 64 b) (block s 17 d))
+      (l/fam-fail (block s 1160 a) x (pick s (fxmod r 17) y))
+      (l/sym-route x (low y 3) (fx- (low z 3) 1) (block s 48 a) (block s 8 b))
+      (l/launch-plan (block s 320 a) (block s 48 b) x (block s 40 d))
+      (l/verb-parse (block s 7 a) (pick s 14 x) (block s 128 b) (block s 40 d) (block s 64 a))
+      t))
+
+  ;; Module C: FP8 features, pools, algorithms and descriptors, then the FP4 ones.
+  (def- fuzz-c ((s Round)) -> bool !ffi
+    (let ((x (round-x s)) (y (round-y s)) (z (round-z s)) (q (round-q s)) (r (round-r s)) (a (round-a s)) (b (round-b s)) (d (round-c s))
+          (geom (round-geom s)) (pool (round-pool s)) (gs (round-graphs s)))
+      (l/fp8-caps (low x 15) (low y 15) z (block s 1 a))
+      (l/fp8-capture (low x 3) y z r (block s 8 a))
+      (l/fp8-reclaim pool gs geom (low y 3) (block s 2064 d))
+      (l/fp8-scratch pool gs geom (block s 56 d) (block s 16 a))
+      (l/fp8-pick-ws pool gs geom (block s 48 d))
+      (l/fp8-detach pool (pick s (fxmod r 32) x) (block s 16 b))
+      (l/fp8-warm-mask pool (pick s 4096 x))
+      (l/fp8-heur (block s 720 a) (pick s 7 x) (block s 96 b) (low y 1) z (block s 24 d))
+      (l/fp8-collect (block s 720 a) (pick s 7 x) (pick s 7 y) (low z 1) r (block s 80 b))
+      (l/fp8-algo x y z (block s 24 a))
+      (l/fp8-pack (block s 160 a) x (block s 208 b))
+      (l/fp8-attrs (block s 52 a) (block s 208 b) (block s 128 d))
+      (l/fp8-bind (block s 52 a) (block s 48 b) (block s 96 d))
+      (l/fp8-h2h (low x 3) (low y 7) z r q (block s 16 a) (block s 16 b))
+      (l/fp8-path (block s 368 a) (fx+ (low x 1) 1) y (block s 32 b))
+      (l/fp4-caps (low x 15) y (block s 24 a))
+      (l/fp4-desc (block s 24 a) x y (block s 96 b) (block s 96 d))
+      (l/fp4-scan (block s 720 a) (pick s 7 x) y (block s 88 b))
+      (l/fp4-commit (block s 280 a) (block s 720 b) (block s 96 d) (block s 40 a))
+      (l/fp4-ws x y z q r (block s 24 a))
+      t))
+
+  ;; Fresh random bytes for part of p: n bytes from offset at.
+  (def- stir! ((p int) (at int) (n i64)) -> int !ffi (k/fill64! (+ p at) n))
+
+  ;; Changes the control words of the big tables, one row of each in turn. The offsets are those of the counters and
+  ;; bit masks that steer the lease leaves.
+  (def- stir-tables! ((r i64) (lease int) (graphs int) (entries int) (pool int)) -> int !ffi
+    (let ((row (c/c-size "RtCudaGraph")))
+      (stir! lease 185760 3016)
+      (stir! lease (fx* 576 (fxmod r 258)) 576)
+      (stir! lease 7728 136)
+      (stir! lease 1024 512)
+      (stir! pool (fx* 576 (fxmod r 13)) 376)
+      (stir! pool 7728 136)
+      (stir! entries (fx* 320 (fxmod r 256)) 320)
+      (stir! graphs (fx* row (fxmod r 258)) row)))
+
+  ;; 128 rounds over all 52 leaves.
+  (def check-fuzz () -> bool !ffi
+    (k/seed64! 11400714819323198485)
+    (k/scope
+      (let ((lease (k/claiming (c/c-size "RtLtLeaseCore"))) (pool (k/claiming (c/c-size "RtFp8PoolState")))
+            (entries (k/claiming (fx* (c/c-const "RT_LT_CACHE_SIZE") (c/c-size "RtLtEntry"))))
+            (graphs (k/claiming (fx* (c/c-const "RT_MAX_CGRAPHS") (c/c-size "RtCudaGraph")))))
+        (k/chk! "sizes of the big tables"
+          (and (= (k/size lease) 188776) (= (k/size pool) 7864) (= (k/size entries) 81920)))
+        (k/times (r 0 128)
+          (k/scope
+            (stir-tables! r lease graphs entries pool)
+            (let* ((full (fx= (fxand r 1) 0)) (a (hostile r)) (b (hostile (fx* 3 r))) (d (hostile (fx* 5 r))) (x (k/next-i64)) (y (k/next-i64))
+                   (z (k/next-i64)) (q (k/next-i64))
+                   (s (make-round full r (if full (fx+ 1 (fxmod r 257)) x) (if full (graph-geometry) y) x y z q
+                                  (if full lease (k/claiming a)) (if full graphs (k/claiming b)) (if full entries (k/claiming a))
+                                  (if full pool (k/claiming a)) a b d)))
+              (fuzz-a s)
+              (fuzz-b s)
+              (fuzz-c s))))))))

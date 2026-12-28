@@ -1,0 +1,259 @@
+;;; Steps of the inverse STFT leaves: where a plan puts its buffers, what the window tables hold, and the tables of the
+;;; extended-range transform. Short tables and hostile sizes must be refused.
+
+(module w18_pure_drivers.cpu_pr1_istft
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w18_pure_drivers.cpu_pr1_leaves :as p)
+  (import w18_pure_drivers.cpu_pr1_plans :only (request))
+  (export check-steps)
+
+  (extern-c c-ldexp "ldexp" ((x f64) (e i32)) -> f64)
+
+  ;; A request for transforms of n samples every hop: ns are the element counts of both spectra and the window.
+  (def- stft ((n int) (hop int) (center int) (out int) (ns (list int)) (nt int)) -> int !ffi
+    (request (list n hop center out) (list 1 1 1) ns nt))
+
+  ;; Plans r into the 22 plan words and 386 table words at pl, which the runtime keeps in one block. Both halves have
+  ;; blocks of their own while the leaf runs.
+  (def- plan! ((r int) (pl int)) -> i64 !ffi
+    (k/scope
+      (let* ((head (k/buf 176)) (tab (k/buf 3088)) (rc (p/plan-all r 184 head 176 tab 3088)))
+        (if (fx= rc 0) (progn (k/copy! pl head 176) (k/copy! (+ pl 176) tab 3088)) nil)
+        rc)))
+
+  ;; Buffers of thread t and the ones after it follow at, aligned and apart. Returns the end of the last.
+  (def- buffers-from ((pl int) (n i64) (t0 i64) (at int)) -> int !ffi
+    (if (= t0 (k/w pl 6)) at
+      (let ((fft (k/w pl (fx+ 278 t0))) (ola (k/w pl (fx+ 342 t0))))
+        (k/chk! "thread buffers" (and (>= fft at) (= (mod fft 8) 0) (>= ola (+ fft (fx* 16 n))) (= (mod ola 8) 0)))
+        (buffers-from pl n (fx+ t0 1) (+ ola (- (k/w pl (fx+ 214 t0)) (k/w pl (fx+ 150 t0))))))))
+
+  ;; Random number from lo to hi.
+  (def- rnd ((lo i64) (hi i64)) -> i64 !ffi (fx+ lo (fxmod (fxshr (k/next32 1664525 1013904223) 8) (fx+ (fx- hi lo) 1))))
+
+  ;; A random request: the plan is that of the plain planner, and its buffers follow the window tables inside scratch.
+  (def- check-layout () -> bool !ffi
+    (k/scope
+      (let* ((n (fxshl 1 (rnd 1 10))) (hop (rnd (fx/ (fx+ n 3) 4) n)) (nf (rnd 1 90)) (nt (rnd 1 9)) (bins (fx* nf (fx+ (fx/ n 2) 1)))
+             (pl (k/buf 3264)) (old (k/buf 176)) (tab (k/buf 2048)))
+        (k/chk! "whole plan" (fx= (plan! (stft n hop 0 0 (list bins bins n) nt) pl) 0))
+        (k/chk! "plain plan"
+          (and (fx= (p/istft-plan (k/i64s (list n hop 0 0)) 32 65793 bins bins n nt old 176 tab 2048) 0) (k/same-bytes? pl old 176)
+               (k/same-bytes? (+ pl 176) tab (fx* 8 (k/wfx pl 6)))))
+        (let ((end (buffers-from pl n 0 (+ (fx+ (fx* 6 n) hop) (+ (k/w pl 12) (k/w pl 13))))) (acc (k/w pl 406)) (slots (k/w pl 407)))
+          (k/chk! "shared buffers"
+            (and (>= acc end) (= (mod acc 8) 0) (>= slots (+ acc (* (k/w pl 15) n))) (= (mod slots 8) 0)
+                 (<= (+ (+ (* slots 8) (if (> (k/w pl 6) 1) (fx* nf 4) 0)) 63) (k/w pl 21))))))))
+
+  ;; The divisions the runtime does between the two window steps: weight i of n over the peak, from sample off on.
+  (def- scaled! ((norm int) (off i64) (ws int) (n i64) (i i64) (peak f64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (ffi-write-f64 norm (fx* 8 (fx+ off i)) (f64/ (ffi-read-f64 ws (fx* 8 i)) peak)) (scaled! norm off ws n (fx+ i 1) peak))))
+
+  ;; Then the synthesis window: each normalized weight over the transform size.
+  (def- synthesis! ((norm int) (n i64) (i i64) (size f64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (ffi-write-f64 norm (fx* 8 (fx+ n i)) (f64* (ffi-read-f64 norm (fx* 8 i)) (f64/ 1.0 size))) (synthesis! norm n (fx+ i 1) size))))
+
+  ;; Both window steps for the wn weights at ws, with ni doubles of inverse energy at inv. Returns the first status that
+  ;; is not 0, or that of the second step.
+  (def- set-up! ((ws int) (wn i64) (r int) (pl int) (norm int) (inv int) (ni i64)) -> i64 !ffi
+    (k/scope
+      (let* ((pk (k/buf 16)) (n (k/wfx r 0)) (rc (p/window ws (fx* 8 wn) r 184 pl 3264 norm (fx* 16 n) pk 16)))
+        (if (not (fx= rc 0)) rc
+          (let ((peak (ffi-read-f64 pk 0)))
+            (scaled! norm (k/wfx pl 14) ws wn 0 peak)
+            (synthesis! norm n 0 (f64 (k/wfx pl 9)))
+            (p/setup r 184 pl 3264 (k/copy! (k/buf (fx* 8 n)) norm (fx* 8 n)) (fx* 8 n) (k/buf (fx* 32 n)) (fx* 32 n) inv
+                     (fx* 8 ni) 0 0 peak))))))
+
+  ;; Whether double i of p is x.
+  (def- is? ((p int) (i i64) (x f64)) -> bool !ffi (f64= (ffi-read-f64 p (fx* 8 i)) x))
+
+  ;; The request of the fixed checks: nine bins, four samples every two, centered, for one worker.
+  (def- small () -> int !ffi (stft 4 2 0 0 (list 9 9 4) 1))
+
+  ;; Status of the window steps for four weights.
+  (def- weights ((r int) (pl int) (ws (list f64))) -> i64 !ffi
+    (k/scope (set-up! (k/f64s ws) 4 r pl (k/buf 64) (k/buf 64) 8)))
+
+  ;; Tables of a window of twos, then the status of windows that are too uneven, not finite, or empty.
+  (def- check-windows ((r int) (pl int)) -> bool !ffi
+    (k/scope
+      (let ((norm (k/buf 64)) (inv (k/buf 64)))
+        (k/chk! "window of twos" (fx= (set-up! (k/f64s (list 2.0 2.0 2.0 2.0)) 4 r pl norm inv 8) 0))
+        (k/times (i 0 4) (k/chk! "normalized weight" (and (is? norm i 1.0) (is? norm (fx+ 4 i) 0.5))))
+        (k/times (i 0 8)
+          (k/chk! "inverse energy" (is? inv i (if (or (fx= i 2) (fx= i 3) (fx> i 5)) 0.5 0.25))))))
+    (k/chk! "NaN weight" (fx= (weights r pl (list 2.0 (k/nan) 2.0 2.0)) -11))
+    (k/chk! "ratio above 1e100" (fx= (weights r pl (list 2.0 (f64/ 2.0 1.01e100) 2.0 2.0)) 1))
+    (k/chk! "ratio below 1e100" (not (fx= (weights r pl (list 2.0 (f64/ 2.0 0.99e100) 2.0 2.0)) 1)))
+    (k/chk! "tiny weight" (fx= (weights r pl (list 2.0 1e-120 2.0 2.0)) 1))
+    (k/chk! "window with a gap" (fx= (weights r pl (list 2.0 0.0 2.0 2.0)) -3))
+    (k/chk! "subnormal first weight" (fx= (weights r pl (list (k/dbl-true-min) 2.0 2.0 2.0)) 1))
+    (k/w! r 20 2)
+    (k/chk! "subnormal first weight with DAZ" (fx= (weights r pl (list (k/dbl-true-min) 2.0 2.0 2.0)) 0))
+    (k/w! r 20 0)
+    (k/chk! "window of zeros" (fx= (weights r pl (list 0.0 0.0 0.0 0.0)) -12)))
+
+  ;; Tables one element short, and requests one word short.
+  (def- check-short-tables ((r int) (pl int)) -> bool !ffi
+    (k/scope
+      (let ((ws (k/f64s (list 0.0 0.0 0.0 0.0))) (norm (k/buf 64)) (pk (k/buf 16)) (n4 (k/f64s (list 0.0 0.0 0.0 0.0))) (en (k/buf 128))
+            (inv (k/buf 64)) (tab (k/buf 3088)) (head (k/buf 176)))
+        (k/chk! "short window buffers"
+          (and (fx= (p/window ws 32 r 184 pl 3264 (k/buf 56) 56 pk 16) -1)
+               (fx= (p/window (k/zbuf 40) 40 r 184 pl 3264 norm 64 pk 16) -1)))
+        (k/chk! "short peak or request"
+          (and (fx= (p/window ws 32 r 184 pl 3264 norm 64 (k/buf 8) 8) -1)
+               (fx= (p/window ws 32 (k/copy! (k/buf 176) r 176) 176 pl 3264 norm 64 pk 16) -1)))
+        (k/chk! "short setup"
+          (and (fx= (p/setup r 184 pl 3264 (k/zbuf 24) 24 en 128 inv 64 0 0 1.0) -1)
+               (fx= (p/setup r 184 (k/copy! (k/buf 2216) pl 2216) 2216 n4 32 en 128 inv 64 0 0 1.0) -1)))
+        (k/chk! "short plan"
+          (and (fx= (p/plan-all (k/copy! (k/buf 176) r 176) 176 head 176 tab 3088) -3)
+               (fx= (p/plan-all r 184 head 176 (k/buf 3080) 3080) -3))))))
+
+  ;; A copy of request r with the (word value) pairs of xs stored.
+  (def- changed ((r int) (xs (list (pair i64 int)))) -> int !ffi
+    (let ((c (k/copy! (k/buf 184) r 184))) (store-pairs! c xs)))
+
+  ;; Stores the (word value) pairs of xs in p.
+  (def- store-pairs! ((p int) (xs (list (pair i64 int)))) -> int !ffi
+    (if (null xs) p (progn (k/w! p (car (car xs)) (cdr (car xs))) (store-pairs! p (cdr xs)))))
+
+  ;; A window shorter than the transform is centered, and its margins are cleared of what the buffer held. One frame has
+  ;; no interior, so its period stays zero.
+  (def- check-short-window ((r int)) -> bool !ffi
+    (k/scope
+      (let* ((pl (k/buf 3264)) (h (changed r (list (cons 17 2)))) (norm (k/f64s (list 7.0 7.0 7.0 7.0 7.0 7.0 7.0 7.0))))
+        (k/chk! "plan of a short window" (fx= (plan! h pl) 0))
+        (let* ((ni (fx+ 2 (fx+ (k/wfx pl 12) (k/wfx pl 13)))))
+          (k/chk! "short window" (fx= (set-up! (k/f64s (list 2.0 2.0)) 2 h pl norm (k/buf (fx* 8 ni)) ni) 0))
+          (k/chk! "centered window" (k/same-bytes? norm (k/f64s (list 0.0 1.0 1.0 0.0 0.0 0.5 0.5 0.0)) 64))))
+      (let ((pl (k/buf 3264)) (h (changed r (list (cons 2 0) (cons 15 3) (cons 16 3)))) (inv (k/f64s (list 7.0 7.0 7.0 7.0 7.0 7.0 7.0 7.0))))
+        (k/chk! "plan of one frame"
+          (and (fx= (plan! h pl) 0) (<= (k/w pl 11) (k/w pl 10)) (= (k/w pl 22) 0) (= (k/w pl 86) 1)))
+        (k/chk! "one frame"
+          (and (fx= (set-up! (k/f64s (list 2.0 2.0 2.0 2.0)) 4 h pl (k/buf 64) inv (fx+ 2 (fx+ (k/wfx pl 12) (k/wfx pl 13)))) 0)
+               (is? inv 0 0.0) (is? inv 1 0.0) (is? inv 2 0.5)))
+        (k/chk! "bins that make no frame" (fx= (plan! (changed h (list (cons 15 4) (cons 16 4))) pl) -3))
+        (k/chk! "2^63 - 1 bins" (fx= (plan! (changed h (list (cons 15 (k/imax)) (cons 16 (k/imax)))) pl) -3)))))
+
+  ;; Changes for transforms of 65,536 samples without overlap over bins spectrum bins, of which one sample is wanted.
+  (def- long ((bins int)) -> (list (pair i64 int))
+    (list (cons 0 65536) (cons 1 65536) (cons 17 65536) (cons 2 0) (cons 3 1) (cons 22 1) (cons 15 bins) (cons 16 bins)))
+
+  ;; Transforms whose output or scratch size wraps, and the largest one that does not.
+  (def- check-sizes ((r int)) -> bool !ffi
+    (k/scope
+      (let ((pl (k/buf 3264)))
+        (k/chk! "2^61 frames"
+          (fx= (plan! (changed r (list (cons 0 2) (cons 1 1) (cons 2 1) (cons 3 1) (cons 17 2) (cons 22 4) (cons 15 2305843009213693952)
+                                       (cons 16 2305843009213693952))) pl) -4))
+        (k/chk! "scratch that wraps" (fx= (plan! (changed r (long (* 32769 35184372088832))) pl) -4))
+        (k/chk! "raw length that wraps" (fx= (plan! (changed r (long (* 32769 (/ (k/imax) 32769)))) pl) -3))
+        (k/chk! "2^35 frames"
+          (and (fx= (plan! (changed r (long (* 32769 34359738368))) pl) 0) (= (k/w pl 1) 34359738368) (= (k/w pl 2) 2251799813685248)
+               (= (k/w pl 4) 1) (> (k/w pl 21) 0))))))
+
+  ;; Each dtype as a wide word, which wins over the wrong but narrow dtypes of the others.
+  (def- check-dtypes ((r int)) -> bool !ffi
+    (k/times (i 0 15)
+      (k/scope
+        (let* ((wide (nth (fx/ i 3) (list -1 257 65793 1099511627776 (k/imin)))) (pl (k/buf 3264))
+               (h (changed r (list (cons (fx+ 11 (fxmod i 3)) wide)))))
+          (k/chk! "wide dtype" (fx= (plan! h pl) -2))
+          (k/chk! "wide dtype among others"
+            (fx= (plan! (changed h (list (cons (fx+ 11 (fxmod (fx+ i 1) 3)) 0) (cons (fx+ 11 (fxmod (fx+ i 2) 3)) 0))) pl) -2))))))
+
+  ;; Status of the window step for bytes bytes of weights.
+  (def- window-of ((r int) (pl int) (bytes i64)) -> i64 !ffi
+    (k/scope
+      (p/window (k/fill-byte! (k/buf (k/size-of bytes)) 0 (k/size-of bytes)) bytes r 184 pl 3264 (k/buf 64) 64 (k/buf 16) 16)))
+
+  ;; The same for a window of four twos.
+  (def- window-status ((r int) (pl int)) -> i64 !ffi
+    (k/scope (p/window (k/f64s (list 2.0 2.0 2.0 2.0)) 32 r 184 pl 3264 (k/buf 64) 64 (k/buf 16) 16)))
+
+  ;; Runs body with word i of p set to v, then puts the old word back.
+  (defmacro with-word (p i v body)
+    `(let* ((old# (k/w ,p ,i)) (_set# (k/w! ,p ,i ,v)) (r# ,body)) (k/w! ,p ,i old#) r#))
+
+  ;; Window lengths that are not four doubles, and offsets and window sizes far outside.
+  (def- check-window-bounds ((r int) (pl int)) -> bool !ffi
+    (k/chk! "four weights" (fx= (window-status r pl) 0))
+    (k/times (i -1 64) (if (fx= i 32) nil (k/chk! "window bytes" (fx= (window-of r pl i) -1))))
+    (k/each (v (list (k/imax) (- (k/imax) 3) (k/imin) -1 1))
+      (k/chk! "window offset" (with-word pl 14 v (fx= (window-status r pl) -1)))
+      (k/chk! "window size" (with-word r 17 (if (= v 1) 5 v) (fx= (window-status r pl) -1)))))
+
+  ;; Status of the setup step with ni doubles of inverse energy and sn bytes of seam slots.
+  (def- tables-of ((r int) (pl int) (ni i64) (sn int)) -> i64 !ffi
+    (k/scope
+      (let ((room (k/size-of sn)))
+        (p/setup r 184 pl 3264 (k/f64s (list 1.0 1.0 1.0 1.0)) 32 (k/buf 128) 128 (k/buf (fx* 8 (k/size-of ni))) (fx* 8 ni)
+                 (if (= sn -7) 0 (k/buf room)) (if (= sn -7) 0 sn) 1.0))))
+
+  ;; Seam slots of a plan for one worker, short inverse energies, and offsets of the edges far outside.
+  (def- check-setup-bounds ((r int) (pl int)) -> bool !ffi
+    (k/chk! "seam slot bytes"
+      (and (fx= (tables-of r pl 8 0) 0) (fx= (tables-of r pl 8 12) 0) (fx= (tables-of r pl 8 -1) -1)
+           (fx= (tables-of r pl 8 (k/imin)) -1) (fx= (tables-of r pl 8 11) -1)))
+    (k/chk! "eight inverse energies" (fx= (tables-of r pl 8 -7) 0))
+    (k/times (i -1 8) (k/chk! "inverse energies" (fx= (tables-of r pl i -7) -1)))
+    (k/times (i 0 10)
+      (let ((v (nth (fx/ i 2) (list -1 (k/imin) (k/imax) 2305843009213693952 9))))
+        (k/chk! "edge size" (with-word pl (fx+ 12 (fxmod i 2)) v (fx= (tables-of r pl 8 -7) -1))))))
+
+  ;; Tables of the extended range for a window of wb bytes of ones: status and the inverse energies with their exponents.
+  ;; tn is the number of table words, and null leaves the tables out.
+  (def- begin ((st int) (sn i64) (wb i64) (tn i64) (null-tab bool)) -> (tuple i64 int int) !ffi
+    (let ((inv (k/buf 64)) (ex (k/buf 32)) (n (k/size-of wb)))
+      (vec (p/ext-begin st sn (if (fx= (fxmod n 8) 0) (k/f64s (k/listing (lambda ((_i i64)) -> any 1.0) (fx/ n 8))) (k/zbuf n)) wb (k/buf 32) 32
+                        (if null-tab 0 (k/buf (fx* 8 (k/size-of tn)))) (fx* 8 tn) inv 64 ex 32)
+           inv ex)))
+
+  ;; Status of the same.
+  (def- begins ((st int) (wb i64) (tn i64)) -> i64 !ffi (k/scope (at (begin st 136 wb tn nil) 0)))
+
+  ;; Layout of the extended range, the tables of a window of ones at half overlap, then short tables and hostile sizes.
+  (def- check-extended ((r int) (pl int)) -> bool !ffi
+    (k/scope
+      (let ((st (k/buf 136)))
+        (k/chk! "extended layout"
+          (and (fx= (p/ext-init r 184 pl 3264 st 136) 0) (k/same-words? st (list 4 2 3 3 8 0 0 1)) (= (k/w st 12) 4)))
+        (k/chk! "extended buffers"
+          (and (= (k/w st 8) 114) (= (k/w st 9) 122) (= (mod (k/w st 10) 8) 0) (>= (k/w st 10) 634)
+               (<= (+ (* (+ (k/w st 10) 4) 8) 63) (k/w st 11)) (<= (k/w st 11) 32768)))
+        (let ((b (begin st 136 32 96 nil)))
+          (k/chk! "extended tables" (fx= (at b 0) 0))
+          (k/times (i 0 8)
+            (let ((want (if (or (fx< i 2) (fx> i 5)) 1.0 2.0)) (got (ffi-read-f64 (at b 1) (fx* 8 i))) (e (k/i32-at (at b 2) i)))
+              (k/chk! "extended inverse energy" (or (f64= (c-ldexp got (fx* 2 e)) want) (f64= got want))))))
+        (k/chk! "short extended tables"
+          (and (fx= (begins st 32 95) -1) (fx= (begins st 32 -1) -1) (fx= (at (begin st 136 32 0 t) 0) -1)))
+        (k/times (i -1 41) (k/chk! "extended window bytes" (fx= (begins st i 96) (if (fx= i 32) 0 -1))))
+        (k/each (v (list 0 3 5 (k/imin))) (k/chk! "extended window size" (with-word st 12 v (fx= (begins st 32 96) -1))))
+        (k/chk! "short extended state" (fx= (at (begin (k/copy! (k/buf 128) st 128) 128 32 96 nil) 0) -1))
+        (k/each (v (list -4 0 1 576460752303423488)) (k/w! st 0 v) (k/chk! "extended size" (fx= (begins st 32 96) -1)))
+        (k/chk! "short extended request"
+          (and (fx= (p/ext-init r 184 pl 3264 (k/buf 128) 128) -4)
+               (fx= (p/ext-init (k/copy! (k/buf 176) r 176) 176 pl 3264 st 136) -4))))))
+
+  ;; 3,000 random layouts, then the steps of one small transform.
+  (def check-steps () -> bool !ffi
+    (k/times (_it 0 3000) (check-layout))
+    (k/scope
+      (let ((r (small)) (pl (k/buf 3264)))
+        (k/chk! "small plan"
+          (and (fx= (plan! r pl) 0) (= (k/w pl 4) 8) (= (k/w pl 12) 2) (= (k/w pl 13) 4)))
+        (check-windows r pl)
+        (check-short-tables r pl)
+        (check-short-window r)
+        (check-sizes r)
+        (check-dtypes r)
+        (k/chk! "small plan again" (fx= (plan! r pl) 0))
+        (check-window-bounds r pl)
+        (check-setup-bounds r pl)
+        (check-extended r pl)))))

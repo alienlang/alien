@@ -1,0 +1,21 @@
+;;; Checks of the 52 cuBLAS and cuBLASLt leaves of rt_w8a_cublas_leaves_{a,b,c}.aln and of the C code around them, linked
+;;; with the unmodified ext/ml/alien_ml_rt.c. m18_w8a_cublas_fs_test.aln builds the C source with trapping UBSan and once
+;;; more for Valgrind, runs both programs, and pins the number of checks.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w18_pure_drivers.cublas_units :as u)
+(import w18_pure_drivers.cublas_oracles :as o)
+(import w18_pure_drivers.cublas_runtime :as r)
+(import w18_pure_drivers.cublas_fuzz :as f)
+
+;; Every group in turn. The runner pins the count in the last line.
+(def main () -> i64 (!io !ffi)
+  (u/check-units)
+  (print (cat "CUBLAS_UNITS checks=" (str (k/checks))))
+  (o/check-oracles)
+  (print (cat "CUBLAS_ORACLES checks=" (str (k/checks))))
+  (r/check-runtime)
+  (print (cat "CUBLAS_RUNTIME checks=" (str (k/checks))))
+  (f/check-fuzz)
+  (print (cat "CUBLAS_LEAVES_OK checks=" (str (k/checks))))
+  0)

@@ -1,0 +1,58 @@
+;;; The exact reply to every kind of rejected CPU request. In a request a lone letter stands for a tensor: F is an f32 one
+;;; of 4 ones, D an f64 one, and the others are f64: Z zeros, N with a NaN, T of 1e-4, G with a gap, H a spectrum of
+;;; 1e308 and J one with a NaN.
+
+(module w18_pure_drivers.cpu_pr1_replies
+  (export refusals)
+
+  ;; Verbs, each with the arguments, error code and message of its refused requests.
+  (def refusals () -> (list (list any))
+    (list
+      (list "CPU_PAD_1D"
+        (vec "F 1 4 0 0" "ERR_PARSE" "CPU_PAD_1D expects x outer n pad_l pad_r is_reflect")
+        (vec "F 1 4 0 z 0" "ERR_PARSE" "bad CPU_PAD_1D args")
+        (vec "F 1 5 0 0 0" "ERR_INVALID_ARG" "invalid CPU_PAD_1D geometry"))
+      (list "CPU_PAD_2D"
+        (vec "F 1 2 2 0 0" "ERR_PARSE" "CPU_PAD_2D expects x outer h w pad_h pad_w is_reflect")
+        (vec "F z 2 2 0 0 0" "ERR_PARSE" "bad CPU_PAD_2D args")
+        (vec "F 1 2 2 2 0 1" "ERR_INVALID_ARG" "invalid CPU_PAD_2D geometry"))
+      (list "CPU_ROPE_INTERLEAVED"
+        (vec "F F F 1 1" "ERR_PARSE" "CPU_ROPE_INTERLEAVED expects x cos sin outer seq half_d cos_outer_stride")
+        (vec "F F F 1 1 2 z" "ERR_PARSE" "bad CPU_ROPE_INTERLEAVED args")
+        (vec "F D F 1 1 2 0" "ERR_DTYPE" "CPU_ROPE_INTERLEAVED requires matching f32/f64 slots")
+        (vec "F F F 1 2 2 0" "ERR_INVALID_ARG" "invalid CPU_ROPE_INTERLEAVED geometry"))
+      (list "CPU_SDPA_BIAS_FWD"
+        (vec "F F F F 1 2 2 2 0 1.0 0 0" "ERR_PARSE" "CPU_SDPA_BIAS_FWD expects q k v bias BH Sq Sk D causal scale b_bh_st b_sq_st b_sk_st")
+        (vec "F F F F 1 2 z 2 0 1.0 0 0 0" "ERR_PARSE" "bad CPU_SDPA_BIAS_FWD args")
+        (vec "F F F F 1 2 2 2 0 1.0 0 0 z" "ERR_PARSE" "bad CPU_SDPA_BIAS_FWD args")
+        (vec "F F F F 1 2 2 2 0 z 0 0 0" "ERR_PARSE" "bad float argument")
+        (vec "F F F D 1 2 2 2 0 1.0 0 0 0" "ERR_DTYPE" "CPU_SDPA_BIAS_FWD requires matching f32/f64 slots")
+        (vec "F F F F 1 2 2 2 2 1.0 0 0 0" "ERR_INVALID_ARG" "invalid CPU_SDPA_BIAS_FWD geometry")
+        (vec "F F F F 1 2 2 2 0 0.0 0 0 0" "ERR_INVALID_ARG" "invalid CPU_SDPA_BIAS_FWD geometry")
+        (vec "F F F F 1 2 2 2 0 -1.0 0 0 0" "ERR_INVALID_ARG" "invalid CPU_SDPA_BIAS_FWD geometry"))
+      (list "CPU_CONV1D_FWD"
+        (vec "F F 0 1 1 4 1 4 1 0" "ERR_PARSE" "CPU_CONV1D_FWD expects x w bias_opt B Cin Lin Cout K stride pad groups")
+        (vec "F F 0 1 1 4 1 4 1 0 z" "ERR_PARSE" "bad CPU_CONV1D_FWD args")
+        (vec "F D 0 1 1 4 1 4 1 0 1" "ERR_DTYPE" "CPU_CONV1D_FWD requires f32 slots")
+        (vec "F F D 1 1 4 1 4 1 0 1" "ERR_DTYPE" "CPU_CONV1D_FWD requires f32 slots")
+        (vec "F F F 1 1 4 1 4 1 0 1" "ERR_INVALID_ARG" "invalid CPU_CONV1D_FWD geometry"))
+      (list "CPU_CONV2D_FWD"
+        (vec "F F 0 1 1 2 2 1 2 2 1 1 0" "ERR_PARSE" "CPU_CONV2D_FWD expects x w bias_opt B Cin Hin Win Cout Kh Kw sh sw ph pw")
+        (vec "F F 0 1 1 2 2 1 2 2 1 1 0 z" "ERR_PARSE" "bad CPU_CONV2D_FWD args")
+        (vec "D F 0 1 1 2 2 1 2 2 1 1 0 0" "ERR_DTYPE" "CPU_CONV2D_FWD requires f32 slots")
+        (vec "F F 0 1 1 1 4 1 2 2 1 1 0 0" "ERR_INVALID_ARG" "invalid conv2d spatial dimensions"))
+      (list "CPU_CONV_TRANSPOSE2D_FWD"
+        (vec "F F 0 1 1 2 2 1 2 2 0" "ERR_PARSE" "CPU_CONV_TRANSPOSE2D_FWD expects x w bias_opt B Cin Hin Win Cout Kh Kw ph pw")
+        (vec "F F 0 1 1 2 2 1 2 2 0 z" "ERR_PARSE" "bad CPU_CONV_TRANSPOSE2D_FWD args")
+        (vec "F F D 1 1 2 2 1 2 2 0 0" "ERR_DTYPE" "CPU_CONV_TRANSPOSE2D_FWD requires f32 slots")
+        (vec "F F F 1 1 2 2 1 2 2 0 0" "ERR_INVALID_ARG" "CPU_CONV_TRANSPOSE2D_FWD shape mismatch"))
+      (list "CPU_ISTFT_F64"
+        (vec "D D D 4 2 0" "ERR_PARSE" "CPU_ISTFT_F64 expects re im win n_fft hop center out_len")
+        (vec "D D D 4 z 0 0" "ERR_PARSE" "bad CPU_ISTFT_F64 args")
+        (vec "D D F 4 2 0 0" "ERR_DTYPE" "CPU_ISTFT_F64 requires f64 slots")
+        (vec "D D D 3 2 0 0" "ERR_INVALID_ARG" "invalid CPU_ISTFT_F64 parameters")
+        (vec "H H N 4 4 0 0" "ERR_INVALID_ARG" "CPU_ISTFT_F64 non-finite window")
+        (vec "H H Z 4 4 0 0" "ERR_INVALID_ARG" "CPU_ISTFT_F64 zero window energy")
+        (vec "J H D 4 4 0 0" "ERR_INVALID_ARG" "CPU_ISTFT_F64 non-finite spectrum")
+        (vec "H H T 4 4 0 0" "ERR_INVALID_ARG" "CPU_ISTFT_F64 output overflow")
+        (vec "H H G 4 4 0 0" "ERR_INVALID_ARG" "CPU_ISTFT_F64 NOLA violated")))))

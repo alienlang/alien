@@ -1,0 +1,37 @@
+;;; The table of non-finite taps of a one-row Conv1d filter takes 16 bytes per channel, and the request reports ERR_OOM
+;;; when malloc_limit.als refuses it. glibc on Linux only.
+;;; Usage: cpu_pr1_oom <runtime library>
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w18_pure_drivers.live_runtime :as rt)
+
+(extern-c malloc-limit "malloc_limit" ((n i64)) -> i64)
+(extern-c malloc-hits "malloc_hits" () -> i64)
+
+;; Channels of the depthwise request.
+(def- channels () -> i64 4096)
+
+;; Reply to req while malloc refuses blocks of n bytes.
+(def- ask-without ((r rt/Runtime) (s int) (req str) (n i64)) -> str !ffi
+  (malloc-limit n)
+  (let ((a (rt/ask r s req))) (malloc-limit 0) a))
+
+;; Whether reply a says OK.
+(def- ok? ((a str)) -> bool (and (fx>= (len a) 3) (equal (sub a 0 3) "OK ")))
+
+;; A table of 32 bytes per channel is never asked for, one of 16 is, and without it the request fails and the next runs.
+(def main () -> i64 (!io !ffi)
+  (let* ((r (rt/open-runtime! (rt/runtime-path))) (s (rt/session! r 1)) (c (channels)))
+    (k/scope
+      (let* ((hx (rt/upload! r s 0 (k/zbuf (fx* 16 c)) (fx* 4 c)))
+             (hw (rt/upload! r s 0 (k/f32s (k/listing (lambda ((i i64)) -> any (if (fx= i 7) (k/inf) 1.0)) c)) c))
+             (req (cat "CPU_CONV1D_FWD " (str hx) " " (str hw) " none 1 4096 4 4096 1 1 1 4096")))
+        (k/chk! "no table of 32 bytes per channel" (and (ok? (ask-without r s req (fx* 32 c))) (fx= (malloc-hits) 0)))
+        (let ((a (ask-without r s req (fx* 16 c))))
+          (k/chk! "table of 16 bytes per channel"
+            (and (fx= (malloc-hits) 1) (fx>= (string-find a "ERR_OOM" 0) 0)
+                 (fx>= (string-find a "CPU_CONV1D_FWD nf_bounds OOM" 0) 0))))
+        (k/chk! "request after the failed one" (ok? (rt/ask r s req)))))
+    (rt/end-session! r s)
+    (print (cat "CPU_PR1_OOM_OK checks=" (str (k/checks))))
+    0))

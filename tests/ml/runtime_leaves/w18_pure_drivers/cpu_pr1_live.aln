@@ -1,0 +1,190 @@
+;;; Requests to the built runtime with trapping floating-point exceptions, with denormals as zeros and with the x86
+;;; denormal trap on, then random paddings against a per-element reference. A raised exception kills the driver with
+;;; SIGFPE, and each flag is read back as well.
+;;; Usage: cpu_pr1_live <runtime library> <machine>
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w18_pure_drivers.live_runtime :as rt)
+
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-clear "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-raised "fetestexcept" ((mask i32)) -> i32)
+(extern-c c-env-get "fegetenv" ((env c-ptr)) -> i32)
+(extern-c c-env-set "fesetenv" ((env c-ptr)) -> i32)
+
+;; Whether this machine is an x86-64, whose exception bits and MXCSR register differ from those of AArch64.
+(def- x86? () -> bool !io (equal (nth 2 (sys-argv)) "x86_64"))
+;; FE_OVERFLOW.
+(def- fe-overflow () -> i64 !io (if (x86?) 8 4))
+;; FE_DIVBYZERO | FE_OVERFLOW.
+(def- fe-div-overflow () -> i64 !io (if (x86?) 12 6))
+;; FE_ALL_EXCEPT.
+(def- fe-all () -> i64 !io (if (x86?) 61 31))
+
+;; Calls the glibc extension nm with an exception mask. Other C libraries have none, so only the flags are checked there.
+(def- trap! ((nm str) (mask i64)) -> i64 !ffi
+  (let ((f (c-dlsym 0 nm))) (if (= f 0) 0 (call-c-fn (c-fn (i32) -> i32) f mask))))
+
+;; The MXCSR register, which glibc keeps in the last word of fenv_t.
+(def- mxcsr () -> i64 !ffi (k/scope (let ((e (k/zbuf 32))) (c-env-get e) (k/w32 e 7))))
+
+;; Sets that register.
+(def- mxcsr! ((v i64)) -> i64 !ffi
+  (k/scope (let ((e (k/zbuf 32))) (c-env-get e) (k/w32! e 7 v) (c-env-set e))))
+
+;; An inverse STFT request.
+(def- istft ((re int) (im int) (ws int) (rest str)) -> str (cat "CPU_ISTFT_F64 " (str re) " " (str im) " " (str ws) " " rest))
+
+;; An attention request for one element whose operands are all h, with a scale.
+(def- attend ((h int) (scale str)) -> str
+  (let ((s (str h))) (cat "CPU_SDPA_BIAS_FWD " s " " s " " s " " s " 1 1 1 1 0 " scale " 0 0 0")))
+
+;; Uploads doubles.
+(def- doubles ((r rt/Runtime) (s int) (vs (list f64))) -> int !ffi (k/scope (rt/upload! r s 1 (k/f64s vs) (len vs))))
+
+;; Checks that the result of reply is the doubles want, each within tol of itself.
+(def- near? ((r rt/Runtime) (s int) (reply str) (want (list f64)) (tol f64)) -> bool !ffi
+  (k/scope
+    (let* ((n (len want)) (o (k/buf (fx* 8 n))) (h (rt/result-of reply)))
+      (k/chk! "transform accepted" (> h 0))
+      (rt/download! r s h o (fx* 8 n))
+      (k/times (i 0 n)
+        (let ((x (ffi-read-f64 o (fx* 8 i))) (e (nth i want)))
+          (k/chk! "transform sample" (and (k/finite? x) (not (f64> (k/magnitude (f64- x e)) (f64* e tol))))))))))
+
+;; Reply to req, with the exceptions in mask trapping meanwhile, and whether none of them was raised.
+(def- quiet ((r rt/Runtime) (s int) (req str) (mask i64) (all i64)) -> (pair str bool) !ffi
+  (c-clear all)
+  (trap! "feenableexcept" mask)
+  (let* ((reply (rt/ask r s req)) (raised (c-raised mask)))
+    (trap! "fedisableexcept" mask)
+    (cons reply (fx= raised 0))))
+
+;; A window whose first weight is 1e200, over the middle band of a flat spectrum.
+(def- check-extreme-window ((r rt/Runtime) (s int) (re int) (im int) (ws int)) -> bool (!io !ffi)
+  (let ((a (quiet r s (istft re im ws "4 2 0 8") (fe-overflow) (fe-all))))
+    (k/chk! "no overflow in the extended range" (cdr a))
+    (near? r s (car a) (list 2.5e-201 0.25 2.5e-201 0.25 2.5e-201 0.25 0.25 0.25) 1e-11)))
+
+;; The same three requests with subnormal weights and scales while denormals count as zeros: only the mixed window has
+;; energy left, and nothing divides by it. All three run before the flags are cleared again.
+(def- check-daz ((r rt/Runtime) (s int) (re int) (im int) (one int) (base i64)) -> bool (!io !ffi)
+  (let* ((re2 (doubles r s (k/listing (lambda ((i i64)) -> any (if (fx= (fxmod i 3) 0) 1.0 0.0)) 15)))
+         (im2 (doubles r s (k/listing (lambda ((_i i64)) -> any 0.0) 15))) (tiny (k/dbl-true-min))
+         (mixed (doubles r s (list 1.0 tiny 1.0 1.0))) (all (doubles r s (list tiny tiny tiny tiny)))
+         (wide (doubles r s (list 1e150 1e-200 1e150 1e150))) (mask (fe-div-overflow)))
+    (if (x86?) (mxcsr! (fxor base 64)) 0)
+    (c-clear (fe-all))
+    (trap! "feenableexcept" mask)
+    (let* ((a (rt/ask r s (istft re2 im2 mixed "4 1 1 2"))) (fa (c-raised mask))
+           (b (rt/ask r s (istft re im all "4 4 0 1"))) (fb (c-raised mask))
+           (c (rt/ask r s (attend one "0x1p-1074"))) (fc (c-raised mask)))
+      (trap! "fedisableexcept" mask)
+      (if (x86?) (mxcsr! base) 0)
+      (k/chk! "no exception with denormals as zeros" (and (fx= fa 0) (fx= fb 0) (fx= fc 0)))
+      (near? r s a (list 0.25 0.25) 4e-12)
+      (if (x86?)
+        (progn
+          (k/chk! "window of subnormals refused"
+            (and (fx>= (string-find b "ERR_INVALID_ARG" 0) 0) (fx>= (string-find b "zero window energy" 0) 0)))
+          (k/chk! "subnormal scale refused" (fx>= (string-find c "ERR_INVALID_ARG" 0) 0)))
+        nil))
+    (let ((d (quiet r s (istft re2 im2 wide "4 1 1 2") mask (fe-all))))
+      (k/chk! "ratio above the largest double" (and (cdr d) (> (rt/result-of (car d)) 0))))))
+
+;; x86 only: neither attention nor the transform may touch a denormal while that traps, and with denormals as zeros a
+;; subnormal spectrum gives exact silence.
+(def- check-denormals ((r rt/Runtime) (s int) (re int) (im int) (ws int) (one int) (base i64)) -> bool !ffi
+  (let ((flat (doubles r s (list 1.0 1.0 1.0 1.0))))
+    (mxcsr! (fxand base (fx- 65535 322)))
+    (let* ((a (rt/ask r s (attend one "1.0"))) (b (rt/ask r s (istft re im flat "4 2 0 8"))) (after (mxcsr)))
+      (mxcsr! base)
+      (k/chk! "no denormal operand" (and (> (rt/result-of a) 0) (> (rt/result-of b) 0) (fx= (fxand after 2) 0)))))
+  (let ((faint (doubles r s (k/listing (lambda ((_i i64)) -> any (k/dbl-true-min)) 9))))
+    (mxcsr! (fxor base 64))
+    (let ((a (rt/ask r s (istft faint im ws "4 2 0 8"))))
+      (mxcsr! base)
+      (near? r s a (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0.0))))
+
+;; 2^e.
+(def- p2 ((e i64)) -> f64 (bits->f64 (* (fx+ 1023 e) 4503599627370496)))
+
+;; A spectrum of five magnitude bands. The four larger ones cancel at samples 0 and 8, where only the fifth is left:
+;; im[1] is a sine, re[1] = -re[3] and re[5] = -re[7] and re[2] = -re[6] cancel, and re[4] adds 2 / 16 of itself.
+(def- check-five-bands ((r rt/Runtime) (s int)) -> bool !ffi
+  (k/scope
+    (let* ((re (doubles r s (list 0.0 (p2 440) (p2 -480) (f64- 0.0 (p2 440)) (p2 -940) (p2 -20) (f64- 0.0 (p2 -480)) (f64- 0.0 (p2 -20)) 0.0)))
+           (im (doubles r s (list 0.0 (p2 900) 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+           (ws (doubles r s (k/listing (lambda ((_i i64)) -> any 1.0) 16))) (o (k/buf 128))
+           (h (rt/result-of (rt/ask r s (istft re im ws "16 16 0 0")))))
+      (k/chk! "five bands accepted" (> h 0))
+      (rt/download! r s h o 128)
+      (k/chk! "five bands"
+        (and (f64= (ffi-read-f64 o 0) (p2 -943)) (f64= (ffi-read-f64 o 64) (p2 -943)) (f64> (k/magnitude (ffi-read-f64 o 32)) (p2 890)))))))
+
+;; Random number below n.
+(def- rnd ((n i64)) -> i64 !ffi (fxmod (fxshr (k/next32 1103515245 12345) 16) n))
+
+;; Bits of element i of es bytes at p.
+(def- element ((p int) (es i64) (i i64)) -> int !ffi
+  (cond ((fx= es 1) (ffi-read-u8 p i)) ((fx= es 4) (ffi-read-u32 p (fx* 4 i))) (t (ffi-read-u64 p (fx* 8 i)))))
+
+;; Input elements 1 + i mod 250 of dtype dt, es bytes each.
+(def- image ((dt i64) (es i64) (n i64)) -> int !ffi
+  (let ((p (k/buf (fx* n es))))
+    (k/times (i 0 n)
+      (let ((v (fx+ 1 (fxmod i 250))))
+        (cond ((fx= dt 0) (k/f32! p i (f64 v))) ((fx= dt 1) (k/f64! p i (f64 v))) (t (ffi-write-u8 p i v)))))
+    p))
+
+;; Index along an axis of n that a padded index i reflects to.
+(def- mirrored ((i i64) (n i64)) -> i64 (cond ((fx< i 0) (fx- 0 i)) ((fx>= i n) (fx- (fx- (fx* 2 n) 2) i)) (t i)))
+
+;; Checks element k of the padded output o against the input src: the reflected element, the one below it, or zero.
+(def- check-padded ((o int) (src int) (es i64) (j i64) (h i64) (w i64) (ph i64) (l i64) (oh i64) (ow i64) (refl bool)) -> bool !ffi
+  (let* ((y0 (fx- (fxmod (fx/ j ow) oh) ph)) (x0 (fx- (fxmod j ow) l)) (inside (and (fx>= y0 0) (fx< y0 h) (fx>= x0 0) (fx< x0 w)))
+         (y (if refl (mirrored y0 h) y0)) (x (if refl (mirrored x0 w) x0)))
+    (k/chk! "padded element"
+      (= (element o es j) (if (or refl inside) (element src es (fx+ (fx* (fx+ (fx* (fx/ j (fx* oh ow)) h) y) w) x)) 0)))))
+
+;; Random padding it: both verbs over three element sizes, with unequal sides for the 1D one.
+(def- check-pad ((r rt/Runtime) (s int) (it i64)) -> bool !ffi
+  (k/scope
+    (let* ((two (fx= (fxand it 1) 1)) (kind (fxmod (fx/ it 2) 3)) (dt (nth kind (list 0 1 9))) (es (nth kind (list 4 8 1)))
+           (refl (fx= (rnd 2) 1)) (o (fx+ 1 (rnd (if (fx= (fxmod it 10) 0) 40 4)))) (h (if two (fx+ 1 (rnd 5)) 1)) (w (fx+ 1 (rnd 9)))
+           (ph (if two (rnd (if refl h 4)) 0)) (l (rnd (if refl w 6))) (rr (if two l (rnd (if refl w 6))))
+           (n (fx* o (fx* h w))) (oh (fx+ h (fx* 2 ph))) (ow (fx+ w (fx+ l rr))) (src (image dt es n)) (hx (rt/upload! r s dt src n))
+           (total (fx* o (fx* oh ow))) (out (k/buf (fx* total es)))
+           (dims (if two (list o h w ph l) (list o w l rr)))
+           (req (cat (if two "CPU_PAD_2D " "CPU_PAD_1D ") (str hx) " " (string-join (k/listing (lambda ((i i64)) -> any (str (nth i dims))) (len dims)) " ")
+                     (if refl " 1" " 0")))
+           (hr (rt/result-of (rt/ask r s req))))
+      (k/chk! "padding accepted" (> hr 0))
+      (rt/download! r s hr out (fx* total es))
+      (k/times (j 0 total) (check-padded out src es j h w ph l oh ow refl))
+      (k/chk! "padding freed" (and (rt/free! r s hx) (rt/free! r s hr))))))
+
+;; A batch clears only the first byte of its error buffer, so a short code after a long one shows a missing end.
+(def- check-batch-codes ((r rt/Runtime) (s int)) -> bool !ffi
+  (let ((h (k/scope (rt/upload! r s 0 (k/f32s (list 1.0 2.0 3.0 4.0)) 4))))
+    (k/times (i 0 6)
+      (let* ((odd (fx= (fxand i 1) 1))
+             (a (rt/ask r s (cat "BATCH_INLINE DONATE 0;OUTPUTS 1 0;NOPS 1;CPU_PAD_1D h:" (str h) (if odd " 1 4 0 0 x" " 2 4 0 0 0")))))
+        (k/chk! "code of a failed batch" (fx>= (string-find a (if odd " ERR_PARSE " " ERR_INVALID_ARG ") 0) 0))))))
+
+;; Every group over one session with two threads.
+(def main () -> i64 (!io !ffi)
+  (let* ((r (rt/open-runtime! (rt/runtime-path))) (s (rt/session! r 2)) (base (if (x86?) (mxcsr) 0))
+         (re (doubles r s (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0))) (im (doubles r s (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (ws (doubles r s (list 1e200 1.0 1.0 1.0))) (one (doubles r s (list 1.0))))
+    (check-extreme-window r s re im ws)
+    (check-daz r s re im one base)
+    (if (x86?) (check-denormals r s re im ws one base) nil)
+    (check-five-bands r s)
+    (k/seed32! 7)
+    (k/times (it 0 600) (check-pad r s it))
+    (check-batch-codes r s)
+    (rt/end-session! r s)
+    (rt/close-runtime! r)
+    (print (cat "CPU_PR1_LIVE_OK checks=" (str (k/checks))))
+    0))
