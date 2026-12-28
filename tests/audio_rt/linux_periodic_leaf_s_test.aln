@@ -27,7 +27,14 @@
                    "--air-file" mir "--obj-file" obj))
     0))
 
-;; Build the differential oracle with verified IR and link it to the exact leaf object.
+;; Append the test-only pair unpacker to a leaf source, because neither extern-c nor
+;; extern-leaf can declare a two-word return. Pristine production objects stay separate.
+(def- compile-unit ((root str) (target str) (text str) (bridge str) (obj str)) -> i64 (!fs !exec)
+  (let ((file (cat obj ".aln")))
+    (write-file file (cat text bridge))
+    (compile-leaf root target file obj)))
+
+;; Build the differential oracle with verified IR and link it to the exact leaf source plus the unpacker.
 (def- compile-driver ((root str) (target str) (obj str)) -> i64 !exec
   (checked "compile periodic test driver"
            (list (sh/path-join root "build/alien") "-O2" "--verify-ir" "--caps" "ffi,io" "--target" target
@@ -57,10 +64,32 @@
    (vec "(if (u< align 8) 8 align)" "(if (< align 8) 8 align)" "slab alignment high bit")
    (vec "(< (len samples) (* done (sizeof adsp_periodic_sample_t)))"
         "(<= (len samples) (* done (sizeof adsp_periodic_sample_t)))" "stats status")
-   (vec "(bit-and rc 4294967295)" "0" "sample fields")))
+   (vec "(bit-and rc 4294967295)" "0" "sample fields")
+   (vec "(call-leaf adsp_s_periodic_to_timespec release target)"
+        "(call-leaf adsp_s_periodic_to_timespec deadline target)" "next period")
+   (vec "(return (values release deadline))" "(return (values release release))" "next period")
+   (vec "(call-leaf adsp_s_periodic_fault_delta min_before min_after)"
+        "(call-leaf adsp_s_periodic_fault_delta maj_before maj_after)" "fault snapshots")
+   (vec "(call-leaf adsp_s_periodic_fault_delta maj_before maj_after)"
+        "(call-leaf adsp_s_periodic_fault_delta maj_after maj_before)" "fault snapshots")
+   (vec "(+ (field-get periodic_producer pushed counts) 1)"
+        "(field-get periodic_producer pushed counts)" "push result")
+   (vec "(= rc -3)" "(= rc -4)" "push result")
+   (vec "(field-put! periodic_producer errors counts (bit-and (+ (field-get periodic_producer errors counts) 1) 4294967295))"
+        "(field-put! periodic_producer errors counts 1)" "push result")
+   (vec "(field-put! periodic_report producer_full out (field-get periodic_producer full counts))"
+        "(field-put! periodic_report producer_full out (field-get periodic_producer pushed counts))" "published pushes")
+   (vec "(< ch channels)" "(< ch (- channels 1))" "cleared outputs")
+   (vec "(< i frames)" "(< i (- frames 1))" "cleared outputs")
+   (vec "(if (!= pos_ok 0)" "(if (= pos_ok 0)" "finished report")
+   (vec "(field-put! periodic_report min_exec_ns out (field-get periodic_summary min_exec_ns sum))"
+        "(field-put! periodic_report min_exec_ns out (field-get periodic_summary p50_exec_ns sum))" "finished report")
+   (vec "(field-put! periodic_report max_abs_output out (field-get periodic_audio peak_bits audio))"
+        "(field-put! periodic_report max_abs_output out (field-get periodic_audio periods_completed audio))" "finished report")
+   (vec "(field-get periodic_report producer_errors out)" "0" "finished report")))
 
 ;; Build one mutant at a time. Only a matching oracle failure after a successful build counts.
-(def- run-mutants ((root str) (tmp str) (target str) (cc str) (driver str) (src str)
+(def- run-mutants ((root str) (tmp str) (target str) (cc str) (driver str) (src str) (bridge str)
                    (pending (list (vec str))) (count i64)) -> i64 (!io !fs !exec)
   (if (null pending)
     (progn (print (cat "[OK] periodic leaf mutation kills: " (str count))) 0)
@@ -71,13 +100,13 @@
            (obj (sh/path-join tmp "mutant.o"))
            (bin (sh/path-join tmp "mutant")))
       (if (not (= (len parts) 2)) (error (cat "[FAIL] expected one mutation site for " label)))
-      (write-file file (s/replace-all src before after))
+      (write-file file (cat (s/replace-all src before after) bridge))
       (compile-leaf root target file obj)
       (checked "link periodic mutant" (list cc driver obj "-o" bin))
       (let ((r (sh/exec-cmd (list bin) "")))
         (if (not (and (= (at r 0) 1) (s/contains (at r 2) (cat "[MISMATCH] " label))))
           (error (cat "[FAIL] mutation did not produce " label ": " (str (at r 0)) "\n" (at r 1) (at r 2)))))
-      (run-mutants root tmp target cc driver src (cdr pending) (+ count 1)))))
+      (run-mutants root tmp target cc driver src bridge (cdr pending) (+ count 1)))))
 
 ;; Prefer the toolchain's static libc, or use the configured AArch64 sysroot when supplied.
 (def- cross-link-flags ((cc (? str))) -> (? (list str)) (!fs-ro !exec)
@@ -99,6 +128,9 @@
          (other (if (equal arch "aarch64") "x86-64-linux" "aarch64-linux"))
          (obj (sh/path-join tmp "periodic.o"))
          (cross (sh/path-join tmp "periodic-cross.o"))
+         (source (read-file src))
+         (bridge (read-file (sh/path-join root "tests/audio_rt/bridges/linux_periodic_pair_s.aln")))
+         (unit (sh/path-join tmp "periodic-unit.o"))
          (driver (sh/path-join tmp "driver.o"))
          (bin (sh/path-join tmp "parity"))
          (qemu (sh/which "qemu-aarch64"))
@@ -107,19 +139,22 @@
     (compile-leaf root host src obj)
     (compile-leaf root other src cross)
     (print "[OK] periodic leaf strict MIR/object verification: x86-64 and AArch64")
+    (compile-unit root host source bridge unit)
     (compile-driver root host driver)
-    (checked "link periodic parity" (list cc driver obj "-o" bin))
+    (checked "link periodic parity" (list cc driver unit "-o" bin))
     (run-parity (list bin) host)
     (if (equal other "aarch64-linux")
       (if (and qemu cross-cc flags)
         (let ((cross-driver (sh/path-join tmp "driver-cross.o"))
+              (cross-unit (sh/path-join tmp "periodic-unit-cross.o"))
               (cross-bin (sh/path-join tmp "parity-cross")))
+          (compile-unit root other source bridge cross-unit)
           (compile-driver root other cross-driver)
-          (checked "link AArch64 periodic parity" (append (list cross-cc) flags (list cross-driver cross "-o" cross-bin)))
+          (checked "link AArch64 periodic parity" (append (list cross-cc) flags (list cross-driver cross-unit "-o" cross-bin)))
           (run-parity (list qemu cross-bin) other))
         (print "[SKIP] periodic leaf AArch64 execution: QEMU or static AArch64 toolchain not found"))
       (print "[SKIP] periodic leaf x86-64 execution: AArch64 host"))
-    (run-mutants root tmp host cc driver (read-file src) (mutations) 0)))
+    (run-mutants root tmp host cc driver source bridge (mutations) 0)))
 
 ;; Standalone entry point and audio_rt suite manifest target.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
