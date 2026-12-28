@@ -35,6 +35,7 @@
 (extern-c c-ro-fork "fork" () -> i32)
 (extern-c c-ro-exit "exit" ((code i32)) -> void)
 (extern-c c-ro-alarm "alarm" ((secs u32)) -> u32)
+(extern-c c-ro-usleep "usleep" ((us u32)) -> i32)
 (extern-c c-ro-key-new "pthread_key_create" ((out c-ptr) (dtor c-ptr)) -> i32)
 (extern-c c-ro-key-del "pthread_key_delete" ((key u32)) -> i32)
 
@@ -209,15 +210,22 @@
 (def- lives ((c int) (kind i64) (i i64) (n i64)) -> i64 !ffi
   (if (fx= i n) 0 (let ((r (life c kind))) (if (fx= r 0) (lives c kind (fx+ i 1) n) (fx+ (fx* 10 i) r)))))
 
-;; 200 lives in one process, which keep neither memory nor threads. 4 MiB covers what the garbage-collected heaps may keep.
-(def- check-cycles ((chk int) (c int) (mem bool)) -> bool (!io !fs-ro !ffi)
+;; The number of threads once it is want, or after n more tries 1 ms apart. The kernel wakes pthread_join before it takes the
+;; ended thread out of this number, so a read right after a join may still count it. A leaked thread stays in the number.
+(def- threads-settle ((want i64) (n i64)) -> i64 (!fs-ro !ffi)
+  (let ((k (status-of "Threads:")))
+    (if (or (fx= k want) (fx<= n 0)) k (progn (c-ro-usleep 1000) (threads-settle want (fx- n 1))))))
+
+;; 200 lives in one process, which keep neither memory nor threads: thr is the number of threads before the first shell.
+;; 4 MiB covers what the garbage-collected heaps may keep. Memory is read first, as threads-settle allocates.
+(def- check-cycles ((chk int) (c int) (mem bool) (thr i64)) -> bool (!io !fs-ro !ffi)
   (tf/chk-ok chk (fx= (lives c 0 0 20) 0) "20 open and shutdown cycles")
-  (let* ((vm (status-of "VmSize:")) (rss (status-of "VmRSS:")) (thr (status-of "Threads:")) (r (lives c 0 20 200)))
+  (let* ((vm (status-of "VmSize:")) (rss (status-of "VmRSS:")) (r (lives c 0 20 200))
+         (dvm (fx- (status-of "VmSize:") vm)) (drss (fx- (status-of "VmRSS:") rss)) (now (threads-settle thr 5000)))
     (tf/chk-ok chk (fx= r 0) (cat "200 open and shutdown cycles (cycle * 10 + step: " (str r) ")"))
-    (tf/chk-ok chk (and (fx> thr 0) (fx= (status-of "Threads:") thr)) "cycles leave no thread")
+    (tf/chk-ok chk (and (fx> thr 0) (fx= now thr)) (cat "cycles leave no thread: " (str thr) " before, " (str now) " after"))
     (if mem
-      (tf/chk-ok chk (and (fx> vm 0) (fx<= (fx- (status-of "VmSize:") vm) 4096) (fx<= (fx- (status-of "VmRSS:") rss) 4096))
-                 "cycles leave no memory")
+      (tf/chk-ok chk (and (fx> vm 0) (fx<= dvm 4096) (fx<= drss 4096)) "cycles leave no memory")
       t)))
 
 ;; Of two shells of a kind, the end of one leaves the other and its open database alone.
@@ -719,12 +727,13 @@
 ;; Runs all checks and prints the verdict.
 (def main () -> i64 (!io !fs-ro !ffi !try !actors)
   (let* ((av (sys-argv)) (level (nth 1 av)) (kind (nth 2 av)) (mem (equal (nth 3 av) "mem")) (so (nth 4 av))
-         (chk (tf/chk-new)) (dir (tf/mktemp-dir "adm_reopen_")) (c (ctx-new dir (equal kind "seal"))) (sh (shell-new c 0)))
+         (chk (tf/chk-new)) (dir (tf/mktemp-dir "adm_reopen_")) (c (ctx-new dir (equal kind "seal")))
+         (thr (status-of "Threads:")) (sh (shell-new c 0)))
     (tf/chk-ok chk (and (not (= sh 0)) (equal (str (c-ro-prof sh)) level)) "the first shell has the profile of this build")
     (tf/chk-ok chk (and (db-create c sh "a") (db-create c sh "b") (fx= (c-ro-sh-del sh) 0))
                "the first shell creates two databases")
     (if mem (check-fork chk c) t)
-    (check-cycles chk c mem)
+    (check-cycles chk c mem thr)
     (check-two chk c 0 "worker shells")
     (check-two chk c 1 "direct shells")
     (check-statuses chk c 0 dir) (check-statuses chk c 1 dir) (check-damage chk c 0 dir) (check-damage chk c 1 dir)
