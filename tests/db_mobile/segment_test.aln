@@ -387,6 +387,31 @@
   (and (admn-pad-ok 1 26 1 0) (admn-pad-ok 2 24 3 4) (admn-pad-ok 2 25 2 2044) (admn-pad-ok 64 448 16 668)
        (admn-pad-ok 0 1 1 1812) (admn-pad-bytes-checked)))
 
+;; Group 8: ADMS v2 decode must reject a meta trailer flip while payload and block CRCs stay intact.
+(def- g-adms-v2-trailer () -> bool
+  (let* ((pay "v2payload") (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32) 1 0 0 10 (len pay) 1))
+         (raw (ok-str (sg/adms-encode-v2 hdr pay))) (n (len raw)) (bad (flip raw (fx- n 1)))
+         (ebad (ext-bytes-from-str bad)) (eb (ext-bytes-from-str raw)))
+    (and (fx= n (sg/adms-v2-file-len (len pay)))
+         (ok-with (sg/adms-decode raw) (lambda (s) (equal (sg/segment-payload s) pay)))
+         (err= (sg/adms-decode bad) 4) (err= (sg/adms-v2-verify-footer-ext ebad hdr) 4)
+         (err= (sg/adms-v2-verify-footer-ext eb hdr) 0))))
+
+;; Group 9: ADMS v2 decode must reject a payload flip that only the per-block CRC can catch.
+(def- g-adms-v2-block () -> bool
+  (let* ((pay "v2payload") (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32) 1 0 0 10 (len pay) 1))
+         (raw (ok-str (sg/adms-encode-v2 hdr pay))) (bad (flip raw (sg/ADMS-HEADER-BYTES))))
+    (and (ok-with (sg/adms-decode raw) (lambda (s) (equal (sg/segment-payload s) pay)))
+         (err= (sg/adms-decode bad) 4))))
+
+;; Group 10: admn-decode-prefix must reject a prefix whose length differs from the entries byte count.
+(def- g-admn-prefix-length () -> bool
+  (let* ((m (base-manifest 5 2 2)) (slot (admn m)) (off-pad 232) (prefix (sub slot 0 off-pad)))
+    (and (ok= (sg/admn-decode-prefix prefix) m)
+         (err= (sg/admn-decode-prefix (cat prefix "x")) 1)
+         (err= (sg/admn-decode-prefix (sub slot 0 (fx- off-pad 1))) 1))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
-  (run-groups (list g-errors-names g-admn-roundtrip g-admn-select g-admn-reject g-adms g-hardening g-admn-padding) 1))
+  (run-groups (list g-errors-names g-admn-roundtrip g-admn-select g-admn-reject g-adms g-hardening
+                    g-admn-padding g-adms-v2-trailer g-adms-v2-block g-admn-prefix-length) 1))

@@ -408,7 +408,14 @@
          (ok-with (chunk (sub raw 0 (fx+ off 20)))
            (lambda (pr) (and (fx= (cdr pr) 0) (fx= (lg/scan-end-offset (car pr)) off)))))))
 
+;; Group 13: ADML frame trailer alone must be rejected while header, payload and LSN stay intact.
+(def- g-frame-trailer () -> bool
+  (let* ((f (frame (salt-a) (lg/ADML-OP-WRITE) 5 "abc")) (bad (flip f (fx- (len f) 1)))
+         (log (log-a 1 (list "one" "two"))) (badlog (flip log (fx- (len log) 1))))
+    (and (not (invalid-at f 0 (salt-a) 5)) (invalid-at bad 0 (salt-a) 5)
+         (equal (scan-error badlog 0 2 -1) "log-corrupt: frame CRC mismatch"))))
+
 ;; Run every group; return 0 when all pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-header g-frame g-decode g-limit g-scan g-corrupt g-cut g-edges g-skip g-chunk
-                    g-precut-overlap-crc g-precut-overlap-stream) 1))
+                    g-precut-overlap-crc g-precut-overlap-stream g-frame-trailer) 1))
