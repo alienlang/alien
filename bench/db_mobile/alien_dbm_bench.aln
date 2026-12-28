@@ -7,8 +7,8 @@
 (import sh :as sh)
 (import str :as s)
 (import db.types :as dbt)
-(import db_mobile.validate :as val)
 (import db_mobile.search :as srch)
+(import r2_corpus :as corpus)
 (import db_mobile.search_seg :as sseg)
 
 ;; Advance xorshift32 state identically to the SQLite reference (unsigned 32-bit).
@@ -23,28 +23,6 @@
   (let ((u (fxand x 65535)))
     (fxshr (fx* (fx* u u) 50000) 32)))
 
-;; Format deterministic lowercase ASCII pseudo-word for vocab index v (exact match with the SQLite reference).
-(def- fmt-word ((v i64)) -> str
-  (let* ((extra (fx+ 1 (fxmod v 4)))
-         (h (fxand (fx* v 2654435761) 4294967295))
-         ((sb0 !strbuf) (strbuf-new (fx+ 4 extra)))
-         ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
-                          (strbuf-push-byte! sb0 (fx+ 97 (fxmod v 26)))
-                          (fx+ 97 (fxmod (fx/ v 26) 26)))
-                          (fx+ 97 (fxmod (fx/ v 676) 26)))
-                          (fx+ 97 (fxmod (fx/ v 17576) 26)))))
-    (fmt-word-extra sb1 h 0 extra)))
-
-;; Append extra deterministic suffix characters to word builder.
-(def- fmt-word-extra ((sb !strbuf) (h i64) (i i64) (extra i64)) -> str
-  (if (fx>= i extra)
-    (strbuf-to-str sb)
-    (fmt-word-extra (strbuf-push-byte! sb (fx+ 97 (fxmod (fxshr h (fx* i 5)) 26))) h (fx+ i 1) extra)))
-
-;; Prebuild 50,000-word vocabulary vector once for O(1) lookup during corpus generation.
-(def- build-vocab-loop ((v i64) (out (!vec str))) -> (vec str)
-  (if (fx>= v 50000) out (build-vocab-loop (fx+ v 1) (vec-set out v (fmt-word v)))))
-
 ;; Generate count space-separated words from vocab using rng; returns (pair text next-rng).
 (def- gen-words-loop ((vocab (vec str)) (i i64) (cnt i64) (r i64) (sb !strbuf)) -> (pair str i64)
   (if (fx>= i cnt)
@@ -57,17 +35,12 @@
 ;; One generated keystroke query matching the SQLite reference.
 (struct KsQuery (text str) (last-len i64) (single-tok bool))
 
-;; Append 1..m prefixes of w1 to acc.
-(def- add-p1-loop ((w1 str) (k i64) (m1 i64) (acc (list KsQuery))) -> (list KsQuery)
-  (if (fx> k m1)
+;; Add one keystroke per prefix length, retaining the prefix's own token length.
+(def- add-prefixes ((prefix str) (word str) (k i64) (max-len i64) (single bool) (acc (list KsQuery))) -> (list KsQuery)
+  (if (fx> k max-len)
     acc
-    (add-p1-loop w1 (fx+ k 1) m1 (cons (make-ksquery (sub w1 0 k) k t) acc))))
-
-;; Append w1 + " " + 1..m prefixes of w2 to acc.
-(def- add-p2-loop ((w1 str) (w2 str) (k i64) (m2 i64) (acc (list KsQuery))) -> (list KsQuery)
-  (if (fx> k m2)
-    acc
-    (add-p2-loop w1 w2 (fx+ k 1) m2 (cons (make-ksquery (cat w1 (cat " " (sub w2 0 k))) k nil) acc))))
+    (add-prefixes prefix word (fx+ k 1) max-len single
+                  (cons (make-ksquery (cat prefix (sub word 0 k)) k single) acc))))
 
 ;; Generate the exact same typed keystroke query log as the SQLite reference (ref_fts.aln, ref_leaf_s.als).
 (def- gen-queries-loop ((vocab (vec str)) (q i64) (nq i64) (r i64) (acc (list KsQuery))) -> (list KsQuery)
@@ -80,21 +53,9 @@
            (m1 (if (fx< (len w1) 5) (len w1) 5))
            (m2 (if (fx< (len w2) 3) (len w2) 3)))
       (->> acc
-        (add-p1-loop w1 1 m1)
-        (add-p2-loop w1 w2 1 m2)
+        (add-prefixes "" w1 1 m1 t)
+        (add-prefixes (cat w1 " ") w2 1 m2 nil)
         (gen-queries-loop vocab (fx+ q 1) nq r2)))))
-
-;; Build docs MobileTable schema (id:i64, ts:i64, title:str, body:str).
-(def- docs-table () -> val/MobileTable
-  (let ((ts (dbt/make-tableschema 1 "docs" 1 "id"
-              (list (dbt/make-coldef "id" 'i64 nil "")
-                    (dbt/make-coldef "ts" 'i64 nil "")
-                    (dbt/make-coldef "title" 'str nil "")
-                    (dbt/make-coldef "body" 'str nil ""))
-              nil 'local)))
-    (val/make-mobiletable ts (vec 1 2 3 4)
-      (vec (val/col-limit-none) (val/col-limit-none) (val/col-limit-bytes 512) (val/col-limit-bytes 2048))
-      (val/SyncLocal) nil 1)))
 
 ;; Build SearchDef for docs (title weight 2.0, body weight 1.0, static rank ts DESC).
 (def- docs-search-def () -> srch/SearchDef
@@ -188,14 +149,9 @@
            (ch (if (srch/searchqueryresult-cache-hit qok) 1 0)))
       (run-w2-loop (cdr qs) idx nc m12-1 m3-1 (car sr-pair) (cons dt-b bm) mh1 (cdr sr-pair) (fx+ hits ch)))))
 
-;; Compute p-th percentile in microseconds from ns list using s/sort-i64s.
-(def- pct-us ((xs (list i64)) (pct-num i64)) -> f64
-  (if (null xs)
-    0.0
-    (let* ((sorted (s/sort-i64s xs))
-           (n (len sorted))
-           (idx (fx/ (fx* pct-num (fx- n 1)) 100)))
-      (f64/ (f64 (nth idx sorted)) 1000.0))))
+;; Read a percentile from ascending nanoseconds and report it in microseconds.
+(def- pct-us ((sorted (list i64)) (last i64) (pct-num i64)) -> f64
+  (if (fx< last 0) 0.0 (f64/ (f64 (nth (fx/ (fx* pct-num last) 100) sorted)) 1000.0)))
 
 ;; Run W3 OLTP: 10,000 point PK lookups on rows map + 1,000 50-key range lookups + 1,000 batched updates.
 (def- run-w3-pk ((rows (map i64 dbt/DbRow)) (i i64) (n-docs i64) (acc i64)) -> i64
@@ -287,12 +243,18 @@
          (tup (sys-time-ns)) (rows2 (run-w3-upd rows 0 n-docs)) (w3-up-ms (f64/ (f64 (fx- (sys-time-ns) tup)) 1000000.0)))
     (values w3-pk-us w3-rg-us w3-up-ms (fx+ pk-acc (fx+ rg-acc (len rows2))))))
 
+;; Format both latency percentiles for the same workload in one pass over the sorted samples.
+(def- latency-fields ((name str) (xs (list i64))) -> str
+  (let* ((sorted (s/sort-i64s xs)) (last (fx- (len sorted) 1)))
+    (cat ",\"w2_" name "_p50_us\":" (s/fmt-f64-2 (pct-us sorted last 50))
+         ",\"w2_" name "_p99_us\":" (s/fmt-f64-2 (pct-us sorted last 99)))))
+
 ;; CLI entrypoint: alien_dbm_bench [--] <n_docs> <n_queries>
 (def main () -> i64 (!io !fs-ro !try)
   (let* ((argv (sys-argv))
          (n-docs (arg-int argv 1 10000))
          (n-queries (arg-int argv 2 200))
-         (vocab (build-vocab-loop 0 (vec-make 50000 "")))
+         (vocab (corpus/build-vocab))
          (qs (gen-queries-loop vocab 0 n-queries 1369944077 nil))
          (q0-txt (ksquery-text (car qs)))
          (n-ks (len qs))
@@ -305,14 +267,10 @@
               (print (cat "{\"engine\":\"alien-db-mobile\",\"n_docs\":" (str n-docs)
                           ",\"n_keystrokes\":" (str n-ks)
                           ",\"w1_bulk_load_ms\":" (s/fmt-f64-2 w1-ms)
-                          ",\"w2_match_12_p50_us\":" (s/fmt-f64-2 (pct-us m12 50))
-                          ",\"w2_match_12_p99_us\":" (s/fmt-f64-2 (pct-us m12 99))
-                          ",\"w2_match_3p_p50_us\":" (s/fmt-f64-2 (pct-us m3 50))
-                          ",\"w2_match_3p_p99_us\":" (s/fmt-f64-2 (pct-us m3 99))
-                          ",\"w2_srank_12_p50_us\":" (s/fmt-f64-2 (pct-us sr 50))
-                          ",\"w2_srank_12_p99_us\":" (s/fmt-f64-2 (pct-us sr 99))
-                          ",\"w2_bm25_p50_us\":" (s/fmt-f64-2 (pct-us bm 50))
-                          ",\"w2_bm25_p99_us\":" (s/fmt-f64-2 (pct-us bm 99))
+                          (latency-fields "match_12" m12)
+                          (latency-fields "match_3p" m3)
+                          (latency-fields "srank_12" sr)
+                          (latency-fields "bm25" bm)
                           ",\"w2_cache_hits\":" (str chits)
                           ",\"w3_pk_read_us\":" (s/fmt-f64-2 w3-pk-us)
                           ",\"w3_range50_us\":" (s/fmt-f64-2 w3-rg-us)
