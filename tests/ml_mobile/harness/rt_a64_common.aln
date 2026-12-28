@@ -189,8 +189,9 @@
     (x-fenv-read p (ffi-ptr-add p 8))
     (ffi-read-u32 p 0))
 
-  ;; Write raw AArch64 FPCR bits and leave FPSR as it was. ampk_fenv_leave writes only a register
-  ;; that differs from the saved pair, and only integer code runs between the read and that call.
+  ;; Write raw AArch64 FPCR bits and leave FPSR as it was. ampk_fenv_leave writes nothing when both
+  ;; registers already hold the saved pair with FPCR zero. Otherwise it may write the FPSR it was given,
+  ;; which is still the live one because only integer code runs between the read and that call.
   (def c-fpcr-set ((p int) (v i64)) -> i64 !ffi
     (if (or (fx< v 0) (fx> v 4294967295)) (error "a64 FPCR bits out of u32 range") nil)
     (x-fenv-read p (ffi-ptr-add p 8))

@@ -146,8 +146,7 @@
     (!io !fs !fs-ro !exec)
     (let* ((s-path (cat dir "/gcc" opt "-" (sh/basename (car u)) ".s"))
            ;; Use the same pool shim as the Clang cross audit to keep the threaded code visible without POSIX headers.
-           (extra (cond ((s/contains (car u) "fenv") (list "-frounding-math"))
-                        ((and (pairp mode) (s/contains (car u) "ampk_pool")) (list "-DAMPK_AUDIT_POSIX_SHIM"))
+           (extra (cond ((and (pairp mode) (s/contains (car u) "ampk_pool")) (list "-DAMPK_AUDIT_POSIX_SHIM"))
                         (t (tc/run-defs (car u) "full"))))
            (flags (append (tc/prod-flags) (append (unit-isa "aarch64" (cdr u)) (cons opt extra))))
            (c (to-asm gcc (append flags mode) (car u) s-path)))

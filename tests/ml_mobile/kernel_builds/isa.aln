@@ -114,7 +114,6 @@
   (def- unit-audit-extra ((path str) (opt str) (with-su bool)) -> (list str)
     (let ((su (if (and with-su (not (equal opt "-O0"))) (list "-fstack-usage") nil)))
       (cond
-        ((s/contains path "fenv") (list "-frounding-math"))
         ((s/contains path "ampk_pool") (list "-DAMPK_AUDIT_POSIX_SHIM"))
         ((s/contains path "ampk_tier_i8mm") (append su (if (equal opt "-O0") (list "-Wcast-align") (list "-Wcast-align"
             "-Wframe-larger-than=7600"))))

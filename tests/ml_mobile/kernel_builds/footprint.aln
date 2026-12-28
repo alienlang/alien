@@ -150,8 +150,7 @@
       nil
       (let* ((u (car us))
              (o (cat dir "/fp-" prof "-" (sh/basename (car u)) ".o"))
-             (extra (cond ((s/contains (car u) "fenv") (list "-frounding-math")) ((cold-unit-p (car u)) (mk-flags ""
-                 "MLM_COLD_FLAGS")) (t nil)))
+             (extra (if (cold-unit-p (car u)) (mk-flags "" "MLM_COLD_FLAGS") nil))
              (c (sh/exec-cmd (cons cl (append (base-flags) (append (cons "--target=aarch64-linux-gnu" (a64/unit-isa "aarch64"
                  (cdr u)))
                                     (append extra (tc/run-defs (car u) prof) (list "-nostdlibinc" "-fPIC" "-c" (car u) "-o" o)))))

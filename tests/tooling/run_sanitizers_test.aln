@@ -49,7 +49,7 @@
         (list "test_wave3_amev_validation_c" "[PASS]")))
 
 ;; The ml_mobile executor units plus the FP-environment bridge (docs/ALIEN-ML-MOBILE-DESIGN.md); the
-;; FP wrapper ampk_fenv.c is compiled on its own with -frounding-math, as in production.
+;; callback frame ampk_fenv.c is compiled on its own, as in production.
 (def- mlm-srcs ((wd str)) -> (list str)
   (list "ext/ml_mobile/ampk_tier_neon.c"
         "ext/ml_mobile/ampk_cpu.c" (sh/path-join wd "mlm_fenv_hostile.o")))
@@ -226,6 +226,8 @@
                      ((equal name "full_attn") "ext/ml_mobile/leaves/ampk_ops_full_attn_s.als")
                      ((equal name "text") "ext/ml_mobile/text/ampk_ops_text_s.als")
                      ((equal name "math") "ext/ml_mobile/ampk_math_e10_s.als")
+                     ((equal name "fenv")
+                      (cat "ext/ml_mobile/runtime/ampk_fenv_" (if (s/starts-with host "aarch64") "a64" "x64") "_s.als"))
                      (t "ext/ml_mobile/ampk_sample_s.als")))
            (target (cond ((equal host "aarch64-apple-darwin") (list host "--minos" "14.0"))
                          ((equal host "aarch64-linux") (list "aarch64-none")) (t (list "x86-64-none"))))
@@ -250,7 +252,7 @@
 
 ;; Runtime harnesses include the full set of FP/SIMD leaves.
 (def- mlm-fp-names () -> (list str)
-  (list "scalar" "math" "sample" "vision" "speech" "text" "full_attn"))
+  (list "scalar" "math" "sample" "vision" "speech" "text" "full_attn" "fenv"))
 
 ;; The pure-Alien ml_mobile tests/ml_mobile/<stem>.aln harness objects as (stem flags caps), in build order.
 (def- mlm-rt-rows () -> (list (list any))
@@ -530,7 +532,7 @@
                (append (tier-base t0) (list "-o" (art wd t0 "stage0_vm") "tools/bootstrap/stage0_vm.c" "-lm"))
                nil nil 300)
           (vec (cat (tier-name t0) " ml_mobile ampk_fenv.o")
-               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (list "-frounding-math" "-c"
+               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (list "-c"
                    "ext/ml_mobile/ampk_fenv.c"
                                                                                       "-o" (art wd t0 "ampk_fenv.o")))))
                nil nil 300)
@@ -952,7 +954,7 @@
                        "-DAMPK_VISION_STRONG=1") (mlm-vision-srcs wd))
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs wd)
-                                  (mlm-fp-objs wd (list "scalar" "math"))
+                                  (mlm-fp-objs wd (list "scalar" "math" "fenv"))
                                         (list (sh/path-join wd "mlm_cpu_tiers.o")
                                               (sh/path-join wd "mlm_rt_fenv_test.o")
                                   (art wd t0 "ampk_fenv.o")
