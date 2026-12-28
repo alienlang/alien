@@ -1,8 +1,9 @@
 ;;; tests/touch/android_back_gate.aln -- System Back on the production Android host and the real engine, for each profile
-;;; and before and after Android 13. The host runs on a JVM against the Android stubs of the SDK leaf suite. Part of
+;;; and before and after Android 13. The host runs on a JVM against the classes of android_stubs.aln. Part of
 ;;; run_touch_tests.aln, which builds the JNI library and the bytecode of fixtures/back_stack.aln.
 
 (module android_back_gate
+  (import android_stubs :as ast)
   (import touch_native_support :as ns)
   (import sh :as sh)
   (export run-driver run-back)
@@ -89,15 +90,12 @@ public final class BackStackTest {
 }
 ")
 
-  ;; Compile the Java source src of class com.alien.touch.sdk.NAME with the sources of the host in dir. Returns 0 on success.
+  ;; Compile a driver with the Android stubs and the shipped host sources.
   (def- compile ((dir str) (javac str) (name str) (src str)) -> i64 (!io !fs !exec)
     (let* ((stubs (cat dir "/stubs")) (cls (cat dir "/classes")) (file (cat dir "/" name ".java"))
-           (_c (sh/mkdir-p cls)) (_s (sh/mkdir-p stubs)) (_w (write-file file src))
-           (rc (ns/run (cat "Android stubs for " name)
-                 (list "build/alien-run" "--lib-dir" "lib" "tests/touch/leaf_s/test_android_sdk_leaf_s.aln" "--stubs" stubs))))
-      (if (not (= rc 0)) rc
-        (ns/run (cat name " compile")
-          (list javac "-nowarn" "-sourcepath" (cat stubs ":ext/touch/android/src/main/java:ext/touch/android/sdk/java") "-d" cls file)))))
+           (_c (sh/mkdir-p cls)) (_w (write-file file src)) (_a (ast/write-stubs stubs)))
+      (ns/run (cat name " compile")
+        (list javac "-nowarn" "-sourcepath" (cat stubs ":ext/touch/android/src/main/java:ext/touch/android/sdk/java") "-d" cls file))))
 
   ;; Run the class on each library folder. Returns the number of failures.
   (def- run-all ((dir str) (java str) (name str) (label str) (args (list str)) (sos (list str)) (acc i64)) -> i64 (!io !exec)

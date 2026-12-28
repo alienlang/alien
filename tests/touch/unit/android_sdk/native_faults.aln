@@ -1,0 +1,38 @@
+;;; One single-site behavior fault in each SDK leaf not directly called by the shipped JNI bridge.
+(module android_sdk.native_faults
+  (import str :as s)
+  (export non-jni-faults plant-fault)
+
+  ;; Scope edits to one definition; similar expressions elsewhere must not change.
+  (def non-jni-faults () -> (list (vec str))
+    (list
+      (vec "anim_frame" "(!= n 13)" "(!= n 12)")
+      (vec "bind_op" "((= kind 11) 7)" "((= kind 11) 5)")
+      (vec "chrome_apply" "(if (!= is_dark 0) 1 0)" "(if (= is_dark 0) 1 0)")
+      (vec "chrome_walk" "(= mode 1) (return 258)" "(= mode 1) (return 256)")
+      (vec "f32_eq" "(if (= ua ub) (return 1))" "(if (= ua ub) (return 0))")
+      (vec "f32_mul" "(- (+ ea eb) 150)" "(- (+ ea eb) 149)")
+      (vec "f32_one_minus" "(q i64 (shr res 3))" "(q i64 (shr res 2))")
+      (vec "f32_pos" "(<= u 2139095040)" "(< u 2139095040)")
+      (vec "f32_round" "(- 149 e)" "(- 150 e)")
+      (vec "f64_round" "(- 1074 e)" "(- 1075 e)")
+      (vec "gesture_classify" "(>= dy 1024)" "(> dy 1024)")
+      (vec "gesture_sample" "(bit-and a3 1) out" "0 out")
+      (vec "image_commit_op" "(ptr-put-i64! st 1 (bit-or fl 1048576))" "(ptr-put-i64! st 1 fl)")
+      (vec "match_suffix" "(< k 8)" "(< k 9)")
+      (vec "mul_q54" "(shr ua 27)" "(shr ua 26)")
+      (vec "prop_int_raw" "(ptr-put-i64! out 1 0)\n  (let*" "(ptr-put-i64! out 1 1)\n  (let*")
+      (vec "px_q4_rational" "(> scale 128)" "(> scale 127)")
+      (vec "sat_sub" "(> a (+ 9223372036854775807 b))" "(< a (+ 9223372036854775807 b))")
+      (vec "scroll_vel_q4" "(u>= r need36)" "(u> r need36)")
+      (vec "text_prop_plan" "(set! action 12)" "(set! action 13)")
+      (vec "touch_fsm_op" "(ptr-put-i64! ts 0 pid)" "(ptr-put-i64! ts 0 0)")
+      (vec "viewport_plan" "(if (< p1 bot_cap) p1 bot_cap)" "(if (< p1 h) p1 h)")))
+
+  ;; Reject missing or ambiguous edits instead of treating a bad build as a caught fault.
+  (def plant-fault ((src str) (row (vec str))) -> (? str)
+    (let* ((sep (cat "\n(def am_sdk_s_" (at row 0) " ")) (parts (s/split-str src sep)))
+      (if (not (= (len parts) 2)) nil
+        (let* ((rest (cadr parts)) (next (s/index-of rest "\n(def")) (end (if (< next 0) (len rest) next)) (body (sub rest 0 end)))
+          (if (not (= (len (s/split-str body (at row 1))) 2)) nil
+            (cat (car parts) sep (s/replace-all body (at row 1) (at row 2)) (sub rest end (len rest)))))))))

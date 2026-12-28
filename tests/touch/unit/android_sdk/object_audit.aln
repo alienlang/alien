@@ -1,0 +1,70 @@
+;;; Audit the compiled Android SDK leaf ABI, not its source spelling.
+(module android_sdk.object_audit
+  (import sh :as sh)
+  (import str :as s)
+  (export audit-object)
+
+  ;; Parse the GNU or LLVM readelf symbol table. Every prefixed symbol must be a defined global hidden function.
+  (def- hidden-leaves ((rows (list str)) (acc (list str))) -> (? (list str))
+    (if (null rows) (reverse acc)
+      (let* ((fields (s/split-ws (car rows))) (name (if (= (len fields) 8) (nth 7 fields) "")))
+        (cond
+          ((not (s/starts-with name "am_sdk_s_")) (hidden-leaves (cdr rows) acc))
+          ((and (equal (nth 3 fields) "FUNC") (equal (nth 4 fields) "GLOBAL") (equal (nth 5 fields) "HIDDEN")
+                (not (equal (nth 6 fields) "UND")))
+           (hidden-leaves (cdr rows) (cons (sub name 9 (len name)) acc)))
+          (t nil)))))
+
+  ;; Look for an operand token, not a hexadecimal constant or a symbol substring.
+  (def- id-byte ((b i64)) -> bool
+    (or (and (>= b 48) (<= b 57)) (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122)) (= b 95)))
+
+  ;; True if the named register occurs as a whole operand.
+  (def- reg ((code str) (name str) (start i64)) -> bool
+    (let ((i (string-find code name start)))
+      (if (< i 0) nil
+        (let ((j (+ i (len name))))
+          (or (and (or (= i 0) (not (id-byte (byte code (- i 1)))))
+                   (or (= j (len code)) (not (id-byte (byte code j)))))
+              (reg code name (+ i 1)))))))
+
+  ;; Either disassembler must decode the entire text without unknown instructions or forbidden registers.
+  (def- clean-registers ((obj str) (objdump str)) -> bool !exec
+    (let* ((r (sh/exec-cmd (list objdump "-d" obj) "")) (text (at r 1)))
+      (and (= (at r 0) 0) (equal (at r 2) "") (s/contains text "Disassembly of section .text:")
+           (not (s/contains text "<unknown>")) (not (s/contains text ".inst")) (not (s/contains text "undefined"))
+           (not (reg text "x18" 0)) (not (reg text "w18" 0)) (not (reg text "x28" 0)) (not (reg text "w28" 0)))))
+
+  ;; A native GNU objdump is usable only if its BFD target list includes AArch64.
+  (def- a64-objdump () -> (? str) (!fs-ro !exec)
+    (or (sh/which "llvm-objdump") (sh/which "aarch64-linux-gnu-objdump")
+        (let ((tool (sh/which "objdump")))
+          (if (and tool (s/contains (at (sh/exec-cmd (list tool "-i") "") 1) "elf64-littleaarch64")) tool nil))))
+
+  ;; Check ELF64 little-endian ET_REL and e_machine, the defined symbol set, and AArch64 operands.
+  ;; Status 1 skips the symbol audit, 2 skips only disassembly, and -1 is an audit failure.
+  (def audit-object ((obj str) (names (list str)) (a64 bool)) -> i64 (!io !fs-ro !exec)
+    (let* ((bytes (read-file obj)) (mach (if a64 183 62))
+           (nm-tool (or (sh/which "llvm-nm") (sh/which "nm")))
+           (readelf (or (sh/which "llvm-readelf") (sh/which "readelf"))) (objdump (if a64 (a64-objdump) nil)))
+      (cond
+        ((not (and (>= (len bytes) 64) (= (byte bytes 0) 127) (equal (sub bytes 1 4) "ELF")
+                   (= (byte bytes 4) 2) (= (byte bytes 5) 1) (= (byte bytes 6) 1)
+                   (= (byte bytes 16) 1) (= (byte bytes 17) 0) (= (byte bytes 18) mach) (= (byte bytes 19) 0))) -1)
+        ((or (null readelf) (null nm-tool))
+         (print (cat "[SKIP] Android SDK object audit: " (if (null nm-tool) "nm" "readelf") " not found")) 1)
+        (t
+         (let* ((nm (sh/exec-cmd (list (str nm-tool) "-u" obj) ""))
+                (symbols (sh/exec-cmd (list (str readelf) "-Ws" obj) ""))
+                (actual (hidden-leaves (s/split-lines (at symbols 1)) nil)))
+           (cond
+             ((not (and (= (at nm 0) 0) (equal (at nm 1) "") (equal (at nm 2) "")
+                        (= (at symbols 0) 0) (equal (at symbols 2) "") (= (len names) 56)
+                        (equal (s/sort-strings actual) (s/sort-strings names))))
+              (print-err (cat "[FAIL] SDK object symbols: " (str (at nm 0)) " " (str (at symbols 0))
+                              " expected " (str (len names)) " hidden leaves, found " (str (len actual))
+                              "\n" (at nm 1) (at nm 2) (at symbols 2))) -1)
+             ((not a64) 0)
+             ((null objdump) (print "[SKIP] Android SDK disassembly: AArch64 objdump not found") 2)
+             ((clean-registers obj (str objdump)) 0)
+             (t (print-err (cat "[FAIL] SDK AArch64 disassembly: " obj)) -1))))))))

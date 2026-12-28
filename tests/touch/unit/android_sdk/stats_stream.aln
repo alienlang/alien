@@ -1,0 +1,38 @@
+;;; Compare the SDK heapsort to merge passes and sum in independent 32-bit limbs.
+(module android_sdk.stats_stream
+  (export stats-cases)
+
+  ;; Three disjoint 4099-word spans sit after the group's ordinary scratch.
+  (def stats-cases () -> any
+    '((put c 127 88172645463325252)
+      (let-mv ((actual (ptr i64 mut)) (sorted (ptr i64 mut))) (call-leaf words (+ m 8192) (+ m 40984))
+        (let-mv ((tmp (ptr i64 mut)) (unused (ptr i64 mut))) (call-leaf words (+ m 73776) 0)
+          (while (< i 3000)
+            (let* ((len i64 (if (< i 8) (+ i 1) (+ 1 (call-leaf draw c 4099)))) (pat i64 (urem i 5))
+                   (edge i64 (cond ((= (urem i 89) 0) -1) ((= (urem i 97) 0) 1) (t 0)))
+                   (k i64 0) (hi i64 0) (lo i64 0) (width i64 1))
+              (while (< k len)
+                (let* ((r i64 (call-leaf draw c 0)) (x i64 (cond
+                         ((and (!= edge 0) (or (= k 0) (= k (- len 1)))) (if (< edge 0) -9223372036854775808 9223372036854775807))
+                         ((= pat 0) (urem r 1000)) ((= pat 1) k) ((= pat 2) (- len k)) ((= pat 3) 7) (t r))))
+                  (put actual k x) (put sorted k x) (set! lo (+ lo (bit-and x 0xFFFFFFFF))) (set! hi (+ hi (sar x 32))))
+                (set! k (+ k 1)))
+              (while (< width len)
+                (let ((start i64 0))
+                  (while (< start len)
+                    (let* ((mid i64 (call-leaf lesser len (+ start width))) (end i64 (call-leaf lesser len (+ mid width)))
+                           (l i64 start) (r i64 mid) (j i64 start))
+                      (while (< j end)
+                        (if (and (< l mid) (or (= r end) (<= (ptr-load-i64 sorted l) (ptr-load-i64 sorted r))))
+                          (progn (put tmp j (ptr-load-i64 sorted l)) (set! l (+ l 1)))
+                          (progn (put tmp j (ptr-load-i64 sorted r)) (set! r (+ r 1))))
+                        (set! j (+ j 1)))
+                      (set! start end))))
+                (set! k 0) (while (< k len) (put sorted k (ptr-load-i64 tmp k)) (set! k (+ k 1))) (set! width (* width 2)))
+              (set! hi (+ hi (shr lo 32))) (is len (sdk bench_stats actual len b))
+              (set! k 0) (while (< k len) (mem actual k (ptr-load-i64 sorted k)) (set! k (+ k 1)))
+              (mem b 0 (ptr-load-i64 sorted (sdiv (* len 50) 100)) (ptr-load-i64 sorted (sdiv (* len 95) 100))
+                     (ptr-load-i64 sorted (sdiv (* len 99) 100)) (ptr-load-i64 sorted 0) (ptr-load-i64 sorted (- len 1))
+                     (cond ((> hi 2147483647) 9223372036854775807) ((< hi -2147483648) -9223372036854775808)
+                           (t (bit-or (shl hi 32) (bit-and lo 0xFFFFFFFF))))))
+            (set! i (+ i 1))))))))

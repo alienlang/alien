@@ -129,6 +129,3 @@ tests/ml_mobile/harness/rt_kernels_wasm.aln
 # Touch leaf parity tests
 tests/touch/c11/test_touch_layout_v2_c.aln
 tests/touch/c11/test_varlist_prim_e2e.aln
-tests/touch/leaf_s/android_sdk_leaf_s_fixtures.aln
-tests/touch/leaf_s/android_sdk_leaf_s_gesture_image_fixtures.aln
-tests/touch/leaf_s/android_sdk_leaf_s_style_jvm_fixtures.aln

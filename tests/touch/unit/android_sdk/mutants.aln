@@ -1,0 +1,294 @@
+(module android_sdk.mutants
+  (import sh :as sh)
+  (import str :as s)
+  (import android_sdk.decoration :as deco)
+  (import android_sdk.java_style_syntax :only (mutant-specs))
+  (export check-style-mutants check-draw-mutants)
+
+  ;; Separate stale dispatch, rejected scratch, incorrect interpolation and stale callback failures.
+  (def- frame-specs () -> (list (vec str))
+    (mutant-specs
+      (leaf "(= op 18) (return (call-leaf" "(= op 19) (return (call-leaf" "116")
+      (leaf "(return (bit-or 4194304 plan))"
+        "(if (= curve 1) (ptr-put-i64! buf 11 4294967296)) (return (bit-or 4194304 plan))" "117")
+      (same leaf "(bit-or 4194304 plan)"
+        ("(bit-or (if (= curve 1) 0 4194304) plan)" "117") ("(bit-or (if (= curve 1) 4299161600 4194304) plan)" "117")
+        ("(bit-or 4194304 (bit-xor plan (if (= curve 1) 16 0)))" "117") ("(bit-or 4194304 (bit-xor plan (if (= curve 3) 4 0)))" "132")
+        ("(bit-or 4194304 (bit-xor plan (if (= curve 3) 1 0)))" "132") ("(bit-or 4194304 (bit-xor plan (if (= curve 3) 2 0)))" "132")
+        ("(bit-or 4194304 (bit-xor plan (if (= curve 3) 8 0)))" "132"))
+      (leaf "(f32- end start)" "(f32- start end)" "119")
+      (leaf "(bit-or 4194304 plan)" "(bit-or 4194304 (bit-xor plan (if (= curve 1) 512 0)))" "117")
+      (leaf "(return (bit-or 4194304 plan))"
+        (cat "(if (and (= curve 1) (= u 1048576000)) (progn (ptr-put-i64! buf 4 1088421888) (return"
+             " 0))) (return (bit-or 4194304 plan))")
+        "128")
+      (leaf "(bit-or 4194304 plan)" "(bit-or 4194304 (bit-and plan (if (= curve 10) -2 -1)))" "130")
+      (leaf "(bit-or 4194304 plan)" "(bit-or 4194304 (bit-or plan (if (= curve 10) 4 0)))" "130")
+      (chrome "if ((m & ~0x3fffff) != 0x400000" "v.setRotation(0f);\n            if (m != 0" "118")
+      (chrome "frame, 18, curve," "frame, 18, 0," "119")
+      (chrome "setTransformValues(rec, act >>> 4, tx, ty, rot, sc);"
+        (cat "{ v.setTranslationX(tx); setTransformValues(rec, act >>> 4 & ~1, tx,"
+             " intBitsToFloat((int) xo[1]), rot, sc); }")
+        "133")
+      (chrome "cancelTransformAnimation(rec);\n        if ((act & 4)"
+        "{ cancelTransformAnimation(rec); ty = intBitsToFloat((int) xo[1]); }\n        if ((act & 4)" "134")
+      (chrome "rec.transformAnimator != anim ||" "" "123")
+      (chrome "rec.transformAnimator != a || rec.incarnation != inc ||" "rec.transformAnimator != a ||" "120")
+      (chrome "frame == null && rec.transformAnimator == a" "false" "122") (types "animator == null || !zChanged(v)" "true" "126")
+      (chrome "if (appZ) v.setZ" "if (false) v.setZ" "127")))
+
+  ;; A malformed UP must fail before writeback, callback delivery or removal of a pending long press.
+  (def- motion-specs () -> (list (vec str))
+    (mutant-specs
+      (chrome "defBg instanceof ColorDrawable" "false" "135") (chrome " && v.getBackground() == defBg" "" "136")
+      (leaf "0 pid a0 x y arm out" "0 pid a0 x y 0 out" "137") (leaf "am_sdk_s_f32_round a1) 0 db" "am_sdk_s_f32_round a2) 0 db" "138")
+      (leaf "(= (bit-and a3 18) 18)" "(= (bit-and a3 18) 16)" "139")
+      (leaf "(+ 256 (call-leaf am_sdk_s_gesture_sample" "(+ 0 (call-leaf am_sdk_s_gesture_sample" "141")
+      (leaf "(return (bit-or (bit-and r 7) (shl k 3)))" "(return 19)" "141") (leaf "(ptr-put-i64! ts 4 bits)" "(ptr-put-i64! ts 4 16)" "141")
+      (leaf "(ptr-put-i64! ts 4 bits)" "(ptr-put-i64! ts 1 99)" "141")
+      (leaf "(ptr-put-i64! out 0 dir)" "(ptr-put-i64! out 0 4294967298)" "141")
+      (leaf "(ptr-put-i64! out 1 dx)" "(ptr-put-i64! out 1 4294968064)" "141")
+      (leaf "(ptr-put-i64! out 3 el)" "(ptr-put-i64! out 3 501)" "141")
+      (leaf "(ptr-put-i64! out 2 dy)" "(ptr-put-i64! out 2 -536870913)" "141")
+      (chrome "(int) out[3], g[B_SWIPE + 1]" "(int) out[3], g[B_SWIPE]" "142")
+      (chrome "(int) out[1], g[B_REFRESH + 1]" "(int) out[2], g[B_REFRESH + 1]" "143")
+      (leaf "(or (= action 3) (= action 5))" "(= action 3)" "144") (leaf "(or (= action 3) (= action 5))" "(= action 5)" "144")
+      (leaf "(!= action 0) (= (bit-and a3 1) 0)" "(!= action 0) (= (bit-and a3 1) -1)" "145") (leaf "(> dist 128)" "(>= dist 128)" "146")
+      (leaf "(> dist 128)" "(> dist 136)" "147") (leaf "(>= el 500)" "(> el 500)" "148")
+      (leaf "(ptr-put-i64! ts 4 (bit-or bits 2))" "(ptr-put-i64! ts 4 10)" "149")
+      (leaf "(ptr-put-i64! g i (ptr-load-i64 work i))"
+        "(ptr-put-i64! g i (if (and (= event -1) (= i 4)) 0 (ptr-load-i64 work i)))" "151")
+      (leaf "(if (= op 8) reply (- reply 256))" "(if (= op 8) reply (- reply 255))" "137") (leaf "(and (!= op 7) (!= op 8))" "(!= op 7)" "67")
+      (leaf "(ptr-put-i64! out 3 el)" "(ptr-put-i64! out 3 4294967396)" "141")
+      (leaf "(ptr-put-i64! ts 2 x_q4)" "(ptr-put-i64! ts 2 4294967288)" "137") (leaf "(ptr-put-i64! ts 4 bits)" "(ptr-put-i64! ts 4 3)" "141")
+      (leaf "(and (!= action 0) (= (bit-and a3 1) 0)) (return 256)"
+        "(or (= action 1) (and (!= action 0) (= (bit-and a3 1) 0))) (return 256)" "141")
+      (leaf "(+ 256 (call-leaf am_sdk_s_touch_fsm_op g g_len 1"
+        "(+ 255 (call-leaf am_sdk_s_touch_fsm_op g g_len 1" "144")
+      (leaf "(bit-or (ptr-load-i64 ts 4) 4)" "(ptr-load-i64 ts 4)" "144") (leaf "(bit-or act 4) act)))" "act act)))" "154")
+      (leaf "(return r)))" "(return 0)))" "155")
+      (leaf "(ptr-put-i64! ts 4 (bit-or bits 2)) (return 1)" "(ptr-put-i64! ts 4 (bit-or bits 2)) (return 0)" "149")
+      (leaf "(> db 2139095040)" "(>= db 2139095040)" "156") (leaf "(bit-and a3 12)" "(bit-and a3 8)" "158")
+      (leaf "(bit-and a3 12)" "(bit-and a3 4)" "159") (leaf "x y flags a4 out" "x y flags 0 out" "160")))
+
+  ;; Missing ops fail at class load. Corrupt only non-probe results to exercise both live i64 guards.
+  (def- pool-specs () -> (list (vec str))
+    (mutant-specs
+      (leaf "(or (= op 16) (= op 17))" "(= op 16)" "97")
+      (leaf "(= op 11) (return (cond ((>= a0 40)" "(= op -11) (return (cond ((>= a0 40)" "97")
+      (leaf "(bit-or 256 mask)" "(bit-or (if (= mask 79) 4294967552 256) mask)" "98")
+      (leaf "(return (bit-or 256 mask))" "(if (= mask 79) (ptr-put-i64! buf 2 -1)) (return (bit-or 256 mask))" "98")
+      (leaf "(return (bit-or 256 mask))" "(if (= mask 79) (ptr-put-i64! buf 4 7)) (return (bit-or 256 mask))" "98")
+      (same leaf "(bit-or 256 mask)"
+        ("(if (= mask 79) 351 (bit-or 256 mask))" "98") ("(if (= mask 79) 367 (bit-or 256 mask))" "98")
+        ("(if (= mask 94) 351 (bit-or 256 mask))" "98") ("(if (= mask 79) 333 (bit-or 256 mask))" "98"))
+      (types "if ((mask & ~127) != 256" "tv.setPressed(false);\n        if ((mask & ~127) == 256" "115")
+      (types "if ((mask & ~127) != 256" "tv.setTextSize(0, 4f);\n        if ((mask & ~127) == 256" "115")
+      (types "(mask & 32)" "(mask & 36)" "102") (types "tv.setTypeface(null, Typeface.NORMAL);" "tv.setTypeface(face);" "100")
+      (leaf "(!= (ptr-load-i64 buf 0) 0)) (set! mask" "(or (= a0 0) (!= (ptr-load-i64 buf 0) 0))) (set! mask" "98")
+      (types "if ((mask & 64) != 0) tv.setTypeface(face);" "" "101") (leaf "(bit-xor mask 36)" "mask" "98")
+      (types "tv.setGravity((int) typo[1])" "tv.setGravity((int) typo[2])" "103")
+      (types "tv.setTextColor(b.defaultColors)" "tv.setTextColor(Color.BLACK)" "104")
+      (types "tv.getTextColors() != b.defaultColors" "false" "106") (types "tv.getTypeface() != face" "false" "107")
+      (leaf "(< buf_len 10) (return 0)" "(< buf_len 10) (return 256)" "109") (leaf "(> idx 1) (< a0 0)" "(> idx 2) (< a0 0)" "110")
+      (leaf "((>= a0 40) 258)" "((>= a0 40) 4294967554)" "111") (leaf "((>= a0 15) 257)" "((>= a0 14) 257)" "112")
+      (host "trimViewPools(clear)" "trimViewPools(true)" "113") (leaf "((>= a0 40) 258)" "((> a0 40) 258)" "114")))
+
+  ;; One exact exit per fault, starting with a stale DSO whose scalar dispatch lacks the walk operation.
+  (def- walk-specs () -> (list (vec str))
+    (mutant-specs
+      (leaf "(if (= op 10) (return (call-leaf am_sdk_s_chrome_walk a0 a1)))" "" "81")
+      (leaf "(!= tinted 0) 257 256" "(!= tinted 0) 4294967553 256" "82") (leaf "(= mode 1) (return 258)" "(= mode 1) (return 256)" "83")
+      (leaf "(= tinted 0) 258 256" "(= tinted 0) 257 256" "84") (leaf "(!= tinted 0) 257 256" "(!= tinted 0) 257 257" "85")
+      (leaf "(!= tinted 0) 257 256" "(!= tinted 0) 256 256" "86") (chrome "index == null ? null : index.get(v)" "null" "87")
+      (chrome "action == 2 ? (index" "action == 1 ? (index" "88") (leaf "(= tinted 0) 258 256" "(= tinted 0) 256 256" "89")
+      (chrome "index, visited, next" "index, null, next" "90") (chrome "action == 1 ? group.getChildCount() : -1" "-1" "91")
+      (chrome "action == 1 ? group.getChildCount() : -1" "group.getChildCount()" "92")
+      (chrome "walkChrome(child, color, tint" "walkChrome(child, 0, tint" "93")
+      (chrome "walkChrome(child, color, tint" "walkChrome(child, color, null" "94")
+      (chrome "index == null ? null : index.get(v)" "index.get(v)" "95")
+      (chrome "index == null ? null : index.get(child)" "index.get(child)" "96")))
+
+  ;; Each unique source edit must reach its own normal exit and exact stdout, never a build or JNI failure.
+  (def- style-specs () -> (list (vec str))
+    (mutant-specs
+      (leaf "(!= (shr extra 32) 1)" "(!= (shr extra 32) 2)" "41") (leaf "384 256" "384 0" "42")
+      (leaf "(i64->f32 px)) 4294967295" "(i64->f32 val)) 4294967295" "43")
+      (leaf "(= prop_id 5) (= prop_id 6)" "(= prop_id 5) (= prop_id 5)" "45") (host "value, density, out);" "value, 1f, out);" "43")
+      (host "(act & 1) != 0) markBackgroundDirty" "(act & 2) != 0) markBackgroundDirty" "44") (host "(act & 128)" "(act & 32)" "46")
+      (host "&& !rec.isIcon) applyImageFit" ") applyImageFit" "47") (host "(act & 16)" "(act & 32)" "48") (host "(act & 4)" "(act & 32)" "49")
+      (host "(act & 8)" "(act & 32)" "50") (host "(act & 64)" "(act & 32)" "51")
+      (host "(act & 2) != 0) applyThemePlan" "(act & 32) != 0) applyThemePlan" "52")
+      (host "st.suppressCallback = prevSup;" "st.suppressCallback = false;" "55")
+      (leaf "(= op 9) (return (call-leaf" "(= op -9) (return (call-leaf" "56") (leaf "(set! action 12)" "(set! action -244)" "57")
+      (leaf "(set! action 13)" "(set! action 14)" "59") (leaf "(set! action 15)" "(set! action 14)" "61")
+      (host "rec.hasFgColor = true;" "rec.hasFgColor = false;" "58") (host "propId, value, input, 0" "propId, value, 0, 0" "62")
+      (host "setImeOptions(arg)" "setImeOptions(0)" "63") (host "st.desiredFocused = on;" "st.desiredFocused = !on;" "65")
+      (leaf "(> op 6)) (return -1)" "(> op 5)) (return -1)" "67")
+      (same leaf "(bit-or 256 action)"
+        ("(bit-or (if (= kind 18) 256 0) action)" "68") ("(bit-or 256 10)" "68") ("(bit-or 256 (if (= kind 18) 10 4))" "68"))
+      (leaf "(bit-and flags 1) 0)) 3)" "(bit-and flags 2) 0)) 3)" "69") (leaf "(if (!= handler 0) 6 5)" "(if (!= handler 0) 5 6)" "73")
+      (leaf "(bit-and flags 4) 0) 8 7" "(bit-and flags 4) 0) 7 7" "77")
+      (host "sv.scrollViewEpoch = viewEpoch;" "sv.scrollViewEpoch = handlerId;" "69")
+      (host "target.setOnClickListener(act" "v.setOnClickListener(act" "71") (host "DIRTY_TAP, act != 7" "DIRTY_TAP, act != 8" "72")
+      (host "rec.toggle.viewEpoch = viewEpoch;" "rec.toggle.viewEpoch = handlerId;" "73") (host "act == 2, this" "act == 1, this" "75")
+      (host "ts.handlerId == 0L ||" "" "74") (host "rec.incarnation != incarnation ||" "" "78")
+      (host "startFeedbackScale(rec, 0.94f" "startFeedbackScale(rec, 0.95f" "79")
+      (host "rec.textField.rev, 3, 0, handlerId" "rec.textField.rev, 3, 1, handlerId" "80")))
+
+  (type MutantJob (tuple (vec str) (list str) (? (list (pair str str))) (? str) i64))
+  (type MutantResult (tuple (vec str) i64 str str i64))
+  (type StylePlan (tuple (list MutantJob) (list MutantJob) (list MutantJob)))
+
+  ;; A new class directory takes precedence over the unmodified baseline classes.
+  (def- host-argv ((javac str) (cls str) (dir str) (file str)) -> (list str)
+    (list javac "-J-Xmx128m" "-J-XX:ActiveProcessorCount=2" "-J-XX:TieredStopAtLevel=1" "-J-XX:+UseSerialGC"
+          "-proc:none" "-cp" cls "-d" dir file))
+
+  ;; Run the draw mutant's host compile immediately; style compiles use the same args in the worker pool.
+  (def- style-host ((javac str) (cls str) (dir str) (src str) (name str)) -> i64 (!io !fs !exec)
+    (sh/mkdir-p dir)
+    (let* ((file (sh/path-join dir name)) (_ (write-file file src)) (r (sh/exec-cmd (host-argv javac cls dir file) "")))
+      (if (= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] SDK host build: " (at r 1) (at r 2))) -1))))
+
+  ;; Every mutant runs in a fresh, bounded JVM with JNI diagnostics enabled.
+  (def- probe-argv ((java str) (cls str) (so str) (mode str)) -> (list str)
+    (list java "-Xmx128m" "-XX:ActiveProcessorCount=2" "-XX:TieredStopAtLevel=1" "-XX:+UseSerialGC" "-Xcheck:jni"
+          (cat "-Dalien.sdk.leaf.lib=" so) "-cp" cls "com.alien.touch.sdk.SdkLeafJvmRunner" mode))
+
+  ;; Require exact exit and marker; signals, timeouts and unexpected diagnostics are not kills.
+  (def- probe-matches ((mode str) (code str) (rc i64) (out str) (err str)) -> bool !io
+    (let* ((want (cat (if (equal mode "draw") "DRAW " "STYLE ") code "\n"))
+           ;; JDK 8's launcher can emit this exact line before main, even for a no-op class.
+           (jdk8 (cat "WARNING in native method: JNI call made without checking exceptions when required to from "
+                      "CallStaticObjectMethod\n" want)))
+      (if (and (= rc (int code)) (or (equal out want) (equal out jdk8)) (equal err "")) t
+        (progn (print-err (cat "[FAIL] SDK " mode " expected " code ", got " (str rc) "\n" out err)) nil))))
+
+  ;; Baselines and ordered draw checks use the same exact-exit rule as parallel style checks.
+  (def- jvm-probe-run ((java str) (cls str) (so str) (mode str) (code str)) -> bool (!io !exec)
+    (let ((r (sys-exec (probe-argv java cls so mode) "")))
+      (probe-matches mode code (car r) (cadr r) (nth 2 r))))
+
+  ;; Plan distinct input/output paths per mutation; validate source edits before scheduling any jobs.
+  (def- style-plan ((wd str) (cls str) (so str) (tools (vec str)) (sources (vec str)) (compile (list str))
+                    (link (list str)) (specs (list (vec str))) (n i64) (plan StylePlan)) -> (? StylePlan) (!io !fs !exec)
+    (if (null specs) (vec (reverse (at plan 0)) (reverse (at plan 1)) (reverse (at plan 2)))
+      (let* ((m (car specs)) (kind (at m 0)) (native (equal kind "leaf"))
+             (idx (cond ((equal kind "chrome") 1) ((equal kind "types") 2) (t 0)))
+             (src (at sources (if native 3 idx))) (needle (at m 1))
+             (dir (sh/path-join wd (cat "style-" (str n))))
+             (file (sh/path-join dir (if native "leaf.aln" (at (style-files) idx))))
+             (obj (sh/path-join dir "leaf.o")) (lib (if native (cat dir ".so") so))
+             (cp (if native cls (cat dir ":" cls))))
+        (if (not (= (len (s/split-str src needle)) 2))
+          (progn (print-err (cat "[FAIL] SDK style mutation drift: " needle)) nil)
+          (progn (sh/mkdir-p dir) (write-file file (s/replace-all src needle (at m 2)))
+            (style-plan wd cls so tools sources compile link (cdr specs) (+ n 1)
+              (vec (cons (vec m (if native (append compile (list "--file" file "--out-obj" obj))
+                                    (host-argv (at tools 1) cls dir file)) nil nil 90) (at plan 0))
+                   (if native (cons (vec m (append link (list obj "-o" lib)) nil nil 30) (at plan 1)) (at plan 1))
+                   (cons (vec m (probe-argv (at tools 0) cp lib "style") nil nil 30) (at plan 2)))))))))
+
+  ;; Report every failing job in manifest order; only a successful exact-exit replay counts as a kill.
+  (def- verify-jobs ((rs (list MutantResult)) (phase str) (bad i64)) -> i64 !io
+    (if (null rs) bad
+      (let* ((r (car rs)) (m (at r 0)) (rc (at r 1)) (out (at r 2)) (err (at r 3))
+             (probe (equal phase "style"))
+             (ok (if probe (probe-matches phase (at m 3) rc out err) (= rc 0))))
+        (cond ((not ok) (print-err (cat "[FAIL] SDK " phase " mutant: " (at m 1) " (rc=" (str rc) ")\n" out err)))
+              (probe (print (cat "[OK] SDK " (at m 0) " mutant killed: " (at m 1) " (exit " (at m 3) ")"))))
+        (verify-jobs (cdr rs) phase (+ bad (if ok 0 1))))))
+
+  ;; Run the disjoint style mutants in bounded phases, reusing the immutable baseline objects and classes.
+  (def- run-style-plan ((plan StylePlan)) -> i64 (!io !fs-ro !exec !actors !try)
+    (cond ((not (and (= (len (at plan 0)) 268) (= (len (at plan 1)) 109) (= (len (at plan 2)) 268)))
+           (print-err "[FAIL] SDK style mutation manifest: expected 109 native + 159 Java mutants") -1)
+          ((not (= 0 (verify-jobs (sh/run-parallel 4 (at plan 0)) "compile" 0))) -1)
+          ((not (= 0 (verify-jobs (sh/run-parallel 4 (at plan 1)) "link" 0))) -1)
+          ((not (= 0 (verify-jobs (sh/run-parallel 4 (at plan 2)) "style" 0))) -1)
+          (t (print "[OK] SDK style: 109 native + 159 Java exact-exit mutants killed") 0)))
+
+  ;; Keep the source and javac output names paired for each host mutant family.
+  (def- style-files () -> (vec str)
+    (vec "AndroidViewBackend.java" "AndroidViewChromeStyle.java" "AndroidViewTypes.java"))
+
+  ;; Drive faults through the draw probe in fresh JVMs so they cannot shadow unrelated SDK mutants.
+  (def- draw-mutants ((java str) (javac str) (wd str) (cls str) (so str) (dir str)
+                       (specs (list (vec str))) (n i64)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null specs)
+      (if (= n 24)
+        (progn (print "[OK] Android draw: 24 exact-exit negative controls") 0)
+        (progn (print-err (cat "[FAIL] Android draw mutation manifest: " (str n) " controls")) -1))
+      (let* ((m (car specs))
+             (name (at m 0))
+             (src-dir (if (equal name "ViewGroup.java") (sh/path-join wd "stubs/android/view") dir))
+             (src (read-file (sh/path-join src-dir name)))
+             (out (sh/path-join wd (cat "draw-" (str n))))
+             (needle (at m 1)))
+        (if (and (= (len (s/split-str src needle)) 2)
+                 (= (style-host javac cls out (s/replace-all src needle (at m 2)) name) 0)
+                 (jvm-probe-run java (cat out ":" cls) so "draw" (at m 3)))
+          (draw-mutants java javac wd cls so dir (cdr specs) (+ n 1))
+          (progn (print-err (cat "[FAIL] Android draw negative control: " needle)) -1)))))
+
+  ;; Require distinct failures for the feedback and clip invariants, including framebuffer work in a pulse.
+  (def check-draw-mutants ((root str) (wd str) (java str) (javac str) (cls str) (so str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((dir (sh/path-join root "ext/touch/android/sdk/java/com/alien/touch/sdk"))
+           (chrome "AndroidViewChromeStyle.java")
+           (layout "AlienLayoutViewGroup.java")
+           (modal "AndroidViewModalPresenter.java")
+           (backend "AndroidViewBackend.java")
+           (feedback-start "va.setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f));"))
+      (if (jvm-probe-run java cls so "draw" "0")
+        (draw-mutants java javac wd cls so dir
+          (list
+            (vec chrome "        if (!animatorsEnabled(rec.view)) return;" "" "101")
+            (vec "AndroidViewBackend.java" "rec.view != v || !v.isAttachedToWindow()" "rec.view != v" "105")
+            (vec chrome "if (!animatorsEnabled(rec.view)) return;"
+              "if (!rec.view.isAttachedToWindow() || !animatorsEnabled(rec.view)) return;" "106")
+            (vec modal "&& animatorsEnabled(rootContainer)\n                        && TextMeasureCache.xformOp"
+              "&& ValueAnimator.areAnimatorsEnabled()\n                        && TextMeasureCache.xformOp" "109")
+            (vec modal "&& animatorsEnabled(rootContainer)) {\n                    sheetScroll.setTranslationY"
+              "&& sheetScroll.isAttachedToWindow() && animatorsEnabled(rootContainer)) {\n                    sheetScroll.setTranslationY"
+              "107")
+            (vec backend "AndroidViewChromeStyle.animatorsEnabled(v) ? 2 : 0"
+              "android.animation.ValueAnimator.areAnimatorsEnabled() ? 2 : 0" "124")
+            (vec layout "&& getAlpha() == 1f && " "&& " "118") (vec layout "child.getAlpha() == 1f && " "" "119")
+            (vec layout "&& getMatrix().isIdentity() && " "&& " "120") (vec layout " && !hasTransientState()" "" "121")
+            (vec backend "rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, targetA != 1f);\n                        AlienLayoutViewGroup.refreshRoundedClips(v);"
+              "rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, targetA != 1f);" "122")
+            (vec "ViewGroup.java" "    for (View v : kids) if (v.hasTransientState()) return true;" "" "125")
+            (vec layout "node = ((View) node).getParent()"
+              "node = node == view ? view.getParent() : null" "126")
+            (vec layout "!isFocused() && " "" "116")
+            (vec layout "super.onFocusChanged(gain, direction, old);\n        refreshRoundedClip();"
+              "super.onFocusChanged(gain, direction, old);" "116")
+            (vec chrome "rec.transformAnimator.cancel();" "" "104")
+            (vec chrome feedback-start (cat feedback-start " va.addUpdateListener(a -> v.requestLayout());") "103")
+            (vec chrome feedback-start (cat feedback-start " va.addUpdateListener(a -> v.draw(null));") "103")
+            (vec layout "if (getClipToOutline() == elide) setClipToOutline(!elide);" "" "110")
+            (vec layout "getBackground() == null && " "" "111") (vec layout "getForeground() == null && " "" "112")
+            (vec layout "getZ() == 0f && child.getZ() == 0f" "true" "113") (vec layout "child.getMatrix().isIdentity() && " "" "115")
+            (vec layout "&& ((RoundRectOutlineProvider) child.getOutlineProvider()).radius >= parent.radius" "" "112"))
+          0)
+        -1)))
+
+  ;; Reject a failing baseline before trying either family of single-site production mutants.
+  (def check-style-mutants ((root str) (wd str) (java str) (javac str) (cls str) (so str) (target str)
+                            (link (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((sdk (sh/path-join root "ext/touch/android/sdk"))
+           (leaf (read-file (sh/path-join sdk "am_sdk_leaf_s.aln")))
+           (dir (sh/path-join sdk "java/com/alien/touch/sdk"))
+           (names (style-files))
+           (sources (vec (read-file (sh/path-join dir (at names 0)))
+                         (read-file (sh/path-join dir (at names 1)))
+                         (read-file (sh/path-join dir (at names 2))) leaf))
+           (compile (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "--target"
+                          target "-O2")))
+      (if (jvm-probe-run java cls so "style" "0")
+        (let* ((specs (append (deco/decoration-specs)
+                        (append (motion-specs) (append (frame-specs) (append (pool-specs) (append (walk-specs) (style-specs)))))))
+               (plan (style-plan wd cls so (vec java javac) sources compile link specs 0 (vec nil nil nil))))
+          (if (null plan) -1 (run-style-plan plan)))
+        -1))))

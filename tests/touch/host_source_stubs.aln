@@ -1,14 +1,14 @@
 ;;; tests/touch/host_source_stubs.aln -- Signatures of the Android and Compose classes that host_sources_test.aln compiles
 ;;; against where it has no Android SDK. CI has one, and uses these only for Compose.
-;;; The Android SDK leaf suite writes the android.* classes that it also runs (test_android_sdk_leaf_s.aln --stubs).
+;;; android_stubs.aln writes the android.* classes that android_back_gate.aln also runs.
 ;;; `java-patches` makes those as strict as the platform, and the rest adds what only other host files use. Bodies do
 ;;; nothing: the files are compiled and never run. Every signature and constant here is the one of Android 15; what the
-;;; leaf suite needs for its own runs, such as public constructors and fields, stays looser than the platform.
+;;; Back gate needs to run, such as public constructors and fields, stays looser than the platform.
 
 (module host_source_stubs
   (export java-patches java-members java-classes compose-runtime compose-ui)
 
-  ;; Texts to replace in the classes of the leaf suite, as (file old new). A text that is not there is an error.
+  ;; Texts to replace in the classes of android_stubs.aln, as (file old new). A text that is not there is an error.
   (def java-patches () -> (list (list str))
     (list
       (list "android/animation/Animator.java" "public class" "public abstract class")
@@ -39,7 +39,7 @@
     (cat "public void draw(android.graphics.Canvas c) {} public void setAlpha(int a) {} @Deprecated public int getOpacity() { return 0; }\n"
          "public void setColorFilter(android.graphics.ColorFilter f) {}"))
 
-  ;; Members for the classes of the leaf suite, as (file . members).
+  ;; Members for the classes of android_stubs.aln, as (file . members).
   (def java-members () -> (list (pair str str))
     (list
       (cons "android/R.java" "public static final class layout { public static final int simple_spinner_item = 0x01090008, simple_spinner_dropdown_item = 0x01090009; }")
