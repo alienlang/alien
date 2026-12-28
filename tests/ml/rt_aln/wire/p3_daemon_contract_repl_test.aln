@@ -1,0 +1,641 @@
+;;; tests/ml/rt_aln/wire/p3_daemon_contract_repl_test.aln -- Contract tests for the landed EXT_MULTI boundary, binary wire codecs, bulk transfers, and CUDA pointer plans.
+;;;
+;;; The bulk adapter uses real CPU tensor slots and supplies only storage and ring geometry. CUDA driver callbacks
+;;; snapshot and execute one kernel on host memory. Neither double implements daemon request or lifetime policy.
+;;; This does not stand in for the generic V1 request parser, the legacy single-tensor hex inline verbs, the
+;;; daemon CGRAPH_BEGIN/END/RUN/FREE state machine, or the daemon PLAN_* refcount and donation rules.
+;;;
+;;; Covers the local EXT_MULTI, bulk and plan boundaries; the maps below name the
+;;; owner of each behavior kept in m12 or m13. Error text is checked exactly, a
+;;; wrong-stream replay is refused, a failed graph falls back to eager launch,
+;;; and the mock driver records its launch stream and device ranges. Single-use
+;;; blobs stay in m13.
+;;; Moved into this wire topic subdir alongside p3_client_verb_typos_test.aln;
+;;; no flat copy remains.
+;;;
+;;; Gap map for tests/ml/recsys_perf/host_io/m13_cr5_bulk_io_test.aln, each check named with the file that covers or retains it:
+;;;   suite backend/SHM checks ("wrong backend", shm mode) -> retained in m13 (daemon session has no in-process backend/shm choice).
+;;;   roundtrips "expected 53 handles" and 53-slot parity -> here: bulk-multi valid two-tensor upload (count path) and transfers (byte path); the 53-descriptor count stays in m13.
+;;;   roundtrips large-tensor parity (1M i64 ids, 3.4M f32 out) and "large single download mismatch" -> retained in m13 (megabyte frames); here the 32 KiB inline-spill boundary covers large frames in-process.
+;;;   owned-lifetime "owned readback was overwritten by the next download" -> here: transfers binary round trip reads fresh bytes every download; the daemon-arena owned view stays in m13.
+;;;   borrowed-lifetime "bad arena readback" and "an escaped arena view remained readable" -> retained in m13 (daemon arena borrow); in-process downloads copy bytes, so there is no borrowed view to escape.
+;;;   arena-ticket "arena accepted a replay" -> retained in m13 (sealed daemon arena); here: inline-spill covers the unsealed reserve gate ("bulk arena is not reserved").
+;;;   malformed frames (9 bad frames: short header, short tail, trailing byte,
+;;;   count overflow, dtype 99, numel/bytes overflow, 72-byte overlap,
+;;;   4 GiB size) -> here: "short blob", "blob payload past end",
+;;;   "trailing bulk bytes", "invalid count",
+;;;   "invalid dtype", "numel overflow", "declared size mismatch" (4 GiB for 16),
+;;;   "blob offset disagrees", "missing padding" + "overlap offset" (the
+;;;   padding/overlap pair stands in for the 72-byte overlap frame).
+;;;   Pure-vs-daemon duality of "pure unpack accepted malformed frame" /
+;;;   "daemon accepted malformed frame" stays in m13; here mlb1-parse covers the
+;;;   pure decoder and the FFI/dispatch rows the adapter.
+;;;   "accepted truncated transport blob" (declared size + 1) -> here:
+;;;   "short blob" via the blob path plus "truncated text upload" and
+;;;   "bad text septet" (a full-length text frame with a byte below 128).
+;;;   "malformed upload leaked handles or blobs" -> here: fail-alloc counters
+;;;   (nalloc/nfree balance) plus "refused updates preserve target" and
+;;;   "refused into preserves first target".
+;;;   update-test "accepted stale target" / "accepted duplicate target" /
+;;;   "accepted mismatched target" -> here: "stale target", "duplicate target",
+;;;   "wrong dtype for target" + "wrong size for target" (isolated).
+;;;   "download accepted stale handle" -> here: "download after free".
+;;;   update-test "INTO changed handles" / "INTO allocated or churned slots"
+;;;   -> here: "into keeps handles" + "into updates bytes" + "into allocates
+;;;   nothing" (nalloc/nfree do not move across an INTO upload).
+;;;   update-test parity rows (xs, ys, "a2 a2" twice) -> here: "inline binary
+;;;   download", "binary blob round trip", and the INTO rows above.
+;;;   allocation-rollback "slot exhaustion setup failed", "expected partial
+;;;   allocation failure", "partial allocation leaked a slot", "epoch did not
+;;;   release all test slots" -> here: fail-alloc partial-alloc undo (no
+;;;   32K-slot fill needed); the exhaustion/epoch mechanism stays in m13.
+;;;   capture-test (7 bulk verbs x ERR_CAPTURE "bulk RPC accepted capture", "capture changed slots") -> retained in m13 (daemon capture mode); here graph guards plus plan graph/residency rows cover the in-process capture-stream rules.
+;;;   nondefault-stream-test (bulk upload, INTO and download on a second
+;;;   stream) -> retained in m13; here "fallback eager stream" covers only the
+;;;   cuLaunchKernel stream.
+;;;   single-pipeline ("pipeline input/output open failed", "pipeline output bytes mismatch", BLOB_ALLOC/UPLOAD/DOWNLOAD/ACK over 64 MiB) -> retained in m13 (daemon file pipeline); byte paths stay in transfers here.
+;;;   wpack-test ("bad packed GEMM setup", "INTO left a stale CPU_WPACK", unsupported skip) -> retained in m13 (packed kernels unavailable in-process); in-place INTO update is covered here by "into updates bytes".
+;;;
+;;; Gap map for tests/ml/core/m12_rt_verb_bounds_test.aln, each check named with the file that covers or retains it:
+;;;   verb-cases "ping" (V1 1 PING) -> here: OkChain PING ops (okbatch/okffi success counts).
+;;;   verb-cases "big verb, LF delimiter" / "big verb, space delimiter" / "big verb, tab delimiters" and "longest verb in the tree" -> retained in m12 (socket delimiters, registered-tree length); here "PING ; ..." batches cover the separator path.
+;;;   verb-cases "leading whitespace still frames" -> retained in m12 (socket framing).
+;;;   verb-cases big spoofs ("big spoof, suffix" L3_PREPAREX, "big spoof, extra word" SAFETENSORS_STATEXTRA, "big spoof, digits" L3_PREPARE123) -> retained in m12 (owner-specific "unknown L3 verb" and "unknown SAFETENSORS verb" text); here "unknown verb" covers the not-an-extension-verb path.
+;;;   verb-cases "bulk spoof" UPLOAD_MULTIX, "bulk spoof, download" DOWNLOAD_MULTIX, "fp8 spoof", "cpu spoof", "last big handler" HSTUP, "late ordinary handler" SP24_GEMM_BF16 -> retained in m12 (registered-tree exact handlers).
+;;;   verb-cases one-byte "one byte" (A) and truncated family verbs (L3, SAFETENSOR, LLAMA) -> retained in m12.
+;;;   verb-cases bare prefixes (L3_, SAFETENSORS_, ANN_), "trailing underscore", lowercase, hyphen, dot, colon, "digit first", "underscore first", multibyte, DEL byte -> here: "malformed verb" (trailing underscore PING_) plus "malformed second op" (bare prefix L3_ in a batch); the rest stays in m12 (socket verb grammar).
+;;;   verb-cases "empty line", "whitespace only", "missing verb", "missing id and verb", "bad version" (V2), "bad req id" -> retained in m12 (socket header framing); here batch-ffi session/length rows cover the FFI entry framing.
+;;;   verb-cases "nul after verb", "crlf" -> here: "NUL", "CR", "control byte" rows.
+;;;   verb-cases "ext_multi big verb" (SAFETENSORS_STAT -> OK 8 1) -> here: OkChain success counts.
+;;;   verb-cases "ext_multi spoof" (L3_PREPAREX) -> here: "unknown verb" (op 0 refused before dispatch; registered-tree text retained in m12).
+;;;   verb-cases "ext_multi bare prefix" (L3_), "ext_multi hyphen", "ext_multi second op" -> here: "malformed second op"; bare-prefix and hyphen spellings retained in m12.
+;;;   verb-cases "ping after hostile cases" -> retained in m12 (socket liveness); here every row uses its own session by construction.
+;;;   sweep-lengths 1..130 -> retained in m12; here the 4096-op batches exercise long lines in-process.
+;;;   sweep-bad-bytes (21 bytes) -> here: "NUL", "CR", and "control byte" (LF); the full sweep stays in m12.
+;;;   "megabyte big verb", "megabyte ext_multi verb", "ping after megabyte verbs" -> retained in m12; here "oversized declared line" (16,777,217) covers the in-process analogue.
+;;;   "big line at the cap", "ordinary line at the cap" -> retained in m12 (16 MiB socket cap).
+;;;   ext-multi-limit "ext_multi at the batch limit" (4096 OK), "over the limit, malformed verb", "over the limit, overlong verb" -> here: "4096 ops succeed" + "4097th op refused"; the malformed/overlong preemption pair stays in m12.
+;;;   "pipelined first reply", "pipelined second reply", "fragmented reply" -> retained in m12 (socket stream).
+;;;   "big line over the cap", "ordinary line over the cap" (close), "ping after over-cap closes", "big verb after over-cap closes", "no leaked handles" (INFO) -> retained in m12; here oversized-line refusal plus fresh sessions.
+;;;   staged-into-abort ("staged first part", "overlong verb mid-staged-upload", "staged continuation cannot commit", "ping stays poisoned", "malformed verb stays poisoned") -> retained in m12 (sealed-arena staged uploads); no staged-upload double exists in-process.
+;;;   "shutdown" (V1 45 SHUTDOWN) -> retained in m12; here the "shut down session" (closed 2) row covers the in-process state.
+;;;   SHM_* raw FFI malformed verbs (FFI driver via ALIEN_ML_RT_LIB_DIR) -> retained in m12 (linked lib driver); here "in-proc SHM verb" covers the in-process SHM_ gate.
+(import cpu.rt_iface :as rt)
+(import io.wire_codec :as wire)
+(import engine_ext_multi :as ext)
+(import dist_io_wire :as io)
+(import core.plan_ptr_patch :as plan)
+(import cuda_llm :as llm)
+(import str :as s)
+
+;; Keeps diagnostics small even when a byte payload spills out of the reply.
+(def- same ((name str) (got any) (want any)) -> i64
+  (if (equal got want) 1
+    (error (cat "daemon contract: " name " (got " (if (stringp got) (cat (str (len got)) " bytes") (format-sexp got)) ")"))))
+
+;; Limits a fixture blob read to the bytes that are present.
+(def- short-end ((n i64) (end i64)) -> i64 (if (fx< n end) n end))
+
+;; Checks a table of (label, actual, expected) rows and returns its count.
+(def- rows ((xs (list any)) (n i64)) -> i64
+  (if (null xs) n
+    (let ((x (car xs))) (rows (cdr xs) (fx+ n (same (car x) (nth 1 x) (nth 2 x)))))))
+
+;; Unwraps a successful runtime or codec result, never accepting a refusal as a value.
+(def- need ((name str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "daemon contract: " name " " (format-sexp r)))))
+
+;; Reads an error code from the CPU/codec result convention.
+(def- cpu-error ((r (pair sym any))) -> any
+  (if (eq (car r) 'err) (rt/rterr-code (cdr r)) nil))
+
+;; The extension chain owns no verbs in this fixture. The real batch gate decides whether to call it.
+(struct EmptyChain (calls i64))
+(impl (ext/ExtMultiHandler EmptyChain)
+  (def ext-multi-uses-mmap ((_w EmptyChain) (x (ext/ExtMultiSession EmptyChain)) (_verb str) (_toks (list str)))
+      -> (pair bool (ext/ExtMultiSession EmptyChain)) (cons nil x))
+  (def ext-multi-dispatch ((w EmptyChain) (x (ext/ExtMultiSession EmptyChain)) (_verb str) (_toks (list str)))
+      -> (pair ext/ExtMultiSub (ext/ExtMultiSession EmptyChain))
+    (cons (ext/ext-multi-sub-unknown) (ext/extmultisession-with-world x (make-emptychain (fx+ 1 (emptychain-calls w))))))
+  (def ext-multi-join-async ((_w EmptyChain) (x (ext/ExtMultiSession EmptyChain)))
+      -> (pair bool (ext/ExtMultiSession EmptyChain)) (cons t x))
+  (def ext-multi-on-error ((_w EmptyChain) (x (ext/ExtMultiSession EmptyChain)))
+      -> (pair bool (ext/ExtMultiSession EmptyChain)) (cons nil x)))
+
+;; The extension chain owns PING and nothing else. Success counts need a chain that can answer OK.
+(struct OkChain (calls i64))
+(impl (ext/ExtMultiHandler OkChain)
+  (def ext-multi-uses-mmap ((_w OkChain) (x (ext/ExtMultiSession OkChain)) (_verb str) (_toks (list str)))
+      -> (pair bool (ext/ExtMultiSession OkChain)) (cons nil x))
+  (def ext-multi-dispatch ((w OkChain) (x (ext/ExtMultiSession OkChain)) (verb str) (_toks (list str)))
+      -> (pair ext/ExtMultiSub (ext/ExtMultiSession OkChain))
+    (cons (if (equal verb "PING") (ext/ext-multi-sub-ok "PONG") (ext/ext-multi-sub-unknown))
+          (ext/extmultisession-with-world x (make-okchain (fx+ 1 (okchain-calls w))))))
+  (def ext-multi-join-async ((_w OkChain) (x (ext/ExtMultiSession OkChain)))
+      -> (pair bool (ext/ExtMultiSession OkChain)) (cons t x))
+  (def ext-multi-on-error ((_w OkChain) (x (ext/ExtMultiSession OkChain)))
+      -> (pair bool (ext/ExtMultiSession OkChain)) (cons nil x)))
+
+;; Exposes the daemon error and whether request validation reached the extension chain.
+(def- batch ((line str)) -> any
+  (let* ((r (ext/ext-multi-daemon (ext/ext-multi-session (make-emptychain 0) nil) "V1" "17" line)) (reply (car r)))
+    (list (ext/extmultireply-code reply) (ext/extmultireply-msg reply) (emptychain-calls (ext/extmultisession-world (cdr r))))))
+
+;; Exposes entry refusals, including whether the output count was touched.
+(def- batch-ffi ((closed i64) (line str) (n i64)) -> any
+  (let* ((x (ext/extmultisession-with-closed (ext/ext-multi-session (make-emptychain 0) t) closed))
+         (r (car (ext/ext-multi-ffi x line n))))
+    (list (ext/extmultiffireply-status r) (ext/extmultiffireply-count r) (ext/extmultiffireply-err r))))
+
+;; Exposes ok, code, message, success count and dispatch count for the answering chain.
+(def- okbatch ((line str)) -> any
+  (let* ((r (ext/ext-multi-daemon (ext/ext-multi-session (make-okchain 0) nil) "V1" "17" line)) (reply (car r)))
+    (list (ext/extmultireply-ok reply) (ext/extmultireply-code reply) (ext/extmultireply-msg reply)
+          (ext/extmultireply-count reply) (okchain-calls (ext/extmultisession-world (cdr r))))))
+
+;; Exposes status, count and error text for the answering chain over the FFI entry.
+(def- okffi ((line str)) -> any
+  (let ((r (car (ext/ext-multi-ffi (ext/ext-multi-session (make-okchain 0) t) line (len line)))))
+    (list (ext/extmultiffireply-status r) (ext/extmultiffireply-count r) (ext/extmultiffireply-err r))))
+
+;; Exposes a nested batch, which must be refused before dispatch.
+(def- nested ((line str)) -> any
+  (let* ((x (ext/extmultisession-with-depth (ext/ext-multi-session (make-okchain 0) nil) 1))
+         (r (ext/ext-multi-daemon x "V1" "17" line)) (reply (car r)))
+    (list (ext/extmultireply-ok reply) (ext/extmultireply-code reply) (ext/extmultireply-msg reply)
+          (ext/extmultireply-count reply) (okchain-calls (ext/extmultisession-world (cdr r))))))
+
+;; Tests malformed framing separately from token, dispatcher and session refusals.
+(def- bad-requests () -> i64 !ffi
+  (let* ((a (rt/rt-state-new 1))
+         (b (rt/rt-state-new 1))
+         (h (rt/tensorslot-handle (need "allocate" (rt/rt-tensor-alloc! a 9 '(4) nil))))
+         (frame (need "encode fixture" (wire/wire-encode-frame 827609665 17 "PING" "abcd")))
+         (n (rows (list
+     (list "unknown verb" (batch "NO_SUCH_VERB") '("ERR_PARSE" "EXT_MULTI op 0 (NO_SUCH_VERB): not an extension verb" 1))
+     (list "malformed verb" (batch "PING_") '("ERR_PARSE" "EXT_MULTI op 0 (PING_): malformed or overlong verb" 0))
+     (list "NUL" (batch (cat "PING " (bytes-byte 0))) '("ERR_PARSE" "NUL byte not allowed" 0))
+     (list "CR" (batch "PING\r") '("ERR_PARSE" "CR not allowed" 0))
+     (list "control byte" (batch "PING\nNEXT") '("ERR_PARSE" "control byte not allowed in EXT_MULTI" 0))
+     (list "oversized declared line" (batch-ffi 0 "PING" 16777217) '(-1 0 "ERR_PARSE EXT_MULTI exceeds max line bytes"))
+     (list "truncated declared line" (batch-ffi 0 "PING" 5) '(-1 0 "ERR_INVALID_ARG cmds_len exceeds cmds"))
+     (list "invalid session" (batch-ffi 1 "PING" 4) '(-3 -1 "ERR_CLOSED not a live in-process runtime"))
+     (list "shut down session" (batch-ffi 2 "PING" 4) '(-3 -1 "ERR_CLOSED session was shut down"))
+     (list "in-proc SHM verb" (batch-ffi 0 "SHM_FOO" 7) '(-9 0 "ERR_UNSUPPORTED EXT_MULTI op 0 (SHM_FOO): SHM transport verbs are not available in-process"))
+     (list "short frame" (cpu-error (wire/wire-decode-frame (sub frame 0 23))) "ERR_FRAME")
+     (list "trailing frame byte" (cpu-error (wire/wire-decode-frame (cat frame "x"))) "ERR_FRAME")
+     (list "checksum" (cpu-error (wire/wire-decode-frame (cat (sub frame 0 24) "Abcd" (sub frame 28 (len frame))))) "ERR_CRC")
+     (list "frame id overflow" (cpu-error (wire/wire-encode-frame 827609665 18446744073709551616 "PING" "")) "ERR_INVALID_ARG")
+     (list "signed overflow" (cpu-error (wire/parse-i64-strict "9223372036854775808")) "ERR_INVALID_ARG")
+     (list "negative dimension" (cpu-error (wire/parse-shape-strict "4x-1")) "ERR_SHAPE")
+     (list "shape product overflow" (cpu-error (wire/parse-shape-strict "1073741824x1073741824")) "ERR_SHAPE")
+     (list "unknown dtype" (cpu-error (wire/parse-dtype-strict "f33")) "ERR_DTYPE")
+     (list "foreign handle" (cpu-error (rt/arg-tensor b (list (str h)) 0 "tensor")) "ERR_NOT_FOUND")
+     (list "owner still has handle" (rt/tensorslot-handle (need "owner lookup" (rt/rt-tensor-get a h))) h)) 0)))
+    (rt/rt-state-destroy! b)
+    (rt/rt-state-destroy! a)
+    n))
+
+;; Batch success counts, the 4096 limit, forbidden verbs and nesting, over both entries.
+(def- ext-batches () -> i64
+  (let* ((big (s/repeat "PING ; " 4095)) (full (cat big "PING")) (over (cat full " ; PING")))
+    (rows (list
+      (list "three ops succeed" (okbatch "PING ; PING ; PING") '(t "" "" 3 3))
+      (list "malformed second op" (okbatch "PING ; L3_") '(nil "ERR_PARSE" "EXT_MULTI op 1 (L3_): malformed or overlong verb" 0 1))
+      (list "forbidden cgraph" (okbatch "CGRAPH_BEGIN") '(nil "ERR_PARSE" "EXT_MULTI op 0 (CGRAPH_BEGIN): verb not allowed in EXT_MULTI" 0 0))
+      (list "forbidden shutdown" (okbatch "SHUTDOWN") '(nil "ERR_PARSE" "EXT_MULTI op 0 (SHUTDOWN): verb not allowed in EXT_MULTI" 0 0))
+      (list "nested batch" (nested "PING") '(nil "ERR_PARSE" "EXT_MULTI: nested EXT_MULTI not allowed" 0 0))
+      (list "4096 ops succeed" (okbatch full) '(t "" "" 4096 4096))
+      (list "4097th op refused" (okbatch over) '(nil "ERR_INVALID_ARG" "EXT_MULTI op 4096: batch limit exceeded (max 4096)" 0 4096))
+      (list "ffi three ops succeed" (okffi "PING ; PING ; PING") '(0 3 ""))
+      (list "ffi 4097th op refused" (okffi over) '(-1 0 "ERR_INVALID_ARG EXT_MULTI op 4096: batch limit exceeded (max 4096)"))) 0)))
+
+;; CPU slots are owned by the landed runtime; blobs and module-local state belong to the fixture actor.
+(def- slot ((st rt/RtState) (h i64)) -> any !ffi
+  (let ((r (rt/rt-tensor-get st h))) (if (eq (car r) 'ok) (cdr r) nil)))
+
+;; The byte boundary rejects unexpected operations instead of manufacturing a runtime result.
+(def- tensor-op ((st rt/RtState) (op sym) (a list)) -> any !ffi
+  (let* ((x (slot st (car a))) (off (if (null (cdr a)) 0 (nth 1 a)))
+         (n (cond ((eq op 'rt-tensor-read) (nth 2 a)) ((eq op 'rt-tensor-write!) (len (nth 2 a))) (t 0))))
+    (cond ((eq op 'rt-tensor-get)
+           (if x (io/make-tensorslot (car a) (rt/tensorslot-dtype x) (rt/tensorslot-numel x) (rt/tensorslot-nbytes x)
+                                    (rt/tensorslot-shape x) nil (rt/tensorslot-host-ptr x) 0 nil) nil))
+          ((eq op 'rt-tensor-free!) (eq (car (rt/rt-tensor-free! st (car a))) 'ok))
+          ((or (null x) (< off 0) (< n 0) (> (+ off n) (rt/tensorslot-nbytes x))) (error "unexpected tensor copy range"))
+          (t (let ((p (fx+ (rt/tensorslot-host-ptr x) off)))
+               (if (eq op 'rt-tensor-read) (ffi-read-str p n) (progn (ffi-write-bytes p n (nth 2 a)) t)))))))
+
+;; Replies to one operation and tail-recurs with the updated byte store.
+(def- bulk-core ((st rt/RtState) (kv map) (blobs map)) -> i64 (!actors !ffi)
+  (let* ((m (recv)) (op (car m)) (a (cadr m)) (to (nth 2 m)) (k (car a)))
+    (if (eq op 'close)
+      (progn (rt/rt-state-destroy! st) (send to t) 0)
+      (let* ((v (case op
+                  ((rt-tensor-alloc!)
+                   (let ((f (get kv "failalloc")))
+                     (if (and (fixnump f) (fx= f (get-or kv "nalloc" 0)))
+                         nil
+                         (rt/tensorslot-handle (need "bulk allocate" (rt/rt-tensor-alloc! st k (nth 2 a) nil))))))
+                  ((rt-tensor-get rt-tensor-free! rt-tensor-read rt-tensor-write!) (tensor-op st op a))
+                  ((poisoned rt-is-cuda) nil)
+                  (rt-ring-geometry '(0 . 65536))
+                  (rt-state-get (get kv k))
+                  (rt-blob-read (let ((x (get blobs k)) (off (nth 1 a)))
+                                  (if (null x) nil (sub x off (short-end (len x) (fx+ off (nth 2 a)))))))
+                  ((rt-state-put! rt-blob-drop! rt-blob-write! rt-blob-reserve!) t)
+                  (else (error (cat "unexpected bulk core op: " (str op))))))
+             (next (case op
+                     ((rt-blob-drop!) (del blobs k))
+                     ((rt-blob-reserve!) (put blobs k ""))
+                     ((rt-blob-write!)
+                      (let ((off (nth 1 a)) (old (get-or blobs k "")))
+                        (if (> off (len old)) (error "unexpected blob write offset")
+                          (put blobs k (cat (sub old 0 off) (nth 2 a))))))
+                     (else blobs)))
+             (kv2 (cond ((eq op 'rt-state-put!) (put kv k (nth 1 a)))
+                        ((eq op 'rt-tensor-alloc!) (put kv "nalloc" (fx+ 1 (get-or kv "nalloc" 0))))
+                        ((and (eq op 'rt-tensor-free!) (eq v 't)) (put kv "nfree" (fx+ 1 (get-or kv "nfree" 0))))
+                        (t kv))))
+        (send to v)
+        (bulk-core st kv2 next)))))
+
+;; Starts empty CPU storage and an initially empty bulk ledger.
+(def- start-core () -> i64 (!actors !ffi) (bulk-core (rt/rt-state-new 1) (map) (map)))
+
+;; Accesses only the fixture's blob boundary and shutdown acknowledgement.
+(def- core-call ((p pid) (op sym) (a list)) -> any !actors
+  (send p (list op a (self)))
+  (recv))
+
+;; A bulk ledger counter, or zero before the first increment.
+(def- counter ((p pid) (key str)) -> i64 !actors
+  (let ((v (core-call p 'rt-state-get (list key)))) (if (null v) 0 v)))
+
+;; A byte pattern that a text-only path cannot preserve.
+(def- payload () -> str (s/hex-to-bytes "00ff0a22"))
+
+;; Independent one-descriptor MLB1 frame builder. Callers can supply inconsistent fields.
+(def- mlb1 ((dt i64) (num int) (off i64) (sz i64) (h int) (data str)) -> str
+  (cat "MLB1" (bytes-u32 1) (bytes-u32 dt) (bytes-u32 0) (bytes-u64 num) (bytes-u32 off) (bytes-u32 sz) (bytes-u64 h) data))
+
+;; One descriptor row for a two-tensor frame.
+(def- desc ((dt i64) (num i64) (off i64) (sz i64) (h int)) -> str
+  (cat (bytes-u32 dt) (bytes-u32 0) (bytes-u64 num) (bytes-u32 off) (bytes-u32 sz) (bytes-u64 h)))
+
+;; n zero bytes.
+(def- zeros ((n i64)) -> str
+  (if (fx<= n 0) "" (cat (bytes-byte 0) (zeros (fx- n 1)))))
+
+;; Independent two-descriptor MLB1 frame builder. Callers supply every offset so bad frames stay bad.
+(def- mlb2 ((dt0 i64) (num0 i64) (off0 i64) (sz0 i64) (h0 int) (data0 str)
+           (dt1 i64) (num1 i64) (off1 i64) (sz1 i64) (h1 int) (data1 str)) -> str
+  (cat "MLB1" (bytes-u32 2) (desc dt0 num0 off0 sz0 h0) (desc dt1 num1 off1 sz1 h1) data0
+       (zeros (fx- off1 (fx+ 72 (len data0)))) data1))
+
+;; Golden text spelling of that frame; the landed text lane uses septets, not base64.
+(def- text-frame () -> str
+  (s/hex-to-bytes "cd98898a9380808080928080808080808080908080808080808080c0828080808480808080808080808080808080c0ff8ac4808080808080"))
+
+;; Exact code and message from the landed bulk handler.
+(def- bulk-error ((r any)) -> any
+  (if (and (pairp r) (eq (car r) 'err)) (list (io/rterr-code (cdr r)) (io/rterr-msg (cdr r))) nil))
+
+;; Downloads one tensor's bytes, or nil when the handle is not live.
+(def- dl ((st io/RtState) (h any)) -> any !actors
+  (let ((got (io/ffi-download st h))) (if (= (car got) 0) (cddr got) nil)))
+
+;; Status and exact error text of a multi-tensor upload.
+(def- multi-error ((st io/RtState) (frame str) (into bool)) -> (list any) !actors
+  (list (car (io/ffi-upload-multi st frame into)) (io/ffi-last-error st)))
+
+;; Tests inline and blob transfers through the real bulk handlers, with independent byte expectations.
+(def- transfers () -> i64 (!actors !ffi)
+  (let* ((p (spawn start-core nil)) (st (io/make-rtstate (io/make-rtops p "" nil nil)))
+         (frame (mlb1 9 4 40 4 0 (payload))) (text (text-frame))
+         (h (need "text upload" (io/dist-io-try-dispatch st "UPLOAD_MULTI_TEXT" (list "44" text))))
+         (out (mlb1 9 4 40 4 (int h) (payload)))
+         (n (rows (list
+           (list "inline binary download" (need "inline download" (io/dist-io-try-dispatch st "DOWNLOAD_MULTI_INLINE" (list h))) (cat out "."))
+           (list "blob download length" (need "blob download" (io/dist-io-try-dispatch st "DOWNLOAD_MULTI" (list h))) "44")
+           (list "blob download bytes" (core-call p 'rt-blob-read '("bulk-out.bin" 0 45)) out)
+           (list "missing upload args" (bulk-error (io/dist-io-try-dispatch st "UPLOAD_MULTI_TEXT" '("44"))) '("ERR_PARSE" "invalid bulk upload size or ticket"))
+           (list "extra upload args" (bulk-error (io/dist-io-try-dispatch st "UPLOAD_MULTI" '("44" "extra"))) '("ERR_PARSE" "invalid bulk upload size or ticket"))
+           (list "oversized bulk size" (bulk-error (io/dist-io-try-dispatch st "UPLOAD_MULTI" '("67108865"))) '("ERR_PARSE" "invalid bulk upload size or ticket"))
+           (list "truncated text upload" (bulk-error (io/dist-io-try-dispatch st "UPLOAD_MULTI_TEXT" (list "44" (sub text 0 55)))) '("ERR_PARSE" "invalid bulk text frame"))
+           (list "bad text septet" (bulk-error (io/dist-io-try-dispatch st "UPLOAD_MULTI_TEXT" (list "44" (cat (sub text 0 10) (bytes-byte 0) (sub text 11 (len text)))))) '("ERR_PARSE" "invalid bulk text frame"))
+           (list "overflow handle" (bulk-error (io/dist-io-try-dispatch st "DOWNLOAD_MULTI" '("18446744073709551616"))) '("ERR_PARSE" "invalid bulk handle"))) 0)))
+    (core-call p 'rt-blob-write! (list "bulk-in.bin" 0 frame))
+    (let* ((b (need "binary blob upload" (io/dist-io-try-dispatch st "UPLOAD_MULTI" '("44"))))
+           (got (io/ffi-download st (int b)))
+           (k (fx+ (rows (list
+                  (list "binary blob round trip" (if (= (car got) 0) (cddr got) nil) (payload))
+                  (list "free live handle" (io/ffi-free st (int b)) '(0 . t))
+                  (list "download after free" (bulk-error (io/dist-io-try-dispatch st "DOWNLOAD_MULTI" (list b))) '("ERR_STALE_HANDLE" "stale bulk download handle"))) n)
+                 (fx+ (bulk-refusals st p h out) (inline-spill st p)))))
+      (core-call p 'close nil)
+      k)))
+
+;; The public FFI code alone cannot distinguish a validator refusal from a backend error.
+(def- upload-error ((st io/RtState) (dt i64) (n i64) dims (data str)) -> list !actors
+  (let ((res (io/ffi-upload st dt n dims data))) (list res (io/ffi-last-error st))))
+
+;; Invalid descriptors and truncated blobs never become tensor updates.
+(def- bulk-refusals ((st io/RtState) (p pid) (h str) (out str)) -> i64 !actors
+  (core-call p 'rt-blob-write! (list "bulk-in.bin" 0 (sub out 0 43)))
+  (let ((h0 (cdr (io/ffi-upload st 0 4 '(4) (s/repeat "a" 16)))))
+    (rows (list
+    (list "short blob" (bulk-error (io/dist-io-try-dispatch st "UPLOAD_MULTI" '("44")))
+          '("ERR_IO" "missing, truncated or invalid bulk upload blob"))
+    (list "blob payload past end" (bulk-error (io/dist-io-mlb1-parse (sub out 0 43))) '("ERR_INVALID_ARG" "invalid bulk byte offset/length"))
+    (list "blob offset disagrees" (bulk-error (io/dist-io-mlb1-parse (mlb1 9 4 41 4 (int h) (payload))))
+          '("ERR_INVALID_ARG" "invalid bulk byte offset/length"))
+    (list "wrong dtype for target" (multi-error st (mlb1 2 4 40 16 (int h0) (s/repeat "a" 16)) t) '(-1 "ERR_INVALID_ARG invalid bulk upload target"))
+    (list "wrong size for target" (multi-error st (mlb1 0 2 40 8 (int h0) (s/repeat "a" 8)) t) '(-1 "ERR_INVALID_ARG invalid bulk upload target"))
+    (list "short raw upload" (upload-error st 2 1 '(1) "abc") '((-1) "ERR_INVALID_ARG upload size or shape mismatch"))
+    (list "wrong shape for raw upload" (upload-error st 9 4 '(1 3) (payload)) '((-1) "ERR_INVALID_ARG upload size or shape mismatch"))
+    (list "refused updates preserve target" (need "read unchanged target" (io/dist-io-try-dispatch st "DOWNLOAD_MULTI_INLINE" (list h)))
+          (cat out "."))) 0)))
+
+;; Two-tensor frames: padding, duplicate and stale INTO targets, and partial-allocation undo.
+(def- bulk-multi () -> i64 (!actors !ffi)
+  (let* ((p (spawn start-core nil))
+         (st (io/make-rtstate (io/make-rtops p "" nil nil)))
+         (d16 (s/repeat "a" 16))
+         (e16 (s/repeat "e" 16))
+         (z16 (s/repeat "z" 16))
+         (n1 (s/repeat "n" 16))
+         (n2 (s/repeat "m" 16))
+         (h1 (cdr (io/ffi-upload st 0 4 '(4) d16)))
+         (h2 (cdr (io/ffi-upload st 0 4 '(4) e16)))
+         (up (io/ffi-upload-multi st (mlb2 9 3 72 3 0 "abc" 0 4 80 16 0 d16) nil))
+         (hs (cdr up))
+         (na0 (counter p "nalloc"))
+         (nf0 (counter p "nfree"))
+         (into (io/ffi-upload-multi st (mlb2 0 4 72 16 (int h1) n1 0 4 88 16 (int h2) n2) t))
+         (na1 (counter p "nalloc"))
+         (nf1 (counter p "nfree"))
+         (tmp (cdr (io/ffi-upload st 0 4 '(4) d16)))
+         (_freed (io/ffi-free st tmp))
+         (nf (counter p "nfree"))
+         (na (counter p "nalloc"))
+         (n (rows (list
+           (list "two tensors upload" (car up) 0)
+           (list "two handles" (len hs) 2)
+           (list "first tensor bytes" (dl st (car hs)) "abc")
+           (list "second tensor bytes" (dl st (cadr hs)) d16)
+           (list "missing padding" (multi-error st (mlb2 9 3 72 3 0 "abc" 0 4 75 16 0 d16) nil) '(-1 "ERR_INVALID_ARG invalid bulk byte offset/length"))
+           (list "overlap offset" (multi-error st (mlb2 9 3 72 3 0 "abc" 0 4 72 16 0 d16) nil) '(-1 "ERR_INVALID_ARG invalid bulk byte offset/length"))
+           (list "invalid count" (bulk-error (io/dist-io-mlb1-parse (cat "MLB1" (bytes-u32 4294967295)))) '("ERR_PARSE" "invalid bulk count"))
+           (list "invalid dtype" (bulk-error (io/dist-io-mlb1-parse (mlb1 99 1 40 1 0 "x"))) '("ERR_INVALID_ARG" "invalid bulk dtype/reserved"))
+           (list "numel overflow" (bulk-error (io/dist-io-mlb1-parse (mlb1 0 4294967295 40 4 0 d16))) '("ERR_INVALID_ARG" "bulk numel overflow"))
+           (list "declared size mismatch" (bulk-error (io/dist-io-mlb1-parse (mlb1 0 4 40 4294967295 0 d16))) '("ERR_INVALID_ARG" "invalid bulk byte offset/length"))
+           (list "new upload has a target" (multi-error st (mlb1 0 4 40 16 (int h1) d16) nil) '(-1 "ERR_INVALID_ARG new upload has a target handle"))
+           (list "trailing bulk bytes" (bulk-error (io/dist-io-mlb1-parse (cat (mlb1 0 4 40 16 0 d16) "x"))) '("ERR_INVALID_ARG" "trailing bulk bytes"))
+           (list "into succeeds" (car into) 0)
+           (list "into keeps handles" (cdr into) (list h1 h2))
+           (list "into updates first" (dl st h1) n1)
+           (list "into updates second" (dl st h2) n2)
+           (list "into allocates nothing" (list (fx- na1 na0) (fx- nf1 nf0)) '(0 0))
+           (list "duplicate target" (multi-error st (mlb2 0 4 72 16 (int h1) d16 0 4 88 16 (int h1) e16) t) '(-1 "ERR_INVALID_ARG duplicate bulk upload target"))
+           (list "stale target" (multi-error st (mlb2 0 4 72 16 (int h1) z16 0 4 88 16 (int tmp) n2) t) '(-7 "ERR_STALE_HANDLE stale bulk upload target"))
+           (list "refused into preserves first target" (dl st h1) n1)) 0)))
+    (core-call p 'rt-state-put! (list "failalloc" (fx+ na 1)))
+    (let* ((res (io/ffi-upload-multi st (mlb2 0 4 72 16 0 d16 0 4 88 16 0 e16) nil))
+           (ee (io/ffi-last-error st))
+           (na2 (counter p "nalloc")) (nf2 (counter p "nfree")))
+      (core-call p 'close nil)
+      (fx+ n (rows (list
+        (list "partial alloc refused" (list (car res) ee) '(-6 "ERR_OOM bulk tensor allocation failed"))
+        (list "partial alloc tried both" (fx- na2 na) 2)
+        (list "partial alloc undid first" (fx- nf2 nf) 1)) 0)))))
+
+;; Builds input rows straddling the exact inline limit and verifies the destination and every returned byte.
+(def- inline-limit ((st io/RtState) (p pid) (xs list) (checks i64)) -> i64 !actors
+  (if (null xs) checks
+    (let* ((row (car xs)) (n (car row)) (spill (cadr row)) (data (cat (s/repeat "a" (fx- n 4)) (payload)))
+           (x (io/ffi-upload st 9 n (list n) data)) (h (cdr x)) (frame (mlb1 9 n 40 n h data)))
+      (same "boundary input uploads" (car x) 0)
+      (let* ((got (need "download at inline boundary" (io/dist-io-try-dispatch st "DOWNLOAD_MULTI_INLINE" (list (str h)))))
+             (blob (core-call p 'rt-blob-read '("bulk-arena-out.bin" 0 32778)))
+             (count (if spill
+                        (rows (list (list "inline spill size" got "32769")
+                                    (list "inline spill stamp and bytes" blob (cat (bytes-u64 1) frame))) 1)
+                        (rows (list (list "exact inline limit stays inline" got (cat frame "."))
+                                    (list "inline did not publish to the reserved arena" blob "")) 1))))
+        (inline-limit st p (cdr xs) (fx+ checks count))))))
+
+;; A spill needs a reserved arena, whereas an inline frame at the limit does not publish to it.
+(def- inline-spill ((st io/RtState) (p pid)) -> i64 !actors
+  (let* ((x (io/ffi-upload st 9 32729 '(32729) (s/repeat "z" 32729))) (h (cdr x)))
+    (same "input for unavailable spill uploads" (car x) 0)
+    (same "no arena for large download" (bulk-error (io/dist-io-try-dispatch st "DOWNLOAD_MULTI_INLINE" (list (str h))))
+          '("ERR_INVALID_ARG" "bulk arena is not reserved"))
+    (same "reserve download arena" (need "reserve" (io/dist-io-try-dispatch st "UPLOAD_MULTI_RESERVE" '("out"))) "")
+    (inline-limit st p '((32728 nil) (32729 t)) 3)))
+
+;; Only the graph list and selected stream are visible to the landed LLM sampling guard.
+(struct GuardState (graphs list) (stream i64))
+(impl (llm/LlmDriver GuardState)
+  (def llm-op ((x GuardState) (op sym) (args list)) -> (pair any GuardState)
+    (cons (cond ((and (eq op 'get) (eq (car args) 'graphs)) (guardstate-graphs x))
+                ((and (eq op 'get) (eq (car args) 'stream)) (guardstate-stream x))
+                ((eq op 'stream-of) 7)
+                (t (error "unexpected graph guard query"))) x))
+  (def llm-ptx-text ((_x GuardState) (_key sym)) -> str (error "guard must not load PTX")))
+
+;; Replays must use the capture stream and keep it alive until the graph is gone.
+(def- graph-guards () -> i64
+  (let* ((live (list (map 'id 41 'stream 7))) (other (llm/make-cuda-llm-ctx (make-guardstate live 8)))
+         (owner (llm/make-cuda-llm-ctx (make-guardstate live 7))) (gone (llm/make-cuda-llm-ctx (make-guardstate nil 7))))
+    (rows (list
+      (list "wrong replay stream" (llm/cuda-llm-graph-guard other "CGRAPH_RUN" '("41")) '("ERR_INVALID_ARG" . "sampling graph must replay on its capture stream"))
+      (list "wrong replay-many stream" (llm/cuda-llm-graph-guard other "CGRAPH_RUN_MANY" '("41")) '("ERR_INVALID_ARG" . "sampling graph must replay on its capture stream"))
+      (list "capture stream can replay RUN" (llm/cuda-llm-graph-guard owner "CGRAPH_RUN" '("41")) nil)
+      (list "capture stream can replay" (llm/cuda-llm-graph-guard owner "CGRAPH_RUN_MANY" '("41")) nil)
+      (list "live graph pins stream" (llm/cuda-llm-graph-guard owner "STREAM_FREE" '("1")) '("ERR_INVALID_ARG" . "free the sampling graph before destroying its capture stream"))
+      (list "no graph pins stream after removal" (llm/cuda-llm-graph-guard gone "STREAM_FREE" '("1")) nil)) 0)))
+
+;; CUDA callback state: event trace, three injected statuses, then the u32 input and output at 32 and 40.
+;; A mock graph snapshots (state, input, output) from the node params, and an exec is its address plus eight.
+(def- rd ((p int) (off i64)) -> i64 !ffi (ffi-read-i64-fx p off))
+(def- wr ((p int) (off i64) (v int)) -> i64 !ffi (ffi-write-u64 p off v) 0)
+(def- event ((p int) (k i64)) -> i64 !ffi (wr p 0 (fx+ (fx* (rd p 0) 10) k)))
+(def- d-create ((out int) (_flags i64)) -> i64 !ffi (wr out 0 (ffi-alloc-buf 24)))
+(def- arg-ptr ((argv int) (off i64)) -> i64 !ffi (rd (rd argv off) 0))
+(def- d-add ((out int) (g int) (_deps int) (nd int) (kp int)) -> i64 !ffi
+  (let ((p (rd kp 0)) (argv (rd kp 40)))
+    (if (not (= nd 0)) (error "unexpected graph dependency") 0)
+    (wr g 0 p) (wr g 8 (arg-ptr argv 0)) (wr g 16 (arg-ptr argv 8)) (wr out 0 g)
+    (event p 1)))
+(def- d-inst ((out int) (g int) (_flags int)) -> i64 !ffi
+  (let ((p (rd g 0))) (event p 2) (if (= (rd p 8) 0) (wr out 0 (+ g 8)) (rd p 8))))
+(def- work ((in int) (out int)) -> i64 !ffi (ffi-write-i32 out 0 (fx+ (ffi-read-u32 in 0) 7)) 0)
+(def- d-launch ((exec int) (stream int)) -> i64 !ffi
+  (let* ((g (- exec 8)) (p (rd g 0)))
+    (if (not (= p stream)) (error "unexpected graph launch stream") 0)
+    (event p 3) (if (= (rd p 16) 0) (work (rd g 8) (rd g 16)) (rd p 16))))
+(def- d-exec-destroy ((exec int)) -> i64 !ffi (event (rd (- exec 8) 0) 5))
+(def- d-graph-destroy ((g int)) -> i64 !ffi (event (rd g 0) 6) (ffi-free-buf g 24) 0)
+(def- d-set ((_e int) (_r int) (_kp int)) -> i64 (error "unexpected node patch"))
+(def- d-each ((p int) (_gx i64) (_gy i64) (_gz i64) (_bx i64) (_by i64) (_bz i64) (_sm i64) (_s int) (argv int) (_ex int)) -> i64 !ffi
+  (progn (wr p 96 _s) (event p 7) (work (arg-ptr argv 0) (arg-ptr argv 8))))
+(def- d-sync ((p int)) -> i64 !ffi (event p 4) (rd p 24))
+(def- d-info ((_f int) (i int) (off int) (sz int)) -> i64 !ffi
+  (progn (let ((t (int (rd _f 104)))) (if (not (= t 0)) (progn (wr off 32 t) (wr off 40 t)) 0))
+         (if (>= i 2) 1 (progn (wr off 0 (* i 8)) (wr sz 0 8)))))
+
+;; Finds a registered (base, size, ordinal) entry holding v, or 0. The table lives in fixture state passed by d-info.
+(def- find-range ((t int) (v int) (i i64)) -> int !ffi
+  (let ((n (if (= t 0) 0 (rd t 0))))
+    (if (fx>= i n) 0
+      (let ((e (+ t (+ 8 (* 24 (int i))))))
+        (if (and (<= (rd e 0) v) (< v (fx+ (rd e 0) (rd e 8))))
+            e
+            (find-range t v (fx+ i 1)))))))
+
+;; Device attributes only for registered allocations: real device-0, other-device, and host/bogus are distinct.
+(def- d-attr ((out int) (attr i64) (v int)) -> i64 !ffi
+  (let* ((e (find-range (int (rd out 32)) v 0)))
+    (case attr
+      (2 (wr out 0 (if (= e 0) 1 2)))
+      (9 (wr out 0 (if (= e 0) 0 (int (rd e 16)))))
+      (11 (wr out 0 (if (= e 0) 0 (int (rd e 0)))))
+      (12 (wr out 0 (if (= e 0) 0 (int (rd e 8)))))
+      (else 1))))
+
+;; Resolves the driver ABI to Alien functions. No GPU, compiler fixture or shared library is loaded by the test.
+(def- driver ((name str)) -> int !ffi
+  (cond
+    ((equal name "cuGraphCreate") (ffi-callback d-create ((o c-ptr) (f u32)) -> i32))
+    ((equal name "cuGraphAddKernelNode_v2") (ffi-callback d-add ((o c-ptr) (g c-ptr) (d c-ptr) (n u64) (p c-ptr)) -> i32))
+    ((equal name "cuGraphInstantiateWithFlags") (ffi-callback d-inst ((o c-ptr) (g c-ptr) (f u64)) -> i32))
+    ((equal name "cuGraphLaunch") (ffi-callback d-launch ((e c-ptr) (s c-ptr)) -> i32))
+    ((equal name "cuGraphExecDestroy") (ffi-callback d-exec-destroy ((e c-ptr)) -> i32))
+    ((equal name "cuGraphDestroy") (ffi-callback d-graph-destroy ((g c-ptr)) -> i32))
+    ((equal name "cuGraphExecKernelNodeSetParams_v2") (ffi-callback d-set ((e c-ptr) (n c-ptr) (p c-ptr)) -> i32))
+    ((equal name "cuLaunchKernel")
+     (ffi-callback d-each ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (s c-ptr) (a c-ptr) (e c-ptr)) -> i32))
+    ((equal name "cuStreamSynchronize") (ffi-callback d-sync ((s c-ptr)) -> i32))
+    ((equal name "cuFuncGetParamInfo") (ffi-callback d-info ((f c-ptr) (i u64) (o c-ptr) (s c-ptr)) -> i32))
+    ((equal name "cuPointerGetAttribute") (ffi-callback d-attr ((o c-ptr) (a i32) (v u64)) -> i32))
+    (t 0)))
+
+;; One input and output record, stored next to the fixture state.
+(def- arg! ((at0 i64) (ptr i64) (dt i64) (n i64) (flags i64)) -> i64 !ffi
+  (wr at0 0 ptr) (wr at0 8 n) (ffi-write-i32 at0 16 dt) (ffi-write-i32 at0 20 flags) 0)
+
+;; Registers a one-node plan that reads one u32 and writes another.
+(def- register ((x plan/PlanCtx) (p i64)) -> i64 !ffi
+  (let ((buf (list (plan/make-planbuf 3 1))))
+    (plan/plan-register! x buf buf (list (plan/make-planop p 1 1 1 1 1 1 0 (list (plan/PaIn 0 0) (plan/PaOut 0 0)))))))
+
+;; Returns status and the original refusal reason for negative runs/releases.
+(def- plan-result ((x plan/PlanCtx) (rc i64)) -> any !ffi (if (< rc 0) (cons rc (plan/plan-error x)) rc))
+
+;; Runs over the fixture's one input and one output on its designated stream.
+(def- run-plan ((x plan/PlanCtx) (p i64) (id int)) -> i64 !ffi
+  (plan/plan-run-ptrs! x id p 1 (fx+ p 48) 1 (fx+ p 72) 0))
+
+;; Invalid output records must never dispatch a CUDA call. The same plan remains runnable after each refusal.
+(def- invalid-outputs ((x plan/PlanCtx) (id i64) (p i64) (xs list)) -> i64 !ffi
+  (if (null xs) 0
+    (let ((c (car xs)))
+      (arg! (fx+ p 72) (fx+ p (nth 1 c)) (nth 2 c) (nth 3 c) (nth 4 c))
+      (fx+ (same (car c) (plan-result x (run-plan x p id)) (cons -1 (nth 5 c)))
+           (invalid-outputs x id p (cdr xs))))))
+
+;; Registers a device allocation range in the attribute table.
+(def- reg-entry ((t int) (i i64) (base int) (size int) (ord int)) -> i64 !ffi
+  (progn (wr t (fx+ 8 (fx* 24 i)) base) (wr t (fx+ 16 (fx* 24 i)) size) (wr t (fx+ 24 (fx* 24 i)) ord) 0))
+
+;; Uses the real plan table, graph builder and replay path before and after freeing a plan.
+(def- lifecycle ((x plan/PlanCtx) (p i64)) -> (pair i64 i64) !ffi
+  (let* ((id (register x p))
+         (bad (invalid-outputs x id p '(("output dtype" 40 2 1 0 (shape . 1))
+                                       ("output numel" 40 3 2 0 (shape . 1))
+                                       ("output flag" 40 3 1 1 (arg-flag . 1))
+                                       ("output aliases input" 32 3 1 0 (alias . 1)))))
+         (pn (rows (list
+               (list "plan id is positive" (> id 0) t)
+               (list "invalid outputs did not reach CUDA" (rd p 0) 0)
+               (list "negative plan id" (plan-result x (plan/plan-release! x -1)) '(-1 stale-plan . -1))
+               (list "unknown plan id" (plan-result x (plan/plan-release! x (+ id 1024))) '(-1 stale-plan . -1))) bad)))
+    (arg! (fx+ p 72) (fx+ p 40) 3 1 0)
+    (ffi-write-i32 p 32 11)
+    (let ((g1 (rows (list (list "build and launch" (run-plan x p id) 0)
+                         (list "first output" (ffi-read-u32 p 40) 18)
+                         (list "node, instantiate, launch, sync" (rd p 0) 1234)) 0)))
+      (wr p 0 0) (ffi-write-i32 p 32 29)
+      (let* ((g2 (rows (list (list "replay" (run-plan x p id) 0)
+                             (list "replay reads new input" (ffi-read-u32 p 40) 36)
+                             (list "replay does not rebuild" (rd p 0) 34)) g1))
+             (p2 (rows (list
+                    (list "release live plan" (plan/plan-release! x id) 0)
+                    (list "release plan twice" (plan-result x (plan/plan-release! x id)) '(-1 stale-plan . -1))
+                    (list "retired plan stats" (plan/plan-stats x id) nil)) pn))
+             (new (register x p)))
+        (cons (rows (list (list "replay after release" (plan-result x (run-plan x p id)) '(-1 stale-plan . -1))
+                          (list "graph exec destroyed before graph; no stale launch" (rd p 0) 3456)) g2)
+              (rows (list (list "recycled slot has newer plan id" (> new id) t)
+                          (list "old id cannot release the new plan" (plan-result x (plan/plan-release! x id)) '(-1 stale-plan . -1))
+                          (list "new plan releases" (plan/plan-release! x new) 0)) p2))))))
+
+;; A moved buffer outside every registered allocation is refused and the plan stays runnable and releasable.
+(def- residency ((x plan/PlanCtx) (p i64)) -> i64 !ffi
+  (let ((id (register x p)))
+    (arg! (fx+ p 48) (fx+ p 512) 3 1 0)
+    (let* ((bogus (plan-result x (run-plan x p id)))
+           (_o (arg! (fx+ p 48) (fx+ p 256) 3 1 0))
+           (other (plan-result x (run-plan x p id))))
+      (arg! (fx+ p 48) (fx+ p 32) 3 1 0)
+      (ffi-write-i32 p 32 55)
+      (rows (list
+        (list "bogus buffer refused" bogus '(-1 not-resident . 0))
+        (list "other device refused" other '(-1 not-resident . 0))
+        (list "valid run after refusal" (run-plan x p id) 0)
+        (list "valid output after refusal" (ffi-read-u32 p 40) 62)
+        (list "refused plan releases" (plan/plan-release! x id) 0)) 0))))
+
+;; An instantiate failure cleans up and falls back; a launch plus failed wait poisons future runs, but not release.
+(def- faults ((x plan/PlanCtx) (p i64) (gn i64) (pn i64)) -> (pair i64 i64) !ffi
+  (wr p 0 0) (wr p 8 400) (ffi-write-i32 p 32 41)
+  (let* ((id (register x p))
+         (g1 (rows (list (list "instantiate failure falls back" (run-plan x p id) 0)
+                         (list "fallback result" (ffi-read-u32 p 40) 48)
+                         (list "fallback eager stream" (rd p 96) p)
+                         (list "failed graph destroyed before eager launch" (rd p 0) 12674)
+                         (list "graph build now disabled"
+                               (let ((stats (plan/plan-stats x id))) (and stats (plan/planstats-disabled stats))) t)) gn)))
+    (plan/plan-release! x id)
+    (wr p 0 0) (wr p 8 0)
+    (let* ((live (register x p)) (g2 (fx+ g1 (same "warm replay target" (run-plan x p live) 0))))
+      (wr p 0 0) (wr p 16 719)
+      (let ((g3 (rows (list (list "launch failure with completed wait" (plan-result x (run-plan x p live)) '(-11 driver . 719))
+                           (list "failed replay retires graph after join" (rd p 0) 3456)) g2)))
+        (wr p 0 0) (wr p 24 999)
+        (let* ((g4 (rows (list (list "launch and wait failure poison" (plan-result x (run-plan x p live)) '(-10 poisoned . 999))
+                              (list "failed wait leaves graph for cleanup" (rd p 0) 1234)) g3))
+               (p2 (rows (list (list "poisoned plan cannot run" (plan-result x (run-plan x p live)) '(-10 poisoned . -1))
+                               (list "poisoned context cannot register" (plan-result x (register x p)) '(-10 poisoned . -1))
+                               (list "poisoned plan can release" (plan/plan-release! x live) 0)) pn)))
+          (cons (fx+ g4 (same "no relaunch after poison; release destroys both handles" (rd p 0) 123456)) p2))))))
+
+;; Runs both lifecycle groups over one caller-owned context and releases all foreign memory.
+(def- plans-and-graphs () -> (pair i64 i64) !ffi
+  (let* ((p (ffi-alloc-buf 128)) (t (ffi-alloc-buf 256)) (x (plan/plan-ctx-open-with driver 0)))
+    (if (not (plan/planctx-p x)) (error "cannot open mock CUDA plan context")
+      (progn
+        (wr p 104 t) (wr t 0 2) (reg-entry t 0 p 128 0) (reg-entry t 1 (fx+ p 256) 16 1)
+        (arg! (fx+ p 48) (fx+ p 32) 3 1 0)
+        (let* ((a (lifecycle x p)) (r (residency x p)) (b (faults x p (car a) (fx+ (cdr a) r))))
+          (same "close plan context" (plan/plan-ctx-close! x) 0)
+          (ffi-free-buf t 256) (ffi-free-buf p 128)
+          (cons (car b) (fx+ (cdr b) 1)))))))
+
+;; Counts only executed assertions and exits nonzero on the first failed row.
+(def main () -> i64 (!io !ffi !actors)
+  (let* ((bad (bad-requests)) (ext (ext-batches)) (io (transfers)) (mu (bulk-multi)) (guards (graph-guards)) (pg (plans-and-graphs)))
+    (print (cat "[PASS] daemon contract: bad-request=" (str bad) " ext=" (str ext) " upload-download=" (str io)
+                " multi=" (str mu) " graph=" (str (fx+ guards (car pg))) " plan=" (str (cdr pg))))
+    0))
