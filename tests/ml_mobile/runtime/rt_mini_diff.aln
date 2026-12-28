@@ -20,7 +20,7 @@
   (extern-c c-ip-arm "ampk_interpose_arm" ((on i32)) -> void)
   (extern-c c-ip-total "ampk_interpose_total" ((ca c-ptr) (cm c-ptr) (ct c-ptr)) -> u64)
 
-  ;; AMPK_VIEW_TENSOR flag bit (0x80000000u) from ext/ml_mobile/include/ampk_plan.h.
+  ;; The PLAN view target bit that selects a tensor.
   (def k-view-tensor () -> i64 2147483648)
   ;; AMPK_DT_F32 data type id.
   (def k-dt-f32 () -> i64 (ad/dt-f32))

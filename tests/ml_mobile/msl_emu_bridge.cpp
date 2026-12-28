@@ -16,7 +16,6 @@ void copy_canary(uint32_t a, uint32_t b, float *out) {
 
 extern "C" {
 #include "ampk_math.h"
-#include "ampk_metal_abi.h"
 }
 
 // POSIX storage is reserved by the Alien-S layout and initialized with pthread APIs.

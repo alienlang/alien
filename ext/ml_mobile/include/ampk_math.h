@@ -5,12 +5,18 @@
 
 #include <stdint.h>
 #include "ampk_numerics.h"
-#include "ampk_speech_abi.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#define AMPK_INTERNAL __attribute__((visibility("hidden")))
+#else
+#define AMPK_INTERNAL
+#endif
+/* One Typed Alien-S slice parameter: a read-only or mutable (pointer, byte length) pair. */
+#define AMPK_RO const void *, int64_t
+#define AMPK_RW void *, int64_t
 #define AMPK_EXP_INV_LN2 1.4426950216293335f   /* 0x3FB8AA3B */
 #define AMPK_EXP_LN2_HI  0.693145751953125f    /* 0x3F317200 */
 #define AMPK_EXP_LN2_LO  1.428606765330187e-6f /* 0x35BFBE8E */
-#include "ampk_internal.h"
 #if defined(__GNUC__) || defined(__clang__)
 #define AMPK_FINLINE static inline __attribute__((always_inline))
 #else

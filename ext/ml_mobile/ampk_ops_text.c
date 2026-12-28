@@ -183,7 +183,6 @@ AMPK_COLD_OP static int run_par_impl(const ampk_model *m, uint32_t total, ampk_p
     return fn(ctx, 0u, 0u, total);
 }
 AMPK_COLD_OP int ampk_run_par(const ampk_model *m, uint32_t total, ampk_par_task_fn fn, void *ctx) { return run_par_impl(m, total, fn, ctx, 0); }
-AMPK_COLD_OP int ampk_run_par_dyn(const ampk_model *m, uint32_t total, ampk_par_task_fn fn, void *ctx) { return run_par_impl(m, total, fn, ctx, 1); }
 
 /* The batched kernels this tier has. Only native Q8_0 row groups take 8 activations at once. */
 AMPK_COLD_OP static unsigned tx_feat(const ampk_tier *t) {

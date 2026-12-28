@@ -81,25 +81,14 @@
              (lex src end (cons (sub src i end) acc))))
           (t (let ((op (punct src i))) (lex src (fx+ i (len op)) (cons op acc))))))))
 
-  ;; Bind the integer fields of the two host ABI records visible to shaders.
-  (def- integer-fields ((env (map str any)) (record str) (names (list str))) -> (map str any)
-    (if (null names) env
-      (integer-fields (put env (cat "field:" record "." (car names)) "int") record (cdr names))))
-
   ;; Canonicalize integer widths for the FTZ policy while preserving their source spellings.
   (def- initial-env () -> (map str any)
-    (let ((env (map "type:float" "float" "type:void" "void" "type:bool" "int"
+    (map "type:float" "float" "type:void" "void" "type:bool" "int"
          "type:int" "int" "type:uint" "int" "type:ulong" "int" "type:ushort" "int" "type:uchar" "int"
          "type:int8_t" "int" "type:int16_t" "int" "type:uint32_t" "int"
          "type:uint2" "uint2" "field:uint2.x" "int" "field:uint2.y" "int"
          "type:atomic_uint" "atomic_uint" "type:simdgroup_float8x8" "matrix"
-         "var:memory_order_relaxed" "int"
-         "type:ampk_mtl_op_args" "ampk_mtl_op_args" "field:ampk_mtl_op_args.f0" "float"
-         "type:ampk_mtl_probe_args" "ampk_mtl_probe_args")))
-      (integer-fields
-        (integer-fields env "ampk_mtl_op_args"
-                        (s/split-ws "status_off in0_off in1_off out_off wq_off ws_off aux_off kv_base_off kv_side_stride kv_head_stride in0_stride in1_stride out_stride op flags n_rows pos dim0 dim1 dim2 dt layout kv_row_bytes pad0 pad1"))
-        "ampk_mtl_probe_args" (s/split-ws "mode count base fault_tg fault_lane fault_code pad0 pad1"))))
+         "var:memory_order_relaxed" "int"))
 
   ;; Look up the canonical type of a name, or the empty string for an unknown type.
   (def- type-of ((env (map str any)) (word str)) -> str

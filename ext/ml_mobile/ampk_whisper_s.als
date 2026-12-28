@@ -1,5 +1,5 @@
 ;;; Whisper META tail validation (keys 5..16), prompt grammar and greedy LOGIT_RULES (Sections 6.1, 7.2, 9.2, A.7).
-;;; The C ABI and its layout pins live in include/ampk_rt_internal.h and include/ampk_speech_abi.h.
+;;; The C ABI lives in include/ampk_rt_internal.h and its layout pins in tests/ml_mobile/mlm_abi_pins.aln.
 ;;; A C int or uint32_t parameter is usize: i32 on wasm32, and on LP64 a register whose upper half is undefined.
 ;;; Records are read through typed pointers. META validation uses a bounded stack buffer.
 ;;; Word offsets of ampk_whisper_meta: valid 0, vocab 1, multilingual 2, eot 3, sot 4, prev 5, nots 6, blank 7,

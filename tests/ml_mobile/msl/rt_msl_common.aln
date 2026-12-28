@@ -191,23 +191,23 @@
   (def k-ly-split () -> i64 3)
   ;; AMPK_ROPE_NORMAL.
   (def k-rope-normal () -> i64 1)
-  ;; AMPK_ROPE_NEOX.
+  ;; NeoX RoPE mode.
   (def k-rope-neox () -> i64 2)
-  ;; AMPK_MTL_PROBE_CONTRACT.
+  ;; Fused multiply-add and contraction probe.
   (def k-probe-contract () -> i64 0)
-  ;; AMPK_MTL_PROBE_DIV_BATCH.
+  ;; Batch division probe.
   (def k-probe-div-batch () -> i64 1)
-  ;; AMPK_MTL_PROBE_SQRT_RANGE.
+  ;; Square-root bit-range probe.
   (def k-probe-sqrt-range () -> i64 3)
-  ;; AMPK_MTL_PROBE_SUBNORMAL.
+  ;; Subnormal input and output probe.
   (def k-probe-subnormal () -> i64 4)
-  ;; AMPK_MTL_PROBE_FAULT.
+  ;; GPU fault propagation probe.
   (def k-probe-fault () -> i64 5)
-  ;; AMPK_MTL_PROBE_FTZ_PARAMS.
+  ;; Flush-to-zero policy probe.
   (def k-probe-ftz-params () -> i64 6)
-  ;; AMPK_MTL_PROBE_FLOAT_RT.
+  ;; Floating-point round-trip probe.
   (def k-probe-float-rt () -> i64 7)
-  ;; AMPK_MTL_PROBE_PRIMS.
+  ;; Floating-point primitives probe.
   (def k-probe-prims () -> i64 8)
   ;; AMPK_FTZ_TINY_BEFORE_ROUNDING.
   (def k-ftz-tiny-before () -> i64 0)

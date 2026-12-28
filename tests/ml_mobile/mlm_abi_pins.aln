@@ -35,63 +35,58 @@
     (list "AMPK_OK 0 AMPK_ERR_ARG 1 AMPK_ERR_FORMAT 2 AMPK_ERR_MEMORY 3 AMPK_ERR_UNSUPPORTED 4 AMPK_ERR_NONFINITE 5"
           "AMPK_ERR_RANGE 6 AMPK_ERR_MAP 7 AMPK_ERR_BACKEND 8 AMPK_ERR_MASKED 9"))
 
-  ;; Kernel block sizes and PLAN geometry.
+  ;; Kernel block sizes and PLAN geometry still declared in C headers.
   (def- format-consts () -> (list str)
     (list "AMPK_A8_32_BYTES 36 AMPK_A8_256_BYTES 276 AMPK_Q8_0_BYTES 34 AMPK_Q4_0_BYTES 18"
           "AMPK_Q4_K_BYTES 144 AMPK_Q4_K_HDR_BYTES 16 AMPK_Q4_K_Q_BYTES 128 AMPK_Q6_K_BYTES 210"
-          "AMPK_Q6_K_HDR_BYTES 18 AMPK_Q6_K_Q_BYTES 192 AMPK_TENSORS_HEADER 16"
-          "AMPK_TENSOR_ENTRY 64 AMPK_SPAN_ENTRY 16 AMPK_PLAN_HEADER 16 AMPK_PROGRAM_ENTRY 16 AMPK_VIEW_ENTRY 32"
-          "AMPK_OP_ENTRY 64 AMPK_MEMPLAN_HEADER 16 AMPK_BUFFER_ENTRY 32 AMPK_OP_SLOTS 6 AMPK_OP_MAX 34"
-          "AMPK_P_PROGRAMS 0 AMPK_P_OPS 4 AMPK_P_VIEWS 8 AMPK_B_OFFSET 8 AMPK_B_SIZE 16 AMPK_V_TARGET 0 AMPK_V_MODE 4"
-          "AMPK_V_OFFSET 8 AMPK_V_STRIDE 16 AMPK_V_ROW_BYTES 20 AMPK_V_ROWS 24 AMPK_O_OPCODE 0 AMPK_O_FLAGS 2"
-          "AMPK_O_OPERANDS 4 AMPK_O_VIEWS 8 AMPK_O_INTS 32 AMPK_O_F32 56 AMPK_VIEW_TENSOR 2147483648 AMPK_ROWS_CONST 0"
+          "AMPK_Q6_K_HDR_BYTES 18 AMPK_Q6_K_Q_BYTES 192 AMPK_PLAN_HEADER 16 AMPK_PROGRAM_ENTRY 16 AMPK_MEMPLAN_HEADER 16"
+          "AMPK_P_PROGRAMS 0 AMPK_P_VIEWS 8 AMPK_B_OFFSET 8 AMPK_B_SIZE 16 AMPK_V_TARGET 0 AMPK_V_MODE 4"
+          "AMPK_V_OFFSET 8 AMPK_V_STRIDE 16 AMPK_V_ROWS 24 AMPK_O_OPCODE 0 AMPK_O_FLAGS 2"
+          "AMPK_O_OPERANDS 4 AMPK_O_VIEWS 8 AMPK_O_INTS 32 AMPK_O_F32 56"
           "AMPK_ROWS_ONE 2 AMPK_PG_KIND 0 AMPK_PG_FIRST 4 AMPK_PG_COUNT 8 AMPK_PROG_STEP 1"
-          "AMPK_PROG_AUDIO_ENCODE 2 AMPK_PROG_VAD_STEP 3 AMPK_PROG_IMAGE_ENCODE 4 AMPK_MP_BUFFERS 8 AMPK_MP_ROLES 10"
-          "AMPK_R_ROLE 0 AMPK_R_BUFFER 4"))
+          "AMPK_PROG_AUDIO_ENCODE 2 AMPK_PROG_VAD_STEP 3 AMPK_PROG_IMAGE_ENCODE 4"))
 
   ;; Compare the surviving C wire constants to the values used by Alien.
   (def- wire-rows () -> (list Row)
     (list (Const "AMPK_PREFIX_BYTES" (ad/prefix-bytes)) (Const "AMPK_META_OFFSET" (ad/meta-offset))
-          (Const "AMPK_META_PREFIX_BYTES" (ad/meta-prefix-bytes)) (Const "AMPK_TABLE_OFFSET" (ad/header-bytes))
-          (Const "AMPK_SLOTS" (ad/slots)) (Const "AMPK_SLOT_BYTES" (ad/slot-bytes))
-          (Const "AMPK_SEC_META" (ad/sec-meta)) (Const "AMPK_SEC_TENSORS" (ad/sec-tensors))
+          (Const "AMPK_META_PREFIX_BYTES" (ad/meta-prefix-bytes))
+          (Const "AMPK_SLOTS" (ad/slots))
+          (Const "AMPK_SEC_TENSORS" (ad/sec-tensors))
           (Const "AMPK_SEC_WEIGHTS" (ad/sec-weights)) (Const "AMPK_SEC_PLAN" (ad/sec-plan))
           (Const "AMPK_SEC_MEMPLAN" (ad/sec-memplan)) (Const "AMPK_SEC_TOKENIZER" (ad/sec-tokenizer))
           (Const "AMPK_DT_F32" (ad/dt-f32)) (Const "AMPK_DT_F16" (ad/dt-f16))
           (Const "AMPK_DT_Q4_0" (ad/dt-q4-0)) (Const "AMPK_DT_Q8_0" (ad/dt-q8-0))
           (Const "AMPK_DT_Q4_K" (ad/dt-q4-k)) (Const "AMPK_DT_Q6_K" (ad/dt-q6-k))
-          (Const "AMPK_KIND_VISION" (ad/kind-vision))
-          (Const "AMPK_BUFFER_COUNT_MAX" 1024) (Const "AMPK_OP_COUNT_MAX" 65536)
-          (Const "AMPK_VIEW_COUNT_MAX" 65536)))
+          (Const "AMPK_KIND_VISION" (ad/kind-vision))))
 
   ;; META offsets, model kinds, roles, opcodes and limits of the runtime.
   (def- runtime-consts () -> (list str)
-    (list "AMPK_M_STATIC_REGION 8 AMPK_M_LAYERS 36 AMPK_M_T_MAX 68 AMPK_M_P 72 AMPK_M_MAX_THREADS 172"
+    (list "AMPK_M_P 72 AMPK_M_MAX_THREADS 172"
           "AMPK_BOUNCE_BYTES 65536 AMPK_WEIGHTS_MAP 1 AMPK_STATE_EMPTY 0 AMPK_STATE_READY 1 AMPK_STATE_NO_LOGITS 2"
           "AMPK_STATE_POISONED 3 AMPK_ENC_VALID 1 AMPK_WPG_AFTER_EOT 6 AMPK_MTL_PROF_NONE 0 AMPK_MTL_PROF_FTZ_V1 2"
-          "AMPK_ROLE_TOKENS_IN 1 AMPK_ROLE_PCM_IN 2 AMPK_ROLE_VAD_PROB_OUT 6 AMPK_ROLE_VAD_STAGE 10"
+          "AMPK_ROLE_TOKENS_IN 1 AMPK_ROLE_PCM_IN 2 AMPK_ROLE_RGB_IN 3"
           "AMPK_ROLE_SAMPLER_SCRATCH 11"
-          "AMPK_M_MODEL_KIND 0 AMPK_M_ARCH 4 AMPK_M_BUFFER_COUNT 16 AMPK_M_VIEW_COUNT 32"
+          "AMPK_M_MODEL_KIND 0 AMPK_M_ARCH 4"
           "AMPK_M_EMBED 44 AMPK_M_HEADS 52 AMPK_M_KV_HEADS 56 AMPK_M_HEAD_DIM 60 AMPK_M_VOCAB 64 AMPK_M_KV_FORMAT 76"
-          "AMPK_M_T_SRC 88 AMPK_M_AUDIO_WINDOW 92 AMPK_M_IMAGE_SIZE 96 AMPK_M_EMBEDDING_OUT 100 AMPK_M_MEL_BINS 148"
-          "AMPK_M_FFT_BINS 152 AMPK_M_PATCH_SIZE 156 AMPK_M_MERGES 164 AMPK_M_SPECIAL_BYTES 168 AMPK_KIND_TEXT 1"
+          "AMPK_M_T_SRC 88 AMPK_M_AUDIO_WINDOW 92 AMPK_M_IMAGE_SIZE 96 AMPK_M_EMBEDDING_OUT 100"
+          "AMPK_M_PATCH_SIZE 156 AMPK_M_MERGES 164 AMPK_KIND_TEXT 1"
           "AMPK_KIND_WHISPER 2 AMPK_KIND_VAD 3 AMPK_ARCH_LLAMA 1 AMPK_ARCH_CLIP 8 AMPK_POOL_PROBE 2"
           "AMPK_ROLE_LOGITS_OUT 4 AMPK_ROLE_EMBEDDING_OUT 5 AMPK_ROLE_TOKEN_HISTORY 7 AMPK_ROLE_ENCODER_KV 8"
-          "AMPK_ROLE_VAD_STATE 9 AMPK_ROLE_TOKENIZER_SCRATCH 12 AMPK_ROLE_LOGIT_MASK 13 AMPK_ROLE_MAX 13"
+          "AMPK_ROLE_TOKENIZER_SCRATCH 12 AMPK_ROLE_LOGIT_MASK 13"
           "AMPK_TOKENIZER_SCRATCH_BYTES 1572864 AMPK_MIN_WORKER_STACK 65536 AMPK_WEIGHTS_COPY 0 AMPK_WEIGHTS_MAP 1"
           "AMPK_BACKEND_AUTO 0 AMPK_BACKEND_CPU 1 AMPK_BACKEND_METAL_PREFERRED 2 AMPK_BACKEND_METAL_REQUIRED 3"
           "AMPK_METAL_POLICY_ANY 0 AMPK_METAL_POLICY_STRICT_ONLY 1 AMPK_MTL_PROF_NONE 0 AMPK_MTL_PROF_STRICT 1"
           "AMPK_MTL_PROF_FTZ_V1 2 AMPK_ENC_NONE 0 AMPK_MTL_REJ_BUDGET 7"
           "AMPK_MARGIN_FLOOR 33554432 AMPK_FILE_LIMIT 1099511627776"
           "AMPK_WHISPER_MAX_LANGS 128 AMPK_WPG_IN_PREV 1 AMPK_WPG_HDR_DONE 4 AMPK_WPG_SAMPLED 5"
+          "AMPK_MEL_MIN_BITS 786163455 AMPK_STFT_N_FFT 400 AMPK_STFT_HOP 160"
           "AMPK_VIS_MAX_EDGE 4096 AMPK_VIS_MAX_STRIDE 1048576 AMPK_OP_EMBED 1 AMPK_OP_LAYERNORM 3 AMPK_OP_GELU 11"
-          "AMPK_OP_RELU 12 AMPK_OP_SIGMOID 13 AMPK_OP_COPY 14 AMPK_OP_CONCAT 15 AMPK_OP_REFLECT_PAD 16 AMPK_OP_ATTN 20"
-          "AMPK_OP_LOGIT_RULES 22 AMPK_OP_STFT_POWER 23 AMPK_OP_MEL_LOG 24 AMPK_OP_CONV1D 25 AMPK_OP_MAGNITUDE 26"
-          "AMPK_OP_CROSS_KV 27 AMPK_OP_LSTM 29 AMPK_OP_IMAGE_NORM 30 AMPK_OP_PATCH_EMBED 31 AMPK_OP_CLS_PREPEND 32"
+          "AMPK_OP_RELU 12 AMPK_OP_ATTN 20"
+          "AMPK_OP_LOGIT_RULES 22 AMPK_OP_LSTM 29 AMPK_OP_IMAGE_NORM 30 AMPK_OP_PATCH_EMBED 31 AMPK_OP_CLS_PREPEND 32"
           "AMPK_OP_POOL 33 AMPK_OP_L2_NORM 34 AMPK_OPF_QUANT_A8_32 1 AMPK_OPF_BIAS 4 AMPK_OPF_CONV_PAD1 16"
           "AMPK_OPF_PAD_ZERO_R 16 AMPK_MTL_MAX_REDUCTION 1048576 AMPK_MTL_MAX_HEAD_DIM 256"
           "AMPK_MTL_REJ_UNSUPPORTED_OP 8 AMPK_MTL_REJ_REDUCTION_LEN 10 AMPK_HWCAP_ASIMDDP 1048576 AMPK_HWCAP2_I8MM 8192 AMPK_STATE_EMPTY 0 AMPK_BACKEND_METAL_REQUIRED 3"
-          "AMPK_METAL_POLICY_STRICT_ONLY 1 AMPK_FILE_LIMIT_WASM32 4294967296 AMPK_WASM_MAX_READS 128"
+          "AMPK_METAL_POLICY_STRICT_ONLY 1 AMPK_WASM_MAX_READS 128"
           "AMPK_WASM_STAGE_BYTES 8388608 AMPK_WASM_MAX_REQ_BYTES 67108864 AMPK_WASM_STAGE_STRUCT 1"
           "AMPK_WASM_STAGE_GAP 2 AMPK_WASM_STAGE_OPTIONAL 3 AMPK_WASM_STAGE_WEIGHTS 4"
           "AMPK_STACK_TOUCH_BYTES 16384 AMPK_FA_STACK_BOUND 12288"
@@ -103,7 +98,7 @@
 
   ;; Layouts with no pointer or size_t, equal on every target.
   (def- fixed-structs () -> (list (pair str str))
-    (list (cons "ampk_diag" "16 check 0 4 where 8 8") (cons "ampk_section" "32 kind 0 4 offset 8 8 size 16 8")
+    (list (cons "ampk_diag" "16 check 0 4 where 8 8") (cons "ampk_section" "32 kind 0 4 flags 4 4 offset 8 8 size 16 8 align 24 4")
           (cons "ampk_fenv_saved" "16 control 0 8 status 8 8") (cons "ampk_cpu_features" "8 dotprod 0 4 i8mm 4 4")
           (cons "ampk_trie_node" "16 first_child 0 4 child_count 4 4 token_id 8 4 edge_byte 12 1 tok_flags 13 1")
           (cons "ampk_sampling"
@@ -126,13 +121,16 @@
                      "eff_threads 292 4"))
           (cons "ampk_whisper_meta"
                 (cat "1096 valid 0 4 vocab 4 4 multilingual 8 4 eot 12 4 sot 16 4 prev 20 4 nots 24 4 blank 28 4 "
-                     "first_ts 32 4 transcribe 36 4 translate 40 4 suppress_blank 52 4 suppress_nst 56 4 "
-                     "max_init_ts_ticks 60 4 lang_count 64 4 langs 72 512 langs[0] 72 4"))
+                     "first_ts 32 4 transcribe 36 4 translate 40 4 has_solm 44 4 solm 48 4 suppress_blank 52 4 "
+                     "suppress_nst 56 4 max_init_ts_ticks 60 4 lang_count 64 4 suppress_count 68 4 "
+                     "langs 72 512 langs[0] 72 4 suppress 584 512"))
           (cons "ampk_mtl_op_args"
                 (cat "144 status_off 0 8 in0_off 8 8 in1_off 16 8 out_off 24 8 wq_off 32 8 ws_off 40 8 aux_off 48 8 "
                      "kv_base_off 56 8 kv_side_stride 64 8 kv_head_stride 72 8 in0_stride 80 4 in1_stride 84 4 "
                      "out_stride 88 4 op 92 4 flags 96 4 n_rows 100 4 pos 104 4 dim0 108 4 dim1 112 4 dim2 116 4 "
-                     "dt 120 4 layout 124 4 kv_row_bytes 128 4 f0 132 4"))))
+                     "dt 120 4 layout 124 4 kv_row_bytes 128 4 f0 132 4"))
+          (cons "ampk_mtl_probe_args"
+                "32 mode 0 4 count 4 4 base 8 4 fault_tg 12 4 fault_lane 16 4 fault_code 20 4 pad0 24 4 pad1 28 4")))
 
   ;; The geometry that ampk_run.c passes to the full attention leaf: AmpkFullAttn in ampk_ops_full_attn_s.als, whose four
   ;; stride fields are an array here. It holds only int64_t, so every target has the same layout.
@@ -150,7 +148,8 @@
                 (cat "64 weights 0 4 max_ctx 4 4 threads 8 4 backend 12 4 memory_ceiling 16 8 margin_bytes 24 8 "
                      "disable_avail_check 32 4 disable_thread_pinning 36 4 max_input 40 4 force_tier 48 8 "
                      "metal_profile_policy 56 4"))
-          (cons "ampk_prefix_info" "576 file_size 0 8 count 8 4 sec 16 512 idx 528 28 idx[0] 528 4 idx[3] 540 4 meta 568 8")
+          (cons "ampk_prefix_info"
+                "576 file_size 0 8 count 8 4 sec 16 512 idx 528 28 idx[0] 528 4 idx[3] 540 4 unknown_optional 560 8 meta 568 8")
           (cons "ampk_ten_ref" "32 dt 0 4 layout 4 4 d0 8 4 rows 12 4 q 16 8 s 24 8")
           (cons "ampk_model"
                 (cat "3792 state 0 4 committed_pos 4 4 eff_ctx 8 4 eff_threads 12 4 weights_mode 16 4 ledger_slot 20 4 "
@@ -159,14 +158,16 @@
                      "pi 104 576 pi.sec 120 512 "
                      "pi.sec[0].offset 128 8 pi.sec[0].size 136 8 pi.idx[2] 640 4 "
                      "pi.idx[4] 648 4 pi.meta 672 8 lay 680 296 lay.r3_size 744 8 lay.r5_off 768 8 "
-                     "lay.per_thread_scratch 792 8 lay.vis_ws_size 960 8 tok 976 1136 tok.family 992 4 tok.trie 1056 8 tok.trie_nodes 1064 4 "
+                     "lay.per_thread_scratch 792 8 lay.vis_ws_size 960 8 tok 976 1136 tok.sec 976 8 tok.sec_size 984 8 "
+                     "tok.family 992 4 tok.vocab 996 4 tok.tok_tab_off 1024 8 tok.blob_off 1048 8 tok.trie 1056 8 tok.trie_nodes 1064 4 "
                      "tok.has_user_defined 1068 4 tok.vocab_idx 1072 8 tok.byte_tok 1084 1024 meta_sec 2112 8 "
                      "tensors_sec 2120 8 plan_sec 2128 8 memplan_sec 2136 8 r2_static 2144 8 r3_kv 2152 8 "
-                     "r4_scratch 2160 8 r0_bounce 2168 8 role_ptr 2176 112 role_ptr[0] 2176 8 role_ptr[12] 2272 8 role_size 2288 112 "
+                     "r4_scratch 2160 8 r0_bounce 2168 8 role_ptr 2176 112 role_ptr[0] 2176 8 role_ptr[2] 2192 8 "
+                     "role_ptr[3] 2200 8 role_ptr[5] 2216 8 role_ptr[12] 2272 8 role_size 2288 112 "
                      "role_size[0] 2288 8 role_size[12] 2384 8 tier 2400 8 pool 2408 8 par_run 2416 8 "
                      "step_first_op 2440 4 step_op_count 2444 4 audio_first_op 2448 4 "
                      "audio_op_count 2452 4 vad_first_op 2456 4 vad_op_count 2460 4 image_first_op 2464 4 "
-                     "image_op_count 2468 4 enc_state 2472 4 wm 2476 1096 wpg.valid 3592 4 ffi_tok_count 3644 4 ffi_emb_dim 3648 4 "
+                     "image_op_count 2468 4 enc_state 2472 4 wm 2476 1096 wpg.valid 3592 4 wpg_tent 3596 24 ffi_tok_count 3644 4 ffi_emb_dim 3648 4 "
                      "lay.r0_gpu_off 696 8 lay.r4_size 760 8 role_ptr[4] 2208 8 role_size[4] 2320 8 "
                      "metal_ctx 3656 8 metal_active 3664 4 metal_obj_created 3668 4 metal_stats 3672 104 metal_stats.fallback_reason 3680 4"))))
 
@@ -234,7 +235,7 @@
   ;; The runtime layouts that differ on Wasm32.
   (def- ilp32-structs () -> (list (pair str str))
     (list (cons "void *" "4") (cons "size_t" "4") (cons "ampk_err" "8 code 0 4 message 4 4")
-          (cons "ampk_prefix_info" "576 meta 568 4")
+          (cons "ampk_prefix_info" "576 file_size 0 8 count 8 4 sec 16 512 idx 528 28 unknown_optional 560 8 meta 568 4")
           (cons "ampk_ten_ref" "24 dt 0 4 layout 4 4 d0 8 4 rows 12 4 q 16 4 s 20 4")
           (cons "ampk_open_opts"
                 (cat "56 weights 0 4 max_ctx 4 4 threads 8 4 backend 12 4 memory_ceiling 16 8 margin_bytes 24 8 "
@@ -253,7 +254,8 @@
                      "budget_b 88 8 budget_b_cg 96 8 pi 104 576 pi.meta 672 4 lay 680 296 meta_sec 2104 4 "
                      "tensors_sec 2108 4 plan_sec 2112 4 memplan_sec 2116 4 r2_static 2120 4 r3_kv 2124 4 "
                      "r4_scratch 2128 4 r0_bounce 2132 4 tier 2304 4 wasm_ingress_ptr 3504 4 wasm_ingress_cap 3508 4 "
-                     "wasm_max_input 3512 4 wasm_ingress_valid 3516 4 tok 976 1128 tok.family 992 4 tok.trie 1056 4 "
+                     "wasm_max_input 3512 4 wasm_ingress_valid 3516 4 tok 976 1128 tok.sec 976 4 tok.sec_size 984 8 "
+                     "tok.family 992 4 tok.vocab 996 4 tok.tok_tab_off 1024 8 tok.blob_off 1048 8 tok.trie 1056 4 "
                      "tok.trie_nodes 1060 4 tok.has_user_defined 1064 4 tok.vocab_idx 1068 4 tok.byte_tok 1076 1024 "
                      "role_ptr[0] 2136 4 role_ptr[12] 2184 4 role_size[0] 2192 8 "
                      "role_size[12] 2288 8 step_op_count 2328 4 vad_op_count 2344 4 enc_state 2356 4 wm 2360 1096 "
@@ -311,7 +313,7 @@
           (FnTypes (list "ampk_close") "void (*)(ampk_model *)")))
 
   ;; Exact types of functions with a float, a size_t or a struct among their arguments and results that Alien imports,
-  ;; spelling them by register class, or that a probe of mlm_c_probes.aln calls for it. The static functions of ampk_meta_tail.h are C only.
+  ;; spelling them by register class, or that a probe of mlm_c_probes.aln calls for it. The static META tail and section validators are C only.
   (def- fn-rows ((lang str)) -> (list Row)
     (let ((rows (list
             (FnTypes (list "ampk_cpu_detect") "ampk_cpu_features (*)(void)")
@@ -342,9 +344,9 @@
     (list (MaxSize "ampk_xxh64_state" 80) (MaxAlign "ampk_xxh64_state" 8) (MaxAlign "ampk_fenv_saved" 8)
           (MaxAlign "ampk_model" 8) (Nonzero "AMPK_METAL_MSL_LEN") (LittleEndian)
           (Capacity 1064976 16 (list (cons 64 (str (ad/tensor-count-max))) (cons 16 (str (ad/span-count-max)))))
-          (Capacity 6291600 16 (list (cons 16 (str (ad/program-count-max))) (cons 32 "AMPK_VIEW_COUNT_MAX")
-                                     (cons 64 "AMPK_OP_COUNT_MAX")))
-          (Capacity 33040 16 (list (cons 32 "AMPK_BUFFER_COUNT_MAX") (cons 8 (str (ad/role-count-max)))))))
+          (Capacity 6291600 16 (list (cons 16 (str (ad/program-count-max))) (cons 32 "65536")
+                                     (cons 64 "65536")))
+          (Capacity 33040 16 (list (cons 32 "1024") (cons 8 (str (ad/role-count-max)))))))
 
   ;; A decimal word of the tables; a malformed one is an error, never a different row.
   (def- num ((w str)) -> i64
@@ -435,13 +437,13 @@
   (def- headers ((p Probe)) -> (list str)
     (if (equal (probe-order p) "ampk_numerics.h")
       (includes (list "ampk_numerics.h"))
-      (let ((hs (includes (list "ampk.h" "ampk_internal.h" "ampk_plan.h" "ampk_kernels.h" "ampk_numerics.h"
-                                "ampk_math.h" "ampk_fenv.h" "ampk_metal.h" "ampk_metal_abi.h")))
+      (let ((hs (includes (list "ampk.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_math.h" "ampk_fenv.h"
+                                "ampk_metal.h")))
             (rt (includes (list "ampk_rt_internal.h"))))
         (if (equal (probe-lang p) "c++")
           (append (cons "extern \"C\" {\n" hs) (list "}\n") rt
                   (list "extern \"C\" int64_t ampk_full_attn_rows(AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RW, AMPK_RO, AMPK_RW, AMPK_RW, int64_t, int64_t, float);\n"))
-          (append hs rt (includes (list "ampk_meta_tail.h"))
+          (append hs rt
                   (list "#define AMPK_SPEECH_STRONG 1\n#include \"ampk_run.c\"\n"))))))
 
   ;; The source text of a probe.

@@ -5,19 +5,61 @@
 #include <stdint.h>
 #include "ampk.h"
 #include "ampk_fenv.h"
-#include "ampk_format.h"
-#include "ampk_internal.h"
 #include "ampk_kernels.h"
 #include "ampk_math.h"
+/* AMPK v1 wire, validator, plan and speech ABI of the C and ObjC files. mlm_abi_pins.aln pins the layouts and values. */
+enum { AMPK_SLOTS = 16u, AMPK_META_OFFSET = 640u, AMPK_META_PREFIX_BYTES = 512u, AMPK_PREFIX_BYTES = 1152u,
+       AMPK_PLAN_HEADER = 16u, AMPK_PROGRAM_ENTRY = 16u, AMPK_MEMPLAN_HEADER = 16u };
+#define AMPK_FILE_LIMIT ((uint64_t)1 << 40)
+enum { AMPK_M_MODEL_KIND = 0u, AMPK_M_ARCH = 4u, AMPK_M_EMBED = 44u, AMPK_M_HEADS = 52u, AMPK_M_KV_HEADS = 56u,
+       AMPK_M_HEAD_DIM = 60u, AMPK_M_VOCAB = 64u, AMPK_M_P = 72u, AMPK_M_KV_FORMAT = 76u, AMPK_M_ROPE_MODE = 80u,
+       AMPK_M_T_SRC = 88u, AMPK_M_AUDIO_WINDOW = 92u, AMPK_M_IMAGE_SIZE = 96u, AMPK_M_EMBEDDING_OUT = 100u,
+       AMPK_M_PATCH_SIZE = 156u, AMPK_M_MERGES = 164u, AMPK_M_MAX_THREADS = 172u };
+enum { AMPK_SEC_TENSORS = 2, AMPK_SEC_WEIGHTS = 3, AMPK_SEC_PLAN = 4, AMPK_SEC_MEMPLAN = 5, AMPK_SEC_TOKENIZER = 6 };
+enum { AMPK_KIND_TEXT = 1, AMPK_KIND_WHISPER = 2, AMPK_KIND_VAD = 3, AMPK_KIND_VISION = 4 };
+enum { AMPK_ARCH_LLAMA = 1, AMPK_ARCH_CLIP = 8 };
+enum { AMPK_ROPE_NORMAL = 1 };
+enum { AMPK_DT_F32 = 0, AMPK_DT_F16 = 1, AMPK_DT_Q4_0 = 2, AMPK_DT_Q8_0 = 8, AMPK_DT_Q4_K = 12, AMPK_DT_Q6_K = 14 };
+enum { AMPK_LAYOUT_GGUF = 0, AMPK_LAYOUT_I4 = 1, AMPK_LAYOUT_I8 = 2, AMPK_LAYOUT_SPLIT = 3 };
+static inline uint16_t ampk_le16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static inline uint32_t ampk_le32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+static inline uint64_t ampk_le64(const uint8_t *p) { return (uint64_t)ampk_le32(p) | ((uint64_t)ampk_le32(p + 4) << 32); }
+typedef struct { uint32_t kind, flags; uint64_t offset, size; uint32_t align; } ampk_section;
+typedef struct { uint64_t file_size; uint32_t count; ampk_section sec[AMPK_SLOTS]; int idx[7]; uint64_t unknown_optional; const uint8_t *meta; } ampk_prefix_info;
+typedef struct { uint32_t check; uint64_t where; } ampk_diag;
+int ampk_validate_prefix(const uint8_t *prefix, uint64_t observed_size, int wasm32, ampk_prefix_info *out, ampk_diag *diag);
+int ampk_validate_tensors(const uint8_t *sec, uint64_t len, const ampk_prefix_info *pi, ampk_diag *diag);
+static inline uint32_t ampk_meta32(const ampk_prefix_info *pi, uint32_t off) { return ampk_le32(pi->meta + off); }
+enum { AMPK_P_PROGRAMS = 0u, AMPK_P_VIEWS = 8u, AMPK_PG_KIND = 0u, AMPK_PG_FIRST = 4u, AMPK_PG_COUNT = 8u,
+       AMPK_V_TARGET = 0u, AMPK_V_MODE = 4u, AMPK_V_OFFSET = 8u, AMPK_V_STRIDE = 16u, AMPK_V_ROWS = 24u,
+       AMPK_O_OPCODE = 0u, AMPK_O_FLAGS = 2u, AMPK_O_OPERANDS = 4u, AMPK_O_VIEWS = 8u, AMPK_O_INTS = 32u, AMPK_O_F32 = 56u,
+       AMPK_MP_REGION = 0u, AMPK_B_OFFSET = 8u, AMPK_B_SIZE = 16u };
+enum { AMPK_PROG_STEP = 1, AMPK_PROG_AUDIO_ENCODE = 2, AMPK_PROG_VAD_STEP = 3, AMPK_PROG_IMAGE_ENCODE = 4 };
+enum { AMPK_ROWS_N = 1, AMPK_ROWS_ONE = 2 };
+enum { AMPK_OPF_QUANT_A8_32 = 1u, AMPK_OPF_QUANT_A8_256 = 2u, AMPK_OPF_BIAS = 4u, AMPK_OPF_FUSED_ROPE = 8u, AMPK_OPF_CONV_PAD1 = 16u, AMPK_OPF_PAD_ZERO_R = 16u };
+enum { AMPK_OP_EMBED = 1, AMPK_OP_RMSNORM = 2, AMPK_OP_LAYERNORM = 3, AMPK_OP_HEAD_RMSNORM = 4, AMPK_OP_QUANT_A8 = 5,
+       AMPK_OP_MATMUL = 6, AMPK_OP_ADD = 7, AMPK_OP_MUL = 8, AMPK_OP_SILU = 9, AMPK_OP_SWIGLU = 10, AMPK_OP_GELU = 11,
+       AMPK_OP_RELU = 12, AMPK_OP_POS_EMBED = 17, AMPK_OP_ROPE = 18, AMPK_OP_KV_WRITE = 19, AMPK_OP_ATTN = 20,
+       AMPK_OP_LOGITS = 21, AMPK_OP_LOGIT_RULES = 22, AMPK_OP_CROSS_ATTN = 28, AMPK_OP_LSTM = 29, AMPK_OP_IMAGE_NORM = 30,
+       AMPK_OP_PATCH_EMBED = 31, AMPK_OP_CLS_PREPEND = 32, AMPK_OP_POOL = 33, AMPK_OP_L2_NORM = 34 };
+enum { AMPK_ROLE_TOKENS_IN = 1, AMPK_ROLE_PCM_IN = 2, AMPK_ROLE_RGB_IN = 3, AMPK_ROLE_LOGITS_OUT = 4, AMPK_ROLE_EMBEDDING_OUT = 5,
+       AMPK_ROLE_TOKEN_HISTORY = 7, AMPK_ROLE_ENCODER_KV = 8, AMPK_ROLE_SAMPLER_SCRATCH = 11, AMPK_ROLE_TOKENIZER_SCRATCH = 12, AMPK_ROLE_LOGIT_MASK = 13 };
+#define AMPK_TOKENIZER_INPUT_CAP 65536u
+#define AMPK_TOKENIZER_SCRATCH_BYTES (24u * AMPK_TOKENIZER_INPUT_CAP)
+uint64_t ampk_per_thread_scratch(const ampk_prefix_info *pi);
+size_t ampk_plan_work_bytes(const ampk_prefix_info *pi);
+int ampk_validate_plan_full(const uint8_t *plan, uint64_t plan_len, const uint8_t *memplan, uint64_t memplan_len, const uint8_t *tensors, uint64_t tensors_len, const ampk_prefix_info *pi, void *work, size_t work_bytes, ampk_diag *diag);
+enum { AMPK_ENC_NONE = 0u, AMPK_ENC_VALID = 1u, AMPK_WPG_IN_PREV = 1u, AMPK_WPG_HDR_DONE = 4u, AMPK_WPG_SAMPLED = 5u, AMPK_WPG_AFTER_EOT = 6u,
+       AMPK_MEL_MIN_BITS = 0x2EDBE6FFu, AMPK_STFT_N_FFT = 400u, AMPK_STFT_HOP = 160u };
+#define AMPK_WHISPER_MAX_LANGS 128u
+typedef struct { uint32_t valid, vocab, multilingual, eot, sot, prev, nots, blank, first_ts, transcribe, translate, has_solm, solm, suppress_blank, suppress_nst, max_init_ts_ticks, lang_count, suppress_count, langs[AMPK_WHISPER_MAX_LANGS], suppress[128u]; } ampk_whisper_meta;
 #include "ampk_metal.h"
-#include "ampk_plan.h"
-#include "ampk_speech_abi.h"
-#include "ampk_validate.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
 /* Raw-path FFI binding can coexist with callers declaring ampk_open_path as c-str. */
 AMPK_INTERNAL int ampk_open_path_raw(const char *path, const ampk_open_opts *opts, ampk_model **out, ampk_err *err);
+AMPK_INTERNAL int ampk_metal_prefix_eligible(const ampk_prefix_info *pi, uint32_t wmode, int is_ios_on_mac, const ampk_budget_info *cpu_bi, const ampk_open_opts *opts, ampk_metal_qual_entry *out_qe, ampk_budget_info *out_metal_bi, uint32_t *out_reason);
 
 enum { AMPK_STATE_EMPTY = 0, AMPK_STATE_READY = 1, AMPK_STATE_NO_LOGITS = 2, AMPK_STATE_POISONED = 3 };
 #if defined(__GNUC__) || defined(__clang__)
@@ -75,45 +117,11 @@ struct ampk_model {
     int (*metal_exec_step)(struct ampk_model *m, uint32_t pos, uint32_t n, int run_terminal);
     int (*metal_sample_argmax)(struct ampk_model *m, int32_t *out_token);
 };
-#if !defined(__cplusplus) && UINTPTR_MAX == UINT64_MAX
-/* LP64 layout consumed by lib/ml_mobile/rt_native.aln. */
-#define AMPK_FFI_OFF(T, F, N) _Static_assert(offsetof(T, F) == (N), "AMPK FFI offset: " #F)
-AMPK_FFI_OFF(ampk_open_opts, weights, 0); AMPK_FFI_OFF(ampk_open_opts, max_ctx, 4);
-AMPK_FFI_OFF(ampk_open_opts, threads, 8); AMPK_FFI_OFF(ampk_open_opts, memory_ceiling, 16);
-AMPK_FFI_OFF(ampk_open_opts, disable_avail_check, 32);
-_Static_assert(sizeof(ampk_open_opts) == 64 && sizeof(ampk_err) == 16 && sizeof(ampk_sampling) == 48,
-               "AMPK FFI structure sizes");
-AMPK_FFI_OFF(ampk_err, message, 8);
-AMPK_FFI_OFF(ampk_sampling, temperature, 0); AMPK_FFI_OFF(ampk_sampling, top_k, 8);
-AMPK_FFI_OFF(ampk_sampling, top_p, 16); AMPK_FFI_OFF(ampk_sampling, min_p, 24);
-AMPK_FFI_OFF(ampk_sampling, repetition_penalty, 32); AMPK_FFI_OFF(ampk_sampling, seed, 40);
-AMPK_FFI_OFF(ampk_model, pi.meta, 672); AMPK_FFI_OFF(ampk_model, lay.vis_ws_size, 960);
-AMPK_FFI_OFF(ampk_model, r0_bounce, 2168); AMPK_FFI_OFF(ampk_model, role_ptr[AMPK_ROLE_PCM_IN], 2192);
-AMPK_FFI_OFF(ampk_model, role_ptr[AMPK_ROLE_RGB_IN], 2200);
-AMPK_FFI_OFF(ampk_model, role_ptr[AMPK_ROLE_EMBEDDING_OUT], 2216);
-AMPK_FFI_OFF(ampk_model, image_op_count, 2468);
-AMPK_FFI_OFF(ampk_model, ffi_tok_count, 3644); AMPK_FFI_OFF(ampk_model, ffi_emb_dim, 3648);
-_Static_assert(sizeof(((ampk_model *)0)->lay.vis_ws_size) == 8 &&
-               sizeof(((ampk_model *)0)->ffi_tok_count) == 4 && sizeof(((ampk_model *)0)->ffi_emb_dim) == 4,
-               "AMPK FFI field widths");
-_Static_assert(AMPK_ERR_ARG == 1 && AMPK_ERR_MEMORY == 3 && AMPK_ERR_UNSUPPORTED == 4 && AMPK_ERR_BACKEND == 8,
-               "AMPK FFI status codes");
-_Static_assert(AMPK_BOUNCE_BYTES == 65536 && AMPK_VIS_MAX_EDGE == 4096 && AMPK_M_MODEL_KIND == 0 &&
-               AMPK_M_AUDIO_WINDOW == 92 && AMPK_META_PREFIX_BYTES >= 96, "AMPK FFI constants");
-#undef AMPK_FFI_OFF
-#endif
 typedef struct { uint64_t v[4], total; uint32_t memsize; uint8_t mem[32]; } ampk_xxh64_state;
 AMPK_INTERNAL void ampk_xxh64_init(ampk_xxh64_state *s);
 AMPK_INTERNAL void ampk_xxh64_update(ampk_xxh64_state *s, const uint8_t *data, size_t len);
 AMPK_INTERNAL uint64_t ampk_xxh64_final(const ampk_xxh64_state *s);
 static inline int ampk_set_err(ampk_err *e, int code, const char *msg) { if (e) { e->code = code; e->message = msg; } return code; }
-static inline int ampk_add48(uint64_t a, uint64_t b, uint64_t *out) {
-    if (a >= AMPK_VALUE_LIMIT || b >= AMPK_VALUE_LIMIT || a > AMPK_VALUE_LIMIT - 1u - b) return 0;
-    *out = a + b; return 1;
-}
-#if !defined(__cplusplus) && defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
-_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "ml_mobile Typed Alien-S assumes little-endian");
-#endif
 AMPK_INTERNAL int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, uint64_t r0_struct_bytes, uint64_t stack_or_retained, ampk_layout *lay, ampk_budget_info *binfo, ampk_err *e);
 AMPK_INTERNAL int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint64_t sec_size, uint8_t *rank_bmp, uint64_t rank_bmp_size, uint8_t *trie_mem, uint64_t trie_size, ampk_tok_info *out, ampk_err *e);
 static inline uint64_t ampk_tok_vocab_idx_bytes(uint32_t arch, uint32_t vocab, uint32_t merges) {
@@ -208,17 +216,37 @@ AMPK_INTERNAL uint32_t ampk_whisper_grammar_step(const ampk_whisper_meta *wm, ui
 AMPK_INTERNAL uint32_t ampk_whisper_grammar_state(const ampk_whisper_meta *wm, const int32_t *hist, uint32_t len, uint32_t *out_hdr_len, int *out_has_nots);
 AMPK_INTERNAL int ampk_whisper_grammar_accept(const ampk_whisper_meta *wm, const int32_t *hist, uint32_t cur_len, const int32_t *add, uint32_t n_add);
 int ampk_exec_logit_rules(ampk_model *m, uint32_t total_len);
-#if !defined(__cplusplus)
-#define AMPK_WH_AT(f, lp64, ilp32) (offsetof(ampk_model, f) == (sizeof(void *) == 8u ? (lp64) : (ilp32)))
-_Static_assert(AMPK_WH_AT(has_tok, 24u, 24u) && AMPK_WH_AT(pi.meta, 672u, 672u) && AMPK_WH_AT(tok.sec, 976u, 976u) &&
-               AMPK_WH_AT(tok.sec_size, 984u, 984u) && AMPK_WH_AT(tok.family, 992u, 992u) && AMPK_WH_AT(tok.vocab, 996u, 996u) &&
-               AMPK_WH_AT(tok.tok_tab_off, 1024u, 1024u) && AMPK_WH_AT(tok.blob_off, 1048u, 1048u) &&
-               AMPK_WH_AT(role_ptr, 2176u, 2136u) && AMPK_WH_AT(wm, 2476u, 2360u) && AMPK_WH_AT(wpg_tent, 3596u, 3480u) &&
-               offsetof(ampk_wpg_cache, len) == 0u && offsetof(ampk_wpg_cache, st) == 4u &&
-               offsetof(ampk_wpg_cache, hdr_len) == 8u && offsetof(ampk_wpg_cache, last_ts) == 12u &&
-               offsetof(ampk_wpg_cache, has_nots) == 16u && offsetof(ampk_wpg_cache, valid) == 20u, "ampk_whisper_s.als model layout");
-#undef AMPK_WH_AT
-#endif
+AMPK_INTERNAL int64_t ampk_view_tail(const uint8_t *s_base, int64_t s_len, int64_t vocab, int64_t kind);
+static inline int ampk_set_listed_err(ampk_err *e, int code, const char *list, int64_t i) { /* message i of a NUL-separated list */
+    while (i-- > 0) while (*list++) {}
+    return ampk_set_err(e, code, list);
+}
+static inline int ampk_validate_meta_tail(const uint8_t *tail, uint64_t n, uint32_t vocab, uint32_t kind, ampk_err *e) {
+    /* The cold error path uses a string pool instead of a table of dynamic pointers. */
+    static const char errors[] = "META variable tail truncated\0META variable tail count exceeds section\0"
+        "unknown META tail key\0Whisper META tail key in a non-Whisper package\0duplicate META tail key\0"
+        "META tail entry out of bounds\0invalid UTF-8 in META tail\0invalid token-id array in META tail\0"
+        "META tail token id >= vocab";
+    int64_t bad = ampk_view_tail(tail, n, vocab, kind);
+    return bad ? ampk_set_listed_err(e, AMPK_ERR_FORMAT, errors, bad - 1) : AMPK_OK;
+}
+static inline int ampk_validate_loaded_sections(ampk_model *m, uint8_t *r1, uint64_t meta_end, ampk_err *e) {
+    ampk_diag diag;
+    uint64_t ten_sz = m->pi.sec[m->pi.idx[AMPK_SEC_TENSORS]].size, plan_sz = m->pi.sec[m->pi.idx[AMPK_SEC_PLAN]].size;
+    uint64_t mp_sz = m->pi.sec[m->pi.idx[AMPK_SEC_MEMPLAN]].size;
+    if (ampk_validate_tensors(m->tensors_sec, ten_sz, &m->pi, &diag) != AMPK_OK) return ampk_set_err(e, AMPK_ERR_FORMAT, "TENSORS validation failed");
+    if (ampk_validate_plan_full(m->plan_sec, plan_sz, m->memplan_sec, mp_sz, m->tensors_sec, ten_sz, &m->pi, r1 + m->lay.plan_work_off, (size_t)m->lay.plan_work_size, &diag) != AMPK_OK)
+        return ampk_set_err(e, AMPK_ERR_FORMAT, "PLAN/MEMPLAN validation failed");
+    if (m->pi.idx[AMPK_SEC_TOKENIZER] >= 0) {
+        int rc = ampk_validate_tokenizer(&m->pi, r1 + m->lay.tok_off, m->pi.sec[m->pi.idx[AMPK_SEC_TOKENIZER]].size, r1 + m->lay.rank_bmp_off, m->lay.rank_bmp_size, r1 + m->lay.trie_off, m->lay.trie_size, &m->tok, e);
+        if (rc != AMPK_OK) return rc;
+        ampk_tok_build_vocab_idx(&m->tok, r1 + m->lay.vocab_idx_off, m->lay.vocab_idx_size);
+        m->has_tok = 1u;
+    }
+    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) == AMPK_KIND_WHISPER)
+        return ampk_whisper_parse_meta(m, (const uint8_t *)m->meta_sec + AMPK_META_PREFIX_BYTES, meta_end > AMPK_PREFIX_BYTES ? meta_end - AMPK_PREFIX_BYTES : 0u, e);
+    return AMPK_OK;
+}
 int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t layer, float scale, uint32_t n);
 int ampk_exec_audio_encode(ampk_model *m);
 int ampk_exec_vad_step(ampk_model *m);
@@ -264,17 +292,11 @@ typedef uint64_t (*ampk_avail_hook_fn)(void *ctx, int *valid);
 AMPK_INTERNAL int ampk_test_find_cgroup2_mount_fd(int fd, char *mnt_out, size_t mnt_cap, char *root_out, size_t root_cap);
 /* Typed Alien-S leaves called by the native open and pool code. */
 AMPK_INTERNAL int64_t
-    ampk_open_parse_u64(AMPK_RO, int64_t, int64_t, AMPK_RW), ampk_open_e4_validate_opts(AMPK_RO, int64_t, int64_t),
-    ampk_open_e4_mem_is_zero(AMPK_RO), ampk_open_e4_slab_align(int64_t, int64_t, AMPK_RW),
-    ampk_open_e6_scan_line(AMPK_RO, AMPK_RW, AMPK_RW), ampk_open_e7_cg_parent(AMPK_RO, int64_t, int64_t),
-    ampk_open_e8_prep_sizing(int64_t, int64_t, int64_t, int64_t, AMPK_RW),
+    ampk_open_parse_u64(AMPK_RO, int64_t, int64_t, AMPK_RW), ampk_open_e6_scan_line(AMPK_RO, AMPK_RW, AMPK_RW),
     ampk_open_admit(AMPK_RW, AMPK_RO, AMPK_RO, int64_t, int64_t, int64_t),
-    ampk_open_ledger_set(AMPK_RW, int64_t, int64_t, int64_t, int64_t),
-    ampk_open_parse_cg2_mount(AMPK_RO, AMPK_RW, AMPK_RW), ampk_open_parse_meminfo(AMPK_RO, AMPK_RW),
-    ampk_open_find_cg0(AMPK_RO), ampk_open_build_cg_dir(AMPK_RO, AMPK_RW, AMPK_RO),
+    ampk_open_ledger_set(AMPK_RW, int64_t, int64_t, int64_t, int64_t), ampk_open_parse_cg2_mount(AMPK_RO, AMPK_RW, AMPK_RW),
     ampk_pool_e3_fmt_sysfs(AMPK_RW, AMPK_RO, int64_t), ampk_pool_e3_collect_cpus(AMPK_RO, AMPK_RW, int64_t, int64_t),
-    ampk_pool_e3_select_big_tiers(AMPK_RO, AMPK_RO, AMPK_RW, int64_t),
-    ampk_pool_e11_plan(int64_t, int64_t, int64_t, int64_t);
+    ampk_pool_e3_select_big_tiers(AMPK_RO, AMPK_RO, AMPK_RW, int64_t);
 #ifdef __cplusplus
 }
 #endif

@@ -277,7 +277,7 @@
            (a64 (list "--target=aarch64-linux-gnu" "-ffreestanding" "-Iext/audio_rt"))
            (host (list "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Iext/db_mobile/core"))
            (touch (list "-Iext/touch/core" "-Iext/touch/ios"))
-           (host-hs (list "AMUIKitMockRuntime.h" "ampk_kernels.h" "ampk_validate.h" "adm_core.h"))
+           (host-hs (list "AMUIKitMockRuntime.h" "ampk_kernels.h" "ampk_rt_internal.h" "adm_core.h"))
            (rows (abi-rows))
            (pairs (append (resolved clang host host-hs (clang-headers clang (layouts-mode) host host-hs) (rows-for rows nil))
                           (resolved clang a64 (list "adsp_fp_a64.h")

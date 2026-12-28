@@ -2,7 +2,6 @@
  * setup, synchronous driver and error text. This file runs the C validators and caller callbacks that it asks for. */
 #include "ampk_rt_internal.h"
 #if defined(__wasm__)
-#include "ampk_meta_tail.h"
 #define P(T, f, o, s) (offsetof(T, f) == (o) && sizeof(((const T *)0)->f) == (s))
 _Static_assert(sizeof(ampk_section)==32 && P(ampk_section, kind, 0u, 4u) &&
     P(ampk_section, offset, 8u, 8u) && P(ampk_section, size, 16u, 8u) &&

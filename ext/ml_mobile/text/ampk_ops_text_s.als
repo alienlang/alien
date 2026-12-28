@@ -5,7 +5,7 @@
 ;;; A leaf cannot call a function pointer. When the next step needs a CPU tier kernel, ampk_tx_work fills the call in
 ;;; its job, returns the kernel number, and resumes from the job when ampk_ops_text.c calls it again.
 ;;; Addresses are plain i64 values taken from the C records below. Validation has already bounded every view.
-;;; Operation numbers are AMPK_OP_ in ampk_plan.h, META offsets AMPK_M_ in ampk_format.h, tensor types AMPK_DT_ there,
+;;; Operation numbers AMPK_OP_, META offsets AMPK_M_ and tensor types AMPK_DT_ are those of ampk_rt_internal.h,
 ;;; and kernel numbers TX_ in ampk_ops_text.c. Results below 16 are AMPK_ERR_ codes: 5 is a value that is not finite.
 ;;;
 ;;; Three habits keep both targets small and fast. A leaf proves its record lengths once on entry, because one field

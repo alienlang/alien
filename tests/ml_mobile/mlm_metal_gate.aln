@@ -116,8 +116,7 @@
           (cons "(and (> i 1) (!= b 0))" "(> i 1)")
           (cons "(and (> i 0) (= b 0))" "(= b 0)")
           (cons "(if (!= a b) (return 0))" "(if (< a b) (return 0))")
-          (cons "(= last 44)" "(= last 49)")
-          (cons "(= (bit-and skip-hash 4294967295) 0)" "(= skip-hash 0)")))
+          (cons "(= last 44)" "(= last 49)")))
 
   ;; Mutants of ampk_open_admit and ampk_open_ledger_set: each limit, wrap guard, margin, total, and slot field.
   (def- ledger-mutations () -> (list (pair str str))
@@ -541,9 +540,12 @@
           (if (not full) 0
             (let* ((n (kill-leaf (str cc) dir (sources-gate srcs) "xa-mlm-metal-meta-src" (list rt ledger)
                                  (list "plan gate" "op count" "string match") (gate-mutations) 0))
+                   (n1 (kill-leaf (str cc) dir (sources-gate srcs) "xa-mlm-metal-meta-src" (list rt ledger)
+                                  (list "init dirty narrow")
+                                  (list (cons "(= (bit-and skip-hash 4294967295) 0)" "(= skip-hash 0)")) n))
                    (kill-open (lambda ((checks (list str)) (ms (list (pair str str))) (k i64)) -> i64
                                 (kill-leaf (str cc) dir (car open-srcs) "" (list rt gate) checks ms k)))
-                   (n2 (kill-open (list "ledger") (ledger-mutations) n))
+                   (n2 (kill-open (list "ledger") (ledger-mutations) n1))
                    (nl (kill-open (list "layout") (layout-mutations) n2))
                    (no (kill-open (list "open" "layout") (open-mutations) nl))
                    (nw (kill-leaf (str cc) dir (cdr open-srcs) "" (list rt gate)
