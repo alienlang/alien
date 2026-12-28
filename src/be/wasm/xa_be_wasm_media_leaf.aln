@@ -2922,3 +2922,79 @@
          (tm (xa-air-mk-term "ret" (list (list 'var (cat "$t" (str (fx- (fx- en st) 1))))) nil nil))
          (blks (xa-air-list-to-vec (list (xa-air-mk-blk 0 "entry" ps ni tm nil)))))
     (xa-air-opt-rebuild-fn (xa-air-mk-fn hnm ps (list oty) 32 0 blks nil nil nil nil) blks)))
+
+;;; Freestanding Wasm32 body size reductions
+
+;; A virtual local write immediately followed by a matching read can forward its value via tee.
+(def- xa-fs-wasm-diet-tee-p (a b)
+  (and (eq (car a) 'lc) (fx= (nth 1 a) 33)
+       (pairp b) (eq (car b) 'lc) (fx= (nth 1 b) 32) (fx= (nth 2 a) (nth 2 b))))
+
+;; Recognize an if with a single external branch and optional branch-only else.
+;; Its empty signature means the taken edge carries no values from within the if.
+(def- xa-fs-wasm-diet-branch-if (xs depth acc)
+  (if (and (equal (car xs) 64) (equal (cadr xs) 12))
+    (let* ((yes (xa-obj-wasm-pp-uleb (cddr xs) 0 1))
+           (y (car yes)) (rest (cdr yes)))
+      (cond
+        ((or (fx= y 0) (fx> y depth)) nil)
+        ((equal (car rest) 11) (cons (cdr rest) (xa-obj-wasm-br-if (fx- y 1) acc)))
+        ((and (equal (car rest) 5) (equal (cadr rest) 12))
+         (let ((no (xa-obj-wasm-pp-uleb (cddr rest) 0 1)))
+           (if (and (fx> (car no) 0) (fx<= (car no) depth) (equal (cadr no) 11))
+             (cons (cddr no) (xa-obj-wasm-br (fx- (car no) 1) (xa-obj-wasm-br-if (fx- y 1) acc)))
+             nil)))
+        (t nil)))
+    nil))
+
+;; Rewrite one forward body into reversed tokens, or nil when an else or end does not match its label or a label stays
+;; open. With sharing enabled, branch to a new outer label on trap. Existing labels must resolve inside the old body.
+(def- xa-fs-wasm-diet-walk (xs depth ifs trap share-p gain acc)
+  (if (or (null xs) (fx< depth 0))
+    (if (fx= depth 0) (cons gain acc) nil)
+    (let ((op (car xs)) (rest (cdr xs)))
+      (cond
+        ((pairp op)
+         (cond
+           ((eq (car op) 'leaf-trap)
+            (if share-p
+              (xa-fs-wasm-diet-walk rest depth ifs trap share-p
+                (fx+ gain (fx- (cdr trap) (if (fx< depth 128) 2 6))) (xa-obj-wasm-br depth acc))
+              (xa-fs-wasm-diet-walk rest depth ifs trap share-p gain (xa-append-fast (car trap) acc))))
+           ((xa-fs-wasm-diet-tee-p op (car rest))
+            (xa-fs-wasm-diet-walk (cdr rest) depth ifs trap share-p gain (xa-fs-wasm-ltee-pub (nth 2 op) acc)))
+           (t (xa-fs-wasm-diet-walk rest depth ifs trap share-p gain (cons op acc)))))
+        ((and share-p (fx= op 4) (equal (car rest) 64) (equal (cadr rest) '(leaf-trap)) (equal (nth 2 rest) 11))
+         (xa-fs-wasm-diet-walk (cdr (cddr rest)) depth ifs trap share-p
+           (fx+ gain (fx+ (cdr trap) (if (fx< depth 128) 1 -3))) (xa-obj-wasm-br-if depth acc)))
+        ((and share-p (or (fx= op 12) (fx= op 13)) (fx>= (xa-obj-wasm-pp-uleb-val rest 0 1) depth)) nil)
+        ((and share-p (fx= op 14))
+         (let* ((n (xa-obj-wasm-pp-uleb rest 0 1))
+                (p (xa-fs-wasm-diet-table (cdr n) (fx+ (car n) 1) depth (xa-obj-wasm-uleb (car n) (cons 14 acc)))))
+           (if p (xa-fs-wasm-diet-walk (car p) depth ifs trap share-p gain (cdr p)) nil)))
+        (t
+         (let* ((b (if (fx= op 4) (xa-fs-wasm-diet-branch-if rest depth acc) nil))
+                (p (if b b (xa-fs-wasm-diet-copy-imm op rest (cons op acc)))))
+           (xa-fs-wasm-diet-walk (car p) (if b depth (xa-fs-wasm-diet-depth op depth ifs)) (if b ifs (xa-fs-wasm-diet-ifs op depth ifs)) trap share-p gain (cdr p))))))))
+
+;; Count byte lower bounds in reversed trap tokens. Relocated indices and locals are at least one byte.
+(def- xa-fs-wasm-diet-trap-size (xs n)
+  (if (null xs) n
+    (xa-fs-wasm-diet-trap-size (cdr xs) (fx+ n (if (and (pairp (car xs)) (eq (car (car xs)) 'lc)) 2 1)))))
+
+;; Skip the straight-line entry prefix before planning a new outer label.
+(def- xa-fs-wasm-diet-after-prefix (xs prefix)
+  (if (null prefix) xs (xa-fs-wasm-diet-after-prefix (cdr xs) (cdr prefix))))
+
+;; Share a trap only when its branches repay the new block and optional return.
+;; Keep the frame prologue in the verifier's straight-line entry region.
+(def xa-fs-wasm-leaf-diet (xs prefix-rev trap-rev needs-return)
+  (let* ((body (xa-fs-wasm-diet-after-prefix xs prefix-rev))
+         (sz (xa-fs-wasm-diet-trap-size trap-rev 0))
+         (trap (cons trap-rev sz))
+         (r (xa-fs-wasm-diet-walk body 0 nil trap t 0 (cons 64 (cons 2 prefix-rev)))))
+    (if (and r (fx> (car r) (fx+ sz (if needs-return 4 3))))
+      (let ((normal (if needs-return (cons 15 (cdr r)) (cdr r))))
+        (reverse (xa-append-fast trap-rev (cons 11 normal))))
+      (let ((plain (xa-fs-wasm-diet-walk body 0 nil trap nil 0 prefix-rev)))
+        (if plain (reverse (cdr plain)) (error "freestanding wasm32-none: unbalanced control flow in leaf body"))))))

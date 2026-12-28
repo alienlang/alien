@@ -67,154 +67,108 @@
     (let ((vs (xa-air-wproof-lookup-fns (get succs (car rpo)) rpos nil)))
       (xa-be-wasm-scfg-rgraph (cdr rpo) (fx+ ri 1) rpos succs (put rsuccs ri vs)
         (xa-be-wasm-scfg-add-preds ri vs rpreds)))))
-;; Intersect two dominator tree paths in RPO indices (`a`, `b`) using dense `!i64-vec` `idom`, tail-continuing `idom-node-d`.
-(def- xa-be-wasm-scfg-dom-inter-d (a b ps i nr rpreds (idom !i64-vec)) -> !i64-vec
-  (cond ((fx= a b) (xa-be-wasm-scfg-idom-node-d ps i nr rpreds idom a))
-        ((fx> a b) (xa-be-wasm-scfg-dom-inter-d (i64-vec-ref idom a) b ps i nr rpreds idom))
-        (t (xa-be-wasm-scfg-dom-inter-d a (i64-vec-ref idom b) ps i nr rpreds idom))))
-;; Compute candidate immediate dominator of RPO node `i` from `ps` using dense `!i64-vec` `idom`, tail-continuing sweep.
-(def- xa-be-wasm-scfg-idom-node-d (ps i nr rpreds (idom !i64-vec) (cur i64)) -> !i64-vec
-  (if (null ps)
-    (let ((old (i64-vec-ref idom i)))
-      (if (and (fx>= cur 0) (not (fx= cur old)))
-        (xa-be-wasm-scfg-idom-sweep-d (fx+ i 1) nr rpreds (i64-vec-set (i64-vec-set idom i cur) nr 1))
-        (xa-be-wasm-scfg-idom-sweep-d (fx+ i 1) nr rpreds idom)))
-    (let ((p (car ps)))
-      (cond ((fx< (i64-vec-ref idom p) 0) (xa-be-wasm-scfg-idom-node-d (cdr ps) i nr rpreds idom cur))
-            ((fx< cur 0) (xa-be-wasm-scfg-idom-node-d (cdr ps) i nr rpreds idom p))
-            (t (xa-be-wasm-scfg-dom-inter-d p cur (cdr ps) i nr rpreds idom))))))
-;; One CHK dominator sweep over `1..nr-1` mutating `!i64-vec` `idom` in place (`slot nr` = changed flag).
-(def- xa-be-wasm-scfg-idom-sweep-d (i nr rpreds (idom !i64-vec)) -> !i64-vec
-  (if (fx>= i nr) idom (xa-be-wasm-scfg-idom-node-d (get rpreds i) i nr rpreds idom -1)))
-;; Iterate dense `!i64-vec` CHK dominator sweeps until fixed point.
-(def- xa-be-wasm-scfg-idom-fix-d (nr rpreds (idom !i64-vec)) -> !i64-vec
-  (let (((id1 !i64-vec) (xa-be-wasm-scfg-idom-sweep-d 1 nr rpreds (i64-vec-set idom nr 0))))
-    (if (not (fx= (i64-vec-ref id1 nr) 0)) (xa-be-wasm-scfg-idom-fix-d nr rpreds id1) id1)))
-;; Intersect two dominator tree paths in RPO indices (`a`, `b`) until they meet (sparse map fallback).
-(def- xa-be-wasm-scfg-dom-inter (a b idom)
-  (cond
-    ((fx= a b) a)
-    ((fx> a b) (xa-be-wasm-scfg-dom-inter (get idom a) b idom))
-    (t (xa-be-wasm-scfg-dom-inter a (get idom b) idom))))
-;; Compute candidate immediate dominator of RPO node `i` from its processed predecessors `ps` (sparse fallback).
-(def- xa-be-wasm-scfg-idom-node (ps idom cur)
-  (if (null ps)
-    cur
-    (let ((p (car ps)))
-      (cond
-        ((null (get idom p)) (xa-be-wasm-scfg-idom-node (cdr ps) idom cur))
-        ((null cur) (xa-be-wasm-scfg-idom-node (cdr ps) idom p))
-        (t (xa-be-wasm-scfg-idom-node (cdr ps) idom (xa-be-wasm-scfg-dom-inter p cur idom)))))))
-;; One Cooper-Harvey-Kennedy sweep updating `idom` across RPO indices `1..nr-1` (sparse fallback).
-(def- xa-be-wasm-scfg-idom-sweep (i nr rpreds idom changed)
-  (if (fx>= i nr)
-    (cons idom changed)
-    (let* ((ni (xa-be-wasm-scfg-idom-node (get rpreds i) idom nil))
-           (old (get idom i))
-           (ch (and (not (null ni)) (not (equal ni old)))))
-      (xa-be-wasm-scfg-idom-sweep (fx+ i 1) nr rpreds (if ch (put idom i ni) idom) (or changed ch)))))
-;; Iterate dominator sweeps until fixed point (dense `!i64-vec` when `xa-dense-alloc-ok-p (nr + 1)`, else sparse `map`).
-(def- xa-be-wasm-scfg-idom-fix (nr rpreds)
-  (if (and (not (xa-stage0-p)) (xa-dense-alloc-ok-p (fx+ nr 1)))
-    (xa-be-wasm-scfg-idom-fix-d nr rpreds (i64-vec-set (i64-vec-make (fx+ nr 1) -1) 0 0))
-    (xa-be-wasm-scfg-idom-fix-m nr rpreds (put (map) 0 0))))
-;; Sparse fixpoint driver for `xa-be-wasm-scfg-idom-fix`.
-(def- xa-be-wasm-scfg-idom-fix-m (nr rpreds idom)
-  (let ((r (xa-be-wasm-scfg-idom-sweep 1 nr rpreds idom nil)))
-    (if (cdr r) (xa-be-wasm-scfg-idom-fix-m nr rpreds (car r)) (car r))))
-;; True when RPO node `a` dominates RPO node `b` in dominator tree `idom` (`i64-vec` or `map`).
-(def- xa-be-wasm-scfg-dom-p (a b idom)
-  (cond
-    ((fx= a b) t)
-    ((or (fx< b a) (fx= b 0)) nil)
-    (t (xa-be-wasm-scfg-dom-p a (if (i64-vecp idom) (i64-vec-ref idom b) (get idom b)) idom))))
-;; Verify reducibility: every DFS retreating edge `(u . v)` must have `v` dominating `u`.
-(def- xa-be-wasm-scfg-red-p (back rpos idom)
-  (cond
-    ((null back) t)
-    ((xa-be-wasm-scfg-dom-p (get rpos (cdr (car back))) (get rpos (car (car back))) idom)
-     (xa-be-wasm-scfg-red-p (cdr back) rpos idom))
-    (t nil)))
-;; Partition outgoing edges of RPO node `u` into DAG edges (`dsuccs`/`indeg`) and natural back-edges (`nbacks`), tail-continuing `split-edges`.
-(def- xa-be-wasm-scfg-split-u (u vs nr rsuccs idom dacc (dsuccs !map) (indeg !map) nbacks)
+;; Dominator-tree node `#(rpo depth jump parent)` of RPO node `i` under parent node `p`. `jump` is a skew-binary skip
+;; link to an ancestor whose depth follows from this node's depth alone, so ancestor walks take O(log depth) steps.
+(def- xa-be-wasm-scfg-dt-node (i p)
+  (let* ((d (vec-ref p 1)) (j (vec-ref p 2)) (jj (if (null j) nil (vec-ref j 2))))
+    (vec i (fx+ d 1) (if (and (not (null jj)) (fx= (fx- d (vec-ref j 1)) (fx- (vec-ref j 1) (vec-ref jj 1)))) jj p) p)))
+;; Ancestor of dominator-tree node `x` at depth `d`, or `x` itself when it is no deeper.
+(def- xa-be-wasm-scfg-dt-lift (x d)
+  (if (fx<= (vec-ref x 1) d) x
+    (let ((j (vec-ref x 2))) (xa-be-wasm-scfg-dt-lift (if (fx>= (vec-ref j 1) d) j (vec-ref x 3)) d))))
+;; Nearest common ancestor of dominator-tree nodes `a` and `b` of equal depth.
+(def- xa-be-wasm-scfg-dt-meet (a b)
+  (if (fx= (vec-ref a 0) (vec-ref b 0)) a
+    (let* ((ja (vec-ref a 2)) (jb (vec-ref b 2)) (k (if (fx= (vec-ref ja 0) (vec-ref jb 0)) 3 2)))
+      (xa-be-wasm-scfg-dt-meet (vec-ref a k) (vec-ref b k)))))
+;; Nearest common dominator of the predecessors `ps` of RPO node `i` that precede it, folded into `cur`.
+(def- xa-be-wasm-scfg-dt-join (ps i dt cur)
+  (if (null ps) cur
+    (xa-be-wasm-scfg-dt-join (cdr ps) i dt
+      (if (fx>= (car ps) i) cur
+        (let ((x (get dt (car ps))))
+          (if (null cur) x
+            (xa-be-wasm-scfg-dt-meet (xa-be-wasm-scfg-dt-lift x (vec-ref cur 1)) (xa-be-wasm-scfg-dt-lift cur (vec-ref x 1)))))))))
+;; Dominator tree over RPO nodes `i..nr-1` in one sweep that skips retreating edges. That is exact for every graph
+;; `red-p` accepts: when each retreating edge's target dominates its source, no such edge changes a dominator.
+(def- xa-be-wasm-scfg-dt-build (i nr rpreds dt)
+  (if (fx>= i nr) dt
+    (xa-be-wasm-scfg-dt-build (fx+ i 1) nr rpreds
+      (put dt i (xa-be-wasm-scfg-dt-node i (xa-be-wasm-scfg-dt-join (get rpreds i) i dt nil))))))
+;; Verify reducibility: every DFS retreating edge `(u . v)` must have `v` dominating `u` in dominator tree `dt`.
+(def- xa-be-wasm-scfg-red-p (back rpos dt)
+  (if (null back) t
+    (let ((v (get dt (get rpos (cdr (car back))))) (u (get dt (get rpos (car (car back))))))
+      (if (fx= (vec-ref (xa-be-wasm-scfg-dt-lift u (vec-ref v 1)) 0) (vec-ref v 0))
+        (xa-be-wasm-scfg-red-p (cdr back) rpos dt)
+        nil))))
+;; Partition outgoing edges of RPO node `u` into DAG edges (`dsuccs`/`indeg`) and natural back-edges (`nbacks`), tail-continuing
+;; `split-edges`. In a reducible graph the back edges are exactly the edges that do not go forward in RPO.
+(def- xa-be-wasm-scfg-split-u (u vs nr rsuccs dacc (dsuccs !map) (indeg !map) nbacks)
   (if (null vs)
-    (xa-be-wasm-scfg-split-edges (fx+ u 1) nr rsuccs idom (put dsuccs u (reverse dacc)) indeg nbacks)
+    (xa-be-wasm-scfg-split-edges (fx+ u 1) nr rsuccs (put dsuccs u (reverse dacc)) indeg nbacks)
     (let ((v (car vs)))
-      (if (xa-be-wasm-scfg-dom-p v u idom)
-        (xa-be-wasm-scfg-split-u u (cdr vs) nr rsuccs idom dacc dsuccs indeg (cons (cons u v) nbacks))
+      (if (fx<= v u)
+        (xa-be-wasm-scfg-split-u u (cdr vs) nr rsuccs dacc dsuccs indeg (cons (cons u v) nbacks))
         (let ((c (get indeg v)))
-          (xa-be-wasm-scfg-split-u u (cdr vs) nr rsuccs idom (cons v dacc) dsuccs
+          (xa-be-wasm-scfg-split-u u (cdr vs) nr rsuccs (cons v dacc) dsuccs
             (put indeg v (if (null c) 1 (fx+ c 1))) nbacks))))))
 ;; Partition all edges across RPO nodes `i..nr-1` into `(list dsuccs indeg nbacks)`.
-(def- xa-be-wasm-scfg-split-edges (i nr rsuccs idom (dsuccs !map) (indeg !map) nbacks)
+(def- xa-be-wasm-scfg-split-edges (i nr rsuccs (dsuccs !map) (indeg !map) nbacks)
   (if (fx>= i nr)
     (list dsuccs indeg nbacks)
-    (xa-be-wasm-scfg-split-u i (get rsuccs i) nr rsuccs idom nil dsuccs indeg nbacks)))
-;; Backward BFS collecting all RPO nodes belonging to the natural loop of `(u -> h)` into `body`.
-(def- xa-be-wasm-scfg-loop-bfs (wl rpreds body)
-  (if (null wl)
-    body
-    (let ((ps (get rpreds (car wl))))
-      (xa-be-wasm-scfg-loop-bfs-ps ps (cdr wl) rpreds body))))
-;; Push unvisited predecessors `ps` onto backward BFS worklist `wl` and `body` set.
-(def- xa-be-wasm-scfg-loop-bfs-ps (ps wl rpreds body)
-  (if (null ps)
-    (xa-be-wasm-scfg-loop-bfs wl rpreds body)
-    (let ((p (car ps)))
-      (if (null (get body p))
-        (xa-be-wasm-scfg-loop-bfs-ps (cdr ps) (cons p wl) rpreds (put body p t))
-        (xa-be-wasm-scfg-loop-bfs-ps (cdr ps) wl rpreds body)))))
-;; Build natural loop body sets `loops[h]` for every natural back-edge `(u . h)` in `nbacks`.
-(def- xa-be-wasm-scfg-build-loops (nbacks rpreds loops)
-  (if (null nbacks)
-    loops
-    (let* ((u (car (car nbacks)))
-           (h (cdr (car nbacks)))
-           (cur (let ((b (get loops h))) (if (null b) (put (map) h t) b)))
-           (b1 (if (null (get cur u)) (xa-be-wasm-scfg-loop-bfs (list u) rpreds (put cur u t)) cur)))
-      (xa-be-wasm-scfg-build-loops (cdr nbacks) rpreds (put loops h b1)))))
-;; Find the innermost enclosing loop header `h != x` containing `x` (or -1 if top-level).
-(def- xa-be-wasm-scfg-parent-of (x hs loops best best-sz)
-  (if (null hs) best
-    (let* ((h (car hs)) (b (get loops h)) (sz (map-len b)))
-      (if (and (not (fx= h x)) (not (null (get b x))) (fx< sz best-sz))
-        (xa-be-wasm-scfg-parent-of x (cdr hs) loops h sz)
-        (xa-be-wasm-scfg-parent-of x (cdr hs) loops best best-sz)))))
-;; Map every RPO node `0..nr-1` to its innermost enclosing scope (`-1` or parent loop header).
-(def- xa-be-wasm-scfg-parents (i nr hs loops (m !map)) -> !map
-  (if (fx>= i nr) m (xa-be-wasm-scfg-parents (fx+ i 1) nr hs loops (put m i (if (null hs) -1 (xa-be-wasm-scfg-parent-of i hs loops -1 1000000000))))))
-;; Pick the best ready node from queue `rq`: defer cold dead-end blocks (`dsuccs == nil`), else smallest RPO index.
-(def- xa-be-wasm-scfg-pick-best (rq cold dsuccs best)
-  (if (null rq) best
-    (let* ((x (car rq)) (xc (and (not (null (get cold x))) (null (get dsuccs x))))
-           (bc (if (null best) t (and (not (null (get cold best))) (null (get dsuccs best)))))
-           (better (or (null best) (and (not xc) bc) (and (eq xc bc) (fx< x best)))))
-      (xa-be-wasm-scfg-pick-best (cdr rq) cold dsuccs (if better x best)))))
-;; Remove element `target` from list `xs`.
-(def- xa-be-wasm-scfg-del (xs target acc)
-  (cond ((null xs) (reverse acc)) ((fx= (car xs) target) (xa-obj-wasm-bs acc (cdr xs)))
-        (t (xa-be-wasm-scfg-del (cdr xs) target (cons (car xs) acc)))))
-;; Decrement DAG in-degrees of `vs` and enqueue newly zero-in-degree nodes into their scope's ready queue.
-(def- xa-be-wasm-scfg-release (vs indeg ready parents)
-  (if (null vs) (cons indeg ready)
-    (let* ((v (car vs)) (d (fx- (get indeg v) 1)) (ind1 (put indeg v d)))
-      (if (fx= d 0)
-        (let* ((sc (get parents v)) (rq (get ready sc)))
-          (xa-be-wasm-scfg-release (cdr vs) ind1 (put ready sc (cons v (if (null rq) nil rq))) parents))
-        (xa-be-wasm-scfg-release (cdr vs) ind1 ready parents)))))
-;; Scope-respecting Kahn topological sort emitting every natural loop contiguously: `(list ord lstart lend)`.
-(def- xa-be-wasm-scfg-kahn (active ready indeg dsuccs loops parents cold pos emitted lstart lend)
-  (if (null active) (list (reverse emitted) lstart lend)
-    (let* ((sc (car active)) (rq (get ready sc)))
-      (if (null rq)
-        (xa-be-wasm-scfg-kahn (cdr active) ready indeg dsuccs loops parents cold pos emitted lstart
-          (if (fx>= sc 0) (put lend sc (fx- pos 1)) lend))
-        (let* ((u (xa-be-wasm-scfg-pick-best rq cold dsuccs nil))
-               (rdy0 (put ready sc (xa-be-wasm-scfg-del rq u nil)))
-               (rel (xa-be-wasm-scfg-release (get dsuccs u) indeg rdy0 parents))
-               (is-hdr (not (null (get loops u)))))
-          (xa-be-wasm-scfg-kahn (if is-hdr (cons u active) active) (cdr rel) (car rel) dsuccs loops parents cold
-            (fx+ pos 1) (cons u emitted) (if is-hdr (put lstart u pos) lstart) lend))))))
+    (xa-be-wasm-scfg-split-u i (get rsuccs i) nr rsuccs nil dsuccs indeg nbacks)))
+;; Latches of every natural loop header: `lat[h]` lists the sources of the back edges `(u . h)` in `nbacks`.
+(def- xa-be-wasm-scfg-latches (nbacks m)
+  (if (null nbacks) m
+    (let ((h (cdr (car nbacks)))) (xa-be-wasm-scfg-latches (cdr nbacks) (put m h (cons (car (car nbacks)) (get m h)))))))
+;; Union-find root of RPO node `x`: an absorbed node links toward the header that absorbed it.
+(def- xa-be-wasm-scfg-uf-root (x uf) (let ((p (get uf x))) (if (null p) x (xa-be-wasm-scfg-uf-root p uf))))
+;; Point every node on the path from `x` straight at its root `r` (path compression).
+(def- xa-be-wasm-scfg-uf-link (x r uf)
+  (let ((p (get uf x))) (if (or (null p) (fx= p r)) uf (xa-be-wasm-scfg-uf-link p r (put uf x r)))))
+;; Absorb the natural loop of header `h`, walking predecessors back from its latches in `wl`: every other root found
+;; gets parent `h` and joins its set, so each node and edge is visited once overall. Returns `(cons uf parents)`.
+(def- xa-be-wasm-scfg-absorb (h wl rpreds uf parents)
+  (if (null wl) (cons uf parents)
+    (let* ((r (xa-be-wasm-scfg-uf-root (car wl) uf)) (uf1 (xa-be-wasm-scfg-uf-link (car wl) r uf)))
+      (if (fx= r h) (xa-be-wasm-scfg-absorb h (cdr wl) rpreds uf1 parents)
+        (xa-be-wasm-scfg-absorb h (xa-append-fast (get rpreds r) (cdr wl)) rpreds (put uf1 r h) (put parents r h))))))
+;; Loop forest: absorb headers `i..0` by descending RPO index (inner loops first), so `parents[x]` is the innermost
+;; header containing `x` other than `x` itself; nodes outside every loop get the root scope `-1`.
+(def- xa-be-wasm-scfg-forest (i nr lat rpreds uf parents)
+  (cond
+    ((fx< i 0) (xa-be-wasm-scfg-roots 0 nr parents))
+    ((null (get lat i)) (xa-be-wasm-scfg-forest (fx- i 1) nr lat rpreds uf parents))
+    (t (let ((r (xa-be-wasm-scfg-absorb i (get lat i) rpreds uf parents)))
+         (xa-be-wasm-scfg-forest (fx- i 1) nr lat rpreds (car r) (cdr r))))))
+;; Default RPO nodes `i..nr-1` outside every loop to the root scope `-1`.
+(def- xa-be-wasm-scfg-roots (i nr m)
+  (if (fx>= i nr) m (xa-be-wasm-scfg-roots (fx+ i 1) nr (if (null (get m i)) (put m i -1) m))))
+;; Scope members in emission order: blocks by RPO index, then cold dead ends by RPO index (two sweeps `i` down to 0).
+(def- xa-be-wasm-scfg-members (i nr cold-p parents cold dsuccs m)
+  (cond
+    ((fx>= i 0)
+     (let ((sc (get parents i)) (cd (and (not (null (get cold i))) (null (get dsuccs i)))))
+       (xa-be-wasm-scfg-members (fx- i 1) nr cold-p parents cold dsuccs (if (eq cd cold-p) (put m sc (cons i (get m sc))) m))))
+    (cold-p (xa-be-wasm-scfg-members (fx- nr 1) nr nil parents cold dsuccs m))
+    (t m)))
+;; Decrement the DAG in-degree of every successor in `vs`.
+(def- xa-be-wasm-scfg-dec (vs indeg)
+  (if (null vs) indeg (xa-be-wasm-scfg-dec (cdr vs) (put indeg (car vs) (fx- (get indeg (car vs)) 1)))))
+;; Scope-respecting order emitting every natural loop contiguously: `(list ord lstart lend)`. Scopes on `st` emit members
+;; in order, opening each header's scope; a member with an unemitted DAG predecessor means no order, so `ord` stops short.
+(def- xa-be-wasm-scfg-walk (st indeg dsuccs hdrs mem pos emitted lstart lend)
+  (if (null st) (list (reverse emitted) lstart lend)
+    (let ((sc (car (car st))) (ms (cdr (car st))))
+      (cond
+        ((null ms)
+         (xa-be-wasm-scfg-walk (cdr st) indeg dsuccs hdrs mem pos emitted lstart (if (fx>= sc 0) (put lend sc (fx- pos 1)) lend)))
+        ((let ((d (get indeg (car ms)))) (and (not (null d)) (fx> d 0))) (list (reverse emitted) lstart lend))
+        (t
+         (let* ((u (car ms)) (st1 (cons (cons sc (cdr ms)) (cdr st))) (hp (not (null (get hdrs u)))))
+           (xa-be-wasm-scfg-walk (if hp (cons (cons u (get mem u)) st1) st1) (xa-be-wasm-scfg-dec (get dsuccs u) indeg)
+             dsuccs hdrs mem (fx+ pos 1) (cons u emitted) (if hp (put lstart u pos) lstart) lend)))))))
 ;; Map RPO indices `0..nr-1` to whether the corresponding original block carries `(attrs cold)`.
 (def- xa-be-wasm-scfg-cold-map (rpo ri blks (m !map)) -> !map
   (if (null rpo) m
@@ -239,17 +193,16 @@
   (cond ((fx>= i nr) t)
         ((xa-be-wasm-scfg-cert-vs i (get succs1 i) lend) (xa-be-wasm-scfg-cert-edges (fx+ i 1) nr succs1 lend))
         (t nil)))
-;; Certify loop intervals `lend` are pairwise disjoint or strictly nested (`h1 < h2` -> `e1 < h2` or `e2 <= e1`).
-(def- xa-be-wasm-scfg-cert-pair (h1 e1 hs lend)
-  (if (null hs) t
-    (let* ((h2 (car hs)) (e2 (get lend h2))
-           (ok (cond ((fx= h1 h2) t) ((fx< h1 h2) (or (fx< e1 h2) (fx<= e2 e1))) (t (or (fx< e2 h1) (fx<= e1 e2))))))
-      (if ok (xa-be-wasm-scfg-cert-pair h1 e1 (cdr hs) lend) nil))))
-;; Certify all loop intervals in `hs` are properly nested.
-(def- xa-be-wasm-scfg-cert-loops (hs all-hs lend)
-  (cond ((null hs) t)
-        ((xa-be-wasm-scfg-cert-pair (car hs) (get lend (car hs)) all-hs lend) (xa-be-wasm-scfg-cert-loops (cdr hs) all-hs lend))
-        (t nil)))
+;; Certify loop intervals `[h, lend[h]]` are disjoint or nested (`h1 < h2` -> `e1 < h2` or `e2 <= e1`): sweep positions
+;; `i..nr-1` with the open intervals `(h . end)` on `st` (innermost first), rejecting a header that outlives the innermost one.
+(def- xa-be-wasm-scfg-cert-nest (i nr lend st)
+  (if (fx>= i nr) t
+    (let ((st1 (xa-be-wasm-scfg-pop-ends st i)) (e (get lend i)))
+      (cond ((null e) (xa-be-wasm-scfg-cert-nest (fx+ i 1) nr lend st1))
+            ((and (pairp st1) (fx> e (cdr (car st1)))) nil)
+            (t (xa-be-wasm-scfg-cert-nest (fx+ i 1) nr lend (cons (cons i e) st1)))))))
+;; Drop intervals that end before position `i` from the top of `st`.
+(def- xa-be-wasm-scfg-pop-ends (st i) (if (and (pairp st) (fx< (cdr (car st)) i)) (xa-be-wasm-scfg-pop-ends (cdr st) i) st))
 ;; Mark forward targets `j >= min-j` in `blks1` needing a structured `(block` label, skipping inlined diamond joins.
 (def- xa-be-wasm-scfg-mark-vs (vs min-j skip-j (m !map)) -> !map
   (if (null vs) m
@@ -342,31 +295,19 @@
                (r3 (xa-be-wasm-emit-insts im 0 (xa-air-v-ninsts im) mid (put fx "cur-bi" mid) (cdr r2) (xa-obj-wasm-if 64 (car r2))))
                (r4 (xa-be-wasm-scfg-emit-mid-term (xa-air-blk-term bm) mid join (put fx "cur-bi" mid) (cdr r3) (car r3))))
           (cons (xa-obj-wasm-end (car r4)) (cdr r4)))))))
-;; Find largest loop header `h < t` with `t <= lend[h]`, or `-1` if `t` belongs to root scope.
-(def- xa-be-wasm-scfg-owner (t0 hs lend best)
-  (if (null hs) best
-    (let* ((h (car hs)) (e (get lend h)))
-      (xa-be-wasm-scfg-owner t0 (cdr hs) lend (if (and (fx< h t0) (fx<= t0 e) (fx> h best)) h best)))))
-;; Insert integer `x` into descending-sorted list `xs`.
-(def- xa-be-wasm-scfg-ins-desc (x xs acc)
-  (cond ((null xs) (xa-obj-wasm-bs acc (list x)))
-        ((fx> x (car xs)) (xa-obj-wasm-bs acc (cons x xs)))
-        (t (xa-be-wasm-scfg-ins-desc x (cdr xs) (cons (car xs) acc)))))
-;; Group forward target blocks `ts` into `scope-targets[owner]`, sorted descending (largest opened outermost).
-(def- xa-be-wasm-scfg-scope-tgts (ts hs lend m)
-  (if (null ts) m
-    (let* ((t0 (car ts)) (ow (xa-be-wasm-scfg-owner t0 hs lend -1)) (cur (let ((c (get m ow))) (if (null c) nil c))))
-      (xa-be-wasm-scfg-scope-tgts (cdr ts) hs lend (put m ow (xa-be-wasm-scfg-ins-desc t0 cur nil))))))
-;; Mark all non-cold blocks inside any loop `[h, lend[h]]` into `m`.
-(def- xa-be-wasm-scfg-in-loop-range (i e blks1 m)
-  (if (fx> i e) m
-    (xa-be-wasm-scfg-in-loop-range (fx+ i 1) e blks1
-      (if (xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at blks1 i)) "cold") m (put m i t)))))
-;; Build set of non-cold loop blocks across all loop headers `hs`.
-(def- xa-be-wasm-scfg-in-loops (hs lend blks1 m)
-  (if (null hs) m (xa-be-wasm-scfg-in-loops (cdr hs) lend blks1 (xa-be-wasm-scfg-in-loop-range (car hs) (get lend (car hs)) blks1 m))))
-;; Plan reducible structured CFG with optional PGO banded persistent skew min-heap Kahn ordering (retrying stock on cert fail).
-(def xa-be-wasm-scfg-plan-pgo (blks nb has-hnd cand-pgo)
+;; Sweep positions `i..nr-1` with the open loop intervals of a certified order on `st` (as `cert-nest`), giving
+;; `(cons stgts ilb)`. Each label target in `nlbl` joins `stgts[h]` of the innermost loop header `h` before it that
+;; still encloses it (`-1` outside loops), largest first so it opens outermost. `ilb` marks the non-cold loop blocks.
+(def- xa-be-wasm-scfg-scopes (i nr blks1 lend nlbl st stgts ilb)
+  (if (fx>= i nr) (cons stgts ilb)
+    (let* ((st1 (xa-be-wasm-scfg-pop-ends st i)) (ow (if (null st1) -1 (car (car st1)))) (e (get lend i))
+           (st2 (if (null e) st1 (cons (cons i e) st1))))
+      (xa-be-wasm-scfg-scopes (fx+ i 1) nr blks1 lend nlbl st2
+        (if (null (get nlbl i)) stgts (put stgts ow (cons i (get stgts ow))))
+        (if (or (null st2) (xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at blks1 i)) "cold")) ilb (put ilb i t))))))
+;; Certified loop-contiguous order `(list blks1 lend bidx1 succs1 lhs)` or nil, near-linear in blocks and
+;; edges. Optional PGO banded persistent skew min-heap Kahn ordering retries the stock order when it fails.
+(def xa-be-wasm-scfg-order (blks nb has-hnd cand-pgo)
   (if (or has-hnd (fx<= nb 0)) nil
     (let* ((bidx0 (xa-be-wasm-bidx-loop blks 0 nb (map))) (succs0 (xa-be-wasm-scfg-succs blks 0 nb bidx0 (map)))
            (dr (if (and (not (xa-stage0-p)) (xa-dense-alloc-ok-p nb))
@@ -374,30 +315,38 @@
                  (xa-be-wasm-scfg-dfs-m (list (cons 'enter 0)) succs0 (map) nil nil)))
            (rpo (nth 0 dr)) (nr (length rpo))
            (rpo-vec (xa-air-list-to-vec rpo)) (rpos (xa-be-leaf-iv-rpo-pos rpo 0 (map)))
-           (rg (xa-be-wasm-scfg-rgraph rpo 0 rpos succs0 (map) (map))) (idom (xa-be-wasm-scfg-idom-fix nr (cdr rg))))
-      (if (not (xa-be-wasm-scfg-red-p (nth 1 dr) rpos idom)) nil
-        (let* ((sp (xa-be-wasm-scfg-split-edges 0 nr (car rg) idom (map) (map) nil))
-               (loops (if (null (nth 2 sp)) (map) (xa-be-wasm-scfg-build-loops (nth 2 sp) (cdr rg) (map))))
+           (rg (xa-be-wasm-scfg-rgraph rpo 0 rpos succs0 (map) (map)))
+           (dt (if (null (nth 1 dr)) nil (xa-be-wasm-scfg-dt-build 1 nr (cdr rg) (put (map) 0 (vec 0 0 nil nil))))))
+      (if (not (xa-be-wasm-scfg-red-p (nth 1 dr) rpos dt)) nil
+        (let* ((sp (xa-be-wasm-scfg-split-edges 0 nr (car rg) (map) (map) nil))
+               (loops (xa-be-wasm-scfg-latches (nth 2 sp) (map)))
                (hs (if (fx= (map-len loops) 0) nil (map-keys loops)))
-               (parents (xa-be-wasm-scfg-parents 0 nr hs loops (map))) (cold (xa-be-wasm-scfg-cold-map rpo 0 blks (map)))
+               (parents (xa-be-wasm-scfg-forest (fx- nr 1) nr loops (cdr rg) (map) (map))) (cold (xa-be-wasm-scfg-cold-map rpo 0 blks (map)))
+               (mem (if (null cand-pgo) (xa-be-wasm-scfg-members (fx- nr 1) nr t parents cold (nth 0 sp) (map)) nil))
                (kr (if (null cand-pgo)
-                     (xa-be-wasm-scfg-kahn (list -1) (put (map) -1 (list 0)) (nth 1 sp) (nth 0 sp) loops parents cold 0 nil (map) (map))
+                     (xa-be-wasm-scfg-walk (list (cons -1 (get mem -1))) (nth 1 sp) (nth 0 sp) loops mem 0 nil (map) (map))
                      (xa-pgo-wasm-scfg-kahn (list -1) (put (map) -1 (vec (vec 0 1 0 0 0) nil nil)) (nth 1 sp) (nth 0 sp) loops parents cold 0 nil (map) (map) cand-pgo rpo-vec)))
                (ord (nth 0 kr)))
           (if (not (and (fx= (length ord) nr) (pairp ord) (fx= (car ord) 0)))
-            (if (null cand-pgo) nil (xa-be-wasm-scfg-plan-pgo blks nb has-hnd nil))
+            (if (null cand-pgo) nil (xa-be-wasm-scfg-order blks nb has-hnd nil))
             (let* ((blks1 (xa-be-wasm-scfg-reorder-blks ord rpo-vec blks nil))
                    (lend (if (null hs) (map) (xa-be-wasm-scfg-remap-loops hs (nth 1 kr) (nth 2 kr) (map))))
                    (bidx1 (xa-be-wasm-bidx-loop blks1 0 nr (map))) (succs1 (xa-be-wasm-scfg-succs blks1 0 nr bidx1 (map)))
                    (lhs (if (fx= (map-len lend) 0) nil (map-keys lend))))
               (cond
-                ((and (xa-be-wasm-scfg-cert-edges 0 nr succs1 lend) (or (null lhs) (xa-be-wasm-scfg-cert-loops lhs lhs lend)))
-                 (let* ((ilp (xa-be-wasm-scfg-inlif-plan blks1 bidx1 succs1 lend nr)) (nlbl (xa-be-wasm-scfg-need-lbls blks1 succs1 (car ilp) 0 nr (map)))
-                        (stgts (xa-be-wasm-scfg-scope-tgts (map-keys nlbl) lhs lend (map)))
-                        (ilb (if (null lhs) (map) (xa-be-wasm-scfg-in-loops lhs lend blks1 (map)))))
-                   (list blks1 lend nlbl stgts ilb (car ilp) (cdr ilp))))
+                ((and (xa-be-wasm-scfg-cert-edges 0 nr succs1 lend) (or (null lhs) (xa-be-wasm-scfg-cert-nest 0 nr lend nil)))
+                 (list blks1 lend bidx1 succs1 lhs))
                 ((null cand-pgo) nil)
-                (t (xa-be-wasm-scfg-plan-pgo blks nb has-hnd nil))))))))))
+                (t (xa-be-wasm-scfg-order blks nb has-hnd nil))))))))))
+;; Plan reducible structured CFG from the certified order: labels, scope targets, inline diamonds and loop blocks.
+(def xa-be-wasm-scfg-plan-pgo (blks nb has-hnd cand-pgo)
+  (let ((o (xa-be-wasm-scfg-order blks nb has-hnd cand-pgo)))
+    (if (null o) nil
+      (let* ((blks1 (nth 0 o)) (lend (nth 1 o)) (bidx1 (nth 2 o)) (succs1 (nth 3 o)) (nr (xa-air-v-nblks blks1))
+             (ilp (xa-be-wasm-scfg-inlif-plan blks1 bidx1 succs1 lend nr)) (nlbl (xa-be-wasm-scfg-need-lbls blks1 succs1 (car ilp) 0 nr (map)))
+             (sc (if (and (null (nth 4 o)) (fx= (map-len nlbl) 0)) (cons (map) (map))
+                   (xa-be-wasm-scfg-scopes 0 nr blks1 lend nlbl nil (map) (map)))))
+        (list blks1 lend nlbl (car sc) (cdr sc) (car ilp) (cdr ilp))))))
 
 ;; Look up Wasm branch depth of `(cons kind target)` on label stack `lstack`, adding nesting offset `d`.
 (def xa-be-wasm-scfg-depth (kind target d lstack)

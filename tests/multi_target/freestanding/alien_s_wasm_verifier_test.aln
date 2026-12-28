@@ -414,19 +414,22 @@
     (if (not (stringp ld))
       (if (wv-no-skip-p) (error "[FAIL] wasm-ld required under strict mode")
         (progn (print "[SKIP] defined trap handler links: wasm-ld not found") 'skipped))
-      (let ((to (cat dir "/dt_trap.o")) (lo (cat dir "/dt_leaf.o")) (ds (wv-put dir "dt.aln" (wv-dt-src)))
+      (let ((to (cat dir "/dt_trap.o")) (lo (cat dir "/dt_leaf.o")) (l1 (cat dir "/dt_leaf_o1.o")) (ds (wv-put dir "dt.aln" (wv-dt-src)))
             (h (wv-put dir "my_trap.o" (wv-handler-obj 64 64))) (hb (wv-put dir "my_trap_bad.o" (wv-handler-obj 64 48))))
         (wv-ok "7: sym:my_trap committed caller + --verify-ir" "Built"
           (list alien "--alien-s" "--target" "wasm32-none" "-O2" "--trap-mode" "sym:my_trap" "--file" ts "--out-obj" to "--verify-ir"))
         (wv-ok "7: sym:my_trap leaf and ancestor callers + --verify-ir" "Built"
           (list alien "--alien-s" "--target" "wasm32-none" "-O2" "--trap-mode" "sym:my_trap" "--file" ds "--out-obj" lo "--verify-ir"))
-        (wv-test-def-trap-links irv dir ld to lo h hb)
+        (wv-ok "7: sym:my_trap inline-trap leaf caller (-O1) + --verify-ir" "Built"
+          (list alien "--alien-s" "--target" "wasm32-none" "-O1" "--trap-mode" "sym:my_trap" "--file" ds "--out-obj" l1 "--verify-ir"))
+        (wv-test-def-trap-links irv dir ld to lo l1 h hb)
         'ok))))
 
-;; Link and audit the defined-handler scenarios of `wv-test-def-trap`.
-(def- wv-test-def-trap-links ((irv str) (dir str) (ld str) (to str) (lo str) (h str) (hb str)) -> any (!io !fs !exec)
+;; Link and audit the defined-handler scenarios of `wv-test-def-trap`. The returning-handler mutant patches the `-O1`
+;; leaf `l1`, whose trap stays inside its bounds-check `if` instead of moving to the shared exit.
+(def- wv-test-def-trap-links ((irv str) (dir str) (ld str) (to str) (lo str) (l1 str) (h str) (hb str)) -> any (!io !fs !exec)
   (let ((la (cat dir "/dt_com.wasm")) (lb (cat dir "/dt_leaf.wasm")) (lc (cat dir "/dt_anc.wasm")) (lm (cat dir "/dt_bad.wasm"))
-        (ma (cat dir "/dt_com_norestore.wasm")) (mb (cat dir "/dt_leaf_returns.wasm")) (ex "exceeds --max-stack-bytes "))
+        (ma (cat dir "/dt_com_norestore.wasm")) (li (cat dir "/dt_leaf_o1.wasm")) (mb (cat dir "/dt_leaf_returns.wasm")) (ex "exceeds --max-stack-bytes "))
     (wv-ok "7: wasm-ld links k_trap against the defined my_trap" "" (list ld "--no-entry" "--export=k_trap" "-o" la to h))
     (wv-ok "7: committed caller (48 B) + defined handler passes" "frames(commit/leaf)=2/0" (wv-vargs irv la nil))
     (wv-ok "7: committed caller + handler within 112 B" "shadow-stack<=112B" (wv-vargs irv la (list "--max-stack-bytes" "112")))
@@ -438,7 +441,9 @@
     (wv-ok "7: wasm-ld links k_anc -> k_leaf against the defined my_trap" "" (list ld "--no-entry" "--export=k_anc" "-o" lc lo h))
     (wv-ok "7: ancestor (32 B) -> leaf caller -> handler within 128 B" "shadow-stack<=128B" (wv-vargs irv lc (list "--max-stack-bytes" "128")))
     (wv-fail "7: ancestor -> leaf caller -> handler over 127 B" (cat ex "127") (wv-vargs irv lc (list "--max-stack-bytes" "127")))
-    (let ((fa (wv-strip-restore (read-file la))) (bb (read-file lb)))
+    (wv-ok "7: wasm-ld links the -O1 k_leaf against the defined my_trap" "" (list ld "--no-entry" "--export=k_leaf" "-o" li l1 h))
+    (wv-ok "7: -O1 uncommitted leaf caller + defined handler passes" "frames(commit/leaf)=1/1" (wv-vargs irv li nil))
+    (let ((fa (wv-strip-restore (read-file la))) (bb (read-file li)))
       (wv-check "7: located the restore before the handler call" (fx> (len fa) 0))
       (write-file ma fa)
       (wv-fail "7: handler call without the restore is rejected" "traps inside the committed stack frame without restoring" (wv-vargs irv ma nil))

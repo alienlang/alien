@@ -857,6 +857,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   they live instead of packing copies in C. C keeps files, allocation, threads, handles and driver calls. A
   parent-digest test covers damaged and truncated indexes, failing allocations and I/O, and a failing mock
   CUDA driver, with no change to file images, errors or driver call order, apart from ANN_SAVE on a damaged HNSW index, which now reports an error instead of writing from bad levels.
+- Freestanding Wasm32 at `-O2` and `-Os` emits structured control flow for more Typed Alien-S loops, shares repeated
+  trap epilogues, and forwards adjacent local writes and reads. The Wasm32 structured control-flow planner now
+  takes near-linear time on nested and sequential loops and on deep joins, which a metered step count enforces. The
+  Node regression suite checks seven leaf modules at both levels for Code section size bounds, which do not depend on
+  the `wasm-ld` version, exact results, and traps.
 - **Hopper `sm_90a` WGMMA grouped GEMM serpentine swizzle, TMA L2 hints, FA3 hoist, and FP8 autotune:**
   Added serpentine (zigzag) `GROUP_M=16` N-tile swizzle, TMA `.L2::cache_hint` (`evict_last` for A,
   `evict_normal` for B via `wgmma_isa/tma-l2`), fast shift/mask decoding for `gmr in {8, 16}`, and
