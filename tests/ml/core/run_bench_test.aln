@@ -144,14 +144,15 @@
     (expect-truncated-infer dir runner env-skip opts "\"tokens\":12" "\"tokens_x\":12" "speculative_decode.tokens")
     t))
 
-;; Exercises the canonical bench/ml/results.json docs-updater hook inside an isolated fake checkout.
+;; Exercises the canonical bench/ml/results/cpu/results.json docs-updater hook inside an isolated fake checkout.
 (def- test-docs-updater-hook ((repo str) (dir str) (json str) (stage str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((fake-repo (sh/path-join dir "fake-repo"))
          (fake-ml (sh/path-join fake-repo "bench/ml"))
          (fake-scripts (sh/path-join fake-repo "tools/scripts"))
          (fake-runner (sh/path-join fake-ml "run_bench.aln"))
          (fake-updater (sh/path-join fake-scripts "update-bench-docs.aln"))
-         (fake-results (sh/path-join fake-ml "results.json"))
+         (fake-results-dir (sh/path-join fake-ml "results/cpu"))
+         (fake-results (sh/path-join fake-results-dir "results.json"))
          (stamp (sh/path-join dir "updater-stamp.txt"))
          (cur-path (sh/getenv-or "PATH" ""))
          (repo-build (sh/path-join repo "build"))
@@ -163,7 +164,7 @@
                      "--backend" "auto" "--iters" "1" "--warmup" "0" "--threads" "3"
                      "--alien-json" "./fake-al.json" "--pytorch-json" "./fake-pt.json"
                      "--out-json" fake-results)))
-    (if (not (and (sh/mkdir-p fake-ml)
+    (if (not (and (sh/mkdir-p fake-results-dir)
                   (sh/mkdir-p fake-scripts)
                   (sh/mkdir-p (sh/path-join fake-ml "standalone"))
                   (sh/write-atomic (sh/path-join fake-ml "standalone/bench_ml.aln") "marker" 384)
@@ -187,7 +188,7 @@
                          "    rc))\n") 493)))
       (error "benchmark CLI: could not install isolated fake-repo docs updater fixture")
       nil)
-    ;; UPDATE_BENCH_DOCS=0 skips updater even when writing canonical bench/ml/results.json.
+    ;; UPDATE_BENCH_DOCS=0 skips updater even when writing canonical bench/ml/results/cpu/results.json.
     (expect (invoke dir fake-runner (cons (cons "UPDATE_BENCH_DOCS" "0") base-env) opts)
       0 "skipped via UPDATE_BENCH_DOCS=0")
     (if (sh/exists-p stamp)

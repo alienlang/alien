@@ -453,7 +453,7 @@
   (let* ((snap-def (sh/path-join fx-dir "snap_deflate.aln"))
          (snap-jsn (sh/path-join fx-dir "snap_results.json"))
          (_ (write-file snap-def (read-file "lib/compressors_mods/deflate.aln")))
-         (_ (write-file snap-jsn (read-file "bench/ml/results.json")))
+         (_ (write-file snap-jsn (read-file "bench/ml/results/cpu/results.json")))
          (wls (list
                 (list "idat/photo1080_rgb8" "png-idat" (sh/path-join fx-dir "photo1080_rgb8.png") "5" "" "0")
                 (list "idat/sticker1024_rgba8" "png-idat" (sh/path-join fx-dir "sticker1024_rgba8.png") "5" "" "0")

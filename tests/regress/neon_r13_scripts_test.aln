@@ -1009,12 +1009,12 @@
     (r13-assert-res
       (r13-sh
         (cat "set -eu; root=$1; dst=$2; mkdir -p \"$dst/lib\" \"$dst/docs/assets/bench/touch\" \"$dst/bench/verify\" "
-             "\"$dst/bench/acr/conc_bench\" \"$dst/bench/ml/results\" \"$dst/bench/db\" \"$dst/bench/web/techempower\" "
+             "\"$dst/bench/acr/conc_bench\" \"$dst/bench/ml/results/cpu\" \"$dst/bench/db\" \"$dst/bench/web/techempower\" "
              "\"$dst/bench/web/mvc\" \"$dst/bench/dw\" \"$dst/bench/alien_os/results\" \"$dst/bench/crypto\" \"$dst/bench/touch\"; "
              "for l in json.aln sjson.aln json_scan.aln sh.aln str.aln result.aln internal_util.aln; do cp \"$root/lib/$l\" \"$dst/lib/\"; done; "
              "ln -s \"$root/build\" \"$dst/build\"; "
              "for f in bench/results.json bench/gen_stdlib_verif_charts.aln bench/stdlib_summary.json "
-             "bench/verify/verif_results.json bench/acr/conc_bench/results.json bench/ml/results.json "
+             "bench/verify/verif_results.json bench/acr/conc_bench/results.json bench/ml/results/cpu/results.json "
              "bench/ml/results/results_a100_infer.json bench/ml/results/results_a100_multigpu.json "
              "bench/db/results.json bench/web/results.json bench/web/techempower/results.json "
              "bench/web/mvc/results.json bench/dw/results.json bench/alien_os/results/results.json "

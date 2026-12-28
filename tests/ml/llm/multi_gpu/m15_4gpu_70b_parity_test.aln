@@ -8,7 +8,7 @@
 ;;;      TP AllReduce + LM head on last token, verifying finite outputs
 ;;;   3. AllReduce correctness: sum-reduce over 4 ranks matches expected (all elements)
 ;;;   4. active_handles == 0 at exit (zero leak)
-;;;   5. results_4gpu_70b_oss.json consistency check (when file exists)
+;;;   5. Scorecard consistency check (when the file exists)
 ;;;
 ;;; Requires 4 CUDA GPUs. Prints [SKIP] and exits 0 on fewer GPUs.
 
@@ -146,7 +146,7 @@
 
 ;; Checks that the results JSON has expected fields when it exists.
 (def- test-json! () -> bool (!io !fs-ro !exec !try)
-  (let ((path "bench/ml/results_4gpu_70b_oss.json"))
+  (let ((path "bench/ml/results/a100/results_4gpu_70b_oss.json"))
     (if (not (sh/exists-p path))
       (progn (print-err "  [SKIP] results JSON not found") t)
       (let ((content (sh/read-file-or path "")))

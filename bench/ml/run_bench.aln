@@ -662,10 +662,10 @@
                        nil)))
         (if (not (null in-path)) in-path (sh/which "alien-run"))))))
 
-;; Auto-invokes tools/scripts/update-bench-docs.aln after writing the canonical bench/ml/results.json, unless disabled.
+;; Auto-invokes tools/scripts/update-bench-docs.aln after writing the canonical bench/ml/results/cpu/results.json, unless disabled.
 (def- maybe-update-bench-docs ((repo-dir str) (out-json str)) -> i64 (!io !fs-ro !exec)
   (let* ((upd-env (sh/getenv-or "UPDATE_BENCH_DOCS" "1"))
-         (default-out (sh/path-join repo-dir "bench/ml/results.json"))
+         (default-out (sh/path-join repo-dir "bench/ml/results/cpu/results.json"))
          (out-canon (canonical-path out-json))
          (default-canon (canonical-path default-out))
          (aln-script (sh/path-join repo-dir "tools/scripts/update-bench-docs.aln")))

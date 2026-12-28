@@ -493,9 +493,9 @@
                (if (null xs) t (progn (lp lp (car xs) ps) (self self (cdr xs)))))))
     (lm lm ms)))
 
-;; Verifies canonical bench/ml/results_h100_oss_frameworks.json integrity, live PTX SHA-256 tie-back, and live source_tree_sha256 tie-back.
+;; Verifies canonical bench/ml/results/h100/results_h100_oss_frameworks.json integrity, live PTX SHA-256 tie-back, and live source_tree_sha256 tie-back.
 (def- test-canonical-results! ((ptx-shas (list str))) -> bool (!io !fs-ro !try)
-  (let* ((r (sj/decode (read-file "bench/ml/results_h100_oss_frameworks.json")))
+  (let* ((r (sj/decode (read-file "bench/ml/results/h100/results_h100_oss_frameworks.json")))
          (_ok (assert! (eq (car r) 'ok) "results_h100_oss_frameworks.json invalid JSON"))
          (j (cdr r))
          (sv (sj/jget-int j "schema_version" 0))
@@ -909,7 +909,7 @@
          (_c (src/copy-sources! root (core-source-paths)))
          ;; The collector also looks up base_commit, so the scratch tree borrows the history of this checkout.
          (_l (write-file (cat root "/.git") (cat "gitdir: " (at gd 1))))
-         (doc (cdr (sj/decode (read-file "bench/ml/results_h100_oss_frameworks.json"))))
+         (doc (cdr (sj/decode (read-file "bench/ml/results/h100/results_h100_oss_frameworks.json"))))
          (recorded (sj/jget-str (get doc "provenance") "source_tree_sha256" ""))
          (text (src/live-bytes! root key))
          (sts (src/tamper-states root key)))

@@ -6,7 +6,7 @@
 ;;;   - ml-recsys-{1..4} (8, 386x416) from bench/ml/results/results_a100_recsys.json
 ;;;   - ml-tabular-{1..2} (4, 386x330) from bench/ml/results/results_a100_tabular.json
 ;;;   - ml-tabular-{3..4} (4, 386x330) from bench/ml/results/results_a100_recsys_cross.json
-;;;   - ml-tabular-{5..6} (4, 386x330) from bench/ml/results_a100_gbdt_oblivious.json
+;;;   - ml-tabular-{5..6} (4, 386x330) from bench/ml/results/a100/results_a100_gbdt_oblivious.json
 ;;;   - ml-tabular-{7..8} (4, 386x330) from bench/ml/results/results_a100_gbdt_hist_leafwise.json
 ;;;   - ml-tabular-{9..10} (4, 386x330) from bench/ml/results/results_a100_gbdt_multitask.json
 ;;;   - ml-recsys-loss-{1..2} (4, 386x330) from bench/ml/results/results_a100_recsys_loss.json
@@ -347,7 +347,7 @@
                         (vec "bfm_f32_b4096_d1024_r128_train" "BFM FP32 Train")))
            (lambda (a b) (append (bresp/emit-pair bdir "ml-tabular-3" a)
                                  (bresp/emit-pair bdir "ml-tabular-4" b))))
-      (vec "bench/ml/results_a100_gbdt_oblivious.json" cg28
+      (vec "bench/ml/results/a100/results_a100_gbdt_oblivious.json" cg28
            (vec "ml-tabular-5" "A100-40GB: GBDT Train (ms)"
                 "Alien-ML 1-CUDA-Graph depth-6 oblivious GBDT training vs @CG@."
                 sub5m "ms" "alien_us" "pt_cudagraph_us" "pt_eager_us" 1000.0

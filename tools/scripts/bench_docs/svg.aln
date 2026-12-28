@@ -2684,14 +2684,16 @@
                            (list (if (not (null threads)) (cat (str threads) "T") nil)
                                  (if (not (null iters)) (cat "med/" (str iters)) nil)
                                  (if zero-leaks "0 leaks" nil))))
-             (foot-txt (if (null foot-parts)
-                         "bench/ml/results.json"
-                         (cat "bench/ml/results.json" mdot-sep (string-join foot-parts mdot-sep))))
              (foot-y (f64+ (car bstep) 10.0))
-             (body-rev (cons (svg-elem "text" (("x" "16.0") ("y" (fmt1 foot-y)) ("font-size" "13.0")
-                                               ("fill" (text-muted))) (xesc foot-txt))
-                             (cdr bstep)))
-             (h (f64->int (f64-ceil (f64+ foot-y 16.0))))
+             (source-rev (cons (svg-elem "text" (("x" "16.0") ("y" (fmt1 foot-y)) ("font-size" "13.0")
+                                                 ("fill" (text-muted))) "bench/ml/results/cpu/results.json")
+                               (cdr bstep)))
+             (last-y (if (null foot-parts) foot-y (f64+ foot-y 16.0)))
+             (body-rev (if (null foot-parts) source-rev
+                         (cons (svg-elem "text" (("x" "16.0") ("y" (fmt1 last-y)) ("font-size" "13.0")
+                                                 ("fill" (text-muted))) (xesc (string-join foot-parts mdot-sep)))
+                               source-rev)))
+             (h (f64->int (f64-ceil (f64+ last-y 16.0))))
              (head-rev (svg-header-rev 386 h
                          "Alien-ML vs. PyTorch (CPU)"
                          "Single-panel mobile-first linear-scale benchmark comparing Alien-ML against PyTorch on core op and training latency, with graph compile speedup callout.")))
@@ -2756,7 +2758,7 @@
                    m-fp32 m-q8 m-vnni m-q4 b-fp32 b-q8 b-vnni b-q4
                    rc-cold rc-warm fk-indep fk-fork acc4))
            (foot (svg-elem "text" (("x" "22") ("y" "376.0") ("font-size" "9.8") ("fill" (text-muted)))
-                   "Source: bench/ml/results.json"
+                   "Source: bench/ml/results/cpu/results.json"
                    (if exact-parity (cat mdot-sep "Exact speculative-decode parity verified (single-trial)") "")
                    (if zero-leaks (cat mdot-sep "0 leaked handles") ""))))
       (svg-finish (cons foot acc5)))))

@@ -1820,7 +1820,7 @@
 
   ;; Builds the optional Markdown metadata footer lines for ML_BENCH_TABLE (one metric per line).
   (def- build-ml-table-footer (cpu threads iters fork-n commit inf-peak zero-leaks)
-    (let* ((d3 (if (fx> (len commit) 0) (list "provenance in `bench/ml/results.json`") nil))
+    (let* ((d3 (if (fx> (len commit) 0) (list "provenance in `bench/ml/results/cpu/results.json`") nil))
            (tc (ml-inf-trial-clause iters fork-n))
            (d2 (if (not (null tc)) (cons tc d3) d3))
            (d1 (if (not (null threads)) (cons (cat "`" (str threads) "` threads") d2) d2))
