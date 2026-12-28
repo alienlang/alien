@@ -1,0 +1,19 @@
+;;; Minimal release caller: exercise the AOT runtime wrapper, not its leaf directly.
+(import touch_abi :only (abi-size abi-const))
+
+(extern-c calloc "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c free "free" ((p c-ptr)) -> void)
+(extern-c i59-op "am_rt_i59_op" ((ctx c-ptr) (op u32) (a i64) (b i64) (err c-ptr)) -> u64)
+
+;; Use raw tagged fixnums: -8, 40 and 0 are the ABI words for -1, 5 and 0.
+(def main () -> i64 !ffi
+  (let ((ctx (calloc 1 (abi-size "AmExecCtx"))) (err (calloc 1 4)))
+    (let ((rc (cond
+                ((or (= ctx 0) (= err 0)) 1)
+                ((or (not (u64= (i59-op ctx 7 -8 0 err) -8)) (not (= (ffi-read-i32 err 0) 0))) 2)
+                ((or (not (u64= (i59-op ctx 18 40 0 err) (abi-const "AM_NIL")))
+                     (not (= (ffi-read-i32 err 0) (abi-const "AM_ERR_INVALID")))) 3)
+                (t 0))))
+      (free ctx)
+      (free err)
+      rc)))

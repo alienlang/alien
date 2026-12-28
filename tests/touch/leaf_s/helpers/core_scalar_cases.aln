@@ -1,0 +1,236 @@
+;;; Host calls to the linked Touch core, AOT, and reload objects.
+
+(import touch_ffi_core :as fc)
+(import touch_abi :only (abi-field abi-off abi-size))
+(import core_schema_cases :as schema)
+
+(extern-c rd-le "am_core_s_rd_le" ((p c-ptr) (o i64) (w i64)) -> i64)
+(extern-c wr-le "am_core_s_wr_le" ((p c-ptr) (o i64) (x i64) (w i64)) -> i64)
+(extern-c utf8 "am_core_s_utf8_at" ((p c-ptr) (o i64) (n i64)) -> i64)
+(extern-c prop "am_core_s_prop_i32_valid" ((p i64) (v i64)) -> i64)
+(extern-c next-op "am_core_s_ambp_next_op" ((p c-ptr) (n i64) (profile i64) (pos c-ptr) (out c-ptr)) -> i64)
+(extern-c wire "am_core_s_wire_op" ((p c-ptr) (n i64) (mode i64) (meta c-ptr) (payload c-ptr) (size i64)) -> i64)
+(extern-c auth-init "am_reload_auth_init" ((a c-ptr) (key c-ptr)) -> void)
+(extern-c challenge "am_reload_challenge" ((a c-ptr) (nonce c-ptr)) -> void)
+(extern-c request "am_reload_s_request" ((p c-ptr) (n i64) (exact i64) (seq c-ptr)) -> i64)
+(extern-c mac-prefix "am_reload_s_mac_prefix" ((msg c-ptr) (n i64) (host c-ptr) (hn i64)
+  (client c-ptr) (cn i64) (seq i64) (word i64) (reply i64)) -> i64)
+(extern-c auth "am_reload_s_auth" ((p c-ptr) (n i64) (mac c-ptr) (mn i64) (seq i64) (last c-ptr)) -> i64)
+(extern-c i59-op "am_core_s_i59_op" ((op i64) (a u64) (b u64) (c u64) (out c-ptr)) -> i64)
+(extern-c sticky "am_prim_sticky_header" ((p c-ptr) (n u64) (y i64) (out c-ptr)) -> i64)
+(extern-c state-kind "am_prim_state_kind" ((state i64)) -> i64)
+(extern-c state-offset "am_prim_state_offset" ((state i64)) -> i64)
+(extern-c vp "am_core_s_vp_admit" ((env c-ptr) (es i64) (v c-ptr) (vs i64) (r c-ptr) (rs i64) (tree i64)) -> i64)
+(extern-c anchor "am_prim_sheet_anchor" ((detent i64) (h i64) (kb i64) (peek i64) (low i64)) -> i64)
+
+;; Distinguish a failed check from an argument or link error.
+(def- expect ((actual int) (want int) (what str)) -> bool !io
+  (if (= actual want) t
+    (let ((msg (cat what ": expected " (str want) ", got " (str actual))))
+      (print-err msg) (error msg))))
+
+;; Apply every row in source order, even when the previous return value is false.
+(def- (each a) ((rows (list a)) (f (fn (a) i64 (!io !ffi)))) -> i64 (!io !ffi)
+  (if (null rows) 0 (progn (f (car rows)) (each (cdr rows) f))))
+
+;; Bind a typed row for an effectful test body.
+(defmacro rows! (binding rows &rest body)
+  `(each ,rows (lambda (,binding) -> i64 ,@body 0)))
+
+;; Initialize consecutive C int64_t words without using the leaf under test.
+(def- words! ((p int) (off i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) off
+    (progn (ffi-write-i64 p off (car xs)) (words! p (+ off 8) (cdr xs)))))
+
+;; Write a contiguous fixture at the given byte offset.
+(def- bytes! ((p int) (off i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) off
+    (progn (fc/wr-u8! p off (car xs)) (bytes! p (+ off 1) (cdr xs)))))
+
+;; Run one UTF-8 sample in an exact-size heap block so a 1-byte overread fails Memcheck/ASan.
+(def- check-utf8-exact! ((xs (list i64)) (off i64) (slen i64) (want i64) (what str)) -> i64 (!io !ffi)
+  (let* ((sz (len xs)) (u (fc/xalloc (if (= sz 0) 1 sz))))
+    (bytes! u 0 xs)
+    (expect (utf8 u off slen) want what)
+    (fc/xfree u)
+    0))
+
+;; Keep little-endian overflow, malformed UTF-8, and signed property edges explicit.
+(def- scalar ((b int)) -> i64 (!io !ffi)
+  (rows! (row (tuple int i64 i64)) (list (vec 0 0 4) (vec b -1 4) (vec b 0 3))
+    (expect (rd-le (at row 0) (at row 1) (at row 2)) 0 "read guard"))
+  (rows! (row (tuple int i64 i64)) (list (vec 0 0 4) (vec b -1 4) (vec b 0 5))
+    (expect (wr-le (at row 0) (at row 1) 1 (at row 2)) -1 "write guard"))
+  (rows! (row (tuple i64 i64 i64)) (list (vec 0 2 4660) (vec 2 4 3735928559) (vec 6 8 -81985529216486896))
+    (expect (wr-le b (at row 0) (at row 2) (at row 1)) 0 "write width")
+    (expect (rd-le b (at row 0) (at row 1)) (at row 2) "read width"))
+  (rows! (row (tuple int i64 i64 i64)) (list (vec 0 0 0 1) (vec 0 0 1 0) (vec b -1 0 0) (vec b 0 -1 0))
+    (expect (utf8 (at row 0) (at row 1) (at row 2)) (at row 3) "UTF-8 guard"))
+  (check-utf8-exact! '(97 0 195 169 226 130 172 240 159 152 128) 0 11 1 "valid UTF-8")
+  (check-utf8-exact! '(0 0 195 169) 2 2 1 "nonzero offset")
+  (check-utf8-exact! '(195 169) 0 2 1 "valid 2-byte UTF-8")
+  (check-utf8-exact! '(226 130 172) 0 3 1 "valid 3-byte UTF-8")
+  (check-utf8-exact! '(240 159 152 128) 0 4 1 "valid 4-byte UTF-8")
+  (check-utf8-exact! '(240 159 152) 0 3 0 "truncated scalar")
+  (rows! (row (list i64)) '((192 128) (224 128 128) (237 160 128) (244 144 128 128))
+    (check-utf8-exact! row 0 (len row) 0 "invalid scalar"))
+  (rows! (row (list i64)) '((0 0 0) (33 0 0) (3 15 0) (3 16 1) (3 4096 1) (3 4097 0)
+                            (26 -5760 1) (26 5761 0) (1 -2147483648 1) (1 2147483648 0))
+    (expect (prop (nth 0 row) (nth 1 row)) (nth 2 row) "property i32"))
+  0)
+
+;; Check cursor rollback and the active fields after dispatch through the real leaf.
+(def- parse! ((b int) (n i64) (profile i64) (p int) (op int) (rc i64) (end i64)) -> bool (!io !ffi)
+  (ffi-write-i64 p 0 0)
+  (expect (next-op b n profile p op) rc "AMBP code")
+  (expect (fc/rd-i64 p 0) end "AMBP cursor"))
+
+;; Check the profile gate, duplicate roots, bad UTF-8, and list-window wire fields.
+(def- ambp ((b int) (pos int) (op int)) -> i64 (!io !ffi)
+  (rows! (row (tuple int i64 int int)) (list (vec 0 0 pos op) (vec b 3 pos op) (vec b 0 0 op) (vec b 0 pos 0))
+    (expect (next-op (at row 0) 10 (at row 1) (at row 2) (at row 3)) -1 "AMBP guard"))
+  (bytes! b 0 '(1 7 0 0 0 12))
+  (parse! b 6 0 pos op -1 0) (parse! b 6 2 pos op 0 6)
+  (expect (fc/rd-u32 op 4) 7 "create node id") (expect (fc/rd-u32 op 8) 12 "create kind")
+  (bytes! b 0 '(3 2 1 0 0 0 10 0 0 0 1 2 0 79 75 2 0 0 0 10 0 0 0 2 0 0))
+  (parse! b 26 2 pos op -1 0)
+  (fc/wr-u8! b 19 11) (fc/wr-u8! b 13 255) (parse! b 26 2 pos op -24 0)
+  (fc/wr-u8! b 13 79) (parse! b 26 2 pos op 0 26) (expect (fc/rd-u32 op 8) 2 "stack count")
+  (fc/c-memset b 0 128) (fc/wr-u8! b 0 13)
+  (rows! (row (list i64)) '((1 5) (5 9) (9 100) (13 10) (17 20) (21 320) (49 1) (53 2))
+    (fc/wr-u32! b (nth 0 row) (nth 1 row)))
+  (ffi-write-i64 b 25 32000) (ffi-write-i64 b 33 3200) (ffi-write-i64 b 41 1000)
+  (parse! b 57 2 pos op 0 57)
+  (expect (fc/rd-i64 op 88) 32000 "list content height") (expect (fc/rd-i64 op 96) 3200 "list origin")
+  (ffi-write-i64 b 25 31999) (parse! b 57 2 pos op -1 0)
+  0)
+
+;; Exercise each wire mode, including SIZE_MAX via the public C wrappers.
+(def- wire-cases ((b int) (m int) (payload int)) -> i64 (!io !ffi)
+  (words! m 0 '(1 2 3 4 500 -1 2 3 4 5))
+  (bytes! payload 0 '(120 121 122))
+  (expect (wire 0 64 0 m 0 0) -1 "wire NULL") (expect (wire b 19 0 m 0 0) -1 "short AMEV")
+  (expect (wire b 64 0 m 0 0) 20 "AMEV length")
+  (expect (fc/rd-u32 b 0) 1447382337 "AMEV magic") (expect (fc/rd-u32 b 16) 4 "AMEV count")
+  (expect (wire b 64 1 m 0 3) -1 "absent payload") (expect (wire b 64 1 m payload 3) 47 "AMEV record length")
+  (expect (fc/rd-u8 b 44) 120 "first payload byte") (expect (fc/rd-u8 b 46) 122 "last payload byte")
+  (expect (wire b 24 3 m 0 0) 24 "AMMR length") (expect (fc/rd-u32 b 0) 1380797761 "AMMR magic")
+  (bytes! b 0 '(65 77 69 70 1 0 0 0 9 0 0 0 1 0 0 0 1 0 0 0 2 0 2 0 97 98))
+  (expect (wire b 26 2 m 0 0) 0 "AMEF valid")
+  (expect (fc/rd-i64 m 0) 9 "AMEF epoch") (expect (fc/rd-i64 m 8) 1 "AMEF count")
+  (expect (wire b 27 2 m 0 0) -1 "AMEF trailing byte")
+  (expect (fc/c-am-amev-wr-hdr b 18446744073709551615 1 2 3 4) 20 "AMEV SIZE_MAX")
+  (expect (fc/c-am-ammr-wr-hdr b 18446744073709551615 1 99 2 3) 24 "AMMR SIZE_MAX")
+  (bytes! b 0 '(65 77 69 70 1 0 0 0 77 0 0 0 44 1 0 0))
+  (expect (fc/c-am-amef-parse-hdr b 16 m (fc/ptr-add m 4)) -1 "AMEF excessive count")
+  (expect (fc/rd-u32 m 0) 77 "AMEF refused epoch") (expect (fc/rd-u32 m 4) 300 "AMEF refused count")
+  0)
+
+;; Preserve tagged-word ABI, exact error order, shifts and the three operands of clamp.
+(def- mobile-int ((out int)) -> i64 (!io !ffi)
+  (expect (i59-op 0 8 16 0 0) -1 "NULL i59 result")
+  (expect (i59-op 0 1 8 0 out) -1 "noninteger i59 operand")
+  (rows! (row (list i64)) '((0 288230376151711743 1 0 -2 0) (2 -536870912 -536870912 0 -2 0)
+                 (2 -536870912 536870912 0 0 -288230376151711744) (3 -288230376151711744 -1 0 -2 0)
+                 (4 -288230376151711744 -1 0 0 0) (3 -17 5 0 0 -3) (4 -17 5 0 0 -2) (3 1 0 0 -3 0)
+                 (5 1 59 0 -4 0) (6 -5 1 0 0 -3) (7 -1 0 0 0 -1) (7 -1 1 0 0 288230376151711743)
+                 (17 -288230376151711744 0 0 -2 0) (18 50 10 20 0 20) (18 50 30 20 -1 0))
+    (let ((rc (nth 4 row)))
+      (expect (i59-op (nth 0 row) (fc/val-from-i59 (nth 1 row)) (fc/val-from-i59 (nth 2 row))
+                       (fc/val-from-i59 (nth 3 row)) out) rc "i59 operation")
+      (if (= rc 0) (expect (fc/val-to-i59 (fc/rd-u64 out 0)) (nth 5 row) "i59 value"))))
+  0)
+
+;; Exercise admission in the C caller and on short or null slices at the linked ABI.
+(def- viewport ((rec int) (app int)) -> i64 (!io !ffi)
+  (let* ((e (fc/ptr-add app (abi-off "AmApp" "turn.measure_env_gen"))) (save (fc/xalloc (abi-size "AmTurn")))
+         (turn (fc/ptr-add app (abi-off "AmApp" "turn"))))
+    (fc/wr-u8! rec 0 1) (ffi-write-i64 rec 16 16) (ffi-write-i64 rec 24 7) (fc/wr-u32! rec 52 5)
+    (fc/wr-u32! e 0 4) (fc/wr-u32! e 20 16) (fc/wr-i32! e 24 -1) (fc/wr-i32! e 32 -2147483648)
+    (expect (fc/c-am-viewport-admit app rec) 0 "viewport admission")
+    (expect (fc/rd-i32 e 4) 7 "viewport width") (expect (fc/rd-u32 e 0) 5 "viewport generation")
+    (expect (fc/rd-i32 e 24) -1 "untouched inset") (expect (fc/rd-i32 e 32) -2147483648 "untouched keyboard")
+    (expect (abi-field "AmApp" "turn.fast_scroll_state" app) 1 "fast scroll invalidation")
+    (fc/c-memcpy save turn (abi-size "AmTurn"))
+    (rows! (row (tuple int i64 int i64 int i64))
+      (list (vec 0 36 rec 64 0 0) (vec e 36 0 64 0 0) (vec e 35 rec 64 0 0)
+            (vec e -1 rec 64 0 0) (vec e 36 rec 55 0 0) (vec e 36 rec -1 0 0)
+            (vec e 36 rec 64 rec 55) (vec e 36 rec 64 rec -1))
+      (expect (vp (at row 0) (at row 1) (at row 2) (at row 3) (at row 4) (at row 5) 0) -1 "viewport guard"))
+    (expect (fc/c-memcmp save turn (abi-size "AmTurn")) 0 "viewport preserved on refusal")
+    (expect (vp e 36 rec 56 rec 56 0) 0 "minimum viewport slices")
+    (fc/xfree save)))
+
+;; Sticky pin positions in an exact 72-byte block (so `<= lo n` faults) and sheet detent bounds.
+(def- gestures ((out int)) -> i64 (!io !ffi)
+  (let ((secs (fc/xalloc 72)))
+    (words! secs 0 '(10 0 40 20 100 30 30 200 50))
+    (ffi-write-i64 out 0 0)
+    (expect (sticky 0 1 0 out) 0 "NULL sections") (expect (sticky secs 3 -1 out) 0 "negative scroll")
+    (expect (sticky secs 3 0 0) 0 "NULL pin")
+    (expect (sticky secs 18446744073709551615 80 out) 0 "SIZE_MAX sections")
+    (expect (sticky secs 9223372036854775808 80 out) 0 "high-bit section count")
+    (expect (fc/rd-i64 out 0) 0 "unchanged pin")
+    (rows! (row (list i64)) '((80 10 -20) (210 30 0))
+      (expect (sticky secs 3 (nth 0 row) out) 1 "sticky selected")
+      (expect (fc/rd-i64 out 0) (nth 1 row) "sticky id") (expect (fc/rd-i64 out 8) (nth 2 row) "sticky offset"))
+    (fc/xfree secs))
+  (rows! (row (list i64)) '((0 5400) (1 3500) (2 400) (-1 10000) (3 10000) (8 10000) (9 10000) (10 10000)
+                            (-8 10000) (-7 10000) (-6 10000))
+    (expect (anchor (nth 0 row) 10000 3000 1600 400) (nth 1 row) "sheet detent"))
+  (expect (anchor -9223372036854775808 10000 3000 1600 400) 10000 "INT64_MIN detent")
+  (expect (anchor 9223372036854775807 10000 3000 1600 400) 10000 "INT64_MAX detent")
+  (expect (state-kind -13) 3 "packed state kind")
+  (expect (state-offset -13) -1 "negative state offset rounds toward zero")
+  (expect (state-offset 8195) 1024 "packed state offset")
+  (expect (state-offset -9223372036854775808) -1152921504606846976 "INT64_MIN offset")
+  0)
+
+;; Assert every byte in `[off, end)` is zero (catches skipped auth-record zeroing on init).
+(def- expect-zero-range ((p int) (off i64) (end i64) (what str)) -> i64 (!io !ffi)
+  (if (>= off end) 0
+    (progn (expect (fc/rd-u8 p off) 0 what) (expect-zero-range p (+ off 1) end what))))
+
+;; Use distinguishable bytes in each contiguous input to the reload ABI.
+(def- ascending! ((p int) (base i64) (n i64)) -> i64 !ffi
+  (if (= n 0) 0
+    (let ((i (- n 1))) (fc/wr-u8! p i (+ base i)) (ascending! p base i))))
+
+;; Reload validates direction, payload length, authentication and unsigned sequence order.
+(def- reload () -> i64 (!io !ffi)
+  (let* ((a (fc/xalloc 64)) (key (fc/xalloc 32)) (nh (fc/xalloc 16)) (nc (fc/xalloc 16))
+         (msg (fc/xalloc 92)) (req (fc/xalloc 140)) (mac (fc/xalloc 32)) (m (fc/xalloc 8))
+         (last (fc/ptr-add a 48)) (seq -9223372036854775803))
+    (ascending! key 1 32) (ascending! mac 160 32) (ascending! nh 16 16) (ascending! nc 32 16)
+    (fc/c-memset a 165 64)
+    (auth-init 0 key)
+    (auth-init a key)
+    (expect (fc/c-memcmp a key 32) 0 "auth key")
+    (expect-zero-range a 32 64 "auth init zero tail")
+    (expect (fc/rd-u8 a 56) 0 "closed challenge")
+    (challenge a nh)
+    (expect (fc/c-memcmp (fc/ptr-add a 32) nh 16) 0 "host nonce") (expect (fc/rd-u8 a 56) 1 "open flag")
+    (rows! (row (pair i64 str)) (list (cons 0 "AM-RELOAD-C2H-V1") (cons 1 "AM-RELOAD-H2C-V1"))
+      (expect (mac-prefix msg 92 nh 16 nc 16 seq 80 (car row)) 0 "build auth message")
+      (let ((tag (fc/alloc-bytes-from-str (cdr row))))
+        (expect (fc/c-memcmp msg tag 16) 0 "reload domain tag")
+        (fc/xfree tag)))
+    (ffi-write-u64 req 16 9223372036854775813) (fc/wr-u32! req 24 80) (fc/c-memcpy (fc/ptr-add req 28) mac 32)
+    (expect (request req 140 1 m) 80 "reload payload size") (expect (fc/rd-i64 m 0) seq "reload sequence")
+    (fc/wr-u32! req 24 79) (expect (request req 140 1 m) -1 "reload wrong size") (fc/wr-u32! req 24 80)
+    (fc/wr-u8! mac 31 190) (expect (auth req 140 mac 32 seq last) -28 "bad MAC")
+    (fc/wr-u8! mac 31 191) (expect (auth req 140 mac 32 seq last) 0 "good MAC")
+    (expect (fc/rd-u64 last 0) 9223372036854775813 "last unsigned sequence")
+    (expect (auth req 140 mac 32 seq last) -29 "replayed sequence")
+    (each (list a key nh nc msg req mac m) fc/xfree))
+  0)
+
+;; Run the same live ABI calls under the host linker, sanitizers, and Memcheck.
+(def main () -> i64 (!io !ffi)
+  (let ((b (fc/xalloc 128)) (m (fc/xalloc 80)) (out (fc/xalloc 136))
+        (pos (fc/xalloc 8)) (pl (fc/xalloc 3)) (rec (fc/xalloc 64)) (app (fc/xalloc (abi-size "AmApp"))))
+    (scalar b) (ambp b pos out) (wire-cases b m pl) (mobile-int pos) (gestures out) (viewport rec app) (reload)
+    (each (list b m out pos pl rec app) fc/xfree))
+  (schema/run)
+  (print "[OK] core scalar, AMBP, wire, reload, i59, sticky, and viewport ABI")
+  0)

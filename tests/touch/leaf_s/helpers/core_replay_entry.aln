@@ -1,0 +1,15 @@
+;;; Allocate the test span and run the same typed turn oracles on every target.
+(import probe_host :only (alloc release quit))
+
+(extern-c turns "am_core_t_turns" ((b c-ptr) (n i64) (none c-ptr) (empty i64)) -> i64)
+
+;; Report the exact gesture or resize family status.
+(def- replay () -> i64 !ffi
+  (let* ((n 65537) (b (alloc n)) (rc (fx* 16 (turns b n 0 0))))
+    (release b)
+    rc))
+
+(export-c "run" replay () -> i32)
+
+;; A native process runs the oracle, including when linked freestanding for QEMU.
+(def main () -> i64 !ffi (quit (replay)))

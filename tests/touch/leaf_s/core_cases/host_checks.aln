@@ -1,112 +1,86 @@
-;;; Native, sanitizer and Valgrind host runs, the GCC overread check and the per-profile core audit.
+;;; Native Alien callers, checked C boundaries, and per-profile core object audits.
 (module core_cases.host_checks
   (import sh :as sh)
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import core_cases.object_audit :only (expected-leaf-names))
-  (import core_cases.host_links :only (host-target probe-san join-paths layout-obj rec-obj build-layout-leaf host-leaf-cmd check-shared-visibility check-aot-only-isolation check-aot-wasm-gestures check-standalone-xcf-hdr))
-  (import core_cases.unit_fixtures :only (unit-c-part1 schema-oracle schema-guards-unit schema-cguards-unit schema-state-unit schema-unit unit-c-part2))
+  (import core_cases.host_links :only (host-target probe-san join-paths layout-obj rec-obj build-layout-leaf
+    host-leaf-cmd check-shared-visibility check-aot-only-isolation check-aot-wasm-gestures check-standalone-xcf-hdr
+    check-primitive-header need-run build-output))
   (export run-host-checks check-gcc-overread check-core-profile)
 
-  ;; Select the sanitizer compiler: keep explicit ALIEN_ML_SAN_CC authoritative, else probe clang then gcc.
-  (def- pick-san-cc ((wd str) (flags (list str))) -> (? str) (!fs !fs-ro !exec)
+  ;; Explicit ALIEN_ML_SAN_CC is authoritative; otherwise probe clang then gcc.
+  (def- pick-san-cc ((probe str) (flags (list str))) -> (? str) (!fs-ro !exec)
     (let ((env (sh/getenv "ALIEN_ML_SAN_CC")))
       (if (and env (not (equal env "")))
-        (if (probe-san env wd flags) env nil)
-        (let ((cl (oa/find-tool "clang"))
-              (gc (oa/find-tool "gcc")))
-          (cond
-            ((and cl (probe-san cl wd flags)) cl)
-            ((and gc (probe-san gc wd flags)) gc)
-            (t nil))))))
+        (if (probe-san env probe flags) env nil)
+        (let ((cl (oa/find-tool "clang")) (gc (oa/find-tool "gcc")))
+          (cond ((and cl (probe-san cl probe flags)) cl)
+                ((and gc (probe-san gc probe flags)) gc) (t nil))))))
 
-  ;; Run C99/C11 header checks, standalone XCFramework header check, 3-mode shared .so 0 JUMP_SLOT check,
-  ;; AOT-only ELF dead-code isolation check, and O2 + ASan/UBSan + Valgrind unit tests.
+  ;; Run the Alien fixture against the live C boundaries and leaf objects, then check memory independently.
+  (def- host-unit ((root str) (wd str) (htgt str) (cc str) (objects (list str))) -> i64 (!io !exec !fs !fs-ro)
+    (let* ((alien (sh/path-join root "build/alien"))
+           (driver (build-output (list alien "--target" htgt "--lib-dir" (cat root "/lib")
+                                       "--lib-dir" (cat root "/tests/touch/c11") "--strict-types" "--caps" "ffi,io"
+                                       "-O2" "--file" (cat root "/tests/touch/leaf_s/helpers/core_scalar_cases.aln"))
+                                 "--out-obj" (cat wd "/core_unit.o")))
+           (cases (build-output (list alien "--alien-s" "--target" htgt "-Os" "--verify-ir" "--file"
+                                      (cat root "/tests/touch/leaf_s/codec_cases.als")) "--out-obj" (cat wd "/codec_cases.o")))
+           (srcs (join-paths root (list "tests/touch/touch_test_abi.c" "ext/touch/core/am_codec.c"
+                                        "ext/touch/core/am_layout.c"
+                                        "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
+                                        "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c")))
+           (args (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" root "/ext/touch/core"))
+                         srcs objects (list driver cases "-pthread")))
+           (bin (build-output (cons cc args) "-o" (cat wd "/core_unit")))
+           (out (need-run (list bin)))
+           (flags (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
+           (probe (build-output (list alien "--target" htgt "--caps" "none" "--file"
+                                      (cat root "/tests/touch/leaf_s/helpers/core_sanitizer_probe.aln"))
+                                "--out-obj" (cat wd "/san_probe.o")))
+           (san (pick-san-cc probe flags)) (vg (oa/find-tool "valgrind")))
+      (if san
+        (let ((checked (build-output (cons san (append flags args)) "-o" (cat wd "/core_unit_san"))))
+          (need-run (list checked))
+          (print "[OK] test_core_leaf_s (C boundaries ASan+UBSan: 0 errors)"))
+        (print "[SKIP] test_core_leaf_s (ASan+UBSan): sanitizer runtime unavailable"))
+      (if vg
+        (progn (need-run (list vg "--error-exitcode=99" "--leak-check=full" "-q" bin))
+               (print "[OK] test_core_leaf_s (Valgrind Memcheck: 0 errors, 0 leaks)"))
+        (print "[SKIP] test_core_leaf_s (Valgrind): valgrind not found"))
+      (print (s/trim out))
+      (+ (if san 0 1) (if vg 0 1))))
+
+  ;; Compile each emitted declaration independently under strict ISO C99.
+  (def- c99-headers ((cc str) (headers (list str))) -> bool (!io !exec)
+    (if (null headers) t
+      (progn (need-run (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" (car headers)))
+             (c99-headers cc (cdr headers)))))
+
+  ;; Keep header, shared-link and AOT isolation checks ahead of the live host calls.
   (def run-host-checks ((root str) (wd str) (hdr str) (aot-hdr str) (rl-hdr str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((htgt (host-target)))
       (if (equal htgt "")
         (progn (print "[SKIP] test_core_leaf_s (host C11 checks): unsupported host target") 1)
         (if-some (cc (or (oa/find-tool "gcc") (oa/find-tool "clang")))
-          (let* ((inc-core (sh/path-join root "ext/touch/core"))
-                 (obj (sh/path-join wd (cat "am_core_leaf_s_" htgt ".o")))
-                 (aot-obj (sh/path-join wd (cat "am_core_aot_leaf_s_" htgt ".o")))
-                 (rl-obj (sh/path-join wd (cat "am_core_reload_leaf_s_" htgt ".o")))
-                 (vm-obj (sh/path-join wd (cat "am_vm_leaf_s_" htgt ".o")))
-                 (r-vm (sh/exec-cmd (host-leaf-cmd root "am_vm_leaf_s.aln" vm-obj) ""))
-                 (codec (sh/path-join wd "am_codec_leaf_s.o"))
-                 (codec-r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden"
-                                            "--target" htgt "-Os" "--verify-ir" "--file"
-                                            (sh/path-join root "ext/touch/core/am_codec_leaf_s.als")
-                                            "--emit-header" (cat codec ".h") "--out-obj" codec) ""))
-                 (_ (if (= (at codec-r 0) 0) nil (error (at codec-r 2))))
-                 (cases (sh/path-join wd "codec_cases.o"))
-                 (cases-r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden"
-                                            "--target" htgt "-Os" "--verify-ir" "--file"
-                                            (sh/path-join root "tests/touch/leaf_s/codec_cases.als")
-                                            "--out-obj" cases) ""))
-                 (_ (if (= (at cases-r 0) 0) nil (error (at cases-r 2))))
-                 (leaves (list obj aot-obj (layout-obj wd) (rec-obj wd) codec))
-                 (core-cs (join-paths root (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
-                                                 "ext/touch/core/am_reconcile.c"
-                                                 "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c")))
-                 (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" hdr) ""))
-                 (c99b (if (fx= (at c99 0) 0)
-                         (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" aot-hdr) "")
-                         c99))
-                 (c99c (if (fx= (at c99b 0) 0)
-                         (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" rl-hdr) "")
-                         c99b))
-                 (r-ly (if (fx= (at c99c 0) 0) (build-layout-leaf root wd htgt) -1))
-                 (r-xh (if (fx= r-ly 0) (check-standalone-xcf-hdr cc wd hdr aot-hdr rl-hdr) -1))
-                 (delta-obj (sh/path-join wd "am_reload_leaf_s.o"))
-                 (delta-build (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden"
-                                                "--target" htgt "-Os" "--verify-ir" "--file"
-                                                (sh/path-join root "ext/touch/core/am_reload_leaf_s.als")
-                                                "--out-obj" delta-obj) ""))
-                 (r-so (if (and (fx>= r-xh 0) (= (at delta-build 0) 0))
-                         (check-shared-visibility cc root wd leaves rl-obj delta-obj)
-                         (progn (print-err (at delta-build 2)) -1)))
-                 (r-iso (if (fx>= r-so 0) (check-aot-only-isolation cc root wd leaves rl-obj) -1))
-                 (r-wasm (if (fx>= r-iso 0) (check-aot-wasm-gestures root wd) -1))
-                 (src (sh/path-join wd "am_core_leaf_unit.c"))
-                 (_ (write-file src (cat (unit-c-part1 hdr aot-hdr rl-hdr) (schema-oracle)
-                                          (schema-guards-unit) (schema-cguards-unit) (schema-state-unit) (schema-unit)
-                                          (unit-c-part2))))
-                 (b-o2 (sh/path-join wd "am_core_leaf_unit_o2"))
-                 (c-o2 (if (and (fx>= r-iso 0) (fx= (at r-vm 0) 0))
-                         (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                                    (cat "-I" inc-core) "-include" (cat codec ".h") src)
-                                              core-cs leaves (list rl-obj vm-obj cases "-o" b-o2)) "")
-                         (list 1 "" (at r-vm 2))))
-                 (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
-                 (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
-                 (r-san (if (fx= (at e-o2 0) 0)
-                          (if-some (san-cc (pick-san-cc wd san-fl))
-                            (let* ((b-s (sh/path-join wd "am_core_leaf_unit_asan"))
-                                   (cs (sh/exec-cmd (append (list san-cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                                                  (cat "-I" inc-core) "-include" (cat codec ".h"))
-                                                            san-fl (list src) core-cs leaves
-                                                            (list rl-obj vm-obj cases "-o" b-s)) ""))
-                                   (es (if (fx= (at cs 0) 0) (sh/exec-cmd (list b-s) "") (list 1 "" (at cs 2)))))
-                              (if (fx= (at es 0) 0)
-                                (progn (print "[OK] test_core_leaf_s (ASan+UBSan: 0 errors)") 0)
-                                (progn (print-err (cat "[FAIL] ASan+UBSan:\n" (at es 1) (at es 2))) -1)))
-                            (progn (print "[SKIP] test_core_leaf_s (ASan+UBSan): sanitizer runtime unavailable") 1))
-                          -1))
-                 (r-vg (if (fx>= r-san 0)
-                         (if-some (vg (oa/find-tool "valgrind"))
-                           (let ((ev (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" b-o2) "")))
-                             (if (fx= (at ev 0) 0)
-                               (progn (print "[OK] test_core_leaf_s (Valgrind Memcheck: 0 errors, 0 leaks)") 0)
-                               (progn (print-err (cat "[FAIL] Valgrind:\n" (at ev 1) (at ev 2))) -1)))
-                           (progn (print "[SKIP] test_core_leaf_s (Valgrind): valgrind not found") 1))
-                         -1)))
-            (cond
-              ((not (fx= (at c99c 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99c 2))) -1))
-              ((or (fx< r-xh 0) (fx< r-so 0) (fx< r-iso 0) (fx< r-wasm 0)) -1)
-              ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] host unit test:\n" (at e-o2 1) (at e-o2 2))) -1))
-              ((or (fx< r-san 0) (fx< r-vg 0)) -1)
-              (t (progn (print (s/trim (at e-o2 1))) (fx+ r-so (fx+ r-iso (fx+ r-wasm (fx+ r-san r-vg))))))))
+          (let* ((obj (lambda ((stem str)) -> str (cat wd "/" stem "_" htgt ".o")))
+                 (rl (obj "am_core_reload_leaf_s"))
+                 (vm (obj "am_vm_leaf_s")) (delta (obj "am_reload_leaf_s")) (codec (obj "am_codec_leaf_s"))
+                 (leaves (list (obj "am_core_leaf_s") (obj "am_core_aot_leaf_s") (layout-obj wd) (rec-obj wd) codec)))
+            (c99-headers cc (list hdr aot-hdr rl-hdr))
+            (need-run (host-leaf-cmd root "am_vm_leaf_s.aln" vm))
+            (need-run (append (host-leaf-cmd root "am_codec_leaf_s.als" codec) (list "--emit-header" (cat codec ".h"))))
+            (need-run (host-leaf-cmd root "am_reload_leaf_s.als" delta))
+            (if (not (and (oa/outputs-written (list vm codec (cat codec ".h") delta)) (= (build-layout-leaf root wd htgt) 0)
+                          (= (check-standalone-xcf-hdr cc root wd hdr aot-hdr rl-hdr) 0)))
+              -1
+              (let* ((_ (need-run (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only"
+                                       "-include" (cat codec ".h") (cat root "/ext/touch/core/am_codec.c"))))
+                     (so (check-shared-visibility cc root wd leaves rl delta))
+                     (iso (if (>= so 0) (check-aot-only-isolation cc root wd leaves rl) -1))
+                     (wasm (if (>= iso 0) (check-aot-wasm-gestures root wd) -1)))
+                (if (< wasm 0) -1 (+ so iso wasm (host-unit root wd htgt cc (append leaves (list rl vm delta))))))))
           (progn (print "[SKIP] test_core_leaf_s (host C11 checks): no clang/gcc found") 1)))))
 
   ;; Compile one C boundary with GCC array-bound and string-overread diagnostics as errors.
@@ -127,34 +101,33 @@
        (check-gcc-overread gcc root wd (cdr opts)))
       (t -1)))
 
-  ;; C sees the exact emitted declarations beside each C adapter on each target.
-  (def- check-core-headers ((cc str) (root str) (wd str) (triples (list (pair str str)))) -> i64 (!io !exec)
+  ;; Compare the emitted declarations with both the C adapters and the public primitive header.
+  (def- check-core-headers ((cc str) (root str) (wd str) (triples (list (pair str str)))) -> i64 (!io !exec !fs !fs-ro)
     (if (null triples) 0
       (let* ((triple (car triples)) (hdr (cat wd "/am_core_leaf_s_" (car triple) ".h"))
-             (r (sh/exec-cmd (append (list cc (cat "--target=" (cdr triple)) "-ffreestanding" "-std=c11" "-DAM_NO_HOST_ALLOC"
-                                           "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-include" hdr)
-                               (join-paths root (list "ext/touch/core/am_codec.c" "ext/touch/core/am_runtime.c"))) "")))
-        (if (= (at r 0) 0) (check-core-headers cc root wd (cdr triples))
+             (flags (list cc (cat "--target=" (cdr triple)) "-ffreestanding" "-std=c11" "-DAM_NO_HOST_ALLOC"
+                          "-Wall" "-Wextra" "-Werror" "-fsyntax-only"))
+             (r (sh/exec-cmd (append flags (list "-include" hdr)
+                                     (join-paths root (list "ext/touch/core/am_codec.c" "ext/touch/core/am_runtime.c"))) "")))
+        (if (= (at r 0) 0)
+          (progn (check-primitive-header flags root hdr) (check-core-headers cc root wd (cdr triples)))
           (progn (print-err (cat "[FAIL] C11 emitted header " (car triple) ":\n" (at r 2))) 1)))))
 
-  ;; Check the exact hidden symbols, C declarations, and zero-stack freestanding policy.
-  (def check-core-profile ((root str) (alien str) (source str) (wd str) (opt str)) -> i64 (!io !exec !fs-ro)
+  ;; Audit the exact hidden symbols, declarations and zero-stack freestanding policy.
+  (def check-core-profile ((root str) (alien str) (source str) (wd str) (opt str)) -> i64 (!io !exec !fs !fs-ro)
     (let* ((stem "am_core_leaf_s")
-           (job (vec source stem (vec "am_" (expected-leaf-names 0)) (list opt)))
-           (triples (list (cons "x86-64-linux" "x86_64-linux-gnu")
-                          (cons "aarch64-linux" "aarch64-linux-gnu")
+           (job (vec source stem (vec "am_" (expected-leaf-names 0)) (list opt "--emit-leaf-sigs")))
+           (triples (list (cons "x86-64-linux" "x86_64-linux-gnu") (cons "aarch64-linux" "aarch64-linux-gnu")
                           (cons "aarch64-linux-android" "aarch64-linux-android28")
                           (cons "x86-64-linux-android" "x86_64-linux-android28")
                           (cons "aarch64-apple-ios" "arm64-apple-ios17.0")
                           (cons "aarch64-apple-ios-sim" "arm64-apple-ios17.0-simulator")
                           (cons "aarch64-apple-darwin" "arm64-apple-macos14.0")
                           (cons "wasm32-none" "wasm32-unknown-unknown")))
-           (clang (oa/find-tool "clang"))
-           (irv (sh/path-join root "build/alien-ir-verify")))
+           (clang (oa/find-tool "clang")) (irv (sh/path-join root "build/alien-ir-verify")))
       (if (> (oa/run-targets alien job wd (oa/target-specs) 0) 0) -1
-        (let* ((r (sh/exec-cmd (list irv "--target" "wasm32-none" "--strict-unpriv"
-                                    "--max-stack-bytes" "0" "--verify-wasm-fs"
-                                    (cat wd "/" stem "_wasm32-none.o")) ""))
+        (let* ((r (sh/exec-cmd (list irv "--target" "wasm32-none" "--strict-unpriv" "--max-stack-bytes" "0"
+                                    "--verify-wasm-fs" (cat wd "/" stem "_wasm32-none.o")) ""))
                (regs (oa/check-a64-regs wd stem)))
           (cond
             ((or (not (= (at r 0) 0)) (not (s/contains (at r 1) "shadow-stack<=0B")))
@@ -162,5 +135,5 @@
             ((< regs 0) -1)
             ((null clang) (print "[SKIP] core leaf C11 cross-target headers: clang not found") (+ regs 1))
             ((not (= (check-core-headers clang root wd triples) 0)) -1)
-            (t (print (cat "[OK] core leaf " opt ": 8 hidden ABI targets, zero foreign symbols, 0B Wasm32 shadow stack"))
+            (t (print (cat "[OK] core leaf " opt ": 8 hidden ABI targets, C11 adapter and primitive headers, 0B Wasm32 shadow stack"))
                regs)))))))

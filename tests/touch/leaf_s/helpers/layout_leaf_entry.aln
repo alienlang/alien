@@ -1,0 +1,16 @@
+;;; Run the typed layout oracle against a fresh aligned span and separate output slice on each target.
+(import probe_host :only (alloc release pointer-bytes quit))
+
+(extern-c cases "layout_leaf_cases" ((arena c-ptr) (size i64) (out c-ptr) (osize i64) (base i64) (ptrsize i64)) -> i64)
+
+;; Keep the window output span distinct from the main arena so extern-leaf alias checks pass.
+(def- run () -> i64 !ffi
+  (let* ((n 5024) (p (alloc n)) (o (alloc 56)) (rc (cases p n o 56 p (pointer-bytes))))
+    (release o)
+    (release p)
+    rc))
+
+(export-c "run" run () -> i32)
+
+;; Translate the oracle's status to the process status.
+(def main () -> i64 !ffi (quit (run)))

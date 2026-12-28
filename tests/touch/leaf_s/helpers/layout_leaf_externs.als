@@ -1,0 +1,11 @@
+;;; External layout signatures for compiling the cases once via --allow-extern-leaf.
+(extern-leaf am_layout_s_flex_positions ((sizes (ptr i64)) (n i64) (inner i64) (gap i64) (justify i64) (out (ptr i64 mut))) -> i64)
+(extern-leaf am_layout_s_place_lines ((align i64) (wrap i64) (avail i64) (gap i64) (buf (ptr i64 mut)) (n i64)) -> i64)
+(extern-leaf am_layout_s_size ((style (ptr u32)) (height i64) (content i64) (inner i64) (align i64)) -> i64)
+(extern-leaf am_layout_s_scroll ((top i64) (bottom i64) (extent i64) (scale i64)) -> i64)
+(extern-leaf am_layout_s_flex_resolve ((items (ptr i64)) (n i64) (inner i64) (gaps i64) (sizes (ptr i64 mut)) (flags (ptr u8 mut)) (indices (ptr u32 mut)) (work (ptr i64 mut))) -> i64)
+(extern-leaf am_layout_s_flex ((slab (slice u8 mut)) (base i64) (node i64) (aux i64) (n i64) (tmp (ptr i64)) (sizes (ptr i64 mut)) (pos (ptr i64 mut)) (indices (ptr u32 mut)) (flags (ptr u8 mut)) (work (ptr i64 mut)) (inner i64) (gap i64) (justify i64) (mode i64)) -> i64)
+(extern-leaf am_layout_s_widths ((slab (slice u8 mut)) (base i64) (node i64) (aux i64) (n i64) (inner i64) (align i64)) -> i64)
+(extern-leaf am_layout_s_lines ((slab (slice u8)) (node i64) (aux i64) (n i64) (tmp (ptr i64 mut)) (lines i64) (column i64) (inner i64) (gap i64) (bits i64)) -> i64)
+(extern-leaf am_layout_s_place ((slab (slice u8 mut)) (base i64) (node i64) (aux i64) (n i64) (tmp (ptr i64)) (kind i64) (parent (ptr u32)) (w i64) (h i64) (lines i64) (rtl i64)) -> i64)
+(extern-leaf am_layout_s_window ((in (slice u8)) (o (slice u8 mut))) -> i64)

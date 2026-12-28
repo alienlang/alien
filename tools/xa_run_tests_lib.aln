@@ -740,7 +740,16 @@
       "tests/touch/leaf_s/uikit_fixtures/prop_write.aln"
       "tests/touch/leaf_s/core_cases/object_audit.aln"
       "tests/touch/leaf_s/core_cases/host_links.aln"
-      "tests/touch/leaf_s/core_cases/unit_fixtures.aln"
+      "tests/touch/leaf_s/helpers/core_scalar_cases.aln"
+      "tests/touch/leaf_s/helpers/core_schema_cases.aln"
+      "tests/touch/leaf_s/helpers/core_replay_entry.aln"
+      "tests/touch/leaf_s/helpers/core_sd_entry.aln"
+      "tests/touch/leaf_s/helpers/core_import_entry.aln"
+      "tests/touch/leaf_s/helpers/core_aot_isolation.aln"
+      "tests/touch/leaf_s/helpers/core_sanitizer_probe.aln"
+      "tests/touch/leaf_s/helpers/layout_leaf_entry.aln"
+      "tests/touch/leaf_s/helpers/layout_mutant_entry.aln"
+      "tests/touch/leaf_s/helpers/layout_wasm_entry.aln"
       "tests/touch/leaf_s/core_cases/host_checks.aln"
       "tests/touch/leaf_s/core_cases/replay_cross.aln"
       "tests/touch/leaf_s/android_cases/common.aln"
@@ -858,13 +867,11 @@
       "tests/touch/unit/test_web_bundle.aln"
       "tests/touch/leaf_s/layout_cases/audit.aln"
       "tests/touch/leaf_s/layout_cases/driver.aln"
-      "tests/touch/leaf_s/layout_cases/driver_geometry.aln"
     ))
 
   ;; Formatter manifest chunk 10 (kept well below the 150-LOC function cap).
   (def- xrt-fmt-check-test-files-10 () -> (list str)
     (list
-      "tests/touch/leaf_s/layout_cases/driver_resolve.aln"
       "tests/touch/leaf_s/layout_cases/legs.aln"
       "tests/touch/leaf_s/layout_cases/mutants.aln"
       "tests/touch/leaf_s/layout_cases/support.aln"

@@ -1,0 +1,196 @@
+;;; Schema expressions and State through the production leaf and C callers.
+
+(module core_schema_cases
+  (import touch_ffi_core :as fc)
+  (import touch_abi :only (abi-field abi-size extern-abi))
+  (export run)
+
+  (extern-c sd "am_codec_s_sd_expr" ((b c-ptr) (n i64) (p i64) (tc i64)) -> i64)
+  (extern-c limit "am_codec_t_limit" ((b c-ptr) (cap i64) (k i64)) -> i64)
+  (extern-c desc "am_codec_t_desc" ((b c-ptr) (cap i64) (k i64)) -> i64)
+  (extern-abi sd-index "am_sd_index")
+
+  ;; Compare the live callers with an independent grammar walk, including exact end offsets.
+  (def- ref-expr ((b int) (n i64) (p i64) (tc int) (depth i64)) -> i64 !ffi
+    (if (or (= depth 0) (>= p n)) -22
+      (let ((tag (fc/rd-u8 b p)) (q (+ p 1)))
+        (cond ((<= tag 3) q)
+              ((or (= tag 4) (= tag 5)) (ref-expr b n q tc (- depth 1)))
+              ((and (= tag 8) (<= (+ q 2) n) (< (fc/rd-u16 b q) tc)) (+ q 2))
+              (t -22)))))
+
+  ;; Accept only a complete nonempty name that fits the wire cap and is valid UTF-8.
+  (def- name-end ((b int) (n i64) (p i64)) -> i64 !ffi
+    (if (> (+ p 2) n) -22
+      (let* ((bytes (fc/rd-u16 b p)) (q (+ p 2)) (end (+ q bytes)))
+        (if (and (<= 1 bytes) (<= bytes 255) (<= end n) (= (fc/c-am-utf8-valid (fc/ptr-add b q) bytes) 1)) end -22))))
+
+  ;; A constructor has zero or more anonymous fields, a struct field has one expression.
+  (def- fields-end ((b int) (n i64) (p i64) (tc i64) (left i64)) -> i64 !ffi
+    (cond ((or (< p 0) (> left 255)) -22) ((= left 0) p)
+          (t (fields-end b n (ref-expr b n p tc 64) tc (- left 1)))))
+
+  ;; Advance past a type's names and either struct fields or ADT constructors.
+  (def- members-end ((b int) (n i64) (p i64) (tc i64) (kind i64) (left i64)) -> i64 !ffi
+    (if (or (< p 0) (= left 0)) p
+      (let ((q (name-end b n p)))
+        (cond ((< q 0) -22)
+              ((= kind 6) (members-end b n (ref-expr b n q tc 64) tc kind (- left 1)))
+              ((> (+ q 2) n) -22)
+              (t (members-end b n (fields-end b n (+ q 2) tc (fc/rd-u16 b q)) tc kind (- left 1)))))))
+
+  ;; Walk each type before requiring that the final root expression consume the entire descriptor.
+  (def- types-end ((b int) (n i64) (p i64) (tc i64) (left i64)) -> i64 !ffi
+    (cond ((or (< p 0) (>= p n)) -22) ((= left 0) (ref-expr b n p tc 64))
+          (t (let ((kind (fc/rd-u8 b p)) (q (name-end b n (+ p 1))))
+               (if (or (< q 0) (> (+ q 2) n)) -22
+                 (let ((cnt (fc/rd-u16 b q)))
+                   (if (and (<= cnt 255) (or (= kind 6) (and (= kind 7) (> cnt 0))))
+                     (types-end b n (members-end b n (+ q 2) tc kind cnt) tc (- left 1)) -22)))))))
+
+  ;; Descriptor-wide bounds precede all parsing.
+  (def- reference ((b int) (n i64)) -> i64 !ffi
+    (if (or (= b 0) (< n 3) (> n 65536)) -22
+      (let ((tc (fc/rd-u16 b 0)))
+        (if (and (<= tc 28672) (= (types-end b n 2 tc tc) n)) 0 -22))))
+
+  ;; Fail at the first row, printing the boundary that differed.
+  (def- check ((actual int) (want int) (label str)) -> i64 !io
+    (if (= actual want) 0
+      (let ((msg (cat label ": expected " (str want) ", got " (str actual)))) (print-err msg) (error msg))))
+
+  ;; Enumerate 66 depths, 256 tags, four truncation lengths and three type counts.
+  (def- expressions ((b int) (depth i64) (tag i64) (extra i64) (tc i64)) -> i64 (!io !ffi)
+    (cond ((= depth 66) 0)
+          ((= tag 256) (fc/wr-u8! b (+ 1 depth) (+ 4 (fxand depth 1))) (expressions b (+ depth 1) 0 0 0))
+          ((= extra 4) (expressions b depth (+ tag 1) 0 0))
+          ((= tc 3) (expressions b depth tag (+ extra 1) 0))
+          (t (let ((p (+ 1 depth)) (n (+ 1 depth extra)))
+               (fc/wr-u8! b p tag) (fc/wr-u16! b (+ 1 p) 1)
+               (check (sd b n 1 tc) (ref-expr b n 1 tc 64) "AMSD expression")
+               (expressions b depth tag extra (+ tc 1))))))
+
+  ;; Check exact SD_REF indices (including high bytes and SIZE_MAX) with one small input buffer.
+  (def- ref-rows ((b int) (rows (list (tuple i64 int i64)))) -> i64 (!io !ffi)
+    (if (null rows) 0
+      (let ((r (car rows)))
+        (fc/wr-u8! b 0 8) (fc/wr-u16! b 1 (at r 0))
+        (check (sd b 3 0 (at r 1)) (at r 2) "SD_REF index") (ref-rows b (cdr rows)))))
+
+  ;; Even descriptors are exactly on a cap; the next odd descriptor is just beyond it.
+  (def- descriptor-limits ((b int) (k i64)) -> i64 (!io !ffi)
+    (if (= k 14) 0
+      (let ((n (limit b 65537 k)) (want (if (= (mod k 2) 0) 0 -22)))
+        (check (reference b n) want "independent schema limit")
+        (check (fc/c-am-schema-check b n) want "C schema limit")
+        (descriptor-limits b (+ k 1)))))
+
+  ;; Exactly-sized buffers make truncated descriptor overreads observable to Memcheck and ASan.
+  (def- descriptor-fuzz ((orig int) (size i64) (i i64) (rng i64)) -> i64 (!io !ffi)
+    (if (= i 10000) 0
+      (let* ((next (mod (+ (* rng 1664525) 1013904223) 4294967296))
+             (n (if (= (mod i 2) 1) size (mod (fxshr next 24) (+ size 1))))
+             (b (fc/xalloc (if (= n 0) 1 n))) (j (mod (fxshr next 16) size)))
+        (fc/c-memcpy b orig n)
+        (if (< j n) (fc/wr-u8! b j (fxxor (fc/rd-u8 b j) (fxand (fxshr next 8) 255))))
+        ;; Row 1 flips byte 2 from 6 to 131; OR would leave bit 2 set and yield 135.
+        (if (= i 1) (check (fc/rd-u8 b 2) 131 "seeded descriptor mutation"))
+        (check (fc/c-am-schema-check b n) (reference b n) "mutated descriptor grammar")
+        (fc/xfree b)
+        (descriptor-fuzz orig size (+ i 1) next))))
+
+  ;; Lenient indexing skips names but preserves offsets and rejects malformed grammar.
+  (def- index-case ((ctx int) (types int) (tc int) (d (list i64)) (n i64) (want i64) (strict i64)) -> i64 (!io !ffi)
+    (let ((b (fc/alloc-u8-list d)))
+      (check (fc/c-am-schema-check b (len d)) strict "strict schema")
+      (check (sd-index ctx b n types tc) want "lenient schema index")
+      (if (>= want 0)
+        (progn (check (fc/rd-u32 tc 0) 1 "one indexed type")
+               (check (fc/rd-u32 (fc/rd-u64 types 0) 0) 2 "first type offset")))
+      (fc/xfree b)))
+
+  ;; A State walk must return its temporary type index even on refusal.
+  (def- state-rc ((ctx int) (ar int) (v int) (d int) (n i64) (buf int) (len-out int) (room i64) (want i64)) -> i64 (!io !ffi)
+    (let ((used (fc/c-arena-used ar)) (cap (abi-field "AmArena" "cap" ar)))
+      (fc/c-arena-set-cap ar (+ used room))
+      (check (fc/c-am-state-conforms ctx v d n) want "State conforms")
+      (check (fc/c-am-amst-encode ctx v d n buf 256 len-out) want "State encode")
+      (fc/c-arena-set-cap ar cap)
+      (check (fc/c-arena-used ar) used "State restored arena use")))
+
+  ;; Check refusal before allocation and exact scratch thresholds for State encoding.
+  (def- bad-state ((ctx int) (ar int) (v int) (d int) (buf int) (len-out int) (k i64)) -> i64 (!io !ffi)
+    (if (= k 8) 0
+      (let ((n (desc d 65537 k)))
+        (state-rc ctx ar v d n buf len-out 0 -22) (state-rc ctx ar v d n buf len-out 64 -22)
+        (bad-state ctx ar v d buf len-out (+ k 1)))))
+
+  ;; The second type can begin beyond 32767 and remains addressable.
+  (def- state-cases ((ctx int) (ar int) (d int) (mem int)) -> i64 (!io !ffi)
+    (let* ((field (fc/ptr-add mem 256)) (err (fc/ptr-add mem 264)) (len-out (fc/ptr-add mem 268))
+           (back (fc/ptr-add mem 272)) (types (fc/ptr-add mem 280)) (tc (fc/ptr-add mem 288)))
+      (ffi-write-u64 field 0 (fc/val-from-i59 7))
+      (let ((v (fc/c-rt-mk-struct ctx (fc/struct-tag 1 0) field 1 err))
+            (v2 (fc/c-rt-mk-struct ctx (fc/struct-tag 2 0) field 1 err)))
+        (check (fc/rd-i32 err 0) 0 "construct State values")
+        (bad-state ctx ar v d mem len-out 1)
+        (let ((n (desc d 65537 0)) (used (fc/c-arena-used ar)) (cap (abi-field "AmArena" "cap" ar)))
+          (state-rc ctx ar v d n mem len-out 8 0) (state-rc ctx ar v d n mem len-out 7 -7)
+          (state-rc ctx ar v d n mem len-out 0 -7) (state-rc ctx ar v 0 9 mem len-out 0 -22)
+          (state-rc ctx ar v2 d n mem len-out 8 -10)
+          (check (fc/c-am-amst-encode ctx v d n mem 256 len-out) 0 "encode State fixture")
+          (let ((size (fc/rd-u32 len-out 0)))
+            (fc/c-arena-set-cap ar used) (ffi-write-u64 back 0 1)
+            (check (fc/c-am-amst-decode-direct ctx mem size d n back) -7 "decode OOM")
+            (check (fc/rd-u64 back 0) 1 "decode OOM keeps NIL")
+            (check (sd-index ctx d (+ n 1) types tc) -7 "index OOM precedence")
+            (check (fc/rd-u64 types 0) 0 "unpublished types") (check (fc/rd-u32 tc 0) 0 "unpublished count")
+            (fc/c-arena-set-cap ar cap)
+            (check (fc/c-am-amst-decode-direct ctx mem size d n back) 0 "decode State fixture")
+            (check (fc/c-am-state-conforms ctx (fc/rd-u64 back 0) d n) 0 "decoded State conforms")))
+        (let ((n (desc d 65537 8)))
+          (check (fc/c-am-state-conforms ctx v2 d n) 0 "high offset type conforms")
+          (check (fc/c-am-state-conforms ctx v d n) -10 "wrong high offset type")
+          (check (sd-index ctx d n types tc) (- n 3) "high offset root index")
+          (check (fc/rd-u32 tc 0) 2 "two type offsets")
+          (let ((p (fc/rd-u64 types 0)))
+            (check (fc/rd-u32 p 0) 2 "first type offset") (check (fc/rd-u32 p 4) (- n 13) "high type offset"))))))
+
+  ;; Keep all native C schema guards and State arena transitions on the same linked objects.
+  (def- state ((d int) (mem int)) -> i64 (!io !ffi)
+    (let ((ctx (fc/xalloc (abi-size "AmExecCtx"))) (ar (fc/xalloc (abi-size "AmArena"))) (buf (fc/xalloc 4096))
+          (types (fc/ptr-add mem 280)) (tc (fc/ptr-add mem 288)))
+      (fc/c-arena-init ar buf 4096 1) (fc/c-ctx-init ctx 0 ar ar 0 0 0 1 1048576 1048576 0)
+      (index-case ctx types tc '(0 112 0) 3 -7 -22) (index-case ctx types tc '(1 112 0) 3 -22 -22)
+      (index-case ctx types tc '(1 0 6 0 0 0 0 0) 8 7 -22)
+      (index-case ctx types tc '(1 0 6 1 0 255 0 0 0) 9 8 -22)
+      (index-case ctx types tc '(1 0 7 1 0 65 0 0 0) 9 8 -22)
+      (index-case ctx types tc '(1 0 6 0 0 0 0 0) 7 -22 -22)
+      (index-case ctx types tc '(1 0 6 0 0 1 0 0 0 8 1 0 0) 13 -22 -22)
+      (fc/c-arena-set-used ar 0) (fc/c-arena-set-cap ar 512)
+      (ffi-write-u64 types 0 0) (fc/wr-u32! tc 0 0)
+      (state-cases ctx ar d mem)
+      (fc/xfree buf) (fc/xfree ar) (fc/xfree ctx)))
+
+  ;; Exercise the linked leaf and the live C validators with unchanged boundary inputs.
+  (def run () -> i64 (!io !ffi)
+    (let ((b (fc/xalloc 65537)) (mem (fc/xalloc 304))
+          (d (fc/alloc-u8-list '(2 0 6 1 0 83 1 0 1 0 102 4 8 1 0 7 1 0 65 2 0 1 0 120 0 0 1 0 121 2 0 3 5 2 8 0 0)))
+          (mx -1))
+      (check (sd 0 0 0 0) -22 "null empty expr") (check (sd 0 1 0 0) -22 "null expr")
+      (check (sd b 0 0 0) -22 "empty expr") (check (sd b 4 4 0) -22 "start at end")
+      (check (sd b 4 5 0) -22 "start beyond end") (check (sd b 4 mx 0) -22 "SIZE_MAX start")
+      (check (sd b 65537 0 0) -22 "over descriptor cap") (check (sd b mx 0 0) -22 "SIZE_MAX length")
+      (ref-rows b (list (vec 0 mx 3) (vec 65535 mx 3) (vec 299 300 3) (vec 299 299 -22)
+                        (vec 28671 28672 3) (vec 28671 28671 -22) (vec 28672 28672 -22) (vec 28672 28673 3)))
+      (expressions b 0 0 0 0)
+      (check (reference d 37) 0 "reference ADT descriptor") (check (fc/c-am-schema-check d 37) 0 "valid ADT descriptor")
+      (check (fc/c-am-schema-check 0 0) -22 "null descriptor")
+      (check (fc/c-am-schema-check b 65537) -22 "descriptor cap")
+      (descriptor-fuzz d 37 0 1) (descriptor-limits b 0)
+      (check (limit b 65537 6) 65536 "descriptor at byte cap")
+      (check (sd b 65536 65535 1) 65536 "last expression at cap")
+      (state b mem)
+      (fc/xfree d) (fc/xfree mem) (fc/xfree b))
+    (print "[OK] AMSD oracle: exact offsets, depth, tags, ABI guards, C guards and mutations")
+    0))

@@ -1,31 +1,57 @@
-;;; Native, whole-tree, AArch64 and Wasm32 legs of the layout leaf suite, mutants included.
+;;; Native, whole-tree and cross-target layout checks with immutable separately compiled cases.
 (module layout_cases.legs
   (import sh :as sh)
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import layout_cases.support :only (source need-run need-written subdir opt-dir compile-leaf c-flags build-output leaves))
-  (import layout_cases.driver :only (driver host-main))
-  (import layout_cases.mutants :only (flex-guard-mutants justify-mutants place-mutants resolve-guard-mutants resolve-math-mutants resolve-state-mutants geometry-mutants placement-mutants flex-mutants width-mutants place-child-mutants window-mutants record-mutants walk-mutants))
-  (export trees native arm64 wasm32)
+  (import layout_cases.driver :only (entry build-cases))
+  (import layout_cases.mutants :only (flex-guard-mutants justify-mutants place-mutants resolve-guard-mutants
+    resolve-math-mutants resolve-state-mutants geometry-mutants placement-mutants flex-mutants width-mutants
+    place-child-mutants window-mutants record-mutants walk-mutants))
+  (export trees native cross)
 
-  ;; Build each bad leaf at unique paths indexed by `done`, then demand the corresponding check's exact status.
-  ;; Reuse only the immutable C oracle compiled against the production header.
+  ;; Link each mutant against the same immutable cases and fork-and-wait entry.
+  (def- mutant-run ((cc str) (target str) (dir str) (obj str) (bin str) (want i64)) -> str (!io !exec !fs-ro)
+    (build-output (list cc (cat dir "/mutant-entry.o") (cat dir "/cases.o") obj) bin)
+    (need-run (list bin (if (equal target "aarch64-apple-darwin") "darwin" "linux")) want))
+
+  ;; Compile only the single-site mutant leaf; never concatenate/recompile the cases here.
   (def- run-mutants ((cases (list (tuple i64 str str))) (cc str) (target str) (dir str) (src str) (done i64))
     -> i64 (!io !exec !fs !fs-ro)
     (if (null cases) done
-      (let* ((m (car cases)) (code (at m 0)) (old (at m 1))
-             (stem (cat dir "/mutant-" (str done)))
-             (bad (cat stem ".aln")) (obj (cat stem ".o")) (hdr (cat stem ".h")) (bin (cat stem ".bin")))
+      (let* ((m (car cases)) (old (at m 1)) (stem (cat dir "/mutant-" (str done)))
+             (bad (cat stem ".aln")) (obj (cat stem ".o")))
         (if (not (= (len (s/split-str src old)) 2)) (error (cat "non-unique mutant anchor: " old)))
         (oa/need-absent (list bad))
         (write-file bad (s/replace-all src old (at m 2)))
         (need-written (list bad))
-        (compile-leaf bad target "-O2" obj hdr)
-        (build-output (list cc (cat dir "/oracle.o") obj) bin)
-        (let ((r (sh/exec-cmd (list bin) "")))
-          (if (not (= (at r 0) code))
-            (error (cat "layout mutant " old ": expected exit " (str code) ", got " (str (at r 0)) "\n" (at r 2)))))
+        (compile-leaf bad target "-O2" obj (cat stem ".h"))
+        (mutant-run cc target dir obj (cat stem ".bin") (at m 0))
         (run-mutants (cdr cases) cc target dir src (+ done 1)))))
+
+  ;; Every pure stub has the same ABI as the layout cases, but an independently pinned exit and stage.
+  (def- supervisor-rows ((rows (list (tuple i64 i64 i64))) (cc str) (target str) (dir str) (k i64))
+    -> i64 (!io !exec !fs !fs-ro)
+    (if (null rows) k
+      (let* ((row (car rows)) (stem (cat dir "/supervisor-" (str k))) (src (cat stem ".als")) (obj (cat stem ".o")))
+        (oa/need-absent (list src))
+        (write-file src
+          (cat ";; A pure stub tests the supervisor, not a production layout replacement.\n"
+               "(def layout_leaf_cases ((p (slice u8 mut)) (out (slice u8 mut)) (base i64) (ptrsize i64)) -> i64\n"
+               "  (put-u32! p 5020 " (str (at row 1)) ") (return " (str (at row 0)) "))\n"))
+        (need-run (list "build/alien" "--alien-s" "--target" target "-O2" "--verify-ir" "--file" src "--out-obj" obj) 0)
+        (need-written (list obj))
+        (build-output (list cc (cat dir "/mutant-entry.o") obj) (cat stem ".bin"))
+        (need-run (list (cat stem ".bin") (if (equal target "aarch64-apple-darwin") "darwin" "linux")) (at row 2))
+        (supervisor-rows (cdr rows) cc target dir (+ k 1)))))
+
+  ;; Test full-word exit clamping and stage-222 clean exits with pure Alien stubs.
+  (def- supervisor-checks ((cc str) (target str) (dir str)) -> i64 (!io !exec !fs !fs-ro)
+    (let ((k (supervisor-rows
+               (list (vec 0 222 0) (vec 0 0 255) (vec 1 0 1) (vec 254 0 254) (vec 255 222 255)
+                     (vec 256 222 255) (vec 257 222 255) (vec -1 222 255) (vec 4294967296 222 255)) cc target dir 0)))
+      (print (cat "[PASS] layout mutant supervisor: " (str k) "/9 full-word exit and clean-stage controls"))
+      k))
 
   ;; The rest of the C core, whose sources the tree cases link unchanged.
   (def- core-srcs () -> (list str)
@@ -85,87 +111,76 @@
         (print (cat "[PASS] layout walk exact-exit mutants: " (str kills) "/" (str (len (walk-mutants))))))
       0))
 
-  ;; One optimization level natively: production C link, differential run, ASan+UBSan and Valgrind.
-  (def- native-opt ((dir str) (cc str) (target str) (opt str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((od (opt-dir dir opt))
-           (c (cat od "/native.c")) (obj (cat od "/native.o")) (bin (cat od "/native"))
-           (san (cat od "/san")) (hdr (cat od "/layout.h")) (vg (oa/find-tool "valgrind")))
-      (write-file c (cat (driver) (host-main)))
-      (compile-leaf (source) target opt obj hdr)
-      (build-output (append (c-flags cc opt) (list "-include" hdr "-c" "ext/touch/core/am_layout.c"))
-                    (cat od "/layout.o"))
-      (build-output (append (c-flags cc opt) (list "-c" c)) (cat od "/oracle.o"))
-      (build-output (list cc (cat od "/oracle.o") obj) bin)
+  ;; Native cases execute the audited standalone object; only Memcheck instruments its memory accesses.
+  (def- native-opt ((dir str) (cc str) (target str) (opt str) (driver str) (cases str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((od (opt-dir dir opt)) (bin (cat od "/native"))
+           (obj (cat od "/am_layout_leaf_s_" target ".o"))
+           (hdr (cat od "/am_layout_leaf_s_" target ".h")) (vg (oa/find-tool "valgrind")))
+      (need-written (list obj hdr))
+      (build-output (append (c-flags cc opt) (list "-include" hdr "-c" "ext/touch/core/am_layout.c")) (cat od "/layout.o"))
+      (build-output (list cc driver cases obj) bin)
       (need-run (list bin) 0)
-      (build-output (append (c-flags cc opt) (list "-g" "-fsanitize=address,undefined"
-                                                  "-fno-sanitize-recover=all" c obj)) san)
-      (need-run (list san) 0)
-      (print (cat "[PASS] layout leaf native " opt " + ASan/UBSan: guards, rows and 60,000 oracle checks"))
+      (print (cat "[PASS] layout leaf native " opt ": guards, rows and 60,000 oracle checks (audited standalone object)"))
       (if vg
-        (progn (need-run (list vg "--quiet" "--error-exitcode=97" (cat "--log-file=" od "/valgrind.log") bin) 0)
-               (print (cat "[PASS] layout leaf Valgrind " opt)))
-        (print "[SKIP] layout leaf Valgrind: valgrind not found"))
-      0))
+        (progn (need-run (list vg "--quiet" "--error-exitcode=97" "--leak-check=full" bin) 0)
+               (print (cat "[PASS] layout leaf Valgrind Memcheck " opt ": 0 errors")) 0)
+        (progn (print "[SKIP] layout leaf Valgrind: valgrind not found") 1))))
 
-  ;; Check x86-64/AArch64 (Linux) or arm64 (Darwin) natively at both shipped levels, then kill every mutant.
+  ;; Compile the cases once and reuse them for both optimization levels and all 232 mutant leaf objects.
   (def native ((dir str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((cases (append (flex-guard-mutants) (justify-mutants) (place-mutants)
+    (let* ((cases (append (flex-guard-mutants) (justify-mutants) (place-mutants)
                          (resolve-guard-mutants) (resolve-math-mutants) (resolve-state-mutants)
                          (geometry-mutants) (placement-mutants) (flex-mutants) (width-mutants)
-                         (place-child-mutants) (window-mutants) (record-mutants))))
-      ;; The floor is the exact inventory, so removing any mutant fails here.
-      (if (< (len cases) 232) (error "layout mutation coverage dropped"))
-      (native-opt dir cc target "-O2")
-      (native-opt dir cc target "-Os")
-      (let ((kills (run-mutants cases cc target (opt-dir dir "-Os") (read-file (source)) 0)))
-        (print (cat "[PASS] layout leaf exact-exit mutants: " (str kills) "/" (str (len cases)))))
-      0))
+                         (place-child-mutants) (window-mutants) (record-mutants)))
+           (od (opt-dir dir "-Os")) (driver (entry target (cat od "/entry.o")))
+           (obj (build-cases od target "-O2")))
+      (if (not (= (len cases) 232)) (error "layout mutation inventory changed"))
+      (let ((skips (+ (native-opt dir cc target "-O2" driver obj) (native-opt dir cc target "-Os" driver obj))))
+        (need-run (oa/fixture-driver "." target "tests/touch/leaf_s/helpers/layout_mutant_entry.aln"
+                                     (cat od "/mutant-entry.o")) 0)
+        (need-written (list (cat od "/mutant-entry.o")))
+        (supervisor-checks cc target od)
+        (mutant-run cc target od (cat od "/am_layout_leaf_s_" target ".o") (cat od "/mutant-control") 0)
+        (let ((kills (run-mutants cases cc target od (read-file (source)) 0)))
+          (print (cat "[PASS] layout leaf exact-exit mutants: " (str kills) "/232 (one reusable cases object)")))
+        skips)))
 
-  ;; Keep LLVM's driver basename: ld.lld and wasm-ld can both be symlinks to lld.
+  ;; LLVM linkers may be symlinks to lld; preserve the requested driver basename and explicit compiler override.
   (def- linker ((cc str) (name str)) -> (? str) (!fs-ro !exec)
-    (let* ((found (sh/which name))
+    (let* ((found (sh/which name)) (san (sh/getenv "ALIEN_ML_SAN_CC"))
+           (near-san (if (and san (not (equal san ""))) (sh/path-join (sh/dirname san) name) nil))
            (near-cc (sh/path-join (sh/dirname cc) name))
            (near-hit (if found (sh/path-join (sh/dirname found) name) nil)))
-      (cond ((sh/safe-exe-p near-cc) near-cc) ((sh/safe-exe-p near-hit) near-hit) (t nil))))
+      (cond ((sh/safe-exe-p near-cc) near-cc) ((sh/safe-exe-p near-san) near-san)
+            ((sh/safe-exe-p near-hit) near-hit) (t nil))))
 
-  ;; No sysroot or C runtime is needed for the AArch64 test; Linux exit reports the exact assertion status.
-  (def arm64 ((dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((qemu (sh/find-qemu-aarch64)) (lld (linker cc "ld.lld")))
-      (if (and qemu lld)
-        (let* ((od (subdir dir "a64"))
-               (c (cat od "/arm.c")) (obj (cat od "/arm.o")) (bin (cat od "/arm")))
-          (write-file c (cat (driver)
-                            "void _start(void) {\n"
-                            "  register long x0 __asm__(\"x0\") = run();\n"
-                            "  register long x8 __asm__(\"x8\") = 93;\n"
-                            "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8) : \"memory\");\n"
-                            "  __builtin_unreachable();\n"
-                            "}\n"))
-          (compile-leaf (source) "aarch64-linux" "-Os" obj (cat od "/layout.h"))
-          (build-output (append (c-flags cc "-O2")
-                          (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-nostdlib" "-static"
-                                (cat "--ld-path=" lld) "-Wl,-e,_start" c obj)) bin)
-          (need-run (list qemu bin) 0)
-          (print "[PASS] layout leaf AArch64 via QEMU: guards, rows and 60,000 oracle checks"))
-        (print "[SKIP] layout leaf AArch64: qemu-aarch64 or ld.lld not found")))
-    0)
-
-  ;; Validate C and Alien's Wasm32 pointer/word ABI in a zero-import instance.
-  (def wasm32 ((dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((node (sh/which "node")) (ld (linker cc "wasm-ld")))
-      (if (and node ld)
-        (let* ((od (subdir dir "w32"))
-               (c (cat od "/wasm.c")) (obj (cat od "/wasm-leaf.o"))
-               (abi (cat od "/wasm-c.o")) (bin (cat od "/layout.wasm")))
-          (write-file c (driver))
-          (compile-leaf (source) "wasm32-none" "-Os" obj (cat od "/layout.h"))
-          ;; Keep aggregate initializers freestanding: lower copies to memory.copy, not imported memcpy.
-          (build-output (append (c-flags cc "-O2")
-                          (list "--target=wasm32" "-mbulk-memory" "-ffreestanding" "-fno-builtin" "-c" c)) abi)
-          (build-output (list ld "--no-entry" "--export=run" obj abi) bin)
-          (need-run (list node "-e"
-                      (cat "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
-                           "process.exit(new WebAssembly.Instance(m,{}).exports.run());") bin) 0)
-          (print "[PASS] layout leaf Wasm32 via Node: guards, rows and 60,000 oracle checks"))
-        (print "[SKIP] layout leaf Wasm32: node or wasm-ld not found")))
-    0))
+  ;; AArch64 uses extern-leaf cases; Wasm runs a direct standalone ABI check plus the complete combined oracle.
+  (def cross ((dir str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((wasm (equal target "wasm32-none")) (label (if wasm "Wasm32 via Node" "AArch64 via QEMU"))
+           (tool (if wasm "wasm-ld" "ld.lld")) (ld (linker cc tool))
+           (runner (if wasm (sh/which "node") (sh/find-qemu-aarch64))))
+      (if (and runner ld)
+        (let* ((od (subdir dir target)) (bin (cat od "/layout.bin")) (obj (build-cases od target "-O2"))
+               (driver (entry target (cat od "/entry.o"))) (support (cat od "/support.o"))
+               (leaf (cat (opt-dir dir "-Os") "/am_layout_leaf_s_" target ".o"))
+               (flags (if wasm (list "--no-entry" "--initial-memory=2097152") (list "-static" "-e" "main")))
+               (link (append (list ld "--gc-sections") flags))
+               (js "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));process.exit(new WebAssembly.Instance(m,{}).exports.run());")
+               (run (if wasm (list runner "-e" js) (list runner))))
+          (need-run (oa/fixture-support "." target support) 0)
+          (need-written (list support leaf))
+          (build-output (append link (list obj driver support) (if wasm nil (list leaf))) bin)
+          (need-run (append run (list bin)) 0)
+          (if wasm
+            (let* ((small (build-cases (subdir od "size") target "-Os")) (small-bin (cat od "/layout-os.bin"))
+                   (direct (cat od "/standalone.o")) (direct-bin (cat od "/standalone.bin")))
+              (build-output (append link (list small driver support)) small-bin)
+              (need-run (append run (list small-bin)) 0)
+              (need-run (oa/fixture-driver "." target "tests/touch/leaf_s/helpers/layout_wasm_entry.aln" direct) 0)
+              (need-written (list direct))
+              (build-output (append link (list direct leaf support)) direct-bin)
+              (need-run (append run (list direct-bin)) 0)
+              (print "[PASS] layout leaf Wasm32: -O2/-Os combined oracles and standalone audited -Os sibling kernels")))
+          (print (cat "[PASS] layout leaf " label ": standalone audited ABI + guards, rows and 60,000 oracle checks"))
+          0)
+        (progn (print (cat "[SKIP] layout leaf " label ": " (if (null ld) tool "runtime") " not found")) 1)))))

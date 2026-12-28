@@ -1,265 +1,35 @@
-;;; Flex and wrapping oracles, guards, goldens and seeded corpora, assembled into the differential driver.
+;;; Compile the Alien layout entry and reusable typed cases without generating C drivers.
 (module layout_cases.driver
-  (import layout_cases.driver_resolve :only (drv-resolve-helpers drv-resolve-oracle drv-resolve-checks drv-resolve-corpus))
-  (import layout_cases.driver_geometry :only (drv-geometry drv-siblings drv-records drv-limits drv-boundaries drv-geometry-corpus))
-  (export driver host-main)
+  (import sh :as sh)
+  (import str :as s)
+  (import leaf_obj_audit :as oa)
+  (import layout_cases.support :only (source need-run need-written compile-leaf))
+  (export entry cases-source build-cases)
 
-  ;; Exact C11 copy of the replaced am_layout.c kernels (the oracle). `stage` is the exit code of the running check.
-  (def- drv-ref () -> str
-    (cat
-      "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include \"layout.h\"\n"
-      "static volatile int stage = 255;\n"
-      "static int64_t ref_sat_add(int64_t a, int64_t b) {\n"
-      "  if (b > 0 && a > INT64_MAX - b) return INT64_MAX;\n"
-      "  if (b < 0 && a < INT64_MIN - b) return INT64_MIN;\n"
-      "  return a + b;\n}\n"
-      "static int64_t ref_sat_sub(int64_t a, int64_t b) {\n"
-      "  if (b < 0 && a > INT64_MAX + b) return INT64_MAX;\n"
-      "  if (b > 0 && a < INT64_MIN + b) return INT64_MIN;\n"
-      "  return a - b;\n}\n"
-      "static int64_t ref_mul_u32_sat(int64_t a, uint32_t b) {\n"
-      "  if (a == 0 || b == 0U) return 0;\n"
-      "  uint64_t mag = a >= 0 ? (uint64_t)a : (uint64_t)(-(a + 1)) + 1ULL, ub = (uint64_t)b;\n"
-      "  if (a > 0) return (mag > (uint64_t)INT64_MAX / ub) ? INT64_MAX : (int64_t)(mag * ub);\n"
-      "  uint64_t neg_lim = (uint64_t)INT64_MAX + 1ULL;\n"
-      "  if (mag > neg_lim / ub) return INT64_MIN;\n"
-      "  uint64_t prod = mag * ub;\n"
-      "  return (prod >= neg_lim) ? INT64_MIN : -(int64_t)prod;\n}\n"
-      (drv-ref-flex)
-      (drv-ref-place)))
+  ;; Use the target's existing native or Wasm fixture allocator and process ABI.
+  (def entry ((target str) (obj str)) -> str (!io !exec !fs-ro)
+    (oa/need-absent (list obj))
+    (need-run (oa/fixture-driver "." target "tests/touch/leaf_s/helpers/layout_leaf_entry.aln" obj) 0)
+    (need-written (list obj))
+    obj)
 
-  ;; Oracle: justify-content positions (START, CENTER, END, BETWEEN, AROUND, EVENLY = 0..5).
-  (def- drv-ref-flex () -> str
-    (cat
-      "static int ref_flex(const int64_t *sizes, uint32_t n, int64_t inner, int64_t gap, uint8_t justify,\n"
-      "                    int64_t *out) {\n"
-      "  if (n == 0U) return 0;\n"
-      "  if (sizes == NULL || out == NULL) return -1;\n"
-      "  int64_t used = ref_mul_u32_sat(gap, n - 1U);\n"
-      "  for (uint32_t i = 0; i < n; ++i) used = ref_sat_add(used, sizes[i]);\n"
-      "  int64_t left = ref_sat_sub(inner, used);\n"
-      "  if (left < 0) left = 0;\n"
-      "  if (left > 0 && ((justify == 3 && n >= 2U) || justify == 5)) {\n"
-      "    int even = (justify == 5);\n"
-      "    int64_t k = even ? ((int64_t)n + 1) : (int64_t)(n - 1U);\n"
-      "    int64_t slot = left / k, r = left % k;\n"
-      "    int64_t pos = even ? (slot + (0 < r ? 1 : 0)) : 0;\n"
-      "    for (uint32_t i = 0; i < n; ++i) {\n"
-      "      out[i] = pos;\n"
-      "      int64_t rem = ((int64_t)(even ? i + 1U : i) < r) ? 1 : 0;\n"
-      "      pos = ref_sat_add(pos, ref_sat_add(sizes[i], ref_sat_add(gap, ref_sat_add(slot, rem))));\n"
-      "    }\n"
-      "    return 0;\n  }\n"
-      "  if (justify == 4 && left > 0) {\n"
-      "    int64_t slot = left / (int64_t)n, r = left % (int64_t)n;\n"
-      "    int64_t pos = (slot + (0 < r ? 1 : 0)) / 2;\n"
-      "    for (uint32_t i = 0; i < n; ++i) {\n"
-      "      int64_t si = slot + ((int64_t)i < r ? 1 : 0);\n"
-      "      out[i] = pos;\n"
-      "      if (i + 1U < n) {\n"
-      "        int64_t sn = slot + ((int64_t)(i + 1U) < r ? 1 : 0);\n"
-      "        int64_t mid = ref_sat_add(si - si / 2, sn / 2);\n"
-      "        pos = ref_sat_add(pos, ref_sat_add(sizes[i], ref_sat_add(gap, mid)));\n"
-      "      }\n"
-      "    }\n"
-      "    return 0;\n  }\n"
-      "  int64_t pos = (justify == 1) ? (left / 2) : (justify == 2 ? left : 0);\n"
-      "  for (uint32_t i = 0; i < n; ++i) {\n"
-      "    out[i] = pos;\n"
-      "    pos = ref_sat_add(pos, ref_sat_add(sizes[i], gap));\n"
-      "  }\n"
-      "  return 0;\n}\n"))
+  ;; The immutable test corpus is compiled once per target, not once per mutant.
+  (def cases-source () -> str !fs-ro
+    (cat "\n" (read-file "tests/touch/leaf_s/helpers/layout_leaf_cases.als")
+         "\n" (read-file "tests/touch/leaf_s/helpers/layout_geometry_cases.als")))
 
-  ;; Oracle: align-content line placement (CENTER..STRETCH = 1..5) with WRAP_REVERSE (wrap == 2).
-  (def- drv-ref-place () -> str
-    (cat
-      "static void ref_place(uint8_t ac, uint8_t wrap, int64_t cross_avail, int64_t gap,\n"
-      "                      const int64_t *line_sizes, uint32_t nlines, int64_t *out_pos, int64_t *out_sz) {\n"
-      "  if (nlines == 0U) return;\n"
-      "  int64_t sum = 0;\n"
-      "  for (uint32_t l = 0U; l < nlines; ++l) {\n"
-      "    out_sz[l] = line_sizes[l];\n"
-      "    sum += line_sizes[l];\n"
-      "  }\n"
-      "  int64_t used = sum + gap * (int64_t)(nlines - 1U);\n"
-      "  int64_t extra = cross_avail - used;\n"
-      "  if (ac == 5U && extra > 0) {\n"
-      "    int64_t q = extra / (int64_t)nlines;\n"
-      "    int64_t r = extra % (int64_t)nlines;\n"
-      "    for (uint32_t l = 0U; l < nlines; ++l) out_sz[l] += q + ((int64_t)l < r ? 1 : 0);\n"
-      "    extra = 0;\n"
-      "  }\n"
-      "  int64_t start = 0, step_gap = gap, rem = 0;\n"
-      "  if (extra > 0) {\n"
-      "    if (ac == 1U) {\n      start = extra / 2;\n"
-      "    } else if (ac == 2U) {\n      start = extra;\n"
-      "    } else if (ac == 3U && nlines > 1U) {\n"
-      "      step_gap = gap + extra / (int64_t)(nlines - 1U);\n"
-      "      rem = extra % (int64_t)(nlines - 1U);\n"
-      "    } else if (ac == 4U) {\n"
-      "      int64_t slot = extra / (int64_t)nlines;\n"
-      "      start = slot / 2;\n"
-      "      step_gap = gap + slot;\n"
-      "      rem = extra % (int64_t)nlines;\n"
-      "    }\n  }\n"
-      "  int64_t cur = start;\n"
-      "  for (uint32_t ord = 0U; ord < nlines; ++ord) {\n"
-      "    uint32_t l = (wrap == 2U) ? (nlines - 1U - ord) : ord;\n"
-      "    out_pos[l] = cur;\n"
-      "    cur += out_sz[l] + step_gap + ((int64_t)ord < rem ? 1 : 0);\n"
-      "  }\n}\n"))
-
-  ;; Fail-closed guards (exits 1..10) and hand-computed goldens (exits 20..28). Pointer 8 faults if it is ever read.
-  (def- drv-guards () -> str
-    (cat
-      "#define AT(k, cond) do { stage = (k); if (!(cond)) return (k); } while (0)\n"
-      "#define WILD ((int64_t *)(uintptr_t)8)\n"
-      "static int guards(void) {\n"
-      "  const int64_t z[1] = {0};\n"
-      "  const int64_t over = INT64_C(0x100000000);\n"
-      "  int64_t out[1] = {-87};\n"
-      "  AT(1, am_layout_s_flex_positions(NULL, 0, 0, 0, 0, NULL) == 0);\n"
-      "  AT(2, am_layout_s_flex_positions(NULL, 1, 0, 0, 0, out) == -1);\n"
-      "  AT(3, am_layout_s_flex_positions(z, 1, 0, 0, 0, NULL) == -1);\n"
-      "  AT(4, am_layout_s_flex_positions(z, -1, 0, 0, 0, out) == -1);\n"
-      "  AT(5, am_layout_s_flex_positions(WILD, over, 0, 0, 0, WILD) == -1);\n"
-      "  AT(6, am_layout_s_flex_positions(z, INT64_MIN, 0, 0, 0, out) == -1 && out[0] == -87);\n"
-      "  AT(7, am_layout_s_place_lines(3, 2, 100, 0, NULL, 3) == 0);\n"
-      "  AT(8, am_layout_s_place_lines(3, 2, 100, 0, out, -1) == 0 && out[0] == -87);\n"
-      "  AT(9, am_layout_s_place_lines(3, 2, 100, 0, WILD, over) == 0);\n"
-      "  AT(10, am_layout_s_place_lines(3, 1, 100, 0, out, 0) == 0 && out[0] == -87);\n"
-      "  return 0;\n}\n"
-      "static int goldens(void) {\n"
-      "  const int64_t sizes[] = {4, 7, 2};\n"
-      "  const int64_t want[6][3] = {{0,7,17}, {5,12,22}, {11,18,28}, {0,13,28}, {2,13,26}, {3,13,26}};\n"
-      "  int64_t out[3];\n"
-      "  for (int j = 0; j < 6; j++) {\n"
-      "    AT(20 + j, am_layout_s_flex_positions(sizes, 3, 30, 3, j, out) == 0);\n"
-      "    for (int i = 0; i < 3; i++) AT(20 + j, out[i] == want[j][i]);\n"
-      "  }\n"
-      "  const int64_t huge[] = {INT64_MAX, 1, -1};\n"
-      "  AT(27, am_layout_s_flex_positions(huge, 3, 0, INT64_MAX, 5, out) == 0);\n"
-      "  AT(27, out[0] == 0 && out[1] == INT64_MAX && out[2] == INT64_MAX);\n"
-      "  int64_t lines[9] = {4, 7, 2};\n"
-      "  const int64_t reverse[] = {22, 8, 0, 8, 11, 5};\n"
-      "  AT(28, am_layout_s_place_lines(5, 2, 30, 3, lines, 3) == 0);\n"
-      "  for (int i = 0; i < 6; i++) AT(28, lines[i + 3] == reverse[i]);\n"
-      "  return 0;\n}\n"))
-
-  ;; One leaf call versus the oracle with canaries on both sides of every written array.
-  (def- drv-diff () -> str
-    (cat
-      "#define COUNT 32\n"
-      "static int same(const int64_t *a, const int64_t *b, int n) {\n"
-      "  for (int i = 0; i < n; i++) if (a[i] != b[i]) return 0;\n  return 1;\n}\n"
-      "static int flex_same(const int64_t *sizes, uint32_t n, int64_t inner, int64_t gap, uint8_t justify) {\n"
-      "  int64_t a[COUNT + 2], b[COUNT + 2];\n"
-      "  for (int i = 0; i < COUNT + 2; i++) a[i] = b[i] = -87;\n"
-      "  const int64_t ra = ref_flex(sizes, n, inner, gap, justify, a + 1);\n"
-      "  const int64_t rb = am_layout_s_flex_positions(sizes, n, inner, gap, justify, b + 1);\n"
-      "  return ra == rb && same(a, b, COUNT + 2);\n}\n"
-      "static int place_same(const int64_t *sizes, uint32_t n, int64_t avail, int64_t gap, uint8_t ac,\n"
-      "                      uint8_t wrap) {\n"
-      "  int64_t a[3 * COUNT + 2], b[3 * COUNT + 2];\n"
-      "  for (int i = 0; i < 3 * COUNT + 2; i++) a[i] = b[i] = -87;\n"
-      "  for (uint32_t i = 0; i < n; i++) a[1 + i] = b[1 + i] = sizes[i];\n"
-      "  ref_place(ac, wrap, avail, gap, sizes, n, a + 1 + n, a + 1 + 2 * n);\n"
-      "  const int64_t rb = am_layout_s_place_lines(ac, wrap, avail, gap, b + 1, n);\n"
-      "  return rb == 0 && same(a, b, 3 * COUNT + 2);\n}\n"))
-
-  ;; Targeted rows: one per saturation edge, justify / align branch and remainder parity (exits 30+ and 70+).
-  (def- drv-rows () -> str
-    (cat
-      "#define MX INT64_MAX\n#define MN INT64_MIN\n"
-      "#define P62 INT64_C(0x4000000000000000)\n"
-      "struct flex_row { int64_t s[3]; uint32_t n; int64_t inner, gap; uint8_t j; };\n"
-      "static const struct flex_row flex_rows[] = {\n"
-      "  {{4,7,2}, 3, 30, 3, 0}, {{4,7,2}, 3, 30, 3, 1}, {{4,7,2}, 3, 30, 3, 2},\n" ;; 30..32
-      "  {{4,7,2}, 3, 30, 3, 3}, {{4,7,2}, 3, 30, 3, 4}, {{4,7,2}, 3, 30, 3, 5},\n" ;; 33..35
-      "  {{4,7,2}, 1, 30, 3, 3}, {{0,0,0}, 3, 11, 0, 4}, {{0,0,0}, 3, 8, 0, 4},\n" ;; 36..38
-      "  {{0,0,0}, 3, 11, 0, 5}, {{4,7,2}, 3, 30, -3, 2}, {{0,0,0}, 3, MX, P62, 2},\n" ;; 39..41
-      "  {{MX,0,0}, 3, 10, MN, 2}, {{MX,MX,0}, 3, MX, 0, 0}, {{MN,MN,5}, 3, 0, 0, 2},\n" ;; 42..44
-      "  {{-10,0,0}, 3, MX, 0, 2}, {{4,7,2}, 3, 19, 3, 2}, {{4,7,2}, 3, 24, 3, 3},\n" ;; 45..47
-      "  {{4,7,2}, 3, 30, 3, 6}, {{5,6,7}, 2, 40, 2, 4}, {{5,6,7}, 3, 29, 1, 5},\n" ;; 48..50
-      "};\n"
-      "struct place_row { int64_t s[3]; uint32_t n; int64_t avail, gap; uint8_t ac, wrap; };\n"
-      "static const struct place_row place_rows[] = {\n"
-      "  {{4,7,2}, 3, 30, 3, 0, 1}, {{4,7,2}, 3, 30, 3, 1, 1}, {{4,7,2}, 3, 30, 3, 2, 1},\n" ;; 70..72
-      "  {{4,7,2}, 3, 30, 3, 3, 1}, {{4,7,2}, 3, 30, 3, 4, 1}, {{4,7,2}, 3, 30, 3, 5, 1},\n" ;; 73..75
-      "  {{4,7,2}, 3, 30, 3, 0, 2}, {{4,7,2}, 3, 30, 3, 3, 2}, {{4,7,2}, 3, 30, 3, 5, 2},\n" ;; 76..78
-      "  {{4,7,2}, 1, 30, 3, 3, 1}, {{4,7,2}, 3, 10, 3, 2, 1}, {{4,7,2}, 3, 10, 3, 5, 2},\n" ;; 79..81
-      "  {{4,7,2}, 3, 30, 3, 6, 1}, {{4,7,2}, 3, 30, 3, 2, 0}, {{5,6,7}, 2, 40, 2, 4, 2},\n" ;; 82..84
-      "};\n"
-      "static int rows(void) {\n"
-      "  for (unsigned i = 0; i < sizeof(flex_rows) / sizeof(flex_rows[0]); i++) {\n"
-      "    const struct flex_row *r = &flex_rows[i];\n"
-      "    AT(30 + (int)i, flex_same(r->s, r->n, r->inner, r->gap, r->j));\n"
-      "  }\n"
-      "  for (unsigned i = 0; i < sizeof(place_rows) / sizeof(place_rows[0]); i++) {\n"
-      "    const struct place_row *r = &place_rows[i];\n"
-      "    AT(70 + (int)i, place_same(r->s, r->n, r->avail, r->gap, r->ac, r->wrap));\n"
-      "  }\n"
-      "  return 0;\n}\n"))
-
-  ;; Seeded differential corpora (exits 200 / 201): 12,000 flex and 12,000 placement cases against the oracle.
-  (def- drv-corpus () -> str
-    (cat
-      "static uint64_t rng = UINT64_C(0xbe21862b3745e411);\n"
-      "static uint64_t draw(void) {\n"
-      "  rng ^= rng << 13;\n  rng ^= rng >> 7;\n  rng ^= rng << 17;\n  return rng;\n}\n"
-      "static int64_t signed_bits(uint64_t v) {\n"
-      "  if (v <= INT64_MAX) return (int64_t)v;\n"
-      "  return INT64_MIN + (int64_t)(v - (UINT64_C(1) << 63));\n}\n"
-      "static int64_t dimension(unsigned wide) {\n"
-      "  uint64_t v = draw();\n"
-      "  if (!wide) return (int64_t)(v % 511) - 255;\n"
-      "  switch (v & 7) {\n"
-      "    case 0: return INT64_MIN;\n"
-      "    case 1: return INT64_MAX;\n"
-      "    case 2: return 0;\n"
-      "    default: return signed_bits(v);\n"
-      "  }\n}\n"
-      "static int corpora(void) {\n"
-      "  int64_t sizes[COUNT];\n"
-      "  for (unsigned k = 0; k < 12000; k++) {\n"
-      "    const uint32_t n = (uint32_t)(draw() % COUNT);\n"
-      "    const int64_t inner = dimension(k & 1), gap = dimension(k & 2);\n"
-      "    for (int i = 0; i < COUNT; i++) sizes[i] = dimension(k & 4);\n"
-      "    AT(200, flex_same(sizes, n, inner, gap, (uint8_t)(k % 7)));\n"
-      "  }\n"
-      "  for (unsigned k = 0; k < 12000; k++) {\n"
-      "    const uint32_t n = (uint32_t)(draw() % COUNT);\n"
-      "    const int64_t avail = (int64_t)(draw() & 0x3fffffff) - 0x10000000;\n"
-      "    const int64_t gap = (int64_t)(draw() % 61) - 8;\n"
-      "    for (int i = 0; i < COUNT; i++) sizes[i] = (int64_t)(draw() & ((k & 1) ? 0x1fffffff : 0x1ffff));\n"
-      "    AT(201, place_same(sizes, n, avail, gap, (uint8_t)(k % 7), (uint8_t)((k / 7) % 3)));\n"
-      "  }\n"
-      "  return 0;\n}\n"
-      (drv-resolve-corpus) (drv-geometry) (drv-boundaries) (drv-geometry-corpus) (drv-siblings)
-      (drv-records) (drv-limits)
-      "int run(void) {\n"
-      "  int rc = guards();\n"
-      "  if (rc == 0) rc = goldens();\n"
-      "  if (rc == 0) rc = rows();\n"
-      "  if (rc == 0) rc = corpora();\n"
-      "  if (rc == 0) rc = resolve_guards();\n"
-      "  if (rc == 0) rc = resolve_corpus();\n"
-      "  if (rc == 0) rc = boundaries();\n"
-      "  if (rc == 0) rc = geometry_corpus();\n"
-      "  if (rc == 0) rc = siblings();\n"
-      "  if (rc == 0) rc = records();\n"
-      "  if (rc == 0) rc = limits();\n"
-      "  return rc;\n}\n"))
-
-  ;; The freestanding-capable differential driver shared by native, AArch64 and Wasm32 legs.
-  (def driver () -> str
-    (cat (drv-ref) (drv-guards) (drv-diff) (drv-rows) (drv-resolve-helpers)
-         (drv-resolve-oracle) (drv-resolve-checks) (drv-corpus)))
-
-  ;; Native entry: a fault inside a check exits with that check's code, so crashing mutants stay exact-exit.
-  (def host-main () -> str
-    (cat "#include <signal.h>\n#include <stdlib.h>\n"
-         "static void trap(int sig) { (void)sig; _Exit(stage); }\n"
-         "int main(void) {\n"
-         "  signal(SIGSEGV, trap);\n  signal(SIGBUS, trap);\n  signal(SIGILL, trap);\n  signal(SIGFPE, trap);\n"
-         "  return run();\n}\n")))
+  ;; Native/AArch64 callers import standalone audited leaves; the pinned Wasm backend lacks extern-leaf.
+  (def build-cases ((dir str) (target str) (opt str)) -> str (!io !fs !fs-ro !exec)
+    (let* ((path (cat dir "/cases.als")) (obj (cat dir "/cases.o")) (wasm (equal target "wasm32-none"))
+           (allow (s/join-nonempty
+             (list "am_layout_s_flex_positions" "am_layout_s_place_lines" "am_layout_s_size" "am_layout_s_scroll"
+                   "am_layout_s_flex_resolve" "am_layout_s_flex" "am_layout_s_widths" "am_layout_s_lines"
+                   "am_layout_s_place" "am_layout_s_window") ",")))
+      (oa/need-absent (list path obj))
+      (write-file path (cat (read-file (if wasm (source) "tests/touch/leaf_s/helpers/layout_leaf_externs.als"))
+                            (cases-source)))
+      (need-run (append (list "build/alien" "--alien-s" "--target" target opt "--verify-ir")
+                       (if wasm nil (list "--allow-extern-leaf" allow))
+                       (list "--file" path "--out-obj" obj)) 0)
+      (need-written (list obj))
+      obj)))
