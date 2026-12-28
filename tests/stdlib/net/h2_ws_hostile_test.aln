@@ -128,6 +128,29 @@
   (let ((fl (flood-ns t 3000)) (ct (flood-ns nil 3000)))
     (or (fx<= fl (fx+ (fx* 4 ct) 5000000)) (and (fx> k 1) (flood-ok? (fx- k 1))))))
 
+;; n copies of the octet b built in one buffer (strings built this way may exceed the 64 MiB that cat allows).
+(def- fill-octets ((b i64) (n i64)) -> str
+  (fill-from (strbuf-new n) (rep (bytes-byte b) 65536) n))
+
+;; Appends the first n octets of repeated copies of blk to sb.
+(def- fill-from ((sb !strbuf) (blk str) (n i64)) -> str
+  (if (fx<= n 65536) (strbuf-to-str (strbuf-push-slice! sb blk 0 n)) (fill-from (strbuf-push-str! sb blk) blk (fx- n 65536))))
+
+;; True when the one-shot Huffman decoder refuses n copies of the octet b with exactly the message want.
+(def- oneshot-refuses ((b i64) (n i64) (want str)) -> bool
+  (match (hp/hpack-huffman-decode (fill-octets b n)) ((res/Ok _) nil) ((res/Err e) (equal e want))))
+
+;; True when huff-encode-into raises on the span [i .. n) of "abc".
+(def- encode-into-raises ((i i64) (n i64)) -> bool !try
+  (not (eq (at (xa-try (lambda () (strbuf-to-str (hf/huff-encode-into (strbuf-new 16) "abc" i n)))) 0) 'ok)))
+
+;; The one-shot Huffman decoder's limits of 268,435,440 output octets (178,956,968 zero octets hold 286 million symbols and
+;; size the buffer once) and as many input octets. Runs after the RSS reading, which bounds everything else.
+(def- t-huff-limits ((fails (list str))) -> (list str) (!io !try)
+  (->> fails
+    (note (must "one-shot Huffman output limit" (lambda () -> bool (oneshot-refuses 0 178956968 "hpack: Huffman string exceeds the decoded size limit")) 120000000000))
+    (note (must "one-shot Huffman input limit" (lambda () -> bool (oneshot-refuses 255 268435441 "hpack: Huffman string exceeds the decoded size limit")) 120000000000))))
+
 ;; HPACK bombs and malformed-integer attacks.
 (def- t-hpack-attacks ((fails (list str))) -> (list str) (!io !try)
   (let* ((pd (primed-decoder))
@@ -156,6 +179,9 @@
                            (fx= (hp-kind d16 (cat (hp/hpack-int-encode 64 6 1) (hp/hpack-int-encode 128 7 (len h40)) h40)) 2)
                            (fx= (hp-kind d16 (cat (hp/hpack-int-encode 16 4 15) (hp/hpack-int-encode 128 7 (len h40)) h40)) 2))))
                   50000000))
+      (note (if (and (encode-into-raises 0 4) (encode-into-raises 3 4) (encode-into-raises -10 2) (encode-into-raises -4 0) (not (encode-into-raises 0 3))
+                     (not (encode-into-raises 4 3)))
+              "" "huff-encode-into: a span past either end of the string must raise"))
       (note (must "huff-decode-fast32-s rejects OOB/empty/oversized slices and short LUTs without raising"
                   (lambda () -> bool
                     (let ((lut (hf/huff-lut32-new))
@@ -710,11 +736,11 @@
       (main-finish n seed f3 orc))))
 
 ;; Fuzzer and verdict after the crafted attacks and oracles (fails holds every failure label so far).
-(def- main-finish ((n i64) (seed i64) (f3 (list str)) (orc str)) -> str (!io !try !fs-ro)
+(def- main-finish ((n i64) (seed i64) (f2 (list str)) (orc str)) -> str (!io !try !fs-ro)
   (let* ((seeds (vec (seed-hpack) (seed-h2) (seed-h2-server) (seed-ws) (seed-ws-server) (seed-grpc)))
          (st (fuzz seeds 0 n (fxand (fx+ seed 1) 2147483647) (hp/hpack-decoder-new) (bind ((s h2/H2Conn) (_o str)) (h2/h2-conn-new t (h2/h2-settings-default) (h2/h2-limits-default)) s)
                    (cli0) (make-stats 0 0 0 0)))
-         (rss (vm-hwm)))
+         (rss (vm-hwm)) (f3 (t-huff-limits f2)))
     (if (and (null f3) (fx= (stats-raised st) 0) (fx< rss 1048576))
       (cat "H2WS_HOSTILE_OK ALL_TESTS_PASSED mutants=" (str (stats-total st)) " raised=0 max-us=" (str (fx/ (stats-max-ns st) 1000))
            " vmhwm-kb=" (str rss) " checksum=" (str (stats-sum st)) " oracles: " orc)

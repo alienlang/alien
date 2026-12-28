@@ -7,17 +7,19 @@
 ;;; a 257-lane `i32-vec` (`huff-enc-table-new` / `huff-encode-into-tbl`), flushing a big-endian bit accumulator
 ;;; 32 bits at a time. Decoding uses a 12-bit two-symbol lookup table (4,096 fast entries + canonical long-code
 ;;; tables, 4,449 lanes = 17.4 KiB / 17,796 B `i32-vec` for hpack or 12-bit `i64-vec` for legacy callers) and enforces RFC 7541
-;;; Section 5.2 (padding <= 7 all-ones bits, no explicit EOS).
+;;; Section 5.2 (padding <= 7 all-ones bits, no explicit EOS). One-shot decoding of up to 180 octets (`huff-decode-once`)
+;;; builds no table.
 
 (module http.hpack_huff
   (export huff-codes huff-enc-table-new huff-enc32-table-new huff-enc32-pair-new huff-encoded-len huff-encode-into
           huff-encode-into-tbl huff-encode-into-tbl32 huff-encode-full huff-encode huff-push-str huff-push-prefixed-str
           huff-lut-new huff-lut32-new huff-decode huff-decode-limit huff-decode-limit32 huff-decode-fast32
-          huff-decode-fast32-s huff-decode-fast32-s-trusted huff-err-text)
+          huff-decode-fast32-s huff-decode-fast32-s-trusted huff-decode-once huff-err-text)
 
   ;; RFC 7541 Appendix B canonical code bit lengths for symbols 0..255 + EOS (256), biased by +48 ('5'..'N').
-  (def- huff-lens-str () -> str
+  (defmacro huff-lens-lit ()
     "=GLLLLLLLHNLLNLLLLLLLLNLLLLLLLLL6::<=68;::8;8666555666666678?6<:=67777777777777777777777878=C=>6?56565666577666567655677777?;>=LDFDDFFFGFGGGGGHGHHFGHGGGGEFGFGGHFEDFFGGEGFFHEFGGEEFEGFGGDFFFGFFGJJDCFGFIJJJKKJHICEJKKJKHEEJJLKKKDHDEFEEGFFIIHHJGJKJJKKKKKLKKKKKJN")
+  (def- huff-lens-str () -> str (huff-lens-lit))
 
   ;; Five 6-bit base-64 (+48) printable-ASCII characters per 30-bit canonical code (zero startup shadow slots).
   (def- huff-codes-str () -> str
@@ -1099,6 +1101,45 @@
                   (dec32-lim lut s (fxshl i 8) 0 (fxor n (fxshl cap 28)) (strbuf-new 16)))))
              (t (dec32-lim lut s (fxshl i 8) 0 (fxor n (fxshl cap 28))
                            (strbuf-new (if (fx< want (fx+ cap 16)) want (fx+ cap 16))))))))))
+
+  ;; Expands to the 256 octet symbols in canonical order (by code length, then value), computed at compile time.
+  (defmacro huff-canon-lit ()
+    (let ((go (lambda (me l s acc)
+                (cond ((< l 5) acc)
+                      ((< s 0) (me me (- l 1) 255 acc))
+                      ((= (byte (huff-lens-lit) s) (+ l 48)) (me me l (- s 1) (cons (bytes-byte s) acc)))
+                      (t (me me l (- s 1) acc))))))
+      (bytes-concat (go go 30 255 nil))))
+
+  ;; First symbol of at least l bits in the 30-bit window w, as length << 8 | symbol, or -1 for EOS. fc is the first code of
+  ;; length l and k its canonical index; the codes of 30 bits end with EOS, at index 256.
+  (def- canon-scan ((w i64) (l i64) (fc i64) (k i64)) -> i64
+    (let* ((cnt (fx- (byte (huff-counts-str) l) 48)) (d (fx- (fxshr w (fx- 30 l)) fc)))
+      (cond
+        ((fx>= d cnt) (canon-scan w (fx+ l 1) (fxshl (fx+ fc cnt) 1) (fx+ k cnt)))
+        ((fx>= (fx+ k d) 256) -1)
+        (t (fxor (fxshl l 8) (byte (huff-canon-lit) (fx+ k d)))))))
+
+  ;; Table-free decoder, one symbol per step, from bit offset bit of s; the code bits end at offset end and 8 more octets
+  ;; follow them. Each step loads its 30 bits afresh: a left shift by up to 7 pushes the used bits off the top of the 64-bit
+  ;; word, and at least 57 stay.
+  (def- dec-plain ((sb !strbuf) (s str) (bit i64) (end i64)) -> (values str i64)
+    (let* ((w (u64-fx (u64-shr (u64-shl (u64-bswap (bytes-u64-at s (fxshr bit 3))) (fxand bit 7)) 34) 1073741823))
+           (hit (canon-scan w 5 0 0))
+           (l (fxand (fxshr hit 8) 31)) (rem (fx- end bit)))
+      (cond
+        ((and (fx>= hit 0) (fx<= l rem)) (dec-plain (strbuf-push-byte! sb (fxand hit 255)) s (fx+ bit l) end))
+        ;; Only EOS has no hit, and it needs all 30 bits; with fewer left, they must be padding.
+        ((fx>= rem 30) (values "" 1))
+        (t (dec-end (fxshr w (fx- 30 rem)) rem 288 sb)))))
+
+  ;; Decodes all of s with no table to pass in, with the results of huff-decode-limit32 at limit 2n + 8. Building the table
+  ;; costs more than decoding 180 octets (at most 288 symbols) without it; longer input takes the limit-checked decoder.
+  (def huff-decode-once ((s str)) -> (values str i64)
+    (let ((n (len s)))
+      (if (fx<= n 180)
+        (dec-plain (strbuf-new (fx+ (fx+ n (fxshr n 1)) (fx+ (fxshr n 3) 8))) (cat s "00000000") 0 (fxshl n 3))
+        (huff-decode-limit32 (huff-lut32-new) s 0 n (fx+ (fx* n 2) 8)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Legacy i64-vec Decoder (API parity for callers passing huff-lut-new)

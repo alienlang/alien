@@ -86,7 +86,7 @@
     pack-hdr-st parse-req-start-fast parse-status-start-fast parse-hdrs-fast parse-hdrs-from-bounded
     check-hdr-line-prefix size-and-validate-trailers presize-chunked push-hex write-chunks write-hdr-pairs
     fmt-request-fast fmt-response-fast fmt-request-str fmt-response-str
-    all-cookie-octets-loop scan-qdtext-ascii))
+    cookie-pair-raw scan-qdtext-ascii))
 
   ;; Sequential Result binder: binds each (var expr) to the res/Ok payload of expr in order and passes the first
   ;; res/Err payload to the constructor on-err; expands to the nested match forms it replaces.
@@ -1438,46 +1438,16 @@
   (def http-header-get-all ((headers (list (pair str str))) (name str)) -> (list str)
     (header-get-all-loop headers name nil))
 
-  ;; Parses one RFC 6265 cookie-pair s[a .. b) in a single fused tchar scan to '=' without Result/pair alloc.
-  (def- parse-cookie-pair-mv ((s str) (a i64) (b i64)) -> (values str str (? str))
-    (let ((eq-pos (scan-tchars s a b)))
-      (if (and (fx> eq-pos a) (fx< eq-pos b) (fx= (byte s eq-pos) 61))
-        (let ((vs (fx+ eq-pos 1)))
-          (cond
-            ((fx= vs b) (values (sub s a eq-pos) "" nil))
-            ((fx= (byte s vs) 34)
-             (if (and (fx>= (fx- b vs) 2)
-                      (fx= (byte s (fx- b 1)) 34)
-                      (all-cookie-octets-loop s (fx+ vs 1) (fx- b 1)))
-               (values (sub s a eq-pos) (sub s (fx+ vs 1) (fx- b 1)) nil)
-               (values "" "" "http1: malformed quoted cookie value")))
-            ((all-cookie-octets-loop s vs b)
-             (values (sub s a eq-pos) (sub s vs b) nil))
-            (t (values "" "" "http1: invalid character in cookie value"))))
-        (let ((ep (find-byte-in s a b 61)))
-          (cond
-            ((fx< ep 0) (values "" "" "http1: missing '=' in Cookie pair"))
-            ((fx= ep a) (values "" "" "http1: empty cookie name"))
-            (t (values "" "" "http1: invalid character in cookie name")))))))
-
-  ;; Loops over semicolon-separated RFC 6265 Cookie pairs, enforcing a 4,096-cookie safety cap.
+  ;; Loops over semicolon-separated RFC 6265 Cookie pairs in validated s[i .. end), enforcing a 4,096-cookie safety cap,
+  ;; which only an empty pair precedes.
   (def- parse-cookies-loop ((s str) (i i64) (end i64) (cnt i64)
                             (acc (list (pair str str)))) -> (res/Result (list (pair str str)) str)
-    (let* ((semi (find-byte-in s i end 59))
-           (seg-end (if (fx< semi 0) end semi))
-           (a (skip-ows s i seg-end))
-           (b (rskip-ows s a seg-end)))
+    (bind ((k str) (v str) (p i64) (err (? str))) (cookie-pair-raw s i end)
       (cond
-        ((fx>= a b) (res/Err "http1: empty cookie pair in Cookie header"))
-        ((fx>= cnt 4096) (res/Err "http1: too many cookies in Cookie header"))
-        (t
-         (bind ((k str) (v str) (err (? str))) (parse-cookie-pair-mv s a b)
-           (if (not (null err))
-             (res/Err err)
-             (let ((acc2 (cons (cons k v) acc)))
-               (if (fx< semi 0)
-                 (res/Ok (reverse acc2))
-                 (parse-cookies-loop s (fx+ semi 1) end (fx+ cnt 1) acc2)))))))))
+        ((and (fx>= cnt 4096) (fx>= p 0)) (res/Err "http1: too many cookies in Cookie header"))
+        ((not (null err)) (res/Err err))
+        ((fx>= p end) (res/Ok (reverse (cons (cons k v) acc))))
+        (t (parse-cookies-loop s (fx+ p 1) end (fx+ cnt 1) (cons (cons k v) acc))))))
 
   ;; Parses an RFC 6265 Cookie header value into ordered (name . value) pairs; empty/OWS-only yields nil.
   (def http-parse-cookies ((header-val str)) -> (res/Result (list (pair str str)) str)
