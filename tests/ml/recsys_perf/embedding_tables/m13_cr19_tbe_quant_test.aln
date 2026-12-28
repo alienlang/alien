@@ -11,6 +11,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import pure_drivers.cuda_oracle_runner :as drv)
 (import ml_recsys_perf_effect_helpers :only (sanitize-enabled-p))
 (import ml_recsys_perf_pure_helpers :only (idx-or-end make-quant-src max-abs-diff p-refs))
 
@@ -204,339 +205,6 @@
 ;; Gate 2: Live GPU Driver-API Parity, 719 Traps, Sanitizer & A100 Bandwidth Bench
 ;; ---------------------------------------------------------------------------
 
-;; C11 CUDA Driver-API harness (part 1: dlopen libcuda, fp16/bf16 converters, quantizer).
-(def- c-driver-p1 () -> str
-  (string-join
-    (list
-      "#include <dlfcn.h>"
-      "#include <math.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#include <sys/wait.h>"
-      "#include <unistd.h>"
-      "typedef int CUresult; typedef uint64_t CUdeviceptr;"
-      "typedef void* CUcontext; typedef void* CUmodule; typedef void* CUfunction; typedef void* CUevent;"
-      "static CUresult (*p_cuInit)(unsigned);"
-      "static CUresult (*p_cuDeviceGet)(int*, int);"
-      "static CUresult (*p_cuCtxCreate)(CUcontext*, unsigned, int);"
-      "static CUresult (*p_cuCtxDestroy)(CUcontext);"
-      "static CUresult (*p_cuCtxSynchronize)(void);"
-      "static CUresult (*p_cuModuleLoadDataEx)(CUmodule*, const void*, unsigned, void*, void**);"
-      "static CUresult (*p_cuModuleGetFunction)(CUfunction*, CUmodule, const char*);"
-      "static CUresult (*p_cuModuleUnload)(CUmodule);"
-      "static CUresult (*p_cuMemAlloc)(CUdeviceptr*, size_t);"
-      "static CUresult (*p_cuMemFree)(CUdeviceptr);"
-      "static CUresult (*p_cuMemcpyHtoD)(CUdeviceptr, const void*, size_t);"
-      "static CUresult (*p_cuMemcpyDtoH)(void*, CUdeviceptr, size_t);"
-      "static CUresult (*p_cuLaunchKernel)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void*, void**, void**);"
-      "static CUresult (*p_cuEventCreate)(CUevent*, unsigned);"
-      "static CUresult (*p_cuEventDestroy)(CUevent);"
-      "static CUresult (*p_cuEventRecord)(CUevent, void*);"
-      "static CUresult (*p_cuEventSynchronize)(CUevent);"
-      "static CUresult (*p_cuEventElapsedTime)(float*, CUevent, CUevent);"
-      "static int load_cuda(void) {"
-      "  void *h = dlopen(\"libcuda.so.1\", RTLD_NOW); if (!h) return 0;"
-      "  *(void**)&p_cuInit = dlsym(h, \"cuInit\");"
-      "  *(void**)&p_cuDeviceGet = dlsym(h, \"cuDeviceGet\");"
-      "  *(void**)&p_cuCtxCreate = dlsym(h, \"cuCtxCreate_v2\");"
-      "  *(void**)&p_cuCtxDestroy = dlsym(h, \"cuCtxDestroy_v2\");"
-      "  *(void**)&p_cuCtxSynchronize = dlsym(h, \"cuCtxSynchronize\");"
-      "  *(void**)&p_cuModuleLoadDataEx = dlsym(h, \"cuModuleLoadDataEx\");"
-      "  *(void**)&p_cuModuleGetFunction = dlsym(h, \"cuModuleGetFunction\");"
-      "  *(void**)&p_cuModuleUnload = dlsym(h, \"cuModuleUnload\");"
-      "  *(void**)&p_cuMemAlloc = dlsym(h, \"cuMemAlloc_v2\");"
-      "  *(void**)&p_cuMemFree = dlsym(h, \"cuMemFree_v2\");"
-      "  *(void**)&p_cuMemcpyHtoD = dlsym(h, \"cuMemcpyHtoD_v2\");"
-      "  *(void**)&p_cuMemcpyDtoH = dlsym(h, \"cuMemcpyDtoH_v2\");"
-      "  *(void**)&p_cuLaunchKernel = dlsym(h, \"cuLaunchKernel\");"
-      "  *(void**)&p_cuEventCreate = dlsym(h, \"cuEventCreate\");"
-      "  *(void**)&p_cuEventDestroy = dlsym(h, \"cuEventDestroy_v2\");"
-      "  *(void**)&p_cuEventRecord = dlsym(h, \"cuEventRecord\");"
-      "  *(void**)&p_cuEventSynchronize = dlsym(h, \"cuEventSynchronize\");"
-      "  *(void**)&p_cuEventElapsedTime = dlsym(h, \"cuEventElapsedTime\");"
-      "  return p_cuInit && p_cuDeviceGet && p_cuCtxCreate && p_cuModuleUnload && p_cuLaunchKernel && p_cuEventCreate;"
-      "}"
-      "static float bf2f(uint16_t h){ uint32_t u = ((uint32_t)h)<<16; float f; memcpy(&f,&u,4); return f; }"
-      "static uint16_t f2h(float x){"
-      "  uint32_t u; memcpy(&u,&x,4); uint32_t s=(u>>16)&0x8000; int e=((u>>23)&0xff)-127+15; uint32_t m=u&0x7fffff;"
-      "  if(e<=0) return (uint16_t)s; if(e>=31) return (uint16_t)(s|0x7c00);"
-      "  return (uint16_t)(s|((uint32_t)e<<10)|((m+0xfff+((m>>13)&1))>>13));"
-      "}"
-      "static float h2f(uint16_t h){"
-      "  uint32_t s=((uint32_t)(h&0x8000))<<16; int e=(h>>10)&0x1f; uint32_t m=h&0x3ff;"
-      "  uint32_t u=(e==0)?s:(s|((uint32_t)(e-15+127)<<23)|(m<<13)); float f; memcpy(&f,&u,4); return f;"
-      "}"
-      "static uint64_t xrng(uint64_t *s){ *s = *s*6364136223846793005ULL + 1442695040888963407ULL; return *s; }"
-      "static float rf(uint64_t *s, float sc){ return (float)((double)(xrng(s)>>11)*(1.0/9007199254740992.0)*2.0-1.0)*sc; }"
-      "static char *read_file(const char *p){ FILE *f=fopen(p,\"rb\"); if(!f) return NULL; fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET); char *b=malloc(n+1); if(fread(b,1,n,f)!=(size_t)n){free(b);fclose(f);return NULL;} b[n]=0; fclose(f); return b; }")
-    "\n"))
-
-;; C11 CUDA Driver-API harness (part 2: exact-size FP64 parity across f32/f16/inline qp-modes).
-(def- c-driver-p2 () -> str
-  (string-join
-    (list
-      "static int test_parity(const char *dir, const char *kn, int bits, int dt, int is_mean, int wt, int qm, int T, int B, int D, int rpt, int out_pad, int w_pad) {"
-      "  char path[512]; snprintf(path,sizeof(path),\"%s/%s.ptx\",dir,kn);"
-      "  char *ptx = read_file(path); if(!ptx){fprintf(stderr,\"missing %s\\n\",path); return 1;}"
-      "  CUmodule mod = NULL; CUfunction fn;"
-      "  if(p_cuModuleLoadDataEx(&mod, ptx, 0, NULL, NULL)!=0 || p_cuModuleGetFunction(&fn, mod, kn)!=0){fprintf(stderr,\"load fail %s\\n\",kn); if(mod) p_cuModuleUnload(mod); free(ptx); return 1;}"
-      "  free(ptx);"
-      "  int nrows = T * rpt, nbags = T * B, rb_raw = (bits==4) ? ((D+1)/2) : D;"
-      "  int qpoff = (rb_raw + 3) & ~3, rb = (qm==2) ? ((bits==4) ? ((qpoff+11)&~7) : ((qpoff+19)&~15)) : rb_raw;"
-      "  uint8_t *hw = calloc((size_t)nrows*rb, 1); float *hqp = calloc((size_t)nrows*2, 4); uint16_t *hqph = calloc((size_t)nrows*2, 2);"
-      "  uint32_t *htoff = malloc((size_t)T*4), *hoff = malloc((size_t)(nbags+1)*4);"
-      "  uint64_t rng = 0x9e3779b97f4a7c15ULL ^ (uint64_t)(bits*13 + dt*7 + is_mean*5 + wt*3 + qm*31 + T*19 + D*29 + out_pad*11 + w_pad*17);"
-      "  for(int t=0;t<T;t++) htoff[t] = (uint32_t)(t * rpt);"
-      "  for(int r=0;r<nrows;r++){"
-      "    float sc = (bits==4) ? (0.01f + 0.005f*(float)(xrng(&rng)&7)) : (0.0008f + 0.0004f*(float)(xrng(&rng)&7));"
-      "    float bi = rf(&rng, 0.2f);"
-      "    uint16_t sh = f2h(sc), bh = f2h(bi);"
-      "    hqp[2*r] = (qm==0) ? sc : h2f(sh); hqp[2*r+1] = (qm==0) ? bi : h2f(bh);"
-      "    hqph[2*r] = sh; hqph[2*r+1] = bh;"
-      "    for(int b=0;b<rb_raw;b++) hw[(size_t)r*rb+b] = (uint8_t)(xrng(&rng)>>56);"
-      "    if(qm==2){ memcpy(hw+(size_t)r*rb+qpoff, &sh, 2); memcpy(hw+(size_t)r*rb+qpoff+2, &bh, 2); }"
-      "  }"
-      "  uint32_t nnz = 0; hoff[0] = 0;"
-      "  for(int bag=0;bag<nbags;bag++){"
-      "    uint32_t bl = (bag % 7 == 0) ? 0u : (1u + (uint32_t)(xrng(&rng) % 9u));"
-      "    nnz += bl; hoff[bag+1] = nnz;"
-      "  }"
-      "  uint32_t *hidx = malloc((size_t)(nnz?nnz:1)*4); float *hpw = malloc((size_t)(nnz?nnz:1)*4);"
-      "  for(uint32_t k=0;k<nnz;k++){ hidx[k] = (uint32_t)(xrng(&rng) % (uint64_t)rpt); hpw[k] = 0.25f + (float)(xrng(&rng)&7)*0.25f; }"
-      "  size_t eb = (dt==0)?4:2, out_n = (size_t)nbags*D, qp_bytes = (qm==0) ? (size_t)nrows*8 : (size_t)nrows*4;"
-      "  CUdeviceptr dw0=0,dqp=0,didx=0,doff=0,dtoff=0,dpw=0,dout0=0;"
-      "  p_cuMemAlloc(&dw0,(size_t)nrows*rb+(size_t)w_pad);"
-      "  if(qm!=2) p_cuMemAlloc(&dqp,qp_bytes);"
-      "  p_cuMemAlloc(&didx,(size_t)(nnz?nnz:1)*4); p_cuMemAlloc(&doff,(size_t)(nbags+1)*4);"
-      "  p_cuMemAlloc(&dtoff,(size_t)T*4); p_cuMemAlloc(&dpw,(size_t)(nnz?nnz:1)*4); p_cuMemAlloc(&dout0,out_n*eb+(size_t)out_pad);"
-      "  CUdeviceptr dw = dw0 + (size_t)w_pad, dout = dout0 + (size_t)out_pad;"
-      "  p_cuMemcpyHtoD(dw,hw,(size_t)nrows*rb);"
-      "  if(qm==0) p_cuMemcpyHtoD(dqp,hqp,qp_bytes); else if(qm==1) p_cuMemcpyHtoD(dqp,hqph,qp_bytes);"
-      "  if(nnz){ p_cuMemcpyHtoD(didx,hidx,(size_t)nnz*4); p_cuMemcpyHtoD(dpw,hpw,(size_t)nnz*4); }"
-      "  p_cuMemcpyHtoD(doff,hoff,(size_t)(nbags+1)*4); p_cuMemcpyHtoD(dtoff,htoff,(size_t)T*4);"
-      "  uint64_t lw=(uint64_t)nrows*rb, lqp=(uint64_t)nrows*2, li=nnz, lo=(uint64_t)nbags+1, lt=T, lpw=nnz, lout=out_n;"
-      "  uint32_t uT=T, uB=B, uD=D, uNR=nrows, uNNZ=nnz;"
-      "  void *args[20]; int na=0;"
-      "  args[na++]=&dw; args[na++]=&lw;"
-      "  if(qm!=2){ args[na++]=&dqp; args[na++]=&lqp; }"
-      "  args[na++]=&didx; args[na++]=&li; args[na++]=&doff; args[na++]=&lo; args[na++]=&dtoff; args[na++]=&lt;"
-      "  if(wt){ args[na++]=&dpw; args[na++]=&lpw; }"
-      "  args[na++]=&dout; args[na++]=&lout; args[na++]=&uT; args[na++]=&uB; args[na++]=&uD; args[na++]=&uNR; args[na++]=&uNNZ;"
-      "  unsigned gx = (unsigned)((nbags + 31)/32);"
-      "  CUresult rc = p_cuLaunchKernel(fn, gx,1,1, 256,1,1, 0, NULL, args, NULL);"
-      "  CUresult src = p_cuCtxSynchronize();"
-      "  int bad = (rc!=0 || src!=0) ? 1 : 0;"
-      "  if(bad) fprintf(stderr,\"launch err %s rc=%d src=%d\\n\",kn,rc,src);"
-      "  uint8_t *ho = bad ? NULL : malloc(out_n*eb);"
-      "  if(!bad) p_cuMemcpyDtoH(ho,dout,out_n*eb);"
-      "  double maxe = 0.0, tol = (dt==0)?1e-5:2e-2, rtol = (dt==0)?1e-5:(dt==1?5e-3:1e-3);"
-      "  for(int bag=0;!bad && bag<nbags;bag++){"
-      "    int t = bag / B; uint32_t st = hoff[bag], en = hoff[bag+1], bl = en - st;"
-      "    for(int c=0;c<D;c++){"
-      "      double acc = 0.0;"
-      "      for(uint32_t k=st;k<en;k++){"
-      "        uint32_t r = htoff[t] + hidx[k];"
-      "        uint8_t b = hw[(size_t)r*rb + (bits==4?(c>>1):c)];"
-      "        int qv = (bits==4) ? ((c&1)?((b>>4)&15):(b&15)) : (int)b;"
-      "        double val = (double)qv * (double)hqp[2*r] + (double)hqp[2*r+1];"
-      "        if(wt) val *= (double)hpw[k];"
-      "        acc += val;"
-      "      }"
-      "      if(is_mean && bl>0) acc /= (double)bl;"
-      "      size_t oi = (size_t)bag*D + c;"
-      "      double got = (dt==0) ? (double)((float*)ho)[oi] : (dt==1 ? (double)bf2f(((uint16_t*)ho)[oi]) : (double)h2f(((uint16_t*)ho)[oi]));"
-      "      double df = fabs(got - acc); if(df > maxe) maxe = df;"
-      "      if(df > tol + rtol*fabs(acc)) bad++;"
-      "    }"
-      "  }"
-      "  if(bad && rc==0 && src==0) fprintf(stderr,\"PARITY FAIL %s qm=%d T=%d B=%d D=%d opad=%d wpad=%d maxe=%.6g bad=%d\\n\",kn,qm,T,B,D,out_pad,w_pad,maxe,bad);"
-      "  p_cuMemFree(dw0); if(dqp) p_cuMemFree(dqp); p_cuMemFree(didx); p_cuMemFree(doff); p_cuMemFree(dtoff); p_cuMemFree(dpw); p_cuMemFree(dout0);"
-      "  p_cuModuleUnload(mod);"
-      "  free(hw);free(hqp);free(hqph);free(htoff);free(hoff);free(hidx);free(hpw);free(ho);"
-      "  return bad ? 1 : 0;"
-      "}")
-    "\n"))
-
-;; C11 CUDA Driver-API harness (part 3: fresh-process 719 traps + checked A100 bandwidth benchmark).
-(def- c-driver-p3 () -> str
-  (string-join
-    (list
-      "static int exec_trap(const char *self, const char *dir, const char *kn, int bits, int dt, int wt, int mode) {"
-      "  pid_t pid = fork(); if(pid > 0){ int st=0; waitpid(pid,&st,0); return (WIFEXITED(st) && WEXITSTATUS(st)==0)?0:1; }"
-      "  char sb[8],sd[8],sw[8],sm[8]; snprintf(sb,8,\"%d\",bits); snprintf(sd,8,\"%d\",dt); snprintf(sw,8,\"%d\",wt); snprintf(sm,8,\"%d\",mode);"
-      "  execl(self, self, \"--trap\", dir, kn, sb, sd, sw, sm, (char*)NULL); _exit(127);"
-      "}"
-      "static int run_trap(const char *dir, const char *kn, int bits, int dt, int wt, int mode) {"
-      "  if(!load_cuda()) return 3;"
-      "  CUcontext ctx; int dev=0; if(p_cuInit(0)!=0 || p_cuDeviceGet(&dev,0)!=0 || p_cuCtxCreate(&ctx,0,dev)!=0) return 4;"
-      "  char path[512]; snprintf(path,sizeof(path),\"%s/%s.ptx\",dir,kn); char *ptx=read_file(path); if(!ptx) return 5;"
-      "  CUmodule mod=NULL; CUfunction fn;"
-      "  if(p_cuModuleLoadDataEx(&mod,ptx,0,NULL,NULL)!=0 || p_cuModuleGetFunction(&fn,mod,kn)!=0){ if(mod) p_cuModuleUnload(mod); free(ptx); return 6; }"
-      "  free(ptx);"
-      "  uint32_t T=2, B=4, D=16, nrows=16, nnz=8, nbags=8, rb=(bits==4)?8:16;"
-      "  uint32_t hoff[9]={0,1,2,3,4,5,6,7,8}, hidx[8]={0,1,2,3,0,1,2,3}, htoff[2]={0,8};"
-      "  if(mode==18){ hoff[2]=5; hoff[3]=2; }"
-      "  if(mode==19){ hoff[8]=9; }"
-      "  if(mode==20){ hidx[5]=8; }"
-      "  if(mode==21){ htoff[1]=0xffffffffu; hidx[5]=2; }"
-      "  CUdeviceptr dw,dqp,didx,doff,dtoff,dpw,dout;"
-      "  p_cuMemAlloc(&dw,nrows*rb); p_cuMemAlloc(&dqp,nrows*8); p_cuMemAlloc(&didx,nnz*4);"
-      "  p_cuMemAlloc(&doff,(nbags+1)*4); p_cuMemAlloc(&dtoff,T*4); p_cuMemAlloc(&dpw,nnz*4); p_cuMemAlloc(&dout,nbags*D*4);"
-      "  p_cuMemcpyHtoD(doff,hoff,sizeof(hoff)); p_cuMemcpyHtoD(didx,hidx,sizeof(hidx)); p_cuMemcpyHtoD(dtoff,htoff,sizeof(htoff));"
-      "  uint64_t lw=nrows*rb, lqp=nrows*2, li=nnz, lo=nbags+1, lt=T, lpw=nnz, lout=nbags*D;"
-      "  unsigned gx=1, gy=1, gz=1, bx=256;"
-      "  if(mode==1) bx=128; else if(mode==2) gy=2; else if(mode==3) gz=2; else if(mode==4) gx=2;"
-      "  else if(mode==5) T=0; else if(mode==6) B=0; else if(mode==7) D=0; else if(mode==8) nrows=0;"
-      "  else if(mode==9) lw--; else if(mode==10) lqp--; else if(mode==11) li--; else if(mode==12) lo--;"
-      "  else if(mode==13) lt--; else if(mode==14) lout--; else if(mode==15) lpw--;"
-      "  else if(mode==16) dqp+=4; else if(mode==17) dout+=(dt==0?2:1);"
-      "  else if(mode==22){ D=65537u; lw=1000000000ULL; lout=1000000000ULL; }"
-      "  else if(mode==23){ D=0xffffffffu; lw=1000000000ULL; lout=1000000000ULL; }"
-      "  void *auw[]={&dw,&lw,&dqp,&lqp,&didx,&li,&doff,&lo,&dtoff,&lt,&dout,&lout,&T,&B,&D,&nrows,&nnz};"
-      "  void *awt[]={&dw,&lw,&dqp,&lqp,&didx,&li,&doff,&lo,&dtoff,&lt,&dpw,&lpw,&dout,&lout,&T,&B,&D,&nrows,&nnz};"
-      "  CUresult rc = p_cuLaunchKernel(fn,gx,gy,gz,bx,1,1,0,NULL,wt?awt:auw,NULL);"
-      "  CUresult src = p_cuCtxSynchronize();"
-      "  int ok = (mode==0) ? (rc==0 && src==0) : (rc==0 && src==719);"
-      "  if(!ok) fprintf(stderr,\"TRAP CASE %d (bits=%d wt=%d) FAILED: rc=%d src=%d\\n\",mode,bits,wt,rc,src);"
-      "  p_cuModuleUnload(mod);"
-      "  return ok?0:1;"
-      "}"
-      "static int load_mod(const char *dir, const char *kn, CUmodule *m, CUfunction *f) {"
-      "  char path[512]; snprintf(path,512,\"%s/%s.ptx\",dir,kn);"
-      "  char *ptx = read_file(path); if(!ptx){fprintf(stderr,\"missing %s\\n\",path); return 1;}"
-      "  CUresult r1 = p_cuModuleLoadDataEx(m,ptx,0,NULL,NULL);"
-      "  CUresult r2 = (r1==0) ? p_cuModuleGetFunction(f,*m,kn) : r1;"
-      "  free(ptx); if(r1!=0||r2!=0){fprintf(stderr,\"load %s r1=%d r2=%d\\n\",kn,r1,r2); return 1;} return 0;"
-      "}"
-      "static int bench_k(const char *nm, CUfunction fn, unsigned gx, void **args, CUevent e0, CUevent e1, float *ms) {"
-      "  for(int i=0;i<5;i++){ CUresult r=p_cuLaunchKernel(fn,gx,1,1,256,1,1,0,NULL,args,NULL); if(r!=0){fprintf(stderr,\"bench warmup %s rc=%d\\n\",nm,r); return 1;} }"
-      "  CUresult rs = p_cuCtxSynchronize(); if(rs!=0){fprintf(stderr,\"bench warmup sync %s rc=%d\\n\",nm,rs); return 1;}"
-      "  if(p_cuEventRecord(e0,NULL)!=0) return 1;"
-      "  for(int i=0;i<20;i++){ CUresult r=p_cuLaunchKernel(fn,gx,1,1,256,1,1,0,NULL,args,NULL); if(r!=0){fprintf(stderr,\"bench run %s rc=%d\\n\",nm,r); return 1;} }"
-      "  if(p_cuEventRecord(e1,NULL)!=0 || p_cuEventSynchronize(e1)!=0 || p_cuEventElapsedTime(ms,e0,e1)!=0){fprintf(stderr,\"bench event %s failed\\n\",nm); return 1;}"
-      "  *ms /= 20.0f; return 0;"
-      "}"
-      "static int run_bench(const char *dir) {"
-      "  const int T=26, RPT=200000, D=128, B=2048, L=40;"
-      "  const uint32_t nrows=(uint32_t)(T*RPT), nbags=(uint32_t)(T*B), nnz=(uint32_t)((uint64_t)nbags*L);"
-      "  CUmodule m4=NULL,m8=NULL,m4h=NULL,m8h=NULL,m4i=NULL,m8i=NULL,m16=NULL;"
-      "  CUfunction f4,f8,f4h,f8h,f4i,f8i,f16;"
-      "  int err = 0;"
-      "  err |= load_mod(dir,\"alien_tbe_q4_fwd_f16_sum_uw\",&m4,&f4);"
-      "  err |= load_mod(dir,\"alien_tbe_q8_fwd_f16_sum_uw\",&m8,&f8);"
-      "  err |= load_mod(dir,\"alien_tbe_q4_qpf16_fwd_f16_sum_uw\",&m4h,&f4h);"
-      "  err |= load_mod(dir,\"alien_tbe_q8_qpf16_fwd_f16_sum_uw\",&m8h,&f8h);"
-      "  err |= load_mod(dir,\"alien_tbe_q4_inline_fwd_f16_sum_uw\",&m4i,&f4i);"
-      "  err |= load_mod(dir,\"alien_tbe_q8_inline_fwd_f16_sum_uw\",&m8i,&f8i);"
-      "  err |= load_mod(dir,\"rse_fwd_f16_sum_d128\",&m16,&f16);"
-      "  if(err){ if(m4)p_cuModuleUnload(m4); if(m8)p_cuModuleUnload(m8); if(m4h)p_cuModuleUnload(m4h); if(m8h)p_cuModuleUnload(m8h); if(m4i)p_cuModuleUnload(m4i); if(m8i)p_cuModuleUnload(m8i); if(m16)p_cuModuleUnload(m16); return 1; }"
-      "  uint32_t *hoff=malloc((size_t)(nbags+1)*4), *hidx=malloc((size_t)nnz*4), *hgidx=malloc((size_t)nnz*4), *htoff=malloc((size_t)T*4);"
-      "  for(int t=0;t<T;t++) htoff[t]=(uint32_t)(t*RPT);"
-      "  uint64_t rng=0x1337c0debeefULL;"
-      "  for(uint32_t b=0;b<=nbags;b++) hoff[b]=b*(uint32_t)L;"
-      "  for(uint32_t b=0;b<nbags;b++){ uint32_t t=b/(uint32_t)B, base=htoff[t]; for(int j=0;j<L;j++){ uint32_t loc=(uint32_t)(xrng(&rng)%(uint64_t)RPT); hidx[b*L+j]=loc; hgidx[b*L+j]=base+loc; } }"
-      "  CUdeviceptr dw4,dw8,dw4i,dw8i,dw16,dqp,dqph,didx,dgidx,doff,dtoff,dout;"
-      "  p_cuMemAlloc(&dw4,(size_t)nrows*64); p_cuMemAlloc(&dw8,(size_t)nrows*128); p_cuMemAlloc(&dw16,(size_t)nrows*256);"
-      "  p_cuMemAlloc(&dw4i,(size_t)nrows*72); p_cuMemAlloc(&dw8i,(size_t)nrows*144);"
-      "  p_cuMemAlloc(&dqp,(size_t)nrows*8); p_cuMemAlloc(&dqph,(size_t)nrows*4); p_cuMemAlloc(&didx,(size_t)nnz*4); p_cuMemAlloc(&dgidx,(size_t)nnz*4);"
-      "  p_cuMemAlloc(&doff,(size_t)(nbags+1)*4); p_cuMemAlloc(&dtoff,(size_t)T*4); p_cuMemAlloc(&dout,(size_t)nbags*D*2);"
-      "  float *hqp_b = malloc((size_t)nrows*8); uint16_t *hqph_b = malloc((size_t)nrows*4);"
-      "  for(uint32_t r=0;r<nrows;r++){ hqp_b[2*r]=0.01f; hqp_b[2*r+1]=-0.05f; hqph_b[2*r]=0x211f; hqph_b[2*r+1]=0xaa66; }"
-      "  p_cuMemcpyHtoD(dqp,hqp_b,(size_t)nrows*8); p_cuMemcpyHtoD(dqph,hqph_b,(size_t)nrows*4); free(hqp_b); free(hqph_b);"
-      "  p_cuMemcpyHtoD(didx,hidx,(size_t)nnz*4); p_cuMemcpyHtoD(dgidx,hgidx,(size_t)nnz*4);"
-      "  p_cuMemcpyHtoD(doff,hoff,(size_t)(nbags+1)*4); p_cuMemcpyHtoD(dtoff,htoff,(size_t)T*4);"
-      "  uint64_t lw4=(uint64_t)nrows*64, lw8=(uint64_t)nrows*128, lw4i=(uint64_t)nrows*72, lw8i=(uint64_t)nrows*144, lw16=(uint64_t)nrows*D, lqp=(uint64_t)nrows*2, li=nnz, lo=(uint64_t)nbags+1, lt=T, lout=(uint64_t)nbags*D;"
-      "  uint32_t uT=T, uB=B, uD=D, uNR=nrows, uNNZ=nnz, uNB=nbags;"
-      "  void *a4[]={&dw4,&lw4,&dqp,&lqp,&didx,&li,&doff,&lo,&dtoff,&lt,&dout,&lout,&uT,&uB,&uD,&uNR,&uNNZ};"
-      "  void *a8[]={&dw8,&lw8,&dqp,&lqp,&didx,&li,&doff,&lo,&dtoff,&lt,&dout,&lout,&uT,&uB,&uD,&uNR,&uNNZ};"
-      "  void *a4h[]={&dw4,&lw4,&dqph,&lqp,&didx,&li,&doff,&lo,&dtoff,&lt,&dout,&lout,&uT,&uB,&uD,&uNR,&uNNZ};"
-      "  void *a8h[]={&dw8,&lw8,&dqph,&lqp,&didx,&li,&doff,&lo,&dtoff,&lt,&dout,&lout,&uT,&uB,&uD,&uNR,&uNNZ};"
-      "  void *a4i[]={&dw4i,&lw4i,&didx,&li,&doff,&lo,&dtoff,&lt,&dout,&lout,&uT,&uB,&uD,&uNR,&uNNZ};"
-      "  void *a8i[]={&dw8i,&lw8i,&didx,&li,&doff,&lo,&dtoff,&lt,&dout,&lout,&uT,&uB,&uD,&uNR,&uNNZ};"
-      "  void *a16[]={&dw16,&lw16,&dgidx,&li,&doff,&lo,&dout,&lout,&uNB,&uNR,&uNNZ};"
-      "  CUevent e0,e1; p_cuEventCreate(&e0,0); p_cuEventCreate(&e1,0);"
-      "  float ms4=0, ms8=0, ms4h=0, ms8h=0, ms4i=0, ms8i=0, ms16=0;"
-      "  unsigned gx16=(nbags+15)/16, gx32=(nbags+31)/32;"
-      "  err |= bench_k(\"fp16\",f16,gx16,a16,e0,e1,&ms16);"
-      "  err |= bench_k(\"q8-f32\",f8,gx32,a8,e0,e1,&ms8);"
-      "  err |= bench_k(\"q4-f32\",f4,gx32,a4,e0,e1,&ms4);"
-      "  err |= bench_k(\"q8-f16\",f8h,gx32,a8h,e0,e1,&ms8h);"
-      "  err |= bench_k(\"q4-f16\",f4h,gx32,a4h,e0,e1,&ms4h);"
-      "  err |= bench_k(\"q8-inl\",f8i,gx32,a8i,e0,e1,&ms8i);"
-      "  err |= bench_k(\"q4-inl\",f4i,gx32,a4i,e0,e1,&ms4i);"
-      "  if(!err) {"
-      "    double gb16 = ((double)nnz*(256+4) + (double)nbags*256) / 1e9;"
-      "    double gb8  = ((double)nnz*(128+8+4) + (double)nbags*256) / 1e9;"
-      "    double gb4  = ((double)nnz*(64+8+4) + (double)nbags*256) / 1e9;"
-      "    double gb8h = ((double)nnz*(128+4+4) + (double)nbags*256) / 1e9;"
-      "    double gb4h = ((double)nnz*(64+4+4) + (double)nbags*256) / 1e9;"
-      "    double gb8i = ((double)nnz*(144+4) + (double)nbags*256) / 1e9;"
-      "    double gb4i = ((double)nnz*(72+4) + (double)nbags*256) / 1e9;"
-      "    printf(\"[BENCH] A100 T=26x200K (5.2M rows) D=128 B=2048 L=40:\\n\""
-      "           \"  FP16=%.3f ms (%.0f GB/s) | INT8-qpf32=%.3f ms (%.0f GB/s, %.2fx) | INT4-qpf32=%.3f ms (%.0f GB/s, %.2fx)\\n\""
-      "           \"  INT8-qpf16=%.3f ms (%.0f GB/s, %.2fx) | INT4-qpf16=%.3f ms (%.0f GB/s, %.2fx)\\n\""
-      "           \"  INT8-inline=%.3f ms (%.0f GB/s, %.2fx) | INT4-inline=%.3f ms (%.0f GB/s, %.2fx)\\n\","
-      "           ms16, gb16/(ms16*1e-3), ms8, gb8/(ms8*1e-3), ms16/ms8, ms4, gb4/(ms4*1e-3), ms16/ms4,"
-      "           ms8h, gb8h/(ms8h*1e-3), ms16/ms8h, ms4h, gb4h/(ms4h*1e-3), ms16/ms4h,"
-      "           ms8i, gb8i/(ms8i*1e-3), ms16/ms8i, ms4i, gb4i/(ms4i*1e-3), ms16/ms4i);"
-      "  }"
-      "  p_cuEventDestroy(e0); p_cuEventDestroy(e1);"
-      "  p_cuMemFree(dw4);p_cuMemFree(dw8);p_cuMemFree(dw4i);p_cuMemFree(dw8i);p_cuMemFree(dw16);p_cuMemFree(dqp);p_cuMemFree(dqph);p_cuMemFree(didx);p_cuMemFree(dgidx);p_cuMemFree(doff);p_cuMemFree(dtoff);p_cuMemFree(dout);"
-      "  p_cuModuleUnload(m4);p_cuModuleUnload(m8);p_cuModuleUnload(m4h);p_cuModuleUnload(m8h);p_cuModuleUnload(m4i);p_cuModuleUnload(m8i);p_cuModuleUnload(m16);"
-      "  free(hoff);free(hidx);free(hgidx);free(htoff);"
-      "  return err;"
-      "}")
-    "\n"))
-
-;; C11 CUDA Driver-API harness (part 4: main entrypoint running parity across all qp-modes, traps, and benchmark).
-(def- c-driver-p4 () -> str
-  (string-join
-    (list
-      "int main(int argc, char **argv) {"
-      "  if(argc>=8 && strcmp(argv[1],\"--trap\")==0) return run_trap(argv[2],argv[3],atoi(argv[4]),atoi(argv[5]),atoi(argv[6]),atoi(argv[7]));"
-      "  if(argc<2) return 2; const char *dir=argv[1]; int san=(argc>=3 && strcmp(argv[2],\"--sanitize\")==0);"
-      "  if(!load_cuda()){printf(\"[SKIP] gpu_cr19_tbe_quant: libcuda.so.1 not available\\n\"); return 77;}"
-      "  CUcontext ctx; int dev=0; if(p_cuInit(0)!=0 || p_cuDeviceGet(&dev,0)!=0 || p_cuCtxCreate(&ctx,0,dev)!=0){printf(\"[SKIP] gpu_cr19_tbe_quant: no CUDA GPU available\\n\"); return 77;}"
-      "  int err=0;"
-      "  err |= test_parity(dir,\"alien_tbe_q8_fwd_f32_sum_uw\", 8,0,0,0,0, 4,16,128, 32, 0,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q8_fwd_f32_mean_wt\",8,0,1,1,0, 4,16,128, 32, 4,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q8_fwd_bf16_sum_uw\",8,1,0,0,0, 26,32,64, 48, 2,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q8_fwd_f16_mean_uw\",8,2,1,0,0, 4,12,37,  24, 2,1);"
-      "  err |= test_parity(dir,\"alien_tbe_q4_fwd_f32_sum_uw\", 4,0,0,0,0, 4,16,128, 32, 0,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q4_fwd_f32_mean_wt\",4,0,1,1,0, 4,16,256, 32, 4,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q4_fwd_bf16_mean_uw\",4,1,1,0,0,26,32,128, 48, 2,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q4_fwd_f16_sum_wt\", 4,2,0,1,0, 4,12,13,  24, 2,1);"
-      "  err |= test_parity(dir,\"alien_tbe_q4_fwd_f16_sum_uw\", 4,2,0,0,0, 4,12,130, 24, 0,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q8_qpf16_fwd_f32_sum_uw\",  8,0,0,0,1, 4,16,128, 32, 0,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q8_qpf16_fwd_bf16_mean_wt\",8,1,1,1,1, 4,16,128, 32, 2,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q8_qpf16_fwd_f16_sum_uw\",  8,2,0,0,1, 4,12,37,  24, 2,1);"
-      "  err |= test_parity(dir,\"alien_tbe_q4_qpf16_fwd_f32_mean_uw\", 4,0,1,0,1, 4,16,128, 32, 4,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q4_qpf16_fwd_bf16_sum_wt\", 4,1,0,1,1, 4,16,128, 32, 2,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q4_qpf16_fwd_f16_mean_wt\", 4,2,1,1,1, 4,12,13,  24, 0,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q8_inline_fwd_f32_mean_wt\", 8,0,1,1,2, 4,16,128, 32, 4,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q8_inline_fwd_bf16_sum_uw\", 8,1,0,0,2, 4,16,128, 32, 2,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q8_inline_fwd_f16_sum_uw\",  8,2,0,0,2, 4,12,37,  24, 0,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q4_inline_fwd_f32_sum_wt\",  4,0,0,1,2, 4,16,128, 32, 0,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q4_inline_fwd_bf16_mean_uw\",4,1,1,0,2, 4,16,128, 32, 2,0);"
-      "  err |= test_parity(dir,\"alien_tbe_q4_inline_fwd_f16_mean_wt\", 4,2,1,1,2, 4,12,37,  24, 2,0);"
-      "  if(!san && !err) err |= run_bench(dir);"
-      "  p_cuCtxDestroy(ctx);"
-      "  if(!san && !err) {"
-      "    for(int m=0;m<=23;m++) if(m!=15) err |= exec_trap(argv[0],dir,\"alien_tbe_q4_fwd_f16_sum_uw\",4,2,0,m);"
-      "    err |= exec_trap(argv[0],dir,\"alien_tbe_q8_fwd_f32_mean_wt\",8,0,1,0);"
-      "    err |= exec_trap(argv[0],dir,\"alien_tbe_q8_fwd_f32_mean_wt\",8,0,1,15);"
-      "    err |= exec_trap(argv[0],dir,\"alien_tbe_q8_fwd_f32_mean_wt\",8,0,1,17);"
-      "    err |= exec_trap(argv[0],dir,\"alien_tbe_q8_fwd_f32_mean_wt\",8,0,1,22);"
-      "    err |= exec_trap(argv[0],dir,\"alien_tbe_q8_fwd_f32_mean_wt\",8,0,1,23);"
-      "    err |= exec_trap(argv[0],dir,\"alien_tbe_q4_fwd_f16_sum_uw\",4,2,0,0);"
-      "  }"
-      "  if(!err) printf(\"[OK] cr19_tbe_quant_driver (INT8/INT4 f32/qpf16/inline parity + odd-D + T=26 + misaligned + %s)\\n\", san?\"sanitize\":\"26x 719 traps incl D>65536 + 3x OK controls\");"
-      "  return err;"
-      "}")
-    "\n"))
-
 ;; Writes all PTX specs in ks into dir/<name>.ptx.
 (def- write-klist! ((dir str) (ks (list q/TbeQuantKSpec))) -> bool (!fs !try)
   (if (null ks) t
@@ -544,7 +212,7 @@
       (write-file (cat dir "/" (q/tbequantkspec-name k) ".ptx") (q/tbequantkspec-ptx k))
       (write-klist! dir (cdr ks)))))
 
-;; Writes all PTX files needed by the C11 driver, compiles & runs parity/traps/bench + optional sanitizer.
+;; Writes all PTX files needed by the Alien driver, compiles & runs parity/traps/bench + optional sanitizer.
 (def- gate-gpu-driver! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((cc (mh/find-cc))
          (cs (mh/find-cuda-tool "compute-sanitizer")))
@@ -553,28 +221,26 @@
         (progn (print "[SKIP] gpu_cr19_tbe_quant: C compiler not found") nil))
       (let* ((_wk (write-klist! dir (q/tbe-quant-all-kernels-for "sm_80")))
              (_kb (write-file (cat dir "/rse_fwd_f16_sum_d128.ptx") (rse/rse-fwd-ptx 'f16 'sum 128)))
-             (cpath (cat dir "/cr19_tbe_quant_drv.c"))
              (bpath (cat dir "/cr19_tbe_quant_drv"))
-             (_wc (write-file cpath (cat (c-driver-p1) "\n" (c-driver-p2) "\n" (c-driver-p3) "\n" (c-driver-p4) "\n"))))
-        (let ((rc (sh/exec-cmd (list cc "-std=c11" "-O2" cpath "-o" bpath "-ldl" "-lm") "")))
-          (check (cat "cc driver: " (at rc 2)) (fx= (at rc 0) 0)))
-        (let* ((rr (sh/exec-cmd (list bpath dir) "")) (code (at rr 0)))
-          (print (at rr 1))
-          (cond
-            ((fx= code 77)
-             (if (mh/cuda-required-p) (error "m13_cr19_tbe_quant_test: ALIEN_ML_REQUIRE_CUDA=1 but no CUDA GPU available")
-               nil))
-            (t
-             (check (cat "driver parity+traps+bench: " (at rr 2)) (fx= code 0))
-             (cond
-               ((not (sanitize-enabled-p))
-                (print "[SKIP] cr19_tbe_quant_sanitizer: set ALIEN_CR19_SANITIZE=1 to run compute-sanitizer"))
-               ((equal cs "")
-                (print "[SKIP] cr19_tbe_quant_sanitizer: compute-sanitizer not found"))
-               (t
-                (mh/run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck"))
-                (print "[OK] cr19_tbe_quant_sanitizer (memcheck=0, racecheck --detect-level info=0, initcheck=0)")))
-             t)))))))
+             (_build (drv/build-driver! "tests/ml/recsys_perf/embedding_tables/pure_drivers/tbe_quant_driver.aln" bpath))
+             (rr (sh/exec-cmd (list bpath dir) ""))
+             (code (at rr 0)))
+        (print (at rr 1))
+        (cond
+          ((fx= code 77)
+           (if (mh/cuda-required-p) (error "m13_cr19_tbe_quant_test: ALIEN_ML_REQUIRE_CUDA=1 but no CUDA GPU available")
+             nil))
+          (t
+           (check (cat "driver parity+traps+bench: " (at rr 2)) (fx= code 0))
+           (cond
+             ((not (sanitize-enabled-p))
+              (print "[SKIP] cr19_tbe_quant_sanitizer: set ALIEN_CR19_SANITIZE=1 to run compute-sanitizer"))
+             ((equal cs "")
+              (print "[SKIP] cr19_tbe_quant_sanitizer: compute-sanitizer not found"))
+             (t
+              (mh/run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck"))
+              (print "[OK] cr19_tbe_quant_sanitizer (memcheck=0, racecheck --detect-level info=0, initcheck=0)")))
+           t))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2b: Daemon PLAN_CREATE + CUDA-Graph A/B/A Replay & active_handles == 0

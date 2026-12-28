@@ -1,0 +1,20 @@
+;;; Build a hosted Alien CUDA test driver without a link-time CUDA dependency.
+(module pure_drivers.cuda_oracle_runner
+  (export build-driver!)
+  (import sh :as sh)
+  (import ml.cabi_harness :as ch)
+  (import str :as s)
+
+  ;; Verify the hosted object with the compiler, then link it with the host C ABI.
+  (def build-driver! ((src str) (output str)) -> bool (!io !exec !try)
+    (let* ((target (ch/host-target))
+           (base (list "build/alien" "-O2" "--verify-ir" "--target" target "--lib-dir" "lib"
+                       "--lib-dir" "tests/ml/recsys_perf/pure_drivers" "--file" src "--link-exe" output))
+           (cmd (if (s/contains target "darwin") base (append base '("--link-lib" "dl" "--link-lib" "m"))))
+           (result (sh/exec-cmd cmd "")))
+      (if (fx= (at result 0) 0)
+        (let ((smoke (sh/exec-cmd (list output "--oracle-self-test") "")))
+          (if (fx= (at smoke 0) 0)
+            (progn (print (s/trim-right (at smoke 1))) t)
+            (error (cat "Alien CUDA oracle self-test failed: " src "\n" (at smoke 1) (at smoke 2)))))
+        (error (cat "Alien CUDA driver build failed: " src "\n" (at result 1) (at result 2)))))))

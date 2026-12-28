@@ -1,0 +1,333 @@
+;;; Native storage and CUDA Driver API for isolated RecSys test executables.
+(module cuda_oracle_support
+  (export alloc zero-alloc release copy! fill! same-bytes? check read-ptx
+          f32-round f32-bits bits-f32 next-u64 random-f64 random-f32 seed-xor narrow-s32 index
+          encode-bf16 decode-bf16 encode-f16 decode-f16 pack-elem unpack-elem
+          module-function device-buffer check-cleanup! start-context
+          open-driver close-driver init device count context destroy synchronize
+          load load-ex function unload device-alloc device-free upload download launch
+          event-create event-destroy event-record event-sync event-elapsed
+          arg-array launch-child slot-u64 slot-i32 slot-f32 fixture-f32 fixture-i32 fixture-u8
+          argument-pack release-pack!)
+  (import sh :as sh)
+
+  (extern-c c-malloc "malloc" ((bytes u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((address c-ptr)) -> void)
+  (extern-c c-memcpy "memcpy" ((out c-ptr) (in c-ptr) (bytes u64)) -> c-ptr)
+  (extern-c c-memset "memset" ((out c-ptr) (value i32) (bytes u64)) -> c-ptr)
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (bytes u64)) -> i32)
+  (extern-c c-dlopen "dlopen" ((name c-str) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((handle c-ptr)) -> i32)
+
+  ;; Abort the child on infrastructure errors instead of treating them as parity or traps.
+  (def check ((ok bool) (what str)) -> bool
+    (if ok t (error (cat "CUDA test driver: " what))))
+
+  ;; Retain exact allocator extents for Memcheck, including individual scalar outputs.
+  (def alloc ((bytes i64)) -> i64 !ffi
+    (let ((p (c-malloc bytes)))
+      (check (not (fx= p 0)) "malloc")
+      p))
+
+  ;; Used only for the fixtures that were calloc'ed in the original driver.
+  (def zero-alloc ((n i64) (size i64)) -> i64 !ffi
+    (let ((p (c-calloc n size)))
+      (check (not (fx= p 0)) "calloc")
+      p))
+
+  ;; Release one native allocation.
+  (def release ((p i64)) -> void !ffi (c-free p))
+
+  ;; Check the pointer returned by each native byte operation.
+  (def copy! ((out i64) (src i64) (n i64)) -> bool !ffi
+    (check (fx= (c-memcpy out src n) out) "memcpy"))
+
+  ;; Set exactly n bytes to a sentinel.
+  (def fill! ((out i64) (value i64) (n i64)) -> bool !ffi
+    (check (fx= (c-memset out value n) out) "memset"))
+
+  ;; Compare raw bytes, including independently allocated download buffers.
+  (def same-bytes? ((a i64) (b i64) (n i64)) -> bool !ffi
+    (fx= (c-memcmp a b n) 0))
+
+  ;; Read the suite's exact PTX text; the FFI marshaller supplies the terminating NUL.
+  (def read-ptx ((dir str) (name str)) -> str !fs-ro
+    (read-file (cat dir "/" name ".ptx")))
+
+  ;; Round at each FP32 operation where the C oracle used a float.
+  (def f32-round ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+  ;; Pack a single FP32 word without an aliasing cast.
+  (def f32-bits ((x f64)) -> i64 (f64->f32-bits x))
+
+  ;; Decode a single FP32 word.
+  (def bits-f32 ((x i64)) -> f64 (f32-bits->f64 x))
+
+  ;; Advance the original wrapping uint64 LCG in its own 8-byte slot.
+  (def next-u64 ((state i64)) -> int !ffi
+    (let ((x (u64+ (u64* (ffi-read-u64 state 0) 6364136223846793005) 1442695040888963407)))
+      (ffi-write-u64 state 0 x)
+      x))
+
+  ;; The original LCG converts exactly the upper 53 bits to double.
+  (def random-f64 ((state i64)) -> f64 !ffi
+    (f64- (f64* (f64* (f64 (u64-shr (next-u64 state) 11)) 1.1102230246251565e-16) 2.0) 1.0))
+
+  ;; DCN and TBE first round the unit sample and then multiply in FP32.
+  (def random-f32 ((state i64) (scale f64)) -> f64 !ffi
+    (f32-round (f64* (f32-round (random-f64 state)) scale)))
+
+  ;; The fixture shape hash changes only the low 32 bits of the 64-bit seed.
+  (def seed-xor ((seed int) (shape i64)) -> int (u64-xor seed shape))
+
+  ;; Round binary32 to bfloat16 ties-to-even, as in the existing fixture generator.
+  (def encode-bf16 ((f f64)) -> i64
+    (let ((u (f32-bits f)))
+      (fxand (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16) 65535)))
+
+  ;; A bfloat16 word is the high half of binary32.
+  (def decode-bf16 ((h i64)) -> f64 (bits-f32 (fxshl h 16)))
+
+  ;; The original InfoNCE, DCN, and TBE packers flush subnormals and OR the
+  ;; rounded mantissa into the exponent. PLE has a separate carry-aware codec.
+  (def encode-f16 ((f f64)) -> i64
+    (let* ((u (f32-bits f)) (s (fxand (fxshr u 16) 32768))
+           (e (fx- (fxand (fxshr u 23) 255) 112)) (m (fxand u 8388607)))
+      (cond ((fx<= e 0) s)
+            ((fx>= e 31) (fxor s 31744))
+            (t (fxor s (fxor (fxshl e 10) (fxshr (fx+ m (fx+ 4095 (fxand (fxshr m 13) 1))) 13)))))))
+
+  ;; Preserve the original sign/exponent construction even for exponent 31.
+  (def decode-f16 ((h i64)) -> f64
+    (let ((s (fxshl (fxand h 32768) 16)) (e (fxand (fxshr h 10) 31)))
+      (bits-f32 (if (fx= e 0) s (fxor s (fxor (fxshl (fx+ e 112) 23) (fxshl (fxand h 1023) 13)))))))
+
+  ;; Store to the exact wire layout and return the value represented by those bits.
+  (def pack-elem ((dt i64) (p i64) (i i64) (v f64)) -> f64 !ffi
+    (cond ((fx= dt 0) (ffi-write-f32 p (fx* i 4) v) (f32-round v))
+          ((fx= dt 1) (let ((h (encode-bf16 v))) (ffi-write-u16 p (fx* i 2) h) (decode-bf16 h)))
+          (t (let ((h (encode-f16 v))) (ffi-write-u16 p (fx* i 2) h) (decode-f16 h)))))
+
+  ;; Decode one packed value, allowing the caller to impose its original NaN policy.
+  (def unpack-elem ((dt i64) (p i64) (i i64)) -> f64 !ffi
+    (cond ((fx= dt 0) (ffi-read-f32 p (fx* i 4)))
+          ((fx= dt 1) (decode-bf16 (ffi-read-u16 p (fx* i 2))))
+          (t (decode-f16 (ffi-read-u16 p (fx* i 2))))))
+
+  ;; Reinterpret the low word as a signed 32-bit integer.
+  (def narrow-s32 ((v i64)) -> i64
+    (let ((u (fxand v 4294967295)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Narrow only after checking the native value fits the host index type.
+  (def index ((v int)) -> i64
+    (if (fixnump v) v (error "CUDA test index outside fixnum range")))
+
+  ;; Resolve each suite's required ABI before starting a GPU context.
+  (def open-driver ((fallback bool) (lazy bool) (symbols (list str))) -> (map str i64) !ffi
+    (let* ((flags (if lazy 1 2))
+           (h (c-dlopen "libcuda.so.1" flags))
+           (handle (if (and (fx= h 0) fallback) (c-dlopen "libcuda.so" flags) h)))
+      (if (fx= handle 0) (map)
+        (resolve-symbols handle symbols (put (map) "library" handle)))))
+
+  ;; Do not allow a missing optional Driver API entry to become a null call.
+  (def- resolve-symbols ((h i64) (names (list str)) (out (map str i64))) -> (map str i64) !ffi
+    (if (null names) out
+      (let ((p (c-dlsym h (car names))))
+        (if (fx= p 0)
+          (progn (check (fx= (c-dlclose h) 0) "dlclose after missing symbol") (map))
+          (resolve-symbols h (cdr names) (put out (car names) p))))))
+
+  ;; Drop the library only after the current context has been destroyed.
+  (def close-driver ((cu (map str i64))) -> bool !ffi
+    (check (fx= (c-dlclose (get cu "library")) 0) "dlclose"))
+
+  ;; CUDA initialization and cleanup are returned raw for skip and sticky-error decisions.
+  (def init ((cu (map str i64)) (flags i64)) -> i64 !ffi
+    (call-c-fn (c-fn (u32) -> i32) (get cu "cuInit") flags))
+  ;; Ask CUDA for device ordinal n.
+  (def device ((cu (map str i64)) (out i64) (n i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr i32) -> i32) (get cu "cuDeviceGet") out n))
+  ;; Query device count into a caller-owned 4-byte slot.
+  (def count ((cu (map str i64)) (out i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr) -> i32) (get cu "cuDeviceGetCount") out))
+  ;; Make a fresh current context.
+  (def context ((cu (map str i64)) (out i64) (flags i64) (dev i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u32 i32) -> i32) (get cu "cuCtxCreate_v2") out flags dev))
+  ;; Destroy the context (the trap subprocess owns its entire context).
+  (def destroy ((cu (map str i64)) (ctx i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr) -> i32) (get cu "cuCtxDestroy_v2") ctx))
+  ;; Check the asynchronous result separately from submission.
+  (def synchronize ((cu (map str i64))) -> i64 !ffi
+    (call-c-fn (c-fn () -> i32) (get cu "cuCtxSynchronize")))
+  ;; Load the PTX using the same zero-option entry point as the original caller.
+  (def load-ex ((cu (map str i64)) (out i64) (ptx str) (opts i64) (keys i64) (values i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr c-str u32 c-ptr c-ptr) -> i32) (get cu "cuModuleLoadDataEx") out ptx opts keys values))
+  ;; Load the PLE kernels using the non-Ex form.
+  (def load ((cu (map str i64)) (out i64) (ptx str)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr c-str) -> i32) (get cu "cuModuleLoadData") out ptx))
+  ;; Look up the kernel within its owning module.
+  (def function ((cu (map str i64)) (out i64) (module-handle i64) (name str)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (get cu "cuModuleGetFunction") out module-handle name))
+  ;; Return unload status; after a 719 the caller may see a sticky 719 here too.
+  (def unload ((cu (map str i64)) (m i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr) -> i32) (get cu "cuModuleUnload") m))
+  ;; Preserve the exact device allocation plus any explicit test padding.
+  (def device-alloc ((cu (map str i64)) (out i64) (n int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u64) -> i32) (get cu "cuMemAlloc_v2") out n))
+  ;; Free the base rather than the padded pointer.
+  (def device-free ((cu (map str i64)) (p i64)) -> i64 !ffi
+    (call-c-fn (c-fn (u64) -> i32) (get cu "cuMemFree_v2") p))
+  ;; Copy precisely the specified bytes to device memory.
+  (def upload ((cu (map str i64)) (out i64) (src i64) (n i64)) -> i64 !ffi
+    (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (get cu "cuMemcpyHtoD_v2") out src n))
+  ;; Copy precisely the specified bytes to uninitialized host output storage.
+  (def download ((cu (map str i64)) (out i64) (src i64) (n i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (get cu "cuMemcpyDtoH_v2") out src n))
+  ;; Submit the raw launch, including intentionally malformed shapes and scalar arguments.
+  (def launch ((cu (map str i64)) (fn i64) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64)
+               (smem i64) (stream i64) (args i64) (extra i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32)
+               (get cu "cuLaunchKernel") fn gx gy gz bx by bz smem stream args extra))
+  ;; Create a CUDA timing event with the original flags.
+  (def event-create ((cu (map str i64)) (out i64) (flags i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u32) -> i32) (get cu "cuEventCreate") out flags))
+  ;; Destroy one timing event.
+  (def event-destroy ((cu (map str i64)) (event i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr) -> i32) (get cu "cuEventDestroy_v2") event))
+  ;; Record on the requested stream, usually NULL (the default stream).
+  (def event-record ((cu (map str i64)) (event i64) (stream i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (get cu "cuEventRecord") event stream))
+  ;; Synchronize at the stop event before reading its time.
+  (def event-sync ((cu (map str i64)) (event i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr) -> i32) (get cu "cuEventSynchronize") event))
+  ;; CUDA writes milliseconds to a separate native FP32 output slot.
+  (def event-elapsed ((cu (map str i64)) (out i64) (start i64) (stop i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) (get cu "cuEventElapsedTime") out start stop))
+
+  ;; Allocate a native scalar whose input value is specified by the case.
+  (def slot-u64 ((v int)) -> i64 !ffi
+    (let ((p (alloc 8))) (ffi-write-u64 p 0 v) p))
+
+  ;; Keep launch scalars at their required ABI width.
+  (def slot-i32 ((v i64)) -> i64 !ffi
+    (let ((p (alloc 4))) (ffi-write-i32 p 0 (narrow-s32 v)) p))
+
+  ;; Preserve explicitly initialized FP32 input and event slots.
+  (def slot-f32 ((v f64)) -> i64 !ffi
+    (let ((p (alloc 4))) (ffi-write-f32 p 0 v) p))
+
+  ;; Smoke test fixtures hold independently calculated values in native layout.
+  (def fixture-f32 ((values (list f64))) -> i64 !ffi
+    (let ((p (alloc (fx* 4 (length values)))))
+      (write-fixture-f32! p 0 values)
+      p))
+
+  ;; Write exactly one float per fixture element.
+  (def- write-fixture-f32! ((p i64) (i i64) (xs (list f64))) -> bool !ffi
+    (if (null xs) t
+      (progn (ffi-write-f32 p i (car xs)) (write-fixture-f32! p (fx+ i 4) (cdr xs)))))
+
+  ;; Build a native int32 fixture without an unused tail or padding.
+  (def fixture-i32 ((values (list i64))) -> i64 !ffi
+    (let ((p (alloc (fx* 4 (length values)))))
+      (write-fixture-i32! p 0 values)
+      p))
+
+  ;; Write one int32 per fixture element.
+  (def- write-fixture-i32! ((p i64) (i i64) (xs (list i64))) -> bool !ffi
+    (if (null xs) t
+      (progn (ffi-write-i32 p i (car xs)) (write-fixture-i32! p (fx+ i 4) (cdr xs)))))
+
+  ;; Build a byte-exact packed input fixture.
+  (def fixture-u8 ((values (list i64))) -> i64 !ffi
+    (let ((p (alloc (length values))))
+      (write-fixture-u8! p 0 values)
+      p))
+
+  ;; Write one byte per fixture element.
+  (def- write-fixture-u8! ((p i64) (i i64) (xs (list i64))) -> bool !ffi
+    (if (null xs) t
+      (progn (ffi-write-u8 p i (car xs)) (write-fixture-u8! p (fx+ i 1) (cdr xs)))))
+
+  ;; Fill exactly the address vector space required by CUDA's launch ABI (64-bit hosts).
+  (def arg-array ((args (list i64))) -> i64 !ffi
+    (let ((p (alloc (fx* 8 (length args)))))
+      (write-args! p 0 args)
+      p))
+
+  ;; Store one native pointer per CUDA argument.
+  (def- write-args! ((p i64) (off i64) (args (list i64))) -> bool !ffi
+    (if (null args) t
+      (progn
+        (ffi-write-ptr p off (car args))
+        (write-args! p (fx+ off 8) (cdr args)))))
+
+  ;; CUDA consumes an array of addresses, not an array of argument values.
+  ;; Each pair describes a 4- or 8-byte input slot and its exact unsigned bits.
+  (def argument-pack ((words (list (pair i64 int)))) -> (pair i64 (list i64)) !ffi
+    (let ((slots (make-slots words)))
+      (cons (arg-array slots) slots)))
+
+  ;; Allocate separately sized slots and preserve the caller's argument order.
+  (def- make-slots ((words (list (pair i64 int)))) -> (list i64) !ffi
+    (if (null words) nil
+      (let* ((word (car words)) (size (car word)) (bits (cdr word)))
+        (cons (if (fx= size 4) (slot-i32 (index bits))
+                (progn (check (fx= size 8) "invalid argument width") (slot-u64 bits)))
+              (make-slots (cdr words))))))
+
+  ;; Release the address vector and all argument slots after the last submission.
+  (def release-pack! ((pack (pair i64 (list i64)))) -> bool !ffi
+    (release (car pack))
+    (release-slots! (cdr pack)))
+
+  ;; Free one initialized input slot at a time.
+  (def- release-slots! ((slots (list i64))) -> bool !ffi
+    (if (null slots) t (progn (release (car slots)) (release-slots! (cdr slots)))))
+
+  ;; Run each destructive trap in a fresh process and never accept a signal as success.
+  (def launch-child ((argv (list str))) -> i64 (!io !exec)
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) 0
+        (progn (print (cat "trap child failed: " (format-sexp argv) " " (at r 1) " " (at r 2))) 1))))
+
+  ;; Free context-owned objects even on failure; a context poisoned by trap is sticky.
+  (def check-cleanup! ((status i64) (what str)) -> bool
+    (check (or (fx= status 0) (fx= status 719)) (cat what ": " (str status))))
+
+  ;; Each CUDA device pointer output has an independent, unwritten native slot.
+  (def device-buffer ((cu (map str i64)) (n i64)) -> i64 !ffi
+    (let ((out (alloc 8)))
+      (defer (release out))
+      (check (fx= (device-alloc cu out n) 0) "cuMemAlloc")
+      (ffi-read-i64-fx out 0)))
+
+  ;; Read both native out-parameters only after their API calls succeed.
+  (def module-function ((cu (map str i64)) (dir str) (name str) (extended bool)) -> (pair i64 i64) (!fs-ro !ffi !try)
+    (let ((m (alloc 8)) (f (alloc 8)) (ptx (read-ptx dir name)))
+      (defer (release m) (release f))
+      (check (not (equal ptx "")) (cat "missing/empty PTX: " name))
+      (check (fx= (if extended (load-ex cu m ptx 0 0 0) (load cu m ptx)) 0) (cat "load module: " name))
+      (check (fx= (function cu f (ffi-read-i64-fx m 0) name) 0) (cat "load function: " name))
+      (cons (ffi-read-i64-fx m 0) (ffi-read-i64-fx f 0))))
+
+  ;; Start a dedicated context, returning zero when CUDA has no usable device.
+  (def start-context ((cu (map str i64)) (count-device bool)) -> i64 !ffi
+    (let ((dev (alloc 4)) (ctx (alloc 8)))
+      (defer (release dev) (release ctx))
+      (if (or (not (fx= (init cu 0) 0)) (and count-device (not (has-device? cu)))
+              (not (fx= (device cu dev 0) 0))
+              (not (fx= (context cu ctx 0 (ffi-read-i32 dev 0)) 0)))
+        0
+        (ffi-read-i64-fx ctx 0))))
+
+  ;; A stale preinitialized zero must not mask failure to write the native count.
+  (def- has-device? ((cu (map str i64))) -> bool !ffi
+    (let ((n (alloc 4)))
+      (defer (release n))
+      (ffi-write-i32 n 0 -1)
+      (and (fx= (count cu n) 0) (fx>= (ffi-read-i32 n 0) 1)))))

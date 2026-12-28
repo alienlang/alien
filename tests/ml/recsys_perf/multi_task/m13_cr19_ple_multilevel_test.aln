@@ -13,6 +13,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import pure_drivers.cuda_oracle_runner :as drv)
 (import ml_recsys_perf_pure_helpers :only (p-refs))
 (import ml_recsys_perf_str_pure_helpers :only (any-contains-p))
 
@@ -185,240 +186,9 @@
         t))))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 2a & Gate 3: Live GPU 2 C11 Driver (exact-size NaN prefill + guard bands
+;; Gate 2a & Gate 3: Live GPU 2 Alien Driver (exact-size NaN prefill + guard bands
 ;; + FP64 parity + +2B/+1B misaligned + fresh-process 719 traps + sanitizers)
 ;; ---------------------------------------------------------------------------
-
-;; C11 driver part 1: CUDA Driver API loader, dtype converters, guard-band allocator.
-(def- c-drv-p1 () -> str
-  (string-join
-    '("#include <dlfcn.h>"
-      "#include <math.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#include <sys/wait.h>"
-      "#include <unistd.h>"
-      "typedef int CUresult; typedef int CUdevice; typedef void *CUcontext;"
-      "typedef void *CUmodule; typedef void *CUfunction; typedef uint64_t CUdeviceptr;"
-      "static CUresult (*p_init)(unsigned);"
-      "static CUresult (*p_dcnt)(int*);"
-      "static CUresult (*p_dget)(CUdevice*,int);"
-      "static CUresult (*p_ctx)(CUcontext*,unsigned,CUdevice);"
-      "static CUresult (*p_mload)(CUmodule*,const void*);"
-      "static CUresult (*p_mfn)(CUfunction*,CUmodule,const char*);"
-      "static CUresult (*p_alloc)(CUdeviceptr*,size_t);"
-      "static CUresult (*p_free)(CUdeviceptr);"
-      "static CUresult (*p_h2d)(CUdeviceptr,const void*,size_t);"
-      "static CUresult (*p_d2h)(void*,CUdeviceptr,size_t);"
-      "static CUresult (*p_launch)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**);"
-      "static CUresult (*p_sync)(void);"
-      "static int load_cu(void){"
-      "  void *h=dlopen(\"libcuda.so.1\",RTLD_LAZY); if(!h) h=dlopen(\"libcuda.so\",RTLD_LAZY); if(!h) return 0;"
-      "  p_init=dlsym(h,\"cuInit\"); p_dcnt=dlsym(h,\"cuDeviceGetCount\"); p_dget=dlsym(h,\"cuDeviceGet\");"
-      "  p_ctx=dlsym(h,\"cuCtxCreate_v2\"); p_mload=dlsym(h,\"cuModuleLoadData\"); p_mfn=dlsym(h,\"cuModuleGetFunction\");"
-      "  p_alloc=dlsym(h,\"cuMemAlloc_v2\"); p_free=dlsym(h,\"cuMemFree_v2\"); p_h2d=dlsym(h,\"cuMemcpyHtoD_v2\");"
-      "  p_d2h=dlsym(h,\"cuMemcpyDtoH_v2\"); p_launch=dlsym(h,\"cuLaunchKernel\"); p_sync=dlsym(h,\"cuCtxSynchronize\");"
-      "  return p_init && p_dcnt && p_ctx && p_mload && p_mfn && p_alloc && p_launch && p_sync;"
-      "}"
-      "static char *slurp(const char *p){"
-      "  FILE *f=fopen(p,\"rb\"); if(!f) return NULL; fseek(f,0,SEEK_END); long n=ftell(f); rewind(f);"
-      "  char *b=malloc((size_t)n+1); if(fread(b,1,(size_t)n,f)!=(size_t)n){free(b);fclose(f);return NULL;}"
-      "  b[n]=0; fclose(f); return b;"
-      "}"
-      "static uint16_t f2bf16(float x){ uint32_t u; memcpy(&u,&x,4); uint32_t r=u+0x7FFFu+((u>>16)&1u); return (uint16_t)(r>>16); }"
-      "static float bf162f(uint16_t b){ uint32_t u=((uint32_t)b)<<16; float f; memcpy(&f,&u,4); return f; }"
-      "static uint16_t f2f16(float x){"
-      "  uint32_t u; memcpy(&u,&x,4); uint32_t s=(u>>16)&0x8000u; int e=(int)((u>>23)&0xFF)-127; uint32_t m=u&0x7FFFFFu;"
-      "  if(e==128) return (uint16_t)(s|0x7C00u|(m?0x200u:0u)); if(e>15) return (uint16_t)(s|0x7C00u);"
-      "  if(e>=-14){ uint32_t q=m>>13,rem=m&0x1FFFu; if(rem>0x1000u||(rem==0x1000u&&(q&1u))) q++;"
-      "    if(q==0x400u){e++;q=0;} return (uint16_t)(s|((uint32_t)(e+15)<<10)|q); } return (uint16_t)s;"
-      "}"
-      "static float f162f(uint16_t h){"
-      "  uint32_t s=(uint32_t)(h>>15)<<31, e=(h>>10)&31u, m=h&1023u, u;"
-      "  if(e==0) u=s; else if(e==31) u=s|0x7F800000u|(m?0x400000u:0u); else u=s|((e+112u)<<23)|(m<<13);"
-      "  float f; memcpy(&f,&u,4); return f;"
-      "}"
-      "static float qdt(float x,int dt){ return dt==0?x:(dt==1?bf162f(f2bf16(x)):f162f(f2f16(x))); }"
-      "static void pack_dt(void *dst,const float *src,size_t n,int dt){"
-      "  if(dt==0){memcpy(dst,src,n*4);return;} uint16_t *o=dst;"
-      "  for(size_t i=0;i<n;i++) o[i]=dt==1?f2bf16(src[i]):f2f16(src[i]);"
-      "}"
-      "static void unpack_dt(float *dst,const void *src,size_t n,int dt){"
-      "  if(dt==0){memcpy(dst,src,n*4);return;} const uint16_t *p=src;"
-      "  for(size_t i=0;i<n;i++) dst[i]=dt==1?bf162f(p[i]):f162f(p[i]);"
-      "}"
-      "typedef struct{ CUdeviceptr base, ptr; size_t bytes, guard; } GBuf;"
-      "static GBuf gbuf_alloc(size_t bytes,int nan_fill){"
-      "  GBuf g; g.guard=64; g.bytes=bytes; size_t tot=bytes+2*g.guard;"
-      "  if(p_alloc(&g.base,tot)!=0){fprintf(stderr,\"alloc fail\\n\");exit(2);}"
-      "  uint8_t *tmp=malloc(tot); memset(tmp,0xA5,g.guard); memset(tmp+g.guard+bytes,0xA5,g.guard);"
-      "  if(nan_fill){ uint32_t *q=(uint32_t*)(tmp+g.guard); for(size_t i=0;i<bytes/4;i++) q[i]=0x7FC00000u;"
-      "    for(size_t i=(bytes/4)*4;i<bytes;i++) tmp[g.guard+i]=0xFF; }"
-      "  else memset(tmp+g.guard,0,bytes);"
-      "  p_h2d(g.base,tmp,tot); free(tmp); g.ptr=g.base+g.guard; return g;"
-      "}"
-      "static void gbuf_check(const char *tag,GBuf g){"
-      "  uint8_t a[64],b[64]; p_d2h(a,g.base,64); p_d2h(b,g.ptr+g.bytes,64);"
-      "  for(int i=0;i<64;i++) if(a[i]!=0xA5||b[i]!=0xA5){fprintf(stderr,\"GUARD CORRUPT %s\\n\",tag);exit(3);}"
-      "}")
-    "\n"))
-
-;; C11 driver part 2: FP64 parity test for all 6 kernels across shapes & accum_modes.
-(def- c-drv-p2 () -> str
-  (string-join
-    '("static int test_parity(const char *dir,int dt,uint32_t B,uint32_t D,uint32_t Etot,"
-      "                       uint32_t s0s,uint32_t s0l,uint32_t s1s,uint32_t s1l,uint32_t am){"
-      "  const char *dn=dt==0?\"f32\":(dt==1?\"bf16\":\"f16\"); size_t esz=dt==0?4:2;"
-      "  uint32_t Esel=s0l+s1l; char pf[256],pb[256],nf[64],nb[64];"
-      "  snprintf(pf,256,\"%s/alien_ple_sel_gate_fwd_%s.ptx\",dir,dn);"
-      "  snprintf(pb,256,\"%s/alien_ple_sel_gate_bwd_%s.ptx\",dir,dn);"
-      "  snprintf(nf,64,\"alien_ple_sel_gate_fwd_%s\",dn); snprintf(nb,64,\"alien_ple_sel_gate_bwd_%s\",dn);"
-      "  char *sf=slurp(pf),*sb=slurp(pb); CUmodule mf,mb; CUfunction ff,fb;"
-      "  if(p_mload(&mf,sf)!=0||p_mfn(&ff,mf,nf)!=0||p_mload(&mb,sb)!=0||p_mfn(&fb,mb,nb)!=0){"
-      "    fprintf(stderr,\"load fail %s\\n\",dn); return 1;}"
-      "  free(sf); free(sb);"
-      "  size_t n_exp=(size_t)B*Etot*D, n_gl=(size_t)B*Esel, n_out=(size_t)B*D;"
-      "  float *h_exp=malloc(n_exp*4),*h_gl=malloc(n_gl*4),*h_do=malloc(n_out*4),*h_dexp0=malloc(n_exp*4);"
-      "  uint32_t rng=12345u+dt*97u+B*13u+D*7u+am*31u;"
-      "  for(size_t i=0;i<n_exp;i++){rng=rng*1664525u+1013904223u; h_exp[i]=qdt(((float)(int)(rng>>16)/32768.0f-1.0f)*0.5f,dt);"
-      "    rng=rng*1664525u+1013904223u; h_dexp0[i]=qdt(((float)(int)(rng>>16)/32768.0f-1.0f)*0.25f,dt);}"
-      "  for(size_t i=0;i<n_gl;i++){rng=rng*1664525u+1013904223u; h_gl[i]=qdt(((float)(int)(rng>>16)/32768.0f-1.0f)*1.5f,dt);}"
-      "  for(size_t i=0;i<n_out;i++){rng=rng*1664525u+1013904223u; h_do[i]=qdt(((float)(int)(rng>>16)/32768.0f-1.0f)*0.4f,dt);}"
-      "  void *p_exp=malloc(n_exp*esz),*p_gl=malloc(n_gl*esz),*p_do=malloc(n_out*esz),*p_de0=malloc(n_exp*esz);"
-      "  pack_dt(p_exp,h_exp,n_exp,dt); pack_dt(p_gl,h_gl,n_gl,dt); pack_dt(p_do,h_do,n_out,dt); pack_dt(p_de0,h_dexp0,n_exp,dt);"
-      "  GBuf d_exp=gbuf_alloc(n_exp*esz,0), d_gl=gbuf_alloc(n_gl*esz,0), d_out=gbuf_alloc(n_out*esz,1),"
-      "       d_pr=gbuf_alloc(n_gl*4,1), d_do=gbuf_alloc(n_out*esz,0), d_dgl=gbuf_alloc(n_gl*esz,1),"
-      "       d_dexp=gbuf_alloc(n_exp*esz,am==0?1:0);"
-      "  p_h2d(d_exp.ptr,p_exp,n_exp*esz); p_h2d(d_gl.ptr,p_gl,n_gl*esz); p_h2d(d_do.ptr,p_do,n_out*esz);"
-      "  if(am!=0) p_h2d(d_dexp.ptr,p_de0,n_exp*esz);"
-      "  uint64_t l_exp=n_exp,l_gl=n_gl,l_out=n_out;"
-      "  void *af[]={&d_exp.ptr,&l_exp,&d_gl.ptr,&l_gl,&d_out.ptr,&l_out,&d_pr.ptr,&l_gl,&B,&D,&Etot,&s0s,&s0l,&s1s,&s1l};"
-      "  if(p_launch(ff,B,1,1,256,1,1,0,NULL,af,NULL)!=0||p_sync()!=0){fprintf(stderr,\"fwd launch fail\\n\");return 1;}"
-      "  void *ab[]={&d_do.ptr,&l_out,&d_exp.ptr,&l_exp,&d_pr.ptr,&l_gl,&d_dgl.ptr,&l_gl,&d_dexp.ptr,&l_exp,&B,&D,&Etot,&s0s,&s0l,&s1s,&s1l,&am};"
-      "  if(p_launch(fb,B,1,1,256,1,1,0,NULL,ab,NULL)!=0||p_sync()!=0){fprintf(stderr,\"bwd launch fail\\n\");return 1;}"
-      "  gbuf_check(\"out\",d_out); gbuf_check(\"pr\",d_pr); gbuf_check(\"dgl\",d_dgl); gbuf_check(\"dexp\",d_dexp);"
-      "  void *r_out=malloc(n_out*esz),*r_dgl=malloc(n_gl*esz),*r_dexp=malloc(n_exp*esz);"
-      "  float *g_out=malloc(n_out*4),*g_pr=malloc(n_gl*4),*g_dgl=malloc(n_gl*4),*g_dexp=malloc(n_exp*4);"
-      "  p_d2h(r_out,d_out.ptr,n_out*esz); p_d2h(g_pr,d_pr.ptr,n_gl*4); p_d2h(r_dgl,d_dgl.ptr,n_gl*esz); p_d2h(r_dexp,d_dexp.ptr,n_exp*esz);"
-      "  unpack_dt(g_out,r_out,n_out,dt); unpack_dt(g_dgl,r_dgl,n_gl,dt); unpack_dt(g_dexp,r_dexp,n_exp,dt);"
-      "  double rtol=dt==0?1e-5:(dt==1?5e-2:1e-2);"
-      "  double e_pr=0,m_pr=0,e_out=0,m_out=0,e_de=0,m_de=0,e_dg=0,m_dg=0;"
-      "  for(uint32_t b=0;b<B;b++){"
-      "    double mx=-1e308, sm=0.0, pr[64], dp[64];"
-      "    for(uint32_t e=0;e<Esel;e++){double v=h_gl[b*Esel+e]; if(v>mx) mx=v;}"
-      "    for(uint32_t e=0;e<Esel;e++){pr[e]=exp(h_gl[b*Esel+e]-mx); sm+=pr[e];}"
-      "    for(uint32_t e=0;e<Esel;e++){pr[e]/=sm; double d=fabs(g_pr[b*Esel+e]-pr[e]); if(d>e_pr) e_pr=d; if(fabs(pr[e])>m_pr) m_pr=fabs(pr[e]);}"
-      "    for(uint32_t d=0;d<D;d++){"
-      "      double acc=0.0; for(uint32_t e=0;e<Esel;e++){uint32_t ei=e<s0l?s0s+e:s1s+(e-s0l); acc+=pr[e]*h_exp[(size_t)(b*Etot+ei)*D+d];}"
-      "      double er=fabs(g_out[b*D+d]-acc); if(er>e_out) e_out=er; if(fabs(acc)>m_out) m_out=fabs(acc);"
-      "    }"
-      "    double pdot=0.0;"
-      "    for(uint32_t e=0;e<Esel;e++){"
-      "      uint32_t ei=e<s0l?s0s+e:s1s+(e-s0l); double s=0.0; int do_a=(am==1||(am==2&&e>=s0l));"
-      "      for(uint32_t d=0;d<D;d++){"
-      "        size_t idx=(size_t)(b*Etot+ei)*D+d; double dv=h_do[b*D+d]; s+=dv*h_exp[idx];"
-      "        double want=(do_a?h_dexp0[idx]:0.0)+pr[e]*dv; double er=fabs(g_dexp[idx]-want);"
-      "        if(er>e_de) e_de=er; if(fabs(want)>m_de) m_de=fabs(want);"
-      "      }"
-      "      dp[e]=s; pdot+=pr[e]*s;"
-      "    }"
-      "    for(uint32_t e=0;e<Esel;e++){double w=pr[e]*(dp[e]-pdot); double er=fabs(g_dgl[b*Esel+e]-w); if(er>e_dg) e_dg=er; if(fabs(w)>m_dg) m_dg=fabs(w);}"
-      "  }"
-      "  p_free(d_exp.base); p_free(d_gl.base); p_free(d_out.base); p_free(d_pr.base); p_free(d_do.base); p_free(d_dgl.base); p_free(d_dexp.base);"
-      "  free(h_exp); free(h_gl); free(h_do); free(h_dexp0); free(p_exp); free(p_gl); free(p_do); free(p_de0);"
-      "  free(r_out); free(r_dgl); free(r_dexp); free(g_out); free(g_pr); free(g_dgl); free(g_dexp);"
-      "  int bad = isnan(e_pr)||isnan(e_out)||isnan(e_de)||isnan(e_dg)"
-      "    || m_pr<1e-3 || m_out<1e-3 || m_de<1e-3 || m_dg<1e-3"
-      "    || e_pr>rtol*m_pr+1e-7 || e_out>rtol*m_out+1e-7 || e_de>rtol*m_de+1e-7 || e_dg>rtol*m_dg+1e-7;"
-      "  if(bad){fprintf(stderr,\"REL PARITY FAIL %s B=%u D=%u am=%u pr=%g/%g out=%g/%g de=%g/%g dg=%g/%g rtol=%g\\n\","
-      "    dn,B,D,am,e_pr,m_pr,e_out,m_out,e_de,m_de,e_dg,m_dg,rtol);return 1;}"
-      "  return 0;"
-      "}")
-    "\n"))
-
-;; C11 driver part 3: isolated single-guard 719 traps + explicit OK control children & main.
-(def- c-drv-p3 () -> str
-  (string-join
-    '("static int exec_trap_child(const char *dir,int is_bwd,int dt,int kind){"
-      "  if(!load_cu()||p_init(0)!=0) return 10;"
-      "  CUdevice dev; CUcontext ctx; if(p_dget(&dev,0)!=0||p_ctx(&ctx,0,dev)!=0) return 10;"
-      "  const char *dn=dt==0?\"f32\":(dt==1?\"bf16\":\"f16\"); char fp[256],nm[64];"
-      "  snprintf(fp,256,\"%s/alien_ple_sel_gate_%s_%s.ptx\",dir,is_bwd?\"bwd\":\"fwd\",dn);"
-      "  snprintf(nm,64,\"alien_ple_sel_gate_%s_%s\",is_bwd?\"bwd\":\"fwd\",dn);"
-      "  char *s=slurp(fp); CUmodule m; CUfunction f; if(p_mload(&m,s)!=0||p_mfn(&f,m,nm)!=0) return 11;"
-      "  CUdeviceptr a,b,c,d,e; p_alloc(&a,4096); p_alloc(&b,4096); p_alloc(&c,4096); p_alloc(&d,4096); p_alloc(&e,4096);"
-      "  uint32_t B=2,D=8,Etot=4,s0s=0,s0l=2,s1s=2,s1l=2,am=0,gx=2,bx=256;"
-      "  uint64_t l_exp=64,l_gl=8,l_out=16; CUdeviceptr pa=a,pb=b,pc=c,pd=d,pe=e;"
-      "  if(kind==1) B=0;"
-      "  else if(kind==2){B=65536;gx=65536;l_exp=(uint64_t)B*Etot*D;l_gl=(uint64_t)B*(s0l+s1l);l_out=(uint64_t)B*D;}"
-      "  else if(kind==3){D=65537;l_exp=(uint64_t)B*Etot*D;l_out=(uint64_t)B*D;}"
-      "  else if(kind==4){Etot=65;l_exp=(uint64_t)B*Etot*D;}"
-      "  else if(kind==5){Etot=8;s0s=0;s0l=3;s1s=2;s1l=2;l_exp=(uint64_t)B*Etot*D;l_gl=(uint64_t)B*(s0l+s1l);}"
-      "  else if(kind==6) bx=128;"
-      "  else if(kind==7) gx=3;"
-      "  else if(kind==8) l_exp=63;"
-      "  else if(kind==9){if(is_bwd) pd=pb; else pc=pa;}"
-      "  else if(kind==10) pa+=(dt==0?2:1);"
-      "  else if(kind==11){if(is_bwd) pc+=2; else pd+=2;}"
-      "  else if(kind==12) am=3;"
-      "  void *af[]={&pa,&l_exp,&pb,&l_gl,&pc,&l_out,&pd,&l_gl,&B,&D,&Etot,&s0s,&s0l,&s1s,&s1l};"
-      "  void *ab[]={&pa,&l_out,&pb,&l_exp,&pc,&l_gl,&pd,&l_gl,&pe,&l_exp,&B,&D,&Etot,&s0s,&s0l,&s1s,&s1l,&am};"
-      "  CUresult rc=p_launch(f,gx,1,1,bx,1,1,0,NULL,is_bwd?ab:af,NULL);"
-      "  if(rc==0) rc=p_sync();"
-      "  return kind==0?(rc==0?0:21):(rc==719?0:20);"
-      "}"
-      "static int run_trap(const char *self,const char *dir,int is_bwd,int dt,int kind){"
-      "  pid_t pid=fork(); if(pid<0) return 1;"
-      "  if(pid==0){"
-      "    char b1[16],b2[16],b3[16]; snprintf(b1,16,\"%d\",is_bwd); snprintf(b2,16,\"%d\",dt); snprintf(b3,16,\"%d\",kind);"
-      "    execl(self,self,dir,\"--trap\",b1,b2,b3,(char*)NULL); _exit(99);"
-      "  }"
-      "  int st=0; waitpid(pid,&st,0); return (WIFEXITED(st)&&WEXITSTATUS(st)==0)?0:1;"
-      "}"
-      "static int test_slice(const char *dir,int dt,uint32_t B,uint32_t D,uint32_t Etot,uint32_t eoff,uint32_t Eseg){"
-      "  const char *dn=dt==0?\"f32\":(dt==1?\"bf16\":\"f16\"); size_t esz=dt==0?4:2;"
-      "  char fp[256],nm[64]; snprintf(fp,256,\"%s/alien_ple_exp_slice_%s.ptx\",dir,dn); snprintf(nm,64,\"alien_ple_exp_slice_%s\",dn);"
-      "  char *sf=slurp(fp); CUmodule ms; CUfunction fs; if(p_mload(&ms,sf)!=0||p_mfn(&fs,ms,nm)!=0){free(sf);return 1;} free(sf);"
-      "  size_t nf=(size_t)B*Etot*D, ns=(size_t)B*Eseg*D; uint8_t *hs=malloc(ns*esz),*hr=malloc(ns*esz);"
-      "  for(size_t i=0;i<ns*esz;i++) hs[i]=(uint8_t)((i*37u+11u)&255u);"
-      "  GBuf df=gbuf_alloc(nf*esz,1), ds=gbuf_alloc(ns*esz,0), do2=gbuf_alloc(ns*esz,1);"
-      "  p_h2d(ds.ptr,hs,ns*esz); uint64_t lf=nf,ls=ns; uint32_t d0=0,d1=1;"
-      "  void *a0[]={&df.ptr,&lf,&ds.ptr,&ls,&B,&D,&Etot,&eoff,&Eseg,&d0};"
-      "  void *a1[]={&df.ptr,&lf,&do2.ptr,&ls,&B,&D,&Etot,&eoff,&Eseg,&d1};"
-      "  if(p_launch(fs,B,1,1,256,1,1,0,NULL,a0,NULL)!=0||p_sync()!=0) return 1;"
-      "  if(p_launch(fs,B,1,1,256,1,1,0,NULL,a1,NULL)!=0||p_sync()!=0) return 1;"
-      "  gbuf_check(\"sl_full\",df); gbuf_check(\"sl_out\",do2); p_d2h(hr,do2.ptr,ns*esz);"
-      "  int ok=(memcmp(hs,hr,ns*esz)==0);"
-      "  p_free(df.base); p_free(ds.base); p_free(do2.base); free(hs); free(hr);"
-      "  if(!ok){fprintf(stderr,\"SLICE ROUNDTRIP FAIL %s\\n\",dn);return 1;} return 0;"
-      "}"
-      "int main(int argc,char **argv){"
-      "  const char *dir=argv[1];"
-      "  if(argc>=6 && strcmp(argv[2],\"--trap\")==0) return exec_trap_child(dir,atoi(argv[3]),atoi(argv[4]),atoi(argv[5]));"
-      "  int no_traps=(argc>2 && strcmp(argv[2],\"--no-traps\")==0);"
-      "  if(!load_cu()) return 77;"
-      "  if(p_init(0)!=0) return 77; int n=0; if(p_dcnt(&n)!=0||n<1) return 77;"
-      "  CUdevice dev; CUcontext ctx; if(p_dget(&dev,0)!=0||p_ctx(&ctx,0,dev)!=0) return 77;"
-      "  for(int dt=0;dt<3;dt++){"
-      "    if(test_parity(dir,dt,4,37,6,0,2,4,2,0)) return 1;"
-      "    if(test_parity(dir,dt,3,300,6,2,2,4,2,2)) return 1;"
-      "    if(test_parity(dir,dt,2,19,40,0,40,0,0,1)) return 1;"
-      "    if(test_slice(dir,dt,4,37,6,2,2)) return 1;"
-      "    if(test_slice(dir,dt,3,300,6,4,2)) return 1;"
-      "  }"
-      "  if(!no_traps){"
-      "    if(run_trap(argv[0],dir,0,0,0)||run_trap(argv[0],dir,1,0,0)){fprintf(stderr,\"OK CONTROL CHILD FAIL\\n\");return 1;}"
-      "    for(int k=1;k<=11;k++) if(run_trap(argv[0],dir,0,0,k)){fprintf(stderr,\"FWD TRAP %d FAIL\\n\",k);return 1;}"
-      "    for(int k=1;k<=12;k++) if(run_trap(argv[0],dir,1,0,k)){fprintf(stderr,\"BWD TRAP %d FAIL\\n\",k);return 1;}"
-      "    if(run_trap(argv[0],dir,0,1,10)||run_trap(argv[0],dir,0,1,11)||run_trap(argv[0],dir,1,2,10)||run_trap(argv[0],dir,1,2,11)){"
-      "      fprintf(stderr,\"BF16/F16 MISALIGN TRAP FAIL\\n\"); return 1;}"
-      "  }"
-      "  printf(\"[OK] cr19_w21_gpu_parity_traps (9 kernels x shapes rel-err + slice roundtrip + guard-bands + %s)\\n\",no_traps?\"sanitizer-mode\":\"2x OK controls + 27x isolated 719 traps\");"
-      "  return 0;"
-      "}")
-    "\n"))
 
 ;; Runs compute-sanitizer tools (memcheck, racecheck, initcheck, synccheck) with 0/0/0/0 gate.
 (def- run-sanitizers! ((cs str) (bpath str) (dir str) (tools (list str))) -> bool (!io !exec !try)
@@ -441,36 +211,36 @@
       (write-file (cat dir "/" (pm/plemlkspec-name k) ".ptx") (pm/plemlkspec-ptx k))
       (write-all-ptx! dir (cdr ks)))))
 
-;; Gate 2a + Gate 3: C11 parity, guard-bands, 719 traps, and optional 4-tool compute-sanitizer.
+;; Gate 2a + Gate 3: Alien parity, guard-bands, 719 traps, and optional 4-tool compute-sanitizer.
 (def- gate-gpu-driver! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((cc (mh/find-cc)) (cs (mh/find-cuda-tool "compute-sanitizer")))
+  (let ((cc (mh/find-cc))
+        (cs (mh/find-cuda-tool "compute-sanitizer")))
     (cond
       ((equal cc "")
        (if (cuda-required-p) (error "m13_cr19_ple_multilevel_test: cc not found")
          (progn (print "[SKIP] cr19_w21_gpu_parity: cc not found") nil)))
       (t
        (write-all-ptx! dir (pm/ple-ml-all-kernels-for "sm_80"))
-       (let* ((cpath (cat dir "/cr19_ple_drv.c")) (bpath (cat dir "/cr19_ple_drv"))
-              (_wc (write-file cpath (cat (c-drv-p1) "\n" (c-drv-p2) "\n" (c-drv-p3) "\n")))
-              (rc (sh/exec-cmd (list cc "-std=c11" "-O2" cpath "-o" bpath "-ldl" "-lm") "")))
-         (check (cat "cc driver: " (at rc 2)) (fx= (at rc 0) 0))
-         (let* ((rr (sh/exec-cmd (list bpath dir) "")) (code (at rr 0)))
-           (print (s/trim-right (at rr 1)))
-           (cond
-             ((fx= code 77)
-              (if (cuda-required-p) (error "m13_cr19_ple_multilevel_test: ALIEN_ML_REQUIRE_CUDA=1 but no CUDA GPU")
-                (progn (print "[SKIP] cr19_w21_gpu_parity: no CUDA GPU available") nil)))
-             (t
-              (check (cat "driver parity+traps: " (at rr 2)) (fx= code 0))
-              (cond
-                ((not (equal (sh/getenv-or "ALIEN_CR19_SANITIZE" "") "1"))
-                 (print "[SKIP] cr19_w21_sanitizer: set ALIEN_CR19_SANITIZE=1 to run 4-tool compute-sanitizer"))
-                ((equal cs "")
-                 (print "[SKIP] cr19_w21_sanitizer: compute-sanitizer not found"))
-                (t
-                 (run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck" "synccheck"))
-                 (print "[OK] cr19_w21_sanitizer (memcheck=0, racecheck=0, initcheck=0, synccheck=0)")))
-              t))))))))
+       (let* ((bpath (cat dir "/cr19_ple_drv"))
+              (_build (drv/build-driver! "tests/ml/recsys_perf/multi_task/pure_drivers/ple_driver.aln" bpath))
+              (rr (sh/exec-cmd (list bpath dir) ""))
+              (code (at rr 0)))
+         (print (s/trim-right (at rr 1)))
+         (cond
+           ((fx= code 77)
+            (if (cuda-required-p) (error "m13_cr19_ple_multilevel_test: ALIEN_ML_REQUIRE_CUDA=1 but no CUDA GPU")
+              (progn (print "[SKIP] cr19_w21_gpu_parity: no CUDA GPU available") nil)))
+           (t
+            (check (cat "driver parity+traps: " (at rr 2)) (fx= code 0))
+            (cond
+              ((not (equal (sh/getenv-or "ALIEN_CR19_SANITIZE" "") "1"))
+               (print "[SKIP] cr19_w21_sanitizer: set ALIEN_CR19_SANITIZE=1 to run 4-tool compute-sanitizer"))
+              ((equal cs "")
+               (print "[SKIP] cr19_w21_sanitizer: compute-sanitizer not found"))
+              (t
+               (run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck" "synccheck"))
+               (print "[OK] cr19_w21_sanitizer (memcheck=0, racecheck=0, initcheck=0, synccheck=0)")))
+            t)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2b: Live Daemon Multi-Level L=1,2,3 GPU Parity + CUDA-Graph A/B/A Replay
