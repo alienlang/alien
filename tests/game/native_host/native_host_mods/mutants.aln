@@ -1,0 +1,119 @@
+;;; Mutant, audit and CMake helpers for the native host suite.
+
+(module native_host_mods.mutants
+  (export patch-once mutant-dies mutants-alive audit-one audit-leaf audits defsyms stub-library gles3-names count-lines has-names? check-cmake)
+  (import native_host_mods.env :only (Env Env-root Env-dump Env-wd Env-cc Env-host Env-bare))
+  (import native_host_mods.build :only (step leaf-step leaf-src w))
+  (import native_host_mods.drivers :only (pin c-files swap under link objects run-last clip))
+  (import leaf_obj_audit :as oa)
+  (import nh_mutants :as mu)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Replace one unique piece of text, or return nil when it is missing or repeated.
+  (def patch-once ((src str) (old str) (new str)) -> (? str)
+    (let* ((i (string-find src old 0)) (end (fx+ i (len old))))
+      (if (or (fx< i 0) (fx>= (string-find src old end) 0)) nil (cat (sub src 0 i) new (sub src end (len src))))))
+
+  ;; Build one mutant and run its driver. A mutant that does not build, or that reaches the pin, is a failure.
+  (def mutant-dies ((e Env) (m mu/Mutant) (changed str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((file (mu/Mutant-file m)) (drv (mu/Mutant-drv m)) (leaf (s/ends-with file ".aln"))
+           (stem (if leaf (sub (sh/basename file) 0 (fx- (len (sh/basename file)) 4)) ""))
+           (path (w e (cat "mutant" (if leaf ".aln" ".c")))))
+      (write-file path changed)
+      (and (if leaf (leaf-step e path (Env-bare e) "-O2" "mutant") t)
+           (link e drv "mutant_bin" (if leaf (under "." (c-files drv)) (swap (under "." (c-files drv)) (cat "./" file) path))
+                 (objects e drv stem "mutant") nil)
+           (let ((got (run-last e "mutant_bin" 10)))
+             (if (equal got (pin drv)) (progn (print (cat "[FAIL] planted fault survived: " (mu/Mutant-name m))) nil)
+               (progn (print (cat "[KILLED] " (mu/Mutant-name m) ": " (clip got 90))) t))))))
+
+  ;; Run every planted fault. Returns the number that survived or could not be built.
+  (def mutants-alive ((e Env) (ms (list mu/Mutant)) (alive i64)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null ms) alive
+      (let* ((m (car ms)) (changed (patch-once (read-file (mu/Mutant-file m)) (mu/Mutant-old m) (mu/Mutant-new m))))
+        (mutants-alive e (cdr ms)
+          (if (if (null changed) (progn (print (cat "[FAIL] mutation site is missing or repeated: " (mu/Mutant-name m))) nil)
+                (mutant-dies e m changed))
+            alive (fx+ alive 1))))))
+
+  ;; Compile one leaf for a target and audit its symbols: nothing undefined, and exactly the named leaves, all hidden.
+  (def audit-one ((e Env) (name str) (names (pair str (list str))) (tgt str)) -> bool (!io !fs-ro !exec)
+    (let ((stem (cat "audit_" name "_" tgt)) (lf (vec (car names) (cdr names))))
+      (and (step (cat stem " " tgt) (append (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir") (append (if (equal name "ag_state_s") (list "--allow-static-mut") nil) (list "--file" (leaf-src name) "--out-obj" (w e (cat stem ".o"))))))
+           (let* ((bs (read-file (w e (cat stem ".o"))))
+                  (ok (if (s/contains tgt "apple") (oa/audit-macho lf bs) (oa/audit-elf lf bs (if (s/starts-with tgt "x86") 62 183)))))
+             (or (fx= ok 0) (progn (print (cat "[FAIL] native_host_test symbols of " name " for " tgt)) nil))))))
+
+  ;; Audit one leaf on every target. Returns the failure count.
+  (def audit-leaf ((e Env) (name str) (names (pair str (list str))) (tgts (list str))) -> i64 (!io !fs-ro !exec)
+    (if (null tgts) 0 (fx+ (if (audit-one e name names (car tgts)) 0 1) (audit-leaf e name names (cdr tgts)))))
+
+  ;; Strict checks of ag_agdl_s on every shipped target. The compiler has no x86-64 Mach-O target.
+  (def audits ((e Env)) -> i64 (!io !fs-ro !exec)
+    (let* ((tgts (list "x86-64-none" "aarch64-none" "x86-64-linux-android" "aarch64-linux-android" "aarch64-apple-none"
+                       "aarch64-apple-ios" "aarch64-apple-ios-sim" "aarch64-apple-darwin"))
+           (bad (audit-leaf e "ag_state_s" (cons "ag_state_" (list "ag_state_block" "ag_state_set_block")) tgts)))
+      (if (fx= bad 0) (print "[PASS] native_host_test ag_state_s verifies on 8 targets, 0 undefined symbols, all exports hidden") nil)
+      bad))
+
+  ;; Linker options that define each name at address zero.
+  (def defsyms ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat "-Wl,--defsym=" (car names) "=0") (defsyms (cdr names)))))
+
+  ;; Make an empty shared library that exports names, for a link that never calls into it.
+  (def stub-library ((e Env) (name str) (names (list str))) -> bool (!io !exec)
+    (step (cat "stub " name)
+          (append (list (Env-cc e) "-shared" "-x" "assembler" "/dev/null")
+                  (append (defsyms names) (list "-o" (w e (cat "lib" name ".so")))))))
+
+  ;; GLES3 entry points the Android renderer calls. A new one belongs here as well as in the mock driver.
+  (def gles3-names () -> (list str)
+    (s/split-ws (cat "glAttachShader glBindBuffer glBindVertexArray glBlendFunc glBufferData glBufferSubData "
+                     "glClear glClearColor glClearDepthf glCompileShader glCreateProgram glCreateShader glDeleteBuffers "
+                     "glDeleteProgram glDeleteShader glDeleteVertexArrays glDepthFunc glDepthMask glDisable "
+                     "glDrawArrays glEnable glEnableVertexAttribArray glGenBuffers glGenVertexArrays glGetProgramiv "
+                     "glGetShaderiv glGetUniformLocation glLinkProgram glShaderSource glUniform1f glUniform2f "
+                     "glUniform3f glUseProgram glVertexAttribPointer glViewport")))
+
+  ;; Number of lines of text that carry needle.
+  (def count-lines ((lines (list str)) (needle str)) -> i64
+    (if (null lines) 0 (fx+ (if (s/contains (car lines) needle) 1 0) (count-lines (cdr lines) needle))))
+
+  ;; True when text carries every name, each behind the same prefix.
+  (def has-names? ((text str) (prefix str) (names (list str))) -> bool
+    (or (null names) (and (s/contains text (cat prefix (car names))) (has-names? text prefix (cdr names)))))
+
+  ;; Build the CMake project with the host compiler, so its Alien rules for the leaves, the bridge, the game
+  ;; and the shared runtime, and its version script, are all used for real. Stub GLESv3 and log libraries stand
+  ;; in for the NDK, because nothing here loads or calls the result.
+  (def check-cmake ((e Env)) -> i64 (!io !fs-ro !exec)
+    (let ((cm (sh/which "cmake"))
+          (re (sh/which "readelf"))
+          (abi (if (equal (Env-bare e) "x86-64-none") "x86_64" "arm64-v8a"))
+          (cwd (or (sh/cwd) ".")))
+      (cond
+        ((or (null cm) (null re))
+         (progn (print "[SKIP] native_host_test CMake build: cmake or readelf not found") 0))
+        ((and (stub-library e "GLESv3" (gles3-names))
+              (stub-library e "log" nil)
+              (step "cmake configure"
+                    (list cm "-G" "Unix Makefiles" "-S" "ext/game/android" "-B" (w e "cm") (cat "-DANDROID_ABI=" abi)
+                          (cat "-DCMAKE_C_COMPILER=" (Env-cc e)) (cat "-DALIEN_COMPILER=" cwd "/build/alien")
+                          (cat "-DCMAKE_SHARED_LINKER_FLAGS=-L" (Env-wd e))))
+              (step "cmake build" (list cm "--build" (w e "cm"))))
+         (let* ((r (sh/exec-cmd (list re "--dyn-syms" "-W" (w e "cm/libalien_game_jni.so")) ""))
+                (out (at r 1))
+                (ok (and (fx= (at r 0) 0)
+                         (fx= (count-lines (s/split-lines out) " Java_") 7)
+                         (has-names? out "Java_org_alienlang_games_AlienGameBridge_"
+                                     (list "nativeBoot" "nativeGlInit" "nativeGlDrawAgdl" "nativeGlDestroy"
+                                           "nativeStepAndRender" "nativeStepWithOvr" "nativeSynthSfxPcm"))
+                         (not (s/contains out "ag_gles3_"))
+                         (not (s/contains out "ag_jni_")))))
+           (if ok
+             (progn (print "[PASS] native_host_test CMake builds the Android library with exactly 7 Java_ exports") 0)
+             (progn (print (cat "[FAIL] native_host_test CMake library symbols:\n" out (at r 2))) 1))))
+        (t 1))))
+
+)

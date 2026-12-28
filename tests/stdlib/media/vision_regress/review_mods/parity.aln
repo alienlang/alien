@@ -1,0 +1,66 @@
+;;; H1 exact sequential-vs-pmap-vec bit-parity regressions for the vision review suite.
+
+(module vision_regress.review_mods.parity
+  (export test-h1)
+  (import result :as res)
+  (import image :as img)
+  (import vision.vision :as vis)
+  (import vision.vision_core :as vc0)
+  (import vision.vision_conv :as vc)
+  (import vision.vision_geom :as vg)
+  (import media_stdlib_helpers :only (f64v-eq? is-err? lcg))
+  (import vision_regress.common :only (assert! ok-g ok-fv ok-cs fill-lcg draw-rect cs-eq-loop cs-eq?))
+
+  ;; Verifies H1 exact reproducers (255x172 Canny, 200x200 Gaussian f64 & Harris response, 217x235 Harris corners) + 24 random odd-dim sweeps.
+  (def- test-h1-parity-loop ((k i64) (st i64)) -> bool
+    (if (fx>= k 24)
+      t
+      (let* ((s1 (lcg st)) (s2 (lcg s1)) (s3 (lcg s2))
+             (w (fx+ 131 (fxmod s1 113)))
+             (h (fx+ 129 (fxmod s2 117)))
+             (g (vis/make-grayimg w h (fill-lcg (u8-vec-make (fx* w h) 0) 0 (fx* w h) s3)))
+             (sig (f64+ 0.75 (f64/ (f64 (fxmod s3 150)) 100.0)))
+             (dw (fx+ 63 (fxmod s1 97)))
+             (dh (fx+ 65 (fxmod s2 99))))
+        (assert! (vis/vision-gray-equal? (ok-g (vis/vision-gaussian-blur g sig 'clamp) "g-s")
+                                         (ok-g (vis/vision-gaussian-blur-par g sig 'clamp) "g-p")) "H1 rand gauss clamp")
+        (assert! (f64v-eq? (ok-fv (vis/vision-gaussian-blur-f64 g sig 'reflect) "gf-s")
+                           (ok-fv (vis/vision-gaussian-blur-f64-par g sig 'reflect) "gf-p")) "H1 rand gauss f64 reflect")
+        (assert! (vis/vision-gray-equal? (ok-g (vis/vision-canny g sig 20.0 75.0) "cn-s")
+                                         (ok-g (vis/vision-canny-par g sig 20.0 75.0) "cn-p")) "H1 rand canny")
+        (assert! (vis/vision-gray-equal? (ok-g (vis/vision-resize g dw dh 'lanczos3) "lz-s")
+                                         (ok-g (vis/vision-resize-par g dw dh 'lanczos3) "lz-p")) "H1 rand lanczos3")
+        (assert! (cs-eq? (ok-cs (vis/vision-harris-corners g sig 0.04 1.0e-5) "hc-s")
+                         (ok-cs (vis/vision-harris-corners-par g sig 0.04 1.0e-5) "hc-p")) "H1 rand harris corners")
+        (test-h1-parity-loop (fx+ k 1) s3))))
+
+  ;; Runs all H1 sequential-vs-pmap-vec exact bit-parity regressions.
+  (def test-h1 () -> bool
+    (let* (((d0 !u8-vec) (u8-vec-make (fx* 255 172) 40))
+           ((d1 !u8-vec) (draw-rect d0 255 21 64 86 140 220 64 21))
+           (g-canny (vis/make-grayimg 255 172 (draw-rect d1 255 28 73 36 78 90 73 28)))
+           (g200 (vis/make-grayimg 200 200 (fill-lcg (u8-vec-make 40000 0) 0 40000 12345)))
+           (g217 (vis/make-grayimg 217 235 (fill-lcg (u8-vec-make (fx* 217 235) 0) 0 (fx* 217 235) 100)))
+           ;; Wide image triggering 2D column-block tiling (w * mh4 > 262144): verify seq == par == exact!
+           (gwide (vis/make-grayimg 4097 45 (fill-lcg (u8-vec-make (fx* 4097 45) 0) 0 (fx* 4097 45) 777))))
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-canny g-canny 0.85 20.0 80.0) "h1-c-s")
+                                       (ok-g (vis/vision-canny-par g-canny 0.85 20.0 80.0) "h1-c-p"))
+               "H1 255x172 Canny exact seq == par")
+      (assert! (f64v-eq? (ok-fv (vis/vision-gaussian-blur-f64 g200 1.0 'clamp) "h1-g-s")
+                         (ok-fv (vis/vision-gaussian-blur-f64-par g200 1.0 'clamp) "h1-g-p"))
+               "H1 200x200 Gaussian f64 exact seq == par")
+      (assert! (f64v-eq? (ok-fv (vis/vision-harris-response g200 1.0 0.04) "h1-hr-s")
+                         (ok-fv (vis/vision-harris-response-par g200 1.0 0.04) "h1-hr-p"))
+               "H1 200x200 Harris response exact seq == par")
+      (assert! (cs-eq? (ok-cs (vis/vision-harris-corners g217 1.2 0.04 1.0e-5) "h1-hc-s")
+                       (ok-cs (vis/vision-harris-corners-par g217 1.2 0.04 1.0e-5) "h1-hc-p"))
+               "H1 217x235 Harris corners exact seq == par")
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-gaussian-blur gwide 15.0 'reflect) "h1-gw-s")
+                                       (ok-g (vis/vision-gaussian-blur-par gwide 15.0 'reflect) "h1-gw-p"))
+               "H1 4097x45 column-tiled Gaussian seq == par")
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-gaussian-blur gwide 15.0 'zero) "h1-gz-s")
+                                       (ok-g (vis/vision-gaussian-blur-par gwide 15.0 'zero) "h1-gz-p"))
+               "H1 4097x45 column-tiled Gaussian zero seq == par")
+      (test-h1-parity-loop 0 9001)))
+
+)

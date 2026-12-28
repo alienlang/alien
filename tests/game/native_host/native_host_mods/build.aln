@@ -1,0 +1,40 @@
+;;; Build helpers for the native host suite.
+
+(module native_host_mods.build
+  (export prelude-h step w leaf-step leaf-src hosted)
+  (import native_host_mods.env :only (Env Env-host Env-wd))
+  (import sh :as sh)
+
+  ;; Force-included before the C under test. The drivers serve and can fail its heap and runtime calls.
+  (def prelude-h () -> str
+    (bytes-concat (list
+      "#include <stdint.h>\n#include <stdlib.h>\n"
+      "void *nh_heap_alloc(int64_t n, int64_t zero); void nh_heap_free(void *p);\n"
+      "#define malloc(n) nh_heap_alloc((int64_t)(n), 0)\n#define calloc(n, s) nh_heap_alloc((int64_t)((n) * (s)), 1)\n"
+      "#define free nh_heap_free\n#define alien_lib_init nh_lib_init\n")))
+
+  ;; Run a build step. Print its output and return false on failure.
+  (def step ((what str) (argv (list str))) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd argv "")))
+      (or (fx= (at r 0) 0) (progn (print (cat "[FAIL] native_host_test " what ":\n" (at r 1) (at r 2))) nil))))
+
+  ;; Path of a file in the work directory.
+  (def w ((e Env) (name str)) -> str (cat (Env-wd e) "/" name))
+
+  ;; Compile one freestanding leaf with strict checks. The object and header take the given stem.
+  (def leaf-step ((e Env) (src str) (tgt str) (opt str) (stem str)) -> bool (!io !exec)
+    (step (cat "leaf " stem " " tgt " " opt)
+          (list "build/alien" "--alien-s" "--hidden" "--target" tgt opt "--verify-ir" "--emit-struct-defs"
+                "--emit-header" (w e (cat stem ".h")) "--file" src "--out-obj" (w e (cat stem ".o")))))
+
+  ;; Source path of a leaf.
+  (def leaf-src ((name str)) -> str (cat "ext/game/native/" name ".aln"))
+
+  ;; Compile one hosted driver, or the game-side library when lib is set.
+  (def hosted ((e Env) (name str) (src str) (lib (list str)) (dirs (list str))) -> bool (!io !exec)
+    (step (cat "driver " name)
+          (append (list "build/alien" "-O2" "--strict-types" "--verify-ir" "--caps" (if (null lib) "ffi,io" "ffi") "--target" (Env-host e)
+                        "--lib-dir" "lib" "--file" src "--out-obj" (w e (cat name ".o")))
+                  (append lib dirs))))
+
+)

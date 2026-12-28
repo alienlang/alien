@@ -1,0 +1,72 @@
+;;; Driver link and run helpers for the native host suite.
+
+(module native_host_mods.drivers
+  (export pin c-files c-flags swap under objects obj-paths link clip run-last check-one check-all)
+  (import native_host_mods.env :only (Env Env-root Env-dump Env-wd Env-cc Env-run))
+  (import native_host_mods.build :only (step w))
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Expected last line of each driver.
+  (def pin ((drv str)) -> str
+    (cond ((equal drv "leaf") "LEAF_OK cases=16140")
+          (t "GAME_OK frames=72 records=798 digest=1237283561-568282329")))
+
+  ;; C sources of one driver, by path under the checkout.
+  (def c-files ((drv str)) -> (list str)
+    nil)
+
+  ;; Extra flags of one driver.
+  (def c-flags ((drv str)) -> (list str)
+    nil)
+
+  ;; Swap one source path for its mutated copy.
+  (def swap ((xs (list str)) (old str) (new str)) -> (list str)
+    (if (null xs) nil (cons (if (equal (car xs) old) new (car xs)) (swap (cdr xs) old new))))
+
+  ;; Prefix every path with the checkout root.
+  (def under ((root str) (xs (list str))) -> (list str)
+    (if (null xs) nil (cons (cat root "/" (car xs)) (under root (cdr xs)))))
+
+  ;; Objects of one driver. A mutant replaces a leaf object by stem.
+  (def objects ((e Env) (drv str) (old str) (new str)) -> (list str)
+    (let ((stems (if (equal drv "game") (list "ag_agdl_s" "games") (list "ag_agdl_s"))))
+      (obj-paths e (cons drv (cons "slot" (swap stems old new))))))
+
+  ;; Object paths of a list of stems.
+  (def obj-paths ((e Env) (stems (list str))) -> (list str)
+    (if (null stems) nil (cons (w e (cat (car stems) ".o")) (obj-paths e (cdr stems)))))
+
+  ;; Link one driver with its C files. The files and flags may carry a mutant or a sanitizer.
+  (def link ((e Env) (drv str) (bin str) (files (list str)) (objs (list str)) (extra (list str))) -> bool (!io !exec)
+    (step (cat "link " bin)
+          (append (list (Env-cc e) "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-include" (w e "prelude.h") (cat "-I" (Env-wd e))
+                        (cat "-I" (Env-root e) "/ext/game/native"))
+                  (append (c-flags drv) (append extra (append files (append objs (list "-pthread" "-lm" "-o" (w e bin)))))))))
+
+  ;; Cut text to n bytes.
+  (def clip ((txt str) (n i64)) -> str (if (fx> (len txt) n) (sub txt 0 n) txt))
+
+  ;; Last line of a program's output. A failure puts its exit code in front and its errors behind; 124 is a hang.
+  (def run-last ((e Env) (bin str) (secs i64)) -> str (!fs-ro !exec)
+    (let* ((r (sh/exec-timeout secs (list (cons "ASAN_OPTIONS" "detect_leaks=0")) (append (Env-run e) (list (w e bin))) ""))
+           (ls (s/split-lines (s/trim (at r 1)))) (last (if (null ls) "" (at ls (fx- (len ls) 1)))))
+      (if (fx= (at r 0) 0) last (cat "exit " (str (at r 0)) ": " last " " (clip (at r 2) 1500)))))
+
+  ;; Link and run one unmodified driver against its pin.
+  (def check-one ((e Env) (drv str) (tag str) (extra (list str))) -> bool (!io !fs !fs-ro !exec)
+    (let ((bin (cat drv "_" tag)))
+      (and (link e drv bin (under (Env-root e) (c-files drv)) (objects e drv "" "") extra)
+           (let ((got (run-last e bin 120)))
+             (if (or (equal (Env-dump e) "") (not (equal tag "plain"))) nil
+               (write-file (cat (Env-dump e) "/" drv ".txt") (at (sh/exec-timeout 120 nil (append (Env-run e) (list (w e bin) "--dump")) "") 1)))
+             (if (equal got (pin drv))
+               (progn (print (cat "[PASS] native_host_test " tag " " got)) t)
+               (progn (print (cat "[FAIL] native_host_test " tag "\n  want " (pin drv) "\n  got  " got)) nil))))))
+
+  ;; Check each driver in turn without stopping at the first failure.
+  (def check-all ((e Env) (drvs (list str)) (tag str) (extra (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null drvs) 0
+      (let ((bad (if (check-one e (car drvs) tag extra) 0 1))) (fx+ bad (check-all e (cdr drvs) tag extra)))))
+
+)
