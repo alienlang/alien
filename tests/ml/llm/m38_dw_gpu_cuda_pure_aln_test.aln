@@ -409,7 +409,6 @@
 ;; Compile, link, inspect ELF exports, and execute dynamic mock-driver ABI suite.
 (def- verify-dso ((alien str) (cc str) (nm str) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
   (let* ((eng-o (sh/path-join dir "dw_engine.o"))
-         (shim-o (sh/path-join dir "dw_abi18_shim.o"))
          (mock-so (sh/path-join dir "libdw_mock_drv.so"))
          (so-p (sh/path-join dir "libalien_dw_gpu_cuda.so"))
          (abi-c (sh/path-join dir "test_dw_abi.c"))
@@ -421,19 +420,15 @@
          (r1 (sh/exec-timeout 180 nil
                (list alien "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "dw_"
                      "--lib-dir" "ext/ml/dw_gpu" "--lib-dir" "lib"
-                     "--out-obj" eng-o "--file" "ext/ml/dw_gpu/dw_engine.aln") ""))
-         (r2 (sh/exec-timeout 60 nil
-               (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-pedantic"
-                     "-DDW_ABI18_SHIM_ONLY" "-Iext/ml/dw_gpu" "-c" "ext/ml/dw_gpu/dw_gate_z_preload.c" "-o" shim-o) "")))
+                     "--out-obj" eng-o "--file" "ext/ml/dw_gpu/dw_engine.aln") "")))
     (check! (cat "compile c9d_leaves.o: " (at r0 2)) (fx= (at r0 0) 0))
     (check! (cat "compile dw_engine.o: " (at r1 2)) (fx= (at r1 0) 0))
-    (check! (cat "compile dw_abi18_shim.o: " (at r2 2)) (fx= (at r2 0) 0))
     (build-mock! alien cc nm dir mock-so)
     (let* ((rso (sh/exec-timeout 60 nil
                   (list cc "-shared" "-Wl,-z,nodelete" "-Wl,--no-undefined"
                         "-Wl,-soname,libalien_dw_gpu_cuda.so"
                         "-Wl,--version-script=ext/ml/dw_gpu/dw_exports.map"
-                        eng-o shim-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
+                        eng-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
                         "-ldw_mock_drv" "-lpthread" "-ldl" "-lm" "-o" so-p) "")))
       (check! (cat "link libalien_dw_gpu_cuda.so: " (at rso 2)) (fx= (at rso 0) 0))
       (let ((re-p (resolve-tool "READELF" (list "readelf"))))
@@ -450,13 +445,11 @@
             (check! "zero libcudart required" (not (has? re-out "libcudart"))))))
       (write-file abi-c (cat (abi-test-c-head) (abi-test-c-tail)))
       (let* ((gz-so (sh/path-join dir "libdw_gate_z_preload.so"))
-             (gz-lv (sh/path-join dir "dw_gate_z_leaves.o"))
+             (gz-lv (sh/path-join dir "dw_gate_z.o"))
              (r-lv (sh/exec-timeout 120 nil
-                     (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                           "--src" "ext/ml/dw_gpu/dw_gate_z_leaves.aln" "--quoted-def" "xa-dw-gate-z-leaves-src"
-                           "--out" gz-lv "--alien" (sh/path-join (sh/cwd) "build/alien")
-                           "--verifier" (sh/path-join (sh/cwd) "build/alien-ir-verify") "--visibility" "hidden") ""))
-             (_ (check! (cat "build gate-z leaves: " (at r-lv 2)) (fx= (at r-lv 0) 0)))
+                     (list alien "-O2" "--hidden" "--verify-ir" "--file" "ext/ml/rt_aln/engines/engine_dw_gpu_gate.als"
+                           "--out-obj" gz-lv) ""))
+             (_ (check! (cat "build dw_gate_z.o: " (at r-lv 2)) (fx= (at r-lv 0) 0)))
              (rgz (sh/exec-timeout 60 nil
                     (list cc "-O2" "-shared" "-fPIC" "ext/ml/dw_gpu/dw_gate_z_preload.c" gz-lv "-ldl" "-o" gz-so) ""))
              (_ (check! (cat "build libdw_gate_z_preload.so: " (at rgz 2)) (fx= (at rgz 0) 0)))

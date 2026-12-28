@@ -7,7 +7,7 @@ Status: approved (v10; unanimous 3/3 independent 3-LLM review: 0C/0H/0M/0L acros
 AlienMoE is a standalone, general-purpose native Alien CUDA Mixture-of-Experts (MoE) engine providing fused deterministic Top-K routing, strictly `O(B * K + E)` zero-atomic dispatch, and dual-architecture (`sm_80` / `sm_90a`) grouped GEMM + SwiGLU + combine pipelines.
 
 - **Pure-OSS path scope:**
-  - [`ext/ml/moe/`](../../../ext/ml/moe/) : Pure-Alien (`--caps none`) GIR -> PTX 7.4/8.5 emitters covering all 62 MoE kernels (`53` `sm_80` + `9` `sm_90a` ), freestanding Typed Alien-S planner (`moe_plan_leaves.aln`, gated by `alien-ir-verify --strict-unpriv` ), Pure-Alien CUDA Driver API host engine (`amoe_cuda_ffi.aln`, `amoe_launch.aln`, `amoe_host_engine.aln`, `amoe_exports.map` linking only `libcuda.so.1` and shared
+  - [`ext/ml/moe/`](../../../ext/ml/moe/) : Pure-Alien (`--caps none`) GIR -> PTX 7.4/8.5 emitters covering all 62 MoE kernels (`53` `sm_80` + `9` `sm_90a` ), freestanding Typed Alien-S planner (`ext/ml/rt_aln/engines/engine_moe_plan.als`, built with `--verify-ir` ), Pure-Alien CUDA Driver API host engine (`amoe_cuda_ffi.aln`, `amoe_launch.aln`, `amoe_host_engine.aln`, `amoe_exports.map` linking only `libcuda.so.1` and shared
     `ext/ml/hopper/h100_cu_driver.c`, zero `.cu` /`.cuh` files), C11 header (`alien_moe_cuda.h`), and Pure-Alien CLI/FFI (`moe_ffi.aln`, `moe_engine.aln`, `moe_bench.aln` ).
   - [`bench/ml/moe/`](../../../bench/ml/moe/): Interleaved ABBA A100/H100 harnesses, baselines, and JSON artifacts.
   - [`bench/verify/moe/`](../../../bench/verify/moe/): Four Init-only Lean 4.36.0 proof modules (`0 sorry`, wired into `Makefile` `verify-moe` -> `verify:`).
@@ -18,7 +18,7 @@ AlienMoE is a standalone, general-purpose native Alien CUDA Mixture-of-Experts (
 
 ## 2. Target Production MoE Geometries, Bounds & Exact Planner Ledger
 
-Validated fail-closed by shared `amoe_as_plan_workspace` (`moe_plan_leaves.aln`):
+Validated fail-closed by shared `amoe_as_plan_workspace` (`engine_moe_plan.als`):
 
 - **Hard dimension & router bounds:** `1 <= max_tokens <= 16384` (Lean proves up to `65536` ), `1 <= top_k <= num_experts <= 512`, `top_k <= 16`, `max_tokens * top_k <= 262144` (`padded_max <= 294,400`), `128 <= hidden_dim, moe_inter_dim <= 16384` (`% 128 == 0`, or `moe_inter_dim == 0` if `dispatch_only == 1` ), `shared_inter_dim == 0` or `128..16384 (% 128 == 0)`. `AMOE_ROUTER_SOFTMAX` requires `n_group == topk_group == 0`;
   `AMOE_ROUTER_SIGMOID_GROUP` allows `(0,0)`, `(1,1)`, or `2 <= n_group <= 16` with `num_experts % n_group == 0`, `group_size >= 2`, `topk_group * group_size >= top_k`. Hopper TMA legality (`amoe_tma_desc_legal`) checks 16B/128B/256B alignment, `boxDim[0]*elem_bytes == 128`, `SWIZZLE_128B`.
@@ -35,7 +35,7 @@ Validated fail-closed by shared `amoe_as_plan_workspace` (`moe_plan_leaves.aln`)
 All 20 legacy `.cu`/`.cuh` files were retired into Pure-Alien modules:
 
 - [`ext/ml/moe/alien_moe_cuda.h`](../../../ext/ml/moe/alien_moe_cuda.h): Public C11 ABI (`abi_version = 1`, 12 exported symbols).
-- [`ext/ml/moe/moe_plan_leaves.aln`](../../../ext/ml/moe/moe_plan_leaves.aln): Freestanding Typed Alien-S planner (`AmoePlanS`, `TM in {16, 64}`, `split_k`).
+- [`ext/ml/rt_aln/engines/engine_moe_plan.als`](../../../ext/ml/rt_aln/engines/engine_moe_plan.als): Freestanding Typed Alien-S planner (`AmoePlanS`, `TM in {16, 64}`, `split_k`).
 - [`ext/ml/moe/amoe_cuda_ffi.aln`](../../../ext/ml/moe/amoe_cuda_ffi.aln), [`ext/ml/moe/amoe_launch.aln`](../../../ext/ml/moe/amoe_launch.aln), [`ext/ml/moe/amoe_host_engine.aln`](../../../ext/ml/moe/amoe_host_engine.aln), [`ext/ml/moe/amoe_exports.map`](../../../ext/ml/moe/amoe_exports.map): Driver API host engine & launcher.
 - Pure-Alien PTX emitters: [`ext/ml/moe/moe_ptx_common.aln`](../../../ext/ml/moe/moe_ptx_common.aln) , [`ext/ml/moe/moe_ptx_router.aln`](../../../ext/ml/moe/moe_ptx_router.aln) , [`ext/ml/moe/moe_ptx_dispatch.aln`](../../../ext/ml/moe/moe_ptx_dispatch.aln) , [`ext/ml/moe/moe_ptx_perm_comb.aln`](../../../ext/ml/moe/moe_ptx_perm_comb.aln) , [`ext/ml/moe/moe_ptx_sm80_bf16.aln`](../../../ext/ml/moe/moe_ptx_sm80_bf16.aln) ,
   [`ext/ml/moe/moe_ptx_sm80_gemv_shared.aln`](../../../ext/ml/moe/moe_ptx_sm80_gemv_shared.aln) , [`ext/ml/moe/moe_ptx_sm80_quant.aln`](../../../ext/ml/moe/moe_ptx_sm80_quant.aln) , [`ext/ml/moe/moe_ptx_sm90.aln`](../../../ext/ml/moe/moe_ptx_sm90.aln) , [`ext/ml/moe/moe_ptx_all.aln`](../../../ext/ml/moe/moe_ptx_all.aln) , [`ext/ml/moe/emit_moe_ptx.aln`](../../../ext/ml/moe/emit_moe_ptx.aln) .

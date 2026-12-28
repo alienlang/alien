@@ -1,7 +1,7 @@
-;;; ext/ml/moe/amoe_cuda_ffi.aln -- CUDA Driver API, Typed Alien-S leaves, and engine layout FFI for AlienMoE.
+;;; ext/ml/moe/amoe_cuda_ffi.aln -- CUDA Driver API, Typed Alien-S planner, and engine layout FFI for AlienMoE.
 ;;;
 ;;; Reuses ext/ml/hopper/h100_cu_driver.c (-DALIEN_H100_DRV_ONLY, +0 C LOC) and freestanding
-;;; Typed Alien-S moe_plan_leaves.o. Zero nvcc, zero libcudart, zero CUDA SDK headers.
+;;; Typed Alien-S planner ext/ml/rt_aln/engines/engine_moe_plan.als. Zero nvcc, zero libcudart, zero CUDA SDK headers.
 
 (module amoe_cuda_ffi
   (export
@@ -164,7 +164,7 @@
   (extern-c x-launch "h100_cu_launch"
     ((tok i64) (fn c-str) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (st c-ptr) (pp c-ptr)) -> i32)
 
-  ;; Freestanding Typed Alien-S planning/validation leaves (moe_plan_leaves.o).
+  ;; Freestanding Typed Alien-S planning and validation (ext/ml/rt_aln/engines/engine_moe_plan.als).
   (extern-c x-as-val-cfg "amoe_as_validate_config" ((cfg c-ptr) (n i64)) -> i64)
   (extern-c x-as-val-w4 "amoe_as_validate_w4_dims" ((e i64) (n i64) (k i64)) -> i64)
   (extern-c x-as-plan "amoe_as_plan_workspace" ((cfg c-ptr) (cn i64) (pl c-ptr) (pn i64) (io c-ptr) (in i64)) -> i64)
@@ -221,15 +221,15 @@
           (x-free cell)
           p))))
 
-  ;; Validates AlienMoeConfig (guard-page safe header-first) via Typed Alien-S leaf.
+  ;; Validates AlienMoeConfig (guard-page safe header-first).
   (def as-validate-config ((cfg int)) -> i64 !ffi (x-as-val-cfg cfg 72))
-  ;; Validates W4T weight dimensions via Typed Alien-S leaf.
+  ;; Validates W4T weight dimensions.
   (def as-validate-w4-dims ((e i64) (n i64) (k i64)) -> i64 !ffi (x-as-val-w4 e n k))
-  ;; Plans 256B-aligned workspace layout (432 B) via Typed Alien-S leaf.
+  ;; Plans 256B-aligned workspace layout (432 B).
   (def as-plan-workspace ((cfg int) (pl int) (io int)) -> i64 !ffi (x-as-plan cfg 72 pl 432 io 24))
-  ;; Selects tile height TM in {16, 64} via Typed Alien-S leaf.
+  ;; Selects tile height TM in {16, 64}.
   (def as-select-tm ((b i64) (k i64) (e i64)) -> i64 !ffi (x-as-tm b k e))
-  ;; Selects Split-K factor via Typed Alien-S leaf.
+  ;; Selects Split-K factor.
   (def as-select-split-k ((args int)) -> i64 !ffi (x-as-sk args 28))
   ;; Returns true iff two unsigned [base, base+bytes) device spans overlap.
   (def as-spans-overlap ((ab int) (as int) (bb int) (bs int)) -> bool !ffi

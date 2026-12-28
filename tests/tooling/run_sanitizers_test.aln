@@ -283,13 +283,11 @@
     (let ((r (car rows)))
       (cons (mlm-rt-spec wd (at r 0) (at r 1) (at r 2)) (mlm-rt-specs wd (cdr rows) tail)))))
 
-;; Compile job for the freestanding Typed Alien-S ml/train arena leaves (shared across sanitizer tiers).
-(def- at-arena-leaves-spec ((wd str)) -> any
-  (vec "ml/train at_arena_leaves.o build"
-       (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-             "--src" "ext/ml/train/at_arena_leaves.aln" "--quoted-def" "xa-at-arena-leaves-src"
-             "--out" (sh/path-join wd "at_arena_leaves.o")
-             "--alien" "build/alien" "--verifier" "build/alien-ir-verify")
+;; Compile job for the freestanding Typed Alien-S ml/train arena planner (shared across sanitizer tiers).
+(def- at-arena-spec ((wd str)) -> any
+  (vec "ml/train at_arena.o build"
+       (list "build/alien" "-O2" "--verify-ir" "--file" "ext/ml/rt_aln/engines/engine_train_arena.als"
+             "--out-obj" (sh/path-join wd "at_arena.o"))
        nil nil 300))
 
 ;; Compile job for the pure-Alien ml/train host whitebox suite object (shared across sanitizer tiers).
@@ -918,7 +916,7 @@
                    (cons (vec (cat (tier-name t0) " ml/train host-whitebox build")
                               (append (tier-base t0)
                                       (list (sh/path-join wd "at_host_whitebox_test.o")
-                                            (sh/path-join wd "at_arena_leaves.o") "-lm"
+                                            (sh/path-join wd "at_arena.o") "-lm"
                                             "-o" (art wd t0 "at_host_whitebox")))
                               nil nil 120)
                    (cons (vec (cat (tier-name t0) " db_mobile c_store_conformance_test build")
@@ -976,7 +974,7 @@
 
 ;; Build every available tier, then run all checks in parallel; returns the failure count.
 (def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((cbad (run-phase (cons (at-arena-leaves-spec wd)
+  (let ((cbad (run-phase (cons (at-arena-spec wd)
                                (cons (at-whitebox-spec wd)
                                (cons (dbm-host-codec-spec wd)
                                (cons (dbm-alien-s-spec wd "adm_core_leaf_s" "lib/db_mobile/adm_core_leaf_s.aln")

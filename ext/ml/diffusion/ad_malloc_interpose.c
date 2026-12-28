@@ -1,7 +1,7 @@
 /* LD_PRELOAD host allocation interposer: audits 7 families (0 malloc 1 calloc 2 realloc 3 posix_memalign
  * 4 aligned_alloc 5 mmap 6 sbrk) in the armed CUDA Graph replay window. All policy (atomic init state, hit counters,
- * CAS bootstrap carve, libcuda/libcupti caller filter) lives in the zero-UND freestanding leaves
- * ad_interpose_leaves.aln; this file keeps only dlsym/dladdr/errno/TLS glue. The leaf symbols are hidden, so the
+ * CAS bootstrap carve, libcuda/libcupti caller filter) lives in the freestanding
+ * ext/ml/rt_aln/engines/engine_diffusion_interpose.als; this file keeps only dlsym/dladdr/errno/TLS glue. Its symbols are hidden, so the
  * shared object exports only the libc overrides and the ad_host_alloc_guard_* API. */
 #define _GNU_SOURCE
 #include <dlfcn.h>

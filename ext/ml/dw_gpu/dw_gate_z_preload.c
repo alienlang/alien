@@ -1,30 +1,5 @@
-/* dw_gate_z_preload.c -- Linker surface of the Gate Z interposer & the -DDW_ABI18_SHIM_ONLY C11 ABI adapter.
- * The two 18-argument adapters stay C because export-c and Typed Alien-S both cap a signature at 16
- * parameters, and the preload hooks stay C for RTLD_NEXT, thread-local re-entry, and callback signatures. */
-#ifdef DW_ABI18_SHIM_ONLY
-#include "alien_dw_gpu_cuda.h"
-#include <stdatomic.h>
-extern int dw_vec_ivfpq_load_prebuilt_packed(const uint64_t *a);
-extern int dw_vec_graph_load_packed(const uint64_t *a);
-int32_t dw_atomic_load_i32(const int32_t *p) { return atomic_load_explicit((const _Atomic int32_t *)p, memory_order_acquire); }
-void dw_atomic_store_i32(int32_t *p, int32_t v) { atomic_store_explicit((_Atomic int32_t *)p, v, memory_order_release); }
-int dw_vec_ivfpq_load_prebuilt(DwEngine *e, uint32_t nl, uint32_t ms, uint32_t mt, uint32_t pn, uint32_t im,
-    const float *ct, uint64_t cl, const float *cb, uint64_t cbl, const uint32_t *of, uint64_t ol,
-    const uint32_t *ln, uint64_t ll, const uint8_t *cd, uint64_t cdl, const uint32_t *id, uint64_t idl) {
-  const uint64_t a[18] = {(uint64_t)(uintptr_t)e, nl, ms, mt, pn, im, (uint64_t)(uintptr_t)ct, cl,
-      (uint64_t)(uintptr_t)cb, cbl, (uint64_t)(uintptr_t)of, ol, (uint64_t)(uintptr_t)ln, ll,
-      (uint64_t)(uintptr_t)cd, cdl, (uint64_t)(uintptr_t)id, idl};
-  return dw_vec_ivfpq_load_prebuilt_packed(a);
-}
-int dw_vec_graph_load(DwEngine *e, uint32_t deg, uint32_t lm, uint32_t nu, uint32_t ne, uint32_t ent,
-    const uint32_t *adj, uint64_t al, const uint32_t *lo, uint64_t ol, const uint32_t *rp, uint64_t rl,
-    const uint32_t *ci, uint64_t cl, const uint32_t *ni, uint64_t nl, const uint32_t *dp, uint64_t dl) {
-  const uint64_t a[18] = {(uint64_t)(uintptr_t)e, deg, lm, nu, ne, ent, (uint64_t)(uintptr_t)adj, al,
-      (uint64_t)(uintptr_t)lo, ol, (uint64_t)(uintptr_t)rp, rl, (uint64_t)(uintptr_t)ci, cl,
-      (uint64_t)(uintptr_t)ni, nl, (uint64_t)(uintptr_t)dp, dl};
-  return dw_vec_graph_load_packed(a);
-}
-#else
+/* dw_gate_z_preload.c -- Linker surface of the Gate Z interposer. It stays C for RTLD_NEXT, thread-local re-entry,
+ * return addresses, and CUPTI callback signatures. The engine library does not link it. */
 /* Layer 1 hooks: malloc, calloc, realloc, posix_memalign, aligned_alloc, memalign, valloc, pvalloc, mmap,
  * cudaMalloc*, cudaHostAlloc, cudaHostRegister, cuMemAlloc*, cuMemHostAlloc, cuMemHostRegister_v2,
  * cuMemCreate, cuMemMap, cuMemAddressReserve, cuModuleLoadData[Ex]. */
@@ -36,8 +11,8 @@ int dw_vec_graph_load(DwEngine *e, uint32_t deg, uint32_t lm, uint32_t nu, uint3
 #include <stdint.h>
 #include <sys/types.h>
 
-/* All accounting lives in dw_gate_z_leaves.aln over this 256-byte state slice; the word indices are
- * documented there ([1] host, [2] CUDA, [3] CUPTI on, [4] CUPTI ok, [5..7] callbacks/memory2/errors,
+/* All accounting lives in ext/ml/rt_aln/engines/engine_dw_gpu_gate.als over this 256-byte state slice; the
+ * word indices are documented there ([1] host, [2] CUDA, [3] CUPTI on, [4] CUPTI ok, [5..7] callbacks/memory2/errors,
  * [28..31] fault injection). This file keeps only the linker-facing surface. */
 #define HIDDEN __attribute__((visibility("hidden")))
 extern HIDDEN int64_t dw_gz_arm(void *, int64_t, int64_t); extern HIDDEN int64_t dw_gz_get(void *, int64_t, int64_t);
@@ -187,4 +162,3 @@ void ag_gatez_cupti_inject_rc(int on, int fr, int drc, uint64_t dr) { L(dw_gz_in
 uint64_t ag_gatez_cupti_cbs(void) { return (uint64_t)L(dw_gz_get, 5); }
 uint64_t ag_gatez_cupti_mem2(void) { return (uint64_t)L(dw_gz_get, 6); }
 uint64_t ag_gatez_cupti_errs(void) { return (uint64_t)L(dw_gz_get, 7); }
-#endif

@@ -1,7 +1,7 @@
 ;;; ext/ml/train/test_at_host_whitebox.aln -- Pure-Alien host whitebox checks for AlienTrain-GPU.
 ;;;
-;;; Retires test_at_host_whitebox.c (332 C LOC). Links against the freestanding Typed Alien-S arena leaves
-;;; (at_arena_leaves.o) and exercises: overflow-checked u64 primitives, exact W1..W4 BF16/FP8 slab byte parity
+;;; Retires test_at_host_whitebox.c (332 C LOC). Links against the freestanding Typed Alien-S arena planner
+;;; (ext/ml/rt_aln/engines/engine_train_arena.als) and exercises: overflow-checked u64 primitives, exact W1..W4 BF16/FP8 slab byte parity
 ;;; with 17-region disjointness/alignment invariants, adversarial config rejections, reference FFI handle and
 ;;; learning-rate guards, FA2/FA3 online-softmax NaN/Inf propagation, backward-prep grid math, and the
 ;;; engine-destroy quarantine decision. AtConfig (176 B) and AtArenaPlan (1136 B) are pinned by byte offsets.
@@ -206,7 +206,7 @@
        (not (u64> off total))
        (not (u64> sz (u64- total off)))))
 
-;; Symmetric 32-bit lifetime interference bitmasks matching at_arena_leaves.aln.
+;; Symmetric 32-bit lifetime interference bitmasks matching engine_train_arena.als.
 (def- lw-mask ((ckpt i64) (bid i64)) -> i64
   (if (fx= ckpt 1)
     (case bid
@@ -680,7 +680,7 @@
          (want-sub (cat " " (str total) " (list " (str sz-w) " " (str sz-wt) " " (str sz-sc) " " (str sz-wk) "))"))
          (ga-ok (and (not (equal row "")) (s/contains row want-sub)))
          (f0 (check (and nbufs-ok w1-pin-ok)
-                    (cat name ": live at_arena_leaves FP8 buffer count (" (str want-nbufs) "x act_buf)")))
+                    (cat name ": live arena planner FP8 buffer count (" (str want-nbufs) "x act_buf)")))
          (f1 (check ga-ok (cat name ": gate_a_parity.aln FP8 total & tail match compiled at_as_compute_plan"))))
     (progn (x-free cfg) (x-free sub) (x-free plan) (fx+ f0 f1))))
 

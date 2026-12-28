@@ -1,7 +1,7 @@
 ;;; ext/ml/serve/as_fsm_dfa.aln -- Pure-Alien NFA -> byte-level DFA subset construction for AlienFSM
 ;;; (trans[S][256] int16 with -1 = dead, per-state accept flag, <= 512 states).
 ;;;
-;;; The construction runs on the already-linked freestanding Typed Alien-S bitset leaves of as_fsm_leaves.o:
+;;; The construction runs on the already-linked freestanding Typed Alien-S bitset leaves of engine_serve_fsm.als:
 ;;;   as_fsm_step_bytes   one pass over the RANGE/ACCEPT members of a DFA state touching only the byte edges that
 ;;;                       exist (O(K + edges + active bytes), never 256 x K), returning the next NFA set per byte;
 ;;;   as_fsm_eps_closure  native-ctz epsilon closure over a flat CSR with an explicit max_work cap.

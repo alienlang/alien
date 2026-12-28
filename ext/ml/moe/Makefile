@@ -1,4 +1,4 @@
-# AlienMoE -- 100% Pure-Alien PTX 7.4/8.5 + Pure-Alien Host Engine + Typed Alien-S Leaves
+# AlienMoE -- 100% Pure-Alien PTX 7.4/8.5 + Pure-Alien Host Engine + Typed Alien-S planner
 # Zero .cu/.cuh, zero CUDA SDK headers, zero C++ runtime, CUDA Driver API only (sm_80 & sm_90a).
 SHELL := /bin/bash
 CUDA_ROOT   ?= /usr/local/cuda
@@ -19,7 +19,7 @@ ALIEN           ?= ../../../build/alien
 ALIEN_RUN       ?= ../../../build/alien-run
 ALIEN_IR_VERIFY ?= ../../../build/alien-ir-verify
 ALIEN_LIB_DIR   ?= ../../../lib
-LEAF_BUILDER    ?= ../kernels/build_fs_leaf_obj.aln
+PLAN_ALS        ?= ../rt_aln/engines/engine_moe_plan.als
 HOPPER_DRV      ?= ../hopper/h100_cu_driver.c
 
 MOE_PTX_SRCS := moe_ptx_common.aln moe_ptx_router.aln moe_ptx_dispatch.aln \
@@ -109,7 +109,7 @@ MOE_STAMP_STALE := $(if $(and $(MOE_NO_WRITE),$(MOE_ENG_GOALS)),$(shell printf '
 
 SO_ARCH := libalien_moe_$(ARCH).so
 AR_ARCH := libalien_moe_$(ARCH).a
-OBJS    := amoe_host_engine.o amoe_cu_drv.o moe_plan_leaves.o amoe_gate_abi.o
+OBJS    := amoe_host_engine.o amoe_cu_drv.o moe_plan.o amoe_gate_abi.o
 
 ALIEN_DEP := $(if $(findstring /,$(ALIEN)),$(ALIEN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN)" ] && [ -x "$$d/$(ALIEN)" ]; then printf '%s' "$$d/$(ALIEN)"; break; fi; done),$(ALIEN)))
 ALIEN_RUN_ABS := $(if $(findstring /,$(ALIEN_RUN)),$(abspath $(ALIEN_RUN)),$(ALIEN_RUN))
@@ -124,10 +124,8 @@ check-headers: alien_moe_cuda.h
 	  | $(CC) -std=c11 -Wall -Wextra -Werror -pedantic -I. -fsyntax-only -x c -
 	@echo "[PASS] C11 -Wall -Wextra -Werror -pedantic header check (alien_moe_cuda.h)"
 
-moe_plan_leaves.o: moe_plan_leaves.aln $(LEAF_BUILDER) $(ALIEN_DEP) $(VERIFIER_DEP)
-	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" "$(LEAF_BUILDER)" \
-	  --src moe_plan_leaves.aln --quoted-def xa-amoe-plan-leaves-src --visibility hidden \
-	  --out "$@" --alien "$(ALIEN_DEP)" --verifier "$(VERIFIER_DEP)"
+moe_plan.o: $(PLAN_ALS) $(ALIEN_DEP) $(VERIFIER_DEP)
+	"$(ALIEN)" -O2 --hidden --verify-ir --ir-verify-bin "$(VERIFIER_DEP)" --file "$(PLAN_ALS)" --out-obj "$@"
 
 amoe_host_engine.o: $(MOE_ENG_SRCS) $(MOE_PTX_SRCS) $(MOE_ENG_CLOSURE) $(MOE_ENG_STAMP) $(ALIEN_DEP)
 	"$(ALIEN)" --lib -O2 --strict-c-abi --lib-prefix amoe_ --lib-dir . --lib-dir "$(ALIEN_LIB_DIR)" \
@@ -298,4 +296,4 @@ bench-moe: check-headers
 	"$$td/bench_alien_moe"
 
 clean:
-	rm -f *.o *.o.sha256 *.so *.a .moe_plan_leaves.mir .libalien_moe.* $(MOE_ENG_STAMP) $(MOE_ENG_STAMP).*
+	rm -f *.o *.o.sha256 *.so *.a .libalien_moe.* $(MOE_ENG_STAMP) $(MOE_ENG_STAMP).*

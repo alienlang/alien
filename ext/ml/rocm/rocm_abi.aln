@@ -26,7 +26,8 @@
     rocm-hip-ver-ok? rocm-hiprtc-ver-ok? rocm-hipblaslt-ver-ok? rocm-rocblas-ver-ok? rocm-rccl-ver-ok?
     rocm-arch-admitted? rocm-arch-uses-fnuz?
     rocm-verb-count rocm-verb-name-at rocm-verb-disp-at rocm-verb-wired-at
-    rocm-manifest-sorted? rocm-verb-lookup rocm-verb-wired? rocm-verb-allowed-in-capture?)
+    rocm-manifest-sorted? rocm-verb-lookup rocm-verb-wired? rocm-verb-allowed-in-capture?
+    rocm-span-valid? rocm-spans-overlap? rocm-fsm-dims-rc rocm-fsm-ptrs-rc)
 
   ;; ---- Device & backend tags ----
 
@@ -854,4 +855,36 @@
   (def rocm-verb-allowed-in-capture? ((verb str)) -> bool
     (let ((disp (rocm-verb-lookup verb)))
       (and (not (fx= disp (ROCM-DISP-DENY)))
-           (not (fx= disp (ROCM-DISP-EAGER)))))))
+           (not (fx= disp (ROCM-DISP-EAGER))))))
+
+  ;; ---- Device span and FSM mask argument checks ----
+  ;; Addresses, offsets and sizes are unsigned 64-bit values. The u64 operations keep them in machine registers.
+
+  ;; True when [base + off, base + off + nbytes) starts from a non-null base and neither sum carries out of 64 bits.
+  (def rocm-span-valid? ((base int) (off int) (nbytes int)) -> bool
+    (and (> base 0) (>= off 0) (>= nbytes 0) (fx= (u64-add-carry base off) 0)
+         (fx= (u64-add-carry (u64+ base off) nbytes) 0)))
+
+  ;; True when the half-open spans [lo1, hi1) and [lo2, hi2) share a byte. An empty span overlaps nothing.
+  (def rocm-spans-overlap? ((lo1 int) (hi1 int) (lo2 int) (hi2 int)) -> bool
+    (and (u64> hi1 lo1) (u64> hi2 lo2) (u64< lo1 hi2) (u64< lo2 hi1)))
+
+  ;; Checks the shape of an FSM mask launch and both element capacities: ROCM-ERR-INVALID for a shape no kernel takes,
+  ;; ROCM-ERR-OOB for a buffer that is too small.
+  (def rocm-fsm-dims-rc ((batch i64) (vocab i64) (mask-words i64) (logits-cap int) (mask-cap int)) -> i64
+    (cond
+      ((or (fx<= batch 0) (fx> batch 2147483647) (fx<= vocab 0) (fx> vocab 2147483647)
+           (fx< mask-words (fxshr (fx+ vocab 31) 5)) (fx> mask-words 2147483647))
+       (ROCM-ERR-INVALID))
+      ((or (< logits-cap 0) (< mask-cap 0) (u64> (u64* batch vocab) logits-cap) (u64> (u64* batch mask-words) mask-cap))
+       (ROCM-ERR-OOB))
+      (t (ROCM-OK))))
+
+  ;; Checks the FSM device pointers: ROCM-ERR-INVALID for a null pointer or an element size that is no power of two,
+  ;; ROCM-ERR-ALIGN when the logits miss their element alignment or the mask its 4 bytes.
+  (def rocm-fsm-ptrs-rc ((logits-ptr int) (elem-align i64) (mask-ptr int)) -> i64
+    (cond
+      ((or (<= logits-ptr 0) (<= mask-ptr 0) (fx<= elem-align 0) (not (fx= (fxand elem-align (fx- elem-align 1)) 0)))
+       (ROCM-ERR-INVALID))
+      ((or (not (u64= (u64-and logits-ptr (fx- elem-align 1)) 0)) (not (u64= (u64-and mask-ptr 3) 0))) (ROCM-ERR-ALIGN))
+      (t (ROCM-OK)))))

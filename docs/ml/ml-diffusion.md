@@ -97,14 +97,14 @@ For full architectural contracts, invariants, and proof specifications, see [ALI
     `B=2 S=195`, `B=2 S=256`) against exact CPU FP64 oracle and `sm_80` FA2. (Full
     `libalien_diffusion_cuda.so` E2E was certified on A100; historical Wave 2 real-checkpoint A100/H100
     numbers are preserved in the sections below.)
-- **Zero-Allocation Replay Gate (`ad_malloc_interpose.c` glue + freestanding `ad_interpose_leaves.aln`, Pure-Alien driver `ad_cupti_gate.aln` + thin `ad_cupti_gate.cpp` CUPTI shim)**:
+- **Zero-Allocation Replay Gate (`ad_malloc_interpose.c` glue + freestanding `engine_diffusion_interpose.als`, Pure-Alien driver `ad_cupti_gate.aln` + thin `ad_cupti_gate.cpp` CUPTI shim)**:
   - `ad_malloc_interpose.c` interposes all 7/7 libc host allocator families (`malloc`, `calloc`, `realloc`,
     `posix_memalign`, `aligned_alloc`, `mmap`, `sbrk`). All policy (acquire/release atomic one-time init
     state, relaxed per-family hit counters, CAS bootstrap carve, `libcuda.*`/`libcupti.*` caller filter via
     the 2-argument `ad_ia_is_driver_lib(path, len)`) lives in the zero-GC, zero-libc, zero-undefined-symbol
-    Typed Alien-S leaves [`ad_interpose_leaves.aln`](../../ext/ml/diffusion/ad_interpose_leaves.aln) (built by
-    `ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden` and gated by
-    `alien-ir-verify --strict-unpriv`); the C file keeps only `dlsym`/`dladdr`/`errno`/TLS glue (errno is
+    Typed Alien-S module
+    [`engine_diffusion_interpose.als`](../../ext/ml/rt_aln/engines/engine_diffusion_interpose.als) (built with
+    `--hidden --verify-ir`); the C file keeps only `dlsym`/`dladdr`/`errno`/TLS glue (errno is
     saved and restored around both). The `.so` exports exactly the 8 libc overrides (the 7 audited families
     plus `free`) and the 3 `ad_host_alloc_guard_*` entry points: `nm -D --defined-only` shows `0` `ad_ia_*`
     symbols and `objdump -d` shows `0` `ad_ia_*@plt` calls.

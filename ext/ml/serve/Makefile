@@ -1,6 +1,6 @@
-# AlienServe -- 100% Pure-Alien PTX + Pure-Alien Host Engine + Typed Alien-S Leaves (Wave C4 Phase 2 cutover)
+# AlienServe -- 100% Pure-Alien PTX + Pure-Alien Host Engine + Typed Alien-S step kernels
 # Zero .cu/.cuh, zero nvcc, zero CUDA SDK headers, zero libcudart/libcublasLt, zero C++ runtime: libalien_serve_cuda.{so,a}
-# are built from ext/ml/serve/*.aln plus the shared ext/ml/hopper/h100_cu_driver.c CUDA Driver API shim (libcuda only).
+# are built from ext/ml/serve/*.aln, ../rt_aln/engines/engine_serve_{plan,fsm}.als and the shared ext/ml/hopper/h100_cu_driver.c CUDA Driver API shim (libcuda only).
 # The default link names libcuda (-lcuda, a linkable driver library or stub must exist at link time); CUDA_LIBS= builds the
 # shared library with the direct CUDA Driver symbols left unresolved, for a runtime-supplied driver or a mock (GPU-free CI).
 SHELL      := /bin/bash
@@ -8,8 +8,8 @@ ALIEN      ?= ../../../build/alien
 ALIEN_RUN  ?= ../../../build/alien-run
 ALIEN_IR_VERIFY ?= ../../../build/alien-ir-verify
 ALIEN_LIB  ?= ../../../lib
-AS_LEAF_BUILDER := ../kernels/build_fs_leaf_obj.aln
-AS_FSM_LEAF_SRC := as_fsm_leaves.aln
+AS_PLAN_ALS := ../rt_aln/engines/engine_serve_plan.als
+AS_FSM_ALS := ../rt_aln/engines/engine_serve_fsm.als
 AS_PATH_FIND_SH = case "$$1" in */*) printf '%s' "$$1";; *) _o=$$IFS; IFS=:; for _d in $$PATH; do [ -z "$$_d" ] && _d=.; if [ -f "$$_d/$$1" ] && [ -x "$$_d/$$1" ]; then printf '%s' "$$_d/$$1"; break; fi; done; IFS=$$_o;; esac
 ALIEN_DEP := $(if $(findstring /,$(ALIEN)),$(ALIEN),$(or $(shell sh -c '$(AS_PATH_FIND_SH)' _ '$(ALIEN)'),$(ALIEN)))
 ALIEN_RUN_DEP := $(if $(findstring /,$(ALIEN_RUN)),$(ALIEN_RUN),$(or $(shell sh -c '$(AS_PATH_FIND_SH)' _ '$(ALIEN_RUN)'),$(ALIEN_RUN)))
@@ -17,7 +17,7 @@ VERIFIER_DEP := $(if $(findstring /,$(ALIEN_IR_VERIFY)),$(ALIEN_IR_VERIFY),$(or 
 ALIEN_ABS := $(if $(findstring /,$(ALIEN_DEP)),$(abspath $(ALIEN_DEP)),$(ALIEN_DEP))
 ALIEN_RUN_ABS := $(if $(findstring /,$(ALIEN_RUN_DEP)),$(abspath $(ALIEN_RUN_DEP)),$(ALIEN_RUN_DEP))
 VERIFIER_ABS := $(if $(findstring /,$(VERIFIER_DEP)),$(abspath $(VERIFIER_DEP)),$(VERIFIER_DEP))
-AS_LEAF_TOOL_KEY := $(ALIEN_DEP)|$(VERIFIER_DEP)
+AS_ALS_TOOL_KEY := $(ALIEN_DEP)|$(VERIFIER_DEP)
 CUDA_HOME  ?= /usr/local/cuda
 ifeq ($(origin BUILD_DIR),undefined)
 HOST_BUILD_DIR := ../../../build/ml-serve-host
@@ -46,8 +46,8 @@ AS_LIB_DEPS := $(ALIEN_LIB)/sjson.aln $(ALIEN_LIB)/json_scan.aln \
                $(ALIEN_LIB)/ml/gpu_ir.aln $(ALIEN_LIB)/ml/math_pure.aln \
                $(ALIEN_LIB)/ml/ptx_mods/ptx_verify_o2.aln $(ALIEN_LIB)/ml/ptx_mods/ptx_verify_isa.aln \
                $(ALIEN_LIB)/ml/ptx_mods/ptx_parse.aln
-PURE_OBJS   := $(BUILD_DIR)/as_host_engine.o $(BUILD_DIR)/as_plan_leaves.o \
-               $(BUILD_DIR)/as_fsm_leaves.o $(BUILD_DIR)/as_cu_drv.o
+PURE_OBJS   := $(BUILD_DIR)/as_host_engine.o $(BUILD_DIR)/as_plan.o \
+               $(BUILD_DIR)/as_fsm.o $(BUILD_DIR)/as_cu_drv.o
 
 # Default goal: the C11 header check plus the production libraries (libalien_serve_cuda.so + libalien_serve_cuda.a).
 all: check-headers lib
@@ -78,12 +78,6 @@ ptx-setup: $(ALIEN_RUN_DEP) $(AS_LIB_DEPS) | $(BUILD_DIR)
 	$(ALIEN_RUN) --lib-dir $(ALIEN_LIB) emit_serve_ptx.aln sm_80 $(BUILD_DIR)/serve_setup_sm_80.ptx
 	$(ALIEN_RUN) --lib-dir $(ALIEN_LIB) emit_serve_ptx.aln sm_90a $(BUILD_DIR)/serve_setup_sm_90a.ptx
 
-$(BUILD_DIR)/as_plan_leaves.o: as_plan_leaves.aln $(AS_LEAF_BUILDER) $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) | $(BUILD_DIR)
-	@set -eu; if [ -L "$@" ]; then echo "ERROR: symlinked output refused: $@" >&2; exit 1; fi
-	$(ALIEN_RUN) --lib-dir $(ALIEN_LIB) $(AS_LEAF_BUILDER) \
-	  --src as_plan_leaves.aln --quoted-def xa-as-plan-leaves-src \
-	  --visibility hidden --out $@ --alien $(ALIEN_DEP) --verifier $(VERIFIER_DEP)
-
 $(BUILD_DIR)/as_host_engine.o: $(AS_ENG_SRCS) $(AS_PTX_SRCS) $(AS_LIB_DEPS) $(ALIEN_DEP) | $(BUILD_DIR)
 	@set -eu; if [ -L "$@" ]; then echo "ERROR: symlinked output refused: $@" >&2; exit 1; fi; \
 	tmp=$$(mktemp "$(BUILD_DIR)/.as_host_engine.o.XXXXXX"); \
@@ -96,23 +90,23 @@ $(BUILD_DIR)/as_cu_drv.o: ../hopper/h100_cu_driver.c | $(BUILD_DIR)
 	if $(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
 	  -DALIEN_H100_DRV_ONLY -c ../hopper/h100_cu_driver.c -o "$$tmp"; then mv -f "$$tmp" "$@"; else rm -f "$$tmp"; exit 1; fi
 
-.PHONY: force-as-leaf-tools
-force-as-leaf-tools:
+.PHONY: force-as-als-tools
+force-as-als-tools:
 
-$(BUILD_DIR)/.as_fsm_leaves.tools: force-as-leaf-tools | $(BUILD_DIR)
+$(BUILD_DIR)/.as_als.tools: force-as-als-tools | $(BUILD_DIR)
 	@set -eu; \
 	if [ -L "$@" ]; then echo "ERROR: symlinked tool stamp refused: $@" >&2; exit 1; fi; \
 	cur=$$(cat "$@" 2>/dev/null || true); \
-	if [ "$$cur" != "$(AS_LEAF_TOOL_KEY)" ]; then \
-		tmp=$$(mktemp "$(BUILD_DIR)/.as_fsm_leaves.tools.XXXXXX"); \
-		printf '%s' "$(AS_LEAF_TOOL_KEY)" > "$$tmp" && mv -f "$$tmp" "$@"; \
+	if [ "$$cur" != "$(AS_ALS_TOOL_KEY)" ]; then \
+		tmp=$$(mktemp "$(BUILD_DIR)/.as_als.tools.XXXXXX"); \
+		printf '%s' "$(AS_ALS_TOOL_KEY)" > "$$tmp" && mv -f "$$tmp" "$@"; \
 	fi
 
-$(BUILD_DIR)/as_fsm_leaves.o: $(AS_FSM_LEAF_SRC) $(AS_LEAF_BUILDER) $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) $(BUILD_DIR)/.as_fsm_leaves.tools | $(BUILD_DIR)
-	@set -eu; if [ -L "$@" ]; then echo "ERROR: symlinked leaf object refused: $@" >&2; exit 1; fi
-	$(ALIEN_RUN) --lib-dir $(ALIEN_LIB) $(AS_LEAF_BUILDER) \
-	  --src $(AS_FSM_LEAF_SRC) --quoted-def xa-as-fsm-leaves-src \
-	  --visibility hidden --out $@ --alien $(ALIEN_DEP) --verifier $(VERIFIER_DEP)
+$(BUILD_DIR)/as_plan.o: $(AS_PLAN_ALS)
+$(BUILD_DIR)/as_fsm.o: $(AS_FSM_ALS)
+$(BUILD_DIR)/as_plan.o $(BUILD_DIR)/as_fsm.o: $(ALIEN_DEP) $(VERIFIER_DEP) $(BUILD_DIR)/.as_als.tools | $(BUILD_DIR)
+	@set -eu; if [ -L "$@" ]; then echo "ERROR: symlinked output refused: $@" >&2; exit 1; fi
+	$(ALIEN) -O2 --hidden --verify-ir --ir-verify-bin $(VERIFIER_DEP) --file $(filter %.als,$^) --out-obj $@
 
 # The linker version script is generated by Pure-Alien from the export-c forms of as_host_engine.aln (no checked-in map).
 $(BUILD_DIR)/as_exports.map: emit_serve_ptx.aln as_host_engine.aln $(ALIEN_RUN_DEP) | $(BUILD_DIR)
@@ -144,7 +138,7 @@ $(BUILD_DIR)/libalien_serve_cuda.so: $(PURE_OBJS) $(BUILD_DIR)/as_exports.map $(
 	  -L$(CUDA_HOME)/lib64 -L$(CUDA_STUBS) $(CUDA_LIBS) -lpthread -ldl -lm -o "$$tmp"; then mv -f "$$tmp" "$@"; else rm -f "$$tmp"; exit 1; fi
 
 # Static archive: ONE relocatable object (ld -r of the 4 objects) in which only the 49 exported as_* symbols of the
-# generated version script stay global (objcopy --keep-global-symbols), so the Alien runtime, the Typed Alien-S leaves and
+# generated version script stay global (objcopy --keep-global-symbols), so the Alien runtime, the Typed Alien-S kernels and
 # the driver shim never collide with the symbols of the program that links it (for example the ACR server).
 $(BUILD_DIR)/libalien_serve_cuda.a: $(PURE_OBJS) $(BUILD_DIR)/as_exports.map
 	@set -eu; if [ -L "$@" ]; then echo "ERROR: symlinked output refused: $@" >&2; exit 1; fi; \

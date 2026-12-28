@@ -1,6 +1,6 @@
 /* AlienVLM Static VRAM Arena Manifest & Create-Time Config Validator (Typed Alien-S C ABI).
  * Closed-form 256-byte aligned slab carving implemented in freestanding Typed Alien-S
- * (`ext/ml/vlm/vlm_arena_leaves.aln`, --strict-unpriv verified), matching Lean 4
+ * (`ext/ml/rt_aln/engines/engine_vlm_arena.als`, --strict-unpriv verified), matching Lean 4
  * `VlmArenaProofs.lean` and Pure-Alien `ext/ml/vlm/vlm_planner.aln`. Zero dynamic allocation.
  */
 #ifndef ALIEN_VLM_ARENA_MANIFEST_H
@@ -81,7 +81,7 @@ extern int64_t vlm_as_arena_plan_eq(const uint8_t *a_base, int64_t a_len, const 
 extern int64_t vlm_as_preset_qwen25(int64_t prec, uint8_t *out, int64_t olen);
 extern int64_t vlm_as_preset_siglip(uint8_t *out, int64_t olen);
 
-/* Implemented in vlm_arena_leaves.aln. Returns 1 on success, 0 on overflow or null; outputs stay intact on failure. */
+/* Implemented in engine_vlm_arena.als. Returns 1 on success, 0 on overflow or null; outputs stay intact on failure. */
 extern int vlm_add_u64(uint64_t a, uint64_t b, uint64_t *o);
 extern int vlm_mul_u64(uint64_t a, uint64_t b, uint64_t *o);
 extern int vlm_align256_u64(uint64_t n, uint64_t *o);

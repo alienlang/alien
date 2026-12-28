@@ -10,8 +10,8 @@ multimodal LLM prefill, and CUDA-Graph paged KV-cache decode in BF16) and `SigLI
 ## Architecture Overview
 
 - **Pure-Alien Control Plane ([`ext/ml/vlm/`](../../ext/ml/vlm/)):** `vlm_planner.aln`, `vlm_rope_plan.aln`,
-  `vlm_ckpt_plan.aln` (using `lib/sjson`), `vlm_arena_leaves.aln` (freestanding Typed Alien-S arena
-  planner), `vlm_ffi.aln` (scalar `c-ptr` C-ABI binding module whose ELF `.o` compilation and C imports are
+  `vlm_ckpt_plan.aln` (using `lib/sjson`), `ext/ml/rt_aln/engines/engine_vlm_arena.als`
+  (freestanding Typed Alien-S arena planner), `vlm_ffi.aln` (scalar `c-ptr` C-ABI binding module whose ELF `.o` compilation and C imports are
   verified by `make verify-vlm`), and standalone planner/validator CLI `alien_vlm.aln` compute static VRAM
   arena ledgers, O(M)-time O(1)-space 2D NaViT window bijections, exact IEEE-754 binary32 video M-RoPE
   schedules, production unchunked SigLIP alias extents, and checkpoint schema validation without Python at
@@ -21,7 +21,7 @@ multimodal LLM prefill, and CUDA-Graph paged KV-cache decode in BF16) and `SigLI
   `lib/ptx_models_mods/vlm_ptx_{preproc,ops,rope,flash,siglip_flash,decode,sampler,sm90,all}.aln` (41 kernels: 38 `sm_80`
   PTX 7.0 + 3 `sm_90a` PTX 8.5) and 10 Pure-Alien host runtime modules
   (`vlm_{cuda_ffi,state,mrope,gemm,json_strict,safetensors,vit,decode,llm,engine}.aln`) linked with
-  `vlm_arena_leaves.o` and the shared `ext/ml/hopper/h100_cu_driver.c` (`-DALIEN_H100_DRV_ONLY`) driver shim
+  `vlm_arena.o` and the shared `ext/ml/hopper/h100_cu_driver.c` (`-DALIEN_H100_DRV_ONLY`) driver shim
   via `vlm_exports.map` (`DF_1_NODELETE`, zero `nvcc`, zero `libcudart`). Every kernel compiles with zero
   stack frames and zero register spills (`0 / 0 / 0` under `ptxas -O3 -v`).
 - **Ampere `sm_80` Kernels (`lib/ptx_models_mods/vlm_ptx_*.aln`):** Tensor Core `mma.sync.aligned.m16n8k16` + `ldmatrix.x4`

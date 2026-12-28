@@ -1,6 +1,6 @@
 ;;; train_planner.aln -- Pure Static Zero-Fragmentation VRAM Arena Planner
 ;;; Pure (--caps none) deterministic 128-element / 256-byte aligned planner matching
-;;; ext/ml/train/at_arena_leaves.aln. Validate inputs and carve the aligned regions
+;;; ext/ml/rt_aln/engines/engine_train_arena.als. Validate inputs and carve the aligned regions
 ;;; described by train_planner_core.aln, whose sizing core is also checked by typed
 ;;; extraction in bench/verify/train_core/ and bench/verify/train/diff_planner_check.lean.
 

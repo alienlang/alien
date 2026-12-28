@@ -17,20 +17,21 @@ CFLAGS_C11 := -std=c11 -O2 -Wall -Wextra -Werror -pedantic -ffp-contract=off
 ALIEN_DEP := $(if $(findstring /,$(ALIEN)),$(ALIEN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN)" ] && [ -x "$$d/$(ALIEN)" ]; then printf '%s' "$$d/$(ALIEN)"; break; fi; done),$(ALIEN)))
 ALIEN_RUN_DEP := $(if $(findstring /,$(ALIEN_RUN)),$(ALIEN_RUN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN_RUN)" ] && [ -x "$$d/$(ALIEN_RUN)" ]; then printf '%s' "$$d/$(ALIEN_RUN)"; break; fi; done),$(ALIEN_RUN)))
 VERIFIER_DEP := $(if $(findstring /,$(ALIEN_IR_VERIFY)),$(ALIEN_IR_VERIFY),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN_IR_VERIFY)" ] && [ -x "$$d/$(ALIEN_IR_VERIFY)" ]; then printf '%s' "$$d/$(ALIEN_IR_VERIFY)"; break; fi; done),$(ALIEN_IR_VERIFY)))
-LEAF_TOOL_KEY := $(ALIEN_DEP)|$(ALIEN_RUN_DEP)|$(VERIFIER_DEP)
-LEAF_TOOL_STAMP := build/.dw_gate_z_leaves.tools
+GATE_TOOL_KEY := $(ALIEN_DEP)|$(VERIFIER_DEP)
+GATE_TOOL_STAMP := build/.dw_gate_z.tools
+GATE_ALS := ../rt_aln/engines/engine_dw_gpu_gate.als
 
 .DEFAULT_GOAL := all
 
-.PHONY: force-leaf-tools
-force-leaf-tools:
+.PHONY: force-gate-tools
+force-gate-tools:
 
-$(LEAF_TOOL_STAMP): force-leaf-tools
+$(GATE_TOOL_STAMP): force-gate-tools
 	@mkdir -p build
 	@set -eu; cur=$$(cat "$@" 2>/dev/null || true); \
-	if [ "$$cur" != "$(LEAF_TOOL_KEY)" ]; then printf '%s' "$(LEAF_TOOL_KEY)" > "$@"; fi
+	if [ "$$cur" != "$(GATE_TOOL_KEY)" ]; then printf '%s' "$(GATE_TOOL_KEY)" > "$@"; fi
 
-# Freestanding Typed Alien-S leaf object that every includer of dw_guards.h links.
+# Test only: the public header dw_guards.h has static inline wrappers over this object. The engine uses neither.
 LEAF_SRC := ../kernels/rt_core_mods/rt_c9d_dw_arena_guards_leaves.aln
 LEAF_DEFS := -DALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES
 LEAF_TARGET ?= $(if $(filter Darwin,$(shell uname -s)),aarch64-apple-darwin,$(if $(filter aarch64 arm64,$(shell uname -m)),aarch64-linux,x86-64-linux))
@@ -55,9 +56,9 @@ PTX_ALN := $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_core.aln \
            $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_all.aln
 HEADERS := alien_dw_gpu_cuda.h dw_abi_types.h dw_guards.h
 
-.PHONY: all line-gate c11-check host-test aln-test aln-ffi-check spill-gate lean-gate lib-cuda aln-ffi-build run-aln-ffi live-test gate-z gate-z-leaves-test sanitize clean
+.PHONY: all line-gate c11-check host-test aln-test aln-ffi-check spill-gate lean-gate lib-cuda aln-ffi-build run-aln-ffi live-test gate-z gate-z-kernel-test sanitize clean
 
-all: line-gate c11-check host-test gate-z-leaves-test aln-test aln-ffi-check spill-gate lean-gate
+all: line-gate c11-check host-test gate-z-kernel-test aln-test aln-ffi-check spill-gate lean-gate
 
 line-gate:
 	@set -e; \
@@ -75,7 +76,7 @@ c11-check:
 	@printf '#include "dw_guards.h"\nint dw_c11_abi_ok(const DwConfig *c, DwArenaPlan *p){return dw_compute_plan_inline(c,p);}\n' | $(CC) $(CFLAGS_C11) $(LEAF_DEFS) -I. -fsyntax-only -x c -
 	@echo "[PASS] c11-check: headers clean under -std=c11 -Wall -Wextra -Werror -pedantic"
 
-host-test: gate-z-leaves-test
+host-test: gate-z-kernel-test
 	@set -e; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; \
 	$(LEAF_BUILD) "$$TD/leaves.o"; \
 	cd ../../..; ALIEN="$(abspath $(ALIEN_DEP))" CC="$(CC)" "$(abspath $(ALIEN_RUN_DEP))" --lib-dir lib tests/ml/ffi/cuda_leaves/dw_host_whitebox_test.aln "$$TD/leaves.o"
@@ -129,18 +130,14 @@ build/dw_cu_drv.o: ../hopper/h100_cu_driver.c Makefile
 	$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
 	  -DALIEN_H100_DRV_ONLY -c ../hopper/h100_cu_driver.c -o "$@"
 
-build/dw_abi18_shim.o: dw_gate_z_preload.c $(HEADERS) Makefile
-	@mkdir -p build
-	$(CC) $(CFLAGS_C11) -fPIC -DDW_ABI18_SHIM_ONLY -I. -c dw_gate_z_preload.c -o "$@"
-
-build/libalien_dw_gpu_cuda.a: build/dw_engine.o build/dw_cu_drv.o build/dw_abi18_shim.o
+build/libalien_dw_gpu_cuda.a: build/dw_engine.o build/dw_cu_drv.o
 	rm -f "$@"
-	ar rcs "$@" build/dw_engine.o build/dw_cu_drv.o build/dw_abi18_shim.o
+	ar rcs "$@" build/dw_engine.o build/dw_cu_drv.o
 
-build/libalien_dw_gpu_cuda.so: build/dw_engine.o build/dw_cu_drv.o build/dw_abi18_shim.o dw_exports.map
+build/libalien_dw_gpu_cuda.so: build/dw_engine.o build/dw_cu_drv.o dw_exports.map
 	$(CC) -shared -Wl,-z,nodelete -Wl,--no-undefined -Wl,-soname,libalien_dw_gpu_cuda.so \
 	  -Wl,--version-script=dw_exports.map \
-	  build/dw_engine.o build/dw_cu_drv.o build/dw_abi18_shim.o \
+	  build/dw_engine.o build/dw_cu_drv.o \
 	  $(EXTRA_LDFLAGS) -L$(CUDA_LIB) -L$(CUDA_STUBS) $(CUDA_RPATH_FLAGS) -lcuda -lpthread -ldl -lm -o "$@"
 
 lib-cuda: build/libalien_dw_gpu_cuda.a build/libalien_dw_gpu_cuda.so
@@ -176,20 +173,18 @@ build/test_dw_gpu_live: test_dw_gpu_live.aln build/libalien_dw_gpu_cuda.so build
 live-test: build/test_dw_gpu_live
 	LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" ./build/test_dw_gpu_live
 
-build/dw_gate_z_leaves.o: dw_gate_z_leaves.aln ../kernels/build_fs_leaf_obj.aln Makefile $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) $(LEAF_TOOL_STAMP)
+build/dw_gate_z.o: $(GATE_ALS) Makefile $(ALIEN_DEP) $(VERIFIER_DEP) $(GATE_TOOL_STAMP)
 	@mkdir -p build
-	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" ../kernels/build_fs_leaf_obj.aln \
-	  --src dw_gate_z_leaves.aln --quoted-def xa-dw-gate-z-leaves-src --out "$@" \
-	  --alien "$(abspath $(ALIEN_DEP))" --verifier "$(abspath $(VERIFIER_DEP))" --visibility hidden
+	"$(ALIEN)" -O2 --hidden --verify-ir --ir-verify-bin "$(VERIFIER_DEP)" --file "$(GATE_ALS)" --out-obj "$@"
 
-build/libdw_gate_z_preload.so: dw_gate_z_preload.c build/dw_gate_z_leaves.o
+build/libdw_gate_z_preload.so: dw_gate_z_preload.c build/dw_gate_z.o
 	@mkdir -p build
-	$(CC) -O2 -shared -fPIC dw_gate_z_preload.c build/dw_gate_z_leaves.o -ldl -o "$@"
+	$(CC) -O2 -shared -fPIC dw_gate_z_preload.c build/dw_gate_z.o -ldl -o "$@"
 
-gate-z-leaves-test: build/dw_gate_z_leaves.o test_gate_z_leaves.aln build/libdw_gate_z_preload.so
-	"$(ALIEN)" -O2 --lib-dir "$(ALIEN_LIB_DIR)" --file test_gate_z_leaves.aln --out-obj build/test_gate_z_leaves.o
-	$(CC) -O2 build/test_gate_z_leaves.o build/dw_gate_z_leaves.o -lpthread -ldl -lm -o build/test_gate_z_leaves
-	./build/test_gate_z_leaves
+gate-z-kernel-test: build/libdw_gate_z_preload.so
+	"$(ALIEN)" -O2 --lib-dir "$(ALIEN_LIB_DIR)" --file ../../../tests/ml/rt_aln/engines/p3_dw_gpu_gate_z_test.aln \
+	  --link-exe build/test_gate_z_kernel --link-lib dl
+	cd ../../.. && ALIEN_BIN="$(abspath $(ALIEN_DEP))" CC="$(CC)" "$(CURDIR)/build/test_gate_z_kernel"
 
 build/test_dw_gpu_gate_z: test_dw_gpu_gate_z.aln build/libalien_dw_gpu_cuda.so build/libdw_gate_z_preload.so build/dw_test_abi18.o
 	"$(ALIEN)" -O2 --lib-dir . --lib-dir "$(ALIEN_LIB_DIR)" --file test_dw_gpu_gate_z.aln --out-obj build/test_dw_gpu_gate_z.o

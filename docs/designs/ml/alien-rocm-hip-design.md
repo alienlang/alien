@@ -17,11 +17,11 @@ This document specifies the standalone, **100% Pure-Alien (`.aln`) + Freestandin
   - `ext/ml/rocm/rocm_loans.aln` (957 LOC): Pure immutable 3-tree augmented AVL interval loan registry (`blocker_tree`, `async_raw_tree`, `borrowed_tree`).
   - `ext/ml/rocm/rocm_lt_cache.aln` (883 LOC): `O(1)` 256-entry `hipBLASLt` heuristic LRU cache, 16-stream workspace LRU with pinned capture-stream workspace, and 256-byte size-bucketed `HipPool` with live tracking, monotonic handle IDs, and detached zombie queue.
   - `ext/ml/rocm/rocm_kernels.aln` (723 LOC): Programmatic zero-header Wave64 HIP kernel source generators (20 kernels across 4 modules) and strict IEEE `hipRTC` flag builder.
-- **Freestanding Typed Alien-S Leaf Module (1 file):**
-  - `ext/ml/rocm/rocm_leaves.aln` (131 LOC): 14 zero-GC, zero-relocation Typed Alien-S leaves (`rocm_s_*`) compiled via `ext/ml/kernels/build_fs_leaf_obj.aln` under `--strict-unpriv` and linked into `libalien_rocm_rt.so` (via `librocm_leaves.a` with `-Wl,--exclude-libs`) and `alien_rocm_bench`.
+- **Retired Leaf Module (1 file):**
+  - `ext/ml/rocm/rocm_leaves.aln` (131 LOC) is no longer a build input. The four checks the C-ABI used are pure functions in `rocm_abi.aln`, and the file stays only until the legacy leaves are deleted.
 - **Direct FFI, Checked C-ABI & Benchmark CLI Modules (3 files):**
   - `ext/ml/rocm/rocm_drv.aln` (1,697 LOC): Direct `(extern-c ...)` bindings for `libamdhip64`, `libhiprtc`, and minimal `libhipblaslt` version probe, certified 2-tier race-free fork-safe `O(1)` warm-path singleton, sticky fatal HIP taint latch, ROCm 7.0.x version + `gfx942`/`gfx950` Wave64 admission, HSACO compilation with mandatory `localSizeBytes == 0` spill check, and zero-alloc pre-mapped `gs` scratch `kparam` launch path.
-  - `ext/ml/rocm/rocm_c_abi.aln` (646 LOC): 16 checked neutral C-ABI exports (`(export-c ...)`) for `libalien_rocm_rt.so`, linked against `rocm_leaves.o` span/overlap/FSM validators with explicit `i64` element-capacity and HIP 32-bit grid-dimension checks.
+  - `ext/ml/rocm/rocm_c_abi.aln` (646 LOC): 16 checked neutral C-ABI exports (`(export-c ...)`) for `libalien_rocm_rt.so`, using the pure span/overlap/FSM validators of `rocm_abi.aln` with explicit `i64` element-capacity and HIP 32-bit grid-dimension checks.
   - `ext/ml/rocm/rocm_bench_cli.aln` (1,076 LOC): Gate B hardware poisoned-output full-element parity, `hipGraph` replay, and `hipEventElapsedTime` benchmark CLI (`build/rocm/alien_rocm_bench`).
 - **Build Manifest (1 file):**
   - `ext/ml/rocm/Makefile` (107 LOC): Targets `lib`, `cli`, `leaves`, `check`, and `clean`.
@@ -63,7 +63,7 @@ Any verb absent from the manifest (including empty strings, unknown verbs, and r
 
 ## 5. FP8 OCP <-> CDNA3 FNUZ & BF16 Codecs
 
-`rocm_fp8.aln` (mirrored in freestanding `rocm_leaves.aln`) provides bit-exact scalar and slice codecs:
+`rocm_fp8.aln` provides bit-exact scalar and slice codecs:
 
 - **OCP E4M3FN <-> CDNA3 E4M3FNUZ:** Maps `+/-0.0` (`0x00`, `0x80`) to `0x00` and `+/-NaN` (`0x7F`, `0xFF`) to FNUZ NaN `0x80`; preserves all other bit patterns with a `0.5x` exponent bias shift per transcoded operand, compensated by `2.0x` GEMM `alpha` per transcoded operand (`4.0x` when both `A` and `B` are transcoded from OCP to FNUZ). Reverse mapping converts `0x80` -> `0x7F` and saturates FNUZ max (`+/-0x7F`) to `+/-0x7E`.
 - **OCP E5M2 <-> CDNA3 E5M2FNUZ:** Maps `+/-0.0` to `0x00` and all `exp == 31` (`Inf`/`NaN`) bytes to `0x80`; reverse mapping converts `0x80` -> `0x7F` and saturates `exp == 31` finite values to `+/-0x7B`.
@@ -114,11 +114,10 @@ Any verb absent from the manifest (including empty strings, unknown verbs, and r
   - `alien_embed_hip_pool_bf16`: mean/last/cls with optional L2 norm, `O(1)` per-CTA `total_tokens` OOB bounds check `s1 <= total_tokens`, and deterministic `O(D)` `0.0f` FP32 row zero-fill on invalid offsets.
 - **AlienServe Module (`rocm-serve-hip-src`, 4 kernels):** `alien_serve_hip_embed_lookup` (bounds-checked 128-bit vectorized lookup), `alien_serve_hip_rmsnorm`, `alien_serve_hip_gemv_bf16` (Wave64 vectorized BF16 GEMV), `alien_serve_hip_decode_attn_bf16` (GQA online-softmax flash-decode).
 
-## 9. Freestanding Typed Alien-S Leaves, 2-Tier Singleton & Checked C-ABI
+## 9. Pure Argument Checks, 2-Tier Singleton & Checked C-ABI
 
-- **Freestanding Leaves (`rocm_leaves.aln`):** 14 leaves (`rocm_s_align256`, `rocm_s_pool_bucket`, `rocm_s_span_valid`, `rocm_s_span_overlaps`, `rocm_s_span_contained`, 4 scalar FP8 codecs, 2 bulk slice FP8 transcoders, `rocm_s_f32_bits_to_bf16_u16`, `rocm_s_fsm_validate_dims`, `rocm_s_fsm_validate_ptrs`).
-  - They compile to `ET_REL` ELF64 `.o` via `ext/ml/kernels/build_fs_leaf_obj.aln`, gated by `build/alien-ir-verify --strict-unpriv` with zero relocations, zero undefined symbols, and zero `.data`/`.rodata`/`.bss`.
-  - `rocm_leaves.o` is archived into `librocm_leaves.a` and linked into `libalien_rocm_rt.so` with `-Wl,-z,defs`, `-Wl,--exclude-libs,librocm_leaves.a`, and an atomic `.tmp -> mv` exact 16-symbol GNU ld `--version-script` link check; it is also linked into `alien_rocm_bench`.
+- **Pure Argument Checks (`rocm_abi.aln`):** `rocm-span-valid?`, `rocm-spans-overlap?`, `rocm-fsm-dims-rc`, and `rocm-fsm-ptrs-rc` use unsigned 64-bit machine arithmetic and refuse a span whose end carries out of 64 bits. They need no big integers and no separate object or archive.
+  - `libalien_rocm_rt.so` links with `-Wl,-z,defs` and an atomic `.tmp -> mv` exact 16-symbol GNU ld `--version-script` link check.
   - The link check fails at link time on any unresolved symbol; on verification mismatch `$@.tmp` is deleted with a non-zero exit while leaving any previously published `.so` untouched.
   - Its span/overlap/FSM validators enforce bounds, alignment, and disjointness across the 11 kernel-launch C-ABI exports.
 - **Certified 2-Tier Race-Free, Fork-Safe `O(1)` Warm-Path Singleton (`rocm_drv.aln`):**
@@ -151,11 +150,11 @@ These acceptance criteria govern the Wave 1 implementation commit:
     - All 20 Wave64 kernel declarations (`4` AlienEmbed kernels including 1-block Wave64 `O(B)` `alien_embed_hip_validate_cu_seqlens` checking monotonicity, `[0, total_tokens]`, and `(c - a) <= max_seqlen`).
     - Kernel structural invariants: `__builtin_memcpy`, zero `reinterpret_cast`, `#if !defined(__gfx942__) && !defined(__gfx950__)`, `total_tokens`, FSM `alien_i64 base_idx`, and per-row RoPE.
     - The Section 8 `alien_embed_hip_flash_varlen_bf16` contract (caller-owned 4-byte device `err_flag`, flat grid-stride zero-fill on error, `s0`/`s1` validation before `seqlen = s1 - s0`) and the `alien_embed_hip_pool_bf16` `O(1)` per-CTA bounds check and `O(D)` row zero-fill.
-    - Freestanding `rocm_leaves.aln` ELF64 `.o` generation under `--strict-unpriv`.
+    - Legacy `rocm_leaves.aln` ELF64 `.o` generation under `--strict-unpriv`, until that file is deleted.
 - **Offline ROCm 7.0 LLVM Code-Object v5 Audit (Manual / ROCm Toolchain, Distinct from Live Hardware Gate B):**
   - Compiling all 4 emitted modules (`20` kernels) offline with ROCm 7.0 LLVM (`-fno-fast-math -ffp-contract=off -O3 -Wall -Wextra`) for both `--offload-arch=gfx942` (MI300X) and `--offload-arch=gfx950` (MI350X) must produce `40/40` `0`-warning, `0`-spill ELF64 HSACO kernels.
     The kernels must show `wavefront_size = 64`, `private_segment_fixed_size = 0`, `vgpr_spill_count = 0`, and `sgpr_spill_count = 0`, lowering 128-bit accesses to `global_load_dwordx4`/`global_store_dwordx4`.
-  - `rocm_bench_cli.o` and `libalien_rocm_rt.so` must link cleanly against `librocm_leaves.a` (`-Wl,-z,defs`, `-Wl,--exclude-libs`) and ROCm 7.0 `libamdhip64`, `libhiprtc`, and `libhipblaslt` with zero unresolved symbols and pass the atomic `.tmp -> mv` exact 16-symbol GNU ld `--version-script` allowlist check.
+  - `rocm_bench_cli.o` and `libalien_rocm_rt.so` must link cleanly (`-Wl,-z,defs`) against ROCm 7.0 `libamdhip64`, `libhiprtc`, and `libhipblaslt` with zero unresolved symbols and pass the atomic `.tmp -> mv` exact 16-symbol GNU ld `--version-script` allowlist check.
 - **Gate B Acceptance Criterion (Live AMD CDNA3/CDNA4 ROCm 7.0 Hardware):**
   - On a live MI300X (`gfx942`) or MI350X (`gfx950`) ROCm 7.0 host, `make -C ext/ml/rocm all` against `/opt/rocm/lib` (`libamdhip64`, `libhiprtc`, `libhipblaslt`) and `build/rocm/alien_rocm_bench` must verify:
     - live `gfx942`/`gfx950` + `warpSize == 64` admission, and `hipRTC` HSACO compilation with `localSizeBytes == 0` across all 20 Wave64 kernels;

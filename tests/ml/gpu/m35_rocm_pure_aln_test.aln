@@ -855,7 +855,7 @@
                 "    (if (and (fx= r1 -1) (fx= r2 -1) (fx= r3 -1) (fx= (get-launch-count) 0)) 0 1)))\n"
                 "EOF\n"
                 "./build/alien --lib-dir lib --lib-dir ext/ml/rocm --out-obj '" tdir "/probe.o' --file '" tdir "/probe.aln'; "
-                "'" cc-bin "' '" tdir "/probe.o' '" tdir "/b/librocm_leaves.a' -L'" tdir "/sdk/lib' -Wl,-rpath,'" tdir "/sdk/lib' -lamdhip64 -lhiprtc -lpthread -o '" tdir "/probe'; "
+                "'" cc-bin "' '" tdir "/probe.o' -L'" tdir "/sdk/lib' -Wl,-rpath,'" tdir "/sdk/lib' -lamdhip64 -lhiprtc -lpthread -o '" tdir "/probe'; "
                 "'" tdir "/probe'; "
                 "cat > '" tdir "/cprobe.c' <<'EOF'\n"
                 "#include <stdint.h>\n"

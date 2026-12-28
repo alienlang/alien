@@ -1,8 +1,8 @@
 ;;; rocm_c_abi.aln -- Pure-Alien Checked Neutral C-ABI Shared Library Entrypoint.
 ;;;
 ;;; Exports the checked neutral C-ABI for ROCm 7.0 / HIP (Tier-1, AlienFSM, AlienEmbed,
-;;; AlienServe) with zero .c, .h, .cu, or .cuh files. Links freestanding Typed Alien-S
-;;; leaves (rocm_leaves.o) for unsigned 64-bit span/overlap/FSM validation, uses the
+;;; AlienServe) with zero .c, .h, .cu, or .cuh files. Checks unsigned 64-bit spans, overlap
+;;; and FSM arguments with the pure functions of rocm_abi, uses the
 ;;; zero-alloc unified launch path (rocm-launch-begin!/kp/commit/abort!), and enforces
 ;;; overflow-safe capacity (up to INT64_MAX), alignment, disjointness, and HIP gridDim limits.
 
@@ -15,14 +15,6 @@
     rocm-embed-rmsnorm-bf16 rocm-embed-flash-varlen-bf16 rocm-embed-pool-bf16
     rocm-serve-embed-lookup rocm-serve-rmsnorm rocm-serve-gemv-bf16
     rocm-serve-decode-attn-bf16)
-
-  ;; ---- Freestanding Typed Alien-S Leaf Bindings (rocm_leaves.o) ----
-  (extern-c leaf-span-valid "rocm_s_span_valid" ((base u64) (off u64) (nbytes u64)) -> i64)
-  (extern-c leaf-span-overlaps "rocm_s_span_overlaps" ((lo1 u64) (hi1 u64) (lo2 u64) (hi2 u64)) -> i64)
-  (extern-c leaf-fsm-validate-dims "rocm_s_fsm_validate_dims"
-            ((batch i64) (vocab i64) (mask-words i64) (logits-cap i64) (mask-cap i64)) -> i64)
-  (extern-c leaf-fsm-validate-ptrs "rocm_s_fsm_validate_ptrs"
-            ((logits-ptr u64) (elem-align i64) (mask-ptr u64)) -> i64)
 
   ;; ---- Overflow-Safe Span, Capacity, Alignment, Disjointness & Launch Helpers ----
 
@@ -40,39 +32,19 @@
   (def- cap-ok? ((need i64) (cap int)) -> bool
     (and (>= cap 0) (>= cap need)))
 
-  ;; Clamps arbitrary i64/BigInt capacity cap into [-1, 2^59 - 1] for fixnum leaf calls.
-  (def- clamp-cap-fx ((cap int)) -> i64
+  ;; Validates non-null ptr, positive nbytes, fixnum range, unsigned 64-bit wrap, and alignment. The range check comes
+  ;; first, so everything after it is fixnum code.
+  (def- check-span ((ptr int) (nbytes i64) (align i64)) -> i64
     (cond
-      ((< cap 0) -1)
-      ((> cap 576460752303423487) 576460752303423487)
-      (t (as-i64 cap))))
-
-  ;; Validates non-null ptr, positive nbytes, unsigned 64-bit wrap via leaf, fixnum range, and alignment.
-  (def- check-span ((ptr int) (nbytes i64) (align i64)) -> i64 (!ffi)
-    (cond
-      ((or (= ptr 0) (fx<= nbytes 0) (fx<= align 0)) (rabi/ROCM-ERR-INVALID))
-      ((not (fx= (leaf-span-valid ptr 0 nbytes) 1)) (rabi/ROCM-ERR-OOB))
       ((not (fixnump ptr)) (rabi/ROCM-ERR-OOB))
+      ((or (fx= (as-i64 ptr) 0) (fx<= nbytes 0) (fx<= align 0)) (rabi/ROCM-ERR-INVALID))
+      ((not (rabi/rocm-span-valid? (as-i64 ptr) 0 nbytes)) (rabi/ROCM-ERR-OOB))
       ((not (fx= (fxand (as-i64 ptr) (fx- align 1)) 0)) (rabi/ROCM-ERR-ALIGN))
       (t (rabi/ROCM-OK))))
 
-  ;; Returns t iff validated non-wrapping spans [a, a+al) and [b, b+bl) are disjoint via freestanding leaf.
-  (def- spans-disjoint? ((a int) (al i64) (b int) (bl i64)) -> bool (!ffi)
-    (fx= (leaf-span-overlaps a (+ a al) b (+ b bl)) 0))
-
-  ;; Maps rocm_s_fsm_validate_dims return code to authoritative ROCm error codes.
-  (def- map-fsm-dims-rc ((rc i64)) -> i64
-    (cond
-      ((fx= rc 0) (rabi/ROCM-OK))
-      ((fx= rc -3) (rabi/ROCM-ERR-OOB))
-      (t (rabi/ROCM-ERR-INVALID))))
-
-  ;; Maps rocm_s_fsm_validate_ptrs return code to authoritative ROCm error codes.
-  (def- map-fsm-ptrs-rc ((rc i64)) -> i64
-    (cond
-      ((fx= rc 0) (rabi/ROCM-OK))
-      ((fx= rc -2) (rabi/ROCM-ERR-ALIGN))
-      (t (rabi/ROCM-ERR-INVALID))))
+  ;; Returns t iff spans [a, a+al) and [b, b+bl) that check-span accepted are disjoint.
+  (def- spans-disjoint? ((a int) (al i64) (b int) (bl i64)) -> bool
+    (not (rabi/rocm-spans-overlap? (as-i64 a) (u64+ (as-i64 a) al) (as-i64 b) (u64+ (as-i64 b) bl))))
 
   ;; Returns first non-OK status among two status codes.
   (def- first-err2 ((r0 i64) (r1 i64)) -> i64
@@ -96,12 +68,10 @@
            (fx< mask-words (fxshr (fx+ vocab 31) 5)) (fx> mask-words 8192))
        (rabi/ROCM-ERR-INVALID))
       (t
-       (let ((drc (map-fsm-dims-rc (leaf-fsm-validate-dims batch vocab mask-words
-                                                           (clamp-cap-fx logits-cap)
-                                                           (clamp-cap-fx bitmask-cap)))))
+       (let ((drc (rabi/rocm-fsm-dims-rc batch vocab mask-words logits-cap bitmask-cap)))
          (if (not (fx= drc (rabi/ROCM-OK)))
            drc
-           (let ((prc (map-fsm-ptrs-rc (leaf-fsm-validate-ptrs d-logits elem-bytes d-bitmask))))
+           (let ((prc (rabi/rocm-fsm-ptrs-rc d-logits elem-bytes d-bitmask)))
              (if (not (fx= prc (rabi/ROCM-OK)))
                prc
                (let* ((tot-logits (safe-mul-i64 batch vocab))

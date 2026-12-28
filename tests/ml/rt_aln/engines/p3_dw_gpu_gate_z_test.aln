@@ -1,0 +1,32 @@
+;;; tests/ml/rt_aln/engines/p3_dw_gpu_gate_z_test.aln -- Gate Z accounting kernel alone, at -O1 and -O2.
+;;;
+;;; Needs no CUDA, CUPTI or LD_PRELOAD. make -C ext/ml/dw_gpu gate-z-kernel-test and the rt_aln section of
+;;; tests/ml/run_ml_tests.aln run it from the repository root. It avoids lib/sh.aln, which would add a third to its size:
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/rt_aln/engines/p3_dw_gpu_gate_z_test.aln \
+;;;     --link-exe /tmp/gate_z --link-lib dl && /tmp/gate_z
+(import p3_dw_gpu_gate_z_cases :as gz)
+
+(extern-c dl-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+
+;; Builds O1.so and O2.so in a private directory and prints its name. -nostdlib with -z defs refuses any outside symbol.
+(def- build-script () -> str
+  "set -eu; d=$(mktemp -d \"${TMPDIR:-/tmp}/dw-gate-z.XXXXXX\"); trap 'rm -rf \"$d\"' EXIT
+for o in O1 O2; do
+  \"${ALIEN_BIN:-${ALIEN:-build/alien}}\" -$o --verify-ir --file ext/ml/rt_aln/engines/engine_dw_gpu_gate.als --out-obj \"$d/$o.o\" >&2
+  ${CC:-cc} -shared -nostdlib -Wl,-z,defs -o \"$d/$o.so\" \"$d/$o.o\" >&2
+done
+trap - EXIT; printf %s \"$d\"")
+
+;; Checks one loaded build.
+(def- check! ((l int)) -> i64 !ffi (if (= l 0) (error "Gate Z kernel FAIL: load") (gz/gate-cases! l)))
+
+;; Loads both builds, removes their directory and checks each build.
+(def xa-cli-main () -> i64 (!io !exec !ffi)
+  (let ((r (sys-exec (list "sh" "-c" (build-script)) "")))
+    (if (fx= (car r) 0) t (error (cat "Gate Z kernel FAIL: build: " (nth 2 r))))
+    (let* ((dir (nth 1 r)) (o1 (dl-open (cat dir "/O1.so") 2)) (o2 (dl-open (cat dir "/O2.so") 2)))
+      (sys-exec (list "rm" "-rf" "--" dir) "")
+      (check! o1)
+      (check! o2)
+      (print "[PASS] Gate Z kernel at -O1 and -O2: counters, caller log, buffer pool, CUPTI classification and errors")
+      0)))

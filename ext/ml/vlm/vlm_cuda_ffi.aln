@@ -2,7 +2,7 @@
 ;;;
 ;;; Zero CUDA headers, zero nvcc, zero libcudart. Reuses shared ../hopper/h100_cu_driver.c
 ;;; (-DALIEN_H100_DRV_ONLY, +0 C LOC) for CUlibrary PTX loading & >48KB SMEM opt-in, plus
-;;; freestanding Typed Alien-S vlm_arena_leaves.o for verified config & arena layout math.
+;;; freestanding Typed Alien-S engine_vlm_arena.als for verified config & arena layout math.
 
 (module vlm_cuda_ffi
   (export VLM_OK VLM_ERR_INVALID_ARG VLM_ERR_BOUNDS VLM_ERR_BUSY VLM_ERR_NOT_LOADED
@@ -111,7 +111,7 @@
   (extern-c x-floor "floor" ((x f64)) -> f64)
   (extern-c x-ceil "ceil" ((x f64)) -> f64)
 
-  ;; Freestanding Typed Alien-S arena leaves (vlm_arena_leaves.o).
+  ;; Freestanding Typed Alien-S arena planner (ext/ml/rt_aln/engines/engine_vlm_arena.als).
   (extern-c x-as-add-u64 "vlm_as_add_u64" ((a i64) (b i64) (out c-ptr) (olen i64)) -> i64)
   (extern-c x-as-mul-u64 "vlm_as_mul_u64" ((a i64) (b i64) (out c-ptr) (olen i64)) -> i64)
   (extern-c x-as-val-cfg "vlm_as_validate_config" ((c c-ptr) (clen i64)) -> i64)
