@@ -430,6 +430,26 @@
              (check (f64= (g/community-modularity lu) (g/community-modularity l1)) "zero-drift tie w=[] == w=[1.0] Q")
              (check (fx= (i32-vec-ref lbu (fx+ L 3)) (i32-vec-ref lbu (fx+ L 1))) "zero-drift exact tie keeps first-visited A"))))))
 
+;; Checks exact Louvain labels for an 8-vertex cycle with a self-loop on its first vertex after `start` isolated vertices.
+(def- check-after-empty-cycle ((start i64) (ones? bool) (desc str)) -> bool
+  (let* ((n (fx+ start 8))
+         (u (i32-vec-from-list (list start (fx+ start 1) (fx+ start 2) (fx+ start 3)
+                                     (fx+ start 4) (fx+ start 5) (fx+ start 6) (fx+ start 7) start)))
+         (v (i32-vec-from-list (list (fx+ start 1) (fx+ start 2) (fx+ start 3) (fx+ start 4)
+                                     (fx+ start 5) (fx+ start 6) (fx+ start 7) start start)))
+         (w (if ones? (f64-vec-make 9 1.0) (f64-vec-make 0 0.0)))
+         (gr (ok (g/graph-build n u v w t (g/graph-default-limits))))
+         (lb (g/community-labels (ok (g/graph-louvain gr 8 20 nil)))))
+    (check (and (fx= (i32-vec-ref lb start) start)
+                (fx= (i32-vec-ref lb (fx+ start 1)) start)
+                (fx= (i32-vec-ref lb (fx+ start 2)) (fx+ start 1))
+                (fx= (i32-vec-ref lb (fx+ start 3)) (fx+ start 1))
+                (fx= (i32-vec-ref lb (fx+ start 4)) (fx+ start 1))
+                (fx= (i32-vec-ref lb (fx+ start 5)) (fx+ start 2))
+                (fx= (i32-vec-ref lb (fx+ start 6)) (fx+ start 2))
+                (fx= (i32-vec-ref lb (fx+ start 7)) (fx+ start 2)))
+      desc)))
+
 ;; Verifies exact zero-drift tie breaking across the n=33,553,416 (sweep-u) -> n=33,553,417 (sweep-u-split) boundary.
 ;; When use-ones is true, appends a 6-edge self-loop + multi-sweep component on vertices 516..520 inside the split fixture.
 (def- check-split-u-boundary ((n i64) (use-ones bool) (sweeps i64)) -> bool
@@ -546,6 +566,10 @@
                  (check-sweep-u-prune-seed 22 lim) (check-sweep-u-prune-seed 32 lim)
                  (check-circ-self-loop lim)
                  (check-zero-drift-tie 512 500 lim) (check-zero-drift-tie 1030 82 lim)
+                 (check-after-empty-cycle 256 t "after-empty long run explicit unit weights labels")
+                 (check-after-empty-cycle 256 nil "after-empty long run empty weights labels")
+                 (check-after-empty-cycle 1 t "after-empty single isolated vertex explicit unit weights labels")
+                 (check-after-empty-cycle 1 nil "after-empty single isolated vertex empty weights labels")
                  (check-split-u-boundary 33553416 nil 100) (check-split-u-boundary 33553417 nil 100)
                  (check-split-u-boundary 33553417 t 99))))))))
 
