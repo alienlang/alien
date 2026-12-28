@@ -1,0 +1,35 @@
+;;; tests/game/agmp_mods/hardening_ast_numeric.aln -- AGMP O(1)-stack deep AST walks and numeric sequence regressions.
+
+(module agmp_mods.hardening_ast_numeric
+  (import result :as r)
+  (import game.agmp_ast :as gast)
+  (import game.agmp_eval :as geval)
+  (import agmp_mods.support :only (mk-deep-agmp))
+  (export test-agmp-o1-stack-ast-walks test-decimal-rounding test-empty-ast-seq)
+
+  ;; Verify agmp-expr-nodes, agmp-expr-depth, and agmp-ast-bounds-ok? stay O(1) stack on 3000-deep ASTs.
+  (def test-agmp-o1-stack-ast-walks () -> i64
+    (let ((ok-deep (mk-deep-agmp 3000 (gast/AgmpNum 1.0)))
+          (bad-deep (mk-deep-agmp 3000 (gast/AgmpTel 99))))
+      (cond
+        ((not (fx= (gast/agmp-expr-nodes ok-deep) 3001)) 601)
+        ((not (fx= (gast/agmp-expr-depth ok-deep) 3001)) 602)
+        ((not (gast/agmp-ast-bounds-ok? ok-deep)) 603)
+        ((gast/agmp-ast-bounds-ok? bad-deep) 604)
+        (t 0))))
+
+  ;; Equal decimal literals and quotients choose the same gameplay branch.
+  (def test-decimal-rounding () -> i64
+    (let ((zero (f64-vec-make 64 0.0)))
+      (match (geval/agmp-eval-source "(set-param 0 (if (= 1.14 (/ 114 100)) 7 9))" zero zero 1)
+        ((r/Err _) 701)
+        ((r/Ok agov) (if (f64= (bytes-f64-at agov 16) 7.0) 0 702)))))
+
+  ;; An empty AST sequence yields zero even after another operand produced a value.
+  (def test-empty-ast-seq () -> i64
+    (let ((zero (f64-vec-make 64 0.0))
+          (ast (gast/AgmpSetParam 0 (gast/AgmpBinOp 1 (gast/AgmpNum 7.0) (gast/AgmpSeq nil)))))
+      (match (geval/agmp-eval-ast ast zero zero 1)
+        ((r/Err _) 703)
+        ((r/Ok agov) (if (f64= (bytes-f64-at agov 16) 7.0) 0 704)))))
+)

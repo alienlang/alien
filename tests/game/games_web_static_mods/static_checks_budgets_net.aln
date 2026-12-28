@@ -1,89 +1,13 @@
 ;;; tests/game/games_web_static_mods/static_checks_budgets_net.aln -- Gzip-9 size budgets and worker zero-network checks.
 
 (module games_web_static_mods.static_checks_budgets_net
-  (import deflate :as z)
-  (import games_web_static_mods.support :only (chk))
+  (import games_web_static_mods.static_checks_budgets :as budgets)
+  (import games_web_static_mods.static_checks_zero_net :as zero-net)
   (export check-size-budgets check-worker-zero-net)
 
-  ;; Return gzip level-9 compressed byte length of file at path.
-  (def- file-gz9-len ((path str)) -> i64 !fs-ro
-    (len (z/gzip-compress-level (read-file path) 9)))
+  ;; Gzip-9 size budget checks; see static_checks_budgets.
+  (def check-size-budgets () -> bool !fs-ro (budgets/check-size-budgets))
 
-  ;; Check gzip-9 budgets for alien_game_host.mjs (<= 12 KiB), adsp_game_sfx.unshared.wasm (<= 16 KiB raw / <= 6 KiB gz9)
-  ;; and the web core (<= 15 KiB, which also catches a kernel that pulls the GC runtime in).
-  (def check-size-budgets () -> bool !fs-ro
-    (let* ((host-gz (file-gz9-len "ext/game/web/alien_game_host.mjs"))
-           (core-gz (file-gz9-len "build/games/alien_games_web_core.wasm"))
-           (sfx-raw (len (read-file "build/games/adsp_game_sfx.unshared.wasm")))
-           (sfx-gz (file-gz9-len "build/games/adsp_game_sfx.unshared.wasm")))
-      (chk (fx<= host-gz 12288) (cat "alien_game_host.mjs gz9 exceeded 12 KiB: " (str host-gz)))
-      (chk (fx<= core-gz 15360) (cat "alien_games_web_core.wasm gz9 exceeded 15 KiB: " (str core-gz)))
-      (chk (and (fx<= sfx-raw 16384) (fx<= sfx-gz 6144))
-           (cat "adsp_game_sfx size budget: raw=" (str sfx-raw) " gz9=" (str sfx-gz)))))
-
-  ;; Return t iff byte c is an ASCII identifier character [A-Za-z0-9_$].
-  (def- ident-byte-p ((c i64)) -> bool
-    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
-        (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 36)))
-
-  ;; Advance i past any ASCII whitespace (space, tab, LF, CR, FF, VT).
-  (def- skip-ws ((src str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((c (byte src i)))
-        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 12) (fx= c 11))
-          (skip-ws src (fx+ i 1) n)
-          i))))
-
-  ;; Return t iff word-bounded call pattern `\b<name>\s*\(` occurs in src at or after pos.
-  (def- has-call-pattern ((src str) (name str) (pos i64)) -> bool
-    (let ((idx (string-find src name pos)))
-      (if (fx< idx 0)
-        nil
-        (let* ((n (len src))
-               (ok-before (or (fx= idx 0) (not (ident-byte-p (byte src (fx- idx 1))))))
-               (after (skip-ws src (fx+ idx (len name)) n)))
-          (if (and ok-before (fx< after n) (fx= (byte src after) 40))
-            t
-            (has-call-pattern src name (fx+ idx 1)))))))
-
-  ;; Return t iff word-bounded `new\s+<ctor>\b` occurs in src at or after pos.
-  (def- has-new-pattern ((src str) (ctor str) (pos i64)) -> bool
-    (let ((idx (string-find src "new" pos)))
-      (if (fx< idx 0)
-        nil
-        (let* ((n (len src))
-               (ok-before (or (fx= idx 0) (not (ident-byte-p (byte src (fx- idx 1))))))
-               (sp (fx+ idx 3))
-               (after (skip-ws src sp n))
-               (end (fx+ after (len ctor))))
-          (if (and ok-before (fx> after sp) (fx<= end n) (string-eq-at src after ctor)
-                   (or (fx= end n) (not (ident-byte-p (byte src end)))))
-            t
-            (has-new-pattern src ctor (fx+ idx 1)))))))
-
-  ;; Return t iff `\bnavigator\s*\.\s*sendBeacon\b` occurs in src at or after pos.
-  (def- has-send-beacon ((src str) (pos i64)) -> bool
-    (let ((idx (string-find src "navigator" pos)))
-      (if (fx< idx 0)
-        nil
-        (let* ((n (len src))
-               (ok-before (or (fx= idx 0) (not (ident-byte-p (byte src (fx- idx 1))))))
-               (p1 (skip-ws src (fx+ idx 9) n))
-               (p2 (if (and (fx< p1 n) (fx= (byte src p1) 46)) (skip-ws src (fx+ p1 1) n) -1))
-               (end (if (fx>= p2 0) (fx+ p2 10) -1)))
-          (if (and ok-before (fx>= p2 0) (fx<= end n) (string-eq-at src p2 "sendBeacon")
-                   (or (fx= end n) (not (ident-byte-p (byte src end)))))
-            t
-            (has-send-beacon src (fx+ idx 1)))))))
-
-  ;; Check game_mutator_worker.mjs has zero outbound network API calls (whitespace/newline-aware).
-  (def check-worker-zero-net () -> bool !fs-ro
-    (let ((src (read-file "ext/game/web/game_mutator_worker.mjs")))
-      (chk (not (has-call-pattern src "fetch" 0)) "game_mutator_worker.mjs must not call fetch()")
-      (chk (not (has-new-pattern src "XMLHttpRequest" 0)) "game_mutator_worker.mjs must not invoke new XMLHttpRequest")
-      (chk (not (has-new-pattern src "WebSocket" 0)) "game_mutator_worker.mjs must not invoke new WebSocket")
-      (chk (not (has-new-pattern src "EventSource" 0)) "game_mutator_worker.mjs must not invoke new EventSource")
-      (chk (not (has-call-pattern src "importScripts" 0)) "game_mutator_worker.mjs must not invoke importScripts()")
-      (chk (not (has-send-beacon src 0)) "game_mutator_worker.mjs must not invoke navigator.sendBeacon")))
+  ;; Worker zero-outbound-network checks; see static_checks_zero_net.
+  (def check-worker-zero-net () -> bool !fs-ro (zero-net/check-worker-zero-net))
 )

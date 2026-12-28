@@ -1505,6 +1505,15 @@
       "tests/game/v10_wasm_simd/decoder_mods/body_records.aln"
       "tests/game/v10_wasm_simd/decoder_mods/named_reach.aln"
       "tests/game/v10_wasm_simd/decoder_mods/simd_counts.aln"
+      "tests/game/agmp_mods/hardening_ast_numeric.aln"
+      "tests/game/agmp_mods/hardening_dos.aln"
+      "tests/game/games_web_static_mods/static_checks_budgets.aln"
+      "tests/game/games_web_static_mods/static_checks_net_scan.aln"
+      "tests/game/games_web_static_mods/static_checks_zero_net.aln"
+      "tests/game/replay_mods/hex_edges_fields.aln"
+      "tests/game/replay_mods/hex_edges_pairs.aln"
+      "tests/game/wasm_ops_b_mods/agov_steps.aln"
+      "tests/game/wasm_ops_b_mods/shell_steps.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

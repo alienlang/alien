@@ -1,0 +1,42 @@
+;;; tests/game/replay_mods/hex_edges_pairs.aln -- Reference nibble and byte-pair replay hex decoding checks.
+
+(module replay_mods.hex_edges_pairs
+  (import result :as res)
+  (import game.replay :as rpl)
+  (export test-hex-pairs)
+
+  ;; Independent value of one hex digit byte, or -1.
+  (def- ref-nibble ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      (t -1)))
+
+  ;; A 12-digit record of ones with bytes a and b in place of the two digits at pos.
+  (def- hex-with-pair ((pos i64) (a i64) (b i64)) -> str
+    (let* ((ones "010101010101")
+           ((s0 !strbuf) (strbuf-push-slice! (strbuf-new 12) ones 0 pos))
+           ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s0 a) b)))
+      (strbuf-to-str (strbuf-push-slice! s1 ones (fx+ pos 2) 12))))
+
+  ;; Count byte pairs k..65535 at digit offset pos that decode differently from the per-digit reference.
+  (def- hex-pair-errors ((pos i64) (k i64) (bad i64)) -> i64
+    (if (fx>= k 65536)
+      bad
+      (let* ((hi (ref-nibble (fxshr k 8)))
+             (lo (ref-nibble (fxand k 255)))
+             (ok (match (rpl/replay-decode-hex (hex-with-pair pos (fxshr k 8) (fxand k 255)))
+                   ((res/Err _) (or (fx< hi 0) (fx< lo 0) (and (fx= pos 0) (fx= (fx+ hi lo) 0))))
+                   ((res/Ok spans)
+                    (and (fx>= hi 0) (fx>= lo 0)
+                         (match (rpl/replay-encode-bytes spans)
+                           ((res/Err _) nil)
+                           ((res/Ok raw) (fx= (byte raw (fxshr pos 1)) (fx+ (fx* hi 16) lo)))))))))
+        (hex-pair-errors pos (fx+ k 1) (if ok bad (fx+ bad 1))))))
+
+  ;; Every byte pair at every digit offset agrees with the reference decoder.
+  (def test-hex-pairs ((pos i64)) -> bool
+    (or (fx>= pos 12)
+        (and (fx= (hex-pair-errors pos 0 0) 0) (test-hex-pairs (fx+ pos 2)))))
+)
