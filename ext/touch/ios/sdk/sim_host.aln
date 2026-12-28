@@ -1,0 +1,149 @@
+;;; ext/touch/ios/sdk/sim_host.aln -- What the simulator checks of sim_projection.aln read from the live UIKit host.
+;;; c is always the AMUIKitViewController, which is also the context of its operations.
+
+(module sim_host
+  (import objc_rt :as o)
+  (import app_scene :as a)
+  (export op new-probe reset-releases offset-y list-window view-at modal-body visible hud)
+
+  (extern-c s-size-category "am_sdk_s_size_category" () -> i64)
+  (extern-c c-init-weak "objc_initWeak" ((slot c-ptr) (o c-ptr)) -> c-ptr)
+  (extern-c c-load-weak "objc_loadWeakRetained" ((slot c-ptr)) -> c-ptr)
+  (extern-c c-destroy-weak "objc_destroyWeak" ((slot c-ptr)) -> void)
+
+  ;; Operation i of the host's AMUIKitOps table. am_uikit_host_ops returns the table by value, which no Alien call can
+  ;; receive, so this reads the copy that struct AmIosHost keeps at offset 592. The SDK test pins that offset.
+  (def op ((c int) (i i64)) -> int !ffi (ffi-read-ptr (o/msg c "alienHost" 0) (fx+ 592 (fx* 8 i))))
+
+  ;; An owned controller of its own for the checks, 390 by 800 points.
+  (def new-probe () -> int !ffi
+    (let ((c (o/msg-2 (o/alloc "AMUIKitViewController") "initWithPolicyMask:slabConfig:" 0 (a/slab-compact))))
+      (o/send-fp (o/msg c "view" 0) (o/sel "setFrame:") 0.0 0.0 390.0 800.0 0)
+      c))
+
+  ;; 1 if a reset frees the scroll view: only a weak reference is left once the pool drains.
+  (def reset-releases ((c int)) -> i64 !ffi
+    (let* ((slot (ffi-alloc-buf 8)) (pool (o/pool-push)) (scroll (c-init-weak slot (o/msg c "primaryScrollView" 0)))
+           (reset (and (not (= scroll 0)) (= (call-c-fn (c-fn (c-ptr) -> i32) (op c 0) c) 0))) (_p (o/pool-pop pool))
+           (left (c-load-weak slot)))
+      (o/release left)
+      (c-destroy-weak slot)
+      (ffi-free-buf slot 8)
+      (if (and reset (= left 0) (= (o/msg c "primaryScrollView" 0) 0)) 1 0)))
+
+  ;; Double at a byte offset of the struct that a method of o returns, at most 32 bytes of it.
+  (def- field ((o int) (name str) (at i64)) -> f64 !ffi
+    (let* ((b (ffi-alloc-buf 32)) (_f (o/fetch (o/getter o name) o b)) (x (ffi-read-f64 b at))) (ffi-free-buf b 32) x))
+
+  ;; Physical offset of the primary scroll view, -1 without one.
+  (def offset-y ((c int)) -> f64 !ffi
+    (let ((v (o/msg c "primaryScrollView" 0))) (if (= v 0) -1.0 (field v "contentOffset" 8))))
+
+  ;; Applies an AmIosListWindow of 16 rows of 40 points to node 1.
+  (def list-window ((c int) (first i64) (height i64) (base i64) (origin i64) (restore i64) (jump i64) (incarnation i64)) -> i64 !ffi
+    (let ((w (ffi-alloc-buf 72)))
+      (ffi-write-i32 w 0 42) (ffi-write-i32 w 8 first) (ffi-write-i32 w 12 (fx+ first 16)) (ffi-write-i32 w 16 640)
+      (ffi-write-i64 w 24 height) (ffi-write-i64 w 32 base) (ffi-write-i64 w 40 origin) (ffi-write-i64 w 48 restore)
+      (ffi-write-i32 w 60 jump) (ffi-write-i64 w 64 incarnation)
+      (let ((rc (call-c-fn (c-fn (c-ptr u32 c-ptr) -> i32) (op c 15) c 1 w))) (ffi-free-buf w 72) rc)))
+
+  ;; Subviews of a view, and the first and last of them.
+  (def- subviews ((v int)) -> int !ffi (o/msg v "subviews" 0))
+  (def- last-subview ((v int)) -> int !ffi (o/msg (subviews v) "lastObject" 0))
+
+  ;; Subview i of the root node's view, or for -1 the one that a touch at (10, 10) hits. 0 unless there are two.
+  (def view-at ((c int) (i i64)) -> int !ffi
+    (let* ((r (o/msg (subviews (o/msg c "view" 0)) "firstObject" 0)) (kids (subviews r)))
+      (cond
+        ((or (not (= (o/msg kids "count" 0) 2)) (fx> i 1)) 0)
+        ((fx< i 0) (o/send-fp r (o/sel "hitTest:withEvent:") 10.0 10.0 0.0 0.0 0))
+        (t (o/msg kids "objectAtIndex:" i)))))
+
+  ;; True if the rects at p and q share no area.
+  (def- disjoint-p ((p int) (q int)) -> bool !ffi
+    (or (apart-p p q 0) (apart-p p q 8) (apart-p q p 0) (apart-p q p 8)))
+
+  ;; True if p ends, along the axis at offset at, no later than q starts.
+  (def- apart-p ((p int) (q int) (at i64)) -> bool !ffi
+    (not (f64> (f64+ (ffi-read-f64 p at) (ffi-read-f64 p (fx+ at 16))) (ffi-read-f64 q at))))
+
+  ;; Presents node 1 as a sheet or alert and scrolls its body to the end. Bits: 1 the body clips, 2 and 4 it is clear of
+  ;; the two controls, 8 its content has the given height and overflows, 16 the end of the content shows. -1 on failure.
+  (def modal-body ((c int) (kind i64) (height f64)) -> i64 !ffi
+    (let ((e (ffi-alloc-buf 32)))
+      (ffi-write-i32 e 0 2) (ffi-write-i32 e 4 1) (ffi-write-u8 e 8 kind)
+      (let ((rc (call-c-fn (c-fn (c-ptr c-ptr u8 u32) -> i32) (op c 14) c e 1 1)))
+        (ffi-free-buf e 32)
+        (if (= rc 0) (body-bits (subviews (last-subview (last-subview (o/msg c "view" 0)))) height) -1))))
+
+  ;; The bits for the subviews of a card: the body, a control, and the last one.
+  (def- body-bits ((views int) (height f64)) -> i64 !ffi
+    (let ((n (o/msg views "count" 0)) (body (o/msg views "firstObject" 0)))
+      (if (or (< n 3) (not (o/yes-p (o/msg body "isKindOfClass:" (o/cls "UIScrollView"))))) -1
+        (let ((b (ffi-alloc-buf 96)) (last (o/msg views "lastObject" 0)) (second (o/msg views "objectAtIndex:" 1)))
+          (o/fetch (o/getter body "frame") body b)
+          (o/fetch (o/getter second "frame") second (+ b 32))
+          (o/fetch (o/getter last "frame") last (+ b 64))
+          (a/scroll-to-fraction body 1 1)
+          (let ((content (field body "contentSize" 8)) (h (field body "bounds" 24)) (y (field body "bounds" 8))
+                (clear-1 (disjoint-p b (+ b 32))) (clear-2 (disjoint-p b (+ b 64))))
+            (ffi-free-buf b 96)
+            (fx+ (if (o/yes-p (o/msg body "clipsToBounds" 0)) 1 0)
+                 (fx+ (fx+ (if clear-1 2 0) (if clear-2 4 0))
+                      (fx+ (if (and (f64= content height) (f64< h height)) 8 0) (if (f64= (f64+ y h) height) 16 0)))))))))
+
+  ;; An owned 100 by 100 point view, added to parent unless that is 0.
+  (def- square ((parent int)) -> int !ffi
+    (let ((v (o/send-fp (o/alloc "UIView") (o/sel "initWithFrame:") 0.0 0.0 100.0 100.0 0))) (o/msg parent "addSubview:" v) v))
+
+  ;; A faded view moved x points right inside a hidden or clipping parent. Bit 1: the visibility walk sees it. Bit 2: UIKit's
+  ;; own conversion puts it inside the parent and the window.
+  (def visible ((hidden bool) (alpha f64) (clip bool) (x f64)) -> i64 !ffi
+    (let* ((w (square 0)) (p (square w)) (f (square p)) (b (ffi-alloc-buf 128)))
+      (o/msg p "setHidden:" (if hidden 1 0))
+      (o/send-fp f (o/sel "setAlpha:") alpha 0.0 0.0 0.0 0)
+      (o/msg p "setClipsToBounds:" (if clip 1 0))
+      (if clip (o/send-fp p (o/sel "setFrame:") -10.0 0.0 80.0 100.0 0) 0)
+      ;; The CGAffineTransform of a translation, at 0.
+      (ffi-write-f64 b 0 1.0) (ffi-write-f64 b 24 1.0) (ffi-write-f64 b 32 x)
+      (o/msg f "setTransform:" b)
+      (let ((r (fx+ (if (a/visible-p f w) 1 0) (if (inside-p f p w b) 2 0))))
+        (ffi-free-buf b 128) (o/release f) (o/release p) (o/release w)
+        r)))
+
+  ;; True if f, in the coordinates of w, shares area with the frame of p and with the bounds of w. b holds 128 bytes.
+  (def- inside-p ((f int) (p int) (w int) (b int)) -> bool !ffi
+    (let ((g (o/getter f "convertRect:toView:")))
+      (o/fetch (o/getter f "bounds") f b)
+      (ffi-write-ptr b 32 w)
+      (o/set-arg g 0 b)
+      (o/set-arg g 1 (+ b 32))
+      (o/fetch g f b)
+      (o/fetch (o/getter p "frame") p (+ b 32))
+      (o/fetch (o/getter w "bounds") w (+ b 64))
+      (overlap b 0)
+      (overlap b 8)
+      (and (not (disjoint-p b (+ b 64))) (f64> (ffi-read-f64 b 16) 0.0) (f64> (ffi-read-f64 b 24) 0.0))))
+
+  ;; Clips the rect at b to the one at b + 32 along the axis at offset at. The result is negative without an overlap.
+  (def- overlap ((b int) (at i64)) -> i64 !ffi
+    (let* ((p (ffi-read-f64 b at)) (q (ffi-read-f64 b (fx+ at 32))) (p-end (f64+ p (ffi-read-f64 b (fx+ at 16))))
+           (q-end (f64+ q (ffi-read-f64 b (fx+ at 48)))) (start (if (f64> p q) p q)))
+      (ffi-write-f64 b at start)
+      (ffi-write-f64 b (fx+ at 16) (f64- (if (f64> p-end q-end) q-end p-end) start))
+      0))
+
+  ;; Superview of a view.
+  (def- superview ((v int)) -> int !ffi (o/msg v "superview" 0))
+
+  ;; Shows, removes, shows again and clears the developer-error label: 15 if each step worked. A text-size change must
+  ;; not bring it back or fail.
+  (def hud ((c int)) -> i64 !ffi
+    (let* ((_1 (o/msg c "showDevErrorHud:" (o/nsstr "compile error 1"))) (h (o/retain (last-subview (o/msg c "view" 0))))
+           (label (o/yes-p (o/msg h "isKindOfClass:" (o/cls "UILabel")))) (_2 (o/msg h "removeFromSuperview" 0))
+           (removed (= (superview h) 0)) (_3 (o/msg c "showDevErrorHud:" (o/nsstr "compile error 2")))
+           (shown (= (superview h) (o/msg c "view" 0))) (_4 (o/msg c "clearDevErrorHud" 0)) (cleared (= (superview h) 0)))
+      (o/release h)
+      (o/msg-2 (o/msg (o/cls "NSNotificationCenter") "defaultCenter" 0) "postNotificationName:object:"
+        (ffi-read-ptr (s-size-category) 0) 0)
+      (fx+ (fx+ (if label 1 0) (if removed 2 0)) (fx+ (if shown 4 0) (if cleared 8 0))))))

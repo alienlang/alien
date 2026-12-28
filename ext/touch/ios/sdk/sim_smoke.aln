@@ -79,7 +79,9 @@
          (uikit-leaf-o (cat (Tools-out ctx) "/am_uikit_leaf_s_" tag ".o"))
          (nsv-o (cat (Tools-out ctx) "/am_native_service_" tag ".o"))
          (node-o (cat (Tools-out ctx) "/am_uikit_node_index_" tag ".o"))
-         (projection-o (cat (Tools-out ctx) "/sim_projection.o"))
+         (app-o (cat (Tools-out ctx) "/sdk_app_" tag ".o"))
+         (symbols-o (cat (Tools-out ctx) "/sdk_symbols_" tag ".o"))
+         (sim-symbols-o (cat (Tools-out ctx) "/sdk_sim_symbols.o"))
          (core-leaf-o (cat (Tools-out ctx) "/am_core_leaf_s_" tag ".o"))
          (aot-leaf-o (cat (Tools-out ctx) "/am_core_aot_leaf_s_" tag ".o"))
          (anim-leaf-o (cat (Tools-out ctx) "/am_anim_abi_" tag ".o"))
@@ -90,6 +92,7 @@
          (rl-leaf-o (cat (Tools-out ctx) "/am_core_reload_leaf_s_" tag ".o"))
          (delta-o (cat (Tools-out ctx) "/am_reload_leaf_s_" tag ".o"))
          (rec-o (cat (Tools-out ctx) "/am_ios_reconciler_" tag ".o"))
+         (host-o (cat (Tools-out ctx) "/AMUIKitHost_" tag ".o"))
          (comb-o (cat (Tools-out ctx) "/am_ios_reconciler_combined_" tag ".o"))
          (alien (if (sh/file-p "build/alien") "build/alien" (need "alien")))
          (as-prefix (list alien "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0" "-O2" "--verify-ir"))
@@ -97,11 +100,18 @@
                        (append as-prefix (list "--file" "ext/touch/core/am_native_service.als" "--out-obj" nsv-o)))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (append as-prefix (list "--file" "ext/touch/ios/am_uikit_node_index.als" "--out-obj" node-o)))))
+         ;; The app itself: the debug build runs the live checks before a smoke report.
+         (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
+                       (list alien "--no-macro-cache" "--lib" "--strict-types" "--strict-c-abi" "--caps" "ffi,try"
+                             "--target" "aarch64-apple-ios-sim" "--minos" "17.0" "--lib-dir" "lib" "-O2" "--file"
+                             (cat "ext/touch/ios/sdk/" (if release "app_main" "sim_projection") ".aln") "--out-obj" app-o))))
+         (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
+                       (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
+                             "-O2" "--file" "ext/touch/ios/sdk/sdk_symbols.als" "--out-obj" symbols-o))))
          (_ (if release nil
               (checked (timed-command (Tools-timeout-bin ctx) "60"
-                         (list alien "--no-macro-cache" "--lib" "--strict-types" "--strict-c-abi" "--caps" "ffi"
-                               "--target" "aarch64-apple-ios-sim" "--minos" "17.0" "--lib-dir" "lib"
-                               "--file" "ext/touch/ios/sdk/sim_projection.aln" "--out-obj" projection-o)))))
+                         (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
+                               "-O2" "--file" "ext/touch/ios/sdk/sdk_sim_symbols.als" "--out-obj" sim-symbols-o)))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
                              "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o))))
@@ -150,26 +160,30 @@
                                "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios")
                          (if release (list "-DALIEN_TOUCH_RELEASE") nil)
                          (list "-c" "ext/touch/ios/am_ios_reconciler.c" "-o" rec-o)))))
+         ;; The host calls hidden `_am_ios_s_*` leaves too, so it joins the reconciler before they are hidden.
+         (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
+                       (append (compiler-env ctx)
+                         (list (Tools-clang ctx) "-target" (Tools-target ctx) "-isysroot" (Tools-sdk ctx)
+                               "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-fobjc-arc" "-Iext/touch/core")
+                         (if release (list "-DALIEN_TOUCH_RELEASE") nil)
+                         (list "-c" "ext/touch/ios/AMUIKitHost.m" "-o" host-o)))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (list (Tools-xcrun ctx) "--sdk" "iphonesimulator" "ld" "-r" "-arch" "arm64"
-                             "-unexported_symbol" "_am_ios_s_*" "-o" comb-o rec-o leaf-o))))
+                             "-unexported_symbol" "_am_ios_s_*" "-o" comb-o rec-o host-o leaf-o))))
          (src (append (list "ext/touch/core/am_ambp_stream.c"
                             "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
                             "ext/touch/core/am_reconcile.c")
-                      (if release nil (list "ext/touch/core/am_reload.c" rl-leaf-o delta-o))
+                      (if release nil (list "ext/touch/core/am_reload.c" rl-leaf-o delta-o sim-symbols-o))
                       (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
                             core-leaf-o aot-leaf-o anim-leaf-o layout-leaf-o rec-leaf-o codec-leaf-o vm-leaf-o
-                            comb-o uikit-leaf-o nsv-o node-o
-                            "ext/touch/ios/AMUIKitHost.m"
-                            "ext/touch/ios/sdk/main.m"))))
+                            comb-o uikit-leaf-o nsv-o node-o app-o symbols-o))))
     (checked (timed-command (Tools-timeout-bin ctx) "180"
       (append (compiler-env ctx)
         (list (Tools-clang ctx) "-target" (Tools-target ctx) "-isysroot" (Tools-sdk ctx)
               "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-fobjc-arc" "-Iext/touch/core"
               "-framework" "UIKit" "-framework" "Foundation" "-framework" "QuartzCore" "-framework" "CoreGraphics"
-              "-o" bin)
-        src (if release (list "-DALIEN_TOUCH_RELEASE")
-              (list "-DALIEN_TOUCH_SIM_SMOKE" projection-o)))))))
+              "-Wl,-e,_am_touch_sdk_main" "-o" bin)
+        src (if release (list "-DALIEN_TOUCH_RELEASE") nil))))))
 
 ;; Stamp a unique app identity before signing; never modify checked-in plists.
 (def- sign-app ((ctx Tools) (dir str) (plist str) (executable str) (id str)) -> str (!exec !fs-ro)
@@ -297,15 +311,17 @@
     (uikit-build ctx release t)
     (let ((syms (checked (timed-command (Tools-timeout-bin ctx) "30"
                           (list (Tools-xcrun ctx) "nm" release)))))
-      (if (or (strings/contains syms "am_reload_") (strings/contains syms "hot_reload"))
-        (error "release executable contains hot-reload symbols") nil))
+      (if (or (strings/contains syms "am_reload_") (strings/contains syms "hot_reload")
+              (strings/contains syms "am_sim_") (strings/contains syms "am_uikit_projection")
+              (strings/contains syms "am_sdk_s_size_category") (strings/contains syms "DevErrorHud"))
+        (error "release executable contains hot-reload or development symbols") nil))
     (uikit-build ctx (cat uikit "/AlienTouch") nil)
     (checked (list "/bin/cp" fixture (cat uikit "/pulse_feed.ambc")))
     (swift-build ctx (cat swift "/PulseFeedApp"))
     (sign-app ctx uikit "ext/touch/ios/sdk/Info.plist" "AlienTouch" (cat id ".uikit"))
     (sign-app ctx swift "bench/touch/comparators/ios-swiftui/Info.plist" "PulseFeedApp" (cat id ".swiftui"))
     (guarded-live ctx udid id)
-    (print "[PASS] both first windows accepted scroll turns; release contains no hot-reload symbols")
+    (print "[PASS] both first windows accepted scroll turns; release contains no hot-reload or development symbols")
     0))
 
 ;; Select the isolated simulator smoke or the build-only SwiftUI measurement.

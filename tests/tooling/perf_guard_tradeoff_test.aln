@@ -1087,7 +1087,7 @@
         "ext/touch/core/am_codec_leaf_s.als" "ext/touch/core/am_native_service_val.h" "ext/touch/web/am_wasm_memory_s.als" "ext/touch/web/am_wasm_exports.c"
         "ext/touch/web/am_wasm_aot_exports.c" "ext/touch/web/am_wasm_exports_s.als" "ext/touch/android/am_jni_bridge.c" "ext/touch/android/am_jni_v2_prim.h"
         "ext/touch/android/am_android_leaf_s.aln" "ext/touch/ios/AMUIKitHost.m" "ext/touch/ios/AMUIKitHostChrome.h" "ext/touch/ios/am_ios_reconciler.c"
-        "ext/touch/ios/am_uikit_leaf_s.aln" "ext/touch/ios/sdk/main.m" "ext/db_mobile/core/adm_core.c" "ext/db_mobile/core/adm_core_s.aln" "ext/db_mobile/core/adm_codec_s.als"
+        "ext/touch/ios/am_uikit_leaf_s.aln" "ext/touch/ios/sdk/app_scene.aln" "ext/db_mobile/core/adm_core.c" "ext/db_mobile/core/adm_core_s.aln" "ext/db_mobile/core/adm_codec_s.als"
         "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "ext/db_mobile/core/adm_apple_hooks.m" "ext/db_mobile/android/adm_jni.c"
         "ext/db_mobile/android/adm_jni_shell_leaf_s.aln" "ext/ml/alien_ml_rt.c" "ext/ml/alien_ml_rt_lib.c" "ext/ml/alien_ml_dlpack.c" "ext/ml/alien_recsys_e2e.c" "ext/ml/rt_shm.h"
         "ext/ml/rt_dw_stream.c" "ext/ml/rt_metal_ops.m" "ext/ml/rt_vulkan_ops.c" "ext/ml/mock_libcuda.c" "ext/ml/mock_libcublas.c" "ext/ml/mock_libnccl.c"

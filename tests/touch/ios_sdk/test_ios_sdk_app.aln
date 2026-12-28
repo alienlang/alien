@@ -1,0 +1,287 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/ios_sdk/test_ios_sdk_app.aln -- Runs the shipped modules of the UIKit SDK app on Linux against uikit_double.aln.
+;;;
+;;; - Every case compares the whole trace of an app run: classes, launch, loading, timers, scroll offsets, report, leaks.
+;;; - Each mutant changes one shipped source and must change the trace of its case.
+;;; - The arm64 iOS objects are compiled, and linked when ld64.lld is installed. They never run here: a real UIKit, its
+;;;   timing and the arm64 calls need sim_smoke.aln on a Mac.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Return command output or raise with the diagnostic.
+(def- command ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) (at r 1) (error (cat (car argv) " failed: " (at r 1) (at r 2))))))
+
+;; One compile with a time limit.
+(def- alien ((args (list str))) -> str !exec (command (append (list "timeout" "120" "build/alien") args)))
+
+;; Flags of a hosted app object, and of the iOS builds.
+(def- app-flags () -> (list str) (list "--lib" "--strict-types" "--strict-c-abi" "--caps" "ffi,try" "--lib-dir" "lib" "-O2"))
+(def- ios-flags ((target str)) -> (list str) (list "--target" target "--minos" "17.0"))
+
+;; C names of the double's data symbols. `unused` is the one entry point that the other kind of run calls.
+(def- names ((unused str)) -> str
+  (cat "-Wl,--defsym=_dispatch_main_q=double_main_queue,--defsym=AM_SLAB_FEED=double_slab_feed,--defsym=AM_SLAB_COMPACT="
+       "double_slab_compact,--defsym=am_uikit_host_ops=double_get,--defsym=AM_SLAB_MAX=double_slab_max,--defsym=UIContentSizeCategoryDidChangeNotification="
+       "double_size_category,--defsym=" unused "=double_get"))
+
+;; Builds the objects that every run shares.
+(def- build-shared ((tmp str)) -> i64 !exec
+  (let ((leaf (lambda ((flags (list str)) (file str) (out str)) -> str
+                (alien (append (list "--alien-s" "--target" "x86-64-linux" "-O2") (append flags (list "--file" file "--out-obj" (cat tmp "/" out))))))))
+    (leaf (list "--allow-static-mut") "tests/touch/ios_sdk/double_data.als" "data.o")
+    (leaf (list "--allow-extern-c") "ext/touch/ios/sdk/sdk_symbols.als" "symbols.o")
+    (leaf (list "--allow-extern-c") "ext/touch/ios/sdk/sdk_sim_symbols.als" "sim-symbols.o")
+    (leaf (list "--allow-fp-simd" "--verify-ir") "ext/touch/ios/am_uikit_leaf_s.aln" "leaf.o")
+    (leaf (list "--verify-ir") "ext/touch/ios/am_uikit_node_index.als" "node.o")
+    (alien (list "--caps" "ffi,io" "--lib-dir" "lib" "-O2" "--file" "tests/touch/ios_sdk/uikit_double.aln" "--out-obj" (cat tmp "/double.o")))
+    0))
+
+;; Compiles an app root with its modules from sdk and links it with the double.
+(def- build-app ((cc str) (tmp str) (sdk str) (root str) (exe str)) -> str !exec
+  (let ((o (lambda ((n str)) -> str (cat tmp "/" n))) (probe (s/contains root "sdk_probe")))
+    (alien (append (app-flags) (list "--lib-dir" sdk "--file" root "--out-obj" (cat exe ".o"))))
+    (command (list "timeout" "60" cc (o "double.o") (o "data.o") (cat exe ".o") (o "symbols.o") (o "sim-symbols.o") (o "leaf.o") (o "node.o")
+                   (names (if probe "am_touch_sdk_main" "sdk_probe")) "-lpthread" "-lm" "-o" exe))
+    exe))
+
+;; Trace of a run. A run that crashes or hangs leaves its status in the trace.
+(def- trace ((exe str) (scenario str) (args str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "timeout" "30" "env" (cat "DOUBLE_CASE=" scenario) (cat "DOUBLE_ARGS= app " args " ") exe) "")))
+    (cat (at r 1) (if (= (at r 0) 0) "" (cat "status " (str (at r 0)) "\n")))))
+
+;; ---- Expected traces ----
+
+(def- lines ((xs (list str))) -> str (if (null xs) "" (cat (car xs) "\n" (lines (cdr xs)))))
+
+;; Class setup and launch.
+(def- launch () -> str
+  (lines (list "AMAppDelegate adopts UIApplicationDelegate" "AMSceneDelegate adopts UIWindowSceneDelegate"
+               "AMSceneDelegate scene:willConnectToSession:options: v@:@@@" "AMSceneDelegate window @@:" "AMSceneDelegate setWindow: v@:@"
+               "class AMAppDelegate : UIResponder" "class AMSceneDelegate : UIResponder" "UIApplicationMain 2 777 0 AMAppDelegate" "scene connects")))
+
+;; A run that loads something, with `load` for how that went, `body` for what follows, and its number of timers.
+(def- run-of ((slab i64) (load (list str)) (body (list str)) (timers i64)) -> str
+  (cat (launch) (lines (cons (cat "controller mask 0 slab " (str slab)) load))
+       (lines (list "root view controller set" "window key and visible")) (lines body)
+       (lines (list (cat "timers " (str timers)) "window property set" "window property replaced" "leaked 0" "exit 3 pools 0"))))
+
+;; The report on batches of 1 to 30 ms.
+(def- json () -> str
+  (cat "{\"bench\":\"synchronous-uikit-host-turn-microbench\",\"warmup\":32,\"runs\":30,\"turns_per_run\":100,"
+       "\"first_window_ready\":true,\"accepted_scroll_turns\":3000,\"p50_batch_ms\":15.000000,\"p95_batch_ms\":29.000000,"
+       "\"p99_batch_ms\":30.000000}"))
+(def- report () -> (list str) (list (json) (cat "log: " (json))))
+(def- written () -> (list str)
+  (append (report) (list "write /sandbox/Documents/sim-smoke.json atomically 1 encoding 4: 222 bytes")))
+(def- counter () -> (list str) (list "load /app/counter.ambc"))
+(def- not-ready () -> (list str) (list "log: AlienTouch smoke: no committed, scrollable first window"))
+(def- no-turns () -> (list str) (list "log: AlienTouch smoke: no committed scroll turns in the first window"))
+
+;; What each simulator hook must return, and what it must ask of the host. See sdk_probe.aln. body and reset are the results
+;; that differ on a faulty host.
+(def- probe-trace ((body str) (reset str)) -> str
+  (lines (list "log: visible (3 2 2 2 3 0 0 3)" "log: offset 12.5" "log: views (0 0 0)" "log: subviews of the root 2"
+               "window 1: 42 0 7 23 640 0 384 1 1 0 2 0 4294967293 4294967295 0 4 5 0" "log: window 0"
+               "present screen 2 root 1 kind 2 title 0 depth 1 epoch 1" "present screen 2 root 1 kind 3 title 0 depth 1 epoch 1"
+               (cat "log: body " body) "hud compile error 1" "hud compile error 2" "post UIContentSizeCategoryDidChange" "log: hud 15"
+               (cat "log: reset " reset) "log: AlienTouch probe failed: traps are logged" "probe 0" "pools 0")))
+
+;; A plain launch where no loaded image refers to either protocol. On iOS none refers to UIApplicationDelegate.
+(def- unknown-protocols () -> str
+  (cat (lines (list "protocol UIApplicationDelegate registered" "AMAppDelegate adopts UIApplicationDelegate"
+                    "protocol UIWindowSceneDelegate registered"))
+       (s/replace-all (run-of 2 (counter) nil 0) "AMAppDelegate adopts UIApplicationDelegate\n" "")))
+
+;; The controller's class was left out of the link: an error in the log, and no window.
+(def- no-host-class () -> str
+  (cat (launch) (lines (list "log: AlienTouch scene failed: class AMUIKitViewController is not linked into the app" "timers 0"
+                             "window property missing" "window property replaced" "leaked 0" "exit 3 pools 0"))))
+
+;; A run: name, app root, scenario, process arguments and expected trace.
+(struct Case (name str) (root str) (scenario str) (args str) (want str))
+
+(def- cases () -> (list Case)
+  (list
+    (make-Case "feed" "app_main" "bundle-pulse_feed bundle-counter" "--bench-scroll" (run-of 1 (list "load /app/pulse_feed.ambc") (report) 3))
+    (make-Case "counter" "app_main" "bundle-counter" "--sim-smoke" (run-of 2 (counter) (written) 3))
+    (make-Case "plain launch" "app_main" "bundle-counter" "" (run-of 2 (counter) nil 0))
+    (make-Case "unknown protocols" "app_main" "bundle-counter no-protocol" "" (unknown-protocols))
+    (make-Case "no host class" "app_main" "bundle-counter no-host-class" "" (no-host-class))
+    (make-Case "no bundle" "app_main" "" "--bench-scroll" (run-of 3 (list "log: AlienTouch module load failed: -1") nil 0))
+    (make-Case "unreadable" "app_main" "bundle-counter unreadable" "--bench-scroll" (run-of 2 (list "log: AlienTouch module load failed: -1") nil 0))
+    (make-Case "bad bytecode" "app_main" "bundle-counter bad-bytecode" "--sim-smoke"
+      (run-of 2 (append (counter) (list "log: AlienTouch module load failed: -7")) nil 0))
+    (make-Case "hidden" "app_main" "bundle-counter hidden" "--bench-scroll" (run-of 2 (counter) (not-ready) 50))
+    (make-Case "other window" "app_main" "bundle-counter other-window" "--bench-scroll" (run-of 2 (counter) (not-ready) 50))
+    (make-Case "no frames" "app_main" "bundle-counter no-frames" "--bench-scroll" (run-of 2 (counter) (no-turns) 3))
+    (make-Case "new epoch" "app_main" "bundle-counter new-epoch" "--bench-scroll" (run-of 2 (counter) (no-turns) 3))
+    (make-Case "detached late" "app_main" "bundle-counter late-detach" "--bench-scroll" (run-of 2 (counter) (no-turns) 3))
+    (make-Case "hidden late" "app_main" "bundle-counter late-hide" "--bench-scroll" (run-of 2 (counter) (no-turns) 3))
+    (make-Case "write fails" "app_main" "bundle-counter write-fails" "--sim-smoke"
+      (run-of 2 (counter) (append (written) (list "log: AlienTouch smoke report: 100%% full")) 3))
+    (make-Case "embedded module" "app_aot" "bundle-pulse_feed" "--sim-smoke" (run-of 1 (list "register AOT module 4660") (written) 3))
+    (make-Case "bad module" "app_aot" "bad-aot" "--sim-smoke"
+      (run-of 1 (list "register AOT module 4660" "log: AlienTouch module load failed: -5") nil 0))
+    (make-Case "failed check" "sim_projection" "bundle-counter" "--sim-smoke"
+      (run-of 2 (counter) (list "controller mask 0 slab 2" "log: UIKit projection check failed at stage 2 (node registry and ARC)") 3))
+    (make-Case "no check asked" "sim_projection" "bundle-counter" "--bench-scroll" (run-of 2 (counter) (report) 3))
+    (make-Case "views replaced" "app_reset" "bundle-counter" "--sim-smoke" (run-of 2 (counter) (cons "list replaced" (written)) 3))
+    (make-Case "hooks" "sdk_probe" "probe" "" (probe-trace "(31 7)" "(1 0 -1.0)"))
+    (make-Case "hooks on a faulty host" "sdk_probe" "probe faulty" "" (probe-trace "(27 3)" "(0 0 -1.0)"))))
+
+;; Path of a root in the sources at sdk.
+(def- root-file ((sdk str) (root str)) -> str
+  (cat (if (or (equal root "sdk_probe") (equal root "app_reset")) "tests/touch/ios_sdk" sdk) "/" root ".aln"))
+
+;; Runs the cases and returns the number that differ.
+(def- run-cases ((tmp str) (cs (list Case)) (failed i64)) -> i64 (!exec !io)
+  (if (null cs) failed
+    (let* ((c (car cs)) (got (trace (cat tmp "/" (Case-root c)) (Case-scenario c) (Case-args c))) (ok (equal got (Case-want c))))
+      (print (if ok (cat "[OK] " (Case-name c)) (cat "[FAIL] " (Case-name c) "\n--- got\n" got "--- want\n" (Case-want c))))
+      (run-cases tmp (cdr cs) (if ok failed (+ failed 1))))))
+
+;; ---- Mutants ----
+
+;; Case, file, old text and new text.
+(def- mutants () -> (list (vec str))
+  (list
+    (vec "feed" "app_scene.aln" "(def- warmup () -> i64 32)" "(def- warmup () -> i64 33)")
+    (vec "feed" "app_scene.aln" "(fx+ (mod i (turns-per-run)) 1)" "(mod i (turns-per-run))")
+    (vec "feed" "app_scene.aln" "(ms 14)" "(ms 15)")
+    (vec "feed" "app_scene.aln" "(s-sort-samples samples (runs))" "(s-sort-samples samples 2)")
+    (vec "feed" "app_scene.aln" "(ffi-read-f64 b 40)" "(ffi-read-f64 b 32)")
+    (vec "feed" "app_scene.aln" "(o/release controller)" "0")
+    (vec "feed" "app_scene.aln" "(o/release window)" "(progn (o/release window) (o/release window))")
+    (vec "feed" "app_scene.aln" "      (o/release self)\n" "")
+    (vec "feed" "app_scene.aln" "(ffi-write-ptr ctx 0 (o/retain self))" "(ffi-write-ptr ctx 0 self)")
+    (vec "feed" "app_scene.aln" "(o/pool-pop pool) rc" "rc")
+    (vec "feed" "app_scene.aln" "(c-time 0 100000000)" "(c-time 0 1000000000)")
+    (vec "feed" "app_scene.aln" "\"isKeyWindow\"" "\"isHidden\"")
+    (vec "feed" "objc_rt.aln" "(c-sel name) v 1)" "(c-sel name) v 0)")
+    (vec "feed" "objc_rt.aln" "(not (= (mod r 256) 0))" "(not (= r 0))")
+    (vec "unknown protocols" "objc_rt.aln" "(c-alloc-protocol name)" "0")
+    (vec "unknown protocols" "objc_rt.aln" "(c-register-protocol p)" "nil")
+    (vec "no host class" "objc_rt.aln" "(if (= c 0) (error " "(if (= c 1) (error ")
+    (vec "bad bytecode" "objc_rt.aln" "(if (>= low 2147483648) (- low 4294967296) low)" "low")
+    (vec "bad bytecode" "app_scene.aln" "(o/i32-of (o/msg controller \"loadBytecodeData:\" data))" "(o/msg controller \"loadBytecodeData:\" data)")
+    (vec "counter" "app_scene.aln" "(not (= path 0)) 1" "(not (= path 0)) 2")
+    (vec "counter" "app_scene.aln" "path 1 4 e" "path 0 4 e")
+    (vec "write fails" "objc_rt.aln" "(escape s (fx+ i 1) i " "(escape s (fx+ i 1) (fx+ i 1) ")
+    (vec "hidden" "app_scene.aln" "(if (o/yes-p (o/msg v \"isHidden\" 0)) 1 0)" "0")
+    (vec "hidden" "app_scene.aln" "(retry self (fx- left 1) h)" "(retry self (fx- left 2) h)")
+    (vec "other window" "app_scene.aln" "(= (o/msg view \"window\" 0) window) (visible-p" "(visible-p")
+    (vec "no frames" "app_scene.aln" "(<= end start)" "(< end start)")
+    (vec "new epoch" "app_scene.aln" "(not (= (c-view-epoch host) epoch))" "nil")
+    (vec "detached late" "app_scene.aln" "(<= end start) (not (= (o/msg view \"window\" 0) window))" "(<= end start)")
+    (vec "hidden late" "app_scene.aln" "\n             (not (visible-p view window)))" ")")
+    (vec "embedded module" "app_scene.aln" "(not (= feed 0))) 0)" "(not (= feed 0))) 1)")
+    (vec "failed check" "app_scene.aln" "(not (= (call-c-fn (c-fn () -> i32) check) 0))" "nil")
+    (vec "views replaced" "app_scene.aln" "(scroller (o/msg controller \"primaryScrollView\" 0) (Scroller-block s))" "s")
+    (vec "hooks" "sim_host.aln" "(op c 14)" "(op c 13)")
+    (vec "hooks" "sim_host.aln" "(ffi-write-i32 w 60 jump)" "(ffi-write-i32 w 56 jump)")
+    (vec "hooks" "sim_host.aln" "(ffi-write-f64 b 32 x)" "(ffi-write-f64 b 40 x)")
+    (vec "hooks on a faulty host" "sim_host.aln" "(and reset (= left 0) " "(and reset ")
+    (vec "hooks on a faulty host" "sim_host.aln" "(if clear-2 4 0)" "4")
+    (vec "hooks" "app_scene.aln" "(if clip 2 0)" "0")))
+
+;; The case of a name.
+(def- case-named ((name str) (cs (list Case))) -> Case
+  (cond ((null cs) (error (cat "no case " name))) ((equal (Case-name (car cs)) name) (car cs)) (t (case-named name (cdr cs)))))
+
+;; Builds the changed source in a copy of the sdk folder; t if the trace of the case changed too.
+(def- killed ((cc str) (tmp str) (m (vec str))) -> bool (!exec !fs !fs-ro !try)
+  (let* ((dir (cat tmp "/mutant")) (c (case-named (at m 0) (cases))) (file (cat dir "/" (at m 1))))
+    (command (list "rm" "-rf" dir))
+    (command (list "cp" "-R" "ext/touch/ios/sdk" dir))
+    (let ((old (read-file file)))
+      (if (not (s/contains old (at m 2))) (error (cat "mutant text not found in " (at m 1) ": " (at m 2))) nil)
+      (sh/write-atomic file (s/replace-all old (at m 2) (at m 3)) 420))
+    (build-app cc tmp dir (root-file dir (Case-root c)) (cat tmp "/mutant-app"))
+    (not (equal (trace (cat tmp "/mutant-app") (Case-scenario c) (Case-args c)) (Case-want c)))))
+
+;; Returns the number of mutants that live.
+(def- run-mutants ((cc str) (tmp str) (ms (list (vec str))) (alive i64)) -> i64 (!exec !fs !fs-ro !io !try)
+  (if (null ms) alive
+    (let* ((m (car ms)) (dead (killed cc tmp m)))
+      (if dead nil (print (cat "[FAIL] mutant survives case " (at m 0) ": " (at m 2) " -> " (at m 3))))
+      (run-mutants cc tmp (cdr ms) (if dead alive (+ alive 1))))))
+
+;; ---- What the port assumes about the C host ----
+
+;; True if the names occur in this order in the text.
+(def- in-order ((text str) (names (list str))) -> bool
+  (or (null names)
+      (let ((i (s/index-of text (car names)))) (and (not (null i)) (>= i 0) (in-order (sub text i (len text)) (cdr names))))))
+
+;; The first n words of a text; everything but letters, digits and _ separates words.
+(def- words ((text str) (at i64) (from i64) (n i64)) -> (list str)
+  (let* ((c (if (< at (len text)) (byte text at) 32))
+         (in (or (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 90)) (= c 95) (and (>= c 97) (<= c 122)))))
+    (cond ((or (= n 0) (> at (len text))) nil) (in (words text (+ at 1) from n)) ((= at from) (words text (+ at 1) (+ at 1) n))
+          (t (cons (sub text from at) (words text (+ at 1) (+ at 1) (- n 1)))))))
+
+;; True if the text goes on with these words at its first mention of the first one.
+(def- goes-on ((text str) (want (list str))) -> bool
+  (let ((i (s/index-of text (car want)))) (and (not (null i)) (>= i 0) (equal (words (sub text i (+ i 200)) 0 0 (len want)) want))))
+
+;; sim_host.aln reads the host's operations by slot number from byte 592: 144 words of 4 bytes, a pointer and a padded word come
+;; first. UIKit finds the scene delegate by its name.
+(def- pins () -> i64 (!fs-ro !io)
+  (let* ((c (read-file "ext/touch/ios/am_ios_reconciler.c")) (h (read-file "ext/touch/ios/am_ios_reconciler.h")) (at-host (s/index-of c "struct AmIosHost"))
+         (ok (and (goes-on c (list "W_COUNT" "144")) (not (null at-host))
+                  (goes-on (sub c at-host (len c)) (list "struct" "AmIosHost" "_Alignas" "8" "uint32_t" "w" "W_COUNT" "AmApp" "app" "uint32_t" "profile" "AMUIKitOps" "ops"))
+                  (in-order h (list "reset_all" "create_view" "destroy_view" "set_root" "insert_child" "remove_child" "move_child" "set_frame"
+                                    "set_prop_i32" "set_prop_str" "unset_prop" "bind_tap" "measure_text" "bind_event" "present_stack"
+                                    "list_window" "scroll_to" "AMUIKitOps"))
+                  (s/contains (read-file "ext/touch/ios/sdk/Info.plist") "<string>AMSceneDelegate</string>"))))
+    (print (if ok "[OK] host table, struct and Info.plist pins" "[FAIL] host table, struct or Info.plist changed"))
+    (if ok 0 1)))
+
+;; ---- iOS objects ----
+
+;; Compiles the three app roots for a target and links each one at its own entry point.
+(def- ios-objects ((tmp str) (target str) (platform str) (ld (? str))) -> i64 (!exec !io)
+  (let ((out (lambda ((n str)) -> str (cat tmp "/" n "-" target))))
+    (alien (append (list "--alien-s" "--hidden" "--allow-extern-c" "-O2") (append (ios-flags target) (list "--file" "ext/touch/ios/sdk/sdk_symbols.als" "--out-obj" (out "symbols.o")))))
+    (alien (append (list "--alien-s" "--hidden" "--allow-extern-c" "-O2") (append (ios-flags target) (list "--file" "ext/touch/ios/sdk/sdk_sim_symbols.als" "--out-obj" (out "sim-symbols.o")))))
+    (let ((one (lambda ((root str)) -> str
+                 (alien (append (app-flags) (append (ios-flags target) (list "--file" (cat "ext/touch/ios/sdk/" root ".aln") "--out-obj" (out root)))))
+                 (if (null ld) ""
+                   (command (append (list "timeout" "60" ld "-arch" "arm64" "-platform_version" platform "17.0" "17.0" "-undefined" "dynamic_lookup"
+                                          "-dead_strip" "-e" "_am_touch_sdk_main" "-o" (cat (out root) ".app") (out root) (out "symbols.o"))
+                                    (if (equal root "sim_projection") (list (out "sim-symbols.o")) nil)))))))
+      (one "app_main") (one "app_aot") (one "sim_projection"))
+    (print (cat "[OK] " target " objects" (if (null ld) "" " and entry point link")))
+    (if (null ld) 0 (from-library ld tmp target platform (out "app_main") (out "symbols.o")))))
+
+;; Links the app against a static library with a stand-in for AMUIKitHost.m. The linker must take the file in.
+(def- from-library ((ld str) (tmp str) (target str) (platform str) (app str) (symbols str)) -> i64 (!exec !io)
+  (let ((ar (sh/which "llvm-ar")) (member (cat tmp "/AMUIKitHost.o")) (lib (cat tmp "/host-" target ".a")))
+    (if (null ar) (progn (print "[SKIP] iOS static library link: llvm-ar not found") 0)
+      (let ((_o (alien (append (list "--alien-s" "-O2") (append (ios-flags target) (list "--file" "tests/touch/ios_sdk/host_member.als" "--out-obj" member)))))
+            (_a (command (list "timeout" "60" ar "rcs" lib member))))
+        (if (s/contains (command (list "timeout" "60" ld "-arch" "arm64" "-platform_version" platform "17.0" "17.0" "-undefined" "dynamic_lookup" "-why_load"
+                                       "-e" "_am_touch_sdk_main" "-o" (cat app "-lib.app") app symbols lib)) "AMUIKitHost.o")
+          (progn (print (cat "[OK] " target " link takes the host from a static library")) 0)
+          (error "the static library link leaves the UIKit host out"))))))
+
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((cc (or (sh/which "clang") (sh/which "gcc"))) (ld (sh/which "ld64.lld")))
+    (if (null cc) (progn (print "[SKIP] iOS SDK app double: clang or gcc not found") 0)
+      (sh/with-temp-dir "ios-sdk-app"
+        (lambda ((tmp str)) -> i64
+          (build-shared tmp)
+          (let ((app (lambda ((root str)) -> str (build-app cc tmp "ext/touch/ios/sdk" (root-file "ext/touch/ios/sdk" root) (cat tmp "/" root)))))
+            (app "app_main") (app "app_aot") (app "sim_projection") (app "app_reset") (app "sdk_probe"))
+          (ios-objects tmp "aarch64-apple-ios" "ios" ld)
+          (ios-objects tmp "aarch64-apple-ios-sim" "ios-simulator" ld)
+          (if (null ld) (print "[SKIP] iOS entry point link: ld64.lld not found") nil)
+          (let ((failed (+ (pins) (+ (run-cases tmp (cases) 0) (run-mutants cc tmp (mutants) 0)))))
+            (print "[SKIP] live UIKit run: needs a Mac with Xcode (ext/touch/ios/sdk/sim_smoke.aln)")
+            (print (if (= failed 0)
+                     (cat "[PASS-WITH-SKIPS] test_ios_sdk_app (" (str (len (cases))) " runs, " (str (len (mutants))) " mutants killed)")
+                     (cat "[FAIL] test_ios_sdk_app: " (str failed))))
+            (if (= failed 0) 0 1)))))))

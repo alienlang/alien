@@ -1,6 +1,6 @@
 # AlienTouch UIKit SDK App
 
-This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKit widgets. It loads `pulse_feed.ambc` from the app bundle by default, falls back to `counter.ambc`, or registers `alien_touch_aot_vtable` when the target defines `ALIEN_TOUCH_EMBED_AOT`.
+This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKit widgets. It loads `pulse_feed.ambc` from the app bundle by default, falls back to `counter.ambc`, or registers an embedded AOT module when you build `app_aot.aln`. The app and scene delegates are Pure Alien: `app_scene.aln` creates their Objective-C classes at launch, so the app target has no Objective-C source of its own. It runs on arm64 devices and simulators only.
 
 ## Build in Xcode
 
@@ -12,7 +12,18 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
    ```
 
 2. Create an Objective-C iOS app target, remove the storyboard and generated app delegate, then add:
-   - `ext/touch/ios/sdk/main.m` and `Info.plist`
+   - `Info.plist`, and the app object from `ext/touch/ios/sdk/app_main.aln`:
+
+     ```sh
+     build/alien --lib --strict-types --strict-c-abi --caps ffi,try --target aarch64-apple-ios --minos 17.0 --lib-dir lib \
+       -O2 --file ext/touch/ios/sdk/app_main.aln --out-obj /tmp/sdk_app.o
+     build/alien --alien-s --hidden --allow-extern-c --target aarch64-apple-ios --minos 17.0 -O2 \
+       --file ext/touch/ios/sdk/sdk_symbols.als --out-obj /tmp/sdk_symbols.o
+     ```
+
+     Link both, and set Other Linker Flags to `-Wl,-e,_am_touch_sdk_main`, because an Alien library can't export
+     `main`. For an embedded AOT module, compile `app_aot.aln` instead and emit the module with the symbol prefix
+     `alien_touch_aot`.
    - `ext/touch/ios/AMUIKitHost.{h,m}`, `am_ios_reconciler.{h,c}`, and `am_ios_leaf_s.h`
    - `am_ios_leaf_s.o`, `am_core_leaf_s.o`, `am_core_aot_leaf_s.o`, `am_anim_abi.o` (from
      `ext/touch/core/am_anim_abi.als`, with `--allow-fp-simd` added to the flags below), `am_codec_leaf_s.o` (from
@@ -37,9 +48,7 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
    - one or both emitted `.ambc` files as Copy Bundle Resources
 3. Enable ARC, target iOS 17, and add `ext/touch/core` and `ext/touch/ios` to Header Search Paths.
 
-Alternatively, run `./ext/touch/ios/build_leaf_xcframework.aln` on macOS once to produce `ext/touch/ios/build/AlienTouchIosLeafS.xcframework` and `ext/touch/ios/build/AlienTouchCoreLeafS.xcframework`, then add `ext/touch` as a local Swift package and link its `AlienTouchUIKit` product instead of compiling the adapter and C sources in the app target. The package links `AlienTouchCoreLeafS` and `AlienTouchIosLeafS` transitively. When using the package, replace the relative `AMUIKitHost.h` include in `main.m` with `@import AlienTouchUIKit;`.
-Keep `main.m` in its original directory so `../am_ios_leaf_s.h` resolves. If you copy it into the app, add
-`ext/touch/ios` to Header Search Paths and change that include to `#include "am_ios_leaf_s.h"`.
+Alternatively, run `./ext/touch/ios/build_leaf_xcframework.aln` on macOS once to produce `ext/touch/ios/build/AlienTouchIosLeafS.xcframework` and `ext/touch/ios/build/AlienTouchCoreLeafS.xcframework`, then add `ext/touch` as a local Swift package and link its `AlienTouchUIKit` product instead of compiling the adapter and C sources in the app target. The package links `AlienTouchCoreLeafS` and `AlienTouchIosLeafS` transitively.
 Rebuild the XCFrameworks after changes to `am_ios_leaf_s.h` or any iOS or core leaf module.
 
 ## Simulator smoke and measurement
@@ -61,10 +70,14 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 \
   /tmp/SimSmoke.o -lpthread -lm -o /tmp/sim_smoke
 ```
 
-The runner builds and signs both list-only apps in a fresh output directory. The UIKit smoke links
-`sim_projection.aln`, which checks the actual UIKit registry, list windows, hit order, modal bodies,
+The runner builds and signs both list-only apps in a fresh output directory. The UIKit smoke builds
+`sim_projection.aln` in place of `app_main.aln`. It checks the actual UIKit registry, list windows, hit order, modal bodies,
 visibility and dev HUD before the smoke report can be written. It requires a key window and accepted scroll turns from each app before taking screenshots. Each run owns its bundle IDs and removes only its apps. It shuts down the selected simulator only if it successfully booted it. The bounded worker logs to `simulator.log` and can finish cleanup after the launcher receives a normal interrupt. A forced kill of the worker itself can still leave its apps installed or the simulator booted.
 
 UIKit `--bench-scroll` reports percentiles for synchronous batches of 100 offset requests (30 batches after 32 warmups), not frame times. `accepted_scroll_turns` counts committed frames during the requests. The SwiftUI smoke confirms observed scroll positions but does not time them. `cold` and `warm_module_cache` both recompile the SwiftUI source from scratch; only the SDK module cache is reused in the latter.
 
-The Linux `ALIEN_TOUCH_IOS_SHIM` build verifies Objective-C arm64 Mach-O parsing without claiming an Apple SDK link or Simulator run.
+Each measured turn reads the content size and bounds through `NSInvocation`, because an Alien call can't receive a struct.
+Times from builds that still had an Objective-C `main.m` are not comparable.
+
+`tests/touch/ios_sdk/test_ios_sdk_app.aln` runs the app modules on Linux against a double of the Objective-C runtime and
+UIKit. The Linux `ALIEN_TOUCH_IOS_SHIM` build verifies Objective-C arm64 Mach-O parsing without claiming an Apple SDK link or Simulator run.

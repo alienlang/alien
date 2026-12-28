@@ -1,49 +1,45 @@
-;;; Live UIKit projection scenarios, run before the simulator smoke report.
+;;; ext/touch/ios/sdk/sim_projection.aln -- Entry point of the simulator test build of the UIKit SDK app, and the live UIKit
+;;; checks that it runs before a smoke report. app_main.aln describes the link.
 (import touch.proto_ids :as p)
 
-(extern-c op "am_sim_op" ((index u32)) -> c-ptr)
-(extern-c reset-releases "am_sim_reset_releases" ((c c-ptr)) -> i32)
+(import objc_rt :as o)
+(import app_scene :as a)
+(import sim_host :as h)
+
 (extern-c index-key "am_uikit_s_node_index" ((buf c-ptr) (bytes i64) (cap i64) (stride i64) (key i64) (mode i64)) -> i64)
 (extern-c c-calloc "calloc" ((count u64) (width u64)) -> c-ptr)
 (extern-c c-free "free" ((buf c-ptr)) -> void)
-(extern-c offset-y "am_sim_offset" ((c c-ptr)) -> f64)
-(extern-c window "am_sim_window" ((c c-ptr) (first u32) (height i64) (base i64) (origin i64)
-                                 (restore i64) (jump u32) (incarnation u64)) -> i32)
-(extern-c view "am_sim_view" ((c c-ptr) (index i32)) -> c-ptr)
-(extern-c modal-body "am_sim_body" ((c c-ptr) (kind u32) (height f64)) -> i32)
-(extern-c visible "am_sim_visible" ((hidden bool) (alpha f64) (clip bool) (x f64)) -> i32)
-(extern-c hud "am_sim_hud" ((c c-ptr)) -> i32)
 
-;; Call the real host callback table; these slots are named by the operation they perform.
+;; Call the real host callback table; the numbers are the slots of AMUIKitOps.
 (def- create ((c int) (id i64) (kind i64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32 u32) -> i32) (op 0) c id kind))
+  (call-c-fn (c-fn (c-ptr u32 u32) -> i32) (h/op c 1) c id kind))
 (def- destroy ((c int) (id i64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32) -> i32) (op 1) c id))
+  (call-c-fn (c-fn (c-ptr u32) -> i32) (h/op c 2) c id))
 (def- root ((c int) (id i64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32) -> i32) (op 2) c id))
+  (call-c-fn (c-fn (c-ptr u32) -> i32) (h/op c 3) c id))
 (def- frame ((c int) (id i64) (w i64) (h i64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32 i32 i32 i32 i32) -> i32) (op 3) c id 0 0 w h))
+  (call-c-fn (c-fn (c-ptr u32 i32 i32 i32 i32) -> i32) (h/op c 7) c id 0 0 w h))
 (def- reset ((c int)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr) -> i32) (op 4) c))
+  (call-c-fn (c-fn (c-ptr) -> i32) (h/op c 0) c))
 (def- bind-scroll ((c int) (jump i64) (incarnation i64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32 u8 u32 u32 u64 u32 u32) -> i32) (op 5) c 1 (p/AM-EV-SCROLL) 0 1 incarnation 0 jump))
+  (call-c-fn (c-fn (c-ptr u32 u8 u32 u32 u64 u32 u32) -> i32) (h/op c 13) c 1 (p/AM-EV-SCROLL) 0 1 incarnation 0 jump))
 (def- scroll ((c int) (y i64) (jump i64) (incarnation i64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32 i64 u32 u64 bool) -> i32) (op 6) c 1 y jump incarnation nil))
+  (call-c-fn (c-fn (c-ptr u32 i64 u32 u64 bool) -> i32) (h/op c 16) c 1 y jump incarnation nil))
 (def- z-index ((c int) (z i64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32 u16 i32) -> i32) (op 7) c 2 (p/AM-PROP-Z-INDEX) z))
+  (call-c-fn (c-fn (c-ptr u32 u16 i32) -> i32) (h/op c 8) c 2 (p/AM-PROP-Z-INDEX) z))
 (def- unset-z ((c int)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32 u16) -> i32) (op 8) c 2 (p/AM-PROP-Z-INDEX)))
+  (call-c-fn (c-fn (c-ptr u32 u16) -> i32) (h/op c 10) c 2 (p/AM-PROP-Z-INDEX)))
 (def- child ((c int) (id i64) (index i64) (move bool)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) (op (if move 10 9)) c 1 id index))
+  (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) (h/op c (if move 6 4)) c 1 id index))
 
 ;; The low bit is the real visibility walk; bit 1 is the UIKit intersection reference.
 (def- check-visibility () -> bool !ffi
-  (and (= (fxand (visible nil 1.0 nil 0.0) 1) 1)
-       (= (fxand (visible t 1.0 nil 0.0) 1) 0)
-       (= (fxand (visible nil 0.0 nil 0.0) 1) 0)
-       (= (visible nil 1.0 t 79.875) 3)
-       (= (visible nil 1.0 t 80.0) 0)
-       (= (visible nil 1.0 t 80.125) 0)))
+  (and (= (fxand (h/visible nil 1.0 nil 0.0) 1) 1)
+       (= (fxand (h/visible t 1.0 nil 0.0) 1) 0)
+       (= (fxand (h/visible nil 0.0 nil 0.0) 1) 0)
+       (= (h/visible nil 1.0 t 79.875) 3)
+       (= (h/visible nil 1.0 t 80.0) 0)
+       (= (h/visible nil 1.0 t 80.125) 0)))
 
 ;; Discover collisions using the actual probe over a zeroed, 16-element key array.
 (def- colliders ((buf int) (key i64) (left i64) (ids (list i64))) -> (list i64) !ffi
@@ -81,7 +77,7 @@
                     (= (create c removed (p/AM-VIEW-BOX)) 0)
                     (= (create c (nth 8 ids) (p/AM-VIEW-SCROLL-VIEW)) 0)
                     (frame-ids c ids 0)
-                    (= (reset-releases c) 1)
+                    (= (h/reset-releases c) 1)
                     (= (frame c (car ids) 16 16) (p/AM-ERR-INVALID))
                     (= (create c (car ids) (p/AM-VIEW-BOX)) 0)
                     (= (reset c) 0))))))))
@@ -93,19 +89,19 @@
     (and (= (create c 1 (p/AM-VIEW-LAZY-LIST)) 0)
          (= (root c 1) 0)
          (= (frame c 1 3200 1600) 0)
-         (= (window c first height base origin y 0 1) 0) (f64= (offset-y c) 400.0)
-         (= (window c first height base origin (+ y 640) 0 1) 0) (f64= (offset-y c) 400.0)
-         (= (window c next-first height base next-origin (+ y 640) 0 1) 0) (f64= (offset-y c) 440.0)
+         (= (h/list-window c first height base origin y 0 1) 0) (f64= (h/offset-y c) 400.0)
+         (= (h/list-window c first height base origin (+ y 640) 0 1) 0) (f64= (h/offset-y c) 400.0)
+         (= (h/list-window c next-first height base next-origin (+ y 640) 0 1) 0) (f64= (h/offset-y c) 440.0)
          ;; BIND_EVENT can carry the new provenance before LIST_WINDOW does.
          (= (bind-scroll c 1 2) 0)
-         (= (window c next-first height base next-origin (+ y 1280) 1 2) 0) (f64= (offset-y c) 480.0)
+         (= (h/list-window c next-first height base next-origin (+ y 1280) 1 2) 0) (f64= (h/offset-y c) 480.0)
          (= (frame c 1 3200 0) 0)
-         (= (window c next-first height base next-origin (+ y 1280) 1 2) 0) (f64= (offset-y c) 0.0)
-         (= (window c next-first height (+ base 640) next-origin (+ y 1920) 2 3) 0) (f64= (offset-y c) 0.0)
-         (= (scroll c (+ y 1920) 2 3) 0) (f64= (offset-y c) 0.0)
+         (= (h/list-window c next-first height base next-origin (+ y 1280) 1 2) 0) (f64= (h/offset-y c) 0.0)
+         (= (h/list-window c next-first height (+ base 640) next-origin (+ y 1920) 2 3) 0) (f64= (h/offset-y c) 0.0)
+         (= (scroll c (+ y 1920) 2 3) 0) (f64= (h/offset-y c) 0.0)
          (= (frame c 1 3200 1600) 0)
-         (= (window c next-first height (+ base 640) next-origin (+ y 1920) 2 3) 0) (f64= (offset-y c) 480.0)
-         (= (window c next-first height base next-origin (+ y 1920) 2 3) 0) (f64= (offset-y c) 520.0))))
+         (= (h/list-window c next-first height (+ base 640) next-origin (+ y 1920) 2 3) 0) (f64= (h/offset-y c) 480.0)
+         (= (h/list-window c next-first height base next-origin (+ y 1920) 2 3) 0) (f64= (h/offset-y c) 520.0))))
 
 ;; Distinguish UIKit frontmost hit order from insertion order and z order.
 (def- check-order ((c int)) -> bool !ffi
@@ -117,18 +113,18 @@
        (= (create c 3 (p/AM-VIEW-BOX)) 0)
        (= (frame c 3 3200 1600) 0)
        (= (z-index c 4) 0) (= (child c 2 0 nil) 0) (= (child c 3 1 nil) 0)
-       (let ((a (view c 1)) (b (view c 0)))
+       (let ((a (h/view-at c 1)) (b (h/view-at c 0)))
          (and (not (= a 0)) (not (= b 0)) (not (= a b))
-              (= (view c -1) a)
-              (= (unset-z c) 0) (= (view c -1) b)
-              (= (child c 3 0 t) 0) (= (view c -1) a)
-              (= (z-index c -4) 0) (= (view c -1) b)))))
+              (= (h/view-at c -1) a)
+              (= (unset-z c) 0) (= (h/view-at c -1) b)
+              (= (child c 3 0 t) 0) (= (h/view-at c -1) a)
+              (= (z-index c -4) 0) (= (h/view-at c -1) b)))))
 
 ;; Sheets and alerts both expose clipped, scrollable content clear of both controls.
 (def- check-body ((c int) (kind i64)) -> bool !ffi
   (and (= (create c 1 (p/AM-VIEW-BOX)) 0)
        (= (frame c 1 6240 12800) 0)
-       (= (modal-body c kind 800.0) 31)
+       (= (h/modal-body c kind 800.0) 31)
        (= (reset c) 0)))
 
 ;; Return the first failure stage; a failed projection never publishes a smoke report.
@@ -140,7 +136,34 @@
     ((not (and (check-order c) (= (reset c) 0))) 4)
     ((not (check-body c (p/AM-PRES-SHEET))) 5)
     ((not (check-body c (p/AM-PRES-ALERT))) 6)
-    ((not (= (hud c) 15)) 7)
+    ((not (= (h/hud c) 15)) 7)
     (t 0)))
 
-(export-c "am_uikit_projection_run" run-projection ((ctx c-ptr)) -> i32 :on-error -1)
+;; What each stage of run-projection checks.
+(def- stage-name ((stage i64)) -> str
+  (case stage
+    ((1) "visibility") ((2) "node registry and ARC") ((3) "list scroll offsets") ((4) "sibling hit order") ((5) "sheet body")
+    ((6) "alert body") ((7) "developer-error HUD") (else "projection runner")))
+
+;; Runs the stages on a controller of its own. A failed stage is logged and stops the smoke run.
+(def- check-projection () -> i64 !ffi
+  (let* ((c (h/new-probe)) (stage (run-projection c)))
+    (o/release c)
+    (if (= stage 0) 0
+      (progn (o/log (cat "UIKit projection check failed at stage " (str stage) " (" (stage-name stage) ")")) stage))))
+
+;; The callbacks. A stage that traps has not passed.
+(def- on-smoke () -> i64 (!ffi !try)
+  (let ((passed (ffi-alloc-buf 8)))
+    (o/guarded "projection check" (lambda () -> i64 (progn (ffi-write-i64 passed 0 (if (= (check-projection) 0) 1 0)) 0)))
+    (let ((r (if (= (ffi-read-i64 passed 0) 1) 0 1))) (ffi-free-buf passed 8) r)))
+(def- hooks () -> a/Hooks !ffi (a/make-Hooks (ffi-callback on-tick ((ctx c-ptr)) -> void) (ffi-callback on-smoke () -> i32) 0))
+(def- on-tick ((ctx int)) -> i64 (!ffi !try) (a/tick ctx (hooks)))
+(def- on-scene ((self int) (cmd int) (scene int) (session int) (options int)) -> i64 (!ffi !try) (a/connect self scene (hooks)))
+
+;; Runs the app. UIKit does not return from this.
+(def- app-main ((argc i64) (argv int)) -> i64 !ffi
+  (a/run-app argc argv
+    (ffi-callback on-scene ((self c-ptr) (cmd c-ptr) (scene c-ptr) (session c-ptr) (options c-ptr)) -> void)))
+
+(export-c "am_touch_sdk_main" app-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

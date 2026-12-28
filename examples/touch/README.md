@@ -170,7 +170,7 @@ xcodebuild \
   CODE_SIGNING_ALLOWED=NO build
 ```
 
-For an embedded AOT app, add the emitted C file and define `ALIEN_TOUCH_EMBED_AOT`, with its exported vtable named `alien_touch_aot_vtable`. Add `--bench-scroll` to the scheme launch arguments to print the live 500-frame UIKit scroll sample.
+For an embedded AOT app, add the emitted C file, generated with the symbol prefix `alien_touch_aot`, and build `app_aot.aln` instead of `app_main.aln`. Add `--bench-scroll` to the scheme launch arguments to time 3,000 synchronous UIKit scroll turns and print the result.
 
 ## Build the Android SDK/NDK app
 

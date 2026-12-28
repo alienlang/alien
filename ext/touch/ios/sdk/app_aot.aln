@@ -1,0 +1,18 @@
+;;; ext/touch/ios/sdk/app_aot.aln -- Entry point of the UIKit SDK app with an embedded AOT module.
+;;; Emit the module with the symbol prefix alien_touch_aot. app_main.aln describes the link.
+
+(import app_scene :as a)
+
+(extern-c c-vtable "alien_touch_aot_get_vtable" () -> c-ptr)
+
+;; The callbacks and the module.
+(def- hooks () -> a/Hooks !ffi (a/make-Hooks (ffi-callback on-tick ((ctx c-ptr)) -> void) 0 (c-vtable)))
+(def- on-tick ((ctx int)) -> i64 (!ffi !try) (a/tick ctx (hooks)))
+(def- on-scene ((self int) (cmd int) (scene int) (session int) (options int)) -> i64 (!ffi !try) (a/connect self scene (hooks)))
+
+;; Runs the app. UIKit does not return from this.
+(def- app-main ((argc i64) (argv int)) -> i64 !ffi
+  (a/run-app argc argv
+    (ffi-callback on-scene ((self c-ptr) (cmd c-ptr) (scene c-ptr) (session c-ptr) (options c-ptr)) -> void)))
+
+(export-c "am_touch_sdk_main" app-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

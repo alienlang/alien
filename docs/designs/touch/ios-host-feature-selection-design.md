@@ -416,7 +416,7 @@ one. Package traits are the way to revisit this if the tools version rises.
 The SDK scaffold gets a config header from the CLI rather than an xcconfig, since
 the header is what importers see. Its smoke script drives Clang directly, so each
 run writes its config to a fresh directory for that configuration and passes it
-with `-I` and the required define. Its `main.m` calls `primaryScrollView`
+with `-I` and the required define. Its `app_scene.aln` calls `primaryScrollView`
 unconditionally, so the scroll benchmark gets gated with scrolling, or Counter
 won't compile. The scaffold loads bytecode by default, so trimming applies only
 to its embedded-AOT configuration, and the eligibility error catches the rest.

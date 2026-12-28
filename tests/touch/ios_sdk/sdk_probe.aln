@@ -1,0 +1,25 @@
+;;; tests/touch/ios_sdk/sdk_probe.aln -- Calls each simulator hook of sim_host.aln once, on the controller that
+;;; uikit_double.aln sets up, and logs what it returns.
+
+(import objc_rt :as o)
+(import app_scene :as a)
+(import sim_host :as h)
+
+;; One log line.
+(def- show ((name str) (x str)) -> i64 !ffi (o/log (cat name " " x)))
+
+;; Every hook. The scroll view of node 1 goes away with reset-releases, so that one is last.
+(def- run ((c int)) -> i64 (!ffi !try)
+  (let ((root (o/msg c "view" 0)))
+    (show "visible" (str (list (h/visible nil 1.0 nil 0.0) (h/visible t 1.0 nil 0.0) (h/visible nil 0.0 nil 0.0) (h/visible nil 0.01 nil 0.0)
+                               (h/visible nil 1.0 t 79.875) (h/visible nil 1.0 t 80.0) (h/visible nil 1.0 t -90.0) (h/visible nil 1.0 nil 99.5))))
+    (show "offset" (str (h/offset-y c)))
+    (show "views" (str (list (h/view-at c 0) (h/view-at c 1) (h/view-at c -1))))
+    (show "subviews of the root" (str (o/msg (o/msg root "subviews" 0) "count" 0)))
+    (show "window" (str (h/list-window c 7 4294967680 1 2 -3 4 5)))
+    (show "body" (str (list (h/modal-body c 2 800.0) (h/modal-body c 3 801.0))))
+    (show "hud" (str (h/hud c)))
+    (show "reset" (str (list (h/reset-releases c) (h/reset-releases c) (h/offset-y c))))
+    (o/guarded "probe" (lambda () -> i64 (error "traps are logged")))))
+
+(export-c "sdk_probe" run ((c c-ptr)) -> i32 :on-error -1)

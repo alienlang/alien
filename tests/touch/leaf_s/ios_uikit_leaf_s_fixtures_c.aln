@@ -2,7 +2,7 @@
 ;;; ios_uikit_leaf_s_fixtures.aln and ios_uikit_leaf_s_fixtures_b.aln stay where they are): exact transliterations
 ;;; of the removed ui_create switch, placeholder and bundled photo cache paths, standard native effects and the
 ;;; simulator scroll batches and visibility walk, with their differential checks against am_uikit_leaf_s.aln, the
-;;; host pins that tie those models to AMUIKitHost*.{m,h} and sdk/main.m, and the Wave 13T mutant tables.
+;;; host pins that tie those models to AMUIKitHost*.{m,h} and sdk/app_scene.aln, and the Wave 13T mutant tables.
 ;;; The definitions live by topic under uikit_fixtures_c/; this facade re-exports every name unchanged, so
 ;;; caller imports keep working exactly as they did.
 
@@ -71,7 +71,7 @@
 
   ;; Wave 13T host pins: the class table and pool pop the create model mirrors, the shared photo, suppression and
   ;; cache helpers, one standard-effects handler, leaf class and slot codes instead of class queries, the smoke
-  ;; sort, visibility step and scroll batch in sdk/main.m, and an owner check before every out-parameter write.
+  ;; sort, visibility step and scroll batch in sdk/app_scene.aln, and an owner check before every out-parameter write.
   (def uikit-w13t-pinned ((root str)) -> bool (!fs-ro)
     (wave13t/uikit-w13t-pinned root))
 
