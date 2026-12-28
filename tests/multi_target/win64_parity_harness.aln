@@ -4,7 +4,10 @@
 ;;;   (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
 ;;;     (h/suite-main "win64_x_parity" (cdr (sys-argv)) 520 (lambda ((env h/Env) (tools h/Tools)) -> (list i64) ...)))
 ;;; Its body returns the counts (pass fail skip). A body that checks nothing fails, and so does a skip when skips are not allowed.
-;;; win64_parity/win64_parity_harness_self_test.aln checks everything here.
+;;; A suite that starts its commands itself, for example many at once with sh/run-parallel, uses only the supervisor instead:
+;;;   (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+;;;     (h/guarded-main "win64_x_parity" 520 (h/own-server (h/find-tools)) (lambda ((g h/Guard)) -> i64 ...)))
+;;; See `guarded-main`. win64_parity/win64_parity_harness_self_test.aln checks everything here.
 ;;; Env: WIN64_RUN, ALIEN_WINE or WINE (runner, else wine or wine64 on PATH), WINESERVER (else the server beside the runner
 ;;; or on PATH; a given WINEPREFIX needs none. WARNING: it must be the server of that very runner. The harness cannot tell: another
 ;;; one finds no server of its own for the prefix and reports success while the real server still runs), WINEPREFIX (else a private one), WIN64_LINK (run as `$WIN64_LINK <obj> <exe>
@@ -30,6 +33,7 @@
           job-count compilers compile-all check-run check-compiled amd64-coff? amd64-exe? first-diff around same-bytes? same?
           tampered-ok tampering-refused? output references check-outputs link-all supervisor-script take-over parent-pid start-supervisor
           stop-wine-via-supervisor stop-wine supervised finish suite-main)
+  (export Guard make-guard guard-dir guard-prefix guard-mark guard-vars env-i tmpdir-fault own-server guard-script guarded guarded-main)
 
   ;; Exit code, output and errors of a command.
   (type Run (tuple i64 str str))
@@ -180,10 +184,11 @@
 
   ;; Shell functions about processes, which need /proc. `started` prints the start time and the session of process $1. `runs` is true while process
   ;; $1 with start time $2 runs, and sets $now to its parent. `guarded` is true while the supervisor of scratch directory $1 runs,
-  ;; whose number and start time are in the file `supervisor` there.
+  ;; whose number and start time are in the file `supervisor` there. Backquotes are here and in `place-functions` because bash 5.2 loses a signal
+  ;; for which it has a trap when that comes while it reads `$(`. `guard-script` uses both, with traps.
   (def- process-functions () -> str
-    (cat "started() { s=$(cat \"/proc/$1/stat\") || return 1; set -- ${s##*) }; echo \"${20} $4\"; } 2>/dev/null\n"
-         "runs() { s=$(cat \"/proc/$1/stat\") || return 1; set -- \"$2\" ${s##*) }; case $2 in [ZXx]) return 1 ;; esac; now=$3; [ \"${21}\" = \"$1\" ]; } 2>/dev/null\n"
+    (cat "started() { s=`cat \"/proc/$1/stat\"` || return 1; set -- ${s##*) }; echo \"${20} $4\"; } 2>/dev/null\n"
+         "runs() { s=`cat \"/proc/$1/stat\"` || return 1; set -- \"$2\" ${s##*) }; case $2 in [ZXx]) return 1 ;; esac; now=$3; [ \"${21}\" = \"$1\" ]; } 2>/dev/null\n"
          "guarded() { read -r guard since _ <\"$1/supervisor\" && runs \"$guard\" \"$since\"; } 2>/dev/null\n"))
 
   ;; Command that runs cmd with no input for at most secs seconds, and never past the end of the budget, with its output and
@@ -511,11 +516,14 @@
 
   ;; ---- Supervisor ----
 
+  ;; Shell function `server`, which gives the server of $prefix the option $1 and waits for at most 20 seconds.
+  (def- server-function () -> str "server() { WINEPREFIX=$prefix timeout -s KILL 20 \"$server\" \"$1\" </dev/null >/dev/null 2>&1; }\n")
+
   ;; Shell function `stop`. It stops the server of $prefix, waits until that has written its files, and removes the prefix. Only
   ;; `wineserver -w` tells whether the server is gone: -k also fails when none was running. If it is not gone, the prefix stays and
   ;; $why names it.
   (def- stop-function () -> str
-    (cat "server() { WINEPREFIX=$prefix timeout -s KILL 20 \"$server\" \"$1\" </dev/null >/dev/null 2>&1; }\n"
+    (cat (server-function)
          "stop() { why=; [ -n \"$prefix\" ] && [ -e \"$prefix\" ] || return 0; server -k; server -w; w=$?\n"
          "  [ $w -ne 0 ] || rm -rf -- \"$prefix\"; [ ! -e \"$prefix\" ] || why=\"kept Wine prefix $prefix: wineserver -w rc=$w\"; }\n"))
 
@@ -626,6 +634,223 @@
           (sh/rm-rf dir)
           st))))
 
+  ;; ---- Supervisor for a suite that starts its commands itself ----
+
+  ;; What such a suite owns: its scratch directory, its private Wine prefix or "", and its mark. The mark is the value of
+  ;; ALIEN_PARITY_MARK in the environment of the suite, so everything that the suite starts inherits it: 32 random hex digits, `:`, and
+  ;; the file that lists the sessions of the suite and of all guarded suites inside it. A suite inside another puts its own digits
+  ;; behind those of the outer one and a `-`, so both supervisors find what it starts.
+  (struct Guard (dir str) (prefix str) (mark str))
+
+  ;; The mark as a variable, for a command that gets a whole new environment.
+  (def guard-vars ((g Guard)) -> Vars (list (cons "ALIEN_PARITY_MARK" (guard-mark g))))
+
+  ;; NAME=value for each variable that has a value.
+  (def- settings ((vars Vars)) -> (list str)
+    (if (null vars) nil
+      (let ((v (cdr (car vars))) (more (settings (cdr vars)))) (if (null v) more (cons (cat (car (car vars)) "=" v) more)))))
+
+  ;; Command that runs cmd with only these variables and the mark. A process that drops the mark, as below a plain `env -i`, and also
+  ;; starts a session of its own, as with `setsid`, has nothing left that leads to the suite. Only a subreaper could find it, which a
+  ;; shell cannot be, so the supervisor neither ends it nor waits for it. Therefore never use a plain `env -i`: this keeps
+  ;; the mark. In a shell, write `env -i ALIEN_PARITY_MARK="$ALIEN_PARITY_MARK"`.
+  (def env-i ((g Guard) (vars Vars) (cmd (list str))) -> (list str)
+    (if (or (null cmd) (s/contains (car cmd) "=")) (error "win64_parity_harness: env -i needs a command whose name has no `=`")
+      (append (list "/usr/bin/env" "-i") (settings (append vars (guard-vars g))) cmd)))
+
+  ;; What is wrong with a value of TMPDIR, or "". A line feed is refused in the path as given and in what its links lead to.
+  (def tmpdir-fault ((tmp str)) -> str (!fs-ro !exec)
+    (let ((path (if (equal tmp "") "/tmp" tmp)))
+      (cond ((or (s/contains path "\n") (s/contains (absolute path) "\n")) "TMPDIR names a path with a line feed")
+        ((not (sh/dir-p path)) (cat "TMPDIR names " path ", which is not a directory"))
+        (t ""))))
+
+  ;; Wine server for `guarded-main`: that of the runner, or "" when there is none or when WINEPREFIX names a prefix. That prefix is then not ours,
+  ;; and the suite uses it. With a server, or when WINEPREFIX is not set, the suite gets a private prefix, see `guarded`.
+  (def own-server ((tools Tools)) -> str !exec
+    (if (and (equal (tools-no-runner tools) "") (equal (first-set (list "WINEPREFIX")) "")) (tools-server tools) ""))
+
+  ;; Shell functions that end a suite, given $dir, $prefix or "", $server or "", $mark, the first process $body of the suite with its
+  ;; start time $since, and in $keep why nothing may be removed, or "". `look` puts the numbers of what still runs into $found: processes with
+  ;; the mark, whatever session they are in, and those in the session of the suite or of a suite inside it, whatever environment
+  ;; they have. The kernel does not use the number of a session again while that has members. So a session is over when its number belongs to a
+  ;; process with another start time, or when two looks in a row found no member. After that nobody looks for it again. `over` says so in
+  ;; the list for a suite inside another, with the word `over` behind a copy of each of its lines. Else the outer supervisor, which looks
+  ;; much later, could take a foreign daemon that got the same number for a part of that suite.
+  ;; `end` sends signal $1 to all of them until two looks in a row find nothing, because one look can miss a process that is just starting, or
+  ;; fails after $2 looks. It sends SIGTERM only once to each, and none to a program or script named $3, whose name /proc/<n>/comm would
+  ;; cut after 15 bytes. Right before each signal it checks again that the number still belongs to such a process.
+  ;; `sweep` ends the suite and its commands, then its Wine server, then what came or stayed, at last with SIGKILL. Only when
+  ;; nothing runs any more does it remove the prefix and the directory, so no process outlives its files. When something cannot be
+  ;; ended, what it may still use stays, and `sweep` names it and fails. When nothing obeys, all of this takes at most 74 seconds, 3 + 20 +
+  ;; 20 + 1 + 10 + 20 for the lines with a limit below, and what 140 looks at /proc and the removal of the files take.
+  (def- sweep-functions () -> str
+    (cat (process-functions) (server-function) "chain=${mark%%:*} list=${mark#*:} idle= gone=\n"
+         "over() { [ \"$list\" = \"$dir/sessions\" ] || { q=$(sed -n \"s/^$chain[-0-9a-f]* [0-9]* [0-9]*\\$/& over/p\" \"$list\") && [ -z \"$q\" ] || echo \"$q\" >>\"$list\"; }; } 2>/dev/null\n"
+         "look() { now= ids=' ' ended=$(sed -n \"s/^$chain-[-0-9a-f]*\\( [0-9]* [0-9]*\\) over\\$/\\1,/p\" \"$list\"); found=$(grep -lszE \"^ALIEN_PARITY_MARK=$chain[-:]\" /proc/[0-9]*/environ)\n"
+         "  while read -r c p s o; do case $o$c- in \"$chain\"-*) ;; *) continue ;; esac; case $s:$gone$ended in :* | *\" $p $s,\"*) continue ;; esac\n"
+         "    case $(started \"$p\") in '' | \"$s \"*) q=$(grep -lsE \"[)] [^ZXx] [0-9]+ [0-9]+ $p [^)]*\\$\" /proc/[0-9]*/stat) ;; *) q= ;; esac\n"
+         "    if [ -n \"$q\" ]; then found=\"$found $q\" ids=\"$ids$p \"; else now=\"$now $p $s,\"; case $idle in *\" $p $s,\"*) gone=\"$gone $p $s,\" ;; esac; fi; done <<END\n"
+         "$chain $body $since\n$(cat \"$list\")\nEND\n"
+         "  idle=$now; found=$(printf '%s\\n' $found | sed 's/[^0-9]//g' | sort -u); }\n"
+         "ours() { grep -qszE \"^ALIEN_PARITY_MARK=$chain[-:]\" \"/proc/$1/environ\" || { s=$(started \"$1\") && [ -n \"$s\" ] && case $ids in *\" ${s#* } \"*) ;; *) false ;; esac; }; }\n"
+         "named() { tr '\\0\\n' '\\n ' <\"/proc/$1/cmdline\" | head -n 2 | sed 's|.*/||' | grep -qxF -e \"$2\"; }\n"
+         "end() { n=0 none=0 sent=' '; while :; do none=$((none+1)) n=$((n+1)); look\n"
+         "  for q in $found; do [ -z \"$3\" ] || ! named \"$q\" \"$3\" || continue\n"
+         "    none=0; case $1$sent in TERM*\" $q \"*) ;; *) ! ours \"$q\" || { kill -s \"$1\" \"$q\"; sent=\"$sent$q \"; } ;; esac; done\n"
+         "  [ $none -lt 2 ] || return 0; [ $n -lt $2 ] || return 1; sleep 0.1; done; } 2>/dev/null\n"
+         "remove() { rm -rf -- \"$1\" || { chmod -R u+rwx -- \"$1\"; rm -rf -- \"$1\"; }; [ ! -e \"$1\" ] || { echo \"[FAIL] cannot remove $1\" >&3; return 1; }; } 3>&2 2>/dev/null\n"
+         "sweep() { w=0 bad=0; end TERM 30 \"${server##*/}\"; [ -z \"$server\" ] || [ ! -e \"$prefix\" ] || { server -k; server -w; w=$?; }\n"
+         "  end TERM 10; end KILL 100 || keep=\"still running: \"$found; [ -z \"$keep\" ] || { echo \"[FAIL] kept $dir${prefix:+ and $prefix}: $keep\" >&2; return 1; }; over\n"
+         "  [ $w -eq 0 ] || { server -w; w=$?; }\n"
+         "  if [ $w -ne 0 ]; then echo \"[FAIL] kept Wine prefix $prefix: wineserver -w rc=$w\" >&2; bad=1; elif [ -n \"$prefix\" ]; then remove \"$prefix\" || bad=1; fi\n"
+         "  remove \"$dir\" && return $bad; }\n"))
+
+  ;; Shell text that sets $fresh to a command that gives its command the default for SIGINT and SIGQUIT, or to nothing where `env` cannot. A shell
+  ;; ignores both in what it starts with `&`, and no shell can trap or reset a signal that it ignored from the start.
+  (def- fresh-signals () -> str "fresh='env --default-signal=INT,QUIT'; $fresh true 2>/dev/null || fresh=\n")
+
+  ;; Shell program with which the first process of a suite starts, with the arguments: file for its number and start time, the mark, and
+  ;; the words of the command. It notes both before the command can start anything, there and in the list of sessions, or runs nothing.
+  (def- body-script () -> str
+    (cat "b=\"$$ $(sed 's/.*) //' \"/proc/$$/stat\" | cut -d ' ' -f 20)\"; echo \"${2%%:*} $b\" >>\"${2#*:}\" && echo \"$b\" >\"$1\" || { echo '[FAIL] cannot note the number of the suite' >&2; exit 1; }\n"
+         "shift 2; exec \"$@\"\n"))
+
+  ;; Shell program that runs a command as a supervised suite, with the arguments: process that waits for this program, its start
+  ;; time and its parent, seconds that the command may take, Wine server or "", mark, scratch directory and private Wine prefix or "", which
+  ;; must both not exist, `body-script`, and the words of the command. The command gets a session of its own, no input, the mark, the
+  ;; directory as TMPDIR, and the prefix and the server for Wine. The exit code is that of the command, 124 when the time was over, 128
+  ;; and the number of a signal that this program got, 143 when the waiting process or its parent is gone, or 1 for a command that
+  ;; passed but left something that could not be removed. Alien programs catch no signals and alien-run passes none on,
+  ;; so the program looks for both ten times a second. Its own traps only take a note, and nothing interrupts `sweep`. Until then no `$(`
+  ;; may run, see `process-functions`. `wait` comes after that, but dash and bash may give the number of the first process back as soon as it
+  ;; ends. That is why `look` compares start times and forgets a session that is over. What the files <directory>-out and <directory>-err hold, see `place-functions`, the waiting process
+  ;; prints. When that or its parent is gone, `leave` prints it on the error output, however early this ends. If that fails too, they stay.
+  (def guard-script () -> str
+    (cat "set +meuf\nsuite=$1 born=$2 parent=$3 secs=$4 server=$5 mark=$6 dir=$7 prefix=$8 begin=$9 body= since= stop= keep=; shift 9\n"
+         "trap 'stop=129' HUP; trap 'stop=130' INT; trap 'stop=131' QUIT; trap 'stop=143' TERM\n"
+         (sweep-functions) (fresh-signals) "caller=$parent\n" (place-functions)
+         "called() { runs \"$suite\" \"$born\" && [ \"$now\" = \"$parent\" ]; }\n"
+         "leave() { called || for f in \"$dir-out\" \"$dir-err\"; do [ ! -e \"$f\" ] || { cat -- \"$f\" >&$to 2>/dev/null && rm -f -- \"$f\"; }; done; exit \"$1\"; }\n"
+         "errors || exit 1; if one; then exec >&2; elif [ ! -e \"$fd/1\" ]; then exec >/dev/null; else open 1 || keep out || leave 1; exec >&5; fi; exec 5>&-; [ $to = 3 ] || exec 3>&-\n"
+         "called || leave 143\nmkdir -m 700 -- \"$dir\" || leave 1\n[ -z \"$prefix\" ] || mkdir -m 700 -- \"$prefix\" || { rmdir -- \"$dir\"; leave 1; }\n"
+         "echo \"$$ `started $$`\" >\"$dir/supervisor\"\n"
+         "if [ -z \"$stop\" ]; then\n"
+         "  { export ALIEN_PARITY_MARK=\"$mark\" TMPDIR=\"$dir\"; [ -z \"$prefix\" ] || export WINEPREFIX=\"$prefix\" WINEARCH=win64; [ -z \"$server\" ] || export WINESERVER=\"$server\"\n"
+         "    exec setsid $fresh /bin/sh -c \"$begin\" sh \"$dir/body\" \"$mark\" \"$@\" </dev/null 3>&-; } & body=$!\n"
+         "  until [ -s \"$dir/body\" ] || ! kill -s 0 \"$body\"; do sleep 0.02; done 2>/dev/null; { read -r _ since <\"$dir/body\"; } 2>/dev/null\nfi\n"
+         "end=`date +%s`; end=$((end + secs)); while [ -z \"$stop\" ] && runs \"$body\" \"$since\"; do\n"
+         "  if ! called; then stop=143; elif [ `date +%s` -ge $end ]; then stop=124; else sleep 0.1; fi; done\n"
+         "trap '' HUP INT QUIT TERM PIPE; [ \"$stop\" != 124 ] || echo \"[FAIL] out of time after $secs seconds\" >&2\n"
+         "sweep; swept=$?; if [ -n \"$stop\" ]; then status=$stop; else wait \"$body\"; status=$?; fi; [ $swept -eq 0 ] || [ $status -ne 0 ] || status=1\nleave $status\n"))
+
+  ;; Shell functions about the place where text of a suite belongs, given the process $suite that waits for the suite, its parent $caller, and
+  ;; $dir. alien-run collects what the suite writes in pipes and passes it on at the end, so all of it is lost when a signal ends alien-run, and
+  ;; alien-run waits as long as any process has such a pipe. Therefore that place is the output of alien-run itself when it started the
+  ;; suite, and $run is 1, or else that of $suite. $fd is its directory in /proc. `one` is true when its output and errors are the same open
+  ;; file, as after `2>&1`. `open` opens stream $1 of it again as descriptor 5. To open a pipe that nobody reads would wait forever, so it is
+  ;; opened for reading too at first. A regular file is opened to append, because a second place in it would overwrite text. `open` fails for a
+  ;; socket, for a file that this user may not open, and for one that `catch-up` would have to read but may not. Then `keep` opens the file
+  ;; <directory>-$1 instead, which `catch-up` prints at the end. `errors` gives this shell the place for errors, or that file. Only then $to is 3:
+  ;; the old error output stays open there, but no command of the suite may have it. A stream that is closed gets nothing.
+  (def- place-functions () -> str
+    (cat "fd=/proc/$suite/fd run= to=2; case `readlink \"/proc/$caller/exe\"` in */alien-run*) fd=/proc/$caller/fd run=1 ;; esac\n"
+         "at() { readlink \"$fd/$1\" && grep -E '^(pos|flags):' \"${fd}info/$1\"; }; one() { [ -e \"$fd/1\" ] && [ \"`at 1`\" = \"`at 2`\" ]; }\n"
+         "appends() { flags=`sed -n 's/^flags:[^0-9]*//p' \"${fd}info/$1\"`; [ $((flags & 02000)) -ne 0 ]; }\n"
+         "open() { if [ -p \"$fd/$1\" ] || [ -c \"$fd/$1\" ]; then command exec 5<>\"$fd/$1\" && command exec 5>>/proc/self/fd/5\n"
+         "  else [ -f \"$fd/$1\" ] && { [ -r \"$fd/$1\" ] || appends \"$1\"; } && command exec 5>>\"$fd/$1\"; fi; } 2>/dev/null\n"
+         "keep() { (umask 077; : >>\"$dir-$1\") && command exec 5>>\"$dir-$1\"; }\n"
+         "errors() { [ -e /proc/self/fd/2 ] || exec 2>/dev/null; [ -n \"$run\" ] || return 0; [ -e \"$fd/2\" ] || { exec 2>/dev/null; return 0; }\n"
+         "  if ! open 2; then exec 3>&2; if one; then keep out; else keep err; fi || return 1; to=3; fi; exec 2>&5; }\n"))
+
+  ;; Shell program that becomes the supervisor $1 of its parent, with the other arguments, in a session of its own, so that no
+  ;; signal for the group of the suite reaches it. It has the error output of the parent, but `proc-spawn` makes a pipe of its
+  ;; output. Nothing may hold that pipe, because the parent waits until it is closed, whatever process has it. So the supervisor at once
+  ;; gives itself and the suite the place above, and nothing is lost when a process in between is killed.
+  (def- guard-launcher () -> str
+    (cat "set +meuf\nscript=$1; shift; command -v setsid >/dev/null || { echo '[FAIL] setsid not found' >&2; exit 1; }\n"
+         (fresh-signals) "exec setsid $fresh /bin/sh -c \"$script\" sh \"$PPID\" \"$@\" </dev/null\n"))
+
+  ;; Sizes of the output and of the errors of alien-run, for `catch-up`, or "0" for what is no regular file or when alien-run did not start
+  ;; this process. `guarded` reads them before its suite can write anything.
+  (def- place-sizes ((caller str)) -> (list str) !exec
+    (s/split-ws (at (sh/exec-cmd (list "/bin/sh" "-c" (cat "suite=$PPID caller=$1 dir=\n" (place-functions) "for i in 1 2; do [ -n \"$run\" ] && [ -f \"$fd/$i\" ] && stat -L -c %s \"$fd/$i\" || echo 0; done") "sh" caller) "") 1)))
+
+  ;; Print what a supervised suite could not print for this process: the files <directory>-out and <directory>-err, or what the suite appended to a
+  ;; regular file that is the place above. This writes the same bytes to the same place once more, also through alien-run, and so whoever
+  ;; writes there next, such as the shell that opened the file, continues behind them. The own place of this process in a file is always
+  ;; right. That of alien-run stays where it was until alien-run ends, so there only what lies behind the size at the start of the suite is
+  ;; new, or a second suite in this process would print the text of the first again. When this process or alien-run was killed, that shell continues
+  ;; where they were, and needs `>>` to spare the text. It needs that too for two suites at once: without it, nobody can tell which of
+  ;; them wrote what. A file is removed only when its text is written. An output that is closed or broken changes no result.
+  (def- catch-up ((caller str) (dir str) (sizes (list str))) -> nil (!io !fs-ro !exec !try)
+    (let ((script (cat "suite=$PPID i=$1 dir=$2 caller=$3 start=$4\n" (place-functions) "case $i in 1) kept=$dir-out ;; *) kept=$dir-err ;; esac\n"
+                       "print() { if [ -e \"$kept\" ]; then cat -- \"$kept\"; return; fi; [ -f \"$fd/$i\" ] && [ -r \"$fd/$i\" ] || return; [ $i = 1 ] || ! one || return; ! appends $i || return\n"
+                       "  [ -n \"$run\" ] || start=$(sed -n 's/^pos:[^0-9]*//p' \"${fd}info/$i\"); tail -c \"+$((start + 1))\" \"$fd/$i\"; }\n"))
+          (out (cat dir "-out")))
+      (let ((text (at (sh/exec-cmd (list "/bin/sh" "-c" (cat script "print") "sh" "1" dir caller (nth 0 sizes)) "") 1)))
+        (if (and (or (equal text "") (eq (at (xa-try (lambda () -> bool (progn (write-stdout text) t))) 0) 'ok)) (sys-lstat out)) (sh/rm-rf out) nil))
+      (proc-wait (proc-spawn (list "/bin/sh" "-c" (cat "[ -e /proc/self/fd/2 ] || exit 0; exec 6>&2\n" script "print >&6 && [ -e \"$kept\" ] && rm -f -- \"$kept\"") "sh" "2" dir caller (nth 1 sizes))))
+      nil))
+
+  ;; True when text from byte i on has only bytes of chars.
+  (def- only? ((text str) (chars str) (i i64)) -> bool (or (fx>= i (len text)) (and (s/contains chars (bytes-byte (byte text i))) (only? text chars (fx+ i 1)))))
+
+  ;; Digits of a new mark, and the mark itself for this scratch directory. When this process belongs to a guarded suite whose list of
+  ;; sessions is still there, the new one is inside that.
+  (def- new-mark ((digits str) (dir str)) -> str (!fs-ro !exec)
+    (let* ((outer (sh/getenv-or "ALIEN_PARITY_MARK" "")) (i (s/index-of outer ":/")))
+      (if (and (fx>= i 32) (only? (sub outer 0 i) "0123456789abcdef-" 0) (sh/file-p (sub outer (fx+ i 1) (len outer)))) (cat (sub outer 0 i) "-" digits (sub outer i (len outer)))
+        (cat digits ":" dir "/sessions"))))
+
+  ;; Run the command that cmd gives for the new scratch directory, prefix and mark below `guard-script`, and return its exit code. The
+  ;; suite `name`, of letters, digits, `_`, `-` and `.`, gets secs seconds. With a server it always gets a private prefix, which replaces
+  ;; the WINEPREFIX of the caller. When server is "", it keeps a prefix that WINEPREFIX names, and gets a private one if there is none, because
+  ;; Wine would else use ~/.wine of the user. Without a server, signals end that of a private prefix, which has the mark. A
+  ;; bad name or TMPDIR gives 1 before anything is made. The name of the directory holds the last digits of the mark, so this process knows
+  ;; it too: when the supervisor was killed, the directory is still there. This process then does the work of the supervisor and returns 1. If
+  ;; it cannot tell which session the suite had, a process without the mark may still run there, so it keeps the directory.
+  (def guarded ((name str) (secs i64) (server str) (cmd (fn (Guard) (list str)))) -> i64 (!io !fs-ro !exec !try)
+    (let* ((caller (parent-pid)) (tmp (first-set (list "TMPDIR"))) (fault (tmpdir-fault tmp))
+           (good (and (not (equal name "")) (not (s/contains name "..")) (only? name "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-." 0)))
+           (why (cond ((not good) "the name of a suite has only letters, digits, `_`, `-` and single `.`") ((not (equal fault "")) fault) ((equal caller "") "the supervisor needs /proc")
+                  ((orphaned? caller) "alien-run ended before the suite started") ((not (or (equal server "") (sh/exec-p server))) (cat server " is not a program")) (t ""))))
+      (if (not (equal why "")) (progn (print-err (cat "[FAIL] " (if good name "guarded") ": " why)) 1)
+        (let* ((digits (sh/rand-hex 16)) (dir (cat (absolute (if (equal tmp "") "/tmp" tmp)) "/alien-" name "." digits)) (mark (new-mark digits dir))
+               (prefix (if (and (equal server "") (not (equal (first-set (list "WINEPREFIX")) ""))) "" (cat dir "-wine"))) (sizes (place-sizes caller))
+               (rc (proc-wait (proc-spawn (append (list "/bin/sh" "-c" (guard-launcher) "sh" (guard-script) (start-time) caller (str secs) server mark dir prefix (body-script)) (cmd (make-guard dir prefix mark)))))))
+          (if (null (sys-lstat dir)) (progn (catch-up caller dir sizes) rc)
+            (progn
+              (proc-wait (proc-spawn (list "/bin/sh" "-c" (cat "set +meuf; trap '' HUP INT QUIT TERM PIPE\nsuite=$PPID caller=$1 dir=$2 prefix=$3 server=$4 mark=$5 body= since= rest= keep=\n" (place-functions) "errors; exec >&2 3>&- 5>&-\n" (sweep-functions)
+                                                               "echo \"[FAIL] $6: the supervisor ended before its work was done\" >&2\n"
+                                                               "{ { read -r body since rest && [ -z \"$rest\" ] && ! read -r rest && [ -z \"$rest\" ] && [ -n \"$since\" ]; } <\"$dir/body\" && grep -qxF -e \"$chain $body $since\" \"$list\"; } 2>/dev/null ||\n"
+                                                               "  { since=; keep=\"its file body is missing or damaged, so a process without the mark may still use it\"; }\nsweep")
+                                       "sh" caller dir prefix server mark name)))
+              (catch-up caller dir sizes)
+              1))))))
+
+  ;; What this process owns when `guarded-main` started it as a suite, or nil. A program that the suite starts inherits
+  ;; ALIEN_PARITY_BODY, but its parent is not the supervisor.
+  (def- own-guard () -> (? Guard) (!fs-ro !exec !try)
+    (let* ((dir (sh/getenv-or "ALIEN_PARITY_BODY" "")) (words (if (equal dir "") nil (s/split-ws (sh/read-file-or (cat dir "/supervisor") "")))) (prefix (cat dir "-wine")))
+      (if (or (null words) (not (equal (car words) (parent-pid)))) nil
+        (make-guard dir (if (equal (sh/getenv-or "WINEPREFIX" "") prefix) prefix "") (sh/getenv-or "ALIEN_PARITY_MARK" "")))))
+
+  ;; Exit code of a suite that starts its commands itself. This starts the program again with the same arguments, now below
+  ;; `guarded`, and there calls body. So call it before anything else that has an effect. Whatever ends the suite, an exit, an error,
+  ;; a signal or the time limit, its commands and its Wine server end, and then its files go. The commands need nothing for
+  ;; that: shells, `timeout`, Wine and sh/run-parallel pass the mark on. Only `env -i` needs `env-i`. A command that starts a session of its
+  ;; own without the mark is not found, see there. A new directory of the body, as from sh/with-temp-dir, is inside the scratch
+  ;; directory, because that is its TMPDIR. To end everything can take 74 seconds more than secs when nothing obeys, so with 520 a suite
+  ;; stays below the 600 of run-mt-ci.aln. The prefix is new: run one Windows program before several at once, or each sets it up.
+  (def guarded-main ((name str) (secs i64) (server str) (body (fn (Guard) i64 (!io !fs !fs-ro !exec !actors !try)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let ((mine (own-guard)) (again (cons (cat "/proc/" (car (s/split-ws (sh/read-file-or "/proc/self/stat" "none"))) "/exe") (cdr (sys-argv)))))
+      (if (null mine)
+        (guarded name secs server (lambda ((g Guard)) -> (list str) (append (list "/usr/bin/env" (cat "ALIEN_PARITY_BODY=" (guard-dir g))) again)))
+        (funcall body mine))))
+
+  ;; ---- Suite ----
+
   ;; Print the counts; returns 0 when something passed or was skipped and nothing failed, or 1. A skip fails when strict is true.
   (def finish ((name str) (strict bool) (st (list i64))) -> i64 !io
     (let* ((skips (nth 2 st)) (forbidden (and strict (fx> skips 0))) (bad (or forbidden (fx> (nth 1 st) 0) (fx= (fx+ (nth 0 st) skips) 0))))
@@ -636,15 +861,16 @@
 
   ;; Counts of a suite that lacks a Windows tool, or "" for none. The harness knows that no Windows program ran, so it says so also
   ;; for a body that returned only its Linux checks, and counts a skip. When the body counted one, that may be this very skip or
-  ;; another, so the line is only a note.
-  (def- with-skip ((st (list i64)) (lacks str)) -> (list i64) !io
-    (cond ((equal lacks "") st)
-      ((fx= (nth 2 st) 0) (tally3-skip st "linking and running Windows programs" lacks))
-      (t (print (cat "  [NOTE] no Windows program ran: " lacks " not found")) st)))
+  ;; another, so the line is only a note. With a linker, only Wine is missing.
+  (def- with-skip ((st (list i64)) (tools Tools)) -> (list i64) !io
+    (let ((lacks (missing tools)))
+      (cond ((equal lacks "") st)
+        ((fx= (nth 2 st) 0) (tally3-skip st (if (equal (tools-no-linker tools) "") "running under Wine" "linking and running Windows programs") lacks))
+        (t (print (cat "  [NOTE] no Windows program ran: " lacks " not found")) st))))
 
   ;; Exit code of the suite `name`_test.aln with the given arguments. Its commands have budget seconds, which must be less than
   ;; the 600 that run-mt-ci.aln gives each suite, to leave time to stop Wine.
   (def suite-main ((name str) (args (list str)) (budget i64) (body (fn (Env Tools) (list i64) (!io !fs !fs-ro !exec !actors !try)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((caller (parent-pid)) (tools (find-tools)) (strict (strict? args)) (code (refuse name args caller tools strict)))
       (if (fx>= code 0) code
-        (finish name strict (with-skip (supervised caller name budget tools (lambda ((env Env)) -> (list i64) (funcall body env tools))) (missing tools)))))))
+        (finish name strict (with-skip (supervised caller name budget tools (lambda ((env Env)) -> (list i64) (funcall body env tools))) tools))))))
