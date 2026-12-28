@@ -1324,8 +1324,8 @@
                                       (sa-p (xa-obj-x64-sa-anchor-main main-ir0 (or tc-r15-p win64-p)))
                                       (t main-ir0))))
                     (exact-p (not uses-jit-p))
-                    (ir-refs (if uses-jit-p nil
-                               (xa-obj-x64-irs-rt-refs (cons entry-ir (cons cb-enter-ir (cons exp-ir (cons cb-ir u-irs)))) (map) nil)))
+                    (ir-refs (xa-obj-x64-irs-rt-refs
+                               (cons entry-ir (cons cb-enter-ir (cons exp-ir (cons cb-ir (if uses-jit-p nil u-irs))))) (map) nil))
                     (eb-roots (if (and eb-p (not eb-stub-p)) (xa-ffi-eb-rt-roots) nil))
                     (htake-roots (if htake-p (list "rt_ffi_set_last_err_val_h") nil))
                     (qs-p (and coff-p (not (xa-cmod-sandbox-p cmod2))))
@@ -1522,7 +1522,7 @@
                        (lib-p (xa-alienos-a64-wrap-life tgt-desc lib-pfx (xa-obj-a64-otel-fork-wrap lib-pfx (xa-cmod-otel-p cmod0) (xa-be-a64-emit-lib-lifecycle-wrappers-opt lib-pfx eb-p))))
                        (sa-p (xa-obj-a64-sa-anchor-main main-ir0)) (t main-ir0))))
          (exact-p (not uses-jit-p))
-         (ir-refs (if uses-jit-p nil (xa-obj-a64-irs-rt-refs (cons entry-ir (cons exp-ir (cons cb-ir u-irs))) (map) nil)))
+         (ir-refs (xa-obj-a64-irs-rt-refs (cons entry-ir (cons exp-ir (cons cb-ir (if uses-jit-p nil u-irs)))) (map) nil))
          (cmod2-lits (if uses-jit-p cmod2
                        (xa-obj-shake-cmod-lits-from-refs cmod2
                          (xa-obj-x64-collect-ref-lbls (xa-filter-xcmdata-live (xa-cmod-xcmdata cmod2) kept-flbls)

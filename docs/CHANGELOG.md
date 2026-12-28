@@ -93,6 +93,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   Makefile recipe that runs another suite than its target owes, or only a slice of a target that is planned whole. Each shard
   checks that the plan leaves nothing out, that every slice printed its receipt with the planned suite, and that no whole target
   printed one. The summary job fails unless all 30 shards computed the same plan.
+- The x86-64 standalone `export-c` exit for JIT hosts now links, because the object builder roots the runtime
+  helpers named by entry and FFI trampolines (AArch64 already linked and ran; this aligns x86-64). The tests also
+  call `add1_c` live from C on both targets. Demand JIT now refuses `export-c` with the canonical diagnostic,
+  including the new `--jit-aln --call f` case when the export is unused. The IR verifier now recognizes the exact
+  AArch64 bool slow path in linked images and in relocatable `--out-obj` files, where both halves of the `adrp`/`ldr`
+  pair must name `rt_val_t`.
 - **Thumbnails of progressive JPEG photos work inside the default 16 MiB.** The scaled decoder walks the file once, then
   moves all scans forward together one MCU row at a time, so a 12 or 48 megapixel photo needs one row of coefficients
   and gives the same pixels as libjpeg-turbo. At 1/8 the 48 megapixel test photo takes about half the instructions of

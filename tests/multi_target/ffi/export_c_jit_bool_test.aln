@@ -1,0 +1,204 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/ffi/export_c_jit_bool_test.aln -- standalone export-c JIT hosts and AArch64 bool slow paths
+;;; A JIT host keeps the full user runtime, but its entry, callback-entry, export and callback trampolines still name
+;;; runtime helpers that no user function reaches. The x86-64 standalone export exit was the visible case: it called
+;;; `rt_lib_exit_maybe_trim`, while the object builder rooted no trampoline references at all for JIT hosts. This suite
+;;; links and runs standalone JIT-host objects on x86-64 and AArch64, including a live call from C into `add1_c`
+;;; whose checked results decide the exit status, and it checks the deliberate static ELF and `--jit-aln`
+;;; FFI diagnostics, and checks that Win64 and Android reject the JIT capability cleanly.
+;;; The bool lanes put an error before every call, so each leaf export re-enters through its slow trampoline instead of
+;;; only the first one doing so. They cover a bool parameter, `nil`, `t`, a heap truthy value, stack bool arguments,
+;;; a string parser and an allocating general trampoline at -O1, -O2 and -Os, always with --verify-ir. The IR verifier
+;;; self-test covers every near miss of the exact bool sequence (including the final slot store and each half
+;;; of the `rt_val_t` pair alone), and refuses a 286 on any other load, while the CT-leaf audit reads a real
+;;; relocatable AArch64 object and retargets each half of its `rt_val_t` relocation pair.
+;;; Usage: [BUILD=build] [ALIEN_NO_SKIP=1] ./tests/multi_target/ffi/export_c_jit_bool_test.aln [--no-skip]
+;;; Optional tools (each missing tool prints [SKIP], a failure under --no-skip, ALIEN_NO_SKIP or CI=1): cc, clang or
+;;; aarch64-linux-gnu-gcc, ld.lld or aarch64-linux-gnu-ld, qemu-aarch64.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (a64-mini-libc-c a64-start-s combined-out env-nonempty find-host-cc find-qemu-a64-or-nil
+                               no-skip-mode-p vec3-chk vec3-new vec3-skip))
+
+;; The standalone program from the original failure: an `export-c` trampoline beside a JIT sandbox in `main`.
+(def- ej-jit-src () -> str
+  (cat "(def add1 ((x i64)) -> i64 (fx+ x 1))\n"
+       "(export-c \"add1_c\" add1 ((x i64)) -> i64)\n"
+       "(def main () -> i64 !jit\n"
+       "  (let ((r (xa-jit-sandbox '((def g () 42)) \"g\" nil 'none 1000000 1048576))) 42))\n"))
+
+;; The same JIT host with a C hook, because linking alone can't show that `export-c` works beside the JIT runtime.
+;; A standalone object carries no embedded compiler, so the sandbox call keeps the rooting trigger in place and
+;; the checked C results alone decide the exit status.
+(def- ej-jit-c-src () -> str
+  (cat "(def add1 ((x i64)) -> i64 (fx+ x 1))\n"
+       "(export-c \"add1_c\" add1 ((x i64)) -> i64)\n"
+       "(extern-c c-probe \"c_probe_add1\" () -> i64)\n"
+       "(def main () -> i64 (!jit !ffi)\n"
+       "  (let* ((r (xa-jit-sandbox '((def g () (+ 40 2))) \"g\" nil \"none\" 1048576 100000)) (c (c-probe)))\n"
+       "    (if (fx= c 42) 42 1)))\n"))
+
+;; The tiny C caller: three live `add1_c` calls through the real export trampoline, all checked in C.
+(def- ej-probe-c () -> str
+  (cat "typedef long long i64;\n"
+       "i64 add1_c(i64);\n"
+       "i64 c_probe_add1(void) { return add1_c(41) == 42 && add1_c(-1) == 0 && add1_c(0) == 1 ? 42 : 0; }\n"))
+
+;; Bool exports whose slow trampolines marshal a register bool, truthy heap values, stack bools and heap arguments.
+(def- ej-bool-src () -> str
+  (cat "(def bool-id ((b bool)) -> bool b)\n"
+       "(def any-t (x) (if (fx= x 0) nil (if (fx= x 1) t (list 1 2))))\n"
+       "(def wide ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (x bool) (y bool)) -> bool (and x y))\n"
+       "(def parse-str ((s str)) -> bool (and (fx> (len s) 0) (fx= (byte s 0) 121)))\n"
+       "(def alloc-t ((x i64)) -> bool (fx> (len (list x x x)) 2))\n"
+       "(def boom ((x i64)) -> i64 (if (fx= x 0) (error \"boom\") x))\n"
+       "(export-c \"b_id\" bool-id ((b bool)) -> bool)\n"
+       "(export-c \"b_any\" any-t ((x i64)) -> bool)\n"
+       "(export-c \"b_wide\" wide ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (x bool) (y bool)) -> bool)\n"
+       "(export-c \"b_str\" parse-str ((s c-str)) -> bool)\n"
+       "(export-c \"b_alloc\" alloc-t ((x i64)) -> bool)\n"
+       "(export-c \"b_boom\" boom ((x i64)) -> i64 :on-error -7)\n"))
+
+;; The C host raises an Alien error before each bool call, because a successful slow entry clears the gate for the next call.
+(def- ej-host-c () -> str
+  (cat "typedef long long i64;\n"
+       "_Bool b_id(_Bool), b_any(i64), b_wide(i64,i64,i64,i64,i64,i64,i64,i64,_Bool,_Bool);\n"
+       "_Bool b_str(const char *), b_alloc(i64);\n"
+       "i64 b_boom(i64); int alien_lib_init(void);\n"
+       "#ifdef __aarch64__\n"
+       "static long wr(const char *s, long n) { register long x8 __asm__(\"x8\") = 64;\n"
+       "  register long x0 __asm__(\"x0\") = 1; register long x1 __asm__(\"x1\") = (long)s;\n"
+       "  register long x2 __asm__(\"x2\") = n;\n"
+       "  __asm__ volatile(\"svc 0\" : \"+r\"(x0) : \"r\"(x1), \"r\"(x2), \"r\"(x8) : \"memory\"); return x0; }\n"
+       "#else\n"
+       "#include <stdio.h>\n"
+       "static long wr(const char *s, long n) { return (long)fwrite(s, 1, (unsigned long)n, stdout); }\n"
+       "#endif\n"
+       "#define S(e) do { b_boom(0); o[k++] = '0' + (e); } while (0)\n"
+       "int main(void) { char o[32]; int k = 0; if (alien_lib_init()) return 3;\n"
+       "  S(b_id(1)); S(b_id(0)); S(b_any(0)); S(b_any(1)); S(b_any(2));\n"
+       "  S(b_wide(1,2,3,4,5,6,7,8,1,1)); S(b_wide(1,2,3,4,5,6,7,8,1,0));\n"
+       "  S(b_str(\"yes\")); S(b_str(\"no\")); S(b_alloc(1));\n"
+       "  o[k++] = '\\n'; wr(o, k); return 0; }\n"))
+
+;; Run one command under a time limit, returning the shell result vector.
+(def- ej-run (argv) !exec
+  (sh/exec-timeout 180 nil argv ""))
+
+;; Check one lane and include its combined output only when it fails.
+(def- ej-chk (st label ok r) !io
+  (vec3-chk st ok (cat label (if ok "" (cat " rc=" (str (at r 0)) " out=" (s/trim (combined-out r)))))))
+
+;; Compile `src` with --verify-ir, link the object at the end of `link`, then run it and require `rc` and `want`.
+(def- ej-lane (st label alien dir src flags link runner rc want) (!io !exec)
+  (let* ((obj (sh/path-join dir "probe.o"))
+         (exe (sh/path-join dir "probe.exe"))
+         (b (ej-run (append (list alien "--lib-dir" "lib" "--file" (sh/path-join dir src) "--out-obj" obj "--verify-ir") flags)))
+         (l (if (fx= (at b 0) 0) (ej-run (append link (list obj "-o" exe))) b))
+         (r (if (fx= (at l 0) 0) (ej-run (append runner (list exe))) l)))
+    (ej-chk st (cat label " " (string-join flags " ")) (and (fx= (at r 0) rc) (equal (at r 1) want)) r)))
+
+;; Run a lane at -O1, -O2 and -Os, appending `extra` to each level.
+(def- ej-lanes (levels st label alien dir src extra link runner rc want) (!io !exec)
+  (if (null levels) st
+    (ej-lanes (cdr levels)
+      (ej-lane st label alien dir src (append (car levels) extra) link runner rc want)
+      label alien dir src extra link runner rc want)))
+
+;; The optimization levels every live lane covers.
+(def- ej-levels () -> (list any) '(("-O1") ("-O2") ("-Os")))
+
+;; x86-64 lanes for the standalone JIT host and the slow bool exports.
+(def- ej-x64 (st alien dir cc) (!io !exec)
+  (if (equal cc "")
+    (vec3-skip st "x86-64 export-c JIT and bool lanes" "cc not found")
+    (ej-lane
+      (ej-lanes (ej-levels)
+        (ej-lanes (ej-levels) st "x86-64 standalone JIT host" alien dir "jit.aln" nil
+          (list cc "-O2" "-pthread") nil 42 "")
+        "x86-64 slow bool exports" alien dir "bool.aln" (list "--lib")
+        (list cc "-O2" "-pthread" (sh/path-join dir "host.c")) nil 0 "1001110101\n")
+      "x86-64 JIT host live C add1_c" alien dir "jit_c.aln" (list "-O2")
+      (list cc "-O2" "-pthread" (sh/path-join dir "probe.c")) nil 42 "")))
+
+;; Compile the freestanding AArch64 support files, returning "" or the first error.
+(def- ej-a64-objs (cc dir names) !exec
+  (if (null names) ""
+    (let* ((src (sh/path-join dir (car names)))
+           (r (ej-run (append cc (list "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" src "-o" (cat src ".o"))))))
+      (if (fx= (at r 0) 0) (ej-a64-objs cc dir (cdr names)) (cat (car names) ": " (combined-out r))))))
+
+;; AArch64 lanes under QEMU, using the same live programs and expected results as x86-64.
+(def- ej-a64 (st alien dir) (!io !fs-ro !exec)
+  (let* ((label "aarch64 export-c JIT and bool lanes (qemu)")
+         (clang (sh/which "clang")) (gcc (sh/which "aarch64-linux-gnu-gcc"))
+         (ld (or (sh/which "ld.lld") (sh/which "aarch64-linux-gnu-ld")))
+         (qemu (find-qemu-a64-or-nil))
+         (cc (cond ((not (null gcc)) (list gcc)) ((not (null clang)) (list clang "--target=aarch64-linux-gnu")) (t nil)))
+         (o (lambda (f) (sh/path-join dir f))))
+    (cond
+      ((null cc) (vec3-skip st label "neither aarch64-linux-gnu-gcc nor clang found"))
+      ((null ld) (vec3-skip st label "neither ld.lld nor aarch64-linux-gnu-ld found"))
+      ((null qemu) (vec3-skip st label "qemu-aarch64 not found"))
+      (t
+       (let ((err (ej-a64-objs cc dir (list "start.S" "libc.c" "host.c" "probe.c")))
+             (base (list ld "-static" (o "start.S.o") (o "libc.c.o")))
+             (tgt (list "--target" "aarch64-linux"))
+             (qrun (list "/bin/sh" "-c" "ulimit -c 0; exec \"$0\" \"$@\"" qemu)))
+         (if (equal err "")
+           (ej-lane
+             (ej-lanes (ej-levels)
+               (ej-lanes (ej-levels) st "aarch64 standalone JIT host" alien dir "jit.aln" tgt base qrun 42 "")
+               "aarch64 slow bool exports" alien dir "bool.aln" (append tgt (list "--lib"))
+               (append base (list (o "host.c.o"))) qrun 0 "1001110101\n")
+             "aarch64 JIT host live C add1_c" alien dir "jit_c.aln" (append (list "-O2") tgt)
+             (append base (list (o "probe.c.o"))) qrun 42 "")
+           (vec3-chk st nil (cat "aarch64 C support compiles: " err))))))))
+
+;; Require one command to fail with `needle` in its combined output.
+(def- ej-reject (label argv needle st) (!io !exec)
+  (let ((r (ej-run argv)))
+    (ej-chk st label (and (not (fx= (at r 0) 0)) (s/contains (combined-out r) needle)) r)))
+
+;; Static ELF and demand JIT keep their canonical FFI diagnostic, while targets without JIT reject that capability.
+(def- ej-diagnostics (st alien dir) (!io !exec)
+  (let ((src (sh/path-join dir "jit.aln"))
+        (ffi "FFI error: export-c requires --out-obj <path.o> (not supported in static --out-elf mode)")
+        (cap "capability not supported on target: jit"))
+    (->> st
+      (ej-reject "static ELF rejects export-c" (list alien "--lib-dir" "lib" "-O2" "--file" src "--bin" (sh/path-join dir "jit.exe")) ffi)
+      (ej-reject "demand JIT --run rejects export-c" (list alien "--jit-aln" src "--run" "main") ffi)
+      (ej-reject "demand JIT --call rejects export-c" (list alien "--jit-aln" src "--call" "add1" "--args" "(1)") ffi)
+      (ej-reject "demand JIT --call f rejects an unused export-c"
+        (list alien "--jit-aln" (sh/path-join dir "unused.aln") "--call" "f" "--args" "(1)") ffi)
+      (ej-reject "win64 rejects JIT"
+        (list alien "--lib-dir" "lib" "-O2" "--target" "x86-64-windows" "--file" src "--out-obj" (sh/path-join dir "jit.obj") "--verify-ir") cap)
+      (ej-reject "aarch64 Android rejects JIT"
+        (list alien "--lib-dir" "lib" "-O2" "--target" "aarch64-linux-android" "--file" src "--out-obj" (sh/path-join dir "jit.o") "--verify-ir") cap)
+      (ej-reject "x86-64 Android rejects JIT"
+        (list alien "--lib-dir" "lib" "-O2" "--target" "x86-64-linux-android" "--file" src "--out-obj" (sh/path-join dir "jit.o") "--verify-ir") cap))))
+
+;; Run every lane in a private temporary directory, with skips failing in strict mode.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((alien (sh/path-join (env-nonempty "BUILD" "build") "alien")))
+    (if (not (sh/exec-p alien))
+      (progn (print (cat "[FAIL] " alien " not found (run make compiler tools)")) 1)
+      (sh/with-temp-dir "alien-export-c-jit-bool"
+        (lambda ((dir str))
+          (progn
+            (write-file (sh/path-join dir "jit.aln") (ej-jit-src))
+            (write-file (sh/path-join dir "jit_c.aln") (ej-jit-c-src))
+            (write-file (sh/path-join dir "probe.c") (ej-probe-c))
+            (write-file (sh/path-join dir "unused.aln")
+              (cat "(def f ((x i64)) -> i64 (fx+ x 2))\n(def h ((x i64)) -> i64 (fx+ x 1))\n"
+                   "(export-c \"h_c\" h ((x i64)) -> i64)\n"))
+            (write-file (sh/path-join dir "bool.aln") (ej-bool-src))
+            (write-file (sh/path-join dir "host.c") (ej-host-c))
+            (write-file (sh/path-join dir "start.S") (a64-start-s))
+            (write-file (sh/path-join dir "libc.c") (a64-mini-libc-c))
+            (let* ((st (ej-diagnostics (ej-a64 (ej-x64 (vec3-new) alien dir (find-host-cc)) alien dir) alien dir))
+                   (strict (no-skip-mode-p)))
+              (print (cat "export_c_jit_bool: PASS=" (str (at st 0)) " FAIL=" (str (at st 1)) " SKIP=" (str (at st 2))
+                       (if (and strict (fx> (at st 2) 0)) " (skips fail under --no-skip, ALIEN_NO_SKIP or CI)" "")))
+              (fx+ (at st 1) (if strict (at st 2) 0)))))))))
