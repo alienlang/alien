@@ -6,6 +6,7 @@
 ;;; Usage (from the repository root): run_ml_mobile_tests.aln [--fast|--full] [--jobs N] SCRATCH_DIR
 ;;; Subset: run_ml_mobile_tests.aln --suite ID[,ID...] [--jobs N] [--fast|--full] [SCRATCH_DIR]
 
+(import common.mlm_harness :as h)
 (import sh :as sh)
 (import str :as s)
 (import test_tree :as tt)
@@ -33,8 +34,11 @@
     ((equal id "fmt") (list (list "alien-fmt --check")))
     ((equal id "size") (list (list "size canaries") (list "size:")))
     ((equal id "abi")
-     (list (list "abi pins host clang,") (list "abi pins host gcc,") (list "abi pins a64") (list "abi pins wasm32")
-           (list "ampk_numerics.h first") (list "abi pins host clang++") (list "abi pins host g++") (list "abi pins:")))
+     (list (list "abi pins host clang, ampk.h first:") (list "abi pins host clang, ampk_numerics.h first:")
+           (list "abi pins host gcc, ampk.h first:") (list "abi pins host gcc, ampk_numerics.h first:")
+           (list "abi pins a64 clang, ampk.h first:") (list "abi pins a64 clang, ampk_numerics.h first:")
+           (list "abi pins wasm32 clang, ampk.h first:") (list "abi pins wasm32 clang, ampk_numerics.h first:")
+           (list "abi pins host clang++, ampk.h first:") (list "abi pins host g++, ampk.h first:") (list "abi pins:")))
     ((equal id "kernels")
      (list (list "harness rejects" "harness negative cases") (list "tier clang-o2" "bit-exact kernels clang")
            (list "tier gcc-o2" "bit-exact kernels gcc") (list "asan+ubsan") (list "trapping ubsan")
@@ -731,18 +735,20 @@
     (if (fx= fails 0) 0 1)))
 
 ;; The job spec of one suite: a child script through build/alien-run, or this binary with --suite.
-(def- suite-spec ((id str) (tier str) (scratch str)) -> (vec any) (!io !fs !fs-ro)
+(def- suite-spec ((id str) (tier str) (scratch str) (jobs i64)) -> (vec any) (!io !fs !fs-ro)
   (let* ((dir (sh/path-join scratch id))
          (_ (sh/mkdir-p dir))
          (script (suite-script id))
          (argv (if (null script)
-                 (list (car (sys-argv)) "--suite" id tier dir)
-                 (list "build/alien-run" "--lib-dir" "lib" script tier dir))))
+                 (list (car (sys-argv)) "--suite" id tier "--jobs" (str jobs) dir)
+                 (let ((prefix (list "build/alien-run" "--lib-dir" "lib" script tier)))
+                   (append prefix (if (member id (list "abi" "mobile" "w7_kernels"))
+                                    (list "--jobs" (str jobs) dir) (list dir)))))))
     (vec id argv nil nil 1800)))
 
 ;; The job specs of every suite, in submission order.
-(def- suite-specs ((ids (list str)) (tier str) (scratch str)) -> (list (vec any)) (!io !fs !fs-ro)
-  (if (null ids) nil (cons (suite-spec (car ids) tier scratch) (suite-specs (cdr ids) tier scratch))))
+(def- suite-specs ((ids (list str)) (tier str) (scratch str) (jobs i64)) -> (list (vec any)) (!io !fs !fs-ro)
+  (if (null ids) nil (cons (suite-spec (car ids) tier scratch jobs) (suite-specs (cdr ids) tier scratch jobs))))
 
 ;; Descending suite times from four-worker fast and full profiles. The registry defines which suites run.
 (def- suite-priority ((tier str)) -> (list str)
@@ -808,7 +814,7 @@
   (if (null ids) nil
     (cons (get by-id (car ids)) (results-in-order (cdr ids) by-id))))
 
-;; Preserve the caller's execution order in serial mode.
+;; Divide the budget among active suites. Each suite can use its share for inner workers.
 (def- run-suite-jobs ((ids (list str)) (tier str) (jobs i64) (scratch str))
     -> (list (vec any)) (!io !fs !fs-ro !exec !actors !try)
   (let* ((priority (suite-priority tier))
@@ -817,10 +823,12 @@
          (_ (if (not (fx= (len scheduled) (len ids)))
               (error (cat "[FAIL] ml_mobile: scheduled " (cat (str (len scheduled))
                           (cat " suites for " (cat (str (len ids)) " requested"))))) nil)))
-    (if (fx<= jobs 1)
-      (sh/run-parallel jobs (suite-specs scheduled tier scratch))
-      (let ((results (sh/run-parallel jobs (suite-specs scheduled tier scratch))))
-        (results-in-order ids (index-results results (map)))))))
+    (if (null scheduled) nil
+      (let* ((n (len scheduled))
+             (lanes (if (fx< jobs n) jobs n))
+             (share (fx/ jobs lanes))
+             (results (sh/run-parallel lanes (suite-specs scheduled tier scratch share))))
+        (if (fx<= jobs 1) results (results-in-order ids (index-results results (map))))))))
 
 ;; Print each line of text and add every distinct [SKIP] line to seen.
 (def- echo-lines ((lines (list str)) (err bool) (seen (map str bool))) -> (map str bool) !io
@@ -875,12 +883,12 @@
          (valid-suites (cdr ids) (put seen (car ids) t)))))
 
 ;; Parsed command line: #(ok tier jobs suite scratch), ok nil on a usage error.
-(def- parse-args ((args (list str)) (tier str) (jobs i64) (suite (? str)) (scratch (? str))) -> (vec any)
+(def- parse-args ((args (list str)) (tier str) (jobs (? i64)) (suite (? str)) (scratch (? str))) -> (vec any)
   (cond
     ((null args) (vec (or (not (null scratch)) (not (null suite))) tier jobs suite scratch))
     ((or (equal (car args) "--fast") (equal (car args) "--full")) (parse-args (cdr args) (car args) jobs suite scratch))
-    ((and (equal (car args) "--jobs") (pairp (cdr args)) (not (null (s/parse-pos-int (car (cdr args))))))
-     (parse-args (cdr (cdr args)) tier (s/parse-pos-int (car (cdr args))) suite scratch))
+    ((and (equal (car args) "--jobs") (pairp (cdr args)) (not (null (h/job-limit (cadr args)))))
+     (parse-args (cdr (cdr args)) tier (h/job-limit (cadr args)) suite scratch))
     ((and (equal (car args) "--suite") (null suite) (pairp (cdr args)))
      (parse-args (cdr (cdr args)) tier jobs (cadr args) scratch))
     ((or (s/starts-with (car args) "-") (not (null scratch))) (vec nil tier jobs suite scratch))
@@ -897,13 +905,13 @@
 
 ;; A single in-process child already has a private directory. Top-level subsets may omit scratch.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((p (parse-args (cdr (sys-argv)) "--fast" 4 nil nil))
+  (let* ((p (parse-args (cdr (sys-argv)) "--fast" (h/env-job-limit 4) nil nil))
          (sel (at p 3)) (dir (at p 4)) (ids (if sel (s/split-char sel ",") (suite-ids)))
          (priority-err (check-suite-priorities)))
     (cond
       ((not (null priority-err))
        (print-err (cat "[FAIL] ml_mobile: " priority-err)) 1)
-      ((or (not (at p 0)) (not (valid-suites ids (map))))
+      ((or (not (at p 0)) (null (at p 2)) (not (valid-suites ids (map))))
        (print-err "usage: run_ml_mobile_tests.aln [--fast|--full] [--jobs N] [--suite ID[,ID...] [DIR] | DIR]")
        2)
       ((and dir sel (null (cdr ids)) (null (suite-script sel))) (run-suite sel dir))

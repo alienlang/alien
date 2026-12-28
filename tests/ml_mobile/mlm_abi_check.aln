@@ -1,20 +1,21 @@
 ;;; tests/ml_mobile/mlm_abi_check.aln -- Compile the rows of mlm_abi_pins.aln against the ext/ml_mobile headers, with
-;;; every compiler and target the harnesses are built for. The abi suite calls check-all; every script that builds a
-;;; harness calls layouts-ok-p first, so running one by hand or from another gate cannot use stale literals.
+;;; every compiler and target the harnesses are built for. The abi suite calls check-specs and dispatches run-check.
+;;; Scripts that build harnesses call layouts-ok-p first to catch stale literals.
 
 (module mlm_abi_check
+  (import common.mlm_harness :as h)
   (import mlm_abi_pins :as ap)
   (import mlm_test_common :as tc)
   (import sh :as sh)
   (import str :as s)
-  (export check-all layouts-ok-p)
+  (export check-specs run-check layouts-ok-p)
 
   ;; One compiler run: its display name, its path (nil when missing) and the probe it compiles.
   (struct Job (name str) (cc (? str)) (probe ap/Probe))
 
   ;; name on this host unless it is Clang under another name.
   (def- real-gnu ((name str)) -> (? str) (!io !fs-ro !exec)
-    (let ((cc (sh/sys-which name)))
+    (let ((cc (sh/which name)))
       (if (or (null cc) (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang")) nil cc)))
 
   ;; Every compiler run. Each C target compiles all rows with ampk.h first, then the status rows with ampk_numerics.h
@@ -71,23 +72,28 @@
            (count-failed (cdr lines) (fx+ n 1)))
           (t (count-failed (cdr lines) n))))
 
+  ;; Name the compiler, target and include order in the probe verdict.
+  (def- probe-label ((j Job)) -> str
+    (let ((p (job-probe j)))
+      (cat "abi pins " (ap/probe-target p) " " (job-name j) ", " (ap/probe-order p) " first:")))
+
   ;; Every row must match, and the negated probe must fail on each of its lines: a row the compiler never judged, or a
   ;; compiler that judges nothing, would pass both ways. With strict, report each run and each missing compiler.
   (def- check ((j Job) (dir str) (jni-dir str) (strict bool)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((cc (job-cc j)) (p (job-probe j)) (n (ap/row-count p))
-           (label (cat "abi pins " (ap/probe-target p) " " (job-name j) ", " (ap/probe-order p) " first")))
+           (label (probe-label j)))
       (if (null cc)
-        (if strict (tc/skip (cat label ": compiler not found")) 0)
+        (if strict (tc/skip (cat label " compiler not found")) 0)
         (let* ((flags (probe-flags p jni-dir)) (r (compile-probe cc flags p nil dir))
                (limit (if (s/starts-with (job-name j) "clang") "-ferror-limit=0" "-fmax-errors=0"))
                (failed (if (fx= (at r 0) 0)
                          (count-failed (s/split-lines (at (compile-probe cc (append flags (list limit)) p t dir) 2)) 0)
                          n)))
           (cond
-            ((not (fx= (at r 0) 0)) (print-err (cat "[FAIL] " label ": a harness literal differs from its header: " (at r 2))) 1)
+            ((not (fx= (at r 0) 0)) (print-err (cat "[FAIL] " label " a harness literal differs from its header: " (at r 2))) 1)
             ((not (fx= failed n))
-             (print-err (cat "[FAIL] " label ": the negated probe fails " (str failed) " of " (str n) " rows")) 1)
-            (t (if strict (print (cat "[PASS] " label ": " (str n) " rows match the headers")) nil) 0))))))
+             (print-err (cat "[FAIL] " label " the negated probe fails " (str failed) " of " (str n) " rows")) 1)
+            (t (if strict (print (cat "[PASS] " label " " (str n) " rows match the headers")) nil) 0))))))
 
   ;; Run the jobs in order; returns failures and skip marks.
   (def- check-jobs ((js (list Job)) (dir str) (jni-dir str) (strict bool) (acc i64)) -> i64 (!io !fs !fs-ro !exec)
@@ -366,12 +372,43 @@
                 ((not (equal miss "")) (print-err (cat "[FAIL] " label ": no pin for " miss)) 1)
                 (t (print (cat "[PASS] " label ": every field of Ten, TxTok and Model matches C (offset, size, pointer)")) 0))))))))
 
-  ;; Check every row with every compiler, reporting each run; returns failures and skip marks.
-  (def check-all ((dir str) (jni-dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((cc (tc/find-clang)) (wcc (tc/find-wasm-clang dir))
-           (run (fx+ (check-run-leaves dir cc "x86-64-none" "host") (check-run-leaves dir wcc "wasm32-none" "wasm32")))
-           (text (fx+ (check-text-leaf dir cc "x86-64-none" "host") (check-text-leaf dir wcc "wasm32-none" "wasm32"))))
-      (check-jobs (jobs dir t t) dir jni-dir t (fx+ (check-harness-jobs dir jni-dir) (fx+ run text)))))
+  ;; Schedule probes in their report order, each with its own source and object paths.
+  (def- probe-specs ((js (list Job)) (exe str) (root str) (jni-dir str) (i i64)) -> (list (vec any)) !fs
+    (if (null js) nil
+      (let* ((j (car js)) (p (job-probe j))
+             (args (list jni-dir (job-name j) (or (job-cc j) "") (ap/probe-target p)
+                         (ap/probe-lang p) (ap/probe-order p) (if (ap/probe-jni p) "jni" ""))))
+        (cons (h/worker-job exe root (cat "probe-" (str i)) args 1 1 (probe-label j))
+              (probe-specs (cdr js) exe root jni-dir (fx+ i 1))))))
+
+  ;; Model layout probes and both include orders are independent compiler jobs.
+  (def check-specs ((exe str) (root str) (jni-dir str)) -> (list (vec any)) (!io !fs !fs-ro !exec)
+    (let ((wcl (tc/find-wasm-clang root)))
+      (cons (h/worker-job exe root "model-host"
+              (list (or (tc/find-clang) "") "x86-64-none" "host") 1 1 "abi pins model leaves host:")
+        (cons (h/worker-job exe root "model-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins model leaves wasm32:")
+          (cons (h/worker-job exe root "text-host"
+                  (list (or (tc/find-clang) "") "x86-64-none" "host") 1 1 "abi pins text leaf host:")
+            (cons (h/worker-job exe root "text-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins text leaf wasm32:")
+              (cons (h/worker-job exe root "harness-jobs" (list jni-dir) 1 1 "abi pins: only this suite")
+                (probe-specs (jobs root t t) exe root jni-dir 0))))))))
+
+  ;; Resolve one model or header probe and publish its verdict after the compiler checks.
+  (def run-check ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (let ((r (cond
+               ((and (equal id "harness-jobs") (fx= (len args) 1))
+                (check-harness-jobs dir (car args)))
+               ((and (member id (list "model-host" "model-wasm32")) (fx= (len args) 3))
+                (check-run-leaves dir (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
+               ((and (member id (list "text-host" "text-wasm32")) (fx= (len args) 3))
+                (check-text-leaf dir (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
+               ((and (s/starts-with id "probe-") (fx= (len args) 7))
+                (let* ((cc (nth 2 args))
+                       (probe (ap/make-probe (nth 3 args) (nth 4 args) (nth 5 args) (equal (nth 6 args) "jni"))))
+                  (check (make-job (cadr args) (if (equal cc "") nil cc) probe) dir (car args) t)))
+               (t nil))))
+      (if (null r) 2
+        (h/finish-worker dir (list (cons (tc/fails-of r) (tc/skips-of r)))))))
 
   ;; Whether every row matches under each compiler present. Silent unless a row differs. jni-dir is "" for a script that
   ;; does not use the JNI rows.

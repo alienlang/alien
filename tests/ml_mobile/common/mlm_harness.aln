@@ -4,7 +4,139 @@
   (import sh :as sh)
   (import str :as s)
   (export inputs-from input-from skip-mark fails-of skips-of skip strip-index first-diff at-list
-          compare-verdicts canary-run mutate-source mutant-outcome memory-cap check-header-constants)
+          compare-verdicts canary-run mutate-source mutant-outcome memory-cap check-header-constants
+          job-limit env-job-limit parse-suite-args worker-job run-workers finish-worker worker-counts tally-workers add-counts)
+
+  ;; Match the pool limit before narrowing a user value, which may be a BigInt.
+  (def job-limit ((value (? str))) -> (? i64)
+    (let ((n (s/parse-pos-int value)))
+      (cond
+        ((null n) nil)
+        ((> n 16) 16)
+        (t n))))
+
+  ;; An unset worker limit uses the caller's default. An invalid value is a usage error.
+  (def env-job-limit ((fallback i64)) -> (? i64) !exec
+    (let ((value (sh/getenv "MLM_TEST_JOBS")))
+      (if (null value) fallback (job-limit value))))
+
+  ;; Accept flags in any order, with at most one tier, worker limit and scratch directory.
+  (def- parse-suite-options ((args (list str)) (tier (? str)) (seen-jobs bool)
+                             (jobs (? i64)) (dir (? str))) -> (vec any)
+    (cond
+      ((null args) (vec jobs dir))
+      ((or (equal (car args) "--fast") (equal (car args) "--full"))
+       (if tier (vec nil nil) (parse-suite-options (cdr args) (car args) seen-jobs jobs dir)))
+      ((equal (car args) "--jobs")
+       (let ((n (if (and (not seen-jobs) (pairp (cdr args))) (job-limit (cadr args)) nil)))
+         (if n (parse-suite-options (cddr args) tier t n dir) (vec nil nil))))
+      ((or dir (equal (car args) "") (s/starts-with (car args) "-")) (vec nil nil))
+      (t (parse-suite-options (cdr args) tier seen-jobs jobs (car args)))))
+
+  ;; Return #(jobs scratch), with nil jobs on malformed arguments.
+  (def parse-suite-args ((args (list str)) (fallback i64)) -> (vec any) !exec
+    (parse-suite-options args nil nil (env-job-limit fallback) nil))
+
+  ;; Keep the expected check count and optional verdict label in the parent, alongside the pool job.
+  (def worker-job ((exe str) (root str) (id str) (args (list str)) (min-checks i64) (max-checks i64)
+                  (label (? str))) -> (vec any) !fs
+    (let ((dir (sh/path-join root id)))
+      (if (not (sh/mkdir-p dir)) (error (cat "cannot create worker directory " dir))
+        (vec (vec id (cons exe (cons "--worker" (cons id (cons dir args)))) nil nil 900)
+             min-checks max-checks label))))
+
+  ;; Strip the parent-only expectations before submitting jobs to the process pool.
+  (def- process-specs ((specs (list (vec any)))) -> (list (vec any))
+    (if (null specs) nil (cons (at (car specs) 0) (process-specs (cdr specs)))))
+
+  ;; Submit the jobs in the same order as their expected counts.
+  (def run-workers ((jobs i64) (specs (list (vec any)))) -> (list (vec any)) (!io !fs-ro !exec !actors !try)
+    (sh/run-parallel jobs (process-specs specs)))
+
+  ;; Counts fit in the positive range reserved by the suite accounting.
+  (def- cap-counter ((n i64)) -> i64 (if (fx> n 1048575) 1048575 n))
+
+  ;; Cap both counters independently so failures cannot wrap or carry into skips.
+  (def add-counts ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+    (cons (cap-counter (fx+ (car a) (car b))) (cap-counter (fx+ (cdr a) (cdr b)))))
+
+  ;; Accumulate the verdicts of a worker's completed groups.
+  (def- sum-counts ((checks (list (pair i64 i64))) (acc (pair i64 i64))) -> (pair i64 i64)
+    (if (null checks) acc (sum-counts (cdr checks) (add-counts acc (car checks)))))
+
+  ;; Publish one record after the worker's checks return. Each entry records one resolved
+  ;; check group, with skipped groups counted only when they print an explicit skip.
+  (def finish-worker ((dir str) (checks (list (pair i64 i64)))) -> i64 !fs
+    (let ((counts (sum-counts checks (cons 0 0))))
+      (write-file (sh/path-join dir "check-counts")
+        (cat (str (len checks)) " " (str (car counts)) " " (str (cdr counts))))
+      (if (fx= (car counts) 0) 0 1)))
+
+  ;; Parse a bounded unsigned worker counter before passing it to fixnum operators.
+  (def- worker-counter ((word str)) -> (? i64)
+    (let ((n (if (fx<= (len word) 7) (s/parse-uint word) nil)))
+      (if (and n (fx<= n 1048575)) n nil)))
+
+  ;; print and print-err contribute the final newline themselves.
+  (def- without-final-lf ((out str)) -> str
+    (if (s/ends-with out "\n") (sub out 0 (fx- (len out) 1)) out))
+
+  ;; Recognize a verdict at the start of a line, including indented worker output.
+  (def- has-verdict ((lines (list str)) (prefix str) (label str)) -> bool
+    (cond
+      ((null lines) nil)
+      ((s/starts-with (s/trim (car lines)) (cat prefix label)) t)
+      (t (has-verdict (cdr lines) prefix label))))
+
+  ;; Count explicit verdict lines across both streams so a worker cannot hide a skip in its counters.
+  (def- count-verdicts ((lines (list str)) (prefix str) (n i64)) -> i64
+    (if (null lines) n
+      (count-verdicts (cdr lines) prefix
+        (fx+ n (if (s/starts-with (s/trim (car lines)) prefix) 1 0)))))
+
+  ;; Replay both streams and verify completion against the parent's spec.
+  (def worker-counts ((suite str) (root str) (spec (vec any)) (result (vec any))) -> (pair i64 i64) (!io !fs-ro !try)
+    (let* ((id (at (at spec 0) 0))
+           (min-checks (at spec 1))
+           (max-checks (at spec 2))
+           (label (at spec 3))
+           (rc (at result 1))
+           (path (sh/path-join (sh/path-join root id) "check-counts"))
+           (parts (s/split-ws (sh/read-file-or path "")))
+           (checks (if (fx= (len parts) 3) (worker-counter (car parts)) nil))
+           (fails (if checks (worker-counter (cadr parts)) nil))
+           (skips (if checks (worker-counter (nth 2 parts)) nil))
+           (out (at result 2))
+           (err (at result 3))
+           (lines (append (s/split-lines out) (s/split-lines err)))
+           (skip-lines (count-verdicts lines "[SKIP]" 0))
+           (why (cond
+                  ((or (not (equal id (at result 0))) (null checks) (null fails) (null skips)
+                       (not (fx= rc (if (fx= fails 0) 0 1))))
+                   "invalid worker completion")
+                  ((or (fx< checks min-checks) (fx> checks max-checks))
+                   (cat "worker completed " (str checks) " checks, expected " (str min-checks)
+                        (if (fx= min-checks max-checks) "" (cat "-" (str max-checks)))))
+                  ((not (fx= skip-lines skips))
+                   (cat "worker printed " (str skip-lines) " [SKIP] lines but reported " (str skips) " skips"))
+                  ((and (fx= fails 0) (has-verdict lines "[FAIL]" ""))
+                   "worker reported [FAIL] with zero failures")
+                  ((and label (fx= fails 0)
+                        (not (or (has-verdict lines "[PASS] " label) (has-verdict lines "[SKIP] " label))))
+                   (cat "worker did not report " label))
+                  (t nil))))
+      (if (not (equal out "")) (print (without-final-lf out)) nil)
+      (if (not (equal err "")) (print-err (without-final-lf err)) nil)
+      (if why
+        (progn (print-err (cat "[FAIL] " suite " " id ": " why " (exit " (str rc) ")")) (cons 1 0))
+        (cons (or fails 0) (or skips 0)))))
+
+  ;; Report every result and accumulate both counters without overflow.
+  (def tally-workers ((suite str) (root str) (specs (list (vec any))) (results (list (vec any)))
+                      (counts (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !try)
+    (if (null results) counts
+      (let ((next (worker-counts suite root (car specs) (car results))))
+        (tally-workers suite root (cdr specs) (cdr results) (add-counts counts next)))))
 
   ;; The files of input group g from a suite's suite-inputs table; an unknown group is an error.
   (def inputs-from ((g str) (t0 (list (pair str (list str))))) -> (list str)
