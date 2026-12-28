@@ -71,6 +71,10 @@
                 (err= (lv/live-subscribe r0 nil dups1024 0 "s1024") 0)
                 (err= (lv/live-subscribe r0 dups1025 nil 0 "d1025") 1)
                 (err= (lv/live-subscribe r0 nil dups1025 0 "s1025") 1)
+                ;; The distinct cap holds for descending lists too, which must be sorted first:
+                (err= (lv/live-subscribe r0 (reverse ids64) nil 0 "rev64") 0)
+                (err= (lv/live-subscribe r0 (reverse ids65) nil 0 "rev65") 1)
+                (err= (lv/live-subscribe r0 nil (reverse ids65) 0 "rev65") 1)
                 (err= (lv/live-subscribe r0 ids64-dup nil 0 "dup64") 0) (err= (lv/live-unsubscribe r0 99) 2)
                 ;; Exact 64 table + 64 struct targets + DB-U60-MAX snap-lsn + 2147483647 IDs ALL succeed!
                 (err= (lv/live-subscribe r0 ids64 ids64 (dbt/DB-U60-MAX) "ok64") 0)
@@ -210,5 +214,19 @@
        (visible-is 3 1 3) (visible-is 4 1 4) (visible-is 6 1 6) (visible-is 8 1 8) (visible-is 9 1 9)
        (equal (loc/live-visible-bytes (pr/MvInt 7)) (sc/mv-ok-resp (pr/MvInt 7)))))
 
+;; Group 6: an invalidation that changes no subscription returns the same registry: another table or structure, or a
+;; repeat at the same or an older LSN. Unsorted, repeated and ascending IDs find the same subscriptions.
+(def- g-noop-invalidate () -> bool
+  (let* ((s (must (lv/live-subscribe (must (lv/live-empty 2)) (list 4) (list 7) 1 "a"))) (r (lv/subresult-registry s))
+         (hit (lambda ((ids (list i64))) -> bool (not (null (lv/live-dirty-ids (lv/live-invalidate-tables r 2 ids))))))
+         (dirty (lv/live-invalidate-tables r 5 (list 4))))
+    (and (all-of (list (list 3) (list 5) (list 3 5) (list 5 3) (list 5 5) (list 9 5 3 5 1))
+           (lambda (ids) (eq (lv/live-invalidate-tables r 2 ids) r)))
+         (eq (lv/live-invalidate-struct r 2 4) r)
+         (all-of (list (list 4) (list 3 4) (list 4 3) (list 4 4) (list 9 5 4 5 1) (list 5 9 1 4 1)) hit)
+         (eq (lv/live-invalidate-tables dirty 5 (list 4)) dirty) (eq (lv/live-invalidate-struct dirty 4 7) dirty)
+         (not (eq (lv/live-invalidate-tables dirty 6 (list 4)) dirty)))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
-(def main () -> i64 (run-groups (list g-sub-bounds g-invalidate-dedup g-invalidate-after-deliver g-close-fence g-visible-bytes) 1))
+(def main () -> i64
+  (run-groups (list g-sub-bounds g-invalidate-dedup g-invalidate-after-deliver g-close-fence g-visible-bytes g-noop-invalidate) 1))

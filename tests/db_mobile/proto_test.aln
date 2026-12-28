@@ -323,7 +323,14 @@
     ;; 512 randomized interior & suffix slices vs independent byte-by-byte RFC 3629 oracle
     (g12-fuzz-loop 512 424242)))
 
+;; Group 13: accept an exact blob budget and report truncation before charging a nested count that consumes a sibling
+;; byte.
+(def- g-blob-budget-and-sibling-reservation () -> bool
+  (let* ((v (p/MvBytes "abcdefg")) (wire (q-raw (p/OP-WRITE) v)))
+    (and (fx= (p/mv-heap-charge v 72) 72) (dec-is wire 72 (p/OP-WRITE) v) (fails (p/admq-decode wire 71) 14)
+         (fails (p/admq-decode (sealed-q (unhex "070200000007020000000000" 0 "")) 224) 7))))
+
 ;; Run every group; return 0 when all pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-golden g-roundtrip g-envelope g-damage g-values g-limits g-request-size g-response-size g-bits
-                    g-shared g-ceilings g-utf8-range) 1))
+                    g-shared g-ceilings g-utf8-range g-blob-budget-and-sibling-reservation) 1))

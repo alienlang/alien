@@ -251,7 +251,26 @@
          (err= (ad/admit-frame-storage exact (fx+ rot 39) 0 0) 2)
          (err= (ad/admit-frame-storage exact (fx+ rot 36) 0 0) 3))))
 
+;; Overflow while summing commitments, moving active bytes, or recording obsolete bytes fails closed.
+(def- g-ledger-overflow () -> bool
+  (let* ((mx (dbt/DB-U60-MAX))
+         (committed (ad/make-storageledger mx 1 0 0 nil 0 0 0 36 1 1 0 nil 0 0))
+         (dispatch (ad/make-storageledger 0 0 mx 0 t 1 0 0 36 1 1 0 nil 0 0))
+         (finish (ad/make-storageledger 0 0 1 0 t 0 mx 0 36 1 1 0 nil 0 0))
+         (obsolete (ad/make-storageledger 0 0 0 1 t 0 1 0 36 1 1 mx nil 0 0)))
+    (and (fx= (ad/available-space committed mx) -1)
+         (fx= (ad/storage-deficit committed mx) -1)
+         ;; With no free space the overflow must not pass for one spare byte, which 0 - (-1) would give.
+         (fx= (ad/available-space committed 0) -1)
+         (fx= (ad/storage-deficit committed 0) -1)
+         (err= (ad/admit-start-ckpt committed 0 1 1) 3)
+         (err= (ad/ledger-dispatch-ckpt-step dispatch 1) 3)
+         (err= (ad/ledger-ckpt-step-done finish 1) 3)
+         (err= (ad/ledger-abandoned-step-done obsolete 1) 3)
+         (err= (ad/ledger-abandon-ckpt obsolete) 3)
+         (err= (ad/ledger-abandon-ckpt (ad/make-storageledger 0 0 1 (dbt/DB-U60-MAX) t 0 0 0 36 1 1 0 nil 0 0)) 3))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-errors g-storage-ledger g-ckpt-rotate g-heap-rebuild g-stage-normal-misc
-                    g-frame-error-order g-stage-ledger-fields) 1))
+                    g-frame-error-order g-stage-ledger-fields g-ledger-overflow) 1))

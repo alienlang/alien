@@ -820,7 +820,65 @@
 (def- healthy-cases () -> bool
   (and (torn-first) (f/chk "histories: many list an empty log before another" (fx> (histories 0 24 0) 20))))
 
+;; ---------------------------------------------------------------------------
+;; Groups 7 and 8: recovered bindings and sync envelope limits
+;; ---------------------------------------------------------------------------
+
+;; Group 7: ADRG preserves its bind kind, and ADGP replay confirms at the durable frontier.
+(def- g-recovered-binding () -> bool
+  (let* ((d (ckpt (synced 1)))
+         (m (man (dev-fs d)))
+         (frontier (sg/manifest-durable-frontier m))
+         (rep (f/must "new replica" (sy/sync-replica-new 11 (tables) nil nil 1000)))
+         (pending (f/must "join" (sy/sync-join-group rep 77)))
+         (confirmed (f/must "confirm" (sy/sync-confirm-group pending)))
+         (restore (lambda ((r sy/SyncReplica)) -> sy/SyncReplica
+                    (let ((ckpt (f/must "decode ADRG" (sp/adrg-decode (f/must "encode ADRG" (sp/adrg-encode r))))))
+                      (f/must "restore ADRG" (sp/sync-restore-from-adrg rep ckpt nil)))))
+         (pay (f/must "group frame" (sp/adgp-encode 77)))
+         (replay (lambda ((lsn i64)) -> (? sy/SyncReplica)
+                   (f/must "replay ADGP" (sp/sync-drain-open (eng d) m (map) (map) rep
+                                         (list (cons (lg/ADML-OP-GROUP) (cons lsn pay)))))))
+         (at-frontier (replay frontier))
+         (past-frontier (replay (fx+ frontier 1))))
+    (and (fx> frontier 0)
+         (equal (sy/syncreplica-bind (restore pending)) (sy/BindPending 77))
+         (equal (sy/syncreplica-bind (restore confirmed)) (sy/BindConfirmed 77))
+         (not (null at-frontier)) (equal (sy/syncreplica-bind at-frontier) (sy/BindConfirmed 77))
+         (not (null past-frontier)) (equal (sy/syncreplica-bind past-frontier) (sy/BindPending 77)))))
+
+;; Group 8: only ADRG can encode these registers above the ADSM limit, and damaged ADSM aborts replay.
+(def- g-sync-envelope-boundary () -> bool
+  (let* ((mt (table 2 (val/SyncRow)))
+         (wide (val/make-mobiletable (val/mobiletable-schema mt) (vec 1 2)
+                 (vec (val/col-limit-none) (val/col-limit-bytes 920000)) (val/SyncRow) nil 0))
+         (rep (f/must "new replica" (sy/sync-replica-new 11 (list wide) nil nil 1000)))
+         (body (zeros 920000))
+         (write (lambda ((r sy/SyncReplica) (pk i64)) -> sy/SyncReplica
+                  (f/must "large row" (sy/sync-local-upsert-row r 2
+                                      (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText body))) 1))))
+         (full (write (write (write (write rep 1) 2) 3) 4))
+         (adrg (f/must "large ADRG accepted" (sp/adrg-encode full)))
+         (rows (sp/sync-extract-changed-rows rep full))
+         (fp (sy/syncreplica-schema-fp rep))
+         (bad-arg (match (sp/adgp-encode 0) ((res/Err e) e) (_ (error "invalid group ID accepted"))))
+         ;; Size of an ADSM envelope around n write bytes and no rows, or -1 when the encoder refuses it as too large.
+         (size-of (lambda ((n i64)) -> i64
+                    (match (sp/adsm-encode 0 (zeros n) nil fp)
+                      ((res/Ok b) (len b)) ((res/Err e) (if (equal e bad-arg) -1 -2)))))
+         (adsm (f/must "small ADSM" (sp/adsm-encode 0 "" nil fp)))
+         (d (open (new-dev (sc/PROFILE-CORE) 11 (tables))))
+         (damaged (list (cons (lg/ADML-OP-SYNC-MERGE) (cons 1 (sub adsm 0 (fx- (len adsm) 1)))))))
+    (and (fx> (len adrg) 3670000)
+         ;; Exactly 3,670,000 bytes fit, header included. One more does not.
+         (fx= (size-of 3669976) 3670000) (fx= (size-of 3669977) -1)
+         ;; ADRG has an eight-byte larger header. Pad the ADSM header so the two envelopes would have equal size.
+         (match (sp/adsm-encode 0 (zeros 8) rows fp) ((res/Err e) (equal e bad-arg)) (_ nil))
+         (match (sp/sync-drain-open (eng d) (man (dev-fs d)) (map) (map) rep damaged)
+           ((res/Err code) (fx= code (sc/status-from-eng (en/EngBadPayload))))
+           (_ nil)))))
+
 ;; Run every group.
 (def main () -> i64
   (cond ((not (sync-cases)) 1) ((not (index-cases)) 2) ((not (free-cases)) 3) ((not (migrate-cases)) 4) ((not (direct-cases)) 5)
-        ((not (healthy-cases)) 6) (t 0)))
+        ((not (healthy-cases)) 6) ((not (g-recovered-binding)) 7) ((not (g-sync-envelope-boundary)) 8) (t 0)))
