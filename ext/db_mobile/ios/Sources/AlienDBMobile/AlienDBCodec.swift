@@ -715,9 +715,9 @@ public enum AlienDBCodec {
 }
 
 internal extension Array where Element == AlienDBValue {
-    /// Item `i` of an answer, which must have the type that `get` reads.
+    /// Read answer item `i` with the expected type.
     func field<T>(_ i: Int, _ get: (AlienDBValue) -> T?) throws -> T {
-        guard let value = get(self[i]) else { throw AlienDBError.badRecord }
+        guard indices.contains(i), let value = get(self[i]) else { throw AlienDBError.badRecord }
         return value
     }
 }

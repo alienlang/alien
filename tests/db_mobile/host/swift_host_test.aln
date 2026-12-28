@@ -35,6 +35,7 @@ final class Core: @unchecked Sendable {
   var log: [String] = [], faults: [String] = [], options = \"\"
   var closeStatus: Int32 = 0, destroyStatus: Int32 = 0
   var losses: [UInt64] = []
+  var answerStatus: Int32 = 0, answerLossLsn: UInt64?
   var request = Data(), reply = Data(), extra: [Int64] = []
 
   func handle() -> OpaquePointer { OpaquePointer(UnsafeMutableRawPointer.allocate(byteCount: 16, alignment: 16)) }
@@ -50,15 +51,17 @@ final class Core: @unchecked Sendable {
     return body()
   }
 
-  /// Keep the request and what came with it, and answer with the reply of the test.
-  func answer(_ q: UnsafeRawPointer?, _ n: Int, _ r: Buffer, _ cap: Int, _ len: OutLen, _ extra: Int64...) -> Int32 {
+  /// Record the request, then return the configured reply, native status, and optional durability callback.
+  func answer(_ q: UnsafeRawPointer?, _ n: Int, _ r: Buffer, _ cap: Int, _ len: OutLen,
+              db handle: OpaquePointer? = nil, _ extra: Int64...) -> Int32 {
     log.append(\"answered\")
     request = q.map { Data(bytes: $0, count: n) } ?? Data()
     self.extra = extra
     guard reply.count <= cap else { return ADM_ERR_CAPACITY_EXCEEDED.rawValue }
     reply.copyBytes(to: r, count: reply.count)
     len.pointee = reply.count
-    return 0
+    if let handle, let db = dbs[handle], let lsn = answerLossLsn { db.loss?(db.context, lsn, lsn + 1) }
+    return answerStatus
   }
 }
 let core = Core()
@@ -71,9 +74,17 @@ let core = Core()
   core.lock.withLock { core.closeStatus = close; core.destroyStatus = destroy }
 }
 @_silgen_name(\"test_reply\") public func testReply(_ reply: Data) { core.lock.withLock { core.reply = reply } }
+@_silgen_name(\"test_reply_status\") public func testReplyStatus(_ status: Int32, _ lossLsn: UInt64?) {
+  core.lock.withLock { core.answerStatus = status; core.answerLossLsn = lossLsn }
+}
 @_silgen_name(\"test_request\") public func testRequest() -> (Data, [Int64]) { core.lock.withLock { (core.request, core.extra) } }
 @_silgen_name(\"test_losses\") public func testLosses(_ lsns: [UInt64]) { core.lock.withLock { core.losses = lsns } }
 
+")
+
+;; Native entry points for shell, open/close, observation, and raw execution.
+(def- core-lifecycle-swift () -> str
+  "
 @c @implementation public func adm_shell_create(_ c: UnsafePointer<AdmConfig>!, _ out: OutHandle!) -> Int32 {
   core.lock.withLock { let shell = core.handle(); core.shells[shell] = pthread_self(); out.pointee = shell; return 0 }
 }
@@ -149,7 +160,7 @@ func hex(_ p: Bytes?, _ n: Int) -> String {
   core.on(h, db: true) {
     len.pointee = 0
     guard n >= 20, q[0] == 0x41, q[3] == 0x51 else { return ADM_ERR_BAD_ARG.rawValue }
-    return core.answer(q, n, r, cap, len)
+    return core.answer(q, n, r, cap, len, db: h)
   }
 }
 @c @implementation public func adm_bridge_emit_hint(_ s: Text!, _ t: Text!, _ g: UInt64, _ f: AdmLiveHintFn!, _ c: UnsafeMutableRawPointer!) -> Int32 {
@@ -162,10 +173,9 @@ func hex(_ p: Bytes?, _ n: Int) -> String {
 }
 ")
 
-;; The stand-ins that no check looks at.
+;; Scalar and buffered native entry points for create, write, checkpoint, and sync.
 (def- core-rest-swift () -> str
   "
-/* The rest of the functions that the SDK links: they only check their handle. */
 @c @implementation public func adm_shell_set_mmap_enabled(_ s: OpaquePointer!, _ on: Bool) -> Int32 { core.on(s, db: false) { 0 } }
 @c @implementation public func adm_shell_mmap_enabled(_ s: OpaquePointer!) -> Bool { core.on(s, db: false) { 1 } == 1 }
 @c @implementation public func adm_shell_detect_class(_ s: OpaquePointer!, _ out: Out!) -> Int32 { core.on(s, db: false) { 0 } }
@@ -181,15 +191,15 @@ func hex(_ p: Bytes?, _ n: Int) -> String {
 @c @implementation public func adm_db_request_ckpt_cancel(_ h: OpaquePointer!) { _ = core.on(h, db: true, anyThread: true) { 0 } }
 @c @implementation public func adm_db_set_seg_format(_ h: OpaquePointer!, _ format: Int32) -> Int32 { core.on(h, db: true) { 0 } }
 @c @implementation public func adm_db_mapped_segment_count(_ h: OpaquePointer!) -> UInt32 { UInt32(bitPattern: core.on(h, db: true) { 0 }) }
-@c @implementation public func adm_db_maintain_checkpoint(_ h: OpaquePointer!, _ r: Buffer!, _ cap: Int, _ len: OutLen!) -> Int32 { core.on(h, db: true) { core.answer(nil, 0, r, cap, len) } }
+@c @implementation public func adm_db_maintain_checkpoint(_ h: OpaquePointer!, _ r: Buffer!, _ cap: Int, _ len: OutLen!) -> Int32 { core.on(h, db: true) { core.answer(nil, 0, r, cap, len, db: h) } }
 @c @implementation public func adm_db_write_raw(_ h: OpaquePointer!, _ q: Bytes!, _ n: Int, _ flush: Int32, _ r: Buffer!, _ cap: Int,
-    _ len: OutLen!) -> Int32 { core.on(h, db: true) { core.answer(q, n, r, cap, len, Int64(flush)) } }
+    _ len: OutLen!) -> Int32 { core.on(h, db: true) { core.answer(q, n, r, cap, len, db: h, Int64(flush)) } }
 @c @implementation public func adm_db_sync_seal(_ h: OpaquePointer!, _ dir: Int32, _ q: Bytes!, _ n: Int, _ r: Buffer!, _ cap: Int,
     _ len: OutLen!) -> Int32 { core.on(h, db: true) { core.answer(q, n, r, cap, len, 1, Int64(dir)) } }
 @c @implementation public func adm_db_sync_open(_ h: OpaquePointer!, _ dir: Int32, _ q: Bytes!, _ n: Int, _ r: Buffer!, _ cap: Int,
     _ len: OutLen!) -> Int32 { core.on(h, db: true) { core.answer(q, n, r, cap, len, 2, Int64(dir)) } }
 @c @implementation public func adm_db_sync_step_durable(_ h: OpaquePointer!, _ q: Bytes!, _ n: Int, _ r: Buffer!, _ cap: Int,
-    _ len: OutLen!) -> Int32 { core.on(h, db: true) { core.answer(q, n, r, cap, len) } }
+    _ len: OutLen!) -> Int32 { core.on(h, db: true) { core.answer(q, n, r, cap, len, db: h) } }
 @c @implementation public func adm_db_sync_pass_sealed(_ h: OpaquePointer!, _ peer: Text!, _ pass: Int64, _ trips: Int64, _ r: Buffer!,
     _ cap: Int, _ len: OutLen!, _ kind: Out!, _ skew: Out!) -> Int32 {
   core.on(h, db: true) { kind.pointee = 6; skew.pointee = 1; return core.answer(peer, strlen(peer), r, cap, len, pass, trips) }
@@ -214,6 +224,7 @@ import Synchronization
 @_silgen_name(\"test_fail\") func coreFail(close: Int32, destroy: Int32)
 @_silgen_name(\"test_losses\") func coreLosses(_ lsns: [UInt64])
 @_silgen_name(\"test_reply\") func coreReply(_ reply: Data)
+@_silgen_name(\"test_reply_status\") func coreReplyStatus(_ status: Int32, _ lossLsn: UInt64?)
 @_silgen_name(\"test_request\") func coreRequest() -> (Data, [Int64])
 
 #if !canImport(Darwin)
@@ -318,8 +329,8 @@ func opens() async throws {
 }
 ")
 
-;; Driver, part 2: observers, bursts, failed and concurrent teardowns, and main.
-(def- driver-ends () -> str
+;; Observer lifetimes, teardown races, and the host test entry point.
+(def- driver-lifecycle () -> str
   "
 /// Live-hint observers that the database still holds.
 func observerCount(_ db: AlienDB) -> Int? {
@@ -413,7 +424,7 @@ func races() async throws {
     let checks: [(String, () async throws -> Void)] = [(\"opens\", opens), (\"slices\", slices), (\"released observers\", releasedObservers),
       (\"bursts\", bursts), (\"failed shutdown\", failedShutdown), (\"races\", races),
       (\"wire parity\", wire), (\"database names\", databaseNames), (\"typed calls\", typedCalls), (\"native buffers\", nativeBuffers),
-      (\"bridge rules\", bridgeRules), (\"executor queue\", executorQueue)]
+      (\"native durability losses\", nativeDurabilityLosses), (\"bridge rules\", bridgeRules), (\"executor queue\", executorQueue)]
     for (name, check) in checks {
       try await check()
       for _ in 0..<500 where coreLive() != [0, 0] { try await Task.sleep(nanoseconds: 10_000_000) }
@@ -423,6 +434,11 @@ func races() async throws {
     print(\"SWIFT_HOST_OK\")
   }
 }
+")
+
+;; Typed SDK call matrix and its expected requests and replies.
+(def- driver-typed-calls () -> str
+  "
 /// A typed call, the body and the extra arguments that the core must get, a good answer and what it means.
 /// Values of the answer whose positions are in `loose` may have any type.
 struct Call {
@@ -508,54 +524,9 @@ func typedCalls() async throws {
       try await $0.syncStepRequest(peerId: \"p\", wire: wire, physicalTimeMs: 9, freeBytes: 4) },
     Call(\"syncAbort\", .list([.string(\"p\")]), [.int(2)], 2) { try await $0.syncAbort(peerId: \"p\") },
   ]
-  let opcodes: [String: UInt32] = [\"newId\": 17, \"write\": 16, \"get\": 18, \"query\": 19, \"search\": 20, \"unranked\": 20, \"vectorSearch\": 21,
-    \"saveVectorIndex\": 70, \"loadVectorIndex\": 70, \"stats\": 7, \"poll\": 8, \"syncCreateGroup\": 48, \"syncJoin\": 49, \"syncPass\": 50,
-    \"syncStep\": 51, \"syncStepRespond\": 51, \"syncStepRequest\": 51, \"syncAbort\": 52]
   let db = try await newDb()
   _ = try await db.freeSpaceBytes()
-  var checks = 0
-  for call in calls {
-    coreReply(try reply(call.answer))
-    let got = try await call.run(db)
-    need(got == call.want, \"\\(call.name) reads \\(got) and not \\(call.want)\")
-    let sent = coreRequest()
-    if let body = call.body {
-      let op = opcodes[String(call.name.prefix { $0 != \" \" })]!
-      need(try AlienDBCodec.encodeRequest(opCode: op, body: body) == sent.0, \"\\(call.name) sends \\(sent.0.map { $0 })\")
-    }
-    need(sent.1 == call.extra, \"\\(call.name) passes \\(sent.1)\")
-    /// The error for an answer with other values.
-    func reading(_ values: [AlienDBValue], isolation: isolated (any Actor)? = #isolation) async throws -> AlienDBError? {
-      coreReply(try reply(values))
-      return await failure { _ = try await call.run(db) }
-    }
-    for i in call.answer.indices {
-      for other in [.null, .bool(true), .int(1), .real(1), .string(\"s\"), .bytes(Data()), .list([]), .list([.list([.int(1)])])] as [AlienDBValue] {
-        if other == call.answer[i] { continue }
-        var values = call.answer
-        values[i] = other
-        // Any value of the right type is a good answer, but only an empty list is a list of everything.
-        let sameType: Bool
-        switch (call.answer[i], other) {
-        case (.bool, .bool), (.int, .int), (.bytes, .bytes): sameType = true
-        case (.list, .list([])): sameType = call.name != \"get\" && call.name != \"stats\"
-        default: sameType = call.name.hasPrefix(\"get\") && i == 1 && other == .null
-        }
-        let nilWire = (call.name.hasPrefix(\"syncPass\") || call.name == \"syncStepRequest\") && i == 1 || call.name == \"syncStepRespond\" && i == 0
-        let error = try await reading(values), good = call.loose.contains(i) || sameType || nilWire
-        need(error == (good ? nil : .badRecord), \"\\(call.name): \\(other) at \\(i) reads as \\(String(describing: error))\")
-        checks += 1
-      }
-    }
-    let anyLength = call.name == \"stats before an open\" || call.name.hasPrefix(\"query\")
-    let long = try await reading(call.answer + [.null]), short = try await reading(Array(call.answer.dropLast()))
-    need(long == (anyLength ? nil : .badRecord), \"\\(call.name): a long answer reads as \\(String(describing: long))\")
-    need(short == (call.name == \"query\" ? nil : .badRecord), \"\\(call.name): a short answer reads as \\(String(describing: short))\")
-    coreReply(response(Data([3, 1, 0, 0, 0, 0, 0, 0, 0])))
-    let scalar = await failure { _ = try await call.run(db) }
-    need(scalar == .badRecord, \"\\(call.name): a scalar reads as \\(String(describing: scalar))\")
-    checks += 5
-  }
+  let checks = try await checkTypedAnswers(db, calls)
   let extended = groups + [.int(6), .int(7), .int(8)]
   coreReply(try reply(extended))
   let groupResult = try await db.query(spec: [])
@@ -602,11 +573,78 @@ func typedCalls() async throws {
   print(\"[PASS] Swift typed calls: \\(calls.count) calls, \\(checks) answers\")
 }
 
+")
+
+;; Request and reply validation for the typed call matrix.
+(def- driver-typed-answers () -> str
+  "
+/// Check an SDK call's request, valid response, and the rejection of malformed responses.
+func checkTypedAnswers(_ db: AlienDB, _ calls: [Call]) async throws -> Int {
+  let opcodes: [String: UInt32] = [\"newId\": 17, \"write\": 16, \"get\": 18, \"query\": 19, \"search\": 20, \"unranked\": 20, \"vectorSearch\": 21,
+    \"saveVectorIndex\": 70, \"loadVectorIndex\": 70, \"stats\": 7, \"poll\": 8, \"syncCreateGroup\": 48, \"syncJoin\": 49, \"syncPass\": 50,
+    \"syncStep\": 51, \"syncStepRespond\": 51, \"syncStepRequest\": 51, \"syncAbort\": 52]
+  var checks = 0
+  for call in calls {
+    coreReply(try reply(call.answer))
+    let got = try await call.run(db)
+    need(got == call.want, \"\\(call.name) reads \\(got) and not \\(call.want)\")
+    let sent = coreRequest()
+    if let body = call.body {
+      let op = opcodes[String(call.name.prefix { $0 != \" \" })]!
+      need(try AlienDBCodec.encodeRequest(opCode: op, body: body) == sent.0, \"\\(call.name) sends \\(sent.0.map { $0 })\")
+    }
+    need(sent.1 == call.extra, \"\\(call.name) passes \\(sent.1)\")
+    /// The error for an answer with other values.
+    func reading(_ values: [AlienDBValue], isolation: isolated (any Actor)? = #isolation) async throws -> AlienDBError? {
+      coreReply(try reply(values))
+      return await failure { _ = try await call.run(db) }
+    }
+    for i in call.answer.indices {
+      for other in [.null, .bool(true), .int(1), .real(1), .string(\"s\"), .bytes(Data()), .list([]), .list([.list([.int(1)])])] as [AlienDBValue] {
+        if other == call.answer[i] { continue }
+        var values = call.answer
+        values[i] = other
+        // Any value of the right type is a good answer, but only an empty list is a list of everything.
+        let sameType: Bool
+        switch (call.answer[i], other) {
+        case (.bool, .bool), (.int, .int), (.bytes, .bytes): sameType = true
+        case (.list, .list([])): sameType = call.name != \"get\" && call.name != \"stats\"
+        default: sameType = call.name.hasPrefix(\"get\") && i == 1 && other == .null
+        }
+        let nilWire = (call.name.hasPrefix(\"syncPass\") || call.name == \"syncStepRequest\") && i == 1 || call.name == \"syncStepRespond\" && i == 0
+        let error = try await reading(values), good = call.loose.contains(i) || sameType || nilWire
+        need(error == (good ? nil : .badRecord), \"\\(call.name): \\(other) at \\(i) reads as \\(String(describing: error))\")
+        checks += 1
+      }
+    }
+    let anyLength = call.name == \"stats before an open\" || call.name.hasPrefix(\"query\")
+    let long = try await reading(call.answer + [.null]), short = try await reading(Array(call.answer.dropLast()))
+    need(long == (anyLength ? nil : .badRecord), \"\\(call.name): a long answer reads as \\(String(describing: long))\")
+    need(short == (call.name == \"query\" ? nil : .badRecord), \"\\(call.name): a short answer reads as \\(String(describing: short))\")
+    coreReply(response(Data([3, 1, 0, 0, 0, 0, 0, 0, 0])))
+    let scalar = await failure { _ = try await call.run(db) }
+    need(scalar == .badRecord, \"\\(call.name): a scalar reads as \\(String(describing: scalar))\")
+    checks += 5
+  }
+  return checks
+}
+
+")
+
+;; Native response buffers and errors on create, checkpoint, write, and sync.
+(def- driver-native-buffers () -> str
+  "
 /// Calls that hand bytes over as they are: creates, sealed sync and raw requests.
 func nativeBuffers() async throws {
   func bytes(_ first: UInt8) -> Data { Data((0..<32).map { first + $0 }) }
   let db = try await newDb(), key = SealConfig(dbId: bytes(1), dekAtRest: bytes(50)), input = Data([9, 8, 7]), output = Data([1, 2])
   coreReply(output)
+  func checkStatus(_ name: String, _ run: () async throws -> Void) async {
+    coreReplyStatus(-20, nil)
+    defer { coreReplyStatus(0, nil) }
+    let error = await failure(run)
+    need(error == .busy, \"\\(name) hides native BUSY: \\(String(describing: error))\")
+  }
   let big = Data(count: AlienDB.maxRequestBytes + 1)
   let calls: [(String, [Int64], @Sendable (Data) async throws -> Data)] = [
     (\"create\", [2, 32 << 20], { try await db.create(name: \"n\", createRequest: $0) }),
@@ -623,11 +661,13 @@ func nativeBuffers() async throws {
     let got = try await run((Data([0]) + input).dropFirst())
     let sent = coreRequest()
     need(got == output && sent.0 == input && sent.1 == extra, \"\\(name): \\(got.map { $0 }), \\(sent)\")
+    await checkStatus(name) { _ = try await run(input) }
     let none = await failure { _ = try await run(Data()) }, over = await failure { _ = try await run(big) }
     need(none == .requestTooLarge(0) && over == .requestTooLarge(big.count), \"\\(name): \\(String(describing: none)), \\(String(describing: over))\")
   }
   let pass = try await db.syncPassSealed(peerId: \"pq\", passId: 3, budgetRoundTrips: 4), sent = coreRequest()
   need(pass.outEnvelope == output && pass.kind == 6 && pass.clockSkew && sent.0 == Data(\"pq\".utf8) && sent.1 == [3, 4], \"syncPassSealed: \\(pass), \\(sent)\")
+  await checkStatus(\"syncPassSealed\") { _ = try await db.syncPassSealed(peerId: \"pq\", passId: 3, budgetRoundTrips: 4) }
   let role = await failure { _ = try await db.syncStepSealed(role: 2, peerId: \"p\", inSealedEnvelope: input) }
   need(role == .badArg, \"role 2: \\(String(describing: role))\")
   // The size of a request is checked before the key, and the key before the core sees either.
@@ -642,6 +682,39 @@ func nativeBuffers() async throws {
   try await db.shutdown()
 }
 
+/// A native durability loss reaches both the thrown error and the observation stream.
+func nativeDurabilityLosses() async throws {
+  let db = try await newDb()
+  let losses = await db.durabilityLossEvents()
+  let request = try AlienDBCodec.encodeRequest(opCode: 7, body: .null)
+  let op: AlienDBWriteOp = .delete(tableId: 1, pk: 1)
+  let calls: [(String, [AlienDBValue], () async throws -> Void)] = [
+    (\"execRaw\", [], { _ = try await db.execRaw(request) }),
+    (\"write\", [.int(1), .int(2), .list([])], { _ = try await db.write(ops: [op], flush: true) }),
+    (\"syncJoin\", [.int(1), .int(2), .null, .bool(true)], { _ = try await db.syncJoin(groupId: 1, freeBytes: 100) }),
+    (\"maintainCheckpoint\", [.list([])], { _ = try await db.maintainCheckpoint() }),
+  ]
+  var expected: [AlienDBDurabilityLossEvent] = []
+  for (i, (name, values, run)) in calls.enumerated() {
+    let lsn = UInt64(30 + i * 10)
+    expected.append(AlienDBDurabilityLossEvent(fromLsn: lsn, toLsn: lsn + 1))
+    coreReply(try reply(values))
+    coreReplyStatus(-15, lsn)
+    let error = await failure(run)
+    coreReplyStatus(0, nil)
+    need(error == .durabilityLost(fromLsn: lsn, toLsn: lsn + 1),
+         \"\\(name) hides native durability loss range: \\(String(describing: error))\")
+  }
+  try await db.shutdown()
+  var observed: [AlienDBDurabilityLossEvent] = []
+  for await loss in losses { observed.append(loss) }
+  need(observed == expected, \"buffered native durability loss events: \\(observed)\")
+}
+")
+
+;; Bridge validation and executor queue checks.
+(def- driver-bridge () -> str
+  "
 /// Bridge names are checked by the native validators, and hints keep the newest generation of each pair.
 func bridgeRules() async throws {
   let long = String(repeating: \"a\", count: 64)
@@ -751,6 +824,11 @@ func response(_ payload: Data) -> Data {
 func wire() async throws {
   var checks = 0
   func check(_ ok: Bool, _ label: String) { need(ok, label); checks += 1 }
+  let fields: [AlienDBValue] = [.int(42)]
+  check(try fields.field(0, \\.asInt) == 42, \"in-bounds field\")
+  for index in [-1, fields.count, Int.max] {
+    check(codecFailure { _ = try fields.field(index, \\.asInt) } == .badRecord, \"out-of-bounds field \\(index)\")
+  }
   let request = unhex(requestHex), reply = unhex(responseHex)
   let text = String(decoding: unhex(\"68c3a900f09f8c8d\"), as: UTF8.self)
   let value: AlienDBValue = .list([.null, .bool(false), .bool(true), .int(-(1 << 60)), .int((1 << 60) - 1),
@@ -838,6 +916,11 @@ func wire() async throws {
   print(\"[PASS] Swift ADMP wire: \\(checks) checks\")
 }
 
+")
+
+;; Database name validation at the native boundary.
+(def- driver-database-names () -> str
+  "
 func databaseNames() async throws {
   let db = try await newDb(nil)
   let valid = [\"a\", \"AZaz09_-\", String(repeating: \"a\", count: 120)]
@@ -879,15 +962,17 @@ func databaseNames() async throws {
          (_m (write-file (p "module.modulemap")
                (cat "module AlienDBMobileCore {\n" (hdr "adm_types.h") (hdr "adm_store.h") (hdr "adm_core.h") "export *\n}\n")))
          (_h (write-file (p "core.h") (cat "#include \"" core "/adm_core.h\"\n")))
-         (_c (write-file (p "core.swift") (cat (core-swift) (core-rest-swift))))
-         (_d (write-file (p "driver.swift") (cat (driver-calls) (driver-ends) (wire-fixture) (wire-checks)))))
+         (_c (write-file (p "core.swift") (cat (core-swift) (core-lifecycle-swift) (core-rest-swift))))
+         (_d (write-file (p "driver.swift") (cat (driver-calls) (driver-lifecycle) (driver-typed-calls) (driver-typed-answers)
+                                                   (driver-native-buffers) (driver-bridge) (wire-fixture) (wire-checks)
+                                                   (driver-database-names)))))
     (cond ((fx> (step "compile native codec"
                   (list (sh/path-join root "build/alien") "--target" target "-O2" "--allow-static-mut" "--allow-crc32"
                         "--verify-ir" "--file" (sh/path-join core "adm_codec_s.als") "--out-obj" (p "codec.o")) "") 0) 1)
-          ((fx> (step "swiftc core" (list swiftc "-parse-as-library" "-swift-version" "6" "-module-name" "StandInCore"
+          ((fx> (step "swiftc core" (list swiftc "-warnings-as-errors" "-parse-as-library" "-swift-version" "6" "-module-name" "StandInCore"
                                           "-import-objc-header" (p "core.h") "-emit-object" (p "core.swift") "-o" (p "core.o")) "") 0) 1)
           ((fx> (step "swiftc AlienDBMobile"
-                  (append (list swiftc "-parse-as-library" "-swift-version" "6" "-module-name" "AlienDBMobile" "-I" wd)
+                  (append (list swiftc "-warnings-as-errors" "-parse-as-library" "-swift-version" "6" "-module-name" "AlienDBMobile" "-I" wd)
                           (append srcs (list (p "driver.swift") (p "core.o") (p "codec.o") "-o" (p "driver")))) "") 0) 1)
           (t (step "driver" (list (p "driver")) "SWIFT_HOST_OK")))))
 

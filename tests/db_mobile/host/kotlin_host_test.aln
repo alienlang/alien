@@ -57,7 +57,7 @@
 ;; The one Android class that the SDK file uses.
 (def- context-stub () -> str "package android.content\nopen class Context(val dataDir: java.io.File)\n")
 
-;; Driver, part 1: the native side, shared helpers, and the cancellation checks.
+;; Driver, part 1: imports and the JNI stand-in.
 (def- driver-core () -> str
   "package com.alien.dbmobile
 
@@ -185,6 +185,11 @@ object Fake {
   }
 }
 
+")
+
+;; Shared driver helpers and cancelled caller checks.
+(def- driver-helpers () -> str
+  "
 fun need(ok: Boolean, what: String) { if (!ok) throw AssertionError(what) }
 fun newDb() = AlienDB.create(android.content.Context(java.io.File(\"/nonexistent\")))
 suspend fun fails(block: suspend () -> Unit): AlienDBException? =
@@ -463,7 +468,7 @@ suspend fun races() = withTimeout(60_000) {
 }
 ")
 
-;; Driver, part 6: observers, engine statuses, constructors, and main.
+;; Driver, part 5: slow observers.
 (def- driver-observe () -> str
   "
 /** A busy collector still gets the newest hint and the newest 16 losses, and both flows end with the database. */
@@ -511,6 +516,11 @@ suspend fun slowCollectors() = withTimeout(20_000) {
   db.shutdown()
 }
 
+")
+
+;; Wire fixtures, bounds checks, and codec parity.
+(def- driver-wire () -> str
+  "
 /** Frame a test-only ADMR response, including status codes the Alien encoder declines. */
 fun response(body: AdmqValue, status: Int = 0): ByteArray {
   val m = AdmqValue.encodeRequest(status, body)
@@ -609,6 +619,11 @@ suspend fun wireContract(fixtures: java.io.File) {
   wireBounds()
 }
 
+")
+
+;; Native routing, engine statuses, constructors, and main.
+(def- driver-routing () -> str
+  "
 /** Keep the durable routes and byte-specific diagnostics visible to Kotlin callers. */
 suspend fun wireRouting() {
   val db = newDb()
@@ -640,7 +655,21 @@ suspend fun wireRouting() {
     \"durable sync pass\")
   need(db.syncStep(1L, \"peer\", byteArrayOf(1), 22L, freeBytes = 33L)[3].asInt() == 3L &&
     Fake.request[12].toInt() == 51, \"durable sync step\")
-  need(Fake.count(\"nativeDbSyncStepDurable\") == 6, \"durable sync native entry point\")
+  val syncCalls = Fake.count(\"nativeDbSyncStepDurable\")
+  need(syncCalls == 6, \"durable sync native entry point\")
+  db.closeDatabase()
+  val samples = Fake.count(\"nativeFreeSpaceBytes\")
+  for (freeBytes in listOf(null, 33L)) {
+    val closed = listOf(
+      fails { db.syncCreateGroup(11L, freeBytes) },
+      fails { db.syncJoin(11L, freeBytes) },
+      fails { db.syncStep(1L, \"peer\", byteArrayOf(1), 22L, freeBytes = freeBytes) }
+    )
+    need(closed.all { it?.status == AlienDBStatus.BAD_ARG && it.message == \"database handle is not open\" },
+      \"durable sync without an open handle: $closed\")
+  }
+  need(Fake.count(\"nativeFreeSpaceBytes\") == samples && Fake.count(\"nativeDbSyncStepDurable\") == syncCalls,
+    \"durable sync without an open handle reached JNI\")
   db.shutdown()
 }
 
@@ -685,6 +714,11 @@ fun main(args: Array<String>) = runBlocking {
   println(\"KOTLIN_HOST_OK\")
 }
 
+")
+
+;; Conversions and expectations for the typed call matrix.
+(def- typed-call-helpers () -> str
+  "
 fun v(x: Any?): AdmqValue = when (x) {
   null -> AdmqValue.Null
   is AdmqValue -> x
@@ -706,6 +740,11 @@ fun show(x: Any?): String = (if (x is ByteArray) x.toList() else x).toString().r
 class Call(val name: String, val op: Int, val body: Any?, val answer: List<Any?>, val want: Any?, val size: Boolean = true,
            val strict: Map<Int, String> = mapOf(), val run: suspend (AlienDB) -> Any?)
 
+")
+
+;; Typed calls and malformed answers.
+(def- driver-typed-calls () -> str
+  "
 suspend fun typedCalls() {
   val wire = byteArrayOf(7, 8)
   val ids = listOf(4, 9)
@@ -845,6 +884,11 @@ suspend fun typedCalls() {
   db.shutdown()
 }
 
+")
+
+;; Native buffer, scalar, and observer reopen checks.
+(def- driver-native-calls () -> str
+  "
 /** Calls that hand bytes over as they are, and those that only have a status. */
 suspend fun nativeCalls() {
   val key = SealConfig(ByteArray(32) { 1 }, ByteArray(32) { 2 }, 77L, ByteArray(32) { 3 }, 88L)
@@ -954,7 +998,9 @@ suspend fun reopenObservers() = withTimeout(20_000) {
   (let* ((src (sh/path-join root (sdk-file))) (p (lambda ((n str)) -> str (sh/path-join wd n)))
          (_c (write-file (p "Context.kt") (context-stub)))
          (_f (write-file (p "AlienDB.kt") (s/join-nonempty (fake-lines (s/split-lines (read-file src)) nil "" nil nil) "\n")))
-         (_d (write-file (p "Driver.kt") (cat (driver-core) (driver-stand-in) (driver-teardown) (driver-races) (driver-observe))))
+         (_d (write-file (p "Driver.kt") (cat (driver-core) (driver-helpers) (driver-stand-in) (driver-teardown) (driver-races)
+                                             (driver-observe) (driver-wire) (driver-routing) (typed-call-helpers)
+                                             (driver-typed-calls) (driver-native-calls))))
          (fixtures (write-wire-fixtures wd))
          (bad (step "kotlinc -Werror AlienDB.kt" (list kotlinc "-Werror" "-cp" jar "-d" (p "sdk.jar") (p "Context.kt") src) "")))
     (cond ((not fixtures) (need nil "cannot encode Alien wire fixtures"))
