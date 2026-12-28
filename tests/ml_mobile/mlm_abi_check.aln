@@ -27,7 +27,7 @@
             (c "gcc" gc "host" "ampk.h" jni) (c "gcc" gc "host" "ampk_numerics.h" nil)
             (c "clang" cl "a64" "ampk.h" nil) (c "clang" cl "a64" "ampk_numerics.h" nil)
             (c "clang" wcl "wasm32" "ampk.h" nil) (c "clang" wcl "wasm32" "ampk_numerics.h" nil)
-            (make-job "clang++" (sh/sys-which "clang++") (ap/make-probe "host" "c++" "ampk.h" nil))
+            (make-job "clang++" (sh/which "clang++") (ap/make-probe "host" "c++" "ampk.h" nil))
             (make-job "g++" (real-gnu "g++") (ap/make-probe "host" "c++" "ampk.h" nil)))))
 
   ;; Compiler flags that select a probe's target and language; jni-dir holds jni.h.
@@ -77,9 +77,192 @@
     (if (null js) acc
       (check-jobs (cdr js) dir jni-dir strict (fx+ acc (check (car js) dir jni-dir strict)))))
 
+  ;; Each Alien record mirrors a model field (or the model itself). The next field bounds the nested record.
+  (def- run-structs () -> (list (list str))
+    (list (list "runstats" "metal_stats" "metal_exec_step"
+                "active profile fallback_reason object_created residual_bytes step_metal_bytes gpu_family os_build allowance_bytes")
+          (list "runprefix" "pi" "lay" "count s0=sec i0=idx i6=idx[6] unknown_optional meta")
+          (list "runlayout" "lay" "tok"
+                "r3_size r5_size slab_size kv_row_bytes kv_head_stride kv_side_stride kv_layer_stride eff_threads")
+          (list "runtok" "tok" "meta_sec" "sec_size special_bytes tok_tab_off trie vocab_idx vocab_idx_len byte_tok")
+          (list "rungrammar" "wpg" "wpg_tent" "len st hdr_len last_ts has_nots valid")
+          (list "runmodel" "" ""
+                (cat "state committed_pos eff_ctx max_stack_used slab_base weights_size budget_b_cg pi lay tok meta_sec "
+                     "r2_static r3_kv r0_bounce role_ptr tokens_in=role_ptr[1] pcm_in=role_ptr[2] logits_out=role_ptr[4] "
+                     "vad_prob_out=role_ptr[6] token_history=role_ptr[7] vad_state=role_ptr[9] vad_stage=role_ptr[10] "
+                     "logit_mask=role_ptr[13] role_size encoder_kv_size=role_size[8] vad_state_size=role_size[9] "
+                     "vad_stage_size=role_size[10] tier record_sp step_first_op step_op_count audio_first_op audio_op_count "
+                     "vad_first_op vad_op_count image_first_op image_op_count enc_state wm "
+                     "wpg wpg_tent wasm_ingress_ptr ffi_emb_dim metal_ctx metal_active metal_stats"))))
+
+  ;; Read the ampk_model section of Clang's record layout. Direct and nested fields have 3 and 5 spaces after "|".
+  (def- model-offsets ((lines (list str)) (active bool) (parent str) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (null lines) acc
+      (let* ((line (car lines)) (bar (s/index-of line "|")) (body (if (< bar 0) "" (sub line (+ bar 1) (len line)))))
+        (cond
+          ((not active) (model-offsets (cdr lines) (equal body " struct ampk_model") "" acc))
+          ((s/starts-with body " [sizeof=") acc)
+          ((or (s/starts-with body "     ") (s/starts-with body "   "))
+           (let* ((nested (s/starts-with body "     ")) (trimmed (s/trim-right body))
+                  (name (sub trimmed (+ 1 (s/last-index-of trimmed " ")) (len trimmed)))
+                  (off (s/parse-int-strict (s/trim (sub line 0 bar)))))
+             (if (or (null off) (s/starts-with body "       "))
+               (model-offsets (cdr lines) t parent acc)
+               (model-offsets (cdr lines) t (if nested parent name)
+                 (cons (cons (if nested (cat parent "." name) name) off) acc)))))
+          (t (model-offsets (cdr lines) t parent acc))))))
+
+  ;; Keep missing macro values and fields distinct from offset zero.
+  (def- abi-number ((key str) (rows (list (pair str i64)))) -> i64
+    (cond ((null rows) -1) ((equal key (caar rows)) (cdar rows)) (t (abi-number key (cdr rows)))))
+
+  ;; Read the compiler's own size and field-offset macros.
+  (def- alien-offsets ((lines (list str)) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (null lines) acc
+      (let* ((words (s/split-ws (car lines)))
+             (value (if (and (= (len words) 3) (equal (car words) "#define"))
+                        (s/parse-int-strict (nth 2 words)) nil)))
+        (alien-offsets (cdr lines) (if (null value) acc (cons (cons (cadr words) value) acc))))))
+
+  ;; Clang prints the array base. Compute the offset of an aliased element using its target width.
+  (def- field-offset ((path str) (ptr i64) (rows (list (pair str i64)))) -> i64
+    (let ((i (s/index-of path "[")))
+      (if (< i 0) (abi-number path rows)
+        (let* ((array (sub path 0 i)) (base (abi-number array rows))
+               (index (s/parse-int-strict (sub path (+ i 1) (- (len path) 1))))
+               (width (cond ((equal array "role_ptr") ptr) ((equal array "role_size") 8) (t 4))))
+          (if (or (< base 0) (null index)) -1 (+ base (* width index)))))))
+
+  ;; Compare every named field against the compiler's model layout and reject missing entries.
+  (def- run-field-pins ((fields (list str)) (ty str) (parent str) (base i64) (ptr i64)
+                        (alien (list (pair str i64))) (c (list (pair str i64)))) -> bool (!io)
+    (if (null fields) t
+      (let* ((f (car fields)) (eq (s/index-of f "="))
+             (name (if (< eq 0) f (sub f 0 eq))) (path (if (< eq 0) f (sub f (+ eq 1) (len f))))
+             (offset (field-offset (cat parent path) ptr c)) (expected (abi-number (cat ty "_OFF_" name) alien)))
+        (if (and (>= offset base) (>= expected 0) (= (- offset base) expected))
+          (run-field-pins (cdr fields) ty parent base ptr alien c)
+          (progn (print-err (cat "[FAIL] model layout " ty "." name " differs from " parent path)) nil)))))
+
+  ;; Check the record sizes as well as field offsets. RunModel mirrors only the prefix.
+  (def- run-pins ((records (list (list str))) (ptr i64) (alien (list (pair str i64))) (c (list (pair str i64)))) -> bool (!io)
+    (if (null records) t
+      (let* ((r (car records)) (ty (car r)) (path (cadr r))
+             (base (if (equal path "") 0 (abi-number path c)))
+             (end (abi-number (nth 2 r) c)) (size (abi-number (cat ty "_SIZEOF") alien)))
+        (if (and (>= base 0) (or (equal path "") (and (> end base) (= (- end base) size))))
+          (and (run-field-pins (s/split-ws (nth 3 r)) ty (if (equal path "") "" (cat path ".")) base ptr alien c)
+               (run-pins (cdr records) ptr alien c))
+          (progn (print-err (cat "[FAIL] model layout size " ty)) nil)))))
+
+  ;; Emit one _Static_assert checking exact byte size and pointer-vs-non-pointer kind for every field in run-structs.
+  (def- run-field-type-asserts ((fields (list str)) (ty str) (parent str)) -> str
+    (if (null fields) ""
+      (let* ((f (car fields)) (eq (s/index-of f "="))
+             (name (if (< eq 0) f (sub f 0 eq))) (path (if (< eq 0) f (sub f (+ eq 1) (len f))))
+             (cpath (cat parent path))
+             (stmt
+               (cond
+                 ((or (equal name "gpu_family") (equal name "os_build") (equal name "byte_tok"))
+                  (cat "ARR_OK(" ty ", " name ", " cpath ");\n"))
+                 ((equal name "role_ptr")
+                  (cat "FIELD_OK(" ty ", role_ptr, role_ptr[0]);\n"))
+                 ((equal name "role_size")
+                  (cat "CHUNK_OK(" ty ", role_size, role_size[0], 8);\n"))
+                 ((equal name "s0")
+                  (cat "CHUNK_OK(" ty ", s0, pi.sec[0], 2);\n"))
+                 ((equal name "i0")
+                  (cat "CHUNK_OK(" ty ", i0, pi.idx[0], 2);\n"))
+                 ((equal name "wm")
+                  (cat "NONPTR_OK(" ty ", wm, 1024);\n"))
+                 ((and (equal ty "runprefix") (equal name "count"))
+                  (cat "NONPTR_OK(runprefix, count, 8);\n"))
+                 (t (cat "FIELD_OK(" ty ", " name ", " cpath ");\n")))))
+        (cat stmt (run-field-type-asserts (cdr fields) ty parent)))))
+
+  ;; Emit field-size and pointer-vs-integer assertions for every record in run-structs.
+  (def- run-record-type-asserts ((records (list (list str)))) -> str
+    (if (null records) ""
+      (let* ((r (car records)) (ty (car r)) (path (cadr r))
+             (parent (if (equal path "") "" (cat path "."))))
+        (cat (run-field-type-asserts (s/split-ws (nth 3 r)) ty parent)
+             (run-record-type-asserts (cdr records))))))
+
+  ;; Assert runword pointer width, exact void * pointer fields, and exact byte size + pointer-vs-integer kind for EVERY field.
+  (def- run-ptr-probe ((abi str)) -> str
+    (cat "#include \"ampk_rt_internal.h\"\n"
+         "#include \"" abi "\"\n"
+         "#define PTR_OK(S,F) _Static_assert(__builtin_types_compatible_p(__typeof__(((S *)0)->F), void *), #S \".\" #F)\n"
+         "#define FIELD_OK(S,F,C) _Static_assert(sizeof(((S *)0)->F) == sizeof(((ampk_model *)0)->C) && "
+         "(__builtin_classify_type(((S *)0)->F) == 5) == (__builtin_classify_type(((ampk_model *)0)->C) == 5), #S \".\" #F \" vs \" #C)\n"
+         "#define ARR_OK(S,F,C) _Static_assert(sizeof(((S *)0)->F) == sizeof(((ampk_model *)0)->C) && "
+         "__builtin_classify_type(((S *)0)->F) != 5, #S \".\" #F \" array\")\n"
+         "#define CHUNK_OK(S,F,C,N) _Static_assert(sizeof(((S *)0)->F) == (N) * sizeof(((ampk_model *)0)->C) && "
+         "__builtin_classify_type(((S *)0)->F) != 5, #S \".\" #F \" chunk\")\n"
+         "#define NONPTR_OK(S,F,SZ) _Static_assert(sizeof(((S *)0)->F) == (SZ) && "
+         "__builtin_classify_type(((S *)0)->F) != 5, #S \".\" #F \" nonptr\")\n"
+         "_Static_assert(sizeof(runword) == sizeof(void *), \"runword sizeof\");\n"
+         "PTR_OK(runword, p);\n"
+         "PTR_OK(runprefix, meta);\n"
+         "PTR_OK(runtok, sec); PTR_OK(runtok, trie); PTR_OK(runtok, vocab_idx);\n"
+         "PTR_OK(runmodel, slab_base); PTR_OK(runmodel, weights_base); PTR_OK(runmodel, weights_map_base);\n"
+         "PTR_OK(runmodel, meta_sec); PTR_OK(runmodel, tensors_sec); PTR_OK(runmodel, plan_sec); PTR_OK(runmodel, memplan_sec);\n"
+         "PTR_OK(runmodel, r2_static); PTR_OK(runmodel, r3_kv); PTR_OK(runmodel, r4_scratch); PTR_OK(runmodel, r0_bounce);\n"
+         "PTR_OK(runmodel, role_ptr); PTR_OK(runmodel, tokens_in); PTR_OK(runmodel, pcm_in); PTR_OK(runmodel, rgb_in);\n"
+         "PTR_OK(runmodel, logits_out); PTR_OK(runmodel, embedding_out); PTR_OK(runmodel, vad_prob_out);\n"
+         "PTR_OK(runmodel, token_history); PTR_OK(runmodel, encoder_kv); PTR_OK(runmodel, vad_state); PTR_OK(runmodel, vad_stage);\n"
+         "PTR_OK(runmodel, sampler_scratch); PTR_OK(runmodel, tokenizer_scratch); PTR_OK(runmodel, logit_mask);\n"
+         "PTR_OK(runmodel, tier); PTR_OK(runmodel, pool); PTR_OK(runmodel, par_run); PTR_OK(runmodel, par_run_dyn);\n"
+         "PTR_OK(runmodel, record_sp); PTR_OK(runmodel, wasm_ingress_ptr); PTR_OK(runmodel, metal_ctx);\n"
+         "FIELD_OK(runmodel, ffi_tok_count, ffi_tok_count);\n"
+         "FIELD_OK(runmodel, ffi_emb_dim, ffi_emb_dim);\n"
+         "FIELD_OK(runmodel, has_tok, has_tok);\n"
+         "FIELD_OK(runmodel, ledger_slot, ledger_slot);\n"
+         "FIELD_OK(runmodel, weights_mode, weights_mode);\n"
+         "FIELD_OK(runmodel, eff_threads, eff_threads);\n"
+         "FIELD_OK(runmodel, slab_size, slab_size);\n"
+         "FIELD_OK(runmodel, weights_map_size, weights_map_size);\n"
+         "FIELD_OK(runmodel, owned_bytes, owned_bytes);\n"
+         "FIELD_OK(runmodel, budget_b, budget_b);\n"
+         "FIELD_OK(runmodel, sampler_scratch_size, role_size[11]);\n"
+         "FIELD_OK(runmodel, tokenizer_scratch_size, role_size[12]);\n"
+         "FIELD_OK(runmodel, logit_mask_size, role_size[13]);\n"
+         "FIELD_OK(runmodel, wasm_ingress_cap, wasm_ingress_cap);\n"
+         "FIELD_OK(runmodel, wasm_max_input, wasm_max_input);\n"
+         "FIELD_OK(runmodel, wasm_ingress_valid, wasm_ingress_valid);\n"
+         "FIELD_OK(runmodel, metal_obj_created, metal_obj_created);\n"
+         (run-record-type-asserts (run-structs))))
+
+  ;; Compare the compiler's ABI metadata with Clang's view of the production model.
+  (def- check-run-leaves ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((label (cat "abi pins model leaves " c-target))
+           (stem (cat dir "/run_leaves_" c-target)) (abi (cat stem ".abi")))
+      (if (null cc)
+        (tc/skip (cat label ": clang not found"))
+        (let ((b (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--target" tgt "--file"
+                                   "ext/ml_mobile/ampk_run_s.als" "--emit-header" abi "--emit-struct-defs"
+                                   "--out-obj" (cat stem ".o")) "")))
+          (if (not (fx= (at b 0) 0))
+            (progn (print-err (cat "[FAIL] " label ": " (at b 1) (at b 2))) 1)
+            (let* ((probe (ap/make-probe c-target "c" "ampk.h" nil))
+                   (r (sh/exec-cmd (cons cc (append (probe-flags probe "")
+                         (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only" "ext/ml_mobile/ampk_run.c"))) ""))
+                   (rp (sh/exec-cmd (cons cc (append (probe-flags probe "") (list "-x" "c" "-fsyntax-only" "-")))
+                                    (run-ptr-probe abi)))
+                   (ptr (if (equal c-target "wasm32") 4 8)))
+              (cond
+                ((not (fx= (at r 0) 0)) (print-err (cat "[FAIL] " label ": " (at r 2))) 1)
+                ((not (fx= (at rp 0) 0)) (print-err (cat "[FAIL] " label " pointer types: " (at rp 2))) 1)
+                ((run-pins (run-structs) ptr (alien-offsets (s/split-lines (read-file abi)) nil)
+                           (model-offsets (s/split-lines (at r 1)) nil "" nil))
+                 (print (cat "[PASS] " label ": ampk_run_s.als mirrors ampk_model (offsets + pointer types)")) 0)
+                (t 1))))))))
+
   ;; Check every row with every compiler, reporting each run; returns failures and skip marks.
   (def check-all ((dir str) (jni-dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (check-jobs (jobs dir t) dir jni-dir t 0))
+    (let* ((host (check-run-leaves dir (or (sh/sys-which "clang") (sh/which "clang")) "x86-64-none" "host"))
+           (wasm (check-run-leaves dir (tc/find-wasm-clang dir) "wasm32-none" "wasm32")))
+      (check-jobs (jobs dir t) dir jni-dir t (fx+ host wasm))))
 
   ;; Whether every row matches under each compiler present. Silent unless a row differs. jni-dir is "" for a script that
   ;; does not use the JNI rows.

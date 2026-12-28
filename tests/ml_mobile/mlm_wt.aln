@@ -208,10 +208,17 @@
   ;; Mach-O prefixes all C symbols with a leading underscore; ELF does not.
   (def- archive-sym-prefix ((os str)) -> str (if (apple-os-p os) "_ampk_" "ampk_"))
 
+  ;; Every name after prefix p.
+  (def- map-prefix ((p str) (xs (list str))) -> (list str)
+    (if (null xs) nil (cons (cat p (car xs)) (map-prefix p (cdr xs)))))
+
   ;; llvm-nm sorts by name; compare the entire sequence, including multiplicity and the Mach-O ABI prefix.
   (def- exports ((tag str) (apple bool)) -> (list str)
-    (let ((p (cat (if apple "_" "") "ampk_" tag (if (equal tag "xxh64") "_e11_" "_e9_"))))
+    (let ((p (cat (if apple "_" "") "ampk_" tag (cond ((equal tag "xxh64") "_e11_") ((equal tag "run") "_") (t "_e9_")))))
       (cond
+        ((equal tag "run")
+         (map-prefix p (list "audio" "audio_end" "commit" "init" "kv" "prefill" "profile" "ready" "reset" "sync"
+                             "vad" "vad_end" "vad_reset" "vocab")))
         ((equal tag "xxh64") (list (cat p "final") (cat p "init") (cat p "update")))
         ((equal tag "tok") (list (cat p "build_vocab_idx") (cat p "token_span") (cat p "tokenize") (cat p "validate")))
         (t (list (cat p "grammar_run") (cat p "logit_prep") (cat p "meta_phase1") (cat p "meta_phase2"))))))
@@ -289,6 +296,7 @@
           (checked (list exe))
           (if (and (pairp lines) (archive-lines lines (archive-sym-prefix os))
                    (check-names nm (cat dir "/xxh64_native.o") "xxh64" apple)
+                   (check-names nm (cat dir "/ampk_run_s.o") "run" apple)
                    (check-names nm (cat dir "/tok_native.o") "tok" apple)
                    (check-names nm (cat dir "/whisper_native.o") "whisper" apple))
             (pass "Whisper + tokenizer: libampk.a namespace and tok_emit static link")
@@ -351,6 +359,8 @@
          (fail (cat "Mach-O globals not private external in " obj)))
         ((and (or (not apple) x) (not (tc/obj-symtab-hidden-ok-p (read-file obj) apple x)))
          (fail (cat "bad symbol bindings: " obj)))
+        ;; The model leaves follow pointers stored in ampk_model, so their null checks keep a trap.
+        ((equal tag "run") (pass (cat tag " " tgt ": " (str (len (exports tag nil))) " hidden globals, no undefined symbols")))
         ((not (scalar-ok od obj x (llvm-text-bytes sz obj))) (fail (cat "non-scalar or incomplete: " obj)))
         (t (pass (cat tag " " tgt ": " (str (len (exports tag nil))) " globals, scalar integer only, no native traps"))))))
 
@@ -358,7 +368,9 @@
   (def- targets ((nm str) (od str) (ro str) (sz str) (dir str) (ts (list str))) -> i64 (!io !exec !fs-ro)
     (if (null ts) 0
       (let* ((a (audit nm od ro sz dir "tok" (car ts))) (b (audit nm od ro sz dir "whisper" (car ts))))
-        (fx+ (fx+ a b) (fx+ (audit nm od ro sz dir "xxh64" (car ts)) (targets nm od ro sz dir (cdr ts)))))))
+        (fx+ (fx+ a b) (fx+ (fx+ (audit nm od ro sz dir "xxh64" (car ts))
+                                 (if (equal (car ts) "x86-64-apple-darwin") 0 (audit nm od ro sz dir "run" (car ts))))
+                            (targets nm od ro sz dir (cdr ts)))))))
 
   ;; Link each object separately and inspect the live function exports (linear memory is not a function).
   (def- wasm-link ((ld str) (node str) (dir str) (tag str)) -> i64 (!io !fs-ro !exec)

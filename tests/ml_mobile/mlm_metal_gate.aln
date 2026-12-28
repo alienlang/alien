@@ -278,7 +278,7 @@
     (let ((m "ext/ml_mobile/ampk_metal_meta.c") (o "ext/ml_mobile/ampk_open.c"))
       (list (list "ext/ml_mobile/ampk_run.c" "idx, 32," "idx, 31,")
             (list "ext/ml_mobile/ampk_run.c" "m->pi.idx[AMPK_SEC_PLAN]].size" "m->pi.idx[AMPK_SEC_PLAN]].flags")
-            (list "ext/ml_mobile/ampk_run.c" "AMPK_M_MODEL_KIND)) ? AMPK_OK" "AMPK_M_MODEL_KIND) + 1) ? AMPK_OK")
+            (list "ext/ml_mobile/ampk_run.c" "AMPK_M_MODEL_KIND))) bad" "AMPK_M_MODEL_KIND) + 1)) bad")
             (list m "(int64_t)m->lay.r4_size, (int64_t)m->lay.r5_off" "(int64_t)m->lay.r5_off, (int64_t)m->lay.r4_size")
             (list m "m->eff_ctx, m->step_first_op" "1, m->step_first_op")
             (list m "m->step_first_op, m->step_op_count," "m->step_first_op, 1,")

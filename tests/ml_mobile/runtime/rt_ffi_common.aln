@@ -5,7 +5,7 @@
 (module rt_ffi_common
   (export xalloc xfree xalloc-cstr xalloc-bytes mem-copy access-r open-ro fd-close fd-size fclose-fp
           host-sysname is-darwin-p is-darwin-arm64-p is-linux-p close-model close-if-open
-          err-msg slurp-file cb-mem-read-at cb-fd-read-at cb-seq-read cb-seq-size init-mem-reader
+          err-msg err-is slurp-file cb-mem-read-at cb-fd-read-at cb-seq-read cb-seq-size init-mem-reader
           init-fd-reader init-seq-reader write-open-opts write-sampling)
 
   (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
@@ -113,6 +113,11 @@
   (def err-msg ((err int)) -> str (!ffi)
     (let ((mp (ffi-read-ptr err 8)))
       (if (= mp 0) "" (let ((s (ffi-read-cstr mp 512))) (if (null s) "" s)))))
+
+  ;; Whether a call returned want and left that code and message in err.
+  (def err-is ((rc i64) (err int) (want i64) (msg str)) -> bool (!io !ffi)
+    (if (and (fx= rc want) (fx= (ffi-read-i32 err 0) want) (equal (err-msg err) msg)) t
+      (progn (print-err (cat "[FAIL] want " (str want) " '" msg "', got " (str rc) " '" (err-msg err) "'")) nil)))
 
   ;; Read entire regular readable file into exact-size calloc buffer; guards EACCES, non-regular files, and FIFO races.
   (def slurp-file ((path str)) -> (pair int i64) (!fs !ffi)

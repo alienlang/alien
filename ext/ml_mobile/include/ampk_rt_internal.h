@@ -66,9 +66,9 @@ struct ampk_model {
     int (*metal_sample_argmax)(struct ampk_model *m, int32_t *out_token);
 };
 typedef struct { uint64_t v[4], total; uint32_t memsize; uint8_t mem[32]; } ampk_xxh64_state;
-void ampk_xxh64_init(ampk_xxh64_state *s);
-void ampk_xxh64_update(ampk_xxh64_state *s, const uint8_t *data, size_t len);
-uint64_t ampk_xxh64_final(const ampk_xxh64_state *s);
+AMPK_INTERNAL void ampk_xxh64_init(ampk_xxh64_state *s);
+AMPK_INTERNAL void ampk_xxh64_update(ampk_xxh64_state *s, const uint8_t *data, size_t len);
+AMPK_INTERNAL uint64_t ampk_xxh64_final(const ampk_xxh64_state *s);
 static inline int ampk_set_err(ampk_err *e, int code, const char *msg) { if (e) { e->code = code; e->message = msg; } return code; }
 static inline int ampk_add48(uint64_t a, uint64_t b, uint64_t *out) {
     if (a >= AMPK_VALUE_LIMIT || b >= AMPK_VALUE_LIMIT || a > AMPK_VALUE_LIMIT - 1u - b) return 0;

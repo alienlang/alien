@@ -73,7 +73,7 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 ## 7. The Executor
 
 - **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{fenv,open,ffi,run,pool,sample,tok,whisper,audio,image,wasm,wasi}.c`, `ampk_tier_{scalar,neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`; internal headers in `ext/ml_mobile/include/`.
-  - 11 hidden zero-libc / zero-external-dependency Typed Alien-S integer objects (zero undefined symbols; zero
+  - 12 hidden zero-libc / zero-external-dependency Typed Alien-S integer objects (zero undefined symbols; zero
     relocations on native ELF, with permitted internal branch/function-index relocations on Mach-O and Wasm32):
     - 8 built via `ext/ml/kernels/build_fs_leaf_obj.aln` (`--strict-unpriv --verify-ir`):
       - `open_native_{fits,proc}.o` and `metal_meta_native.o` from `lib/ml_mobile/{open,metal}_native.aln`.
@@ -87,12 +87,16 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
       - `ampk_plan_s.o` from `ext/ml_mobile/ampk_plan_s.aln`: row ends and overlap (`ampk_view_end`,
         `ampk_view_hit`), workspace sizing (`ampk_plan_need`), and PLAN operation validation (`ampk_plan_ops`).
         The validator reuses the recent-write log for liveness, strided coverage and tight placement sweeps.
-    - 3 built directly via `build/alien --alien-s --hidden -Os --verify-ir` on Linux ELF, Apple Silicon Darwin
+    - 4 built directly via `build/alien --alien-s --hidden -Os --verify-ir` on Linux ELF, Apple Silicon Darwin
       (`Darwin-arm64`), and Wasm32 (Intel macOS runtime archives are excluded while FP/SIMD leaves target
       Apple Silicon Mach-O):
       - `xxh64_native.o` from `lib/ml_mobile_mods/ml_mobile_xxh64_native.aln` (seed-zero streaming package and KV hashes).
-        `ampk_run.c` pins the 80-byte state and passes disjoint lane and buffer slices to the update leaf.
+        `ampk_run.c` passes disjoint lane and buffer slices of the 80-byte state to the update leaf.
         Split stripes and complete input stripes use the same four-lane loop. Finalization is read-only.
+      - `ampk_run_s.o` from `ext/ml_mobile/ampk_run_s.als`: role binding, prefill chunks and commits, sampling and
+        reset admission, audio and VAD state, and the read-only accessors. `ampk_run.c` keeps the reader, token and
+        Metal function pointers, the calls into C kernels and the FP environment, the weak profile stubs and the
+        `ampk_err` message pointers. `test_abi_pins.aln` compares the leaves' view of `ampk_model` with the C struct.
       - `tok_native.o` from `lib/ml_mobile_mods/ml_mobile_tok_native.aln` (tokenizer validation, special-token trie, vocab index,
         and bounded indexed-heap BPE; paired with Lean-verified `ampk_view_piece` in `ampk_view_s.o` and wrapped by
         thin C11 `ext/ml_mobile/ampk_tok.c`).

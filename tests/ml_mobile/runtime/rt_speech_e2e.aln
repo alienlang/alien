@@ -22,6 +22,7 @@
 (extern-c c-token-bytes "ampk_token_bytes" ((m c-ptr) (tid i32) (out-p c-ptr) (out-n c-ptr)) -> i32)
 (extern-c c-audio-encode "ampk_audio_encode" ((m c-ptr) (pcm c-ptr) (n i32) (err c-ptr)) -> i32)
 (extern-c c-vad-step "ampk_vad_step" ((m c-ptr) (pcm c-ptr) (out-p c-ptr) (err c-ptr)) -> i32)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
 (extern-c c-vad-reset "ampk_vad_reset" ((m c-ptr) (err c-ptr)) -> i32)
 (extern-c c-xxh-init "ampk_xxh64_init" ((st c-ptr)) -> void)
 (extern-c c-xxh-update "ampk_xxh64_update" ((st c-ptr) (data c-ptr) (n u64)) -> void)
@@ -531,15 +532,17 @@
     (fc/xfree ct)
     ret))
 
-;; Verify rejected 1-token prefill returns AMPK_ERR_ARG and leaves committed_pos, state, KV, and LOGIT_MASK unchanged.
+;; Verify rejected prefill leaves committed position, decoder state, token history, KV, and logit mask unchanged.
 (def- check-reject-tok ((m int) (tok i64) (tbuf int) (s0 int) (s1 int) (h0 int) (h1 int) (err int)) -> bool (!ffi)
   (wb-state m s0)
   (wb-hashes m (+ h0 16) h0 (+ h0 8) 0 0)
   (ffi-write-i32 tbuf 0 tok)
-  (let ((rc (c-prefill m tbuf 1 err)))
+  (let* ((history (hash-role-u64 m (+ h0 16) 7))
+         (rc (c-prefill m tbuf 1 err)))
     (wb-state m s1)
     (wb-hashes m (+ h1 16) h1 (+ h1 8) 0 0)
     (and (fx= rc (k-err-arg))
+         (= history (hash-role-u64 m (+ h1 16) 7))
          (fx= (ffi-read-i32 s0 0) (ffi-read-i32 s1 0))
          (fx= (ffi-read-i32 s0 4) (ffi-read-i32 s1 4))
          (= (ffi-read-u64 h0 0) (ffi-read-u64 h1 0))
@@ -562,7 +565,7 @@
     (and (fx= rs (k-err-arg)) (fx= t1 -1) (fx= rd (k-err-arg)) (fx= t2 -1))))
 
 ;; Run all Whisper prompt-grammar negative cases on an English-only or multilingual model.
-(def- check-grammar-negs ((m int) (info int) (sp int) (tbuf int) (s0 int) (s1 int) (h0 int) (h1 int) (err int)) -> bool (!ffi)
+(def- check-grammar-negs ((m int) (info int) (sp int) (tbuf int) (s0 int) (s1 int) (h0 int) (h1 int) (err int)) -> bool (!io !ffi)
   (let* ((aw (wb-audio-window m))
          (voc (wb-vocab m))
          (pcm (if (fx> aw 0) (fc/xalloc (fx* aw 4)) 0)))
@@ -577,7 +580,7 @@
              (l0 (ffi-read-i32 info 28))
              (_ (fill-det-pcm pcm aw 610839776))
              (_ (ffi-write-i32 tbuf 0 sot))
-             (pre-ok (and (fx= (c-prefill m tbuf 1 err) (k-err-arg))
+             (pre-ok (and (fc/err-is (c-prefill m tbuf 1 err) err (k-err-arg) "Whisper encoder state not valid")
                           (fx= (c-append m sot err) (k-err-arg))
                           (check-sd-arg m sp (+ tbuf 4) err)
                           (fx= (c-reset m 0 err) (k-err-arg))
@@ -590,7 +593,8 @@
                            (check-sd-arg m sp (+ tbuf 4) err)
                            (check-reject-list m (list prev eot nots) tbuf s0 s1 h0 h1 err)
                            (fx= (c-append m 5 err) (k-ok))
-                           (fx= (c-sample m sp (+ tbuf 4) err) (k-err-arg))))
+                           (fc/err-is (c-append m nots err) err (k-err-arg) "token violates Whisper prompt grammar")
+                           (fc/err-is (c-sample m sp (+ tbuf 4) err) err (k-err-arg) "Whisper header incomplete")))
                  (ok2
                    (cond
                      ((not ok1) nil)
@@ -609,8 +613,15 @@
                  (check-reject-tok m nots tbuf s0 s1 h0 h1 err)
                  (fx= (c-append m eot err) (k-ok))
                  (check-reject-tok m 1 tbuf s0 s1 h0 h1 err)
-                 (fx= (c-decode m sp (+ tbuf 4) err) (k-err-arg))
-                 (not (fx= (wb-grammar-oob m) 0)))))))))
+                 (fc/err-is (c-decode m sp (+ tbuf 4) err) err (k-err-arg)
+                            "Whisper header incomplete or already at end of text")
+                 (not (fx= (wb-grammar-oob m) 0))
+                 ;; A rollback invalidates the LP64 ampk_model.wpg.valid (3572 + 20).
+                 (fx= (ffi-read-u32 m 3592) 1)
+                 (fx= (c-reset m 1 err) (k-ok))
+                 (fx= (ffi-read-u32 m 3592) 0)
+                 (check-sd-arg m sp (+ tbuf 4) err)
+                 (fx= (ffi-read-u32 m 3592) 0))))))))
 
 ;; Verify 30s -> 5s encode equality (long followed by short == fresh short) and invalid sample counts.
 (def- check-30s-to-5s ((path str) (n-long i64) (n-short i64)) -> bool (!io !ffi)
@@ -682,7 +693,8 @@
                    (mid (fx* (fxshr aw 1) 4))
                    (saved (ffi-read-u32 pcm mid))
                    (_ (ffi-write-i32 pcm mid 2143289344))
-                   (ok2 (and ok1 (fx= (c-audio-encode m pcm aw err) (k-err-nonfinite))))
+                   (ok2 (and ok1 (fc/err-is (c-audio-encode m pcm aw err) err (k-err-nonfinite)
+                                          "non-finite PCM sample in audio_encode")))
                    (_ (wb-state m st))
                    (_ (wb-hashes m (+ hb 24) 0 0 (+ hb 16) 0))
                    (_ (ffi-write-i32 tbuf 4 -1))
@@ -699,7 +711,8 @@
                    (nf (if (fx< awf aw) awf aw))
                    (_ (wb-hashes mf (+ hb 24) 0 0 hb 0))
                    (zf (ffi-read-u64 hb 0))
-                   (ok6 (and ok5 (fx= (c-audio-encode mf pcm nf err) (k-err-nonfinite))))
+                   (ok6 (and ok5 (fc/err-is (c-audio-encode mf pcm nf err) err (k-err-nonfinite)
+                                          "AUDIO_ENCODE execution failed")))
                    (_ (wb-state mf st))
                    (_ (wb-hashes mf (+ hb 24) 0 0 (+ hb 16) 0)))
               (and ok6 (fx= (ffi-read-i32 st 8) (k-enc-none)) (= (ffi-read-u64 hb 16) zf)
@@ -870,9 +883,24 @@
          (bits (ffi-read-u32 probp 0)))
     (if (and (fx= rc (k-ok)) (vad-prob-valid-p bits)) bits -1)))
 
+;; A successful step copies the nonzero staged LSTM state into the persistent role.
+(def- check-vad-commit ((m int) (pcm int) (probp int) (xxh int) (err int)) -> bool (!io !ffi)
+  (fill-det-pcm pcm 512 77)
+  (let ((before (hash-role-u64 m xxh 9))
+        (state (md/model-role m 9)) (stage (md/model-role m 10))
+        (size (md/model-role-size m 9)))
+    (if (and (> size 0) (<= size (md/model-role-size m 10)) (not (= state 0)) (not (= stage 0))
+             (fx>= (vad-step-valid m pcm probp err) 0)
+             (not (= before (hash-role-u64 m xxh 9)))
+             (fx= (c-memcmp state stage size) 0))
+      t
+      (progn (print-err "[FAIL] VAD state commit did not persist the staged LSTM state") nil))))
+
 ;; Verify failed VAD steps (NaN PCM on biased model + LSTM gate overflow on ovf model) leave VAD_STATE & prob sentinel intact.
-(def- check-vad-faults ((mb int) (mo int) (pcm int) (z512 int) (xxh int) (out32 int) (probp int) (hb int) (err int)) -> bool (!ffi)
+(def- check-vad-faults ((mb int) (mo int) (pcm int) (z512 int) (xxh int) (out32 int) (probp int) (hb int) (err int)) -> bool (!io !ffi)
   (if (or (not (fx= (c-vad-reset mb err) (k-ok)))
+          (not (check-vad-commit mb pcm probp xxh err))
+          (not (fx= (c-vad-reset mb err) (k-ok)))
           (not (run-vad-stream mb pcm probp xxh out32 10 err)))
     nil
     (progn
@@ -885,7 +913,7 @@
                (p-nan (ffi-read-u32 probp 0)))
           (wb-hashes mb xxh 0 0 0 (+ hb 8))
           (cond
-            ((or (not (fx= r-nan (k-err-nonfinite))) (= st0 0) (not (= (ffi-read-u64 hb 8) st0)) (not (fx= p-nan 1048576000)))
+            ((or (not (fc/err-is r-nan err (k-err-nonfinite) "non-finite PCM sample in vad_step")) (= st0 0) (not (= (ffi-read-u64 hb 8) st0)) (not (fx= p-nan 1048576000)))
              nil)
             ((fx< (vad-step-valid mo z512 probp err) 0) nil)
             (t
@@ -898,7 +926,7 @@
                         (p-ov (ffi-read-u32 probp 0)))
                    (wb-hashes mo xxh 0 0 0 (+ hb 8))
                    (cond
-                     ((or (not (fx= r-ov (k-err-nonfinite))) (= so0 0) (not (= (ffi-read-u64 hb 8) so0)) (not (fx= p-ov 1056964608)))
+                     ((or (not (fc/err-is r-ov err (k-err-nonfinite) "VAD_STEP execution failed")) (= so0 0) (not (= (ffi-read-u64 hb 8) so0)) (not (fx= p-ov 1056964608)))
                       nil)
                      (t
                       (let ((p3 (vad-step-valid mo z512 probp err)))

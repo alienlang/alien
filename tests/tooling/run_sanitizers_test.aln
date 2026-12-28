@@ -843,6 +843,7 @@
                                                      (sh/path-join wd "mlm_tok_native.o")
                                                      (sh/path-join wd "mlm_whisper_native.o")
                                                      (sh/path-join wd "mlm_xxh64_native.o")
+                                                     (sh/path-join wd "mlm_ampk_run_s.o")
                                                      (sh/path-join wd (cat "mlm_" stem ".o")) (art wd t0 "ampk_fenv.o")
                                                      (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o")
                                                      "-pthread" "-lm" "-o" (art wd t0 (cat "ampk_" stem))))))))
@@ -960,6 +961,8 @@
                                              (alien-s-leaf-job "ml_mobile rt_pool_callbacks.o build"
                                                "tests/ml_mobile/runtime/rt_pool_callbacks.aln"
                                                (sh/path-join wd "mlm_rt_pool_callbacks.o"))
+                                             (alien-s-leaf-job "ml_mobile ampk_run_s.o build" "ext/ml_mobile/ampk_run_s.als"
+                                               (sh/path-join wd "mlm_ampk_run_s.o"))
                                              (mlm-fs-leaf-spec wd "ml_mobile xxh64_native.o build"
                                                "lib/ml_mobile_mods/ml_mobile_xxh64_native.aln" "xa-mlm-xxh64-e11-src"
                                                "mlm_xxh64_native.o")
