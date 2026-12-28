@@ -7,15 +7,18 @@
 ;;;   5. The same host against a shared libaudio.so under -Wl,-z,lazy and LD_DEBUG=bindings, where the
 ;;;      constructor has to resolve every callback call before the first dispatch runs.
 ;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.7, 8.1, 8.2, and 8.6). Prints `[SKIP]` when tools are absent.
+;;; Compiles, links and untimed runs that don't depend on each other share one bounded pool per stage. The two runs that
+;;; bound the commit latency at 1 us run alone, so the pool can't slow them down.
 
 (import audio_rt_host_helpers :only (find-root-at find-tool host-alien-target
-           compile-driver-object compile-alien-s-obj compile-shim-bridge compile-aa-duplex-leaf compile-sanitizer-main probe-sanitizer
+           compile-aa-duplex-leaf compile-sanitizer-main probe-sanitizer
            check-clang-layouts check-clang-prototypes shim-common-layout-pins clang-header-type tok-at first-defined-dynsym))
 (import result :as res)
 (import bridges.leaf_abi_build :as probe)
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
+(import common_util :only (imax imin))
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.emit_c11 :as c11)
 
@@ -30,8 +33,53 @@
 ;; Standard output of `cmd`, or nil after reporting that `what` failed with everything it printed.
 (def- run-out ((cmd (list str)) (what str)) -> (? str) (!io !exec)
   (let ((r (sh/exec-cmd cmd "")))
-    (if (fx= (at r 0) 0) (at r 1)
-      (progn (fail (cat what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))) nil))))
+    (output what r)))
+
+;; Standard output of the finished command `what`, or nil after reporting that it failed with everything it printed.
+(def- output ((what str) (r (tuple i64 str str))) -> (? str) !io
+  (if (fx= (at r 0) 0) (at r 1)
+    (progn (fail (cat what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))) nil)))
+
+;; One command with its label, and the exit code, stdout and stderr of every finished command by label.
+(type Job (pair str (list str)))
+(type Done (map str (tuple i64 str str)))
+
+;; How many commands run at once: AUDIO_RT_SUB_JOBS in 1..16, else at most 2 when the package runner already runs other
+;; suites beside this one (ALIEN_AUDIO_RT_JOBS above 1), else at most 4. This is c11_oracle_test.aln's policy.
+(def- pool-width () -> i64 (!fs-ro !exec)
+  (let ((fixed (env-width "AUDIO_RT_SUB_JOBS")))
+    (if (fx> fixed 0) fixed
+      (imax 1 (imin (sh/nproc) (if (fx> (env-width "ALIEN_AUDIO_RT_JOBS") 1) 2 4))))))
+
+;; Environment variable `name` as a pool width in 1..16, or 0 when it isn't one.
+(def- env-width ((name str)) -> i64 !exec
+  (let ((n (or (s/parse-uint (or (sh/getenv name) "")) 0)))
+    (if (and (fixnump n) (fx> n 0) (fx<= n 16)) n 0)))
+
+;; Run independent commands in one bounded pool. Put the longest first.
+(def- pool ((width i64) (jobs (list Job))) -> Done (!io !fs-ro !exec !actors !try)
+  (by-label (sh/run-parallel width (job-specs jobs)) (map)))
+
+;; The pool's form of each command: no extra environment, directory or time limit.
+(def- job-specs ((jobs (list Job))) -> (list (tuple str (list str) (? (list (pair str (? str)))) (? str) (? i64)))
+  (if (null jobs) nil (cons (vec (car (car jobs)) (cdr (car jobs)) nil nil nil) (job-specs (cdr jobs)))))
+
+;; Index pool results by label.
+(def- by-label ((results (list (tuple str i64 str str i64))) (acc Done)) -> Done
+  (if (null results) acc
+    (let ((r (car results))) (by-label (cdr results) (put acc (at r 0) (vec (at r 1) (at r 2) (at r 3)))))))
+
+;; The result of the command labeled `what`. One that never ran counts as failed.
+(def- result-of ((done Done) (what str)) -> (tuple i64 str str)
+  (map-get-or done what (vec 127 "" "the pool returned no result")))
+
+;; Standard output of the pool's command `what`, or nil after reporting its failure.
+(def- output-of ((done Done) (what str)) -> (? str) !io (output what (result-of done what)))
+
+;; True when every one of `jobs` succeeded. Every failure is reported.
+(def- all-passed ((done Done) (jobs (list Job))) -> bool !io
+  (or (null jobs)
+      (let ((out (output-of done (car (car jobs))))) (and (all-passed done (cdr jobs)) (not (null out))))))
 
 ;; Link `bin` with `cmd`, run it, and return its trimmed output, or nil after reporting either failure.
 (def- link-run ((cmd (list str)) (bin str) (what str)) -> (? str) (!io !exec)
@@ -42,10 +90,30 @@
 ;; Sum of the failure counts in `counts`.
 (def- total ((counts (list i64))) -> i64 (if (null counts) 0 (fx+ (car counts) (total (cdr counts)))))
 
-;; The objects in `objs`, or nil when a compile left one of them out.
-(def- all-built ((objs (list (? str))) (acc (list str))) -> (? (list str))
-  (if (null objs) (reverse acc)
-    (if-some (obj (car objs)) (all-built (cdr objs) (cons obj acc)) nil)))
+;; A binary of the suite: its name, the command that links it (without its output), and its run's environment.
+(type Bin (tuple str (list str) (list str)))
+(def- bin ((name str) (link (list str)) (env (list str))) -> Bin (vec name link env))
+
+;; The link command of each binary.
+(def- link-jobs ((tmp str) (bins (list Bin))) -> (list Job)
+  (if (null bins) nil
+    (let ((b (car bins)))
+      (cons (cons (cat "link " (at b 0)) (append (at b 1) (list "-o" (sh/path-join tmp (at b 0))))) (link-jobs tmp (cdr bins))))))
+
+;; True when the binary `name` linked. The link stage already reported one that didn't.
+(def- linked? ((linked Done) (name str)) -> bool (fx= (at (result-of linked (cat "link " name)) 0) 0))
+
+;; The run of each binary that linked.
+(def- run-jobs ((tmp str) (linked Done) (bins (list Bin))) -> (list Job)
+  (if (null bins) nil
+    (let* ((b (car bins)) (rest (run-jobs tmp linked (cdr bins))))
+      (if (not (linked? linked (at b 0))) rest
+        (cons (cons (cat "run " (at b 0)) (append (at b 2) (list (sh/path-join tmp (at b 0))))) rest)))))
+
+;; Trimmed output of a binary's run, or nil after reporting its failure. One that didn't link has no run to report.
+(def- ran ((linked Done) (done Done) (name str)) -> (? str) !io
+  (if (not (linked? linked name)) nil
+    (if-some (out (output-of done (cat "run " name))) (s/trim out) nil)))
 
 ;; Strict C11 compile command for the shims, with the generated headers of `tmp`.
 (def- c11-cmd ((cc str) (root str) (tmp str)) -> (list str)
@@ -54,54 +122,76 @@
 ;; The host's ELF reader under either of its names.
 (def- find-readelf () -> (? str) !exec (or (find-tool "readelf") (find-tool "llvm-readelf")))
 
-;; Compile a checked-in driver with the shared leaf ABI modules available.
-(def- compile-driver-obj ((root str) (tmp str) (src str) (out str)) -> (? str) (!io !exec)
-  (compile-driver-object root (sh/path-join root src) "" (sh/path-join tmp out)
-                         (list "--lib-dir" (sh/path-join root "tests/audio_rt")
-                               "--lib-dir" (sh/path-join root "tests/audio_rt/bridges"))))
+;; One verified Alien compile of `rel` to `out` in `tmp`. `driver-job` compiles a checked-in driver with the shared leaf
+;; ABI modules available. `leaf-job` compiles a hidden Typed Alien-S module and generates its header next to the object, so
+;; the C shims use prototypes from the compile that made the object.
+(def- alien-job ((root str) (tmp str) (target str) (rel str) (out str) (flags (list str))) -> Job
+  (cons (cat "compile " out)
+        (append (list (sh/path-join root "build/alien") "-O2" "--verify-ir" "--target" target
+                      "--file" (sh/path-join root rel) "--out-obj" (sh/path-join tmp out))
+                flags)))
+(def- driver-job ((root str) (tmp str) (target str) (rel str) (out str)) -> Job
+  (alien-job root tmp target (cat "tests/audio_rt/" rel) out
+             (list "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt")
+                   "--lib-dir" (sh/path-join root "tests/audio_rt/bridges") "--strict-types" "--caps" "ffi,io")))
+(def- leaf-job ((root str) (tmp str) (target str) (rel str) (name str) (flags (list str))) -> Job
+  (alien-job root tmp target rel (cat name ".o")
+             (append (list "--alien-s" "--hidden" "--emit-header" (sh/path-join tmp (cat name ".h"))) flags)))
 
-;; Link the independent leaf checks to the same object the production shims use.
-(def- run-mobile-leaf-unit ((cc str) (root str) (tmp str) (shim-obj str)) -> i64 (!io !fs-ro !exec)
-  (if-some (driver (compile-driver-obj root tmp "tests/audio_rt/bridges/native_mobile_leaf_driver.aln" "mobile_leaf_driver.o"))
-    (if-some (out (link-run (list cc driver shim-obj) (sh/path-join tmp "mobile_leaf_unit") "mobile leaf unit"))
-      (progn (print out) 0)
-      1)
-    1))
+;; Every Alien object of the suite, longest first: the drivers, the bridge and its atomics, and the leaves, with TSan
+;; builds of the ones that synchronize. `cxx` and `glibc` tell whether the comparator and the lazy-binding runs, which
+;; link the two Oboe drivers, can run here.
+(def- alien-jobs ((root str) (tmp str) (target str) (cxx bool) (glibc bool)) -> (list Job)
+  (let ((leaf (lambda ((rel str) (name str) (flags (list str))) -> Job (leaf-job root tmp target rel name flags)))
+        (driver (lambda ((rel str) (out str)) -> Job (driver-job root tmp target rel out)))
+        (atomics "tests/audio_rt/bridges/audio_bridge_atomic_s.aln")
+        (atomic-flags (list "--alien-s" "--hidden" "--allow-static-mut"))
+        (core "ext/audio_rt/native/adsp_native_core_leaf_s.aln")
+        (ca "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln")
+        (fp "--allow-fp-simd"))
+    (append
+      (list
+        (driver "bridges/native_shim_driver.aln" "native_shim_driver.o")
+        (alien-job root tmp target "tests/audio_rt/bridges/native_shim_bridge.aln" "nsb_bridge.o"
+                   (list "--lib-dir" (sh/path-join root "lib") "--strict-types" "--lib" "--lib-prefix" "nsb_" "--caps" "ffi"))
+        (driver "bridges/native_mobile_leaf_driver.aln" "mobile_leaf_driver.o"))
+      (if cxx (list (driver "android/oboe_comparator_driver.aln" "oboe_driver.o")) nil)
+      (list
+        (driver "bridges/coreaudio_absent_capture_driver.aln" "ca_absent_cap_reg.o")
+        (leaf "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s" (list fp "--emit-leaf-sigs"))
+        (driver "bridges/native_timestamp_driver.aln" "fp_leaf_parity.o")
+        (leaf "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s" nil)
+        (leaf "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln" "adsp_coreaudio_core_leaf_s" nil)
+        (leaf ca "adsp_coreaudio_duplex_leaf_s" nil)
+        (leaf ca "adsp_coreaudio_duplex_leaf_s_tsan" (list "--tsan-atomics"))
+        (leaf core "adsp_native_core_leaf_s" (list fp))
+        (leaf core "adsp_native_core_leaf_s_tsan" (list fp "--tsan-atomics"))
+        (driver "bridges/native_host_policy_driver.aln" "host_policy_unit.o"))
+      (if glibc (list (driver "android/oboe_lazy_driver.aln" "oboe-lazy.o")) nil)
+      (list
+        (leaf "tests/audio_rt/audio_test_cb_s.aln" "audio_test_cb_s" (list fp))
+        (leaf "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln" "adsp_aaudio_core_leaf_s" nil)
+        (leaf "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s" nil)
+        (leaf "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s" nil)
+        (leaf "ext/audio_rt/android/adsp_oboe_host_leaf_s.aln" "adsp_oboe_host_leaf_s" nil)
+        (leaf "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln" "adsp_coreaudio_host_leaf_s" (list fp))
+        (leaf "ext/audio_rt/android/adsp_aaudio_host_leaf_s.aln" "adsp_aaudio_host_leaf_s" nil)
+        (alien-job root tmp target atomics "audio_bridge_atomic.o" atomic-flags)
+        (alien-job root tmp target atomics "audio_bridge_atomic_tsan.o" (append atomic-flags (list "--tsan-atomics")))))))
 
-;; The negative duplex count sits in the far slot, because unchecked packing there wouldn't also produce -1.
-;; The driver exits with the number of the case group that failed.
-(def- run-host-policy-unit ((cc str) (root str) (tmp str) (objects (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (if-some (driver (compile-driver-obj root tmp "tests/audio_rt/bridges/native_host_policy_driver.aln" "host_policy_unit.o"))
-    (if-some (_out (link-run (append (list cc driver) objects) (sh/path-join tmp "host_policy_unit") "host policy unit case group"))
-      (pass "AAudio and CoreAudio host policy boundaries")
-      1)
-    1))
-
-;; Compile `tests/audio_rt/audio_test_cb_s.aln` under `--alien-s --hidden --allow-fp-simd --verify-ir` with its
-;; `--emit-header` (pinned by the Clang header audit, so prototype drift fails the build), and audit the object:
-;; 0 UND symbols, 0 `.rodata` constant-pool sections, and 0 `__atomic_*` references.
-(def- compile-cb-s-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
-  (let* ((tgt (host-alien-target))
-         (obj (sh/path-join tmp "audio_test_cb_s.o"))
-         (r (if (equal tgt "")
-              (list 1 "" "unsupported host target")
-              (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
-                                 "--target" tgt "--file" (sh/path-join root "tests/audio_rt/audio_test_cb_s.aln")
-                                 "--out-obj" obj "--emit-header" (sh/path-join tmp "audio_test_cb_s.h"))
-                           "")))
-         (nm (find-tool "nm"))
-         (re (find-readelf)))
-    (cond
-      ((not (fx= (at r 0) 0)) (progn (fail (cat "compile audio_test_cb_s.aln:\n" (at r 1) (at r 2))) nil))
-      ((or (null nm) (null re)) (progn (skip "(audio_test_cb_s.o audit): nm/readelf not found") obj))
-      (t
-       (let ((ru (run-out (list nm "-u" obj) "nm -u audio_test_cb_s.o"))
-             (ra (run-out (list nm obj) "nm audio_test_cb_s.o"))
-             (rs (run-out (list re "-SW" obj) "readelf -SW audio_test_cb_s.o")))
-         (if (and ru ra rs (equal (s/trim ru) "") (not (s/contains ra "__atomic"))
-                  (s/contains rs ".text") (not (s/contains rs ".rodata")))
-           (progn (pass "audio_test_cb_s.o --allow-fp-simd: 0 UND, 0 .rodata, 0 __atomic_*") obj)
-           (progn (fail (cat "audio_test_cb_s.o audit:\n" (or ru "") (or ra "") (or rs ""))) nil)))))))
+;; Audit the compiled `audio_test_cb_s.aln`: 0 UND symbols, 0 `.rodata` constant-pool sections, and 0 `__atomic_*`
+;; references. The Clang header audit pins the prototypes in its generated header.
+(def- audit-cb-s-obj ((obj str)) -> bool (!io !fs-ro !exec)
+  (let ((nm (find-tool "nm"))
+        (re (find-readelf)))
+    (if (or (null nm) (null re)) (progn (skip "(audio_test_cb_s.o audit): nm/readelf not found") t)
+      (let ((ru (run-out (list nm "-u" obj) "nm -u audio_test_cb_s.o"))
+            (ra (run-out (list nm obj) "nm audio_test_cb_s.o"))
+            (rs (run-out (list re "-SW" obj) "readelf -SW audio_test_cb_s.o")))
+        (if (and ru ra rs (equal (s/trim ru) "") (not (s/contains ra "__atomic"))
+                 (s/contains rs ".text") (not (s/contains rs ".rodata")))
+          (progn (pass "audio_test_cb_s.o --allow-fp-simd: 0 UND, 0 .rodata, 0 __atomic_*") t)
+          (progn (fail (cat "audio_test_cb_s.o audit:\n" (or ru "") (or ra "") (or rs ""))) nil))))))
 
 ;; Supply headers directly to Clang so compiler-reported layout and prototype
 ;; data can be checked against the offsets and signatures used by Alien FFI.
@@ -257,58 +347,92 @@
              (check-byte-order macros)))
       nil)))
 
-;; Emit the real header inlines and promote just the functions Alien calls.
+;; Emit the real header inlines for each `(tag flags)` row.
 ;; Keeping the original bodies in each Clang mode also instruments their atomics.
-(def- compile-header-inlines ((clang str) (root str) (tmp str) (tag str) (flags (list str))) -> (? str) (!io !exec)
-  (if-some (objcopy (or (find-tool "llvm-objcopy") (find-tool "objcopy")))
-    (let* ((obj (sh/path-join tmp (cat "shim_inlines_" tag ".o")))
-           (what (cat "native shim header inlines (" tag ")"))
-           (cc (run-out
-                 (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                               "-ffunction-sections" "-Dinline=inline __attribute__((used))"
-                               (cat "-I" (sh/path-join root "ext/audio_rt"))
-                               "-include" (if (or (equal tag "capture") (equal tag "oboe")) "native/adsp_gate.h" "native/adsp_swap_rack.h")
-                               "-x" "c" "-c" "/dev/null" "-o" obj)
-                         flags) what))
-           (promoted (list "gate_init" "gate_publish_ready" "gate_open" "gate_try_enter" "gate_mark_gap"
-                           "swap_rack_active_latency" "swap_rack_active_idx" "swap_rack_state")))
-      (if (and cc (run-out (append (cons objcopy (globalize-flags promoted)) (list obj)) what)) obj nil))
-    (progn (fail "native shim header inlines: objcopy not found") nil)))
+(def- inlines-obj ((tmp str) (tag str)) -> str (sh/path-join tmp (cat "shim_inlines_" tag ".o")))
+(def- inline-jobs ((clang str) (root str) (tmp str) (rows Modes)) -> (list Job)
+  (if (null rows) nil
+    (let ((tag (car (car rows))))
+      (cons (cons (cat "native shim header inlines (" tag ")")
+                  (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                "-ffunction-sections" "-Dinline=inline __attribute__((used))"
+                                (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                "-include" (if (or (equal tag "capture") (equal tag "oboe")) "native/adsp_gate.h" "native/adsp_swap_rack.h")
+                                "-x" "c" "-c" "/dev/null" "-o" (inlines-obj tmp tag))
+                          (cdr (car rows))))
+            (inline-jobs clang root tmp (cdr rows))))))
+
+;; Promote just the functions Alien calls in every compiled inline object.
+(def- promote-inlines ((objcopy str) (tmp str) (rows Modes)) -> bool (!io !exec)
+  (or (null rows)
+      (let ((tag (car (car rows)))
+            (promoted (list "gate_init" "gate_publish_ready" "gate_open" "gate_try_enter" "gate_mark_gap"
+                            "swap_rack_active_latency" "swap_rack_active_idx" "swap_rack_state")))
+        (and (run-out (append (cons objcopy (globalize-flags promoted)) (list (inlines-obj tmp tag))) (cat "native shim header inlines (" tag ")"))
+             (promote-inlines objcopy tmp (cdr rows))))))
 
 ;; The objcopy flags that make `adsp_<name>` external for each of `names`.
 (def- globalize-flags ((names (list str))) -> (list str)
   (if (null names) nil (cons (cat "--globalize-symbol=adsp_" (car names)) (globalize-flags (cdr names)))))
 
-;; Link the Alien driver, Typed Alien-S leaves, and native adapters in the requested mode. `objs` holds the objects that
-;; every mode shares, and `xtra` the bridge and its two builds of each atomic module, plain and then TSan.
-(def- build-and-run-shim ((clang str) (root str) (tmp str) (ksrc str) (objs (? (list str))) (xtra (? (list str)))
-                          (tag str) (extra-cc (list str)) (preload str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((tsan (equal tag "tsan")) (sanitized (or tsan (equal tag "asan_ubsan"))))
-    (cond
-      ((or (null objs) (null xtra)) 1)
-      ((and sanitized (not (probe-sanitizer clang tmp tag extra-cc (sh/path-join tmp "san_probe.o"))))
-       (skip (cat "(" tag "): sanitizer runtime unavailable")))
-      (t
-       (if-some (inlines (compile-header-inlines clang root tmp tag (if (equal tag "rt_interpose") nil extra-cc)))
-         (let* ((bin (sh/path-join tmp (cat "shim_" tag)))
-                (inc (sh/path-join root "ext/audio_rt"))
-                (srcs (append objs
-                        (list (sh/path-join tmp (if tsan "adsp_native_core_leaf_s_tsan.o" "adsp_native_core_leaf_s.o"))
-                              (at xtra 0) (at xtra (if tsan 2 1)) (at xtra (if tsan 4 3))
-                              (sh/path-join inc "native/adsp_gate.c") (sh/path-join inc "native/adsp_fifo.c")
-                              (sh/path-join inc "native/adsp_swap_rack.c")
-                              (sh/path-join inc "apple/adsp_coreaudio_core.c") (sh/path-join inc "apple/adsp_coreaudio_duplex.c")
-                              (sh/path-join inc "android/adsp_aaudio_core.c") (sh/path-join inc "android/adsp_aaudio_duplex.c")
-                              inlines ksrc)))
-                (run-cmd (if (equal preload "") (list bin) (list "sh" "-c" (cat "LD_PRELOAD=" preload " " bin)))))
-           (if-some (_built (run-out (append (c11-cmd clang root tmp) extra-cc srcs (list "-pthread" "-lm" "-o" bin)) (cat "compile " tag)))
-             (if-some (out (run-out (append (list "env" "-u" "ADSP_SHIM_UNTIMED" (if sanitized "ADSP_SHIM_SANITIZED=1" "ADSP_SHIM_SANITIZED=0"))
-                                            run-cmd) (cat "run " tag)))
-               (progn (if (equal tag "rt_interpose") (print (s/trim out)) nil)
-                      (pass tag))
-               1)
-             1))
-         1)))))
+;; Build modes of the suite with their flags. The timed ones bound the commit latency, and the interposer mode also links
+;; and preloads `so`.
+(type Modes (list (pair str (list str))))
+(def- timed-modes ((tmp str) (so str)) -> Modes
+  (list (cons "ubsan_trap" (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+        (cons "rt_interpose" (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" so (cat "-Wl,-rpath," tmp)))))
+
+;; Compiler flags of the two sanitizers that need a runtime library.
+(def- sanitizer-flags ((tag str)) -> (list str)
+  (list "-g" (if (equal tag "tsan") "-fsanitize=thread" "-fsanitize=address,undefined") "-fno-omit-frame-pointer"))
+
+;; The modes among `tags` whose sanitizer runtime this host has. Report a skip for each of the others.
+(def- sanitized-modes ((clang str) (tmp str) (tags (list str))) -> Modes (!io !exec)
+  (cond ((null tags) nil)
+        ((probe-sanitizer clang tmp (car tags) (sanitizer-flags (car tags)) (sh/path-join tmp "san_probe.o"))
+         (cons (cons (car tags) (sanitizer-flags (car tags))) (sanitized-modes clang tmp (cdr tags))))
+        (t (skip (cat "(" (car tags) "): sanitizer runtime unavailable")) (sanitized-modes clang tmp (cdr tags)))))
+
+;; The inline objects' flags: the modes' own, except that the interposer's only matter to its link. `cxx` adds the
+;; Oboe comparator's object.
+(def- inline-rows ((rows Modes) (cxx bool)) -> Modes
+  (if (null rows)
+    (cons (cons "capture" (list "-fsanitize=undefined" "-fsanitize-trap=undefined")) (if cxx (list (cons "oboe" nil)) nil))
+    (cons (if (equal (car (car rows)) "rt_interpose") (cons "rt_interpose" nil) (car rows)) (inline-rows (cdr rows) cxx))))
+
+;; The Alien driver, Typed Alien-S leaves and native adapters linked in every mode. TSan links the TSan builds of the
+;; synchronizing leaves. Only the sanitized modes and Valgrind may skip the 1 us commit bound.
+(def- shim-bins ((clang str) (root str) (tmp str) (ksrc str) (so str) (rows Modes)) -> (list Bin)
+  (if (null rows) nil
+    (let* ((tag (car (car rows))) (sanitized (or (equal tag "tsan") (equal tag "asan_ubsan")))
+           (tsan (if (equal tag "tsan") "_tsan.o" ".o"))
+           (obj (lambda ((name str)) -> str (sh/path-join tmp name)))
+           (src (lambda ((rel str)) -> str (sh/path-join root (cat "ext/audio_rt/" rel)))))
+      (cons (bin (cat "shim_" tag)
+                 (append (c11-cmd clang root tmp) (cdr (car rows))
+                         (list (obj "native_shim_driver.o") (obj "adsp_native_leaf_s.o") (obj "adsp_shim_leaf_s.o")
+                               (obj "adsp_coreaudio_core_leaf_s.o") (obj "adsp_aaudio_core_leaf_s.o") (obj "audio_test_cb_s.o")
+                               (obj "adsp_aaudio_duplex_leaf_s.o") (obj (cat "adsp_native_core_leaf_s" tsan))
+                               (obj "nsb_bridge.o") (obj (cat "audio_bridge_atomic" tsan)) (obj (cat "adsp_coreaudio_duplex_leaf_s" tsan))
+                               (src "native/adsp_gate.c") (src "native/adsp_fifo.c") (src "native/adsp_swap_rack.c")
+                               (src "apple/adsp_coreaudio_core.c") (src "apple/adsp_coreaudio_duplex.c")
+                               (src "android/adsp_aaudio_core.c") (src "android/adsp_aaudio_duplex.c")
+                               (inlines-obj tmp tag) ksrc "-pthread" "-lm"))
+                 (append (list "env" "-u" "ADSP_SHIM_UNTIMED" (if sanitized "ADSP_SHIM_SANITIZED=1" "ADSP_SHIM_SANITIZED=0"))
+                         (if (equal tag "rt_interpose") (list (cat "LD_PRELOAD=" so)) nil)))
+            (shim-bins clang root tmp ksrc so (cdr rows))))))
+
+;; Report one mode's run.
+(def- check-shim ((linked Done) (done Done) (tag str)) -> i64 !io
+  (if-some (out (ran linked done (cat "shim_" tag)))
+    (progn (if (equal tag "rt_interpose") (print out) nil)
+           (pass tag))
+    1))
+
+;; Report every mode's run and return how many failed.
+(def- check-shims ((linked Done) (done Done) (modes Modes)) -> i64 !io
+  (if (null modes) 0
+    (let ((r (check-shim linked done (car (car modes))))) (fx+ r (check-shims linked done (cdr modes))))))
 
 ;; Compile the public header as strict C++17 and check both getter declarations.
 (def- check-swap-rack-cxx17 ((clangxx str) (root str)) -> i64 (!io !exec)
@@ -340,13 +464,18 @@
          (cat cur-fn " -> " (s/trim ln)))
         (t (find-rt-mem-reloc (cdr lines) cur-fn in-rt))))))
 
-;; Compile `adsp_swap_rack.c` with `cc` and its core leaves, and audit all RT-path functions (incl. helpers) for zero
-;; libcalls and zero references to the shim module.
-(def- audit-swap-rack-one ((cc str) (od str) (root str) (tmp str) (tag str)) -> i64 (!io !fs-ro !exec)
-  (let* ((obj (sh/path-join tmp (cat "adsp_swap_rack_" tag ".o")))
-         (built (run-out (append (c11-cmd cc root tmp) (list "-fPIC" "-DADSP_CORE_S=1" "-c" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c") "-o" obj))
-                         (cat "compile adsp_swap_rack.c (" tag ")")))
-         (raw (if built (run-out (list od "-dr" obj) (cat "objdump -dr (" tag ")")) nil))
+;; Compile `adsp_swap_rack.c` and its core leaves with `cc` for the audit below.
+(def- swap-rack-obj ((tmp str) (tag str)) -> str (sh/path-join tmp (cat "adsp_swap_rack_" tag ".o")))
+(def- swap-rack-job ((cc str) (root str) (tmp str) (tag str)) -> Job
+  (cons (cat "compile adsp_swap_rack.c (" tag ")")
+        (append (c11-cmd cc root tmp)
+                (list "-fPIC" "-DADSP_CORE_S=1" "-c" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c") "-o" (swap-rack-obj tmp tag)))))
+
+;; Audit all RT-path functions (incl. helpers) of one compiled swap rack for zero libcalls and zero references to the
+;; shim module.
+(def- audit-swap-rack-one ((od str) (tmp str) (tag str)) -> i64 (!io !exec)
+  (let* ((obj (swap-rack-obj tmp tag))
+         (raw (run-out (list od "-dr" obj) (cat "objdump -dr (" tag ")")))
          (syms (if raw (run-out (list od "-t" obj) (cat "objdump -t (" tag ")")) nil)))
     (if (or (null raw) (null syms)) 1
       (let ((hdr (if (s/contains raw "file format mach-o") "<_adsp_swap_rack_process>:" "<adsp_swap_rack_process>:"))
@@ -359,30 +488,58 @@
 
 ;; Verify the swap rack across all RT functions (clang + gcc if present): the core leaves are
 ;; unconditional now, so no configuration may reference the shim module or a libc buffer call.
-(def- check-swap-rack-zero-plt ((clang str) (root str) (tmp str)) -> i64 (!io !fs-ro !exec)
-  (if-some (od (find-tool "objdump"))
-    (let* ((r0 (audit-swap-rack-one clang od root tmp "clang_core"))
-           (gcc (find-tool "gcc"))
-           (rg (if-some (gp gcc)
-                 (audit-swap-rack-one gp od root tmp "gcc_core")
-                 (skip "(swap rack zero-PLT gcc): gcc not found"))))
+(def- check-swap-rack-zero-plt ((tmp str) (objdump (? str)) (gcc (? str))) -> i64 (!io !exec)
+  (if-some (od objdump)
+    (let* ((r0 (audit-swap-rack-one od tmp "clang_core"))
+           (rg (if (null gcc) (skip "(swap rack zero-PLT gcc): gcc not found") (audit-swap-rack-one od tmp "gcc_core"))))
       (if (fx= (fx+ r0 rg) 0)
         (pass (cat "adsp_swap_rack RT+helpers 0 memcpy/memset@PLT, core leaves: clang" (if (null gcc) "" "+gcc")))
         1))
     (skip "(swap rack zero-PLT): objdump not found")))
 
+;; The shim objects the Oboe binaries link.
+(def- oboe-shims ((tmp str)) -> (list str)
+  (list (sh/path-join tmp "adsp_native_leaf_s.o") (sh/path-join tmp "adsp_shim_leaf_s.o")
+        (sh/path-join tmp "adsp_aaudio_core_leaf_s.o") (sh/path-join tmp "adsp_native_core_leaf_s.o")))
+
+;; True when glibc's dynamic linker runs this host's programs. The lazy-binding trace needs it.
+(def- glibc-host? () -> bool (!fs-ro !exec)
+  (let ((ver (if-some (p (find-tool "ldd"))
+               (let ((r (sh/exec-cmd (list p "--version") ""))) (cat (at r 1) (at r 2))) "")))
+    (and (s/contains (host-alien-target) "-linux")
+         (or (s/contains ver "GNU libc") (s/contains ver "glibc") (s/contains ver "GLIBC")))))
+
+;; Link libaudio.so for the lazy-binding runs.
+(def- libaudio-job ((clang str) (root str) (tmp str)) -> Job
+  (cons "lazy ELF compile"
+        (append (c11-cmd clang root tmp)
+                (list "-shared" "-fPIC" "-Wl,-z,defs" (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                      (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c"))
+                (oboe-shims tmp) (list "-pthread" "-lm" "-o" (sh/path-join tmp "libaudio.so")))))
+
+;; Compile the C++ comparator, the kernel and both native shims.
+(def- oboe-jobs ((clangxx str) (clang str) (root str) (tmp str) (ksrc str)) -> (list Job)
+  (let ((src (lambda ((rel str)) -> str (sh/path-join root (cat "ext/audio_rt/" rel))))
+        (obj (lambda ((name str)) -> str (sh/path-join tmp name)))
+        (inc (cat "-I" (sh/path-join root "ext/audio_rt"))))
+    (list
+      (cons "compile Oboe comparator kernel" (list clang "-std=c11" "-O2" inc "-c" ksrc "-o" (obj "oboe_kernel.o")))
+      (cons "oboe_test compile adsp_aaudio_core.c"
+            (append (c11-cmd clang root tmp) (list "-c" (src "android/adsp_aaudio_core.c") "-o" (obj "oboe_aa.o"))))
+      (cons "compile Oboe comparator"
+            (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" inc (cat "-I" tmp)
+                  "-c" (sh/path-join root "tests/audio_rt/native_oboe_test.cc") "-o" (obj "oboe_cxx.o")))
+      (cons "oboe_test compile adsp_gate.c"
+            (append (c11-cmd clang root tmp) (list "-c" (src "native/adsp_gate.c") "-o" (obj "oboe_gate.o")))))))
+
 ;; Link the Alien parity driver to the C++ comparator, both native shims and the kernel. The driver exits with the
 ;; number of the case that failed.
-(def- build-and-run-oboe ((clangxx str) (clang str) (root str) (tmp str) (objs (list str))) -> i64 (!io !exec)
-  (let* ((inc (sh/path-join root "ext/audio_rt"))
-         (gate (sh/path-join tmp "oboe_gate.o"))
-         (aa (sh/path-join tmp "oboe_aa.o"))
-         (cc (append (c11-cmd clang root tmp) (list "-c")))
-         (rg (run-out (append cc (list (sh/path-join inc "native/adsp_gate.c") "-o" gate)) "oboe_test compile"))
-         (ra (run-out (append cc (list (sh/path-join inc "android/adsp_aaudio_core.c") "-o" aa)) "oboe_test compile")))
-    (if (and rg ra (link-run (append (cons clangxx objs) (list gate aa "-pthread" "-lm")) (sh/path-join tmp "oboe_test") "oboe_test case"))
-      (progn (print "[OK] native_oboe_test (C++17 parity, teardown, GAP, counters and zero-fill)") 0)
-      1)))
+(def- run-oboe ((clangxx str) (tmp str) (objs (list str))) -> i64 (!io !exec)
+  (if (link-run (append (list clangxx (sh/path-join tmp "oboe_driver.o")) objs (oboe-shims tmp)
+                        (list (sh/path-join tmp "oboe_gate.o") (sh/path-join tmp "oboe_aa.o") "-pthread" "-lm"))
+                (sh/path-join tmp "oboe_test") "oboe_test case")
+    (progn (print "[OK] native_oboe_test (C++17 parity, teardown, GAP, counters and zero-fill)") 0)
+    1))
 
 ;; Position of `needle` in `text` at or after `pos`, or -1 when there is none or `pos` is already missing.
 (def- lazy-find ((text str) (needle str) (pos i64)) -> i64
@@ -418,57 +575,32 @@
                              " record_frames=" (str rec) " first-binding-after-dispatch=" (str late)))
              1))))
 
-;; Build libaudio.so and audit three fresh processes with glibc's lazy-binding trace.
-(def- check-lazy-elf-prebind ((clangxx str) (clang str) (root str) (tmp str) (shims (list str)) (objs (list str)))
-    -> i64 (!io !fs-ro !exec)
-  (let* ((ver (if-some (p (find-tool "ldd"))
-                (let ((r (sh/exec-cmd (list p "--version") ""))) (cat (at r 1) (at r 2))) ""))
-         (glibc (or (s/contains ver "GNU libc") (s/contains ver "glibc") (s/contains ver "GLIBC"))))
-    (if (or (not (s/contains (host-alien-target) "-linux")) (not glibc))
-      (skip "(lazy ELF prebind): needs Linux with the glibc dynamic linker")
-      (let* ((inc (sh/path-join root "ext/audio_rt"))
-             (bin (sh/path-join tmp "lazy_consumer"))
-             (driver (compile-driver-obj root tmp "tests/audio_rt/android/oboe_lazy_driver.aln" "oboe-lazy.o"))
-             (so (run-out (append (c11-cmd clang root tmp)
-                                  (list "-shared" "-fPIC" "-Wl,-z,defs" (sh/path-join inc "native/adsp_gate.c")
-                                        (sh/path-join inc "android/adsp_aaudio_core.c"))
-                                  shims (list "-pthread" "-lm" "-o" (sh/path-join tmp "libaudio.so"))) "lazy ELF compile"))
-             (linked (if (and driver so)
-                       (run-out (append (list clangxx driver) objs
-                                        (list (cat "-L" tmp) "-laudio" (cat "-Wl,-rpath," tmp) "-Wl,-z,lazy" "-lm" "-o" bin)) "lazy ELF link")
-                       nil)))
-        (if (null linked) 1
-          (total (list (check-lazy-mode bin "0" "zero-frame closed gate")
-                       (check-lazy-mode bin "c" "closed-gate zero-fill")
-                       (check-lazy-mode bin "e" "render-error zero-fill"))))))))
+;; Audit three fresh processes linked against libaudio.so with glibc's lazy-binding trace.
+(def- check-lazy-elf-prebind ((clangxx str) (tmp str) (glibc bool) (objs (list str))) -> i64 (!io !fs-ro !exec)
+  (if (not glibc)
+    (skip "(lazy ELF prebind): needs Linux with the glibc dynamic linker")
+    (let ((bin (sh/path-join tmp "lazy_consumer")))
+      (if (null (run-out (append (list clangxx (sh/path-join tmp "oboe-lazy.o")) objs
+                                 (list (cat "-L" tmp) "-laudio" (cat "-Wl,-rpath," tmp) "-Wl,-z,lazy" "-lm" "-o" bin)) "lazy ELF link"))
+        1
+        (total (list (check-lazy-mode bin "0" "zero-frame closed gate")
+                     (check-lazy-mode bin "c" "closed-gate zero-fill")
+                     (check-lazy-mode bin "e" "render-error zero-fill")))))))
 
-;; Compile the comparator ABI once and link it against the two test entry points.
-(def- check-oboe ((clangxx str) (clang str) (root str) (tmp str) (ksrc str) (shims (list str)) (oboe-obj str))
-    -> i64 (!io !fs-ro !exec)
-  (let* ((inc (sh/path-join root "ext/audio_rt"))
-         (cxx-obj (sh/path-join tmp "oboe_cxx.o"))
-         (k-obj (sh/path-join tmp "oboe_kernel.o"))
-         (r (run-out (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
-                           (cat "-I" tmp) "-c" (sh/path-join root "tests/audio_rt/native_oboe_test.cc") "-o" cxx-obj) "compile Oboe comparator"))
-         (rk (run-out (list clang "-std=c11" "-O2" (cat "-I" inc) "-c" ksrc "-o" k-obj) "compile Oboe comparator kernel"))
-         (driver (compile-driver-obj root tmp "tests/audio_rt/android/oboe_comparator_driver.aln" "oboe_driver.o"))
-         (inlines (compile-header-inlines clang root tmp "oboe" nil)))
-    (if (not (and r rk driver inlines)) 1
-      (let ((objs (list cxx-obj k-obj inlines oboe-obj)))
-        (fx+ (build-and-run-oboe clangxx clang root tmp (append (cons driver objs) shims))
-             (check-lazy-elf-prebind clangxx clang root tmp shims objs))))))
+;; Link the comparator ABI against the two test entry points.
+(def- check-oboe ((clangxx str) (tmp str) (glibc bool)) -> i64 (!io !fs-ro !exec)
+  (let ((objs (list (sh/path-join tmp "oboe_cxx.o") (sh/path-join tmp "oboe_kernel.o") (inlines-obj tmp "oboe")
+                    (sh/path-join tmp "adsp_oboe_host_leaf_s.o"))))
+    (fx+ (run-oboe clangxx tmp objs) (check-lazy-elf-prebind clangxx tmp glibc objs))))
 
-;; Run `bin` under `valgrind --error-exitcode=42 --leak-check=full` when valgrind is available. Emulated time is not
+;; Run `bin` under `valgrind --error-exitcode=42 --leak-check=full`. Emulated time is not
 ;; native latency, so `ADSP_SHIM_UNTIMED=1` skips the 1 us bound here only; every other run unsets it.
-(def- run-valgrind ((bin str)) -> i64 (!io !fs-ro !exec)
-  (if-some (vg (sh/which "valgrind"))
-    (if-some (_out (run-out (append (list "env" "ADSP_SHIM_UNTIMED=1" "ADSP_SHIM_SANITIZED=0")
-                                    (vgs/valgrind-argv vg (sh/dirname bin)
-                                      (list "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full"
-                                            "--errors-for-leak-kinds=definite,indirect,possible" bin))) "valgrind"))
-      (pass "valgrind memcheck + leak-free")
-      1)
-    (skip "(valgrind): valgrind not found")))
+(def- valgrind-job ((vg str) (bin str)) -> Job (!fs-ro !exec)
+  (cons "valgrind"
+        (append (list "env" "ADSP_SHIM_UNTIMED=1" "ADSP_SHIM_SANITIZED=0")
+                (vgs/valgrind-argv vg (sh/dirname bin)
+                  (list "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full"
+                        "--errors-for-leak-kinds=definite,indirect,possible" bin)))))
 
 ;; Pass `label` when the leaf build and then the compile that uses it succeed.
 (def- leaf-then-compile ((leaf (list str)) (cc (list str)) (label str)) -> i64 (!io !exec)
@@ -632,99 +764,112 @@
           ((null ran) (skip "(adsp_shim_leaf_s.o ELF audit: neither nm nor readelf found)"))
           (t (pass (cat "adsp_shim_leaf_s.o: " (s/join-nonempty ran ", ")))))))
 
-;; Regression test: CoreAudio `ci == 1, has_val == 1` (`audio_in == 0`) with `in_opt == NULL` or `buffers == NULL`
-;; must output `[0,0,0,0]` validity and record the gap. The 32-channel case checks
-;; mask bit 31 and a high-bit sample rate under trapping UBSan.
-(def- run-ca-absent-cap-regression ((clang str) (root str) (tmp str) (objs (list str))) -> i64 (!io !fs-ro !exec)
-  (let* ((bin (sh/path-join tmp "ca_absent_cap_reg"))
-         (inc (sh/path-join root "ext/audio_rt"))
-         (flags (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
-         (driver (compile-driver-obj root tmp "tests/audio_rt/bridges/coreaudio_absent_capture_driver.aln" "ca_absent_cap_reg.o"))
-         (inlines (compile-header-inlines clang root tmp "capture" flags))
-         (probe (probe/build-probe root tmp clang "coreaudio_absent_capture"
-                  (list "adsp_ca_ctx_create" "adsp_ca_ctx_destroy" "adsp_gate_publish_ready"
-                        "adsp_gate_open" "adsp_ca_render_callback"))))
-    (if (and driver inlines
-             (link-run (append (c11-cmd clang root tmp) flags (list driver inlines) objs
-                               (list (sh/path-join tmp "adsp_native_core_leaf_s.o") (sh/path-join inc "native/adsp_gate.c")
-                                     (sh/path-join inc "apple/adsp_coreaudio_core.c") "-lm" "-pthread")
-                               probe) bin "ca_absent_cap_reg"))
-      (progn (pass "CoreAudio absent capture and 32-channel mask, trapping UBSan")
-             (probe/check-trap bin "coreaudio_absent_capture"))
-      1)))
+;; The leaf drivers. `ca_absent_cap_reg` is a regression test: CoreAudio `ci == 1, has_val == 1` (`audio_in == 0`) with
+;; `in_opt == NULL` or `buffers == NULL` must output `[0,0,0,0]` validity and record the gap. Its 32-channel case checks
+;; mask bit 31 and a high-bit sample rate under trapping UBSan. `fp_leaf_parity` links the timestamp oracle to the leaf
+;; both CoreAudio shims use. `host_policy_unit` puts the negative duplex count in the far slot, because unchecked packing
+;; there wouldn't also produce -1. It exits with the number of the case group that failed.
+(def- leaf-bins ((clang str) (root str) (tmp str)) -> (list Bin) (!io !exec)
+  (let* ((obj (lambda ((name str)) -> str (sh/path-join tmp name)))
+         (src (lambda ((rel str)) -> str (sh/path-join root (cat "ext/audio_rt/" rel))))
+         (shim (obj "adsp_shim_leaf_s.o"))
+         (ca-probe (probe/build-probe root tmp clang "coreaudio_absent_capture"
+                     (list "adsp_ca_ctx_create" "adsp_ca_ctx_destroy" "adsp_gate_publish_ready"
+                           "adsp_gate_open" "adsp_ca_render_callback")))
+         (ts-probe (probe/build-probe root tmp clang "native_timestamp" (list "adsp_s_sh_ca_ts_step"))))
+    (list
+      (bin "ca_absent_cap_reg"
+           (append (c11-cmd clang root tmp) (list "-fsanitize=undefined" "-fsanitize-trap=undefined")
+                   (list (obj "ca_absent_cap_reg.o") (inlines-obj tmp "capture") (obj "adsp_native_leaf_s.o") shim
+                         (obj "adsp_coreaudio_core_leaf_s.o") (obj "adsp_native_core_leaf_s.o")
+                         (src "native/adsp_gate.c") (src "apple/adsp_coreaudio_core.c") "-lm" "-pthread")
+                   ca-probe)
+           nil)
+      (bin "fp_leaf_parity" (append (list clang (obj "fp_leaf_parity.o") shim) ts-probe) nil)
+      (bin "host_policy_unit" (list clang (obj "host_policy_unit.o") (obj "adsp_aaudio_host_leaf_s.o") (obj "adsp_coreaudio_host_leaf_s.o")
+                                    (obj "adsp_aaudio_duplex_leaf_s.o") shim) nil)
+      (bin "mobile_leaf_unit" (list clang (obj "mobile_leaf_driver.o") shim) nil))))
 
-;; Link the timestamp oracle directly to the same leaf used by both CoreAudio shims.
-(def- run-fp-leaf-parity ((clang str) (root str) (tmp str) (shim-obj str)) -> i64 (!io !fs-ro !exec)
-  (if-some (driver (compile-driver-obj root tmp "tests/audio_rt/bridges/native_timestamp_driver.aln" "fp_leaf_parity.o"))
-    (let* ((bin (sh/path-join tmp "fp_leaf_parity"))
-           (probe (probe/build-probe root tmp clang "native_timestamp" (list "adsp_s_sh_ca_ts_step"))))
-      (if-some (out (link-run (append (list clang driver shim-obj) probe) bin "fp_leaf_parity"))
-        (progn (pass out)
-               (probe/check-trap bin "native_timestamp"))
-        1))
-    1))
-
-;; Compile leaf module `rel` to `<tmp>/<module>.o` with the `extra` flags.
-(def- leaf-obj ((root str) (tmp str) (rel str) (extra (list str))) -> (? str) (!io !exec)
-  (compile-alien-s-obj root tmp rel (cat (s/replace-all (sh/basename rel) ".aln" "") ".o") extra))
+;; Check the leaf drivers' runs, and that both ABI probes trap on a clobber.
+(def- check-leaf-bins ((linked Done) (done Done) (tmp str)) -> i64 (!io !fs-ro !exec)
+  (let* ((r-ca (if (ran linked done "ca_absent_cap_reg")
+                 (progn (pass "CoreAudio absent capture and 32-channel mask, trapping UBSan")
+                        (probe/check-trap (sh/path-join tmp "ca_absent_cap_reg") "coreaudio_absent_capture"))
+                 1))
+         (r-ts (if-some (out (ran linked done "fp_leaf_parity"))
+                 (progn (pass out) (probe/check-trap (sh/path-join tmp "fp_leaf_parity") "native_timestamp"))
+                 1))
+         (r-host (if (ran linked done "host_policy_unit") (pass "AAudio and CoreAudio host policy boundaries") 1))
+         (r-mobile
+           (if-some (out (ran linked done "mobile_leaf_unit"))
+             (progn (print out) 0)
+             1)))
+    (total (list r-ca r-ts r-host r-mobile))))
 
 ;; Build the LD_PRELOAD interposer at `so`, or report why it couldn't be built.
 (def- build-interposer ((clang str) (root str) (tmp str) (so str)) -> bool (!io !exec)
-  (let ((objs (all-built (list (leaf-obj root tmp "ext/audio_rt/native/adsp_interpose_s.aln" nil)
-                               (leaf-obj root tmp "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" nil)) nil)))
-    (if (null objs) (progn (fail "interposer compile: interpose leaf objects failed") nil)
-      (not (null (run-out (append (list clang "-shared" "-fPIC" "-O2" "-DADSP_INTERPOSE_USE_S=1" "-Wall" "-Wextra" (cat "-I" tmp)
-                                        (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c"))
-                                  objs (list "-ldl" "-pthread" "-o" so)) "interposer compile"))))))
+  (not (null (run-out (list clang "-shared" "-fPIC" "-O2" "-DADSP_INTERPOSE_USE_S=1" "-Wall" "-Wextra" (cat "-I" tmp)
+                            (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
+                            (sh/path-join tmp "adsp_interpose_s.o") (sh/path-join tmp "adsp_rt_interpose_leaf_s.o")
+                            "-ldl" "-pthread" "-o" so) "interposer compile"))))
 
-;; Build every object of the suite in `tmp` around the kernel source `kpath`, then run each gate and return the
-;; number of failures. A gate whose objects failed to build counts as one failure.
-(def- run-gates ((clang str) (root str) (tmp str) (kpath str) (so-path str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((core-src "ext/audio_rt/native/adsp_native_core_leaf_s.aln")
-         (drv (compile-driver-obj root tmp "tests/audio_rt/bridges/native_shim_driver.aln" "native_shim_driver.o"))
-         (leaf0 (leaf-obj root tmp "lib/audio_rt/adsp_native_leaf_s.aln" nil))
-         (ncore (leaf-obj root tmp core-src nil))
-         (ncore-tsan (compile-alien-s-obj root tmp core-src "adsp_native_core_leaf_s_tsan.o" (list "--tsan-atomics")))
-         (leaf (if (or (null ncore) (null ncore-tsan)) nil leaf0))
-         (shim (leaf-obj root tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" nil))
-         (aa-host (leaf-obj root tmp "ext/audio_rt/android/adsp_aaudio_host_leaf_s.aln" nil))
-         (ca-host (leaf-obj root tmp "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln" (list "--allow-fp-simd")))
-         (oboe (leaf-obj root tmp "ext/audio_rt/android/adsp_oboe_host_leaf_s.aln" nil))
-         (dup (compile-aa-duplex-leaf root tmp (host-alien-target)
-                (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln") "adsp_aaudio_duplex_leaf_s"))
-         (ca (leaf-obj root tmp "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln" nil))
-         (core (leaf-obj root tmp "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln" nil))
-         (cb (compile-cb-s-obj root tmp))
-         (xtra (if (and cb (audit-headers clang root tmp)) (compile-shim-bridge root tmp "native_shim_bridge" "nsb_") nil))
-         (objs (all-built (list drv leaf shim ca core cb dup) nil))
-         (r-ub (build-and-run-shim clang root tmp kpath objs xtra "ubsan_trap" (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") "")))
+;; Compile every object of the suite in `tmp` and check the headers behind them. False when a step failed.
+(def- build-objects ((clang str) (root str) (tmp str) (target str) (so str) (rows Modes) (cxx bool) (glibc bool))
+    -> bool (!io !fs !fs-ro !exec !actors !try)
+  (if-some (objcopy (or (find-tool "llvm-objcopy") (find-tool "objcopy")))
+    (let* ((jobs (append (alien-jobs root tmp target cxx glibc) (inline-jobs clang root tmp rows)))
+           (built (all-passed (pool (pool-width) jobs) jobs))
+           (dup (compile-aa-duplex-leaf root tmp target
+                  (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln") "adsp_aaudio_duplex_leaf_s")))
+      (and built (not (null dup)) (promote-inlines objcopy tmp rows)
+           (audit-cb-s-obj (sh/path-join tmp "audio_test_cb_s.o")) (audit-headers clang root tmp)
+           (build-interposer clang root tmp so)))
+    (progn (fail "native shim header inlines: objcopy not found") nil)))
+
+;; Link everything around the kernel source `ksrc`, run it, then run each gate and return the number of failures. A
+;; build starts only when the check that reads it can run on this host.
+(def- run-gates ((clang str) (cxx (? str)) (glibc bool) (root str) (tmp str) (ksrc str) (so str) (timed Modes)
+                 (sanitized Modes)) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+  (let* ((obj (lambda ((name str)) -> str (sh/path-join tmp name)))
+         (vg (sh/which "valgrind")) (gcc (find-tool "gcc")) (objdump (find-tool "objdump"))
+         (timed-bins (shim-bins clang root tmp ksrc so timed))
+         (leaves (leaf-bins clang root tmp))
+         (others (append (shim-bins clang root tmp ksrc so sanitized) leaves))
+         (jobs (append (link-jobs tmp (shim-bins clang root tmp ksrc so (append sanitized timed)))
+                       (if (or (null objdump) (null gcc)) nil (list (swap-rack-job gcc root tmp "gcc_core")))
+                       (link-jobs tmp leaves)
+                       (if glibc (list (libaudio-job clang root tmp)) nil)
+                       (if (null cxx) nil (oboe-jobs cxx clang root tmp ksrc))
+                       (if (null objdump) nil (list (swap-rack-job clang root tmp "clang_core")))))
+         (linked (pool (pool-width) jobs))
+         (r-link (if (all-passed linked jobs) 0 1))
+         ;; These two hold the commit latency to 1 us, so nothing of this suite runs beside them.
+         (alone (pool 1 (run-jobs tmp linked timed-bins)))
+         (vg-bin (obj "shim_ubsan_trap"))
+         (vg-ready (and (linked? linked "shim_ubsan_trap") (sh/exists-p vg-bin)))
+         (done (pool (pool-width)
+                 (append (if (or (null vg) (not vg-ready)) nil (list (valgrind-job vg vg-bin))) (run-jobs tmp linked others)))))
     (total
-      (list (if-some (o shim) (audit-shim-leaf clang tmp o) 1)
-        (if-some (os (all-built (list leaf shim ca) nil))
-          (run-ca-absent-cap-regression clang root tmp os)
-          1)
-        (if-some (o shim) (run-fp-leaf-parity clang root tmp o) 1)
-        (if-some (os (all-built (list aa-host ca-host dup shim) nil))
-          (run-host-policy-unit clang root tmp os)
-          1)
-        (if (or (null aa-host) (null ca-host) (null dup)) 1 (audit-host-policy-vis aa-host ca-host dup))
-        (if-some (o shim) (run-mobile-leaf-unit clang root tmp o) 1)
-        (build-and-run-shim clang root tmp kpath objs xtra "rt_interpose"
-          (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" so-path (cat "-Wl,-rpath," tmp)) so-path)
-        r-ub
-        (if (fx= r-ub 0) (run-valgrind (sh/path-join tmp "shim_ubsan_trap")) 1)
-        (build-and-run-shim clang root tmp kpath objs xtra "asan_ubsan" (list "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer") "")
-        (build-and-run-shim clang root tmp kpath objs xtra "tsan" (list "-g" "-fsanitize=thread" "-fno-omit-frame-pointer") "")
-        (if-some (cxx (find-tool "clang++"))
-          (let ((shims (all-built (list leaf shim core ncore) nil)))
-            (if (or (null shims) (null oboe)) 1
-              (fx+ (check-oboe cxx clang root tmp kpath shims oboe) (check-swap-rack-cxx17 cxx root))))
-          (progn (print "[SKIP] native_oboe_test: clang++ not found") 0))
+      (list r-link
+        (audit-shim-leaf clang tmp (obj "adsp_shim_leaf_s.o"))
+        (check-leaf-bins linked done tmp)
+        (audit-host-policy-vis (obj "adsp_aaudio_host_leaf_s.o") (obj "adsp_coreaudio_host_leaf_s.o") (obj "adsp_aaudio_duplex_leaf_s.o"))
+        (check-shim linked alone "rt_interpose")
+        (check-shim linked alone "ubsan_trap")
+        (cond ((null vg) (skip "(valgrind): valgrind not found"))
+              ((not vg-ready) 1)
+              ((output-of done "valgrind") (pass "valgrind memcheck + leak-free"))
+              (t 1))
+        (check-shims linked done sanitized)
+        (cond ((null cxx) (print "[SKIP] native_oboe_test: clang++ not found") 0)
+              ((fx= r-link 0) (fx+ (check-oboe cxx tmp glibc) (check-swap-rack-cxx17 cxx root)))
+              (t 1))
         (probe-host-sdks root tmp)
-        (check-swap-rack-zero-plt clang root tmp)))))
+        (if (fx= r-link 0) (check-swap-rack-zero-plt tmp objdump gcc) 1)))))
 
-;; Entry point: emit gain_mix C11, build RT interposer, run plain+interposer, trap-UBSan, Valgrind, ASan/TSan, Oboe C++17, and SDK probes.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+;; Entry point: emit gain_mix C11, then build and run plain+interposer, trap-UBSan, Valgrind, ASan/TSan, Oboe C++17, and SDK probes.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((root (find-root-at (sh/cwd) "ext/audio_rt/native/adsp_gate.h"))
         (tgt (host-alien-target)))
     (if (equal tgt "")
@@ -740,8 +885,10 @@
                       (so-path (sh/path-join tmp "libadsp_rt_interpose.so")))
                  ;; Exercise the real C11 kernel backend in every native build mode.
                  (write-file kpath csrc)
-                 (if (and (compile-sanitizer-main root tgt (sh/path-join tmp "san_probe.o"))
-                          (build-interposer clang root tmp so-path))
-                   (run-gates clang root tmp kpath so-path)
-                   1))))))
+                 (if (null (compile-sanitizer-main root tgt (sh/path-join tmp "san_probe.o"))) 1
+                   (let* ((timed (timed-modes tmp so-path)) (sanitized (sanitized-modes clang tmp (list "asan_ubsan" "tsan")))
+                          (clangxx (find-tool "clang++")) (cxx (not (null clangxx))) (glibc (and cxx (glibc-host?))))
+                     (if (build-objects clang root tmp tgt so-path (inline-rows (append timed sanitized) cxx) cxx glibc)
+                       (run-gates clang clangxx glibc root tmp kpath so-path timed sanitized)
+                       1))))))))
         (progn (print "[SKIP] native_shim_test: clang not found") 0)))))

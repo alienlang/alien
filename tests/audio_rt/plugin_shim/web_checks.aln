@@ -6,8 +6,7 @@
   (import str :as s)
   (import audio_rt.kernels_w1 :as kw1)
   (import audio_rt.manifest :as mf)
-  (import audio_rt_host_helpers :only (find-tool))
-  (export run-web-r2-regress)
+  (export web-r2-jobs check-web-r2)
 
   ;; Imports, the two production modules and the mock AudioWorklet base that every generated script starts with.
   (def- web-prelude ((root str)) -> str
@@ -592,7 +591,7 @@
 
   ;; Generate Node.js real process()-driven shared-mode swap zero-GC gate: 3,125 complete 64-frame raised-cosine
   ;; crossfades over a 509-sample-periodic (non-128-periodic) signal with A/B delay compensation, preroll, SAB mirroring,
-  ;; and zero-allocation retirement, all inside the window with no forced pre-window GC, plus a negative control.
+  ;; and zero-allocation retirement, all inside the window, plus a negative control.
   (def- web-r2-gc-source ((root str)) -> str
     (cat
       (web-prelude root)
@@ -653,7 +652,8 @@
       (web-r6-gc-loop-source)))
 
   ;; JS fragment driving the shared-swap cycles: end-to-end delay mutation runs, warmup, the 200k-quantum measured window
-  ;; (oracle on all 3,125 fades, 0 GC, near-zero new-space growth without any forced GC), and the negative control.
+  ;; (oracle on all 3,125 fades, 0 GC, near-zero new-space growth), and the negative control. The window starts from a
+  ;; collected new space with room for the growth limit, so a GC inside it always means that the window allocated.
   (def- web-r6-gc-loop-source () -> str
     (cat
       "const negMode = process.env.ADSP_SWAP_GC_NEG === '1';\n"
@@ -753,10 +753,21 @@
       "    if (negMode && (k & 3) === 0) junk = new Float64Array(64);\n"
       "  }\n"
       "}\n"
+      "// 936 warmup swaps are too few to optimize the functions that run once per swap. V8 then did it inside the window,\n"
+      "// where installing their code took about 6 KB of new space. Call them until they are optimized.\n"
+      "for (let i = 0; i < 20000; i++) {\n"
+      "  arm(DELAY_A, DELAY_B); p._applyActiveSlot(slotB); p._clearSwapState(); p.port.postMessage(p._swapDoneMsg);\n"
+      "}\n"
       "runWindow(2 * CYCLE, WARM);\n"
-      "const swapsAtBegin = p.swapCount, newSpace = () => v8.getHeapSpaceStatistics().find((x) => x.space_name === 'new_space').space_used_size;\n"
+      "const newSpaceStats = () => v8.getHeapSpaceStatistics().find((x) => x.space_name === 'new_space');\n"
+      "const swapsAtBegin = p.swapCount, newSpace = () => newSpaceStats().space_used_size, MAX_GROWTH = 8192;\n"
       "mirroredRecs = 0; wantRecs = 0; fadeCycles = 0; preChecks = 0; badFade = 0; badPre = 0;\n"
-      "const probeA = newSpace(), probe = newSpace() - probeA;\n"
+      "// Setup leaves the 1 MB new space filled to a random level. In about 1% of runs it was so full that the readings and\n"
+      "// markers alone started a scavenge. Collect it first, then require room for the growth limit and four readings.\n"
+      "globalThis.gc({ type: 'minor' });\n"
+      "const probeA = newSpace(), probe = newSpace() - probeA, headroom = newSpaceStats().space_available_size;\n"
+      "assert.ok(probe > 0 && headroom >= MAX_GROWTH + 4 * probe,\n"
+      "  `swap window has only ${headroom} B of new-space headroom (probe ${probe} B)`);\n"
       "writeSync(1, 'GC_SWAP_BEGIN\\n');\n"
       "const ns0 = newSpace();\n"
       "runWindow(WARM, WARM + WIN);\n"
@@ -769,8 +780,8 @@
       "assert.equal(preChecks, (WIN / CYCLE) * (CYCLE - 3)); assert.equal(mirroredRecs, wantRecs); assert.ok(mirroredRecs > 400000);\n"
       "assert.ok(slotB.mbDv.getUint16(ringBase, true) > 0);\n"
       "// Any per-swap object (>= 12 B) would add >= 37 KB over 3,125 swaps.\n"
-      "// One-time JIT tier-up may add a few KB (Node 22: 5.4 KB).\n"
-      "if (!negMode) assert.ok(nsGrowth < 8192,\n"
+      "// Node 22 adds 224 B for the first reading's own feedback. Another version may still optimize something late.\n"
+      "if (!negMode) assert.ok(nsGrowth < MAX_GROWTH,\n"
       "  `3,125 swaps grew new space by ${nsGrowth} B net of the ${probe} B probe (want ~0)`);\n"
       "console.log(`WEB_R2_GC_OK new_space_growth=${nsGrowth}`);\n"))
 
@@ -879,48 +890,54 @@
       (and (fx= (at r 0) rc) (s/contains out marker) (s/contains out "GC_SWAP_BEGIN") (s/contains out "GC_SWAP_END")
            (not (gc-window-has-gc-p (s/split-lines out) nil)))))
 
-  ;; Run the Node.js R2/R3 web regression suite and the zero-GC swap gates with their negative controls. The shared
-  ;; gate runs with and without `--no-turbo-inlining`. The fresh gate runs with `--no-turbo-inlining` to catch boxing.
-  (def run-web-r2-regress ((root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
-    (if-some (node (find-tool "node"))
-      (let* ((ujs (sh/path-join tmp "web_r2_unit.mjs"))
-             (gjs (sh/path-join tmp "web_r2_gc.mjs"))
-             (fjs (sh/path-join tmp "web_r2_fresh_gc.mjs"))
-             (_w1 (write-file ujs (web-r2-unit-source root)))
-             (_w2 (write-file gjs (web-r2-gc-source root)))
-             (_w2b (write-file fjs (web-fresh-wasm-gc-source root)))
-             (model (read-file (sh/path-join root "bench/verify/audio_rt/AdspModel.lean.in")))
-             (bundle (match (mf/build-wasm-bundle (kw1/w1-gain-mix nil) model)
-                       ((res/Err msg) (error msg))
-                       ((res/Ok b) b)))
-             (wasm (sh/path-join tmp "gain_mix.shared.wasm"))
-             (manifest (sh/path-join tmp "gain_mix.manifest.json"))
-             (_w3 (write-file wasm (mf/wbundle-shared bundle)))
-             (_w4 (write-file manifest (mf/wbundle-manifest bundle)))
-             (gc-node (list node "--trace-gc" "--min-semi-space-size=1" "--max-semi-space-size=1"))
-             (fresh-cmd (append gc-node (list "--no-turbo-inlining" "--expose-gc" "--no-concurrent-recompilation" fjs wasm manifest)))
-             (ru (sh/exec-cmd (list node ujs wasm manifest) ""))
-             (rg (sh/exec-cmd (append gc-node (list gjs)) ""))
-             (rb (sh/exec-cmd (append gc-node (list "--no-turbo-inlining" gjs)) ""))
-             (rf (sh/exec-cmd fresh-cmd ""))
-             (rfn (sh/exec-cmd (append fresh-cmd (list "alloc-control")) ""))
-             (rn (sh/exec-cmd (append (list "env" "ADSP_SWAP_GC_NEG=1") gc-node (list gjs)) ""))
-             (fault (lambda ((ok bool) (what str) (r (tuple i64 str str))) -> str
-                      (if ok "" (cat "[FAIL] " what " (rc=" (str (at r 0)) "):\n" (run-text r) "\n"))))
-             (faults
-               (cat (funcall fault (and (fx= (at ru 0) 0) (s/contains (at ru 1) "WEB_R2_UNIT_OK")) "web_r2_unit" ru)
-                    (funcall fault (gc-free-p rg 0 "WEB_R2_GC_OK") "web_r2_gc: shared swap process() must finish without GC inside the window" rg)
-                    (funcall fault (gc-free-p rb 0 "WEB_R2_GC_OK") "shared swap process() allocates when helpers are not inlined" rb)
-                    (funcall fault (gc-free-p rf 0 "WEB_R2_FRESH_GC_OK") "fresh Wasm swap process() allocated under --no-turbo-inlining" rf)
-                    (funcall fault (gc-free-p rfn 1 "AssertionError [ERR_ASSERTION]: 190 fresh Wasm swaps grew new_space by 16 B (want 0 B)")
-                             "fresh Wasm swap gate missed the deliberate allocation" rfn)
-                    (funcall fault (and (fx= (at rn 0) 0) (gc-window-has-gc-p (s/split-lines (run-text rn)) nil))
-                             "web_r2_gc negative control failed to detect deliberate allocation" rn))))
-        (if (not (equal faults "")) (progn (print-err faults) 1)
-          (progn
-            (print (cat "[OK] plugin_shim_test (Web R2/R3: 10k FIFO, non-vacuous whole-batch reject, strict partial, "
-                        "O(B + U) banks, shared gain_mix swaps, position admission/f64/late-trap and CSP fallback, "
-                        "3,125 exact 64-frame raised-cosine + A/B-delay swaps + 190 fresh-Wasm 0-B swaps under "
-                        "--no-turbo-inlining, wrapped clocks/cursors, high tags, exact wire bytes, 0 GC + neg)"))
-            0)))
-      (progn (print "[SKIP] plugin_shim_test (Web R2/R3 regressions): node not found") 0))))
+  ;; Write the Node.js R2/R3 regression suite and the zero-GC swap gates with their negative controls, and return the
+  ;; labeled command of each run. The shared gate runs with and without `--no-turbo-inlining`. The fresh gate runs with
+  ;; `--no-turbo-inlining` to catch boxing. Every gate compiles on the main thread, so no background compile can finish
+  ;; inside its window.
+  (def web-r2-jobs ((node str) (root str) (tmp str)) -> (list (pair str (list str))) (!fs !fs-ro)
+    (let* ((ujs (sh/path-join tmp "web_r2_unit.mjs"))
+           (gjs (sh/path-join tmp "web_r2_gc.mjs"))
+           (fjs (sh/path-join tmp "web_r2_fresh_gc.mjs"))
+           (model (read-file (sh/path-join root "bench/verify/audio_rt/AdspModel.lean.in")))
+           (bundle (match (mf/build-wasm-bundle (kw1/w1-gain-mix nil) model)
+                     ((res/Err msg) (error msg))
+                     ((res/Ok b) b)))
+           (wasm (sh/path-join tmp "gain_mix.shared.wasm"))
+           (manifest (sh/path-join tmp "gain_mix.manifest.json"))
+           (gc-node (list node "--trace-gc" "--expose-gc" "--no-concurrent-recompilation"
+                          "--min-semi-space-size=1" "--max-semi-space-size=1"))
+           (fresh-cmd (append gc-node (list "--no-turbo-inlining" fjs wasm manifest))))
+      (write-file ujs (web-r2-unit-source root))
+      (write-file gjs (web-r2-gc-source root))
+      (write-file fjs (web-fresh-wasm-gc-source root))
+      (write-file wasm (mf/wbundle-shared bundle))
+      (write-file manifest (mf/wbundle-manifest bundle))
+      (list (cons "web gc control" (append (list "env" "ADSP_SWAP_GC_NEG=1") gc-node (list gjs)))
+            (cons "web gc no inlining" (append gc-node (list "--no-turbo-inlining" gjs)))
+            (cons "web gc" (append gc-node (list gjs)))
+            (cons "web fresh gc" fresh-cmd)
+            (cons "web fresh gc control" (append fresh-cmd (list "alloc-control")))
+            (cons "web unit" (list node ujs wasm manifest)))))
+
+  ;; Check the finished `web-r2-jobs`, whose exit code and output `run-of` looks up by label. Returns 0 when all are right.
+  (def check-web-r2 ((run-of (fn (str) (tuple i64 str str)))) -> i64 !io
+    (let* ((ru (run-of "web unit")) (rg (run-of "web gc")) (rb (run-of "web gc no inlining"))
+           (rf (run-of "web fresh gc")) (rfn (run-of "web fresh gc control")) (rn (run-of "web gc control"))
+           (fault (lambda ((ok bool) (what str) (r (tuple i64 str str))) -> str
+                    (if ok "" (cat "[FAIL] " what " (rc=" (str (at r 0)) "):\n" (run-text r) "\n"))))
+           (faults
+             (cat (funcall fault (and (fx= (at ru 0) 0) (s/contains (at ru 1) "WEB_R2_UNIT_OK")) "web_r2_unit" ru)
+                  (funcall fault (gc-free-p rg 0 "WEB_R2_GC_OK") "web_r2_gc: shared swap process() must finish without GC inside the window" rg)
+                  (funcall fault (gc-free-p rb 0 "WEB_R2_GC_OK") "shared swap process() allocates when helpers are not inlined" rb)
+                  (funcall fault (gc-free-p rf 0 "WEB_R2_FRESH_GC_OK") "fresh Wasm swap process() allocated under --no-turbo-inlining" rf)
+                  (funcall fault (gc-free-p rfn 1 "AssertionError [ERR_ASSERTION]: 190 fresh Wasm swaps grew new_space by 16 B (want 0 B)")
+                           "fresh Wasm swap gate missed the deliberate allocation" rfn)
+                  (funcall fault (and (fx= (at rn 0) 0) (gc-window-has-gc-p (s/split-lines (run-text rn)) nil))
+                           "web_r2_gc negative control failed to detect deliberate allocation" rn))))
+      (if (not (equal faults "")) (progn (print-err faults) 1)
+        (progn
+          (print (cat "[OK] plugin_shim_test (Web R2/R3: 10k FIFO, non-vacuous whole-batch reject, strict partial, "
+                      "O(B + U) banks, shared gain_mix swaps, position admission/f64/late-trap and CSP fallback, "
+                      "3,125 exact 64-frame raised-cosine + A/B-delay swaps + 190 fresh-Wasm 0-B swaps under "
+                      "--no-turbo-inlining, wrapped clocks/cursors, high tags, exact wire bytes, 0 GC + neg)"))
+          0)))))
