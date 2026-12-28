@@ -2525,6 +2525,265 @@
                        ".PHONY: verify verify-t9\nverify: verify-t9\nverify-t9:\n\t@set -e; trap 'rm -rf -- \"$$tmp\"' EXIT; build/alien-run diff_check.aln\n" t))))
     f8))
 
+;; Temporary, with the two sets of cache macro bodies in rv_mk_wiring.aln: the edits that turn the cache macros of the
+;; real Makefile into the next set, as #(part old-text new-text).
+(def- next-cache-edits () -> (list (vec str))
+  (list
+    (vec "SCRIPT_CACHE_SH"
+      (cat "SCRIPT_CACHE_SH = $(CACHE_SH); cache_dir=\"$(BUILD_CACHE_DIR)\"; \\\n"
+           "if cache_init; then export ALIEN_SCRIPT_CACHE=\"$$cache_dir/scripts\"; \\\n"
+           "else export ALIEN_SCRIPT_NO_CACHE=1; fi")
+      (cat "define SCRIPT_CACHE_SH\n"
+           "$(CACHE_SH); cache_dir=\"$${BUILD_CACHE_DIR:-.build_cache}\"; \\\n"
+           "if cache_init && _cache_dir_create \"$$cache_dir/scripts\" \"$$uid\"; then export ALIEN_SCRIPT_CACHE=\"$$cache_dir/scripts\"; \\\n"
+           "else unset ALIEN_SCRIPT_CACHE; export ALIEN_SCRIPT_NO_CACHE=1; fi\n"
+           "endef"))
+    (vec "CACHE_PORTABLE_SH"
+      "_cm_d() { chmod -- 0700 \"$$1\"; }; \\"
+      "_cm_d() { chmod -- u=rwx,go=,a-st \"$$1\"; }; \\")
+    (vec "CACHE_PORTABLE_SH"
+      "\tdone; _rp_finish \"$${_p:-/}\" ); \\"
+      (cat "\tdone; _rp_finish \"$${_p:-/}\" ); \\\n"
+           "_cache_parents_safe() ( \\\n"
+           "\t_parent=$${1%/*}; _owner=$$2; set --; \\\n"
+           "\twhile :; do \\\n"
+           "\t\t_parent=$${_parent:-/}; \\\n"
+           "\t\t[ ! -L \"$$_parent\" ] || return 1; \\\n"
+           "\t\tif [ -d \"$$_parent\" ]; then set -- \"$$@\" \"$$_parent\"; elif [ -e \"$$_parent\" ]; then return 1; fi; \\\n"
+           "\t\t[ \"$$_parent\" != / ] || break; _parent=$${_parent%/*}; \\\n"
+           "\tdone; \\\n"
+           "\t_modes=$$(_st_ua \"$$@\" 2>/dev/null) || return 1; \\\n"
+           "\tfor _mode in $$_modes; do \\\n"
+           "\t\tcase \"$${_mode%:*}\" in 0|\"$$_owner\") ;; *) return 1;; esac; \\\n"
+           "\t\t_bits=$$((0$${_mode#*:})); \\\n"
+           "\t\t[ $$((_bits & 002)) = 0 ] || [ $$((_bits & 01000)) != 0 ] || return 1; \\\n"
+           "\tdone ); \\"))
+    (vec "CACHE_PORTABLE_SH"
+      (cat "\t[ ! -L \"$$1\" ] || return 1; \\\n"
+           "\tif [ ! -e \"$$1\" ]; then (umask 077; mkdir -p -- \"$$1\") || return 1; fi; \\\n"
+           "\t_cache_dir_ready \"$$1\" \"$$2\"; }")
+      (cat "\t[ ! -L \"$$1\" ] && _cache_parents_safe \"$$1\" \"$$2\" || return 1; \\\n"
+           "\tif [ ! -e \"$$1\" ]; then (umask 077; mkdir -p -m u=rwx,go=,a-st -- \"$$1\") || return 1; fi; \\\n"
+           "\t_cache_dir_ready \"$$1\" \"$$2\" && return 0; \\\n"
+           "\t( cd -P -- \"$$1\" && [ \"$$1\" -ef . ] && [ ! -L \"$$1\" ] || exit 1; \\\n"
+           "\t  case \"$$(_st_ua .)\" in \"$$2:700\") ;; \"$$2:2700\") _cm_d .;; *) exit 1;; esac ) || return 1; \\\n"
+           "\t_cache_dir_ready \"$$1\" \"$$2\"; }; \\\n"
+           "_cache_dir_error() ( \\\n"
+           "\tprintf '%s must be a user-owned mode-0700 non-symlink directory: %s' \"$$1\" \"$$2\" >&2; \\\n"
+           "\tif _dp=$$(_rp_m \"$$2\") && [ -d \"$$_dp\" ] && _duid=$$(id -u) && \\\n"
+           "\t   _cache_parents_safe \"$$_dp\" \"$$_duid\" && _da=$$(_st_ua \"$$_dp\") && \\\n"
+           "\t   [ \"$${_da%:*}\" = \"$$_duid\" ] && [ \"$${_da#*:}\" != 700 ]; then \\\n"
+           "\t\t_q=$$(printf '%s' \"$$2\" | sed \"s/'/'\\\\\\\\''/g\"); \\\n"
+           "\t\tprintf \" (mode %04o). Fix with: chmod -- u=rwx,go=,a-st '%s'\" \"0$${_da#*:}\" \"$$_q\" >&2; \\\n"
+           "\tfi; printf '\\n' >&2; )"))
+    (vec "CACHE_OS_SH macOS"
+      "_st_ua() { _ua=$$(stat -f '%u:%Mp%Lp' -- \"$$1\") && printf '%s\\n' \"$$_ua\" | sed 's/:0*\\([0-7]\\)/:\\1/'; }; \\"
+      "_st_ua() { _ua=$$(stat -f '%u:%Mp%Lp' -- \"$$@\") && printf '%s\\n' \"$$_ua\" | sed 's/:0*\\([0-7]\\)/:\\1/'; }; \\")
+    (vec "CACHE_OS_SH other"
+      "_st_ua() { stat -c '%u:%a' -- \"$$1\"; }; \\"
+      "_st_ua() { stat -c '%u:%a' -- \"$$@\"; }; \\")
+    (vec "unexport"
+      "export DERIVED_CACHE_DIR\n"
+      (cat "export DERIVED_CACHE_DIR\n"
+           "unexport ALIEN_SCRIPT_CACHE\n"))))
+
+;; Apply each edit whose part passes keep. Nil when the text of one of them is not in mk exactly once.
+(def- edit-mk ((mk str) (edits (list (vec str))) (keep (fn (str) bool))) -> (? str)
+  (cond
+    ((null edits) mk)
+    ((not (funcall keep (at (car edits) 0))) (edit-mk mk (cdr edits) keep))
+    ((not (fx= (len (s/split-str mk (at (car edits) 1))) 2)) nil)
+    (t (edit-mk (s/replace-all mk (at (car edits) 1) (at (car edits) 2)) (cdr edits) keep))))
+
+;; Check that the real Makefile with these edits keeps every recipe line in want, or has none when want is nil. An edit
+;; that did not apply fails either way.
+(def- assert-cache-set ((tr str) (label str) (mk (? str)) (want (list str))) -> i64 (!io !fs-ro)
+  (let ((got (if (null mk) nil (mkw/mkw-extract-recipe-lines tr mk))))
+    (assert-selftest label
+      (cond
+        ((null mk) (cons 'err "an edit did not apply"))
+        ((equal got want) (cons 'ok "as wanted"))
+        (t (cons 'err (cat (str (length got)) " recipe lines, not " (str (length want))))))
+      t)))
+
+;; For each part: all new but this one, and all old but this one. Both sets are incomplete, so both are refused.
+(def- run-cache-mix-selftests ((tr str) (mk str) (parts (list str)) (fails i64)) -> i64 (!io !fs-ro)
+  (if (null parts)
+    fails
+    (let* ((p (car parts))
+           (f0 (assert-cache-set tr (cat "cache set: old " p " among the new values refused")
+                 (edit-mk mk (next-cache-edits) (lambda ((q str)) -> bool (not (equal q p)))) nil))
+           (f1 (assert-cache-set tr (cat "cache set: new " p " among the old values refused")
+                 (edit-mk mk (next-cache-edits) (lambda ((q str)) -> bool (equal q p))) nil)))
+      (run-cache-mix-selftests tr mk (cdr parts) (fx+ fails (fx+ f0 f1))))))
+
+;; The text of mk from the first a through the end of the next z, or "" when it is not there.
+(def- mk-span ((mk str) (a str) (z str)) -> str
+  (let* ((i (string-find mk a 0))
+         (e (if (fx< i 0) -1 (string-find mk z i))))
+    (if (fx< e 0) "" (sub mk i (fx+ e (len z))))))
+
+;; Each case is #(what old new): mk must be refused with new in place of old, which must be there exactly once.
+(def- run-refused ((tr str) (mk str) (set str) (cases (list (vec str))) (fails i64)) -> i64 (!io !fs-ro)
+  (if (null cases)
+    fails
+    (let* ((c (car cases))
+           (m (if (equal (at c 1) "") nil (edit-mk mk (list c) (lambda ((_q str)) -> bool t)))))
+      (run-refused tr mk set (cdr cases)
+        (fx+ fails (assert-cache-set tr (cat "cache form: " set " " (at c 0) " refused") m nil))))))
+
+;; Each cache macro that belongs outside of every conditional: only its one plain definition with the reviewed text counts.
+(def- plain-form-cases ((mk str) (nms (list str))) -> (list (vec str))
+  (if (null nms)
+    nil
+    (let* ((nm (car nms))
+           (one (equal (mk-span mk (cat "define " nm "\n") "\nendef\n") ""))
+           (head (if one (cat nm " = ") (cat "define " nm "\n")))
+           (d (mk-span mk head (if one "NO_CACHE=1; fi\n" "\nendef\n")))
+           (body (sub d (len head) (len d)))
+           (no (lambda ((what str) (new str)) -> (vec str) (vec (cat nm " " what) d new)))
+           (op (lambda ((o str)) -> str (if one (cat nm " " o " " body) (cat "define " nm " " o "\n" body)))))
+      (append
+        (list
+           (funcall no "under ifeq (1,0)" (cat "ifeq (1,0)\n" d "endif\n"))
+           (funcall no "under ifdef" (cat "ifdef NEVER\n" d "endif\n"))
+           (funcall no "under ifndef" (cat "ifndef MAYBE\n" d "endif\n"))
+           (funcall no "after else" (cat "ifeq (1,1)\nelse\n" d "endif\n"))
+           (funcall no "under the macOS test" (cat "ifeq ($(HOST_OS),Darwin)\n" d "endif\n"))
+           (funcall no "with ?=" (funcall op "?="))
+           (funcall no "with +=" (funcall op "+="))
+           (funcall no "with :=" (funcall op ":="))
+           (funcall no "with override" (cat "override " d))
+           (funcall no "without a definition" "")
+           (funcall no "with another text" (cat head ":; " body))
+           (funcall no "defined twice" (cat d d))
+           (funcall no "redefined at the end" (cat d "\n" nm " = exit 0\n")))
+        (plain-form-cases mk (cdr nms))))))
+
+;; CACHE_OS_SH: one plain definition in each branch of the macOS test, with the body for the hosts of that branch.
+(def- os-form-cases ((mk str)) -> (list (vec str))
+  (let* ((host (mk-span mk "HOST_OS := " "\n"))
+         (if-mac "ifeq ($(HOST_OS),Darwin)\n")
+         (b (mk-span mk (cat if-mac "define CACHE_OS_SH\n") "\nendef\nendif\n"))
+         (to-b (mk-span mk host b))
+         (mac (mk-span b "define CACHE_OS_SH\n" "\nendef\n"))
+         (gnu-at (string-find b "else\n" 0))
+         (gnu (mk-span (if (fx< gnu-at 0) "" (sub b gnu-at (len b))) "define CACHE_OS_SH\n" "\nendef\n"))
+         (with (lambda ((d str) (o str)) -> str (s/replace-all d "define CACHE_OS_SH\n" o)))
+         (no (lambda ((what str) (new str)) -> (vec str) (vec (cat "CACHE_OS_SH " what) b new))))
+    (list
+       (funcall no "without a definition" "")
+       (funcall no "missing in the macOS branch" (cat if-mac "else\n" gnu "endif\n"))
+       (funcall no "missing in the other branch" (cat if-mac mac "else\nendif\n"))
+       (funcall no "without the other branch" (cat if-mac mac "endif\n"))
+       (funcall no "with swapped bodies" (cat if-mac gnu "else\n" mac "endif\n"))
+       (funcall no "with the macOS body in both branches" (cat if-mac mac "else\n" mac "endif\n"))
+       (funcall no "with the other body in both branches" (cat if-mac gnu "else\n" gnu "endif\n"))
+       (funcall no "with another text in the macOS branch"
+         (cat if-mac (funcall with mac "define CACHE_OS_SH\n:; ") "else\n" gnu "endif\n"))
+       (funcall no "with another text in the other branch"
+         (cat if-mac mac "else\n" (funcall with gnu "define CACHE_OS_SH\n:; ") "endif\n"))
+       (funcall no "twice in the macOS branch" (cat if-mac mac mac "else\n" gnu "endif\n"))
+       (funcall no "twice in the other branch" (cat if-mac mac "else\n" gnu gnu "endif\n"))
+       (funcall no "with both bodies in the macOS branch" (cat if-mac mac gnu "else\nendif\n"))
+       (funcall no "with both bodies in the other branch" (cat if-mac "else\n" mac gnu "endif\n"))
+       (funcall no "with both bodies unconditional" (cat mac gnu))
+       (funcall no "with the other body unconditional" (cat if-mac mac "endif\n" gnu))
+       (funcall no "under ifeq (1,0)" (cat "ifeq (1,0)\n" mac "else\n" gnu "endif\n"))
+       (funcall no "under ifdef" (cat "ifdef DARWIN_HOST\n" mac "else\n" gnu "endif\n"))
+       (funcall no "under a second condition" (cat "ifeq (1,0)\n" b "endif\n"))
+       (funcall no "after a macOS test under ifeq (1,0)" (cat "ifeq (1,0)\n" if-mac "endif\n" mac "else\n" gnu "endif\n"))
+      (funcall no "with a second condition in a branch" (cat if-mac "ifeq (1,0)\n" mac "endif\nelse\n" gnu "endif\n"))
+       (funcall no "with a condition on the else" (cat if-mac mac "else ifeq (1,0)\n" gnu "endif\n"))
+       (funcall no "with ?= in the macOS branch"
+         (cat if-mac (funcall with mac "define CACHE_OS_SH ?=\n") "else\n" gnu "endif\n"))
+       (funcall no "with ?= in the other branch"
+         (cat if-mac mac "else\n" (funcall with gnu "define CACHE_OS_SH ?=\n") "endif\n"))
+       (funcall no "redefined at the end" (cat b "\nCACHE_OS_SH = exit 0\n"))
+       (vec "HOST_OS without a definition" host "")
+       (vec "HOST_OS with another value" host "HOST_OS := Darwin\n")
+       (vec "HOST_OS with ?=" host (s/replace-all host ":=" "?="))
+       (vec "HOST_OS defined twice" host (cat host host))
+       (vec "HOST_OS redefined after the macOS test" b (cat b "HOST_OS := Darwin\n"))
+       (vec "HOST_OS defined after the macOS test" to-b (cat (sub to-b (len host) (len to-b)) host)))))
+
+;; Check that got has some of the n recipe lines but not all of them.
+(def- assert-fewer ((label str) (got (list str)) (n i64)) -> i64 (!io)
+  (assert-selftest label (if (and (pairp got) (fx< (length got) n)) (cons 'ok "fewer") (cons 'err (str (length got)))) t))
+
+;; The other macros with one reviewed text, as cases like those above: another form costs the recipes that expand it.
+(def- run-other-form-selftests ((tr str) (mk str) (n i64) (cases (list (vec str))) (fails i64)) -> i64 (!io !fs-ro)
+  (if (null cases)
+    fails
+    (let* ((c (car cases))
+           (m (if (equal (at c 1) "") nil (edit-mk mk (list c) (lambda ((_q str)) -> bool t)))))
+      (run-other-form-selftests tr mk n (cdr cases)
+        (fx+ fails (assert-fewer (cat "macro form: " (at c 0) " loses its recipes")
+                     (if (null m) nil (mkw/mkw-extract-recipe-lines tr m)) n))))))
+
+(def- other-form-cases ((mk str)) -> (list (vec str))
+  (let ((c (mk-span mk "CONTRACTS_FRESH_SH = " "INT TERM; \\\n"))
+        (p (mk-span mk "TOOL_PATH := " "\n")))
+    (list
+      (vec "TOOL_PATH under ifeq (1,0)" p (cat "ifeq (1,0)\n" p "endif\n"))
+      (vec "TOOL_PATH with ?=" p (s/replace-all p " := " " ?= "))
+      (vec "CONTRACTS_FRESH_SH with ?=" c (s/replace-all c "_SH = " "_SH ?= "))
+      (vec "CONTRACTS_FRESH_SH with override" c (cat "override " c)))))
+
+;; TV_LEAN_RESOLVE_SH, which no recipe under `verify` expands: with one more recipe that does, that one is wired only
+;; while the definition is plain.
+(def- run-tv-form-selftests ((tr str) (mk str) (want (list str))) -> i64 (!io !fs-ro)
+  (let* ((m (cat mk "\n.PHONY: verify-tv-form\nverify: verify-tv-form\nverify-tv-form:\n"
+                 "\t@set -e; $(TV_LEAN_RESOLVE_SH); build/alien-run diff_check.aln\n"))
+         (tv (mk-span mk "define TV_LEAN_RESOLVE_SH\n" "\nendef\n"))
+         (with (lambda ((new str)) -> (? str) (if (equal tv "") nil (s/replace-all m tv new)))))
+    (+ (assert-selftest "macro form: a plain TV_LEAN_RESOLVE_SH keeps its recipe"
+         (if (fx> (length (mkw/mkw-extract-recipe-lines tr m)) (length want)) (cons 'ok "wired") (cons 'err "not wired")) t)
+       (assert-cache-set tr "macro form: TV_LEAN_RESOLVE_SH under ifeq (1,0) loses its recipe"
+         (funcall with (cat "ifeq (1,0)\n" tv "endif\n")) want)
+       (assert-cache-set tr "macro form: TV_LEAN_RESOLVE_SH with ?= loses its recipe"
+         (funcall with (s/replace-all tv "define TV_LEAN_RESOLVE_SH\n" "define TV_LEAN_RESOLVE_SH ?=\n")) want))))
+
+;; The real Makefile is wired with all old or all new cache macro values and with nothing else.
+(def- run-cache-set-selftests () -> i64 (!io !fs-ro !exec)
+  (let* ((tr (or (find-trusted-tool-root nil) "."))
+         (mk (read-file (sh/path-join tr "Makefile")))
+         (want (mkw/mkw-extract-recipe-lines tr mk))
+         (next (edit-mk mk (next-cache-edits) (lambda ((_q str)) -> bool t)))
+         (nx (or next ""))
+         (un "\nunexport ALIEN_SCRIPT_CACHE\n")
+         (bad-u "_st_u() { stat -c %u -- \"$$1\"; }; \\\n")
+         (bad-edit (list (vec "x" bad-u (cat ":; " bad-u))))
+         (all (lambda ((_q str)) -> bool t))
+         (base (mkw/mkw-extract-base-recipe-lines tr mk))
+         (base-mix (edit-mk mk (next-cache-edits) (lambda ((q str)) -> bool (equal q "CACHE_PORTABLE_SH"))))
+         (old-un (edit-mk mk (next-cache-edits) (lambda ((q str)) -> bool (equal q "unexport"))))
+         (plain (list "SCRIPT_CACHE_SH" "CACHE_PORTABLE_SH" "CACHE_SH")))
+    (+ (run-cache-mix-selftests tr mk
+         (list "SCRIPT_CACHE_SH" "CACHE_PORTABLE_SH" "CACHE_OS_SH macOS" "CACHE_OS_SH other") 0)
+       (assert-selftest "cache set: all old values accepted" (if (pairp want) (cons 'ok "wired") (cons 'err "not wired")) t)
+       (assert-cache-set tr "cache set: all new values with the unexport accepted" next want)
+       (assert-cache-set tr "cache set: all new values without the unexport refused"
+         (edit-mk mk (next-cache-edits) (lambda ((q str)) -> bool (not (equal q "unexport")))) nil)
+       (assert-cache-set tr "cache set: the unexport with all old values refused"
+         old-un nil)
+       (assert-cache-set tr "cache set: all new values with a conditional unexport refused"
+         (edit-mk nx (list (vec "x" un (cat "\nifdef MAYBE" un "endif\n"))) all) nil)
+       (assert-cache-set tr "cache set: an unknown value among the new ones refused" (edit-mk nx bad-edit all) nil)
+       (assert-cache-set tr "cache set: an unknown value among the old ones refused" (edit-mk mk bad-edit all) nil)
+       (assert-selftest "cache set: a base Makefile with all new values keeps its recipes"
+         (if (and (pairp base) (equal (mkw/mkw-extract-base-recipe-lines tr nx) base)) (cons 'ok "same") (cons 'err "changed")) t)
+       (assert-fewer "cache set: a base Makefile with mixed values loses only the recipes that expand them"
+         (mkw/mkw-extract-base-recipe-lines tr (or base-mix mk)) (length base))
+       (assert-fewer "cache set: a base Makefile with an unknown value loses only the recipes that expand it"
+         (mkw/mkw-extract-base-recipe-lines tr (or (edit-mk mk bad-edit all) mk)) (length base))
+       (assert-selftest "cache set: a base Makefile with the unexport and all old values has no recipes"
+         (if (and (not (null old-un)) (null (mkw/mkw-extract-base-recipe-lines tr (or old-un "")))) (cons 'ok "none") (cons 'err "kept")) t)
+       (run-refused tr mk "old" (append (plain-form-cases mk plain) (os-form-cases mk)) 0)
+       (run-refused tr nx "new" (append (plain-form-cases nx plain) (os-form-cases nx)) 0)
+       (run-other-form-selftests tr mk (length want) (other-form-cases mk) 0)
+       (run-tv-form-selftests tr mk want))))
+
 ;; Run Round-14 non-vacuous positive control + 8 isolated single-mutation indirect Make override tests inside tmp.
 (def- run-mk-r14-selftests ((tmp str)) -> i64 (!io !fs !exec)
   (let* ((tr (find-trusted-tool-root nil))
@@ -2567,7 +2826,7 @@
                          (cat hdr ".SHELLFLAGS := -c true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
          (f15 (fx+ f14 (assert-mk-wiring tmp "r15 negative: MAKEFLAGS += -n poisons entire Makefile wiring"
                          (cat hdr "MAKEFLAGS += -n\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil))))
-    (fx+ f15 (run-mk-r16-selftests tmp pre base))))
+    (fx+ (fx+ f15 (run-cache-set-selftests)) (run-mk-r16-selftests tmp pre base))))
 
 ;; Run Round-16 closed-world Makefile scanner negative regressions (11 isolated Makefiles) inside tmp.
 (def- run-mk-r16-selftests ((tmp str) (pre str) (base str)) -> i64 (!io !fs)
@@ -3104,7 +3363,7 @@
              (f14 (fx+ f13 (run-topic-folder-selftests tmp)))
              (_rm (sh/rm-rf tmp)))
         (if (fx= f14 0)
-          (progn (print "[PASS] check-lean-pins --self-test: 208/208 checks passed") 0)
+          (progn (print "[PASS] check-lean-pins --self-test: 372/372 checks passed") 0)
           (progn (print-err (cat "[FAIL] check-lean-pins --self-test: " (str f14) " failure(s)")) 1))))))
 
 ;; Parse CLI arguments into #(root expect-lean all-p st-p req-lean help-p paths err-msg).
