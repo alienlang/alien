@@ -1,4 +1,4 @@
-;;; tests/ml/rt_aln/dist_io_wire_test.aln -- Bulk I/O, safetensors, columnar, path guard, QDecode and FFI verbs
+;;; tests/ml/rt_aln/dist/dist_io_wire_test.aln -- Bulk I/O, safetensors, columnar, path guard, QDecode and FFI verbs
 ;;; against a strict in-memory core.
 ;;;
 ;;; The mock core is one actor that holds tensors, host memory, blobs, files and directories. It records a fault for

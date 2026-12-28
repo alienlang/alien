@@ -1,4 +1,4 @@
-;;; tests/ml/rt_aln/hopper_e2e_test.aln -- The Hopper runtime modules, their registry and their real PTX in one program.
+;;; tests/ml/rt_aln/hopper/hopper_e2e_test.aln -- The Hopper runtime modules, their registry and their real PTX in one program.
 ;;;
 ;;; The mock driver "loads" the PTX that hopper_ptx_catalog emits. A kernel resolves only when its module defines it.
 ;;; A launch succeeds only when the argument kinds, their number and all three block sizes fit the entry in that PTX.
@@ -9,7 +9,7 @@
 ;;;
 ;;; Run from the repo root:
 ;;;   ./build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/hopper --lib-dir ext/ml/hopper --lib-dir ext/ml/kernels \
-;;;     tests/ml/rt_aln/hopper_e2e_test.aln
+;;;     tests/ml/rt_aln/hopper/hopper_e2e_test.aln
 
 (import hopper_blackwell :as hb)
 (import hopper_blackwell_ctx :as hc)

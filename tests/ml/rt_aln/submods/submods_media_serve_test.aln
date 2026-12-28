@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/ml/rt_aln/submods_media_serve_test.aln -- the media and serve dispatch,
+;;; tests/ml/rt_aln/submods/submods_media_serve_test.aln -- the media and serve dispatch,
 ;;; exercised against a mock engine and a real slot table until core, ffi and wire land.
 ;;;
 ;;; The rows below spell out one valid call of each of the 134 verbs and the engine entry it
@@ -10,7 +10,7 @@
 ;;; calls the C engines accept at the edge of a range, those just past it, and the
 ;;; contract errors.
 ;;;
-;;; Usage: alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/submods tests/ml/rt_aln/submods_media_serve_test.aln
+;;; Usage: alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/submods tests/ml/rt_aln/submods/submods_media_serve_test.aln
 
 (import submods_args :as a)
 (import submods_contract_shim :as k)

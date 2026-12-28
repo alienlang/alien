@@ -1,4 +1,4 @@
-;;; tests/ml/rt_aln/submods_rows.aln -- Row harness of the engine verb suites.
+;;; tests/ml/rt_aln/submods/submods_rows.aln -- Row harness of the engine verb suites.
 ;;;
 ;;; A suite writes every verb down by hand: its arguments, with tensors by name, and the engine entry that must receive
 ;;; them. Nothing here reads the modules' own tables, so a row they get wrong can't agree with itself.

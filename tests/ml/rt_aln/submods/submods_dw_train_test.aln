@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/ml/rt_aln/submods_dw_train_test.aln -- DW-GPU, DW stream, training and MoE verb tests.
+;;; tests/ml/rt_aln/submods/submods_dw_train_test.aln -- DW-GPU, DW stream, training and MoE verb tests.
 ;;;
 ;;; The rows below spell out one valid call of each of the 104 verbs and the engine entry it
 ;;; must reach, written from the C headers and not from the module's own catalog. The engine
@@ -9,7 +9,7 @@
 ;;; behind each one. submods_rows then bends
 ;;; every row in the ways that must be refused.
 ;;;
-;;; Usage: alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/submods tests/ml/rt_aln/submods_dw_train_test.aln
+;;; Usage: alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/submods tests/ml/rt_aln/submods/submods_dw_train_test.aln
 
 (import submods_args :as a)
 (import submods_contract_shim :as k)

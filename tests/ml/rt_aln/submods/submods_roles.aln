@@ -1,4 +1,4 @@
-;;; tests/ml/rt_aln/submods_roles.aln -- C parameter behind every argument of the engine verbs.
+;;; tests/ml/rt_aln/submods/submods_roles.aln -- C parameter behind every argument of the engine verbs.
 ;;;
 ;;; One row per verb with two or more arguments: the verb, then a parameter name for each argument that its row in the
 ;;; media_serve and dw_train suites passes. The names and their order come from the C headers (ext/ml/diffusion, vlm, embed,

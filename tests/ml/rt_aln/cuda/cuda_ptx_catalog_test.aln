@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/rt_aln/cuda
-;;; tests/ml/rt_aln/cuda_ptx_catalog_test.aln -- Emits every catalogued PTX module and checks its entries. No GPU needed.
+;;; tests/ml/rt_aln/cuda/cuda_ptx_catalog_test.aln -- Emits every catalogued PTX module and checks its entries. No GPU needed.
 ;;;
 ;;; Runner: alien-run
 ;;; The line above makes the rt_aln section of run_ml_tests.aln use alien-run. This test imports every emitter: building
@@ -12,7 +12,7 @@
 ;;; as part of another module. Not checked: that ptxas accepts the PTX, or what the kernels compute.
 ;;;
 ;;; Run from the repository root:
-;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/rt_aln/cuda tests/ml/rt_aln/cuda_ptx_catalog_test.aln
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/rt_aln/cuda tests/ml/rt_aln/cuda/cuda_ptx_catalog_test.aln
 
 (import cuda_ptx_catalog :as c)
 (import emit_hstu_fast :as hstuf)

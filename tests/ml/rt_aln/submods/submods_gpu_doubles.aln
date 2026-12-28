@@ -1,4 +1,4 @@
-;;; tests/ml/rt_aln/submods_gpu_doubles.aln -- Vulkan and Metal doubles for the native tests of ext/ml/rt_aln/submods/.
+;;; tests/ml/rt_aln/submods/submods_gpu_doubles.aln -- Vulkan and Metal doubles for the native tests of ext/ml/rt_aln/submods/.
 ;;;
 ;;; The drivers call their system library through function pointers, so a test program can play the vendor. The Vulkan
 ;;; double runs the emitted SPIR-V on the Alien reference interpreter, and the Objective-C one records what the Metal

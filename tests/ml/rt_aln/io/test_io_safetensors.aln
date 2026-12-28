@@ -1,7 +1,7 @@
-;;; tests/ml/rt_aln/test_io_safetensors.aln -- ST_* verb tests for the CPU host runtime
+;;; tests/ml/rt_aln/io/test_io_safetensors.aln -- ST_* verb tests for the CPU host runtime
 ;;;
 ;;; Build and run:
-;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/test_io_safetensors.aln \
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/io/test_io_safetensors.aln \
 ;;;     --link-exe /tmp/test_st --link-lib dl --link-lib pthread --link-lib m && /tmp/test_st
 ;;;
 ;;; Files come from the verbs under test and from the independent encoder in lib/ml/safetensors.aln, and the two
