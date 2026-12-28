@@ -324,6 +324,8 @@ build:
 	@mkdir -p build
 
 # An explicit compiler goal checks the cache even when the target is up to date; NO_CACHE=1 re-verifies the fixed point.
+# COMPILER_CACHE_SEED=1 with NO_CACHE=1 still never reads the cache, but stores the verified Stage-2 for later hits.
+COMPILER_CACHE_SEED ?= 0
 compiler: build/alien-compiler
 ifneq ($(filter compiler,$(MAKECMDGOALS)),)
 .PHONY: force-compiler
@@ -419,11 +421,16 @@ build/alien-compiler: build/xa_compiler_all.aln $(COMPILER_MAIN) $(COMPILER_FORC
 	fi
 	@set -eu; cache_dir="$(BUILD_CACHE_DIR)"; cpath=""; staging=""; $(CACHE_SH); $(CACHE_TRAPS); \
 	compiler_key() { printf 'compiler-v3\n%s\n%s\n%s\n' "$$platform" "$$1" "$$src_sha" | _sha256; }; \
-	if cache_init && $(call cache-platform,$(DARWIN_COMPILER_OPT)) && \
-	   src_sha=$$(_hash_files "$<" $(COMPILER_MAIN)) && b_sha=$$(comp_sha "$(BOOTSTRAP_BIN)" "$$cache_dir") && \
+	seed_init() { \
+		cache_dir=$$(_rp_m "$$cache_dir") && [ "$$cache_dir" != / ] || return 1; \
+		uid=$$(id -u) || return 1; fresh=0; [ -e "$$cache_dir" ] || fresh=1; \
+		_cache_dir_create "$$cache_dir" "$$uid" || return 1; cache_mark "$$cache_dir" "$$fresh"; }; \
+	seed=; if [ "$(NO_CACHE)" != 0 ] && [ "$(COMPILER_CACHE_SEED)" = 1 ]; then seed=1; fi; \
+	if { if [ -n "$$seed" ]; then seed_init; else cache_init; fi; } && $(call cache-platform,$(DARWIN_COMPILER_OPT)) && \
+	   src_sha=$$(_hash_files "$<" $(COMPILER_MAIN)) && b_sha=$$(if [ -n "$$seed" ]; then _sha256 "$(BOOTSTRAP_BIN)"; else comp_sha "$(BOOTSTRAP_BIN)" "$$cache_dir"; fi) && \
 	   ckey=$$(compiler_key "$$b_sha"); then \
 		cpath="$$cache_dir/compiler-$$ckey"; \
-		if cache_fetch "$$cpath" "$@" build/.cached.XXXXXX; then \
+		if [ -z "$$seed" ] && cache_fetch "$$cpath" "$@" build/.cached.XXXXXX; then \
 			echo "[CACHE HIT] $@ from $$cache_dir (SHA-256 checked; use NO_CACHE=1 to re-verify the fixed point)"; exit 0; \
 		fi; \
 	fi; \
@@ -5703,7 +5710,7 @@ ifdef DARWIN_HOST
 # `build/alien-compiler --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin -O2 --aln-manifest <m> --out-obj
 # stage1_macos.o`, where <m> lists build/xa_compiler_all.aln and tools/cli/xa_compiler_main.aln) or, without it, compiled
 # by the C Stage-0 VM (tools/bootstrap/stage0_vm.c built with Apple clang); `make compiler` then self-hosts it to the
-# Mach-O fixed point.
+# Mach-O fixed point. That uncached build still stores its verified Stage-2, so a later `make compiler` is a cache hit.
 BOOTSTRAP_OBJ ?=
 bootstrap: build build/xa_compiler_all.aln $(COMPILER_MAIN)
 	@set -eu; s0d=$$(mktemp -d build/.stage0.XXXXXX); \
@@ -5719,7 +5726,7 @@ bootstrap: build build/xa_compiler_all.aln $(COMPILER_MAIN)
 	$(DARWIN_LINK) "$$s0d/stage1.o" -o build/alien-bootstrap $(DARWIN_LDFLAGS); \
 	echo "[OK] build/alien-bootstrap ($$(wc -c < build/alien-bootstrap | tr -d ' ') B)"; \
 	rm -f build/alien-compiler
-	$(MAKE) NO_CACHE=1 BOOTSTRAP_BIN=build/alien-bootstrap build/alien-compiler
+	$(MAKE) NO_CACHE=1 COMPILER_CACHE_SEED=1 BOOTSTRAP_BIN=build/alien-bootstrap build/alien-compiler
 	$(MAKE) NO_CACHE=1 COMPILER=build/alien-compiler tools
 else
 bootstrap: build build/xa_compiler_all.aln
