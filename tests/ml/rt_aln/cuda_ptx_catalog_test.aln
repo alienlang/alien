@@ -1,0 +1,595 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/rt_aln/cuda
+;;; tests/ml/rt_aln/cuda_ptx_catalog_test.aln -- Emits every catalogued PTX module and checks its entries. No GPU needed.
+;;;
+;;; Runner: alien-run
+;;; The line above makes the rt_aln section of run_ml_tests.aln use alien-run. This test imports every emitter: building
+;;; it with -O2 --link-exe takes more than 14 GiB of memory, while alien-run needs about 1.5 GiB and 24 seconds.
+;;;
+;;; Covers the full key list, the .target and a pinned kernel of each module, module shape, agreement between the signature parser and a
+;;; raw count of entry markers, known kernel signatures, the parser on hand-written PTX, and every error path.
+;;; plan_recsys must equal, byte for byte, the text that ext/ml/rt_cuda_plan_ops.h joins from the generated C macros.
+;;; The audit reads the export lists in ext/ml/kernels and fails when an emitter is neither catalogued nor listed here
+;;; as part of another module. Not checked: that ptxas accepts the PTX, or what the kernels compute.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/rt_aln/cuda tests/ml/rt_aln/cuda_ptx_catalog_test.aln
+
+(import cuda_ptx_catalog :as c)
+(import emit_hstu_fast :as hstuf)
+(import emit_plan_ops :as pops)
+(import emit_tbe_fast :as tbef)
+(import emit_topk_fast :as tkf)
+(import str :as s)
+
+;; Stops the test with label unless ok.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "cuda_ptx_catalog_test FAIL: " label))))
+
+;; True when pat occurs in s.
+(def- has? ((s str) (pat str)) -> bool (fx>= (string-find s pat 0) 0))
+
+;; True when s ends with suffix.
+(def- ends? ((s str) (suffix str)) -> bool
+  (let ((n (len s)) (k (len suffix))) (and (fx>= n k) (equal (sub s (fx- n k) n) suffix))))
+
+;; Number of occurrences of pat in s from i on.
+(def- occurs ((s str) (pat str) (i i64) (acc i64)) -> i64
+  (let ((p (string-find s pat i)))
+    (if (fx< p 0) acc (occurs s pat (fx+ p (len pat)) (fx+ acc 1)))))
+
+;; True when f holds for every element.
+(def- all? ((f (fn (str) bool)) (xs (list str))) -> bool
+  (cond ((null xs) t) ((f (car xs)) (all? f (cdr xs))) (t nil)))
+
+;; First element that occurs again later in xs, or nil.
+(def- first-dup ((xs (list str)) (seen map)) -> (? str)
+  (cond
+    ((null xs) nil)
+    ((has seen (car xs)) (car xs))
+    (t (first-dup (cdr xs) (put seen (car xs) t)))))
+
+;; ---- every module ----
+
+;; True for a scalar PTX parameter type or an aligned byte array.
+(def- param-type? ((ty str)) -> bool
+  (or (not (null (member ty '("u8" "u16" "u32" "u64" "s32" "s64" "f32" "f64"))))
+      (and (fx= (string-find ty "align " 0) 0) (has? ty " b8[") (fx= (byte ty (fx- (len ty) 1)) 93))))
+
+;; Checks each signature of module key and returns the entry names.
+(def- sig-names ((key str) (sigs (list any)) (acc (list str))) -> (list str)
+  (if (null sigs)
+    acc
+    (let* ((nm (c/ptxentrysig-name (car sigs)))
+           (tys (c/ptxentrysig-param-types (car sigs)))
+           (_n (chk (cat key ": entry name") (fx> (len nm) 0)))
+           (_c (chk (cat key "/" nm ": one name per parameter")
+                    (fx= (length tys) (length (c/ptxentrysig-param-names (car sigs))))))
+           (_t (chk (cat key "/" nm ": parameter types " (string-join tys ", ")) (all? param-type? tys)))
+           (_p (chk (cat key "/" nm ": distinct parameter names")
+                    (null (first-dup (c/ptxentrysig-param-names (car sigs)) (map))))))
+      (sig-names key (cdr sigs) (cons nm acc)))))
+
+;; The .target of module key: its _smNN suffix when it has one, else the exceptions listed here, else sm_80.
+(def- want-target ((key str)) -> str
+  (cond
+    ((ends? key "_sm80") "sm_80")
+    ((ends? key "_sm89") "sm_89")
+    ((ends? key "_sm100") "sm_100f")
+    ((not (null (member key '("flash_b128_fp8" "fp8_qgemm_native" "recsys_e2e_fp8")))) "sm_89")
+    ((not (null (member key '("sm90a_wgmma" "sm90a_f16_gemm_acc")))) "sm_90a")
+    ((equal key "dist_oneshot") "sm_90")
+    ((equal key "bulk_io") "sm_50")
+    (t "sm_80")))
+
+;; The names as a set.
+(def- name-set ((names (list str)) (acc map)) -> map
+  (if (null names) acc (name-set (cdr names) (put acc (car names) t))))
+
+;; True when every pinned kernel is in names.
+(def- pinned? ((pins (list str)) (names map)) -> bool (all? (lambda ((p str)) -> bool (has names p)) pins))
+
+;; Emits the module of one row of want-modules, checks its header, entries and pinned kernels, and returns its entry
+;; names as a set.
+(def- check-module ((key str) (pins (list str))) -> map
+  (let* ((r (c/ptx-catalog-emit key))
+         (_ok (chk (cat key ": emits" (if (eq (car r) 'ok) "" (cat ": " (c/rterr-msg (cdr r))))) (eq (car r) 'ok)))
+         (ptx (cdr r))
+         (_s (chk (cat key ": non-empty text") (and (stringp ptx) (fx> (len ptx) 0))))
+         (first (string-find ptx ".visible .entry " 0))
+         (head (sub ptx 0 (if (fx< first 0) 0 first)))
+         (_h (chk (cat key ": one header before the first entry")
+                  (and (fx= (occurs head ".version " 0 0) 1) (fx= (occurs head ".target sm_" 0 0) 1)
+                       (fx= (occurs head ".address_size 64" 0 0) 1) (fx= (occurs ptx ".version " 0 0) 1))))
+         (_g (chk (cat key ": targets " (want-target key)) (has? head (cat "\n.target " (want-target key) "\n"))))
+         (names (sig-names key (c/ptx-catalog-parse-entries ptx) nil))
+         (n (length names))
+         (dup (first-dup names (map)))
+         (set (name-set names (map))))
+    (chk (cat key ": parsed " (str n) " entries") (and (fx> n 0) (fx= n (occurs ptx ".entry" 0 0))))
+    (chk (cat key ": entry defined twice: " (str dup)) (null dup))
+    (chk (cat key ": defines " (string-join pins ", ")) (pinned? pins set))
+    set))
+
+;; Checks every module and returns (row . entry names) for each, in order.
+(def- check-modules ((rows (list any))) -> (list any)
+  (if (null rows)
+    nil
+    (let ((names (check-module (car (car rows)) (cdr (car rows)))))
+      (cons (cons (car rows) names) (check-modules (cdr rows))))))
+
+;; Total number of entries.
+(def- entry-total ((mods (list any)) (acc i64)) -> i64
+  (if (null mods) acc (entry-total (cdr mods) (fx+ acc (len (cdr (car mods)))))))
+
+;; True when the checks for the key of a would also accept the module of b: same .target, and b has the kernels of a.
+(def- accepts? ((a (pair any any)) (b (pair any any))) -> bool
+  (and (pinned? (cdr (car a)) (cdr b)) (equal (want-target (car (car a))) (want-target (car (car b))))))
+
+;; Index slot of kernel nm in the module of key: the .target and the kernel name.
+(def- slot ((key str) (nm str)) -> str (cat (want-target key) " " nm))
+
+;; Adds module m to the index slot of each of its entries.
+(def- index-names ((m (pair any any)) (names (list any)) (idx map)) -> map
+  (if (null names)
+    idx
+    (let ((k (slot (car (car m)) (car names))))
+      (index-names m (cdr names) (put idx k (cons m (get idx k)))))))
+
+;; Maps every slot to the modules that define its kernel for its .target.
+(def- index-mods ((mods (list any)) (idx map)) -> map
+  (if (null mods) idx (index-mods (cdr mods) (index-names (car mods) (map-keys (cdr (car mods))) idx))))
+
+;; Names a and the first other module among cands that can trade places with it unnoticed, or nil.
+(def- twin-of ((a (pair any any)) (cands (list any))) -> (? str)
+  (cond
+    ((null cands) nil)
+    ((and (not (equal (car (car a)) (car (car (car cands))))) (accepts? a (car cands)) (accepts? (car cands) a))
+     (cat (car (car a)) " and " (car (car (car cands)))))
+    (t (twin-of a (cdr cands)))))
+
+;; First two modules that can trade places unnoticed, or nil. A twin of a module defines its first pinned kernel for the
+;; same .target, so only the modules in that index slot are compared, not every pair.
+(def- first-twins ((mods (list any)) (idx map)) -> (? str)
+  (if (null mods)
+    nil
+    (let* ((row (car (car mods))) (got (twin-of (car mods) (get idx (slot (nth 0 row) (nth 1 row))))))
+      (if (null got) (first-twins (cdr mods) idx) got))))
+
+;; Checks that no two modules can trade places, so that a new row whose pinned kernels do not tell it apart fails here.
+(def- t-swaps ((mods (list any))) -> bool
+  (let ((got (first-twins mods (index-mods mods (map)))))
+    (chk (cat "swapping " (str got) " would go unnoticed") (null got))))
+
+;; Checks the swap check itself on two made-up modules, each a row of want-modules and the kernels it defines.
+(def- twins= ((want str) (row-a (list str)) (names-a (list str)) (row-b (list str)) (names-b (list str))) -> bool
+  (let* ((mods (list (cons row-a (name-set names-a (map))) (cons row-b (name-set names-b (map)))))
+         (got (str (first-twins mods (index-mods mods (map))))))
+    (chk (cat "swap check: got " got ", want " want) (equal got want))))
+
+;; The swap check must report modules that accept each other's checks, and only those.
+(def- t-swap-check () -> bool
+  (twins= "a and b" '("a" "k") '("k") '("b" "k") '("k"))
+  (twins= "a and b" '("a" "j") '("j" "k") '("b" "k") '("j" "k"))
+  (twins= "a and b" '("a" "j" "k") '("j" "k") '("b" "k") '("j" "k"))
+  (twins= "nil" '("a" "j") '("j") '("b" "k") '("k"))
+  (twins= "nil" '("a" "j") '("j") '("b" "k") '("j" "k"))
+  (twins= "nil" '("a" "k" "j") '("j" "k") '("b" "k") '("k"))
+  (twins= "nil" '("a_sm80" "k") '("k") '("a_sm89" "k") '("k")))
+
+;; Every key the catalog must have, in order, each with a kernel that its module must define. A literal list, so that
+;; a row lost from the catalog or wired to another emitter fails here. plan_recsys joins whole modules that have keys
+;; of their own, so it takes kernels from two of them to tell it apart.
+(def- want-modules () -> (list any)
+  '(("cuda_kernels" "alien_vec_add_f32") ("cuda_kernels_half" "alien_f32_to_bf16")
+    ("cuda_cast" "alien_cr9_cast_f32_bf16") ("gemm_sym" "alien_sym_gemm_tc_bf16")
+    ("skinny_gemm" "alien_sk_argmax_p1") ("skinny_gemm_f32" "alien_sk_f32_gemv_nt")
+    ("skinny_gemm_swiglu" "alien_sk_bf16_gemm_swiglu_128x80") ("conv1d_direct" "c1d_splitk_epi")
+    ("colred" "alien_colred_f32") ("xform_ops" "alien_xf_norm_fwd") ("xform_ops_det" "alien_xf_embed_bwd_det")
+    ("swish_ln_sm80" "alien_swishln_fwd_bf16_d256_sm_80") ("swish_ln_sm89" "alien_swishln_fwd_bf16_d256_sm_89")
+    ("streams" "alien_bucket_pack_u64") ("bulk_io" "alien_bulk_scatter") ("safetensors" "st_convert")
+    ("dw_stream" "dw_stream_dense_preproc_bf16") ("plan_ops" "alien_plan_embedding_bag_f32")
+    ("plan_recsys" "alien_pr_tbe_fwd" "alien_topk_f32_stage1") ("plan_recsys_core" "alien_pr_tbe_fwd")
+    ("topk_f32" "alien_topk_f32_radix") ("batch_copy" "alien_plan_batch_copy") ("topk_fast" "alien_topk_f32_stage1")
+    ("cublaslt_silu" "alien_cr9_gemm32_silu_bias_bf16_nn") ("cublaslt_fp4" "alien_nvfp4_gemv_m1_fast")
+    ("cublaslt_fp8_sm80" "alien_fp8_transpose_u8") ("cublaslt_fp8_sm89" "alien_fp8_transpose_u8")
+    ("flash_attn" "flash_ieee_fwd_f32_d64") ("flash_attn_splitk" "flash_decode_splitk_bf16_d128_g1")
+    ("flash_attn_tc_gqa8" "flash_decode_tc_gqa8_d128_bf16") ("flash_b128_bf16" "flash_fwd_bf16_b128_d128")
+    ("flash_b128_fp8" "alien_fp8_transpose_v_128") ("flash_bwd_v2" "flash_train_bwd_bf16_d128_v2")
+    ("flash_det" "flash_det_dq_f32_d64") ("flash_fa4_sm100" "fa4_fwd_bf16_bhsd_d128")
+    ("flash_fa4_cg2_sm100" "fa4_fwd_cg2_bf16_bhsd_d128") ("paged_attn" "alien_paged_kv_write")
+    ("paged_attn_dec_0" "alien_paged_attn_decode_f32_d64_g1")
+    ("paged_attn_dec_1" "alien_paged_attn_decode_f32_d64_g2")
+    ("paged_attn_dec_2" "alien_paged_attn_decode_f32_d64_g4")
+    ("paged_attn_dec_3" "alien_paged_attn_decode_f32_d64_g8")
+    ("paged_attn_dec_4" "alien_paged_attn_decode_f32_d128_g1")
+    ("paged_attn_dec_5" "alien_paged_attn_decode_f32_d128_g2")
+    ("paged_attn_dec_6" "alien_paged_attn_decode_f32_d128_g4")
+    ("paged_attn_dec_8" "alien_paged_attn_decode_bf16_d64_g1")
+    ("paged_attn_dec_9" "alien_paged_attn_decode_bf16_d64_g2")
+    ("paged_attn_dec_10" "alien_paged_attn_decode_bf16_d64_g4")
+    ("paged_attn_dec_11" "alien_paged_attn_decode_bf16_mma_d64")
+    ("paged_attn_dec_12" "alien_paged_attn_decode_bf16_d128_g1")
+    ("paged_attn_dec_13" "alien_paged_attn_decode_bf16_d128_g2")
+    ("paged_attn_dec_14" "alien_paged_attn_decode_bf16_d128_g4")
+    ("paged_attn_dec_15" "alien_paged_attn_decode_bf16_mma_d128") ("jagged_attn_g0" "jag_tile_map")
+    ("jagged_attn_g1" "jag_fa_fwd_f32_d64") ("jagged_attn_g2" "jag_fa_dq_f32_d64")
+    ("jagged_attn_g3" "jag_fa_fwd_f32_d128") ("jagged_attn_g4" "jag_fa_dq_f32_d128")
+    ("jagged_attn_g5" "jag_fa_fwd_bf16_d64") ("jagged_attn_g6" "jag_fa_dq_bf16_d64")
+    ("jagged_attn_g7" "jag_fa_fwd_bf16_d128") ("jagged_attn_g8" "jag_fa_dq_bf16_d128")
+    ("jagged_bmm_attn_sm80" "alien_fp8_quant_e4m3_bf16_sm_80")
+    ("jagged_bmm_attn_sm89" "alien_fp8_quant_e4m3_bf16_sm_89")
+    ("sm90a_wgmma" "alien_sm90a_jag_attn_fwd_bf16_bf16_d64")
+    ("sm90a_wgmma_fb_sm89" "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_89")
+    ("sm90a_wgmma_fb_sm80" "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_80")
+    ("sm90a_f16_gemm_acc" "alien_sm90a_gemm_acc_f16") ("awq_gptq" "awq_repack_qweight")
+    ("w8a8" "w8a8_quant_weight_pc") ("nvfp4" "nvfp4_dequant_bf16") ("mxfp4" "mxfp4_dequant_bf16")
+    ("sparse24" "sp24_prune_compress_bf16") ("quant" "quant_pack_w8") ("quant_matmul" "qm_w8a16_matmul")
+    ("quant_suite" "qs_accum_l2_sq_bf16") ("quant_w4_turbo" "w4t_pack") ("fp8_qgemm" "alien_fp8_qgemm")
+    ("fp8_qgemm_native" "alien_fp8_lt_pack") ("moe" "moe_route_f32") ("moe_w4_tc" "ds_moe_w4_tc_gu_n8")
+    ("q3_bf16_moe" "q3_moe_bf16_gate_up_silu") ("qwen3_moe" "q3_qknorm_rope_kv_write_bf16")
+    ("qwen3_tp8" "q3ep_localize") ("qwen3_vl_tp8" "q3vl_transpose_b16") ("deepseek_mla" "ds_mla_prep")
+    ("mla_fp8" "mla8_prep") ("kimi_fp8" "ds_fp8_to_bf16") ("llama3" "l3_w4_gemv_m1") ("llama3_argmax" "l3am_shard")
+    ("llama3_pp" "l3pp_rank_sum") ("llama3_tp4" "alien_llama3_fill_words") ("llama4" "l4_qkv_prep")
+    ("deltanet" "dn_add_zcrmsnorm_bf16") ("mamba2" "m2_conv1d_silu_prefill_z0")
+    ("kv_quant" "alien_paged_kv_write_int8_d64") ("kv_quant_dec_0" "alien_kvq_decode_int8_bf16_sf32_mma_d64")
+    ("kv_quant_dec_1" "alien_kvq_decode_int8_bf16_sf32_mma_d128")
+    ("kv_quant_dec_2" "alien_kvq_decode_int8_bf16_sf16_mma_d64")
+    ("kv_quant_dec_3" "alien_kvq_decode_int8_bf16_sf16_mma_d128")
+    ("kv_quant_dec_4" "alien_kvq_decode_fp8_bf16_sf32_mma_d64")
+    ("kv_quant_dec_5" "alien_kvq_decode_fp8_bf16_sf32_mma_d128")
+    ("kv_quant_dec_6" "alien_kvq_decode_fp8_bf16_sf16_mma_d64")
+    ("kv_quant_dec_7" "alien_kvq_decode_fp8_bf16_sf16_mma_d128")
+    ("kv_quant_dec_8" "alien_kvq_decode_int8_f32_sf32_d64_g1")
+    ("kv_quant_dec_9" "alien_kvq_decode_int8_f32_sf32_d64_g2")
+    ("kv_quant_dec_10" "alien_kvq_decode_int8_f32_sf32_d64_g4")
+    ("kv_quant_dec_11" "alien_kvq_decode_int8_f32_sf32_d64_g8")
+    ("kv_quant_dec_12" "alien_kvq_decode_int8_f32_sf32_d128_g1")
+    ("kv_quant_dec_13" "alien_kvq_decode_int8_f32_sf32_d128_g2")
+    ("kv_quant_dec_14" "alien_kvq_decode_int8_f32_sf32_d128_g4")
+    ("kv_quant_dec_16" "alien_kvq_decode_int8_f32_sf16_d64_g1")
+    ("kv_quant_dec_17" "alien_kvq_decode_int8_f32_sf16_d64_g2")
+    ("kv_quant_dec_18" "alien_kvq_decode_int8_f32_sf16_d64_g4")
+    ("kv_quant_dec_19" "alien_kvq_decode_int8_f32_sf16_d64_g8")
+    ("kv_quant_dec_20" "alien_kvq_decode_int8_f32_sf16_d128_g1")
+    ("kv_quant_dec_21" "alien_kvq_decode_int8_f32_sf16_d128_g2")
+    ("kv_quant_dec_22" "alien_kvq_decode_int8_f32_sf16_d128_g4")
+    ("kv_quant_dec_24" "alien_kvq_decode_fp8_f32_sf32_d64_g1")
+    ("kv_quant_dec_25" "alien_kvq_decode_fp8_f32_sf32_d64_g2")
+    ("kv_quant_dec_26" "alien_kvq_decode_fp8_f32_sf32_d64_g4")
+    ("kv_quant_dec_27" "alien_kvq_decode_fp8_f32_sf32_d64_g8")
+    ("kv_quant_dec_28" "alien_kvq_decode_fp8_f32_sf32_d128_g1")
+    ("kv_quant_dec_29" "alien_kvq_decode_fp8_f32_sf32_d128_g2")
+    ("kv_quant_dec_30" "alien_kvq_decode_fp8_f32_sf32_d128_g4")
+    ("kv_quant_dec_32" "alien_kvq_decode_fp8_f32_sf16_d64_g1")
+    ("kv_quant_dec_33" "alien_kvq_decode_fp8_f32_sf16_d64_g2")
+    ("kv_quant_dec_34" "alien_kvq_decode_fp8_f32_sf16_d64_g4")
+    ("kv_quant_dec_35" "alien_kvq_decode_fp8_f32_sf16_d64_g8")
+    ("kv_quant_dec_36" "alien_kvq_decode_fp8_f32_sf16_d128_g1")
+    ("kv_quant_dec_37" "alien_kvq_decode_fp8_f32_sf16_d128_g2")
+    ("kv_quant_dec_38" "alien_kvq_decode_fp8_f32_sf16_d128_g4") ("kv_xfer" "alien_kvx_copy_segs")
+    ("sampling" "alien_sample_zero_u32") ("grammar" "grammar_apply_mask_f32") ("serve_ext" "sv_prep")
+    ("lora" "lora_project") ("lora_sgmv" "lora_sgmv_shrink") ("optim" "alien_optim_gnorm_f32")
+    ("optim_train" "alien_train_span_adamw") ("optim_guard" "alien_og_finite_check") ("shampoo" "sh_adam")
+    ("pretrain" "alien_pt_ln_bwd") ("train_fused" "alien_train_xent_tiles") ("ep8_train" "ep8t_route_fwd")
+    ("rl" "rl_logprob_fwd") ("recsys" "alien_tbe_fwd_f32") ("recsys_tbe_d64" "alien_tbe_fwd_f32_d64")
+    ("recsys_v2" "alien_v2_tbe_fwd_bf16_vec") ("recsys_quant" "rq_bias_act_quant_s8") ("recsys_e2e" "rs_hash")
+    ("recsys_e2e_fp8" "rs_amax") ("dcn_prod" "alien_dcn_cross_fwd_f32") ("interact_bmm" "alien_bmm_triu_pack_f32")
+    ("hstu_prefix" "hstup_layernorm_f32") ("hstu_fast" "alien_hstu_ff_fwd_r2") ("tbe_fast" "alien_tbe_fwd_v4")
+    ("tbe_fast_sr" "alien_pr_tbe_adagrad_sr") ("elastic_tbe" "etbe_init_tables_bf16") ("hybrid_tbe" "ht_scatter")
+    ("ann" "ann_qknorm_rope_split_bf16") ("vision_vit" "vitf_patchify_f16") ("vit_fused" "vit_patchify_bf16")
+    ("vlm" "vlm_patchify_rgb_bf16") ("vlm_flash_d80" "vlm_flash_fwd_bf16_d80") ("flux" "fx_ln_mod")
+    ("flux_attn" "fx_flash_fwd_tok_bm128_d128") ("video_dit" "vd_ln_mod") ("tts" "tts_gemv_bf16_m1")
+    ("whisper" "whisper_audio_frame") ("omni" "omni_mel_power") ("omni_talker" "ot_attn_dec")
+    ("nccl_opt" "alien_multi_copy") ("nccl_p2p" "alien_p2p_ar_f32_w2_v4")
+    ("nccl_p2p_rmsnorm" "alien_p2p_ar_rmsnorm_bf16_w2_v4") ("nccl_bf16_cast" "alien_dist_f32_to_bf16")
+    ("dist_fast" "alien_fx_reduce_f32") ("dist_oneshot" "alien_mm_barrier") ("dist_oneshot_p2p" "alien_os_f32")
+    ("dist_twoshot" "alien_ts_f32") ("dist_shm_dma" "alien_dma_wait_slot_free")
+    ("dist_8gpu_scale" "scale8_ring_merge_f32")))
+
+;; The first element of each row.
+(def- firsts ((rows (list any))) -> (list str)
+  (if (null rows) nil (cons (car (car rows)) (firsts (cdr rows)))))
+
+;; First element of xs that is not in ys, or nil.
+(def- first-missing ((xs (list str)) (ys (list str))) -> (? str)
+  (cond ((null xs) nil) ((null (member (car xs) ys)) (car xs)) (t (first-missing (cdr xs) ys))))
+
+;; Checks the catalog keys against the full pinned list.
+(def- t-keys ((got (list str)) (want (list str))) -> bool
+  (chk (cat "duplicate key: " (str (first-dup got (map)))) (null (first-dup got (map))))
+  (chk (cat "missing key: " (str (first-missing want got))) (null (first-missing want got)))
+  (chk (cat "key not pinned here: " (str (first-missing got want))) (null (first-missing got want)))
+  (chk "key order" (equal got want)))
+
+;; ---- known signatures ----
+
+;; Checks one entry of a live module against the parameter list its launch code passes.
+(def- known ((key str) (entry str) (tys (list str))) -> bool
+  (let* ((ptx (cdr (c/ptx-catalog-emit key))) (r (c/ptx-catalog-check-entry ptx entry tys)))
+    (chk (cat key ": signature of " entry) (and (eq (car r) 'ok) (equal (c/ptxentrysig-name (cdr r)) entry)))
+    (chk (cat key ": has " entry) (c/ptx-catalog-has-entry? ptx entry))
+    (chk (cat key ": no prefix match") (not (c/ptx-catalog-has-entry? ptx (sub entry 0 (fx- (len entry) 1)))))))
+
+;; Pins kernels that cover scalars, a by-value struct, and one module of each indexed family.
+(def- t-known () -> bool
+  (known "cuda_kernels" "alien_vec_add_f32" '("u64" "u64" "u64" "u64"))
+  (known "batch_copy" "alien_plan_batch_copy" '("align 8 b8[3072]" "u32"))
+  (known "topk_f32" "alien_topk_f32_radix" '("u64" "u64" "u64" "u32" "u32" "u32"))
+  (known "plan_recsys" "alien_topk_f32_radix" '("u64" "u64" "u64" "u32" "u32" "u32"))
+  (known "moe" "moe_route_f32" '("u64" "u64" "u64" "u64" "u64" "s32" "s32" "s32"))
+  (known "dist_8gpu_scale" "scale8_ring_merge_f32" '("u64" "u64" "u64" "u64" "u64" "u32"))
+  (known "paged_attn_dec_0" "alien_paged_attn_decode_f32_d64_g1"
+         '("u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u32" "u32" "u32" "u32" "u32" "u32" "u32" "u32" "f32"))
+  (known "kv_quant_dec_0" "alien_kvq_decode_int8_bf16_sf32_mma_d64"
+         '("u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64" "u64"
+           "u32" "u32" "u32" "u32" "u32" "u32" "u32" "u32" "u32" "f32"))
+  (chk "emission is deterministic" (equal (c/ptx-catalog-emit "batch_copy") (c/ptx-catalog-emit "batch_copy"))))
+
+;; ---- plan_recsys against the C module ----
+
+;; Appends the text of the C string literals from i up to the end of the macro (a line without a trailing backslash).
+(def- c-text ((src str) (i i64) (n i64) (quoted bool) (sb !strbuf)) -> str
+  (let ((b (if (fx< i n) (byte src i) 10)))
+    (cond
+      ((and (not quoted) (fx= b 10)) (strbuf-to-str sb))
+      ((fx= b 34) (c-text src (fx+ i 1) n (not quoted) sb))
+      ((not quoted) (c-text src (fx+ i (if (fx= b 92) 2 1)) n nil sb))
+      ((fx= b 92)
+       (let ((e (byte src (fx+ i 1))))
+         (c-text src (fx+ i 2) n t (strbuf-push-byte! sb (if (fx= e 110) 10 e)))))
+      (t (c-text src (fx+ i 1) n t (strbuf-push-byte! sb b))))))
+
+;; Text of macro name in src: its string literals, or the texts of the macros it lists. The first definition counts.
+(def- macro-text ((src str) (name str)) -> str
+  (let* ((mark (cat "#define " name " "))
+         (p (string-find src mark 0))
+         (_ (chk (cat "C macro " name) (fx>= p 0)))
+         (a (fx+ p (len mark)))
+         (e (string-find src "\n" a)))
+    (if (fx= (byte src a) 92)
+      (c-text src a (len src) nil (strbuf-new 65536))
+      (macro-texts src (s/split-ws (sub src a e)) nil))))
+
+;; Joined text of several macros.
+(def- macro-texts ((src str) (names (list str)) (acc (list str))) -> str
+  (if (null names)
+    (string-join (reverse acc) "")
+    (macro-texts src (cdr names) (cons (macro-text src (car names)) acc))))
+
+;; Checks plan_recsys against the initializer of RT_CUDA_PLAN_RECSYS_PTX, expanded with the macros of the generated C
+;; headers. Those come first, so their definitions win over the empty fallbacks in the hand-written headers.
+(def- t-plan-recsys () -> bool !fs-ro
+  (let* ((h (read-file "ext/ml/rt_cuda_plan_ops.h"))
+         (mark "RT_CUDA_PLAN_RECSYS_PTX[] =")
+         (a (fx+ (string-find h mark 0) (len mark)))
+         (parts (s/split-ws (sub h a (string-find h ";" a))))
+         (_n (chk (cat "C module parts: " (string-join parts " ")) (fx= (length parts) 7)))
+         (src (string-join
+                (list (pops/emit-plan-ops-ptx-header) (tbef/emit-tbe-fast-ptx-header) (hstuf/emit-hstu-fast-ptx-header)
+                      (tkf/emit-topk-fast-ptx-header) (read-file "ext/ml/rt_cuda_tbe_fast.h")
+                      (read-file "ext/ml/rt_cuda_hstu_fast.h"))
+                "\n"))
+         (want (macro-texts src parts nil))
+         (got (cdr (c/ptx-catalog-emit "plan_recsys"))))
+    (chk "plan_recsys has 69 entries" (fx= (length (c/ptx-catalog-parse-entries got)) 69))
+    (chk "plan_recsys_core has 15 entries"
+         (fx= (length (c/ptx-catalog-parse-entries (cdr (c/ptx-catalog-emit "plan_recsys_core")))) 15))
+    (chk "plan_recsys declares each .extern .shared array right before its group"
+         (and (fx= (occurs got ".extern " 0 0) 3)
+              (has? got ".extern .shared .align 16 .b8 smem_hff[];\n\n.visible .entry alien_hstu_ff_fwd_r2(")
+              (has? got ".extern .shared .align 16 .b8 smem_htc[];\n\n.visible .entry alien_hstu_tc_fwd_t2(")))
+    (chk (cat "plan_recsys equals the C module: " (str (len got)) " and " (str (len want)) " bytes") (equal got want))))
+
+;; ---- parser on hand-written PTX ----
+
+;; Renders signatures as "name(type name, ...)" joined by spaces.
+(def- show-sigs ((ptx str)) -> str
+  (string-join (map-sigs (c/ptx-catalog-parse-entries ptx)) " "))
+;; One rendered signature per element.
+(def- map-sigs ((sigs (list any))) -> (list str)
+  (if (null sigs)
+    nil
+    (cons (cat (c/ptxentrysig-name (car sigs)) "("
+               (string-join (pair-up (c/ptxentrysig-param-types (car sigs)) (c/ptxentrysig-param-names (car sigs))) ", ") ")")
+          (map-sigs (cdr sigs)))))
+;; "type name" for each parameter.
+(def- pair-up ((tys (list str)) (names (list str))) -> (list str)
+  (if (null tys) nil (cons (cat (car tys) " " (car names)) (pair-up (cdr tys) (cdr names)))))
+
+;; Checks the rendered signatures of ptx.
+(def- sigs= ((label str) (ptx str) (want str)) -> bool
+  (let ((got (show-sigs ptx))) (chk (cat "parser, " label ": got " got) (equal got want))))
+
+;; Layout, comments, strings, linkage and tuning directives that real modules may use.
+(def- t-parser () -> bool
+  (sigs= "empty text" "" "")
+  (sigs= "one line" ".visible .entry k(.param .u64 a, .param .f32 b){ret;}" "k(u64 a, f32 b)")
+  (sigs= "spread out" ".visible\n\t.entry  k\n(\n.param\n.u32 a\n,\n.param .s64 b\n)\n{\n}" "k(u32 a, s64 b)")
+  (sigs= "no parameters" ".visible .entry a() { } .visible .entry b { }" "a() b()")
+  (sigs= "struct" ".visible .entry k(.param .align 8 .b8 t[ 64 ], .param .u32 n) {}" "k(align 8 b8[64] t, u32 n)")
+  (sigs= "pointer attributes" ".visible .entry k(.param .u64 .ptr .global .align 16 p) {}" "k(u64 p)")
+  (sigs= "comments" "// .visible .entry no() {}\n/* .visible .entry no2() {} */ .visible /* x */ .entry k( // y\n.param .u64 a) {}"
+         "k(u64 a)")
+  (sigs= "string" ".file 1 \".visible .entry no() {}\" .visible .entry k() {}" "k()")
+  (sigs= "escaped quote" ".file 1 \"a\\\" .visible .entry no() {}\" .visible .entry k() {}" "k()")
+  (sigs= "escaped backslash" ".file 1 \"a\\\\\" .visible .entry k() {} .file 2 \"b\"" "k()")
+  (sigs= "other linkage" ".entry hidden() {} .extern .func f() .visible .func g() {} .weak .entry w() {} .visible .entry k() {}"
+         "k()")
+  (sigs= "close names" ".visible .entry k1() {} .visible .entry k() {} .visible .entry k$2_a() {}" "k1() k() k$2_a()")
+  (sigs= "tuning directives" (cat ".visible .entry a() .maxntid 8, 4, 1 .maxnreg 64 { } .visible .entry b .reqntid 32\n{ } "
+                                  ".visible .entry c(.param .u32 n) .pragma \"no{unroll\"; // x {\n{ } "
+                                  ".visible .entry d() .noreturn .pragma \"a\", \"b\"; .minnctapersm 2 .maxntid 8, 4 { }")
+         "a() b() c(u32 n) d()")
+  (sigs= "cluster directives" (cat ".visible .entry a() .explicitcluster { } "
+                                   ".visible .entry b(.param .u64 x) .reqntid 32 .explicitcluster .maxclusterrank 4 {} "
+                                   ".visible .entry c() .reqntid 8 .reqnctapercluster 2, 1, 1 { } "
+                                   ".visible .entry d() .reqnctapercluster 0 {} "
+                                   ".visible .entry e() .maxclusterrank 0 {}")
+         "a() b(u64 x) c() d() e()")
+  (sigs= "largest integers" (cat ".visible .entry a() .maxntid 4294967295, 0xffffffff, 037777777777 { } "
+                                 ".visible .entry b() .maxnreg 0b11111111111111111111111111111111 { }")
+         "a() b()")
+  (sigs= "integer forms" (cat ".visible .entry a() .maxntid 0x100, 0XfF, 1U .minnctapersm 0x2 .maxnreg 0b11 { } "
+                              ".visible .entry b(.param .align 0x8 .b8 t[0x40], .param .align 010 .b8 u[0xC00U]) { }")
+         "a() b(align 8 b8[64] t, align 8 b8[3072] u)")
+  (sigs= "names" ".visible .entry _a() {} .visible .entry $b() {} .visible .entry %c(.param .u64 %0) {} .visible .entry Z9() {}"
+         "_a() $b() %c(u64 %0) Z9()")
+  (sigs= "braces in the body" (cat ".visible .entry a() { { ld.v2 {%r1, %r2}, [%r3]; } // }\n /* } } */ .file 1 \"}\\\"}\" { } } "
+                                   ".visible .entry b() { }")
+         "a() b()"))
+
+;; Malformed or cut off entries, which must be left out without hiding the entries after them.
+(def- t-parser-rejects () -> bool
+  (sigs= "malformed" (cat ".visible .entry a(.param .u64) {} .visible .entry b(.param .u64 x .visible .entry c(.u64 x) {} "
+                          ".visible .entry d(.param x) {} .visible .entry e(.param .b8 x[) {} "
+                          ".visible .entry f(.param .u64 x,) {} .visible .entry ok(.param .u64 x) {}")
+         "ok(u64 x)")
+  (all? (lambda ((bad str)) -> bool
+           (sigs= bad bad "")
+           (sigs= (cat bad ", then a good entry") (cat bad "\n.visible .entry ok() {}") "ok()"))
+         '(".visible" ".visible .entry" ".visible .entry k" ".visible .entry k garbage" ".visible .entry k garbage {}"
+           ".visible .entry cut()" ".visible .entry cut();" ".visible .entry cut() garbage {}" ".visible .entry k 8 {}"
+           ".visible .entry k() .maxntid 8" ".visible .entry k() .maxntid 8 garbage {}" ".visible .entry k() .u64 {}"
+           ".visible .entry k(.param .u64 x" ".visible .entry k(.param .u64 x)" ".visible entry k() {}"
+           ".visible .entryk() {}"
+           ".visible .entry k() {" ".visible .entry k() { ret;" ".visible .entry k() { { ret; }"
+           ".visible .entry k() { // }" ".visible .entry k() { /* } */" ".visible .entry k() { .file 1 \"}\";"
+           ".visible .entry k() .maxntid 8 {" ".visible .entry k(.param .u64 x) {\n  ret;\n"
+           ".visible .entry k() .maxntid {}" ".visible .entry k() .reqntid {}" ".visible .entry k() .minnctapersm {}"
+           ".visible .entry k() .maxnctapersm {}" ".visible .entry k() .maxnreg {}" ".visible .entry k() .maxclusterrank {}"
+           ".visible .entry k() .reqnctapercluster {}" ".visible .entry k() .maxntid .maxnreg 8 {}"
+           ".visible .entry k() .maxntid , 8 {}" ".visible .entry k() .maxntid 8, {}" ".visible .entry k() .maxntid 8 4 {}"
+           ".visible .entry k() .maxntid 8, 4, 1, 1 {}" ".visible .entry k() .maxnreg 8, 4 {}"
+           ".visible .entry k() .maxntid \"8\" {}" ".visible .entry k() .noreturn 8 {}" ".visible .entry k() .pragma {}"
+           ".visible .entry k() .pragma \"a\" {}" ".visible .entry k() .maxntid 0x {}" ".visible .entry k() .maxntid 0xg {}"
+           ".visible .entry k() .maxntid 8x {}" ".visible .entry k() .maxntid ff {}" ".visible .entry k() .maxntid U {}"
+           ".visible .entry k() .maxntid 0b2 {}" ".visible .entry k() .maxntid 08 {}"
+           ".visible .entry k() .maxntid 0xffffffffffffffffffff {}" ".visible .entry k() .maxntid 0x100000020 {}"
+           ".visible .entry k() .maxntid 0x100000000 {}" ".visible .entry k() .maxntid 4294967296 {}"
+           ".visible .entry k() .maxntid 040000000000 {}" ".visible .entry k() .maxntid 8, 4, 4294967296 {}"
+           ".visible .entry k() .reqntid 0x100000020 {}" ".visible .entry k() .maxnreg 4294967296 {}"
+           ".visible .entry k() .maxclusterrank 4294967296 {}" ".visible .entry k() .maxntid 0 {}"
+           ".visible .entry k() .maxntid 8, 0 {}" ".visible .entry k() .reqntid 0x0 {}"
+           ".visible .entry k() .maxnreg 0 {}" ".visible .entry k() .minnctapersm 0 {}"
+           ".visible .entry k() .explicitcluster 1 {}" ".visible .entry k() .explicitcluster, {}"
+           ".visible .entry .k() {}" ".visible .entry 8k() {}" ".visible .entry 8() {}" ".visible .entry . {}"
+           ".visible .entry k.a() {}" ".visible .entry k%a() {}" ".visible .entry %() {}" ".visible .entry _() {}"
+           ".visible .entry k(.param .u64 8x) {}"
+           ".visible .entry k(.param .align x .b8 t[64]) {}" ".visible .entry k(.param .align .b8 t[64]) {}"
+           ".visible .entry k(.param .align 8x .b8 t[64]) {}" ".visible .entry k(.param .u64 .ptr .align big p) {}"
+           ".visible .entry k(.param .align 8 .b8 t[n]) {}"))
+  (sigs= "open comment" ".visible .entry ok() {} /* .visible .entry k() {}" "ok()")
+  (sigs= "open string" ".visible .entry ok() {} .file 1 \"x\\\" .visible .entry k() {}" "ok()"))
+
+;; ---- errors ----
+
+;; Checks that r is an err pair with code whose message contains part.
+(def- err= ((label str) (r (pair sym any)) (code str) (part str)) -> bool
+  (chk (cat "error, " label)
+       (and (eq (car r) 'err) (c/rterr-p (cdr r)) (equal (c/rterr-code (cdr r)) code) (has? (c/rterr-msg (cdr r)) part))))
+
+;; Unknown keys, including near misses and variant indexes without a kernel, and entry mismatches.
+(def- t-errors () -> bool
+  (all? (lambda ((k str)) -> bool
+           (err= (cat "key '" k "'") (c/ptx-catalog-emit k) "ERR_NOT_FOUND" (cat "unknown PTX module key: " k)))
+         '("" "nope" "Llama3" "llama3 " "llama" "jagged_attn" "jagged_attn_g9" "paged_attn_dec_7" "kv_quant_dec_15"
+           "kv_quant_dec_40"))
+  (let ((ptx ".visible .entry k(.param .u64 a, .param .u32 b) {}"))
+    (err= "missing entry" (c/ptx-catalog-check-entry ptx "j" '("u64")) "ERR_NOT_FOUND" "PTX entry not found: j")
+    (err= "wrong type" (c/ptx-catalog-check-entry ptx "k" '("u64" "u64")) "ERR_INVALID_ARG"
+          "PTX entry k takes (u64, u32), caller expects (u64, u64)")
+    (err= "missing parameter" (c/ptx-catalog-check-entry ptx "k" '("u64")) "ERR_INVALID_ARG" "caller expects (u64)")
+    (err= "swapped" (c/ptx-catalog-check-entry ptx "k" '("u32" "u64")) "ERR_INVALID_ARG" "caller expects (u32, u64)")))
+
+;; ---- audit against ext/ml/kernels ----
+
+;; Emitters whose kernels ship inside another catalogued module, so they have no key of their own.
+(def- part-emitters () -> (list str)
+  '("emit_plan_ops_base/emit-plan-ops-ptx" "emit_plan_ops_multi/emit-plan-ops-multi-ptx" "emit_plan_ops_multi/emit-plan-muon-ptx"
+    "emit_plan_ops_pr/emit-pr-ptx" "emit_recsys_part2/emit-recsys-part2-ptx" "emit_recsys_part2/emit-tbe-d64-ptx"
+    "emit_lora_sgmv/emit-lora-sgmv-ptx"))
+
+;; The first list among forms that starts with head, or nil.
+(def- clause ((forms (list any)) (head sym)) -> any
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) head)) (car forms))
+    (t (clause (cdr forms) head))))
+
+;; Import alias of module m in the catalog source, or nil.
+(def- alias-of ((m str) (src str)) -> (? str)
+  (let ((p (string-find src (cat "(import " m " :as ") 0)))
+    (if (fx< p 0)
+      nil
+      (let ((a (fx+ p (len (cat "(import " m " :as "))))) (sub src a (string-find src ")" a))))))
+
+;; True when the catalog table calls emitter nm of module m, in its text or its result form.
+(def- catalogued? ((m str) (nm str) (src str)) -> bool
+  (let ((a (alias-of m src)))
+    (and (not (null a))
+         (or (has? src (cat a "/" nm ")")) (has? src (cat a "/" nm " ")) (has? src (cat a "/" nm "\n"))
+             (has? src (cat a "/" nm "-result)")) (has? src (cat a "/" nm "-result "))
+             (has? src (cat a "/" nm "-result\n"))))))
+
+;; Checks each exported PTX emitter of module m and returns how many there are. Names end in -ptx or -result.
+(def- audit-exports ((m str) (exports (list any)) (src str) (n i64)) -> i64
+  (if (null exports)
+    n
+    (let* ((full (str (car exports)))
+           (nm (if (ends? full "-result") (sub full 0 (fx- (len full) 7)) full)))
+      (if (and (fx= (string-find full "emit-" 0) 0) (or (ends? full "-ptx") (ends? full "-result")))
+        (let ((_ (chk (cat "emitter without a catalog key: " m "/" full)
+                      (or (catalogued? m nm src) (not (null (member (cat m "/" nm) (part-emitters))))))))
+          (audit-exports m (cdr exports) src (fx+ n 1)))
+        (audit-exports m (cdr exports) src n)))))
+
+;; Audits the emit_*.aln files among names in dir. Command-line scripts have no module form and are skipped.
+(def- audit-files ((dir str) (names (list str)) (src str) (n i64)) -> i64 !fs-ro
+  (cond
+    ((null names) n)
+    ((and (fx= (string-find (car names) "emit_" 0) 0) (ends? (car names) ".aln"))
+     (let ((text (read-file (cat dir (car names)))))
+       (if (fx< (string-find text "\n(module " 0) 0)
+         (audit-files dir (cdr names) src n)
+         (let* ((form (clause (parse-lisp text) 'module)) (ex (clause (cdr (cdr form)) 'export)))
+           (audit-files dir (cdr names) src (audit-exports (str (nth 1 form)) (cdr ex) src n))))))
+    (t (audit-files dir (cdr names) src n))))
+
+;; Audits the *_mods topic folders among names in dir. A folder is not part of the module name.
+(def- audit-topics ((dir str) (names (list str)) (src str) (n i64)) -> i64 !fs-ro
+  (cond
+    ((null names) n)
+    ((ends? (car names) "_mods")
+     (let ((sub-dir (cat dir (car names) "/")))
+       (audit-topics dir (cdr names) src (audit-files sub-dir (sys-readdir sub-dir) src n))))
+    (t (audit-topics dir (cdr names) src n))))
+
+;; Audits ext/ml/kernels and all its topic folders (see its TOPIC-FOLDERS file) and returns the number of PTX emitters.
+(def- t-audit () -> i64 !fs-ro
+  (let* ((src (read-file "ext/ml/rt_aln/cuda/cuda_ptx_catalog.aln"))
+         (dir "ext/ml/kernels/")
+         (names (sys-readdir dir))
+         (n (audit-topics dir names src (audit-files dir names src 0))))
+    (chk (cat "audit found the emitters: " (str n)) (fx> n 100))
+    n))
+
+;; Runs every check and returns the summary line.
+(def main () -> str !fs-ro
+  (let* ((want (want-modules))
+         (_k (t-keys (c/ptx-catalog-keys) (firsts want)))
+         (_p (t-parser))
+         (_r (t-parser-rejects))
+         (_e (t-errors))
+         (_x (t-swap-check))
+         (audited (t-audit))
+         (_s (t-known))
+         (_c (t-plan-recsys))
+         (mods (check-modules want))
+         (_w (t-swaps mods)))
+    (cat "PASS cuda_ptx_catalog_test: " (str (length mods)) " PTX modules, " (str (entry-total mods 0)) " entries, "
+         (str audited) " exported emitters audited")))
+
+;; Script entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (print (main))
+  0)
