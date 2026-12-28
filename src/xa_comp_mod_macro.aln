@@ -2215,6 +2215,12 @@
         nil
         (xa-umac-fw-work-loop (cdr work) (xa-avl-put (str (car p)) (car r) amap) ctx (cdr r))))))
 
+;; Step cap of one direct host wave of `n` macro-bearing forms: 2e7 per 512 forms, the sandbox batch unit, so a wave does
+;; not outgrow the cap as its program does and repeat all its work in the JIT (the compiler's own wave needs 2.06e7).
+;; This caps one attempt, not the total work: a failed attempt is not charged to the pool, and sandbox batches add their
+;; own allowance to it.
+(def- xa-umac-fast-wave-fuel (n) (* 20000000 (+ (/ n 512) 1)))
+
 ;; Attempt direct pure host macro expansion for one wave under global fuel budget `left`; returns
 ;; `(list amap nid ntot gm rem-left)` on success, or `nil` to fall back seamlessly to the sandbox JIT.
 (def- xa-umac-fast-exec-wave (ready helpers work forms start-id privmap mmod-al ral rset rmeta defids-map prev-gm left) !try
@@ -2223,7 +2229,7 @@
     (let ((fenv (xa-fev-build-env ready helpers forms)))
       (if (null fenv)
         nil
-        (let* ((wcap (if (< left 20000000) left 20000000))
+        (let* ((wmax (xa-umac-fast-wave-fuel (len work))) (wcap (if (< left wmax) left wmax))
                (ctx (vec fenv rset (xa-umac-fw-priv-map privmap) (xa-umac-fw-al-map mmod-al (map))
                       defids-map (xa-umac-fw-rmap ral (map)) rmeta))
                (gm0 (if (not (null prev-gm))
