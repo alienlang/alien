@@ -1,0 +1,137 @@
+;;; AArch64 disassembly and reserved-register audit for core_leaf_s.objects.
+
+(module core_leaf_s.objects_mods.disasm
+  (import sh :as sh)
+  (import str :as s)
+  (import core_leaf_s.objects_mods.formats :only (find-tool))
+  (export audit-a64-disasm)
+
+  ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
+  (def- has-reg-token-p ((text str) (reg str) (pos i64)) -> bool
+    (let ((i (string-find text reg pos)))
+      (if (fx< i 0)
+        nil
+        (let* ((prev (if (fx> i 0) (byte text (fx- i 1)) 32))
+               (next-i (fx+ i (len reg)))
+               (nxt (if (fx< next-i (len text)) (byte text next-i) 32))
+               (is-alnum (lambda ((c i64)) -> bool
+                           (or (and (fx>= c 48) (fx<= c 57))
+                               (and (fx>= c 65) (fx<= c 90))
+                               (and (fx>= c 97) (fx<= c 122))
+                               (fx= c 95)))))
+          (if (and (not (is-alnum prev)) (not (is-alnum nxt)))
+            t
+            (has-reg-token-p text reg (fx+ i 1)))))))
+
+  ;; Return true iff running `tool flag` exits 0 and stdout contains `needle`.
+  (def- tool-supports-p ((tool str) (flag str) (needle str)) -> bool !exec
+    (let ((r (sh/exec-cmd (list tool flag) "")))
+      (and (fx= (at r 0) 0) (s/contains (at r 1) needle))))
+
+  ;; Probe an ELF AArch64 disassembler purely by tool capability (independent of generated objects).
+  (def- find-elf-a64-disasm () -> (? (list str)) !exec
+    (let ((lo (find-tool "llvm-objdump"))
+          (ao (find-tool "aarch64-linux-gnu-objdump"))
+          (od (find-tool "objdump")))
+      (cond
+        ((and (not (null lo)) (tool-supports-p lo "--version" "aarch64")) (list lo "-d"))
+        ((and (not (null ao)) (tool-supports-p ao "-i" "elf64-littleaarch64")) (list ao "-d"))
+        ((and (not (null od)) (tool-supports-p od "-i" "elf64-littleaarch64")) (list od "-d"))
+        (t nil))))
+
+  ;; Return true iff `s[pos..end)` is non-empty ASCII hex digits.
+  (def- hex-span-p ((s str) (pos i64) (end i64)) -> bool
+    (if (fx<= end pos)
+      nil
+      (let ((c (byte s pos)))
+        (if (or (and (fx>= c 48) (fx<= c 57))
+                (and (fx>= c 65) (fx<= c 70))
+                (and (fx>= c 97) (fx<= c 102)))
+          (if (fx= (fx+ pos 1) end) t (hex-span-p s (fx+ pos 1) end))
+          nil))))
+
+  ;; Return true iff `mnem` is a direct branch instruction whose operands are target labels/addresses.
+  (def- branch-label-mnem-p ((mnem str)) -> bool
+    (or (equal mnem "b") (equal mnem "bl") (s/starts-with mnem "b.")))
+
+  ;; Return true iff any register operand token in `ops` (before `<sym>` or `//` annotations) references x18/w18/x28/w28.
+  (def- ops-touch-reserved-p ((ops (list str))) -> bool
+    (if (null ops)
+      nil
+      (let ((op (car ops)))
+        (cond
+          ((or (fx= (len op) 0) (fx= (byte op 0) 60) (s/starts-with op "//")) nil)
+          ((or (has-reg-token-p op "x18" 0) (has-reg-token-p op "w18" 0)
+               (has-reg-token-p op "x28" 0) (has-reg-token-p op "w28" 0))
+           t)
+          (t (ops-touch-reserved-p (cdr ops)))))))
+
+  ;; Scan disassembly lines: require >=1 decoded instruction with mnemonic `ret` and 0 reserved-reg operands.
+  (def- scan-a64-insn-lines ((lines (list str)) (cnt i64) (has-ret bool)) -> bool
+    (if (null lines)
+      (and (fx> cnt 0) has-ret)
+      (let* ((cols (s/split-ws (car lines)))
+             (nc (len cols))
+             (c0 (if (fx>= nc 1) (at cols 0) ""))
+             (l0 (len c0))
+             (is-od (and (fx>= nc 3) (fx> l0 1) (fx= (byte c0 (fx- l0 1)) 58)
+                         (hex-span-p c0 0 (fx- l0 1))
+                         (fx= (len (at cols 1)) 8) (hex-span-p (at cols 1) 0 8)))
+             (is-ot (and (not is-od) (fx>= nc 2) (fx= l0 16) (hex-span-p c0 0 16))))
+        (if (or is-od is-ot)
+          (let ((mnem (if is-od (at cols 2) (at cols 1)))
+                (ops (if is-od (cdr (cdr (cdr cols))) (cdr (cdr cols)))))
+            (if (and (not (branch-label-mnem-p mnem)) (ops-touch-reserved-p ops))
+              nil
+              (scan-a64-insn-lines (cdr lines) (fx+ cnt 1) (or has-ret (equal mnem "ret")))))
+          (scan-a64-insn-lines (cdr lines) cnt has-ret)))))
+
+  ;; Return true iff `otool --version` exits 0 and prints a recognized Apple/cctools/LLVM version banner.
+  (def- otool-capable-p ((ot str)) -> bool !exec
+    (let ((r (sh/exec-cmd (list ot "--version") "")))
+      (and (fx= (at r 0) 0)
+           (or (s/contains (at r 1) "Apple Inc.")
+               (s/contains (at r 1) "cctools-")
+               (s/contains (at r 1) "LLVM version ")))))
+
+  ;; Probe a Mach-O AArch64 disassembler purely by tool capability (independent of generated objects).
+  (def- find-macho-a64-disasm () -> (? (list str)) !exec
+    (let ((lo (find-tool "llvm-objdump"))
+          (ot (find-tool "otool"))
+          (od (find-tool "objdump")))
+      (cond
+        ((and (not (null lo)) (tool-supports-p lo "--version" "aarch64")) (list lo "-d"))
+        ((and (not (null ot)) (otool-capable-p ot)) (list ot "-tV"))
+        ((and (not (null od)) (tool-supports-p od "-i" "mach-o-arm64")) (list od "-d"))
+        (t nil))))
+
+  ;; Audit AArch64 disassembly of each target slice for decoded instructions and 0 x18/w18/x28/w28 touches.
+  (def- audit-a64-slices ((cmd (list str)) (wd str) (tgts (list str))) -> i64 (!io !exec)
+    (if (null tgts)
+      0
+      (let* ((tgt (car tgts))
+             (ra (sh/exec-cmd (append cmd (list (sh/path-join wd (cat "amm_core_leaf_s_" tgt ".o")))) ""))
+             (oa (at ra 1))
+             (ok (and (fx= (at ra 0) 0) (s/contains oa "amm_s_spans_overlap")
+                      (scan-a64-insn-lines (s/split-lines oa) 0 nil))))
+        (if ok
+          (audit-a64-slices cmd wd (cdr tgts))
+          (progn (print-err (cat "[FAIL] core_leaf_s_test: AArch64 disassembly failed or touches x18/x28 on " tgt)) -1)))))
+
+  ;; Audit one AArch64 object format family (ELF or Mach-O); returns 0 ok, 1 skip, -1 fail.
+  (def- audit-a64-family ((label str) (wd str) (tgts (list str)) (cmd (? (list str)))) -> i64 (!io !exec)
+    (if-some (c cmd)
+      (let ((rc (audit-a64-slices c wd tgts)))
+        (if (fx= rc 0)
+          (progn (print (cat "[OK] core_leaf_s_test (AArch64 " label " disasm " (str (len tgts)) "/" (str (len tgts)) " slices: 0 x18/x28)")) 0)
+          -1))
+      (progn (print (cat "[SKIP] core_leaf_s_test (AArch64 " label " disasm): no " label "-capable AArch64 disassembler found")) 1)))
+
+  ;; Audit ELF and Mach-O AArch64 slices independently; returns >= 0 (skip count) on pass, -1 on failure.
+  (def audit-a64-disasm ((wd str)) -> i64 (!io !exec)
+    (let* ((re (audit-a64-family "ELF" wd (list "aarch64-linux" "aarch64-linux-android") (find-elf-a64-disasm)))
+           (rm (if (fx>= re 0)
+                 (audit-a64-family "Mach-O" wd (list "aarch64-apple-ios" "aarch64-apple-ios-sim" "aarch64-apple-darwin")
+                                   (find-macho-a64-disasm))
+                 -1)))
+      (if (or (fx< re 0) (fx< rm 0)) -1 (fx+ re rm)))))

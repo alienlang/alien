@@ -1,0 +1,92 @@
+;;; Node lookup, execute-bit and noexec mount checks for bench_g4.places.
+
+(module bench_g4.places_mods.node
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx Out StrList chk ctx-dir ctx-elf ctx-fake fake has-text pass shell skip work))
+  (import bench_g4.checkout :only (expect-early expect-pass run-argv run-elf run-unpriv-elf))
+  (export check-node)
+
+  ;; ---- Node ----
+
+  ;; Run with NODE_BIN set.
+  (def- run-named ((c Ctx) (value str)) -> Out (!fs !exec)
+    (run-elf c (ctx-fake c) (list (cons "NODE_BIN" value)) nil))
+
+  ;; Refuse a NODE_BIN before any command.
+  (def- node-refused ((c Ctx) (value str)) -> bool (!io !fs !fs-ro !exec)
+    (expect-early c (cat "NODE_BIN=" value) (run-named c value) "NODE_BIN does not name an executable file: "))
+
+  ;; Refuse every name below a directory.
+  (def- nodes-refused ((c Ctx) (base str) (names StrList)) -> bool (!io !fs !fs-ro !exec)
+    (or (null names) (and (node-refused c (cat base "/" (car names) "/node")) (nodes-refused c base (cdr names)))))
+
+  ;; Execute bits that are set for some users only. A node that others may run but we may not is passed over in PATH and
+  ;; refused as NODE_BIN, and one that only we may run works.
+  (def- check-partial-modes ((c Ctx) (base str) (bin str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((others (cat base "/others")) (owner (cat base "/owner")))
+      (and (shell (cat "mkdir \"$1\" \"$2\" && printf '#!/bin/sh\\nexit 9\\n' >\"$1/node\" && chmod 0601 \"$1/node\" && "
+                       "cp \"$3/node\" \"$2/node\" && chmod 0700 \"$2/node\"")
+                  (list others owner bin))
+           (expect-pass c "PATH with a node that only others may run"
+                        (run-unpriv-elf c (ctx-fake c) (list (cons "PATH" (cat others ":" bin))) nil) t)
+           (chk (has-text (read-file (fake c "log")) (cat bin "/node bench/games")) "wrong node after one for others")
+           (expect-early c (cat "NODE_BIN=" others "/node")
+                         (run-unpriv-elf c (ctx-fake c) (list (cons "NODE_BIN" (cat others "/node"))) nil)
+                         "NODE_BIN does not name an executable file: ")
+           (expect-pass c "PATH with a node that only we may run"
+                        (run-unpriv-elf c (ctx-fake c) (list (cons "PATH" (cat owner ":" bin))) nil) t)
+           (chk (has-text (read-file (fake c "log")) (cat owner "/node bench/games")) "node of mode 700 not used"))))
+
+  ;; Node comes from PATH or NODE_BIN by name, absolute or relative path. Entries that cannot run are passed over.
+  (def check-node ((c Ctx) (unpriv-ok bool)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((base (work c "nodes")) (bin (fake c "bin"))
+           (bad (cat base "/dir:" base "/fifo:" base "/loop:" base "/plain:" base "/dangling")))
+      (and (shell (cat "mkdir \"$1\" && cd \"$1\" && mkdir dir dir/node fifo loop plain dangling && "
+                       "mkfifo -m 755 fifo/node && ln -s node loop/node && : >plain/node && "
+                       "ln -s nowhere dangling/node && ln \"$2/node\" \"$2/node 2\"")
+                  (list base bin))
+           (expect-pass c "PATH with entries that cannot run"
+                        (run-elf c (ctx-fake c) (list (cons "PATH" (cat "::.:bin:/nonexistent:" bad ":" bin))) nil) t)
+           (chk (has-text (read-file (fake c "log")) (cat bin "/node bench/games")) "wrong node from PATH")
+           (expect-pass c "empty NODE_BIN" (run-named c "") t)
+           (expect-pass c "absolute NODE_BIN" (run-named c (cat bin "/node 2")) t)
+           (chk (has-text (read-file (fake c "log")) (cat bin "/node 2 bench/games")) "NODE_BIN was not used")
+           (expect-pass c "bare NODE_BIN" (run-named c "node 2") t)
+           (chk (has-text (read-file (fake c "log")) (cat bin "/node 2 bench/games")) "bare NODE_BIN was not used")
+           (expect-pass c "relative NODE_BIN"
+                        (run-elf c (fake c "bench/games") (list (cons "NODE_BIN" "../../bin/node")) nil) t)
+           (nodes-refused c base (list "dir" "fifo" "loop" "plain" "dangling" "absent"))
+           (node-refused c "node-missing")
+           (expect-early c "no node" (run-elf c (ctx-fake c) (list (cons "PATH" "bin::/nonexistent")) nil)
+                         "node not found in PATH")
+           (expect-early c "blocked nodes" (run-elf c (ctx-fake c) (list (cons "PATH" bad)) nil)
+                         "node in PATH cannot be executed (EACCES): ")
+           (chk (sys-unlink (cat bin "/node 2")) "remove the second node")
+           (if unpriv-ok
+             (check-partial-modes c base bin)
+             (skip "partial execute mode permission checks: running as root without setpriv"))
+           (check-noexec c (cat base "/noexec") bin)
+           (pass "Node is found by name, absolute and relative path, past entries that cannot run"))))
+
+  ;; Run the benchmark where $1 is a file system without execution that holds a node of mode 755. $tools is its PATH, and
+  ;; more is shell text that changes its environment.
+  (def- run-noexec ((c Ctx) (dir str) (more str)) -> Out (!fs !exec)
+    (run-argv c (ctx-fake c) nil
+      (list "/usr/bin/unshare" "--user" "--map-root-user" "--mount" "/bin/sh" "-c"
+            (cat "tools=$PATH; PATH=/usr/bin:/bin; mount -t tmpfs -o noexec none \"$1\" && cp \"$2\" \"$1/node\" && "
+                 "chmod 755 \"$1/node\" && [ \"$(stat -c %a \"$1/node\")\" = 755 ] && "
+                 "! \"$1/node\" 2>/dev/null || exit 9\n"
+                 more " exec \"$3\"")
+            "_" dir (fake c "bin/node") (ctx-elf c))))
+
+  ;; A node of mode 755 that its mount forbids to execute is passed over in PATH and refused as NODE_BIN.
+  (def- check-noexec ((c Ctx) (dir str) (bin str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((able (sh/exec-timeout 20 nil (list "/usr/bin/unshare" "--user" "--map-root-user" "--mount" "/bin/sh" "-c"
+                                              "mount -t tmpfs -o noexec none \"$1\"" "_" (ctx-dir c)) "")))
+      (if (not (fx= (at able 0) 0))
+        (progn (print (cat "[SKIP] bench_g4: noexec mount: " (at able 2))) t)
+        (and (chk (sh/mkdir-p dir) "mkdir")
+             (expect-pass c "PATH with a node on a noexec mount" (run-noexec c dir "PATH=$1:$tools") t)
+             (chk (has-text (read-file (fake c "log")) (cat bin "/node bench/games")) "wrong node after one on noexec")
+             (expect-early c "NODE_BIN on a noexec mount" (run-noexec c dir "PATH=$tools NODE_BIN=$1/node")
+                           "NODE_BIN does not name an executable file: "))))))

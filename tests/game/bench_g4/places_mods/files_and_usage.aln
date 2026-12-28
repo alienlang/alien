@@ -1,0 +1,67 @@
+;;; Impostor file and command-line checks for bench_g4.places.
+
+(module bench_g4.places_mods.files_and_usage
+  (import bench_g4_core :as core)
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx StrList chk ctx-fake fake has-text pass skip))
+  (import bench_g4.checkout :only (expect-early expect-pass run-elf run-unpriv-elf with-impostor))
+  (export check-usage files-refused)
+
+  ;; Refuse each impostor of one game before any command, and of the report unless --no-write is given.
+  (def files-refused ((c Ctx) (kinds (list (pair str str)))) -> bool (!io !fs !fs-ro !exec)
+    (if (null kinds)
+      (pass "links, loops, FIFOs, directories and gaps in place of a game or the report are refused")
+      (let ((kind (car (car kinds))) (game (core/game-wasm)) (livec (core/livec-wasm))
+            (report "bench/games/results_g4.json"))
+        (and (expect-early c (cat game " after " kind) (with-impostor c game kind nil)
+                           (cat "missing or not a regular file: " game))
+             (expect-early c (cat livec " after " kind) (with-impostor c livec kind nil)
+                           (cat "missing or not a regular file: " livec))
+             (or (equal kind ":")
+                 (and (expect-early c (cat report " after " kind) (with-impostor c report kind nil)
+                                    "not a regular file: ")
+                      (expect-pass c (cat "--no-write, " report " after " kind)
+                                   (with-impostor c report kind (list "--no-write")) nil)))
+             (files-refused c (cdr kinds))))))
+
+  ;; ---- Command line ----
+
+  ;; Command lines that must end with status 2 and the usage line before any command.
+  (def- usage-refused ((c Ctx) (cases (list StrList))) -> bool (!io !fs !fs-ro !exec)
+    (or (null cases)
+        (let ((r (run-elf c "/" nil (car cases))) (label (string-join (car cases) " ")))
+          (and (chk (and (fx= (at r 0) 2) (equal (at r 1) "") (has-text (at r 2) "bench_g4: unexpected argument: ")
+                         (has-text (at r 2) "usage: bench_g4.aln [--no-write | --help]"))
+                    (cat label ": rc=" (str (at r 0)) " " (at r 1) (at r 2)))
+               (chk (equal (read-file (fake c "log")) "") (cat label ": commands ran"))
+               (usage-refused c (cdr cases))))))
+
+  ;; Refuse a checkout whose compiler is missing or something else, before any command and any scratch directory.
+  (def- compilers-refused ((c Ctx) (kinds StrList)) -> bool (!io !fs !fs-ro !exec)
+    (or (null kinds)
+        (and (expect-early c (cat "build/alien after " (car kinds)) (with-impostor c "build/alien" (car kinds) nil)
+                           "no executable build/alien in ")
+             (compilers-refused c (cdr kinds)))))
+
+  ;; Refuse a compiler with a mode that does not let us execute it.
+  (def- mode-refused ((c Ctx) (mode i64) (unpriv bool)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((alien (fake c "build/alien")) (_mode (sh/chmod mode alien))
+           (r (if unpriv (run-unpriv-elf c (ctx-fake c) nil nil) (run-elf c (ctx-fake c) nil nil))))
+      (and (chk (sh/chmod 493 alien) "chmod")
+           (expect-early c (cat "build/alien of mode " (str mode)) r "no executable build/alien in "))))
+
+  ;; Help works without a checkout. Everything else but --no-write is refused, and so is a checkout without a compiler.
+  (def check-usage ((c Ctx) (unpriv-ok bool)) -> bool (!io !fs !fs-ro !exec)
+    (let ((help (run-elf c "/" nil (list "--help"))))
+      (and (chk (and (fx= (at help 0) 0) (equal (at help 1) "usage: bench_g4.aln [--no-write | --help]\n")) "--help")
+           (usage-refused c (list (list "--bogus") (list "--no-write" "--bogus") (list "--no-write" "--no-write")
+                                  (list "--no-write" "--help") (list "--help" "x") (list "--no-write=1") (list "x")
+                                  (list "") (list "--") (list "-h")))
+           (mode-refused c 384 nil)
+           (mode-refused c 420 nil)
+           (if unpriv-ok
+             (mode-refused c 385 t)
+             (skip "build/alien mode 0601 permission check: running as root without setpriv"))
+           (compilers-refused c (list "mkfifo -m 755 \"$1\"" "ln -s \"$1\" \"$1\"" "mkdir \"$1\"" "ln -s /dev/zero \"$1\""
+                                      ":"))
+           (pass "bad command lines are refused with status 2, and so is a compiler that cannot run")))))
