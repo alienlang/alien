@@ -15,7 +15,7 @@
 ;;;      - Whisper Family 4 decode-only AMPK_ERR_UNSUPPORTED, bad flags/cap/length rejections,
 ;;;      - Worst-case 65,536-byte single-piece BPE stress + 65,537-byte AMPK_ERR_ARG rejection,
 ;;;      - Clang/GCC, trapping UBSan, Linux --wrap zero-alloc, AArch64 qemu, wasm32 Node & Bun.
-;;; Usage: test_tokenizer.aln [--fast|--full|--emit] SCRATCH_DIR
+;;; Usage: test_tokenizer.aln [--fast|--full|--emit] [--jobs N] SCRATCH_DIR
 
 (import sh :as sh)
 (import common.mlm_interpose :as ip)
@@ -672,9 +672,74 @@
       (progn (print "[PASS] tokenizer hostile guards: OOB decode-utf8-at, bad n-ranges/merges, 4096-byte O(L log L) BPE") 0)
       (progn (print-err "[FAIL] tokenizer hostile guards") 1))))
 
+;; Read the requested worker limit, with the same maximum as sh/run-parallel.
+(def- job-limit ((args (list str))) -> i64 !exec
+  (let ((n (cond
+             ((null args) (or (s/parse-pos-int (sh/getenv "MLM_TEST_JOBS")) 4))
+             ((equal (car args) "--jobs")
+              (or (and (pairp (cdr args)) (s/parse-pos-int (cadr args)))
+                  (error "--jobs requires a positive integer")))
+             (t (job-limit (cdr args))))))
+    (if (> n 16) 16 n)))
+
+;; Make the worker outputs fresh even when the caller reuses a scratch directory.
+(def- jobs-directory ((dir str)) -> str !exec
+  (let* ((r (sh/exec-cmd (list "mktemp" "-d" (cat dir "/jobs.XXXXXX")) ""))
+         (path (s/trim (at r 1))))
+    (if (and (fx= (at r 0) 0) (not (equal path ""))) path
+      (error (cat "cannot create worker scratch directory: " (at r 2))))))
+
+;; Leave the existing mode and scratch arguments for the suite parser.
+(def- suite-args ((args (list str))) -> (list str)
+  (cond
+    ((null args) nil)
+    ((equal (car args) "--jobs") (suite-args (cddr args)))
+    (t (cons (car args) (suite-args (cdr args))))))
+
+;; Replay child output and accept only a complete tally consistent with its exit status.
+(def- report-job ((r (vec any))) -> i64 !io
+  (let* ((lines (reverse (s/split-lines (at r 2))))
+         (last (car lines))
+         (prefix "job tally ")
+         (tally (if (and (stringp last) (s/starts-with last prefix))
+                  (s/parse-uint (sub last (len prefix) (len last))) nil))
+         (complete (and (not (null tally)) (<= tally 2147483647)
+                        (fx= (at r 1) (if (fx= (tc/fails-of tally) 0) 0 1))))
+         (out (if complete (string-join (reverse (cdr lines)) "\n") (at r 2))))
+    (if (equal out "") nil (print out))
+    (if (equal (at r 3) "") nil (print-err (s/trim (at r 3))))
+    (if complete tally
+      (progn (print-err (cat "[FAIL] tokenizer job " (at r 0) ": missing or invalid completion tally")) 1))))
+
+;; Route each independent target's build and replay through the existing checks.
+(def- target-worker ((args (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((target (nth 0 args)) (dir (nth 1 args)) (fix (nth 2 args))
+         (tally (cond
+                  ((equal target "native") (run-native dir fix (equal (nth 3 args) "--full")))
+                  ((equal target "aarch64") (run-a64 dir fix))
+                  ((equal target "wasm32") (run-wasm dir fix))
+                  (t (error "unknown tokenizer target")))))
+    (print (cat "job tally " (str tally)))
+    (if (fx= (tc/fails-of tally) 0) 0 1)))
+
+;; The targets read the same fixture and write all build outputs in separate directories.
+(def- target-specs ((targets (list str)) (dir str) (fix str) (mode str)) -> (list (vec any)) (!io !fs !exec)
+  (if (null targets) nil
+    (let* ((target (car targets))
+           (scratch (cat dir "/" target))
+           (_ (sh/mkdir-p scratch)))
+      (cons (vec target (list (car (sys-argv)) "--target-worker" target scratch fix mode) nil nil 900)
+            (target-specs (cdr targets) dir fix mode)))))
+
+;; Accumulate the per-target failures and skips in submission order.
+(def- target-tally ((results (list (vec any))) (total i64)) -> i64 !io
+  (if (null results) total
+    (target-tally (cdr results) (fx+ total (report-job (car results))))))
+
 ;; Entry point (supports --fast, --full, and --emit DIR for tests/tooling/run_sanitizers_test.aln).
-(def- run-cli () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((args (cdr (sys-argv)))
+(def- run-cli ((argv (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((jobs (job-limit argv))
+         (args (suite-args argv))
          (emit-only (and (pairp args) (equal (car args) "--emit")))
          (full (and (pairp args) (equal (car args) "--full")))
          (rest (if (and (pairp args) (s/starts-with (car args) "--")) (cdr args) args))
@@ -690,10 +755,9 @@
              (f-hos (check-tok-hostile))
              (f-l3 (check-l3-ascii-parity (at rs 0)))
              (f-ug (check-unicode-gen))
-             (f-nat (run-native dir fix full))
-             (f-a64 (run-a64 dir fix))
-             (f-w32 (run-wasm dir fix))
-             (tot (fx+ (fx+ f-exp (fx+ f-hos f-l3)) (fx+ (fx+ f-ug f-nat) (fx+ f-a64 f-w32))))
+             (results (sh/run-parallel jobs (target-specs (list "native" "aarch64" "wasm32") (jobs-directory dir) fix (if full "--full" "--fast"))))
+             (targets (target-tally results 0))
+             (tot (fx+ (fx+ f-exp (fx+ f-hos f-l3)) (fx+ f-ug targets)))
              (fails (tc/fails-of tot))
              (skips (tc/skips-of tot)))
         (cond
@@ -702,5 +766,9 @@
           (t (print "[PASS] tokenizer: all checks passed, 0 skipped") 0))))))
 
 ;; Refuse to run with a harness literal that differs from the headers.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (if (abi/layouts-ok-p "") (run-cli) 1))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((equal (car args) "--target-worker") (target-worker (cdr args)))
+      ((abi/layouts-ok-p "") (run-cli args))
+      (t 1))))
