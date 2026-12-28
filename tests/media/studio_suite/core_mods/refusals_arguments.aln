@@ -1,0 +1,50 @@
+;;; tests/media/studio_suite/core_mods/refusals_arguments.aln -- Bridge helper argument refusals and accepted conversions.
+
+(module studio_suite.core_mods.refusals_arguments
+  (import web_bridge :as b)
+  (import studio_suite.support :only (st bytes-x errs frame-x argss-of))
+  (export argument-steps)
+
+  ;; Values that are not a positive i32, each of which every size argument must refuse.
+  (def- bad-sizes () -> (list any)
+    (list 0 -1 1.5 2147483648 4294967298 (b/jnan) (b/jn) (b/jundef) "2" (b/jt)))
+
+  ;; Arguments the exported helpers must refuse before any fast path, by error name, and the ones they must accept.
+  (def argument-steps () -> (list any)
+    (let ((px (b/u8 16)) (r (b/r "rgba")))
+      (list (b/s-let "rgba" px)
+            (st "same" "toRgba8" (list (frame-x r 2 2 3))) (st "same2" "applyCameraPreset" (list (b/jn) r 2 2 0))
+            (st "g1" "toRgba8" (list (frame-x (bytes-x (list 9)) 1 1 1)))
+            (st "g4" "toRgba8" (list (frame-x (bytes-x (list 1 2 3 4)) 2 2 1)))
+            (st "g12" "toRgba8" (list (frame-x (bytes-x (list 1 2 3 4 5 6 7 8 9 10 11 12)) 2 2 2)))
+            (st "g1p" "applyCameraPreset" (list (b/jn) (bytes-x (list 1 2 3 4)) 1 1 0))
+            (b/s-out "widened" (b/jlist (list (b/r "g1") (b/r "g4") (b/r "g12") (b/r "g1p"))))
+            (b/s-out "same" (b/jlist (list (b/jeq (b/r "same") r) (b/jeq (b/r "same2") r))))
+            (errs "arg-frame" "toRgba8" (list (list (b/jn)) (list 5) (list (b/jundef)) (list (frame-x "0123456789abcdef" 2 2 3))
+                                              (list (frame-x (b/jmap (list (cons "byteLength" 16))) 2 2 3))
+                                              (list (frame-x (b/i16 (b/jlist (list 1 2 3 4 5 6 7 8))) 2 2 3))
+                                              (list (frame-x (b/jn) 2 2 1))))
+            (errs "arg-short" "toRgba8" (list (list (frame-x (b/u8 15) 2 2 3)) (list (frame-x (b/u8 11) 2 2 2))
+                                              (list (frame-x (b/u8 3) 2 2 1))
+                                              (list (frame-x px 2 2 0)) (list (frame-x px 2 2 4)) (list (frame-x px 2 2 99))
+                                              (list (frame-x px 2 2 "3"))
+                                              (list (frame-x px 2 2 (b/jundef))) (list (frame-x px -2 -2 3))))
+            (errs "arg-w" "toRgba8" (argss-of (lambda ((v any)) -> (list any) (list (frame-x px v 2 3))) (bad-sizes) nil))
+            (errs "arg-h" "toRgba8" (argss-of (lambda ((v any)) -> (list any) (list (frame-x px 2 v 3))) (bad-sizes) nil))
+            (errs "arg-w1" "toRgba8" (argss-of (lambda ((v any)) -> (list any) (list (frame-x px v 2 1))) (bad-sizes) nil))
+            (errs "pre-w" "applyCameraPreset" (argss-of (lambda ((v any)) -> (list any) (list (b/jn) r v 2 0)) (bad-sizes) nil))
+            (errs "pre-h" "applyCameraPreset" (argss-of (lambda ((v any)) -> (list any) (list (b/jn) r 2 v 0)) (bad-sizes) nil))
+            (errs "pre-short" "applyCameraPreset" (list (list (b/jn) (b/u8 15) 2 2 0) (list (b/jn) (b/u8 4) 2 2 1)))
+            (errs "pre-type" "applyCameraPreset" (list (list (b/jn) "0123456789abcdef" 2 2 0) (list (b/jn) (b/jn) 2 2 0)
+                                                       (list (b/jn) (b/jlist (list 1 2 3 4)) 1 1 1)))
+            (errs "pre-id" "applyCameraPreset"
+              (argss-of (lambda ((v any)) -> (list any) (list (b/jn) r 2 2 v))
+                        (list -1 6 1.5 4294967296 "1" "0" (b/jnan) (b/jn) (b/jundef) (b/jf) (b/jsym "bad")) nil))
+            (errs "enc-w" "encodeRgbaFrame" (argss-of (lambda ((v any)) -> (list any) (list (b/jn) r v 2 4 80)) (bad-sizes) nil))
+            (errs "enc-in" "encodeRgbaFrame" (list (list (b/jn) (b/u8 15) 2 2 3 80) (list (b/jn) "0123456789abcdef" 2 2 4 80)))
+            (errs "san-max" "sanitizeXmpPreview" (argss-of (lambda ((v any)) -> (list any) (list "abc" v))
+                                                   (list 0 -1 2.5 65537 4294967297 (b/jnan) (b/jn) "2" (b/bi 2)) nil))
+            (b/s-out "fmt-odd" (b/jmap-arr (b/jlist (list (b/jnan) (b/jinf 1) (b/jinf -1) (b/jundef) (b/jn) "5" (b/bi 5) (b/jt)
+                                                          (b/jlist (list 5)) (b/jconstruct (b/r "Number") (b/jlist (list 5)))))
+                                           "x"
+                                 (b/jinvoke (b/r "st") "fmtBytes" (b/jlist (list (b/r "x"))))))))))

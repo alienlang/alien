@@ -1,0 +1,15 @@
+;;; tests/media/web_sdk_suite/verify_mods/raw_rc.aln -- Return code and zeroed memory pair assertions.
+
+(module web_sdk_suite.verify_mods.raw_rc
+  (import web_sdk_suite.checks :only (chk chk-int chk-bool))
+  (export verify-rc-zeroed)
+
+  ;; Verify each entry in rc+zeroed vector xs against expected return code list wants.
+  (def verify-rc-zeroed ((xs (vec any)) (wants (list i64)) (i i64) (name str)) -> bool
+    (cond
+      ((null wants) (chk (fx= i (len xs)) (cat name ": unexpected extra entries")))
+      ((fx>= i (len xs)) (chk nil (cat name ": missing entry " (str i))))
+      (t (let ((m (at xs i)))
+           (chk-int m "rc" (car wants) (cat name "[" (str i) "].rc"))
+           (chk-bool m "zeroed" t (cat name "[" (str i) "].zeroed"))
+           (verify-rc-zeroed xs (cdr wants) (fx+ i 1) name))))))

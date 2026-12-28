@@ -1,0 +1,37 @@
+;;; tests/media/studio_suite/core_mods/refusals_raw.aln -- Raw export overlap and null span checks.
+
+(module studio_suite.core_mods.refusals_raw
+  (import web_bridge :as b)
+  (import studio_suite.support :only (ref io))
+  (export raw-steps)
+
+  ;; Raw exports with overlapping or null spans: each must return a negative code and leave memory (0, 1, 2, ... after the
+  ;; JPEG markers) untouched.
+  (def raw-steps () -> (list any)
+    (let ((raw (lambda ((f str) (args (list any))) -> any
+                 (b/s-sync (list (b/s-call "rc" (list "e" f) args) (b/s-push "raw" (b/r "rc"))))))
+          (p (b/r "p")))
+      (list (b/s-let "e" (io "e")) (b/s-let "raw" (b/jvec)) (b/s-call "p" (list "e" "alien_wasm_alloc") (list 256))
+            (b/s-new "mem" "Uint8Array" (list (ref (list "e" "memory" "buffer")) p 256))
+            (b/s-for "i" 0 256 (list (b/s-set "mem" (b/r "i") (b/r "i"))))
+            (b/s-call0 (list "mem" "set") (list (b/jlist (list 255 216 255 217))))
+            (raw "sc_inject_jpeg_exif" (list p 4 6 p 64)) (raw "sc_inject_jpeg_xmp" (list p 4 (b/jadd p 8) 4 (b/jadd p 8) 64))
+            (raw "sc_to_rgba8" (list p 4 2 2 1 p 16)) (raw "sc_rgba_to_rgb8" (list p 16 2 2 p 12))
+            (raw "sc_rgba_to_nv21" (list p 16 2 2 p 8)) (raw "sc_preserve_alpha" (list (b/jadd p 4) 8 p 8))
+            (raw "sc_preserve_alpha" (list (b/jadd p 8) 8 p 16)) (raw "sc_inject_jpeg_exif" (list 0 4 6 p 64))
+            (raw "sc_to_rgba8" (list 0 4 2 2 1 p 16)) (raw "sc_rgba_to_rgb8" (list p 16 2 2 0 12))
+            (raw "sc_rgba_to_nv21" (list p 16 2 2 0 8)) (raw "sc_preserve_alpha" (list 0 4 p 4))
+            (raw "sc_gen_sample_rgba" (list 0 0 98304)) (raw "sc_sanitize_xmp" (list 0 4 8 p 64))
+            (raw "sc_json" (list 0 4 0 p 64)) (raw "sc_inject_jpeg_xmp" (list 0 4 p 4 p 64))
+            (raw "sc_inject_jpeg_xmp" (list p 4 0 4 p 64))
+            (raw "sc_inject_jpeg_exif" (list p 4 6 0 64)) (raw "sc_gen_sample_rgba" (list 9 p 256))
+            (raw "sc_rgba_to_nv21" (list (b/jadd p 8) 16 2 2 p 9)) (raw "sc_rgba_to_rgb8" (list p 16 2 2 (b/jadd p 15) 12))
+            (raw "sc_rgba_to_rgb8" (list p 15 2 2 (b/jadd p 16) 12)) (raw "sc_rgba_to_rgb8" (list p 16 2 2 (b/jadd p 16) 11))
+            (raw "sc_rgba_to_nv21" (list p 15 2 2 (b/jadd p 16) 6)) (raw "sc_rgba_to_nv21" (list p 16 2 2 (b/jadd p 16) 5))
+            (raw "sc_to_rgba8" (list p 15 2 2 3 (b/jadd p 16) 16)) (raw "sc_to_rgba8" (list p 16 2 2 3 (b/jadd p 16) 15))
+            (b/s-out "raw" (b/r "raw")) (b/s-out "raw-kept" (b/jslice (b/r "mem") 0 20))
+            (raw "sc_preserve_alpha" (list p 8 p 8)) (raw "sc_preserve_alpha" (list p 0 (b/jadd p 4) 0))
+            (raw "sc_preserve_alpha" (list p 8 (b/jadd p 8) 8)) (raw "sc_rgba_to_rgb8" (list p 16 2 2 (b/jadd p 16) 12))
+            (raw "sc_preserve_alpha" (list (b/jadd p 8) 8 p 8))
+            (raw "sc_rgba_to_nv21" (list p 16 2 2 (b/jadd p 16) 6)) (b/s-out "raw-ok" (b/jslice (b/r "raw") 27 33))
+            (b/s-call0 (list "e" "alien_wasm_free") (list p 256))))))

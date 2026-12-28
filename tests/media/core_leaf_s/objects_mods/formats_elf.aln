@@ -1,0 +1,61 @@
+;;; tests/media/core_leaf_s/objects_mods/formats_elf.aln -- Little-endian readers and ELF64 object audit.
+
+(module core_leaf_s.objects_mods.formats_elf
+  (import sh :as sh)
+  (import str :as s)
+  (export rd-u32 verify-elf-obj)
+
+  ;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
+  (def- rd-u16 ((bs str) (off i64)) -> i64
+    (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+  ;; Read little-endian unsigned 32-bit integer from byte string `bs` at offset `off`.
+  (def rd-u32 ((bs str) (off i64)) -> i64
+    (fxor (rd-u16 bs off) (fxshl (rd-u16 bs (fx+ off 2)) 16)))
+
+  ;; Read little-endian unsigned 64-bit integer from byte string `bs` at offset `off`.
+  (def- rd-u64 ((bs str) (off i64)) -> i64
+    (fxor (rd-u32 bs off) (fxshl (rd-u32 bs (fx+ off 4)) 32)))
+
+  ;; Scan ELF64 .symtab entries verifying 0 UND globals and STV_HIDDEN (2) on every defined STB_GLOBAL; returns global hidden count or -1.
+  (def- scan-elf-symtab ((bs str) (off i64) (end i64) (cnt i64)) -> i64
+    (if (fx>= off end)
+      cnt
+      (let* ((info (byte bs (fx+ off 4)))
+             (other (byte bs (fx+ off 5)))
+             (shndx (rd-u16 bs (fx+ off 6)))
+             (bind (fxshr info 4))
+             (vis (fxand other 3)))
+        (cond
+          ((and (fx= bind 1) (fx= shndx 0)) -1)
+          ((and (fx= bind 1) (not (fx= vis 2))) -1)
+          ((fx= bind 1) (scan-elf-symtab bs (fx+ off 24) end (fx+ cnt 1)))
+          (t (scan-elf-symtab bs (fx+ off 24) end cnt))))))
+
+  ;; Find SHT_SYMTAB (type 2) in ELF64 section table and verify all defined globals are STV_HIDDEN (>= 25 globals, 0 UND).
+  (def- check-elf-hidden ((bs str) (shoff i64) (shent i64) (shnum i64) (idx i64)) -> bool
+    (cond
+      ((or (fx< shoff 64) (fx< shent 64) (fx>= idx shnum)) nil)
+      ((fx> (fx+ shoff (fx* (fx+ idx 1) shent)) (len bs)) nil)
+      (t (let* ((h (fx+ shoff (fx* idx shent)))
+                (typ (rd-u32 bs (fx+ h 4))))
+           (if (fx= typ 2)
+             (let* ((soff (rd-u64 bs (fx+ h 24)))
+                    (ssz (rd-u64 bs (fx+ h 32)))
+                    (es (rd-u64 bs (fx+ h 56))))
+               (if (and (fx= es 24) (fx>= ssz 24) (fx<= (fx+ soff ssz) (len bs)))
+                 (fx>= (scan-elf-symtab bs soff (fx+ soff ssz) 0) 25)
+                 nil))
+             (check-elf-hidden bs shoff shent shnum (fx+ idx 1)))))))
+
+  ;; Verify ELF64 relocatable object magic, e_machine, STV_HIDDEN globals, and 0 UND via `nm -u` (0=ok, 1=skip, -1=fail).
+  (def verify-elf-obj ((obj str) (want-mach i64) (nm (? str))) -> i64 (!fs-ro !exec)
+    (let ((bs (read-file obj)))
+      (cond
+        ((fx< (len bs) 64) -1)
+        ((not (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))) -1)
+        ((not (and (fx= (byte bs 4) 2) (fx= (rd-u16 bs 16) 1) (fx= (rd-u16 bs 18) want-mach))) -1)
+        ((not (check-elf-hidden bs (rd-u64 bs 40) (rd-u16 bs 58) (rd-u16 bs 60) 0)) -1)
+        ((null nm) 1)
+        (t (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
+             (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1)))))))

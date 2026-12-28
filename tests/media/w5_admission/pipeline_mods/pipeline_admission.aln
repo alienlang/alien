@@ -1,0 +1,17 @@
+;;; tests/media/w5_admission/pipeline_mods/pipeline_admission.aln -- Pipeline admission composition over parallel and cap steps.
+
+(module w5_admission.pipeline_mods.pipeline_admission
+  (import media_frame :as mf)
+  (import w5_admission.pipeline_mods.pipeline_par :only (par-admission-steps))
+  (import w5_admission.pipeline_mods.pipeline_cap :only (cap-admission-steps))
+  (export test-pipeline-admission)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pipeline, media_par, and shared rem_work cross-phase admission boundaries
+  ;; ---------------------------------------------------------------------------
+  ;; Tests serial, banded, and stock-parallel admission bounds, 1 MiB cap, and rem_work preflight.
+  (def test-pipeline-admission ((errs (list str))) -> (list str)
+    (let* ((fl (mf/frame-default-limits))
+           (pl-big (mf/pipeline-default-limits))
+           (e1 (par-admission-steps errs fl pl-big)))
+      (cap-admission-steps e1 fl pl-big))))

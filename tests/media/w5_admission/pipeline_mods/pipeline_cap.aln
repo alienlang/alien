@@ -1,0 +1,73 @@
+;;; tests/media/w5_admission/pipeline_mods/pipeline_cap.aln -- LUT shared-bound, 1 MiB transfer cap, and rem_work preflight steps.
+
+(module w5_admission.pipeline_mods.pipeline_cap
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_yuv :as myuv)
+  (import media_lut :as mlut)
+  (import media_resize :as mres)
+  (import media_filter :as mfilt)
+  (import media_pipeline :as mp)
+  (import media_par :as mpar)
+  (import w5_admission.common :only (chk err-eq?))
+  (export cap-admission-steps)
+
+  ;; Cap and preflight admission steps; callers pass the parallel-step errors plus limits.
+  (def cap-admission-steps ((e1 (list str)) (fl mf/FrameLimits) (pl-big mf/PipelineLimits)) -> (list str)
+    (let* (
+           ;; 3) 1x1 no-resize + 65-point LUT B_shared boundary (exact bound-1 vs bound)
+           (e2
+            (match (mlut/lut-identity 65)
+              ((res/Err _) (chk nil "lut65-mk" e1))
+              ((res/Ok lut65)
+               (match (mf/frame-make-packed 1 1 'rgba8 (u8-vec-make 4 99) fl)
+                 ((res/Err _) (chk nil "lut65-1x1-src" e1))
+                 ((res/Ok f1)
+                  (let ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                          (res/Some lut65) nil (mp/NoResize))))
+                    (match (mp/pipeline-admit f1 sp 1 nil fl pl-big)
+                      ((res/Err msg) (chk nil (cat "lut65-admit:" msg) e1))
+                      ((res/Ok plan)
+                       (let* ((wb (mp/pipeplan-working-bytes plan))
+                              (wk (mp/pipeplan-work plan)))
+                         (chk (and (fx> wb 3295500)
+                                   (res/ok-p (mp/pipeline-run f1 sp fl (mf/pipeline-limits wb wk)))
+                                   (res/err-p (mp/pipeline-run f1 sp fl (mf/pipeline-limits (fx- wb 1) wk))))
+                              "lut65-b-shared-boundary" e1))))))))))
+           ;; 4) media_par 1 MiB transfer cap on ACTUAL direct-pool B=4 (with pre-existing live 2 MiB slab held by caller):
+           ;;    4096x256 RGBA B=4 -> each band 4096x64 = 1,048,576 raw -> cap_align = 1,048,640 >= 1,048,576 -> REJECT!
+           ;;    4096x252 RGBA B=4 -> each band 4096x63 = 1,032,192 raw -> cap_align = 1,032,256 < 1,048,576 -> ACCEPT!
+           (live-slab (u8-vec-make 2097152 33))
+           (e3
+            (match (mf/frame-make-packed 4096 256 'rgba8 (u8-vec-make (fx* 4096 (fx* 256 4)) 10) fl)
+              ((res/Err _) (chk nil "par-1m-big-src" e2))
+              ((res/Ok fbig)
+               (match (mf/frame-make-packed 4096 252 'rgba8 (u8-vec-make (fx* 4096 (fx* 252 4)) 10) fl)
+                 ((res/Err _) (chk nil "par-1m-ok-src" e2))
+                 ((res/Ok fok)
+                  (let* ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                           (res/None) nil (mp/NoResize)))
+                         (r-rej (mpar/par-run-bands fbig sp 4 fl pl-big))
+                         (r-ok (mpar/par-run-bands fok sp 4 fl pl-big)))
+                    ;; Read live-slab AFTER both pool calls so it remains live across both transfers!
+                    (chk (and (err-eq? r-rej "media: parallel band output exceeds 1 MiB transfer cap; use serial media_pipeline")
+                              (res/ok-p r-ok)
+                              (fx= (u8-vec-ref live-slab 0) 33)
+                              (fx= (u8-vec-ref live-slab 2097151) 33))
+                         "par-b4-1mib-transfer-cap-with-live-slab" e2)))))))
+           ;; 5) Shared rem_work cross-phase preflight: 3 stages (48 work) + 10 bands (80 work) = 128 preflight.
+           ;;    With max-work = 80: stage walk spends 48 (leaves 32), band-span walk aborts at band 4!
+           (e4
+            (match (mf/frame-make-packed 4 20 'rgba8 (u8-vec-make (fx* 4 (fx* 20 4)) 55) fl)
+              ((res/Err _) (chk nil "remw-src" e3))
+              ((res/Ok f20)
+               (let ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                       (res/None)
+                                       (list (mfilt/FilterBrightness 1)
+                                             (mfilt/FilterContrast 256)
+                                             (mfilt/FilterSaturation 256))
+                                       (mp/DoResize 4 10 (mres/ResizeArea)))))
+                 (chk (err-eq? (mp/pipeline-admit f20 sp 10 nil fl (mf/pipeline-limits 1048576 80))
+                               "media: work limit exceeded during admission")
+                      "shared-rem-work-cross-phase" e3))))))
+    e4)))

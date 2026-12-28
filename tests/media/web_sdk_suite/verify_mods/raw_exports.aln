@@ -1,0 +1,48 @@
+;;; tests/media/web_sdk_suite/verify_mods/raw_exports.aln -- Export allowlists, module surface, and encode fixture assertions.
+
+(module web_sdk_suite.verify_mods.raw_exports
+  (import sjson :as j)
+  (import web_sdk_suite.checks :only (chk chk-int chk-gt chk-bool chk-strs))
+  (export expected-decode-exports expected-full-exports verify-surface verify-enc-fx)
+
+  ;; Sorted 22-export allowlist for decode-only Wasm32 bundle.
+  (def expected-decode-exports () -> (list str)
+    (list "alien_abi_version" "alien_exit_code" "alien_gc_stats" "alien_last_error"
+          "alien_lib_init" "alien_lib_shutdown" "alien_lib_thread_detach" "alien_lib_thread_trim"
+          "alien_out_len" "alien_out_ptr" "alien_out_reset" "alien_wasm_alloc"
+          "alien_wasm_free" "alien_wasm_gc_stress" "alien_wasm_gc_stress_count" "alien_wasm_reset"
+          "amm_profile_level" "amm_wasm_decode" "amm_wasm_exif_orient"
+          "amm_wasm_last_error_copy" "amm_wasm_last_error_len" "memory"))
+
+  ;; Sorted 28-export allowlist for full Wasm32 bundle.
+  (def expected-full-exports () -> (list str)
+    (list "alien_abi_version" "alien_exit_code" "alien_gc_stats" "alien_last_error"
+          "alien_lib_init" "alien_lib_shutdown" "alien_lib_thread_detach" "alien_lib_thread_trim"
+          "alien_out_len" "alien_out_ptr" "alien_out_reset" "alien_wasm_alloc"
+          "alien_wasm_free" "alien_wasm_gc_stress" "alien_wasm_gc_stress_count" "alien_wasm_reset"
+          "amm_profile_level" "amm_wasm_camera_grade" "amm_wasm_decode"
+          "amm_wasm_decode_region" "amm_wasm_decode_thumbnail" "amm_wasm_encode"
+          "amm_wasm_exif_orient" "amm_wasm_extract_meta" "amm_wasm_last_error_copy"
+          "amm_wasm_last_error_len" "amm_wasm_probe" "memory"))
+
+  ;; Verify one Wasm module surface (0 imports, exact export names & kinds, alien_gc_stats).
+  (def verify-surface ((m (map str any)) (want-names (list str)) (want-prof i64) (lbl str)) -> bool
+    (chk-int m "imports" 0 (cat lbl ".imports"))
+    (chk-bool m "kindsOk" t (cat lbl ".kindsOk"))
+    (chk-strs (j/jget-vec m "names" (vec)) want-names 0 (cat lbl ".names"))
+    (chk-int m "initRc" 0 (cat lbl ".initRc"))
+    (chk-int m "prof" want-prof (cat lbl ".prof"))
+    (chk-int m "gcArity" 1 (cat lbl ".gcArity"))
+    (chk-int m "gcRc" 0 (cat lbl ".gcRc"))
+    (chk (not (fx= (j/jget-int m "gcNullRc" 0) 0)) (cat lbl ".gcNullRc must be non-zero")))
+
+  ;; Verify encode fixture smoke observations from fullSdk.encode.
+  (def verify-enc-fx ((m (map str any))) -> bool
+    (chk-gt m "pngLen" 20 "encFx.pngLen")
+    (chk-int m "pngM0" 137 "encFx.pngM0")
+    (chk-int m "pngM1" 80 "encFx.pngM1")
+    (chk-gt m "wllLen" 20 "encFx.wllLen")
+    (chk-gt m "vp8Len" 20 "encFx.vp8Len")
+    (chk-gt m "jpgLen" 20 "encFx.jpgLen")
+    (chk-int m "jpgM0" 255 "encFx.jpgM0")
+    (chk-int m "jpgM1" 216 "encFx.jpgM1")))

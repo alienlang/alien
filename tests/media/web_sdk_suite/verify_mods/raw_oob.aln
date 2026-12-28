@@ -1,0 +1,25 @@
+;;; tests/media/web_sdk_suite/verify_mods/raw_oob.aln -- Raw-Wasm live OOB trap sentinels and large observation checks.
+
+(module web_sdk_suite.verify_mods.raw_oob
+  (import sjson :as j)
+  (import web_sdk_suite.checks :only (chk chk-int chk-bool chk-ints))
+  (export verify-raw-oob)
+
+  ;; Verify Section 2 raw-Wasm live OOB trap sentinels and >64 MiB checks across both profiles.
+  (def verify-raw-oob ((r (map str any))) -> bool
+    (chk-ints (j/jget-vec r "oobRcs" (vec)) (list 0 0 0 0 0 0 0 0 0 -8) 0 "raw.oobRcs")
+    (chk-bool r "oobMetaKept" t "raw.oobMetaKept")
+    (let ((ov (j/jget-vec r "over64" (vec))))
+      (chk (fx= (len ov) 2) "raw.over64 len")
+      (verify-over64-one (at ov 0) "raw.over64.decode")
+      (verify-over64-one (at ov 1) "raw.over64.full")))
+
+  ;; Verify one profile entry from the raw >64 MiB + decode-OOB check.
+  (def- verify-over64-one ((m (map str any)) (name str)) -> bool
+    (chk-int m "iRc" 0 (cat name ".iRc"))
+    (chk-ints (j/jget-vec m "dOob" (vec)) (list 0 0 0 0 -8) 0 (cat name ".dOob"))
+    (chk-bool m "dKept" t (cat name ".dKept"))
+    (chk-int m "exOv" -3 (cat name ".exOv"))
+    (chk-int m "exOk" 6 (cat name ".exOk"))
+    (chk-int m "dOv" -3 (cat name ".dOv"))
+    (chk-int m "dOk" 1 (cat name ".dOk"))))

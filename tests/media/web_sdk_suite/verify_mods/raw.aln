@@ -2,131 +2,30 @@
 ;;; for the web SDK observer.
 
 (module web_sdk_suite.verify_mods.raw
-  (import sjson :as j)
-  (import web_sdk_suite.checks :only (chk is-jint chk-int chk-gt chk-bool chk-str chk-ints chk-strs))
+  (import web_sdk_suite.verify_mods.raw_exports :as re)
+  (import web_sdk_suite.verify_mods.raw_rc :as rrc)
+  (import web_sdk_suite.verify_mods.raw_core :as rc)
+  (import web_sdk_suite.verify_mods.raw_oob :as ro)
   (export expected-decode-exports expected-full-exports verify-surface verify-enc-fx verify-rc-zeroed verify-raw
             verify-raw-oob)
 
-  ;; Sorted 22-export allowlist for decode-only Wasm32 bundle.
-  (def expected-decode-exports () -> (list str)
-    (list "alien_abi_version" "alien_exit_code" "alien_gc_stats" "alien_last_error"
-          "alien_lib_init" "alien_lib_shutdown" "alien_lib_thread_detach" "alien_lib_thread_trim"
-          "alien_out_len" "alien_out_ptr" "alien_out_reset" "alien_wasm_alloc"
-          "alien_wasm_free" "alien_wasm_gc_stress" "alien_wasm_gc_stress_count" "alien_wasm_reset"
-          "amm_profile_level" "amm_wasm_decode" "amm_wasm_exif_orient"
-          "amm_wasm_last_error_copy" "amm_wasm_last_error_len" "memory"))
+  ;; Sorted 22-export allowlist for decode-only Wasm32 bundle; see raw_exports.
+  (def expected-decode-exports () -> (list str) (re/expected-decode-exports))
 
-  ;; Sorted 28-export allowlist for full Wasm32 bundle.
-  (def expected-full-exports () -> (list str)
-    (list "alien_abi_version" "alien_exit_code" "alien_gc_stats" "alien_last_error"
-          "alien_lib_init" "alien_lib_shutdown" "alien_lib_thread_detach" "alien_lib_thread_trim"
-          "alien_out_len" "alien_out_ptr" "alien_out_reset" "alien_wasm_alloc"
-          "alien_wasm_free" "alien_wasm_gc_stress" "alien_wasm_gc_stress_count" "alien_wasm_reset"
-          "amm_profile_level" "amm_wasm_camera_grade" "amm_wasm_decode"
-          "amm_wasm_decode_region" "amm_wasm_decode_thumbnail" "amm_wasm_encode"
-          "amm_wasm_exif_orient" "amm_wasm_extract_meta" "amm_wasm_last_error_copy"
-          "amm_wasm_last_error_len" "amm_wasm_probe" "memory"))
+  ;; Sorted 28-export allowlist for full Wasm32 bundle; see raw_exports.
+  (def expected-full-exports () -> (list str) (re/expected-full-exports))
 
-  ;; Verify one Wasm module surface (0 imports, exact export names & kinds, alien_gc_stats).
-  (def verify-surface ((m (map str any)) (want-names (list str)) (want-prof i64) (lbl str)) -> bool
-    (chk-int m "imports" 0 (cat lbl ".imports"))
-    (chk-bool m "kindsOk" t (cat lbl ".kindsOk"))
-    (chk-strs (j/jget-vec m "names" (vec)) want-names 0 (cat lbl ".names"))
-    (chk-int m "initRc" 0 (cat lbl ".initRc"))
-    (chk-int m "prof" want-prof (cat lbl ".prof"))
-    (chk-int m "gcArity" 1 (cat lbl ".gcArity"))
-    (chk-int m "gcRc" 0 (cat lbl ".gcRc"))
-    (chk (not (fx= (j/jget-int m "gcNullRc" 0) 0)) (cat lbl ".gcNullRc must be non-zero")))
+  ;; Verify one Wasm module surface; see raw_exports.
+  (def verify-surface ((m (map str any)) (want-names (list str)) (want-prof i64) (lbl str)) -> bool (re/verify-surface m want-names want-prof lbl))
 
-  ;; Verify encode fixture smoke observations from fullSdk.encode.
-  (def verify-enc-fx ((m (map str any))) -> bool
-    (chk-gt m "pngLen" 20 "encFx.pngLen")
-    (chk-int m "pngM0" 137 "encFx.pngM0")
-    (chk-int m "pngM1" 80 "encFx.pngM1")
-    (chk-gt m "wllLen" 20 "encFx.wllLen")
-    (chk-gt m "vp8Len" 20 "encFx.vp8Len")
-    (chk-gt m "jpgLen" 20 "encFx.jpgLen")
-    (chk-int m "jpgM0" 255 "encFx.jpgM0")
-    (chk-int m "jpgM1" 216 "encFx.jpgM1"))
+  ;; Verify encode fixture smoke observations; see raw_exports.
+  (def verify-enc-fx ((m (map str any))) -> bool (re/verify-enc-fx m))
 
-  ;; Verify each entry in rc+zeroed vector xs against expected return code list wants.
-  (def verify-rc-zeroed ((xs (vec any)) (wants (list i64)) (i i64) (name str)) -> bool
-    (cond
-      ((null wants) (chk (fx= i (len xs)) (cat name ": unexpected extra entries")))
-      ((fx>= i (len xs)) (chk nil (cat name ": missing entry " (str i))))
-      (t (let ((m (at xs i)))
-           (chk-int m "rc" (car wants) (cat name "[" (str i) "].rc"))
-           (chk-bool m "zeroed" t (cat name "[" (str i) "].zeroed"))
-           (verify-rc-zeroed xs (cdr wants) (fx+ i 1) name)))))
+  ;; Verify rc and zeroed pairs; see raw_rc.
+  (def verify-rc-zeroed ((xs (vec any)) (wants (list i64)) (i i64) (name str)) -> bool (rrc/verify-rc-zeroed xs wants i name))
 
-  ;; Verify Section 2 raw-Wasm ABI boundary, limits, decode/encode, and EXIF/NV21 observations.
-  (def verify-raw ((r (map str any))) -> bool
-    (let ((cmax (j/jget-map r "cMax" (map)))
-          (cov (j/jget-map r "cOv" (map)))
-          (maxin (j/jget-map r "maxIn" (map)))
-          (outcap (j/jget-map r "outCap" (map)))
-          (unsup (j/jget-map r "unsup" (map)))
-          (encmax (j/jget-map r "encMax" (map)))
-          (encov (j/jget-map r "encOv" (map)))
-          (encmeta (j/jget-vec r "encMeta" (vec))))
-      (chk-int cmax "rc" -1 "raw.cMax.rc")
-      (chk-bool cmax "kept" t "raw.cMax.kept")
-      (chk-int cov "rc" -1 "raw.cOv.rc")
-      (chk-bool cov "kept" t "raw.cOv.kept")
-      (chk-int r "u60Rc" 1 "raw.u60Rc")
-      (verify-rc-zeroed (j/jget-vec r "limBad" (vec)) (list -1 -1 -1 -1 -1) 0 "raw.limBad")
-      (chk-int maxin "rc" -3 "raw.maxIn.rc")
-      (chk-bool maxin "zeroed" t "raw.maxIn.zeroed")
-      (chk-str maxin "msg" (cat "amm: maxInputBytes too small (need " (str (j/jget-int maxin "size" 0)) " bytes, have 8)")
-               "raw.maxIn.msg")
-      (chk-int r "decRc" 1 "raw.decRc")
-      (chk-ints (j/jget-vec r "decMeta" (vec)) (list 4 8 3 2 262 96) 0 "raw.decMeta")
-      (chk-int outcap "rc" -3 "raw.outCap.rc")
-      (chk-bool outcap "zeroed" t "raw.outCap.zeroed")
-      (chk-str outcap "msg" "amm: outCap too small (need 96 bytes, have 16)" "raw.outCap.msg")
-      (chk-int unsup "rc" -2 "raw.unsup.rc")
-      (chk-bool unsup "zeroed" t "raw.unsup.zeroed")
-      (chk-gt r "elen" 0 "raw.elen")
-      (chk-int r "ecp" (j/jget-int r "elen" -1) "raw.ecp")
-      (chk-int r "enull" -1 "raw.enull")
-      (chk-int r "corruptRc" -4 "raw.corruptRc")
-      (verify-rc-zeroed (j/jget-vec r "encBad" (vec)) (list -1 -1 -1 -2 -1) 0 "raw.encBad")
-      (chk-int encmax "rc" -1 "raw.encMax.rc")
-      (chk-bool encmax "kept" t "raw.encMax.kept")
-      (chk-int encov "rc" -1 "raw.encOv.rc")
-      (chk-bool encov "kept" t "raw.encOv.kept")
-      (chk-int r "encRc" 1 "raw.encRc")
-      (chk-ints (vec (at encmeta 0) (at encmeta 1) (at encmeta 2) (at encmeta 3) (at encmeta 4))
-                (list 8 4 3 2 3) 0 "raw.encMeta")
-      (chk (and (is-jint (at encmeta 5)) (fx> (int (at encmeta 5)) 20)) "raw.encMeta[5] > 20")
-      (let* ((errs (j/jget-vec r "encShort" (vec)))
-             (exchange (at errs 0))
-             (codec (at errs 1))
-             (need (str (at encmeta 5))))
-        (chk-int exchange "rc" -3 "raw.encode.outCap.rc")
-        (chk-str exchange "msg" (cat "amm: outCap too small (need " need " bytes, have 1)") "raw.encode.outCap.msg")
-        (chk-int codec "rc" -3 "raw.encode.maxOutputBytes.rc")
-        (chk-str codec "msg" (cat "amm: maxOutputBytes too small (need " need " bytes, have 1)") "raw.encode.maxOutputBytes.msg"))
-      (chk-int r "exifRc" 6 "raw.exifRc")
-      (chk-int r "exifNull" -1 "raw.exifNull")
-      (chk-int r "nv21Ok" 1 "raw.nv21Ok")
-      (chk-int r "nv21Bad" -1 "raw.nv21Bad")))
+  ;; Verify Section 2 raw-Wasm ABI observations; see raw_core.
+  (def verify-raw ((r (map str any))) -> bool (rc/verify-raw r))
 
-  ;; Verify Section 2 raw-Wasm live OOB trap sentinels and >64 MiB checks across both profiles.
-  (def verify-raw-oob ((r (map str any))) -> bool
-    (chk-ints (j/jget-vec r "oobRcs" (vec)) (list 0 0 0 0 0 0 0 0 0 -8) 0 "raw.oobRcs")
-    (chk-bool r "oobMetaKept" t "raw.oobMetaKept")
-    (let ((ov (j/jget-vec r "over64" (vec))))
-      (chk (fx= (len ov) 2) "raw.over64 len")
-      (verify-over64-one (at ov 0) "raw.over64.decode")
-      (verify-over64-one (at ov 1) "raw.over64.full")))
-
-  ;; Verify one profile entry from the raw >64 MiB + decode-OOB check.
-  (def- verify-over64-one ((m (map str any)) (name str)) -> bool
-    (chk-int m "iRc" 0 (cat name ".iRc"))
-    (chk-ints (j/jget-vec m "dOob" (vec)) (list 0 0 0 0 -8) 0 (cat name ".dOob"))
-    (chk-bool m "dKept" t (cat name ".dKept"))
-    (chk-int m "exOv" -3 (cat name ".exOv"))
-    (chk-int m "exOk" 6 (cat name ".exOk"))
-    (chk-int m "dOv" -3 (cat name ".dOv"))
-    (chk-int m "dOk" 1 (cat name ".dOk"))))
+  ;; Verify live OOB sentinels; see raw_oob.
+  (def verify-raw-oob ((r (map str any))) -> bool (ro/verify-raw-oob r)))
