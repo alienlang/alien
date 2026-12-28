@@ -39,21 +39,35 @@
       (0 (strbuf-push-byte! out 10))
       (1 (strbuf-push-byte! (strbuf-push-u16! out 8202) 32))
       (2 (strbuf-push-byte! (strbuf-push-u32! out 538976266) 32))
-      (3 (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u32! out 538976266) 8224) 32))
-      (4 (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u32! out 538976266) 538976288) 32))
+      (3 (strbuf-push-u56! out 9042521604759562))
+      (4 (strbuf-push-byte! (strbuf-push-u56! (strbuf-push-byte! out 10) 9042521604759584) 32))
       (else
        (if (and (fx> lvl 4) (fx<= lvl 32))
          (strbuf-push-slice! out (nl-spaces64) 0 (fx+ 1 (fx* 2 lvl)))
          (push-spaces (strbuf-push-byte! out 10) (fx* 2 lvl))))))
 
+  ;; Byte c in all eight lanes of a u64 literal.
+  (defmacro lanes (c) (* 72340172838076673 c))
+
+  ;; High bit of each lane of w that holds the ASCII byte c; exact for lanes below 128 (carry-free).
+  (defmacro lanes-eq (w c)
+    `(u64-and (lanes 128) (u64-not (u64+ (u64-xor (u64-and ,w (lanes 127)) (lanes ,c)) (lanes 127)))))
+
   ;; Facts about a block-string value: (values line-breaks triple-quotes lines-after-first-blank-or-indented
-  ;; ends-with-escaped-triple-quote utf16-length), replacing """ left to right as printBlockString does.
+  ;; ends-with-escaped-triple-quote utf16-length), replacing """ left to right as printBlockString does. At
+  ;; each multiple of 8 one word step covers eight ASCII bytes without a quote, one UTF-16 unit each, and also counts
+  ;; their line breaks once lead-ok is settled.
   (def- bs-scan ((v str) (i i64) (n i64) (nls i64) (tqs i64) (lead-ok bool) (tq-end bool) (u16 i64))
                  -> (values i64 i64 bool bool i64)
     (if (fx>= i n)
       (values nls tqs lead-ok tq-end u16)
       (let ((b (byte v i)))
         (cond
+          ((and (fx= (fxand i 7) 0) (fx<= (fx+ i 8) n)
+             (let ((w (bytes-u64-at v i)))
+               (and (u64= (u64-and (u64-or w (lanes-eq w 34)) (lanes 128)) 0) (or (not lead-ok) (u64= (lanes-eq w 10) 0)))))
+           (bs-scan v (fx+ i 8) n (if lead-ok nls (fx+ nls (i64-popcnt (lanes-eq (bytes-u64-at v i) 10)))) tqs lead-ok nil
+             (fx+ u16 8)))
           ((and (fx= b 34) (string-eq-at v i "\"\"\""))
            (bs-scan v (fx+ i 3) n nls (fx+ tqs 1) lead-ok (fx= (fx+ i 3) n) (fx+ u16 3)))
           ((fx= b 10)
@@ -140,9 +154,6 @@
   ;; True when byte i starts a C1 control (U+0080..U+009F).
   (def- c1-at? ((v str) (i i64) (n i64)) -> bool
     (and (fx= (byte v i) 194) (cont? v (fx+ i 1) n 128 159)))
-
-  ;; Byte c in all eight lanes of a u64 literal.
-  (defmacro lanes (c) (* 72340172838076673 c))
 
   ;; True when all eight bytes of w are printable ASCII other than quote and backslash (carry-free lane tests).
   (defmacro plain8? (w)
@@ -305,11 +316,6 @@
   ;; Stacks what remains of a container after its next value.
   (defmacro push-rest (vs as stk) `(cons (if (null ,vs) (WVArgs (cdr ,as)) (WVList (cdr ,vs))) ,stk))
 
-  ;; Explicit work item shared by O(1)-stack nested selection-set printers (only pushed on nested sub-selections).
-  (data SelW
-    (WSels (sels (list ast/GSel)) (lvl i64) (pw bool))
-    (WSelClose (lvl i64)))
-
   ;; True when a block string prints over several lines.
   (def- block-nl? ((v str)) -> bool
     (bind (lead trail nls _tqs _u16) (bs-plan v nil) (or lead trail (fx> nls 0))))
@@ -341,9 +347,11 @@
 
   ;; True when a printed input value definition contains a line break.
   (def- input-nl? ((a ast/GInputVal)) -> bool
-    (or (match (ast/ginputval-desc a) ((ast/NoDesc) nil) (_ t))
-      (match (ast/ginputval-default a) ((res/Some dv) (val-nl? dv)) ((res/None) nil))
-      (dirs-nl? (ast/ginputval-dirs a))))
+    (match a
+      ((ast/GInputVal desc _ _ dflt dirs)
+       (or (match desc ((ast/NoDesc) nil) (_ t))
+         (match dflt ((res/Some dv) (val-nl? dv)) ((res/None) nil))
+         (dirs-nl? dirs)))))
 
   ;; True when any input value definition prints a line break (hasMultilineItems).
   (def- inputs-nl? ((as (list ast/GInputVal))) -> bool
@@ -383,17 +391,20 @@
   (def- u16-args ((as (list ast/GArg)) (sep i64) (acc i64)) -> i64
     (if (or (null as) (fx> acc 80))
       acc
-      (let* ((a (car as)) (a1 (fx+ (fx+ acc sep) (fx+ 2 (string-length (ast/garg-name a))))))
-        (match (ast/garg-value a)
-          ((ast/VVar name) (u16-args (cdr as) 2 (fx+ a1 (fx+ 1 (string-length name)))))
-          ((ast/VInt raw) (u16-args (cdr as) 2 (fx+ a1 (string-length raw))))
-          ((ast/VFloat raw) (u16-args (cdr as) 2 (fx+ a1 (string-length raw))))
-          ((ast/VBool b) (u16-args (cdr as) 2 (fx+ a1 (if b 4 5))))
-          ((ast/VNull) (u16-args (cdr as) 2 (fx+ a1 4)))
-          ((ast/VEnum name) (u16-args (cdr as) 2 (fx+ a1 (string-length name))))
-          ((ast/VStr val block) (u16-args (cdr as) 2 (fx+ a1 (u16-str val block))))
-          ((ast/VList items) (u16-args (cdr as) 2 (u16-vals items nil 0 nil (fx+ a1 2))))
-          ((ast/VObj fields) (u16-args (cdr as) 2 (u16-vals nil fields 0 nil (fx+ a1 2))))))))
+      (match (car as)
+        ((ast/GArg nm v)
+         (let ((a1 (fx+ (fx+ acc sep) (fx+ 2 (string-length nm)))) (tl (cdr as)))
+           (match v
+             ((ast/VVar name) (u16-args tl 2 (fx+ a1 (fx+ 1 (string-length name)))))
+             ((ast/VInt raw) (u16-args tl 2 (fx+ a1 (string-length raw))))
+             ((ast/VFloat raw) (u16-args tl 2 (fx+ a1 (string-length raw))))
+             ((ast/VBool b) (u16-args tl 2 (fx+ a1 (if b 4 5))))
+             ((ast/VNull) (u16-args tl 2 (fx+ a1 4)))
+             ((ast/VEnum name) (u16-args tl 2 (fx+ a1 (string-length name))))
+             ((ast/VStr val block) (u16-args tl 2 (fx+ a1 (u16-str val block))))
+             ((ast/VList items) (u16-args tl 2 (u16-vals items nil 0 nil (fx+ a1 2))))
+             ((ast/VObj fields) (u16-args tl 2 (u16-vals nil fields 0 nil (fx+ a1 2)))))))
+        (_ acc))))
 
   ;; True when a field's single-line `alias: name(args)` exceeds 80 UTF-16 units.
   (def- field-wrap? ((alias str) (name str) (args (list ast/GArg))) -> bool
@@ -482,12 +493,16 @@
       ((over? out cap) out)
       ((null as) (strbuf-push-byte! out 41))
       (t
-       (let* ((a (car as)) (v (ast/garg-value a)) ((o1 !strbuf) (if (fx> k 0) (push-2b out 44 32) out))
-              ((o2 !strbuf) (push-2b (strbuf-push-str! o1 (ast/garg-name a)) 58 32)))
-         (e-args (cdr as) 1 lvl cap
-           (match v
-             ((ast/VVar name) (strbuf-push-str! (strbuf-push-byte! o2 36) name))
-             (_ (e-val v lvl cap o2))))))))
+       (match (car as)
+         ((ast/GArg nm v)
+          (let* (((o1 !strbuf) (if (fx> k 0) (push-2b out 44 32) out))
+                 ((o2 !strbuf) (push-2b (strbuf-push-str! o1 nm) 58 32)))
+            (e-args (cdr as) 1 lvl cap
+              (match v
+                ((ast/VVar name) (strbuf-push-str! (strbuf-push-byte! o2 36) name))
+                ((ast/VInt raw) (strbuf-push-str! o2 raw))
+                (_ (e-val v lvl cap o2))))))
+         (_ out)))))
 
   ;; Appends `name: value` items each on its own line at level lvl.
   (def- e-args-lines ((as (list ast/GArg)) (lvl i64) (cap i64) (out !strbuf)) -> !strbuf
@@ -500,10 +515,11 @@
   (def- e-dirs ((ds (list ast/GDir)) (lvl i64) (k i64) (cap i64) (out !strbuf)) -> !strbuf
     (if (or (null ds) (over? out cap))
       out
-      (let* ((d (car ds))
-             ((o3 !strbuf) (strbuf-push-str! (if (fx> k 0) (push-2b out 32 64) (strbuf-push-byte! out 64))
-                             (ast/gdir-name d))))
-        (e-dirs (cdr ds) lvl (fx+ k 1) cap (if (null (ast/gdir-args d)) o3 (e-args (ast/gdir-args d) 0 lvl cap (strbuf-push-byte! o3 40)))))))
+      (match (car ds)
+        ((ast/GDir nm args)
+         (let (((o3 !strbuf) (strbuf-push-str! (if (fx> k 0) (push-2b out 32 64) (strbuf-push-byte! out 64)) nm)))
+           (e-dirs (cdr ds) lvl (fx+ k 1) cap (if (null args) o3 (e-args args 0 lvl cap (strbuf-push-byte! o3 40))))))
+        (_ out))))
 
   ;; Appends " @d ..." when ds is non-empty.
   (defmacro e-dirs-sp (ds lvl cap out)
@@ -554,60 +570,54 @@
          (if (over? o2 cap) o2 (strbuf-push-byte! (nl o2 lvl) 41))))
       (t (e-args args 0 lvl cap (strbuf-push-byte! out 40)))))
 
-  ;; Self-tail-recursive canonical selection-set emitter holding current (sels, lvl) in registers (zero WSels per leaf).
-  (def- e-sel-work ((sels (list ast/GSel)) (lvl i64) (stk (list SelW)) (cap i64) (out !strbuf)) -> !strbuf
+  ;; Self-tail-recursive canonical selection-set emitter: sels print at level lvl, then the closing brace at lvl - 1, and
+  ;; stk holds the selections still to print after each enclosing brace (one cons per nested set, none per leaf).
+  (def- e-sel-work ((sels (list ast/GSel)) (lvl i64) (stk (list (list ast/GSel))) (cap i64) (out !strbuf)) -> !strbuf
     (cond
       ((over? out cap) out)
       ((null sels)
-       (if (null stk)
-         out
-         (let ((rest (cdr stk)))
-           (match (car stk)
-             ((WSelClose clvl) (e-sel-work nil clvl rest cap (strbuf-push-byte! (nl out clvl) 125)))
-             ((WSels rs rlvl _) (e-sel-work rs rlvl rest cap out))))))
+       (let (((o1 !strbuf) (strbuf-push-byte! (nl out (fx- lvl 1)) 125)))
+         (if (null stk) o1 (e-sel-work (car stk) (fx- lvl 1) (cdr stk) cap o1))))
       (t
-       (let* ((hd (car sels))
-              (tl (cdr sels))
-              ((o1 !strbuf) (nl out lvl)))
-         (match hd
+       (let ((tl (cdr sels)) ((o1 !strbuf) (nl out lvl)))
+         (match (car sels)
            ((ast/SField alias name args dirs sub)
-            (if (and (fx= (string-length alias) 0) (null args) (null dirs) (null sub))
-              (e-sel-work tl lvl stk cap (strbuf-push-str! o1 name))
-              (let* (((o2 !strbuf) (strbuf-push-str! (if (fx> (string-length alias) 0)
-                                                       (push-2b (strbuf-push-str! o1 alias) 58 32)
-                                                       o1)
-                                     name))
-                     ((o3 !strbuf) (if (null args) o2 (e-field-args alias name args lvl cap o2)))
-                     ((o4 !strbuf) (if (or (null dirs) (over? o3 cap)) o3 (e-dirs-sp dirs lvl cap o3))))
-                (cond
-                  ((over? o4 cap) o4)
-                  ((null sub) (e-sel-work tl lvl stk cap o4))
-                  (t (let ((s1 (if (null tl) stk (cons (WSels tl lvl nil) stk))))
-                       (e-sel-work sub (fx+ lvl 1) (cons (WSelClose lvl) s1) cap (push-2b o4 32 123))))))))
+            (let* (((o2 !strbuf) (strbuf-push-str! (if (fx> (string-length alias) 0)
+                                                     (push-2b (strbuf-push-str! o1 alias) 58 32)
+                                                     o1)
+                                   name)))
+              (if (and (null args) (null dirs) (null sub))
+                (e-sel-work tl lvl stk cap o2)
+                (let* (((o3 !strbuf) (if (null args) o2 (e-field-args alias name args lvl cap o2)))
+                       ((o4 !strbuf) (if (null dirs) o3 (e-dirs dirs lvl 1 cap o3))))
+                  (cond
+                    ((over? o4 cap) o4)
+                    ((null sub) (e-sel-work tl lvl stk cap o4))
+                    (t (e-sel-work sub (fx+ lvl 1) (cons tl stk) cap (push-2b o4 32 123))))))))
            ((ast/SSpread name dirs)
-            (let (((o2 !strbuf) (strbuf-push-str! (strbuf-push-str! o1 "...") name)))
-              (e-sel-work tl lvl stk cap (if (null dirs) o2 (e-dirs-sp dirs lvl cap o2)))))
+            (let (((o2 !strbuf) (strbuf-push-str! (strbuf-push-byte! (push-2b o1 46 46) 46) name)))
+              (e-sel-work tl lvl stk cap (if (null dirs) o2 (e-dirs dirs lvl 1 cap o2)))))
            ((ast/SInline on dirs sub)
-            (let* (((o2 !strbuf) (strbuf-push-str! o1 "..."))
-                   ((o3 !strbuf) (if (fx> (string-length on) 0) (strbuf-push-str! (strbuf-push-str! o2 " on ") on) o2))
-                   ((o4 !strbuf) (if (null dirs) o3 (e-dirs-sp dirs lvl cap o3))))
-              (if (over? o4 cap)
-                o4
-                (let ((s1 (if (null tl) stk (cons (WSels tl lvl nil) stk))))
-                  (e-sel-work sub (fx+ lvl 1) (cons (WSelClose lvl) s1) cap (push-2b o4 32 123)))))))))))
+            (let* (((o2 !strbuf) (strbuf-push-byte! (push-2b o1 46 46) 46))
+                   ((o3 !strbuf) (if (fx> (string-length on) 0) (strbuf-push-str! (strbuf-push-u32! o2 544108320) on) o2))
+                   ((o4 !strbuf) (if (null dirs) o3 (e-dirs dirs lvl 1 cap o3))))
+              (if (over? o4 cap) o4 (e-sel-work sub (fx+ lvl 1) (cons tl stk) cap (push-2b o4 32 123))))))))))
 
   ;; Appends a `{ ... }` selection block opened at level lvl in O(1) call stack.
   (def- e-selset ((sels (list ast/GSel)) (lvl i64) (cap i64) (out !strbuf)) -> !strbuf
-    (e-sel-work sels (fx+ lvl 1) (list (WSelClose lvl)) cap (strbuf-push-byte! out 123)))
+    (e-sel-work sels (fx+ lvl 1) nil cap (strbuf-push-byte! out 123)))
 
   ;; Appends one variable definition.
   (def- e-vardef ((v ast/GVarDef) (cap i64) (out !strbuf)) -> !strbuf
-    (let* (((o1 !strbuf) (strbuf-push-byte! out 36)) ((o2 !strbuf) (strbuf-push-str! o1 (ast/gvardef-name v)))
-           ((o3 !strbuf) (push-2b o2 58 32)) ((o4 !strbuf) (e-type (ast/gvardef-type v) o3))
-           ((o5 !strbuf) (match (ast/gvardef-default v)
-                           ((res/Some dv) (e-val dv 0 cap (strbuf-push-str! o4 " = ")))
-                           ((res/None) o4))))
-      (if (over? o5 cap) o5 (e-dirs-sp (ast/gvardef-dirs v) 0 cap o5))))
+    (match v
+      ((ast/GVarDef nm ty dflt dirs)
+       (let* (((o1 !strbuf) (push-2b (strbuf-push-str! (strbuf-push-byte! out 36) nm) 58 32))
+              ((o4 !strbuf) (e-type ty o1))
+              ((o5 !strbuf) (match dflt
+                              ((res/Some dv) (e-val dv 0 cap (strbuf-push-str! o4 " = ")))
+                              ((res/None) o4))))
+         (if (or (null dirs) (over? o5 cap)) o5 (e-dirs dirs 0 1 cap o5))))
+      (_ out)))
 
   ;; Appends variable definitions joined by ", ".
   (def- e-vardefs ((vs (list ast/GVarDef)) (k i64) (cap i64) (out !strbuf)) -> !strbuf
@@ -628,15 +638,17 @@
 
   ;; Appends an argument or input field definition at level lvl.
   (def- e-input ((a ast/GInputVal) (lvl i64) (cap i64) (out !strbuf)) -> !strbuf
-    (let (((o1 !strbuf) (e-desc (ast/ginputval-desc a) lvl cap out)))
-      (if (and (has-desc? (ast/ginputval-desc a)) (over? o1 cap))
-        o1
-        (let* (((o2 !strbuf) (strbuf-push-str! o1 (ast/ginputval-name a)))
-               ((o3 !strbuf) (push-2b o2 58 32)) ((o4 !strbuf) (e-type (ast/ginputval-type a) o3))
-               ((o5 !strbuf) (match (ast/ginputval-default a)
-                               ((res/Some dv) (e-val dv lvl cap (strbuf-push-str! o4 " = ")))
-                               ((res/None) o4))))
-          (if (over? o5 cap) o5 (e-dirs-sp (ast/ginputval-dirs a) lvl cap o5))))))
+    (match a
+      ((ast/GInputVal desc nm ty dflt dirs)
+       (let (((o1 !strbuf) (e-desc desc lvl cap out)))
+         (if (and (has-desc? desc) (over? o1 cap))
+           o1
+           (let* (((o3 !strbuf) (push-2b (strbuf-push-str! o1 nm) 58 32)) ((o4 !strbuf) (e-type ty o3))
+                  ((o5 !strbuf) (match dflt
+                                  ((res/Some dv) (e-val dv lvl cap (strbuf-push-str! o4 " = ")))
+                                  ((res/None) o4))))
+             (if (or (null dirs) (over? o5 cap)) o5 (e-dirs dirs lvl 1 cap o5))))))
+      (_ out)))
 
   ;; Appends input definitions joined by ", ".
   (def- e-inputs ((as (list ast/GInputVal)) (lvl i64) (k i64) (cap i64) (out !strbuf)) -> !strbuf
@@ -665,18 +677,17 @@
   (def- e-fielddefs ((fs (list ast/GFieldDef)) (lvl i64) (cap i64) (out !strbuf)) -> !strbuf
     (if (or (null fs) (over? out cap))
       out
-      (let* ((f (car fs))
-             ((o1 !strbuf) (nl out lvl))
-             ((o2 !strbuf) (match (ast/gfielddef-desc f) ((ast/NoDesc) o1) (_ (e-desc (ast/gfielddef-desc f) lvl cap o1)))))
-        (if (over? o2 cap)
-          o2
-          (let* (((o3 !strbuf) (strbuf-push-str! o2 (ast/gfielddef-name f)))
-                 ((o4 !strbuf) (if (null (ast/gfielddef-args f)) o3 (e-arg-defs (ast/gfielddef-args f) lvl cap o3))))
-            (if (over? o4 cap)
-              o4
-              (let* (((o5 !strbuf) (push-2b o4 58 32)) ((o6 !strbuf) (e-type (ast/gfielddef-type f) o5))
-                     ((o7 !strbuf) (if (null (ast/gfielddef-dirs f)) o6 (e-dirs-sp (ast/gfielddef-dirs f) lvl cap o6))))
-                (e-fielddefs (cdr fs) lvl cap o7))))))))
+      (match (car fs)
+        ((ast/GFieldDef desc nm args ty dirs)
+         (let* (((o1 !strbuf) (nl out lvl)) ((o2 !strbuf) (e-desc desc lvl cap o1)))
+           (if (over? o2 cap)
+             o2
+             (let* (((o3 !strbuf) (strbuf-push-str! o2 nm)) ((o4 !strbuf) (if (null args) o3 (e-arg-defs args lvl cap o3))))
+               (if (over? o4 cap)
+                 o4
+                 (let (((o6 !strbuf) (e-type ty (push-2b o4 58 32))))
+                   (e-fielddefs (cdr fs) lvl cap (if (null dirs) o6 (e-dirs dirs lvl 1 cap o6)))))))))
+        (_ out))))
 
   ;; Appends enum value definitions each on its own line at level lvl.
   (def- e-enumvals ((es (list ast/GEnumVal)) (lvl i64) (cap i64) (out !strbuf)) -> !strbuf
@@ -768,12 +779,22 @@
                (let (((o6 !strbuf) (strbuf-push-str! (if rep (strbuf-push-str! o4 " repeatable") o4) " on ")))
                  (e-names locs " | " 0 cap o6)))))))))
 
-  ;; Appends definitions joined by blank lines, stopping immediately on zero-byte abort or strbuf-len > cap.
-  (def- e-defs ((ds (list ast/GDef)) (k i64) (prev-open bool) (cap i64) (out !strbuf)) -> !strbuf
-    (if (or (null ds) (and (fx> k 0) (over? out cap)))
-      out
-      (e-defs (cdr ds) (fx+ k 1) (def-open? (car ds)) cap
-        (e-def (car ds) prev-open cap (if (fx> k 0) (strbuf-push-str! out "\n\n") out)))))
+  ;; Contents of a finished builder. As its own function the builder is provably dead here, so its storage becomes the
+  ;; string without a copy.
+  (def- sb-str ((sb !strbuf)) -> str
+    (strbuf-to-str sb))
+
+  ;; Prints definitions joined by blank lines, or gives "" once the text passes cap (a definition never prints as "").
+  ;; Finished text leaves out in chunks of 6 KiB or more, with cap lowered to match: a small young builder keeps the
+  ;; inline append path and one join replaces the copies of a buffer that doubles.
+  (def- e-defs ((ds (list ast/GDef)) (first bool) (prev-open bool) (cap i64) (out !strbuf) (chunks (list str))) -> str
+    (let* ((d (car ds)) (rest (cdr ds))
+           ((o1 !strbuf) (e-def d prev-open cap (if first out (push-2b out 10 10)))) (n (strbuf-len o1)))
+      (cond
+        ((or (fx= n 0) (fx> n cap)) "")
+        ((null rest) (if (null chunks) (sb-str o1) (string-join (reverse (cons (sb-str o1) chunks)) "")))
+        ((fx>= n 6144) (e-defs rest nil (def-open? d) (fx- cap n) (strbuf-new 8192) (cons (sb-str o1) chunks)))
+        (t (e-defs rest nil (def-open? d) cap o1 chunks)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Compact printer (stripIgnoredCharacters of the canonical print), single-pass cap-checked
@@ -846,21 +867,16 @@
   (def- c-type ((ty ast/GType) (pw bool) (out !strbuf)) -> !strbuf
     (c-type-loop ty pw nil out))
 
-  ;; Self-tail-recursive compact selection-set emitter holding current (sels, pw) in registers (zero WSels per leaf).
-  (def- c-sel-work ((sels (list ast/GSel)) (pw bool) (stk (list SelW)) (cap i64) (out !strbuf)) -> !strbuf
+  ;; Self-tail-recursive compact selection-set emitter; stk as in e-sel-work, pw as in c-word.
+  (def- c-sel-work ((sels (list ast/GSel)) (pw bool) (stk (list (list ast/GSel))) (cap i64) (out !strbuf)) -> !strbuf
     (cond
       ((over? out cap) out)
       ((null sels)
-       (if (null stk)
-         out
-         (let ((rest (cdr stk)))
-           (match (car stk)
-             ((WSelClose _) (c-sel-work nil nil rest cap (strbuf-push-byte! out 125)))
-             ((WSels rs _ rpw) (c-sel-work rs rpw rest cap out))))))
+       (let (((o1 !strbuf) (strbuf-push-byte! out 125)))
+         (if (null stk) o1 (c-sel-work (car stk) nil (cdr stk) cap o1))))
       (t
-       (let ((hd (car sels))
-             (tl (cdr sels)))
-         (match hd
+       (let ((tl (cdr sels)))
+         (match (car sels)
            ((ast/SField alias name args dirs sub)
             (let* (((o1 !strbuf) (if (fx> (string-length alias) 0)
                                    (strbuf-push-str! (strbuf-push-byte! (c-word out pw alias) 58) name)
@@ -870,8 +886,7 @@
               (cond
                 ((over? o3 cap) o3)
                 ((null sub) (c-sel-work tl (if (null dirs) (null args) (dirs-word? dirs nil)) stk cap o3))
-                (t (let ((s1 (if (null tl) stk (cons (WSels tl 0 nil) stk))))
-                     (c-sel-work sub nil (cons (WSelClose 0) s1) cap (strbuf-push-byte! o3 123)))))))
+                (t (c-sel-work sub nil (cons tl stk) cap (strbuf-push-byte! o3 123))))))
            ((ast/SSpread name dirs)
             (let* (((o1 !strbuf) (c-space out pw))
                    ((o2 !strbuf) (strbuf-push-str! (strbuf-push-str! o1 "...") name)))
@@ -881,14 +896,11 @@
                    ((o2 !strbuf) (strbuf-push-str! o1 "..."))
                    ((o3 !strbuf) (if (fx> (string-length on) 0) (strbuf-push-str! (strbuf-push-str! o2 "on ") on) o2))
                    ((o4 !strbuf) (if (null dirs) o3 (c-dirs dirs cap o3))))
-              (if (over? o4 cap)
-                o4
-                (let ((s1 (if (null tl) stk (cons (WSels tl 0 nil) stk))))
-                  (c-sel-work sub nil (cons (WSelClose 0) s1) cap (strbuf-push-byte! o4 123)))))))))))
+              (if (over? o4 cap) o4 (c-sel-work sub nil (cons tl stk) cap (strbuf-push-byte! o4 123))))))))))
 
   ;; Appends a compact selection set in O(1) call stack.
   (def- c-selset ((sels (list ast/GSel)) (cap i64) (out !strbuf)) -> !strbuf
-    (c-sel-work sels nil (list (WSelClose 0)) cap (strbuf-push-byte! out 123)))
+    (c-sel-work sels nil nil cap (strbuf-push-byte! out 123)))
 
   ;; Appends a compact description (a word) when present.
   (def- c-desc ((d ast/GDesc) (pw bool) (cap i64) (out !strbuf)) -> !strbuf

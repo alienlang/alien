@@ -944,6 +944,76 @@
         "type T {\n  f(\n    a: X = {b: [[\"\"\"\n    p\n    q\n    \"\"\"], 1]}\n    c: I\n  ): Y\n}"
         "type T{f(a:X={b:[[\"\"\"p\nq\"\"\"]1]}c:I):Y}"))))
 
+;; True when parsing src under o fails with exactly "graphql: <want>".
+(def- err-is ((src str) (o g/GqlOpts) (want str)) -> bool
+  (match (g/gql-parse-opts src o) ((res/Ok _) nil) ((res/Err e) (equal e (cat "graphql: " want)))))
+
+;; Canonical print of src, or "" on any error.
+(def- printed ((src str)) -> str
+  (match (g/gql-parse src) ((res/Ok d) (match (g/gql-print d) ((res/Ok p) p) ((res/Err _) ""))) ((res/Err _) "")))
+
+;; True when k copies of a definition print as the joined single prints, with the exact length accepted as the byte cap
+;; and one byte less refused, for each k in [k, hi]. The outputs cross several chunk boundaries of the printer.
+(def- chunks-ok? ((src str) (k i64) (hi i64) (step i64)) -> bool
+  (or (fx> k hi)
+    (let* ((one (printed src)) (want (cat (rep (cat one "\n\n") (fx- k 1)) one)) (o (g/gql-default-opts)) (n (len want)))
+      (and (fx> (len one) 0)
+        (match (g/gql-parse (rep (cat src "\n") k))
+          ((res/Err _) nil)
+          ((res/Ok d)
+           (and
+             (match (g/gql-print-opts d (g/gqlopts-with-max-bytes o n)) ((res/Ok p) (equal p want)) ((res/Err _) nil))
+             (match (g/gql-print-opts d (g/gqlopts-with-max-bytes o (fx- n 1))) ((res/Ok _) nil) ((res/Err _) t)))))
+        (chunks-ok? src (fx+ k step) hi step)))))
+
+;; True when fields nested k deep, with a sibling after each inner set, round-trip and hit max-depth exactly, for k up to hi.
+(def- nesting-ok? ((k i64) (hi i64)) -> bool
+  (or (fx> k hi)
+    (let* ((src (cat (rep "{a ...on T@d{b(x:[{y:1}]) " k) "z" (rep "}c}" k))) (o (g/gql-default-opts)) (depth (fx* 2 k)))
+      (and
+        (match (g/gql-parse-opts src (g/gqlopts-with-max-depth o (fx+ depth 3)))
+          ((res/Ok d) (match (g/gql-print-compact d) ((res/Ok p) (reparses? p d)) ((res/Err _) nil)))
+          ((res/Err _) nil))
+        (err-opts src (g/gqlopts-with-max-depth o (fx- depth 1)) (cat "document exceeds max-depth (" (str (fx- depth 1)) ")"))
+        (nesting-ok? (fx+ k 1) hi)))))
+
+;; Exact caps, positions and wording of the packed parser state, printer chunking, and nesting past the call-stack levels.
+(def- packed-state-tests () -> bool
+  (let* ((o (g/gql-default-opts)) (q "{a:b(c:$d,e:[1])@f ...g ...on H{i}}") (nul (bytes-byte 0)))
+    (and
+      ;; 26 tokens, 24 nodes, 1 alias: each cap accepts its exact count and names the first token over it otherwise.
+      (ok-opts? q (g/gqlopts-with-max-tokens o 26))
+      (err-is q (g/gqlopts-with-max-tokens o 25) "document exceeds max-tokens (25) (line 1, column 35)")
+      (err-is q (g/gqlopts-with-max-tokens o 6) "document exceeds max-tokens (6) (line 1, column 7)")
+      (err-is q (g/gqlopts-with-max-tokens o 7) "document exceeds max-tokens (7) (line 1, column 8)")
+      (err-is q (g/gqlopts-with-max-tokens o 0) "document exceeds max-tokens (0) (line 1, column 1)")
+      (ok-opts? q (g/gqlopts-with-max-nodes o 24))
+      (err-is q (g/gqlopts-with-max-nodes o 23) "document exceeds max-nodes (23) (line 1, column 33)")
+      (err-is q (g/gqlopts-with-max-nodes o 8) "document exceeds max-nodes (8) (line 1, column 8)")
+      (err-is q (g/gqlopts-with-max-nodes o 0) "document exceeds max-nodes (0) (line 1, column 1)")
+      (ok-opts? q (g/gqlopts-with-max-aliases o 1))
+      (err-is q (g/gqlopts-with-max-aliases o 0) "document exceeds max-aliases (0) (line 1, column 3)")
+      (ok-opts? "{a@b@c}" (g/gqlopts-with-max-directives o 2))
+      (err-is "{a@b@c}" (g/gqlopts-with-max-directives o 1) "document exceeds max-directives (1) (line 1, column 5)")
+      ;; End of input and a NUL byte are different tokens; positions count CR, LF, CRLF and scalars across whole words.
+      (err-is "{a(b:" o "Syntax Error: Unexpected <EOF> (line 1, column 6)")
+      (err-is (cat "{a(b:" nul) o "Syntax Error: Unexpected character U+0000 (line 1, column 6)")
+      (err-is (cat "{a" nul "}") o "Syntax Error: Expected Name, found character U+0000 (line 1, column 3)")
+      (err-is "{a\n\n b\r\n  c\r d\n\n\n\n\n\n\n\n\n1}" o "Syntax Error: Expected Name, found Number (line 14, column 1)")
+      (err-is (cat "#" (rep (cat (bytes-byte 195) (bytes-byte 169)) 9) "\n#0123456789\n       a") o
+        "Syntax Error: Unexpected Name \"a\" (line 3, column 8)")
+      ;; A long block string without closing quotes, with and without an escaped triple quote or bad UTF-8 in it.
+      (err-is (cat "{a(b:\"\"\"" (rep "x  \n" 200)) o "Syntax Error: Unterminated string (line 201, column 1)")
+      (err-is (cat "{a(b:\"\"\"" (rep "x  \n" 200) "\\\"\"\"") o "Syntax Error: Unterminated string (line 201, column 5)")
+      (err-is (cat "{a(b:\"\"\"" (rep "x  \n" 200) (bytes-byte 255)) o "Syntax Error: Unterminated string (line 201, column 2)")
+      (err-is (cat "{a(b:\"\"\"" (rep "x  \n" 200) (bytes-byte 255) "\"\"\")}") o
+        "Syntax Error: Invalid UTF-8 within String (line 201, column 1)")
+      (ok? (cat "{a(b:\"\"\"" (rep "x  \n" 200) "\"\"\")}"))
+      (nesting-ok? 1 14)
+      (chunks-ok? "query Q($a: [T!]! = [1, 2]) @d { x: y(z: {k: \"v\"}) { ...F ... on T { w } } }" 1 180 13)
+      (chunks-ok? "\"\"\"\n one\n  two\n\"\"\"\ntype T implements I & J { \"d\" f(a: Int = 1): [T!] @x }" 1 160 11)
+      (chunks-ok? (cat "{f(a: \"\"\"\n" (rep "0123456789abcdef\n" 400) "\"\"\")}") 1 4 1))))
+
 ;; Runs every group and names the first failing one.
 (def main () -> str
   (cond
@@ -965,4 +1035,5 @@
     ((not (swar-boundary-tests)) "FAIL: 0..33B SWAR boundary & hostile UTF-8 tests")
     ((not (fastpath-regression-tests)) "FAIL: lexer/parser/validator/printer fast-path regressions")
     ((not (value-walker-tests)) "FAIL: nested value separators, wrap boundary and byte caps")
+    ((not (packed-state-tests)) "FAIL: exact resource caps, error positions, nesting levels and print chunks")
     (t "ALL_TESTS_PASSED")))
