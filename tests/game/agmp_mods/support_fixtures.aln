@@ -1,0 +1,22 @@
+;;; tests/game/agmp_mods/support_fixtures.aln -- Telemetry and param vectors and deep AST fixtures for support.aln.
+
+(module agmp_mods.support_fixtures
+  (import game.agmp_ast :as gast)
+  (export make-test-tel make-test-params mk-deep-add mk-deep-agmp)
+
+  ;; Builds a deterministic telemetry vector for AGMP tests.
+  (def make-test-tel () -> f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 64 0.0) 0 10.0) 1 1200.0) 4 4.0))
+
+  ;; Builds a deterministic param vector for AGMP tests.
+  (def make-test-params () -> f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-make 64 0.0) 0 265.0) 1 86.0))
+
+  ;; Builds a left-nested addition AST of (2*n + 1) nodes to test the 512-node cap.
+  (def mk-deep-add ((n i64) (acc gast/AgmpExpr)) -> gast/AgmpExpr
+    (if (fx<= n 0) acc (mk-deep-add (fx- n 1) (gast/AgmpBinOp 1 acc (gast/AgmpNum 1.0)))))
+
+  ;; Build a k-deep nested AgmpUnOp chain around leaf for O(1)-stack AST traversal tests.
+  (def mk-deep-agmp ((k i64) (acc gast/AgmpExpr)) -> gast/AgmpExpr
+    (if (fx<= k 0) acc (mk-deep-agmp (fx- k 1) (gast/AgmpUnOp 1 acc))))
+)

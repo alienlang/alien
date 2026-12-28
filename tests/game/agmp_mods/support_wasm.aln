@@ -1,0 +1,61 @@
+;;; tests/game/agmp_mods/support_wasm.aln -- LEB128 section encoders and the adversarial Wasm module builder for support.aln.
+
+(module agmp_mods.support_wasm
+  (export w-sleb mk-adv-wasm)
+
+  ;; Encodes unsigned LEB128 into affine strbuf for adversarial Wasm fixtures.
+  (def- w-uleb ((sb !strbuf) (v i64)) -> !strbuf
+    (let ((b (fxand v 127)) (rest (fxshr v 7)))
+      (if (fx= rest 0) (strbuf-push-byte! sb b) (w-uleb (strbuf-push-byte! sb (fxor b 128)) rest))))
+
+  ;; Encodes signed LEB128 into affine strbuf for adversarial Wasm fixtures.
+  (def w-sleb ((sb !strbuf) (v i64)) -> !strbuf
+    (let* ((b (fxand v 127)) (v1 (fxshr v 7)) (sign-bit (fxand b 64)))
+      (if (or (and (fx= v1 0) (fx= sign-bit 0)) (and (fx= v1 -1) (not (fx= sign-bit 0))))
+        (strbuf-push-byte! sb b)
+        (w-sleb (strbuf-push-byte! sb (fxor b 128)) v1))))
+
+  ;; Appends a raw Wasm section with ULEB length prefix.
+  (def- w-sec ((sb !strbuf) (id i64) (p str)) -> !strbuf
+    (strbuf-push-str! (w-uleb (strbuf-push-byte! sb id) (len p)) p))
+
+  ;; Builds a minimal 8-function Wasm module with custom global inits, type sig, exports, and f7 body.
+  (def mk-adv-wasm ((g0 i64) (g2 i64) (bad-sig bool) (dup-exp bool) (f7-body str)) -> str
+    (let* (((st !strbuf) (strbuf-new 16))
+           ((st !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! st 1) 96) 1))
+           ((st !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! st (if bad-sig 124 127)) 1) (if bad-sig 124 127)))
+           ((sf !strbuf) (strbuf-new 16))
+           ((sf !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sf 8) 0) 0) 0))
+           ((sf !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sf 0) 0) 0) 0))
+           ((sf !strbuf) (strbuf-push-byte! sf 0))
+           ((sm !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) 1) 1) 1) 16))
+           ((sg !strbuf) (strbuf-new 64))
+           ((sg !strbuf) (strbuf-push-byte! sg 4))
+           ((sg !strbuf) (strbuf-push-byte! (w-sleb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sg 127) 1) 65) g0) 11))
+           ((sg !strbuf) (strbuf-push-byte! (w-sleb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sg 127) 1) 65) 0) 11))
+           ((sg !strbuf) (strbuf-push-byte! (w-sleb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sg 127) 1) 65) g2) 11))
+           ((sg !strbuf) (strbuf-push-byte! (w-sleb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sg 127) 1) 65) 0) 11))
+           ((se !strbuf) (strbuf-new 64))
+           ((se !strbuf) (strbuf-push-byte! se (if dup-exp 3 2)))
+           ((se !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! se 6) "memory") 2) 0))
+           ((se !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! se 11) "agmp_mutate") 0) 7))
+           ((se !strbuf) (if dup-exp
+                           (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! se 6) "memory") 2) 0)
+                           se))
+           ((hb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) 4) 0) 65) 0) 11))
+           (hstr (strbuf-to-str hb))
+           ((f7w !strbuf) (strbuf-push-str! (w-uleb (strbuf-new 64) (len f7-body)) f7-body))
+           ((sc !strbuf) (strbuf-new 256))
+           ((sc !strbuf) (strbuf-push-byte! sc 8))
+           ((sc !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sc hstr) hstr) hstr) hstr))
+           ((sc !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sc hstr) hstr) hstr) (strbuf-to-str f7w)))
+           ((m !strbuf) (strbuf-new 512))
+           ((m !strbuf) (strbuf-push-u32! (strbuf-push-u32! m 1836278016) 1))
+           ((m !strbuf) (w-sec m 1 (strbuf-to-str st)))
+           ((m !strbuf) (w-sec m 3 (strbuf-to-str sf)))
+           ((m !strbuf) (w-sec m 5 (strbuf-to-str sm)))
+           ((m !strbuf) (w-sec m 6 (strbuf-to-str sg)))
+           ((m !strbuf) (w-sec m 7 (strbuf-to-str se)))
+           ((m !strbuf) (w-sec m 10 (strbuf-to-str sc))))
+      (strbuf-to-str m)))
+)

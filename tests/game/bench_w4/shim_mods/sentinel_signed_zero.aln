@@ -1,0 +1,19 @@
+;;; tests/game/bench_w4/shim_mods/sentinel_signed_zero.aln -- Refusal of kernels that return +0 and then -0.
+
+(module bench_w4.shim_mods.sentinel_signed_zero
+  (import bench_w4.support :only (Ctx ctx-node ctx-wasm ctx-worker has-text in-root invoke require))
+  (export check-signed-zero)
+
+  ;; Kernels that return +0 and then -0 are not deterministic. JSON.stringify alone would hide that from the core.
+  (def check-signed-zero ((c Ctx) (sdir str)) -> bool (!fs !exec)
+    (let ((stub (cat sdir "/signed_zero.mjs")))
+      (write-file stub
+        (cat "let n = 0;\n"
+             "WebAssembly.Instance = class { exports = { alien_lib_init() {}, bench_g1_swarm: () => (n++ % 2 ? -0 : 0),\n"
+             "  bench_g2_collide: () => 0 }; };\n"))
+      (let ((r (invoke c (in-root c "work")
+                 (list "--engine" (ctx-node c) (cat "--engine-arg=--import=" stub) "--wasm" (ctx-wasm c)
+                       "--worker-script" (ctx-worker c) "--warmup" "0" "--ticks" "1" "--runs" "2"))))
+        (require (and (fx= (at r 0) 1) (equal (at r 1) "") (has-text (at r 2) "non-deterministic checksum at run 1"))
+          (cat "+0 then -0 must be refused: rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2))))))
+)
