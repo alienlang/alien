@@ -1,34 +1,84 @@
-;;; Shared fixtures for the pure offline outbox suites.
+;;; Shared fixtures, checked writers and fail-closed case tables for the pure offline outbox suites.
 (module offline_outbox_fixtures
   (import result :as res)
+  (import db_mobile.log :as adml)
   (import db_mobile.registers :as reg)
   (import offline_outbox :as mo)
-  (export copies ok fresh restart stamp user-ceiling wal-full? push ack)
-  ;; Produce large control-character fixtures without allocating a list of individual bytes.
+  (export St copies one bad accent ok err? ok? refused? fresh restart again stamp user-ceiling filler wal wlen
+          wal-full? bounded? push ack lww bump remote enq compact corrupt? corrupt-fresh? cases each same groups)
+  ;; The state every suite threads through its checks, and large fixtures without a list of individual bytes.
+  (type St mo/MobileOutbox)
   (def copies ((b i64) (n i64)) -> str
     (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new n) b) 1 (fx- n 1))))
-
-  ;; Unexpected errors are test failures; negative fixtures check their exact error class separately.
-  (def (ok a b) ((r (res/Result a b))) -> a
-    (match r ((res/Ok x) x) ((res/Err _) (error "unexpected Err in outbox test"))))
-  ;; Shared fixture identity.
-  (def fresh () -> mo/MobileOutbox (ok (mo/mo-init "d" 1 "ADML0001")))
-  ;; Replay a complete generation.
-  (def restart ((st mo/MobileOutbox) (salt str)) -> mo/MobileOutbox
-    (ok (mo/mo-recover-from-wal "d" 1 salt (mo/mo-wal-bytes st))))
-  ;; Valid packed version of another replica.
+  ;; Raw bytes, so an invalid byte and U+00E9 never need a string escape or a non-ASCII source.
+  (def one ((b i64)) -> str (bytes-byte b))
+  (def bad () -> str (one 255))
+  (def accent () -> str (cat (one 195) (one 169)))
+  ;; Unexpected errors are failures; negative fixtures say whether they want a refusal or an acceptance.
+  (def (ok a b) ((r (res/Result a b))) -> a (match r ((res/Ok x) x) ((res/Err _) (error "unexpected Err in outbox test"))))
+  (def (err? a b) ((r (res/Result a b))) -> bool (res/err-p r))
+  (def (ok? a b) ((r (res/Result a b))) -> bool (not (res/err-p r)))
+  (def (refused? a b) ((want bool) (r (res/Result a b))) -> bool (if want (err? r) (ok? r)))
+  ;; Shared identity, replay of any generation and of the first one, and a valid version of another replica.
+  (def fresh () -> St (ok (mo/mo-init "d" 1 "ADML0001")))
+  (def restart ((st St) (salt str)) -> St (ok (mo/mo-recover-from-wal "d" 1 salt (mo/mo-wal-bytes st))))
+  (def again ((st St)) -> St (restart st "ADML0001"))
   (def stamp ((ms i64)) -> reg/RegVer (reg/make-regver (ok (reg/hlc-pack (reg/make-hlc ms 0))) 2))
-
-  ;; The public log limit minus the 96 KiB acknowledgement reserve.
+  ;; Log limit minus the 96 KiB reserve; a payload escaping to exactly room bytes; the log and its length.
   (def user-ceiling () -> i64 16678912)
-  ;; Byte and frame backpressure use the WAL error class.
+  (def filler ((room i64)) -> str (cat (copies 1 (fx- (fx/ room 6) 1)) (copies 65 (fx+ 6 (fxmod room 6)))))
+  (def wal ((st St)) -> str (mo/mo-wal-bytes st))
+  (def wlen ((st St)) -> i64 (mo/mo-wal-byte-len st))
+  ;; Backpressure is the WAL class; an oversized write is a typed failure, not a JSON builder exception.
   (def (wal-full? a) ((r (res/Result a mo/MoErr))) -> bool
     (match r ((res/Ok _) nil) ((res/Err e) (match e ((mo/MoWalErr _) t) (_ nil)))))
-
-  ;; Test fixtures use short, printable IDs.
-  (def push ((st mo/MobileOutbox) (id str)) -> mo/MobileOutbox
-    (car (ok (mo/mo-enqueue-op st id "k" "g" -8 "p"))))
-  ;; Apply a push response with a single ID.
-  (def ack ((st mo/MobileOutbox) (id str) (q i64)) -> mo/MobileOutbox
-    (ok (mo/mo-apply-push-ack st (list id) nil q)))
-)
+  (def bounded? ((r (res/Result St mo/MoErr))) -> bool
+    (match r ((res/Ok _) nil) ((res/Err e) (match e ((mo/MoBadArg _) t) ((mo/MoWalErr _) t) (_ nil)))))
+  ;; Short printable IDs and a single-ID push response.
+  (def push ((st St) (id str)) -> St (car (ok (mo/mo-enqueue-op st id "k" "g" -8 "p"))))
+  (def ack ((st St) (id str) (q i64)) -> St (ok (mo/mo-apply-push-ack st (list id) nil q)))
+  ;; Writers that must succeed, without the state-and-flag pair where the flag is not the check.
+  (def lww ((st St) (k str) (v str) (ms i64)) -> St (ok (mo/mo-put-lww st k v ms)))
+  (def bump ((st St) (k str) (v i64)) -> St (car (ok (mo/mo-bump-max st k v))))
+  (def remote ((st St) (k str) (ver reg/RegVer) (v str) (now i64) (skew i64)) -> St
+    (car (ok (mo/mo-merge-remote-lww st k ver v now skew))))
+  (def enq ((st St) (id str) (k str) (g str) (v i64) (p str)) -> St (car (ok (mo/mo-enqueue-op st id k g v p))))
+  (def compact ((st St) (salt str)) -> St (ok (mo/mo-compact st salt)))
+  ;; A valid CRC around a malformed payload must fail semantic replay, not read as a torn tail. The fresh
+  ;; form encodes first, so a large suite never holds the fixture and the frame in the other order.
+  (def corrupt? ((st St) (opcode i64) (body str)) -> bool
+    (let ((fr (ok (adml/adml-frame-encode "ADML0001" opcode (mo/mobileoutbox-next-lsn st) body))))
+      (match (mo/mo-recover-from-wal "d" 1 "ADML0001" (cat (wal st) fr))
+        ((res/Err e) (match e ((mo/MoCorruptFrame _) t) (_ nil))) ((res/Ok _) nil))))
+  (def corrupt-fresh? ((body str)) -> bool
+    (let ((fr (ok (adml/adml-frame-encode "ADML0001" 1 1 body))))
+      (match (mo/mo-recover-from-wal "d" 1 "ADML0001" (cat (wal (fresh)) fr))
+        ((res/Err e) (match e ((mo/MoCorruptFrame _) t) (_ nil))) ((res/Ok _) nil))))
+  ;; Tables check their shape while expanding: a proper row of the declared arity, no empty table, a
+  ;; symbol head, shared arguments that can't run twice, and a positive code for every group. Cases run
+  ;; in order and short-circuit like and, so no fixture is built before its turn.
+  (def- row? (r n) (cond ((fx= n 0) (null r)) ((pairp r) (row? (cdr r) (fx- n 1))) (t nil)))
+  (def- plain? (xs) (or (null xs) (and (or (symbolp (car xs)) (stringp (car xs)) (numberp (car xs))) (plain? (cdr xs)))))
+  (defmacro cases (head arity &rest rows)
+    (cond ((not (and (symbolp head) (fixnump arity) (fx> arity 0))) (error "cases: symbol head and positive arity"))
+          ((null rows) (error "cases: empty table"))
+          (t (let ((go (lambda (loop rs acc) (cond ((null rs) (cons 'and (reverse acc)))
+                                                   ((not (row? (car rs) arity)) (error "cases: every row needs the declared arity"))
+                                                   (t (loop loop (cdr rs) (cons (cons head (car rs)) acc)))))))
+               (go go rows nil)))))
+  (defmacro each (head &rest xs)
+    (cond ((not (symbolp head)) (error "each: symbol head")) ((null xs) (error "each: empty table"))
+          (t (let ((go (lambda (loop ys acc) (if (null ys) (cons 'and (reverse acc))
+                                               (loop loop (cdr ys) (cons (list head (car ys)) acc))))))
+               (go go xs nil)))))
+  (defmacro same (head a b &rest args) (if (and (symbolp head) (plain? args)) `(equal (,head ,a ,@args) (,head ,b ,@args))
+      (error "same: symbol head and plain shared arguments")))
+  (defmacro groups (&rest rows)
+    (cond ((null rows) (error "groups: empty table"))
+          (t (let* ((onto (lambda (loop xs tail) (if (null xs) tail (loop loop (cdr xs) (cons (car xs) tail)))))
+                    (go (lambda (loop rs acc)
+                          (cond ((null rs) (cons 'cond (onto onto acc (list '(t 0)))))
+                                ((not (and (row? (car rs) 2) (fixnump (car (car rs))) (fx> (car (car rs)) 0) (symbolp (cadr (car rs)))))
+                                 (error "groups: every row is (positive-code fn)"))
+                                (t (loop loop (cdr rs) (cons `((not (,(cadr (car rs)))) ,(car (car rs))) acc)))))))
+               (go go rows nil))))))
