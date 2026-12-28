@@ -1,0 +1,249 @@
+;;; Native driver for the interposer dispatch and preload tests.
+;;; The suite compiles the program and the dlsym adapter below as separate link units.
+
+(extern-c ip-alloc "adsp_rt_ip_alloc_route" ((r i64) (h i64)) -> i64)
+(extern-c ip-calloc "adsp_rt_ip_calloc_route" ((r i64) (h i64) (ov i64)) -> i64)
+(extern-c ip-realloc "adsp_rt_ip_realloc_route" ((b i64) (r i64) (h i64) (p i64)) -> i64)
+(extern-c ip-array "adsp_rt_ip_reallocarray_route" ((ov i64) (b i64) (r i64) (p i64) (a i64) (re i64)) -> i64)
+(extern-c ip-free "adsp_rt_ip_free_early" ((p i64) (b i64)) -> i64)
+(extern-c ip-copy "adsp_rt_ip_copy_len" ((n i64) (o i64)) -> i64)
+(extern-c ip-checked "adsp_rt_ip_chk_route" ((c i64) (ok i64)) -> i64)
+(extern-c ip-chain "adsp_rt_ip_chain_route" ((a i64) (b i64)) -> i64)
+(extern-c ip-fixed "adsp_rt_ip_mremap_fixed" ((f i64) (m i64)) -> i64)
+(extern-c ip-clock "adsp_rt_ip_clock_nanosleep_result" ((rc i64) (e i64) (en i64)) -> i64)
+
+(extern-c c-exit "_Exit" ((rc i32)) -> void)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-reallocarray "reallocarray" ((ptr c-ptr) (n u64) (size u64)) -> c-ptr)
+(extern-c c-usable-size "malloc_usable_size" ((ptr c-ptr)) -> u64)
+(extern-c c-free "free" ((ptr c-ptr)) -> void)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+(extern-c c-clock "clock_nanosleep" ((clock i32) (flags i32) (req c-ptr) (rem c-ptr)) -> i32)
+(extern-c c-fmemopen "fmemopen" ((data c-ptr) (size u64) (mode c-str)) -> c-ptr)
+(extern-c c-checked "__fread_unlocked_chk" ((buf c-ptr) (cap u64) (sz u64) (n u64) (stream c-ptr)) -> u64)
+(extern-c c-rewind "rewind" ((stream c-ptr)) -> void)
+(extern-c c-close "fclose" ((stream c-ptr)) -> i32)
+(extern-c c-memset "memset" ((buf c-ptr) (value i32) (size u64)) -> c-ptr)
+(extern-c c-copy-input "memcpy" ((buf c-ptr) (data c-str) (n u64)) -> c-ptr)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-signal "signal" ((num i32) (handler c-ptr)) -> c-ptr)
+
+;; A passing comparison counts once. A mismatch exits with the code assigned to the leaf.
+(def- check-leaf ((code i64) (got int) (want int)) -> i64 !ffi
+  (if (= got want) 1 (progn (c-exit code) 0)))
+
+;; Match the independent reference precedence from before dispatch was factored into leaves.
+(def- ref-calloc ((r int) (h int) (ov int)) -> i64
+  (if (or (not (= r 0)) (= h 0)) (if (= ov 0) 1 2) 0))
+
+;; The boot pointer path overrides the resolution and real-symbol tests.
+(def- ref-realloc ((b int) (r int) (h int) (p int)) -> i64
+  (cond ((not (= b 0)) 3)
+        ((or (not (= r 0)) (= h 0)) (if (= p 0) 1 2))
+        (t 0)))
+
+;; Overflow takes precedence even for boot pointers or a recursive resolution.
+(def- ref-array ((ov int) (b int) (r int) (p int) (a int) (re int)) -> i64
+  (cond ((not (= ov 0)) 4)
+        ((not (= b 0)) 3)
+        ((not (= r 0)) (if (= p 0) 1 2))
+        ((not (= a 0)) 0)
+        ((not (= re 0)) 5)
+        (t 2)))
+
+;; Preserve the original xorshift64 stream, including the logical right shift.
+(def- next-rng ((seed int)) -> int
+  (let* ((left (u64-xor seed (u64-shl seed 13)))
+         (right (u64-xor left (u64-shr left 7))))
+    (u64-xor right (u64-shl right 17))))
+
+;; size_t compares all 64 bits, while its result crosses the C ABI as signed int64_t.
+(def- ref-copy ((a int) (b int)) -> int
+  (if (< (u64 a) (u64 b)) a b))
+
+;; Test zero, mixed and high mask bits.
+(def- ref-fixed ((flags int) (mask int)) -> i64
+  (if (= (u64-and flags mask) 0) 0 1))
+
+;; A successful syscall clears the result regardless of errno.
+(def- ref-clock ((rc int) (err int) (enosys int)) -> int
+  (cond ((= rc 0) 0) ((= err 0) enosys) (t err)))
+
+;; Call one compiled leaf and compare its result with the reference.
+(def- check-point ((code i64) (args (list int))) -> i64 !ffi
+  (let ((a (nth 0 args)) (b (nth 1 args)))
+    (case code
+      (11 (check-leaf 11 (ip-alloc a b) (if (or (not (= a 0)) (= b 0)) 1 0)))
+      (12 (let ((c (nth 2 args)))
+            (check-leaf 12 (ip-calloc a b c) (ref-calloc a b c))))
+      (13 (let ((c (nth 2 args)) (d (nth 3 args)))
+            (check-leaf 13 (ip-realloc a b c d) (ref-realloc a b c d))))
+      (14 (let ((c (nth 2 args)) (d (nth 3 args)) (e (nth 4 args)) (g (nth 5 args)))
+            (check-leaf 14 (ip-array a b c d e g) (ref-array a b c d e g))))
+      (15 (check-leaf 15 (ip-free a b) (if (or (= a 0) (not (= b 0))) 1 0)))
+      (16 (check-leaf 16 (ip-copy a b) (ref-copy a b)))
+      (17 (check-leaf 17 (ip-checked a b) (cond ((not (= a 0)) 0) ((= b 0) 6) (t 7))))
+      (18 (check-leaf 18 (ip-chain a b) (cond ((not (= a 0)) 0) ((= b 0) 2) (t 5))))
+      (19 (check-leaf 19 (ip-fixed a b) (ref-fixed a b)))
+      (20 (check-leaf 20 (ip-clock a b 38) (ref-clock a b 38)))
+      (else (error "unknown dispatch leaf")))))
+
+;; Enumerate the Cartesian product, with one recursion level per argument.
+(def- check-grid ((code i64) (axes (list (list int))) (args (list int))) -> i64 !ffi
+  (if (null axes)
+    (check-point code (reverse args))
+    (check-axis code (car axes) (cdr axes) args 0)))
+
+;; Sum every point with the current argument drawn from values.
+(def- check-axis ((code i64) (values-left (list int)) (axes (list (list int))) (args (list int)) (n i64)) -> i64 !ffi
+  (if (null values-left)
+    n
+    (check-axis code (cdr values-left) axes args
+                (fx+ n (check-grid code axes (cons (car values-left) args))))))
+
+;; Sweep truthy spellings, arena and size_t boundaries, mremap masks and clock result/errno pairs.
+(def- check-boundaries () -> i64 !ffi
+  (let* ((flags (list 0 1 -3 4611686018427387904))
+         (pairs (list flags flags))
+         (sizes (list 0 1 15 16 17 31 32 65503 65520 65536 65537 2147483647 2147483648
+                      4294967295 4294967296 4611686018427387904 9223372036854775807
+                      -9223372036854775808 -9223372036854775807 -65536 -2 -1))
+         (map-flags (list 0 1 2 3 4 5 7 16 2147483647 -1 -9223372036854775808 1099511627776))
+         (masks (list 0 1 2 3 4 16 -1 -9223372036854775808))
+         (results (list 0 1 -1 22 -22 38 -9223372036854775808 9223372036854775807))
+         (errors (list 0 1 4 22 38 -1 133 9223372036854775807)))
+    (+ (check-grid 11 pairs nil)
+       (check-grid 12 (cons flags pairs) nil)
+       (check-grid 13 (append pairs pairs) nil)
+       (check-grid 14 (append pairs pairs pairs) nil)
+       (check-grid 15 pairs nil)
+       (check-grid 16 (list sizes sizes) nil)
+       (check-grid 17 pairs nil)
+       (check-grid 18 pairs nil)
+       (check-grid 19 (list map-flags masks) nil)
+       (check-grid 20 (list results errors) nil))))
+
+;; Run the same 3,000 xorshift64 inputs with small-size bias and injected zero clock values.
+(def- check-fuzz ((i i64) (seed int) (cases i64)) -> i64 !ffi
+  (if (fx= i 3000)
+    cases
+    (let* ((ra (next-rng seed)) (rb (next-rng ra)) (rc (next-rng rb))
+           (trim-b (= (mod i 5) 0))
+           (next (if trim-b (next-rng rc) rc))
+           (a (if (= (mod i 3) 0) (u64-and ra 1048575) (u64->i64 ra)))
+           (b (if trim-b (u64-rem next 131072) (u64->i64 rb)))
+           (c (u64->i64 rc))
+           (clock-rc (if (= (mod i 7) 0) 0 a))
+           (clock-err (if (= (mod i 4) 0) 0 b)))
+      (check-fuzz (fx+ i 1) next
+                  (+ cases
+                     (check-leaf 16 (ip-copy a b) (ref-copy a b))
+                     (check-leaf 19 (ip-fixed a b) (ref-fixed a b))
+                     (check-leaf 20 (ip-clock clock-rc clock-err c) (ref-clock clock-rc clock-err c)))))))
+
+;; Alias this export to fread_unlocked only when linking the preload probe. The probe
+;; uses errno as a reentry marker, restoring it after the single-threaded checked call.
+(def- probe-unlocked ((buf int) (sz int) (n int) (stream int)) -> int !ffi
+  (let* ((err (c-errno)) (saved (ffi-read-i32 err 0)))
+    (if (= saved -314159)
+      (progn (c-exit 41) 0)
+      (progn
+        (ffi-write-i32 err 0 -314159)
+        (let ((read-count (c-checked buf (* sz n) sz n stream)))
+          (ffi-write-i32 err 0 saved)
+          read-count)))))
+
+(export-c "ip_probe_unlocked" probe-unlocked ((buf c-ptr) (sz u64) (n u64) (stream c-ptr)) -> u64)
+
+;; Fortify must raise SIGABRT before the undersized read can return.
+(def- expected-abort ((_signum i64)) -> i64 !ffi
+  (c-exit 0)
+  0)
+
+;; Test both the executable's interposed entry and the next definition from LD_PRELOAD.
+(def- check-read ((input int) (buf int) (stream int)) -> i64 (!ffi !io)
+  (let ((entry (c-dlsym (ffi-null-ptr) "fread_unlocked"))
+        (exported (c-dlsym (ffi-null-ptr) "ip_probe_unlocked")))
+    (cond
+      ((or (= entry 0) (not (= entry exported))) 62)
+      ((or (not (= (call-c-fn (c-fn (c-ptr u64 u64 c-ptr) -> u64) entry buf 1 4 stream) 4))
+           (not (= (c-memcmp buf input 4) 0))) 43)
+      (t
+       (let ((plain (c-dlsym (u64 -1) "fread_unlocked"))) ; RTLD_NEXT
+         (if (or (= plain 0) (= plain entry))
+           62
+           (progn
+             (c-rewind stream)
+             (c-memset buf 0 8)
+             (cond
+               ((or (not (= (call-c-fn (c-fn (c-ptr u64 u64 c-ptr) -> u64) plain buf 1 4 stream) 4))
+                    (not (= (c-memcmp buf input 4) 0))) 44)
+               ((not (= (c-close stream) 0)) 63)
+               (t (print "OK read=4") 0)))))))))
+
+;; Exercise fallback reads on a real FILE and the checked entry on a short advertised buffer.
+(def- probe-read ((bounds bool)) -> i64 (!ffi !io)
+  (let* ((input (c-calloc 1 5)) (buf (c-calloc 1 8)))
+    (cond
+      ((or (= input 0) (= buf 0)) 60)
+      (t
+       (c-copy-input input "abcd" 4)
+       (let ((stream (c-fmemopen input 4 "r")))
+         (cond
+           ((= stream 0) 60)
+           (bounds
+            (if (u64= (c-signal 6 (ffi-callback expected-abort ((sig i32)) -> void)) -1)
+              61
+              (progn (c-checked buf 3 1 4 stream) 42)))
+           (t (check-read input buf stream))))))))
+
+;; Test reallocarray overflow, allocation size and the kernel clock errno through libc ABI calls.
+(def- probe-routes () -> i64 !ffi
+  (let* ((err (c-errno)) (bad (c-calloc 1 16)) (null-ptr (ffi-null-ptr)))
+    (if (= bad 0)
+      60
+      (progn
+        (ffi-write-i64 bad 8 -1) ; timespec.tv_nsec
+        (ffi-write-i32 err 0 0)
+        (if (or (not (= (c-reallocarray null-ptr 9223372036854775808 2) 0))
+                (not (= (ffi-read-i32 err 0) 12))) ; ENOMEM
+          45
+          (let ((p (c-reallocarray null-ptr 31 132)))
+            (if (or (= p 0) (< (c-usable-size p) (* 31 132)))
+              46
+              (progn
+                (c-free p)
+                (if (= (c-clock 1 0 bad null-ptr) 22) 0 47))))))))) ; CLOCK_MONOTONIC, EINVAL
+
+;; Run differential checks unless the preload harness selected one of the wrapper probes.
+(def main () -> i64 (!ffi !io)
+  (let ((probe (c-getenv "ADSP_TEST_PROBE")))
+    (if (= probe 0)
+      (let ((cases (+ (check-boundaries) (check-fuzz 0 11400714819323198485 0))))
+        (print (cat "cases=" (str cases)))
+        0)
+      (case (ffi-read-cstr probe 7)
+        ("read" (probe-read nil))
+        ("bounds" (probe-read t))
+        ("routes" (probe-routes))
+        (else 65)))))
+
+;;; dlsym adapter link unit
+
+(extern-c c-real-dlsym "__real_dlsym" ((h c-ptr) (name c-ptr)) -> c-ptr)
+(extern-c c-strcmp "strcmp" ((name c-ptr) (wanted c-str)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+
+;; Hide only named optional entries. Keep this entry in the preload DSO so RTLD_NEXT
+;; in the real dlsym starts from the interposer, even during its first initialization.
+(def- mask-lookup ((h int) (name int)) -> int !ffi
+  (if (or (= (c-strcmp name "__fread_unlocked_chk") 0)
+          (= (c-strcmp name "reallocarray") 0)
+          (= (c-strcmp name "clock_nanosleep") 0)
+          (and (= (c-strcmp name "fread_unlocked") 0) (not (= (c-getenv "ADSP_TEST_NO_UNLOCKED") 0))))
+    (ffi-null-ptr)
+    (c-real-dlsym h name)))
+
+(export-c "ip_probe_lookup" mask-lookup ((h c-ptr) (name c-ptr)) -> c-ptr)
