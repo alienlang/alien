@@ -77,8 +77,9 @@
 
 ;; Exact characteristics of each emitted section, without its alignment and relocation overflow bits, or -1 for a name
 ;; that the compiler does not emit. Only the leaf metadata and the linker directives may be LNK_REMOVE, and only the
-;; leaf metadata and DWARF discardable. The directives are LNK_INFO | LNK_REMOVE alone, as PE/COFF requires of
-;; .drectve: the linker reads them and drops the section, so no content, COMDAT or protection bit may join them.
+;; leaf metadata and DWARF discardable. PE/COFF identifies .drectve by its name and LNK_INFO, and the linker
+;; consumes it rather than keeping it in the image. LNK_INFO | LNK_REMOVE alone is this emitter's contract,
+;; not a claim that the spec forbids every other flag combination for directive sections.
 (def- section-kind ((name str)) -> i64
   (cond
     ((equal name ".text") 1610612768)
@@ -99,7 +100,7 @@
   (cond ((equal name ".text") 5) ((member name '(".rdata" ".data")) 4) ((member name '(".pdata" ".xdata")) 3) (t 1)))
 
 ;; Require the exact content, link and protection flags, so LNK_REMOVE, LNK_COMDAT or MEM_DISCARDABLE code is rejected.
-;; Directive text needs no alignment at all, so .drectve gets exactly one byte rather than at least what it needs.
+;; This emitter chooses one-byte alignment for directive text; pin that contract, not a spec-wide alignment rule.
 (def- check-section-flags ((name str) (flags i64) (p i64)) -> bool
   (let ((align (fxand (fxshr flags 20) 15)) (kind (section-kind name)))
     (need (>= kind 0) p (cat "unexpected COFF section " name))
@@ -991,6 +992,27 @@
         (list (- (end-of ".debug_ranges") 16) (sub b ranges (+ ranges 16)) "unterminated .debug_ranges list")
         (list (- (end-of ".debug_str") 1) (bytes-byte 1) "unterminated .debug_str")))))
 
+;; Flip each of the 32 characteristics bits alone through the real object parser. The alignment flips cover codes
+;; 0, 3, 5 and 9; overflow is rejected by the relocation header check.
+(def- directive-flag-damage ((hdr i64) (flags i64) (bit i64) (acc (list any))) -> (list any)
+  (if (= bit 32)
+    (append (reverse acc) (directive-align-damage hdr flags '(2 4 6 7 8 10 11 12 13 14 15) nil))
+    (let ((reason (case bit
+                    (20 "invalid COFF alignment encoding")
+                    (24 "relocation overflow header")
+                    (else ".drectve characteristics"))))
+      (directive-flag-damage hdr flags (+ bit 1)
+        (cons (list (+ hdr 36) (bytes-u32 (fxxor flags (fxshl 1 bit))) reason) acc)))))
+
+;; Add the eleven invalid alignment codes not reached by a single-bit flip, without duplicating those four cases.
+(def- directive-align-damage ((hdr i64) (flags i64) (codes (list i64)) (acc (list any))) -> (list any)
+  (if (null codes) (reverse acc)
+    (let* ((code (car codes))
+           (reason (if (= code 15) "invalid COFF alignment encoding" ".drectve characteristics"))
+           (new (+ (fxand flags 4279238655) (fxshl code 20))))
+      (directive-align-damage hdr flags (cdr codes)
+        (cons (list (+ hdr 36) (bytes-u32 new) reason) acc)))))
+
 ;; Damage every .drectve rule alone: the characteristics and alignment, the header fields a directive section may
 ;; not carry, and the text itself. Offsets come from a library object that passed the audit, whose first directive
 ;; exports code and whose last name is the fixture's C ABI export.
@@ -1005,40 +1027,32 @@
          (close (bytes-find-byte-in b (+ raw 10) end 34))
          (next (+ close 11)))
     (need (and (>= at 0) (> close (+ raw 10)) (< next end)) raw "negative checks need two .drectve directives")
-    (list
-      ;; MEM_READ, LNK_REMOVE, LNK_INFO, LNK_COMDAT and CNT_INITIALIZED_DATA, then two-byte and no alignment.
-      (list (+ hdr 36) (bytes-u32 (+ flags 1073741824)) ".drectve characteristics")
-      (list (+ hdr 36) (bytes-u32 (- flags 2048)) ".drectve characteristics")
-      (list (+ hdr 36) (bytes-u32 (- flags 512)) ".drectve characteristics")
-      (list (+ hdr 36) (bytes-u32 (+ flags 4096)) ".drectve characteristics")
-      (list (+ hdr 36) (bytes-u32 (+ flags 64)) ".drectve characteristics")
-      (list (+ hdr 36) (bytes-u32 (+ flags 1048576)) ".drectve characteristics")
-      (list (+ hdr 36) (bytes-u32 (- flags 1048576)) "invalid COFF alignment encoding")
-      (list (+ hdr 36) (bytes-u32 (+ flags 16777216)) "relocation overflow header")
-      (list (+ hdr 8) (bytes-byte 1) "COFF section virtual fields")
-      (list (+ hdr 12) (bytes-byte 1) "COFF section virtual fields")
-      (list (+ hdr 28) (bytes-byte 1) "unexpected COFF line numbers")
-      (list (+ hdr 34) (bytes-byte 1) "unexpected COFF line numbers")
-      (list (+ hdr 24) (bytes-u32 raw) ".drectve carries relocations")
-      (list (+ hdr 32) (bytes-byte 1) ".drectve carries relocations")
-      (list (+ hdr 16) (s/repeat (bytes-byte 0) 8) ".drectve holds no directives")
-      (list (+ hdr 20) (bytes-u32 (+ raw 1)) "invalid section raw-data pointer or extent")
-      ;; The slash spelling GNU ld calls corrupt, an unquoted name, a second separator space and zero filler.
-      (list raw " /EXPORT:\"" "malformed .drectve directive")
-      (list (+ raw 9) "x" "malformed .drectve directive")
-      (list (+ close 2) " " "malformed .drectve directive")
-      (list raw (s/repeat (bytes-byte 0) (Section-size sec)) "malformed .drectve directive")
-      (list (+ raw 10) "\"" "malformed .drectve directive")
-      (list (- end 1) "x" "malformed .drectve directive")
-      ;; Punctuation, a space, a NUL and a byte outside ASCII, inside a name that is otherwise quoted correctly.
-      (list (+ name 5) "," "invalid .drectve export name")
-      (list (+ name 5) "=" "invalid .drectve export name")
-      (list (+ name 5) " " "invalid .drectve export name")
-      (list (+ name 5) (bytes-byte 0) "invalid .drectve export name")
-      (list (+ name 5) (bytes-byte 200) "invalid .drectve export name")
-      (list (+ name 8) "x" ".drectve exports a symbol the object does not define")
-      (list next (cat (sub b (+ raw 10) close) "\"") "duplicate .drectve export")
-      (list (+ close 1) ",data" ".drectve gives code a directive suffix"))))
+    (append (directive-flag-damage hdr flags 0 nil)
+      (list
+        (list (+ hdr 8) (bytes-byte 1) "COFF section virtual fields")
+        (list (+ hdr 12) (bytes-byte 1) "COFF section virtual fields")
+        (list (+ hdr 28) (bytes-byte 1) "unexpected COFF line numbers")
+        (list (+ hdr 34) (bytes-byte 1) "unexpected COFF line numbers")
+        (list (+ hdr 24) (bytes-u32 raw) ".drectve carries relocations")
+        (list (+ hdr 32) (bytes-byte 1) ".drectve carries relocations")
+        (list (+ hdr 16) (s/repeat (bytes-byte 0) 8) ".drectve holds no directives")
+        (list (+ hdr 20) (bytes-u32 (+ raw 1)) "invalid section raw-data pointer or extent")
+        ;; The slash spelling GNU ld calls corrupt, an unquoted name, a second separator space and zero filler.
+        (list raw " /EXPORT:\"" "malformed .drectve directive")
+        (list (+ raw 9) "x" "malformed .drectve directive")
+        (list (+ close 2) " " "malformed .drectve directive")
+        (list raw (s/repeat (bytes-byte 0) (Section-size sec)) "malformed .drectve directive")
+        (list (+ raw 10) "\"" "malformed .drectve directive")
+        (list (- end 1) "x" "malformed .drectve directive")
+        ;; Punctuation, a space, a NUL and a byte outside ASCII, inside a name that is otherwise quoted correctly.
+        (list (+ name 5) "," "invalid .drectve export name")
+        (list (+ name 5) "=" "invalid .drectve export name")
+        (list (+ name 5) " " "invalid .drectve export name")
+        (list (+ name 5) (bytes-byte 0) "invalid .drectve export name")
+        (list (+ name 5) (bytes-byte 200) "invalid .drectve export name")
+        (list (+ name 8) "x" ".drectve exports a symbol the object does not define")
+        (list next (cat (sub b (+ raw 10) close) "\"") "duplicate .drectve export")
+        (list (+ close 1) ",data" ".drectve gives code a directive suffix")))))
 
 ;; Exercise the directive text a compiled --lib object never produces. Its lifecycle entries and export-c symbols
 ;; are all code, while the emitter also marks a data or bss global with ,data, which the COFF suite covers through a
@@ -1187,8 +1201,11 @@
        (expect-rejections b (lambda ((x str)) -> any (audit-coff x nil nil)) "COFF object" (coff-damage b c) st)))
     ((equal (cat kind opt) "debug-O1") (expect-rejections b (lambda ((x str)) -> any (audit-coff x t nil)) "DWARF object" (dwarf-damage b c) st))
     ((equal (cat kind opt) "lib-O0")
-     (check-directive-presence b nil "program COFF object carries .drectve"
-       (expect-rejections b (lambda ((x str)) -> any (audit-coff x nil t)) "library object" (directive-damage b c) st)))
+     (let* ((cases (directive-damage b c))
+            (counted (tally3-check st ".drectve damage count: 32 bit flips, 11 alignment codes, 22 other rules"
+                       (= (len cases) 65))))
+       (check-directive-presence b nil "program COFF object carries .drectve"
+         (expect-rejections b (lambda ((x str)) -> any (audit-coff x nil t)) "library object" cases counted))))
     ((equal (cat kind opt) "static-O0") (expect-rejections b (lambda ((x str)) -> any (audit-archive x)) "static library" (archive-damage b c) st))
     (t st)))
 
