@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- CI runs its slowest library suites in halves (`deflate`, `zstd` and four `dw_*` suites) and starts the longest
+  suites first, in six `test-lib` shards instead of four. The 22 CPU shards are repacked by measured time. The suite names
+  still run every check, and the runner refuses to start when a row would be dropped or repeated. `check-ci-coverage`
+  fails when a `test-lib` shard or a `test-ml-cpu` part is missing, repeated or narrowed, or when the checks that belong
+  to one shard only run on another or on none. In both copies of the workflow it also pins the whole job that runs them
+  (`linux-domain-suites`) by SHA-256, so any edit to that job needs a new pin; other jobs are not pinned. The `sql.js`
+  comparison now runs even when another suite on its shard fails.
 - Bound-proof gates now read fueled native bridge requests and every loop class emitted by `alien-lean`, restoring
   `make verify-acr` and `make verify-domains`. Fuel-dependent wrappers use the same native-claim rejection as loops;
   compiled representation bridges remain mandatory for other definitions. Unknown requests still fail closed, and
