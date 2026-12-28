@@ -2304,7 +2304,19 @@
          (f9 (fx+ f8 (ci-mt "range FAIL: another job saves the Lean toolchain cache" cm (warm "cache/save" "lean-4.36.0-x64-${{ github.run_id }}"))))
          (f10 (fx+ f9 (ci-mt "range FAIL: another job saves the seed compiler cache" cm (warm "cache" "alien-seed-linux-x64-1"))))
          (f11 (fx+ f10 (ci-mt "range FAIL: another job saves a cache under a computed key" cm (warm "cache/save" "${{ env.KEY }}")))))
-    f11))
+    (fx+ f11 (range-unread-cases root tmp rows mt-yml))))
+
+;; A job line the pin check can't read is named, with a lock file in the base commit and without one.
+(def- range-unread-cases ((root str) (tmp str) (rows (map str any)) (mt-yml str)) -> i64 (!io !fs !exec)
+  (let* ((id "        id: filter\n") (y (s/replace-all mt-yml id (cat id "        if: |2\n")))
+         (git (lambda ((args (list str))) -> any (sh/exec-in-dir tmp nil (cons "git" args) "")))
+         (named (lambda ((label str)) -> i64
+                  (range-case root tmp rows label (list (cons ".github/workflows/multi-target.yml" y) (cons "tools/ci/multi-target.yml" y)) nil 1
+                    ".github/workflows/multi-target.yml: a job holds a line this check can't read, so no digest covers it (unreadable: if: |2)")))
+         (f0 (named "range FAIL: unreadable job line is named"))
+         (_rm (git (list "rm" "-q" "bench/verify/proof_value.lock"))) (_c (git (list "commit" "-q" "-m" "no lock")))
+         (f1 (fx+ f0 (named "range FAIL: unreadable job line is named before the first lock"))) (_r (git (list "reset" "--hard" "-q" "HEAD~1"))))
+    f1))
 
 ;; Last line of txt that is not empty.
 (def- last-line ((txt str)) -> str
