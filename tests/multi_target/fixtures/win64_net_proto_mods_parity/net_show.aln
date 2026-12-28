@@ -1,0 +1,28 @@
+;;; Common value transcripts for the pure network fixtures.
+(module net_show
+  (import result :as res)
+  (import str :as s)
+  (export hex repeat bytes-result check finish)
+
+  ;; Decode an independent vector; a malformed literal is a fixture error.
+  (def hex ((text str)) -> str
+    (or (s/hex-to-bytes text) (error "invalid fixture hex")))
+
+  ;; Build exact runs of one byte for boundary-size test inputs.
+  (def repeat ((b i64) (n i64)) -> str
+    (bytes-from-tvec (u8-vec-make n b) 0 n))
+
+  ;; Do not collapse errors to a boolean or hide binary output behind a hash.
+  (def bytes-result ((out (res/Result str str))) -> any
+    (match out ((res/Ok raw) (list 'ok (s/bytes-to-hex raw))) ((res/Err e) (list 'err e))))
+
+  ;; Print the actual witness even on failure, and run the remaining checks.
+  (def check ((name str) (got any) (want any)) -> bool !io
+    (progn
+      (print (cat name " = " (str got)))
+      (if (equal got want) t
+        (progn (print-err (cat "wrong " name ": expected " (str want))) nil))))
+
+  ;; A rejected assertion suppresses the completion marker and fails the process.
+  (def finish ((checks (list bool))) -> i64 !io
+    (if (member nil checks) 1 (progn (print "complete") 0))))

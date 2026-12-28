@@ -1,0 +1,86 @@
+;;; DNS/UDP A queries, DoH AAAA queries, and strict CNAME-chain admission.
+;;; Known answers were assembled with Python struct and ipaddress from RFC
+;;; 1035 sections 3.1/3.3/4.1 and RFC 8484 section 4.1. No network I/O.
+
+(import net_show :as w)
+(import os.net_dns :as dns)
+(import result :as res)
+(import str :as s)
+
+;; Encode all fields of an accepted address in their wire/order witness.
+(def- addresses ((xs (list dns/DnsAddrV4))) -> (list any)
+  (if (null xs) nil
+    (let ((a (car xs)))
+      (cons (list (s/bytes-to-hex (dns/dnsaddrv4-bytes a)) (dns/dnsaddrv4-a a) (dns/dnsaddrv4-b a)
+              (dns/dnsaddrv4-c a) (dns/dnsaddrv4-d a) (dns/dnsaddrv4-zone a))
+        (addresses (cdr xs))))))
+
+;; Resolve an A answer for a.test in a UDP packet, including the actual verdict.
+(def- verdict ((wire str)) -> any
+  (match (dns/os-net-dns-validate-udp wire "a.test" 33150 1500)
+    ((res/Err e) (list 'err e))
+    ((res/Ok v) (list 'ok (dns/dnsvalidated-final-name v) (addresses (dns/dnsvalidated-addrs v))
+                  (dns/dnsvalidated-ttl v) (dns/dnsvalidated-cache-ttl v) (dns/dnsvalidated-cname-hops v)))))
+
+;; The chain records are uncompressed and have TTLs 400..407, all higher
+;; than the terminal A's 389. In the longer chain only the hop cap changes
+;; the verdict: both packets terminate in one valid, unambiguous A record.
+(def- cname-replies () -> (pair str str)
+  (let* ((question "00000000016104746573740000010001")
+         (cname8 (cat
+                   "0161047465737400000500010000019000080162047465737400"
+                   "0162047465737400000500010000019100080163047465737400"
+                   "0163047465737400000500010000019200080164047465737400"
+                   "0164047465737400000500010000019300080165047465737400"
+                   "0165047465737400000500010000019400080166047465737400"
+                   "0166047465737400000500010000019500080167047465737400"
+                   "0167047465737400000500010000019600080168047465737400"
+                   "0168047465737400000500010000019700080169047465737400"))
+         (cname9 "016904746573740000050001000001980008016a047465737400")
+         (a "0474657374000001000100000185000408090a0b"))
+    (cons (w/hex (cat "817e818000010009" question cname8 "0169" a))
+          (w/hex (cat "817e81800001000a" question cname8 cname9 "016a" a)))))
+
+;; Check the unsigned transaction-ID ceiling and unrelated root-name refusal.
+(def- queries () -> (list bool) !io
+  (list
+    (w/check "DNS query ID N" (w/bytes-result (dns/os-net-dns-build-udp-query 65535 "a.test"))
+      (list 'ok "ffff01000001000000000000016104746573740000010001"))
+    (w/check "DNS query ID N+1" (w/bytes-result (dns/os-net-dns-build-udp-query 65536 "a.test")) (list 'err "ERR_ARG"))
+    (w/check "DNS query negative ID" (w/bytes-result (dns/os-net-dns-build-udp-query -1 "a.test")) (list 'err "ERR_ARG"))
+    (w/check "DNS query root name" (w/bytes-result (dns/os-net-dns-build-udp-query 42 ".")) (list 'err "ERR_ARG"))
+    (w/check "DNS DoH AAAA query" (w/bytes-result (dns/os-net-dns-build-doh-query-aaaa "a.test"))
+      (list 'ok "0000010000010000000000000161047465737400001c0001"))))
+
+;; Isolate the RFC 2181 top bit in a direct A answer, with no CNAME TTLs.
+(def- ttl-answer ((ttl-hex str)) -> any
+  (verdict (w/hex (cat "817e81800001000100000000016104746573740000010001"
+                    "016104746573740000010001" ttl-hex "000408090a0b"))))
+
+;; Two uncompressed CNAME edges return to the queried owner well below eight hops.
+(def- cname-loop () -> str
+  (w/hex (cat "817e81800001000200000000016104746573740000010001"
+           "0161047465737400000500010000019000080162047465737400"
+           "0162047465737400000500010000019100080161047465737400")))
+
+;; The ID, QR and TC cases change one field of the otherwise admitted reply.
+(def- replies () -> (list bool) !io
+  (let ((tail "000100010000000001610474657374000001000101610474657374000001000100000185000408090a0b")
+        (addrs (list (list "08090a0b" 8 9 10 11 3)))
+        (no (list 'err "ERR_NET_PROTO"))
+        (chains (cname-replies)))
+    (list
+      (w/check "DNS direct A answer" (verdict (w/hex (cat "817e8180" tail))) (list 'ok "a.test." addrs 389 300 0))
+      (w/check "DNS TTL 2147483647" (ttl-answer "7fffffff") (list 'ok "a.test." addrs 2147483647 300 0))
+      (w/check "DNS TTL 2147483648" (ttl-answer "80000000") (list 'ok "a.test." addrs 0 0 0))
+      (w/check "DNS max cache TTL" (dns/os-net-dns-max-cache-ttl) 300)
+      (w/check "DNS response wrong ID" (verdict (w/hex (cat "817f8180" tail))) no)
+      (w/check "DNS response QR clear" (verdict (w/hex (cat "817e0180" tail))) no)
+      (w/check "DNS response TC set" (verdict (w/hex (cat "817e8380" tail))) no)
+      (w/check "DNS CNAME hops N" (verdict (car chains)) (list 'ok "i.test." addrs 389 300 8))
+      (w/check "DNS CNAME hops N+1" (verdict (cdr chains)) no)
+      (w/check "DNS CNAME loop" (verdict (cname-loop)) no))))
+
+;; Emit both checked groups before deciding the fixture's exit status.
+(def xa-cli-main () -> i64 !io
+  (w/finish (append (queries) (replies))))
