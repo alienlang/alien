@@ -1,0 +1,53 @@
+;;; tests/game/e2e_mods/audio_store_mods/audio_dsp.aln -- Audio DSP render steps: PCM peak, cue parameters, bad DSP exports and the audio report.
+
+(module e2e_mods.audio_store_mods.audio_dsp
+  (import game_bridge :as b)
+  (export audio-pcm-steps audio-bad-dsp-steps)
+
+  ;; Render one cue, record the parameters of another, and scan the PCM for its peak and non-finite samples.
+  (def audio-pcm-steps () -> (list any)
+    (list
+      (b/s-read "sfxBytes" "build/games-site/assets/adsp_game_sfx.unshared.wasm" "bin")
+      (b/s-new "au" (list "ga" "AlienAudioRtEngine") nil)
+      (b/s-call "di" (list "au" "initWasm") (list (b/r "sfxBytes")))
+      (b/s-call "pcm" (list "au" "renderCuePcm") (list 14 1.0))
+      (b/s-let "cue" (b/jvec))
+      (b/s-new "auP" (list "ga" "AlienAudioRtEngine") nil)
+      (b/s-call0 (list "auP" "initWasm") (list (b/r "sfxBytes")))
+      (b/s-set "auP" "dspEx" (b/jspread (list (b/rp (list "auP" "dspEx")) (b/jmap (list
+        (cons "param_set" (b/jfn (list "id" "v") (list (b/s-push "cue" (b/jlist (list (b/r "id") (b/r "v"))))) (b/jundef))))))))
+      (b/s-call0 (list "auP" "renderCuePcm") (list 14 0.5))
+      (b/s-set "out" "cueParams" (b/jstr (b/jslice (b/r "cue") 0 10)))
+      (b/s-let "peak" 0) (b/s-let "fin" (b/jt))
+      (b/s-for "i" 0 (b/rp (list "pcm" "frames"))
+        (list
+          (b/s-let "lv" (b/rp (list "pcm" "left" (b/r "i")))) (b/s-let "rv" (b/rp (list "pcm" "right" (b/r "i"))))
+          (b/s-if (b/jor (list (b/jnot (b/jisfin (b/r "lv"))) (b/jnot (b/jisfin (b/r "rv"))))) (list (b/s-mut "fin" (b/jf))))
+          (b/s-call "al" (list "Math" "abs") (list (b/r "lv")))
+          (b/s-call "_pk" (list "Math" "max") (list (b/r "peak") (b/r "al")))
+          (b/s-mut "peak" (b/r "_pk"))))))
+
+  ;; Refuse a DSP module with a zero frame limit or an output offset past memory, then report every audio result.
+  (def audio-bad-dsp-steps ((noop (map str any))) -> (list any)
+    (list
+      (b/s-new "auRb" (list "ga" "AlienAudioRtEngine") nil)
+      (b/s-call0 (list "auRb" "initWasm") (list (b/r "sfxBytes")))
+      (b/s-call0 (list "auRb" "setMusicEnabled") (list (b/jt)))
+      (b/s-call0 (list "auRb" "setMutatorGen") (list 1))
+      (b/s-new "badAu" (list "ga" "AlienAudioRtEngine") nil)
+      (b/s-wasm-mem "bMem" (b/jmap (list (cons "initial" 1))))
+      (b/s-set "badAu" "dspEx" (b/jmap (list (cons "memory" (b/r "bMem")) (cons "max_frames" (b/jfn nil nil 0))
+                                             (cons "init" noop) (cons "param_set" noop) (cons "process" noop) (cons "io_out_offset" (b/jfn nil nil 0)))))
+      (b/s-call "b0r" (list "badAu" "renderCuePcm") (list 10 1))
+      (b/s-set (list "badAu" "dspEx") "max_frames" (b/jfn nil nil 128))
+      (b/s-set (list "badAu" "dspEx") "io_out_offset" (b/jfn nil nil 65536))
+      (b/s-call "bOob" (list "badAu" "renderCuePcm") (list 10 1))
+      (b/s-call "unNull" (list "au" "unlock") (list (b/jn)))
+      (b/s-set "out" "audio" (b/jmap (list
+        (cons "maxFrames" (b/rp (list "di" "maxFrames"))) (cons "chOut" (b/rp (list "di" "channelsOut")))
+        (cons "unlockNull" (b/r "unNull")) (cons "frames" (b/rp (list "pcm" "frames")))
+        (cons "fin" (b/r "fin")) (cons "peak" (b/r "peak")) (cons "dedupCounts" (b/r "dc"))
+        (cons "truncRc" (b/r "truncRc")) (cons "mutGen" (b/rp (list "au" "lastMutatorGen")))
+        (cons "rbMusicEnabled" (b/rp (list "auRb" "musicEnabled"))) (cons "rbLastMutGen" (b/rp (list "auRb" "lastMutatorGen")))
+        (cons "bad0" (b/jisnull (b/r "b0r"))) (cons "badOob" (b/jisnull (b/r "bOob"))))))))
+)

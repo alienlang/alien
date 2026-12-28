@@ -1,0 +1,39 @@
+;;; tests/game/e2e_mods/audio_store_mods/worklet_node.aln -- AudioWorkletNode steps: single-flight _initWorklet, mute messages and the worklet report.
+
+(module e2e_mods.audio_store_mods.worklet_node
+  (import game_bridge :as b)
+  (export worklet-node-steps)
+
+  ;; Start two _initWorklet calls at once, then check the one node they share and the messages that it posts.
+  (def worklet-node-steps ((noop (map str any))) -> (list any)
+    (list
+      (b/s-let "realMax" (b/rp (list "proc" "ex" "max_frames")))
+      (b/s-set "proc" "ex" (b/jspread (list (b/rp (list "proc" "ex")) (b/jmap (list (cons "max_frames" (b/jfn nil nil 0)))))))
+      (b/s-call "max0Ok" (list "proc" "process") (list (b/jvec) (b/jlist (list (b/jlist (list (b/r "oL") (b/r "oR")))))))
+      (b/s-set "proc" "ex" (b/jspread (list (b/rp (list "proc" "ex")) (b/jmap (list (cons "max_frames" (b/r "realMax")))))))
+      (b/s-let "created" 0) (b/s-let "posted" (b/jvec))
+      (b/s-set "global" "AudioWorkletNode" (b/jfn nil
+        (list (b/s-inc "created" 1)
+              (b/s-set "$this" "port" (b/jmap (list (cons "onmessage" (b/jn))
+                                                    (cons "postMessage" (b/jfn (list "m") (list (b/s-push "posted" (b/r "m"))) (b/jundef))))))
+              (b/s-set "$this" "connect" noop)) (b/jundef)))
+      (b/s-new "au2" (list "ga" "AlienAudioRtEngine") nil)
+      (b/s-call0 (list "au2" "initWasm") (list (b/r "sfxBytes")))
+      (b/s-set "au2" "ctx" (b/jmap (list
+        (cons "state" "running") (cons "sampleRate" 48000) (cons "destination" (b/jmap nil))
+        (cons "audioWorklet" (b/jmap (list (cons "addModule" (b/jafn nil (list (b/s-sleep 10)) (b/jundef)))))))))
+      (b/s-start "wP1" (list "au2" "_initWorklet") nil) (b/s-start "wP2" (list "au2" "_initWorklet") nil)
+      (b/s-all "" (list (b/r "wP1") (b/r "wP2")))
+      (b/s-let "sendsCore" (b/jand (list (b/jeq (b/rp (list "posted" 0 "type")) "init") (b/jinstof (b/rp (list "posted" 0 "core")) (b/rp (list "WebAssembly" "Module"))))))
+      (b/s-call0 (list "au2" "setMusicEnabled") (list (b/jt)))
+      (b/s-call0 (list "au2" "setMuted") (list (b/jt)))
+      (b/s-let "muteOk" (b/jand (list (b/jsome (b/r "posted") "m" (b/jand (list (b/jeq (b/rp (list "m" "type")) "gain") (b/jeq (b/rp (list "m" "value")) 0))))
+                                      (b/jsome (b/r "posted") "m" (b/jand (list (b/jeq (b/rp (list "m" "type")) "music") (b/jeq (b/rp (list "m" "enabled")) (b/jf))))))))
+      (b/s-set "posted" "length" 0) (b/s-set "au2" "muted" (b/jf))
+      (b/s-let "unmuteOk" (b/jand (list (b/jsome (b/r "posted") "m" (b/jand (list (b/jeq (b/rp (list "m" "type")) "gain") (b/jeq (b/rp (list "m" "value")) 0.42))))
+                                        (b/jsome (b/r "posted") "m" (b/jand (list (b/jeq (b/rp (list "m" "type")) "music") (b/jeq (b/rp (list "m" "enabled")) (b/jt))))))))
+      (b/s-set "out" "worklet" (b/jmap (list
+        (cons "ready" (b/rp (list "proc" "ready"))) (cons "gain0" (b/jeq (b/rp (list "proc" "masterGain")) 0))
+        (cons "silent" (b/r "sil")) (cons "shimmer" (b/r "shimmer")) (cons "max0Ok" (b/jeq (b/r "max0Ok") (b/jt)))
+        (cons "created" (b/r "created")) (cons "sendsCore" (b/r "sendsCore")) (cons "muteOk" (b/r "muteOk")) (cons "unmuteOk" (b/r "unmuteOk")))))))
+)

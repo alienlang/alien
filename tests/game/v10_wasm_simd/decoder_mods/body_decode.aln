@@ -1,0 +1,28 @@
+;;; tests/game/v10_wasm_simd/decoder_mods/body_decode.aln -- Whole-body decoding with SIMD offsets in source order.
+
+(module v10_wasm_simd.decoder_mods.body_decode
+  (import v10_wasm_simd.parser :only (read-uleb))
+  (import v10_wasm_simd.decoder_mods.body_loop :only (decode-body-loop))
+  (import v10_wasm_simd.decoder_mods.body_records :only (DecBody DecBody-call-sites DecBody-calls DecBody-global-gets
+                                                         DecBody-global-sets DecBody-has-v128 DecBody-simd-offs
+                                                         DecBody-simd-ops DecBody-xor-offs make-DecBody))
+  (import v10_wasm_simd.decoder_mods.immediates :only (parse-locals))
+  (export decode-func-body-full)
+
+  ;; Decode a Wasm function body fail-closed, returning full instruction/call/global/SIMD metadata.
+  (def decode-func-body-full ((body str)) -> DecBody
+    (let* ((end (len body))
+           (rl (read-uleb body 0 end))
+           (rp (parse-locals body (cdr rl) (car rl) end nil))
+           (res (decode-body-loop body (car rp) end (list "fn") (map) (map) nil (map) nil nil nil (cdr rp))))
+      (make-DecBody (DecBody-simd-ops res)
+        (reverse-off-lists (map-keys (DecBody-simd-offs res)) (DecBody-simd-offs res) (map))
+        (DecBody-xor-offs res) (DecBody-calls res) (DecBody-call-sites res)
+        (DecBody-global-gets res) (DecBody-global-sets res) (DecBody-has-v128 res))))
+
+  ;; Reverse each accumulated offset list inside simd-offs map into source order.
+  (def- reverse-off-lists ((ks (list i64)) (src (map i64 (list i64))) (dst (map i64 (list i64)))) -> (map i64 (list i64))
+    (if (null ks)
+      dst
+      (let ((k (car ks)))
+        (reverse-off-lists (cdr ks) src (put dst k (reverse (get src k))))))))

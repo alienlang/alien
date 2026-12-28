@@ -1,0 +1,59 @@
+;;; tests/game/v10_wasm_simd/decoder_mods/named_reach.aln -- Name-section lookup and export reachability over decoded calls.
+
+(module v10_wasm_simd.decoder_mods.named_reach
+  (import v10_wasm_simd.support :only (chk chk-eq-i))
+  (import v10_wasm_simd.parser :only (parse-wasm-module WasmBody WasmBody-bytes WasmMod WasmMod-bodies WasmMod-exports
+                                      WasmMod-func-names WasmMod-imported-funcs))
+  (import v10_wasm_simd.decoder_mods.body_decode :only (decode-func-body-full))
+  (import v10_wasm_simd.decoder_mods.body_records :only (DecBody-calls))
+  (export assert-export-reaches get-named-body-info NamedBody NamedBody-body NamedBody-fidx NamedBody-mod)
+
+  ;; ---- Named bodies and reachability ----
+
+  ;; Resolved named Wasm function entry pairing its module, function index, and body.
+  (struct NamedBody (mod WasmMod) (fidx i64) (body WasmBody))
+
+  ;; Resolve unique function name from Wasm custom name section and validate its local body index.
+  (def get-named-body-info ((wasm-bytes str) (func-name str)) -> NamedBody
+    (let* ((mod (parse-wasm-module wasm-bytes))
+           (fnames (WasmMod-func-names mod))
+           (_ (chk (has fnames func-name) (cat "Function \"" func-name "\" not found in Wasm name section")))
+           (idxs (get fnames func-name))
+           (_ (chk-eq-i (len idxs) 1 (cat "Ambiguous duplicate Wasm name \"" func-name "\"")))
+           (fidx (car idxs))
+           (li (fx- fidx (WasmMod-imported-funcs mod)))
+           (bodies (WasmMod-bodies mod))
+           (_ (chk (and (fx>= li 0) (fx< li (len bodies))) (cat "Function \"" func-name "\" local index out of range"))))
+      (make-NamedBody mod fidx (at bodies li))))
+
+  ;; Enqueue unseen callees into BFS queue vector and visited map.
+  (def- bfs-push-callees ((ks (list i64)) (seen (map i64 bool)) (q (vec i64))) -> (pair (map i64 bool) (vec i64))
+    (if (null ks)
+      (cons seen q)
+      (let ((nxt (car ks)))
+        (if (has seen nxt)
+          (bfs-push-callees (cdr ks) seen q)
+          (bfs-push-callees (cdr ks) (put seen nxt t) (vec-push q nxt))))))
+
+  ;; BFS over decoded call/return_call edges using O(1) index cursor.
+  (def- bfs-reaches ((mod WasmMod) (target i64) (seen (map i64 bool)) (q (vec i64)) (qi i64)) -> bool
+    (if (fx>= qi (len q))
+      nil
+      (let ((cur (at q qi)))
+        (if (fx= cur target)
+          t
+          (let ((li (fx- cur (WasmMod-imported-funcs mod)))
+                (bodies (WasmMod-bodies mod)))
+            (if (or (fx< li 0) (fx>= li (len bodies)))
+              (bfs-reaches mod target seen q (fx+ qi 1))
+              (let* ((dec (decode-func-body-full (WasmBody-bytes (at bodies li))))
+                     (st (bfs-push-callees (map-keys (DecBody-calls dec)) seen q)))
+                (bfs-reaches mod target (car st) (cdr st) (fx+ qi 1)))))))))
+
+  ;; Assert exported function reaches target-fidx via decoded call/return_call edges.
+  (def assert-export-reaches ((mod WasmMod) (exp-name str) (target-fidx i64)) -> bool
+    (let* ((exps (WasmMod-exports mod))
+           (_ (chk (has exps exp-name) (cat "Missing export \"" exp-name "\"")))
+           (start (get exps exp-name)))
+      (chk (bfs-reaches mod target-fidx (put (map) start t) (vec start) 0)
+           (cat "Export \"" exp-name "\" does not reach audited function index " (str target-fidx))))))
