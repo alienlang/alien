@@ -1,6 +1,6 @@
 ;;; Checks and JPEG segment builders shared by the JPEG thumbnail suites.
 (module jpeg_thumb.jpeg_seg_helpers
-  (export check unwrap-ok check-err check-work-err check-err-sub check-img-dims check-frame-dims
+  (export check unwrap-ok check-err check-work-err check-err-sub check-err-exact check-img-dims check-frame-dims
           u16be rep-byte rep-str bytes-of jpg-seg jpg-dqt16 jpg-dht jpg-dht-1 jpg-sof jpg-sos jpg-dri
           jpg-std-tables jpg-std-hdr)
   (import result :as res)
@@ -24,6 +24,9 @@
 
   ;; Forwards the error-substring check.
   (def (check-err-sub a) ((r (res/Result a str)) (want str) (msg str)) -> i64 (!io) (ck/check-err-sub r want msg))
+
+  ;; Forwards the exact error check.
+  (def (check-err-exact a) ((r (res/Result a str)) (want str) (msg str)) -> i64 (!io) (ck/check-err-exact r want msg))
 
   ;; Forwards the Image dimension check.
   (def check-img-dims ((im img/Image) (w i64) (h i64) (ch i64) (msg str)) -> i64 (!io) (ck/check-img-dims im w h ch msg))
