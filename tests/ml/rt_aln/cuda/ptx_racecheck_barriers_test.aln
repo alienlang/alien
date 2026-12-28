@@ -1,0 +1,173 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_core_mods --lib-dir ext/ml/kernels/emit_llm_mods --lib-dir ext/ml/kernels/emit_serve_mods --lib-dir ext/ml/kernels/emit_train_mods
+;;; tests/ml/rt_aln/cuda/ptx_racecheck_barriers_test.aln -- Targeted shared-memory barrier checks.
+;;;
+;;; compute-sanitizer racecheck reported Write-After-Read hazards in five kernels: several threads load a
+;;; shared slot that one thread then overwrites in the same barrier interval. Each hazard store now follows
+;;; a CTA-wide bar.sync 0 that every thread reaches. This suite emits the live PTX of each fixed kernel and
+;;; asserts that a bar.sync 0 stands strictly between the shared-memory read and the subsequent store.
+;;; It also requires that barrier to be non-divergent: no predicated forward branch before it may jump
+;;; strictly past it, and a predicated bar.sync itself does not count, because either shape would let
+;;; some lanes skip the barrier and hang the CTA.
+;;; On the unfixed live-main PTX all five checks fail because no barrier stands between read and store.
+;;; The general dataflow gate is a separate PR; this test is the targeted regression only.
+
+(import str :as s)
+(import emit_plan_ops :as plan)
+(import emit_topk_fast :as topk)
+(import emit_quant_matmul :as qm)
+(import emit_deepseek_mla :as mla)
+
+;; Raises an error naming the failed check, or returns t.
+(def- check! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " msg))))
+
+;; Returns header plus the single kernel named name from a PTX module.
+(def- single-kernel ((ptx str) (name str)) -> str
+  (let* ((pat (cat ".visible .entry " name "("))
+         (start (string-find ptx pat 0))
+         (end (if (fx< start 0) -1 (string-find ptx "\n}" start))))
+    (progn
+      (check! (cat name ": kernel found in emitted PTX") (and (fx>= start 0) (fx>= end 0)))
+      (sub ptx start (fx+ end 3)))))
+
+;; Copies a list of trimmed lines into a vector.
+(def- fill-lines! ((xs (list str)) (v (!vec str)) (i i64)) -> (vec str)
+  (if (null xs) v (fill-lines! (cdr xs) (vec-set v i (s/trim (car xs))) (fx+ i 1))))
+
+;; Splits PTX text into a vector of trimmed lines.
+(def- line-vec ((ptx str)) -> (vec str)
+  (let ((xs (s/split-lines ptx)))
+    (fill-lines! xs (vec-make (length xs) "") 0)))
+
+;; Returns the first index at or after i whose line contains pat, or -1.
+(def- find-idx ((v (vec str)) (pat str) (i i64)) -> i64
+  (cond
+    ((fx>= i (vec-len v)) -1)
+    ((s/contains (at v i) pat) i)
+    (t (find-idx v pat (fx+ i 1)))))
+
+;; Returns the branch target label of a PTX branch line, or "" when not a branch.
+(def- branch-target ((line str)) -> str
+  (let ((p (s/index-of line " bra "))
+        (q (s/index-of line " bra.uni "))
+        (n (len line)))
+    (cond
+      ((and (s/starts-with line "@") (fx>= p 0))
+       (let* ((tail (sub line (fx+ p 5) n))
+              (m (len tail)))
+         (if (and (fx> m 0) (s/ends-with tail ";"))
+           (sub tail 0 (fx- m 1))
+           tail)))
+      ((and (s/starts-with line "@") (fx>= q 0))
+       (let* ((tail (sub line (fx+ q 9) n))
+              (m (len tail)))
+         (if (and (fx> m 0) (s/ends-with tail ";"))
+           (sub tail 0 (fx- m 1))
+           tail)))
+      ((s/starts-with line "bra ")
+       (let* ((tail (sub line 4 n))
+              (m (len tail)))
+         (if (and (fx> m 0) (s/ends-with tail ";"))
+           (sub tail 0 (fx- m 1))
+           tail)))
+      ((s/starts-with line "bra.uni ")
+       (let* ((tail (sub line 8 n))
+              (m (len tail)))
+         (if (and (fx> m 0) (s/ends-with tail ";"))
+           (sub tail 0 (fx- m 1))
+           tail)))
+      (t ""))))
+
+;; Returns the index of the line exactly lab:, or -1 when the label is absent.
+(def- label-idx ((v (vec str)) (lab str) (i i64)) -> i64
+  (cond
+    ((fx>= i (vec-len v)) -1)
+    ((equal (at v i) (cat lab ":")) i)
+    (t (label-idx v lab (fx+ i 1)))))
+
+;; Returns t when every thread that reads and stores also reaches barrier b. A branch after the read (from lo) may not
+;; jump past b at all. An earlier branch may not land between b and the store (hi): then the barrier sits in a block
+;; that some threads skip. An earlier branch that lands after the store leaves the whole region, as a loop exit does.
+(def- barrier-reachable? ((v (vec str)) (b i64) (lo i64) (hi i64) (i i64)) -> bool
+  (cond
+    ((fx>= i b) t)
+    (t (let ((tgt (branch-target (at v i))))
+         (if (equal tgt "")
+           (barrier-reachable? v b lo hi (fx+ i 1))
+           (let ((ti (label-idx v tgt 0)))
+             (if (and (fx> ti b) (or (fx>= i lo) (fx<= ti hi)))
+               nil
+               (barrier-reachable? v b lo hi (fx+ i 1)))))))))
+
+;; Scan from i for an unpredicated bar.sync 0 before store index hi that no branch after the read (from lo) jumps past.
+(def- has-barrier-from? ((v (vec str)) (hi i64) (lo i64) (i i64)) -> bool
+  (cond
+    ((fx>= i hi) nil)
+    ((and (equal (at v i) "bar.sync 0;") (barrier-reachable? v i lo hi 0)) t)
+    (t (has-barrier-from? v hi lo (fx+ i 1)))))
+
+;; Returns t when some unpredicated bar.sync 0 between read+1 (lo) and store (hi) is reachable by every thread.
+(def- has-barrier? ((v (vec str)) (hi i64) (lo i64)) -> bool
+  (has-barrier-from? v hi lo lo))
+
+;; Counts the branches before the read (rd) that land after the store (wr), so they skip read, barrier and store.
+(def- region-skips ((v (vec str)) (rd i64) (wr i64) (i i64)) -> i64
+  (if (fx>= i rd)
+    0
+    (let ((tgt (branch-target (at v i))))
+      (fx+ (if (and (not (equal tgt "")) (fx> (label-idx v tgt 0) wr)) 1 0) (region-skips v rd wr (fx+ i 1))))))
+
+;; Checks that bar.sync 0 stands between the read and store of name in ptx. All threads take the skips branches around
+;; the region alike (loop exits and uniform choices). One more means that only some threads reach the barrier: a hang.
+(def- check-kernel! ((name str) (ptx str) (read-pat str) (store-pat str) (skips i64)) -> bool !io
+  (let* ((v (line-vec (single-kernel ptx name)))
+         (rd (find-idx v read-pat 0))
+         (wr (if (fx< rd 0) -1 (find-idx v store-pat (fx+ rd 1)))))
+    (progn
+      (check! (cat name ": shared read found: " read-pat) (fx>= rd 0))
+      (check! (cat name ": subsequent shared store found: " store-pat) (and (fx>= wr 0) (fx> wr rd)))
+      (check! (cat name ": bar.sync 0 between read at " (str rd) " and store at " (str wr))
+              (has-barrier? v wr (fx+ rd 1)))
+      (check! (cat name ": " (str (region-skips v rd wr 0)) " branches skip the region, expected " (str skips))
+              (fx= (region-skips v rd wr 0) skips))
+      (print (cat "[PASS] " name ": bar.sync 0 between read and store"))
+      t)))
+
+;; Proves the negated guards reject divergent, conditional, bra.uni, and predicated barriers.
+(def- check-negative-guards! () -> bool !io
+  (let* ((good (line-vec "ld.shared.u32 %t0, [%a];\nbar.sync 0;\nst.shared.u32 [%b], %t0;"))
+         (divergent (line-vec "ld.shared.u32 %t0, [%a];\n@%p1 bra L_done;\nbar.sync 0;\nL_done:\nst.shared.u32 [%b], %t0;"))
+         (negated (line-vec "ld.shared.u32 %t0, [%a];\n@!%p1 bra L_done;\nbar.sync 0;\nL_done:\nst.shared.u32 [%b], %t0;"))
+         (cond-store (line-vec "ld.shared.u32 %t0, [%a];\n@!%p1 bra L_after;\nbar.sync 0;\nst.shared.u32 [%b], %t0;\nL_after:"))
+         (bra-uni (line-vec "ld.shared.u32 %t0, [%a];\n@%p1 bra.uni L_after;\nbar.sync 0;\nst.shared.u32 [%b], %t0;\nL_after:"))
+         (predicated (line-vec "ld.shared.u32 %t0, [%a];\n@%p1 bar.sync 0;\nst.shared.u32 [%b], %t0;"))
+         (skipped (line-vec "@!%p1 bra L_join;\nld.shared.u32 %t0, [%a];\nbar.sync 0;\nL_join:\nst.shared.u32 [%b], %t0;"))
+         (loop-exit (line-vec "@!%p1 bra L_end;\nld.shared.u32 %t0, [%a];\nbar.sync 0;\nst.shared.u32 [%b], %t0;\nL_end:")))
+    (progn
+      (check! "synthetic uniform barrier is accepted" (has-barrier? good 2 1))
+      (check! "synthetic divergent barrier is rejected" (not (has-barrier? divergent 4 1)))
+      (check! "synthetic negated divergent barrier is rejected" (not (has-barrier? negated 4 1)))
+      (check! "synthetic conditional barrier before store is rejected" (not (has-barrier? cond-store 3 1)))
+      (check! "synthetic bra.uni conditional barrier is rejected" (not (has-barrier? bra-uni 3 1)))
+      (check! "synthetic predicated barrier is rejected" (not (has-barrier? predicated 2 1)))
+      (check! "synthetic barrier inside an earlier block is rejected" (not (has-barrier? skipped 4 2)))
+      (check! "synthetic loop exit around the region is accepted" (has-barrier? loop-exit 3 2))
+      (print "[PASS] synthetic divergent, conditional, bra.uni, and predicated barriers are rejected")
+      t)))
+
+;; Runs all five targeted barrier checks and prints the marker of the test runner.
+(def xa-cli-main () -> i64 (!io)
+  (progn
+    (check-kernel! "alien_topk_f32_radix" (plan/emit-topk-f32-ptx)
+                   "ld.shared.u32 %tru1, [%tru0];" "st.shared.u32 [%vru12]," 1)
+    (check-kernel! "alien_topk_f32_stage1" (topk/emit-topk-fast-ptx)
+                   "ld.shared.u32 %tru1, [%tru0];" "@%vp7 st.shared.u32 [%vru12]," 1)
+    (check-kernel! "alien_topk_f32_merge" (topk/emit-topk-fast-ptx)
+                   "ld.shared.u32 %tru1, [%tru0];" "@%vp13 st.shared.u32 [%vru10]," 2)
+    (check-kernel! "qm_dyn_quant_row" (qm/emit-quant-matmul-ptx)
+                   "ld.shared.f32 %tf0, [%tru3];" "st.shared.f32 [%tru0], %vf0;" 0)
+    (check-kernel! "ds_mla_attn" (mla/emit-deepseek-mla-ptx)
+                   "ld.shared.f32 %tf0, [%tru1];" "st.shared.f32 [%tru1], %vf17;" 1)
+    (check-negative-guards!)
+    (print "PASS ptx_racecheck_barriers_test: 5 kernels have bar.sync 0 between read and store")
+    0))
