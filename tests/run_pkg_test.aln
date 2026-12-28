@@ -5477,7 +5477,9 @@
       (ra run-opt-fallback-dual "dw.aql_exec_semi (19 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_semi.aln")
       (ra run-opt-fallback-dual "dw.aql_exec_fast (21 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_fast.aln")
       (ra run-opt-fallback-dual "dw.aql_exec_fused_join (14 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_fused_join.aln")
-      (ra run-opt-fallback-dual "dw.aql_exec_vec (11 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_vec.aln")
+      (ra run-opt-fallback-dual-pinned "dw.aql_exec_vec (10 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_vec.aln"
+        "dw.aql_exec_vec/dir-hits-i64" "dw.aql_exec_vec/dir-hits-i64"
+        "\"targets\":[\"dw.aql_exec_vec/dir-build-lp\",\"dw.aql_exec_vec/expand-hits-2k-lp\",\"dw.aql_exec_vec/expand-hits-lp\",\"dw.aql_exec_vec/ht-build-lp\",\"dw.aql_exec_vec/ht-probe-head\",\"dw.aql_exec_vec/key-rows-lp\",\"dw.aql_exec_vec/scan-kcol-minmax\",\"dw.aql_exec_vec/star-str2-chain\",\"dw.aql_exec_vec/star-str2-dir-i64\",\"dw.aql_exec_vec/star-str2-gen-chunk\"]")
       (ra run-opt-fallback-dual "dw.exec_scan (9 @opt-hot)" "lib/dw/exec_scan.aln")
       (ra run-opt-fallback-dual "dw.codec_arrow (8 @opt-hot)" "lib/dw/codec_arrow.aln")
       (ra run-opt-fallback-dual "dw.exec_join (15 @opt-hot)" "lib/dw/exec_join.aln")))
