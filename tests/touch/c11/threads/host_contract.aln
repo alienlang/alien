@@ -1,0 +1,70 @@
+;;; tests/touch/c11/threads/host_contract.aln -- What the iOS host's C API answers without a host, with an empty input, and to another
+;;; thread. AMUIKitHost.m relies on it: errors leave every out-parameter as it was, and the owner check comes before all others.
+
+(module threads.host_contract
+  (import touch_ffi_core :as fc)
+  (import touch_ios_ffi :as ios)
+  (import touch_abi :only (abi-size))
+  (export check-contract)
+
+  (extern-c load-code "am_ios_host_load_bytecode" ((h c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c register-aot "am_ios_host_register_aot" ((h c-ptr) (v c-ptr)) -> i32)
+  (extern-c tape-start "am_ios_host_tape_start" ((h c-ptr)) -> i32)
+  (extern-c tape-stop "am_ios_host_tape_stop" ((h c-ptr)) -> i32)
+  (extern-c tape-count "am_ios_host_tape_count" ((h c-ptr)) -> u32)
+  (extern-c read-effects "am_ios_host_read_effects" ((h c-ptr) (b c-ptr) (n c-ptr)) -> i32)
+  (extern-c dismiss "am_ios_host_send_dismiss_modal" ((h c-ptr) (ep u32) (depth u32) (ts u32)) -> i32)
+  (extern-c effect-result "am_ios_host_send_effect_result" ((h c-ptr) (id u32) (st i32) (ep u32) (b c-ptr) (n u32) (ts u32)) -> i32)
+  (extern-c native-event "am_ios_host_send_native_event"
+    ((h c-ptr) (id u32) (hd u32) (ep u32) (a i32) (c u32) (d i32) (b c-ptr) (n u32) (ts u32)) -> i32)
+  (extern-c apply-chunk "am_ios_host_apply_ambs_chunk" ((h c-ptr) (b c-ptr) (n u64) (reset c-ptr)) -> i32)
+  (extern-c varlist-init "am_ios_host_varlist_init" ((h c-ptr) (n u32) (height i32)) -> i32)
+  (extern-c varlist-height "am_ios_host_varlist_set_height_anchored"
+    ((h c-ptr) (i u32) (height i32) (anchor u32) (old i64) (vp i64) (delta c-ptr) (y c-ptr)) -> i32)
+  (extern-c varlist-window "am_ios_host_varlist_window" ((h c-ptr) (y i64) (vp i64) (over u32) (out c-ptr)) -> i32)
+  (extern-c reload-live "am_ios_host_hot_reload_live" ((h c-ptr) (b c-ptr) (n u64) (flags u32) (report c-ptr)) -> i32)
+  (extern-c view-epoch "am_ios_host_view_epoch" ((h c-ptr)) -> u32)
+  (extern-c destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
+  (extern-c off-owner "am_t_off_owner" ((h c-ptr)) -> i64)
+
+  ;; Fill the 8 words at p with 77, and see that none has changed.
+  (def- mark ((p int) (i i64)) -> int !ffi (if (= i 8) p (progn (ffi-write-i64 p (* 8 i) 77) (mark p (+ i 1)))))
+  (def- marked? ((p int) (i i64)) -> bool !ffi (or (= i 8) (and (= (ffi-read-i64 p (* 8 i)) 77) (marked? p (+ i 1)))))
+
+  ;; Without a host each call is AM_ERR_INVALID (-1), or 0 for a count. b has 4 zero bytes and out eight words of 77.
+  (def- no-host ((ck! (fn (i64 bool) i64 (!io !ffi))) (b int) (vt int) (out int)) -> i64 (!io !ffi)
+    (let ((bad (lambda ((rc i64)) -> bool (= rc -1))))
+      (funcall ck! 40 (and (bad (load-code 0 b 4)) (bad (register-aot 0 vt))))
+      (funcall ck! 41 (and (bad (tape-start 0)) (bad (tape-stop 0)) (= (tape-count 0) 0)))
+      (funcall ck! 42 (and (bad (read-effects 0 out (ffi-ptr-add out 8))) (marked? out 0) (= (view-epoch 0) 0)))
+      (funcall ck! 43 (and (bad (dismiss 0 0 0 0)) (bad (effect-result 0 1 0 0 b 1 0))))
+      (funcall ck! 44 (bad (native-event 0 1 1 0 0 0 0 b 1 0)))
+      (funcall ck! 45 (and (bad (apply-chunk 0 b 4 0)) (bad (varlist-init 0 4 16))))
+      (funcall ck! 46 (and (bad (varlist-height 0 0 1 0 0 0 out (ffi-ptr-add out 8))) (marked? out 0)))
+      (funcall ck! 54 (and (bad (varlist-window 0 0 16 0 out)) (marked? out 0) (bad (varlist-window 0 0 16 0 0))))
+      (destroy 0) 0))
+
+  ;; An empty input is AM_ERR_INVALID, a malformed one fails the same way with and without its optional out-parameter, and a call
+  ;; from another thread is AM_ERR_THREAD whatever else is wrong with it.
+  (def- live-host ((ck! (fn (i64 bool) i64 (!io !ffi))) (h int) (b int) (out int)) -> i64 (!io !ffi)
+    (funcall ck! 48 (and (= (load-code h 0 0) -1) (= (load-code h b 0) -1)))
+    (funcall ck! 49 (and (= (register-aot h 0) -1) (= (apply-chunk h 0 0 0) -1)))
+    (funcall ck! 50 (= (apply-chunk h b 0 0) -1))
+    (let ((first (off-owner h)))
+      (if (= first 0) nil (print-err (cat "off-owner call " (str first) " has the wrong answer")))
+      (funcall ck! 53 (= first 0)))
+    (fc/wr-u8! out 0 1)
+    (let ((rc (apply-chunk h b 4 out)))
+      (funcall ck! 51 (and (not (= rc 0)) (= (fc/rd-u8 out 0) 0) (= (apply-chunk h b 4 0) rc))))
+    (let ((rc (reload-live h b 4 0 out)))
+      (funcall ck! 52 (and (not (= rc 0)) (= (reload-live h b 4 0 0) rc)))))
+
+  ;; Run both; ck! reports a check by number and stops at a failure.
+  (def check-contract ((ck! (fn (i64 bool) i64 (!io !ffi)))) -> i64 (!io !ffi)
+    (let* ((b (fc/xalloc 4)) (vt (fc/xalloc (abi-size "AmAotVTable"))) (out (mark (fc/xalloc 64) 0)) (hm (ios/ios-make-host 0 0 1)))
+      (no-host ck! b vt out)
+      (live-host ck! (car hm) b out)
+      (ios/c-ios-destroy (car hm)) (ios/c-mock-free (cdr hm)) (fc/xfree out) (fc/xfree vt) (fc/xfree b)
+      (print "[PASS] UIKit host contract: no host, empty input and another thread")
+      0))
+)

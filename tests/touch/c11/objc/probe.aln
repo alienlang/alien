@@ -1,0 +1,120 @@
+;;; Shared checks and direct FFI calls to the compiled UIKit fragments, with a real reconciler host.
+
+(module objc.probe
+  (import objc.model :as m)
+  (import touch_abi :only (abi-size))
+  (import touch_ffi_core :as fc)
+  (import touch_ios_ffi :as ios)
+  (export ck! ask told? get flag yes? set! with bind-sheet ui-present bind-event bind-tap set-image burst photos set-label set-text set-traits set-config set-focus set-role mount unmount sync
+          map-reserve map-add map-erase map-next map-get list-of view node nodes-of new-vc commit! host-of free-host! drop-vc!)
+
+  (extern-c c-exit "_exit" ((code i32)) -> void)
+  (extern-c c-bind-sheet "bindSheetDismissal" ((pc c-ptr) (vc c-ptr) (ep u32) (i u32)) -> void)
+  (extern-c c-ui-present "am_test_present" ((vc c-ptr) (es c-ptr) (n u32) (ep u32)) -> i32)
+  (extern-c c-bind "am_test_bind" ((vc c-ptr) (n c-ptr) (ev u32) (hd u32)) -> i32)
+  (extern-c c-image "am_test_image" ((vc c-ptr) (n c-ptr) (x c-ptr) (p u32)) -> i32)
+  (extern-c c-burst "am_test_burst" ((n c-ptr)) -> i32)
+  (extern-c c-photos "photoAssetCache" () -> c-ptr)
+  (extern-c c-set-label "am_test_label" ((n c-ptr) (x c-ptr)) -> i32)
+  (extern-c c-set-text "am_test_text" ((n c-ptr) (x c-ptr)) -> i32)
+  (extern-c c-set-traits "am_test_traits" ((n c-ptr) (mask u32)) -> i32)
+  (extern-c c-set-config "am_test_config" ((vc c-ptr) (n c-ptr) (x c-ptr)) -> i32)
+  (extern-c c-set-role "am_test_role" ((n c-ptr) (bytes c-ptr) (len u32)) -> i32)
+  (extern-c c-focus "focusIfDesired" ((vc c-ptr) (n c-ptr) (direct bool)) -> void)
+  (extern-c c-mount "mountNativeHostedViewIfReady" ((vc c-ptr) (n c-ptr)) -> void)
+  (extern-c c-unmount "destroyNativeHostedView" ((vc c-ptr) (n c-ptr)) -> void)
+  (extern-c c-sync "syncAccessibility" ((n c-ptr)) -> void)
+  (extern-c c-map-reserve "node_map_reserve_insert" ((t c-ptr)) -> bool)
+  (extern-c c-map-add "node_map_add" ((t c-ptr) (key u32) (v c-ptr)) -> void)
+  (extern-c c-map-erase "node_map_erase" ((t c-ptr) (key u32)) -> void)
+  (extern-c c-map-next "node_map_next" ((t c-ptr) (at c-ptr)) -> c-ptr)
+  (extern-c c-map-get "node_map_get" ((t c-ptr) (key u32)) -> c-ptr)
+
+  ;; calloc for the shipped Objective-C, which finds no memory while slot 19 is set.
+  (def- maybe-calloc ((n int) (size int)) -> int !ffi (if (= (fc/c-slot-get 19) 1) 0 (fc/c-calloc n size)))
+  (export-c "am_test_calloc" maybe-calloc ((n u64) (size u64)) -> c-ptr)
+
+  ;; Report check `id` and exit with it unless `ok`.
+  (def ck! ((id i64) (ok bool)) -> i64 (!io !ffi)
+    (if ok 0 (progn (print-err (cat "UIKIT HOST FAIL " (str id))) (c-exit id) 1)))
+
+  ;; Messages with no argument, one, or up to four; `told?` reads the low byte of a BOOL answer.
+  (def get ((p int) (n str)) -> int !ffi (m/send p n 0 0 0 0))
+  (def flag ((p int) (n str)) -> i64 !ffi (fxand (int (mod (get p n) 256)) 255))
+  (def yes? ((p int) (n str)) -> bool !ffi (not (= (mod (get p n) 256) 0)))
+  (def set! ((p int) (n str) (v int)) -> i64 !ffi (m/send p n v 0 0 0) 0)
+  (def ask ((p int) (n str) (a int) (b int) (c int) (d int)) -> int !ffi (m/send p n a b c d))
+  (def told? ((p int) (n str) (a int) (b int) (c int) (d int)) -> bool !ffi (not (= (mod (m/send p n a b c d) 256) 0)))
+  ;; Set strong property setter n of p to the new object v, which p then owns alone.
+  (def with ((p int) (n str) (v int)) -> int !ffi (m/send p n v 0 0 0) (m/release! v) v)
+
+  ;; Cross the ObjC/C ABI with typed arguments and keep the test interface in Alien.
+  (def ui-present ((vc int) (es int) (n i64) (ep i64)) -> i64 !ffi (c-ui-present vc es n ep))
+  (def bind-event ((vc int) (n int) (ev i64) (hd i64)) -> i64 !ffi (c-bind vc n ev hd))
+  (def bind-tap ((n int) (hd i64)) -> i64 !ffi (bind-event 0 n 2 hd))
+  ;; Write image property `prop` (102 asset, 106 URI, 107 placeholder) of image node n.
+  (def set-image ((vc int) (n int) (prop i64) (x str)) -> i64 !ffi (c-image vc n (m/text x) prop))
+  (def burst ((n int)) -> i64 !ffi (c-burst n))
+  (def photos () -> int !ffi (c-photos))
+  (def set-label ((n int) (x int)) -> i64 !ffi (c-set-label n x))
+  (def set-text ((n int) (x int)) -> i64 !ffi (c-set-text n x))
+  (def set-traits ((n int) (mask i64)) -> i64 !ffi (c-set-traits n mask))
+  (def set-config ((vc int) (n int) (x int)) -> i64 !ffi (c-set-config vc n x))
+  (def set-role ((n int) (bytes int) (len i64)) -> i64 !ffi (c-set-role n bytes len))
+  (def map-reserve ((t int)) -> bool !ffi (c-map-reserve t))
+  (def map-next ((t int) (at int)) -> int !ffi (c-map-next t at))
+  (def map-get ((t int) (key i64)) -> int !ffi (c-map-get t key))
+
+  ;; Keep the harness's scalar result convention for void setters.
+  (def bind-sheet ((pc int) (vc int) (ep i64) (i i64)) -> i64 !ffi (c-bind-sheet pc vc ep i) 0)
+  (def set-focus ((vc int) (n int) (direct i64)) -> i64 !ffi (c-focus vc n (not (= direct 0))) 0)
+  (def mount ((vc int) (n int)) -> i64 !ffi (c-mount vc n) 0)
+  (def unmount ((vc int) (n int)) -> i64 !ffi (c-unmount vc n) 0)
+  (def sync ((n int)) -> i64 !ffi (c-sync n) 0)
+  (def map-add ((t int) (key i64) (v int)) -> i64 !ffi (c-map-add t key v) 0)
+  (def map-erase ((t int) (key i64)) -> i64 !ffi (c-map-erase t key) 0)
+
+  ;; A new array, a new view of class k, and a new node of AmViewKind k over a view of class c. The node owns its view.
+  (def list-of () -> int !ffi (m/new-obj "NSMutableArray"))
+  (def view ((k str) (attached bool)) -> int !ffi
+    (let ((v (m/new-obj k))) (if attached (m/put! v "attached" 1) 0) (m/put! v "enabled" 1) v))
+  (def node ((k i64) (c str)) -> int !ffi
+    (let ((n (m/new-obj "AMUIKitNode"))) (set! n "setKind:" k) (with n "setView:" (view c nil)) (with n "setChildren:" (list-of)) n))
+
+  ;; Put nodes 1..n, each over a plain view, in the controller's node map.
+  (def nodes-of ((vc int) (i i64) (n i64)) -> i64 (!io !ffi)
+    (if (> i n) 0
+      (let ((d (node 0 "UIView")) (t (m/ivar vc "_nodes")))
+        (set! d "setNodeId:" i)
+        (fc/require! (map-reserve t) "UIKit node map") (map-add t i d) (m/release! d)
+        (nodes-of vc (+ i 1) n))))
+
+  ;; A controller of class c for reconciler host h, in a window, with empty presentation stacks and four nodes.
+  (def new-vc ((c str) (h int)) -> int (!io !ffi)
+    (let* ((vc (m/new-obj c)) (v (view "UIView" t)))
+      (set! vc "setAlienHost:" h)
+      (m/link! vc "view" v) (m/link! vc "viewIfLoaded" v) (m/release! v)
+      (with vc "setModalViews:" (list-of)) (with vc "setPresentedSheets:" (list-of))
+      (nodes-of vc 1 4)
+      vc))
+  ;; Release a controller but keep the reconciler host, which its dealloc would destroy.
+  (def drop-vc! ((vc int)) -> i64 !ffi (set! vc "setAlienHost:" 0) (m/release! vc))
+
+  ;; Commit a frame in reconciler host h that presents `depth` screens. `epoch` starts a new view epoch, and 0 only adds a frame.
+  (def commit! ((h int) (epoch i64) (depth i64)) -> i64 (!io !ffi)
+    (let* ((w (fc/xalloc (abi-size "AmPw"))) (b (fc/xalloc 1024)) (new (> epoch 0)))
+      (fc/c-am-pw-begin w b 1024 0)
+      (if new (progn (fc/c-am-pw-create w 1 1) (fc/c-am-pw-create w 2 1) (fc/c-am-pw-create w 3 1) (fc/c-am-pw-set-root w 1)) 0)
+      (fc/c-am-pw-present-begin w depth 0)
+      (entries w 0 depth)
+      (let ((rc (ios/ios-apply-pw h w (if new 1 0) (if new epoch (ios/c-ios-ve h)) (if new 1 (+ (ios/c-ios-fseq h) 1)))))
+        (fc/xfree b) (fc/xfree w)
+        (fc/require! (= rc 0) (cat "UIKit commit: " (str rc))))
+      0))
+  (def- entries ((w int) (i i64) (n i64)) -> i64 !ffi
+    (if (= i n) 0 (progn (fc/c-am-pw-present-entry w (+ 700 i) (+ 2 i) 1 0 0) (entries w (+ i 1) n))))
+  ;; A reconciler host at `epoch` with two screens, on the mock backend.
+  (def host-of ((epoch i64)) -> (pair int int) (!io !ffi)
+    (let ((hm (ios/ios-make-host 2 63 1))) (commit! (car hm) epoch 2) hm))
+  (def free-host! ((hm (pair int int))) -> i64 !ffi (ios/c-ios-destroy (car hm)) (ios/c-mock-free (cdr hm)))
+)

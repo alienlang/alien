@@ -1,0 +1,67 @@
+;;; Faults in iOS tree publication: the reconciler leaf, and the C that still surrounds it.
+(module uikit.publish_faults
+  (export publish-leaf-faults publish-host-faults mock-faults engine-faults)
+
+  ;; (description, exact failing check, leaf, original text, faulty text), replayed on publish_cases.als. Its oracle is the
+  ;; C the leaves replaced, so a fault shows as a difference in a tree, in the arrays a side would free, or in a plan.
+  (def publish-leaf-faults () -> (list (vec str))
+    (list
+      (vec "index half full" "181" "am_ios_s_reserve_plan" "(<= need (shr cap 1))" "(< need (shr cap 1))")
+      (vec "index growth" "181" "am_ios_s_reserve_plan" "(* need 2) 16 2147483648 8" "need 16 2147483648 8")
+      (vec "children already owned" "182" "am_ios_s_reserve_plan" "(and (= owns 1) (<= n cap))" "(<= n cap)")
+      (vec "borrowed children with room" "182" "am_ios_s_reserve_plan" "(if (<= n cap) (return (+ cap 4294967296)))" "(if (<= n cap) (return 0))")
+      (vec "children cap" "182" "am_ios_s_reserve_plan" "cap n 4 65536 4" "cap n 4 65537 4")
+      (vec "deferred opcodes" "183" "am_ios_s_pass2_op" "(and (>= k 13) (<= k 15))" "(and (>= k 13) (<= k 14))")
+      (vec "field property boundary" "183" "am_ios_s_pass2_op" "(> next (ptr-load-u32 n 11))" "(>= next (ptr-load-u32 n 11))")
+      (vec "property slot guard" "183" "am_ios_s_pass2_op" "(> a (ptr-load-u32 cand 22))" "(> a (+ (ptr-load-u32 cand 22) 1))")
+      (vec "scroll bind boundary" "184" "am_ios_s_pass2_op" "(>= next (ptr-load-u32 n 11))" "(> next (ptr-load-u32 n 11))")
+      (vec "bind incarnation" "184" "am_ios_s_pass2_op" "(ptr-put-i64! meta 1 (call-leaf ios_w64 n 42))" "(ptr-put-i64! meta 1 0)")
+      (vec "lazy scroll generation" "184" "am_ios_s_pass2_op" "(ptr-put-i64! meta 2 (if (= lazy 1) (ptr-load-u32 n 40) 0))" "(ptr-put-i64! meta 2 (ptr-load-u32 n 40))")
+      (vec "bind jump sequence" "184" "am_ios_s_pass2_op" "(ptr-put-i64! meta 3 (if (= lazy 1) (ptr-load-u32 n 41) (ptr-load-u32 n 13)))" "(ptr-put-i64! meta 3 (ptr-load-u32 n 41))")
+      (vec "dense discard" "185" "ios_discard" "(>= cnt (shr cap 2))" "(>= cnt (shr cap 1))")
+      (vec "field claim check" "185" "ios_discard" "(= (call-leaf ios_idx tr 8 0 (ptr-load-u32 n 5) 0) id)" "(= 1 1)")
+      (vec "discard clears the root" "185" "ios_discard" "(ptr-put-u32! tr 22 0) (ptr-put-u32! tr 7 0) (ptr-put-u32! tr 24 0)" "(ptr-put-u32! tr 22 0) (ptr-put-u32! tr 7 0)")
+      (vec "index count on erase" "185" "ios_idx" "(bit-and (- (ptr-load-u32 tr (+ w 3)) 1) 4294967295)" "(ptr-load-u32 tr (+ w 3))")
+      (vec "erased child array" "186" "ios_erase" "(return kids)" "(return 0)")
+      (vec "replaced child array" "186" "ios_publish" "(set! retire (bit-and (shr (ptr-load-u32 n 18) 8) 255))" "(set! retire 0)")
+      (vec "erased field claim" "187" "ios_erase" "(if (= kind 6) (set! ign (call-leaf ios_idx tr 8 2 (ptr-load-u32 n 5) 0)))\n      (if (= kind 9)" "(if (= kind 7) (set! ign (call-leaf ios_idx tr 8 2 (ptr-load-u32 n 5) 0)))\n      (if (= kind 9)")
+      (vec "new field claim" "187" "ios_publish" "(if (= kind 6) (set! ign (call-leaf ios_idx live 8 1" "(if (= kind 7) (set! ign (call-leaf ios_idx live 8 1")
+      (vec "new list claim" "187" "ios_publish" "(if (= kind 9) (set! ign (call-leaf ios_idx live 12 1" "(if (= kind 8) (set! ign (call-leaf ios_idx live 12 1")
+      (vec "published roots" "187" "ios_publish" "(while (<= i 33)" "(while (< i 33)")
+      (vec "published node marks" "187" "ios_publish" "(set! ign (call-leaf ios_commit d))" "(set! ign 0)")
+      (vec "whole tree swap" "188" "am_ios_s_tree_publish" "(while (< i 40)" "(while (< i 39)")
+      ))
+
+  ;; (contract, source file, expected fragment, planted fragment, exact failing check) in the C that remains around publication,
+  ;; replayed on the compiled host by host_replay.aln. A reserve fault that makes an index too small hangs the host
+  ;; instead of failing it, so the leaf cases carry those bounds.
+  (def publish-host-faults () -> (list (vec str))
+    (list
+      (vec "bind provenance order" "am_ios_reconciler.c" "(uint64_t)a[4], (uint32_t)a[5], (uint32_t)a[6])" "(uint64_t)a[4], (uint32_t)a[6], (uint32_t)a[5])" "203")
+      (vec "freed arrays" "am_ios_reconciler.c" "    free(old);\n    return 0;" "    return 0;" "206")
+      ))
+
+  ;; The same for the callbacks of lib/touch/host_mods/ios_mock_ffi.aln, which the probe is compiled with again for each fault.
+  (def mock-faults () -> (list (vec str))
+    (list
+      (vec "insert index" "ios_mock_ffi.aln" "(mk/mock-insert m parent id i)" "(mk/mock-insert m parent id (+ i 1))" "101")
+      (vec "tap event" "ios_mock_ffi.aln" "(mk/mock-bind m id (p/AM-EV-TAP)" "(mk/mock-bind m id (p/AM-EV-SCROLL)" "102")
+      (vec "measure bounds" "ios_mock_ffi.aln" "size max-w (fxand max-lines 65535)" "size (fxand max-lines 65535) max-w" "103")
+      (vec "move is not remove" "ios_mock_ffi.aln" "(mk/mock-move m parent id to)" "(mk/mock-remove m parent id)" "104")
+      (vec "string length" "ios_mock_ffi.aln" "(mk/mock-set-str m id prop (bytes-at s z))" "(mk/mock-set-str m id prop (bytes-at s (- z 1)))" "105")
+      (vec "frame order" "ios_mock_ffi.aln" "(mk/make-mockframe x y w h)" "(mk/make-mockframe y x w h)" "106")))
+
+  ;; (description, probe part, original text, faulty text, exact failing check) in the host engine of am_ios_leaf_s.aln. They need a real
+  ;; host, because ios_engine_cases.aln answers the engine's requests itself.
+  (def engine-faults () -> (list (vec str))
+    (list
+      (vec "publish mode" "publication" "(call-leaf am_ios_s_tree_publish w st 1)" "(call-leaf am_ios_s_tree_publish w st 0)" "201")
+      (vec "discard after publish" "publication" "(return (call-leaf ios_end f 0 58))))\n    (if (or (= pc 81)" "(return (call-leaf ios_end f 0 31))))\n    (if (or (= pc 81)" "206")
+      (vec "parked arrays freed" "publication" "(set! i (+ i 1)) (ptr-put-i64! f 12 i)\n        (if (!= (bit-and (ptr-load-u32 n 18) 65280) 0)"
+        "(set! i (+ i 1)) (ptr-put-i64! f 12 i)\n        (if (= i 0)" "206")
+      (vec "deferred ops refused" "publication" "(if (!= plan 0) (return (if (> plan 0) 0 -1)))" "(if (!= plan 0) (return -1))" "201")
+      (vec "rejected patch keeps its stage" "publication" "(if (< v 0) (return (call-leaf ios_end f (if (= pc 50) -7 v) 58)))"
+        "(if (< v 0) (return (call-leaf ios_end f (if (= pc 50) -7 v) 31)))" "208")
+      (vec "deferred text before its revision" "publication" "(return (call-leaf ios_view f 8 id 13 (call-leaf ios_i32 n 14) 0 0))" "(return (call-leaf ios_go f 65))" "202")
+      (vec "events name the first frame" "events" "(bit-or (ptr-load-u32 w 80) (shl seq 32)) (ptr-load-u32 w 81) 1)" "(bit-or (ptr-load-u32 w 80) (shl seq 32)) 1 1)" "80")))
+)

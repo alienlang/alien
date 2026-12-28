@@ -1,0 +1,145 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/unit/test_ios_uikit_pure.aln -- iOS UIKit checks without a C compiler.
+;;; 1. The shared modules an iOS screen depends on: protocol ids, springs, detents, layout and reconcile patches.
+;;; 2. The shipped leaves ext/touch/ios/am_uikit_leaf_s.aln and lib/touch/am_ios_leaf_s.aln: build/alien links them
+;;;    with ios_uikit_cases.als and uikit/{publish,edge,grid}_cases.als into one executable, which exits with the id of the first
+;;;    failed check.
+;;; `--mutants` replays the prior faults against the production paths.
+
+(import touch.anim :as a)
+(import touch.codec :as c)
+(import touch.layout :as lay)
+(import touch.primitives :as g)
+(import touch.proto_ids :as p)
+(import touch.reconcile :as rec)
+(import touch.ui :as ui)
+(import result :as res)
+(import uikit.host_objc :as objc)
+(import uikit.host_replay :as host)
+(import uikit.leaf_replay :as leaf)
+(import uikit.source_replay :as source)
+
+;; Stop with `label` unless `ok` holds.
+(def- check ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "ios uikit: " label))))
+
+;; True when two finite numbers differ by at most 1e-9.
+(def- near ((x f64) (y f64)) -> bool
+  (let ((d (f64- x y))) (and (f64< d 0.000000001) (f64> d -0.000000001))))
+
+;; UIKit gestures need the UI profile, and event 10 stays a hole in every profile.
+(def- check-protocol () -> i64
+  (let ((ui (p/AM-PROFILE-UI-V1)) (old (p/AM-PROFILE-LEGACY-V1)))
+    (check (and (p/am-profile-event-bindable-p ui (p/AM-VIEW-BOX) (p/AM-EV-PAN))
+                (not (p/am-profile-event-bindable-p old (p/AM-VIEW-BOX) (p/AM-EV-PAN)))
+                (not (p/am-profile-event-admitted-p ui 10)))
+           "gesture admission")
+    (check (and (p/am-profile-view-admitted-p ui (p/AM-VIEW-NATIVE)) (not (p/am-profile-view-admitted-p old (p/AM-VIEW-NATIVE))))
+           "native views need the UI profile")
+    (check (and (= (p/am-prop-i32-default (p/AM-PROP-SCALE-Q8)) 256) (= (p/am-prop-i32-default (p/AM-PROP-FONT-SIZE-Q4)) 224)
+                (= (p/am-prop-i32-default (p/AM-PROP-OPACITY-Q8)) 255))
+           "property defaults")
+    (check (and (= (lay/pres-root-h-q4 ui (p/AM-PRES-SHEET) 13504) (- 13504 (p/AM-SHEET-TOP-MARGIN-Q4)))
+                (= (lay/pres-root-h-q4 ui (p/AM-PRES-NAV) 13504) 13504)
+                (= (lay/pres-root-h-q4 ui (p/AM-PRES-SHEET) 1) 0))
+           "sheet root height")))
+
+;; Detents at 48 (large) and 422 (medium) points: a slow release snaps to the nearest, a fling to the projected one.
+(def- check-motion () -> i64
+  (let* ((stops (vec 48.0 422.0 844.0))
+         (up (a/snap-detent 400.0 -1500.0 (a/DECEL-NORMAL) stops))
+         (st (a/spring-step (a/spring-start 0.0 0.0 100.0) (a/spring-snappy) 8333))
+         (re (a/spring-retarget st 0.0))
+         (mid (a/hero-eval (a/make-herorect 0.0 0.0 100.0 50.0 0.0 1.0) (a/make-herorect 20.0 40.0 200.0 100.0 16.0 0.5) 0.5)))
+    (check (and (= (a/pick-detent 400.0 0.0 (a/DECEL-NORMAL) stops) 1) (= (a/pick-detent 700.0 900.0 (a/DECEL-NORMAL) stops) 2))
+           "detent choice")
+    (check (and (= (a/detentsnap-index up) 0) (near (a/springstate-vel (a/detentsnap-spring up)) -1500.0)) "a fling keeps its velocity")
+    (check (and (f64> (a/springstate-pos st) 0.0) (near (a/springstate-pos re) (a/springstate-pos st))
+                (near (a/springstate-vel re) (a/springstate-vel st)) (near (a/springstate-target re) 0.0))
+           "an interrupted push reverses from where it is")
+    (check (and (near (a/herorect-x mid) 10.0) (near (a/herorect-w mid) 150.0) (near (a/herorect-radius mid) 8.0)) "hero midpoint")
+    (check (and (= (g/state-kind (g/sheet-step 0 'release 6000 30000 10000 0 1600 400 t)) 3)
+                (= (g/state-kind (g/sheet-step 0 'release 5000 30000 10000 3800 1600 400 t)) 0))
+           "the keyboard blocks sheet dismissal")))
+
+;; Fixed-size style in Q4 points.
+(def- sized ((w i64) (h i64)) -> ui/Style (ui/style-with-size (ui/default-style) w h))
+
+;; Lay out a screen in a 390 x 844 point viewport at 3x under the UI profile.
+(def- place ((root ui/VNode)) -> lay/LayoutNode
+  (match (lay/layout-tree root 6240 13504
+           (lay/make-layoutctx 48 nil lay/default-measure-text (res/None) nil nil (p/AM-PROFILE-UI-V1)))
+    ((res/Ok n) n)
+    ((res/Err e) (error (cat "ios uikit: layout " (str e))))))
+
+;; Reconcile a main root and presented screens against `prev` at view epoch 1.
+(def- commit ((prev rec/TreeSnapshot) (root lay/LayoutNode) (screens (list (tuple i64 lay/LayoutNode i64 str))) (reset bool))
+  -> rec/ReconcileOutput
+  (match (rec/reconcile-trees-profile (p/AM-PROFILE-UI-V1) prev (res/Some root) screens reset 1 1 nil)
+    ((res/Ok o) o)
+    ((res/Err e) (error (cat "ios uikit: reconcile " (str e))))))
+
+;; Short names of the patch operations, in order.
+(def- op-names ((ops (list c/BpOp)) (acc (list str))) -> str
+  (if (null ops) (string-join (reverse acc) " ")
+    (op-names (cdr ops)
+      (cons (match (car ops)
+              ((c/BpCreate _ _) "create") ((c/BpSetRoot _) "root")
+              ((c/BpPresentStack es) (cat "present" (str (len es))))
+              ((c/BpRemoveChild _ _) "remove") ((c/BpDestroy _) "destroy")
+              ((c/BpMoveChild _ _ i) (cat "move" (str i))) ((c/BpInsertChild _ _ i) (cat "insert" (str i)))
+              ((c/BpSetPropI32 _ q _) (cat "i32:" (str q))) ((c/BpSetPropStr _ q _) (cat "str:" (str q)))
+              ((c/BpSetFrame _ _ _ _ _) "frame") (_ "other"))
+            acc))))
+
+;; Operations of one reconcile result.
+(def- ops-of ((o rec/ReconcileOutput)) -> str
+  (op-names (c/ambppacket-ops (rec/reconcileoutput-packet o)) nil))
+
+;; A tab bar of three buttons, in the given order.
+(def- tabs ((keys (list i64)) (acc (list ui/VNode))) -> ui/VNode
+  (if (null keys) (ui/v-hstack 9 (sized 6240 800) (reverse acc))
+    (tabs (cdr keys) (cons (ui/v-button (car keys) (sized 2080 800) "Tab" (car keys)) acc))))
+
+;; A screen patches as UIKit needs it: a mount, a silent repeat, one move for a reorder, a push and a pop.
+(def- check-patches () -> i64
+  (let* ((screen (lambda ((keys (list i64))) -> lay/LayoutNode
+                   (place (ui/v-vstack 1 (ui/default-style)
+                            (list (ui/v-box 2 (ui/style-with-flex (ui/default-style) 1 1 0) nil) (tabs keys nil))))))
+         (first (screen '(11 12 13)))
+         (kids (lay/layoutnode-children first))
+         (bar (lay/layoutnode-frame (cadr kids)))
+         (o1 (commit (rec/empty-tree-snapshot) first nil t))
+         (s1 (rec/reconcileoutput-snapshot o1))
+         (moved (commit s1 (screen '(13 11 12)) nil nil))
+         (sheet (place (ui/v-text 21 (sized 1600 320) "Hi")))
+         (o2 (commit s1 first (list (vec 7 sheet (p/AM-PRES-SHEET) "Info")) nil))
+         (o3 (commit (rec/reconcileoutput-snapshot o2) first nil nil)))
+    (check (and (= (lay/frame-y-q4 bar) 12704) (= (lay/frame-w-q4 bar) 6240) (= (lay/frame-h-q4 (lay/layoutnode-frame (car kids))) 12704))
+           "the tab bar sits below flexible content")
+    (check (and (rec/reconcileoutput-used-full-reset o1) (= (string-find (ops-of o1) "create create" 0) 0))
+           "first mount creates every view")
+    (check (equal (ops-of (commit s1 first nil nil)) "") "an unchanged screen sends nothing")
+    (check (equal (ops-of moved) "move0 frame frame frame") (cat "tab reorder: " (ops-of moved)))
+    (check (equal (ops-of o2) "create present1 str:100 frame") (cat "sheet push: " (ops-of o2)))
+    (check (equal (ops-of o3) "present0 destroy") (cat "sheet pop: " (ops-of o3)))))
+
+;; Run the shared contracts and leaf ABI gates; --mutants adds the historical fault corpus.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (mutate (equal args (list "--mutants"))))
+    (cond
+      ((equal args (list "--qemu-aarch64")) (leaf/run-aarch64))
+      ;; For the native probe: the same leaf cases as an object.
+      ((and (= (len args) 3) (equal (car args) "--cases-object")) (leaf/hosted-object (cadr args) (car (cddr args))))
+      ;; run_ios_uikit_native.aln supplies the compiler and the objects of ios_uikit_boundary.aln.
+      ((and (> (len args) 3) (equal (car args) "--host-faults")) (host/run-host (cadr args) (car (cddr args)) (cdr (cddr args))))
+      ;; It also passes those of ios_host_objc.aln, for the shipped Objective-C.
+      ((and (> (len args) 3) (equal (car args) "--objc")) (objc/run-objc (cadr args) (car (cddr args)) (cdr (cddr args))))
+      (t
+        (check (or (null args) mutate) "usage: test_ios_uikit_pure.aln [--mutants | --qemu-aarch64 | --cases-object TARGET OUT.o | --host-faults CC TARGET INPUT... | --objc MODE CC INPUT...]")
+        (check-protocol)
+        (check-motion)
+        (check-patches)
+        (if (and (= (source/run-source) 0) (= (leaf/run-leaves mutate) 0))
+          (progn (print "TOUCH_IOS_UIKIT_PURE_OK") 0)
+          1)))))

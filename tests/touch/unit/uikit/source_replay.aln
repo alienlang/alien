@@ -1,0 +1,68 @@
+;;; Compare the parts of the iOS host that need UIKit with their contracts, on machines without it. Nothing here runs the host.
+(module uikit.source_replay
+  (import uikit.host_pins :as pins)
+  (import uikit.source_contracts :as c)
+  (export run-source)
+
+  ;; Read each shipped source once.
+  (def- read-sources ((names (list str)) (m (map str str))) -> (map str str) !fs-ro
+    (if (null names) m
+      (let ((name (car names)))
+        (read-sources (cdr names) (map-put m name (read-file (cat (if (equal name "app_scene.aln") "ext/touch/ios/sdk/" "ext/touch/ios/") name)))))))
+
+  (def- space? ((b i64)) -> bool (or (= b 32) (= b 10)))
+  (def- word? ((b i64)) -> bool (or (= b 95) (and (>= b 48) (<= b 57)) (and (>= b 97) (<= b 122)) (and (>= b 65) (<= b 90))))
+  ;; Index just past the identifier, or the white space, at i.
+  (def- past-word ((t0 str) (i i64)) -> i64 (if (and (< i (len t0)) (word? (byte t0 i))) (past-word t0 (+ i 1)) i))
+  (def- past-space ((t0 str) (i i64)) -> i64 (if (and (< i (len t0)) (space? (byte t0 i))) (past-space t0 (+ i 1)) i))
+
+  ;; A name that a local can have, which leaves out constants such as NO.
+  (def- local? ((id str)) -> bool (and (> (len id) 0) (>= (byte id 0) 97) (not (equal id "nil")) (not (equal id "self"))))
+  ;; True when another $name stands for id already.
+  (def- taken? ((names (map str str)) (keys (list str)) (id str)) -> bool
+    (and (not (null keys)) (or (equal (map-get-or names (car keys) "") id) (taken? names (cdr keys) id))))
+  ;; Match pattern p from j on against text t0 at i. Returns the end and the identifiers that each $name now stands for, or nil.
+  (def- match-at ((t0 str) (i i64) (p str) (j i64) (names (map str str))) -> (? (pair i64 (map str str)))
+    (cond ((= j (len p)) (cons i names))
+          ((= i (len t0)) nil)
+          ((= (byte p j) 36)
+           (let* ((k (past-word p (+ j 1))) (key (sub p (+ j 1) k)) (e (past-word t0 i)) (id (sub t0 i e)) (known (map-get-or names key "")))
+             (if (or (= e i) (and (> i 0) (word? (byte t0 (- i 1)))) (not (local? id)) (if (equal known "") (taken? names (map-keys names) id) (not (equal known id)))) nil
+               (match-at t0 e p k (map-put names key id)))))
+          ((space? (byte p j)) (if (space? (byte t0 i)) (match-at t0 (past-space t0 i) p (past-space p j) names) nil))
+          ((= (byte p j) (byte t0 i)) (match-at t0 (+ i 1) p (+ j 1) names))
+          (t nil)))
+  ;; The first match at or after i.
+  (def- find-match ((t0 str) (i i64) (p str) (names (map str str))) -> (? (pair i64 (map str str)))
+    (if (>= i (len t0)) nil
+      (let ((m (match-at t0 i p 0 names))) (if (null m) (find-match t0 (+ i 1) p names) m))))
+  ;; True when text t0 has the fragments of row from k on, one after the other.
+  (def- holds ((t0 str) (i i64) (row (vec str)) (k i64) (names (map str str))) -> bool
+    (or (= k (len row))
+        (let ((m (find-match t0 i (at row k) names))) (and (not (null m)) (holds t0 (car m) row (+ k 1) (cdr m))))))
+
+  ;; The function that starts with `head`, up to its closing brace in the first column, or the whole text without a head.
+  (def- scope ((t0 str) (head str)) -> str
+    (if (equal head "") t0
+      (let* ((a (string-find t0 head 0)) (b (if (< a 0) -1 (string-find t0 "\n}\n" a)))) (if (< b 0) "" (sub t0 a b)))))
+  (def- check-rows ((rows (list (vec str))) (src (map str str)) (n i64)) -> i64
+    (if (null rows) n
+      (let ((row (car rows)))
+        (if (holds (scope (map-get-or src (at row 1) "") (at row 2)) 0 row 3 (map)) nil (error (cat "UIKit source contract: " (at row 1) ": " (at row 0))))
+        (check-rows (cdr rows) src (+ n 1)))))
+
+  ;; A renamed local and other white space still match; another order, a mixed-up name or a missing statement don't.
+  (def- self-test () -> i64
+    (let ((row (vec "" "" "" "int $bom = f($z);" "g($z - $bom)")) (ok (lambda ((t0 str) (row (vec str))) -> bool (holds t0 0 row 3 (map)))))
+      (if (and (ok "int bom = f(z); g(z - bom)" row) (ok "int has_bom =\n  f(n); x(); g(n - has_bom)" row) (not (ok "int bom = f(z); g(bom - z)" row))
+               (not (ok "int bom = f(z); g(z - NO)" row)) (not (ok "int z = f(z); g(z - z)" row)) (not (ok "g(z - bom); int bom = f(z);" row)) (not (ok "int bom = f(z);" row)))
+        0 (error "UIKit source contracts: the matcher is wrong"))))
+
+  ;; Run all source checks.
+  (def run-source () -> i64 (!fs-ro !io)
+    (let ((src (read-sources (list "AMUIKitHost.m" "AMUIKitHostPresent.h" "AMUIKitHostChrome.h" "AMUIKitHostAnim.h" "am_ios_reconciler.c" "am_uikit_leaf_s.aln" "app_scene.aln") (map))))
+      (self-test)
+      (pins/check-host-pins src)
+      (print (cat "[PASS] UIKit source text: chrome roles, symbol names and " (str (check-rows (c/source-contracts) src 0)) " contracts of code that needs UIKit"))
+      0))
+)

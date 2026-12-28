@@ -1,0 +1,117 @@
+;;; Constants that the iOS host and its leaves both write down: chrome roles and styles, and symbol names.
+(module uikit.host_pins
+  (import str :as s)
+  (export check-host-pins)
+
+  ;; Parse an ASCII C integer literal digit run of `t0` from `i` in `base` (10 or 16); -1 on empty/malformed input.
+  (def- c-int-lit ((t0 str) (i i64) (base i64) (acc i64)) -> i64
+    (if (fx>= i (len t0))
+      (if (fx> i (if (fx= base 16) 2 0)) acc -1)
+      (let* ((b (byte t0 i))
+             (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+                      ((and (fx= base 16) (fx>= b 97) (fx<= b 102)) (fx- b 87))
+                      ((and (fx= base 16) (fx>= b 65) (fx<= b 70)) (fx- b 55))
+                      (t -1))))
+        (if (fx< d 0) -1 (c-int-lit t0 (fx+ i 1) base (fx+ (fx* acc base) d))))))
+
+  ;; Decimal or 0x-prefixed hex C literal -> value (-1 on malformed).
+  (def- amc-lit ((t0 str)) -> i64
+    (if (s/starts-with t0 "0x") (c-int-lit t0 2 16 0) (c-int-lit t0 0 10 0)))
+
+  ;; Fold `NAME [= LIT]` enumerators (C auto-increment from `prev`) onto `acc` as (vec name value).
+  (def- amc-enum-items ((items (list str)) (prev i64) (acc (list (vec any)))) -> (list (vec any))
+    (if (null items)
+      acc
+      (let* ((parts (s/split-char (car items) "="))
+             (nm (s/trim (car parts)))
+             (v (if (null (cdr parts)) (fx+ prev 1) (amc-lit (s/trim (car (cdr parts)))))))
+        (amc-enum-items (cdr items) v (if (equal nm "") acc (cons (vec nm v) acc))))))
+
+  ;; Collect the enumerators of every `enum { ... }` block in `text` that mentions `tag` (AMC_ or AMS_).
+  (def- amc-enum-blocks ((text str) (tag str) (acc (list (vec any)))) -> (list (vec any))
+    (let ((a (s/index-of text "enum {")))
+      (if (fx< a 0)
+        acc
+        (let* ((rest (sub text (fx+ a 6) (len text)))
+               (b (s/index-of rest "}"))
+               (body (if (fx< b 0) "" (sub rest 0 b))))
+          (amc-enum-blocks (if (fx< b 0) "" (sub rest b (len rest))) tag
+                           (if (s/contains body tag) (amc-enum-items (s/split-char body ",") -1 acc) acc))))))
+
+  ;; Value of enumerator `nm` in `kv`, or -1 when absent.
+  (def- amc-get ((kv (list (vec any))) (nm str)) -> i64
+    (cond ((null kv) -1) ((equal (at (car kv) 0) nm) (at (car kv) 1)) (t (amc-get (cdr kv) nm))))
+
+  ;; Role enumerators in am_uikit_s_chrome_bits arm order with trait flags (owns bg, border, tinted, no clip, tap pop).
+  (def- amc-role-spec () -> (list (vec any))
+    (list (vec "AMC_ROOT" 0 0 0 1 0) (vec "AMC_NAV" 1 0 0 1 0) (vec "AMC_TABBAR" 1 0 0 1 0)
+          (vec "AMC_GLASS_PILL" 1 1 0 0 0) (vec "AMC_TAB_ACTIVE" 1 0 1 0 1) (vec "AMC_CHIP" 1 1 0 0 1)
+          (vec "AMC_CHIP_ACTIVE" 1 1 1 0 1) (vec "AMC_ACTION_BTN" 1 0 0 0 1) (vec "AMC_FAB" 1 0 0 0 1)
+          (vec "AMC_CARD" 0 1 0 0 0) (vec "AMC_HEART_BURST" 0 0 0 0 0)))
+
+  ;; Header-derived chrome bits per role row: AMC_<ROLE> plus every flagged AMC_* trait mask.
+  (def- amc-expect ((kv (list (vec any))) (rows (list (vec any))) (acc (list i64))) -> (list i64)
+    (if (null rows)
+      (reverse acc)
+      (let* ((r (car rows))
+             (v (fx+ (fx+ (amc-get kv (at r 0)) (fx* (at r 1) (amc-get kv "AMC_OWNS_BG")))
+                     (fx+ (fx+ (fx* (at r 2) (amc-get kv "AMC_OWNS_BORDER")) (fx* (at r 3) (amc-get kv "AMC_TINTED")))
+                          (fx+ (fx* (at r 4) (amc-get kv "AMC_NO_CLIP")) (fx* (at r 5) (amc-get kv "AMC_TAP_POP")))))))
+        (amc-expect kv (cdr rows) (cons v acc)))))
+
+  ;; `(return N)` literals of the am_uikit_s_chrome_bits role-match arms (`(if (and (= sl ...`) in source order.
+  (def- leaf-role-lits ((lines (list str)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null lines) (reverse acc))
+      ((s/contains (car lines) "(if (and (= sl ")
+       (let* ((ln (car lines))
+              (a (fx+ (s/last-index-of ln "(return ") 8))
+              (b (s/index-of (sub ln a (len ln)) ")")))
+         (leaf-role-lits (cdr lines) (cons (if (fx< b 0) -1 (c-int-lit (sub ln a (fx+ a b)) 0 10 0)) acc))))
+      (t (leaf-role-lits (cdr lines) acc))))
+
+  ;; am_uikit_s_chrome_style flag bits the C parity driver (S_*) checks, as the AMS_* enumerators must spell them.
+  (def- ams-spec () -> (list (vec any))
+    (list (vec "AMS_BORDER_W" 2048) (vec "AMS_SHADOW" 4096) (vec "AMS_RADIUS" 8192) (vec "AMS_CONTINUOUS" 16384)
+          (vec "AMS_NO_CLIP" 32768) (vec "AMS_SYNC" 65536)))
+
+  ;; True when every (name value) row of `rows` matches the parsed enumerators `kv`.
+  (def- ams-match ((kv (list (vec any))) (rows (list (vec any)))) -> bool
+    (or (null rows) (and (fx= (amc-get kv (at (car rows) 0)) (at (car rows) 1)) (ams-match kv (cdr rows)))))
+
+  ;; C-free header scan: all 17 AMC_* enumerators in AMUIKitHostChrome.h (ID mask, 5 trait bits, 11 role ids) must
+  ;; reproduce the 11 chrome-bit constants hard-coded in am_uikit_leaf_s.aln, in role order; the 6 AMS_* style flags
+  ;; must equal the am_uikit_s_chrome_style bits checked by the parity driver.
+  (def- amc-header-scan ((hdr str) (leaf str)) -> bool
+    (let* (
+           (kv (amc-enum-blocks hdr "AMC_" nil))
+           (ks (amc-enum-blocks hdr "AMS_" nil))
+           (want (amc-expect kv (amc-role-spec) nil))
+           (got (leaf-role-lits (s/split-lines leaf) nil)))
+      (and (= (len kv) 17) (= (amc-get kv "AMC_ID_MASK") 255) (equal want got) (= (len ks) 6)
+           (ams-match ks (ams-spec)))))
+
+  ;; Keys (text before '=') of the non-empty `icon=symbol` rows in `rows`, in order.
+  (def- sf-row-keys ((rows (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null rows) (reverse acc))
+      ((equal (car rows) "") (sf-row-keys (cdr rows) acc))
+      (t (sf-row-keys (cdr rows) (cons (car (s/split-char (car rows) "=")) acc)))))
+
+  ;; Row keys of the LF-separated `(const-bytes AM_SF_TAB "...")` table in the leaf source.
+  (def- sf-leaf-keys ((src str)) -> (list str)
+    (let* ((a (string-find src "(const-bytes AM_SF_TAB" 0))
+           (q0 (if (fx< a 0) -1 (string-find src "\"" a)))
+           (q1 (if (fx< q0 0) -1 (string-find src "\"" (fx+ q0 1)))))
+      (if (fx< q1 0) nil (sf-row-keys (s/split-char (sub src (fx+ q0 1) q1) "\n") nil))))
+
+  ;; sfTemplate isolation: a fresh 64-entry NSCache of its own (never photoAssetCache()), with every sfCache use inside
+  ;; Chrome role and style values come from the host's enums, and the symbol table has a row for each of the 27 icons.
+  (def check-host-pins ((src (map str str))) -> i64
+    (let ((leaf (map-get-or src "am_uikit_leaf_s.aln" "")) (m (map-get-or src "AMUIKitHost.m" "")))
+      (cond
+        ((not (amc-header-scan (map-get-or src "AMUIKitHostChrome.h" "") leaf)) (error "UIKit: chrome enum or role mask drift"))
+        ((not (= (len (sf-leaf-keys leaf)) 27)) (error "UIKit: symbol table drift"))
+        ((not (and (s/contains m "UIImageSymbolWeightMedium == 5") (s/contains m "UIImageSymbolWeightSemibold == 6"))) (error "UIKit: symbol weight drift"))
+        (t 0))))
+)

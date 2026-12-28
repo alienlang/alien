@@ -1,131 +1,22 @@
 #!/usr/bin/env alien-run
-;;; Wave 10I: `ext/touch/ios/am_uikit_leaf_s.aln` (--allow-fp-simd) 7-target ELF64 + Mach-O64 audit, header parity,
-;;; and hosted ASan/UBSan/Valgrind + qemu-aarch64 differential parity vs the exact replaced AMUIKitHost* ObjC/C math.
-;;; Wave 11C: 12 more leaves (UIKit enum plans, text revision, a11y role/traits, deep-link split, presentation +
-;;; chrome + hero geometry, image cost, batch Q4, scroll sample, color) with exact-transliteration parity oracles.
-;;; Wave 11N: per-node AM_PROP_* prop state, AmAnimHandle slot table and press feedback vs the removed ObjC state.
-;;; Wave 11Q/12A: gesture, list, z-order, text, photo-key, SF Symbol template-key and nav-transition leaves, plus an
-;;; SF Symbol table / cache scan. Driver parts for Waves 11H through 12A live in ios_uikit_leaf_s_fixtures.aln.
-;;; Wave 12M: LazyList window plan (TOUCH 4.2 surface + coverage), frame geometry, transform operands, anim-tick
-;;; has-bit drops and host-owned scroll-sample / display-link state, pinned to the real am_lazy_* helpers.
-;;; Wave 12Q: view slot (fg / tint / restore / font targets), child z counts and the header-owning AMEF cursor.
-;;; Wave 12R: ui_present stack plan (keep / push / pop / rebuild + per-entry routes) vs the removed ui_present, plus the
-;;; AM_PROP_TEXT targets and the merged textChanged revert tail.
-;;; Wave 12T: ui_str image source routes (icon, bundled, placeholder, https fetch) vs the removed ASSET_ID / URI /
-;;; placeholder paths over the decoded x (one leading UTF-8 BOM dropped, invalid UTF-8 -> @""), the image redirect
-;;; gate and the am_ios_valid_image_uri shapes it relies on.
-;;; Wave 13A: ui_i32 prop routes (kind / chrome role / node state gates, text field form props, deferred focus) vs the
-;;; removed ui_i32 switch + applyTextFieldFormProp over a UIKit write log, ui_unset and the a11y / chrome role bytes.
-;;; Driver parts for Waves 12M through 13A live in ios_uikit_leaf_s_fixtures_d.aln.
-;;; Wave 13E: AMUIKitNodeMap key index, descendant tint / restore walk step and hot reload delta cap vs the removed
-;;; probe / erase, walkers and sizing, plus host models (recognizer guard, scroll snaps, refresh bind, clear tint) in
-;;; tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_b.aln.
-;;; Wave 13J: node map growth and full-table walk, deep-link route with the allowlisted host compare, deferred
-;;; isKindOfClass: in the tint / restore walk, and NULL host contracts of the am_ios_host_* entry points.
-;;; Wave 13N: AMEV-ordered gesture args with a wire-byte check of am_ios_host_send_gesture vs the removed touchFired
-;;; sends, the glass pill blur radius, and AM_ERR_THREAD for empty input off the owner thread.
-;;; Wave 13T: the ui_create class and pool plan in am_uikit_s_kind_bits_v2, simulator sample sorting and visibility,
-;;; shared photo, suppression and standard-effects helpers, and owner checks before out-parameter writes. The new
-;;; driver parts live in tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_c.aln.
-;;; Recycled views: ios_view_pool_cases.aln runs the shipped pool reset and ui_create over UIKit's measured defaults.
-;;; Wave 14Z: native sheet dismissal runs as compiled Objective-C against an overriding subclass, in
-;;; tests/touch/leaf_s/ios_uikit_leaf_s_sheet.aln.
-;;; This file only runs the checks. The driver text, parity runs, source scans and effect capacity harness live
-;;; in tests/touch/leaf_s/uikit_cases/.
-
+;;; Run the shipped UIKit leaves and native hosts without starting unrelated Touch shards.
 (import sh :as sh)
 (import str :as s)
-(import ios_uikit_leaf_s_sheet :as sheet)
-(import ios_leaf_s_common)
-(import uikit_cases.parity :only (leaf-header-parity uikit-hosted-parity uikit-mutant-check uikit-a64-parity uikit-objc-check))
-(import uikit_cases.source_scans :only (amc-header-scan sf-header-scan))
-(import uikit_cases.effect_capacity :only (effect-capacity-check))
 
-;; Return the 63 expected `am_uikit_s_*` leaf names in the UIKit kernel object, excluding the separate node index.
-(def- expected-uikit-names () -> (list str)
-  (list "am_uikit_s_q4"
-        "am_uikit_s_weight_idx" "am_uikit_s_rgba_dark" "am_uikit_s_img_magic_ok" "am_uikit_s_utf8_clamp"
-        "am_uikit_s_anim_dt_us" "am_uikit_s_anim_plan" "am_uikit_s_kb_inset" "am_uikit_s_scroll_offset"
-        "am_uikit_s_dismiss" "am_uikit_s_nav_plan" "am_uikit_s_element" "am_uikit_s_host_label"
-        "am_uikit_s_chrome_bits" "am_uikit_s_amef_next" "am_uikit_s_measure_pack"
-        "am_uikit_s_photo_key" "am_uikit_s_ui_enum" "am_uikit_s_text_rev" "am_uikit_s_a11y_role"
-        "am_uikit_s_a11y_traits" "am_uikit_s_a11y_project" "am_uikit_s_a11y_caption"
-        "am_uikit_s_deep_link" "am_uikit_s_pres_layout" "am_uikit_s_chrome_frame_v2"
-        "am_uikit_s_hero_geom" "am_uikit_s_img_cost" "am_uikit_s_q4_vec"
-        "am_uikit_s_scroll_sample" "am_uikit_s_rgba_unit" "am_uikit_s_chrome_style" "am_uikit_s_anim_out"
-        "am_uikit_s_kind_bits_v2" "am_uikit_s_img_gate" "am_uikit_s_prop_state" "am_uikit_s_anim_slot"
-        "am_uikit_s_press_plan" "am_uikit_s_gesture_bind" "am_uikit_s_gesture_fire_v2" "am_uikit_s_list_state"
-        "am_uikit_s_z_place" "am_uikit_s_text_state" "am_uikit_s_photo_next"
-        "am_uikit_s_sf_symbol" "am_uikit_s_nav_anim" "am_uikit_s_frame_geom" "am_uikit_s_xform"
-        "am_uikit_s_list_window" "am_uikit_s_view_slot" "am_uikit_s_pres_plan" "am_uikit_s_img_src"
-        "am_uikit_s_prop_write" "am_uikit_s_focus" "am_uikit_s_bind" "am_uikit_s_bound_fire" "am_uikit_s_feedback"
-        "am_uikit_s_prop_route" "am_uikit_s_tint_step" "am_uikit_s_delta_cap"
-        "am_uikit_s_deep_route" "am_uikit_s_sort_samples" "am_uikit_s_visible_step"))
+;; Forward diagnostics and preserve failure and skip statuses.
+(def- execute ((path str) (args (list str))) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib" path) args) "")))
+    (if (not (equal (at r 1) "")) (print (s/trim (at r 1))) nil)
+    (if (not (equal (at r 2) "")) (print-err (s/trim (at r 2))) nil)
+    (at r 0)))
 
-;; Wave 10I am_uikit_leaf_s checks: AMC + SF header scans, 7 targets, AArch64 x18/x28, header + hosted + qemu parity,
-;; ObjC.
-(def- run-uikit-checks ((root str) (alien str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((src (sh/path-join root "ext/touch/ios/am_uikit_leaf_s.aln"))
-         (idx (sh/path-join root "ext/touch/ios/am_uikit_node_index.als"))
-         (idx-names (list "am_uikit_s_node_index" "am_uikit_s_map_cap"))
-         (idx-ok (leaf-targets alien idx wd (ios-targets) idx-names t))
-         (s0 (let ((a (amc-header-scan root))) (if (fx< a 0) -1 (sf-header-scan root))))
-         (specs (ios-targets))
-         (names (expected-uikit-names))
-         (s1 (if (or (fx< idx-ok 0) (fx< s0 0) (not (fx= (len names) 63))) -1 (leaf-targets alien src wd specs names t)))
-         (d2 (if (fx< s1 0) -1 (audit-targets wd "am_uikit_leaf_s_" specs 0)))
-         (cc (or (find-tool "clang") (find-tool "gcc")))
-         (s2 (cond ((fx< d2 0) -1)
-                   ((null cc) (progn (print "[SKIP] test_ios_leaf_s uikit C checks: no C compiler") 1))
-                   ((equal (host-target) "")
-                    (progn (print "[SKIP] test_ios_leaf_s uikit C checks: unsupported host") 1))
-                   (t (let* ((h (leaf-header-parity root wd cc))
-                             (r (if (fx< h 0) -1 (uikit-hosted-parity root wd cc))))
-                        (if (fx< r 0) -1 (fx+ r h))))))
-         (s2m (cond ((fx< s2 0) -1)
-                    ((or (null cc) (equal (host-target) ""))
-                     (progn (print "[SKIP] test_ios_leaf_s uikit mutation gate: no C compiler / unsupported host") 1))
-                    (t (uikit-mutant-check root alien wd cc))))
-         (s2e (cond ((fx< s2m 0) -1)
-                    ((or (null cc) (equal (host-target) ""))
-                     (progn (print "[SKIP] test_ios_leaf_s effect capacity: no C compiler / unsupported host") 1))
-                    (t (effect-capacity-check root wd cc))))
-         (s2s (if (fx< s2e 0) -1
-                (sheet/sheet-dismiss-check root wd (sh/path-join wd (cat "am_uikit_leaf_s_" (host-target) ".o")))))
-         (s3 (if (fx< s2s 0) -1 (uikit-a64-parity root wd)))
-         (s4 (if (fx< s3 0) -1 (uikit-objc-check root))))
-    (if (or (fx< s1 0) (fx< d2 0) (fx< s2 0) (fx< s2m 0) (fx< s2e 0) (fx< s2s 0) (fx< s3 0) (fx< s4 0))
-      -1
-      (fx+ d2 (fx+ s2 (fx+ s2m (fx+ s2e (fx+ s2s (fx+ s3 s4)))))))))
-
-;; Preserve reference-first order and avoid building the host twice on x86-64 Linux.
-(def- link-specs ((xs (list (vec any))) (host str)) -> (list (vec any))
-  (if (null xs) nil
-    (let ((target (at (car xs) 0)))
-      (if (or (equal target "x86-64-linux") (equal target host))
-        (cons (car xs) (link-specs (cdr xs) host))
-        (link-specs (cdr xs) host)))))
-
-;; The joint header audit needs the reference header; the sheet and capacity drivers link the host object.
-(def- reconciler-inputs ((root str) (alien str) (wd str)) -> i64 (!io !fs-ro !exec)
-  (let* ((specs (link-specs (ios-targets) (host-target)))
-         (names (expected-leaf-names))
-         (src (sh/path-join root "lib/touch/am_ios_leaf_s.aln")))
-    (if (fx= (len names) 30) (leaf-targets alien src wd specs names nil) -1)))
-
-;; Run UIKit independently of the reconciler suite's scratch directory and execution order.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((root (find-root-up (sh/cwd)))
-         (alien (sh/path-join root "build/alien")))
-    (sh/with-temp-dir "am-uikit-leaf-s"
-      (lambda ((tmp str)) -> i64
-        (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
-               (rc (if (fx< (reconciler-inputs root alien wd) 0) -1 (run-uikit-checks root alien wd))))
-          (cond
-            ((fx< rc 0) 1)
-            ((fx= rc 0)
-             (progn (print (cat "[PASS] test_ios_leaf_s_uikit (7 targets, 65 hidden, AMC + SF header scans,"
-                                " header + hosted + qemu parity)"))
-                    (print "TOUCH_IOS_LEAF_S_UIKIT_OK") 0))
-            (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s_uikit (7 targets; see [SKIP] lines above)")
-                      (print "TOUCH_IOS_LEAF_S_UIKIT_OK") 0))))))))
+;; The native path also has a standalone dev/release smoke mode for either C compiler.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((args (cdr (sys-argv))) (native "tests/touch/run_ios_uikit_native.aln"))
+    (cond
+      ((and (= (len args) 2) (equal (car args) "--ios-smoke")) (execute native args))
+      ((or (null args) (equal args (list "--mutants")))
+       (let* ((pure (execute "tests/touch/unit/test_ios_uikit_pure.aln" args))
+              (host (if (= pure 0) (execute native args) 1)))
+         (if (= host 0) (progn (print "TOUCH_IOS_LEAF_S_UIKIT_OK") 0) host)))
+      (t (print-err "usage: test_ios_leaf_s_uikit.aln [--mutants | --ios-smoke clang|gcc]") 2))))

@@ -1,0 +1,36 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/c11/threads/build.aln -- Build one of the thread leaf files here: build.aln NAME OUT.o, from the repository root. The C
+;;; functions that a leaf imports have no signature symbol, which only an Alien-S module can define, so a second, relocatable
+;;; link defines those symbols. Any C program can then link OUT.o.
+
+(import sh :as sh)
+
+;; Index just past the C identifier that starts at i.
+(def- name-end ((o str) (i i64)) -> i64
+  (let ((c (if (< i (len o)) (byte o i) 0)))
+    (if (or (= c 95) (and (>= c 48) (<= c 57)) (and (>= c 97) (<= c 122)) (and (>= c 65) (<= c 90))) (name-end o (+ i 1)) i)))
+
+;; Linker flags that define each signature symbol named in object bytes o. Apple's linker has no --defsym, only aliases.
+(def- signature-flags ((o str) (i i64) (alias str)) -> (list str)
+  (let ((k (string-find o "xa_leafsig_" i)))
+    (if (< k 0) nil
+      (let* ((e (name-end o k)) (name (sub o k e)))
+        (cons (if (equal alias "") (cat "-Wl,--defsym=" name "=0") (cat "-Wl,-alias," alias ",_" name)) (signature-flags o e alias))))))
+
+;; Compile, then link. The first leaf of each file with a public name serves as the alias target.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv))) (name (if (= (len args) 2) (car args) "")) (cc (or (sh/sys-which "clang") (sh/sys-which "gcc")))
+         (os (at (sh/exec-cmd (list "uname" "-sm") "") 1))
+         (arm (>= (string-find os "aarch64" 0) 0)) (apple (= (string-find os "Darwin arm64" 0) 0))
+         (leaf (if (equal name "owner") "am_t_off_owner" "")))
+    (cond
+      ((equal leaf "") (progn (print-err "usage: build.aln owner OUT.o") 2))
+      ((null cc) (progn (print-err "thread leaves: clang and gcc not found") 1))
+      (t
+        (let* ((out (cadr args)) (raw (cat out ".raw"))
+               (built (sh/exec-cmd (list "build/alien" "--alien-s" "--target" (cond (apple "aarch64-apple-darwin") (arm "aarch64-linux") (t "x86-64-linux")) "-O2"
+                                         "--file" (cat "tests/touch/c11/threads/" name ".als") "--out-obj" raw) ""))
+               (linked (if (= (at built 0) 0)
+                         (sh/exec-cmd (append (list cc "-r" "-nostdlib") (signature-flags (read-file raw) 0 (if apple (cat "_" leaf) "")) (list raw "-o" out)) "")
+                         built)))
+          (if (= (at linked 0) 0) 0 (progn (print-err (cat (at linked 1) (at linked 2))) 1)))))))

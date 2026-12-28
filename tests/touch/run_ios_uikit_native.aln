@@ -1,0 +1,96 @@
+#!/usr/bin/env alien-run
+;;; Run the native UIKit probes or just the iOS smoke tests without starting the other Touch shards.
+(import sh :as sh)
+(import str :as s)
+(import touch_native_support)
+
+;; Build one hosted Typed Alien-S object, with options for that leaf's ABI.
+(def- leaf-object ((src str) (obj str) (flags (list str))) -> i64 (!io !exec)
+  (run (cat "Compile " src)
+    (append (list "build/alien" "--alien-s" "--target" (dbm-host-alien-target) "-O2") flags (list "--file" src "--out-obj" obj))))
+
+;; Build one native probe. Its modules and the FFI bindings that it shares with the other native tests are a directory up.
+(def- probe-object ((src str) (obj str)) -> i64 (!io !exec)
+  (run (cat "Compile " src)
+    (list "build/alien" "--target" (dbm-host-alien-target) "--lib-dir" "lib" "--lib-dir" "tests/touch/c11" "--strict-types" "--caps" "ffi,io,try" "-O2" "--file" src "--out-obj" obj)))
+
+;; Extract object inputs so mutant jobs can reuse the same engine build.
+(def- objects ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((s/ends-with (car xs) ".o") (cons (car xs) (objects (cdr xs)))) (t (objects (cdr xs)))))
+
+;; Commands shared by the native probe and the freestanding leaf runner.
+(def- uikit-command ((args (list str))) -> (list str)
+  (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_ios_uikit_pure.aln") args))
+
+;; Compile the selected statements of the shipped UIKit host with ARC and run the Alien callers.
+(def- objc ((dir str) (inputs (list str)) (mutate bool)) -> i64 (!io !exec !fs-ro)
+  (if-some (cc (find-clang))
+    (let* ((obj (cat dir "/objc.o")) (boot (cat dir "/boot.o")) (node (cat dir "/node.o"))
+           (built (+ (probe-object "tests/touch/c11/uikit/ios_host_objc.aln" obj)
+                     (leaf-object "tests/touch/c11/objc/boot.als" boot (list "--allow-static-mut"))
+                     (leaf-object "ext/touch/ios/am_uikit_node_index.als" node (list "--hidden" "--verify-ir"))))
+           (link (append (list obj boot node) inputs)))
+      (if (not (= built 0)) 1
+        (+ (run "UIKit Objective-C baseline" (uikit-command (append (list "--objc" "plain" cc) link)))
+           (run "UIKit Objective-C sanitizers" (uikit-command (append (list "--objc" "san" cc) link)))
+           (if mutate (run "UIKit Objective-C faults" (uikit-command (append (list "--objc" "faults" cc) link))) 0))))
+    (progn (print "[SKIP] UIKit Objective-C: clang not found") 77)))
+
+;; What the native probe prints after its last check. Each run of it has to end with this line, since a probe that stops early can
+;; still exit with 0. host_replay.aln requires the same line.
+(def- last-line () -> str "[PASS] UIKit native boundary: every case ran")
+
+;; Link and run the ABI probes with unchanged C bridge, real core objects and the Alien-S thread caller.
+(def- boundary ((dir str) (cc str) (mutate bool)) -> i64 (!io !fs-ro !exec)
+  (let* ((leaf (cat dir "/am_uikit_leaf_s.o")) (obj (cat dir "/probe.o")) (owner (cat dir "/owner.o"))
+         (cases (cat dir "/cases.o")) (core (cat dir "/core.o")) (bin (cat dir "/probe"))
+         (common (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" "-Iext/touch/core" "-Iext/touch/ios"))
+         (bridge (list "-Dfree=am_test_count_free" "-DAM_TEST_WITH_IOS" "tests/touch/touch_test_abi.c"))
+         (wrap "-Wl,--wrap=am_app_step,--defsym=__wrap_am_app_step=am_test_capture_step")
+         (adapter (ios-adapter dir)) (core-os (objects (core-link dir)))
+         (inputs (append bridge (list core leaf) core-os (objects adapter)))
+         (built (+ (leaf-object "ext/touch/ios/am_uikit_leaf_s.aln" leaf (list "--allow-fp-simd" "--hidden" "--verify-ir"))
+                   (probe-object "tests/touch/c11/uikit/ios_uikit_boundary.aln" obj)
+                   (run "UIKit owner thread" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/c11/threads/build.aln" "owner" owner))
+                   (run "UIKit cases object" (uikit-command (list "--cases-object" (dbm-host-alien-target) cases)))
+                   (run "UIKit C core" (append common (list "-Dfree=am_test_count_free" "-r" "-nostdlib" "-o" core) (core-srcs)))))
+         (probe (append (list wrap obj owner cases "-lm") inputs))
+         (linked (if (= built 0) (run "UIKit ABI link" (append common probe (list "ext/touch/ios/am_ios_reconciler.c" "-lm" "-o" bin))) 1)))
+    (if (not (= linked 0)) 1
+      (+ (run-to-line "UIKit native baseline" (list bin) (last-line))
+         (if-some (vg (sh/which "valgrind"))
+           (run-to-line "UIKit native Memcheck"
+             (list vg "--error-exitcode=1" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all" "-q" bin) (last-line))
+           (progn (print "[SKIP] UIKit native Memcheck: valgrind not found") 0))
+         (ios-asan-to-line "UIKit native" (cat dir "/asan")
+           (append (list wrap obj owner cases leaf) bridge (core-srcs) core-os adapter (list "-lm")) nil (last-line))
+         (if mutate (run "UIKit native faults" (uikit-command (append (list "--host-faults" cc (dbm-host-alien-target)) probe))) 0)
+         (objc dir inputs mutate)))))
+
+;; Same dev and release smoke objects and inputs as the main Touch runner, for an explicit C compiler.
+(def- smoke ((dir str) (cc str)) -> i64 (!io !fs-ro !exec)
+  (let* ((emit (cat dir "/emit")) (counter (cat dir "/counter.ambc")) (pulse (cat dir "/pulse_feed.ambc"))
+         (obj (cat dir "/smoke.o")) (bin (cat dir "/smoke")) (rel (cat dir "/release"))
+         (flags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" "-Wframe-larger-than=262144"
+                      "-Iext/touch/core" "-Iext/touch/ios" "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_PTHREAD" obj "tests/touch/touch_test_abi.c"))
+         (ready (and (= (run "Build smoke fixture emitter" (list "build/alien" "--lib-dir" "lib" "--file" "examples/touch/emit_bytecode.aln" "--bin" emit)) 0)
+                     (= (run "Emit counter fixture" (list emit "examples/touch/counter.aln" counter)) 0)
+                     (= (run "Emit pulse fixture" (list emit "examples/touch/pulse_feed.aln" pulse)) 0)
+                     (= (build-aln-obj "iOS smoke" "tests/touch/c11/test_ios_smoke.aln" "ffi,io,fs,fs-ro,try" obj) 0))))
+    (if (not ready) 1
+      (let ((adapter (ios-adapter dir)))
+        (+ (if (= (run "iOS smoke dev compile" (append flags (core-link dir) adapter (list "-o" bin))) 0)
+             (run "iOS smoke dev" (list bin counter pulse)) 1)
+           (if (= (run "iOS smoke release compile" (append flags (list "-DALIEN_TOUCH_RELEASE") (core-rel-link dir) adapter (list "-o" rel))) 0)
+             (run "iOS smoke release" (list rel counter pulse)) 1))))))
+
+;; Default to Clang, except when smoke explicitly selects GCC or Clang.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv))) (smoke? (and (= (len args) 2) (equal (car args) "--ios-smoke")))
+         (cc (if smoke? (sh/which (cadr args)) (or (find-clang) (sh/which "gcc")))))
+    (cond
+      ((not (or smoke? (null args) (equal args (list "--mutants"))))
+       (print-err "usage: run_ios_uikit_native.aln [--mutants | --ios-smoke clang|gcc]") 2)
+      ((null cc) (print "[SKIP] iOS native checks: requested C compiler not found") 77)
+      (t (sh/with-temp-dir "touch-uikit-native" (lambda ((dir str)) -> i64
+           (if smoke? (smoke dir cc) (boundary dir cc (not (null args))))))))))

@@ -1,0 +1,27 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/c11/uikit/ios_host_objc.aln -- Run the shipped Objective-C of the iOS host on Linux. host_objc.aln cuts it from the
+;;; sources and builds it with clang; objc/model.aln stands in for the Objective-C runtime and UIKit.
+
+(import objc.deep_link_cases :as link)
+(import objc.effect_cases :as effect)
+(import objc.focus_cases :as focus)
+(import objc.image_cases :as image)
+(import objc.label_cases :as label)
+(import objc.model :as m)
+(import objc.sheet_cases :as sheet)
+(import objc.view_cases :as view)
+
+;; The node map comes first, because every controller's dealloc walks it. A failed check exits with its number.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (m/start!)
+  (label/node-cases)
+  (sheet/sheet-cases)
+  (label/label-cases)
+  (focus/focus-cases)
+  (effect/effect-cases)
+  (link/deep-link-cases)
+  (image/image-cases)
+  (view/view-cases)
+  (m/finish!)
+  (print "[PASS] UIKit host Objective-C: every case ran")
+  0)
