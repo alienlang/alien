@@ -1,0 +1,72 @@
+;;; tests/media/webp_vp8_enc/images_mods/builders.aln -- Synthetic RGB, ramp, CAT-stress, and solid image builders.
+
+(module webp_vp8_enc.images_mods.builders
+  (export make-synth-rgb make-gray-ramp make-cat-stress-loop! make-solid-rgb)
+  (import result :as res)
+  (import image :as img)
+
+  ;; Builds a rich synthetic RGB8 image (gradients + sharp edges + checkerboard) of size w x h.
+  (def- make-synth-rgb-loop! ((w i64) (h i64) (x i64) (y i64) (buf !u8-vec)) -> u8-vec
+    (cond
+      ((fx>= y h) buf)
+      ((fx>= x w) (make-synth-rgb-loop! w h 0 (fx+ y 1) buf))
+      (t (let* ((off (fx* (fx+ (fx* y w) x) 3))
+                (chk-bit (fxand (fx+ (fxshr x 3) (fxshr y 3)) 1))
+                (r (fxand (fx+ (fx* x 5) (fx* chk-bit 64)) 255))
+                (g (fxand (fx+ (fx* y 7) (fx* x 2)) 255))
+                (b (fxand (fx+ (fx* (fx+ x y) 3) (fx* (fx- 1 chk-bit) 80)) 255))
+                ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf off r) (fx+ off 1) g) (fx+ off 2) b)))
+           (make-synth-rgb-loop! w h (fx+ x 1) y b1)))))
+
+  ;; Creates a validated synthetic RGB8 img/Image of size w x h.
+  (def make-synth-rgb ((w i64) (h i64)) -> img/Image
+    (let ((buf (make-synth-rgb-loop! w h 0 0 (u8-vec-make (fx* (fx* w h) 3) 0))))
+      (match (img/image-make w h 3 8 buf)
+        ((res/Ok im) im)
+        ((res/Err e) (error e)))))
+
+  ;; Builds a Gray8 horizontal ramp 0..255 across w x h.
+  (def- make-gray-ramp-loop! ((w i64) (h i64) (x i64) (y i64) (buf !u8-vec)) -> u8-vec
+    (cond
+      ((fx>= y h) buf)
+      ((fx>= x w) (make-gray-ramp-loop! w h 0 (fx+ y 1) buf))
+      (t (let ((v (fxand (fx+ (fx* x 4) (fxshr y 1)) 255)))
+           (make-gray-ramp-loop! w h (fx+ x 1) y (u8-vec-set buf (fx+ (fx* y w) x) v))))))
+
+  ;; Creates a validated Gray8 ramp img/Image of size w x h.
+  (def make-gray-ramp ((w i64) (h i64)) -> img/Image
+    (let ((buf (make-gray-ramp-loop! w h 0 0 (u8-vec-make (fx* w h) 0))))
+      (match (img/image-make w h 1 8 buf)
+        ((res/Ok im) im)
+        ((res/Err e) (error e)))))
+
+  ;; Builds a stepped-amplitude + high-frequency alternating RGB8 image covering interior zeros and CAT1..CAT6 at Q=100.
+  (def make-cat-stress-loop! ((w i64) (h i64) (x i64) (y i64) (buf !u8-vec)) -> u8-vec
+    (cond
+      ((fx>= y h) buf)
+      ((fx>= x w) (make-cat-stress-loop! w h 0 (fx+ y 1) buf))
+      (t (let* ((off (fx* (fx+ (fx* y w) x) 3))
+                (band (fxand (fxshr y 2) 7))
+                (amp (case band
+                       (0 6) (1 12) (2 24) (3 48) (4 96) (5 180) (6 255) (else 255)))
+                (hi (if (fx= band 7) (fx= (fxand x 1) 0) (fx= (fxand (fx+ x y) 1) 0)))
+                (base (if hi (fx+ 128 (fxshr amp 1)) (fx- 128 (fxshr amp 1))))
+                (v (cond ((fx< base 0) 0) ((fx> base 255) 255) (t base)))
+                (v2 (if (fx= (fxand x 3) 0) (fx- 255 v) v))
+                ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf off v) (fx+ off 1) v2) (fx+ off 2) v)))
+           (make-cat-stress-loop! w h (fx+ x 1) y b1)))))
+
+  ;; Builds a solid-color RGB8 image of size w x h filled with (r, g, b).
+  (def- make-solid-rgb-loop! ((n i64) (i i64) (r i64) (g i64) (b i64) (buf !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      buf
+      (let* ((off (fx* i 3))
+             ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf off r) (fx+ off 1) g) (fx+ off 2) b)))
+        (make-solid-rgb-loop! n (fx+ i 1) r g b b1))))
+
+  ;; Creates a validated solid-color RGB8 img/Image of size w x h.
+  (def make-solid-rgb ((w i64) (h i64) (r i64) (g i64) (b i64)) -> img/Image
+    (match (img/image-make w h 3 8 (make-solid-rgb-loop! (fx* w h) 0 r g b (u8-vec-make (fx* (fx* w h) 3) 0)))
+      ((res/Ok im) im)
+      ((res/Err e) (error e))))
+)

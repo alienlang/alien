@@ -5,96 +5,44 @@
     all-u8-eq rgba-vp8l-payload solid-vp8l-payload fill-pal20-green check sum-fails dec-yuv-dfl
     yuv-to-rgba-op mk-vp8-sk4 chk-err check-vp8-frame-parity bw-simple1)
   (import result :as res)
-  (import image :as img)
-  (import image_codec :as c)
-  (import webp :as webp)
-  (import webp_encode :as wenc)
   (import webp_vp8_decode :as vd)
-  (import webp_vp8_yuv :as vy)
   (import webp_bits_helpers :as bw)
-  (import webp_vp8.build_mods.bool_container :only (be-finish mk-vp8-frame riff-chunk riff-webp))
-  (import webp_vp8.build_mods.tokens :only (encode-mb-dc16 encode-p0-hdr))
+  (import webp_vp8.build_mods.vp8l_checks_payloads :as payloads)
+  (import webp_vp8.build_mods.vp8l_checks_parity :as parity)
 
   ;; Checks all n bytes of u8-vec v equal expected value val.
-  (def all-u8-eq ((v u8-vec) (i i64) (n i64) (val i64)) -> bool
-    (cond ((fx>= i n) t) ((not (fx= (u8-vec-ref v i) val)) nil) (t (all-u8-eq v (fx+ i 1) n val))))
+  (def all-u8-eq ((v u8-vec) (i i64) (n i64) (val i64)) -> bool (payloads/all-u8-eq v i n val))
 
   ;; Encodes an arbitrary RGBA u8-vec into a raw VP8L chunk payload (strips 20-byte RIFF/WEBP/VP8L header).
-  (def rgba-vp8l-payload ((w i64) (h i64) (buf u8-vec)) -> str
-    (match (img/image-make w h 4 8 buf)
-      ((res/Err _e) "")
-      ((res/Ok im)
-       (match (wenc/encode im nil (c/codec-default-limits))
-         ((res/Err _e) "")
-         ((res/Ok ws) (sub ws 20 (fx+ 20 (c/u32le ws 16))))))))
+  (def rgba-vp8l-payload ((w i64) (h i64) (buf u8-vec)) -> str (payloads/rgba-vp8l-payload w h buf))
 
   ;; Encodes a VP8L RGBA chunk (strips RIFF/WEBP/VP8L 20-byte header) for a solid color (r, g, b, a).
-  (def solid-vp8l-payload ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str
-    (let ((n (fx* w h)))
-      (->> (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24))))
-        (fill-u32-rgba (u8-vec-make (fxshl n 2) 0) 0 n)
-        (rgba-vp8l-payload w h))))
+  (def solid-vp8l-payload ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str (payloads/solid-vp8l-payload w h r g b a))
 
   ;; Fills a 32x1 RGBA buffer with 20 distinct green values (triggers 17..256-entry deferred palette in VP8L).
-  (def fill-pal20-green ((v !u8-vec) (i i64)) -> u8-vec
-    (if (fx>= i 32)
-      v
-      (let* ((g (fx* (fxmod i 20) 12))
-             (px (fxor 0 (fxor (fxshl g 8) (fxor 0 (fxshl 255 24))))))
-        (fill-pal20-green (u8-vec-set-u32 v (fxshl i 2) px) (fx+ i 1)))))
-
-  ;; Fills n RGBA32 pixels in affine !u8-vec with packed px.
-  (def- fill-u32-rgba ((v !u8-vec) (i i64) (n i64) (px i64)) -> u8-vec
-    (if (fx>= i n) v (fill-u32-rgba (u8-vec-set-u32 v (fxshl i 2) px) (fx+ i 1) n px)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Test assertions & Section 9 test groups
-  ;; ---------------------------------------------------------------------------
+  (def fill-pal20-green ((v !u8-vec) (i i64)) -> u8-vec (payloads/fill-pal20-green v i))
 
   ;; Returns 0 if cond is true, else prints msg and returns 1.
-  (def check ((ok bool) (msg str)) -> i64 (!io)
-    (if ok 0 (progn (print (cat "FAIL: " msg)) 1)))
+  (def check ((ok bool) (msg str)) -> i64 (!io) (parity/check ok msg))
 
   ;; Sums a list of failure counts.
-  (def sum-fails ((xs (list i64)) (acc i64)) -> i64
-    (if (null xs) acc (sum-fails (cdr xs) (fx+ acc (car xs)))))
+  (def sum-fails ((xs (list i64)) (acc i64)) -> i64 (parity/sum-fails xs acc))
 
   ;; Decodes a raw VP8 frame under standard 16383x16383 / 8MP / 32MiB limits.
-  (def dec-yuv-dfl ((f str)) -> (res/Result vd/Vp8Yuv str)
-    (vd/vp8-decode-yuv-limits f 0 (len f) 16383 16383 8388608 33554432))
+  (def dec-yuv-dfl ((f str)) -> (res/Result vd/Vp8Yuv str) (parity/dec-yuv-dfl f))
 
   ;; Converts decoded Vp8Yuv to opaque straight RGBA.
-  (def yuv-to-rgba-op ((yuv vd/Vp8Yuv)) -> u8-vec
-    (vy/vp8-yuv-to-rgba (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv) (u8-vec-make 0 0)
-                        (vd/vp8yuv-width yuv) (vd/vp8yuv-height yuv) (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv)))
+  (def yuv-to-rgba-op ((yuv vd/Vp8Yuv)) -> u8-vec (parity/yuv-to-rgba-op yuv))
 
   ;; Builds a 4x4 all-skipped VP8 keyframe.
-  (def mk-vp8-sk4 () -> str
-    (mk-vp8-frame 4 4 (be-finish (encode-mb-dc16 (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 1 128) t 1 128)) (bytes-u32 0)))
+  (def mk-vp8-sk4 () -> str (parity/mk-vp8-sk4))
 
   ;; Asserts any Result failed with exact error message want.
-  (def (chk-err a) ((r (res/Result a str)) (want str) (msg str)) -> i64 (!io)
-    (check (match r ((res/Err e) (equal e want)) ((res/Ok _) nil)) msg))
+  (def (chk-err a) ((r (res/Result a str)) (want str) (msg str)) -> i64 (!io) (parity/chk-err r want msg))
 
   ;; Checks exact byte-for-byte parity between webp-decode (HW fused stream), rgba-stream, and portable YUV+RGBA SW.
-  (def check-vp8-frame-parity ((frame str) (label str)) -> i64 (!io)
-    (let* ((r-yuv (dec-yuv-dfl frame))
-           (r-full (webp/webp-decode (riff-webp (riff-chunk "VP8 " frame)))))
-      (check (match r-yuv
-               ((res/Err _) nil)
-               ((res/Ok yuv)
-                (let ((ref (yuv-to-rgba-op yuv)))
-                  (match r-full
-                    ((res/Err _) nil)
-                    ((res/Ok im)
-                     (let ((ok-full (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref))))
-                       (match (vd/vp8-decode-rgba-stream frame 0 (len frame) 16383 16383 8388608 33554432)
-                         ((res/Err _) ok-full)
-                         ((res/Ok sp) (and ok-full (u8-vec-eq-range (car sp) 0 ref 0 (u8-vec-len ref)))))))))))
-             label)))
+  (def check-vp8-frame-parity ((frame str) (label str)) -> i64 (!io) (parity/check-vp8-frame-parity frame label))
 
   ;; Writes a 1-symbol simple Huffman tree for symbol s (0..255).
-  (def bw-simple1 ((w bw/BitWr) (sym0 i64)) -> bw/BitWr
-    (if (fx< sym0 2)
-      (bw/put (bw/put (bw/put w 1 1) 0 2) sym0 1)
-      (bw/put (bw/put (bw/put w 1 1) 2 2) sym0 8))))
+  (def bw-simple1 ((w bw/BitWr) (sym0 i64)) -> bw/BitWr (payloads/bw-simple1 w sym0))
+)

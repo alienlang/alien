@@ -1,0 +1,53 @@
+;;; tests/media/webp_vp8_enc/modes_mods/i4_scan.aln -- Partition 0 I4x4 mode scan, SSE error, and loop-filter header helpers.
+
+(module webp_vp8_enc.modes_mods.i4_scan
+  (export scan-i4-frame rgb-vs-rgba-sse webp-hdr-lf-level)
+  (import result :as res)
+  (import webp_vp8_decode :as vd)
+  (import webp_vp8_enc.images :only (read-u32le))
+
+  ;; Accumulates bitmask of emitted I4x4 subblock modes (bits 0..9) and counts I4x4 MBs for one Partition 0 row.
+  (def- scan-i4-submodes ((p0st &i64-vec) (off i64) (bi i64) (mask i64)) -> i64
+    (if (fx>= bi 16)
+      mask
+      (let ((m (i64-vec-ref p0st (fx+ off (fx+ 4 bi)))))
+        (scan-i4-submodes p0st off (fx+ bi 1) (fxor mask (fxshl 1 m))))))
+
+  ;; Scans one Partition 0 intra row, returning (i4-count | (mode-mask << 20)).
+  (def- scan-i4-row ((p0st &i64-vec) (rb i64) (x i64) (mw i64) (acc i64)) -> i64
+    (if (fx>= x mw)
+      acc
+      (let* ((off (fx+ rb (fx* x 20)))
+             (is-i4 (i64-vec-ref p0st (fx+ off 2))))
+        (if (fx= is-i4 0)
+          (scan-i4-row p0st rb (fx+ x 1) mw acc)
+          (let ((cnt (fx+ (fxand acc 1048575) 1))
+                (msk (scan-i4-submodes p0st off 0 (fxshr acc 20))))
+            (scan-i4-row p0st rb (fx+ x 1) mw (fxor cnt (fxshl msk 20))))))))
+
+  ;; Scans all Partition 0 intra rows of a VP8 bitstream, returning (i4-count | (mode-mask << 20)).
+  (def scan-i4-frame ((bs str) (p0st !i64-vec) (hdr vd/Vp8Hdr) (t0 vd/Vp8Tables)
+                      (rb i64) (y i64) (acc i64)) -> i64
+    (if (fx>= y (vd/vp8hdr-mb-h hdr))
+      acc
+      (let* (((p1 !i64-vec) (vd/vp8-parse-intra-row-step! bs p0st hdr t0 rb))
+             (acc1 (scan-i4-row p1 rb 0 (vd/vp8hdr-mb-w hdr) acc)))
+        (scan-i4-frame bs p1 hdr t0 rb (fx+ y 1) acc1))))
+
+  ;; Computes total RGB squared error between original RGB8 u8-vec ref and decoded RGBA8 u8-vec dec over n pixels.
+  (def rgb-vs-rgba-sse ((ref u8-vec) (dec u8-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let* ((o3 (fx* i 3)) (o4 (fxshl i 2))
+             (dr (fx- (u8-vec-ref ref o3) (u8-vec-ref dec o4)))
+             (dg (fx- (u8-vec-ref ref (fx+ o3 1)) (u8-vec-ref dec (fx+ o4 1))))
+             (db (fx- (u8-vec-ref ref (fx+ o3 2)) (u8-vec-ref dec (fx+ o4 2)))))
+        (rgb-vs-rgba-sse ref dec (fx+ i 1) n (fx+ acc (fx+ (fx* dr dr) (fx+ (fx* dg dg) (fx* db db))))))))
+
+  ;; Extracts parsed VP8 header loop-filter level for a WebP bitstream, or -1 on error.
+  (def webp-hdr-lf-level ((bs str)) -> i64
+    (let ((vsz (read-u32le bs 16)))
+      (match (vd/vp8-parse-frame-hdr bs 20 (fx+ 20 vsz))
+        ((res/Err _) -1)
+        ((res/Ok pr) (vd/vp8hdr-lf-level (car (car pr)))))))
+)

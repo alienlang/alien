@@ -1,0 +1,58 @@
+;;; tests/media/webp_vp8/build_mods/vp8l_checks_parity.aln -- Shared parity, frame, and error check helpers for webp_vp8 tests.
+
+(module webp_vp8.build_mods.vp8l_checks_parity
+  (export check sum-fails dec-yuv-dfl yuv-to-rgba-op mk-vp8-sk4 chk-err check-vp8-frame-parity)
+  (import result :as res)
+  (import image :as img)
+  (import webp :as webp)
+  (import webp_vp8_decode :as vd)
+  (import webp_vp8_yuv :as vy)
+  (import webp_vp8.build_mods.bool_container :only (be-finish mk-vp8-frame riff-chunk riff-webp))
+  (import webp_vp8.build_mods.tokens :only (encode-mb-dc16 encode-p0-hdr))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Test assertions & Section 9 test groups
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns 0 if cond is true, else prints msg and returns 1.
+  (def check ((ok bool) (msg str)) -> i64 (!io)
+    (if ok 0 (progn (print (cat "FAIL: " msg)) 1)))
+
+  ;; Sums a list of failure counts.
+  (def sum-fails ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-fails (cdr xs) (fx+ acc (car xs)))))
+
+  ;; Decodes a raw VP8 frame under standard 16383x16383 / 8MP / 32MiB limits.
+  (def dec-yuv-dfl ((f str)) -> (res/Result vd/Vp8Yuv str)
+    (vd/vp8-decode-yuv-limits f 0 (len f) 16383 16383 8388608 33554432))
+
+  ;; Converts decoded Vp8Yuv to opaque straight RGBA.
+  (def yuv-to-rgba-op ((yuv vd/Vp8Yuv)) -> u8-vec
+    (vy/vp8-yuv-to-rgba (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv) (u8-vec-make 0 0)
+                        (vd/vp8yuv-width yuv) (vd/vp8yuv-height yuv) (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv)))
+
+  ;; Builds a 4x4 all-skipped VP8 keyframe.
+  (def mk-vp8-sk4 () -> str
+    (mk-vp8-frame 4 4 (be-finish (encode-mb-dc16 (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 1 128) t 1 128)) (bytes-u32 0)))
+
+  ;; Asserts any Result failed with exact error message want.
+  (def (chk-err a) ((r (res/Result a str)) (want str) (msg str)) -> i64 (!io)
+    (check (match r ((res/Err e) (equal e want)) ((res/Ok _) nil)) msg))
+
+  ;; Checks exact byte-for-byte parity between webp-decode (HW fused stream), rgba-stream, and portable YUV+RGBA SW.
+  (def check-vp8-frame-parity ((frame str) (label str)) -> i64 (!io)
+    (let* ((r-yuv (dec-yuv-dfl frame))
+           (r-full (webp/webp-decode (riff-webp (riff-chunk "VP8 " frame)))))
+      (check (match r-yuv
+               ((res/Err _) nil)
+               ((res/Ok yuv)
+                (let ((ref (yuv-to-rgba-op yuv)))
+                  (match r-full
+                    ((res/Err _) nil)
+                    ((res/Ok im)
+                     (let ((ok-full (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref))))
+                       (match (vd/vp8-decode-rgba-stream frame 0 (len frame) 16383 16383 8388608 33554432)
+                         ((res/Err _) ok-full)
+                         ((res/Ok sp) (and ok-full (u8-vec-eq-range (car sp) 0 ref 0 (u8-vec-len ref)))))))))))
+             label)))
+)

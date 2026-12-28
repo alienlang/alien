@@ -1,0 +1,46 @@
+;;; tests/media/webp_vp8_enc/images_mods/compare.aln -- Plane comparison, LE decoding, and pre-filter drift helpers.
+
+(module webp_vp8_enc.images_mods.compare
+  (export chk u8-vec-eq u8-vec-sum read-u32le check-prefilter-zero-drift)
+  (import result :as res)
+  (import image :as img)
+  (import webp_vp8_decode :as vd)
+  (import webp_vp8_enc :as enc)
+
+  ;; Returns 0 on pass or 1 on failure (pure assertion helper).
+  (def chk ((ok bool)) -> i64
+    (if ok 0 1))
+
+  ;; Compares two u8-vecs for exact byte equality.
+  (def u8-vec-eq ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+      (t (u8-vec-eq a b (fx+ i 1) n))))
+
+  ;; Computes the exact sum of all bytes in u8-vec v[0..n).
+  (def u8-vec-sum ((v u8-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (u8-vec-sum v (fx+ i 1) n (fx+ acc (u8-vec-ref v i)))))
+
+  ;; Reads a little-endian 32-bit unsigned integer from binary string s at offset off.
+  (def read-u32le ((s str) (off i64)) -> i64
+    (fxor (byte s off)
+          (fxor (fxshl (byte s (fx+ off 1)) 8)
+                (fxor (fxshl (byte s (fx+ off 2)) 16) (fxshl (byte s (fx+ off 3)) 24)))))
+
+  ;; Verifies 0-diff pre-filter YUV on an image at quality q (filter_strength=0), exercising adaptive probs & mb_skip_coeff.
+  (def check-prefilter-zero-drift ((im img/Image) (q i64)) -> i64
+    (let ((opts (enc/vp8encopts-with-filter-strength (enc/vp8encopts-with-quality (enc/vp8-enc-default-opts) q) 0)))
+      (match (enc/webp-encode-vp8-with-prefilter-yuv im opts)
+        ((res/Err _) 1)
+        ((res/Ok tup)
+         (let* ((bs (vec-ref tup 0))
+                (ey (vec-ref tup 1)) (eu (vec-ref tup 2)) (ev (vec-ref tup 3))
+                (vsz (read-u32le bs 16)))
+           (match (vd/vp8-decode-yuv-limits bs 20 (fx+ 20 vsz) (img/image-width im) (img/image-height im) 65536 4194304)
+             ((res/Err _) 1)
+             ((res/Ok dy)
+              (fx+ (chk (u8-vec-eq ey (vd/vp8yuv-y dy) 0 (u8-vec-len ey)))
+                   (fx+ (chk (u8-vec-eq eu (vd/vp8yuv-u dy) 0 (u8-vec-len eu)))
+                        (chk (u8-vec-eq ev (vd/vp8yuv-v dy) 0 (u8-vec-len ev))))))))))))
+)

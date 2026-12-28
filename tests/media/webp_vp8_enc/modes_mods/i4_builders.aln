@@ -1,0 +1,30 @@
+;;; tests/media/webp_vp8_enc/modes_mods/i4_builders.aln -- I4x4 stress and 1px-stripe image builders.
+
+(module webp_vp8_enc.modes_mods.i4_builders
+  (export make-i4-stress-loop! make-1px-stripes-loop!)
+
+  ;; Builds a mixed diagonal/edge/right-edge RGB8 image that triggers I4x4 (B_PRED) across multiple directional modes.
+  (def make-i4-stress-loop! ((w i64) (h i64) (x i64) (y i64) (buf !u8-vec)) -> u8-vec
+    (cond
+      ((fx>= y h) buf)
+      ((fx>= x w) (make-i4-stress-loop! w h 0 (fx+ y 1) buf))
+      (t
+       (let* ((off (fx* (fx+ (fx* y w) x) 3))
+              (v
+                (cond
+                  ((fx< x (fxshr w 1)) (if (fx< (fxand (fx+ x y) 3) 2) 240 16))
+                  ((fx< (fxand (fx- x y) 3) 2) 240)
+                  (t 16)))
+              ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf off v) (fx+ off 1) v) (fx+ off 2) v)))
+         (make-i4-stress-loop! w h (fx+ x 1) y b1)))))
+
+  ;; Builds a 1px horizontal black/white stripe RGB8 image (0 vs 255) of size w x h.
+  (def make-1px-stripes-loop! ((w i64) (h i64) (x i64) (y i64) (buf !u8-vec)) -> u8-vec
+    (cond
+      ((fx>= y h) buf)
+      ((fx>= x w) (make-1px-stripes-loop! w h 0 (fx+ y 1) buf))
+      (t (let* ((off (fx* (fx+ (fx* y w) x) 3))
+                (c (if (fx= (fxand y 1) 0) 255 0))
+                ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf off c) (fx+ off 1) c) (fx+ off 2) c)))
+           (make-1px-stripes-loop! w h (fx+ x 1) y b1)))))
+)

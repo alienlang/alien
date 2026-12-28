@@ -4,108 +4,32 @@
   (import result :as res)
   (import image :as img)
   (import webp :as webp)
+  (import webp_anim_enc_mods.fixtures_solid :as solid)
+  (import webp_anim_enc_mods.fixtures_grad :as grad)
+  (import webp_anim_enc_mods.fixtures_frames :as frames)
   (export chk mk-solid-rgba mk-solid-rgb mk-grad-rgba with-rect-rgba frames-equal? decode-fold-frames)
 
   ;; Returns 0 on pass or 1 on failure (pure assertion helper).
-  (def chk ((ok bool)) -> i64
-    (if ok 0 1))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Image construction and comparison helpers
-  ;; ---------------------------------------------------------------------------
-
-  ;; Fills an RGBA8 u8-vec with a single (r, g, b, a) pixel color.
-  (def- fill-solid-rgba! ((buf !u8-vec) (i i64) (n i64) (px i64)) -> u8-vec
-    (if (fx>= i n)
-      buf
-      (fill-solid-rgba! (u8-vec-set-u32 buf (fxshl i 2) px) (fx+ i 1) n px)))
+  (def chk ((ok bool)) -> i64 (solid/chk ok))
 
   ;; Builds a solid w x h RGBA8 image.
-  (def mk-solid-rgba ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> img/Image
-    (let* ((n (fx* w h))
-           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24)))))
-           (buf (fill-solid-rgba! (u8-vec-make (fxshl n 2) 0) 0 n px)))
-      (match (img/image-make w h 4 8 buf)
-        ((res/Ok im) im)
-        ((res/Err e) (error e)))))
-
-  ;; Fills a solid RGB8 u8-vec.
-  (def- fill-solid-rgb! ((buf !u8-vec) (i i64) (n i64) (r i64) (g i64) (b i64)) -> u8-vec
-    (if (fx>= i n)
-      buf
-      (let* ((p (fx* i 3))
-             ((b1 !u8-vec) (u8-vec-set buf p r))
-             ((b2 !u8-vec) (u8-vec-set b1 (fx+ p 1) g))
-             ((b3 !u8-vec) (u8-vec-set b2 (fx+ p 2) b)))
-        (fill-solid-rgb! b3 (fx+ i 1) n r g b))))
+  (def mk-solid-rgba ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> img/Image (solid/mk-solid-rgba w h r g b a))
 
   ;; Builds a solid w x h RGB8 image.
-  (def mk-solid-rgb ((w i64) (h i64) (r i64) (g i64) (b i64)) -> img/Image
-    (let* ((n (fx* w h))
-           (buf (fill-solid-rgb! (u8-vec-make (fx* n 3) 0) 0 n r g b)))
-      (match (img/image-make w h 3 8 buf)
-        ((res/Ok im) im)
-        ((res/Err e) (error e)))))
-
-  ;; Fills a smooth vertical gradient RGBA8 image (compressible for 1080p default-opts test).
-  (def- fill-grad-row! ((buf !u8-vec) (off i64) (x i64) (w i64) (px i64)) -> !u8-vec
-    (if (fx>= x w)
-      buf
-      (fill-grad-row! (u8-vec-set-u32 buf (fx+ off (fxshl x 2)) px) off (fx+ x 1) w px)))
-
-  ;; Fills all rows of a vertical gradient RGBA8 image.
-  (def- fill-grad-rows! ((buf !u8-vec) (y i64) (w i64) (h i64) (shift i64)) -> u8-vec
-    (if (fx>= y h)
-      buf
-      (let* ((r (fxand (fx+ (fxshr y 2) shift) 255))
-             (g (fxand (fx+ (fxshr y 3) (fxshl shift 1)) 255))
-             (b (fxand (fx- 255 (fxshr y 2)) 255))
-             (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl 255 24)))))
-             ((b1 !u8-vec) (fill-grad-row! buf (fxshl (fx* y w) 2) 0 w px)))
-        (fill-grad-rows! b1 (fx+ y 1) w h shift))))
+  (def mk-solid-rgb ((w i64) (h i64) (r i64) (g i64) (b i64)) -> img/Image (solid/mk-solid-rgb w h r g b))
 
   ;; Builds a w x h compressible vertical-gradient RGBA8 image.
-  (def mk-grad-rgba ((w i64) (h i64) (shift i64)) -> img/Image
-    (let ((buf (fill-grad-rows! (u8-vec-make (fxshl (fx* w h) 2) 0) 0 w h shift)))
-      (match (img/image-make w h 4 8 buf)
-        ((res/Ok im) im)
-        ((res/Err e) (error e)))))
-
-  ;; Paints a solid RGBA8 rectangle into a fresh copy of base RGBA8 image.
-  (def- paint-rect-px! ((dst !u8-vec) (w i64) (rx i64) (ry i64) (rw i64) (rh i64)
-                        (y i64) (x i64) (px i64)) -> u8-vec
-    (cond
-      ((fx>= y rh) dst)
-      ((fx>= x rw) (paint-rect-px! dst w rx ry rw rh (fx+ y 1) 0 px))
-      (t (let ((off (fxshl (fx+ (fx* (fx+ ry y) w) (fx+ rx x)) 2)))
-           (paint-rect-px! (u8-vec-set-u32 dst off px) w rx ry rw rh y (fx+ x 1) px)))))
+  (def mk-grad-rgba ((w i64) (h i64) (shift i64)) -> img/Image (grad/mk-grad-rgba w h shift))
 
   ;; Clones an RGBA8 image and paints a solid rectangle at (rx, ry, rw, rh).
   (def with-rect-rgba ((base img/Image) (rx i64) (ry i64) (rw i64) (rh i64)
-                        (r i64) (g i64) (b i64) (a i64)) -> img/Image
-    (let* ((w (img/image-width base))
-           (h (img/image-height base))
-           (src (img/image-bytes base))
-           (nbytes (u8-vec-len src))
-           ((cp !u8-vec) (u8-vec-copy-str (u8-vec-make nbytes 0) 0 (bytes-from-tvec src 0 nbytes)))
-           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24)))))
-           (out (paint-rect-px! cp w rx ry rw rh 0 0 px)))
-      (match (img/image-make w h 4 8 out)
-        ((res/Ok im) im)
-        ((res/Err e) (error e)))))
+                       (r i64) (g i64) (b i64) (a i64)) -> img/Image
+    (grad/with-rect-rgba base rx ry rw rh r g b a))
 
   ;; Compares two lists of decoded WebpFrames for identical count, durations, and composited RGBA pixels.
-  (def frames-equal? ((as (list webp/WebpFrame)) (bs (list webp/WebpFrame))) -> bool
-    (cond
-      ((and (null as) (null bs)) t)
-      ((or (null as) (null bs)) nil)
-      (t (let ((a (car as)) (b (car bs)))
-           (and (fx= (webp/webpframe-duration-ms a) (webp/webpframe-duration-ms b))
-                (img/image-equal? (webp/webpframe-image a) (webp/webpframe-image b))
-                (frames-equal? (cdr as) (cdr bs)))))))
+  (def frames-equal? ((as (list webp/WebpFrame)) (bs (list webp/WebpFrame))) -> bool (frames/frames-equal? as bs))
 
   ;; Decodes an animated WebP into a list of WebpFrames via webp-decode-anim-fold.
   (def decode-fold-frames ((wire str) (lim webp/WebpAnimLimits)) -> (res/Result (list webp/WebpFrame) str)
-    (match (webp/webp-decode-anim-fold wire lim nil (lambda ((acc (list webp/WebpFrame)) (fr webp/WebpFrame)) (cons fr acc)))
-      ((res/Err e) (res/Err e))
-      ((res/Ok pr) (res/Ok (reverse (car pr)))))))
+    (frames/decode-fold-frames wire lim))
+)
