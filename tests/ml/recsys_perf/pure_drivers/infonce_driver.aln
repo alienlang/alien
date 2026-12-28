@@ -1,0 +1,820 @@
+;;; Isolated host driver for the RecSys CUDA oracle and launch checks.
+(import cuda_oracle_support :as cu)
+
+(import ml.num :only (f64-abs f64-finite-p f64-nan-p))
+
+(import str :as s)
+
+(import macros :only (when))
+
+(extern-c c-exp "exp" ((v f64)) -> f64)
+
+(extern-c c-log "log" ((v f64)) -> f64)
+
+(extern-c c-sqrt "sqrt" ((v f64)) -> f64)
+
+;; Parse a trap mode supplied by the parent executable.
+(def- parse-mode ((text str)) -> i64
+  (let ((n (s/parse-int-strict text))) (if (null n) (error (cat "invalid trap argument: " text)) n))
+)
+
+;; Pack and decode the dtype used by this test case before evaluating the FP64 oracle.
+(def- pack-dt ((dt i64) (p i64) (i i64) (x f64)) -> f64 !ffi (cu/pack-elem dt p i x))
+
+;; Decode the stored device result using the same codec as the fixture.
+(def- unpack-dt ((dt i64) (p i64) (i i64)) -> f64 !ffi (cu/unpack-elem dt p i))
+
+;; Fill outputs with the original dtype-specific sentinel bit pattern.
+(def- fill-nan-dt ((dt i64) (p i64) (n i64)) -> bool !ffi (let ((i 0)) (fill-nan-elements! dt p n i) t))
+
+;; Fill nan elements.
+(def- fill-nan-elements! ((dt i64) (p i64) (n i64) (i i64)) -> bool !ffi
+  (if (fx< i n)
+    (progn
+      (cond
+        ((fx= dt 0) (ffi-write-i32 p (fx* i 4) 2143289344))
+        (t (ffi-write-u16 p (fx* i 2) (if (fx= dt 1) 32704 32256))))
+      (let ((i (fx+ i 1))) (fill-nan-elements! dt p n i)))
+    nil))
+
+;; InfoNCE loss and gradient parity, including output sentinel and guard checks.
+(def- test-infonce ((cuda (map str i64)) (dir str) (kn str) (dt i64) (batches i64) (candidates i64) (flags i64)
+                    (misalign i64) (exact-only i64)) -> i64 (!io !fs-ro !exec !try !ffi)
+  (catch-return
+    (let* ((path "")
+           (path (cat dir "/" kn ".ptx"))
+           (ptx (read-file path)))
+      (when (equal ptx "") (return-val 1))
+      (let* ((module-handle (cu/alloc 8))
+             (kernel (cu/alloc 8)))
+        (defer (cu/release kernel) (cu/release module-handle))
+        (when (or (not (fx= (cu/load-ex cuda module-handle ptx 0 0 0) 0))
+                  (not (fx= (cu/function cuda kernel (ffi-read-i64-fx module-handle 0) kn) 0)))
+          (return-val 1))
+        (let* ((bn (fx* batches candidates))
+               (esz (if (fx= dt 0) 4 2))
+               (sb (fx* bn esz))
+               (pb (fx* batches 4))
+               (lqb (fx* candidates 4))
+               (guard (if (not (fx= exact-only 0)) 0 64))
+               (pad (cond ((not (fx= exact-only 0)) 0) ((not (fx= misalign 0)) (if (fx= dt 0) 4 2)) (t 0)))
+               (pad4 (cond ((not (fx= exact-only 0)) 0) ((not (fx= misalign 0)) 4) (t 0)))
+               (hsim (cu/alloc sb))
+               (hds (cu/alloc (fx+ (fx+ sb (fx* 2 guard)) 16)))
+               (hpos (cu/alloc pb))
+               (hlq (cu/alloc lqb))
+               (hlo (cu/alloc (fx+ (fx+ pb (fx* 2 guard)) 16)))
+               (dsim (cu/alloc (fx* bn 8)))
+               (rlo (cu/alloc (fx* batches 8)))
+               (rds (cu/alloc (fx* bn 8)))
+               (rng (cu/slot-u64 (cu/seed-xor 11400714819323198485
+                                              (fx+
+                                                   (fx+
+                                                        (fx+ (fx+ (fx* batches 131) (fx* candidates 17))
+                                                             (fx* dt 7)) (fx* flags 3)) misalign)))))
+          (defer
+            (cu/release rng)
+            (cu/release rds)
+            (cu/release rlo)
+            (cu/release dsim)
+            (cu/release hlo)
+            (cu/release hlq)
+            (cu/release hpos)
+            (cu/release hds)
+            (cu/release hsim))
+          (let* ((i 0)) (seed-similarity! dt bn hsim dsim rng i))
+          (let* ((batch 0)) (seed-positive-indices! batches candidates hpos batch))
+          (let* ((j 0)) (seed-log-q! candidates hlq rng j))
+          (let* ((inv-tau (cu/f32-round 12.5))
+                 (scale (cu/f32-round (f64/ (cu/f32-round 1.0) (cu/f32-round (f64 batches))))))
+            (let* ((batch 0))
+              (reference-infonce! batches candidates flags hpos hlq dsim rlo rds inv-tau scale batch))
+            (cu/fill! hds 127 (fx+ (fx+ sb (fx* 2 guard)) 16))
+            (cu/fill! hlo 127 (fx+ (fx+ pb (fx* 2 guard)) 16))
+            (fill-nan-dt dt (fx+ (fx+ hds guard) pad) bn)
+            (fill-nan-dt 0 (fx+ (fx+ hlo guard) pad4) batches)
+            (launch-and-check-infonce! cuda kn dt batches candidates flags kernel bn sb pb lqb guard pad pad4
+                                hsim hds hpos hlq hlo rlo rds inv-tau scale)))))))
+
+;; Submit InfoNCE, then check guards, losses and gradients.
+(def- launch-and-check-infonce! ((cuda (map str i64)) (kn str) (dt i64) (batches i64) (candidates i64)
+                                 (flags i64) (kernel i64) (bn i64) (sb i64) (pb i64) (lqb i64) (guard i64)
+                                 (pad i64) (pad4 i64) (hsim i64) (hds i64) (hpos i64) (hlq i64) (hlo i64)
+                                 (rlo i64) (rds i64) (inv-tau f64) (scale f64)) -> i64
+  (!io !fs-ro !exec !try !ffi)
+  (catch-return
+    (let* ((dsim0 (cu/alloc 8))
+           (dpos0 (cu/alloc 8))
+           (dlq0 (cu/alloc 8))
+           (dlo0 (cu/alloc 8))
+           (dds0 (cu/alloc 8)))
+      (defer (cu/release dds0) (cu/release dlo0) (cu/release dlq0) (cu/release dpos0) (cu/release dsim0))
+      (cu/check (fx= (cu/device-alloc cuda dsim0 (fx+ sb pad)) 0) "device-alloc")
+      (cu/check (fx= (cu/device-alloc cuda dpos0 (fx+ pb pad4)) 0) "device-alloc")
+      (cu/check (fx= (cu/device-alloc cuda dlq0 (fx+ lqb pad4)) 0) "device-alloc")
+      (cu/check (fx= (cu/device-alloc cuda dlo0 (fx+ (fx+ pb (fx* 2 guard)) pad4)) 0) "device-alloc")
+      (cu/check (fx= (cu/device-alloc cuda dds0 (fx+ (fx+ sb (fx* 2 guard)) pad)) 0) "device-alloc")
+      (let* ((psim (cu/slot-u64 (fx+ (ffi-read-i64-fx dsim0 0) pad)))
+             (ppos (cu/slot-u64 (fx+ (ffi-read-i64-fx dpos0 0) pad4)))
+             (plq (cu/slot-u64 (fx+ (ffi-read-i64-fx dlq0 0) pad4)))
+             (plo (cu/slot-u64 (fx+ (fx+ (ffi-read-i64-fx dlo0 0) guard) pad4)))
+             (pds (cu/slot-u64 (fx+ (fx+ (ffi-read-i64-fx dds0 0) guard) pad))))
+        (defer (cu/release pds) (cu/release plo) (cu/release plq) (cu/release ppos) (cu/release psim))
+        (cu/check (fx= (cu/upload cuda (ffi-read-i64-fx psim 0) hsim sb) 0) "upload")
+        (cu/check (fx= (cu/upload cuda (ffi-read-i64-fx ppos 0) hpos pb) 0) "upload")
+        (cu/check (fx= (cu/upload cuda (ffi-read-i64-fx plq 0) hlq lqb) 0) "upload")
+        (cu/check (fx= (cu/upload cuda (ffi-read-i64-fx dlo0 0) hlo (fx+ (fx+ pb (fx* 2 guard)) pad4)) 0)
+                  "upload")
+        (cu/check (fx= (cu/upload cuda (ffi-read-i64-fx dds0 0) hds (fx+ (fx+ sb (fx* 2 guard)) pad)) 0)
+                  "upload")
+        (let* ((lbn (cu/slot-u64 bn))
+               (lb64 (cu/slot-u64 batches))
+               (ln64 (cu/slot-u64 candidates))
+               (uB (cu/slot-i32 batches))
+               (uN (cu/slot-i32 candidates))
+               (uT (cu/slot-i32 (cu/f32-bits inv-tau)))
+               (uS (cu/slot-i32 (cu/f32-bits scale)))
+               (uF (cu/slot-i32 flags))
+               (args (cu/arg-array (list psim lbn ppos lb64 plq ln64 plo lb64 pds lbn uB uN uT uS uF)))
+               (rc (cu/launch cuda (ffi-read-i64-fx kernel 0) batches 1 1 256 1 1 0 0 args 0))
+               (src (cu/synchronize cuda))
+               (fail (if (or (not (fx= rc 0)) (not (fx= src 0))) 1 0)))
+          (defer
+            (cu/release args)
+            (cu/release uF)
+            (cu/release uS)
+            (cu/release uT)
+            (cu/release uN)
+            (cu/release uB)
+            (cu/release ln64)
+            (cu/release lb64)
+            (cu/release lbn))
+          (let ((fail (if (fx= fail 0)
+                        (progn
+                          (cu/check
+                                    (fx=
+                                         (cu/download cuda hlo (ffi-read-i64-fx dlo0 0)
+                                                      (fx+ (fx+ pb (fx* 2 guard)) pad4)) 0) "download")
+                          (cu/check
+                                    (fx=
+                                         (cu/download cuda hds (ffi-read-i64-fx dds0 0)
+                                                      (fx+ (fx+ sb (fx* 2 guard)) pad)) 0) "download")
+                          (let* ((lr hlo)
+                                 (dr hds)
+                                 (k 0)
+                                 (fail (infonce-guards sb pb guard pad pad4 fail lr dr k))
+                                 (glo (fx+ (fx+ lr guard) pad4))
+                                 (gds (fx+ (fx+ dr guard) pad))
+                                 (atol (cond ((fx= dt 0) 3e-4) ((fx= dt 2) 5e-3) (t 2e-2)))
+                                 (rtol (cond ((fx= dt 0) 3e-4) ((fx= dt 2) 5e-3) (t 2e-2)))
+                                 (batch 0)
+                                 (fail (compare-loss kn batches candidates flags rlo fail glo atol rtol batch))
+                                 (i 0))
+                            (compare-gradient kn dt candidates flags bn rds fail gds atol rtol i)))
+                        (progn (print (cat "INCE LAUNCH FAIL " kn " rc=" (str rc) " src=" (str src))) fail))))
+            (cu/check-cleanup! (cu/device-free cuda (ffi-read-i64-fx dsim0 0)) "device-free")
+            (cu/check-cleanup! (cu/device-free cuda (ffi-read-i64-fx dpos0 0)) "device-free")
+            (cu/check-cleanup! (cu/device-free cuda (ffi-read-i64-fx dlq0 0)) "device-free")
+            (cu/check-cleanup! (cu/device-free cuda (ffi-read-i64-fx dlo0 0)) "device-free")
+            (cu/check-cleanup! (cu/device-free cuda (ffi-read-i64-fx dds0 0)) "device-free")
+            (return-val fail)))))))
+
+;; Seed similarity.
+(def- seed-similarity! ((dt i64) (bn i64) (hsim i64) (dsim i64) (rng i64) (i i64)) -> bool
+  (!io !fs-ro !exec !try !ffi)
+  (if (fx< i bn)
+    (progn
+      (ffi-write-f64 dsim (fx* i 8) (pack-dt dt hsim i (f64* (cu/random-f64 rng) 1.2)))
+      (let ((i (fx+ i 1))) (seed-similarity! dt bn hsim dsim rng i)))
+    nil))
+
+;; Seed positive indices.
+(def- seed-positive-indices! ((batches i64) (candidates i64) (hpos i64) (batch i64)) -> bool
+  (!io !fs-ro !exec !try !ffi)
+  (if (fx< batch batches)
+    (progn
+      (ffi-write-i32 hpos (fx* batch 4) (fxmod (fx+ (fx* batch 7) 3) candidates))
+      (let ((batch (fx+ batch 1))) (seed-positive-indices! batches candidates hpos batch)))
+    nil))
+
+;; Seed log q.
+(def- seed-log-q! ((candidates i64) (hlq i64) (rng i64) (j i64)) -> bool (!io !fs-ro !exec !try !ffi)
+  (if (fx< j candidates)
+    (progn
+      (ffi-write-f32 hlq (fx* j 4) (cu/f32-round (f64- -1.0 (f64* (f64-abs (cu/random-f64 rng)) 3.0))))
+      (let ((j (fx+ j 1))) (seed-log-q! candidates hlq rng j)))
+    nil))
+
+;; Reference infonce.
+(def- reference-infonce! ((batches i64) (candidates i64) (flags i64) (hpos i64) (hlq i64) (dsim i64) (rlo i64)
+                          (rds i64) (inv-tau f64) (scale f64) (batch i64)) -> bool (!io !fs-ro !exec !try !ffi)
+  (if (fx< batch batches)
+    (let* ((ptr (ffi-read-i32 hpos (fx* batch 4)))
+           (mx -1e300)
+           (mx (let* ((j 0)) (row-max-logit candidates flags hlq dsim inv-tau batch mx j)))
+           (zz 0.0)
+           (zz (let* ((j 0)) (row-sum-exp candidates flags hlq dsim inv-tau batch mx zz j)))
+           (zp (f64- (f64* (ffi-read-f64 dsim (fx* (fx+ (fx* batch candidates) ptr) 8)) inv-tau)
+                     (if (not (fx= flags 0)) (ffi-read-f32 hlq (fx* ptr 4)) 0.0))))
+      (ffi-write-f64 rlo (fx* batch 8) (f64- (c-log zz) (f64- zp mx)))
+      (let* ((j 0)) (reference-gradient! candidates flags hlq dsim rds inv-tau scale batch ptr mx zz j))
+      (let ((batch (fx+ batch 1)))
+        (reference-infonce! batches candidates flags hpos hlq dsim rlo rds inv-tau scale batch)))
+    nil))
+
+;; Row max logit.
+(def- row-max-logit ((candidates i64) (flags i64) (hlq i64) (dsim i64) (inv-tau f64) (batch i64) (mx f64) (j i64)) -> f64 (!io !fs-ro !exec !try !ffi)
+  (if (fx< j candidates)
+    (bind ((mx f64) (j i64))
+      (let* ((z (f64- (f64* (ffi-read-f64 dsim (fx* (fx+ (fx* batch candidates) j) 8)) inv-tau)
+                      (if (not (fx= flags 0)) (ffi-read-f32 hlq (fx* j 4)) 0.0)))
+             (mx (if (f64> z mx) z mx))
+             (j (fx+ j 1)))
+        (values mx j))
+      (row-max-logit candidates flags hlq dsim inv-tau batch mx j))
+    mx))
+
+;; Row sum exp.
+(def- row-sum-exp ((candidates i64) (flags i64) (hlq i64) (dsim i64) (inv-tau f64) (batch i64) (mx f64) (zz f64)
+                   (j i64)) -> f64 (!io !fs-ro !exec !try !ffi)
+  (if (fx< j candidates)
+    (bind ((zz f64) (j i64))
+      (let* ((z (f64- (f64* (ffi-read-f64 dsim (fx* (fx+ (fx* batch candidates) j) 8)) inv-tau)
+                      (if (not (fx= flags 0)) (ffi-read-f32 hlq (fx* j 4)) 0.0)))
+             (zz (f64+ zz (c-exp (f64- z mx))))
+             (j (fx+ j 1)))
+        (values zz j))
+      (row-sum-exp candidates flags hlq dsim inv-tau batch mx zz j))
+    zz))
+
+;; Reference gradient.
+(def- reference-gradient! ((candidates i64) (flags i64) (hlq i64) (dsim i64) (rds i64) (inv-tau f64) (scale f64)
+                           (batch i64) (ptr i64) (mx f64) (zz f64) (j i64)) -> bool
+  (!io !fs-ro !exec !try !ffi)
+  (if (fx< j candidates)
+    (let* ((z (f64- (f64* (ffi-read-f64 dsim (fx* (fx+ (fx* batch candidates) j) 8)) inv-tau)
+                    (if (not (fx= flags 0)) (ffi-read-f32 hlq (fx* j 4)) 0.0)))
+           (pj (f64/ (c-exp (f64- z mx)) zz)))
+      (ffi-write-f64 rds (fx* (fx+ (fx* batch candidates) j) 8)
+                     (f64* (f64* scale inv-tau) (f64- pj (if (fx= j ptr) 1.0 0.0))))
+      (let ((j (fx+ j 1))) (reference-gradient! candidates flags hlq dsim rds inv-tau scale batch ptr mx zz j)))
+    nil))
+
+;; Infonce guards.
+(def- infonce-guards ((sb i64) (pb i64) (guard i64) (pad i64) (pad4 i64) (fail i64) (lr i64) (dr i64) (k i64)) -> i64 (!io !fs-ro !exec !try !ffi)
+  (if (fx< k guard)
+    (let* ((fail (if (or (not (fx= (ffi-read-u8 lr k) 127))
+                         (not (fx= (ffi-read-u8 lr (fx+ (fx+ (fx+ guard pad4) pb) k)) 127))
+                         (not (fx= (ffi-read-u8 dr k) 127))
+                         (not (fx= (ffi-read-u8 dr (fx+ (fx+ (fx+ guard pad) sb) k)) 127)))
+                   1
+                   fail))
+           (k (fx+ k 1)))
+      (infonce-guards sb pb guard pad pad4 fail lr dr k))
+    fail))
+
+;; Compare loss.
+(def- compare-loss ((kn str) (batches i64) (candidates i64) (flags i64) (rlo i64) (fail i64) (glo i64) (atol f64)
+                    (rtol f64) (batch i64)) -> i64 (!io !fs-ro !exec !try !ffi)
+  (if (and (fx< batch batches) (fx= fail 0))
+    (let* ((fail (if (or (not (f64-finite-p (ffi-read-f32 glo (fx* batch 4))))
+                         (f64> (f64-abs (f64- (ffi-read-f32 glo (fx* batch 4)) (ffi-read-f64 rlo (fx* batch 8))))
+                               (f64+ atol (f64* rtol (f64-abs (ffi-read-f64 rlo (fx* batch 8)))))))
+                   (let ((fail 1))
+                     (print (cat "INCE LOSS FAIL " kn " N=" (str candidates) " f=" (str flags) " b=" (str batch)
+                                 " got=" (str (ffi-read-f32 glo (fx* batch 4))) " ref="
+                                 (str (ffi-read-f64 rlo (fx* batch 8)))))
+                     fail)
+                   fail))
+           (batch (fx+ batch 1)))
+      (compare-loss kn batches candidates flags rlo fail glo atol rtol batch))
+    fail))
+
+;; Compare gradient.
+(def- compare-gradient ((kn str) (dt i64) (candidates i64) (flags i64) (bn i64) (rds i64) (fail i64) (gds i64)
+                        (atol f64) (rtol f64) (i i64)) -> i64 (!io !fs-ro !exec !try !ffi)
+  (if (and (fx< i bn) (fx= fail 0))
+    (bind ((fail i64) (i i64))
+      (let* ((guarded (unpack-dt dt gds i))
+             (fail (if (or (not (f64-finite-p guarded))
+                           (f64> (f64-abs (f64- guarded (ffi-read-f64 rds (fx* i 8))))
+                                 (f64+ atol (f64* rtol (f64-abs (ffi-read-f64 rds (fx* i 8)))))))
+                     (let ((fail 1))
+                       (print (cat "INCE GRAD FAIL " kn " N=" (str candidates) " f=" (str flags) " i="
+                                   (str i) " got=" (str guarded) " ref=" (str (ffi-read-f64 rds (fx* i 8)))))
+                       fail)
+                     fail))
+             (i (fx+ i 1)))
+        (values fail i))
+      (compare-gradient kn dt candidates flags bn rds fail gds atol rtol i))
+    fail))
+
+;; L2 normalization forward/backward checks with independent native outputs.
+(def- test-l2norm ((cuda (map str i64)) (dir str) (kn str) (dt i64) (batches i64) (dim i64) (misalign i64)
+                   (exact-only i64)) -> i64 (!io !fs-ro !exec !try !ffi)
+  (catch-return
+    (let* ((path "")
+           (path (cat dir "/" kn ".ptx"))
+           (ptx (read-file path)))
+      (when (equal ptx "") (return-val 1))
+      (let* ((module-handle (cu/alloc 8))
+             (kernel (cu/alloc 8)))
+        (defer (cu/release kernel) (cu/release module-handle))
+        (when (or (not (fx= (cu/load-ex cuda module-handle ptx 0 0 0) 0))
+                  (not (fx= (cu/function cuda kernel (ffi-read-i64-fx module-handle 0) kn) 0)))
+          (return-val 1))
+        (let* ((bd (fx* batches dim))
+               (esz (if (fx= dt 0) 4 2))
+               (xb (fx* bd esz))
+               (ib (fx* batches 4))
+               (guard (if (not (fx= exact-only 0)) 0 64))
+               (pad (cond ((not (fx= exact-only 0)) 0) ((not (fx= misalign 0)) (if (fx= dt 0) 4 2)) (t 0)))
+               (pad4 (cond ((not (fx= exact-only 0)) 0) ((not (fx= misalign 0)) 4) (t 0)))
+               (hx (cu/alloc xb))
+               (hdy (cu/alloc xb))
+               (hy (cu/alloc (fx+ (fx+ xb (fx* 2 guard)) 16)))
+               (hdx (cu/alloc (fx+ (fx+ xb (fx* 2 guard)) 16)))
+               (hinv (cu/alloc (fx+ (fx+ ib (fx* 2 guard)) 16)))
+               (dx-in (cu/alloc (fx* bd 8)))
+               (ddy (cu/alloc (fx* bd 8)))
+               (ry (cu/alloc (fx* bd 8)))
+               (rinv (cu/alloc (fx* batches 8)))
+               (rdx (cu/alloc (fx* bd 8)))
+               (rng (cu/slot-u64 (cu/seed-xor 1311768467463790320
+                                              (fx+ (fx+ (fx+ (fx* batches 97) (fx* dim 31)) (fx* dt 5)) misalign)))))
+          (defer
+            (cu/release rng)
+            (cu/release rdx)
+            (cu/release rinv)
+            (cu/release ry)
+            (cu/release ddy)
+            (cu/release dx-in)
+            (cu/release hinv)
+            (cu/release hdx)
+            (cu/release hy)
+            (cu/release hdy)
+            (cu/release hx))
+          (let* ((i 0)) (seed-l2norm! dt bd hx hdy dx-in ddy rng i))
+          (let* ((eps (cu/f32-round 1e-5)))
+            (let* ((batch 0)) (reference-l2norm! batches dim dx-in ddy ry rinv rdx eps batch))
+            (cu/fill! hy 127 (fx+ (fx+ xb (fx* 2 guard)) 16))
+            (cu/fill! hdx 127 (fx+ (fx+ xb (fx* 2 guard)) 16))
+            (cu/fill! hinv 127 (fx+ (fx+ ib (fx* 2 guard)) 16))
+            (fill-nan-dt dt (fx+ (fx+ hy guard) pad) bd)
+            (fill-nan-dt dt (fx+ (fx+ hdx guard) pad) bd)
+            (fill-nan-dt 0 (fx+ (fx+ hinv guard) pad4) batches)
+            (launch-and-check-l2norm! cuda kn dt batches dim kernel bd xb ib guard pad pad4 hx hdy hy hdx hinv
+                                ry rdx eps)))))))
+
+;; Run both L2Norm directions and check guarded outputs.
+(def- launch-and-check-l2norm! ((cuda (map str i64)) (kn str) (dt i64) (batches i64) (dim i64) (kernel i64)
+                                (bd i64) (xb i64) (ib i64) (guard i64) (pad i64) (pad4 i64) (hx i64) (hdy i64)
+                                (hy i64) (hdx i64) (hinv i64) (ry i64) (rdx i64) (eps f64)) -> i64
+  (!io !fs-ro !exec !try !ffi)
+  (catch-return
+    (let* ((dx0 (cu/alloc 8))
+           (ddy0 (cu/alloc 8))
+           (dinv0 (cu/alloc 8))
+           (dy0 (cu/alloc 8))
+           (ddx0 (cu/alloc 8)))
+      (defer (cu/release ddx0) (cu/release dy0) (cu/release dinv0) (cu/release ddy0) (cu/release dx0))
+      (cu/check (fx= (cu/device-alloc cuda dx0 (fx+ xb pad)) 0) "device-alloc")
+      (cu/check (fx= (cu/device-alloc cuda ddy0 (fx+ xb pad)) 0) "device-alloc")
+      (cu/check (fx= (cu/device-alloc cuda dinv0 (fx+ (fx+ ib (fx* 2 guard)) pad4)) 0) "device-alloc")
+      (cu/check (fx= (cu/device-alloc cuda dy0 (fx+ (fx+ xb (fx* 2 guard)) pad)) 0) "device-alloc")
+      (cu/check (fx= (cu/device-alloc cuda ddx0 (fx+ (fx+ xb (fx* 2 guard)) pad)) 0) "device-alloc")
+      (let* ((px (cu/slot-u64 (fx+ (ffi-read-i64-fx dx0 0) pad)))
+             (pdy (cu/slot-u64 (fx+ (ffi-read-i64-fx ddy0 0) pad)))
+             (pinv (cu/slot-u64 (fx+ (fx+ (ffi-read-i64-fx dinv0 0) guard) pad4)))
+             (py (cu/slot-u64 (fx+ (fx+ (ffi-read-i64-fx dy0 0) guard) pad)))
+             (pdx (cu/slot-u64 (fx+ (fx+ (ffi-read-i64-fx ddx0 0) guard) pad))))
+        (defer (cu/release pdx) (cu/release py) (cu/release pinv) (cu/release pdy) (cu/release px))
+        (cu/check (fx= (cu/upload cuda (ffi-read-i64-fx px 0) hx xb) 0) "upload")
+        (cu/check (fx= (cu/upload cuda (ffi-read-i64-fx pdy 0) hdy xb) 0) "upload")
+        (cu/check (fx= (cu/upload cuda (ffi-read-i64-fx dinv0 0) hinv (fx+ (fx+ ib (fx* 2 guard)) pad4)) 0)
+                  "upload")
+        (cu/check (fx= (cu/upload cuda (ffi-read-i64-fx dy0 0) hy (fx+ (fx+ xb (fx* 2 guard)) pad)) 0) "upload")
+        (cu/check (fx= (cu/upload cuda (ffi-read-i64-fx ddx0 0) hdx (fx+ (fx+ xb (fx* 2 guard)) pad)) 0)
+                  "upload")
+        (let* ((lbd (cu/slot-u64 bd))
+               (lb64 (cu/slot-u64 batches))
+               (uB (cu/slot-i32 batches))
+               (uD (cu/slot-i32 dim))
+               (uE (cu/slot-i32 (cu/f32-bits eps)))
+               (m0 (cu/slot-i32 0))
+               (m1 (cu/slot-i32 1))
+               (af (cu/arg-array (list px lbd px lbd pinv lb64 py lbd uB uD uE m0)))
+               (ab (cu/arg-array (list py lbd pdy lbd pinv lb64 pdx lbd uB uD uE m1)))
+               (rc1 (cu/launch cuda (ffi-read-i64-fx kernel 0) batches 1 1 256 1 1 0 0 af 0))
+               (s1 (cu/synchronize cuda))
+               (rc2 (if (and (fx= rc1 0) (fx= s1 0))
+                      (cu/launch cuda (ffi-read-i64-fx kernel 0) batches 1 1 256 1 1 0 0 ab 0)
+                      rc1))
+               (s2 (if (fx= rc2 0) (cu/synchronize cuda) s1))
+               (fail (if (or (not (fx= rc1 0)) (not (fx= s1 0)) (not (fx= rc2 0)) (not (fx= s2 0))) 1 0)))
+          (defer
+            (cu/release ab)
+            (cu/release af)
+            (cu/release m1)
+            (cu/release m0)
+            (cu/release uE)
+            (cu/release uD)
+            (cu/release uB)
+            (cu/release lb64)
+            (cu/release lbd))
+          (let ((fail (if (fx= fail 0)
+                        (progn
+                          (cu/check
+                                    (fx=
+                                         (cu/download cuda hinv (ffi-read-i64-fx dinv0 0)
+                                                      (fx+ (fx+ ib (fx* 2 guard)) pad4)) 0) "download")
+                          (cu/check
+                                    (fx=
+                                         (cu/download cuda hy (ffi-read-i64-fx dy0 0)
+                                                      (fx+ (fx+ xb (fx* 2 guard)) pad)) 0) "download")
+                          (cu/check
+                                    (fx=
+                                         (cu/download cuda hdx (ffi-read-i64-fx ddx0 0)
+                                                      (fx+ (fx+ xb (fx* 2 guard)) pad)) 0) "download")
+                          (let* ((ir hinv)
+                                 (k 0)
+                                 (fail (l2norm-guards xb ib guard pad pad4 hy hdx fail ir k))
+                                 (atol (cond ((fx= dt 0) 3e-4) ((fx= dt 2) 5e-3) (t 2e-2)))
+                                 (rtol (cond ((fx= dt 0) 3e-4) ((fx= dt 2) 5e-3) (t 2e-2)))
+                                 (i 0))
+                            (compare-l2norm kn dt dim bd guard pad hy hdx ry rdx fail atol rtol i)))
+                        (progn
+                          (print (cat "L2 LAUNCH FAIL " kn " rc=" (str rc1) "/" (str rc2) " src=" (str s1) "/"
+                                      (str s2)))
+                          fail))))
+            (cu/check-cleanup! (cu/device-free cuda (ffi-read-i64-fx dx0 0)) "device-free")
+            (cu/check-cleanup! (cu/device-free cuda (ffi-read-i64-fx ddy0 0)) "device-free")
+            (cu/check-cleanup! (cu/device-free cuda (ffi-read-i64-fx dinv0 0)) "device-free")
+            (cu/check-cleanup! (cu/device-free cuda (ffi-read-i64-fx dy0 0)) "device-free")
+            (cu/check-cleanup! (cu/device-free cuda (ffi-read-i64-fx ddx0 0)) "device-free")
+            (return-val fail)))))))
+
+;; Seed l2norm.
+(def- seed-l2norm! ((dt i64) (bd i64) (hx i64) (hdy i64) (dx-in i64) (ddy i64) (rng i64) (i i64)) -> bool
+  (!io !fs-ro !exec !try !ffi)
+  (if (fx< i bd)
+    (progn
+      (ffi-write-f64 dx-in (fx* i 8) (pack-dt dt hx i (f64* (cu/random-f64 rng) 2.0)))
+      (ffi-write-f64 ddy (fx* i 8) (pack-dt dt hdy i (f64* (cu/random-f64 rng) 2.0)))
+      (let ((i (fx+ i 1))) (seed-l2norm! dt bd hx hdy dx-in ddy rng i)))
+    nil))
+
+;; Reference l2norm.
+(def- reference-l2norm! ((batches i64) (dim i64) (dx-in i64) (ddy i64) (ry i64) (rinv i64) (rdx i64) (eps f64)
+                         (batch i64)) -> bool (!io !fs-ro !exec !try !ffi)
+  (if (fx< batch batches)
+    (let* ((ss 0.0)
+           (ss (let* ((col 0)) (row-square-sum dim dx-in batch ss col)))
+           (inv (f64/ 1.0 (c-sqrt (f64+ ss eps)))))
+      (ffi-write-f64 rinv (fx* batch 8) inv)
+      (let* ((dot 0.0)
+             (batch (let ((dot (let* ((col 0))
+                                 (reference-forward-and-dot! dim dx-in ddy ry batch inv dot col))))
+                      (let* ((col 0)) (reference-backward! dim ddy ry rdx batch inv dot col))
+                      (fx+ batch 1))))
+        (reference-l2norm! batches dim dx-in ddy ry rinv rdx eps batch)))
+    nil))
+
+;; Row square sum.
+(def- row-square-sum ((dim i64) (dx-in i64) (batch i64) (ss f64) (col i64)) -> f64 (!io !fs-ro !exec !try !ffi)
+  (if (fx< col dim)
+    (bind ((ss f64) (col i64))
+      (let* ((v (ffi-read-f64 dx-in (fx* (fx+ (fx* batch dim) col) 8)))
+             (ss (f64+ ss (f64* v v)))
+             (col (fx+ col 1)))
+        (values ss col))
+      (row-square-sum dim dx-in batch ss col))
+    ss))
+
+;; Reference forward and dot.
+(def- reference-forward-and-dot! ((dim i64) (dx-in i64) (ddy i64) (ry i64) (batch i64) (inv f64) (dot f64)
+                                  (col i64)) -> f64 (!io !fs-ro !exec !try !ffi)
+  (if (fx< col dim)
+    (bind ((dot f64) (col i64))
+      (let* ((yv (f64* (ffi-read-f64 dx-in (fx* (fx+ (fx* batch dim) col) 8)) inv)))
+        (ffi-write-f64 ry (fx* (fx+ (fx* batch dim) col) 8) yv)
+        (let* ((dot (f64+ dot (f64* yv (ffi-read-f64 ddy (fx* (fx+ (fx* batch dim) col) 8)))))
+               (col (fx+ col 1)))
+          (values dot col)))
+      (reference-forward-and-dot! dim dx-in ddy ry batch inv dot col))
+    dot))
+
+;; Reference backward.
+(def- reference-backward! ((dim i64) (ddy i64) (ry i64) (rdx i64) (batch i64) (inv f64) (dot f64) (col i64)) -> bool
+  (!io !fs-ro !exec !try !ffi)
+  (if (fx< col dim)
+    (progn
+      (ffi-write-f64 rdx (fx* (fx+ (fx* batch dim) col) 8)
+                     (f64*
+                           (f64- (ffi-read-f64 ddy (fx* (fx+ (fx* batch dim) col) 8))
+                                 (f64* (ffi-read-f64 ry (fx* (fx+ (fx* batch dim) col) 8)) dot)) inv))
+      (let ((col (fx+ col 1))) (reference-backward! dim ddy ry rdx batch inv dot col)))
+    nil))
+
+;; L2norm guards.
+(def- l2norm-guards ((xb i64) (ib i64) (guard i64) (pad i64) (pad4 i64) (hy i64) (hdx i64) (fail i64) (ir i64)
+                     (k i64)) -> i64 (!io !fs-ro !exec !try !ffi)
+  (if (fx< k guard)
+    (let* ((fail (if (or (not (fx= (ffi-read-u8 ir k) 127))
+                         (not (fx= (ffi-read-u8 ir (fx+ (fx+ (fx+ guard pad4) ib) k)) 127))
+                         (not (fx= (ffi-read-u8 hy k) 127))
+                         (not (fx= (ffi-read-u8 hy (fx+ (fx+ (fx+ guard pad) xb) k)) 127))
+                         (not (fx= (ffi-read-u8 hdx k) 127))
+                         (not (fx= (ffi-read-u8 hdx (fx+ (fx+ (fx+ guard pad) xb) k)) 127)))
+                   1
+                   fail))
+           (k (fx+ k 1)))
+      (l2norm-guards xb ib guard pad pad4 hy hdx fail ir k))
+    fail))
+
+;; Compare l2norm.
+(def- compare-l2norm ((kn str) (dt i64) (dim i64) (bd i64) (guard i64) (pad i64) (hy i64) (hdx i64) (ry i64)
+                      (rdx i64) (fail i64) (atol f64) (rtol f64) (i i64)) -> i64 (!io !fs-ro !exec !try !ffi)
+  (if (and (fx< i bd) (fx= fail 0))
+    (bind ((fail i64) (i i64))
+      (let* ((gy (unpack-dt dt (fx+ (fx+ hy guard) pad) i))
+             (gdx (unpack-dt dt (fx+ (fx+ hdx guard) pad) i))
+             (fail (if (or (not (f64-finite-p gy))
+                           (f64> (f64-abs (f64- gy (ffi-read-f64 ry (fx* i 8))))
+                                 (f64+ atol (f64* rtol (f64-abs (ffi-read-f64 ry (fx* i 8))))))
+                           (not (f64-finite-p gdx))
+                           (f64> (f64-abs (f64- gdx (ffi-read-f64 rdx (fx* i 8))))
+                                 (f64+ atol (f64* rtol (f64-abs (ffi-read-f64 rdx (fx* i 8)))))))
+                     (let ((fail 1)) (print (cat "L2 FAIL " kn " D=" (str dim) " i=" (str i))) fail)
+                     fail))
+             (i (fx+ i 1)))
+        (values fail i))
+      (compare-l2norm kn dt dim bd guard pad hy hdx ry rdx fail atol rtol i))
+    fail))
+
+;; Set every advertised length to UINT64_MAX to isolate bad shape checks.
+(def- unbounded-lengths! ((slots (list i64))) -> bool !ffi
+  (if (null slots) t
+    (progn
+      (ffi-write-u64 (car slots) 0 18446744073709551615)
+      (unbounded-lengths! (cdr slots)))))
+
+;; Mutate one InfoNCE launch argument or deliberately alias one range.
+(def- mutate-infonce! ((mode i64) (dt i64) (sim i64) (pos i64) (lq i64) (loss i64) (grad i64)
+                        (batches i64) (candidates i64) (tau i64) (scale i64) (flags i64)
+                        (ls i64) (lp i64) (l-lq i64) (ll i64) (ld i64)) -> bool !ffi
+  (let ((lengths (list ls lp l-lq ll ld)))
+    (cond
+      ((fx= mode 5) (ffi-write-i32 batches 0 0) (unbounded-lengths! lengths))
+      ((fx= mode 6) (ffi-write-i32 batches 0 65536) (unbounded-lengths! lengths))
+      ((fx= mode 7) (ffi-write-i32 batches 0 -1) (unbounded-lengths! lengths))
+      ((fx= mode 8) (ffi-write-i32 candidates 0 0) (unbounded-lengths! lengths))
+      ((fx= mode 9) (ffi-write-i32 candidates 0 8193) (unbounded-lengths! lengths))
+      ((fx= mode 10) (ffi-write-i32 tau 0 0))
+      ((fx= mode 11) (ffi-write-i32 tau 0 2143289344))
+      ((fx= mode 12) (ffi-write-i32 scale 0 (cu/narrow-s32 (cu/f32-bits -1.0))))
+      ((fx= mode 13) (ffi-write-i32 flags 0 2))
+      ((fx= mode 16) (ffi-write-i64 sim 0 (fx+ (ffi-read-i64-fx sim 0) (if (fx= dt 0) 2 1))))
+      ((fx= mode 17) (ffi-write-u64 ld 0 63))
+      ((fx= mode 18) (ffi-write-i64 grad 0 (ffi-read-i64-fx sim 0)))
+      ((fx= mode 19) (ffi-write-i64 loss 0 (ffi-read-i64-fx lq 0)))
+      ((fx= mode 20) (ffi-write-i64 pos 0 (fx+ (ffi-read-i64-fx pos 0) 2)))
+      ((fx= mode 21) (ffi-write-i64 lq 0 (fx+ (ffi-read-i64-fx lq 0) 2)))
+      ((fx= mode 22) (ffi-write-i64 loss 0 (fx+ (ffi-read-i64-fx loss 0) 2)))
+      ((fx= mode 23) (ffi-write-i64 loss 0 (ffi-read-i64-fx sim 0)))
+      ((fx= mode 24) (ffi-write-i64 loss 0 (ffi-read-i64-fx pos 0)))
+      ((fx= mode 25) (ffi-write-i64 grad 0 (ffi-read-i64-fx pos 0)))
+      (t nil))
+    t))
+
+;; Submit the InfoNCE guard case and return synchronous and asynchronous CUDA statuses.
+(def- launch-infonce-trap! ((cuda (map str i64)) (kernel i64) (dt i64) (mode i64)) -> (pair i64 i64) !ffi
+  (let* ((payload (fx* 64 (if (fx= dt 0) 4 2)))
+         (sim (cu/slot-u64 (cu/device-buffer cuda (fx+ payload 16))))
+         (pos (cu/slot-u64 (cu/device-buffer cuda 32)))
+         (lq (cu/slot-u64 (cu/device-buffer cuda 80)))
+         (loss (cu/slot-u64 (cu/device-buffer cuda 32)))
+         (grad (cu/slot-u64 (cu/device-buffer cuda (fx+ payload 16))))
+         (host-pos (cu/fixture-i32 (list 0 (if (fx= mode 15) -1 1) (if (fx= mode 14) 16 2) 3)))
+         (ls (cu/slot-u64 64)) (lp (cu/slot-u64 4)) (l-lq (cu/slot-u64 16))
+         (ll (cu/slot-u64 4)) (ld (cu/slot-u64 64))
+         (batches (cu/slot-i32 4)) (candidates (cu/slot-i32 16))
+         (tau (cu/slot-i32 (cu/f32-bits 10.0))) (scale (cu/slot-i32 (cu/f32-bits 0.25)))
+         (flags (cu/slot-i32 1))
+         (args (cu/arg-array (list sim ls pos lp lq l-lq loss ll grad ld batches candidates tau scale flags))))
+    (defer (cu/release args) (cu/release flags) (cu/release scale) (cu/release tau)
+           (cu/release candidates) (cu/release batches) (cu/release ld) (cu/release ll)
+           (cu/release l-lq) (cu/release lp) (cu/release ls) (cu/release host-pos)
+           (cu/release grad) (cu/release loss) (cu/release lq) (cu/release pos) (cu/release sim))
+    (cu/check (fx= (cu/upload cuda (ffi-read-i64-fx pos 0) host-pos 16) 0) "upload trap positions")
+    (mutate-infonce! mode dt sim pos lq loss grad batches candidates tau scale flags ls lp l-lq ll ld)
+    (let* ((rc (cu/launch cuda kernel (if (fx= mode 4) 5 4) (if (fx= mode 2) 2 1) (if (fx= mode 3) 2 1)
+                         (if (fx= mode 1) 128 256) 1 1 0 0 args 0))
+           (src (cu/synchronize cuda)))
+      (cons rc src))))
+
+;; Mutate the shape, mode, alignment or output range for the L2Norm launch.
+(def- mutate-l2norm! ((mode i64) (dt i64) (a i64) (inv i64) (out i64) (batches i64) (dim i64)
+                        (eps i64) (direction i64) (la i64) (lb i64) (li i64) (lo i64)) -> bool !ffi
+  (let ((lengths (list la lb li lo)))
+    (cond
+      ((fx= mode 3) (ffi-write-i32 batches 0 0) (unbounded-lengths! lengths))
+      ((fx= mode 4) (ffi-write-i32 batches 0 65536) (unbounded-lengths! lengths))
+      ((fx= mode 5) (ffi-write-i32 dim 0 0) (unbounded-lengths! lengths))
+      ((fx= mode 6) (ffi-write-i32 dim 0 4097) (unbounded-lengths! lengths))
+      ((fx= mode 7) (ffi-write-i32 eps 0 0))
+      ((fx= mode 8) (ffi-write-i32 eps 0 2143289344))
+      ((fx= mode 9) (ffi-write-i32 direction 0 2))
+      ((fx= mode 10) (ffi-write-i64 a 0 (fx+ (ffi-read-i64-fx a 0) (if (fx= dt 0) 2 1))))
+      ((fx= mode 11) (ffi-write-u64 lo 0 63))
+      ((fx= mode 12) (ffi-write-i64 out 0 (ffi-read-i64-fx a 0)))
+      ((fx= mode 13) (ffi-write-i64 inv 0 (ffi-read-i64-fx out 0)))
+      (t nil))
+    t))
+
+;; Each trap has its own context and four independent device allocations.
+(def- launch-l2norm-trap! ((cuda (map str i64)) (kernel i64) (dt i64) (mode i64)) -> (pair i64 i64) !ffi
+  (let* ((bytes (fx+ (fx* 64 (if (fx= dt 0) 4 2)) 16))
+         (a (cu/slot-u64 (cu/device-buffer cuda bytes))) (b (cu/slot-u64 (cu/device-buffer cuda bytes)))
+         (inv (cu/slot-u64 (cu/device-buffer cuda 32))) (out (cu/slot-u64 (cu/device-buffer cuda bytes)))
+         (la (cu/slot-u64 64)) (lb (cu/slot-u64 64)) (li (cu/slot-u64 4)) (lo (cu/slot-u64 64))
+         (batches (cu/slot-i32 4)) (dim (cu/slot-i32 16)) (eps (cu/slot-i32 (cu/f32-bits 1e-5)))
+         (direction (cu/slot-i32 0)) (args (cu/arg-array (list a la b lb inv li out lo batches dim eps direction))))
+    (defer (cu/release args) (cu/release direction) (cu/release eps) (cu/release dim) (cu/release batches)
+           (cu/release lo) (cu/release li) (cu/release lb) (cu/release la)
+           (cu/release out) (cu/release inv) (cu/release b) (cu/release a))
+    (mutate-l2norm! mode dt a inv out batches dim eps direction la lb li lo)
+    (let* ((rc (cu/launch cuda kernel (if (fx= mode 2) 5 4) 1 1 (if (fx= mode 1) 128 256) 1 1 0 0 args 0))
+           (src (cu/synchronize cuda)))
+      (cons rc src))))
+
+;; Require CUDA success at submission, followed by success or 719 as appropriate.
+(def- run-trap ((cuda (map str i64)) (dir str) (kn str) (is-l2 i64) (dt i64) (mode i64)) -> i64 (!io !fs-ro !try !ffi)
+  (let* ((kernel (cdr (cu/module-function cuda dir kn t)))
+         (statuses (if (fx= is-l2 0) (launch-infonce-trap! cuda kernel dt mode)
+                       (launch-l2norm-trap! cuda kernel dt mode)))
+         (rc (car statuses)) (src (cdr statuses)))
+    (if (and (fx= rc 0) (fx= src (if (fx= mode 0) 0 719))) 0
+      (progn (print (cat "TRAP FAIL " kn " mode=" (str mode) " rc=" (str rc) " src=" (str src))) 1))))
+
+;; Exercise all six kernels in both the guarded and exact-size matrices.
+(def- parity-matrix! ((cuda (map str i64)) (dir str) (san bool)) -> i64 (!io !fs-ro !exec !try !ffi)
+  (let ((dt 0)
+        (bad 0)
+        (dtypes (vec "f32" "bf16" "f16"))
+        (ns (vec 1 13 256 4096))
+        (ds (vec 1 13 256 1024))
+        (sns (vec 1 256 8192))
+        (sds (vec 1 256 4096)))
+    (run-dtypes! cuda dir san dt bad dtypes ns ds sns sds)))
+
+;; Run dtypes.
+(def- run-dtypes! ((cuda (map str i64)) (dir str) (san bool) (dt i64) (bad i64) (dtypes (vec str)) (ns (vec i64))
+                   (ds (vec i64)) (sns (vec i64)) (sds (vec i64))) -> i64 (!io !fs-ro !exec !try !ffi)
+  (if (fx< dt 3)
+    (let* ((bad (let ((ik (cat "alien_infonce_logq_fwd_bwd_" (at dtypes dt)))
+                      (lk (cat "alien_l2norm_fwd_bwd_" (at dtypes dt)))
+                      (i 0))
+                  (if san
+                    (run-exact-shapes! cuda dir dt bad sns sds ik lk i)
+                    (run-guarded-shapes! cuda dir dt bad ns ds ik lk i))))
+           (dt (fx+ dt 1)))
+      (run-dtypes! cuda dir san dt bad dtypes ns ds sns sds))
+    bad))
+
+;; Run exact shapes.
+(def- run-exact-shapes! ((cuda (map str i64)) (dir str) (dt i64) (bad i64) (sns (vec i64)) (sds (vec i64))
+                         (ik str) (lk str) (i i64)) -> i64 (!io !fs-ro !exec !try !ffi)
+  (if (fx< i 3)
+    (let* ((bad (fxor bad (test-infonce cuda dir ik dt 2 (at sns i) 1 0 1)))
+           (bad (fxor bad (test-l2norm cuda dir lk dt 2 (at sds i) 0 1)))
+           (i (fx+ i 1)))
+      (run-exact-shapes! cuda dir dt bad sns sds ik lk i))
+    bad))
+
+;; Run guarded shapes.
+(def- run-guarded-shapes! ((cuda (map str i64)) (dir str) (dt i64) (bad i64) (ns (vec i64)) (ds (vec i64))
+                           (ik str) (lk str) (i i64)) -> i64 (!io !fs-ro !exec !try !ffi)
+  (if (fx< i 4)
+    (let* ((bad (fxor bad (test-infonce cuda dir ik dt 4 (at ns i) 0 0 0)))
+           (bad (fxor bad (test-infonce cuda dir ik dt 4 (at ns i) 1 1 0)))
+           (bad (fxor bad (test-l2norm cuda dir lk dt 4 (at ds i) (fxmod i 2) 0)))
+           (i (fx+ i 1)))
+      (run-guarded-shapes! cuda dir dt bad ns ds ik lk i))
+    bad))
+
+;; Trap outcomes are compared in one process per mode (including 2 successful controls).
+(def- trap-matrix! ((self str) (dir str)) -> i64 (!io !exec)
+  (let ((mode 0)
+        (bad 0))
+    (bind ((mode i64) (bad i64))
+          (infonce-traps! self dir mode bad)
+      (let ((mode 0)) (l2norm-traps! self dir mode bad)))))
+
+;; Infonce traps.
+(def- infonce-traps! ((self str) (dir str) (mode i64) (bad i64)) -> (values i64 i64) (!io !exec)
+  (if (fx<= mode 25)
+    (let* ((bad (fxor bad
+                      (cu/launch-child (list self "--trap" dir "alien_infonce_logq_fwd_bwd_bf16" "0" "1"
+                                             (str mode)))))
+           (mode (fx+ mode 1)))
+      (infonce-traps! self dir mode bad))
+    (values mode bad)))
+
+;; L2norm traps.
+(def- l2norm-traps! ((self str) (dir str) (mode i64) (bad i64)) -> i64 (!io !exec)
+  (if (fx<= mode 13)
+    (let* ((bad (fxor bad
+                      (cu/launch-child (list self "--trap" dir "alien_l2norm_fwd_bwd_f32" "1" "0" (str mode)))))
+           (mode (fx+ mode 1)))
+      (l2norm-traps! self dir mode bad))
+    bad))
+
+;; This executable is also the target of compute-sanitizer and the fresh trap subprocesses.
+(def- run-driver () -> i64 (!io !fs-ro !exec !try !ffi)
+  (let* ((args (apply vec (sys-argv)))
+         (n (len args))
+         (self (at args 0))
+         (_ (cu/check (fx>= n 2) "missing PTX directory"))
+         (mode (if (fx> n 2) (at args 2) ""))
+         (san (equal mode "--sanitize"))
+         (trap (and (fx>= n 7) (equal (at args 1) "--trap")))
+         (dir (if trap (at args 2) (at args 1)))
+         (syms '("cuCtxCreate_v2" "cuCtxDestroy_v2" "cuCtxSynchronize" "cuDeviceGet" "cuInit" "cuLaunchKernel" "cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyDtoH_v2" "cuMemcpyHtoD_v2" "cuModuleGetFunction" "cuModuleLoadDataEx"))
+         (rc (let ((cuda (cu/open-driver t t syms)))
+               (if (fx= (len cuda) 0)
+                 77
+                 (progn
+                   (defer (cu/close-driver cuda))
+                   (let ((ctx (cu/start-context cuda nil)))
+                     (if (fx= ctx 0)
+                       77
+                       (progn
+                         (defer (cu/check-cleanup! (cu/destroy cuda ctx) "cuCtxDestroy"))
+                         (if trap
+                           (run-trap cuda dir (at args 3) (parse-mode (at args 4)) (parse-mode (at args 5))
+                                     (parse-mode (at args 6)))
+                           (parity-matrix! cuda dir san))))))))))
+    (cond
+      ((fx= rc 77) (when (not trap) (print "[SKIP] CUDA Driver API or GPU not available")) 77)
+      ((or trap (not (fx= rc 0))) rc)
+      (t (let ((traps (if san 0 (trap-matrix! self dir))))
+           (when (fx= traps 0) (print "[OK] CUDA parity and driver checks"))
+           traps)))))
+
+;; A two-way equal-logit row has loss ln(2) and gradient +/-12.5 / 2.
+(def- check-infonce-oracle! () -> bool (!io !fs-ro !exec !try !ffi)
+  (let ((pos (cu/fixture-i32 '(1)))
+        (lq (cu/fixture-f32 '(0.0 0.0)))
+        (sim (cu/alloc 16))
+        (loss (cu/alloc 8))
+        (grad (cu/alloc 16))
+        (want-loss (cu/fixture-f32 '(0.6931471805599453)))
+        (want-grad (cu/fixture-f32 '(6.25 -6.25))))
+    (defer
+      (cu/release pos)
+      (cu/release lq)
+      (cu/release sim)
+      (cu/release loss)
+      (cu/release grad)
+      (cu/release want-loss)
+      (cu/release want-grad))
+    (ffi-write-f64 sim 0 0.25)
+    (ffi-write-f64 sim 8 0.25)
+    (reference-infonce! 1 2 0 pos lq sim loss grad 12.5 1.0 0)
+    (cu/check (fx= (compare-loss "host" 1 2 0 loss 0 want-loss 3e-4 3e-4 0) 0) "InfoNCE loss oracle")
+    (cu/check (fx= (compare-gradient "host" 0 2 0 2 grad 0 want-grad 3e-4 3e-4 0) 0) "InfoNCE gradient oracle")))
+
+;; (3,4)/5 and upstream (1,0) give y=(.6,.8), dx=(.128,-.096).
+(def- check-l2-oracle! () -> bool (!io !fs-ro !exec !try !ffi)
+  (let ((x (cu/alloc 16))
+        (dy (cu/alloc 16))
+        (y (cu/alloc 16))
+        (inv (cu/alloc 8))
+        (dx (cu/alloc 16))
+        (want-y (cu/fixture-f32 '(0.6 0.8)))
+        (want-dx (cu/fixture-f32 '(0.128 -0.096))))
+    (defer
+      (cu/release x)
+      (cu/release dy)
+      (cu/release y)
+      (cu/release inv)
+      (cu/release dx)
+      (cu/release want-y)
+      (cu/release want-dx))
+    (ffi-write-f64 x 0 3.0)
+    (ffi-write-f64 x 8 4.0)
+    (ffi-write-f64 dy 0 1.0)
+    (ffi-write-f64 dy 8 0.0)
+    (reference-l2norm! 1 2 x dy y inv dx 0.0 0)
+    (cu/check (fx= (compare-l2norm "host" 0 2 2 0 0 want-y want-dx y dx 0 3e-4 3e-4 0) 0) "L2Norm oracle")))
+
+;; Keep the forward and backward checks executable even on a GPU-free host.
+(def- oracle-self-test! () -> bool (!io !fs-ro !exec !try !ffi)
+  (and (check-infonce-oracle!) (check-l2-oracle!)))
+
+;; Exercise the in-driver FP64 checks on this host, independent of CUDA availability.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try !ffi)
+  (if (equal (cdr (sys-argv)) '("--oracle-self-test"))
+    (progn (oracle-self-test!) (print "[OK] native oracle self-test") 0)
+    (run-driver)))
