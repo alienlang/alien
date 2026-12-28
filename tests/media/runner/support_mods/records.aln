@@ -48,8 +48,10 @@
   ;; Prints a child's output after a failure.
   (def show ((out str) (err str)) -> i64 (!io)
     (progn
-      (if (fx> (len out) 0) (print out) nil)
-      (if (fx> (len err) 0) (print-err err) nil)
+      (if (fx> (len out) 0) (write-stdout out) nil)
+      (if (fx> (len err) 0)
+        (print-err (if (fx= (byte err (fx- (len err) 1)) 10) (sub err 0 (fx- (len err) 1)) err))
+        nil)
       0))
 
   ;; Prints every line that starts with [SKIP] (so a successful child's skips reach the parent's count); returns how many.

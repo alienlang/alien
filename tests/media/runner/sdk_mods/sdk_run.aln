@@ -1,4 +1,4 @@
-;;; tests/media/runner/sdk_mods/sdk_run.aln -- Ordered steps of the media SDK phase, ending with the full-tier routing-scale check.
+;;; tests/media/runner/sdk_mods/sdk_run.aln -- SDK units and their dispatch, including the full-tier routing-scale check.
 
 (module runner.sdk_mods.sdk_run
   (import png_rows_checks :as prc)
@@ -6,10 +6,10 @@
   (import runner.support :only (media-step! timeout-s timeout-path terminal-record lines-of show pass-skips child-skips
           native-quiet add-results))
   (import runner.sdk_mods.sdk_c_check :only (sdk-c-check))
-  (import runner.sdk_mods.sdk_scripts :only (sdk-scripts-check))
+  (import runner.sdk_mods.sdk_scripts :only (sdk-script-check))
   (import runner.sdk_mods.sdk_simd :only (r4-env-and-sandbox-check r5-env-and-sandbox-check r5-pool-cap-matrix-check
           codec-dispatch-check))
-  (export run-sdk-phase)
+  (export sdk-units sdk-unit-order run-sdk-unit)
 
   ;; Production-size routing boundary test (Section 7.2: 64 MiB inflate + 256 MiB strip); native x86-64 full-tier only.
   (def- routing-scale ((alien str) (tmp str) (full bool)) -> (list i64) (!io !fs !fs-ro !exec)
@@ -26,23 +26,35 @@
             (progn (print (cat "[PASS] routing_scale_test -O2 (native x86-64): " rec)) (list 0 k)))
           (progn (print "[FAIL] tests/media/routing_scale_test.aln") (show (at r 1) (at r 2)) (list 1 0))))))
 
-  ;; R4/R5 dispatch and sandbox matrices, the pool-cap matrix, the C11 SDK matrix, the SDK scripts, and the
-  ;; full-tier routing-scale check, in their usual order.
-  (def run-sdk-phase ((alien str) (tmp str) (full bool)) -> (list i64) (!io !fs !fs-ro !exec)
-    (let* ((_ (media-step! "main" "media sdk: r4 dispatch and sandbox"))
-           (r4e (r4-env-and-sandbox-check alien tmp))
-           (_ (media-step! "main" "media sdk: r5 dispatch and sandbox"))
-           (r5s (r5-env-and-sandbox-check alien tmp))
-           (_ (media-step! "main" "media sdk: PNG rows without kernels, live heap"))
-           (prw (prc/env-and-heap-check (timeout-path) alien tmp))
-           (_ (media-step! "main" "media sdk: r5 pool-cap matrix"))
-           (r5e (r5-pool-cap-matrix-check alien tmp))
-           (_ (media-step! "main" "media sdk: codec dispatch parity"))
-           (parity (codec-dispatch-check alien tmp))
-           (_ (media-step! "main" "media sdk: C11 SDK matrix"))
-           (sdkc (sdk-c-check alien tmp))
-           (_ (media-step! "main" "media sdk: core leaves, SDK builds and JNI faults"))
-           (cls (sdk-scripts-check))
-           (_ (media-step! "main" "media sdk: routing scale"))
-           (rsl (routing-scale alien tmp full)))
-      (add-results parity (add-results prw (add-results r4e (add-results r5s (add-results r5e (add-results sdkc (add-results cls rsl))))))))))
+  ;; SDK unit names in canonical output order: dispatch and sandbox matrices, the pool-cap matrix, codec
+  ;; parity, the C11 matrix, each SDK script on its own, and full-tier routing scale.
+  (def sdk-units () -> (list str)
+    (list "sdk-r4" "sdk-r5-simd" "sdk-png-rows" "sdk-r5-cap" "sdk-codec-parity" "sdk-c"
+          "sdk-core-leaf" "sdk-core-boundary" "sdk-build" "sdk-jni-fault" "sdk-routing-scale"))
+
+  ;; The same SDK units longest-first, from measured 4-CPU unit times, so the C11 matrix, full-tier routing
+  ;; scale and the SDK build script start at once and no long unit is left as the pool's tail.
+  (def sdk-unit-order () -> (list str)
+    (list "sdk-c" "sdk-routing-scale" "sdk-build" "sdk-codec-parity" "sdk-png-rows" "sdk-core-boundary"
+          "sdk-jni-fault" "sdk-core-leaf" "sdk-r5-simd" "sdk-r4" "sdk-r5-cap"))
+
+  ;; Runs one SDK unit in this process. Every unit writes only its own scratch subdirectory or its own
+  ;; with-temp-dir tree, and the SDK scripts keep their exact terminal records.
+  (def run-sdk-unit ((name str) (alien str) (tmp str) (full bool)) -> (list i64) (!io !fs !fs-ro !exec)
+    (progn
+      (media-step! "main" (cat "media " name))
+      (cond
+        ((equal name "sdk-r4") (r4-env-and-sandbox-check alien tmp))
+        ((equal name "sdk-r5-simd") (r5-env-and-sandbox-check alien tmp))
+        ((equal name "sdk-png-rows") (prc/env-and-heap-check (timeout-path) alien tmp))
+        ((equal name "sdk-r5-cap") (r5-pool-cap-matrix-check alien tmp))
+        ((equal name "sdk-codec-parity") (codec-dispatch-check alien tmp))
+        ((equal name "sdk-c") (sdk-c-check alien tmp))
+        ((equal name "sdk-core-leaf")
+         (sdk-script-check "tests/media/core_leaf_s_test.aln" "180" "MEDIA_CORE_LEAF_S_OK"))
+        ((equal name "sdk-core-boundary")
+         (sdk-script-check "tests/media/core_boundary/core_boundary_test.aln" "300" "CORE_BOUNDARY_TEST_OK"))
+        ((equal name "sdk-build") (sdk-script-check "tests/media/sdk_build_test.aln" "600" "SDK_BUILD_TEST_OK"))
+        ((equal name "sdk-jni-fault") (sdk-script-check "tests/media/jni_fault_test.aln" "300" "JNI_FAULT_TEST_OK"))
+        ((equal name "sdk-routing-scale") (routing-scale alien tmp full))
+        (t (progn (print (cat "[FAIL] unknown media SDK unit " name)) (list 1 0)))))))

@@ -1,13 +1,14 @@
 ;;; Shared process, build, record, and step helpers for the media test runner.
 
 (module runner.support
-  (export media-step! clear-media-step! timeout-s timeout-path alien-run
+  (export media-step! clear-media-step! media-jobs media-mutant-jobs print-unit-result run-unit-pool run-unit-stages run-pool-children pool-guard-ok? order-problem timeout-s timeout-path alien-run
           words last-byte terminal-record hex64? lines-of show build build-quiet cleared-p
           pass-skips child-skips count-skips native-quiet dir-files with-ext add-results)
   (import runner.support_mods.environment :as env)
   (import runner.support_mods.records :as records)
   (import runner.support_mods.builds :as builds)
   (import runner.support_mods.inventory :as inventory)
+  (import runner.support_mods.pools :as pools)
 
   ;; Records the current step for this worker.
   (def media-step! ((worker str) (step str)) -> i64 (!fs !exec) (env/media-step! worker step))
@@ -71,4 +72,28 @@
 
   ;; Combines the failure and skip totals from two phases.
   (def add-results ((a (list i64)) (b (list i64))) -> (list i64) (records/add-results a b))
+
+  ;; Parallel width of the media runner.
+  (def media-jobs () -> i64 (!fs-ro !exec) (env/media-jobs))
+
+  ;; Width of the protected presubmit mutant pool.
+  (def media-mutant-jobs ((jobs i64)) -> i64 !exec (env/media-mutant-jobs jobs))
+
+  ;; Prints a pool unit's exact terminal record.
+  (def print-unit-result ((name str) (r (list i64))) -> i64 !io (pools/print-unit-result name r))
+
+  ;; Runs one bounded pool of isolated units.
+  (def run-unit-pool ((jobs i64) (label str) (names (list str)) (specs (list (vec any)))) -> (list i64) (!io !fs-ro !exec !actors !try) (pools/run-unit-pool jobs label names specs))
+
+  ;; Runs staged pools under one canonical inventory.
+  (def run-unit-stages ((label str) (names (list str)) (stages (list any))) -> (list i64) (!io !fs-ro !exec !actors !try) (pools/run-unit-stages label names stages))
+
+  ;; Runs one bounded pool of children.
+  (def run-pool-children ((jobs i64) (specs (list (vec any)))) -> (list any) (!io !fs-ro !exec !actors !try) (pools/run-pool-children jobs specs))
+
+  ;; True when every pool judge guard rejects its bad child or inventory.
+  (def pool-guard-ok? () -> bool (!io !fs-ro !exec !actors !try) (pools/pool-guard-ok?))
+
+  ;; The duplicate or unknown suite-order problem, or "".
+  (def order-problem ((order (list str)) (stems (list str))) -> str (pools/order-problem order stems))
 )

@@ -2,14 +2,14 @@
 (module runner.suites_mods.record_selfcheck
   (export self-check)
   (import sh :as sh)
-  (import runner.support :only (terminal-record build-quiet native-quiet))
+  (import runner.support :only (terminal-record build-quiet native-quiet pool-guard-ok?))
   (import runner.wasm :only (wasm-build))
-  (import runner.suites_mods.parallel_suites :only (suite-child-ok))
+  (import runner.suites_mods.parallel_suites :only (suite-child-ok suite-collect-ok?))
   (import runner.suites_mods.record_schemas :only (schema-bad))
 
   ;; Checks the record parser and schemas against absent, misleading, partial, malformed, and valid records; returns the
   ;; failure count.
-  (def self-check ((tmp str)) -> (list i64) (!io !fs-ro !fs-rw !exec !fs)
+  (def self-check ((tmp str)) -> (list i64) (!io !fs-ro !fs-rw !exec !fs !actors !try)
     (let* ((sb (stale-build-check tmp))
            (_ (if (equal (nth 1 sb) "1") (print "[SKIP] stale-build check: this account can delete inside read-only directories, so the undeletable-module case is not exercised") nil))
            (sk (if (equal (nth 1 sb) "1") 1 0))
@@ -42,7 +42,9 @@
             ((or (suite-child-ok (vec "golden_test" 0 "" "") "fast") (suite-child-ok (vec "golden_test" 0 "MEDIA_SUITE_OK golden_test full\n" "") "fast")
                  (not (suite-child-ok (vec "golden_test" 0 "[PASS] x\nMEDIA_SUITE_OK golden_test fast\n" "") "fast")))
              (progn (print "[FAIL] runner record parser self-check: a suite child that exits 0 without its MEDIA_SUITE_OK record") (list 1 sk)))
-            ((= bad 0) (progn (print (cat "[PASS] runner record parser self-check: " (str (fx+ (length cases) 5)) " cases")) (list 0 sk)))
+            ((not (and (pool-guard-ok?) (suite-collect-ok?)))
+             (progn (print "[FAIL] runner record parser self-check: a pool judge guard accepted a bad child, inventory or suite order") (list 1 sk)))
+            ((= bad 0) (progn (print (cat "[PASS] runner record parser self-check: " (str (length cases)) " record cases plus the pool and suite collector guards")) (list 0 sk)))
             (t (progn (print (cat "[FAIL] runner record parser self-check: " (str bad) " case(s)")) (list 1 sk))))))
 
   ;; A one-byte string.

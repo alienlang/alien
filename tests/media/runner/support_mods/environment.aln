@@ -1,7 +1,7 @@
 ;;; tests/media/runner/support_mods/environment.aln -- Worker step files, child process timeout, and executable lookup.
 
 (module runner.support_mods.environment
-  (export media-step! clear-media-step! timeout-s timeout-path alien-run)
+  (export media-step! clear-media-step! media-jobs media-mutant-jobs decimal-value timeout-s timeout-path alien-run)
   (import sh :as sh)
 
   ;; Records step in worker's own file under the private step directory a parallel parent assigned
@@ -10,17 +10,61 @@
   ;; and the serial chain owns "main", so no worker overwrites another; a worker removes its file when its
   ;; step ends, which leaves the steps that did not report an end. Returns 0.
   (def media-step! ((worker str) (step str)) -> i64 (!fs !exec)
-    (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
+    (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")) (w (effective-worker worker)))
       (if (and (stringp d) (fx> (len d) 0))
-        (progn (write-file (sh/path-join d (cat worker ".step")) (cat step "\n")) 0)
+        (progn (write-file (sh/path-join d (cat w ".step")) (cat step "\n")) 0)
         0)))
 
   ;; Removes worker's step file because its step ended. Returns 0.
   (def clear-media-step! ((worker str)) -> i64 (!fs !fs-ro !exec)
-    (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
+    (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")) (w (effective-worker worker)))
       (if (and (stringp d) (fx> (len d) 0))
-        (progn (sh/rm-rf (sh/path-join d (cat worker ".step"))) 0)
+        (progn (sh/rm-rf (sh/path-join d (cat w ".step"))) 0)
         0)))
+
+  ;; The step-file worker for this process: a pool unit redirects the serial chain's "main" steps to its
+  ;; own file through ALIEN_MEDIA_WORKER, so parallel units never overwrite one another's step.
+  (def- effective-worker ((worker str)) -> str !exec
+    (let ((w (sh/getenv "ALIEN_MEDIA_WORKER")))
+      (if (and (equal worker "main") (stringp w) (worker-name? w 0)) w worker)))
+
+  ;; True when w is a short step-file name made only of letters, digits, "-" and "_".
+  (def- worker-name? ((w str) (i i64)) -> bool
+    (cond ((or (fx= (len w) 0) (fx> (len w) 80)) nil)
+          ((fx>= i (len w)) t)
+          ((let ((b (byte w i)))
+             (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
+                 (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95)))
+           (worker-name? w (fx+ i 1)))
+          (t nil)))
+
+  ;; Parallel width of the media runner: MEDIA_TEST_JOBS when it is a decimal integer in 1..16 (0 when it
+  ;; is set to anything else, so the entry point can fail closed), else min(4, nproc). A part that the
+  ;; package runner already runs beside other sections (it assigns ALIEN_PKG_STEP_DIR) defaults to at most
+  ;; 2 instead, which keeps the old suites width there rather than multiplying two pools together.
+  (def media-jobs () -> i64 (!fs-ro !exec)
+    (let ((v (sh/getenv "MEDIA_TEST_JOBS")))
+      (if (and (stringp v) (fx> (len v) 0))
+        (let ((n (decimal-value v 0 0))) (if (and (fx>= n 1) (fx<= n 16)) n 0))
+        (let* ((d (sh/getenv "ALIEN_PKG_STEP_DIR"))
+               (cap (if (and (stringp d) (fx> (len d) 0)) 2 4))
+               (n (sh/nproc)))
+          (cond ((fx< n 1) 1) ((fx> n cap) cap) (t n))))))
+
+  ;; Width for the 60 s presubmit mutant pool: the three codecs may run together, and nothing else may
+  ;; join them, but a part that the package runner already runs beside other sections keeps them serial.
+  ;; That distinction matters because the budget measures wall time, including any competing section.
+  (def media-mutant-jobs ((jobs i64)) -> i64 !exec
+    (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
+      (cond ((and (stringp d) (fx> (len d) 0)) 1) ((fx> jobs 3) 3) ((fx< jobs 1) 1) (t jobs))))
+
+  ;; The decimal value of s from i, or -1 when s is empty, longer than 9 digits, or holds a non-digit.
+  (def decimal-value ((s str) (i i64) (acc i64)) -> i64
+    (cond ((or (fx= (len s) 0) (fx> (len s) 9)) -1)
+          ((fx>= i (len s)) acc)
+          ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+           (decimal-value s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+          (t -1)))
 
   ;; Per-process caps for every suite binary: wall-clock seconds and virtual memory in KiB.
   (def timeout-s () -> str "600")

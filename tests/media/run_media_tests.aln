@@ -3,8 +3,12 @@
 ;;; Usage (from the repository root):
 ;;;   build/alien-run --lib-dir lib --lib-dir tools/scripts tests/media/run_media_tests.aln [--fast|--full] [--oracles] [--part NAME] SCRATCH_DIR [ALIEN]
 ;;; The suites-a, suites-b, wasm-a, wasm-b and sdk parts partition make test-media and end with
-;;; MEDIA_PART_OK <name>. --part hygiene runs only the golden inventory and the size caps.
-;;; Suite children use isolated scratch directories and time and memory caps.
+;;; MEDIA_PART_OK <name>. --part hygiene runs only the golden inventory and the size caps, and MEDIA_PART
+;;; selects the same part when --part is absent (a different value in both places is a usage error).
+;;; Suite children use isolated scratch directories and time and memory caps. The fast mutant suites run
+;;; first in a pool of their own because their 60 s budget includes builds; every other phase then uses one
+;;; bounded pool of isolated units, longest-first, at MEDIA_TEST_JOBS or min(4, nproc) by default. Output always returns
+;;; to canonical order, and each pool fails closed unless it submitted its inventory exactly once.
 ;;; Fast runs -O2 and -O2 GC64K with 2,000 mutants per codec. --full or MEDIA_TIER=full adds -O1,
 ;;; -O1 GC64K and AArch64 -O2 under qemu-aarch64, with 100,000 mutants per codec. --fast overrides the environment.
 ;;; A suite must exit 0, emit its exact terminal record, and match the x86-64 -O2 transcript in each mode.
@@ -17,11 +21,11 @@
 
 (import sh :as sh)
 (import test_tree :as tt)
-(import runner.freshness :only (run-oracles run-fresh-phase))
+(import runner.freshness :only (run-oracles fresh-units fresh-unit-order run-fresh-unit))
 (import runner.hygiene :only (size-caps golden-inventory))
-(import runner.sdk :only (run-sdk-phase))
-(import runner.suites :only (suite-budgeted? stem self-check run-one-suite suite-specs collect))
-(import runner.support :only (media-step! clear-media-step! timeout-path with-ext add-results))
+(import runner.sdk :only (sdk-units sdk-unit-order run-sdk-unit))
+(import runner.suites :only (suite-budgeted? stem self-check run-one-suite suite-specs collect-suites))
+(import runner.support :only (media-step! clear-media-step! media-jobs media-mutant-jobs print-unit-result run-unit-pool run-unit-stages run-pool-children order-problem timeout-path with-ext add-results))
 (import runner.wasm :only (run-wasm-parity))
 
 ;; Every tests/media suite with its success marker; check-test-hygiene requires each test file to appear here.
@@ -83,6 +87,38 @@
         ((equal part "suites-b") (filter-suites (suites) "b" nil nil))
         (t (suites))))
 
+;; Suite stems longest-first, from measured whole-suite times on 4 CPUs. The mutant suites lead the
+;; list for the full tier, where they carry no presubmit deadline; the fast tier runs them alone first
+;; and this order then sequences only the remaining suites, so no long compile becomes the pool's tail.
+(def- suite-order () -> (list str)
+  (list "vp8l_mutants_test" "png_mutants_test" "jpeg_mutants_test" "tile_test" "photo_thumbnail_test"
+        "png_rows_test" "jpeg_prog_rows_test" "jpeg_thumb_test" "exif_test" "w5_admission_test" "meta_test" "webp_rows_test"
+        "webp_vp8_test" "sdk_contract_test" "golden_test" "webp_meta_hardening_test" "webp_anim_enc_test"
+        "jpeg_enc_test" "webp_vp8_enc_test" "w5_camera_test" "r5_simd_test" "gif_bmp_hardening_test"
+        "r4_simd_test" "r5_m1i_jdec_test" "r5_pool_cap_test"))
+
+;; The row of ss whose stem is name, or nil.
+(def- suite-row ((ss (list (list str))) (name str)) -> any
+  (cond ((null ss) nil) ((equal (stem (nth 0 (car ss))) name) (car ss)) (t (suite-row (cdr ss) name))))
+
+;; Rows of ss named by order, in that order.
+(def- suites-in-order ((ss (list (list str))) (order (list str)) (acc (list (list str)))) -> (list (list str))
+  (if (null order)
+    (reverse acc)
+    (let ((r (suite-row ss (car order))))
+      (suites-in-order ss (cdr order) (if (null r) acc (cons r acc))))))
+
+;; Rows of ss that (suite-order) does not name yet, in canonical order.
+(def- suites-unordered ((ss (list (list str))) (acc (list (list str)))) -> (list (list str))
+  (if (null ss)
+    (reverse acc)
+    (suites-unordered (cdr ss) (if (member (stem (nth 0 (car ss))) (suite-order)) acc (cons (car ss) acc)))))
+
+;; ss longest-first. An unmeasured new suite goes first rather than last, and the partition check has
+;; already proved the stems unique, so this is always a permutation of ss.
+(def- longest-first ((ss (list (list str)))) -> (list (list str))
+  (append (suites-unordered ss nil) (suites-in-order ss (suite-order) nil)))
+
 ;; Test files this runner runs outside (suites), each in its own named check: the core leaves, the
 ;; SDK build and JNI fault scripts, dispatch parity, Lean mutants, full-tier routing scale, and wasm32 parity. A new
 ;; tests/media/**/*_test.aln file must join (suites) or this list, or the partition check fails.
@@ -127,6 +163,7 @@
           ((not (unique-strs? markers)) "two suites share a success marker")
           ((not (unique-strs? (suites-a-stems))) "a suites-a stem repeats")
           ((not (strs-in? (suites-a-stems) stems)) "a suites-a stem names no suite")
+          ((fx> (len (order-problem (suite-order) stems)) 0) (order-problem (suite-order) stems))
           ((not (unique-strs? (append paths (suites-elsewhere))))
            "a test file appears in both (suites) and (suites-elsewhere), or twice in one of them")
           ((not (and (unique-strs? disk) (fx= (length disk) (fx+ (length paths) (length (suites-elsewhere))))
@@ -137,41 +174,90 @@
            "suites-a and suites-b do not cover the suites exactly")
           (t ""))))
 
-;; Runs suite rows ss with at most jobs children at once. In a part (serial-mutants), suites carrying the
-;; 60 s presubmit deadline run first and one at a time: that budget covers both modes with their builds,
-;; one compile already uses several threads, and a shared small machine should not fail the budget by
-;; competing with its own runner. The whole runner keeps its one parallel batch of every suite, as before.
-(def- run-suites ((alien str) (tmp str) (full bool) (ss (list (list str))) (jobs i64) (serial-mutants bool)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+;; Runs suite rows ss. Suites carrying the 60 s presubmit deadline always run first in a pool that holds
+;; only those codecs (at most three, and serial under the package runner's parallel sections): that budget
+;; covers both modes with their builds, so no regular suite may compete with it. Measured together on
+;; 4 CPUs, the slowest codec used under a fifth of its budget. The rest then fill one pool longest-first.
+(def- run-suites ((alien str) (tmp str) (full bool) (ss (list (list str))) (jobs i64)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
   (let* ((_ (clear-media-step! "main"))
          (self (car (sys-argv)))
-         (mut (if serial-mutants (filter-suites ss "mut" full nil) nil))
-         (rest (if serial-mutants (filter-suites ss "rest" full nil) ss))
-         (r1 (if (null mut) nil (sh/run-parallel 1 (suite-specs self alien tmp full mut nil))))
-         (r2 (if (null rest) nil (sh/run-parallel jobs (suite-specs self alien tmp full rest nil)))))
-    (collect (append r1 r2) (if full "full" "fast") 0 0)))
+         (mut (filter-suites ss "mut" full nil))
+         (rest (filter-suites ss "rest" full nil))
+         (r1 (if (null mut) nil (run-pool-children (media-mutant-jobs jobs) (suite-specs self alien tmp full mut nil))))
+         (r2 (if (null rest) nil (run-pool-children jobs (suite-specs self alien tmp full (longest-first rest) nil)))))
+    (collect-suites (append r1 r2) ss (if full "full" "fast") 0 0)))
+
+;; One run-parallel spec per named unit: this runner re-entered with --unit, with the unit name as its
+;; step-file worker so parallel units keep separate diagnostic files.
+(def- unit-specs ((self str) (alien str) (tmp str) (full bool) (names (list str)) (acc (list (vec any))))
+    -> (list (vec any)) (!fs-ro !exec)
+  (if (null names)
+    (reverse acc)
+    (unit-specs self alien tmp full (cdr names)
+                (cons (vec (car names)
+                           (list self "--unit" (if full "full" "fast") tmp (car names) alien)
+                           (list (cons "ALIEN_MEDIA_WORKER" (car names))
+                                 (cons "MEDIA_TEST_JOBS" (str (media-jobs)))) "." 3600)
+                      acc))))
+
+;; names without drop, keeping order.
+(def- units-without ((names (list str)) (drop str) (acc (list str))) -> (list str)
+  (cond ((null names) (reverse acc))
+        ((equal (car names) drop) (units-without (cdr names) drop acc))
+        (t (units-without (cdr names) drop (cons (car names) acc)))))
+
+;; The SDK phase in two stages under one inventory. sdk-build runs a pool of its own (capped at
+;; MEDIA_TEST_JOBS inside sdk_build_test.aln), so it gets a stage to itself; nesting it in the outer
+;; pool oversubscribed small runners and starved codec parity against its fixed 240 s build limit.
+(def- run-sdk-pool ((alien str) (tmp str) (full bool) (jobs i64)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let ((self (car (sys-argv))))
+    (progn (clear-media-step! "main")
+           (run-unit-stages "sdk" (sdk-units)
+                            (list (vec jobs (unit-specs self alien tmp full (units-without (sdk-unit-order) "sdk-build" nil) nil))
+                                  (vec 1 (unit-specs self alien tmp full (list "sdk-build") nil)))))))
+
+;; The freshness phase in two stages: the Lean mutants carry their own pool, capped at MEDIA_TEST_JOBS
+;; through --jobs, so they run alone first. The opt-in oracle job joins the outer pool when requested;
+;; it is long, so it submits first while its output still follows the freshness checks.
+(def- run-fresh-pool ((alien str) (tmp str) (full bool) (oracles bool) (jobs i64)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((self (car (sys-argv)))
+         (order (if oracles (cons "fresh-oracles" (fresh-unit-order)) (fresh-unit-order))))
+    (progn (print "=== chart and extraction freshness ===") (clear-media-step! "main")
+           (run-unit-stages "freshness"
+                            (if oracles (append (fresh-units) (list "fresh-oracles")) (fresh-units))
+                            (list (vec 1 (unit-specs self alien tmp full (list "fresh-lean-mutants") nil))
+                                  (vec jobs (unit-specs self alien tmp full (units-without order "fresh-lean-mutants" nil) nil)))))))
+
+;; One pool unit in this process, dispatched by its canonical name; an unknown name fails closed.
+(def- run-one-unit ((alien str) (tmp str) (name str) (full bool)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((r (cond ((member name (sdk-units)) (run-sdk-unit name alien tmp full))
+                 ((member name (fresh-units)) (run-fresh-unit name alien tmp))
+                 ((equal name "fresh-oracles") (progn (media-step! "main" "media fresh-oracles") (run-oracles tmp alien)))
+                 (t (progn (print (cat "[FAIL] unknown media unit " name)) (list 1 0))))))
+    (progn (clear-media-step! "main") (print-unit-result name r))))
 
 ;; The work of one selection, after the shared self-check: "" runs every phase in the usual order, and each
 ;; named part runs exactly its slice of those phases (sdk also carries freshness and the optional oracles).
-(def- run-selection ((alien str) (tmp str) (full bool) (oracles bool) (rt-flag str) (part str)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+;; Phases stay sequential between pools, which bounds compiler memory and keeps each child's own timeout
+;; meaningful; the parallelism lives inside every phase, where the isolated units are.
+(def- run-selection ((alien str) (tmp str) (full bool) (oracles bool) (rt-flag str) (part str) (jobs i64)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
   (cond
     ((equal part "hygiene") (list (+ (golden-inventory) (size-caps)) 0))
     ((or (equal part "suites-a") (equal part "suites-b"))
-     (run-suites alien tmp full (selected-suites part) 2 t))
+     (run-suites alien tmp full (selected-suites part) jobs))
     ((or (equal part "wasm-a") (equal part "wasm-b"))
      (progn (print "=== wasm32 build and runtime parity check ===") (media-step! "main" (cat "media " part ": wasm32 parity")) (run-wasm-parity alien tmp rt-flag part)))
     ((equal part "sdk")
-     (add-results (run-sdk-phase alien tmp full)
-                  (add-results (run-fresh-phase alien tmp) (if oracles (run-oracles tmp alien) (list 0 0)))))
-    (t (let* ((fs (run-suites alien tmp full (suites) 5 nil))
-              (sdk (run-sdk-phase alien tmp full))
+     (add-results (run-sdk-pool alien tmp full jobs) (run-fresh-pool alien tmp full oracles jobs)))
+    (t (let* ((fs (run-suites alien tmp full (suites) jobs))
+              (sdk (run-sdk-pool alien tmp full jobs))
               (_ (print "=== wasm32 build and runtime parity check ==="))
               (wp (run-wasm-parity alien tmp rt-flag ""))
-              (fresh (run-fresh-phase alien tmp))
-              (o (if oracles (run-oracles tmp alien) (list 0 0))))
-         (add-results fs (add-results sdk (add-results wp (add-results fresh o))))))))
+              (fresh (run-fresh-pool alien tmp full oracles jobs)))
+         (add-results fs (add-results sdk (add-results wp fresh)))))))
 
 ;; Parent entry: self-check, then the whole suite or one --part slice of it, then the terminal record.
-(def- run-all ((alien str) (tmp str) (full bool) (oracles bool) (rt-flag str) (part str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+(def- run-all ((alien str) (tmp str) (full bool) (oracles bool) (rt-flag str) (part str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((_ (print (cat "=== mobile media suites (" (if full "full" "fast") " tier"
                         (if (fx> (len part) 0) (cat ", part " part) "") ") ===")))
          (_ (if (fx= (len (timeout-path)) 0) (error "[FAIL] media preflight: the timeout executable is not on PATH (every suite runs under it)") 0))
@@ -181,7 +267,7 @@
                 (progn (print (cat "[PASS] suites partition: " (str (length (suites)))
                                    " suites exactly cover the tests/media test files with the named checks"))
                        (media-step! "main" "media: runner self-check") (self-check tmp))))
-         (tot (if (fx> (len bad) 0) scl (add-results scl (run-selection alien tmp full oracles rt-flag part))))
+         (tot (if (fx> (len bad) 0) scl (add-results scl (run-selection alien tmp full oracles rt-flag part jobs))))
          (fails (nth 0 tot)) (skips (nth 1 tot))
          (rec (if (fx> (len part) 0) (cat "MEDIA_PART_OK " part) "MEDIA_TESTS_OK"))
          (_ (clear-media-step! "main")))
@@ -193,7 +279,8 @@
 
 ;; Usage shared by help and argument errors.
 (def- runner-usage () -> str
-  "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt|--require-one-wasm-rt] [--part suites-a|suites-b|wasm-a|wasm-b|sdk|hygiene] SCRATCH_DIR [ALIEN]")
+  (cat "usage: run_media_tests.aln [--fast|--full] [--oracles] [--require-wasm-rt|--require-one-wasm-rt] [--part suites-a|suites-b|wasm-a|wasm-b|sdk|hygiene] SCRATCH_DIR [ALIEN]\n"
+       "environment: MEDIA_TEST_JOBS (1..16, default min(4, nproc), or 2 beside package sections; bounds inner pools too), MEDIA_PART (part name when --part is absent), MEDIA_TIER=full (--fast overrides it)"))
 
 ;; Runs the media suites in every build mode and prints the terminal record.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -204,12 +291,15 @@
        (progn (print (runner-usage)) 0))
       ((and (= (len args) 6) (equal (car args) "--suite"))
        (run-one-suite (nth 5 args) (nth 2 args) (nth 3 args) (nth 4 args) (equal (nth 1 args) "full")))
+      ((and (= (len args) 5) (equal (car args) "--unit"))
+       (run-one-unit (nth 4 args) (nth 2 args) (nth 3 args) (equal (nth 1 args) "full")))
       (t (let* ((full (and (not (member "--fast" args)) (or env-full (member "--full" args))))
                 (oracles (member "--oracles" args))
                 (rt-flag (cond ((or (member "--require-wasm-rt" args) (equal (sh/getenv "ALIEN_STRICT_CI") "1")) "--require-wasm-rt")
                                ((member "--require-one-wasm-rt" args) "--require-one-wasm-rt")
                                (t "")))
-                (part (part-arg args))
+                (part (selected-part args))
+                (jobs (media-jobs))
                 (pos (positional args nil))
                 (bad-flag (first-unknown-flag pos)))
            (cond
@@ -219,12 +309,14 @@
              ((not (or (= (len pos) 1) (= (len pos) 2)))
               (progn (print-err (runner-usage)) 2))
              ((equal part "?")
-              (progn (print-err "run_media_tests.aln: --part needs exactly one of suites-a, suites-b, wasm-a, wasm-b, sdk, hygiene") 2))
+              (progn (print-err "run_media_tests.aln: --part and MEDIA_PART need exactly one of suites-a, suites-b, wasm-a, wasm-b, sdk, hygiene, and they may not disagree") 2))
+             ((fx< jobs 1)
+              (progn (print-err "run_media_tests.aln: MEDIA_TEST_JOBS needs a decimal integer in 1..16") 2))
              ((and oracles (fx> (len part) 0) (not (equal part "sdk")))
               (progn (print-err "run_media_tests.aln: --oracles runs in the whole suite or in --part sdk, not in another part") 2))
              (t (let ((tmp (car pos)))
                   (sh/mkdir-p tmp)
-                  (run-all (if (= (len pos) 2) (nth 1 pos) "build/alien") tmp (if full t nil) (if oracles t nil) rt-flag part)))))))))
+                  (run-all (if (= (len pos) 2) (nth 1 pos) "build/alien") tmp (if full t nil) (if oracles t nil) rt-flag part jobs)))))))))
 
 ;; Returns the first dash-prefixed unrecognized argument in args, or "".
 (def- first-unknown-flag ((args (list str))) -> str
@@ -249,7 +341,24 @@
   (cond ((null args) "")
         ((equal (car args) "--part")
          (if (or (null (cdr args)) (fx> (len (part-arg (cdr (cdr args)))) 0)
-                 (not (member (cadr args) (list "suites-a" "suites-b" "wasm-a" "wasm-b" "sdk" "hygiene"))))
+                 (not (member (cadr args) (part-names))))
            "?"
            (cadr args)))
         (t (part-arg (cdr args)))))
+
+;; The part names this runner accepts.
+(def- part-names () -> (list str)
+  (list "suites-a" "suites-b" "wasm-a" "wasm-b" "sdk" "hygiene"))
+
+;; The selected part: --part when present, else MEDIA_PART, else "". A malformed flag, an unknown
+;; MEDIA_PART, or two different selections are "?", which the entry point rejects before any work.
+(def- selected-part ((args (list str))) -> str !exec
+  (let* ((cli (part-arg args))
+         (v (sh/getenv "MEDIA_PART"))
+         (env (if (and (stringp v) (fx> (len v) 0)) v "")))
+    (cond ((equal cli "?") "?")
+          ((fx= (len env) 0) cli)
+          ((not (member env (part-names))) "?")
+          ((fx= (len cli) 0) env)
+          ((equal cli env) cli)
+          (t "?"))))

@@ -34,6 +34,22 @@
           (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (tamper-want)))
                   "web records survive replaced array built-ins" (cat (at r 1) (at r 2))))))))
 
+;; Width of this script's own build pool: MEDIA_TEST_JOBS when the media runner set it (it bounds total
+;; live work, so an inner pool may not multiply the outer one), else the standalone 6. A malformed or
+;; out-of-range value falls back to 1 rather than widening, and the cap never exceeds 6 either way.
+(def- inner-jobs () -> i64 !exec
+  (let ((v (sh/getenv "MEDIA_TEST_JOBS")))
+    (if (and (stringp v) (fx> (len v) 0))
+      (let ((n (inner-decimal v 0 0))) (cond ((fx< n 1) 1) ((fx> n 6) 6) (t n)))
+      6)))
+
+;; The decimal value of s from i, or -1 when s holds a non-digit or more than 9 digits.
+(def- inner-decimal ((s str) (i i64) (acc i64)) -> i64
+  (cond ((fx> (len s) 9) -1)
+        ((fx>= i (len s)) acc)
+        ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (inner-decimal s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+        (t -1)))
+
 ;; Runs all jobs for this host inside tmp and returns the failure count.
 (def- run-all ((root str) (tmp str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (progn
@@ -44,7 +60,7 @@
                           (packager-job root tmp "android" "refused" cc) (packager-job root tmp "android" "blocked" cc)))
            (ios (if (s/contains target "linux") (list (packager-job root tmp "ios" "decode" cc) (packager-job root tmp "ios" "full" cc))
                   (progn (print "[SKIP] sdk_build_test ios stand-in: needs a Linux host") nil)))
-           (jobs (check-jobs (sh/run-parallel 6 (append readme (append android ios))) tmp 0))
+           (jobs (check-jobs (sh/run-parallel (inner-jobs) (append readme (append android ios))) tmp 0))
            (d (sh/path-join tmp "android-full")))
       (fx+ (fx+ jobs (fx+ (check-tamper root tmp) (fx+ (check-skips tmp) (check-tool tmp cc))))
            (fx+ (fx+ (check-guide root) (check-be-target root))

@@ -1,6 +1,6 @@
 ;;; tests/media/runner/suites_mods/parallel_suites.aln -- Parallel suite dispatch and terminal-record collection.
 (module runner.suites_mods.parallel_suites
-  (export suite-specs collect suite-child-ok)
+  (export suite-specs collect-suites suite-child-ok suite-collect-ok?)
   (import sh :as sh)
   (import runner.support :only (terminal-record show count-skips))
   (import runner.suites_mods.record_fields :only (stem))
@@ -14,14 +14,43 @@
              (argv (list self "--suite" (if full "full" "fast") (sh/path-join tmp (stem file)) file (nth 1 (car ss)) alien)))
         (suite-specs self alien tmp full (cdr ss) (cons (vec (stem file) argv nil "." 3600) acc)))))
 
-  ;; Prints each suite child's output in suite order; returns (failures skips).
-  (def collect ((rs (list any)) (tier str) (fails i64) (skips i64)) -> (list i64) (!io)
-    (if (null rs)
+  ;; The suite result named name, or nil when the pool returned none.
+  (def- suite-result-for ((rs (list any)) (name str)) -> any
+    (cond ((null rs) nil)
+          ((equal (str (at (car rs) 0)) name) (car rs))
+          (t (suite-result-for (cdr rs) name))))
+
+  ;; Prints each suite child's output in the canonical suite order, however the pools scheduled it, and
+  ;; returns (failures skips). A suite with no result is a failure, exactly like a malformed child.
+  (def collect-suites ((rs (list any)) (ss (list (list str))) (tier str) (fails i64) (skips i64)) -> (list i64) !io
+    (collect-suites* rs ss tier fails skips t))
+
+  ;; collect-suites with output suppressed when emit is nil, which lets the self-check feed bad children
+  ;; through the real aggregation without printing their failures into a passing log.
+  (def- collect-suites* ((rs (list any)) (ss (list (list str))) (tier str) (fails i64) (skips i64) (emit bool)) -> (list i64) !io
+    (if (null ss)
       (list fails skips)
-      (let* ((r (car rs)) (out (at r 2)) (err (at r 3)) (ok (suite-child-ok r tier)))
-        (show out err)
-        (if ok nil (print (cat "[FAIL] suite child " (str (at r 0)) ": no exit 0 with its MEDIA_SUITE_OK " (str (at r 0)) " " tier " record")))
-        (collect (cdr rs) tier (if ok fails (+ fails 1)) (+ skips (+ (count-skips out 0 0) (count-skips err 0 0)))))))
+      (let* ((name (stem (nth 0 (car ss)))) (r (suite-result-for rs name)))
+        (if (null r)
+          (progn (if emit (print (cat "[FAIL] suite child " name ": the pool returned no result")) nil)
+                 (collect-suites* rs (cdr ss) tier (+ fails 1) skips emit))
+          (let* ((out (at r 2)) (err (at r 3)) (ok (suite-child-ok r tier)))
+            (if emit (show out err) nil)
+            (if (or ok (not emit)) nil (print (cat "[FAIL] suite child " name ": no exit 0 with its MEDIA_SUITE_OK " name " " tier " record")))
+            (collect-suites* rs (cdr ss) tier (if ok fails (+ fails 1))
+                             (+ skips (+ (count-skips out 0 0) (count-skips err 0 0))) emit))))))
+
+  ;; True when collect-suites itself returns failures for a crashed child, a missing result, a failing
+  ;; child, a wrong-name record and an inventory mismatch, and zero for a clean child. The self-check
+  ;; calls this, so removing an aggregation guard fails every run.
+  (def suite-collect-ok? () -> bool !io
+    (let ((ss (list (list "tests/media/golden_test.aln" "MEDIA_GOLDEN_OK"))))
+      (and (equal (collect-suites* (list (vec "golden_test" 0 "[SKIP] y\nMEDIA_SUITE_OK golden_test fast\n" "")) ss "fast" 0 0 nil) (list 0 1))
+           (fx> (nth 0 (collect-suites* (list (vec "golden_test" 137 "" "killed")) ss "fast" 0 0 nil)) 0)
+           (fx> (nth 0 (collect-suites* nil ss "fast" 0 0 nil)) 0)
+           (fx> (nth 0 (collect-suites* (list (vec "golden_test" 1 "[FAIL] x\n" "")) ss "fast" 0 0 nil)) 0)
+           (fx> (nth 0 (collect-suites* (list (vec "golden_test" 0 "MEDIA_SUITE_OK other_test fast\n" "")) ss "fast" 0 0 nil)) 0)
+           (fx> (nth 0 (collect-suites* (list (vec "other_test" 0 "MEDIA_SUITE_OK other_test fast\n" "")) ss "fast" 0 0 nil)) 0))))
 
   ;; True when a parallel suite child exited 0 and its last stdout line is exactly MEDIA_SUITE_OK <suite> <tier>.
   (def suite-child-ok ((r any) (tier str)) -> bool

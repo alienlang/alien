@@ -1,7 +1,7 @@
 ;;; Native suite execution and terminal record validation, including the runner self-check.
 
 (module runner.suites
-  (export suite-budgeted? stem field uint? uval schema-bad self-check run-one-suite suite-specs collect)
+  (export suite-budgeted? stem field uint? uval schema-bad self-check run-one-suite suite-specs collect-suites)
   (import runner.suites_mods.native_modes :as native_modes)
   (import runner.suites_mods.record_fields :as record_fields)
   (import runner.suites_mods.record_schemas :as record_schemas)
@@ -29,7 +29,7 @@
 
   ;; Checks the record parser and schemas against absent, misleading, partial, malformed, and valid records; returns the
   ;; failure count.
-  (def self-check ((tmp str)) -> (list i64) (!io !fs-ro !fs-rw !exec !fs) (record_selfcheck/self-check tmp))
+  (def self-check ((tmp str)) -> (list i64) (!io !fs-ro !fs-rw !exec !fs !actors !try) (record_selfcheck/self-check tmp))
 
   ;; Runs every x86-64 mode, then AArch64 in the full tier; the transcript must match the first (x86-64 -O2) mode. In
   ;; the fast tier a mutant suite's modes, builds included, share one wall-clock deadline: the 60 s presubmit budget of
@@ -39,5 +39,5 @@
   ;; One run-parallel spec per suite: this runner re-entered with --suite.
   (def suite-specs ((self str) (alien str) (tmp str) (full bool) (ss (list (list str))) (acc (list (vec any)))) -> (list (vec any)) (parallel_suites/suite-specs self alien tmp full ss acc))
 
-  ;; Prints each suite child's output in suite order; returns (failures skips).
-  (def collect ((rs (list any)) (tier str) (fails i64) (skips i64)) -> (list i64) (!io) (parallel_suites/collect rs tier fails skips)))
+  ;; Prints each suite child's output in the canonical suite order; returns (failures skips).
+  (def collect-suites ((rs (list any)) (ss (list (list str))) (tier str) (fails i64) (skips i64)) -> (list i64) (!io) (parallel_suites/collect-suites rs ss tier fails skips)))

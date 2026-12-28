@@ -1,20 +1,20 @@
 ;;; Media artifact freshness, Lean checks, and offline oracle and benchmark checks.
-;;; The chart, validator, availability, and self-test bodies live by topic under tests/media/runner/freshness_mods/; this facade keeps the entry phases.
+;;; The chart, validator, availability, and self-test bodies live by topic under tests/media/runner/freshness_mods/; this facade keeps the Lean mutants, oracles and the unit dispatch.
 
 (module runner.freshness
   (import sh :as sh)
   (import runner.hygiene :only (size-caps golden-inventory))
   (import runner.suites :only (schema-bad))
-  (import runner.support :only (media-step! timeout-path alien-run last-byte terminal-record lines-of show pass-skips child-skips count-skips native-quiet add-results))
+  (import runner.support :only (media-step! timeout-path alien-run last-byte terminal-record lines-of show pass-skips child-skips count-skips native-quiet add-results media-jobs))
   (import runner.freshness_mods.charts_and_validator :only (charts-fresh results-negatives))
   (import runner.freshness_mods.availability :only (availability-checks))
   (import runner.freshness_mods.self_tests_and_extraction :only (classify-self-test bench-self-test extraction-fresh w4-prod-check showcase-gif-check))
-  (export run-oracles run-fresh-phase)
+  (export run-oracles fresh-units fresh-unit-order run-fresh-unit)
 
   ;; Runs the Wave A Package 17 live Lean 4 semantic-mutation gate for MediaExtracted under a 600-second
   ;; limit. A missing Lean or alien-lean is one visible skip. Returns (failures skips).
   (def- run-lean-mutants () -> (list i64) (!io !fs-ro !exec)
-    (let* ((r (sh/exec-timeout 600 nil (list (alien-run) "--lib-dir" "lib" "--lib-dir" "bench/verify" "tests/media/media_lean_mutants_test.aln") ""))
+    (let* ((r (sh/exec-timeout 600 nil (list (alien-run) "--lib-dir" "lib" "--lib-dir" "bench/verify" "tests/media/media_lean_mutants_test.aln" "--jobs" (str (media-jobs))) ""))
            (rec (terminal-record (at r 1))))
       (show (at r 1) (at r 2))
       (if (and (= (at r 0) 0) (or (equal rec "MEDIA_LEAN_MUTANTS_OK") (fx= (string-find rec "[SKIP] MEDIA lean mutants: " 0) 0)))
@@ -39,25 +39,37 @@
                (progn (print "[PASS] media oracles") (list 0 (+ (count-skips (at r 1) 0 0) (count-skips (at r 2) 0 0)))))
               ;; Only the job's own "unavailable" outcome (exit 3) is a skip; every other failure fails.
               ((and (= (at r 0) 3) (string-eq-at rec 0 "MEDIA_ORACLES_UNAVAILABLE "))
-               (list 0 (let ((k (+ (count-skips (at r 1) 0 0) (count-skips (at r 2) 0 0)))) (if (> k 0) k 1))))
+               (let ((k (+ (count-skips (at r 1) 0 0) (count-skips (at r 2) 0 0))))
+                 (progn (if (= k 0) (print (cat "[SKIP] " rec)) nil) (list 0 (if (> k 0) k 1)))))
               (t (progn (print "[FAIL] media oracles") (list 1 0)))))))
 
-  ;; Chart and extraction freshness, the Lean mutants, bench and classifier self-tests, the showcase GIF, the
-  ;; W4 production check, results-validator negatives, oracle availability, and the inventory and size caps.
-  (def run-fresh-phase ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec !try)
-    (let* ((_ (print "=== chart and extraction freshness ==="))
-           (_ (media-step! "main" "media freshness: charts, extraction, Lean mutants, bench and classifier"))
-           (cf (charts-fresh)) (ef (extraction-fresh)) (lm (run-lean-mutants)) (bt (bench-self-test)) (ct (classify-self-test alien tmp))
-           (_ (media-step! "main" "media freshness: showcase GIF"))
-           (sgc (showcase-gif-check))
-           (_ (media-step! "main" "media freshness: W4 production check"))
-           (w4p (w4-prod-check alien tmp))
-           (_ (media-step! "main" "media freshness: results validator negatives"))
-           (rn (results-negatives tmp))
-           (_ (media-step! "main" "media freshness: oracle availability"))
-           (av (availability-checks tmp))
-           (_ (media-step! "main" "media freshness: golden inventory and size caps"))
-           (caps (list (+ (golden-inventory) (size-caps)) 0)))
-      (add-results cf (add-results ef (add-results lm (add-results bt (add-results ct
-        (add-results sgc (add-results w4p (add-results rn (add-results av caps)))))))))))
-)
+  ;; Freshness unit names in canonical output order.
+  (def fresh-units () -> (list str)
+    (list "fresh-charts" "fresh-extraction" "fresh-lean-mutants" "fresh-bench-selftest" "fresh-classify"
+          "fresh-showcase-gif" "fresh-w4-prod" "fresh-results-negatives" "fresh-oracle-availability"
+          "fresh-hygiene"))
+
+  ;; The same freshness units longest-first, from measured 4-CPU unit times. The Lean mutants dominate
+  ;; this phase whenever Lean is present, so they start before any short read-only check.
+  (def fresh-unit-order () -> (list str)
+    (list "fresh-lean-mutants" "fresh-extraction" "fresh-w4-prod" "fresh-classify"
+          "fresh-results-negatives" "fresh-oracle-availability" "fresh-showcase-gif" "fresh-bench-selftest"
+          "fresh-charts" "fresh-hygiene"))
+
+  ;; Runs one freshness unit in this process. Units that write use disjoint scratch paths (tampered
+  ;; copies, availability mirrors, the classifier binary and the W4 directory); the rest only read.
+  (def run-fresh-unit ((name str) (alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec !try)
+    (progn
+      (media-step! "main" (cat "media " name))
+      (cond
+        ((equal name "fresh-charts") (charts-fresh))
+        ((equal name "fresh-extraction") (extraction-fresh))
+        ((equal name "fresh-lean-mutants") (run-lean-mutants))
+        ((equal name "fresh-bench-selftest") (bench-self-test))
+        ((equal name "fresh-classify") (classify-self-test alien tmp))
+        ((equal name "fresh-showcase-gif") (showcase-gif-check))
+        ((equal name "fresh-w4-prod") (w4-prod-check alien tmp))
+        ((equal name "fresh-results-negatives") (results-negatives tmp))
+        ((equal name "fresh-oracle-availability") (availability-checks tmp))
+        ((equal name "fresh-hygiene") (list (+ (golden-inventory) (size-caps)) 0))
+        (t (progn (print (cat "[FAIL] unknown media freshness unit " name)) (list 1 0)))))))

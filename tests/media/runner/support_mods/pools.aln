@@ -1,0 +1,200 @@
+;;; tests/media/runner/support_mods/pools.aln -- Bounded unit pools and their exact result judges.
+
+(module runner.support_mods.pools
+  (export print-unit-result run-unit-pool run-unit-stages run-pool-children pool-guard-ok? order-problem)
+  (import sh :as sh)
+  (import runner.support_mods.environment :only (decimal-value))
+  (import runner.support_mods.records :only (last-byte show count-skips))
+
+  ;; Prints a pool unit's exact terminal record and returns its exit code: 0 only when the unit reported
+  ;; no failure. The parent strips this record, so a unit's own output reaches the log unchanged.
+  (def print-unit-result ((name str) (r (list i64))) -> i64 !io
+    (progn (write-stdout "\n")
+           (print (cat "MEDIA_UNIT_RESULT " name " " (str (nth 0 r)) " " (str (nth 1 r))))
+           (if (fx= (nth 0 r) 0) 0 1)))
+
+  ;; True when xs has no duplicate.
+  (def- pool-unique? ((xs (list str))) -> bool
+    (cond ((null xs) t) ((member (car xs) (cdr xs)) nil) (t (pool-unique? (cdr xs)))))
+
+  ;; True when every string of xs appears in ys.
+  (def- pool-in? ((xs (list str)) (ys (list str))) -> bool
+    (cond ((null xs) t) ((member (car xs) ys) (pool-in? (cdr xs) ys)) (t nil)))
+
+  ;; The unit names of pool specs, in submission order.
+  (def- spec-names ((specs (list (vec any)))) -> (list str)
+    (if (null specs) nil (cons (str (at (car specs) 0)) (spec-names (cdr specs)))))
+
+  ;; The pool result named name, or nil when the pool returned none.
+  (def- result-for ((rs (list any)) (name str)) -> any
+    (cond ((null rs) nil)
+          ((equal (str (at (car rs) 0)) name) (car rs))
+          (t (result-for (cdr rs) name))))
+
+  ;; out without its terminal record or the separator newline print-unit-result wrote before it. That
+  ;; separator keeps the record on its own line when a child left no trailing newline; removing exactly
+  ;; one newline here restores the child's bytes either way when it did end with one.
+  (def- drop-terminal ((out str)) -> str
+    (let* ((n0 (len out))
+           (n1 (if (and (fx> n0 0) (fx= (byte out (fx- n0 1)) 10)) (fx- n0 1) n0))
+           (nl (last-byte out 10 (fx- n1 1)))
+           (body (if (fx< nl 0) "" (sub out 0 (fx+ nl 1)))))
+      (cond
+        ((equal body "\n") "")
+        ((and (fx>= (len body) 2) (fx= (byte body (fx- (len body) 1)) 10) (fx= (byte body (fx- (len body) 2)) 10))
+         (sub body 0 (fx- (len body) 1)))
+        (t body))))
+
+  ;; The value of a canonical decimal: digits with no sign and no leading zero unless the value is 0,
+  ;; else -1. The unit record is machine-written, so any other spelling is corruption, not a variant.
+  (def- canonical-decimal ((s str)) -> i64
+    (if (or (fx= (len s) 0) (and (fx> (len s) 1) (fx= (byte s 0) 48))) -1 (decimal-value s 0 0)))
+
+  ;; The raw last line of out when out ends with exactly that line and a newline, else "". Unlike
+  ;; terminal-record this strips no quotes, because the pool record never carries any.
+  (def- raw-terminal ((out str)) -> str
+    (if (or (fx= (len out) 0) (not (fx= (byte out (fx- (len out) 1)) 10)))
+      ""
+      (let ((nl (last-byte out 10 (fx- (len out) 2)))) (sub out (fx+ nl 1) (fx- (len out) 1)))))
+
+  ;; (failures skips) of a unit child whose exit code and record agree exactly: the last stdout line is
+  ;; byte-for-byte "MEDIA_UNIT_RESULT <name> <fails> <skips>" with single spaces and canonical decimals,
+  ;; exit is 0 exactly when fails is 0 (and 1 otherwise, so a crash or timeout never passes as a clean
+  ;; failure report), and the reported skips never exceed the [SKIP] lines actually printed. The parent
+  ;; counts the printed skips, so a unit can neither invent nor hide one. Anything else is (-1 printed).
+  (def- unit-verdict ((r any) (name str)) -> (list i64)
+    (let* ((line (raw-terminal (at r 2)))
+           (pre (cat "MEDIA_UNIT_RESULT " name " "))
+           (printed (+ (count-skips (at r 2) 0 0) (count-skips (at r 3) 0 0)))
+           (rest (if (string-eq-at line 0 pre) (sub line (len pre) (len line)) ""))
+           (sp (bytes-find-byte rest 0 32))
+           (fails (if (fx> sp 0) (canonical-decimal (sub rest 0 sp)) -1))
+           (skips (if (fx> sp 0) (canonical-decimal (sub rest (fx+ sp 1) (len rest))) -1)))
+      (if (and (fx>= fails 0) (fx>= skips 0) (fx<= skips printed)
+               (fx= (at r 1) (if (fx= fails 0) 0 1))
+               (equal line (cat pre (str fails) " " (str skips))))
+        (list fails printed)
+        (list -1 printed))))
+
+  ;; Prints each unit's output in the canonical names order, however the pool scheduled it, and sums the
+  ;; validated failure and skip counts. A missing, crashed or malformed child is one failure.
+  (def- collect-units ((rs (list any)) (names (list str)) (fails i64) (skips i64)) -> (list i64) !io
+    (collect-units* rs names fails skips t))
+
+  ;; collect-units with output suppressed when emit is nil, which lets the self-check feed bad children
+  ;; through the real aggregation without printing their failures into a passing log.
+  (def- collect-units* ((rs (list any)) (names (list str)) (fails i64) (skips i64) (emit bool)) -> (list i64) !io
+    (if (null names)
+      (list fails skips)
+      (let* ((name (car names)) (r (result-for rs name)))
+        (if (null r)
+          (progn (if emit (print (cat "[FAIL] media unit " name ": the pool returned no result")) nil)
+                 (collect-units* rs (cdr names) (+ fails 1) skips emit))
+          (let ((v (unit-verdict r name)))
+            (if emit (show (if (fx< (nth 0 v) 0) (at r 2) (drop-terminal (at r 2))) (at r 3)) nil)
+            (if (and emit (fx< (nth 0 v) 0))
+              (print (cat "[FAIL] media unit " name ": exit " (str (at r 1))
+                          " without its exact MEDIA_UNIT_RESULT record"))
+              nil)
+            (collect-units* rs (cdr names)
+                            (+ fails (if (fx< (nth 0 v) 0) 1 (nth 0 v))) (+ skips (nth 1 v)) emit))))))
+
+  ;; True when jobs is positive and submitted is exactly the canonical names, once each.
+  (def- inventory-ok? ((jobs i64) (names (list str)) (submitted (list str))) -> bool
+    (and (fx>= jobs 1) (pool-unique? names) (pool-unique? submitted)
+         (fx= (length names) (length submitted))
+         (pool-in? names submitted) (pool-in? submitted names)))
+
+  ;; "" when order names no duplicate and nothing outside stems, else the problem. A stem the order
+  ;; does not name yet is fine (a new suite submits first), but a typo or repeat must fail closed like
+  ;; every other pool inventory instead of silently changing the schedule.
+  (def order-problem ((order (list str)) (stems (list str))) -> str
+    (cond ((not (pool-unique? order)) "a suite appears twice in (suite-order)")
+          ((not (pool-in? order stems)) "a (suite-order) stem names no suite")
+          (t "")))
+
+  ;; True when every pool judge guard rejects the child or inventory it exists for: a nonzero exit that
+  ;; is not the clean failure exit, a wrong unit name, a crash confused with exit 0 (and a failure
+  ;; report confused with success), an inventory that drops, repeats or invents a unit, and a missing
+  ;; result line or missing pool result. Exact-spelling cases ride along because the record is
+  ;; machine-written. The runner self-check calls this, so removing a guard fails every run.
+  (def pool-guard-ok? () -> bool (!io !fs-ro !exec !actors !try)
+    (let ((ok (vec "u" 0 "[PASS] x\n[SKIP] y\nMEDIA_UNIT_RESULT u 0 1\n" ""))
+          (bad (list (vec "u" 2 "MEDIA_UNIT_RESULT u 0 0\n" "")
+                     (vec "u" 0 "MEDIA_UNIT_RESULT v 0 0\n" "")
+                     (vec "u" 0 "MEDIA_UNIT_RESULT u 1 0\n" "")
+                     (vec "u" 1 "MEDIA_UNIT_RESULT u 0 0\n" "")
+                     (vec "u" 137 "" "killed")
+                     (vec "u" 0 "[PASS] x\n" "")
+                     (vec "u" 0 "\"MEDIA_UNIT_RESULT u 0 0\"\n" "")
+                     (vec "u" 0 "MEDIA_UNIT_RESULT  u 0 0\n" "")
+                     (vec "u" 0 "MEDIA_UNIT_RESULT u 00 0\n" "")
+                     (vec "u" 0 "MEDIA_UNIT_RESULT u 0 0 \n" "")
+                     (vec "u" 0 "MEDIA_UNIT_RESULT u 0 1\n" "")
+                     (vec "u" 0 "MEDIA_UNIT_RESULT u 0 0" ""))))
+      (and (equal (unit-verdict ok "u") (list 0 1))
+           (equal (unit-verdict (vec "u" 1 "[SKIP] y\nMEDIA_UNIT_RESULT u 2 0\n" "") "u") (list 2 1))
+           (all-rejected? bad)
+           (null (result-for (list ok) "missing"))
+           (inventory-ok? 2 (list "a" "b") (list "b" "a"))
+           (not (inventory-ok? 2 (list "a" "b") (list "a")))
+           (not (inventory-ok? 2 (list "a" "b") (list "a" "a")))
+           (not (inventory-ok? 2 (list "a" "b") (list "a" "c")))
+           (not (inventory-ok? 0 (list "a") (list "a")))
+           (equal (order-problem (list "a") (list "a" "b")) "")
+           (fx> (len (order-problem (list "a" "a") (list "a" "b"))) 0)
+           (fx> (len (order-problem (list "c") (list "a" "b"))) 0)
+           ;; The aggregation itself, not just the verdict: each bad pool must come back with failures.
+           (equal (collect-units* (list (vec "u" 0 "[SKIP] y\n\nMEDIA_UNIT_RESULT u 0 1\n" "")) (list "u") 0 0 nil) (list 0 1))
+           (fx> (nth 0 (collect-units* (list (vec "u" 137 "" "killed")) (list "u") 0 0 nil)) 0)
+           (fx> (nth 0 (collect-units* nil (list "u") 0 0 nil)) 0)
+           (fx> (nth 0 (collect-units* (list (vec "u" 1 "MEDIA_UNIT_RESULT u 2 0\n" "")) (list "u") 0 0 nil)) 0)
+           (fx> (nth 0 (collect-units* (list (vec "u" 0 "MEDIA_UNIT_RESULT v 0 0\n" "")) (list "u") 0 0 nil)) 0)
+           (fx> (nth 0 (collect-units* (list (vec "v" 0 "MEDIA_UNIT_RESULT v 0 0\n" "")) (list "u") 0 0 nil)) 0)
+           (fx> (nth 0 (run-unit-stages* "self-check" (list "u") (list (vec 1 (list (vec "u" (list "sh" "-c" "printf '\\nMEDIA_UNIT_RESULT u 0 0\\n'") nil "." 60) (vec "v" (list "true") nil "." 60)))) nil)) 0))))
+
+  ;; True when the unit judge rejects every child in rs.
+  (def- all-rejected? ((rs (list any))) -> bool
+    (cond ((null rs) t) ((fx< (nth 0 (unit-verdict (car rs) "u")) 0) (all-rejected? (cdr rs))) (t nil)))
+
+  ;; One bounded pool of children. The pool runs them directly: a death-signal wrapper in front of the
+  ;; timeout each child already carries would not reach the compiles under it, so it earns nothing here.
+  (def run-pool-children ((jobs i64) (specs (list (vec any)))) -> (list any) (!io !fs-ro !exec !actors !try)
+    (sh/run-parallel jobs specs))
+
+  ;; Runs one bounded pool of isolated unit children. names is the canonical inventory and output order;
+  ;; specs may submit those same units longest-first, and anything other than an exact permutation fails
+  ;; before a child starts, so scheduling can never drop, repeat or invent a unit.
+  (def run-unit-pool ((jobs i64) (label str) (names (list str)) (specs (list (vec any)))) -> (list i64) (!io !fs-ro !exec !actors !try)
+    (run-unit-stages label names (list (vec jobs specs))))
+
+  ;; Unit names submitted across stages, in stage order.
+  (def- stage-names ((stages (list any)) (acc (list str))) -> (list str)
+    (if (null stages) acc (stage-names (cdr stages) (append acc (spec-names (at (car stages) 1))))))
+
+  ;; Results of running each (jobs specs) stage in turn. A unit with its own inner pool gets a stage to
+  ;; itself, which is how MEDIA_TEST_JOBS bounds total live work rather than only the outer pool.
+  (def- run-stages ((stages (list any)) (acc (list any))) -> (list any) (!io !fs-ro !exec !actors !try)
+    (if (null stages)
+      acc
+      (run-stages (cdr stages)
+                  (append acc (if (null (at (car stages) 1)) nil (run-pool-children (at (car stages) 0) (at (car stages) 1)))))))
+
+  ;; Runs staged unit pools under one canonical inventory: the stages together must submit names exactly
+  ;; once, output returns to canonical order however the stages scheduled it, and a stage width below 1
+  ;; fails before anything starts.
+  (def run-unit-stages ((label str) (names (list str)) (stages (list any))) -> (list i64) (!io !fs-ro !exec !actors !try)
+    (run-unit-stages* label names stages t))
+
+  ;; run-unit-stages with the inventory failure suppressed when emit is nil, for the self-check.
+  (def- run-unit-stages* ((label str) (names (list str)) (stages (list any)) (emit bool)) -> (list i64) (!io !fs-ro !exec !actors !try)
+    (let ((submitted (stage-names stages nil)))
+      (cond ((or (not (inventory-ok? 1 names submitted)) (not (stage-widths-ok? stages)))
+             (progn (if emit (print (cat "[FAIL] media " label " pool: the submitted units are not exactly the canonical inventory")) nil)
+                    (list 1 0)))
+            ((null names) (list 0 0))
+            (t (collect-units (run-stages stages nil) names 0 0)))))
+
+  ;; True when every stage width is positive.
+  (def- stage-widths-ok? ((stages (list any))) -> bool
+    (cond ((null stages) t) ((fx>= (at (car stages) 0) 1) (stage-widths-ok? (cdr stages))) (t nil))))
