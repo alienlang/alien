@@ -12,6 +12,7 @@
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
 
 (import result :as res)
+(import macros :only (let-result))
 (import db.types :as dbt)
 (import db_mobile.log :as lg)
 (import db_mobile.segment :as sg)
@@ -22,727 +23,565 @@
 (import db_mobile.engine :as en)
 (import db_mobile.sim :as sm)
 
-;; Match the expected shape and fail the test for every other result.
-(defmacro expect (pattern value body)
-  `(match ,value (,pattern ,body) (_ nil)))
+;; Result of every simulated database call. A failure carries the state that it left.
+(type DbRes (res/Result sm/SimDb sm/SimFail))
 
-;; Check that fixture rows end in nil before splicing their bindings into let or let*.
-(def- check-step-list-p (xs)
-  (cond
-    ((null xs) t)
-    ((pairp xs) (check-step-list-p (cdr xs)))
-    (t nil)))
-
-;; Check each fixture binding row before handing it to let or let*.
-(def- check-step-bindings-p (rows)
-  (cond
-    ((null rows) t)
-    ((not (pairp rows)) nil)
-    (t
-     (let ((row (car rows)))
-       (and (pairp row) (pairp (cdr row)) (null (cddr row))
-            (let ((binder (car row)))
-              (not (and (symbolp binder) (equal (sub (str binder) 0 1) ":"))))
-            (check-step-bindings-p (cdr rows)))))))
-
-;; Sequence :let, :let*, :check and result pattern rows, rejecting malformed rows during expansion.
-(defmacro check-steps (steps body)
-  (cond
-    ((null steps) (error "check-steps: expected a step, got ()"))
-    ((not (pairp steps)) (error "check-steps: improper steps list"))
-    (t
-     (let ((step (car steps)))
-       (if (not (pairp step))
-         (error "check-steps: expected a step list")
-         (let ((head (car step))
-               (args (cdr step))
-               (tail (if (null (cdr steps)) body `(check-steps ,(cdr steps) ,body))))
-           (cond
-             ((or (equal head ':let) (equal head ':let*))
-              (if (not (and (pairp args) (check-step-bindings-p args)))
-                (error (cat "check-steps: invalid fixture bindings for " (str head)))
-                (if (equal head ':let) `(let ,args ,tail) `(let* ,args ,tail))))
-             ((equal head ':check)
-              (if (and (pairp args) (null (cddr step)))
-                `(and ,(car args) ,tail)
-                (error "check-steps: expected (:check predicate)")))
-             ((and (symbolp head) (equal (sub (str head) 0 1) ":"))
-              (error (cat "check-steps: unknown tag " (str head))))
-             ((not (and (pairp head) (check-step-list-p head)))
-              (error "check-steps: expected a result pattern list"))
-             ((and (pairp args) (null (cddr step))) `(expect ,head ,(car args) ,tail))
-             (t (error "check-steps: expected (pattern value)")))))))))
+;; Run (binder result), (:let name value) and (:check test) rows in order, then body. A binder is a name for the Ok
+;; value or a whole Result pattern. The first mismatch or failed check gives nil. A malformed row stops the build.
+(defmacro steps (rows body)
+  (let* ((row (car rows)) (head (car row)) (n (len row)) (tag (and (symbolp head) (equal (sub (str head) 0 1) ":")))
+         (tail (if (null (cdr rows)) body `(steps ,(cdr rows) ,body))))
+    (cond ((and (equal head ':let) (fx= n 3)) `(let ((,(nth 1 row) ,(nth 2 row))) ,tail))
+          ((and (equal head ':check) (fx= n 2)) `(and ,(nth 1 row) ,tail))
+          ((or tag (not (fx= n 2))) (error (cat "steps: malformed row " (str head))))
+          (t `(match ,(nth 1 row) (,(if (pairp head) head `(res/Ok ,head)) ,tail) (_ nil))))))
 
 ;; Fail-closed assertion helper.
 (def- chk ((_name str) (ok bool)) -> bool ok)
 
-;; Extract SimErr code from Result SimDb SimFail (0 when Ok).
-(def- fail-code ((r (res/Result sm/SimDb sm/SimFail))) -> i64
-  (match r ((res/Ok _) 0) ((res/Err sf) (sm/sim-err-code (sm/simfail-err sf)))))
+;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
+(def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
+  (cond ((null groups) 0) (((car groups)) (run-groups (cdr groups) (fx+ i 1))) (t i)))
+
+;; True iff r failed with exactly this SimErr code (0 means it succeeded).
+(def- err= ((r DbRes) (code i64)) -> bool
+  (fx= code (match r ((res/Ok _) 0) ((res/Err sf) (sm/sim-err-code (sm/simfail-err sf))))))
+
+;; The state left by a call that must fail with exactly this code, as the Ok value that a steps row binds.
+(def- fails ((r DbRes) (code i64)) -> (res/Result sm/SimFail i64)
+  (match r ((res/Err sf) (if (err= r code) (res/Ok sf) (res/Err (sm/sim-err-code (sm/simfail-err sf)))))
+           ((res/Ok _) (res/Err 0))))
+
+;; True iff the failure left a poisoned engine.
+(def- poisoned-p ((sf sm/SimFail)) -> bool
+  (let ((ep (sm/simfail-engine sf))) (and (not (null ep)) (en/engine-poisoned ep))))
+
+;; Empty device with the strongest native durability, for one boot id.
+(def- fresh ((boot str)) -> st/SimFs (st/sim-fs-new 2 2 nil t boot))
 
 ;; Build standard 2-column synced table (id i64 PK, name str <= 64).
 (def- mk-tbl () -> val/MobileTable
-  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
-         (c1 (dbt/make-coldef "name" 'str nil ""))
-         (sc (dbt/make-tableschema 1 "items" 1 "id" (list c0 c1) nil 'cell))
-         (cids (vec-set (vec-set (vec-make 2 0) 0 1) 1 2))
-         (lims (vec-set (vec-set (vec-make 2 (val/col-limit-none)) 0 (val/col-limit-none)) 1 (val/col-limit-bytes 64))))
-    (val/make-mobiletable sc cids lims (val/SyncCell) nil 0)))
+  (val/make-mobiletable
+    (dbt/make-tableschema 1 "items" 1 "id"
+      (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "name" 'str nil "")) nil 'cell)
+    (vec 1 2) (vec (val/col-limit-none) (val/col-limit-bytes 64)) (val/SyncCell) nil 0))
 
 ;; Create an edition with the suite's standard heap budget, replica and initial log.
-(def- create-db ((fs st/SimFs) (name str) (ed str) (tbl val/MobileTable) (mode i64) (cls i64) (free i64))
-    -> (res/Result sm/SimDb sm/SimFail)
-  (sm/sim-db-create fs name ed (list tbl) 1 mode cls 4194304 0 7 "SALT0001" free))
+(def- create ((fs st/SimFs) (nm str) (ed str) (mode i64) (cls i64) (free i64)) -> DbRes
+  (sm/sim-db-create fs nm ed (list (mk-tbl)) 1 mode cls 4194304 0 7 "SALT0001" free))
 
-;; Create a full-durability edition with the standard fixture settings.
-(def- create-full ((fs st/SimFs) (name str) (ed str) (tbl val/MobileTable) (free i64))
-    -> (res/Result sm/SimDb sm/SimFail)
-  (create-db fs name ed tbl 2 2 free))
+;; Create a full-durability edition.
+(def- create-full ((fs st/SimFs) (nm str) (ed str) (free i64)) -> DbRes (create fs nm ed 2 2 free))
 
-;; Build a 2-column DbRow (pk, text).
-(def- mk-row ((pk i64) (txt str)) -> dbt/DbRow
-  (let ((vs (vec-set (vec-set (vec-make 2 (dbt/DbNull)) 0 (dbt/DbInt pk)) 1 (dbt/DbText txt))))
-    (dbt/make-dbrow pk vs)))
-
-;; Build a 3-column DbRow (pk, text, optional tag).
-(def- mk-row3 ((pk i64) (txt str) (tag dbt/DbVal)) -> dbt/DbRow
-  (let ((vs (vec-set (vec-set (vec-set (vec-make 3 (dbt/DbNull)) 0 (dbt/DbInt pk)) 1 (dbt/DbText txt)) 2 tag)))
-    (dbt/make-dbrow pk vs)))
+;; Create a full-durability edition on an empty device.
+(def- new ((fs st/SimFs) (nm str) (ed str) (free i64)) -> DbRes (create-full fs nm ed free))
 
 ;; Deterministic 8-byte log salt for seq.
-(def- salt-for ((seq i64)) -> str
-  (let ((s (cd/u60-to-dec (fx+ 10000000 seq))))
-    (sub s 0 8)))
+(def- salt-for ((seq i64)) -> str (sub (cd/u60-to-dec (fx+ 10000000 seq)) 0 8))
 
-;; True iff file fnm is absent in SimFs pending layer.
-(def- file-absent-p ((fs st/SimFs) (nm str) (ed str) (fnm str)) -> bool
-  (match (st/sim-read fs nm ed fnm) ((st/ReadAbsent) t) (_ nil)))
+;; Write of one text row.
+(def- put-op ((pk i64) (txt str)) -> cd/WriteOp
+  (cd/OpPut 1 (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText txt)))))
 
-;; True iff file fnm exists in SimFs pending layer (even if 0 bytes).
-(def- file-exists-p ((fs st/SimFs) (nm str) (ed str) (fnm str)) -> bool
-  (match (st/sim-read fs nm ed fnm) ((st/ReadOk _) t) (_ nil)))
+;; Commit writes completely.
+(def- commit ((d sm/SimDb) (ops (list cd/WriteOp))) -> DbRes (sm/sim-db-commit d ops t t -1))
 
-;; True iff table 1 row pk in eng has col 1 text == want.
-(def- row-txt-eq-p ((eng en/Engine) (pk i64) (want str)) -> bool
-  (expect (res/Ok r) (en/eng-get-row eng 1 pk)
-    (if (null r)
-      nil
-      (match (vec-ref (dbt/dbrow-vals r) 1) ((dbt/DbText s) (equal s want)) (_ nil)))))
+;; Commit one text row with chosen append, flush and torn length.
+(def- put-with ((d sm/SimDb) (pk i64) (txt str) (append bool) (flush bool) (torn i64)) -> DbRes
+  (sm/sim-db-commit d (list (put-op pk txt)) append flush torn))
 
-;; True iff table 1 row pk is absent in eng.
-(def- row-absent-p ((eng en/Engine) (pk i64)) -> bool
-  (match (en/eng-get-row eng 1 pk) ((res/Ok r) (null r)) ((res/Err _) nil)))
+;; Commit one text row completely.
+(def- put-txt ((d sm/SimDb) (pk i64) (txt str)) -> DbRes (commit d (list (put-op pk txt))))
 
-;; True iff table 1 row pk has exact column count want-cols.
-(def- row-ncols-eq-p ((eng en/Engine) (pk i64) (want-cols i64)) -> bool
-  (expect (res/Ok r) (en/eng-get-row eng 1 pk) (and (not (null r)) (fx= (vec-len (dbt/dbrow-vals r)) want-cols))))
+;; Rotate to log seq.
+(def- rotate ((d sm/SimDb) (seq i64) (salt str)) -> DbRes (sm/sim-db-rotate d seq salt nil))
 
-;; True iff every key in ks matches oracle map om in eng (100% tail-recursive).
-(def- oracle-check-loop ((eng en/Engine) (ks (list i64)) (om (map i64 str))) -> bool
-  (if (null ks)
-    t
-    (let ((pk (car ks)))
-      (if (row-txt-eq-p eng pk (get om pk)) (oracle-check-loop eng (cdr ks) om) nil))))
+;; Take a complete checkpoint.
+(def- ckpt ((d sm/SimDb) (cid i64)) -> DbRes (sm/sim-db-checkpoint d cid nil nil))
 
-;; True iff eng table 1 matches oracle map om exactly (count + all values).
-(def- oracle-matches-p ((eng en/Engine) (om (map i64 str))) -> bool
-  (let ((ks (map-keys om)))
-    (expect (res/Ok cnt) (en/eng-table-row-count eng 1) (and (fx= cnt (len ks)) (oracle-check-loop eng ks om)))))
+;; Reopen onto log seq with every option.
+(def- reopen-with ((fs st/SimFs) (nm str) (free i64) (seq i64) (salt str) (headroom i64) (ro bool) (rw bool)) -> DbRes
+  (sm/sim-db-reopen fs nm free seq salt headroom ro rw))
+
+;; Reopen for writing onto log seq, or fail.
+(def- reopen ((fs st/SimFs) (nm str) (seq i64) (salt str)) -> DbRes
+  (reopen-with fs nm 8388608 seq salt 0 nil t))
+
+;; Reopen onto log seq, for writing if possible.
+(def- reopen-any ((fs st/SimFs) (nm str) (seq i64) (salt str)) -> DbRes
+  (reopen-with fs nm 8388608 seq salt 0 nil nil))
+
+;; Crash with or without power loss, then reopen for writing onto log seq.
+(def- crash ((d sm/SimDb) (power bool) (seq i64) (salt str)) -> DbRes
+  (sm/sim-db-crash-and-reopen d power seq salt 0 nil t))
+
+;; The file system after a power loss.
+(def- lost ((d sm/SimDb)) -> st/SimFs (st/sim-crash (sm/simdb-fs d) t))
+
+;; Put a file into both layers of an edition.
+(def- seed ((fs st/SimFs) (nm str) (ed str) (file str) (b str)) -> st/SimFs (st/sim-put-raw fs nm ed file b t))
+
+;; Remove a file of an edition from both layers.
+(def- drop ((fs st/SimFs) (nm str) (ed str) (file str)) -> st/SimFs (st/sim-del-raw fs nm ed file t))
+
+;; True iff the edition has the file in the pending layer (even if 0 bytes).
+(def- exists-p ((fs st/SimFs) (nm str) (ed str) (file str)) -> bool
+  (match (st/sim-read fs nm ed file) ((st/ReadOk _) t) (_ nil)))
+
+;; True iff the file is absent (not merely unreadable) in the pending layer of the edition.
+(def- absent-p ((fs st/SimFs) (nm str) (ed str) (file str)) -> bool
+  (match (st/sim-read fs nm ed file) ((st/ReadAbsent) t) (_ nil)))
+
+;; True iff the edition lacks every named file in the pending layer.
+(def- all-absent-p ((fs st/SimFs) (nm str) (ed str) (files (list str))) -> bool
+  (or (null files) (and (absent-p fs nm ed (car files)) (all-absent-p fs nm ed (cdr files)))))
+
+;; True iff none of the named files of the edition has reached the durable layer.
+(def- none-durable-p ((fs st/SimFs) (nm str) (ed str) (files (list str))) -> bool
+  (or (null files) (and (equal (st/sim-get-durable fs nm ed (car files)) "") (none-durable-p fs nm ed (cdr files)))))
+
+;; True iff the bytes of edition ed and the free space add up to the 8 MiB that the device started with.
+(def- space= ((fs st/SimFs) (nm str) (ed str) (free i64)) -> bool (fx= (fx+ (sm/sim-ed-used-bytes fs nm ed) free) 8388608))
+
+;; space= for an open database.
+(def- db-space= ((d sm/SimDb) (nm str) (ed str)) -> bool (space= (sm/simdb-fs d) nm ed (sm/simdb-free-bytes d)))
+
+;; Column values of row pk in table 1, or nil when the row is absent or unreadable.
+(def- row-vals ((d sm/SimDb) (pk i64)) -> (? (vec dbt/DbVal))
+  (match (en/eng-get-row (sm/simdb-engine d) 1 pk)
+    ((res/Ok r) (if (null r) nil (dbt/dbrow-vals r)))
+    ((res/Err _) nil)))
+
+;; True iff row pk has the text want in column 1.
+(def- txt= ((d sm/SimDb) (pk i64) (want str)) -> bool
+  (let ((vs (row-vals d pk)))
+    (and (not (null vs)) (match (vec-ref vs 1) ((dbt/DbText s) (equal s want)) (_ nil)))))
+
+;; True iff row pk is readable and absent.
+(def- no-row-p ((d sm/SimDb) (pk i64)) -> bool
+  (match (en/eng-get-row (sm/simdb-engine d) 1 pk) ((res/Ok r) (null r)) ((res/Err _) nil)))
+
+;; True iff row pk has exact column count want.
+(def- ncols= ((d sm/SimDb) (pk i64) (want i64)) -> bool
+  (let ((vs (row-vals d pk))) (and (not (null vs)) (fx= (vec-len vs) want))))
+
+;; True iff table 1 matches oracle map om exactly (count + all values).
+(def- oracle-matches-p ((d sm/SimDb) (om (map i64 str))) -> bool
+  (steps ((cnt (en/eng-table-row-count (sm/simdb-engine d) 1)))
+    (and (fx= cnt (map-len om)) (oracle-rows-p d (map-keys om) om))))
+
+;; True iff every key in ks matches om (100% tail-recursive).
+(def- oracle-rows-p ((d sm/SimDb) (ks (list i64)) (om (map i64 str))) -> bool
+  (or (null ks) (and (txt= d (car ks) (get om (car ks))) (oracle-rows-p d (cdr ks) om))))
+
+;; True iff the reopen fell back to a degraded read-only handle.
+(def- degraded-p ((d sm/SimDb)) -> bool (and (sm/simdb-degraded-ro d) (en/engine-read-only (sm/simdb-engine d))))
+
+;; Error code of replaying one write frame with an empty payload (0 when it is accepted).
+(def- replay-code ((e en/Engine) (lsn i64) (confirm bool)) -> i64
+  (match (en/eng-apply-replay-frame-checked e (lg/ADML-OP-WRITE) lsn "" confirm)
+    ((res/Ok _) 0) ((res/Err er) (en/eng-err-code er))))
 
 ;; Group 1: Full/normal/none modes, lost writeback, read-only non-confirmation of unflushed tail, do-append=nil,
 ;; torn frame, exact log sizes, and zero durable-layer/flush activity in DUR-MODE-NONE.
 (def- g-modes-and-ro () -> bool
-  (let ((t1 (mk-tbl))
-        (fs0 (st/sim-fs-new 2 2 nil t "boot-1")))
-    (and (chk "full mode commit -> power-loss -> reopen recovers exact rows & log sizes > header"
-              (check-steps
-                (((res/Ok d0) (create-full fs0 "db1" "0000000000000001" t1 8388608))
-                 ((res/Ok d1) (sm/sim-db-commit d0 (list (cd/OpPut 1 (mk-row 1 "alpha"))
-                                                        (cd/OpPut 1 (mk-row 2 "beta"))) t t -1))
-                 ;; do-append=nil stages without writing (pending size & flushes unchanged); power-loss drops it:
-                 (:let (fl1 (st/sim-flushes (sm/simdb-fs d1)))
-                      (l1sz (len (st/sim-get-pending (sm/simdb-fs d1) "db1" "0000000000000001" "log-1.adml"))))
-                 ((res/Ok d2) (sm/sim-db-commit d1 (list (cd/OpPut 1 (mk-row 3 "staged-only"))) nil nil -1))
-                 (:check (fx= (st/sim-flushes (sm/simdb-fs d2)) fl1))
-                 (:check (fx= (len (st/sim-get-pending (sm/simdb-fs d2) "db1" "0000000000000001" "log-1.adml"))
-                             l1sz))
-                 ((res/Ok dr) (sm/sim-db-crash-and-reopen d2 t 2 "SALT0002" 0 nil t)))
-                (let* ((e (sm/simdb-engine dr))
-                       (lsz (en/engine-log-sizes e)))
-                  (and (fx= (en/engine-published-lsn e) 1)
-                       (fx= (en/engine-durable-frontier e) 1)
-                       (has lsz 1)
-                       (fx> (get lsz 1) (lg/ADML-HEADER-BYTES))
-                       (row-txt-eq-p e 1 "alpha") (row-txt-eq-p e 2 "beta")
-                       (row-absent-p e 3)))))
-         (chk "normal mode: RO process-crash keeps durable-frontier at manifest frontier, mutates nothing, blocks write"
-              (check-steps
-                (((res/Ok d0) (create-db fs0 "db2" "0000000000000002" t1 1 2 8388608))
-                 ((res/Ok d1) (sm/sim-db-commit d0 (list (cd/OpPut 1 (mk-row 10 "dur"))) t t -1))
-                 ;; Unflushed LSN 2 (pending only) + torn frame bytes:
-                 ((res/Ok d2) (sm/sim-db-commit d1 (list (cd/OpPut 1 (mk-row 20 "unfl"))) t nil -1))
-                 (:let* (fl-before (st/sim-flushes (sm/simdb-fs d2)))
-                       (m0-before (st/sim-get-pending (sm/simdb-fs d2) "db2" "0000000000000002" "manifest.0"))
-                       (l1-before (st/sim-get-durable (sm/simdb-fs d2) "db2" "0000000000000002" "log-1.adml")))
-                 ;; Process crash + RO reopen: LSN 2 visible in pub-snap, durable-frontier stays 0
-                 ;; (manifest's recorded frontier!), 0 flushes, disk files untouched, writes -> 304!
-                 (:check (check-steps
-                          (((res/Ok dro) (sm/sim-db-crash-and-reopen d2 nil 2 "SALT0002" 0 t nil))
-                           (:let (ero (sm/simdb-engine dro))
-                                (fro (sm/simdb-fs dro)))
-                           (:check (en/engine-read-only ero))
-                           (:check (fx= (en/engine-published-lsn ero) 2))
-                           (:check (fx= (en/engine-durable-frontier ero) 0))
-                           (:check (row-txt-eq-p ero 10 "dur"))
-                           (:check (row-txt-eq-p ero 20 "unfl"))
-                           (:check (fx= (st/sim-flushes fro) fl-before))
-                           (:check (equal (st/sim-get-pending fro "db2" "0000000000000002" "manifest.0") m0-before))
-                           (:check (equal (st/sim-get-durable fro "db2" "0000000000000002" "log-1.adml") l1-before))
-                           (:check (file-absent-p fro "db2" "0000000000000002" "log-2.adml"))
-                           ((res/Ok dro-f) (sm/sim-db-finish-open dro)))
-                          (fx= (fail-code (sm/sim-db-commit dro-f
-                                            (list (cd/OpPut 1 (mk-row 99 "no"))) t t -1)) 304)))
-                 ;; Power-loss crash + torn frame drops LSN 2, keeps LSN 1:
-                 ((res/Ok d3) (sm/sim-db-commit d2 (list (cd/OpPut 1 (mk-row 30 "torn"))) nil nil 20))
-                 ((res/Ok dpw) (sm/sim-db-crash-and-reopen d3 t 2 "SALT0002" 0 nil t)))
-                (and (row-txt-eq-p (sm/simdb-engine dpw) 10 "dur")
-                     (row-absent-p (sm/simdb-engine dpw) 20)
-                     (row-absent-p (sm/simdb-engine dpw) 30))))
-         (chk "DUR-MODE-NONE performs 0 flushes and writes 0 bytes to SimFs durable layer across all operations"
-              (check-steps
-                (((res/Ok d0) (create-db fs0 "dbn" "0000000000000003" t1 0 0 8388608))
-                 ((res/Ok d1) (sm/sim-db-commit d0 (list (cd/OpPut 1 (mk-row 1 "n1"))) t t -1))
-                 ((res/Ok d2) (sm/sim-db-checkpoint d1 1 nil nil))
-                 ((res/Ok d3) (sm/sim-db-rotate d2 2 "SALT0002" nil))
-                 ((res/Ok d4) (sm/sim-db-crash-and-reopen d3 nil 3 "SALT0003" 0 nil t)))
-                (let ((fn (sm/simdb-fs d4)) (ed3 "0000000000000003"))
-                  (and (row-txt-eq-p (sm/simdb-engine d4) 1 "n1")
-                       (fx= (st/sim-flushes fn) 0)
-                       (no-durable-files-p fn "dbn" ed3
-                                           (list "manifest.0" "manifest.1" "log-1.adml" "log-2.adml"
-                                                 "log-3.adml" "seg-1-0.adms")))))))))
-
-;; Check that none of the named files has reached the durable layer.
-(def- no-durable-files-p ((fs st/SimFs) (name str) (ed str) (files (list str))) -> bool
-  (or (null files)
-      (and (equal (st/sim-get-durable fs name ed (car files)) "")
-           (no-durable-files-p fs name ed (cdr files)))))
+  (and (chk "full mode commit -> power-loss -> reopen recovers exact rows & log sizes > header"
+            (steps
+              ((d0 (new (fresh "boot-1") "db1" "0000000000000001" 8388608))
+               (d1 (commit d0 (list (put-op 1 "alpha") (put-op 2 "beta"))))
+               ;; do-append=nil stages without writing (pending size & flushes unchanged); power-loss drops it:
+               (d2 (put-with d1 3 "staged-only" nil nil -1))
+               (:check (fx= (st/sim-flushes (sm/simdb-fs d2)) (st/sim-flushes (sm/simdb-fs d1))))
+               (:check (fx= (len (st/sim-get-pending (sm/simdb-fs d2) "db1" "0000000000000001" "log-1.adml"))
+                            (len (st/sim-get-pending (sm/simdb-fs d1) "db1" "0000000000000001" "log-1.adml"))))
+               (dr (crash d2 t 2 "SALT0002"))
+               (:let e (sm/simdb-engine dr)))
+              (and (fx= (en/engine-published-lsn e) 1) (fx= (en/engine-durable-frontier e) 1)
+                   (fx> (get-or (en/engine-log-sizes e) 1 0) (lg/ADML-HEADER-BYTES))
+                   (txt= dr 1 "alpha") (txt= dr 2 "beta") (no-row-p dr 3))))
+       (chk "normal mode: RO process-crash keeps durable-frontier at manifest frontier, mutates nothing, blocks write"
+            (steps
+              ((d0 (create (fresh "boot-1") "db2" "0000000000000002" 1 2 8388608))
+               (d1 (put-txt d0 10 "dur"))
+               ;; Unflushed LSN 2 (pending only) + torn frame bytes:
+               (d2 (put-with d1 20 "unfl" t nil -1))
+               ;; Process crash + RO reopen: LSN 2 visible in pub-snap, durable-frontier stays 0
+               ;; (manifest's recorded frontier!), 0 flushes, disk files untouched, writes -> 304!
+               (dro (sm/sim-db-crash-and-reopen d2 nil 2 "SALT0002" 0 t nil))
+               (:let ero (sm/simdb-engine dro))
+               (:check (and (en/engine-read-only ero) (fx= (en/engine-published-lsn ero) 2)
+                            (fx= (en/engine-durable-frontier ero) 0) (txt= dro 10 "dur") (txt= dro 20 "unfl")))
+               (:let fro (sm/simdb-fs dro))
+               (:let f2 (sm/simdb-fs d2))
+               (:check (fx= (st/sim-flushes fro) (st/sim-flushes f2)))
+               (:check (equal (st/sim-get-pending fro "db2" "0000000000000002" "manifest.0")
+                              (st/sim-get-pending f2 "db2" "0000000000000002" "manifest.0")))
+               (:check (equal (st/sim-get-durable fro "db2" "0000000000000002" "log-1.adml")
+                              (st/sim-get-durable f2 "db2" "0000000000000002" "log-1.adml")))
+               (:check (absent-p fro "db2" "0000000000000002" "log-2.adml"))
+               (dro-f (sm/sim-db-finish-open dro))
+               (:check (err= (put-txt dro-f 99 "no") 304))
+               ;; Power-loss crash + torn frame drops LSN 2, keeps LSN 1:
+               (d3 (put-with d2 30 "torn" nil nil 20))
+               (dpw (crash d3 t 2 "SALT0002")))
+              (and (txt= dpw 10 "dur") (no-row-p dpw 20) (no-row-p dpw 30))))
+       (chk "DUR-MODE-NONE performs 0 flushes and writes 0 bytes to SimFs durable layer across all operations"
+            (steps ((d0 (create (fresh "boot-1") "dbn" "0000000000000003" 0 0 8388608))
+                    (d1 (put-txt d0 1 "n1"))
+                    (d2 (ckpt d1 1))
+                    (d3 (rotate d2 2 "SALT0002"))
+                    (d4 (crash d3 nil 3 "SALT0003")))
+              (and (txt= d4 1 "n1") (fx= (st/sim-flushes (sm/simdb-fs d4)) 0)
+                   (none-durable-p (sm/simdb-fs d4) "dbn" "0000000000000003" (list "manifest.0" "manifest.1" "log-1.adml" "log-2.adml"
+                                                          "log-3.adml" "seg-1-0.adms")))))))
 
 ;; Group 2: Mid-checkpoint crashes (BOTH arms asserted!), durable rotation manifest, obsolete cleanup (inspectsummary,
 ;; openendplan-newly-obsolete, post-checkpoint), seeded 0-byte higher log, corrupt listed segment, & max-cid bump.
 (def- g-ckpt-rotate-and-obsolete () -> bool
-  (let ((t1 (mk-tbl))
-        (fs0 (st/sim-fs-new 2 2 nil t "boot-2")))
-    (and (chk "mid-checkpoint crashes (seg-only & unflushed-manifest) recover cleanly & delete orphan seg-1-0.adms"
-              (check-steps
-                (((res/Ok d0) (create-full fs0 "dbc" "0000000000000010" t1 8388608))
-                 ((res/Ok d1) (sm/sim-db-commit d0 (list (cd/OpPut 1 (mk-row 1 "r1"))
-                                                        (cd/OpPut 1 (mk-row 2 "r2"))) t t -1))
-                 ;; Crash 1: segment written & flushed, manifest NOT written:
-                 (:check (check-steps
-                          (((res/Ok d-seg) (sm/sim-db-checkpoint d1 1 t nil))
-                           (:check (file-exists-p (sm/simdb-fs d-seg) "dbc" "0000000000000010" "seg-1-0.adms"))
-                           ((res/Ok dr1) (sm/sim-db-crash-and-reopen d-seg t 2 "SALT0002" 0 nil t)))
-                          (and (row-txt-eq-p (sm/simdb-engine dr1) 1 "r1")
-                               (row-txt-eq-p (sm/simdb-engine dr1) 2 "r2")
-                               (file-absent-p (sm/simdb-fs dr1) "dbc" "0000000000000010" "seg-1-0.adms"))))
-                 ;; Crash 2: manifest.1 written pending only (unflushed) -> power-loss drops manifest.1 &
-                 ;; falls back to manifest.0 (cut=0), deletes orphan seg-1-0.adms:
-                 ((res/Ok d-um) (sm/sim-db-checkpoint d1 1 nil t))
-                 ((res/Ok dr2) (sm/sim-db-crash-and-reopen d-um t 2 "SALT0002" 0 nil t)))
-                (and (fx= (en/engine-cut-lsn (sm/simdb-engine dr2)) 0)
-                     (row-txt-eq-p (sm/simdb-engine dr2) 1 "r1")
-                     (file-absent-p (sm/simdb-fs dr2) "dbc" "0000000000000010" "seg-1-0.adms"))))
-         (chk "durable rotation, post-ckpt & newly-obsolete deletes, max-cid bump, corrupt seg, & seeded 0-byte log"
-              (check-steps
-                (((res/Ok d0) (create-full fs0 "dbr" "0000000000000011" t1 8388608))
-                 ((res/Ok d1) (sm/sim-db-commit d0 (list (cd/OpPut 1 (mk-row 5 "v5"))) t t -1))
-                 ;; Complete rotation to log-2: IMMEDIATELY crash BEFORE any commit into log-2 (kills omitting
-                 ;; rotation manifest flush -> manifest.1 must survive power-loss listing log-2!).
-                 ((res/Ok d2) (sm/sim-db-rotate d1 2 "SALT0002" nil))
-                 (:check (expect (res/Ok dr-imm) (sm/sim-db-crash-and-reopen d2 t 3 "SALT0003" 0 nil t)
-                           (and (fx= (en/engine-manifest-gen (sm/simdb-engine dr-imm)) 3)
-                                (row-txt-eq-p (sm/simdb-engine dr-imm) 5 "v5"))))
-                 ((res/Ok d3) (sm/sim-db-commit d2 (list (cd/OpPut 1 (mk-row 6 "v6"))) t t -1))
-                 ;; Power-loss crash after rotation + commit into log-2 recovers BOTH v5 and v6:
-                 (:check (expect (res/Ok dr-rot) (sm/sim-db-crash-and-reopen d3 t 3 "SALT0003" 0 nil t)
-                           (and (row-txt-eq-p (sm/simdb-engine dr-rot) 5 "v5")
-                                (row-txt-eq-p (sm/simdb-engine dr-rot) 6 "v6"))))
-                 ;; Checkpoint at cut=2 deletes obsolete log-1.adml, bumps ckpt-id=1; seed orphan
-                 ;; seg-5-0.adms (kills max-cid=0 mutant!) & 0-byte log-9.adml:
-                 ((res/Ok dck) (sm/sim-db-checkpoint d3 1 nil nil))
-                 (:check (file-absent-p (sm/simdb-fs dck) "dbr" "0000000000000011" "log-1.adml"))
-                 ;; Corrupt listed seg-1-0.adms -> reopen MUST fail verify-segments (207)!
-                 (:check (let* ((sb (st/sim-get-durable (sm/simdb-fs dck) "dbr" "0000000000000011"
-                                                       "seg-1-0.adms"))
-                               (bad-sb (cat "XXXX" (sub sb 4 (len sb))))
-                               (fs-bs (st/sim-put-raw (sm/simdb-fs dck) "dbr" "0000000000000011"
-                                                      "seg-1-0.adms" bad-sb t)))
-                          (fx= (fail-code
-                                 (sm/sim-db-reopen fs-bs "dbr" 8388608 3 "SALT0003" 0 nil t)) 207)))
-                 ;; Seed 0-byte log-9.adml + orphan seg-5-0.adms directly in SimFs:
-                 ;; seq=9 rejected (201), seq=10 succeeds, deletes log-9, seg-5-0 & log-2,
-                 ;; and preserves last-ckpt-id == 5!
-                 (:check (let* ((ed2 "0000000000000011")
-                               (fck (sm/simdb-fs dck))
-                               (fs-z0 (st/sim-put-raw fck "dbr" ed2 "log-9.adml" "" t))
-                               (fs-z (st/sim-put-raw fs-z0 "dbr" ed2 "seg-5-0.adms" "orphan" t)))
-                          (and (fx= (fail-code
-                                      (sm/sim-db-reopen fs-z "dbr" 8388608 9 "SALT0009" 0 nil t))
-                                    201)
-                               (expect (res/Ok d10) (sm/sim-db-reopen fs-z "dbr" 8388608 10 "SALT0010" 0 nil t)
-                                 (and (fx= (en/engine-last-ckpt-id (sm/simdb-engine d10)) 5)
-                                      (file-absent-p (sm/simdb-fs d10) "dbr" ed2 "log-9.adml")
-                                      (file-absent-p (sm/simdb-fs d10) "dbr" ed2 "seg-5-0.adms")
-                                      (file-absent-p (sm/simdb-fs d10) "dbr" ed2 "log-2.adml")
-                                      (row-txt-eq-p (sm/simdb-engine d10) 5 "v5")
-                                      (row-txt-eq-p (sm/simdb-engine d10) 6 "v6"))))))
-                 ;; Higher log-9.adml holding a valid frame -> RecManifestCorrupt (206)!
-                 ((res/Ok lh9) (lg/adml-header-encode 9 "SALT0009" 10))
-                 ((res/Ok fr9) (lg/adml-frame-encode "SALT0009" (lg/ADML-OP-WRITE) 10 "x")))
-                (let ((fs-hi (st/sim-put-raw (sm/simdb-fs dck) "dbr"
-                                             "0000000000000011"
-                                             "log-9.adml" (cat lh9 fr9) t)))
-                  (fx= (fail-code
-                         (sm/sim-db-reopen fs-hi "dbr" 8388608 10 "SALT0010" 0 nil t))
-                       206)))))))
+  (and (chk "mid-checkpoint crashes (seg-only & unflushed-manifest) recover cleanly & delete orphan seg-1-0.adms"
+            (steps
+              ((d0 (new (fresh "boot-2") "dbc" "0000000000000010" 8388608))
+               (d1 (commit d0 (list (put-op 1 "r1") (put-op 2 "r2"))))
+               ;; Crash 1: segment written & flushed, manifest NOT written:
+               (d-seg (sm/sim-db-checkpoint d1 1 t nil))
+               (:check (exists-p (sm/simdb-fs d-seg) "dbc" "0000000000000010" "seg-1-0.adms"))
+               (dr1 (crash d-seg t 2 "SALT0002"))
+               (:check (and (txt= dr1 1 "r1") (txt= dr1 2 "r2") (absent-p (sm/simdb-fs dr1) "dbc" "0000000000000010" "seg-1-0.adms")))
+               ;; Crash 2: manifest.1 written pending only (unflushed) -> power-loss drops manifest.1 &
+               ;; falls back to manifest.0 (cut=0), deletes orphan seg-1-0.adms:
+               (d-um (sm/sim-db-checkpoint d1 1 nil t))
+               (dr2 (crash d-um t 2 "SALT0002")))
+              (and (fx= (en/engine-cut-lsn (sm/simdb-engine dr2)) 0) (txt= dr2 1 "r1")
+                   (absent-p (sm/simdb-fs dr2) "dbc" "0000000000000010" "seg-1-0.adms"))))
+       (chk "durable rotation, post-ckpt & newly-obsolete deletes, max-cid bump, corrupt seg, & seeded 0-byte log"
+            (steps
+              ((d0 (new (fresh "boot-2") "dbr" "0000000000000011" 8388608))
+               (d1 (put-txt d0 5 "v5"))
+               ;; Complete rotation to log-2: IMMEDIATELY crash BEFORE any commit into log-2 (kills omitting
+               ;; rotation manifest flush -> manifest.1 must survive power-loss listing log-2!).
+               (d2 (rotate d1 2 "SALT0002"))
+               (dr-imm (crash d2 t 3 "SALT0003"))
+               (:check (and (fx= (en/engine-manifest-gen (sm/simdb-engine dr-imm)) 3) (txt= dr-imm 5 "v5")))
+               ;; Power-loss crash after rotation + commit into log-2 recovers BOTH v5 and v6:
+               (d3 (put-txt d2 6 "v6"))
+               (dr-rot (crash d3 t 3 "SALT0003"))
+               (:check (and (txt= dr-rot 5 "v5") (txt= dr-rot 6 "v6")))
+               ;; Checkpoint at cut=2 deletes obsolete log-1.adml, bumps ckpt-id=1:
+               (dck (ckpt d3 1))
+               (:let fck (sm/simdb-fs dck))
+               (:check (absent-p fck "dbr" "0000000000000011" "log-1.adml"))
+               ;; Corrupt listed seg-1-0.adms -> reopen MUST fail verify-segments (207)!
+               (:let sb (st/sim-get-durable fck "dbr" "0000000000000011" "seg-1-0.adms"))
+               (:let fs-bs (seed fck "dbr" "0000000000000011" "seg-1-0.adms" (cat "XXXX" (sub sb 4 (len sb)))))
+               (:check (err= (reopen fs-bs "dbr" 3 "SALT0003") 207))
+               ;; Seed 0-byte log-9.adml + orphan seg-5-0.adms (kills max-cid=0 mutant!) directly in SimFs:
+               ;; seq=9 rejected (201), seq=10 succeeds, deletes log-9, seg-5-0 & log-2,
+               ;; and preserves last-ckpt-id == 5!
+               (:let fs-z (seed (seed fck "dbr" "0000000000000011" "log-9.adml" "") "dbr" "0000000000000011" "seg-5-0.adms" "orphan"))
+               (:check (err= (reopen fs-z "dbr" 9 "SALT0009") 201))
+               (d10 (reopen fs-z "dbr" 10 "SALT0010"))
+               (:check (and (fx= (en/engine-last-ckpt-id (sm/simdb-engine d10)) 5)
+                            (all-absent-p (sm/simdb-fs d10) "dbr" "0000000000000011" (list "log-9.adml" "seg-5-0.adms" "log-2.adml"))
+                            (txt= d10 5 "v5") (txt= d10 6 "v6")))
+               ;; Higher log-9.adml holding a valid frame -> RecManifestCorrupt (206)!
+               (lh9 (lg/adml-header-encode 9 "SALT0009" 10))
+               (fr9 (lg/adml-frame-encode "SALT0009" (lg/ADML-OP-WRITE) 10 "x")))
+              (err= (reopen (seed fck "dbr" "0000000000000011" "log-9.adml" (cat lh9 fr9)) "dbr" 10 "SALT0010") 206)))))
+
+;; The log seq after the last one that the engine knows.
+(def- next-seq ((d sm/SimDb)) -> i64 (fx+ (en/engine-last-log-seq (sm/simdb-engine d)) 1))
+
+;; Crash, reopen for writing onto the next log, and leave the open phase.
+(def- cycle ((d sm/SimDb) (power bool)) -> DbRes
+  (let-result ((d1 (crash d power (next-seq d) (salt-for (next-seq d))))) (sm/sim-db-finish-open d1)))
 
 ;; Helper: run n cycles of (commit pk=i -> crash -> reopen -> finish-open) without manual checkpoints (tail-rec).
-(def- cycle-12-logs ((sdb sm/SimDb) (i i64) (n i64)) -> (res/Result sm/SimDb sm/SimFail)
+(def- cycle-12-logs ((d sm/SimDb) (i i64) (n i64)) -> DbRes
   (if (fx> i n)
-    (res/Ok sdb)
-    (match (sm/sim-db-commit sdb (list (cd/OpPut 1 (mk-row i (cd/u60-to-dec i)))) t t -1)
-      ((res/Err sf) (res/Err sf))
-      ((res/Ok d1)
-       (let ((ns (fx+ (en/engine-last-log-seq (sm/simdb-engine d1)) 1)))
-         (match (sm/sim-db-crash-and-reopen d1 t ns (salt-for ns) 0 nil t)
-           ((res/Err sf) (res/Err sf))
-           ((res/Ok d2)
-            (match (sm/sim-db-finish-open d2)
-              ((res/Err sf) (res/Err sf))
-              ((res/Ok d3) (cycle-12-logs d3 (fx+ i 1) n))))))))))
+    (res/Ok d)
+    (let-result ((d1 (put-txt d i (cd/u60-to-dec i))) (d2 (cycle d1 t))) (cycle-12-logs d2 (fx+ i 1) n))))
 
 ;; Group 3: Rebuild-fenced open-time migration (crash before ckpt -> auto step-4 fence ckpt) AND 12-log fence cycle.
 (def- g-migration-and-12-logs () -> bool
-  (let ((t1 (mk-tbl))
-        (c-tag (dbt/make-coldef "tag" 'str t ""))
-        (fs0 (st/sim-fs-new 2 2 nil t "boot-3")))
-    (and (chk "crash after rebuild migration -> reopen auto-runs step-4 fence checkpoint & allows 3-col writes"
-              (check-steps
-                (((res/Ok d0) (create-full fs0 "dbm" "0000000000000020" t1 8388608))
-                 ((res/Ok d1) (sm/sim-db-commit d0 (list (cd/OpPut 1 (mk-row 1 "old"))) t t -1))
-                 ((res/Ok dr) (sm/sim-db-crash-and-reopen d1 t 2 "SALT0002" 0 nil t))
-                 ((res/Ok dm) (sm/sim-db-migrate-add-col dr 1 c-tag 3 (val/col-limit-bytes 32)))
-                 (:check (en/engine-rebuild-fence-pending (sm/simdb-engine dm)))
-                 ;; Crash BEFORE checkpoint; reopen replays ADML-OP-MIGRATE and auto-runs step-4 fence!
-                 ((res/Ok d-fenced) (sm/sim-db-crash-and-reopen dm t 3 "SALT0003" 0 nil t))
-                 (:check (not (en/engine-rebuild-fence-pending (sm/simdb-engine d-fenced))))
-                 (:check (fx> (en/engine-cut-lsn (sm/simdb-engine d-fenced)) 0))
-                 ((res/Ok dl) (sm/sim-db-finish-open d-fenced))
-                 ((res/Ok d2) (sm/sim-db-commit dl
-                               (list (cd/OpPut 1 (mk-row3 2 "new" (dbt/DbText "t2")))) t t -1)))
-                (and (row-ncols-eq-p (sm/simdb-engine d2) 1 3)
-                     (row-ncols-eq-p (sm/simdb-engine d2) 2 3))))
-         (chk "12-log crash-reopen cycle triggers automatic step-4 fence checkpoint so 13th commit succeeds"
-              (check-steps
-                (((res/Ok d0) (create-full fs0 "db12" "0000000000000021" t1 8388608))
-                 ((res/Ok d12) (cycle-12-logs d0 1 12))
-                 ;; Step-4 fence checkpoint compacted the 13-log chain down to 1 active log; 13th commit succeeds!
-                 (:check (fx= (len (en/engine-listed-logs (sm/simdb-engine d12))) 1))
-                 ((res/Ok d13) (sm/sim-db-commit d12 (list (cd/OpPut 1 (mk-row 13 "13"))) t t -1)))
-                (and (row-txt-eq-p (sm/simdb-engine d13) 1 "1")
-                     (row-txt-eq-p (sm/simdb-engine d13) 12 "12")
-                     (row-txt-eq-p (sm/simdb-engine d13) 13 "13")))))))
-
-;; Verify crashing recovery at step `k` fails with 107 and a subsequent second recovery recovers row pk=1 cleanly.
-(def- check-crash-during-reopen-at ((fs-base st/SimFs) (nm str) (k i64)) -> bool
-  (check-steps
-    ((:let (fs-armed (st/sim-set-crash-after fs-base k)))
-     ((res/Err sf) (sm/sim-db-reopen fs-armed nm 8388608 2 "SALT0002" 0 nil t))
-     (:check (fx= (sm/sim-err-code (sm/simfail-err sf)) 107))
-     ;; Second recovery after power-loss from exact intermediate SimFs recovers cleanly!
-     ((res/Ok drec) (sm/sim-db-reopen (st/sim-crash (sm/simfail-fs sf) t) nm 8388608 3 "SALT0003" 0 nil t)))
-    (row-txt-eq-p (sm/simdb-engine drec) 1 "persist")))
+  (and (chk "crash after rebuild migration -> reopen auto-runs step-4 fence checkpoint & allows 3-col writes"
+            (steps
+              ((d0 (new (fresh "boot-3") "dbm" "0000000000000020" 8388608))
+               (d1 (put-txt d0 1 "old"))
+               (dr (crash d1 t 2 "SALT0002"))
+               (dm (sm/sim-db-migrate-add-col dr 1 (dbt/make-coldef "tag" 'str t "") 3 (val/col-limit-bytes 32)))
+               (:check (en/engine-rebuild-fence-pending (sm/simdb-engine dm)))
+               ;; Crash BEFORE checkpoint; reopen replays ADML-OP-MIGRATE and auto-runs step-4 fence!
+               (d-fenced (crash dm t 3 "SALT0003"))
+               (:check (not (en/engine-rebuild-fence-pending (sm/simdb-engine d-fenced))))
+               (:check (fx> (en/engine-cut-lsn (sm/simdb-engine d-fenced)) 0))
+               (dl (sm/sim-db-finish-open d-fenced))
+               (:let row3 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "new") (dbt/DbText "t2"))))
+               (d2 (commit dl (list (cd/OpPut 1 row3)))))
+              (and (ncols= d2 1 3) (ncols= d2 2 3))))
+       (chk "12-log crash-reopen cycle triggers automatic step-4 fence checkpoint so 13th commit succeeds"
+            (steps
+              ((d0 (new (fresh "boot-3") "db12" "0000000000000021" 8388608))
+               (d12 (cycle-12-logs d0 1 12))
+               ;; Step-4 fence checkpoint compacted the 13-log chain down to 1 active log; 13th commit succeeds!
+               (:check (fx= (len (en/engine-listed-logs (sm/simdb-engine d12))) 1))
+               (d13 (put-txt d12 13 "13")))
+              (and (txt= d13 1 "1") (txt= d13 12 "12") (txt= d13 13 "13"))))))
 
 ;; Reopen must fail with the exact code, with no added flushes or target file.
-(def- reject-reopen-p ((fs st/SimFs) (name str) (ed str) (file str) (flushes i64)
-                       (free i64) (headroom i64) (require-writable bool) (code i64)) -> bool
-  (expect (res/Err sf) (sm/sim-db-reopen fs name free 2 "SALT0002" headroom nil require-writable)
-    (and (fx= (sm/sim-err-code (sm/simfail-err sf)) code)
-         (fx= (st/sim-flushes (sm/simfail-fs sf)) flushes)
-         (file-absent-p (sm/simfail-fs sf) name ed file))))
+(def- reject-reopen-p ((fs st/SimFs) (nm str) (ed str) (file str) (free i64) (headroom i64) (rw bool) (code i64)) -> bool
+  (steps ((sf (fails (reopen-with fs nm free 2 "SALT0002" headroom nil rw) code)))
+    (and (fx= (st/sim-flushes (sm/simfail-fs sf)) (st/sim-flushes fs)) (absent-p (sm/simfail-fs sf) nm ed file))))
 
-;; Crash at each recovery step in the inclusive interval.
-(def- check-reopen-crash-steps ((fs st/SimFs) (name str) (step i64) (last i64)) -> bool
+;; Crash recovery at each step in the inclusive interval: it fails with 107, and a second recovery after power loss
+;; from the exact intermediate SimFs recovers row pk=1 cleanly.
+(def- check-reopen-crash-steps ((fs st/SimFs) (nm str) (step i64) (last i64)) -> bool
   (or (fx> step last)
-      (and (check-crash-during-reopen-at fs name step)
-           (check-reopen-crash-steps fs name (fx+ step 1) last))))
+      (steps ((sf (fails (reopen (st/sim-set-crash-after fs step) nm 2 "SALT0002") 107))
+              (drec (reopen (st/sim-crash (sm/simfail-fs sf) t) nm 3 "SALT0003"))
+              (:check (txt= drec 1 "persist")))
+        (check-reopen-crash-steps fs nm (fx+ step 1) last))))
 
 ;; Group 4: Real fault injection (fail-write, fail-flush + .write-failed quarantine + degraded RO), second crash
 ;; during recovery (steps 1..5), load-before-mutation zero-write check, low-storage reserve, & EdUnstable open.
 (def- g-faults-recovery-crashes-and-guards () -> bool
-  (check-steps
-    ((:let (t1 (mk-tbl))
-          (fs0 (st/sim-fs-new 2 2 nil t "boot-4")))
-     ((res/Ok d0) (create-full fs0 "dbf" "0000000000000030" t1 8388608))
-     ((res/Ok d1) (sm/sim-db-commit d0 (list (cd/OpPut 1 (mk-row 1 "persist"))) t t -1)))
-    (let ((fs-ok (sm/simdb-fs d1)))
-      (and (chk "fail-write & fail-flush poison handle, write .write-failed, block writable, & degrade to RO"
-                (check-steps
-                  (;; fail-write=1 on commit fails with StoreQuotaFull (110) and poisons handle:
-                   (:check (let ((dw (sm/sim-db-with-fs d1 (st/sim-set-fail-write fs-ok 1))))
-                            (expect (res/Err sf) (sm/sim-db-commit dw (list (cd/OpPut 1 (mk-row 2 "no"))) t t -1)
-                              (let ((ep (sm/simfail-engine sf)))
-                                (and (fx= (sm/sim-err-code (sm/simfail-err sf)) 110)
-                                     (not (null ep)) (en/engine-poisoned ep))))))
-                   ;; fail-flush=1 on commit fails with StorePersistFailed (107), poisons handle, persists
-                   ;; .write-failed -> writable reopen fails (108), non-require-writable degrades to RO!
-                   (:let (df (sm/sim-db-with-fs d1 (st/sim-set-fail-flush fs-ok 1))))
-                   ((res/Err sf) (sm/sim-db-commit df (list (cd/OpPut 1 (mk-row 2 "lost"))) t t -1))
-                   (:let (ep (sm/simfail-engine sf))
-                        (fsq (st/sim-crash (sm/simfail-fs sf) t)))
-                   (:check (fx= (sm/sim-err-code (sm/simfail-err sf)) 107))
-                   (:check (not (null ep)))
-                   (:check (en/engine-poisoned ep))
-                   (:check (file-exists-p fsq "dbf" "0000000000000030" ".write-failed"))
-                   (:check (fx= (fail-code (sm/sim-db-reopen fsq "dbf" 8388608 2 "SALT0002" 0 nil t)) 108))
-                   ((res/Ok ddeg) (sm/sim-db-reopen fsq "dbf" 8388608 2 "SALT0002" 0 nil nil)))
-                  (and (sm/simdb-degraded-ro ddeg)
-                       (en/engine-read-only (sm/simdb-engine ddeg))
-                       (row-txt-eq-p (sm/simdb-engine ddeg) 1 "persist"))))
-           (chk "second crash during recovery at steps 1..5 recovers cleanly on subsequent reopen"
-                (let ((fc (st/sim-crash fs-ok t)))
-                  (check-reopen-crash-steps fc "dbf" 1 5)))
-           (chk "load-before-mutation writes nothing on bad gc-headroom or 0 free-bytes; low-space degrades RO"
-                (let* ((fc (st/sim-crash fs-ok t))
-                       (fl0 (st/sim-flushes fc)))
-                  (and ;; gc-headroom > heap-budget fails EngBadArg (301) with ZERO writes/flushes:
-                       (reject-reopen-p fc "dbf" "0000000000000030" "log-2.adml" fl0 8388608 99999999 t 301)
-                       ;; free-bytes=0 with require-writable=t fails EngAdmitStorageFull (310) writing NOTHING:
-                       (reject-reopen-p fc "dbf" "0000000000000030" "log-2.adml" fl0 0 0 t 310)
-                       ;; free-bytes=0 with require-writable=nil falls back cleanly to non-mutating RO handle:
-                       (expect (res/Ok dlo) (sm/sim-db-reopen fc "dbf" 0 2 "SALT0002" 0 nil nil)
-                         (and (sm/simdb-degraded-ro dlo)
-                              (en/engine-read-only (sm/simdb-engine dlo))
-                              (fx= (st/sim-flushes (sm/simdb-fs dlo)) fl0)
-                              (file-absent-p (sm/simdb-fs dlo) "dbf" "0000000000000030" "log-2.adml")
-                              (row-txt-eq-p (sm/simdb-engine dlo) 1 "persist")))
-                       ;; EdUnstable (freshly created DB missing .stable): RO fails (108), writable stabilizes!
-                       (let ((fs-un (st/sim-del-raw (st/sim-crash (sm/simdb-fs d0) t)
-                                                    "dbf" "0000000000000030" ".stable" t)))
-                         (and (fx= (fail-code (sm/sim-db-reopen fs-un "dbf" 8388608 2 "SALT0002" 0 t nil)) 108)
-                              (expect (res/Ok dst) (sm/sim-db-reopen fs-un "dbf" 8388608 2 "SALT0002" 0 nil t)
-                                (file-exists-p (sm/simdb-fs dst) "dbf"
-                                               "0000000000000030" ".stable")))))))))))
+  (steps
+    ((d0 (new (fresh "boot-4") "dbf" "0000000000000030" 8388608))
+     (d1 (put-txt d0 1 "persist"))
+     (:let fs-ok (sm/simdb-fs d1))
+     (:let fc (lost d1)))
+    (and (chk "fail-write & fail-flush poison handle, write .write-failed, block writable, & degrade to RO"
+              (steps
+                (;; fail-write=1 on commit fails with StoreQuotaFull (110) and poisons handle:
+                 (sfw (fails (put-txt (sm/sim-db-with-fs d1 (st/sim-set-fail-write fs-ok 1)) 2 "no") 110))
+                 (:check (poisoned-p sfw))
+                 ;; fail-flush=1 on commit fails with StorePersistFailed (107), poisons handle, persists
+                 ;; .write-failed -> writable reopen fails (108), non-require-writable degrades to RO!
+                 (sf (fails (put-txt (sm/sim-db-with-fs d1 (st/sim-set-fail-flush fs-ok 1)) 2 "lost") 107))
+                 (:let fsq (st/sim-crash (sm/simfail-fs sf) t))
+                 (:check (and (poisoned-p sf) (exists-p fsq "dbf" "0000000000000030" ".write-failed") (err= (reopen fsq "dbf" 2 "SALT0002") 108)))
+                 (ddeg (reopen-any fsq "dbf" 2 "SALT0002")))
+                (and (degraded-p ddeg) (txt= ddeg 1 "persist"))))
+         (chk "second crash during recovery at steps 1..5 recovers cleanly on subsequent reopen"
+              (check-reopen-crash-steps fc "dbf" 1 5))
+         (chk "load-before-mutation writes nothing on bad gc-headroom or 0 free-bytes; low-space degrades RO"
+              (steps
+                (;; gc-headroom > heap-budget fails EngBadArg (301) with ZERO writes/flushes:
+                 (:check (reject-reopen-p fc "dbf" "0000000000000030" "log-2.adml" 8388608 99999999 t 301))
+                 ;; free-bytes=0 with require-writable=t fails EngAdmitStorageFull (310) writing NOTHING:
+                 (:check (reject-reopen-p fc "dbf" "0000000000000030" "log-2.adml" 0 0 t 310))
+                 ;; free-bytes=0 with require-writable=nil falls back cleanly to non-mutating RO handle:
+                 (dlo (reopen-with fc "dbf" 0 2 "SALT0002" 0 nil nil))
+                 (:check (and (degraded-p dlo) (fx= (st/sim-flushes (sm/simdb-fs dlo)) (st/sim-flushes fc))
+                              (absent-p (sm/simdb-fs dlo) "dbf" "0000000000000030" "log-2.adml") (txt= dlo 1 "persist")))
+                 ;; EdUnstable (freshly created DB missing .stable): RO fails (108), writable stabilizes!
+                 (:let fs-un (drop (lost d0) "dbf" "0000000000000030" ".stable"))
+                 (:check (err= (reopen-with fs-un "dbf" 8388608 2 "SALT0002" 0 t nil) 108))
+                 (dst (reopen fs-un "dbf" 2 "SALT0002")))
+                (exists-p (sm/simdb-fs dst) "dbf" "0000000000000030" ".stable"))))))
 
-;; Deterministic 40-step mixed fuzz loop verifying oracle on EVERY step, with live deletes & multi-log replay!
-(def- fuzz-loop ((sdb sm/SimDb) (om (map i64 str)) (step i64) (max-step i64) (next-cid i64) (live-dels i64))
-    -> (pair bool i64)
+;; One step of the fuzz loop on key pk, chosen by the step number.
+(def- fuzz-op ((d sm/SimDb) (step i64) (pk i64) (val str)) -> DbRes
+  (case (fxmod step 8)
+    (3 (commit d (list (cd/OpDel 1 pk))))
+    ;; Rotate log (builds multi-log chains replayed across crashes!):
+    (5 (rotate d (next-seq d) (salt-for (next-seq d))))
+    ;; Checkpoint only every 16 steps, so crashes exercise real multi-log replay! Otherwise torn frame + power-loss
+    ;; crash + reopen (WITHOUT prior checkpoint!):
+    (7 (if (fx= (fxmod step 16) 7)
+         (ckpt d (fx+ 1 (fx/ step 16)))
+         (let-result ((dt (put-with d 99 "torn" nil nil 15))) (cycle dt t))))
+    ;; Alternating power-loss & process crash + reopen (right after multi-log writes, no ckpt!):
+    (0 (cycle d (fx= (fxmod step 16) 0)))
+    ;; Put live key (4 of 8 ops -> rich live dataset across keys 1..7):
+    (t (put-txt d pk val))))
+
+;; Deterministic mixed fuzz loop verifying oracle on EVERY step, with live deletes & multi-log replay! Deletes target
+;; the same 1..7 keyspace as puts, so real live rows go. Gives the count of live deletes, or -1 on a mismatch or error.
+(def- fuzz-loop ((d sm/SimDb) (om (map i64 str)) (step i64) (max-step i64) (live-dels i64)) -> i64
   (cond
-    ((fx> step max-step)
-     (cons (oracle-matches-p (sm/simdb-engine sdb) om) live-dels))
-    ((not (oracle-matches-p (sm/simdb-engine sdb) om)) (cons nil live-dels))
+    ((not (oracle-matches-p d om)) -1)
+    ((fx> step max-step) live-dels)
     (t
-     (let* ((op (fxmod step 8))
-            (pk (fx+ 1 (fxmod (fx+ (fx* step 5) 2) 7)))
-            (val (cat "v" (cd/u60-to-dec step)))
-            (ns (fx+ (en/engine-last-log-seq (sm/simdb-engine sdb)) 1)))
-       (cond
-         ;; Put live key (4 of 8 ops -> rich live dataset across keys 1..7):
-         ((or (fx= op 1) (fx= op 2) (fx= op 4) (fx= op 6))
-          (match (sm/sim-db-commit sdb (list (cd/OpPut 1 (mk-row pk val))) t t -1)
-            ((res/Err _) (cons nil live-dels))
-            ((res/Ok d1) (fuzz-loop d1 (put om pk val) (fx+ step 1) max-step next-cid live-dels))))
-         ;; Delete a key (targets same 1..7 keyspace so real live rows are deleted!):
-         ((fx= op 3)
-          (let* ((was-live (has om pk))
-                 (nd (if was-live (fx+ live-dels 1) live-dels)))
-            (match (sm/sim-db-commit sdb (list (cd/OpDel 1 pk)) t t -1)
-              ((res/Err _) (cons nil live-dels))
-              ((res/Ok d1) (fuzz-loop d1 (del om pk) (fx+ step 1) max-step next-cid nd)))))
-         ;; Rotate log (builds multi-log chains replayed across crashes!):
-         ((fx= op 5)
-          (match (sm/sim-db-rotate sdb ns (salt-for ns) nil)
-            ((res/Err _) (cons nil live-dels))
-            ((res/Ok d1) (fuzz-loop d1 om (fx+ step 1) max-step next-cid live-dels))))
-         ;; Checkpoint (only every 16 steps so crashes exercise real multi-log replay!):
-         ((and (fx= op 7) (fx= (fxmod step 16) 7))
-          (match (sm/sim-db-checkpoint sdb next-cid nil nil)
-            ((res/Err _) (cons nil live-dels))
-            ((res/Ok d1) (fuzz-loop d1 om (fx+ step 1) max-step (fx+ next-cid 1) live-dels))))
-         ((fx= op 7)
-          ;; Torn frame + power-loss crash + reopen (WITHOUT prior checkpoint!):
-          (match (sm/sim-db-commit sdb (list (cd/OpPut 1 (mk-row 99 "torn"))) nil nil 15)
-            ((res/Err _) (cons nil live-dels))
-            ((res/Ok dt)
-             (match (sm/sim-db-crash-and-reopen dt t ns (salt-for ns) 0 nil t)
-               ((res/Err _) (cons nil live-dels))
-               ((res/Ok dr)
-                (match (sm/sim-db-finish-open dr)
-                  ((res/Err _) (cons nil live-dels))
-                  ((res/Ok dl) (fuzz-loop dl om (fx+ step 1) max-step next-cid live-dels))))))))
-         ;; Alternating power-loss & process crash + reopen (right after multi-log writes, no ckpt!):
-         (t
-          (let ((pl (fx= (fxmod step 16) 0)))
-            (match (sm/sim-db-crash-and-reopen sdb pl ns (salt-for ns) 0 nil t)
-              ((res/Err _) (cons nil live-dels))
-              ((res/Ok dr)
-               (match (sm/sim-db-finish-open dr)
-                 ((res/Err _) (cons nil live-dels))
-                 ((res/Ok dl) (fuzz-loop dl om (fx+ step 1) max-step next-cid live-dels))))))))))))
+     (let ((pk (fx+ 1 (fxmod (fx+ (fx* step 5) 2) 7))) (val (cat "v" (cd/u60-to-dec step))) (next (fx+ step 1)))
+       (match (fuzz-op d step pk val)
+         ((res/Err _) -1)
+         ((res/Ok d1)
+          (case (fxmod step 8)
+            (3 (fuzz-loop d1 (del om pk) next max-step (if (has om pk) (fx+ live-dels 1) live-dels)))
+            ((0 5 7) (fuzz-loop d1 om next max-step live-dels))
+            (t (fuzz-loop d1 (put om pk val) next max-step live-dels)))))))))
 
 ;; Group 5: 40-step differential fuzz oracle (asserts >= 4 real live deletions & per-step oracle match).
 (def- g-fuzz-oracle () -> bool
-  (let ((t1 (mk-tbl))
-        (fs0 (st/sim-fs-new 2 2 nil t "boot-5")))
-    (chk "40-step mixed put/live-del/rotate/torn/ckpt/crash fuzz matches oracle every step"
-         (expect (res/Ok d0) (create-full fs0 "dbfz" "0000000000000040" t1 8388608)
-           (let ((fr (fuzz-loop d0 (map) 1 40 1 0)))
-             (and (car fr) (fx>= (cdr fr) 4)))))))
+  (chk "40-step mixed put/live-del/rotate/torn/ckpt/crash fuzz matches oracle every step"
+       (steps ((d0 (new (fresh "boot-5") "dbfz" "0000000000000040" 8388608))) (fx>= (fuzz-loop d0 (map) 1 40 0) 4))))
 
 ;; Seed obsolete segment files seg-i-0.adms .. seg-n-0.adms into SimFs (100% tail-recursive).
 (def- seed-obs-files ((fs st/SimFs) (nm str) (ed str) (i i64) (n i64)) -> st/SimFs
-  (if (fx> i n)
-    fs
-    (let ((fnm (cat "seg-" (cat (cd/u60-to-dec i) "-0.adms"))))
-      (seed-obs-files (st/sim-put-raw fs nm ed fnm "x" t) nm ed (fx+ i 1) n))))
-
-;; Account for the edition's occupied bytes and the remaining free space.
-(def- space-accounted-p ((db sm/SimDb) (name str) (ed str) (total i64)) -> bool
-  (fx= (fx+ (sm/sim-ed-used-bytes (sm/simdb-fs db) name ed) (sm/simdb-free-bytes db)) total))
+  (if (fx> i n) fs (seed-obs-files (seed fs nm ed (cat "seg-" (cd/u60-to-dec i) "-0.adms") "x") nm ed (fx+ i 1) n)))
 
 ;; Exercise read-only recovery, stabilization and checkpoint faults.
-(def- check-open-and-checkpoint-faults ((fs0 st/SimFs) (t1 val/MobileTable) (init-free i64)) -> bool
+(def- check-open-and-checkpoint-faults () -> bool
   (and (chk "EdUnstable Phase-A failures write NOTHING; used+free stays exact across create/commit/power-loss"
-            (check-steps
-              (((res/Ok d0) (create-full fs0 "dbu" "0000000000000050" t1 init-free))
-               (:let* (ed "0000000000000050")
-                     (u0 (sm/sim-ed-used-bytes (sm/simdb-fs d0) "dbu" ed))
-                     (fs-un (st/sim-del-raw (st/sim-crash (sm/simdb-fs d0) t) "dbu" ed ".stable" t))
-                     (fl-un (st/sim-flushes fs-un)))
+            (steps
+              ((d0 (new (fresh "boot-6") "dbu" "0000000000000050" 8388608))
+               (:let u0 (sm/sim-ed-used-bytes (sm/simdb-fs d0) "dbu" "0000000000000050"))
+               (:let fs-un (drop (lost d0) "dbu" "0000000000000050" ".stable"))
                ;; Exact used+free conservation at create (incl. .created & .stable!):
-               (:check (fx= (fx+ u0 (sm/simdb-free-bytes d0)) init-free))
+               (:check (db-space= d0 "dbu" "0000000000000050"))
                ;; Create with free = u0 - 1 MUST fail StoreQuotaFull (110) writing NOTHING:
-               (:check (fx= (fail-code (create-full fs0 "dbu2" "0000000000000051" t1 (fx- u0 1))) 110))
+               (:check (err= (create-full (fresh "boot-6") "dbu2" "0000000000000051" (fx- u0 1)) 110))
                ;; EdUnstable + bad gc-headroom fails 301 with ZERO flushes & NO .stable written!
-               (:check (reject-reopen-p fs-un "dbu" ed ".stable" fl-un 8388608 99999999 t 301))
+               (:check (reject-reopen-p fs-un "dbu" "0000000000000050" ".stable" 8388608 99999999 t 301))
                ;; EdUnstable + free=0 (even require-writable=nil) fails 310 with ZERO flushes & NO .stable!
-               (:check (reject-reopen-p fs-un "dbu" ed ".stable" fl-un 0 0 nil 310))
+               (:check (reject-reopen-p fs-un "dbu" "0000000000000050" ".stable" 0 0 nil 310))
                ;; Unflushed commit + power-loss crash credits discarded bytes back -> used+free == init-free!
-               ((res/Ok du) (sm/sim-db-commit d0 (list (cd/OpPut 1 (mk-row 1 "temp"))) t nil -1))
-               (:check (space-accounted-p du "dbu" ed init-free))
-               ((res/Ok dr) (sm/sim-db-crash-and-reopen du t 2 "SALT0002" 0 nil t)))
-              (space-accounted-p dr "dbu" ed init-free)))
+               (du (put-with d0 1 "temp" t nil -1))
+               (:check (db-space= du "dbu" "0000000000000050"))
+               (dr (crash du t 2 "SALT0002")))
+              (db-space= dr "dbu" "0000000000000050")))
        (chk "step-2 RO fallback, ckpt fail-write zero-leak, finish-ckpt-obsolete poison, has-more, & RO guard"
-            (check-steps
-              (((res/Ok d0) (create-full fs0 "dbx" "0000000000000052" t1 init-free))
-               ((res/Ok d1) (sm/sim-db-commit d0 (list (cd/OpPut 1 (mk-row 1 "ok"))) t t -1))
-               (:let* (ed "0000000000000052")
-                     (fc (st/sim-crash (sm/simdb-fs d1) t)))
+            (steps
+              ((d0 (new (fresh "boot-6") "dbx" "0000000000000052" 8388608))
+               (d1 (put-txt d0 1 "ok"))
+               (:let fc (lost d1))
                ;; Step-2 fail-write=1 with require-writable=nil falls back to RO preserving Step-1
                ;; stabilization confirmation (durable-frontier==1, retained-snap-bytes==0)!
-               (:check (expect (res/Ok dro2) (sm/sim-db-reopen (st/sim-set-fail-write fc 1) "dbx" 8388608 2 "SALT0002" 0 nil nil)
-                         (let ((e2 (sm/simdb-engine dro2)))
-                           (and (sm/simdb-degraded-ro dro2)
-                                (en/engine-read-only e2)
-                                (fx= (en/engine-durable-frontier e2) 1)
-                                (fx= (ad/heapledger-retained-snap-bytes (en/engine-heap-ledger e2)) 0)
-                                (row-txt-eq-p e2 1 "ok")))))
+               (dro2 (reopen-any (st/sim-set-fail-write fc 1) "dbx" 2 "SALT0002"))
+               (:let e2 (sm/simdb-engine dro2))
+               (:check (and (degraded-p dro2) (fx= (en/engine-durable-frontier e2) 1) (txt= dro2 1 "ok")
+                            (fx= (ad/heapledger-retained-snap-bytes (en/engine-heap-ledger e2)) 0)))
                ;; ckpt segment write failure settles BOTH abandoned-in-flight AND known-obsolete-bytes to 0!
-               (:check (let ((dw1 (sm/sim-db-with-fs d1 (st/sim-set-fail-write (sm/simdb-fs d1) 1))))
-                        (expect (res/Err sf) (sm/sim-db-checkpoint dw1 1 nil nil)
-                          (let ((ea (sm/simfail-engine sf)))
-                            (and (fx= (sm/sim-err-code (sm/simfail-err sf)) 110)
-                                 (not (null ea)) (not (en/engine-poisoned ea))
-                                 (let ((sl (en/engine-storage-ledger ea)))
-                                   (and (fx= (ad/storageledger-abandoned-in-flight sl) 0)
-                                        (fx= (ad/storageledger-known-obsolete-bytes sl) 0))))))))
+               (sfw (fails (ckpt (sm/sim-db-with-fs d1 (st/sim-set-fail-write (sm/simdb-fs d1) 1)) 1) 110))
+               (:let ea (sm/simfail-engine sfw))
+               (:check (and (not (null ea)) (not (en/engine-poisoned ea))
+                            (fx= (ad/storageledger-abandoned-in-flight (en/engine-storage-ledger ea)) 0)
+                            (fx= (ad/storageledger-known-obsolete-bytes (en/engine-storage-ledger ea)) 0)))
                ;; Flush-failure `.write-failed` debited accurately: used + free == init-free (0 drift)!
-               (:check (let ((df1 (sm/sim-db-with-fs d1 (st/sim-set-fail-flush (sm/simdb-fs d1) 1))))
-                        (expect (res/Err sf) (sm/sim-db-commit df1 (list (cd/OpPut 1 (mk-row 2 "ff"))) t t -1)
-                          (fx= (fx+ (sm/sim-ed-used-bytes (sm/simfail-fs sf) "dbx" ed)
-                                    (sm/simfail-free-bytes sf)) init-free))))
+               ((res/Err sff) (put-txt (sm/sim-db-with-fs d1 (st/sim-set-fail-flush (sm/simdb-fs d1) 1)) 2 "ff"))
+               (:check (space= (sm/simfail-fs sff) "dbx" "0000000000000052" (sm/simfail-free-bytes sff)))
                ;; finish-ckpt-obsolete flush failure poisons handle (fail-flush=3: seg, manifest, obs-del)!
-               (:check (check-steps
-                        (((res/Ok drot) (sm/sim-db-rotate d1 2 "SALT0002" nil))
-                         ((res/Err sf) (sm/sim-db-checkpoint
-                                        (sm/sim-db-with-fs drot (st/sim-set-fail-flush (sm/simdb-fs drot) 3))
-                                        1 nil nil)))
-                        (let ((ep (sm/simfail-engine sf)))
-                          (and (fx= (sm/sim-err-code (sm/simfail-err sf)) 107)
-                               (not (null ep)) (en/engine-poisoned ep)))))
+               (drot (rotate d1 2 "SALT0002"))
+               (sfo (fails (ckpt (sm/sim-db-with-fs drot (st/sim-set-fail-flush (sm/simdb-fs drot) 3)) 1) 107))
+               (:check (poisoned-p sfo))
                ;; Seed 260 obsolete files -> inspect-dir sets has-more-obsolete=t -> preserved across ckpt!
-               (:check (check-steps
-                        ((:let (fs-many (seed-obs-files fc "dbx" ed 10 269)))
-                         ((res/Ok dm) (sm/sim-db-reopen fs-many "dbx" 8388608 2 "SALT0002" 0 nil t))
-                         (:check (ad/storageledger-has-more-obsolete
-                                  (en/engine-storage-ledger (sm/simdb-engine dm))))
-                         ((res/Ok dm2) (sm/sim-db-checkpoint dm 270 nil nil)))
-                        (ad/storageledger-has-more-obsolete
-                          (en/engine-storage-ledger (sm/simdb-engine dm2)))))
+               (dm (reopen (seed-obs-files fc "dbx" "0000000000000052" 10 269) "dbx" 2 "SALT0002"))
+               (:check (ad/storageledger-has-more-obsolete (en/engine-storage-ledger (sm/simdb-engine dm))))
+               (dm2 (ckpt dm 270))
+               (:check (ad/storageledger-has-more-obsolete (en/engine-storage-ledger (sm/simdb-engine dm2))))
                ;; eng-apply-replay-frame-checked rejects confirm-durable=nil on writable recovery engine!
-               ((res/Ok dw) (sm/sim-db-reopen fc "dbx" 8388608 2 "SALT0002" 0 nil t)))
-              (fx= (en/eng-err-code
-                     (match (en/eng-apply-replay-frame-checked (sm/simdb-engine dw)
-                              (lg/ADML-OP-WRITE) (en/engine-next-lsn (sm/simdb-engine dw)) "" nil)
-                       ((res/Ok _) (en/EngInvariantErr))
-                       ((res/Err e) e))) 1)))))
+               (dw (reopen fc "dbx" 2 "SALT0002")))
+              (fx= (replay-code (sm/simdb-engine dw) (en/engine-next-lsn (sm/simdb-engine dw)) nil) 1)))))
+
+;; A writable reopen that only cleans up one edition fails with 103, leaves no edition, and frees all of its bytes.
+(def- cleaned-up-p ((fs st/SimFs) (nm str) (ed str) (file str) (b str)) -> bool
+  (steps ((sf (fails (reopen-with (seed fs nm ed file b) nm (fx- 8388608 (len b)) 2 "SALT0002" 0 nil t) 103)))
+    (and (null (st/sim-editions-for-name (sm/simfail-fs sf) nm)) (fx= (sm/simfail-free-bytes sf) 8388608))))
+
+;; Marker of an unfinished destruction of edition ed.
+(def- destroying ((nm str) (ed str)) -> str (res/result-unwrap-or (st/admd-encode (st/make-destroyrec 2 2 ed nm)) ""))
 
 ;; Exercise replay fencing and all recorded-frontier recovery modes.
-(def- check-fence-and-reopen-faults ((fs0 st/SimFs) (t1 val/MobileTable) (init-free i64)) -> bool
+(def- check-fence-and-reopen-faults () -> bool
   (and (chk "admit-open-mandatory-peak & fence-ckpt tight-heap checked BEFORE Phase B (0 writes on failure)"
-            (check-steps
-              (((res/Ok d0) (create-full fs0 "dbp" "0000000000000053" t1 init-free))
+            (steps
+              ((d0 (new (fresh "boot-6") "dbp" "0000000000000053" 8388608))
                ;; Run 11 cycles (11 listed logs -> 12th commit + reopen triggers fence-required!).
-               ((res/Ok d11) (cycle-12-logs d0 1 11))
-               ((res/Ok d12c) (sm/sim-db-commit d11 (list (cd/OpPut 1 (mk-row 12 "12"))) t t -1))
-               (:let* (fc (st/sim-crash (sm/simdb-fs d12c) t))
-                     (fl0 (st/sim-flushes fc))
-                     (ns (fx+ (en/engine-last-log-seq (sm/simdb-engine d12c)) 1)))
+               (d11 (cycle-12-logs d0 1 11))
+               (d12c (put-txt d11 12 "12"))
+               (:let fc (lost d12c))
+               (:let ns (next-seq d12c))
                ;; 1. Tight free-bytes (75000 < mandatory-writes + post-open reserve) fails 310 writing 0!
-               (:check (expect (res/Err sf) (sm/sim-db-reopen fc "dbp" 75000 ns (salt-for ns) 0 nil t)
-                         (and (fx= (sm/sim-err-code (sm/simfail-err sf)) 310)
-                              (fx= (st/sim-flushes (sm/simfail-fs sf)) fl0))))
+               (sf1 (fails (reopen-with fc "dbp" 75000 ns (salt-for ns) 0 nil t) 310))
+               (:check (fx= (st/sim-flushes (sm/simfail-fs sf1)) (st/sim-flushes fc)))
                ;; 2. Tight gc-headroom (4191604) fails fence ckpt peak (311) BEFORE Phase B (0 flushes!)
-               (:check (expect (res/Err sf) (sm/sim-db-reopen fc "dbp" 8388608 ns (salt-for ns) 4191604 nil t)
-                         (and (fx= (sm/sim-err-code (sm/simfail-err sf)) 311)
-                              (fx= (st/sim-flushes (sm/simfail-fs sf)) fl0))))
+               (sf2 (fails (reopen-with fc "dbp" 8388608 ns (salt-for ns) 4191604 nil t) 311))
+               (:check (fx= (st/sim-flushes (sm/simfail-fs sf2)) (st/sim-flushes fc)))
                ;; 3. Normal reopen runs step-4 fence directly inside reopen (len listed-logs == 1
                ;;    BEFORE calling sim-db-finish-open!):
-               ((res/Ok df) (sm/sim-db-reopen fc "dbp" 8388608 ns (salt-for ns) 0 nil t)))
+               (df (reopen fc "dbp" ns (salt-for ns))))
               (fx= (len (en/engine-listed-logs (sm/simdb-engine df))) 1)))
        (chk "r3: EdDestroying/EdGarbage/EdUnstable gate, step-3/7 RO fallback, RO retained heap, & unreadable obs"
-            (check-steps
+            (steps
               (;; 1. EdGarbage-only writable reopen cleans garbage -> 103, 0 editions, & credits 4 freed B!
-               (:check (let ((fg (st/sim-put-raw fs0 "dbg" "0000000000000060" "junk" "abcd" t)))
-                        (expect (res/Err sf) (sm/sim-db-reopen fg "dbg" 8388604 2 "SALT0002" 0 nil t)
-                          (and (fx= (sm/sim-err-code (sm/simfail-err sf)) 103)
-                               (null (st/sim-editions-for-name (sm/simfail-fs sf) "dbg"))
-                               (fx= (sm/simfail-free-bytes sf) 8388608)))))
+               (:check (cleaned-up-p (fresh "boot-6") "dbg" "0000000000000060" "junk" "abcd"))
                ;; 2. EdDestroying writable reopen finishes destruction -> 103, 0 editions, & credits marker B!
-               (:check (let* ((dr (st/make-destroyrec 2 2 "0000000000000061" "dbd"))
-                             (db-b (match (st/admd-encode dr) ((res/Ok b) b) ((res/Err _) "")))
-                             (fd (st/sim-put-raw fs0 "dbd" "0000000000000061" ".destroying" db-b t)))
-                        (expect (res/Err sf) (sm/sim-db-reopen fd "dbd" (fx- 8388608 (len db-b)) 2 "SALT0002" 0 nil t)
-                          (and (fx= (sm/sim-err-code (sm/simfail-err sf)) 103)
-                               (null (st/sim-editions-for-name (sm/simfail-fs sf) "dbd"))
-                               (fx= (sm/simfail-free-bytes sf) 8388608)))))
+               (:check (cleaned-up-p (fresh "boot-6") "dbd" "0000000000000061" ".destroying" (destroying "dbd" "0000000000000061")))
                ;; 3. EdUnstable + .write-failed + free=0 fails 108 BEFORE Phase A (not 310!);
                ;;    and stabilized EdUnstable + step-2 fail-write=2 (require-writable=nil) degrades to RO!
-               (:check (check-steps
-                        (((res/Ok du0) (create-full fs0 "dbug" "0000000000000062" t1 init-free))
-                         (:let* (ed "0000000000000062")
-                               (fun (st/sim-del-raw (st/sim-crash (sm/simdb-fs du0) t) "dbug" ed ".stable" t))
-                               (wf (match (st/admf-encode (st/make-writefailedrec t "boot-6" ed "dbug"))
-                                     ((res/Ok b) b) ((res/Err _) "")))
-                               (fun-q (st/sim-put-raw fun "dbug" ed ".write-failed" wf t)))
-                         (:check (fx= (fail-code (sm/sim-db-reopen fun-q "dbug" 0 2 "SALT0002" 0 nil nil)) 108))
-                         ((res/Ok dro-u) (sm/sim-db-reopen (st/sim-set-fail-write fun 2) "dbug" 8388608 2 "SALT0002" 0
-                                          nil nil)))
-                        (and (sm/simdb-degraded-ro dro-u)
-                             (en/engine-read-only (sm/simdb-engine dro-u)))))
+               (du0 (new (fresh "boot-6") "dbug" "0000000000000062" 8388608))
+               (:let fun (drop (lost du0) "dbug" "0000000000000062" ".stable"))
+               (wf (st/admf-encode (st/make-writefailedrec t "boot-6" "0000000000000062" "dbug")))
+               (:check (err= (reopen-with (seed fun "dbug" "0000000000000062" ".write-failed" wf) "dbug" 0 2 "SALT0002" 0 nil nil) 108))
+               (dro-u (reopen-any (st/sim-set-fail-write fun 2) "dbug" 2 "SALT0002"))
+               (:check (degraded-p dro-u))
                ;; 4. Step-3 fail-write=2 & Step-7 crash-after=6 (require-writable=nil) -> degraded-ro=t;
                ;;    Step-7 fail-flush with require-writable=t poisons engine; unreadable obsolete seg survives;
                ;;    RO reopen confirms <= recorded frontier (1) while retaining dur-snap heap on unflushed LSN 2,
                ;;    and rejects non-monotonic confirm-durable=t after nil!
-               ((res/Ok d0) (create-db fs0 "dbs7" "0000000000000063" t1 1 2 init-free))
-               ((res/Ok d1) (sm/sim-db-commit d0 (list (cd/OpPut 1 (mk-row 1 "confirmed"))) t t -1))
+               (d0 (create (fresh "boot-6") "dbs7" "0000000000000063" 1 2 8388608))
+               (d1 (put-txt d0 1 "confirmed"))
                ;; Rotate to record durable-frontier=1 in manifest.1, then write unflushed LSN 2!
-               ((res/Ok d2) (sm/sim-db-rotate d1 2 "SALT0002" nil))
-               ((res/Ok d3) (sm/sim-db-commit d2 (list (cd/OpPut 1 (mk-row 2 "unflushed"))) t nil -1))
-               (:let* (ed "0000000000000063")
-                     (fc-pw (st/sim-crash (sm/simdb-fs d2) t))
-                     (fc-obs (st/sim-put-raw fc-pw "dbs7" ed "seg-99-0.adms" "obs" t))
-                     (fc-unr (st/sim-set-unreadable fc-obs "dbs7" ed "seg-99-0.adms" t)))
+               (d2 (rotate d1 2 "SALT0002"))
+               (d3 (put-with d2 2 "unflushed" t nil -1))
+               (:let fc-obs (seed (lost d2) "dbs7" "0000000000000063" "seg-99-0.adms" "obs"))
                ;; Step-3 fail-write=2 with require-writable=nil -> degraded-ro=t:
-               (:check (expect (res/Ok ds3) (sm/sim-db-reopen (st/sim-set-fail-write fc-pw 2) "dbs7" 8388608 3
-                                             "SALT0003" 0 nil nil)
-                         (and (sm/simdb-degraded-ro ds3)
-                              (en/engine-read-only (sm/simdb-engine ds3)))))
+               (ds3 (reopen-any (st/sim-set-fail-write (lost d2) 2) "dbs7" 3 "SALT0003"))
                ;; Step-7 unlink crash-after=6 with require-writable=nil -> degraded-ro=t:
-               (:check (expect (res/Ok ds7) (sm/sim-db-reopen (st/sim-set-crash-after fc-obs 6) "dbs7" 8388608 3
-                                             "SALT0003" 0 nil nil)
-                         (and (sm/simdb-degraded-ro ds7)
-                              (en/engine-read-only (sm/simdb-engine ds7)))))
+               (ds7 (reopen-any (st/sim-set-crash-after fc-obs 6) "dbs7" 3 "SALT0003"))
+               (:check (and (degraded-p ds3) (degraded-p ds7)))
                ;; Step-7 fail-flush=4 (step1, step2, step3, step7) with require-writable=t
                ;; poisons the engine!
-               (:check (expect (res/Err sf) (sm/sim-db-reopen (st/sim-set-fail-flush fc-obs 4) "dbs7" 8388608 3
-                                             "SALT0003" 0 nil t)
-                         (let ((ep (sm/simfail-engine sf)))
-                           (and (fx= (sm/sim-err-code (sm/simfail-err sf)) 107)
-                                (not (null ep)) (en/engine-poisoned ep)))))
+               (sf (fails (reopen (st/sim-set-fail-flush fc-obs 4) "dbs7" 3 "SALT0003") 107))
+               (:check (poisoned-p sf))
                ;; Unreadable obsolete seg-99-0.adms does NOT abort reopen!
-               (:check (fx= (fail-code (sm/sim-db-reopen fc-unr "dbs7" 8388608 3 "SALT0003" 0 nil t)) 0))
+               (:check (err= (reopen (st/sim-set-unreadable fc-obs "dbs7" "0000000000000063" "seg-99-0.adms" t) "dbs7" 3 "SALT0003") 0))
                ;; Process-crash RO reopen: LSN 1 confirmed (df==1), LSN 2 visible (pub==2),
                ;; dur-snap retained heap > 0, and non-monotonic confirm=t rejected (1)!
-               ((res/Ok dro) (sm/sim-db-crash-and-reopen d3 nil 3 "SALT0003" 0 t nil)))
-              (let ((ero (sm/simdb-engine dro)))
-                (and (fx= (en/engine-durable-frontier ero) 1)
-                     (fx= (en/engine-published-lsn ero) 2)
-                     (fx> (ad/heapledger-retained-snap-bytes (en/engine-heap-ledger ero)) 0)
-                     (fx= (en/eng-err-code
-                            (match (en/eng-apply-replay-frame-checked ero
-                                     (lg/ADML-OP-WRITE) 3 "" t)
-                              ((res/Ok _) (en/EngInvariantErr))
-                              ((res/Err e) e))) 1)))))))
+               (dro (sm/sim-db-crash-and-reopen d3 nil 3 "SALT0003" 0 t nil))
+               (:let ero (sm/simdb-engine dro)))
+              (and (fx= (en/engine-durable-frontier ero) 1) (fx= (en/engine-published-lsn ero) 2)
+                   (fx> (ad/heapledger-retained-snap-bytes (en/engine-heap-ledger ero)) 0)
+                   (fx= (replay-code ero 3 t) 1))))))
 
 ;; Exercise sibling edition cleanup and disk space accounting.
-(def- check-reopen-space-accounting ((fs0 st/SimFs) (t1 val/MobileTable) (init-free i64)) -> bool
+(def- check-reopen-space-accounting () -> bool
   (chk "r5: Step-1 garbage/unstable free-bytes credit AND sim-db-create sibling garbage/destroying credit"
-       (and ;; 1. Stable edition + 8 B garbage sibling: writable reopen removes sibling & credits exact 8 B!
-            (check-steps
-              (((res/Ok d0) (create-full fs0 "dbsg" "0000000000000070" t1 init-free))
-               (:let* (ed "0000000000000070")
-                     (fs-g (st/sim-put-raw (st/sim-crash (sm/simdb-fs d0) t) "dbsg"
-                                           "0000000000000071" "junk" "12345678" t))
-                     (free-pre (fx- (sm/simdb-free-bytes d0) 8))
-                     (tot-pre (fx+ (fx+ (sm/sim-ed-used-bytes fs-g "dbsg" ed)
-                                        (sm/sim-ed-used-bytes fs-g "dbsg" "0000000000000071"))
-                                   free-pre)))
-               ((res/Ok dr) (sm/sim-db-reopen fs-g "dbsg" free-pre 2 "SALT0002" 0 nil t)))
-              (and (fx= (len (st/sim-editions-for-name (sm/simdb-fs dr) "dbsg")) 1)
-                   (space-accounted-p dr "dbsg" ed tot-pre)))
-            ;; 2. EdUnstable writable reopen writes .stable & debits exact .stable bytes (used+free invariant)!
-            (check-steps
-              (((res/Ok d0) (create-full fs0 "dbsu" "0000000000000072" t1 init-free))
-               (:let* (ed "0000000000000072")
-                     (u-full (sm/sim-ed-used-bytes (sm/simdb-fs d0) "dbsu" ed))
-                     (fs-un (st/sim-del-raw (st/sim-crash (sm/simdb-fs d0) t) "dbsu" ed ".stable" t))
-                     (u-un (sm/sim-ed-used-bytes fs-un "dbsu" ed))
-                     (fr-un (fx+ (sm/simdb-free-bytes d0) (fx- u-full u-un))))
-               ((res/Ok dr) (sm/sim-db-reopen fs-un "dbsu" fr-un 2 "SALT0002" 0 nil t)))
-              (space-accounted-p dr "dbsu" ed init-free))
+       (steps
+         ((d0 (new (fresh "boot-6") "dbsg" "0000000000000070" 8388608))
+          (:let free0 (sm/simdb-free-bytes d0))
+          ;; 1. Stable edition + 8 B garbage sibling: writable reopen removes sibling & credits exact 8 B!
+          (dg (reopen-with (seed (lost d0) "dbsg" "0000000000000071" "junk" "12345678") "dbsg" (fx- free0 8) 2 "SALT0002" 0 nil t))
+          (:check (and (fx= (len (st/sim-editions-for-name (sm/simdb-fs dg) "dbsg")) 1) (db-space= dg "dbsg" "0000000000000070")))
+          ;; 2. EdUnstable writable reopen writes .stable & debits exact .stable bytes (used+free invariant)!
+          (d0u (new (fresh "boot-6") "dbsu" "0000000000000072" 8388608)))
+         (steps
+           ((:let u-full (sm/sim-ed-used-bytes (sm/simdb-fs d0u) "dbsu" "0000000000000072"))
+            (:let fs-un (drop (lost d0u) "dbsu" "0000000000000072" ".stable"))
+            (:let u-un (sm/sim-ed-used-bytes fs-un "dbsu" "0000000000000072"))
+            (du (reopen-with fs-un "dbsu" (fx+ (sm/simdb-free-bytes d0u) (fx- u-full u-un)) 2 "SALT0002" 0 nil t))
+            (:check (db-space= du "dbsu" "0000000000000072"))
             ;; 3. sim-db-create with two garbage sibling editions (11 B): credits freed bytes on Ok & Err!
-            (let* ((fg1 (st/sim-put-raw fs0 "dbcg" "0000000000000073" "g1" "12345" t))
-                   (fg2 (st/sim-put-raw fg1 "dbcg" "0000000000000074" "g2" "678901" t))
-                   (fr0 (fx- init-free 11)))
-              (and (expect (res/Ok dc) (create-full fg2 "dbcg" "0000000000000075" t1 fr0)
-                     (space-accounted-p dc "dbcg" "0000000000000075" init-free))
-                   (expect (res/Err sf) (create-full (st/sim-set-fail-write fg2 1) "dbcg" "0000000000000075" t1 fr0)
-                     (fx= (fx+ (sm/sim-ed-used-bytes (sm/simfail-fs sf) "dbcg" "0000000000000075")
-                               (sm/simfail-free-bytes sf)) init-free))))
+            (:let fg2 (seed (seed (fresh "boot-6") "dbcg" "0000000000000073" "g1" "12345") "dbcg" "0000000000000074" "g2" "678901"))
+            (dc (create-full fg2 "dbcg" "0000000000000075" (fx- 8388608 11)))
+            (:check (db-space= dc "dbcg" "0000000000000075"))
+            ((res/Err sf) (create-full (st/sim-set-fail-write fg2 1) "dbcg" "0000000000000075" (fx- 8388608 11)))
+            (:check (space= (sm/simfail-fs sf) "dbcg" "0000000000000075" (sm/simfail-free-bytes sf)))
             ;; 4. sim-db-create completing sibling EdDestroying credits marker bytes cleanly!
-            (let* ((dr (st/make-destroyrec 2 2 "0000000000000076" "dbcd"))
-                   (db-b (match (st/admd-encode dr) ((res/Ok b) b) ((res/Err _) "")))
-                   (fd (st/sim-put-raw fs0 "dbcd" "0000000000000076" ".destroying" db-b t))
-                   (fr0 (fx- init-free (len db-b))))
-              (expect (res/Ok dc) (create-full fd "dbcd" "0000000000000077" t1 fr0)
-                (space-accounted-p dc "dbcd" "0000000000000077" init-free)))
-            ;; 5. sim-db-crash-and-reopen with unflushed sibling garbage edition credits discarded bytes cleanly!
-            (check-steps
-              (((res/Ok d0) (create-full fs0 "dbcr" "0000000000000078" t1 init-free))
-               (:let* (ed "0000000000000078")
-                     (fs-p (st/sim-put-raw (sm/simdb-fs d0) "dbcr" "0000000000000079" "tmp" "0123456789abcdef" nil))
-                     (d1 (sm/sim-db-with-free (sm/sim-db-with-fs d0 fs-p) (fx- (sm/simdb-free-bytes d0) 16))))
-               ;; Unflushed pending-only 16-byte sibling file discarded by power-loss crash:
-               ((res/Ok d2) (sm/sim-db-crash-and-reopen d1 t 2 "SALT0002" 0 nil t)))
-              (space-accounted-p d2 "dbcr" ed init-free))
+            (:let mark (destroying "dbcd" "0000000000000076"))
+            (dd (create-full (seed (fresh "boot-6") "dbcd" "0000000000000076" ".destroying" mark) "dbcd" "0000000000000077" (fx- 8388608 (len mark))))
+            (:check (db-space= dd "dbcd" "0000000000000077"))
+            ;; 5. sim-db-crash-and-reopen with unflushed sibling garbage edition credits discarded bytes cleanly:
+            ;;    the power loss discards the pending-only 16-byte sibling file.
+            (d0c (new (fresh "boot-6") "dbcr" "0000000000000078" 8388608)))
+         (steps
+           ((:let fs-p (st/sim-put-raw (sm/simdb-fs d0c) "dbcr" "0000000000000079" "tmp" "0123456789abcdef" nil))
+            (dp (crash (sm/sim-db-with-free (sm/sim-db-with-fs d0c fs-p) (fx- (sm/simdb-free-bytes d0c) 16)) t 2 "SALT0002"))
+            (:check (db-space= dp "dbcr" "0000000000000078"))
             ;; 6. Missing genesis.adms fails cleanly with RecMissingFile (205) on both writable & RO reopen.
-            (expect (res/Ok d0) (create-full fs0 "dbgn" "0000000000000080" t1 init-free)
-              (let ((fs-ng (st/sim-del-raw (st/sim-crash (sm/simdb-fs d0) t)
-                                           "dbgn" "0000000000000080" "genesis.adms" t)))
-                (and (fx= (fail-code (sm/sim-db-reopen fs-ng "dbgn" init-free 2 "SALT0002" 0 nil t)) 205)
-                     (fx= (fail-code (sm/sim-db-reopen fs-ng "dbgn" init-free 2 "SALT0002" 0 t nil)) 205)))))))
+            (d0g (new (fresh "boot-6") "dbgn" "0000000000000080" 8388608))
+            (:let fs-ng (drop (lost d0g) "dbgn" "0000000000000080" "genesis.adms")))
+         (and (err= (reopen fs-ng "dbgn" 2 "SALT0002") 205) (err= (reopen-with fs-ng "dbgn" 8388608 2 "SALT0002" 0 t nil) 205)))))))
 
 ;; Group 6: Round-2 & round-3 regressions (EdUnstable Phase-A zero-write & step-4 gate, EdDestroying/EdGarbage
 ;; writable cleanup, admit-open-mandatory-peak, fence heap dry-check, step-2/3/7 degraded-ro=t fallbacks,
@@ -750,20 +589,9 @@
 ;; unconfirmed RO replay retained-snap charge & monotonic confirm guard, RO recorded-frontier confirmation, &
 ;; unreadable obsolete file resilience).
 (def- g-r2-regressions () -> bool
-  (let ((t1 (mk-tbl))
-        (fs0 (st/sim-fs-new 2 2 nil t "boot-6"))
-        (init-free 8388608))
-    (and (check-open-and-checkpoint-faults fs0 t1 init-free)
-         (check-fence-and-reopen-faults fs0 t1 init-free)
-         (check-reopen-space-accounting fs0 t1 init-free))))
+  (and (check-open-and-checkpoint-faults) (check-fence-and-reopen-faults) (check-reopen-space-accounting)))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
-  (cond
-    ((not (g-modes-and-ro)) 1)
-    ((not (g-ckpt-rotate-and-obsolete)) 2)
-    ((not (g-migration-and-12-logs)) 3)
-    ((not (g-faults-recovery-crashes-and-guards)) 4)
-    ((not (g-fuzz-oracle)) 5)
-    ((not (g-r2-regressions)) 6)
-    (t 0)))
+  (run-groups (list g-modes-and-ro g-ckpt-rotate-and-obsolete g-migration-and-12-logs
+                    g-faults-recovery-crashes-and-guards g-fuzz-oracle g-r2-regressions) 1))
