@@ -1,0 +1,2983 @@
+;;; ext/ml/rt_aln/cuda/cuda_optim.aln -- Pure-Alien CUDA optimizers,
+;;; pretraining, FSDP overlap and async checkpoint dispatch.
+;;;
+;;; This module replaces the host logic of rt_cuda_optim.h,
+;;; rt_cuda_optim_guard.h, rt_cuda_shampoo.h, rt_ffi_shampoo.h,
+;;; rt_cuda_pretrain.h, rt_cuda_train_fused.h, rt_cuda_async_ckpt.h and
+;;; rt_cuda_fsdp_overlap.h. Lists, optimizer states, span tables, poll rings
+;;; and stream partials are plain Alien maps and lists. The only bytes this
+;;; file lays out by hand are ones a kernel or a file actually reads: the
+;;; packed optimizer descriptor, the span table, the resident state image
+;;; and checkpoint shards.
+;;;
+;;; Kernels still come from the GIR emitters, named in cuda_optim_core.aln.
+;;; Driver, cuBLASLt, NCCL, stream and file operations all go through the
+;;; session function that every handler takes as its first argument, so the
+;;; same verb code runs on a live device and on the in-memory one.
+;;;
+;;; The runtime finds this module by tag. cuda-optim-register-tags! adds the 82
+;;; exact verb names to its table, and a static case on the tag calls
+;;; cuda-optim-try-dispatch. Unknown names stay free for other modules.
+;;;
+;;; One ordering rule runs through every handler: tensors are resolved and
+;;; validated before any f64 hyperparameter narrows to f32. Narrowing happens
+;;; in a-f32 at the launch boundary and nowhere earlier.
+
+(module cuda_optim
+  (import cuda_optim_core :as c)
+  (import cuda_optim_state :as s)
+  (import cuda_optim_core :only (Rt))
+  (import ml.math_pure :as mp)
+  (export cuda-optim-verb-names cuda-optim-verb-owner cuda-optim-register-tags!
+          cuda-optim-try-dispatch cuda-optim-cleanup! cuda-optim-writer-publish!
+          cuda-optim-cgraph-begin! cuda-optim-cgraph-check!
+          ffi-adam-clippy-step ffi-adam-clippy-v3-step
+          ffi-shampoo-create ffi-shampoo-step ffi-shampoo-destroy
+          ffi-rowwise-adagrad-step ffi-shampoo-reg-stats)
+
+  ;; ---- Names and context ----
+
+  ;; Optimizer and training-span verbs.
+  (def- optim-names () -> (list str)
+    (list "CUDA_ADAMW_FUSED_STEP" "CUDA_CLIP_GRAD_NORM_FUSED" "CUDA_CROSS_ENTROPY_FWD_BWD"
+          "CUDA_SWIGLU_BWD" "CUDA_RMSNORM_RESIDUAL_BWD" "OPTIM_LIST_NEW" "OPTIM_LIST_ADD"
+          "OPTIM_LIST_WD" "OPTIM_PACK_LIST" "OPTIM_LIST_FREE" "OPTIM_STATE_NEW"
+          "OPTIM_STATE_READ" "OPTIM_STATE_DUMP" "OPTIM_STATE_RESTORE" "OPTIM_STATE_SET"
+          "OPTIM_MULTI_GRAD_NORM" "OPTIM_MULTI_ADAMW" "OPTIM_MULTI_SGD" "OPTIM_MULTI_ZERO"
+          "OPTIM_TRAIN_SPANS_NEW" "OPTIM_TRAIN_SPANS" "OPTIM_TRAIN_SPANS_PACK"
+          "OPTIM_TRAIN_SPANS_FREE" "OPTIM_TRAIN_SPAN_SUMSQ" "OPTIM_TRAIN_SPAN_ADAMW"
+          "OPTIM_TRAIN_SPLITK_REDUCE" "OPTIM_TRAIN_EMBED_BWD" "OPTIM_TRAIN_EMBED_SUMSQ"))
+
+  ;; Guarded optimizer verbs.
+  (def- guard-names () -> (list str)
+    (list "GRAD_FINITE_INIT" "GRAD_FINITE_CHECK" "ADAMW_STEP_GUARDED" "ROWWISE_ADAGRAD_GUARDED"
+          "GRAD_GUARD_STEP_ADVANCE" "GRAD_GUARD_SCALE_SET" "GRAD_FINITE_POLL_ASYNC"
+          "GRAD_FINITE_POLL_READ" "GRAD_FINITE_POLL_WAIT" "GRAD_FINITE_INFO"))
+
+  ;; Pretraining verbs in legacy id order.
+  (def- pt-names () -> (list str)
+    (list "PT_LT_GEMM" "PT_LN_BWD" "PT_NORM_EXPORT" "PT_NORM_DUMMY" "PT_SUMSQ" "PT_INIT"
+          "PT_ROPE_TABLE" "PT_COPY" "PT_NORM_BWD" "PT_XENT" "PT_AR_RANGE" "PT_RESOURCES"
+          "PT_PREPARE" "PT_STREAM_FORK" "PT_STREAM_USE" "PT_STREAM_JOIN" "PT_ROPE_GQA_FWD"
+          "PT_ROPE_GQA_BWD" "PT_EMB_HIST_PUSH" "PT_EMB_LAZY_CATCHUP" "PT_EMB_LAZY_STEP"
+          "PT_EMB_LAZY_FLUSH" "PT_EMB_HIST_STEPS"))
+
+  ;; Every verb this subsystem owns.
+  (def cuda-optim-verb-names () -> (list str)
+    (append (optim-names) (append (guard-names) (append (pt-names) (append (fsdp-names) (s/ckpt-verb-names))))))
+
+  ;; The two asynchronous FSDP collectives.
+  (def- fsdp-names () -> (list str) (list "FSDP_P2P_RS_ASYNC" "FSDP_P2P_AG_ASYNC"))
+
+  ;; Index of a name from one, or 0.
+  (def- name-id ((v str) (xs (list str)) (i i64)) -> i64
+    (cond ((null xs) 0) ((equal (car xs) v) i) (t (name-id v (cdr xs) (fx+ i 1)))))
+
+  ;; True when a name starts with a prefix.
+  (def- prefix? ((v str) (p str)) -> bool
+    (and (fx>= (len v) (len p)) (equal (sub v 0 (len p)) p)))
+
+  ;; One field of a record, or d when the record or the field is missing.
+  (def- getf ((m any) (k str) (d any)) -> any (if (null m) d (map-get-or m k d)))
+  ;; Optimizer state.
+  (def- ox ((st Rt)) -> any !ffi (c/rt-sub st "optim"))
+  ;; Stores optimizer state.
+  (def- ox! ((st Rt) (m any)) -> bool !ffi (c/rt-sub-set! st "optim" m))
+
+  ;; Loads the training-span module outside capture.
+  (def- ensure-train ((st Rt)) -> any !ffi
+    (c/ptx-load! st "train-opt" "ERR_INVALID_ARG"
+                 "OPTIM_TRAIN_* module not loaded yet: issue OPTIM_TRAIN_SPANS before CGRAPH_BEGIN"))
+
+  ;; Retires descriptors no live graph can replay into, and parks the rest.
+  ;; A descriptor captured by a graph keeps its storage until that graph dies.
+  ;; Graphs are named by slot, because a mask with bit 60 or above does not
+  ;; fit an i64.
+  (def- reap! ((st Rt)) -> bool !ffi
+    (let ((zs (keep-live st (getf (ox st) "zombies" nil) (c/rt-config st "live-graphs" nil) nil)))
+      (ox! st (put (ox st) "zombies" zs))))
+
+  ;; Frees dead zombies and keeps live ones.
+  (def- keep-live ((st Rt) (zs any) (live any) (acc any)) -> any !ffi
+    (if (null zs) (reverse acc)
+      (let ((z (car zs)))
+        (if (graph-live? (getf z "graphs" nil) live)
+          (keep-live st (cdr zs) live (cons z acc))
+          (progn (c/rt-dev-free! st (getf z "dev" 0)) (keep-live st (cdr zs) live acc))))))
+
+  ;; True when one of these graph slots is live.
+  (def- graph-live? ((gs any) (live any)) -> bool
+    (and (not (null gs)) (or (not (null (member (car gs) live))) (graph-live? (cdr gs) live))))
+
+  ;; Releases one descriptor, parking it when a graph still reads it.
+  (def- release-desc! ((st Rt) (dev i64) (graphs any)) -> bool !ffi
+    (cond
+      ((fx= dev 0) t)
+      ((graph-live? graphs (c/rt-config st "live-graphs" nil))
+       (ox! st (put (ox st) "zombies"
+                    (cons (map "dev" dev "graphs" graphs) (getf (ox st) "zombies" nil)))))
+      (t (c/rt-sync-all! st) (c/rt-dev-free! st dev))))
+
+  ;; Graph slots of a descriptor with the capturing one added.
+  (def- note-reader ((st Rt) (l any)) -> any !ffi
+    (let ((g (c/rt-capturing-gid st)) (gs (getf l "graphs" nil)))
+      (if (null (member g gs)) (put l "graphs" (cons g gs)) l)))
+
+  ;; ---- Optimizer lists ----
+
+  ;; Kind code for a list name.
+  (def- kind-of ((s str)) -> i64
+    (cond ((equal s "G") 1) ((equal s "ADAM") 2) ((equal s "AMP") 3)
+          ((equal s "SGD") 4) (t 0)))
+  ;; Tuple arity of a kind.
+  (def- arity-of ((k i64)) -> i64 (nth (fx- k 1) (list 1 4 5 3)))
+  ;; Gradient word inside a packed tensor entry.
+  (def- grad-word ((k i64)) -> i64 (nth (fx- k 1) (list 1 2 2 2)))
+
+  ;; Lowest free id in [1, cap).
+  (def- free-id ((m any) (i i64) (cap i64)) -> i64
+    (cond ((fx>= i cap) -1) ((null (map-get-or m i nil)) i) (t (free-id m (fx+ i 1) cap))))
+
+  ;; A list by token, or an error pair.
+  (def- get-list ((st Rt) (tok str)) -> any !ffi
+    (let* ((id (c/parse-int-range tok 1 255))
+           (l (if (null id) nil (map-get-or (getf (ox st) "lists" (map)) id nil))))
+      (if (null l) (c/err "ERR_INVALID_ARG" "invalid optimizer list id") (cons id l))))
+
+  ;; Stores a list.
+  (def- put-list! ((st Rt) (id i64) (l any)) -> bool !ffi
+    (ox! st (put (ox st) "lists" (put (getf (ox st) "lists" (map)) id l))))
+
+  ;; OPTIM_LIST_NEW.
+  (def- list-new ((st Rt) (a (list str))) -> any !ffi
+    (let* ((k (if (fx= (len a) 2) (kind-of (c/arg-str a 0)) 0)) (n (c/arg-int a 1)))
+      (if (or (fx= k 0) (null n) (< n 0) (> n 65536))
+        (c/err "ERR_PARSE" "OPTIM_LIST_NEW expects <G|ADAM|AMP|SGD> <n_tensors>")
+        (let ((id (free-id (getf (ox st) "lists" (map)) 1 256)))
+          (if (< id 0) (c/err "ERR_OOM" "too many optimizer lists")
+            (progn
+              (put-list! st id (map "kind" k "arity" (arity-of k) "n" n "tuples" nil "added" 0
+                                    "wd" (map) "packed" nil "desc" 0 "graphs" nil))
+              (c/ok (str id))))))))
+
+  ;; OPTIM_LIST_ADD. Handles must arrive as whole tuples. Tuples collect in
+  ;; reverse, so a long list fills in linear time.
+  (def- list-add ((st Rt) (a (list str))) -> any !ffi
+    (if (null a) (c/err "ERR_PARSE" "OPTIM_LIST_ADD expects <lid> <handles...>")
+      (let ((r (get-list st (car a))))
+        (if (c/err-p r) r
+          (let* ((l (cdr r)) (nh (fx- (len a) 1)) (ar (getf l "arity" 1)) (added (+ (getf l "added" 0) (/ nh ar))))
+            (if (or (not (fx= (mod nh ar) 0)) (> added (getf l "n" 0)))
+              (c/err "ERR_INVALID_ARG" "OPTIM_LIST_ADD handle count must be whole tuples within n_tensors")
+              (let ((ts (tuples-of st (cdr a) ar nil (getf l "tuples" nil))))
+                (if (eq ts 'bad) (c/err "ERR_INVALID_ARG" "OPTIM_LIST_ADD got an invalid handle")
+                  (progn (put-list! st (car r) (put (put l "tuples" ts) "added" added))
+                         (c/ok (str added)))))))))))
+
+  ;; Prepends the handle tuples of a token list to acc, or gives 'bad.
+  (def- tuples-of ((st Rt) (a (list str)) (ar i64) (cur any) (acc any)) -> any !ffi
+    (cond ((fx= (len cur) ar) (tuples-of st a ar nil (cons (reverse cur) acc)))
+          ((null a) acc)
+          (t (let ((h (c/arg-u64 a 0)))
+               (if (null (c/rt-tensor-get st h)) 'bad (tuples-of st (cdr a) ar (cons h cur) acc))))))
+
+  ;; OPTIM_LIST_WD, which must precede packing. No value at all is a valid
+  ;; empty update.
+  (def- list-wd ((st Rt) (a (list str))) -> any !ffi
+    (let ((start (c/arg-int a 1)))
+      (if (or (fx< (len a) 2) (null start))
+        (c/err "ERR_PARSE" "OPTIM_LIST_WD expects <lid> <start> <wd...>")
+        (let ((r (get-list st (c/arg-str a 0))))
+          (if (c/err-p r) r
+            (let* ((l (cdr r)) (nv (fx- (len a) 2)))
+              (cond ((getf l "packed" nil)
+                     (c/err "ERR_INVALID_ARG" "OPTIM_LIST_WD must precede OPTIM_PACK_LIST"))
+                    ((or (< start 0) (> (+ start nv) (getf l "n" 0)))
+                     (c/err "ERR_INVALID_ARG" "OPTIM_LIST_WD range out of bounds"))
+                    (t (let ((wd (wd-merge (getf l "wd" (map)) start (c/list-drop a 2))))
+                         (if (eq wd 'bad) (c/err "ERR_PARSE" "OPTIM_LIST_WD bad weight decay")
+                           (progn (put-list! st (car r) (put l "wd" wd)) (c/ok (str nv)))))))))))))
+
+  ;; Weight-decay overrides by tensor, or 'bad when a token is no finite
+  ;; number. A negative value restores the launch default.
+  (def- wd-merge ((wd any) (i i64) (a (list str))) -> any
+    (if (null a) wd
+      (let ((v (c/arg-fin a 0)))
+        (if (null v) 'bad (wd-merge (put wd i (if (f64< v 0.0) -1.0 v)) (fx+ i 1) (cdr a))))))
+
+  ;; Pointer of a state slot on its own backend.
+  (def- state-ptr ((s any)) -> i64
+    (if (c/tensorslot-is-cuda s) (c/tensorslot-dev-ptr s) (c/tensorslot-host-ptr s)))
+
+  ;; Gate of host I/O on a state: nil, or the error of rt_optim_state_io.
+  (def- state-gate ((st Rt)) -> any !ffi
+    (cond ((not (c/rt-is-cuda st)) nil)
+          ((c/rt-poisoned? st) (c/err "ERR_SESSION_POISONED" "session is poisoned"))
+          ((c/rt-capturing? st)
+           (c/err "ERR_INVALID_ARG" "optim state host I/O is not allowed during CUDA Graph capture"))
+          ((not (c/rt-sync! st)) (c/err "ERR_SESSION_POISONED" "CUDA sync before optim state I/O failed"))
+          (t nil)))
+
+  ;; Slots of every tuple, in list order.
+  (def- list-slots ((st Rt) (ts any) (acc any)) -> any !ffi
+    (if (null ts) acc (list-slots st (cdr ts) (cons (tuple-slots st (car ts) nil) acc))))
+
+  ;; Slots of one tuple.
+  (def- tuple-slots ((st Rt) (hs any) (acc any)) -> any !ffi
+    (if (null hs) (reverse acc) (tuple-slots st (cdr hs) (cons (c/rt-tensor-get st (car hs)) acc))))
+
+  ;; Validates every tuple, so the first bad member names itself. Returns an
+  ;; error, or (list grad-dtype total). rs collects the device byte ranges.
+  (def- validate-list ((k i64) (tss any) (ti i64) (gdt i64) (total i64) (rs any)) -> any
+    (if (null tss)
+      (if (shared? (c/merge-sort rs (lambda (r) (car r))) -1 0)
+        (c/err "ERR_INVALID_ARG" "optim list repeats or overlaps a buffer (all tuple members must be distinct)")
+        (list (cond ((fx= k 3) 8) ((fx= k 1) gdt) (t 0)) total))
+      (let* ((e (validate-tuple k (car tss) ti 0 gdt -1)) (n (if (c/err-p e) 0 (cadr e))))
+        (cond ((c/err-p e) e)
+              ((fx= (c/sat+ total n) (c/I64-MAX)) (c/err "ERR_INVALID_ARG" "optim list total numel overflow"))
+              (t (validate-list k (cdr tss) (fx+ ti 1) (car e) (+ total n) (add-ranges (car tss) rs)))))))
+
+  ;; Byte ranges (pointer . bytes) of one tuple.
+  (def- add-ranges ((ss any) (acc any)) -> any
+    (if (null ss) acc
+      (let ((s (car ss)))
+        (add-ranges (cdr ss)
+          (cons (cons (c/tensorslot-dev-ptr s) (c/sat* (c/tensorslot-numel s) (c/dtype-size (c/tensorslot-dtype s)))) acc)))))
+
+  ;; True when two ranges of a sorted list start at one pointer or share a
+  ;; byte. prev is the last start, and end the highest end so far.
+  (def- shared? ((rs any) (prev i64) (end i64)) -> bool
+    (if (null rs) nil
+      (let* ((p (car (car rs))) (n (cdr (car rs))) (e (c/sat+ p n)))
+        (cond ((or (fx= p prev) (and (> n 0) (< p end))) t)
+              (t (shared? (cdr rs) p (if (> e end) e end)))))))
+
+  ;; Device pointers of one tuple.
+  (def- add-ptrs ((ss any) (acc any)) -> any
+    (if (null ss) acc (add-ptrs (cdr ss) (cons (c/tensorslot-dev-ptr (car ss)) acc))))
+
+  ;; One tuple: live CUDA slots, expected dtypes, one numel.
+  (def- validate-tuple ((k i64) (ss any) (ti i64) (j i64) (gdt i64) (numel i64)) -> any
+    (if (null ss) (list gdt numel)
+      (let* ((s (car ss)) (dt (if (null s) 0 (c/tensorslot-dtype s)))
+             (who (cat "optim list tensor " (str ti) " member " (str j))))
+        (cond
+          ((or (null s) (not (c/tensorslot-is-cuda s)) (fx= (c/tensorslot-dev-ptr s) 0) (< (c/tensorslot-numel s) 0))
+           (c/err "ERR_INVALID_ARG" (cat who " is not a live CUDA slot")))
+          ((and (fx= k 1) (not (or (fx= dt 0) (fx= dt 8))))
+           (c/err "ERR_INVALID_ARG" (cat "optim G list tensor " (str ti) " must be f32 or bf16")))
+          ((and (fx= k 1) (> ti 0) (not (fx= dt gdt)))
+           (c/err "ERR_INVALID_ARG" (cat "optim G list mixes f32 and bf16 grads (tensor " (str ti) ")")))
+          ((and (not (fx= k 1)) (not (fx= dt (if (and (fx= k 3) (or (fx= j 1) (fx= j 4))) 8 0))))
+           (c/err "ERR_INVALID_ARG" (cat who " has the wrong dtype")))
+          ((and (>= numel 0) (not (fx= (c/tensorslot-numel s) numel)))
+           (c/err "ERR_INVALID_ARG" (cat "optim list tensor " (str ti) " members disagree on numel")))
+          (t (validate-tuple k (cdr ss) ti (fx+ j 1) (if (and (fx= k 1) (fx= ti 0)) dt gdt)
+                             (c/tensorslot-numel s)))))))
+
+  ;; Descriptor geometry, or an error. An empty list still gets one dummy CTA.
+  ;; req is an unsigned wire value and can be a BigInt.
+  (def- desc-plan ((n i64) (tss any) (req any)) -> any
+    (let ((chunk (if (= req 0) 8192 req)))
+      (if (or (< chunk 1024) (> chunk 16777216) (not (= (mod chunk 1024) 0)))
+        (c/err "ERR_INVALID_ARG" "optim chunk must be a multiple of 1024 in [1024, 2^24]")
+        (let* ((blocks (block-counts tss chunk nil)) (nblk0 (sum-list blocks 0))
+               (nblk (if (fx= nblk0 0) 1 nblk0)) (blk-off (* (+ 8 (* (+ n 1) 8)) 8))
+               (part-off (c/sat+ blk-off (c/sat* nblk 8))) (bytes (c/sat+ part-off (c/sat* nblk 8))))
+          (cond ((c/any? blocks (lambda (b) (> b 4294967295)))
+                 (c/err "ERR_INVALID_ARG" "optim tensor has too many chunks"))
+                ((> nblk 2147483647)
+                 (c/err "ERR_INVALID_ARG" "optim list needs more than 2^31-1 CTAs; raise the chunk"))
+                ((> bytes 68719476736) (c/err "ERR_INVALID_ARG" "optim descriptor too large"))
+                (t (map "chunk" chunk "nblk" nblk "blk-off" blk-off "part-off" part-off
+                        "bytes" bytes "dummy" (fx= nblk0 0) "blocks" blocks)))))))
+
+  ;; Chunks per tensor.
+  (def- block-counts ((tss any) (chunk i64) (acc any)) -> any
+    (if (null tss) (reverse acc)
+      (block-counts (cdr tss) chunk (cons (c/ceil-div (c/tensorslot-numel (car (car tss))) chunk) acc))))
+
+  ;; Saturating sum of sizes.
+  (def- sum-list ((xs any) (acc i64)) -> i64 (if (null xs) acc (sum-list (cdr xs) (c/sat+ acc (car xs)))))
+
+  ;; Packed descriptor bytes: header, tensor entries with a dummy, blocks.
+  (def- desc-bytes ((k i64) (n i64) (wd any) (tss any) (p any)) -> str
+    (cat (words-bytes (list (+ 1330664525 (* k 4294967296)) n (getf p "nblk" 0) (getf p "chunk" 0)
+                            8 64 (getf p "blk-off" 0) 0))
+         (string-join (entries tss wd 0 nil) "")
+         (words-bytes (list 0 0 0 0 0 0 (f64->bits -1.0) 0))
+         (if (getf p "dummy" nil) (bytes-u64 (* n 4294967296))
+           (string-join (blocks-words (getf p "blocks" nil) 0 nil) ""))))
+
+  ;; U64 words as bytes.
+  (def- words-bytes ((ws any)) -> str (string-join (words-go ws nil) ""))
+
+  ;; Eight bytes per word.
+  (def- words-go ((ws any) (acc any)) -> any
+    (if (null ws) (reverse acc) (words-go (cdr ws) (cons (bytes-u64 (car ws)) acc))))
+
+  ;; Tensor entries: numel, five member pointers, weight decay, padding.
+  (def- entries ((tss any) (wd any) (ti i64) (acc any)) -> any
+    (if (null tss) (reverse acc)
+      (let ((ss (car tss)))
+        (entries (cdr tss) wd (fx+ ti 1)
+                 (cons (cat (bytes-u64 (c/tensorslot-numel (car ss)))
+                            (words-bytes (reverse (add-ptrs ss nil))) (c/bytes-zeros (* 8 (- 5 (len ss))))
+                            (bytes-u64 (f64->bits (map-get-or wd ti -1.0))) (bytes-u64 0)) acc)))))
+
+  ;; Block table words in reverse order of tensors, index high and chunk low.
+  (def- blocks-words ((bs any) (ti i64) (acc any)) -> any
+    (if (null bs) (reverse acc) (blocks-words (cdr bs) (fx+ ti 1) (chunk-words ti (car bs) 0 acc))))
+
+  ;; Chunk words of one tensor.
+  (def- chunk-words ((ti i64) (n i64) (i i64) (acc any)) -> any
+    (if (fx>= i n) acc (chunk-words ti n (fx+ i 1) (cons (bytes-u64 (+ (* ti 4294967296) i)) acc))))
+
+  ;; OPTIM_PACK_LIST.
+  (def- pack-list ((st Rt) (a (list str))) -> any !ffi
+    (let ((chunk (if (fx= (len a) 2) (c/arg-u64 a 1) 0)))
+      (if (or (fx< (len a) 1) (fx> (len a) 2) (null chunk))
+        (c/err "ERR_PARSE" "OPTIM_PACK_LIST expects <lid> [chunk]")
+        (let ((r (get-list st (c/arg-str a 0))))
+          (cond ((c/err-p r) r)
+                ((c/rt-capturing? st)
+                 (c/err "ERR_INVALID_ARG" "OPTIM_PACK_LIST is not allowed during CUDA Graph capture"))
+                (t (reap! st) (pack-go st (car r) (cdr r) chunk)))))))
+
+  ;; Validates, uploads and publishes a descriptor.
+  (def- pack-go ((st Rt) (id i64) (l any) (chunk any)) -> any !ffi
+    (let ((added (getf l "added" 0)) (n (getf l "n" 0)) (k (getf l "kind" 0)))
+      (if (not (fx= added n))
+        (c/err "ERR_INVALID_ARG" (cat "optim list has " (str added) " of " (str n) " tensors"))
+        (let* ((tss (list-slots st (getf l "tuples" nil) nil)) (v (validate-list k tss 0 0 0 nil))
+               (p (if (c/err-p v) v (desc-plan n tss chunk))))
+          (if (c/err-p p) p
+            (progn (release-desc! st (getf l "desc" 0) (getf l "graphs" nil))
+                   (put-list! st id (put (put (put l "packed" nil) "desc" 0) "graphs" nil))
+                   (pack-upload st id l (desc-bytes k n (getf l "wd" (map)) tss p) v p)))))))
+
+  ;; Descriptor upload and reply. The partials behind the block table stay
+  ;; unwritten, because the kernel fills them.
+  (def- pack-upload ((st Rt) (id i64) (l any) (bs str) (v any) (p any)) -> any !ffi
+    (let ((dev (c/rt-dev-alloc! st (getf p "bytes" 0))))
+      (cond
+        ((fx= dev 0) (c/err "ERR_OOM" "optim descriptor device allocation failed"))
+        ((not (and (c/rt-sync! st) (c/mem-write! st dev bs)))
+         (c/rt-dev-free! st dev) (c/err "ERR_CUDA" "optim descriptor upload failed"))
+        (t (put-list! st id
+             (put (put (put (put (put (put (put (put l "packed" t) "desc" dev)
+               "blk-off" (getf p "blk-off" 0)) "part-off" (getf p "part-off" 0)) "graphs" nil)
+               "chunk" (getf p "chunk" 0)) "nblk" (getf p "nblk" 0)) "grad-dt" (car v)))
+           (c/ok (cat (str (getf p "nblk" 0)) " " (str (cadr v)) " " (str (getf p "chunk" 0))
+                      " " (str (getf p "bytes" 0))))))))
+
+  ;; Every baked tensor must still be live at launch.
+  (def- check-live ((st Rt) (l any)) -> any !ffi
+    (if (or (not (getf l "packed" nil)) (fx= (getf l "desc" 0) 0))
+      (c/err "ERR_INVALID_ARG" "optim list is not packed (OPTIM_PACK_LIST)")
+      (live-go st (getf l "tuples" nil) (fx- (getf l "added" 0) 1) nil)))
+
+  ;; Walks the reversed tuples. The lowest freed tensor is the last one found.
+  (def- live-go ((st Rt) (ts any) (ti i64) (bad any)) -> any !ffi
+    (if (null ts) bad
+      (let ((j (freed-member st (car ts) 0)))
+        (live-go st (cdr ts) (fx- ti 1)
+                 (if (fx< j 0) bad
+                   (c/err "ERR_INVALID_ARG" (cat "optim list tensor " (str ti) " member "
+                                                 (str j) " was freed; repack the list")))))))
+
+  ;; First freed member of a tuple, or -1.
+  (def- freed-member ((st Rt) (hs any) (j i64)) -> i64 !ffi
+    (if (null hs) -1
+      (let ((s (c/rt-tensor-get st (car hs))))
+        (if (or (null s) (not (c/tensorslot-is-cuda s))) j (freed-member st (cdr hs) (fx+ j 1))))))
+
+  ;; ---- Resident optimizer state ----
+
+  ;; Downloads a state image as (ok . bytes).
+  (def- state-image ((st Rt) (s any)) -> any !ffi
+    (let ((e (state-gate st)))
+      (if e e
+        (let ((img (c/mem-read st (state-ptr s) 256)))
+          (if (c/rt-poisoned? st) (c/err "ERR_CUDA" "optim state download failed") (c/ok img))))))
+
+  ;; Uploads a state image. Returns nil or an error.
+  (def- state-upload! ((st Rt) (s any) (img str)) -> any !ffi
+    (let ((e (state-gate st)))
+      (cond (e e) ((c/mem-write! st (state-ptr s) img) nil)
+            (t (c/err "ERR_CUDA" "optim state upload failed")))))
+
+  ;; A registered CUDA state, or a writable CPU f32[64] slot.
+  (def- state-slot ((st Rt) (tok str) (writable bool)) -> any !ffi
+    (let* ((h (c/parse-u64 tok)) (s (c/rt-tensor-any st h)) (m (if (null s) (map) (c/rt-tensor-meta st h)))
+           (small (or (null s) (not (fx= (c/tensorslot-dtype s) 0)) (< (c/tensorslot-numel s) 64)))
+           (reg (if (null s) nil (map-get-or (getf (ox st) "states" (map)) h nil))))
+      (cond ((c/rt-is-cuda st)
+             (if (or small (null reg) (not (c/tensorslot-is-cuda s)))
+               (c/err "ERR_INVALID_ARG" "optim state must be a CUDA f32 slot from OPTIM_STATE_NEW")
+               (list h s reg)))
+            ((null h) (c/err "ERR_INVALID_ARG" "bad CPU optim state handle"))
+            ((or small (c/tensorslot-is-cuda s) (fx= (c/tensorslot-host-ptr s) 0)
+                 (c/on? (getf m "mmap" nil)) (and writable (c/on? (getf m "readonly" nil))))
+             (c/err "ERR_INVALID_ARG" "CPU optim state must be a writable f32[64] slot"))
+            (t (list h s nil)))))
+
+  ;; GradScaler scale that narrows to a normal f32 with a finite reciprocal.
+  ;; The limits are the exact ties below FLT_MIN and above FLT_MAX.
+  (def- scale-ok? ((x f64)) -> bool
+    (and (not (f64< x (bits->f64 4039728865214464000))) (f64< x (bits->f64 5183643170835005440))))
+
+  ;; OPTIM_STATE_NEW.
+  (def- state-new ((st Rt) (a (list str))) -> any !ffi
+    (let* ((scale (c/arg-f64 a 0)) (growth (c/arg-f64 a 1)) (backoff (c/arg-f64 a 2))
+           (interval (c/arg-int a 3)) (cuda (c/rt-is-cuda st)))
+      (cond ((or (not (fx= (len a) 4)) (null scale) (null growth) (null backoff) (null interval))
+             (c/err "ERR_PARSE"
+                    "OPTIM_STATE_NEW expects <init_scale> <growth_factor> <backoff_factor> <growth_interval>"))
+            ((or (not (scale-ok? scale)) (not (c/f64-gt1? growth))
+                 (not (and (f64> backoff 0.0) (f64< backoff 1.0))) (<= interval 0))
+             (c/err "ERR_INVALID_ARG" "bad GradScaler parameters"))
+            ((and cuda (c/rt-capturing? st))
+             (c/err "ERR_INVALID_ARG" "OPTIM_STATE_NEW is not allowed during CUDA Graph capture"))
+            (t (let ((regs (live-regs st (getf (ox st) "states" (map)))))
+                 (if (and cuda (fx>= (len (map-keys regs)) 64))
+                   (c/err "ERR_OOM" "too many live optimizer states")
+                   (progn (ox! st (put (ox st) "states" regs))
+                          (state-new-go st scale growth backoff interval))))))))
+
+  ;; State registers whose slot is still live.
+  (def- live-regs ((st Rt) (m any)) -> any !ffi (live-regs-go st m (map-keys m)))
+
+  ;; Drops the register of each freed slot.
+  (def- live-regs-go ((st Rt) (m any) (ks any)) -> any !ffi
+    (cond ((null ks) m)
+          ((null (c/rt-tensor-any st (car ks))) (live-regs-go st (del m (car ks)) (cdr ks)))
+          (t (live-regs-go st m (cdr ks)))))
+
+  ;; Allocates and registers the resident image.
+  (def- state-new-go ((st Rt) (scale f64) (growth f64) (backoff f64) (interval i64)) -> any !ffi
+    (let ((r (c/rt-tensor-alloc! st 0 64 (c/rt-is-cuda st))))
+      (if (c/err-p r) (c/err "ERR_OOM" (cat "optim state alloc failed: " (c/rterr-msg (c/value r))))
+        (let* ((h (c/value r))
+               (img (cat (c/bytes-zeros 24) (c/f32-bytes 1.0) (bytes-u32 0) (bytes-u64 (f64->bits 1.0))
+                         (bytes-u64 (f64->bits 1.0)) (bytes-u32 0) (c/f32-bytes scale) (bytes-u32 0)
+                         (bytes-u32 interval) (bytes-u64 (f64->bits growth)) (bytes-u64 0)
+                         (bytes-u64 (f64->bits backoff)) (c/bytes-zeros 168)))
+               (e (state-upload! st (c/rt-tensor-any st h) img)))
+          (if e (progn (c/rt-tensor-free! st h) e)
+            (progn
+              (c/rt-tensor-meta-set! st h (map "optim-state" t))
+              (if (c/rt-is-cuda st)
+                (put-reg! st h (map "h" h "norm-round" 0 "adv-round" 0 "step-ub" 0
+                                    "norm-pending" nil "step-exact" t)))
+              (c/ok (str h))))))))
+
+  ;; Stores one state register.
+  (def- put-reg! ((st Rt) (h i64) (reg any)) -> bool !ffi
+    (ox! st (put (ox st) "states" (put (getf (ox st) "states" (map)) h reg))))
+
+  ;; OPTIM_STATE_READ and OPTIM_STATE_DUMP.
+  (def- state-read ((st Rt) (a (list str)) (dump bool)) -> any !ffi
+    (if (not (fx= (len a) 1))
+      (c/err "ERR_PARSE" (if dump "OPTIM_STATE_DUMP expects <state>" "OPTIM_STATE_READ expects <state>"))
+      (let* ((r (state-slot st (c/arg-str a 0) nil)) (d (if (c/err-p r) r (state-image st (cadr r)))))
+        (if (c/err-p d) d
+          (let ((img (c/value d)) (reg (nth 2 r)))
+            (if (not (or (null reg) (getf reg "step-exact" t)))
+              (put-reg! st (car r) (put (put reg "step-ub" (s/decode-step (c/get-u32 img 48))) "step-exact" t)))
+            (c/ok (if dump (dump-image st img reg) (read-image img))))))))
+
+  ;; Read payload, with NaN signs stripped.
+  (def- read-image ((img str)) -> str
+    (cat (c/fmt-g9 (c/f32-at img 16)) " " (c/fmt-g9 (c/f32-at img 20)) " "
+         (c/fmt-g9 (c/f32-at img 24)) " " (c/fmt-g9 (c/f32-at img 48)) " "
+         (c/fmt-g9 (c/f32-at img 52)) " " (str (c/get-u32 img 56)) " "
+         (str (c/get-u32 img 76)) " " (c/fmt-g9 (c/f32-at img 72))))
+
+  ;; All seventeen dump fields, hex for bit patterns and decimal for counts.
+  (def- dump-image ((st Rt) (img str) (reg any)) -> str !ffi
+    (let ((nf (cond ((not (c/rt-is-cuda st)) (fxand (c/u8-at img 96) 3))
+                    ((getf reg "norm-pending" nil) 1)
+                    ((> (getf reg "norm-round" 0) (getf reg "adv-round" 0)) 2)
+                    (t 0))))
+      (string-join (list (c/hex-str (c/get-u32 img 48) 8) (c/hex-str (c/get-u64 img 32) 16)
+                         (c/hex-str (c/get-u64 img 40) 16) (c/hex-str (c/get-u32 img 52) 8)
+                         (c/hex-str (c/get-u64 img 88) 16) (str (c/get-u32 img 56))
+                         (str (c/get-u32 img 60)) (c/hex-str (c/get-u64 img 64) 16)
+                         (c/hex-str (c/get-u64 img 80) 16) (str (c/get-u32 img 76))
+                         (c/hex-str (c/get-u32 img 72) 8) (c/hex-str (c/get-u32 img 16) 8)
+                         (if (fx= (fxand (c/get-u32 img 20) 2147483647) 0) "0" "1")
+                         (c/hex-str (c/get-u32 img 24) 8) (c/hex-str (c/get-u64 img 0) 16)
+                         (if (fx= (c/get-u32 img 8) 0) "0" "1") (str nf)) " ")))
+
+  ;; OPTIM_STATE_RESTORE for every historical field count.
+  (def- state-restore ((st Rt) (a (list str))) -> any !ffi
+    (let* ((n (fx+ (len a) 3)) (fs (if (fx> (len a) 1) (restore-fields (cdr a) (restore-kinds n) nil) nil)))
+      (if (or (null fs) (not (restore-ranges? fs n)))
+        (c/err "ERR_PARSE" "OPTIM_STATE_RESTORE expects <state> and 10..17 OPTIM_STATE_DUMP fields")
+        (let ((r (state-slot st (c/arg-str a 0) t)))
+          (if (c/err-p r) r (restore-go st r (append fs (restore-pad n)) n))))))
+
+  ;; Field kinds by token count: d decimal, w hex u32, q hex u64. Nil for a
+  ;; count that no version wrote.
+  (def- restore-kinds ((n i64)) -> any
+    (let ((base '(w q q w q d d q q d)))
+      (cond ((fx= n 14) base) ((fx= n 17) (append base '(w d w)))
+            ((fx= n 18) (append base '(w w d w))) ((fx= n 20) (append base '(w w d w q d)))
+            ((fx= n 21) (append base '(w w d w q d d))) (t nil))))
+
+  ;; Parses fields by kind, or nil when one is malformed or missing.
+  (def- restore-fields ((a (list str)) (ks any) (acc any)) -> any
+    (cond ((null ks) (if (null a) (reverse acc) nil))
+          ((null a) nil)
+          (t (let ((v (cond ((eq (car ks) 'd) (c/parse-u64 (car a)))
+                            ((eq (car ks) 'w) (c/parse-hex (car a) 32)) (t (c/parse-hex (car a) 64)))))
+               (if (null v) nil (restore-fields (cdr a) (cdr ks) (cons v acc)))))))
+
+  ;; Counters fit u32, the growth interval is positive, and flags are flags.
+  (def- restore-ranges? ((fs any) (n i64)) -> bool
+    (and (<= (nth 5 fs) 4294967295) (> (nth 6 fs) 0) (<= (nth 6 fs) 4294967295) (<= (nth 9 fs) 4294967295)
+         (or (not (fx= n 17)) (<= (nth 11 fs) 1)) (or (fx< n 18) (<= (nth 12 fs) 1))
+         (or (fx< n 20) (<= (nth 15 fs) 1)) (or (fx< n 21) (<= (nth 16 fs) 2))))
+
+  ;; Defaults of the fields a shorter dump leaves out.
+  (def- restore-pad ((n i64)) -> any
+    (cond ((fx= n 14) (list 0 0 0 1065353216 0 0 0)) ((fx= n 18) (list 0 0 0)) ((fx= n 20) (list 0)) (t nil)))
+
+  ;; Validates and publishes a restored image.
+  (def- restore-go ((st Rt) (r any) (fs0 any) (n i64)) -> any !ffi
+    (let* ((fs (if (fx= n 17) (append (c/list-take fs0 11) (list 0 (nth 11 fs0) (nth 12 fs0) 0 0 0)) fs0))
+           (fi (nth 12 fs)) (as (nth 14 fs)) (ai (nth 15 fs))
+           (tn (cond ((fx>= n 18) (nth 11 fs)) ((= fi 1) 2139095040)
+                     (t (f64->f32-bits (f64sqrt (f32-bits->f64 (nth 10 fs)))))))
+           (nf (cond ((fx= n 21) (nth 16 fs))
+                     ((or (= ai 1) (not (or (= as 0) (= as 9223372036854775808)))) 1) (t 0)))
+           (img (cat (bytes-u64 as) (bytes-u32 ai) (bytes-u32 0) (bytes-u32 tn)
+                     (c/f32-bytes (if (= fi 0) 0.0 1.0)) (bytes-u32 (nth 13 fs)) (bytes-u32 0)
+                     (bytes-u64 (nth 1 fs)) (bytes-u64 (nth 2 fs)) (bytes-u32 (car fs)) (bytes-u32 (nth 3 fs))
+                     (bytes-u32 (nth 5 fs)) (bytes-u32 (nth 6 fs)) (bytes-u64 (nth 7 fs))
+                     (bytes-u32 (nth 10 fs)) (bytes-u32 (nth 9 fs)) (bytes-u64 (nth 8 fs))
+                     (bytes-u64 (nth 4 fs)) (c/bytes-u8 nf) (c/bytes-zeros 159))))
+      (if (not (restore-ok? img fi ai))
+        (c/err "ERR_INVALID_ARG" "OPTIM_STATE_RESTORE invalid field values")
+        (let ((e (state-upload! st (cadr r) img)))
+          (if e e
+            (progn (if (not (null (nth 2 r))) (publish! st (car r) (nth 2 r) (+ 2 nf) (c/get-u32 img 48)))
+                   (c/ok "")))))))
+
+  ;; The eleven restored-image invariants. A step of exactly 2^24 is valid.
+  (def- restore-ok? ((img str) (fi i64) (ai i64)) -> bool
+    (let ((step (c/get-u32 img 48)))
+      (and (or (< (s/decode-step step) 16777216) (fx= step 1266679808))
+           (closed-01? (bits->f64 (c/get-u64 img 32))) (closed-01? (bits->f64 (c/get-u64 img 40)))
+           (scale-ok? (c/f32-at img 52)) (c/f64-nonneg? (bits->f64 (c/get-u64 img 88)))
+           (c/f64-gt1? (bits->f64 (c/get-u64 img 64)))
+           (let ((b (bits->f64 (c/get-u64 img 80)))) (and (f64> b 0.0) (f64< b 1.0)))
+           (or (fx= ai 1) (nonneg-or-inf? (bits->f64 (c/get-u64 img 0))))
+           (or (fx= fi 1)
+               (and (c/f64-nonneg? (c/f32-at img 24))
+                    (nonneg-or-inf? (c/f32-at img 72)) (nonneg-or-inf? (c/f32-at img 16)))))))
+
+  ;; In [0, 1].
+  (def- closed-01? ((x f64)) -> bool (and (not (f64< x 0.0)) (not (f64> x 1.0)) (c/f64-finite? x)))
+  ;; Not NaN and not negative.
+  (def- nonneg-or-inf? ((x f64)) -> bool (and (f64= x x) (not (f64< x 0.0))))
+
+  ;; Publishes SET (mode 1) or RESTORE (2 plus the norm status) bookkeeping
+  ;; after the upload.
+  (def- publish! ((st Rt) (h i64) (reg any) (mode i64) (step-bits i64)) -> bool !ffi
+    (let ((r (put (put (put reg "norm-pending" (fx= mode 3)) "step-ub" (s/decode-step step-bits))
+                  "step-exact" t)))
+      (put-reg! st h (if (fx= mode 1)
+                       (put r "adv-round" (getf r "norm-round" 0))
+                       (put r "norm-round" (+ (getf r "adv-round" 0) (if (fx= mode 4) 1 0)))))))
+
+  ;; OPTIM_STATE_SET for lr, scale, or an exact step with bias powers.
+  (def- state-set ((st Rt) (a (list str))) -> any !ffi
+    (if (and (fx= (len a) 5) (equal (c/arg-str a 1) "step")) (state-set-step st a)
+      (let ((v (c/arg-fin a 2)) (f (c/arg-str a 1)))
+        (if (or (not (fx= (len a) 3)) (null v))
+          (c/err "ERR_PARSE" "OPTIM_STATE_SET expects <state> <lr|scale> <value> or step <N> <b1> <b2>")
+          (let* ((r (state-slot st (c/arg-str a 0) t)) (d (if (c/err-p r) r (state-image st (cadr r)))))
+            (if (c/err-p d) d
+              (let ((next (cond ((and (equal f "lr") (not (f64< v 0.0)))
+                                 (c/put-u64 (c/value d) 88 (f64->bits v)))
+                                ((and (equal f "scale") (scale-ok? v)) (c/put-f32 (c/value d) 52 v))
+                                (t nil))))
+                (if (null next)
+                  (c/err "ERR_INVALID_ARG" "OPTIM_STATE_SET field must be lr (>= 0), scale (> 0), or step")
+                  (let ((e (state-upload! st (cadr r) next))) (if e e (c/ok "")))))))))))
+
+  ;; Exact step set, which also closes the current norm round.
+  (def- state-set-step ((st Rt) (a (list str))) -> any !ffi
+    (let* ((n (c/arg-u64 a 2)) (b1 (c/arg-f64 a 3)) (b2 (c/arg-f64 a 4)))
+      (if (or (null n) (> n 16777215) (null b1) (null b2)
+              (not (c/f64-in-01? b1)) (not (c/f64-in-01? b2)))
+        (c/err "ERR_INVALID_ARG" "OPTIM_STATE_SET step expects <N in 0..2^24-1> <beta1> <beta2>")
+        (let* ((r (state-slot st (c/arg-str a 0) t)) (d (if (c/err-p r) r (state-image st (cadr r)))))
+          (if (c/err-p d) d
+            (let* ((img (c/value d))
+                   (powers (cat (bytes-u32 0) (bytes-u64 (f64->bits (beta-pow b1 n)))
+                                (bytes-u64 (f64->bits (beta-pow b2 n))) (c/f32-bytes (f64 n))))
+                   (next (c/splice (c/splice (c/splice img 0 (c/bytes-zeros 16)) 28 powers) 96 (c/bytes-u8 0)))
+                   (e (state-upload! st (cadr r) next)))
+              (if e e (progn (if (not (null (nth 2 r))) (publish! st (car r) (nth 2 r) 1 (c/get-u32 next 48)))
+                             (c/ok "")))))))))
+
+  ;; beta^n with an exact 1 at step 0.
+  (def- beta-pow ((b f64) (n i64)) -> f64 (if (fx= n 0) 1.0 (mp/pow b (f64 n))))
+
+  ;; Capture entries of the graph being recorded.
+  (def- cg-map ((st Rt)) -> any !ffi
+    (map-get-or (getf (ox st) "cg" (map)) (c/rt-graph-gid st) (map)))
+
+  ;; True when a graph already tracks four other states, its ABI limit.
+  (def- cg-full? ((st Rt) (h i64)) -> bool !ffi
+    (let ((cg (cg-map st))) (and (not (has cg h)) (fx>= (len (map-keys cg)) 4))))
+
+  ;; Capture entry for a state, or a fresh one. Bits of nf: 1 pending, 2
+  ;; fresh norm, 4 needs an eager norm, 8 round touched, 16 needs partials.
+  (def- cg-entry ((st Rt) (h i64)) -> any !ffi
+    (map-get-or (cg-map st) h (map "nf" 0 "adv" 0 "req" 0 "skip" nil)))
+
+  ;; Stores a capture entry.
+  (def- cg-put! ((st Rt) (h i64) (e any)) -> bool !ffi
+    (ox! st (put (ox st) "cg" (put (getf (ox st) "cg" (map)) (c/rt-graph-gid st) (put (cg-map st) h e)))))
+
+  ;; Forgets the bookkeeping of a graph slot. The runtime calls it when a
+  ;; capture begins, because CUDA Graph slots are reused.
+  (def cuda-optim-cgraph-begin! ((st Rt) (gid i64)) -> bool !ffi
+    (ox! st (put (ox st) "cg" (del (getf (ox st) "cg" (map)) gid)))
+    (pt! st (put (pt st) "emb-cg" (del (getf (pt st) "emb-cg" (map)) gid))))
+
+  ;; Round errors in legacy wording.
+  (def- round-err ((rc i64)) -> any
+    (cond ((fx= rc 0) nil)
+          ((fx= rc -4) (c/err "ERR_CAPTURE" "raw CGRAPH supports at most 4 optimizer states"))
+          ((fx= rc -2) (c/err "ERR_INVALID_ARG" "GRAD_NORM partials (NO_FINALIZE) are not finalized"))
+          ((fx= rc -3) (c/err "ERR_INVALID_ARG" "no fresh GRAD_NORM since this state last advanced"))
+          (t (c/err "ERR_INVALID_ARG"
+                    "USE_SCALER / SCALER_UPDATE require USE_NORM (GRAD_NORM provides found_inf)"))))
+
+  ;; Eager step-order check.
+  (def- check-round ((reg any) (flags i64)) -> i64
+    (cond ((and (not (fx= (fxand flags 18) 0)) (fx= (fxand flags 1) 0)) -1)
+          ((fx= (fxand flags 1) 0) 0)
+          ((getf reg "norm-pending" nil) -2)
+          ((fx= (getf reg "norm-round" 0) (getf reg "adv-round" 0)) -3)
+          (t 0)))
+
+  ;; Capture-aware step-order check.
+  (def- step-check ((st Rt) (reg any) (flags i64)) -> i64 !ffi
+    (let* ((tracked (> (c/rt-graph-gid st) 0)) (h (getf reg "h" 0))
+           (nf (if tracked (getf (cg-entry st h) "nf" 0) 0)))
+      (cond ((and (not (fx= (fxand flags 18) 0)) (fx= (fxand flags 1) 0)) -1)
+            ((and tracked (cg-full? st h)) -4)
+            ((fx= (fxand flags 1) 0) 0)
+            ((not (fx= (fxand nf 1) 0)) -2)
+            ((not (fx= (fxand nf 2) 0)) 0)
+            ((not (fx= (fxand nf 8) 0)) -3)
+            (t (check-round reg flags)))))
+
+  ;; Records a launched optimizer step in capture or eager bookkeeping. A
+  ;; step that honours found_inf may be skipped on the device, so its count is
+  ;; an upper bound until the state is read again.
+  (def- note-step! ((st Rt) (reg any) (flags i64)) -> bool !ffi
+    (let ((norm (not (fx= (fxand flags 1) 0))) (adv? (fx= (fxand flags 64) 0)) (h (getf reg "h" 0)))
+      (cond ((> (c/rt-graph-gid st) 0)
+             (let* ((e (cg-entry st h)) (adv (getf e "adv" 0)) (nf (getf e "nf" 0)) (next (c/sat+ adv 1)))
+               (cg-put! st h
+                 (map "adv" (if adv? next adv) "req" (if (> next (getf e "req" 0)) next (getf e "req" 0))
+                      "skip" (or norm (getf e "skip" nil))
+                      "nf" (cond ((not norm) nf)
+                                 ((fx= (fxand nf 2) 0) (fxor (fxor nf 4) (if adv? 8 0)))
+                                 (adv? (fxor (fxand nf 253) 8)) (t nf))))))
+            ((or (c/rt-capturing? st) (not adv?)) t)
+            (t (let ((r (put reg "step-ub" (+ (getf reg "step-ub" 0) 1))))
+                 (put-reg! st h (if norm (put (put r "adv-round" (getf reg "norm-round" 0)) "step-exact" nil) r)))))))
+
+  ;; Records a grad norm. Untracked capture never mutates eager state.
+  (def- note-gnorm! ((st Rt) (reg any) (flags i64)) -> bool !ffi
+    (let ((h (getf reg "h" 0)) (partial (not (fx= (fxand flags 2) 0))))
+      (cond ((> (c/rt-graph-gid st) 0)
+             (let ((e (cg-entry st h)))
+               (cg-put! st h (put e "nf" (fxor (fxand (getf e "nf" 0) 252) (if partial 9 10))))))
+            ((c/rt-capturing? st) t)
+            (partial (put-reg! st h (put reg "norm-pending" t)))
+            (t (put-reg! st h (put (put reg "norm-pending" nil) "norm-round" (+ (getf reg "norm-round" 0) 1)))))))
+
+  ;; PT_NORM_EXPORT pending check and commit.
+  (def- norm-pending ((st Rt) (reg any) (commit bool)) -> any !ffi
+    (let* ((none (c/err "ERR_INVALID_ARG" "PT_NORM_EXPORT: state has no pending NO_FINALIZE grad-norm partials"))
+           (h (getf reg "h" 0)) (pend (getf reg "norm-pending" nil))
+           (tracked (and (not (null reg)) (> (c/rt-graph-gid st) 0))) (e (if tracked (cg-entry st h) nil)) (nf (getf e "nf" 0)))
+      (cond ((null reg) none)
+            ((and tracked (not (fx= (fxand nf 8) 0)))
+             (cond ((fx= (fxand nf 1) 0) none)
+                   (t (if commit (cg-put! st h (put e "nf" (fxor (fxand nf 252) 8)))) nil)))
+            ((not pend) none)
+            ((and tracked (cg-full? st h)) (round-err -4))
+            (tracked (if commit (cg-put! st h (put e "nf" (fxor (fxand nf 252) 24)))) nil)
+            (t (if (and commit (not (c/rt-capturing? st)))
+                 (put-reg! st h (put (put reg "norm-pending" nil) "adv-round" (getf reg "norm-round" 0))))
+               nil))))
+
+  ;; Step ceiling. Above the exact range an eager call downloads once, and
+  ;; only found_inf can skip an advance at exactly 2^24.
+  (def- ceiling ((st Rt) (s any) (reg any) (flags i64)) -> any !ffi
+    (let ((full (c/err "ERR_INVALID_ARG" "optimizer step counter reached 2^24 float32 ceiling"))
+          (norm (not (fx= (fxand flags 1) 0))))
+      (cond
+        ((< (getf reg "step-ub" 0) 16777216) nil)
+        ((or (c/rt-capturing? st) (and (not norm) (getf reg "step-exact" t))) full)
+        (t (let ((d (state-image st s)))
+             (if (c/err-p d) d
+               (let* ((img (c/value d)) (bits (c/get-u32 img 48)) (ub (s/decode-step bits)))
+                 (put-reg! st (getf reg "h" 0) (put (put reg "step-ub" ub) "step-exact" t))
+                 (if (or (< ub 16777216)
+                         (and norm (fx= bits 1266679808) (not (fx= (fxand (c/get-u32 img 20) 2147483647) 0))))
+                   nil full))))))))
+
+  ;; Descriptor capture reader gate.
+  (def- capture-reader ((st Rt)) -> any !ffi
+    (if (or (not (c/rt-capturing? st))
+            (and (> (c/rt-capturing-gid st) 0) (< (c/rt-capturing-gid st) 64)))
+      nil (progn (c/rt-driver st "cgraph-mark-failed" nil)
+                 (c/err "ERR_CAPTURE" "optimizer descriptor requires a tracked CUDA Graph slot in 1..63"))))
+
+  ;; Launches over a packed list and records its graph reader.
+  (def- list-launch! ((st Rt) (id i64) (l any) (fn str) (args any) (what str)) -> any !ffi
+    (let* ((e (capture-reader st)) (r (if e e (c/launch! st fn (getf l "nblk" 0) 256 0 args what))))
+      (if (c/err-p r) r
+        (progn (if (c/rt-capturing? st) (put-list! st id (note-reader st l))) (c/ok "")))))
+
+  ;; MULTI_GRAD_NORM, MULTI_ADAMW and MULTI_SGD. Operands come first.
+  (def- multi-step ((st Rt) (vid i64) (fused bool) (a (list str))) -> any !ffi
+    (let* ((nf (cond ((fx= vid 20) 1) ((fx= vid 21) 5) (t 4)))
+           (flags (c/arg-u64 a (fx+ 2 nf))) (vs (f64-count (c/list-drop a 2) nf nil)))
+      (if (or (not (fx= (len a) (fx+ 3 nf))) (null vs) (null flags) (> flags 4294967295))
+        (c/err "ERR_PARSE" (cond ((fx= vid 20) "OPTIM_MULTI_GRAD_NORM expects <lid> <state> <max_norm> <flags>")
+                                 ((fx= vid 21) "OPTIM_MULTI_ADAMW expects <lid> <state> <lr> <beta1> <beta2> <eps> <wd> <flags>")
+                                 (t "OPTIM_MULTI_SGD expects <lid> <state> <lr> <momentum> <dampening> <wd> <flags>")))
+        (let* ((r (get-list st (c/arg-str a 0))) (sr (if (c/err-p r) r (state-slot st (c/arg-str a 1) t)))
+               (le (if (c/err-p sr) sr (check-live st (cdr r)))))
+          (if le le (multi-go st vid (if fused (fxor flags 4) flags) vs r sr))))))
+
+  ;; A fixed count of f64 tokens from the front of a list, or nil.
+  (def- f64-count ((a (list str)) (k i64) (acc any)) -> any
+    (if (fx= k 0) (reverse acc)
+      (let ((v (c/arg-f64 a 0)))
+        (if (null v) nil (f64-count (cdr a) (fx- k 1) (cons v acc))))))
+
+  ;; Validated multi-tensor launch.
+  (def- multi-go ((st Rt) (vid i64) (flags i64) (vs any) (r any) (sr any)) -> any !ffi
+    (let* ((l (cdr r)) (reg (nth 2 sr)) (desc (getf l "desc" 0))
+           (base (list (c/a-ptr (+ desc (getf l "blk-off" 0))) (c/a-ptr (+ desc 64))
+                       (c/a-u64 (getf l "chunk" 0)) (c/a-ptr (c/tensorslot-dev-ptr (cadr sr)))
+                       (c/a-u32 (getf l "nblk" 0)))))
+      (if (fx= vid 20) (multi-norm st flags vs r sr base)
+        (let* ((e1 (multi-hyper vid flags vs l)) (e2 (if e1 e1 (round-err (step-check st reg flags))))
+               (e (if e2 e2 (ceiling st (cadr sr) reg flags))))
+          (if e e
+            (let ((x (list-launch! st (car r) l
+                       (cond ((fx= vid 22) "alien_optim_sgd_f32")
+                             ((fx= (getf l "kind" 0) 3) "alien_optim_adamw_amp_bf16")
+                             (t "alien_optim_adamw_f32"))
+                       (append base (cons (c/a-u32 flags) (f64-args vs)))
+                       (if (fx= vid 21) "OPTIM_MULTI_ADAMW" "OPTIM_MULTI_SGD"))))
+              ;; The ceiling check may have refreshed the register.
+              (if (c/err-p x) x
+                (progn (note-step! st (get (getf (ox st) "states" (map)) (car sr)) flags) (c/ok "")))))))))
+
+  ;; F64 kernel arguments.
+  (def- f64-args ((vs any)) -> any
+    (if (null vs) nil (cons (c/a-f64 (car vs)) (f64-args (cdr vs)))))
+  ;; AdamW and SGD hyperparameters, checked in f64.
+  (def- multi-hyper ((vid i64) (flags i64) (vs any) (l any)) -> any
+    (cond ((and (fx= vid 21) (not (or (fx= (getf l "kind" 0) 2) (fx= (getf l "kind" 0) 3))))
+           (c/err "ERR_INVALID_ARG" "OPTIM_MULTI_ADAMW needs an ADAM or AMP list"))
+          ((and (fx= vid 22) (not (fx= (getf l "kind" 0) 4)))
+           (c/err "ERR_INVALID_ARG" "OPTIM_MULTI_SGD needs an SGD list"))
+          ((not (fx= (fxand flags -128) 0))
+           (c/err "ERR_INVALID_ARG" (if (fx= vid 21) "unknown OPTIM_MULTI_ADAMW flags"
+                                      "unknown OPTIM_MULTI_SGD flags")))
+          ((fx= vid 21)
+           (if (and (c/f64-nonneg? (car vs)) (c/f64-in-01? (cadr vs)) (c/f64-in-01? (nth 2 vs))
+                    (c/f64-nonneg? (nth 3 vs)) (c/f64-nonneg? (nth 4 vs)))
+             nil (c/err "ERR_INVALID_ARG" "bad AdamW hyperparameters")))
+          (t (if (and (c/f64-nonneg? (car vs)) (c/f64-nonneg? (cadr vs))
+                      (c/f64-finite? (nth 2 vs)) (c/f64-nonneg? (nth 3 vs))
+                      (or (fx= (fxand flags 4) 0)
+                          (and (f64> (cadr vs) 0.0) (f64= (nth 2 vs) 0.0))))
+               nil (c/err "ERR_INVALID_ARG"
+                          "bad SGD hyperparameters (nesterov needs momentum > 0 and dampening = 0)")))))
+
+  ;; Grad norm launch and round record.
+  (def- multi-norm ((st Rt) (flags i64) (vs any) (r any) (sr any) (base any)) -> any !ffi
+    (let ((l (cdr r)))
+      (cond ((> flags 3) (c/err "ERR_INVALID_ARG" "unknown OPTIM_MULTI_GRAD_NORM flags"))
+            ((not (c/f64-nonneg? (c/narrow-f32 (car vs))))
+             (c/err "ERR_INVALID_ARG" "max_norm must be finite and >= 0 (0 = no clipping)"))
+            ((and (> (c/rt-graph-gid st) 0) (cg-full? st (car sr))) (round-err -4))
+            (t (let ((x (list-launch! st (car r) l
+                          (if (fx= (getf l "grad-dt" 0) 8) "alien_optim_gnorm_bf16" "alien_optim_gnorm_f32")
+                          (append base (list (c/a-u32 (grad-word (getf l "kind" 0)))
+                                             (c/a-f32 (car vs)) (c/a-u32 flags)
+                                             (c/a-ptr (+ (getf l "desc" 0) (getf l "part-off" 0)))))
+                          "OPTIM_MULTI_GRAD_NORM")))
+                 (if (c/err-p x) x (progn (note-gnorm! st (nth 2 sr) flags) (c/ok ""))))))))
+
+  ;; CGRAPH_LAUNCH replay check and commit for the optimizer states and the
+  ;; embedding history a graph touches. The runtime checks before the launch
+  ;; and commits the number of replays that ran after it.
+  (def cuda-optim-cgraph-check! ((st Rt) (gid i64) (repeat i64) (commit bool)) -> any !ffi
+    (if (<= repeat 0) (c/ok "")
+      (let* ((cg (map-get-or (getf (ox st) "cg" (map)) gid (map)))
+             (r (cg-check-go st cg (map-keys cg) repeat commit)))
+        (if (c/err-p r) r
+          (emb-replay st (map-get-or (getf (pt st) "emb-cg" (map)) gid nil) repeat commit)))))
+
+  ;; History entries that replays of one graph append.
+  (def- emb-replay ((st Rt) (cg any) (repeat i64) (commit bool)) -> any !ffi
+    (let* ((pushes (getf cg "pushes" 0)) (hh (getf cg "hist" 0)) (h0 (getf (pt st) "hist" (map)))
+           (hist (live-hist st h0 (map-keys h0))) (es (map-get-or hist hh nil))
+           (rel (c/sat+ (getf es "rel" 0) (c/sat* pushes repeat))))
+      (cond ((fx= pushes 0) (c/ok ""))
+            (commit (pt! st (put (pt st) "hist" (put hist hh (put cg "rel" rel)))) (c/ok ""))
+            ((and (null es) (fx>= (len (map-keys hist)) 16))
+             (c/err "ERR_OOM" "CGRAPH_LAUNCH: lazy embedding history tracker table full"))
+            ((>= rel (getf cg "cap" 0))
+             (c/err "ERR_INVALID_ARG"
+                    "CGRAPH_LAUNCH: lazy embedding history full (EMB_HIST_FULL); call PT_EMB_LAZY_FLUSH"))
+            (t (c/ok "")))))
+
+  ;; One replay entry at a time. An inexact step count that would pass the
+  ;; ceiling is read back once before it refuses the launch.
+  (def- cg-check-go ((st Rt) (cg any) (hs any) (repeat i64) (commit bool)) -> any !ffi
+    (if (null hs) (c/ok "")
+      (let* ((h (car hs)) (e (get cg h)) (s (c/rt-tensor-any st h))
+             (reg (if (null s) nil (map-get-or (getf (ox st) "states" (map)) h nil))))
+        (cond ((null reg) (if commit (cg-check-go st cg (cdr hs) repeat commit)
+                            (c/err "ERR_INVALID_ARG" "optim state must be a CUDA f32 slot from OPTIM_STATE_NEW")))
+              (commit (cg-commit! st h e reg repeat) (cg-check-go st cg (cdr hs) repeat commit))
+              (t (let* ((x (cg-replay-err e reg repeat))
+                        (d (if (eq x 'refresh) (state-image st s) nil))
+                        (y (cond ((not (eq x 'refresh)) x) ((c/err-p d) d)
+                                 (t (let ((r (put (put reg "step-ub" (s/decode-step (c/get-u32 (c/value d) 48)))
+                                                  "step-exact" t)))
+                                      (put-reg! st h r) (cg-replay-err e r repeat))))))
+                   (if y y (cg-check-go st cg (cdr hs) repeat commit))))))))
+
+  ;; Replay refusal for one entry, or 'refresh when only a stale upper bound
+  ;; of the step count stands in the way.
+  (def- cg-replay-err ((e any) (reg any) (repeat i64)) -> any
+    (let ((nf (getf e "nf" 0)) (req (getf e "req" 0)))
+      (cond ((and (not (fx= (fxand nf 16) 0)) (not (getf reg "norm-pending" nil)))
+             (c/err "ERR_INVALID_ARG" "CGRAPH_LAUNCH: state has no pending NO_FINALIZE grad-norm partials"))
+            ((and (not (fx= (fxand nf 16) 0)) (> repeat 1) (not (fx= (fxand nf 8) 0)) (fx= (fxand nf 1) 0))
+             (c/err "ERR_INVALID_ARG" "CGRAPH_LAUNCH: repeat > 1 would reuse consumed pending GRAD_NORM"))
+            ((and (not (fx= (fxand nf 4) 0))
+                  (or (getf reg "norm-pending" nil)
+                      (fx= (getf reg "norm-round" 0) (getf reg "adv-round" 0))))
+             (c/err "ERR_INVALID_ARG" "CGRAPH_LAUNCH: no fresh finalized GRAD_NORM for optimizer state"))
+            ((and (not (fx= (fxand nf 4) 0)) (> repeat 1) (not (fx= (fxand nf 8) 0)) (fx= (fxand nf 2) 0))
+             (c/err "ERR_INVALID_ARG" "CGRAPH_LAUNCH: repeat > 1 would reuse consumed GRAD_NORM"))
+            ((and (> req 0)
+                  (> (c/sat+ (c/sat+ (getf reg "step-ub" 0) (c/sat* (getf e "adv" 0) (- repeat 1))) req) 16777216))
+             (if (getf reg "step-exact" t)
+               (c/err "ERR_INVALID_ARG" "CGRAPH_LAUNCH: optimizer step counter would exceed 2^24 float32 ceiling")
+               'refresh))
+            (t nil))))
+
+  ;; Commits replay bookkeeping.
+  (def- cg-commit! ((st Rt) (h i64) (e any) (reg any) (repeat i64)) -> bool !ffi
+    (let* ((nf (getf e "nf" 0)) (adv (getf e "adv" 0))
+           (r0 (put reg "step-ub" (c/sat+ (getf reg "step-ub" 0) (c/sat* adv repeat))))
+           (r1 (if (and (> adv 0) (getf e "skip" nil)) (put r0 "step-exact" nil) r0)))
+      (put-reg! st h
+        (cond ((fx= (fxand nf 8) 0) r1)
+              ((not (fx= (fxand nf 1) 0)) (put r1 "norm-pending" t))
+              ((not (fx= (fxand nf 2) 0))
+               (put (put r1 "norm-pending" nil) "norm-round" (+ (getf r1 "norm-round" 0) 1)))
+              (t (put (put r1 "norm-pending" nil) "adv-round" (getf r1 "norm-round" 0)))))))
+
+  ;; ---- Fused cross entropy ----
+
+  ;; Views for the first k tokens of a list, or the first error.
+  (def- views ((st Rt) (a (list str)) (k i64)) -> any !ffi (views-go st (c/list-take a k) nil))
+
+  ;; Tail loop of views.
+  (def- views-go ((st Rt) (toks any) (acc any)) -> any !ffi
+    (if (null toks) (cons 'ok (reverse acc))
+      (let ((v (c/parse-view st (car toks))))
+        (if (c/err-p v) v (views-go st (cdr toks) (cons (c/value v) acc))))))
+
+  ;; First operand error from (view required mask need name) specs.
+  (def- needs ((ss any)) -> any
+    (if (null ss) nil
+      (let ((e (c/need-err (car (car ss)) (cadr (car ss)) (nth 2 (car ss))
+                           (nth 3 (car ss)) (nth 4 (car ss)))))
+        (if e e (needs (cdr ss))))))
+
+  ;; CUDA_CROSS_ENTROPY_FWD_BWD with caller-owned scratch.
+  (def- train-xent ((st Rt) (a (list str))) -> any !ffi
+    (if (not (or (fx= (len a) 9) (fx= (len a) 10)))
+      (c/err "ERR_PARSE" "CUDA_CROSS_ENTROPY_FWD_BWD expects 9 args plus optional row stride")
+      (let ((r (views st a 5)) (n (c/parse-int-range (c/arg-str a 5) 1 1073741824))
+            (v (c/parse-int-range (c/arg-str a 6) 1 1073741824))
+            (ignore (c/arg-i64 a 7)) (gs (c/arg-fin a 8)))
+        (cond ((c/err-p r) r)
+              ((or (null n) (null v) (null ignore) (null gs)
+                   (f64> (if (f64< gs 0.0) (f64- 0.0 gs) gs) 3.4028234663852886e38))
+               (c/err "ERR_PARSE" "CUDA_CROSS_ENTROPY_FWD_BWD: bad N/V/ignore_index/grad_scale"))
+              (t (xent-go st a (c/value r) n v ignore gs))))))
+
+  ;; Validates cross-entropy geometry and aliases before any launch.
+  (def- xent-go ((st Rt) (a (list str)) (vs any) (n i64) (v i64) (ignore any) (gs f64)) -> any !ffi
+    (let* ((tiles (c/ceil-div v 1024))
+           (ld (if (fx= (len a) 10) (c/parse-int-range (c/arg-str a 9) v (* tiles 1024)) v))
+           (blocks (* n tiles)) (scratch (+ (* 2 blocks) (* 3 n) 1)))
+      (cond ((null ld)
+             (c/err "ERR_INVALID_ARG" "CUDA_CROSS_ENTROPY_FWD_BWD: stride must be within V and the last tile end"))
+            ((> blocks 2147483647)
+             (c/err "ERR_INVALID_ARG" "CUDA_CROSS_ENTROPY_FWD_BWD: tile grid is too large"))
+            (t (let* ((nv (* n ld))
+                      (e (needs (list (list (car vs) t 3 nv "logits") (list (cadr vs) t 12 n "targets")
+                                      (list (nth 2 vs) t 1 1 "loss") (list (nth 3 vs) nil 3 nv "dlogits")
+                                      (list (nth 4 vs) t 1 scratch "scratch"))))
+                      (e2 (if e e (xent-alias-err vs n nv scratch)))
+                      (e3 (if e2 e2
+                            (c/ptx-load! st "train-fused" "ERR_INVALID_ARG"
+                              "training PTX not loaded: warm up CUDA_CROSS_ENTROPY_FWD_BWD before capture"))))
+                 (if e3 e3 (xent-launch st vs n v ld tiles blocks ignore gs)))))))
+
+  ;; Overlap error, or nil. Only an exact logits and dlogits alias is safe.
+  (def- xent-alias-err ((vs any) (n i64) (nv i64) (scratch i64)) -> any
+    (let ((specs (list (list (car vs) nv) (list (cadr vs) n) (list (nth 2 vs) 1)
+                       (list (nth 3 vs) nv) (list (nth 4 vs) scratch)))
+          (g (nth 3 vs)) (x (car vs)) (verb "CUDA_CROSS_ENTROPY_FWD_BWD: "))
+      (cond ((c/views-overlap? (nth 2 vs) 1 (nth 4 vs) scratch)
+             (c/err "ERR_INVALID_ARG" (cat verb "output overlap")))
+            ((not (c/disjoint? specs (list 2 4) nil))
+             (c/err "ERR_INVALID_ARG" (cat verb "output/input overlap")))
+            ((or (c/views-overlap? g nv (cadr vs) n)
+                 (and (c/views-overlap? g nv x nv)
+                      (not (and (fx= (c/view-ptr g) (c/view-ptr x))
+                                (fx= (c/dtype-size (c/view-dtype g)) (c/dtype-size (c/view-dtype x)))))))
+             (c/err "ERR_INVALID_ARG" (cat verb "incompatible output/input overlap")))
+            (t nil))))
+
+  ;; Dtype and packed-access bits for cross entropy.
+  (def- xent-bits ((vs any) (ld i64)) -> i64
+    (let* ((dt (fxor (if (fx= (c/view-dtype (car vs)) 8) 1 0)
+                     (fxor (if (fx= (c/view-dtype (cadr vs)) 4) 2 0)
+                           (if (and (c/view-present (nth 3 vs)) (fx= (c/view-dtype (nth 3 vs)) 8)) 4 0))))
+           (logits (c/view-ptr (car vs))) (grad (c/view-ptr-or0 (nth 3 vs))))
+      (cond ((and (not (fx= (fxand dt 1) 0)) (fx= (fxand ld 1) 0) (fx= (fxand logits 3) 0))
+             (fxor dt (fxor 8 (if (and (not (fx= (fxand dt 4) 0)) (fx= (fxand grad 3) 0)) 16 0))))
+            ((and (fx= (fxand dt 1) 0) (fx= (fxand ld 3) 0) (fx= (fxand logits 15) 0))
+             (fxor dt (fxor 32 (if (and (c/view-present (nth 3 vs)) (fx= (fxand dt 4) 0)
+                                        (fx= (fxand grad 15) 0)) 64 0))))
+            (t dt))))
+
+  ;; Tiles, rows, mean and optional gradient launches. A failure after the
+  ;; first launch leaves written outputs behind, so it poisons.
+  (def- xent-launch ((st Rt) (vs any) (n i64) (v i64) (ld i64)
+                     (tiles i64) (blocks i64) (ignore any) (gs f64)) -> any !ffi
+    (let* ((p (c/view-ptr (nth 4 vs))) (rows (+ p (* blocks 8))) (inv (+ rows (* n 12)))
+           (dt (xent-bits vs ld)) (x (c/a-ptr (c/view-ptr (car vs)))) (tg (c/a-ptr (c/view-ptr (cadr vs))))
+           (g (nth 3 vs)) (what "CUDA_CROSS_ENTROPY_FWD_BWD ")
+           (common (list (c/a-i32 v) (c/a-i32 ld) (c/a-u32 tiles) (c/a-i32 dt) (c/a-i64 ignore)))
+           (r1 (c/launch! st "alien_train_xent_tiles" blocks 128 0
+                          (append (list x tg (c/a-ptr p)) common) (cat what "tiles"))))
+      (if (c/err-p r1) r1
+        (let* ((r2 (c/launch! st "alien_train_xent_rows" n 256 0
+                              (append (list x tg (c/a-ptr p) (c/a-ptr rows)) common) (cat what "rows")))
+               (r3 (if (c/err-p r2) r2
+                     (c/launch! st "alien_train_xent_mean" 1 256 0
+                                (list tg (c/a-ptr rows) (c/a-ptr (c/view-ptr (nth 2 vs))) (c/a-ptr inv)
+                                      (c/a-i32 n) (c/a-i32 dt) (c/a-i64 ignore)) (cat what "mean"))))
+               (r4 (if (or (c/err-p r3) (not (c/view-present g))) r3
+                     (c/launch! st "alien_train_xent_grad" blocks 256 0
+                                (append (list x tg (c/a-ptr rows) (c/a-ptr inv) (c/a-ptr (c/view-ptr g)))
+                                        (append common (list (c/a-f32 gs)))) (cat what "dlogits")))))
+          (if (c/err-p r4) (poison-after-write st r4) (c/ok ""))))))
+
+  ;; An enqueue error after a write poisons an eager session.
+  (def- poison-after-write ((st Rt) (e any)) -> any !ffi
+    (if (not (c/rt-capturing? st)) (c/rt-poison! st)) e)
+
+  ;; ---- Training spans ----
+
+  ;; Physical sm_80 or later gate.
+  (def- train-gate ((st Rt)) -> any !ffi
+    (let ((e (s/ensure-cuda st)))
+      (cond (e e)
+            ((or (c/rt-mock? st) (not (sm80? (c/rt-sm-arch st))))
+             (c/err "ERR_UNSUPPORTED"
+                    "OPTIM_TRAIN_* requires a physical sm_80 or later device and a complete driver API"))
+            (t nil))))
+
+  ;; Digit run starting at i.
+  (def- digits-of ((s str) (i i64)) -> str
+    (if (or (fx>= i (len s)) (fx< (byte s i) 48) (fx> (byte s i) 57)) ""
+      (cat (sub s i (fx+ i 1)) (digits-of s (fx+ i 1)))))
+
+  ;; Span list by token.
+  (def- get-spans ((st Rt) (tok str)) -> any !ffi
+    (let* ((id (c/parse-int-range tok 1 15))
+           (l (if (null id) nil (map-get-or (getf (ox st) "spans" (map)) id nil))))
+      (if (null l) (c/err "ERR_INVALID_ARG" "OPTIM_TRAIN: unknown span list id") (cons id l))))
+
+  ;; Stores a span list.
+  (def- put-spans! ((st Rt) (id i64) (l any)) -> bool !ffi
+    (ox! st (put (ox st) "spans" (put (getf (ox st) "spans" (map)) id l))))
+
+  ;; OPTIM_TRAIN_* dispatch by legacy id. Every verb runs the train gate,
+  ;; SPANS_FREE included, so a mock or a pre-sm_80 device gets the same
+  ;; ERR_UNSUPPORTED from the whole family as it does from C.
+  (def- train-dispatch ((st Rt) (vid i64) (a (list str))) -> any !ffi
+    (let ((e (train-gate st)))
+      (cond (e e)
+            ((fx= vid 30) (spans-new st a))
+            ((fx= vid 31) (spans-set st a))
+            ((fx= vid 32) (spans-pack st a))
+            ((fx= vid 33) (spans-free st a))
+            ((or (fx= vid 34) (fx= vid 35)) (span-op st (fx= vid 35) a))
+            ((fx= vid 36) (splitk st a))
+            (t (embed st (fx= vid 37) a)))))
+
+  ;; OPTIM_TRAIN_SPANS_NEW.
+  (def- spans-new ((st Rt) (a (list str))) -> any !ffi
+    (let ((e (ensure-train st)) (n (c/parse-int-range (c/arg-str a 0) 1 4096))
+          (id (free-id (getf (ox st) "spans" (map)) 1 16)))
+      (cond (e e)
+            ((or (not (fx= (len a) 1)) (null n) (c/rt-capturing? st))
+             (c/err "ERR_PARSE" "OPTIM_TRAIN_SPANS_NEW expects <n> (1..4096), outside capture"))
+            ((< id 0) (c/err "ERR_OOM" "OPTIM_TRAIN_SPANS_NEW: too many span lists"))
+            (t (put-spans! st id (map "n" n "recs" (map) "packed" nil "dev" 0 "graphs" nil))
+               (c/ok (str id))))))
+
+  ;; OPTIM_TRAIN_SPANS. A bad span leaves earlier spans in place and unpacks.
+  (def- spans-set ((st Rt) (a (list str))) -> any !ffi
+    (if (fx< (len a) 3) (c/err "ERR_PARSE" "OPTIM_TRAIN_SPANS expects <id> <first> <k> ...")
+      (let ((r (get-spans st (c/arg-str a 0))))
+        (if (c/err-p r) r
+          (let* ((l (cdr r)) (first (c/arg-dim a 1)) (k (c/arg-dim a 2)))
+            (if (or (null first) (null k) (< first 0) (>= first (getf l "n" 0)) (< k 1)
+                    (> k (- (getf l "n" 0) first)) (not (fx= (len a) (fx+ 3 (fx* 9 k))))
+                    (c/rt-capturing? st))
+              (c/err "ERR_PARSE" "OPTIM_TRAIN_SPANS bad range or token count, or capturing")
+              (progn (put-spans! st (car r) (put l "packed" nil))
+                     (spans-go st (car r) (c/list-drop a 3) first))))))))
+
+  ;; Span records from nine tokens each, in order.
+  (def- spans-go ((st Rt) (id i64) (a (list str)) (i i64)) -> any !ffi
+    (if (null a) (c/ok "")
+      (let ((r (views-go st (append (c/list-take a 5) (list (c/arg-str a 7))) nil)))
+        (if (c/err-p r) r
+          (let ((rec (span-rec (c/value r) (c/arg-dim a 5) (c/arg-dim a 6) (c/arg-dim a 8)))
+                (l (get (getf (ox st) "spans" (map)) id)))
+            (if (null rec)
+              (c/err "ERR_INVALID_ARG" "OPTIM_TRAIN_SPANS: invalid span operand/dtype/alignment/count")
+              (progn (put-spans! st id (put l "recs" (put (getf l "recs" (map)) i rec)))
+                     (spans-go st id (c/list-drop a 9) (fx+ i 1)))))))))
+
+  ;; Span records in index order, or nil when one is unset.
+  (def- span-list ((m any) (i i64) (acc any)) -> any
+    (cond ((fx< i 0) acc) ((not (has m i)) nil) (t (span-list m (fx- i 1) (cons (get m i) acc)))))
+
+  ;; One span record, or nil. Masked spans carry a row mask; plain and bf16
+  ;; gradient spans must not.
+  (def- span-rec ((vs any) (cnt any) (gk any) (rl any)) -> any
+    (cond ((or (null cnt) (null gk) (null rl) (<= cnt 0) (not (fx= (fxand cnt 3) 0))
+               (< gk 0) (> gk 2)) nil)
+          ((and (fx= gk 2)
+                (or (<= rl 0) (not (fx= (fxand rl 3) 0)) (>= cnt 2147483648)
+                    (not (fx= (mod cnt rl) 0)) (not (c/view-present (nth 5 vs)))
+                    (not (or (fx= (c/view-dtype (nth 5 vs)) 2) (fx= (c/view-dtype (nth 5 vs)) 3)))
+                    (< (c/view-avail (nth 5 vs)) (c/ceil-div (/ cnt rl) 32)))) nil)
+          ((and (not (fx= gk 2)) (or (not (fx= rl 0)) (c/view-present (nth 5 vs)))) nil)
+          ((not (span-ops-ok? vs cnt gk 0)) nil)
+          ((and (c/view-present (nth 4 vs))
+                (or (not (fx= (c/view-dtype (nth 4 vs)) 8)) (< (c/view-avail (nth 4 vs)) cnt)
+                    (not (fx= (fxand (c/view-ptr (nth 4 vs)) 7) 0)))) nil)
+          (t (map "views" vs "count" cnt "gkind" gk "rowlen" rl))))
+
+  ;; Required span operands with alignment.
+  (def- span-ops-ok? ((vs any) (cnt i64) (gk i64) (i i64)) -> bool
+    (or (fx>= i 4)
+        (let* ((v (nth i vs)) (want (if (and (fx= i 1) (fx= gk 1)) 8 0)))
+          (and (c/view-present v) (fx= (c/view-dtype v) want) (>= (c/view-avail v) cnt)
+               (fx= (fxand (c/view-ptr v) (if (fx= want 8) 7 15)) 0)
+               (span-ops-ok? vs cnt gk (fx+ i 1))))))
+
+  ;; Byte ranges (lo hi written) of every span operand.
+  (def- span-ranges ((recs any) (acc any)) -> any
+    (if (null recs) acc (span-ranges (cdr recs) (rec-ranges (car recs) (getf (car recs) "views" nil) 0 acc))))
+
+  ;; Ranges of one span, from operand i.
+  (def- rec-ranges ((r any) (vs any) (i i64) (acc any)) -> any
+    (if (null vs) acc
+      (let* ((v (car vs)) (cnt (getf r "count" 0))
+             (n (if (fx= i 5) (c/ceil-div (/ cnt (if (> (getf r "rowlen" 0) 0) (getf r "rowlen" 1) 1)) 32) cnt)))
+        (rec-ranges r (cdr vs) (fx+ i 1)
+                    (if (c/view-present v)
+                      (cons (list (c/view-ptr v) (c/sat+ (c/view-ptr v) (c/sat* n (c/dtype-size (c/view-dtype v))))
+                                  (not (or (fx= i 1) (fx= i 5)))) acc)
+                      acc)))))
+
+  ;; Sorted sweep: a written range may not meet any other operand.
+  (def- ranges-disjoint? ((rs any)) -> bool
+    (sweep (c/merge-sort rs (lambda (r) (car r))) 0 0))
+
+  ;; Linear overlap sweep over sorted ranges.
+  (def- sweep ((rs any) (max-any i64) (max-w i64)) -> bool
+    (if (null rs) t
+      (let* ((r (car rs)) (lo (car r)) (hi (cadr r)) (w (nth 2 r)))
+        (and (if w (or (fx= max-any 0) (not (< lo max-any)))
+                 (or (fx= max-w 0) (not (< lo max-w))))
+             (sweep (cdr rs) (if (> hi max-any) hi max-any)
+                    (if (and w (> hi max-w)) hi max-w))))))
+
+  ;; Every span operand still names the same slot.
+  (def- spans-live? ((st Rt) (recs any)) -> bool !ffi
+    (or (null recs)
+        (and (views-live? st (getf (car recs) "views" nil)) (spans-live? st (cdr recs)))))
+
+  ;; Views still live with the same base and size.
+  (def- views-live? ((st Rt) (vs any)) -> bool !ffi
+    (or (null vs)
+        (let ((v (car vs)))
+          (and (or (not (c/view-present v))
+                   (let ((s (c/rt-tensor-get st (c/view-handle v))))
+                     (and s (c/tensorslot-is-cuda s) (fx= (c/tensorslot-dev-ptr s) (c/view-base v))
+                          (fx= (c/tensorslot-numel s) (c/view-numel v)))))
+               (views-live? st (cdr vs))))))
+
+  ;; Device span table: five pointers, count, kind and row length, mask.
+  (def- span-table ((recs any) (acc any)) -> str
+    (if (null recs) (string-join (reverse acc) "")
+      (let* ((r (car recs)) (vs (getf r "views" nil)))
+        (span-table (cdr recs)
+          (cons (words-bytes (append (view-ptrs (c/list-take vs 5))
+                                     (list (getf r "count" 0)
+                                           (+ (getf r "gkind" 0) (* (getf r "rowlen" 0) 4294967296))
+                                           (c/view-ptr-or0 (nth 5 vs))))) acc)))))
+
+  ;; Pointers of views.
+  (def- view-ptrs ((vs any)) -> any
+    (if (null vs) nil (cons (c/view-ptr-or0 (car vs)) (view-ptrs (cdr vs)))))
+
+  ;; OPTIM_TRAIN_SPANS_PACK.
+  (def- spans-pack ((st Rt) (a (list str))) -> any !ffi
+    (let ((r (get-spans st (c/arg-str a 0))))
+      (cond ((or (not (fx= (len a) 1)) (and (not (c/err-p r)) (c/rt-capturing? st)))
+             (c/err "ERR_PARSE" "OPTIM_TRAIN_SPANS_PACK expects <id>, outside capture"))
+            ((c/err-p r) r)
+            (t (let* ((l (cdr r)) (n (getf l "n" 0)) (recs (span-list (getf l "recs" (map)) (fx- n 1) nil)))
+                 (cond ((null recs) (c/err "ERR_INVALID_ARG" "OPTIM_TRAIN_SPANS_PACK: unset span"))
+                       ((or (not (spans-live? st recs)) (not (ranges-disjoint? (span-ranges recs nil))))
+                        (c/err "ERR_INVALID_ARG"
+                               "OPTIM_TRAIN_SPANS_PACK: operand freed/reallocated or written range overlaps"))
+                       (t (reap! st) (release-desc! st (getf l "dev" 0) (getf l "graphs" nil))
+                          (put-spans! st (car r) (put (put (put l "packed" nil) "dev" 0) "graphs" nil))
+                          (spans-upload st (car r) l recs (* n 64)))))))))
+
+  ;; Uploads a span table and publishes it.
+  (def- spans-upload ((st Rt) (id i64) (l any) (recs any) (bytes i64)) -> any !ffi
+    (let ((dev (c/rt-dev-alloc! st bytes)))
+      (cond ((fx= dev 0) (c/err "ERR_OOM" "OPTIM_TRAIN_SPANS_PACK: device table allocation failed"))
+            ((not (and (c/rt-sync! st) (c/mem-write! st dev (span-table recs nil))))
+             (c/rt-dev-free! st dev) (c/err "ERR_CUDA" "OPTIM_TRAIN_SPANS_PACK: table upload failed"))
+            (t (put-spans! st id (put (put (put (put l "packed" t) "dev" dev) "graphs" nil) "list" recs))
+               (c/ok "")))))
+
+  ;; OPTIM_TRAIN_SPANS_FREE.
+  (def- spans-free ((st Rt) (a (list str))) -> any !ffi
+    (let ((r (get-spans st (c/arg-str a 0))))
+      (cond ((or (not (fx= (len a) 1)) (and (not (c/err-p r)) (c/rt-capturing? st)))
+             (c/err "ERR_PARSE" "OPTIM_TRAIN_SPANS_FREE expects <id>, outside capture"))
+            ((c/err-p r) r)
+            (t (release-desc! st (getf (cdr r) "dev" 0) (getf (cdr r) "graphs" nil))
+               (ox! st (put (ox st) "spans" (del (getf (ox st) "spans" (map)) (car r))))
+               (reap! st) (c/ok "")))))
+
+  ;; Span sumsq and AdamW. Hyperparameters come before the state operand,
+  ;; as in rt_train_span_op, and nothing narrows until both have passed.
+  (def- span-op ((st Rt) (adamw bool) (a (list str))) -> any !ffi
+    (if (not (fx= (len a) (if adamw 8 2)))
+      (c/err "ERR_PARSE" (if adamw "OPTIM_TRAIN_SPAN_ADAMW expects <id> <state> <lr> <b1> <b2> <eps> <wd> <max_norm>"
+                           "OPTIM_TRAIN_SPAN_SUMSQ expects <id> <state>"))
+      (let* ((r (get-spans st (c/arg-str a 0))) (sv (if (c/err-p r) r (c/parse-view st (c/arg-str a 1)))))
+        (if (c/err-p sv) sv
+          (let* ((vs (if adamw (f64-count (c/list-drop a 2) 6 nil) nil)) (l (cdr r)) (state (c/value sv))
+                 (recs (getf l "list" nil)))
+            (cond ((and adamw (or (null vs) (c/any? vs (lambda (v) (not (c/f64-finite? v))))))
+                   (c/err "ERR_PARSE" "OPTIM_TRAIN_SPAN_ADAMW: bad lr/b1/b2/eps/wd/max_norm"))
+                  ((and adamw (not (span-hyper? vs)))
+                   (c/err "ERR_INVALID_ARG" "OPTIM_TRAIN_SPAN_ADAMW: invalid hyperparameters"))
+                  ((or (not (c/view-present state)) (not (fx= (c/view-dtype state) 0))
+                       (< (c/view-avail state) 8) (null (c/arg-u64 a 1)))
+                   (c/err "ERR_INVALID_ARG" "OPTIM_TRAIN: state must be a whole f32 slot of >= 8"))
+                  ((or (not (getf l "packed" nil)) (fx= (getf l "dev" 0) 0))
+                   (c/err "ERR_INVALID_ARG" "OPTIM_TRAIN: span list is not packed (OPTIM_TRAIN_SPANS_PACK)"))
+                  ((or (not (spans-live? st recs)) (ranges-meet? (span-ranges recs nil) (c/view-ptr state) 32))
+                   (c/err "ERR_INVALID_ARG" "OPTIM_TRAIN: span operand freed/reallocated or overlaps state"))
+                  (t (span-launch st adamw r state vs))))))))
+
+  ;; True when any (lo hi written) range meets p[0, n).
+  (def- ranges-meet? ((rs any) (p i64) (n i64)) -> bool
+    (and (not (null rs))
+         (or (c/overlap? (car (car rs)) (- (cadr (car rs)) (car (car rs))) p n) (ranges-meet? (cdr rs) p n))))
+
+  ;; Handles of present operands across the spans.
+  (def- span-handles ((recs any) (acc any)) -> any
+    (if (null recs) acc (span-handles (cdr recs) (view-handles (getf (car recs) "views" nil) acc))))
+
+  ;; Handles of present views.
+  (def- view-handles ((vs any) (acc any)) -> any
+    (if (null vs) acc
+      (view-handles (cdr vs) (if (c/view-present (car vs)) (cons (c/view-handle (car vs)) acc) acc))))
+
+  ;; Registers a capture as reader of the span table and of every operand, so
+  ;; the graph keeps them alive. Returns nil or an error.
+  (def- span-readers! ((st Rt) (id i64) (l any) (state any)) -> any !ffi
+    (if (not (c/rt-capturing? st)) nil
+      (let* ((e (capture-reader st))
+             (r (if e e (c/rt-driver st "cgraph-capture-slots"
+                                     (list (span-handles (getf l "list" nil) (list (c/view-handle state))))))))
+        (cond ((c/err-p r) r)
+              ((not (fx= (c/rt-rc r) 0)) (c/err "ERR_CAPTURE" "CUDA Graph cannot retain the span operands"))
+              (t (put-spans! st id (note-reader st l)) nil)))))
+
+  ;; Span AdamW hyperparameters in f64, with finite narrowed decay and eps.
+  (def- span-hyper? ((vs any)) -> bool
+    (and (c/f64-nonneg? (car vs)) (c/f64-in-01? (cadr vs)) (c/f64-in-01? (nth 2 vs))
+         (c/f64-nonneg? (nth 3 vs)) (c/f64-nonneg? (nth 4 vs)) (c/f64-nonneg? (nth 5 vs))
+         (c/f32-finite? (f64- 1.0 (f64* (car vs) (nth 4 vs))))
+         (c/f32-finite? (nth 3 vs)) (c/f32-finite? (nth 5 vs))))
+
+  ;; Span kernel launch with capture readers.
+  (def- span-launch ((st Rt) (adamw bool) (r any) (state any) (vs any)) -> any !ffi
+    (let* ((e (ensure-train st)) (l (cdr r)) (gx (* (if adamw 16 8) (c/rt-sm-count st)))
+           (e2 (if e e (span-readers! st (car r) l state)))
+           (base (list (c/a-ptr (getf l "dev" 0)) (c/a-i32 (getf l "n" 0)) (c/a-ptr (c/view-ptr state)))))
+      (cond (e2 e2)
+            ((not adamw) (c/launch! st "alien_train_span_sumsq" gx 256 0 base "OPTIM_TRAIN_SPAN_SUMSQ"))
+            (t (c/launch! st "alien_train_span_adamw" gx 256 0
+                 (append base (list (c/a-f32 (f64- 1.0 (f64* (car vs) (nth 4 vs))))
+                                    (c/a-f32 (f64- 1.0 (cadr vs))) (c/a-f32 (nth 2 vs))
+                                    (c/a-f32 (f64- 1.0 (nth 2 vs))) (c/a-f32 (nth 3 vs))
+                                    (c/a-f32 (nth 5 vs)))) "OPTIM_TRAIN_SPAN_ADAMW")))))
+
+  ;; OPTIM_TRAIN_SPLITK_REDUCE.
+  (def- splitk ((st Rt) (a (list str))) -> any !ffi
+    (let ((ns (c/arg-dim a 1)) (n (c/arg-dim a 2)))
+      (if (or (not (fx= (len a) 4)) (null ns) (null n))
+        (c/err "ERR_PARSE" "OPTIM_TRAIN_SPLITK_REDUCE expects <parts> <nsplit> <n> <out>")
+        (let ((r (views-go st (list (c/arg-str a 0) (c/arg-str a 3)) nil)))
+          (if (c/err-p r) r
+            (let* ((vs (c/value r)) (gx (splitk-grid st ns n vs))
+                   (e (if (< gx 0)
+                        (c/err "ERR_INVALID_ARG" "OPTIM_TRAIN_SPLITK_REDUCE: invalid/unaligned/overlapping args")
+                        (ensure-train st))))
+              (if e e
+                (c/launch! st "alien_train_splitk_reduce" gx 256 0
+                           (list (c/a-ptr (c/view-ptr (car vs))) (c/a-i32 ns) (c/a-i64 n)
+                                 (c/a-ptr (c/view-ptr (cadr vs)))
+                                 (c/a-i32 (if (fx= (c/view-dtype (cadr vs)) 8) 1 0)))
+                           "OPTIM_TRAIN_SPLITK_REDUCE"))))))))
+
+  ;; Split-K validation and grid, -1 when the operands do not fit.
+  (def- splitk-grid ((st Rt) (ns i64) (n i64) (vs any)) -> i64 !ffi
+    (let ((p (car vs)) (o (cadr vs)))
+      (if (or (< ns 1) (> ns 64) (< n 4) (not (fx= (fxand n 3) 0))
+              (not (c/view-present p)) (not (fx= (c/view-dtype p) 0)) (< (c/view-avail p) (c/sat* ns n))
+              (not (fx= (fxand (c/view-ptr p) 15) 0)) (not (c/view-present o))
+              (not (or (fx= (c/view-dtype o) 0) (fx= (c/view-dtype o) 8))) (< (c/view-avail o) n)
+              (not (fx= (fxand (c/view-ptr o) (if (fx= (c/view-dtype o) 0) 15 7)) 0))
+              (c/views-overlap? o n p (c/sat* ns n)))
+        -1
+        (c/grid-256 (/ n 4) (* 16 (c/rt-sm-count st))))))
+
+  ;; OPTIM_TRAIN_EMBED_BWD and EMBED_SUMSQ.
+  (def- embed ((st Rt) (bwd bool) (a (list str))) -> any !ffi
+    (let* ((nt (if bwd 5 2)) (m (c/arg-dim a nt)) (d (c/arg-dim a (fx+ nt 1)))
+           (v (c/arg-dim a (fx+ nt 2))))
+      (if (or (not (fx= (len a) (if bwd 8 6))) (null m) (null d) (null v) (not (embed-dims? m d v)))
+        (c/err "ERR_PARSE" (if bwd "OPTIM_TRAIN_EMBED_BWD expects <dout> <ids> <prev> <grad> <mask> <m> <d> <v>"
+                             "OPTIM_TRAIN_EMBED_SUMSQ expects <grad> <ids> <m> <d> <v> <state>"))
+        (let ((r (views-go st (if bwd (c/list-take a 5) (list (c/arg-str a 0) (c/arg-str a 1) (c/arg-str a 5))) nil)))
+          (cond ((c/err-p r) r)
+                ((not (embed-ok? bwd (c/value r) m d v))
+                 (c/err "ERR_INVALID_ARG" "OPTIM_TRAIN_EMBED: invalid operands, alignment, or overlap"))
+                (t (embed-launch st bwd (c/value r) m d v)))))))
+
+  ;; Embedding dimensions.
+  (def- embed-dims? ((m i64) (d i64) (v i64)) -> bool
+    (and (fx>= m 1) (fx>= d 4) (fx= (fxand d 3) 0) (fx>= v 1)
+         (<= m 2147479551) (<= d 2147479551) (<= v 2147479551)))
+
+  ;; Embedding operands and written-range disjointness.
+  (def- embed-ok? ((bwd bool) (vs any) (m i64) (d i64) (v i64)) -> bool
+    (let* ((g (if bwd (nth 3 vs) (car vs))) (ids (cadr vs)) (vd (c/sat* v d)) (md (c/sat* m d))
+           (mw (c/ceil-div v 32)))
+      (and (c/view-present g) (fx= (c/view-dtype g) 0) (>= (c/view-avail g) vd)
+           (fx= (fxand (c/view-ptr g) 15) 0) (c/view-present ids) (fx= (c/view-dtype ids) 4)
+           (>= (c/view-avail ids) m) (not (c/views-overlap? g vd ids m))
+           (if (not bwd)
+             (let ((s (nth 2 vs)))
+               (and (c/view-present s) (fx= (c/view-dtype s) 0) (>= (c/view-avail s) 8)
+                    (not (c/views-overlap? s 8 g vd)) (not (c/views-overlap? s 8 ids m))))
+             (and (c/view-present (car vs)) (fx= (c/view-dtype (car vs)) 0)
+                  (>= (c/view-avail (car vs)) md) (c/view-present (nth 2 vs))
+                  (fx= (c/view-dtype (nth 2 vs)) 4) (>= (c/view-avail (nth 2 vs)) m)
+                  (c/view-present (nth 4 vs))
+                  (or (fx= (c/view-dtype (nth 4 vs)) 2) (fx= (c/view-dtype (nth 4 vs)) 3))
+                  (>= (c/view-avail (nth 4 vs)) mw)
+                  (c/disjoint? (list (list (car vs) md) (list ids m) (list (nth 2 vs) m)
+                                     (list g vd) (list (nth 4 vs) mw)) (list 2 3 4) nil))))))
+
+  ;; Embedding launches, clear before scatter.
+  (def- embed-launch ((st Rt) (bwd bool) (vs any) (m i64) (d i64) (v i64)) -> any !ffi
+    (let ((e (ensure-train st)) (gx (if (< m 4096) m 4096)) (dims (list (c/a-i32 m) (c/a-i32 d) (c/a-i32 v))))
+      (cond (e e)
+            ((not bwd)
+             (c/launch! st "alien_train_embed_sumsq" gx 256 0
+                        (append (ptr-args (c/list-take vs 2)) (append dims (ptr-args (c/list-drop vs 2))))
+                        "OPTIM_TRAIN_EMBED_SUMSQ"))
+            (t (let ((r (c/launch! st "alien_train_embed_clear" gx 256 0
+                                   (append (ptr-args (c/list-drop vs 2)) dims) "OPTIM_TRAIN_EMBED_BWD clear")))
+                 (if (c/err-p r) r
+                   (c/launch! st "alien_train_embed_scatter" gx 256 0 (append (ptr-args vs) dims)
+                              "OPTIM_TRAIN_EMBED_BWD scatter")))))))
+
+  ;; Pointer arguments for views.
+  (def- ptr-args ((vs any)) -> any
+    (if (null vs) nil (cons (c/a-ptr (c/view-ptr-or0 (car vs))) (ptr-args (cdr vs)))))
+
+  ;; ---- Guarded optimizer ----
+  ;; The flag lives on the device, so a non-finite gradient makes every later
+  ;; guarded kernel return before its first store. CPU and CUDA share the
+  ;; same validation, and the CPU loops round once per operation.
+
+  ;; Guard state.
+  (def- og ((st Rt)) -> any !ffi (c/rt-sub st "guard"))
+  ;; Stores guard state.
+  (def- og! ((st Rt) (m any)) -> bool !ffi (c/rt-sub-set! st "guard" m))
+  ;; Increments a guard counter.
+  (def- og-count! ((st Rt) (k str)) -> bool !ffi
+    (og! st (put (og st) k (+ (getf (og st) k 0) 1))))
+
+  ;; Session and module gate for guard ops.
+  (def- og-ready ((st Rt)) -> any !ffi
+    (cond ((c/rt-poisoned? st) (c/err "ERR_SESSION_POISONED" "session poisoned"))
+          ((not (c/rt-is-cuda st)) nil)
+          ((fx= (c/rt-cu st) 0)
+           (c/err "ERR_NO_CUDA" "CUDA backend without cuMemsetD32Async / cuMemcpyDtoDAsync"))
+          (t (c/ptx-load! st "optim-guard" "ERR_INVALID_ARG"
+                          "optim guard PTX not loaded yet: run a guard op once before CGRAPH_BEGIN"))))
+
+  ;; Plain resident slot on this backend with its bytes in place and aligned.
+  (def- resident? ((st Rt) (s any)) -> bool !ffi
+    (if (null s) nil
+      (let ((m (c/rt-tensor-meta st (c/tensorslot-handle s))) (n (c/tensorslot-numel s))
+            (es (c/dtype-size (c/tensorslot-dtype s))) (p (slot-ptr s)))
+        (and (not (c/on? (getf m "mmap" nil))) (not (c/on? (getf m "kv-pool" nil)))
+             (eq (c/tensorslot-is-cuda s) (c/rt-is-cuda st)) (>= n 0) (> es 0)
+             (or (fx= n 0) (not (fx= p 0))) (>= (c/tensorslot-nbytes s) (c/sat* n es))
+             (fx= (fxand p (if (fx= (c/tensorslot-dtype s) 1) 7 3)) 0)))))
+
+  ;; Slot pointer on either backend.
+  (def- slot-ptr ((s any)) -> i64
+    (cond
+      ((null s) 0)
+      ((c/tensorslot-is-cuda s) (c/tensorslot-dev-ptr s))
+      (t (c/tensorslot-host-ptr s))))
+
+  ;; Read-only flag. Generic writers may not touch a resident optimizer state.
+  (def- readonly? ((st Rt) (s any)) -> bool !ffi
+    (if (null s) nil
+      (let ((m (c/rt-tensor-meta st (c/tensorslot-handle s))))
+        (or (c/on? (getf m "readonly" nil)) (c/on? (getf m "optim-state" nil))))))
+
+  ;; Finiteness flag: resident i32 or u32 with an element.
+  (def- flag? ((st Rt) (s any)) -> bool !ffi
+    (and (resident? st s) (or (fx= (c/tensorslot-dtype s) 2) (fx= (c/tensorslot-dtype s) 3))
+         (>= (c/tensorslot-numel s) 1)))
+
+  ;; First word of a flag, for the CPU backend.
+  (def- flag-word ((st Rt) (flag any)) -> i64 !ffi (c/get-u32 (c/mem-read st (slot-ptr flag) 4) 0))
+
+  ;; Counts a guard op, or a dry one.
+  (def- og-done ((st Rt) (k str)) -> any !ffi (og-count! st (if (dry? st) "dry" k)) (c/ok ""))
+
+  ;; Result of a guard launch or device write, counting a success.
+  (def- og-finish ((st Rt) (k str) (r any)) -> any !ffi (if (c/err-p r) r (og-done st k)))
+
+  ;; Sets one 32-bit word on either backend. Returns nil or an error.
+  (def- word-set! ((st Rt) (s any) (v any) (msg str)) -> any !ffi
+    (if (if (c/rt-is-cuda st) (fx= (c/mem-set! st (slot-ptr s) v 1) 0)
+          (c/mem-write! st (slot-ptr s) (bytes-u32 v)))
+      nil (progn (c/capture-failed! st) (c/err "ERR_CUDA" msg))))
+
+  ;; Gradient kind, or -1.
+  (def- gkind ((dt i64)) -> i64
+    (cond ((fx= dt 0) 0) ((fx= dt 8) 1) ((fx= dt 7) 2) (t -1)))
+
+  ;; Same slot or overlapping bytes. Zero-element CPU slots still alias by identity.
+  (def- alias? ((a any) (b any)) -> bool
+    (and a b (or (fx= (c/tensorslot-handle a) (c/tensorslot-handle b))
+                 (c/overlap? (slot-ptr a) (if (fx= (c/tensorslot-nbytes a) 0) 1 (c/tensorslot-nbytes a))
+                             (slot-ptr b) (if (fx= (c/tensorslot-nbytes b) 0) 1 (c/tensorslot-nbytes b))))))
+
+  ;; Any updated slot meeting any other operand.
+  (def- og-alias? ((ss any) (written any)) -> bool (og-alias-go ss written 0))
+  ;; Walks written guard slots.
+  (def- og-alias-go ((ss any) (written any) (k i64)) -> bool
+    (and (fx< k (len written))
+         (or (og-alias-one ss (nth k written) 0) (og-alias-go ss written (fx+ k 1)))))
+  ;; One written guard slot against the rest.
+  (def- og-alias-one ((ss any) (i i64) (j i64)) -> bool
+    (and (fx< j (len ss))
+         (or (and (not (fx= i j)) (alias? (nth i ss) (nth j ss)))
+             (og-alias-one ss i (fx+ j 1)))))
+
+  ;; Grid-stride blocks clamped to 4096.
+  (def- og-grid ((work i64) (per i64)) -> i64
+    (let ((g (c/ceil-div work per))) (cond ((< g 1) 1) ((> g 4096) 4096) (t g))))
+
+  ;; Dry plan warmup skips device writes.
+  (def- dry? ((st Rt)) -> bool !ffi
+    (and (c/rt-is-cuda st) (c/on? (c/rt-config st "plan-warmup-dry" nil))))
+
+  ;; GRAD_FINITE_INIT.
+  (def- og-init ((st Rt) (flag any)) -> any !ffi
+    (let ((e (og-ready st)))
+      (cond (e e)
+            ((or (not (flag? st flag)) (readonly? st flag))
+             (c/err "BAD_DTYPE" "GRAD_FINITE_INIT flag must be a writable resident i32/u32 tensor"))
+            (t (let ((w (if (dry? st) nil (word-set! st flag 0 "GRAD_FINITE_INIT memset failed"))))
+                 (og-finish st "inits" w))))))
+
+  ;; GRAD_FINITE_CHECK plan and launch.
+  (def- og-check ((st Rt) (g any) (flag any)) -> any !ffi
+    (let ((e (og-ready st)) (k (gkind (c/tensorslot-dtype g))) (n (c/tensorslot-numel g)))
+      (cond (e e)
+            ((or (not (flag? st flag)) (readonly? st flag) (< k 0) (not (resident? st g)))
+             (c/err "BAD_DTYPE" "GRAD_FINITE_CHECK needs f32/bf16/f16 grad and writable i32/u32 flag"))
+            ((alias? g flag) (c/err "BAD_ARG" "GRAD_FINITE_CHECK grad aliases its flag"))
+            ((or (fx= n 0) (dry? st)) (og-done st "checks"))
+            ((not (c/rt-is-cuda st))
+             (og-finish st "checks"
+               (if (cpu-nonfinite? (c/mem-read st (slot-ptr g) (c/tensorslot-nbytes g)) k n 0)
+                 (word-set! st flag 1 "GRAD_FINITE_CHECK enqueue failed") nil)))
+            (t (let* ((nw (if (fx= k 0) n (/ n 2)))
+                      (nw4 (if (fx= (fxand (slot-ptr g) 15) 0) (/ nw 4) 0)))
+                 (og-finish st "checks"
+                   (c/launch! st "alien_og_finite_check" (og-grid (if (> nw4 0) nw4 nw) 256) 256 0
+                              (list (c/a-ptr (slot-ptr g)) (c/a-u64 nw) (c/a-u64 nw4)
+                                    (c/a-u32 (cond ((fx= k 0) 2139095040) ((fx= k 1) 32640) (t 31744)))
+                                    (c/a-u32 (if (fx= k 2) 2080374784 2139095040))
+                                    (c/a-u32 (if (and (not (fx= k 0)) (not (fx= (fxand n 1) 0))) 1 0))
+                                    (c/a-ptr (slot-ptr flag))) "GRAD_FINITE_CHECK")))))))
+
+  ;; Element value for CPU guard loops.
+  (def- og-elem ((bs str) (i i64) (k i64)) -> f64
+    (cond ((fx= k 0) (c/f32-at bs (fx* i 4)))
+          ((fx= k 1) (f32-bits->f64 (fx* (c/u16-at bs (fx* i 2)) 65536)))
+          (t (s/f16-value (c/u16-at bs (fx* i 2))))))
+
+  ;; Any non-finite element.
+  (def- cpu-nonfinite? ((bs str) (k i64) (n i64) (i i64)) -> bool
+    (and (fx< i n)
+         (or (not (c/f64-finite? (og-elem bs i k))) (cpu-nonfinite? bs k n (fx+ i 1)))))
+
+  ;; Binary32 rounding helpers for CPU references.
+  (def- r32 ((x f64)) -> f64 (c/narrow-f32 x))
+  ;; Binary32 add.
+  (def- add32 ((a f64) (b f64)) -> f64 (r32 (f64+ a b)))
+  ;; Binary32 multiply.
+  (def- mul32 ((a f64) (b f64)) -> f64 (r32 (f64* a b)))
+
+  ;; Static-step bias terms from sequential beta products.
+  (def- bias ((lr f64) (b1 f64) (b2 f64) (step i64) (state any)) -> any
+    (if (null state)
+      (let ((ps (beta-powers b1 b2 step 0 1.0 1.0)))
+        (list (r32 (f64/ lr (f64- 1.0 (car ps)))) (r32 (f64sqrt (f64- 1.0 (cadr ps))))))
+      (list 0.0 1.0)))
+
+  ;; Beta powers by repeated multiplication, as the kernel state does.
+  (def- beta-powers ((b1 f64) (b2 f64) (n i64) (i i64) (p1 f64) (p2 f64)) -> any
+    (if (fx>= i n) (list p1 p2) (beta-powers b1 b2 n (fx+ i 1) (f64* p1 b1) (f64* p2 b2))))
+
+  ;; AdamW config check, in f64 first and then after narrowing.
+  (def- adam-cfg? ((cfg any)) -> bool
+    (let ((lr (nth 0 cfg)) (b1 (nth 1 cfg)) (b2 (nth 2 cfg)) (eps (nth 3 cfg)) (wd (nth 4 cfg)))
+      (and (c/f64-nonneg? lr) (c/f32-finite? lr) (c/f64-in-01? b1) (c/f64-in-01? b2)
+           (c/f32-finite? b1) (c/f32-finite? b2) (f64> (r32 eps) 0.0) (c/f32-finite? eps)
+           (c/f64-nonneg? wd) (c/f32-finite? wd)
+           (c/f32-finite? (f64- 1.0 (f64* lr wd))))))
+
+  ;; Auxiliary state and inverse-scale slots.
+  (def- aux? ((st Rt) (state any) (inv any)) -> bool !ffi
+    (and (or (null state) (and (resident? st state) (fx= (c/tensorslot-dtype state) 1)
+                               (>= (c/tensorslot-numel state) 3)))
+         (or (null inv) (and (resident? st inv) (fx= (c/tensorslot-dtype inv) 0)
+                             (>= (c/tensorslot-numel inv) 1)))))
+
+  ;; Guarded AdamW validation and dispatch. The bias loop runs only for a
+  ;; step that has passed its bound.
+  (def- og-adamw ((st Rt) (ss any) (cfg any) (step any) (inv-lit any)) -> any !ffi
+    (let* ((e (og-ready st)) (state (nth 5 ss)) (n (c/tensorslot-numel (car ss)))
+           (good (and (adam-cfg? cfg) (or (not (null state)) (and (>= step 1) (<= step 10000000)))
+                      (inv-ok? inv-lit)))
+           (bs (if (and good (null e)) (bias (car cfg) (cadr cfg) (nth 2 cfg) (if (null state) step 0) state) nil)))
+      (cond (e e)
+            ((not good) (c/err "BAD_ARG" "ADAMW_STEP_GUARDED bad hyperparameters or step"))
+            ((or (not (c/f64-finite? (car bs))) (not (f64> (cadr bs) 0.0)) (not (c/f64-finite? (cadr bs))))
+             (c/err "BAD_ARG" "ADAMW_STEP_GUARDED bias-corrected step size overflows f32"))
+            ((not (og-adam-slots? st ss))
+             (c/err "BAD_DTYPE" "ADAMW_STEP_GUARDED invalid operand dtype/backend/alignment"))
+            ((c/any? (c/list-take ss 4) (lambda (s) (not (fx= (c/tensorslot-numel s) n))))
+             (c/err "SHAPE_MISMATCH" "ADAMW_STEP_GUARDED param/grad/m/v sizes differ"))
+            ((og-alias? ss (list 0 2 3)) (c/err "BAD_ARG" "ADAMW_STEP_GUARDED updated tensors alias"))
+            (t (og-adam-run st ss cfg bs inv-lit)))))
+
+  ;; A literal inverse scale narrows to a finite positive f32.
+  (def- inv-ok? ((inv any)) -> bool
+    (or (null inv) (and (c/f32-finite? inv) (f64> (r32 inv) 0.0))))
+
+  ;; AdamW slot dtypes and residency.
+  (def- og-adam-slots? ((st Rt) (ss any)) -> bool !ffi
+    (and (flag? st (nth 4 ss)) (resident? st (car ss)) (resident? st (cadr ss))
+         (resident? st (nth 2 ss)) (resident? st (nth 3 ss))
+         (not (readonly? st (car ss))) (not (readonly? st (nth 2 ss)))
+         (not (readonly? st (nth 3 ss))) (fx= (c/tensorslot-dtype (car ss)) 0)
+         (fx= (c/tensorslot-dtype (nth 2 ss)) 0) (fx= (c/tensorslot-dtype (nth 3 ss)) 0)
+         (>= (gkind (c/tensorslot-dtype (cadr ss))) 0) (aux? st (nth 5 ss) (nth 6 ss))))
+
+  ;; Adam scalars, reading resident state on CPU. The f64 state holds the
+  ;; step count and the beta powers of the steps that already ran, while
+  ;; GRAD_GUARD_STEP_ADVANCE advances them only after this step. The scalars
+  ;; of this step therefore multiply each stored power by its beta first, as
+  ;; w10c_og_adamw_scalars does; using the stored 1.0 of a fresh state as it
+  ;; stands would divide by zero and write NaN into the weights.
+  (def- og-scalars ((st Rt) (ss any) (cfg any) (bs any) (inv-lit any)) -> any !ffi
+    (let* ((state (nth 5 ss))
+           (live (if (not (or (null state) (c/rt-is-cuda st)))
+                   (let ((b (c/mem-read st (slot-ptr state) 24)))
+                     (list (r32 (f64/ (car cfg) (f64- 1.0 (f64* (bits->f64 (c/get-u64 b 8)) (cadr cfg)))))
+                           (r32 (f64sqrt (f64- 1.0 (f64* (bits->f64 (c/get-u64 b 16)) (nth 2 cfg)))))))
+                   bs)))
+      (map "ss" (car live) "bc2s" (cadr live) "b1" (r32 (cadr cfg))
+           "omb1" (r32 (f64- 1.0 (cadr cfg))) "b2" (r32 (nth 2 cfg))
+           "omb2" (r32 (f64- 1.0 (nth 2 cfg))) "eps" (r32 (nth 3 cfg))
+           "decay" (r32 (f64- 1.0 (f64* (car cfg) (nth 4 cfg))))
+           "inv" (if (null inv-lit) 1.0 (r32 inv-lit)))))
+
+  ;; CPU or CUDA guarded AdamW. The flag decides first on CPU, because a
+  ;; skipped step must not even read the step state: its contents belong to
+  ;; the next live step, and a read of stale or hostile state should not be
+  ;; able to poison or fault a step that changes nothing.
+  (def- og-adam-run ((st Rt) (ss any) (cfg any) (bs any) (inv-lit any)) -> any !ffi
+    (cond ((dry? st) (og-done st "adamw"))
+          ((and (not (c/rt-is-cuda st)) (not (fx= (flag-word st (nth 4 ss)) 0))) (og-done st "adamw"))
+          (t (og-adam-live st ss cfg bs inv-lit))))
+
+  ;; One guarded AdamW step that runs, so its state may be read.
+  (def- og-adam-live ((st Rt) (ss any) (cfg any) (bs any) (inv-lit any)) -> any !ffi
+    (let* ((p (og-scalars st ss cfg bs inv-lit)) (n (c/tensorslot-numel (car ss)))
+           (k (gkind (c/tensorslot-dtype (cadr ss)))) (q (slot-ptrs ss nil))
+           (use-inv (not (and (null (nth 6 ss)) (null inv-lit)))) (has-wd (not (f64= (nth 4 cfg) 0.0))))
+      (cond ((not (c/rt-is-cuda st))
+             (cpu-og-adam! st ss p n k use-inv has-wd)
+             (og-done st "adamw"))
+            (t (og-finish st "adamw"
+                 (c/launch! st "alien_og_adamw" (og-grid n 256) 256 0
+                            (append (c/list-take q 4)
+                              (list (c/a-u64 n) (c/a-u32 k) (nth 4 q) (c/a-ptr 0) (nth 5 q) (nth 6 q)
+                                    (c/a-f32 (getf p "inv" 1.0)) (c/a-u32 (if use-inv 1 0)) (c/a-u32 (if has-wd 1 0))
+                                    (c/a-f64 (car cfg)) (c/a-f64 (cadr cfg)) (c/a-f64 (nth 2 cfg))
+                                    (c/a-f32 (getf p "b1" 0.0)) (c/a-f32 (getf p "omb1" 0.0))
+                                    (c/a-f32 (getf p "b2" 0.0)) (c/a-f32 (getf p "omb2" 0.0))
+                                    (c/a-f32 (getf p "eps" 0.0)) (c/a-f32 (getf p "decay" 0.0))
+                                    (c/a-f32 (getf p "ss" 0.0)) (c/a-f32 (getf p "bc2s" 0.0))))
+                            "ADAMW_STEP_GUARDED"))))))
+
+  ;; Pointer arguments of slots, 0 for an absent one.
+  (def- slot-ptrs ((ss any) (acc any)) -> any
+    (if (null ss) (reverse acc) (slot-ptrs (cdr ss) (cons (c/a-ptr (slot-ptr (car ss))) acc))))
+
+  ;; Bytes of a host slot.
+  (def- host-bytes ((st Rt) (s any)) -> str !ffi (c/mem-read st (slot-ptr s) (c/tensorslot-nbytes s)))
+
+  ;; Writes a host slot back and retires packed copies of it.
+  (def- host-write! ((st Rt) (s any) (bs str)) -> bool !ffi
+    (if (fx= (len bs) 0) t
+      (progn (c/rt-driver st "host-slot-written" (list (c/tensorslot-handle s) (slot-ptr s)))
+             (c/mem-write! st (slot-ptr s) bs))))
+
+  ;; CPU guarded AdamW, one rounding per operation.
+  (def- cpu-og-adam! ((st Rt) (ss any) (p any) (n i64) (k i64)
+                      (use-inv bool) (has-wd bool)) -> bool !ffi
+    (let* ((inv (cond ((not use-inv) nil)
+                      ((not (null (nth 6 ss))) (c/f32-at (c/mem-read st (slot-ptr (nth 6 ss)) 4) 0)) (t (getf p "inv" 1.0))))
+           (out (cpu-og-go (host-bytes st (car ss)) (host-bytes st (cadr ss)) (host-bytes st (nth 2 ss))
+                           (host-bytes st (nth 3 ss)) p n k inv has-wd 0 nil nil nil)))
+      (host-write! st (car ss) (string-join (car out) ""))
+      (host-write! st (nth 2 ss) (string-join (cadr out) ""))
+      (host-write! st (nth 3 ss) (string-join (nth 2 out) ""))))
+
+  ;; Guarded AdamW elements. Returns the new parameter and moment pieces.
+  (def- cpu-og-go ((wb str) (gb str) (mb str) (vb str) (p any) (n i64) (k i64) (inv any) (has-wd bool)
+                   (i i64) (aw any) (am any) (av any)) -> any
+    (if (fx>= i n) (list (reverse aw) (reverse am) (reverse av))
+      (let* ((o (fx* i 4)) (g0 (og-elem gb i k)) (g (if (null inv) g0 (mul32 g0 inv)))
+             (w0 (c/f32-at wb o)) (w (if has-wd (mul32 w0 (getf p "decay" 0.0)) w0))
+             (m (add32 (mul32 (getf p "b1" 0.0) (c/f32-at mb o)) (mul32 (getf p "omb1" 0.0) g)))
+             (v (add32 (mul32 (getf p "b2" 0.0) (c/f32-at vb o)) (mul32 (getf p "omb2" 0.0) (mul32 g g))))
+             (d (add32 (r32 (f64/ (r32 (f64sqrt v)) (getf p "bc2s" 1.0))) (getf p "eps" 0.0)))
+             (nw (r32 (f64- w (mul32 (getf p "ss" 0.0) (r32 (f64/ m d)))))))
+        (cpu-og-go wb gb mb vb p n k inv has-wd (fx+ i 1) (cons (c/f32-bytes nw) aw)
+                   (cons (c/f32-bytes m) am) (cons (c/f32-bytes v) av)))))
+
+  ;; Guarded rowwise Adagrad. v and d are saturated wire sizes.
+  (def- og-adagrad ((st Rt) (ss any) (v i64) (d i64) (cfg any) (inv-lit any)) -> any !ffi
+    (let ((e (og-ready st)) (vd (if (or (< v 0) (<= d 0)) -1 (c/sat* v d))))
+      (cond (e e)
+            ((or (not (c/f64-nonneg? (car cfg))) (not (c/f32-finite? (car cfg)))
+                 (not (c/f64-nonneg? (cadr cfg))) (not (c/f32-finite? (cadr cfg)))
+                 (not (f64> (r32 (nth 2 cfg)) 0.0)) (not (c/f32-finite? (nth 2 cfg))) (not (inv-ok? inv-lit)))
+             (c/err "BAD_ARG" "ROWWISE_ADAGRAD_GUARDED bad hyperparameters"))
+            ((or (not (flag? st (nth 3 ss))) (not (resident? st (car ss)))
+                 (not (resident? st (cadr ss))) (not (resident? st (nth 2 ss)))
+                 (readonly? st (car ss)) (readonly? st (nth 2 ss))
+                 (not (fx= (c/tensorslot-dtype (car ss)) 0))
+                 (not (fx= (c/tensorslot-dtype (nth 2 ss)) 0))
+                 (< (gkind (c/tensorslot-dtype (cadr ss))) 0) (not (aux? st nil (nth 4 ss))))
+             (c/err "BAD_DTYPE" "ROWWISE_ADAGRAD_GUARDED invalid operand dtype/backend/alignment"))
+            ((or (< vd 0) (> d 2147483647) (not (fx= (c/tensorslot-numel (car ss)) vd))
+                 (not (fx= (c/tensorslot-numel (cadr ss)) vd)) (not (fx= (c/tensorslot-numel (nth 2 ss)) v)))
+             (c/err "SHAPE_MISMATCH" "ROWWISE_ADAGRAD_GUARDED weight/grad [V, D] / sum [V] mismatch"))
+            ((og-alias? ss (list 0 2)) (c/err "BAD_ARG" "ROWWISE_ADAGRAD_GUARDED updated tensors alias"))
+            (t (og-adagrad-run st ss v d cfg inv-lit)))))
+
+  ;; CPU or CUDA rowwise Adagrad.
+  (def- og-adagrad-run ((st Rt) (ss any) (v i64) (d i64) (cfg any) (inv-lit any)) -> any !ffi
+    (let* ((k (gkind (c/tensorslot-dtype (cadr ss)))) (use-inv (not (and (null (nth 4 ss)) (null inv-lit))))
+           (has-wd (not (f64= (cadr cfg) 0.0))) (q (slot-ptrs ss nil)))
+      (cond ((dry? st) (og-done st "adagrad"))
+            ((not (c/rt-is-cuda st))
+             (if (fx= (flag-word st (nth 3 ss)) 0) (cpu-adagrad! st ss v d cfg inv-lit k))
+             (og-done st "adagrad"))
+            (t (og-finish st "adagrad"
+                 (c/launch! st "alien_og_adagrad" (og-grid v 8) 256 0
+                            (append (c/list-take q 3)
+                              (list (c/a-u64 v) (c/a-u64 d) (c/a-u32 k) (nth 3 q) (c/a-ptr 0) (nth 4 q)
+                                    (c/a-f32 (if (null inv-lit) 1.0 inv-lit))
+                                    (c/a-u32 (if use-inv 1 0)) (c/a-u32 (if has-wd 1 0))
+                                    (c/a-f32 (car cfg)) (c/a-f32 (cadr cfg))
+                                    (c/a-f32 (nth 2 cfg)) (c/a-f32 (f64 d))))
+                            "ROWWISE_ADAGRAD_GUARDED"))))))
+
+  ;; CPU rowwise Adagrad with the kernel's 32-lane reduction order.
+  (def- cpu-adagrad! ((st Rt) (ss any) (v i64) (d i64) (cfg any) (inv-lit any) (k i64)) -> bool !ffi
+    (let* ((inv (cond ((not (null (nth 4 ss))) (c/f32-at (c/mem-read st (slot-ptr (nth 4 ss)) 4) 0))
+                      ((null inv-lit) nil) (t (r32 inv-lit))))
+           (out (adagrad-rows (host-bytes st (car ss)) (host-bytes st (cadr ss)) (host-bytes st (nth 2 ss))
+                              v d cfg inv k 0 nil nil)))
+      (host-write! st (car ss) (string-join (car out) ""))
+      (host-write! st (nth 2 ss) (string-join (cadr out) ""))))
+
+  ;; Effective Adagrad gradient of element idx.
+  (def- ada-g ((wb str) (gb str) (idx i64) (wd f64) (inv any) (k i64)) -> f64
+    (let* ((g (og-elem gb idx k)) (g1 (if (null inv) g (mul32 g inv))))
+      (if (f64= wd 0.0) g1 (add32 g1 (mul32 (r32 wd) (c/f32-at wb (fx* idx 4)))))))
+
+  ;; Rows of CPU Adagrad. Returns the new weight and sum pieces.
+  (def- adagrad-rows ((wb str) (gb str) (sb str) (v i64) (d i64) (cfg any) (inv any) (k i64)
+                      (r i64) (aw any) (as any)) -> any
+    (if (fx>= r v) (list (reverse aw) (reverse as))
+      (let* ((base (fx* r d)) (lanes (lane-sums wb gb base d (cadr cfg) inv k 0 nil nil (zero-lanes 32)))
+             (s2 (add32 (c/f32-at sb (fx* r 4)) (r32 (f64/ (car (shuffle-sum lanes 16)) (r32 (f64 d))))))
+             (scale (r32 (f64/ (r32 (car cfg)) (add32 (r32 (f64sqrt s2)) (r32 (nth 2 cfg)))))))
+        (adagrad-rows wb gb sb v d cfg inv k (fx+ r 1)
+                      (ada-apply wb gb base d (cadr cfg) inv k scale 0 aw) (cons (c/f32-bytes s2) as)))))
+
+  ;; n zero lanes.
+  (def- zero-lanes ((n i64)) -> any (if (fx= n 0) nil (cons 0.0 (zero-lanes (fx- n 1)))))
+
+  ;; Per-lane sums of squares, one round of 32 lanes at a time. cur holds the
+  ;; lanes still to visit in this round and done the visited ones.
+  (def- lane-sums ((wb str) (gb str) (base i64) (d i64) (wd f64) (inv any) (k i64) (j i64)
+                   (cur any) (done any) (lanes any)) -> any
+    (cond ((and (null cur) (null done) (fx< j d)) (lane-sums wb gb base d wd inv k j lanes nil nil))
+          ((null cur) (if (null done) lanes (lane-sums wb gb base d wd inv k j nil nil (reverse done))))
+          ((fx>= j d) (append (reverse done) cur))
+          (t (let ((g (ada-g wb gb (fx+ base j) wd inv k)))
+               (lane-sums wb gb base d wd inv k (fx+ j 1) (cdr cur)
+                          (cons (add32 (car cur) (mul32 g g)) done) nil)))))
+
+  ;; Warp shuffle reduction, offsets 16 down to 1.
+  (def- shuffle-sum ((lanes any) (off i64)) -> any
+    (if (fx= off 0) lanes
+      (shuffle-sum (shuffle-step lanes off 0 nil) (/ off 2))))
+
+  ;; One shuffle offset.
+  (def- shuffle-step ((lanes any) (off i64) (i i64) (acc any)) -> any
+    (if (fx>= i 32) (reverse acc)
+      (shuffle-step lanes off (fx+ i 1) (cons (add32 (nth i lanes) (nth (fxxor i off) lanes)) acc))))
+
+  ;; Applies one Adagrad row in front of the weight pieces.
+  (def- ada-apply ((wb str) (gb str) (base i64) (d i64) (wd f64) (inv any) (k i64)
+                   (scale f64) (j i64) (acc any)) -> any
+    (if (fx>= j d) acc
+      (let* ((idx (fx+ base j)) (w (c/f32-at wb (fx* idx 4)))
+             (nw (r32 (f64- w (mul32 (ada-g wb gb idx wd inv k) scale)))))
+        (ada-apply wb gb base d wd inv k scale (fx+ j 1) (cons (c/f32-bytes nw) acc)))))
+
+  ;; GRAD_GUARD_STEP_ADVANCE.
+  (def- og-advance ((st Rt) (flag any) (state any) (b1 f64) (b2 f64)) -> any !ffi
+    (let ((e (og-ready st)))
+      (cond (e e)
+            ((or (not (flag? st flag)) (readonly? st state) (not (aux? st state nil)))
+             (c/err "BAD_DTYPE" "GRAD_GUARD_STEP_ADVANCE needs i32/u32 flag and writable f64[3] state"))
+            ((or (alias? flag state) (not (c/f64-in-01? b1)) (not (c/f64-in-01? b2)))
+             (c/err "BAD_ARG" "GRAD_GUARD_STEP_ADVANCE bad betas or aliasing flag/state"))
+            ((dry? st) (og-done st "advances"))
+            ((not (c/rt-is-cuda st))
+             (if (fx= (flag-word st flag) 0)
+               (let ((b (c/mem-read st (slot-ptr state) 24)))
+                 (c/mem-write! st (slot-ptr state)
+                   (cat (bytes-u64 (f64->bits (f64+ (bytes-f64-at b 0) 1.0)))
+                        (bytes-u64 (f64->bits (f64* (bytes-f64-at b 8) b1)))
+                        (bytes-u64 (f64->bits (f64* (bytes-f64-at b 16) b2)))))))
+             (og-done st "advances"))
+            (t (og-finish st "advances"
+                 (c/launch! st "alien_og_step_advance" 1 1 0
+                            (list (c/a-ptr (slot-ptr flag)) (c/a-ptr (slot-ptr state))
+                                  (c/a-ptr 0) (c/a-f64 b1) (c/a-f64 b2)) "GRAD_GUARD_STEP_ADVANCE"))))))
+
+  ;; GRAD_GUARD_SCALE_SET. It has no dry form, because a plan warmup reads it.
+  (def- og-scale ((st Rt) (inv any) (v f64)) -> any !ffi
+    (let ((e (og-ready st)))
+      (cond (e e)
+            ((or (readonly? st inv) (not (aux? st nil inv)) (not (inv-ok? v)))
+             (c/err "BAD_ARG" "GRAD_GUARD_SCALE_SET needs a writable f32 tensor and a finite value > 0"))
+            (t (let ((w (word-set! st inv (f64->f32-bits v) "GRAD_GUARD_SCALE_SET memset failed")))
+                 (if w w (progn (og-count! st "scale-sets") (c/ok ""))))))))
+
+  ;; Verdict of one ticket: "0", "1", "pending", "expired", or 'error. The
+  ;; ring word is read only after its event has completed. The ticket is an
+  ;; unsigned wire value and can be a BigInt.
+  (def- poll-state ((st Rt) (ticket any) (wait bool)) -> any !ffi
+    (let* ((slot (mod ticket 16)) (entry (map-get-or (getf (og st) "ring" (map)) slot nil))
+           (cuda (c/rt-is-cuda st)))
+      (if (or (null entry) (not (= (car entry) ticket))) "expired"
+        (let ((rc (if (fx> (nth 2 entry) 0)
+                    (c/rt-rc (c/rt-driver st (if wait "cu-event-synchronize" "cu-event-query") (list (nth 2 entry)))) 0)))
+          (if (and cuda wait) (og-count! st "waits"))
+          (cond ((fx= rc 600) (og-count! st "poll-pending") "pending")
+                ((not (fx= rc 0)) (c/rt-poison! st) 'error)
+                (t (let ((w (if (null (cadr entry)) (c/rt-driver st "poll-ring-read" (list slot)) (cadr entry))))
+                     (cond ((not (fixnump w)) (c/rt-poison! st) 'error)
+                           (t (og-count! st "poll-ready") (if (fx= w 0) "0" "1"))))))))))
+
+  ;; GRAD_FINITE_POLL_ASYNC and the previous ticket's verdict.
+  (def- og-poll ((st Rt) (flag any)) -> any !ffi
+    (let ((e (og-ready st)))
+      (cond (e e)
+            ((not (flag? st flag)) (c/err "BAD_DTYPE" "GRAD_FINITE_POLL_ASYNC flag must be i32/u32"))
+            ((and (c/rt-is-cuda st) (c/rt-capturing? st))
+             (c/err "ERR_INVALID_ARG" "GRAD_FINITE_POLL_ASYNC is not allowed during capture"))
+            (t (let* ((m (og st)) (prev (getf m "next-ticket" 0)) (ticket (+ prev 1)) (slot (mod ticket 16))
+                      (ev (if (c/rt-is-cuda st)
+                            (c/rt-driver st "cu-event-record-d2h" (list (slot-ptr flag) slot (c/rt-stream st)))
+                            'unhandled))
+                      ;; The in-memory device has no queue, so its word is final now.
+                      (word (if (eq ev 'unhandled) (flag-word st flag) nil)))
+                 (if (not (or (eq ev 'unhandled) (and (fixnump ev) (fx> ev 0))))
+                   (progn (c/rt-poison! st) (c/err "ERR_CUDA" "GRAD_FINITE_POLL_ASYNC enqueue failed"))
+                   (progn
+                     (og! st (put (put (put m "ring" (put (getf m "ring" (map)) slot (list ticket word (if (fixnump ev) ev 0))))
+                                       "next-ticket" ticket) "pinned" (c/rt-is-cuda st)))
+                     (og-count! st "polls")
+                     (let ((p (if (> prev 0) (poll-state st prev nil) "none")))
+                       (if (eq p 'error)
+                         (c/err "ERR_CUDA" "GRAD_FINITE_POLL_ASYNC previous ticket event query failed")
+                         (c/ok (cat (str ticket) " " p)))))))))))
+
+  ;; GRAD_FINITE_INFO telemetry.
+  (def- og-info ((st Rt)) -> any !ffi
+    (let ((m (og st)))
+      (c/ok (cat "inits=" (str (getf m "inits" 0)) " checks=" (str (getf m "checks" 0))
+                 " adamw=" (str (getf m "adamw" 0)) " adagrad=" (str (getf m "adagrad" 0))
+                 " advances=" (str (getf m "advances" 0)) " scale_sets=" (str (getf m "scale-sets" 0))
+                 " dry=" (str (getf m "dry" 0)) " polls=" (str (getf m "polls" 0))
+                 " poll_ready=" (str (getf m "poll-ready" 0))
+                 " poll_pending=" (str (getf m "poll-pending" 0))
+                 " poll_waits=" (str (getf m "waits" 0))
+                 " module=" (if (c/ptx-loaded? st "optim-guard") "1" "0")
+                 " pinned=" (if (getf m "pinned" nil) "1" "0")))))
+
+  ;; Guard arity by verb id, in wire tokens.
+  (def- og-arity? ((vid i64) (n i64)) -> bool
+    (let ((r (nth (fx- vid 1) (list (list 4 4) (list 5 5) (list 14 15) (list 12 13) (list 7 7)
+                                    (list 5 5) (list 4 4) (list 4 4) (list 4 4) (list 3 1000000)))))
+      (and (fx>= n (car r)) (fx<= n (cadr r)))))
+
+  ;; Handle token of a guard operand, or 'bad for one that is no number.
+  (def- og-slot ((st Rt) (tok str)) -> any !ffi
+    (let ((h (c/parse-u64 tok))) (if (null h) 'bad (c/rt-tensor-get st h))))
+
+  ;; Slots of handle tokens, in order.
+  (def- og-slots ((st Rt) (toks any) (acc any)) -> any !ffi
+    (if (null toks) (reverse acc) (og-slots st (cdr toks) (cons (og-slot st (car toks)) acc))))
+
+  ;; Error for handles that are malformed or stale, or nil.
+  (def- stale-err ((ss any) (verb str)) -> any
+    (cond ((c/any? ss (lambda (s) (eq s 'bad))) (c/err "ERR_STALE_HANDLE" "optim guard invalid handle"))
+          ((c/any? ss (lambda (s) (null s))) (c/err "ERR_STALE_HANDLE" (cat verb " stale handle")))
+          (t nil)))
+
+  ;; True for an h:<handle> reference token.
+  (def- ref? ((tok str)) -> bool (prefix? tok "h:"))
+  ;; Slot named by an h:<handle> reference token.
+  (def- ref-slot ((st Rt) (tok str)) -> any !ffi
+    (og-slot st (sub tok 2 (len tok))))
+
+  ;; Total token bytes, for the 64 KiB cap of the guard parser.
+  (def- tok-bytes ((a (list str)) (n i64)) -> i64 (if (null a) n (tok-bytes (cdr a) (+ n (len (car a))))))
+
+  ;; Guard dispatcher. Scalars parse first, so ERR_PARSE keeps its precedence
+  ;; over stale handles, except that a stale AdamW handle beats a bad step.
+  ;; An unknown name gives nil, so another module can own it.
+  (def- guard-dispatch ((st Rt) (verb str) (a (list str))) -> any !ffi
+    (let ((vid (name-id verb (guard-names) 1)))
+      (cond ((fx= vid 0) nil)
+            ((not (og-arity? vid (fx+ (len a) 3)))
+             (c/err "ERR_PARSE" "optim guard wrong argument count"))
+            ((fx= vid 10) (og-info st))
+            ((fx= vid 3) (guard-adamw st a))
+            ((fx= vid 4) (guard-adagrad st a))
+            (t (guard-go st vid verb a)))))
+
+  ;; Guard verbs with at most two handles.
+  (def- guard-go ((st Rt) (vid i64) (verb str) (a (list str))) -> any !ffi
+    (let* ((b1 (if (fx= vid 5) (c/arg-bits a 2) 0.0)) (b2 (if (fx= vid 5) (c/arg-bits a 3) 0.0))
+           (v (if (fx= vid 6) (c/arg-bits a 1) 0.0)) (poll (or (fx= vid 8) (fx= vid 9)))
+           (ticket (if poll (c/arg-u64 a 0) 0))
+           (ss (if poll nil (og-slots st (c/list-take a (if (or (fx= vid 2) (fx= vid 5)) 2 1)) nil)))
+           (stale (stale-err ss verb)))
+      (cond ((or (null b1) (null b2) (null v)) (c/err "ERR_PARSE" "optim guard bad scalar argument"))
+            ((> (tok-bytes a 0) 65536) (c/err "ERR_PARSE" "optim guard token length exceeds limit"))
+            ((null ticket) (c/err "ERR_PARSE" "optim guard parse error"))
+            (stale stale)
+            ((fx= vid 1) (og-init st (car ss)))
+            ((fx= vid 2) (og-check st (car ss) (cadr ss)))
+            ((fx= vid 5) (og-advance st (car ss) (cadr ss) b1 b2))
+            ((fx= vid 6) (og-scale st (car ss) v))
+            ((fx= vid 7) (og-poll st (car ss)))
+            (t (guard-poll st ticket (fx= vid 9))))))
+
+  ;; GRAD_FINITE_POLL_READ and GRAD_FINITE_POLL_WAIT.
+  (def- guard-poll ((st Rt) (ticket any) (wait bool)) -> any !ffi
+    (let ((e (og-ready st)))
+      (cond (e e)
+            ((and wait (c/rt-is-cuda st) (c/rt-capturing? st))
+             (c/err "ERR_INVALID_ARG" "GRAD_FINITE_POLL_WAIT is not allowed during capture"))
+            (t (let ((p (poll-state st ticket wait)))
+                 (if (eq p 'error) (c/err "ERR_CUDA" "poll event query failed") (c/ok p)))))))
+
+  ;; ADAMW_STEP_GUARDED tokens.
+  (def- guard-adamw ((st Rt) (a (list str))) -> any !ffi
+    (let* ((cfg (bits-count (c/list-drop a 5) 5 nil)) (full (fx= (len a) 12))
+           (sr (ref? (c/arg-str a 10))) (ir (and full (ref? (c/arg-str a 11))))
+           (ss (append (og-slots st (c/list-take a 5) nil)
+                       (list (if sr (ref-slot st (c/arg-str a 10)) nil) (if ir (ref-slot st (c/arg-str a 11)) nil))))
+           (live (append (c/list-take ss 5) (append (if sr (list (nth 5 ss)) nil) (if ir (list (nth 6 ss)) nil))))
+           (step (if sr 0 (c/arg-i64 a 10))) (inv (if (and full (not ir)) (c/arg-bits a 11) nil))
+           (stale (stale-err live "ADAMW_STEP_GUARDED")))
+      (cond ((null cfg) (c/err "ERR_PARSE" "ADAMW_STEP_GUARDED bad hyperparameters"))
+            ((> (tok-bytes a 0) 65536) (c/err "ERR_PARSE" "optim guard token length exceeds limit"))
+            (stale stale)
+            ((or (null step) (and full (not ir) (null inv)))
+             (c/err "ERR_PARSE" "ADAMW_STEP_GUARDED bad step or inv_scale"))
+            (t (og-adamw st ss cfg step inv)))))
+
+  ;; A fixed count of guard scalars from the front of a list, or nil.
+  (def- bits-count ((a (list str)) (k i64) (acc any)) -> any
+    (if (fx= k 0) (reverse acc)
+      (let ((v (c/arg-bits a 0))) (if (null v) nil (bits-count (cdr a) (fx- k 1) (cons v acc))))))
+
+  ;; ROWWISE_ADAGRAD_GUARDED tokens.
+  (def- guard-adagrad ((st Rt) (a (list str))) -> any !ffi
+    (let* ((cfg (bits-count (c/list-drop a 6) 3 nil)) (v (c/arg-dim a 4)) (d (c/arg-dim a 5))
+           (full (fx= (len a) 10)) (ir (and full (ref? (c/arg-str a 9))))
+           (ss (append (og-slots st (c/list-take a 4) nil) (list (if ir (ref-slot st (c/arg-str a 9)) nil))))
+           (inv (if (and full (not ir)) (c/arg-bits a 9) nil))
+           (stale (stale-err (if ir ss (c/list-take ss 4)) "ROWWISE_ADAGRAD_GUARDED")))
+      (cond ((null cfg) (c/err "ERR_PARSE" "ROWWISE_ADAGRAD_GUARDED bad hyperparameters"))
+            ((> (tok-bytes a 0) 65536) (c/err "ERR_PARSE" "optim guard token length exceeds limit"))
+            ((or (null v) (null d)) (c/err "ERR_PARSE" "optim guard parse error"))
+            (stale stale)
+            ((and full (not ir) (null inv)) (c/err "ERR_PARSE" "ROWWISE_ADAGRAD_GUARDED bad inv_scale"))
+            (t (og-adagrad st ss v d cfg inv)))))
+
+  ;; ---- Pretraining ----
+  ;; Validation runs before the context loads, so a bad operand never
+  ;; allocates partials or poisons a capture. Codes keep their legacy
+  ;; meaning: -1 parse, -2 invalid, -3 dtype.
+
+  ;; Pretrain state.
+  (def- pt ((st Rt)) -> any !ffi (c/rt-sub st "pretrain"))
+  ;; Stores pretrain state.
+  (def- pt! ((st Rt) (m any)) -> bool !ffi (c/rt-sub-set! st "pretrain" m))
+
+  ;; Validation failure in legacy wording.
+  (def- pt-fail ((rc i64) (verb str)) -> any
+    (c/err (cond ((fx= rc -1) "ERR_PARSE") ((fx= rc -3) "ERR_DTYPE") (t "ERR_INVALID_ARG"))
+           (cat verb ": validation failed (" (str rc) ")")))
+
+  ;; First operand code from (required mask need) specs.
+  (def- pt-needs ((vs any) (ss any)) -> i64
+    (if (null ss) 0
+      (let ((rc (c/need-rc (car vs) (car (car ss)) (cadr (car ss)) (nth 2 (car ss)))))
+        (if (fx= rc 0) (pt-needs (cdr vs) (cdr ss)) rc))))
+
+  ;; Operand specs as written-range pairs.
+  (def- pt-specs ((vs any) (ns any)) -> any
+    (if (null vs) nil (cons (list (car vs) (car ns)) (pt-specs (cdr vs) (cdr ns)))))
+
+  ;; Full operand validation: needs first, then written ranges.
+  (def- pt-validate ((vs any) (ss any) (ns any) (written any) (allow any)) -> i64
+    (let ((rc (pt-needs vs ss)))
+      (cond ((not (fx= rc 0)) rc)
+            ((c/disjoint? (pt-specs vs ns) written allow) 0)
+            (t -2))))
+
+  ;; Partial rows and sumsq capacity from the SM count.
+  (def- pt-caps ((st Rt)) -> any !ffi
+    (let ((n (c/rt-sm-count st))) (list (* n 2) (* n 4))))
+
+  ;; Bytes of one partial buffer: gradient rows, then f64 sums and u32 flags.
+  (def- pt-part-bytes ((caps any)) -> i64 (+ (* (car caps) 32768) (* (cadr caps) 12)))
+
+  ;; Loads the module and warms the default stream's partials.
+  (def- pt-ctx ((st Rt)) -> any !ffi
+    (cond ((getf (pt st) "ready" nil) nil)
+          ((or (not (c/rt-is-cuda st)) (fx= (c/rt-cu st) 0))
+           (c/err "ERR_NO_CUDA" "pretrain verbs require a CUDA session"))
+          (t (let ((e (c/ptx-load! st "pretrain" "ERR_CAPTURE"
+                                   "run PT_PREPARE (or one eager pretrain verb) before CUDA Graph capture")))
+               (if e e (pt-warm st))))))
+
+  ;; First partial buffer, kernel attributes and the auxiliary stream. A fork
+  ;; before the first kernel has made that stream already, and it stays.
+  (def- pt-warm ((st Rt)) -> any !ffi
+    (let ((p (if (c/rt-capturing? st) 0 (c/rt-dev-alloc! st (pt-part-bytes (pt-caps st))))))
+      (if (fx= p 0) (c/err "ERR_OOM" "pretrain partial buffer allocation failed")
+        (let ((smem (fx= (c/rt-rc (c/rt-driver st "cu-func-set-attribute" (list "alien_pt_xent_smem" 8 131072))) 0))
+              (aux (cond ((c/rt-mock? st) 0) ((> (getf (pt st) "aux" 0) 0) (getf (pt st) "aux" 0))
+                         (t (c/rt-driver st "aux-ensure" nil)))))
+          (if smem (c/rt-driver st "cu-func-set-attribute" (list "alien_pt_xent_smem" 9 100)))
+          (pt! st (put (put (put (put (pt st) "ready" t) "smem-ok" smem)
+                            "aux" (cond ((eq aux 'unhandled) (+ (c/rt-stream st) 1))
+                                        ((and (fixnump aux) (fx> aux 0)) aux) (t 0)))
+                       "parts" (map (c/rt-config st "default-stream" (c/rt-stream st)) (map "ptr" p "gptr" 0))))
+          nil))))
+
+  ;; Context after successful validation.
+  (def- pt-validated ((st Rt) (rc i64) (verb str)) -> any !ffi
+    (if (fx= rc 0) (pt-ctx st) (pt-fail rc verb)))
+
+  ;; Per-stream partials, as w8f_pt_part_manage runs them in C. A capture
+  ;; promotes the warmed buffer and notes its graph slot, and eager work
+  ;; never shares a buffer with a graph. Outside capture the call first
+  ;; reclaims graph buffers that no live graph can replay into, and a stream
+  ;; with no entry recycles one whose stream was destroyed, retiring a graph
+  ;; buffer that a live graph still holds. Captures on destroyed streams
+  ;; therefore no longer exhaust the 32 entries for good: dead graphs give
+  ;; their buffers back, and only the bounded live records can fill them.
+  (def- pt-part ((st Rt)) -> any !ffi
+    (if (c/rt-capturing? st) (pt-part-capture st)
+      (progn (reclaim-parts! st) (pt-part-eager st))))
+
+  ;; Capture path: only a warmed buffer, promoted on first use. An untracked
+  ;; capture notes no graph, as rt_cgraph_note_use does, so the next eager
+  ;; call reclaims its buffer instead of holding it forever.
+  (def- pt-part-capture ((st Rt)) -> any !ffi
+    (let* ((parts (getf (pt st) "parts" (map))) (stream (c/rt-stream st)) (e (map-get-or parts stream nil))
+           (p (getf e "ptr" 0)) (gp (getf e "gptr" 0)) (gid (c/rt-graph-gid st))
+           (gs (if (fx= gp 0) nil (getf e "graphs" nil)))
+           (next (if (or (fx= gid 0) (not (null (member gid gs)))) gs (cons gid gs))))
+      (if (and (fx= p 0) (fx= gp 0))
+        (c/err "ERR_CAPTURE"
+          "PT_NORM_BWD/PT_LN_BWD/PT_SUMSQ: run one eagerly on this stream before CUDA Graph capture")
+        (progn (part! st parts stream
+                      (map "ptr" (if (fx= gp 0) 0 p) "gptr" (if (fx= gp 0) p gp) "graphs" next))
+               (cons 'ok (if (fx= gp 0) p gp))))))
+
+  ;; Frees retired graph partials no live graph holds, then demotes or frees
+  ;; the graph buffer of every entry in the same state. Graphs are named by
+  ;; slot here rather than by capture sequence, which can only keep a buffer
+  ;; a little longer when a slot is reused.
+  (def- reclaim-parts! ((st Rt)) -> bool !ffi
+    (let* ((live (c/rt-config st "live-graphs" nil)) (parts (getf (pt st) "parts" (map)))
+           (retired (keep-live st (getf (pt st) "gretired" nil) live nil))
+           (kept (reclaim-entries st parts (map-keys parts) live)))
+      (pt! st (put (put (pt st) "parts" kept) "gretired" retired))))
+
+  ;; One entry at a time. A dead graph buffer becomes the eager buffer when
+  ;; the entry has none, because the stream was synchronized at capture
+  ;; begin and again before the graph or the stream was destroyed.
+  (def- reclaim-entries ((st Rt) (parts any) (ks any) (live any)) -> any !ffi
+    (if (null ks) parts
+      (let* ((e (get parts (car ks))) (p (getf e "ptr" 0)) (gp (getf e "gptr" 0)))
+        (reclaim-entries st
+          (cond ((or (fx= gp 0) (graph-live? (getf e "graphs" nil) live)) parts)
+                ((> p 0) (c/rt-dev-free! st gp) (put parts (car ks) (map "ptr" p "gptr" 0 "graphs" nil)))
+                (t (put parts (car ks) (map "ptr" gp "gptr" 0 "graphs" nil))))
+          (cdr ks) live))))
+
+  ;; Eager path after reclamation: this stream's buffer, a fresh one beside a
+  ;; live graph buffer, a recycled destroyed stream, or a new entry.
+  (def- pt-part-eager ((st Rt)) -> any !ffi
+    (let* ((parts (getf (pt st) "parts" (map))) (stream (c/rt-stream st)) (e (map-get-or parts stream nil))
+           (retired (getf (pt st) "gretired" nil))
+           (dead (if (null e)
+                   (dead-stream parts (map-keys parts) (c/rt-live-streams st) (len retired)) nil))
+           (old (cond (e (getf e "ptr" 0)) (dead (getf (get parts dead) "ptr" 0)) (t 0)))
+           (kept (if (null dead) parts (del parts dead))))
+      (cond ((> old 0)
+             (if dead (retire-part! st (get parts dead)))
+             (if (null e) (part! st kept stream (map "ptr" old "gptr" 0 "graphs" nil)))
+             (cons 'ok old))
+            ((and (null e) (null dead) (fx>= (len (map-keys parts)) 32))
+             (c/err "ERR_OOM" "PT_NORM_BWD used on too many streams (max 32)"))
+            (t (let ((n (c/rt-dev-alloc! st (pt-part-bytes (pt-caps st)))))
+                 (if (fx= n 0) (c/err "ERR_OOM" "pretrain dw partial buffer allocation failed")
+                   (progn (if dead (retire-part! st (get parts dead)))
+                          (part! st kept stream
+                                 (if e (put e "ptr" n) (map "ptr" n "gptr" 0 "graphs" nil)))
+                          (cons 'ok n))))))))
+
+  ;; Parks the graph buffer of a recycled entry until its graphs die. The
+  ;; record keeps the spelling of a descriptor zombie, so keep-live reaps it.
+  (def- retire-part! ((st Rt) (e any)) -> bool !ffi
+    (if (fx= (getf e "gptr" 0) 0) t
+      (pt! st (put (pt st) "gretired"
+                   (cons (map "dev" (getf e "gptr" 0) "graphs" (getf e "graphs" nil))
+                         (getf (pt st) "gretired" nil))))))
+
+  ;; Stores one partial entry.
+  (def- part! ((st Rt) (parts any) (stream i64) (e any)) -> bool !ffi
+    (pt! st (put (pt st) "parts" (put parts stream e))))
+
+  ;; An entry this stream may take: an empty one, or one whose stream was
+  ;; destroyed and whose graph buffer still fits in the 32 retired records.
+  ;; live comes from rt-live-streams, so the home stream is never dead and a
+  ;; published empty list leaves no extra stream alive. Nil means that the key
+  ;; is absent: all count as live, which keeps the old fail-closed answer.
+  (def- dead-stream ((parts any) (ks any) (live any) (ng i64)) -> any
+    (cond ((null ks) nil)
+          ((let ((e (get parts (car ks))))
+             (or (and (fx= (getf e "ptr" 0) 0) (fx= (getf e "gptr" 0) 0))
+                 (and live (null (member (car ks) live))
+                      (or (fx= (getf e "gptr" 0) 0) (fx< ng 32)))))
+           (car ks))
+          (t (dead-stream parts (cdr ks) live ng))))
+
+  ;; Pretrain kernel launch.
+  (def- pt-launch ((st Rt) (fn str) (gx i64) (bx i64) (smem i64) (args any) (what str)) -> any !ffi
+    (c/launch! st fn gx bx smem args what))
+
+  ;; Epilogue record, or nil.
+  (def- epilogue ((name str)) -> any
+    (cond ((equal name "none") (list 1 nil nil nil nil))
+          ((equal name "bias") (list 4 t nil nil nil))
+          ((equal name "gelu") (list 32 nil nil nil nil))
+          ((equal name "dgelu") (list 192 nil nil t nil))
+          ((equal name "gelu_aux") (list 160 nil nil nil t))
+          ((equal name "gelu_bias") (list 36 t nil nil nil))
+          ((equal name "gelu_aux_bias") (list 164 t nil nil t))
+          ((equal name "dgelu_bgrad") (list 208 nil t t nil))
+          (t nil)))
+
+  ;; PT_LT_GEMM. Operands validate before alpha and beta narrow.
+  (def- pt-lt ((st Rt) (a (list str))) -> any !ffi
+    (let* ((ep (epilogue (c/arg-str a 0)))
+           (r (if (null ep) (c/err "ERR_PARSE" (cat "PT_LT_GEMM: unknown epilogue '" (c/arg-str a 0) "'"))
+                (views-go st (append (c/list-take (cdr a) 3) (c/list-drop a 11)) nil))))
+      (if (c/err-p r) r
+        (let* ((m (c/parse-int-range (c/arg-str a 4) 1 1073741824))
+               (n (c/parse-int-range (c/arg-str a 5) 1 1073741824))
+               (k (c/parse-int-range (c/arg-str a 6) 1 1073741824))
+               (ta (c/parse-int-range (c/arg-str a 7) 0 1))
+               (tb (c/parse-int-range (c/arg-str a 8) 0 1))
+               (al (c/arg-fin a 9)) (be (c/arg-fin a 10)))
+          (cond ((or (null m) (null n) (null k) (null ta) (null tb) (null al) (null be)
+                     (not (c/f32-ok? al)) (not (c/f32-ok? be)))
+                 (c/err "ERR_PARSE" "PT_LT_GEMM: bad M/N/K/ta/tb/alpha/beta"))
+                ((or (not (c/rt-is-cuda st)) (fx= (c/rt-cu st) 0) (c/rt-mock? st))
+                 (c/err "ERR_UNSUPPORTED" "PT_LT_GEMM requires a physical CUDA backend"))
+                (t (pt-lt-go st (c/value r) ep (list m n k ta tb al be))))))))
+
+  ;; Validation code of a cuBLASLt GEMM: 0, -2 or -3. The three products
+  ;; reach 2^60, one past the largest i64, so they saturate.
+  (def- pt-lt-rc ((vs any) (ep any) (d any)) -> i64
+    (let* ((m (car d)) (n (cadr d)) (k (nth 2 d)) (adt (c/view-dtype (car vs))) (mask (if (fx= adt 0) 1 2))
+           (has-b (or (cadr ep) (nth 2 ep))) (has-a (or (nth 3 ep) (nth 4 ep)))
+           (mk (c/sat* m k)) (kn (c/sat* k n)) (mn (c/sat* m n))
+           (aux (if has-a (c/sat* m (* 8 (c/ceil-div n 8))) 0))
+           (written (cons 2 (append (if (nth 2 ep) (list 3) nil) (if (nth 4 ep) (list 4) nil)))))
+      (cond ((or (not (c/view-present (car vs))) (not (or (fx= adt 0) (fx= adt 8)))) -3)
+            ((not (fx= (pt-needs vs (list (list t mask mk) (list t mask kn) (list t mask mn)
+                                          (list has-b mask n) (list has-a mask aux))) 0))
+             (pt-needs vs (list (list t mask mk) (list t mask kn) (list t mask mn)
+                                (list has-b mask n) (list has-a mask aux))))
+            ((or (and (not has-b) (c/view-present (nth 3 vs))) (and (not has-a) (c/view-present (nth 4 vs)))
+                 (c/any? vs (lambda (v) (and (c/view-present v) (not (fx= (fxand (c/view-ptr v) 255) 0)))))
+                 (not (c/disjoint? (pt-specs vs (list mk kn mn n aux)) written nil))
+                 (and (not (f64= (nth 6 d) 0.0)) (not (or (fx= (car ep) 1) (fx= (car ep) 4)))))
+             -2)
+            (t 0))))
+
+  ;; Validated cuBLASLt dispatch through the driver, which owns descriptors,
+  ;; heuristics, tuning and workspace. The shape cache mirrors its 256 LRU
+  ;; entries, newest first, so a capture can refuse a cold shape.
+  (def- pt-lt-go ((st Rt) (vs any) (ep any) (d any)) -> any !ffi
+    (let* ((rc (pt-lt-rc vs ep d)) (adt (c/view-dtype (car vs)))
+           (key (list (car d) (cadr d) (nth 2 d) (nth 3 d) (nth 4 d) adt (car ep)))
+           (cache (getf (pt st) "lt-cache" nil)) (cold (null (member key cache))))
+      (cond ((not (fx= rc 0)) (pt-fail rc "PT_LT_GEMM"))
+            ((and (c/rt-capturing? st) (fx= (c/rt-cublaslt st) 0))
+             (c/err "ERR_CAPTURE" "cuBLASLt is not initialized; run PT_LT_GEMM once before CUDA Graph capture"))
+            ((and cold (c/rt-capturing? st))
+             (c/err "ERR_CAPTURE" "PT_LT_GEMM shape is cold; run it once before CUDA Graph capture"))
+            (t (let* ((aux-ld (if (or (nth 3 ep) (nth 4 ep)) (* 8 (c/ceil-div (cadr d) 8)) 0))
+                      (r (c/rt-driver st "cublaslt-lt-gemm"
+                                      (list ep (view-ptrs vs) (c/list-take d 5)
+                                            (c/narrow-f32 (nth 5 d)) (c/narrow-f32 (nth 6 d))
+                                            adt aux-ld (c/rt-stream st) cold))))
+                 (cond ((c/err-p r) r)
+                       ((not (fx= (c/rt-rc r) 0))
+                        (c/err "ERR_CUDA" (cat "PT_LT_GEMM cublasLtMatmul failed: status=" (str (c/rt-rc r)))))
+                       (t (pt! st (put (pt st) "lt-cache" (cons key (c/list-take (without key cache nil) 255))))
+                          (c/ok ""))))))))
+
+  ;; List without one key.
+  (def- without ((key any) (xs any) (acc any)) -> any
+    (cond ((null xs) (reverse acc)) ((equal (car xs) key) (without key (cdr xs) acc))
+          (t (without key (cdr xs) (cons (car xs) acc)))))
+
+  ;; LN and register-cached norm backward.
+  (def- pt-backward ((st Rt) (ln bool) (verb str) (a (list str))) -> any !ffi
+    (let* ((rms (and (not ln) (equal (c/arg-str a 0) "rms"))) (dw (if ln 6 7)) (b (if ln a (cdr a)))
+           (r (if (and (not ln) (not rms) (not (equal (c/arg-str a 0) "ln")))
+                (c/err "ERR_PARSE" "PT_NORM_BWD: mode must be ln or rms") (views st b (fx+ dw 1)))))
+      (if (c/err-p r) r
+        (let* ((x (c/list-drop b (fx+ dw 1))) (lim (if ln 8192 2048))
+               (m (c/parse-int-range (c/arg-str x 0) 1 1073741824)) (d (c/parse-int-range (c/arg-str x 1) 1 lim))
+               (eps (c/arg-fin x 2)) (acc (c/parse-int-range (c/arg-str x 3) 0 1)))
+          (if (or (null m) (null d) (null eps) (null acc))
+            (c/err "ERR_PARSE" (cat verb ": bad M/D (D <= " (str lim) ")/eps/accum"))
+            (pt-backward-go st ln rms verb (c/value r) dw m d eps acc))))))
+
+  ;; Validation code of a norm backward.
+  (def- pt-backward-rc ((ln bool) (rms bool) (vs any) (m i64) (d i64) (eps f64)) -> i64
+    (let ((md (* m d)))
+      (cond ((or (not (c/f64-nonneg? eps)) (not (c/f32-ok? eps))) -1)
+            (ln (pt-validate vs (list (list t 3 md) (list t 1 md) (list t 3 d) (list nil 1 md)
+                                      (list t 1 md) (list nil 2 md) (list nil 1 d))
+                             (list md md d md md md d) (list 4 5 6) (cons 4 3)))
+            (t (let ((rc (pt-validate vs (list (list t 3 md) (list t 1 md) (list t 3 d) (list nil 1 m)
+                                               (list nil 1 md) (list t 1 md) (list nil 2 md) (list nil 1 d))
+                                      (list md md d m md md md d) (list 5 6 7) (cons 5 4))))
+                 (if (and (fx= rc 0) (c/view-present (nth 3 vs)) (not rms)) -2 rc))))))
+
+  ;; Backward plan: flags, kernel, grid, shared memory and reduce.
+  (def- pt-backward-go ((st Rt) (ln bool) (rms bool) (verb str) (vs any)
+                        (dw i64) (m i64) (d i64) (eps f64) (acc i64)) -> any !ffi
+    (let* ((e (pt-validated st (pt-backward-rc ln rms vs m d eps) verb)) (g (nth dw vs))
+           (dwp (c/view-present g)) (inv (and (not ln) (c/view-present (nth 3 vs))))
+           (det (and ln dwp (c/rt-deterministic? st))) (vec (and rms inv (rms-vec4? vs d)))
+           (flags (+ (if (fx= (c/view-dtype (car vs)) 8) 1 0) (if (fx= (c/view-dtype (nth 2 vs)) 8) 2 0)
+                     (if dwp 4 0) (if (or rms det) 8 0) (if inv 16 0)))
+           (part-r (cond (e e) ((or det (not ln)) (pt-part st)) (t (cons 'ok (c/view-ptr-or0 g)))))
+           (gx (c/clamp-grid (c/ceil-div m 8) (car (pt-caps st)))))
+      (cond ((c/err-p part-r) part-r)
+            ((and dwp (fx= acc 0) (not (fx= (c/mem-set! st (c/view-ptr g) 0 d) 0)))
+             (c/capture-failed! st) (c/err "ERR_CUDA" "async memset failed"))
+            (t (let ((r (pt-launch st (cond (ln "alien_pt_ln_bwd") (vec "alien_pt_rms_bwd_vec4_k24") (t (norm-kernel d)))
+                                   gx 256 (cond (ln (if dwp (* d 4) 0)) (vec (* d 36)) (t (* d 8)))
+                                   (append (ptr-args (c/list-take vs dw))
+                                           (list (c/a-ptr (c/value part-r)) (c/a-i32 m)
+                                                 (c/a-i32 d) (c/a-f32 eps) (c/a-i32 flags))) verb)))
+                 (if (or (c/err-p r) (not (and dwp (or det (not ln))))) r
+                   (pt-launch st "alien_pt_dw_reduce" (c/ceil-div d 256) 256 0
+                              (list (c/a-ptr (c/value part-r)) (c/a-i32 gx) (c/a-i32 d) (c/a-ptr (c/view-ptr g)))
+                              (cat verb " dw reduce"))))))))
+
+  ;; True when the vectorized RMS kernel fits the width and the alignment.
+  (def- rms-vec4? ((vs any) (d i64)) -> bool
+    (and (<= d 768) (fx= (fxand d 3) 0)
+         (fx= (fxand (fold-ptr (list (nth 1 vs) (nth 4 vs) (nth 5 vs))) 15) 0)
+         (fx= (fxand (c/view-ptr (car vs)) (if (fx= (c/view-dtype (car vs)) 8) 7 15)) 0)
+         (fx= (fxand (c/view-ptr-or0 (nth 6 vs)) 7) 0)))
+
+  ;; Register-cached norm kernel for a width.
+  (def- norm-kernel ((d i64)) -> str
+    (cat "alien_pt_norm_bwd_k" (cond ((<= d 128) "4") ((<= d 256) "8") ((<= d 512) "16")
+                                     ((<= d 768) "24") ((<= d 1024) "32") (t "64"))))
+
+  ;; Raw CUDA slot of a dtype with enough elements.
+  (def- pt-slot ((st Rt) (tok str) (dt i64) (n i64) (name str)) -> any !ffi
+    (let* ((h (c/parse-u64 tok)) (s (if (null h) nil (c/rt-tensor-get st h))))
+      (cond ((null h) (c/err "ERR_PARSE" (cat name ": bad handle '" tok "'")))
+            ((or (null s) (not (c/tensorslot-is-cuda s)) (fx= (c/tensorslot-dev-ptr s) 0)
+                 (not (fx= (c/tensorslot-dtype s) dt)) (< (c/tensorslot-numel s) n))
+             (c/err "ERR_INVALID_ARG"
+                    (cat name ": needs a live CUDA slot of dtype " (str dt)
+                         " with >= " (str n) " elements")))
+            (t (cons 'ok s)))))
+
+  ;; PT_NORM_EXPORT and PT_NORM_DUMMY.
+  (def- pt-norm ((st Rt) (dummy bool) (a (list str))) -> any !ffi
+    (let ((e (pt-ctx st)))
+      (cond (e e) (dummy (pt-dummy st a)) (t (pt-export st a)))))
+
+  ;; Exports pending NO_FINALIZE partials, then closes the round.
+  (def- pt-export ((st Rt) (a (list str))) -> any !ffi
+    (let* ((h (c/parse-u64 (c/arg-str a 0))) (s (c/rt-tensor-any st h))
+           (out (if (or (null s) (not (c/tensorslot-is-cuda s)) (fx= (c/tensorslot-dev-ptr s) 0)
+                        (not (fx= (c/tensorslot-dtype s) 0)) (< (c/tensorslot-numel s) 64))
+                  (c/err "ERR_INVALID_ARG" "state: needs a live CUDA f32[>=64] slot")
+                  (pt-slot st (c/arg-str a 1) 1 2 "out"))))
+      (if (c/err-p out) out
+        (let* ((p (c/tensorslot-dev-ptr s)) (q (c/tensorslot-dev-ptr (c/value out)))
+               (reg (map-get-or (getf (ox st) "states" (map)) h nil))
+               (e (if (or (not (fx= (fxand p 7) 0)) (c/overlap? p 16 q 16))
+                    (c/err "ERR_INVALID_ARG" "PT_NORM_EXPORT: state misaligned or aliases out")
+                    (norm-pending st reg nil)))
+               (r (if e e (pt-launch st "alien_pt_norm_export" 1 32 0 (list (c/a-ptr p) (c/a-ptr q)) "PT_NORM_EXPORT")))
+               (e2 (if (c/err-p r) r (norm-pending st reg t))))
+          (if e2 e2 (c/ok ""))))))
+
+  ;; One-element dummy gradient from a global norm pair.
+  (def- pt-dummy ((st Rt) (a (list str))) -> any !ffi
+    (let* ((in (pt-slot st (c/arg-str a 0) 1 2 "in"))
+           (sub (if (equal (c/arg-str a 1) "0") (cons 'ok nil) (pt-slot st (c/arg-str a 1) 1 2 "sub")))
+           (z (pt-slot st (c/arg-str a 2) 0 1 "z")))
+      (cond ((c/err-p in) in) ((c/err-p sub) sub) ((c/err-p z) z)
+            ((or (c/overlap? (c/tensorslot-dev-ptr (c/value z)) 4 (c/tensorslot-dev-ptr (c/value in)) 16)
+                 (and (not (null (c/value sub)))
+                      (c/overlap? (c/tensorslot-dev-ptr (c/value z)) 4
+                                  (c/tensorslot-dev-ptr (c/value sub)) 16)))
+             (c/err "ERR_INVALID_ARG" "PT_NORM_DUMMY: z overlaps input"))
+            (t (pt-launch st "alien_pt_norm_dummy" 1 32 0
+                          (list (c/a-ptr (c/tensorslot-dev-ptr (c/value in)))
+                                (c/a-ptr (if (null (c/value sub)) 0 (c/tensorslot-dev-ptr (c/value sub))))
+                                (c/a-ptr (c/tensorslot-dev-ptr (c/value z)))) "PT_NORM_DUMMY")))))
+
+  ;; PT_SUMSQ, deterministic through per-stream partials.
+  (def- pt-sumsq ((st Rt) (a (list str))) -> any !ffi
+    (let* ((r (views st a 1)) (n (c/arg-dim a 1))
+           (buf (cond ((c/err-p r) r) ((or (null n) (< n 0)) (c/err "ERR_PARSE" "PT_SUMSQ: bad n"))
+                      (t (pt-slot st (c/arg-str a 2) 1 2 "buf")))))
+      (if (c/err-p buf) buf
+        (let* ((x (car (c/value r))) (q (c/tensorslot-dev-ptr (c/value buf))) (caps (pt-caps st)) (nrc (c/need-rc x t 3 n))
+               (rc (cond ((not (fx= nrc 0)) nrc)
+                         ((c/overlap? (c/view-ptr x) (c/sat* n (c/dtype-size (c/view-dtype x))) q 16) -2) (t 0)))
+               (e (pt-validated st rc "PT_SUMSQ")) (gx (c/grid-256 n (cadr caps)))
+               (head (list (c/a-ptr (c/view-ptr x)) (c/a-i64 n) (c/a-i32 (if (fx= (c/view-dtype x) 8) 1 0)))))
+          (cond (e e) ((fx= n 0) (c/ok ""))
+                ((not (c/rt-deterministic? st))
+                 (pt-launch st "alien_pt_sumsq" gx 256 0 (append head (list (c/a-ptr q))) "PT_SUMSQ"))
+                (t (let ((p (pt-part st)))
+                     (if (c/err-p p) p
+                       (let* ((sums (+ (c/value p) (* (car caps) 32768))) (bad (+ sums (* (cadr caps) 8)))
+                              (r1 (pt-launch st "alien_pt_sumsq_part" gx 256 0
+                                             (append head (list (c/a-ptr sums) (c/a-ptr bad))) "PT_SUMSQ part")))
+                         (if (c/err-p r1) r1
+                           (pt-launch st "alien_pt_sumsq_fin" 1 32 0
+                                      (list (c/a-ptr sums) (c/a-ptr bad) (c/a-i32 gx) (c/a-ptr q))
+                                      "PT_SUMSQ fin")))))))))))
+
+  ;; PT_INIT hashed shard initialization. The seed is a full u64.
+  (def- pt-init ((st Rt) (a (list str))) -> any !ffi
+    (let* ((r (views st a 1)) (ds (dims-of (c/list-take (cdr a) 6) nil))
+           (seed (c/arg-u64 a 7)) (scale (c/arg-fin a 8)) (bias (c/arg-fin a 9)))
+      (cond ((c/err-p r) r)
+            ((or (c/any? ds (lambda (x) (null x))) (null seed) (null scale) (null bias))
+             (c/err "ERR_PARSE" "PT_INIT: bad R/C/ld/row_off/col_off/gcols/seed/scale/bias"))
+            (t (let* ((v (car (c/value r))) (rr (car ds)) (cc (cadr ds)) (ld (nth 2 ds))
+                      (bad (or (c/any? ds (lambda (x) (or (< x 0) (> x 1073741824)))) (< ld cc)
+                               (< (nth 5 ds) (c/sat+ (nth 4 ds) cc)) (not (c/f32-ok? scale)) (not (c/f32-ok? bias))))
+                      (ext (if (or bad (fx= rr 0) (fx= cc 0)) 0 (c/sat+ (c/sat* (- rr 1) ld) cc)))
+                      (e (pt-validated st (if bad -1 (c/need-rc v t 3 ext)) "PT_INIT")))
+                 (cond (e e) ((fx= ext 0) (c/ok ""))
+                       (t (pt-launch st "alien_pt_init" (c/grid-256 (c/sat* rr cc) (* 8 (c/rt-sm-count st))) 256 0
+                                     (append (cons (c/a-ptr (c/view-ptr v)) (i64-args ds))
+                                             (list (c/a-u64 seed) (c/a-f32 scale) (c/a-f32 bias)
+                                                   (c/a-i32 (if (fx= (c/view-dtype v) 8) 1 0))))
+                                     "PT_INIT"))))))))
+
+  ;; Saturated size tokens, nil for a malformed one.
+  (def- dims-of ((a (list str)) (acc any)) -> any
+    (if (null a) (reverse acc) (dims-of (cdr a) (cons (c/arg-dim a 0) acc))))
+
+  ;; I64 kernel arguments.
+  (def- i64-args ((xs any)) -> any
+    (if (null xs) nil (cons (c/a-i64 (car xs)) (i64-args (cdr xs)))))
+  ;; I32 kernel arguments.
+  (def- i32-args ((xs any)) -> any
+    (if (null xs) nil (cons (c/a-i32 (car xs)) (i32-args (cdr xs)))))
+
+  ;; PT_ROPE_TABLE.
+  (def- pt-rope-table ((st Rt) (a (list str))) -> any !ffi
+    (let* ((p (c/parse-int-range (c/arg-str a 2) 1 1048576))
+           (half (c/parse-int-range (c/arg-str a 3) 1 4096)) (theta (c/arg-fin a 4)))
+      (if (or (null p) (null half) (null theta))
+        (c/err "ERR_PARSE" "PT_ROPE_TABLE: bad P/half/theta")
+        (let* ((n (* p half))
+               (rc (cond ((or (not (c/f64-gt1? theta)) (not (c/f32-ok? theta))) -1) ((> n 1073741824) -2) (t 0)))
+               (co (if (fx= rc 0) (pt-slot st (c/arg-str a 0) 0 n "cos") (pt-fail rc "PT_ROPE_TABLE")))
+               (sn (if (c/err-p co) co (pt-slot st (c/arg-str a 1) 0 n "sin"))))
+          (if (c/err-p sn) sn
+            (let* ((cp (c/tensorslot-dev-ptr (c/value co))) (sp (c/tensorslot-dev-ptr (c/value sn)))
+                   (e (if (c/overlap? cp (* n 4) sp (* n 4))
+                        (c/err "ERR_INVALID_ARG" "PT_ROPE_TABLE: cos and sin alias") (pt-ctx st))))
+              (if e e
+                (pt-launch st "alien_pt_rope_table" (c/grid-256 n 1024) 256 0
+                           (list (c/a-ptr cp) (c/a-ptr sp) (c/a-i32 p) (c/a-i32 half) (c/a-f32 theta))
+                           "PT_ROPE_TABLE"))))))))
+
+  ;; PT_COPY between views of one dtype.
+  (def- pt-copy ((st Rt) (a (list str))) -> any !ffi
+    (let ((r (views st a 2)) (n (c/arg-dim a 2)))
+      (cond ((c/err-p r) r)
+            ((or (null n) (< n 0)) (c/err "ERR_PARSE" "PT_COPY: bad n"))
+            (t (let ((d (car (c/value r))) (s1 (cadr (c/value r))))
+                 (cond ((or (not (c/view-present d)) (not (c/view-present s1))
+                            (not (fx= (c/view-dtype d) (c/view-dtype s1)))
+                            (< (c/view-avail d) n) (< (c/view-avail s1) n) (c/views-overlap? d n s1 n))
+                        (pt-fail -2 "PT_COPY"))
+                       ((fx= n 0) (c/ok ""))
+                       (t (let ((x (c/mem-copy! st (c/view-ptr d) (c/view-ptr s1)
+                                                (c/sat* n (c/dtype-size (c/view-dtype d))) "cu-memcpy-dtod-async")))
+                            (if (fx= x 0) (c/ok "")
+                              (progn (c/capture-failed! st)
+                                     (c/err "ERR_CUDA" (cat "PT_COPY cuMemcpyDtoDAsync failed: " (str x)))))))))))))
+
+  ;; PT_XENT with a shared-memory fallback.
+  (def- pt-xent ((st Rt) (a (list str))) -> any !ffi
+    (let* ((r (views st a 5)) (n (c/parse-int-range (c/arg-str a 5) 1 1073741824))
+           (v (c/parse-int-range (c/arg-str a 6) 1 1073741824)) (scale (c/arg-fin a 7)))
+      (cond ((c/err-p r) r)
+            ((or (null n) (null v) (null scale)) (c/err "ERR_PARSE" "PT_XENT: bad N/V/scale"))
+            (t (let* ((vs (c/value r)) (x (car vs)) (g (nth 2 vs)) (gp (c/view-present g)) (nv (c/sat* n v))
+                      (rc0 (if (not (c/f32-ok? scale)) -1
+                             (pt-validate vs (list (list t 3 nv) (list t 12 n) (list nil 3 nv) (list t 1 n) (list t 1 1))
+                                          (list nv n nv n 1) (list 2 3 4) (cons 2 0))))
+                      (rc (if (and (fx= rc0 0) gp (not (fx= (c/view-dtype g) (c/view-dtype x)))) -2 rc0))
+                      (e (pt-validated st rc "PT_XENT"))
+                      (vec (and (fx= (c/view-dtype x) 8) (fx= (fxand v 7) 0) (fx= (fxand (c/view-ptr x) 15) 0)
+                                (fx= (fxand (c/view-ptr-or0 g) 15) 0)))
+                      (flags (+ (if (fx= (c/view-dtype x) 8) 1 0) (if (fx= (c/view-dtype (cadr vs)) 2) 2 0)
+                                (if gp 4 0) (if vec 8 0)))
+                      (sm (and vec (<= v 65536) (getf (pt st) "smem-ok" nil)))
+                      (r1 (if e e
+                            (pt-launch st (if sm "alien_pt_xent_smem" "alien_pt_xent") n 512 (if sm (* v 2) 0)
+                                       (append (ptr-args (c/list-take vs 4))
+                                               (list (c/a-i32 n) (c/a-i32 v) (c/a-f32 scale) (c/a-i32 flags)))
+                                       "PT_XENT"))))
+                 (if (c/err-p r1) r1
+                   (pt-launch st "alien_pt_xent_reduce" 1 256 0
+                              (append (ptr-args (c/list-drop vs 3)) (list (c/a-i32 n))) "PT_XENT reduce")))))))
+
+  ;; Event id of a collective: 0 for none, else a used one of 63 slots.
+  (def- event-err ((st Rt) (id i64) (role str)) -> any !ffi
+    (if (and (fx>= id 0) (fx< id 64)
+             (or (fx= id 0) (fx= (c/rt-rc (c/rt-driver st "event-check" (list id))) 0)))
+      nil (c/err "ERR_INVALID_ARG" (cat "invalid " role " event id: " (str id)))))
+
+  ;; PT_AR_RANGE on the group's comm lane. The driver op takes group, pointer,
+  ;; count, dtype, operator, wait and done events, and whether the lane joins
+  ;; the compute stream. The buffer takes XF_FLOAT (mask 3, f32 or bf16), so
+  ;; f16 is refused here even though other pretrain verbs accept it.
+  (def- pt-ar ((st Rt) (a (list str))) -> any !ffi
+    (let* ((pg-id (c/arg-int a 0)) (n (c/arg-dim a 2)) (sid (c/arg-int a 4)) (op (c/arg-str a 3))
+           (wait (if (fx>= (len a) 6) (c/arg-int a 5) 0)) (done (if (fx>= (len a) 7) (c/arg-int a 6) 0)))
+      (cond ((c/rt-capturing? st)
+             (c/err "ERR_CAPTURE" "PT_AR_RANGE is not allowed during CUDA Graph capture"))
+            ((or (null pg-id) (null n) (< n 0) (null sid) (not (or (fx= sid 0) (fx= sid 1)))
+                 (null wait) (< wait 0) (null done) (< done 0))
+             (c/err "ERR_PARSE" "PT_AR_RANGE: bad pg/n/stream/wait_eid/done_eid"))
+            (t (let* ((r (views st (cdr a) 1)) (x (if (c/err-p r) nil (car (c/value r))))
+                      (e0 (if (null x) r (c/need-err x t 3 n "buf")))
+                      (e1 (cond (e0 e0)
+                                ((null (member op '("sum" "prod" "min" "max" "mean" "avg")))
+                                 (c/err "ERR_INVALID_ARG" (cat "unsupported async NCCL op: " op)))
+                                (t (s/group-err st pg-id))))
+                      (e2 (cond (e1 e1)
+                                ((or (not (c/on? (getf (s/group st pg-id) "nccl" t))) (fx= (c/rt-nccl st) 0))
+                                 (c/err "ERR_INVALID_ARG" "PT_AR_RANGE requires an active nccl process group"))
+                                (t (event-err st wait "wait"))))
+                      (e (if e2 e2 (event-err st done "done"))))
+                 (cond (e e)
+                       ((and (fx= n 0) (fx= wait 0) (fx= done 0)) (c/ok ""))
+                       (t (let ((k (c/rt-driver st "nccl-lane-allreduce-range"
+                                                (list pg-id (c/view-ptr x) n (c/view-dtype x) (if (equal op "mean") "avg" op)
+                                                      wait done (fx= sid 0)))))
+                            (cond ((c/err-p k) k) ((fx= (c/rt-rc k) 0) (c/ok ""))
+                                  (t (c/err "ERR_DIST_NCCL" (cat "ncclAllReduce (lane range) failed: " (str (c/rt-rc k))))))))))))))
+
+  ;; Driver call whose unhandled default succeeds.
+  (def- driver-ok ((st Rt) (op str) (args any)) -> any !ffi
+    (let ((r (c/rt-driver st op args)))
+      (cond ((c/err-p r) r)
+            ((not (fx= (c/rt-rc r) 0)) (c/err "ERR_CUDA" (cat op " failed: " (str (c/rt-rc r)))))
+            (t (c/ok "")))))
+
+  ;; Auxiliary stream gate and handle: (ok . stream), created on first use.
+  (def- aux-stream ((st Rt)) -> any !ffi
+    (let ((a (getf (pt st) "aux" 0)))
+      (cond ((or (not (c/rt-is-cuda st)) (fx= (c/rt-cu st) 0) (c/rt-mock? st))
+             (c/err "ERR_UNSUPPORTED" "aux stream requires physical CUDA"))
+            ((> a 0) (c/ok a))
+            ((c/rt-capturing? st) (c/err "ERR_CAPTURE" "prepare aux stream before CUDA Graph capture"))
+            (t (let* ((r (c/rt-driver st "aux-ensure" nil)) (h (if (eq r 'unhandled) (+ (c/rt-stream st) 1) r)))
+                 (cond ((c/err-p h) h)
+                       ((not (and (fixnump h) (fx> h 0))) (c/err "ERR_CUDA" "aux stream/event creation failed"))
+                       (t (pt! st (put (pt st) "aux" h)) (c/ok h))))))))
+
+  ;; PT_RESOURCES leak-check counts.
+  (def- pt-resources ((st Rt)) -> any !ffi
+    (c/ok (cat "slots=" (str (len (map-keys (c/rt-get st "tensors" (map)))))
+               " graphs=" (str (c/rt-config st "graphs" 0))
+               " events=" (str (c/rt-config st "events" 0))
+               " lists=" (str (len (map-keys (getf (ox st) "lists" (map)))))
+               " groups=" (str (len (map-keys (c/rt-config st "groups" (map)))))
+               " epoch=" (str (c/rt-config st "epoch" 0)))))
+
+  ;; Auxiliary stream fork, use and join. The session stream follows
+  ;; PT_STREAM_USE, so later kernels really launch on the chosen stream.
+  (def- pt-stream ((st Rt) (vid i64) (a (list str))) -> any !ffi
+    (let ((home (getf (pt st) "forked" nil)))
+      (cond ((fx= vid 15) (stream-use st home (c/parse-int-range (c/arg-str a 0) 0 1)))
+            ((fx= vid 14)
+             (let ((x (aux-stream st)))
+               (cond ((c/err-p x) x)
+                     ((not (null home)) (c/err "ERR_INVALID_ARG" "aux stream is already forked"))
+                     ((not (fx= (c/rt-config st "active-sid" 0) 0))
+                      (c/err "ERR_INVALID_ARG" "aux stream fork requires default stream (active_sid == 0)"))
+                     (t (let ((r (driver-ok st "aux-fork" (list (c/rt-stream st) (c/value x)))))
+                          (if (c/err-p r) r (progn (pt! st (put (pt st) "forked" (c/rt-stream st))) r)))))))
+            ((null home) (c/err "ERR_INVALID_ARG" "aux stream is not forked"))
+            (t (let ((r (driver-ok st "aux-join" (list (getf (pt st) "aux" 0) home))))
+                 (pt! st (put (pt st) "forked" nil))
+                 (c/rt-set! st "stream-override" nil)
+                 ;; Nothing orders later work after the auxiliary stream now.
+                 (if (and (c/err-p r) (not (c/rt-capturing? st))) (c/rt-poison! st))
+                 r)))))
+
+  ;; PT_STREAM_USE. home is the forked stream, or nil.
+  (def- stream-use ((st Rt) (home any) (w any)) -> any !ffi
+    (cond ((null w) (c/err "ERR_PARSE" "PT_STREAM_USE expects 0 or 1"))
+          ((null home) (c/err "ERR_INVALID_ARG" "aux stream not forked or invalid stream index"))
+          (t (let* ((to (if (fx= w 1) (getf (pt st) "aux" 0) home)) (r (driver-ok st "aux-use" (list to))))
+               (if (not (c/err-p r)) (c/rt-set! st "stream-override" (if (fx= w 1) to nil)))
+               r))))
+
+  ;; PT_ROPE_GQA_FWD and BWD.
+  (def- pt-gqa ((st Rt) (bwd bool) (verb str) (a (list str))) -> any !ffi
+    (let* ((r (views st a 6)) (m (c/parse-int-range (c/arg-str a 6) 1 1073741824))
+           (sq (c/parse-int-range (c/arg-str a 7) 1 1073741824))
+           (hq (c/parse-int-range (c/arg-str a 8) 1 256))
+           (hkv (if (null hq) nil (c/parse-int-range (c/arg-str a 9) 1 hq)))
+           (d (c/parse-int-range (c/arg-str a 10) 8 256)))
+      (cond ((c/err-p r) r)
+            ((or (null m) (null sq) (null hq) (null hkv) (null d))
+             (c/err "ERR_PARSE" "PT_ROPE_GQA: bad M/S/Hq/Hkv/D (requires D >= 8 and D % 8 == 0)"))
+            (t (let* ((vs (c/value r)) (nq (* m hq d)) (nkv (* m hkv d))
+                      (nqkv (* m (+ hq (* 2 hkv)) d)) (ncs (* sq (/ d 2)))
+                      (ns (if bwd (list nq nkv nkv ncs ncs nqkv) (list nqkv ncs ncs nq nkv nkv)))
+                      (rc (if (not (fx= (fxand d 7) 0)) -1
+                            (pt-validate vs (specs-of (if bwd (list 1 1 1 1 1 2) (list 2 1 1 2 2 2)) ns) ns
+                                         (if bwd (list 5) (list 3 4 5)) nil)))
+                      (fine (if bwd (c/list-take vs 5) (list (cadr vs) (nth 2 vs))))
+                      (coarse (if bwd (list (nth 5 vs)) (cons (car vs) (c/list-drop vs 3))))
+                      (align (and (fx= (fxand (fold-ptr fine) 15) 0) (fx= (fxand (fold-ptr coarse) 7) 0)))
+                      (e (pt-validated st (if (and (fx= rc 0) (not align)) -2 rc) verb)))
+                 (if e e
+                   (pt-launch st (if bwd "alien_pt_rope_gqa_bwd_v4" "alien_pt_rope_gqa_fwd_v4")
+                              (c/ceil-div m 4) 256 0
+                              (append (ptr-args vs) (i32-args (list m sq hq hkv d))) verb)))))))
+
+  ;; Required specs from masks and counts.
+  (def- specs-of ((ms any) (ns any)) -> any
+    (if (null ms) nil (cons (list t (car ms) (car ns)) (specs-of (cdr ms) (cdr ns)))))
+  ;; Or of view pointers.
+  (def- fold-ptr ((vs any)) -> i64
+    (if (null vs) 0 (fxor (c/view-ptr-or0 (car vs)) (fold-ptr (cdr vs)))))
+
+  ;; Eager embedding history bounds; capture and mock skip the readback.
+  (def- emb-bounds ((st Rt) (state i64) (hist i64) (mh i64) (pos bool) (verb str)) -> any !ffi
+    (cond ((or (c/rt-capturing? st) (c/rt-mock? st)) nil)
+          ((not (c/rt-sync! st)) (c/err "ERR_CUDA" (cat verb ": stream sync failed before history bounds check")))
+          (t (let* ((cur (c/f32-at (c/mem-read st state 4) 0)) (b (c/get-u32 (c/mem-read st hist 4) 0))
+                    (base (if (>= b 2147483648) (- b 4294967296) b))
+                    (in (and (c/f64-finite? cur) (not (f64< cur 0.0)) (f64< cur 2147483648.0)))
+                    (rel (if in (- (f64->int cur) base) -1)))
+               (cond ((c/rt-poisoned? st) (c/err "ERR_CUDA" (cat verb ": failed reading history bounds")))
+                     ((or (not in) (< base 0) (< rel (if pos 1 0)) (>= rel mh))
+                      (c/err "ERR_INVALID_ARG"
+                             (cat verb ": embedding history overflow (base=" (str base)
+                                  " max_hist=" (str mh) "); call PT_EMB_LAZY_FLUSH")))
+                     (t nil))))))
+
+  ;; PT_EMB_HIST_PUSH with eager and capture trackers.
+  (def- pt-emb-push ((st Rt) (a (list str))) -> any !ffi
+    (let* ((r (views st a 2)) (lr (c/arg-fin a 2)) (wd (c/arg-fin a 3))
+           (mh (c/parse-int-range (c/arg-str a 4) 2 1048576)))
+      (cond ((c/err-p r) r)
+            ((or (null lr) (null wd) (null mh))
+             (c/err "ERR_PARSE" "PT_EMB_HIST_PUSH: bad lr/wd/max_hist"))
+            (t (let* ((vs (c/value r)) (decay (f64- 1.0 (f64* lr wd)))
+                      (rc0 (if (or (not (c/f64-nonneg? lr)) (not (c/f64-nonneg? wd)) (not (c/f32-ok? decay))) -1
+                             (pt-validate vs (list (list t 1 4) (list t 1 (* mh 4))) (list 4 (* mh 4)) (list 1) nil)))
+                      (rc (if (and (fx= rc0 0) (not (fx= (fxand (c/view-ptr (cadr vs)) 15) 0))) -2 rc0))
+                      (e (pt-validated st rc "PT_EMB_HIST_PUSH")))
+                 (if e e (emb-push-go st vs decay mh)))))))
+
+  ;; Trackers of histories whose tensor is still live.
+  (def- live-hist ((st Rt) (m any) (ks any)) -> any !ffi
+    (cond ((null ks) m)
+          ((null (c/rt-tensor-get st (car ks))) (live-hist st (del m (car ks)) (cdr ks)))
+          (t (live-hist st m (cdr ks)))))
+
+  ;; Refusal of a push, or nil. A graph counts its own pushes until a flush.
+  (def- push-err ((st Rt) (cg any) (hist any) (hh i64) (th i64) (mh i64) (vs any)) -> any !ffi
+    (let ((pushes (getf cg "pushes" 0)) (es (map-get-or hist hh nil)))
+      (cond ((c/rt-capturing? st)
+             (cond ((and (> pushes 0) (or (not (fx= (getf cg "hist" 0) hh)) (not (fx= (getf cg "cap" 0) mh))
+                                          (not (fx= (getf cg "tstate" 0) th))))
+                    (c/err "ERR_INVALID_ARG"
+                           "PT_EMB_HIST_PUSH: mismatched embedding history handle/cap within CUDA Graph"))
+                   ((>= pushes (- mh 1))
+                    (c/err "ERR_INVALID_ARG"
+                           "PT_EMB_HIST_PUSH: CUDA Graph captures >= max_hist pushes without flush (EMB_HIST_FULL)"))
+                   (t nil)))
+            ((and (null es) (fx>= (len (map-keys hist)) 16))
+             (c/err "ERR_OOM" "PT_EMB_HIST_PUSH: lazy embedding history tracker table full"))
+            (t (let ((e (emb-bounds st (c/view-ptr (car vs)) (c/view-ptr (cadr vs)) mh t "PT_EMB_HIST_PUSH")))
+                 (cond (e e)
+                       ((>= (getf es "rel" 0) (- mh 1))
+                        (c/err "ERR_INVALID_ARG"
+                               "PT_EMB_HIST_PUSH: lazy embedding history full (EMB_HIST_FULL); call PT_EMB_LAZY_FLUSH"))
+                       (t nil)))))))
+
+  ;; Push tracker of the graph being captured.
+  (def- emb-cg ((st Rt)) -> any !ffi
+    (map-get-or (getf (pt st) "emb-cg" (map)) (c/rt-capturing-gid st) (map)))
+
+  ;; Stores the push tracker of the graph being captured.
+  (def- emb-cg! ((st Rt) (e any)) -> bool !ffi
+    (pt! st (put (pt st) "emb-cg" (put (getf (pt st) "emb-cg" (map)) (c/rt-capturing-gid st) e))))
+
+  ;; Tracker check, launch and record.
+  (def- emb-push-go ((st Rt) (vs any) (decay f64) (mh i64)) -> any !ffi
+    (let* ((hh (c/view-handle (cadr vs))) (th (c/view-handle (car vs))) (h0 (getf (pt st) "hist" (map)))
+           (hist (live-hist st h0 (map-keys h0))) (cg (emb-cg st)) (e (push-err st cg hist hh th mh vs))
+           (x (if e e (pt-launch st "alien_pt_emb_hist_push" 1 32 0
+                                 (append (ptr-args vs) (list (c/a-f32 decay) (c/a-i32 mh))) "PT_EMB_HIST_PUSH")))
+           (rec (map "hist" hh "tstate" th "cap" mh)))
+      (if (c/err-p x) x
+        (progn
+          (if (c/rt-capturing? st) (emb-cg! st (put rec "pushes" (+ (getf cg "pushes" 0) 1)))
+            (pt! st (put (pt st) "hist"
+                         (put hist hh (put rec "rel" (+ (getf (map-get-or hist hh nil) "rel" 0) 1))))))
+          (c/ok "")))))
+
+  ;; Embedding lazy catchup, step and flush plans: counts, operand specs,
+  ;; written operands, main grid and dedup grid.
+  (def- emb-plan ((op i64) (m i64) (d i64) (v i64) (mh i64)) -> any
+    (let ((vd (c/sat* v d)) (mh4 (* mh 4)))
+      (cond ((fx= op 1)
+             (let ((ns (list vd vd vd vd m (c/ceil-div v 32) (+ m 1) v 4 mh4)))
+               (list ns (emb-specs (list 1 1 1 2 8 4 4 4 1 1) ns (list 3))
+                     (list 0 1 2 3 5 6 7) (c/clamp-grid m 432) (c/grid-256 m 64))))
+            ((fx= op 2)
+             (let ((ns (list vd vd vd vd vd (+ m 1) v 4)))
+               (list ns (emb-specs (list 1 1 1 1 2 4 4 1) ns (list 4))
+                     (list 0 2 3 4 6) (c/clamp-grid m 432) 0)))
+            (t (let ((ns (list vd vd vd vd v 4 mh4)))
+                 (list ns (emb-specs (list 1 1 1 2 4 1 1) ns (list 3))
+                       (list 0 1 2 3 4 6) (c/clamp-grid v 432) 0))))))
+
+  ;; Specs with named optional indices.
+  (def- emb-specs ((ms any) (ns any) (opt any)) -> any (emb-specs-go ms ns opt 0))
+  ;; Walks embedding specs.
+  (def- emb-specs-go ((ms any) (ns any) (opt any) (i i64)) -> any
+    (if (null ms) nil
+      (cons (list (not (c/any? opt (lambda (x) (fx= x i)))) (car ms) (car ns))
+            (emb-specs-go (cdr ms) (cdr ns) opt (fx+ i 1)))))
+
+  ;; PT_EMB_LAZY_CATCHUP, STEP and FLUSH. The tokens after the operands are
+  ;; [M] D V, then [lr wd], b1 b2 eps, and max_norm or max_hist.
+  (def- pt-emb-lazy ((st Rt) (op i64) (verb str) (a (list str))) -> any !ffi
+    (let* ((count (cond ((fx= op 2) 8) ((fx= op 3) 7) (t 10))) (r (views st a count))
+           (flush (fx= op 3)) (step (fx= op 2)) (x (c/list-drop a count)) (y (if flush x (cdr x))) (z (c/list-drop y 2))
+           (w (if step (c/list-drop z 2) z))
+           (m (if flush 0 (c/parse-int-range (c/arg-str x 0) 1 1073741824)))
+           (d (c/parse-int-range (c/arg-str y 0) 1 1073741824)) (v (c/parse-int-range (c/arg-str y 1) 1 1073741824))
+           (lr (if step (c/arg-fin z 0) 0.0)) (wd (if step (c/arg-fin z 1) 0.0))
+           (b1 (c/arg-fin w 0)) (b2 (c/arg-fin w 1)) (eps (c/arg-fin w 2))
+           (tail (if step (c/arg-fin w 3) (c/parse-int-range (c/arg-str w 3) 2 1048576)))
+           (hyper (list m d v lr wd b1 b2 eps tail)))
+      (cond ((c/err-p r) r)
+            ((c/any? hyper (lambda (q) (null q)))
+             (c/err "ERR_PARSE" (cat verb ": bad " (cond (step "hyperparams") (flush "D/V/b1/b2/eps/max_hist")
+                                                         (t "M/D/V/b1/b2/eps/max_hist")))))
+            (t (emb-lazy-go st op verb (c/value r) hyper)))))
+
+  ;; Validated lazy embedding launches.
+  (def- emb-lazy-go ((st Rt) (op i64) (verb str) (vs any) (x any)) -> any !ffi
+    (let* ((m (car x)) (d (cadr x)) (v (nth 2 x)) (decay (f64- 1.0 (f64* (nth 3 x) (nth 4 x))))
+           (p (emb-plan op m d v (if (fx= op 2) 2 (nth 8 x))))
+           (bad (or (not (c/f64-in-01? (nth 5 x))) (not (c/f64-in-01? (nth 6 x)))
+                    (not (c/f64-nonneg? (nth 7 x))) (not (c/f32-ok? (nth 7 x)))
+                    (and (fx= op 2) (or (not (c/f64-nonneg? (nth 3 x)))
+                                        (not (c/f64-nonneg? (nth 4 x)))
+                                        (not (c/f32-ok? decay))
+                                        (not (c/f64-nonneg? (nth 8 x)))
+                                        (not (c/f32-ok? (nth 8 x)))))))
+           (hist-i (cond ((fx= op 1) 9) ((fx= op 3) 6) (t -1)))
+           (rc (cond (bad -1)
+                     (t (let ((y (pt-validate vs (cadr p) (car p) (nth 2 p) nil)))
+                          (if (and (fx= y 0) (>= hist-i 0)
+                                   (not (fx= (fxand (c/view-ptr (nth hist-i vs)) 15) 0))) -2 y)))))
+           (e (pt-validated st rc verb)))
+      (if e e
+        (let ((be (if (>= hist-i 0)
+                    (emb-bounds st (c/view-ptr (nth (fx- hist-i 1) vs))
+                                (c/view-ptr (nth hist-i vs)) (nth 8 x) nil verb) nil)))
+          (if be be (emb-lazy-launch st op verb vs x p decay))))))
+
+  ;; Dedup, catchup, step, flush and rebase launches.
+  (def- emb-lazy-launch ((st Rt) (op i64) (verb str) (vs any) (x any) (p any) (decay f64)) -> any !ffi
+    (let* ((m (car x)) (d (cadr x)) (v (nth 2 x)) (omb1 (f64- 1.0 (nth 5 x))) (gx (nth 3 p)))
+      (cond
+        ((fx= op 1) (emb-catchup st verb vs x gx (nth 4 p)))
+        ((fx= op 2)
+         (pt-launch st "alien_pt_emb_lazy_step" gx 256 0
+                    (append (ptr-args vs)
+                            (list (c/a-i32 m) (c/a-i32 d) (c/a-i32 v) (c/a-f32 decay) (c/a-f32 omb1)
+                                  (c/a-f32 (nth 6 x)) (c/a-f32 (f64- 1.0 (nth 6 x)))
+                                  (c/a-f32 (nth 7 x)) (c/a-f32 (nth 8 x)))) verb))
+        (t (let* ((r1 (pt-launch st "alien_pt_emb_lazy_flush" gx 256 0
+                                 (append (ptr-args vs)
+                                         (list (c/a-i32 d) (c/a-i32 v) (c/a-f32 omb1) (c/a-f32 (nth 6 x))
+                                               (c/a-f32 (nth 7 x)) (c/a-i32 (nth 8 x)))) verb))
+                  (r2 (if (c/err-p r1) r1
+                        (pt-launch st "alien_pt_emb_hist_rebase" 1 32 0
+                                   (append (ptr-args (c/list-drop vs 5)) (list (c/a-i32 (nth 8 x))))
+                                   "PT_EMB_HIST_REBASE")))
+                  (hh (c/view-handle (nth 6 vs))) (cg (emb-cg st)))
+             (cond ((c/err-p r2) r2)
+                   ((c/rt-capturing? st)
+                    (if (fx= (getf cg "hist" 0) hh) (emb-cg! st (put cg "pushes" 0))) (c/ok ""))
+                   (t (pt! st (put (pt st) "hist" (del (getf (pt st) "hist" (map)) hh))) (c/ok ""))))))))
+
+  ;; Clears and marks the unique ids, then catches the touched rows up.
+  (def- emb-catchup ((st Rt) (verb str) (vs any) (x any) (gx i64) (gd i64)) -> any !ffi
+    (let* ((m (c/a-i32 (car x))) (v (c/a-i32 (nth 2 x))) (uniq (c/view-ptr (nth 6 vs)))
+           (r1 (pt-launch st "alien_pt_emb_dedup_clear" gd 256 0
+                          (append (ptr-args (list (nth 5 vs) (nth 6 vs))) (list m v)) "PT_EMB_DEDUP_CLEAR"))
+           (r2 (cond ((c/err-p r1) r1)
+                     ((not (fx= (c/mem-set! st uniq 0 1) 0))
+                      (c/capture-failed! st)
+                      (c/err "ERR_CUDA" "PT_EMB_LAZY_CATCHUP: cuMemsetD32Async(uniq[0]) failed"))
+                     (t (pt-launch st "alien_pt_emb_dedup_mark" gd 256 0
+                                   (append (ptr-args (c/list-take (c/list-drop vs 4) 3)) (list m v))
+                                   "PT_EMB_DEDUP_MARK")))))
+      (if (c/err-p r2) r2
+        (pt-launch st "alien_pt_emb_lazy_catchup" gx 256 0
+                   (append (ptr-args (append (c/list-take vs 4) (c/list-drop vs 6)))
+                           (list m (c/a-i32 (cadr x)) v (c/a-f32 (f64- 1.0 (nth 5 x))) (c/a-f32 (nth 6 x))
+                                 (c/a-f32 (nth 7 x)) (c/a-i32 (nth 8 x)))) verb))))
+
+  ;; PT_EMB_HIST_STEPS, a host-side count.
+  (def- pt-emb-steps ((st Rt) (a (list str))) -> any !ffi
+    (let ((r (views st a 1)))
+      (if (or (c/err-p r) (not (c/view-present (car (c/value r)))))
+        (c/err "ERR_INVALID_ARG" "PT_EMB_HIST_STEPS: invalid hist handle")
+        (c/ok (str (getf (map-get-or (getf (pt st) "hist" (map)) (c/view-handle (car (c/value r))) nil) "rel" 0))))))
+
+  ;; Pretrain arities in wire tokens.
+  (def- pt-arity ((vid i64)) -> any
+    (nth (fx- vid 1) (list (list 16 16) (list 14 14) (list 5 5) (list 6 6) (list 6 6)
+                           (list 13 13) (list 8 8) (list 6 6) (list 16 16) (list 11 11)
+                           (list 8 10) (list 3 3) (list 3 3) (list 3 3) (list 4 4)
+                           (list 3 3) (list 14 14) (list 14 14) (list 8 8) (list 20 20)
+                           (list 20 20) (list 16 16) (list 4 4))))
+
+  ;; Pretrain dispatcher. Unknown PT_* names fall through.
+  (def- pt-dispatch ((st Rt) (verb str) (a (list str))) -> any !ffi
+    (let ((vid (name-id verb (pt-names) 1)) (n (fx+ (len a) 3)))
+      (if (fx= vid 0) nil
+        (let ((r (pt-arity vid)))
+          (cond
+            ((or (< n (car r)) (> n (cadr r)))
+             (c/err "ERR_PARSE" (cat verb " expects " (str (car r)) ".." (str (cadr r))
+                                     " tokens (got " (str n) ")")))
+            ((fx= vid 1) (pt-lt st a))
+            ((or (fx= vid 2) (fx= vid 9)) (pt-backward st (fx= vid 2) verb a))
+            ((or (fx= vid 3) (fx= vid 4)) (pt-norm st (fx= vid 4) a))
+            ((fx= vid 5) (pt-sumsq st a))
+            ((fx= vid 6) (pt-init st a))
+            ((fx= vid 7) (pt-rope-table st a))
+            ((fx= vid 8) (pt-copy st a))
+            ((fx= vid 10) (pt-xent st a))
+            ((fx= vid 11) (pt-ar st a))
+            ((fx= vid 12) (pt-resources st))
+            ((fx= vid 13) (let ((e (pt-ctx st))) (if e e (c/ok ""))))
+            ((fx<= vid 16) (pt-stream st vid a))
+            ((fx<= vid 18) (pt-gqa st (fx= vid 18) verb a))
+            ((fx= vid 19) (pt-emb-push st a))
+            ((fx<= vid 22) (pt-emb-lazy st (fx- vid 19) verb a))
+            (t (pt-emb-steps st a)))))))
+
+  ;; ---- FSDP overlap ----
+
+  ;; FSDP collective on the comm stream.
+  (def- fsdp ((st Rt) (ag bool) (verb str) (a (list str))) -> any !ffi
+    (let* ((pg-id (c/arg-int a 0)) (in-h (c/arg-u64 a 1)) (out-h (c/arg-u64 a 2))
+           (wait (c/arg-int a 3)) (done (c/arg-int a 4)) (arch (c/rt-sm-arch st)))
+      (cond ((or (not (fx= (len a) 5)) (null pg-id) (null in-h) (null out-h) (null wait) (null done))
+             (c/err "ERR_PARSE" (cat verb " expects pg_id in_h out_h wait_eid done_eid")))
+            ((or (not (c/rt-is-cuda st)) (fx= (c/rt-cu st) 0))
+             (c/err "ERR_NO_CUDA" "FSDP async collective requires a CUDA session"))
+            ((c/rt-poisoned? st) (c/err "ERR_SESSION_POISONED" "session is poisoned"))
+            ((c/rt-capturing? st)
+             (c/err "ERR_CAPTURE" "FSDP async collectives cannot run during CUDA Graph capture"))
+            ((not (sm80? arch))
+             (c/err "ERR_INVALID_ARG" (cat "FSDP async collectives require sm_80+ (got " arch ")")))
+            (t (let* ((ge (s/group-err st pg-id)) (g (s/group st pg-id)) (w (getf g "world" 0))
+                      (si (c/rt-tensor-get st in-h)) (so (c/rt-tensor-get st out-h))
+                      (e (cond (ge ge) (t (fsdp-err st ag verb g w si so))))
+                      (e1 (if e e (event-err st wait "wait"))) (e2 (if e1 e1 (event-err st done "done"))))
+                 (if e2 e2 (fsdp-go st ag pg-id si so wait done)))))))
+
+  ;; True for a physical architecture name of sm_80 or later.
+  (def- sm80? ((arch str)) -> bool
+    (and (prefix? arch "sm_") (>= (let ((x (c/parse-int-range (digits-of arch 3) 0 1000000))) (if (null x) 0 x)) 80)))
+
+  ;; Operand checks of an FSDP collective: nil or an error.
+  (def- fsdp-err ((st Rt) (ag bool) (verb str) (g any) (w i64) (si any) (so any)) -> any !ffi
+    (cond ((or (null si) (null so) (not (c/tensorslot-is-cuda si)) (not (c/tensorslot-is-cuda so)))
+           (c/err "ERR_STALE_HANDLE" (cat verb ": stale or non-CUDA handle")))
+          ((not (fx= (c/tensorslot-dtype si) (c/tensorslot-dtype so)))
+           (c/err "ERR_DTYPE" "FSDP async: input and output dtype must match"))
+          ((not (or (fx= (c/tensorslot-dtype si) 0) (fx= (c/tensorslot-dtype si) 8)))
+           (c/err "ERR_DTYPE" "FSDP async: only bf16 and f32 dtypes supported"))
+          ((<= w 0) (c/err "ERR_INVALID_ARG" (cat verb ": world_size must be positive")))
+          ((not (fx= (c/tensorslot-numel (if ag so si)) (c/sat* (c/tensorslot-numel (if ag si so)) w)))
+           (c/err "ERR_INVALID_ARG"
+                  (if ag "FSDP_P2P_AG_ASYNC: out.numel must equal in.numel * W"
+                    "FSDP_P2P_RS_ASYNC: in.numel must be divisible by W, out.numel == in.numel/W")))
+          ((or (not (c/on? (getf g "nccl" t))) (fx= (c/rt-nccl st) 0))
+           (c/err "ERR_INVALID_ARG" (cat verb ": requires active NCCL process group")))
+          (t nil)))
+
+  ;; Queues a validated FSDP collective between its events. Id 0 is no event.
+  (def- fsdp-go ((st Rt) (ag bool) (pg-id i64) (si any) (so any) (wait i64) (done i64)) -> any !ffi
+    (let ((w (if (fx= wait 0) (c/ok "") (driver-ok st "comm-wait-event" (list wait)))))
+      (if (c/err-p w) w
+        (let ((r (c/rt-driver st (if ag "nccl-all-gather" "nccl-reduce-scatter-avg")
+                              (list pg-id (c/tensorslot-dev-ptr si) (c/tensorslot-dev-ptr so)
+                                    (c/tensorslot-numel (if ag si so)) (c/tensorslot-dtype si)))))
+          (cond ((c/err-p r) r)
+                ((not (fx= (c/rt-rc r) 0))
+                 (c/rt-driver st "nccl-abort-comm" (list pg-id))
+                 (c/err "ERR_DIST_NCCL"
+                        (cat (if ag "FSDP_P2P_AG_ASYNC NCCL AllGather failed: "
+                               "FSDP_P2P_RS_ASYNC NCCL ReduceScatter failed: ") (str (c/rt-rc r)))))
+                ((fx= done 0) (c/ok ""))
+                (t (driver-ok st "comm-record-event" (list done))))))))
+
+  ;; ---- Top-level dispatch and registry ----
+
+  ;; Legacy optimizer verb id, or 0 for a name of another module.
+  (def- optim-id ((verb str)) -> i64
+    (let ((i (name-id verb (optim-names) 1)))
+      (cond ((fx<= i 5) i) ((fx<= i 19) (fx+ i 4)) (t (fx+ i 10)))))
+
+  ;; OPTIM_LIST_FREE.
+  (def- list-free ((st Rt) (a (list str))) -> any !ffi
+    (if (not (fx= (len a) 1)) (c/err "ERR_PARSE" "OPTIM_LIST_FREE expects <lid>")
+      (let ((r (get-list st (c/arg-str a 0))))
+        (cond ((c/err-p r) r)
+              ((c/rt-capturing? st)
+               (c/err "ERR_INVALID_ARG" "OPTIM_LIST_FREE is not allowed during CUDA Graph capture"))
+              (t (release-desc! st (getf (cdr r) "desc" 0) (getf (cdr r) "graphs" nil))
+                 (ox! st (put (ox st) "lists" (del (getf (ox st) "lists" (map)) (car r))))
+                 (reap! st) (c/ok ""))))))
+
+  ;; Zeroes every gradient in a packed list.
+  (def- multi-zero ((st Rt) (a (list str))) -> any !ffi
+    (if (not (fx= (len a) 1)) (c/err "ERR_PARSE" "OPTIM_MULTI_ZERO expects <lid>")
+      (let* ((r (get-list st (c/arg-str a 0))) (e (if (c/err-p r) r (check-live st (cdr r)))))
+        (if e e
+          (let* ((l (cdr r)) (desc (getf l "desc" 0)))
+            (list-launch! st (car r) l "alien_optim_zero"
+                          (list (c/a-ptr (+ desc (getf l "blk-off" 0))) (c/a-ptr (+ desc 64))
+                                (c/a-u64 (getf l "chunk" 0)) (c/a-u32 (grad-word (getf l "kind" 0)))
+                                (c/a-u32 (if (fx= (getf l "grad-dt" 0) 8) 2 4)))
+                          "OPTIM_MULTI_ZERO"))))))
+
+  ;; Module tag of a verb of this subsystem, or nil. Only exact names match,
+  ;; so an unknown OPTIM_, PT_, GRAD_, CKPT_ or DIST_ verb stays free.
+  (def cuda-optim-verb-owner ((verb str)) -> (? sym)
+    (if (null (member verb (cuda-optim-verb-names))) nil 'cuda-optim))
+
+  ;; Runs an XFORM verb under its CUDA_ alias. The transformer module owns the
+  ;; operand checks and the kernels, so without it the call is refused.
+  (def- xform-alias ((st Rt) (verb str) (a (list str))) -> any !ffi
+    (let ((r (c/rt-driver st "xform-dispatch" (list verb a))))
+      (cond ((c/err-p r) r)
+            ((or (null r) (eq r t) (equal r 0)) (c/ok ""))
+            (t (c/err "ERR_UNSUPPORTED" (cat verb " needs the transformer kernels module"))))))
+
+  ;; Optimizer, state and training dispatch.
+  (def- optim-dispatch ((st Rt) (verb str) (a (list str))) -> any !ffi
+    (let* ((vid (optim-id verb)) (v (cond ((fx= vid 1) 21) ((fx= vid 2) 20) (t vid))) (cuda (c/rt-is-cuda st)))
+      (cond ((fx= vid 0) nil)
+            ((fx>= vid 30) (train-dispatch st vid a))
+            ((fx= vid 3) (let ((e (s/ensure-cuda st))) (if e e (train-xent st a))))
+            ((or (fx= vid 4) (fx= vid 5))
+             (if (or (not cuda) (fx= (c/rt-cu st) 0))
+               (c/err "ERR_NO_CUDA" "fused backward requires the CUDA backend")
+               (xform-alias st (if (fx= vid 4) "XFORM_SWIGLU_BWD" "XFORM_RMSNORM_BWD") a)))
+            ((fx= v 14) (let ((e (s/ensure-optim st))) (if e e (list-free st a))))
+            (t (let ((e (if (or cuda (fx< v 15) (fx> v 19)) (s/ensure-optim st) nil)))
+                 (cond (e e)
+                       ((fx= v 10) (list-new st a))
+                       ((fx= v 11) (list-add st a))
+                       ((fx= v 12) (list-wd st a))
+                       ((fx= v 13) (pack-list st a))
+                       ((fx= v 15) (state-new st a))
+                       ((or (fx= v 16) (fx= v 17)) (state-read st a (fx= v 17)))
+                       ((fx= v 18) (state-restore st a))
+                       ((fx= v 19) (state-set st a))
+                       ((fx<= v 22) (multi-step st v (fx= vid 1) a))
+                       (t (multi-zero st a))))))))
+
+  ;; Runs one verb and returns (ok . payload) or (err . RtErr). Nil means
+  ;; another subsystem owns the name. A poisoned session refuses all 82 verbs
+  ;; before any driver call, as the gate of alien_ml_rt.c does, and only
+  ;; cuda-optim-cleanup! ends it. An operation that poisons it never reports
+  ;; success.
+  (def cuda-optim-try-dispatch ((st Rt) (verb str) (args (list str))) -> any !ffi
+    (cond ((null (cuda-optim-verb-owner verb)) nil)
+          ((c/rt-poisoned? st) (c/err "ERR_SESSION_POISONED" "session is poisoned"))
+          (t (let ((r (dispatch-go st verb args)))
+               (if (and (not (c/err-p r)) (c/rt-poisoned? st))
+                 (c/err "ERR_SESSION_POISONED" (cat verb ": device or host memory access failed")) r)))))
+
+  ;; Tries the four verb families in turn.
+  (def- dispatch-go ((st Rt) (verb str) (args (list str))) -> any !ffi
+    (let ((r (optim-dispatch st verb args)))
+      (cond (r r)
+            ((not (null (member verb (fsdp-names)))) (fsdp st (equal verb "FSDP_P2P_AG_ASYNC") verb args))
+            (t (let* ((p (pt-dispatch st verb args)) (k (if p p (s/ckpt-dispatch st verb args))))
+                 (if k k (guard-dispatch st verb args)))))))
+
+  ;; Adds every verb with its tag to a table from exact names to tags and
+  ;; returns the new table. The runtime selects this module with a static case
+  ;; on the tag and never stores a handler. A name that already has an entry
+  ;; raises, whoever added it.
+  (def cuda-optim-register-tags! ((reg (map str any))) -> (map str any)
+    (add-tags reg (cuda-optim-verb-names)))
+
+  ;; Adds names one by one.
+  (def- add-tags ((reg (map str any)) (names (list str))) -> (map str any)
+    (cond ((null names) reg)
+          ((has reg (car names)) (error (cat "verb registered twice: " (car names))))
+          (t (add-tags (put reg (car names) 'cuda-optim) (cdr names)))))
+
+  ;; FFI aliases.
+  (def ffi-adam-clippy-step ((st Rt) (hs any) (o any)) -> any !ffi
+    (s/ffi-adam-clippy-step st hs o))
+  ;; AdamClippy V3 FFI alias.
+  (def ffi-adam-clippy-v3-step ((st Rt) (hs any) (o any)) -> any !ffi
+    (s/ffi-adam-clippy-v3-step st hs o))
+  ;; Shampoo create FFI alias.
+  (def ffi-shampoo-create ((st Rt) (rows i64) (cols i64) (blk i64)
+                           (rank i64) (world i64)) -> any !ffi
+    (s/ffi-shampoo-create st rows cols blk rank world))
+  ;; Shampoo step FFI alias.
+  (def ffi-shampoo-step ((st Rt) (h any) (w any) (g any) (o any)) -> any !ffi
+    (s/ffi-shampoo-step st h w g o))
+  ;; Shampoo destroy FFI alias.
+  (def ffi-shampoo-destroy ((st Rt) (h any)) -> any !ffi (s/ffi-shampoo-destroy st h))
+  ;; Rowwise Adagrad FFI alias.
+  (def ffi-rowwise-adagrad-step ((st Rt) (hs any) (rows i64) (cols i64) (n i64)
+                                 (lr f64) (eps f64) (wd f64)) -> any !ffi
+    (s/ffi-rowwise-adagrad-step st hs rows cols n lr eps wd))
+  ;; Shampoo registry diagnostics.
+  (def ffi-shampoo-reg-stats ((st Rt)) -> any !ffi (s/ffi-shampoo-reg-stats st))
+
+  ;; Last steps of an async checkpoint, for the writer thread of the driver.
+  (def cuda-optim-writer-publish! ((st Rt) (dir i64) (file i64) (temp str) (leaf str) (fsync bool) (own bool)) -> any !ffi
+    (s/ckpt-writer-publish! st dir file temp leaf fsync own))
+
+  ;; Ends a fork that the client left open, then joins every stream. The join
+  ;; event only gives the driver its home stream back, so its result does not
+  ;; matter: each stream is synchronized on its own.
+  (def- drain! ((st Rt)) -> bool !ffi
+    (let ((home (getf (pt st) "forked" nil)))
+      (if (not (null home)) (c/rt-driver st "aux-join" (list (getf (pt st) "aux" 0) home)))
+      (c/rt-sync-all! st)))
+
+  ;; Session teardown. Memory and modules go back to the driver, or to its
+  ;; quarantine when a poisoned or stuck session may still use them. Safety
+  ;; is decided only after every live stream has actually joined, because a
+  ;; failed sync is exactly the case where work may still be running: it
+  ;; poisons the session, the frees below quarantine their blocks, and the
+  ;; modules go to the stuck-handle deferral instead of an unload.
+  (def cuda-optim-cleanup! ((st Rt)) -> bool !ffi
+    (let ((safe (and (not (or (c/rt-poisoned? st) (c/rt-capturing? st))) (drain! st))))
+      (if (not safe) (c/rt-poison! st))
+      (free-lists! st (getf (ox st) "lists" (map)) (map-keys (getf (ox st) "lists" (map))) "desc")
+      (free-lists! st (getf (ox st) "spans" (map)) (map-keys (getf (ox st) "spans" (map))) "dev")
+      (keep-live st (getf (ox st) "zombies" nil) nil nil)
+      (free-parts! st (getf (pt st) "parts" (map)) (map-keys (getf (pt st) "parts" (map))))
+      (keep-live st (getf (pt st) "gretired" nil) nil nil)
+      (s/shampoo-cleanup! st)
+      (s/ckpt-cleanup! st)
+      (free-lists! st (c/rt-sub st "ws") (map-keys (c/rt-sub st "ws")) nil)
+      (c/ptx-unload-all! st safe)
+      (c/rt-set! st "stream-override" nil)
+      (c/rt-set! st "used-streams" nil)
+      (c/rt-sub-set! st "ws" (map))
+      (ox! st (map)) (og! st (map)) (pt! st (map))))
+
+  ;; Frees the device block of each record: a field of a map, or the first
+  ;; element of a workspace pair when field is nil.
+  (def- free-lists! ((st Rt) (m any) (ks any) (field any)) -> bool !ffi
+    (if (null ks) t
+      (let ((x (get m (car ks))))
+        (c/rt-dev-free! st (if (null field) (car x) (getf x field 0)))
+        (free-lists! st m (cdr ks) field))))
+
+  ;; Frees eager and graph partials of every stream.
+  (def- free-parts! ((st Rt) (m any) (ks any)) -> bool !ffi
+    (if (null ks) t
+      (let ((e (get m (car ks))))
+        (c/rt-dev-free! st (getf e "ptr" 0)) (c/rt-dev-free! st (getf e "gptr" 0))
+        (free-parts! st m (cdr ks))))))
