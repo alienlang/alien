@@ -232,6 +232,7 @@
       ((equal name "CACHE_SH") 'cache-sh)
       ((equal name "CACHE_PORTABLE_SH") 'cache-portable-sh)
       ((equal name "CACHE_OS_SH") 'cache-os-sh)
+      ((equal name "HOST_OS") 'host-os)
       ((equal name "DB_MOBILE_JOBS_GUARD") 'db-jobs-guard)
       ((equal name "DB_MOBILE_JOB_VALUES") 'db-job-values)
       ((equal name "BUILD_CACHE_DIR") 'cache-dir)
@@ -370,6 +371,81 @@
   ;; Digest of the contract freshness recipe with contracts_demo at its new path.
   (def- moved-contracts-digest () -> str "31a36af63a76a860ef0b7e9db3ae7846aab063789b54d84e00b78a372aec2b91")
 
+  ;; Temporary, while the Makefile moves from one set of cache macro bodies to the next: the `seen` key of the reviewed body
+  ;; with digest h, or nil. It has a space, so it is not a Make variable name. cache-macro-state requires one whole set.
+  (def- cache-body-key ((kind sym) (h str)) -> (? str)
+    (cond
+      ((and (eq kind 'sh-script-cache) (equal h "6e3b666774da15125cc02c95b1914e6cf80e639cfa21c2e85d623b1dfbb1f30f"))
+       "old SCRIPT_CACHE_SH")
+      ((and (eq kind 'sh-script-cache) (equal h "118175784889cd4fe0b6a65b21db4a6667a3a7637eb1dbdf696910c0f365919c"))
+       "new SCRIPT_CACHE_SH")
+      ((and (eq kind 'cache-portable-sh) (equal h "9b6c7589a6c356f783fab041db13ab803964b3aebfe36d6eace6c7e7f97cecac"))
+       "old CACHE_PORTABLE_SH")
+      ((and (eq kind 'cache-portable-sh) (equal h "255ea1e3adca90897e63c3ac6d2a584e8437c0186996cfce517d77abd77993ef"))
+       "new CACHE_PORTABLE_SH")
+      ((and (eq kind 'cache-os-sh) (equal h "b5c5eb26736ca36a2f9c57e06391ae0fd396a180f054282b75d649fe56f26f33"))
+       "old CACHE_OS_SH macOS")
+      ((and (eq kind 'cache-os-sh) (equal h "2585727abe1d5ee53c64197614a5f5c8fadb8b941aadaf10a5ec074dc61f3f28"))
+       "old CACHE_OS_SH other")
+      ((and (eq kind 'cache-os-sh) (equal h "bccff75746a9e7a2a39a0b6da069e84ca7a238db1977cf43d48578bb6c14e58e"))
+       "new CACHE_OS_SH macOS")
+      ((and (eq kind 'cache-os-sh) (equal h "46c5557151a0c5bce776fd6a07235152d0325f9d70a6b0a5c887bb5166df6d15"))
+       "new CACHE_OS_SH other")
+      (t nil)))
+
+  ;; The directive that comes with the new cache macro bodies. As a key of `seen` it records that the Makefile has it.
+  (def- cache-unexport () -> str "unexport ALIEN_SCRIPT_CACHE")
+
+  ;; Make's test for a macOS host. CACHE_OS_SH has one body in this branch and another one after its `else`.
+  (def- darwin-cond () -> str "ifeq ($(HOST_OS),Darwin)")
+
+  ;; Key in `seen` for the branch of an outermost conditional: 1 under `darwin-cond`, 2 after its plain `else`, 0 for any other.
+  (def- os-branch-key () -> str "macOS branch")
+
+  ;; True iff a variable of this kind has one reviewed text and must be defined by a plain assignment or `define` outside
+  ;; of every conditional. CACHE_OS_SH differs only in its place: one definition in each branch of `darwin-cond`.
+  (def- plain-kind-p ((kind sym)) -> bool
+    (pairp (member kind '(sh-script-cache cache-sh cache-portable-sh cache-os-sh host-os tool-path sh-tv-lean sh-contracts
+                          db-jobs-guard db-job-values))))
+
+  ;; True iff a definition of this kind may stand in the conditionals around it. os-body is the `cache-body-key` of a
+  ;; CACHE_OS_SH body, which must be the one for the hosts of its branch.
+  (def- def-place-ok-p ((kind sym) (os-body (? str)) (cond-depth i64) (seen (map str i64))) -> bool
+    (cond
+      ((not (plain-kind-p kind)) t)
+      ((not (eq kind 'cache-os-sh)) (fx= cond-depth 0))
+      (t (let ((br (if (has seen (os-branch-key)) (get seen (os-branch-key)) 0)))
+           (and (not (null os-body)) (fx= cond-depth 1) (fx> br 0)
+                (s/ends-with os-body (if (fx= br 1) " macOS" " other")))))))
+
+  ;; Mark nm as bad when it needs a plain definition and this one is not plain.
+  (def- mark-form ((nm str) (plain bool) (bad (map str bool))) -> (map str bool)
+    (if (or plain (not (plain-kind-p (allowed-var-kind nm)))) bad (put bad nm t)))
+
+  ;; True iff every key in ks is in seen.
+  (def- all-seen-p ((ks (list str)) (seen (map str i64))) -> bool
+    (or (null ks) (and (has seen (car ks)) (all-seen-p (cdr ks) seen))))
+
+  ;; True iff some key in ks is in seen.
+  (def- any-seen-p ((ks (list str)) (seen (map str i64))) -> bool
+    (and (pairp ks) (or (has seen (car ks)) (any-seen-p (cdr ks) seen))))
+
+  ;; The cache macros of a scanned Makefile: 'old or 'new for one complete reviewed set, 'mixed when anything new is there
+  ;; without the rest of its set, 'unknown when a macro that SCRIPT_CACHE_SH needs is there but no reviewed set is, and
+  ;; 'partial otherwise. A macro in `bad` has another text, form or place than the reviewed one, or a second definition.
+  (def- cache-macro-state ((seen (map str i64)) (bad (map str bool))) -> sym
+    (let* ((old (list "old SCRIPT_CACHE_SH" "old CACHE_PORTABLE_SH" "old CACHE_OS_SH macOS" "old CACHE_OS_SH other"))
+           (new (list "new SCRIPT_CACHE_SH" "new CACHE_PORTABLE_SH" "new CACHE_OS_SH macOS" "new CACHE_OS_SH other"))
+           (un (has seen (cache-unexport)))
+           (ok (and (has seen "CACHE_SH") (not (has bad "CACHE_SH")) (not (has bad "SCRIPT_CACHE_SH"))
+                    (not (has bad "CACHE_PORTABLE_SH")) (not (has bad "CACHE_OS_SH")) (not (has bad "HOST_OS")))))
+      (cond
+        ((and ok (not un) (all-seen-p old seen)) 'old)
+        ((and ok un (all-seen-p new seen)) 'new)
+        ((or un (any-seen-p new seen)) 'mixed)
+        ((any-seen-p (list "CACHE_SH" "CACHE_PORTABLE_SH" "CACHE_OS_SH") seen) 'unknown)
+        (t 'partial))))
+
   ;; True iff a Makefile variable definition RHS is safe (EXACT raw SHA-256 preserving \n, \, and trailing whitespace for shell/PATH macros).
   (def- var-def-safe-p ((nm str) (kind sym) (raw-rhs str)) -> bool
     (let* ((is-hash (or (eq kind 'tool-path) (eq kind 'sh-script-cache) (eq kind 'cache-sh)
@@ -390,13 +466,11 @@
              (equal clean "--base-ref \"$$BPK_MODULARITY_BASE_REF_RAW\"")))
         ((eq kind 'tool-bin) (or (equal clean "") (safe-path-p clean 0 (len clean))))
         ((eq kind 'cache-dir) (and (fx> (len clean) 0) (safe-path-p clean 0 (len clean))))
+        ((eq kind 'host-os) (equal raw-rhs "$(shell uname -s 2>/dev/null || echo unknown)"))
         ((eq kind 'tool-path) (equal h "451cadc98026cf3b9d70069f5dff9a95bea727dc0d3ea626da157cfa22eb7ed8"))
-        ((eq kind 'sh-script-cache) (equal h "6e3b666774da15125cc02c95b1914e6cf80e639cfa21c2e85d623b1dfbb1f30f"))
+        ((or (eq kind 'sh-script-cache) (eq kind 'cache-portable-sh) (eq kind 'cache-os-sh))
+         (not (null (cache-body-key kind h))))
         ((eq kind 'cache-sh) (equal h "752fdafa75aa1ef0e7c7b0fd575935731f7fa80d07d8bcf628e27b933ab917d7"))
-        ((eq kind 'cache-portable-sh) (equal h "9b6c7589a6c356f783fab041db13ab803964b3aebfe36d6eace6c7e7f97cecac"))
-        ((eq kind 'cache-os-sh)
-         (or (equal h "b5c5eb26736ca36a2f9c57e06391ae0fd396a180f054282b75d649fe56f26f33")
-             (equal h "2585727abe1d5ee53c64197614a5f5c8fadb8b941aadaf10a5ec074dc61f3f28")))
         ((eq kind 'sh-tv-lean) (equal h "0fcb403aa5a9c3cc87a8ca2ef4719b56442b4b189bfc9d0458c7c8ba0d1162be"))
         ;; contracts_demo at its old or its new path; recipe-lines rejects the one that the tree does not use.
         ((eq kind 'sh-contracts)
@@ -830,7 +904,12 @@
                                       (has ml-defs "ML_RT_BUILD") (has ml-defs "ML_RT_DIR"))
                                  (not (null (expand-ml-val clean ml-defs 0))))))
                  (is-pvar (or (eq k 'ml-target-path) (eq k 'lean-files)))
-                 (ok (and (fx<= cnt max-d) (var-def-safe-p nm k raw-rhs) eager-ok
+                 (body
+                   (cond
+                     ((member k '(sh-script-cache cache-portable-sh cache-os-sh)) (cache-body-key k (crypto/sha256-hex raw-rhs)))
+                     ((and (eq k 'sh-contracts) (equal (crypto/sha256-hex raw-rhs) (moved-contracts-digest))) (moved-contracts-key))
+                     (t nil)))
+                 (ok (and (fx<= cnt max-d) (var-def-safe-p nm k raw-rhs) eager-ok (def-place-ok-p k body cond-depth seen)
                           (or (not is-pvar) (and (fx= cond-depth 0) (not is-qeq-peq)))))
                  (ml1
                    (if (eq k 'ml-target-path)
@@ -842,10 +921,9 @@
                  (defer-leaf (and is-leaf (not (fx= cond-depth 0)) (not is-qeq-peq)
                                   (not (has used-ml nm))
                                   (inert-leaf-obj-rhs-p unfolded clean is-eager ml-defs)))
-                 (pa1 (or pall (and (eq k 'ml-target-path) (not ok) (not defer-leaf)))))
-            (vec (if (and (eq k 'sh-contracts) (equal (crypto/sha256-hex raw-rhs) (moved-contracts-digest)))
-                   (put (put seen nm cnt) (moved-contracts-key) 1)
-                   (put seen nm cnt))
+                 (pa1 (or pall (and (eq k 'ml-target-path) (not ok) (not defer-leaf))))
+                 (seen1 (put seen nm cnt)))
+            (vec (if (null body) seen1 (put seen1 body 1))
                  (if ok bad (put bad nm t)) (vec ml1 used-ml) pa1))))))
 
   ;; Sanitize a Make prerequisite slice in O(N): truncate at first top-level `|` (order-only),
@@ -1082,9 +1160,14 @@
                ((equal t0 "")
                 (scan-makefile rest nil nil nil cond-depth in-rule cur-tgts cur-rid cur-has-rec seen bad ml-st pvars ev2 used-dbg tcounts recs rg phony))
                ((eq cd-kind 'open)
-                (scan-makefile rest nil nil nil (fx+ cond-depth 1) nil nil -1 nil seen bad ml-st pvars ev2 used-dbg tcounts recs rg phony))
+                ;; Make tests a condition where it stands, so HOST_OS must be defined before the macOS test.
+                (let* ((mac (and (equal t0 (darwin-cond)) (has seen "HOST_OS")))
+                       (seen1 (if (fx= cond-depth 0) (put seen (os-branch-key) (if mac 1 0)) seen)))
+                  (scan-makefile rest nil nil nil (fx+ cond-depth 1) nil nil -1 nil seen1 bad ml-st pvars ev2 used-dbg tcounts recs rg phony)))
                ((eq cd-kind 'else)
-                (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-st pvars (or ev2 (fx= cond-depth 0)) used-dbg tcounts recs rg phony))
+                (let* ((other (and (equal t0 "else") (has seen (os-branch-key)) (fx= (get seen (os-branch-key)) 1)))
+                       (seen1 (if (fx= cond-depth 1) (put seen (os-branch-key) (if other 2 0)) seen)))
+                  (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen1 bad ml-st pvars (or ev2 (fx= cond-depth 0)) used-dbg tcounts recs rg phony)))
                ((eq cd-kind 'endif)
                 (scan-makefile rest nil nil nil (if (fx> cond-depth 0) (fx- cond-depth 1) 0) nil nil -1 nil
                   seen bad ml-st pvars (or ev2 (fx<= cond-depth 0)) used-dbg tcounts recs rg phony))
@@ -1092,8 +1175,9 @@
                     (not (null (strip-kw-ws (strip-mk-qualifiers t0) "undefine"))))
                 (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-st t t used-dbg tcounts recs rg phony))
                ((not (null (parse-define-hdr lc)))
-                (let ((dh (parse-define-hdr lc)))
-                  (scan-makefile rest t (at dh 0) nil cond-depth nil nil -1 nil seen bad ml-st pvars (or ev2 (at dh 1)) used-dbg tcounts recs rg phony)))
+                (let* ((dh (parse-define-hdr lc))
+                       (bad1 (mark-form (at dh 0) (equal (strip-kw-ws t0 "define") (at dh 0)) bad)))
+                  (scan-makefile rest t (at dh 0) nil cond-depth nil nil -1 nil seen bad1 ml-st pvars (or ev2 (at dh 1)) used-dbg tcounts recs rg phony)))
                (t
                 (let* ((ops (scan-top-ops t0 0 (len t0) -1 -1))
                        (eq-p (at ops 0))
@@ -1121,7 +1205,10 @@
                                (and (or is-qeq is-peq) (eq (allowed-var-kind nm) 'ml-target-path)))
                          (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-st t t used-dbg tcounts recs rg phony)
                          (let* ((raw-rhs (extract-raw-rhs raw-block))
-                                (r (record-mk-def nm raw-rhs is-eager (or is-qeq is-peq) cond-depth seen bad ml-st ev2)))
+                                ;; `:=` would expand the `$$` of a shell macro too early; only plain values may use it.
+                                (plain (and (equal lhs-raw nm) (not is-qeq) (not is-peq)
+                                            (or (not is-eager) (pairp (member (allowed-var-kind nm) '(host-os tool-path db-job-values))))))
+                                (r (record-mk-def nm raw-rhs is-eager (or is-qeq is-peq) cond-depth seen (mark-form nm plain bad) ml-st ev2)))
                            (scan-makefile rest nil nil nil cond-depth nil nil -1 nil (at r 0) (at r 1) (at r 2) pvars (at r 3) used-dbg tcounts recs rg phony)))))
                     ((fx>= col-p 0)
                      (let* ((is-grouped (and (fx> col-p 0) (fx= (byte t0 (fx- col-p 1)) 38)))
@@ -1172,6 +1259,8 @@
                            (scan-makefile rest nil nil nil cond-depth t tgts rid has-inl seen bad ml-next pvars ev2 used-dbg tc1 recs1 rg1 ph1)))))
                     ((equal t0 "$(DB_MOBILE_JOBS_GUARD)")
                      (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-st pvars ev2 t tcounts recs rg phony))
+                    ((and (fx= cond-depth 0) (equal t0 (cache-unexport)))
+                     (scan-makefile rest nil nil nil cond-depth nil nil -1 nil (put seen t0 1) bad ml-st pvars ev2 used-dbg tcounts recs rg phony))
                     ((safe-bare-export-p t0)
                      (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-st pvars ev2 used-dbg tcounts recs rg phony))
                     (t
@@ -1660,7 +1749,13 @@
     (let* ((raw-lines (s/split-lines (s/replace-all mtxt "\r\n" "\n")))
            (res (scan-makefile raw-lines nil nil nil 0 nil nil -1 nil (map) (map) (vec (map) (map)) nil nil nil (map) nil (vec 0 (map) (map) (map)) (map)))
            (seen (at res 0))
-           (bad (at res 1))
+           (cache-st (cache-macro-state seen (at res 1)))
+           ;; An incomplete new set in a base Makefile costs only the recipes that expand it.
+           (bad (if (eq cache-st 'mixed) (put (at res 1) "SCRIPT_CACHE_SH" t) (at res 1)))
+           ;; The unexport is known only with the whole new set. A tree must have one whole reviewed set, unless its Makefile
+           ;; has none of these macros except perhaps SCRIPT_CACHE_SH. A base Makefile may hold the bodies of its own time.
+           (cache-bad (or (and (has seen (cache-unexport)) (not (eq cache-st 'new)))
+                          (and (not (eq contracts 'any)) (or (eq cache-st 'mixed) (eq cache-st 'unknown)))))
            (stray (and (has seen "CONTRACTS_FRESH_SH") (not (eq contracts 'any))
                        (not (eq contracts (if (has seen (moved-contracts-key)) 'new 'old)))))
            (pvars (at res 2))
@@ -1679,7 +1774,7 @@
                          (or (not (has seen "DB_MOBILE_JOBS_GUARD")) (has bad "DB_MOBILE_JOBS_GUARD")
                              (not (has seen "DB_MOBILE_JOB_VALUES")) (has bad "DB_MOBILE_JOB_VALUES")
                              (not (has seen "DB_MOBILE_TEST_JOBS")) (has bad "DB_MOBILE_TEST_JOBS")))))
-      (if (or pall dbg-bad stray (not has-verify) (not (pre-push-base-ok-p raw-lines 0)))
+      (if (or pall cache-bad dbg-bad stray (not has-verify) (not (pre-push-base-ok-p raw-lines 0)))
         nil
         (let* ((svars (build-safe-vars seen bad pvars nil))
                (reach (compute-verify-reachable rule-prereqs tgt-rids phony))
@@ -1794,7 +1889,14 @@
   (def mkw-first-exec-cmd ((toks (list str))) -> str
     (first-exec-cmd toks))
 
-  ;; Public API: extract canonical cache-macro preamble (NO_CACHE, BUILD_CACHE_DIR, CACHE_OS_SH, CACHE_PORTABLE_SH, CACHE_SH, SCRIPT_CACHE_SH, TOOL_PATH) from trusted repo Makefile.
+  ;; Move the lines up to and including `endif` from lines onto acc; returns #(acc rest).
+  (def- take-to-endif ((lines (list str)) (acc (list str))) -> (vec (list str))
+    (cond
+      ((null lines) (vec acc nil))
+      ((equal (s/trim (car lines)) "endif") (vec (cons (car lines) acc) (cdr lines)))
+      (t (take-to-endif (cdr lines) (cons (car lines) acc)))))
+
+  ;; Public API: extract canonical cache-macro preamble (HOST_OS, NO_CACHE, BUILD_CACHE_DIR, CACHE_OS_SH, CACHE_PORTABLE_SH, CACHE_SH, SCRIPT_CACHE_SH, TOOL_PATH) from trusted repo Makefile.
   (def mkw-extract-preamble ((lines (list str)) (keep-def bool) (keep-cont bool) (acc (list str))) -> str
     (if (null lines)
       (string-join (reverse acc) "\n")
@@ -1805,9 +1907,13 @@
            (mkw-extract-preamble (cdr lines) (not (equal t0 "endef")) nil (cons ln acc)))
           (keep-cont
            (mkw-extract-preamble (cdr lines) nil (odd-trailing-bs-p ln) (cons ln acc)))
-          ((or (equal t0 "define CACHE_OS_SH") (equal t0 "define CACHE_PORTABLE_SH") (equal t0 "define CACHE_SH"))
+          ;; Keep the condition around the two CACHE_OS_SH bodies: each is accepted only in its own branch.
+          ((and (equal t0 (darwin-cond)) (pairp (cdr lines)) (equal (s/trim (car (cdr lines))) "define CACHE_OS_SH"))
+           (let ((r (take-to-endif lines acc)))
+             (mkw-extract-preamble (at r 1) nil nil (at r 0))))
+          ((or (equal t0 "define CACHE_PORTABLE_SH") (equal t0 "define CACHE_SH") (equal t0 "define SCRIPT_CACHE_SH"))
            (mkw-extract-preamble (cdr lines) t nil (cons ln acc)))
-          ((or (s/starts-with t0 "NO_CACHE ?=") (s/starts-with t0 "BUILD_CACHE_DIR ?=")
+          ((or (s/starts-with t0 "HOST_OS :=") (s/starts-with t0 "NO_CACHE ?=") (s/starts-with t0 "BUILD_CACHE_DIR ?=")
                (s/starts-with t0 "SCRIPT_CACHE_SH =") (s/starts-with t0 "TOOL_PATH :="))
            (mkw-extract-preamble (cdr lines) nil (odd-trailing-bs-p ln) (cons ln acc)))
           (t (mkw-extract-preamble (cdr lines) nil nil acc)))))))
