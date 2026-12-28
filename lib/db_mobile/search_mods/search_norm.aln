@@ -51,37 +51,40 @@
   ;; Strict RFC 3629 UTF-8 Decoder (Zero Allocation)
   ;; ---------------------------------------------------------------------------
 
-  ;; Decode trailing UTF-8 continuation bytes s[i..end) into accumulator cp; returns -1 on bad continuation byte.
-  (def- utf8-cont-loop ((s str) (i i64) (end i64) (cp i64)) -> i64
-    (if (fx>= i end)
-      cp
-      (let ((b (char-code-at s i)))
-        (if (fx= (fxand b 192) 128)
-          (utf8-cont-loop s (fx+ i 1) end (fxor (fxshl cp 6) (fxand b 63)))
-          -1))))
-
-  ;; Decode one Unicode scalar value starting at s[i..n); returns packed (nxt << 22) | cp, or -1 on error (zero _rmv).
+  ;; Decode one Unicode scalar value at i < n; returns packed (nxt << 22) | cp, or -1 on error.
   (def- utf8-next-cp ((s str) (i i64) (n i64)) -> i64
-    (let ((b0 (if (fx< i n) (char-code-at s i) 255)))
-      (if (fx< b0 128)
-        (fxor (fxshl (fx+ i 1) 22) b0)
-        (let* ((nb (cond
-                     ((and (fx>= b0 194) (fx<= b0 223)) 2)
-                     ((and (fx>= b0 224) (fx<= b0 239)) 3)
-                     ((and (fx>= b0 240) (fx<= b0 244)) 4)
-                     (t 0)))
-               (end (fx+ i nb)))
-          (if (or (fx= nb 0) (fx> end n))
-            -1
-            (let* ((b1 (char-code-at s (fx+ i 1)))
-                   (lo (cond ((fx= b0 224) 160) ((fx= b0 240) 144) (t 128)))
-                   (hi (cond ((fx= b0 237) 159) ((fx= b0 244) 143) (t 191))))
-              (if (or (fx< b1 lo) (fx> b1 hi))
-                -1
-                (let* ((mask (fx- (fxshl 1 (fx- 7 nb)) 1))
-                       (cp0 (fxor (fxshl (fxand b0 mask) 6) (fxand b1 63)))
-                       (cp (utf8-cont-loop s (fx+ i 2) end cp0)))
-                  (if (fx< cp 0) -1 (fxor (fxshl end 22) cp))))))))))
+    (let* ((b0 (char-code-at s i))
+           (next (fx+ i 1)))
+      (cond
+        ((fx< b0 128) (fxor (fxshl next 22) b0))
+        ((or (fx< b0 194) (fx> b0 244) (fx>= next n)) -1)
+        ((fx< b0 224)
+         (let ((b1 (char-code-at s next)))
+           (if (fx= (fxand b1 192) 128)
+             (fxor (fxshl (fx+ next 1) 22) (fxor (fxshl (fxand b0 31) 6) (fxand b1 63)))
+             -1)))
+        (t
+         (let ((end3 (fx+ next 2)))
+           (if (fx> end3 n)
+             -1
+             (let ((trail (bytes-u16-at s next)))
+               ;; Check both continuation-byte tags before extracting their payloads.
+               (if (not (fx= (fxand trail 49344) 32896))
+                 -1
+                 (let ((low (fxor (fxshl (fxand trail 63) 6) (fxand (fxshr trail 8) 63))))
+                   (cond
+                     ((fx< b0 240)
+                      (let ((cp (fxor (fxshl (fxand b0 15) 12) low)))
+                        (if (or (fx< cp 2048) (and (fx>= cp 55296) (fx<= cp 57343)))
+                          -1
+                          (fxor (fxshl end3 22) cp))))
+                     ((fx>= end3 n) -1)
+                     (t
+                      (let* ((b3 (char-code-at s end3))
+                             (cp (fxor (fxshl (fxor (fxshl (fxand b0 7) 12) low) 6) (fxand b3 63))))
+                        (if (or (not (fx= (fxand b3 192) 128)) (fx< cp 65536) (fx> cp 1114111))
+                          -1
+                          (fxor (fxshl (fx+ end3 1) 22) cp))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Fold v1 Table, Combining-Mark Filter, and Separator Classifier (Section 7.2)
@@ -104,14 +107,26 @@
         (and (fx>= cp 65339) (fx<= cp 65344))
         (and (fx>= cp 65371) (fx<= cp 65381))))
 
+  ;; Lowercase ASCII alphanumeric byte, or 0 for a separator.
+  (def- ascii-token-byte ((cp i64)) -> i64
+    (let ((lower (fxor cp 32)))
+      (cond ((and (fx>= lower 97) (fx<= lower 122)) lower)
+            ((and (fx>= cp 48) (fx<= cp 57)) cp)
+            (t 0))))
+
   ;; True iff code point cp is a valid Unicode scalar token character after combining-mark removal (section 7.2 step 4).
   (def is-token-cp-p ((cp i64)) -> bool
+    (or (fx> (ascii-token-byte cp) 0)
+        (and (fx>= cp 192) (fx<= cp 1114111) (not (and (fx>= cp 55296) (fx<= cp 57343))) (not (is-high-sep-p cp)))))
+
+  ;; Second byte of the fold-v1 expansions, or 0 for a single code point.
+  (def- fold-second ((cp i64)) -> i64
     (cond
-      ((and (fx>= cp 97) (fx<= cp 122)) t)
-      ((and (fx>= cp 65) (fx<= cp 90)) t)
-      ((and (fx>= cp 48) (fx<= cp 57)) t)
-      ((and (fx>= cp 192) (fx<= cp 1114111) (not (and (fx>= cp 55296) (fx<= cp 57343)))) (not (is-high-sep-p cp)))
-      (t nil)))
+      ((fx= cp 223) 115)
+      ((or (fx= (fxor cp 32) 230) (fx= (fxor cp 1) 339)) 101)
+      ((fx= (fxor cp 32) 254) 104)
+      ((fx= (fxor cp 1) 307) 106)
+      (t 0)))
 
   ;; Fold one code point under fold-v1 (section 7.2 step 3): ASCII A..Z -> a..z, Latin-1 Supplement U+00C0..U+00FF
   ;; (excluding U+00D7/U+00F7), and Latin Extended-A U+0100..U+017F to lowercase ASCII base letter(s).
@@ -127,46 +142,43 @@
               (b1 (char-code-at tbl (if (fx<= cp 255) (fxand cp 31) (fx- cp 224)))))
          (if (fx= b1 46)
            (values 0 0)
-           (values b1
-                   (cond
-                     ((or (fx= (fxor cp 32) 230) (fx= (fxor cp 1) 339)) 101)
-                     ((fx= (fxor cp 32) 254) 104)
-                     ((fx= (fxor cp 1) 307) 106)
-                     (t 0))))))))
+           (values b1 (fold-second cp)))))))
 
-  ;; Push folded representation of token code point cp (bytes s[start..nxt)) into sb.
-  (def- push-folded-cp! ((sb !strbuf) (s str) (start i64) (nxt i64) (cp i64) (b1 i64) (b2 i64)) -> !strbuf
+  ;; Append a folded non-ASCII token character, copying unchanged UTF-8 directly.
+  (def- push-folded-cp! ((sb !strbuf) (s str) (start i64) (nxt i64) (b1 i64) (b2 i64)) -> !strbuf
     (cond
-      ((not (fx= b2 0)) (strbuf-push-byte! (strbuf-push-byte! sb b1) b2))
-      ((not (fx= b1 0)) (strbuf-push-byte! sb b1))
-      ((fx< cp 128) (strbuf-push-byte! sb cp))
-      (t (strbuf-push-str! sb (sub s start nxt)))))
+      ((fx= b1 0) (strbuf-push-slice! sb s start nxt))
+      ((fx= b2 0) (strbuf-push-byte! sb b1))
+      (t (strbuf-push-byte! (strbuf-push-byte! sb b1) b2))))
 
   ;; Tokenize s[i..n) into folded SearchTokens (100% tail-recursive); ends-with-sep is true iff input was empty or
   ;; ended on a separator after dropping U+0300..U+036F combining marks.
-  (def- tok-loop ((s str) (i i64) (n i64) (in-tok bool) (sb !strbuf) (cp-cnt i64) (acc (list SearchToken)))
+  (def- tok-loop ((s str) (i i64) (n i64) (sb !strbuf) (cp-cnt i64) (acc (list SearchToken)))
       -> (res/Result TokenizedQuery NormErr)
     (if (fx>= i n)
-      (let ((fin (if in-tok (cons (make-searchtoken (strbuf-to-str sb) cp-cnt) acc) acc)))
-        (res/Ok (make-tokenizedquery (reverse fin) (not in-tok))))
+      (let ((fin (if (fx= cp-cnt 0) acc (cons (make-searchtoken (strbuf-to-str sb) cp-cnt) acc))))
+        (res/Ok (make-tokenizedquery (reverse fin) (fx= cp-cnt 0))))
       (let ((pk (utf8-next-cp s i n)))
         (if (fx< pk 0)
           (res/Err (NormBadUtf8))
-          (let ((cp (fxand pk 4194303)) (nxt (fxshr pk 22)))
+          (let* ((cp (fxand pk 4194303)) (nxt (fxshr pk 22))
+                 (ascii (ascii-token-byte cp)))
             (cond
-              ((is-combining-mark-p cp) (tok-loop s nxt n in-tok sb cp-cnt acc))
-              ((is-token-cp-p cp)
+              ((fx> ascii 0) (tok-loop s nxt n (strbuf-push-byte! sb ascii) (fx+ cp-cnt 1) acc))
+              ((is-combining-mark-p cp) (tok-loop s nxt n sb cp-cnt acc))
+              ((and (fx>= cp 192) (not (is-high-sep-p cp)))
                (bind (b1 b2) (fold-v1-cp cp)
                  (let ((add (if (not (fx= b2 0)) 2 1)))
-                   (tok-loop s nxt n t (push-folded-cp! sb s i nxt cp b1 b2) (fx+ cp-cnt add) acc))))
-              (in-tok
+                   (tok-loop s nxt n (push-folded-cp! sb s i nxt b1 b2) (fx+ cp-cnt add) acc))))
+              ((fx> cp-cnt 0)
                (let ((tok (make-searchtoken (strbuf-to-str sb) cp-cnt)))
-                 (tok-loop s nxt n nil (strbuf-new 16) 0 (cons tok acc))))
-              (t (tok-loop s nxt n nil sb 0 acc))))))))
+                 ;; Reuse small builders without retaining a long token's backing buffer.
+                 (tok-loop s nxt n (if (fx<= cp-cnt 32) (strbuf-clear! sb) (strbuf-new 16)) 0 (cons tok acc))))
+              (t (tok-loop s nxt n sb 0 acc))))))))
 
   ;; Tokenize a search query string under fold-v1 (section 7.2), returning folded tokens and trailing-separator flag.
   (def tokenize-query ((s str)) -> (res/Result TokenizedQuery NormErr)
-    (tok-loop s 0 (len s) nil (strbuf-new 16) 0 nil))
+    (tok-loop s 0 (string-length s) (strbuf-new 16) 0 nil))
 
   ;; Tokenize a document field string under fold-v1 (section 7.2), returning folded SearchTokens in order.
   (def tokenize-text ((s str)) -> (res/Result (list SearchToken) NormErr)
@@ -181,16 +193,17 @@
       (let ((pk (utf8-next-cp s i n)))
         (if (fx< pk 0)
           (res/Err (NormBadUtf8))
-          (let ((cp (fxand pk 4194303)) (nxt (fxshr pk 22)))
-            (if (is-combining-mark-p cp)
-              (count-cps-loop s nxt n acc)
-              (bind (b1 b2) (fold-v1-cp cp)
-                (count-cps-loop s nxt n (fx+ acc (if (not (fx= b2 0)) 2 1))))))))))
+          (let* ((cp (fxand pk 4194303))
+                 (add (cond ((fx< cp 198) 1)
+                            ((fx<= cp 339) (if (fx= (fold-second cp) 0) 1 2))
+                            ((is-combining-mark-p cp) 0)
+                            (t 1))))
+            (count-cps-loop s (fxshr pk 22) n (fx+ acc add)))))))
 
   ;; Count post-fold code points across any valid UTF-8 string (including tokens/prefixes, after step 2 combining-mark
   ;; removal and step 3 fold-v1 expansions; rejects invalid UTF-8).
   (def count-folded-cps ((s str)) -> (res/Result i64 NormErr)
-    (count-cps-loop s 0 (len s) 0))
+    (count-cps-loop s 0 (string-length s) 0))
 
   ;; ---------------------------------------------------------------------------
   ;; Integer-Exact Field-Length Norm Codec (Section 7.3)
@@ -201,8 +214,7 @@
   ;; immediately below bit e. Negative inputs clamp to 0.
   (def norm-encode ((n i64)) -> i64
     (cond
-      ((fx<= n 0) 0)
-      ((fx<= n 127) n)
+      ((fx< n 128) (if (fx< n 0) 0 n))
       (t (let* ((e (_cu/ilog2-i64 n 0))
                 (m (fxand (fxshr n (fx- e 3)) 7))
                 (raw (fx+ 128 (fx+ (fxshl (fx- e 7) 3) m))))
@@ -212,8 +224,7 @@
   ;; with e = 7 + ((b - 128) >> 3), m = (b - 128) & 7 (< 2^24). Out-of-range inputs clamp: < 0 -> 0, > 255 -> 255.
   (def norm-decode ((b i64)) -> i64
     (cond
-      ((fx<= b 0) 0)
-      ((fx<= b 127) b)
+      ((fx< b 128) (if (fx< b 0) 0 b))
       (t (let* ((bc (if (fx> b 255) 255 b))
                 (d (fx- bc 128))
                 (e (fx+ 7 (fxshr d 3)))

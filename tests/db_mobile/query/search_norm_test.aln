@@ -149,6 +149,8 @@
                              (equal (sn/searchtoken-text (car (reverse xs))) (iu/utf8-cp 1048576))))
            ((res/Err _) nil))
          (match (sn/count-folded-cps (cat (iu/utf8-cp 223) cjk (iu/utf8-cp 769))) ((res/Ok n) (fx= n 4)) ((res/Err _) nil))
+         (match (sn/count-folded-cps (cat (iu/utf8-cp 338) (iu/utf8-cp 339))) ((res/Ok n) (fx= n 4)) ((res/Err _) nil))
+         (match (sn/count-folded-cps (cat (iu/utf8-cp 198) (iu/utf8-cp 222))) ((res/Ok n) (fx= n 4)) ((res/Err _) nil))
          (query-shape-p (cat "foo " (iu/utf8-cp 879)) 1 t nil)
          (query-shape-p (cat "foo" (iu/utf8-cp 879)) 1 nil "foo")
          (query-shape-p "" 0 t nil))))
@@ -163,6 +165,9 @@
                (list 240 144 65 128) (list 240 144 128 65) (list 245 128 128 128)
                ;; Incomplete 2-, 3-, and 4-byte sequences following a valid "ab" prefix, and lone 3-byte lead.
                (list 97 98 194) (list 97 98 226 130) (list 97 98 240 144 128) (list 226)))
+       (fx= (err-code (sn/tokenize-query (cat (bytes-byte 237) (bytes-byte 191) (bytes-byte 191)))) 1)
+       (fx= (err-code (sn/tokenize-query (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 192)))) 1)
+       (fx= (err-code (sn/tokenize-query (cat (bytes-byte 240) (bytes-byte 144) (bytes-byte 128) (bytes-byte 192)))) 1)
        (fx= (err-code (sn/tokenize-text (bytes-byte 128))) 1)
        (fx= (err-code (sn/count-folded-cps (raw-bytes (list 237 160 128)))) 1)))
 
