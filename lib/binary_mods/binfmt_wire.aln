@@ -19,6 +19,7 @@
           StrPool make-strpool strpool-p strpool-cache strpool-rem-bytes
           strpool-new strpool-reset-cache strpool-charge
           strpool-read-cstr strpool-read-cstr-file strpool-read-cstr-at
+          strpool-read name-index name-find name-add
           fits? table-fits? align-up
           u16-at u32-at i32-at u64-at i64-at u64-fit-at u64-from-limbs i64-from-limbs
           find-nul-bounded read-cstr read-cstr-at read-fixed-cstr
@@ -233,9 +234,11 @@
 
   ;; Unsigned 64-bit integer at off when it fits a non-negative 60-bit fixnum (for file offsets/sizes), else -1.
   (def u64-fit-at ((s str) (off i64) (be bool)) -> i64
-    (let ((lo (if be (bytes-u32be-at s (fx+ off 4)) (bytes-u32-at s off)))
-          (hi (if be (bytes-u32be-at s off) (bytes-u32-at s (fx+ off 4)))))
-      (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) lo))))
+    (if be
+      (let ((hi (bytes-u32be-at s off)))
+        (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) (bytes-u32be-at s (fx+ off 4)))))
+      (let ((hi (bytes-u32-at s (fx+ off 4))))
+        (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) (bytes-u32-at s off))))))
 
   ;; Bounded SIMD NUL-terminated string readers & interned StrPool
 
@@ -272,8 +275,8 @@
       (let ((room (fx- end start)))
         (if (fx< max-len room) (fx+ start (fx+ max-len 1)) end))))
 
-  ;; Cache-miss helper for StrPool: scans bounded NUL, charges budget, and interns under key. Returns (values str-or-empty pool status): status 0 = ok, 1 = unterminated/oversized, 2 = budget exceeded.
-  (def- strpool-intern-miss ((pool StrPool) (s str) (start i64) (end i64) (key i64) (max-len i64))
+  ;; Cache-miss helper for StrPool: scans bounded NUL, charges budget, and interns under key if keep. Returns (values str-or-empty pool status): status 0 = ok, 1 = unterminated/oversized, 2 = budget exceeded.
+  (def- strpool-intern-miss ((pool StrPool) (s str) (start i64) (end i64) (key i64) (max-len i64) (keep bool))
     -> (values str StrPool i64)
     (let* ((lim (cstr-scan-end start end max-len))
            (nul (bytes-find-byte-in s start lim 0)))
@@ -284,37 +287,75 @@
           (if (fx> slen rem)
             (values "" pool 2)
             (let ((st (sub s start nul)))
-              (values st (make-strpool (put (strpool-cache pool) key st) (fx- rem slen)) 0)))))))
+              (values st (make-strpool (if keep (map-put (strpool-cache pool) key st) (strpool-cache pool)) (fx- rem slen)) 0)))))))
 
-  ;; Read and intern a NUL-terminated string at tbl-off + str-off within [tbl-off, tbl-end), charging budget on misses.
-  (def strpool-read-cstr ((pool StrPool) (s str) (tbl-off i64) (tbl-end i64) (str-off i64) (max-len i64))
+  ;; Read a NUL-terminated string at tbl-off + str-off within [tbl-off, tbl-end), charging budget on misses. Interns it
+  ;; if keep, else the caller must not ask for str-off again. The caller has checked 0 <= tbl-off <= tbl-end <= len(s).
+  (def strpool-read ((pool StrPool) (s str) (tbl-off i64) (tbl-end i64) (str-off i64) (max-len i64) (keep bool))
     -> (r/Result (pair str StrPool) str)
-    (if (or (fx< tbl-off 0) (fx< tbl-end tbl-off) (fx> tbl-end (len s))
-            (fx< str-off 0) (fx>= str-off (fx- tbl-end tbl-off)))
+    (if (or (fx< str-off 0) (fx>= str-off (fx- tbl-end tbl-off)))
       (r/Err "binfmt: string table offset out of bounds")
       (let ((start (fx+ tbl-off str-off)))
         (if (fx= (byte s start) 0)
           (r/Ok (cons "" pool))
-          (let ((hit (get (strpool-cache pool) str-off)))
+          (let ((hit (map-get (strpool-cache pool) str-off)))
             (if (not (null hit))
               (r/Ok (cons hit pool))
-              (bind (st p2 code) (strpool-intern-miss pool s start tbl-end str-off max-len)
+              (bind (st p2 code) (strpool-intern-miss pool s start tbl-end str-off max-len keep)
                 (cond
                   ((fx= code 0) (r/Ok (cons st p2)))
                   ((fx= code 1) (r/Err "binfmt: unterminated or oversized string table entry"))
                   (t (r/Err "binfmt: decoded string bytes exceed limit"))))))))))
 
+  ;; Read and intern a NUL-terminated string at tbl-off + str-off within [tbl-off, tbl-end), charging budget on misses.
+  (def strpool-read-cstr ((pool StrPool) (s str) (tbl-off i64) (tbl-end i64) (str-off i64) (max-len i64))
+    -> (r/Result (pair str StrPool) str)
+    ;; Ordered bounds keep the span size in strpool-read from wrapping.
+    (if (or (fx< tbl-off 0) (fx< tbl-end tbl-off) (fx> tbl-end (string-length s)))
+      (r/Err "binfmt: string table offset out of bounds")
+      (strpool-read pool s tbl-off tbl-end str-off max-len t)))
+
+  ;; Empty index from name offsets to record numbers below cnt: n chain links, then n chain heads, for a power of two
+  ;; n > cnt. An entry packs a 32-bit offset above a 28-bit record number, or is -1.
+  (def name-index ((cnt i64)) -> (!vec i64)
+    (vec-make (fxshl 2 (fx- 64 (i64-clz cnt))) -1))
+
+  ;; Position of the chain head for offset off in an index of len entries.
+  (def- chain-head ((len i64) (off i64)) -> i64
+    (let ((n (fxshr len 1))) (fx+ n (fxand off (fx- n 1)))))
+
+  ;; Record indexed under name offset off, or -1. Offsets in a chain are distinct and a multiple of n apart, so all
+  ;; lookups for one symbol table follow fewer links in total than its string table has bytes.
+  (def name-find ((idx (&vec i64)) (off i64)) -> i64
+    (let ((h (chain-head (vec-len idx) off)))
+      (chain-find idx off h)))
+
+  ;; Follow a chain from position p to the record with name offset off, or -1.
+  (def- chain-find ((idx (&vec i64)) (off i64) (p i64)) -> i64
+    (let* ((e (vec-ref idx p))
+           (i (fxand e 268435455)))
+      (cond
+        ((fx< e 0) -1)
+        ((fx= (fxshr e 28) off) i)
+        (t (chain-find idx off i)))))
+
+  ;; Index record i, the first with the in-bounds name offset off.
+  (def name-add ((idx (!vec i64)) (off i64) (i i64)) -> (!vec i64)
+    (let* ((h (chain-head (vec-len idx) off))
+           (e (vec-ref idx h)))
+      (vec-set (vec-set idx i e) h (fxor (fxshl off 28) i))))
+
   ;; Read and intern a NUL-terminated string keyed by absolute file offset off within [off, end).
   (def strpool-read-cstr-file ((pool StrPool) (s str) (off i64) (end i64) (max-len i64)) -> (r/Result (pair str StrPool) str)
     (cond
-      ((or (fx< off 0) (fx>= off end) (fx> end (len s)))
+      ((or (fx< off 0) (fx>= off end) (fx> end (string-length s)))
        (r/Err "binfmt: string offset out of bounds"))
       ((fx= (byte s off) 0) (r/Ok (cons "" pool)))
       (t
-       (let ((hit (get (strpool-cache pool) off)))
+       (let ((hit (map-get (strpool-cache pool) off)))
          (if (not (null hit))
            (r/Ok (cons hit pool))
-           (bind (st p2 code) (strpool-intern-miss pool s off end off max-len)
+           (bind (st p2 code) (strpool-intern-miss pool s off end off max-len t)
              (cond
                ((fx= code 0) (r/Ok (cons st p2)))
                ((fx= code 1) (r/Err "binfmt: unterminated or oversized c-string"))
@@ -552,43 +593,39 @@
   (def (list-to-vec a) ((xs (list a))) -> (vec a)
     (apply vec xs))
 
-  ;; Merge two ascending lists under comparator le (<=) in O(|a| + |b|) tail-recursively.
-  (def- (merge-runs a !e) ((xs (list a)) (ys (list a)) (le (fn (a a) bool !e)) (acc (list a))) -> (list a) !e
+  ;; Merge adjacent runs xs and ys onto acc, which reverses their order. Both are ascending under le (<=) when
+  ;; asc, else descending. On ties the element consed first comes from xs when asc, else from ys (stable).
+  (def- (merge-runs a !e) ((xs (list a)) (ys (list a)) (le (fn (a a) bool !e)) (asc bool) (acc (list a))) -> (list a) !e
     (cond
-      ((null xs) (rev-append acc ys))
-      ((null ys) (rev-append acc xs))
-      ((funcall le (car xs) (car ys))
-       (merge-runs (cdr xs) ys le (cons (car xs) acc)))
-      (t (merge-runs xs (cdr ys) le (cons (car ys) acc)))))
+      ((null xs) (if (null ys) acc (merge-runs ys nil le asc acc)))
+      ((or (null ys) (if (funcall le (car xs) (car ys)) asc (not asc)))
+       (merge-runs (cdr xs) ys le asc (cons (car xs) acc)))
+      (t (merge-runs xs (cdr ys) le asc (cons (car ys) acc)))))
 
-  ;; Prepend elements of reversed prefix acc onto tail.
-  (def- (rev-append a) ((acc (list a)) (tail (list a))) -> (list a)
-    (if (null acc) tail (rev-append (cdr acc) (cons (car acc) tail))))
-
-  ;; Split xs into maximal ascending runs (so already-sorted inputs yield 1 run in O(N)).
+  ;; Split xs into maximal ascending runs, each reversed, in reverse order.
   (def- (split-runs a !e) ((xs (list a)) (le (fn (a a) bool !e)) (cur (list a)) (runs (list (list a))))
       -> (list (list a)) !e
     (cond
-      ((null xs) (if (null cur) runs (cons (reverse cur) runs)))
-      ((null cur) (split-runs (cdr xs) le (list (car xs)) runs))
-      ((funcall le (car cur) (car xs))
+      ((null xs) (cons cur runs))
+      ((or (null cur) (funcall le (car cur) (car xs)))
        (split-runs (cdr xs) le (cons (car xs) cur) runs))
-      (t (split-runs (cdr xs) le (list (car xs)) (cons (reverse cur) runs)))))
+      (t (split-runs xs le nil (cons cur runs)))))
 
-  ;; Pairwise merge one pass over a list of sorted runs.
-  (def- (merge-pass a !e) ((runs (list (list a))) (le (fn (a a) bool !e)) (acc (list (list a)))) -> (list (list a)) !e
+  ;; Pairwise merge one pass over a list of runs, reversing each run and the order of the runs.
+  (def- (merge-pass a !e) ((runs (list (list a))) (le (fn (a a) bool !e)) (asc bool) (acc (list (list a)))) -> (list (list a)) !e
+    (if (null runs)
+      acc
+      (merge-pass (cdr (cdr runs)) le asc
+        (cons (merge-runs (car runs) (car (cdr runs)) le asc nil) acc))))
+
+  ;; Repeatedly merge passes over runs in reverse order until one remains, then return it in ascending order.
+  (def- (merge-all a !e) ((runs (list (list a))) (le (fn (a a) bool !e)) (asc bool)) -> (list a) !e
     (cond
-      ((null runs) acc)
-      ((null (cdr runs)) (cons (car runs) acc))
-      (t (merge-pass (cdr (cdr runs)) le (cons (merge-runs (car runs) (car (cdr runs)) le nil) acc)))))
+      ((not (null (cdr runs))) (merge-all (merge-pass (reverse runs) le asc nil) le (not asc)))
+      (asc (car runs))
+      (t (reverse (car runs)))))
 
-  ;; Repeatedly merge passes until a single sorted list remains, preserving left-to-right stability.
-  (def- (merge-all a !e) ((runs (list (list a))) (le (fn (a a) bool !e))) -> (list a) !e
-    (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (merge-all (reverse (merge-pass runs le nil)) le))))
-
-  ;; Stable O(N log N) (O(N) on sorted input) natural-run bottom-up merge sort on lists.
+  ;; Stable O(N log N) natural-run bottom-up merge sort on lists. Sorted input returns xs itself in O(N).
   (def (sort-list a !e) ((xs (list a)) (le (fn (a a) bool !e))) -> (list a) !e
-    (merge-all (reverse (split-runs xs le nil nil)) le)))
+    (let ((runs (split-runs xs le nil nil)))
+      (if (null (cdr runs)) xs (merge-all runs le nil)))))

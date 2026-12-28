@@ -1539,6 +1539,513 @@
       (chk (obj-no-lines? (obj zero (list (rs 51 2 4 24 (e 34 10 4 5)))) (list "elf: .debug_line relocation out of bounds"))
            "elf symbol index past the table is an error"))))
 
+;; ---------------------------------------------------------------------------
+;; 10. Name marks, shared budgets, list order and line-program fast paths
+;; ---------------------------------------------------------------------------
+
+;; Error text of a result, or "ok".
+(def- (err-of a) ((res (r/Result a str))) -> str
+  (match res ((r/Err e) e) ((r/Ok _) "ok")))
+
+;; Default limits with a decoded string budget of n bytes.
+(def- str-lim ((n i64)) -> w/BinfmtLimits (w/binfmtlimits-with-max-str-bytes (w/binfmt-default-limits) n))
+
+;; Test the name index: chains hold every offset with the same low bits, and unknown offsets are not found.
+(def- test-name-index ((fails (list str))) -> (list str)
+  (let* ((idx (w/name-add (w/name-add (w/name-add (w/name-add (w/name-add (w/name-index 5) 1 0) 9 1) 17 2) 8 3) 4294967295 4))
+         (at-off (lambda ((offs (list i64))) -> (list i64) (map-finds idx offs))))
+    (->> fails
+      (chk (equal (at-off (list 1 9 17 8 4294967295)) (list 0 1 2 3 4)) "name index finds every offset of a chain")
+      (chk (equal (at-off (list 25 0 2 7 4294967287)) (list -1 -1 -1 -1 -1)) "name index misses unknown offsets")
+      (chk (fx= (w/name-find (w/name-index 0) 0) -1) "name index without names"))))
+
+;; Look up each offset in a name index.
+(def- map-finds ((idx (vec i64)) (offs (list i64))) -> (list i64)
+  (if (null offs) nil (cons (w/name-find idx (car offs)) (map-finds idx (cdr offs)))))
+
+;; Summarize a string table read as "name/remaining budget/cached names", or its error text.
+(def- read-sum ((res (r/Result (pair str w/StrPool) str))) -> str
+  (match res
+    ((r/Err e) e)
+    ((r/Ok pr) (cat (car pr) "/" (str (w/strpool-rem-bytes (cdr pr))) "/" (str (map-len (w/strpool-cache (cdr pr))))))))
+
+;; Test every result and boundary of the shared string table read and the error text of each wrapper.
+(def- test-strpool ((fails (list str))) -> (list str)
+  (let* ((s (cat "??ab" (bytes-byte 0) (bytes-byte 0) "cde"))
+         (oob "binfmt: string table offset out of bounds") (over "binfmt: decoded string bytes exceed limit")
+         (unt "binfmt: unterminated or oversized string table entry")
+         (rd (lambda ((n i64) (off i64) (ml i64) (keep bool)) -> str
+               (read-sum (w/strpool-read (w/strpool-new n) s 2 9 off ml keep))))
+         (kept (match (w/strpool-read (w/strpool-new 9) s 2 9 0 9 t) ((r/Ok pr) (cdr pr)) ((r/Err _) (w/strpool-new 0))))
+         (cs (lambda ((n i64) (o i64) (e i64) (off i64)) -> str
+               (err-of (w/strpool-read-cstr (w/strpool-new n) s o e off 9))))
+         (cf (lambda ((n i64) (off i64)) -> str (err-of (w/strpool-read-cstr-file (w/strpool-new n) s off 9 9)))))
+    (->> fails
+      (chk (equal (rd 2 0 9 t) "ab/0/1") "strpool kept name spends its exact budget")
+      (chk (equal (rd 2 0 9 nil) "ab/0/0") "strpool unique name stays out of the cache")
+      (chk (equal (rd 1 0 9 t) over) "strpool name one byte over budget")
+      (chk (equal (rd 9 3 -1 t) "/9/0") "strpool empty name ignores the length cap")
+      (chk (and (equal (rd 9 4 9 t) unt) (equal (rd 9 0 1 t) unt)) "strpool unterminated and oversized names")
+      (chk (and (equal (rd 9 -1 9 t) oob) (equal (rd 9 7 9 t) oob)) "strpool offsets outside the table")
+      (chk (equal (read-sum (w/strpool-read kept s 2 9 0 9 t)) "ab/7/1") "strpool cached name is free")
+      (chk (and (equal (cs 9 2 -1152921504606846975 0) oob) (equal (cs 9 1152921504606846975 -10 0) oob))
+        "strpool-read-cstr inverted spans whose size wraps")
+      (chk (and (equal (cs 2 2 9 0) "ok") (equal (cs 1 2 9 0) over)) "strpool-read-cstr budget")
+      (chk (equal (cs 9 2 9 4) unt) "strpool-read-cstr unterminated")
+      (chk (and (equal (cs 9 -1 9 3) oob) (equal (cs 9 5 4 0) oob) (equal (cs 9 2 10 0) oob)) "strpool-read-cstr table span")
+      (chk (match (w/strpool-read-cstr kept s 2 9 0 9) ((r/Ok pr) (fx= (w/strpool-rem-bytes (cdr pr)) 7)) (_ nil))
+        "strpool-read-cstr reuses a cached name")
+      (chk (and (equal (cf 2 2) "ok") (equal (cf 1 2) over)) "strpool-read-cstr-file budget")
+      (chk (equal (cf 9 6) "binfmt: unterminated or oversized c-string") "strpool-read-cstr-file unterminated")
+      (chk (match (w/strpool-read-cstr-file (w/strpool-new 2) s 2 9 9)
+             ((r/Ok pr) (r/ok-p (w/strpool-read-cstr-file (cdr pr) s 2 9 9))) (_ nil)) "strpool-read-cstr-file keeps names")
+      (chk (and (fx= (w/u64-fit-at (be64 268435455 7) 0 t) 1152921500311879687) (fx= (w/u64-fit-at (be64 268435456 0) 0 t) -1)
+                (fx= (w/u64-fit-at (le64 1152921504606846975) 0 nil) 1152921504606846975)
+                (fx= (w/u64-fit-at (le64 1152921504606846976) 0 nil) -1)) "wire u64-fit boundary"))))
+
+;; Insert p into ascending xs after equal keys: the reference stable sort.
+(def- insert-key ((p (pair i64 i64)) (xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (or (null xs) (fx< (car p) (car (car xs)))) (cons p xs) (cons (car xs) (insert-key p (cdr xs)))))
+
+;; Compare sort-list with the reference on n pseudo-random lists of 0 to 23 keys below 6.
+(def- sort-ok? ((n i64) (x i64)) -> bool
+  (if (fx= n 0) t
+    (let* ((xs (sort-keys (fxmod n 24) x nil))
+           (ys (w/sort-list xs (lambda ((a (pair i64 i64)) (b (pair i64 i64))) -> bool (fx<= (car a) (car b))))))
+      (if (equal ys (sort-ref (reverse xs) nil)) (sort-ok? (fx- n 1) (fxand (fx+ (fx* x 1103515245) 12345) 1073741823)) nil))))
+
+;; Prepend n pseudo-random (key . position) pairs.
+(def- sort-keys ((n i64) (x i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx= n 0) acc
+    (sort-keys (fx- n 1) (fxand (fx+ (fx* x 1103515245) 12345) 1073741823) (cons (cons (fxmod (fxshr x 12) 6) n) acc))))
+
+;; Insert reversed xs front to back, so equal keys keep their list order.
+(def- sort-ref ((rev (list (pair i64 i64))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (let ((xs (reverse rev))) (if (null xs) acc (sort-ref (reverse (cdr xs)) (insert-key (car xs) acc)))))
+
+;; Test merge sort order and stability, and that sorted input (ties included) comes back unchanged.
+(def- test-sort ((fails (list str))) -> (list str)
+  (let ((asc (list 1 2 2 3)) (le (lambda ((a i64) (b i64)) -> bool (fx<= a b))))
+    (->> fails
+      (chk (sort-ok? 240 7) "sort matches the stable reference")
+      (chk (eq (w/sort-list asc le) asc) "sort returns sorted input itself")
+      (chk (null (w/sort-list nil le)) "sort empty list"))))
+
+;; Build an ELF64 image from program headers and sections, with .shstrtab section index shstr.
+(def- elf-img ((be bool) (phs (list str)) (secs (list ObjSec)) (shstr i64)) -> str
+  (let* ((ph (string-join phs ""))
+         (off (fx+ 64 (len ph)))
+         (lay (layout-obj secs t be off nil nil))
+         (body (string-join (reverse (cdr lay)) "")))
+    (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte (if be 2 1)) (bytes-byte 1) (rep-byte 0 9)
+         (enc-n 2 2 be) (enc-n 62 2 be) (enc-n 1 4 be) (enc-n 0 8 be) (enc-n 64 8 be) (enc-n (fx+ off (len body)) 8 be)
+         (enc-n 0 4 be) (enc-n 64 2 be) (enc-n 56 2 be) (enc-n (length phs) 2 be) (enc-n 64 2 be)
+         (enc-n (length secs) 2 be) (enc-n shstr 2 be) ph body (string-join (reverse (car lay)) ""))))
+
+;; Global function symbols, one per name offset.
+(def- fn-syms ((be bool) (offs (list i64))) -> str
+  (if (null offs) ""
+    (cat (enc-n (car offs) 4 be) (bytes-byte 18) (bytes-byte 0) (enc-n 1 2 be) (enc-n 4096 8 be) (enc-n 16 8 be)
+         (fn-syms be (cdr offs)))))
+
+;; Space-separated names of ELF symbols, each in brackets.
+(def- sym-names ((syms (vec elf/ElfSym)) (i i64)) -> str
+  (if (fx>= i (len syms)) "" (cat "[" (elf/elfsym-name (at syms i)) "]" (sym-names syms (fx+ i 1)))))
+
+;; Parse an ELF image under lim and list .symtab then .dynsym names, or its error text.
+(def- elf-names ((s str) (lim w/BinfmtLimits)) -> str
+  (match (elf/elf-parse-opts s lim)
+    ((r/Err e) e)
+    ((r/Ok ef) (cat (sym-names (elf/elffile-symtab ef) 0) "|" (sym-names (elf/elffile-dynsym ef) 0)))))
+
+;; Test ELF symbol names: repeated offsets are charged once, and .symtab and .dynsym share both budgets.
+(def- test-elf-names ((fails (list str))) -> (list str)
+  (let* ((z (bytes-byte 0))
+         (nul (make-objsec 0 0 0 0 0 ""))
+         (img (lambda ((be bool) (tab str) (offs (list i64))) -> str
+                (elf-img be nil (list nul (make-objsec 0 3 0 0 0 tab) (make-objsec 0 2 1 0 24 (fn-syms be offs))) 0)))
+         (tab (cat z "ab" z "cd" z)) (far (cat tab (rep-byte 120 32) z))
+         (chain (cat z "a" (rep-byte 0 7) "b" (rep-byte 0 7) "c" (rep-byte 0 7)))
+         (sy (lambda ((typ i64) (offs (list i64))) -> ObjSec (make-objsec 0 typ 1 0 24 (fn-syms nil offs))))
+         (both (elf-img nil nil (list nul (make-objsec 0 3 0 0 0 tab) (sy 2 nil) (sy 2 (list 1)) (sy 2 (list 4))
+                                  (sy 11 nil) (sy 11 (list 4)) (sy 11 (list 1))) 0))
+         (dyn (elf-img nil nil (list nul (make-objsec 0 3 0 0 0 tab) (sy 11 (list 4 1))) 0))
+         (d (w/binfmt-default-limits)) (over "binfmt: decoded string bytes exceed limit"))
+    (->> fails
+      (chk (equal (elf-names (img nil tab (list 1 4 1)) (str-lim 4)) "[ab][cd][ab]|") "elf repeated name charged once")
+      (chk (equal (elf-names (img t tab (list 1 4 1)) (str-lim 4)) "[ab][cd][ab]|") "elf big-endian repeated name charged once")
+      (chk (equal (elf-names (img nil tab (list 1 4 1)) (str-lim 3)) over) "elf names one byte over budget")
+      (chk (equal (elf-names (img nil far (list 1 4 1)) (str-lim 4)) "[ab][cd][ab]|") "elf indexed repeated name charged once")
+      (chk (equal (elf-names (img t far (list 1 4 1)) (str-lim 4)) "[ab][cd][ab]|") "elf big-endian indexed name charged once")
+      (chk (equal (elf-names (img nil far (list 1 4 1)) (str-lim 3)) over) "elf indexed names one byte over budget")
+      (chk (equal (elf-names (img nil chain (list 1 9 17 1 9 17)) (str-lim 3)) "[a][b][c][a][b][c]|") "elf indexed names share a chain")
+      (chk (equal (elf-names (img nil far (list 0 0 1)) (str-lim 2)) "[][][ab]|") "elf indexed empty names")
+      (chk (equal (elf-names (img nil (cat "xy" far) (list 0 0)) (str-lim 2)) "[xy][xy]|") "elf indexed name 0 charged once")
+      (chk (equal (elf-names (img nil tab (list 0 0 1)) (str-lim 2)) "[][][ab]|") "elf empty names in a small table")
+      (chk (equal (elf-names (img nil far (list 99)) d) "binfmt: string table offset out of bounds") "elf indexed name offset error")
+      (chk (equal (elf-names (img nil tab (list 7)) d) "binfmt: string table offset out of bounds") "elf name offset error")
+      (chk (equal (elf-names (img nil "xab" (list 1)) d) "binfmt: unterminated or oversized string table entry")
+        "elf unterminated name error")
+      (chk (equal (elf-names (elf-img nil nil (list nul (make-objsec 0 3 0 0 0 "") (make-objsec 0 1 0 0 0 "x") (sy 2 (list 0))) 0) d) "[]|")
+        "elf name 0 in an empty table before other data")
+      (chk (equal (elf-names (img nil (cat "xy" z) (list 0 0)) (str-lim 2)) "[xy][xy]|") "elf name 0 in a table without a leading NUL")
+      (chk (equal (elf-names both d) "[ab]|[cd]") "elf first non-empty table of each kind wins")
+      (chk (equal (elf-names both (w/binfmtlimits-with-max-syms d 2)) "[ab]|[cd]") "elf symbol budget fits both tables")
+      (chk (equal (elf-names both (w/binfmtlimits-with-max-syms d 1)) "elf: symbol count exceeds limit")
+        "elf symbol budget shared by both tables")
+      (chk (equal (elf-names both (str-lim 3)) over) "elf string budget shared by both tables")
+      (chk (match (bf/binfmt-inspect dyn)
+             ((r/Ok doc)
+              (let ((xs (bf/binfmt-symbols doc)))
+                (and (fx= (len xs) 2) (equal (bf/binfmtsymbol-name (at xs 0)) "cd") (equal (bf/binfmtsymbol-name (at xs 1)) "ab"))))
+             (_ nil)) "binfmt symbols fall back to .dynsym in wire order")
+      (chk (fx= (len (elf/elfaddrindex-syms (elf/elf-build-sym-index (vec (elf/make-elfsym 0 1 "f" 18 1 2 0 1 nil 4096 16))))) 1)
+        "elf address index keeps symbol 0"))))
+
+;; Section index and reserved flag of the only symbol of an ELF image, or its error text.
+(def- elf-shndx ((s str)) -> str
+  (match (elf/elf-parse s)
+    ((r/Err e) e)
+    ((r/Ok ef) (let ((y (at (elf/elffile-symtab ef) 0))) (cat (str (elf/elfsym-shndx y)) " " (str (elf/elfsym-special-shndx y)))))))
+
+;; Test reserved and extended symbol section indexes and the checks of the extended index table.
+(def- test-elf-shndx ((fails (list str))) -> (list str)
+  (let* ((nul (make-objsec 0 0 0 0 0 ""))
+         (img (lambda ((sh i64) (xs (list ObjSec))) -> str
+                (elf-shndx (elf-img nil nil (append (list nul (make-objsec 0 3 0 0 0 (bytes-byte 0))
+                  (make-objsec 0 2 1 0 24 (cat (le32 0) (bytes-byte 18) (bytes-byte 0) (le16 sh) (le64 4096) (le64 16)))) xs) 0))))
+         (x (lambda ((ent i64) (body str)) -> (list ObjSec) (list (make-objsec 0 18 2 0 ent body))))
+         (bad "elf: SHT_SYMTAB_SHNDX table truncated or invalid"))
+    (->> fails
+      (chk (and (equal (img 0 nil) "0 t") (equal (img 1 nil) "1 nil")) "elf undefined and plain section indexes")
+      (chk (and (equal (img 65279 nil) "65279 nil") (equal (img 65280 nil) "65280 t")) "elf first reserved section index")
+      (chk (equal (img 65535 (x 4 (le32 70000))) "70000 nil") "elf extended section index")
+      (chk (equal (img 65535 nil) "elf: SHN_XINDEX without matching SHT_SYMTAB_SHNDX") "elf extended index without a table")
+      (chk (and (equal (img 1 (x 8 (le64 7))) bad) (equal (img 1 (x 4 "abc")) bad)) "elf extended index table checks"))))
+
+;; Section names of an ELF image under lim, each in brackets, or its error text.
+(def- elf-secs ((s str) (lim w/BinfmtLimits)) -> str
+  (match (elf/elf-parse-opts s lim)
+    ((r/Err e) e)
+    ((r/Ok ef) (elf-sec-names (elf/elffile-shdrs ef) 0))))
+
+;; Bracketed names of section headers i and up.
+(def- elf-sec-names ((shs (vec elf/ElfShdr)) (i i64)) -> str
+  (if (fx>= i (len shs)) "" (cat "[" (elf/elfshdr-name (at shs i)) "]" (elf-sec-names shs (fx+ i 1)))))
+
+;; "offset=name " of section headers i and up.
+(def- elf-sec-offs ((shs (vec elf/ElfShdr)) (i i64)) -> str
+  (if (fx>= i (len shs)) ""
+    (cat (str (elf/elfshdr-name-off (at shs i))) "=" (elf/elfshdr-name (at shs i)) " " (elf-sec-offs shs (fx+ i 1)))))
+
+;; String value of each .dynamic entry in brackets, or the error text.
+(def- elf-dyns ((s str) (lim w/BinfmtLimits)) -> str
+  (match (elf/elf-parse-opts s lim)
+    ((r/Err e) e)
+    ((r/Ok ef) (elf-dyn-strs (elf/elffile-dynamic ef) 0))))
+
+;; Bracketed string values of dynamic entries i and up.
+(def- elf-dyn-strs ((ds (vec elf/ElfDyn)) (i i64)) -> str
+  (if (fx>= i (len ds)) "" (cat "[" (elf/elfdyn-str-val (at ds i)) "]" (elf-dyn-strs ds (fx+ i 1)))))
+
+;; Test ELF section names, PT_INTERP, dynamic strings and address translation.
+(def- test-elf-tables ((fails (list str))) -> (list str)
+  (let* ((z (bytes-byte 0))
+         (nul (make-objsec 0 0 0 0 0 ""))
+         (sec (lambda ((nm i64)) -> ObjSec (make-objsec nm 1 0 0 0 "")))
+         (named (lambda ((a i64) (b i64)) -> str
+                  (elf-img nil nil (list nul (sec a) (sec b) (make-objsec 0 3 0 0 0 (cat z ".t" z "x" z))) 3)))
+         (dyns (lambda ((ents str)) -> str
+                 (elf-img nil nil (list nul (make-objsec 0 3 0 0 0 (cat z "ab" z "cd" z)) (make-objsec 0 6 1 0 16 ents)) 0)))
+         (ent (lambda ((tag int) (val i64)) -> str (cat (le64 tag) (le64 val))))
+         (interp (lambda ((body str)) -> str
+                   (match (elf/elf-parse (elf-img nil (list (mk-phdr64 4 4 0 0 0 0 0 4) (mk-phdr64 3 4 176 0 0 (len body) 0 1))
+                                           (list nul (make-objsec 0 1 0 0 0 body)) 0))
+                     ((r/Err e) e) ((r/Ok ef) (r/option-unwrap-or (elf/elffile-interp ef) "none")))))
+         (phs (vec (elf/make-elfphdr 4 4 7 0 0 65536 65536 4) (elf/make-elfphdr 1 5 100 4096 4096 16 16 4096)))
+         (d (w/binfmt-default-limits)) (over "binfmt: decoded string bytes exceed limit"))
+    (->> fails
+      (chk (equal (elf-secs (named 1 1) (str-lim 2)) "[][.t][.t][]") "elf repeated section name charged once")
+      (chk (equal (elf-secs (named 1 4) (str-lim 2)) over) "elf section names share the budget")
+      (chk (equal (elf-secs (named 99 1) d) "binfmt: string table offset out of bounds") "elf section name offset error")
+      (chk (equal (elf-secs (elf-img nil nil (list nul (make-objsec 0 3 0 0 0 (cat "x" z)) (sec 0)) 1) (str-lim 1)) "[x][x][x]")
+        "elf section name 0 charged once")
+      (chk (match (elf/elf-parse (elf-img nil nil (list nul (sec 8) (sec 16) (sec 8) (sec 4294967288)) 0))
+             ((r/Ok ef) (equal (elf-sec-offs (elf/elffile-shdrs ef) 0) "0= 8= 16= 8= 4294967288= ")) (_ nil))
+        "elf sections without .shstrtab keep their offsets and have no names")
+      (chk (equal (interp (cat "/ld" z)) "/ld") "elf PT_INTERP path")
+      (chk (equal (interp "/ld") "binfmt: unterminated or oversized string table entry") "elf unterminated PT_INTERP")
+      (chk (equal (interp "") "elf: PT_INTERP out of bounds") "elf empty PT_INTERP")
+      (chk (equal (elf-dyns (dyns (cat (ent 1 1) (ent 14 4) (ent 15 1) (ent 29 4) (ent 5 1) (ent 4611686018427387904 1) (ent 0 0))) (str-lim 4))
+             "[ab][cd][ab][cd][][][]") "elf dynamic string tags")
+      (chk (equal (elf-dyns (dyns (cat (ent 1 1) (ent 1 4) (ent 0 0))) (str-lim 3)) over) "elf dynamic strings share the budget")
+      (chk (equal (elf-dyns (dyns (cat (ent 1 7) (ent 0 0))) d) "binfmt: string table offset out of bounds")
+        "elf dynamic string offset error")
+      (chk (and (fx= (elf/elf-vaddr-to-offset phs 4096) 100) (fx= (elf/elf-vaddr-to-offset phs 4111) 115)) "elf vaddr in PT_LOAD")
+      (chk (and (fx= (elf/elf-vaddr-to-offset phs 4095) -1) (fx= (elf/elf-vaddr-to-offset phs 4112) -1)) "elf vaddr around PT_LOAD")
+      (chk (fx= (elf/elf-vaddr-to-offset phs 18446744073709551615) -1) "elf vaddr far above PT_LOAD"))))
+
+;; Build an ELF header (class and byte order from is64 and be) followed by one program header ph and one section header sh.
+(def- hdr-img ((is64 bool) (be bool) (ph str) (sh str)) -> str
+  (let ((w (if is64 8 4)) (eh (if is64 64 52)))
+    (cat (bytes-byte 127) "ELF" (bytes-byte (if is64 2 1)) (bytes-byte (if be 2 1)) (bytes-byte 1) (rep-byte 0 9)
+         (enc-n 2 2 be) (enc-n 62 2 be) (enc-n 1 4 be) (enc-n 0 w be) (enc-n eh w be) (enc-n (fx+ eh (len ph)) w be)
+         (enc-n 0 4 be) (enc-n eh 2 be) (enc-n (len ph) 2 be) (enc-n 1 2 be) (enc-n (len sh) 2 be) (enc-n 1 2 be) (enc-n 0 2 be)
+         ph sh)))
+
+;; A program header with every field distinct: PT_LOAD, flags 5, vaddr 4096, paddr 8192, memsz 77, align 16.
+(def- one-phdr ((is64 bool) (be bool) (off int) (fsz int)) -> str
+  (let ((w (if is64 8 4)))
+    (cat (enc-n 1 4 be) (if is64 (enc-n 5 4 be) "") (enc-n off w be) (enc-n 4096 w be) (enc-n 8192 w be) (enc-n fsz w be)
+         (enc-n 77 w be) (if is64 "" (enc-n 5 4 be)) (enc-n 16 w be))))
+
+;; An SHT_NOBITS section header with every field distinct.
+(def- one-shdr ((is64 bool) (be bool) (off int) (ent int)) -> str
+  (let ((w (if is64 8 4)))
+    (cat (enc-n 0 4 be) (enc-n 8 4 be) (enc-n 3 w be) (enc-n 4096 w be) (enc-n off w be) (enc-n 200 w be) (enc-n 1 4 be)
+         (enc-n 2 4 be) (enc-n 32 w be) (enc-n ent w be))))
+
+;; Test every program and section header field in both classes and byte orders, and the span errors of each class.
+(def- test-elf-headers ((fails (list str))) -> (list str)
+  (let* ((ok? (lambda ((is64 bool) (be bool)) -> bool
+                (match (elf/elf-parse (hdr-img is64 be (one-phdr is64 be 9 11) (one-shdr is64 be 100 24)))
+                  ((r/Ok ef) (and (equal (elf/elffile-phdrs ef) (vec (elf/make-elfphdr 1 5 9 4096 8192 11 77 16)))
+                                  (equal (elf/elffile-shdrs ef) (vec (elf/make-elfshdr 0 0 "" 8 3 4096 100 200 1 2 32 24)))))
+                  (_ nil))))
+         (ph-err (lambda ((is64 bool) (off int) (fsz int)) -> str
+                   (err-of (elf/elf-parse (hdr-img is64 nil (one-phdr is64 nil off fsz) (one-shdr is64 nil 100 24))))))
+         (sh-err (lambda ((off int) (ent int)) -> str
+                   (err-of (elf/elf-parse (hdr-img t nil (one-phdr t nil 9 11) (one-shdr t nil off ent))))))
+         (sec-err (lambda ((ty i64) (off i64) (sz int)) -> str
+                    (err-of (elf/elf-parse (hdr-img t nil (one-phdr t nil 9 11) (mk-shdr64 0 ty 0 0 off sz 0 0 1 0))))))
+         (sspan "elf: section file span out of bounds")
+         (big 1152921504606846976) (p64 "elf: program header file span out of bounds")
+         (p32 "elf: ELF32 program header file span out of bounds") (s64 "elf: section offset or entsize exceeds fixnum"))
+    (->> fails
+      (chk (and (ok? t nil) (ok? t t) (ok? nil nil) (ok? nil t)) "elf header fields in every class and byte order")
+      (chk (and (equal (ph-err t 9 999) p64) (equal (ph-err t big 0) p64) (equal (ph-err t 9 big) p64)) "elf64 program header span")
+      (chk (and (equal (ph-err nil 9 999) p32) (equal (ph-err nil 999 0) "ok")) "elf32 program header span")
+      (chk (and (equal (sh-err big 24) s64) (equal (sh-err 100 big) s64)) "elf64 section header fixnum fields")
+      (chk (and (equal (sec-err 0 999 99) "ok") (equal (sec-err 1 999 99) sspan) (equal (sec-err 1 0 big) sspan))
+        "elf section file span")
+      (chk (match (elf/elf-parse-lenient (elf-img nil (list (mk-phdr64 3 4 176 0 0 0 0 1))
+                                           (list (make-objsec 0 0 0 0 0 "") (make-objsec 0 4 0 0 9 "abc") (make-objsec 0 6 0 0 0 "ab")
+                                             (make-objsec 0 7 0 0 0 "abc")) 0))
+             ((r/Ok pr) (equal (cdr pr) (list "elf: PT_INTERP out of bounds" "elf: invalid relocation section entsize or size"
+                                          "elf: .dynamic linked string table out of bounds" "elf: truncated note header")))
+             (_ nil)) "elf lenient warnings keep parse order"))))
+
+;; Build a Mach-O 64 image (be selects byte order) from ncmds commands and trailing bytes.
+(def- macho-img ((be bool) (ncmds i64) (cmds str) (tail str)) -> str
+  (cat (enc-n 4277009103 4 be) (enc-n 16777228 4 be) (enc-n 0 4 be) (enc-n 2 4 be) (enc-n ncmds 4 be) (enc-n (len cmds) 4 be)
+       (enc-n 0 8 be) cmds tail))
+
+;; nlist_64 records of type nty, one per name offset.
+(def- nlists ((be bool) (nty i64) (offs (list i64))) -> str
+  (if (null offs) ""
+    (cat (enc-n (car offs) 4 be) (bytes-byte nty) (bytes-byte 1) (enc-n 0 2 be) (enc-n 4096 8 be) (nlists be nty (cdr offs)))))
+
+;; Bracketed names of Mach-O symbols i and up.
+(def- macho-names ((syms (vec macho/MachoSym)) (i i64)) -> str
+  (if (fx>= i (len syms)) "" (cat "[" (macho/machosym-name (at syms i)) "]" (macho-names syms (fx+ i 1)))))
+
+;; Space-separated load command ids, then segment names.
+(def- macho-order ((mf macho/MachoFile)) -> str
+  (let ((cs (macho/machofile-load-cmds mf)) (gs (macho/machofile-segments mf)))
+    (cat (str (macho/macholoadcmd-cmd (at cs 0))) " " (str (macho/macholoadcmd-cmd (at cs 1))) " "
+         (str (macho/macholoadcmd-offset (at cs 2))) " " (str (len cs)) " " (str (len gs)) " "
+         (macho/machosegment64-segname (at gs 0)) (macho/machosegment64-segname (at gs 1)))))
+
+;; Test Mach-O symbol names, command and segment order, and budgets shared across load commands.
+(def- test-macho-tables ((fails (list str))) -> (list str)
+  (let* ((z (bytes-byte 0))
+         (tab (cat "x" z "ab" z "cd" z)) (far (cat tab (rep-byte 120 32) z))
+         (img (lambda ((be bool) (tab str) (offs (list i64))) -> str
+                (let ((syms (nlists be 15 offs)) (e (lambda ((v i64)) -> str (enc-n v 4 be))))
+                  (macho-img be 2 (cat (e 2) (e 24) (e 88) (e (length offs)) (e (fx+ 88 (len syms))) (e (len tab))
+                                       (e 12) (e 32) (e 24) (e 0) (e 0) (e 0) (pad-cstr "lib" 8)) (cat syms tab)))))
+         (names (lambda ((s str) (n i64)) -> str
+                  (match (macho/macho-parse-opts s (str-lim n))
+                    ((r/Err e) e) ((r/Ok mf) (macho-names (macho/machofile-syms mf) 0)))))
+         (seg (lambda ((nm str)) -> str
+                (cat (le32 25) (le32 152) (pad-cstr nm 16) (rep-byte 0 40) (le32 1) (le32 0) (rep-byte 0 80))))
+         (segs (macho-img nil 3 (cat (seg "A") (le32 9) (le32 8) (seg "B")) ""))
+         (span (lambda ((be bool) (off int) (fsz int)) -> str
+                 (err-of (macho/macho-parse
+                           (macho-img be 1 (cat (enc-n 25 4 be) (enc-n 72 4 be) (rep-byte 0 32) (enc-n off 8 be) (enc-n fsz 8 be)
+                                                (rep-byte 0 16)) "")))))
+         (big 1152921504606846976) (sbad "macho: LC_SEGMENT_64 file span out of bounds")
+         (lim (lambda ((n i64)) -> w/BinfmtLimits (w/binfmtlimits-with-max-shdrs (w/binfmt-default-limits) n)))
+         (idx (macho/macho-build-addr-index
+                (macho/make-machofile (macho/make-machoheader 0 nil 0 0 0 0 0 0 0) (vec) (vec)
+                  (vec (macho/make-machosym 0 1 "f" 15 1 0 16) (macho/make-machosym 1 3 "u" 1 0 0 0))
+                  (r/None) (vec) (r/None) (r/None) (r/None))))
+         (over "binfmt: decoded string bytes exceed limit"))
+    (->> fails
+      (chk (equal (names (img nil tab (list 0 2 5 2)) 7) "[][ab][cd][ab]") "macho names charged once, name 0 empty")
+      (chk (equal (names (img t tab (list 0 2 5 2)) 7) "[][ab][cd][ab]") "macho big-endian names charged once")
+      (chk (equal (names (img nil tab (list 0 2 5 2)) 6) over) "macho symbols and dylibs share the budget")
+      (chk (equal (names (img nil far (list 0 2 5 2 0)) 7) "[][ab][cd][ab][]") "macho indexed names charged once, name 0 empty")
+      (chk (equal (names (img t far (list 0 2 5 2)) 7) "[][ab][cd][ab]") "macho big-endian indexed names charged once")
+      (chk (equal (names (img nil far (list 2 5 2)) 7) "[ab][cd][ab]") "macho indexed name of symbol 0 charged once")
+      (chk (equal (names (img nil far (list 2 5 2)) 3) over) "macho indexed names share the budget")
+      (chk (equal (names (img nil tab (list 2 5)) 3) over) "macho symbol names share the budget")
+      (chk (equal (names (img nil tab (list 8)) 9) "binfmt: string table offset out of bounds") "macho name offset error")
+      (chk (and (equal (span nil 100 4) "ok") (equal (span t 100 4) "ok") (equal (span nil 999 0) "ok")) "macho segment file span")
+      (chk (and (equal (span nil 101 4) sbad) (equal (span t 101 4) sbad)) "macho segment past the end of the file")
+      (chk (and (equal (span nil big 0) sbad) (equal (span t big 0) sbad)) "macho segment offset above a fixnum")
+      (chk (and (equal (span nil 0 big) sbad) (equal (span t 0 big) sbad)) "macho segment size above a fixnum")
+      (chk (match (macho/macho-parse-opts segs (lim 2)) ((r/Ok mf) (equal (macho-order mf) "25 9 192 3 2 AB")) (_ nil))
+        "macho commands and segments keep file order")
+      (chk (equal (err-of (macho/macho-parse-opts segs (lim 1))) "macho: section_64 count exceeds limit")
+        "macho section budget shared by segments")
+      (chk (and (fx= (len (macho/machoaddrindex-syms idx)) 1) (equal (macho-names (macho/machoaddrindex-syms idx) 0) "[f]"))
+        "macho address index keeps symbol 0 and drops undefined symbols"))))
+
+;; COFF symbol records: a short name, or a string table offset when the name is empty.
+(def- coff-syms ((xs (list (pair str i64)))) -> str
+  (if (null xs) ""
+    (cat (if (fx= (len (car (car xs))) 0) (cat (le32 0) (le32 (cdr (car xs)))) (pad-cstr (car (car xs)) 8))
+         (le32 0) (le16 1) (le16 0) (bytes-byte 2) (bytes-byte 0) (coff-syms (cdr xs)))))
+
+;; Bracketed COFF symbol names of an object with symbols xs and bytes tail after them, or its error text.
+(def- coff-names ((xs (list (pair str i64))) (tail str) (lim w/BinfmtLimits)) -> str
+  (match (pe/pe-parse-coff-obj-opts
+           (cat (le16 34404) (le16 1) (le32 0) (le32 60) (le32 (length xs)) (le32 0) (pad-cstr ".text" 40) (coff-syms xs) tail) lim)
+    ((r/Err e) e)
+    ((r/Ok pf) (coff-name-list (pe/pefile-coff-syms pf) 0))))
+
+;; Bracketed names of COFF symbols i and up.
+(def- coff-name-list ((syms (vec pe/PeCoffSym)) (i i64)) -> str
+  (if (fx>= i (len syms)) "" (cat "[" (pe/pecoffsym-name (at syms i)) "]" (coff-name-list syms (fx+ i 1)))))
+
+;; Test COFF symbol names and the section filter of the RVA map.
+(def- test-coff-names ((fails (list str))) -> (list str)
+  (let* ((z (bytes-byte 0))
+         (tab (cat (le32 22) "long_name" z "other_n" z))
+         (l1 (cons "" 4)) (l2 (cons "" 14)) (sh (cons "s" 0)) (d (w/binfmt-default-limits))
+         (sec (lambda ((nm str) (va i64) (rsz i64) (ptr i64)) -> pe/PeSection (pe/make-pesection nm 0 va rsz ptr 0 0 0)))
+         (a (sec "a" 4096 512 512)) (b (sec "b" 4096 256 1024))
+         (rmap (pe/pe-build-rva-map (vec a (sec "bss" 8192 512 0) (sec "e" 12288 0 512) b)))
+         (bad "pe: COFF long symbol name offset invalid")
+         (rec (lambda ((off i64) (naux i64)) -> str (cat (le32 0) (le32 off) (rep-byte 0 9) (bytes-byte naux))))
+         (hdr (lambda ((mach i64) (opt i64) (flags i64)) -> (r/Result pe/PeFile str)
+                (pe/pe-parse-coff-obj (cat (le16 mach) (rep-byte 0 14) (le16 opt) (le16 flags)))))
+         (scan (lambda ((xs (list str))) -> bool (pe/coff-names-repeat? (string-join xs "") 0 (length xs) 0))))
+    (->> fails
+      (chk (r/ok-p (hdr 34404 0 5)) "coff header flags are not an optional header size")
+      (chk (equal (hdr 34404 5 0) (r/Err "pe: COFF .obj has non-zero optional header")) "coff optional header rejected")
+      (chk (equal (hdr 1 0 0) (r/Err "pe: unknown COFF machine type")) "coff unknown machine rejected")
+      (chk (not (scan (list (rec 4 2) (rec 0 0) (rec 99 7) (rec 9 1) (rec 4 0) (rec 10 0)))) "coff name scan skips auxiliary records")
+      (chk (and (scan (list (rec 4 1) (rec 0 0) (rec 4 0))) (scan (list (rec 4 0) (rec 9 0) (rec 8 0)))) "coff name scan sees repeats")
+      (chk (scan (list (rec 9 0) (cat "name" (sub (rec 9 0) 4 18)) (rec 4 0))) "coff name scan compares across short names")
+      (chk (match (pe/pe-parse-coff-obj-opts
+                    (cat (le16 34404) (le16 2) (le32 0) (le32 100) (le32 1) (le32 0) (pad-cstr "/4" 40) (pad-cstr "/4" 40)
+                         (coff-syms (list sh)) tab) (str-lim 9))
+             ((r/Ok pf) (equal (pe/pesection-name (at (pe/pefile-sections pf) 1)) "long_name")) (_ nil))
+        "coff repeated long section name charged once")
+      (chk (equal (coff-names (list l1 sh l2 l1) tab (str-lim 16)) "[long_name][s][other_n][long_name]")
+        "coff repeated long name charged once")
+      (chk (equal (coff-names (list l1 sh l2 l1) tab (str-lim 15)) "binfmt: decoded string bytes exceed limit")
+        "coff names one byte over budget")
+      (chk (equal (coff-names (list sh l1 l1) tab (str-lim 9)) "[s][long_name][long_name]") "coff adjacent repeated name charged once")
+      (chk (equal (coff-names (list l1 l2) tab (str-lim 15)) "binfmt: decoded string bytes exceed limit")
+        "coff unique names share the budget")
+      (chk (equal (coff-names (list sh) "" d) "[s]") "coff short name without a string table")
+      (chk (equal (coff-names (list l1) "" d) bad) "coff long name without a string table")
+      (chk (equal (coff-names (list (cons "" 3)) tab d) bad) "coff long name inside the size field")
+      (chk (equal (coff-names (list (cons "" 22)) tab d) "binfmt: string table offset out of bounds") "coff long name past the table")
+      (chk (equal rmap (pe/pe-build-rva-map (vec a b))) "pe RVA map drops sections without file bytes")
+      (chk (and (fx= (pe/pe-rva-map-lookup rmap 4097) 1025) (fx= (pe/pe-rva-map-lookup rmap 4396) 812))
+        "pe RVA map keeps equal addresses in table order"))))
+
+;; One DWARF 4 unit with file 1 = "a.c" and program bytes xs.
+(def- line-unit ((xs (list i64))) -> str
+  (let ((body (cat (sub (mk-dwarf-o1-unit 0) 4 37) (byte-list xs "")))) (cat (le32 (len body)) body)))
+
+;; line-unit with include directory 1 = "d".
+(def- dir-unit ((xs (list i64))) -> str
+  (let* ((h (sub (mk-dwarf-o1-unit 0) 4 37))
+         (body (cat (le16 4) (le32 29) (sub h 6 24) "d" (sub h 24 25) (sub h 24 33) (byte-list xs ""))))
+    (cat (le32 (len body)) body)))
+
+;; Rows i and up as "file:line:discriminator " fields.
+(def- row-fields ((rows (vec dw/DwarfLineEntry)) (i i64)) -> str
+  (if (fx>= i (len rows)) ""
+    (let ((e (at rows i)))
+      (cat (dw/dwarflineentry-file e) ":" (str (dw/dwarflineentry-line e)) ":" (str (dw/dwarflineentry-discriminator e)) " "
+           (row-fields rows (fx+ i 1))))))
+
+;; Ranges i and up as "start-end " fields.
+(def- range-fields ((rgs (vec dw/DwarfLineRange)) (i i64)) -> str
+  (if (fx>= i (len rgs)) ""
+    (cat (str (dw/dwarflinerange-start (at rgs i))) "-" (str (dw/dwarflinerange-end (at rgs i))) " " (range-fields rgs (fx+ i 1)))))
+
+;; Rows and ranges of a .debug_line section, or its error text.
+(def- line-sum ((dl str)) -> str
+  (match (dw/dwarf-line-parse dl nil 8 (w/binfmt-default-limits))
+    ((r/Err e) e)
+    ((r/Ok tb) (cat (row-fields (dw/dwarflinetable-rows tb) 0) "| " (range-fields (dw/dwarflinetable-ranges tb) 0)))))
+
+;; "start-end" of the range covering addr, or "none".
+(def- cover ((dl str) (addr i64)) -> str
+  (match (dw/dwarf-line-parse dl nil 8 (w/binfmt-default-limits))
+    ((r/Err e) e)
+    ((r/Ok tb)
+     (match (dw/dwarf-line-lookup tb addr)
+       ((r/Some g) (cat (str (dw/dwarflinerange-start g)) "-" (str (dw/dwarflinerange-end g)))) ((r/None) "none")))))
+
+;; Test the line program's extended and standard opcode paths, file registers, range building and lookup.
+(def- test-line-program ((fails (list str))) -> (list str)
+  (let* ((one (lambda ((xs (list i64))) -> str (line-sum (line-unit xs))))
+         (set (lambda ((a i64)) -> (list i64) (list 0 9 2 (fxand a 255) (fxshr a 8) 0 0 0 0 0 0)))
+         (sq (lambda ((a i64) (n i64)) -> (list i64) (append (set a) (list 1 2 n 0 1 1))))
+         (open (lambda ((a i64)) -> str (line-unit (append (set a) (list 1)))))
+         (nest (line-unit (append (append (set 0) (list 1 2 100 0 1 1)) (append (sq 16 1) (sq 32 1))))))
+    (->> fails
+      (chk (equal (one (list 0 2 4 5 1 1)) "a.c:1:5 a.c:1:0 | ") "dwarf one-byte discriminator lasts one row")
+      (chk (equal (one (list 0 2 4 127 1 1)) "a.c:1:127 a.c:1:0 | ") "dwarf largest one-byte discriminator")
+      (chk (equal (one (list 0 3 4 128 1 1)) "a.c:1:128 | ") "dwarf two-byte discriminator")
+      (chk (equal (one (list 0 3 4 5 0 1)) "a.c:1:5 | ") "dwarf one-byte discriminator with a trailing byte")
+      (chk (equal (one (list 0 1 4 1)) "binfmt: truncated uleb128") "dwarf discriminator without an operand")
+      (chk (equal (one (append (list 0 66 4 7) (append (byte-zeros 64) (list 1)))) "a.c:1:7 | ") "dwarf padded discriminator")
+      (chk (equal (one (list 0 2 4 5 0 1 1 1)) "a.c:1:5 a.c:1:0 | ") "dwarf end-of-sequence row keeps its discriminator")
+      (chk (equal (one (list 0 2 5 9 1)) "a.c:1:0 | ") "dwarf unknown extended opcode is skipped")
+      (chk (equal (one (list 0 2 4 128)) "binfmt: truncated uleb128") "dwarf truncated discriminator")
+      (chk (equal (one (list 0 2 4)) "dwarf: extended opcode out of bounds") "dwarf discriminator past the unit")
+      (chk (equal (one (list 3 200 1 1 3 127 1)) "a.c:201:0 a.c:200:0 | ") "dwarf advance_line operands")
+      (chk (equal (one (list 3)) "binfmt: truncated sleb128") "dwarf advance_line without an operand")
+      (chk (equal (one (list 3 128)) "binfmt: truncated sleb128") "dwarf advance_line cut inside its operand")
+      (chk (equal (one (list 4 0 1 0 8 3 98 46 99 0 0 0 0 4 2 1 4 3 1 4 1 1)) ":1:0 b.c:1:0 :1:0 a.c:1:0 | ")
+        "dwarf file registers: 0, defined, past the end, header")
+      (chk (match (dw/dwarf-line-parse (dir-unit (list 0 8 3 98 46 99 0 1 0 0 4 2 1 4 1 1)) nil 8 (w/binfmt-default-limits))
+             ((r/Ok tb)
+              (let* ((rows (dw/dwarflinetable-rows tb)) (e (at rows 0)))
+                (and (equal (dw/dwarflineentry-dir e) "d") (equal (dw/dwarflineentry-file e) "d/b.c")
+                     (equal (dw/dwarflineentry-dir (at rows 1)) ""))))
+             (_ nil)) "dwarf directory of a file defined in the line program")
+      (chk (equal (one (append (sq 256 4) (append (sq 512 8) (append (set 768) (list 1 1 2 2 1)))))
+             "a.c:1:0 a.c:1:0 a.c:1:0 a.c:1:0 a.c:1:0 a.c:1:0 a.c:1:0 | 256-260 512-520 768-770 ")
+        "dwarf ranges skip sequence gaps and empty pairs")
+      (chk (equal (line-sum (cat (open 256) (open 512) (line-unit nil) (open 768))) "a.c:1:0 a.c:1:0 a.c:1:0 | ")
+        "dwarf ranges never cross units")
+      (chk (equal (line-sum (cat (line-unit (sq 512 8)) (line-unit (sq 256 4)))) "a.c:1:0 a.c:1:0 a.c:1:0 a.c:1:0 | 256-260 512-520 ")
+        "dwarf ranges sort across units while rows keep file order")
+      (chk (and (equal (cover nest 32) "32-33") (equal (cover nest 33) "0-100") (equal (cover nest 17) "0-100")
+                (equal (cover nest 99) "0-100") (equal (cover nest 100) "none")) "dwarf nested range lookup"))))
+
+;; n zero bytes as a list.
+(def- byte-zeros ((n i64)) -> (list i64) (if (fx= n 0) nil (cons 0 (byte-zeros (fx- n 1)))))
+
+;; Test that a Universal Fat image reports the symbols of its first 64-bit slice.
+(def- test-fat-symbols ((fails (list str))) -> (list str)
+  (let ((m (build-synth-macho64 16777228)))
+    (chk (match (bf/binfmt-inspect (build-synth-fat m m))
+           ((r/Ok doc)
+            (let ((xs (bf/binfmt-symbols doc)))
+              (and (fx= (len xs) 2) (equal (bf/binfmtsymbol-name (at xs 0)) "_main") (equal (bf/binfmtsymbol-name (at xs 1)) "_helper"))))
+           (_ nil)) "fat symbols in wire order" fails)))
+
 ;; Entry point running all pure unit tests.
 (def main () -> str
   (let* ((f0 nil)
@@ -1555,7 +2062,9 @@
          (f11 (test-elf-tls-lookup f10))
          (f12 (test-pe-section-symbol-lookup f11))
          (f13 (test-elf-obj-dwarf5 f12))
-         (f14 (->> (test-elf-obj-rela-sections f13) (test-pe-grouped-section-symbols))))
-    (if (null f14)
+         (f14 (->> (test-elf-obj-rela-sections f13) (test-pe-grouped-section-symbols)))
+         (f15 (->> (test-name-index f14) (test-strpool) (test-sort) (test-elf-names) (test-elf-shndx) (test-elf-tables) (test-elf-headers)
+                (test-macho-tables) (test-coff-names) (test-line-program) (test-fat-symbols))))
+    (if (null f15)
       "ALL_TESTS_PASSED"
-      (cat "FAIL: " (string-join (reverse f14) "; ")))))
+      (cat "FAIL: " (string-join (reverse f15) "; ")))))
