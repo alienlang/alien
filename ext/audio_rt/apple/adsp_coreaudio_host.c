@@ -9,27 +9,16 @@
 #include <TargetConditionals.h>
 #include <stdlib.h>
 
-_Static_assert(sizeof(struct adsp_ca_buffer) == sizeof(AudioBuffer), "AudioBuffer size mismatch");
-_Static_assert(offsetof(struct adsp_ca_buffer, num_channels) == offsetof(AudioBuffer, mNumberChannels),
-               "mNumberChannels offset mismatch");
-_Static_assert(offsetof(struct adsp_ca_buffer, data_byte_size) == offsetof(AudioBuffer, mDataByteSize),
-               "mDataByteSize offset mismatch");
-_Static_assert(offsetof(struct adsp_ca_buffer, data) == offsetof(AudioBuffer, mData),
-               "mData offset mismatch");
-
-#define ADSP_CA_FORMAT_OFFSET(sdk, leaf) \
-  _Static_assert(offsetof(AudioStreamBasicDescription, sdk) == adspcastreamformat_OFF_##leaf, #sdk " offset mismatch")
-_Static_assert(sizeof(AudioStreamBasicDescription) == adspcastreamformat_SIZEOF, "ASBD size mismatch");
-ADSP_CA_FORMAT_OFFSET(mSampleRate, msamplerate);
-ADSP_CA_FORMAT_OFFSET(mFormatID, mformatid);
-ADSP_CA_FORMAT_OFFSET(mFormatFlags, mformatflags);
-ADSP_CA_FORMAT_OFFSET(mBytesPerPacket, mbytesperpacket);
-ADSP_CA_FORMAT_OFFSET(mFramesPerPacket, mframesperpacket);
-ADSP_CA_FORMAT_OFFSET(mBytesPerFrame, mbytesperframe);
-ADSP_CA_FORMAT_OFFSET(mChannelsPerFrame, mchannelsperframe);
-ADSP_CA_FORMAT_OFFSET(mBitsPerChannel, mbitsperchannel);
-ADSP_CA_FORMAT_OFFSET(mReserved, mreserved);
-#undef ADSP_CA_FORMAT_OFFSET
+#define ADSP_CA_BUF(sdk, field) (offsetof(AudioBuffer, sdk) == offsetof(struct adsp_ca_buffer, field))
+#define ADSP_CA_FMT(sdk, leaf) (offsetof(AudioStreamBasicDescription, sdk) == adspcastreamformat_OFF_##leaf)
+_Static_assert(sizeof(struct adsp_ca_buffer) == sizeof(AudioBuffer) && ADSP_CA_BUF(mNumberChannels, num_channels) &&
+               ADSP_CA_BUF(mDataByteSize, data_byte_size) && ADSP_CA_BUF(mData, data), "AudioBuffer layout mismatch");
+_Static_assert(sizeof(AudioStreamBasicDescription) == adspcastreamformat_SIZEOF &&
+               ADSP_CA_FMT(mSampleRate, msamplerate) && ADSP_CA_FMT(mFormatID, mformatid) &&
+               ADSP_CA_FMT(mFormatFlags, mformatflags) && ADSP_CA_FMT(mBytesPerPacket, mbytesperpacket) &&
+               ADSP_CA_FMT(mFramesPerPacket, mframesperpacket) && ADSP_CA_FMT(mBytesPerFrame, mbytesperframe) &&
+               ADSP_CA_FMT(mChannelsPerFrame, mchannelsperframe) && ADSP_CA_FMT(mBitsPerChannel, mbitsperchannel) &&
+               ADSP_CA_FMT(mReserved, mreserved), "AudioStreamBasicDescription layout mismatch");
 _Static_assert(kAudioFormatLinearPCM == 1819304813u && kAudioFormatFlagIsFloat == 1u &&
                kAudioFormatFlagIsPacked == 8u && kAudioFormatFlagIsNonInterleaved == 32u,
                "PCM format constants mismatch");
@@ -75,18 +64,19 @@ static int adsp_apple_create_and_start(void *user, struct adsp_ca_ctx *ctx, uint
   adsp_s_cah_pcm_format((uint8_t *)&format, sizeof(format), sample_rate, ctx->speaker_chans);
   UInt32 max_slice = h_max;
   AURenderCallbackStruct cb = { adsp_apple_render_cb, ctx };
-  int error = -4;
-  if (AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input,
-                           0, &format, sizeof(format)) != noErr) goto dispose;
-  /* GenericOutput needs matching input and output formats. */
-  if (!live && AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output,
-                                    0, &format, sizeof(format)) != noErr) goto dispose;
-  error = -5;
-  if (AudioUnitSetProperty(au, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global,
-                           0, &max_slice, sizeof(max_slice)) != noErr) goto dispose;
-  error = -6;
-  if (AudioUnitSetProperty(au, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input,
-                           0, &cb, sizeof(cb)) != noErr) goto dispose;
+  /* GenericOutput needs matching input and output formats. A live output keeps the device format. */
+  const struct { UInt32 id, scope, size; const void *data; int error; } props[] = {
+    { kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, sizeof(format), &format, -4 },
+    { kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, live ? 0u : (UInt32)sizeof(format), &format, -4 },
+    { kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, sizeof(max_slice), &max_slice, -5 },
+    { kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, sizeof(cb), &cb, -6 },
+  };
+  int error = 0;
+  for (unsigned i = 0; i < sizeof(props) / sizeof(*props); i++) {
+    error = props[i].error;
+    if (props[i].size && AudioUnitSetProperty(au, props[i].id, props[i].scope, 0,
+                                              props[i].data, props[i].size) != noErr) goto dispose;
+  }
   error = -7;
   if (AudioUnitInitialize(au) != noErr) goto dispose;
 

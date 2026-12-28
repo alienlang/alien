@@ -6,19 +6,54 @@
 (extern-c dims "adsp_s_cad_dims" ((cap i64) (far i64) (spk i64) (send i64)) -> i64)
 (extern-c clear-context "adsp_s_cad_clear" ((ctx c-ptr) (n i64)) -> i64)
 (extern-c frame-check "adsp_s_cad_frame_check" ((frames i64) (h_max i64)) -> i64)
-(extern-c unready "adsp_s_cad_unready" ((stats c-ptr) (size i64)) -> i64)
-(extern-c reject "adsp_s_cad_reject" ((act i64) (err i64) (frames i64)) -> i64)
-(extern-c reject-finish "adsp_s_cad_reject_finish" ((flags c-ptr) (plan i64)) -> i64)
+(extern-c scratch-n "adsp_s_cad_scratch_n" ((ctx c-ptr) (i i64)) -> i64)
+(extern-c unready "adsp_s_cad_unready" ((ctx c-ptr)) -> i64)
+(extern-c reject "adsp_s_cad_reject"
+  ((bufs c-ptr) (n i64) (flags c-ptr) (mask i64) (act i64) (err i64) (frames i64)) -> i64)
 (extern-c admit "adsp_s_cad_admit"
-  ((stats c-ptr) (size i64) (dstats c-ptr) (dsize i64) (gate c-ptr)
-   (err i64) (frames i64) (took_gap i64) (ts_gap i64)) -> i64)
-(extern-c capture "adsp_s_cad_capture"
-  ((cap c-ptr) (size i64) (dstats c-ptr) (dsize i64) (gate c-ptr) (frame0 c-ptr)
-   (frames i64) (h_max i64) (chans i64) (failed i64) (took_gap i64) (ts_gap i64)) -> i64)
-(extern-c chunk "adsp_s_cad_chunk" ((frames i64) (done i64) (max_frames i64)) -> i64)
-(extern-c chunk-failed "adsp_s_cad_chunk_failed" ((stats c-ptr) (size i64) (gate c-ptr) (spk i64)) -> i64)
+  ((ctx c-ptr) (bufs c-ptr) (n i64) (mask i64) (err i64) (frames i64) (took_gap i64) (ts_gap i64)) -> i64)
+(extern-c capture "adsp_s_cad_capture" ((ctx c-ptr) (frames i64) (failed i64) (gap i64)) -> i64)
+(extern-c chunk "adsp_s_cad_chunk" ((ctx c-ptr) (frames i64) (done i64)) -> i64)
 (extern-c finish "adsp_s_cad_finish"
-  ((stats c-ptr) (size i64) (dstats c-ptr) (dsize i64) (flags c-ptr) (done i64) (pushed i64) (err i64)) -> i64)
+  ((ctx c-ptr) (bufs c-ptr) (n i64) (flags c-ptr) (frames i64) (done i64) (pushed i64)) -> i64)
+
+;; Each side of a comparison is one 2048-byte block. The context, both counter blocks, the action
+;; flags, four buffer descriptors and the samples start at 0, 320, 416, 464, 480 and 576.
+(def- set-ctx ((p int) (st bool) (ds bool)) -> i64 !ffi
+  (ffi-write-i64 p 304 (if st (+ p 320) 0))
+  (ffi-write-i64 p 312 (if ds (+ p 416) 0))
+  0)
+
+;; Point four descriptors at 16-sample spans, except that one of them may have no data.
+(def- set-bufs ((p int) (missing i64) (c i64)) -> i64 !ffi
+  (if (= c 4)
+      0
+      (progn
+        (ffi-write-i32 p (+ 480 (* c 16)) 1)
+        (ffi-write-i32 p (+ 484 (* c 16)) 64)
+        (ffi-write-i64 p (+ 488 (* c 16)) (if (= c missing) 0 (+ p 576 (* c 64))))
+        (set-bufs p missing (+ c 1)))))
+
+;; Fill both blocks alike. Only the addresses differ, and same? skips those.
+(def- reset ((p int) (ref int) (st bool) (ds bool) (missing i64)) -> i64 !ffi
+  (ffi-memset p 0 2048) (ffi-memset ref 0 2048)
+  (ffi-memset (+ p 576) 165 1472) (ffi-memset (+ ref 576) 165 1472)
+  (set-ctx p st ds) (set-ctx ref st ds)
+  (set-bufs p missing 0) (set-bufs ref missing 0))
+
+;; Compare the context, counters, flags and samples, which are every byte a leaf may change.
+(def- same? ((p int) (ref int)) -> bool !ffi
+  (and (= (compare p ref 232) 0) (= (compare (+ p 240) (+ ref 240) 64) 0)
+       (= (compare (+ p 320) (+ ref 320) 160) 0) (= (compare (+ p 576) (+ ref 576) 1472) 0)))
+
+;; Silence a frame range of the reference channels that are listed, present and selected.
+(def- reference-zero ((ref int) (listed i64) (missing i64) (mask i64) (start i64) (frames i64) (c i64)) -> i64 !ffi
+  (if (= c listed)
+      0
+      (progn
+        (if (and (not (= c missing)) (> (fxand mask (fxshl 1 c)) 0))
+            (ffi-memset (+ ref 576 (* c 64) (* start 4)) 0 (* (- frames start) 4)))
+        (reference-zero ref listed missing mask start frames (+ c 1)))))
 
 ;; Exercise u32 boundaries among pseudorandom values.
 (def- channel ((n i64) (random i64)) -> i64
@@ -39,46 +74,48 @@
     (and (= (dims cap far spk send) packed)
          (= (frame-check frames ceiling) (cond ((> frames ceiling) -10874) ((= frames 0) 0) (t 1))))))
 
-;; Select each actual rejection decision and its corresponding validation status.
-(def- rejection-ok ((p int) (i i64) (random i64)) -> bool !ffi
+;; Select each actual rejection decision and its corresponding validation status. Only a closed
+;; gate silences the valid channels, and only a valid nonempty block sets the silence flag.
+(def- rejection-ok ((p int) (ref int) (i i64) (random i64)) -> bool !ffi
   (let* ((act (+ 1 (fxmod i 4)))
          (err (cond ((= act 2) -10874) ((= act 3) -50)
                     ((and (= act 1) (= (fxmod i 5) 0)) -50)
                     ((and (= act 1) (= (fxmod i 7) 0)) -10874) (t 0)))
-         (frames (if (= (fxmod (fx/ i 4) 3) 0) 0 (+ 1 (fxmod random 4096))))
-         (flags (if (= (fxmod i 11) 0) 0 p))
-         (silence (if (and (= act 4) (> frames 0)) 1 0))
-         (action (cond ((= act 3) 1) ((= silence 1) 2) (t 0)))
-         (status (if (and (= act 1) (= err 0)) -10863 err))
-         (plan (reject act err frames)))
-    (ffi-write-i32 p 0 random)
-    (and (= (fxshr plan 32) action)
-         (= (reject-finish flags plan) status)
-         (= (ffi-read-u32 p 0) (if (and (not (= flags 0)) (= silence 1)) (fxor random 16) random)))))
+         (frames (if (= (fxmod (fx/ i 4) 3) 0) 0 (+ 1 (fxmod random 16))))
+         (missing (fxmod i 5)) (listed (fxmod (fx/ i 5) 5)) (mask (fxmod (fxshr random 9) 32))
+         (flags (if (= (fxmod i 11) 0) 0 (+ p 464)))
+         (silence (and (= act 4) (> frames 0) (not (= flags 0))))
+         (status (cond ((= act 4) 0) ((and (= act 1) (= err 0)) -10863) (t err))))
+    (reset p ref t t missing)
+    (ffi-write-i32 p 464 random)
+    (ffi-write-i32 ref 464 (if silence (fxor random 16) random))
+    (if (> act 2) (reference-zero ref listed missing mask 0 frames 0))
+    (and (= (reject (+ p 480) (* listed 16) flags mask act err frames) status) (same? p ref))))
 
-;; Compare all stats bytes, including padding and counters unrelated to the operation.
+;; Compare every byte, including padding and counters unrelated to the operation.
 (def- admission-ok ((p int) (ref int) (i i64) (random i64)) -> bool !ffi
-  (let* ((st (if (= (fxmod i 5) 0) 0 p))
-         (ds (if (= (fxmod i 7) 0) 0 (+ p 96)))
-         (gate (+ p 144))
+  (let* ((st (not (= (fxmod i 5) 0)))
+         (ds (not (= (fxmod i 7) 0)))
          (old (fxmod random 8))
-         (frames (if (= (fxmod i 3) 0) 0 (+ 1 (fxmod random 4096))))
+         (frames (if (= (fxmod i 4) 0) 0 (+ 1 (fxmod random 16))))
          (err (cond ((= (fxmod i 9) 0) -50) ((= (fxmod i 13) 0) -10874) (t 0)))
+         (missing (fxmod i 5)) (mask (fxmod (fxshr random 14) 16))
          (ts (fxmod (fxshr random 5) 2))
          (took (fxmod (fxshr random 11) 2)))
-    (ffi-memset p 0 148) (ffi-memset ref 0 148)
-    (ffi-write-i32 gate 0 old)
-    (ffi-write-i32 ref 144 (if (or (not (= err 0)) (and (= frames 0) (> (+ ts took) 0))) (fxor old 4) old))
-    (if (not (= st 0))
+    (reset p ref st ds missing)
+    (ffi-write-i32 p 0 old)
+    (ffi-write-i32 ref 0 (if (or (not (= err 0)) (and (= frames 0) (> (+ ts took) 0))) (fxor old 4) old))
+    (if st
         (progn
-          (ffi-write-u64 ref 8 1)
-          (if (= err -50) (ffi-write-u64 ref 40 1))
-          (if (= err -10874) (ffi-write-u64 ref 32 1))))
-    (if (and (not (= ds 0)) (= ts 1)) (ffi-write-u64 ref 120 1))
-    (and (= (unready st (if (= st 0) 0 96)) -10863)
-         (= (admit st (if (= st 0) 0 96) ds (if (= ds 0) 0 48) gate err frames took ts)
-            (cond ((= err -50) 2) ((or (= err -10874) (= frames 0)) 1) (t 0)))
-         (= (compare p ref 148) 0))))
+          (ffi-write-u64 ref 328 1)
+          (if (= err -50) (ffi-write-u64 ref 360 1))
+          (if (= err -10874) (ffi-write-u64 ref 352 1))))
+    (if (and ds (= ts 1)) (ffi-write-u64 ref 440 1))
+    (if (= err -50) (reference-zero ref 4 missing mask 0 frames 0))
+    (and (= (unready p) -10863)
+         (= (unready 0) -10863)
+         (= (admit p (+ p 480) 64 mask err frames took ts) (if (or (not (= err 0)) (= frames 0)) 1 0))
+         (same? p ref))))
 
 ;; Zero just the active frame prefix of each capture plane in the reference buffer.
 (def- reference-cap ((p int) (chans i64) (h_max i64) (frames i64) (ch i64)) -> i64 !ffi
@@ -88,70 +125,62 @@
         (ffi-memset (+ p (* ch h_max 4)) 0 (* frames 4))
         (reference-cap p chans h_max frames (+ ch 1)))))
 
-;; Check capture failure and both gap sources against the old validity rules.
+;; Check capture failure and both gap sources against the old validity rules, and the size of each
+;; scratch buffer.
 (def- capture-ok ((p int) (ref int) (i i64) (random i64)) -> bool !ffi
-  (let* ((ds (if (= (fxmod i 7) 0) 0 p))
-         (gate (+ p 48))
-         (diag (+ p 52))
-         (data (+ p 56))
+  (let* ((ds (not (= (fxmod i 7) 0)))
          (h_max (+ 1 (fxmod random 16)))
          (frames (+ 1 (fxmod (fxshr random 7) h_max)))
-         (chans (+ 1 (fxmod (fxshr random 13) 30)))
+         (chans (+ 1 (fxmod (fxshr random 13) 22)))
          (failed (if (= (fxmod i 3) 0) -50 0))
-         (took (fxmod i 2))
-         (ts (fxmod (fx/ i 3) 2))
-         (mode (cond ((not (= failed 0)) 0) ((> (+ took ts) 0) 2) (t 1)))
-         (bytes (* chans h_max 4)))
-    (ffi-memset p 165 (+ 56 bytes 8))
-    (ffi-memset ref 165 (+ 56 bytes 8))
-    (ffi-write-i32 p 48 1)
-    (ffi-write-i32 ref 48 (if (= failed 0) 1 5))
-    (ffi-write-i32 ref 52 (if (= mode 1) 1 0))
+         (gap (fxmod i 2))
+         (mode (cond ((not (= failed 0)) 0) ((= gap 1) 2) (t 1))))
+    (reset p ref t ds 4)
+    (ffi-write-i32 p 0 1) (ffi-write-i32 ref 0 (if (= failed 0) 1 5))
+    (ffi-write-i32 p 12 h_max) (ffi-write-i32 ref 12 h_max)
+    (ffi-write-i32 p 16 chans) (ffi-write-i32 ref 16 chans)
+    (ffi-write-i32 p 20 5) (ffi-write-i32 ref 20 5)
+    (ffi-write-i32 p 28 7) (ffi-write-i32 ref 28 7)
+    (ffi-write-i64 p 232 (+ p 576)) (ffi-write-i64 ref 232 (+ ref 576))
+    (ffi-write-i32 p 296 9) (ffi-write-i32 ref 296 (if (= mode 1) 1 0))
     (if (not (= failed 0))
         (progn
-          (if (not (= ds 0)) (ffi-write-u64 ref 0 4))
-          (reference-cap (+ ref 56) chans h_max frames 0)))
-    (if (not (= ds 0)) (ffi-write-u64 p 0 3))
-    (if (and (not (= ds 0)) (= failed 0)) (ffi-write-u64 ref 0 3))
-    (and (= (capture data bytes ds (if (= ds 0) 0 48) gate diag frames h_max chans failed took ts) mode)
-         (= (compare p ref (+ 56 bytes 8)) 0))))
+          (if ds (ffi-write-u64 ref 416 1))
+          (reference-cap (+ ref 576) chans h_max frames 0)))
+    (and (= (capture p frames failed gap) mode)
+         (= (scratch-n p 0) (* chans h_max)) (= (scratch-n p 1) (* 5 h_max)) (= (scratch-n p 2) (* 5 h_max))
+         (= (scratch-n p 3) h_max) (= (scratch-n p 4) (* 7 h_max)) (= (scratch-n p 5) (* 7 h_max))
+         (same? p ref))))
 
-;; Verify chunk limits, all output channels on failure, and completion accounting.
+;; Verify chunk limits, the silenced tail of every speaker channel, and completion accounting.
 (def- finish-ok ((p int) (ref int) (i i64) (random i64)) -> bool !ffi
-  (let* ((st (if (= (fxmod i 5) 0) 0 p))
-         (sn (if (= st 0) 0 96))
-         (ds (if (= (fxmod i 7) 0) 0 (+ p 96)))
-         (dn (if (= ds 0) 0 48))
-         (flags (if (= (fxmod i 11) 0) 0 (+ p 148)))
-         (err (if (= (fxmod i 3) 0) 0 -1))
-         (frames (+ 1 (fxmod random 4096)))
-         (done (if (= (fxmod i 4) 0) 0 (fxmod (fxshr random 10) frames)))
+  (let* ((st (not (= (fxmod i 5) 0)))
+         (ds (not (= (fxmod i 7) 0)))
+         (flags (if (= (fxmod i 11) 0) 0 (+ p 464)))
+         (frames (+ 1 (fxmod random 16)))
+         (done (cond ((= (fxmod i 3) 0) frames) ((= (fxmod i 4) 0) 0) (t (fxmod (fxshr random 10) frames))))
          (pushed (fxmod (fxshr random 16) (+ done 1)))
-         (limit (if (= (fxmod i 2) 0) 64 (+ 1 (fxmod (fxshr random 12) 4096))))
-         (spk (+ 1 (fxmod i 32)))
-         (silence (and (not (= err 0)) (= done 0)))
+         (limit (if (= (fxmod i 2) 0) 8 (+ 1 (fxmod (fxshr random 12) 16))))
+         (spk (+ 1 (fxmod i 4)))
+         (missing (fxmod (fx/ i 4) 5))
          (old (if (= (fxmod i 2) 0) (fxor random 16) random))
-         (expected
-           (cond
-             ((= flags 0) old)
-             (silence (fxor old 16))
-             (t (fxand old 4294967279)))))
-    (ffi-memset p 0 152)
-    (ffi-memset ref 0 152)
-    (ffi-write-i32 p 144 3)
-    (ffi-write-i32 ref 144 (if (= err 0) 3 7))
-    (ffi-write-i32 p 148 old)
-    (ffi-write-i32 ref 148 expected)
-    (if (not (= st 0))
+         (expected (cond ((= flags 0) old) ((and (= done 0) (= (fxand old 16) 0)) (+ old 16))
+                         ((= done 0) old) (t (fxand old 4294967279)))))
+    (reset p ref st ds missing)
+    (ffi-write-i32 p 0 3) (ffi-write-i32 ref 0 (if (= done frames) 3 7))
+    (ffi-write-i32 p 24 spk) (ffi-write-i32 ref 24 spk)
+    (ffi-write-i32 p 192 limit) (ffi-write-i32 ref 192 limit)
+    (ffi-write-i32 p 464 old) (ffi-write-i32 ref 464 expected)
+    (if st
         (progn
-          (ffi-write-u64 ref 0 1)
-          (ffi-write-u64 ref 72 done)
-          (if (not (= err 0)) (ffi-write-u64 ref 48 1))))
-    (if (not (= ds 0)) (ffi-write-u64 ref 112 (- done pushed)))
-    (and (= (chunk frames done limit) (if (> (+ done limit) frames) (- frames done) limit))
-         (or (= err 0) (= (chunk-failed st sn (+ p 144) spk) (- (fxshl 1 spk) 1)))
-         (= (finish st sn ds dn flags done pushed err) 0)
-         (= (compare p ref 152) 0))))
+          (ffi-write-u64 ref 320 1)
+          (ffi-write-u64 ref 392 done)
+          (if (< done frames) (ffi-write-u64 ref 368 1))))
+    (if ds (ffi-write-u64 ref 432 (- done pushed)))
+    (reference-zero ref spk missing 15 done frames 0)
+    (and (= (chunk p frames done) (if (> (+ done limit) frames) (- frames done) limit))
+         (= (finish p (+ p 480) 64 flags frames done pushed) 0)
+         (same? p ref))))
 
 ;; Check the context reset preserves the canary at the end of the slice.
 (def- clear-ok ((p int) (ref int) (random i64)) -> bool !ffi
@@ -166,7 +195,7 @@
       (progn (print "3072 cases matched") 0)
       (let* ((random (fxand (+ (* seed 1664525) 1013904223) 4294967295))
              (mismatch (cond ((not (config-ok i random)) "config")
-                             ((not (rejection-ok p i random)) "rejection")
+                             ((not (rejection-ok p ref i random)) "rejection")
                              ((not (admission-ok p ref i random)) "admission")
                              ((not (capture-ok p ref i random)) "capture")
                              ((not (finish-ok p ref i random)) "finish")
