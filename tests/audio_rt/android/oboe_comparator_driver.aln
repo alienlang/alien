@@ -1,0 +1,153 @@
+;;; Oboe host parity over the C++ comparator that native_oboe_test.cc exposes.
+;;; Exit status 0 is a pass; any other names the failed check below.
+
+(import driver_common :only (memory-api fill-f32! free-all!))
+
+(memory-api alloc release compare)
+(extern-c gate-init "adsp_gate_init" ((g c-ptr)) -> void)
+(extern-c gate-open "adsp_gate_open" ((g c-ptr)) -> i32)
+(extern-c gate-publish "adsp_gate_publish_ready" ((g c-ptr)) -> void)
+(extern-c kernel "oboe_kernel" () -> c-ptr)
+(extern-c object-size "oboe_size" () -> u32)
+(extern-c attach-alien "oboe_alien" ((self c-ptr) (ctx c-ptr)) -> void)
+(extern-c attach-cpp "oboe_cpp"
+  ((self c-ptr) (render c-ptr) (user c-ptr) (gate c-ptr) (stats c-ptr) (max-frames u32) (channels u32)) -> void)
+(extern-c dispatch "oboe_dispatch" ((self c-ptr) (in c-ptr) (buf c-ptr) (frames i32)) -> i32)
+(extern-c torn "oboe_teardown" ((self c-ptr)) -> i32)
+(extern-c destroy "oboe_destroy" ((self c-ptr)) -> void)
+(extern-c stats-init "adsp_shim_stats_init" ((stats c-ptr)) -> void)
+(extern-c slab-alloc "adsp_slab_alloc" ((bytes u32) (align u32) (locked c-ptr)) -> c-ptr)
+(extern-c slab-free "adsp_slab_free" ((slab c-ptr) (bytes u32) (locked i32)) -> void)
+(extern-c gm-bytes "adsp_w1_gain_mix_slab_bytes" () -> u32)
+(extern-c gm-align "adsp_w1_gain_mix_slab_align" () -> u32)
+(extern-c gm-init "adsp_w1_gain_mix_init" ((slab c-ptr) (rate u32)) -> i32)
+(extern-c gm-render "adsp_w1_gain_mix_process_interleaved" ((slab c-ptr) (in c-ptr) (out c-ptr) (frames u32)) -> i32)
+(extern-c aa-create "adsp_aa_ctx_create"
+  ((vtable c-ptr) (slab c-ptr) (rate u32) (hm u32) (spk u32) (val u32) (stats c-ptr)) -> c-ptr)
+(extern-c aa-destroy "adsp_aa_ctx_destroy" ((ctx c-ptr)) -> void)
+(extern-c gate-enter "adsp_gate_try_enter" ((gate c-ptr) (gap c-ptr)) -> i32)
+
+;; One arm: gate @0, stats @16, comparator @128, render count @256, slab @264, mlock flag @272, then
+;; 256 samples at 288, followed by a poisoned guard float.
+(defmacro comparator () 128)
+(defmacro samples () 288)
+(defmacro guard () 1312)
+;; Allocate one arm with a caller-selected initial sample value.
+(def- arm-new ((open bool) (initial f64)) -> int !ffi
+  (let ((arm (alloc 1 1328)))
+    (if (= arm 0) (error "oboe comparator: out of memory"))
+    (gate-init arm) (stats-init (+ arm 16)) (gate-publish arm)
+    (if open (gate-open arm))
+    (fill-f32! (+ arm (samples)) 0 256 4 initial)
+    (ffi-write-f32 arm (guard) 9.0)
+    arm))
+
+;; Render callbacks: count the call, fail after writing noise, or run the kernel over the input at user @280.
+(def- count-render ((user int) (buf int) (ch i64) (frames i64)) -> i64 !ffi
+  (ffi-write-i32 user 256 (fx+ (ffi-read-u32 user 256) 1)) 0)
+(def- bad-render ((user int) (buf int) (ch i64) (frames i64)) -> i64 !ffi (fill-f32! buf 0 (fx* ch frames) 4 1.0) 1)
+(def- ref-render ((user int) (buf int) (ch i64) (frames i64)) -> i64 !ffi
+  (gm-render (ffi-read-ptr user 264) (ffi-read-ptr user 280) buf frames))
+
+(def- bad-fn () -> int !ffi (ffi-callback bad-render ((u c-ptr) (b c-ptr) (c u32) (n u32)) -> i32))
+(def- ref-fn () -> int !ffi (ffi-callback ref-render ((u c-ptr) (b c-ptr) (c u32) (n u32)) -> i32))
+
+;; Construct a comparator in its arm.
+(def- attach ((arm int) (render int) (h-max i64) (ch i64)) -> int !ffi
+  (attach-cpp (+ arm (comparator)) render arm arm (+ arm 16) h-max ch) arm)
+
+;; End the old callback's lifetime before reusing the placement storage.
+(def- reattach ((arm int) (render int) (h-max i64) (ch i64)) -> int !ffi
+  (destroy (+ arm (comparator)))
+  (attach arm render h-max ch))
+
+;; Dispatch into the arm's own samples, and require this status and teardown request.
+(def- run? ((arm int) (frames i64) (stop i64)) -> bool !ffi
+  (and (fx= (dispatch (+ arm (comparator)) 0 (+ arm (samples)) frames) stop) (fx= (torn (+ arm (comparator))) stop)))
+(def- run-null? ((arm int)) -> bool !ffi
+  (and (fx= (dispatch (+ arm (comparator)) 0 0 16) 1) (fx= (torn (+ arm (comparator))) 1)))
+
+;; Silence up to sample n, then the sentinel.
+(def- zeros? ((buf int) (n i64)) -> bool !ffi
+  (or (fx= n 0) (and (f64= (ffi-read-f32 buf (fx* (fx- n 1) 4)) 0.0) (zeros? buf (fx- n 1)))))
+(def- silent? ((arm int) (n i64)) -> bool !ffi
+  (and (f64= (ffi-read-f32 arm (fx+ (samples) (fx* n 4))) 9.0) (zeros? (+ arm (samples)) n)))
+
+;; The gate word, the largest callback and all ten leading counters: admitted, unready, closed, held,
+;; oversized, bad buffers, chunk errors, timestamp jumps, gaps and frames rendered.
+(def- counts? ((arm int) (offset i64) (want (list i64))) -> bool !ffi
+  (or (null want) (and (= (ffi-read-u64 arm offset) (car want)) (counts? arm (fx+ offset 8) (cdr want)))))
+(def- state? ((arm int) (word i64) (largest i64) (want (list i64))) -> bool !ffi
+  (and (fx= (ffi-read-u32 arm 0) word) (fx= (ffi-read-u32 arm 108) largest) (counts? arm 16 want)))
+
+;; Closed and failing callbacks fill with silence, a held gate records validation, an unready one only stops.
+(def- check-fills ((closed int) (failing int) (held int) (unready int)) -> i64 !ffi
+  (ffi-write-i32 unready 4 0)
+  (cond
+    ((not (and (run? closed 16 0) (silent? closed 48) (state? closed 2 0 (list 0 0 1 0 0 0 0 0 0 0)))) 13)
+    ((not (and (run? failing 17 0) (silent? failing 51) (state? failing 4 17 (list 1 0 0 0 0 0 1 0 1 0)))) 14)
+    ((not (= (gate-enter held (+ held 272)) 0)) 15)
+    ((not (and (run-null? held) (run? held 600 1) (silent? held 0)
+               (state? held 5 0 (list 0 0 0 2 1 1 0 0 0 0)))) 16)
+    ((not (and (run? unready 16 1) (silent? unready 0) (state? unready 4 0 (list 0 1 0 0 0 0 0 0 0 0)))) 17)
+    ((not (= 0 (+ (ffi-read-u32 closed 256) (ffi-read-u32 held 256) (ffi-read-u32 unready 256)))) 18)
+    (t 0)))
+
+;; The default gain mix sums stereo bus A and half of bus B. These inputs are exact in f32.
+(def- rendered? ((buf int) (in int) (i i64)) -> bool !ffi
+  (or (fx= i 256)
+      (let* ((off (fx* i 4)) (src (fx+ off (fx* (fx/ i 2) 8)))
+             (want (f64+ (ffi-read-f32 in src) (f64* 0.5 (ffi-read-f32 in (fx+ src 8))))))
+        (and (f64= (ffi-read-f32 buf off) want) (rendered? buf in (fx+ i 1))))))
+
+;; Both arms render one signal alike. A zero-frame callback keeps the initial GAP for the first nonempty call,
+;; a bad buffer is not an oversized one, and an invalid channel count or a null render fails closed.
+(def- check-arms ((a int) (c int) (in int)) -> i64 !ffi
+  (cond
+    ((not (and (run? c 0 0) (state? c 4 0 (list 1 0 0 0 0 0 0 0 0 0)))) 3)
+    ((not (and (fx= (dispatch (+ a (comparator)) in (+ a (samples)) 128) 0) (run? c 128 0))) 4)
+    ((not (and (state? c 0 128 (list 2 0 0 0 0 0 0 0 1 128)) (= (ffi-read-u64 a 80) 1))) 5)
+    ((not (and (rendered? (+ a (samples)) in 0) (rendered? (+ c (samples)) in 0))) 6)
+    ((not (and (f64= (ffi-read-f32 a (guard)) 9.0) (f64= (ffi-read-f32 c (guard)) 9.0)
+               (fx= (compare (+ a (samples)) (+ c (samples)) 1024) 0))) 7)
+    ((not (and (run-null? c) (state? c 4 128 (list 3 0 0 0 0 1 0 0 1 128)))) 8)
+    ((not (and (run? a 600 1) (run? c 600 1) (state? c 4 128 (list 4 0 0 0 1 1 0 0 1 128)))) 9)
+    ((not (run? (reattach c (ref-fn) 65536 65536) 64 1)) 10)
+    ((not (run? (reattach c (ref-fn) 512 0) 64 1)) 11)
+    ((not (run? (reattach c 0 512 2) 64 1)) 12)
+    (t 0)))
+
+;; Give each arm its own initialized kernel slab.
+(def- add-slab ((arm int)) -> bool !ffi
+  (let ((slab (slab-alloc (gm-bytes) (gm-align) (+ arm 272))))
+    (ffi-write-ptr arm 264 slab)
+    (and (not (= slab 0)) (fx= (gm-init slab 48000) 0))))
+(def- free-slab ((arm int)) -> i64 !ffi
+  (slab-free (ffi-read-ptr arm 264) (gm-bytes) (ffi-read-i32 arm 272)) 0)
+(def- fill-signal ((in int) (i i64)) -> i64 !ffi
+  (if (fx= i 512) 0
+    (progn (ffi-write-f32 in (fx* i 4) (f64+ 0.25 (f64* 0.03125 (f64 (fxmod i 13))))) (fill-signal in (fx+ i 1)))))
+
+;; Real signals through the Alien and C++ arms, then teardown, GAP, counters and zero-fill.
+(def- parity () -> i64 !ffi
+  (let* ((a (arm-new nil 0.0)) (c (arm-new t 0.0)) (in (alloc 512 4))
+         (ctx (if (and (add-slab a) (add-slab c)) (aa-create (kernel) (ffi-read-ptr a 264) 48000 512 2 0 (+ a 16)) 0)))
+    (cond
+      ((not (fx= (object-size) 56)) 1)
+      ((or (= in 0) (= ctx 0)) 2)
+      (t
+       (fill-signal in 0) (ffi-write-ptr c 280 in)
+       (gate-publish ctx) (gate-open ctx) (attach-alien (+ a (comparator)) ctx)
+       (let* ((counting (ffi-callback count-render ((u c-ptr) (b c-ptr) (c u32) (n u32)) -> i32))
+              (closed (attach (arm-new nil 9.0) counting 512 3)) (failing (attach (arm-new t 9.0) (bad-fn) 512 3))
+              (held (attach (arm-new t 9.0) counting 512 2)) (unready (attach (arm-new t 9.0) counting 512 2))
+              (rc (check-arms a (attach c (ref-fn) 512 2) in))
+              (rc2 (if (fx= rc 0) (check-fills closed failing held unready) rc)))
+         (free-all! destroy (+ a (comparator)) (+ c (comparator)) (+ closed (comparator))
+           (+ failing (comparator)) (+ held (comparator)) (+ unready (comparator)))
+         (aa-destroy ctx) (free-slab a) (free-slab c)
+         (free-all! release in a c closed failing held unready)
+         rc2)))))
+
+;; Run comparator parity and report its numbered failure group to the suite.
+(def main () -> i64 !ffi (parity))

@@ -95,38 +95,6 @@
       (print (cat "[OK] CoreAudio duplex: 3072 differential cases, " (str killed) " mutation kills"))
       0)))
 
-;; Drive the real C shell with an unmapped buffer list, which oversized and empty callbacks must not read.
-(def- shell-source () -> str
-  (cat
-    "#include <signal.h>\n"
-    "#include <stdio.h>\n"
-    "#include <unistd.h>\n"
-    "#include \"apple/adsp_coreaudio_duplex.h\"\n"
-    "static void on_fault(int sig) {\n"
-    "  static const char msg[] = \"mismatch shell invalid buffer list\\n\";\n"
-    "  (void)sig; _exit(write(1, msg, sizeof(msg) - 1) > 0 ? 1 : 2);\n"
-    "}\n"
-    "int main(void) {\n"
-    "  static const uint32_t words[3] = {ADSP_GATE_C, 0, ADSP_GATE_B};\n"
-    "  static const int32_t empty_rc[3] = {0, 0, -10863};\n"
-    "  static struct adsp_shim_stats st;\n"
-    "  static struct adsp_ca_duplex_ctx ctx = {.h_max = 8, .spk_chans = 2, .stats = &st};\n"
-    "  struct adsp_ca_buffer_list *invalid = (struct adsp_ca_buffer_list *)(uintptr_t)0x1000;\n"
-    "  int bad = 0;\n"
-    "  signal(SIGSEGV, on_fault); signal(SIGBUS, on_fault);\n"
-    "  adsp_gate_publish_ready(&ctx.gate);\n"
-    "  for (int i = 0; i < 3; i++) {\n"
-    "    uint32_t flags = 0;\n"
-    "    __atomic_store_n(&ctx.gate.word, words[i], __ATOMIC_RELAXED);\n"
-    "    bad |= adsp_ca_duplex_render_callback(&ctx, &flags, NULL, 9, invalid) != -10874;\n"
-    "    __atomic_store_n(&ctx.gate.word, words[i], __ATOMIC_RELAXED);\n"
-    "    bad |= adsp_ca_duplex_render_callback(&ctx, &flags, NULL, 0, invalid) != empty_rc[i] || flags != 0;\n"
-    "  }\n"
-    "  bad |= st.callbacks_rejected_closed != 2 || st.callbacks_rejected_held != 2 || st.callbacks_oversized != 1;\n"
-    "  puts(bad ? \"mismatch shell status\" : \"6 invalid lists left unread\");\n"
-    "  return bad;\n"
-    "}\n"))
-
 ;; Each fault makes the shell pass on a list that it must not read.
 (def- shell-mutations () -> (list (tuple str str str))
   (list (vec "closed oversized callback reads its list" "(act >= 3 ||" "(act >= 2 ||")
@@ -137,7 +105,7 @@
 (def- run-shell ((root str) (dir str) (cc str) (leaf str) (shell str)) -> (tuple i64 str str) (!io !exec)
   (let ((bin (sh/path-join dir "shell")) (inc (sh/path-join root "ext/audio_rt")))
     (checked (c-cmd cc (append (list "-O2" (cat "-I" inc) (cat "-I" (sh/path-join inc "apple")) (cat "-I" dir)
-                                     (sh/path-join dir "shell_main.c") shell)
+                                     (sh/path-join dir "shell_main.o") shell)
                                (in-dir inc (list "native/adsp_gate.c" "native/adsp_fifo.c"))
                                (list leaf) (in-dir dir (list "shim.o" "native.o" "native-core.o"))
                                (list "-lm" "-pthread" "-o" bin))))
@@ -168,7 +136,9 @@
     (build-dep root target dir "ext/audio_rt/native/adsp_shim_leaf_s.aln" "shim.o" "adsp_shim_leaf_s.h")
     (build-dep root target dir "lib/audio_rt/adsp_native_leaf_s.aln" "native.o" "adsp_native_leaf_s.h")
     (build-dep root target dir "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "native-core.o" "adsp_native_core_leaf_s.h")
-    (write-file (sh/path-join dir "shell_main.c") (shell-source))
+    (checked (driver-cmd root (list "--verify-ir" "--strict-types" "--caps" "ffi,io" "-O2" "--lib-dir" (sh/path-join root "tests/audio_rt/bridges")) target
+                         (sh/path-join root "tests/audio_rt/apple/coreaudio_duplex_shell_driver.aln")
+                         (sh/path-join dir "shell_main.o")))
     (let ((result (run-shell root dir cc leaf shell)))
       (need! (and (= (at result 0) 0) (equal (s/trim (at result 1)) "6 invalid lists left unread"))
              (cat "CoreAudio duplex shell failed\n" (at result 1) (at result 2))))

@@ -6,10 +6,12 @@
 (extern-c gate-open "adsp_gate_open" ((g c-ptr)) -> i32)
 (extern-c gate-publish "adsp_gate_publish_ready" ((g c-ptr)) -> void)
 
-(extern-c oboe-ctor "_ZN4adsp22OboeComparatorCallbackC2EPFiPvPfjjES1_P9adsp_gateP15adsp_shim_statsjj"
+(extern-c object-size "oboe_size" () -> u32)
+(extern-c oboe-ctor "oboe_cpp"
   ((self c-ptr) (render c-ptr) (user c-ptr) (gate c-ptr) (stats c-ptr) (max-frames u32) (channels u32)) -> void)
-(extern-c oboe-dispatch "_ZN4adsp22OboeComparatorCallback8dispatchEPvi"
-  ((self c-ptr) (buf c-ptr) (frames i32)) -> i32)
+(extern-c oboe-dispatch "oboe_dispatch"
+  ((self c-ptr) (in c-ptr) (buf c-ptr) (frames i32)) -> i32)
+(extern-c oboe-destroy "oboe_destroy" ((self c-ptr)) -> void)
 (extern-c stats-init "adsp_shim_stats_init" ((stats c-ptr)) -> void)
 (extern-c getenv "getenv" ((key c-str)) -> c-ptr)
 (extern-c mark "write" ((fd i32) (marker c-str) (length u64)) -> i64)
@@ -30,7 +32,7 @@
 ;; Run the real constructor and the first dispatch between loader-trace markers.
 (def- oboe-lazy-run ((mem int) (mode i64)) -> i64 !ffi
   (let* ((zero-frames (fx= mode 48)) (render-error (fx= mode 101))
-         (gate (+ mem 56)) (stats (+ mem 72)) (buf (+ mem 168))
+         (gate mem) (stats (+ mem 16)) (buf (+ mem 112)) (obj (+ mem 240))
          (render (ffi-callback oboe-bad-render ((u c-ptr) (b c-ptr) (c u32) (n u32)) -> i32)))
     (gate-init gate)
     (stats-init stats)
@@ -38,11 +40,12 @@
     (if render-error (gate-open gate))
     (oboe-fill buf 32 0 2.0)
     (mark 2 "ADSP_LAZY_CTOR_BEGIN\n" 21)
-    (oboe-ctor mem render 0 gate stats 512 2)
+    (oboe-ctor obj render 0 gate stats 512 2)
     (mark 2 "ADSP_LAZY_CTOR_END\n" 19)
     (mark 2 "ADSP_LAZY_DISPATCH_BEGIN\n" 25)
-    (let ((rc (oboe-dispatch mem buf (if zero-frames 0 16))))
+    (let ((rc (oboe-dispatch obj 0 buf (if zero-frames 0 16))))
       (mark 2 "ADSP_LAZY_DISPATCH_END\n" 23)
+      (oboe-destroy obj)
       (cond
         ((not (fx= rc 0)) 3)
         ((and zero-frames (not (f64= (ffi-read-f32 buf 0) 2.0))) 4)
@@ -54,9 +57,12 @@
 ;; Each fresh process selects exactly one dispatch shape for the binding audit.
 (def main () -> i64 !ffi
   (let ((mode (getenv "ADSP_SHIM_LAZY_MODE")))
-    (if (= mode 0) 2
-      (let ((mem (alloc 1 296)))
-        (if (= mem 0) 2
-          (let ((rc (oboe-lazy-run mem (ffi-read-u8 mode 0))))
-            (release mem)
-            rc))))))
+    (cond
+      ((not (fx= (object-size) 56)) 1)
+      ((= mode 0) 2)
+      (t
+       (let ((mem (alloc 1 296)))
+         (if (= mem 0) 2
+           (let ((rc (oboe-lazy-run mem (ffi-read-u8 mode 0))))
+             (release mem)
+             rc)))))))

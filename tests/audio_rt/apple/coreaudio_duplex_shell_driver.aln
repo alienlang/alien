@@ -1,0 +1,37 @@
+;;; Exercise the real CoreAudio duplex shell with a buffer list it must leave unread.
+;;; The shell's compile-time ABI pins cover the context and stats offsets used here.
+
+(import driver_common :only (memory-api with-scratch write-fields! fields-match?))
+
+(memory-api alloc release)
+(extern-c leave "_exit" ((rc i32)) -> void)
+(extern-c write-fd "write" ((fd i32) (text c-str) (len u64)) -> i64)
+(extern-c on-signal "signal" ((sig i32) (handler c-ptr)) -> i64)
+(extern-c render "adsp_ca_duplex_render_callback" ((ctx c-ptr) (flags c-ptr) (ts c-ptr) (frames u32) (bufs c-ptr)) -> i32)
+
+;; Report an unexpected read with an async-signal-safe diagnostic.
+(def- on-fault ((sig i64)) -> i64 !ffi
+  (leave (if (> (write-fd 1 "mismatch shell invalid buffer list\n" 35) 0) 1 2))
+  0)
+
+;; Check one gate state with a fresh action word for the oversized and empty callbacks.
+(def- refused? ((ctx int) (word i64) (empty-status i64)) -> bool !ffi
+  (let ((flags (+ ctx 416)))
+    (ffi-write-i32 flags 0 0)
+    (ffi-write-i32 ctx 0 word)
+    (let ((oversized (render ctx flags 0 9 4096)))
+      (ffi-write-i32 ctx 0 word)
+      (let ((empty (render ctx flags 0 0 4096)))
+        (and (= oversized -10874) (= empty empty-status) (= (ffi-read-u32 flags 0) 0))))))
+
+;; Check all six callbacks and the reject counters in the adjacent stats block.
+(def main () -> i64 (!io !ffi)
+  (with-scratch (ctx (alloc 1 420)) release 2
+    (write-fields! ffi-write-i32 ctx (4 1) (12 8) (24 2))
+    (ffi-write-ptr ctx 304 (+ ctx 320))
+    (let ((handler (ffi-callback on-fault ((sig i32)) -> void)))
+      (if (or (= (on-signal 11 handler) -1) (= (on-signal 7 handler) -1)) (error "CoreAudio shell signal setup failed")))
+    (let* ((closed (refused? ctx 2 0)) (open (refused? ctx 0 0)) (held (refused? ctx 1 -10863)))
+      (if (and closed open held (fields-match? = ffi-read-u64 ctx (336 2) (344 2) (352 1)))
+        (progn (print "6 invalid lists left unread") 0)
+        (progn (print "mismatch shell status") 1)))))

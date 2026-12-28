@@ -1,342 +1,267 @@
-;;; Minimal C-ABI caller for the AUv3 wrapper leaf, generated into the test's
-;;; temporary directory. Its oracle transcribes the wrapper's former C decisions
-;;; over the real portable structs from adsp_auv3.h.
+;;; Differential driver for the AUv3 wrapper leaves. Each reference transcribes the wrapper's former C
+;;; decisions over the portable structs of adsp_auv3.h, whose layout the suite pins at compile time.
 
-(module bridges.auv3_objc_leaf_driver
-  (export auv3-objc-driver-c)
+(import driver_common :only (memory-api park-miller with-scratch))
 
-  ;; Return the differential driver source for the suite to compile and link.
-  (def auv3-objc-driver-c () -> str
-    "#include <math.h>
-#include <signal.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-#include <unistd.h>
-#include \"apple/adsp_auv3.h\"
-#include \"adsp_auv3_objc_leaf_s.h\"
+(memory-api alloc release compare)
+(extern-c leave "_exit" ((rc i32)) -> void)
+(extern-c write-fd "write" ((fd i32) (text c-str) (len u64)) -> i64)
+(extern-c on-signal "signal" ((sig i32) (handler c-ptr)) -> i64)
+(extern-c bus-rate "adsp_s_auv3o_bus_rate" ((channels i64)) -> f64)
+(extern-c param-id "adsp_s_auv3o_param_id" ((address i64)) -> i64)
+(extern-c alloc-plan "adsp_s_auv3o_alloc_plan" ((rate f64) (frames i64) (fallback i64) (out c-ptr)) -> i64)
+(extern-c render-plan "adsp_s_auv3o_render_plan"
+  ((out c-ptr) (out-len i64) (host c-ptr) (host-len i64) (count i64) (pull c-ptr) (pull-len i64) (ptrs c-ptr) (ptrs-len i64)
+   (channels i64) (frames i64) (h-max i64) (out-n c-ptr) (in-n c-ptr)) -> i64)
+(extern-c accept-pull "adsp_s_auv3o_accept_pull"
+  ((dst c-ptr) (dst-len i64) (src c-ptr) (src-len i64) (flags i64) (silence i64) (pulled i64) (want i64) (frames i64)) -> i64)
+(extern-c commit-output "adsp_s_auv3o_commit_output"
+  ((dst c-ptr) (dst-len i64) (src c-ptr) (src-len i64) (count i64) (status i64)) -> i64)
+(extern-c event-head "adsp_s_auv3o_event_head"
+  ((nodes c-ptr) (len i64) (index i64) (node c-ptr) (time i64) (kind i64)) -> i64)
+(extern-c event-param "adsp_s_auv3o_event_param" ((dst c-ptr) (len i64) (address i64) (value f32)) -> i64)
+(extern-c event-midi "adsp_s_auv3o_event_midi" ((dst c-ptr) (len i64) (midi c-ptr) (midi-len i64) (cable i64)) -> i64)
+(extern-c base-time "adsp_s_auv3o_base_time" ((flags i64) (valid i64) (time f64)) -> i64)
 
-static unsigned long cases;
-static uint64_t rng_state = 0x9e3779b97f4a7c15ull;
-static uint64_t rnd(void) {
-  uint64_t x = rng_state;
-  x ^= x >> 12; x ^= x << 25; x ^= x >> 27; rng_state = x;
-  return x * 0x2545f4914f6cdd1dull;
-}
-static int bad(const char *what) { printf(\"MISMATCH %s case %lu\\n\", what, cases); return 42; }
+;; Environment: rng @0, case count @4, out_n @8, in_n @12, then these blocks. The two actual descriptor
+;; arrays are adjacent, as are the two expected ones, so one compare covers a pair.
+(defmacro src () 64)       ; 40 descriptors of 16 bytes: channels @0, bytes @4, data @8
+(defmacro dst () 704)      ; 34 descriptors, two past the span the leaf may write
+(defmacro pull () 1248)
+(defmacro ref () 1792)
+(defmacro ref-pull () 2336)
+(defmacro ptrs () 2880)    ; 32 scratch pointers
+(defmacro nodes () 4096)   ; 2050 events of 40 bytes: next @0, time @8, type @16, cable @17, length @18,
+(defmacro want () 90112)   ;   address @24, value @32, midi @36, reserved @39
+(defmacro midi () 176128)  ; 65536 bytes
+(defmacro env-bytes () 241664)
+(defmacro u32-max () 4294967295)
+(defmacro i64-min () -9223372036854775808)
 
-/* Check the generated ABI against the portable C mirrors before calling the leaf. */
-#define BUF_FIELD(f) (offsetof(struct adsp_au_buffer, f) == adspaubuffer_OFF_##f)
-#define EV_FIELD(f) (offsetof(struct adsp_au_render_event, f) == adspauevent_OFF_##f)
-static int layouts(void) {
-  if (adspaubuffer_OFF_data_byte_size != adspaubuffer_OFF_num_channels + 4 ||
-      sizeof(((struct adsp_au_buffer *)0)->num_channels) != 4 ||
-      sizeof(((struct adsp_au_buffer *)0)->data_byte_size) != 4)
-    return bad(\"AudioBuffer header contiguity\");
-  if (sizeof(struct adsp_au_buffer) != adspaubuffer_SIZEOF ||
-      !BUF_FIELD(num_channels) || !BUF_FIELD(data_byte_size) || !BUF_FIELD(data))
-    return bad(\"AudioBuffer layout\");
-  if (sizeof(float) != 4 || sizeof(float *) != adspauscratch_SIZEOF || adspauscratch_OFF_data != 0)
-    return bad(\"scratch pointer layout\");
-  if (sizeof(struct adsp_au_render_event) != adspauevent_SIZEOF ||
-      !EV_FIELD(next) || !EV_FIELD(event_sample_time) || !EV_FIELD(event_type) ||
-      !EV_FIELD(cable) || !EV_FIELD(length) || !EV_FIELD(param_address) ||
-      !EV_FIELD(param_value) || !EV_FIELD(midi_data) || !EV_FIELD(reserved))
-    return bad(\"portable AUv3 event layout\");
-  return 0;
-}
-#undef EV_FIELD
-#undef BUF_FIELD
+;; Deterministic draw in [0, n).
+(def- rnd ((e int) (n i64)) -> i64 !ffi
+  (let ((s (park-miller (ffi-read-u32 e 0))))
+    (ffi-write-i32 e 0 s)
+    (fxmod s n)))
 
-/* The wrapper before the migration, transcribed over the real portable structs. */
-static uint32_t ref_count(uint32_t n) { return n > ADSP_AU_MAX_CHANS ? ADSP_AU_MAX_CHANS : n; }
-static int64_t ref_alloc(double sr, uint32_t frames, uint32_t fallback, uint32_t *hmax) {
-  *hmax = frames ? frames : fallback;
-  return isfinite(sr) && sr >= 1.0 && sr <= 384000.0 ? (uint32_t)(sr + 0.5) : 0;
-}
-static int64_t ref_accept(struct adsp_au_buffer *in, const struct adsp_au_buffer *pull, uint32_t flags,
-                          uint32_t pulled, uint32_t n_in, uint32_t frame_count) {
-  if (flags & 16u) return 0;
-  if (pulled < n_in) return ADSP_AU_ERR_PARAM;
-  const uint32_t req = frame_count * (uint32_t)sizeof(float);
-  for (uint32_t i = 0; i < n_in; ++i) {
-    if (!pull[i].data || pull[i].data_byte_size < req) return ADSP_AU_ERR_PARAM;
-    in[i] = pull[i];
-  }
-  return n_in;
-}
-static int64_t ref_base(uint32_t flags, double st) {
-  if (!(flags & 1u)) return 0;
-  return !(st == st) ? 0 : (st >= 9223372036854774784.0 ? INT64_MAX :
-         (st <= -9223372036854775808.0 ? INT64_MIN : (int64_t)st));
-}
+;; Count `n` cases, and stop at the first mismatch.
+(def- check ((e int) (what str) (n i64) (good bool)) -> i64 (!io !ffi)
+  (ffi-write-i32 e 4 (fx+ (ffi-read-u32 e 4) n))
+  (if good nil (progn (print (cat "MISMATCH " what " case " (str (ffi-read-u32 e 4)))) (leave 42)))
+  0)
 
-static void fill(struct adsp_au_buffer *b, unsigned n, int sparse) {
-  for (unsigned i = 0; i < n; ++i) {
-    b[i].num_channels = (uint32_t)rnd();
-    b[i].data_byte_size = (uint32_t)rnd();
-    b[i].data = sparse && (rnd() & 7) == 0 ? NULL : (void *)(uintptr_t)(rnd() | 1ull);
-  }
-}
+;; Run `f` on lo, lo+1, .. hi-1.
+(def- (upto !e) ((lo i64) (hi i64) (f (fn (i64) i64 !e))) -> i64 !e
+  (if (fx>= lo hi) 0 (progn (f lo) (upto (fx+ lo 1) hi f))))
 
-static int scalars(void) {
-  const struct { uint32_t channels; double rate; } buses[] = {
-    {0, 0.0}, {1, 48000.0}, {ADSP_AU_MAX_CHANS, 48000.0}, {UINT32_MAX, 48000.0}
-  };
-  for (unsigned i = 0; i < sizeof(buses) / sizeof(*buses); ++i) {
-    ++cases;
-    if (adsp_s_auv3o_bus_rate(buses[i].channels) != buses[i].rate) return bad(\"bus rate\");
-  }
-  const struct { int64_t address, id; } params[] = {
-    {0, 0}, {1, 1}, {UINT32_MAX - 1, UINT32_MAX - 1}, {UINT32_MAX, UINT32_MAX},
-    {INT64_C(1) << 32, -1}, {INT64_MAX, -1}, {INT64_MIN, -1}, {-1, -1}
-  };
-  for (unsigned i = 0; i < sizeof(params) / sizeof(*params); ++i) {
-    ++cases;
-    if (adsp_s_auv3o_param_id(params[i].address) != params[i].id) return bad(\"parameter ID\");
-  }
-  const double rates[] = {NAN, -INFINITY, INFINITY, -1.0, -0.0, 0.0, 0.9999999999, 1.0, 1.4999999999, 1.5,
-                          47999.499, 47999.5, 48000.0, 48000.49999999999, 48000.5, 383999.5, 384000.0,
-                          384000.00000000006, 1e30, 4.9e-324};
-  const uint32_t frames[] = {0, 1, 512, 4096, 16384, UINT32_MAX};
-  for (unsigned i = 0; i < sizeof(rates) / sizeof(*rates); ++i)
-    for (unsigned j = 0; j < sizeof(frames) / sizeof(*frames); ++j) {
-      uint32_t a = 77, e = 77; ++cases;
-      if (adsp_s_auv3o_alloc_plan(rates[i], frames[j], 4096, &a) != ref_alloc(rates[i], frames[j], 4096, &e) || a != e)
-        return bad(\"alloc plan\");
-    }
-  if (adsp_s_auv3o_alloc_plan(48000.0, 0, 4096, NULL) != 48000) return bad(\"alloc null sink\");
-  ++cases;
-  const uint32_t caps[] = {0, 1, 512, 4096, UINT32_MAX};
-  for (unsigned i = 0; i < sizeof(caps) / sizeof(*caps); ++i) {
-    const uint32_t fs[] = {0, 1, caps[i] ? caps[i] - 1 : 0, caps[i], caps[i] == UINT32_MAX ? UINT32_MAX : caps[i] + 1, UINT32_MAX};
-    for (unsigned j = 0; j < 6; ++j) {
-      ++cases;
-      int64_t want = fs[j] == 0 ? 0 : fs[j] > caps[i] ? ADSP_AU_ERR_TOO_MANY_FRAMES : 1;
-      static struct adsp_au_buffer o[32], h[32], q[32], keep[32];
-      static float *pp[32];
-      memset(o, 0xa5, sizeof(o)); memset(q, 0xa5, sizeof(q)); memset(keep, 0xa5, sizeof(keep));
-      uint32_t no = 77, ni = 78;
-      int64_t rc = adsp_s_auv3o_render_plan((uint8_t *)o, sizeof(o), (const uint8_t *)h, sizeof(h), 32,
-          (uint8_t *)q, sizeof(q), (const uint8_t *)pp, sizeof(pp), 32, fs[j], caps[i], &no, &ni);
-      if (rc != want || (want != 1 && (no != 77 || ni != 78 || memcmp(o, keep, sizeof(o)) || memcmp(q, keep, sizeof(q)))) ||
-          (want == 1 && (no != 32 || ni != 32))) return bad(\"frame admission\");
-    }
-  }
-  const double times[] = {NAN, -INFINITY, INFINITY, -1e30, -9223372036854775808.0, -9223372036854774784.0,
-                          -48000.9, -1.0, -0.9, -0.0, 0.0, 0.9, 1.0, 48000.9, 9223372036854773760.0,
-                          9223372036854774784.0, 9223372036854775808.0, 1e30, 4.9e-324, -4.9e-324};
-  const uint32_t flags[] = {0, 1, 2, 3, UINT32_MAX};
-  for (unsigned i = 0; i < sizeof(times) / sizeof(*times); ++i)
-    for (unsigned j = 0; j < sizeof(flags) / sizeof(*flags); ++j) {
-      ++cases;
-      if (adsp_s_auv3o_base_time(flags[j], 1, times[i]) != ref_base(flags[j], times[i])) return bad(\"base time\");
-    }
-  return 0;
-}
+;; Run `f` on each element.
+(def- (each a !e) ((xs (list a)) (f (fn (a) i64 !e))) -> i64 !e
+  (if (null xs) 0 (progn (f (car xs)) (each (cdr xs) f))))
 
-static int buffers(void) {
-  static struct adsp_au_buffer src[40], dst[34], ref[34], pull[34], refpull[34];
-  static float *ptrs[32];
-  const uint32_t counts[] = {0, 1, 2, 31, 32, 33, 40, 1u << 31, UINT32_MAX};
-  const uint32_t frame_set[] = {0, 1, 128, 4096, 0x40000000u, 0x40000001u, UINT32_MAX};
-  for (unsigned iter = 0; iter < 3000; ++iter) {
-    uint32_t count = iter < 9 ? counts[iter] : (uint32_t)(rnd() % 45);
-    uint32_t frames = frame_set[rnd() % 7];
-    if (iter % 3 == 0) frames = 1 + (uint32_t)(rnd() % 20000);
-    if (!frames) frames = 1;
-    fill(src, 40, 1);
-    memset(dst, 0xa5, sizeof(dst)); memset(ref, 0xa5, sizeof(ref));
-    uint32_t n = ref_count(count);
-    for (uint32_t i = 0; i < n; ++i) ref[i] = src[i];
-    for (unsigned i = 0; i < 32; ++i) ptrs[i] = (rnd() & 7) == 0 ? NULL : (float *)(uintptr_t)(rnd() | 3ull);
-    memset(pull, 0xa5, sizeof(pull)); memset(refpull, 0xa5, sizeof(refpull));
-    for (uint32_t i = 0; i < n; ++i)
-      refpull[i] = (struct adsp_au_buffer){1u, frames * (uint32_t)sizeof(float), ptrs[i]};
-    uint32_t no = 77, ni = 78;
-    cases += 2;
-    if (adsp_s_auv3o_render_plan((uint8_t *)dst, 32 * sizeof(*dst), (const uint8_t *)src,
-          (int64_t)count * (int64_t)sizeof(*src), count, (uint8_t *)pull, 32 * sizeof(*pull),
-          (const uint8_t *)ptrs, sizeof(ptrs), count, frames, UINT32_MAX, &no, &ni) != 1 ||
-        no != n || ni != n || memcmp(dst, ref, sizeof(dst)) || memcmp(pull, refpull, sizeof(pull)))
-      return bad(\"render plan buffers\");
+;; Both spans hold the same bytes.
+(def- alike ((a int) (b int) (n i64)) -> bool !ffi (= (compare a b n) 0))
 
-    /* Pulled descriptors straddle the required byte count, with null data mixed in. */
-    uint32_t req = frames * (uint32_t)sizeof(float);
-    for (unsigned i = 0; i < 40; ++i) {
-      src[i].num_channels = (uint32_t)rnd();
-      src[i].data_byte_size = req + (uint32_t)((int)(rnd() % 5) - 2);
-      src[i].data = (rnd() & 15) == 0 ? NULL : (void *)(uintptr_t)(rnd() | 1ull);
-    }
-    uint32_t want_n = (uint32_t)(rnd() % 36), pulled = (uint32_t)(rnd() % 40);
-    uint32_t pull_flags = (rnd() & 3) == 0 ? 16u | (uint32_t)(rnd() & 8) : (uint32_t)(rnd() & 8);
-    if (iter % 5 == 0) { pulled = 40; pull_flags = 0; for (unsigned i = 0; i < 40; ++i) { src[i].data_byte_size = req; if (!src[i].data) src[i].data = src; } }
-    memset(dst, 0xa5, sizeof(dst)); memset(ref, 0xa5, sizeof(ref));
-    uint32_t clamped = ref_count(want_n);
-    int64_t expect = ref_accept(ref, src, pull_flags, pulled, clamped, frames);
-    ++cases;
-    if (adsp_s_auv3o_accept_pull((uint8_t *)dst, 32 * sizeof(*dst), (const uint8_t *)src,
-                                 (int64_t)pulled * (int64_t)sizeof(*src), pull_flags, 16, pulled,
-                                 want_n, frames) != expect || memcmp(dst, ref, sizeof(dst)))
-      return bad(\"accept pull\");
+;; Restore both guard-filled descriptor pairs and the published counts.
+(def- fresh ((e int)) -> i64 !ffi
+  (ffi-memset (+ e (dst)) 165 2176) (ffi-write-i32 e 8 77) (ffi-write-i32 e 12 78) 0)
 
-    fill(src, 40, 1); fill(dst, 34, 1); memcpy(ref, dst, sizeof(dst));
-    const int32_t statuses[] = {0, 0, -50, -10863, 1, INT32_MAX, INT32_MIN};
-    int32_t rc = statuses[rnd() % 7];
-    if (rc == 0) for (uint32_t i = 0; i < n; ++i) { ref[i].data = src[i].data; ref[i].data_byte_size = src[i].data_byte_size; }
-    ++cases;
-    if (adsp_s_auv3o_commit_output((uint8_t *)dst, (int64_t)n * (int64_t)sizeof(*dst), (const uint8_t *)src,
-                                   sizeof(src), count, rc) != rc || memcmp(dst, ref, sizeof(dst)))
-      return bad(\"commit output\");
-  }
-  return 0;
-}
+;; Both descriptor arrays match, and the published counts are these.
+(def- same? ((e int) (out-n i64) (in-n i64)) -> bool !ffi
+  (and (alike (+ e (dst)) (+ e (ref)) 1088) (fx= (ffi-read-u32 e 8) out-n) (fx= (ffi-read-u32 e 12) in-n)))
 
-static int events(void) {
-  static struct adsp_au_render_event nodes[2050], ref[2050];
-  const uint8_t types[] = {0, 1, 2, 3, 8, 9, 10, 255};
-  for (unsigned iter = 0; iter < 600; ++iter) {
-    unsigned span = iter < 8 ? 2050 : 66;
-    memset(nodes, 0xa5, span * sizeof(*nodes)); memset(ref, 0xa5, span * sizeof(*ref));
-    uint32_t index = iter < 8 ? (uint32_t[]){0, 1, 2, 2048, 2048, 0, 1, 2048}[iter] : (uint32_t)(rnd() % 64);
-    uint8_t type = types[rnd() % 8];
-    int64_t when = (int64_t)rnd();
-    if (iter % 7 == 0) when = INT64_MIN;
-    memset(&ref[index], 0, sizeof(ref[index]));
-    ref[index].event_sample_time = when; ref[index].event_type = type;
-    if (index) ref[index - 1].next = &nodes[index];
-    int64_t want = type == 1 || type == 2 ? 1 : type == 8 ? 2 : 0;
-    ++cases;
-    if (adsp_s_auv3o_event_head((uint8_t *)nodes, (int64_t)span * (int64_t)sizeof(*nodes), index,
-                                &nodes[index], when, type) != want ||
-        memcmp(nodes, ref, span * sizeof(*nodes))) return bad(\"event head\");
-  }
-  return 0;
-}
+;; Write one descriptor.
+(def- desc ((p int) (i i64) (channels i64) (bytes i64) (data int)) -> i64 !ffi
+  (let ((o (fx* i 16))) (ffi-write-i32 p o channels) (ffi-write-i32 p (fx+ o 4) bytes) (ffi-write-i64 p (fx+ o 8) data) 0))
 
-static const struct { const char *name; int null_target; int64_t length, cable; } midi_guards[] = {
-  {\"MIDI null target guard\", 1, 3, 1},
-  {\"MIDI length guard\", 0, UINT16_MAX + 1u, 1},
-  {\"MIDI cable guard\", 0, 3, UINT8_MAX + 1u}
-};
-static volatile sig_atomic_t midi_guard_row;
+;; A nonnull address, or null one time in `n`.
+(def- address ((e int) (n i64)) -> int !ffi
+  (if (fx= (rnd e n) 0) 0 (+ (* (rnd e 2147483647) 4294967296) (+ 1 (rnd e 2147483646)))))
 
-/* Identify a fault in the active guard probe without relying on a core dump. */
-static void midi_guard_fault(int sig) {
-  const char *name = midi_guards[midi_guard_row].name;
-  size_t length = strlen(name);
-  (void)sig;
-  if (write(STDOUT_FILENO, \"MISMATCH \", 9) != 9 ||
-      write(STDOUT_FILENO, name, length) != (ssize_t)length ||
-      write(STDOUT_FILENO, \" (fault)\\n\", 9) != 9)
-    _exit(1);
-  _exit(42);
-}
+;; Fill `n` descriptors with random counts, sizes and addresses.
+(def- fill ((e int) (p int) (n i64)) -> i64 !ffi
+  (upto 0 n (lambda ((i i64)) -> i64
+    (desc p i (fx* 3 (rnd e 1431655765)) (fx* 3 (rnd e 1431655765)) (address e 8)))))
 
-/* Compare the payload writes over the real portable event, including untouched bytes. */
-static int payloads(void) {
-  struct adsp_au_render_event actual, expected;
-  const int64_t addresses[] = {0, UINT32_MAX, INT64_C(1) << 32, INT64_MIN, -1};
-  const uint32_t values[] = {0, 0x80000000u, 0x3f800000u, 0x7f800000u, 0x7fc12345u};
-  for (unsigned i = 0; i < sizeof(addresses) / sizeof(*addresses); ++i) {
-    for (unsigned j = 0; j < sizeof(values) / sizeof(*values); ++j) {
-      float value;
-      memcpy(&value, &values[j], sizeof(value));
-      memset(&actual, 0xa5, sizeof(actual));
-      memcpy(&expected, &actual, sizeof(expected));
-      expected.param_address = (uint64_t)addresses[i];
-      expected.param_value = value;
-      ++cases;
-      if (adsp_s_auv3o_event_param((uint8_t *)&actual, sizeof(actual), addresses[i], value) != 0 ||
-          memcmp(&actual, &expected, sizeof(actual))) return bad(\"parameter payload\");
-    }
-  }
-  static const uint8_t midi[UINT16_MAX + 1u] = {0x90, 0x33, 0x7f, 0xff};
-  const struct { uint16_t length, prefix; } messages[] = {{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 3}, {UINT16_MAX, 3}};
-  const uint8_t cables[] = {0, UINT8_MAX};
-  for (unsigned i = 0; i < sizeof(messages) / sizeof(*messages); ++i) {
-    uint16_t length = messages[i].length;
-    for (unsigned j = 0; j < sizeof(cables) / sizeof(*cables); ++j) {
-      memset(&actual, 0xa5, sizeof(actual));
-      memcpy(&expected, &actual, sizeof(expected));
-      expected.cable = cables[j];
-      expected.length = length;
-      memcpy(expected.midi_data, midi, messages[i].prefix);
-      ++cases;
-      if (adsp_s_auv3o_event_midi((uint8_t *)&actual, sizeof(actual), length ? midi : NULL,
-                                 length, cables[j]) != 0 || memcmp(&actual, &expected, sizeof(actual)))
-        return bad(\"MIDI payload\");
-    }
-  }
-  memset(&actual, 0xa5, sizeof(actual));
-  memcpy(&expected, &actual, sizeof(expected));
-  uint8_t *out = (uint8_t *)&actual;
-  const int64_t failures[] = {
-    adsp_s_auv3o_event_param(NULL, sizeof(actual), 0, 0.0f),
-    adsp_s_auv3o_event_param(out, sizeof(actual) - 1, 0, 0.0f),
-    adsp_s_auv3o_event_midi(out, sizeof(actual) - 1, midi, 3, 1),
-    adsp_s_auv3o_event_midi(out, sizeof(actual), NULL, 1, 1)
-  };
-  for (unsigned i = 0; i < sizeof(failures) / sizeof(*failures); ++i) {
-    ++cases;
-    if (failures[i] != ADSP_AU_ERR_PARAM) return bad(\"payload span guard\");
-  }
-  if (signal(SIGSEGV, midi_guard_fault) == SIG_ERR || signal(SIGBUS, midi_guard_fault) == SIG_ERR ||
-      signal(SIGILL, midi_guard_fault) == SIG_ERR || signal(SIGTRAP, midi_guard_fault) == SIG_ERR)
-    return 1;
-  for (unsigned i = 0; i < sizeof(midi_guards) / sizeof(*midi_guards); ++i) {
-    uint8_t *target = midi_guards[i].null_target ? NULL : out;
-    midi_guard_row = (sig_atomic_t)i;
-    ++cases;
-    if (adsp_s_auv3o_event_midi(target, sizeof(actual), midi,
-                               midi_guards[i].length, midi_guards[i].cable) != ADSP_AU_ERR_PARAM)
-      return bad(midi_guards[i].name);
-  }
-  signal(SIGSEGV, SIG_DFL);
-  signal(SIGBUS, SIG_DFL);
-  signal(SIGILL, SIG_DFL);
-  signal(SIGTRAP, SIG_DFL);
-  return memcmp(&actual, &expected, sizeof(actual)) ? bad(\"payload guard write\") : 0;
-}
+;; Plan a render of `count` channels from the source descriptors and scratch pointers.
+(def- plan ((e int) (count i64) (frames i64) (cap i64)) -> i64 !ffi
+  (render-plan (+ e (dst)) 512 (+ e (src)) (* count 16) count (+ e (pull)) 512 (+ e (ptrs)) 256 count frames cap (+ e 8) (+ e 12)))
 
-/* Short and null spans fail closed without touching the destination. */
-static int guards(void) {
-  static struct adsp_au_buffer src[32], dst[34], ref[34];
-  static float *ptrs[32];
-  static struct adsp_au_render_event nodes[4], enodes[4];
-  fill(src, 32, 0);
-  for (unsigned i = 0; i < 6; ++i) {
-    memset(dst, 0xa5, sizeof(dst)); memset(ref, 0xa5, sizeof(ref));
-    int64_t rc;
-    uint32_t no = 77, ni = 78;
-    if (i == 0) { rc = adsp_s_auv3o_render_plan((uint8_t *)dst, 511, (const uint8_t *)src, 512, 32, (uint8_t *)dst, 0, (const uint8_t *)ptrs, 256, 0, 128, 4096, &no, &ni); rc = rc == 1 ? (int64_t)no : -1; }
-    else if (i == 1) { rc = adsp_s_auv3o_render_plan((uint8_t *)dst, 512, NULL, 512, 32, (uint8_t *)dst, 0, (const uint8_t *)ptrs, 256, 0, 128, 4096, &no, &ni); rc = rc == 1 ? (int64_t)no : -1; }
-    else if (i == 2) { rc = adsp_s_auv3o_render_plan((uint8_t *)dst, 0, (const uint8_t *)src, 0, 0, (uint8_t *)dst, 512, (const uint8_t *)ptrs, 255, 32, 128, 4096, &no, &ni); rc = rc == 1 ? (int64_t)ni : -1; }
-    else if (i == 3) rc = adsp_s_auv3o_accept_pull((uint8_t *)dst, 512, (const uint8_t *)src, 511, 0, 16, 32, 32, 128);
-    else if (i == 4) rc = adsp_s_auv3o_commit_output((uint8_t *)dst, 511, (const uint8_t *)src, 512, 32, 0);
-    else rc = adsp_s_auv3o_commit_output(NULL, 512, (const uint8_t *)src, 512, 32, 0);
-    ++cases;
-    if (rc != (i < 3 ? 0 : -50) || memcmp(dst, ref, sizeof(dst))) return bad(\"span guard\");
-  }
-  memset(nodes, 0xa5, sizeof(nodes)); memset(enodes, 0xa5, sizeof(enodes));
-  ++cases;
-  if (adsp_s_auv3o_event_head((uint8_t *)nodes, sizeof(nodes), 4, &nodes[0], 1, 1) != -1 ||
-      adsp_s_auv3o_event_head((uint8_t *)nodes, sizeof(nodes), -1, &nodes[0], 1, 1) != -1 ||
-      adsp_s_auv3o_event_head(NULL, 4096, 0, &nodes[0], 1, 1) != -1 ||
-      adsp_s_auv3o_event_head((uint8_t *)nodes, (int64_t)2049 * 40, 2049, &nodes[0], 1, 1) != -1 ||
-      memcmp(nodes, enodes, sizeof(nodes))) return bad(\"event guard\");
-  return 0;
-}
+;; Bus, parameter and allocation boundaries, then frame admission for each cap. A refusal writes nothing.
+(def- scalars ((e int)) -> i64 (!io !ffi)
+  (each (list 0 1 32 (u32-max)) (lambda ((n i64)) -> i64
+    (check e "bus rate" 1 (f64= (bus-rate n) (if (fx= n 0) 0.0 48000.0)))))
+  (each (list (vec 0 0) (vec 1 1) (vec 4294967294 4294967294) (vec (u32-max) (u32-max)) (vec 4294967296 -1)
+              (vec 9223372036854775807 -1) (vec (i64-min) -1) (vec -1 -1))
+    (lambda ((r (tuple int int))) -> i64 (check e "parameter ID" 1 (= (param-id (at r 0)) (at r 1)))))
+  (each (list (vec (nan) 0) (vec (f64- 0.0 (inf)) 0) (vec (inf) 0) (vec -1.0 0) (vec -0.0 0) (vec 0.0 0) (vec 0.9999999999 0)
+              (vec 1.0 1) (vec 1.4999999999 1) (vec 1.5 2) (vec 47999.499 47999) (vec 47999.5 48000) (vec 48000.0 48000)
+              (vec 48000.49999999999 48000) (vec 48000.5 48001) (vec 383999.5 384000) (vec 384000.0 384000)
+              (vec 384000.00000000006 0) (vec 1e30 0) (vec 4.9e-324 0))
+    (lambda ((r (tuple f64 int))) -> i64
+      (each (list 0 1 512 4096 16384 (u32-max)) (lambda ((frames i64)) -> i64
+        (ffi-write-i32 e 8 77)
+        (check e "alloc plan" 1 (and (= (alloc-plan (at r 0) frames 4096 (+ e 8)) (at r 1))
+                                     (fx= (ffi-read-u32 e 8) (if (fx= frames 0) 4096 frames))))))))
+  (check e "alloc null sink" 1 (= (alloc-plan 48000.0 0 4096 0) 48000))
+  (each (list 0 1 512 4096 (u32-max)) (lambda ((cap i64)) -> i64
+    (each (list 0 1 (if (fx= cap 0) 0 (fx- cap 1)) cap (if (fx= cap (u32-max)) cap (fx+ cap 1)) (u32-max))
+      (lambda ((frames i64)) -> i64
+        (fresh e)
+        (let ((rc (plan e 32 frames cap)))
+          (check e "frame admission" 1
+            (cond ((fx= frames 0) (and (= rc 0) (same? e 77 78)))
+                  ((fx> frames cap) (and (= rc -10874) (same? e 77 78)))
+                  (t (and (= rc 1) (fx= (ffi-read-u32 e 8) 32) (fx= (ffi-read-u32 e 12) 32))))))))))
+  (each (list (vec (nan) 0) (vec (f64- 0.0 (inf)) (i64-min)) (vec (inf) 9223372036854775807) (vec -1e30 (i64-min))
+              (vec -9223372036854775808.0 (i64-min)) (vec -9223372036854774784.0 -9223372036854774784) (vec -48000.9 -48000)
+              (vec -1.0 -1) (vec -0.9 0) (vec -0.0 0) (vec 0.0 0) (vec 0.9 0) (vec 1.0 1) (vec 48000.9 48000)
+              (vec 9223372036854773760.0 9223372036854773760) (vec 9223372036854774784.0 9223372036854775807)
+              (vec 9223372036854775808.0 9223372036854775807) (vec 1e30 9223372036854775807) (vec 4.9e-324 0) (vec -4.9e-324 0))
+    (lambda ((r (tuple f64 int))) -> i64
+      (each (list 0 1 2 3 (u32-max)) (lambda ((flags i64)) -> i64
+        (check e "base time" 1 (= (base-time flags 1 (at r 0)) (if (fx= (fxand flags 1) 1) (at r 1) 0))))))))
+(def- nan () -> f64 (bits->f64 9221120237041090560))
+(def- inf () -> f64 (bits->f64 9218868437227405312))
 
-int main(void) {
-  int rc = layouts();
-  if (!rc) rc = scalars();
-  if (!rc) rc = buffers();
-  if (!rc) rc = events();
-  if (!rc) rc = payloads();
-  if (!rc) rc = guards();
-  if (rc) return rc;
-  printf(\"%lu parity cases\\n\", cases);
-  return 0;
-}
-"))
+;; Copy the host descriptors, and describe the pull over scratch with a byte count that wraps at 32 bits.
+(def- render-case ((e int) (count i64) (n i64) (frames i64) (bytes i64)) -> i64 (!io !ffi)
+  (fresh e)
+  (fill e (+ e (src)) 40)
+  (upto 0 32 (lambda ((i i64)) -> i64 (ffi-write-i64 e (fx+ (ptrs) (fx* i 8)) (address e 8)) 0))
+  (ffi-memcpy (+ e (ref)) (+ e (src)) (fx* n 16))
+  (upto 0 n (lambda ((i i64)) -> i64 (desc (+ e (ref-pull)) i 1 bytes (ffi-read-u64 e (fx+ (ptrs) (fx* i 8))))))
+  (check e "render plan buffers" 2 (and (= (plan e count frames (u32-max)) 1) (same? e n n))))
+
+;; The former acceptance walk: descriptors before a bad one are already copied.
+(def- ref-accept ((e int) (i i64) (n i64) (bytes i64)) -> i64 !ffi
+  (let ((o (fx+ (src) (fx* i 16))))
+    (cond ((fx= i n) n)
+          ((or (= (ffi-read-u64 e (fx+ o 8)) 0) (fx< (ffi-read-u32 e (fx+ o 4)) bytes)) -50)
+          (t (ffi-memcpy (+ e (ref) (fx* i 16)) (+ e o) 16) (ref-accept e (fx+ i 1) n bytes)))))
+
+;; Pulled descriptors straddle the required size, with null data mixed in. Every fifth pull is good.
+(def- accept-case ((e int) (good bool) (frames i64) (bytes i64)) -> i64 (!io !ffi)
+  (let* ((want (rnd e 36)) (n (if (fx> want 32) 32 want)) (pulled (if good 40 (rnd e 40)))
+         (flags (if good 0 (fx+ (if (fx= (rnd e 4) 0) 16 0) (fx* 8 (rnd e 2))))))
+    (fresh e)
+    (upto 0 40 (lambda ((i i64)) -> i64
+      (desc (+ e (src)) i (rnd e 2147483647) (if good bytes (fxand (fx+ bytes (fx- (rnd e 5) 2)) (u32-max)))
+            (if good (+ e 1) (address e 16)))))
+    (let ((expect (cond ((fx>= flags 16) 0) ((fx< pulled n) -50) (t (ref-accept e 0 n bytes)))))
+      (check e "accept pull" 1
+        (and (= (accept-pull (+ e (dst)) 512 (+ e (src)) (fx* pulled 16) flags 16 pulled want frames) expect) (same? e 77 78))))))
+
+;; Success writes back only data pointers and sizes; any other status writes nothing.
+(def- commit-case ((e int) (count i64) (n i64)) -> i64 (!io !ffi)
+  (let ((rc (at (vec 0 0 -50 -10863 1 2147483647 -2147483648) (rnd e 7))))
+    (fresh e)
+    (fill e (+ e (src)) 40) (fill e (+ e (dst)) 34)
+    (ffi-memcpy (+ e (ref)) (+ e (dst)) 544)
+    (if (fx= rc 0) (upto 0 n (lambda ((i i64)) -> i64 (ffi-memcpy (+ e (ref) 4 (fx* i 16)) (+ e (src) 4 (fx* i 16)) 12) 0)))
+    (check e "commit output" 1
+      (and (= (commit-output (+ e (dst)) (fx* n 16) (+ e (src)) 640 count rc) rc) (same? e 77 78)))))
+
+;; Each round runs the three descriptor leaves over one channel count and frame count.
+(def- buffers ((e int)) -> i64 (!io !ffi)
+  (upto 0 3000 (lambda ((i i64)) -> i64
+    (let* ((count (if (fx< i 9) (at (vec 0 1 2 31 32 33 40 2147483648 (u32-max)) i) (rnd e 45)))
+           (n (if (fx> count 32) 32 count))
+           (frames (if (fx= (fxmod i 3) 0) (fx+ 1 (rnd e 20000)) (at (vec 1 1 128 4096 1073741824 1073741825 (u32-max)) (rnd e 7))))
+           (bytes (fxand (fx* frames 4) (u32-max))))
+      (render-case e count n frames bytes)
+      (accept-case e (fx= (fxmod i 5) 0) frames bytes)
+      (commit-case e count n)))))
+
+;; A stamped node is zero except for its header, and only its predecessor links to it.
+(def- events ((e int)) -> i64 (!io !ffi)
+  (upto 0 600 (lambda ((i i64)) -> i64
+    (let* ((bytes (fx* 40 (if (fx< i 8) 2050 66)))
+           (index (if (fx< i 8) (at (vec 0 1 2 2048 2048 0 1 2048) i) (rnd e 64)))
+           (kind (at (vec 0 1 2 3 8 9 10 255) (rnd e 8)))
+           (time (if (fx= (fxmod i 7) 0) (i64-min) (- (address e 8) 4611686018427387904)))
+           (node (+ e (nodes) (fx* index 40))) (ref-node (+ e (want) (fx* index 40))))
+      (ffi-memset (+ e (nodes)) 165 bytes) (ffi-memset (+ e (want)) 165 bytes)
+      (ffi-memset ref-node 0 40) (ffi-write-i64 ref-node 8 time) (ffi-write-u8 ref-node 16 kind)
+      (if (fx> index 0) (ffi-write-ptr (- ref-node 40) 0 node))
+      (check e "event head" 1
+        (and (= (event-head (+ e (nodes)) bytes index node time kind) (cond ((or (fx= kind 1) (fx= kind 2)) 1) ((fx= kind 8) 2) (t 0)))
+             (alike (+ e (nodes)) (+ e (want)) bytes)))))))
+
+;; A trapped guard reports the mismatch with an async-signal-safe write.
+(def- fault ((message str) (size i64)) -> i64 !ffi
+  (leave (if (= (write-fd 1 message size) size) 42 1))
+  0)
+
+;; Report a fault while testing the null guard.
+(def- null-fault ((sig i64)) -> i64 !ffi (fault "MISMATCH MIDI null target guard (fault)\n" 40))
+;; Report a fault while testing the length guard.
+(def- length-fault ((sig i64)) -> i64 !ffi (fault "MISMATCH MIDI length guard (fault)\n" 35))
+;; Report a fault while testing the cable guard.
+(def- cable-fault ((sig i64)) -> i64 !ffi (fault "MISMATCH MIDI cable guard (fault)\n" 34))
+
+;; Handle SIGILL, SIGTRAP, SIGBUS (7 on Linux, 10 on macOS) and SIGSEGV. A null handler restores the default.
+(def- on-fault ((handler int)) -> i64 !ffi
+  (each (list 4 5 7 10 11) (lambda ((sig i64)) -> i64
+    (if (= (on-signal sig handler) -1) (error "AUv3 oracle signal setup failed") 0))))
+
+;; Guard-fill one actual and one expected event, and require a refusal to leave them alike.
+(def- reset ((e int)) -> i64 !ffi (ffi-memset (+ e (nodes)) 165 40) (ffi-memset (+ e (want)) 165 40) 0)
+(def- refused ((e int) (what str) (rc i64)) -> i64 (!io !ffi)
+  (check e what 1 (and (= rc -50) (alike (+ e (nodes)) (+ e (want)) 40))))
+
+;; Payload writes over one event, with every untouched byte compared, then each refusal.
+(def- payloads ((e int)) -> i64 (!io !ffi)
+  (let ((out (+ e (nodes))) (ref-out (+ e (want))) (data (+ e (midi))))
+    (each (list 0 (u32-max) 4294967296 (i64-min) -1) (lambda ((address int)) -> i64
+      (each (list 0 2147483648 1065353216 2139095040 2143363909) (lambda ((bits i64)) -> i64
+        (reset e) (ffi-write-i64 ref-out 24 address) (ffi-write-i32 ref-out 32 bits)
+        (check e "parameter payload" 1
+          (and (= (event-param out 40 address (f32-bits->f64 bits)) 0) (alike out ref-out 40)))))))
+    (ffi-write-i32 data 0 4286526352) ; 0x90 0x33 0x7f 0xff
+    (each (list 0 1 2 3 4 65535) (lambda ((length i64)) -> i64
+      (each (list 0 255) (lambda ((cable i64)) -> i64
+        (reset e) (ffi-write-u8 ref-out 17 cable) (ffi-write-u16 ref-out 18 length)
+        (ffi-memcpy (+ ref-out 36) data (if (fx> length 3) 3 length))
+        (check e "MIDI payload" 1
+          (and (= (event-midi out 40 (if (fx= length 0) 0 data) length cable) 0) (alike out ref-out 40)))))))
+    (reset e)
+    (refused e "payload span guard" (event-param 0 40 0 0.0))
+    (refused e "payload span guard" (event-param out 39 0 0.0))
+    (refused e "payload span guard" (event-midi out 39 data 3 1))
+    (refused e "payload span guard" (event-midi out 40 0 1 1))
+    (on-fault (ffi-callback null-fault ((sig i32)) -> void))
+    (refused e "MIDI null target guard" (event-midi 0 40 data 3 1))
+    (on-fault (ffi-callback length-fault ((sig i32)) -> void))
+    (refused e "MIDI length guard" (event-midi out 40 data 65536 1))
+    (on-fault (ffi-callback cable-fault ((sig i32)) -> void))
+    (refused e "MIDI cable guard" (event-midi out 40 data 3 256))
+    (on-fault 0)))
+
+;; A refused span returns this status, publishes a zero count at `count-at`, and writes no descriptor.
+(def- closed ((e int) (rc i64) (expect i64) (count-at i64)) -> i64 (!io !ffi)
+  (check e "span guard" 1 (and (= rc expect) (alike (+ e (dst)) (+ e (ref)) 1088)
+                               (or (fx= count-at 0) (fx= (ffi-read-u32 e count-at) 0))))
+  (fresh e))
+
+;; Short and null spans fail closed without touching the destination.
+(def- guards ((e int)) -> i64 (!io !ffi)
+  (let ((d (+ e (dst))) (s (+ e (src))) (p (+ e (ptrs))) (n (+ e (nodes))))
+    (fresh e) (fill e s 32)
+    (closed e (render-plan d 511 s 512 32 d 0 p 256 0 128 4096 (+ e 8) 0) 1 8)
+    (closed e (render-plan d 512 0 512 32 d 0 p 256 0 128 4096 (+ e 8) 0) 1 8)
+    (closed e (render-plan d 0 s 0 0 d 512 p 255 32 128 4096 0 (+ e 12)) 1 12)
+    (closed e (accept-pull d 512 s 511 0 16 32 32 128) -50 0)
+    (closed e (commit-output d 511 s 512 32 0) -50 0)
+    (closed e (commit-output 0 512 s 512 32 0) -50 0)
+    (ffi-memset n 165 160) (ffi-memset (+ e (want)) 165 160)
+    (check e "event guard" 1
+      (and (= (event-head n 160 4 n 1 1) -1) (= (event-head n 160 -1 n 1 1) -1) (= (event-head 0 4096 0 n 1 1) -1)
+           (= (event-head n 81960 2049 n 1 1) -1) (alike n (+ e (want)) 160)))))
+
+;; Run every group, and print the count of cases that matched.
+(def main () -> i64 (!io !ffi)
+  (with-scratch (e (alloc 1 (env-bytes))) release 1
+    (ffi-write-i32 e 0 20261228)
+    (scalars e) (buffers e) (events e) (payloads e) (guards e)
+    (print (cat (str (ffi-read-u32 e 4)) " parity cases"))
+    0))
