@@ -1,0 +1,122 @@
+;;; GIF byte builders, header and extension fixtures and shared probes for the checked GIF suite.
+
+(module gif_checked_mods.fixtures
+  (export u8-from-str u8-slice-to-str u8-eq? all-i64-neg1? u8-of u8-concat mk-hdr mk-img-desc mk-lzw mk-gce mk-app-ext
+          mk-plain-ext mk-comment-ext val-def check-magic-flips)
+  (import gif_checked :as gif)
+
+  ;; Copy ASCII string `s` into `!u8-vec` starting at index `i`.
+  (def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+  ;; Convert string `s` into a `u8-vec`.
+  (def u8-from-str ((s str)) -> u8-vec
+    (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+  ;; Copy `buf[pos..pos+n)` into `!strbuf` for `lib/image_mods/gif.aln` decoding.
+  (def- u8-slice-to-str-loop ((sb !strbuf) (buf u8-vec) (i i64) (end i64)) -> !strbuf
+    (if (fx>= i end)
+      sb
+      (u8-slice-to-str-loop (strbuf-push-byte! sb (u8-vec-ref buf i)) buf (fx+ i 1) end)))
+
+  ;; Convert `buf[pos..pos+n)` into a binary `str`.
+  (def u8-slice-to-str ((buf u8-vec) (pos i64) (n i64)) -> str
+    (strbuf-to-str (u8-slice-to-str-loop (strbuf-new n) buf pos (fx+ pos n))))
+
+  ;; Compare two `u8-vec`s byte-for-byte over `[i..n)`.
+  (def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+      (t (u8-eq-loop a b (fx+ i 1) n))))
+
+  ;; True iff `a` and `b` have identical length and bytes.
+  (def u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+    (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+  ;; True iff all `n` slots of `v` equal `-1`.
+  (def all-i64-neg1? ((v i64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (i64-vec-ref v i) -1)) nil)
+      (t (all-i64-neg1? v (fx+ i 1) n))))
+
+  ;; Copy `src[0..n)` into `dst[dp..dp+n)`.
+  (def- copy-bytes ((dst !u8-vec) (dp i64) (src u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      dst
+      (copy-bytes (u8-vec-set dst (fx+ dp i) (u8-vec-ref src i)) dp src (fx+ i 1) n)))
+
+  ;; Clone a `u8-vec` into a mutable `!u8-vec`.
+  (def- clone-u8 ((src u8-vec)) -> !u8-vec
+    (copy-bytes (u8-vec-make (u8-vec-len src) 0) 0 src 0 (u8-vec-len src)))
+
+  ;; Build a `u8-vec` from a list of byte values.
+  (def- u8-list-loop ((out !u8-vec) (i i64) (xs (list i64))) -> !u8-vec
+    (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (fx+ i 1) (cdr xs))))
+
+  (def u8-of ((xs (list i64))) -> u8-vec
+    (u8-list-loop (u8-vec-make (length xs) 0) 0 xs))
+
+  ;; Concatenate a list of `u8-vec` chunks into one `u8-vec`.
+  (def- concat-len ((parts (list u8-vec)) (acc i64)) -> i64
+    (if (null parts) acc (concat-len (cdr parts) (fx+ acc (u8-vec-len (car parts))))))
+
+  (def- concat-loop ((out !u8-vec) (p i64) (parts (list u8-vec))) -> !u8-vec
+    (if (null parts)
+      out
+      (let* ((c (car parts))
+             (n (u8-vec-len c)))
+        (concat-loop (copy-bytes out p c 0 n) (fx+ p n) (cdr parts)))))
+
+  (def u8-concat ((parts (list u8-vec))) -> u8-vec
+    (concat-loop (u8-vec-make (concat-len parts 0) 0) 0 parts))
+
+  ;; Build a 13-byte GIF header + LSD (`ver` = 87 or 89).
+  (def mk-hdr ((ver i64) (sw i64) (sh i64) (packed i64) (bg i64)) -> u8-vec
+    (u8-of (list 71 73 70 56 (if (fx= ver 87) 55 57) 97
+                 (fxand sw 255) (fxand (fxshr sw 8) 255)
+                 (fxand sh 255) (fxand (fxshr sh 8) 255)
+                 packed bg 0)))
+
+  ;; Build a 10-byte Image Descriptor (`0x2C`).
+  (def mk-img-desc ((left i64) (top i64) (w i64) (h i64) (packed i64)) -> u8-vec
+    (u8-of (list 44
+                 (fxand left 255) (fxand (fxshr left 8) 255)
+                 (fxand top 255) (fxand (fxshr top 8) 255)
+                 (fxand w 255) (fxand (fxshr w 8) 255)
+                 (fxand h 255) (fxand (fxshr h 8) 255)
+                 packed)))
+
+  ;; Minimal valid LZW block with `min_code_size = mcs` and 2-byte payload `[68, 1]`.
+  (def mk-lzw ((mcs i64)) -> u8-vec
+    (u8-of (list mcs 2 68 1 0)))
+
+  ;; Standard 8-byte Graphic Control Extension (`0x21 0xF9 0x04 ... 0x00`).
+  (def mk-gce () -> u8-vec
+    (u8-of (list 33 249 4 0 10 0 0 0)))
+
+  ;; Standard Netscape 2.0 Application Extension (`0x21 0xFF 0x0B NETSCAPE2.0 0x03 0x01 0x00 0x00 0x00`).
+  (def mk-app-ext () -> u8-vec
+    (u8-of (list 33 255 11 78 69 84 83 67 65 80 69 50 46 48 3 1 0 0 0)))
+
+  ;; Standard Plain Text Extension (`0x21 0x01 0x0C <12B> 0x02 'H' 'i' 0x00`).
+  (def mk-plain-ext () -> u8-vec
+    (u8-of (list 33 1 12 0 0 0 0 8 0 8 0 8 8 0 1 2 72 105 0)))
+
+  ;; Standard Comment Extension (`0x21 0xFE 0x02 'O' 'K' 0x00`).
+  (def mk-comment-ext () -> u8-vec
+    (u8-of (list 33 254 2 79 75 0)))
+
+  ;; Default permissive validation helper over full buffer `buf`.
+  (def val-def ((buf u8-vec) (flags i64)) -> i64
+    (gif/gif-validate buf 0 (u8-vec-len buf) flags 16384 268435456 1024 268435456 16777216 4096))
+
+  ;; Verify flipping any of the 6 magic bytes returns `-2`.
+  (def check-magic-flips ((base u8-vec) (i i64)) -> bool
+    (if (fx>= i 6)
+      t
+      (let* (((mut !u8-vec) (clone-u8 base))
+             ((bad !u8-vec) (u8-vec-set mut i (fxxor (u8-vec-ref mut i) 1))))
+        (and (fx= (val-def bad 0) -2)
+             (check-magic-flips base (fx+ i 1)))))))

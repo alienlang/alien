@@ -1,0 +1,112 @@
+;;; Adversarial scaled-decode regressions, subsampled and CMYK cases and sampling labels.
+
+(module jpeg_thumb.scaled_mods.regressions
+  (export test-adversarial-regressions test-subsampled-422-440-411-and-cmyk test-relative-sampling-labels)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb_geom :as jtg)
+  (import media_tile :as mt)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-err check-err-sub check-frame-dims rep-byte rep-str bytes-of jpg-seg jpg-sof jpg-sos jpg-dri jpg-std-tables))
+  (import jpeg_thumb.fixtures :only (check-all! check-errs! run-cases! jpg-stream build-custom-sof-jpeg build-444-scans-jpeg))
+  ;; Verifies 61-bit fixnum wraparound clamp on extreme DC (+-10^14) + AC=1 in idct-2x2-i32! or idct-4x4-i32!.
+  (def- check-idct-clamp ((is4x4 bool) (dc i64) (exp i64) (msg str)) -> i64 (!io)
+    (let* (((s !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 208 0) 12 1) 16 dc) 17 1))
+           (out (if is4x4
+                  (jth/idct-4x4-i32! s (i32-vec-make 16 0) 0 0 2)
+                  (jth/idct-2x2-i32! s (i32-vec-make 8 0) 0 0 2))))
+      (check (fx= (fxand (i32-vec-ref out 0) 255) exp) msg)))
+
+  ;; Adversarial regressions: multi-scan/reordered-SOS thumbnails, dup SOI, mismatched RST, TEM work DoS, and 61-bit IDCT DC clamp.
+  (def test-adversarial-regressions () -> i64 (!io)
+    (let* ((lim (mt/tile-default-limits))
+           (ilim (img/image-default-limits))
+           (jms (build-444-scans-jpeg 16 16 '(2 1 0 2 0 0 63 0) 1 '(1 3 0 0 63 0)))
+           (jre (build-444-scans-jpeg 16 16 '(3 3 0 2 0 1 0 0 63 0) 2 nil))
+           (j2s (build-444-scans-jpeg 16 16 '(3 1 0 2 0 3 0 0 63 0) 2 '(1 1 0 0 63 0)))
+           ;; Duplicate SOI in header and after scan must be rejected consistently with full jpeg-decode.
+           (tbls (jpg-std-tables t))
+           (sof (jpg-sof 192 16 16 '(1 1 17 0)))
+           (sos (jpg-sos '(1 1 0 0 63 0)))
+           (ent (rep-byte 4 0))
+           (dup-hdr (jpg-stream (bytes-of '(255 216 0 2)) tbls sof sos ent))
+           (dup-tail (jpg-stream tbls sof sos ent (bytes-of '(255 216 0 2))))
+           (bad-rst (jpg-stream tbls (jpg-dri 1) sof sos (bytes-of '(0 255 213 0 255 213 0 255 213 0))))
+           (tem-storm (jpg-stream (rep-str (bytes-of '(255 1)) 2000 (strbuf-new 4000))))
+           (lim-w100 (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 100 nil))
+           ;; Truncated 8192x8192 baseline 4:4:4 JPEG pre-alloc bomb must reject before allocating 54+ MiB scaled planes,
+           ;; and exported geometry/IDCT helpers must reject div0 / short-vector OOB cleanly.
+           (bomb8k (jpg-stream (jpg-sof 192 8192 8192 '(3 1 17 0 2 17 0 3 17 0)) tbls (jpg-sos '(3 1 0 2 0 3 0 0 63 0))))
+           (empty-v (i64-vec-make 0 0)))
+      (run-cases! check-frame-dims
+        ((unwrap-ok (mt/media-decode-thumbnail jms 8 8 t lim) "multiscan 0 1; 2; thumb 8x8") 8 8 "multiscan thumb 8x8")
+        ((unwrap-ok (mt/media-decode-thumbnail jre 8 8 t lim) "reordered SOS thumb 8x8") 8 8 "reordered SOS thumb 8x8")
+        ((unwrap-ok (mt/media-decode-thumbnail j2s 8 8 t lim) "two-SOS std fallback thumb 8x8") 8 8 "two-SOS fallback thumb 8x8"))
+      (check-errs!
+        ((jpg/jpeg-probe-sof-layout dup-hdr 4096 4096) "dup SOI in header rejected")
+        ((jth/jpeg-decode-scaled dup-tail 2 ilim) "dup SOI after scan rejected")
+        ((jth/jpeg-decode-scaled bad-rst 2 ilim) "mismatched RST5 rejected in scaled decode")
+        ((jth/jpeg-decode-scaled bomb8k 2 ilim) "8192x8192 truncated baseline scaled pre-alloc bomb rejected"))
+      (check-err-sub (mt/media-decode-thumbnail tem-storm 8 8 t lim-w100) "work budget"
+                     "TEM storm fails with work budget exceeded")
+      (run-cases! check-idct-clamp
+        (nil 100000000000000 255 "idct-2x2 +1e14 clamps to 255")
+        (nil -100000000000000 0 "idct-2x2 -1e14 clamps to 0")
+        (t 100000000000000 255 "idct-4x4 +1e14 clamps to 255")
+        (t -100000000000000 0 "idct-4x4 -1e14 clamps to 0"))
+      (check-all!
+        ((fx= (jth/comp-scaled-div 1 0 2) 1) "comp-scaled-div hi=0 safe")
+        ((fx= (jth/comp-scaled-div 1 2 2) 1) "comp-scaled-div max-h<hi safe")
+        ((fx= (jth/scaled-stride4 10 0) 1) "scaled-stride4 cscale=0 safe")
+        ((not (jtg/jpeg-scaled-color-layout? empty-v empty-v)) "jpeg-scaled-color-layout? short vec safe")
+        ((fx= (jth/scaled-planes-bytes 3 empty-v empty-v empty-v 1 2) 0) "scaled-planes-bytes short vec safe")
+        ((fx= (len (jth/build-scaled-geom 16 16 3 empty-v empty-v empty-v 1 1 2)) 20) "build-scaled-geom short vec safe")))
+    0)
+
+  ;; Tests Gap #1A (4:2:2, 4:4:0, 4:1:1 native scaled decode) and Gap #1B (scaled CMYK inversion iff APP14 Adobe present).
+  (def test-subsampled-422-440-411-and-cmyk () -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (d440 (unwrap-ok (jth/jpeg-decode-scaled (build-custom-sof-jpeg 192 32 24 3 1 2 1 1 1 1) 4 lim) "440 s4"))
+           (d411 (unwrap-ok (jth/jpeg-decode-scaled (build-custom-sof-jpeg 192 32 24 3 4 1 1 1 1 1) 4 lim) "411 s4"))
+           (cp (build-custom-sof-jpeg 192 16 16 4 1 1 1 1 1 1))
+           (ca (cat (sub cp 0 2) (jpg-seg 238 (cat "Adobe" (bytes-of '(0 100 0 0 0 0 0)))) (sub cp 2 (len cp))))
+           (ip (unwrap-ok (jth/jpeg-decode-scaled cp 4 lim) "cmyk plain s4"))
+           (ia (unwrap-ok (jth/jpeg-decode-scaled ca 4 lim) "cmyk adobe s4")))
+      (check-all!
+        ((and (fx= (img/image-width d440) 8) (fx= (img/image-height d440) 6)
+              (fx= (img/image-width d411) 8) (fx= (img/image-height d411) 6)) "440/411 native 8x6")
+        ((and (fx= (img/image-channels ip) 4) (fx= (img/image-byte-at ia 0) (fx- 255 (img/image-byte-at ip 0)))
+              (fx= (img/image-byte-at ia 3) (fx- 255 (img/image-byte-at ip 3)))) "scaled CMYK APP14 inv")))
+    0)
+
+  ;; Checks subsampling reporting uses luma-to-chroma ratios, since T.81 factors are relative and ffmpeg writes 4:2:2 as 2x2/1x2.
+  (def test-relative-sampling-labels () -> i64 (!io)
+    (let* ((sub422 (jpg/jpegdecoded-subsampling
+                     (unwrap-ok (jpg/jpeg-decode (build-custom-sof-jpeg 192 32 24 3 2 2 1 2 1 2)) "422 2x2/1x2 decode")))
+           (sub440 (jpg/jpegdecoded-subsampling
+                     (unwrap-ok (jpg/jpeg-decode (build-custom-sof-jpeg 192 32 24 3 2 2 2 1 2 1)) "440 2x2/2x1 decode")))
+           (sub444 (jpg/jpegdecoded-subsampling
+                     (unwrap-ok (jpg/jpeg-decode (build-custom-sof-jpeg 192 32 24 3 1 2 1 2 1 2)) "444 1x2 decode")))
+           (sub411 (jpg/jpegdecoded-subsampling
+                     (unwrap-ok (jpg/jpeg-decode (build-custom-sof-jpeg 192 32 24 3 4 1 1 1 1 1)) "411 decode")))
+           (sub3x1 (jpg/jpegdecoded-subsampling
+                     (unwrap-ok (jpg/jpeg-decode (build-custom-sof-jpeg 192 32 24 3 3 1 1 1 1 1)) "3x1 decode")))
+           (sub-mixed (jpg/jpegdecoded-subsampling
+                        (unwrap-ok (jpg/jpeg-decode (build-custom-sof-jpeg 192 32 24 3 2 1 1 1 2 1)) "mixed chroma decode")))
+           (sub-mixed-v (jpg/jpegdecoded-subsampling
+                          (unwrap-ok (jpg/jpeg-decode (build-custom-sof-jpeg 192 32 24 3 1 2 1 1 1 2)) "mixed chroma rows decode")))
+           (sub3x2 (jpg/jpegdecoded-subsampling
+                     (unwrap-ok (jpg/jpeg-decode (build-custom-sof-jpeg 192 32 24 3 3 1 2 1 2 1)) "3x1/2x1 decode")))
+           (hdr2x3 (car (unwrap-ok (jpg/jpeg-parse-header (build-custom-sof-jpeg 192 32 24 3 1 3 1 2 1 2) 4096 4096 67108864 1000000)
+                          "1x3/1x2 header"))))
+      (check-all!
+        ((eq sub422 's422) "2x2/1x2 reports s422")
+        ((eq sub440 's440) "2x2/2x1 reports s440")
+        ((eq sub444 's444) "1x2 everywhere reports s444")
+        ((eq sub411 's411) "4x1/1x1 still reports s411")
+        ((eq sub3x1 'other) "3x1/1x1 still reports other")
+        ((eq sub-mixed 'other) "unequal chroma factors still report other")
+        ((eq sub-mixed-v 'other) "unequal vertical chroma factors report other")
+        ((eq sub3x2 'other) "3x1/2x1 does not divide evenly and reports other")
+        ((eq (jpg/classify-subsampling hdr2x3) 'other) "1x3/1x2 does not divide evenly and reports other")))
+    0))

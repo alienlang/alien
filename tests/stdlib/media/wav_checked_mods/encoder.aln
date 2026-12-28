@@ -1,0 +1,49 @@
+;;; Zero-alloc PCM16 encoder reuse and 0xAA-filled buffer checks for the checked WAV suite.
+
+(module wav_checked_mods.encoder
+  (export spin-zero-alloc test-0xaa-encoder-and-meta-reuse)
+  (import wav_checked :as wav)
+  (import wav_checked_mods.fixtures :only (u8-str val-def))
+
+  ;; Spin zero-alloc encode-into + validate-into for n iterations reusing buf and meta.
+  (def spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      meta
+      (let* (((b1 !u8-vec) (wav/wav-encode-pcm16-into 2 48000 4 src 0 buf 0))
+             ((m1 !i64-vec) (wav/wav-validate-into b1 0 60 0 64 768000 1000 4096 16 meta)))
+        (spin-zero-alloc (fx+ i 1) n src b1 m1))))
+
+  ;; Test 0xAA-filled encoder buffers at wp=0 and non-zero wp=7, all-0x00/0xFF PCM, and meta reuse/clear.
+  (def test-0xaa-encoder-and-meta-reuse () -> bool
+    (let* ((pcm-00 (u8-vec-make 16 0))
+           (pcm-ff (u8-vec-make 16 255))
+           (enc-00 (wav/wav-encode-pcm16-into 2 48000 4 pcm-00 0 (u8-vec-make 60 170) 0))
+           (enc-ff (wav/wav-encode-pcm16-into 2 48000 4 pcm-ff 0 (u8-vec-make 74 170) 7))
+           ((m0 !i64-vec) (wav/wav-validate-into enc-ff 7 67 0 64 768000 1000 4096 16 (wav/wav-meta-new)))
+           (rc0 (wav/wav-meta-rc m0))
+           (tag0 (i64-vec-ref m0 1)) (ch0 (i64-vec-ref m0 2)) (sr0 (i64-vec-ref m0 3))
+           (bps0 (i64-vec-ref m0 4)) (ba0 (i64-vec-ref m0 5)) (doff0 (i64-vec-ref m0 6))
+           (dsz0 (i64-vec-ref m0 7)) (nf0 (i64-vec-ref m0 8)) (cend0 (i64-vec-ref m0 9))
+           ;; Error overwrites all 10 slots of reused meta cleanly
+           ((m1 !i64-vec) (wav/wav-validate-into (u8-str "not-a-wav") 0 9 0 64 768000 1000 4096 16 m0))
+           (rc1 (wav/wav-meta-rc m1)) (s1 (i64-vec-ref m1 1)) (s6 (i64-vec-ref m1 6)) (s9 (i64-vec-ref m1 9))
+           ;; 500-iteration zero-alloc spin into 0xAA-filled buffer
+           ((m2 !i64-vec) (spin-zero-alloc 0 500 pcm-00 (u8-vec-make 60 170) m1))
+           (rc2 (wav/wav-meta-rc m2)))
+      (and
+        ;; enc-00 into 0xAA buffer kills any dropped 0x00 writes
+        (fx= (val-def enc-00 0) 60)
+        (fx= (u8-vec-ref enc-00 17) 0) (fx= (u8-vec-ref enc-00 21) 0)
+        (fx= (u8-vec-ref enc-00 44) 0) (fx= (u8-vec-ref enc-00 59) 0)
+        ;; enc-ff at wp=7 preserves prefix [0..6] and suffix [67..73] 0xAA canaries
+        (fx= (u8-vec-ref enc-ff 0) 170) (fx= (u8-vec-ref enc-ff 6) 170)
+        (fx= (u8-vec-ref enc-ff 67) 170) (fx= (u8-vec-ref enc-ff 73) 170)
+        (fx= (u8-vec-ref enc-ff 51) 255) (fx= (u8-vec-ref enc-ff 66) 255)
+        ;; Exact 10-slot meta verification at non-zero offset wp=7
+        (fx= rc0 67) (fx= tag0 1) (fx= ch0 2) (fx= sr0 48000) (fx= bps0 16)
+        (fx= ba0 4) (fx= doff0 51) (fx= dsz0 16) (fx= nf0 4) (fx= cend0 67)
+        (wav/wav-valid? enc-ff 7 67 0 64 768000 1000 4096 16)
+        ;; Error clears all stale slots
+        (fx= rc1 -2) (fx= s1 -1) (fx= s6 -1) (fx= s9 -1)
+        ;; Zero-alloc spin succeeds
+        (fx= rc2 60)))))

@@ -1,0 +1,34 @@
+;;; Zero-alloc encode and validate reuse plus stale metadata clearing for the checked GIF suite.
+
+(module gif_checked_mods.reuse
+  (export spin-zero-alloc test-meta-reuse)
+  (import gif_checked :as gif)
+  (import gif_checked_mods.fixtures :only (u8-from-str))
+
+  ;; Spin zero-alloc encode-1x1-into + validate-into for `n` iterations reusing `buf` and `meta`.
+  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      meta
+      (let* (((b1 !u8-vec) (gif/gif-encode-1x1-into (fxand i 255) 128 64 buf 0))
+             ((m1 !i64-vec) (gif/gif-validate-into b1 0 35 0 16 256 4 256 64 16 meta)))
+        (spin-zero-alloc (fx+ i 1) n b1 m1))))
+
+  ;; Test meta reuse, stale-slot clearing, and 500-iteration zero-alloc spin.
+  (def test-meta-reuse () -> bool
+    (let* ((ok35 (gif/gif-encode-1x1-into 12 34 56 (u8-vec-make 35 170) 0))
+           ((m0 !i64-vec) (gif/gif-validate-into ok35 0 35 0 16 256 4 256 64 16 (gif/gif-meta-new)))
+           (rc0 (gif/gif-meta-rc m0)) (v0 (i64-vec-ref m0 1)) (w0 (i64-vec-ref m0 2))
+           (h0 (i64-vec-ref m0 3)) (f0 (i64-vec-ref m0 4)) (px0 (i64-vec-ref m0 5))
+           (gct0 (i64-vec-ref m0 6)) (lzw0 (i64-vec-ref m0 7)) (fs0 (i64-vec-ref m0 8)) (ce0 (i64-vec-ref m0 9))
+           ;; Error overwrites all 10 slots cleanly
+           ((m1 !i64-vec) (gif/gif-validate-into (u8-from-str "not-a-gif") 0 9 0 16 256 4 256 64 16 m0))
+           (rc1 (gif/gif-meta-rc m1)) (s1 (i64-vec-ref m1 1)) (s5 (i64-vec-ref m1 5)) (s9 (i64-vec-ref m1 9))
+           ;; 500-iteration zero-alloc spin
+           ((m2 !i64-vec) (spin-zero-alloc 0 500 (u8-vec-make 35 170) m1))
+           (rc2 (gif/gif-meta-rc m2)))
+      (and (fx= rc0 35) (fx= v0 89) (fx= w0 1) (fx= h0 1) (fx= f0 1)
+           (fx= px0 1) (fx= gct0 2) (fx= lzw0 2) (fx= fs0 1) (fx= ce0 35)
+           (fx= rc1 -2) (fx= s1 -1) (fx= s5 -1) (fx= s9 -1)
+           (fx= rc2 35)
+           (gif/gif-valid? ok35 0 35 0 16 256 4 256 64 16)
+           (not (gif/gif-valid? (u8-from-str "bad") 0 3 0 16 256 4 256 64 16))))))
