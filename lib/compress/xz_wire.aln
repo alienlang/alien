@@ -174,19 +174,24 @@
   ;; Returns the Check ID of the 12-byte stream header at p, or -1 for a bad magic (FD "7zXZ" 00), -2 for unsupported flags
   ;; or Check, and -3 for a CRC mismatch.
   (def stream-check ((s str) (p i64)) -> i64
-    (cond ((or (fx> (fx+ p 12) (len s)) (not (fx= (bytes-u32-at s p) 1484404733)) (not (fx= (bytes-u16-at s (fx+ p 4)) 90))) -1)
+    (cond ((or (fx< p 0) (fx> p (fx- (len s) 12)) (not (fx= (bytes-u32-at s p) 1484404733))
+               (not (fx= (bytes-u16-at s (fx+ p 4)) 90))) -1)
           ((or (not (fx= (byte s (fx+ p 6)) 0)) (fx< (check-length (byte s (fx+ p 7))) 0)) -2)
           ((not (sealed? s (fx+ p 6) (fx+ p 12))) -3)
           (t (byte s (fx+ p 7)))))
 
   ;; Verifies the footer at p for the index at i: its CRC, backward size, header flags and closing "YZ".
   (def footer? ((s str) (i i64) (p i64) (check i64)) -> bool
-    (and (fx<= (fx+ p 12) (len s))
+    (and (fx>= p 0) (fx<= p (fx- (len s) 12))
          (fx= (bytes-u32-at s p) (crc32-range s (fx+ p 4) (fx+ p 10)))
          (fx= (bytes-u32-at s (fx+ p 4)) (fx- (fxshr (fx- p i) 2) 1))
          (fx= (bytes-u32-at s (fx+ p 8)) (fxor 1515782144 (fxshl check 8)))))
 
   ;; Skips four-byte zero words of stream padding from p, forwards (step 4) or backwards (step -4).
   (def skip-padding ((s str) (p i64) (step i64)) -> i64
-    (let ((w (if (fx< step 0) (fx- p 4) p)))
-      (if (and (fx>= w 0) (fx<= (fx+ w 4) (len s)) (fx= (bytes-u32-at s w) 0)) (skip-padding s (fx+ p step) step) p))))
+    (let* ((w (if (fx< step 0) (fx- p 4) p)) (q (if (fx< step 0) (fx- w 4) w)) (n (len s)))
+      (cond ((and (fx>= q 0) (fx<= q (fx- n 8)) (u64= (bytes-u64-at s q) 0))
+             (skip-padding s (fx+ p (fx+ step step)) step))
+            ((and (fx>= w 0) (fx<= w (fx- n 4)) (fx= (bytes-u32-at s w) 0))
+             (skip-padding s (fx+ p step) step))
+            (t p)))))

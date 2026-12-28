@@ -104,7 +104,8 @@
       (let ((v (u8-vec-ref ring from)) (q (fx+ j 1)) (r (fx+ from 1)))
         (copy-match-wrap (if (fx= q size) 0 q) (if (fx= r size) 0 r) (fx- left 1) size (u8-vec-set ring j v)))))
 
-  ;; @opt-hot Doubles an overlapping non-wrapping ring match using AVX2 u8-vec-copy once the initial d-byte seed is placed.
+  ;; @opt-hot Doubles an overlapping non-wrapping ring match with bulk copies once the initial d-byte seed is placed.
+  ;; Even a short seed reaches word width in a few iterations. Each copy reads only bytes already emitted.
   (def- copy-overlap-avx ((ring !u8-vec) (base i64) (done i64) (k i64)) -> !u8-vec
     (if (fx>= done k) ring
       (let ((chunk (b/min-size done (fx- k done))))
@@ -118,7 +119,7 @@
          (copy-match-wrap rpos from k size ring))
         ((fx< from rpos)
          (cond ((and (fx>= d k) (fx>= k 16)) (u8-vec-copy ring rpos ring from k))
-               ((and (fx< d k) (fx>= d 32) (fx>= k 96))
+               ((and (fx< d k) (fx>= d 2) (fx>= k 96))
                 (copy-overlap-avx (u8-vec-copy ring rpos ring from d) rpos d k))
                ((fx>= d 7) (copy-fwd-u56 ring from rpos k))
                ((fx>= d 4) (copy-fwd-u32 ring from rpos k))
@@ -426,7 +427,7 @@
     (let ((from (fx- rpos d)))
       (if (fx>= from 0)
         (cond ((and (fx>= d k) (fx>= k 15)) (u8-vec-copy ring rpos ring from k))
-              ((and (fx< d k) (fx>= d 32) (fx>= k 96))
+              ((and (fx< d k) (fx>= d 2) (fx>= k 96))
                (copy-overlap-avx (u8-vec-copy ring rpos ring from d) rpos d k))
               ((fx= d 1) (u8-vec-fill ring rpos k (u8-vec-ref ring from)))
               ((fx>= d 7) (copy-fwd-u56 ring from rpos k))
