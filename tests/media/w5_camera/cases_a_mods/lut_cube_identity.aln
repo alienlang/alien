@@ -1,0 +1,39 @@
+;;; tests/media/w5_camera/cases_a_mods/lut_cube_identity.aln -- 3D LUT identity ramp sweep helpers.
+
+(module w5_camera.cases_a_mods.lut_cube_identity
+  (import result :as res)
+  (import media_lut :as mlut)
+  (export check-lut-id-range)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. 3D LUT identity N=2..65, exact .cube 44-slot decimal ties & straddles
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verifies identity LUT exactness on all 256 values (0..255) for grid size n.
+  (def- check-lut-id-n ((n i64)) -> bool
+    (match (mlut/lut-identity n)
+      ((res/Err _) nil)
+      ((res/Ok lut)
+       (let* ((buf (build-ramp-256 (u8-vec-make 1024 0) 0))
+              (out (mlut/lut-apply-buf! lut (u8-vec-copy-str (u8-vec-make 1024 0) 0 (bytes-from-tvec buf 0 1024))
+                                        0 1024 256 1 4)))
+         (equal (bytes-from-tvec buf 0 1024) (bytes-from-tvec out 0 1024))))))
+
+  ;; Fills 256 RGBA ramp pixels (i, 255-i, (i*37)&255, 255).
+  (def- build-ramp-256 ((v !u8-vec) (i i64)) -> u8-vec
+    (if (fx>= i 256)
+      v
+      (let* ((o (fxshl i 2))
+             ((v0 !u8-vec) (u8-vec-set v o i))
+             ((v1 !u8-vec) (u8-vec-set v0 (fx+ o 1) (fx- 255 i)))
+             ((v2 !u8-vec) (u8-vec-set v1 (fx+ o 2) (fxand (fx* i 37) 255)))
+             ((v3 !u8-vec) (u8-vec-set v2 (fx+ o 3) 255)))
+        (build-ramp-256 v3 (fx+ i 1)))))
+
+  ;; Checks lut-identity for every N in lo..hi.
+  (def check-lut-id-range ((lo i64) (hi i64)) -> bool
+    (cond
+      ((fx> lo hi) t)
+      ((check-lut-id-n lo) (check-lut-id-range (fx+ lo 1) hi))
+      (t nil)))
+)
