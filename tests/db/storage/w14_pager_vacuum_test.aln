@@ -641,12 +641,18 @@
          (_cl (pg/pager-close s1)))
     (chk "cyclic-internal-tree-fails-closed-PV-ERR-READ" (and (fx= found 0) (fx= val (pv/PV-ERR-READ))))))
 
+;; Callers read these codes from the state vector, so each keeps its number.
+(def- err-codes-case () -> bool !io
+  (chk "vacuum error codes are 1..5"
+    (equal (list (pv/PV-ERR-READ) (pv/PV-ERR-COUNT) (pv/PV-ERR-WRITE) (pv/PV-ERR-SWAP) (pv/PV-ERR-INJECT))
+           (list 1 2 3 4 5))))
+
 ;; Every case of the test (the parent process).
 (def- run-all () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((dir (scratch "/tmp/aliendb_w14v.XXXXXXXX"))
          (ok (if (fx= (len dir) 0)
                (chk "mktemp" nil)
-               (let* ((a (and (codec-case) (main-case dir)))
+               (let* ((a (and (err-codes-case) (codec-case) (main-case dir)))
                       (b (and (overflow-case dir) (heap-case dir)))
                       (c (and (pager-case dir nil) (pager-case dir t)))
                       (d (inject-case dir))

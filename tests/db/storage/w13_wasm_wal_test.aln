@@ -189,8 +189,11 @@
              (bad? s (cat b (seal (cat (bytes-u32 21) (bytes-u32 1) (bytes-u64 1)))))
              (bad? s (cat b (seal (cat (bytes-u32 0) (bytes-u32 2) (bytes-u64 1)))))
              (bad? s (cat b (seal (cat (bytes-u32 3) (bytes-u32 3) (bytes-u64 1)))))
+             ;; Operation 4 does not exist: its header alone is refused, not taken for a torn tail.
+             (bad? s (cat b (seal (cat (bytes-u32 0) (bytes-u32 4) (bytes-u64 1)))))
              (equal (sub b 0 36) (bytes (w/wasm-wal-encode-header 42 5 0 8)))
              (r/err-p (w/wasm-wal-encode-header 42 5 0 7))
+             (r/ok-p (w/wasm-wal-encode-header 4294967295 5 0 8)) (r/err-p (w/wasm-wal-encode-header 4294967296 5 0 8))
              (bad? s (cat b (seal (cat (bytes-u32 0) (bytes-u32 1) (bytes-u64 1152921504606846976)))))
              (bad? s (cat (seal (cat "ADBW" (bytes-u32 2) (bytes-u32 42)
                                     (bytes-u64 1152921504606846976) (bytes-u64 0) (bytes-u32 8)))

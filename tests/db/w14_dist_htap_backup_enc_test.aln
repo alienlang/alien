@@ -673,6 +673,46 @@
     (check (and (r/err-p res) (equal (r/err-err res) "backup_enc: string exceeds section boundary"))
            "backup-enc-snap-restore rejects schema string crossing tbls-end into wal-tail")))
 
+;; Whether three shards with these six bounds open, when shard 0 has a row at its last key and shard 1 one at its first.
+(def- three-shards-open? ((b (vec i64))) -> bool
+  (let* ((sc (orders-schema))
+         (snap (lambda ((sid i64) (pk i64)) -> st/DbSnap
+                 (db-ok (st/db-snap-put
+                          (db-ok (st/db-create-table (st/db-empty-snap (cat "w14-edge-000000" (str sid))) sc))
+                          1 (order-row pk "us-east" 0 (dt/DbInt 1) 1.0)))))
+         (snaps (put (put (put (map) 0 (snap 0 (at b 1))) 1 (snap 1 (at b 2))) 2 (snap 2 (at b 4)))))
+    (r/ok-p (dht/dist-htap-open (list (dht/make-shardrange 0 (at b 0) (at b 1))
+                                      (dht/make-shardrange 1 (at b 2) (at b 3))
+                                      (dht/make-shardrange 2 (at b 4) (at b 5))) snaps sc 8))))
+
+;; Rows at the edges of a range belong to it; ranges that share one key, or lie inside an earlier one, are refused.
+(def- test-shard-range-edges () -> bool
+  (and (check (three-shards-open? (vec 0 5 6 9 10 12)) "adjacent ranges with rows at their edges must open")
+       (check (not (three-shards-open? (vec 0 5 5 9 20 30))) "a shared last key must be rejected")
+       (check (not (three-shards-open? (vec 5 9 0 5 20 30))) "a shared first key must be rejected")
+       (check (not (three-shards-open? (vec 0 5 10 19 3 4))) "a range inside the first of two must be rejected")
+       (check (not (three-shards-open? (vec 0 5 6 9 3 4))) "a range inside an earlier one must be rejected")))
+
+;; The largest table id and chunk size are accepted, one more is refused, and the default chunk is 64 KiB.
+(def- test-backup-limits () -> bool
+  (let* ((key "abcdef0123456789abcdef0123456789") (salt "limit-salt-0001!")
+         (export (lambda ((tid i64)) -> (r/Result str str)
+                   (benc/backup-enc-snap-export
+                     (db-ok (st/db-create-table (st/db-empty-snap "w14-limit-snap1!")
+                              (dt/make-tableschema tid "t" 1 "id" (list (dt/make-coldef "id" 'i64 nil "")) nil 'full)))
+                     "" key salt 1)))
+         (last-id (export 4294967295))
+         (_ok (check (r/ok-p last-id) "table id 2^32 - 1 must be accepted"))
+         (top (str-ok last-id))
+         (restored (at (str-ok (benc/backup-enc-snap-restore top key 1)) 0))
+         (sealed (lambda ((csize i64)) -> bool (r/ok-p (benc/backup-enc-seal-opts "x" key salt 1 0 csize)))))
+    (and (check (equal (map-keys (st/dbsnap-tables restored)) (list 4294967295))
+                "table id 2^32 - 1 must survive a backup")
+         (check (r/err-p (export 4294967296)) "table id 2^32 must be refused")
+         (check (and (sealed 16777216) (not (sealed 16777217))) "chunks of 16 MiB are the limit")
+         (check (fx= (benc/backupheader-chunk-size (str-ok (benc/backup-enc-parse-header top))) 65536)
+                "the default chunk is 64 KiB"))))
+
 ;; Run all Wave 14-4 multi-shard HTAP and encrypted backup tests.
 (def main () -> i64 !io
   (let ((_1 (test-4shard-out-of-order))
@@ -686,6 +726,8 @@
         (_9 (test-backup-hostile-header-fixnum-guard))
         (_10 (test-backup-snap-and-wal-restore))
         (_11 (test-backup-schema-section-boundary))
+        (_12 (test-shard-range-edges))
+        (_13 (test-backup-limits))
         (tp (bench-backup-throughput)))
     (print (cat "PASS w14_dist_htap_backup_enc_test (" tp ")\n"))
     0))
