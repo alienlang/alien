@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/pre_push/gate-test.aln -- Runs the whole check_pre_push.aln on small repositories to prove that the
-;;; directory density, pure-move, OS D2, doc-link, Tier 1 list, docs/ layout, Markdown byte and `Co-authored-by:` checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
+;;; directory density, pure-move, OS D2, doc-link, Tier 1 list, docs/ layout, Markdown byte and commit message checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
 ;;; Usage: tools/scripts/pre_push/gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB
 (import sh :as sh)
 (import str :as s)
@@ -55,13 +55,20 @@
              (append gate (cdr args))))
     (t (append gate args))))
 
-;; One case: #(label setup-script gate-arguments exit-code phrase).
+;; ASCII-lowercased copy of txt.
+(def- lower-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((b (at txt i))) (lower-loop txt (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+(def- lower ((txt str)) -> str (lower-loop txt 0 (len txt) (strbuf-new (len txt))))
+
+;; One case: #(label setup-script gate-arguments exit-code phrase), or with a sixth field, a string that neither stdout nor
+;; stderr may hold in any case.
 (def- run-cases ((env (list any)) (td str) (gate (list str)) (cs (list any)) (fails i64)) -> i64 (!io !exec)
   (if (null cs)
     fails
     (let* ((c (car cs)) (e (sh/exec-in-dir td env (list "/bin/sh" "-c" (cat (shell-lib) (at c 1))) ""))
            (r (if (fx= (at e 0) 0) (sh/exec-in-dir td env (case-argv td gate (at c 2)) "") (vec 99 "setup failed: " (at e 2)))) (out (cat (at r 1) (at r 2)))
-           (ok (and (fx= (at r 0) (at c 3)) (s/contains out (at c 4)))))
+           (ok (and (fx= (at r 0) (at c 3)) (s/contains out (at c 4)) (or (fx< (len c) 6) (not (s/contains (lower out) (lower (at c 5))))))))
       (print (if ok (cat "  [PASS] gate: " (at c 0)) (cat "  [FAIL] gate: " (at c 0) ": exit " (str (at r 0)) ", " out)))
       (run-cases env td gate (cdr cs) (if ok fails (fx+ fails 1))))))
 
@@ -204,8 +211,8 @@
         (hook (list "hook" "m0")))
     (list
       (vec "a push cannot lower its own review tier" (cat u "evil review-tier-for-path 1; ci e \"$one\"; fooled") hook 1 "Tier 3 (trigger: tools/scripts/perf_guard_tradeoff.aln)")
-      (vec "nor drop the review check" (cat u "evil check-review-tier '\"\"'; ci e; fooled") hook 1 "missing git Reviewed-By")
-      (vec "nor do so for a later commit of the same push" (cat u "evil check-review-tier '\"\"'; ci e \"$three\"; echo '(def g () -> i64 1)' > a/g.aln; ci f; fooled") hook 1 "missing git Reviewed-By")
+      (vec "nor drop the review check" (cat u "evil check-commit-review-tier '\"\"'; ci e; fooled") hook 1 "missing git Reviewed-By")
+      (vec "nor do so for a later commit of the same push" (cat u "evil check-commit-review-tier '\"\"'; ci e \"$three\"; echo '(def g () -> i64 1)' > a/g.aln; ci f; fooled") hook 1 "missing git Reviewed-By")
       (vec "the same policy change passes with three reviews" (cat u "evil review-tier-for-path 1; ci e \"$three\"") hook 0 "0 violations"))))
 
 ;; The OS D2 pins through the whole gate. os_d2_test.aln covers each pin on its own; these cases
@@ -497,14 +504,17 @@
                 (vec "a compiler path" "tests/zz.aln\\ntools/scripts/perf_guard_tradeoff.aln" "needs three reviews, so it cannot be listed")
                 (vec "its own path" (cat "tests/zz.aln\\n" l) "needs three reviews, so it cannot be listed"))
           nil))))
+;; `raw HEADERS FORMAT` writes a commit object itself, with the tree of the index and extra headers.
+(def- raw-sh () -> str
+  (cat "raw() { w='T <1+t@users.noreply.github.com> 1 +0000'; { printf \"tree %s\\nparent %s\\nauthor $w\\ncommitter $w\\n\" \"$(g write-tree)\" \"$(g rev-parse m0)\"; "
+       "printf \"$1\"; echo; printf \"$2\"; } > .git/raw; g reset -q --soft \"$(g hash-object -t commit -w --literally .git/raw)\"; }; "))
 
 ;; The `Co-authored-by:` footer check. Topic pushes skip the review check, so these cases show that this one stands alone.
 ;; `co FORMAT` commits exactly the message that printf makes from FORMAT. `raw HEADERS FORMAT` writes the commit object itself,
-;; with extra headers, because `git commit` recodes invalid UTF-8 and refuses NUL bytes.
+;; because `git commit` recodes invalid UTF-8 and refuses NUL bytes.
 (def- coauthor-cases () -> (list any)
   (let ((co (cat "new m0; co() { printf \"$1\" | g commit -q --allow-empty --cleanup=verbatim -F -; }; "
-                 "raw() { w='T <1+t@users.noreply.github.com> 1 +0000'; { printf \"tree %s\\nparent %s\\nauthor $w\\ncommitter $w\\n\" \"$(g rev-parse 'm0^{tree}')\" \"$(g rev-parse m0)\"; "
-                 "printf \"$1\"; echo; printf \"$2\"; } > .git/raw; g reset -q --soft \"$(g hash-object -t commit -w --literally .git/raw)\"; }; ")))
+                 (raw-sh))))
     (list
       (vec "the bot co-author passes" (cat co "co 'f\\n\\nCo-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>\\n'") (topic "m0") 0 "0 violations")
       (vec "several distinct co-authors pass" (cat co "co 'f\\n\\nCo-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>\\nCo-authored-by: Yariv <12111+yariv@users.noreply.github.com>\\nCo-Authored-By: J. Doe-Roe <foo_bar-1.c@mail.example.org>\\n'") (topic "m0") 0 "0 violations")
@@ -767,6 +777,167 @@
       (vec "a branch without a documentation index is left alone" "new m0; mkdir -p docs; echo '[gone](gone.md)' > docs/page.md; ci a" (topic "m0") 0 "0 violations")
       (vec "but a change may not delete the index" "new dl; g rm -q docs/README.md; ci a" (topic "dl") 1 "[FAIL] doc-links: "))))
 
+;; Commit messages: blocked OSS IP, the exact bot identity and one trailer block. Blocked strings are put together here, so that
+;; this file passes the check itself. `at_main` is the state after a push, when origin/main already is the new commit. A refusal
+;; of a blocked string must not print it, so those cases name it in their last field.
+(def- message-cases () -> (list any)
+  (let* ((co "new m0; co() { printf \"$1\" | g commit -q --allow-empty --cleanup=verbatim -F -; }; at_main() { g update-ref refs/remotes/origin/main HEAD; }; ")
+         (who "alienlang-bot[bot] <") (at-gh "alienlang-bot[bot]@users.noreply.github.com>") (bot (cat "Co-authored-by: " who "373006809+" at-gh)) (old-uid (cat "Co-authored-by: " who "41898282+" at-gh))
+         (low-mac (cat "/" "users" "/" "someone" "/")) (host (cat "dev" "vm" "16458")) (gpu (cat "dev" "gpu" "042")) (site (cat "docs.internal" "fb" "." "com")) (home (cat "/" "home" "/" "someone" "/")) (mac (cat "/" "Users" "/" "someone" "/")) (data (cat "/" "data" "/" "users" "/" "someone" "/")) (route (cat "/" "users" "/"))
+         (home-dir (lambda ((top str) (name str)) -> str (cat "/" top "/" name))) (ip "commit message contains blocked OSS IP\n") (id "Co-authored-by: expected the canonical bot identity\n") (cut "blank line splits the trailer block\n")
+         (ci (list "--base" "HEAD^" "--head" "HEAD" "--trusted-ref" "HEAD^")) (ci-main (list "--base" "HEAD^" "--head" "HEAD" "--trusted-ref" "HEAD"))
+         (legacy (cat co "co 'old topic\n'; g tag -f oldtip; new m0; co \"f\n\n" bot "\n\n$two\n\"; g tag -f legacy; ")) (rebased (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "legacy" "--skip-review-trailer")) (extra (cons "env" (cons "ALIEN_EXTRA_IP_TOKENS=other-word, Zeta-Widget" (topic "m0"))))
+         (say (lambda ((m str)) -> str (cat co "co \"f\n\n" m "\n\"")))
+         (repo (cat "/" "data" "/" "repos" "/" "someone")) (win (cat "C:\\" "Users" "\\" "someone")) (low-win (cat "d:\\" "users" "\\" "someone")) (json-win (cat "C:\\\\" "Users" "\\\\" "someone")) (fwd-win (cat "c:" "/" "users" "/" "someone"))
+         (esc (lambda ((p str)) -> str (s/replace-all p "\\" "\\134"))) (head-ip (lambda ((h str)) -> str (cat "commit " h " contains blocked OSS IP\n"))) (obj (cat "new m0; " (raw-sh)))
+         ;; Only a commit that changes a file needs a review.
+         (doc "mkdir -p docs; echo ok > docs/r.md; g add -A; ") (rev (lambda ((m str)) -> str (cat co doc "co \"f\n\n" m "\n\""))))
+    (list
+      ;; After a push, with the arguments that CI gives.
+      (vec "a blocked host is refused although origin/main is already at the commit" (cat (say (cat "Ran on " host ".")) "; at_main") ci 1 ip host)
+      (vec "so is a wrong bot user id" (cat (say old-uid) "; at_main") ci 1 id)
+      (vec "and a split trailer block" (cat (say (cat bot "\n\n$two")) "; at_main") ci 1 cut)
+      (vec "a clean message passes there" (cat (say (cat "Text.\n\n" bot "\n$two")) "; at_main") ci 0 "0 violations")
+      (vec "origin/main as the default trusted ref hides nothing either" (cat (say (cat "Ran on " host ".")) "; at_main") (list "--base" "HEAD^" "--head" "HEAD" "--skip-review-trailer") 1 ip host)
+      (vec "every commit of a pushed range is checked" (cat (say (cat "Ran on " host ".")) "; co 'g\n'; at_main") (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "m0") 1 ip host)
+      (vec "a commit below the base is not" (cat (say (cat "Ran on " host ".")) "; g tag -f msgbase; co 'g\n'") (topic "msgbase") 0 "0 violations")
+      ;; The trusted commit already is the pushed one, or is even past it. Then it hides nothing.
+      (vec "a blocked host is refused when the trusted commit is the pushed one" (cat (say (cat "Ran on " host ".")) "; at_main") ci-main 1 ip host)
+      (vec "so is a wrong bot user id there" (cat (say old-uid) "; at_main") ci-main 1 id)
+      (vec "and a split trailer block there" (cat (say (cat bot "\n\n$two")) "; at_main") ci-main 1 cut)
+      (vec "and a clean message passes there" (cat (say bot) "; at_main") ci-main 0 "0 violations")
+      (vec "a trusted commit past the pushed one hides nothing" (cat (say (cat bot "\n\n$two")) "; co 'g\n'") (list "--base" "m0" "--head" "HEAD^" "--trusted-ref" "HEAD" "--skip-review-trailer") 1 cut)
+      ;; A rebased topic whose old tip is the base brings along the commits of main.
+      (vec "a rebased topic passes over an old split footer that main already has" (cat legacy "co \"g\n\n" bot "\n\"") rebased 0 "0 violations")
+      (vec "its own split footer is still refused" (cat legacy "co \"g\n\n" bot "\n\n$two\n\"") rebased 1 cut)
+      (vec "so is a blocked host in an earlier commit of its own" (cat legacy "co 'on " host "\n'; co 'h\n'") rebased 1 ip host)
+      (vec "and the old footer when the trusted commit lacks it" (cat legacy "co 'g\n'") (topic "m0") 1 cut)
+      ;; Blocked strings anywhere in the message.
+      (vec "a blocked host in the subject fails" (cat co "co 'run on " host "\n'") (topic "m0") 1 ip host)
+      (vec "a numbered GPU host fails" (say (cat "Ran on " gpu ".")) (topic "m0") 1 ip gpu)
+      (vec "an internal URL fails" (say (cat "See https://" site "/guide")) (topic "m0") 1 ip site)
+      (vec "a home path fails" (say (cat "Built in " home "alien.")) (topic "m0") 1 ip home)
+      (vec "so does a macOS home path" (say (cat "Built in " mac "alien.")) (topic "m0") 1 ip mac)
+      (vec "and a home path on a data disk" (say (cat "Built in " data "alien.")) (topic "m0") 1 ip data)
+      (vec "and a home path in the subject" (cat co "co 'fix " home "alien'") (topic "m0") 1 ip home)
+      (vec "a blocked host inside a route fails" (say (cat "See " route host "/log.")) (topic "m0") 1 ip host)
+      (vec "a home path without a final slash fails" (say (cat "Built in " (home-dir "home" "someone"))) (topic "m0") 1 ip (home-dir "home" "someone"))
+      (vec "and one before a full stop" (say (cat "Built in " (home-dir "home" "someone") ".")) (topic "m0") 1 ip (home-dir "home" "someone"))
+      (vec "and a home path in a file URL" (say (cat "See file://" (home-dir "home" "someone"))) (topic "m0") 1 ip (home-dir "home" "someone"))
+      (vec "and one with a final slash there" (say (cat "See file://" home "alien")) (topic "m0") 1 ip home)
+      (vec "a macOS home path in capitals fails" (say (cat "Built in " (home-dir "USERS" "someone") "/repo")) (topic "m0") 1 ip (home-dir "USERS" "someone"))
+      (vec "so does one without a final slash" (say (cat "Built in " (home-dir "Users" "someone"))) (topic "m0") 1 ip (home-dir "Users" "someone"))
+      (vec "and one in lowercase in a file URL" (say (cat "See file://" low-mac "repo")) (topic "m0") 1 ip low-mac)
+      (vec "a home path in capitals on a data disk fails" (say (cat "Built in /DATA" (home-dir "USERS" "someone") "/repo")) (topic "m0") 1 ip (home-dir "USERS" "someone"))
+      (vec "so does one there without a final slash" (say (cat "Built in " (cat "/" "data") (home-dir "users" "someone"))) (topic "m0") 1 ip (home-dir "users" "someone"))
+      (vec "a repository path on a data disk without a final slash fails" (say (cat "Built in " repo)) (topic "m0") 1 ip repo)
+      (vec "so does one with it" (say (cat "Built in " repo "/src.")) (topic "m0") 1 ip repo)
+      (vec "a Windows home path fails" (say (cat "Built in " (esc win) "\\134alien.")) (topic "m0") 1 ip win)
+      (vec "so does one without a final backslash" (say (cat "Built in " (esc win))) (topic "m0") 1 ip win)
+      (vec "and one before a full stop" (say (cat "Built in " (esc win) ".")) (topic "m0") 1 ip win)
+      (vec "and one in lowercase on another drive" (say (cat "Built in " (esc low-win) "\\134alien")) (topic "m0") 1 ip low-win)
+      (vec "and one with doubled backslashes" (say (cat "{\\\"d\\\":\\\"" (esc json-win) "\\\"}")) (topic "m0") 1 ip json-win)
+      (vec "and one with forward slashes in a file URL" (say (cat "See file:///" fwd-win)) (topic "m0") 1 ip fwd-win)
+      (vec "and one in the subject" (cat co "co 'fix " (esc win) "'") (topic "m0") 1 ip win)
+      (vec "a placeholder there passes" (say (cat "Use " (esc (cat "C:\\" "Users" "\\")) "<name> or " (esc (cat "C:\\" "Users" "\\")) "user.")) (topic "m0") 0 "0 violations")
+      (vec "and a lowercase route after a colon" (say (cat "GET:" low-mac "repos and path: " low-mac "x work.")) (topic "m0") 0 "0 violations")
+      ;; A route right after the host of a URL is no home path, but a path in a query, a file URL or on its own is.
+      (vec "a route after a bracketed, angled or braced host passes" (say (cat "See http://[::1]" (home-dir "home" "news") ", http://dev+test@[::1]" (home-dir "home" "status") ", https://<host>" (home-dir "home" "news") " and https://{host}" (home-dir "home" "feed") ".")) (topic "m0") 0 "0 violations")
+      (vec "a home path in a query fails" (say (cat "See https://example.com/?f=" (home-dir "home" (cat "alice" "_real")))) (topic "m0") 1 ip (home-dir "home" (cat "alice" "_real")))
+      (vec "and one after the bracketed host of a file URL" (say (cat "See file://[localhost]" (home-dir "home" (cat "alice" "_real")))) (topic "m0") 1 ip (home-dir "home" (cat "alice" "_real")))
+      (vec "and a route on its own" (say (cat "Open " (home-dir "home" "feed") " now.")) (topic "m0") 1 ip (home-dir "home" "feed"))
+      ;; Blocked strings in the headers. Later errors must not print them, or other blocked text of that commit.
+      (vec "a blocked host in the author name fails" (cat co "export GIT_AUTHOR_NAME='T " host "'; co 'f\n'") (topic "m0") 1 (head-ip "author") host)
+      (vec "and in the committer name" (cat co "export GIT_COMMITTER_NAME='T " host "'; co 'f\n'") (topic "m0") 1 (head-ip "committer") host)
+      (vec "and in the author address" (cat co "export GIT_AUTHOR_EMAIL='a@" site "'; co 'f\n'") (topic "m0") 1 (head-ip "author") site)
+      (vec "and a home path in the author name" (cat co "export GIT_AUTHOR_NAME='" (home-dir "home" "someone") "'; co 'f\n'") (topic "m0") 1 (head-ip "author") (home-dir "home" "someone"))
+      (vec "and a string from ALIEN_EXTRA_IP_TOKENS" (cat co "export GIT_AUTHOR_NAME='Zeta-Widget'; co 'f\n'") extra 1 (head-ip "author") "zeta-widget")
+      (vec "a blocked host in the encoding header fails" (cat obj "raw 'encoding " host "\\n' 'f\n'") (topic "m0") 1 (head-ip "encoding") host)
+      (vec "also when the reviews are checked" (cat obj doc "raw 'encoding " host "\\n' 'f\n\nReviewed-By: x\n'") (to-main "m0") 1 (head-ip "encoding") host)
+      (vec "text inside a signature is no header" (cat obj "raw 'gpgsig -----BEGIN SSH SIGNATURE-----\\n author " host "\\n -----END SSH SIGNATURE-----\\n' 'f\n'") (topic "m0") 0 "0 violations")
+      (vec "a header after a signature is checked" (cat obj "raw 'gpgsig -----BEGIN SSH SIGNATURE-----\\n -----END SSH SIGNATURE-----\\nencoding " host "\\n' 'f\n'") (topic "m0") 1 (head-ip "encoding") host)
+      (vec "a blocked host in a review fails and the review check does not print it" (rev (cat "Reviewed-By: " host " (0C/0H/0M)")) (to-main "m0") 1 ip host)
+      (vec "no error about its reviews follows" (rev (cat "Reviewed-By: " host " (0C/0H/0M)")) (to-main "m0") 1 "1 violation(s)" "review")
+      (vec "nor is it printed for a pull request" (rev (cat "Reviewed-By: " host " (0C/0H/0M)")) (to-pr "m0" nil) 1 ip host)
+      (vec "an octopus merge with a blocked host is still refused as one" (cat "new m0; echo a > oa; ci a; g tag -f oa; new m0; echo b > ob; ci b; g tag -f ob; new m0; g merge -q --no-ff -m 'm on " host "' oa ob")
+           (to-main "m0") 1 "octopus merges (> 2 parents) are rejected fail-closed" host)
+      (vec "nor from a commit whose message is clean but whose author is not" (cat co "export GIT_AUTHOR_NAME='T " host "'; " doc "co 'f\n\nReviewed-By: other-text\n'") (to-main "m0") 1 (head-ip "author") "other-text")
+      (vec "nor from a revert trailer on main" (rev (cat "Dir-Density-Revert: " host "\n$three")) (to-main "m0") 1 ip host)
+      ;; These bytes are `f`, `g` and a review with the blocked host in EBCDIC. Git recodes them when it knows IBM037.
+      (vec "nor when only the declared encoding spells it" (cat obj doc "raw 'encoding IBM037\\n' '\\206%%%%\\207%%%%\\331\\205\\245\\211\\205\\246\\205\\204\\140\\302\\250\\172\\100\\204\\205\\245\\245\\224\\361\\366\\364\\365\\370\\100\\115\\360\\303\\141\\360\\310\\141\\360\\324\\135%%'") (to-main "m0") 1 "commit encoding is not UTF-8: IBM037\n" host)
+      (vec "another commit of the push still gets its review error" (cat (rev (cat "Reviewed-By: " host " (0C/0H/0M)")) "; echo more >> docs/r.md; g add -A; co 'g\n\nReviewed-By: plain-text\n'") (to-main "m0") 1 "plain-text" host)
+      (vec "a URL route with users in the subject passes" (cat co "co 'fix " route "123 route\n'") (topic "m0") 0 "0 violations")
+      (vec "and in the text" (say (cat "GET " route "123/posts and https://example.com" "/" "home" "/news/ work.\n\n" bot)) (topic "m0") 0 "0 violations")
+      (vec "so does a route with a login" (say (cat "GET " low-mac "repos works.")) (topic "m0") 0 "0 violations")
+      (vec "and a placeholder home path" (say (cat "Use " (home-dir "home" "user") ". or " (home-dir "home" "<name>") " or " (home-dir "home" "...") " there.")) (topic "m0") 0 "0 violations")
+      (vec "a blocked host in a trailer fails and is not repeated" (say (cat "Co-authored-by: A <a@" site ">")) (topic "m0") 1 ip site)
+      (vec "a push to main is checked too" (say (cat "Ran on " host ".\n\n$three")) (to-main "m0") 1 ip host)
+      (vec "and a pull request" (say (cat "Ran on " host ".")) (to-pr "m0" (skip)) 1 ip host)
+      (vec "a string from ALIEN_EXTRA_IP_TOKENS fails in any case and is not repeated" (say "The ZETA-widget is ready.") extra 1 ip "zeta-widget")
+      (vec "it fails in the subject" (cat co "co 'Add zeta-widget\n'") extra 1 ip "zeta-widget")
+      (vec "another message passes with that setting" (say "The widget is ready.") extra 0 "0 violations")
+      (vec "and that string passes without it" (say "The zeta-widget is ready.") (topic "m0") 0 "0 violations")
+      ;; The bot identity.
+      (vec "the canonical bot passes" (say bot) (topic "m0") 0 "0 violations")
+      (vec "the bot without a user id fails" (say (cat "Co-authored-by: " who at-gh)) (topic "m0") 1 id)
+      (vec "the bot with another user id fails" (say old-uid) (topic "m0") 1 id)
+      (vec "the bot at another domain fails" (say (cat "Co-authored-by: " who "373006809+alienlang-bot[bot]@example.org>")) (topic "m0") 1 id)
+      (vec "the bot under another name fails" (say (cat "Co-authored-by: Bot <373006809+" at-gh)) (topic "m0") 1 id)
+      (vec "its user id with another login fails" (say "Co-authored-by: Bot <373006809+bot@users.noreply.github.com>") (topic "m0") 1 id)
+      (vec "the bot in capitals fails" (say (cat "Co-authored-by: Alienlang-Bot[bot] <373006809+" at-gh)) (topic "m0") 1 id)
+      (vec "a wrong bot beside the right one fails" (say (cat bot "\n" old-uid)) (topic "m0") 1 id)
+      (vec "its user id as the whole address fails" (say "Co-authored-by: Other <373006809@users.noreply.github.com>") (topic "m0") 1 id)
+      (vec "its login without the suffix fails" (say "Co-authored-by: Other <alienlang-bot@example.org>") (topic "m0") 1 id)
+      (vec "its login as the name alone fails" (say "Co-authored-by: alienlang-bot <a@example.org>") (topic "m0") 1 id)
+      (vec "a longer user id that ends in the same digits passes" (say "Co-authored-by: Alice <12373006809+alice@users.noreply.github.com>") (topic "m0") 0 "0 violations")
+      (vec "so does one that starts with them" (say "Co-authored-by: Alice <3730068091+alice@users.noreply.github.com>") (topic "m0") 0 "0 violations")
+      (vec "a longer login that starts like the bot passes" (say "Co-authored-by: alienlang-botany <41+alienlang-botany@users.noreply.github.com>") (topic "m0") 0 "0 violations")
+      (vec "and one that ends like it" (say "Co-authored-by: my-alienlang-bot <42+my-alienlang-bot@users.noreply.github.com>") (topic "m0") 0 "0 violations")
+      (vec "the digits as a mailbox elsewhere pass" (say "Co-authored-by: Alice <373006809@example.org>") (topic "m0") 0 "0 violations")
+      ;; One trailer block.
+      (vec "co-author, review and fallback in one block pass" (say (cat bot "\nReviewed-By: muse (0C/0H/0M)\nProvider-Block-Fallback: x")) (topic "m0") 0 "0 violations")
+      (vec "a review below the block fails" (say (cat bot "\n\nReviewed-By: muse (0C/0H/0M)")) (topic "m0") 1 cut)
+      (vec "a co-author below the block fails" (say (cat "Reviewed-By: muse (0C/0H/0M)\n\n" bot)) (topic "m0") 1 cut)
+      (vec "a fallback above the block fails" (say (cat "Provider-Block-Fallback: x\n\n" bot)) (topic "m0") 1 cut)
+      (vec "two review paragraphs fail without a co-author" (say "Reviewed-By: muse (0C/0H/0M)\n\nReviewed-By: gemini-4-neon (0C/0H/0M)") (topic "m0") 1 cut)
+      (vec "blank lines with spaces, tabs or a carriage return split too" (say (cat bot "\n \t \n\r\nReviewed-By: muse (0C/0H/0M)")) (topic "m0") 1 cut)
+      (vec "another trailer paragraph between them does not help" (say (cat bot "\n\nTested: yes\n\nReviewed-By: muse (0C/0H/0M)")) (topic "m0") 1 cut)
+      (vec "nor does another trailer as the footer" (say (cat "Text.\n\n" bot "\n\nTested: yes")) (topic "m0") 1 cut)
+      (vec "nor other trailers beside the co-author" (say (cat "Tested: yes\n  on two hosts\n" bot "\n(cherry picked from commit 1234)\n\nReviewed-By: muse (0C/0H/0M)")) (topic "m0") 1 cut)
+      (vec "nor a comment line" (say (cat bot "\n# note\n\n# note\nReviewed-By: muse (0C/0H/0M)")) (topic "m0") 1 cut)
+      (vec "nor another case or a space before the colon" (say (cat "REVIEWED-BY : muse (0C/0H/0M)\n\n" bot)) (topic "m0") 1 cut)
+      ;; Git sees no footer at all in most of these, because it does not count a form feed or vertical tab as white space.
+      (vec "a line with only a form feed splits" (say (cat bot "\n\\014\nReviewed-By: muse (0C/0H/0M)")) (topic "m0") 1 cut)
+      (vec "so does one with only a vertical tab" (say (cat bot "\n\\013\nReviewed-By: muse (0C/0H/0M)")) (topic "m0") 1 cut)
+      (vec "and one with both among spaces" (say (cat bot "\n \\014\t\\013 \nReviewed-By: muse (0C/0H/0M)")) (topic "m0") 1 "folded value:")
+      (vec "and one between two reviews" (say "Reviewed-By: muse (0C/0H/0M)\n \\014\nReviewed-By: gemini-4-neon (0C/0H/0M)") (topic "m0") 1 cut)
+      (vec "and one beside a blank line" (say (cat bot "\n\n\\014\nReviewed-By: muse (0C/0H/0M)")) (topic "m0") 1 cut)
+      (vec "and one above a footer that Git accepts" (say (cat bot "\n\\014\n\nReviewed-By: muse (0C/0H/0M)")) (topic "m0") 1 cut)
+      (vec "and one inside such a footer" (say "Reviewed-By: muse (0C/0H/0M)\n\\014\nSigned-off-by: A <a@example.com>") (topic "m0") 1 cut)
+      (vec "and one below the last trailer" (say (cat bot "\n\\014")) (topic "m0") 1 cut)
+      (vec "one in prose passes" (say (cat "Text.\n\\014\nMore text.\n\n" bot)) (topic "m0") 0 "0 violations")
+      (vec "a comment line inside one block passes" (say (cat bot "\n# note\nReviewed-By: muse (0C/0H/0M)")) (topic "m0") 0 "0 violations")
+      ;; Prose about trailers.
+      (vec "prose that starts with Reviewed-By: passes" (say (cat "Reviewed-By: lines now name every family, and the gate\nrefuses a review with an open finding.\n\n" bot "\nReviewed-By: muse (0C/0H/0M)")) (topic "m0") 0 "0 violations")
+      (vec "prose that starts with Co-authored-by: passes" (say (cat "Co-authored-by: lines keep their raw bytes, because Git\nrespells them.\n\nReviewed-By: muse (0C/0H/0M)\n" bot)) (topic "m0") 0 "0 violations")
+      (vec "prose with the key at the start of a later line passes" (say (cat "A block may hold\nCo-authored-by: alienlang-bot[bot] and\nReviewed-By: muse (0C/0H/0M)\n\n" bot)) (topic "m0") 0 "0 violations")
+      (vec "prose about the bot is no identity" (say (cat "The old spelling was\n" old-uid "\n\n" bot)) (topic "m0") 0 "0 violations")
+      (vec "an indented example passes" (say (cat "  Reviewed-By: muse (0C/0H/0M)\n\n" bot)) (topic "m0") 0 "0 violations")
+      (vec "a list about trailers passes" (say (cat "- Reviewed-By: is needed.\n- Co-authored-by: is optional.\n\n" bot)) (topic "m0") 0 "0 violations")
+      (vec "a fenced example with an indented closing fence passes" (say (cat "Example:\n\n\\`\\`\\`\nReviewed-By: muse (0C/0H/0M)\n\nCo-authored-by: A <a@example.com>\n   \\`\\`\\`\n\n" bot)) (topic "m0") 0 "0 violations")
+      (vec "so does one with tildes, a language and a longer closing fence" (say (cat "  ~~~text\nReviewed-By: muse (0C/0H/0M)\n\nCo-authored-by: A <a@example.com>\n  \\`\\`\\`\n  ~~~~ \n\n" bot)) (topic "m0") 0 "0 violations")
+      (vec "and one with a plain closing fence" (say (cat "\\`\\`\\`\nReviewed-By: muse (0C/0H/0M)\n\nCo-authored-by: A <a@example.com>\n\\`\\`\\`\n\n" bot)) (topic "m0") 0 "0 violations")
+      (vec "a split below such an example fails" (say (cat "\\`\\`\\`\nReviewed-By: x\n  \\`\\`\\`\n\nReviewed-By: muse (0C/0H/0M)\n\n" bot)) (topic "m0") 1 cut)
+      (vec "a fence that is never closed hides no split" (say (cat "\\`\\`\\`\nReviewed-By: x\n\nReviewed-By: muse (0C/0H/0M)\n\n" bot)) (topic "m0") 1 cut)
+      (vec "nor do indented fences that Git joins to a trailer" (say (cat "Reviewed-By: muse (0C/0H/0M)\n   \\`\\`\\`\n   \\`\\`\\`\n\n" bot)) (topic "m0") 1 cut)
+      (vec "nor does a line that only looks like an opening fence" (say (cat "\\`\\`\\`a\\`\\`\\` is code.\n\nReviewed-By: muse (0C/0H/0M)\n  \\`\\`\\`\n\n" bot)) (topic "m0") 1 cut)
+      (vec "another key that ends like a review passes above the footer" (say (cat "Not-Reviewed-By: x\n\n" bot)) (topic "m0") 0 "0 violations")
+      (vec "and one that starts like it" (say (cat "Reviewed-By-Date: x\n\n" bot)) (topic "m0") 0 "0 violations")
+      (vec "a sentence with a colon above the block passes" (say (cat "Note: this is text.\n\n" bot)) (topic "m0") 0 "0 violations")
+      (vec "a subject that looks like a trailer passes" (cat co "co \"Reviewed-By: accept muse\n\n" bot "\n\"") (topic "m0") 0 "0 violations")
+      (vec "the subject Reviewed-By: explain passes above a full trailer block" (cat co "co \"Reviewed-By: explain\n\nReviewed-By: and Co-authored-by: lines belong in one block,\nor Git drops the upper ones.\n\n" bot "\nReviewed-By: muse (0C/0H/0M)\n\"") (topic "m0") 0 "0 violations")
+      (vec "prose between a trailer paragraph and the footer ends the block" (say (cat "Reviewed-By: muse (0C/0H/0M)\n\nMore text.\n\n" bot)) (topic "m0") 0 "0 violations"))))
+
 ;; Command line entry point.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (let ((a (cdr (sys-argv))) (td (sh/mktemp-dir "gate-test-")) (root (sh/cwd)))
@@ -774,7 +945,7 @@
       (progn (print-err "Usage: gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB") 2)
       (let* ((env (child-env (car a) (nth 1 a))) (e (sh/exec-in-dir td env (list "/bin/sh" "-c" (cat (shell-lib) (history root) "; " (old-hook root (sh/dirname (car a))))) ""))
              (fallbacks (append (fallback-cases) (append (fallback-lower-tier-cases) (fallback-perf-cases root))))
-             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (append (tradeoff-cases) (append (d2-cases) (append (doc-link-cases root) (append (doc-link-edge-cases root) (append fallbacks (append (pr-cases) (append (leaf-cases root) (append (docs-cases) (coauthor-cases)))))))))))))))
+             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (append (tradeoff-cases) (append (d2-cases) (append (doc-link-cases root) (append (doc-link-edge-cases root) (append fallbacks (append (pr-cases) (append (leaf-cases root) (append (docs-cases) (append (message-cases) (coauthor-cases))))))))))))))))
              (fails (if (fx= (at e 0) 0) (run-cases env td (list (car a) "--lib-dir" (nth 3 a) (nth 2 a)) cases 0)
                       (progn (print (cat "  [FAIL] gate: history: " (at e 2))) 1)))
              (_rm (sh/rm-rf td)))

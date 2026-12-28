@@ -29,7 +29,7 @@
 ;;;   7. Strict per-trailer git `Reviewed-By:` validation on every introduced commit (including merges): unified 4-family allowlist
 ;;;      {Gemini:1, Claude:2, OpenAI:4, Muse:8} (exact bare `muse` only) + fail-closed Tiered 3 / 2 / 1 path classification (Tier 3
 ;;;      review or valid `Provider-Block-Fallback:`, >=2 distinct or >=1 families; pre_push/tier1_burndown_allowlist.txt on the trusted ref
-;;;      names the leaf files for one family) + exact `(0C/0H/0M[/<N>L])`. Every push also checks `Co-authored-by:` (pre_push/coauthor.aln)
+;;;      names the leaf files for one family) + exact `(0C/0H/0M[/<N>L])`. Every push also checks its commit messages (pre_push/coauthor.aln)
 ;;;   8. Targeted zero-Lean extraction-drift enforcement (`bench/verify/check-lean-extraction.aln`) whenever any
 ;;;      extracted .aln source, *Extracted.lean, *roots*.txt, check-*-extraction.aln, or tools/lean/** changes
 ;;;      (zero overhead on non-verified pushes; opt-in --verify-affected-lean or ALIEN_PRE_PUSH_VERIFY_LEAN=1)
@@ -399,27 +399,49 @@
     ((and (fx>= p 7) (equal (ascii-lower (sub s (fx- p 7) p)) "file://")) t)
     ((and (fx>= p 16) (equal (ascii-lower (sub s (fx- p 16) p)) "file://localhost")) t)
     ((not (path-cont-char-p (at s (fx- p 1)))) t) (t (flag-path-prefix-p s (fx- p 1) 0))))
-;; Scans identifier bytes starting at i; returns index of trailing '/' if a real username precedes it, else -1.
-(def- scan-user-seg ((s str) (i i64) (n i64) (cnt i64)) -> i64 (cond ((fx>= i n) -1)
-    ((fx= (at s i) 47) (if (fx> cnt 0) i -1)) ((user-char-p (at s i)) (scan-user-seg s (fx+ i 1) n (fx+ cnt 1))) (t -1)))
-;; Strictly O(N) zero-allocation scanner for standalone `<pfx><user>/` home paths using built-in `string-find`. Guards `i >= n` upfront so trailing `"/home/"` never slices out of bounds.
-(def- has-home-leak-loop ((s str) (pfx str) (plen i64) (i i64) (n i64)) -> bool (if (fx>= i n) nil
+;; Scans identifier bytes starting at i; returns the end of a real username that a '/' follows (or anything, when `open`), else -1.
+(def- scan-user-seg ((s str) (i i64) (n i64) (cnt i64) (open bool)) -> i64 (cond ((and (fx< i n) (user-char-p (at s i))) (scan-user-seg s (fx+ i 1) n (fx+ cnt 1) open))
+    ((and (fx> cnt 0) (or open (and (fx< i n) (fx= (at s i) 47)))) i) (t -1)))
+;; True when p..e, a folder named users in lowercase message s, is lowercase in `raw` too and no file URL opens there: an API route, not a macOS home.
+(def- users-route-p ((s str) (raw str) (p i64) (e i64)) -> bool
+  (and (equal (sub raw p e) (cat "/" "users/")) (not (and (fx>= p 7) (equal (sub s (fx- p 7) p) "file://"))) (not (and (fx>= p 16) (equal (sub s (fx- p 16) p) "file://localhost")))))
+;; True when the `]`, `}` or `>` before p in lowercase message s ends the host of a URL other than file://, so p starts a route of it.
+(def- url-route-p ((s str) (p i64)) -> bool (and (fx> p 0) (equal-any-p (sub s (fx- p 1) p) (list "]" "}" ">")) (url-host-start-p s (fx- p 2))))
+;; Walks back from i over host bytes to the `://` right before them; false at any other byte. Each walk stops at a slash, so all walks take O(N).
+(def- url-host-start-p ((s str) (i i64)) -> bool (cond ((fx< i 2) nil)
+    ((fx= (at s i) 47) (and (equal (sub s (fx- i 2) (fx+ i 1)) "://") (not (and (fx>= i 6) (equal (sub s (fx- i 6) (fx- i 2)) "file")))))
+    ((or (user-char-p (at s i)) (s/contains "[]{}<>:@%+" (sub s i (fx+ i 1)))) (url-host-start-p s (fx- i 1))) (t nil)))
+;; True when lowercase u is a made-up user name, as in docs and tests, or nothing.
+(def- placeholder-user-p ((u str)) -> bool (equal-any-p u (list "" "user" "username" "runner" "ci" "ubuntu" "alice" "bob" "shared" "dev" "u" "example")))
+;; Strictly O(N) zero-allocation scanner for standalone `<pfx><user>/` home paths using built-in `string-find`. Guards `i >= n` upfront so a trailing prefix never slices out of bounds. For a commit message `raw` is the message and s its lowercase copy, and a name needs no slash after it. For a line of a file `raw` is "".
+(def- has-home-leak-loop ((s str) (pfx str) (plen i64) (i i64) (n i64) (raw str)) -> bool (if (fx>= i n) nil
     (let ((p (string-find s pfx i))) (if (fx< p 0) nil (let ((abs-u (fx+ p plen)))
-          (if (not (standalone-path-start-p s p)) (has-home-leak-loop s pfx plen abs-u n)
-            (let ((sl (scan-user-seg s abs-u n 0))) (if (fx< sl 0) (has-home-leak-loop s pfx plen abs-u n)
-                (let ((u (ascii-lower (sub s abs-u sl)))) (if (equal-any-p u
-                        (list "user" "username" "runner" "ci" "ubuntu" "alice" "bob" "shared" "dev" "u" "example"))
-                    (has-home-leak-loop s pfx plen (fx+ sl 1) n) t))))))))))
+          (if (or (not (standalone-path-start-p s p)) (and (fx> (len raw) 0) (or (users-route-p s raw p abs-u) (url-route-p s p)))) (has-home-leak-loop s pfx plen abs-u n raw)
+            (let ((sl (scan-user-seg s abs-u n 0 (fx> (len raw) 0)))) (if (fx< sl 0) (has-home-leak-loop s pfx plen abs-u n raw)
+                (let ((u (ascii-lower (sub s abs-u (if (fx> (len raw) 0) (skip-trail-dom-dot s abs-u sl) sl))))) (if (placeholder-user-p u)
+                    (has-home-leak-loop s pfx plen (fx+ sl 1) n raw) t))))))))))
 ;; True when repo path cur-path is an explicitly approved synthetic leak-detector test fixture path where the `alien-ip-allow` inline marker may waive synthetic `/home/<user>/` test strings (never internal domains).
 (def- approved-home-fixture-path-p ((cur-path str)) -> bool (equal-any-p cur-path
     (list "tests/regress/neon_r13_scripts_test.aln" "tools/scripts/check_pre_push.aln")))
 ;; Returns a leak description if added line ln contains a generic internal domain, ALIEN_EXTRA_IP_TOKENS entry, or standalone local workstation path (`/home/<user>/`, case-sensitive `/Users/<user>/`, `/data/repos/<repo>/`, or `/data/users/<user>/`).
 (def- ip-hit-reason ((cur-path str) (ln str) (pats (list str))) -> str (let* ((lo (ascii-lower ln)) (m (match-any-sub lo pats))
          (allow-home (and (approved-home-fixture-path-p cur-path) (s/contains lo "alien-ip-allow")))) (cond ((fx> (len m) 0) m) (allow-home "")
-      ((has-home-leak-loop lo (cat "/" "home/") 6 0 (len lo)) (cat "/" "home/<user>/"))
-      ((has-home-leak-loop ln (cat "/" "Users/") 7 0 (len ln)) (cat "/" "Users/<user>/"))
-      ((has-home-leak-loop lo (cat "/" "data/repos/") 12 0 (len lo)) (cat "/" "data/repos/<repo>/"))
-      ((has-home-leak-loop lo (cat "/" "data/users/") 12 0 (len lo)) (cat "/" "data/users/<user>/")) (t ""))))
+      ((has-home-leak-loop lo (cat "/" "home/") 6 0 (len lo) "") (cat "/" "home/<user>/"))
+      ((has-home-leak-loop ln (cat "/" "Users/") 7 0 (len ln) "") (cat "/" "Users/<user>/"))
+      ((has-home-leak-loop lo (cat "/" "data/repos/") 12 0 (len lo) "") (cat "/" "data/repos/<repo>/"))
+      ((has-home-leak-loop lo (cat "/" "data/" "users/") 12 0 (len lo) "") (cat "/" "data/" "users/<user>/")) (t ""))))
+;; End of the run of slashes of either kind that starts at i.
+(def- slashes-end ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (or (fx= (at s i) 92) (fx= (at s i) 47))) (slashes-end s (fx+ i 1) n) i))
+;; True when lowercase message s holds a Windows home folder from i on: a drive letter, a colon, slashes of either kind, `users`, slashes and a real name. With a forward slash the letter must stand alone, so a route after `GET:` passes.
+(def- win-home-p ((s str) (i i64) (n i64)) -> bool (let ((c (if (fx< i n) (string-find s ":" i) -1))) (and (fx>= c 0)
+      (or (let* ((a (slashes-end s (fx+ c 1) n)) (b (fx+ a 5)))
+            (and (fx> c 0) (fx>= (at s (fx- c 1)) 97) (fx<= (at s (fx- c 1)) 122) (fx> a (fx+ c 1)) (fx< b n) (equal (sub s a b) "users")
+                 (or (fx= (at s (fx+ c 1)) 92) (fx= c 1) (not (user-char-p (at s (fx- c 2)))))
+                 (let* ((u (slashes-end s b n)) (e (scan-user-seg s u n 0 t))) (and (fx> u b) (fx>= e 0) (not (placeholder-user-p (sub s u (skip-trail-dom-dot s u e))))))))
+          (win-home-p s (fx+ c 1) n)))))
+;; True when commit message m holds a pattern of `pats` or a home path. No waiver applies here, and `lo` is the lowercase copy of m.
+(def- message-leak-p ((m str) (pats (list str))) -> bool (let* ((lo (ascii-lower m)) (n (len m)) (hit (lambda ((d str)) -> bool (has-home-leak-loop lo (cat "/" d) (fx+ (len d) 1) 0 n m))))
+    (or (fx> (len (match-any-sub lo pats)) 0) (hit "home/") (hit "users/") (hit "data/repos/") (hit (cat "data/" "users/")) (win-home-p lo 0 n))))
 ;; True when byte b is an RFC 5322 dot-atom `atext` character (lowercased: [a-z0-9!#$%&'*+/=?^_`{|}~-]).
 (def- email-atext-p ((b i64)) -> bool
   (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
@@ -1584,12 +1606,13 @@
   (map-fold (lambda ((a (list str)) (sha str) (vs (list str))) -> (list str) (split-values-onto sha vs a)) nil splits))
 (def- split-values-onto ((sha str) (vs (list str)) (acc (list str))) -> (list str)
   (if (null vs) acc (split-values-onto sha (cdr vs) (cons "--split" (cons sha (cons (car vs) acc))))))
+;; A commit in `hid` failed already and has no entry in `trailers`, so no error about its trailers follows.
 ;; Validates EVERY introduced commit in `<base>..<head>` in topological parent-first order using per-ancestor policy & tight-abs state `pol-by-sha`, running unified per-commit budget replay symmetrically under ALL active pre-commit parent policies BEFORE trailer validation so real replay `bud-raised` enforces additive Tier B obligations on EVERY budget-raising commit and 2-parent merges satisfy ALL active parents' policies symmetrically.
-(def- check-commits-history ((shas (list str)) (listed (map str bool)) (trailers (map str (list str))) (splits (map str (list str))) (skip-review bool) (force-3 bool) (allow-mv bool) (pol-by-sha (map str any))
+(def- check-commits-history ((shas (list str)) (listed (map str bool)) (trailers (map str (list str))) (splits (map str (list str))) (hid (map str bool)) (skip-review bool) (force-3 bool) (allow-mv bool) (pol-by-sha (map str any))
                              (last-act bool) (valid-ids (map str bool)) (tr-meta (vec any)) (pats (list str))
                              (em-cfg (vec any)) (errs (list str))) -> (pair bool (list str)) (!io !fs-ro !fs !exec !try) (if (null shas)
     (cons last-act errs) (let ((sha (s/trim (car shas)))) (if (fx= (len sha) 0)
-        (check-commits-history (cdr shas) listed trailers splits skip-review force-3 allow-mv pol-by-sha last-act valid-ids tr-meta pats em-cfg errs)
+        (check-commits-history (cdr shas) listed trailers splits hid skip-review force-3 allow-mv pol-by-sha last-act valid-ids tr-meta pats em-cfg errs)
         (let* ((r1 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "--ignore-submodules=none" "-m" "--first-parent"
                            "--no-commit-id" "--no-renames" "--raw" "--no-abbrev" "-r" "-z" "--root" sha) "")) (r2b (sh/exec-cmd (list "git" "show" "-s"
                             "--encoding=UTF-8" "--format=%P%n%T%n%ae%n%ce"
@@ -1599,7 +1622,7 @@
                (r4 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "--ignore-submodules=none" "-m" "--first-parent"
                            "--no-commit-id" "--no-renames" "--numstat" "-r" "-z" "--root" sha) "")))
           (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2b 0) 0)) (not (fx= (at r3 0) 0)) (not (fx= (at r4 0) 0)))
-            (check-commits-history (cdr shas) listed trailers splits skip-review force-3 allow-mv pol-by-sha last-act valid-ids tr-meta pats em-cfg (cons (cat "failed to inspect outgoing commit " sha) errs))
+            (check-commits-history (cdr shas) listed trailers splits hid skip-review force-3 allow-mv pol-by-sha last-act valid-ids tr-meta pats em-cfg (cons (cat "failed to inspect outgoing commit " sha) errs))
             (let* ((rc (parse-raw-commit-loop (split-nul (at r1 1)) nil 0 "" nil nil nil listed allow-mv (make-map) (make-map)))
                    (live (at rc 0)) (bpairs (at rc 3)) (gls (at rc 4)) (syms (at rc 5))
                    (bmap (if (null bpairs) (map) (read-git-blobs-batch bpairs)))
@@ -1614,7 +1637,7 @@
                                    (t eff-trig)))
                    (need-3 (fx= req-tier 3))
                    (tls (if (has trailers sha) (get trailers sha) nil)) (rev-ev (pgt/eval-commit-reviews tls))
-                   (tmsg (if (and skip-review (not force-3)) "" (pgt/check-commit-review-tier sha tls rev-ev req-tier req-trig)))
+                   (tmsg (if (or (has hid sha) (and skip-review (not force-3))) "" (pgt/check-commit-review-tier sha tls rev-ev req-tier req-trig)))
                    (e2a (if (fx> (len tmsg) 0) (cons tmsg e1b) e1b))
                    (has-3llm (and (at rev-ev 0) (fx>= (pgt/family-mask-count (at rev-ev 3)) 3)))
                    (has-rev (and (at rev-ev 0) (fx> (at rev-ev 2) 0)))
@@ -1639,11 +1662,11 @@
                    (tr-meta1 (if (and need-trm (not (at tr-meta 8))) (load-trusted-catalog-meta (at tr-meta 7)) tr-meta))
                    (bp-r (check-commit-budget-all-pols sha parents tree-s live bud-pols p-tabs tr-meta1
                                                        (if (at pc-r 0) (at pc-r 1) (make-map)) tmap has-3llm nil nil))
-                   (n-tabs (at bp-r 0)) (bud-raised (at bp-r 1)) (e4 (append (dedup-err-list (at bp-r 2) (make-map) nil) e3)) (e5 (cond ((pairp eval-pols)
+                   (n-tabs (at bp-r 0)) (bud-raised (at bp-r 1)) (e4 (append (dedup-err-list (at bp-r 2) (make-map) nil) e3)) (e5 (cond ((and (has hid sha) (fx<= (len parents) 2)) e4) ((and (pairp eval-pols) (not (has hid sha)))
                               (validate-trailers-all-pols eval-pols sha parents tree-s tmap has-3llm has-rev need-3 valid-ids bud-raised e4))
                              ((fx> (len parents) 2) (cons (cat "commit " sha ": octopus merges (> 2 parents) are rejected fail-closed") e4))
                              (t e4))) (pbs1 (put pol-by-sha sha (vec n-act n-ref n-pol n-tabs))))
-              (check-commits-history (cdr shas) listed trailers splits skip-review force-3 allow-mv pbs1 n-act valid-ids tr-meta1 pats em-cfg e5))))))))
+              (check-commits-history (cdr shas) listed trailers splits hid skip-review force-3 allow-mv pbs1 n-act valid-ids tr-meta1 pats em-cfg e5))))))))
 ;; Builds sparse checkout path list for detached worktree checks when full docs checkout is not required.
 (def- sparse-wt-checkout-paths ((need-budget bool) (need-gpu bool)) -> (list str)
   (let ((p0 (if need-budget (list "bench/perf_guard") nil))) (if need-gpu (append p0 (list "ext/ml" "tools" "lib")) p0)))
@@ -2096,19 +2119,21 @@
                        (tr-meta (vec nil nil nil nil (make-map) "" (pgv/empty-cat-bkts) trusted-sha nil))
                        ;; A topic keeps the splits it named in earlier pushes, so there the density check hears about every commit that main lacks.
                        (tr-r (read-trailers (list head-sha (cat "^" base0)) "")) (tr-d (if (or require-ff (equal base0 trusted-sha)) tr-r (read-trailers (list head-sha (cat "^" trusted-sha)) "dir-density-revert")))
-                       (e3c (coa/coauthor-errs (list head-sha (cat "^" base0)) (if (and (at tr-r 0) (at tr-d 0)) e3b (cons "cannot read the commit trailers (fail-closed)" e3b))))
+                       ;; A rebased topic brings along commits that main already has. After a push main has the head too, and then the whole range is checked.
+                       (coa-r (coa/coauthor-errs (append (list head-sha (cat "^" base0)) (if (landed-on-trusted-p head-sha trusted-sha) nil (list (cat "^" trusted-sha)))) (lambda ((m str)) -> bool (message-leak-p m pats)) (if (and (at tr-r 0) (at tr-d 0)) e3b (cons "cannot read the commit trailers (fail-closed)" e3b)))) (e3c (at coa-r 0)) (hid (at coa-r 1))
+                       (tls (coa/drop-hidden (at tr-r 1) hid))
                        (pbs0 (put (make-map) trusted-sha (vec trusted-has-tf (if trusted-has-tf trusted-sha "") pol tight0)))
                        (r-mv (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "log" "--format=" "--raw" "--no-abbrev" "--no-renames" "--diff-merges=first-parent" "-z" rng) ""))
                        (allow-mv (and (fx= (at r-mv 0) 0) (not (range-modifies-existing-p (parse-raw-diff-z (split-nul (at r-rw 1)) nil)))
                                       (not (pgt/raw-log-has-modify-p (split-nul (at r-mv 1))))))
-                       (hist-r (check-commits-history (s/split-lines (at r-lg 1)) (load-tier1-list trusted-sha) (at tr-r 1) (splits-of (at tr-r 1)) skip-review force-3 allow-mv pbs0 trusted-has-tf
+                       (hist-r (check-commits-history (s/split-lines (at r-lg 1)) (load-tier1-list trusted-sha) tls (splits-of tls) hid skip-review force-3 allow-mv pbs0 trusted-has-tf
                                                       vids tr-meta pats em-cfg e3c)) (end-pol-act (car hist-r)) (e4 (cdr hist-r))
                        ;; When Wave 2 policy is active, unified per-commit budget replay has already validated EVERY budget transition per-parent; only invoke legacy range-wide --check-budget-diff when pre-Wave-2 policy is absent.
                        (run-legacy-bud (and bud-changed (not end-pol-act)))
                        (e4b (if (and bud-changed end-pol-act (not (contains-str-p del-paths "bench/perf_guard/budgets.json"))
                                      (or (not (verify-regular-budget-blob-p bud-base)) (not (verify-regular-budget-blob-p head-sha))))
                               (cons "bench/perf_guard/budgets.json must be a regular git blob (symlinks/missing forbidden)" e4) e4))
-                       (cmp (if pr (list "--pr" "--base" base0 "--head" head-sha) (list "--base" mb-sha "--head" head-sha))) (e4c (check-os-d2 trusted-sha cmp all-paths (check-dir-density trusted-sha (append (list (cond (require-ff "--main") (pr "--pr") (t "--topic")) "--base" base0 "--head" head-sha) (split-args (splits-of (at tr-d 1)))) (pgv/cov-check-gate trusted-sha head-sha del-paths all-paths (run-ci-coverage-check trusted-sha head-sha del-paths all-paths e4b)))))
+                       (cmp (if pr (list "--pr" "--base" base0 "--head" head-sha) (list "--base" mb-sha "--head" head-sha))) (e4c (check-os-d2 trusted-sha cmp all-paths (check-dir-density trusted-sha (append (list (cond (require-ff "--main") (pr "--pr") (t "--topic")) "--base" base0 "--head" head-sha) (split-args (splits-of (coa/drop-hidden (at tr-d 1) hid)))) (pgv/cov-check-gate trusted-sha head-sha del-paths all-paths (run-ci-coverage-check trusted-sha head-sha del-paths all-paths e4b)))))
                        (e5 (run-committed-tool-checks trusted-sha mb-sha bud-base head-sha check-paths del-paths all-paths blobs base-layout layout run-legacy-bud verify-lean e4c))
                        (errs (reverse (check-doc-links trusted-sha cmp (provenance-gate trusted-sha bud-base head-sha require-ff e5)))))
                   (if (null errs) (progn (print (cat "[PASS] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "

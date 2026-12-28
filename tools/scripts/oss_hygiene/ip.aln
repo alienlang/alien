@@ -24,7 +24,7 @@
 ;;; hide a listed one.
 
 (module oss_hygiene.ip
-  (export ohi-has-blocked-host-p ohi-has-blocked-ip-p ohi-ip-selftest
+  (export ohi-has-blocked-host-p ohi-has-blocked-name-p ohi-has-blocked-ip-p ohi-ip-selftest
           ohi-raw-host-errs ohi-history-host-hits)
   (import str :as s)
   (import sh :as sh)
@@ -146,14 +146,16 @@
   (def ohi-has-blocked-host-p ((s str)) -> bool
     (scan-hosts-at s 0 (len s) -1 0 0 0 nil))
 
+  ;; True when s holds a barred identifier or a barred host. Paths are left to the caller.
+  (def ohi-has-blocked-name-p ((s str)) -> bool
+    (or (scan-tokens-at s 0 (len s) nil 2166136261) (ohi-has-blocked-host-p s)))
+
   ;; True when a line holds a local home path, a barred identifier, or a barred host.
   ;; The home path and token rules keep their older added-line reach; only hosts scan whole files.
   (def ohi-has-blocked-ip-p ((s str)) -> bool
     (or (contains-ci-p s (cat "/" "h" "o" "m" "e" "/"))
         (contains-ci-p s (cat "/" "u" "s" "e" "r" "s" "/"))
-        (scan-tokens-at s 0 (len s) nil 2166136261)
-        (ohi-has-blocked-host-p s)))
-
+        (ohi-has-blocked-name-p s)))
 
   ;; Split s on sep, refusing empty fields, a missing final separator for NUL records, and
   ;; doubled or trailing spaces in headers. The final flag says which ending is well formed.
