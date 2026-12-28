@@ -69,7 +69,7 @@
 
 ;; Driver/routing option keys that do not alter compiled output bytes (safe to ignore in Layer-3 keys).
 (def- xac-mc-driver-opt-keys () -> xac-StrList
-  (list "file" "bin" "out-obj" "mod-cache" "lib-dir" "compiler" "json" "error-format" "no-macro-cache" "emit-lib-rt" "rt-from-rev"
+  (list "no-cache" "cache-dir" "file" "bin" "out-obj" "mod-cache" "lib-dir" "compiler" "json" "error-format" "no-macro-cache" "emit-lib-rt" "rt-from-rev"
         "fast" "native" "orig-file" "target-set" "_mc-dir" "_mc-comp-fp"))
 
 ;; These stdlib cache options are inert for Windows COFF builds and do not change the module cache key.
@@ -328,7 +328,8 @@
     (put opts "_on-dep-orig-txt" (xac-on-build-pair-origs parts (xac-on-lib-roots opts) nil))
     opts))
 
-;; Compile a single --file input via import bundling + optional `--mod-cache` (single batched stat, zero-disk-write Layer-3 hit).
+;; Compile a single --file input via import bundling + optional `--mod-cache` (single batched stat, zero-disk-write Layer-3 hit)
+;; or, for --run, the run cache.
 (def- xac-do-compile-bundled ((eff-opts0 xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64) (lib-ok bool)) -> i64 (!io !fs !net !exec !try)
   (let* ((dep-att (if (and (xac-on-active-p eff-opts0) (null (get eff-opts0 "_on-snap-dir")))
                     (let* ((dr (xac-resolve-entry-deps-ex eff-opts0 file-p lib-ok))
@@ -338,6 +339,7 @@
     (if (null (car dep-att))
       (xac-compile-err-opts eff-opts0 "compile" (cdr dep-att) 1 t0)
       (let* ((eff-opts (cdr dep-att))
+             (rc (xac-rc-open eff-opts compiler))
              (mc-res (xac-mc-resolve-dir-checked eff-opts)))
     (if (eq (car mc-res) 'err)
       (xac-err-opts eff-opts "compile" (cdr mc-res) 1 t0)
@@ -350,24 +352,39 @@
                        (cons 'ok (cons mc-dir self-fp))
                        (cons 'off nil)))
              (art-elig (and (stringp self-fp) (stringp comp-fp) (xac-mc-art-eligible-p eff-opts)))
-             (bres (xac-prepare-bundle-src-opt eff-opts file-p lib-ok self-dir (cons nil compiler) pre-mc comp-rec (not art-elig) t)))
+             (bres (xac-prepare-bundle-src-opt eff-opts file-p lib-ok self-dir (cons nil compiler) pre-mc comp-rec (not (or art-elig rc)) t)))
         (cond
           ((eq (car bres) 'err)
            (xac-compile-err-opts eff-opts "compile" (cdr bres) 1 t0))
           ((or (eq (car bres) 'raw) (eq (car bres) 'direct-src))
            (let* ((is-dir (eq (car bres) 'direct-src))
                   (raw-src (if is-dir (cdr (cdr bres)) (at (cdr bres) 2)))
-                  (art-key (xac-mc-art-key eff-opts mc-dir self-fp comp-fp self-dir raw-src))
+                  (run-key0 (if rc (xac-rc-key eff-opts rc raw-src) nil))
+                  (run-hit (if run-key0 (xac-rc-lookup rc run-key0) nil))
+                  (run-dir (if run-hit (xac-rc-stage-hit eff-opts run-hit) nil))
+                  ;; A hit that cannot be copied out becomes an ordinary build that keeps nothing.
+                  (run-key (if run-hit nil run-key0))
+                  (art-key (if art-elig (xac-mc-art-key eff-opts mc-dir self-fp comp-fp self-dir raw-src) nil))
                   (art-path (if (stringp art-key) (xac-path-join mc-dir (cat "art_" art-key ".mc3")) nil))
                   (art-hit (if (stringp art-path) (xac-mc-art-read art-path art-key) nil)))
-             (if (stringp art-hit)
-               (xac-mc-publish-hit eff-opts art-hit nil t0)
-               (let* ((mv (if is-dir nil
+             (cond
+              (run-dir (xac-rc-run-hit eff-opts run-hit run-dir t0))
+              ((stringp art-hit) (xac-mc-publish-hit eff-opts art-hit nil t0))
+              (t
+               ;; The compiler must read the keyed bytes, so a standalone source is copied too. Without room for the copy, the
+               ;; file itself is compiled and nothing is kept.
+               (let* ((run-st (if (and is-dir run-key) (xac-stage-source raw-src) nil))
+                      (eff-opts (if (and run-key (or (not is-dir) (car run-st)))
+                                  (put eff-opts "_rc-put" (vec (at rc 0) run-key (at rc 2) (at rc 3)))
+                                  eff-opts))
+                      (mv (if is-dir nil
                             (let ((rv (cdr bres)))
                               (xac-finish-bundle-macros eff-opts self-dir (cons nil compiler) comp-rec (at rv 0) (at rv 1)))))
                       (eff-opts2 (if mv (xac-on-update-post-t1-origs eff-opts (at mv 4)) eff-opts))
                       (work-src (if is-dir raw-src (at mv 3)))
-                      (st-res (if (or (not is-dir) (stringp art-key)) (xac-stage-source work-src) (cons t nil))))
+                      (st-res (cond ((and run-st (car run-st)) run-st)
+                                    ((or (not is-dir) (stringp art-key)) (xac-stage-source work-src))
+                                    (t (cons t nil)))))
                  (if (not (car st-res))
                    (xac-err-opts eff-opts2 "compile" (cdr st-res) 1 t0)
                    (let* ((st-pair (cdr st-res))
@@ -376,7 +393,7 @@
                           (direct-stage (if is-dir st-pair nil))
                           (eff-work-path (if st-pair (cdr st-pair) (car (cdr bres)))))
                      (xac-compile-staged-miss eff-opts2 compiler self-dir t0 mc-dir comp-fp art-key art-path
-                       eff-work-path bpair direct-stage (if is-dir raw-src work-src))))))))
+                       eff-work-path bpair direct-stage (if is-dir raw-src work-src)))))))))
           ((eq (car bres) 'direct-fast)
            (xac-compile-staged-miss eff-opts compiler self-dir t0 mc-dir comp-fp nil nil
              (car (cdr bres)) nil nil (cdr (cdr bres))))
@@ -420,6 +437,8 @@
              (bin-p (get opts "bin")))
         (cond
           ((get opts "no-stdlib-cache") (values nil "--no-stdlib-cache"))
+          ((get opts "no-cache") (values nil "--no-cache"))
+          ((equal (xac-env-in-buf eb "ALIEN_NO_CACHE") "1") (values nil "ALIEN_NO_CACHE=1"))
           ((equal (xac-env-in-buf eb "NO_CACHE") "1") (values nil "NO_CACHE=1"))
           ((equal (xac-env-in-buf eb "ALIEN_NO_STDLIB_CACHE") "1") (values nil "ALIEN_NO_STDLIB_CACHE=1"))
           ((equal (xac-env-in-buf eb "ALIEN_NO_DERIVED_CACHE") "1") (values nil "ALIEN_NO_DERIVED_CACHE=1"))

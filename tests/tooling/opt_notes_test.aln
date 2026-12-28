@@ -778,7 +778,7 @@
       (write-file u-src (cat (read-file "lib/devtools/mod_path.aln") "\n" (read-file "lib/devtools_mods/diag_json.aln") "\n" (read-file "tools/common/xa_make_scan.aln") "\n" (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
                              (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_opt_notes.aln") "\n"
                              (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
-                             (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
+                             (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_run_cache.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
                              (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" drv-pre "\n" u-code)))
     (write-file s-acr "(def sum-loop ((n i64) (i i64) (acc i64)) -> i64 (if (fx>= i n) acc (sum-loop n (fx+ i 1) (fx+ acc i))))\n(def main () -> i64 (sum-loop 100 0 0))\n")
     (let* ((r-u    (on-exec (list "./build/alien-run" u-src)))
@@ -1042,7 +1042,12 @@
                 "printf '#!/bin/sh\\nprintf \"fixture compiler blew up\\\\n\" >&2\\nexit 2\\n' > '" d13 "/r5/fc' && chmod +x '" d13 "/r5/fc' && "
                 "printf '(def main () -> i64 9)\\n' > '" d13 "/r5/#mem.aln' && printf '%s/r5/#mem.aln\\n' '" d13 "' > '" d13 "/r5/lit.man' && "
                 "printf '(def main () misspelled)\\n' > '" d13 "/r5/diag-race.aln' && "
-                "printf '#!/bin/sh\\nprintf \"(def main () misspelled) ;; replacement never compiled\\\\n\" > \"%s/r5/diag-race.aln.new\"\\nmv \"%s/r5/diag-race.aln.new\" \"%s/r5/diag-race.aln\"\\nexec ./build/alien-compiler \"$@\"\\n' '" d13 "' '" d13 "' '" d13 "' > '" d13 "/r5/diag-wrap' && chmod +x '" d13 "/r5/diag-wrap'"))
+                "printf '#!/bin/sh\\nprintf \"(def main () misspelled) ;; replacement never compiled\\\\n\" > \"%s/r5/diag-race.aln.new\"\\n\"%s/r5/replace\" --call main >/dev/null || exit 1\\nexec ./build/alien-compiler \"$@\"\\n' '" d13 "' '" d13 "' > '" d13 "/r5/diag-wrap' && chmod +x '" d13 "/r5/diag-wrap'"))
+    ;; The wrapper replaces its input with rename(2) alone. mv(1) differs between hosts and may open the target once more.
+    (write-file (cat d13 "/r5/replace.aln")
+      (cat "(def main () -> i64 !fs (if (sys-rename \"" d13 "/r5/diag-race.aln.new\" \"" d13 "/r5/diag-race.aln\") 0 (error \"rename failed\")))\n"))
+    (let ((r (on-exec (list "./build/alien" "--file" (cat d13 "/r5/replace.aln") "--bin" (cat d13 "/r5/replace")))))
+      (on-assert (fx= (nth 0 r) 0) (cat "R6-M1 replacement helper failed to build: " (nth 2 r))))
     (write-file (cat d13 "/h1/lib/libwrap.so") (cat "INPUT(\"" d13 "/h1/c.o\" \"" d13 "/h1/lib/libth.a\")\n"))
     (write-file (cat d13 "/h1/ok.aln") "(def main () -> i64 42)\n")
     (write-file (cat d13 "/h1/gate.aln") "(def- se ((x i64)) -> i64 !io (progn (print (str x)) x))\n;; @opt-hot\n(def hk ((v !i64-vec) (n i64)) -> !i64-vec !io (let* (((v1 !i64-vec) (i64-vec-set v 0 11)) (_ (se n))) (i64-vec-set v1 1 22)))\n(def main () -> i64 !io (i64-vec-ref (hk (i64-vec-make 4 0) 7) 1))\n")
@@ -1073,7 +1078,7 @@
       (write-file u13 (cat (read-file "lib/devtools/mod_path.aln") "\n" (read-file "lib/devtools_mods/diag_json.aln") "\n" (read-file "tools/common/xa_make_scan.aln") "\n" (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
                            (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_opt_notes.aln") "\n"
                            (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
-                           (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
+                           (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_run_cache.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
                            (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" drv-pre "\n" u-body)))
     (let* ((ru  (on-exec (list "./build/alien-run" u13)))
            (r1a (on-exec (list "./build/alien" "--file" (cat d13 "/h1/ok.aln") "-O2" "--link-dir" (cat d13 "/h1/lib") "--link-lib" "wrap" "--link-exe" (cat d13 "/h1/app1") "--opt-notes-out" (cat d13 "/h1/report.json") "--json")))
@@ -1121,6 +1126,8 @@
         (on-assert (equal (nth 1 rtr) "1:1:1:1:1") (cat "R5-H1 + R6-M1 single-open invariant failed (direct:litman:litmem:drc:diag_opens=" (nth 1 rtr) ")"))
         (progn (print "[SKIP] single-open strace checks: strace not found on PATH")
                (on-assert (equal (nth 1 rtr) "SKIP:1") "R6-M1 diagnostic failure exit code != 1")))
+      (on-assert (and (on-contains (read-file (cat d13 "/r5/diag-race.aln")) "replacement never compiled") (not (on-file-exists (cat d13 "/r5/diag-race.aln.new"))))
+        "R6-M1 the compiler wrapper did not replace the source during the build")
       (on-assert (and (on-contains derr "diag-race.aln:1:14") (on-contains derr "(def main () misspelled)") (not (on-contains derr "replacement never compiled"))) "R6-M1 text error snippet uses captured snapshot bytes & original path without quoting replacement")
       (on-assert (and (fx= (nth 0 iso1) 0) (on-contains (nth 1 iso1) "\"target_bailout_count\":0")) "Design §6 E2E isolation: caller-a does NOT heat caller-x")
       (on-assert (and (fx= (nth 0 iso2) 2) (on-contains (nth 1 iso2) "\"caller-x\"") (on-contains (nth 1 iso2) "\"target_bailout_count\":1")) "Design §6 E2E reachability: helper h heats caller-x -> exit 2")
@@ -1332,7 +1339,7 @@
       (write-file v-src (cat (read-file "lib/devtools/mod_path.aln") "\n" (read-file "lib/devtools_mods/diag_json.aln") "\n" (read-file "tools/common/xa_make_scan.aln") "\n" (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
                              (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_opt_notes.aln") "\n"
                              (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
-                             (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
+                             (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_run_cache.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
                              (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" drv-pre "\n"
                              "(def- same-u-ep-p ((us list) (ep i64)) -> bool (cond ((null us) t) ((not (fx= (at (car us) 2) ep)) nil) (t (same-u-ep-p (cdr us) ep))))\n"
                              "(def- eval-cnt ((fr vec) (nm str)) -> i64 (let ((e (xac-on-eval-report fr (put (put (map) \"opt-notes\" t) \"opt-notes-fn-rev\" (list nm)) nil (map)))) (if (car e) (at (cdr e) 10) -1)))\n"

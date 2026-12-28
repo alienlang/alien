@@ -6,6 +6,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **`alien --file X --run f` keeps finished executables between runs (Linux):** a second run of an unchanged program skips the
+  compiler. A web test that takes 1.5 s to build starts in about 11 ms, and a one-line program in 4 ms instead of 11 ms.
+  - An entry belongs to the exact sources, options, compiler and `alien` binary. Output, exit codes and executable bytes are those
+    of a build without the [run cache](cli-and-tooling.md#run-cache). Failed builds and `--verify-ir` builds are never kept.
+  - `--cache-dir` or `ALIEN_RUN_CACHE_DIR` moves the cache. A directory that is not private is refused with a warning.
+    `ALIEN_CACHE_PORTABLE=1` lets a copied checkout with a copied cache hit.
+  - `--no-cache` or `ALIEN_NO_CACHE=1` turns off this cache and the macro, module and stdlib caches. `--batch`, `--emit-air`,
+    `--expand-macros`, `--verify-native` and `--pgo-emit-marks` take the flag too.
 - The Wasm32 leaf size test also finds `wasm-ld` in Homebrew's `llvm`, `lld` and `llvm@18` directories on macOS.
 - Register `fd-fchmod`, `proc-spawn-pgrp`, and `proc-kill-pgrp` in the AIR verifier's builtin closure table (restoring Phase 0 parity after `1ac5b8c205`; the `sys` template pin already matches on `main` and passed Z3 checks against live code generation).
 - The Touch clean AOT benchmark uses a shared Pure Alien UIKit entry point for both iOS backends and adds a host-only

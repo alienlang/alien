@@ -1149,7 +1149,7 @@
     (print "  --jobs <N>                Total compiler threads for --batch, 1..256 (default: available CPUs, at most 8)")
     (print "  --check-only              Run every compile check (types, uniqueness, caps), discard the artifact, never run")
     (print "  --jit-aln <path>          Run in-process W^X JIT directly via native compiler")
-    (print "  --no-macro-cache          Bypass the private macro expansion cache")
+    (print "  --no-macro-cache          Bypass the private macro expansion cache\n  --no-cache                Bypass the executable cache of --run and the macro, module and stdlib caches (not --xao-cache)\n  --cache-dir <dir>         Keep the executable cache of --run in this private directory (or ALIEN_RUN_CACHE_DIR)")
     (print "  --sandbox                 Run --jit-aln in Tier 1 hardened in-process sandbox")
     (print "  --safe-jit                Run --jit-aln in Tier 2 OS-isolated seccomp-bpf sandbox (--caps none)")
     (print "  --compile-daemon          Invoke native compiler --compile-daemon")
@@ -1338,9 +1338,10 @@
 
 ;; Consume a required string flag argument and continue parsing CLI options.
 (def xac-take-str ((flag str) (rest xac-StrList) (opts xac-Opts) (key str)) -> (xac-Result any)
-  (if (null rest)
-    (cons nil (cat "missing value for " flag))
-    (xac-parse-args-loop (cdr rest) (put opts key (car rest)))))
+  (cond
+    ((null rest) (cons nil (cat "missing value for " flag)))
+    ((and (equal key "cache-dir") (equal (car rest) "")) (cons nil "--cache-dir needs a directory, not an empty string"))
+    (t (xac-parse-args-loop (cdr rest) (put opts key (car rest))))))
 
 ;; Validates one proper argument list, preserving its spelling and treating whitespace or comments as no arguments.
 (def xac-validate-args ((raw any)) -> (xac-Result any)
@@ -1770,7 +1771,7 @@
 (def- xac-bool-flag-key ((a str)) -> any
   (cond
     ((or (equal a "--help") (equal a "-h")) "help")
-    ((equal a "--no-macro-cache") "no-macro-cache")
+    ((equal a "--no-macro-cache") "no-macro-cache") ((equal a "--no-cache") "no-cache")
     ((equal a "--reader-self-test") "reader-self-test")
     ((equal a "--sandbox") "sandbox")
     ((equal a "--safe-jit") "safe-jit")
@@ -1837,7 +1838,7 @@
 ;; Map simple string-valued CLI flags to their options map key, or nil when not a simple string flag.
 (def- xac-str-flag-key ((a str)) -> any
   (cond
-    ((equal a "--file") "file")
+    ((equal a "--cache-dir") "cache-dir") ((equal a "--file") "file")
     ((equal a "--aln-manifest") "manifest")
     ((equal a "--batch") "batch")
     ((equal a "--jit-aln") "jit-aln")

@@ -127,7 +127,8 @@
 ;; Whitelist option keys allowed with `--pgo-emit-marks`.
 (def- xac-pgo-emit-allowed-key-p ((k str)) -> bool
   (or (equal k "pgo-emit-marks") (equal k "pgo-anchor") (equal k "file") (equal k "orig-file")
-      (equal k "lib-dir") (equal k "pgo-profile") (equal k "compiler") (equal k "no-macro-cache") (equal k "json")))
+      (equal k "lib-dir") (equal k "pgo-profile") (equal k "compiler") (equal k "no-macro-cache") (equal k "no-cache")
+      (equal k "json")))
 
 ;; Reject unsupported combinations with `--pgo-emit-marks` or `--pgo-profile` (Section 6.1).
 (def- xac-pgo-conflict-err ((opts xac-Opts)) -> any
@@ -612,7 +613,7 @@
 (def- xac-win-acr-honored-flag-p ((a str)) -> bool
   (or (member a (list "--acr" "--runtime" "--target" "--file" "--out-obj" "--link-exe" "--link-lib" "--link-dir" "--lib-dir"
                       "--compiler" "--native-compiler" "--gc-size" "--caps" "--strict-types" "-O1" "--O1" "-O2" "--O2"
-                      "--shake" "--no-otel" "--no-macro-cache" "--no-stdlib-cache" "--json" "--diag-format" "--error-format"
+                      "--shake" "--no-otel" "--no-macro-cache" "--no-cache" "--no-stdlib-cache" "--json" "--diag-format" "--error-format"
                       "--warn" "--warn-error" "-Werror" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-out"
                       "--opt-notes-fn" "--opt-notes-pass"))
       (xac-starts-with-p a "--runtime=") (xac-starts-with-p a "--fp-contract=") (xac-starts-with-p a "--lib-dir=")
@@ -1070,7 +1071,7 @@
       (equal k "link-shared") (equal k "link-staticlib") (equal k "o0") (equal k "o1-set") (equal k "o2") (equal k "opt-size")
       (equal k "strict-types") (equal k "no-typecheck") (equal k "warn-mask") (equal k "warn-error") (equal k "json")
       (equal k "lib-dir") (equal k "diag-format") (equal k "error-format") (equal k "target") (equal k "target-set") (equal k "caps")
-      (equal k "args") (equal k "compiler") (equal k "darwin-tmp-link")))
+      (equal k "args") (equal k "compiler") (equal k "darwin-tmp-link") (equal k "no-cache")))
 
 ;; Return the first raw CLI flag not in the v1 `.alh` allowlist, or nil when all flags are allowed.
 (def- xac-surface-check-raw-args ((xs xac-StrList)) -> any
@@ -1084,7 +1085,7 @@
          (if (pairp (cdr xs)) (xac-surface-check-raw-args (cdr (cdr xs))) nil))
         ((or (equal a "--check-only") (equal a "-O0") (equal a "--O0") (equal a "-O1") (equal a "--O1")
              (equal a "-O2") (equal a "--O2") (equal a "-Os") (equal a "--Os") (equal a "--strict-types")
-             (equal a "--no-typecheck") (equal a "-Werror") (equal a "--warn-error") (equal a "--json")
+             (equal a "--no-typecheck") (equal a "-Werror") (equal a "--warn-error") (equal a "--json") (equal a "--no-cache")
              (equal a "--") (xac-starts-with-p a "--warn=") (xac-starts-with-p a "--diag-format=") (xac-starts-with-p a "--error-format=") (xac-starts-with-p a "--lib-dir="))
          (xac-surface-check-raw-args (cdr xs)))
         (t a)))))

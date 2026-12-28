@@ -101,7 +101,7 @@ FMT_MODULES := $(addprefix tools/fmt/xa_fmt_,core.aln fold.aln emit.aln discover
 IR_VERIFY_MODULES := lib/result.aln lib/checked_mods/wasm_checked.aln lib/checked_mods/elf_checked.aln tools/ir_verify/xa_irv_core.aln tools/ir_verify/xa_irv_fs_atomics.aln tools/ir_verify/xa_ir_verify_r2_03.aln $(addprefix tools/ir_verify/xa_irv_,dataflow.aln encoder.aln air.aln mir_pkvec.aln mir.aln mir_step.aln mir_policy.aln mir_interproc.aln a64.aln a64_csp.aln a64_csp_b.aln a64_csp_bind.aln a64_tier2.aln a64_frame.aln a64_frame_b.aln a64_hof.aln ct_air.aln ct.aln ct_a64.aln ct_zc.aln ct_leaf.aln ct_leaf_a64.aln ct_leaf_shim.aln ct_leaf_pin.aln ct_leaf_open.aln ct_guard.aln fs_p3.aln) $(addprefix tests/ir_verify/xa_irv_,tests_neg_a.aln tests_neg_b.aln tests_neg_c.aln tests_policy.aln tests_pkvec.aln tests_nhr.aln tests_a64.aln tests_a64_b.aln tests_a64_csp.aln) $(addprefix tools/ir_verify/xa_irv_,elf_bind.aln fpre_t2.aln fpre.aln fs_priv.aln fs_priv_b.aln) $(addprefix tests/ir_verify/xa_irv_,tests_sip.aln tests_leaf.aln tests_a64_hof.aln) tools/ir_verify/xa_irv_fs_win64.aln tools/ir_verify/xa_irv_fs_coff_obj.aln tests/ir_verify/xa_irv_tests_win64_enc.aln tools/ir_verify/xa_irv_fs_v256.aln tools/ir_verify/xa_irv_fs_v512.aln tools/ir_verify/xa_irv_fs_static.aln tools/ir_verify/xa_irv_fs_static_obj.aln tools/ir_verify/xa_irv_fs_array_dom.aln tools/ir_verify/xa_irv_fs_array_step.aln tools/ir_verify/xa_irv_fs_array_call.aln tools/ir_verify/xa_irv_fs_array.aln tests/ir_verify/xa_irv_tests_fs_static.aln tests/ir_verify/xa_irv_tests_fs_v512.aln tests/ir_verify/xa_irv_tests_fs_v256.aln tests/ir_verify/xa_irv_tests_fs_array_fuzz.aln tests/ir_verify/xa_irv_tests_fs_array.aln tools/ir_verify/xa_irv_validators.aln tests/ir_verify/xa_irv_tests_validators.aln tools/ir_verify/xa_irv_wasm_fs.aln tools/ir_verify/xa_irv_wasm_fs_br.aln tests/ir_verify/xa_irv_tests_wasm_fs.aln tools/ir_verify/xa_irv_selftest.aln tools/xa_ir_verify.aln
 # alien CLI source shards, in concatenation order: core/parsing, daemon/JIT, compile/eval-fast, import/macro bundler,
 # verification/pruner/streams, then the tools/xa_cli.aln driver.
-CLI_MODULES := lib/devtools/mod_path.aln lib/devtools_mods/diag_json.aln tools/common/xa_make_scan.aln $(addprefix tools/alien_cli/xa_cli_,core.aln freestanding.aln warn_unreach.aln opt_notes.aln daemon_jit.aln compile.aln compile_b.aln bundle.aln verify.aln batch.aln) tools/xa_cli.aln
+CLI_MODULES := lib/devtools/mod_path.aln lib/devtools_mods/diag_json.aln tools/common/xa_make_scan.aln $(addprefix tools/alien_cli/xa_cli_,core.aln freestanding.aln warn_unreach.aln opt_notes.aln daemon_jit.aln compile.aln compile_b.aln run_cache.aln bundle.aln verify.aln batch.aln) tools/xa_cli.aln
 # self-test source shards, in concatenation order: core/helpers, phase 0 scaffolding, phases 1-8,
 # phases 9-13, phases 14-15, phases 16-17, phases 18+, then the tools/xa_self_test.aln CLI driver.
 SELF_TEST_MODULES := tools/common/xa_make_scan.aln $(addprefix tools/self_test/xa_st_,core.aln phase0.aln phases1_8.aln phases9_13.aln phases14_15.aln phases16_17.aln phases18plus.aln t21c.aln t21a.aln) tools/xa_self_test.aln
@@ -933,6 +933,7 @@ test-mt: build/alien-compiler $(SELFTEST_COMPILER_DEP) build/alien build/alien-r
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/alien_s/als_neon_bf16_simd_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(subst 120,300,$(TIMEOUT_120)) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/toolchain/win64_test_lsp_doc_parity_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/toolchain/win64_cache_pkg_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 600 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/toolchain/run_cache_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tools/scripts/mt-swarm.aln selftest
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/mt_fuzz_oracle.aln --seed 42 --iters 2
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_diff/win64_diff_driver_test.aln
@@ -5836,12 +5837,12 @@ clean:
 # tree and any directory containing it are refused after resolving symlinks. The quoted case pattern compares the
 # resolved paths literally (no glob or backslash-escape processing).
 clean-cache:
-	@set -u; $(CACHE_PORTABLE_SH); macros=; \
-	if derived=$$(_rp_m "$$DERIVED_CACHE_DIR" 2>/dev/null) && [ "$$derived" != / ]; then macros="$$derived/macros"; fi; \
+	@set -u; $(CACHE_PORTABLE_SH); macros=; runs=; \
+	if derived=$$(_rp_m "$$DERIVED_CACHE_DIR" 2>/dev/null) && [ "$$derived" != / ]; then macros="$$derived/macros"; runs="$$derived/run"; fi; \
 	cur=$$(pwd -P) || exit 1; home=; tmpdir=; \
 	if [ -n "$${HOME:-}" ] && [ -d "$$HOME" ]; then home=$$(CDPATH= cd -P -- "$$HOME" && pwd -P) || exit 1; fi; \
 	if [ -n "$${TMPDIR:-}" ] && [ -d "$$TMPDIR" ]; then tmpdir=$$(CDPATH= cd -P -- "$$TMPDIR" && pwd -P) || exit 1; fi; \
-	for raw in "$$macros" "$(BUILD_CACHE_DIR)" "$(XAO_CACHE_DIR)" "$$DERIVED_CACHE_DIR"; do \
+	for raw in "$$macros" "$$runs" "$(BUILD_CACHE_DIR)" "$(XAO_CACHE_DIR)" "$$DERIVED_CACHE_DIR"; do \
 		[ -n "$$raw" ] || continue; \
 		while [ "$$raw" != "/" ] && [ "$$raw" != "$${raw%/}" ]; do raw="$${raw%/}"; done; \
 		if [ -L "$$raw" ]; then echo "[clean-cache] refusing '$$raw': it is a symlink, not a plain directory" >&2; continue; fi; \

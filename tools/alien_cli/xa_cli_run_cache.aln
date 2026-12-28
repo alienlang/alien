@@ -1,0 +1,284 @@
+;;; tools/alien_cli/xa_cli_run_cache.aln -- Cache of finished executables for `alien --file <src> --run <fn>`.
+;;; Shard of tools/xa_cli.aln (concatenated via Makefile CLI_MODULES right after xa_cli_compile_b.aln).
+;;; An entry `run_<key>.rc2` holds the executable of one program. The key covers the exact bundled source, every option that
+;;; can change the program, and the identity of `alien` and its compiler: by default the file stamps that one stat(1) call
+;;; reads, so a hit never reads the compiler, or their SHA-256 with ALIEN_CACHE_PORTABLE=1, so a copied cache still hits.
+;;; The cache may never fail a build that works without it: every problem here means an ordinary build.
+
+;; Options that reach only the driver or the running program, so they may not change a cached executable. An option that is
+;; neither here nor in xac-mc-hashed-opt-keys turns the cache off for that run.
+(def- xac-rc-neutral-opt-keys () -> xac-StrList
+  (list "file" "lib-dir" "compiler" "json" "error-format" "diag-format" "orig-file" "target-set" "native" "run" "args" "file-arg"
+        "aln-file-arg" "raw" "format-program" "bench" "gc-stats" "no-stdlib-cache" "cache-dir" "_self-dir"))
+
+;; Option keys `ks` in order, without the GC size keys when `drop` is set. An ELF executable is kept as compiled and gets its
+;; `--gc-size` and `--gc-max-heap` by the same patch on a hit as after a build, so all sizes share one entry.
+(def- xac-rc-without-gc ((ks xac-StrList) (drop bool) (acc xac-StrList)) -> xac-StrList
+  (if (null ks)
+    (reverse acc)
+    (xac-rc-without-gc (cdr ks) drop
+      (if (and drop (or (equal (car ks) "gc-size") (equal (car ks) "gc-max-heap"))) acc (cons (car ks) acc)))))
+
+;; The option or environment variable that turns the cache off, or nil. `--verify-ir` must run its checks every time.
+(def- xac-rc-off-switch ((opts xac-Opts) (eb any)) -> any (!fs-ro !exec !try)
+  (cond
+    ((get opts "no-cache") "--no-cache")
+    ((get opts "no-macro-cache") "--no-macro-cache")
+    ((get opts "verify-ir") "--verify-ir")
+    (t (xac-rc-env-switch eb (list "ALIEN_NO_CACHE" "NO_CACHE" "ALIEN_NO_MACRO_CACHE" "ALIEN_NO_DERIVED_CACHE" "ALIEN_SCRIPT_NO_CACHE")))))
+
+;; First of `names` that is set to 1 in the environment `eb`.
+(def- xac-rc-env-switch ((eb any) (names xac-StrList)) -> any (!fs-ro !exec !try)
+  (cond
+    ((null names) nil)
+    ((equal (xac-env-in-buf eb (car names)) "1") (cat (car names) "=1"))
+    (t (xac-rc-env-switch eb (cdr names)))))
+
+;; Value of `name` in `eb`, or nil when unset or empty.
+(def- xac-rc-env ((eb any) (name str)) -> any (!fs-ro !exec !try)
+  (let ((v (xac-env-in-buf eb name))) (if (and (stringp v) (fx> (len v) 0)) v nil)))
+
+;; Absolute form of the `--cache-dir` value `p`, or `p` itself when it cannot be made absolute.
+(def- xac-rc-abs-dir ((p str)) -> str (!fs-ro !try)
+  (let ((cwd (if (xac-abs-path-p p) nil (xac-current-dir))))
+    (cond ((null cwd) p) ((equal p ".") cwd) (t (xac-path-join cwd (if (xac-starts-with-p p "./") (sub p 2 (len p)) p))))))
+
+;; The directory the user asked for by name (--cache-dir, ALIEN_RUN_CACHE_DIR or ALIEN_CACHE_DIR), or nil. It is the only
+;; candidate, so an unsafe one turns the cache off instead of moving it.
+(def- xac-rc-own-dir ((opts xac-Opts) (eb any)) -> any (!fs-ro !exec !try)
+  (let ((flag (get opts "cache-dir")))
+    (if (stringp flag) (xac-rc-abs-dir flag) (or (xac-rc-env eb "ALIEN_RUN_CACHE_DIR") (xac-rc-env eb "ALIEN_CACHE_DIR")))))
+
+;; Default cache directories as `(abs-path . make-parent)`. There is no fallback to a shared directory.
+(def- xac-rc-default-roots ((eb any)) -> (list any) (!fs-ro !exec !try)
+  (let ((derived (xac-rc-env eb "ALIEN_DERIVED_CACHE")) (xdg (xac-rc-env eb "XDG_CACHE_HOME"))
+        (home (xac-rc-env eb "HOME")) (rt (xac-rc-env eb "XDG_RUNTIME_DIR")))
+    (cond
+      (derived (if (xac-abs-path-p derived) (list (cons (xac-path-join derived "run") t)) nil))
+      ((xac-abs-path-p xdg) (list (cons (xac-path-join xdg "alien-run") nil)))
+      (t
+       (let ((c2 (if (xac-abs-path-p rt) (list (cons (xac-path-join rt "alien-run") nil)) nil)))
+         (if (xac-abs-path-p home)
+           (cons (cons (xac-path-join home ".cache/alien-run") t) (cons (cons (xac-path-join home ".alien-run") nil) c2))
+           c2))))))
+
+;; With `ALIEN_RUN_CACHE_LOG=1`, report one cache decision on stderr.
+(def- xac-rc-log ((what str)) -> nil (!io !fs !exec !try)
+  (progn (if (equal (xac-getenv "ALIEN_RUN_CACHE_LOG") "1") (xac-write-stderr (cat "run-cache: " what "\n")) nil) nil))
+
+;; Say why there is no usable directory. A directory the user named gets a warning; the defaults are only logged. The warning
+;; is plain text, so it is left out where stderr must hold JSON diagnostics.
+(def- xac-rc-refuse ((opts xac-Opts) (own any) (dac bool)) -> nil (!io !fs !exec !try)
+  (let ((why (cond ((not (car (xac-try-read-file "/proc/self/status"))) "it cannot be checked without /proc, which only Linux has")
+                   ((not dac) "it cannot be checked by a user who bypasses file permissions, such as root")
+                   ((and (stringp own) (not (xac-abs-path-p own))) "it is not an absolute path")
+                   (t "it is not a private directory (mode 0700, no symlink, no shared parent)"))))
+    (if (and (stringp own) (not (equal (get opts "error-format") "json")))
+      (xac-write-stderr (cat "xa_cli: warning: not using the cache directory " own ": " why "\n"))
+      nil)
+    (xac-rc-log (cat "off: no cache directory: " why))))
+
+;; Soft RLIMIT_FSIZE in bytes, -1 when unlimited, or 0 when unknown. A write past it kills the process with SIGXFSZ, so every
+;; write of this file checks its size first.
+(def- xac-rc-fsize-limit () -> i64 (!fs-ro !try)
+  (let* ((r (xac-try-read-file "/proc/self/limits")) (s (if (car r) (cdr r) "")) (i (string-find s "Max file size " 0))
+         (end (if (fx< i 0) -1 (bytes-find-byte s i 10))) (row (if (fx< end 0) "" (xac-trim (sub s (fx+ i 14) end))))
+         (sp (bytes-find-byte row 0 32)) (n (xac-parse-uint (if (fx< sp 0) row (sub row 0 sp)))))
+    (cond ((xac-starts-with-p row "unlimited") -1) ((null n) 0) ((> n 1099511627776) -1) (t n))))
+
+;; True when a file of `n` bytes fits under the limit `lim`.
+(def- xac-rc-fits-p ((lim i64) (n i64)) -> bool (or (fx< lim 0) (fx<= n lim)))
+
+;; True when `path` starts with an ELF or Mach-O magic. A script is refused: what it runs is not in its own identity.
+(def- xac-rc-native-p ((path str)) -> bool (!fs !try)
+  (let* ((fd (fd-open path 256 0)) (r (if (fx< fd 0) nil (xa-try (lambda () (fd-pread fd 4 0))))) (_c (if (fx< fd 0) 0 (fd-close fd)))
+         (m (if (and r (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) "")))
+    (or (equal m (bytes-concat (list (bytes-byte 127) "ELF")))
+        (equal m (bytes-concat (list (bytes-byte 207) (bytes-byte 250) (bytes-byte 237) (bytes-byte 254)))))))
+
+;; Stamp of the compiler and of the running `alien` from one stat(1) call: `#(text paths stats)`, where the text holds each
+;; canonical path with its device, inode, size, mtime and ctime in ns, and mode. nil when either is missing or stat(1) cannot be
+;; started, for example without free file descriptors. No ordinary call sets ctime back, so equal stamps mean unchanged files.
+(def- xac-rc-stamp ((compiler str)) -> any (!fs-ro !exec !try)
+  (let* ((c (xac-realpath compiler)) (s (xac-mc-self-exe-path nil)) (paths (if (and (stringp c) (stringp s)) (list c s) nil))
+         (r (xa-try (lambda () (xac-macro-stat-fps paths)))) (fps (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (if (null fps) nil (vec (cat c "\n" (car fps) "\n" s "\n" (cadr fps)) paths fps))))
+
+;; SHA-256 of the stamped file `path`, or nil when it cannot be read. xac-tool-sha256 keeps the digest of a large file in `dir`
+;; under its stamp, so a warm run does not hash.
+(def- xac-rc-tool-digest ((dir str) (path str) (fp str)) -> any (!fs !exec !try)
+  (let* ((st (xac-try-stat path)) (r (if (xac-stat-regular-p st) (xa-try (lambda () (xac-tool-sha256 dir path (car st) fp))) nil)))
+    (if (and r (eq (at r 0) 'ok)) (at r 1) nil)))
+
+;; Identity of the tools for the key: the stamp, or both digests with ALIEN_CACHE_PORTABLE=1. As in the macro and module
+;; caches, a tool that cannot be hashed keeps its stamp.
+(def- xac-rc-tool-id ((dir str) (stamp any)) -> str (!fs !exec !try)
+  (let* ((ps (at stamp 1)) (fs (at stamp 2)) (c (if (xac-cache-portable-p) (xac-rc-tool-digest dir (car ps) (car fs)) nil))
+         (s (if c (xac-rc-tool-digest dir (cadr ps) (cadr fs)) nil)))
+    (if s (cat "sha256\n" c "\n" s) (cat "stamp\n" (at stamp 0)))))
+
+;; Open the cache for this build: `#(dir tool-id stamp-text size-limit)`, or nil when it is off or unusable.
+(def- xac-rc-open ((opts xac-Opts) (compiler str)) -> any (!io !fs !exec !try)
+  (if (or (null (get opts "run")) (not (xac-rc-eligible-p opts)))
+    (if (get opts "run") (xac-rc-log "off: an option of this build is not supported") nil)
+    (let* ((eb (xac-read-proc-env)) (sw (xac-rc-off-switch opts eb)))
+      (if sw
+        (xac-rc-log (cat "off: " sw))
+        (let* ((own (xac-rc-own-dir opts eb)) (dac (xac-macro-cache-dac-p)) (lim (xac-rc-fsize-limit))
+               (dir (if dac (xac-macro-try-roots (if own (if (xac-abs-path-p own) (list (cons own nil)) nil) (xac-rc-default-roots eb))) nil))
+               (stamp (if (and (stringp dir) (xac-rc-fits-p lim 4096)) (xac-rc-stamp compiler) nil))
+               (id (if (and stamp (xac-rc-native-p (car (at stamp 1)))) (xac-rc-tool-id dir stamp) nil)))
+          (cond
+            ((not (stringp dir)) (xac-rc-refuse opts own dac))
+            (id (vec dir id (at stamp 0) lim))
+            (t (xac-rc-log "off: the compiler cannot be identified or the file size limit is below 4096 bytes"))))))))
+
+;; True when an executable of this build can be kept: no output file, no other cache or mode, and every set option is hashed
+;; or neutral. The off switches pass, so that they can be logged.
+(def- xac-rc-eligible-p ((opts xac-Opts)) -> bool
+  (and (null (get opts "bin")) (null (get opts "opt")) (not (xac-obj-mode-p opts)) (not (xac-on-active-p opts))
+       (xac-mc-opts-allowed-loop opts (map-keys opts) (xac-mc-hashed-opt-keys)
+         (append (list "no-cache" "no-macro-cache" "verify-ir") (xac-rc-neutral-opt-keys)))))
+
+;; Run key over the cache format, the tools, every hashed option and the exact bundled source, or nil when the source is
+;; larger than a file may be, because then the compiler cannot get its own copy.
+(def- xac-rc-key ((opts xac-Opts) (rc any) (src str)) -> any (!io !fs !exec !try)
+  (if (not (xac-rc-fits-p (at rc 3) (len src)))
+    (xac-rc-log "off: the source is larger than the file size limit")
+    (xac-macro-digest
+      (cat "ALNRC2\n" (at rc 1) "\n"
+           (xac-mc-art-flags-loop opts (xac-rc-without-gc (xac-mc-hashed-opt-keys) (xac-elf-exe-target-p opts) nil) nil)
+           "\n" (str (len src)) "\n" (xac-macro-digest src)))))
+
+;; Path of entry `key`.
+(def- xac-rc-path ((dir str) (key str)) -> str (xac-path-join dir (cat "run_" key ".rc2")))
+
+;; Look up entry `key`, reporting the outcome. An executable too large to copy out is a miss, so the build reports the limit.
+(def- xac-rc-lookup ((rc any) (key str)) -> any (!io !fs !exec !try)
+  (let* ((hit0 (xac-rc-read (at rc 0) key)) (hit (if (and hit0 (xac-rc-fits-p (at rc 3) (len (cdr hit0)))) hit0 nil))
+         (_l (xac-rc-log (cat (if hit "hit " "miss ") key))))
+    hit))
+
+;; Read entry `key`: `(backend . executable-bytes)`, or nil unless it is a private regular file whose digest binds the key.
+(def- xac-rc-read ((dir str) (key str)) -> any (!fs-ro !try)
+  (let* ((path (xac-rc-path dir key)) (st (xac-try-lstat path)))
+    (if (not (and st (fx= (nth 2 st) 33152) (fx<= (car st) 134217728)))
+      nil
+      (let* ((r (xac-try-read-file path)) (raw (if (car r) (cdr r) "")) (n (len raw)))
+        (if (or (fx< n 74) (not (equal (sub raw 0 7) "ALNRC2\n")) (not (fx= (at raw 71) 10))
+                (not (equal (sub raw 7 71) (xac-macro-digest (cat "ALNRC2-SUM\n" key (sub raw 71 n))))))
+          nil
+          (let ((nl (bytes-find-byte raw 72 10))) (if (fx< nl 73) nil (cons (sub raw 72 nl) (sub raw (fx+ nl 1) n)))))))))
+
+;; Limit of the directory in bytes: ALIEN_RUN_CACHE_MAX_MB, by default 2048 MB.
+(def- xac-rc-cap () -> i64 (!fs-ro !exec !try)
+  (let ((n (xac-parse-uint (or (xac-getenv "ALIEN_RUN_CACHE_MAX_MB") "2048")))) (* (if (and n (<= n 1048576)) n 2048) 1048576)))
+
+;; Publish `(backend . bytes)` under `key` with a private temporary file and an atomic rename. An entry that would pass the
+;; file size limit or the cache limit is not written, and a failed write (full disk, quota) leaves no temporary file.
+(def- xac-rc-write ((dir str) (key str) (backend str) (body str) (lim i64)) -> nil (!fs !exec !try)
+  (let ((id (xac-read-proc-uuid)) (n (fx+ (fx+ (len body) (len backend)) 73)) (cap (xac-rc-cap)))
+    (if (or (null id) (not (xac-rc-fits-p lim n)) (fx> n cap) (fx> n 134217728))
+      nil
+      (let* ((tail (cat "\n" backend "\n" body)) (tmp (xac-path-join dir (cat ".tmp." id ".rc2"))) (path (xac-rc-path dir key))
+             (raw (cat "ALNRC2\n" (xac-macro-digest (cat "ALNRC2-SUM\n" key tail)) tail))
+             (w (xa-try (lambda () (and (bytes-write-file raw tmp 384) (sys-rename tmp path))))))
+        (if (and (eq (at w 0) 'ok) (at w 1)) (xac-rc-prune dir path cap) (progn (xa-try (lambda () (sys-unlink tmp))) nil))))))
+
+;; Publish a freshly built executable when the build asked for it. A build with diagnostics is not kept, because a hit could
+;; not repeat them, and neither is one whose compiler or `alien` changed while it ran.
+(def xac-rc-store-built ((opts xac-Opts) (compiler str) (bin-path str) (backend str) (err str)) -> nil (!fs !exec !try)
+  (let ((put-r (get opts "_rc-put")))
+    (if (and (vecp put-r) (fx= (len err) 0))
+      (let ((r (xac-try-read-file bin-path)) (now (xac-rc-stamp compiler)))
+        (if (and (car r) (fx> (len (cdr r)) 0) now (equal (at now 0) (at put-r 2)))
+          (xac-rc-write (at put-r 0) (at put-r 1) backend (cdr r) (at put-r 3))
+          nil))
+      nil)))
+
+;; Create a private directory with a random name like xac-build-staging-dir, without its mktemp process when that works. The name
+;; is as long as one from mktemp, so the build line does not grow, and a name that is taken is left to mktemp. A
+;; directory that comes out with another mode (setgid TMPDIR, narrow umask) is removed again before mktemp takes over.
+(def- xac-rc-stage-dir () -> (xac-Result str) (!fs !exec !try)
+  (let* ((id (xac-read-proc-uuid)) (dir (xac-path-join (xac-tmp-base) (cat "xa_cli_bin." (if id (sub id 0 6) ""))))
+         (made (and id (fx= (fd-mkdirat -100 dir 448) 0))) (st (if made (xac-try-lstat dir) nil)))
+    (if (and st (nth 3 st) (fx= (fxand (nth 2 st) 4095) 448))
+      (cons t dir)
+      (progn (if made (fd-unlinkat -100 dir 512) nil) (xac-build-staging-dir nil)))))
+
+;; Remove staging directory `dir`, whose program is already gone; rm(1) does it when the program left files there.
+(def- xac-rc-unstage ((dir str)) -> nil (!fs !exec)
+  (if (fx= (fd-unlinkat -100 dir 512) 0) nil (progn (xac-rm-temp-dir dir) nil)))
+
+;; Copy the executable of `hit` into a new staging directory, ready to run, and return the directory. When that fails (full
+;; disk, unusable TMPDIR, no free file descriptor, an executable the GC patch refuses), leave nothing behind and return nil for an
+;; ordinary build.
+(def- xac-rc-stage-hit ((opts xac-Opts) (hit any)) -> any (!io !fs !exec !try)
+  (let* ((sr (xa-try (lambda () (xac-rc-stage-dir)))) (dir (if (and (eq (at sr 0) 'ok) (car (at sr 1))) (cdr (at sr 1)) nil))
+         (exe (if dir (xac-path-join dir "out_bin") ""))
+         (w (if dir (xa-try (lambda () (and (bytes-write-file (cdr hit) exe 493) (car (xac-patch-elf-gc-opts opts exe))))) nil)))
+    (if (and w (eq (at w 0) 'ok) (at w 1))
+      dir
+      (progn (if dir (xac-rc-unstage dir) nil) (xac-rc-log "off: cannot copy the cached executable, building instead")))))
+
+;; Run the executable of `hit` staged in `dir` exactly as a fresh build would: the same build line, then the program.
+(def- xac-rc-run-hit ((opts xac-Opts) (hit any) (dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((exe (xac-path-join dir "out_bin"))
+         (_b (if (or (get opts "json") (get opts "acr")) nil (xac-emit-build-ok-sized opts exe (car hit) "" t0 (len (cdr hit)))))
+         (rc (xac-run-built opts exe t (car hit) t0)))
+    (xac-rc-unstage dir)
+    rc))
+
+;; Total size of the files `names` of `dir`.
+(def- xac-rc-total ((dir str) (names xac-StrList) (acc i64)) -> i64 (!fs-ro !try)
+  (if (null names)
+    acc
+    (let ((st (xac-try-lstat (xac-path-join dir (car names))))) (xac-rc-total dir (cdr names) (if st (fx+ acc (car st)) acc)))))
+
+;; Names of cache entries among `names`, without `keep`.
+(def- xac-rc-entries ((names xac-StrList) (keep str) (acc xac-StrList)) -> xac-StrList
+  (if (null names)
+    acc
+    (let ((nm (car names)))
+      (xac-rc-entries (cdr names) keep
+        (if (and (fx= (len nm) 72) (xac-starts-with-p nm "run_") (xac-str-ends-with-p nm ".rc2") (xac-macro-hex64-loop (sub nm 4 68) 0)
+                 (not (equal nm keep)))
+          (cons nm acc)
+          acc)))))
+
+;; Remove the oldest `files` of `dir` until `bytes` bytes and `count` files are gone.
+(def- xac-rc-drop ((dir str) (files xac-StrList) (bytes i64) (count i64)) -> nil (!fs !try)
+  (if (or (null files) (and (fx<= bytes 0) (fx<= count 0)))
+    nil
+    (let* ((p (xac-path-join dir (car files))) (st (xac-try-lstat p)) (ok (and st (sys-unlink p))))
+      (xac-rc-drop dir (cdr files) (if ok (fx- bytes (car st)) bytes) (if ok (fx- count 1) count)))))
+
+;; Remove temporary files that killed writers left before `cutoff`. A live writer that is this slow loses only its entry.
+(def- xac-rc-reap ((dir str) (names xac-StrList) (cutoff i64)) -> nil (!fs !try)
+  (if (null names)
+    nil
+    (let* ((nm (car names)) (p (xac-path-join dir nm))
+           (st (if (and (xac-starts-with-p nm ".tmp.") (or (xac-str-ends-with-p nm ".rc2") (xac-str-ends-with-p nm ".sha256"))) (xac-try-lstat p) nil)))
+      (if (and st (fx= (nth 2 st) 33152) (fx< (nth 1 st) cutoff)) (sys-unlink p) nil)
+      (xac-rc-reap dir (cdr names) cutoff))))
+
+;; Keep the cache under `cap` bytes and 4096 entries after writing entry `path`: past either limit, drop the oldest entries down
+;; to 3/4 of it, never the new one. A lock on the directory admits one process at a time; the others skip (-11), and the next
+;; write catches up. The kernel drops the lock of a process that dies. A file system without locks prunes unlocked, which can
+;; only drop too much. Temporary files go after ten minutes.
+(def- xac-rc-prune ((dir str) (path str) (cap i64)) -> nil (!fs !exec !try)
+  (let ((fd (fd-open dir 512 0)))
+    (if (fx< fd 0)
+      nil
+      (progn
+        (if (fx= (fd-flock fd 6) -11)
+          nil
+          (xa-try (lambda ()
+                    (let* ((st (xac-try-lstat path)) (all (sys-readdir dir)) (names (xac-rc-entries all (sub path (fx+ (len dir) 1) (len path)) nil))
+                           (n (fx+ (len names) 1)) (total (xac-rc-total dir names (if st (car st) 0))))
+                      (if st (xac-rc-reap dir all (fx- (nth 1 st) 600)) nil)
+                      (if (or (fx> total cap) (fx> n 4096))
+                        (xac-rc-drop dir (xac-mc-oldest-first dir names) (if (fx> total cap) (fx- total (fx* 3 (fx/ cap 4))) 0) (if (fx> n 4096) (fx- n 3072) 0))
+                        nil)))))
+        (fd-close fd)
+        nil))))

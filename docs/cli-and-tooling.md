@@ -2148,6 +2148,8 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   builds, and eligible single-output builds (verified on Linux ELF, Apple Silicon Mach-O `.o`, and Wasm32)
   using verified CLI/compiler fingerprints (canonical path with the full kernel stamp by default, SHA-256 digests only under `ALIEN_CACHE_PORTABLE=1`), a deny-by-default flag allowlist, key-bound SHA-256
   checksums, atomic staged output writes, and bounded pruning.
+- **`--cache-dir <dir>`:** Keep the [run cache](#run-cache) of `--run` in this private directory.
+- **`--no-cache`:** Bypass the run cache and the macro, module and stdlib caches. `--xao-cache` still works when you ask for it.
 - **`--xao-linker <path>` / `--workers <N>`:** Override `alien-link` binary path / parallel compile workers for `--xao-cache`.
 - **`--compiler`, `--native-compiler <path>`:** Native Stage-2 compiler binary (auto-probes `alien-compiler`, `xa_stage2`).
 - **`--`:** End of options; arguments after `--` are rejected by `alien` (use `--args` for function arguments).
@@ -2464,6 +2466,35 @@ PATH="$PWD/build:$PATH" ./tools/scripts/alien-pgo-profile.aln --validate marks.a
 - **Fail-closed I/O & publication:** Reads every input through a single `O_NOFOLLOW | O_NONBLOCK | REGONLY` descriptor enforcing `4 MiB` (`.alnpgo`/JSON/`--validate`), `64 MiB` (raw `perf script`/folded), and `256 MiB` (`--bin` ELF) caps while rejecting symlinks, FIFOs, control bytes, and mid-read size changes. Validates output against all `ALNPGO1` caps before publishing atomically (mode `0600`) and refuses symlinks, non-regular destinations, and aliases to any input or `--bin` ELF.
 
 ---
+
+### Run Cache
+
+On Linux, `alien --file X --run f` keeps the finished executable. A second run of an unchanged program starts it without the compiler.
+Output, exit code and executable bytes are those of a build without the cache. See the [design](designs/compiler/run-cache-design.md).
+
+- **Key:** the content of the entry and of every imported module, each option that can change the program, and the identity of the
+  compiler and of `alien`: path, device, inode, size, change times and mode. Moving or rebuilding the tools starts afresh.
+- **Portable key:** `ALIEN_CACHE_PORTABLE=1` identifies the tools by their SHA-256 instead, so a copied checkout with a copied cache
+  hits. The digests are kept too, so only the first run on a host reads the tools. As for the macro cache, setting it states that
+  the tools do not start binaries or read configs beside them.
+- **Directory:** `--cache-dir`, then `ALIEN_RUN_CACHE_DIR`, `ALIEN_CACHE_DIR`, `ALIEN_DERIVED_CACHE/run` (Makefile default),
+  `XDG_CACHE_HOME/alien-run`, `$HOME/.cache/alien-run`, `$HOME/.alien-run`, and `XDG_RUNTIME_DIR/alien-run`. It must be private (mode
+  `0700`). `alien` runs without the cache when the directory is unsafe or relative, or when the user
+  is root. It prints a warning only if one of the first three settings named the directory. An empty `--cache-dir` is an error. A relative `--cache-dir` counts from the working directory.
+- **Off switches:** `--no-cache`, `ALIEN_NO_CACHE=1`, `NO_CACHE=1`, and those of the macro expansion cache below.
+- **Builds that never use it:**
+  - `--verify-ir`, so the checks run every time.
+  - `--bin`, `--out-obj`, `--link-*`, `--lib`, `--check-only`, `--batch` and the JIT modes.
+  - `-g`, `--profile`, `--opt`, `--opt-stats`, `--opt-notes`, `--pgo-profile`, `--warn`, `--fast`, `--mod-cache`, `--stdlib-cache` and `--xao-cache`.
+    The variables `ALIEN_MOD_CACHE` and `ALIEN_STDLIB_CACHE` do not turn it off: a miss may use the module cache, and the stdlib cache
+    works only with `--bin`.
+  - `.alh` inputs, a compiler that is a script, and any option the cache does not know.
+- **Never kept:** failed builds and builds that print a diagnostic.
+- **Never in the way:** when a stored executable cannot be copied out, `alien` builds the program as if there were no cache.
+- **Size and log:** `ALIEN_RUN_CACHE_MAX_MB` (default `2048`) and 4096 entries bound the directory; the oldest entries go first.
+  `ALIEN_RUN_CACHE_LOG=1` prints each hit, miss or reason for no cache on stderr.
+- **Ship a warm cache:** set `ALIEN_CACHE_PORTABLE=1`, put `--cache-dir` inside the build tree, run the tests once, and pack both with
+  file modes kept (`tar`). The receiver sets the variable too and must trust the archive as it trusts the compiler.
 
 ### Macro Expansion Cache
 

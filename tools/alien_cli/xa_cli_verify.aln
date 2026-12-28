@@ -2146,7 +2146,7 @@
       (equal k "file") (equal k "orig-file")
       (equal k "caps")
       (equal k "opt") (equal k "opt-bin") (equal k "opt-stats")
-      (equal k "verify-bin") (equal k "compiler") (equal k "lib-dir") (equal k "no-macro-cache")
+      (equal k "verify-bin") (equal k "compiler") (equal k "lib-dir") (equal k "no-macro-cache") (equal k "no-cache")
       (equal k "json") (equal k "o2") (equal k "o1-set") (equal k "strict-types")))
 
 ;; Find the first active CLI option key incompatible with --verify-native.
