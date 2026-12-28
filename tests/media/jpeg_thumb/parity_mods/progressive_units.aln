@@ -1,0 +1,320 @@
+;;; Direct skip-AC and DC kernel units, chroma AC, DC refinement and progressive audit checks for the JPEG thumbnail suite.
+
+(module jpeg_thumb.parity_mods.progressive_units
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_color :as jcol)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-err check-work-err rep-byte bytes-of rep-str
+                                             jpg-seg jpg-dqt16 jpg-dht jpg-dht-1 jpg-sof jpg-sos jpg-dri))
+  (import jpeg_thumb.fixtures :only (check-all! check-errs! check-work-errs! run-cases! jpg-stream i64v3 i32v4
+                                     rd-s16-le jpg-dht-list))
+  (import jpeg_thumb.parity_mods.scaled_and_lenient :only (check-direct-dc8-parity))
+  (export check-skip-ac check-skip-ac-cnt test-m1c-prog-skip-ac-unit test-m1c-dc-helpers-unit build-prog-chroma-ac-420 test-m1c-prog-420-chroma-ac build-prog-dcref-gray test-m1c-prog-dcref-and-skip test-m1c-audit-regressions)
+
+  ;; Checks adversarial progressive DC-refinement/skip rejections across (dri sos ent tail msg) rows.
+  (defmacro check-dcref-errs! (lim &rest rows)
+    (let* ((ls `lim#)
+           (go (lambda (self xs)
+                 (if (null xs) nil
+                   (let ((r (car xs)))
+                     (cons `(check-err
+                              (jth/jpeg-decode-scaled
+                                (build-prog-dcref-gray ,(car r) ,(cadr r) ,(at r 2) ,(at r 3)) 8 ,ls)
+                              ,(at r 4))
+                           (self self (cdr xs))))))))
+      `(let ((,ls ,lim)) ,@(go go rows))))
+
+  ;; Asserts jcol/prog-skip-ac returns exact (exp-pos, exp-rw) on data[pos..n).
+  (def check-skip-ac ((data str) (n i64) (pos i64) (dri i64) (rst i64) (seen bool) (rw i64)
+                       (exp-pos i64) (exp-rw i64) (msg str)) -> i64 (!io)
+    (bind ((p i64) (r i64)) (jcol/prog-skip-ac data n pos dri rst seen rw)
+      (check (and (fx= p exp-pos) (fx= r exp-rw)) msg)))
+
+  ;; Builds k restart intervals separated by ordered RST0..RST7 markers (modulo 8 wrap) with stuffing and fill.
+  (def- build-rst-chain ((i i64) (k i64) (sb !strbuf)) -> str
+    (if (fx>= i k)
+      (strbuf-to-str (strbuf-push-str! sb (bytes-of '(85 255 217))))
+      (let* ((chunk (if (fx= (fxand i 1) 0) (bytes-of '(255 0 18)) (bytes-of '(52))))
+             (fill (if (fx= i 3) (bytes-of '(255 255)) (bytes-of '(255))))
+             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb chunk) fill))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (fx+ 208 (fxand i 7)))))
+        (build-rst-chain (fx+ i 1) k s2))))
+
+  ;; Asserts jcol/prog-skip-ac-count returns exact (exp-pos, exp-rw) on data[pos..n).
+  (def check-skip-ac-cnt ((data str) (n i64) (pos i64) (dri i64) (rw i64) (nblks i64)
+                           (exp-pos i64) (exp-rw i64) (msg str)) -> i64 (!io)
+    (bind ((p i64) (r i64)) (jcol/prog-skip-ac-count data n pos dri rw nblks)
+      (check (and (fx= p exp-pos) (fx= r exp-rw)) msg)))
+
+  ;; Direct unit tests for jcol/prog-skip-ac and jcol/prog-skip-ac-count: stuffing, fill, RST count/order, sub-range, budget.
+  (def test-m1c-prog-skip-ac-unit () -> i64 (!io)
+    (let* ((basic (bytes-of '(18 52 255 217)))
+           (stuffed (bytes-of '(255 0 85 255 0 255 218)))
+           (filled (bytes-of '(18 255 255 255 217)))
+           (one-rst (bytes-of '(18 255 208 52 255 217)))
+           (two-rst (bytes-of '(18 255 208 52 255 209 86 255 217)))
+           (chain10 (build-rst-chain 0 10 (strbuf-new 64)))
+           (cn (len chain10))
+           ;; Exact 4096-byte search window boundary checks (4094, 4095, 4096 prefix bytes + 0xFF 0xD9, rw=20000)
+           (eoi (bytes-of '(255 217)))
+           (w4094 (cat (rep-byte 4094 65) eoi))
+           (w4095 (cat (rep-byte 4095 65) eoi))
+           (w4096 (cat (rep-byte 4096 65) eoi)))
+      (run-cases! check-skip-ac
+        (basic 4 0 0 0 nil 100 2 98 "skip-ac basic rw=100")
+        (basic 4 0 0 0 nil -1 2 -1 "skip-ac basic unlimited")
+        (stuffed 7 0 0 0 nil 100 5 63 "skip-ac stuffed 0xFF 0x00")
+        (filled 5 0 0 0 nil 100 3 97 "skip-ac repeated 0xFF fill")
+        (chain10 cn 0 1 0 nil 400 (fx- cn 2) (fx- 160 (fx- cn 2)) "skip-ac 10 ordered RST wrap mod8")
+        (basic 2 0 0 0 nil 100 -1 98 "skip-ac honors n sub-range")
+        ((bytes-of '(255 217)) 2 0 0 0 nil 100 -1 98 "skip-ac empty entropy")
+        ((bytes-of '(255 255 217)) 3 0 0 0 nil 100 -1 97 "skip-ac empty entropy with fill")
+        ((bytes-of '(18 52)) 2 0 0 0 nil 100 -1 98 "skip-ac truncated no marker")
+        ((bytes-of '(18 255)) 2 0 0 0 nil 100 -1 98 "skip-ac truncated lone 0xFF")
+        ((bytes-of '(255 0 18 255)) 4 0 0 0 nil 100 -1 80 "skip-ac EOF retains stuffing work")
+        ((bytes-of '(255 0 255 208 255 218)) 6 0 1 0 nil 100 -1 62 "skip-ac bad tail retains stuffing and restart work")
+        (basic 4 4 0 0 nil 100 -1 100 "skip-ac pos==n")
+        (one-rst 6 0 0 0 nil 100 -1 78 "skip-ac RST with dri=0")
+        ((bytes-of '(18 255 213 52 255 217)) 6 0 1 0 nil 100 -1 78 "skip-ac mismatched RST5")
+        ((bytes-of '(18 255 209 52 255 208 52 255 217)) 9 0 1 0 nil 100 -1 75 "skip-ac out-of-order RST1")
+        ((bytes-of '(18 255 208 255 209 52 255 217)) 8 0 1 0 nil 100 -1 60 "skip-ac empty RST interval")
+        ((bytes-of '(18 255 208 255 217)) 5 0 1 0 nil 100 -1 79 "skip-ac empty tail after RST")
+        (basic 4 0 0 0 nil 0 -3 0 "skip-ac rw=0 budget")
+        (basic 4 0 0 0 nil 2 -3 0 "skip-ac rw=2 budget")
+        (basic 4 0 0 0 nil 3 -3 0 "skip-ac rw=3 marker-pair budget")
+        (basic 4 0 0 0 nil 4 2 2 "skip-ac rw=4 exact passes")
+        (stuffed 7 0 0 0 nil 17 -3 0 "skip-ac cannot pay for the first stuffed pair")
+        (stuffed 7 0 0 0 nil 38 -3 0 "skip-ac stuffed scan one unit short")
+        (stuffed 7 0 0 0 nil 39 5 2 "skip-ac stuffed scan exact budget")
+        (stuffed 7 0 0 0 nil -1 5 -1 "skip-ac stuffed scan unlimited")
+        (w4094 4096 0 0 0 nil 20000 4094 15906 "skip-ac window 4094")
+        (w4095 4097 0 0 0 nil 20000 4095 15905 "skip-ac window 4095")
+        (w4096 4098 0 0 0 nil 20000 4096 15904 "skip-ac window 4096"))
+      ;; Exact restart count checks via prog-skip-ac-count
+      (run-cases! check-skip-ac-cnt
+        (basic 4 0 1 100 1 2 98 "skip-ac-cnt 1blk dri=1 0RST ok")
+        (one-rst 6 0 1 21 2 -3 0 "skip-ac restart dispatch one unit short")
+        (one-rst 6 0 1 22 2 4 2 "skip-ac restart dispatch exact budget")
+        (one-rst 6 0 1 100 1 -1 78 "skip-ac-cnt 1blk extra RST0 rejected")
+        (one-rst 6 0 1 100 2 4 80 "skip-ac-cnt 2blk dri=1 1RST ok")
+        (basic 4 0 1 100 2 -1 96 "skip-ac-cnt 2blk missing RST0 rejected")
+        (two-rst 9 0 1 100 2 -1 59 "skip-ac-cnt 2blk extra RST1 rejected")
+        (chain10 cn 0 1 400 11 (fx- cn 2) (fx- 160 (fx- cn 2)) "skip-ac-cnt 11blk 10RST ok")
+        (chain10 cn 0 1 400 10 -1 (fx- 160 cn) "skip-ac-cnt 10blk excess RST rejected")
+        (chain10 cn 0 1 400 12 -1 (fx- 160 cn) "skip-ac-cnt 12blk missing RST rejected")
+        (basic 4 0 0 100 4 2 98 "skip-ac-cnt dri=0 0RST ok")
+        (one-rst 6 0 0 100 4 -1 78 "skip-ac-cnt dri=0 stray RST rejected")
+        (basic 4 0 1 100 0 -1 0 "skip-ac-cnt nblks=0 rejected")
+        (one-rst 6 0 1 3 2 -3 0 "skip-ac-cnt budget exhausted")
+        (w4094 4096 0 0 20000 4 4094 15906 "skip-ac-cnt window 4094")
+        (w4095 4097 0 0 20000 4 4095 15905 "skip-ac-cnt window 4095")
+        (w4096 4098 0 0 20000 4 4096 15904 "skip-ac-cnt window 4096")))
+    0)
+
+  ;; Scatters 4 DC values into a fresh 8-byte compact stride-2 u8-vec.
+  (def- dc2-vec ((a i64) (b i64) (c i64) (d i64)) -> u8-vec
+    (jcol/prog-scatter-dc! (i32v4 a b c d) (u8-vec-make 8 0) 0 4 nil 2))
+
+  ;; Direct unit tests for prog-scatter-dc!, prog-copy-dc!, prog-render-dc8, prog-dc8-memory-ok?, and compact 4:2:0 scale-8.
+  (def test-m1c-dc-helpers-unit () -> i64 (!io)
+    ;; prog-scatter-dc! compact stride=2 first pass + 2 refinement passes + full stride=128
+    (let* ((dc0 (i32v4 12 -12 8 0)) (dc1 (i32v4 2 2 0 1)) (dc2 (i32v4 1 0 1 0))
+           ((c2 !u8-vec) (jcol/prog-scatter-dc! dc0 (u8-vec-make 8 0) 0 4 nil 2))
+           ((c2a !u8-vec) (jcol/prog-scatter-dc! dc1 c2 0 4 t 2))
+           (c2f (jcol/prog-scatter-dc! dc2 c2a 0 4 t 2))
+           ((c128 !u8-vec) (jcol/prog-scatter-dc! dc0 (u8-vec-make 512 0) 0 4 nil 128))
+           (c128f (jcol/prog-scatter-dc! dc1 c128 0 4 t 128))
+           ;; prog-copy-dc! from non-zero src offset with first + refine
+           ((dst1 !u8-vec) (jcol/prog-copy-dc! (u8-vec-make 4 0) (dc2-vec 0 0 12 -8) 4 0 2 nil))
+           (dst2 (jcol/prog-copy-dc! dst1 (dc2-vec 0 0 1 2) 4 0 2 t))
+           ;; prog-render-dc8 gray + clamping + 4:4:4 + unsigned 16-bit DQT q0=32768 + guard checks
+           (qt (i64-vec-make 64 16)) (bw (i64v3 2 2 2)) (z8 (u8-vec-make 8 0))
+           (gpx (jcol/prog-render-dc8 16 16 1 1024 c2f z8 z8 qt qt qt bw bw))
+           (clpx (jcol/prog-render-dc8 16 16 1 1024 (dc2-vec 200 -200 0 0) z8 z8 qt qt qt bw bw))
+           (rgb (jcol/prog-render-dc8 16 16 3 1024 z8 z8 (dc2-vec 20 0 0 0) qt qt qt bw bw))
+           (qt32k (i64-vec-set (i64-vec-make 64 16) 0 32768))
+           (qt0 (i64-vec-set (i64-vec-make 64 16) 0 0))
+           (dc1v (dc2-vec 1 -1 0 0))
+           (r32k (jcol/prog-render-dc8 16 16 1 1024 dc1v z8 z8 qt32k qt32k qt32k bw bw))
+           ;; Admission reserves portable AC scratch on every target; 12MP 4:2:0 fits 20 MiB, gray fits 2 MiB.
+           (bw420 (i64v3 500 250 250)) (bh420 (i64v3 375 188 188)) (hs420 (i64v3 2 1 1))
+           (bwg (i64-vec-make 1 500)) (bhg (i64-vec-make 1 375)) (hsg (i64-vec-make 1 1))
+           (bw1 (i64-vec-make 1 1))
+           ;; Compact 2B/block Y + full 128B/block chroma in prog-render-420-scaled-r5 at eff-s=8
+           (c-zero (u8-vec-make 128 0)) (c-ac (u8-vec-set (u8-vec-make 128 0) 2 20))
+           (r0 (jcol/prog-render-420-scaled-r5 16 16 8 1048576 z8 c-zero c-zero qt qt qt 2 2 1 1))
+           (r1 (jcol/prog-render-420-scaled-r5 16 16 8 1048576 z8 c-ac c-zero qt qt qt 2 2 1 1)))
+      (check-all!
+        ((and (fx= (rd-s16-le c2f 0) 15) (fx= (rd-s16-le c2f 2) -10)
+              (fx= (rd-s16-le c2f 4) 9) (fx= (rd-s16-le c2f 6) 1)) "prog-scatter-dc! stride=2 multi-refine exact")
+        ((and (fx= (rd-s16-le c128f 0) 14) (fx= (rd-s16-le c128f 128) -10) (fx= (u8-vec-ref c128f 2) 0))
+         "prog-scatter-dc! stride=128 preserves AC slots")
+        ((and (fx= (rd-s16-le dst2 0) 13) (fx= (rd-s16-le dst2 2) -6)) "prog-copy-dc! src+refine exact")
+        ((and (fx= (u8-vec-len gpx) 4) (fx= (u8-vec-ref gpx 0) 158) (fx= (u8-vec-ref gpx 1) 108)
+              (fx= (u8-vec-ref gpx 2) 146) (fx= (u8-vec-ref gpx 3) 130)) "prog-render-dc8 gray exact")
+        ((and (fx= (u8-vec-ref clpx 0) 255) (fx= (u8-vec-ref clpx 1) 0)) "prog-render-dc8 clamp [0,255]")
+        ((and (fx= (u8-vec-len rgb) 12) (fx> (u8-vec-ref rgb 0) 160) (fx< (u8-vec-ref rgb 1) 120)
+              (fx= (u8-vec-ref rgb 3) 128) (fx= (u8-vec-ref rgb 4) 128)) "prog-render-dc8 4:4:4 YCbCr->RGB exact")
+        ((fx= (u8-vec-len (jcol/prog-render-dc8 0 16 1 1024 c2f z8 z8 qt qt qt bw bw)) 0) "dc8 w=0 empty")
+        ((fx= (u8-vec-len (jcol/prog-render-dc8 16 16 2 1024 c2f z8 z8 qt qt qt bw bw)) 0) "dc8 nf=2 empty")
+        ((fx= (u8-vec-len (jcol/prog-render-dc8 16 16 1 1024 (u8-vec-make 7 0) z8 z8 qt qt qt bw bw)) 0) "dc8 short c0")
+        ((fx= (u8-vec-len (jcol/prog-render-dc8 16 16 3 1024 z8 (u8-vec-make 7 0) z8 qt qt qt bw bw)) 0) "dc8 short c1")
+        ((fx= (u8-vec-len (jcol/prog-render-dc8 16 16 1 2 c2f z8 z8 qt qt qt bw bw)) 0) "dc8 max-bytes cap")
+        ;; Unsigned 16-bit DQT q0=32768 with DC=+1 must clamp to 255 (never wrap negative to 0); q0=0/65536 rejected
+        ((and (fx= (u8-vec-len r32k) 4) (fx= (u8-vec-ref r32k 0) 255) (fx= (u8-vec-ref r32k 1) 0))
+         "prog-render-dc8 unsigned DQT 32768 DC+1=>255 DC-1=>0")
+        ((fx= (u8-vec-len (jcol/prog-render-dc8 16 16 1 1024 dc1v z8 z8 qt0 qt qt bw bw)) 0) "dc8 q0=0 empty")
+        ((not (jcol/prog-dc8-memory-ok? 4000 3000 3 bw420 bh420 hs420 2 16777216)) "dc8-mem 12MP 420 reserves portable AC scratch")
+        ((jcol/prog-dc8-memory-ok? 4000 3000 3 bw420 bh420 hs420 2 20971520) "dc8-mem 12MP 420 fits 20MiB")
+        ((not (jcol/prog-dc8-memory-ok? 4000 3000 3 bw420 bh420 hs420 2 1048576)) "dc8-mem 12MP 420 rejects 1MiB")
+        ((jcol/prog-dc8-memory-ok? 4000 3000 1 bwg bhg hsg 1 2097152) "dc8-mem 12MP gray fits 2MiB")
+        ((not (jcol/prog-dc8-memory-ok? 8 8 1 bw1 bw1 hsg 1 66000)) "dc8-mem 8-table reserve rejects 66000B")
+        ((not (jcol/prog-dc8-memory-ok? 0 16 1 bwg bhg hsg 1 1048576)) "dc8-mem w=0 rejected")
+        ((not (jcol/prog-dc8-memory-ok? 16 16 2 bw420 bh420 hs420 1 1048576)) "dc8-mem nf=2 rejected")
+        ((and (fx= (u8-vec-len r0) 12) (fx= (u8-vec-ref r0 2) 128)) "compact 420 s8 neutral")
+        ((and (fx= (u8-vec-len r1) 12) (not (fx= (u8-vec-ref r1 2) (u8-vec-ref r1 5)))) "compact 420 s8 preserves chroma AC")
+        ((fx= (u8-vec-len (jcol/prog-render-420-scaled-r5 16 16 8 1048576 (u8-vec-make 7 0) c-zero c-zero qt qt qt 2 2 1 1)) 0)
+         "compact 420 s8 short c0 empty")))
+    0)
+
+  ;; Builds a 16x16 progressive 4:2:0 JPEG with DC=0, nonzero Y AC, and toggleable strong Cb/Cr k=1..2 AC.
+  (def build-prog-chroma-ac-420 ((with-chroma-ac? bool)) -> str
+    ;; DC table 0: '0' -> cat 0. AC table 0: '0' -> EOB (0x00), '10' -> r=0,sz=4 (0x04).
+    ;; Y AC: 4 blocks of (10 1111 0) = 28 bits + 4 pad 1s -> 0xBD 0x7A 0xF5 0xEF.
+    ;; Cb AC: 10 1111 (+15 at k=1) 10 0000 (-15 at k=2) 0 (EOB) 111 -> 0xBE 0x07.
+    ;; Cr AC: 10 0000 (-15 at k=1) 10 1111 (+15 at k=2) 0 (EOB) 111 -> 0x82 0xF7.
+    (jpg-stream
+      (jpg-dqt16) (jpg-dht-1 0) (jpg-dht 16 '(1 1) '(0 4))
+      (jpg-sof 194 16 16 '(3 1 34 0 2 17 0 3 17 0))
+      (jpg-sos '(3 1 0 2 0 3 0 0 0 0)) (bytes-of '(0))
+      (jpg-sos '(1 1 0 1 63 0)) (bytes-of '(189 122 245 239))
+      (jpg-sos '(1 2 0 1 63 0)) (if with-chroma-ac? (bytes-of '(190 7)) (bytes-of '(127)))
+      (jpg-sos '(1 3 0 1 63 0)) (if with-chroma-ac? (bytes-of '(130 247)) (bytes-of '(127)))))
+
+  ;; Proves nonzero Cb/Cr AC coefficients survive 4:2:0 scale-1/8 decode (2x2 chroma IDCT vs 1x1 Y IDCT).
+  (def test-m1c-prog-420-chroma-ac () -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (j-no (build-prog-chroma-ac-420 nil)) (j-ac (build-prog-chroma-ac-420 t))
+           (im-no (unwrap-ok (jth/jpeg-decode-scaled j-no 8 lim) "420 no-chroma-ac s8"))
+           (im-ac (unwrap-ok (jth/jpeg-decode-scaled j-ac 8 lim) "420 with-chroma-ac s8"))
+           (p00-r (img/image-byte-at im-ac 0)) (p00-b (img/image-byte-at im-ac 2))
+           (p10-r (img/image-byte-at im-ac 3)) (p10-b (img/image-byte-at im-ac 5))
+           (p01-r (img/image-byte-at im-ac 6)) (p01-b (img/image-byte-at im-ac 8)))
+      (check-all!
+        ((and (fx= (img/image-width im-no) 2) (fx= (img/image-height im-no) 2)
+              (fx= (img/image-byte-at im-no 0) 128) (fx= (img/image-byte-at im-no 2) 128)
+              (fx= (img/image-byte-at im-no 9) 128)) "420 zero chroma AC is flat 128")
+        ((and (not (fx= p00-b p10-b)) (not (fx= p00-b p01-b))
+              (not (fx= p00-r p10-r)) (not (fx= p00-r p01-r)))
+         "420 scale-8 preserves both horizontal and vertical chroma AC"))
+      (if (jcol/prog-idct-r5-hw-ok?) (check-direct-dc8-parity j-ac "420 chroma-ac s8") 0))
+    0)
+
+  ;; Shared DQT + DC/AC DHT tables for synthetic progressive DC-refinement + stuffed-AC tests.
+  ;; DC table 0: '0'->0, '10'->cat2, '110'->cat3. AC table 0: '0'->EOB(0x00), '10'->0x03(r0,s3), '110'->0x08(r0,s8).
+  (def- dcref-common-hdr () -> str
+    (cat (jpg-dqt16) (jpg-dht 0 '(1 1 1) '(0 2 3)) (jpg-dht 16 '(1 1 1) '(0 3 8))))
+
+  ;; Builds a 16x16 progressive grayscale JPEG with 3-pass DC refinement (0->2, 2->1, 1->0) and stuffed/filled AC scan.
+  ;; Expected 2x2 scale-8 pixels are exactly [158, 130, 148, 128] for both dri=0 and dri=1.
+  (def build-prog-dcref-gray ((dri i64) (ac-sos str) (ac-ent str) (tail str)) -> str
+    (let* ((dri-seg (if (fx> dri 0) (jpg-dri dri) ""))
+           (ent-dc0 (bytes-of (if (fx> dri 0) '(191 255 208 127 255 209 175 255 210 127) '(184 169))))
+           (ent-dc1 (bytes-of (if (fx> dri 0) '(255 0 255 208 127 255 209 255 0 255 210 127) '(175))))
+           (ent-dc2 (bytes-of (if (fx> dri 0) '(255 0 255 208 255 0 255 209 127 255 210 127) '(207)))))
+      (cat (bytes-of '(255 216)) (dcref-common-hdr) dri-seg (jpg-sof 194 16 16 '(1 1 17 0))
+           (jpg-sos '(1 1 0 0 0 2)) ent-dc0 ac-sos ac-ent
+           (jpg-sos '(1 1 0 0 0 33)) ent-dc1 (jpg-sos '(1 1 0 0 0 16)) ent-dc2 tail)))
+
+  ;; Builds a 16x16 progressive 4:4:4 JPEG with 2-pass DC refinement (0->1, 1->0) and stuffed AC scans (dri=0 or 1).
+  (def- build-prog-dcref-444 ((dri i64)) -> str
+    (let* ((dri-seg (if (fx> dri 0) (jpg-dri dri) ""))
+           ;; MCU0: Y=+3(1011), Cb=-2(1001), Cr=+2(1010); MCU1..3: 0,0,0 -> identical DCs for dri=0 & dri=1 when MCU1 diffs reset
+           (ent-dc0 (bytes-of (if (fx> dri 0) '(185 175 255 208 31 255 209 31 255 210 31) '(185 168 169 3))))
+           (ent-yac (bytes-of (if (fx> dri 0) '(190 255 0 127 255 208 127 255 255 209 127 255 210 127) '(190 255 0 15 255 255))))
+           (ent-dc1 (bytes-of (if (fx> dri 0) '(191 255 208 95 255 209 223 255 210 63) '(171 31)))))
+      (jpg-stream (dcref-common-hdr) dri-seg (jpg-sof 194 16 16 '(3 1 17 0 2 17 0 3 17 0))
+                  (jpg-sos '(3 1 0 2 0 3 0 0 0 1)) ent-dc0 (jpg-sos '(1 1 0 1 63 0)) ent-yac
+                  (jpg-sos '(3 1 0 2 0 3 0 0 0 16)) ent-dc1)))
+
+  ;; Tests exact multi-pass DC refinement, stuffed 0xFF 0x00 + fill 0xFF in AC scans, and malformed SOS/RST/marker checks.
+  (def test-m1c-prog-dcref-and-skip () -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (eoi (bytes-of '(255 217)))
+           (ac-sos (jpg-sos '(1 1 0 1 63 0)))
+           ;; Valid stuffed 0xFF 0x00 + repeated 0xFF fill prefix before next SOS
+           (ac-good0 (bytes-of '(190 255 0 15 255 255)))
+           (ac-good1 (bytes-of '(190 255 0 127 255 208 127 255 255 209 127 255 210 127)))
+           (jg0 (build-prog-dcref-gray 0 ac-sos ac-good0 eoi))
+           (jg1 (build-prog-dcref-gray 1 ac-sos ac-good1 eoi))
+           (im0 (unwrap-ok (jth/jpeg-decode-scaled jg0 8 lim) "dcref gray dri=0"))
+           (im1 (unwrap-ok (jth/jpeg-decode-scaled jg1 8 lim) "dcref gray dri=1"))
+           (j40 (build-prog-dcref-444 0)) (j41 (build-prog-dcref-444 1))
+           (m40 (unwrap-ok (jth/jpeg-decode-scaled j40 8 lim) "dcref 444 dri=0"))
+           (m41 (unwrap-ok (jth/jpeg-decode-scaled j41 8 lim) "dcref 444 dri=1"))
+           ;; Work-budget exhaustion inside large stuffed AC scan
+           (j-big (build-prog-dcref-gray 0 ac-sos (cat (rep-str (bytes-of '(255 0)) 600 (strbuf-new 1200)) (bytes-of '(15))) eoi)))
+      ;; Exact 3-pass DC refinement pixels [158, 130, 148, 128] and DRI=0 == DRI=1 parity
+      (check-all!
+        ((and (fx= (img/image-byte-at im0 0) 158) (fx= (img/image-byte-at im0 1) 130)
+              (fx= (img/image-byte-at im0 2) 148) (fx= (img/image-byte-at im0 3) 128))
+         "dcref gray dri=0 exact [158,130,148,128]")
+        ((img/image-equal? im0 im1) "dcref gray dri=0 == dri=1")
+        ((img/image-equal? m40 m41) "dcref 444 dri=0 == dri=1"))
+      (run-cases! check-direct-dc8-parity
+        (jg0 "dcref gray dri=0") (jg1 "dcref gray dri=1") (j40 "dcref 444 dri=0") (j41 "dcref 444 dri=1"))
+      ;; Adversarial skip/marker/SOS/restart rejections at scale 8
+      (check-dcref-errs! lim
+        (1 ac-sos (bytes-of '(127 255 213 127 255 209 127 255 210 127)) eoi "mismatched RST5 in skipped AC scan rejected")
+        (0 ac-sos (bytes-of '(127 255 208 127)) eoi "stray RST0 with dri=0 in skipped AC scan rejected")
+        (0 ac-sos ac-good0 (cat (bytes-of '(255 216)) eoi) "dup SOI after skipped AC scan rejected")
+        (0 ac-sos ac-good0 (cat (jpg-sof 194 16 16 '(1 1 17 0)) eoi) "unexpected SOF2 after skipped AC scan rejected")
+        (0 ac-sos ac-good0 "" "missing EOI rejected")
+        (0 (jpg-sos '(1 1 0 0 5 0)) ac-good0 eoi "malformed SOS Ss=0 Se=5 rejected")
+        (0 (jpg-sos '(1 1 0 10 5 0)) ac-good0 eoi "malformed SOS Ss>Se rejected")
+        (0 (jpg-sos '(1 99 0 1 63 0)) ac-good0 eoi "malformed SOS unknown comp 99 rejected")
+        (0 (jpg-sos '(1 1 0 1 63 32)) ac-good0 eoi "malformed SOS Ah=2 Al=0 rejected"))
+      (check-work-err (jth/jpeg-decode-scaled-work j-big 8 lim 900) "large skipped AC scan"))
+    0)
+
+  ;; Builds an 8-table (4 DC + 4 AC) 8x8 progressive gray JPEG for 393,216 B table-reserve admission testing.
+  (def- build-eight-table-gray-prog () -> str
+    (jpg-stream (jpg-dqt16) (jpg-dht-list '(0 1 2 3 16 17 18 19) (strbuf-new 256))
+                (jpg-sof 194 8 8 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(127))))
+
+  ;; Builds an 8x8 progressive gray JPEG with 16-bit unsigned DQT q0=32768 and DC=+1 (expected scale-8 pixel = 255).
+  (def- build-dqt32768-gray-prog () -> str
+    ;; DC table 0: '0' -> cat 0, '10' -> cat 1; entropy '10 1 11111' = 0xBF encodes DC=+1.
+    (jpg-stream (jpg-seg 219 (cat (bytes-of '(16 128 0)) (rep-byte 126 1)))
+                (jpg-dht 0 '(1 1) '(0 1)) (jpg-sof 194 8 8 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(191))))
+
+  ;; Tests review-audit regressions: 8-table gray<66KB Err, 2-block DRI=1 AC missing RST0 Err, DQT=32768 DC+1=>255, DC DRI garbage DoS.
+  (def test-m1c-audit-regressions () -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (lim66k (img/image-limits-i64 16384 16384 268435456 66000))
+           (j8t (build-eight-table-gray-prog)) (j32k (build-dqt32768-gray-prog))
+           ;; 16x8 (2 blocks) progressive gray with DRI=1
+           (sof2 (jpg-sof 194 16 8 '(1 1 17 0))) (dri1 (jpg-dri 1))
+           (sos-dc (jpg-sos '(1 1 0 0 0 0))) (sos-ac (jpg-sos '(1 1 0 1 63 0)))
+           ;; Two-block gray AC scan missing required RST0 between block 0 and block 1
+           (j-miss-rst (jpg-stream (dcref-common-hdr) dri1 sof2 sos-dc (bytes-of '(127 255 208 127)) sos-ac (bytes-of '(63))))
+           ;; Two-block gray DC scan with huge garbage padding before RST0 (DRI garbage DoS)
+           (j-dc-dos (jpg-stream (dcref-common-hdr) dri1 sof2 sos-dc (bytes-of '(127)) (rep-byte 4000 85) (bytes-of '(255 208 127))))
+           (im32k (unwrap-ok (jth/jpeg-decode-scaled j32k 8 lim) "unsigned DQT 32768 s8"))
+           (pr32k (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 j32k 8 lim 100000000) "direct unsigned DQT 32768 s8")))
+      ;; (1) Eight-table gray under 66,000 B rejected (393,216 B table reserve); (2) DRI=1 AC missing RST0 rejected
+      (check-errs!
+        ((jth/jpeg-decode-scaled j8t 8 lim66k) "eight-table gray under 66000B rejected")
+        ((jpg/jpeg-decode-prog-scaled-r5 j8t 8 lim66k 100000000) "direct eight-table gray under 66000B rejected")
+        ((jth/jpeg-decode-scaled j-miss-rst 8 lim) "DRI=1 2-block gray AC missing RST0 rejected")
+        ((jpg/jpeg-decode-prog-scaled-r5 j-miss-rst 8 lim 100000000) "direct DRI=1 2-block AC missing RST0 rejected"))
+      ;; (3) Unsigned 16-bit DQT q0=32768 with DC=+1 must decode to 255
+      (check-all!
+        ((fx= (img/image-byte-at im32k 0) 255) "DQT=32768 DC=+1 => 255")
+        ((fx= (img/image-byte-at (car pr32k) 0) 255) "direct DQT=32768 DC=+1 => 255"))
+      ;; (4) Huge garbage before RST0 in DC scan must exhaust tight work budget
+      (check-work-errs!
+        ((jth/jpeg-decode-scaled-work j-dc-dos 8 lim 1500) "DC DRI garbage DoS")
+        ((jpg/jpeg-decode-prog-scaled-r5 j-dc-dos 8 lim 1500) "direct DC DRI garbage DoS")))
+    0))
