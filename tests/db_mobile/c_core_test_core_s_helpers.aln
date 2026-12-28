@@ -10,13 +10,12 @@
   (import core_s_helpers.core_s_mutants :only (core-s-load-mutants core-s-persist-mutants core-s-rotate-mutants
                                         core-s-scan-mutants durable-mutants reply-mutants rpc-mutants
                                         vector-mutants))
-  (import core_s_helpers.shims :as shims)
   (import core_s_helpers.shims :only (core-s-persist-wipe-src))
   (import core_s_helpers.diff_src :only (core-s-diff-src-1 core-s-diff-src-2 core-s-diff-src-3 core-s-name-src-1
                                          core-s-name-src-b))
   (import core_s_helpers.runner :only (run-c-drv run-core-s-walk-check run-walk-list walk-spec wd-objs))
   (export run-core-s-diff-check run-core-s-name-check run-core-s-walk run-core-s-persist-wipe-check
-          run-rpc-checks durable-mock durable-retries vec-export-probe vec-oom-prelude)
+          run-rpc-checks)
 
   ;; Build and run the ckpt_persist_locked heap wipe white-box driver (ASan/UBSan when available) against the objects
   ;; c_core_suite.aln already compiled into wd.
@@ -78,10 +77,4 @@
   (def run-core-s-name-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
     (run-c-drv root wd cc "core_s_name_drv" (cat (core-s-name-src-1) (core-s-name-src-b))
                (cons hc-obj (append (wd-objs wd (list "adm_core_leaf_s.o" "adm_core_s.o")) (list "-lpthread" "-lm")))
-               nil "[PASS] adm_core_s engine-name differential"))
-
-  ;; Fixtures that other suites take from this module.
-  (def durable-mock () -> str (shims/durable-mock))
-  (def durable-retries () -> str (shims/durable-retries))
-  (def vec-export-probe () -> str (shims/vec-export-probe))
-  (def vec-oom-prelude () -> str (shims/vec-oom-prelude)))
+               nil "[PASS] adm_core_s engine-name differential")))

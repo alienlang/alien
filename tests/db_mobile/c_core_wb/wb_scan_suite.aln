@@ -1,0 +1,213 @@
+;;; tests/db_mobile/c_core_wb/wb_scan_suite.aln -- What an open does with files that no manifest names: suspect logs, extra
+;;; segments and the largest checkpoint and log numbers, on the real engine and seal profiles. Run by c_core_suite.aln.
+
+(import adm_test_ffi :as tf)
+(import wb_base :as b)
+(import wb_env :as en)
+
+(extern-c c-rotate "pump_rotate_log_locked" ((db c-ptr)) -> i32)
+(extern-c c-open-ro "adm_db_open" ((sh c-ptr) (nm c-str) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
+(extern-c c-open-defs "adm_db_open_with_opts" ((sh c-ptr) (nm c-str) (o c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
+(extern-c c-get "adm_store_handle_read_file" ((h c-ptr) (nm c-ptr) (off u64) (dst c-ptr) (mx u64) (ogot c-ptr)) -> i32)
+(extern-c c-dup "dup" ((fd i32)) -> i32)
+
+;; The largest log and checkpoint number.
+(def- top () -> int 1152921504606846975)
+
+;; True iff db is open, row pk can be written and it closes.
+(def- write-close ((e en/Env) (db int) (pk i64)) -> bool !ffi (and (fx= (en/write-row e db pk) 0) (en/close-ok db)))
+
+;; Write row pk to database nm and add file fn of n bytes: zeros, or with cp the bytes of the active log and then zeros.
+;; Returns a descriptor of its directory, or -1.
+(def- plant ((e en/Env) (nm str) (sealed bool) (pk i64) (fn str) (n i64) (cp bool)) -> i64 (!io !ffi)
+  (let ((p (tf/xalloc n)) (db (en/open-db e nm sealed)) (got (b/raw 8)))
+    (en/ck e "scan: open to plant" (and (not (= db 0)) (not (= p 0))))
+    (if (= db 0)
+      (progn (tf/xfree p) -1)
+      (let ((h (en/gp e db "AdmDbHandle.store_h")))
+        (en/ck e "scan: write before plant" (fx= (en/write-row e db pk) 0))
+        (if cp (c-get h (en/gp e db "AdmDbHandle.active_log_name") 0 p n got) nil)
+        (en/ck e "scan: active log prefix" (or (not cp) (>= (b/q got 0) 36)))
+        (en/ck e "scan: plant" (en/write-at e db fn p n))
+        (let ((fd (c-dup (tf/handle-ed-fd h))))
+          (en/ck e "scan: close after plant" (en/close-ok db))
+          (tf/xfree p)
+          fd)))))
+
+;; The same for a file that stays.
+(def- plant-keep ((e en/Env) (nm str) (pk i64) (fn str) (n i64)) -> i64 (!io !ffi) (tf/fd-close (plant e nm nil pk fn n nil)))
+
+;; Database nm opens and takes row pk.
+(def- reopen-ok ((e en/Env) (nm str) (sealed bool) (pk i64) (label str)) -> bool (!io !ffi)
+  (let ((db (en/open-db e nm sealed)))
+    (en/ck e label (not (= db 0)))
+    (if (= db 0) nil (en/ck e label (write-close e db pk)))))
+
+;; Database nm does not open, with status want unless that is 0; then unlink the planted file fn below fd.
+(def- reject ((e en/Env) (nm str) (sealed bool) (fd i64) (fn str) (want i64) (label str)) -> i64 (!io !ffi)
+  (let* ((r (en/open-status e nm sealed)) (st (car r)))
+    (en/ck e label (and (= (cdr r) 0) (not (fx= st 0)) (or (fx= want 0) (fx= st want))))
+    (en/close-db (cdr r))
+    (en/ck e "scan: unlink planted suspect" (and (fx>= fd 0) (fx= (tf/unlinkat-p fd fn nil) 0)))
+    (tf/fd-close fd)))
+
+;; Open database nm on storage without durability, which makes it read-only; the status, the handle and the writable flag.
+(def- open-read-only ((e en/Env) (nm str)) -> (pair i64 (pair int i64)) !ffi
+  (let ((o (b/raw 8)) (writable (b/raw 4)) (degraded (b/raw 4)))
+    (b/wd! writable 0 -1)
+    (b/wd! degraded 0 -1)
+    (en/no-class! e)
+    (let ((st (c-open-ro (en/env-sh e) nm 0 o writable degraded)))
+      (en/power! e)
+      (cons st (cons (b/q o 0) (ffi-read-i32 writable 0))))))
+
+;; A segment with the largest checkpoint number leaves the next number at 2^60, read-only and writable.
+(def- ckpt-max ((e en/Env)) -> bool (!io !ffi)
+  (let ((seg (cat "seg-" (str (top)) "-0.adms")) (db (en/open-db e "w12v_c" nil)))
+    (en/ck e "ckpt: open to plant" (and (not (= db 0)) (fx= (en/write-row e db 1) 0)))
+    (if (= db 0)
+      nil
+      (progn
+        (en/ck e "ckpt: plant" (en/write-at e db seg (en/env-resp e) 8))
+        (en/ck e "ckpt: close after plant" (en/close-ok db))))
+    (let* ((r (open-read-only e "w12v_c")) (d (cadr r)))
+      (en/ck e "ckpt: read-only open at 2^60 - 1"
+             (and (fx= (car r) 0) (not (= d 0)) (fx= (cddr r) 0) (= (en/g8 e d "AdmDbHandle.next_ckpt_id") (+ (top) 1))
+                  (= (en/file-size-of e d (b/z seg)) 8)))
+      (if (= d 0) nil (en/ck e "ckpt: read-only close" (en/close-ok d))))
+    (let ((d (en/open-db e "w12v_c" nil)))
+      (en/ck e "ckpt: writable open at 2^60 - 1" (and (not (= d 0)) (= (en/g8 e d "AdmDbHandle.next_ckpt_id") (+ (top) 1))))
+      (if (= d 0) nil (en/ck e "ckpt: write + close" (write-close e d 2))))))
+
+;; Status of an open of w12v_u with the n bytes of search definitions at p.
+(def- open-defs ((e en/Env) (p int) (n i64)) -> i64 !ffi
+  (let ((o (b/raw 24)) (h (b/raw 8)) (writable (b/raw 4)) (degraded (b/raw 4)))
+    (b/wd! o 0 1) (b/wq! o 8 p) (b/wq! o 16 n)
+    (let ((st (c-open-defs (en/env-sh e) "w12v_u" o h writable degraded)))
+      (en/close-db (b/q h 0))
+      (if (= (b/q h 0) 0) st 0))))
+
+;; Definitions are judged before the exhausted log numbers: 3 is not a list, 16 MiB is too much, and an empty list is fine.
+(def- seq-defs ((e en/Env) (where str)) -> i64 (!io !ffi)
+  (let ((big (tf/xalloc 16777216)))
+    (en/ck e (cat "seq: " where " + non-list (integer) definitions BAD_ARG") (fx= (open-defs e (b/bs 9 (list 3)) 9) -1))
+    (en/ck e (cat "seq: " where " + oversized definitions CAPACITY_EXCEEDED") (fx= (open-defs e big 16777216) -11))
+    (en/ck e (cat "seq: " where " + empty definitions CORRUPT") (fx= (open-defs e (b/bs 5 (list 7)) 5) -6))
+    (tf/xfree big)))
+
+;; Logs with the largest number and the one before it.
+(def- seq-max ((e en/Env)) -> i64 (!io !ffi)
+  (let* ((last (cat "log-" (str (top)) ".adml")) (fd (plant e "w12v_u" nil 10 last 100 nil)) (r (open-read-only e "w12v_u")))
+    (en/ck e "seq: read-only open over a zero log at 2^60 - 1 CORRUPT" (and (fx= (car r) -6) (= (cadr r) 0)))
+    (en/close-db (cadr r))
+    (seq-defs e "inspected zero log at 2^60 - 1")
+    (reject e "w12v_u" nil fd last -6 "seq: zero log at 2^60 - 1 CORRUPT")
+    (reopen-ok e "w12v_u" nil 11 "seq: reopen once the 2^60 - 1 log is gone")
+    (plant-keep e "w12v_u" 12 (cat "log-" (str (- (top) 1)) ".adml") 100)
+    (let ((db (en/open-db e "w12v_u" nil)))
+      (en/ck e "seq: 2^60 - 2 rotates to 2^60 - 1" (and (not (= db 0)) (= (en/g8 e db "AdmDbHandle.active_log_seq") (top))))
+      (if (= db 0) nil (en/ck e "seq: close on the last log" (en/close-ok db))))
+    (let ((s (en/open-status e "w12v_u" nil)))
+      (en/ck e "seq: active log 2^60 - 1 CORRUPT" (and (= (cdr s) 0) (fx= (car s) -6)))
+      (en/close-db (cdr s)))
+    (seq-defs e "active log 2^60 - 1")))
+
+;; Copy of file nm of db as (block . size), or (0 . 0).
+(def- snap ((e en/Env) (db int) (nm str)) -> (pair int i64) (!io !ffi)
+  (let ((n (tf/i64-of (en/file-size-of e db (b/z nm)))) (got (b/raw 8)))
+    (if (fx< n 0)
+      (cons 0 0)
+      (let ((p (tf/xalloc (fx+ n 1))))
+        (en/ck e "seal: snap" (fx= (c-get (en/gp e db "AdmDbHandle.store_h") (b/z nm) 0 p n got) 0))
+        (cons p (b/qi got 0))))))
+
+;; Put a copied file back and free the copy.
+(def- restore ((e en/Env) (db int) (nm str) (s (pair int i64))) -> i64 (!io !ffi)
+  (en/ck e (cat "seal: restore " nm) (and (not (= (car s) 0)) (en/write-at e db nm (car s) (cdr s))))
+  (tf/xfree (car s)))
+
+;; Rotate, then bring back the manifests from before: the new log has only a header, and the next open must unseal it, wipe
+;; the header and rotate past it.
+(def- sealed-header ((e en/Env)) -> bool (!io !ffi)
+  (let ((db (en/open-db e "w12v_s" t)))
+    (en/ck e "seal: open + write before rotation" (and (not (= db 0)) (fx= (en/write-row e db 3) 0)))
+    (if (= db 0)
+      nil
+      (let* ((m0 (snap e db "manifest.0")) (m1 (snap e db "manifest.1")) (s0 (en/g8 e db "AdmDbHandle.active_log_seq"))
+             (name (en/gp e db "AdmDbHandle.active_log_name")) (old (tf/read-cstr name 64)))
+        (en/locked e db t)
+        (let ((st (c-rotate db)))
+          (en/locked e db nil)
+          (let ((new (tf/read-cstr name 64)))
+            (en/ck e "seal: rotation to a header-only log" (and (fx= st 0) (not (equal old new))))
+            (restore e db "manifest.0" m0)
+            (restore e db "manifest.1" m1)
+            (en/ck e "seal: close on the pre-rotation manifests" (en/close-ok db))
+            (b/w! (b/w-hdr-wipes) 0)
+            (let ((d (en/open-db e "w12v_s" t)))
+              (en/ck e "seal: header-only suspect unseals, frames, and wipes" (and (not (= d 0)) (= (b/w (b/w-hdr-wipes)) 1)))
+              (if (= d 0)
+                nil
+                (progn
+                  (en/ck e "seal: eager rotation reclaims the suspect log and keeps the framed log"
+                         (and (= (en/g8 e d "AdmDbHandle.active_log_seq") (+ s0 2)) (= (en/file-size-of e d (b/z new)) -1)
+                              (>= (en/file-size-of e d (b/z old)) 0)))
+                  (en/ck e "seal: write + close after reopen" (write-close e d 4)))))))))))
+
+;; Name of extra segment i.
+(def- extra ((i i64)) -> str (cat "seg-" (str (fx+ 900 i)) "-0.adms"))
+
+;; Add the extra segments i to 40 of 8 bytes.
+(def- add-extras ((e en/Env) (db int) (i i64)) -> i64 (!io !ffi)
+  (if (fx> i 40)
+    0
+    (progn (en/ck e "scan: plant segment" (en/write-at e db (extra i) (en/env-sc e) 8)) (add-extras e db (fx+ i 1)))))
+
+;; Number of the extra segments i to 40 that are gone from directory dfd.
+(def- count-gone ((dfd i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx> i 40)
+    n
+    (let* ((fd (tf/fd-openat dfd (extra i) (tf/o-rdonly-nofollow) 0)) (gone (and (fx< fd 0) (fx= (tf/errno) (tf/enoent)))))
+      (tf/fd-close fd)
+      (count-gone dfd (fx+ i 1) (if gone (fx+ n 1) n)))))
+
+;; Forty files more than the list of an open first holds: it grows, and they are all removed.
+(def- extras ((e en/Env)) -> bool (!io !ffi)
+  (let ((db (en/open-db e "w12v_u" nil)))
+    (en/ck e "scan: open to plant 40 engine files" (and (not (= db 0)) (fx= (en/write-row e db 7) 0)))
+    (if (= db 0) nil (progn (add-extras e db 1) (en/ck e "scan: close after planting 40 engine files" (en/close-ok db)))))
+  (reopen-ok e "w12v_u" nil 8 "scan: 40 extra engine files grow the list")
+  (let ((db (en/open-db e "w12v_u" nil)))
+    (en/ck e "scan: obsolete files reclaimed"
+           (and (not (= db 0)) (fx= (en/g1 e db "AdmDbHandle.has_more_obsolete") 0)
+                (fx= (ffi-read-u32 db (fx+ (en/off e "AdmDbHandle.retry_obs") (en/off e "AdmObsSet.cnt"))) 0)))
+    (en/ck e "scan: 40 planted engine files unlinked on disk"
+           (and (not (= db 0)) (fx= (count-gone (tf/handle-ed-fd (en/gp e db "AdmDbHandle.store_h")) 1 0) 40)))
+    (if (= db 0) nil (en/ck e "scan: reclaim write" (write-close e db 9)))))
+
+;; Entry point: the member table and a scratch directory.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((args (cdr (sys-argv))) (e (en/env-open (car args) (cadr args) "w12v_scan_")))
+    (en/ck e "create" (en/create e "w12v_u" nil))
+    (en/ck e "create checkpoint" (en/create e "w12v_c" nil))
+    (ckpt-max e)
+    (en/ck e "create sealed" (en/create e "w12v_s" t))
+    (plant-keep e "w12v_u" 1 "log-40.adml" 100)
+    (reopen-ok e "w12v_u" nil 2 "scan: zero 100-byte suspect reopens")
+    (reject e "w12v_u" nil (plant e "w12v_u" nil 3 "log-60.adml" 4096 t) "log-60.adml" 0 "scan: suspect with a valid frame rejected")
+    (plant-keep e "w12v_u" 4 "log-70.adml" 16776300)
+    (reopen-ok e "w12v_u" nil 5 "scan: zero 16 MiB suspect scans clean")
+    (reject e "w12v_u" nil (plant e "w12v_u" nil 6 "log-80.adml" 16776300 t) "log-80.adml" -6 "scan: 16 MiB framed suspect CORRUPT")
+    (extras e)
+    (tf/fd-close (plant e "w12v_s" t 1 "log-40.adml" 100 nil))
+    (reopen-ok e "w12v_s" t 2 "scan: zero 100-byte sealed suspect reopens")
+    (reject e "w12v_s" t (plant e "w12v_s" t 5 "log-60.adml" 101 nil) "log-60.adml" -6 "scan: longer sealed suspect that cannot unseal")
+    (reopen-ok e "w12v_s" t 6 "scan: sealed reopen")
+    (sealed-header e)
+    (seq-max e)
+    (en/ck e "destroy checkpoint" (en/destroy e "w12v_c"))
+    (en/ck e "destroy" (and (en/destroy e "w12v_u") (en/destroy e "w12v_s")))
+    (en/env-close e "w12v_scan_drv"
+                  (cat ": zero, 16 MiB zero, valid-frame, 16 MiB framed, and sealed suspects; 40 extra engine files; checkpoint 2^60 "
+                       "- 1 read-only + writable opens; sealed header-only suspect eager rotation; log 2^60 - 1 CORRUPT after "
+                       "definition statuses"))))

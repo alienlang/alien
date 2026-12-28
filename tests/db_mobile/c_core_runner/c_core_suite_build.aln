@@ -1,6 +1,6 @@
-;;; Compile-time C source macros, plus the shared build, sanitizer, profile and C11 runner
-;;; infrastructure for c_core_suite.aln. The engine unit runners that only need that
-;;; infrastructure live here too, so the check modules below them stay about their checks.
+;;; Shared build, sanitizer, profile and driver infrastructure for c_core_suite.aln. The engine
+;;; unit runners that only need that infrastructure live here too, so the check modules below
+;;; them stay about their checks.
 (module c_core_runner.c_core_suite_build
   (import devtools.mod_path :as mp)
   (import sh :as sh)
@@ -8,88 +8,16 @@
   (import san_probe :as sp)
   (import c_core_test_native_policy :as native)
   (import c_core.c_core_objs :as objs)
-  (export lines c-fn try-cmd run-steps any-mask-eq alien-s-modules map-root-paths leaf-objs c11-cmd probe-san find-root build-host-codec-obj c11-link-run run-aln-drv shared-c-objs run-c-unit ensure-profile run-r2-whitebox run-fault-crash-matrix run-integration ensure-helper resolve-unit-srcs store-wraps)
+  (import c_core_wb.wb_build :as wb)
+  (export try-cmd run-steps any-mask-eq alien-s-modules map-root-paths leaf-objs host-objs c11-cmd probe-san find-root build-host-codec-obj c11-link-run run-aln-drv shared-c-objs run-c-unit ensure-profile run-r2-whitebox run-fault-crash-matrix run-integration ensure-helper resolve-unit-srcs store-wraps)
 
   ;;; ============================================================================
-  ;;; Section 0: Hygienic Compile-Time Macros (Fail-Closed, O(N) Folding)
+  ;;; Section 0: Hygienic Compile-Time Macros
   ;;; ============================================================================
-
-  ;; Join a list of strings in O(total bytes) using an affine !strbuf.
-  (def- m-join-strs (xs sb)
-    (if (null xs) (strbuf-to-str sb) (m-join-strs (cdr xs) (strbuf-push-str! sb (car xs)))))
-
-  ;; Coalesce adjacent string literals in xs into single literals in O(N), then emit literal or (cat ...).
-  (def- m-flush-str (srun acc)
-    (cond ((null srun) acc)
-          ((null (cdr srun)) (cons (car srun) acc))
-          (t (cons (m-join-strs (reverse srun) (strbuf-new 64)) acc))))
-
-  (def- m-coalesce (xs srun acc)
-    (cond ((null xs) (reverse (m-flush-str srun acc)))
-          ((stringp (car xs)) (m-coalesce (cdr xs) (cons (car xs) srun) acc))
-          (t (m-coalesce (cdr xs) nil (cons (car xs) (m-flush-str srun acc))))))
-
-  (def- m-sjoin (parts)
-    (let ((merged (m-coalesce parts nil nil)))
-      (cond ((null merged) "") ((null (cdr merged)) (car merged)) (t (cons 'cat merged)))))
-
-  ;; Convert a string or number literal into a string, failing closed on other AST nodes.
-  (def- m-atom-str (x ctx)
-    (cond ((stringp x) x) ((numberp x) (str x)) (t (error (cat ctx ": expected string or number literal")))))
 
   ;; Return true iff xs is a proper list of exact length n.
   (def- m-len-eq (xs n)
     (cond ((fx= n 0) (null xs)) ((pairp xs) (m-len-eq (cdr xs) (fx- n 1))) (t nil)))
-
-  ;; Compile one c-fn statement item into reversed output chunks acc; fail-closed on unknown tags/arity.
-  (def- m-c-stmt (it acc)
-    (cond
-      ((stringp it) (cons (cat "  " it "\n") acc))
-      ((not (pairp it)) (error "c-fn: statement must be string or tagged list"))
-      (t
-       (let ((tag (car it)) (a (cdr it)))
-         (cond
-           ((and (eq tag ':raw) (m-len-eq a 1)) (cons (car a) acc))
-           ((and (eq tag ':rej) (m-len-eq a 2))
-            (cons (cat "  if (" (m-atom-str (car (cdr a)) ":rej") ") return "
-                       (m-atom-str (car a) ":rej") ";\n") acc))
-           ((and (eq tag ':req) (m-len-eq a 2))
-            (cons (cat "  if (!(" (m-atom-str (car (cdr a)) ":req") ")) return "
-                       (m-atom-str (car a) ":req") ";\n") acc))
-           ((and (eq tag ':chk) (m-len-eq a 2))
-            (cons (cat "  CHECK(" (m-atom-str (car (cdr a)) ":chk") ", \""
-                       (m-atom-str (car a) ":chk") "\");\n") acc))
-           (t (error "c-fn: unknown statement tag or bad arity")))))))
-
-  (def- m-c-stmts (xs acc)
-    (if (null xs) acc (m-c-stmts (cdr xs) (m-c-stmt (car xs) acc))))
-
-  (def- m-c-fn (sig stmts acc)
-    (cons "}\n" (m-c-stmts stmts (cons (cat (m-atom-str sig "c-fn sig") " {\n") acc))))
-
-  ;; Compile one item of (lines ...) into reversed output chunks acc; fail-closed on unknown tags/arity.
-  (def- m-line-item (it acc)
-    (cond
-      ((stringp it) (cons (cat it "\n") acc))
-      ((not (pairp it)) (error "lines: item must be string or tagged list"))
-      (t
-       (let ((tag (car it)) (a (cdr it)))
-         (cond
-           ((and (eq tag ':raw) (m-len-eq a 1)) (cons (car a) acc))
-           ((and (eq tag ':inc) (m-len-eq a 1)) (cons "\"\n" (cons (car a) (cons "#include \"" acc))))
-           ((and (eq tag ':fn) (pairp a)) (m-c-fn (car a) (cdr a) acc))
-           (t (error "lines: unknown tag or bad arity")))))))
-
-  (def- m-lines (xs acc)
-    (if (null xs) (reverse acc) (m-lines (cdr xs) (m-line-item (car xs) acc))))
-
-  ;; Emit newline-terminated lines and compile-time folded (:fn ...) / (:inc ...) / (:raw ...) blocks.
-  (defmacro lines (&rest xs)
-    (m-sjoin (m-lines xs nil)))
-
-  ;; Emit a C function definition folded into one static string literal at macro-expansion time.
-  (defmacro c-fn (sig &rest stmts)
-    (m-sjoin (reverse (m-c-fn sig stmts nil))))
 
   ;; Run body when exec result r# exits 0; otherwise print "[FAIL] <fail-prefix>: <stderr>" and return fail-val.
   (defmacro try-cmd (rc-expr fail-prefix fail-val &rest body)
@@ -142,6 +70,9 @@
   (def leaf-objs ((wd str)) -> (list str)
     (leaf-objs-loop wd (alien-s-modules) nil))
 
+  ;; Objects of the host codec and of the four Typed Alien-S modules, for the drivers of c_core_wb/.
+  (def host-objs ((wd str)) -> (list str) (cons (sh/path-join wd "adm_codec_s.o") (leaf-objs wd)))
+
   ;; Standard strict C11 compiler command prefix with -I<core-dir> and caller-provided opt/extra flags.
   (def c11-cmd ((cc str) (core-dir str) (opt (list str)) (extra (list str))) -> (list str)
     (append (cons cc (cons "-std=c11" opt))
@@ -186,11 +117,9 @@
            (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
   ;; Probe whether cc accepts a single compiler flag (e.g. -ftrivial-auto-var-init=pattern) cleanly across clang and gcc.
-  (def- probe-cc-flag ((wd str) (cc str) (flag str)) -> (list str) (!fs !fs-ro !exec)
-    (let* ((src (sh/path-join wd "cc_flag_probe.c"))
-           (bin (sh/path-join wd "cc_flag_probe"))
-           (_w (write-file src "int main(void) { char b[8]; b[0] = 0; return b[0]; }\n"))
-           (rc (sh/exec-cmd (list cc "-std=c11" "-O1" "-Werror" flag src "-o" bin) "")))
+  (def- probe-cc-flag ((wd str) (cc str) (flag str)) -> (list str) !exec
+    (let ((rc (sh/exec-cmd (list cc "-std=c11" "-O1" "-Werror" flag "-c" "-x" "c" "/dev/null"
+                                 "-o" (sh/path-join wd "cc_flag_probe.o")) "")))
       (if (fx= (at rc 0) 0) (list flag) nil)))
 
   ;; Compile each Typed Alien-S module in ms for host target tgt into wd, with the C header that the walk and RPC shims
@@ -260,28 +189,19 @@
              (rc (if (sh/file-p obj) (list 0 "" "") (sh/exec-cmd (append base (list "-c" (car srcs) "-o" obj)) ""))))
         (try-cmd rc (cat tag " " (car srcs) " compile") nil (shared-c-objs wd tag base (cdr srcs) (cons obj acc))))))
 
-  ;; Write, compile, link, and execute a Pure-Alien C-ABI driver in wd; returns 0 on PASS else 1.
-  (def run-aln-drv ((root str) (wd str) (cc str) (name str) (src str) (use-san bool) (pass-asan-arg bool)
-                     (c-rels (list str)) (objs (list str)) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
-           (drv-aln (sh/path-join wd (cat name ".aln")))
-           (drv-obj (sh/path-join wd (cat name ".o")))
-           (drv-exe (sh/path-join wd name))
-           (_w (write-file drv-aln src)))
-      (try-cmd (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" (native/host-alien-target)
-                                  "--strict-types" "-O2" "--out-obj" drv-obj "--file" drv-aln) "")
-               (cat name " compile") 1
+  ;; Compile driver nm of c_core_wb/, link it with the C sources c-rels and objs, and run it with args; 0 iff it prints tag. With
+  ;; use-san the C sources are built under ASan and UBSan where the host has them, and the last argument is "1" then, else "0".
+  (def run-aln-drv ((root str) (wd str) (cc str) (nm str) (use-san bool) (c-rels (list str)) (objs (list str)) (args (list str)) (tag str)) -> i64
+        (!io !fs-ro !exec)
+    (let ((drv (wb/driver-objs root wd (native/host-alien-target) nm)) (exe (sh/path-join wd nm)))
+      (if (null drv)
+        1
         (let* ((san (if use-san (probe-san cc nil) (vec cc nil nil nil)))
-               (use-cc (at san 0)) (san-fl (at san 1)) (env (at san 2))
-               (c-paths (map-root-paths root c-rels nil))
-               (inputs (append c-paths (cons drv-obj objs)))
-               (cmd (if (null c-paths)
-                      (append (cons use-cc inputs) (list "-lm" "-pthread" "-o" drv-exe))
-                      (append (c11-cmd use-cc core-dir (list "-O1" "-g") san-fl)
-                              (append inputs (list "-pthread" "-lm" "-o" drv-exe)))))
-               (run-args (if pass-asan-arg (append args (list (if (at san 3) "1" "0"))) args)))
-          (c11-link-run cmd env (cons drv-exe run-args)
-                        (cat name " link") (cat name " run") (cat "[PASS] " name) "")))))
+               (base (c11-cmd (at san 0) (sh/path-join root "ext/db_mobile/core") (list "-O1" "-g") (at san 1)))
+               (inputs (append (map-root-paths root c-rels nil) (append drv objs))))
+          (c11-link-run (append base (append inputs (list "-pthread" "-lm" "-o" exe)))
+                        (at san 2) (cons exe (append args (list (if (at san 3) "1" "0"))))
+                        (cat nm " link") (cat nm " run") tag "")))))
 
   ;; The C library calls of the store that c_store_wrap_suite.aln replaces, with its exports.
   (def store-wraps () -> (list (pair str str))

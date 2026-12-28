@@ -1,0 +1,173 @@
+;;; tests/db_mobile/c_core_wb/wb_base.aln -- Buffers, shared words and the check sequence of the native white-box drivers.
+
+(module wb_base
+  (import adm_test_ffi :as tf)
+  (export w w! w+! w-free-ptr w-free-len w-freed w-wiped w-hdr-wipes w-armed w-failed-ops w-op w-sends w-refuse w-rotate w-bad w-bad-len
+          w-oom-sh w-oom-room w-cleanups w-denied w-reserves w-opens w-exports w-repeat
+          arena-open arena-reset arena-close raw z raws bs qs us q qi wq! wd! wb! ws! at+ q= str= crc crcu each upto steps)
+
+  (extern-c c-word "wb_word" ((i i64)) -> u64)
+  (extern-c c-set-word "wb_set_word" ((i i64) (v u64)) -> i64)
+
+  ;; ---- Shared words of wb_words.als: 0 table of the blocks of the arena, 1 their number, 23 room of the table. The hooks of
+  ;; wb_hooks.aln and the callbacks of the drivers use the words from 2 to 22 by the names below. ----
+
+  ;; Word i.
+  (def w ((i i64)) -> int !ffi (c-word i))
+
+  ;; Stores v >= 0 in word i and returns it.
+  (def w! ((i i64) (v int)) -> int !ffi (c-set-word i v) v)
+
+  ;; Adds n to word i and returns the sum.
+  (def w+! ((i i64) (n int)) -> int !ffi (w! i (+ (w i) n)))
+
+  ;; Block to watch, its length, and whether it was freed, and freed as zeros.
+  (def w-free-ptr () -> i64 2) (def w-free-len () -> i64 3) (def w-freed () -> i64 4) (def w-wiped () -> i64 5)
+
+  ;; Wipes of 64-byte buffers.
+  (def w-hdr-wipes () -> i64 6)
+
+  ;; Whether rotations get the reply that names the w-bad-len bytes at w-bad, and failed manifests that were reported.
+  (def w-armed () -> i64 7) (def w-failed-ops () -> i64 8) (def w-bad () -> i64 13) (def w-bad-len () -> i64 14)
+
+  ;; Operation whose first w-refuse requests are refused (0: none), its requests, and the status of refused rotations (0: none).
+  (def w-op () -> i64 9) (def w-sends () -> i64 10) (def w-refuse () -> i64 11) (def w-rotate () -> i64 12)
+
+  ;; Shell whose 256-byte allocations fail (0: none), the bytes that each cleanup must find free, cleanups, and those that did not.
+  (def w-oom-sh () -> i64 15) (def w-oom-room () -> i64 16) (def w-cleanups () -> i64 17) (def w-denied () -> i64 18)
+
+  ;; Refused address reservations, vector opens and exports, and whether every export is short.
+  (def w-reserves () -> i64 19) (def w-opens () -> i64 20) (def w-exports () -> i64 21) (def w-repeat () -> i64 22)
+
+  ;; ---- The small blocks of a test. Each is an allocation of its exact size, so that ASan sees an overrun; an arena only keeps
+  ;; their addresses, so that no test has to free them by name. ----
+
+  ;; Gives the table of the arena room for n blocks.
+  (def- arena-room ((n i64)) -> int !ffi
+    (let ((old (w 0)) (new (tf/xalloc (fx* 8 n))))
+      (if (= new 0) (error "wb_base: out of memory") nil)
+      (tf/mem-copy new old (fx* 8 (tf/i64-of (w 1))))
+      (tf/xfree old)
+      (w! 23 n)
+      (w! 0 new)))
+
+  ;; Starts an arena without blocks.
+  (def arena-open () -> int !ffi (w! 0 0) (w! 1 0) (arena-room 64))
+
+  ;; Frees blocks i to n - 1.
+  (def- free-blocks ((i i64) (n i64)) -> i64 !ffi (if (fx>= i n) 0 (progn (tf/xfree (ffi-read-ptr (w 0) (fx* 8 i))) (free-blocks (fx+ i 1) n))))
+
+  ;; Frees all blocks.
+  (def arena-reset () -> int !ffi (free-blocks 0 (tf/i64-of (w 1))) (w! 1 0))
+
+  ;; Ends the arena.
+  (def arena-close () -> int !ffi (arena-reset) (tf/xfree (w 0)) (w! 0 0))
+
+  ;; A zeroed block of n bytes.
+  (def raw ((n i64)) -> int !ffi
+    (let ((p (tf/xalloc n)) (k (tf/i64-of (w 1))))
+      (if (= p 0) (error "wb_base: out of memory") nil)
+      (if (= (w 23) k) (arena-room (fx* 2 k)) nil)
+      (ffi-write-ptr (w 0) (fx* 8 k) p)
+      (w! 1 (fx+ k 1))
+      p))
+
+  ;; A block of n bytes that starts with the bytes of s.
+  (def raws ((n i64) (s str)) -> int !ffi (let ((p (raw n))) (wb! p 0 s) p))
+
+  ;; s as a C string.
+  (def z ((s str)) -> int !ffi (raws (fx+ (len s) 1) s))
+
+  ;; Stores the byte values xs from offset i on.
+  (def- put-bytes ((p int) (i i64) (xs (list i64))) -> int !ffi
+    (if (null xs) p (progn (ffi-write-u8 p i (car xs)) (put-bytes p (fx+ i 1) (cdr xs)))))
+
+  ;; A block of n bytes that starts with the byte values xs.
+  (def bs ((n i64) (xs (list i64))) -> int !ffi (put-bytes (raw n) 0 xs))
+
+  ;; Stores xs as 64-bit words from word i on.
+  (def- put-words ((p int) (i i64) (xs (list int))) -> int !ffi
+    (if (null xs) p (progn (wq! p (fx* 8 i) (car xs)) (put-words p (fx+ i 1) (cdr xs)))))
+
+  ;; A new array of the 64-bit words xs.
+  (def qs ((xs (list int))) -> int !ffi (put-words (raw (fx* 8 (len xs))) 0 xs))
+
+  ;; Stores xs as 32-bit words from word i on.
+  (def- put-halves ((p int) (i i64) (xs (list i64))) -> int !ffi
+    (if (null xs) p (progn (wd! p (fx* 4 i) (car xs)) (put-halves p (fx+ i 1) (cdr xs)))))
+
+  ;; A new array of the 32-bit words xs.
+  (def us ((xs (list i64))) -> int !ffi (put-halves (raw (fx* 4 (len xs))) 0 xs))
+
+  ;; Signed 64-bit word i of p.
+  (def q ((p int) (i i64)) -> int !ffi (ffi-read-i64 p (fx* 8 i)))
+
+  ;; The same for an offset or a count.
+  (def qi ((p int) (i i64)) -> i64 !ffi (tf/i64-of (q p i)))
+
+  ;; Stores 64 bits at byte offset off; v may be signed or unsigned.
+  (def wq! ((p int) (off i64) (v int)) -> i64 !ffi (if (< v 0) (ffi-write-i64 p off v) (ffi-write-u64 p off v)) 0)
+
+  ;; Stores 32 bits at byte offset off.
+  (def wd! ((p int) (off i64) (v i64)) -> i64 !ffi (ffi-write-i32 p off v) 0)
+
+  ;; Stores the bytes of s, without a NUL, at byte offset off.
+  (def wb! ((p int) (off i64) (s str)) -> i64 !ffi (if (equal s "") 0 (progn (ffi-write-bytes (ffi-ptr-add p off) (len s) s) 0)))
+
+  ;; Stores the C string s at byte offset off.
+  (def ws! ((p int) (off i64) (s str)) -> i64 !ffi (tf/write-cstr-at p off s))
+
+  ;; Address of byte off of p.
+  (def at+ ((p int) (off i64)) -> int !ffi (ffi-ptr-add p off))
+
+  ;; True iff the 64-bit words from word i of p on are xs.
+  (def q= ((p int) (i i64) (xs (list int))) -> bool !ffi
+    (or (null xs) (and (= (q p i) (car xs)) (q= p (fx+ i 1) (cdr xs)))))
+
+  ;; True iff the C string at p is s.
+  (def str= ((p int) (s str)) -> bool !ffi (equal (tf/read-cstr p 4096) s))
+
+  ;; CRC32C of the n bytes at p.
+  (def crc ((p int) (n i64)) -> i64 !ffi (tf/adm-crc32c p n))
+
+  ;; CRC32C c continued over the n bytes at p.
+  (def crcu ((c i64) (p int) (n i64)) -> i64 !ffi (tf/adm-crc32c-update c p n))
+
+  ;; ---- Check sequences: a check function returns 0 or the number of its first failed check. ----
+
+  ;; First nonzero result of f over the rows xs.
+  (def (each a) ((xs (list a)) (f (fn (a) i64 !ffi))) -> i64 !ffi
+    (if (null xs) 0 (let ((r (funcall f (car xs)))) (if (fx= r 0) (each (cdr xs) f) r))))
+
+  ;; First nonzero result of f over i, i + 1, ... n - 1.
+  (def upto ((i i64) (n i64) (f (fn (i64) i64 !ffi))) -> i64 !ffi
+    (if (fx>= i n) 0 (let ((r (funcall f i))) (if (fx= r 0) (upto (fx+ i 1) n f) r))))
+
+  ;; Replaces each argument (L "text") by a C string and its length.
+  (def- m-lits (x)
+    (cond ((not (pairp x)) x)
+          ((and (pairp (car x)) (eq (car (car x)) 'L))
+           (let ((s (car (cdr (car x))))) (cons (list 'z s) (cons (len s) (m-lits (cdr x))))))
+          (t (cons (m-lits (car x)) (m-lits (cdr x))))))
+
+  ;; Equations of the alternating expressions and wanted values in ps.
+  (def- m-eqs (ps)
+    (cond ((null ps) nil) ((null (cdr ps)) (error "steps: is needs pairs"))
+          (t (cons (list '= (car ps) (car (cdr ps))) (m-eqs (cdr (cdr ps)))))))
+
+  ;; Bindings of the alternating names and values in ps.
+  (def- m-binds (ps) (if (null ps) nil (cons (list (car ps) (car (cdr ps))) (m-binds (cdr (cdr ps))))))
+
+  ;; The nested code of the steps xs.
+  (def- m-steps (xs)
+    (if (null xs) 0
+      (let* ((it (car xs)) (h (if (pairp it) (car it) nil)) (a (if (pairp it) (cdr it) nil)) (r (m-steps (cdr xs))))
+        (cond ((eq h 'is) (list 'if (cons 'and (m-eqs (cdr a))) r (car a)))
+              ((eq h 'ok) (list 'if (cons 'and (cdr a)) r (car a)))
+              ((eq h 'sub) (list 'let (list (list 'rc_ (car a))) (list 'if (list 'fx= 'rc_ 0) r 'rc_)))
+              ((eq h ':=) (list 'let* (m-binds a) r))
+              (t (list 'progn it r))))))
+
+  ;; Runs steps in order and returns 0, or n at the first failed (is n expr want ...) or (ok n cond ...), or the nonzero
+  ;; result of a (sub expr). (:= name value ...) binds names for the rest; any other form runs for its effect.
+  (defmacro steps (&rest xs) (m-steps (m-lits xs))))

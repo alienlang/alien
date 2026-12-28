@@ -1,0 +1,348 @@
+;;; tests/db_mobile/c_core_wb/wb_build.aln -- Builds the drivers of this directory for c_core_suite.aln without any C source of
+;;; their own. The abi_* drivers and the leaf units link the C ABI as it is.
+;;;
+;;; For the white-box drivers adm_core.c is compiled as it ships, to assembly. There the named calls go to wb_hooks.aln, and the static functions that a
+;;; driver calls become global. The drivers find struct members by name in a table of offsets from the compiler's debug data.
+
+(module c_core_wb.wb_build
+  (import sh :as sh)
+  (import str :as s)
+  (import san_probe :as sp)
+  (import c_core.c_core_objs :as co)
+  (export driver-objs run-driver)
+
+  ;; Run argv; its standard output, or nil after a report of its failure.
+  (def- run-tool ((label str) (argv (list str))) -> (? str) (!io !exec)
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (progn (print-err (cat "[FAIL] " label ": " (at r 2))) nil))))
+
+  ;; True unless a tool failed.
+  (def- done-p ((r (? str))) -> bool (not (null r)))
+
+  ;; Source file of this directory.
+  (def- src ((root str) (nm str)) -> str (sh/path-join root (cat "tests/db_mobile/c_core_wb/" nm)))
+
+  ;; Compile module nm to wd/<nm>.o with the extra options opts.
+  (def- compile-alien ((root str) (wd str) (tgt str) (nm str) (ext str) (opts (list str))) -> bool (!io !exec)
+    (done-p (run-tool (cat nm " compile")
+                      (append (list (sh/path-join root "build/alien") "--target" tgt "-O2")
+                              (append opts (list "--file" (src root (cat nm ext)) "--out-obj" (sh/path-join wd (cat nm ".o"))))))))
+
+  ;; Compile a driver or the hook library.
+  (def- compile-typed ((root str) (wd str) (tgt str) (nm str) (opts (list str))) -> bool (!io !exec)
+    (compile-alien root wd tgt nm ".aln"
+                   (append (list "--strict-types" "--lib-dir" (sh/path-join root "lib")
+                                 "--lib-dir" (sh/path-join root "tests/db_mobile/c_core")) opts)))
+
+  ;; Compile the shared words, and the words and system calls that adm_test_ffi.aln needs.
+  (def- compile-words ((root str) (wd str) (tgt str)) -> bool (!io !exec)
+    (and (compile-alien root wd tgt "wb_words" ".als" (list "--alien-s" "--hidden" "--verify-ir" "--allow-static-mut"))
+         (done-p (run-tool "adm_test_state compile" (co/helper-argv root tgt "adm_test_state" (sh/path-join wd "adm_test_state.o"))))))
+
+  ;; ---- Offsets of struct members, from the text of readelf --debug-dump=info. ----
+
+  ;; One entry of the debug data. kind is a DW_TAG name, and at the number of its size or offset.
+  (struct Die (level str) (id str) (kind str) (name str) (at str) (type str))
+
+  ;; Structs and unions so far: the id of the one that is open on each level ("" for another entry), whether an id is a union,
+  ;; names by id, and rows (id member offset).
+  (struct Seen (open (map str str)) (unions (map str bool)) (names (map str str)) (rows (list (vec str))))
+
+  ;; Last word of l: before it, readelf versions differ in what they say about the encoding.
+  (def- value-of ((l str)) -> str (last-part (s/split-ws l)))
+
+  ;; Last element of xs.
+  (def- last-part ((xs (list str))) -> str (cond ((null xs) "") ((null (cdr xs)) (car xs)) (t (last-part (cdr xs)))))
+
+  ;; Text of l between a and the next b, or "".
+  (def- between ((l str) (a str) (b str)) -> str
+    (let* ((i (string-find l a 0)) (k (fx+ i (len a))) (j (if (fx< i 0) -1 (string-find l b k)))) (if (fx< j 0) "" (sub l k j))))
+
+  ;; v if it is a number, else "none", which wb_env.aln refuses: the entry has no size or byte offset (a bit-field) or an expression.
+  (def- number-or-none ((v str)) -> str
+    (if (or (s/digits-p v) (and (fx> (len v) 2) (s/starts-with v "0x") (hex-p v 2))) v "none"))
+
+  ;; True iff the characters of v from i on are hexadecimal digits.
+  (def- hex-p ((v str) (i i64)) -> bool
+    (or (fx>= i (len v))
+        (let ((c (byte v i))) (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))) (hex-p v (fx+ i 1))))))
+
+  ;; sn after an entry other than a member: its level is open for the members of id, which is "" if it can have none.
+  (def- open-level ((sn Seen) (d Die) (id str)) -> Seen
+    (make-seen (put (seen-open sn) (die-level d) id) (seen-unions sn) (seen-names sn) (seen-rows sn)))
+
+  ;; sn with name nm for id, unless nm is "".
+  (def- name-id ((sn Seen) (id str) (nm str)) -> Seen
+    (if (equal nm "") sn (make-seen (seen-open sn) (seen-unions sn) (put (seen-names sn) id nm) (seen-rows sn))))
+
+  ;; sn with one more row.
+  (def- add-row ((sn Seen) (id str) (member str) (at str)) -> Seen
+    (make-seen (seen-open sn) (seen-unions sn) (seen-names sn) (cons (vec id member (number-or-none at)) (seen-rows sn))))
+
+  ;; Add a finished entry. A member belongs to the struct or union that is open one level up, at 0 in a union. A typedef names one
+  ;; without a tag. A mere declaration has no size and no row.
+  (def- add-die ((sn Seen) (d Die)) -> Seen
+    (let ((k (die-kind d)) (id (die-id d)) (nm (die-name d)))
+      (cond
+        ((equal k "DW_TAG_member")
+         (let ((up (get-or (seen-open sn) (str (fx- (s/parse-int-strict (die-level d)) 1)) "")))
+           (cond ((equal up "") sn)
+                 ((and (equal (die-at d) "") (has (seen-unions sn) up)) (add-row sn up (cat "." nm) "0"))
+                 (t (add-row sn up (cat "." nm) (die-at d))))))
+        ((or (equal k "DW_TAG_structure_type") (equal k "DW_TAG_union_type"))
+         (let* ((s1 (name-id (open-level sn d id) id nm)) (s2 (if (equal (die-at d) "") s1 (add-row s1 id "" (die-at d)))))
+           (if (equal k "DW_TAG_union_type") (make-seen (seen-open s2) (put (seen-unions s2) id t) (seen-names s2) (seen-rows s2)) s2)))
+        ((and (equal k "DW_TAG_typedef") (not (has (seen-names sn) (die-type d)))) (name-id (open-level sn d "") (die-type d) nm))
+        (t (open-level sn d "")))))
+
+  ;; Read the entries of ls; d is the one that the last lines began.
+  (def- read-dies ((ls (list str)) (d Die) (sn Seen)) -> Seen
+    (if (null ls)
+      (add-die sn d)
+      (let ((l (car ls)))
+        (cond
+          ((s/contains l ": Abbrev Number: ")
+           (read-dies (cdr ls) (make-die (between l "<" ">") (between l "><" ">") (between l "(" ")") "" "" "") (add-die sn d)))
+          ((s/contains l " DW_AT_name ")
+           (read-dies (cdr ls) (make-die (die-level d) (die-id d) (die-kind d) (value-of l) (die-at d) (die-type d)) sn))
+          ((s/contains l " DW_AT_type ")
+           (read-dies (cdr ls) (make-die (die-level d) (die-id d) (die-kind d) (die-name d) (die-at d) (between l "<0x" ">")) sn))
+          ((or (s/contains l " DW_AT_byte_size ") (s/contains l " DW_AT_data_member_location"))
+           (read-dies (cdr ls) (make-die (die-level d) (die-id d) (die-kind d) (die-name d) (value-of l) (die-type d)) sn))
+          (t (read-dies (cdr ls) d sn))))))
+
+  ;; Lines "Struct.member offset" and "Struct size" of the named structs.
+  (def- layout-lines ((rows (list (vec str))) (names (map str str)) (acc (list str))) -> (list str)
+    (if (null rows)
+      acc
+      (let ((r (car rows)))
+        (layout-lines (cdr rows) names
+                      (if (has names (at r 0)) (cons (cat (get names (at r 0)) (at r 1) " " (at r 2) "\n") acc) acc)))))
+
+  ;; Write the layout of the structs of obj to path.
+  (def- write-layout ((obj str) (path str)) -> bool (!io !fs !exec)
+    (let ((txt (run-tool "wb_core layout" (list "readelf" "--debug-dump=info" obj))))
+      (if (null txt)
+        nil
+        (let ((sn (read-dies (s/split-lines txt) (make-die "0" "" "" "" "" "") (make-seen (map) (map) (map) nil))))
+          (write-file path (string-join (layout-lines (seen-rows sn) (seen-names sn) nil) ""))
+          t))))
+
+  ;; ---- adm_core.c with redirected calls. ----
+
+  ;; Static functions that the drivers call.
+  (def- statics () -> (list str)
+    (list "adm_seal_wipe_bytes" "pump_rotate_log_locked" "db_ensure_writable_materialized_locked" "verify_unsealed_ckpt_readback"
+          "admit_reserve" "admit_release" "vec_reopen_try_heap_locked" "vec_classify_admr_reply" "vec_commit_locked"
+          "db_record_mapped_entry"))
+
+  ;; Redirected calls of each variant. "vector" fails the resources of a vector open, and so does "plain", which is built without
+  ;; ADM_HAS_SEAL; "db" watches wipes.
+  (def- redirects ((variant str)) -> (list (pair str str))
+    (if (equal variant "db")
+      (list (cons "free" "wb_free") (cons "adm_seal_wipe_bytes" "wb_wipe"))
+      (list (cons "malloc" "wb_malloc") (cons "close" "wb_close") (cons "adm_store_vec_unlink_staged" "wb_unlink_staged")
+            (cons "alien_ext_bytes_va_reserve" "wb_va_reserve"))))
+
+  ;; True iff the variant has the seal engine.
+  (def- sealed-p ((variant str)) -> bool (not (equal variant "plain")))
+
+  ;; asm with the calls of from sent to to, in the spellings of gcc and clang with and without a PLT.
+  (def- redirect ((asm str) (from str) (to str)) -> str
+    (->> asm
+         (retarget from to "call" "")
+         (retarget from to "call" "@PLT")
+         (retarget from to "callq" "")
+         (retarget from to "callq" "@PLT")))
+
+  ;; Replace one spelling of call only when it takes up the entire line.
+  (def- retarget ((from str) (to str) (op str) (sfx str) (asm str)) -> str
+    (let ((old (cat "\t" op "\t" from sfx "\n")) (new (cat "\t" op "\t" to sfx "\n")))
+      (retarget-loop asm old new 0 0 nil)))
+
+  ;; Copy from pos through successive whole-line hits, leaving prefixed matches for the residual-use check.
+  (def- retarget-loop ((asm str) (old str) (new str) (pos i64) (i i64) (acc (list str))) -> str
+    (let ((k (string-find asm old i)))
+      (cond
+        ((fx< k 0) (if (null acc) asm (string-join (reverse (cons (sub asm pos (len asm)) acc)) "")))
+        ((or (fx= k 0) (fx= (byte asm (fx- k 1)) 10))
+         (let ((e (fx+ k (len old)))) (retarget-loop asm old new e e (cons new (cons (sub asm pos k) acc)))))
+        (t (retarget-loop asm old new pos (fx+ k 1) acc)))))
+
+  ;; True iff c can be part of a symbol.
+  (def- symbol-char-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (fx= c 46)))
+
+  ;; Start of the line of asm that holds position i.
+  (def- line-start ((asm str) (i i64)) -> i64 (if (or (fx= i 0) (fx= (byte asm (fx- i 1)) 10)) i (line-start asm (fx- i 1))))
+
+  ;; Permit tabs and printable ASCII only, so token splitting cannot hide control bytes.
+  (def- asm-text-p ((l str) (i i64)) -> bool
+    (or (fx>= i (len l))
+        (let ((c (byte l i))) (and (or (fx= c 9) (and (fx>= c 32) (fx<= c 126))) (asm-text-p l (fx+ i 1))))))
+
+  ;; GCC sizes a function at the current location; Clang uses a numbered local end label.
+  (def- size-expr-p ((expr str) (sym str)) -> bool
+    (let* ((prefix ".Lfunc_end") (suffix (cat "-" sym)) (end (fx- (len expr) (len suffix))))
+      (or (equal expr (cat "." suffix))
+          (and (fx> end (len prefix)) (s/starts-with expr prefix) (s/ends-with expr suffix)
+               (s/digits-p (sub expr (len prefix) end))))))
+
+  ;; Operand after the exact symbol and comma. Clang may omit the space after the comma.
+  (def- metadata-arg ((words (list str)) (sym str)) -> str
+    (let ((prefix (cat sym ",")))
+      (cond ((and (fx= (len words) 3) (equal (cadr words) prefix)) (nth 2 words))
+            ((and (fx= (len words) 2) (s/starts-with (cadr words) prefix)) (sub (cadr words) (len prefix) (len (cadr words))))
+            (t ""))))
+
+  ;; Match the entire label or exact GCC/Clang metadata operands. No quotes, comments or extra statements are grammar tokens.
+  (def- harmless-p ((l str) (sym str)) -> bool
+    (and (asm-text-p l 0)
+         (let* ((words (s/split-ws l)) (op (car words)))
+           (cond ((equal op ".type") (equal (metadata-arg words sym) "@function"))
+                 ((equal op ".size") (size-expr-p (metadata-arg words sym) sym))
+                 ((or (equal op ".globl") (equal op ".extern") (equal op ".addrsig_sym")) (equal (cdr words) (list sym)))
+                 (t (equal words (list (cat sym ":"))))))))
+
+  ;; First line of asm from i on that still uses sym, or "". After the redirection this is a call through a pointer or of
+  ;; unknown spelling, which would get past the hook.
+  (def- other-use ((asm str) (sym str) (i i64)) -> str
+    (let* ((k (string-find asm sym i)) (e (fx+ k (len sym))))
+      (cond
+        ((fx< k 0) "")
+        ((or (and (fx> k 0) (symbol-char-p (byte asm (fx- k 1)))) (and (fx< e (len asm)) (symbol-char-p (byte asm e)))) (other-use asm sym e))
+        (t (let* ((start (line-start asm k)) (nl (string-find asm "\n" e)) (end (if (fx< nl 0) (len asm) nl)) (l (sub asm start end)))
+             (if (harmless-p l sym) (other-use asm sym end) l))))))
+
+  ;; Pin accepted metadata and reject annotated, quoted, or stacked lines, even when the directive name is allowed.
+  (def- redirect-syntax-ok-p () -> bool
+    (let ((metadata "\t.globl\ttarget\n\t.extern\ttarget\n\t.type\ttarget, @function\n\t.type\ttarget,@function\ntarget:\n\t.size\ttarget, .-target\n\t.size\ttarget, .Lfunc_end42-target\n\t.addrsig_sym target\n")
+          (bad (list ".globl target;\tcall\ttarget" "#\tcall\ttarget" "target: # note" ".asciz \"target\""
+                     ".size target, '\"' ; .byte '\"'" ".size target, /* \" */ 4 ; .byte '\"'"
+                     ".size target, .-target+1" ".size target, .Lfunc_endx-target" ".globl target other" ".type target, @object")))
+      (and (equal (redirect "\tcall\ttarget\n\tcall\ttarget\n" "target" "hook") "\tcall\thook\n\tcall\thook\n")
+           (equal (other-use metadata "target" 0) "")
+           (reject-lines-p bad))))
+
+  ;; Each fixture must remain untouched by the call rewriter and be reported as a residual use.
+  (def- reject-lines-p ((ls (list str))) -> bool
+    (or (null ls)
+        (let ((l (car ls)))
+          (and (equal (other-use (redirect (cat l "\n") "target" "hook") "target" 0) l)
+               (reject-lines-p (cdr ls))))))
+
+  ;; asm with all of rs redirected, or nil when adm_core.c does not call one of them, or not only directly.
+  (def- redirect-all ((asm str) (rs (list (pair str str)))) -> (? str) !io
+    (if (null rs)
+      asm
+      (let* ((sym (car (car rs))) (next (redirect asm sym (cdr (car rs)))) (other (other-use next sym 0)))
+        (cond
+          ((equal next asm) (print-err (cat "[FAIL] wb_core: adm_core.c does not call " sym)) nil)
+          ((not (equal other ""))
+           (print-err (cat "[FAIL] wb_core: adm_core.c uses " sym " other than by a direct call, which the hook cannot see:" other))
+           nil)
+          (t (redirect-all next (cdr rs)))))))
+
+  ;; Directives that make the statics global. An undefined one fails the link of its driver.
+  (def- globals ((xs (list str))) -> str (if (null xs) "" (cat "\t.globl\t" (car xs) "\n" (globals (cdr xs)))))
+
+  ;; Assembly of adm_core.c with or without the seal engine.
+  (def- core-path ((wd str) (sealed bool)) -> str (sh/path-join wd (if sealed "wb_core.s" "wb_core_unsealed.s")))
+
+  ;; Compile adm_core.c with the options opts, and all warnings as errors, to out.
+  (def- compile-core ((root str) (cc str) (opts (list str)) (out str)) -> bool (!io !exec)
+    (done-p (run-tool "wb_core compile"
+                      (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-DADM_ENABLE_TEST_HOOKS"
+                                    (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                              (append opts (list (sh/path-join root "ext/db_mobile/core/adm_core.c") "-o" out))))))
+
+  ;; Share code generation flags between the rewritten assembly and the layout object.
+  (def- core-opts ((san (list str)) (sealed bool)) -> (list str)
+    (append (list "-O0" "-fno-verbose-asm" "-Dadm_exec_into_r1=wb_exec") (append (if sealed (list "-DADM_HAS_SEAL") nil) san)))
+
+  ;; Compile assembly without debug strings or annotations. The unsealed build also checks warnings that need -O2.
+  (def- core-asm ((root str) (wd str) (cc str) (san (list str)) (sealed bool)) -> bool (!io !fs-ro !exec)
+    (or (sh/file-p (core-path wd sealed))
+        (and (or sealed (compile-core root cc (list "-O2" "-c") (sh/path-join wd "wb_core_o2.o")))
+             (compile-core root cc (cons "-S" (core-opts san sealed)) (core-path wd sealed)))))
+
+  ;; Keep DWARF in a separate object used only by readelf, never linked into a driver.
+  (def- core-layout ((root str) (wd str) (cc str) (san (list str)) (sealed bool) (path str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((obj (cat (core-path wd sealed) ".layout.o")))
+      (and (or (sh/file-p obj) (compile-core root cc (cons "-c" (cons "-g" (core-opts san sealed))) obj))
+           (write-layout obj path))))
+
+  ;; Member table of a variant.
+  (def- layout-path ((wd str) (variant str)) -> str (sh/path-join wd (cat "wb_layout_" variant ".txt")))
+
+  ;; Find an undefined original symbol in the readelf Ndx and Name columns, including versioned names.
+  (def- undefined-redirect ((rows (list str)) (rs (list (pair str str)))) -> (? str)
+    (if (null rows)
+      nil
+      (let ((fields (s/split-ws (car rows))))
+        (if (and (fx>= (len fields) 8) (equal (nth 6 fields) "UND"))
+          (let* ((name (nth 7 fields)) (at-version (string-find name "@" 0))
+                 (sym (if (fx< at-version 0) name (sub name 0 at-version))))
+            (if (assoc sym rs) name (undefined-redirect (cdr rows) rs)))
+          (undefined-redirect (cdr rows) rs)))))
+
+  ;; The assembler can produce a reference whose name never appeared in the source text.
+  (def- object-redirects-ok-p ((obj str) (rs (list (pair str str)))) -> bool (!io !exec)
+    (let* ((r (sh/exec-env (list (cons "LC_ALL" "C")) (list "readelf" "-Ws" obj) ""))
+           (txt (at r 1)))
+      (if (not (and (fx= (at r 0) 0) (equal (at r 2) "") (s/contains txt "\nSymbol table '.symtab' contains ")))
+        (progn (print-err (cat "[FAIL] wb_core: cannot read symbol table of " obj ": " (at r 2))) nil)
+        (let ((sym (undefined-redirect (s/split-lines txt) rs)))
+          (if (null sym) t (progn (print-err (cat "[FAIL] wb_core: " obj " has undefined reference to " sym)) nil))))))
+
+  ;; Build wd/wb_core_<variant>.o and its member table.
+  (def- build-core ((root str) (wd str) (cc str) (san (list str)) (variant str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((base (sh/path-join wd (cat "wb_core_" variant))) (rs (redirects variant)))
+      (and (or (redirect-syntax-ok-p) (progn (print-err "[FAIL] wb_core: assembly redirect syntax checks") nil))
+           (core-asm root wd cc san (sealed-p variant))
+           (let ((asm (redirect-all (read-file (core-path wd (sealed-p variant))) rs)))
+             (if (null asm) nil (progn (write-file (cat base ".s") (cat asm (globals (statics)))) t)))
+           (done-p (run-tool "wb_core assemble" (list cc "-c" (cat base ".s") "-o" (cat base ".o"))))
+           (object-redirects-ok-p (cat base ".o") rs)
+           (core-layout root wd cc san (sealed-p variant) (layout-path wd variant)))))
+
+  ;; Environment of the sanitizers.
+  (def- san-env () -> (list (pair str str))
+    (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
+          (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1")))
+
+  ;; Build white-box driver nm against the full engine profile that wd holds, and the seal profile unless the variant is "plain",
+  ;; under ASan and UBSan if they are there, and run it with args; 0 iff it prints tag. objs are the host codec and leaves.
+  (def run-driver ((root str) (wd str) (cc str) (tgt str) (nm str) (variant str) (objs (list str)) (args (list str)) (tag str)) -> i64
+      (!io !fs !fs-ro !exec)
+    (let* ((flags (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all")) (pr (sp/probe-sanitizer-flags flags nil))
+           (ok (eq (car pr) 'ok)) (san (if ok flags nil)) (use-cc (if ok (cdr pr) cc)) (exe (sh/path-join wd (cat nm "_" variant))))
+      (if ok nil (print (cat "[SKIP] " nm " (" variant ") sanitizers: ASan/UBSan unavailable")))
+      (if (not (and (compile-words root wd tgt)
+                    (compile-typed root wd tgt "wb_hooks" (list "--lib" "--lib-prefix" "wbh_"))
+                    (compile-typed root wd tgt nm nil)
+                    (build-core root wd use-cc san variant)
+                    (done-p (run-tool (cat nm " link")
+                                      (append (list use-cc "-std=c11" "-O1" "-g" (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                                              (append san
+                                                      (append (list (sh/path-join wd (cat nm ".o")) (sh/path-join wd (cat "wb_core_" variant ".o"))
+                                                                    (sh/path-join wd "wb_hooks.o") (sh/path-join wd "wb_words.o")
+                                                                    (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                                                                    (sh/path-join wd "adm_test_state.o")
+                                                                    (sh/path-join wd "profile_full_native.o"))
+                                                              (append (if (sealed-p variant) (list (sh/path-join wd "profile_seal_native.o")) nil)
+                                                                      (append objs (list "-pthread" "-lm" "-o" exe))))))))))
+        1
+        (report nm tag (sh/exec-env (if ok (san-env) nil) (cons exe (cons (layout-path wd variant) args)) nil)))))
+
+  ;; Print the output of a run that exited with 0 and printed tag, else report it; 0 or 1.
+  (def- report ((nm str) (tag str) (r (vec any))) -> i64 !io
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) tag))
+      (progn (print (s/rstrip-nl (at r 1))) 0)
+      (progn (print-err (cat "[FAIL] " nm " run rc=" (str (at r 0)) ": " (at r 1) (at r 2))) 1)))
+
+  ;; Compile driver nm, which needs no adm_core.c; its objects and those of the words, or nil when a compile failed.
+  (def driver-objs ((root str) (wd str) (tgt str) (nm str)) -> (list str) (!io !exec)
+    (if (and (compile-words root wd tgt) (compile-typed root wd tgt nm nil))
+      (list (sh/path-join wd (cat nm ".o")) (sh/path-join wd "wb_words.o") (sh/path-join wd "adm_test_state.o"))
+      nil)))

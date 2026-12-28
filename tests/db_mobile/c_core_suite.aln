@@ -6,6 +6,7 @@
 ;;;     corrupt manifest fallback, orphan/truncated log recovery, and fork/SIGKILL crash suite).
 ;;; (3) tests/db_mobile/c_core/c_core_integration_suite.aln linked against profile_core_native.o,
 ;;;     profile_search_native.o, and profile_full_native.o on x86-64 Linux, plus cross-profile rejection check.
+;;; (4) the drivers of tests/db_mobile/c_core_wb/ on the C ABI and on adm_core.c, which wb_build.aln compiles as it ships.
 ;;;
 ;;; Run without arguments this is the whole suite, in order. The wired engine_shards/c_core_test_<k>_test.aln suites each
 ;;; ask for one --shard k/8 instead, so the directory runner puts them beside each other, each with its own work directory,
@@ -95,8 +96,8 @@
 (def- item-profiles ((name str)) -> (list str)
   (cond ((or (equal name "r2-mmap") (equal name "fence")) (list "core"))
         ((equal name "crash-matrix") (list "core" "seal"))
-        ((or (equal name "wipe") (equal name "rotation") (equal name "log-scan")) (list "full" "seal"))
-        ((or (equal name "r3-cabi") (s/starts-with name "policy:")) (list "full"))
+        ((or (equal name "wipe") (equal name "rotation") (equal name "log-scan") (equal name "r3-cabi")) (list "full" "seal"))
+        ((s/starts-with name "policy:") (list "full"))
         (t nil)))
 
 ;; Run one item that needs a native engine profile, which only an x86-64 host builds.
@@ -111,10 +112,10 @@
        (progn (print "[SKIP] r2_mmap_whitebox_test: objcopy or llvm-objcopy not found") 1)
        (passed (run-r2-whitebox root wd cc hc-obj))))
     ((equal name "crash-matrix") (passed (run-fault-crash-matrix root wd cc hc-obj)))
-    ((equal name "fence") (passed (run-wave5a-fence-check root wd cc hc-obj)))
-    ((equal name "wipe") (passed (run-wave5a-wipe-check root wd cc hc-obj)))
-    ((equal name "rotation") (passed (rot/run-w11m-rot-check root wd cc hc-obj)))
-    ((equal name "log-scan") (passed (rot/run-w12v-scan-check root wd cc hc-obj)))
+    ((equal name "fence") (passed (run-wave5a-fence-check root wd cc)))
+    ((equal name "wipe") (passed (run-wave5a-wipe-check root wd cc)))
+    ((equal name "rotation") (passed (rot/run-w11m-rot-check root wd cc (native/host-alien-target) (host-objs wd))))
+    ((equal name "log-scan") (passed (rot/run-w12v-scan-check root wd cc (native/host-alien-target) (host-objs wd))))
     ((equal name "r3-cabi") (passed (run-w6a-r3-cabi-check root wd cc)))
     ((s/starts-with name "policy:") (passed (native/run-native-policy root wd cc (sub name 7 (len name)))))
     (t (print-err (cat "[FAIL] c_core_test: unknown work item " name)) -1)))
@@ -131,7 +132,7 @@
     ((equal name "persist-wipe") (passed (cs/run-core-s-persist-wipe-check root wd cc)))
     ((equal name "adrs-step") (passed (run-hc-adrs-step-check root wd cc hc-obj)))
     ((equal name "crc32c") (passed (run-hc-crc32c-check root wd cc hc-obj)))
-    ((equal name "destroy-name") (passed (run-wave5a-store-check root wd cc hc-obj)))
+    ((equal name "destroy-name") (passed (run-wave5a-store-check root wd cc)))
     ((s/starts-with name "unit:") (run-unit-item root wd cc hc-obj os (sub name 5 (len name))))
     ((equal name "planted")
      (if (equal os "Linux")

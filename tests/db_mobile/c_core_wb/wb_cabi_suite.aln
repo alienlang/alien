@@ -1,0 +1,151 @@
+;;; tests/db_mobile/c_core_wb/wb_cabi_suite.aln -- C entry points of adm_core.c that take raw memory: row segment steps, bounded
+;;; names at a guard page, and checkpoint readback; then wb_vector.aln. Run by c_core_suite.aln.
+
+(import adm_test_ffi :as tf)
+(import wb_base :only (arena-open arena-close raw z bs qs us q qi wq! wd! wb! at+ crc crcu steps))
+(import wb_env :as en)
+(import wb_vector :as v)
+
+(extern-c c-mmap "mmap" ((at c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-page "getpagesize" () -> i32)
+(extern-c c-symlink "symlink" ((to c-str) (path c-str)) -> i32)
+(extern-c map-err "adm_hc_map_err" ((kind i32) (code i64)) -> i32)
+(extern-c map-abi-err "adm_hc_map_abi_err" ((code i64)) -> i32)
+(extern-c find-meta "adm_hc_find_manifest_seg_meta" ((slot c-ptr) (n u64) (nm c-ptr) (ol c-ptr) (oc c-ptr)) -> i32)
+(extern-c vec-meta "adm_hc_encode_vec_meta"
+          ((out c-ptr) (cap u64) (inc u64) (sid i64) (tid i64) (mx u64) (fl u32) (imp c-ptr)) -> u64)
+(extern-c adrs-step "adm_hc_verify_adrs_step"
+          ((m i32) (p0 c-ptr) (n u64) (p1 c-ptr) (a0 u64) (a1 u32) (a2 u32) (first u32) (io c-ptr)) -> i32)
+(extern-c c-readback "verify_unsealed_ckpt_readback"
+          ((h c-ptr) (nm c-ptr) (kind i32) (fmt u32) (n u64) (crc u32)) -> i32)
+
+;; Row segment steps and names. end is the first byte of a page without access, so a read or a write at it ends the driver.
+(def- chk-guarded ((end int)) -> i64 !ffi
+  (steps
+    (is 10 (map-err 2 -1) -6 (map-err 2 0) -6 (map-err 0 0) 0) (is 10 (map-err 3 -1) -17 (map-abi-err -1) -1)
+    (:= pks (qs '(10 20)) pk (qs '(-99)) de (raw 24) offs (us '(140 160)) last (at+ end -1))
+    (is 12 (adrs-step 2 pks 16 0 0 0 0 0 last) 1)
+    (is 13 (adrs-step 2 pks 16 0 0 2 0 0 pk) 1 (q pk 0) 20)
+    (wq! de 0 5) (wd! de 12 48) (wd! de 16 48) (wd! de 20 52)
+    (:= d (raw 48))
+    (wq! d 0 -9223372036854775808) (wq! d 8 48) (is 21 (adrs-step 1 de 24 0 64 0 0 0 d) 0)
+    (:= d2 (raw 48))
+    (wq! d2 0 1152921504606846976) (wq! d2 8 48) (is 21 (adrs-step 1 de 24 0 64 0 0 0 d2) 0)
+    (:= d3 (raw 48))
+    (wq! d3 8 48) (is 21 (adrs-step 1 de 24 0 64 0 0 0 d3) 1 (q d3 0) 5)
+    (:= hi (us '(150)) lo (us '(130)) f1 (us '(999999)))
+    (is 22 (adrs-step 3 offs 8 0 100 2 200 0 hi) 0)
+    (is 22 (adrs-step 3 offs 8 0 100 2 200 0 lo) 1 (ffi-read-u32 lo 0) 160)
+    (is 23 (adrs-step 3 offs 8 0 100 0 200 1 last) 0)
+    (wd! offs 0 100) (is 24 (adrs-step 3 offs 8 0 100 1 200 1 f1) 1 (ffi-read-u32 f1 0) 100)
+    (:= slot (raw 65536) ml (raw 8) mc (raw 4))
+    (wb! slot 0 "ADMN") (tf/mem-set (at+ end -33) 97 33)
+    (is 25 (find-meta slot 65536 (at+ end -33) ml mc) 0)
+    (tf/mem-set (at+ end -5) 120 5)
+    (is 26 (vec-meta (raw 40) 40 1 1 1 1024 0 (at+ end -5)) 0)))
+
+;; Run chk-guarded on two pages, the second without access.
+(def- with-guard () -> i64 !ffi
+  (let* ((n (c-page)) (p (c-mmap 0 (fx* n 2) 3 34 -1 0)))
+    (if (or (= p 18446744073709551615) (not (fx= (c-mprotect (at+ p n) n 0) 0)))
+      11
+      (let ((r (chk-guarded (at+ p n)))) (c-munmap p (fx* n 2)) r))))
+
+;; A checkpoint directory, a store handle on it, and the block that holds the next file.
+(struct Rb (dir str) (h int) (seg int))
+
+;; Finish the segment file of that kind, format and payload size around the payload at 80; its size and checksum.
+(def- finish ((r Rb) (kind i64) (fmt i64) (n i64)) -> (pair i64 i64) !ffi
+  (let ((f (rb-seg r)))
+    (tf/mem-set f 0 80) (wb! f 0 "ADMS") (wd! f 4 fmt) (ffi-write-u8 f 8 kind) (wq! f 64 n)
+    (if (fx= fmt 1)
+      (let ((c (crc f (fx+ 80 n)))) (wd! f (fx+ 80 n) c) (cons (fx+ 84 n) c))
+      (let* ((nb (fx/ (fx+ n 65535) 65536)) (ft (at+ f (fx+ 80 n))) (fl (fx+ 20 (fx* 4 nb))))
+        (wb! ft 0 "ADMB") (wd! ft 4 65536) (wd! ft 8 nb) (wd! ft 12 0)
+        (block-crcs f ft n 0 nb)
+        (let ((c (crcu (crc f 80) ft (fx- fl 4)))) (wd! ft (fx- fl 4) c) (cons (fx+ 80 (fx+ n fl)) c))))))
+
+;; Checksums of the 64 KiB blocks i to nb - 1 in the footer ft.
+(def- block-crcs ((f int) (ft int) (n i64) (i i64) (nb i64)) -> i64 !ffi
+  (if (fx= i nb)
+    0
+    (let* ((at0 (fx* i 65536)) (left (fx- n at0)))
+      (wd! ft (fx+ 16 (fx* 4 i)) (crc (at+ f (fx+ 80 at0)) (if (fx> left 65536) 65536 left)))
+      (block-crcs f ft n (fx+ i 1) nb))))
+
+;; An empty row payload whose data begins at offset lo; 38 is right.
+(def- rows! ((r Rb) (lo i64)) -> i64 !ffi
+  (let ((p (at+ (rb-seg r) 80)))
+    (tf/mem-set p 0 39)
+    (wb! p 0 "ADRS") (wd! p 4 2) (wd! p 12 38) (wd! p 16 lo) (wd! p 20 14) (wb! p 24 "ADSC") (wd! p 28 1)))
+
+;; Payload bytes i to n - 1 of the register segment.
+(def- fill ((p int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0 (progn (ffi-write-u8 p i (fxand (fx+ (fx* i 131) 7) 255)) (fill p (fx+ i 1) n))))
+
+;; Status of the readback of file nm against the size n and checksum c.
+(def- readback ((r Rb) (nm str) (kind i64) (fmt i64) (n i64) (c i64)) -> i64 !ffi (c-readback (rb-h r) (z nm) kind fmt n c))
+
+;; The same after the first wn bytes of the block are written to nm; 1 when the write fails.
+(def- write-read ((r Rb) (nm str) (kind i64) (fmt i64) (wn i64) (n i64) (c i64)) -> i64 !ffi
+  (if (tf/write-file-exact (cat (rb-dir r) "/" nm) (rb-seg r) wn) (readback r nm kind fmt n c) 1))
+
+;; Row segments of format fmt: right, with a wrong data offset, one byte too long, and with a damaged checksum.
+(def- chk-rows ((r Rb) (fmt i64)) -> i64 !ffi
+  (steps
+    (rows! r 38)
+    (:= a (finish r 2 fmt 38))
+    (is 49 (write-read r "rb_r" 2 fmt (car a) (car a) (cdr a)) 0)
+    (rows! r 37)
+    (:= b (finish r 2 fmt 38))
+    (is 50 (write-read r "rb_r" 2 fmt (car b) (car b) (cdr b)) -6)
+    (rows! r 38)
+    (:= c (finish r 2 fmt 39))
+    (is 51 (write-read r "rb_r" 2 fmt (car c) (car c) (cdr c)) -6)
+    (rows! r 38)
+    (:= d (finish r 2 fmt 38) k (fx- (fx- (car d) 1) (fx* 4 (fx- fmt 1))))
+    (ffi-write-u8 (rb-seg r) k (fxxor (ffi-read-u8 (rb-seg r) k) 1))
+    (is 52 (write-read r "rb_r" 2 fmt (car d) (car d) (cdr d)) -6)))
+
+;; Readback of a 150000-byte register segment: bad arguments, wrong expectations, other file types, sizes and damage.
+(def- chk-readback ((r Rb)) -> i64 !ffi
+  (steps
+    (is 40 (c-readback 0 (z "rb_a") 3 1 184 0) -6)
+    (is 40 (c-readback (rb-h r) 0 3 1 184 0) -6 (readback r "rb_missing" 3 1 184 0) -6)
+    (fill (at+ (rb-seg r) 80) 0 150000)
+    (:= a (finish r 3 1 150000) n (car a) c (cdr a) dir (rb-dir r))
+    (is 41 (write-read r "rb_a" 3 1 n n c) 0)
+    (is 42 (readback r "rb_a" 3 1 (fx+ n 1) c) -6 (readback r "rb_a" 3 1 n (fxxor c 1)) -6)
+    (is 42 (readback r "rb_a" 2 1 n c) -6 (readback r "rb_a" 3 2 n c) -6)
+    (is 43 (c-symlink "rb_a" (cat dir "/rb_ln")) 0 (readback r "rb_ln" 3 1 n c) -6)
+    (ok 44 (tf/mkdir-700 (cat dir "/rb_dir")) (fx= (readback r "rb_dir" 3 1 n c) -6))
+    (is 45 (write-read r "rb_b" 3 1 (fx+ n 1) n c) -6) (is 46 (write-read r "rb_b" 3 1 (fx- n 1) n c) -6)
+    (is 47 (write-read r "rb_b" 3 1 83 83 c) -6 (write-read r "rb_b" 3 1 0 0 c) -6)
+    (ffi-write-u8 (rb-seg r) 70080 (fxxor (ffi-read-u8 (rb-seg r) 70080) 4))
+    (is 48 (write-read r "rb_b" 3 1 n n c) -6)
+    (sub (chk-rows r 1)) (sub (chk-rows r 2))
+    (ok 53 (tf/unlink-p (cat dir "/rb_a")) (tf/unlink-p (cat dir "/rb_b")) (tf/unlink-p (cat dir "/rb_r"))
+        (tf/unlink-p (cat dir "/rb_ln")) (tf/rmdir-p (cat dir "/rb_dir")))))
+
+;; Readback in directory dir.
+(def- with-readback ((dir str)) -> i64 !ffi
+  (let* ((h (tf/xalloc (tf/sizeof-store-handle))) (seg (tf/xalloc 200000)) (fd (tf/fd-open dir (tf/o-rdonly-dir))))
+    (wd! h (tf/offsetof-ed-fd) fd)
+    (let ((r (if (fx< fd 0) 31 (chk-readback (make-rb dir h seg)))))
+      (tf/fd-close fd) (tf/xfree h) (tf/xfree seg)
+      r)))
+
+;; Entry point: the member table, a database directory, its container, and the path of a vector file.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let ((a (cdr (sys-argv))))
+    (arena-open)
+    (let ((r (steps (sub (with-guard)) (sub (with-readback (nth 1 a)))
+                    (sub (v/chk-vectors (en/load-layout (nth 0 a)) (nth 1 a) (nth 2 a) (nth 3 a))))))
+      (arena-close)
+      (if (fx= r 0)
+        (print (cat "[PASS] w6a_r3_cabi_drv (ADRS modes 1/2/3 + bounded strnlen + ckpt readback bounds + 448-SID vec_heap "
+                    "reopen/reject)"))
+        (print-err (cat "[FAIL] w6a_r3_cabi_drv: check " (str r))))
+      r)))

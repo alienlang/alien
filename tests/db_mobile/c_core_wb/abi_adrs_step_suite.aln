@@ -1,0 +1,34 @@
+;;; tests/db_mobile/c_core_wb/abi_adrs_step_suite.aln -- Bounds of adm_s_adrs_verify_step: page offsets (mode 3) and keys (mode 2).
+
+(import wb_base :as b)
+
+(extern-c c-step "adm_s_adrs_verify_step" ((mode i64) (p0 c-ptr) (n0 i64) (p1 c-ptr) (n1 i64) (io c-ptr)) -> i64)
+
+;; Mode 3 on the first n of the offsets v0 and v1, after offset pv, with bounds 100 and 200; f is nonzero for the first page, which
+;; starts at 100. Must return r and, if that is 1, leave the last offset o.
+(def- offsets ((id i64) (v0 i64) (v1 i64) (pv i64) (n i64) (f i64) (r i64) (o i64)) -> i64 !ffi
+  (let ((io (b/qs (list pv 100 n 200 f))))
+    (if (and (fx= (c-step 3 (b/us (list v0 v1)) (fx* n 4) 0 0 io) r) (or (fx= r 0) (= (b/q io 0) o))) 0 id)))
+
+;; Mode 2 on the first n of the keys v0 and v1, after key pv unless hp is 0: the same for the last key.
+(def- keys ((id i64) (v0 i64) (v1 i64) (pv int) (n i64) (hp i64) (r i64) (o int)) -> i64 !ffi
+  (let ((io (b/qs (list pv n hp))))
+    (if (and (fx= (c-step 2 (b/qs (list v0 v1)) (fx* n 8) 0 0 io) r) (or (fx= r 0) (= (b/q io 0) o))) 0 id)))
+
+;; All cases: the number of the first that failed, or 0.
+(def- checks () -> i64 !ffi
+  (let ((mx 9223372036854775807))
+    (b/steps
+      (sub (offsets 1 99 100 99 2 0 0 0)) (sub (offsets 2 0 0 201 0 0 0 0)) (sub (offsets 3 0 0 100 0 1 0 0))
+      (sub (offsets 4 100 150 100 2 0 1 150)) (sub (offsets 5 200 0 200 1 0 1 200)) (sub (offsets 6 0 0 150 0 0 1 150))
+      (sub (offsets 7 100 0 50 1 2 1 100))
+      (sub (keys 8 42 0 mx 1 0 1 42)) (sub (keys 9 -5 3 0 2 0 1 3)) (sub (keys 10 10 20 mx 2 1 0 0))
+      (sub (keys 11 10 20 15 2 2 0 0)) (sub (keys 12 0 0 mx 0 0 1 mx)))))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (b/arena-open)
+  (let ((r (checks)))
+    (b/arena-close)
+    (if (fx= r 0) (print "[PASS] hc_adrs_step_drv") (print-err (cat "[FAIL] hc_adrs_step_drv case " (str r))))
+    r))

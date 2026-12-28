@@ -1,0 +1,232 @@
+;;; tests/db_mobile/c_core_wb/wb_vector.aln -- Vector files opened into a full heap table, rebuilt, retired and exported, with an
+;;; engine whose replies this module writes. Every path must give back exactly the memory that it reserved.
+
+(module wb_vector
+  (import adm_test_ffi :as tf)
+  (import wb_base :only (w w! w+! raw z qs q wq! wd! ws! wb! at+ crc steps w-oom-sh w-oom-room w-cleanups w-denied w-reserves w-opens
+                         w-exports w-repeat))
+  (import wb_env :only (Env make-env env-sh off size g1 g4 g8 gp s1! s4! s8!))
+  (export chk-vectors)
+
+  (extern-c c-self "pthread_self" () -> u64)
+  (extern-c c-init "adm_store_init" ((st c-ptr) (root c-str) (cont c-str)) -> i32)
+  (extern-c c-fini "adm_store_destroy" ((st c-ptr)) -> void)
+  (extern-c c-mutex "pthread_mutex_init" ((m c-ptr) (attr c-ptr)) -> i32)
+  (extern-c c-mutex-end "pthread_mutex_destroy" ((m c-ptr)) -> i32)
+  (extern-c c-reserved "adm_shell_reserved_bytes" ((sh c-ptr)) -> u64)
+  (extern-c c-admit "admit_reserve" ((sh c-ptr) (slots u32) (n u64) (jetsam u64) (check bool)) -> i32)
+  (extern-c c-reopen "adm_db_vec_reopen_file"
+            ((db c-ptr) (sid i64) (tid i64) (path c-str) (mx u64) (fl u32) (olive c-ptr) (oshards c-ptr)) -> i32)
+  (extern-c c-rebuild "adm_db_vec_rebuild" ((db c-ptr) (sid i64) (oshards c-ptr) (olive c-ptr)) -> i32)
+  (extern-c c-export "adm_db_vec_export_file" ((db c-ptr) (sid i64) (path c-str)) -> i32)
+  (extern-c c-try-heap "vec_reopen_try_heap_locked" ((a c-ptr) (mx u64)) -> i32)
+  (extern-c c-classify "vec_classify_admr_reply" ((sh c-ptr) (a c-ptr) (arc i64)) -> i32)
+  (extern-c c-commit "vec_commit_locked" ((a c-ptr) (olive c-ptr) (oshards c-ptr)) -> i32)
+  (extern-c c-record "db_record_mapped_entry"
+            ((db c-ptr) (kind u32) (nm c-ptr) (stage c-ptr) (sid i64) (n u64) (tok i64)) -> bool)
+  (extern-c s-budget "adm_s_vec_heap_budget_check" ((fsz i64) (mx i64) (res i64) (ret i64) (out c-ptr)) -> i64)
+  (extern-c s-heap-op "adm_s_vec_heap_op" ((p c-ptr) (n i64) (cnt i64) (sid i64) (mode i64) (old c-ptr)) -> i64)
+  (extern-c s-receipt "adm_s_parse_vec_receipt" ((p c-ptr) (n i64) (mode i64) (out c-ptr)) -> i64)
+
+  ;; ---- Replies of the engine. ----
+
+  ;; Write the 48-byte receipt of an open to d: 42 live rows, 1 shard and no retired import.
+  (def- receipt ((d int) (cap i64)) -> i64 !ffi
+    (w+! (w-opens) 1)
+    (if (fx< cap 48)
+      -1
+      (progn
+        (tf/mem-set d 0 48)
+        (wb! d 0 "ADMR") (wd! d 4 1) (wd! d 8 48)
+        (ffi-write-u8 d 16 7) (wd! d 17 3) (ffi-write-u8 d 21 3) (wq! d 22 42) (ffi-write-u8 d 30 3) (wq! d 31 1) (ffi-write-u8 d 39 5)
+        (wd! d 44 (crc d 44))
+        48)))
+
+  ;; r1_vec_reopen_heap.
+  (def- on-reopen ((_h int) (_m int) (_ml int) (_b int) (_bl int) (d int) (cap int)) -> i64 !ffi (receipt d (tf/i64-of cap)))
+
+  ;; r1_vec_reopen_ext, which must not run: no address space is ever reserved for it.
+  (def- on-reopen-ext ((_h int) (_m int) (_ml int) (_tok int) (_d int) (_cap int)) -> i64 !ffi (w+! (w-opens) 100) -1)
+
+  ;; r1_vec_rebuild of vector 2.
+  (def- on-rebuild ((h int) (sid int) (d int) (cap int)) -> i64 !ffi
+    (if (and (= h 1) (= sid 2)) (receipt d (tf/i64-of cap)) -1))
+
+  ;; r1_vec_export of vector 2: ask for 128 bytes, and fill them at the second call unless every call is to come up short.
+  (def- on-export ((h int) (sid int) (d int) (cap int)) -> i64 !ffi
+    (let ((n (w+! (w-exports) 1)))
+      (cond ((or (not (= h 1)) (not (= sid 2)) (> n 2) (not (= cap (if (= n 1) 64 128)))) -1)
+            ((or (= n 1) (= (w (w-repeat)) 1)) -192)
+            (t (tf/mem-set d 42 128) 128))))
+
+  ;; ---- Internal requests. ----
+
+  ;; A new ExtVecArg for db, vector sid and mode (0 open, 1 rebuild, 2 drop).
+  (def- request ((e Env) (db int) (sid i64) (mode i64)) -> int !ffi
+    (let ((a (raw (size e "ExtVecArg")))) (s8! e a "ExtVecArg.db" db) (s8! e a "ExtVecArg.sid" sid) (s8! e a "ExtVecArg.mode" mode) a))
+
+  ;; Reply buffer of request a.
+  (def- rbuf ((e Env) (a int)) -> int !ffi (gp e a "ExtVecArg.rbuf"))
+
+  ;; Checksum the n-byte reply of request a.
+  (def- seal-reply ((e Env) (a int) (n i64)) -> i64 !ffi (let ((r (rbuf e a))) (wd! r 8 n) (wd! r (fx- n 4) (crc r (fx- n 4)))))
+
+  ;; True iff the reservation of the shell is n bytes.
+  (def- held-p ((e Env) (n int)) -> bool !ffi (= (c-reserved (env-sh e)) n))
+
+  ;; Reserve 99 bytes for a request.
+  (def- hold-99 ((e Env)) -> bool !ffi (fx= (c-admit (env-sh e) 0 99 0 nil) 0))
+
+  ;; ---- Checks of the database db, whose heap table is full. ----
+
+  ;; An open whose buffer cannot be allocated: the budget has room for one such request, and both cleanups must find it free.
+  (def- oom-ok ((e Env) (db int) (path str)) -> bool !ffi
+    (let* ((sh (env-sh e)) (base (c-reserved sh)) (br (raw 16)) (stage (raw 96)) (a (request e db 1 0)) (fd (tf/fd-open path (tf/o-rdonly))))
+      (ws! stage 0 "oom-stage")
+      (s8! e a "ExtVecArg.file_size" 256) (s8! e a "ExtVecArg.stage_name" stage) (s4! e a "ExtVecArg.fd" fd)
+      (and (not (= (s-budget 256 1048576 (g8 e db "AdmDbHandle.reserved_bytes") (g8 e db "AdmDbHandle.vec_heap_retained_bytes") br) 0))
+           (fx>= fd 0)
+           (progn
+             (s8! e sh "AdmShell.process_mem_budget" (+ base (q br 1)))
+             (w! (w-oom-room) (q br 1)) (w! (w-oom-sh) sh)
+             (let ((rc (c-try-heap a 1048576)))
+               (w! (w-oom-sh) 0)
+               (and (fx= rc -11) (= (w (w-cleanups)) 2) (= (w (w-denied)) 0) (fx= (g4 e a "ExtVecArg.fd") -1)
+                    (fx= (ffi-read-u8 stage 0) 0) (held-p e base)))))))
+
+  ;; A valid reply that retires no mapping (fault 0), the import of another vector (1), or an open with 0 shards that kept its
+  ;; mapping (2) or its heap block (3): the outcome is unknown, so the database is poisoned and the old mapping stays.
+  (def- bad-receipt-ok ((e Env) (mode i64) (fault i64)) -> bool !ffi
+    (let* ((rows (raw 448)) (db (raw (size e "AdmDbHandle"))) (sh (env-sh e))
+           (_a (s8! e db "AdmDbHandle.shell" sh)) (_b (s8! e db "AdmDbHandle.mapped_segs" rows)) (_c (s4! e db "AdmDbHandle.mapped_seg_cap" 2))
+           (rec (c-record db 2 (z "imp-1") 0 7 256 17))
+           (a (request e db (if (fx= fault 0) 7 8) mode)) (r (rbuf e a)) (at0 (if (fx= mode 2) 27 44)) (n (fx+ at0 (if (fx= fault 1) 9 4)))
+           (got (receipt r 512)) (base (c-reserved sh)) (live (qs '(-1))) (shards (qs '(-1))))
+      (s8! e a "ExtVecArg.out_slot_tok" (if (fx= mode 0) 18 0)) (s1! e a "ExtVecArg.map_kind" 2)
+      (s8! e a "ExtVecArg.imp_id" (z "imp-2")) (s8! e a "ExtVecArg.file_size" 256)
+      (if (fx= mode 2) (progn (wd! r 17 2) (ffi-write-u8 r 21 2) (ffi-write-u8 r 22 5)) nil)
+      (wd! r (fx- at0 4) (if (fx= fault 1) 5 0))
+      (if (fx= fault 1) (wb! r at0 "imp-1") nil)
+      (if (fx>= fault 2) (wq! r 31 0) nil)
+      (let ((held (or (not (fx= fault 3))
+                      (progn (s8! e a "ExtVecArg.out_slot_tok" 0) (s8! e a "ExtVecArg.held" 99) (hold-99 e)))))
+        (seal-reply e a n)
+        (and rec held (fx= got 48) (fx= (c-classify sh a n) 0)
+             (= (s-receipt (ffi-read-ptr a (body-off e "p")) (ffi-read-i64 a (body-off e "len")) mode (raw 32)) 1)
+             (fx= (c-commit a live shards) -14) (fx= (g4 e db "AdmDbHandle.state") 5)
+             (fx= (ffi-read-u8 db (fx+ (off e "AdmDbHandle.store_h") (off e "AdmStoreHandle.poisoned"))) 1)
+             (= (q live 0) -1) (= (q shards 0) -1) (held-p e base)
+             (let ((tok (g8 e a "ExtVecArg.out_slot_tok")))
+               (and (fx= (g4 e db "AdmDbHandle.mapped_seg_count") (if (= tok 0) 1 2))
+                    (= (g8 e rows "AdmMappedSegEntry.slot_tok") 17) (= (g8 e (at+ rows 224) "AdmMappedSegEntry.slot_tok") tok)))))))
+
+  ;; Offset in ExtVecArg of field f of the reply body.
+  (def- body-off ((e Env) (f str)) -> i64 (fx+ (off e "ExtVecArg.body") (off e (cat "AdmMvCur." f))))
+
+  ;; Rebuilds: of vector 3, which the engine refuses; of vector 2, which leaves the heap; and by hand of vectors 3 and 4, whose
+  ;; receipts are empty and damaged. Then every bad receipt.
+  (def- rebuilds-ok ((e Env) (db int)) -> bool !ffi
+    (let* ((sh (env-sh e)) (shards (us9)) (live (qs '(9))) (a (request e db 3 0)) (r (rbuf e a)) (cnt "AdmDbHandle.vec_heap_count"))
+      (s8! e sh "AdmShell.r1_vec_rebuild" (ffi-callback on-rebuild ((h i64) (sid i64) (d c-ptr) (cap i64)) -> i64))
+      (s8! e a "ExtVecArg.held" 99)
+      (and (fx= (c-rebuild db 3 shards live) -1) (fx= (ffi-read-u32 shards 0) 0) (= (q live 0) 0)
+           (fx= (g4 e db "AdmDbHandle.state") 0) (fx= (g4 e db cnt) 448)
+           (fx= (c-rebuild db 2 shards live) 0) (fx= (ffi-read-u32 shards 0) 42) (= (q live 0) 1) (fx= (g4 e db cnt) 447)
+           (let ((base (c-reserved sh)))
+             (and (hold-99 e) (fx= (receipt r 512) 48)
+                  (progn (wq! r 22 0) (wq! r 31 0) (seal-reply e a 48) t)
+                  (fx= (c-classify sh a 48) 0) (fx= (c-commit a 0 0) 0) (fx= (g4 e db cnt) 446) (held-p e (- base 64))
+                  (hold-99 e)
+                  (progn (s8! e a "ExtVecArg.sid" 4) (s8! e a "ExtVecArg.held" 99) (ffi-write-u8 r 39 0) (seal-reply e a 48) t)
+                  (fx= (c-classify sh a 48) 0) (fx= (c-commit a 0 0) -14)
+                  (fx= (ffi-read-u8 db (fx+ (off e "AdmDbHandle.store_h") (off e "AdmStoreHandle.poisoned"))) 1)
+                  (fx= (g4 e db "AdmDbHandle.state") 5) (fx= (g4 e db cnt) 446) (held-p e (- base 64))))
+           (bad-receipt-ok e 0 0) (bad-receipt-ok e 0 1) (bad-receipt-ok e 1 0) (bad-receipt-ok e 1 1)
+           (bad-receipt-ok e 2 0) (bad-receipt-ok e 2 1) (bad-receipt-ok e 0 2) (bad-receipt-ok e 0 3))))
+
+  ;; A 32-bit output word that holds 9.
+  (def- us9 () -> int !ffi (let ((p (raw 4))) (wd! p 0 9) p))
+
+  ;; Open vector 1 again while no address space can be reserved: the heap takes over, with one block for it as before.
+  (def- fallback-ok ((e Env) (db int) (path str)) -> bool !ffi
+    (let* ((sh (env-sh e)) (base (c-reserved sh)) (ret (g8 e db "AdmDbHandle.vec_heap_retained_bytes")) (n (w (w-opens)))
+           (live (raw 8)) (shards (raw 8)))
+      (s1! e db "AdmDbHandle.mmap_active" 1)
+      (s8! e sh "AdmShell.r1_vec_reopen_ext"
+           (ffi-callback on-reopen-ext ((h i64) (m c-ptr) (ml i64) (tok i64) (d c-ptr) (cap i64)) -> i64))
+      (let ((rc (c-reopen db 1 1 path 1048576 1 live shards)))
+        (s1! e db "AdmDbHandle.mmap_active" 0) (s8! e sh "AdmShell.r1_vec_reopen_ext" 0)
+        (tf/xfree (g8 e db "AdmDbHandle.mapped_segs"))
+        (s8! e db "AdmDbHandle.mapped_segs" 0) (s4! e db "AdmDbHandle.mapped_seg_cap" 0)
+        (and (fx= rc 0) (= (w (w-reserves)) 1) (= (w (w-opens)) (+ n 1)) (= (q live 0) 42) (= (q shards 0) 1)
+             (fx= (g4 e db "AdmDbHandle.mapped_seg_count") 0) (fx= (g4 e db "AdmDbHandle.state") 0)
+             (fx= (g4 e db "AdmDbHandle.vec_heap_count") 448) (= (g8 e db "AdmDbHandle.vec_heap_retained_bytes") ret) (held-p e base)))))
+
+  ;; Export with room for `room` more bytes; wants the status rc, that many engine calls and a file of that size.
+  (def- export-ok ((e Env) (db int) (path str) (base int) (room i64) (short i64) (rc i64) (calls i64) (n i64)) -> bool !ffi
+    (w! (w-exports) 0) (w! (w-repeat) short) (s8! e (env-sh e) "AdmShell.process_mem_budget" (+ base room))
+    (and (fx= (c-export db 2 path) rc) (= (w (w-exports)) calls) (held-p e base) (fx= (tf/file-size path) n)))
+
+  ;; The fallback, then exports without room for the second buffer, with two short replies, and complete; then the failed open.
+  (def- exports-ok ((e Env) (db int) (path str)) -> bool !ffi
+    (and (fallback-ok e db path)
+         (let ((base (c-reserved (env-sh e))))
+           (s8! e (env-sh e) "AdmShell.r1_vec_export" (ffi-callback on-export ((h i64) (sid i64) (d c-ptr) (cap i64)) -> i64))
+           (and (export-ok e db path base 127 0 -11 1 256) (export-ok e db path base 128 1 -16 2 256)
+                (export-ok e db path base 128 0 0 2 128)))
+         (oom-ok e db path)))
+
+  ;; Fill the heap table: vectors 1 to 448 with 64 bytes each.
+  (def- seed ((e Env) (db int) (p int) (i i64)) -> i64 !ffi
+    (if (fx= i 448)
+      (progn
+        (s8! e db "AdmDbHandle.vec_heap_sids" p)
+        (s4! e db "AdmDbHandle.vec_heap_cap" 448) (s4! e db "AdmDbHandle.vec_heap_count" 448)
+        (s8! e db "AdmDbHandle.vec_heap_retained_bytes" 28672) (s8! e db "AdmDbHandle.vec_heap_extra_reserved" 28672))
+      (progn (wq! p (fx* 16 i) (fx+ i 1)) (wq! p (fx+ 8 (fx* 16 i)) 64) (seed e db p (fx+ i 1)))))
+
+  ;; Prepare a direct shell of profile 3 on store st, which this thread owns.
+  (def- shell! ((e Env) (sh int)) -> i64 !ffi
+    (c-mutex (gp e sh "AdmShell.adm_mu") 0)
+    (s4! e sh "AdmShell.cached_profile_level" 3)
+    (s1! e sh "AdmShell.thread_started" 1) (s1! e sh "AdmShell.thread_running" 1)
+    (s1! e sh "AdmShell.use_r1_direct" 1) (s1! e sh "AdmShell.direct_caller_mode" 1)
+    (s8! e sh "AdmShell.owner_tid" (c-self)) (s4! e sh "AdmShell.max_open_slots" 8) (s8! e sh "AdmShell.process_mem_budget" 67108864)
+    (s8! e sh "AdmShell.r1_vec_reopen_heap"
+         (ffi-callback on-reopen ((h i64) (m c-ptr) (ml i64) (p c-ptr) (pl i64) (d c-ptr) (cap i64)) -> i64)))
+
+  ;; Prepare a live read-only database on directory descriptor fd.
+  (def- database! ((e Env) (db int) (st int) (fd i64)) -> i64 !ffi
+    (let ((h (gp e db "AdmDbHandle.store_h")))
+      (c-mutex (gp e db "AdmDbHandle.op_mu") 0)
+      (s8! e db "AdmDbHandle.shell" (env-sh e)) (s8! e h "AdmStoreHandle.store" st) (s4! e h "AdmStoreHandle.ed_fd" fd)
+      (s8! e db "AdmDbHandle.engine_handle" 1) (s1! e db "AdmDbHandle.vec_api_supported" 1)
+      (s8! e db "AdmDbHandle.reserved_bytes" 67108864)))
+
+  ;; The sequence of checks: a 449th vector is refused before the engine sees it, and vector 1 is replaced in place.
+  (def- run ((e Env) (db int) (path str)) -> i64 !ffi
+    (steps
+      (:= live (raw 8) shards (raw 8) br (raw 16) state "AdmDbHandle.state" rv (g8 e db "AdmDbHandle.reserved_bytes")
+          stage (raw 96) full (request e db 449 0))
+      (ok 29 (not (= (s-budget 256 1048576 rv (g8 e db "AdmDbHandle.vec_heap_retained_bytes") br) 0)))
+      (is 15 (c-reopen db 449 1 path 1048576 1 live shards) -11)
+      (is 16 (g4 e db state) 0 (w (w-opens)) 0)
+      (s8! e full "ExtVecArg.file_size" 256) (s8! e full "ExtVecArg.stage_name" stage) (s4! e full "ExtVecArg.fd" -1)
+      (is 17 (c-try-heap full 1048576) -11 (g8 e full "ExtVecArg.held") 0)
+      (is 18 (g4 e db state) 0 (w (w-opens)) 0)
+      (is 19 (c-reopen db 1 1 path 1048576 1 live shards) 0)
+      (is 20 (q live 0) 42 (q shards 0) 1 (w (w-opens)) 1 (g4 e db state) 0)
+      (is 20 (g4 e db "AdmDbHandle.vec_heap_count") 448 (s-heap-op (g8 e db "AdmDbHandle.vec_heap_sids") 7168 448 1 0 0) 65792)
+      (ok 32 (exports-ok e db path)) (ok 33 (rebuilds-ok e db))))
+
+  ;; Run all vector checks in database directory dir of container cont with a 256-byte file at path; 0 or a check number.
+  (def chk-vectors ((ly (map str i64)) (dir str) (cont str) (path str)) -> i64 !ffi
+    (let* ((e0 (make-env ly 0 0 0 0)) (sh (tf/xalloc (size e0 "AdmShell"))) (e (make-env ly 0 sh 0 0))
+           (st (tf/xalloc (size e "AdmStore"))) (db (tf/xalloc (size e "AdmDbHandle"))) (heap (tf/xalloc 7168))
+           (made (tf/write-file-exact path (raw 256) 256)) (rc (c-init st dir cont)) (fd (tf/fd-open dir (tf/o-rdonly-dir))))
+      (shell! e sh) (database! e db st fd) (seed e db heap 0)
+      (let ((r (cond ((not made) 27) ((not (fx= rc 0)) 30) ((fx< fd 0) 31) (t (run e db path)))))
+        (tf/fd-close fd) (tf/xfree (g8 e db "AdmDbHandle.vec_heap_sids"))
+        (c-mutex-end (gp e db "AdmDbHandle.op_mu")) (c-mutex-end (gp e sh "AdmShell.adm_mu")) (c-fini st)
+        (tf/xfree db) (tf/xfree sh) (tf/xfree st)
+        r))))

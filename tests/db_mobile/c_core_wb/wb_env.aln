@@ -1,0 +1,179 @@
+;;; tests/db_mobile/c_core_wb/wb_env.aln -- Struct members by name and the database calls that the white-box drivers share.
+
+(module wb_env
+  (import adm_test_ffi :as tf)
+  (import wb_base :as b)
+  (import wipe_probe_fixtures :as wp)
+  (export Env make-env env-ly env-chk env-sh env-sc env-resp load-layout off size g1 g4 g8 gp s1! s4! s8!
+          ck env-open env-close power! no-class! create open-status open-db write-row write-short ckpt close-db close-ok destroy
+          store-of file-size-of write-at locked)
+
+  (extern-c ev-mkdtemp "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
+  (extern-c ev-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+  (extern-c ev-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+  (extern-c ev-sh-new "adm_shell_create" ((cfg c-ptr) (out c-ptr)) -> i32)
+  (extern-c ev-sh-del "adm_shell_destroy" ((sh c-ptr)) -> i32)
+  (extern-c ev-sh-st "adm_shell_store" ((sh c-ptr)) -> c-ptr)
+  (extern-c ev-create "adm_db_create"
+            ((sh c-ptr) (nm c-str) (dm i32) (hb u64) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c ev-create-s "adm_db_create_sealed"
+            ((sh c-ptr) (nm c-str) (dm i32) (hb u64) (sc c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c ev-open "adm_db_open" ((sh c-ptr) (nm c-str) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
+  (extern-c ev-open-s "adm_db_open_sealed"
+            ((sh c-ptr) (nm c-str) (rw i32) (sc c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
+  (extern-c ev-write "adm_db_write_raw"
+            ((db c-ptr) (rq c-ptr) (rql u64) (fl i32) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c ev-ckpt "adm_db_maintain_checkpoint" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c ev-close "adm_db_close" ((db c-ptr)) -> i32)
+  (extern-c ev-destroy "adm_db_destroy" ((sh c-ptr) (nm c-str)) -> i32)
+  (extern-c ev-size "adm_store_handle_file_size" ((h c-ptr) (nm c-ptr) (osz c-ptr)) -> i32)
+  (extern-c ev-put "adm_store_handle_write_file" ((h c-ptr) (nm c-ptr) (at u64) (p c-ptr) (n u64) (create bool)) -> i32)
+
+  ;; What a driver holds: member offsets, check counters, the shell, the sealing keys and a 256 KiB reply buffer.
+  (struct Env (ly (map str i64)) (chk int) (sh int) (sc int) (resp int))
+
+  ;; ---- Members by name, from the table that wb_build.aln took from the debug data of the linked adm_core.c. ----
+
+  ;; Value of digit c in the given base, or an error.
+  (def- digit ((c i64) (base i64)) -> i64
+    (let ((v (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t 99))))
+      (if (fx< v base) v (error "wb_env: bad number in the member table"))))
+
+  ;; Value of the digits of s from i on, after acc.
+  (def- digits ((s str) (i i64) (base i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc (digits s (fx+ i 1) base (fx+ (fx* acc base) (digit (byte s i) base)))))
+
+  ;; A number of the table: decimal, 0x and hexadecimal digits, or -1 for "none".
+  (def- number ((s str)) -> i64
+    (cond ((equal s "none") -1)
+          ((and (fx> (len s) 2) (equal (sub s 0 2) "0x")) (digits s 2 16 0))
+          ((equal s "") (error "wb_env: no number in the member table"))
+          (t (digits s 0 10 0))))
+
+  ;; Position of the last space of l at or before i.
+  (def- last-space ((l str) (i i64)) -> i64
+    (cond ((fx< i 0) (error "wb_env: bad line in the member table")) ((fx= (byte l i) 32) i) (t (last-space l (fx- i 1)))))
+
+  ;; Add the lines "name number" of txt from i on to ly.
+  (def- parse-layout ((txt str) (i i64) (ly (map str i64))) -> (map str i64)
+    (let ((e (string-find txt "\n" i)))
+      (if (fx< e 0)
+        ly
+        (let* ((l (sub txt i e)) (k (last-space l (fx- (len l) 1))))
+          (parse-layout txt (fx+ e 1) (put ly (sub l 0 k) (number (sub l (fx+ k 1) (len l)))))))))
+
+  ;; Read the table.
+  (def load-layout ((path str)) -> (map str i64) !fs-ro (parse-layout (read-file path) 0 (map)))
+
+  ;; Offset of member m, "Struct.member".
+  (def off ((e Env) (m str)) -> i64
+    (let ((v (if (has (env-ly e) m) (get (env-ly e) m) (error (cat "wb_env: no member " m)))))
+      (if (fx< v 0) (error (cat "wb_env: no byte offset of " m)) v)))
+
+  ;; Size of struct s.
+  (def size ((e Env) (s str)) -> i64 (off e s))
+
+  ;; The 1-, 4- or 8-byte member m of the struct at p; 4-byte members are signed.
+  (def g1 ((e Env) (p int) (m str)) -> i64 !ffi (ffi-read-u8 p (off e m)))
+  (def g4 ((e Env) (p int) (m str)) -> i64 !ffi (ffi-read-i32 p (off e m)))
+  (def g8 ((e Env) (p int) (m str)) -> int !ffi (ffi-read-u64 p (off e m)))
+
+  ;; Address of member m.
+  (def gp ((e Env) (p int) (m str)) -> int !ffi (ffi-ptr-add p (off e m)))
+
+  ;; Store v in member m.
+  (def s1! ((e Env) (p int) (m str) (v i64)) -> i64 !ffi (ffi-write-u8 p (off e m) v) 0)
+  (def s4! ((e Env) (p int) (m str) (v i64)) -> i64 !ffi (ffi-write-i32 p (off e m) v) 0)
+  (def s8! ((e Env) (p int) (m str) (v int)) -> i64 !ffi (b/wq! p (off e m) v))
+
+  ;; ---- Shell and databases. ----
+
+  ;; Record a check.
+  (def ck ((e Env) (label str) (ok bool)) -> bool (!io !ffi) (tf/chk-ok (env-chk e) ok label))
+
+  ;; n consecutive byte values from v on.
+  (def- key ((v i64) (n i64)) -> (list i64) (if (fx= n 0) nil (cons v (key (fx+ v 1) (fx- n 1)))))
+
+  ;; Force durable storage for the shell.
+  (def power! ((e Env)) -> i64 !ffi (tf/set-class! (ev-sh-st (env-sh e)) (tf/class-power)))
+
+  ;; Force storage without durability.
+  (def no-class! ((e Env)) -> i64 !ffi (tf/set-class! (ev-sh-st (env-sh e)) 0))
+
+  ;; Start a shell in a new directory <dir>/<prefix>XXXXXX with the member table at path.
+  (def env-open ((path str) (dir str) (prefix str)) -> Env (!io !fs-ro !ffi)
+    (b/arena-open)
+    (let* ((tmp (b/z (cat dir "/" prefix "XXXXXX"))) (made (ev-mkdtemp tmp)) (cfg (b/raw 32)) (out (b/raw 8)) (sc (b/raw 64)))
+      (if (= made 0) (error "wb_env: mkdtemp failed") nil)
+      (b/wq! cfg 0 (b/z (cat (tf/read-cstr tmp 4096) "/AlienDB-Mobile-v1"))) (b/wq! cfg 8 tmp)
+      ;; AdmSealKeyConfig: database id, key at rest, group 1 and its sync key.
+      (b/wq! sc 0 (b/bs 32 (key 16 32))) (b/wq! sc 8 32) (b/wq! sc 16 (b/bs 32 (key 48 32))) (b/wq! sc 24 32)
+      (b/wq! sc 32 1) (b/wq! sc 40 (b/bs 32 (key 80 32))) (b/wq! sc 48 32)
+      (let* ((rc (ev-sh-new cfg out)) (e (make-env (load-layout path) (tf/chk-new) (b/q out 0) sc (tf/xalloc 262144))))
+        (if (and (fx= rc 0) (not (= (env-sh e) 0))) nil (error "wb_env: adm_shell_create failed"))
+        (power! e)
+        e)))
+
+  ;; End the shell and print the result of driver nm, with note after the number of checks; returns its exit status.
+  (def env-close ((e Env) (nm str) (note str)) -> i64 (!io !ffi)
+    (ck e "shell_destroy" (fx= (ev-sh-del (env-sh e)) 0))
+    (tf/xfree (env-resp e)) (b/arena-close)
+    (let ((n (tf/chk-checks (env-chk e))) (bad (tf/chk-fails (env-chk e))))
+      (tf/chk-free (env-chk e))
+      (if (fx= bad 0)
+        (progn (print (cat "[PASS] " nm " (" (str n) " checks" note ")")) 0)
+        (progn (print-err (cat "[FAIL] " nm ": " (str bad) "/" (str n) " failed")) 1))))
+
+  ;; The keys for a sealed database, else 0.
+  (def- keys ((e Env) (sealed bool)) -> int (if sealed (env-sc e) 0))
+
+  ;; Create database nm; true on success.
+  (def create ((e Env) (nm str) (sealed bool)) -> bool !ffi
+    (let* ((rq (wp/create-request)) (p (b/raws (len rq) rq)) (n (b/raw 8)) (sh (env-sh e)) (r (env-resp e)))
+      (fx= (if sealed (ev-create-s sh nm 2 8388608 (env-sc e) p (len rq) r 262144 n) (ev-create sh nm 2 8388608 p (len rq) r 262144 n)) 0)))
+
+  ;; Open database nm for writing; the status and the handle, 0 unless it opened.
+  (def open-status ((e Env) (nm str) (sealed bool)) -> (pair i64 int) !ffi
+    (let* ((o (b/raw 8)) (sh (env-sh e)) (w (b/raw 4)) (d (b/raw 4))
+           (rc (if sealed (ev-open-s sh nm 1 (env-sc e) o w d) (ev-open sh nm 1 o w d))))
+      (cons rc (b/q o 0))))
+
+  ;; The handle alone.
+  (def open-db ((e Env) (nm str) (sealed bool)) -> int !ffi (let ((r (open-status e nm sealed))) (if (fx= (car r) 0) (cdr r) 0)))
+
+  ;; Write row pk with cap bytes for the reply; the status.
+  (def- write-cap ((e Env) (db int) (pk i64) (cap i64)) -> i64 !ffi
+    (let ((rq (wp/write-request pk))) (ev-write db (b/raws (len rq) rq) (len rq) 0 (env-resp e) cap (b/raw 8))))
+
+  ;; Write row pk; the status.
+  (def write-row ((e Env) (db int) (pk i64)) -> i64 !ffi (write-cap e db pk 262144))
+
+  ;; Write row pk with no room for the reply, which the handle then keeps; true iff the call says so.
+  (def write-short ((e Env) (db int) (pk i64)) -> bool !ffi (fx= (write-cap e db pk 4) -11))
+
+  ;; Run a checkpoint; true on success.
+  (def ckpt ((e Env) (db int)) -> bool !ffi (fx= (ev-ckpt db (env-resp e) 262144 (b/raw 8)) 0))
+
+  ;; Close db; true on success.
+  (def close-ok ((db int)) -> bool !ffi (fx= (ev-close db) 0))
+
+  ;; Close db unless it is 0; true iff it was open and closed.
+  (def close-db ((db int)) -> bool !ffi (and (not (= db 0)) (close-ok db)))
+
+  ;; Remove database nm; true on success.
+  (def destroy ((e Env) (nm str)) -> bool !ffi (fx= (ev-destroy (env-sh e) nm) 0))
+
+  ;; The AdmStore of the shell.
+  (def store-of ((e Env)) -> int !ffi (ev-sh-st (env-sh e)))
+
+  ;; Size of the file of db with the C string nm as its name, or -1.
+  (def file-size-of ((e Env) (db int) (nm int)) -> int !ffi
+    (let ((o (b/raw 8))) (if (fx= (ev-size (gp e db "AdmDbHandle.store_h") nm o) 0) (b/q o 0) -1)))
+
+  ;; Create file nm of db with the n bytes at p; true on success.
+  (def write-at ((e Env) (db int) (nm str) (p int) (n i64)) -> bool !ffi
+    (fx= (ev-put (gp e db "AdmDbHandle.store_h") (b/z nm) 0 p n t) 0))
+
+  ;; Take (on) or release the operation lock of db.
+  (def locked ((e Env) (db int) (on bool)) -> i64 !ffi
+    (let ((m (gp e db "AdmDbHandle.op_mu"))) (if on (ev-lock m) (ev-unlock m)))))

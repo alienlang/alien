@@ -7,168 +7,22 @@
   (import c_core.c_core_objs :as objs)
   (import c_core_test_core_s_helpers :as cs)
   (import c_core_test_native_policy :as native)
+  (import c_core_wb.wb_build :as wb)
   (import c_core_runner.c_core_suite_build)
   (import c_core_runner.c_core_suite_leaf)
   (export run-w6a-r3-cabi-check run-leaf-s-6target-check run-libfuzzer-smoke run-planted-memory-check run-abi-check)
 
-  ;; Build part 1 of C11 whitebox check for Wave 6A R3/R4 (ADRS modes 1/2/3, bounded strnlen, and mock R1 vector reopen).
-  (def- w6a-r3-cabi-src-a () -> str
-    (lines
-      "#define _POSIX_C_SOURCE 200809L"
-      (:raw (cs/vec-oom-prelude))
-      "static int g_mock_reopen_calls = 0;"
-      "static void wr_u32le(uint8_t *p, uint32_t v) { memcpy(p, &v, 4u); }"
-      "static void wr_i64le(uint8_t *p, int64_t v) { memcpy(p, &v, 8u); }"
-      "static int64_t mock_r1_reopen_ok(int64_t h, const void *m, int64_t ml,"
-      (:fn "  const void *b, int64_t bl, void *dst_v, int64_t cap)"
-        "uint8_t *dst = (uint8_t *)dst_v; (void)h; (void)m; (void)ml; (void)b; (void)bl; g_mock_reopen_calls++;"
-        (:rej -1 "cap < 48")
-        "memset(dst, 0, 48u); memcpy(dst, \"ADMR\", 4u);"
-        "wr_u32le(dst + 4, 1u); wr_u32le(dst + 8, 48u); wr_u32le(dst + 12, 0u);"
-        "dst[16] = 7u; wr_u32le(dst + 17, 3u); dst[21] = 3u; wr_i64le(dst + 22, 42); dst[30] = 3u;"
-        "wr_i64le(dst + 31, 1); dst[39] = 5u; wr_u32le(dst + 40, 0u);"
-        "wr_u32le(dst + 44, adm_crc32c(dst, 44u)); return 48;")
-      (:fn "static int chk_adrs_and_bounds(uint8_t *pg, size_t pgsz)"
-        (:rej 10 "adm_hc_map_err(2,-1)!=-6 || adm_hc_map_err(2,0)!=-6 || adm_hc_map_err(0,0)!=0")
-        (:rej 10 "adm_hc_map_err(3,-1)!=-17 || adm_hc_map_abi_err(-1)!=-1")
-        "uint8_t pk_buf[16]; wr_i64le(pk_buf, 10); wr_i64le(pk_buf + 8, 20); int64_t out_pk = -99;"
-        "uint8_t de[24] = {0}; wr_i64le(de, 5); wr_u32le(de+12, 48u); wr_u32le(de+16, 48u); wr_u32le(de+20, 52u);"
-        "int64_t d1[6] = { INT64_MIN, 48 }, d2[6] = { (1LL << 60), 48 }, d3[6] = { 0, 48 };"
-        "uint8_t offs[8]; wr_u32le(offs, 140u); wr_u32le(offs + 4, 160u);"
-        "uint32_t pv_hi = 150u, pv_ok = 130u, pv_f1 = 999999u;"
-        (:rej 12 "adm_hc_verify_adrs_step(2, pk_buf, 16u, NULL, 0u, 0u, 0u, 0u, pg + pgsz - 1u) != 1")
-        (:rej 13 "adm_hc_verify_adrs_step(2, pk_buf, 16u, NULL, 0u, 2u, 0u, 0u, &out_pk) != 1 || out_pk != 20")
-        (:rej 21 "adm_hc_verify_adrs_step(1, de, 24u, NULL, 64u, 0u, 0u, 0u, d1) != 0")
-        (:rej 21 "adm_hc_verify_adrs_step(1, de, 24u, NULL, 64u, 0u, 0u, 0u, d2) != 0")
-        (:rej 21 "adm_hc_verify_adrs_step(1, de, 24u, NULL, 64u, 0u, 0u, 0u, d3) != 1 || d3[0] != 5")
-        (:rej 22 "adm_hc_verify_adrs_step(3, offs, 8u, NULL, 100u, 2u, 200u, 0u, &pv_hi) != 0")
-        (:rej 22 "adm_hc_verify_adrs_step(3, offs, 8u, NULL, 100u, 2u, 200u, 0u, &pv_ok) != 1 || pv_ok != 160u")
-        (:rej 23 "adm_hc_verify_adrs_step(3, offs, 8u, NULL, 100u, 0u, 200u, 1u, pg + pgsz - 1u) != 0")
-        "wr_u32le(offs, 100u);"
-        (:rej 24 "adm_hc_verify_adrs_step(3, offs, 8u, NULL, 100u, 1u, 200u, 1u, &pv_f1) != 1 || pv_f1 != 100u")
-        "uint8_t slot[ADM_ADMN_SLOT_BYTES]; memset(slot, 0, sizeof(slot)); memcpy(slot, \"ADMN\", 4u);"
-        "memset(pg + pgsz - 33u, 'a', 33u); uint64_t ml = 0u; uint32_t mc = 0u;"
-        (:rej 25 "adm_hc_find_manifest_seg_meta(slot, sizeof(slot), (const char *)(pg + pgsz - 33u), &ml, &mc) != 0")
-        "uint8_t mbuf[40]; memset(pg + pgsz - 5u, 'x', 5u);"
-        (:rej 26 "adm_hc_encode_vec_meta(mbuf, sizeof(mbuf), 1u, 1, 1, 1024u, 0u, (const char *)(pg + pgsz - 5u)) != 0u")
-        "return 0;")))
-
-  ;; Build part 2 of the C11 whitebox check: production verify_unsealed_ckpt_readback error precedence and bounds.
-  (def- w6a-ckpt-rb-src () -> str
-    (lines
-      "static uint8_t g_seg[200000];"
-      (:fn "static int put_seg(int dfd, const char *nm, size_t n)"
-        "int fd = openat(dfd, nm, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600); if (fd < 0) return -1;"
-        "ssize_t w = write(fd, g_seg, n); close(fd); return (w == (ssize_t)n) ? 0 : -1;")
-      (:fn "static size_t mk_adms(int kind, int fmt, size_t pl, uint32_t *ec)"
-        "uint8_t *f = g_seg; memset(f, 0, 80u); wr_u32le(f, 1397572673u); wr_u32le(f + 4, (uint32_t)fmt);"
-        "f[8] = (uint8_t)kind; wr_i64le(f + 64, (int64_t)pl);"
-        "if (fmt == 1) { *ec = adm_crc32c(f, 80u + pl); wr_u32le(f + 80u + pl, *ec); return 84u + pl; }"
-        "size_t nb = (pl + 65535u) >> 16, fl = 20u + 4u * nb; uint8_t *ft = f + 80u + pl;"
-        "wr_u32le(ft, 1112360001u); wr_u32le(ft + 4, 65536u); wr_u32le(ft + 8, (uint32_t)nb); wr_u32le(ft + 12, 0u);"
-        "for (size_t b = 0; b < nb; b++) { size_t n = pl - (b << 16) > 65536u ? 65536u : pl - (b << 16);"
-        "  wr_u32le(ft + 16u + 4u * b, adm_crc32c(f + 80u + (b << 16), n)); }"
-        "*ec = adm_crc32c_update(adm_crc32c(f, 80u), ft, fl - 4u); wr_u32le(ft + fl - 4u, *ec); return 80u + pl + fl;")
-      (:fn "static void mk_adrs(void)"
-        "uint8_t *p = g_seg + 80; memset(p, 0, 39u); wr_u32le(p, 1397900353u); wr_u32le(p + 4, 2u);"
-        "wr_u32le(p + 12, 38u); wr_u32le(p + 16, 38u); wr_u32le(p + 20, 14u);"
-        "wr_u32le(p + 24, 1129530433u); wr_u32le(p + 28, 1u);")
-      "static int rb(AdmStoreHandle *sh, const char *nm, int k, int f, size_t el, uint32_t ec, int32_t w) {"
-      "  return verify_unsealed_ckpt_readback(sh, nm, k, (uint32_t)f, (uint64_t)el, ec) == w ? 0 : 1; }"
-      "static int prb(int dfd, AdmStoreHandle *sh, const char *nm, int k, int f,"
-      "               size_t wn, size_t el, uint32_t ec, int32_t w) {"
-      "  return put_seg(dfd, nm, wn) != 0 || rb(sh, nm, k, f, el, ec, w); }"
-      (:fn "static int chk_ckpt_rb(int dfd)"
-        "AdmStoreHandle sh; memset(&sh, 0, sizeof(sh)); sh.ed_fd = dfd;"
-        "uint32_t ec = 0u; const int32_t C = ADM_ERR_CORRUPT;"
-        "(void)unlinkat(dfd, \"rb_ln\", 0); (void)unlinkat(dfd, \"rb_dir\", AT_REMOVEDIR);"
-        (:rej 40 "verify_unsealed_ckpt_readback(NULL, \"rb_a\", 3, 1u, 184u, 0u) != C")
-        (:rej 40 "rb(&sh, NULL, 3, 1, 184, 0, C) || rb(&sh, \"rb_missing\", 3, 1, 184, 0, C)")
-        "for (size_t i = 0; i < 150000u; i++) g_seg[80u + i] = (uint8_t)(i * 131u + 7u);"
-        "size_t el = mk_adms(3, 1, 150000u, &ec);"
-        (:rej 41 "prb(dfd, &sh, \"rb_a\", 3, 1, el, el, ec, ADM_OK)")
-        (:rej 42 "rb(&sh, \"rb_a\", 3, 1, el + 1u, ec, C) || rb(&sh, \"rb_a\", 3, 1, el, ec ^ 1u, C)")
-        (:rej 42 "rb(&sh, \"rb_a\", 2, 1, el, ec, C) || rb(&sh, \"rb_a\", 3, 2, el, ec, C)")
-        (:rej 43 "symlinkat(\"rb_a\", dfd, \"rb_ln\") != 0 || rb(&sh, \"rb_ln\", 3, 1, el, ec, C)")
-        (:rej 44 "mkdirat(dfd, \"rb_dir\", 0700) != 0 || rb(&sh, \"rb_dir\", 3, 1, el, ec, C)")
-        (:rej 45 "prb(dfd, &sh, \"rb_b\", 3, 1, el + 1u, el, ec, C)")
-        (:rej 46 "prb(dfd, &sh, \"rb_b\", 3, 1, el - 1u, el, ec, C)")
-        (:rej 47 "prb(dfd, &sh, \"rb_b\", 3, 1, 83u, 83u, ec, C) || prb(dfd, &sh, \"rb_b\", 3, 1, 0u, 0u, ec, C)")
-        "g_seg[80u + 70000u] ^= 4u;" (:rej 48 "prb(dfd, &sh, \"rb_b\", 3, 1, el, el, ec, C)")
-        "for (int fmt = 1; fmt <= 2; fmt++) {"
-        "  mk_adrs(); el = mk_adms(2, fmt, 38u, &ec);"
-        "  if (prb(dfd, &sh, \"rb_r\", 2, fmt, el, el, ec, ADM_OK)) return 49;"
-        "  mk_adrs(); wr_u32le(g_seg + 96, 37u); el = mk_adms(2, fmt, 38u, &ec);"
-        "  if (prb(dfd, &sh, \"rb_r\", 2, fmt, el, el, ec, C)) return 50;"
-        "  mk_adrs(); el = mk_adms(2, fmt, 39u, &ec);"
-        "  if (prb(dfd, &sh, \"rb_r\", 2, fmt, el, el, ec, C)) return 51;"
-        "  mk_adrs(); el = mk_adms(2, fmt, 38u, &ec); g_seg[el - 1u - 4u * (size_t)(fmt - 1)] ^= 1u;"
-        "  if (prb(dfd, &sh, \"rb_r\", 2, fmt, el, el, ec, C)) return 52; }"
-        "unlinkat(dfd, \"rb_a\", 0); unlinkat(dfd, \"rb_b\", 0); unlinkat(dfd, \"rb_r\", 0);"
-        "unlinkat(dfd, \"rb_ln\", 0); unlinkat(dfd, \"rb_dir\", AT_REMOVEDIR); return 0;")))
-
-  ;; Emit main() for w6a_r3_cabi_drv.c verifying guard-page ADRS/strnlen, readback, and 448-SID vec_heap.
-  (def- w6a-r3-cabi-main () -> str
-    (c-fn "int main(int argc, char **argv)"
-      (:rej 9 "argc < 4")
-      "long psz = sysconf(_SC_PAGESIZE); size_t pgsz = (psz > 0) ? (size_t)psz : 4096u;"
-      "uint8_t *pg = (uint8_t *)mmap(NULL, pgsz * 2u, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);"
-      (:rej 11 "pg == MAP_FAILED || mprotect(pg + pgsz, pgsz, PROT_NONE) != 0")
-      "int rc0 = chk_adrs_and_bounds(pg, pgsz); munmap(pg, pgsz * 2u); if (rc0 != 0) return rc0;"
-      "FILE *fp = fopen(argv[3], \"wb\");" (:req 27 "fp")
-      "uint8_t zbuf[256] = {0};"
-      "if (fwrite(zbuf, 1u, sizeof(zbuf), fp) != sizeof(zbuf)) { fclose(fp); return 28; } fclose(fp);"
-      "AdmStore st;" (:rej 30 "adm_store_init(&st, argv[1], argv[2]) != ADM_OK")
-      "AdmShell sh; memset(&sh, 0, sizeof(sh)); pthread_mutex_init(&sh.adm_mu, NULL);"
-      "sh.cached_profile_level = 3; sh.thread_started = sh.thread_running = true;"
-      "sh.use_r1_direct = sh.direct_caller_mode = true; sh.owner_tid = pthread_self();"
-      "sh.r1_vec_reopen_heap = mock_r1_reopen_ok; sh.max_open_slots = 8u;"
-      "sh.process_mem_budget = 64u * 1024u * 1024u;"
-      "AdmDbHandle h; memset(&h, 0, sizeof(h)); pthread_mutex_init(&h.op_mu, NULL);"
-      "h.shell = &sh; h.store_h.store = &st;"
-      "h.store_h.ed_fd = open(argv[1], O_RDONLY | O_DIRECTORY | O_CLOEXEC);" (:rej 31 "h.store_h.ed_fd < 0")
-      "int rcb = chk_ckpt_rb(h.store_h.ed_fd); if (rcb != 0) return rcb;"
-      "atomic_store(&h.state, (int32_t)ADM_DB_LIVE); h.engine_handle = 1;"
-      "h.vec_api_supported = true; h.store_h.writable = false; h.reserved_bytes = 64u * 1024u * 1024u;"
-      (:req 14 "seed_heap(&h)")
-      "int64_t bres[2] = {0}, lc = 0, sc = 0; const int32_t IM = ADM_VEC_IMPORT_INPLACE_IMMUTABLE;"
-      "int64_t rv = (int64_t)h.reserved_bytes, rh = (int64_t)h.vec_heap_retained_bytes;"
-      (:rej 29 "adm_s_vec_heap_budget_check(256, 1048576, rv, rh, bres) == 0")
-      (:rej 15 "adm_db_vec_reopen_file(&h, 449, 1, argv[3], 1048576u, IM, &lc, &sc) != ADM_ERR_CAPACITY_EXCEEDED")
-      (:rej 16 "atomic_load(&h.state) != (int32_t)ADM_DB_LIVE || g_mock_reopen_calls != 0")
-      (:req 17 "check_heap_full(&h)")
-      (:rej 18 "atomic_load(&h.state) != (int32_t)ADM_DB_LIVE || g_mock_reopen_calls != 0")
-      (:rej 19 "adm_db_vec_reopen_file(&h, 1, 1, argv[3], 1048576u, IM, &lc, &sc) != ADM_OK")
-      (:rej 20 "lc != 42 || sc != 1 || g_mock_reopen_calls != 1 || atomic_load(&h.state) != (int32_t)ADM_DB_LIVE")
-      "uint8_t *hs = (uint8_t *)h.vec_heap_sids; int64_t hc = h.vec_heap_count;"
-      (:rej 20 "hc != ADM_MAX_SEG_META || adm_s_vec_heap_op(hs, 16 * hc, hc, 1, 0, NULL) != 65792")
-      (:req 32 "check_exports(&h, argv[3])") (:req 33 "check_vec_commit(&h)")
-      "close(h.store_h.ed_fd); free(h.vec_heap_sids); pthread_mutex_destroy(&h.op_mu);"
-      "pthread_mutex_destroy(&sh.adm_mu); adm_store_destroy(&st);"
-      "printf(\"[PASS] w6a_r3_cabi_drv (ADRS modes 1/2/3 + bounded strnlen + \""
-      "       \"ckpt readback bounds + 448-SID vec_heap reopen/reject)\\n\"); return 0;"))
-
-  ;; Exercise ADRS, bounded strnlen, readback and full-table heap preflight through the C ABI.
+  ;; Exercise ADRS, bounded strnlen, readback and full-table heap preflight through the C ABI (c_core_wb/wb_cabi_suite.aln), with
+  ;; and without the seal engine.
   (def run-w6a-r3-cabi-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
-           (drv-c (sh/path-join wd "w6a_r3_cabi_drv.c"))
-           (drv-exe (sh/path-join wd "w6a_r3_cabi_drv"))
-           (db-dir (sh/path-join wd "w6a_r4_db"))
-           (_mk (sh/mkdir-p db-dir))
-           (seg-path (sh/path-join wd "w6a_r4_sid1.admv"))
-           (_ (write-file drv-c (cat (w6a-r3-cabi-src-a) (w6a-ckpt-rb-src) (cs/vec-export-probe) (w6a-r3-cabi-main))))
-           (inputs (append (list drv-c (sh/path-join core-dir "adm_store_posix.c")
-                                 (sh/path-join wd "profile_full_native.o"))
-                           (append (leaf-objs wd) (list (sh/path-join wd "adm_codec_s.o")))))
-           (rc (sh/exec-cmd (append (c11-cmd cc core-dir (list "-O2") nil)
-                                    (append inputs (list "-lpthread" "-lm" "-o" drv-exe))) "")))
-      (if (not (fx= (at rc 0) 0))
-        (progn (print-err (cat "[FAIL] w6a_r3_cabi_drv build: " (at rc 2))) 1)
-        (let ((rr (sh/exec-cmd (list drv-exe db-dir wd seg-path) "")))
-          (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] w6a_r3_cabi_drv"))
-            (progn (print (s/rstrip-nl (at rr 1))) 0)
-            (progn (print-err (cat "[FAIL] w6a_r3_cabi_drv run rc=" (str (at rr 0)) ": "
-                                   (cat (at rr 1) (at rr 2)))) 1))))))
+    (run-steps (run-cabi root wd cc "vector") (run-cabi root wd cc "plain")))
+
+  ;; The same for one variant of wb_build.aln.
+  (def- run-cabi ((root str) (wd str) (cc str) (variant str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((db-dir (sh/path-join wd (cat "w6a_r4_db_" variant))))
+      (sh/mkdir-p db-dir)
+      (wb/run-driver root wd cc (native/host-alien-target) "wb_cabi_suite" variant (host-objs wd)
+                     (list db-dir wd (sh/path-join wd (cat "w6a_r4_sid1_" variant ".admv"))) "[PASS] w6a_r3_cabi_drv")))
 
   ;; Syntax-check emitted C99 headers in hdrs; report the first failure under label.
   (def- check-c99-headers ((cc str) (hdrs (list str)) (label str)) -> i64 (!io !exec)
@@ -235,27 +89,7 @@
           (run-leaf-s-specs alien src wd hdr pfx (cdr xs) nil)
           (progn (print-err (cat "[FAIL] adm_leaf_s " pfx tgt ": " (at rc 2))) 1)))))
 
-  ;; Alien driver of the libFuzzer entry. Its argument selects one case: "null" passes a null pointer, "no-start" takes every thread
-  ;; key first, so that the library cannot start, "late-start" gives one of them back, "one" runs a small input, and "all" the
-  ;; accepted ones: none, short, a mountinfo line and over 1 MiB. It returns the sum of the results.
-  (def- fuzz-drv-src () -> str
-    (lines
-      "(extern-c c-fuzz \"LLVMFuzzerTestOneInput\" ((data c-ptr) (size u64)) -> i32)"
-      "(extern-c c-key-new \"pthread_key_create\" ((key c-ptr) (free c-ptr)) -> i32)"
-      "(extern-c c-key-del \"pthread_key_delete\" ((key u32)) -> i32)"
-      "(def- take-keys ((k int)) -> i64 !ffi (if (fx= (c-key-new k 0) 0) (take-keys k) 0))"
-      "(def- run-str ((s str)) -> i64 !ffi"
-      "  (let ((b (ffi-alloc-buf (fx+ (len s) 1)))) (ffi-write-bytes b (len s) s) (c-fuzz b (len s))))"
-      "(def main () -> i64 (!io !ffi)"
-      "  (let ((mode (nth 1 (sys-argv))) (k (ffi-alloc-buf 8)))"
-      "    (cond ((equal mode \"null\") (c-fuzz 0 1))"
-      "          ((equal mode \"one\") (run-str \"ADMN\"))"
-      "          ((equal mode \"no-start\") (take-keys k) (run-str \"ADMN\"))"
-      "          ((equal mode \"late-start\") (take-keys k) (c-key-del (ffi-read-u32 k 0)) (run-str \"ADMN\"))"
-      "          (t (fx+ (fx+ (run-str \"\") (run-str \"ADMN\"))"
-      "                  (fx+ (run-str \"24 1 8:1 / / rw - ext4 /dev/sda1 rw\\n\") (c-fuzz (ffi-alloc-buf 1048577) 1048577)))))))"))
-
-  ;; The cases of that driver: argument, whether an oracle fails, exit status. 134 is SIGABRT.
+  ;; The cases of c_core_wb/wb_fuzz_smoke_suite.aln: argument, whether an oracle fails, exit status. 134 is SIGABRT.
   (def- fuzz-cases () -> (list (vec any))
     (list (vec "all" nil 0) (vec "null" nil 134) (vec "one" nil 0) (vec "one" t 134) (vec "no-start" nil 134) (vec "late-start" nil 0)))
 
@@ -269,21 +103,20 @@
                                    (str (at x 2)) " " (at r 1) (at r 2))))
         (run-fuzz-cases exe (cdr xs) (if ok bad (fx+ bad 1))))))
 
-  ;; Compile c_hostile_fuzz_suite.aln as --lib and its libFuzzer entry, link them to the driver and run its cases.
-  (def run-libfuzzer-smoke ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
+  ;; Compile c_hostile_fuzz_suite.aln as --lib and its libFuzzer entry, link them to c_core_wb/wb_fuzz_smoke_suite.aln and run its cases.
+  (def run-libfuzzer-smoke ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs-ro !exec)
     (let* ((core-dir (sh/path-join root "ext/db_mobile/core")) (tgt (native/host-alien-target))
            (alien (list (sh/path-join root "build/alien") "--target" tgt "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib")))
            (obj (sh/path-join wd "c_hostile_fuzz_lib.o")) (entry (sh/path-join wd "c_hostile_fuzz_entry.o"))
-           (drv (sh/path-join wd "libfuzz_smoke_driver.aln")) (drv-obj (sh/path-join wd "libfuzz_smoke_driver.o"))
-           (exe (sh/path-join wd "c_hostile_fuzz_libfuzzer_smoke")) (_w (write-file drv (fuzz-drv-src))))
+           (drv (wb/driver-objs root wd tgt "wb_fuzz_smoke_suite")) (exe (sh/path-join wd "c_hostile_fuzz_libfuzzer_smoke")))
       (run-steps
         (try-cmd (sh/exec-cmd (append alien (list "--lib" "--lib-prefix" "fuzz_"
                                                   "--file" (sh/path-join root "tests/db_mobile/c_core/c_hostile_fuzz_suite.aln")
                                                   "--out-obj" obj)) "") "libfuzzer --lib compile" 1 0)
         (try-cmd (sh/exec-cmd (objs/fuzz-entry-argv root tgt entry) "") "libfuzzer entry compile" 1 0)
-        (try-cmd (sh/exec-cmd (append alien (list "--file" drv "--out-obj" drv-obj)) "") "libfuzzer driver compile" 1 0)
+        (if (null drv) 1 0)
         (let ((srcs (append (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_core.c") nil)
-                            (append (list drv-obj entry obj (or (ensure-helper root wd "adm_test_state") "") hc-obj) (leaf-objs wd))))
+                            (append drv (append (list entry obj hc-obj) (leaf-objs wd)))))
               (link-fl (append (objs/fuzz-entry-flags (s/contains tgt "apple")) (list "-pthread" "-lm" "-ldl" "-o" exe))))
           (try-cmd (sh/exec-cmd (append (c11-cmd cc core-dir (list "-O1" "-g") (list "-DADM_NO_NATIVE_ENGINE")) (append srcs link-fl)) "")
                    "libfuzzer smoke link" 1 0))

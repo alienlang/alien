@@ -1,0 +1,101 @@
+;;; tests/db_mobile/c_core_wb/wb_hooks.aln -- What adm_core.c calls instead of its allocator, wipe, close and engine calls in
+;;; the white-box drivers. wb_build.aln compiles this with --lib, so that any engine thread may call it, and redirects the
+;;; calls. Without its words of wb_base.aln set, every hook only passes the call on.
+
+(import adm_test_ffi :only (i64-of mem-copy mem-eq mem-set))
+(import wb_base :as b)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-wipe "adm_seal_wipe_bytes" ((p c-ptr) (n u64)) -> void)
+(extern-c c-exec "adm_exec_into_r1" ((h i64) (rq c-ptr) (n i64) (dst c-ptr) (cap i64)) -> i64)
+(extern-c c-unlink-staged "adm_store_vec_unlink_staged" ((h c-ptr) (nm c-ptr)) -> void)
+(extern-c c-reserve "admit_reserve" ((sh c-ptr) (slots u32) (n u64) (jetsam u64) (check bool)) -> i32)
+(extern-c c-release "admit_release" ((sh c-ptr) (slots u32) (n u64)) -> void)
+
+;; free: note whether the watched block is all zeros.
+(def wb-free ((p int)) -> i64 !ffi
+  (if (or (= p 0) (not (= p (b/w (b/w-free-ptr)))))
+    nil
+    (let ((n (i64-of (b/w (b/w-free-len)))))
+      (b/w! (b/w-wiped) (if (and (fx= (ffi-read-u8 p 0) 0) (mem-eq p (ffi-ptr-add p 1) (fx- n 1))) 1 0))
+      (b/w! (b/w-freed) 1)
+      (b/w! (b/w-free-ptr) 0)))
+  (c-free p)
+  0)
+
+;; adm_seal_wipe_bytes: count the wipes of a 64-byte header.
+(def wb-wipe ((p int) (n int)) -> i64 !ffi
+  (if (and (not (= p 0)) (= n 64)) (b/w+! (b/w-hdr-wipes) 1) nil)
+  (c-wipe p n)
+  0)
+
+;; Finish the n-byte ADMR of status st at d.
+(def- finish ((d int) (n i64) (st i64)) -> i64 !ffi
+  (b/wb! d 0 "ADMR") (b/wd! d 4 1) (b/wd! d 8 n) (b/wd! d 12 st)
+  (b/wd! d (fx- n 4) (b/crc d (fx- n 4)))
+  n)
+
+;; An ADMR of status st with a null body.
+(def- short-reply ((d int) (cap int) (st i64)) -> i64 !ffi
+  (if (< cap 21) -1 (progn (mem-set d 0 21) (finish d 21 st))))
+
+;; The reply that starts a rotation to the log with the name at w-bad: name, log header, LSN 1, sequence 77 and manifest.
+(def- rotate-reply ((d int) (cap int)) -> i64 !ffi
+  (let* ((ln (i64-of (b/w (b/w-bad-len)))) (n (fx+ 65630 ln)) (p (b/at+ d (fx+ 26 ln))))
+    (if (< cap n)
+      -1
+      (progn
+        (mem-set d 0 n)
+        (ffi-write-u8 d 16 7) (b/wd! d 17 5)
+        (ffi-write-u8 d 21 5) (b/wd! d 22 ln) (mem-copy (b/at+ d 26) (b/w (b/w-bad)) ln)
+        (ffi-write-u8 p 0 6) (b/wd! p 1 36)
+        (ffi-write-u8 p 41 3) (b/wq! p 42 1) (ffi-write-u8 p 50 3) (b/wq! p 51 77)
+        (ffi-write-u8 p 59 6) (b/wd! p 60 65536)
+        (finish d n 0)))))
+
+;; True iff the request of operation op is to be refused.
+(def- refused-p ((op i64)) -> bool !ffi
+  (let ((want (b/w (b/w-op))))
+    (and (not (= want 0))
+         (or (and (= op want) (<= (b/w+! (b/w-sends) 1) (b/w (b/w-refuse)))) (and (fx= op 70) (not (= (b/w (b/w-rotate)) 0)))))))
+
+;; adm_exec_into_r1: refuse a request, or answer a rotation (70) and swallow the report of its failure (69).
+(def wb-exec ((h int) (rq int) (n int) (dst int) (cap int)) -> i64 !ffi
+  (let ((op (if (and (not (= rq 0)) (>= n 16)) (ffi-read-u32 rq 12) 0)))
+    (cond
+      ((refused-p op) (short-reply dst cap (if (fx= op 70) (i64-of (b/w (b/w-rotate))) 109)))
+      ((or (= (b/w (b/w-armed)) 0) (not (or (fx= op 69) (fx= op 70)))) (i64-of (c-exec h rq n dst cap)))
+      ((fx= op 69) (b/w+! (b/w-failed-ops) 1) (short-reply dst cap 0))
+      (t (rotate-reply dst cap)))))
+
+;; During a failed vector open, admit an unrelated request of the full size: the reservation must be refunded by now.
+(def- admit-other () -> i64 !ffi
+  (let ((sh (b/w (b/w-oom-sh))) (n (b/w (b/w-oom-room))))
+    (if (= sh 0)
+      0
+      (progn
+        (b/w+! (b/w-cleanups) 1)
+        (if (fx= (c-reserve sh 0 n n t) 0) (c-release sh 0 n) (b/w+! (b/w-denied) 1))
+        0))))
+
+;; malloc: fail the heap buffer of the vector file.
+(def wb-malloc ((n int)) -> int !ffi (if (and (= n 256) (not (= (b/w (b/w-oom-sh)) 0))) 0 (c-malloc n)))
+
+;; close, the first cleanup of a failed vector open.
+(def wb-close ((fd i64)) -> i64 !ffi (admit-other) (c-close fd))
+
+;; adm_store_vec_unlink_staged, the second one.
+(def wb-unlink-staged ((h int) (nm int)) -> i64 !ffi (admit-other) (c-unlink-staged h nm) 0)
+
+;; alien_ext_bytes_va_reserve: no address space, so that the open falls back to the heap.
+(def wb-va-reserve ((n int) (out int)) -> i64 !ffi (if (and (= n 256) (not (= out 0))) (b/w+! (b/w-reserves) 1) nil) -1)
+
+(export-c "wb_free" wb-free ((p c-ptr)) -> i64)
+(export-c "wb_wipe" wb-wipe ((p c-ptr) (n u64)) -> i64)
+(export-c "wb_exec" wb-exec ((h i64) (rq c-ptr) (n i64) (dst c-ptr) (cap i64)) -> i64 :on-error -1)
+(export-c "wb_malloc" wb-malloc ((n u64)) -> c-ptr)
+(export-c "wb_close" wb-close ((fd i32)) -> i32 :on-error -1)
+(export-c "wb_unlink_staged" wb-unlink-staged ((h c-ptr) (nm c-ptr)) -> i64)
+(export-c "wb_va_reserve" wb-va-reserve ((n u64) (out c-ptr)) -> i32 :on-error -1)

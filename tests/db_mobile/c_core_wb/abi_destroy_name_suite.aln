@@ -1,0 +1,64 @@
+;;; tests/db_mobile/c_core_wb/abi_destroy_name_suite.aln -- adm_store_destroy_name on editions that have no valid manifest slot:
+;;; how durable their removal must be. Run by c_core_suite.aln with a scratch directory.
+
+(import adm_test_ffi :as tf)
+(import wb_base :as b)
+
+(extern-c c-init "adm_store_init" ((st c-ptr) (root c-str) (cont c-str)) -> i32)
+(extern-c c-fini "adm_store_destroy" ((st c-ptr)) -> void)
+(extern-c c-reset "adm_store_reset_faults" ((st c-ptr)) -> void)
+(extern-c c-destroy "adm_store_destroy_name" ((st c-ptr) (nm c-str)) -> i32)
+(extern-c c-admd "adm_admd_decode" ((b c-ptr) (n u64) (eid c-ptr) (enm c-ptr) (out c-ptr)) -> i32)
+
+;; Create edition nm of mode 2 and class 1 while storage has class 2, and unlink its manifests; its directory, or "".
+(def- make-edition ((st int) (root str) (nm str)) -> str !ffi
+  (let ((m0 (b/raws 65536 "ADMN")) (id (b/raw 32)))
+    (b/wd! m0 4 1) (b/wq! m0 8 1) (ffi-write-u8 m0 16 2) (ffi-write-u8 m0 17 1) (b/wq! m0 24 1048576)
+    (b/wd! m0 65532 (b/crc m0 65532))
+    (tf/set-class! st 2)
+    (let ((rc (tf/store-create-edition st nm 2 1 1048576 (b/qs (list (b/raws 84 "ADMS") 84 (b/raws 36 "ADML") 36 m0 65536)) id 32))
+          (dir (tf/build-ed-path root nm (tf/read-cstr id 32) "")))
+      (tf/unlink-p (cat dir "/manifest.0")) (tf/unlink-p (cat dir "/manifest.1"))
+      (if (fx= rc 0) dir ""))))
+
+;; The last component of path.
+(def- last-part ((path str)) -> str
+  (let ((i (string-find path "/" 0))) (if (fx< i 0) path (last-part (sub path (fx+ i 1) (len path))))))
+
+;; True iff the marker decodes to mode 2 and class 2. AdmDestroyRec holds 2 flag bytes, a 17-byte ID and a 241-byte name.
+(def- marker-ok ((root str) (dir str) (raw str)) -> bool !ffi
+  (let* ((ed (last-part dir)) (nm (sub dir (fx+ (len root) 1) (fx- (fx- (len dir) (len ed)) 1))) (out (b/raw 260))
+         (rc (c-admd (b/raws (fx+ (len raw) 1) raw) (len raw) (b/z (sub ed 3 (len ed))) (b/z nm) out)))
+    (and (fx= rc 0) (fx= (ffi-read-u8 out 0) 2) (fx= (ffi-read-u8 out 1) 2))))
+
+;; The checks on the editions in the directories d1 and d2: the number of the first that failed, or 0.
+(def- checks ((st int) (root str) (d1 str) (d2 str)) -> i64 (!io !fs !fs-ro !ffi)
+  (let ((mark (cat d1 "/.destroying")))
+    (write-file mark "TORN")
+    (b/steps
+      ;; Storage that keeps nothing: the class of ns_none is unknown, so it stays, with its torn marker.
+      (tf/set-class! st 0)
+      (is 1 (c-destroy st "ns_none") -8)
+      (ok 2 (equal (read-file mark) "TORN"))
+      (tf/set-class! st 1)
+      (is 3 (c-destroy st "ns_term") 0)
+      ;; Durable storage: stop at the unlink of .created (ADM_FAULT_UNLINK, 7), which comes after the new marker.
+      (tf/set-class! st 2)
+      (tf/arm-fault! st 7 (b/z ".created") 0)
+      (is 4 (c-destroy st "ns_none") -7)
+      (ok 5 (marker-ok root d1 (read-file mark)))
+      (c-reset st)
+      (tf/set-class! st 2)
+      (is 6 (c-destroy st "ns_none") 0))))
+
+;; Entry point: the argument is the root of the store.
+(def main () -> i64 (!io !fs !fs-ro !ffi)
+  (let ((root (cadr (sys-argv))) (st (tf/xalloc (tf/sizeof-store))))
+    (b/arena-open)
+    (c-reset st)
+    (let* ((up (fx= (c-init st root root) 0)) (d1 (if up (make-edition st root "ns_none") "")) (d2 (if up (make-edition st root "ns_term") ""))
+           (r (if (or (equal d1 "") (equal d2 "")) 99 (checks st root d1 d2))))
+      (if up (c-fini st) nil)
+      (tf/xfree st) (b/arena-close)
+      (if (fx= r 0) (print "[PASS] wave5a_store_drv") (print-err (cat "[FAIL] wave5a_store_drv check " (str r))))
+      r)))
