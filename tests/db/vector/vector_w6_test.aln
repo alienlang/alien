@@ -545,6 +545,30 @@
          (chk "pq8-build over 134M slab cap returns empty" (fx= (vq/pq8-count pq-ov) 0))
          (chk "pq8 rerank=0 n=240000 encode/decode round-trip" (and (fx= (len pe0) 3971128) pd0)))))
 
+;; PQ8 consecutive-repeat code bytes: single and multi-subspace rows.
+(def- test-pq8-cache-codes () -> bool
+  (let* ((v4 (f32-vec-from-list (list 4.0)))
+         (v0 (f32-vec-from-list (list 0.0)))
+         (d1 (vec v4 v0 (f32-vec-from-list (list 0.0)) (f32-vec-from-list (list 4.0))))
+         (p1 (vq/pq8-build (vec/VecDistL2) 1 1 (i64-vec-make 0 0) d1 0 0))
+         (c1 (vq/pq8index-codes p1))
+         (a (f32-vec-from-list (list 8.0 8.0 8.0 8.0)))
+         (b (f32-vec-from-list (list -8.0 -8.0 -8.0 -8.0)))
+         (d2 (vec a a b b))
+         (p2 (vq/pq8-build (vec/VecDistL2) 4 2 (i64-vec-make 0 0) d2 0 0))
+         (c2 (vq/pq8index-codes p2)))
+    (and (chk "pq8 repeat codes 0 2 2 0"
+           (and (fx= (u8-vec-ref c1 0) 0) (fx= (u8-vec-ref c1 1) 2)
+                (fx= (u8-vec-ref c1 2) 2) (fx= (u8-vec-ref c1 3) 0)))
+         (chk "pq8 repeat subspace bytes"
+           (and (fx= (u8-vec-ref c2 0) 0) (fx= (u8-vec-ref c2 1) 0)
+                (fx= (u8-vec-ref c2 2) 0) (fx= (u8-vec-ref c2 3) 0)
+                (fx= (u8-vec-ref c2 4) 1) (fx= (u8-vec-ref c2 5) 1)
+                (fx= (u8-vec-ref c2 6) 1) (fx= (u8-vec-ref c2 7) 1)
+                (fx= (u8-vec-ref c2 0) (u8-vec-ref c2 2)) (fx= (u8-vec-ref c2 1) (u8-vec-ref c2 3))
+                (fx= (u8-vec-ref c2 4) (u8-vec-ref c2 6)) (fx= (u8-vec-ref c2 5) (u8-vec-ref c2 7))
+                (not (and (fx= (u8-vec-ref c2 2) (u8-vec-ref c2 4)) (fx= (u8-vec-ref c2 3) (u8-vec-ref c2 5)))))))))
+
 ;; Index (1-based) of the first failing group, or 0.
 (def- first-fail ((oks (list bool)) (i i64)) -> i64
   (cond ((null oks) 0) ((car oks) (first-fail (cdr oks) (+ i 1))) (t i)))
@@ -555,7 +579,7 @@
                               (test-acr) (test-traps) (test-codec-adv) (test-acr-ties)
                               (test-large-batch-o1-stack) (test-l2-large-query-quant)
                               (test-l2-large-product-quant) (test-l2-prescale-norm-weight-quant)
-                              (test-quant-64mib-caps) (test-quant-exact-caps))
+                              (test-quant-64mib-caps) (test-quant-exact-caps) (test-pq8-cache-codes))
               1)))
     (print (if (= r 0) "All vector W6 tests PASSED\n" (cat "vector W6 test group failed: " (str r) "\n")))
     r))
