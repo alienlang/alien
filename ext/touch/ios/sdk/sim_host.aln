@@ -1,19 +1,20 @@
 ;;; ext/touch/ios/sdk/sim_host.aln -- What the simulator checks of sim_projection.aln read from the live UIKit host.
-;;; c is always the AMUIKitViewController, which is also the context of its operations.
+;;; c is always the AMUIKitViewController. Its operations take the context that the host gave the engine.
 
 (module sim_host
   (import objc_rt :as o)
   (import app_scene :as a)
-  (export op new-probe reset-releases offset-y list-window view-at modal-body visible hud)
+  (export op ctx new-probe reset-releases offset-y list-window view-at modal-body visible hud)
 
   (extern-c s-size-category "am_sdk_s_size_category" () -> i64)
   (extern-c c-init-weak "objc_initWeak" ((slot c-ptr) (o c-ptr)) -> c-ptr)
   (extern-c c-load-weak "objc_loadWeakRetained" ((slot c-ptr)) -> c-ptr)
   (extern-c c-destroy-weak "objc_destroyWeak" ((slot c-ptr)) -> void)
 
-  ;; Operation i of the host's AMUIKitOps table. am_uikit_host_ops returns the table by value, which no Alien call can
-  ;; receive, so this reads the copy that struct AmIosHost keeps at offset 592. The SDK test pins that offset.
+  ;; Operation i of the host's AMUIKitOps table, and the context of all 17, from struct AmIosHost, which keeps the table at offset 592 and the
+  ;; context behind it. The SDK test pins these offsets.
   (def op ((c int) (i i64)) -> int !ffi (ffi-read-ptr (o/msg c "alienHost" 0) (fx+ 592 (fx* 8 i))))
+  (def ctx ((c int)) -> int !ffi (op c 17))
 
   ;; An owned controller of its own for the checks, 390 by 800 points.
   (def new-probe () -> int !ffi
@@ -24,7 +25,7 @@
   ;; 1 if a reset frees the scroll view: only a weak reference is left once the pool drains.
   (def reset-releases ((c int)) -> i64 !ffi
     (let* ((slot (ffi-alloc-buf 8)) (pool (o/pool-push)) (scroll (c-init-weak slot (o/msg c "primaryScrollView" 0)))
-           (reset (and (not (= scroll 0)) (= (call-c-fn (c-fn (c-ptr) -> i32) (op c 0) c) 0))) (_p (o/pool-pop pool))
+           (reset (and (not (= scroll 0)) (= (call-c-fn (c-fn (c-ptr) -> i32) (op c 0) (ctx c)) 0))) (_p (o/pool-pop pool))
            (left (c-load-weak slot)))
       (o/release left)
       (c-destroy-weak slot)
@@ -45,7 +46,7 @@
       (ffi-write-i32 w 0 42) (ffi-write-i32 w 8 first) (ffi-write-i32 w 12 (fx+ first 16)) (ffi-write-i32 w 16 640)
       (ffi-write-i64 w 24 height) (ffi-write-i64 w 32 base) (ffi-write-i64 w 40 origin) (ffi-write-i64 w 48 restore)
       (ffi-write-i32 w 60 jump) (ffi-write-i64 w 64 incarnation)
-      (let ((rc (call-c-fn (c-fn (c-ptr u32 c-ptr) -> i32) (op c 15) c 1 w))) (ffi-free-buf w 72) rc)))
+      (let ((rc (call-c-fn (c-fn (c-ptr u32 c-ptr) -> i32) (op c 15) (ctx c) 1 w))) (ffi-free-buf w 72) rc)))
 
   ;; Subviews of a view, and the first and last of them.
   (def- subviews ((v int)) -> int !ffi (o/msg v "subviews" 0))
@@ -72,7 +73,7 @@
   (def modal-body ((c int) (kind i64) (height f64)) -> i64 !ffi
     (let ((e (ffi-alloc-buf 32)))
       (ffi-write-i32 e 0 2) (ffi-write-i32 e 4 1) (ffi-write-u8 e 8 kind)
-      (let ((rc (call-c-fn (c-fn (c-ptr c-ptr u8 u32) -> i32) (op c 14) c e 1 1)))
+      (let ((rc (call-c-fn (c-fn (c-ptr c-ptr u8 u32) -> i32) (op c 14) (ctx c) e 1 1)))
         (ffi-free-buf e 32)
         (if (= rc 0) (body-bits (subviews (last-subview (last-subview (o/msg c "view" 0)))) height) -1))))
 

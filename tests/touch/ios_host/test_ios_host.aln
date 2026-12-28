@@ -21,6 +21,7 @@
 (import faults.chrome_present_faults :as part-c)
 (import faults.part_b_faults :as part-b)
 (import faults.joint_faults :as joint)
+(import faults.kept_faults :as kept)
 (import trace_text :as tt)
 (import part_d_trace :as pd)
 (import faults.part_d_faults :as pf)
@@ -88,7 +89,7 @@
 ;; Linker names of the runtime symbols and of the UIKit variables, which the double keeps as double_c0 and so on.
 (def- aliases () -> str !fs-ro
   (cat "-Wl,--defsym=_dispatch_main_q=double_queue,--defsym=_NSConcreteStackBlock=double_block_class,--defsym=_Block_copy=double_block_copy,"
-       "--defsym=_Block_release=double_block_release,--defsym=am_uikit_host_ops=double_get,--defsym=pthread_main_np=double_main_thread,"
+       "--defsym=_Block_release=double_block_release,--defsym=am_uikit_host_start=double_get,--defsym=pthread_main_np=double_main_thread,"
        "--wrap=am_ios_host_send_dismiss_modal,--defsym=__wrap_am_ios_host_send_dismiss_modal=double_part_c_pop"
        (variables (names-after (read-file (cat (host-dir) "/host_symbols.als")) "(extern-data ") 0)))
 (def- variables ((names (list str)) (i i64)) -> str
@@ -239,6 +240,13 @@
     (vec "base_probe" "host_geom.als" "(call-leaf set-arg s inv 0 (call-leaf args-at s 0)) (call-leaf set-arg s inv 1" "(call-leaf set-arg s inv 0 (call-leaf args-at s 1)) (call-leaf set-arg s inv 1")
     (vec "base_probe" "host_ops.als" "    (call-leaf node-release n)\n    (c_release controller)\n" "    (call-leaf node-release n)\n")
     (vec "base_probe" "host_ops.als" "(call-leaf node-release (call-leaf to-node k))\n  (return (call-leaf op-leave n rc))" "(return (call-leaf op-leave n rc))")
+    (vec "joint_probe" "host_ops.als" "(= (field-get Host send s) (field-get Host send (call-leaf table)))" "(= 0 0)")
+    (vec "base_probe" "host_ops.als" "(return (call-leaf state-of (ptr-addr s)))" "(return (null-ptr (ptr Host mut)))")
+    (vec "base_probe" "host_ops.als" "(if (= p 0) (return 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))" "(if (= p 1) (return 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))")
+    (vec "base_probe" "host_ops.als" "(ptr-load-i64 w 15) (ptr-load-i64 w 16)" "(ptr-load-i64 w 16) (ptr-load-i64 w 15)")
+    (vec "base_probe" "host_ops.als" "(call-leaf xform tx ty rot scale m)" "(call-leaf xform ty tx rot scale m)")
+    (vec "joint_probe" "host_ops.als" "(ptr-addr (call-leaf op-state s)) (ptr-addr entries) depth epoch" "(ptr-addr (call-leaf op-state s)) (ptr-addr entries) epoch depth")
+    (vec "joint_probe" "host_ops.als" "(ptr-addr (call-leaf op-state s)) font_id weight size_q4" "(ptr-addr (call-leaf op-state s)) font_id size_q4 weight")
     (vec "cost_probe" "host_geom.als" "(+ (ptr-addr s) (offsetof Host six)))))\n    (return r)" "(+ (ptr-addr s) (offsetof Host six)))\n        (call-leaf send inv 0)))\n    (return r)")
     (vec "cost_probe" "host_state.als" "(if (!= hit 0) (return hit))" "(if (= hit 1) (return hit))")
     (vec "fault_probe" "host_anim.als" "        (call-leaf node-retain n)\n        (cond" "        (cond")
@@ -443,8 +451,13 @@
     (let ((old (read-file file)))
       (if (s/contains old (at f 2)) nil (error (cat "fault text not found in " (at f 1) ": " (at f 2))))
       (sh/write-atomic file (s/replace-all old (at f 2) (at f 3)) 420))
-    (let ((got (trace cc tmp shared (host-object dir "-O2" (cat dir (if (part-b-p (at f 0)) "/part-b.o" "/fault.o")) (part-b-p (at f 0))) (at f 0))))
+    (let ((got (trace cc tmp (with-symbols dir (at f 1) shared) (host-object dir "-O2" (cat dir (if (part-b-p (at f 0)) "/part-b.o" "/fault.o")) (part-b-p (at f 0))) (at f 0))))
       (or (s/contains got "log: FAIL ") (s/contains got "violation: ") (s/contains got "result 99 ") (s/contains got "status 1") (not (traces-ok (at f 0) got))))))
+;; The shared objects, with host_symbols.als of dir compiled again if that is the changed file.
+(def- with-symbols ((dir str) (file str) (shared (list str))) -> (list str) !exec
+  (if (equal file "host_symbols.als") (replaced shared "/host_symbols.als.o" (leaf dir (list "--allow-extern-c") (cat dir "/host_symbols.als"))) shared))
+(def- replaced ((xs (list str)) (end str) (o0 str)) -> (list str)
+  (if (null xs) nil (cons (if (s/ends-with (car xs) end) o0 (car xs)) (replaced (cdr xs) end o0))))
 ;; Each fault runs in a process of its own, 12 at a time: this script again, with `fault DIR CC INDEX`. DIR has the probes, and the names of the shared
 ;; objects in objects.txt. Prints the faults that nothing caught, and returns their number.
 (def- run-faults ((cc str) (tmp str) (shared (list str)) (fs (list str))) -> i64 (!exec !fs !io !try)
@@ -473,7 +486,7 @@
       (command (list "rm" "-rf" dir))
       (print (if ok "[CAUGHT]" (cat "[FAIL] fault not caught by " (at f 0) ": " (at f 1) ": " (at f 2) " -> " (at f 3))))
       0)))
-(def- all-faults () -> (list (vec str)) (append (faults) (append (tree-faults) (append (part-b/faults) (append (part-c/faults) (append (pf/all) (joint/all)))))))
+(def- all-faults () -> (list (vec str)) (append (faults) (append (tree-faults) (append (part-b/faults) (append (part-c/faults) (append (pf/all) (append (joint/all) (kept/all))))))))
 
 ;; ---- Source rules ----
 
@@ -592,6 +605,34 @@
     (if (= bad 0) (print (cat "[OK] " (str (len sels)) " selectors and " (str (len classes)) " classes in their slots, and the engine's animation structs")) nil)
     bad))
 
+;; ---- Open symbols ----
+
+;; Every am_ function that the host declares must be in an object of the engine, in a leaf object or in the shell. Neither the double nor a
+;; link that allows undefined names counts: an app has only the former.
+(def- shell () -> str "ext/touch/ios/AMUIKitHost.m")
+(def- declared ((dir str) (fs (list str))) -> (list str) !fs-ro
+  (if (null fs) nil (append (am-names (read-file (cat dir "/" (car fs)))) (declared dir (cdr fs)))))
+(def- am-names ((text str)) -> (list str)
+  (let ((i (s/index-of text "\"am_")))
+    (if (or (null i) (< i 0)) nil (let* ((rest (sub text (+ i 1) (len text))) (e (s/index-of rest "\""))) (cons (sub rest 0 e) (am-names (sub rest (+ e 1) (len rest))))))))
+(def- missing ((names (list str)) (defined str) (shell-text str)) -> (list str)
+  (if (null names) nil
+    (let* ((n (car names)) (rest (missing (cdr names) defined shell-text)))
+      (if (or (s/contains defined (cat " " n "\n")) (s/contains shell-text (cat " " n "(")) (s/contains shell-text (cat " *" n "(")) (s/contains shell-text (cat "(*" n "("))) rest (cons n rest)))))
+(def- open-symbols ((dir str) (shared (list str))) -> (list str) (!exec !fs-ro)
+  (let* ((nm (or (sh/which "nm") "llvm-nm")) (defined (command (append (list nm "-g" "--defined-only") (cdr shared)))))
+    ;; The one function that c-object renames, since the double takes its place.
+    (missing (declared dir (list "host_c.als" "host_table.als")) (s/replace-all defined " c_send_native\n" " am_ios_host_send_native_event\n") (read-file (shell)))))
+;; None is open, and a name that no object has is found.
+(def- symbols-ok ((tmp str) (shared (list str))) -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((dir (cat tmp "/names")) (open0 (open-symbols (host-dir) shared)) (file (cat dir "/host_c.als")))
+    (command (list "cp" "-R" (host-dir) dir))
+    (sh/write-atomic file (s/replace-all (read-file file) "\"am_anim_s_tick\"" "\"am_anim_tick\"") 420)
+    (let ((planted (open-symbols dir shared)))
+      (if (and (null open0) (= (len planted) 1) (equal (car planted) "am_anim_tick")) (progn (print "[OK] the engine, the leaves and the shell have every am_ function of the host") 0)
+        (progn (print (cat "[FAIL] am_ functions that no object has: " (spaced open0) "; with a wrong name planted: " (spaced planted))) 1)))))
+(def- spaced ((xs (list str))) -> str (if (null xs) "none" (cat (car xs) (if (null (cdr xs)) "" (cat " " (spaced (cdr xs)))))))
+
 ;; ---- iOS objects ----
 
 ;; Compiles the shipped host for a target and links it beside the SDK app, whose hosted object has a runtime of its own.
@@ -606,9 +647,64 @@
     (print (cat "[OK] " target " host object passes --verify-ir" (if (null ld) "" " and links beside the SDK app")))
     0))
 
+;; What only a debug build may contain: method names and texts of host_dev.als.
+(def- dev-words () -> (list str) (list "hotReload" "DevErrorHud" "GestureTape" "gestureTape" "reload failed" "gesture replay" "AlienTouch:"))
+(def- found ((text str) (ws (list str))) -> i64 (if (null ws) 0 (+ (if (s/contains text (car ws)) 1 0) (found text (cdr ws)))))
+;; Compiles an Alien-S source that takes the place of the shell or of an app.
+(def- small-leaf ((out str) (text str)) -> str (!exec !fs !try)
+  (sh/write-atomic (cat out ".als") text 420)
+  (command (list "timeout" "60" (s31a) "--alien-s" "--allow-extern-c" "--target" "aarch64-apple-ios" "--minos" "17.0" "-Os" "--file" (cat out ".als") "--out-obj" out))
+  out)
+(def- shell-text ((dev bool)) -> str
+  (cat "(extern-c attach ((c i64) (o i64) (a i64)) -> i64 \"am_uikit_host_attach_class\")\n"
+    (if dev "(extern-c dev ((m i64) (v i64)) -> i64 \"am_uikit_host_dev\")\n(def root ((a i64)) -> i64 (return (+ (attach a a a) (dev a a))))\n" "(def root ((a i64)) -> i64 (return (attach a a a)))\n")))
+;; One archive has the three objects, and each kind of app links it: a debug shell names the developer object and gets all of it, a release or
+;; AOT-only one nothing, also if it loads every member. A debug shell without the object does not link, and the error names what is missing.
+(def- forms ((tmp str) (ld (? str)) (ar (? str))) -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((at0 (lambda ((n str)) -> str (cat tmp "/form-" n))) (prefix (at0 "")) (lib (at0 "host.a")) (short (at0 "release.a")) (join (cat (host-dir) "/join_host.aln")) (host (list (cat prefix "uikit_host.o") (cat prefix "uikit_host_symbols.o"))))
+    (command (list "timeout" "300" "build/alien-run" "--lib-dir" "lib" join "objects" (s31a) "aarch64-apple-ios" "17.0" prefix))
+    (command (list "timeout" "300" "build/alien-run" "--lib-dir" "lib" join "dev" (s31a) "aarch64-apple-ios" "17.0" prefix))
+    (let ((plain (+ (found (read-file (car host)) (dev-words)) (found (read-file (cadr host)) (dev-words)))) (dev (found (read-file (cat prefix "uikit_host_dev.o")) (dev-words))))
+      (if (or (null ld) (null ar)) (print "[SKIP] forms of an app: ld64.lld or llvm-ar not found")
+        (progn (command (append (list (str ar) "rcs" lib) (cons (cat prefix "uikit_host_dev.o") host))) (command (append (list (str ar) "rcs" short) host)) ""))
+      (let* ((link (lambda ((out str) (shell str) (from (list str))) -> (tuple i64 str str) (sh/exec-cmd (append (list "timeout" "60" (str ld) "-arch" "arm64" "-platform_version" "ios" "17.0" "17.0" "-dead_strip" "-o" (at0 out)) (append from (list shell))) "")))
+             (words-in (lambda ((r (tuple i64 str str)) (out str)) -> i64 (if (= (at r 0) 0) (found (read-file (at0 out)) (dev-words)) -1))) (all (len (dev-words))) (lax (list "-undefined" "dynamic_lookup" "-e" "_root")))
+        (if (or (null ld) (null ar)) (if (and (= plain 0) (= dev all)) 0 1)
+          (let* ((debug (small-leaf (at0 "debug.o") (shell-text t))) (release (small-leaf (at0 "release.o") (shell-text nil)))
+                 (in-debug (words-in (link "debug" debug (append lax (list lib))) "debug")) (in-release (words-in (link "release" release (append lax (list lib))) "release")) (in-every (words-in (link "every" release (append lax (list "-all_load" lib))) "every"))
+                 (bare (link "bare" debug (list "--error-limit=0" "-e" "_root" short))) (named (and (not (= (at bare 0) 0)) (s/contains (at bare 2) "am_uikit_host_dev")))
+                 (dylib (command (append (list "timeout" "60" (str ld) "-dylib" "-arch" "arm64" "-platform_version" "ios" "17.0" "17.0" "-undefined" "dynamic_lookup" "-o" (at0 "dylib")) (cons (cat prefix "uikit_host_dev.o") host))))
+                 (shown (command (list (or (sh/which "llvm-nm") "nm") "--extern-only" "--defined-only" (at0 "dylib")))) (public (and (s/contains shown " _am_uikit_host_ops\n") (s/contains shown " _am_uikit_build_transform\n") (not (s/contains shown "am_host_s_")) (not (s/contains shown "am_uikit_host_dev"))))
+                 (ok (and (= plain 0) (= dev all) (= in-debug all) (= in-release 0) (= in-every 0) named)))
+            (print (cat (if ok "[OK]" "[FAIL]") " developer names: " (str in-debug) " in a debug app, " (str in-release) " in a release, " (str in-every) " in one that loads the whole archive; without the object the link " (if named "names it" "does not name it")))
+            (print (if public "[OK] a dynamic framework shows the host's two public functions" (cat "[FAIL] a dynamic framework shows " shown)))
+            (if (and ok public) 0 1)))))))
+
+;; What the preprocessor leaves of the shell in each build: the developer object in a debug build only, and the start in +load and
+;; +initialize. In a target that does not say it is a debug build, a call to a reload method does not compile and says why. The SDK's headers are
+;; empty files here. A Mac compiles it for the simulator.
+(def- shell-form ((cc str) (dir str) (define str) (level str)) -> str !exec
+  (command (list "timeout" "60" cc level "-E" "-P" "-nostdinc" "-x" "objective-c" "-fobjc-arc" "-target" "arm64-apple-ios17.0" define "-isystem" dir "-Iext/touch/core" "-Iext/touch/ios" (shell))))
+(def- shell-forms ((cc str) (tmp str)) -> i64 (!exec !fs !io !try)
+  (if (not (s/contains (command (list cc "--version")) "clang")) (progn (print "[SKIP] forms of the shell: clang not found") 0)
+    (let ((dir (cat tmp "/sdk")))
+      (command (list "mkdir" "-p" (cat dir "/UIKit")))
+      (empties dir (list "UIKit/UIKit.h" "stdlib.h" "stdint.h" "stddef.h" "stdbool.h" "string.h"))
+      (let* ((form (lambda ((d str)) -> str (shell-form cc dir d "-O0"))) (refused (lambda ((d str)) -> bool (and (said (shell-form cc dir d "-O2")) (said (shell-form cc dir d "-O0"))))) (shown (lambda ((d str)) -> bool (not (or (said (shell-form cc dir d "-O2")) (said (shell-form cc dir d "-O0")))))) (debug (form "-DAM_NOTHING")) (release (form "-DALIEN_TOUCH_RELEASE")) (aot (form "-DALIEN_TOUCH_AOT_ONLY"))
+             (names (lambda ((x str)) -> bool (s/contains x "(const void *)am_uikit_host_dev"))) (starts (lambda ((x str)) -> bool (and (s/contains x "+ (void)load { am_uikit_host_start(); }") (s/contains x "+ (void)initialize { am_uikit_host_start(); }") (not (s/contains x "constructor")))))
+             (ok (and (names debug) (not (names release)) (not (names aot)) (starts debug) (starts release) (starts aot) ;; The same rule as in am_ios_reconciler.h: a build is a debug build only if it says so, with a value that is not 0.
+                      (refused "-DAM_NOTHING") (refused "-DDEBUG=0") (refused "-DDEBUG=") (shown "-DDEBUG=1") (shown "-DDEBUG") (shown "-DALIEN_TOUCH_DEBUG=1") (shown "-DALIEN_TOUCH_RELEASE"))) (shim (cat tmp "/shim.o")))
+        (print (if ok "[OK] only a debug shell names the developer object, and each starts in +load and +initialize" "[FAIL] the forms of the shell"))
+        (command (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-Iext/touch/ios" "-x" "c" "-c" (shell) "-o" shim))
+        (let ((stub (s/contains (command (list (or (sh/which "nm") "llvm-nm") shim)) " T am_uikit_host_ops\n")))
+          (print (if stub "[OK] a build for another system has am_uikit_host_ops too" "[FAIL] am_uikit_host_ops is missing outside Apple's systems"))
+          (if (and ok stub) 0 1))))))
+(def- said ((x str)) -> bool (s/contains x "unavailable(\"a release of the UIKit host has no hot reload"))
+(def- empties ((dir str) (xs (list str))) -> i64 (!fs !try) (if (null xs) 0 (progn (sh/write-atomic (cat dir "/" (car xs)) "" 420) (empties dir (cdr xs)))))
+
 (def- probes () -> (list str) (list "base_probe" "anim_probe" "cost_probe" "fault_probe" "tree_probe" "tree_parity" "fault_a" "fault_a_ends" "tree_stress"
     "part_b_props_probe" "part_b_image_probe" "part_b_trace_probe" "fault_b" "part_d_probe" "fault_d" "part_d_race"
-    "chrome_present_probe" "fault_c" "joint_probe" "fault_joint" "live_probe"))
+    "chrome_present_probe" "fault_c" "joint_probe" "fault_joint" "kept_probe" "live_probe"))
 (def- those ((ps (list str)) (b bool)) -> (list str) (cond ((null ps) nil) ((equal (part-b-p (car ps)) b) (cons (car ps) (those (cdr ps) b))) (t (those (cdr ps) b))))
 ;; The lines of the sweeps in short: how many places each kind of fault had.
 (def- places ((got str)) -> str
@@ -651,9 +747,9 @@
 (def- run-all ((cc str) (ld (? str)) (tmp str)) -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((one (sh/getenv-or "HOST_ONLY" "")) (ps (if (equal one "") (probes) (list one))) (shared (build-shared cc tmp)) (_e (emit-apps tmp (apps))) (_p (probe-objects tmp ps))
          (first (or (equal (part) "") (equal (part) "1"))) (whole (and first (equal one "")))
-         (probed (if first (+ (rules) (run-both cc tmp shared ps)) 0))
+         (probed (if first (+ (+ (rules) (symbols-ok tmp shared)) (run-both cc tmp shared ps)) 0))
          (_i (if whole (+ (ios-object tmp "aarch64-apple-ios" "ios" ld) (ios-object tmp "aarch64-apple-ios-sim" "ios-simulator" ld)) 0))
-         (bad probed) (fs (in-part (len (faults-of (all-faults) one)))) (missed (run-faults cc tmp shared fs)))
+         (dev (if whole (+ (forms tmp ld (sh/which "llvm-ar")) (shell-forms cc tmp)) 0)) (bad (+ probed dev)) (fs (in-part (len (faults-of (all-faults) one)))) (missed (run-faults cc tmp shared fs)))
     (if (null ld) (print "[SKIP] iOS link: ld64.lld not found") nil)
     (print "[SKIP] live UIKit run: needs a Mac with Xcode")
     (print (if (= (+ bad missed) 0) (cat "[PASS-WITH-SKIPS] test_ios_host (" (str (len ps)) " probes at two levels, " (str (len fs)) " planted faults caught)")

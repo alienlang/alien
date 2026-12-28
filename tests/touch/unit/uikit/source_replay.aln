@@ -60,9 +60,9 @@
 
   ;; Run all source checks.
   (def run-source () -> i64 (!fs-ro !io)
-    (let ((src (read-sources (list "AMUIKitHost.m" "AMUIKitHostPresent.h" "AMUIKitHostChrome.h" "AMUIKitHostAnim.h" "am_ios_reconciler.c" "am_uikit_leaf_s.aln" "app_scene.aln") (map))))
+    (let ((src (read-sources (list "am_ios_reconciler.c" "am_uikit_leaf_s.aln" "app_scene.aln") (map))))
       (self-test)
       (pins/check-host-pins src)
-      (print (cat "[PASS] UIKit source text: chrome roles, symbol names and " (str (check-rows (c/source-contracts) src 0)) " contracts of code that needs UIKit"))
+      (print (cat "[PASS] UIKit source text: symbol names and " (str (check-rows (c/source-contracts) src 0)) " contracts of code that needs UIKit"))
       0))
 )

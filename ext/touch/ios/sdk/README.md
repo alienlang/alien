@@ -1,6 +1,6 @@
 # AlienTouch UIKit SDK App
 
-This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKit widgets. It loads `pulse_feed.ambc` from the app bundle by default, falls back to `counter.ambc`, or registers an embedded AOT module when you build `app_aot.aln`. The app and scene delegates are Pure Alien: `app_scene.aln` creates their Objective-C classes at launch, so the app target has no Objective-C source of its own. It runs on arm64 devices and simulators only.
+This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alien-S, over the C11 engine, with native UIKit widgets. It loads `pulse_feed.ambc` from the app bundle by default, falls back to `counter.ambc`, or registers an embedded AOT module when you build `app_aot.aln`. The app and scene delegates are Pure Alien: `app_scene.aln` creates their Objective-C classes at launch, so the app target has no Objective-C source of its own. It runs on arm64 devices and simulators only.
 
 ## Build in Xcode
 
@@ -25,6 +25,16 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
      `main`. For an embedded AOT module, compile `app_aot.aln` instead and emit the module with the symbol prefix
      `alien_touch_aot`.
    - `ext/touch/ios/AMUIKitHost.{h,m}`, `am_ios_reconciler.{h,c}`, and `am_ios_leaf_s.h`
+   - `uikit_host.o` and `uikit_host_symbols.o`, the methods of `AMUIKitViewController` in Typed Alien-S. A debug build also links
+     `uikit_host_dev.o`, which has hot reload, gesture tapes and the error label:
+
+     ```sh
+     build/alien-run --lib-dir lib ext/touch/ios/host/join_host.aln objects build/alien aarch64-apple-ios 17.0 /tmp/
+     build/alien-run --lib-dir lib ext/touch/ios/host/join_host.aln dev build/alien aarch64-apple-ios 17.0 /tmp/
+     ```
+
+     `AMUIKitHost.m` decides: without `ALIEN_TOUCH_RELEASE` and `ALIEN_TOUCH_AOT_ONLY` it is a debug build. If the link then fails on
+     `_am_uikit_host_dev`, add the object, or define `ALIEN_TOUCH_RELEASE` for an app to ship.
    - `am_ios_leaf_s.o`, `am_core_leaf_s.o`, `am_core_aot_leaf_s.o`, `am_anim_abi.o` (from
      `ext/touch/core/am_anim_abi.als`, with `--allow-fp-simd` added to the flags below), `am_codec_leaf_s.o` (from
      `ext/touch/core/am_codec_leaf_s.als`), `am_rt_leaf_s.o` (the value runtime, from
@@ -55,7 +65,14 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
 3. Enable ARC, target iOS 17, and add `ext/touch/core` and `ext/touch/ios` to Header Search Paths. If the target mixes `#import "AMUIKitHost.h"` with the `AlienTouchUIKit` module, define `ALIEN_TOUCH_RELEASE=1` in Release and `DEBUG=1` (or `ALIEN_TOUCH_DEBUG=1`) in Debug. Without a define, Xcode 16 stops with `'AMUIKitViewController' has different definitions in different modules`.
 
 Alternatively, run `./ext/touch/ios/build_leaf_xcframework.aln` on macOS once to produce `ext/touch/ios/build/AlienTouchIosLeafS.xcframework` and `ext/touch/ios/build/AlienTouchCoreLeafS.xcframework`, then add `ext/touch` as a local Swift package and link its `AlienTouchUIKit` product instead of compiling the adapter and C sources in the app target. The package links `AlienTouchCoreLeafS` and `AlienTouchIosLeafS` transitively.
-Rebuild the XCFrameworks after changes to `am_ios_leaf_s.h` or any iOS or core leaf module.
+`AlienTouchIosLeafS` contains the UIKit host too, and one archive serves every configuration: the package defines `ALIEN_TOUCH_RELEASE` in Release,
+and the linker then leaves reload, gesture tapes and the error label out.
+
+- `@import AlienTouchUIKit;` or `import AlienTouchUIKit` shows the reload methods in Debug only, so a call in Release does not compile.
+- `#import "AMUIKitHost.h"` in your own target knows nothing of the package's defines. Set `ALIEN_TOUCH_RELEASE=1` in that target's Release
+  configuration too. Without it, a call to a reload method in an optimized target stops with an error that says so. A debug build that you compile
+  with optimization defines `ALIEN_TOUCH_DEBUG=1`.
+Rebuild the XCFrameworks after changes to `am_ios_leaf_s.h`, `ext/touch/ios/host`, or any iOS or core leaf module.
 
 ## Simulator smoke and measurement
 

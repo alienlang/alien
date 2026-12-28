@@ -1,0 +1,333 @@
+;;; tests/touch/ios_host/faults/kept_faults.aln -- Faults that the suite of the Objective-C host planted, for the host that took its place.
+;;;
+;;; tests/touch/unit/uikit/objc_faults.aln and tests/touch/leaf_s/ios_view_pool_cases.aln had them until that host was deleted. A fault that another
+;;; list here has already is not repeated. What the fault is, then probe, file, old text and new text.
+
+(module faults.kept_faults
+  (export all)
+
+  (def- rows-1 () -> (list (vec str))
+    (list
+      ;; Sheet delegate is the host.
+      (vec "chrome_present_probe" "host_present.als" "(call-leaf send-1 sp (field-get Host set_delegate s) delegate)" "(call-leaf send-1 sp (field-get Host set_delegate s) (field-get Host controller s))")
+      ;; Sheet delegate not retained.
+      (vec "chrome_present_probe" "host_present.als" "(c_mark sp (field-get Host present_calls s) delegate 1)" "(c_mark sp (field-get Host present_calls s) 0 1)")
+      ;; Sheet depth dropped.
+      (vec "chrome_present_probe" "host_present.als" "(call-leaf context-put delegate 1 slot)" "(call-leaf context-put delegate 1 0)")
+      ;; Sheet sends the live epoch.
+      (vec "chrome_present_probe" "host_present.als" "(call-leaf context-word c 2) (call-leaf context-word c 0) (call-leaf context-word c 1)" "(call-leaf context-word c 2) (e_view_epoch (field-get Host engine s)) (call-leaf context-word c 1)")
+      ;; Sheet delegate holds the host.
+      (vec "kept_probe" "host_present.als" "(call-leaf context-put delegate 0 epoch)" "(call-leaf context-keep delegate 0 (field-get Host controller s)) (call-leaf context-put delegate 0 epoch)")
+      ;; Overlay ancestry dropped.
+      (vec "chrome_present_probe" "host_present.als" "(if (= (bit-and (call-leaf send-1 sender (field-get Host is_descendant_of_view s) overlay) 255) 0) (return 0))" "(if (= overlay 1) (return 0))")
+      ;; Overlay screen id ignored.
+      (vec "chrome_present_probe" "host_present.als" "(l_dismiss (ptr-field Host screen_id_0 s) (field-get Host modal_count s) (call-leaf send sender (field-get Host tag s)))" "(- (bit-and (call-leaf send sender (field-get Host tag s)) 15) 1)")
+      ;; Dismiss stale slot.
+      (vec "chrome_present_probe" "host_present.als" "(call-leaf send-1 button (field-get Host set_tag s) tag0)" "(call-leaf send-1 button (field-get Host set_tag s) (if (= which0 2) 0 tag0))")
+      ;; Back stale slot.
+      (vec "chrome_present_probe" "host_present.als" "(call-leaf send-1 button (field-get Host set_tag s) tag0)" "(call-leaf send-1 button (field-get Host set_tag s) (if (= which0 1) 0 tag0))")
+      ;; Backdrop stale slot.
+      (vec "chrome_present_probe" "host_present.als" "(call-leaf send-1 button (field-get Host set_tag s) tag0)" "(call-leaf send-1 button (field-get Host set_tag s) (if (= which0 0) 0 tag0))")
+      ;; Stock sheet identity dropped.
+      (vec "chrome_present_probe" "host_present.als" "(if (= sheet (call-leaf send self (field-get Host top_presentation_sheet s)))" "(if (!= sheet 1)")
+      ;; Sheet instance not bound.
+      (vec "chrome_present_probe" "host_present.als" "(call-leaf context-put delegate 2 (call-leaf send (field-get Host controller s) (field-get Host active_instance_id s)))" "(call-leaf context-put delegate 2 0)")
+      ;; Push epoch not recorded.
+      (vec "chrome_present_probe" "host_present.als" "(field-at-put! Host screen_epochs s slot epoch)" "(field-at-put! Host screen_epochs s slot 0)")
+      ;; Getter reads the bottom entry.
+      (vec "chrome_present_probe" "host_present.als" "(call-leaf pres-epoch s (- (field-get Host modal_count s) 1))" "(call-leaf pres-epoch s 0)")
+      ;; Kept entries restamped.
+      (vec "chrome_present_probe" "host_present.als" "      (set! i keep)\n      (while (and (= rc 0) (< i depth))\n        (set! rc (call-leaf pres-publish" "      (set! i 0)\n      (while (< i keep) (field-at-put! Host screen_epochs s i epoch) (set! i (+ i 1)))\n      (set! i keep)\n      (while (and (= rc 0) (< i depth))\n        (set! rc (call-leaf pres-publish")
+      ;; Dropped entry keeps its epoch.
+      (vec "kept_probe" "host_present.als" "(field-at-put! Host modals s top 0) (field-at-put! Host screen_epochs s top 0)" "(field-at-put! Host modals s top 0)")
+      ;; Title-only commit restamped.
+      (vec "kept_probe" "host_present.als" "      (set! i keep)\n      (while (and (= rc 0) (< i depth))\n        (set! rc (call-leaf pres-publish" "      (set! i 0)\n      (while (and (= depth keep) (!= (bit-and plan 256) 0) (< i keep)) (field-at-put! Host screen_epochs s i epoch) (set! i (+ i 1)))\n      (set! i keep)\n      (while (and (= rc 0) (< i depth))\n        (set! rc (call-leaf pres-publish")
+      ;; Node map get reads bucket 0.
+      (vec "tree_probe" "host_node.als" "(if (or (< i 0) (>= i (field-get Host entry_cap s))) (return 0))" "(if (or (<= i 0) (>= i (field-get Host entry_cap s))) (return 0))")
+      ;; Node map erase checks the hole key.
+      (vec "base_probe" "host_node.als" "    (if (= n 0) (return -1))\n    (while (>= from 0)" "    (if (= n -1) (return -1))\n    (while (>= from 0)")
+      ;; Node map erase clears the last hole value.
+      (vec "base_probe" "host_node.als" "(if (< from 0) 0 (field-get Entry node e from))" "(if (< from 0) (field-get Entry node e hole) (field-get Entry node e from))")
+      ;; Node map walk advances.
+      (vec "kept_probe" "host_control.als" "(progn (call-leaf control-let-go-label s i) (set! i (+ i 1)))" "(progn (call-leaf control-let-go-label s i) (set! i (+ i 2)))")
+      ;; Node map walk ends.
+      (vec "tree_probe" "host_tree.als" "  (let ((i i64 (call-leaf registry-next s 0)))\n    (while (>= i 0)" "  (let ((i i64 (call-leaf registry-next s 0)))\n    (while (> i 0)")
+      ;; Node map OOM fails the insert.
+      (vec "base_probe" "host_node.als" "(if (= grown 0) (return -7))" "(if (= grown 0) (return 0))")
+      ;; Tap without UIKit route.
+      (vec "tree_parity" "host_bind.als" "(or (!= event 2) (> plan 0))" "(or (!= event 2) (>= plan 0))")
+      ;; Child weight accumulates.
+      (vec "tree_probe" "host_access.als" "(field-put! Node nested up (+ (field-get Node nested up) change))" "(field-put! Node nested up (+ (field-get Node nested up) weight))")
+      ;; Ancestor misses a stop.
+      (vec "tree_probe" "host_access.als" "(change i64 (- weight (field-get Node weight n)))" "(change i64 (- (bit-and weight 4294967295) (bit-and (field-get Node weight n) 4294967295)))")
+      ;; Hosted own label not saved.
+      (vec "tree_probe" "host_access.als" "(if (and (= op 3) (= (call-leaf name-current n serial token view) 1))" "(if (and (= op 4) (= (call-leaf name-current n serial token view) 1))")
+      ;; Hosted computed label frozen.
+      (vec "tree_probe" "host_access.als" "(if (and (= stored 0) (= (call-leaf same-object s now (call-leaf send view (field-get Host accessibility_label s))) 1)) 0" "(if (= stored 99) 0")
+      ;; Hosted label equal to its text lost.
+      (vec "kept_probe" "host_access.als" "(if (and (= stored 0) (= (call-leaf same-object s now (call-leaf send view (field-get Host accessibility_label s))) 1)) 0" "(if (= (call-leaf same-object s now (call-leaf send view (field-get Host accessibility_label s))) 1) 0")
+      ;; Hosted subclass label lost.
+      (vec "tree_probe" "host_access.als" "(if (and (= stored 0) (= (call-leaf same-object s now (call-leaf send view (field-get Host accessibility_label s))) 1)) 0" "(if (= stored 0) 0")
+      ;; Hosted subclass suffix taken for a change.
+      (vec "kept_probe" "host_access.als" "(if (!= stored 0) stored (call-leaf send view (field-get Host accessibility_label s)))" "(call-leaf send view (field-get Host accessibility_label s))")
+      ;; Hosted own change overwritten.
+      (vec "tree_probe" "host_access.als" "(if (= applied 0) 0 (call-leaf same-object s applied (call-leaf held-label s view (field-get Node host_base n))))" "(if (= applied 0) 0 1)")
+      ;; Hosted dispose keeps node label.
+      (vec "tree_probe" "host_access.als" "             (= (call-leaf hosted-token h view) token))\n      (call-leaf hosted-set-label view own))" "             (= (call-leaf hosted-token h view) token))\n      (call-leaf hosted-token h view))")
+      ;; Hosted dispose drops own label.
+      (vec "tree_probe" "host_access.als" "(own i64 (c_retain (call-leaf context-object token 1)))" "(own i64 0)")
+      ;; Hosted dispose misses subclass suffix.
+      (vec "kept_probe" "host_access.als" "(call-leaf held-label h view (call-leaf context-word token 2))" "(call-leaf send view (field-get Host accessibility_label h))")
+      ;; Hosted cleared label resurrected.
+      (vec "kept_probe" "host_access.als" "(if (!= stored 0) (return (call-leaf stored-label h view)))" "(if (!= (call-leaf stored-label h view) 0) (return (call-leaf stored-label h view)))")
+      ;; Hosted dispose resurrects cleared label.
+      (vec "kept_probe" "host_access.als" "(call-leaf held-label h view (call-leaf context-word token 2))" "(call-leaf held-label h view (if (= (call-leaf stored-label h view) 0) 0 1))")
+      ;; Hosted applied label not read back.
+      (vec "kept_probe" "host_access.als" "(held i64 (call-leaf send (call-leaf held-label h view base) (field-get Host copy h)))" "(held i64 (call-leaf send label (field-get Host copy h)))")
+      ;; Hosted read flag never set.
+      (vec "kept_probe" "host_access.als" "(base i64 (if (= (call-leaf stored-label h view) 0) 0 1))" "(base i64 0)")
+      ;; Hosted label owner swapped.
+      (vec "tree_probe" "host_access.als" "(ok i64 (call-leaf hosted-set-label view label))" "(ok i64 (call-leaf hosted-set-label view own))")
+      ;; Hosted label change ignored.
+      (vec "joint_probe" "host_props.als" "(call-leaf host_access_name_hosted n nonempty)" "(return 0)")
+      ;; Hosted mount unlabelled.
+      (vec "tree_probe" "host_native.als" "(return (call-leaf host_access_name_hosted n (field-get Node label n))))" "(return 0))")
+      ;; Hosted update drops node label.
+      (vec "tree_probe" "host_native.als" "(or (= ran 0) (!= (call-leaf host_access_name_hosted n (field-get Node label n)) 0))" "(= ran 0)")
+      ;; Hosted destroy keeps node label.
+      (vec "tree_probe" "host_native.als" "      (call-leaf host_access_name_hosted n 0)\n      (let ((factory" "      (let ((factory")
+      ;; Chip caption refresh.
+      (vec "part_b_props_probe" "host_props.als" "(call-leaf send-1 v (field-get Host set_text s) text0) (call-leaf props-parent-sync n)" "(call-leaf send-1 v (field-get Host set_text s) text0)")
+      ;; Overlay native sheet route.
+      (vec "chrome_present_probe" "host_present.als" "    (if (= nav 2)\n" "    (if (= nav 9)\n")))
+  (def- rows-2 () -> (list (vec str))
+    (list
+      ;; Host HTTP / storage route dropped.
+      (vec "part_d_probe" "host_effects.als" "(t (call-leaf effect-later s 9 id epoch -25 0))" "(t (set! kind 5))")
+      ;; Denial sent as timer.
+      (vec "part_d_probe" "host_effects.als" "(t (call-leaf effect-later s 9 id epoch -25 0))" "(t (call-leaf effect-later s 8 id epoch -25 0))")
+      ;; Denial status.
+      (vec "part_d_probe" "host_effects.als" "(t (call-leaf effect-later s 9 id epoch -25 0))" "(t (call-leaf effect-later s 9 id epoch -31 0))")
+      ;; Denial effect id.
+      (vec "part_d_probe" "host_effects.als" "(t (call-leaf effect-later s 9 id epoch -25 0))" "(t (call-leaf effect-later s 9 (+ id 1) epoch -25 0))")
+      ;; Denial code epoch.
+      (vec "part_d_probe" "host_effects.als" "(t (call-leaf effect-later s 9 id epoch -25 0))" "(t (call-leaf effect-later s 9 id (+ epoch 1) -25 0))")
+      ;; Timer denied as HTTP.
+      (vec "part_d_probe" "host_effects.als" "(call-leaf effect-later s 8 id epoch 0 a)" "(call-leaf effect-later s 9 id epoch -25 a)")
+      ;; Denial drops the rest of the batch.
+      (vec "part_d_probe" "host_effects.als" "(t (call-leaf effect-later s 9 id epoch -25 0))" "(t (call-leaf effect-later s 9 id epoch -25 0) (return 0))")
+      ;; Batch stops at turn 257.
+      (vec "part_d_probe" "host_effects.als" "            (if (!= epoch (call-leaf effect-epoch s)) (return 0))" "            (field-put! Host last_mount s (+ (field-get Host last_mount s) 1))\n            (if (> (field-get Host last_mount s) 256) (return 0))\n            (if (!= epoch (call-leaf effect-epoch s)) (return 0))")
+      ;; Second answer of a service sent.
+      (vec "part_d_probe" "host_effects.als" "(if (= (atomic-cas-u64! flag 0 0 1) 0) 1 0)" "(if (= (atomic-cas-u64! flag 0 0 1) 0) 1 1)")
+      ;; Focus of a field that does not wait.
+      (vec "kept_probe" "host_text.als" "(and (= direct 0) (!= (field-get Host pending_focus s) at0))" "(and (= direct 0) (= (field-get Host pending_focus s) 0))")
+      ;; Focus retry needs a window.
+      (vec "part_b_props_probe" "host_text.als" "(if (and (!= direct 0) (= (field-get Host pending_focus s) at0))" "(if (and (!= direct 0) (!= (call-leaf send v (field-get Host window s)) 0) (= (field-get Host pending_focus s) at0))")
+      ;; Focus retry only without a window.
+      (vec "part_b_trace_probe" "host_text.als" "(if (and (!= direct 0) (= (field-get Host pending_focus s) at0))" "(if (and (!= direct 0) (= (call-leaf send v (field-get Host window s)) 0) (= (field-get Host pending_focus s) at0))")
+      ;; Focus retried for ever.
+      (vec "part_b_props_probe" "host_text.als" "(call-leaf context-word c 1)) 0))" "(call-leaf context-word c 1)) 1))")
+      ;; Focus taken by a window change.
+      (vec "kept_probe" "host_text.als" "(act i64 (l_focus want direct visible first))" "(act i64 (if (and (= want 0) (= first 1)) 1 (l_focus want direct visible first)))")
+      ;; Focused field still waits.
+      (vec "part_b_props_probe" "host_text.als" "(if (and (= first 0) (= (ptr-addr (call-leaf find-serial" "(if (and (= first 9) (= (ptr-addr (call-leaf find-serial")
+      ;; Byte order mark kept.
+      (vec "part_b_props_probe" "host_props.als" "(let ((off i64 (call-leaf props-bom utf8)) (has i64" "(let ((off i64 0) (has i64")
+      ;; Byte order mark misread.
+      (vec "part_b_props_probe" "host_props.als" "(= (at s 2) 191)" "(= (at s 2) 190)")
+      ;; Byte order mark counted.
+      (vec "part_b_props_probe" "host_props.als" "(slice-sub normalized utf8 off (if (= has 0) 0 (- (len utf8) off)))" "(slice-sub normalized utf8 0 (if (= has 0) 0 (- (len utf8) off)))")
+      ;; Role from bytes that are not UTF-8.
+      (vec "part_b_props_probe" "host_props.als" "(slice-sub normalized utf8 off (if (= has 0) 0 (- (len utf8) off)))" "(slice-sub normalized utf8 off (- (len utf8) off))")
+      ;; Deep link gate gone.
+      (vec "part_d_probe" "host_control.als" "(or (= (field-get Host engine s) 0) (= (bit-and (call-leaf send-1 (field-get Host link_hosts s) (field-get Host contains_object s) host) 255) 0))" "(= (field-get Host engine s) 0)")
+      ;; Deep link without a list admitted.
+      (vec "part_d_probe" "host_control.als" "(= (bit-and (call-leaf send-1 (field-get Host link_hosts s) (field-get Host contains_object s) host) 255) 0)" "(and (!= (field-get Host link_hosts s) 0) (= (bit-and (call-leaf send-1 (field-get Host link_hosts s) (field-get Host contains_object s) host) 255) 0))")
+      ;; Deep link with an empty list admitted.
+      (vec "part_d_probe" "host_control.als" "(= (bit-and (call-leaf send-1 (field-get Host link_hosts s) (field-get Host contains_object s) host) 255) 0)" "(or (= (field-get Host link_hosts s) 0) (and (!= (call-leaf send (field-get Host link_hosts s) (field-get Host count s)) 0) (= (bit-and (call-leaf send-1 (field-get Host link_hosts s) (field-get Host contains_object s) host) 255) 0)))")
+      ;; Deep link asks the image list.
+      (vec "part_d_probe" "host_control.als" "(call-leaf send-1 (field-get Host link_hosts s) (field-get Host contains_object s) host)" "(call-leaf send-1 (field-get Host image_hosts s) (field-get Host contains_object s) host)")
+      ;; Deep link host only has to be named.
+      (vec "part_d_probe" "host_control.als" "(= (bit-and (call-leaf send-1 (field-get Host link_hosts s) (field-get Host contains_object s) host) 255) 0)" "(or (= (field-get Host link_hosts s) 0) (= (call-leaf send (field-get Host link_hosts s) (field-get Host count s)) 0))")
+      ;; Deep link read before the gate.
+      (vec "part_d_probe" "host_control.als" "    (if (or (= (field-get Host engine s) 0) (= (bit-and (call-leaf send-1 (field-get Host link_hosts s) (field-get Host contains_object s) host) 255) 0))" "    (call-leaf send url (field-get Host absolute_string s))\n    (if (or (= (field-get Host engine s) 0) (= (bit-and (call-leaf send-1 (field-get Host link_hosts s) (field-get Host contains_object s) host) 255) 0))")
+      ;; Deep link list kept when it is taken away.
+      (vec "part_d_probe" "host_control.als" "(c_store (ptr-field Host link_hosts s) (call-leaf control-set s hosts))" "(if (!= hosts 0) (c_store (ptr-field Host link_hosts s) (call-leaf control-set s hosts)))")
+      ;; Deep link left in the queue.
+      (vec "part_d_probe" "host_control.als" "    (e_drain_link e 0)\n    (call-leaf effect-flush s)\n    (return 1)" "    (call-leaf effect-flush s)\n    (return 1)")
+      ;; Deep link effects left behind.
+      (vec "part_d_probe" "host_control.als" "    (e_drain_link e 0)\n    (call-leaf effect-flush s)\n    (return 1)" "    (e_drain_link e 0)\n    (return 1)")
+      ;; Deep link route is always the root.
+      (vec "part_d_probe" "host_control.als" "    (if (= path 0)\n" "    (if (>= path 0)\n")
+      ;; Haptic styles swapped.
+      (vec "part_d_probe" "host_effects.als" "(field-get Host init_with_style s) style)" "(field-get Host init_with_style s) (if (= style 0) 0 (- 3 style)))")
+      ;; Selection sent as an impact.
+      (vec "part_d_probe" "host_effects.als" "(if (= style 3)" "(if (> style 3)")
+      ;; Timer delay in nanoseconds.
+      (vec "part_d_probe" "host_block.als" "(* ms 1000000)" "ms")
+      ;; First batch queued.
+      (vec "part_d_probe" "host_effects.als" "(waits i64 (field-get Host effect_batches s))" "(waits i64 (+ (field-get Host effect_batches s) 1))")
+      ;; Nested batch run at once.
+      (vec "part_d_probe" "host_effects.als" "(waits i64 (field-get Host effect_batches s))" "(waits i64 0)")
+      ;; Finished batch still counted.
+      (vec "part_d_probe" "host_effects.als" "(field-put! Host effect_batches s (- (field-get Host effect_batches s) 1))" "(call-leaf on-main s)")
+      ;; Busy receipt retried for ever.
+      (vec "part_d_probe" "host_effects.als" "(call-leaf context-put c 6 (- left 1))" "(call-leaf context-put c 6 left)")
+      ;; Busy receipt dropped.
+      (vec "part_d_probe" "host_effects.als" "(return (if (> left 0) 1 0))" "(return (if (> left 3) 1 0))")
+      ;; Late answer handled off the main thread.
+      (vec "part_d_probe" "host_effects.als" "(return (call-leaf main-or-later h c (field-get EffectsCalls deliver (call-leaf effect-calls h))))" "(return (call-fn-ptr (field-get EffectsCalls deliver (call-leaf effect-calls h)) c))")
+      ;; Empty URI clears an icon.
+      (vec "part_b_image_probe" "host_image.als" "(+ uri (* 2 (field-get Node icon n)))" "uri")
+      ;; Symbols share the photo cache.
+      (vec "part_b_image_probe" "host_image.als" "(set! cache (call-leaf host_font_cache h 64 0))" "(set! cache (call-leaf image-photo-cache h))")
+      ;; Symbols never cached.
+      (vec "part_b_image_probe" "host_image.als" "(if (!= hit 0) (call-leaf send-2 cache (field-get Host set_object_for_key h) hit key))" "(if (= hit 1) (call-leaf send-2 cache (field-get Host set_object_for_key h) hit key))")
+      ;; Burst role at icon size.
+      (vec "chrome_present_probe" "host_image.als" "(l_sf_symbol (bytes \"heart.fill\") 1 kb)" "(l_sf_symbol (bytes \"heart.fill\") 0 kb)")
+      ;; Burst icon at icon size.
+      (vec "part_b_image_probe" "host_image.als" "(if (= (bit-and (field-get Node chrome_bits n) 255) 11) 1 0)" "0")
+      ;; Icon keeps the photo's clipping.
+      (vec "part_b_image_probe" "host_image.als" "(call-leaf send-1 v (field-get Host set_clips_to_bounds s) (- 1 icon))" "(call-leaf send-1 v (field-get Host set_clips_to_bounds s) 1)")
+      ;; Icon without a tint.
+      (vec "part_b_image_probe" "host_image.als" "(if (and (= icon 1) (= tint 0))" "(if (and (= icon 0) (= tint 0))")))
+  (def- rows-3 () -> (list (vec str))
+    (list
+      ;; Named image not cached.
+      (vec "part_b_image_probe" "host_image.als" "(call-leaf image-keep h key image (call-leaf image-cost h image 0))" "image")
+      ;; Same image written again.
+      (vec "part_b_image_probe" "host_image.als" "(if (and (= (call-leaf send view (field-get Host image h)) image)" "(if (and (= 0 1)")
+      ;; Dropped layer contents stay empty.
+      (vec "part_b_image_probe" "host_image.als" "(or (= image 0) (!= (call-leaf send (call-leaf send view (field-get Host layer h)) (field-get Host contents h)) 0))" "(= 0 0)")
+      ;; Missing asset leaves the old image.
+      (vec "part_b_image_probe" "host_image.als" "(progn (c_release key) (call-leaf image-set s v 0) (return 0))" "(progn (c_release key) (return 0))")
+      ;; File photo taken from the named images.
+      (vec "part_b_image_probe" "host_image.als" "(if (and (= route 2) (= cached 0))" "(if (and (= photo 1) (= cached 0))")
+      ;; Placeholder covers the image.
+      (vec "part_b_image_probe" "host_image.als" "(and (= (field-get Node icon n) 0) (= (call-leaf send v (field-get Host image s)) 0)" "(and (= (field-get Node icon n) 0) (= 0 0)")
+      ;; Next photos not fetched.
+      (vec "part_b_image_probe" "host_image.als" "(progn (call-leaf image-submit s b) (call-leaf image-prefetch-after s keybytes))" "(call-leaf image-submit s b)")
+      ;; Image without a list downloaded.
+      (vec "part_b_image_probe" "host_image.als" "(!= (bit-and (call-leaf send-1 (field-get Host image_hosts s) (field-get Host contains_object s) name) 255) 0)) url 0)" "(or (= (field-get Host image_hosts s) 0) (!= (bit-and (call-leaf send-1 (field-get Host image_hosts s) (field-get Host contains_object s) name) 255) 0))) url 0)")
+      ;; Image from any host downloaded.
+      (vec "part_b_image_probe" "host_image.als" "(!= (bit-and (call-leaf send-1 (field-get Host image_hosts s) (field-get Host contains_object s) name) 255) 0)) url 0)" "(!= (field-get Host image_hosts s) 0)) url 0)")
+      ;; Cached image shown before the gate.
+      (vec "part_b_image_probe" "host_image.als" "(cached i64 (if (or (= photo 1) (!= url 0))" "(cached i64 (if (or (= photo 1) (= route 5))")
+      ;; Download shown without its checks.
+      (vec "part_b_image_probe" "host_image.als" "(if (and (= status 200) (> n 0) (<= n 4194304)" "(if (or (= status 200) (> n 0) (<= n 4194304)")
+      ;; Failed download shown.
+      (vec "part_b_image_probe" "host_image.als" "(if (or (ptr-null? h) (!= error0 0)) (return 0))" "(if (ptr-null? h) (return 0))")
+      ;; Download of a huge image shown.
+      (vec "part_b_image_probe" "host_image.als" "          (if (> cost 0)\n" "          (if (> cost -99)\n")
+      ;; Cached download fetched again.
+      (vec "part_b_image_probe" "host_image.als" "(if (and (!= url 0) (= cached 0)) 1 0)" "(if (!= url 0) 1 0)")
+      ;; Redirect to any host followed.
+      (vec "part_b_image_probe" "host_image.als" "(if (and (!= name 0) (!= (bit-and (call-leaf send-1 (field-get Host image_hosts s) (field-get Host contains_object s) name) 255) 0)\n                 (=" "(if (and (!= name 0)\n                 (=")
+      ;; Missing update block called.
+      (vec "kept_probe" "host_native.als" "(config i64 (if (= update 0) 0 (call-leaf native-config n)))" "(config i64 (call-leaf native-config n))")
+      ;; Missing update block takes the label back.
+      (vec "kept_probe" "host_native.als" "(rc i64 (if (and (!= update 0) (= config 0)) -7 0))" "(rc i64 (if (= update 0) (call-leaf host_access_name_hosted n 0) (if (= config 0) -7 0)))")
+      ;; Icon with a role stays passive.
+      (vec "tree_parity" "host_access.als" "(if (and (!= (field-get Node icon n) 0) (= role 0)) 1 2)" "(if (!= (field-get Node icon n) 0) 1 2)")
+      ;; Disabled field takes the focus.
+      (vec "part_b_props_probe" "host_text.als" "(bit-and (call-leaf send v (field-get Host is_enabled s)) 255)" "1")
+      ;; Refresh control made again.
+      (vec "tree_probe" "host_bind.als" "(if (and (= event 12) (!= (field-get Node refresh n) 0)) 1 0)" "0")
+      ;; Alert animated against the motion rule.
+      (vec "chrome_present_probe" "host_present.als" "(animate i64 (if (and (!= (bit-and route 4) 0) (= (bit-and (c_reduce_motion) 255) 0)) 1 0))" "(animate i64 1)")
+      ;; Alert never animated.
+      (vec "chrome_present_probe" "host_present.als" "(animate i64 (if (and (!= (bit-and route 4) 0) (= (bit-and (c_reduce_motion) 255) 0)) 1 0))" "(animate i64 0)")
+      ;; Image trait gone.
+      (vec "tree_probe" "host_symbols.als" "(extern-addr accessibility-trait-image)" "(extern-addr accessibility-trait-none)")
+      ;; Updates-frequently trait gone.
+      (vec "tree_probe" "host_symbols.als" "(extern-addr accessibility-trait-updates-frequently)" "(extern-addr accessibility-trait-none)")
+      ;; Selected trait gone.
+      (vec "tree_parity" "host_symbols.als" "(extern-addr accessibility-trait-selected)" "(extern-addr accessibility-trait-none)")
+      ;; Caption on a hidden parent.
+      (vec "tree_probe" "host_access.als" "(if (and (= (bit-and plan 1) 1) (= named 1)) name" "(if (= named 1) name")
+      ;; Hosted view not added.
+      (vec "tree_probe" "host_native.als" "(call-leaf send-1 (field-get Node view n) (field-get Host add_subview s) view)" "(return 0)")
+      ;; Native config not kept.
+      (vec "joint_probe" "host_props.als" "(c_store (ptr-field Node native_config n) text0)" "(c_store (ptr-field Node native_config n) 0)")
+      ;; Missing hosted view destroyed.
+      (vec "tree_probe" "host_native.als" "(if (= view 0) (progn (c_store (ptr-field Node native_token n) 0) (return 0)))" "(if (= view 1) (return 0))")
+      ;; Default bar over chrome:nav.
+      (vec "chrome_present_probe" "host_present.als" "(if (= has-bar 0)" "(if (>= has-bar 0)")
+      ;; Default bar over a child's chrome:nav.
+      (vec "chrome_present_probe" "host_present.als" "(= (call-leaf chrome-id k) 2)" "(= (call-leaf chrome-id k) 99)")
+      ;; Receipt of replaced code.
+      (vec "part_d_probe" "host_effects.als" "(while (= (call-leaf effect-epoch s) (call-leaf context-word c 2))" "(while (>= (call-leaf effect-epoch s) 0)")
+      ;; Failed quarantine tried again.
+      (vec "part_d_probe" "host_effects.als" "(if (or (= rc 0) (!= flags 0))" "(if (= rc 0)")
+      ;; Raw event: frame sequence.
+      (vec "part_d_probe" "host_effects.als" "(ptr-put-i64! hdr 2 (e_frame_seq e))" "(ptr-put-i64! hdr 2 0)")
+      ;; Raw event: view epoch.
+      (vec "part_d_probe" "host_effects.als" "(ptr-put-i64! hdr 1 (e_view_epoch e))" "(ptr-put-i64! hdr 1 0)")
+      ;; Raw event: effect id.
+      (vec "part_d_probe" "host_effects.als" "(ptr-put-i64! rec 5 id)" "(ptr-put-i64! rec 5 0)")
+      ;; Raw event: code epoch.
+      (vec "part_d_probe" "host_effects.als" "(ptr-put-i64! rec 7 epoch)" "(ptr-put-i64! rec 7 0)")
+      ;; Busy retry forgets the quarantine.
+      (vec "part_d_probe" "host_effects.als" "(call-leaf context-put c 5 flags)" "(call-leaf context-put c 5 0)")
+      ;; Pool: border color.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 ly (field-get Host set_border_color s) (call-leaf send dl (field-get Host border_color s)))" "(call-leaf send-1 ly (field-get Host set_border_color s) 0)")
+      ;; Pool: corner curve.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 ly (field-get Host set_corner_curve s) (call-leaf send dl (field-get Host corner_curve s)))" "(call-leaf pool-room s 1)")
+      ;; Pool: shadow radius.
+      (vec "tree_probe" "host_tree.als" "(call-leaf get-f (ptr-addr s) dl (field-get Host shadow_radius s))" "0.0")
+      ;; Pool: shadow offset.
+      (vec "tree_probe" "host_tree.als" "(ptr-load-f64 o 0) (ptr-load-f64 o 1)))))" "0.0 0.0))))")
+      ;; Pool: shadow color.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 ly (field-get Host set_shadow_color s) (call-leaf send dl (field-get Host shadow_color s)))" "(call-leaf send-1 ly (field-get Host set_shadow_color s) 0)")
+      ;; Pool: opaque off.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 v (field-get Host set_opaque s) (bit-and (call-leaf send d (field-get Host is_opaque s)) 255))" "(call-leaf send-1 v (field-get Host set_opaque s) 0)")
+      ;; Pool: clear label drawn opaque.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 v (field-get Host set_opaque s) (bit-and (call-leaf send d (field-get Host is_opaque s)) 255))\n    (call-leaf send-1 v (field-get Host set_background_color s) (call-leaf send d (field-get Host background_color s)))" "(call-leaf send-1 v (field-get Host set_background_color s) (call-leaf send d (field-get Host background_color s)))\n    (call-leaf send-1 v (field-get Host set_opaque s) (bit-and (call-leaf send d (field-get Host is_opaque s)) 255))")))
+  (def- rows-4 () -> (list (vec str))
+    (list
+      ;; Pool: label background.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 v (field-get Host set_background_color s) (call-leaf send d (field-get Host background_color s)))" "(call-leaf send-1 v (field-get Host set_background_color s) 0)")
+      ;; Pool: touch on labels.
+      (vec "tree_probe" "host_tree.als" "(bit-and (call-leaf send d (field-get Host is_user_interaction_enabled s)) 255)" "1")
+      ;; Pool: frame before transform.
+      (vec "tree_probe" "host_tree.als" "    (call-leaf pool-reset-transform s v)\n    (call-leaf send-f v (field-get Host set_alpha s) 1.0)\n    (call-leaf send-1 v (field-get Host set_clips_to_bounds s) 0)\n    (call-leaf send-1 v (field-get Host set_hidden s) 0)\n    (call-leaf send-1 v (field-get Host set_user_interaction_enabled s) (bit-and (call-leaf send d (field-get Host is_user_interaction_enabled s)) 255))\n    (call-leaf send-1 v (field-get Host set_opaque s) (bit-and (call-leaf send d (field-get Host is_opaque s)) 255))\n    (call-leaf send-1 v (field-get Host set_background_color s) (call-leaf send d (field-get Host background_color s)))\n    (call-leaf send-1 v (field-get Host set_tint_color s) 0)\n    (call-leaf send-1 v (field-get Host set_tag s) 0)\n    (call-leaf send-f4 v (field-get Host set_frame s) 0.0 0.0 0.0 0.0)\n" "    (call-leaf send-f4 v (field-get Host set_frame s) 0.0 0.0 0.0 0.0)\n    (call-leaf send-f v (field-get Host set_alpha s) 1.0)\n    (call-leaf send-1 v (field-get Host set_clips_to_bounds s) 0)\n    (call-leaf send-1 v (field-get Host set_hidden s) 0)\n    (call-leaf send-1 v (field-get Host set_user_interaction_enabled s) (bit-and (call-leaf send d (field-get Host is_user_interaction_enabled s)) 255))\n    (call-leaf send-1 v (field-get Host set_opaque s) (bit-and (call-leaf send d (field-get Host is_opaque s)) 255))\n    (call-leaf send-1 v (field-get Host set_background_color s) (call-leaf send d (field-get Host background_color s)))\n    (call-leaf send-1 v (field-get Host set_tint_color s) 0)\n    (call-leaf send-1 v (field-get Host set_tag s) 0)\n    (call-leaf pool-reset-transform s v)\n")
+      ;; Pool: image fit.
+      (vec "tree_probe" "host_tree.als" "(field-get Host set_content_mode s) 1)" "(field-get Host set_content_mode s) 0)")
+      ;; Pool: label lines.
+      (vec "joint_probe" "host_tree.als" "(field-get Host set_number_of_lines s) 0)" "(field-get Host set_number_of_lines s) 1)")
+      ;; Pool: dropped alpha.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-f v (field-get Host set_alpha s) 1.0)" "(call-leaf pool-room s 1)")
+      ;; Pool: dropped clips.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 v (field-get Host set_clips_to_bounds s) 0)" "(call-leaf pool-room s 1)")
+      ;; Pool: dropped tint.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 v (field-get Host set_tint_color s) 0)" "(call-leaf pool-room s 1)")
+      ;; Pool: dropped tag.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 v (field-get Host set_tag s) 0)" "(call-leaf pool-room s 1)")
+      ;; Pool: dropped frame.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-f4 v (field-get Host set_frame s) 0.0 0.0 0.0 0.0)" "(call-leaf pool-room s 1)")
+      ;; Pool: dropped autoresizing.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 v (field-get Host set_autoresizing_mask s) 0)" "(call-leaf pool-room s 1)")
+      ;; Pool: dropped traits.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 v (field-get Host set_accessibility_traits s) (call-leaf send d (field-get Host accessibility_traits s)))" "(call-leaf pool-room s 1)")
+      ;; Pool: dropped modal.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 v (field-get Host set_accessibility_view_is_modal s) 0)" "(call-leaf pool-room s 1)")
+      ;; Pool: dropped a11y hidden.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 v (field-get Host set_accessibility_elements_hidden s) 0)" "(call-leaf pool-room s 1)")
+      ;; Pool: dropped identifier.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 v (field-get Host set_accessibility_identifier s) 0)" "(call-leaf pool-room s 1)")
+      ;; Pool: dropped value.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 v (field-get Host set_accessibility_value s) 0)" "(call-leaf pool-room s 1)")
+      ;; Pool: dropped a11y label.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 v (field-get Host set_accessibility_label s) 0)" "(call-leaf pool-room s 1)")
+      ;; Pool: dropped contents.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 ly (field-get Host set_contents s) 0)" "(call-leaf pool-room s 1)")
+      ;; Pool: dropped shadow opacity.
+      (vec "joint_probe" "host_tree.als" "(call-leaf send-f32 (ptr-addr s) ly (field-get Host set_shadow_opacity s) 0.0)" "(call-leaf pool-room s 1)")
+      ;; Pool: dropped border width.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-f ly (field-get Host set_border_width s) 0.0)" "(call-leaf pool-room s 1)")
+      ;; Pool: dropped corner radius.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-f ly (field-get Host set_corner_radius s) 0.0)" "(call-leaf pool-room s 1)")
+      ;; Pool: dropped shadow path.
+      (vec "tree_probe" "host_tree.als" "(call-leaf send-1 ly (field-get Host set_shadow_path s) 0)" "(call-leaf pool-room s 1)")))
+  (def all () -> (list (vec str)) (append (rows-1) (rows-2) (rows-3) (rows-4))))

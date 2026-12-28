@@ -71,7 +71,8 @@
     t))
 
 ;; Link the real SDK host, never the Linux stub. Exercise the release link too.
-;; Hides internal Typed Alien-S `_am_ios_s_*` symbols via Mach-O `ld -r -arch arm64 -unexported_symbol`.
+;; Hides internal Typed Alien-S `_am_ios_s_*` symbols via Mach-O `ld -r -arch arm64 -unexported_symbol`. The app object still has to find
+;; the host's hidden constructor, its link anchor, so other hidden symbols stay what they are.
 (def- uikit-build ((ctx Tools) (bin str) (release bool)) -> str (!exec !fs-ro)
   (let* ((_ (if (not (strings/starts-with (Tools-target ctx) "arm64-"))
               (error (cat "uikit-build requires arm64 Apple Silicon simulator host (got " (Tools-target ctx) ")")) nil))
@@ -80,6 +81,7 @@
          (uikit-leaf-o (cat (Tools-out ctx) "/am_uikit_leaf_s_" tag ".o"))
          (nsv-o (cat (Tools-out ctx) "/am_native_service_" tag ".o"))
          (node-o (cat (Tools-out ctx) "/am_uikit_node_index_" tag ".o"))
+         (uikit-host (cat (Tools-out ctx) "/" tag "_"))
          (app-o (cat (Tools-out ctx) "/sdk_app_" tag ".o"))
          (symbols-o (cat (Tools-out ctx) "/sdk_symbols_" tag ".o"))
          (sim-symbols-o (cat (Tools-out ctx) "/sdk_sim_symbols.o"))
@@ -108,11 +110,21 @@
                        (append as-prefix (list "--file" "ext/touch/ios/am_uikit_node_index.als" "--out-obj" node-o)))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (append as-prefix (list "--file" "ext/touch/core/am_ambp_stream.als" "--out-obj" stream-o)))))
+         ;; The UIKit host in Alien. AMUIKitHost.m below holds only its class and what may throw.
+         (_ (checked (timed-command (Tools-timeout-bin ctx) "120"
+                       (list (if (sh/file-p "build/alien-run") "build/alien-run" (need "alien-run")) "--lib-dir" "lib"
+                             "ext/touch/ios/host/join_host.aln" "objects" alien "aarch64-apple-ios-sim" "17.0" uikit-host))))
          ;; The app itself: the debug build runs the live checks before a smoke report.
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (list alien "--no-macro-cache" "--lib" "--strict-types" "--strict-c-abi" "--caps" "ffi,try"
                              "--target" "aarch64-apple-ios-sim" "--minos" "17.0" "--lib-dir" "lib" "-O2" "--file"
                              (cat "ext/touch/ios/sdk/" (if release "app_main" "sim_projection") ".aln") "--out-obj" app-o))))
+         ;; What only the shell of a debug build refers to.
+         (dev-o (cat uikit-host "uikit_host_dev.o"))
+         (_ (if release 0
+              (checked (timed-command (Tools-timeout-bin ctx) "120"
+                         (list (if (sh/file-p "build/alien-run") "build/alien-run" (need "alien-run")) "--lib-dir" "lib"
+                               "ext/touch/ios/host/join_host.aln" "dev" alien "aarch64-apple-ios-sim" "17.0" uikit-host)))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
                              "-O2" "--file" "ext/touch/ios/sdk/sdk_symbols.als" "--out-obj" symbols-o))))
@@ -180,8 +192,10 @@
                          (if release (list "-DALIEN_TOUCH_RELEASE") nil)
                          (list "-c" "ext/touch/ios/AMUIKitHost.m" "-o" host-o)))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
-                       (list (Tools-xcrun ctx) "--sdk" "iphonesimulator" "ld" "-r" "-arch" "arm64"
-                             "-unexported_symbol" "_am_ios_s_*" "-o" comb-o rec-o host-o leaf-o))))
+                       (append (list (Tools-xcrun ctx) "--sdk" "iphonesimulator" "ld" "-r" "-arch" "arm64" "-keep_private_externs"
+                                     "-unexported_symbol" "_am_ios_s_*" "-o" comb-o rec-o host-o
+                                     (cat uikit-host "uikit_host.o") (cat uikit-host "uikit_host_symbols.o") leaf-o)
+                               (if release nil (list dev-o))))))
          (src (append (list stream-o)
                       (if release nil (list "ext/touch/core/am_reload.c" rl-leaf-o delta-o sim-symbols-o))
                       (list "ext/touch/core/am_runtime.c"

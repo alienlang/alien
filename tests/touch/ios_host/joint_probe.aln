@@ -76,6 +76,8 @@
     (k/release x) (k/release make) (k/release update) (j/end! c) (o/pool-pop pool) (k/release v) (j/settle)
     (k/total (list (k/check (cat "an update gets its config, not '" config "'") (and (fx= rc 0) (fx= up 0) (equal config "{1}")))
                (k/check (cat "a hosted view without memory answers " got) (and (equal got "0 -7 -7") (fx= again 0)))))))
+;; An app may use the host's operations itself, with the controller as context. The story then ends the same, step by step.
+(def- outside () -> i64 !ffi (progn (j/outside! 1) (let ((r (fx+ (story nil) (measures)))) (j/outside! 0) r)))
 ;; A text that is too long to be kept.
 (def- long ((n i64)) -> str (if (fx= n 0) "" (cat "w" (long (fx- n 1)))))
 (def- probe ((name int)) -> i64 !ffi
@@ -83,5 +85,5 @@
     (cond ((equal what "story") (pooled (lambda ((c int)) -> i64 (progn (j/story! c) (t0/print-lines (j/text-now) 0)))))
           ((t0/starts-p what 0 "seed-")
            (pooled (lambda ((c int)) -> i64 (progn (j/random! c (t0/digits what 5 0) 200 t (lambda ((i i64)) -> bool (progn (t0/print-lines (j/text-now) 0) (j/text-now) t))) 0))))
-          ((equal what "folds") (progn (story t) (seeds 1 t))) (t (k/total (list (story nil) (seeds 1 nil) (labels) (measures) (configs)))))))
+          ((equal what "folds") (progn (story t) (seeds 1 t))) (t (k/total (list (story nil) (outside) (seeds 1 nil) (labels) (measures) (configs)))))))
 (export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

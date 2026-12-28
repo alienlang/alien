@@ -23,20 +23,6 @@
 (def- uikit-command ((args (list str))) -> (list str)
   (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_ios_uikit_pure.aln") args))
 
-;; Compile the selected statements of the shipped UIKit host with ARC and run the Alien callers.
-(def- objc ((dir str) (inputs (list str)) (mutate bool)) -> i64 (!io !exec !fs-ro)
-  (if-some (cc (find-clang))
-    (let* ((obj (cat dir "/objc.o")) (boot (cat dir "/boot.o")) (node (cat dir "/node.o"))
-           (built (+ (probe-object "tests/touch/c11/uikit/ios_host_objc.aln" obj)
-                     (leaf-object "tests/touch/c11/objc/boot.als" boot (list "--allow-static-mut"))
-                     (leaf-object "ext/touch/ios/am_uikit_node_index.als" node (list "--hidden" "--verify-ir"))))
-           (link (append (list obj boot node) inputs)))
-      (if (not (= built 0)) 1
-        (+ (run "UIKit Objective-C baseline" (uikit-command (append (list "--objc" "plain" cc) link)))
-           (run "UIKit Objective-C sanitizers" (uikit-command (append (list "--objc" "san" cc) link)))
-           (if mutate (run "UIKit Objective-C faults" (uikit-command (append (list "--objc" "faults" cc) link))) 0))))
-    (progn (print "[SKIP] UIKit Objective-C: clang not found") 77)))
-
 ;; What the native probe prints after its last check. Each run of it has to end with this line, since a probe that stops early can
 ;; still exit with 0. host_replay.aln requires the same line.
 (def- last-line () -> str "[PASS] UIKit native boundary: every case ran")
@@ -67,8 +53,7 @@
            (progn (print "[SKIP] UIKit native Memcheck: valgrind not found") 0))
          (ios-asan-to-line "UIKit native" (cat dir "/asan")
            (append (list wrap obj owner cases leaf) bridge (core-srcs) core-os adapter (list "-lm")) nil (last-line))
-         (if mutate (run "UIKit native faults" (uikit-command (append (list "--host-faults" cc (dbm-host-alien-target)) probe))) 0)
-         (objc dir inputs mutate)))))
+         (if mutate (run "UIKit native faults" (uikit-command (append (list "--host-faults" cc (dbm-host-alien-target)) probe))) 0)))))
 
 ;; Same dev and release smoke objects and inputs as the main Touch runner, for an explicit C compiler.
 (def- smoke ((dir str) (cc str)) -> i64 (!io !fs-ro !exec)

@@ -14,7 +14,6 @@
 (import touch.reconcile :as rec)
 (import touch.ui :as ui)
 (import result :as res)
-(import uikit.host_objc :as objc)
 (import uikit.host_replay :as host)
 (import uikit.leaf_replay :as leaf)
 (import uikit.source_replay :as source)
@@ -133,10 +132,8 @@
       ((and (= (len args) 3) (equal (car args) "--cases-object")) (leaf/hosted-object (cadr args) (car (cddr args))))
       ;; run_ios_uikit_native.aln supplies the compiler and the objects of ios_uikit_boundary.aln.
       ((and (> (len args) 3) (equal (car args) "--host-faults")) (host/run-host (cadr args) (car (cddr args)) (cdr (cddr args))))
-      ;; It also passes those of ios_host_objc.aln, for the shipped Objective-C.
-      ((and (> (len args) 3) (equal (car args) "--objc")) (objc/run-objc (cadr args) (car (cddr args)) (cdr (cddr args))))
       (t
-        (check (or (null args) mutate) "usage: test_ios_uikit_pure.aln [--mutants | --qemu-aarch64 | --cases-object TARGET OUT.o | --host-faults CC TARGET INPUT... | --objc MODE CC INPUT...]")
+        (check (or (null args) mutate) "usage: test_ios_uikit_pure.aln [--mutants | --qemu-aarch64 | --cases-object TARGET OUT.o | --host-faults CC TARGET INPUT...]")
         (check-protocol)
         (check-motion)
         (check-patches)

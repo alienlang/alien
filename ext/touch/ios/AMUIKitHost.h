@@ -1,4 +1,4 @@
-/* UIKit implementation of AMUIKitOps, with a freestanding Linux cross shim. */
+/* The UIKit host. Its methods are written in Typed Alien-S, in ext/touch/ios/host, and are there before main(). Call them on the main thread. */
 #ifndef ALIEN_TOUCH_UIKIT_HOST_H
 #define ALIEN_TOUCH_UIKIT_HOST_H
 #include "am_ios_reconciler.h"
@@ -7,6 +7,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* Its operations. Their context is an AMUIKitViewController. All are NULL before the class has loaded. */
 AMUIKitOps am_uikit_host_ops(void);
 #ifdef __cplusplus
 }
@@ -47,17 +48,25 @@ CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4, int32_t r
 #endif
 - (int)registerAotModule:(const AmAotVTable *)vtable;
 #if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
-- (int)hotReloadDiffWithBytecodeData:(NSData *)data;
-- (int)hotReloadLiveWithBytecodeData:(NSData *)data flags:(uint32_t)flags;
-- (int)hotReloadDeltaAmdp:(NSData *)amdp baseAmbc:(NSData *)baseAmbc flags:(uint32_t)flags outAmbc:(NSData **)outAmbc;
-- (void)showDevErrorHud:(NSString *)message;
-- (void)clearDevErrorHud;
+/* A target that does not say it is a debug build most likely links a release, which has none of these. The same rule as at the top of
+ * am_ios_reconciler.h: -DDEBUG=0 and -DDEBUG= are no debug build, whatever the optimization. */
+#if !defined(ALIEN_TOUCH_DEBUG) && (!defined(DEBUG) || (DEBUG + 0) == 0)
+#define AM_DEBUG_ONLY __attribute__((unavailable("a release of the UIKit host has no hot reload; for a debug build define ALIEN_TOUCH_DEBUG=1")))
+#else
+#define AM_DEBUG_ONLY
+#endif
+- (int)hotReloadDiffWithBytecodeData:(NSData *)data AM_DEBUG_ONLY;
+- (int)hotReloadLiveWithBytecodeData:(NSData *)data flags:(uint32_t)flags AM_DEBUG_ONLY;
+- (int)hotReloadDeltaAmdp:(NSData *)amdp baseAmbc:(NSData *)baseAmbc flags:(uint32_t)flags outAmbc:(NSData **)outAmbc AM_DEBUG_ONLY;
+- (void)showDevErrorHud:(NSString *)message AM_DEBUG_ONLY;
+- (void)clearDevErrorHud AM_DEBUG_ONLY;
 /* Dev-only AmDevTape: checkpoint committed State and record every committed
  * gesture turn, then replay them against edited AMBC (AMDV REPLAY_AMBC). */
-- (int)startGestureTape;
-- (void)stopGestureTape;
-- (uint32_t)gestureTapeCount;
-- (int)hotReloadReplayTapeWithBytecodeData:(NSData *)data flags:(uint32_t)flags;
+- (int)startGestureTape AM_DEBUG_ONLY;
+- (void)stopGestureTape AM_DEBUG_ONLY;
+- (uint32_t)gestureTapeCount AM_DEBUG_ONLY;
+- (int)hotReloadReplayTapeWithBytecodeData:(NSData *)data flags:(uint32_t)flags AM_DEBUG_ONLY;
+#undef AM_DEBUG_ONLY
 #endif
 - (UIScrollView *)primaryScrollView;
 /* 120 Hz CADisplayLink-driven interruptible physics & hero engine (am_anim). */

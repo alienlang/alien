@@ -762,7 +762,7 @@ Contiguous sections from offset `48` (checked non-overflowing offsets):
 ### 5.1 iOS Host Adapter (`ext/touch/ios/`)
 - **`am_ios_reconciler.c`**: C11 host for the two-pass `AMBP v1` validator, which is Typed Alien-S (`lib/touch/am_ios_leaf_s.aln`): the trees (including paired `TEXT_FIELD` `(PROP_TEXT, PROP_TEXT_REV)` check, shadow registry with main root, presentation-stack roots, parent/child pointers, cycles and depth `<= 256`), publication and discard, the callback sequence, measurement and commit turns, event admission and `AMEV` encoding, pending scrolls and array growth. `am_ios_s_run` runs a patch, turn or event as steps and returns the next request. C answers each request with a typed `AMUIKitOps` callback, a core call or `realloc`, and keeps the owner-thread check, the `AMBS` gate and the public ABI.
   - Includes stable `AmHandleRegistry[64]` with Pass 2 `apply_in_progress` / `deferred_destroy` guard and `AMUIKitOps` vtable dispatcher; executed live on Linux under `-Wall -Wextra -Werror -fsanitize=address,undefined` over the `touch.ios_mock` mock UIKit.
-- **`AMUIKitHost.h` / `AMUIKitHost.m`** (`-fobjc-arc`): Thin UIKit implementation of `AMUIKitOps` (`#if defined(ALIEN_TOUCH_IOS_SHIM)` takes explicit precedence over `#elif defined(__APPLE__)`).
+- **`AMUIKitHost.h` / `AMUIKitHost.m`** (`-fobjc-arc`): the public class, whose methods and `AMUIKitOps` are Typed Alien-S in `ext/touch/ios/host`. The `.m` holds only the class, the `@try` wrappers and the list of functions that some builds leave out (`#if defined(ALIEN_TOUCH_IOS_SHIM)` takes explicit precedence over `#elif defined(__APPLE__)`).
   - Cross-compiled on Linux with `clang --target=arm64-apple-ios17.0 -DALIEN_TOUCH_IOS_SHIM -fobjc-arc -c` to `Mach-O 64-bit arm64` `.o` (**shim-compiled, not Apple SDK-linked**).
 - **`Package.swift` + `AppDelegate.m`**: Unverified scaffold for macOS/Xcode CI.
 
@@ -1060,8 +1060,8 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
 - **120 Hz Interruptible Physics & Hero Engine (`ext/touch/core/am_anim_abi.als`, `lib/touch/runtime_mods/anim.aln`)**:
   - Freestanding 0-malloc 0-libc `7,192 B` 64-slot engine in Typed Alien-S, supporting analytical under-/critically-/over-damped springs, velocity-preserving retargeting, fling decay, Apple rubber-band overscroll, detent snapping, and `AmHeroRect` transitions.
   - Throughput: **0.194 us** for 1 spring, and **5.91-9.99 us** for 64 simultaneous springs (**0.071%-0.15%** of the 8.33 ms 120 Hz budget).
-  - On iOS, ProMotion `CADisplayLink` calls the host through a weak
-    [`AMUIKitCallbackProxy`](../../ext/touch/ios/AMUIKitHost.m) to avoid retain cycles. It stops when physics settles.
+  - On iOS, ProMotion `CADisplayLink` calls the host through a context with a weak controller
+    ([`host_anim.als`](../../ext/touch/ios/host/host_anim.als)) to avoid retain cycles. It stops when physics settles.
   - Android uses JNI (`AlienTouchHost.tickPhysics`).
   - Wasm32 uses `AlienWebPhysics` (worst-case stack audited at build time against a `196,608 B` limit, live on `/playground/`).
 - **Layout Engine v2 & 5-Backend Parity (`ext/touch/core/am_layout_v2.h`, `lib/touch/layout_v2.aln`, `lib/touch/fe.aln`, `lib/touch/fe_emit.aln`)**:

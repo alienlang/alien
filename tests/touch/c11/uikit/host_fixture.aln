@@ -1,7 +1,7 @@
-;;; tests/touch/c11/objc/host_fixture.aln -- What the two native UIKit probes share: a tap on the events that reach the
+;;; tests/touch/c11/uikit/host_fixture.aln -- What the native UIKit probe hooks into the engine: a tap on the events that reach the
 ;;; runtime, a count of the host's frees, and an app that answers each deep link with effects.
 
-(module objc.host_fixture
+(module uikit.host_fixture
   (import touch_ffi_core :as fc)
   (import touch_ios_ffi :as ios)
   (import touch_vnode_helper :as vh)

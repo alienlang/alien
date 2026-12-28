@@ -1,11 +1,11 @@
-;;; Synchronous set-text callbacks exercise deep-link and receipt reentry on the live reconciler.
+;;; Synchronous set-text callbacks exercise deep-link and receipt reentry on the live reconciler. What the UIKit host does with these
+;;; answers, its retries and the quarantine, is in tests/touch/ios_host.
 (module ios_reentry
   (import touch_ffi_core :as fc)
   (import touch_ios_ffi :as ios)
   (import touch_abi :only (abi-size abi-off abi-set abi-field))
   (import ios_receipt_host :as host)
   (import ios_patch_fixture :as p)
-  (import ios_receipt_loop :as r)
   (export run)
 
   (extern-c mock-ops "am_ios_mock_ops" ((out c-ptr)) -> void)
@@ -72,12 +72,11 @@
 
   ;; Reenter while the outer patch holds its busy guard, then forward to the real mock.
   (def- set-text ((m int) (id i64) (prop i64) (bytes int) (n i64)) -> i64 !ffi
-    (let* ((s (state)) (h (ffi-read-ptr s 16)) (id0 (word s 3)) (count (word s 0))
-           (box (ffi-read-ptr s 56)))
+    (let* ((s (state)) (h (ffi-read-ptr s 16)) (id0 (word s 3)) (count (word s 0)))
       (cond ((and (= count 1) (= (word s 1) 0) (> h 0))
              (save s 1 1) (ios/c-ios-enq-dl h (ffi-ptr-add s 328) 7))
             ((and (= count 2) (> id0 0))
-             (save s 3 0) (r/deliver box h 9 id0 (host/epoch box h) -5 (ffi-ptr-add s 336) 2 0 3))
+             (save s 3 0) (save s 6 (host/send h id0 -5 (ffi-ptr-add s 336) 2)))
             (t 0))
       (ios/c-call-set-prop-str (ffi-read-ptr s 384) m id prop bytes n)))
 
@@ -121,16 +120,18 @@
           (save s 3 (abi-field "AmApp" "pending_async[0].id" app))
           (ck 19 (and (= (ios/c-ios-drain-dl h 30) 0) (= (word s 0) 2) (and (= (ffi-read-u8 route 7) 0) (equal (ffi-read-str route 7) "/second"))
                       (= (ios/c-ios-pending-dl h) 0)))
-          (ck 23 (and (host/queued? box h 0 2) (= (abi-field "AmApp" "pending_async_count" app) 1)))
-          (ck 24 (and (= (word s 4) 0) (= (host/drains box) 0) (= (word s 3) 0))) (host/next-turn box r/deliver)
-          (ck 25 (and (host/drained? box) (= (word s 4) 1) (= (host/drains box) 1)
+          ;; The result of the first effect came in the middle of the second turn: busy, and the effect still waits.
+          (ck 23 (and (= (word s 6) -21) (= (abi-field "AmApp" "pending_async_count" app) 1)))
+          (ck 24 (and (= (word s 4) 0) (= (word s 3) 0)))
+          (ck 25 (and (= (host/send h (abi-field "AmApp" "pending_async[0].id" app) -5 (ffi-ptr-add s 336) 2) 0) (= (word s 4) 1)
                       (= (abi-field "AmApp" "pending_async_count" app) 0)))
           (ffi-write-bytes data 5 "/fail") (ck 26 (= (ios/c-ios-enq-dl h data 5) 0))
           (ck 28 (and (= (ios/c-ios-drain-dl h 40) 0) (= (abi-field "AmApp" "pending_async_count" app) 1)))
           (ck 29 (= (ios/c-ios-ack-eff h) 0)) (save s 5 1)
-          (r/deliver box h 9 (abi-field "AmApp" "pending_async[0].id" app) (host/epoch box h) 0 0 0 0 3)
-          (ck 27 (and (host/drained? box) (= (word s 4) 2) (= (host/drains box) 2)
-                      (= (abi-field "AmApp" "pending_async_count" app) 0))))
+          ;; An app that can't take the result fails the turn. The quarantined event then only retires the effect.
+          (let ((id0 (abi-field "AmApp" "pending_async[0].id" app)))
+            (ck 27 (and (not (= (host/send h id0 0 0 0) 0)) (= (word s 4) 2) (= (abi-field "AmApp" "pending_async_count" app) 1)))
+            (ck 30 (and (= (host/quarantine box h id0) 0) (= (word s 4) 2) (= (abi-field "AmApp" "pending_async_count" app) 0)))))
         (print "[OK] test_ios_leaf_s (patch BUSY -> deferred result + failure quarantine, pending=0)")
         (reload-cases h (ffi-ptr-add s 352) (ffi-ptr-add s 368)) (ios/c-ios-destroy h))
       (fc/xfree ops) (fc/xfree vt) (fc/xfree box) 0)))
