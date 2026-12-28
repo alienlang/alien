@@ -1370,7 +1370,7 @@
   ;; Natural logarithm of a binary32 value as the C library computes it.
   (def c-logf ((x f64)) -> f64
     (cond
-      ((not (f64> x 0.0)) (if (f64= x 0.0) (f64/ -1.0 0.0) (f64/ 0.0 0.0)))
+      ((not (f64> x 0.0)) (if (f64= x 0.0) (bits->f64 18442240474082181120) (bits->f64 9221120237041090560)))
       ((not (fin? x)) x)
       (t (let* ((low (f64< x 1.1754943508222875e-38)) (ix (if low (fx- (f64->f32-bits (f64* x 8388608.0)) 192937984) (f64->f32-bits x))) (d (fx- ix 1060306944)) (i (fx* 2 (fxand (fxshr d 19) 15))) (k (fxshr d 23))
                 (r (f64- (f64* (f32-bits->f64 (fx- ix (fxshl k 23))) (at (log-table) i)) 1.0)) (r2 (f64* r r)) (y (f64+ (f64* 0.333456765744066 r) -0.4999997485802103)))
@@ -1381,7 +1381,7 @@
     (let ((a (if (f64< x 0.0) (neg x) x)))
       (cond
         ((not (f64= x x)) x)
-        ((not (f64< a 18.71497344970703)) (cond ((f64< x 0.0) -1.0) ((not (f64< a 88.72283935546875)) (f64/ 1.0 0.0)) (t (expm1-reduced x (round-away (smul x 1.4426950216293335))))))
+        ((not (f64< a 18.71497344970703)) (cond ((f64< x 0.0) -1.0) ((not (f64< a 88.72283935546875)) (bits->f64 9218868437227405312)) (t (expm1-reduced x (round-away (smul x 1.4426950216293335))))))
         ((f64< a 2.9802322387695312e-08) x)
         ((not (f64> a 0.3465735912322998)) (expm1-core x 0.0 0))
         ((f64< a 1.0397207736968994) (expm1-reduced x (if (f64< x 0.0) -1 1)))

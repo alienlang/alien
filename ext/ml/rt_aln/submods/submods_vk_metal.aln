@@ -264,10 +264,10 @@
   (def- rh ((p int) (half bool) (i i64)) -> f64 !ffi (if half (f16-bits->f32 (ffi-read-u16 p (fx* 2 i))) (rf p i)))
 
   ;; Positive infinity.
-  (def- inf () -> f64 (f64/ 1.0 0.0))
+  (def- inf () -> f64 (bits->f64 9218868437227405312))
 
   ;; Quiet NaN.
-  (def- qnan () -> f64 (f64/ 0.0 0.0))
+  (def- qnan () -> f64 (bits->f64 9221120237041090560))
 
   ;; Strided dot product of k elements.
   (def- dot-from ((a int) (b int) (half bool) (ai i64) (as i64) (bi i64) (bs i64) (k i64) (acc f64)) -> f64 !ffi

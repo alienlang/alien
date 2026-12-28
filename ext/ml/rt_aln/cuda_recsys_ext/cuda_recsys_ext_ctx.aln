@@ -396,7 +396,7 @@
   (def- nearest-f64 ((m int) (e int)) -> f64
     (let ((top (if (= m 0) 0 (+ e (bit-count m 0)))))
       (cond ((or (= m 0) (< top -1074)) 0.0)
-            ((> top 1024) (f64/ 1.0 0.0))
+            ((> top 1024) (bits->f64 9218868437227405312))
             (t (let* ((q (if (> top -1021) (- top 53) -1074)) (k (- q e)) (p (pow2 k)) (d (/ m p)) (r (* 2 (- m (* d p))))
                       (up (or (> r p) (and (= r p) (= (mod d 2) 1)))))
                  (if (<= k 0) (times-pow2 (f64 (fix (* m (pow2 (- 0 k))))) q) (times-pow2 (f64 (fix (if up (+ d 1) d))) q)))))))
@@ -437,7 +437,7 @@
 
   ;; An infinity or NaN by name, or nil.
   (def- named-float ((s str) (neg bool)) -> any
-    (case s (("inf" "infinity") (f64/ (if neg -1.0 1.0) 0.0)) ("nan" (f64/ 0.0 0.0)) (else nil)))
+    (case s (("inf" "infinity") (if neg (bits->f64 18442240474082181120) (bits->f64 9218868437227405312))) ("nan" (bits->f64 9221120237041090560)) (else nil)))
 
   ;; True when v rounds to a finite binary32 value. The bound is the midpoint between the largest one and 2^128.
   (def f32-finite-p ((v f64)) -> bool
