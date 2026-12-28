@@ -156,13 +156,16 @@
   (def- ws ((h str) (i i64)) -> i64
     (bytes-skip-json-ws h i (len h)))
 
-  ;; Position after the closing quote of a string whose body starts at i.
+  ;; A quote is escaped iff the immediately preceding run of backslashes has odd length.
+  (def- odd-slashes? ((h str) (lo i64) (q i64) (odd bool)) -> bool
+    (if (and (fx> q lo) (fx= (byte h (fx- q 1)) 92))
+      (odd-slashes? h lo (fx- q 1) (not odd))
+      odd))
+
+  ;; Jump between quote candidates in already validated JSON instead of visiting every string byte.
   (def- quote-end ((h str) (i i64)) -> i64
-    (let ((c (byte h i)))
-      (cond
-        ((fx= c 34) (fx+ i 1))
-        ((fx= c 92) (quote-end h (fx+ i 2)))
-        (t (quote-end h (fx+ i 1))))))
+    (let ((q (bytes-find-byte h i 34)))
+      (if (odd-slashes? h i q nil) (quote-end h (fx+ q 1)) (fx+ q 1))))
 
   ;; Position after the container whose nesting depth at i is depth.
   (def- nest-end ((h str) (i i64) (depth i64)) -> i64
@@ -189,13 +192,9 @@
         ((or (fx= c 123) (fx= c 91)) (nest-end h (fx+ i 1) 1))
         (t (atom-end h i)))))
 
-  ;; True when [i, hi) holds a backslash, so the string needs real unescaping.
-  (def- escaped-p ((h str) (i i64) (hi i64)) -> bool
-    (cond ((fx>= i hi) nil) ((fx= (byte h i) 92) t) (t (escaped-p h (fx+ i 1) hi))))
-
   ;; Decoded text of the string literal at [lo, hi), quotes included in the span.
   (def- string-at ((h str) (lo i64) (hi i64)) -> str
-    (if (escaped-p h lo hi)
+    (if (fx>= (bytes-find-byte-in h lo hi 92) 0)
       (cdr (json/parse-range h lo hi))
       (sub h (fx+ lo 1) (fx- hi 1))))
 
@@ -220,7 +219,8 @@
       (let ((d (fx- (byte h i) 48)))
         (cond
           ((or (fx< d 0) (fx> d 9)) -1)
-          ((fx> acc (fx/ (fx- (MAX-FIX) d) 10)) -2)
+          ;; MAX-FIX = 10 * 115292150460684697 + 5.
+          ((or (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5))) -2)
           (t (uint-span h (fx+ i 1) hi (fx+ (fx* acc 10) d)))))))
 
   ;; Collects array items from p as unsigned integers; an item that is not one ends the walk with an error.
@@ -246,15 +246,18 @@
       ((has seen (member-key (car ms))) (member-key (car ms)))
       (t (first-dup (cdr ms) (put seen (member-key (car ms)) t)))))
 
+  ;; Reject the first repeated key in source order.
+  (def- checked-members ((ms (list Member)) (what str)) -> Res
+    (let ((dup (let (((none (!map str bool)) (make-map))) (first-dup ms none))))
+      (if (null dup)
+        (rt/ok-val ms)
+        (bad (cat "duplicate key in " what ": " (st-pct-encode dup))))))
+
   ;; Members of the object at lo, refusing any other value and duplicate names.
   (def- unique-members ((h str) (lo i64) (what str)) -> Res
-    (if (not (fx= (byte h lo) 123))
-      (bad (cat what " must be an object"))
-      (let* ((ms (object-members h lo))
-             (dup (let (((none (!map str bool)) (make-map))) (first-dup ms none))))
-        (if (null dup)
-          (rt/ok-val ms)
-          (bad (cat "duplicate key in " what ": " (st-pct-encode dup)))))))
+    (if (fx= (byte h lo) 123)
+      (checked-members (object-members h lo) what)
+      (bad (cat what " must be an object"))))
 
   ;; Span start of the named member's value, or -1.
   (def- find-member ((ms (list Member)) (key str)) -> i64
@@ -283,20 +286,31 @@
               (bad (cat "data_offsets span " (str (fx- e b)) " bytes, shape needs " (str nb))))
              (t (rt/ok-val (make-sttensor name dtype shape numel nb b 0)))))))))
 
-  ;; Reads one tensor object, which holds exactly dtype, shape and data_offsets.
+  ;; Schema failure still reports the first duplicate (if any) before a missing or unexpected field.
+  (def- tensor-fields-error ((ms (list Member))) -> Res
+    (let-ok ((_ (checked-members ms "tensor entry")))
+      (bad "tensor entry needs exactly dtype, shape and data_offsets")))
+
+  ;; Three members with all three required names proves uniqueness without building a map.
+  (def- parse-tensor-fields ((h str) (name str) (ms (list Member)) (data-len i64)) -> Res
+    (if (not (fx= (length ms) 3))
+      (tensor-fields-error ms)
+      (let ((d (find-member ms "dtype")) (sh (find-member ms "shape")) (o (find-member ms "data_offsets")))
+        (cond
+          ((or (fx< d 0) (fx< sh 0) (fx< o 0)) (tensor-fields-error ms))
+          ((not (fx= (byte h d) 34)) (bad "dtype must be a string"))
+          (t
+           (let-ok ((shape (uint-array h sh "shape")) (offs (uint-array h o "data_offsets")))
+             (checked-tensor name (string-at h d (value-end h d)) shape offs data-len)))))))
+
+  ;; Reads one tensor object after checking its name and JSON type.
   (def- parse-tensor ((h str) (m Member) (data-len i64)) -> Res
-    (let ((name (member-key m)))
-      (if (or (fx> (len name) (MAX-NAME)) (fx>= (bytes-find-byte name 0 0) 0))
-        (bad "tensor name is longer than 4096 bytes or holds U+0000")
-        (let-ok (((ms (list Member)) (unique-members h (member-lo m) "tensor entry")))
-          (let ((d (find-member ms "dtype")) (sh (find-member ms "shape")) (o (find-member ms "data_offsets")))
-            (cond
-              ((or (fx< d 0) (fx< sh 0) (fx< o 0) (not (fx= (length ms) 3)))
-               (bad "tensor entry needs exactly dtype, shape and data_offsets"))
-              ((not (fx= (byte h d) 34)) (bad "dtype must be a string"))
-              (t
-               (let-ok ((shape (uint-array h sh "shape")) (offs (uint-array h o "data_offsets")))
-                 (checked-tensor name (string-at h d (value-end h d)) shape offs data-len)))))))))
+    (let ((name (member-key m)) (lo (member-lo m)))
+      (cond
+        ((or (fx> (len name) (MAX-NAME)) (fx>= (bytes-find-byte name 0 0) 0))
+         (bad "tensor name is longer than 4096 bytes or holds U+0000"))
+        ((not (fx= (byte h lo) 123)) (bad "tensor entry must be an object"))
+        (t (parse-tensor-fields h name (object-members h lo) data-len)))))
 
   ;; True when every member value is a string, as __metadata__ requires.
   (def- all-strings-p ((h str) (ms (list Member))) -> bool
@@ -345,8 +359,16 @@
        (empties-aligned-p (cdr ts) m data-len))
       (t nil)))
 
-  ;; Requires the extents to tile [0, data-len) in linear time: the walk must reach the end and use them all.
-  (def- check-tiling ((ts (list StTensor)) (data-len i64)) -> Res
+  ;; A contiguous header-order walk proves tiling without a map, including empty extents at its boundaries.
+  (def- ordered-tiling? ((ts (list StTensor)) (pos i64) (data-len i64)) -> bool
+    (if (null ts)
+      (fx= pos data-len)
+      (let ((x (car ts)))
+        (and (fx= (sttensor-begin x) pos)
+             (ordered-tiling? (cdr ts) (fx+ pos (sttensor-nbytes x)) data-len)))))
+
+  ;; For any other order, preserve the full extent walk and its error precedence.
+  (def- check-unordered-tiling ((ts (list StTensor)) (data-len i64)) -> Res
     (let* ((m (let (((none (!map i64 i64)) (make-map))) (extent-map ts none)))
            (w (extent-walk m 0 0)))
       (cond
@@ -366,7 +388,9 @@
          (if (fx> (length ms) (MAX-TENSORS))
            (bad "too many tensors")
            (let-ok (((ts (list StTensor)) (parse-tensors h ms data-len nil)))
-             (check-tiling ts data-len)))))))
+             (if (ordered-tiling? ts 0 data-len)
+               (rt/ok-val ts)
+               (check-unordered-tiling ts data-len))))))))
 
   ;; True when the shard name is a plain file name that stays in the index's directory.
   (def- shard-name-ok ((n str)) -> bool
@@ -420,8 +444,10 @@
 
   ;; Decodes a path or name token; nil when it is malformed, empty or holds a NUL byte.
   (def- decode-token ((x str)) -> (? str)
-    (let ((d (if (fx>= (bytes-find-byte x 0 0) 0) nil (pct-decode-from x 0 nil))))
-      (cond ((null d) nil) ((fx= (len d) 0) nil) (t d))))
+    (cond
+      ((or (fx= (len x) 0) (fx>= (bytes-find-byte x 0 0) 0)) nil)
+      ((fx< (bytes-find-byte x 0 37) 0) x)
+      (t (pct-decode-from x 0 nil))))
 
   ;; Strict argument count check, so a malformed request never runs half-parsed.
   (def- want-args ((args (list str)) (n i64) (verb str)) -> Res
@@ -627,10 +653,9 @@
 
   ;; Resolves the file id in args[0].
   (def- file-arg ((ss StSession) (args (list str))) -> Res
-    (let ((r (rt/arg-u64 args 0 "file id")))
-      (if (and (eq (car r) 'ok) (has (stsession-files ss) (cdr r)))
-        (rt/ok-val (get (stsession-files ss) (cdr r)))
-        (bad "stale or unknown safetensors file id"))))
+    (let* ((r (rt/arg-u64 args 0 "file id"))
+           (f (if (eq (car r) 'ok) (map-get-or (stsession-files ss) (cdr r) nil) nil)))
+      (if (null f) (bad "stale or unknown safetensors file id") (rt/ok-val f))))
 
   ;; Resolves the writer id in args[0] to (id . writer).
   (def- writer-arg ((ss StSession) (args (list str))) -> Res
@@ -645,9 +670,8 @@
            (name (if by-pos nil (decode-token tok)))
            (i (cond
                 (by-pos (uint-span tok 1 n 0))
-                ((null name) (if (and (fx= n 0) (has (stfile-by-name f) "")) (get (stfile-by-name f) "") -1))
-                ((has (stfile-by-name f) name) (get (stfile-by-name f) name))
-                (t -1))))
+                ((null name) (if (fx= n 0) (map-get-or (stfile-by-name f) "" -1) -1))
+                (t (map-get-or (stfile-by-name f) name -1)))))
       (if (or (fx< i 0) (fx>= i (len (stfile-tensors f))))
         (rt/err-val "ERR_NOT_FOUND" "tensor not found")
         (rt/ok-val i))))
@@ -702,11 +726,12 @@
   ;; Picks one contiguous read, one read per row, or windowed reads that skip the unused columns in memory.
   (def- read-slice! ((fd i64) (dst i64) (off i64) (stride i64) (cb i64) (n i64)) -> bool !ffi
     (cond
-      ((fx= stride cb) (pread-exact! fd dst off (fx* n cb)))
+      ((or (fx= n 1) (fx= stride cb)) (pread-exact! fd dst off (fx* n cb)))
       ((or (fx> stride (CHUNK)) (and (fx>= stride 65536) (fx> (fx/ stride cb) 8)))
        (read-sparse-rows! fd dst off stride cb n))
       (t
-       (let* ((per (cu/imin n (fx/ (CHUNK) stride))) (win (c-malloc (fx* per stride))))
+       (let* ((cap (if (fx> (fx/ stride cb) 8) 262144 (CHUNK)))
+              (per (cu/imin n (cu/imax 1 (fx/ cap stride)))) (win (c-malloc (fx* per stride))))
          (if (= win 0)
            (read-sparse-rows! fd dst off stride cb n)
            (let ((ok (read-rows! fd dst off stride cb n win per)))
@@ -811,13 +836,22 @@
            (pad (fxand (fx- 0 (strbuf-len b1)) 7)))
       (strbuf-to-str (strbuf-push-str! b1 (sub "       " 0 pad)))))
 
-  ;; Streams payloads after the header and returns the final file size, or -1.
-  (def- write-payloads! ((fd i64) (es (list StOut)) (off i64)) -> i64 !ffi
-    (cond
-      ((null es) off)
-      ((pwrite-exact! fd (stout-ptr (car es)) off (stout-nbytes (car es)))
-       (write-payloads! fd (cdr es) (fx+ off (stout-nbytes (car es)))))
-      (t -1)))
+  ;; Coalesce small adjacent payloads in the old header buffer. Large and lone writes stay direct.
+  (def- write-payloads! ((fd i64) (es (list StOut)) (off i64) (buf i64) (cap i64) (used i64)) -> i64 !ffi
+    (if (null es)
+      (if (pwrite-exact! fd buf off used) (fx+ off used) -1)
+      (let* ((e (car es)) (n (stout-nbytes e)))
+        (cond
+          ((fx= n 0) (write-payloads! fd (cdr es) off buf cap used))
+          ((and (fx= used 0) (or (fx> n cap) (null (cdr es))))
+           (if (pwrite-exact! fd (stout-ptr e) off n)
+             (write-payloads! fd (cdr es) (fx+ off n) buf cap 0) -1))
+          ((fx> n (fx- cap used))
+           (if (pwrite-exact! fd buf off used)
+             (write-payloads! fd es (fx+ off used) buf cap 0) -1))
+          (t
+           (rt/rt-memcpy (fx+ buf used) (stout-ptr e) n)
+           (write-payloads! fd (cdr es) off buf cap (fx+ used n)))))))
 
   ;; Writes the length-prefixed header and payloads. Returns the file size, or -1.
   (def- write-image! ((fd i64) (h str) (es (list StOut))) -> i64 !ffi
@@ -827,9 +861,10 @@
         (progn
           (ffi-write-i64 p 0 (len h))
           (ffi-write-bytes (ffi-ptr-add p 8) (len h) h)
-          (let ((ok (pwrite-exact! fd p 0 n)))
+          (let ((end (if (pwrite-exact! fd p 0 n)
+                       (write-payloads! fd es n p (cu/imin n 65536) 0) -1)))
             (c-free p)
-            (if ok (write-payloads! fd es n) -1))))))
+            end)))))
 
   ;; Save resolved entries through the common atomic writer and return the file size.
   (def- save-file! ((path str) (es (list StOut))) -> Res !ffi
