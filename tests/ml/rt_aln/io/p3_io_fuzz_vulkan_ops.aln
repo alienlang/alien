@@ -1,0 +1,406 @@
+;;; Model-based fuzzing of the Vulkan slot table and structure-aware fuzzing of its 15-kernel dispatch planner.
+(module p3_io_fuzz_vulkan_ops
+  (import p3_io_fuzz_kit :as k)
+  (export vulkan-ops-fuzz)
+
+  ;; ---- Slot table ----
+
+  ;; Native slot table (4096 slots of 64 bytes), occupancy bitmap and counters, with the five export addresses.
+  (struct Table (slots int) (bmp int) (meta int) (fns (list int)))
+
+  ;; Expected state: live handles by slot, last generation by slot, and allocated bytes by slot.
+  (struct Model (live (map i64 i64)) (gens (map i64 i64)) (bytes (map i64 i64)) (total i64))
+
+  ;; Lowest free slot, or -1 for a full table, -2 for a full bitmap and -5 for a lost device.
+  (def- find! ((tb Table) (limit i64)) -> int !ffi
+    (call-c-fn (c-fn (c-ptr i64 c-ptr i64 i64) -> i64) (car (table-fns tb)) (table-bmp tb) 528 (table-meta tb) 160 limit))
+
+  ;; Publishes slot idx, whose buffer and sizes the adapter has already stored.
+  (def- commit! ((tb Table) (idx i64)) -> int !ffi
+    (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) (nth 1 (table-fns tb)) (table-slots tb) 262144 (table-bmp tb) 528
+               (table-meta tb) 160 idx))
+
+  ;; Releases a handle.
+  (def- free! ((tb Table) (h int)) -> int !ffi
+    (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) (nth 2 (table-fns tb)) (table-slots tb) 262144 (table-bmp tb) 528
+               (table-meta tb) 160 h))
+
+  ;; Takes the lowest occupied slot at teardown.
+  (def- pop! ((tb Table)) -> int !ffi (call-c-fn (c-fn (c-ptr i64) -> i64) (nth 3 (table-fns tb)) (table-bmp tb) 528))
+
+  ;; Validates a transfer of n bytes.
+  (def- xfer! ((tb Table) (h int) (n int) (ptr i64)) -> int !ffi
+    (call-c-fn (c-fn (c-ptr i64 i64 i64 i64) -> i64) (nth 4 (table-fns tb)) (table-slots tb) 262144 h n ptr))
+
+  ;; Active handles and live bytes from the counters.
+  (def- counters ((tb Table)) -> (list int) !ffi (list (ffi-read-i64 (table-meta tb) 128) (ffi-read-i64 (table-meta tb) 136)))
+
+  ;; Stores buffer, logical and allocated size like the adapter does, then commits slot idx.
+  (def- open-slot! ((tb Table) (m Model) (idx i64) (size i64)) -> Model !ffi
+    (let* ((off (fx* idx 64)) (alloc (fx+ size 13)) (gen (fx+ 1 (map-get-or (model-gens m) idx 0))) (h (fx+ (fx* gen 4096) idx)))
+      (ffi-write-i64 (table-slots tb) off (fx+ idx 1))
+      (ffi-write-i64 (table-slots tb) (fx+ off 16) size)
+      (ffi-write-i64 (table-slots tb) (fx+ off 24) alloc)
+      (k/same (cat "vulkan commit slot " (str idx)) h (commit! tb idx))
+      (make-model (put (model-live m) idx h) (put (model-gens m) idx gen) (put (model-bytes m) idx alloc)
+                  (fx+ (model-total m) alloc))))
+
+  ;; Frees slot idx, then clears it like the adapter does.
+  (def- close-slot! ((tb Table) (m Model) (idx i64)) -> Model !ffi
+    (k/same (cat "vulkan free slot " (str idx)) idx (free! tb (get (model-live m) idx)))
+    (ffi-write-i64 (table-slots tb) (fx+ (fx* idx 64) 40) 0)
+    (make-model (del (model-live m) idx) (model-gens m) (del (model-bytes m) idx)
+                (fx- (model-total m) (get (model-bytes m) idx))))
+
+  ;; Lowest slot from i on that the model does not hold.
+  (def- lowest-free ((live (map i64 i64)) (i i64)) -> i64 (if (has live i) (lowest-free live (fx+ i 1)) i))
+
+  ;; Transfer bounds of a live slot, a stale generation, a double free, and both counters.
+  (def- probe! ((tb Table) (m Model) (idx i64) (size i64)) -> i64 !ffi
+    (let ((h (get (model-live m) idx)))
+      (k/same (cat "vulkan transfer slot " (str idx)) (list idx -2 -2 4096 -6 -6 -6 (len (model-live m)) (model-total m))
+        (append (list (xfer! tb h size 1) (xfer! tb h (fx+ size 1) 1) (xfer! tb h size 0) (xfer! tb h 0 0)
+                      (xfer! tb (fx+ h 4096) size 1)
+                      (xfer! tb (fx+ h 1152921504606846975) size 1) (free! tb (fx+ h 4096))) (counters tb)))))
+
+  ;; Random opens and frees against the model. Half of the frees are followed by a double free.
+  (def- churn! ((tb Table) (m Model) (i i64) (n i64)) -> Model !ffi
+    (if (fx= i n) m
+      (let ((seed (k/case-seed 30 i)) (cnt (len (model-live m))))
+        (k/check (cat "vulkan bitmap step " (str i)) (equal (bitmap (model-live m) 0 nil 0 0) (ffi-read-str (table-bmp tb) 528)))
+        (if (or (fx< i 80) (fx= cnt 0) (fx< (k/rnd seed 1 100) 50))
+          (let* ((idx (lowest-free (model-live m) 0)) (size (fx+ 1 (k/rnd seed 2 1000000))))
+            (k/same (cat "vulkan find slot step " (str i)) idx (find! tb 0))
+            (let ((m1 (open-slot! tb m idx size))) (probe! tb m1 idx size) (churn! tb m1 (fx+ i 1) n)))
+          (let* ((idx (nth (k/rnd seed 3 cnt) (map-keys (model-live m)))) (h (get (model-live m) idx))
+                 (m1 (close-slot! tb m idx)))
+            (k/same (cat "vulkan double free step " (str i)) (list -6 (len (model-live m1)) (model-total m1))
+                    (cons (free! tb h) (counters tb)))
+            (churn! tb m1 (fx+ i 1) n))))))
+
+  ;; Bitmap image of the live slots: 64 occupancy words, then the summaries of full and of nonempty words.
+  (def- bitmap ((live (map i64 i64)) (w i64) (words (list int)) (full int) (nonempty int)) -> str
+    (if (fx= w 64) (k/le64 (append (reverse words) (list full nonempty)))
+      (let ((word (occupancy live (fx* 64 w) 0 0)) (bit (pow2 w 1)))
+        (bitmap live (fx+ w 1) (cons word words) (if (= word 18446744073709551615) (+ full bit) full)
+                (if (= word 0) nonempty (+ nonempty bit))))))
+
+  ;; Occupancy bits of 64 slots from base.
+  (def- occupancy ((live (map i64 i64)) (base i64) (b i64) (acc int)) -> int
+    (if (fx= b 64) acc (occupancy live base (fx+ b 1) (if (has live (fx+ base b)) (+ acc (pow2 b 1)) acc))))
+
+  ;; 2^n * acc.
+  (def- pow2 ((n i64) (acc int)) -> int (if (fx= n 0) acc (pow2 (fx- n 1) (* acc 2))))
+
+  ;; Every export refuses each table that is one byte short, and changes nothing.
+  (def- short-tables! ((tb Table) (h int)) -> i64 !ffi
+    (let ((find (car (table-fns tb))) (commit (nth 1 (table-fns tb))) (free (nth 2 (table-fns tb))) (s (table-slots tb))
+          (b (table-bmp tb)) (m (table-meta tb))
+          (before (ffi-read-str (table-bmp tb) 528)))
+      (k/same "vulkan short tables" (list -2 -2 0 0 0 -6 -6 -6 -1 -6 before)
+        (list (call-c-fn (c-fn (c-ptr i64 c-ptr i64 i64) -> i64) find b 527 m 160 0)
+              (call-c-fn (c-fn (c-ptr i64 c-ptr i64 i64) -> i64) find b 528 m 159 0)
+              (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) commit s 262143 b 528 m 160 5)
+              (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) commit s 262144 b 527 m 160 5)
+              (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) commit s 262144 b 528 m 159 5)
+              (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) free s 262143 b 528 m 160 h)
+              (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) free s 262144 b 527 m 160 h)
+              (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) free s 262144 b 528 m 159 h)
+              (call-c-fn (c-fn (c-ptr i64) -> i64) (nth 3 (table-fns tb)) b 527)
+              (call-c-fn (c-fn (c-ptr i64 i64 i64 i64) -> i64) (nth 4 (table-fns tb)) s 262143 h 1 1)
+              (ffi-read-str b 528)))))
+
+  ;; Validates handle 0 while slot 0 is live with generation 0.
+  (def- null-handle! ((tb Table)) -> int !ffi
+    (let* ((p (table-slots tb)) (saved (ffi-read-str p 64)))
+      (ffi-write-bytes p 64 (cat (k/le64 '(1 0 8 8 0)) (k/le32 '(1 0 0 0 0 0))))
+      (let ((rc (xfer! tb 0 1 1)))
+        (ffi-write-bytes p 64 saved)
+        rc)))
+
+  ;; Frees every live slot of the second bitmap word, which must also clear its nonempty bit.
+  (def- empty-word! ((tb Table) (m Model) (i i64)) -> Model !ffi
+    (cond ((fx= i 128) (k/check "vulkan bitmap of an emptied word"
+                                (equal (bitmap (model-live m) 0 nil 0 0) (ffi-read-str (table-bmp tb) 528))) m)
+          ((has (model-live m) i) (empty-word! tb (close-slot! tb m i) (fx+ i 1)))
+          (t (empty-word! tb m (fx+ i 1)))))
+
+  ;; Handles that match slot 9 in all but one respect: no buffer, a generation beyond 48 bits, and the null handle.
+  ;; Then a counter that went negative and a generation that wraps past zero.
+  (def- odd-handles! ((tb Table) (h int)) -> i64 !ffi
+    (let* ((p (+ (table-slots tb) 576)) (saved (ffi-read-str p 64)) (cnt (ffi-read-i64 (table-meta tb) 128)))
+      (ffi-write-i64 p 0 0)
+      (let ((no-buffer (xfer! tb h 1 1)) (null-handle (null-handle! tb)))
+        (ffi-write-i64 p 0 1)
+        (ffi-write-i64 p 32 281474976710656)
+        (let ((wide (xfer! tb 1152921504606846985 1 1)))
+          (ffi-write-i64 (table-meta tb) 128 -1)
+          (let ((negative (find! tb 100)))
+            (ffi-write-i64 (table-meta tb) 128 cnt)
+            (ffi-write-bytes p 64 saved)
+            (k/same "vulkan odd handles" '(-6 -6 -6 -1) (list no-buffer null-handle wide negative)))))))
+
+  ;; Opens every remaining slot in order.
+  (def- fill-table! ((tb Table) (m Model) (i i64)) -> Model !ffi
+    (cond ((fx= i 4096) m)
+          ((has (model-live m) i) (fill-table! tb m (fx+ i 1)))
+          (t (k/same (cat "vulkan fill slot " (str i)) i (find! tb 0)) (fill-table! tb (open-slot! tb m i 1) (fx+ i 1)))))
+
+  ;; Pops every slot in ascending order.
+  (def- drain! ((tb Table) (i i64)) -> i64 !ffi
+    (if (fx= i 4096) 1 (progn (k/same (cat "vulkan pop slot " (str i)) i (pop! tb)) (drain! tb (fx+ i 1)))))
+
+  ;; 8 random steps per round, then short tables, odd handles, both sides of the allocation cap, a full table, a
+  ;; retired slot, a lost device, teardown and generation wrap. Counts one check per step, slot and final condition.
+  (def- slot-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (let ((tb (make-table (ffi-alloc-buf 262144) (ffi-alloc-buf 528) (ffi-alloc-buf 160) ps)))
+      (ffi-memset (table-slots tb) 0 262144)
+      (ffi-memset (table-bmp tb) 0 528)
+      (ffi-memset (table-meta tb) 0 160)
+      (let* ((m (empty-word! tb (churn! tb (make-model (map) (map) (map) 0) 0 (fx* 8 n)) 64)) (cnt (len (model-live m))))
+        (short-tables! tb (get (model-live m) 9))
+        (odd-handles! tb (get (model-live m) 9))
+        (k/same "vulkan allocation cap" (list (lowest-free (model-live m) 0) -1)
+                (list (find! tb (fx+ cnt 2)) (find! tb (fx+ cnt 1))))
+        (let ((full (fill-table! tb m 0)))
+          (k/same "vulkan full table" (list -2 0 0 4096)
+                  (list (find! tb 0) (commit! tb 4096) (commit! tb -1) (car (counters tb))))
+          (ffi-write-i32 (table-meta tb) 156 1)
+          (k/same "vulkan retired slot" (list 4096 3 -6 4095 (model-total full))
+            (cons (free! tb (get (model-live full) 7))
+                  (cons (ffi-read-u32 (table-slots tb) 488) (cons (free! tb (get (model-live full) 7)) (counters tb)))))
+          (ffi-write-i32 (table-meta tb) 152 1)
+          (k/same "vulkan lost device" -5 (find! tb 0))
+          (drain! tb 0)
+          (k/same "vulkan empty table" (list -1 (k/repeat-byte 528 0)) (list (pop! tb) (ffi-read-str (table-bmp tb) 528)))
+          ;; The generation wraps from 2^48 - 1 to 1, and handles with generation 0 never exist.
+          (ffi-write-i64 (table-slots tb) 32 281474976710655)
+          (k/same "vulkan generation wrap" 4096 (commit! tb 0))
+          (ffi-free-buf (table-slots tb) 262144)
+          (ffi-free-buf (table-bmp tb) 528)
+          (ffi-free-buf (table-meta tb) 160)
+          (fx+ (fx* 8 n) (fx+ 8192 9))))))
+
+  ;; ---- Dispatch planner ----
+
+  ;; A valid request: arguments from byte 120, exact spans of its buffers, push constants and unclamped grid.
+  (struct Plan (args (list int)) (spans (list i64)) (push (list i64)) (gx i64) (gy i64))
+
+  ;; Rounds x up to whole groups of n.
+  (def- groups ((x i64) (n i64)) -> i64 (fx/ (fx+ x (fx- n 1)) n))
+
+  ;; Valid 3-D copy with padded source rows and packed destination rows. Strides of single axes are ignored.
+  (def- copy-plan ((seed i64)) -> Plan
+    (let* ((n0 (fx+ 1 (k/rnd seed 1 4))) (n1 (fx+ 1 (k/rnd seed 2 4))) (n2 (fx+ 1 (k/rnd seed 3 6))) (soff (k/rnd seed 4 9))
+           (doff (k/rnd seed 5 9))
+           (ss1 (fx+ n2 (k/rnd seed 6 3))) (ss0 (fx* n1 ss1)) (ds0 (fx* n1 n2))
+           (last (lambda ((off i64) (s0 i64) (s1 i64)) (fx+ off (fx+ (fx* (fx- n0 1) s0) (fx+ (fx* (fx- n1 1) s1) n2)))))
+           (if0 (lambda ((x i64)) (if (fx> n0 1) x 0))) (if1 (lambda ((x i64)) (if (fx> n1 1) x 0))))
+      (make-plan (list n0 n1 n2 soff ss0 ss1 doff ds0 n2) (list (fx* 4 (last soff ss0 ss1)) (fx* 4 (last doff ds0 n2)))
+                 (list n0 n1 n2 soff (if0 ss0) (if1 ss1) doff (if0 ds0) (if1 n2)) (groups (fx* n0 ds0) 64) 1)))
+
+  ;; Valid request for a kernel with small dims. Spans are the smallest ones it accepts.
+  (def- valid-plan ((kind i64) (seed i64)) -> Plan
+    (let* ((m (fx+ 1 (k/rnd seed 1 40))) (n (fx+ 1 (k/rnd seed 2 40))) (c (fx+ 1 (k/rnd seed 3 20)))
+           (g (fx* 2 (fx+ 1 (k/rnd seed 4 4))))
+           (fa (k/rnd seed 5 2)) (fb (k/rnd seed 6 2)) (bits (if (fx= (k/rnd seed 13 3) 0) 4294967295 (k/rnd seed 7 4294967296)))
+           (mn (fx* m n)) (kg (fx* g c)))
+      (case kind
+        ((0 1) (make-plan (list n) (list (fx* 4 n) (fx* 4 n) (fx* 4 n)) (list n) (groups n 64) 1))
+        ((2) (make-plan (list m n bits) (list (fx* 4 mn) (fx* 4 n) (fx* 4 mn)) (list m n bits 1) m 1))
+        ((3) (make-plan (list m n) (list (fx* 4 mn) (fx* 4 mn)) (list m n) m 1))
+        ((4) (make-plan (list m n g (fx* 5 fa)) (list (fx* 4 (fx* m g)) (fx* 2 (fx* n g)) (fx* 2 (fx* n g)) (fx* 4 (fx* m g)))
+                        (list m n g fa) (groups (fx* m (fx/ g 2)) 64) 1))
+        ((5) (make-plan (list m n c (fx* 3 fa) (fx- 0 fb)) (list (fx* 4 (fx* m c)) (fx* 4 (fx* c n)) (fx* 4 mn))
+                        (list m n c fa fb) (groups n 16) (groups m 16)))
+        ((6) (make-plan (list n c (fx* 9 fa)) (list (fx* 4 c) (fx* 4 (fx* n c)) (fx* 4 n)) (list n c fa) n 1))
+        ((7) (make-plan (list n c) (list (fx* 4 c) (fx* n c) (fx* 4 n) (fx* 4 n)) (list n c) n 1))
+        ((8) (let ((id (k/rnd seed 8 3)))
+               (make-plan (list m n c id) (list (fx* 4 (fx* c n)) (fx* m (if (fx= id 2) 8 4)) (fx* 4 mn)) (list m n c id)
+                          (groups mn 64) 1)))
+        ((9) (make-plan (list n kg g) (list (fx* 4 kg) (fx* n (fx/ kg 2)) (fx* 4 (fx* n c)) (fx* 4 n)) (list n kg g) n 1))
+        ((10) (let* ((h (fx* n g)) (rows (fx* 3 (fx* c h))) (sk (k/rnd seed 8 (fx+ m 1))) (kv (fx* 20 (fx* (fx* c n) m))))
+                (make-plan (list c h n 3 sk m 5 bits (fx* 2 fa)) (list (fx* 20 rows) kv kv (fx* 20 rows))
+                           (list rows h n g 3 sk m 5 bits fa) rows 1)))
+        ((11) (make-plan (list n) (list (fx* 4 n) (fx* 2 n)) (list n) (groups (groups n 2) 64) 1))
+        ((12) (make-plan (list n) (list (fx* 2 n) (fx* 4 n)) (list n) (groups (groups n 2) 64) 1))
+        ((13) (copy-plan seed))
+        (else (make-plan (list m n kg g) (list (fx* 4 (fx* m kg)) (fx* n (fx/ kg 2)) (fx* 4 (fx* n c)) (fx* 4 mn)) (list m n kg g)
+                         mn 1)))))
+
+  ;; Slot of buffer j, distinct for the four buffers of a round.
+  (def- slot-of ((seed i64) (j i64)) -> i64 (fx+ (fx* 1024 j) (k/rnd seed (fx+ 40 j) 1024)))
+
+  ;; Allocated bytes: whole 16-byte blocks.
+  (def- allocated ((span i64)) -> i64 (fx* 16 (groups span 16)))
+
+  ;; Stores a live slot for each span, with generation 9, and returns the handles.
+  (def- bind! ((slots int) (seed i64) (j i64) (spans (list i64))) -> (list int) !ffi
+    (if (null spans) nil
+      (let* ((idx (slot-of seed j)) (p (+ slots (fx* idx 64))))
+        (ffi-write-bytes p 64 (cat (k/le64 (list 1 0 (car spans) (allocated (car spans)) 9)) (k/le32 '(1 0 0 0 0 0))))
+        (cons (fx+ 36864 idx) (bind! slots seed (fx+ j 1) (cdr spans))))))
+
+  ;; Marks the slots of a round as free again.
+  (def- unbind! ((slots int) (seed i64) (j i64)) -> i64 !ffi
+    (if (fx= j 4) 0 (progn (ffi-memset (+ slots (fx* 64 (slot-of seed j))) 0 64) (unbind! slots seed (fx+ j 1)))))
+
+  ;; Request with handles, grid caps and arguments. Spans stay zero because the planner fills them from the slots.
+  (def- request ((kind int) (hs (list int)) (cap0 i64) (cap1 i64) (args (list int))) -> str
+    (k/patch-byte (k/patch-byte (k/patch-byte (k/repeat-byte 192 0) 0 (k/le64 (cons kind hs))) 104 (k/le64 (list cap0 cap1))) 120
+                  (k/le64 args)))
+
+  ;; Buffer indices packed 13 bits apart.
+  (def- packed ((seed i64) (j i64) (n i64)) -> i64
+    (if (fx= j n) 0 (fx+ (fxshl (slot-of seed j) (fx* 13 j)) (packed seed (fx+ j 1) n))))
+
+  ;; Plans a request over its slots and compares the status and the whole 56-byte output.
+  (def- plan! ((f int) (slots int) (label str) (rc i64) (req str) (nbufs i64) (out str)) -> i64 !ffi
+    (k/same (cat "vulkan plan " label) (list rc out)
+      (let ((r (k/native label (list req (k/fill 56)) (lambda ((bs (list int)))
+                 (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) f slots 262144 (car bs) 192 (nth 1 bs) 56 nbufs)))))
+        (list (car r) (nth 1 (cdr r))))))
+
+  ;; Output with these push words, grid and packed indices, zero elsewhere.
+  (def- answer ((push (list i64)) (gx i64) (gy i64) (pack i64)) -> str
+    (cat (k/put-words (k/repeat-byte 40 0) 0 push) (k/le32 (list gx gy)) (k/le64 (list pack))))
+
+  ;; Lowers the logical size of buffer j by one byte for one call.
+  (def- short-span! ((f int) (slots int) (label str) (seed i64) (j i64) (span i64) (req str) (nbufs i64) (out str)) -> i64 !ffi
+    (let ((p (+ slots (fx* 64 (slot-of seed j)))))
+      (ffi-write-i64 p 16 (fx- span 1))
+      (let ((n (plan! f slots (cat label "short span " (str j)) -2 req nbufs out)))
+        (ffi-write-i64 p 16 span)
+        n)))
+
+  ;; Each round takes one of the 15 kernels: exact push words, grid and indices, each span one byte short, each
+  ;; handle stale, zero and oversized first dims, an unknown kernel, a null descriptor and five buffers.
+  (def- plan-round! ((f int) (slots int) (i i64)) -> i64 !ffi
+    (let* ((seed (k/case-seed 31 i)) (kind (fxmod i 15)) (p (valid-plan kind seed)) (args (plan-args p)) (spans (plan-spans p))
+           (nb (length spans))
+           (hs (bind! slots seed 0 spans)) (cap0 (fx+ 1 (k/rnd seed 9 8))) (cap1 (fx+ 1 (k/rnd seed 10 2)))
+           (pack (packed seed 0 nb)) (nothing (answer nil 0 0 pack))
+           (label (cat (str i) " kernel " (str kind) " ")) (least (lambda ((a i64) (b i64)) (if (fx< a b) a b)))
+           (with-args (lambda ((xs (list int))) (request kind hs cap0 cap1 xs))) (good (with-args args))
+           (n (+ (plan! f slots (cat label "dispatch") 0 good nb
+                        (answer (plan-push p) (least cap0 (plan-gx p)) (least cap1 (plan-gy p)) pack))
+                 (k/rounds 0 nb 0 (lambda ((j i64)) (short-span! f slots label seed j (nth j spans) good nb nothing)))
+                 (k/rounds 0 nb 0 (lambda ((j i64))
+                   (plan! f slots (cat label "stale handle " (str j)) -6
+                          (k/patch-byte good (fx+ 8 (fx* 8 j)) (k/le64 (list (+ 4096 (nth j hs))))) nb (k/fill 56))))
+                 (plan! f slots (cat label "zero dim") 1 (with-args (cons 0 (cdr args))) nb nothing)
+                 (plan! f slots (cat label "oversized dim") -7 (with-args (cons 2147483648 (cdr args))) nb nothing)
+                 (plan! f slots (cat label "unknown kernel") -2
+                        (request (if (fx= (k/rnd seed 11 2) 0) (fx+ 15 kind) (fx- -1 kind)) hs cap0 cap1 args) nb nothing)
+                 (plan! f slots (cat label "null descriptor") -2 good (fx+ 65536 nb) (k/fill 56))
+                 (plan! f slots (cat label "five buffers") -2 good 5 (k/fill 56)))))
+      (unbind! slots seed 0)
+      n))
+
+  ;; Rules besides spans: (kernels, changed arguments, handles copied as (to . from), status). Element products are
+  ;; limited to 2^31 - 1. Logical sizes are unlimited here, so a rule cannot hide behind a span check.
+  (def- rules () -> (list any)
+    '(((2 3) ((1 . 0)) () 1) ((2 3) ((0 . 65536) (1 . 65536)) () -7) ((2) () ((2 . 1)) -2)
+      ((4) () ((3 . 1)) -2) ((4) () ((3 . 2)) -2) ((4) ((2 . 0)) () 1) ((4) ((1 . 0)) () -2) ((4) ((2 . 3)) () -2)
+      ((4) ((0 . 1) (1 . 65536) (2 . 131072)) () -7) ((4) ((0 . 65536) (1 . 1) (2 . 65536)) () -7)
+      ((5) () ((2 . 0)) -2) ((5) () ((2 . 1)) -2) ((5) ((1 . 0)) () 1) ((5) ((0 . 65536) (1 . 1) (2 . 65536)) () -7)
+      ((5) ((0 . 1) (1 . 65536) (2 . 65536)) () -7) ((5) ((0 . 65536) (1 . 65536) (2 . 1)) () -7)
+      ((5) ((0 . 4) (1 . 4) (2 . 4611686018427387904)) () -7) ((5) ((0 . -1) (1 . -1) (2 . -1)) () -7)
+      ((6) () ((2 . 0)) -2) ((6) () ((2 . 1)) -2) ((6 7) ((0 . 2147483648) (1 . 0)) () -7) ((6 7) ((0 . 65536) (1 . 65536)) () -7)
+      ((7 9 10 14) () ((3 . 0)) -2) ((7 9 10 14) () ((3 . 1)) -2) ((7 9 10 14) () ((3 . 2)) -2)
+      ((8) ((3 . 3)) () -2) ((8) ((1 . 0)) () 1) ((8) () ((2 . 0)) -2) ((8) () ((2 . 1)) -2)
+      ((8) ((0 . 65536) (1 . 65536) (2 . 0)) () -7)
+      ((8) ((0 . 1) (1 . 65536) (2 . 65536)) () -7) ((8) ((0 . 1073741824) (1 . 1) (2 . 1) (3 . 2)) () -7)
+      ((9) ((2 . 0)) () -2) ((9) ((1 . 9) (2 . 3)) () -2) ((9) ((1 . 7) (2 . 2)) () -2) ((9) ((1 . 0) (2 . -2)) () -2)
+      ((9) ((1 . -2) (2 . 2)) () -2)
+      ((9) ((0 . 2147483648) (1 . 0)) () -7) ((9) ((0 . 1) (1 . 2147483648) (2 . 2)) () -7)
+      ((9) ((0 . 65536) (1 . 131072) (2 . 131072)) () -7)
+      ((10) ((1 . 0)) () 1) ((10) ((3 . 0)) () 1) ((10) ((6 . 0)) () 1) ((10) ((2 . 0)) () -2) ((10) ((1 . 3) (2 . 2)) () -2)
+      ((10) ((4 . 9) (5 . 8)) () -2)
+      ((10) ((0 . 65536) (1 . 65536) (2 . 1)) () -7) ((10) ((0 . 2) (1 . 1) (2 . 1) (3 . 1073741824)) () -7)
+      ((10) ((0 . 2) (1 . 1) (2 . 1) (4 . 0) (5 . 1073741824)) () -7)
+      ((10) ((0 . 2) (1 . 1) (2 . 1) (3 . 1) (4 . 0) (5 . 0) (6 . 1073741824)) () -7)
+      ((10) ((0 . 1) (1 . 1) (2 . 1) (3 . 1) (4 . 1) (5 . 4) (6 . 536870912)) () -7) ((11 12 13) () ((1 . 0)) -2)
+      ((13) ((1 . 0)) () 1) ((13) ((2 . 0)) () 1) ((13) ((1 . 65536) (2 . 65536)) () -7)
+      ((13) ((0 . 2) (1 . 32768) (2 . 32768) (4 . 0) (5 . 0)) () -7) ((13) ((0 . 2) (4 . 2147483648)) () -7)
+      ((13) ((0 . 2) (7 . 2147483648)) () -7)
+      ((13) ((2 . 2) (3 . -1)) () -7) ((13) ((0 . 2) (2 . 2) (4 . -1)) () -7) ((13) ((1 . 2) (2 . 2) (5 . -1)) () -7)
+      ((13) ((0 . 1) (1 . 2) (2 . 4) (8 . 3)) () -2) ((13) ((0 . 2) (1 . 2) (2 . 4) (7 . 7) (8 . 4)) () -2)
+      ((13) ((0 . 1) (1 . 1) (2 . 2) (3 . 2147483647)) () -7) ((14) ((1 . 0)) () 1) ((14) ((3 . 0)) () -2)
+      ((14) ((2 . 9) (3 . 3)) () -2) ((14) ((2 . 7) (3 . 2)) () -2)
+      ((14) ((0 . 65536) (1 . 1) (2 . 65536) (3 . 2)) () -7) ((14) ((0 . 65536) (1 . 65536) (2 . 0)) () -7)
+      ((14) ((0 . 1) (1 . 65536) (2 . 131072) (3 . 131072)) () -7)))
+
+  ;; Handle list after copying handle from into place to.
+  (def- alias ((hs (list int)) (changes (list (pair i64 i64)))) -> (list int)
+    (if (null changes) hs (k/with hs 0 (list (cons (car (car changes)) (nth (cdr (car changes)) hs))))))
+
+  ;; Each rule for each of its kernels, next to the unchanged request that dispatches.
+  (def- rule-checks! ((f int) (slots int) (rows (list any)) (i i64) (acc i64)) -> i64 !ffi
+    (if (null rows) acc
+      (let* ((r (car rows)) (kinds (car r)) (seed (k/case-seed 33 i)) (kind (car kinds)) (p (valid-plan kind seed))
+             (nb (length (plan-spans p)))
+             (hs (bind! slots seed 0 (plan-spans p))) (pack (packed seed 0 nb))
+             (who (cat "rule " (str i) " kernel " (str kind) " "))
+             (copies (nth 2 r)) (moved (if (null copies) pack
+                                           (fx+ pack (fxshl (fx- (slot-of seed (cdr (car copies)))
+                                                                 (slot-of seed (car (car copies))))
+                                                                 (fx* 13 (car (car copies))))))))
+        (k/rounds 0 nb 0 (lambda ((j i64)) (ffi-write-i64 (+ slots (fx* 64 (slot-of seed j))) 16 -1) 0))
+        (let ((n (fx+ (plan! f slots (cat who "base") 0 (request kind hs 99999999 99 (plan-args p)) nb
+                             (answer (plan-push p) (plan-gx p) (plan-gy p) pack))
+                      (plan! f slots who (nth 3 r) (request kind (alias hs copies) 99999999 99 (k/with (plan-args p) 0 (nth 1 r)))
+                             nb (answer nil 0 0 moved)))))
+          (unbind! slots seed 0)
+          (rule-checks! f slots (if (null (cdr kinds)) (cdr rows) (cons (cons (cdr kinds) (cdr r)) (cdr rows))) (fx+ i 1)
+                        (fx+ acc n))))))
+
+  ;; RMSNorm without weights binds a dummy buffer and clears its flag. Half-float casts pack two values per word, so
+  ;; an odd count needs one more allocated half on the 16-bit side only. Matrix products with K = 0 still dispatch.
+  (def- special-checks! ((f int) (slots int)) -> i64 !ffi
+    (let* ((seed (k/case-seed 34 0)) (hs (bind! slots seed 0 '(60 28 60))) (args '(3 5 7)) (pack (packed seed 0 3))
+           (dummy (fx+ pack (fxshl (fx- 4096 (slot-of seed 1)) 13)))
+           (n (+ (plan! f slots "rmsnorm without weights" 0 (request 2 (k/with hs 0 '((1 . 0))) 9 9 args) 515
+                        (answer '(3 5 7 0) 3 1 dummy))
+                 (plan! f slots "null handle without a dummy" -6 (request 2 (k/with hs 0 '((1 . 0))) 9 9 args) 3 (k/fill 56))
+                 (plan! f slots "dummy for another buffer" -6 (request 2 (k/with hs 0 '((1 . 0))) 9 9 args) 259 (k/fill 56))
+                 (plan! f slots "gemm with K = 0" 0 (request 5 hs 9 9 '(3 5 0 1 1)) 3 (answer '(3 5 0 1 1) 1 1 pack))
+                 (plan! f slots "copy ignores strides of single axes" 0 (request 13 hs 9 9 '(1 1 4 0 -1 -1 0 -1 0)) 2
+                        (answer '(1 1 4) 1 1 (packed seed 0 2)))
+                 (cast! f slots seed 11 0 28 14 0 16) (cast! f slots seed 11 -2 28 14 32 14) (cast! f slots seed 12 0 14 28 16 0)
+                 (cast! f slots seed 12 -2 14 28 14 32))))
+      (unbind! slots seed 0)
+      n))
+
+  ;; Casts 7 values with stated logical and allocated sizes of both buffers.
+  (def- cast! ((f int) (slots int) (seed i64) (kind i64) (rc i64) (in i64) (out i64) (in-alloc i64) (out-alloc i64)) -> i64 !ffi
+    (let ((hs (bind! slots seed 0 (list in out))) (pack (packed seed 0 2)))
+      (ffi-write-i64 (+ slots (fx* 64 (slot-of seed 0))) 24 in-alloc)
+      (ffi-write-i64 (+ slots (fx* 64 (slot-of seed 1))) 24 out-alloc)
+      (plan! f slots (cat "cast allocation kernel " (str kind)) rc (request kind hs 9 9 '(7)) 2
+             (if (fx= rc 0) (answer '(7) 1 1 pack) (answer nil 0 0 pack)))))
+
+  ;; Slot table, request and output that are one byte short. The request is a no-op, which would give status 1.
+  (def- short-buffers! ((f int) (slots int)) -> i64 !ffi
+    (k/same "vulkan plan short buffers" '(1 -2 -2 -2)
+      (k/maps (lambda ((lens (list i64)))
+        (car (k/native "vulkan plan short buffers" (list (request 0 '(1 2 3) 9 9 '(0)) (k/fill 56)) (lambda ((bs (list int)))
+          (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) f slots (car lens) (car bs) (nth 1 lens) (nth 1 bs)
+                     (nth 2 lens) 0)))))
+        '((262144 192 56) (262143 192 56) (262144 191 56) (262144 192 55)))))
+
+  ;; Runs the planner rounds over one zeroed slot table.
+  (def- plan-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (let ((slots (ffi-alloc-buf 262144)) (f (car ps)))
+      (ffi-memset slots 0 262144)
+      (let ((total (k/rounds 0 n (+ (rule-checks! f slots (rules) 0 0) (special-checks! f slots) (short-buffers! f slots))
+                             (lambda ((i i64)) (plan-round! f slots i)))))
+        (ffi-free-buf slots 262144)
+        total)))
+
+  ;; Runs n rounds for the slot table and the planner and returns the exports with their check counts.
+  (def vulkan-ops-fuzz ((lib int) (n i64)) -> (list (pair (list str) i64)) !ffi
+    (let ((table '("vkops_slot_find" "vkops_slot_commit" "vkops_slot_free" "vkops_slot_pop" "vkops_validate_xfer"))
+          (plan '("vkops_prepare_op")))
+      (list (k/exercised table (slot-checks (k/addresses lib table) n))
+            (k/exercised plan (plan-checks (k/addresses lib plan) n))))))

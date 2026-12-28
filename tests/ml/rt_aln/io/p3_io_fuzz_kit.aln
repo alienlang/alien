@@ -1,0 +1,179 @@
+;;; Shared assertions and the seeded generator for the p3_io_fuzz_adapter suite.
+;;; Every refusal is compared with its exact code and text, so an unrelated earlier error never passes a case.
+(module p3_io_fuzz_kit
+  (import cpu.rt_iface :as rt)
+  (import str :as s)
+  (export check same must rejects rnd pick case-seed repeat-byte patch-byte flip pct total maps nums rounds noise
+          native le64 le32 fill put-words id-bytes addresses exercised nursery-check with)
+
+  ;; Fails at once. Labels carry the group, case index and mutation, which is enough to replay a case.
+  (def check ((label str) (ok bool)) -> i64
+    (if ok 1 (error (cat "P3_IO_FAILED: " label))))
+
+  ;; Exact comparison that shows both sides on a mismatch.
+  (def same ((label str) (want any) (got any)) -> i64
+    (if (equal want got) 1
+      (error (cat "P3_IO_FAILED: " label ": want " (format-sexp want) ", got " (format-sexp got)))))
+
+  ;; Unwraps a success from the runtime under test and keeps its diagnostic on failure.
+  (def must ((label str) (x (pair sym any))) -> any
+    (if (eq (car x) 'ok) (cdr x)
+      (error (cat "P3_IO_FAILED: " label ": " (rt/rterr-code (cdr x)) " " (rt/rterr-msg (cdr x))))))
+
+  ;; Requires one specific refusal: the code and the whole message must match.
+  (def rejects ((label str) (code str) (msg str) (x (pair sym any))) -> i64
+    (if (eq (car x) 'err)
+      (same label (cat code ": " msg) (cat (rt/rterr-code (cdr x)) ": " (rt/rterr-msg (cdr x))))
+      (error (cat "P3_IO_FAILED: " label ": accepted, want " code ": " msg))))
+
+  ;; One 32-bit mixing round. Products stay below 2^59, inside the fixnum range.
+  (def- mix ((x i64)) -> i64
+    (let ((y (fxand (fx* (fxxor x (fxshr x 15)) 48271793) 4294967295)))
+      (fxxor y (fxshr y 13))))
+
+  ;; Stateless uniform draw from [0, n): the salt separates independent draws within one case.
+  (def rnd ((seed i64) (salt i64) (n i64)) -> i64
+    (fxmod (mix (mix (fxand (fx+ (fx* seed 1664525) (fx+ (fx* salt 7368787) 1013904223)) 4294967295))) n))
+
+  ;; Seed of case i in a group. The whole suite derives from the one seed 2684.
+  (def case-seed ((group i64) (i i64)) -> i64 (fx+ (fx* 2684 65536) (fx+ (fx* group 4096) i)))
+
+  ;; Draws one element of a nonempty list.
+  (def pick ((seed i64) (salt i64) (xs (list str))) -> str (nth (rnd seed salt (length xs)) xs))
+
+  ;; n copies of one byte.
+  (def repeat-byte ((n i64) (b i64)) -> str (bytes-from-tvec (u8-vec-make n b) 0 n))
+
+  ;; Overwrites the bytes at pos.
+  (def patch-byte ((x str) (pos i64) (new str)) -> str
+    (cat (sub x 0 pos) new (sub x (fx+ pos (len new)) (len x))))
+
+  ;; Inverts one bit.
+  (def flip ((x str) (pos i64) (bit i64)) -> str
+    (patch-byte x pos (bytes-byte (fxxor (byte x pos) (fxshl 1 bit)))))
+
+  ;; True for the bytes that diagnostics leave unescaped: [A-Za-z0-9._/-].
+  (def- plain? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 45) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
+
+  ;; Expected percent-encoding of a name in a diagnostic, written independently of the module under test.
+  (def pct ((x str)) -> str
+    (let ((hex "0123456789ABCDEF"))
+      (string-join (map-bytes x 0 (lambda ((b i64))
+        (if (plain? b) (bytes-byte b)
+          (cat "%" (sub hex (fxshr b 4) (fx+ (fxshr b 4) 1)) (sub hex (fxand b 15) (fx+ (fxand b 15) 1)))))) "")))
+
+  ;; Maps f over a list in order.
+  (def (maps a b !e) ((f (fn (a) b !e)) (xs (list a))) -> (list b) !e
+    (if (null xs) nil (let ((y (f (car xs)))) (cons y (maps f (cdr xs))))))
+
+  ;; Sums the checks of cases i to n-1.
+  (def (rounds !e) ((i i64) (n i64) (acc i64) (f (fn (i64) i64 !e))) -> i64 !e
+    (if (fx= i n) acc (rounds (fx+ i 1) n (fx+ acc (f i)) f)))
+
+  ;; n random bytes, all 256 values possible.
+  (def noise ((seed i64) (salt i64) (n i64)) -> str
+    (if (fx<= n 0) "" (bytes-concat (noise-bytes seed salt n nil))))
+
+  ;; Collects single random bytes for noise.
+  (def- noise-bytes ((seed i64) (salt i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx= n 0) acc (noise-bytes seed (fx+ salt 1) (fx- n 1) (cons (bytes-byte (rnd seed salt 256)) acc))))
+
+  ;; Decimal text of each integer.
+  (def nums ((xs (list i64))) -> (list str) (maps (lambda ((x i64)) (str x)) xs))
+
+  ;; Applies f to every byte in order.
+  (def- map-bytes ((x str) (i i64) (f (fn (i64) str))) -> (list str)
+    (if (fx= i (len x)) nil (cons (f (byte x i)) (map-bytes x (fx+ i 1) f))))
+
+  ;; Adds the per-row check counts.
+  (def total ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (total (cdr xs) (fx+ acc (car xs)))))
+
+  ;; ---- GC witness ----
+
+  ;; Value of the lowercase hex digits from i up to the first other byte.
+  (def- hex-at ((x str) (i i64) (acc i64)) -> i64
+    (let ((b (if (fx< i (len x)) (byte x i) 0)))
+      (cond ((and (fx>= b 48) (fx<= b 57)) (hex-at x (fx+ i 1) (fx+ (fx* acc 16) (fx- b 48))))
+            ((and (fx>= b 97) (fx<= b 102)) (hex-at x (fx+ i 1) (fx+ (fx* acc 16) (fx- b 87))))
+            (t acc))))
+
+  ;; Largest private writable mapping without a file or a name.
+  (def- largest-anonymous ((lines (list str)) (best i64)) -> i64
+    (if (null lines) best
+      (let* ((f (s/split-ws (car lines))) (anonymous (and (fx= (length f) 5) (equal (nth 1 f) "rw-p") (equal (nth 4 f) "0"))))
+        (largest-anonymous (cdr lines)
+          (if anonymous
+            (let ((size (fx- (hex-at (car f) (fx+ 1 (s/index-of (car f) "-")) 0) (hex-at (car f) 0 0))))
+              (if (fx> size best) size best))
+            best)))))
+
+  ;; The nursery is mapped at startup, so its size shows there. The default 4 MiB nursery and the 64 KiB one of
+  ;; --gc-size 65536 must match the mode the runner asked for. A flag given to the program instead of the compiler fails.
+  (def nursery-check ((mode str)) -> i64 !fs-ro
+    (let ((size (largest-anonymous (s/split-lines (read-file "/proc/self/maps")) 0)))
+      (check (cat "nursery of mode " mode ": largest anonymous mapping is " (str size) " bytes")
+               (if (equal mode "gc64k") (and (fx>= size 65536) (fx< size 2097152)) (fx>= size 4194304)))))
+
+  ;; ---- Native calls ----
+
+  (extern-c dl-sym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+
+  ;; Addresses of the named exports. A missing one fails the suite.
+  (def addresses ((lib int) (names (list str))) -> (list int) !ffi
+    (maps (lambda ((name str)) (let ((p (dl-sym lib name))) (check (cat "missing export " name) (not (= p 0))) p)) names))
+
+  ;; (names . checks) for one group of exports, which must have run at least one check.
+  (def exercised ((names (list str)) (checks i64)) -> (pair (list str) i64)
+    (check (cat "no checks for " (string-join names " ")) (fx> checks 0))
+    (cons names checks))
+
+  ;; n bytes of the pattern that marks memory a callee must not write.
+  (def fill ((n i64)) -> str (repeat-byte n 165))
+
+  ;; Little-endian u64 words. Negative values keep their two's complement pattern.
+  (def le64 ((xs (list int))) -> str
+    (bytes-concat (maps (lambda ((x int)) (bytes-u64 (if (< x 0) (+ x 18446744073709551616) x))) xs)))
+
+  ;; Copies xs with the given (index . value) replacements.
+  (def with ((xs (list int)) (i i64) (changes (list (pair i64 int)))) -> (list int)
+    (if (null xs) nil
+      (let ((v (find-change changes i)))
+        (cons (if (null v) (car xs) (cdr v)) (with (cdr xs) (fx+ i 1) changes)))))
+
+  ;; Replacement for index i, if any.
+  (def- find-change ((changes (list (pair i64 int))) (i i64)) -> (? (pair i64 int))
+    (cond ((null changes) nil) ((fx= (car (car changes)) i) (car changes)) (t (find-change (cdr changes) i))))
+
+  ;; Little-endian u32 words.
+  (def le32 ((xs (list i64))) -> str (bytes-concat (maps (lambda ((x i64)) (bytes-u32 x)) xs)))
+
+  ;; n random ids below vocab in the layout of kind.
+  (def id-bytes ((seed i64) (j i64) (n i64) (vocab i64) (kind i64)) -> str
+    (if (fx= j n) ""
+      (let ((x (rnd seed (fx+ 100 j) vocab)))
+        (cat (if (fx= kind 2) (le64 (list x)) (le32 (list x))) (id-bytes seed (fx+ j 1) n vocab kind)))))
+
+  ;; Overwrites u32 words from byte pos.
+  (def put-words ((x str) (pos i64) (xs (list i64))) -> str (patch-byte x pos (le32 xs)))
+
+  ;; Copies each image into its own buffer, followed by 16 canary bytes.
+  (def- load-all! ((xs (list str))) -> (list int) !ffi
+    (if (null xs) nil
+      (let* ((n (len (car xs))) (p (ffi-alloc-buf (fx+ n 16))))
+        (ffi-write-bytes p (fx+ n 16) (cat (car xs) (fill 16)))
+        (cons p (load-all! (cdr xs))))))
+
+  ;; Reads the images back, checks their canaries and frees them.
+  (def- unload-all! ((label str) (ps (list int)) (xs (list str))) -> (list str) !ffi
+    (if (null xs) nil
+      (let* ((n (len (car xs))) (p (car ps)) (all (ffi-read-str p (fx+ n 16))))
+        (check (cat label ": write past the end of a buffer") (equal (sub all n (fx+ n 16)) (fill 16)))
+        (ffi-free-buf p (fx+ n 16))
+        (cons (sub all 0 n) (unload-all! label (cdr ps) (cdr xs))))))
+
+  ;; Calls f with native copies of the images. Returns its result and every image afterwards.
+  (def native ((label str) (xs (list str)) (f (fn ((list int)) int !ffi))) -> (pair int (list str)) !ffi
+    (let* ((ps (load-all! xs)) (rc (f ps)))
+      (cons rc (unload-all! label ps xs)))))

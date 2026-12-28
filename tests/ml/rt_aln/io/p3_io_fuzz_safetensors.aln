@@ -1,0 +1,436 @@
+;;; Structure-aware Safetensors fuzzing: headers, shard indexes and framed files.
+;;; Each case first builds a valid document and checks its full decoding, then breaks exactly one rule and
+;;; checks the exact refusal. Schema and layout mutants must stay strict JSON, which proves that they get
+;;; past the JSON validator and reach the rule they break.
+(module p3_io_fuzz_safetensors
+  (import cpu.rt_iface :as rt)
+  (import io.safetensors :as st)
+  (import json_scan :as js)
+  (import p3_io_fuzz_kit :as k)
+  (import str :as s)
+  (export header-fuzz header-limits index-fuzz file-fuzz file-limits)
+
+  ;; A generated tensor: its JSON key text and the values the parser must decode.
+  (struct Row (key str) (name str) (dtype str) (dims (list i64)) (begin i64) (nbytes i64))
+
+  ;; A mutated document: header text, data section size, whether it is still strict JSON, and the refusal.
+  (struct Mutant (text str) (data-len i64) (json bool) (reason str))
+
+  ;; ---- Valid documents ----
+
+  ;; Every dtype of the format with its width.
+  (def- dtypes () -> (list (pair str i64))
+    '(("U8" . 1) ("F64" . 8) ("I64" . 8) ("U64" . 8) ("F32" . 4) ("I32" . 4) ("U32" . 4) ("F16" . 2) ("BF16" . 2)
+      ("I16" . 2) ("U16" . 2) ("I8" . 1) ("BOOL" . 1) ("F8_E4M3" . 1) ("F8_E5M2" . 1)))
+
+  ;; Key text and decoded name number j: plain, escaped, quoted, raw UTF-8 and a surrogate pair.
+  (def- key-form ((form i64) (j i64)) -> (pair str str)
+    (let ((n (str j)))
+      (case form
+        ((0) (cons (cat "layers." n ".w/x") (cat "layers." n ".w/x")))
+        ((1) (cons (cat "\\u0061_" n) (cat "a_" n)))
+        ((2) (cons (cat "q\\\"\\\\" n) (cat "q\"\\" n)))
+        ((3) (cons (cat (bytes-byte 195) (bytes-byte 169) " " n) (cat (bytes-byte 195) (bytes-byte 169) " " n)))
+        (else (cons (cat "\\ud83d\\ude00" n)
+                    (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) n))))))
+
+  ;; Random dims of rank up to 8. About one dim in ten is zero.
+  (def- gen-dims ((seed i64) (salt i64) (rank i64)) -> (list i64)
+    (if (fx= rank 0) nil
+      (cons (nth (k/rnd seed salt 10) '(0 1 1 1 2 2 2 3 3 4)) (gen-dims seed (fx+ salt 1) (fx- rank 1)))))
+
+  ;; Product of small dims.
+  (def- product ((dims (list i64)) (acc i64)) -> i64
+    (if (null dims) acc (product (cdr dims) (fx* acc (car dims)))))
+
+  ;; Contiguous tensors from byte off. Tensor 0 is the anchor, which always owns at least four bytes.
+  (def- gen-rows ((seed i64) (j i64) (n i64) (off i64)) -> (list Row)
+    (if (fx= j n) nil
+      (let* ((salt (fx* 32 (fx+ j 1))) (dt (nth (k/rnd seed salt 15) (dtypes)))
+             (dims (if (fx= j 0) '(2 2) (gen-dims seed (fx+ salt 8) (k/rnd seed (fx+ salt 1) 9))))
+             (key (key-form (k/rnd seed (fx+ salt 2) 5) j)) (nb (fx* (cdr dt) (product dims 1))))
+        (cons (make-row (car key) (cdr key) (car dt) dims off nb) (gen-rows seed (fx+ j 1) n (fx+ off nb))))))
+
+  ;; End of the data section, which is where the last tensor ends.
+  (def- data-end ((rows (list Row)) (acc i64)) -> i64
+    (if (null rows) acc (data-end (cdr rows) (fx+ (row-begin (car rows)) (row-nbytes (car rows))))))
+
+  ;; Header order is independent of extent order: ascending, descending or rotated.
+  (def- reorder ((seed i64) (rows (list Row))) -> (list Row)
+    (case (k/rnd seed 3 3)
+      ((0) rows)
+      ((1) (reverse rows))
+      (else (append (cdr rows) (list (car rows))))))
+
+  ;; JSON array text.
+  (def- ints ((xs (list i64))) -> str (cat "[" (string-join (k/nums xs) ",") "]"))
+
+  ;; Quoted JSON string from text that needs no escaping.
+  (def- q ((x str)) -> str (cat "\"" x "\""))
+
+  ;; One tensor member with its three fields in a random order and optional extra text at the end.
+  (def- member ((seed i64) (key str) (dt str) (shape str) (offs str) (extra str)) -> str
+    (let ((d (cat "\"dtype\": " dt)) (s (cat "\"shape\":" shape)) (o (cat "\"data_offsets\" :" offs)))
+      (cat (q key) ":{"
+           (string-join (case (k/rnd seed 5 3) ((0) (list d s o)) ((1) (list s o d)) (else (list o d s))) ",")
+           extra "}")))
+
+  ;; Offsets of a generated tensor.
+  (def- extent ((r Row)) -> str (ints (list (row-begin r) (fx+ (row-begin r) (row-nbytes r)))))
+
+  ;; The unmodified member of a generated tensor.
+  (def- row-json ((seed i64) (r Row)) -> str
+    (member seed (row-key r) (q (row-dtype r)) (ints (row-dims r)) (extent r) ""))
+
+  ;; Joins members with random whitespace. The text starts with '{' and has no trailing padding.
+  (def- document ((seed i64) (members (list str))) -> str
+    (let ((w (k/pick seed 6 '("" " " "\n" "\t" "\r\n "))))
+      (cat "{" w (string-join members (cat w "," w)) w "}")))
+
+  ;; Tensor members without metadata.
+  (def- members-only ((seed i64) (rows (list Row))) -> (list str) (k/maps (lambda ((r Row)) (row-json seed r)) rows))
+
+  ;; The members of a valid header, with optional metadata first or last.
+  (def- members ((seed i64) (rows (list Row))) -> (list str)
+    (let ((ms (members-only seed rows)) (meta "\"__metadata__\":{\"format\":\"pt\",\"b\":\"}{][\"}"))
+      (case (k/rnd seed 7 3) ((0) ms) ((1) (cons meta ms)) (else (append ms (list meta))))))
+
+  ;; What the parser must return for the rows, in header order.
+  (def- decoded ((rows (list Row))) -> (list any)
+    (k/maps (lambda ((r Row)) (list (row-name r) (row-dtype r) (row-dims r) (product (row-dims r) 1)
+                                     (row-nbytes r) (row-begin r))) rows))
+
+  ;; Reads the same fields back through the exported accessors.
+  (def- fields ((ts (list st/StTensor))) -> (list any)
+    (k/maps (lambda ((x st/StTensor)) (list (st/sttensor-name x) (st/sttensor-dtype x) (st/sttensor-shape x)
+                                             (st/sttensor-numel x) (st/sttensor-nbytes x) (st/sttensor-begin x))) ts))
+
+  ;; ---- Header mutants ----
+
+  ;; Tokens that are valid JSON values but not unsigned integers, including the extreme floats.
+  (def- not-uints () -> (list str)
+    '("-1" "-0" "1.0" "4e0" "1e-45" "5e-324" "-1.7976931348623157e308" "\"4\"" "null" "true" "[4]" "{\"a\":1}"))
+
+  ;; Unsigned integers at and above 2^60, where the runtime's sizes end.
+  (def- too-big () -> (list str)
+    '("1152921504606846976" "9223372036854775808" "18446744073709551615" "18446744073709551616"
+      "340282366920938463463374607431768211456"))
+
+  ;; Replaces dim number i with a token.
+  (def- dims-with ((dims (list i64)) (i i64) (tok str)) -> str
+    (cat "[" (string-join (append (k/nums (take-list dims i)) (cons tok (k/nums (drop-list dims (fx+ i 1))))) ",") "]"))
+
+  ;; First n items.
+  (def- (take-list a) ((xs (list a)) (n i64)) -> (list a)
+    (if (or (fx= n 0) (null xs)) nil (cons (car xs) (take-list (cdr xs) (fx- n 1)))))
+
+  ;; Items after the first n.
+  (def- (drop-list a) ((xs (list a)) (n i64)) -> (list a)
+    (if (or (fx= n 0) (null xs)) xs (drop-list (cdr xs) (fx- n 1))))
+
+  ;; Breaks one field of tensor r and returns (member . refusal). d is the size of the data section.
+  (def- member-mutant ((kind i64) (seed i64) (r Row) (d i64)) -> (pair str str)
+    (let* ((dt (q (row-dtype r))) (sh (ints (row-dims r))) (of (extent r)) (b (row-begin r)) (nb (row-nbytes r))
+           (e (fx+ b nb)) (at-dim (k/rnd seed 9 (fx+ 1 (length (row-dims r)))))
+           (outside (cat "data_offsets outside the data section for tensor " (k/pct (row-name r))))
+           (needs-uint "expected an unsigned integer")
+           (put (lambda ((dt1 str) (sh1 str) (of1 str)) (member seed (row-key r) dt1 sh1 of1 ""))))
+      (case kind
+        ((0) (cons (put (q (k/pick seed 8 '("Q4" "f32" "F32 " "" "BF8" "U88" "F8_E4M4"))) sh of)
+                   (cat "unknown dtype for tensor " (k/pct (row-name r)))))
+        ((1) (cons (put (k/pick seed 8 '("8" "null" "[\"U8\"]" "{}" "1e-45")) sh of) "dtype must be a string"))
+        ((2) (cons (put dt (k/pick seed 8 '("4" "\"4\"" "null" "{\"0\":4}" "1e308")) of) "shape must be an array"))
+        ((3) (cons (put dt (dims-with (row-dims r) at-dim (k/pick seed 8 (not-uints))) of) needs-uint))
+        ((4) (cons (put dt (dims-with (row-dims r) at-dim (k/pick seed 8 (too-big))) of) "integer overflow"))
+        ((5) (cons (put dt (ints (append (row-dims r) (take-list '(1 1 1 1 1 1 1 1 1) (fx- 9 (length (row-dims r)))))) of)
+                   "rank exceeds 8"))
+        ((6) (cons (put dt (k/pick seed 8 '("[4294967296,4294967296]" "[1152921504606846975,2]" "[3,1073741824,1073741824]")) of)
+                   "shape product overflows"))
+        ((7) (cons (put (q (k/pick seed 8 '("F16" "F32" "F64")))
+                        (k/pick seed 10 '("[1152921504606846975]" "[2,288230376151711744]")) of)
+                   "tensor byte size overflows"))
+        ((8) (cons (put dt sh (k/pick seed 8 (list "[]" (ints (list b)) (ints (list b e e)))))
+                   "data_offsets needs exactly two integers"))
+        ((9) (cons (put dt sh (k/pick seed 8 '("0" "null" "\"0,4\"" "{}"))) "data_offsets must be an array"))
+        ((10) (cons (put dt sh (cat "[" (str b) "," (k/pick seed 8 (not-uints)) "]")) needs-uint))
+        ((11) (cons (put dt sh (cat "[" (str b) "," (k/pick seed 8 (too-big)) "]")) "integer overflow"))
+        ((12) (cons (put dt sh (ints (list (fx+ b 1) b))) outside))
+        ((13) (cons (put dt sh (ints (list b (fx+ d (fx+ 1 (k/rnd seed 8 9)))))) outside))
+        ((14) (cons (put dt sh (ints (list b (fx- e 1))))
+                    (cat "data_offsets span " (str (fx- nb 1)) " bytes, shape needs " (str nb))))
+        ((15) (cons (member seed (row-key r) dt sh of ",\"\\u0064type\":\"U8\"") "duplicate key in tensor entry: dtype"))
+        ((16) (cons (case (k/rnd seed 8 5)
+                      ((0) (member seed (row-key r) dt sh of ",\"x\":[1e-45]"))
+                      ((1) (cat (q (row-key r)) ":{\"dtype\":" dt ",\"shape\":" sh "}"))
+                      ;; Three members, one of them misnamed.
+                      ((2) (cat (q (row-key r)) ":{\"dtypes\":" dt ",\"shape\":" sh ",\"data_offsets\":" of "}"))
+                      ((3) (cat (q (row-key r)) ":{\"dtype\":" dt ",\"Shape\":" sh ",\"data_offsets\":" of "}"))
+                      (else (cat (q (row-key r)) ":{\"dtype\":" dt ",\"shape\":" sh ",\"offsets\":" of "}")))
+                    "tensor entry needs exactly dtype, shape and data_offsets"))
+        ((17) (cons (cat (q (row-key r)) ":" (k/pick seed 8 '("[]" "null" "7" "\"U8\""))) "tensor entry must be an object"))
+        ((18) (cons (member seed (k/pick seed 8
+                                         (list (cat "\\u0000" (row-key r)) (cat (row-key r) "\\u0000")
+                                               (cat (row-key r) "\\u0000x"))) dt sh of "")
+                    "tensor name is longer than 4096 bytes or holds U+0000"))
+        (else (cons (member seed (cat (k/repeat-byte (fx+ 4097 (k/rnd seed 8 64)) 110)) dt sh of "")
+                    "tensor name is longer than 4096 bytes or holds U+0000")))))
+
+  ;; Swaps the member of target for the given text.
+  (def- replace-row ((seed i64) (rows (list Row)) (target Row) (text str)) -> (list str)
+    (k/maps (lambda ((r Row)) (if (equal (row-key r) (row-key target)) text (row-json seed r))) rows))
+
+  ;; Breaks a rule of the whole header. a is the anchor and d the size of the data section.
+  (def- layout-mutant ((kind i64) (seed i64) (rows (list Row)) (a Row) (d i64)) -> Mutant
+    (let* ((ms (members seed rows)) (again (nth (k/rnd seed 8 (length rows)) rows))
+           (extra (lambda ((json str) (reason str)) (make-mutant (document seed (append ms (list json))) d t reason)))
+           (meta (lambda ((v str) (reason str))
+                   (make-mutant (document seed (cons (cat "\"__metadata__\":" v) (members-only seed rows))) d t reason))))
+      (case kind
+        ((20) (extra (row-json seed again) (cat "duplicate key in header: " (k/pct (row-name again)))))
+        ((21) (make-mutant (document seed ms) (fx+ d (fx+ 1 (k/rnd seed 8 4096))) t
+                           (cat "data_offsets leave a gap, overlap or unreferenced tail at byte " (str d))))
+        ((22) (extra (member seed "same extent" (q (row-dtype a)) "[2,2]" (extent a) "") "data_offsets overlap"))
+        ((23) (extra (member seed "nested" "\"U8\"" "[1]" (ints (list (fx+ (row-begin a) 1) (fx+ (row-begin a) 2))) "")
+                     "data_offsets overlap"))
+        ((24) (extra (member seed "empty" "\"F64\"" "[3,0]" (ints (list (fx+ (row-begin a) 1) (fx+ (row-begin a) 1))) "")
+                     "data_offsets of an empty tensor point inside another tensor"))
+        ((25) (meta (cat "{\"a\":\"1\",\"b\":" (k/pick seed 8 (not-strings)) "}") "__metadata__ values must be strings"))
+        ((26) (meta "{\"k\":\"1\",\"\\u006b\":\"2\"}" "duplicate key in __metadata__: k"))
+        (else (meta (k/pick seed 8 '("[]" "null" "\"x\"" "1e308")) "__metadata__ must be an object")))))
+
+  ;; JSON values that metadata must refuse.
+  (def- not-strings () -> (list str) '("1" "null" "[\"x\"]" "{\"x\":\"y\"}" "1e-45" "false"))
+
+  ;; Damages the JSON text itself. These must stop at the strict validator, or before it at the first byte.
+  (def- syntax-mutant ((kind i64) (seed i64) (rows (list Row)) (d i64)) -> Mutant
+    (let* ((h (document seed (members seed rows))) (strict "header is not one strict RFC 8259 JSON object")
+           (bad-key (lambda ((key str)) (document seed
+                                                  (append (members seed rows) (list (member seed key "\"U8\"" "[0]" (ints (list d d)) "")))))))
+      (case kind
+        ((28) (make-mutant (cat h (k/pick seed 8 (list "x" "{}" "," "]" "}" (bytes-byte 0) (bytes-byte 255)))) d nil strict))
+        ((29) (make-mutant (sub h 0 (fx+ 1 (k/rnd seed 8 (fx- (len h) 1)))) d nil strict))
+        ((30) (let ((lead (k/pick seed 8 (list " " "[" (bytes-byte 0) (bytes-byte 239)))))
+                (make-mutant (cat lead h) d (equal lead " ") "header must start with '{'")))
+        ((31) (make-mutant (bad-key (k/pick seed 8 (list (bytes-byte 255) (cat (bytes-byte 192) (bytes-byte 175))
+                (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)) (cat "a" (bytes-byte 0)) "a\tb" "\\ud800" "\\udc00x"
+                "\\x41" "\\u00g0")))
+              d nil strict))
+        ((32) (make-mutant (document seed (cons (cat "\"__metadata__\":{\"x\":" (nest 127) "}") (members-only seed rows))) d nil
+                           strict))
+        ((33) (make-mutant (document seed
+                                     (list (member seed "a" "\"U8\""
+                                                   (k/pick seed 8 '("[1e9999]" "[-1e309]" "[NaN]" "[Infinity]" "[01]" "[+1]"
+                                                                    "[.5]" "[1.]")) "[0,1]" ""))) d nil strict))
+        (else (make-mutant (document seed (cons (cat "\"__metadata__\":{\"x\":" (nest 126) "}") (members-only seed rows))) d t
+                           "__metadata__ values must be strings")))))
+
+  ;; n nested arrays. Two enclosing objects make 126 the deepest nesting that strict JSON accepts here.
+  (def- nest ((n i64)) -> str (cat (k/repeat-byte n 91) (k/repeat-byte n 93)))
+
+  ;; Builds mutation number kind. Rules about nonempty tensors use the anchor and the others any tensor.
+  (def- header-mutant ((kind i64) (seed i64) (rows (list Row)) (a Row) (d i64)) -> Mutant
+    (cond
+      ((fx< kind 20)
+       (let* ((r (if (or (fx= kind 12) (fx= kind 14)) a (nth (k/rnd seed 11 (length rows)) rows)))
+              (m (member-mutant kind seed r d)))
+         (make-mutant (document seed (replace-row seed rows r (car m))) d t (cdr m))))
+      ((fx< kind 28) (layout-mutant kind seed rows a d))
+      (t (syntax-mutant kind seed rows d))))
+
+  ;; Three checks per case: the valid header decodes exactly, the mutant has the intended JSON validity,
+  ;; and the mutant is refused for the intended reason. The 35 mutations take turns.
+  (def header-fuzz ((i i64) (n i64) (acc i64)) -> i64
+    (if (fx= i n) acc
+      (let* ((seed (k/case-seed 1 i)) (kind (fxmod i 35)) (label (cat "header " (str i) " mutation " (str kind)))
+             (base (gen-rows seed 0 (fx+ 1 (k/rnd seed 2 6)) 0)) (d (data-end base 0)) (rows (reorder seed base))
+             (pad (k/repeat-byte (k/rnd seed 4 9) 32)) (m (header-mutant kind seed rows (car base) d)))
+        (header-fuzz (fx+ i 1) n
+          (+ acc (k/same (cat label " base") (decoded rows)
+                   (fields (k/must (cat label " base") (st/parse-st-header (cat (document seed (members seed rows)) pad) d))))
+             (k/same (cat label " strict JSON") (mutant-json m) (js/json-valid-p (mutant-text m)))
+             (k/rejects label "ERR_INVALID_ARG" (mutant-reason m) (st/parse-st-header (mutant-text m) (mutant-data-len m))))))))
+
+  ;; The last accepted value on each side of a limit that the mutations cross.
+  (def header-limits () -> i64
+    (let ((one (lambda ((key str) (dt str) (shape str) (n i64)) (cat "{" (member 0 key (q dt) shape (ints (list 0 n)) "") "}"))))
+      (+ (k/same "name of 4096 bytes" 4096
+           (len (st/sttensor-name (car (k/must "name of 4096 bytes"
+                                               (st/parse-st-header (one (k/repeat-byte 4096 110) "U8" "[1]" 1) 1))))))
+         (k/same "rank 8" 8 (length (st/sttensor-shape
+                                      (car (k/must "rank 8" (st/parse-st-header (one "a" "U8" "[1,1,1,1,1,1,1,1]" 1) 1))))))
+         (k/same "largest size" 1152921504606846975
+           (st/sttensor-nbytes (car (k/must "largest size"
+                                            (st/parse-st-header (one "a" "U8" "[1152921504606846975]" 1152921504606846975)
+                                                                1152921504606846975)))))
+         (k/same "no tensors" nil (k/must "no tensors" (st/parse-st-header "{}" 0)))
+         (k/rejects "empty header" "ERR_INVALID_ARG" "header must start with '{'" (st/parse-st-header "" 0))
+         (k/rejects "1048577 tensors" "ERR_INVALID_ARG" "too many tensors"
+                    (st/parse-st-header (many-members 0 (strbuf-push-byte! (strbuf-new 12582912) 123)) 0)))))
+
+  ;; One member more than the limit of 1048576. The count is refused before any member is read.
+  (def- many-members ((i i64) (out !strbuf)) -> str
+    (if (fx= i 1048576) (strbuf-to-str (strbuf-push-str! out "\"z\":0}"))
+      (let* (((a !strbuf) (strbuf-push-byte! out 34)) ((b !strbuf) (strbuf-push-i64! a i))
+             ((c !strbuf) (strbuf-push-str! b "\":0,")))
+        (many-members (fx+ i 1) c))))
+
+  ;; ---- Shard indexes ----
+
+  ;; Tensor j maps to a random one of three shards.
+  (def- index-pairs ((seed i64) (j i64) (n i64)) -> (list (pair str str))
+    (if (fx= j n) nil
+      (cons (cons (cat "w" (str j)) (cat "m-" (str (k/rnd seed (fx+ 20 j) 3)) ".st")) (index-pairs seed (fx+ j 1) n))))
+
+  ;; Weight-map text of the pairs.
+  (def- index-members ((ps (list (pair str str)))) -> (list str)
+    (k/maps (lambda ((p (pair str str))) (cat (q (car p)) ":" (q (cdr p)))) ps))
+
+  ;; Position of x in xs, or the length of xs.
+  (def- position ((x str) (xs (list str)) (i i64)) -> i64
+    (if (or (null xs) (equal (car xs) x)) i (position x (cdr xs) (fx+ i 1))))
+
+  ;; Shard names by first use, and each tensor with its shard number.
+  (def- index-want ((ps (list (pair str str))) (names (list str)) (acc (list (pair str i64)))) ->
+    (pair (list str) (list (pair str i64)))
+    (if (null ps) (cons names (reverse acc))
+      (let* ((s (cdr (car ps))) (i (position s names 0)))
+        (index-want (cdr ps) (if (fx= i (length names)) (append names (list s)) names) (cons (cons (car (car ps)) i) acc)))))
+
+  ;; Shard-name tokens that are unsafe or not strings. Most of them are escapes from the index's directory.
+  (def- bad-shards () -> (list str)
+    (list "\"../m.st\"" "\"a/m.st\"" "\"a\\\\m.st\"" "\"\"" "\".\"" "\"\\u002e\\u002e\"" "\"m\\u0000.st\"" "\"\\u0000\"" "4"
+          "null" "[\"m.st\"]"
+          (q (k/repeat-byte 256 109))))
+
+  ;; Distinct shard names from j down to 1.
+  (def- many-shards ((j i64)) -> (list str)
+    (if (fx= j 0) nil (cons (cat "\"t" (str j) "\":\"m-" (str j) ".st\"") (many-shards (fx- j 1)))))
+
+  ;; Breaks one index rule and returns (document . refusal).
+  (def- index-mutant ((kind i64) (seed i64) (ms (list str)) (good str)) -> (pair str str)
+    (let ((wm (cat "\"weight_map\":{" (string-join ms ",") "}")) (strict "index is not strict RFC 8259 JSON"))
+      (case kind
+        ((0 1) (cons (cat "{\"weight_map\":{" (string-join (append ms (list (cat "\"bad\":" (k/pick seed 8 (bad-shards))))) ",")
+                          "}}")
+                     "unsafe or invalid shard filename in weight_map"))
+        ((2) (cons "{\"metadata\":{\"weight_map\":{\"a\":\"m.st\"}}}" "index JSON must contain a weight_map"))
+        ((3) (cons (cat "{" wm ",\"" (k/pick seed 8 '("other" "Metadata" "weight_map2")) "\":1}")
+                   "unknown top-level key in index JSON"))
+        ((4) (cons (cat "{\"weight_map\":{" (string-join (append ms (list "\"\\u00770\":\"m.st\"")) ",") "}}")
+                   "duplicate key in weight_map: w0"))
+        ((5) (cons (cat "{" wm "," wm "}") "duplicate key in index JSON: weight_map"))
+        ((6) (cons "{\"weight_map\":{ }}" "weight_map is empty"))
+        ((7) (cons (cat "{\"weight_map\":" (k/pick seed 8 '("[]" "null" "1e-45" "\"m.st\"")) "}") "weight_map must be an object"))
+        ((8) (cons (cat "[" good "]") "index JSON must be an object"))
+        ((9) (cons (cat good (k/pick seed 8 (list "x" "{}" (bytes-byte 0) "]"))) strict))
+        ((10) (cons (sub good 0 (k/rnd seed 8 (len good))) strict))
+        (else (cons (cat "{\"weight_map\":{" (string-join (many-shards 257) ",") "}}") "too many shards in weight_map")))))
+
+  ;; Two checks per case: exact shard numbering of the valid index, then the exact refusal of its mutant.
+  (def index-fuzz ((i i64) (n i64) (acc i64)) -> i64
+    (if (fx= i n) acc
+      (let* ((seed (k/case-seed 2 i)) (ps (index-pairs seed 0 (fx+ 1 (k/rnd seed 1 8)))) (ms (index-members ps))
+             (label (cat "index " (str i) " mutation " (str (fxmod i 12))))
+             (good (cat (k/pick seed 2 '("{" "{\"metadata\":{\"total_size\":1e300,\"x\":[null]},")) "\"weight_map\":{"
+                        (string-join ms " , ") "}}"))
+             (m (index-mutant (fxmod i 12) seed ms good)))
+        (index-fuzz (fx+ i 1) n
+          (+ acc (k/same (cat label " base") (index-want ps nil nil) (k/must (cat label " base") (st/parse-st-index good)))
+             (k/rejects label "ERR_INVALID_ARG" (cdr m) (st/parse-st-index (car m))))))))
+
+  ;; ---- Framed files ----
+
+  ;; Data bytes that are never JSON whitespace.
+  (def- payload ((seed i64) (n i64)) -> str
+    (cat (sub (bytes-u64 (fx+ 1099511627776 seed)) 0 1) (k/repeat-byte (fx- n 1) (fx+ 97 (k/rnd seed 12 26)))))
+
+  ;; First tensor in header order whose extent ends past byte d.
+  (def- first-outside ((rows (list Row)) (d i64)) -> str
+    (if (fx> (fx+ (row-begin (car rows)) (row-nbytes (car rows))) d) (k/pct (row-name (car rows))) (first-outside (cdr rows) d)))
+
+  ;; Refusal of a header length that the file cannot hold.
+  (def- bad-length ((image str)) -> (pair str str)
+    (cons image (cat "header length invalid for a " (str (len image)) "-byte file")))
+
+  ;; Breaks the framing of header h over data and returns (image . refusal).
+  (def- file-mutant ((kind i64) (seed i64) (h str) (data str) (rows (list Row))) -> (pair str str)
+    (let* ((n (len h)) (d (len data)) (body (cat h data)) (image (cat (bytes-u64 n) body))
+           (strict "header is not one strict RFC 8259 JSON object"))
+      (case kind
+        ((0) (bad-length (cat (bytes-u64 (k/rnd seed 8 2)) body)))
+        ((1) (bad-length (cat (bytes-u64 (fx+ (len body) (fx+ 1 (k/rnd seed 8 99)))) body)))
+        ((2) (bad-length (cat (bytes-u32 (if (fx= (k/rnd seed 9 2) 0) n 4294967295))
+                              (bytes-u32 (nth (k/rnd seed 8 3) '(1 2147483648 4294967295))) body)))
+        ((3) (cons (cat (bytes-u64 (fx- n (fx+ 1 (k/rnd seed 8 (fx- n 2))))) body) strict))
+        ((4) (cons (cat (bytes-u64 (fx+ n (fx+ 1 (k/rnd seed 8 (fx- d 1))))) body) strict))
+        ((5) (let ((left (k/rnd seed 8 d)))
+               (cons (sub image 0 (fx+ 8 (fx+ n left)))
+                     (cat "data_offsets outside the data section for tensor " (first-outside rows left)))))
+        ((6) (bad-length (sub image 0 (fx+ 10 (k/rnd seed 8 (fx- n 2))))))
+        ((7) (cons (sub image 0 (k/rnd seed 8 10)) "file size is outside the accepted range"))
+        (else (cons (cat image (k/repeat-byte (fx+ 1 (k/rnd seed 8 5000)) 0))
+                    (cat "data_offsets leave a gap, overlap or unreferenced tail at byte " (str d)))))))
+
+  ;; Listing entries in header order, as ST_LIST prints them.
+  (def- listing ((rows (list Row)) (i i64)) -> (list str)
+    (if (null rows) nil
+      (let ((r (car rows)))
+        (cons (string-join (list (str i) (k/pct (row-name r)) (row-dtype r)
+                (if (null (row-dims r)) "s" (string-join (k/nums (row-dims r)) "x")) (str (row-nbytes r))) ":")
+              (listing (cdr rows) (fx+ i 1))))))
+
+  ;; Three checks per case through the real file reader: the valid image opens and lists exactly, its mutant is
+  ;; refused exactly. Ids count the successful opens, so an accepted mutant would also shift every later id.
+  (def file-fuzz ((ctx int) (state rt/RtState) (path str) (i i64) (n i64) (acc i64)) -> i64 (!ffi !fs)
+    (if (fx= i n) acc
+      (let* ((seed (k/case-seed 3 i)) (base (gen-rows seed 0 (fx+ 1 (k/rnd seed 2 6)) 0)) (rows (reorder seed base))
+             (label (cat "file " (str i) " mutation " (str (fxmod i 9)))) (h (document seed (members seed rows)))
+             (data (payload seed (data-end base 0))) (id (str (fx+ i 1))) (m (file-mutant (fxmod i 9) seed h data rows)))
+        (write-file path (cat (bytes-u64 (len h)) h data))
+        (let* ((a (k/same (cat label " open") (string-join (list id (str (length rows)) (str (len data)) (str (len h))) " ")
+                    (k/must (cat label " open") (st/st-open! ctx state (list path)))))
+               (b (k/same (cat label " list")
+                          (string-join (cons (str (length rows)) (cons (str (length rows)) (listing rows 0))) " ")
+                    (k/must (cat label " list") (st/st-list! ctx state (list id "0" "99"))))))
+          (k/must (cat label " close") (st/st-close! ctx state (list id)))
+          (write-file path (car m))
+          (let ((c (k/rejects label "ERR_INVALID_ARG" (cdr m) (st/st-open! ctx state (list path)))))
+            (file-fuzz ctx state path (fx+ i 1) n (+ acc a b c)))))))
+
+  ;; Opens the valid file at path until the limit of 16 open files, then closes them again. first is the next id.
+  (def- open-limit ((ctx int) (state rt/RtState) (path str) (first i64) (i i64)) -> i64 !ffi
+    (if (fx= i 16) (k/rejects "17 open files" "ERR_OOM" "too many open files (max 16)" (st/st-open! ctx state (list path)))
+      (let* ((id (str (fx+ first i)))
+             (a (k/same "open file" (cat id " 0 0 2") (k/must "open file" (st/st-open! ctx state (list path)))))
+             (rest (open-limit ctx state path first (fx+ i 1))))
+        (k/must "close file" (st/st-close! ctx state (list id)))
+        (fx+ a rest))))
+
+  ;; Path tokens with NUL bytes or broken escapes, the open-file limit, and header lengths that sparse files can hold.
+  ;; first is the next file id.
+  (def file-limits ((ctx int) (state rt/RtState) (path str) (first i64)) -> i64 (!ffi !fs)
+    (let ((tokens (k/total (k/maps (lambda ((tok str)) (k/rejects (cat "path token " tok) "ERR_INVALID_ARG" "bad path token" (st/st-open! ctx state (list tok))))
+                    (list "" (cat path (bytes-byte 0)) (cat (bytes-byte 0) path) (cat path "%00") "%00" "a%2" "a%zz" "a%2z" "a%z2"
+                          "a%")) 0)))
+      (write-file path (cat (bytes-u64 2) "{}"))
+      (let ((opens (open-limit ctx state path first 0)) (over "header exceeds the 64 MiB limit")
+            (big "header length invalid for a 4294967400-byte file"))
+        (k/must "close escaped path" (st/st-close! ctx state
+                                       (list (sub (k/must "escaped path"
+                                                          (st/st-open! ctx state (list (s/replace-all path "." "%2E")))) 0
+                                                          (len (str first))))))
+        (+ tokens opens (sparse-header ctx state path 67108865 0 67108873 over)
+           (sparse-header ctx state path 67108866 0 67108873 "header length invalid for a 67108873-byte file")
+           ;; Both halves of the length count once the file is larger than 4 GiB.
+           (sparse-header ctx state path 4294967295 0 4294967400 over) (sparse-header ctx state path 1 1 4294967400 over)
+           (sparse-header ctx state path 96 1 4294967400 over)
+           (sparse-header ctx state path 97 1 4294967400 big) (sparse-header ctx state path 0 2 4294967400 big)
+           (sparse-header ctx state path 1 0 4294967400 big)))))
+
+  ;; Refusal of a header length, given as low and high words, in a sparse file of the given size.
+  (def- sparse-header ((ctx int) (state rt/RtState) (path str) (lo i64) (hi i64) (size i64) (reason str)) -> i64 (!ffi !fs)
+    (write-file path (cat (bytes-u32 lo) (bytes-u32 hi) "{}"))
+    (let* ((fd (fd-open path 2 0)) (grown (k/same "grow sparse file" 0 (fd-ftruncate fd size))))
+      (fd-close fd)
+      (fx+ grown (k/rejects (cat "header length " (str hi) ":" (str lo)) "ERR_INVALID_ARG" reason
+                            (st/st-open! ctx state (list path)))))))

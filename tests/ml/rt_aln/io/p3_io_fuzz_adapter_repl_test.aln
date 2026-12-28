@@ -1,0 +1,176 @@
+#!/usr/bin/env alien-run
+;;; Seeded structure-aware fuzzing of the pure runtime's IO parsers, disk cache and GPU adapter helpers.
+;;; Auto-discovered by run_ml_tests.aln rt_aln. No C compilation, legacy imports or dynamic dispatch.
+;;; Runner: alien-run
+;;;
+;;; 4458 cases and 25790 checks run in each of three compiler modes: -O2, -O1, and -O1 --gc-size 65536.
+;;; - Parsers: 3078 cases, 10476 checks. 1050 Safetensors headers, 252 shard indexes, 252 framed files, 510 wire
+;;;   frames, 252 V1 replies, 260 decimals, 252 integer, shape, dtype and bool tokens, and 250 disk cache entries.
+;;; - Adapters: 1380 cases, 15314 checks. 60 rounds for each of 23 groups, which call all 10 Metal and 20 Vulkan exports.
+;;; A case starts from a valid input whose whole result is checked. One rule is then broken, and the exact error code
+;;; and message, or the exact status, must follow. V1 lines and cache entries have a single refusal by design, so
+;;; there the valid twin shows which defect caused it.
+;;;
+;;; Legacy suites whose host checks have a counterpart here, relative to tests/ml/:
+;;; - fuzz/w3_json_fuzz.aln: strict JSON, UTF-8 and escapes, through io.safetensors and json_scan.
+;;; - fuzz/w3_num_parse_fuzz.aln: strict u64, i64, hex and float tokens, through io.wire_codec and
+;;;   core.exact_f32_parse; not the jagged, optimizer and save-spec option parsers.
+;;; - fuzz/w3_ipc_line_fuzz.aln and .c: one OK or ERR line per reply without control bytes, through io.wire_reply_v1;
+;;;   not the daemon's verb dispatch.
+;;; - cpu/m14_w34_safety_safetensors_test.aln: malformed file images, through the real file reader; not path
+;;;   confinement, writers, thread races or sanitizer builds.
+;;; - ffi/host_leaves/m18_w3a_safetensors_bulkio_fs_test.aln: header parse and extent checks; not bulk IO or saving.
+;;; - ffi/host_leaves/m18_c1_metal_fill_rand_fs_test.aln: Metal slots, pool, handles, rounding and 15-kernel planner;
+;;;   not FILL_RAND, leaf builds or object audits.
+;;; - ffi/host_leaves/m18_c7c_vulkan_ops_fs_test.aln: all 17 vkops exports; not C host integration or symbol audits.
+;;; - ffi/host_leaves/m18_w5a_small_headers_fs_test.aln: the three w5a_md_metal exports; not its other headers.
+;;; - m13_vulkan_ml_test.aln: the three SPIR-V verifier passes; not the interpreter, driver or live GPU sections.
+;;; core.ptx_disk_cache has no legacy suite. Every suite above stays until the Phase-3 cutover: sanitizer, thread,
+;;; daemon and GPU coverage has no replacement here.
+;;;
+;;; Without Linux on x86-64 or AArch64, ld, the C startup objects or the dynamic loader, the suite prints [SKIP-SUITE]
+;;; with the reason and exits 0. --simulate-missing cpu|ld|crt|loader takes that path on a complete host, and each run
+;;; checks all four that way.
+(import elf :as elf)
+(import result :as r)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; What linking an Alien object against libc needs. An empty field is missing.
+(struct Host (cpu str) (ld str) (crt str) (loader str))
+
+;; This file, for the child runs of the skip check.
+(def- SUITE-PATH () -> str "tests/ml/rt_aln/io/p3_io_fuzz_adapter_repl_test.aln")
+
+;; Exact summary of the parser program.
+(def- PARSER-SUMMARY () -> str
+  (cat "parsers seed=2684 cases=3078 checks=10476 headers=3156 indexes=504 files=799 wire=1539 replies=1048"
+       " numbers=2130 tokens=765 cache=533 host=2\n"))
+
+;; Exact first line of the adapter program. The export names follow it.
+(def- ADAPTER-SUMMARY () -> str "adapters seed=2684 cases=1380 checks=15314 exports=30\n")
+
+;; Runs one command and returns its stdout. Any nonzero status fails the suite with both streams.
+(def- run! ((args (list str))) -> str !exec
+  (let ((res (sh/exec-cmd args "")))
+    (if (fx= (at res 0) 0) (at res 1)
+      (error (cat "P3_IO_FAILED: " (string-join args " ") "\n" (at res 1) (at res 2))))))
+
+;; Exact comparison for the runner's own checks.
+(def- same! ((label str) (want any) (got any)) -> bool
+  (if (equal want got) t (error (cat "P3_IO_FAILED: " label ": want " (format-sexp want) ", got " (format-sexp got)))))
+
+;; First directory that holds all three C startup objects, or "".
+(def- crt-dir ((dirs (list str))) -> str !fs-ro
+  (cond
+    ((null dirs) "")
+    ((and (sh/file-p (sh/path-join (car dirs) "crt1.o"))
+          (sh/file-p (sh/path-join (car dirs) "crti.o"))
+          (sh/file-p (sh/path-join (car dirs) "crtn.o"))) (car dirs))
+    (t (crt-dir (cdr dirs)))))
+
+;; Inspects this machine. cpu is "" on anything but Linux.
+(def- probe-host () -> Host (!fs-ro !exec)
+  (let* ((os (at (sh/exec-cmd '("uname" "-s") "") 1)) (machine (s/trim (at (sh/exec-cmd '("uname" "-m") "") 1)))
+         (ld (sh/which "ld")) (loader (if (equal machine "aarch64") "/lib/ld-linux-aarch64.so.1" "/lib64/ld-linux-x86-64.so.2")))
+    (make-host (if (equal (s/trim os) "Linux") machine "") (if (null ld) "" ld)
+               (crt-dir '("/usr/lib64" "/usr/lib/x86_64-linux-gnu" "/usr/lib/aarch64-linux-gnu" "/usr/lib"))
+               (if (sh/file-p loader) loader ""))))
+
+;; Why this host cannot run the suite, or nil.
+(def- skip-reason ((h Host)) -> (? str)
+  (cond
+    ((not (or (equal (host-cpu h) "x86_64") (equal (host-cpu h) "aarch64"))) "requires Linux on x86-64 or AArch64")
+    ((equal (host-ld h) "") "ld not found")
+    ((equal (host-crt h) "") "C startup objects (crt1.o, crti.o, crtn.o) not found")
+    ((equal (host-loader h) "") "dynamic loader not found")
+    (t nil)))
+
+;; The host without one named part.
+(def- without ((h Host) (part str)) -> Host
+  (case part
+    (("cpu") (make-host "riscv64" (host-ld h) (host-crt h) (host-loader h)))
+    (("ld") (make-host (host-cpu h) "" (host-crt h) (host-loader h)))
+    (("crt") (make-host (host-cpu h) (host-ld h) "" (host-loader h)))
+    (("loader") (make-host (host-cpu h) (host-ld h) (host-crt h) ""))
+    (else (error (cat "P3_IO_FAILED: unknown host part " part)))))
+
+;; Runs this suite without one host part. It must exit 0 with both skip lines and nothing else, which the rt_aln
+;; runner counts as a skip and never as a pass or a failure.
+(def- skip-check! ((part str) (reason str)) -> bool !exec
+  (let ((res (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" (SUITE-PATH) "--simulate-missing" part) "")))
+    (same! (cat "skip without " part)
+      (list 0 (cat "[SKIP] P3 IO fuzz: " reason "\n[SKIP-SUITE] P3 IO fuzz: " reason "\n") "" t nil)
+      (list (at res 0) (at res 1) (at res 2) (tk/has-skip-suite (at res 1)) (tk/fail-lines (at res 1))))))
+
+;; Compiles and verifies one freestanding adapter module and links it alone.
+(def- adapter! ((dir str) (name str) (h Host)) -> str !exec
+  (let ((obj (sh/path-join dir (cat name ".o"))) (so (sh/path-join dir (cat name ".so"))))
+    (run! (list "build/alien" "--alien-s" "--target" (cat (host-cpu h) "-linux") "--verify-ir" "--file"
+                (cat "ext/ml/rt_aln/core/" name ".als") "--out-obj" obj))
+    (run! (list (host-ld h) "-shared" "--no-undefined" "-o" so obj))
+    so))
+
+;; Defined global names from symbol i on.
+(def- defined ((syms (vec elf/ElfSym)) (i i64)) -> (list str)
+  (if (fx= i (len syms)) nil
+    (let ((x (at syms i)))
+      (if (or (fx= (elf/elfsym-shndx x) 0) (fx= (elf/elfsym-bind x) 0)) (defined syms (fx+ i 1))
+        (cons (elf/elfsym-name x) (defined syms (fx+ i 1)))))))
+
+;; Exported names of a library.
+(def- exports ((so str)) -> (list str) !fs-ro
+  (match (elf/elf-parse (read-file so))
+    ((r/Ok f) (defined (elf/elffile-dynsym f) 0))
+    ((r/Err msg) (error (cat "P3_IO_FAILED: " so ": " msg)))))
+
+;; Builds one program with the given compiler flags. The compiler emits only an object, and ld adds the startup
+;; objects and libc.
+(def- program! ((out str) (name str) (flags (list str)) (h Host)) -> str !exec
+  (let ((obj (cat out ".o")) (crt (host-crt h)))
+    (run! (append (cons "build/alien" flags)
+                  (list "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels/emit_vision_mods" "--lib-dir" "ext/ml/rt_aln"
+                        "--lib-dir" "tests/ml/rt_aln/io" "--file" (cat "tests/ml/rt_aln/io/" name ".aln") "--out-obj" obj)))
+    (run! (list (host-ld h) "-o" out (sh/path-join crt "crt1.o") (sh/path-join crt "crti.o") obj
+                (sh/path-join crt "crtn.o") (cat "-L" crt) "-lc" "-lm" "-dynamic-linker" (host-loader h)))
+    out))
+
+;; Builds and runs both programs in one mode with exact expected output. The nursery size is a compiler flag, and
+;; each program checks at startup that its nursery has the size of the mode.
+(def- mode! ((dir str) (mode str) (flags (list str)) (metal str) (vulkan str) (h Host)) -> bool (!io !fs !exec)
+  (let* ((parsers (program! (sh/path-join dir (cat mode "-parsers")) "p3_io_fuzz_adapter_cases" flags h))
+         (adapters (program! (sh/path-join dir (cat mode "-adapters")) "p3_io_fuzz_adapter_exports" flags h))
+         (names (string-join (s/sort-strings (append (exports metal) (exports vulkan))) " "))
+         (data (sh/path-join dir (cat mode "-data"))))
+    (sh/mkdir-p data)
+    ;; The path guard only opens files below TMPDIR or its configured roots.
+    (same! (cat mode " parsers") (vec 0 (PARSER-SUMMARY) "")
+      (sh/exec-env (list (cons "TMPDIR" dir) (cons "ALIEN_ML_PATH_ROOTS" nil)) (list parsers data mode) ""))
+    (same! (cat mode " adapters") (vec 0 (cat (ADAPTER-SUMMARY) names "\n") "")
+           (sh/exec-cmd (list adapters metal vulkan mode) ""))
+    (print (cat "[PASS] P3_IO_FUZZ_ADAPTER_REPL " mode ": " (string-join flags " ")))
+    t))
+
+;; Checks the skip path, then runs every mode against the same two adapter libraries.
+(def- suite! ((dir str) (h Host)) -> i64 (!io !fs !fs-ro !exec)
+  (skip-check! "cpu" "requires Linux on x86-64 or AArch64")
+  (skip-check! "ld" "ld not found")
+  (skip-check! "crt" "C startup objects (crt1.o, crti.o, crtn.o) not found")
+  (skip-check! "loader" "dynamic loader not found")
+  (same! "no startup objects in an empty directory" "" (crt-dir (list dir)))
+  (let ((metal (adapter! dir "metal_as_helpers" h)) (vulkan (adapter! dir "vulkan_as_helpers" h)))
+    (mode! dir "o2" '("-O2") metal vulkan h)
+    (mode! dir "o1" '("-O1") metal vulkan h)
+    (mode! dir "gc64k" '("-O1" "--gc-size" "65536") metal vulkan h)
+    (print "[PASS] P3_IO_FUZZ_ADAPTER_REPL seed=2684: 4458 cases and 25790 checks in each of 3 modes, 4 skip paths")
+    0))
+
+;; Skips on an incomplete host. A simulated one must never reach the suite, or it would start itself again.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (sys-argv)) (simulated (fx= (length args) 3))
+         (h (if simulated (without (probe-host) (nth 2 args)) (probe-host))) (reason (skip-reason h)))
+    (cond
+      ((not (null reason)) (tk/skip-suite! "P3 IO fuzz" reason) 0)
+      (simulated (error "P3_IO_FAILED: simulated host part was not missed"))
+      (t (sh/with-temp-dir "p3-io-fuzz-adapter" (lambda ((dir str)) (suite! dir h)))))))

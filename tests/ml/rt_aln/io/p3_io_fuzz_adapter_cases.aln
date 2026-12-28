@@ -1,0 +1,184 @@
+;;; Parser half of the p3_io_fuzz_adapter corpus: the disk cache, and the case counts of every parser group.
+;;; The sibling runner builds this file in each compiler mode and links it without a C compiler. The adapter
+;;; half is p3_io_fuzz_adapter_exports.aln.
+;;; No recovery boundary hides a parser trap: a malformed input must return its documented refusal.
+(import core.ptx_disk_cache :as dc)
+(import cpu.rt_iface :as rt)
+(import crypto_hash :as h)
+(import io.safetensors :as st)
+(import p3_io_fuzz_codecs :as cd)
+(import p3_io_fuzz_kit :as k)
+(import p3_io_fuzz_safetensors :as sf)
+(import str :as s)
+
+(extern-c c-chmod "chmod" ((path c-str) (mode u32)) -> i32)
+(extern-c c-symlink "symlink" ((target c-str) (path c-str)) -> i32)
+
+;; ---- PTX and cubin disk cache ----
+
+;; Unsealed entry prefix with free choice of every field.
+(def- prefix ((magic str) (kind i64) (key str) (length str)) -> str
+  (cat magic (bytes-u32be kind) (s/hex-to-bytes key) length))
+
+;; Big-endian u32 bytes.
+(def- bytes-u32be ((x i64)) -> str
+  (cat (bytes-byte (fxshr x 24)) (bytes-byte (fxand (fxshr x 16) 255)) (bytes-byte (fxand (fxshr x 8) 255))
+       (bytes-byte (fxand x 255))))
+
+;; Eight big-endian length bytes.
+(def- length-field ((hi i64) (lo i64)) -> str (cat (bytes-u32be hi) (bytes-u32be lo)))
+
+;; Entry whose digest is correct for its own prefix and the digested bytes, followed by the stored bytes.
+(def- sealed ((p str) (digested str) (stored str)) -> str (cat p (h/digest (cat p digested)) stored))
+
+;; Version 1 magic.
+(def- magic () -> str (cat "ALNGPU1" (bytes-byte 0)))
+
+;; One broken field of a valid entry. Kinds 2 to 9 carry a correct digest, so only the named field can refuse them.
+(def- bad-entry ((kind i64) (seed i64) (key str) (other str) (payload str)) -> str
+  (let* ((n (len payload)) (good (sealed (prefix (magic) 1 key (length-field 0 n)) payload payload)))
+    (case kind
+      ((0) (sub good 0 (k/rnd seed 1 (len good))))
+      ((1) (k/flip good (k/rnd seed 1 (len good)) (k/rnd seed 2 8)))
+      ((2) (sealed (prefix (k/flip (magic) (k/rnd seed 1 8) (k/rnd seed 2 8)) 1 key (length-field 0 n)) payload payload))
+      ((3) (sealed (prefix (magic) (nth (k/rnd seed 1 4) '(0 2 3 16777217)) key (length-field 0 n)) payload payload))
+      ((4) (sealed (prefix (magic) 1 other (length-field 0 n)) payload payload))
+      ((5) (sealed (prefix (magic) 1 key (length-field 0 (if (fx= (k/rnd seed 1 2) 0) (fx+ n 1) (fx- n 1)))) payload payload))
+      ((6) (sealed (prefix (magic) 1 key (length-field (nth (k/rnd seed 1 3) '(1 2147483648 4294967295)) n)) payload payload))
+      ((7) (sealed (prefix (magic) 1 key (length-field 4294967295 4294967295)) payload payload))
+      ((8) (sealed (prefix (magic) 1 key (length-field 0 0)) "" ""))
+      (else (let ((more (cat payload (k/noise seed 9 (fx+ 1 (k/rnd seed 1 9))))))
+              (sealed (prefix (magic) 1 key (length-field 0 n)) more more))))))
+
+;; Refusal text, or "" for a success.
+(def- refusal ((r (pair sym any))) -> str (if (dc/rt-ok? r) "" (cat (dc/rt-err-code r) ": " (dc/rt-err-msg r))))
+
+;; Two checks per case: an independently sealed entry hits with its exact payload, and the same entry with one
+;; broken field misses. The cache reports every bad entry as the same miss by design, so the valid twin shows
+;; that the broken field is the reason.
+(def- cache-fuzz ((cache dc/PtxDiskCache) (path str) (key str) (other str) (i i64) (n i64) (acc i64)) -> i64 (!fs !ffi !try)
+  (if (fx= i n) acc
+    (let* ((seed (k/case-seed 8 i)) (kind (fxmod i 10)) (label (cat "cache " (str i) " mutation " (str kind)))
+           (payload (cat (k/noise seed 100 (fx+ 1 (k/rnd seed 3 64))) (k/repeat-byte (k/rnd seed 4 3) 0))))
+      (bytes-write-file (sealed (prefix (magic) 1 key (length-field 0 (len payload))) payload payload) path 384)
+      (let ((a (k/same (cat label " twin") payload (k/must label (dc/ptx-disk-cache-get cache key)))))
+        (bytes-write-file (bad-entry kind seed key other payload) path 384)
+        (cache-fuzz cache path key other (fx+ i 1) n
+          (+ acc a (k/same label "ERR_NOT_FOUND: PTX disk cache miss" (refusal (dc/ptx-disk-cache-get cache key)))))))))
+
+;; Exact refusals of keys, kinds, payloads and paths, each with an embedded NUL where the argument is a string.
+(def- cache-refusals ((cache dc/PtxDiskCache) (key str)) -> i64 (!fs !ffi !try)
+  (let ((bad-key "ERR_INVALID_ARG: a PTX disk cache key is 64 lowercase hex characters")
+        (bad-kind "ERR_INVALID_ARG: a PTX disk cache image kind is PTX or cubin")
+        (keys (list "" "../bad" (sub key 0 63) (cat key "0") (cat (sub key 0 63) "g") (cat (sub key 0 63) "/")
+                    (cat (sub key 0 63) ":") (cat (sub key 0 63) "A") (cat (sub key 0 63) (bytes-byte 0))
+                    (cat (bytes-byte 0) (sub key 1 64)))))
+    (+ (k/total (k/maps (lambda ((x str))
+                          (k/same "cache key" (list bad-key bad-key)
+                                  (list (refusal (dc/ptx-disk-cache-get cache x))
+                                        (refusal (dc/ptx-disk-cache-put! cache x "p"))))) keys) 0)
+       (k/same "cache kind" (list bad-kind bad-kind)
+               (list (refusal (dc/ptx-disk-cache-get-image cache 3 key))
+                     (refusal (dc/ptx-disk-cache-put-image! cache 0 key "p"))))
+       (k/same "empty payload" "ERR_INVALID_ARG: a PTX disk cache payload is not empty"
+               (refusal (dc/ptx-disk-cache-put! cache key "")))
+       (k/same "payload one byte above the entry limit"
+               "ERR_INVALID_ARG: a PTX disk cache entry is at most 64 MiB, header included"
+         (refusal (dc/ptx-disk-cache-put! cache key (k/repeat-byte 67108781 80))))
+       (k/same "empty cache path" "ERR_INVALID_ARG: the PTX disk cache path is empty or holds a NUL byte"
+               (refusal (dc/ptx-disk-cache-open "")))
+       (k/same "cache path with NUL" "ERR_INVALID_ARG: the PTX disk cache path is empty or holds a NUL byte"
+               (refusal (dc/ptx-disk-cache-open (cat "/tmp/x" (bytes-byte 0)))))
+       (k/total (k/maps (lambda ((x str))
+                          (k/same (cat "cache path " x) "ERR_INVALID_ARG: the PTX disk cache path does not end in . or .."
+                                  (refusal (dc/ptx-disk-cache-open x))))
+         '("." ".." "/tmp/." "/tmp/.." "/tmp/..//")) 0))))
+
+;; A valid entry that group or others can write, and a link to a valid entry, are misses. Both twins hit.
+;; Payloads that span several 64 KiB chunks survive byte for byte.
+(def- cache-files ((cache dc/PtxDiskCache) (dir str) (key str) (other str)) -> i64 (!fs !ffi !try)
+  (let* ((path (cat dir "/" key)) (link (cat dir "/" other)) (miss "ERR_NOT_FOUND: PTX disk cache miss")
+         (big (cat (k/noise 1 1 1000) (k/repeat-byte 130072 7) (k/noise 2 1 1000)))
+         (chunks (k/maps (lambda ((n i64)) (k/must "store chunks" (dc/ptx-disk-cache-put! cache key (sub big 0 n)))
+                           (equal (sub big 0 n) (k/must "read chunks" (dc/ptx-disk-cache-get cache key))))
+                           '(65535 65536 65537 131072 132072)))
+         (modes (k/maps (lambda ((mode i64)) (c-chmod path mode) (refusal (dc/ptx-disk-cache-get cache key)))
+                        '(432 390 384 420))))
+    (bytes-write-file (sealed (prefix (magic) 1 other (length-field 0 1)) "p" "p") (cat dir "/real") 384)
+    (sys-unlink link)
+    (c-symlink (cat dir "/real") link)
+    (let ((linked (refusal (dc/ptx-disk-cache-get cache other))))
+      (sys-rename (cat dir "/real") link)
+      (+ (k/same "cache payloads across chunks" '(t t t t t) chunks)
+         (k/same "cache entry modes 660 606 600 644" (list miss miss "" "") modes)
+         (k/same "cache entry behind a link" (list miss "p")
+                 (list linked (k/must "unlinked entry" (dc/ptx-disk-cache-get cache other))))))))
+
+;; Full key of a source for one fixed target.
+(def- key-of ((src str) (kind i64)) -> str (dc/ptx-cache-key-full src "sm_80" "550" "-O2" kind))
+
+;; PTX and cubin isolation, byte-exact images, repair after the fuzzed entries, reopening and stale handles.
+(def- cache-checks ((dir str) (n i64)) -> i64 (!fs !fs-ro !ffi !try)
+  (let* ((cache (k/must "open cache" (dc/ptx-disk-cache-open dir)))
+         (key (key-of "source" 1)) (other (key-of "source" 2)) (path (cat dir "/" key))
+         (payload (cat "PTX" (bytes-byte 0) (k/repeat-byte 44 255)))
+         (a (k/same "cache keys" (list t t nil nil "" "" "" "")
+                    (list (equal key (key-of "source" 1)) (fx= (len key) 64) (equal key other)
+                          (equal key (key-of (cat "source" (bytes-byte 0)) 1)) (key-of "" 1) (key-of "source" 3)
+                                         (dc/ptx-cache-key-full "source" "" "550" "-O2" 1)
+                                         (dc/ptx-cache-key-full "source" "sm_80" "" "-O2" 1))))
+         (b (k/same "store PTX" "" (refusal (dc/ptx-disk-cache-put! cache key payload))))
+         (c (k/same "stored image" (sealed (prefix (magic) 1 key (length-field 0 48)) payload payload) (read-file path)))
+         (d (k/same "store cubin" "" (refusal (dc/ptx-disk-cache-put-image! cache 2 other payload))))
+         (e (k/same "cubin hit" payload (k/must "cubin hit" (dc/ptx-disk-cache-get-image cache 2 other))))
+         (f (k/same "cubin asked for as PTX" "ERR_NOT_FOUND: PTX disk cache miss" (refusal (dc/ptx-disk-cache-get cache other))))
+         (g (cache-fuzz cache path key other 0 n 0)) (r (fx+ (cache-refusals cache key) (cache-files cache dir key other)))
+         (i (k/same "repair" "" (refusal (dc/ptx-disk-cache-put! cache key payload))))
+         (j (k/same "close once" '(t nil)
+                    (let ((first (dc/ptx-disk-cache-close! cache))) (list first (dc/ptx-disk-cache-close! cache)))))
+         (closed "ERR_INVALID_ARG: the PTX disk cache is not open")
+         (l (k/same "stale handle" (list closed closed)
+                    (list (refusal (dc/ptx-disk-cache-get cache key)) (refusal (dc/ptx-disk-cache-put! cache key payload)))))
+         (again (k/must "reopen" (dc/ptx-disk-cache-open dir)))
+         (m (k/same "reopened hit" payload (k/must "reopened hit" (dc/ptx-disk-cache-get again key)))))
+    (dc/ptx-disk-cache-close! again)
+    (+ a b c d e f g r i j l m)))
+
+;; ---- Totals ----
+
+;; Fuzz cases per group: a multiple of its number of mutations, so every mutation runs equally often.
+(def- HEADER-CASES () -> i64 1050)
+(def- FRAME-CASES () -> i64 510)
+(def- GROUP-CASES () -> i64 252)
+(def- DECIMAL-CASES () -> i64 260)
+(def- CACHE-CASES () -> i64 250)
+
+;; Framed Safetensors files through the real reader, with one session that is torn down again.
+(def- file-checks ((path str)) -> i64 (!fs !ffi)
+  (let* ((ctx (st/safetensors-context-new!)) (state (rt/rt-state-new 1))
+         (n (fx+ (sf/file-fuzz ctx state path 0 (GROUP-CASES) 0) (sf/file-limits ctx state path (fx+ (GROUP-CASES) 1)))))
+    (k/must "teardown" (st/safetensors-teardown! ctx state))
+    (rt/rt-state-destroy! state)
+    (ffi-handle-free ctx)
+    n))
+
+;; Number of open descriptors.
+(def- descriptors () -> i64 !fs-ro (length (sys-readdir-result "/proc/self/fd")))
+
+;; Arguments: scratch directory and compiler mode.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !ffi !try)
+  (let* ((args (sys-argv)) (dir (nth 1 args)) (nursery (k/nursery-check (nth 2 args))) (fds (descriptors))
+         (headers (+ (sf/header-fuzz 0 (HEADER-CASES) 0) (sf/header-limits))) (indexes (sf/index-fuzz 0 (GROUP-CASES) 0))
+         (files (file-checks (cat dir "/file.safetensors")))
+         (wire (+ (cd/wire-fuzz 0 (FRAME-CASES) 0) (cd/wire-limits)))
+         (replies (+ (cd/reply-fuzz 0 (GROUP-CASES) 0) (cd/reply-limits)))
+         (numbers (+ (cd/decimal-fuzz 0 (DECIMAL-CASES) 0) (cd/exact-floats)))
+         (tokens (+ (cd/token-fuzz 0 (GROUP-CASES) 0) (cd/token-limits)))
+         (cache (cache-checks (cat dir "/cache") (CACHE-CASES))) (host (+ nursery (k/same "open descriptors" fds (descriptors)))))
+    (print (cat "parsers seed=2684 cases="
+                (str (+ (HEADER-CASES) (FRAME-CASES) (CACHE-CASES) (DECIMAL-CASES) (fx* 4 (GROUP-CASES))))
+                " checks=" (str (+ headers indexes files wire replies numbers tokens cache host))
+                " headers=" (str headers) " indexes=" (str indexes) " files=" (str files) " wire=" (str wire) " replies="
+                (str replies)
+                " numbers=" (str numbers) " tokens=" (str tokens) " cache=" (str cache) " host=" (str host)))
+    0))

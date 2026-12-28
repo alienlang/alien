@@ -1,0 +1,260 @@
+;;; Structure-aware fuzzing of the 17 Vulkan host helpers through their C ABI. The 3 SPIR-V passes are in
+;;; p3_io_fuzz_spirv. Expected values come from the documented contracts, and each valid input is broken in one
+;;; place at a time.
+(module p3_io_fuzz_vulkan
+  (import p3_io_fuzz_kit :as k)
+  (export vulkan-fuzz)
+
+  ;; What a scan or a memory choice returns when nothing qualifies.
+  (def- NONE () -> i64 4294967295)
+
+  ;; ---- Error text ----
+
+  ;; First n bytes of x, or all of it.
+  (def- head ((x str) (n i64)) -> str (if (fx< n (len x)) (sub x 0 n) x))
+
+  ;; Buffer of cap bytes after writing text and its NUL, with the tail untouched.
+  (def- written ((text str) (cap i64)) -> str
+    (if (fx= cap 0) "" (let ((x (head text (fx- cap 1)))) (cat x (bytes-byte 0) (k/fill (fx- cap (fx+ 1 (len x))))))))
+
+  ;; Copies msg into a buffer of cap bytes, or formats it with a VkResult.
+  (def- text! ((f int) (fmt bool) (cap i64) (msg str) (vr i64)) -> (pair int (list str)) !ffi
+    (k/native "vulkan text" (list (k/fill cap) msg) (lambda ((bs (list int)))
+      (if fmt (call-c-fn (c-fn (c-ptr i64 c-ptr i64 i64) -> i64) f (car bs) cap (nth 1 bs) (len msg) vr)
+        (call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) f (car bs) cap (nth 1 bs) (len msg))))))
+
+  ;; Copies "msg" into 8 bytes with free choice of both length arguments. Returns the status and the 8 bytes.
+  (def- raw-copy! ((f int) (cap i64) (n i64)) -> (list any) !ffi
+    (let ((r (k/native "vulkan raw copy" (list (k/fill 8) "msg") (lambda ((bs (list int)))
+               (call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) f (car bs) cap (nth 1 bs) n)))))
+      (list (car r) (cadr r))))
+
+  ;; Truncation at every capacity, embedded NUL and the whole signed 32-bit result range.
+  (def- text-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (k/rounds 0 n (k/same "vulkan copy text with negative lengths" (list (list 0 (k/fill 8)) (list 0 (written "" 8)))
+                    (list (raw-copy! (car ps) -1 3) (raw-copy! (car ps) 2 -1))) (lambda ((i i64))
+      (let* ((seed (k/case-seed 20 i)) (words (k/repeat-byte (k/rnd seed 1 20) (fx+ 97 (k/rnd seed 2 26))))
+             (cap (k/rnd seed 3 48))
+             (msg (if (fx= (k/rnd seed 4 2) 0) words (cat words (bytes-byte 0) "hidden")))
+             (vr (nth (fxmod i 5) (list 0 (k/rnd seed 5 1000000) (fx- 0 (k/rnd seed 5 1000000)) -2147483648 2147483647)))
+             (full (if (fx= vr 0) words (cat words " (VkResult " (str vr) ")")))
+             (size (lambda ((x str)) (if (fx= cap 0) 0 (len (head x (fx- cap 1)))))))
+        (+ (k/same (cat "vulkan copy text " (str i)) (list (size words) (written words cap) msg)
+             (let ((r (text! (car ps) nil cap msg 0))) (cons (car r) (cdr r))))
+           (k/same (cat "vulkan format error " (str i)) (list (size full) (written full cap) msg)
+             (let ((r (text! (nth 1 ps) t cap msg vr))) (cons (car r) (cdr r)))))))))
+
+  ;; ---- Token ids, jobs, devices and sizes ----
+
+  ;; Checks t ids in the bytes of x.
+  (def- ids! ((f int) (x str) (cnt i64) (vocab i64) (kind i64)) -> int !ffi
+    (car (k/native "vulkan ids" (list x) (lambda ((bs (list int)))
+      (call-c-fn (c-fn (c-ptr i64 i64 i64 i64) -> i64) f (car bs) (len x) cnt vocab kind)))))
+
+  ;; One id equal to the vocabulary size, one sign bit, one missing byte and one extra count.
+  (def- id-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    ;; Ids from 2^31 on are valid as u32 and negative as i32. Negative counts and vocabularies are refused.
+    (k/rounds 0 n (let ((x (k/le32 '(2147483648))) (f (car ps)))
+                    (k/same "vulkan id sign" '(1 0 0 0)
+                            (list (ids! f x 1 4294967295 0) (ids! f x 1 4294967295 1) (ids! f x -1 9 0) (ids! f x 1 -1 0))))
+                            (lambda ((i i64))
+      (let* ((seed (k/case-seed 21 i)) (kind (fxmod i 3)) (w (if (fx= kind 2) 8 4)) (cnt (fx+ 1 (k/rnd seed 1 20)))
+             (vocab (fx+ 1 (k/rnd seed 2 1000000)))
+             (x (k/id-bytes seed 0 cnt vocab kind)) (at-id (fx* w (k/rnd seed 3 cnt))) (f (car ps)))
+        (k/same (cat "vulkan ids " (str i)) '(1 0 0 0 0 1 0)
+          (list (ids! f x cnt vocab kind) (ids! f (k/patch-byte x at-id (k/le32 (list vocab))) cnt vocab kind)
+                (ids! f (k/patch-byte x (fx+ at-id (fx- w 1)) (bytes-byte 128)) cnt vocab kind)
+                (ids! f (sub x 0 (fx- (len x) 1)) cnt vocab kind) (ids! f x (fx+ cnt 1) vocab kind) (ids! f x 0 vocab kind)
+                (ids! f x cnt 4294967296 kind)))))))
+
+  ;; Seeding decision of one job.
+  (def- job! ((f int) (op i64) (out i64) (nbytes int) (n int)) -> int !ffi
+    (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) f op out nbytes n))
+
+  ;; Missing output, no work, strided copies, and half-float casts whose odd tail needs seeding.
+  (def- job-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (k/rounds 0 n 0 (lambda ((i i64))
+      (let* ((seed (k/case-seed 22 i)) (odd (fx+ 1 (fx* 2 (k/rnd seed 1 1000000)))) (nb (fx+ 1 (k/rnd seed 2 1000000)))
+             (op (nth (k/rnd seed 3 6) '(0 5 10 12 14 15))) (f (car ps)))
+        (k/same (cat "vulkan job " (str i)) '(-2 -2 -2 1 1 1 2 0 2 0 0 2 0 0)
+          (list (job! f 13 0 nb odd) (job! f 11 0 nb odd) (job! f op 0 nb odd) (job! f 13 0 0 odd) (job! f 11 1 0 odd)
+                (job! f op 1 0 odd)
+                (job! f 13 1 nb odd) (job! f 11 1 (fx* 2 odd) odd) (job! f 11 1 (fx+ 1 (fx* 2 odd)) odd)
+                (job! f 11 1 (fx+ 9 (fx* 2 odd)) (fx+ odd 1)) (job! f op 1 nb odd)
+                ;; An unsigned size above INT64_MAX has a tail. Counts outside u32 never seed.
+                (job! f 11 1 -9223372036854775808 odd) (job! f 11 1 8589934595 4294967297) (job! f 11 1 1 (fx- 0 odd))))))))
+
+  ;; Score of one physical device.
+  (def- score! ((f int) (api i64) (kind i64) (queue i64) (memory i64)) -> int !ffi
+    (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) f api kind queue memory))
+
+  ;; Discrete, integrated, virtual, CPU, other. Each missing requirement alone gives zero.
+  (def- score-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (k/rounds 0 n 0 (lambda ((i i64))
+      (let* ((seed (k/case-seed 23 i)) (kind (fxmod i 6)) (api (fx+ 4198400 (k/rnd seed 1 100000))) (qf (k/rnd seed 2 64))
+             (mt (k/rnd seed 3 32)) (f (car ps)))
+        (k/same (cat "vulkan device score " (str i)) (list (nth kind '(1 4 5 3 2 1)) (nth kind '(1 4 5 3 2 1)) 0 0 0)
+          (list (score! f api kind qf mt) (score! f 4198400 kind qf mt) (score! f 4198399 kind qf mt)
+                (score! f api kind (NONE) mt) (score! f api kind qf (NONE))))))))
+
+  ;; Allocation size for a request under a range limit.
+  (def- size! ((f int) (nbytes int) (limit int)) -> int !ffi (call-c-fn (c-fn (i64 i64) -> i64) f nbytes limit))
+
+  ;; Multiples of 16 around each boundary, the inclusive range limit and the two ways a size can be too large.
+  (def- size-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (k/rounds 0 n 0 (lambda ((i i64))
+      (let* ((seed (k/case-seed 24 i)) (b (fx* 16 (fx+ 1 (k/rnd seed 1 1000000)))) (f (car ps)))
+        (k/same (cat "vulkan buffer size " (str i)) (list b b (fx+ b 16) b -3 -3 -3 -7 -7 -3 16 -3)
+          (list (size! f (fx- b 15) (NONE)) (size! f b (NONE)) (size! f (fx+ b 1) (NONE)) (size! f b b) (size! f b (fx- b 1))
+                (size! f (fx+ b 1) (fx+ b 15))
+                (size! f b -1) (size! f -1 (NONE)) (size! f -15 (NONE)) (size! f -16 (NONE)) (size! f 0 16) (size! f 0 15)))))))
+
+  ;; ---- Property tables ----
+
+  ;; VkExtensionProperties: a NUL-terminated name in 256 bytes, then a version.
+  (def- extension ((seed i64) (j i64) (name str)) -> str
+    (cat name (bytes-byte 0) (k/noise seed (fx* 300 (fx+ j 1)) (fx- 259 (len name)))))
+
+  ;; Name j of a round. No name is a prefix of another.
+  (def- ext-name ((seed i64) (j i64)) -> str (cat "VK_" (k/repeat-byte (k/rnd seed (fx+ 10 j) 9) 65) "_" (str j) "_end"))
+
+  ;; Entries j to n-1.
+  (def- extensions ((seed i64) (j i64) (n i64)) -> str
+    (if (fx= j n) "" (cat (extension seed j (ext-name seed j)) (extensions seed (fx+ j 1) n))))
+
+  ;; Searches n entries of x for a name.
+  (def- has! ((f int) (x str) (n i64) (name str)) -> int !ffi
+    (car (k/native "vulkan extension" (list x name) (lambda ((bs (list int)))
+      (call-c-fn (c-fn (c-ptr i64 i64 c-ptr i64) -> i64) f (car bs) (len x) n (nth 1 bs) (len name))))))
+
+  ;; Exact names only, within both the count and the byte length. A full 256-byte name has no terminator.
+  (def- ext-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (k/rounds 0 n 0 (lambda ((i i64))
+      (let* ((seed (k/case-seed 25 i)) (cnt (fx+ 1 (k/rnd seed 1 5))) (j (k/rnd seed 2 cnt)) (name (ext-name seed j))
+             (x (extensions seed 0 cnt))
+             (long (k/repeat-byte 256 76)) (y (cat long (bytes-u32 1))) (f (car ps)))
+        (k/same (cat "vulkan extension " (str i)) '(1 1 1 1 0 0 0 0 0 1 0 0)
+          (list (has! f x cnt (cat name (bytes-byte 0) long long)) (has! f y 1 (cat long (bytes-byte 0) "x")) (has! f x cnt name)
+                (has! f x 99 (cat name (bytes-byte 0) "tail")) (has! f x j name)
+                (has! f (sub x 0 (fx- (fx* 260 (fx+ j 1)) 1)) cnt name)
+                (has! f x cnt (sub name 0 (fx- (len name) 1))) (has! f x cnt (cat name "x")) (has! f x 0 name)
+                (has! f y 1 long) (has! f y 1 (sub long 0 255)) (has! f y 1 (cat long "L"))))))))
+
+  ;; Queue families: useless ones before number hit, then a compute family, then random ones.
+  (def- queues ((seed i64) (j i64) (n i64) (hit i64)) -> str
+    (if (fx= j n) ""
+      (let ((flags (k/rnd seed (fx+ 20 j) 64)) (useless (fx= (k/rnd seed (fx+ 40 j) 2) 0)))
+        (cat (k/le32 (cond ((fx= j hit) (list (fxor (fxand flags 61) 2) (fx+ 1 (k/rnd seed (fx+ 60 j) 16))))
+                           ((fx> j hit) (list flags 1))
+                           (useless (list (fxand flags 61) 1))
+                           (t (list (fxor (fxand flags 61) 2) 0))))
+             (k/noise seed (fx+ 1000 (fx* 32 j)) 16) (queues seed (fx+ j 1) n hit)))))
+
+  ;; First compute family among n entries of x.
+  (def- queue! ((f int) (x str) (n i64)) -> int !ffi
+    (car (k/native "vulkan queue" (list x)
+                   (lambda ((bs (list int))) (call-c-fn (c-fn (c-ptr i64 i64) -> i64) f (car bs) (len x) n)))))
+
+  ;; The first usable family wins, unless the count or the bytes end before it.
+  (def- queue-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (k/rounds 0 n 0 (lambda ((i i64))
+      (let* ((seed (k/case-seed 26 i)) (cnt (fx+ 1 (k/rnd seed 1 8))) (hit (k/rnd seed 2 cnt)) (x (queues seed 0 cnt hit))
+             (f (car ps)))
+        (k/same (cat "vulkan queue " (str i)) (list hit hit (NONE) (NONE))
+          (list (queue! f x cnt) (queue! f x 99) (queue! f x hit) (queue! f (sub x 0 (fx- (fx* 24 (fx+ hit 1)) 1)) cnt)))))))
+
+  ;; Memory types that are not both host-visible and coherent, as (flags heap) words.
+  (def- memory-types ((seed i64) (j i64)) -> (list i64)
+    (if (fx= j 32) nil
+      (cons (nth (k/rnd seed (fx+ 10 j) 6) '(0 1 2 4 10 13)) (cons (k/rnd seed (fx+ 50 j) 4) (memory-types seed (fx+ j 1))))))
+
+  ;; Memory type choice for a VkPhysicalDeviceMemoryProperties image.
+  (def- memory! ((f int) (x str)) -> int !ffi
+    (car (k/native "vulkan memory" (list x) (lambda ((bs (list int))) (call-c-fn (c-fn (c-ptr i64) -> i64) f (car bs) (len x))))))
+
+  ;; A cached type wins even when it comes later. Without it the first coherent type does.
+  (def- memory-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (k/rounds 0 n 0 (lambda ((i i64))
+      (let* ((seed (k/case-seed 27 i)) (plain (k/rnd seed 1 31)) (cached (fx+ plain (fx+ 1 (k/rnd seed 2 (fx- 31 plain)))))
+             (f (car ps))
+             (x (k/put-words (k/le32 (cons 32 (memory-types seed 0))) (fx+ 4 (fx* 8 plain))
+                             (list (fxor 6 (nth (k/rnd seed 3 3) '(0 1 16))))))
+             (both (k/put-words x (fx+ 4 (fx* 8 cached)) (list (fxor 14 (k/rnd seed 4 2))))))
+        (k/same (cat "vulkan memory " (str i)) (list (NONE) plain cached plain cached (NONE) (NONE))
+          ;; Type 32 is past the fixed array, whatever the count says.
+          (list (memory! f (k/le32 (cons 4294967295 (append (memory-types seed 0) '(14 0))))) (memory! f x) (memory! f both)
+                (memory! f (k/put-words both 0 (list cached))) (memory! f (k/put-words both 0 '(4294967295)))
+                (memory! f (k/put-words both 0 (list plain))) (memory! f (sub both 0 259))))))))
+
+  ;; Checks device limits. Returns the status and the three caps.
+  (def- limits! ((f int) (x str) (cap i64)) -> (pair int (list str)) !ffi
+    (k/native "vulkan limits" (list x (k/fill 12))
+              (lambda ((bs (list int))) (call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) f (car bs) (len x) (nth 1 bs) cap))))
+
+  ;; Each of the five minimums is missed alone by one. Caps are reported either way and clamp to 65535.
+  (def- limit-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (k/rounds 0 n 0 (lambda ((i i64))
+      (let* ((seed (k/case-seed 28 i))
+             (more (lambda ((salt i64) (least i64)) (fx+ least (fx* (k/rnd seed (fx+ 60 salt) 2) (k/rnd seed salt 100000)))))
+             (f (car ps))
+             (allocs (k/rnd seed 1 4294967296)) (c0 (nth (k/rnd seed 2 4) (list 0 1 65535 (k/rnd seed 3 4294967296))))
+             (c1 (nth (k/rnd seed 4 4) (list 65536 0 65535 (k/rnd seed 5 65536))))
+             (clamp (lambda ((c i64)) (if (or (fx= c 0) (fx> c 65535)) 65535 c)))
+             (x (k/put-words (k/put-words (k/noise seed 1000 244) 32 (list (more 6 40) allocs)) 216
+                  (list (more 7 2048) c0 c1 (k/rnd seed 8 4294967296) (more 9 256) (more 10 64) (more 11 16))))
+             (caps (list (k/le32 (list allocs (clamp c0) (clamp c1))))))
+        (+ (k/same (cat "vulkan limits " (str i)) (cons 1 (cons x caps)) (let ((r (limits! f x 12))) (cons (car r) (cdr r))))
+           (k/total (k/maps (lambda ((m (list i64)))
+             (let ((y (k/put-words x (car m) (list (fx- (nth 1 m) 1)))))
+               (k/same (cat "vulkan limit at byte " (str (car m)) " round " (str i)) (cons 0 (cons y caps))
+                       (let ((r (limits! f y 12))) (cons (car r) (cdr r))))))
+             '((32 40) (216 2048) (232 256) (236 64) (240 16))) 0)
+           (k/same "vulkan limits short input" (list 0 (sub x 0 243) (k/fill 12))
+                   (let ((r (limits! f (sub x 0 243) 12))) (cons (car r) (cdr r))))
+           (k/same "vulkan limits short output" (list 0 x (k/fill 12)) (let ((r (limits! f x 11))) (cons (car r) (cdr r)))))))))
+
+  ;; Fixed-width C string field of an info record.
+  (def- field ((x str) (width i64)) -> str (let ((y (head x (fx- width 1)))) (cat y (k/repeat-byte (fx- width (len y)) 0))))
+
+  ;; Packs a VulkanInfo record from exact images.
+  (def- info! ((f int) (out i64) (props str) (meta str)) -> (pair int (list str)) !ffi
+    (k/native "vulkan info" (list (k/fill 440) props meta) (lambda ((bs (list int)))
+      (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64) -> i64) f (car bs) out (nth 1 bs) (len props) (nth 2 bs) (len meta)))))
+
+  ;; The whole 440-byte record from noisy inputs, with names that fill their fields and lack a terminator,
+  ;; and three buffers that are one byte short.
+  (def- info-checks ((ps (list int)) (n i64)) -> i64 !ffi
+    (k/rounds 0 n 0 (lambda ((i i64))
+      (let* ((seed (k/case-seed 29 i)) (name (k/repeat-byte (nth (k/rnd seed 1 4) (list 0 255 256 (k/rnd seed 2 257))) 71))
+             (path (k/repeat-byte (nth (k/rnd seed 3 4) (list 0 127 128 (k/rnd seed 4 129))) 47))
+             (w (lambda ((salt i64)) (k/rnd seed salt 4294967296))) (lost (k/rnd seed 5 2)) (counts (k/noise seed 900 24))
+             (f (car ps))
+             (props (cat (k/le32 (list (w 10) (w 11) (w 12) (w 13) (w 14))) name (bytes-byte 0)
+                         (k/noise seed 1000 (fx- 303 (len name))) (k/le32 (list (w 15)))))
+             (meta (cat (sub (cat path (bytes-byte 0) (k/noise seed 2000 128)) 0 128) counts
+                        (k/le32 (list (fx* lost (fx+ 1 (w 16))) (w 17)))))
+             (want (cat (field name 256) (field path 128) (k/le32 (list (w 10) (w 12) (w 13) (w 14) (w 15) 0 (fx- 1 lost) 0))
+                        counts)) (label (cat "vulkan info " (str i))))
+        (+ (k/same label (list 0 want props meta) (let ((r (info! f 440 props meta))) (cons (car r) (cdr r))))
+           (k/same (cat label " short output") (list -2 (k/fill 440))
+                   (let ((r (info! f 439 props meta))) (list (car r) (cadr r))))
+           (k/same (cat label " short properties") (list -2 (k/fill 440))
+                   (let ((r (info! f 440 (sub props 0 327) meta))) (list (car r) (cadr r))))
+           (k/same (cat label " short metadata") (list -2 (k/fill 440))
+                   (let ((r (info! f 440 props (sub meta 0 159)))) (list (car r) (cadr r)))))))))
+
+  ;; Calls one group of checks with the addresses of the exports it covers.
+  (defmacro covering (names checks lib n) `(k/exercised ,names (,checks (k/addresses ,lib ,names) ,n)))
+
+  ;; Runs n rounds for every host helper and returns the exports with their check counts.
+  (def vulkan-fuzz ((lib int) (n i64)) -> (list (pair (list str) i64)) !ffi
+    (list (covering '("vkops_copy_err" "vkops_format_vk_err") text-checks lib n)
+          (covering '("vkops_embed_ids_ok") id-checks lib n)
+          (covering '("vkops_job_check") job-checks lib n)
+          (covering '("vkops_dev_score") score-checks lib n)
+          (covering '("vkops_buf_size") size-checks lib n)
+          (covering '("vkops_has_ext") ext-checks lib n)
+          (covering '("vkops_compute_family") queue-checks lib n)
+          (covering '("vkops_pick_memory") memory-checks lib n)
+          (covering '("vkops_check_limits") limit-checks lib n)
+          (covering '("vkops_pack_info") info-checks lib n))))

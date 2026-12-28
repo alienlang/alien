@@ -1,0 +1,273 @@
+;;; Structure-aware fuzzing of the three SPIR-V verifier passes with the 15 shipped compute kernels.
+;;; Every kernel must pass all three. Each mutant then changes one word of the shader, or one field of the id table
+;;; between passes, and must give the exact error code and position.
+(module p3_io_fuzz_spirv
+  (import emit_vulkan_spirv :as emit)
+  (import p3_io_fuzz_kit :as k)
+  (import str :as s)
+  (export spirv-fuzz)
+
+  ;; One instruction: word offset, opcode and word count.
+  (struct Inst (pos i64) (op i64) (wc i64))
+
+  ;; ---- Shaders and tables ----
+
+  ;; Bytes of one generated C table of the production overlay.
+  (def- lut-part ((header str) (name str)) -> str
+    (let* ((open (string-find header "{" (string-find header name 0))) (close (string-find header "}" open)))
+      (bytes-concat (k/maps (lambda ((x str)) (bytes-byte (s/parse-int-strict (s/trim x))))
+                            (s/split-char (sub header (fx+ open 1) close) ",")))))
+
+  ;; Opcode metadata and id modes, 256 bytes each, exactly as the adapter passes them.
+  (def- production-lut () -> str
+    (let* ((header (emit/emit-vulkan-spirv-header))
+           (lut (cat (lut-part header "rt_spv_gen_op_meta[256]") (lut-part header "rt_spv_gen_op_idmode[256]"))))
+      (k/same "SPIR-V table size" 512 (len lut))
+      lut))
+
+  ;; Instructions after the five header words.
+  (def- instructions ((x str) (pos i64) (acc (list Inst))) -> (list Inst)
+    (if (fx>= (fx* 4 pos) (len x)) (reverse acc)
+      (let* ((w (bytes-u32-at x (fx* 4 pos))) (wc (fxshr w 16)))
+        (instructions x (fx+ pos wc) (cons (make-inst pos (fxand w 65535) wc) acc)))))
+
+  ;; Overwrites word i.
+  (def- set-word ((x str) (i i64) (v i64)) -> str (k/put-words x (fx* 4 i) (list v)))
+
+  ;; Error code and word or id position, packed like the passes return them.
+  (def- fault ((code i64) (pos i64)) -> i64 (fx+ (fxshl code 32) pos))
+
+  ;; Position of the result id within an instruction, or 0. Bits 4 and 5 of the metadata mark a type and a result.
+  (def- result-word ((lut str) (x Inst)) -> i64
+    (let ((meta (byte lut (inst-op x))))
+      (cond
+        ((fx= (fxand meta 32) 0) 0)
+        ((fx= (fxand meta 16) 0) 1)
+        (t 2))))
+
+  ;; Instructions with a result.
+  (def- with-result ((lut str) (xs (list Inst))) -> (list Inst)
+    (cond ((null xs) nil)
+          ((fx> (result-word lut (car xs)) 0) (cons (car xs) (with-result lut (cdr xs))))
+          (t (with-result lut (cdr xs)))))
+
+  ;; Instructions with the given opcode.
+  (def- of-op ((op i64) (xs (list Inst))) -> (list Inst)
+    (cond ((null xs) nil) ((fx= (inst-op (car xs)) op) (cons (car xs) (of-op op (cdr xs)))) (t (of-op op (cdr xs)))))
+
+  ;; Last element.
+  (def- last-inst ((xs (list Inst))) -> Inst (if (null (cdr xs)) (car xs) (last-inst (cdr xs))))
+
+  ;; ---- Calls ----
+
+  ;; Layout or flow pass. Returns the status and the id table, and checks that shader and tables stay unchanged.
+  (def- pass! ((f int) (label str) (words str) (ids str) (lut str)) -> (pair int str) !ffi
+    (let ((r (k/native label (list words ids lut) (lambda ((bs (list int)))
+               (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64) -> i64) f (car bs) (len words) (nth 1 bs) (len ids) (nth 2 bs)
+                          (len lut))))))
+      (k/check (cat label ": inputs changed") (and (equal (car (cdr r)) words) (equal (nth 2 (cdr r)) lut)))
+      (cons (car r) (nth 1 (cdr r)))))
+
+  ;; Interface pass over an id table.
+  (def- interface! ((f int) (label str) (ids str)) -> int !ffi
+    (car (k/native label (list ids) (lambda ((bs (list int))) (call-c-fn (c-fn (c-ptr i64) -> i64) f (car bs) (len ids))))))
+
+  ;; ---- Layout mutants ----
+
+  ;; One changed word at random instruction x: (shader . fault).
+  (def- layout-mutant ((m i64) (seed i64) (x str) (lut str) (xs (list Inst)) (bound i64)) -> (pair str i64)
+    (let* ((n (fx/ (len x) 4)) (one (nth (k/rnd seed 1 (length xs)) xs)) (pos (inst-pos one)) (rs (with-result lut xs))
+           (r (nth (fx+ 1 (k/rnd seed 2 (fx- (length rs) 1))) rs)) (first (car rs)) (id-at (fx+ (inst-pos r) (result-word lut r)))
+           (header (lambda ((wc i64) (op i64)) (fx+ (fxshl wc 16) op))))
+      (case m
+        ((0) (cons (set-word x pos (header 0 (inst-op one))) (fault 1 pos)))
+        ((1) (cons (set-word x pos (header (fx+ (fx- n pos) 1) (inst-op one))) (fault 1 pos)))
+        ((2) (cons (set-word x pos (header (inst-wc one) (nth (k/rnd seed 3 3) '(0 256 65535)))) (fault 2 pos)))
+        ((3) (cons (set-word x id-at bound) (fault 8 (inst-pos r))))
+        ((4) (cons (set-word x id-at 0) (fault 8 (inst-pos r))))
+        ((5) (cons (set-word x id-at (bytes-u32-at x (fx* 4 (fx+ (inst-pos first) (result-word lut first)))))
+                   (fault 9 (inst-pos r))))
+        ((6) (let ((end (last-inst xs))) (cons (sub x 0 (fx* 4 (inst-pos end))) (fault 14 (inst-pos end)))))
+        (else (cons (cat x (k/le32 '(65592))) (fault 6 n))))))
+
+  ;; First instruction from the list whose opcode is in ops.
+  (def- first-of ((ops (list i64)) (xs (list Inst))) -> Inst
+    (cond
+      ((null xs)
+       (error "P3_IO_FAILED: shader without the expected instruction"))
+      ((member (inst-op (car xs)) ops) (car xs))
+      (t (first-of ops (cdr xs)))))
+
+  ;; Inserts words at a word position.
+  (def- insert ((x str) (pos i64) (words (list i64))) -> str
+    (cat (sub x 0 (fx* 4 pos)) (k/le32 words) (sub x (fx* 4 pos) (len x))))
+
+  ;; Header word of an instruction.
+  (def- inst-word ((wc i64) (op i64)) -> i64 (fx+ (fxshl wc 16) op))
+
+  ;; Removes every instruction with this opcode.
+  (def- without-op ((x str) (op i64) (xs (list Inst))) -> str
+    (cat (sub x 0 20) (bytes-concat (k/maps (lambda ((i Inst))
+      (if (fx= (inst-op i) op) "" (sub x (fx* 4 (inst-pos i)) (fx* 4 (fx+ (inst-pos i) (inst-wc i)))))) xs))))
+
+  ;; Module rules that need an added or removed instruction: (shader . fault). Id bound has a table row and is unused.
+  (def- section-mutants ((x str) (xs (list Inst)) (bound i64)) -> (list (pair str i64))
+    (let* ((type (inst-pos (first-of '(19 20 21 22) xs))) (fn (first-of '(54) xs)) (fp (inst-pos fn)) (mem (first-of '(14) xs))
+           (mp (inst-pos mem))
+           (copy (lambda ((i Inst)) (k/maps (lambda ((j i64)) (bytes-u32-at x (fx* 4 (fx+ (inst-pos i) j))))
+                                            (upto 0 (inst-wc i))))) (next (fx+ fp (inst-wc fn))))
+      (list (cons (insert x type (list (inst-word 2 17) 1)) (fault 3 type))
+            (cons (insert x fp (list (inst-word 1 253))) (fault 4 fp))
+            (cons (insert x next (copy fn)) (fault 5 next))
+            (cons (insert x fp (list (inst-word 1 19))) (fault 7 fp))
+            (cons (insert x fp (list (inst-word 3 32) bound 12)) (fault 10 fp))
+            (cons (insert x fp (list (inst-word 3 59) 1 bound)) (fault 11 fp))
+            (cons (insert x type (list (inst-word 2 71) 1)) (fault 12 type))
+            (cons (insert x type (list (inst-word 3 72) 1 0)) (fault 12 type))
+            (cons (insert x type (list (inst-word 3 71) 0 2)) (fault 13 type))
+            (cons (insert x type (list (inst-word 3 71) (fx+ bound 1) 2)) (fault 13 type))
+            (cons (without-op x 14 xs) (fault 15 5))
+            (cons (insert x mp (copy mem)) (fault 15 5))
+            (cons (without-op x 15 xs) (fault 16 5))
+            (cons (without-op x 17 xs) (fault 16 5)))))
+
+  ;; Integers from i to n-1.
+  (def- upto ((i i64) (n i64)) -> (list i64) (if (fx= i n) nil (cons i (upto (fx+ i 1) n))))
+
+  ;; Control-flow rules that need an added instruction, against the table of the unchanged shader.
+  (def- block-mutants ((x str) (xs (list Inst)) (bound i64)) -> (list (pair str i64))
+    (let* ((labels (of-op 248 xs)) (one (car labels)) (after-one (fx+ (inst-pos one) 2))
+           (after-two (fx+ (inst-pos (cadr labels)) 2)) (label-id (bytes-u32-at x (fx* 4 (fx+ (inst-pos one) 1))))
+           (ptr (bytes-u32-at x (fx* 4 (fx+ (inst-pos (first-of '(32) xs)) 1)))) (end (inst-pos (last-inst (of-op 56 xs))))
+           (merge (first-of '(246 247) xs)) (after-merge (fx+ (inst-pos merge) (inst-wc merge)))
+           (first (car xs)) (wide (cons (inst-word 65 17) (k/maps (lambda ((j i64)) 0) (upto 0 64)))))
+      (list (cons (insert x 5 wide) (fault 17 5))
+            (cons (set-word x (inst-pos first) (inst-word 0 17)) (fault 1 5))
+            (cons (set-word x end (inst-word 2 56)) (fault 1 end))
+            (cons (insert x after-one (list (inst-word 2 248) label-id)) (fault 22 after-one))
+            (cons (insert x (inst-pos (first-of '(54) xs)) (list (inst-word 2 248) label-id))
+                  (fault 22 (inst-pos (first-of '(54) xs))))
+            (cons (insert x end (list (inst-word 1 253))) (fault 24 end))
+            (cons (insert x after-merge (list (inst-word 1 253))) (fault 25 after-merge))
+            (cons (insert x after-two (list (inst-word 4 59) ptr bound 7)) (fault 26 after-two))
+            (cons (insert x end (list (inst-word 4 59) ptr bound 7)) (fault 26 end))
+            (cons (insert x after-one (list (inst-word 4 59) ptr bound 12)) (fault 27 after-one))
+            (cons (insert x after-one (list (inst-word 3 59) ptr bound)) (fault 27 after-one)))))
+
+  ;; ---- Flow mutants ----
+
+  ;; One changed operand of an OpStore from the first half or of the entry point, or a lost OpReturn:
+  ;; (shader . fault). Id bound has a table row but no definition, so it is undefined, and bound + 1 is out of range.
+  (def- flow-mutant ((m i64) (seed i64) (x str) (lut str) (xs (list Inst)) (bound i64)) -> (pair str i64)
+    (let* ((stores (of-op 62 xs)) (st (nth (k/rnd seed 1 (fx+ 1 (fx/ (length stores) 2))) stores)) (entry (first-of '(15) xs))
+           (pos (inst-pos st)) (operand (fx+ pos (fx+ 1 (k/rnd seed 2 2))))
+           (label-id (bytes-u32-at x (fx* 4 (fx+ 1 (inst-pos (car (of-op 248 xs)))))))
+           (late (last-inst (values-after pos lut xs)))
+           (put (lambda ((v i64)) (set-word x operand v))))
+      (case m
+        ((0) (cons (put 0) (fault 18 pos)))
+        ((1) (cons (put (fx+ bound 1)) (fault 18 pos)))
+        ((2) (cons (put bound) (fault 19 pos)))
+        ((3) (cons (put label-id) (fault 20 pos)))
+        ((4) (cons (put (bytes-u32-at x (fx* 4 (fx+ (inst-pos late) (result-word lut late))))) (fault 21 pos)))
+        ;; The function and the last interface id of the entry point, on both sides of its literal name.
+        ((5) (cons (set-word x (fx+ (inst-pos entry) 2) (fx+ bound 1)) (fault 18 (inst-pos entry))))
+        ((6) (cons (set-word x (fx+ (inst-pos entry) (fx- (inst-wc entry) 1)) (fx+ bound 1)) (fault 18 (inst-pos entry))))
+        (else (let* ((ret (last-inst (of-op 253 xs))) (end (last-inst (of-op 56 xs))))
+                (cons (set-word x (inst-pos ret) 65536) (fault 23 (inst-pos end))))))))
+
+  ;; Value definitions after a position.
+  (def- values-after ((pos i64) (lut str) (xs (list Inst))) -> (list Inst)
+    (cond ((null xs) nil)
+          ((and (fx> (inst-pos (car xs)) pos) (fx> (result-word lut (car xs)) 0) (not (fx= (inst-op (car xs)) 248)))
+           (cons (car xs) (values-after pos lut (cdr xs))))
+          (t (values-after pos lut (cdr xs)))))
+
+  ;; ---- Interface mutants ----
+
+  ;; Field number i of an id row: 0 opcode, 1 storage class, 2 pointee, 3 decorations, 4 members, 5 offsets, 6 local.
+  (def- field ((ids str) (id i64) (i i64)) -> i64 (bytes-u32-at ids (fx+ (fx* 32 id) (fx* 4 i))))
+
+  ;; Overwrites one field.
+  (def- set-field ((ids str) (id i64) (i i64) (v i64)) -> str (k/put-words ids (fx+ (fx* 32 id) (fx* 4 i)) (list v)))
+
+  ;; First global variable from id on in storage class sc, or in any class for -1, whose field i of itself (depth 0)
+  ;; or of its pointer type (depth 1) equals v.
+  (def- first-var ((ids str) (id i64) (sc i64) (depth i64) (v i64)) -> i64
+    (cond ((fx>= (fx* 32 id) (len ids)) 0)
+          ((and (fx= (field ids id 0) 59) (fx= (field ids id 6) 0) (or (fx= sc -1) (fx= (field ids id 1) sc))
+                (case depth ((-1) t) ((0) (fx= (field ids id 2) v)) (else (fx= (field ids (field ids id 2) 2) v)))) id)
+          (t (first-var ids (fx+ id 1) sc depth v))))
+
+  ;; First id with this opcode.
+  (def- first-op ((ids str) (id i64) (op i64)) -> i64
+    (cond ((fx>= (fx* 32 id) (len ids)) 0) ((fx= (field ids id 0) op) id) (t (first-op ids (fx+ id 1) op))))
+
+  ;; Clears one bit of a field that has it set.
+  (def- clear-bit ((ids str) (id i64) (i i64) (bit i64)) -> str
+    (k/check "SPIR-V bit is set" (fx> (fxand (field ids id i) bit) 0))
+    (set-field ids id i (fxxor (field ids id i) bit)))
+
+  ;; One changed field of a valid table: (table . fault). A shared type reports the first variable that uses it.
+  (def- interface-mutant ((m i64) (seed i64) (ids str)) -> (pair str i64)
+    (let* ((sb (first-var ids 1 12 -1 0)) (ptr (field ids sb 2)) (st (field ids ptr 2)) (push (first-var ids 1 9 -1 0))
+           (pst (field ids (field ids push 2) 2))
+           (input (first-var ids 1 1 -1 0)) (runtime (first-op ids 1 29)))
+      (case m
+        ((0) (cons (clear-bit ids sb 3 (nth (k/rnd seed 1 2) '(2 4))) (fault 30 sb)))
+        ((1) (cons (set-field ids sb 2 (nth (k/rnd seed 1 2) (list 0 st))) (fault 28 sb)))
+        ((2) (cons (set-field ids ptr 0 21) (fault 28 (first-var ids 1 -1 0 ptr))))
+        ((3) (cons (set-field ids ptr 2 (nth (k/rnd seed 1 2) (list 0 (fx/ (len ids) 32))))
+                   (fault 29 (first-var ids 1 -1 0 ptr))))
+        ((4) (cons (case (k/rnd seed 1 3) ((0) (set-field ids st 0 21)) ((1) (clear-bit ids st 3 1))
+                     (else (clear-bit ids st 5 1))) (fault 31 (first-var ids 1 -1 1 st))))
+        ((5) (cons (case (k/rnd seed 1 3) ((0) (set-field ids pst 0 21)) ((1) (clear-bit ids pst 3 1))
+                     (else (clear-bit ids pst 5 (fxshl 1 (k/rnd seed 2 (field ids pst 4)))))) (fault 32 push)))
+        ((6) (cons (clear-bit ids input 3 8) (fault 33 input)))
+        ((7) (cons (set-field ids sb 1 (nth (k/rnd seed 1 3) '(2 7 13))) (fault 34 sb)))
+        ((8) (cons (clear-bit ids runtime 3 16) (fault 35 runtime)))
+        (else (cons (set-field (set-field ids sb 1 9) sb 2 (field ids push 2)) (fault 36 0))))))
+
+  ;; ---- Rounds ----
+
+  ;; Status only.
+  (def- status! ((f int) (label str) (words str) (ids str) (lut str)) -> int !ffi (car (pass! f label words ids lut)))
+
+  ;; Runs a list of (shader . fault) through one pass.
+  (def- expect-all! ((f int) (label str) (ids str) (lut str) (ms (list (pair str i64))) (i i64)) -> i64 !ffi
+    (if (null ms) i
+      (progn (k/same (cat label (str i)) (cdr (car ms)) (status! f label (car (car ms)) ids lut))
+             (expect-all! f label ids lut (cdr ms) (fx+ i 1)))))
+
+  ;; One kernel through all passes, then all 8 layout, 8 flow and 10 interface mutants, 14 section and 11 block
+  ;; rules, and the short-table errors.
+  (def- kernel-round! ((ps (list int)) (lut str) (kernel i64) (i i64)) -> i64 !ffi
+    (let* ((x (k/le32 (emit/emit-spv-kernel kernel))) (bound (bytes-u32-at x 12)) (xs (instructions x 5 nil))
+           (seed (k/case-seed 32 i))
+           (blank (k/repeat-byte (fx* 32 bound) 0)) (label (cat "SPIR-V round " (str i) " kernel " (str kernel) " "))
+           (layout (car ps)) (flow (nth 1 ps)) (interface (nth 2 ps))
+           (r (pass! layout (cat label "layout") x blank lut)) (ids (cdr r)) (wide (cat ids (k/repeat-byte 32 0)))
+           (salt (lambda ((m i64)) (fx+ (fx* seed 32) m))))
+      (+ (k/same (cat label "is valid") '(0 0 0)
+                 (list (car r) (status! flow (cat label "flow") x ids lut) (interface! interface (cat label "interface") ids)))
+         (k/rounds 0 8 0 (lambda ((m i64))
+                           (let ((b (layout-mutant m (salt m) x lut xs bound)) (who (cat label "layout mutation " (str m))))
+                             (k/same who (cdr b) (status! layout who (car b) blank lut)))))
+         (k/rounds 0 8 0 (lambda ((m i64))
+                           (let ((b (flow-mutant m (salt (fx+ 8 m)) x lut xs bound)) (who (cat label "flow mutation " (str m))))
+                             (k/same who (cdr b) (status! flow who (car b) wide lut)))))
+         (k/rounds 0 10 0 (lambda ((m i64))
+                            (let ((b (interface-mutant m (salt (fx+ 16 m)) ids)) (who (cat label "interface mutation " (str m))))
+                              (k/same who (cdr b) (interface! interface who (car b))))))
+         (expect-all! layout (cat label "section rule ") (cat blank (k/repeat-byte 32 0)) lut (section-mutants x xs bound) 0)
+         (expect-all! flow (cat label "block rule ") wide lut (block-mutants x xs bound) 0)
+         (k/same (cat label "short tables") (list (fault 1 0) (fault 1 0) (fault 1 0) (fault 1 0) (fault 28 0))
+           (list (status! layout "short ids" x (sub blank 0 63) lut) (status! layout "short table" x blank (sub lut 0 511))
+                 (status! flow "short ids" x (sub ids 0 63) lut) (status! flow "short table" x ids (sub lut 0 511))
+                 (interface! interface "short ids" (sub ids 0 63)))))))
+
+  ;; n rounds, one kernel each in turn. Returns the exports with their check count.
+  (def spirv-fuzz ((lib int) (n i64)) -> (pair (list str) i64) !ffi
+    (let* ((names '("spv_as_verify_layout" "spv_as_verify_flow" "spv_as_verify_interface")) (ps (k/addresses lib names))
+           (lut (production-lut)))
+      (k/exercised names (k/rounds 0 n 0 (lambda ((i i64)) (kernel-round! ps lut (fxmod i 15) i)))))))
