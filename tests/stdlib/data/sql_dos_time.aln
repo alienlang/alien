@@ -5,7 +5,9 @@
 ;;; O(calls^2) aggregate collection. Over a 100-row table, a 500-term UNION (50,000 distinct rows), a 500-term
 ;;; compound alternating UNION ALL and UNION (50,000 rows) and one alternating UNION ALL and EXCEPT (25,100 rows) must
 ;;; each finish in under 2.5 s, and a SELECT of 16,000 distinct aggregate calls must be rejected with SQLite's
-;;; "more than 2000 aggregate terms" in under 1 s (best of 3 runs each). Run with `--strict-types --caps io`.
+;;; "more than 2000 aggregate terms" in under 1 s (best of 3 runs each). A join and a GROUP BY on 20 columns of 12,000 rows
+;;; that differ only in the first one must finish in under 2.5 s: a list hash reads only the first parts of a key, so a
+;;; key that lists its columns backward puts every row in one bucket. Run with `--strict-types --caps io`.
 
 (import store.sql :as sql)
 (import result :as r)
@@ -30,6 +32,12 @@
 ;; The same 500 terms joined alternately by UNION ALL and op (" UNION " or " EXCEPT ").
 (def- alt-sql ((op str)) -> str
   (count-sql (cat "SELECT a FROM t" (string-join (alt-terms op 499 nil) ""))))
+
+;; Joins a 20-column table of 12,000 rows with itself on every column and groups the result by all of them.
+(def- wide-sql () -> str
+  (let ((zeros (th/rep "0" 19 ", ")))
+    (cat "CREATE TABLE w (" (th/numbered "c" "" 0 20 ", ") "); INSERT INTO w VALUES " (th/numbered "(" (cat ", " zeros ")") 0 12000 ", ")
+         "; SELECT count(*) FROM (SELECT a.c0, group_concat(a.c1) FROM w a JOIN w b USING (" (th/numbered "c" "" 0 20 ", ") ") GROUP BY " (th/numbered "a.c" "" 0 20 ", ") ")")))
 
 ;; Outcome of a script: the first value of its last result, or "ERR: <message>".
 (def- outcome ((s str)) -> str
@@ -57,7 +65,7 @@
         (best-us s want (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best))
         -1))))
 
-;; Failure message for a timed compound query, or "" when it returned want within 2.5 s.
+;; Failure message for a timed query, or "" when it returned want within 2.5 s.
 (def- compound-fail ((label str) (want str) (us i64)) -> str
   (cond
     ((fx< us 0) (cat "FAIL: " label " did not return " want))
@@ -100,12 +108,14 @@
   (let* ((u-us (best-us (union-sql) "50000" 3 -1))
          (ua-us (best-us (alt-sql " UNION ") "50000" 3 -1))
          (ea-us (best-us (alt-sql " EXCEPT ") "25100" 3 -1))
+         (w-us (best-us (wide-sql) "12000" 3 -1))
          (a-us (best-us (cat "SELECT " (th/sql-aggregate-cols 0 16000 nil)) "ERR: sql: more than 2000 aggregate terms" 3 -1))
          (tr-us (trim-dos-us))
          (fails (reverse (->> nil
                               (add-fail (compound-fail "500-term UNION" "50000" u-us))
                               (add-fail (compound-fail "500-term UNION ALL/UNION" "50000" ua-us))
-                              (add-fail (compound-fail "500-term UNION ALL/EXCEPT" "25100" ea-us))))))
+                              (add-fail (compound-fail "500-term UNION ALL/EXCEPT" "25100" ea-us))
+                              (add-fail (compound-fail "20-column join and GROUP BY" "12000" w-us))))))
     (cond
       ((pairp fails) (string-join fails "; "))
       ((fx< a-us 0) "FAIL: 16,000 aggregate calls were not rejected with \"more than 2000 aggregate terms\"")
@@ -113,4 +123,4 @@
       ((fx< tr-us 0) "FAIL: trim/ltrim/rtrim correctness check failed")
       ((fx>= tr-us 500000) (cat "FAIL: 16k x 16k trim took " (str tr-us) " us (limit 500000)"))
       (t (cat "SQL_DOS_OK union_us=" (str u-us) " union_all_union_us=" (str ua-us) " union_all_except_us=" (str ea-us)
-              " aggs_us=" (str a-us) " trim_us=" (str tr-us))))))
+              " wide_us=" (str w-us) " aggs_us=" (str a-us) " trim_us=" (str tr-us))))))

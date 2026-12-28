@@ -1684,6 +1684,177 @@
       (funcall each "union-text-eq" "SELECT x AS k FROM s UNION ALL SELECT x FROM i" "=" "NULL, 0; 1, 0; 7, 0; '01', 1; 'b', 1")
       (funcall each "union-text-ne" "SELECT x AS k FROM s UNION ALL SELECT x FROM i" "<>" "NULL, 0; 1, 4; 7, 4; '01', 3; 'b', 3"))))
 
+;; Joins, GROUP BY and DISTINCT must match values exactly as comparison does: 1 = 1.0, 0 = -0.0, 1 <> '1', NULL joins
+;; nothing but groups with NULL, and integers on both sides of the 61-bit fixnum range equal the reals of the same value.
+(def- t-key-values ((tl Tally)) -> Tally
+  (let ((kd (run (sql/sql-open)
+               (cat "CREATE TABLE k (id INTEGER PRIMARY KEY, v); "
+                    "INSERT INTO k VALUES (1, 1), (2, 1.0), (3, '1'), (4, NULL), (5, 2.5), (6, 'a'), (7, 0), (8, -0.0), (9, 1152921504606846975), (10, 1152921504606846976), (11, 1152921504606846976.0), (12, -1152921504606846976), (13, -1152921504606846977), (14, 'a'), (15, NULL), (16, 9223372036854775807), (17, 9223372036854775808.0), (18, '2.5'), (19, ''); "
+                    "CREATE TABLE n (id INTEGER PRIMARY KEY, i INTEGER, t TEXT, r REAL); "
+                    "INSERT INTO n VALUES (1, 1, '1', 1), (2, 1152921504606846976, '2.5', 2.5), (3, NULL, NULL, NULL), (4, 0, 'a', 1152921504606846976.0), (5, -1152921504606846977, '01', 0)"))))
+    (->> tl
+      (ck "key-join-any" "1, 2; 2, 1; 6, 14; 7, 8; 8, 7; 10, 11; 11, 10; 14, 6" (qdb kd "SELECT x.id, y.id FROM k x JOIN k y ON x.v = y.v WHERE x.id <> y.id"))
+      (ck "key-join-int" "1, 1; 1, 2; 1, 3; 2, 10; 2, 11; 4, 7; 4, 8; 5, 13" (qdb kd "SELECT n.id, k.id FROM n JOIN k ON n.i = k.v"))
+      (ck "key-join-text" "1, 3; 2, 18; 4, 6; 4, 14" (qdb kd "SELECT n.id, k.id FROM n JOIN k ON n.t = k.v"))
+      (ck "key-join-real" "1, 1; 1, 2; 1, 3; 2, 5; 2, 18; 4, 10; 4, 11; 5, 7; 5, 8" (qdb kd "SELECT n.id, k.id FROM n JOIN k ON n.r = k.v"))
+      (ck "key-group" "2, 4, '4,15'; 1, 13, '13'; 1, 12, '12'; 2, 7, '7,8'; 2, 1, '1,2'; 1, 5, '5'; 1, 9, '9'; 2, 10, '10,11'; 1, 16, '16'; 1, 17, '17'; 1, 19, '19'; 1, 3, '3'; 1, 18, '18'; 2, 6, '6,14'" (qdb kd "SELECT COUNT(*), MIN(id), group_concat(id) FROM k GROUP BY v"))
+      (ck "key-distinct" "1; '1'; NULL; 2.5; 'a'; 0; 1152921504606846975; 1152921504606846976; -1152921504606846976; -1152921504606846977; 9223372036854775807; 9.223372036854776e+18; '2.5'; ''" (qdb kd "SELECT DISTINCT v FROM k"))
+      (ck "key-distinct-two" "1, 0; '1', 1; NULL, 0; 2.5, 0; 'a', 1; 0, 0" (qdb kd "SELECT DISTINCT v, typeof(v) = 'text' FROM k WHERE id < 9"))
+      (ck "key-distinct-agg" "5, 4.5, '1,1,2.5,a,0'" (qdb kd "SELECT COUNT(DISTINCT v), SUM(DISTINCT v), group_concat(DISTINCT v) FROM k WHERE id < 9"))
+      (ck "key-distinct-group" "0, 3, 1.0, 0.3333333333333333, 'a'; 1, 4, 4.5, 1.125, '1'" (qdb kd "SELECT id % 2, COUNT(DISTINCT v), TOTAL(DISTINCT v), AVG(DISTINCT v), MAX(DISTINCT v) FROM k WHERE id < 9 GROUP BY id % 2"))
+      (ck "key-join-text-expr" "1, 1; 1, 3; 2, 5; 2, 18" (qdb kd "SELECT n.id, k.id FROM n JOIN k ON n.t = k.v + 0"))
+      (ck "key-join-text-real" "1, 1; 1, 2; 1, 3; 3, 1; 3, 2; 3, 3" (qdb kd "SELECT x.id, y.id FROM (SELECT id, v || '.0' AS s FROM k WHERE id < 4) x JOIN k y ON CAST(x.s AS TEXT) = y.v * 1.0"))
+      (ck "key-parts-aff" "1, 3" (qdb kd "SELECT n.id, k.id FROM n JOIN k ON n.i = k.v AND n.t = k.v"))
+      (ck "key-parts-aff-flip" "1, 3" (qdb kd "SELECT n.id, k.id FROM n JOIN k ON n.t = k.v AND n.i = k.v"))
+      (ck "pair-arith-aff" "1, 2; 1, 5; 5, 1; 5, 2; 5, 3; 5, 5" (qdb kd "SELECT n.id, k.id FROM n JOIN k ON n.t < k.v + 0 AND k.id < 9"))
+      (ck "pair-const-aff" "1, 1; 1, 2; 2, NULL; 3, NULL; 4, NULL; 5, 1; 5, 2" (qdb kd "SELECT n.id, k.id FROM n LEFT JOIN k ON n.t < 2 AND k.id < 3"))
+      (ck "scan-wide" "10; 11" (qdb kd "SELECT id FROM k WHERE v > 1152921504606846975 AND v < 9223372036854775807"))
+      (ck "scan-is" "1, 1, 1; 2, 1, 1; 6, 0, 1; 14, 0, 1" (qdb kd "SELECT id, v IS 1, v IS NOT 2.5 FROM k WHERE v IS 1.0 OR v IS 'a'"))
+      (ck "scan-is-real" "5" (qdb kd "SELECT id FROM k WHERE v IS 2.5"))
+      (ck "scan-is-text" "17" (qdb kd "SELECT COUNT(*) FROM k WHERE v IS NOT 'a'"))
+      (ck "scan-is-int" "17" (qdb kd "SELECT COUNT(*) FROM k WHERE v IS NOT 1"))
+      (ck "key-distinct-nulls" "2, 5, 'NULL,3,2'; 0, NULL, NULL" (cat (qdb kd "SELECT COUNT(DISTINCT x), SUM(DISTINCT x), group_concat(DISTINCT quote(x)) FROM (SELECT CASE WHEN id IN (2, 7, 9) THEN 3 WHEN id > 17 THEN id % 16 END AS x FROM k)") "; " (qdb kd "SELECT COUNT(DISTINCT NULL), SUM(DISTINCT NULL), AVG(DISTINCT NULL) FROM k")))
+      (ck "key-distinct-none" "0, NULL, NULL" (qdb kd "SELECT COUNT(DISTINCT v), SUM(DISTINCT v), group_concat(DISTINCT v) FROM k WHERE v IS NULL")))))
+
+;; Keys of several parts keep their order (a, b is not b, a) and matches keep input order. ON terms that compare two columns
+;; stop at the first false one, so a later term that would fail only runs for pairs that reach it.
+(def- t-key-parts ((tl Tally)) -> Tally
+  (let ((pd (run (sql/sql-open)
+               (cat "CREATE TABLE p (a, b, c, m); "
+                    "INSERT INTO p VALUES (1, 2, 'x', 1), (2, 1, 'x', 2), (1, 2, 'y', 3), ('1', 2, 'x', 4), (NULL, 2, 'x', 5), (1, NULL, 'x', 6), (1, 2.0, 'x', 7), (NULL, 2, 'x', 8); "
+                    "CREATE TABLE q (b, a, c, w); "
+                    "INSERT INTO q VALUES (2, 1, 'x', 10), (1, 2, 'x', 20), (2, 1, 'x', 30), (2, NULL, 'x', 40), (2, '1', 'y', 50);"))))
+    (->> tl
+      (ck "key-parts-join" "1, 10; 1, 30; 2, 20; 3, 10; 3, 30; 4, 50; 7, 10; 7, 30" (qdb pd "SELECT p.m, q.w FROM p JOIN q ON p.a = q.a AND p.b = q.b"))
+      (ck "key-parts-three" "1, 10; 1, 30; 2, 20; 7, 10; 7, 30" (qdb pd "SELECT p.m, q.w FROM p JOIN q ON p.a = q.a AND p.b = q.b AND p.c = q.c"))
+      (ck "key-parts-left" "1, 10; 1, 30; 2, 20; 3, 30; 4, 50; 5, NULL; 6, NULL; 7, 30; 8, NULL" (qdb pd "SELECT p.m, q.w FROM p LEFT JOIN q ON p.a = q.a AND p.b = q.b AND q.w > p.m * 4"))
+      (ck "key-parts-group" "NULL, 2, 2, 13; 1, NULL, 1, 6; 1, 2, 3, 11; 2, 1, 1, 2; '1', 2, 1, 4" (qdb pd "SELECT a, b, COUNT(*), SUM(m) FROM p GROUP BY a, b"))
+      (ck "key-parts-group3" "'x', NULL, 1, '6'; 'x', 1, 2, '2'; 'x', 2, NULL, '5,8'; 'x', 2, 1, '1,7'; 'x', 2, '1', '4'; 'y', 2, 1, '3'" (qdb pd "SELECT c, b, a, group_concat(m) FROM p GROUP BY c, b, a"))
+      (ck "key-parts-distinct" "2, 1; 1, 2; 2, '1'; 2, NULL; NULL, 1" (qdb pd "SELECT DISTINCT b, a FROM p"))
+      (ck "pair-mixed" "1, 30; 1, 40; 3, 50; 6, 30; 6, 40; 7, 30; 7, 40" (qdb pd "SELECT p.m, q.w FROM p JOIN q ON p.a < q.b AND p.m + q.w > 30 AND q.c = p.c"))
+      (ck "pair-is" "3, 10; 3, 30; 4, 50" (qdb pd "SELECT p.m, q.w FROM p JOIN q ON p.a IS q.a AND p.b >= q.b AND p.c <> q.c"))
+      (ck "pair-flip" "1, 50; 2, 20; 2, 50; 3, 50; 4, 50; 5, 50; 7, 50; 8, 50" (qdb pd "SELECT p.m, q.w FROM p JOIN q ON q.w > p.m AND p.b < q.a"))
+      (ck "bool-order" "5, NULL; 8, NULL; 2, 0; 4, 0; 1, 1; 3, 1; 6, 1; 7, 1" (qdb pd "SELECT m, (a = 1) AS e FROM p ORDER BY e, m"))
+      (ck "bool-mixed" "1; 3; 7" (qdb pd "SELECT m FROM p WHERE (a = 1) = (b = 2) AND (a = 1) < 2 AND (b = 2) > 0.5 AND (c = 'x') < 'z'"))
+      (ck "pair-left" "1, 10; 1, 20; 1, 30; 2, NULL; 3, NULL; 4, NULL; 5, NULL; 6, NULL; 7, NULL; 8, NULL" (qdb pd "SELECT p.m, q.w FROM p LEFT JOIN q ON p.m <= q.b AND q.a >= p.m AND q.c = p.c"))
+      (ck "pair-const" "1, NULL; 2, NULL; 3, 20; 3, 30; 3, 40; 4, 20; 4, 30; 4, 40; 5, NULL; 6, NULL; 7, NULL; 8, NULL" (qdb pd "SELECT p.m, q.w FROM p LEFT JOIN q ON p.m > 2 AND 5 > p.m AND q.w > 15 AND q.c = 'x'"))
+      (ck "pair-const-left" "1, 20; 2, NULL; 3, NULL; 4, NULL; 5, NULL; 6, NULL; 7, 20; 8, NULL" (qdb pd "SELECT p.m, q.w FROM p LEFT JOIN q ON p.a = 1 AND p.c <> 'y' AND q.a = p.b"))
+      (ck "pair-const-null" "1, NULL; 2, NULL; 3, NULL; 4, NULL; 5, NULL; 6, NULL; 7, NULL; 8, NULL" (qdb pd "SELECT p.m, q.w FROM p LEFT JOIN q ON q.w <> NULL AND 1 / (p.m - 1) = 1"))
+      (ck "pair-arith" "1, 10; 2, 20; 3, 30" (qdb pd "SELECT p.m, q.w FROM p JOIN q ON p.m * 10 = q.w AND q.b + p.m < 5.5"))
+      (ck "pair-arith-null" "1, 20; 2, 10; 2, 20; 2, 30; 2, 50; 3, 20; 4, 20; 7, 20" (qdb pd "SELECT p.m, q.w FROM p JOIN q ON p.a + q.a >= 3 AND p.b - 1 < q.b * 1.5"))
+      (ck "pair-arith-text" "1, 30; 1, 40; 1, 50; 3, 30; 3, 40; 3, 50; 4, 30; 4, 40; 4, 50; 6, 40; 6, 50; 7, 40; 7, 50" (qdb pd "SELECT p.m, q.w FROM p JOIN q ON p.a + p.c + q.b = 3 AND q.w - p.m > 25"))
+      (ck "pair-arith-wide" "1, 20; 2, 10; 2, 30; 2, 40; 2, 50" (qdb pd "SELECT p.m, q.w FROM p JOIN q ON p.m + 9223372036854775800 = 9223372036854775800 + q.b"))
+      (ck "pair-arith-is" "5, 40" (qdb pd "SELECT p.m, q.w FROM p JOIN q ON p.a + q.a IS NULL AND p.m + q.w IS 45"))
+      (ck "scan-or-two" "3; 4" (qdb pd "SELECT m FROM p WHERE c = 'y' OR a = '1'"))
+      (ck "topk-sub" "8, 6; 7, 5.0; 5, 3" (qdb pd "SELECT m, m - b FROM p ORDER BY m - b DESC, 1 LIMIT 3"))
+      (ck "topk-join-sub" "7, 16, -16; 6, 13, -13; 4, 11, -11" (qdb (run pd "CREATE TABLE r (id INTEGER PRIMARY KEY, x); INSERT INTO r VALUES (1, 2), (2, 7), (3, -4), (4, -7), (5, -5), (6, -7), (7, -9)") "SELECT p.m, p.m - r.x, r.x - p.m FROM p JOIN r ON r.id = p.m ORDER BY p.m - r.x DESC, 1 LIMIT 3"))
+      (ck "key-indexed" "1, 10; 1, 30; 2, 20; 3, 10; 3, 30; 4, 50; 6, 10; 6, 30; 7, 10; 7, 30" (qdb (run pd "CREATE INDEX qa ON q (a)") "SELECT p.m, q.w FROM p JOIN q ON q.a = p.a"))
+      (ck "key-indexed-left" "1, 10; 2, 20; 3, 10; 4, 50; 5, NULL; 6, NULL; 7, 10; 8, NULL" (qdb (run pd "CREATE INDEX qa ON q (a)") "SELECT p.m, q.w FROM p LEFT JOIN q ON q.a = p.a AND q.b = p.b AND q.w <> 30"))
+      (ck "key-indexed-expr" "2, 10; 2, 30; 3, 20" (qdb (run pd "CREATE INDEX qa ON q (a)") "SELECT p.m, q.w FROM p JOIN q ON q.a = p.m - 1"))
+      (ck "key-error-order" "ERR: sql: integer overflow" (qdb pd "SELECT 1 FROM p JOIN q ON p.m = CASE q.w WHEN 10 THEN abs(-9223372036854775807 - 1) ELSE 1 / 0 END"))
+      (ck "key-error-left" "ERR: sql: division by zero" (qdb pd "SELECT 1 FROM p JOIN q ON 6 / (p.m - 3) = q.a"))
+      (ck "pair-error-skipped" "0" (qdb pd "SELECT COUNT(*) FROM p JOIN q ON p.m > q.w AND 1 / (p.m - p.m + q.b - q.b) = 1"))
+      (ck "pair-error-raised" "ERR: sql: division by zero" (qdb pd "SELECT COUNT(*) FROM p JOIN q ON p.m < q.w AND 1 / (p.m - p.m + q.b - q.b) = 1"))
+      (ck "distinct-overflow" "ERR: sql: integer overflow" (qdb pd "SELECT SUM(DISTINCT b + 9223372036854775800 + m) FROM p WHERE m IN (1, 2, 3)")))))
+
+;; Joins f(i) for i in [lo, hi) with sep.
+(def- tabulate ((lo i64) (hi i64) (f (fn (i64) str)) (sep str)) -> str (string-join (tabulate-list lo (fx- hi 1) f nil) sep))
+(def- tabulate-list ((lo i64) (i i64) (f (fn (i64) str)) (acc (list str))) -> (list str)
+  (if (fx< i lo) acc (tabulate-list lo (fx- i 1) f (cons (funcall f i) acc))))
+;; Keys of 20 columns, more than a list hash reads. Each row has its id in one column and 0 in the others, so groups sort by
+;; how late that column comes, and rows 30 to 39 are stored twice.
+(def- t-wide-keys ((tl Tally)) -> Tally
+  (let* ((cols (lambda ((pre str) (post str) (sep str)) -> str (th/numbered pre post 0 20 sep)))
+         (vals (lambda ((id i64)) -> str (cat "(" (str id) ", " (tabulate 0 20 (lambda ((c i64)) -> str (if (fx= c (fxmod id 20)) (str id) "0")) ", ") ")")))
+         (wd (run (sql/sql-open) (cat "CREATE TABLE w (id INTEGER, " (funcall cols "c" "" ", ") "); INSERT INTO w VALUES " (tabulate 0 40 vals ", ") "; INSERT INTO w SELECT * FROM w WHERE id > 29")))
+         (on (tabulate 0 20 (lambda ((c i64)) -> str (cat "a.c" (str c) " = b.c" (str c))) " AND "))
+         (keys (funcall cols "c" "" ", ")) (back (tabulate 0 20 (lambda ((c i64)) -> str (cat "c" (str (fx- 19 c)))) ", "))
+         (grp (lambda ((ks str)) -> str (qdb wd (cat "SELECT group_concat(id || '*' || n) FROM (SELECT MIN(id) AS id, COUNT(*) AS n, group_concat(c0) FROM w GROUP BY " ks ")")))))
+    (->> tl
+      (ck "wide-group" "'0*1,19*1,39*2,18*1,38*2,17*1,37*2,16*1,36*2,15*1,35*2,14*1,34*2,13*1,33*2,12*1,32*2,11*1,31*2,10*1,30*2,9*1,29*1,8*1,28*1,7*1,27*1,6*1,26*1,5*1,25*1,4*1,24*1,3*1,23*1,2*1,22*1,1*1,21*1,20*1'" (funcall grp keys))
+      (ck "wide-group-back" "'0*1,20*1,1*1,21*1,2*1,22*1,3*1,23*1,4*1,24*1,5*1,25*1,6*1,26*1,7*1,27*1,8*1,28*1,9*1,29*1,10*1,30*2,11*1,31*2,12*1,32*2,13*1,33*2,14*1,34*2,15*1,35*2,16*1,36*2,17*1,37*2,18*1,38*2,19*1,39*2'" (funcall grp back))
+      (ck "wide-join" "70, 1815, 70" (qdb wd (cat "SELECT COUNT(*), SUM(a.id), SUM(a.id = b.id) FROM w a JOIN w b ON " on)))
+      (ck "wide-join-null" "69, 1810" (qdb (run wd "UPDATE w SET c19 = NULL WHERE id = 5") (cat "SELECT COUNT(*), SUM(a.id) FROM w a JOIN w b ON " on)))
+      (ck "wide-distinct" "40" (qdb wd (cat "SELECT COUNT(*) FROM (SELECT DISTINCT " keys " FROM w)"))))))
+
+;; Constants at the edges of the compiled scan predicates. Integers next to 2^53 differ although their doubles are equal, and
+;; a text constant of any length must match no text that differs from it in one byte, at any position.
+(def- t-scan-consts ((tl Tally)) -> Tally
+  (let* ((ed (run (sql/sql-open) "CREATE TABLE e (id INTEGER PRIMARY KEY, v); INSERT INTO e VALUES (1, 9007199254740992), (2, 9007199254740993), (3, 9007199254740994), (4, 9007199254740992.0), (5, -9007199254740992), (6, -9007199254740993), (7, -9007199254740992.0), (8, 'x'), (9, NULL)"))
+         (pd (run (sql/sql-open) "CREATE TABLE p (id INTEGER PRIMARY KEY, v, m); INSERT INTO p VALUES (1, 9007199254740992, 'm'), (2, 9007199254740993, 'm'), (3, 9007199254740992.0, 'm'), (4, -9007199254740992, 'm'), (5, -9007199254740993, 'm'), (6, -9007199254740992.0, 'm')"))
+         (abc "abcdefghijklmnop")
+         (near (lambda ((n i64)) -> str (tabulate 0 (fx+ n 1) (lambda ((i i64)) -> str (if (fx= i n) (cat "('" (sub abc 0 n) "')") (cat "('" (sub abc 0 i) "Z" (sub abc (fx+ i 1) n) "')"))) ", ")))
+         (td (run (sql/sql-open) (cat "CREATE TABLE s (v); INSERT INTO s VALUES (7), (NULL), " (tabulate 1 17 near ", "))))
+         (each (lambda ((f (fn (str str) str))) -> str (tabulate 1 16 (lambda ((n i64)) -> str (qdb td (funcall f (sub abc 0 n) (cat "Z" (sub abc 1 n))))) " "))))
+    (->> tl
+      (ck "int-2p53-eq" "2" (qdb ed "SELECT id FROM e WHERE v = 9007199254740993"))
+      (ck "int-2p53-lt" "1; 4; 5; 6; 7" (qdb ed "SELECT id FROM e WHERE v < 9007199254740993"))
+      (ck "int-2p53-ge" "2; 3; 8" (qdb ed "SELECT id FROM e WHERE v >= 9007199254740993"))
+      (ck "int-2p53-ne" "1; 2; 3; 4; 5; 7; 8" (qdb ed "SELECT id FROM e WHERE v <> -9007199254740993"))
+      (ck "int-2p53-neg" "6" (qdb ed "SELECT id FROM e WHERE v <= -9007199254740993"))
+      (ck "real-2p53-eq" "1; 3" (qdb pd "SELECT id FROM p WHERE v = 9007199254740992.0 AND m <> 'q'"))
+      (ck "real-2p53-gt" "2" (qdb pd "SELECT id FROM p WHERE v > 9007199254740992.0 AND m <> 'q'"))
+      (ck "real-2p53-neg-eq" "4; 6" (qdb pd "SELECT id FROM p WHERE v = -9007199254740992.0 AND m <> 'q'"))
+      (ck "real-2p53-neg-lt" "5" (qdb pd "SELECT id FROM p WHERE v < -9007199254740992.0 AND m <> 'q'"))
+      (ck "text-const-eq" "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1" (funcall each (lambda ((a str) (_b str)) -> str (cat "SELECT COUNT(*) FROM s WHERE v = '" a "' AND typeof(v) = 'text'"))))
+      (ck "text-const-ne" "151 151 151 151 151 151 151 151 151 151 151 151 151 151 151" (funcall each (lambda ((a str) (_b str)) -> str (cat "SELECT COUNT(*) FROM s WHERE v <> '" a "' AND typeof(v) = 'text'"))))
+      (ck "text-const-or" "2 2 2 2 2 2 2 2 2 2 2 2 2 2 2" (funcall each (lambda ((a str) (b str)) -> str (cat "SELECT COUNT(*) FROM s WHERE (v = '" a "' OR v = '" b "') AND typeof(v) = 'text'")))))))
+
+;; The row cap counts joined rows, null-extended rows and, at ten times the cap, candidate pairs that no row survives.
+(def- t-join-caps ((tl Tally)) -> Tally
+  (let ((q (lambda ((cap i64) (rows i64) (s str)) -> str
+             (qdb (run (sql/sql-open-limits cap 0) (cat "CREATE TABLE a (x INTEGER); INSERT INTO a VALUES " (th/numbered "(" ")" 0 rows ","))) s))))
+    (->> tl
+      (ck "pairs at the cap" "0" (funcall q 10 10 "SELECT COUNT(*) FROM a JOIN a b ON a.x > b.x + 10"))
+      (ck "column pairs at the cap" "0" (funcall q 10 10 "SELECT COUNT(*) FROM a JOIN a b ON a.x < b.x AND a.x > b.x"))
+      (ck "column pairs over the cap" "ERR: sql: row limit exceeded" (funcall q 12 11 "SELECT COUNT(*) FROM a JOIN a b ON a.x < b.x AND a.x > b.x"))
+      (ck "rows at the cap" "12" (funcall q 12 12 "SELECT COUNT(*) FROM a JOIN a b ON a.x = b.x"))
+      (ck "rows over the cap" "ERR: sql: row limit exceeded" (funcall q 12 5 "SELECT COUNT(*) FROM a JOIN a b ON a.x / 3 = b.x / 3"))
+      (ck "null rows at the cap" "11, 10" (funcall q 11 5 "SELECT COUNT(*), COUNT(b.x) FROM a LEFT JOIN a b ON a.x < b.x"))
+      (ck "null row over the cap" "ERR: sql: row limit exceeded" (funcall q 10 5 "SELECT COUNT(*) FROM a LEFT JOIN a b ON a.x < b.x WHERE b.x IS NULL"))
+      (ck "candidate cap before the next pair" "ERR: sql: row limit exceeded" (funcall q 12 11 "SELECT COUNT(*) FROM a JOIN a b ON CASE WHEN a.x + b.x = 20 THEN abs(-9223372036854775807 - 1) ELSE 0 END = 1"))
+      (ck "last pair under the cap" "ERR: sql: integer overflow" (funcall q 13 11 "SELECT COUNT(*) FROM a JOIN a b ON CASE WHEN a.x + b.x = 20 THEN abs(-9223372036854775807 - 1) ELSE 0 END = 1"))
+      (ck "largest cap" "10" (funcall q 1152921504606846975 5 "SELECT COUNT(*) FROM a JOIN a b ON a.x < b.x"))
+      (ck "match over the cap" "ERR: sql: row limit exceeded" (funcall q 10 5 "SELECT COUNT(*) FROM a LEFT JOIN a b ON a.x > b.x WHERE b.x IS NULL")))))
+
+;; Grouping by one integer, two texts and an integer with a text over a row-stored table, below, at and past the 64
+;; groups the accumulators start with, must agree with the same groups counted by DISTINCT.
+(def- t-group-growth ((tl Tally)) -> Tally
+  (let ((q (lambda ((g i64) (ks str)) -> str
+             (qdb (run (sql/sql-open)
+                    (cat "CREATE TABLE f (i INTEGER, s TEXT, u TEXT, v INTEGER, r REAL, m); INSERT INTO f (i, m) VALUES " (th/numbered "(" ", 'm')" 0 1200 ",")
+                         "; UPDATE f SET s = 's' || (i % 3), u = 'unit' || (i % " (str g) "), v = i % 50, r = i * 0.25, i = i % " (str g) ", m = CASE WHEN i % 2 = 0 THEN i ELSE m END"))
+                  (cat "SELECT COUNT(*), SUM(n), SUM(sv), SUM(sr), (SELECT COUNT(*) FROM (SELECT DISTINCT " ks " FROM f)) FROM (SELECT " ks ", COUNT(*) AS n, SUM(v) AS sv, SUM(r) AS sr FROM f WHERE m <> 'q' GROUP BY " ks ")")))))
+    (->> tl
+      (ck "growth int 20" "20, 1200, 29400, 179850.0, 20" (funcall q 20 "i"))
+      (ck "growth int 64" "64, 1200, 29400, 179850.0, 64" (funcall q 64 "i"))
+      (ck "growth int 65" "65, 1200, 29400, 179850.0, 65" (funcall q 65 "i"))
+      (ck "growth int 400" "400, 1200, 29400, 179850.0, 400" (funcall q 400 "i"))
+      (ck "growth texts 20" "60, 1200, 29400, 179850.0, 60" (funcall q 20 "s, u"))
+      (ck "growth texts 65" "195, 1200, 29400, 179850.0, 195" (funcall q 65 "s, u"))
+      (ck "growth int text 20" "60, 1200, 29400, 179850.0, 60" (funcall q 20 "i, s"))
+      (ck "growth int text 400" "1200, 1200, 29400, 179850.0, 1200" (funcall q 400 "i, s")))))
+
+;; Grouping by an expression collects rows in a table of 16 groups that doubles when it is full. At each size next to a
+;; doubling every row must be in the group of its key, in input order.
+(def- t-group-table ((tl Tally)) -> Tally
+  (let* ((gd (run (sql/sql-open) (cat "CREATE TABLE g (i INTEGER); INSERT INTO g VALUES " (th/numbered "(" ")" 0 400 ","))))
+         (q (lambda ((n i64)) -> str
+              (qdb gd (cat "SELECT COUNT(*), SUM(n), SUM(s), SUM(ks = k AND lo = k), SUM(one LIKE k || ',' || (k + " (str n) ") || ',%') FROM (SELECT i % " (str n) " AS k, COUNT(*) AS n, SUM(i) AS s, SUM(i % " (str n) ") / COUNT(*) AS ks, MIN(i) AS lo, group_concat(i) AS one FROM g GROUP BY i % " (str n) ")")))))
+    (->> tl
+      (ck "group table 15" "15, 400, 79800, 15, 15" (funcall q 15))
+      (ck "group table 16" "16, 400, 79800, 16, 16" (funcall q 16))
+      (ck "group table 17" "17, 400, 79800, 17, 17" (funcall q 17))
+      (ck "group table 32" "32, 400, 79800, 32, 32" (funcall q 32))
+      (ck "group table 33" "33, 400, 79800, 33, 33" (funcall q 33))
+      (ck "group table 64" "64, 400, 79800, 64, 64" (funcall q 64))
+      (ckb "group table order"
+        (let* ((ks "SELECT CASE i % 5 WHEN 0 THEN NULL WHEN 1 THEN i * 37 % 211 WHEN 2 THEN 't' || (i * 37 % 211) WHEN 3 THEN i * 37 % 211 + 0.5 ELSE 1152921504606846900 + i * 37 % 211 END AS k FROM g")
+               (a (qdb gd (cat "SELECT group_concat(quote(k)) FROM (SELECT k, group_concat(1) FROM (" ks ") GROUP BY k)"))))
+          (and (fx> (len a) 1500) (equal a (qdb gd (cat "SELECT group_concat(quote(k)) FROM (SELECT DISTINCT k FROM (" ks ") ORDER BY k)"))))))
+      (ck "group table 65" "65, 400, 79800, 65, 65" (funcall q 65))
+      (ck "group table 129" "129, 400, 79800, 129, 129" (funcall q 129)))))
+
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
               (fx-expr-fixtures)
@@ -1727,7 +1898,14 @@
               (t-insert-offsets)
               (t-rank-sort)
               (t-scan-binding)
-              (t-union-affinity))))
+              (t-union-affinity)
+              (t-key-values)
+              (t-key-parts)
+              (t-wide-keys)
+              (t-scan-consts)
+              (t-join-caps)
+              (t-group-growth)
+              (t-group-table))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
