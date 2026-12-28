@@ -12,9 +12,10 @@
 ;;;           (0xFEEDFACF, LC_SEGMENT_64 nreloc == 0, LC_SYMTAB 0 UND, N_PEXT, exact counts) +
 ;;;           deterministic SHA-256 + 0 leaked dynamic symbols in ext/ml/build/libalien_ml_rt.{so,dylib}.
 ;;;   Gate 3: Direct Pure-Alien C-ABI + seeded hostile fuzz across ALL 52 exports + Valgrind Memcheck
-;;;           + Clang trapping-UBSan (-fsanitize=undefined -fsanitize-trap=undefined) C11 boundary,
-;;;           64-bit fuzz, M2/M3 regressions, bad poss[1], production rt_ls_optimal_k, O(1) scans,
-;;;           and 4096-page R1 single-bucket colliding BT timing.
+;;;           + a Typed Alien-S boundary driver (w11_pure_drivers/cf_boundary.als) carrying the 64-bit
+;;;           edges, bad poss[1], production rt_ls_optimal_k, constant-time scans, 4096-page single-bucket
+;;;           colliding BT timing, bit-exact packing parity and a golden fuzz digest, also under Memcheck.
+;;;           Trapping UBSan covers only the 15-line shim that reaches the static inline rt_ls_optimal_k.
 ;;;   Gate 4: Live daemon tests (q4_g32 negative activations, CPU_LLAMA_VERIFY_F32 bad poss[1]->BAD_ARGS,
 ;;;           tiny CONCAT2 & rejected SDPA keep pool_threads==0, plus m14_spec_fast_kv_commit_test.aln).
 
@@ -23,6 +24,7 @@
 (import str :as s)
 (import ml.bin_codec :as bc)
 (import ml.runtime :as rt)
+(import ml.cabi_harness :as ch)
 (import ml_root_effect_helpers :only (find-tool))
 (import ml_root_pure_helpers :only (find-leaked-sym rd-u16 rd-u32))
 (import ml_root_str_pure_helpers :only (collect-nm-syms))
@@ -524,76 +526,11 @@
       "  0)")
     "\n"))
 
-;; C11 Clang trapping-UBSan header & extern declarations for Gate 3c.
-(def- ubsan-c-head () -> str
-  (string-join
-    (list
-      "#define _POSIX_C_SOURCE 200809L"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#include <time.h>"
-      "#include <limits.h>"
-      "#define CHK(cond, msg) do { if (!(cond)) { fprintf(stderr, \"UBSAN FAIL: %s\\n\", (msg)); return 1; } } while (0)"
-      "extern int64_t w7cf_partition_units(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_f32_all_finite(const uint8_t *, int64_t, int64_t);"
-      "extern int64_t w7cf_parse_gemm_epi_act(const uint8_t *, int64_t);"
-      "extern int64_t w7cf_gemm_epi_mb_step(int64_t);"
-      "extern int64_t w7cf_gemm_epi_pool_bounds(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_plan_gemm_epi(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_plan_ln_fwd(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
-      "extern int64_t w7cf_plan_ln_bwd(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
-      "extern int64_t w7cf_ew_chain_parse_step(const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_plan_ew_chain(int64_t, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t w7cf_ewp_plan_op(int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t w7cf_cpy_concat2_plan(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
-      "extern int64_t w7cf_cpy_strided_plan(const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_pin_parse_proc_stat(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t);"
-      "extern int64_t w7cf_pin_select_idle(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_wpack_parse_fmt(const uint8_t *, int64_t);"
-      "extern int64_t w7cf_wpack_q8_bytes(int64_t, int64_t);"
-      "extern int64_t w7cf_wpack_q4_bytes(int64_t, int64_t);"
-      "extern int64_t w7cf_wpack_q80_bytes(int64_t, int64_t);"
-      "extern int64_t w7cf_wpq_panel_range(int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_wpq_pack_q8_range(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t w7cf_wpq_pack_q4_range(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t w7cf_wpq0_pack_range(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t w7cf_plan_wpq_gemm(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_plan_wpq0_gemm(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_plan_wpack_qgemm(const uint8_t *,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
-      "extern int64_t w7cf_lv_bt_ht_cap(int64_t, int64_t, int64_t);"
-      "extern int64_t w7cf_lv_check_writable_bt(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_lv_check_kv_handles(const uint8_t *, int64_t, int64_t, const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_lv_validate_geom(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_lv_validate_meta(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t w7cf_lv_plan_workspace(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
-      "extern int64_t w7cf_lv_qkv_subranges(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_lv_worker_sched(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_f32_argmax_probe(const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_ls_qslot_sizes(int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_ls_validate_geom(const uint8_t *,int64_t,int64_t,const uint8_t *,int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
-      "extern int64_t w7cf_ls_plan_workspace(const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_ls_init_state(uint8_t *,int64_t,const uint8_t *,int64_t,int64_t,uint8_t *,int64_t,uint8_t *,int64_t);"
-      "extern int64_t w7cf_ls_next_step(uint8_t *,int64_t,const uint8_t *,int64_t,uint8_t *,int64_t,uint8_t *,int64_t,uint8_t *,int64_t);"
-      "extern int64_t w7cf_ls_fill_target_slots(const uint8_t *,int64_t,const uint8_t *,int64_t,const uint8_t *,int64_t,int64_t,int64_t,uint8_t *,int64_t,uint8_t *,int64_t,uint8_t *,int64_t);"
-      "extern int64_t w7cf_ls_commit_plain(uint8_t *,int64_t,int64_t,const uint8_t *,int64_t,int64_t,uint8_t *,int64_t,uint8_t *,int64_t);"
-      "extern int64_t w7cf_ls_commit_verify(uint8_t *,int64_t,const uint8_t *,int64_t,const uint8_t *,int64_t,const uint8_t *,int64_t,int64_t,int64_t,uint8_t *,int64_t,uint8_t *,int64_t);"
-      "extern int64_t w7cf_cfo_par_nt(int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t w7cf_verb_index(const uint8_t *, int64_t);"
-      "extern int64_t w7cf_verb_is_plan(int64_t);"
-      "extern int64_t w7cf_is_opt_none(const uint8_t *, int64_t);"
-      "extern int64_t w7cf_is_str_idle(const uint8_t *, int64_t);"
-      "extern int64_t w7cf_verb_sig(int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_cfo_plan_verb(const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_ce_validate_targets(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t w7cf_sdpa_head_seg(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w7cf_call_prod_optimal_k(int64_t, int64_t, int64_t, double, double);"
-      "static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);"
-      "  return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec; }")
-    "\n"))
-
-;; Companion C11 shim compiling production rt_ls_optimal_k directly from ext/ml/rt_cpu_fused_ops.h.
+;; The one C translation unit Gate 3 still needs, and the reason it needs it: rt_ls_optimal_k is a static
+;; inline in ext/ml/rt_cpu_fused_ops.h, so no production object carries a symbol for the Alien driver to
+;; call. Fourteen header includes and a one-line forwarder are the whole file. Clang compiles it with
+;; trapping UBSan, which means that forwarder and the production function it inlines are the only code
+;; in this gate that UBSan instruments, and the gate text says exactly that.
 (def- prod-optk-c () -> str
   (string-join
     (list
@@ -611,283 +548,54 @@
       "#include \"rt_ops.h\""
       "#include \"rt_gemm.h\""
       "#include \"rt_cpu_fused_ops.h\""
-      "int64_t w7cf_call_prod_optimal_k(int64_t acc, int64_t dr, int64_t km, double td, double tv) {"
-      "  return rt_ls_optimal_k(acc, dr, km, td, tv); }")
-    "\n"))
-
-;; C11 trapping-UBSan boundary tests for metadata, scheduling and workspace limits.
-(def- ubsan-c-boundaries () -> str
-  (string-join
-    (list
-      "static int test_c2_h1_h2_m2_m3(void) {"
-      "  /* C2: untrusted poss[1] in w7cf_lv_validate_meta */"
-      "  int32_t meta[10] = {1, 2, 0, 1, 0, 0, 0, 1, 0, 1};"
-      "  CHK(w7cf_lv_validate_meta((const uint8_t *)meta, 40, 2, 8, 16, 2, 4) == 0, \"C2 valid\");"
-      "  int32_t badp[5] = {17, 2000000000, -1, INT32_MIN, INT32_MAX};"
-      "  for (int i = 0; i < 5; ++i) { meta[3] = badp[i];"
-      "    CHK(w7cf_lv_validate_meta((const uint8_t *)meta, 40, 2, 8, 16, 2, 4) == 2, \"C2 reject bad poss[1]\"); }"
-      "  CHK(w7cf_lv_validate_meta((const uint8_t *)meta, 40, 2, 8, 16, INT64_MAX, 4) == 1, \"C2 huge width\");"
-      "  /* H1: w7cf_lv_worker_sched & w7cf_wpq_panel_range 64-bit overflows */"
-      "  int64_t sc[10]; int64_t bad_nt[6] = {0, -1, INT64_MIN, (1LL << 61), 1152921504606846976LL, INT64_MAX};"
-      "  for (int i = 0; i < 6; ++i) CHK(w7cf_lv_worker_sched(64, 32, 128, 1024, bad_nt[i], 0, (uint8_t *)sc, 80) == 0, \"H1 sched reject\");"
-      "  CHK(w7cf_lv_worker_sched(64, 32, 128, 1024, 1152921504606846975LL, 0, (uint8_t *)sc, 80) == 1, \"H1 sched max ok\");"
-      "  /* R3 M2: w7cf_lv_worker_sched(INT64_MAX, 16, 1, 1, 1, 0) -> w7cf_lv_qkv_subranges exact tail, 0 wrap */"
-      "  CHK(w7cf_lv_worker_sched(INT64_MAX, 16, 1, 1, 1, 0, (uint8_t *)sc, 80) == 1, \"M2 sched INT64_MAX\");"
-      "  int64_t uq = sc[0], uk = sc[1], sub[6];"
-      "  CHK(uq == ((INT64_MAX >> 4) + 1) && uk == 1, \"M2 sched uq/uk exact\");"
-      "  CHK(w7cf_lv_qkv_subranges(uq, uk, INT64_MAX, 16, uq - 1, uq, (uint8_t *)sub, 48) == 1, \"M2 qkv tail ok\");"
-      "  CHK(sub[0] == 9223372036854775792LL && sub[1] == 9223372036854775807LL && sub[2] == 0 && sub[3] == 0 && sub[4] == 0 && sub[5] == 0, \"M2 exact tail [9223372036854775792, 9223372036854775807)\");"
-      "  CHK(w7cf_lv_qkv_subranges(uq, uk, INT64_MAX, 16, uq - 1, INT64_MAX, (uint8_t *)sub, 48) == 1, \"M2 qkv wide u1 ok\");"
-      "  CHK(sub[0] == 9223372036854775792LL && sub[1] == 9223372036854775807LL && sub[2] == 0 && sub[3] == 16 && sub[4] == 0 && sub[5] == 16, \"M2 wide u1 clamped non-negative\");"
-      "  CHK(w7cf_lv_qkv_subranges(uq + 1, 1, INT64_MAX, 16, 0, 1, (uint8_t *)sub, 48) == 0, \"M2 reject uq > ceil(INT64_MAX/16)\");"
-      "  CHK(w7cf_lv_qkv_subranges(1, uq + 1, 16, INT64_MAX, 0, 1, (uint8_t *)sub, 48) == 0, \"M2 reject uk > ceil(INT64_MAX/16)\");"
-      "  /* R3 M3: w7cf_ls_plan_workspace kd + 1 overflow & kd > 15 fail-closed */"
-      "  int64_t lreq[14] = {32, 32, 32, 32, 32, INT64_MAX, 0, 0, 1, 32, 1, 64, 64, 16777216};"
-      "  int64_t lpln[19];"
-      "  CHK(w7cf_ls_plan_workspace((const uint8_t *)lreq, sizeof(lreq), (uint8_t *)lpln, sizeof(lpln)) == 0, \"M3 kd=INT64_MAX rejected\");"
-      "  lreq[5] = 16; CHK(w7cf_ls_plan_workspace((const uint8_t *)lreq, sizeof(lreq), (uint8_t *)lpln, sizeof(lpln)) == 0, \"M3 kd=16 rejected\");"
-      "  lreq[5] = -1; CHK(w7cf_ls_plan_workspace((const uint8_t *)lreq, sizeof(lreq), (uint8_t *)lpln, sizeof(lpln)) == 0, \"M3 kd=-1 rejected\");"
-      "  lreq[5] = 15; CHK(w7cf_ls_plan_workspace((const uint8_t *)lreq, sizeof(lreq), (uint8_t *)lpln, sizeof(lpln)) == 1 && lpln[0] == 16, \"M3 kd=15 valid\");"
-      "  int64_t rng[2]; uint64_t seed = 0x9e3779b97f4a7c15ULL;"
-      "  int64_t cases[4][3] = {{INT64_MAX, 1LL<<61, 1LL<<62}, {INT64_MAX, (1LL<<62)-1, 1LL<<62},"
-      "                         {(1LL<<62)-1, (1LL<<61)-1, 1LL<<62}, {INT64_MAX, INT64_MAX-1, INT64_MAX}};"
-      "  for (int i = 0; i < 4; ++i) {"
-      "    int64_t ng = cases[i][0], tid = cases[i][1], nt = cases[i][2];"
-      "    int64_t rc = w7cf_wpq_panel_range(ng, tid, nt, (uint8_t *)rng, 16);"
-      "    int64_t eg0 = (int64_t)(((__int128)ng * tid) / nt), eg1 = (int64_t)(((__int128)ng * (tid + 1)) / nt);"
-      "    CHK(rng[0] == eg0 && rng[1] == eg1 && rng[0] <= rng[1] && rc == (eg0 < eg1), \"H1 panel_range exact\"); }"
-      "  for (int i = 0; i < 512; ++i) {"
-      "    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;"
-      "    int64_t nt = (int64_t)((seed & 0x7fffffffffffffffULL) | 1ULL);"
-      "    int64_t ng = (int64_t)(((seed * 2654435761ULL) & 0x7fffffffffffffffULL) | 1ULL);"
-      "    int64_t tid = (int64_t)((seed >> 1) % (uint64_t)nt);"
-      "    int64_t rc = w7cf_wpq_panel_range(ng, tid, nt, (uint8_t *)rng, 16);"
-      "    int64_t eg0 = (int64_t)(((__int128)ng * tid) / nt), eg1 = (int64_t)(((__int128)ng * (tid + 1)) / nt);"
-      "    CHK(rng[0] == eg0 && rng[1] == eg1 && rng[0] <= rng[1] && rc == (eg0 < eg1), \"H1 panel_range fuzz\"); }"
-      "  /* H2: put-u32! traps guarded in w7cf_ls_next_step & w7cf_ls_fill_target_slots */"
-      "  int64_t st[26]; memset(st, 0, sizeof(st)); st[4] = 4; st[5] = 10; st[6] = 4;"
-      "  int32_t bt[4] = {0, 1, 2, 3}, tk[16], ps[16], sl[32]; int64_t pr[16] = {1, 2, 3};"
-      "  st[16] = (1LL << 33); st[19] = 1; st[20] = 0;"
-      "  CHK(w7cf_ls_next_step((uint8_t *)st, 208, (uint8_t *)bt, 16, (uint8_t *)tk, 64, (uint8_t *)ps, 64, (uint8_t *)sl, 128) == 0 && st[11] == 2, \"H2 next_step big pos\");"
-      "  st[11] = 0; st[16] = 0; st[19] = -5;"
-      "  CHK(w7cf_ls_next_step((uint8_t *)st, 208, (uint8_t *)bt, 16, (uint8_t *)tk, 64, (uint8_t *)ps, 64, (uint8_t *)sl, 128) == 0 && st[11] == 2, \"H2 next_step neg pend\");"
-      "  st[11] = 0; st[16] = INT32_MAX; st[19] = 1;"
-      "  CHK(w7cf_ls_fill_target_slots((uint8_t *)st, 208, (uint8_t *)bt, 16, (uint8_t *)pr, 128, 0, 2, (uint8_t *)tk, 64, (uint8_t *)ps, 64, (uint8_t *)sl, 128) == 0, \"H2 fill big pos\");"
-      "  st[16] = 0; st[19] = (1LL << 33);"
-      "  CHK(w7cf_ls_fill_target_slots((uint8_t *)st, 208, (uint8_t *)bt, 16, (uint8_t *)pr, 128, 0, 2, (uint8_t *)tk, 64, (uint8_t *)ps, 64, (uint8_t *)sl, 128) == 0, \"H2 fill big pend\");"
-      "  st[19] = 1; pr[0] = -1;"
-      "  CHK(w7cf_ls_fill_target_slots((uint8_t *)st, 208, (uint8_t *)bt, 16, (uint8_t *)pr, 128, 0, 2, (uint8_t *)tk, 64, (uint8_t *)ps, 64, (uint8_t *)sl, 128) == 0, \"H2 fill neg prop\");"
-      "  return 0; }")
-    "\n"))
-
-;; Poison reused KV scratch and exercise both sets across every power-of-two transition.
-(def- kv-scratch-tests () -> str
-  (string-join
-    (list
-      "static int test_kv_scratch(void) {"
-      "  int64_t a[1024], b[1024]; uint8_t ht[65536]; memset(ht, 0xa5, sizeof(ht));"
-      "  for (int i = 0; i < 1024; ++i) { a[i] = i + 1; b[i] = i + 1025; }"
-      "  const uint8_t *t = (const uint8_t *)a, *d = (const uint8_t *)b;"
-      "  CHK(w7cf_lv_check_kv_handles(t, 32, 2, NULL, 0, 0, ht, 32768) == 0 && ht[128] == 0xa5, \"KV active prefix only\");"
-      "  CHK(w7cf_lv_check_kv_handles(t, 32, 2, d, 32, 1, ht, 65535) == 1, \"KV short scratch\");"
-      "  CHK(w7cf_lv_check_kv_handles(t, 32, 2, NULL, 32, 1, ht, 65536) == 1, \"KV missing draft\");"
-      "  CHK(w7cf_lv_check_kv_handles(t, 32, 2, d, 32, 1, NULL, 65536) == 1, \"KV null scratch\");"
-      "  for (int n = 1; n <= 512; ++n) {"
-      "    int j = 2*n - 1; int64_t saved = b[j];"
-      "    CHK(w7cf_lv_check_kv_handles(t, n*16, n, d, n*16, 1, ht, 65536) == 0, \"KV distinct\");"
-      "    b[j] = b[0]; CHK(w7cf_lv_check_kv_handles(t, n*16, n, d, n*16, 1, ht, 65536) == 2, \"KV duplicate draft\");"
-      "    b[j] = a[j]; CHK(w7cf_lv_check_kv_handles(t, n*16, n, d, n*16, 1, ht, 65536) == 3, \"KV shared\");"
-      "    b[j] = saved;"
-      "  }"
-      "  a[3] = a[0]; CHK(w7cf_lv_check_kv_handles(t, 32, 2, NULL, 0, 0, ht, 32768) == 2, \"KV duplicate target\");"
-      "  return 0;"
+      "int64_t w7cf_call_prod_optimal_k(int64_t a, int64_t d,"
+      "                                 int64_t k, double t, double v) {"
+      "  return rt_ls_optimal_k(a, d, k, t, v);"
       "}")
     "\n"))
 
-;; Append M4-M7 and the remaining parity checks in the same translation unit.
-(def- ubsan-c-tests () -> str
-  (string-join
-    (list
-      (ubsan-c-boundaries)
-      (kv-scratch-tests)
-      "static int test_m4_m5_m6_m7(void) {"
-      "  CHK(test_kv_scratch() == 0, \"KV scratch\");"
-      "  /* M4: call production rt_ls_optimal_k from ext/ml/rt_cpu_fused_ops.h (2, 3, 15, 216, 1000) -> 3 */"
-      "  int64_t ko = w7cf_call_prod_optimal_k(2, 3, 15, 216.0, 1000.0);"
-      "  CHK(ko == 3, \"M4 prod rt_ls_optimal_k(2,3,15,216,1000) == 3\");"
-      "  int64_t st[26]; memset(st, 0, sizeof(st));"
-      "  st[4] = 15; st[5] = 32; st[6] = 4; st[7] = 1; st[24] = 3;"
-      "  int64_t tt[4] = {10, 20, 99, 40}, props[3] = {10, 20, 30}, em[32], df[64]; int32_t eos[1] = {0};"
-      "  CHK(w7cf_ls_commit_verify((uint8_t *)st, 208, (uint8_t *)tt, 32, (uint8_t *)props, 24, (uint8_t *)eos, 4, 1, ko, (uint8_t *)em, 256, (uint8_t *)df, 512) == 1, \"M4 commit\");"
-      "  CHK(st[8] == 2 && st[9] == 3 && st[20] == 3, \"M4 commit kcur==3\");"
-      "  /* M5: O(1) 16 MiB unknown prefix scan */"
-      "  size_t big_n = 16u * 1024u * 1024u; uint8_t *big = (uint8_t *)malloc(big_n);"
-      "  CHK(big != NULL, \"M5 alloc\"); memset(big, 'a', big_n); int64_t ewo[2];"
-      "  uint64_t t0 = now_ns();"
-      "  CHK(w7cf_ew_chain_parse_step(big, (int64_t)big_n, (uint8_t *)ewo, 16) == 0, \"M5 ewc reject\");"
-      "  CHK(w7cf_verb_index(big, (int64_t)big_n) == -1, \"M5 verb reject\");"
-      "  uint64_t t1 = now_ns(); free(big); CHK((t1 - t0) < 5000000ULL, \"M5 O(1) bound\");"
-      "  /* M6: 4096 genuine R1 single-bucket colliding pages < 0.5 ms + read-only prefix alias contract */"
-      "  int32_t pbt[5] = {7, 7, 7, 8, 9}; uint32_t pwork[8];"
-      "  CHK(w7cf_lv_check_writable_bt((uint8_t *)pbt, 20, 4, 12, 20, 16, (uint8_t *)pwork, 32) == 1, \"M6 ro prefix dup ok\");"
-      "  pbt[4] = 7;"
-      "  CHK(w7cf_lv_check_writable_bt((uint8_t *)pbt, 20, 4, 12, 20, 16, (uint8_t *)pwork, 32) == 0, \"M6 writable aliases ro prefix\");"
-      "  int32_t *bt4k = (int32_t *)malloc(4096u * 4u); uint32_t *w4k = (uint32_t *)malloc(4096u * 4u);"
-      "  CHK(bt4k && w4k, \"M6 alloc\");"
-      "  for (int i = 0; i < 4096; ++i) {"
-      "    uint32_t hi = (uint32_t)(i + 1);"
-      "    uint32_t key = (hi << 16) | (hi & 8191u);"
-      "    CHK((((key ^ (key >> 16)) * 73244475u) & 8191u) == 0u, \"M6 genuine R1 bucket-0 collision\");"
-      "    bt4k[i] = (int32_t)(key - 1u); }"
-      "  uint64_t best_ns = UINT64_MAX;"
-      "  for (int rep = 0; rep < 5; ++rep) {"
-      "    uint64_t s0 = now_ns();"
-      "    int64_t ok = w7cf_lv_check_writable_bt((uint8_t *)bt4k, 4096 * 4, 4, 0, 4096 * 4, 1 << 29, (uint8_t *)w4k, 4096 * 4);"
-      "    uint64_t dt = now_ns() - s0; CHK(ok == 1, \"M6 4096 unique ok\");"
-      "    if (dt < best_ns) best_ns = dt; }"
-      "  printf(\"M6_BT_4096_BEST_NS=%llu\\n\", (unsigned long long)best_ns);"
-      "  CHK(best_ns < 500000ULL, \"M6 4096 same-bucket < 0.5 ms\");"
-      "  bt4k[4095] = bt4k[0];"
-      "  CHK(w7cf_lv_check_writable_bt((uint8_t *)bt4k, 4096 * 4, 4, 0, 4096 * 4, 1 << 29, (uint8_t *)w4k, 4096 * 4) == 0, \"M6 4096 dup detected\");"
-      "  free(bt4k); free(w4k);"
-      "  /* M7: RoPE negative pos & SDPA qt*spt overflow */"
-      "  int64_t vreq[23], vpl[24]; memset(vreq, 0, sizeof(vreq));"
-      "  vreq[0] = 11; vreq[1] = 2; vreq[5] = 0; vreq[10] = 16;"
-      "  vreq[15] = 1; vreq[16] = 1; vreq[17] = 4; vreq[18] = 4; vreq[19] = -1;"
-      "  double base = 10000.0; memcpy(&vreq[21], &base, 8);"
-      "  CHK(w7cf_cfo_plan_verb((uint8_t *)vreq, sizeof(vreq), (uint8_t *)vpl, sizeof(vpl)) == 7, \"M7 rope neg pos\");"
-      "  memset(vreq, 0, sizeof(vreq));"
-      "  vreq[0] = 13; vreq[1] = 1 | 2 | 4 | 8; vreq[2] = 50000000000000LL; vreq[3] = 16;"
-      "  vreq[5] = 0; vreq[6] = 0; vreq[7] = 0;"
-      "  vreq[10] = 50000000000000LL * 128LL; vreq[11] = 4096LL * 128LL; vreq[12] = 4096LL * 128LL;"
-      "  vreq[15] = 1; vreq[16] = 50000000000000LL; vreq[17] = 4096; vreq[18] = 128; vreq[19] = 0;"
-      "  CHK(w7cf_cfo_plan_verb((uint8_t *)vreq, sizeof(vreq), (uint8_t *)vpl, sizeof(vpl)) == 9, \"M7 sdpa qt*spt ovf\");"
-      "  return 0; }"
-      "static int test_wpack_fastpath_parity(void) {"
-      "  /* Opus L-1: bit-exact parity for q8 SWAR, q4 SWAR, and q8_0 4x8 full+partial transpose across edge shapes */"
-      "  const int64_t ns[] = {1, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65};"
-      "  const int64_t ks[] = {32, 64, 128};"
-      "  const int64_t ks_tail[] = {5, 31, 65};"
-      "  uint8_t *qw = (uint8_t *)malloc(65u * 128u), *sc = (uint8_t *)malloc(65u * 16u);"
-      "  uint8_t *ref = (uint8_t *)malloc(96u * 128u + 4096u), *got = (uint8_t *)malloc(96u * 128u + 4096u);"
-      "  CHK(qw && sc && ref && got, \"wpack parity alloc\");"
-      "  for (size_t i = 0; i < 65u * 128u; ++i) qw[i] = (uint8_t)((i * 131u + 19u) & 255u);"
-      "  for (size_t i = 0; i < 65u * 16u; ++i) sc[i] = (uint8_t)((i * 53u + 7u) & 255u);"
-      "  for (size_t ni = 0; ni < sizeof(ns) / sizeof(ns[0]); ++ni) {"
-      "    int64_t n = ns[ni], ng16 = (n + 15) / 16, np32 = (n + 31) / 32;"
-      "    for (size_t ki = 0; ki < sizeof(ks) / sizeof(ks[0]); ++ki) {"
-      "      int64_t k = ks[ki], kq = (k + 3) / 4, db8 = w7cf_wpack_q8_bytes(n, k);"
-      "      memset(ref, 0xA5, (size_t)db8); memset(got, 0x5A, (size_t)db8);"
-      "      for (int64_t cg = 0; cg < ng16; ++cg) for (int64_t l = 0; l < 16; ++l) {"
-      "        int64_t col = cg * 16 + l;"
-      "        for (int64_t s = 0; s < kq; ++s) for (int64_t b = 0; b < 4; ++b) {"
-      "          int64_t kk = s * 4 + b;"
-      "          ref[(cg * kq + s) * 64 + l * 4 + b] = (col < n && kk < k) ? (uint8_t)(qw[col * k + kk] ^ 0x80u) : 0x80u; } }"
-      "      int64_t mid16 = ng16 / 2;"
-      "      CHK(w7cf_wpq_pack_q8_range(qw, n * k, got, db8, n, k, 0, mid16) == 0, \"q8 pack part0\");"
-      "      CHK(w7cf_wpq_pack_q8_range(qw, n * k, got, db8, n, k, mid16, ng16) == 0, \"q8 pack part1\");"
-      "      CHK(memcmp(ref, got, (size_t)db8) == 0, \"q8 SWAR parity mismatch\");"
-      "      int64_t db4 = w7cf_wpack_q4_bytes(n, k), k8 = k / 8, ngrp = k / 32, hk = k / 2, scoff = ng16 * k8 * 64;"
-      "      memset(ref, 0xA5, (size_t)db4); memset(got, 0x5A, (size_t)db4);"
-      "      for (int64_t cg = 0; cg < ng16; ++cg) for (int64_t l = 0; l < 16; ++l) {"
-      "        int64_t col = cg * 16 + l;"
-      "        for (int64_t s = 0; s < k8; ++s) {"
-      "          uint8_t *d = ref + (cg * k8 + s) * 64 + l * 4;"
-      "          if (col < n) {"
-      "            const uint8_t *src = qw + col * hk + s * 4;"
-      "            d[0] = (uint8_t)((src[0] & 0x0Fu) | ((src[2] & 0x0Fu) << 4));"
-      "            d[1] = (uint8_t)((src[0] >> 4) | ((src[2] & 0xF0u)));"
-      "            d[2] = (uint8_t)((src[1] & 0x0Fu) | ((src[3] & 0x0Fu) << 4));"
-      "            d[3] = (uint8_t)((src[1] >> 4) | ((src[3] & 0xF0u)));"
-      "          } else { d[0] = d[1] = d[2] = d[3] = 0x88u; } }"
-      "        for (int64_t g = 0; g < ngrp; ++g) {"
-      "          uint8_t *ds = ref + scoff + (cg * ngrp + g) * 64 + l * 4;"
-      "          if (col < n) memcpy(ds, sc + (col * ngrp + g) * 4, 4); else memset(ds, 0, 4); } }"
-      "      CHK(w7cf_wpq_pack_q4_range(qw, n * hk, sc, n * ngrp * 4, got, db4, n, k, 0, mid16) == 0, \"q4 pack part0\");"
-      "      CHK(w7cf_wpq_pack_q4_range(qw, n * hk, sc, n * ngrp * 4, got, db4, n, k, mid16, ng16) == 0, \"q4 pack part1\");"
-      "      CHK(memcmp(ref, got, (size_t)db4) == 0, \"q4 SWAR parity mismatch\");"
-      "      int64_t db0 = w7cf_wpack_q80_bytes(n, k), mid32 = np32 / 2;"
-      "      memset(ref, 0xA5, (size_t)db0); memset(got, 0x5A, (size_t)db0);"
-      "      for (int64_t p = 0; p < np32; ++p) for (int64_t r = 0; r < 32; ++r) {"
-      "        int64_t col = p * 32 + r;"
-      "        for (int64_t c = 0; c < k; ++c) ref[(p * k + c) * 32 + r] = col < n ? qw[col * k + c] : 0; }"
-      "      CHK(w7cf_wpq0_pack_range(qw, n * k, got, db0, n, k, 0, mid32) == 0, \"q80 pack part0\");"
-      "      CHK(w7cf_wpq0_pack_range(qw, n * k, got, db0, n, k, mid32, np32) == 0, \"q80 pack part1\");"
-      "      CHK(memcmp(ref, got, (size_t)db0) == 0, \"q80 4x8 transpose parity mismatch\"); }"
-      "    for (size_t ki = 0; ki < sizeof(ks_tail) / sizeof(ks_tail[0]); ++ki) {"
-      "      int64_t k = ks_tail[ki], kq = (k + 3) / 4, db8 = w7cf_wpack_q8_bytes(n, k), db0 = w7cf_wpack_q80_bytes(n, k);"
-      "      memset(ref, 0xA5, (size_t)db8); memset(got, 0x5A, (size_t)db8);"
-      "      for (int64_t cg = 0; cg < ng16; ++cg) for (int64_t l = 0; l < 16; ++l) {"
-      "        int64_t col = cg * 16 + l;"
-      "        for (int64_t s = 0; s < kq; ++s) for (int64_t b = 0; b < 4; ++b) {"
-      "          int64_t kk = s * 4 + b;"
-      "          ref[(cg * kq + s) * 64 + l * 4 + b] = (col < n && kk < k) ? (uint8_t)(qw[col * k + kk] ^ 0x80u) : 0x80u; } }"
-      "      CHK(w7cf_wpq_pack_q8_range(qw, n * k, got, db8, n, k, 0, ng16) == 0, \"q8 tail pack\");"
-      "      CHK(memcmp(ref, got, (size_t)db8) == 0, \"q8 tail parity mismatch\");"
-      "      memset(ref, 0xA5, (size_t)db0); memset(got, 0x5A, (size_t)db0);"
-      "      for (int64_t p = 0; p < np32; ++p) for (int64_t r = 0; r < 32; ++r) {"
-      "        int64_t col = p * 32 + r;"
-      "        for (int64_t c = 0; c < k; ++c) ref[(p * k + c) * 32 + r] = col < n ? qw[col * k + c] : 0; }"
-      "      CHK(w7cf_wpq0_pack_range(qw, n * k, got, db0, n, k, 0, np32) == 0, \"q80 tail pack\");"
-      "      CHK(memcmp(ref, got, (size_t)db0) == 0, \"q80 tail parity mismatch\"); } }"
-      "  free(qw); free(sc); free(ref); free(got); return 0; }")
-    "\n"))
+;; First position at or after i that is not a character of a C name.
+(def- name-end ((o str) (i i64)) -> i64
+  (if (fx>= i (len o))
+    i
+    (let ((c (at o i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (fx= c 95))
+        (name-end o (fx+ i 1))
+        i))))
 
-;; C11 Clang trapping-UBSan 64-bit boundary + seeded fuzz main for Gate 3c.
-(def- ubsan-c-main () -> str
-  (string-join
-    (list
-      "int main(void) {"
-      "  if (test_c2_h1_h2_m2_m3() != 0 || test_m4_m5_m6_m7() != 0 || test_wpack_fastpath_parity() != 0) return 1;"
-      "  uint8_t *b1 = (uint8_t *)calloc(1, 4096), *b2 = (uint8_t *)calloc(1, 4096);"
-      "  uint8_t *b3 = (uint8_t *)calloc(1, 4096), *b4 = (uint8_t *)calloc(1, 4096);"
-      "  const int64_t vals[12] = {INT64_MIN, INT64_MAX, (1LL << 61), -(1LL << 61), INT32_MIN, INT32_MAX, -1, 0, 1, 16, 32, 64};"
-      "  const int64_t lens[6] = {-1, 0, 1, 16, 208, 512};"
-      "  uint64_t st = 0x123456789abcdef0ULL;"
-      "  for (int i = 0; i < 128; ++i) {"
-      "    st ^= st << 13; st ^= st >> 7; st ^= st << 17;"
-      "    int64_t a = vals[st % 12], b = vals[(st >> 5) % 12], c = vals[(st >> 10) % 12], d = vals[(st >> 15) % 12];"
-      "    int64_t l1 = lens[(st >> 20) % 6], l2 = lens[(st >> 24) % 6];"
-      "    memcpy(b1, &a, 8); memcpy(b1 + 8, &b, 8); memcpy(b1 + 16, &c, 8); memcpy(b1 + 24, &d, 8);"
-      "    (void)w7cf_partition_units(a, b, c, d, b2, l2);"
-      "    (void)w7cf_f32_all_finite(b1, l1, c); (void)w7cf_parse_gemm_epi_act(b1, l1); (void)w7cf_gemm_epi_mb_step(a);"
-      "    (void)w7cf_gemm_epi_pool_bounds(a, b, c, d, vals[(st >> 28) % 12], b2, l2);"
-      "    (void)w7cf_plan_gemm_epi(b1, l1, b1, l1, b2, l2);"
-      "    (void)w7cf_plan_ln_fwd(a,b,c,d,a,b,c,d,a,b,c,b2,l2); (void)w7cf_plan_ln_bwd(a,b,c,d,a,b,c,d,a,b,c,b2,l2);"
-      "    (void)w7cf_ew_chain_parse_step(b1, l1, b2, l2); (void)w7cf_plan_ew_chain(a, b, c, d, a);"
-      "    (void)w7cf_ewp_plan_op(a, b1, l1, b, c, d, a, b, c, d); (void)w7cf_cpy_concat2_plan(a,b,c,d,a,b,c,d,a,b,b2,l2);"
-      "    (void)w7cf_cpy_strided_plan(b1, l1, b2, l2); (void)w7cf_pin_parse_proc_stat(b1, l1, b2, l2, c);"
-      "    (void)w7cf_pin_select_idle(b1, l1, b2, l2, b3, l1, a, b, b4, l2); (void)w7cf_wpack_parse_fmt(b1, l1);"
-      "    (void)w7cf_wpack_q8_bytes(a, b); (void)w7cf_wpack_q4_bytes(a, b); (void)w7cf_wpack_q80_bytes(a, b);"
-      "    (void)w7cf_wpq_panel_range(a, b, c, b2, l2); (void)w7cf_wpq_pack_q8_range(b1, l1, b2, l2, a, b, c, d);"
-      "    (void)w7cf_wpq_pack_q4_range(b1, l1, b3, l1, b2, l2, a, b, c, d); (void)w7cf_wpq0_pack_range(b1, l1, b2, l2, a, b, c, d);"
-      "    (void)w7cf_plan_wpq_gemm(a, b, c, d, a, b2, l2); (void)w7cf_plan_wpq0_gemm(a, b, c, d, b2, l2);"
-      "    (void)w7cf_plan_wpack_qgemm(b1,l1,a,b,c,d,a,b,c,d,a,b,b2,l2);"
-      "    (void)w7cf_lv_bt_ht_cap(a, b, c); (void)w7cf_lv_check_writable_bt(b1, l1, a, b, c, d, b2, l2);"
-      "    (void)w7cf_lv_check_kv_handles(b1, l1, a, b3, l1, b, b2, l2); (void)w7cf_lv_validate_geom(b1, l1, a, b, c, d, b2, l2);"
-      "    (void)w7cf_lv_validate_meta(b1, l1, a, b, c, d, a); (void)w7cf_lv_plan_workspace(a,b,c,d,a,b,c,d,b2,l2);"
-      "    (void)w7cf_lv_qkv_subranges(a, b, c, d, a, b, b2, l2); (void)w7cf_lv_worker_sched(a, b, c, d, a, b, b2, l2);"
-      "    (void)w7cf_f32_argmax_probe(b1, l1, c, b2, l2); (void)w7cf_ls_qslot_sizes(a, b, c, b2, l2);"
-      "    (void)w7cf_ls_validate_geom(b1,l1,a,b3,l1,b,c,d,a,b2,l2); (void)w7cf_ls_plan_workspace(b1, l1, b2, l2);"
-      "    (void)w7cf_ls_init_state(b1,l1,b3,l1,c,b2,l2,b4,l2); (void)w7cf_ls_next_step(b1,l1,b3,l1,b2,l2,b4,l2,b2,l2);"
-      "    (void)w7cf_ls_fill_target_slots(b1,l1,b3,l1,b3,l1,a,b,b2,l2,b4,l2,b2,l2);"
-      "    (void)w7cf_ls_commit_plain(b1,l1,a,b3,l1,c,b2,l2,b4,l2); (void)w7cf_ls_commit_verify(b1,l1,b3,l1,b3,l1,b3,l1,a,b,b2,l2,b4,l2);"
-      "    (void)w7cf_cfo_par_nt(a, b, c, d); (void)w7cf_verb_index(b1, l1); (void)w7cf_verb_is_plan(a);"
-      "    (void)w7cf_is_opt_none(b1, l1); (void)w7cf_is_str_idle(b1, l1); (void)w7cf_verb_sig(a, b2, l2);"
-      "    (void)w7cf_cfo_plan_verb(b1, l1, b2, l2); (void)w7cf_ce_validate_targets(b1, l1, a, b, c, d);"
-      "    (void)w7cf_sdpa_head_seg(a, b, c, d, a, b2, l2); }"
-      "  free(b1); free(b2); free(b3); free(b4);"
-      "  printf(\"W7_CPUFUSED_CLANG_UBSAN_OK\\n\"); return 0; }")
-    "\n"))
+;; The signature symbols an Alien-S object expects beside the functions it imports, read from its bytes.
+;; Only an Alien-S module defines one, so the link has to supply those of the C library and the leaves.
+;; The driver's own entry is left out, because the object already defines that one.
+(def- leafsigs ((o str) (i i64) (acc (list str))) -> (list str)
+  (let ((k (string-find o "xa_leafsig_" i)))
+    (if (fx< k 0)
+      (reverse acc)
+      (let* ((e (name-end o k)) (n (sub o k e)))
+        (leafsigs o e (if (or (member n acc) (s/contains n "cf_boundary_main")) acc (cons n acc)))))))
 
-;; Gate 3: Pure-Alien C-ABI + Valgrind + Clang trapping-UBSan C11 boundary & 64-bit fuzz harness.
-(def- gate3-cabi-fuzz-ubsan! ((tmp str) (cc str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+;; Linker flags satisfying each signature symbol in sigs, in the spelling the host linker takes.
+(def- sig-flags ((apple bool) (sigs (list str))) -> (list str)
+  (if (null sigs)
+    nil
+    (cons (if apple
+            (cat "-Wl,-alias,_cf_boundary_main,_" (car sigs))
+            (cat "-Wl,--defsym=" (car sigs) "=cf_boundary_main"))
+          (sig-flags apple (cdr sigs)))))
+
+;; Linker flags that name the boundary driver's entry main and satisfy its signature symbols.
+(def- boundary-link-flags ((apple bool) (sigs (list str))) -> (list str)
+  (cons (if apple "-Wl,-alias,_cf_boundary_main,_main" "-Wl,--defsym=main=cf_boundary_main")
+        (sig-flags apple sigs)))
+
+;; Gate 3: direct C-ABI checks, Memcheck, and the Typed Alien-S boundary driver in w11_pure_drivers.
+;; The driver needs true 64-bit words, because half its cases sit at INT64_MAX and INT64_MIN.
+(def- gate3-cabi-fuzz-boundary! ((tmp str) (cc str) (objs (list str)) (os str) (ar str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((al (find-tool "alien"))
          (src (sh/path-join tmp "w7cf_drv.aln"))
          (obj (sh/path-join tmp "w7cf_drv.o"))
          (exe (sh/path-join tmp "w7cf_drv"))
          (_w (write-file src (cat (driver-externs) "\n" (driver-part1) "\n" (driver-part2) "\n" (driver-fuzz) "\n")))
-         (cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" src "--out-obj" obj) ""))
+         (cr (sh/exec-cmd (list al "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--file" src "--out-obj" obj) ""))
          (_c1 (chk! (cat "compile W7 direct C-ABI driver: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
          (lr (sh/exec-cmd (append (list cc obj) (append objs (list "-o" exe "-lm" "-lpthread"))) ""))
          (_c2 (chk! (cat "link W7 direct C-ABI driver: " (at lr 1) (at lr 2)) (fx= (at lr 0) 0)))
@@ -924,17 +632,36 @@
                         "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES" "-c" osrc "-o" oobj)
                   ""))
            (_oc (chk! (cat "compile prod rt_ls_optimal_k shim: " (at or1 1) (at or1 2)) (fx= (at or1 0) 0)))
-           (csrc (sh/path-join tmp "w7cf_ubsan.c"))
-           (cexe (sh/path-join tmp "w7cf_ubsan"))
-           (_cw (write-file csrc (cat (ubsan-c-head) "\n" (ubsan-c-tests) "\n" (ubsan-c-main) "\n")))
-           (br (sh/exec-cmd (append (list (str cl) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                          "-fsanitize=undefined" "-fsanitize-trap=undefined" csrc oobj)
-                                    (append objs (list "-o" cexe "-lm"))) ""))
-           (_bc (chk! (cat "compile Clang trapping-UBSan harness: " (at br 1) (at br 2)) (fx= (at br 0) 0)))
-           (ur (sh/exec-cmd (list cexe) "")))
-      (chk! (cat "Clang trapping-UBSan harness failed (rc=" (str (at ur 0)) "): " (at ur 1) (at ur 2))
-            (and (fx= (at ur 0) 0) (s/contains (at ur 1) "W7_CPUFUSED_CLANG_UBSAN_OK")))
-      (print (cat "[PASS] Gate 3c: Clang trapping-UBSan C11 boundary + 64-bit fuzz (" (s/trim (at ur 1)) ")"))
+           (bobj (sh/path-join tmp "cf_boundary.o"))
+           (bexe (sh/path-join tmp "cf_boundary"))
+           (apple (equal os "Darwin"))
+           (tgt (ch/host-target))
+           (bc (sh/exec-cmd (list al "--alien-s" "--target" tgt "-O2" "--allow-fp-simd" "--file"
+                                  "tests/ml/runtime_leaves/w11_pure_drivers/cf_boundary.als" "--out-obj" bobj) ""))
+           (_bc (chk! (cat "compile boundary driver: " (at bc 1) (at bc 2)) (fx= (at bc 0) 0)))
+           (sigs (leafsigs (read-file bobj) 0 nil))
+           (_bs (chk! "boundary driver named no signature symbols" (fx> (length sigs) 40)))
+           (br (sh/exec-cmd (append (list cc bobj oobj)
+                                    (append objs (append (boundary-link-flags apple sigs) (list "-o" bexe "-lm")))) ""))
+           (_bl (chk! (cat "link boundary driver: " (at br 1) (at br 2)) (fx= (at br 0) 0)))
+           ;; CLOCK_MONOTONIC is 1 on Linux and 6 on Darwin, and the driver has no headers to ask.
+           (clk (if apple "6" "1"))
+           (ur (sh/exec-cmd (list bexe clk) "")))
+      (chk! (cat "boundary driver failed (rc=" (str (at ur 0)) "): " (at ur 1) (at ur 2))
+            (and (fx= (at ur 0) 0) (s/contains (at ur 1) "W7_CPUFUSED_BOUNDARY_OK")))
+      (print (cat "[PASS] Gate 3c: Typed Alien-S 64-bit boundary, packing parity and fuzz driver, "
+                  "with trapping UBSan on the production rt_ls_optimal_k shim alone (" (s/trim (at ur 1)) ")"))
+      ;; Memcheck never saw this driver while it was C, because the sanitizer build was the only one.
+      ;; Now it does, with the two wall-clock bounds off so its own slowdown cannot fail them.
+      (let ((vg (sh/which "valgrind")))
+        (if (stringp vg)
+          (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
+                                  (list "--error-exitcode=99" "--leak-check=full"
+                                        "--errors-for-leak-kinds=definite,indirect" bexe clk "notimed")) "")))
+            (chk! (cat "Valgrind Memcheck on the boundary driver failed: " (at vr 1) (at vr 2))
+                  (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7_CPUFUSED_BOUNDARY_OK")))
+            (print "[PASS] Gate 3d: Valgrind Memcheck 0 errors, 0 leaks on the boundary driver"))
+          (print "[SKIP] Gate 3d: valgrind not installed")))
       t)))
 
 ;; Unwraps (ok . val) or raises a diagnostic error.
@@ -1100,7 +827,7 @@
                                                 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_llama_leaves.aln" "llama_host" ht hf 17)
                                                 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_wave_mods/rt_w7_cpufused_verbs_leaves.aln" "verbs_host" ht hf 9))))))
                         (_g2 (audit-so-no-leaks! os host-objs))
-                        (_g3 (gate3-cabi-fuzz-ubsan! tmp (str cc) host-objs))
+                        (_g3 (gate3-cabi-fuzz-boundary! tmp (str cc) host-objs os ar))
                         (_g4 (gate4-live-daemon!)))
                    (print "M18_W7_CPU_FUSED_FS_OK")
                    0)))))

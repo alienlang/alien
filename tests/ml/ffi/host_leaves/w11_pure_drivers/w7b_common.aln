@@ -1,0 +1,199 @@
+;;; tests/ml/ffi/host_leaves/w11_pure_drivers/w7b_common.aln -- Shared part of the host driver for
+;;; the hybrid embedding table and HSTU leaves: declarations, allocation, strings and layouts.
+;;; The suite joins the w7b_ parts into one module.
+;;;
+;;; Production comes from ext/ml/alien_ml_rt.c compiled on its own, with the static functions this
+;;; driver calls made global in the object and a fifteen-line wrapper exposing two static inlines and
+;;; two globals. Offsets came from that object's debug information, and the suite compiles a small
+;;; _Static_assert check against the same headers.
+;;;
+;;; Words in w7b_state.als: 0 and 1 the allocation registry, 2 the temp directory, 3 whether this
+;;; host has SSE2, 10..13 fake-driver counters, 16..79 its live allocations, 80 the queued-work
+;;; array and 81 its length, 90..94 the NCCL exchange record, 95 the f32 scratch.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-strcmp "strcmp" ((a c-ptr) (b c-ptr)) -> i32)
+(extern-c c-strstr "strstr" ((a c-ptr) (b c-ptr)) -> c-ptr)
+(extern-c c-strncmp "strncmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-strncpy "strncpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c c-strcat "strcat" ((d c-ptr) (s c-ptr)) -> c-ptr)
+(extern-c c-fopen "fopen" ((p c-ptr) (m c-ptr)) -> c-ptr)
+(extern-c c-fread "fread" ((p c-ptr) (sz u64) (n u64) (f c-ptr)) -> u64)
+(extern-c c-fclose "fclose" ((f c-ptr)) -> i32)
+(extern-c c-unlink "unlink" ((p c-ptr)) -> i32)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c word "w7b_word" ((i i64)) -> i64)
+(extern-c word-set "w7b_word_set" ((i i64) (v i64)) -> i64)
+(extern-c c-fwrite "fwrite" ((p c-ptr) (sz u64) (n u64) (f c-ptr)) -> u64)
+(extern-c c-fseek "fseek" ((f c-ptr) (o i64) (w i32)) -> i32)
+(extern-c c-getenv "getenv" ((k c-ptr)) -> c-ptr)
+(extern-c c-setenv "setenv" ((k c-ptr) (v c-ptr) (o i32)) -> i32)
+(extern-c c-strtoull "strtoull" ((p c-ptr) (e c-ptr) (b i32)) -> u64)
+(extern-c c-abort "abort" () -> void)
+(extern-c c-feget "fegetenv" ((p c-ptr)) -> i32)
+(extern-c c-feset "fesetenv" ((p c-ptr)) -> i32)
+(extern-c c-feclear "feclearexcept" ((m i32)) -> i32)
+(extern-c c-fetest "fetestexcept" ((m i32)) -> i32)
+(extern-c f32-add "w7b_f32_add" ((a i64) (b i64)) -> i64)
+(extern-c f32-sub "w7b_f32_sub" ((a i64) (b i64)) -> i64)
+(extern-c f32-mul "w7b_f32_mul" ((a i64) (b i64)) -> i64)
+(extern-c f32-div "w7b_f32_div" ((a i64) (b i64)) -> i64)
+(extern-c f32-sqrt "w7b_f32_sqrt" ((a i64)) -> i64)
+(extern-c i64-f32 "w7b_i64_f32" ((a i64)) -> i64)
+(extern-c ht-dispatch "w7b_ht_call"
+  ((st c-ptr) (v c-ptr) (t c-ptr) (nt i32) (pay c-ptr) (ec c-ptr) (eb c-ptr)) -> i32)
+(extern-c ht-find "w7b_ht_find" ((hs c-ptr) (id u64)) -> c-ptr)
+(extern-c ht-bwd-row "w7b_ht_bwd_row" ((t c-ptr) (r c-ptr) (g c-ptr) (lr f32) (eps f32)) -> void)
+(extern-c ht-zero "w7b_ht_zero" ((d c-ptr) (n u32)) -> void)
+(extern-c ht-add-row "w7b_ht_add_row" ((d c-ptr) (r c-ptr) (n u64) (b i32)) -> void)
+(extern-c ht-add-grad "w7b_ht_add_grad" ((s c-ptr) (r c-ptr) (n u64) (sc f32) (c u32)) -> void)
+(extern-c ht-update "w7b_ht_update" ((r c-ptr) (g c-ptr) (n u64) (b i32) (step f32)) -> u64)
+(extern-c ht-bwd-cpu "w7b_ht_bwd_cpu" ((c c-ptr) (tid i32) (nt i32)) -> void)
+(extern-c ht-qexchange "w7b_ht_qexchange"
+  ((st c-ptr) (pg c-ptr) (comm c-ptr) (i u64) (o u64) (so c-ptr) (ro c-ptr)) -> bool)
+(extern-c ht-shutdown "w7b_ht_shutdown" ((st c-ptr)) -> void)
+(extern-c ht-fork-drop "w7b_ht_fork_drop" ((st c-ptr)) -> void)
+(extern-c nccl-api "w7b_nccl_p2p" () -> c-ptr)
+(extern-c dist-groups "w7b_dist_groups" () -> c-ptr)
+(extern-c alloc-slot "w7b_rt_alloc_slot_ex"
+  ((st c-ptr) (dt i32) (n i64) (z i32) (h c-ptr) (eb c-ptr) (sz u64)) -> i32)
+(extern-c lookup "w7b_rt_lookup_handle" ((st c-ptr) (h u64)) -> c-ptr)
+(extern-c free-slot "w7b_rt_free_slot_idx" ((st c-ptr) (i i32)) -> void)
+(extern-c pool-destroy "w7b_rt_pool_destroy" ((p c-ptr)) -> void)
+(extern-c host-pool-drain "w7b_rt_host_pool_drain" ((st c-ptr)) -> void)
+(extern-c hstu-scratch-free "w7b_rt_hstu_scratch_free" ((st c-ptr)) -> void)
+(extern-c f32-bf16 "w7b_rt_f32_to_bf16" ((f f32)) -> u32)
+(extern-c hstu-fwd "w7b_rt_op_hstu_attn_fwd"
+  ((st c-ptr) (q c-ptr) (k c-ptr) (v c-ptr) (o c-ptr) (bias c-ptr) (b i64) (tl i64) (h i64) (d i64)
+   (ms i64) (bh i64) (sc f64) (nm i64) (ca i64) (out c-ptr) (ec c-ptr) (eb c-ptr) (sz u64)) -> bool)
+(extern-c hstu-bwd "w7b_rt_op_hstu_attn_bwd"
+  ((st c-ptr) (q c-ptr) (k c-ptr) (v c-ptr) (w c-ptr) (o c-ptr) (bias c-ptr) (b i64) (tl i64) (h i64)
+   (d i64) (ms i64) (bh i64) (sc f64) (nm i64) (ca i64) (out c-ptr) (ec c-ptr) (eb c-ptr) (sz u64)) -> bool)
+
+;; One check. A failure stops the driver with the name of the case that broke.
+(def- chk! ((msg str) (ok bool)) -> bool !io
+  (if ok t (error (cat "W7B_HOST_FAIL: " msg))))
+
+;; Record an allocation so main can free it. Buffers stay separate allocations, which is what lets
+;; Memcheck see a one-byte overrun, and nothing has to track its own lifetime.
+(def- reg! ((p int)) -> int !ffi
+  (let ((n (word 1)))
+    (if (fx>= n 65536) (error "allocation registry full"))
+    (ffi-write-ptr (word 0) (fx* n 8) p)
+    (word-set 1 (fx+ n 1))
+    p))
+
+;; Zeroed allocation of n bytes, registered for cleanup.
+(def- xcalloc ((n i64)) -> int !ffi
+  (let ((p (c-calloc 1 n))) (if (= p 0) (error "W7B_HOST_FAIL: allocation") (reg! p))))
+
+;; Uninitialized allocation, for the buffers a test fills completely.
+(def- xmalloc ((n i64)) -> int !ffi
+  (let ((p (c-malloc n))) (if (= p 0) (error "W7B_HOST_FAIL: allocation") (reg! p))))
+
+;; Copy bytes i..n of s into p.
+(def- put-str! ((p int) (s str) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) n (progn (ffi-write-u8 p i (byte s i)) (put-str! p s (fx+ i 1) n))))
+
+;; A NUL-terminated copy of s in its own allocation.
+(def- cstr ((s str)) -> int !ffi
+  (let ((p (xcalloc (fx+ (len s) 1)))) (put-str! p s 0 (len s)) p))
+
+;; Fill an argument array from a list of string pointers.
+(def- args-fill! ((p int) (xs (list int)) (i i64)) -> i64 !ffi
+  (if (null xs) i (progn (ffi-write-ptr p (fx* i 8) (car xs)) (args-fill! p (cdr xs) (fx+ i 1)))))
+
+;; A char ** for production, in its own allocation.
+(def- args ((xs (list int))) -> int !ffi
+  (let ((p (xcalloc (fx* (fx+ (length xs) 1) 8)))) (args-fill! p xs 0) p))
+
+;; 64-bit word at a byte offset, as a full integer because pointers and handles need every bit.
+(def- ld ((p int) (o i64)) -> int !ffi (ffi-read-i64 p o))
+;; The same word where the value is a count or an offset that fits a fixnum.
+(def- ldn ((p int) (o i64)) -> i64 !ffi (ffi-read-i64-fx p o))
+;; Store a 64-bit word, returning the base so setup can read in sequence.
+(def- sto ((p int) (o i64) (v int)) -> int !ffi (ffi-write-i64 p o v) p)
+;; 32-bit field.
+(def- ldi ((p int) (o i64)) -> i64 !ffi (ffi-read-i32 p o))
+;; Store a 32-bit field.
+(def- stoi ((p int) (o i64) (v int)) -> int !ffi (ffi-write-i32 p o v) p)
+;; Boolean field, as 0 or 1.
+(def- ldb ((p int) (o i64)) -> i64 !ffi (ffi-read-u8 p o))
+;; Store a boolean or byte field.
+(def- stb ((p int) (o i64) (v int)) -> int !ffi (ffi-write-u8 p o (mod v 256)) p)
+
+;; RtState pieces. The suite reads RtState offsets from debug information, and each cu field below is relative to it.
+(def- cu ((st int)) -> int (+ st (lay-cu)))
+;; Slot i of a state; slots are 224 bytes each.
+(def- slot ((st int) (i i64)) -> int (+ (+ st (lay-slots)) (fx* i (lay-slot))))
+;; A fresh production state. It is 19 MB, mostly the slot table.
+(def- new-state () -> int !ffi (c-calloc 1 (lay-state)))
+;; Unregistered zeroed memory, for what production or the fake driver frees itself.
+(def- ucalloc ((n i64)) -> int !ffi (c-calloc 1 n))
+
+
+;; Decimal text for a handle, which is how verbs receive one.
+(def- handle-str ((h int)) -> int !ffi (cstr (str h)))
+
+;; 1 when a C string equals s.
+(def- str-eq ((p int) (s str)) -> bool !ffi (fx= (c-strcmp p (cstr s)) 0))
+;; 1 when a C string contains s.
+(def- str-has ((p int) (s str)) -> bool !ffi (not (= (c-strstr p (cstr s)) 0)))
+;; 1 when a C string starts with s.
+(def- str-pre ((p int) (s str)) -> bool !ffi (fx= (c-strncmp p (cstr s) (len s)) 0))
+
+;; Mix a value into a digest. The multiplier and shift match the other leaf drivers in this tree.
+(def- mix ((h int) (v int)) -> int
+  (let ((x (u64* (u64-xor h v) 1099511628211))) (u64-xor x (u64-shr x 29))))
+
+;; Digest n bytes at p, eight at a time where they fit.
+(def- mix-bytes ((h int) (p int) (i i64) (n i64)) -> int !ffi
+  (cond ((fx<= (fx+ i 8) n) (mix-bytes (mix h (ld p i)) p (fx+ i 8) n))
+        ((fx< i n) (mix-bytes (mix h (ldb p i)) p (fx+ i 1) n))
+        (t h)))
+
+;; An f32 bit pattern as the float an extern-c call expects, through memory so NaNs aren't quieted.
+(def- as-f32 ((bits int)) -> f64 !ffi
+  (progn (if (= (word 95) 0) (word-set 95 (xcalloc 8))) (ffi-write-i32 (word 95) 0 bits) (ffi-read-f32 (word 95) 0)))
+;; f32 field as bits.
+(def- ldf ((p int) (o i64)) -> int !ffi (ffi-read-u32 p o))
+;; Store f32 bits.
+(def- stof ((p int) (o i64) (v int)) -> int !ffi (ffi-write-i32 p o v) p)
+;; Fill 32-bit fields from a list.
+(def- fill-i32! ((p int) (xs (list int)) (i i64)) -> i64 !ffi
+  (if (null xs) i (progn (stoi p (fx* i 4) (car xs)) (fill-i32! p (cdr xs) (fx+ i 1)))))
+;; Fill 64-bit fields from a list.
+(def- fill-i64! ((p int) (xs (list int)) (i i64)) -> i64 !ffi
+  (if (null xs) i (progn (sto p (fx* i 8) (car xs)) (fill-i64! p (cdr xs) (fx+ i 1)))))
+;; Host data of slot i.
+(def- host ((st int) (i i64)) -> int !ffi (ld (slot st i) 96))
+
+;; One HYBRID_TBE verb. Tokens after the verb come as C strings, exactly as the wire carries them.
+(def- ht-call ((st int) (pay int) (ec int) (eb int) (verb str) (rest (list int))) -> i64 !ffi
+  (let* ((toks (append (list (cstr "V1") (cstr "1") (cstr verb)) rest))
+         (arr (args toks)) (nt (length toks)) (v (cstr verb)))
+    (ht-dispatch st v arr nt pay ec eb)))
+;; A verb that has to succeed.
+(def- ht-ok! ((st int) (pay int) (ec int) (eb int) (verb str) (rest (list int))) -> bool (!io !ffi)
+  (chk! (cat "verb " verb) (fx= (ht-call st pay ec eb verb rest) 1)))
+;; Strings for a list of plain words.
+(def- strs ((xs (list str))) -> (list int) !ffi
+  (if (null xs) nil (cons (cstr (car xs)) (strs (cdr xs)))))
+;; Copy a payload before the next verb overwrites it.
+(def- dup-cstr ((p int)) -> int !ffi
+  (let ((q (xcalloc 256))) (c-strncpy q p 255) q))
+;; Allocate a slot and return (index . handle text).
+(def- alloc! ((st int) (dt i64) (n i64) (z i64) (eb int)) -> (pair i64 int) (!io !ffi)
+  (let* ((h (xcalloc 8)) (s (alloc-slot st dt n z h eb 256)))
+    (chk! "slot allocation" (fx>= s 0))
+    (cons s (cstr (str (ld h 0))))))
+;; Allocate and keep the handle itself.
+(def- alloc-h! ((st int) (dt i64) (n i64) (z i64) (eb int)) -> (pair i64 int) (!io !ffi)
+  (let* ((h (xcalloc 8)) (s (alloc-slot st dt n z h eb 256)))
+    (chk! "slot allocation" (fx>= s 0))
+    (cons s (ld h 0))))

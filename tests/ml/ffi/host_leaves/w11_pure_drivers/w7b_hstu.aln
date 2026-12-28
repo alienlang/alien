@@ -1,0 +1,105 @@
+;;; HSTU attention through a tiny scratch budget, which forces the chunked paths.
+
+;; Slot pointer for a production call.
+(def- sl ((st int) (a (pair i64 int))) -> int (slot st (car a)))
+(def- hstu-fill-q! ((qp int) (bp int) (i i64)) -> i64 !ffi
+  (if (fx>= i 1536)
+    0
+    (let ((v (f32-mul 1028443341 (i64-f32 (fx- (mod i 11) 5)))))
+      (stof qp (fx* i 4) v) (ffi-write-u16 bp (fx* i 2) (f32-bf16 (as-f32 v)))
+      (hstu-fill-q! qp bp (fx+ i 1)))))
+(def- hstu-fill-b! ((p int) (n i64) (m i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (stof p (fx* i 4) (f32-mul 1008981770 (i64-f32 (mod i m))))
+                          (hstu-fill-b! p n m (fx+ i 1)))))
+
+;; Forward and backward in f32 and BF16, a refused bias shape, and sparse offsets.
+(def- test-hstu! ((st int)) -> int (!io !ffi)
+  (let* ((ec (xcalloc 64))
+         (eb (xcalloc 256))
+         (out (xcalloc 8))
+         (q (alloc-h! st 0 1536 0 eb))
+         (o (alloc-h! st 4 4 0 eb))
+         (bias (alloc-h! st 0 576 0 eb))
+         (bq (alloc-h! st 8 1536 0 eb)))
+    (hstu-fill-q! (host st (car q)) (host st (car bq)) 0)
+    (fill-i64! (host st (car o)) (list 0 10 24 48) 0)
+    (hstu-fill-b! (host st (car bias)) 576 7 0)
+    (c-setenv (cstr "ALIEN_ML_HSTU_SCRATCH_FLOATS") (cstr "64") 1)
+    (chk! "HSTU forward"
+          (hstu-fwd st (sl st q) (sl st q) (sl st q) (sl st o) (sl st bias)
+                    3 48 2 16 24 -1 0.25 0 1 out ec eb 256))
+    (chk! "HSTU backward"
+          (hstu-bwd st (sl st q) (sl st q) (sl st q) (sl st q) (sl st o) (sl st bias)
+                    3 48 2 16 24 -1 0.25 0 1 out ec eb 256))
+    (chk! "HSTU BF16 forward"
+          (hstu-fwd st (sl st bq) (sl st bq) (sl st bq) (sl st o) 0
+                    3 48 2 16 24 0 0.25 1 1 out ec eb 256))
+    (chk! "HSTU BF16 backward"
+          (hstu-bwd st (sl st bq) (sl st bq) (sl st bq) (sl st bq) (sl st o) 0
+                    3 48 2 16 24 0 0.25 1 1 out ec eb 256))
+    (chk! "HSTU missing bias refused"
+          (not (hstu-fwd st (sl st q) (sl st q) (sl st q) (sl st o) 0
+                         3 48 2 16 24 -1 0.25 0 1 out ec eb 256)))
+    (let* ((so (alloc-h! st 4 7 0 eb)) (tb (alloc-h! st 0 94 0 eb)))
+      (fill-i64! (host st (car so)) (list 0 0 24 24 24 48 48) 0)
+      (hstu-fill-b! (host st (car tb)) 94 5 0)
+      (chk! "HSTU sparse backward"
+            (hstu-bwd st (sl st q) (sl st q) (sl st q) (sl st q) (sl st so) (sl st tb)
+                      6 48 2 16 24 2 0.25 0 1 out ec eb 256))
+      (test-hstu-cancel! st ec eb out))))
+
+;; Seventeen batches where only 0, 1 and 16 are live, arranged so the bias terms cancel exactly and the
+;; answer is 256.0 rather than something near it.
+(def- test-hstu-cancel! ((st int) (ec int) (eb int) (out int)) -> int (!io !ffi)
+  (let* ((q (alloc-h! st 0 1536 1 eb)) (v (alloc-h! st 0 1536 0 eb))
+         (d (alloc-h! st 0 1536 0 eb)) (o (alloc-h! st 4 18 0 eb))
+         (bias (alloc-h! st 0 63 1 eb)))
+    (const-fill! (host st (car v)) 1536 1065353216 0)
+    (cancel-fill! (host st (car d)) 0)
+    (sto (host st (car o)) 0 0) (sto (host st (car o)) 8 32)
+    (cancel-offsets! (host st (car o)) 2)
+    (sto (host st (car o)) 136 96)
+    (chk! "HSTU cancellation backward"
+          (hstu-bwd st (sl st d) (sl st q) (sl st q) (sl st v) (sl st o) (sl st bias)
+                    17 96 1 16 32 1 1.0 2 0 out ec eb 256))
+    (let ((cr (lookup st (ld out 0))))
+      (chk! "HSTU cancellation result"
+            (and (not (= cr 0)) (= (ldf (ld cr 96) (fx* 4639 4)) 1132462080)))
+      (ldf (ld cr 96) (fx* 4639 4)))))
+(def- cancel-fill! ((p int) (i i64)) -> i64 !ffi
+  (if (fx>= i 512)
+    0
+    (progn (stof p (fx* i 4) 1266679808)
+           (stof p (fx* (fx+ 512 i) 4) 1065353216)
+           (stof p (fx* (fx+ 1024 i) 4) 3414163456)
+           (cancel-fill! p (fx+ i 1)))))
+(def- cancel-offsets! ((p int) (b i64)) -> i64 !ffi
+  (if (fx> b 16) 0 (progn (sto p (fx* b 8) 64) (cancel-offsets! p (fx+ b 1)))))
+
+;; Free every registered allocation, so Memcheck's leak check means something.
+(def- free-all! ((i i64)) -> i64 !ffi
+  (if (>= i (word 1)) 0 (progn (c-free (ffi-read-ptr (word 0) (fx* i 8))) (free-all! (fx+ i 1)))))
+
+;; Entry point. The suite passes the temp directory and whether this host has SSE2, because the
+;; subnormal cases only mean anything where the old harness ran them.
+(def main () -> i64 (!io !ffi)
+  (word-set 0 (c-calloc 65536 8))
+  (word-set 80 (c-calloc 1 163840))
+  (let ((td (c-getenv (cstr "W7B_TMP"))))
+    (chk! "temp directory" (not (= td 0)))
+    (word-set 3 (if (= (c-getenv (cstr "W7B_SSE2")) 0) 0 1))
+    (let ((st (new-state)))
+      (sto st (lay-handle-seed) 17)
+      (test-table! st)
+      (test-file-table! st td)
+      (test-collision! st)
+      (test-vectors!)
+      (test-cuda! td)
+      (let ((h (test-hstu! st)))
+        (print (cat "W7B_HOST_CANCEL=" (str h)))
+        (chk! "cancellation value" (= h 1132462080))
+        (ht-shutdown st) (hstu-scratch-free st) (pool-destroy (+ st (lay-pool)))
+        (free-state-slots! st 0) (host-pool-drain st) (c-free st)
+        (free-all! 0) (c-free (word 0)) (c-free (word 80))
+        (print "W7B_HOST_HARNESS_OK")
+        0))))
