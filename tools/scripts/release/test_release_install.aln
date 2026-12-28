@@ -699,13 +699,14 @@
                    "if ($had) { $path = $environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames'); $pathKind = $environment.GetValueKind('Path') }\n"
                    "function Get-UserPath {\n  if ($environment.GetValueNames() -notcontains 'Path') { return 'none' }\n"
                    "  \"$($environment.GetValueKind('Path')) $($environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames'))\"\n}\n$userPath = Get-UserPath\n"))
-            (s/contains script "'  try { $got = if ($key.GetValueNames() -notcontains \"Path\") { \"none\" } else { \"$($key.GetValueKind(\"Path\")) $($key.GetValue(\"Path\", \"\", \"DoNotExpandEnvironmentNames\"))\" } }'")
-            (s/contains script "'  if ($got -cne $Want) { throw \"user PATH $When is $got, expected $Want\" }'")
-            (s/contains script "} finally {\n  if ($had) { $environment.SetValue('Path', $path, $pathKind) } else { $environment.DeleteValue('Path', $false) }\n"))
+            (s/contains script "\n  '  try { $got = if ($key.GetValueNames() -notcontains \"Path\") { \"none\" } else { \"$($key.GetValueKind(''Path'')) $($key.GetValue(''Path'', '''', ''DoNotExpandEnvironmentNames''))\" } }'\n")
+            (s/contains script "\n  '  if ($got -cne $Want) { throw \"user PATH $When is $got, expected $Want\" }'\n")
+            (s/contains script "\n} finally {\n  if ($had) { $environment.SetValue('Path', $path, $pathKind) } else { $environment.DeleteValue('Path', $false) }\n"))
         nil (list "the Windows job does not keep the registry kind in the PATH it captures, compares and restores"))
-      (if (and (= (occurrences script "Assert-UserPath $env:USER_PATH") 2) (= (occurrences script "Assert-UserPath $env:WANT_PATH") 3)
-            (s/contains script "'& $env:ENABLED -NoModifyPath'\n    'if ($LASTEXITCODE -ne 1) { throw \"the faulted install exited with $LASTEXITCODE\" }'")) nil
-        (list "a session does not check PATH after every invocation, or the exit code of the faulted install"))
+      (if (and (= (occurrences script "\n    'try { . $env:PATH_CHECK } catch { $_; exit 1 }'\n") 2)
+            (= (occurrences script "\n    'Assert-UserPath $env:USER_PATH ") 2) (= (occurrences script "\n    'Assert-UserPath $env:WANT_PATH ") 3)
+            (s/contains script "\n    '& $env:ENABLED -NoModifyPath'\n    'if ($LASTEXITCODE -ne 1) { throw \"the faulted install exited with $LASTEXITCODE\" }'")) nil
+        (list "a session goes on without its PATH check, skips one after an invocation, or ignores the exit code of the faulted install"))
       (if (all-contains-p script
             (list "Test-Retry $shell 'cleanup'" "$env:COLLIDE = '12345678'" "injected fault at download" "$env:EXTERNAL = \"$root"
               "$env:LATE_OLD = \"$root" "$env:RACE_OLD = \"$root"
@@ -730,13 +731,19 @@
                (ps "$had = $environment.GetValueNames() -contains 'Path'" "$had = $false")
                (ps "$had = $environment.GetValueNames() -contains 'Path'" "# $had = $environment.GetValueNames() -contains 'Path'")
                (ps "\"$($environment.GetValueKind('Path')) " "\"")
-               (ps "\"$($key.GetValueKind(\"Path\")) " "\"")
+               (ps "\"$($key.GetValueKind(''Path'')) " "\"")
+               (ps "''Path'', '''', " "\"Path\", \"\", ")
+               (ps "try { . $env:PATH_CHECK } catch { $_; exit 1 }" ". $env:PATH_CHECK")
+               (ps "\n  '  try { $got" "\n  # '  try { $got")
+               (ps "\n    'try { . $env:PATH_CHECK } catch { $_; exit 1 }'\n"
+                 "\n    # 'try { . $env:PATH_CHECK } catch { $_; exit 1 }'\n    '. $env:PATH_CHECK'\n")
+               (ps "\n    'Assert-UserPath $env:WANT_PATH" "\n    # 'Assert-UserPath $env:WANT_PATH")
                (ps "SetValue('Path', $path, $pathKind)" "SetValue('Path', $path, 'String')")
                (ps "'Assert-UserPath $env:USER_PATH \"after the failed install\"'" "''")
                (ps "$LASTEXITCODE -ne 1" "$LASTEXITCODE -ne 0")
                (ps "$env:RACE_OLD = \"$root" "$env:RACE_OLD = \"$other")
                (ps "Test-Retry $shell 'cleanup'" "Test-Retry $shell 'lock'"))
-        '(0 1 1 1 1 1 1 1 1 1 1 1 1 1 1))
+        '(0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1))
       (windows-job-problems minutes script skippable))))
 
 ;; Locate the dual-workflow exact-SHA CI gate step in `release.yml`'s `resolve` job.
