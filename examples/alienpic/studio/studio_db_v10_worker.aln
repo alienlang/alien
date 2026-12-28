@@ -1,0 +1,45 @@
+;;; examples/alienpic/studio/studio_db_v10_worker.aln -- The engine callbacks of studio_db_v10_parity.aln that AlienDB runs on
+;;; its own worker pthread.
+;;;
+;;; A standalone Alien program can't be entered from a thread that it didn't start, so this module is a separate --lib
+;;; object, as the shipped AlienDB engines are: each pthread that calls it gets its own Alien context, which goes away when
+;;; that thread exits. The callbacks record their calls in studio_db_v10_ops_s.aln, and the serve loop answers every command
+;;; with 0.
+
+(import studio_abi :only (abi-off abi-size))
+
+(extern-c c-self "pthread_self" () -> u64)
+(extern-c c-wait-cmd "adm_host_wait_cmd" ((ctx c-ptr) (out-cmd c-ptr)) -> i32)
+(extern-c c-post-reply "adm_host_post_reply" ((ctx c-ptr) (rc i64)) -> i32)
+(extern-c s-begin "studio_db_ops_begin" ((self u64)) -> i64)
+(extern-c s-on-serve "studio_db_ops_on_serve" ((has-ctx i64) (self u64)) -> i64)
+(extern-c s-on-last-error "studio_db_ops_on_last_error" ((self u64)) -> i64)
+(extern-c s-on-detach "studio_db_ops_on_detach" ((self u64)) -> i64)
+(extern-c s-read-counter "studio_db_ops_read_counter" ((slot i64)) -> i64)
+
+;; Answer commands until AlienDB shuts the worker down, and only then record the call. adm_host_wait_cmd fills the 24-byte cmd.
+(def- answer-all ((ctx int) (cmd int)) -> i64 !ffi
+  (if (fx= (c-wait-cmd ctx cmd) 0)
+    (s-on-serve (if (= ctx 0) 0 1) (c-self))
+    (progn (c-post-reply ctx 0) (answer-all ctx cmd))))
+
+;; The callbacks. last_error reports no engine error.
+(def- on-serve ((ctx int)) -> i64 !ffi
+  (let* ((cmd (ffi-alloc-buf 24)) (rc (answer-all ctx cmd)))
+    (ffi-free-buf cmd 24)
+    rc))
+(def- on-last-error () -> int !ffi (progn (s-on-last-error (c-self)) 0))
+(def- on-detach () -> i64 !ffi (s-on-detach (c-self)))
+
+;; Start a new record with the calling thread as the main one, and put the callbacks into the AdmEngineOps at ops.
+(def- bind-ops ((ops int)) -> i64 !ffi
+  (s-begin (c-self))
+  (ffi-write-ptr ops (abi-off "AdmEngineOps" "thread_detach") (ffi-callback on-detach () -> i32))
+  (ffi-write-ptr ops (abi-off "AdmEngineOps" "last_error") (ffi-callback on-last-error () -> c-ptr))
+  (ffi-write-ptr ops (abi-off "AdmEngineOps" "serve_loop") (ffi-callback on-serve ((ctx c-ptr)) -> i64))
+  0)
+(export-c "studio_db_v10_bind_worker_ops" bind-ops ((ops c-ptr)) -> i32 :on-error -1)
+
+;; Recorded calls: see the slots in studio_db_v10_ops_s.aln.
+(def- worker-count ((slot int)) -> int !ffi (s-read-counter slot))
+(export-c "studio_db_v10_worker_count" worker-count ((slot i64)) -> i64 :on-error -1)

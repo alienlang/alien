@@ -1,7 +1,7 @@
 ;;; examples/alienpic/studio/studio_a64_dsp_oracle.aln -- Pure-Alien AArch64 NEON
 ;;; differential oracle linked directly against Alien-emitted `studio_delay_fb_a64.o`
 ;;; (`audio_rt.emit_a64/emit-a64-elf`), `studio_a64_fp.o` (`studio_a64_fp_emit.aln`), and
-;;; freestanding `studio_a64_fp_hdr.o` (wrapping production `ext/audio_rt/adsp_fp_a64.h`),
+;;; freestanding `studio_a64_fp_hdr.o` (production `ext/audio_rt/adsp_fp_a64.h` itself, compiled with external linkage),
 ;;; executed live under `qemu-aarch64` with zero libc dependency.
 ;;;
 ;;; Prints all 64 raw IEEE-754 f32 impulse output hex words (`%08x\n`) so the caller
@@ -11,6 +11,8 @@
 ;;; subnormal positive/guarded controls), and verifies the exact L=8 binary32 in-loop bank
 ;;; crossfade (0.40625, 0.34375, 0.31250, 0.25000).
 
+(import studio_abi :only (abi-size fpcr-clear-mask))
+
 (extern-c c-slab-bytes "adsp_studio_delay_fb_slab_bytes" () -> u32)
 (extern-c c-init "adsp_studio_delay_fb_init" ((slab c-ptr) (sr u32)) -> i32)
 (extern-c c-position "adsp_studio_delay_fb_position" ((slab c-ptr) (out-pos c-ptr)) -> i32)
@@ -18,14 +20,13 @@
 (extern-c c-process "adsp_studio_delay_fb_process"
           ((slab c-ptr) (ins c-ptr) (outs c-ptr) (frames u32)) -> i32)
 
-(extern-c c-fpcr-clear-mask "studio_a64_fpcr_clear_mask" () -> u64)
-(extern-c c-read-fpcr "studio_a64_read_fpcr" () -> u64)
-(extern-c c-write-fpcr "studio_a64_write_fpcr" ((v u64)) -> void)
-(extern-c c-read-fpsr "studio_a64_read_fpsr" () -> u64)
-(extern-c c-write-fpsr "studio_a64_write_fpsr" ((v u64)) -> void)
-(extern-c c-fp-state-bytes "studio_a64_fp_state_bytes" () -> u64)
+(extern-c c-read-fpcr "adsp_a64_read_fpcr" () -> u64)
+(extern-c c-write-fpcr "adsp_a64_write_fpcr" ((v u64)) -> void)
+(extern-c c-read-fpsr "adsp_a64_read_fpsr" () -> u64)
+(extern-c c-write-fpsr "adsp_a64_write_fpsr" ((v u64)) -> void)
 (extern-c c-fp-enter "studio_a64_fp_enter" ((out-st c-ptr)) -> void)
-(extern-c c-fp-leave "studio_a64_fp_leave" ((st c-ptr)) -> void)
+;; AAPCS64 passes the 24-byte state as the address of a copy, which adsp_a64_fp_leave may overwrite. Here it's the last use.
+(extern-c c-fp-leave "adsp_a64_fp_leave" ((st c-ptr)) -> void)
 (extern-c c-fmul-u32 "studio_a64_fmul_u32" ((a u32) (b u32)) -> u32)
 
 ;; Hostile FPCR bits: RMode=RTZ (3<<22) | FZ (1<<24) | DN (1<<25) = 0x03C00000.
@@ -103,12 +104,9 @@
 ;; Run step 1b: exercise production ext/audio_rt/adsp_fp_a64.h adsp_a64_fp_enter/leave with full
 ;; 64-bit FPCR (RMode=RTZ|FZ|DN) & FPSR sticky-flag isolation and subnormal controls.
 (def- run-hostile-fp-check ((slab int) (din int) (dout int) (dins int) (douts int) (golden int)) -> i64 !ffi
-  (let* ((st-sz-u (c-fp-state-bytes))
-         (st-sz (if (fixnump st-sz-u) st-sz-u 0))
-         (cmask (c-fpcr-clear-mask)))
+  (let* ((st-sz (abi-size "adsp_a64_fp_state"))
+         (cmask (fpcr-clear-mask)))
     (cond
-      ((or (fx< st-sz 16) (fx> st-sz 64)) 32)
-      ((not (u64= cmask 130596615)) 33)
       ((not (fx= (c-init slab 48000) 0)) 18)
       (t
        (let ((fp-st (ffi-alloc-buf st-sz)))
@@ -135,6 +133,8 @@
                                 (armed-fpsr (c-read-fpsr))
                                 (_ent (c-fp-enter fp-st))
                                 (in-fpcr (c-read-fpcr))
+                                ;; Drop the sticky flags inside the guard, so only adsp_a64_fp_leave can bring them back.
+                                (_clr (c-write-fpsr 0))
                                 (g-sub (c-fmul-u32 1 1065353216))
                                 (prc (c-process slab dins douts 64))
                                 (_lv (c-fp-leave fp-st))

@@ -1,10 +1,11 @@
 #!/usr/bin/env alien-run
 ;;; examples/alienpic/studio/studio_runner.aln -- Consolidated Pure-Alien AlienPic Studio v11/v12
 ;;; E2E verification runner (invoked by tests/touch/run_touch_tests.aln Shard 2).
-;;; Orchestrates studio_bridges.aln, Pure-Alien studio_ml_host.aln (--strict-types),
+;;; Orchestrates studio_bridges.aln, studio_abi_check.aln (C struct layouts), Pure-Alien studio_ml_host.aln (--strict-types),
 ;;; studio_a64_dsp_oracle.aln + ext/audio_rt/adsp_fp_a64.h (qemu-aarch64),
 ;;; studio_ml_wasm_parity.aln (Wasm32 SIMD128), studio_db_v10_parity.aln + Typed Alien-S
-;;; studio_db_v10_ops_s.aln (--alien-s --hidden), and studio_db_opfs_parity.aln (Web OPFS).
+;;; studio_db_v10_ops_s.aln (--alien-s --hidden) and studio_db_v10_worker.aln (--lib), and studio_db_opfs_parity.aln (Web
+;;; OPFS). No C is written here: every C file that it compiles is a production source, or a kernel that audio_rt emits.
 
 (import sh :as sh)
 (import str :as s)
@@ -104,7 +105,7 @@
       (run "Compile mock UIKit Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
               "--file" "ext/touch/ios/am_mock_leaf_s.aln" "--out-obj" mock)))
-    (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c" o co ao ro lo rec delta vo codec
+    (list "ext/touch/ios/am_ios_reconciler.c" o co ao ro lo rec delta vo codec
           mock)))
 
 ;; Compile one list of ext/ml_mobile C units to wasm32-unknown-unknown -msimd128 objects.
@@ -207,8 +208,9 @@
                        1)))
            (+ (car r1) (+ (car r2) (+ lrc nrc)))))))))
 
-;; Compile Pure-Alien studio_a64_dsp_oracle.aln + studio_a64_fp_emit.aln + production
-;; ext/audio_rt/adsp_fp_a64.h wrapper, link with studio_delay_fb_a64.o, and run live on qemu-aarch64.
+;; Compile Pure-Alien studio_a64_dsp_oracle.aln + studio_a64_fp_emit.aln + production ext/audio_rt/adsp_fp_a64.h, link with
+;; studio_delay_fb_a64.o, and run live on qemu-aarch64. The header has only static inline functions, so its object is built
+;; with those two words defined away, which gives each function external linkage.
 (def- studio-a64-dsp-gate ((dir str) (clang (? str)) (qemu (? str))
                            (dfb-a64 str) (dfb-c11-hex str)) -> (pair i64 bool) (!io !exec !fs-ro)
   (cond
@@ -222,7 +224,6 @@
        (if (null lld)
          (progn (print "[SKIP] AlienPic Studio v9 audio_rt Direct AArch64 NEON oracle: ld.lld not found") (cons 0 nil))
          (let* ((fp-o (cat dir "/studio_a64_fp.o"))
-                (hdr-c (cat dir "/studio_a64_fp_hdr.c"))
                 (hdr-o (cat dir "/studio_a64_fp_hdr.o"))
                 (or-o (cat dir "/studio_a64_oracle.o"))
                 (or-bin (cat dir "/studio_a64_oracle"))
@@ -230,26 +231,21 @@
                       (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                             "examples/alienpic/studio/studio_a64_fp_emit.aln" fp-o)))
                 (c0b (if (= c0 0)
-                       (run "Emit freestanding AArch64 adsp_fp_a64.h wrapper"
-                         (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
-                               "examples/alienpic/studio/studio_ml_abi_emit.aln" "--a64-fp" hdr-c))
-                       1))
-                (c0c (if (= (+ c0 c0b) 0)
-                       (run "Compile production ext/audio_rt/adsp_fp_a64.h wrapper (AArch64 freestanding)"
+                       (run "Compile production ext/audio_rt/adsp_fp_a64.h (AArch64 freestanding)"
                          (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
-                               "-fno-builtin" "-Wall" "-Wextra" "-Werror" "-Iext/audio_rt"
-                               "-c" hdr-c "-o" hdr-o))
+                               "-fno-builtin" "-Wall" "-Wextra" "-Werror" "-Dstatic=" "-Dinline="
+                               "-x" "c" "-c" "ext/audio_rt/adsp_fp_a64.h" "-o" hdr-o))
                        1))
-                (c1 (if (= (+ c0 (+ c0b c0c)) 0)
+                (c1 (if (= (+ c0 c0b) 0)
                       (run "Compile Pure-Alien studio_a64_dsp_oracle.aln (AArch64)"
-                        (list "build/alien" "--target" "aarch64-linux" "--strict-types" "-O2"
+                        (list "build/alien" "--target" "aarch64-linux" "--strict-types" "-O2" "--lib-dir" "examples/alienpic/studio"
                               "--file" "examples/alienpic/studio/studio_a64_dsp_oracle.aln" "--out-obj" or-o))
                       1))
-                (l1 (if (= (+ c0 (+ c0b (+ c0c c1))) 0)
+                (l1 (if (= (+ c0 (+ c0b c1)) 0)
                       (run "Link Direct AArch64 NEON Studio DSP oracle"
                         (list lld "-static" "--gc-sections" "-e" "_start" fp-o hdr-o or-o dfb-a64 "-o" or-bin))
                       1))
-                (all-ok (+ c0 (+ c0b (+ c0c (+ c1 l1)))))
+                (all-ok (+ c0 (+ c0b (+ c1 l1))))
                 (q1 (if (= all-ok 0)
                       (let ((qr (sh/exec-cmd (list qemu or-bin) "")))
                         (if (and (= (at qr 0) 0) (equal (at qr 1) (read-file dfb-c11-hex)))
@@ -274,7 +270,7 @@
          (pleaf-obj (cat db-dir "/adm_store_posix_leaf_s.o"))
          (cs-obj (cat db-dir "/adm_core_s.o"))
          (wops-obj (cat db-dir "/studio_db_v10_ops_s.o"))
-         (wops-c (cat db-dir "/studio_db_v10_ops_shim.c"))
+         (worker-obj (cat db-dir "/studio_db_v10_worker.o"))
          (par-obj (cat db-dir "/studio_db_v10_parity.o"))
          (nat-rc
            (if (null clang)
@@ -306,17 +302,18 @@
                            1))
                     (c0w (if (= c0s 0)
                            (run "Compile Typed Alien-S studio_db_v10_ops_s.o (--hidden)"
-                             (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
+                             (list "build/alien" "--alien-s" "--hidden" "--allow-static-mut" "--verify-ir" "--target" tgt "-O2"
                                    "--file" "examples/alienpic/studio/studio_db_v10_ops_s.aln" "--out-obj" wops-obj))
                            1))
                     (c0e (if (= c0w 0)
-                           (run "Emit DB worker-thread ops C-ABI binder"
-                             (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
-                                   "examples/alienpic/studio/studio_ml_abi_emit.aln" "--db-ops" wops-c))
+                           (run "Compile Pure-Alien studio_db_v10_worker.aln (--lib)"
+                             (list "build/alien" "--target" tgt "--strict-types" "--strict-c-abi" "-O2"
+                                   "--lib" "--lib-prefix" "studio_dbw_" "--lib-dir" "examples/alienpic/studio"
+                                   "--file" "examples/alienpic/studio/studio_db_v10_worker.aln" "--out-obj" worker-obj))
                            1))
                     (c0d (if (= c0e 0)
                            (run "Compile Pure-Alien studio_db_v10_parity.aln"
-                             (list "build/alien" "--target" tgt "--strict-types" "-O2"
+                             (list "build/alien" "--target" tgt "--strict-types" "-O2" "--lib-dir" "examples/alienpic/studio"
                                    "--file" "examples/alienpic/studio/studio_db_v10_parity.aln" "--out-obj" par-obj))
                            1))
                     (c1 (if (= c0d 0)
@@ -324,7 +321,7 @@
                             (list clang "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
                                   "-fsanitize=undefined" "-fsanitize-trap=undefined" "-pthread"
                                   "-DADM_NO_NATIVE_ENGINE" "-Iext/db_mobile/core"
-                                  par-obj wops-c wops-obj "ext/db_mobile/core/adm_core.c"
+                                  par-obj worker-obj wops-obj "ext/db_mobile/core/adm_core.c"
                                   "ext/db_mobile/core/adm_store_posix.c"
                                   hc-obj leaf-obj sleaf-obj pleaf-obj cs-obj "-o" bin))
                           1))
@@ -395,16 +392,19 @@
                          minos size-opt))))
       (if (= rc 0) (build-mlm-fs-leaves (cdr specs) minos) rc))))
 
-;; Emit razor-thin studio_ml_abi_shim.c and compile Pure-Alien studio_ml_host.aln (--strict-types).
-(def- build-studio-ml-host-objs ((shim-c str) (host-o str)) -> i64 (!io !exec !fs-ro)
-  (let ((e1 (run "Emit Studio ML C-ABI boundary forwarder"
-              (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
-                    "examples/alienpic/studio/studio_ml_abi_emit.aln" shim-c))))
-    (if (= e1 0)
-      (run "Compile Pure-Alien studio_ml_host.aln (--strict-types)"
-        (list "build/alien" "--lib-dir" "lib" "--target" (host-alien-target) "--strict-types" "-O2"
-              "--file" "examples/alienpic/studio/studio_ml_host.aln" "--out-obj" host-o))
-      e1)))
+;; Compare the struct layouts that the Studio harnesses use with the C headers. Only clang can print them.
+(def- studio-abi-gate ((clang (? str))) -> i64 (!io !exec)
+  (if (null clang)
+    (progn (print "[SKIP] AlienPic Studio C struct layouts: clang not found") 0)
+    (run "AlienPic Studio C struct layouts vs production headers"
+      (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "examples/alienpic/studio"
+            "examples/alienpic/studio/studio_abi_check.aln" clang))))
+
+;; Compile Pure-Alien studio_ml_host.aln and its studio_uikit.aln (--strict-types).
+(def- build-studio-ml-host ((host-o str)) -> i64 (!io !exec !fs-ro)
+  (run "Compile Pure-Alien studio_ml_host.aln (--strict-types)"
+    (list "build/alien" "--lib-dir" "lib" "--target" (host-alien-target) "--strict-types" "-O2" "--lib-dir" "examples/alienpic/studio"
+          "--file" "examples/alienpic/studio/studio_ml_host.aln" "--out-obj" host-o)))
 
 ;; Verify 64-frame bit-exact Wasm32 vs C11 parity for adsp_studio_delay_fb in Node.
 (def- studio-dfb-wasm-gate ((node (? str)) (prev-rc i64) (dfb-wasm str) (dfb-c11-hex str)) -> i64 (!io !exec)
@@ -538,9 +538,9 @@
                                   (list "math.o" "lib/ml_mobile_mods/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" e10-ma)
                                   (list "sample.o" "ext/ml_mobile/ampk_sample_s.als" "" e10-sm))))
                        (+ (build-mlm-run-leaves (host-e10-target) state)
-                          (build-studio-ml-host-objs (cat dir "/studio_ml_abi_shim.c") (cat dir "/studio_ml_host.o")))))
+                          (+ (studio-abi-gate clang) (build-studio-ml-host (cat dir "/studio_ml_host.o"))))))
              (ffi-rc (run "Build ml_mobile FFI state"
-                       (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" (host-e10-target) ffi-state)))
+                       (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" (host-e10-target) ffi-state)))
              (srcs (append (touch-core-srcs)
                            (append (ios-adapter dir)
                                    (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
@@ -553,12 +553,12 @@
                                          "ext/ml_mobile/ampk_metal_meta.c" op-f op-p op-m op-m3 op-h3 ffi-state view ops tok xxh state
                                          packed e10-ma e10-sm
                                          aud-c lim-c bq-c dfb-c agc2-c
-                                         (cat dir "/studio_ml_abi_shim.c") (cat dir "/studio_ml_host.o")))))
+                                         (cat dir "/studio_ml_host.o")))))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                         "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Iext/audio_rt"))
              (cmp (if (= (+ op-rc ffi-rc) 0)
                     (run "Compile AlienPic Studio v9 + ext/ml_mobile 3-family BPE + audio_rt W2/W3 C11 host"
-                      (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin))))
+                      (append cpp (append srcs (list "-rdynamic" "-ldl" "-lpthread" "-lm" "-o" bin))))
                     (+ op-rc ffi-rc)))
              (r (if (= (+ a-ok (+ emit cmp)) 0)
                   (run "AlienPic Studio v11 + ext/ml_mobile 3-family BPE + audio_rt C11 E2E (incl. AGC2 48 kHz)"

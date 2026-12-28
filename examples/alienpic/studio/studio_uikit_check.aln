@@ -1,0 +1,136 @@
+;;; examples/alienpic/studio/studio_uikit_check.aln -- Calls every AMUIKitOps callback of studio_uikit.aln as the C reconciler
+;;; does, through the function pointers of the table, and reads the mock tree back.
+;;;
+;;; The Studio app alone leaves gaps: its handler ids equal its epochs, and it has no list. Here all arguments differ, so a
+;;; swapped, dropped or truncated one shows. Arguments that are uint8_t or uint16_t in C carry junk above their width, as
+;;; AAPCS64 allows a caller to leave there.
+
+(module studio_uikit_check
+  (import studio_abi :only (abi-off abi-size))
+  (import studio_uikit :as ui)
+  (export uikit-ops-fault)
+
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; Calls through the callback at p, by the shape of its arguments after the mock m.
+  (def- call-1 ((p int) (m int) (a i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32) -> i32) p m a))
+  (def- call-2 ((p int) (m int) (a i64) (b i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u32) -> i32) p m a b))
+  (def- call-3 ((p int) (m int) (a i64) (b i64) (c i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) p m a b c))
+
+  ;; Fields of the view with a node id: a 32-bit one, element i of a 32-bit array, and a 64-bit one.
+  (def- view-32 ((m int) (id i64) (off i64)) -> i64 !ffi (ffi-read-i32 (ui/uikit-find m id) off))
+  (def- view-elem ((m int) (id i64) (off i64) (i i64)) -> i64 !ffi (view-32 m id (fx+ off (fx* i 4))))
+  (def- view-64 ((m int) (id i64) (off i64)) -> int !ffi (ffi-read-u64 (ui/uikit-find m id) off))
+
+  ;; True when the children of view id are exactly xs.
+  (def- children? ((m int) (id i64) (xs (list i64))) -> bool !ffi
+    (and (fx= (ui/view-child-count (ui/uikit-find m id)) (len xs)) (children-from? (ui/uikit-find m id) xs 0)))
+  (def- children-from? ((v int) (xs (list i64)) (i i64)) -> bool !ffi
+    (cond ((null xs) t) ((fx= (ui/view-child v i) (car xs)) (children-from? v (cdr xs) (fx+ i 1))) (t nil)))
+
+  ;; Views 1 (AM_VIEW_BOX, 0), 2 (AM_VIEW_TEXT, 4), 3 (a lazy list, 9) and 4 (1), with 2 and 3 under the root 1. The
+  ;; stored kind of every view has to be the one it was created with, so forwarding text as a box shows. Returns the
+  ;; callback that failed, or "".
+  (def- tree-fault ((ops int) (m int)) -> str !ffi
+    (let ((create (ffi-read-ptr ops (abi-off "AMUIKitOps" "create_view")))
+          (insert (ffi-read-ptr ops (abi-off "AMUIKitOps" "insert_child"))))
+      (cond
+        ((not (and (fx= (call-2 create m 1 0) 0) (fx= (call-2 create m 2 4) 0) (fx= (call-2 create m 3 9) 0)
+                   (fx= (call-2 create m 4 1) 0) (not (= (ui/uikit-find m 4) 0))
+                   (fx= (view-32 m 1 (abi-off "AmMockView" "kind")) 0)
+                   (fx= (view-32 m 2 (abi-off "AmMockView" "kind")) 4)
+                   (fx= (view-32 m 3 (abi-off "AmMockView" "kind")) 9)
+                   (fx= (view-32 m 4 (abi-off "AmMockView" "kind")) 1)))
+         "create_view")
+        ((not (and (fx= (call-1 (ffi-read-ptr ops (abi-off "AMUIKitOps" "set_root")) m 1) 0) (fx= (ui/uikit-root m) 1)))
+         "set_root")
+        ((not (and (fx= (call-3 insert m 1 2 0) 0) (fx= (call-3 insert m 1 3 0) 0) (fx= (call-3 insert m 1 4 1) 0)
+                   (children? m 1 '(3 4 2))))
+         "insert_child")
+        ((not (and (fx= (call-3 (ffi-read-ptr ops (abi-off "AMUIKitOps" "move_child")) m 1 3 2) 0) (children? m 1 '(4 2 3))))
+         "move_child")
+        ((not (and (fx= (call-2 (ffi-read-ptr ops (abi-off "AMUIKitOps" "remove_child")) m 1 4) 0) (children? m 1 '(2 3))))
+         "remove_child")
+        ((not (and (fx= (call-1 (ffi-read-ptr ops (abi-off "AMUIKitOps" "destroy_view")) m 4) 0) (= (ui/uikit-find m 4) 0)))
+         "destroy_view")
+        (t ""))))
+
+  ;; Frame, properties and events of view 2. buf holds the bytes "abc" and has room for two 32-bit results after them.
+  (def- view-fault ((ops int) (m int) (buf int)) -> str !ffi
+    (cond
+      ((not (and (fx= (call-c-fn (c-fn (c-ptr u32 i32 i32 i32 i32) -> i32)
+                        (ffi-read-ptr ops (abi-off "AMUIKitOps" "set_frame")) m 2 -11 22 33 44) 0)
+                 (fx= (view-32 m 2 (abi-off "AmMockView" "x_q4")) -11) (fx= (view-32 m 2 (abi-off "AmMockView" "y_q4")) 22)
+                 (fx= (view-32 m 2 (abi-off "AmMockView" "w_q4")) 33) (fx= (view-32 m 2 (abi-off "AmMockView" "h_q4")) 44)))
+       "set_frame")
+      ((not (and (fx= (call-c-fn (c-fn (c-ptr u32 u32 i32) -> i32)
+                        (ffi-read-ptr ops (abi-off "AMUIKitOps" "set_prop_i32")) m 2 65549 -7) 0)
+                 (fx= (view-elem m 2 (abi-off "AmMockView" "props") 13) -7)))
+       "set_prop_i32")
+      ((not (and (fx= (call-2 (ffi-read-ptr ops (abi-off "AMUIKitOps" "unset_prop")) m 2 65549) 0)
+                 (fx= (view-elem m 2 (abi-off "AmMockView" "props") 13) 0)))
+       "unset_prop")
+      ((not (and (fx= (call-c-fn (c-fn (c-ptr u32 u32 c-ptr u32) -> i32)
+                        (ffi-read-ptr ops (abi-off "AMUIKitOps" "set_prop_str")) m 2 65636 buf 65538) 0)
+                 (equal (ui/view-text (ui/uikit-find m 2)) "ab")))
+       "set_prop_str")
+      ((not (and (fx= (call-3 (ffi-read-ptr ops (abi-off "AMUIKitOps" "bind_tap")) m 2 41 7) 0)
+                 (fx= (ui/view-tap-handler (ui/uikit-find m 2)) 41) (fx= (ui/view-tap-epoch (ui/uikit-find m 2)) 7)))
+       "bind_tap")
+      ((not (and (fx= (call-c-fn (c-fn (c-ptr u32 u32 i32 i32 u32 c-ptr u32 c-ptr c-ptr) -> i32)
+                        (ffi-read-ptr ops (abi-off "AMUIKitOps" "measure_text"))
+                        m 0 400 224 100 65538 buf 65539 (ffi-ptr-add buf 4) (ffi-ptr-add buf 8)) 0)
+                 (fx= (ffi-read-i32 buf 4) 100) (fx= (ffi-read-i32 buf 8) 560)))
+       "measure_text")
+      (t "")))
+
+  ;; Scroll binding, window and offset of the list view 3, then presentation and reset. rec is a zeroed 72-byte record.
+  (def- list-fault ((ops int) (m int) (rec int)) -> str !ffi
+    (cond
+      ((not (and (fx= (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u64 u32 u32) -> i32)
+                        (ffi-read-ptr ops (abi-off "AMUIKitOps" "bind_event")) m 3 262 55 8 4294967305 10 12) 0)
+                 (fx= (view-elem m 3 (abi-off "AmMockView" "handlers") 6) 55)
+                 (fx= (view-elem m 3 (abi-off "AmMockView" "handler_epoch") 6) 8)
+                 (= (view-64 m 3 (abi-off "AmMockView" "bind_incarnation")) 4294967305)
+                 (fx= (view-32 m 3 (abi-off "AmMockView" "scroll_gen")) 10) (fx= (view-32 m 3 (abi-off "AmMockView" "jump_seq")) 12)))
+       "bind_event")
+      ((not (progn
+              (ffi-write-i32 rec (abi-off "AmIosListWindow" "total_items") 99)
+              (ffi-write-u64 rec (abi-off "AmIosListWindow" "content_h_q4") 1099511627776)
+              (and (fx= (call-c-fn (c-fn (c-ptr u32 c-ptr) -> i32)
+                          (ffi-read-ptr ops (abi-off "AMUIKitOps" "list_window")) m 3 rec) 0)
+                   (fx= (view-32 m 3 (abi-off "AmMockView" "total")) 99))))
+       "list_window")
+      ((not (and (fx= (call-c-fn (c-fn (c-ptr u32 i64 u32 u64 bool) -> i32)
+                        (ffi-read-ptr ops (abi-off "AMUIKitOps" "scroll_to")) m 3 8589934597 14 4294967311 t) 0)
+                 (= (view-64 m 3 (abi-off "AmMockView" "scroll_y_q4")) 8589934597)
+                 (fx= (view-32 m 3 (abi-off "AmMockView" "jump_seq")) 14)
+                 (= (view-64 m 3 (abi-off "AmMockView" "bind_incarnation")) 4294967311)))
+       "scroll_to")
+      ((not (progn
+              (ffi-memset rec 0 72)
+              (ffi-write-i32 rec (abi-off "AmIosPresentation" "root_node_id") 2)
+              (and (fx= (call-c-fn (c-fn (c-ptr c-ptr u32 u32) -> i32)
+                          (ffi-read-ptr ops (abi-off "AMUIKitOps" "present_stack")) m rec 257 5) 0)
+                   (fx= (ffi-read-u8 m (abi-off "AmMockUIKit" "presentation_depth")) 1))))
+       "present_stack")
+      ((not (and (fx= (call-c-fn (c-fn (c-ptr) -> i32) (ffi-read-ptr ops (abi-off "AMUIKitOps" "reset_all")) m) 0)
+                 (= (ui/uikit-find m 1) 0)))
+       "reset_all")
+      (t "")))
+
+  ;; Name of the first callback that doesn't do what C expects of it, or "".
+  (def uikit-ops-fault () -> str !ffi
+    (let* ((m (ui/mock-create)) (ops (ui/mock-ops)) (buf (ffi-alloc-buf 72)))
+      (if (or (= m 0) (= ops 0) (= buf 0))
+        "allocation"
+        (let* ((_t (ffi-write-bytes buf 3 "abc"))
+               (a (tree-fault ops m))
+               (b (if (equal a "") (view-fault ops m buf) a))
+               (_z (ffi-memset buf 0 72))
+               (c (if (equal b "") (list-fault ops m buf) b)))
+          (ffi-free-buf buf 72)
+          (c-free ops)
+          (c-free m)
+          c)))))

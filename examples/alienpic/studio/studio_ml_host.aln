@@ -1,5 +1,5 @@
 ;;; examples/alienpic/studio/studio_ml_host.aln -- Pure-Alien Wave 13E / Studio v11 End-to-End Host:
-;;; Wires AlienTouch (ext/touch/core + am_ios_reconciler + AMUIKitMockRuntime) to REAL ext/ml_mobile
+;;; Wires AlienTouch (ext/touch/core + am_ios_reconciler + mock UIKit leaves) to REAL ext/ml_mobile
 ;;; bit-exact AMPK quantization & dot-product kernels (ampk_select_tier -> quant_a8_32 + dot_q8_0 + dot_f32),
 ;;; AMPK PLAN/MEMPLAN/TENSORS validation + tamper guard, streaming XXH64 hash verification, 3 live text
 ;;; LLM families (Llama 3.2, Qwen3, SmolLM2 sparse-byte BPE + KV reset replay), Metal qual-table inspection,
@@ -9,30 +9,17 @@
 
 (import ml_mobile.rt_native :as native)
 
-;; ---- Thin C-ABI boundary forwarders (struct-by-value / opaque struct fields / indirect tier vtable) ----
-(extern-c c-uikit-create "studio_uikit_create" ((out-m c-ptr) (out-h c-ptr)) -> i32)
-(extern-c c-uikit-destroy "studio_uikit_destroy" ((m c-ptr) (h c-ptr)) -> void)
-(extern-c c-uikit-root-id "studio_uikit_root_id" ((m c-ptr)) -> u32)
-(extern-c c-uikit-view-cc "studio_uikit_view_child_count" ((v c-ptr)) -> u32)
-(extern-c c-uikit-view-child "studio_uikit_view_child" ((v c-ptr) (idx u32)) -> u32)
-(extern-c c-uikit-view-text "studio_uikit_view_text" ((v c-ptr) (out-len c-ptr)) -> c-ptr)
-(extern-c c-uikit-view-tap-h "studio_uikit_view_tap_handler" ((v c-ptr)) -> u32)
-(extern-c c-uikit-view-tap-e "studio_uikit_view_tap_epoch" ((v c-ptr)) -> u32)
+;; The mock UIKit tree lives in studio_uikit.aln. The kernel tier table, the package index and the diagnostics are read here
+;; at the offsets of studio_abi.aln, which studio_abi_check.aln compares with the C headers.
+(import studio_abi :only (abi-off abi-size))
+(import studio_uikit :as ui)
+(import studio_uikit_check :only (uikit-ops-fault))
 
-(extern-c c-tier-select "studio_select_best_tier" () -> c-ptr)
-(extern-c c-tier-ready "studio_tier_ready" ((t-ptr c-ptr)) -> i32)
-(extern-c c-tier-name "studio_tier_name" ((t-ptr c-ptr)) -> c-ptr)
-(extern-c c-tier-quant "studio_tier_quant_a8_32" ((t-ptr c-ptr) (x c-ptr) (k u64) (out c-ptr)) -> i32)
-(extern-c c-tier-dot-q8 "studio_tier_dot_q8_0" ((t-ptr c-ptr) (w c-ptr) (a c-ptr) (nb u64)) -> f32)
-(extern-c c-tier-dot-f32 "studio_tier_dot_f32" ((t-ptr c-ptr) (x c-ptr) (y c-ptr) (n u64)) -> f32)
-
-(extern-c c-pi-bytes "studio_ampk_pi_bytes" () -> u64)
-(extern-c c-pi-sec "studio_ampk_pi_sec"
-          ((pi c-ptr) (kind i32) (out-off c-ptr) (out-sz c-ptr)) -> i32)
-(extern-c c-diag-check "studio_ampk_diag_check" ((diag c-ptr)) -> u32)
+;; ---- CPU kernel tier: ampk_cpu_features is two unsigned ints, which both 64-bit C ABIs pass and return in one register ----
+(extern-c c-cpu-detect "ampk_cpu_detect" () -> u64)
+(extern-c c-tier-select "ampk_select_tier" ((features u64)) -> c-ptr)
 
 ;; ---- Direct C-ABI imports: AlienTouch iOS host + AMEF ----
-(extern-c c-uikit-find "am_mock_uikit_find" ((m c-ptr) (node-id u32)) -> c-ptr)
 (extern-c c-host-load-bc "am_ios_host_load_bytecode" ((h c-ptr) (bc c-ptr) (n u64)) -> i32)
 (extern-c c-host-viewport "am_ios_host_send_viewport"
           ((h c-ptr) (w i32) (ht i32) (st i32) (sb i32) (sc i32)) -> i32)
@@ -248,29 +235,30 @@
 (def- sec-in-bounds? ((off int) (sz int) (pkg-len i64)) -> bool
   (and (>= off 0) (<= off pkg-len) (>= sz 0) (<= sz (- pkg-len off))))
 
+;; (offset . size) of the section with id kind (0..6) in the validated ampk_prefix_info at pi. The package must have it.
+(def- pi-section ((pi int) (kind i64)) -> (pair int int) (!io !ffi)
+  (let ((i (ffi-read-i32 pi (fx+ (abi-off "ampk_prefix_info" "idx") (fx* kind 4)))))
+    (need! (and (fx>= i 0) (fx< i 16)) (cat "ampk has no section " (str kind)))
+    (let ((sec (ffi-ptr-add pi (fx+ (abi-off "ampk_prefix_info" "sec") (fx* i (abi-size "ampk_section"))))))
+      (cons (ffi-read-u64 sec (abi-off "ampk_section" "offset")) (ffi-read-u64 sec (abi-off "ampk_section" "size"))))))
+
 ;; Validate a real AMPK v1 package and verify 1-bit PLAN reserved-byte tamper fails closed.
 (def- verify-ampk-package-plan! ((ampk-path str)) -> bool (!io !fs !fs-ro !ffi)
   (let* ((raw-str (read-file-bounded ampk-path 1152 16777216 "ampk file size bounds"))
          (pkg-len (len raw-str))
          (pkg (alloc-bytes raw-str))
-         (pi-sz (let ((v (c-pi-bytes))) (if (fixnump v) v 0)))
+         (pi-sz (abi-size "ampk_prefix_info"))
          (pi (ffi-alloc-buf pi-sz))
-         (diag (ffi-alloc-buf 16))
-         (o-p (ffi-alloc-buf 8))
-         (s-p (ffi-alloc-buf 8)))
+         (diag (ffi-alloc-buf (abi-size "ampk_diag"))))
     (need! (and (not (= pkg 0)) (not (= pi 0)) (not (= diag 0))) "alloc ampk validation bufs")
     (need! (fx= (c-val-prefix pkg pkg-len 0 pi diag) 0)
            "ampk_validate_prefix must accept valid package")
-    (let* ((ti (c-pi-sec pi 2 o-p s-p))
-           (ten-off (ffi-read-u64 o-p 0))
-           (ten-len (ffi-read-u64 s-p 0))
-           (pli (c-pi-sec pi 4 o-p s-p))
-           (pl-off (ffi-read-u64 o-p 0))
-           (pl-len (ffi-read-u64 s-p 0))
-           (mpi (c-pi-sec pi 5 o-p s-p))
-           (mp-off (ffi-read-u64 o-p 0))
-           (mp-len (ffi-read-u64 s-p 0)))
-      (need! (and (fx>= ti 0) (fx>= pli 0) (fx>= mpi 0)) "ampk has TENSORS, PLAN, MEMPLAN sections")
+    (let* ((ten-sec (pi-section pi 2)) ; TENSORS
+           (pl-sec (pi-section pi 4)) ; PLAN
+           (mp-sec (pi-section pi 5)) ; MEMPLAN
+           (ten-off (car ten-sec)) (ten-len (cdr ten-sec))
+           (pl-off (car pl-sec)) (pl-len (cdr pl-sec))
+           (mp-off (car mp-sec)) (mp-len (cdr mp-sec)))
       (need! (and (sec-in-bounds? ten-off ten-len pkg-len)
                   (sec-in-bounds? pl-off pl-len pkg-len)
                   (sec-in-bounds? mp-off mp-len pkg-len))
@@ -290,17 +278,23 @@
           (c-memcpy bad-pl pl pl-fx)
           (ffi-write-u8 bad-pl 12 (fxxor (ffi-read-u8 bad-pl 12) 1))
           (let ((rc (c-val-plan bad-pl pl-len mp mp-len ten ten-len pi diag))
-                (chk-id (c-diag-check diag)))
+                (chk-id (ffi-read-u32 diag (abi-off "ampk_diag" "check"))))
             (ffi-free-buf bad-pl pl-fx)
-            (ffi-free-buf s-p 8)
-            (ffi-free-buf o-p 8)
-            (ffi-free-buf diag 16)
+            (ffi-free-buf diag (abi-size "ampk_diag"))
             (ffi-free-buf pi pi-sz)
             (ffi-free-buf pkg pkg-len)
             (need! (and (fx= rc 2) (fx= chk-id 80))
                    "tampered PLAN must fail closed at AMPK_CHK_PLAN_HEADER")))))))
 
 ;; ---- Section 1 & 4: Vision Q8_0 x A8_32 classification ----
+
+;; Calls through the kernel pointers of the ampk_tier at tier: quantize k floats, a Q8_0 by A8_32 dot, and a float dot.
+(def- tier-quant ((tier int) (x int) (k i64) (out int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 c-ptr) -> u64) (ffi-read-ptr tier (abi-off "ampk_tier" "quant_a8_32")) x k out))
+(def- tier-dot-q8 ((tier int) (w int) (a int) (nb i64)) -> f64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr u64) -> f32) (ffi-read-ptr tier (abi-off "ampk_tier" "dot_q8_0")) w a nb))
+(def- tier-dot-f32 ((tier int) (x int) (y int) (n i64)) -> f64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr u64) -> f32) (ffi-read-ptr tier (abi-off "ampk_tier" "dot_f32")) x y n))
 
 ;; Map world index 0..5 to canonical AlienPic world name.
 (def- world-name ((idx i64)) -> str
@@ -350,8 +344,8 @@
     (progn
       (fill-world-feat! proto-p w 1.0 0.05 0)
       (make-q8-0-proto! proto-p q8-p)
-      (let ((sq8 (c-tier-dot-q8 tier q8-p a8-p 1))
-            (sf32 (c-tier-dot-f32 tier proto-p photo-p 32)))
+      (let ((sq8 (tier-dot-q8 tier q8-p a8-p 1))
+            (sf32 (tier-dot-f32 tier proto-p photo-p 32)))
         (if (> sq8 best-q8)
           (classify-loop tier photo-p a8-p proto-p q8-p (fx+ w 1) w sq8 sf32)
           (classify-loop tier photo-p a8-p proto-p q8-p (fx+ w 1) best-idx best-q8 best-f32))))))
@@ -361,7 +355,7 @@
   (let* ((a8 (ffi-alloc-buf 36))
          (proto (ffi-alloc-buf 128))
          (q8 (ffi-alloc-buf 34))
-         (qrc (c-tier-quant tier photo-p 32 a8)))
+         (qrc (tier-quant tier photo-p 32 a8)))
     (need! (fx= qrc 0) "ampk quant_a8_32 failed")
     (let ((res (classify-loop tier photo-p a8 proto q8 0 0 -1e30 -1e30)))
       (ffi-free-buf q8 34)
@@ -867,16 +861,6 @@
 
 ;; ---- Section 2, 3, 5: AlienTouch UIKit Mock E2E & Entrypoint ----
 
-;; Verify AmMockView text length matches want (and <= AM_MOCK_MAX_TEXT=1024) BEFORE reading bytes.
-(def- view-text-eq? ((v int) (want str)) -> bool !ffi
-  (let* ((lp (ffi-alloc-buf 4))
-         (tp (c-uikit-view-text v lp))
-         (n (ffi-read-u32 lp 0))
-         (wlen (len want))
-         (ok (and (not (= tp 0)) (fx= n wlen) (fx<= n 1024) (equal (ffi-read-str tp n) want))))
-    (ffi-free-buf lp 4)
-    ok))
-
 ;; Entrypoint: runs the complete AlienPic Studio v11 native E2E showcase across all pillars.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !ffi)
   (let ((args (cdr (sys-argv))))
@@ -890,33 +874,32 @@
       ;; 0. Validate real AMPK v1 PLAN + MEMPLAN + TENSORS before executing any ML kernel.
       (verify-ampk-package-plan! tagger-path)
       ;; 1. Select best bit-exact ext/ml_mobile CPU tier.
-      (let* ((tier (c-tier-select))
-             (_tr (need! (fx= (c-tier-ready tier) 1) "select ml_mobile tier"))
-             (tier-nm (let ((s (ffi-read-cstr (c-tier-name tier) 64))) (if (null s) "unknown" s)))
-             ;; 2. Boot AlienPic Studio UI inside AMUIKitMockRuntime with AM_CAP_NATIVE enabled.
+      (let* ((tier (c-tier-select (c-cpu-detect)))
+             (_tr (need! (not (= tier 0)) "select ml_mobile tier"))
+             (tier-nm (let ((s (ffi-read-cstr (ffi-read-ptr tier (abi-off "ampk_tier" "name")) 64))) (if (null s) "unknown" s)))
+             ;; 2. Boot AlienPic Studio UI over the mock UIKit leaves with AM_CAP_NATIVE enabled.
              (bc-str (read-file-bounded bc-path 1 16384 "read studio_app.ambc"))
              (bc-buf (alloc-bytes bc-str))
-             (m-out (ffi-alloc-buf 8))
-             (h-out (ffi-alloc-buf 8))
-             (_cr (need! (fx= (c-uikit-create m-out h-out) 0) "create studio host"))
-             (m (ffi-read-ptr m-out 0))
-             (h (ffi-read-ptr h-out 0)))
-        (ffi-free-buf h-out 8)
-        (ffi-free-buf m-out 8)
+             (fault (uikit-ops-fault))
+             (_cb (need! (equal fault "") (cat "AMUIKitOps callback " fault)))
+             (made (ui/uikit-create))
+             (_cr (need! (not (= (cdr made) 0)) "create studio host"))
+             (m (car made))
+             (h (cdr made)))
         (need! (fx= (c-host-load-bc h bc-buf (len bc-str)) 0) "load studio_app.ambc")
         (ffi-free-buf bc-buf (len bc-str))
         (need! (fx= (c-host-viewport h 6240 13504 0 0 16) 0) "mount studio viewport")
-        (let* ((root (c-uikit-find m (c-uikit-root-id m)))
-               (_rc (need! (and (not (= root 0)) (fx= (c-uikit-view-cc root) 2)) "studio tree mounted"))
-               (lbl-id (c-uikit-view-child root 0))
-               (btn-id (c-uikit-view-child root 1))
-               (lbl0 (c-uikit-find m lbl-id))
-               (btn (c-uikit-find m btn-id)))
-          (need! (and (not (= lbl0 0)) (view-text-eq? lbl0 "AlienPic Studio Tag: Untagged"))
+        (let* ((root (ui/uikit-find m (ui/uikit-root m)))
+               (_rc (need! (and (not (= root 0)) (fx= (ui/view-child-count root) 2)) "studio tree mounted"))
+               (lbl-id (ui/view-child root 0))
+               (btn-id (ui/view-child root 1))
+               (lbl0 (ui/uikit-find m lbl-id))
+               (btn (ui/uikit-find m btn-id)))
+          (need! (and (not (= lbl0 0)) (equal (ui/view-text lbl0) "AlienPic Studio Tag: Untagged"))
                  "initial Untagged label")
           (need! (not (= btn 0)) "button node")
           ;; 3. Tap Auto-Tag button -> verify AM_EFF_NATIVE targeting touch.bridge.ml.v1\n.
-          (need! (fx= (c-host-tap h btn-id (c-uikit-view-tap-h btn) (c-uikit-view-tap-e btn) 100) 0)
+          (need! (fx= (c-host-tap h btn-id (ui/view-tap-handler btn) (ui/view-tap-epoch btn) 100) 0)
                  "tap auto-tag")
           (let* ((ef-p (ffi-alloc-buf 8)) (el-p (ffi-alloc-buf 4))
                  (ep-p (ffi-alloc-buf 4)) (ec-p (ffi-alloc-buf 4))
@@ -961,10 +944,10 @@
                 (need! (fx= (c-host-eff-res h eff-id 0 code-ep tag-p (len tag) 102) 0)
                        "deliver AM_EV_EFFECT_RESULT")
                 (ffi-free-buf tag-p (len tag))
-                (let ((lbl1 (c-uikit-find m lbl-id)))
-                  (need! (and (not (= lbl1 0)) (view-text-eq? lbl1 "AlienPic Studio Tag: Mars"))
+                (let ((lbl1 (ui/uikit-find m lbl-id)))
+                  (need! (and (not (= lbl1 0)) (equal (ui/view-text lbl1) "AlienPic Studio Tag: Mars"))
                          "AlienTouch UI updated atomically to Mars")
-                  (c-uikit-destroy m h)
+                  (ui/uikit-destroy m h)
                   (print (cat "[PASS] AlienPic Studio v11 E2E (ml_mobile tier=" tier-nm
                               " + Llama3/Qwen3/SmolLM2 sparse BPE + Metal-qual + audio_rt shutter/comp-lim/biquad8-xfade/delay-fb/agc2-48k): tap -> AM_EFF_NATIVE -> A8_32/Q8_0 dot ("
                               (str (VisionRes-best-q8 mars-res)) " vs f32 " (str (VisionRes-best-f32 mars-res))
