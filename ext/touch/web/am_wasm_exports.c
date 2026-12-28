@@ -54,7 +54,6 @@ void *memcpy(void *dst, const void *src, size_t n) { return am_memcpy(dst, src, 
 void *memmove(void *dst, const void *src, size_t n) { return am_memmove(dst, src, n); }
 void *memset(void *dst, int c, size_t n) { return am_memset(dst, c, n); }
 
-extern unsigned char __heap_base;
 static AmApp *app;
 static AmWasmOut out;
 static uint32_t instance_gen;
@@ -134,7 +133,7 @@ AM_WASM_EXPORT(am_wasm_init) int32_t am_wasm_init(uint32_t profile, uint32_t pol
     const AmSlabConfig *cfg = configs[tier];
     size_t slab_bytes = am_app_required_bytes_for(cfg);
     uint32_t bc_max = mode == 2 ? 0U : cfg->bc_max_bytes;
-    uintptr_t base = (uintptr_t)am_wasm_s_plan(buf.plan, offset(&__heap_base), slab_bytes, bc_max, pages);
+    uintptr_t base = (uintptr_t)am_wasm_s_plan(buf.plan, slab_bytes, bc_max, pages);
     app = am_app_init_with_config_profile(profile, policy_mask, (void *)base, slab_bytes, cfg); /* NULL without memory */
     if (app == NULL) return finish(AM_ERR_OOM);
     am_wasm_s_seed((void *)app, ((union { double d; int64_t bits; }){random}).bits);

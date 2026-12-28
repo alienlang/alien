@@ -192,7 +192,8 @@
         (vec (fxor acc (fxshl b sft)) (+ p 1))
         (uleb bs (+ p 1) (+ sft 7) (fxor acc (fxshl (fxand b 127) sft))))))
 
-  ;; Walk WASM_SYMBOL_TABLE entries: every symbol defined; prefixed ones global-binding + hidden, the rest local.
+  ;; Walk WASM_SYMBOL_TABLE entries: every symbol defined; prefixed ones global-binding + hidden, the rest local. The one
+  ;; exception is the linker's __heap_base, which has to be undefined where the leaf set lists it.
   (def- wasm-syms ((lf (tuple str (list str))) (bs str) (p i64) (n i64) (seen (list str))) -> i64
     (if (= n 0)
       (if (= (len seen) (len (at lf 1))) 0 -1)
@@ -201,7 +202,11 @@
              (flags (at fl 0))
              (q (at fl 1)))
         (cond
-          ((not= (fxand flags 16) 0) -1)
+          ((not= (fxand flags 16) 0)
+           (let* ((l (uleb bs q 0 0)) (nx (+ (at l 1) (at l 0))) (nm (sub bs (at l 1) nx)))
+             (if (and (= kind 1) (= flags 16) (equal nm "__heap_base"))
+               (let ((ns (mark lf nm seen))) (if (null ns) -1 (wasm-syms lf bs nx (- n 1) ns)))
+               -1)))
           ((and (= kind 1) (not= (fxand flags 3) 2)) -1)
           ((= kind 1)
            (let* ((l (uleb bs q 0 0)) (q2 (+ (at l 1) (at l 0))) (a (uleb bs q2 0 0)) (b (uleb bs (at a 1) 0 0))
