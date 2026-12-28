@@ -1,0 +1,861 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/dist
+;;; tests/ml/rt_aln/dist/dist_nccl_4d_p2p_test.aln -- NCCL_P2P_ASYNC of the Pure-Alien runtime against a mock driver, without a GPU.
+;;;
+;;; The mock keeps groups, tensors, events and lanes in a map and logs every step that can reach the driver, so a test compares
+;;; the whole call sequence with every pointer, count, dtype, peer, communicator, stream and event. It is strict: it stops the
+;;; test on a handle or address outside 1..2^64-1, on a pointer, count and dtype that match no live tensor, on a dead
+;;; communicator, lane or event, on a call outside its place in the group, and on any call after the session was poisoned. A
+;;; group that is left open taints the host thread, and every session on that thread then counts as poisoned.
+;;; Addresses and handles reach up to 2^64-1, some with bit 62 or 63 set, so no path may assume that one fits a fixnum or i64.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/dist tests/ml/rt_aln/dist/dist_nccl_4d_p2p_test.aln
+
+(import dist_nccl_4d_p2p :as p)
+(import str :as s)
+
+;; ---- mock driver ----
+
+;; The state of the mock runtime: one session and the host thread that it runs on. The keys open (an NCCL group is open) and
+;; tainted belong to the thread, so on-thread-of hands them to the next session. All other keys belong to the session.
+(struct World (m map))
+
+;; Reads key k.
+(def- wg ((w World) (k sym)) -> any (get (world-m w) k))
+
+;; Writes key k.
+(def- wp ((w World) (k sym) (v any)) -> World (make-world (put (world-m w) k v)))
+
+;; Stops the test unless ok holds.
+(def- must ((ok any) (msg str)) -> bool (if ok t (error (cat "dist_nccl_4d_p2p_test FAIL: " msg))))
+
+;; True when a live tensor is exactly count elements of ndt at addr. The dtype codes are restated here on purpose.
+(def- buffer-p ((slots list) (addr int) (count int) (ndt int)) -> bool
+  (and (not (null slots))
+       (or (let ((x (cdr (car slots))))
+             (and (p/p2pslot-cuda x) (= (p/p2pslot-addr x) addr) (= (p/p2pslot-numel x) count)
+                  (equal (assoc (p/p2pslot-dtype x) '((0 . 7) (1 . 8) (2 . 2) (3 . 3) (4 . 4) (5 . 5) (7 . 6) (8 . 9) (9 . 1)))
+                         (cons (p/p2pslot-dtype x) ndt))))
+           (buffer-p (cdr slots) addr count ndt))))
+
+;; The group with communicator comm, or nil.
+(def- group-of ((gs list) (comm int)) -> any
+  (cond ((null gs) nil) ((= (p/p2pgroup-comm (cdr (car gs))) comm) (cdr (car gs))) (t (group-of (cdr gs) comm))))
+
+;; True when v is a value of the association list xs.
+(def- value-p ((xs list) (v int)) -> bool (and (not (null xs)) (or (= (cdr (car xs)) v) (value-p (cdr xs) v))))
+
+;; Stops the test unless a send or recv is legal: a live buffer, a peer of the live communicator, and the group's own lane.
+(def- must-transfer ((w World) (a list)) -> bool
+  (let* ((addr (nth 0 a)) (peer (nth 3 a)) (g (group-of (wg w 'groups) (nth 4 a))))
+    (must (wg w 'open) "transfer outside a group")
+    (must (and (> addr 0) (<= addr 18446744073709551615)) (cat "bad device address " (str addr)))
+    (must (buffer-p (wg w 'slots) addr (nth 1 a) (nth 2 a)) "no live tensor has this address, count and dtype")
+    (must (and g (> (nth 4 a) 0) (not (p/p2pgroup-aborted g))) "dead communicator")
+    (must (and (>= peer 0) (< peer (p/p2pgroup-world g)) (not (= peer (p/p2pgroup-rank g)))) "bad peer")
+    (must (equal (nth 5 a) (wg w 'marked)) "transfer on a lane that is not marked")))
+
+;; Stops the test unless a step is legal in state w. Steps that are not listed are illegal.
+(def- must-step ((w World) (op sym) (a list)) -> bool
+  (progn
+    (must (not (wg w 'tainted)) (cat "call on a tainted host thread: " (str op)))
+    (must (not (wg w 'poisoned)) (cat "call on a poisoned session: " (str op)))
+    (must (or (member op '(ncclSend ncclRecv ncclGroupEnd)) (not (wg w 'open))) (cat (str op) " inside an open group"))
+    (case op
+      ((streams symbols) t)
+      (slot (must (and (> (nth 0 a) 0) (<= (nth 0 a) 18446744073709551615)) (cat "lookup of handle " (str (nth 0 a)))))
+      ((lane lane-advance abort) (must (assoc (nth 0 a) (wg w 'groups)) "unknown group"))
+      (cuStreamWaitEvent
+       (must (and (value-p (wg w 'lanes) (nth 0 a)) (value-p (wg w 'events) (nth 1 a))) "wait on a dead lane or event"))
+      (lane-mark (must (value-p (wg w 'lanes) (nth 1 a)) "mark of a dead lane"))
+      (ncclGroupStart (must (wg w 'marked) "group on a lane that is not marked"))
+      ((ncclSend ncclRecv) (must-transfer w a))
+      (ncclGroupEnd (must (wg w 'open) "end without a group"))
+      (lane-done (must (value-p (wg w 'lanes) (nth 0 a)) "fence on a dead lane"))
+      (cuEventRecord
+       (must (and (value-p (wg w 'events) (nth 0 a)) (value-p (wg w 'lanes) (nth 1 a)) (not (wg w 'marked)))
+             "record of a dead event, on a dead lane or before the fence"))
+      (event-recorded (must (assoc (nth 0 a) (wg w 'events)) "unknown event id"))
+      (else (must nil (cat "unexpected step " (str op)))))))
+
+;; Performs one legal step: logs it, takes its planned status (0 when none is planned) and poisons the session on request, at
+;; the step named by key poison-at or at the step with the number poison-nth. The status is under key rc of the new state.
+(def- step ((w World) (op sym) (a list)) -> World
+  (let* ((_ok (must-step w op a)) (plan (assoc op (wg w 'plan))) (sts (if plan (cdr plan) nil))
+         (w1 (wp (wp w 'log (cons (cons op a) (wg w 'log))) 'rc (if (null sts) 0 (car sts))))
+         (w2 (if (null sts) w1 (wp w1 'plan (cons (cons op (cdr sts)) (wg w1 'plan))))))
+    (if (or (eq (wg w 'poison-at) op) (equal (wg w 'poison-nth) (length (wg w2 'log)))) (wp w2 'poisoned t) w2)))
+
+;; Performs a driver call and returns its status.
+(def- drv ((w World) (op sym) (a list)) -> (pair int World) (let ((n (step w op a))) (cons (wg n 'rc) n)))
+
+;; Poisons the session, and taints its host thread when group-open is true. It is strict: group-open must tell the truth about
+;; the thread, and a call that changes nothing stops the test. The calls are logged under key marks, not as steps.
+(def- poison ((w World) (group-open bool)) -> World
+  (progn
+    (must (eq (not group-open) (not (wg w 'open))) "p2p-poison! with a wrong group-open")
+    (must (if group-open (not (wg w 'tainted)) (not (wg w 'poisoned))) "redundant p2p-poison!")
+    (with w (list '(poisoned . t) (cons 'tainted (or group-open (wg w 'tainted))) (cons 'marks (cons group-open (wg w 'marks)))))))
+
+;; Pure implementation of the runtime interface.
+(impl (p/P2pDriver World)
+  ;; True for a poisoned session and for every session on a tainted host thread.
+  (def p2p-poisoned-p ((w World)) -> bool (or (wg w 'poisoned) (wg w 'tainted)))
+  ;; Whether this is a CUDA session.
+  (def p2p-cuda-p ((w World)) -> bool (wg w 'cuda))
+  ;; Whether a CUDA Graph capture is open.
+  (def p2p-capturing-p ((w World)) -> bool (wg w 'capturing))
+  ;; Whether missing entry points are tolerated.
+  (def p2p-mock-p ((w World)) -> bool (wg w 'mock))
+  ;; Whether cuStreamWaitEvent is there.
+  (def p2p-can-wait-p ((w World)) -> bool (wg w 'can-wait))
+  ;; The group of an id in 0..15, or nil.
+  (def p2p-group ((w World) (pg int)) -> (? p/P2pGroup)
+    (progn (must (and (>= pg 0) (< pg 16)) "group id out of range") (cdr (or (assoc pg (wg w 'groups)) '(nil)))))
+  ;; The event of an id in 1..63, or 0.
+  (def p2p-event ((w World) (eid int)) -> int
+    (progn (must (and (> eid 0) (< eid 64)) "event id out of range") (cdr (or (assoc eid (wg w 'events)) '(nil . 0)))))
+  ;; Marks the session, and the thread when a group is open.
+  (def p2p-poison! ((w World) (group-open bool)) -> World (poison w group-open))
+  ;; Logs the step and returns the planned error.
+  (def p2p-streams! ((w World)) -> (pair any World) (let ((n (step w 'streams nil))) (cons (wg n 'streams-err) n)))
+  ;; Logs the step and returns whether NCCL has the entry points.
+  (def p2p-symbols! ((w World)) -> (pair bool World) (let ((n (step w 'symbols nil))) (cons (wg n 'syms) n)))
+  ;; Logs the lookup and returns the tensor, or nil.
+  (def p2p-slot! ((w World) (h int)) -> (pair (? p/P2pSlot) World)
+    (let ((n (step w 'slot (list h)))) (cons (cdr (or (assoc h (wg n 'slots)) '(nil))) n)))
+  ;; Logs the step and returns the planned error or the lane.
+  (def p2p-lane! ((w World) (pg int)) -> (pair any World)
+    (let ((n (step w 'lane (list pg)))) (cons (or (wg n 'lane-err) (cons 'ok (cdr (assoc pg (wg n 'lanes))))) n)))
+  ;; Logs cuStreamWaitEvent.
+  (def p2p-wait-event! ((w World) (stream int) (ev int)) -> (pair int World) (drv w 'cuStreamWaitEvent (list stream ev)))
+  ;; Logs the count of one operation.
+  (def p2p-lane-advance! ((w World) (pg int)) -> World (step w 'lane-advance (list pg)))
+  ;; Logs the mark and notes the lane that the group may use.
+  (def p2p-lane-mark! ((w World) (pg int) (stream int)) -> World (wp (step w 'lane-mark (list pg stream)) 'marked stream))
+  ;; Logs ncclGroupStart and opens the group on the thread when it succeeds.
+  (def p2p-group-start! ((w World)) -> (pair int World)
+    (let ((n (step w 'ncclGroupStart nil))) (cons (wg n 'rc) (wp n 'open (= (wg n 'rc) 0)))))
+  ;; Logs ncclSend.
+  (def p2p-send! ((w World) (addr int) (n int) (dt int) (peer int) (comm int) (stream int)) -> (pair int World)
+    (drv w 'ncclSend (list addr n dt peer comm stream)))
+  ;; Logs ncclRecv.
+  (def p2p-recv! ((w World) (addr int) (n int) (dt int) (peer int) (comm int) (stream int)) -> (pair int World)
+    (drv w 'ncclRecv (list addr n dt peer comm stream)))
+  ;; Logs ncclGroupEnd and closes the group, even when it fails.
+  (def p2p-group-end! ((w World)) -> (pair int World)
+    (let ((n (step w 'ncclGroupEnd nil))) (cons (wg n 'rc) (wp n 'open nil))))
+  ;; Logs the abort and leaves an aborted group behind.
+  (def p2p-abort! ((w World) (pg int)) -> World
+    (let ((n (step w 'abort (list pg)))) (wp n 'groups (cons (cons pg (group 0 t t)) (wg n 'groups)))))
+  ;; Logs the fence and clears the mark.
+  (def p2p-lane-done! ((w World) (stream int)) -> World (wp (step w 'lane-done (list stream)) 'marked nil))
+  ;; Logs cuEventRecord.
+  (def p2p-record-event! ((w World) (ev int) (stream int)) -> (pair int World) (drv w 'cuEventRecord (list ev stream)))
+  ;; Logs the note.
+  (def p2p-event-recorded! ((w World) (eid int)) -> World (step w 'event-recorded (list eid))))
+
+;; ---- fixtures ----
+
+;; A group of 4 ranks seen from rank 1.
+(def- group ((comm int) (nccl bool) (aborted bool)) -> p/P2pGroup (p/make-p2pgroup 1 4 comm nccl aborted))
+
+;; A handle and its CUDA tensor.
+(def- tensor ((h int) (dt int) (n int) (addr int)) -> pair (cons h (p/make-p2pslot dt n addr t)))
+
+;; A session with two NCCL groups (0 and 15), an aborted group 2, a TCP group 3, a group 4 without a communicator, events 1, 3,
+;; 5 and 63, and the tensors of the tests. Tensor 100 is f32[64] at 65536, so it ends at 65792. Tensors 116, 118 and 119 start
+;; at 2^62, 2^63 and 2^64-16, and the last one ends at 2^64.
+(def- world () -> World
+  (make-world
+    (map 'cuda t 'can-wait t 'syms t
+         'groups (list (cons 0 (group 7001 t nil)) (cons 15 (group 7015 t nil)) (cons 2 (group 7002 t t))
+                       (cons 3 (group 7003 nil nil)) (cons 4 (group 0 t nil)))
+         'events '((1 . 9001) (3 . 9003) (5 . 9005) (63 . 9063)) 'lanes '((0 . 8001) (15 . 8015))
+         'slots (list (tensor 100 0 64 65536) (tensor 101 8 100 131072) (tensor 102 1 10 4611686018427383808)
+                      (tensor 4611686018427387911 4 8 2305843009213693952)
+                      (tensor 110 0 0 65600) (tensor 111 0 0 0) (tensor 112 0 4 0) (tensor 113 6 4 262144) (tensor 114 10 4 262144) (tensor 117 6 4 0)
+                      (cons 115 (p/make-p2pslot 0 4 327680 nil)) (tensor 116 0 4 4611686018427387904)
+                      (tensor 118 0 4 9223372036854775808) (tensor 119 0 4 18446744073709551600)
+                      (tensor 120 0 32 65664) (tensor 121 0 32 65792) (tensor 122 9 1 65791) (tensor 123 9 65537 0)
+                      (tensor 124 9 1 65535) (tensor 125 9 1 65536) (tensor 126 9 16 65600) (tensor 127 9 64 4611686018427383804)))))
+
+;; The session with several keys written.
+(def- with ((w World) (kvs list)) -> World (if (null kvs) w (with (wp w (car (car kvs)) (cdr (car kvs))) (cdr kvs))))
+
+;; A new session with edits on the host thread of w.
+(def- on-thread-of ((w World) (edits list)) -> World
+  (with (world) (append (list (cons 'open (wg w 'open)) (cons 'tainted (wg w 'tainted))) edits)))
+
+;; An error reply.
+(def- er ((code str) (msg str)) -> pair (cons 'err (cons code msg)))
+
+;; A reply to a bad argument.
+(def- bad ((msg str)) -> pair (er "ERR_INVALID_ARG" msg))
+
+;; The reply to a successful request.
+(def- ok () -> pair '(ok . ""))
+
+;; Runs the request line of NCCL_P2P_ASYNC with these arguments. Every request must close its group or taint the thread, and
+;; must fence its lane unless the session is poisoned.
+(def- go ((w World) (args str)) -> (pair any World)
+  (let ((r (p/dist-nccl-4d-p2p-try-dispatch w "NCCL_P2P_ASYNC" (if (equal args "") nil (s/split-char args " ")))))
+    (if (null r)
+      (error "dist_nccl_4d_p2p_test FAIL: the verb was not handled")
+      (progn
+        (must (or (wg (cdr r) 'tainted) (not (wg (cdr r) 'open))) (cat "group left open: " args))
+        (must (or (wg (cdr r) 'poisoned) (null (wg (cdr r) 'marked))) (cat "lane left without a fence: " args))
+        r))))
+
+;; Stops the test unless got equals want. Returns 1 for the count.
+(def- same ((name str) (got any) (want any)) -> i64
+  (progn (must (equal got want) (cat name "\n  got  " (format-sexp got) "\n  want " (format-sexp want))) 1))
+
+;; Steps of a session in order.
+(def- steps ((w World)) -> list (reverse (wg w 'log)))
+
+;; Checks the reply and the exact steps of one request.
+(def- expect ((name str) (w World) (args str) (reply pair) (log list)) -> i64
+  (let ((r (go w args))) (progn (same name (car r) reply) (same (cat name ", steps") (steps (cdr r)) log))))
+
+;; Checks only the reply of one request.
+(def- replies ((name str) (w World) (args str) (reply pair)) -> i64 (same name (car (go w args)) reply))
+
+;; Sum of the counts.
+(def- total ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+;; Steps before the first tensor lookup.
+(def- head () -> list '((streams) (symbols)))
+
+;; ---- call sequence ----
+
+;; Exact calls for one operation, for the four-way exchange of a pipeline stage, and for optional events.
+(def- t-sequence () -> i64
+  (total
+    (list
+      (expect "one send" (world) "0 3 5 1 s 2 100" (ok)
+              '((streams) (symbols) (slot 100) (lane 0) (cuStreamWaitEvent 8001 9003) (lane-advance 0) (lane-mark 0 8001)
+                (ncclGroupStart) (ncclSend 65536 64 7 2 7001 8001) (ncclGroupEnd) (lane-done 8001) (cuEventRecord 9005 8001)
+                (event-recorded 5)))
+      (expect "four operations on group 15" (world) "15 1 63 4 s 2 100 r 0 101 s 0 102 r 3 4611686018427387911" (ok)
+              '((streams) (symbols) (slot 100) (slot 101) (slot 102) (slot 4611686018427387911) (lane 15)
+                (cuStreamWaitEvent 8015 9001) (lane-advance 15) (lane-mark 15 8015) (ncclGroupStart)
+                (ncclSend 65536 64 7 2 7015 8015) (ncclRecv 131072 100 9 0 7015 8015)
+                (ncclSend 4611686018427383808 10 8 0 7015 8015) (ncclRecv 2305843009213693952 8 4 3 7015 8015) (ncclGroupEnd)
+                (lane-done 8015) (cuEventRecord 9063 8015) (event-recorded 63)))
+      (expect "no events" (world) "0 0 -0 1 r 0 100" (ok)
+              '((streams) (symbols) (slot 100) (lane 0) (lane-advance 0) (lane-mark 0 8001) (ncclGroupStart)
+                (ncclRecv 65536 64 7 0 7001 8001) (ncclGroupEnd) (lane-done 8001)))
+      (expect "one event for both" (world) "0 5 5 1 r 0 100" (ok)
+              '((streams) (symbols) (slot 100) (lane 0) (cuStreamWaitEvent 8001 9005) (lane-advance 0) (lane-mark 0 8001)
+                (ncclGroupStart) (ncclRecv 65536 64 7 0 7001 8001) (ncclGroupEnd) (lane-done 8001) (cuEventRecord 9005 8001)
+                (event-recorded 5)))
+      (expect "nothing to transfer" (world) "0 3 5 2 s 2 110 r 3 111" (ok)
+              '((streams) (symbols) (slot 110) (slot 111) (lane 0) (cuStreamWaitEvent 8001 9003) (lane-advance 0) (lane-done 8001)
+                (cuEventRecord 9005 8001) (event-recorded 5)))
+      (expect "an empty tensor is skipped" (world) "0 0 0 3 r 2 110 s 3 101 r 0 111" (ok)
+              '((streams) (symbols) (slot 110) (slot 101) (slot 111) (lane 0) (lane-advance 0) (lane-mark 0 8001) (ncclGroupStart)
+                (ncclSend 131072 100 9 3 7001 8001) (ncclGroupEnd) (lane-done 8001)))
+      (expect "addresses with bit 62 or 63 set" (world) "0 0 0 3 s 2 116 r 0 118 r 3 119" (ok)
+              '((streams) (symbols) (slot 116) (slot 118) (slot 119) (lane 0) (lane-advance 0) (lane-mark 0 8001) (ncclGroupStart)
+                (ncclSend 4611686018427387904 4 7 2 7001 8001) (ncclRecv 9223372036854775808 4 7 0 7001 8001)
+                (ncclRecv 18446744073709551600 4 7 3 7001 8001) (ncclGroupEnd) (lane-done 8001)))
+      (expect "a mock driver may lack cuStreamWaitEvent" (with (world) '((can-wait) (mock . t))) "0 3 0 1 s 2 100" (ok)
+              '((streams) (symbols) (slot 100) (lane 0) (lane-advance 0) (lane-mark 0 8001) (ncclGroupStart)
+                (ncclSend 65536 64 7 2 7001 8001) (ncclGroupEnd) (lane-done 8001))))))
+
+;; ---- arguments ----
+
+;; Every line in xs gets the same reply and no step runs.
+(def- all-refused ((xs (list str)) (reply pair)) -> i64
+  (if (null xs) 0 (fx+ (expect (cat "refused: " (car xs)) (world) (car xs) reply nil) (all-refused (cdr xs) reply))))
+
+;; Shortest time in ns of n batches of 20 parses of a request whose handle is tok.
+(def- parse-ns ((tok str) (n i64) (best i64)) -> i64 !io
+  (if (fx= n 0)
+    best
+    (let* ((args (list "0" "3" "5" "1" "s" "2" tok)) (t0 (sys-time-ns)) (_r (parse-times args 20)) (dt (fx- (sys-time-ns) t0)))
+      (parse-ns tok (fx- n 1) (if (fx< dt best) dt best)))))
+
+;; Parses args n times. Every result must be an error.
+(def- parse-times ((args (list str)) (n i64)) -> bool
+  (or (fx= n 0) (and (must (eq (car (p/dist-nccl-4d-p2p-parse args)) 'err) "a long token was accepted") (parse-times args (fx- n 1)))))
+
+;; A token of 4,300 digits is the longest that str/parse-uint converts, in about 100 times the time that it takes to refuse
+;; 4,301 digits by their number. Here both must be refused by their number, so they take about the same time.
+(def- t-long-tokens () -> i64 !io
+  (let* ((long (s/repeat "9" 4300)) (usage (er "ERR_PARSE" "NCCL_P2P_ASYNC expects pg wait_eid done_eid n_ops (s|r peer h)..."))
+         (operand (er "ERR_PARSE" "NCCL_P2P_ASYNC invalid peer or handle")) (big (fx* 1000000 1000000))
+         (long-ns (parse-ns long 50 big)) (over-ns (parse-ns (cat long "9") 50 big)))
+    (total
+      (list
+        (all-refused (list (cat "0 3 5 1 s 2 " long) (cat "0 3 5 1 s " long " 100") (cat "0 3 5 1 s -" long " 100")
+                           (cat "0 3 5 1 s 2 000" long))
+                     operand)
+        (all-refused (list (cat long " 3 5 1 s 2 100") (cat "0 3 5 " long " s 2 100")) usage)
+        (progn (must (fx< long-ns (fx* 10 (fx+ over-ns 1000)))
+                     (cat "4300 digits were converted: " (str long-ns) " ns against " (str over-ns) " ns"))
+               1)))))
+
+;; Malformed requests, and spellings of numbers that the C runtime accepts.
+(def- t-parse () -> i64 !io
+  (total
+    (list
+      (all-refused
+        '("" "0" "0 3" "0 3 5" "0 3 5 1" "0 3 5 1 s" "0 3 5 1 s 2" "0 3 5 1 s 2 100 r" "0 3 5 2 s 2 100" "0 3 5 1 s 2 100 r 3 101"
+          "0 3 5 0" "0 3 5 -1" "0 3 5 0 s 2 100" "0 3 5 5 s 2 100 s 2 100 s 2 100 s 2 100 s 2 100" "x 3 5 1 s 2 100"
+          "0 x 5 1 s 2 100" "0 3 x 1 s 2 100" "0 3 5 x s 2 100" "+0 3 5 1 s 2 100" "0 3.0 5 1 s 2 100" "0 3 0x5 1 s 2 100"
+          "0 3 - 1 s 2 100" "0 --3 5 1 s 2 100" " 3 5 1 s 2 100" "2147483648 3 5 1 s 2 100" "0 -2147483649 5 1 s 2 100"
+          "0 3 18446744073709551616 1 s 2 100" "0 3 5 4294967297 s 2 100")
+        (er "ERR_PARSE" "NCCL_P2P_ASYNC expects pg wait_eid done_eid n_ops (s|r peer h)..."))
+      (all-refused '("0 3 5 1 S 2 100" "0 3 5 1 send 2 100" "0 3 5 1  2 100" "0 3 5 1 0 2 100" "0 3 5 1 x x x" "0 3 5 2 s 2 100 t 3 101")
+                   (er "ERR_PARSE" "NCCL_P2P_ASYNC dir must be 's' or 'r'"))
+      (all-refused
+        '("0 3 5 1 s x 100" "0 3 5 1 s 2147483648 100" "0 3 5 1 s -2147483649 100" "0 3 5 1 s 2 -1" "0 3 5 1 s 2 +100" "0 3 5 1 s 2 "
+          "0 3 5 1 s 2 18446744073709551616" "0 3 5 1 s 2 99999999999999999999" "0 3 5 1 s 2 100000000000000000000" "0 3 5 1 r 2 0x64" "0 3 5 2 s 2 100 r 3 y" "0 3 5 2 s 2 y t 3 101")
+        (er "ERR_PARSE" "NCCL_P2P_ASYNC invalid peer or handle"))
+      (replies "zero-padded numbers" (world) (cat "00 03 -0 0001 s 002 " (s/repeat "0" 5000) "100") (ok))
+      (t-long-tokens)
+      (replies "smallest int" (world) "-2147483648 3 5 1 s 2 100" (bad "invalid or inactive pg_id -2147483648"))
+      (replies "largest int" (world) "2147483647 3 5 1 s 2 100" (bad "invalid or inactive pg_id 2147483647")))))
+
+;; Requests that name a wrong group, event, peer or tensor, with the text of the reply.
+(def- t-arguments () -> i64
+  (total
+    (list
+      (expect "group -1" (world) "-1 3 5 1 s 2 100" (bad "invalid or inactive pg_id -1") '((streams)))
+      (expect "group 16" (world) "16 3 5 1 s 2 100" (bad "invalid or inactive pg_id 16") '((streams)))
+      (expect "wait event 64" (world) "0 64 5 1 s 2 100" (bad "invalid wait event id: 64") (head))
+      (expect "wait event -1" (world) "0 -1 5 1 s 2 100" (bad "invalid wait event id: -1") (head))
+      (expect "done event 64" (world) "0 3 64 1 s 2 100" (bad "invalid done event id: 64") (head))
+      (expect "done event -7" (world) "0 3 -7 1 s 2 100" (bad "invalid done event id: -7") (head))
+      (expect "own rank" (world) "0 3 5 1 s 1 100" (bad "NCCL_P2P_ASYNC invalid dir/peer at op 0 (peer=1 rank=1 world=4)") (head))
+      (expect "peer at the group size" (world) "0 3 5 2 s 3 100 r 4 101"
+              (bad "NCCL_P2P_ASYNC invalid dir/peer at op 1 (peer=4 rank=1 world=4)") '((streams) (symbols) (slot 100)))
+      (expect "negative peer" (world) "0 3 5 1 r -1 100" (bad "NCCL_P2P_ASYNC invalid dir/peer at op 0 (peer=-1 rank=1 world=4)")
+              (head))
+      (expect "handle 0" (world) "0 3 5 1 s 2 0" (er "ERR_STALE_HANDLE" "NCCL_P2P_ASYNC stale handle at op 0") (head))
+      (expect "dead handle" (world) "0 3 5 2 s 2 100 s 2 18446744073709551615"
+              (er "ERR_STALE_HANDLE" "NCCL_P2P_ASYNC stale handle at op 1")
+              '((streams) (symbols) (slot 100) (slot 18446744073709551615)))
+      (replies "host tensor" (world) "0 3 5 1 s 2 115" (bad "NCCL_P2P_ASYNC requires CUDA slots"))
+      (replies "bool tensor" (world) "0 3 5 1 s 2 113" (bad "NCCL_P2P_ASYNC unsupported NCCL dtype"))
+      (replies "unknown dtype" (world) "0 3 5 1 s 2 114" (bad "NCCL_P2P_ASYNC unsupported NCCL dtype"))
+      (replies "bool tensor at address 0" (world) "0 3 5 1 s 2 117" (bad "NCCL_P2P_ASYNC unsupported NCCL dtype"))
+      (replies "address 0" (world) "0 3 5 2 s 2 100 r 2 112" (bad "NCCL_P2P_ASYNC null device address at op 1"))
+      (range-row "address -1" 9 1 -1 nil)
+      (range-row "address -4096 with an end above 0" 0 4096 -4096 nil)
+      (range-row "address -2^63" 0 1 -9223372036854775808 nil)
+      (range-row "address 2^64" 9 1 18446744073709551616 nil)
+      (range-row "address 2^64 + 65536" 0 4 18446744073709617152 nil)
+      (range-row "last byte at 2^64" 0 4 18446744073709551601 nil)
+      (range-row "2^64 bytes" 0 4611686018427387904 4096 nil)
+      (range-row "first byte at 2^64-1" 9 1 18446744073709551615 t)
+      (range-row "first byte at 1" 9 1 1 t)
+      (range-row "2^64-1 bytes" 9 18446744073709551615 1 t)
+      (range-row "nothing at address -1" 0 0 -1 t)
+      (range-row "nothing at address 2^64" 0 0 18446744073709551616 t))))
+
+;; A send and a receive of n elements of dtype dt at addr are accepted, or refused before the lane is opened.
+(def- range-row ((name str) (dt int) (n int) (addr int) (fits bool)) -> i64
+  (let ((w (wp (world) 'slots (list (tensor 200 dt n addr)))))
+    (if fits
+      (fx+ (replies name w "0 0 0 1 s 2 200" (ok)) (replies name w "0 0 0 1 r 2 200" (ok)))
+      (let ((why (bad "NCCL_P2P_ASYNC device address range exceeds 64 bits at op 0")) (log '((streams) (symbols) (slot 200))))
+        (fx+ (expect name w "0 0 0 1 s 2 200" why log) (expect name w "0 0 0 1 r 2 200" why log))))))
+
+;; For dtype code dt with NCCL code ndt and size bytes: 3 elements at 1048576 are sent with that code, a receive into the byte
+;; after them is accepted, and one into their last byte is refused.
+(def- dtype-row ((dt int) (ndt int) (size int)) -> i64
+  (let* ((end (+ 1048576 (* 3 size))) (w (world))
+         (w1 (wp w 'slots (list (tensor 200 dt 3 1048576) (tensor 201 9 1 end) (tensor 202 9 1 (- end 1)))))
+         (r (go w1 "0 0 0 2 s 2 200 r 3 201")))
+    (progn
+      (same (cat "dtype " (str dt)) (car r) (ok))
+      (same (cat "dtype " (str dt) ", NCCL code") (assoc 'ncclSend (steps (cdr r))) (list 'ncclSend 1048576 3 ndt 2 7001 8001))
+      (fx+ 2 (replies (cat "dtype " (str dt) ", last byte") w1 "0 0 0 2 s 2 200 r 3 202" (aliased))))))
+
+;; Every dtype that NCCL supports.
+(def- t-dtypes () -> i64
+  (total (list (dtype-row 0 7 4) (dtype-row 1 8 8) (dtype-row 2 2 4) (dtype-row 3 3 4) (dtype-row 4 4 8) (dtype-row 5 5 8)
+               (dtype-row 7 6 2) (dtype-row 8 9 2) (dtype-row 9 1 1))))
+
+;; ---- aliasing ----
+
+;; The reply to a receive buffer that another operation uses.
+(def- aliased () -> pair (bad "NCCL_P2P_ASYNC recv slot aliases another op in same group"))
+
+;; Tensors a and b in both orders and all directions. Two sends may always share memory; clash tells whether a receive may not.
+(def- alias-row ((a str) (b str) (clash bool)) -> i64
+  (let ((run (lambda ((da str) (x str) (db str) (y str)) -> i64
+               (replies (cat "alias " da " " x ", " db " " y) (world) (cat "0 0 0 2 " da " 2 " x " " db " 3 " y)
+                        (if (and clash (not (and (equal da "s") (equal db "s")))) (aliased) (ok))))))
+    (total (list (run "s" a "s" b) (run "s" a "r" b) (run "r" a "s" b) (run "r" a "r" b) (run "s" b "r" a) (run "r" b "s" a)
+                 (run "r" b "r" a)))))
+
+;; Receives must not share a byte with another operation of the group, whatever handle names it.
+(def- t-alias () -> i64
+  (total
+    (list
+      (alias-row "100" "100" t)
+      (alias-row "110" "110" t)
+      (alias-row "100" "101" nil)
+      (alias-row "100" "120" t)
+      (alias-row "100" "126" t)
+      (alias-row "100" "125" t)
+      (alias-row "100" "122" t)
+      (alias-row "100" "121" nil)
+      (alias-row "100" "124" nil)
+      (alias-row "100" "110" nil)
+      (alias-row "102" "127" t)
+      (expect "the first and the last operation" (world) "0 3 5 4 r 2 100 s 3 101 s 0 102 s 2 120" (aliased)
+              '((streams) (symbols) (slot 100) (slot 101) (slot 102) (slot 120)))
+      (replies "the middle operations" (world) "0 3 5 4 s 2 101 s 3 100 r 0 120 s 2 102" (aliased))
+      (replies "four sends of one tensor" (world) "0 3 5 4 s 2 100 s 3 100 s 0 120 s 2 100" (ok)))))
+
+;; ---- failures ----
+
+;; One way to fail: its name, state to write, argument tokens to replace by position, the reply, and the names of the steps.
+;; The base request is "0 3 5 2 s 2 100 r 3 101". Rows are in the order of the checks, and the reply is that of the C runtime.
+(def- faults () -> list
+  (let* ((usage (er "ERR_PARSE" "NCCL_P2P_ASYNC expects pg wait_eid done_eid n_ops (s|r peer h)..."))
+         (one '(streams symbols slot)) (two '(streams symbols slot slot)) (lane (append two '(lane)))
+         (group (append lane '(cuStreamWaitEvent lane-advance lane-mark ncclGroupStart)))
+         (sent (append group '(ncclSend ncclRecv ncclGroupEnd))) (lost (er "ERR_DIST_NCCL" "NCCL_P2P_ASYNC grouped send/recv failed")))
+    (list
+      (list "poisoned" '((poisoned . t)) nil (er "ERR_SESSION_POISONED" "session is poisoned") nil)
+      (list "header" nil '((1 . "x")) usage nil)
+      (list "direction" nil '((4 . "q")) (er "ERR_PARSE" "NCCL_P2P_ASYNC dir must be 's' or 'r'") nil)
+      (list "handle text" nil '((6 . "x")) (er "ERR_PARSE" "NCCL_P2P_ASYNC invalid peer or handle") nil)
+      (list "no CUDA" '((cuda)) nil (er "ERR_UNSUPPORTED" "NCCL_P2P_ASYNC requires a CUDA session") nil)
+      (list "capture" '((capturing . t)) nil (er "ERR_CAPTURE" "NCCL_P2P_ASYNC is not allowed during CUDA Graph capture") nil)
+      (list "stream pool" '((streams-err setup 2 "ERR_OOM" . "failed to allocate stream pool state")) nil
+            (er "ERR_OOM" "failed to allocate stream pool state") '(streams))
+      (list "no group" nil '((0 . "7")) (bad "invalid or inactive pg_id 7") '(streams))
+      (list "aborted group" nil '((0 . "2")) (er "ERR_DIST_GROUP_ABORTED" "process group 2 is aborted") '(streams))
+      (list "TCP group" nil '((0 . "3")) (bad "NCCL_P2P_ASYNC requires an active nccl process group") '(streams))
+      (list "no communicator" nil '((0 . "4")) (bad "NCCL_P2P_ASYNC requires an active nccl process group") '(streams))
+      (list "no symbols" '((syms)) nil (er "ERR_UNSUPPORTED" "NCCL P2P symbols unavailable for NCCL_P2P_ASYNC") '(streams symbols))
+      (list "wait event" nil '((1 . "7")) (bad "invalid wait event id: 7") '(streams symbols))
+      (list "done event" nil '((2 . "8")) (bad "invalid done event id: 8") '(streams symbols))
+      (list "peer 0" nil '((5 . "1")) (bad "NCCL_P2P_ASYNC invalid dir/peer at op 0 (peer=1 rank=1 world=4)") '(streams symbols))
+      (list "stale handle" nil '((6 . "99")) (er "ERR_STALE_HANDLE" "NCCL_P2P_ASYNC stale handle at op 0") one)
+      (list "host tensor" nil '((6 . "115")) (bad "NCCL_P2P_ASYNC requires CUDA slots") one)
+      (list "dtype" nil '((6 . "113")) (bad "NCCL_P2P_ASYNC unsupported NCCL dtype") one)
+      (list "address 0" nil '((6 . "112")) (bad "NCCL_P2P_ASYNC null device address at op 0") one)
+      (list "peer 1" nil '((8 . "4")) (bad "NCCL_P2P_ASYNC invalid dir/peer at op 1 (peer=4 rank=1 world=4)") one)
+      (list "alias" nil '((9 . "100")) (aliased) two)
+      (list "lane" '((lane-err err 2 "ERR_CUDA" . "stream creation failed: 2")) nil (er "ERR_CUDA" "stream creation failed: 2") lane)
+      (list "lane 0" '((lanes (0 . 0))) nil (er "ERR_CUDA" "stream creation failed: 0") lane)
+      (list "no wait symbol" '((can-wait)) nil (er "ERR_UNSUPPORTED" "cuStreamWaitEvent not available") lane)
+      (list "wait" '((plan (cuStreamWaitEvent 400))) nil (er "ERR_CUDA" "cuStreamWaitEvent failed: 400")
+            (append lane '(cuStreamWaitEvent)))
+      (list "group start" '((plan (ncclGroupStart 3))) nil lost (append group '(abort lane-done)))
+      (list "send" '((plan (ncclSend 6))) nil lost (append sent '(abort lane-done)))
+      (list "recv" '((plan (ncclRecv 2))) nil lost (append sent '(abort lane-done)))
+      (list "group end" '((plan (ncclGroupEnd 1))) nil lost (append sent '(abort lane-done)))
+      (list "record" '((plan (cuEventRecord 400))) nil (er "ERR_CUDA" "cuEventRecord failed: 400")
+            (append sent '(lane-done cuEventRecord))))))
+
+;; Tokens with those at the positions in edits replaced.
+(def- edited ((toks (list str)) (i i64) (edits list)) -> (list str)
+  (if (null toks) nil (let ((e (assoc i edits))) (cons (if e (cdr e) (car toks)) (edited (cdr toks) (fx+ i 1) edits)))))
+
+;; The base request with edits.
+(def- line-of ((edits list)) -> str (string-join (edited (s/split-char "0 3 5 2 s 2 100 r 3 101" " ") 0 edits) " "))
+
+;; True when both association lists have a key in common.
+(def- meet-p ((a list) (b list)) -> bool (and (not (null a)) (or (not (null (assoc (car (car a)) b))) (meet-p (cdr a) b))))
+
+;; Each fault on its own gives its reply after exactly its steps.
+(def- singles ((fs list)) -> i64
+  (if (null fs)
+    0
+    (let* ((f (car fs)) (r (go (with (world) (nth 1 f)) (line-of (nth 2 f)))))
+      (progn (same (cat "fault " (nth 0 f)) (car r) (nth 3 f))
+             (same (cat "fault " (nth 0 f) ", steps") (names (steps (cdr r))) (nth 4 f))
+             (fx+ 2 (singles (cdr fs)))))))
+
+;; Names of the steps in a log.
+(def- names ((log list)) -> list (if (null log) nil (cons (car (car log)) (names (cdr log)))))
+
+;; With fault f and a later fault together, the reply is that of f. Faults that edit the same key or token cannot meet.
+(def- pairs-with ((f list) (gs list)) -> i64
+  (cond
+    ((null gs) 0)
+    ((or (meet-p (nth 1 f) (nth 1 (car gs))) (meet-p (nth 2 f) (nth 2 (car gs)))) (pairs-with f (cdr gs)))
+    (t
+     (let ((g (car gs)))
+       (fx+ (replies (cat "fault " (nth 0 f) " before " (nth 0 g)) (with (with (world) (nth 1 f)) (nth 1 g))
+                     (line-of (append (nth 2 f) (nth 2 g))) (nth 3 f))
+            (pairs-with f (cdr gs)))))))
+
+;; All pairs of faults.
+(def- all-pairs ((fs list)) -> i64 (if (null fs) 0 (fx+ (pairs-with (car fs) (cdr fs)) (all-pairs (cdr fs)))))
+
+;; A failed transfer number i of four does not stop the others, the group is closed, and the next request finds the group aborted.
+(def- failed-transfer ((op sym) (plan list)) -> i64
+  (let* ((line "0 3 5 4 s 2 100 r 0 101 s 0 102 r 3 4611686018427387911") (r (go (wp (world) 'plan (list (cons op plan))) line))
+         (again (go (wp (cdr r) 'log nil) line)))
+    (progn
+      (same "failed transfer" (car r) (er "ERR_DIST_NCCL" "NCCL_P2P_ASYNC grouped send/recv failed"))
+      (same "failed transfer, steps" (steps (cdr r))
+            '((streams) (symbols) (slot 100) (slot 101) (slot 102) (slot 4611686018427387911) (lane 0) (cuStreamWaitEvent 8001 9003)
+              (lane-advance 0) (lane-mark 0 8001) (ncclGroupStart) (ncclSend 65536 64 7 2 7001 8001)
+              (ncclRecv 131072 100 9 0 7001 8001) (ncclSend 4611686018427383808 10 8 0 7001 8001)
+              (ncclRecv 2305843009213693952 8 4 3 7001 8001) (ncclGroupEnd) (abort 0) (lane-done 8001)))
+      (same "after the abort" (car again) (er "ERR_DIST_GROUP_ABORTED" "process group 0 is aborted"))
+      (same "after the abort, steps" (steps (cdr again)) '((streams)))
+      (same "another group" (car (go (cdr r) "15 3 5 1 s 2 100")) (ok))
+      5)))
+
+;; A session that the request itself poisons reports that, and the next request runs no step at all.
+(def- poisoned-by ((name str) (edits list) (msg str) (log list)) -> i64
+  (let* ((r (go (with (world) edits) "0 3 5 1 s 2 100")) (again (go (wp (cdr r) 'log nil) "0 3 5 1 s 2 100")))
+    (progn (same name (car r) (er "ERR_SESSION_POISONED" msg)) (same (cat name ", steps") (names (steps (cdr r))) log)
+           (same (cat name ", again") (car again) (er "ERR_SESSION_POISONED" "session is poisoned"))
+           (same (cat name ", steps again") (steps (cdr again)) nil) 4)))
+
+;; First n elements of xs.
+(def- take ((xs list) (n i64)) -> list (if (or (fx= n 0) (null xs)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+
+;; True when poison at step number n of the log full leaves a group open: at a transfer, or at a group start that succeeded.
+(def- opens-p ((full list) (n i64)) -> bool
+  (let ((op (car (nth (fx- n 1) full))))
+    (not (null (or (member op '(ncclSend ncclRecv)) (and (eq op 'ncclGroupStart) (assoc 'ncclGroupEnd full)))))))
+
+;; Runs line in a session with edits once for each of its steps from number n on, and poisons the session at that step. No step
+;; may follow it, neither in this request nor in the next one. A new session on the same host thread is refused exactly when a
+;; group was left open. full is the log without poison.
+(def- cut-at-each ((name str) (edits list) (line str) (full list) (n i64)) -> i64
+  (if (fx> n (length full))
+    0
+    (let* ((at-step (cat name ", poisoned at step " (str n) " " (format-sexp (nth (fx- n 1) full))))
+           (r (go (wp (with (world) edits) 'poison-nth n) line)) (again (go (wp (cdr r) 'log nil) line)) (open (opens-p full n))
+           (second (go (on-thread-of (cdr r) nil) "0 3 5 1 s 2 100")))
+      (progn
+        (same at-step (car (cdr (car r))) "ERR_SESSION_POISONED")
+        (same (cat at-step ", steps") (steps (cdr r)) (take full n))
+        (same (cat at-step ", again") (car again) (er "ERR_SESSION_POISONED" "session is poisoned"))
+        (same (cat at-step ", steps again") (steps (cdr again)) nil)
+        (same (cat at-step ", p2p-poison! calls") (length (wg (cdr again) 'marks)) (if open 1 0))
+        (same (cat at-step ", second session") (car second) (if open (er "ERR_SESSION_POISONED" "session is poisoned") (ok)))
+        (same (cat at-step ", steps of the second session") (length (steps (cdr second))) (if open 0 13))
+        (fx+ 7 (cut-at-each name edits line full (fx+ n 1)))))))
+
+;; A request of count steps, poisoned at each of them in turn.
+(def- cut-everywhere ((name str) (edits list) (line str) (count i64)) -> i64
+  (let ((full (steps (cdr (go (with (world) edits) line)))))
+    (fx+ (same (cat name ", number of steps") (length full) count) (cut-at-each name edits line full 1))))
+
+;; Every step of a successful group of four and of each way to fail poisons the session, with and without an error status.
+(def- t-poison () -> i64
+  (let ((four "0 3 5 4 s 2 100 r 0 101 s 0 102 r 3 4611686018427387911"))
+    (total
+      (list
+        (cut-everywhere "success" nil four 19)
+        (cut-everywhere "success without data" nil "0 3 5 1 s 2 110" 9)
+        (cut-everywhere "failed stream pool" '((streams-err setup 2 "ERR_OOM" . "no memory")) four 1)
+        (cut-everywhere "failed upload join" '((streams-err join 400 "ERR_CUDA" . "no fence")) four 1)
+        (cut-everywhere "missing symbols" '((syms)) four 2)
+        (cut-everywhere "stale handle" nil "0 3 5 2 s 2 100 r 3 99" 4)
+        (cut-everywhere "failed lane" '((lane-err err 2 "ERR_CUDA" . "no lane")) four 7)
+        (cut-everywhere "failed wait" '((plan (cuStreamWaitEvent 400))) four 8)
+        (cut-everywhere "failed group start" '((plan (ncclGroupStart 3))) four 13)
+        (cut-everywhere "failed first send" '((plan (ncclSend 6))) four 18)
+        (cut-everywhere "failed last send" '((plan (ncclSend 0 6))) four 18)
+        (cut-everywhere "failed first recv" '((plan (ncclRecv 6))) four 18)
+        (cut-everywhere "failed last recv" '((plan (ncclRecv 0 6))) four 18)
+        (cut-everywhere "failed group end" '((plan (ncclGroupEnd 6))) four 18)
+        (cut-everywhere "failed record" '((plan (cuEventRecord 400))) four 18)))))
+
+;; Session 1 loses its context at a send and leaves the group open. Session 2 on the same host thread must be refused through
+;; both entries without a step, because it would nest in that group and report success for a send that never starts. Sessions on
+;; another thread still work, and so does one on the thread of a session that was poisoned outside a group.
+(def- t-thread () -> i64
+  (let* ((line "0 3 5 1 s 2 100") (dead (er "ERR_SESSION_POISONED" "session is poisoned"))
+         (lost (go (with (world) '((poison-at . ncclSend) (plan (ncclSend 6)))) line)) (s1 (cdr lost)) (s2 (on-thread-of s1 nil))
+         (wire (go s2 line)) (typed-r (p/dist-nccl-4d-p2p-run! s2 (p/make-p2prequest 0 0 0 (sends 1))))
+         (s3 (on-thread-of (cdr wire) nil)) (waited (go (wp (world) 'plan '((cuStreamWaitEvent 700))) line)))
+    (total
+      (list
+        (same "session 1" (car lost) (er "ERR_SESSION_POISONED" "NCCL_P2P_ASYNC grouped send/recv failed"))
+        (same "session 1, steps" (names (steps s1))
+              '(streams symbols slot lane cuStreamWaitEvent lane-advance lane-mark ncclGroupStart ncclSend))
+        (same "session 1, p2p-poison! calls" (wg s1 'marks) '(t))
+        (same "session 1, open group and taint" (list (wg s1 'open) (wg s1 'tainted)) '(t t))
+        (same "session 2 is new" (list (wg s2 'poisoned) (steps s2)) '(nil nil))
+        (same "session 2" (car wire) dead)
+        (same "session 2, steps" (steps (cdr wire)) nil)
+        (same "session 2, typed" (car typed-r) dead)
+        (same "session 2, typed, steps" (steps (cdr typed-r)) nil)
+        (expect "session 3" s3 line dead nil)
+        (replies "another host thread" (world) line (ok))
+        (same "poisoned outside a group" (car waited) (er "ERR_SESSION_POISONED" "cuStreamWaitEvent failed: 700"))
+        (same "poisoned outside a group, p2p-poison! calls" (wg (cdr waited) 'marks) '(nil))
+        (replies "poisoned outside a group, session 2" (on-thread-of (cdr waited) nil) line (ok))))))
+
+;; One CUresult v from each half of p2p-streams!, with a driver that never sets the poison flag. A failed join of the uploads
+;; poisons the session whatever v is, so later requests through both entries run no step. A failed setup with a harmless v does
+;; not, and the same request then succeeds.
+(def- streams-rows ((sts list)) -> i64
+  (if (null sts)
+    0
+    (let* ((v (car sts)) (line "0 3 5 1 s 2 100") (dead (er "ERR_SESSION_POISONED" "session is poisoned"))
+           (run (lambda ((half sym)) -> (pair any World)
+                  (go (wp (world) 'streams-err (cons half (cons v (cons "ERR_CUDA" "streams failed")))) line)))
+           (join (run 'join)) (setup (run 'setup)) (w (with (cdr join) '((log) (streams-err)))) (again (go w line))
+           (typed-r (p/dist-nccl-4d-p2p-run! w (p/make-p2prequest 0 0 0 (sends 1)))) (n (cat " with " (str v))))
+      (total
+        (list
+          (same (cat "join" n) (car join) (er "ERR_SESSION_POISONED" "streams failed"))
+          (same (cat "join" n ", steps") (steps (cdr join)) '((streams)))
+          (same (cat "join" n ", p2p-poison! calls") (wg (cdr join) 'marks) '(nil))
+          (same (cat "join" n ", next") (car again) dead)
+          (same (cat "join" n ", next steps") (steps (cdr again)) nil)
+          (same (cat "join" n ", next typed") (car typed-r) dead)
+          (same (cat "join" n ", next typed steps") (steps (cdr typed-r)) nil)
+          (same (cat "setup" n) (car setup) (er "ERR_CUDA" "streams failed"))
+          (same (cat "setup" n ", p2p-poison! calls") (wg (cdr setup) 'marks) nil)
+          (replies (cat "setup" n ", next") (with (cdr setup) '((log) (streams-err))) line (ok))
+          (streams-rows (cdr sts)))))))
+
+;; One CUresult from each step that reports one, with a driver that never sets the poison flag. A fatal one must poison the
+;; session, so that the next request runs no step. Any other leaves the session usable by another group.
+(def- status-rows ((sts list) (fatal bool)) -> i64
+  (if (null sts)
+    0
+    (let* ((v (car sts)) (one '(streams symbols slot lane))
+           (sent (append one '(cuStreamWaitEvent lane-advance lane-mark ncclGroupStart ncclSend ncclGroupEnd lane-done)))
+           (row (lambda ((edits list) (msg str) (log list)) -> i64
+                  (let* ((r (go (with (world) edits) "0 3 5 1 s 2 100")) (w (with (cdr r) '((log) (plan) (streams-err) (lane-err))))
+                         (again (go w "15 3 5 1 s 2 100")))
+                    (progn
+                      (same (cat msg ", reply") (car r) (er (if fatal "ERR_SESSION_POISONED" "ERR_CUDA") msg))
+                      (same (cat msg ", steps") (names (steps (cdr r))) log)
+                      (same (cat msg ", poisoned") (if (p/p2p-poisoned-p (cdr r)) 1 0) (if fatal 1 0))
+                      (same (cat msg ", p2p-poison! calls") (wg (cdr r) 'marks) (if fatal '(nil) nil))
+                      (same (cat msg ", next") (car again) (if fatal (er "ERR_SESSION_POISONED" "session is poisoned") (ok)))
+                      (same (cat msg ", next steps") (length (steps (cdr again))) (if fatal 0 13))
+                      6)))))
+      (total
+        (list
+          (row (list (cons 'streams-err (cons 'setup (cons v (cons "ERR_CUDA" "no pool"))))) "no pool" '(streams))
+          (row (list (cons 'lane-err (cons 'err (cons v (cons "ERR_CUDA" "no lane"))))) "no lane" one)
+          (row (list (list 'plan (list 'cuStreamWaitEvent v))) (cat "cuStreamWaitEvent failed: " (str v))
+               (append one '(cuStreamWaitEvent)))
+          (row (list (list 'plan (list 'cuEventRecord v))) (cat "cuEventRecord failed: " (str v)) (append sent '(cuEventRecord)))
+          (status-rows (cdr sts) fatal))))))
+
+;; Fatal and other CUresults. An ncclResult_t is not a CUresult, so its code 4 only aborts the group.
+(def- t-status () -> i64
+  (total
+    (list
+      (status-rows '(3 4 201 214 220 226 700 702 709 710 714 715 716 717 718 719 721 803 810 999) t)
+      (status-rows '(1 2 5 200 202 213 215 219 221 225 227 400 600 701 703 708 711 713 720 722 802 804 809 811 998 1000) nil)
+      (streams-rows '(0 1 2 400 600 802))
+      (failed-transfer 'ncclSend '(4))
+      (failed-transfer 'ncclRecv '(4))
+      (failed-transfer 'ncclGroupEnd '(4)))))
+
+;; Failures one at a time, in pairs, inside a group of four, and with a poisoned session.
+(def- t-failures () -> i64
+  (let ((sent '(streams symbols slot lane cuStreamWaitEvent lane-advance lane-mark ncclGroupStart ncclSend ncclGroupEnd)))
+    (total
+      (list
+        (singles (faults))
+        (all-pairs (faults))
+        (failed-transfer 'ncclSend '(5))
+        (failed-transfer 'ncclSend '(0 5))
+        (failed-transfer 'ncclRecv '(5))
+        (failed-transfer 'ncclRecv '(0 5))
+        (failed-transfer 'ncclGroupEnd '(5))
+        (poisoned-by "poisoned by the stream join" '((poison-at . streams) (streams-err join 400 "ERR_CUDA" . "join failed")) "join failed"
+                     '(streams))
+        (poisoned-by "poisoned by the wait" '((poison-at . cuStreamWaitEvent) (plan (cuStreamWaitEvent 400)))
+                     "cuStreamWaitEvent failed: 400" '(streams symbols slot lane cuStreamWaitEvent))
+        (poisoned-by "poisoned by the abort" '((poison-at . abort) (plan (ncclGroupEnd 6))) "NCCL_P2P_ASYNC grouped send/recv failed"
+                     (append sent '(abort)))
+        (poisoned-by "poisoned by the record" '((poison-at . cuEventRecord) (plan (cuEventRecord 400))) "cuEventRecord failed: 400"
+                     (append sent '(lane-done cuEventRecord)))
+        (poisoned-by "poisoned but successful" '((poison-at . event-recorded)) "CUDA stream synchronization failed; session poisoned"
+                     (append sent '(lane-done cuEventRecord event-recorded)))))))
+
+;; ---- interface ----
+
+;; n sends of tensor 100.
+(def- sends ((n i64)) -> list (if (fx= n 0) nil (cons (p/make-p2pop nil 2 100) (sends (fx- n 1)))))
+
+;; Checks a typed request with n sends.
+(def- typed ((name str) (w World) (n i64) (reply pair) (steps-n i64)) -> i64
+  (let ((r (p/dist-nccl-4d-p2p-run! w (p/make-p2prequest 0 0 0 (sends n)))))
+    (progn (same name (car r) reply) (same (cat name ", steps") (length (steps (cdr r))) steps-n))))
+
+;; A typed send of handle h, which names a live tensor in the map of the mock. A handle outside 1..2^64-1 must not be looked up.
+(def- typed-handle ((h int) (valid bool)) -> i64
+  (let ((r (p/dist-nccl-4d-p2p-run! (wp (world) 'slots (list (tensor h 0 64 65536)))
+                                    (p/make-p2prequest 0 0 0 (list (p/make-p2pop nil 2 h))))))
+    (progn
+      (same (cat "typed handle " (str h)) (car r)
+            (if valid (ok) (er "ERR_STALE_HANDLE" "NCCL_P2P_ASYNC stale handle at op 0")))
+      (same (cat "typed handle " (str h) ", lookup") (assoc 'slot (steps (cdr r))) (if valid (list 'slot h) nil))
+      2)))
+
+;; Verbs of other modules are not touched, not even on a poisoned session.
+(def- foreign ((vs (list str))) -> i64
+  (if (null vs)
+    0
+    (progn (same (cat "verb " (car vs)) (p/dist-nccl-4d-p2p-try-dispatch (wp (world) 'poisoned t) (car vs) '("0" "3" "5")) nil)
+           (fx+ 1 (foreign (cdr vs))))))
+
+;; The verb list, foreign verbs, and the typed entry with its own bounds.
+(def- t-interface () -> i64
+  (let ((bounds (bad "NCCL_P2P_ASYNC supports 1..4 ops")))
+    (total
+      (list
+        (same "verbs" (p/dist-nccl-4d-p2p-verb-names) '("NCCL_P2P_ASYNC"))
+        (same "largest group" (p/dist-nccl-4d-p2p-max-ops) 4)
+        (foreign '("" "NCCL_P2P" "NCCL_P2P_ASYNC2" "nccl_p2p_async" "NCCL_ALLREDUCE_ASYNC" "SYNC"))
+        (typed "typed, 0 operations" (world) 0 bounds 0)
+        (typed "typed, 1 operation" (world) 1 (ok) 10)
+        (typed "typed, 4 operations" (world) 4 (ok) 16)
+        (typed "typed, 5 operations" (world) 5 bounds 0)
+        (typed-handle -18446744073709551615 nil)
+        (typed-handle -1 nil)
+        (typed-handle 0 nil)
+        (typed-handle 1 t)
+        (typed-handle 9223372036854775808 t)
+        (typed-handle 18446744073709551615 t)
+        (typed-handle 18446744073709551616 nil)
+        (typed-handle 18446744073709551716 nil)
+        (typed "typed, no CUDA first" (wp (world) 'cuda nil) 5 (er "ERR_UNSUPPORTED" "NCCL_P2P_ASYNC requires a CUDA session") 0)
+        (typed "typed, capture first" (wp (world) 'capturing t) 0
+               (er "ERR_CAPTURE" "NCCL_P2P_ASYNC is not allowed during CUDA Graph capture") 0)
+        (typed "typed, poisons the session" (wp (world) 'poison-at 'lane-done) 1
+               (er "ERR_SESSION_POISONED" "CUDA stream synchronization failed; session poisoned") 10)
+        (typed "typed, poisoned first" (with (world) '((poisoned . t) (cuda))) 5 (er "ERR_SESSION_POISONED" "session is poisoned") 0)))))
+
+;; A driver with real effects, for the effect parameter: a program with FFI uses the module the same way.
+(struct Live (calls i64))
+;; Its steps always succeed, and it counts the driver calls.
+(impl (p/P2pDriver Live !io)
+  ;; The clock is never 0, so the session is never poisoned.
+  (def p2p-poisoned-p ((d Live)) -> bool !io (= (sys-time-ns) 0))
+  ;; Always a CUDA session.
+  (def p2p-cuda-p ((d Live)) -> bool !io t)
+  ;; Never in a capture.
+  (def p2p-capturing-p ((d Live)) -> bool !io nil)
+  ;; Not a mock for the module.
+  (def p2p-mock-p ((d Live)) -> bool !io nil)
+  ;; cuStreamWaitEvent is there.
+  (def p2p-can-wait-p ((d Live)) -> bool !io t)
+  ;; Every id is the same live group.
+  (def p2p-group ((d Live) (pg int)) -> (? p/P2pGroup) !io (group 7001 t nil))
+  ;; Every id is the same event.
+  (def p2p-event ((d Live) (eid int)) -> int !io 9001)
+  ;; Never needed, because no call fails.
+  (def p2p-poison! ((d Live) (group-open bool)) -> Live !io d)
+  ;; The pool is ready.
+  (def p2p-streams! ((d Live)) -> (pair any Live) !io (cons nil d))
+  ;; All entry points are there.
+  (def p2p-symbols! ((d Live)) -> (pair bool Live) !io (cons t d))
+  ;; One f32 element at 4096 times the handle.
+  (def p2p-slot! ((d Live) (h int)) -> (pair (? p/P2pSlot) Live) !io (cons (p/make-p2pslot 0 1 (* 4096 h) t) d))
+  ;; Every group has the same lane.
+  (def p2p-lane! ((d Live) (pg int)) -> (pair any Live) !io (cons '(ok . 8001) d))
+  ;; Counts cuStreamWaitEvent.
+  (def p2p-wait-event! ((d Live) (stream int) (ev int)) -> (pair int Live) !io (tick d))
+  ;; Counts nothing.
+  (def p2p-lane-advance! ((d Live) (pg int)) -> Live !io d)
+  ;; Marks nothing.
+  (def p2p-lane-mark! ((d Live) (pg int) (stream int)) -> Live !io d)
+  ;; Counts ncclGroupStart.
+  (def p2p-group-start! ((d Live)) -> (pair int Live) !io (tick d))
+  ;; Counts ncclSend.
+  (def p2p-send! ((d Live) (addr int) (n int) (dt int) (peer int) (comm int) (stream int)) -> (pair int Live) !io (tick d))
+  ;; Counts ncclRecv.
+  (def p2p-recv! ((d Live) (addr int) (n int) (dt int) (peer int) (comm int) (stream int)) -> (pair int Live) !io (tick d))
+  ;; Counts ncclGroupEnd.
+  (def p2p-group-end! ((d Live)) -> (pair int Live) !io (tick d))
+  ;; Aborts nothing.
+  (def p2p-abort! ((d Live) (pg int)) -> Live !io d)
+  ;; Fences nothing.
+  (def p2p-lane-done! ((d Live) (stream int)) -> Live !io d)
+  ;; Counts cuEventRecord.
+  (def p2p-record-event! ((d Live) (ev int) (stream int)) -> (pair int Live) !io (tick d))
+  ;; Notes nothing.
+  (def p2p-event-recorded! ((d Live) (eid int)) -> Live !io d))
+
+;; Counts one successful driver call.
+(def- tick ((d Live)) -> (pair int Live) !io (cons (if (> (sys-time-ns) 0) 0 1) (make-live (fx+ 1 (live-calls d)))))
+
+;; Runs a request on the effectful driver.
+(def- t-effects () -> i64 !io
+  (let ((r (p/dist-nccl-4d-p2p-try-dispatch (make-live 0) "NCCL_P2P_ASYNC" (s/split-char "0 1 2 2 s 2 10 r 3 11" " "))))
+    (if (null r)
+      (error "dist_nccl_4d_p2p_test FAIL: effectful driver")
+      (same "effectful driver" (cons (car (car r)) (live-calls (cdr r))) '(ok . 6)))))
+
+;; ---- strictness of the mock ----
+
+;; Looks handle h up in the mock.
+(def- m-slot ((w World) (h int)) -> any (p/p2p-slot! w h))
+
+;; Sends n elements at addr through the mock.
+(def- m-send ((w World) (addr int) (n int) (dt int) (peer int) (comm int) (stream int)) -> any
+  (p/p2p-send! w addr n dt peer comm stream))
+
+;; Receives n elements at addr through the mock.
+(def- m-recv ((w World) (addr int) (n int) (dt int) (peer int) (comm int) (stream int)) -> any
+  (p/p2p-recv! w addr n dt peer comm stream))
+
+;; Makes a stream of the mock wait for event ev.
+(def- m-wait ((w World) (stream int) (ev int)) -> any (p/p2p-wait-event! w stream ev))
+
+;; Records event ev on a stream of the mock.
+(def- m-record ((w World) (ev int) (stream int)) -> any (p/p2p-record-event! w ev stream))
+
+;; Runs f, which must stop with an error that contains text.
+(def- stops ((text str) (f (fn () any))) -> i64 (!try !dyn)
+  (let ((r (xa-try f)))
+    (progn (must (and (eq (at r 0) 'err) (fx>= (string-find (str (at r 1)) text 0) 0)) (cat "the mock accepted: " text)) 1)))
+
+;; The mock refuses what the tests above rely on it to refuse.
+(def- t-strict () -> i64 (!try !dyn)
+  (let* ((w (world)) (in (wp (wp w 'marked 8001) 'open t)))
+    (total
+      (list
+        (stops "lookup of handle 0" (lambda () (m-slot w 0)))
+        (stops "bad device address 0" (lambda () (m-send in 0 4 7 2 7001 8001)))
+        (stops "lookup of handle -1" (lambda () (m-slot w -1)))
+        (stops "lookup of handle 18446744073709551616" (lambda () (m-slot w 18446744073709551616)))
+        (stops "bad device address -4096" (lambda () (m-send in -4096 4 7 2 7001 8001)))
+        (stops "bad device address 18446744073709551616" (lambda () (m-recv in 18446744073709551616 4 7 2 7001 8001)))
+        (stops "no live tensor" (lambda () (m-send in 9223372036854775824 4 7 2 7001 8001)))
+        (stops "no live tensor" (lambda () (m-send in 65536 63 7 2 7001 8001)))
+        (stops "no live tensor" (lambda () (m-recv in 65536 64 8 2 7001 8001)))
+        (stops "dead communicator" (lambda () (m-send in 65536 64 7 2 7002 8001)))
+        (stops "dead communicator" (lambda () (m-send in 65536 64 7 2 0 8001)))
+        (stops "bad peer" (lambda () (m-send in 65536 64 7 1 7001 8001)))
+        (stops "not marked" (lambda () (m-send in 65536 64 7 2 7001 8015)))
+        (stops "outside a group" (lambda () (m-recv w 65536 64 7 2 7001 8001)))
+        (stops "not marked" (lambda () (p/p2p-group-start! w)))
+        (stops "inside an open group" (lambda () (p/p2p-group-start! in)))
+        (stops "end without a group" (lambda () (p/p2p-group-end! w)))
+        (stops "inside an open group" (lambda () (m-record in 9005 8001)))
+        (stops "before the fence" (lambda () (m-record (wp w 'marked 8001) 9005 8001)))
+        (stops "dead event" (lambda () (m-record w 9004 8001)))
+        (stops "dead lane or event" (lambda () (m-wait w 0 9003)))
+        (stops "dead lane or event" (lambda () (m-wait w 8001 0)))
+        (stops "poisoned session" (lambda () (p/p2p-streams! (wp w 'poisoned t))))
+        (stops "tainted host thread" (lambda () (p/p2p-group-start! (on-thread-of (poison in t) '((marked . 8001))))))
+        (stops "wrong group-open" (lambda () (p/p2p-poison! in nil)))
+        (stops "wrong group-open" (lambda () (p/p2p-poison! w t)))
+        (stops "redundant p2p-poison!" (lambda () (p/p2p-poison! (poison w nil) nil)))
+        (stops "redundant p2p-poison!" (lambda () (p/p2p-poison! (poison in t) t)))
+        (stops "unexpected step" (lambda () (step w 'cuMemAlloc nil)))))))
+
+;; Runs every group of checks.
+(def xa-cli-main () (!io !try !dyn)
+  (let ((n (total (list (t-sequence) (t-parse) (t-arguments) (t-dtypes) (t-alias) (t-failures) (t-poison) (t-thread) (t-status) (t-interface) (t-effects) (t-strict)))))
+    (progn (print (cat "PASS dist_nccl_4d_p2p_test: " (str n) " checks")) t)))
