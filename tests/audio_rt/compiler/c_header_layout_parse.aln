@@ -1,0 +1,232 @@
+;;; tests/audio_rt/compiler/c_header_layout_parse.aln -- split from c_header_layout.aln.
+
+(module compiler.c_header_layout_parse
+  (import sh :as chl-sh)
+  (import str :as chl-str)
+  (export chl-die make-chl-die chl-die-tag chl-die-attrs chl-die-children chl-object make-chl-object chl-object-compiler chl-object-little-endian chl-object-dies chl-object-records chl-object-globals chl-field make-chl-field chl-field-path chl-field-type-spelling chl-field-offset chl-field-bits chl-layout make-chl-layout chl-layout-size chl-layout-alignment chl-layout-fields chl-layout-by-path chl-attr chl-type-id chl-die-at chl-constant chl-number chl-dies chl-index-records chl-index-typedefs chl-union chl-producer chl-run chl-input chl-qualifier chl-nested-record chl-record-kind signed-constant)
+
+  ;; A DIE stores only its own attributes and the IDs of its immediate children.
+  (struct chl-die (tag str) (attrs (map str str)) (children (list str)))
+
+  ;; Index named records so callers only decode the layouts they ask for. `globals` holds the IDs of every compile unit's
+  ;; direct children, which are its file-scope declarations.
+  (struct chl-object (compiler str) (little-endian bool) (dies (map str chl-die)) (records (map str (list str))) (globals (list str)))
+
+  ;; Field offsets are relative to the outer record. A bit range is relative to that byte.
+  (struct chl-field (path str) (type-spelling str) (offset i64) (bits (? str)))
+
+  ;; Keep declaration order alongside an index for named field queries.
+  (struct chl-layout (size i64) (alignment (? i64)) (fields (list chl-field)) (by-path (map str chl-field)))
+
+  ;; Convert a lowercased ASCII digit without accepting any expression syntax.
+  (def- chl-digit ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          (t -1)))
+
+  ;; Accumulate a single token and stop when it exceeds the unsigned 64-bit range.
+  (def- chl-digits ((token str) (i i64) (end i64) (base i64) (value int)) -> (? int)
+    (cond
+      ((> value 18446744073709551615) nil)
+      ((fx= i end) value)
+      (t
+       (let ((digit (chl-digit (byte token i))))
+         (if (and (fx>= digit 0) (fx< digit base))
+           (chl-digits token (fx+ i 1) end base (+ (* value base) digit))
+           nil)))))
+
+  ;; Parse a whole decimal or hexadecimal digit sequence.
+  (def chl-number ((token str) (end i64)) -> (? int)
+    (let* ((hex (chl-str/starts-with token "0x"))
+           (first (if hex 2 0)))
+      (if (fx< first end) (chl-digits token first end (if hex 16 10) 0) nil)))
+
+  ;; Require a fixed nonnegative number and reject unsupported location expressions.
+  (def chl-constant ((label str) (raw str)) -> i64
+    (let ((n (chl-number (string-downcase raw) (len raw))))
+      (if (fixnump n) n (error (cat "invalid DWARF " label ": " raw)))))
+
+  ;; Packed fields can start beyond the high end of their declared storage unit, which makes the offset negative. Some
+  ;; compilers (Clang 17 is one) store it as data8, and readelf prints that as unsigned hex. Only hex values with bit 63
+  ;; set are read as negative: 255 or 0xffffffff from a narrower form stays positive.
+  (def signed-constant ((label str) (raw str)) -> i64
+    (let* ((token (string-downcase raw))
+           (negative (chl-str/starts-with token "-"))
+           (digits (if negative (sub token 1 (len token)) token))
+           (magnitude (chl-number digits (len digits)))
+           (n (cond ((null magnitude) nil)
+                    (negative (- magnitude))
+                    ((and (chl-str/starts-with token "0x") (>= magnitude 9223372036854775808))
+                     (- magnitude 18446744073709551616))
+                    (t magnitude))))
+      (if (fixnump n) n (error (cat "invalid DWARF " label ": " raw)))))
+
+  ;; Recognize a DIE header and return its decimal depth, hex offset and tag.
+  ;; A zero abbreviation marks the end of a parent's children.
+  (def- chl-die-header ((line str)) -> (? (vec any))
+    (let* ((sep (chl-str/index-of line "><"))
+           (end (if (fx> sep 1) (string-find line ">:" (fx+ sep 2)) -1)))
+      (if (and (chl-str/starts-with line "<") (fx> end sep))
+        (let* ((tail (chl-str/trim (sub line (fx+ end 2) (len line))))
+               (tag (chl-str/index-of tail "(DW_TAG_")))
+          (if (not (chl-str/starts-with tail "Abbrev Number:"))
+            (error (cat "invalid DWARF DIE: " line))
+            (vec (chl-constant "depth" (sub line 1 sep)) (sub line (fx+ sep 2) end)
+                 (cond ((fx>= tag 0) (sub tail (fx+ tag 1) (fx- (len tail) 1)))
+                       ((equal tail "Abbrev Number: 0") "")
+                       (t (error (cat "missing DWARF tag: " line)))))))
+        nil)))
+
+  ;; Strip both the current readelf -W forms and the older "(indirect string, offset: ...): " prefix.
+  (def- chl-attr-value ((value str)) -> str
+    (let* ((form-end (chl-str/index-of value ")"))
+           (raw (if (and (chl-str/starts-with value "(") (fx>= form-end 0))
+                    (let* ((start (fx+ form-end 1))
+                           (start (if (and (fx< start (len value)) (fx= (byte value start) 58)) (fx+ start 1) start)))
+                      (chl-str/trim (sub value start (len value))))
+                    value))
+           (offset-end (if (chl-str/starts-with raw "(offset:") (chl-str/index-of raw "):") -1)))
+      (if (fx>= offset-end 0) (chl-str/trim (sub raw (fx+ offset-end 2) (len raw))) raw)))
+
+  ;; Consume attribute rows up to the next DIE or section marker.
+  (def- chl-attrs ((lines (list str)) (attrs (map str str))) -> (pair (map str str) (list str))
+    (if (null lines) (cons attrs lines)
+      (let* ((line (car lines))
+             (start (chl-str/index-of line "DW_AT_"))
+             (end (if (fx>= start 0) (string-find line ":" start) -1)))
+        (if (or (fx< end 0) (not (chl-str/starts-with (chl-str/trim line) "<"))
+                (not (fx< (chl-str/index-of line ">") start)))
+          (cons attrs lines)
+          (chl-attrs (cdr lines)
+                     (put attrs (chl-str/trim (sub line start end))
+                          (chl-attr-value (chl-str/trim (sub line (fx+ end 1) (len line))))))))))
+
+  ;; Walk siblings in dump order. Pass each child's updated index back to its parent.
+  (def chl-dies ((lines (list str)) (depth i64) (index (map str chl-die)) (ids (list str))) -> (vec any)
+    (if (null lines) (vec index (reverse ids) lines)
+      (let* ((line (chl-str/trim (car lines))) (row (chl-die-header line)))
+        (cond
+          ((null row) (chl-dies (cdr lines) depth index ids))
+          ((fx< (at row 0) depth) (vec index (reverse ids) lines))
+          ((fx> (at row 0) depth) (error (cat "invalid DWARF DIE depth: " line)))
+          ((equal (at row 2) "") (vec index (reverse ids) (cdr lines)))
+          (t
+           (let* ((id (at row 1))
+                  (attrs (chl-attrs (cdr lines) (map)))
+                  (children (chl-dies (cdr attrs) (fx+ depth 1) index nil))
+                  (with-children (at children 0)))
+             (if (has with-children id)
+               (error (cat "duplicate DWARF DIE offset: " id))
+               (chl-dies (at children 2) depth
+                         (put with-children id (make-chl-die (at row 2) (car attrs) (at children 1)))
+                         (cons id ids)))))))))
+
+  ;; Read one attribute, with empty string representing absence.
+  (def chl-attr ((die chl-die) (key str)) -> str
+    (map-get-or (chl-die-attrs die) key ""))
+
+  ;; Resolve a DW_AT_type reference independently of GCC's optional printed type names.
+  (def chl-type-id ((die chl-die)) -> str
+    (let* ((raw (chl-attr die "DW_AT_type")) (end (chl-str/index-of raw ">")))
+      (cond
+        ((equal raw "") "")
+        ((and (chl-str/starts-with raw "<0x") (fx> end 3)) (sub raw 3 end))
+        (t (error (cat "unsupported DWARF type reference: " raw))))))
+
+  ;; Require the referenced DIE to be present in the same debug-info section.
+  (def chl-die-at ((dies (map str chl-die)) (id str)) -> chl-die
+    (or (map-get-or dies id nil) (error (cat "missing DWARF DIE: " id))))
+
+  ;; Recognize the two record tags that carry named C layouts.
+  (def chl-record-kind ((tag str)) -> str
+    (cond ((equal tag "DW_TAG_structure_type") "struct")
+          ((equal tag "DW_TAG_union_type") "union")
+          (t "")))
+
+  ;; Keep every definition so duplicates fail at lookup. A nil entry marks a declaration without a definition.
+  (def chl-index-records ((ids (list str)) (dies (map str chl-die)) (records (map str (list str)))) -> (map str (list str))
+    (if (null ids) records
+      (let* ((id (car ids)) (die (chl-die-at dies id))
+             (kind (chl-record-kind (chl-die-tag die))) (name (chl-attr die "DW_AT_name")))
+        (chl-index-records
+          (cdr ids) dies
+          (if (or (equal kind "") (equal name "")) records
+            (let ((key (cat kind " " name)))
+              (cond
+                ((not (equal (chl-attr die "DW_AT_byte_size") ""))
+                 (put records key (cons id (map-get-or records key nil))))
+                ((and (equal (chl-attr die "DW_AT_declaration") "1") (not (has records key)))
+                 (put records key nil))
+                (t records))))))))
+
+  ;; The definitions a file-scope typedef leads to: its record, or every definition of the tag when that record is only
+  ;; declared here. Nil when the typedef names no record.
+  (def- chl-typedef-records ((die chl-die) (dies (map str chl-die)) (records (map str (list str)))) -> (list str)
+    (let ((id (if (equal (chl-die-tag die) "DW_TAG_typedef") (chl-record-id dies (chl-type-id die) 64) nil)))
+      (if (null id) nil
+        (let ((target (chl-die-at dies id)))
+          (if (not (equal (chl-attr target "DW_AT_byte_size") "")) (list id)
+            (map-get-or records (cat (chl-record-kind (chl-die-tag target)) " " (chl-attr target "DW_AT_name")) nil))))))
+
+  ;; File every typedef of a record under "typedef name", next to the tags. Typedefs inside functions don't count.
+  (def chl-index-typedefs ((ids (list str)) (dies (map str chl-die)) (records (map str (list str)))) -> (map str (list str))
+    (if (null ids) records
+      (let* ((die (chl-die-at dies (car ids))) (found (chl-typedef-records die dies records))
+             (key (cat "typedef " (chl-attr die "DW_AT_name"))))
+        (chl-index-typedefs (cdr ids) dies
+          (if (null found) records (put records key (chl-union found (map-get-or records key nil))))))))
+
+  ;; Add the IDs that are new.
+  (def chl-union ((ids (list str)) (acc (list str))) -> (list str)
+    (cond ((null ids) acc)
+          ((null (member (car ids) acc)) (chl-union (cdr ids) (cons (car ids) acc)))
+          (t (chl-union (cdr ids) acc))))
+
+  ;; Derive the compiler from the object, including when the driver was named cc or wrapped.
+  (def chl-producer ((units (list str)) (dies (map str chl-die)) (found str)) -> str
+    (if (null units)
+      (if (equal found "") (error "object has no DWARF compile unit") found)
+      (let* ((unit (chl-die-at dies (car units)))
+             (producer (chl-attr unit "DW_AT_producer")))
+        (if (not (equal (chl-die-tag unit) "DW_TAG_compile_unit"))
+          (chl-producer (cdr units) dies found)
+          (let ((cc (cond ((chl-str/starts-with producer "GNU C") "gcc")
+                          ((chl-str/contains producer "clang version ") "clang")
+                          (t (error (cat "unrecognized DWARF compiler: " producer))))))
+            (if (or (equal found "") (equal found cc))
+              (chl-producer (cdr units) dies cc)
+              (error "object contains DWARF from multiple compilers")))))))
+
+  ;; Invoke a tool by argv and include both diagnostic streams on failure.
+  (def chl-run ((argv (list str)) (context str)) -> str !exec
+    (let ((r (chl-sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1)
+        (error (cat (car argv) " failed for " context " (" (str (at r 0)) ")\n" (at r 2) (at r 1))))))
+
+  ;; Protect relative input paths beginning with a dash or an at-sign.
+  (def chl-input ((path str)) -> str
+    (if (chl-str/starts-with path "/") path (cat "./" path)))
+
+  ;; Return one qualifier bit so DWARF nesting order cannot affect the spelling.
+  (def chl-qualifier ((tag str)) -> i64
+    (cond ((equal tag "DW_TAG_const_type") 1)
+          ((equal tag "DW_TAG_volatile_type") 2)
+          ((equal tag "DW_TAG_restrict_type") 4)
+          ((equal tag "DW_TAG_atomic_type") 8)
+          (t 0)))
+
+  ;; Follow aliases and qualifiers to the ID of a by-value record.
+  (def- chl-record-id ((dies (map str chl-die)) (id str) (fuel i64)) -> (? str)
+    (if (or (equal id "") (fx<= fuel 0)) nil
+      (let* ((die (chl-die-at dies id)) (tag (chl-die-tag die)))
+        (cond
+          ((not (equal (chl-record-kind tag) "")) id)
+          ((or (equal tag "DW_TAG_typedef") (fx> (chl-qualifier tag) 0))
+           (chl-record-id dies (chl-type-id die) (fx- fuel 1)))
+          (t nil)))))
+
+  ;; The by-value record itself.
+  (def chl-nested-record ((dies (map str chl-die)) (id str) (fuel i64)) -> (? chl-die)
+    (let ((record (chl-record-id dies id fuel))) (if (null record) nil (chl-die-at dies record))))
+
+)

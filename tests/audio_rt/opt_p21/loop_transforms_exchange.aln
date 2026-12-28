@@ -1,0 +1,59 @@
+;;; tests/audio_rt/opt_p21/loop_transforms_exchange.aln -- split from loop_transforms.aln.
+
+(module opt_p21.loop_transforms_exchange
+  (import audio_rt.ir :as ir)
+  (import audio_rt.opt_licm :as opt)
+  (import opt_p21.fixtures :as fx)
+  (import opt_p21.loop_transforms_interchange :only (mk-kern))
+  (import opt_p21.loop_transforms_cascade :only (mk-cas-kern))
+  (export test-exchange-state)
+
+  ;; An access of a loop over four groups g: `lanes` floats of the state at `stride * g + off`, loaded or stored.
+  (struct Acc (load bool) (stride i64) (off i64) (lanes i64))
+
+  (def- acc-stmt ((a Acc) (nm str)) -> ir/Stmt
+    (let* ((four (fx= (Acc-lanes a) 4)) (ty (if four (ir/TF32x4) (ir/TF32))) (ix (ir/IAdd (ir/IMulc (Acc-stride a) (ir/IVar "g")) (ir/IConst (Acc-off a)))))
+      (if (Acc-load a) (ir/SLet nm ty (ir/XLoad ty "st" ix)) (ir/SStore ty "st" ix (if four (ir/XSplat ty (ir/XF32 0)) (ir/XF32 0))))))
+
+  ;; Is a loop with these accesses exchanged? With cas its groups are stages of a cascade, else voices that are summed.
+  (def- exchanged-p ((cas bool) (as (list Acc))) -> bool
+    (let* ((f32 (ir/TF32)) (v (if cas "x" "acc")) (add (ir/SSet v (ir/XFBin (ir/FAdd) f32 (ir/XVar v) (ir/XF32 1065353216))))
+           (body (cons (acc-stmt (car as) "a") (if (null (cdr as)) (list add) (list (acc-stmt (car (cdr as)) "b") add))))
+           (bd (list (ir/SLet v f32 (if cas (ir/XIn 0) (ir/XF32 0))) (ir/SFor "g" 4 body) (ir/SOut 0 (ir/XVar v)))))
+      (if cas (not (null (opt/step-match-cascade-interchange (mk-cas-kern "adsp_t_cas" 1 1 t bd) 1 1 bd)))
+        (not (null (opt/step-match-sfor-interchange (mk-kern bd) 1 nil bd))))))
+
+  ;; Do both accesses name the same place in every group?
+  (def- same-place-p ((a Acc) (b Acc)) -> bool (and (fx= (Acc-stride a) (Acc-stride b)) (fx= (Acc-off a) (Acc-off b)) (fx= (Acc-lanes a) (Acc-lanes b))))
+
+  ;; Group by group: no float is touched by a in one group and by b in another, or in the same one from a different place.
+  (def- apart-p ((a Acc) (b Acc) (gh i64)) -> bool
+    (or (fx= gh 16)
+        (let* ((g (fx/ gh 4)) (h (fxmod gh 4)) (x (fx+ (Acc-off a) (fx* g (Acc-stride a)))) (y (fx+ (Acc-off b) (fx* h (Acc-stride b)))))
+          (and (or (and (fx= g h) (same-place-p a b)) (fx<= (fx+ x (Acc-lanes a)) y) (fx<= (fx+ y (Acc-lanes b)) x)) (apart-p a b (fx+ gh 1))))))
+
+  ;; Does a stay in the 64 floats of the state?
+  (def- inside-p ((a Acc)) -> bool (fx<= (fx+ (Acc-off a) (fx+ (fx* 3 (Acc-stride a)) (Acc-lanes a))) 64))
+
+  ;; One access, or a load and a store of one place, for strides 1 to 6 and offsets 0 to 64: exchanged exactly when the groups use separate
+  ;; floats of the state. cas, load and lanes are the low bits of kind.
+  (def- one-place-ok ((kind i64) (stride i64) (off i64)) -> bool
+    (cond ((fx= kind 8) t) ((fx> stride 6) (one-place-ok (fx+ kind 1) 1 0)) ((fx> off 64) (one-place-ok kind (fx+ stride 1) 0))
+          (t (let* ((cas (fx= (fxand kind 1) 1)) (ld (fx= (fxand kind 2) 2)) (n (if (fx= (fxand kind 4) 4) 4 1)) (a (make-Acc ld stride off n)) (want (and (apart-p a a 0) (inside-p a))))
+               (and (eq (exchanged-p cas (list a)) want) (eq (exchanged-p cas (list a (make-Acc (not ld) stride off n))) want) (one-place-ok kind stride (fx+ off 1)))))))
+
+  ;; Two places, a loaded and b stored or the other way round, with strides 1 to 8 and offsets 0 to 7: never exchanged when they meet. Returns
+  ;; how many pairs are exchanged, or -1.
+  (def- two-places ((cas bool) (k i64) (n i64)) -> i64
+    (if (fx= k 32768) n
+      (let* ((bit (lambda ((i i64) (w i64)) -> i64 (fxand (fxshr k i) (fx- (fxshl 1 w) 1)))) (ld (fx= (funcall bit 0 1) 0))
+             (a (make-Acc ld (fx+ 1 (funcall bit 3 3)) (funcall bit 6 3) (if (fx= (funcall bit 1 1) 0) 1 4)))
+             (b (make-Acc (not ld) (fx+ 1 (funcall bit 9 3)) (funcall bit 12 3) (if (fx= (funcall bit 2 1) 0) 1 4))))
+        (cond ((not (exchanged-p cas (list a b))) (two-places cas (fx+ k 1) n)) ((and (apart-p a a 0) (apart-p b b 0) (apart-p a b 0)) (two-places cas (fx+ k 1) (fx+ n 1))) (t -1)))))
+
+  ;; Both matchers exchange a loop only when its groups use separate state inside the region.
+  (def test-exchange-state () -> i64
+    (let* ((_1 (fx/need (one-place-ok 0 1 0) "exchange with one place in the state")) (n (two-places nil 0 0)) (m (two-places t 0 0)))
+      (fx/need (and (fx> n 700) (fx> m 1500)) (cat "exchange with two places in the state: " (str n) " and " (str m)))))
+
+)

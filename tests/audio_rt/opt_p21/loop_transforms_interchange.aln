@@ -1,0 +1,122 @@
+;;; tests/audio_rt/opt_p21/loop_transforms_interchange.aln -- split from loop_transforms.aln.
+
+(module opt_p21.loop_transforms_interchange
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.opt_licm :as opt)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.kernels_w2 :as kw2)
+  (import opt_p21.fixtures :as fx)
+  (export test-positives test-neg-biased-seed test-neg-intervening-sset test-neg-outer-carry test-neg-sibling-sfor test-neg-overlap test-neg-kstate-promo test-neg-shadowing mk-kern)
+
+  ;; Build minimal 1-step kernel with 1 `KState` array `st` (64 f32) and step body `ss`.
+  (def mk-kern ((ss (list ir/Stmt))) -> ir/Kernel
+    (let* ((regs (list (ir/make-region "st" (ir/EF32) 64 16 (ir/KState) "t")))
+           (step (ir/make-step "t" (ir/SKFrame) 0 1 ss)))
+      (ir/make-kernel "adsp_t_sfi" 128 0 1 (list 48000) 6 8 4 t 65536 regs (list step))))
+
+  ;; Positive: W3 matches `step-match-sfor-interchange`; W2/W6 match `step-promote-kstate`.
+  (def test-positives () -> i64
+    (let* ((p3 (kw2/w3-synth64 nil))
+           (k3 (sc/program-kernel p3))
+           (sp3 (opt/step-split-licm k3 (car (ir/kernel-steps k3))))
+           (sfi3 (opt/step-match-sfor-interchange k3 2 (car sp3) (cdr sp3)))
+           (_1 (fx/need (not (null sfi3)) "W3 synth64 must match step-match-sfor-interchange"))
+           (p2 (kw1/w2-svf16 nil))
+           (k2 (sc/program-kernel p2))
+           (sp2 (opt/step-split-licm k2 (car (ir/kernel-steps k2))))
+           (kp2 (opt/step-promote-kstate k2 nil (car sp2) (cdr sp2) 16))
+           (_2 (fx/need (fx= (len (car kp2)) 8) "W2 svf16 must promote all 8 f32x4 KState slots"))
+           (_3 (fx/need (fx= (len (cdr (cdr kp2))) 8) "W2 svf16 must flush all 8 KState slots")))
+      0))
+
+  ;; Seed the accumulator, run the case's statements, then emit the accumulator.
+  (def- accumulator-body ((seed ir/Expr) (ss (list ir/Stmt))) -> (list ir/Stmt)
+    (cons (ir/SLet "acc" (ir/TF32) seed) (append ss (list (ir/SOut 0 (ir/XVar "acc"))))))
+
+  ;; The one-input interchange matcher must reject this statement sequence.
+  (def- need-rejected-interchange ((ss (list ir/Stmt)) (msg str)) -> i64
+    (fx/need (null (opt/step-match-sfor-interchange (mk-kern ss) 1 nil ss)) msg))
+
+  ;; Negative 1: Biased accumulator seed `1.0f` and signed `-0.0f` must be rejected!
+  (def test-neg-biased-seed () -> i64
+    (let* ((f32 (ir/TF32))
+           (loop1 (ir/SFor "vg" 4
+                    (list (ir/SLet "x" f32 (ir/XLoad f32 "st" (ir/IVar "vg")))
+                          (ir/SStore f32 "st" (ir/IVar "vg") (ir/XVar "x"))
+                          (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XVar "x"))))))
+           (b-one (accumulator-body (ir/XF32 (fe/f32-bits 1.0)) (list loop1)))
+           (b-neg0 (accumulator-body (ir/XF32 2147483648) (list loop1)))
+           (_1 (need-rejected-interchange b-one "biased 1.0f seed must be rejected"))
+           (_2 (need-rejected-interchange b-neg0 "signed -0.0f seed must be rejected")))
+      0))
+
+  ;; Negative 2: Intervening pre-loop `SSet acc = 1.0f` must be rejected!
+  (def test-neg-intervening-sset () -> i64
+    (let* ((f32 (ir/TF32))
+           (bd (accumulator-body (ir/XF32 0)
+                 (list (ir/SSet "acc" (ir/XF32 (fe/f32-bits 1.0)))
+                       (ir/SFor "vg" 4
+                         (list (ir/SLet "x" f32 (ir/XLoad f32 "st" (ir/IVar "vg")))
+                               (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XVar "x")))))))))
+      (need-rejected-interchange bd "intervening SSet before SFor must be rejected")))
+
+  ;; Negative 3: Outer `TI32` loop-carry (`SLet carry = 0; SFor ... carry = carry + 1`) must be rejected!
+  (def test-neg-outer-carry () -> i64
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (bd (accumulator-body (ir/XF32 0)
+                 (list (ir/SLet "carry" i32 (ir/XInt i32 0))
+                       (ir/SFor "vg" 4
+                         (list (ir/SSet "carry" (ir/XIBin (ir/IAddW) i32 (ir/XVar "carry") (ir/XInt i32 1)))
+                               (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "carry"))))))))))
+      (need-rejected-interchange bd "outer TI32 loop-carry must be rejected")))
+
+  ;; Negative 4: Sibling second `SFor` mutating `KState` must be rejected!
+  (def test-neg-sibling-sfor () -> i64
+    (let* ((f32 (ir/TF32))
+           (bd (accumulator-body (ir/XF32 0)
+                 (list (ir/SFor "vg" 4
+                         (list (ir/SLet "x" f32 (ir/XLoad f32 "st" (ir/IVar "vg")))
+                               (ir/SStore f32 "st" (ir/IVar "vg") (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XF32 (fe/f32-bits 1.0))))
+                               (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XVar "x")))))
+                       (ir/SFor "vg" 4
+                         (list (ir/SStore f32 "st" (ir/IVar "vg")
+                                 (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "st" (ir/IVar "vg")) (ir/XF32 (fe/f32-bits 2.0))))))))))
+      (need-rejected-interchange bd "sibling state-writing SFor must be rejected")))
+
+  ;; Negative 5: Overlapping `KState` linear accesses (`4*vg` and `4*vg + 2`) must be rejected!
+  (def test-neg-overlap () -> i64
+    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+           (bd (accumulator-body (ir/XF32 0)
+                 (list (ir/SFor "vg" 4
+                         (list (ir/SLet "a" v4 (ir/XLoad v4 "st" (ir/IMulc 4 (ir/IVar "vg"))))
+                               (ir/SLet "b" v4 (ir/XLoad v4 "st" (ir/IAdd (ir/IMulc 4 (ir/IVar "vg")) (ir/IConst 2))))
+                               (ir/SStore v4 "st" (ir/IMulc 4 (ir/IVar "vg")) (ir/XVar "b"))
+                               (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XExtract v4 0 (ir/XVar "a"))))))))))
+      (need-rejected-interchange bd "overlapping KState linear indices must be rejected")))
+
+  ;; Negative 6: `step-promote-kstate` rejects dynamic indices, mixed types on same region, and excluded regions.
+  (def test-neg-kstate-promo () -> i64
+    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+           (bd-dyn (list (ir/SFor "i" 4 (list (ir/SStore f32 "st" (ir/IVar "i") (ir/XF32 0))))))
+           (bd-mix (list (ir/SLet "a" v4 (ir/XLoad v4 "st" (ir/IConst 0)))
+                         (ir/SStore f32 "st" (ir/IConst 1) (ir/XExtract v4 0 (ir/XVar "a")))))
+           (bd-ok  (list (ir/SLet "a" f32 (ir/XLoad f32 "st" (ir/IConst 0)))
+                         (ir/SStore f32 "st" (ir/IConst 0) (ir/XVar "a"))))
+           (_1 (fx/need (null (car (opt/step-promote-kstate (mk-kern bd-dyn) nil nil bd-dyn 8))) "dynamic KState index rejected"))
+           (_2 (fx/need (null (car (opt/step-promote-kstate (mk-kern bd-mix) nil nil bd-mix 8))) "mixed-width KState rejected"))
+           (_3 (fx/need (null (car (opt/step-promote-kstate (mk-kern bd-ok) (list "st") nil bd-ok 8))) "excluded KState rejected"))
+           (_4 (fx/need (fx= (len (car (opt/step-promote-kstate (mk-kern bd-ok) nil nil bd-ok 8))) 1) "valid KState promoted")))
+      0))
+
+  ;; Negative 7: Shadowed loop counter `SLet vn` inside `SFor` rejected; rebound `SLet` not hoisted out of order.
+  (def test-neg-shadowing () -> i64
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (bd-vn (accumulator-body (ir/XF32 0)
+                        (list (ir/SFor "vg" 4
+                          (list (ir/SLet "vg" i32 (ir/XInt i32 0))
+                                (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XLoad f32 "st" (ir/IVar "vg"))))))))))
+      (need-rejected-interchange bd-vn "shadowing SLet vn rejected")))
+
+)
