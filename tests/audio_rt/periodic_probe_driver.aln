@@ -1,26 +1,40 @@
 ;;; tests/audio_rt/periodic_probe_driver.aln -- Pure-Alien driver for unit & E2E regression tests of
-;;; ext/audio_rt/linux/adsp_linux_periodic.c plus Typed Alien-S adsp_s_sh_{fnv1a_f32,period_off}
+;;; ext/audio_rt/linux/adsp_linux_periodic.aln plus Typed Alien-S adsp_s_sh_{fnv1a_f32,period_off}
 ;;; (NaN poisoning and 128-bit span overflow protection) and Typed Alien-S `adsp_probe_k_proc`
-;;; (`tests/audio_rt/periodic_probe_s.als`, zero C bridge). The fake kernel vtable, configuration,
+;;; (`tests/audio_rt/periodic_probe_s.als`). The fake kernel vtable, configuration,
 ;;; and result handling live here; `adsp_probe_k_proc` and the two-channel `adsp_probe_k_seq` are resolved
 ;;; via `dlsym` and run directly on the RT audio thread, as is `adsp_probe_k_play`, which repeats a fixed pattern.
-;;; `ops->replay_setup` copies the eight-word probe setup (`nan_at`, period counter, active period, active channel,
+;;; The harness setup copies the eight-word probe setup (`nan_at`, period counter, active period, active channel,
 ;;; then the 4-word pattern) into the slab. Expected hashes come from `ref-fnv1a` here, never from the leaf under test.
-;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io`.
+;;; Linked with a `-Wl,--wrap=` for each function in `wrapped` of bridges/periodic_abi.aln, the C hooks that `c-fault-unit`
+;;; there renders, and Typed Alien-S periodic_fault_s.als, which they ask what to do. So a chosen thread start or semaphore
+;;; fails as it does when the system runs out of them, and the audio thread's wrapped allocator calls and Alien heap bytes
+;;; in the timed periods are counted.
+;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io,actors,net,try`.
 
-(import bridges.periodic_abi :as abi)
+(import adsp_linux_abi :as linux)
+(import adsp_linux_periodic :as periodic)
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
 (extern-c c-sinf "sinf" ((x f32)) -> f32)
 (extern-c c-s-fnv1a "adsp_s_sh_fnv1a_f32" ((seed u64) (buf c-ptr) (n i64) (peak c-ptr)) -> u64)
+(extern-c c-s-hash "adsp_s_periodic_hash" ((h c-ptr) (buf c-ptr) (n i64) (peak c-ptr)) -> i64)
+(extern-c c-usleep "usleep" ((us u32)) -> i32)
+(extern-c c-fault "adsp_lrt_fault" ((kind i64) (nth i64) (seen c-ptr)) -> i64)
+(extern-c c-count "adsp_lrt_count" ((i i64)) -> i64)
+(extern-c c-target "adsp_lrt_target" () -> i64)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-siginterrupt "siginterrupt" ((sig i32) (flag i32)) -> i32)
+(extern-c c-pthread-self "pthread_self" () -> u64)
+(extern-c c-pthread-kill "pthread_kill" ((th u64) (sig i32)) -> i32)
+(extern-c c-pthread-cancel "pthread_cancel" ((th u64)) -> i32)
+(extern-c c-setcancel "pthread_setcancelstate" ((state i32) (old c-ptr)) -> i32)
 (extern-c c-s-period-off "adsp_s_sh_period_off" ((sr i64) (frames i64) (p-ns i64) (idx i64) (out-ns c-ptr)) -> i64)
-(extern-c c-layout-ok "adsp_probe_layout_ok" () -> i64)
 (extern-c c-k-proc "adsp_probe_k_proc" ((slab c-ptr) (in-arr c-ptr) (out-arr c-ptr) (n i64)) -> i64)
 (extern-c c-k-seq "adsp_probe_k_seq" ((slab c-ptr) (in-arr c-ptr) (out-arr c-ptr) (n i64)) -> i64)
 (extern-c c-atcb-proc "atcb_probe_proc" ((in0 c-ptr) (out0 c-ptr) (n i64) (nan-at i64)) -> i64)
-(extern-c c-periodic-run "adsp_linux_periodic_run" ((ops c-ptr) (cfg c-ptr) (res c-ptr)) -> i32)
 
 ;; Write a 32-bit unsigned bit pattern at p + off via ffi-write-i32.
 (def- wr-u32 ((p int) (off i64) (u i64)) -> i64 !ffi
@@ -52,54 +66,47 @@
 (def- cb-init ((s int) (sr i64)) -> i64 0)
 (def- cb-prefault ((s int)) -> i64 0)
 
-;; Copy the 32-byte probe setup from `ops->user_ctx` into the slab, which also zeroes the period counter after warm-up.
-(def- cb-replay-setup ((s int) (sr i64) (uctx int)) -> i64 !ffi
+;; Copy the 32-byte probe setup into the slab, which also zeroes the period counter after warm-up.
+(def- probe-setup ((s int) (uctx int)) -> i64 !ffi
+  (progn (ffi-copy-at s 0 uctx 0 32) 0))
+
+;; Fill slot `name` of the fake vtable.
+(def- put-slot ((vt int) (name str) (fn int)) -> i64 !ffi
+  (progn (ffi-write-ptr vt (linux/vtable-offset name) fn) 0))
+
+;; Fill `vt` with the fake kernel around `process`. Slots the harness never needs stay null.
+(def- fake-vtable ((vt int) (process int) (chans i64)) -> i64 !ffi
   (progn
-    (if (and (not (= s 0)) (not (= uctx 0)))
-      (progn (ffi-write-u64 s 0 (ffi-read-u64 uctx 0)) (ffi-write-u64 s 8 (ffi-read-u64 uctx 8))
-             (ffi-write-u64 s 16 (ffi-read-u64 uctx 16)) (ffi-write-u64 s 24 (ffi-read-u64 uctx 24))))
-    0))
+    (put-slot vt "slab_bytes" (ffi-callback cb-64 () -> u32))
+    (put-slot vt "slab_align" (ffi-callback cb-16 () -> u32))
+    (put-slot vt "channels_in" (ffi-callback cb-1 () -> u32))
+    (put-slot vt "channels_out" (if (fx= chans 2) (ffi-callback cb-2 () -> u32) (ffi-callback cb-1 () -> u32)))
+    (put-slot vt "max_frames" (ffi-callback cb-4096 () -> u32))
+    (put-slot vt "init" (ffi-callback cb-init ((s c-ptr) (sr u32)) -> i32))
+    (put-slot vt "prefault" (ffi-callback cb-prefault ((s c-ptr)) -> i32))
+    (put-slot vt "process" process)))
 
 ;; Run the real periodic harness over the fake kernel `kproc` with `chans` outputs and the 4-word pattern `pat`
-;; (read only by `adsp_probe_k_play`). Return its status and fill the 16-byte `out` with periods_completed (u32 at 0), max_abs_output bits (u32 at 4) and output_fnv1a (u64 at 8).
+;; (read only by `adsp_probe_k_play`). Return its status and fill the 16-byte `out` with periods_completed (u32 at 0),
+;; the peak bits (u32 at 4) and the output hash (u64 at 8).
 (def- probe-run-fake ((kproc int) (chans i64) (sr i64) (frames i64) (periods i64) (p-ns i64)
-                      (nan-at i64) (hot-period i64) (hot-ch i64) (pat (vec i64)) (out int)) -> i64 !ffi
-  (let* ((name-off (abi/size-of "adsp_kernel_ops_t"))
-         (name-cap 32)
-         (ops (c-calloc 1 (fx+ name-off name-cap)))
-         (cfg (c-calloc 1 (abi/size-of "adsp_periodic_cfg_t")))
-         (res (c-calloc 1 (abi/size-of "adsp_periodic_result_t")))
-         (uctx (c-calloc 1 32)))
-    (if (or (= kproc 0) (= ops 0) (= cfg 0) (= res 0) (= uctx 0))
-      (progn (c-free ops) (c-free cfg) (c-free res) (c-free uctx) -1)
+                      (nan-at i64) (hot-period i64) (hot-ch i64) (pat (vec i64)) (out int)) -> i64 (!io !ffi !actors !try)
+  (let* ((vt (c-calloc 1 (linux/vtable-bytes))) (uctx (c-calloc 1 32)))
+    (if (or (= kproc 0) (= vt 0) (= uctx 0))
+      (progn (c-free vt) (c-free uctx) -1)
       (progn
         (ffi-write-i32 uctx 0 nan-at) (ffi-write-i32 uctx 8 hot-period) (ffi-write-i32 uctx 12 hot-ch)
         (fill-pattern (ffi-ptr-add uctx 16) pat 0 4)
-        (ffi-write-bytes (ffi-ptr-add ops name-off) name-cap "periodic_probe_fake")
-        (ffi-write-ptr ops (abi/ops-off "name") (ffi-ptr-add ops name-off))
-        (ffi-write-ptr ops (abi/ops-off "slab_bytes") (ffi-callback cb-64 () -> u32))
-        (ffi-write-ptr ops (abi/ops-off "slab_align") (ffi-callback cb-16 () -> u32))
-        (ffi-write-ptr ops (abi/ops-off "channels_in") (ffi-callback cb-1 () -> u32))
-        (ffi-write-ptr ops (abi/ops-off "channels_out")
-                       (if (fx= chans 2) (ffi-callback cb-2 () -> u32) (ffi-callback cb-1 () -> u32)))
-        (ffi-write-ptr ops (abi/ops-off "max_frames") (ffi-callback cb-4096 () -> u32))
-        (ffi-write-ptr ops (abi/ops-off "init") (ffi-callback cb-init ((s c-ptr) (sr u32)) -> i32))
-        (ffi-write-ptr ops (abi/ops-off "prefault") (ffi-callback cb-prefault ((s c-ptr)) -> i32))
-        (ffi-write-ptr ops (abi/ops-off "process") kproc)
-        (ffi-write-ptr ops (abi/ops-off "replay_setup")
-                       (ffi-callback cb-replay-setup ((s c-ptr) (sr u32) (u c-ptr)) -> i32))
-        (ffi-write-ptr ops (abi/ops-off "user_ctx") uctx)
-        (ffi-write-i32 cfg (abi/cfg-off "sample_rate") sr)
-        (ffi-write-i32 cfg (abi/cfg-off "frames") frames)
-        (ffi-write-i32 cfg (abi/cfg-off "periods") periods)
-        (ffi-write-i32 cfg (abi/cfg-off "period_ns_override") p-ns)
-        (let ((rc (c-periodic-run ops cfg res)))
-          (ffi-write-i32 out 0 (ffi-read-i32 res (abi/res-off "periods_completed")))
-          (ffi-write-i32 out 4 (ffi-read-i32 res (abi/res-off "max_abs_output")))
-          (ffi-write-u64 out 8 (ffi-read-u64 res (abi/res-off "output_fnv1a")))
-          (c-free ops) (c-free cfg) (c-free res) (c-free uctx) rc)))))
+        (fake-vtable vt kproc chans)
+        (let ((r (periodic/run "periodic_probe_fake" vt (lambda ((s int) (_sr i64)) -> i64 (probe-setup s uctx))
+                               (periodic/make-config sr frames periods p-ns 0 (ffi-null-ptr) 0))))
+          (wr-u32 out 0 (periodic/result-periods-completed r))
+          (wr-u32 out 4 (periodic/result-peak-bits r))
+          (ffi-write-u64 out 8 (periodic/result-output-fnv1a r))
+          (c-free vt) (c-free uctx)
+          (periodic/result-status r))))))
 
-;; Fill `dst` with the exact channel-0 stimulus `0.25f * sinf(0.05f * (float)(i + 1))` of `adsp_linux_periodic_run`.
+;; Fill `dst` with the exact channel-0 stimulus `0.25f * sinf(0.05f * (float)(i + 1))` of the harness.
 (def- fill-harness-in ((dst int) (tmp int) (c05 f64) (i i64) (n i64)) -> i64 !ffi
   (if (fx>= i n) 0
     (progn
@@ -207,14 +214,13 @@
         (parity-loop (fx+ k 1) slab in-arr out-arr in0 out-a out-b cold s1)
         nil))))
 
-;; Run layout, 64-case parity of `adsp_probe_k_proc` and `adsp_probe_k_seq` with `atcb_probe_proc`, and 5 null-pointer checks.
+;; Run 64-case parity of `adsp_probe_k_proc` and `adsp_probe_k_seq` with `atcb_probe_proc`, and 5 null-pointer checks.
 (def- run-kproc-checks () -> i64 (!io !ffi)
   (let* ((slab (c-calloc 1 64)) (in-arr (c-calloc 2 8)) (out-arr (c-calloc 2 8))
          (in0 (c-calloc 64 4)) (out-a (c-calloc 1024 4)) (out-b (c-calloc 1024 4)) (cold (c-calloc 1024 4)))
     (if (or (= slab 0) (= in-arr 0) (= out-arr 0) (= in0 0) (= out-a 0) (= out-b 0) (= cold 0))
       (progn (c-free slab) (c-free in-arr) (c-free out-arr) (c-free in0) (c-free out-a) (c-free out-b) (c-free cold) 1)
-      (let* ((e15 (chk (fx= (c-layout-ok) 1) "periodic_probe_s: ABI struct-layout check"))
-             (e16 (chk (parity-loop 0 slab in-arr out-arr in0 out-a out-b cold 1337)
+      (let* ((e16 (chk (parity-loop 0 slab in-arr out-arr in0 out-a out-b cold 1337)
                        "adsp_probe_k_proc and adsp_probe_k_seq: 64-case bit-exact parity with atcb_probe_proc"))
              (_ (ffi-write-ptr in-arr 0 in0)) (_ (ffi-write-ptr out-arr 0 out-a))
              (n1 (c-k-proc (ffi-null-ptr) in-arr out-arr 8))
@@ -227,14 +233,25 @@
              (e17 (chk (and (fx= n1 -1) (fx= n2 -1) (fx= n3 -1) (fx= n4 -1) (fx= n5 -1))
                        "adsp_probe_k_proc: all 5 null-pointer guards return -1")))
         (c-free slab) (c-free in-arr) (c-free out-arr) (c-free in0) (c-free out-a) (c-free out-b) (c-free cold)
-        (fx+ e15 (fx+ e16 e17))))))
+        (fx+ e16 e17)))))
 
-;; Fold the two words at `buf` (or only the first when `n` is 1) into a carried peak and require the peak bits `want`.
+;; Fold the two words at `buf` (or only the first when `n` is 1) into a carried peak and require the peak bits `want`,
+;; from both leaves. They must also agree on the hash.
 (def- peak-is ((buf int) (mp int) (carry i64) (w0 i64) (w1 i64) (n i64) (want i64)) -> bool !ffi
-  (progn (wr-u32 buf 0 w0) (wr-u32 buf 4 w1) (wr-u32 mp 0 carry) (c-s-fnv1a 1 buf n mp) (fx= (ffi-read-u32 mp 0) want)))
+  (let* ((_ (wr-u32 buf 0 w0)) (_ (wr-u32 buf 4 w1)) (_ (wr-u32 mp 0 carry)) (h (c-s-fnv1a 1 buf n mp)) (pk (ffi-read-u32 mp 0)))
+    (wr-u32 mp 0 carry) (ffi-write-u64 buf 24 1)
+    (and (fx= pk want) (fx= (c-s-hash (ffi-ptr-add buf 24) buf n mp) 0) (fx= (ffi-read-u32 mp 0) want) (= (ffi-read-u64 buf 24) h))))
 
-;; Run the 14 unit checks on `adsp_s_sh_fnv1a_f32` peaks, NaN poisoning and guards, the `ref-fnv1a` reference hash and
-;; `adsp_s_sh_period_off` 128-bit bounds.
+;; True when the in-place hash leaf leaves the hash and peak alone and returns -1 for each null pointer and empty block.
+(def- hash-guards-p ((buf int) (mp int)) -> bool !ffi
+  (let ((h (ffi-ptr-add buf 24)) (null (ffi-null-ptr)))
+    (ffi-write-u64 buf 24 14695981039346656037) (wr-u32 mp 0 1084227584)
+    (and (fx= (c-s-hash null buf 1 mp) -1) (fx= (c-s-hash h null 1 mp) -1) (fx= (c-s-hash h buf 1 null) -1)
+         (fx= (c-s-hash h buf 0 mp) -1) (fx= (c-s-hash h buf -1 mp) -1)
+         (= (ffi-read-u64 buf 24) 14695981039346656037) (fx= (ffi-read-u32 mp 0) 1084227584))))
+
+;; Run the 15 unit checks on `adsp_s_sh_fnv1a_f32` peaks, NaN poisoning and guards, `adsp_s_periodic_hash` parity with
+;; it, the `ref-fnv1a` reference hash and `adsp_s_sh_period_off` 128-bit bounds.
 (def- run-unit-checks () -> i64 (!io !ffi)
   (let* ((buf (c-calloc 8 4)) (mp (c-calloc 1 4)) (outp (c-calloc 1 8))
          (fnv-seed 14695981039346656037)
@@ -275,6 +292,7 @@
                             (= (c-s-fnv1a fnv-seed buf 0 mp) fnv-seed) (= (c-s-fnv1a fnv-seed buf -1 mp) fnv-seed)
                             (fx= (ffi-read-u32 mp 0) f5))
                        "fnv1a: null or empty input returns the seed and keeps the peak"))
+             (e6h (chk (hash-guards-p buf mp) "adsp_s_periodic_hash: null or empty input changes nothing and returns -1"))
              (_ (ffi-write-u64 outp 0 0))
              (rc7 (c-s-period-off 48000 480 0 100 outp))
              (e7 (chk (and (fx= rc7 0) (= (ffi-read-u64 outp 0) 1000000000))
@@ -289,14 +307,14 @@
              (rc11 (c-s-period-off 1 4096 0 4503600 outp))
              (e11 (chk (fx= rc11 -1) "adsp_s_sh_period_off: just above u64 bound is rejected")))
         (c-free buf) (c-free mp) (c-free outp)
-        (fx+ (fx+ (fx+ e1 e2) (fx+ (fx+ e3 e4) (fx+ e6r (fx+ e6p e6g))))
+        (fx+ (fx+ (fx+ e1 e2) (fx+ (fx+ e3 e4) (fx+ e6r (fx+ e6p (fx+ e6g e6h)))))
              (fx+ (fx+ (fx+ e5 e6) (fx+ e7 e8)) (fx+ (fx+ e9 e10) e11)))))))
 
 ;; Run one harness case and require status 0, every period completed, and exact peak bits and hash. `hot-period` = -1
 ;; runs the one-channel kernel, active in every period; otherwise two channels are active in only one block. A NaN case
 ;; must expect the injected quiet NaN and a finite case a nonzero finite peak, so a broken reference can't agree by accident.
 (def- chk-harness ((kproc int) (frames i64) (periods i64) (nan-at i64) (hot-period i64) (hot-ch i64)
-                   (got int) (want int) (msg str)) -> i64 (!io !ffi)
+                   (got int) (want int) (msg str)) -> i64 (!io !ffi !actors !try)
   (let* ((one (fx< hot-period 0)) (chans (if one 1 2))
          (hot-k (if one -1 (fx+ (fx* hot-period 2) hot-ch)))
          (rc (probe-run-fake kproc chans 48000 frames periods 200000 nan-at hot-period hot-ch (vec 0 0 0 0) got))
@@ -311,7 +329,7 @@
 ;; Run 8 harness periods of `frames` samples repeating the 4-word pattern `pat`. Both the harness and the reference must
 ;; give the pinned peak bits `want-pk` and hash `want-h`, which a separate FNV-1a implementation computed. The pattern
 ;; avoids `sinf`, so the pins do not depend on the host math library.
-(def- chk-pattern ((kplay int) (frames i64) (pat (vec i64)) (want-pk i64) (want-h int) (got int) (msg str)) -> i64 (!io !ffi)
+(def- chk-pattern ((kplay int) (frames i64) (pat (vec i64)) (want-pk i64) (want-h int) (got int) (msg str)) -> i64 (!io !ffi !actors !try)
   (let* ((rc (probe-run-fake kplay 1 48000 frames 8 200000 -1 -1 0 pat got))
          (hot (c-calloc frames 4))
          (ref-ok (if (= hot 0) nil
@@ -325,7 +343,7 @@
 ;; Run the 13 periodic harness E2E checks: exact peak bits and chained `output_fnv1a` for finite and NaN output, odd
 ;; frame count 63, silence after an early peak or NaN across channels and periods, patterns whose largest magnitude is
 ;; negative, -Inf or beside one or two NaN words, and span overflow rejection.
-(def- run-harness-checks ((kproc int) (kseq int) (kplay int)) -> i64 (!io !ffi)
+(def- run-harness-checks ((kproc int) (kseq int) (kplay int)) -> i64 (!io !ffi !actors !try)
   (let* ((got (c-calloc 1 16)) (want (c-calloc 1 16)))
     (if (or (= got 0) (= want 0))
       (progn (c-free got) (c-free want) 1)
@@ -356,25 +374,503 @@
              (p5 (chk-pattern kplay 62 (vec 1048576000 2143289345 4290777652 3208642560) 2143289345 12580582995867508133 got
                               "harness: a block that ends on the first NaN word records that word as the peak"))
              (rc19 (probe-run-fake kproc 1 1 4096 4503600 0 -1 -1 0 (vec 0 0 0 0) got))
-             (e19 (chk (and (fx= rc19 -21) (fx= (ffi-read-u32 got 0) 0))
-                       "harness: cumulative span overflow fails closed with -21 before any sleep")))
+             (e19 (chk (and (fx= rc19 -21) (fx= (ffi-read-u32 got 0) 0) (= (ffi-read-u64 got 8) 0))
+                       "harness: cumulative span overflow fails closed with -21 and hash 0 before any sleep")))
         (c-free got) (c-free want)
         (fx+ (fx+ (fx+ e12 e13) (fx+ e14 e15)) (fx+ (fx+ (fx+ e16 e17) (fx+ e18 e19)) (fx+ (fx+ p1 p2) (fx+ p3 (fx+ p4 p5)))))))))
 
-;; Entry point resolving the Typed Alien-S probe kernels and running all 30 probe checks.
-(def main () -> i64 (!io !ffi)
+;; Faulty kernel functions for the status checks. The harness runs them on its own threads, which are Alien's, so
+;; ordinary callbacks work there too. Calls are counted in the slab from byte 32, which nothing else writes.
+(def- cb-0 () -> i64 0)
+(def- bad-align () -> i64 48)
+(def- bad-init ((s int) (sr i64)) -> i64 -1)
+(def- bad-prefault ((s int)) -> i64 -1)
+(def- bad-position ((s int) (pos int)) -> i64 -1)
+
+;; Count one more call in word `off` of the slab and return the calls before it.
+(def- count-call ((s int) (off i64)) -> i64 !ffi
+  (let ((n (ffi-read-u32 s off))) (ffi-write-i32 s off (fx+ n 1)) n))
+
+;; Fail the second `init`, which follows the warm-up.
+(def- bad-reinit ((s int) (sr i64)) -> i64 !ffi (if (fx= (count-call s 32) 0) 0 -1))
+
+;; Always fail `process`, so the warm-up fails.
+(def- bad-warm-up ((s int) (in int) (out int) (n i64)) -> i64 -2)
+
+;; Succeed once for the warm-up, then leave a loud sample behind and fail.
+(def- bad-process ((s int) (in int) (out int) (n i64)) -> i64 !ffi
+  (if (fx= (count-call s 36) 0) 0 (progn (wr-u32 (ffi-read-ptr out 0) 0 1091567616) -2)))
+
+;; Report the ring full on every other call, or a malformed event on the third.
+(def- full-push ((s int) (ev int) (n i64)) -> i64 !ffi (if (fx= (mod (count-call s 40) 2) 0) -3 0))
+(def- bad-push ((s int) (ev int) (n i64)) -> i64 !ffi (if (fx= (count-call s 40) 2) -4 0))
+
+;; In the first timed period, wait until the producer has begun as many pushes as word 48 of the slab says, so the audio
+;; thread can't end before them however slowly the producer runs. Without them, fail that block after a second or so.
+(def- held-process ((s int) (in int) (out int) (n i64)) -> i64 !ffi
+  (if (or (not (fx= (count-call s 36) 1)) (wait-count s 40 (ffi-read-u32 s 48) 10000)) 0 -2))
+
+;; Call `run-held` without holding the audio thread.
+(def- run-faulty ((name str) (fn int) (bad-setup i64) (n-ev i64)) -> periodic/Result (!io !ffi !actors !try)
+  (run-held name fn bad-setup n-ev 0))
+
+;; Run 8 periods of 64 frames of the fake kernel with slot `name` replaced by `fn`, and with a setup that fails on
+;; call `bad-setup` (0 for never). Producer events number `n-ev`, and a positive `pushes` holds the first timed period
+;; until that many pushes have begun.
+(def- run-held ((name str) (fn int) (bad-setup i64) (n-ev i64) (pushes i64)) -> periodic/Result (!io !ffi !actors !try)
+  (let* ((vt (c-calloc 1 (linux/vtable-bytes))) (evs (c-calloc 4 24)) (calls (c-calloc 1 4)))
+    (fake-vtable vt (c-dlsym (ffi-null-ptr) "adsp_probe_k_play") 1)
+    (if (fx> pushes 0) (put-slot vt "process" (ffi-callback held-process ((s c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32)))
+    (put-slot vt name fn)
+    (let ((r (periodic/run "periodic_probe_faulty" vt
+                           (lambda ((s int) (_sr i64)) -> i64
+                             (progn (wr-u32 s 48 pushes) (if (fx= (fx+ (count-call calls 0) 1) bad-setup) -1 0)))
+                           (periodic/make-config 48000 64 8 200000 0 evs n-ev))))
+      (c-free vt) (c-free evs) (c-free calls)
+      r)))
+
+;; Require status `want` from a run that never reached its timed periods.
+(def- chk-stopped ((want i64) (name str) (fn int) (bad-setup i64)) -> i64 (!io !ffi !actors !try)
+  (let ((r (run-faulty name fn bad-setup 0)))
+    (chk (and (fx= (periodic/result-status r) want) (fx= (periodic/result-periods-completed r) 0))
+         (cat "status: want " (str want) " from " name ", got " (str (periodic/result-status r))))))
+
+;; Run the 14 status checks: each failure before the threads start has its own status, and a failing position,
+;; producer or callback leaves every period complete. A full ring is retried, and a failed block is silenced.
+(def- run-status-checks () -> i64 (!io !ffi !actors !try)
+  (let* ((init (ffi-callback bad-init ((s c-ptr) (sr u32)) -> i32))
+         (e1 (chk-stopped -1 "process" (ffi-null-ptr) 0))
+         (e2 (chk-stopped -3 "max_frames" (ffi-callback cb-16 () -> u32) 0))
+         (e3 (chk-stopped -4 "slab_bytes" (ffi-callback cb-0 () -> u32) 0))
+         (e4 (chk-stopped -4 "slab_align" (ffi-callback bad-align () -> u32) 0))
+         (e5 (chk-stopped -6 "init" init 0))
+         (e6 (chk-stopped -7 "position" (ffi-null-ptr) 1))
+         (e7 (chk-stopped -8 "process" (ffi-callback bad-warm-up ((s c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32) 0))
+         (e8 (chk-stopped -9 "init" (ffi-callback bad-reinit ((s c-ptr) (sr u32)) -> i32) 0))
+         (e9 (chk-stopped -10 "position" (ffi-null-ptr) 2))
+         (e10 (chk-stopped -13 "prefault" (ffi-callback bad-prefault ((s c-ptr)) -> i32) 0))
+         (r11 (run-faulty "position" (ffi-callback bad-position ((s c-ptr) (p c-ptr)) -> i32) 0 0))
+         (e11 (chk (and (fx= (periodic/result-status r11) -15) (fx= (periodic/result-periods-completed r11) 8))
+                   "status: a kernel that cannot report its position gives -15"))
+         (r12 (run-held "ring_push_n" (ffi-callback bad-push ((s c-ptr) (e c-ptr) (n u32)) -> i32) 0 4 3))
+         (e12 (chk (and (fx= (periodic/result-status r12) -16) (fx= (periodic/result-producer-pushed r12) 2)
+                        (fx= (periodic/result-producer-errors r12) 1) (fx= (periodic/result-periods-completed r12) 8))
+                   "status: a rejected event stops the producer after 2 pushes and gives -16"))
+         (r13 (run-held "ring_push_n" (ffi-callback full-push ((s c-ptr) (e c-ptr) (n u32)) -> i32) 0 2 4))
+         (e13 (chk (and (fx= (periodic/result-status r13) 0) (fx= (periodic/result-producer-pushed r13) 2)
+                        (fx= (periodic/result-producer-full r13) 2) (fx= (periodic/result-producer-errors r13) 0))
+                   "status: a full ring is retried until both events land"))
+         (r14 (run-faulty "process" (ffi-callback bad-process ((s c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32) 0 0))
+         (e14 (chk (and (fx= (periodic/result-status r14) -17) (fx= (periodic/result-callback-errors r14) 8)
+                        (fx= (periodic/result-peak-bits r14) 0) (= (periodic/result-output-fnv1a r14) (ref-hash (ffi-null-ptr) 64 8 8)))
+                   "status: a failed block is counted and silenced before it is hashed")))
+    (fx+ (fx+ (fx+ e1 e2) (fx+ e3 (fx+ e4 e5))) (fx+ (fx+ (fx+ e6 e7) (fx+ e8 (fx+ e9 e10))) (fx+ (fx+ e11 e12) (fx+ e13 e14))))))
+
+(def- cb-2g () -> i64 2147483648)
+(def- cb-134m () -> i64 134217728)
+(def- cb-268m () -> i64 268435455)
+
+;; Require status `want` and no completed period from the fake kernel with a zero slab, which itself would give -4. So
+;; -2 shows that the configuration was turned down before the harness got as far as sizing an allocation.
+(def- chk-config ((want i64) (msg str) (cfg periodic/Config)) -> i64 (!io !ffi !actors !try)
+  (let ((vt (c-calloc 1 (linux/vtable-bytes))))
+    (fake-vtable vt (c-dlsym (ffi-null-ptr) "adsp_probe_k_play") 1)
+    (put-slot vt "slab_bytes" (ffi-callback cb-0 () -> u32))
+    (let ((r (periodic/run "periodic_probe_config" vt (lambda ((_s int) (_sr i64)) -> i64 0) cfg)))
+      (c-free vt)
+      (chk (and (fx= (periodic/result-status r) want) (fx= (periodic/result-periods-completed r) 0))
+           (cat "config: want " (str want) " for " msg ", got " (str (periodic/result-status r)))))))
+
+;; Try -1 and 2^32 in every number that C holds in a `uint32_t`, then the priority just outside `int32_t`. The largest
+;; values C can hold pass this step and reach the zero slab, so the bounds aren't too tight.
+(def- run-config-checks () -> i64 (!io !ffi !actors !try)
+  (let* ((n (ffi-null-ptr)) (big 4294967296) (top 4294967295)
+         (e1 (chk-config -2 "sample rate -1" (periodic/make-config -1 64 8 200000 0 n 0)))
+         (e2 (chk-config -2 "sample rate 2^32" (periodic/make-config big 64 8 200000 0 n 0)))
+         (e3 (chk-config -2 "frames -1" (periodic/make-config 48000 -1 8 200000 0 n 0)))
+         (e4 (chk-config -2 "frames 2^32" (periodic/make-config 48000 big 8 200000 0 n 0)))
+         (e5 (chk-config -2 "periods -1" (periodic/make-config 48000 64 -1 200000 0 n 0)))
+         (e6 (chk-config -2 "periods 2^32" (periodic/make-config 48000 64 big 200000 0 n 0)))
+         (e7 (chk-config -2 "period_ns -1" (periodic/make-config 48000 64 8 -1 0 n 0)))
+         (e8 (chk-config -2 "period_ns 2^32" (periodic/make-config 48000 64 8 big 0 n 0)))
+         (e9 (chk-config -2 "event count -1" (periodic/make-config 48000 64 8 200000 0 n -1)))
+         (e10 (chk-config -2 "event count 2^32" (periodic/make-config 48000 64 8 200000 0 n big)))
+         (e11 (chk-config -2 "priority 2^31" (periodic/make-config 48000 64 8 200000 2147483648 n 0)))
+         (e12 (chk-config -2 "priority -2^31-1" (periodic/make-config 48000 64 8 200000 -2147483649 n 0)))
+         (e13 (chk-config -4 "the largest uint32 values" (periodic/make-config top 4096 top top 0 n top))))
+    (fx+ (fx+ (fx+ e1 e2) (fx+ e3 (fx+ e4 e5))) (fx+ (fx+ (fx+ e6 e7) (fx+ e8 (fx+ e9 e10))) (fx+ e11 (fx+ e12 e13))))))
+
+;; Run `periods` periods of `frames` frames of the fake kernel with `process` replaced and `ci` input channels.
+(def- run-inputs ((process int) (ci int) (frames i64) (periods i64)) -> periodic/Result (!io !ffi !actors !try)
+  (let ((vt (c-calloc 1 (linux/vtable-bytes))))
+    (fake-vtable vt process 1)
+    (put-slot vt "channels_in" ci)
+    (put-slot vt "max_frames" (ffi-callback cb-2g () -> u32))
+    (let ((r (periodic/run "periodic_probe_inputs" vt (lambda ((_s int) (_sr i64)) -> i64 0)
+                           (periodic/make-config 48000 frames periods 200000 0 (ffi-null-ptr) 0))))
+      (c-free vt)
+      r)))
+
+;; Accept a block only when the two pointer lists are separate, `in[0]` is null and `out[0]` isn't.
+(def- no-input-process ((s int) (in int) (out int) (n i64)) -> i64 !ffi
+  (if (or (= in 0) (= out 0) (= in out) (not (= (ffi-read-ptr in 0) 0)) (= (ffi-read-ptr out 0) 0)) -2 0))
+
+;; True when `in[c][i]` is exactly `0.25f * sinf(x)`, where `x` has the bits `arg`.
+(def- stimulus-at-p ((in int) (c i64) (i i64) (arg i64)) -> bool !ffi
+  (fx= (ffi-read-u32 (ffi-read-ptr in (fx* c 8)) (fx* i 4)) (f64->f32-bits (f64* 0.25 (c-sinf (f32-bits->f64 arg))))))
+
+;; Accept a block only when both input channels match C at frames where `(float)(i + 1)` isn't exact. The `sinf`
+;; arguments are the bits that GCC gives `0.05f * (float)(i + 1u) * (float)(c + 1u)`. Skipping that first rounding
+;; gives another argument in each of these rows.
+(def- far-input-process ((s int) (in int) (out int) (n i64)) -> i64 !ffi
+  (if (and (stimulus-at-p in 0 16777216 1229769933) (stimulus-at-p in 1 16777216 1238158541)
+           (stimulus-at-p in 0 16777218 1229769936) (stimulus-at-p in 1 16777218 1238158544)
+           (stimulus-at-p in 0 16777220 1229769936) (stimulus-at-p in 1 16777220 1238158544)
+           (stimulus-at-p in 0 16777226 1229769943) (stimulus-at-p in 1 16777226 1238158551))
+    0
+    -2))
+
+;; Run the 5 checks on the channel block: sizes past a fixnum, the pointer lists of a kernel without inputs, and the
+;; stimulus past 2^24 frames.
+(def- run-channel-checks () -> i64 (!io !ffi !actors !try)
+  (let* ((kplay (c-dlsym (ffi-null-ptr) "adsp_probe_k_play")) (huge (ffi-callback cb-134m () -> u32))
+         (r1 (run-inputs kplay huge 2147483648 1))
+         (e1 (chk (fx= (periodic/result-status r1) -5) (cat "channels: 2^27 inputs of 2^31 frames want -5, got " (str (periodic/result-status r1)))))
+         (r2 (run-inputs kplay (ffi-callback cb-268m () -> u32) 2147483648 1))
+         (e2 (chk (fx= (periodic/result-status r2) -5) "channels: 2^28 buffers of 2^31 frames, whose total wraps a fixnum to 0, give -5"))
+         (r3 (run-inputs (ffi-callback no-input-process ((s c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32)
+                         (ffi-callback cb-0 () -> u32) 64 8))
+         (e3 (chk (and (fx= (periodic/result-status r3) 0) (fx= (periodic/result-periods-completed r3) 8))
+                  "channels: a kernel without inputs gets its own input list with in[0] null"))
+         (r4 (run-inputs (ffi-callback no-input-process ((s c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32)
+                         (ffi-callback cb-1 () -> u32) 64 8))
+         (e4 (chk (fx= (periodic/result-status r4) -8) "channels: the no-input check rejects a kernel that has an input"))
+         (r5 (run-inputs (ffi-callback far-input-process ((s c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32)
+                         (ffi-callback cb-2 () -> u32) 16777232 1))
+         (e5 (chk (and (fx= (periodic/result-status r5) 0) (fx= (periodic/result-periods-completed r5) 1))
+                  "channels: the stimulus past frame 16777216 matches C's float arithmetic")))
+    (fx+ (fx+ e1 e2) (fx+ e3 (fx+ e4 e5)))))
+
+;; Events for the pushes below carry the address of a log in `value`. It holds the pushes begun (u32 at 0), the pushes
+;; finished (u32 at 4), and from byte 8 a copy of each of the first 4 events. The log outlives the run, unlike the slab.
+(def- log-bytes () -> i64 104)
+
+;; Copy the event into the log, and leave its `when` in the slab for `stamp-process`, which the count at byte 40 allows.
+(def- stamp-push ((s int) (ev int) (n i64)) -> i64 !ffi
+  (let* ((lg (ffi-read-ptr ev 16)) (k (ffi-read-u32 lg 0)))
+    (ffi-copy-at lg (fx+ 8 (fx* k 24)) ev 0 24)
+    (wr-u32 s (fx+ 44 (fx* k 4)) (ffi-read-u32 ev 8))
+    (ffi-atomic-store-rel-u32! lg 0 (fx+ k 1))
+    (ffi-atomic-store-rel-u32! s 40 (fx+ k 1))
+    0))
+
+;; Report frame 1000 as the kernel's position.
+(def- at-1000 ((s int) (pos int)) -> i64 !ffi (progn (ffi-write-i32 pos 0 1000) 0))
+
+;; Yield until the counter at `p` + `off` reaches `want`. Returns nil after a second or so without it.
+(def- wait-count ((p int) (off i64) (want i64) (tries i64)) -> bool !ffi
+  (cond ((fx>= (ffi-atomic-load-acq-u32 p off) want) t)
+        ((fx= tries 0) nil)
+        (t (progn (c-usleep 100) (wait-count p off want (fx- tries 1))))))
+
+;; After the warm-up, wait for both events and play their `when` words as the first two output samples.
+(def- stamp-process ((s int) (in int) (out int) (n i64)) -> i64 !ffi
+  (cond ((fx= (count-call s 36) 0) 0)
+        ((not (wait-count s 40 2 10000)) -2)
+        (t (progn (ffi-copy-at (ffi-read-ptr out 0) 0 s 44 8) 0))))
+
+;; Write event `i` with the given `when` and `group` for the log at `lg`.
+(def- put-event ((evs int) (i i64) (when i64) (group i64) (lg int)) -> i64 !ffi
+  (let ((ev (ffi-ptr-add evs (fx* i 24))))
+    (wr-u32 ev 0 1) (wr-u32 ev 4 7) (wr-u32 ev 8 when) (wr-u32 ev 12 group) (ffi-write-ptr ev 16 lg)
+    0))
+
+;; Send one stamped event and one for the harness to stamp. The stamped one has group 0 and the other a nonzero group,
+;; so a harness that read or wrote the stamp in the wrong field changes one of them. Every byte of both must reach the
+;; push, and the audio thread must see the two stamps.
+(def- run-stamp-checks () -> i64 (!io !ffi !actors !try)
+  (let* ((vt (c-calloc 1 (linux/vtable-bytes))) (evs (c-calloc 2 24)) (lg (c-calloc 1 (log-bytes))) (want (c-calloc 64 4)))
+    (fake-vtable vt (ffi-callback stamp-process ((s c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32) 1)
+    (put-slot vt "position" (ffi-callback at-1000 ((s c-ptr) (p c-ptr)) -> i32))
+    (put-slot vt "ring_push_n" (ffi-callback stamp-push ((s c-ptr) (e c-ptr) (n u32)) -> i32))
+    (put-event evs 0 74565 0 lg) (put-event evs 1 0 9 lg)
+    (let* ((r (periodic/run "periodic_probe_stamp" vt (lambda ((_s int) (_sr i64)) -> i64 0)
+                            (periodic/make-config 48000 64 8 200000 0 evs 2)))
+           (_ (put-event evs 1 1064 9 lg)) (_ (wr-u32 want 0 74565)) (_ (wr-u32 want 4 1064))
+           (e1 (chk (and (fx= (periodic/result-status r) 0) (fx= (periodic/result-producer-pushed r) 2)
+                         (u32-eq-loop (ffi-ptr-add lg 8) evs 0 12))
+                    "events: the push sees a custom `when` unchanged, and `when` 0 as one block past the position"))
+           (e2 (chk (and (fx= (periodic/result-peak-bits r) 74565) (= (periodic/result-output-fnv1a r) (ref-hash want 64 -1 8)))
+                    "events: the audio callback sees both `when` stamps exactly")))
+      (c-free vt) (c-free evs) (c-free lg) (c-free want)
+      (fx+ e1 e2))))
+
+;; Leave a termination notice for each of the first 600 thread ids, and some malformed ones, in this thread's mailbox.
+(def- fake-downs ((i i64)) -> i64 (!actors !net)
+  (if (fx> i 600)
+    0
+    (progn (send (self) (list 'down (make-pid 0 i) (if (fx= (fxand i 1) 0) 'normal 'error))) (fake-downs (fx+ i 1)))))
+
+;; Take every queued message and count them.
+(def- drain-mailbox ((n i64)) -> i64 !actors
+  (if (null (recv-timeout 0)) n (drain-mailbox (fx+ n 1))))
+
+;; Run with a mailbox full of forged `down` notices, which cover the ids the next threads get. The run must still
+;; complete with the exact output, and must leave the 603 messages where they were.
+(def- run-mailbox-checks ((kproc int)) -> i64 (!io !ffi !actors !net !try)
+  (let* ((got (c-calloc 1 16)) (want (c-calloc 1 16))
+         (_ (drain-mailbox 0))
+         (_ (send (self) 'down)) (_ (send (self) (list 'down (self) 'error))) (_ (send (self) (list 'down 'nobody 'normal)))
+         (_ (fake-downs 1))
+         (e1 (chk-harness kproc 64 8 -1 -1 0 got want "mailbox: forged down notices don't end a run early"))
+         (r (run-faulty "ring_push_n" (ffi-callback full-push ((s c-ptr) (e c-ptr) (n u32)) -> i32) 0 2))
+         (e2 (chk (and (fx= (periodic/result-status r) 0) (fx= (periodic/result-periods-completed r) 8)
+                       (fx= (periodic/result-producer-errors r) 0))
+                  "mailbox: forged down notices don't end a run with a producer early"))
+         (left (drain-mailbox 0))
+         (e3 (chk (fx= left 603) (cat "mailbox: want the caller's 603 messages left alone, got " (str left)))))
+    (c-free got) (c-free want)
+    (fx+ e1 (fx+ e2 e3))))
+
+;; Run 500 periods and return how many minor page faults the audio thread took in them.
+(def- faults-in-500 ((vt int)) -> i64 (!io !ffi !actors !try)
+  (let ((r (periodic/run "periodic_probe_faults" vt (lambda ((_s int) (_sr i64)) -> i64 0)
+                         (periodic/make-config 48000 128 500 200000 0 (ffi-null-ptr) 0))))
+    (if (and (fx= (periodic/result-status r) 0) (fx= (periodic/result-periods-completed r) 500) (fx= (periodic/result-rt-majflt r) 0))
+      (periodic/result-rt-minflt r)
+      -1)))
+
+;; Require 500 periods in which the audio thread neither calls the allocator nor takes a byte from its Alien heap. This
+;; has no second try, and counts wrapped allocator calls and Alien heap bytes, however few, while a small allocation
+;; rarely takes a page fault. It doesn't see a direct `mmap`.
+(def- chk-window ((vt int)) -> i64 (!io !ffi !actors !try)
+  (c-fault 0 0 (ffi-null-ptr))
+  (let* ((n (faults-in-500 vt)) (windows (c-count 8)) (calls (c-count 9)) (bytes (c-count 10)))
+    (if (and (fx>= n 0) (fx= windows 1) (fx= calls 0) (fx= bytes 0))
+      (progn (print "[OK] periodic_probe: 500 periods made 0 wrapped allocator calls and took 0 Alien heap bytes") 0)
+      (chk nil (cat "window: want 0 wrapped allocator calls and 0 Alien heap bytes in 1 run of 500 periods, got " (str calls)
+                    " calls and " (str bytes) " bytes in " (str windows))))))
+
+;; Require one of 10 tries at 500 periods without a page fault. A loop that allocates much faults in every try, while the
+;; kernel may move a page under any single one.
+(def- chk-faults ((vt int) (tries i64)) -> i64 (!io !ffi !actors !try)
+  (let ((n (faults-in-500 vt)))
+    (cond ((fx= n 0) (progn (print "[OK] periodic_probe: 500 periods took 0 minor and 0 major page faults") 0))
+          ((fx> tries 1) (chk-faults vt (fx- tries 1)))
+          (t (chk nil (cat "faults: want 0 minor page faults in 500 periods, got " (str n)))))))
+
+;; Set up the fake kernel for `chk-window` and `chk-faults`.
+(def- run-fault-checks ((kplay int)) -> i64 (!io !ffi !actors !try)
+  (let ((vt (c-calloc 1 (linux/vtable-bytes))))
+    (fake-vtable vt kplay 1)
+    (let ((e (fx+ (chk-window vt) (chk-faults vt 10)))) (c-free vt) e)))
+
+;; Count a push in the event's log when it begins and when it ends. In between, wait up to a fifth of a second for the run
+;; to return, which the log's word at 8 says, and note in the word at 12 when it did. A run may only return after its
+;; pushes, so a correct one takes that long.
+(def- slow-push ((s int) (ev int) (n i64)) -> i64 !ffi
+  (let ((lg (ffi-read-ptr ev 16)))
+    (ffi-atomic-xadd-u32! lg 0 1)
+    (if (wait-count lg 8 1 2000) (ffi-atomic-store-rel-u32! lg 12 1))
+    (ffi-atomic-xadd-u32! lg 4 1)
+    0))
+
+;; Refuse thread start `nth` of a run with `n-ev` producer events and require status `want`. The audio thread is
+;; refused only once a push has begun, so a run that didn't stop and wait for the producer returns in the middle of it.
+;; No push may begin after the return either. `pushes` says whether any may have happened at all. The fault unit keeps
+;; whatever the run frees, so a producer that a faulty run left behind still has its state until the sleep is over. The
+;; refusal waits a second or two for that push and then goes ahead, and a push that never came is a failure of its own.
+(def- chk-refused ((nth i64) (n-ev i64) (want i64) (pushes bool) (msg str)) -> i64 (!io !ffi !actors !try)
+  (let* ((vt (c-calloc 1 (linux/vtable-bytes))) (evs (c-calloc 4 24)) (lg (c-calloc 1 (log-bytes))))
+    (fake-vtable vt (c-dlsym (ffi-null-ptr) "adsp_probe_k_play") 1)
+    (put-slot vt "ring_push_n" (ffi-callback slow-push ((s c-ptr) (e c-ptr) (n u32)) -> i32))
+    (put-event evs 0 5 0 lg) (put-event evs 1 5 0 lg) (put-event evs 2 5 0 lg) (put-event evs 3 5 0 lg)
+    (c-fault 1 nth (if pushes lg (ffi-null-ptr)))
+    (let* ((r (periodic/run "periodic_probe_refused" vt (lambda ((_s int) (_sr i64)) -> i64 0)
+                            (periodic/make-config 48000 64 8 200000 0 evs n-ev)))
+           (begun (ffi-atomic-load-acq-u32 lg 0)) (ended (ffi-atomic-load-acq-u32 lg 4))
+           (_ (ffi-atomic-store-rel-u32! lg 8 1))
+           (_ (c-usleep 50000))
+           (missing (c-count 11))
+           (_ (c-fault 0 0 (ffi-null-ptr)))
+           (e0 (chk (fx= missing 0) (cat "threads: the producer began no push before the refusal, " msg)))
+           (e (chk (and (fx= (periodic/result-status r) want) (fx= (periodic/result-periods-completed r) 0)
+                        (fx= (ffi-atomic-load-acq-u32 lg 12) 0)
+                        (if pushes (fx> begun 0) (fx= begun 0)) (fx= begun ended) (fx= (ffi-atomic-load-acq-u32 lg 0) begun))
+                   (cat "threads: " msg ", got status " (str (periodic/result-status r)) " with " (str begun) " pushes begun, "
+                        (str ended) " ended and " (str (ffi-atomic-load-acq-u32 lg 0)) " begun later"))))
+      (c-free vt) (c-free evs)
+      (fx+ e0 e))))
+
+;; Run the 4 thread start checks. The last one shows that a refused thread leaves the next run unharmed.
+(def- run-thread-checks ((kproc int)) -> i64 (!io !ffi !actors !try)
+  (let* ((e1 (chk-refused 1 4 -11 nil "want -11 and no push when the producer can't start"))
+         (e2 (chk-refused 2 4 -12 t "want -12 with the producer stopped when the audio thread can't start"))
+         (e3 (chk-refused 1 0 -12 nil "want -12 when there is no producer and the audio thread can't start"))
+         (got (c-calloc 1 16)) (want (c-calloc 1 16))
+         (e4 (chk-harness kproc 64 8 -1 -1 0 got want "threads: a run after refused threads passes")))
+    (c-free got) (c-free want)
+    (fx+ (fx+ e1 e2) (fx+ e3 e4))))
+
+;; Plant fault `kind` for call `nth` and run under it.
+(def- run-planted ((kind i64) (nth i64)) -> periodic/Result (!io !ffi !actors !try)
+  (c-fault kind nth (ffi-null-ptr))
+  (run-faulted kind))
+
+;; Run 8 periods with 2 producer events, each of which first meets a full ring, under fault `kind`. The audio thread
+;; waits for all 4 pushes, except under fault 4, whose failed wait stops the producer at once.
+(def- run-faulted ((kind i64)) -> periodic/Result (!io !ffi !actors !try)
+  (run-held "ring_push_n" (ffi-callback full-push ((s c-ptr) (e c-ptr) (n u32)) -> i32) 0 2 (if (fx= kind 4) 0 4)))
+
+;; True when no semaphore is left and none was used before its `sem_init` or after its `sem_destroy`.
+(def- sems-ok () -> bool !ffi (and (fx= (c-count 1) 0) (fx= (c-count 2) 0)))
+
+;; Refuse `sem_init` number `nth`. That must give -18 with no thread started and nothing left allocated.
+(def- chk-sem-init ((nth i64)) -> i64 (!io !ffi !actors !try)
+  (let ((r (run-planted 2 nth)))
+    (chk (and (fx= (periodic/result-status r) -18) (fx= (periodic/result-periods-completed r) 0) (fx= (c-count 0) 0) (sems-ok)
+              (fx= (c-count 3) 0) (fx> (c-count 6) 0))
+         (cat "semaphores: want -18 and nothing left when sem_init " (str nth) " fails, got status "
+              (str (periodic/result-status r)) ", " (str (c-count 0)) " threads, " (str (c-count 1)) " semaphores, "
+              (str (c-count 2)) " stray uses and " (str (c-count 3)) " blocks"))))
+
+;; Interrupt the waiting thread each time a held post asks for it, until both posts are through or several seconds pass.
+(def- interrupt-waits ((tries i64)) -> i64 !ffi
+  (let ((th (c-target)))
+    (if (or (fx= th -1) (fx= tries 0))
+      0
+      (progn (if (fx> th 0) (c-pthread-kill th 10)) (c-usleep 1000) (interrupt-waits (fx- tries 1))))))
+
+;; Run `interrupt-waits`, then set the word at `ended`. No signal is sent after that.
+(def- interrupter ((ended int)) -> i64 !ffi
+  (progn (interrupt-waits 5000) (ffi-atomic-store-rel-u32! ended 0 1) 0))
+
+;; Interrupt both waits while the thread that is waited for has set its done flag but not posted yet. The run must wait
+;; on, so nothing is freed while a post is held. Wait for the interrupting thread to end before going on, or a late signal
+;; could reach the next check. If it is still running after 10 seconds or more, that is a failure, and it keeps its word.
+(def- chk-interrupted () -> i64 (!io !ffi !actors !try)
+  (let* ((_ (c-signal 10 (c-dlsym (ffi-null-ptr) "adsp_lrt_signal")))
+         (_ (c-siginterrupt 10 1))
+         (ended (c-calloc 1 4))
+         (_ (c-fault 3 0 (ffi-null-ptr)))
+         (_ (spawn interrupter (list ended)))
+         (r (run-faulted 3))
+         (eintrs (c-count 4))
+         (early (c-count 5))
+         (quiet (wait-count ended 0 1 100000))
+         (e (chk (and quiet (fx= (periodic/result-status r) 0) (fx= (periodic/result-periods-completed r) 8) (fx= (periodic/result-producer-pushed r) 2)
+                       (fx>= eintrs 6) (fx= early 0) (fx> (c-count 6) 0) (fx= (c-count 7) 2) (sems-ok))
+                  (cat "semaphores: want 6 interrupted waits and nothing freed before the posts, got status " (str (periodic/result-status r))
+                       ", " (str eintrs) " interrupted waits, " (str early) " early frees and " (str (c-count 2)) " stray uses"
+                       (if quiet "" ", with the interrupting thread still running")))))
+    (if quiet (c-free ended))
+    e))
+
+;; Set this thread's cancel state, 0 for enabled and 1 for disabled, and return the old one.
+(def- set-cancel ((state i64)) -> i64 !ffi
+  (let ((old (c-calloc 1 4)))
+    (c-setcancel state old)
+    (let ((was (ffi-read-i32 old 0))) (c-free old) was)))
+
+;; Fail every wait. The run must raise an error with the cancel state restored and free nothing, since both threads still
+;; use it all. Wait for their posts before going on.
+(def- chk-wait-error () -> i64 (!io !ffi !actors !try)
+  (let* ((r (xa-try (lambda () -> i64 (periodic/result-status (run-planted 4 0))))) (freed (c-count 6))
+         (_ (wait-posts 2 10000)) (late (c-count 6)) (state (set-cancel 0)))
+    (chk (and (equal (at r 0) 'err) (fx= freed 0) (fx= late 0) (fx= (c-count 7) 2) (fx= state 0))
+         (cat "semaphores: want an error and nothing freed when sem_wait fails, got " (str r) " and " (str freed) " frees"))))
+
+;; Wait until `n` posts have happened, or a second or so.
+(def- wait-posts ((n i64) (tries i64)) -> i64 !ffi
+  (if (or (fx>= (c-count 7) n) (fx= tries 0)) (c-usleep 10000) (progn (c-usleep 100) (wait-posts n (fx- tries 1)))))
+
+;; Run the 5 semaphore checks. The last one shows that an ordinary run gives back both semaphores and all memory.
+(def- run-semaphore-checks () -> i64 (!io !ffi !actors !try)
+  (let* ((e1 (chk-sem-init 1)) (e2 (chk-sem-init 2)) (e3 (chk-interrupted)) (e4 (chk-wait-error))
+         (r (run-planted 0 0))
+         (e5 (chk (and (fx= (periodic/result-status r) 0) (fx= (c-count 0) 2) (fx= (c-count 7) 2) (sems-ok) (fx= (c-count 3) 0))
+                  (cat "semaphores: want both destroyed and no memory left after a run, got status " (str (periodic/result-status r)) ", "
+                       (str (c-count 1)) " semaphores, " (str (c-count 2)) " stray uses and " (str (c-count 3)) " blocks"))))
+    (fx+ (fx+ e1 e2) (fx+ e3 (fx+ e4 e5)))))
+
+;; The log of the cancelled run below: the pushes begun (u32 at 0), a nonzero word once the cancel request is out (u32 at 4),
+;; then the caller's thread, its status, its cancel state after the run (i32), and 1 when it got that far, 8 bytes each.
+(def- cancel-log-words () -> i64 5)
+
+;; Count the push in that log and find the ring full, always.
+(def- busy-push ((s int) (ev int) (n i64)) -> i64 !ffi (progn (ffi-atomic-xadd-u32! (ffi-read-ptr s 48) 0 1) -3))
+
+;; Hold the first timed period until the cancel request is out, so the caller is waiting when it arrives.
+(def- cancel-process ((s int) (in int) (out int) (n i64)) -> i64 !ffi
+  (if (or (not (fx= (count-call s 36) 1)) (wait-count (ffi-read-ptr s 48) 4 1 10000)) 0 -2))
+
+;; Run the harness on a thread of its own, with a producer that finds the ring full until it is told to stop. No call
+;; between the end of the run and `c-setcancel` is a cancellation point, so the pending request can't strike first.
+(def- cancelled-caller ((vt int) (evs int) (lg int)) -> i64 (!io !ffi !actors !try)
+  (ffi-atomic-store-rel-i64! lg 8 (c-pthread-self))
+  (let ((r (periodic/run "periodic_probe_cancel" vt (lambda ((s int) (_sr i64)) -> i64 (progn (ffi-write-ptr s 48 lg) 0))
+                         (periodic/make-config 48000 64 8 200000 0 evs 1))))
+    (c-setcancel 1 (ffi-ptr-add lg 24))
+    (ffi-write-i64 lg 16 (periodic/result-status r))
+    (ffi-atomic-store-rel-i64! lg 32 1)
+    0))
+
+;; Yield until count `i` of the fault unit reaches `want`, for a second or so.
+(def- wait-fault-count ((i i64) (want i64) (tries i64)) -> bool !ffi
+  (cond ((fx>= (c-count i) want) t) ((fx= tries 0) nil) (t (progn (c-usleep 100) (wait-fault-count i want (fx- tries 1))))))
+
+;; Cancel the thread that waits in `run`. The run must still stop both threads, so each has posted and no push begins
+;; afterwards, and then return with the cancel state the caller had, which is 0 for enabled. The memory stays allocated,
+;; since a producer that a faulty run left behind still uses it.
+(def- chk-cancelled () -> i64 (!io !ffi !actors !try)
+  (let* ((vt (c-calloc 1 (linux/vtable-bytes))) (evs (c-calloc 1 24)) (lg (c-calloc (cancel-log-words) 8)))
+    (fake-vtable vt (ffi-callback cancel-process ((s c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32) 1)
+    (put-slot vt "ring_push_n" (ffi-callback busy-push ((s c-ptr) (e c-ptr) (n u32)) -> i32))
+    (c-fault 0 0 (ffi-null-ptr))
+    (spawn cancelled-caller (list vt evs lg))
+    (let* ((waiting (and (wait-fault-count 12 1 20000) (wait-count lg 0 1 20000)))
+           (_ (c-usleep 20000))
+           (sent (c-pthread-cancel (ffi-atomic-load-acq-i64 lg 8)))
+           (_ (ffi-atomic-store-rel-u32! lg 4 1))
+           (back (wait-count lg 32 1 20000)) (posts (c-count 7)) (pushes (ffi-atomic-load-acq-u32 lg 0))
+           (_ (c-usleep 20000)) (later (fx- (ffi-atomic-load-acq-u32 lg 0) pushes)))
+      (chk (and waiting (= sent 0) back (fx= (ffi-read-i64 lg 16) 0) (fx= (ffi-read-i32 lg 24) 0) (fx= posts 2) (fx= later 0) (sems-ok))
+           (cat "cancel: want both threads stopped before the caller is cancelled, and its cancel state back, got "
+                (if back (cat "status " (str (ffi-read-i64 lg 16)) " and state " (str (ffi-read-i32 lg 24))) "no return") ", "
+                (str posts) " threads ended and " (str later) " pushes begun later")))))
+
+;; Run the 2 cancellation checks. The second shows that a caller which had turned cancellation off keeps it off.
+(def- run-cancel-checks () -> i64 (!io !ffi !actors !try)
+  (let* ((e1 (chk-cancelled)) (_ (set-cancel 1)) (r (run-planted 0 0)) (was (set-cancel 0))
+         (e2 (chk (and (fx= (periodic/result-status r) 0) (fx= was 1))
+                  (cat "cancel: want cancellation still off after the run of a caller that had turned it off, got state " (str was)))))
+    (fx+ e1 e2)))
+
+;; Entry point resolving the Typed Alien-S probe kernels and running all 80 probe checks.
+(def main () -> i64 (!io !ffi !actors !net !try)
   (let* ((kproc (c-dlsym (ffi-null-ptr) "adsp_probe_k_proc"))
          (kseq (c-dlsym (ffi-null-ptr) "adsp_probe_k_seq"))
          (kplay (c-dlsym (ffi-null-ptr) "adsp_probe_k_play"))
          (e0 (chk (not (or (= kproc 0) (= kseq 0) (= kplay 0)))
                   "dlsym could not resolve adsp_probe_k_proc, adsp_probe_k_seq or adsp_probe_k_play"))
-         (f-unit (if (fx= e0 0) (run-unit-checks) 1))
-         (f-harn (if (fx= e0 0) (run-harness-checks kproc kseq kplay) 1))
+         (ok (fx= e0 0))
+         (f-unit (if ok (run-unit-checks) 1))
+         (f-harn (if ok (run-harness-checks kproc kseq kplay) 1))
          (f-kp (run-kproc-checks))
-         (fails (fx+ e0 (fx+ (fx+ f-unit f-harn) f-kp))))
+         (f-st (if ok (run-status-checks) 1))
+         (f-cfg (run-config-checks))
+         (f-ch (run-channel-checks))
+         (f-ev (run-stamp-checks))
+         (f-mb (if ok (run-mailbox-checks kproc) 1))
+         (f-pf (if ok (run-fault-checks kplay) 1))
+         (f-th (if ok (run-thread-checks kproc) 1))
+         (f-sem (if ok (fx+ (run-semaphore-checks) (run-cancel-checks)) 1))
+         (fails (fx+ (fx+ (fx+ e0 f-st) (fx+ (fx+ f-unit f-harn) f-kp)) (fx+ (fx+ f-cfg f-ch) (fx+ (fx+ f-ev f-mb) (fx+ f-pf (fx+ f-th f-sem)))))))
     (if (fx= fails 0)
       (progn
-        (print "[OK] periodic_probe: all 27 NaN, exact-peak, output_fnv1a, and span-overflow checks passed")
-        (print "[OK] periodic_probe: layout + 64-case k_proc and k_seq parity + 5 null-guard checks passed")
+        (print "[OK] periodic_probe: all 28 NaN, exact-peak, output_fnv1a, and span-overflow checks passed")
+        (print "[OK] periodic_probe: 14 harness status, producer retry and silencing checks passed")
+        (print "[OK] periodic_probe: 64-case k_proc and k_seq parity + 5 null-guard checks passed")
+        (print "[OK] periodic_probe: 13 configuration, 5 channel block, 2 event stamp, 3 mailbox, 4 thread start, 5 semaphore and 2 cancellation checks passed")
         0)
       (progn (print-err (cat "[FAIL] periodic_probe: " (str fails) " check(s) failed")) 1))))

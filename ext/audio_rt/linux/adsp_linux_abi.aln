@@ -1,0 +1,147 @@
+;;; ext/audio_rt/linux/adsp_linux_abi.aln -- the C layouts and LP64 Linux constants that adsp_linux_periodic.aln
+;;; uses, as pure data. The harness reads every number from here, and tests/audio_rt/linux_rt_test.aln renders
+;;; `libc-facts`, `leaf-facts`, the vtable slots and the event layout as a C unit that checks them against the real
+;;; headers. The named layouts of adsp_linux_periodic_leaf_s.aln reach that unit through its generated header.
+
+(module adsp_linux_abi
+  (export audio-bytes audio-completed audio-fifo audio-hash audio-peak audio-policy audio-status clock-monotonic
+          clock-thread-cpu clocks-bytes clocks-cpu-finish clocks-cpu-start clocks-finish clocks-start eintr event-bytes
+          event-when leaf-facts libc-facts producer-bytes producer-pushed pthread-cancel-disable report-bytes
+          report-offset rtld-default rusage-bytes rusage-majflt rusage-minflt rusage-thread sample-bytes sched-fifo
+          sched-other sched-rr schedule-bytes schedule-release select-frame-bytes sem-bytes summary-bytes timer-abstime timespec-bytes
+          timespec-nsec timespec-sec vtable-bytes vtable-offset vtable-slots)
+
+  ;; Field order of `struct adsp_kernel_vtable` in ../native/adsp_gate.h, one pointer each.
+  (def vtable-slots () -> (list str)
+    (list "abi_version" "layout_hash" "slab_bytes" "slab_align" "max_frames" "channels_in" "channels_out"
+          "latency_frames" "ring_capacity" "init" "param_set" "table_set" "bank_set" "prefault" "position"
+          "ring_push_n" "process" "process_interleaved"))
+
+  ;; Total size of `struct adsp_kernel_vtable`.
+  (def vtable-bytes () -> i64 (fx* 8 (len (vtable-slots))))
+
+  ;; Byte offset of `name` among `xs`, failing on a slot the C header doesn't have.
+  (def- slot-off ((name str) (xs (list str)) (off i64)) -> i64
+    (cond ((null xs) (error (cat "adsp_linux_abi: unknown kernel slot " name)))
+          ((equal (car xs) name) off)
+          (t (slot-off name (cdr xs) (fx+ off 8)))))
+
+  ;; Byte offset of vtable slot `name`.
+  (def vtable-offset ((name str)) -> i64 (slot-off name (vtable-slots) 0))
+
+  ;; Size of `struct adsp_event` in ../adsp_abi.h, and the offset of its 32-bit `when` frame stamp.
+  (def event-bytes () -> i64 24)
+  (def event-when () -> i64 8)
+
+  ;; Clock, sleep, fault-count, scheduling, cancellation and symbol-lookup constants.
+  (def clock-monotonic () -> i64 1)
+  (def clock-thread-cpu () -> i64 3)
+  (def timer-abstime () -> i64 1)
+  (def rusage-thread () -> i64 1)
+  (def eintr () -> i64 4)
+  (def sched-other () -> i64 0)
+  (def sched-fifo () -> i64 1)
+  (def sched-rr () -> i64 2)
+  (def pthread-cancel-disable () -> i64 1)
+  (def rtld-default () -> i64 0)
+
+  ;; Layouts of `struct timespec`, `struct rusage` and `sem_t`.
+  (def timespec-bytes () -> i64 16)
+  (def timespec-sec () -> i64 0)
+  (def timespec-nsec () -> i64 8)
+  (def rusage-bytes () -> i64 144)
+  (def rusage-minflt () -> i64 64)
+  (def rusage-majflt () -> i64 72)
+  (def sem-bytes () -> i64 32)
+
+  ;; Sizes of the periodic leaf's named layouts, and the offsets of the fields that the harness touches itself. They are
+  ;; constants because the timed periods read them, and a lookup by name allocates.
+  (def sample-bytes () -> i64 48)
+  (def schedule-bytes () -> i64 40)
+  (def schedule-release () -> i64 0)
+  (def clocks-bytes () -> i64 64)
+  (def clocks-start () -> i64 0)
+  (def clocks-finish () -> i64 16)
+  (def clocks-cpu-start () -> i64 32)
+  (def clocks-cpu-finish () -> i64 48)
+  (def summary-bytes () -> i64 64)
+  (def select-frame-bytes () -> i64 24)
+  (def producer-bytes () -> i64 12)
+  (def producer-pushed () -> i64 0)
+  (def audio-bytes () -> i64 48)
+  (def audio-status () -> i64 0)
+  (def audio-fifo () -> i64 4)
+  (def audio-policy () -> i64 8)
+  (def audio-completed () -> i64 12)
+  (def audio-peak () -> i64 32)
+  (def audio-hash () -> i64 40)
+
+  ;; Size of the leaf's `periodic_report`, and its fields as name, offset and size. Only finished runs read it.
+  (def report-bytes () -> i64 128)
+  (def- report-fields () -> (list (pair str (pair i64 i64)))
+    (list (cons "status" (cons 0 4)) (cons "used_sched_fifo" (cons 4 4)) (cons "sched_policy" (cons 8 4))
+          (cons "interposer_active" (cons 12 4)) (cons "periods_completed" (cons 16 4)) (cons "callback_errors" (cons 20 4))
+          (cons "missed_deadlines" (cons 24 4)) (cons "producer_pushed" (cons 28 4)) (cons "producer_full" (cons 32 4))
+          (cons "producer_errors" (cons 36 4)) (cons "final_position" (cons 40 4)) (cons "min_exec_ns" (cons 48 8))
+          (cons "p50_exec_ns" (cons 56 8)) (cons "p99_exec_ns" (cons 64 8)) (cons "max_exec_ns" (cons 72 8))
+          (cons "max_wake_jitter_ns" (cons 80 8)) (cons "total_cpu_ns" (cons 88 8)) (cons "rt_minflt" (cons 96 8))
+          (cons "rt_majflt" (cons 104 8)) (cons "max_abs_output" (cons 112 4)) (cons "output_fnv1a" (cons 120 8))))
+
+  ;; Byte offset of `name` among `xs`, failing on a field the leaf's report doesn't have.
+  (def- field-off ((name str) (xs (list (pair str (pair i64 i64))))) -> i64
+    (cond ((null xs) (error (cat "adsp_linux_abi: unknown report field " name)))
+          ((equal (car (car xs)) name) (car (cdr (car xs))))
+          (t (field-off name (cdr xs)))))
+
+  ;; Byte offset of report field `name`.
+  (def report-offset ((name str)) -> i64 (field-off name (report-fields)))
+
+  ;; The offset and the size of field `name` in the leaf layout `ty`, as two facts in front of `rest`.
+  (def- field-facts ((ty str) (name str) (off i64) (size i64) (rest (list (pair str i64)))) -> (list (pair str i64))
+    (cons (cons (cat "offsetof(" ty ", " name ")") off) (cons (cons (cat "sizeof(((" ty " *)0)->" name ")") size) rest)))
+
+  ;; The facts of each report field in `xs`, in front of `rest`.
+  (def- report-facts ((xs (list (pair str (pair i64 i64)))) (rest (list (pair str i64)))) -> (list (pair str i64))
+    (if (null xs)
+      rest
+      (field-facts "periodic_report" (car (car xs)) (car (cdr (car xs))) (cdr (cdr (car xs))) (report-facts (cdr xs) rest))))
+
+  ;; Every leaf layout number above as C expression and value, for the generated `adsp_linux_periodic_leaf_s.h`.
+  (def leaf-facts () -> (list (pair str i64))
+    (->> (list (cons "sizeof(adsp_periodic_sample_t)" (sample-bytes)) (cons "sizeof(periodic_timespec)" (timespec-bytes))
+               (cons "sizeof(periodic_schedule)" (schedule-bytes)) (cons "sizeof(periodic_clocks)" (clocks-bytes))
+               (cons "sizeof(periodic_summary)" (summary-bytes)) (cons "sizeof(periodic_select_frame)" (select-frame-bytes))
+               (cons "sizeof(periodic_producer)" (producer-bytes)) (cons "sizeof(periodic_audio)" (audio-bytes))
+               (cons "sizeof(periodic_report)" (report-bytes)))
+         (field-facts "periodic_timespec" "tv_sec" (timespec-sec) 8)
+         (field-facts "periodic_timespec" "tv_nsec" (timespec-nsec) 8)
+         (field-facts "periodic_schedule" "release_ns" (schedule-release) 8)
+         (field-facts "periodic_clocks" "start_sec" (clocks-start) 8)
+         (field-facts "periodic_clocks" "finish_sec" (clocks-finish) 8)
+         (field-facts "periodic_clocks" "cpu_start_sec" (clocks-cpu-start) 8)
+         (field-facts "periodic_clocks" "cpu_finish_sec" (clocks-cpu-finish) 8)
+         (field-facts "periodic_producer" "pushed" (producer-pushed) 4)
+         (field-facts "periodic_audio" "status" (audio-status) 4)
+         (field-facts "periodic_audio" "used_sched_fifo" (audio-fifo) 4)
+         (field-facts "periodic_audio" "sched_policy" (audio-policy) 4)
+         (field-facts "periodic_audio" "periods_completed" (audio-completed) 4)
+         (field-facts "periodic_audio" "peak_bits" (audio-peak) 4)
+         (field-facts "periodic_audio" "output_fnv1a" (audio-hash) 8)
+         (report-facts (report-fields))))
+
+  ;; Each libc number above, plus the sizes and offsets that the FFI signatures, the 64-bit field reads and the semaphore
+  ;; slots assume, as C expression and value.
+  (def libc-facts () -> (list (pair str i64))
+    (list (cons "sizeof(struct timespec)" (timespec-bytes))
+          (cons "offsetof(struct timespec, tv_sec)" (timespec-sec)) (cons "sizeof(((struct timespec *)0)->tv_sec)" 8)
+          (cons "offsetof(struct timespec, tv_nsec)" (timespec-nsec)) (cons "sizeof(((struct timespec *)0)->tv_nsec)" 8)
+          (cons "sizeof(struct rusage)" (rusage-bytes))
+          (cons "offsetof(struct rusage, ru_minflt)" (rusage-minflt)) (cons "sizeof(((struct rusage *)0)->ru_minflt)" 8)
+          (cons "offsetof(struct rusage, ru_majflt)" (rusage-majflt)) (cons "sizeof(((struct rusage *)0)->ru_majflt)" 8)
+          (cons "sizeof(struct sched_param)" 4) (cons "offsetof(struct sched_param, sched_priority)" 0)
+          (cons "sizeof(pthread_t)" 8) (cons "sizeof(clockid_t)" 4) (cons "sizeof(sem_t)" (sem-bytes)) (cons "_Alignof(sem_t)" 8)
+          (cons "CLOCK_MONOTONIC" (clock-monotonic)) (cons "CLOCK_THREAD_CPUTIME_ID" (clock-thread-cpu))
+          (cons "TIMER_ABSTIME" (timer-abstime)) (cons "RUSAGE_THREAD" (rusage-thread)) (cons "EINTR" (eintr))
+          (cons "SCHED_OTHER" (sched-other)) (cons "SCHED_FIFO" (sched-fifo)) (cons "SCHED_RR" (sched-rr))
+          (cons "PTHREAD_CANCEL_DISABLE" (pthread-cancel-disable))
+          (cons "(intptr_t)RTLD_DEFAULT" (rtld-default)))))

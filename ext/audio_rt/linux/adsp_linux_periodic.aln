@@ -1,0 +1,470 @@
+;;; ext/audio_rt/linux/adsp_linux_periodic.aln -- Linux periodic real-time development and CI harness
+;;; (docs/designs/audio/alien-audio-dsp-design.md sections 4.2, 6.7, 8.4 and 8.6), in hosted Alien.
+;;;
+;;; Drives any `struct adsp_kernel_vtable` on a dedicated OS thread, using SCHED_FIFO where permitted and
+;;; otherwise warning with the policy it got. Wakeups are absolute CLOCK_MONOTONIC sleeps computed from
+;;; cumulative frames, and an optional second thread pushes events with `ring_push_n` meanwhile. Each
+;;; `process` call runs between the LD_PRELOAD interposer's callback hooks, or RealtimeSanitizer's when a
+;;; build links that instead. Schedule, sample, silencing, hash, percentile, producer-count and report logic is in
+;;; adsp_linux_periodic_leaf_s.aln, so link that object. The two sides share the leaf's named layouts.
+;;;
+;;; This is a development harness, not a stream host: the threads are stock Alien actors, so they own
+;;; garbage-collected heaps. Between the two fault-count snapshots around the timed periods, the harness makes no
+;;; allocator call on the audio thread and takes no bytes from its Alien heap, inside or outside the hooks. Compile
+;;; importers with `--caps ffi,io,actors,try` and link `-lm -ldl -pthread`. Linux numbers are development indicators only
+;;; and are never published as headlines.
+
+(module adsp_linux_periodic
+  (export Config make-config Result result-status result-used-sched-fifo result-sched-policy
+          result-interposer-active result-periods-completed result-callback-errors result-missed-deadlines result-producer-pushed
+          result-producer-full result-producer-errors result-final-position result-min-exec-ns
+          result-p50-exec-ns result-p99-exec-ns result-max-exec-ns result-max-wake-jitter-ns
+          result-total-cpu-ns result-rt-minflt result-rt-majflt result-peak-bits result-output-fnv1a
+          run)
+
+  (import adsp_linux_abi :as abi)
+
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memset "memset" ((p c-ptr) (b i32) (n u64)) -> c-ptr)
+  (extern-c c-memalign "posix_memalign" ((out c-ptr) (al u64) (sz u64)) -> i32)
+  (extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+  (extern-c c-sinf "sinf" ((x f32)) -> f32)
+  (extern-c c-strerror "strerror" ((e i32)) -> c-ptr)
+  (extern-c c-gettime "clock_gettime" ((id i32) (ts c-ptr)) -> i32)
+  (extern-c c-nanosleep "clock_nanosleep" ((id i32) (fl i32) (req c-ptr) (rem c-ptr)) -> i32)
+  (extern-c c-getrusage "getrusage" ((who i32) (ru c-ptr)) -> i32)
+  (extern-c c-sem-init "sem_init" ((sem c-ptr) (shared i32) (value u32)) -> i32)
+  (extern-c c-sem-destroy "sem_destroy" ((sem c-ptr)) -> i32)
+  (extern-c c-sem-post "sem_post" ((sem c-ptr)) -> i32)
+  (extern-c c-sem-wait "sem_wait" ((sem c-ptr)) -> i32)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-pthread-self "pthread_self" () -> u64)
+  (extern-c c-setsched "pthread_setschedparam" ((th u64) (pol i32) (sp c-ptr)) -> i32)
+  (extern-c c-getsched "pthread_getschedparam" ((th u64) (pol c-ptr) (sp c-ptr)) -> i32)
+  (extern-c c-setcancel "pthread_setcancelstate" ((state i32) (old c-ptr)) -> i32)
+  (extern-c s-validate-cfg "adsp_s_periodic_validate_cfg" ((rate i64) (frames i64) (periods i64)) -> i64)
+  (extern-c s-validate-frames "adsp_s_periodic_validate_frames" ((frames i64) (mx i64)) -> i64)
+  (extern-c s-slab-align "adsp_s_periodic_slab_align" ((sz i64) (al i64)) -> i64)
+  (extern-c s-to-ns "adsp_s_periodic_to_ns" ((s i64) (ns i64)) -> i64)
+  (extern-c s-record "adsp_s_periodic_record"
+    ((smp c-ptr) (sn i64) (clk c-ptr) (cn i64) (rel i64) (dl i64) (rc i64)) -> i64)
+  (extern-c s-base-ns "adsp_s_sh_periodic_base_ns"
+    ((sr i64) (frames i64) (periods i64) (ov i64) (now i64) (sched c-ptr)) -> i64)
+  ;; The leaf returns the release and the deadline in two registers, which `extern-c` can't declare, so this declaration
+  ;; leaves both there. They are also the schedule's `release_ns` before and after the call.
+  (extern-c s-next "adsp_s_periodic_next" ((sched c-ptr) (ts c-ptr) (n i64)) -> void)
+  (extern-c s-faults "adsp_s_periodic_faults" ((audio c-ptr) (min0 i64) (min1 i64) (maj0 i64) (maj1 i64)) -> i64)
+  (extern-c s-push-result "adsp_s_periodic_push_result" ((counts c-ptr) (rc i64)) -> i64)
+  (extern-c s-publish-pushes "adsp_s_periodic_publish_pushes" ((out c-ptr) (counts c-ptr)) -> i64)
+  (extern-c s-clear-outputs "adsp_s_periodic_clear_outputs" ((outs c-ptr) (n i64) (frames i64)) -> i64)
+  (extern-c s-stats "adsp_s_sh_periodic_stats"
+    ((smp c-ptr) (sn i64) (done i64) (execs c-ptr) (sum c-ptr) (stk c-ptr)) -> i64)
+  (extern-c s-finish "adsp_s_periodic_finish" ((out c-ptr) (sum c-ptr) (audio c-ptr) (pos-ok i64) (pos i64)) -> i64)
+  (extern-c s-hash "adsp_s_periodic_hash" ((h c-ptr) (buf c-ptr) (n i64) (peak c-ptr)) -> i64)
+
+  ;; One run. A zero `period-ns` derives the period from frames and rate, and a positive one fixes it for
+  ;; fast CI. `events` points at `event-count` `struct adsp_event` values, or is 0 for no producer. Every number
+  ;; has to fit C's `uint32_t`, or `int32_t` for the priority, where 0 or less asks for no SCHED_FIFO.
+  (struct Config (sample-rate i64) (frames i64) (periods i64) (period-ns i64) (fifo-priority i64)
+    (events int) (event-count i64))
+
+  ;; Outcome and telemetry, as in the leaf's `periodic_report`. `status` is 0 or the first failure. `used-sched-fifo` is 1
+  ;; when the system granted SCHED_FIFO, and `sched-policy` is the policy that ran. `peak-bits` is the f32 pattern of
+  ;; the largest magnitude, or of the last NaN.
+  (struct Result (status i64) (used-sched-fifo i64) (sched-policy i64) (interposer-active i64) (periods-completed i64)
+    (callback-errors i64) (missed-deadlines i64) (producer-pushed i64) (producer-full i64) (producer-errors i64)
+    (final-position i64) (min-exec-ns int) (p50-exec-ns int) (p99-exec-ns int) (max-exec-ns int)
+    (max-wake-jitter-ns int) (total-cpu-ns int) (rt-minflt i64) (rt-majflt i64) (peak-bits i64) (output-fnv1a int))
+
+  ;; Shared run state: byte offsets into one zeroed block. The stop flag and the two done flags are atomic. Everything
+  ;; else has one writer and is read only after that thread's done flag, which is 1 when the thread finished its work
+  ;; and 2 when an error cut it short.
+  (def- st-stop () -> i64 0)
+  (def- st-producer-done () -> i64 8)
+  (def- st-audio-done () -> i64 16)
+  ;; The producer's position scratch, pause, event and the leaf's `periodic_producer`.
+  (def- st-prod-pos () -> i64 24)
+  (def- st-pause () -> i64 32)
+  (def- st-event () -> i64 48)
+  (def- st-counts () -> i64 72)
+  ;; The audio thread's wakeup time, `periodic_schedule`, `periodic_clocks` and `periodic_audio`, then the `struct rusage`
+  ;; from before the timed periods and the one from after them.
+  (def- st-target () -> i64 88)
+  (def- st-sched () -> i64 104)
+  (def- st-clocks () -> i64 144)
+  (def- st-audio () -> i64 208)
+  (def- st-before () -> i64 256)
+  (def- st-after () -> i64 400)
+  ;; The caller's final position, `periodic_summary`, `periodic_report` and the 16 `periodic_select_frame`s that the
+  ;; percentiles need, then the semaphore that each thread posts once its done flag is set, and the caller's cancel state.
+  (def- st-pos () -> i64 544)
+  (def- st-sum () -> i64 552)
+  (def- st-report () -> i64 616)
+  (def- st-stack () -> i64 744)
+  (def- st-producer-sem () -> i64 1128)
+  (def- st-audio-sem () -> i64 1160)
+  (def- st-cancel () -> i64 1192)
+  (def- st-bytes () -> i64 1200)
+
+  ;; Kernel function pointer in slot `name`, 0 when the kernel leaves it out.
+  (def- slot ((vt int) (name str)) -> int !ffi (ffi-read-ptr vt (abi/vtable-offset name)))
+
+  ;; Call a kernel's `uint32_t (*)(void)` metadata query.
+  (def- query ((vt int) (name str)) -> i64 !ffi (call-c-fn (c-fn () -> u32) (slot vt name)))
+
+  ;; True when every slot the harness always calls is filled.
+  (def- slots-ok ((vt int) (names (list str))) -> bool !ffi
+    (cond ((null names) t) ((= (slot vt (car names)) 0) nil) (t (slots-ok vt (cdr names)))))
+
+  ;; Name a scheduling policy for the warning.
+  (def- policy-name ((pol i64)) -> str
+    (cond ((fx= pol (abi/sched-fifo)) "SCHED_FIFO") ((fx= pol (abi/sched-rr)) "SCHED_RR")
+          ((fx= pol (abi/sched-other)) "SCHED_OTHER") (t "OTHER")))
+
+  ;; Request SCHED_FIFO for the calling thread, record the policy it ends up with in the leaf's `periodic_audio` at
+  ;; `audio`, and warn when that isn't FIFO. `sp` is scratch for the priority.
+  (def- set-policy ((name str) (prio i64) (audio int) (sp int)) -> i64 (!io !ffi)
+    (let* ((self (c-pthread-self)) (pol (ffi-ptr-add audio (abi/audio-policy)))
+           (_ (ffi-write-i32 sp 0 prio))
+           (rc (if (fx> prio 0) (c-setsched self (abi/sched-fifo) sp) 0)))
+      (if (and (fx> prio 0) (fx= rc 0))
+        (progn (ffi-write-i32 audio (abi/audio-fifo) 1) (ffi-write-i32 pol 0 (abi/sched-fifo)))
+        (progn
+          (if (not (fx= (c-getsched self pol sp) 0)) (ffi-write-i32 pol 0 (abi/sched-other)))
+          (print-err (cat "[WARN] adsp_linux_periodic (" name "): SCHED_FIFO "
+                          (if (fx> prio 0)
+                            (cat "priority " (str prio) " unavailable (" (or (ffi-read-cstr (c-strerror rc) 256) "unknown error") ")")
+                            (cat "disabled (fifo_priority=" (str prio) ")"))
+                          "; running on " (policy-name (ffi-read-i32 pol 0)) " (development indicator only)"))))
+      0))
+
+  ;; Run a thread's `work`, then set its done flag and post its semaphore, even when the work raised an error. The
+  ;; caller may free `st` as soon as it wakes, so the post is the last thing that touches it.
+  (def- finish-thread ((st int) (done i64) (sem i64) (work (fn () i64 (!io !ffi)))) -> i64 (!io !ffi !try)
+    (let ((ok (equal (at (xa-try work) 0) 'ok)))
+      (ffi-atomic-store-rel-i64! st done (if ok 1 2))
+      (c-sem-post (ffi-ptr-add st sem))
+      0))
+
+  ;; Push the producer's events one at a time until `stop`, retrying a full ring after 200 us. An event with
+  ;; `when` 0 is stamped one block ahead of the kernel's current position when the kernel reports one.
+  (def- producer-main ((vt int) (slab int) (st int) (evs int) (n i64) (frames i64)) -> i64 (!io !ffi !try)
+    (ffi-write-i64 st (fx+ (st-pause) (abi/timespec-nsec)) 200000)
+    (finish-thread st (st-producer-done) (st-producer-sem)
+                   (lambda () -> i64 (producer-loop (slot vt "ring_push_n") (slot vt "position") slab st evs n frames))))
+
+  ;; Body of `producer-main`. The leaf counts each push and says whether to go on, and its count of the events that
+  ;; landed picks the next one.
+  (def- producer-loop ((push int) (position int) (slab int) (st int) (evs int) (n i64) (frames i64)) -> i64 !ffi
+    (let* ((counts (ffi-ptr-add st (st-counts))) (i (ffi-read-u32 counts (abi/producer-pushed))))
+      (if (or (fx>= i n) (not (= (ffi-atomic-load-acq-i64 st (st-stop)) 0)))
+        0
+        (let* ((ev (ffi-ptr-add st (st-event))) (pos (ffi-ptr-add st (st-prod-pos)))
+               (_ (ffi-copy-at ev 0 evs (fx* i (abi/event-bytes)) (abi/event-bytes)))
+               (_ (if (and (= (ffi-read-u32 ev (abi/event-when)) 0) (not (= position 0))
+                           (fx= (call-c-fn (c-fn (c-ptr c-ptr) -> i32) position slab pos) 0))
+                    (ffi-write-i32 ev (abi/event-when) (i32-of (fx+ (ffi-read-u32 pos 0) frames)))))
+               (rc (call-c-fn (c-fn (c-ptr c-ptr u32) -> i32) push slab ev 1)))
+          (if (fx< (s-push-result counts rc) 0)
+            0
+            (progn (c-nanosleep (abi/clock-monotonic) 0 (ffi-ptr-add st (st-pause)) (ffi-null-ptr))
+                   (producer-loop push position slab st evs n frames)))))))
+
+  ;; Wrap an unsigned sum to the signed value with the same low 32 bits.
+  (def- i32-of ((x i64)) -> i64
+    (let ((u (fxand x 4294967295))) (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Sleep until the absolute time at `ts`, resuming after signals. Returns 0 or the error number.
+  (def- sleep-until ((ts int)) -> i64 !ffi
+    (let ((rc (c-nanosleep (abi/clock-monotonic) (abi/timer-abstime) ts (ffi-null-ptr))))
+      (if (fx= rc (abi/eintr)) (sleep-until ts) rc)))
+
+  ;; Read clock `id` into the clock block at `off`. Returns t when it worked.
+  (def- read-clock ((id i64) (clk int) (off i64)) -> bool !ffi
+    (fx= (c-gettime id (ffi-ptr-add clk off)) 0))
+
+  ;; Fold one period's output channels into the hash and peak. The leaf updates both in place, because a 64-bit hash
+  ;; doesn't fit a fixnum, and returning it would box a big integer per channel on the audio thread's heap.
+  (def- fold-output ((outs int) (c i64) (n i64) (frames i64) (h int) (peak int)) -> i64 !ffi
+    (if (fx>= c n) 0 (progn (s-hash h (ffi-read-ptr outs (fx* c 8)) frames peak) (fold-output outs (fx+ c 1) n frames h peak))))
+
+  ;; Silence every output channel after the warm-up or a failed callback. The leaf takes the channel table's bytes.
+  (def- silence ((outs int) (n i64) (frames i64)) -> i64 !ffi (s-clear-outputs outs (fx* n 8) frames))
+
+  ;; Call a hook when there is one.
+  (def- call-hook ((f int)) -> i64 !ffi
+    (if (= f 0) 0 (progn (call-c-fn (c-fn () -> void) f) 0)))
+
+  ;; Run periods `p` to `periods`. Returns 0 or the step that failed, and leaves the completed count, hash and peak in the
+  ;; leaf's `periodic_audio`. The CPU clock readings sit inside the monotonic ones.
+  (def- audio-loop ((process int) (enter int) (leave int) (slab int) (ins int) (outs int) (chans i64) (frames i64)
+                    (smp int) (st int) (p i64) (periods i64)) -> i64 !ffi
+    (if (fx>= p periods)
+      0
+      (let* ((sched (ffi-ptr-add st (st-sched))) (ts (ffi-ptr-add st (st-target))) (clk (ffi-ptr-add st (st-clocks)))
+             (audio (ffi-ptr-add st (st-audio)))
+             (release (ffi-read-i64 sched (abi/schedule-release)))
+             (_ (s-next sched ts (abi/timespec-bytes)))
+             (deadline (ffi-read-i64 sched (abi/schedule-release))))
+        (cond
+          ((not (fx= (sleep-until ts) 0)) -23)
+          ((not (and (read-clock (abi/clock-monotonic) clk (abi/clocks-start))
+                     (read-clock (abi/clock-thread-cpu) clk (abi/clocks-cpu-start)))) -24)
+          (t
+           (let* ((_ (call-hook enter))
+                  (rc (call-c-fn (c-fn (c-ptr c-ptr c-ptr u32) -> i32) process slab ins outs frames))
+                  (_ (call-hook leave)))
+             (if (not (and (read-clock (abi/clock-thread-cpu) clk (abi/clocks-cpu-finish))
+                           (read-clock (abi/clock-monotonic) clk (abi/clocks-finish))))
+               -25
+               (progn
+                 (if (not (fx= rc 0)) (silence outs chans frames))
+                 (s-record (ffi-ptr-add smp (fx* p (abi/sample-bytes))) (abi/sample-bytes) clk (abi/clocks-bytes) release deadline rc)
+                 (fold-output outs 0 chans frames (ffi-ptr-add audio (abi/audio-hash)) (ffi-ptr-add audio (abi/audio-peak)))
+                 (ffi-write-i32 audio (abi/audio-completed) (i32-of (fx+ p 1)))
+                 (audio-loop process enter leave slab ins outs chans frames smp st (fx+ p 1) periods)))))))))
+
+  ;; Audio thread: run it to the end, then publish that it got there.
+  (def- audio-main ((name str) (vt int) (slab int) (ins int) (outs int) (chans i64) (smp int) (st int)
+                    (enter int) (leave int) (sr i64) (frames i64) (periods i64) (period-ns i64) (prio i64)) -> i64 (!io !ffi !try)
+    (finish-thread st (st-audio-done) (st-audio-sem)
+                   (lambda () -> i64
+                     (progn (ffi-write-i32 st (fx+ (st-audio) (abi/audio-status))
+                                           (audio-run name vt slab ins outs chans smp st enter leave sr frames periods period-ns prio))
+                            0))))
+
+  ;; Body of the audio thread, returning 0 or the step that failed: set the policy, touch the sample pages, look up
+  ;; `process`, fix the schedule, and run every period between two thread fault counts. Everything that allocates has to
+  ;; happen before the first count, which is the last step of `setup`.
+  (def- audio-run ((name str) (vt int) (slab int) (ins int) (outs int) (chans i64) (smp int) (st int)
+                   (enter int) (leave int) (sr i64) (frames i64) (periods i64) (period-ns i64) (prio i64)) -> i64 (!io !ffi)
+    (let* ((audio (ffi-ptr-add st (st-audio))) (clk (ffi-ptr-add st (st-clocks)))
+           (ru0 (ffi-ptr-add st (st-before))) (ru1 (ffi-ptr-add st (st-after)))
+           (_ (set-policy name prio audio (ffi-ptr-add st (st-target))))
+           (_ (c-memset smp 0 (fx* periods (abi/sample-bytes))))
+           (process (slot vt "process"))
+           (_ (ffi-write-u64 audio (abi/audio-hash) 14695981039346656037))
+           (setup (cond
+                    ((not (read-clock (abi/clock-monotonic) clk (abi/clocks-start))) -20)
+                    ((not (fx= (s-base-ns sr frames periods period-ns (s-to-ns (ffi-read-i64 clk (abi/timespec-sec)) (ffi-read-i64 clk (abi/timespec-nsec)))
+                                          (ffi-ptr-add st (st-sched))) 0)) -21)
+                    ((not (fx= (c-getrusage (abi/rusage-thread) ru0) 0)) -22)
+                    (t 0))))
+      (if (not (fx= setup 0))
+        (progn (ffi-write-u64 audio (abi/audio-hash) 0) setup)
+        (let* ((err (audio-loop process enter leave slab ins outs chans frames smp st 0 periods))
+               (ru-ok (fx= (c-getrusage (abi/rusage-thread) ru1) 0)))
+          (if ru-ok
+            (s-faults audio (ffi-read-i64 ru0 (abi/rusage-minflt)) (ffi-read-i64 ru1 (abi/rusage-minflt))
+                      (ffi-read-i64 ru0 (abi/rusage-majflt)) (ffi-read-i64 ru1 (abi/rusage-majflt))))
+          (if (and (fx= err 0) (not ru-ok)) -26 err)))))
+
+  ;; Start a thread with `start`. Returns nil when the system refuses one, which `spawn` raises as an error.
+  (def- started ((start (fn () i64 (!io !ffi !actors !try)))) -> bool (!io !ffi !actors !try)
+    (equal (at (xa-try start) 0) 'ok))
+
+  ;; Wait until a thread has posted its semaphore, and return t when it finished its work. Only a `sem_wait` that returns 0
+  ;; ends the wait, and a signal starts it again. The done flag can't end it: the thread sets that flag first and still
+  ;; has the semaphore to post. Any other failure stops the producer and raises an error. A thread may be running
+  ;; then, so nothing it uses is freed, and the caller mustn't free the kernel or the events either. The caller's
+  ;; mailbox plays no part, so no message in it can pass for the end of a thread and none is consumed.
+  (def- join ((st int) (done i64) (sem i64)) -> bool !ffi
+    (if (fx= (c-sem-wait (ffi-ptr-add st sem)) 0)
+      (= (ffi-atomic-load-acq-i64 st done) 1)
+      (let ((err (ffi-read-i32 (c-errno-loc) 0)))
+        (if (fx= err (abi/eintr))
+          (join st done sem)
+          (progn
+            (ffi-atomic-store-rel-i64! st (st-stop) 1)
+            (error (cat "adsp_linux_periodic: sem_wait failed with errno " (str err) " while a thread may still use the kernel")))))))
+
+  ;; Round to f32, as each C `float` operation does.
+  (def- f32-round ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+  ;; Fill the stimulus `0.25f * sinf(0.05f * (float)(i + 1) * (float)(c + 1))`, rounding each conversion and product.
+  (def- fill-input ((buf int) (c i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let* ((a (f32-round (f64* (f32-bits->f64 1028443341) (f32-round (f64 (fx+ i 1))))))
+             (x (f32-round (f64* a (f32-round (f64 (fx+ c 1)))))))
+        (ffi-write-f32 buf (fx* i 4) (f64* 0.25 (c-sinf x)))
+        (fill-input buf c (fx+ i 1) n))))
+
+  ;; Point `n` channel slots at consecutive `stride`-byte buffers, filling inputs when `frames` is positive.
+  (def- place-channels ((arr int) (base int) (c i64) (n i64) (stride i64) (frames i64)) -> i64 !ffi
+    (if (fx>= c n)
+      0
+      (let ((buf (ffi-ptr-add base (fx* c stride))))
+        (ffi-write-ptr arr (fx* c 8) buf)
+        (if (fx> frames 0) (fill-input buf c 0 frames))
+        (place-channels arr base (fx+ c 1) n stride frames))))
+
+  ;; Initialize the kernel and replay its setup. Returns 0, or `e-init` or `e-setup` for the step that failed.
+  (def- prepare ((vt int) (slab int) (sr i64) (setup (fn (int i64) i64 !ffi)) (e-init i64) (e-setup i64)) -> i64 !ffi
+    (cond ((not (fx= (call-c-fn (c-fn (c-ptr u32) -> i32) (slot vt "init") slab sr) 0)) e-init)
+          ((not (fx= (setup slab sr) 0)) e-setup)
+          (t 0)))
+
+  ;; Prepare, prefault, render one warm-up block, silence it and prepare again (section 4.2). Returns 0 or
+  ;; the failed step's status.
+  (def- warm-up ((vt int) (slab int) (ins int) (outs int) (chans i64) (sr i64) (frames i64)
+                 (setup (fn (int i64) i64 !ffi))) -> i64 !ffi
+    (let ((first (prepare vt slab sr setup -6 -7)))
+      (cond
+        ((not (fx= first 0)) first)
+        ((not (fx= (call-c-fn (c-fn (c-ptr) -> i32) (slot vt "prefault") slab) 0)) -13)
+        ((not (fx= (call-c-fn (c-fn (c-ptr c-ptr c-ptr u32) -> i32) (slot vt "process") slab ins outs frames) 0)) -8)
+        (t (progn (silence outs chans frames) (prepare vt slab sr setup -9 -10))))))
+
+  ;; Result of a run that stopped before the audio thread started.
+  (def- failed ((status i64) (hooked i64)) -> Result
+    (make-result status 0 0 hooked 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+
+  ;; Allocate `n` bytes at alignment `al` through the word at `out`, or return 0.
+  (def- alloc-aligned ((out int) (al i64) (n i64)) -> int !ffi
+    (if (fx= (c-memalign out al n) 0) (ffi-read-ptr out 0) 0))
+
+  ;; Copy the leaf's `periodic_report` at `rep` into a `Result`.
+  (def- report-result ((rep int)) -> Result !ffi
+    (let ((i32 (lambda ((name str)) -> i64 (ffi-read-i32 rep (abi/report-offset name))))
+          (u32 (lambda ((name str)) -> i64 (ffi-read-u32 rep (abi/report-offset name))))
+          (u64 (lambda ((name str)) -> int (ffi-read-u64 rep (abi/report-offset name))))
+          (i64-at (lambda ((name str)) -> i64 (ffi-read-i64 rep (abi/report-offset name)))))
+      (make-result (i32 "status") (i32 "used_sched_fifo") (i32 "sched_policy") (i32 "interposer_active")
+                   (u32 "periods_completed") (u32 "callback_errors") (u32 "missed_deadlines")
+                   (u32 "producer_pushed") (u32 "producer_full") (u32 "producer_errors") (u32 "final_position")
+                   (u64 "min_exec_ns") (u64 "p50_exec_ns") (u64 "p99_exec_ns") (u64 "max_exec_ns")
+                   (u64 "max_wake_jitter_ns") (u64 "total_cpu_ns") (i64-at "rt_minflt") (i64-at "rt_majflt")
+                   (u32 "max_abs_output") (u64 "output_fnv1a"))))
+
+  ;; Reduce the samples once both threads have ended, and let the leaf fill the report and pick the public status.
+  (def- finish ((vt int) (slab int) (smp int) (st int) (periods i64)) -> i64 !ffi
+    (let* ((sum (ffi-ptr-add st (st-sum))) (audio (ffi-ptr-add st (st-audio))) (position (slot vt "position"))
+           (pos-ok (or (= position 0) (fx= (call-c-fn (c-fn (c-ptr c-ptr) -> i32) position slab (ffi-ptr-add st (st-pos))) 0)))
+           (bytes (fx* periods (abi/sample-bytes))))
+      (s-stats smp bytes (ffi-read-u32 audio (abi/audio-completed)) (ffi-ptr-add smp bytes) sum (ffi-ptr-add st (st-stack)))
+      (s-finish (ffi-ptr-add st (st-report)) sum audio (if pos-ok 1 0) (ffi-read-u32 st (st-pos)))))
+
+  ;; Turn off cancellation of the calling thread before a thread starts, and restore its cancel state only once both have
+  ;; ended and the semaphores are gone, or the run raises an error. `sem_wait` is a cancellation point, so without this a
+  ;; `pthread_cancel` would end the calling thread there and leave the others running on the kernel.
+  (def- run-threads ((name str) (vt int) (slab int) (ins int) (outs int) (chans i64) (smp int) (st int)
+                     (enter int) (leave int) (hooked i64) (cfg Config)) -> Result (!io !ffi !actors !try)
+    (let* ((old (ffi-ptr-add st (st-cancel)))
+           (_ (c-setcancel (abi/pthread-cancel-disable) old))
+           (res (at (xa-try (lambda () -> Result (run-joined name vt slab ins outs chans smp st enter leave hooked cfg))) 1))
+           (_ (c-setcancel (ffi-read-i32 old 0) (ffi-null-ptr))))
+      (if (stringp res) (error res) res)))
+
+  ;; Set up the semaphores, run the threads, and destroy each semaphore after its last use. A semaphore the system
+  ;; refuses gives -18 before any thread starts.
+  (def- run-joined ((name str) (vt int) (slab int) (ins int) (outs int) (chans i64) (smp int) (st int)
+                    (enter int) (leave int) (hooked i64) (cfg Config)) -> Result (!io !ffi !actors !try)
+    (let ((producer-sem (ffi-ptr-add st (st-producer-sem))) (audio-sem (ffi-ptr-add st (st-audio-sem))))
+      (cond ((not (fx= (c-sem-init producer-sem 0 0) 0)) (failed -18 hooked))
+            ((not (fx= (c-sem-init audio-sem 0 0) 0)) (progn (c-sem-destroy producer-sem) (failed -18 hooked)))
+            (t (let ((res (run-live name vt slab ins outs chans smp st enter leave hooked cfg)))
+                 (c-sem-destroy audio-sem)
+                 (c-sem-destroy producer-sem)
+                 res)))))
+
+  ;; Run the producer and audio threads to the end. The producer stops as soon as the audio thread has, or when there
+  ;; can't be one. A refused thread gives -11 or -12, and one that raised gives -14, whatever it had recorded. Both
+  ;; threads are done with the kernel, its buffers and the semaphores by the time this returns.
+  (def- run-live ((name str) (vt int) (slab int) (ins int) (outs int) (chans i64) (smp int) (st int)
+                  (enter int) (leave int) (hooked i64) (cfg Config)) -> Result (!io !ffi !actors !try)
+    (let* ((evs (config-events cfg)) (n-ev (config-event-count cfg)) (frames (config-frames cfg)) (periods (config-periods cfg))
+           (sr (config-sample-rate cfg)) (period-ns (config-period-ns cfg)) (prio (config-fifo-priority cfg))
+           (producing (and (not (= evs 0)) (fx> n-ev 0) (not (= (slot vt "ring_push_n") 0)))))
+      (if (and producing (not (started (lambda () -> i64 (progn (spawn producer-main (list vt slab st evs n-ev frames)) 0)))))
+        (failed -11 hooked)
+        (let* ((audio (started (lambda () -> i64
+                                 (progn (spawn audio-main (list name vt slab ins outs chans smp st enter leave sr frames periods
+                                                                period-ns prio))
+                                        0))))
+               (audio-ok (and audio (join st (st-audio-done) (st-audio-sem))))
+               (_ (ffi-atomic-store-rel-i64! st (st-stop) 1))
+               (producer-ok (or (not producing) (join st (st-producer-done) (st-producer-sem))))
+               (rep (ffi-ptr-add st (st-report))))
+          (if (not audio)
+            (failed -12 hooked)
+            (progn
+              (ffi-write-i32 rep (abi/report-offset "interposer_active") hooked)
+              (s-publish-pushes rep (ffi-ptr-add st (st-counts)))
+              (if (and audio-ok producer-ok)
+                (finish vt slab smp st periods)
+                (ffi-write-i32 rep (abi/report-offset "status") -14))
+              (report-result rep)))))))
+
+  ;; Warm the kernel up and, if that works, run the threads. If a kernel function or `setup` raises an error, no thread
+  ;; exists yet, so free the run's four blocks and raise it again.
+  (def- run-prepared ((name str) (vt int) (slab int) (ins int) (outs int) (chans i64) (smp int) (st int) (enter int)
+                      (leave int) (hooked i64) (setup (fn (int i64) i64 !ffi)) (cfg Config)) -> Result (!io !ffi !actors !try)
+    (let ((rc (at (xa-try (lambda () -> i64 (warm-up vt slab ins outs chans (config-sample-rate cfg) (config-frames cfg) setup))) 1)))
+      (cond ((stringp rc) (progn (c-free smp) (c-free ins) (c-free slab) (c-free st) (error rc)))
+            ((fx= rc 0) (run-threads name vt slab ins outs chans smp st enter leave hooked cfg))
+            (t (failed rc hooked)))))
+
+  ;; Most buffer bytes the harness asks for. A larger product could leave the fixnum range and wrap to a small size,
+  ;; and no address space holds one anyway.
+  (def- max-block () -> i64 576460752303423488)
+
+  ;; Allocate the slab, the channel block, and the samples followed by their percentile scratch, run, and release
+  ;; everything. The channel block holds the input pointers, then the output pointers, each list ending in a null, so a
+  ;; kernel without inputs sees `in[0]` null as it does from C. The 64-byte aligned buffers follow.
+  (def- run-allocated ((name str) (vt int) (st int) (setup (fn (int i64) i64 !ffi)) (cfg Config)) -> Result (!io !ffi !actors !try)
+    (let* ((e0 (c-dlsym (abi/rtld-default) "adsp_rt_enter_callback")) (l0 (c-dlsym (abi/rtld-default) "adsp_rt_leave_callback"))
+           (hooked (if (or (= e0 0) (= l0 0)) 0 1))
+           (enter (if (fx= hooked 1) e0 (c-dlsym (abi/rtld-default) "__rtsan_realtime_enter")))
+           (leave (if (fx= hooked 1) l0 (c-dlsym (abi/rtld-default) "__rtsan_realtime_exit")))
+           (bytes (query vt "slab_bytes")) (al (s-slab-align bytes (query vt "slab_align")))
+           (ci (query vt "channels_in")) (co (query vt "channels_out")) (nch (fx+ ci co))
+           (stride (fxand (fx+ (fx* (config-frames cfg) 4) 63) -64)) (head (fxand (fx+ (fx* (fx+ nch 2) 8) 63) -64))
+           (fits (fx<= nch (fx/ (max-block) stride)))
+           (slab (if (and (not (fx= al 0)) fits) (alloc-aligned st al bytes) 0)))
+      (if (= slab 0)
+        (failed (if (or (fx= al 0) fits) -4 -5) hooked)
+        (let* ((chans-n (fx+ head (fx* nch stride)))
+               (io (alloc-aligned st 64 chans-n))
+               (smp (c-calloc (config-periods cfg) (fx+ (abi/sample-bytes) 8)))
+               (_ (c-memset slab 0 bytes)) (_ (ffi-write-i64 st 0 0))
+               (res (if (or (= io 0) (= smp 0))
+                      (failed -5 hooked)
+                      (let ((outs (ffi-ptr-add io (fx* (fx+ ci 1) 8))) (bufs (ffi-ptr-add io head)))
+                        (c-memset io 0 chans-n)
+                        (place-channels io bufs 0 ci stride (config-frames cfg))
+                        (place-channels outs (ffi-ptr-add bufs (fx* ci stride)) 0 co stride 0)
+                        (run-prepared name vt slab io outs co smp st enter leave hooked setup cfg)))))
+          (c-free smp) (c-free io) (c-free slab)
+          res))))
+
+  ;; True when `x` fits C's `uint32_t`.
+  (def- u32-p ((x i64)) -> bool (and (fx>= x 0) (fx<= x 4294967295)))
+
+  ;; Check the configuration against its C types and then the kernel's limits, before anything is allocated. Returns 0,
+  ;; -2 for a number C couldn't hold or a zero rate, frame or period count, or -3 for too many frames.
+  (def- check-config ((vt int) (cfg Config)) -> i64 !ffi
+    (let ((sr (config-sample-rate cfg)) (frames (config-frames cfg)) (periods (config-periods cfg)) (prio (config-fifo-priority cfg)))
+      (cond ((not (and (u32-p sr) (u32-p frames) (u32-p periods) (u32-p (config-period-ns cfg)) (u32-p (config-event-count cfg))
+                       (fx>= prio -2147483648) (fx<= prio 2147483647))) -2)
+            ((not (fx= (s-validate-cfg sr frames periods) 0)) -2)
+            (t (s-validate-frames frames (query vt "max_frames"))))))
+
+  ;; Run the kernel behind `vt` for `(config-periods cfg)` periods and return its telemetry. `setup` receives
+  ;; the slab and sample rate after each `init`, on this thread, and must return 0. Status is 0, or -1 for a
+  ;; missing kernel or slot, -2 and -3 for a bad configuration, -4 and -5 for allocation, -6 to -10 and -13
+  ;; for warm-up, -11 and -12 when the producer or audio thread can't start, -14 for a thread that raised an
+  ;; error, -15 to -17 for position, producer and callback errors, -18 for a semaphore the system refused, and -20 to
+  ;; -26 for clock, schedule and fault-count failures on the audio thread. A wait for a thread that fails raises an
+  ;; error instead, because that thread may still use the kernel and the events.
+  ;; A `pthread_cancel` of the calling thread while the run's threads exist takes effect only after they have ended.
+  (def run ((name str) (vt int) (setup (fn (int i64) i64 !ffi)) (cfg Config)) -> Result (!io !ffi !actors !try)
+    (if (or (= vt 0)
+            (not (slots-ok vt (list "slab_bytes" "slab_align" "channels_in" "channels_out" "max_frames" "init" "prefault" "process"))))
+      (failed -1 0)
+      (let* ((rc (check-config vt cfg))
+             (st (if (fx= rc 0) (c-calloc 1 (st-bytes)) 0)))
+        (cond ((not (fx= rc 0)) (failed rc 0))
+              ((= st 0) (failed -5 0))
+              (t (let ((res (run-allocated name vt st setup cfg))) (c-free st) res)))))))

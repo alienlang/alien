@@ -1,46 +1,8 @@
-;;; Freestanding callbacks and ABI layout checks for the Linux periodic harness.
-
-;; ABI layout mirror of `adsp_kernel_ops_t` in `ext/audio_rt/linux/adsp_linux_periodic.h`.
-(struct-layout AdspKernelOps
-  (name c-ptr) (abi_version c-ptr) (layout_hash c-ptr) (slab_bytes c-ptr)
-  (slab_align c-ptr) (channels_in c-ptr) (channels_out c-ptr) (max_frames c-ptr)
-  (init c-ptr) (prefault c-ptr) (ring_push_n c-ptr) (process c-ptr)
-  (position c-ptr) (replay_setup c-ptr) (user_ctx c-ptr))
-
-;; ABI layout mirror of `adsp_periodic_cfg_t` in `ext/audio_rt/linux/adsp_linux_periodic.h`.
-(struct-layout AdspPeriodicCfg
-  (sample_rate u32) (frames u32) (periods u32) (period_ns_override u32)
-  (fifo_priority i32) (producer_events c-ptr) (producer_event_count u32))
-
-;; ABI layout mirror of `adsp_periodic_result_t` in `ext/audio_rt/linux/adsp_linux_periodic.h`.
-(struct-layout AdspPeriodicResult
-  (status i32) (used_sched_fifo i32) (sched_policy i32) (interposer_active i32)
-  (periods_completed u32) (callback_errors u32) (missed_deadlines u32) (producer_pushed u32)
-  (producer_full u32) (producer_errors u32) (final_position u32) (pad0 u32)
-  (min_exec_ns u64) (p50_exec_ns u64) (p99_exec_ns u64) (max_exec_ns u64)
-  (max_wake_jitter_ns u64) (total_cpu_ns u64) (rt_minflt i64) (rt_majflt i64)
-  (max_abs_output f32) (pad1 u32) (output_fnv1a u64))
+;;; Freestanding callbacks for the Linux periodic harness.
 
 ;; Recover read-only `in[0]` and writable `out[0]` channel pointers from loaded address words.
 (def- unpack_ch0 ((in0_addr i64) (out0_addr i64)) -> (values (ptr f32) (ptr f32 mut))
   (return (values in0_addr out0_addr)))
-
-;; Check the sizes and offsets of the Typed Alien-S mirrors against the C ABI.
-(def adsp_probe_layout_ok () -> i64
-  (if (and (= (sizeof AdspKernelOps) 120) (= (sizeof AdspPeriodicCfg) 40) (= (sizeof AdspPeriodicResult) 128)
-           (= (offsetof AdspKernelOps name) 0) (= (offsetof AdspKernelOps slab_bytes) 24)
-           (= (offsetof AdspKernelOps slab_align) 32) (= (offsetof AdspKernelOps channels_in) 40)
-           (= (offsetof AdspKernelOps channels_out) 48) (= (offsetof AdspKernelOps max_frames) 56)
-           (= (offsetof AdspKernelOps init) 64) (= (offsetof AdspKernelOps prefault) 72)
-           (= (offsetof AdspKernelOps process) 88) (= (offsetof AdspKernelOps replay_setup) 104)
-           (= (offsetof AdspKernelOps user_ctx) 112)
-           (= (offsetof AdspPeriodicCfg sample_rate) 0) (= (offsetof AdspPeriodicCfg frames) 4)
-           (= (offsetof AdspPeriodicCfg periods) 8) (= (offsetof AdspPeriodicCfg period_ns_override) 12)
-           (= (offsetof AdspPeriodicResult periods_completed) 16)
-           (= (offsetof AdspPeriodicResult max_abs_output) 112)
-           (= (offsetof AdspPeriodicResult output_fnv1a) 120))
-    (return 1))
-  (return 0))
 
 ;; Use the same signal in the single-channel callback and the active block of the two-channel callback.
 (def- probe_sample ((sample f32)) -> f32

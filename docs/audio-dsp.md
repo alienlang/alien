@@ -310,10 +310,13 @@ build/alien --alien-s --hidden -O2 --verify-ir --target <target> \
   --file ext/audio_rt/clap/adsp_clap_leaf_s.aln \
   --out-obj <out>/adsp_clap_leaf_s.o --emit-header <out>/adsp_clap_leaf_s.h
 
-# Linux periodic runner only. Link this object alongside adsp_shim_leaf_s.o.
+# Linux periodic runner only. The runner itself is the Alien module ext/audio_rt/linux/adsp_linux_periodic.aln, which
+# the program that drives it imports. This is the only leaf object it needs.
 build/alien --alien-s --hidden -O2 --verify-ir --target <linux-target> \
   --file ext/audio_rt/linux/adsp_linux_periodic_leaf_s.aln --emit-struct-defs \
   --out-obj <out>/adsp_linux_periodic_leaf_s.o --emit-header <out>/adsp_linux_periodic_leaf_s.h
+build/alien --lib-dir lib --lib-dir ext/audio_rt/linux -O2 --strict-types --verify-ir --caps ffi,io,actors,try \
+  --target <linux-target> --file <driver>.aln --out-obj <out>/driver.o
 
 # For Android duplex, compile and link this leaf alongside the native, core and shim leaves above.
 duplex_externs=adsp_s_sh_aa_dup_xrun_step:2:gpr:0,adsp_s_sh_copy_u32:5:gpr:0,adsp_s_sh_aa_dup_cap_finish:8:gpr:0
