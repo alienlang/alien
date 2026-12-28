@@ -1,0 +1,100 @@
+;;; Dispatcher of the fused ranking verbs of ext/ml/rt_cuda_dcn_prod.h: DCNV2_CROSS_FWD, DCNV2_CROSS_BWD, DCN_ADD3,
+;;; MULTITASK_BCE_FWD_BWD, DENSE_PREPROC_FWD, SEQ_ATTN_POOL_FWD and SEQ_ATTN_POOL_BWD.
+;;;
+;;; Checks run in the order of the C runtime, so the first error is the same one: argument count and numbers,
+;;; optional operands, module, float values, operands, workspace, launch. The kernels are the PTX image dcn_prod
+;;; of cuda_ptx_catalog.
+;;;
+;;; Seven rules are stricter than in C:
+;;; 1. Every verb asks CUDA for the live capture state before the module is touched, so a graph that the daemon didn't
+;;;    announce can't record an allocation.
+;;; 2. A sticky CUDA status poisons the session. The verb that met it reports its own error, and later ones make no
+;;;    call. A closed session makes none either.
+;;; 3. A null kernel and an address range past 2^64 are errors.
+;;; 4. Retiring a stream waits for it, and a new stream that gets the same handle doesn't get a workspace that a graph
+;;;    of the old one still uses.
+;;; 5. close! refuses while a graph is recorded or alive, also when the graph uses no workspace.
+;;; 6. An object whose release failed is kept and tried again. C forgets it.
+;;; 7. The list of retired buffers has a limit. A verb that needs new memory fails at the limit.
+
+(module cuda_dcn_prod
+  (import dcn_prod_plan :as p)
+  (import dcn_prod_wire :as w)
+  (import dcn_prod_driver :as d)
+  (export dispatch!)
+
+  ;; Operands by slot number, and the handles of the tensors that were found.
+  (struct Operands (slots (vec (? p/Slot))) (touched (list int)))
+
+  ;; Resolves the operands of one kind. A null, stale or malformed handle leaves the slot empty. For an optional
+  ;; operand only 0 means absent, and the others give nil.
+  (def- resolve ((s d/Session) (hs (list any)) (kind sym) (acc Operands)) -> (? Operands)
+    (if (null hs) acc
+      (let* ((h (car hs)) (tok (nth 2 h)))
+        (if (not (eq (nth 1 h) kind))
+          (resolve s (cdr hs) kind acc)
+          (let* ((n (w/parse-u64 tok)) (x (if (null n) nil (d/find-tensor s n))))
+            (cond
+              ((and n x)
+               (resolve s (cdr hs) kind
+                 (make-operands (put (operands-slots acc) (nth 0 h) x) (cons n (operands-touched acc)))))
+              ((and (eq kind 'opt) (or (null n) (not (= n 0)))) nil)
+              (t (resolve s (cdr hs) kind acc))))))))
+
+  ;; Fills in what the planner needs besides the arguments: the SM count, and whether lo <= hi.
+  (def- planner-ints ((v w/Verb) (a w/Parsed) (sms int)) -> (vec int)
+    (let* ((p0 (w/parsed-ints a)) (f (w/parsed-floats a)) (p1 (if (< (w/verb-sms-at v) 0) p0 (put p0 (w/verb-sms-at v) sms))))
+      (if (w/verb-ordered v)
+        ;; A NaN bound is not ordered.
+        (let ((lo (f32-bits->f64 (at f 0))) (hi (f32-bits->f64 (at f 1)))) (put p1 3 (if (or (f64< lo hi) (f64= lo hi)) 1 0)))
+        p1)))
+
+  ;; Launches a planned verb. Its workspace, if any, is ready.
+  (def- (submit! d !e :where (d/Driver d !e))
+      ((s d/Session) (d0 d) (ws (? d/Space)) (v w/Verb) (ints (vec int)) (fs (vec int)) (slots (vec (? p/Slot))) (pl p/Plan)
+       (capture (pair bool bool)))
+    -> (d/Reply d) !e
+    (let ((l (p/pack-launch (w/verb-tag v) ints slots pl (if ws (d/space-part ws) 0) (if ws (d/space-cnt ws) 0) (at fs 0) (at fs 1))))
+      (if (null l)
+        (d/reply-fail s d0 "ERR_INVALID_ARG" (w/verb-refusal v) 0)
+        (d/launch! s d0 (w/verb-name v) l capture))))
+
+  ;; Workspace that the verb needs: none, the counters, or the counters and the planned partial sums.
+  (def- (scratch! d !e :where (d/Driver d !e))
+      ((s d/Session) (d0 d) (v w/Verb) (pl p/Plan) (capture (pair bool bool))) -> (d/Reply d) !e
+    (case (w/verb-workspace v)
+      (none (d/reply-ok s d0 nil))
+      (count (d/workspace! s d0 0 capture))
+      (else (d/workspace! s d0 (p/plan-v1 pl) capture))))
+
+  ;; Plans and launches a verb whose module is loaded.
+  (def- (plan-and-run! d !e :where (d/Driver d !e))
+      ((s d/Session) (d0 d) (v w/Verb) (a w/Parsed) (slots (vec (? p/Slot))) (capture (pair bool bool))) -> (d/Reply d) !e
+    (let* ((ctx (d/session-ctx s)) (fs (w/parsed-floats a)) (ints (planner-ints v a (if ctx (d/context-sms ctx) 0))))
+      (if (and (w/verb-finite v) (not (p/f32-finite? (at fs 0))))
+        (d/reply-fail s d0 "ERR_INVALID_ARG" (cat (w/verb-name v) " needs a finite f32 scale") 0)
+        (let ((pl (p/plan-op (w/verb-tag v) ints slots)))
+          (if (null pl)
+            (d/reply-fail s d0 "ERR_INVALID_ARG" (w/verb-refusal v) 0)
+            (let ((r (scratch! s d0 v pl capture)))
+              (if (null (d/reply-code r)) (submit! (d/reply-session r) (d/reply-driver r) (d/reply-value r) v ints fs slots pl capture) r)))))))
+
+  ;; Runs one verb with its arguments after the verb name. A name that isn't one of the seven gives nil, and the
+  ;; daemon tries its next module. Success has an empty payload.
+  (def (dispatch! d !e :where (d/Driver d !e)) ((s d/Session) (d0 d) (name str) (args (list str))) -> (? (d/Reply d)) !e
+    (let ((v (w/find-verb name)) (no (d/refusal s d0)))
+      (cond
+        ((null v) nil)
+        (no no)
+        (t (let* ((a (w/parse-args v args))
+                  (none (make-operands (vec-make (w/verb-slots v) nil) nil))
+                  (o1 (if (null a) nil (resolve s (w/parsed-handles a) 'opt none)))
+                  (o2 (if (or (null a) (null o1)) nil (resolve s (w/parsed-handles a) 'req o1))))
+             (if (or (null a) (null o2))
+               (d/reply-fail (d/session-with-touched s nil) d0 "ERR_PARSE" (w/verb-usage v) 0)
+               (let ((q (d/probe! (d/session-with-touched s (reverse (operands-touched o2))) d0)))
+                 (if (not (null (d/reply-code q))) q
+                   (let* ((capture (d/reply-value q)) (m (d/ensure-module! (d/reply-session q) (d/reply-driver q) (car capture))))
+                     (if (not (null (d/reply-code m))) m
+                       (plan-and-run! (d/reply-session m) (d/reply-driver m) v a (operands-slots o2) capture)))))))))))
+)
