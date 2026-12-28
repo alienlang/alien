@@ -1,0 +1,74 @@
+;;; Independent CSS axis-resolution and signed-margin placement vectors.
+(import browser.float_bfc :as f)
+(import show :as w)
+
+;; Print every shape scalar and every polygon coordinate, not just acceptance.
+(def- shape-fields ((s f/CssShape)) -> (list any)
+  (list (f/cssshape-kind s) (f/cssshape-p0 s) (f/cssshape-p1 s)
+    (f/cssshape-p2 s) (f/cssshape-p3 s)
+    (f/cssshape-r-tl s) (f/cssshape-r-tr s) (f/cssshape-r-br s) (f/cssshape-r-bl s)
+    (f/cssshape-rv-tl s) (f/cssshape-rv-tr s) (f/cssshape-rv-br s) (f/cssshape-rv-bl s)
+    (f/cssshape-margin s) (f/cssshape-vcount s) (f/cssshape-fill-rule s)))
+
+;; Print both margin and border edges plus the resolved physical side and ID.
+(def- item-fields ((p f/FloatPlacement)) -> (list any)
+  (let ((s (f/floatplacement-item p)))
+    (list (f/floatplacement-placed p) (f/floatitem-id s) (f/floatitem-side s)
+      (f/floatitem-mx0 s) (f/floatitem-my0 s) (f/floatitem-mx1 s) (f/floatitem-my1 s)
+      (f/floatitem-bx0 s) (f/floatitem-by0 s) (f/floatitem-bx1 s) (f/floatitem-by1 s))))
+
+;; Vertex pairs are nonzero, asymmetric, distinct and change on both axes.
+(def- polygon ((n i64) (i i64)) -> str
+  (if (fx>= i n) ")"
+    (cat (if (fx= i 0) "polygon(evenodd," ",")
+      (str (fx+ 3 (fx* i 5))) "px " (str (fx+ 7 (fx* (fxmod (fx* i 17) 257) 11))) "px" (polygon n (fx+ i 1)))))
+
+;; Read all accepted vertices, including non-first indices at the exact cap.
+(def- vertices ((s f/CssShape) (i i64)) -> (list i64)
+  (if (fx>= i (fx* 2 (f/cssshape-vcount s))) nil
+    (cons (i64-vec-ref (f/cssshape-verts s) i) (vertices s (fx+ i 1)))))
+
+;; Rejected shapes carry the actual SHAPE-NONE record, not a literal success bit.
+(def- bad-shape ((label str) (raw str)) -> str
+  (w/check label (shape-fields (f/parse-shape-outside raw 992 640 29))
+    (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+
+;; Independent expected scalars resolve percentages against different axes.
+(def- shapes () -> str
+  (let ((s (f/parse-shape-outside
+             "inset(15% 25% 25% 7.5px round 3px 5px 7px 9px / 4px 6px 8px 10px)"
+             992 640 29))
+        (p (f/parse-shape-outside (polygon 256 0) 32768 65536 29)))
+    (cat
+      (w/check "shape.ellipse.base"
+        (shape-fields (f/parse-shape-outside "ellipse(7px 11px at 23px 37px)" 992 640 29))
+        (list 2 368 592 112 176 0 0 0 0 0 0 0 0 29 0 0))
+      (w/check "shape.inset.axes" (shape-fields s) (list 3 96 248 160 120 48 80 112 144 64 96 128 160 29 0 0))
+      (w/check "shape.vertices.N" (list (shape-fields p) (vertices p 0))
+        (list (list 4 0 0 0 0 0 0 0 0 0 0 0 0 29 256 1) (list 48 112 128 3104 208 6096 288 9088 368 12080 448 15072 528 18064 608 21056 688 24048 768 27040 848 30032 928 33024 1008 36016 1088 39008 1168 42000 1248 44992 1328 2752 1408 5744 1488 8736 1568 11728 1648 14720 1728 17712 1808 20704 1888 23696 1968 26688 2048 29680 2128 32672 2208 35664 2288 38656 2368 41648 2448 44640 2528 2400 2608 5392 2688 8384 2768 11376 2848 14368 2928 17360 3008 20352 3088 23344 3168 26336 3248 29328 3328 32320 3408 35312 3488 38304 3568 41296 3648 44288 3728 2048 3808 5040 3888 8032 3968 11024 4048 14016 4128 17008 4208 20000 4288 22992 4368 25984 4448 28976 4528 31968 4608 34960 4688 37952 4768 40944 4848 43936 4928 1696 5008 4688 5088 7680 5168 10672 5248 13664 5328 16656 5408 19648 5488 22640 5568 25632 5648 28624 5728 31616 5808 34608 5888 37600 5968 40592 6048 43584 6128 1344 6208 4336 6288 7328 6368 10320 6448 13312 6528 16304 6608 19296 6688 22288 6768 25280 6848 28272 6928 31264 7008 34256 7088 37248 7168 40240 7248 43232 7328 992 7408 3984 7488 6976 7568 9968 7648 12960 7728 15952 7808 18944 7888 21936 7968 24928 8048 27920 8128 30912 8208 33904 8288 36896 8368 39888 8448 42880 8528 640 8608 3632 8688 6624 8768 9616 8848 12608 8928 15600 9008 18592 9088 21584 9168 24576 9248 27568 9328 30560 9408 33552 9488 36544 9568 39536 9648 42528 9728 288 9808 3280 9888 6272 9968 9264 10048 12256 10128 15248 10208 18240 10288 21232 10368 24224 10448 27216 10528 30208 10608 33200 10688 36192 10768 39184 10848 42176 10928 45168 11008 2928 11088 5920 11168 8912 11248 11904 11328 14896 11408 17888 11488 20880 11568 23872 11648 26864 11728 29856 11808 32848 11888 35840 11968 38832 12048 41824 12128 44816 12208 2576 12288 5568 12368 8560 12448 11552 12528 14544 12608 17536 12688 20528 12768 23520 12848 26512 12928 29504 13008 32496 13088 35488 13168 38480 13248 41472 13328 44464 13408 2224 13488 5216 13568 8208 13648 11200 13728 14192 13808 17184 13888 20176 13968 23168 14048 26160 14128 29152 14208 32144 14288 35136 14368 38128 14448 41120 14528 44112 14608 1872 14688 4864 14768 7856 14848 10848 14928 13840 15008 16832 15088 19824 15168 22816 15248 25808 15328 28800 15408 31792 15488 34784 15568 37776 15648 40768 15728 43760 15808 1520 15888 4512 15968 7504 16048 10496 16128 13488 16208 16480 16288 19472 16368 22464 16448 25456 16528 28448 16608 31440 16688 34432 16768 37424 16848 40416 16928 43408 17008 1168 17088 4160 17168 7152 17248 10144 17328 13136 17408 16128 17488 19120 17568 22112 17648 25104 17728 28096 17808 31088 17888 34080 17968 37072 18048 40064 18128 43056 18208 816 18288 3808 18368 6800 18448 9792 18528 12784 18608 15776 18688 18768 18768 21760 18848 24752 18928 27744 19008 30736 19088 33728 19168 36720 19248 39712 19328 42704 19408 464 19488 3456 19568 6448 19648 9440 19728 12432 19808 15424 19888 18416 19968 21408 20048 24400 20128 27392 20208 30384 20288 33376 20368 36368 20448 39360)))
+      (bad-shape "shape.vertices.N+1" (polygon 257 0))
+      (bad-shape "shape.unit.refusal" "ellipse(7qu 11px at 23px 37px)")
+      (bad-shape "shape.radius.refusal" "ellipse(-7px 11px at 23px 37px)")
+      (bad-shape "shape.tail.refusal" "ellipse(7px 11px at 23px 37px) extra")
+      (bad-shape "shape.box.refusal" "margin-box ellipse(7px 11px at 23px 37px) margin-box"))))
+
+;; Logical sides in RTL resolve oppositely; all four margins participate with mixed signs.
+(def- placements () -> str
+  (let* ((ctx (f/float-ctx-new-full -173 43 1507 1 2))
+         (a (f/float-place-shaped ctx 17 4 61 263 179 -23 37 41 -19 0 nil))
+         (b (f/float-place-shaped (f/floatplacement-ctx a) 29 3 83 311 227 29 -31 -17 47 0 nil))
+         (c (f/float-place-shaped (f/floatplacement-ctx b) 43 4 97 197 149 -13 23 31 -17 3 nil))
+         (bc (f/float-place-shaped (f/floatplacement-ctx a) 31 3 83 311 227 29 -31 -17 47 1 nil)))
+    (cat
+      (w/check "float.left.signed" (item-fields a) (list t 17 1 -173 61 108 258 -192 38 71 217))
+      (w/check "float.right.signed" (item-fields b) (list t 29 2 1007 83 1334 322 1054 112 1365 339))
+      (w/check "float.clear.left" (item-fields bc) (list t 31 2 1007 258 1334 497 1054 287 1365 514))
+      (w/check "float.limit.N"
+        (list (f/floatplacement-placed b) (f/floatctx-count (f/floatplacement-ctx b))
+          (f/floatctx-dropped (f/floatplacement-ctx b)) (item-fields b)) (list t 2 0 (list t 29 2 1007 83 1334 322 1054 112 1365 339)))
+      (w/check "float.limit.N+1"
+        (list (f/floatplacement-placed c) (f/floatctx-count (f/floatplacement-ctx c))
+          (f/floatctx-dropped (f/floatplacement-ctx c)) (item-fields c)) (list nil 2 1 (list nil 43 1 -173 322 30 489 -190 309 7 458))))))
+
+;; No environment, random input, external font, or platform-dependent rendering.
+(def xa-cli-main () -> i64 !io (w/finish (cat (shapes) (placements))))

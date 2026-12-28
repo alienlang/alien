@@ -1,0 +1,13 @@
+;;; Exact comparisons print the actual computed values, including refusal results.
+(module show
+  (export check finish)
+
+  ;; Preserve a named computed result or fail at exactly that assertion.
+  (def (check a) ((label str) (got a) (want a)) -> str
+    (if (equal got want)
+      (cat label "=" (str got) "\n")
+      (error (cat "assertion " label ": got " (str got) "; want " (str want)))))
+
+  ;; A successful fixture always ends with the shared harness completion marker.
+  (def finish ((text str)) -> i64 !io
+    (progn (print (cat text "complete")) 0)))

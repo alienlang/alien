@@ -1,0 +1,55 @@
+;;; Python substring/whole-word scanning and independently derived Q4 rectangles.
+(import browser.reader :as rdr)
+(import browser.layout :as lay)
+(import browser.aml_ast :as ast)
+(import show :as w)
+
+;; Nonzero unequal padding, signed origin, and non-default font drive the rectangles.
+(def- style () -> ast/ComputedStyle
+  (ast/make-computedstyle 877 631 17 23 991 733 17 19 23 29 -7 11 -13 31
+    305419896 591751049 878082202 37 41 43 368 211 2 3 5))
+
+;; Use real LayoutBox inputs; unrelated fields remain distinct rather than identity defaults.
+(def- box ((lines (list str))) -> lay/LayoutBox
+  (lay/make-layoutbox 43 7 (lay/make-rectq4 -137 83 877 631) (style)
+    "fallback ignored" lines 17 "https://example.org/article" nil 991))
+
+;; Print every returned match, its full rectangle and retained snippet.
+(def- matches ((xs (vec rdr/FindMatch)) (i i64)) -> (list any)
+  (if (fx>= i (len xs)) nil
+    (let* ((m (at xs i)) (r (rdr/findmatch-rect m)))
+      (cons (list (rdr/findmatch-byte-off m)
+              (list (lay/rectq4-x r) (lay/rectq4-y r) (lay/rectq4-w r) (lay/rectq4-h r))
+              (rdr/findmatch-snippet m)) (matches xs (fx+ i 1))))))
+
+;; Print active position, refusal/truncation bit, and all computed match values.
+(def- fields ((s rdr/FindResult)) -> (list any)
+  (list (rdr/findresult-active-idx s) (rdr/findresult-truncated s) (matches (rdr/findresult-matches s) 0)))
+
+;; Bounded query builder retains a nonzero unequal four-byte pattern.
+(def- query ((n i64)) -> str (if (fx<= n 0) "" (cat "abCd" (query (fx- n 1)))))
+
+;; Case and word-boundary variants exercise later offsets and more than one line.
+(def- scanning () -> str
+  (let ((b (box (list "zz amber! AMBER? amber_x amber." "qq AMber: amber; ambermore."))))
+    (cat
+      (w/check "find.case.insensitive" (fields (rdr/find-in-page b "amber" nil nil 13)) (list 0 nil (list (list 3 (list 468 180 960 288) "zz amber! AMBER? amb") (list 10 (list 1812 180 960 288) "zz amber! AMBER? amber_x am") (list 17 (list 3156 180 960 288) "ber! AMBER? amber_x amber.") (list 25 (list 4692 180 960 288) "ER? amber_x amber.") (list 3 (list 468 670 960 288) "qq AMber: amber; amb") (list 10 (list 1812 670 960 288) "qq AMber: amber; ambermore.") (list 17 (list 3156 670 960 288) "ber: amber; ambermore."))))
+      (w/check "find.case.sensitive" (fields (rdr/find-in-page b "AMBER" t nil 13)) (list 0 nil (list (list 10 (list 1812 180 960 288) "zz amber! AMBER? amber_x am"))))
+      (w/check "find.whole.word" (fields (rdr/find-in-page b "amber" nil t 13)) (list 0 nil (list (list 3 (list 468 180 960 288) "zz amber! AMBER? amb") (list 10 (list 1812 180 960 288) "zz amber! AMBER? amber_x am") (list 25 (list 4692 180 960 288) "ER? amber_x amber.") (list 3 (list 468 670 960 288) "qq AMber: amber; amb") (list 10 (list 1812 670 960 288) "qq AMber: amber; ambermore."))))
+      (w/check "find.no.match" (fields (rdr/find-in-page b "coral" t t 13)) (list -1 nil (list ))))))
+
+;; Exact three matches are not truncated; a fourth candidate sets the actual bit.
+(def- limits () -> str
+  (let ((q (query 64)))
+    (cat
+      (w/check "find.limit.N"
+        (fields (rdr/find-in-page (box (list "zz amber! amber?" "qq amber.")) "amber" nil t 3)) (list 0 nil (list (list 3 (list 468 180 960 288) "zz amber! amber?") (list 10 (list 1812 180 960 288) "zz amber! amber?") (list 3 (list 468 670 960 288) "qq amber."))))
+      (w/check "find.limit.N+1"
+        (fields (rdr/find-in-page (box (list "zz amber! amber?" "qq amber. amber!")) "amber" nil t 3)) (list 0 t (list (list 3 (list 468 180 960 288) "zz amber! amber?") (list 10 (list 1812 180 960 288) "zz amber! amber?") (list 3 (list 468 670 960 288) "qq amber. amber!"))))
+      (w/check "find.query.N"
+        (fields (rdr/find-in-page (box (list (cat "zz " q "!") (cat "qq " q "?"))) q t nil 7)) (list 0 nil (list (list 3 (list 468 180 49152 288) "zz abCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCd!") (list 3 (list 468 670 49152 288) "qq abCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCdabCd?"))))
+      (w/check "find.query.N+1"
+        (fields (rdr/find-in-page (box (list (cat "zz " q "Z!") (cat "qq " q "Z?"))) (cat q "Z") t nil 7)) (list -1 nil (list ))))))
+
+;; Pure deterministic find-in-page outputs are checked before parity comparison.
+(def xa-cli-main () -> i64 !io (w/finish (cat (scanning) (limits))))

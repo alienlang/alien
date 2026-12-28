@@ -1,0 +1,54 @@
+;;; Independent splice and one-shot clipboard state-machine vectors.
+(import browser.widgets :as wid)
+(import result :as res)
+(import show :as w)
+
+;; Two distinct fields ensure the requested non-first ID is actually selected.
+(def- state ((kind i64)) -> wid/WidgetState
+  (wid/widget-key-move
+    (wid/widget-focus
+      (wid/widget-register-field
+        (wid/widget-register-field (wid/widget-state-new t) 17 0 "other" nil (vec "red" "blue" "green") 11)
+        43 kind "aB7q" t (vec "teal" "amber" "violet") 7) 43) -2))
+
+;; Print the selected field value and the actual moved caret.
+(def- field ((s wid/WidgetState)) -> (list any)
+  (list (wid/formfield-value (get (wid/widgetstate-fields s) 43)) (wid/widgetstate-caret-pos s)))
+
+;; Insert in the middle, reach the inclusive ceiling, then refuse only the eighth byte.
+(def- editing () -> str
+  (let* ((s (state 0)) (a (wid/widget-key-char s 75))
+         (b (wid/widget-key-char (wid/widget-key-move a 2) 33))
+         (c (wid/widget-key-char b 63)))
+    (cat
+      (w/check "widget.insert.middle" (field a) (list "aBK7q" 3))
+      (w/check "widget.limit.N" (field c) (list "aBK7q!?" 7))
+      (w/check "widget.limit.N+1" (field (wid/widget-key-char c 90)) (list "aBK7q!?" 7))
+      (w/check "widget.char.low" (field (wid/widget-key-char s 31)) (list "aB7q" 2))
+      (w/check "widget.char.high" (field (wid/widget-key-char s 127)) (list "aB7q" 2))
+      (w/check "widget.kind.refusal" (field (wid/widget-key-char (state 2) 75)) (list "aB7q" 2)))))
+
+;; Return actual copied text or the complete actual refusal reason.
+(def- copied ((s wid/WidgetState)) -> str
+  (match (wid/widget-copy-selection s)
+    ((res/Ok x) (cdr x)) ((res/Err e) e)))
+
+;; Feed the returned state into replay, rather than fabricating an ungranted state.
+(def- replay ((s wid/WidgetState)) -> str
+  (match (wid/widget-copy-selection s)
+    ((res/Ok x) (copied (car x))) ((res/Err e) e)))
+
+;; Reversed, nonempty, interior selection; each refusal changes only its named rule.
+(def- clipboard () -> str
+  (let* ((s (wid/widget-select-extend
+              (wid/widget-select-start (state 0) 43 "amber violet coral teal" 18) 6))
+         (g (wid/widget-grant-clipboard s))
+         (empty (wid/widget-grant-clipboard (wid/widget-select-extend s 18))))
+    (cat
+      (w/check "clipboard.reversed" (copied g) "violet coral")
+      (w/check "clipboard.no.grant" (copied s) "ERR_CAP_CLIPBOARD: one-shot user-gesture clipboard write grant required")
+      (w/check "clipboard.replay" (replay g) "ERR_CAP_CLIPBOARD: one-shot user-gesture clipboard write grant required")
+      (w/check "clipboard.collapsed" (copied empty) "ERR_CLIPBOARD_EMPTY: no selected text to copy"))))
+
+;; Pure state transitions expose both successful values and precise refusals.
+(def xa-cli-main () -> i64 !io (w/finish (cat (editing) (clipboard))))
