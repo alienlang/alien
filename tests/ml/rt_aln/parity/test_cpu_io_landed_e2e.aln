@@ -1,0 +1,1395 @@
+;;; tests/ml/rt_aln/parity/test_cpu_io_landed_e2e.aln -- Landed Pure-Alien CPU and IO end to end
+;;;
+;;; One compiled program imports all ten landed cpu modules and all twelve landed io modules,
+;;; and nothing else beyond lib. It trains a tokenizer, embedding, f32, BF16, FP8 and W4 model
+;;; through their combined registry, persists the result in every landed file and transport
+;;; format, and predicts again in fresh sessions. Run it through the rt_aln runner, or link it
+;;; with --lib-dir lib, --lib-dir ext/ml/rt_aln, and the dl, pthread and m libraries. The --serial
+;;; flag pins the CPU pool to one thread for Valgrind; a normal run requires at least four.
+
+(import cpu.rt_iface :as rt)
+(import cpu.ops :as ops)
+(import cpu.bf16 :as bf)
+(import cpu.fp8 :as fp8)
+(import cpu.tbe :as tbe)
+(import cpu.quant_extra :as qx)
+(import cpu.fast_lowbit_gemm :as fast)
+(import cpu.simd_kernels :as sk)
+(import cpu.thread_pool :as tp)
+(import cpu.mt_accel :as mt)
+(import io.register :as io)
+(import io.path_guard :as pg)
+(import io.bulk_io :as bulk)
+(import io.checkpoint :as ckpt)
+(import io.tokenizer_io :as tok)
+(import io.safetensors :as stio)
+(import io.safetensors_w4 :as stw4)
+(import io.gguf :as gg)
+(import io.npy :as npy)
+(import io.dlpack :as dl)
+(import io.shm :as shm)
+(import io.wire_codec :as wire)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-setenv "setenv" ((key c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((key c-str)) -> i32)
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-shm-open "shm_open" ((name c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-shm-unlink "shm_unlink" ((name c-str)) -> i32)
+
+;; The shared registry and pool, the private IO root, the pool width and a native check counter.
+;; A model is a list of wire handles in the order that model-names gives.
+(struct Rig (reg rt/VerbRegistry) (pool tp/CpuPool) (cnt i64) (root str) (threads i64) (fds i64))
+
+;; Activations and quantized operands from one forward pass, kept for the backward pass and parity.
+(struct Act (pooled str) (x str) (z1 str) (a1 str) (h2 str) (h3 str) (logits str)
+            (codes str) (scales str) (packed str) (zeros str)
+            (qa str) (qw str) (sa str) (sw str) (abf str) (wbf str))
+
+;; Counts one assertion and stops the suite with its name when it fails.
+;; A whole-tensor byte comparison counts once, rather than once per byte.
+(def- check! ((r Rig) (label str) (yes bool)) -> i64 !ffi
+  (ffi-write-i64 (rig-cnt r) 0 (fx+ (ffi-read-i64-fx (rig-cnt r) 0) 1))
+  (if yes 0 (error (cat "CPU+IO E2E failed: " label))))
+
+;; Index of the first differing byte in a and b, or n when their first n bytes agree.
+(def- first-byte-diff ((a str) (b str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (not (fx= (byte a i) (byte b i)))) i
+    (first-byte-diff a b (fx+ i 1) n)))
+
+;; One short rendering of a value. Byte strings give only their size, because a failed
+;; tensor comparison has no business dumping a hundred kilobytes of raw payload.
+(def- short-value ((x any)) -> str
+  (if (stringp x) (cat "<" (str (len x)) " bytes>")
+    (let ((text (format-sexp x)))
+      (if (fx<= (len text) 160) text
+        (cat (sub text 0 160) "...[" (str (len text)) " chars]")))))
+
+;; Trims a child process transcript to something a failure line can carry.
+(def- brief ((text str)) -> str
+  (if (fx<= (len text) 300) text
+    (cat (sub text 0 300) "...[" (str (len text)) " chars]")))
+
+;; Describes only the first difference between two byte strings, and short forms otherwise.
+(def- diff-summary ((want any) (got any)) -> str
+  (if (and (stringp want) (stringp got))
+    (let* ((nw (len want)) (ng (len got)) (n (if (fx< nw ng) nw ng))
+           (i (first-byte-diff want got 0 n)))
+      (cat ": want " (str nw) " bytes, got " (str ng) " bytes"
+           (if (fx< i n)
+             (cat ", first difference at byte " (str i)
+                  " (want " (str (byte want i)) ", got " (str (byte got i)) ")")
+             ", and one is a prefix of the other")))
+    (cat ": want " (short-value want) ", got " (short-value got))))
+
+;; Checks equality. A failure names the first difference instead of either whole value.
+(def- check-eq! ((r Rig) (label str) (want any) (got any)) -> i64 !ffi
+  (let ((yes (equal want got)))
+    (check! r (if yes label (cat label (diff-summary want got))) yes)))
+
+;; Unwraps a runtime result, keeping its structured error in the failure text.
+(def- need ((label str) (x (pair sym any))) -> any
+  (if (eq (car x) 'ok) (cdr x)
+    (error (cat label ": " (rt/rterr-code (cdr x)) " " (rt/rterr-msg (cdr x))))))
+
+;; Dispatches one verb that must succeed through the combined registry.
+(def- call ((r Rig) (st rt/RtState) (verb str) (args (list str))) -> any (!ffi !dyn)
+  (need verb (rt/verb-dispatch (rig-reg r) st verb args)))
+
+;; Dispatches a verb whose result is a new tensor handle.
+(def- run ((r Rig) (st rt/RtState) (verb str) (args (list str))) -> str (!ffi !dyn)
+  (str (call r st verb args)))
+
+;; Requires one exact structured refusal.
+(def- refused! ((r Rig) (label str) (x (pair sym any)) (code str)) -> i64 !ffi
+  (check! r (cat label " refuses with " code)
+          (and (eq (car x) 'err) (equal (rt/rterr-code (cdr x)) code))))
+
+;; Allocates a zeroed host tensor.
+(def- alloc ((st rt/RtState) (dt i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (need "allocate" (rt/rt-tensor-alloc! st dt shape nil)))
+
+;; Gives a slot's wire handle.
+(def- h ((x rt/TensorSlot)) -> str (str (rt/tensorslot-handle x)))
+
+;; Looks up a live tensor by wire handle.
+(def- slot ((st rt/RtState) (x str)) -> rt/TensorSlot !ffi
+  (need (cat "live tensor " x) (rt/rt-tensor-get st (int x))))
+
+;; Gives the host pointer of a live tensor.
+(def- ptr ((st rt/RtState) (x str)) -> i64 !ffi (rt/tensorslot-host-ptr (slot st x)))
+
+;; Copies every byte of a live tensor, including an empty one.
+(def- bytes-of ((st rt/RtState) (x str)) -> str !ffi
+  (let ((a (slot st x)))
+    (if (fx= (rt/tensorslot-nbytes a) 0) ""
+      (ffi-read-str (rt/tensorslot-host-ptr a) (rt/tensorslot-nbytes a)))))
+
+;; Live tensor count in the state header, as the landed unit suites read it.
+(def- live ((st rt/RtState)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw st) 8))
+
+;; Descriptors of this process, including the descriptor that lists them.
+(def- fd-count () -> i64 !fs-ro (length (sys-readdir "/proc/self/fd")))
+
+;; Names of the model, its optimizer row accumulator, its CSR batch and its target.
+(def- model-names () -> (list str)
+  (list "emb" "acc" "w1" "b1" "w2" "b2" "w3" "b3" "head" "bhead" "rows" "indices" "bags" "target"))
+
+;; Shapes in model-names order.
+(def- model-shapes () -> (list (list i64))
+  (list (list 24 16) (list 24) (list 32 128) (list 128) (list 128 128) (list 128)
+        (list 128 64) (list 64) (list 8 64) (list 8) (list 3) (list 384) (list 257) (list 128 8)))
+
+;; CSR arguments for two tables, 128 bags each and no per-sample weights.
+(def- csr ((m (list str))) -> (list str)
+  (list (nth 10 m) (nth 11 m) (nth 12 m) "none" "128" "2"))
+
+;; Fills f32 elements with signed dyadic values. Neighbors differ in sign and size,
+;; and every value stays exact in binary32.
+(def- fill-f32! ((p i64) (i i64) (n i64) (seed i64) (denom f64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (ffi-write-f32 p (fx* i 4)
+                     (f64/ (f64 (fx- (fxmod (fx+ (fx* i 37) seed) 97) 48)) denom))
+      (fill-f32! p (fx+ i 1) n seed denom))))
+
+;; Makes one deterministic f32 tensor.
+(def- make-f32 ((st rt/RtState) (shape (list i64)) (seed i64) (denom f64)) -> str !ffi
+  (let ((x (alloc st (rt/DT-F32) shape)))
+    (fill-f32! (rt/tensorslot-host-ptr x) 0 (rt/tensorslot-numel x) seed denom)
+    (h x)))
+
+;; Writes a short i64 list.
+(def- fill-i64! ((p i64) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0
+    (progn (ffi-write-i64 p (fx* i 8) (car xs)) (fill-i64! p (fx+ i 1) (cdr xs)))))
+
+;; Makes one i64 tensor from a list.
+(def- make-i64 ((st rt/RtState) (xs (list i64))) -> str !ffi
+  (let ((x (alloc st (rt/DT-I64) (list (length xs)))))
+    (fill-i64! (rt/tensorslot-host-ptr x) 0 xs)
+    (h x)))
+
+;; True when one binary32 word is finite.
+(def- finite32? ((bits i64)) -> bool (not (fx= (fxand bits 2139095040) 2139095040)))
+
+;; True when a double is finite. Subtracting NaN or either infinity from itself gives NaN,
+;; which is the one value that isn't equal to zero here.
+(def- finite64? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+;; True when a difference is finite and no larger than its bound. Spelling the comparison
+;; this way round matters: every comparison with NaN is false, so "not greater than" would
+;; wave a NaN through, and the explicit finite checks reject both infinities as well.
+(def- within? ((d f64) (bound f64)) -> bool
+  (and (finite64? d) (finite64? bound) (not (f64< d 0.0))
+       (or (f64< d bound) (f64= d bound))))
+
+;; Scans an f32 tensor and returns (all-finite . any-nonzero).
+(def- scan-f32 ((p i64) (i i64) (n i64) (fin bool) (nz bool)) -> (pair bool bool) !ffi
+  (if (fx>= i n) (cons fin nz)
+    (let ((bits (ffi-read-u32 p (fx* i 4))))
+      (scan-f32 p (fx+ i 1) n (and fin (finite32? bits))
+                (or nz (not (fx= (fxand bits 2147483647) 0)))))))
+
+;; Requires a usable activation or gradient: every lane finite, and at least one lane nonzero.
+(def- usable! ((r Rig) (st rt/RtState) (label str) (x str)) -> i64 !ffi
+  (let* ((a (slot st x)) (seen (scan-f32 (rt/tensorslot-host-ptr a) 0 (rt/tensorslot-numel a) t nil)))
+    (check! r (cat label " is finite and nonzero") (and (car seen) (cdr seen)))))
+
+;; Checks dtype and shape as one assertion.
+(def- metadata! ((r Rig) (st rt/RtState) (label str) (x str) (dt i64) (shape (list i64))) -> i64 !ffi
+  (let ((a (slot st x)))
+    (check! r (cat label " metadata")
+            (and (fx= (rt/tensorslot-dtype a) dt) (equal (rt/tensorslot-shape a) shape)))))
+
+;; Independent f64 dot product. Binary32 products are exact in f64, so this order
+;; is the only rounding choice that the production kernels have to match.
+(def- dot ((a i64) (ai i64) (as i64) (b i64) (bi i64) (bs i64) (k i64) (acc f64)) -> f64 !ffi
+  (if (fx= k 0) acc
+    (dot a (fx+ ai as) as b (fx+ bi bs) bs (fx- k 1)
+         (f64+ acc (f64* (ffi-read-f32 a (fx* ai 4)) (ffi-read-f32 b (fx* bi 4)))))))
+
+;; Compares y with op(x) times op(w). Plain x is [m,k] and plain w is [k,n]; at reads x
+;; as [k,m] and nt reads w as [n,k], through strides rather than a transposed copy, so a
+;; kernel that drops or repeats a transposed row has nowhere to hide.
+(def- dense-loop! ((label str) (x i64) (w i64) (y i64) (m i64) (n i64) (k i64)
+                   (at bool) (nt bool) (i i64) (end i64)) -> i64 !ffi
+  (if (fx>= i end) 0
+    (let* ((row (fx/ i n)) (col (fxmod i n)) (bits (ffi-read-u32 y (fx* i 4)))
+           (want (dot x (if at row (fx* row k)) (if at m 1)
+                      w (if nt (fx* col k) col) (if nt 1 n) k 0.0)))
+      (if (not (and (finite64? want) (finite32? bits)))
+        (error (cat label ": lane " (str i) " isn't finite")) 0)
+      (if (not (u64= (f64->f32-bits want) bits))
+        (error (cat label ": first difference at lane " (str i)
+                    " (want " (f64->str want) ", got " (f64->str (ffi-read-f32 y (fx* i 4))) ")")) 0)
+      (dense-loop! label x w y m n k at nt (fx+ i 1) end))))
+
+;; Counts a full dense reference comparison as one check, with either operand transposed.
+(def- dense-flags! ((r Rig) (st rt/RtState) (label str) (x str) (w str) (y str)
+                    (m i64) (n i64) (k i64) (at bool) (nt bool)) -> i64 !ffi
+  (dense-loop! label (ptr st x) (ptr st w) (ptr st y) m n k at nt 0 (fx* m n))
+  (check! r (cat label " matches a plain f64 loop in every lane") t))
+
+;; A dense comparison whose left operand isn't transposed.
+(def- dense! ((r Rig) (st rt/RtState) (label str) (x str) (w str) (y str)
+              (m i64) (n i64) (k i64) (nt bool)) -> i64 !ffi
+  (dense-flags! r st label x w y m n k nil nt))
+
+;; Largest absolute difference between two f32 tensors of one size. A NaN or infinite
+;; lane on either side makes the whole difference infinite: comparing a NaN difference
+;; against the running best is always false, so without this the lane would simply vanish.
+(def- max-diff ((a i64) (b i64) (i i64) (n i64) (best f64)) -> f64 !ffi
+  (cond
+    ((fx>= i n) best)
+    ((not (and (finite32? (ffi-read-u32 a (fx* i 4)))
+               (finite32? (ffi-read-u32 b (fx* i 4)))))
+     (f64/ 1.0 0.0))
+    (t
+     (let* ((d (f64- (ffi-read-f32 a (fx* i 4)) (ffi-read-f32 b (fx* i 4))))
+            (v (if (f64< d 0.0) (f64- 0.0 d) d)))
+       (max-diff a b (fx+ i 1) n (if (f64> v best) v best))))))
+
+;; Requires two same-sized tensors to stay within a stated quantization bound.
+(def- close! ((r Rig) (st rt/RtState) (label str) (a str) (b str) (bound f64)) -> i64 !ffi
+  (let* ((n (rt/tensorslot-numel (slot st a)))
+         (d (max-diff (ptr st a) (ptr st b) 0 n 0.0)))
+    (check! r (cat label " stays within " (f64->str bound)
+                   " (largest difference " (f64->str d) ")")
+            (within? d bound))))
+
+;; ---- Input batch ----
+
+;; Text for 256 token positions, over an eight-letter ranked vocabulary.
+(def- batch-text ((i i64) (acc (list str))) -> str
+  (if (fx>= i 256) (string-join (reverse acc) "")
+    (let ((c (fxmod (fx+ (fx* i 5) (fx/ i 16)) 8)))
+      (batch-text (fx+ i 1) (cons (sub "abcdefgh" c (fx+ c 1)) acc)))))
+
+;; Runs one planned tokenizer command and returns the new context with its result.
+(def- tok-call ((r Rig) (st rt/RtState) (ctx tok/TokenizerIo) (verb str) (args (list str)))
+  -> (pair tok/TokenizerIo any) (!ffi !dyn !fs !fs-ro !try)
+  (let ((out (tok/run-tokenizer-io! ctx st (call r st verb args))))
+    (cons (car out) (need verb (cdr out)))))
+
+;; Encodes the batch text with the landed ranked tokenizer, then decodes it back.
+(def- token-ids ((r Rig) (st rt/RtState)) -> str (!ffi !dyn !fs !fs-ro !try)
+  (write-file (cat (rig-root r) "/ranks.tiktoken")
+              "YQ== 0\nYg== 1\nYw== 2\nZA== 3\nZQ== 4\nZg== 5\nZw== 6\naA== 7\n")
+  (let* ((loaded (tok-call r st (tok/tokenizer-io-new) "TOK_LOAD_TIKTOKEN" (list "ranks.tiktoken")))
+         (text (batch-text 0 nil))
+         (size (tok-call r st (car loaded) "TOK_VOCAB_SIZE" (list (str (cdr loaded)))))
+         (enc (tok-call r st (car size) "TOK_ENCODE" (list (str (cdr loaded)) "i64" text)))
+         (ids (str (get (cdr enc) "handle")))
+         (dec (tok-call r st (car enc) "TOK_DECODE" (list (str (cdr loaded)) ids))))
+    (check-eq! r "tokenizer vocabulary" 8 (cdr size))
+    (check-eq! r "tokenizer encodes every position" 256 (get (cdr enc) "count"))
+    (check-eq! r "tokenizer decode round trip" text (cdr dec))
+    (let* ((closed (tok-call r st (car dec) "TOK_CLOSE" (list (str (cdr loaded)))))
+           (_v (progn (write-file (cat (rig-root r) "/vocab.json") "{\"a\":0,\"b\":1,\"ab\":2}")
+                      (write-file (cat (rig-root r) "/merges.txt") "a b\n") 0))
+           (bpe (tok-call r st (car closed) "TOK_LOAD_BPE" (list "vocab.json" "merges.txt")))
+           (enc2 (tok-call r st (car bpe) "TOK_ENCODE" (list (str (cdr bpe)) "i32" "abab")))
+           (dec2 (tok-call r st (car enc2) "TOK_DECODE"
+                           (list (str (cdr bpe)) (str (get (cdr enc2) "handle"))))))
+      (check-eq! r "BPE merges the batch alphabet" 2 (get (cdr enc2) "count"))
+      (check-eq! r "BPE decode round trip" "abab" (cdr dec2))
+      (tok-call r st (car dec2) "TOK_CLOSE" (list (str (cdr bpe)))))
+    ids))
+
+;; Categorical index for each row, over a 16-row table.
+(def- fill-cats! ((p i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 128) 0
+    (progn (ffi-write-i64 p (fx* i 8) (fxmod (fx+ (fx* i 7) 3) 16)) (fill-cats! p (fx+ i 1)))))
+
+;; Bag offsets: two tokens per bag in table 0, then one category per bag in table 1.
+(def- fill-bags! ((p i64) (i i64)) -> i64 !ffi
+  (if (fx> i 256) 0
+    (progn
+      (ffi-write-i64 p (fx* i 8) (if (fx<= i 128) (fx* i 2) (fx+ 256 (fx- i 128))))
+      (fill-bags! p (fx+ i 1)))))
+
+;; Soft class targets, with one raised class per row.
+(def- fill-target! ((p i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 1024) 0
+    (progn
+      (ffi-write-f32 p (fx* i 4) (if (fx= (fxmod i 8) (fxmod (fx/ i 8) 8)) 0.75 -0.125))
+      (fill-target! p (fx+ i 1)))))
+
+;; Builds the initial weights and the fixed batch in one fresh session.
+(def- initial-model ((r Rig) (st rt/RtState)) -> (list str) (!ffi !dyn !fs !fs-ro !try)
+  (let* ((cats (alloc st (rt/DT-I64) (list 128))) (bags (alloc st (rt/DT-I64) (list 257)))
+         (target (alloc st (rt/DT-F32) (list 128 8))) (tokens (token-ids r st)))
+    (fill-cats! (rt/tensorslot-host-ptr cats) 0)
+    (fill-bags! (rt/tensorslot-host-ptr bags) 0)
+    (fill-target! (rt/tensorslot-host-ptr target) 0)
+    (list (make-f32 st (list 24 16) 11 64.0) (h (alloc st (rt/DT-F32) (list 24)))
+          (make-f32 st (list 32 128) 7 256.0) (make-f32 st (list 128) 3 1024.0)
+          (make-f32 st (list 128 128) 19 512.0) (make-f32 st (list 128) 5 1024.0)
+          (make-f32 st (list 128 64) 23 512.0) (make-f32 st (list 64) 13 1024.0)
+          (make-f32 st (list 8 64) 29 128.0) (make-f32 st (list 8) 17 512.0)
+          (make-i64 st (list 0 8 24))
+          (run r st "CAT" (list "0" tokens (h cats)))
+          (h bags) (h target))))
+
+;; ---- Forward and backward ----
+
+;; Quantizes the master head through the safetensors W4 loader, with group 32 scales.
+;; Training and deployment therefore see the same codes that a saved model carries.
+(def- w4-head ((r Rig) (st rt/RtState) (head str)) -> (list str) (!ffi !dyn)
+  (let* ((w (call r st "ST_SAVE_BEGIN" (list "w4-scratch.safetensors")))
+         (_a (call r st "ST_SAVE_ADD" (list w "head" head)))
+         (_c (call r st "ST_SAVE_COMMIT" (list w)))
+         (fid (car (s/split-ws (call r st "ST_OPEN" (list "w4-scratch.safetensors")))))
+         (pk (h (alloc st (rt/DT-U32) (list 256))))
+         (sc (h (alloc st (rt/DT-F32) (list 8 2))))
+         (cd (h (alloc st (rt/DT-U8) (list 8 32))))
+         (z (alloc st (rt/DT-U8) (list 8 2))))
+    (rt/rt-memset (rt/tensorslot-host-ptr z) 8 16)
+    (call r st "ST_LOAD_QUANT_W4" (list fid pk sc cd "32" "head"))
+    (call r st "ST_CLOSE" (list fid))
+    (list cd sc pk (h z))))
+
+;; Runs the whole model: TBE mean pooling, an f32 multithreaded layer with SiLU, a BF16
+;; fast GEMM layer, an FP8 fast GEMM layer, and a W4 integer head.
+(def- forward ((r Rig) (st rt/RtState) (m (list str))) -> Act (!ffi !dyn !actors !try)
+  (let* ((pooled (run r st "TBE_FWD" (cons (nth 0 m) (append (csr m) (list "16" "1")))))
+         (x (run r st "RESHAPE" (list pooled "128,32")))
+         (z1 (run r st "ADD" (list (run r st "CPU_MT_GEMM_F32" (list x (nth 2 m))) (nth 3 m))))
+         (a1 (run r st "CPU_MT_SILU_F32" (list z1)))
+         (abf (run r st "CPU_BF16_CAST_FROM_F32" (list a1)))
+         (wbf (run r st "CPU_BF16_CAST_FROM_F32" (list (nth 4 m))))
+         (h2 (run r st "ADD" (list (run r st "CPU_BF16_GEMM_FAST" (list abf wbf)) (nth 5 m))))
+         (sa (run r st "FP8_AMAX_SCALE" (list h2 "e4m3")))
+         (sw (run r st "FP8_AMAX_SCALE" (list (nth 6 m) "e4m3")))
+         (qa (run r st "FP8_QUANTIZE_E4M3" (list h2 sa)))
+         (qw (run r st "FP8_QUANTIZE_E4M3" (list (nth 6 m) sw)))
+         (h3 (run r st "ADD"
+                  (list (run r st "FP8_GEMM_CPU_FAST" (list qa qw sa sw "128" "64" "128"))
+                        (nth 7 m))))
+         (w4 (w4-head r st (nth 8 m)))
+         (y (h (alloc st (rt/DT-F32) (list 128 8)))))
+    (call r st "QUANT_INT4_GEMM" (list h3 (nth 0 w4) (nth 3 w4) (nth 1 w4) y "128" "8" "64" "32"))
+    (make-act pooled x z1 a1 h2 h3 (run r st "ADD" (list y (nth 9 m)))
+              (nth 0 w4) (nth 1 w4) (nth 2 w4) (nth 3 w4) qa qw sa sw abf wbf)))
+
+;; Mean squared loss over every logit, computed, through tensor verbs.
+(def- loss ((r Rig) (st rt/RtState) (logits str) (target str)) -> f64 (!ffi !dyn)
+  (let* ((err (run r st "SUB" (list logits target)))
+         (total (run r st "SUM" (list (run r st "MUL" (list err err))))))
+    (f64/ (ffi-read-f32 (ptr st total) 0) 1024.0)))
+
+;; One gradient step on a master tensor.
+(def- sgd ((r Rig) (st rt/RtState) (w str) (g str)) -> str (!ffi !dyn)
+  (run r st "SUB" (list w (run r st "MUL_SCALAR" (list g "0.05")))))
+
+;; Multithreaded GEMM with explicit transpose flags.
+(def- gemm ((r Rig) (st rt/RtState) (a str) (b str) (ta str) (tb str)) -> str (!ffi !dyn !actors !try)
+  (run r st "CPU_MT_GEMM_F32" (list a b ta tb)))
+
+;; Derivative of the SiLU layer, built from landed elementwise verbs.
+(def- silu-backward ((r Rig) (st rt/RtState) (da str) (z str)) -> str (!ffi !dyn)
+  (let* ((sig (run r st "SIGMOID" (list z)))
+         (rest (run r st "ADD_SCALAR" (list (run r st "MUL_SCALAR" (list sig "-1")) "1")))
+         (deriv (run r st "MUL"
+                     (list sig (run r st "ADD_SCALAR" (list (run r st "MUL" (list z rest)) "1"))))))
+    (run r st "MUL" (list da deriv))))
+
+;; Gradients for every master weight and bias, plus the embedding gradient first.
+;; The quantized layers use straight-through gradients against their f32 master weights.
+(def- gradients ((r Rig) (st rt/RtState) (m (list str)) (a Act)) -> (list str) (!ffi !dyn !actors !try)
+  (let* ((err (run r st "SUB" (list (act-logits a) (nth 13 m))))
+         (dlog (run r st "MUL_SCALAR" (list err "0.001953125")))
+         (dhead (run r st "TRANSPOSE" (list (gemm r st (act-h3 a) dlog "1" "0"))))
+         (dh3 (gemm r st dlog (nth 8 m) "0" "0"))
+         (dw3 (gemm r st (act-h2 a) dh3 "1" "0"))
+         (dh2 (gemm r st dh3 (nth 6 m) "0" "1"))
+         (dw2 (gemm r st (act-a1 a) dh2 "1" "0"))
+         (dz1 (silu-backward r st (gemm r st dh2 (nth 4 m) "0" "1") (act-z1 a)))
+         (dw1 (gemm r st (act-x a) dz1 "1" "0"))
+         (dx (gemm r st dz1 (nth 2 m) "0" "1")))
+    (list (run r st "RESHAPE" (list dx "128,2,16")) dw1 (run r st "SUM" (list dz1 "0"))
+          dw2 (run r st "SUM" (list dh2 "0")) dw3 (run r st "SUM" (list dh3 "0"))
+          dhead (run r st "SUM" (list dlog "0")))))
+
+;; Checks a list of tensors against their labels.
+(def- usable-all! ((r Rig) (st rt/RtState) (labels (list str)) (xs (list str))) -> i64 !ffi
+  (if (null xs) 0
+    (progn (usable! r st (car labels) (car xs)) (usable-all! r st (cdr labels) (cdr xs)))))
+
+;; Drops the first n handles.
+(def- drop ((xs (list str)) (n i64)) -> (list str)
+  (if (fx= n 0) xs (drop (cdr xs) (fx- n 1))))
+
+;; One training step. Dense master weights take an SGD step, and the embedding table and
+;; its row accumulator take the landed in-place TBE Adagrad step.
+(def- train-step ((r Rig) (st rt/RtState) (m (list str))) -> (list str) (!ffi !dyn !actors !try !io)
+  (let* ((a (forward r st m)) (gs (gradients r st m a)))
+    (usable-all! r st (list "pooled embedding" "f32 preactivation" "SiLU output" "BF16 layer"
+                            "FP8 layer" "W4 logits")
+                 (list (act-pooled a) (act-z1 a) (act-a1 a) (act-h2 a) (act-h3 a) (act-logits a)))
+    (usable-all! r st (list "embedding gradient" "w1 gradient" "b1 gradient" "w2 gradient"
+                            "b2 gradient" "w3 gradient" "b3 gradient" "head gradient" "bhead gradient") gs)
+    (call r st "TBE_BWD_ADAGRAD"
+          (append (list (nth 0 m) (nth 1 m) (nth 0 gs)) (csr m)
+                  (list "16" "0.002" "1e-6" "0" "1" "1")))
+    (append (list (nth 0 m) (nth 1 m) (sgd r st (nth 2 m) (nth 1 gs)) (sgd r st (nth 3 m) (nth 2 gs))
+                  (sgd r st (nth 4 m) (nth 3 gs)) (sgd r st (nth 5 m) (nth 4 gs))
+                  (sgd r st (nth 6 m) (nth 5 gs)) (sgd r st (nth 7 m) (nth 6 gs))
+                  (sgd r st (nth 8 m) (nth 7 gs)) (sgd r st (nth 9 m) (nth 8 gs)))
+            (drop m 10))))
+
+;; Trains for n more steps.
+(def- train ((r Rig) (st rt/RtState) (m (list str)) (n i64)) -> (list str) (!ffi !dyn !actors !try !io)
+  (if (fx= n 0) m (train r st (train-step r st m) (fx- n 1))))
+
+;; ---- CPU parity on the trained model ----
+
+;; Dequantizes W4 codes and group scales into the dense head they stand for.
+(def- dequant-w4! ((cd i64) (sc i64) (out i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 512) 0
+    (let* ((row (fx/ i 64)) (col (fxmod i 64)) (b (ffi-read-u8 cd (fx/ i 2)))
+           (code (if (fx= (fxand i 1) 0) (fxand b 15) (fxshr b 4)))
+           (scale (ffi-read-f32 sc (fx* (fx+ (fx* row 2) (fx/ col 32)) 4))))
+      (ffi-write-f32 out (fx* i 4) (f64* (f64 (fx- code 8)) scale))
+      (dequant-w4! cd sc out (fx+ i 1)))))
+
+;; Makes the dense W4 head for one forward pass.
+(def- dense-head ((st rt/RtState) (a Act)) -> str !ffi
+  (let ((x (alloc st (rt/DT-F32) (list 8 64))))
+    (dequant-w4! (ptr st (act-codes a)) (ptr st (act-scales a)) (rt/tensorslot-host-ptr x) 0)
+    (h x)))
+
+;; Fills an f32 tensor with one scale.
+(def- fill-const! ((p i64) (i i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-f32 p (fx* i 4) v) (fill-const! p (fx+ i 1) n v))))
+
+;; Quantizes f32 lanes to signed bytes at one scale. The W8A8 branch is a deployment
+;; comparison, so plain rounding with clamping is the honest fixture here.
+(def- quant-i8! ((src i64) (dst i64) (i i64) (n i64) (scale f64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((q (f64->int (f64-floor (f64+ (f64/ (ffi-read-f32 src (fx* i 4)) scale) 0.5))))
+           (v (cond ((fx< q -128) -128) ((fx> q 127) 127) (t q))))
+      (ffi-write-u8 dst i (fxand v 255))
+      (quant-i8! src dst (fx+ i 1) n scale))))
+
+;; Largest gap between a SiLU output and x / (1 + e^-x) computed with the C library's
+;; exp. The SIMD kernel check below can't catch a wrong formula that both paths share,
+;; since the multithreaded verb calls that very kernel. Non-finite lanes give infinity.
+(def- silu-diff ((z i64) (a i64) (i i64) (n i64) (best f64)) -> f64 !ffi
+  (cond
+    ((fx>= i n) best)
+    ((not (and (finite32? (ffi-read-u32 z (fx* i 4)))
+               (finite32? (ffi-read-u32 a (fx* i 4)))))
+     (f64/ 1.0 0.0))
+    (t
+     (let* ((x (ffi-read-f32 z (fx* i 4)))
+            (d (f64- (f64/ x (f64+ 1.0 (c-exp (f64- 0.0 x)))) (ffi-read-f32 a (fx* i 4))))
+            (v (if (f64< d 0.0) (f64- 0.0 d) d)))
+       (silu-diff z a (fx+ i 1) n (if (f64> v best) v best))))))
+
+;; Checks the pool, the f32 layer against a plain loop, and embedding pooling
+;; against the multithreaded single-table kernel and both quantized table formats.
+(def- parity-f32-tbe ((r Rig) (st rt/RtState) (m (list str)) (a Act)) -> i64
+  (!ffi !dyn !actors !try !fs-ro)
+  (check-eq! r "combined landed registry" 198 (length (rt/verb-names (rig-reg r))))
+  (check-eq! r "configured thread count" (rig-threads r) (call r st "CPU_GET_THREADS" nil))
+  (check! r "pool info names the width"
+          (s/contains (call r st "CPU_POOL_INFO" nil) (cat "threads=" (str (rig-threads r)) " ")))
+  (check! r "parked pool is open" (tp/cpu-pool-open? (rig-pool r)))
+  (check-eq! r "SIMD tier" "portable-o2" (sk/simd-isa-caps))
+  (check! r "path guard accepts a confined name" (pg/path-validate "model.safetensors"))
+  (check-eq! r "NumPy module registers six verbs" 6
+             (length (rt/verb-names (npy/register-npy-verbs! (rt/verb-registry-new)))))
+  (check-eq! r "safetensors W4 module registers both loaders and their aliases" 4
+             (length (rt/verb-names (stw4/register-safetensors-w4-verbs! (rt/verb-registry-new)))))
+  (check-eq! r "seeded creation is reproducible"
+             (bytes-of st (run r st "RAND" (list "f32" "4,8" "12345")))
+             (bytes-of st (run r st "RAND" (list "f32" "4,8" "12345"))))
+  (let* ((out (h (alloc st (rt/DT-F32) (list 128 128))))
+         (chunks (need "mt-gemm-f32"
+                       (mt/mt-gemm-f32 (rig-pool r) nil nil 128 128 32 1.0
+                                       (ptr st (act-x a)) 32 (ptr st (nth 2 m)) 128
+                                       0.0 (ptr st out) 128)))
+         (want (alloc st (rt/DT-F32) (list 128 128))))
+    (check! r (cat "f32 GEMM chunk count at width " (str (rig-threads r)) " is " (str chunks))
+            (if (fx= (rig-threads r) 1) (fx= chunks 1) (fx> chunks 1)))
+    (dense! r st "multithreaded f32 GEMM" (act-x a) (nth 2 m) out 128 128 32 nil)
+    (sk/simd-silu-f32 (rt/tensorslot-host-ptr want) (ptr st (act-z1 a)) 16384)
+    (dense-flags! r st "transposed-A multithreaded GEMM" (nth 4 m) (nth 6 m)
+                  (gemm r st (nth 4 m) (nth 6 m) "1" "0") 128 64 128 t nil)
+    (dense-flags! r st "transposed-B multithreaded GEMM" (act-a1 a) (nth 4 m)
+                  (gemm r st (act-a1 a) (nth 4 m) "0" "1") 128 128 128 nil t)
+    (check! r "SiLU matches x / (1 + e^-x) from the C library in every lane"
+            (within? (silu-diff (ptr st (act-z1 a)) (ptr st (act-a1 a)) 0 16384 0.0) 0.000001))
+    (check-eq! r "multithreaded SiLU equals the SIMD kernel"
+               (bytes-of st (act-a1 a)) (bytes-of st (h want)))
+    (check-eq! r "multithreaded add equals tensor add"
+               (bytes-of st (run r st "ADD" (list (act-a1 a) (act-a1 a))))
+               (bytes-of st (run r st "CPU_MT_ADD_F32" (list (act-a1 a) (act-a1 a))))))
+  (check-eq! r "CSR validation" (cons 24 384) (call r st "TBE_VALIDATE_CSR" (csr m)))
+  (let* ((offs (run r st "SLICE" (list (nth 12 m) "0" "0" "129")))
+         (idx (run r st "SLICE" (list (nth 11 m) "0" "0" "256")))
+         (mt-out (run r st "CPU_MT_TBE_FWD" (list (nth 0 m) offs idx "none" "1")))
+         (first (run r st "RESHAPE"
+                     (list (run r st "SLICE" (list (act-pooled a) "1" "0" "1")) "128,16"))))
+    (check-eq! r "multithreaded TBE equals table 0 of TBE_FWD"
+               (bytes-of st first) (bytes-of st mt-out)))
+  (let* ((q8 (call r st "TBE_QUANT_PACK" (list (nth 0 m) "24" "16" "8")))
+         (q4 (call r st "TBE_QUANT_PACK" (list (nth 0 m) "24" "16" "4")))
+         (qf (call r st "TBE_QUANT_PACK" (list (nth 0 m) "24" "16" "fp8"))))
+    (close! r st "int8 embedding table" (act-pooled a)
+            (run r st "TBE_QUANT_FWD"
+                 (append (list (str (car q8)) (str (cdr q8))) (csr m) (list "16" "8" "1"))) 0.01)
+    (close! r st "int4 embedding table" (act-pooled a)
+            (run r st "TBE_QUANT_FWD"
+                 (append (list (str (car q4)) (str (cdr q4))) (csr m) (list "16" "4" "1"))) 0.08)
+    (close! r st "FP8 embedding table" (act-pooled a)
+            (run r st "TBE_QUANT_FWD"
+                 (append (list (str (car qf)) (str (cdr qf))) (csr m) (list "16" "fp8" "1"))) 0.05))
+  0)
+
+;; Checks BF16 dense, packed, multithreaded and attention paths, then the FP8
+;; reference and fast GEMMs and both FP8 codecs on the trained activations.
+(def- parity-lowbit ((r Rig) (st rt/RtState) (m (list str)) (a Act)) -> i64 (!ffi !dyn !actors !try)
+  (let* ((dense (run r st "CPU_BF16_GEMM" (list (act-abf a) (act-wbf a))))
+         (fast-out (run r st "CPU_BF16_GEMM_FAST" (list (act-abf a) (act-wbf a))))
+         (pack (run r st "CPU_BF16_WPACK" (list (run r st "TRANSPOSE" (list (nth 4 m))))))
+         (packed (run r st "CPU_BF16_GEMM_PACKED" (list (act-a1 a) pack)))
+         (small (run r st "SLICE" (list (act-abf a) "0" "0" "16"))))
+    (check-eq! r "multithreaded BF16 GEMM equals the dense verb"
+               (bytes-of st dense)
+               (bytes-of st (run r st "CPU_MT_BF16_GEMM" (list (act-abf a) (act-wbf a)))))
+    (close! r st "fast BF16 GEMM against the dense verb"
+            (run r st "CPU_BF16_CAST_TO_F32" (list dense)) fast-out 0.004)
+    (close! r st "packed BF16 GEMM against the fast verb" fast-out packed 0.004)
+    (check-eq! r "BF16 copy keeps every bit" (bytes-of st (act-wbf a))
+               (bytes-of st (run r st "CPU_BF16_COPY" (list (act-wbf a)))))
+    (check-eq! r "BF16 transpose twice restores the matrix" (bytes-of st (act-wbf a))
+               (bytes-of st (run r st "CPU_BF16_TRANSPOSE"
+                                 (list (run r st "CPU_BF16_TRANSPOSE" (list (act-wbf a)))))))
+    (let* ((attn (run r st "CPU_BF16_ATTN" (list small small small "1")))
+           (causal (bytes-of st attn))
+           (open (bytes-of st (run r st "CPU_BF16_ATTN" (list small small small "0")))))
+      (metadata! r st "causal BF16 attention" attn (rt/DT-BF16) (list 16 128))
+      (usable! r st "causal BF16 attention output"
+               (run r st "CPU_BF16_CAST_TO_F32" (list attn)))
+      (check-eq! r "causal row 0 sees only value row 0, so it is that row"
+                 (sub (bytes-of st small) 0 256) (sub causal 0 256))
+      (check! r "the causal flag changes row 0"
+              (not (equal (sub causal 0 256) (sub open 0 256))))
+      (check-eq! r "the last row sees every key either way"
+                 (sub open 3840 4096) (sub causal 3840 4096))))
+  (let* ((args (list (act-qa a) (act-qw a) (act-sa a) (act-sw a) "128" "64" "128"))
+         (e5q (run r st "FP8_QUANTIZE_E5M2" (list (act-h2 a)))))
+    (check-eq! r "fast FP8 GEMM equals the reference verb at scalar scales"
+               (bytes-of st (run r st "FP8_GEMM_CPU" args))
+               (bytes-of st (run r st "FP8_GEMM_CPU_FAST" args)))
+    (close! r st "E4M3 activations" (act-h2 a)
+            (run r st "FP8_DEQUANTIZE_E4M3" (list (act-qa a) (act-sa a))) 0.01)
+    (close! r st "E5M2 activations" (act-h2 a)
+            (run r st "FP8_DEQUANTIZE_E5M2" (list e5q)) 0.04)
+    (check! r "scalar FP8 codecs round trip one lane"
+            (and (f64= (fp8/decode-e4m3 (fp8/encode-e4m3 1.5)) 1.5)
+                 (f64= (fp8/decode-e5m2 (fp8/encode-e5m2 -2.0)) -2.0)))
+    (check! r "scalar BF16 codec round trips one lane"
+            (fx= (bf/f32-bits-to-bf16 (bf/bf16-to-f32-bits 16256)) 16256)))
+  0)
+
+;; One FP4 variant over the trained FP8-layer weights. The decoded weights are the
+;; oracle, so the GEMM has to match a plain loop rather than another quantized path.
+(def- parity-fp4 ((r Rig) (st rt/RtState) (w3t str) (h2 str) (nv bool)) -> i64 (!ffi !dyn)
+  (let* ((name (if nv "QUANT_NVFP4_" "QUANT_MXFP4_"))
+         (q (h (alloc st (rt/DT-U8) (list 64 64))))
+         (sc (h (alloc st (rt/DT-U8) (list 64 (if nv 8 4)))))
+         (s2 (h (alloc st (rt/DT-F32) (list 1))))
+         (d (h (alloc st (rt/DT-F32) (list 64 128))))
+         (y (h (alloc st (rt/DT-F32) (list 128 64))))
+         (tail (if nv (list s2) nil)))
+    (call r st (cat name "ENCODE") (append (list w3t q sc) tail (list "64" "128")))
+    (call r st (cat name "DECODE") (append (list q sc) tail (list d "64" "128")))
+    (call r st (cat name "GEMM") (append (list h2 q sc) tail (list y "128" "64" "128")))
+    (close! r st (cat name "weights") w3t d 0.02)
+    (dense! r st (cat name "GEMM") h2 d y 128 64 128 t)))
+
+;; Checks the W4 head against dense and SIMD references, both FP4 variants,
+;; 2:4 sparsity, W8A8, and refusal without a leaked tensor.
+(def- parity-quant ((r Rig) (st rt/RtState) (m (list str)) (a Act)) -> i64 (!ffi !dyn !actors !try)
+  (let* ((dense-h (dense-head st a)) (y (h (alloc st (rt/DT-F32) (list 128 8))))
+         (u (h (alloc st (rt/DT-U8) (list 8 64)))) (q2 (h (alloc st (rt/DT-U8) (list 8 32)))))
+    (call r st "QUANT_INT4_GEMM"
+          (list (act-h3 a) (act-codes a) (act-zeros a) (act-scales a) y "128" "8" "64" "32"))
+    (dense! r st "W4 integer head" (act-h3 a) dense-h y 128 8 64 t)
+    (close! r st "W4 head against its master weights" (nth 8 m) dense-h 0.03)
+    (check! r "SIMD Q4 group-32 dot agrees with the W4 head"
+            (let* ((d (f64- (sk/simd-q4-g32-dot-f32 (ptr st (act-codes a)) (ptr st (act-scales a))
+                                                    (ptr st (act-h3 a)) 64)
+                            (ffi-read-f32 (ptr st y) 0))))
+              (within? (if (f64< d 0.0) (f64- 0.0 d) d) 0.000001)))
+    (call r st "QUANT_INT4_UNPACK" (list (act-codes a) u "8" "64" "32"))
+    (call r st "QUANT_INT4_PACK" (list u q2 "8" "64" "32"))
+    (check-eq! r "INT4 unpack and pack restore the codes" (bytes-of st (act-codes a)) (bytes-of st q2))
+    (metadata! r st "safetensors W4T packed head" (act-packed a) (rt/DT-U32) (list 256)))
+  (let* ((w3t (run r st "TRANSPOSE" (list (nth 6 m))))
+         (pruned (h (alloc st (rt/DT-F32) (list 64 128))))
+         (c (h (alloc st (rt/DT-F32) (list 64 64))))
+         (meta (h (alloc st (rt/DT-U8) (list 64 16))))
+         (y (h (alloc st (rt/DT-F32) (list 128 64)))))
+    (parity-fp4 r st w3t (act-h2 a) nil)
+    (parity-fp4 r st w3t (act-h2 a) t)
+    (call r st "QUANT_SPARSE24_PRUNE" (list w3t pruned "64" "128"))
+    (call r st "QUANT_SPARSE24_COMPRESS" (list pruned c meta "64" "128"))
+    (call r st "QUANT_SPARSE24_GEMM" (list (act-h2 a) c meta y "128" "64" "128"))
+    (dense! r st "2:4 sparse GEMM" (act-h2 a) pruned y 128 64 128 t))
+  (let* ((qa (alloc st (rt/DT-U8) (list 128 64))) (qw (alloc st (rt/DT-U8) (list 8 64)))
+         (sa (alloc st (rt/DT-F32) (list 128))) (sw (alloc st (rt/DT-F32) (list 8)))
+         (y0 (h (alloc st (rt/DT-F32) (list 128 8)))) (y1 (h (alloc st (rt/DT-F32) (list 128 8))))
+         (ins (list (h qa) (h qw) (h sa) (h sw))))
+    (quant-i8! (ptr st (act-h3 a)) (rt/tensorslot-host-ptr qa) 0 8192 0.001)
+    (quant-i8! (ptr st (nth 8 m)) (rt/tensorslot-host-ptr qw) 0 512 0.005)
+    (fill-const! (rt/tensorslot-host-ptr sa) 0 128 0.001)
+    (fill-const! (rt/tensorslot-host-ptr sw) 0 8 0.005)
+    (call r st "QUANT_W8A8_GEMM" (append ins (list y0 "128" "8" "64")))
+    (call r st "QUANT_W8A8_GEMM_FAST" (append ins (list y1 "128" "8" "64")))
+    (check-eq! r "fast W8A8 equals its reference" (bytes-of st y0) (bytes-of st y1))
+    (usable! r st "W8A8 head" y1))
+  (let ((before (live st)))
+    (refused! r "FP8 GEMM with a wrong depth"
+              (rt/verb-dispatch (rig-reg r) st "FP8_GEMM_CPU_FAST"
+                                (list (act-qa a) (act-qw a) (act-sa a) (act-sw a) "128" "64" "127"))
+              "ERR_SHAPE")
+    (check-eq! r "a refused kernel leaves no tensor" before (live st)))
+  0)
+
+;; ---- Persistence ----
+
+;; Bytes captured in the training session. Fresh sessions have to reproduce these
+;; exactly, which is a stronger claim than comparing two fresh loads with each other.
+(struct Want (model (list str)) (logits str) (codes str) (scales str)
+             (q4 str) (q8 str) (q40 str) (q80 str) (loss f64))
+
+;; Alternates names and handles for the writers that take pairs.
+(def- pairs ((names (list str)) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc)
+    (pairs (cdr names) (cdr xs) (cons (car xs) (cons (car names) acc)))))
+
+;; Copies the bytes of every handle.
+(def- all-bytes ((st rt/RtState) (xs (list str)) (acc (list str))) -> (list str) !ffi
+  (if (null xs) (reverse acc) (all-bytes st (cdr xs) (cons (bytes-of st (car xs)) acc))))
+
+;; Rounds to the nearest integer, with ties toward positive infinity, then clamps.
+;; The GGUF fixture scales below are powers of two, so no trained lane sits on a tie.
+(def- quant-code ((v f64) (lo i64) (hi i64)) -> i64
+  (let ((q (f64->int (f64-floor (f64+ v 0.5)))))
+    (cond ((fx< q lo) lo) ((fx> q hi) hi) (t q))))
+
+;; Q4 code for one head lane at scale 1/16 and minimum -1/2.
+(def- q4-code ((p i64) (i i64)) -> i64 !ffi
+  (quant-code (f64* (f64+ (ffi-read-f32 p (fx* i 4)) 0.5) 16.0) 0 15))
+
+;; Q8 code for one head lane at scale 1/256.
+(def- q8-code ((p i64) (i i64)) -> i64 !ffi
+  (quant-code (f64* (ffi-read-f32 p (fx* i 4)) 256.0) -128 127))
+
+;; Expected dequantized head for the Q4 or Q8 codes, from the codes alone.
+(def- gguf-oracle ((p i64) (q4 bool) (i i64) (sb !strbuf)) -> str !ffi
+  (if (fx>= i 512) (strbuf-to-str sb)
+    (gguf-oracle p q4 (fx+ i 1)
+                 (strbuf-push-u32! sb
+                   (f64->f32-bits (if q4 (f64+ -0.5 (f64* (f64 (q4-code p i)) 0.0625))
+                                    (f64* (f64 (q8-code p i)) 0.00390625)))))))
+
+;; Sixteen nibble bytes for one 32-lane Q4 block: the first half low, the second half high.
+(def- q4-bytes ((p i64) (base i64) (j i64) (sb !strbuf)) -> !strbuf !ffi
+  (if (fx>= j 16) sb
+    (q4-bytes p base (fx+ j 1)
+              (strbuf-push-byte! sb (fx+ (q4-code p (fx+ base j))
+                                         (fx* 16 (q4-code p (fx+ base (fx+ j 16)))))))))
+
+;; Signed bytes for n Q8 lanes.
+(def- q8-bytes ((p i64) (i i64) (n i64) (sb !strbuf)) -> !strbuf !ffi
+  (if (fx>= i n) sb
+    (q8-bytes p (fx+ i 1) n (strbuf-push-byte! sb (fxand (q8-code p i) 255)))))
+
+;; Sum of sixteen Q8_K codes, as the format stores it after each block.
+(def- q8-sum ((p i64) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n) acc (q8-sum p (fx+ i 1) n (fx+ acc (q8-code p i)))))
+
+;; The sixteen group sums of one Q8_K block.
+(def- q8-sums ((p i64) (base i64) (g i64) (sb !strbuf)) -> !strbuf !ffi
+  (if (fx>= g 16) sb
+    (q8-sums p base (fx+ g 1)
+             (strbuf-push-u16! sb (fxand (q8-sum p (fx+ base (fx* g 16))
+                                                 (fx+ base (fx* (fx+ g 1) 16)) 0) 65535)))))
+
+;; Packed head blocks for one GGUF type. Types are 2 (Q4_0), 3 (Q4_1), 8 (Q8_0) and 15 (Q8_K).
+(def- gguf-blocks ((p i64) (ty i64) (b i64) (sb !strbuf)) -> str !ffi
+  (let ((blocks (if (fx= ty 15) 2 16)))
+    (if (fx>= b blocks) (strbuf-to-str sb)
+      (let ((base (fx* b (if (fx= ty 15) 256 32))))
+        (gguf-blocks p ty (fx+ b 1)
+          (cond
+            ((fx= ty 15)
+             (q8-sums p base 0
+                      (q8-bytes p base (fx+ base 256)
+                                (strbuf-push-u32! sb (f64->f32-bits 0.00390625)))))
+            ((fx= ty 8)
+             (q8-bytes p base (fx+ base 32) (strbuf-push-u16! sb (f32->f16-bits 0.00390625))))
+            ((fx= ty 3)
+             (q4-bytes p base 0 (strbuf-push-u16! (strbuf-push-u16! sb (f32->f16-bits 0.0625))
+                                                  (f32->f16-bits -0.5))))
+            (t (q4-bytes p base 0 (strbuf-push-u16! sb (f32->f16-bits 0.0625))))))))))
+
+;; Pads a GGUF header to the default 32-byte data boundary.
+(def- gguf-file ((header str) (body str)) -> str
+  (cat header (s/repeat (bytes-byte 0) (fxmod (fx- 32 (fxmod (len header) 32)) 32)) body))
+
+;; Frames one quantized head as a v3 GGUF file by hand. The landed writer writes Q4_0
+;; and Q8_0, while Q4_1 and Q8_K are reader formats, so those two arrive the way a
+;; third-party model would. GGUF dimensions run fastest first, which puts the block
+;; width in the first dimension and leaves the payload in head order.
+(def- write-gguf-fixture ((r Rig) (name str) (ty i64) (fast i64) (slow i64) (body str)) -> i64 !fs
+  (let ((header (bytes-concat
+                  (list "GGUF" (bytes-u32 3) (bytes-u64 1) (bytes-u64 0)
+                        (bytes-u64 4) "head" (bytes-u32 2) (bytes-u64 fast) (bytes-u64 slow)
+                        (bytes-u32 ty) (bytes-u64 0)))))
+    (write-file (cat (rig-root r) "/" name) (gguf-file header body))
+    0))
+
+;; Wraps an NPY image in a streamed ZIP64 archive by hand: zero 32-bit local sizes,
+;; a ZIP64 extra field, and a signed data descriptor after the payload.
+;; The landed NPZ writer writes ZIP32, so a streamed archive also has to arrive
+;; from outside, just as it would from a streaming producer.
+(def- streamed-zip64 ((name str) (npy str)) -> str
+  (let* ((size (len npy)) (crc (crc32-ieee-str 0 npy 0 size)) (nlen (len name))
+         (extra (cat (bytes-u32 1048577) (bytes-u64 0) (bytes-u64 0)))
+         (local (cat "PK" (bytes-byte 3) (bytes-byte 4) (bytes-u32 (fx+ 45 (fxshl 8 16)))
+                     (bytes-u32 0) (sub (bytes-u32 0) 0 2) (bytes-u32 0)
+                     (bytes-u32 0) (bytes-u32 0) (bytes-u32 (fx+ nlen (fx* 20 65536)))
+                     name extra npy
+                     (bytes-u32 134695760) (bytes-u32 crc) (bytes-u64 size) (bytes-u64 size)))
+         (central (cat "PK" (bytes-byte 1) (bytes-byte 2) (bytes-u32 2949165) (bytes-u32 8)
+                       (bytes-u32 0) (bytes-u32 crc) (bytes-u32 size) (bytes-u32 size)
+                       (bytes-u32 nlen) (bytes-u32 0) (bytes-u32 0) (bytes-u32 0)
+                       (sub (bytes-u32 0) 0 2) name)))
+    (cat local central "PK" (bytes-byte 5) (bytes-byte 6) (bytes-u32 0) (bytes-u32 65537)
+         (bytes-u32 (len central)) (bytes-u32 (len local)) (sub (bytes-u32 0) 0 2))))
+
+;; Adds every model tensor to a safetensors writer.
+(def- st-add-all ((r Rig) (st rt/RtState) (w str) (names (list str)) (xs (list str))) -> i64 (!ffi !dyn)
+  (if (null names) 0
+    (progn
+      (call r st "ST_SAVE_ADD" (list w (car names) (car xs)))
+      (st-add-all r st w (cdr names) (cdr xs)))))
+
+;; A packed U8 tensor from fixture bytes.
+(def- packed-tensor ((st rt/RtState) (raw str)) -> str !ffi
+  (h (need "packed tensor" (rt/rt-tensor-alloc-from-bytes! st (rt/DT-U8) (list (len raw)) raw))))
+
+;; One planned bulk or checkpoint command, run by its owning executor.
+(def- bulk-call ((r Rig) (st rt/RtState) (verb str) (args (list str))) -> any (!ffi !dyn !fs !fs-ro)
+  (need verb (bulk/run-bulk-io! st (call r st verb args))))
+
+;; One planned checkpoint command, run by its owning executor.
+(def- ckpt-call ((r Rig) (st rt/RtState) (verb str) (args (list str))) -> any
+  (!ffi !dyn !fs !fs-ro !io !try)
+  (need verb (ckpt/run-checkpoint! st (call r st verb args))))
+
+;; Saves the trained model in every file format and returns the bytes to hold it to.
+(def- save-all ((r Rig) (st rt/RtState) (m (list str)) (a Act)) -> Want
+  (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((hp (ptr st (nth 8 m))) (q40 (gguf-blocks hp 2 0 (strbuf-new 288)))
+         (q80 (gguf-blocks hp 8 0 (strbuf-new 544)))
+         (w (call r st "ST_SAVE_BEGIN" (list "model.safetensors"))))
+    (st-add-all r st w (model-names) m)
+    (check! r "safetensors commit reports the file size"
+            (fx= (int (call r st "ST_SAVE_COMMIT" (list w)))
+                 (len (read-file (cat (rig-root r) "/model.safetensors")))))
+    (check! r "safetensors verb names include the W4 loader's base verbs"
+            (fx> (length (stio/safetensors-verb-names)) 10))
+    (call r st "GGUF_SAVE"
+          (append (cons "model.gguf" (pairs (model-names) m nil))
+                  (list "--quant" "head_q4_0" (packed-tensor st q40) "q4_0" "64,8"
+                        "--quant" "head_q8_0" (packed-tensor st q80) "q8_0" "64,8"
+                        "--meta" "general.name" "str" "cpu-io-e2e"
+                        "--meta" "training.steps" "u32" "8")))
+    (write-gguf-fixture r "head-q4-1.gguf" 3 64 8 (gguf-blocks hp 3 0 (strbuf-new 320)))
+    (write-gguf-fixture r "head-q8-k.gguf" 15 256 2 (gguf-blocks hp 15 0 (strbuf-new 584)))
+    (check-eq! r "NPY payload size" 2048 (call r st "NPY_SAVE" (list "head.npy" (nth 8 m) "2.0")))
+    (check-eq! r "NPZ entry count" 14
+               (call r st "NPZ_SAVE" (cons "model.npz" (pairs (model-names) m nil))))
+    (write-file (cat (rig-root r) "/head-streamed.npz")
+                (streamed-zip64 "head.npy" (read-file (cat (rig-root r) "/head.npy"))))
+    (check-eq! r "checkpoint tensor count" 14
+               (ckpt-call r st "CKPT_SAVE"
+                          (append (list "model.ckpt" "8" "1" "sgd+adagrad;steps=8") m)))
+    (ckpt-call r st "CKPT_SAVE" (append (list "corrupt.ckpt" "8" "1" "sgd+adagrad;steps=8") m))
+    (check-eq! r "bulk write of the logits" 4096
+               (bulk-call r st "BULK_FILE_WRITE" (list (act-logits a) "logits.bin" "0")))
+    (make-want (all-bytes st m nil) (bytes-of st (act-logits a)) (bytes-of st (act-codes a))
+               (bytes-of st (act-scales a)) (gguf-oracle hp t 0 (strbuf-new 2048))
+               (gguf-oracle hp nil 0 (strbuf-new 2048)) q40 q80
+               (loss r st (act-logits a) (nth 13 m)))))
+
+;; ---- Transports ----
+
+;; Replaces one model handle, leaving the rest of the model alone.
+(def- model-with ((m (list str)) (i i64) (x str) (acc (list str))) -> (list str)
+  (cond
+    ((null m) (reverse acc))
+    ((fx= i 0) (model-with (cdr m) -1 x (cons x acc)))
+    (t (model-with (cdr m) (fx- i 1) x (cons (car m) acc)))))
+
+;; Predicts through a borrowed DLPack view of the trained head. The view shares the
+;; producer's allocation, so a write through it has to be visible in the producer.
+(def- dlpack-predict ((r Rig) (st rt/RtState) (m (list str)) (want Want)) -> i64
+  (!ffi !dyn !actors !try)
+  (let* ((id (call r st "DLPACK_EXPORT" (list (nth 8 m) "1.0")))
+         (view (call r st "DLPACK_IMPORT" (list (str id))))
+         (vh (h view)) (old (ffi-read-f32 (ptr st (nth 8 m)) 0)))
+    (check! r "DLPack export has a native descriptor"
+            (not (= (need "descriptor" (dl/dlpack-export-pointer st id)) 0)))
+    (check! r "DLPack view is borrowed and shares the producer allocation"
+            (and (rt/tensorslot-borrowed view) (rt/rt-tensor-borrowed? st (int vh))
+                 (= (rt/tensorslot-host-ptr view) (ptr st (nth 8 m)))
+                 (equal (rt/tensorslot-shape view) (list 8 64))))
+    (check-eq! r "prediction through the borrowed head" (want-logits want)
+               (bytes-of st (act-logits (forward r st (model-with m 8 vh nil)))))
+    (ffi-write-f32 (rt/tensorslot-host-ptr view) 0 123.5)
+    (check! r "a write through the view reaches the producer"
+            (f64= (ffi-read-f32 (ptr st (nth 8 m)) 0) 123.5))
+    (ffi-write-f32 (rt/tensorslot-host-ptr view) 0 old)
+    (refused! r "freeing a pinned producer" (dl/dlpack-free-tensor! st (int (nth 8 m))) "ERR_BUSY")
+    (need "release view" (dl/dlpack-free-tensor! st (int vh)))
+    (call r st "DLPACK_RELEASE" (list (str id)))
+    (check-eq! r "the producer survives the view" (nth 8 (want-model want)) (bytes-of st (nth 8 m)))
+    (let* ((legacy (call r st "DLPACK_EXPORT" (list (nth 9 m) "0.8")))
+           (v8 (call r st "DLPACK_IMPORT" (list (str legacy)))))
+      (check! r "DLPack v0.8 view shares its producer too"
+              (= (rt/tensorslot-host-ptr v8) (ptr st (nth 9 m))))
+      (need "release v0.8 view" (dl/dlpack-free-tensor! st (rt/tensorslot-handle v8)))
+      (call r st "DLPACK_RELEASE" (list (str legacy))))
+    0))
+
+;; ---- Shared-memory ownership ----
+;;
+;; SHM_CREATE is exclusive, and it folds EEXIST into ERR_IO along with every other way a
+;; create can fail. Either way the name isn't ours after an ERR_IO, because the module
+;; unlinks its own partial segment before it answers. The suite therefore tracks only
+;; names it actually created, retries a collision under a fresh random base, and never
+;; unlinks a segment that somebody else may be using.
+
+;; Tries one exclusive create. Nil means this run doesn't own the name.
+(def- shm-try-create ((r Rig) (st rt/RtState) (name str) (capacity i64)) -> any (!ffi !dyn)
+  (let ((x (rt/verb-dispatch (rig-reg r) st "SHM_CREATE" (list name (str capacity)))))
+    (cond
+      ((eq (car x) 'ok) (cdr x))
+      ((equal (rt/rterr-code (cdr x)) "ERR_IO") nil)
+      (t (need (cat "SHM_CREATE " name) x)))))
+
+;; Unlinks the segments in an owned list of (name . id) pairs, and no others.
+(def- shm-unlink-owned ((owned (list (pair str str)))) -> i64 !ffi
+  (if (null owned) 0
+    (progn (c-shm-unlink (car (car owned))) (shm-unlink-owned (cdr owned)))))
+
+;; Closes the mappings of a failed attempt before unlinking its names, so repeated
+;; collisions can't pile up tracked segments in the session.
+(def- shm-release-owned ((r Rig) (st rt/RtState) (owned (list (pair str str)))) -> i64 (!ffi !dyn)
+  (if (null owned) 0
+    (progn
+      (rt/verb-dispatch (rig-reg r) st "SHM_CLOSE" (list (cdr (car owned))))
+      (c-shm-unlink (car (car owned)))
+      (shm-release-owned r st (cdr owned)))))
+
+;; True when every owned name sits in the runtime namespace.
+(def- shm-names-valid? ((owned (list (pair str str)))) -> bool
+  (or (null owned)
+      (and (shm/shm-name-valid? (car (car owned))) (shm-names-valid? (cdr owned)))))
+
+;; True when a segment of this name can still be opened.
+(def- shm-present? ((name str)) -> bool !ffi
+  (let ((fd (c-shm-open name 2 0)))
+    (if (fx>= fd 0) (progn (c-close fd) t) nil)))
+
+;; True when none of the owned names remains.
+(def- shm-all-gone? ((owned (list (pair str str)))) -> bool !ffi
+  (or (null owned)
+      (and (not (shm-present? (car (car owned)))) (shm-all-gone? (cdr owned)))))
+
+;; Creates the (suffix . capacity) segments of one base. A collision part way through
+;; gives back exactly the names this attempt created, then reports nil.
+(def- shm-claim-some ((r Rig) (st rt/RtState) (base str) (specs (list (pair str i64)))
+                      (owned (list (pair str str)))) -> any (!ffi !dyn)
+  (if (null specs) (reverse owned)
+    (let* ((name (cat base (car (car specs))))
+           (id (shm-try-create r st name (cdr (car specs)))))
+      (if (null id)
+        (progn (shm-release-owned r st owned) nil)
+        (shm-claim-some r st base (cdr specs) (cons (cons name (str id)) owned))))))
+
+;; Claims a set of segments under a fresh random base, retrying collisions. The random
+;; part carries 64 bits, so a retry is a guard rather than something a run should expect.
+(def- shm-claim ((r Rig) (st rt/RtState) (tag str) (specs (list (pair str i64))) (tries i64))
+  -> (pair str (list (pair str str))) (!ffi !dyn !fs-ro)
+  (if (fx<= tries 0)
+    (error (cat "couldn't claim shared-memory names for " tag " after repeated collisions"))
+    (let* ((base (cat "/alien_ml_e2e_" tag "_" (sh/rand-hex 8)))
+           (owned (shm-claim-some r st base specs nil)))
+      (if (null owned) (shm-claim r st tag specs (fx- tries 1)) (cons base owned)))))
+
+;; Publishes a tensor into a segment this run owns.
+(def- shm-publish ((r Rig) (st rt/RtState) (seg (pair str str)) (x str)) -> i64 (!ffi !dyn)
+  (call r st "SHM_EXPORT" (list (cdr seg) x))
+  0)
+
+;; Bytes a segment needs for one tensor.
+(def- nbytes-of ((st rt/RtState) (x str)) -> i64 !ffi (rt/tensorslot-nbytes (slot st x)))
+
+;; This program's own path, from the kernel rather than from argv, which a caller can
+;; spell however it likes. The link has to be resolved here: under exec-timeout the
+;; process that would open /proc/self/exe is timeout, not the suite.
+(def- self-exe () -> str !fs-ro
+  (let ((x (sys-readlink "/proc/self/exe")))
+    (if (and (stringp x) (fx> (len x) 0) (fx= (at x 0) 47)) x
+      (error "couldn't resolve /proc/self/exe for the SHM child"))))
+
+;; Sends the last activation and the dense W4 head to a second process through POSIX
+;; shared memory. The parent claims all four names first, the reply segment included, so
+;; it can clean up even a child that has to be killed. That process then attaches by name
+;; alone, computes the logits and publishes them for the parent to attach and check.
+(def- shm-cross-process ((r Rig) (st rt/RtState) (m (list str)) (a Act) (want Want)) -> i64
+  (!ffi !dyn !exec !fs-ro !io)
+  (let* ((head (dense-head st a))
+         (claimed (shm-claim r st "xproc"
+                             (list (cons "_h" (nbytes-of st (act-h3 a)))
+                                   (cons "_w" (nbytes-of st head))
+                                   (cons "_b" (nbytes-of st (nth 9 m)))
+                                   (cons "_y" 4096)) 16))
+         (base (car claimed)) (owned (cdr claimed)))
+    (unwind-protect
+      (progn
+        (check! r "every owned SHM name is in the runtime namespace" (shm-names-valid? owned))
+        (shm-publish r st (nth 0 owned) (act-h3 a))
+        (shm-publish r st (nth 1 owned) head)
+        (shm-publish r st (nth 2 owned) (nth 9 m))
+        (call r st "SHM_CLOSE" (list (cdr (nth 3 owned))))
+        (let ((child (sh/exec-timeout 30 nil (list (self-exe) "--shm-child" base) "")))
+          (check! r (cat "SHM child process (rc " (str (at child 0)) "): "
+                         (brief (at child 1)) (brief (at child 2)))
+                  (and (fx= (at child 0) 0) (s/contains (at child 1) "SHM_CHILD_OK"))))
+        (let* ((id (call r st "SHM_ATTACH" (list (car (nth 3 owned)))))
+               (y (call r st "SHM_IMPORT" (list (str id)))))
+          (check! r "the child published an owning logits tensor"
+                  (and (not (rt/tensorslot-borrowed y)) (equal (rt/tensorslot-shape y) (list 128 8))))
+          (check-eq! r "cross-process logits" (want-logits want) (bytes-of st (h y)))
+          (call r st "SHM_CLOSE" (list (str id)))))
+      (shm-unlink-owned owned))
+    (check! r "no owned shared-memory name remains" (shm-all-gone? owned))
+    0))
+
+;; Adds a bias row to every logits row, in the child process.
+(def- add-bias! ((y i64) (b i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 1024) 0
+    (progn
+      (ffi-write-f32 y (fx* i 4)
+                     (f64+ (ffi-read-f32 y (fx* i 4)) (ffi-read-f32 b (fx* (fxmod i 8) 4))))
+      (add-bias! y b (fx+ i 1)))))
+
+;; Dispatches one SHM verb in the child, which holds no pool or model registry.
+(def- child-call ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> any (!ffi !dyn)
+  (need verb (rt/verb-dispatch reg st verb args)))
+
+;; Attaches one segment and imports its tensor.
+(def- child-import ((reg rt/VerbRegistry) (st rt/RtState) (name str)) -> rt/TensorSlot (!ffi !dyn)
+  (child-call reg st "SHM_IMPORT" (list (str (child-call reg st "SHM_ATTACH" (list name))))))
+
+;; The second process: it attaches the inputs and the parent's reply segment by name
+;; alone, runs the dense head with the SIMD kernel, and leaves the logits there.
+(def- shm-child ((base str)) -> i64 (!ffi !dyn !try !io)
+  (let* ((reg (shm/register-shm-verbs! (rt/verb-registry-new))) (st (rt/rt-state-new 1))
+         (x (child-import reg st (cat base "_h")))
+         (w (child-import reg st (cat base "_w")))
+         (b (child-import reg st (cat base "_b")))
+         (y (alloc st (rt/DT-F32) (list 128 8))))
+    (if (not (and (equal (rt/tensorslot-shape x) (list 128 64))
+                  (equal (rt/tensorslot-shape w) (list 8 64))))
+      (error "SHM child received the wrong shapes") 0)
+    (if (not (fx= (sk/simd-gemm-f32 nil t 128 8 64 1.0 (rt/tensorslot-host-ptr x) 64
+                                    (rt/tensorslot-host-ptr w) 64 0.0
+                                    (rt/tensorslot-host-ptr y) 8) 0))
+      (error "SHM child GEMM failed") 0)
+    (add-bias! (rt/tensorslot-host-ptr y) (rt/tensorslot-host-ptr b) 0)
+    (child-call reg st "SHM_EXPORT"
+                (list (str (child-call reg st "SHM_ATTACH" (list (cat base "_y")))) (h y)))
+    (shm/shm-close-all! st)
+    (rt/rt-state-destroy! st)
+    (print "SHM_CHILD_OK")
+    0))
+
+;; ---- Fresh sessions ----
+
+;; Holds every reloaded tensor to its trained shape and bytes.
+(def- verify-model ((r Rig) (st rt/RtState) (label str) (m (list str))
+                    (names (list str)) (shapes (list (list i64))) (xs (list str))) -> i64 !ffi
+  (if (null m) 0
+    (progn
+      (check! r (cat label " " (car names) " shape and bytes")
+              (and (equal (rt/tensorslot-shape (slot st (car m))) (car shapes))
+                   (equal (bytes-of st (car m)) (car xs))))
+      (verify-model r st label (cdr m) (cdr names) (cdr shapes) (cdr xs)))))
+
+;; Predicts with a reloaded model and requires the training session's logits,
+;; bit for bit, along with its loss.
+(def- predict! ((r Rig) (st rt/RtState) (label str) (m (list str)) (want Want)) -> i64
+  (!ffi !dyn !actors !try)
+  (verify-model r st label m (model-names) (model-shapes) (want-model want))
+  (let ((a (forward r st m)))
+    (check-eq! r (cat label " prediction is bit exact") (want-logits want)
+               (bytes-of st (act-logits a)))
+    (let ((v (loss r st (act-logits a) (nth 13 m))))
+      (check! r (cat label " loss is unchanged")
+              (and (finite64? v) (f64= v (want-loss want)))))))
+
+;; Closes every IO ledger, destroys the session, and proves no descriptor stayed open.
+(def- finish-session ((r Rig) (st rt/RtState) (label str)) -> i64 (!ffi !dyn !fs-ro)
+  (need (cat label " teardown") (io/io-teardown-all! st))
+  (rt/rt-state-destroy! st)
+  (check-eq! r (cat label " leaves no descriptor open") (rig-fds r) (fd-count)))
+
+;; Loads every named safetensors tensor by its raw bytes.
+(def- st-load-all ((r Rig) (st rt/RtState) (fid str) (names (list str)) (acc (list str)))
+  -> (list str) (!ffi !dyn)
+  (if (null names) (reverse acc)
+    (st-load-all r st fid (cdr names)
+                 (cons (call r st "ST_LOAD" (list fid (car names) "raw")) acc))))
+
+;; A fresh safetensors session, including a W4 slice of the trained head.
+(def- fresh-safetensors ((r Rig) (want Want)) -> i64 (!ffi !dyn !actors !try !fs-ro)
+  (let* ((st (rt/rt-state-new (rig-threads r)))
+         (reply (s/split-ws (call r st "ST_OPEN" (list "model.safetensors"))))
+         (fid (car reply)) (info (s/split-ws (call r st "ST_INFO" (list fid "head"))))
+         (cd (h (alloc st (rt/DT-U8) (list 4 32)))) (sc (h (alloc st (rt/DT-F32) (list 4 2)))))
+    (check-eq! r "safetensors tensor count" "14" (nth 1 reply))
+    (check! r "safetensors listing names the head"
+            (s/contains (call r st "ST_LIST" (list fid "0" "100")) ":head:F32:8x64:2048"))
+    (check-eq! r "safetensors head info" (list "F32" "2" "8x64" "2048")
+               (list (nth 1 info) (nth 2 info) (nth 3 info) (nth 4 info)))
+    (call r st "ST_LOAD_QUANT_W4_SLICE" (list fid cd sc "32" "2" "4" "0" "64" "head"))
+    (check-eq! r "W4 slice codes equal the trained rows"
+               (sub (want-codes want) 64 192) (bytes-of st cd))
+    (check-eq! r "W4 slice scales equal the trained rows"
+               (sub (want-scales want) 16 48) (bytes-of st sc))
+    (let ((m (st-load-all r st fid (model-names) nil)))
+      (call r st "ST_CLOSE" (list fid))
+      (predict! r st "safetensors" m want))
+    (finish-session r st "safetensors session")))
+
+;; Loads every named NPZ entry.
+(def- npz-load-all ((r Rig) (st rt/RtState) (names (list str)) (acc (list str))) -> (list str) (!ffi !dyn)
+  (if (null names) (reverse acc)
+    (npz-load-all r st (cdr names)
+                  (cons (run r st "NPZ_LOAD" (list "model.npz" (car names))) acc))))
+
+;; A fresh NumPy session: the ZIP32 model archive, a single NPY head, the streamed
+;; ZIP64 archive, and then the bulk and wire codecs over the same logits.
+(def- fresh-numpy ((r Rig) (want Want)) -> i64 (!ffi !dyn !actors !try !fs !fs-ro)
+  (let* ((st (rt/rt-state-new (rig-threads r))) (info (call r st "NPY_INFO" (list "head.npy")))
+         (m (progn
+              (check-eq! r "NPZ keys in directory order" (model-names)
+                         (call r st "NPZ_LIST" (list "model.npz")))
+              (npz-load-all r st (model-names) nil))))
+    (check! r "NPY head metadata"
+            (and (equal (get info "dtype") "f32") (equal (get info "shape") (list 8 64))
+                 (fx= (get info "nbytes") 2048) (equal (get info "version") "2.0")
+                 (not (get info "fortran_order"))))
+    (check-eq! r "NPY head bytes" (nth 8 (want-model want))
+               (bytes-of st (run r st "NPY_LOAD" (list "head.npy"))))
+    (check-eq! r "streamed ZIP64 keys" (list "head")
+               (call r st "NPZ_LIST" (list "head-streamed.npz")))
+    (check-eq! r "streamed ZIP64 head bytes" (nth 8 (want-model want))
+               (bytes-of st (run r st "NPZ_LOAD" (list "head-streamed.npz" "head"))))
+    (refused! r "a path outside the IO root"
+              (rt/verb-dispatch (rig-reg r) st "NPY_LOAD" (list "/etc/passwd")) "ERR_INVALID_ARG")
+    (predict! r st "NPZ" m want)
+    (let* ((y (h (alloc st (rt/DT-F32) (list 128 8))))
+           (copy (h (alloc st (rt/DT-F32) (list 128 8))))
+           (frame (call r st "WIRE_FRAME_ENCODE" (list "1" "8" "PREDICT" (want-logits want))))
+           (decoded (call r st "WIRE_FRAME_DECODE" (list frame))))
+      (check-eq! r "bulk read size" 4096 (bulk-call r st "BULK_FILE_READ" (list y "logits.bin" "0")))
+      (bulk-call r st "BULK_COPY_SLOTS" (list y copy))
+      (check-eq! r "bulk logits survive a slot copy" (want-logits want) (bytes-of st copy))
+      (check! r "bulk IO stays direct"
+              (equal (get (bulk-call r st "BULK_STAGE_STATS" nil) "mode") "direct-host"))
+      (check! r "wire frame carries the logits"
+              (and (equal (wire/wireframe-verb decoded) "PREDICT")
+                   (equal (wire/wireframe-payload decoded) (want-logits want))))
+      (check! r "strict wire float" (f64= (call r st "WIRE_PARSE_F64" (list "0.5")) 0.5))
+      (refused! r "a wire frame with a flipped last byte"
+                (rt/verb-dispatch (rig-reg r) st "WIRE_FRAME_DECODE"
+                                  (list (cat (sub frame 0 (fx- (len frame) 1))
+                                             (bytes-byte (fxxor (byte frame (fx- (len frame) 1)) 1)))))
+                "ERR_CRC"))
+    (finish-session r st "NumPy session")))
+
+;; Loads every named GGUF tensor.
+(def- gguf-load-all ((r Rig) (st rt/RtState) (id str) (names (list str)) (acc (list str)))
+  -> (list str) (!ffi !dyn)
+  (if (null names) (reverse acc)
+    (gguf-load-all r st id (cdr names)
+                   (cons (run r st "GGUF_LOAD" (list id (car names))) acc))))
+
+;; One hand-framed GGUF head: its directory type, its packed bytes and its dequantized lanes.
+(def- gguf-fixture! ((r Rig) (st rt/RtState) (path str) (ty i64) (want str) (label str)) -> i64 (!ffi !dyn)
+  (let* ((id (str (call r st "GGUF_OPEN" (list path))))
+         (info (call r st "GGUF_INFO" (list id "head"))))
+    (check-eq! r (cat label " directory type") ty (gg/gguftensor-type info))
+    (check-eq! r (cat label " dequantized head") want
+               (bytes-of st (run r st "GGUF_LOAD_DEQUANT_F32" (list id "head"))))
+    (check! r (cat label " packed extent")
+            (fx= (len (bytes-of st (run r st "GGUF_LOAD" (list id "head"))))
+                 (gg/gguftensor-nbytes info)))
+    (call r st "GGUF_CLOSE" (list id))
+    0))
+
+;; A fresh GGUF session. The writer's model predicts again, its Q4_0 and Q8_0 heads
+;; dequantize to the fixture oracle, and Q4_1 and Q8_K arrive as outside files.
+(def- fresh-gguf ((r Rig) (want Want)) -> i64 (!ffi !dyn !actors !try !fs-ro)
+  (let* ((st (rt/rt-state-new (rig-threads r)))
+         (id (str (call r st "GGUF_OPEN" (list "model.gguf"))))
+         (info (call r st "GGUF_INFO" (list id "head_q4_0"))))
+    (check-eq! r "GGUF directory order"
+               (append (model-names) (list "head_q4_0" "head_q8_0"))
+               (call r st "GGUF_LIST" (list id)))
+    (check! r "GGUF metadata"
+            (and (equal (gg/ggufmeta-value (call r st "GGUF_META" (list id "general.name"))) "cpu-io-e2e")
+                 (= (gg/ggufmeta-value (call r st "GGUF_META" (list id "training.steps"))) 8)))
+    (check! r "GGUF Q4_0 directory entry"
+            (and (fx= (gg/gguftensor-type info) 2) (equal (gg/gguftensor-dims info) (list 64 8))
+                 (fx= (gg/gguftensor-nbytes info) 288)))
+    (check-eq! r "GGUF Q4_0 packed bytes" (want-q40 want)
+               (bytes-of st (run r st "GGUF_LOAD" (list id "head_q4_0"))))
+    (check-eq! r "GGUF Q8_0 packed bytes" (want-q80 want)
+               (bytes-of st (run r st "GGUF_LOAD" (list id "head_q8_0"))))
+    (check-eq! r "GGUF Q4_0 dequantized head" (want-q4 want)
+               (bytes-of st (run r st "GGUF_LOAD_DEQUANT_F32" (list id "head_q4_0"))))
+    (check-eq! r "GGUF Q8_0 dequantized head" (want-q8 want)
+               (bytes-of st (run r st "GGUF_LOAD_DEQUANT_F32" (list id "head_q8_0"))))
+    (let ((m (gguf-load-all r st id (model-names) nil)))
+      (call r st "GGUF_CLOSE" (list id))
+      (gguf-fixture! r st "head-q4-1.gguf" 3 (want-q4 want) "GGUF Q4_1")
+      (gguf-fixture! r st "head-q8-k.gguf" 15 (want-q8 want) "GGUF Q8_K")
+      (predict! r st "GGUF" m want))
+    (finish-session r st "GGUF session")))
+
+;; Wire handles for a list of numeric handles.
+(def- strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Flips the last payload byte of the copied checkpoint.
+(def- corrupt-checkpoint ((r Rig)) -> i64 (!fs !fs-ro)
+  (let* ((path (cat (rig-root r) "/corrupt.ckpt")) (raw (read-file path)) (n (len raw)))
+    (write-file path (cat (sub raw 0 (fx- n 1)) (bytes-byte (fxxor (byte raw (fx- n 1)) 1))))
+    0))
+
+;; A fresh checkpoint session: the manifest and per-tensor CRC32 values have to
+;; describe the trained bytes, and a flipped payload byte must cost no tensor.
+(def- fresh-checkpoint ((r Rig) (want Want)) -> i64
+  (!ffi !dyn !actors !try !fs !fs-ro !io)
+  (let* ((st (rt/rt-state-new (rig-threads r)))
+         (man (ckpt-call r st "CKPT_MANIFEST" (list "model.ckpt")))
+         (ds (get man "tensors")) (head (nth 8 (want-model want))))
+    (check! r "checkpoint resume metadata"
+            (and (fx= (get man "version") 1) (fx= (get man "step") 8) (fx= (get man "epoch") 1)
+                 (equal (get man "optimizer") "sgd+adagrad;steps=8") (fx= (length ds) 14)))
+    (check! r "checkpoint head CRC32 and shape"
+            (and (= (get (nth 8 ds) "crc32") (crc32-ieee-str 0 head 0 (len head)))
+                 (equal (get (nth 8 ds) "shape") (list 8 64))))
+    (check! r "checkpoint verifies" (ckpt-call r st "CKPT_VERIFY" (list "model.ckpt")))
+    (corrupt-checkpoint r)
+    (let ((before (live st)))
+      (refused! r "a checkpoint with a flipped payload byte"
+                (ckpt/run-checkpoint! st (call r st "CKPT_LOAD" (list "corrupt.ckpt")))
+                "ERR_CHECKSUM")
+      (check-eq! r "the refused checkpoint leaves no tensor" before (live st)))
+    (let ((loaded (ckpt-call r st "CKPT_LOAD" (list "model.ckpt"))))
+      (check! r "checkpoint load metadata"
+              (and (fx= (get loaded "step") 8) (fx= (length (get loaded "handles")) 14)))
+      (predict! r st "checkpoint" (strs (get loaded "handles") nil) want))
+    (finish-session r st "checkpoint session")))
+
+;; A poisoned session still has to give everything back. It holds a safetensors file
+;; and writer, a GGUF file, a shared-memory segment and a native DLPack view of
+;; another session's head, and it owns no ordinary tensor of its own. After
+;; io-teardown-all! the tensor table and the descriptor table are both empty again.
+(def- poisoned-teardown ((r Rig) (want Want)) -> i64 (!ffi !dyn !try !fs-ro)
+  (let* ((producer (rt/rt-state-new 1))
+         (src (need "producer head"
+                    (rt/rt-tensor-alloc-from-bytes! producer (rt/DT-F32) (list 8 64)
+                                                    (nth 8 (want-model want)))))
+         (mt (need "native export" (dl/dlpack-export-native! producer (rt/tensorslot-handle src) 10)))
+         (st (rt/rt-state-new (rig-threads r)))
+         (owned (cdr (shm-claim r st "poison" (list (cons "" 4096)) 16))))
+    (unwind-protect
+      (progn
+        (need "adopt the native view" (dl/dlpack-import-native! st mt 10 t))
+        (call r st "ST_OPEN" (list "model.safetensors"))
+        (call r st "SAFETENSORS_OPEN" (list "model.safetensors"))
+        (call r st "ST_SAVE_BEGIN" (list "unfinished.safetensors"))
+        (call r st "GGUF_OPEN" (list "model.gguf"))
+        (check-eq! r "the poisoned session starts with one borrowed tensor" 1 (live st))
+        (check-eq! r "the poisoned session holds four extra descriptors"
+                   (fx+ (rig-fds r) 4) (fd-count))
+        (rt/rt-set-poisoned! st)
+        (check! r "the session reports itself poisoned" (rt/rt-poisoned? st))
+        (refused! r "a kernel on a poisoned session"
+                  (rt/verb-dispatch (rig-reg r) st "TBE_FWD" nil) "ERR_SESSION_POISONED")
+        (refused! r "the safetensors teardown verb on a poisoned session"
+                  (rt/verb-dispatch (rig-reg r) st "ST_TEARDOWN" nil) "ERR_SESSION_POISONED")
+        (refused! r "SHUTDOWN alone passes the poison gate"
+                  (rt/verb-dispatch (rig-reg r) st "SHUTDOWN" nil) "ERR_UNKNOWN_VERB")
+        (need "teardown of a poisoned session" (io/io-teardown-all! st))
+        (check-eq! r "poisoned teardown leaks no tensor" 0 (live st))
+        (check-eq! r "poisoned teardown leaks no descriptor" (rig-fds r) (fd-count))
+        (need "repeated teardown" (io/io-teardown-all! st))
+        (check-eq! r "repeated teardown stays clean" (rig-fds r) (fd-count)))
+      (shm-unlink-owned owned))
+    (rt/rt-state-destroy! st)
+    (need "producer unpinned by the teardown" (dl/dlpack-free-tensor! producer (rt/tensorslot-handle src)))
+    (finish-session r producer "DLPack producer session")))
+
+;; ---- Registry and entry point ----
+
+;; The combined landed registry, with the multithreaded verbs on the caller's pool.
+(def- registry ((pool tp/CpuPool)) -> rt/VerbRegistry (!ffi !dyn !actors !try)
+  (io/register-io-verbs!
+    (mt/register-mt-accel-verbs-on!
+      (tp/register-thread-pool-verbs!
+        (fast/register-fast-lowbit-gemm-verbs!
+          (qx/register-quant-extra-verbs!
+            (tbe/register-tbe-verbs!
+              (fp8/register-fp8-verbs!
+                (bf/register-bf16-verbs! (ops/register-ops-verbs! (rt/verb-registry-new))))))))
+      pool)))
+
+;; The training claim itself: every master tensor moved, the batch didn't, and the
+;; loss fell by more than a third despite the quantized forward pass.
+(def- check-trained ((r Rig) (st rt/RtState) (before (list str)) (m (list str))
+                     (first f64) (last f64)) -> i64 !ffi
+  (let ((moved (list (cons 0 "embedding table") (cons 1 "Adagrad row accumulator")
+                     (cons 2 "f32 weights") (cons 4 "BF16 master weights")
+                     (cons 6 "FP8 master weights") (cons 8 "W4 master head"))))
+    (check-moved r st before m moved)
+    (check! r "the batch and target didn't move"
+            (and (equal (nth 10 before) (bytes-of st (nth 10 m)))
+                 (equal (nth 11 before) (bytes-of st (nth 11 m)))
+                 (equal (nth 12 before) (bytes-of st (nth 12 m)))
+                 (equal (nth 13 before) (bytes-of st (nth 13 m)))))
+    (check! r (cat "loss fell from " (f64->str first) " to " (f64->str last))
+            (and (finite64? first) (finite64? last) (f64< last (f64* first 0.65))))))
+
+;; Requires each listed master tensor to differ from its initial bytes.
+(def- check-moved ((r Rig) (st rt/RtState) (before (list str)) (m (list str))
+                   (xs (list (pair i64 str)))) -> i64 !ffi
+  (if (null xs) 0
+    (progn
+      (check! r (cat "training moved the " (cdr (car xs)))
+              (not (equal (nth (car (car xs)) before) (bytes-of st (nth (car (car xs)) m)))))
+      (check-moved r st before m (cdr xs)))))
+
+;; Swaps one updated group at a time into the initial model and requires the loss to fall
+;; every time. Everything else stays at its initial value, so no group can ride along on
+;; another one's progress.
+(def- check-group-losses ((r Rig) (st rt/RtState) (m0 (list str)) (m1 (list str))
+                          (first f64) (xs (list (pair i64 str)))) -> i64 (!ffi !dyn !actors !try)
+  (if (null xs) 0
+    (let* ((i (car (car xs))) (m (model-with m0 i (nth i m1) nil))
+           (v (loss r st (act-logits (forward r st m)) (nth 13 m))))
+      (check! r (cat "one step on only the " (cdr (car xs)) " lowers the loss from "
+                     (f64->str first) " to " (f64->str v))
+              (and (finite64? first) (finite64? v) (f64< v first)))
+      (check-group-losses r st m0 m1 first (cdr xs)))))
+
+;; The gradient claim the eight-step total can't make on its own. One step from the initial
+;; model has to help through each of the nine groups that carry a prediction -- the
+;; embedding table and every weight and bias -- because a reversed Adagrad or SGD update
+;; would still leave the other groups to pull the total down. The Adagrad accumulator is the tenth updated tensor but it predicts
+;; nothing, so it sits this out. Its clone matters, though: TBE_BWD_ADAGRAD writes the
+;; table and the accumulator in place, and the real training run needs the originals.
+(def- check-per-group ((r Rig) (st rt/RtState) (m0 (list str)) (first f64)) -> i64
+  (!ffi !dyn !actors !try !io)
+  (let* ((copy (model-with (model-with m0 0 (run r st "CLONE" (list (nth 0 m0))) nil)
+                           1 (run r st "CLONE" (list (nth 1 m0))) nil))
+         (m1 (train-step r st copy)))
+    (check-group-losses r st m0 m1 first
+                        (list (cons 0 "embedding table") (cons 2 "f32 weights")
+                              (cons 3 "f32 bias") (cons 4 "BF16 master weights")
+                              (cons 5 "BF16 bias") (cons 6 "FP8 master weights")
+                              (cons 7 "FP8 bias") (cons 8 "W4 master head")
+                              (cons 9 "head bias")))))
+
+;; Trains one model, holds the kernels to plain references, saves it everywhere, and
+;; then destroys the training session before any fresh session reads a file.
+(def- suite ((root str) (threads i64)) -> i64 (!ffi !dyn !fs !fs-ro !io !try !actors !exec)
+  (c-unsetenv "TMPDIR")
+  (c-unsetenv "ALIEN_ML_PATH_ROOTS")
+  (c-setenv "ALIEN_ML_IO_ROOT" root 1)
+  ;; The pool shrinks when a host refuses threads, so the width it reports decides
+  ;; whether a normal run tested any parallelism at all.
+  (let* ((pool (tp/cpu-pool-create threads)) (actual (tp/cpu-pool-threads pool))
+         (r (make-rig (registry pool) pool (c-calloc 1 8) root actual (fd-count)))
+         (_w (check! r (cat "a non-serial pool has at least four threads (got " (str actual) ")")
+                     (or (fx= threads 1) (fx>= actual 4))))
+         (st (rt/rt-state-new actual)) (m0 (initial-model r st))
+         (before (all-bytes st m0 nil))
+         (first (loss r st (act-logits (forward r st m0)) (nth 13 m0)))
+         (_g (check-per-group r st m0 first))
+         (m (train r st m0 8)) (a (forward r st m))
+         (last (loss r st (act-logits a) (nth 13 m))))
+    (check-trained r st before m first last)
+    (print (cat "[PASS] training: tokenizer, TBE, f32, BF16, FP8 and W4 forward and backward, "
+                "loss " (f64->str first) " to " (f64->str last) " in 8 steps"))
+    (parity-f32-tbe r st m a)
+    (parity-lowbit r st m a)
+    (parity-quant r st m a)
+    (print "[PASS] CPU parity: plain-loop GEMMs, multithreaded and fast kernels, FP4, sparsity and W8A8")
+    (let ((want (save-all r st m a)))
+      (dlpack-predict r st m want)
+      (shm-cross-process r st m a want)
+      (print "[PASS] transports: borrowed DLPack prediction and cross-process POSIX shared memory")
+      (finish-session r st "training session")
+      (fresh-safetensors r want)
+      (fresh-numpy r want)
+      (fresh-gguf r want)
+      (fresh-checkpoint r want)
+      (print (cat "[PASS] fresh sessions: safetensors, NPZ, GGUF and CRC32 checkpoint predictions "
+                  "are bit exact, with NPY, streamed ZIP64, Q4_1 and Q8_K beside them"))
+      (poisoned-teardown r want)
+      (print "[PASS] poisoned teardown: no tensor and no descriptor survives io-teardown-all!")
+      ;; The expected total counts this assertion too. A check that stops running, or a
+      ;; loop that quietly runs fewer times, fails here instead of printing PASS.
+      (check-eq! r "exact check count" 342 (fx+ (ffi-read-i64-fx (rig-cnt r) 0) 1))
+      (let ((n (ffi-read-i64-fx (rig-cnt r) 0)))
+        (tp/cpu-pool-destroy! pool)
+        (c-free (rig-cnt r))
+        (print (cat "CPU_IO_LANDED_E2E_PASS checks=" (str n) " threads=" (str actual)
+                    " verbs=198 loss=" (f64->str first) "->" (f64->str last)))
+        0))))
+
+;; Normal runs use four workers; --serial pins the pool to one thread for Valgrind.
+;; with-temp-dir-in removes the private directory whether the suite passes or raises, and
+;; raises itself if the directory survives. Shared memory doesn't ride on that: each claim
+;; sits inside its own unwind-protect, so a timed-out or failing child still gives its
+;; names back before the error reaches the temp directory.
+(def main () -> i64 (!ffi !dyn !fs !fs-ro !io !try !actors !exec)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((or (null args) (equal args (list "--call" "main")))
+       (sh/with-temp-dir-in "/tmp" "alien_ml_cpu_io_e2e" (lambda ((root str)) (suite root 4))))
+      ((and (fx= (length args) 2) (equal (car args) "--shm-child")) (shm-child (cadr args)))
+      ((equal args (list "--serial"))
+       (sh/with-temp-dir-in "/tmp" "alien_ml_cpu_io_e2e" (lambda ((root str)) (suite root 1))))
+      (t (print-err "Usage: test_cpu_io_landed_e2e [--serial]") 2))))
