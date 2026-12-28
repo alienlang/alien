@@ -1,0 +1,838 @@
+;;; Standalone compiled test: link with --lib-dir lib --lib-dir ext/ml/rt_aln
+;;; and --link-lib dl --link-lib pthread --link-lib m, then execute the binary.
+;;; The numeric references here are independent f64 loops over dequantized
+;;; weights, and the decode fixtures are small enough to predict by hand.
+(import cpu.rt_iface :as rt)
+(import cpu.qdecode :as qd)
+
+;; Fixture plumbing the confined verb must refuse to follow.
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-mkfifo "mkfifo" ((p c-str) (mode u32)) -> i32)
+(extern-c c-symlink "symlink" ((tgt c-str) (lnk c-str)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (v c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+;; The decode reference's exponential, in binary64 and from libm, so it shares
+;; no code with the binary32 softmax under test.
+(extern-c c-exp "exp" ((x f64)) -> f64)
+
+;; Report the exact comparison that failed.
+(def- check-eq ((label str) (want any) (got any)) -> i64
+  (if (equal want got) 0
+    (error (cat label ": expected " (format-sexp want) ", got " (format-sexp got)))))
+
+;; Absolute value, which leaves a NaN a NaN.
+(def- fabs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Fail when a value strays past its tolerance, NaNs included.
+(def- check-near ((label str) (want f64) (got f64) (tol f64)) -> i64
+  (if (let ((d (fabs (f64- want got)))) (or (f64< d tol) (f64= d tol))) 0
+    (error (cat label ": expected " (str want) " within " (str tol) ", got " (str got)))))
+
+;; Extract the value from a successful runtime call.
+(def- ok ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "expected ok, got " (format-sexp r)))))
+
+;; Allocate a host tensor with the requested shape.
+(def- alloc ((st rt/RtState) (dt i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (ok (rt/rt-tensor-alloc! st dt shape nil)))
+
+;; Use the same decimal handle syntax as wire clients.
+(def- handle ((x rt/TensorSlot)) -> str
+  (str (rt/tensorslot-handle x)))
+
+;; Dispatch one verb and keep the whole result, for error checks.
+(def- call ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str)))
+    -> (pair sym any) (!ffi !dyn)
+  (rt/verb-dispatch reg st (cat "QDECODE_" verb) args))
+
+;; Dispatch a verb that returns a fresh tensor handle.
+(def- run ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str)))
+    -> rt/TensorSlot (!ffi !dyn)
+  (ok (rt/rt-tensor-get st (ok (call reg st verb args)))))
+
+;; Check the error code of a refused call.
+(def- check-error ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))
+                   (code str)) -> i64 (!ffi !dyn)
+  (let ((r (call reg st verb args)))
+    (if (eq (car r) 'err)
+      (check-eq (cat verb " error code") code (rt/rterr-code (cdr r)))
+      (error (cat verb ": expected " code ", got " (format-sexp r))))))
+
+;; Read one f32 element.
+(def- getf ((x rt/TensorSlot) (i i64)) -> f64 !ffi
+  (ffi-read-f32 (rt/tensorslot-host-ptr x) (fx* i 4)))
+
+;; Write one f32 element.
+(def- putf! ((x rt/TensorSlot) (i i64) (v f64)) -> i64 !ffi
+  (ffi-write-f32 (rt/tensorslot-host-ptr x) (fx* i 4) v)
+  0)
+
+;; Write a short f32 fixture.
+(def- putfs! ((x rt/TensorSlot) (vs (list f64)) (i i64)) -> i64 !ffi
+  (if (null vs) 0
+    (progn (putf! x i (car vs)) (putfs! x (cdr vs) (fx+ i 1)))))
+
+;; Compare raw bytes against a hand-computed encoding.
+(def- check-bytes ((label str) (x rt/TensorSlot) (want (list i64)) (i i64)) -> i64 !ffi
+  (if (null want) 0
+    (progn
+      (check-eq (cat label " byte " (str i)) (car want)
+                (ffi-read-u8 (rt/tensorslot-host-ptr x) i))
+      (check-bytes label x (cdr want) (fx+ i 1)))))
+
+;; Every f16 encoding widens exactly and narrows back, with NaNs coming out
+;; quiet as the only change.
+(def- check-all-f16 ((h i64)) -> i64
+  (if (fx= h 65536) 0
+    (let* ((exp (fxand (fxshr h 10) 31))
+           (frac (fxand h 1023))
+           (want (if (and (fx= exp 31) (fx> frac 0)) (fxor h 512) h)))
+      (check-eq "f16 round trip" want (qd/f32-bits-to-f16 (qd/f16-to-f32-bits h)))
+      (check-all-f16 (fx+ h 1)))))
+
+;; Known conversions: ties on both signs, subnormal ties, the overflow edge
+;; (65520 is the first value that rounds to infinity) and NaN payloads.
+(def- test-f16 () -> i64
+  (check-all-f16 0)
+  (check-eq "one" 15360 (qd/f32-bits-to-f16 (f64->f32-bits 1.0)))
+  (check-eq "negative two" 49152 (qd/f32-bits-to-f16 (f64->f32-bits -2.0)))
+  (check-eq "largest finite" 31743 (qd/f32-bits-to-f16 (f64->f32-bits 65504.0)))
+  (check-eq "just below the overflow tie" 31743 (qd/f32-bits-to-f16 (f64->f32-bits 65519.0)))
+  (check-eq "overflow tie" 31744 (qd/f32-bits-to-f16 (f64->f32-bits 65520.0)))
+  (check-eq "negative overflow" 64512 (qd/f32-bits-to-f16 (f64->f32-bits -100000.0)))
+  (check-eq "infinity" 31744 (qd/f32-bits-to-f16 2139095040))
+  (check-eq "quiet NaN keeps payload" 32453 (qd/f32-bits-to-f16 (fx+ 2143289344 (fxshl 197 13))))
+  (check-eq "signaling NaN quiets" 32257 (qd/f32-bits-to-f16 2139103232))
+  (check-eq "f32 subnormal is zero" 0 (qd/f32-bits-to-f16 8388607))
+  (check-eq "half the smallest subnormal ties to zero" 0 (qd/f32-bits-to-f16 (fxshl 102 23)))
+  (check-eq "three halves tie to even" 2 (qd/f32-bits-to-f16 (fx+ (fxshl 103 23) 4194304)))
+  (check-eq "smallest normal" 1024 (qd/f32-bits-to-f16 (fxshl 113 23)))
+  (check-eq "mantissa tie to even" 15360 (qd/f32-bits-to-f16 (fx+ (f64->f32-bits 1.0) 4096)))
+  (check-eq "mantissa tie rounds odd up" 15362
+            (qd/f32-bits-to-f16 (fx+ (f64->f32-bits 1.0) (fx+ 8192 4096))))
+  (check-eq "widened one" (f64->f32-bits 1.0) (qd/f16-to-f32-bits 15360))
+  (check-eq "widened subnormal" (fxshl 103 23) (qd/f16-to-f32-bits 1))
+  (check-eq "widened negative zero" 2147483648 (qd/f16-to-f32-bits 32768)))
+
+;; The three encodings on blocks chosen so every byte is easy to check by
+;; hand, including code ties, Q4_0's split halves and zero padding.
+(def- test-known-blocks ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((x8 (alloc st (rt/DT-F32) (list 1 5)))
+         (x4 (alloc st (rt/DT-F32) (list 1 17)))
+         (xg (alloc st (rt/DT-F32) (list 1 4))))
+    (putfs! x8 (list 127.0 -127.0 0.5 1.5 -2.5) 0)
+    (putf! x4 0 -16.0)
+    (putf! x4 1 8.0)
+    (putf! x4 16 4.0)
+    (putfs! xg (list 14.0 -14.0 1.0 3.0) 0)
+    (let* ((q8 (run reg st "QUANTIZE" (list "Q8_0" (handle x8))))
+           (q4 (run reg st "QUANTIZE" (list "ggml_q4_0" (handle x4))))
+           (qg (run reg st "QUANTIZE" (list "q4_g32" (handle xg)))))
+      (check-eq "q8 raw shape" (list 1 34) (rt/tensorslot-shape q8))
+      (check-eq "q4 raw shape" (list 1 18) (rt/tensorslot-shape q4))
+      (check-eq "g32 raw shape" (list 1 18) (rt/tensorslot-shape qg))
+      ;; Scale 1.0, then 127, -127 and ties at 0.5, 1.5, -2.5.
+      (check-bytes "q8" q8 (list 0 60 127 129 0 2 254 0) 0)
+      ;; Signed scale 2.0: -8 pairs with the 2 at position 16, 4 pairs with padding.
+      (check-bytes "q4" q4 (list 0 64 160 140 136) 0)
+      ;; Scale 2.0: neighbors 7,-7 then a tie down to 0 and a tie up to 2.
+      (check-bytes "g32" qg (list 0 64 31 168 136) 0)
+      (let ((d8 (run reg st "DEQUANT" (list "q8_0" (handle q8) "5"))))
+        (check-eq "dequantized shape" (list 1 5) (rt/tensorslot-shape d8))
+        (check-near "dequantized peak" 127.0 (getf d8 0) 0.0)
+        (check-near "dequantized tie" -2.0 (getf d8 4) 0.0))))
+  ;; A Q4_0 block whose largest magnitude is positive. The signed scale is
+  ;; that peak over -8, so it comes out at -2.0 and the peak itself codes as
+  ;; -8; an unsigned scale from the magnitude would store 2.0 instead and
+  ;; flip every code's sign, which the block above can't detect because its
+  ;; peak is negative and both rules agree there.
+  (let ((x (alloc st (rt/DT-F32) (list 1 17))))
+    (putf! x 0 16.0)
+    (putf! x 1 -8.0)
+    (putf! x 2 2.0)
+    (putf! x 16 4.0)
+    (let* ((q (run reg st "QUANTIZE" (list "q4_0" (handle x))))
+           (d (run reg st "DEQUANT" (list "q4_0" (handle q) "17"))))
+      ;; Scale -2.0, then -8 paired with -2, 4 paired with padding, and -1.
+      (check-bytes "q4 positive peak" q (list 0 192 96 140 135 136) 0)
+      (check-near "positive peak comes back" 16.0 (getf d 0) 0.0)
+      (check-near "its neighbor keeps its sign" -8.0 (getf d 1) 0.0)
+      (check-near "the far half keeps its sign" 4.0 (getf d 16) 0.0))))
+
+;; Deterministic signed fixture values in [-2, 2). The mix of row and column
+;; terms exposes stride and tail mistakes that constants would hide.
+(def- cell ((seed i64) (i i64) (j i64)) -> f64
+  (let ((h (fx+ (fx* seed 101)
+                (fx+ (fx* (fx+ i 1) 37) (fx+ (fx* (fx+ j 3) 17) (fx* (fx* i j) 7))))))
+    (f64/ (f64 (fx- (fxand h 255) 128)) 64.0)))
+
+;; Fill one fixture row.
+(def- fill-row! ((x rt/TensorSlot) (seed i64) (i i64) (j i64) (k i64)) -> i64 !ffi
+  (if (fx>= j k) 0
+    (progn
+      (putf! x (fx+ (fx* i k) j) (cell seed i j))
+      (fill-row! x seed i (fx+ j 1) k))))
+
+;; Fill a whole fixture matrix.
+(def- fill! ((x rt/TensorSlot) (seed i64) (i i64) (n i64) (k i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (fill-row! x seed i 0 k) (fill! x seed (fx+ i 1) n k))))
+
+;; Zero a span, used to plant an exact zero block inside a live matrix.
+(def- zero-span! ((x rt/TensorSlot) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (putf! x i 0.0) (zero-span! x (fx+ i 1) n))))
+
+;; The round trip may lose half a quantization step and a little scale
+;; rounding, but never more, and a zero block stays exactly zero.
+(def- check-round-trip ((src rt/TensorSlot) (deq rt/TensorSlot) (i i64) (tol f64)) -> i64 !ffi
+  (if (fx>= i (rt/tensorslot-numel src)) 0
+    (progn
+      (check-near "quantize round trip" (getf src i) (getf deq i) tol)
+      (check-round-trip src deq (fx+ i 1) tol))))
+
+;; Independent f64 dot product of an activation row with a dequantized row.
+(def- ref-dot ((a rt/TensorSlot) (w rt/TensorSlot) (i i64) (r i64) (j i64) (k i64) (sum f64))
+    -> f64 !ffi
+  (if (fx>= j k) sum
+    (ref-dot a w i r (fx+ j 1) k
+             (f64+ sum (f64* (getf a (fx+ (fx* i k) j)) (getf w (fx+ (fx* r k) j)))))))
+
+;; Compare one QGEMM output row with the reference.
+(def- check-qgemm-row ((a rt/TensorSlot) (deq rt/TensorSlot) (out rt/TensorSlot)
+                       (i i64) (r i64) (n i64) (k i64)) -> i64 !ffi
+  (if (fx>= r n) 0
+    (progn
+      (check-near "qgemm against f64 reference" (ref-dot a deq i r 0 k 0.0)
+                  (getf out (fx+ (fx* i n) r)) 0.002)
+      (check-qgemm-row a deq out i (fx+ r 1) n k))))
+
+;; Compare every QGEMM output row.
+(def- check-qgemm ((a rt/TensorSlot) (deq rt/TensorSlot) (out rt/TensorSlot)
+                   (i i64) (rows i64) (n i64) (k i64)) -> i64 !ffi
+  (if (fx>= i rows) 0
+    (progn
+      (check-qgemm-row a deq out i 0 n k)
+      (check-qgemm a deq out (fx+ i 1) rows n k))))
+
+;; One full pipeline case: quantize, dequantize, pack and multiply, with a
+;; zero block planted whenever the shape has room for one.
+(def- pipeline-case ((reg rt/VerbRegistry) (st rt/RtState) (fmt str) (rows i64)
+                     (n i64) (k i64) (tol f64)) -> i64 (!ffi !dyn)
+  (let* ((w (alloc st (rt/DT-F32) (list n k)))
+         (a (alloc st (rt/DT-F32) (list rows k))))
+    (fill! w 3 0 n k)
+    (fill! a 9 0 rows k)
+    (if (and (fx> n 1) (fx>= k 32)) (zero-span! w k (fx+ k 32)) 0)
+    (let* ((raw (run reg st "QUANTIZE" (list fmt (handle w))))
+           (deq (run reg st "DEQUANT" (list fmt (handle raw) (str k))))
+           (pack (run reg st "PACK" (list fmt (handle raw) (str k))))
+           (out (run reg st "QGEMM" (list (handle a) (handle pack)))))
+      (check-eq "dequantized shape" (list n k) (rt/tensorslot-shape deq))
+      (check-eq "pack dtype" (rt/DT-U8) (rt/tensorslot-dtype pack))
+      (check-eq "qgemm shape" (list rows n) (rt/tensorslot-shape out))
+      (check-eq "qgemm dtype" (rt/DT-F32) (rt/tensorslot-dtype out))
+      (check-round-trip w deq 0 tol)
+      (if (and (fx> n 1) (fx>= k 32))
+        (progn
+          (check-near "zero block start" 0.0 (getf deq k) 0.0)
+          (check-near "zero block end" 0.0 (getf deq (fx+ k 31)) 0.0))
+        0)
+      (check-qgemm a deq out 0 rows n k)
+      ;; The pack owns its weights, so freeing the raw blocks changes nothing.
+      (rt/rt-tensor-free! st (rt/tensorslot-handle raw))
+      (let ((again (run reg st "QGEMM" (list (handle a) (handle pack)))))
+        (check-eq "pack survives its source"
+                  (ffi-read-u32 (rt/tensorslot-host-ptr out) 0)
+                  (ffi-read-u32 (rt/tensorslot-host-ptr again) 0))))))
+
+;; Copy tensor bytes into a string buffer.
+(def- push-bytes! ((sb !strbuf) (p i64) (i i64) (n i64)) -> !strbuf !ffi
+  (if (fx>= i n) sb
+    (push-bytes! (strbuf-push-byte! sb (ffi-read-u8 p i)) p (fx+ i 1) n)))
+
+;; Push filler bytes, so the file read has to honor its offset.
+(def- push-filler! ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb (push-filler! (strbuf-push-byte! sb 90) (fx+ i 1) n)))
+
+;; PACK_FILE over a range inside a larger file produces the same pack, and a
+;; range that runs past the end is refused rather than padded. Around that
+;; happy path sits the confinement contract: system files, traversal,
+;; relative paths, control bytes, FIFOs, symlink leaves and symlink parents
+;; all refuse before a read, and a hostile TMPDIR grants nothing. Fixture
+;; names carry the pid and a timestamp, and every one is unlinked at the end.
+(def- test-pack-file ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!io !ffi !dyn !fs)
+  (c-unsetenv "TMPDIR")
+  (c-unsetenv "ALIEN_ML_PATH_ROOTS")
+  (let* ((w (alloc st (rt/DT-F32) (list 17 65)))
+         (a (alloc st (rt/DT-F32) (list 3 65)))
+         (stem (cat "alien-qdecode-" (str (c-getpid)) "-" (str (sys-time-ns))))
+         (path (cat "/tmp/" stem "-weights.bin"))
+         (missing (cat "/tmp/" stem "-missing.bin"))
+         (fifo (cat "/tmp/" stem "-fifo"))
+         (link (cat "/tmp/" stem "-link"))
+         (dirlink (cat "/tmp/" stem "-dirlink")))
+    (fill! w 5 0 17 65)
+    (fill! a 11 0 3 65)
+    (let ((raw (run reg st "QUANTIZE" (list "q4_g32" (handle w)))))
+      (write-file path (strbuf-to-str (push-filler! (push-bytes! (push-filler! (strbuf-new 1024) 0 11) (rt/tensorslot-host-ptr raw) 0 (rt/tensorslot-nbytes raw)) 0 7)))
+      (check-eq "mkfifo fixture" 0 (c-mkfifo fifo 384))
+      (check-eq "symlink fixture" 0 (c-symlink path link))
+      (check-eq "parent symlink fixture" 0 (c-symlink "/tmp" dirlink))
+      (let* ((want (run reg st "QGEMM"
+                        (list (handle a)
+                              (handle (run reg st "PACK" (list "q4_g32" (handle raw) "65"))))))
+             (pack (run reg st "PACK_FILE" (list "q4_g32" path "11" "17" "65")))
+             (got (run reg st "QGEMM" (list (handle a) (handle pack)))))
+        (check-eq "file pack matches memory pack"
+                  (ffi-read-u32 (rt/tensorslot-host-ptr want) 64)
+                  (ffi-read-u32 (rt/tensorslot-host-ptr got) 64))
+        (check-error reg st "PACK_FILE" (list "q4_g32" path "19" "17" "65") "ERR_INVALID_ARG")
+        (check-error reg st "PACK_FILE" (list "q4_g32" path "-1" "17" "65") "ERR_INVALID_ARG")
+        (check-error reg st "PACK_FILE" (list "q4_g32" missing "0" "1" "32") "ERR_IO")
+        (check-error reg st "PACK_FILE" (list "q8_0" path "0" "1000000000000" "1000000000000")
+                     "ERR_SHAPE")
+        ;; Confinement. A FIFO read would block forever if it ever opened, so
+        ;; this check finishing at all is half of what it proves.
+        (check-error reg st "PACK_FILE" (list "q8_0" "/etc/passwd" "0" "1" "32") "ERR_INVALID_ARG")
+        (check-error reg st "PACK_FILE" (list "q8_0" "/tmp/../etc/passwd" "0" "1" "32") "ERR_INVALID_ARG")
+        (check-error reg st "PACK_FILE" (list "q8_0" (cat "/tmp/" stem "/../../etc/passwd") "0" "1" "32")
+                     "ERR_INVALID_ARG")
+        (check-error reg st "PACK_FILE" (list "q8_0" "weights.bin" "0" "1" "32") "ERR_INVALID_ARG")
+        (check-error reg st "PACK_FILE" (list "q8_0" (cat "/tmp/." stem) "0" "1" "32") "ERR_INVALID_ARG")
+        (check-error reg st "PACK_FILE"
+                     (list "q8_0" (cat path (strbuf-to-str (strbuf-push-byte! (strbuf-new 4) 127))) "0" "1" "32")
+                     "ERR_INVALID_ARG")
+        (check-error reg st "PACK_FILE"
+                     (list "q8_0" (cat path (strbuf-to-str (strbuf-push-byte! (strbuf-new 4) 9))) "0" "1" "32")
+                     "ERR_INVALID_ARG")
+        (check-error reg st "PACK_FILE" (list "q8_0" fifo "0" "1" "32") "ERR_IO")
+        (check-error reg st "PACK_FILE" (list "q4_g32" link "11" "17" "65") "ERR_IO")
+        (check-error reg st "PACK_FILE"
+                     (list "q4_g32" (cat dirlink "/" stem "-weights.bin") "11" "17" "65") "ERR_IO")
+        (c-setenv "TMPDIR" "/" 1)
+        (c-setenv "ALIEN_ML_PATH_ROOTS" "etc:relative/dir" 1)
+        (check-error reg st "PACK_FILE" (list "q8_0" "/etc/passwd" "0" "1" "32") "ERR_INVALID_ARG")
+        (c-unsetenv "TMPDIR")
+        (c-unsetenv "ALIEN_ML_PATH_ROOTS")
+        ;; A NaN scale read from disk refuses exactly as one in memory does.
+        (ffi-write-u8 (rt/tensorslot-host-ptr raw) 0 0)
+        (ffi-write-u8 (rt/tensorslot-host-ptr raw) 1 126)
+        (write-file path (strbuf-to-str (push-bytes! (strbuf-new 1024) (rt/tensorslot-host-ptr raw) 0 (rt/tensorslot-nbytes raw))))
+        (check-error reg st "PACK_FILE" (list "q4_g32" path "0" "17" "65") "ERR_NON_FINITE")
+        (sys-unlink path)
+        (sys-unlink fifo)
+        (sys-unlink link)
+        (sys-unlink dirlink)
+        0))))
+
+;; Quantize and pack a matrix in q8_0, the decode fixtures' format.
+(def- pack-of ((reg rt/VerbRegistry) (st rt/RtState) (w rt/TensorSlot) (k i64))
+    -> rt/TensorSlot (!ffi !dyn)
+  (run reg st "PACK"
+       (list "q8_0" (handle (run reg st "QUANTIZE" (list "q8_0" (handle w)))) (str k))))
+
+;; Embedding pack: token t is 8.0 in its own lane of eight.
+(def- emb-pack ((reg rt/VerbRegistry) (st rt/RtState)) -> rt/TensorSlot (!ffi !dyn)
+  (let ((w (alloc st (rt/DT-F32) (list 5 8))))
+    (putf! w 0 8.0) (putf! w 9 8.0) (putf! w 18 8.0) (putf! w 27 8.0) (putf! w 36 8.0)
+    (pack-of reg st w 8)))
+
+;; Head pack: row r reads the previous token's lane, so decode cycles
+;; 0,1,2,3,4,0 with the self score keeping attention on the current token.
+(def- lm-pack ((reg rt/VerbRegistry) (st rt/RtState)) -> rt/TensorSlot (!ffi !dyn)
+  (let ((w (alloc st (rt/DT-F32) (list 5 8))))
+    (putf! w 4 8.0) (putf! w 8 8.0) (putf! w 17 8.0) (putf! w 26 8.0) (putf! w 35 8.0)
+    (pack-of reg st w 8)))
+
+;; A fresh two-head KV cache with room for eight positions.
+(def- fresh-kv ((st rt/RtState)) -> rt/TensorSlot !ffi
+  (alloc st (rt/DT-F32) (list 2 2 8 4)))
+
+;; Element offset in the fixture KV geometry, [2 planes, 2 heads, 8, 4].
+(def- kv-at ((plane i64) (h i64) (pos i64) (j i64)) -> i64
+  (fx+ (fx* (fx+ (fx* (fx+ (fx* plane 2) h) 8) pos) 4) j))
+
+;; One step predicts the next token in the cycle and appends both KV planes.
+(def- test-greedy-step ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((emb (emb-pack reg st)) (lm (lm-pack reg st)) (kv (fresh-kv st))
+         (args (list (handle emb) (handle lm) (handle kv))))
+    (check-eq "step token" 3 (ok (call reg st "GREEDY_STEP" (append args (list "2" "0")))))
+    (check-near "key plane append" 8.0 (getf kv (kv-at 0 0 0 2)) 0.01)
+    (check-near "value plane append" 8.0 (getf kv (kv-at 1 0 0 2)) 0.01)
+    (check-near "other head stays zero" 0.0 (getf kv (kv-at 0 1 0 2)) 0.0)
+    (check-near "later position untouched" 0.0 (getf kv (kv-at 1 0 1 2)) 0.0))
+  ;; The last position of the cache is a real position. Refusals at the
+  ;; capacity itself live with the other cursor errors, so without a
+  ;; successful step here an off-by-one limit would pass every other check.
+  (let* ((emb (emb-pack reg st)) (lm (lm-pack reg st)) (kv (fresh-kv st))
+         (args (list (handle emb) (handle lm) (handle kv))))
+    (check-eq "a step at capacity - 1 decodes" 3
+              (ok (call reg st "GREEDY_STEP" (append args (list "2" "7")))))
+    (check-near "the last key slot was appended" 8.0 (getf kv (kv-at 0 0 7 2)) 0.01)
+    (check-near "the last value slot was appended" 8.0 (getf kv (kv-at 1 0 7 2)) 0.01)
+    (check-eq "a loop that ends exactly at the capacity decodes" (list 0 2 1 2)
+              (ok (call reg st "GREEDY_LOOP"
+                        (list (handle emb) (handle lm) (handle (fresh-kv st)) "0" "6" "2" "0"))))))
+
+;; The loop cycles through the vocabulary, a stop set ends it early with the
+;; stop token included, and equal logits always pick the lowest token.
+(def- test-greedy-loop ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((emb (emb-pack reg st)) (lm (lm-pack reg st))
+         (zero (pack-of reg st (alloc st (rt/DT-F32) (list 5 8)) 8)))
+    (check-eq "six steps cycle" (list 0 6 1 2 3 4 0 1)
+              (ok (call reg st "GREEDY_LOOP"
+                        (list (handle emb) (handle lm) (handle (fresh-kv st)) "0" "0" "6" "0"))))
+    (check-eq "stop set ends the loop" (list 1 3 1 2 3)
+              (ok (call reg st "GREEDY_LOOP"
+                        (list (handle emb) (handle lm) (handle (fresh-kv st)) "0" "0" "6" "2" "4" "3"))))
+    (check-eq "stop on the last step still reports a stop" (list 1 2 1 2)
+              (ok (call reg st "GREEDY_LOOP"
+                        (list (handle emb) (handle lm) (handle (fresh-kv st)) "0" "0" "2" "1" "2"))))
+    (check-eq "tied logits pick token zero" 0
+              (ok (call reg st "GREEDY_STEP"
+                        (list (handle emb) (handle zero) (handle (fresh-kv st)) "3" "0"))))))
+
+;; Attention really reads the cache: with zero embeddings the query is zero,
+;; so a value planted at position 0 is the only thing that can move token 2.
+(def- test-kv-is-read ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((emb (pack-of reg st (alloc st (rt/DT-F32) (list 5 8)) 8))
+         (w (alloc st (rt/DT-F32) (list 5 8)))
+         (kv (fresh-kv st)))
+    (putf! w 16 8.0)
+    (putf! kv (kv-at 1 0 0 0) 4.0)
+    (check-eq "planted value wins" 2
+              (ok (call reg st "GREEDY_STEP"
+                        (list (handle emb) (handle (pack-of reg st w 8)) (handle kv) "0" "1"))))))
+
+;; Fill a tensor with a sentinel, so untouched slots are obvious.
+(def- fill-value! ((x rt/TensorSlot) (v f64) (i i64)) -> i64 !ffi
+  (if (fx>= i (rt/tensorslot-numel x)) 0
+    (progn (putf! x i v) (fill-value! x v (fx+ i 1)))))
+
+;; True when one KV position still holds only the sentinel.
+(def- kv-pos-is? ((kv rt/TensorSlot) (pos i64) (plane i64) (h i64) (j i64) (v f64)) -> bool !ffi
+  (cond
+    ((fx>= plane 2) t)
+    ((fx>= h 2) (kv-pos-is? kv pos (fx+ plane 1) 0 0 v))
+    ((fx>= j 4) (kv-pos-is? kv pos plane (fx+ h 1) 0 v))
+    ((not (f64= (getf kv (kv-at plane h pos j)) v)) nil)
+    (t (kv-pos-is? kv pos plane h (fx+ j 1) v))))
+
+;; A step that fails after appending restores its own slot exactly, while the
+;; position before it stays committed. The corruption is an infinite key the
+;; caller planted in the cache itself, since a poked pack scale now refuses
+;; before any step runs at all (the scale tests cover that).
+(def- test-kv-undo ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((emb (emb-pack reg st)) (lm (lm-pack reg st)) (kv (fresh-kv st))
+         (args (list (handle emb) (handle lm) (handle kv))))
+    (fill-value! kv -1.5 0)
+    (check-eq "first step commits" 1 (ok (call reg st "GREEDY_STEP" (append args (list "0" "0")))))
+    (ffi-write-i32 (rt/tensorslot-host-ptr kv) (fx* (kv-at 0 0 0 0) 4) 2139095040)
+    (check-error reg st "GREEDY_LOOP" (append args (list "1" "1" "3" "0")) "ERR_NON_FINITE")
+    (check-eq "failed slot restored" t (kv-pos-is? kv 1 0 0 0 -1.5))
+    (check-near "earlier position committed" 8.0 (getf kv (kv-at 1 0 0 0)) 0.01)
+    (check-error reg st "GREEDY_STEP" (append args (list "1" "4")) "ERR_NON_FINITE")
+    (check-eq "failed step slot restored" t (kv-pos-is? kv 4 0 0 0 -1.5))))
+
+;; Borrowed storage over a pointer the test chooses, which is how a caller
+;; can aim a cache at a pack or a pack at a cache.
+(def- borrowed ((st rt/RtState) (dt i64) (shape (list i64)) (p i64)) -> rt/TensorSlot !ffi
+  (ok (rt/rt-tensor-alloc-borrowed! st dt shape p)))
+
+;; Sum every byte of a tensor, as a cheap witness that nothing wrote to it.
+(def- byte-sum ((x rt/TensorSlot) (i i64) (sum i64)) -> i64 !ffi
+  (if (fx>= i (rt/tensorslot-nbytes x)) sum
+    (byte-sum x (fx+ i 1) (fx+ sum (ffi-read-u8 (rt/tensorslot-host-ptr x) i)))))
+
+;; Byte equality between two tensors of the same length.
+(def- same-bytes? ((p i64) (q i64) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (ffi-read-u8 p i) (ffi-read-u8 q i))) nil)
+    (t (same-bytes? p q (fx+ i 1) n))))
+
+;; A step appends to the cache before it reads the head, so a cache that
+;; shares bytes with either pack would overwrite the weights of the very
+;; model it is running. Borrowed tensors are the only way to build that
+;; alias, in either direction, and both have to refuse before any write.
+(def- test-kv-aliasing ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((emb (emb-pack reg st)) (lm (lm-pack reg st))
+         (a (alloc st (rt/DT-F32) (list 2 8)))
+         (before-sum (byte-sum emb 0 0)))
+    (fill! a 9 0 2 8)
+    (let* ((want (run reg st "QGEMM" (list (handle a) (handle emb))))
+           ;; The fixture cache is 512 bytes and the pack is longer, so this
+           ;; borrowed cache sits squarely on top of the embedding weights.
+           (on-pack (borrowed st (rt/DT-F32) (list 2 2 8 4) (rt/tensorslot-host-ptr emb)))
+           (on-head (borrowed st (rt/DT-F32) (list 2 2 8 4)
+                              (fx+ (rt/tensorslot-host-ptr lm) 32))))
+      (check-error reg st "GREEDY_STEP"
+                   (list (handle emb) (handle lm) (handle on-pack) "2" "0") "ERR_INVALID_ARG")
+      (check-error reg st "GREEDY_LOOP"
+                   (list (handle emb) (handle lm) (handle on-pack) "2" "0" "3" "0")
+                   "ERR_INVALID_ARG")
+      (check-error reg st "GREEDY_STEP"
+                   (list (handle emb) (handle lm) (handle on-head) "2" "0") "ERR_INVALID_ARG")
+      ;; Even a borrowed cache that overlaps nothing isn't ours to write.
+      (check-error reg st "GREEDY_STEP"
+                   (list (handle emb) (handle lm)
+                         (handle (borrowed st (rt/DT-F32) (list 2 2 8 4)
+                                           (rt/tensorslot-host-ptr (fresh-kv st))))
+                         "2" "0")
+                   "ERR_INVALID_ARG")
+      (check-eq "the pack kept every byte" before-sum (byte-sum emb 0 0))
+      (let ((again (run reg st "QGEMM" (list (handle a) (handle emb)))))
+        (check-eq "QGEMM still succeeds on the pack, byte for byte" t
+                  (same-bytes? (rt/tensorslot-host-ptr want) (rt/tensorslot-host-ptr again)
+                               0 (rt/tensorslot-nbytes want))))
+      ;; The other direction needs the overlap check itself, since the cache
+      ;; here is owned: a borrowed pack copied into the back half of a roomy
+      ;; owned cache still shares bytes with the positions a step appends to.
+      (let* ((kv (alloc st (rt/DT-F32) (list 2 2 32 4)))
+             (bytes (rt/tensorslot-nbytes emb)))
+        (rt/rt-memcpy (fx+ (rt/tensorslot-host-ptr kv) 1024) (rt/tensorslot-host-ptr emb) bytes)
+        (let ((alias (borrowed st (rt/DT-U8) (list bytes)
+                               (fx+ (rt/tensorslot-host-ptr kv) 1024))))
+          (check-error reg st "GREEDY_STEP"
+                       (list (handle alias) (handle lm) (handle kv) "2" "0") "ERR_INVALID_ARG")
+          (check-error reg st "GREEDY_STEP"
+                       (list (handle emb) (handle alias) (handle kv) "2" "0") "ERR_INVALID_ARG")
+          (check-eq "the refused step wrote no cache slot" 0.0 (getf kv 0))
+          ;; The same model with a cache of its own runs, so the refusals
+          ;; above were about the aliasing and nothing else.
+          (check-eq "an owned cache still decodes" 3
+                    (ok (call reg st "GREEDY_STEP"
+                              (list (handle alias) (handle lm) (handle (fresh-kv st)) "2" "0")))))))))
+
+;; One decode case for the independent reference: dequantized packs, the
+;; cache as it stood before the step, and the attended row once it is known.
+;; The geometry is fixed at 24 tokens by 32 wide, four heads of eight, with
+;; room for eight positions, because several heads are the whole point.
+(struct Oracle
+  (emb rt/TensorSlot)
+  (lm rt/TensorSlot)
+  (kv rt/TensorSlot)
+  (att rt/TensorSlot)
+  (token i64)
+  (pos i64))
+
+;; How sharp each head's keys are. Heads that all sharpen alike share nearly
+;; the same softmax denominator, so a missing normalization would scale the
+;; whole row together and leave the token alone; from nearly flat to very
+;; peaked, the denominators differ by most of the cache width.
+(def- key-scale ((i i64)) -> f64
+  (let ((h (fx/ (fxmod i 256) 64)))
+    (cond
+      ((fx>= i 256) 1.0)
+      ((fx= h 0) 0.05)
+      ((fx= h 1) 0.5)
+      ((fx= h 2) 2.0)
+      (t 6.0))))
+
+;; Deterministic pseudo-random cache values. A plain linear congruential
+;; step is enough, different seeds give unrelated caches, and only the key
+;; sharpness above is arranged.
+(def- fill-random! ((x rt/TensorSlot) (i i64) (state i64)) -> i64 !ffi
+  (if (fx>= i (rt/tensorslot-numel x)) 0
+    (let ((next (fxand (fx+ (fx* state 1664525) 1013904223) 4294967295)))
+      (putf! x i (f64* (key-scale i)
+                       (f64/ (f64 (fx- (fxand (fxshr next 16) 255) 128)) 64.0)))
+      (fill-random! x (fx+ i 1) next))))
+
+;; Element offset in the oracle cache, [2 planes, 4 heads, 8 positions, 8].
+(def- ora-at ((plane i64) (h i64) (pos i64) (j i64)) -> i64
+  (fx+ (fx* (fx+ (fx* (fx+ (fx* plane 4) h) 8) pos) 8) j))
+
+;; One lane of the token's dequantized embedding.
+(def- ora-emb ((o Oracle) (d i64)) -> f64 !ffi
+  (getf (oracle-emb o) (fx+ (fx* (oracle-token o) 32) d)))
+
+;; A key or value lane as the step sees it: the position being appended holds
+;; the embedding in both planes, whatever the cache held there before.
+(def- ora-kv ((o Oracle) (plane i64) (h i64) (t i64) (j i64)) -> f64 !ffi
+  (if (fx= t (oracle-pos o))
+    (ora-emb o (fx+ (fx* h 8) j))
+    (getf (oracle-kv o) (ora-at plane h t j))))
+
+;; Query against one key, in binary64 throughout.
+(def- ora-dot ((o Oracle) (h i64) (t i64) (j i64) (sum f64)) -> f64 !ffi
+  (if (fx>= j 8) sum
+    (ora-dot o h t (fx+ j 1)
+             (f64+ sum (f64* (ora-emb o (fx+ (fx* h 8) j)) (ora-kv o 0 h t j))))))
+
+;; One attention score, scaled by one over the square root of the head width.
+(def- ora-score ((o Oracle) (h i64) (t i64)) -> f64 !ffi
+  (f64/ (ora-dot o h t 0 0.0) (f64sqrt 8.0)))
+
+;; Largest visible score of a head, which keeps the exponentials in range.
+(def- ora-peak ((o Oracle) (h i64) (t i64) (live i64) (best f64)) -> f64 !ffi
+  (if (fx>= t live) best
+    (let ((s (ora-score o h t)))
+      (ora-peak o h (fx+ t 1) live (if (f64> s best) s best)))))
+
+;; Sum of the shifted exponentials, the denominator every weight shares.
+(def- ora-total ((o Oracle) (h i64) (t i64) (live i64) (peak f64) (sum f64)) -> f64 !ffi
+  (if (fx>= t live) sum
+    (ora-total o h (fx+ t 1) live peak
+               (f64+ sum (c-exp (f64- (ora-score o h t) peak))))))
+
+;; One normalized attention weight. Skipping the shared denominator, or the
+;; scale inside ora-score, moves every head by a different factor, which is
+;; why these cases carry four heads and a cache no one tuned by hand.
+(def- ora-weight ((o Oracle) (h i64) (t i64) (live i64)) -> f64 !ffi
+  (let ((peak (ora-peak o h 0 live (ora-score o h 0))))
+    (f64/ (c-exp (f64- (ora-score o h t) peak)) (ora-total o h 0 live peak 0.0))))
+
+;; One attended lane, reduced over the visible values of its head.
+(def- ora-lane ((o Oracle) (h i64) (j i64) (t i64) (live i64) (sum f64)) -> f64 !ffi
+  (if (fx>= t live) sum
+    (ora-lane o h j (fx+ t 1) live
+              (f64+ sum (f64* (ora-weight o h t live) (ora-kv o 1 h t j))))))
+
+;; Fill the attended row, head by head.
+(def- ora-attend! ((o Oracle) (d i64)) -> i64 !ffi
+  (if (fx>= d 32) 0
+    (progn
+      (ffi-write-f64 (rt/tensorslot-host-ptr (oracle-att o)) (fx* d 8)
+                     (ora-lane o (fx/ d 8) (fxmod d 8) 0 (fx+ (oracle-pos o) 1) 0.0))
+      (ora-attend! o (fx+ d 1)))))
+
+;; One logit, as a binary64 dot against a dequantized head row.
+(def- ora-logit ((o Oracle) (r i64) (d i64) (sum f64)) -> f64 !ffi
+  (if (fx>= d 32) sum
+    (ora-logit o r (fx+ d 1)
+               (f64+ sum (f64* (ffi-read-f64 (rt/tensorslot-host-ptr (oracle-att o)) (fx* d 8))
+                               (getf (oracle-lm o) (fx+ (fx* r 32) d)))))))
+
+;; Lowest token among the largest logits, the same tie rule the verb promises.
+(def- ora-argmax ((o Oracle) (r i64) (best i64) (best-v f64)) -> i64 !ffi
+  (if (fx>= r 24) best
+    (let ((v (ora-logit o r 0 0.0)))
+      (if (f64> v best-v)
+        (ora-argmax o (fx+ r 1) r v)
+        (ora-argmax o (fx+ r 1) best best-v)))))
+
+;; One random-cache case against the reference. The reference runs first,
+;; while the cache still shows the state the step is about to change.
+(def- oracle-case ((reg rt/VerbRegistry) (st rt/RtState) (emb rt/TensorSlot) (lm rt/TensorSlot)
+                   (emb-pack rt/TensorSlot) (lm-pack rt/TensorSlot) (case i64)) -> i64 (!ffi !dyn)
+  (let* ((kv (alloc st (rt/DT-F32) (list 2 4 8 8)))
+         (token (fxmod (fx+ (fx* case 5) 3) 24))
+         (pos (fx+ 3 (fxmod case 5))))
+    (fill-random! kv 0 (fx+ 12345 (fx* case 987654321)))
+    (let ((o (make-oracle emb lm kv (alloc st (rt/DT-F64) (list 32)) token pos)))
+      (ora-attend! o 0)
+      (check-eq (cat "random-cache decode case " (str case))
+                (ora-argmax o 1 0 (ora-logit o 0 0 0.0))
+                (ok (call reg st "GREEDY_STEP"
+                          (list (handle emb-pack) (handle lm-pack) (handle kv)
+                                (str token) (str pos))))))))
+
+;; Every random-cache case, which between them visit five positions.
+(def- oracle-cases ((reg rt/VerbRegistry) (st rt/RtState) (emb rt/TensorSlot) (lm rt/TensorSlot)
+                    (emb-pack rt/TensorSlot) (lm-pack rt/TensorSlot) (case i64)) -> i64 (!ffi !dyn)
+  (if (fx>= case 16) 0
+    (progn
+      (oracle-case reg st emb lm emb-pack lm-pack case)
+      (oracle-cases reg st emb lm emb-pack lm-pack (fx+ case 1)))))
+
+;; Greedy decode against an independent binary64 reference, over four heads
+;; and caches that weren't arranged to make any particular token win. The
+;; hand-built cycles elsewhere can't tell a missing attention scale from a
+;; missing normalization, because one position or one dominant lane decides
+;; them either way; here every head contributes and the margins are ordinary.
+(def- test-decode-oracle ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((ew (alloc st (rt/DT-F32) (list 24 32)))
+         (lw (alloc st (rt/DT-F32) (list 24 32))))
+    (fill! ew 3 0 24 32)
+    (fill! lw 11 0 24 32)
+    (let* ((eraw (run reg st "QUANTIZE" (list "q8_0" (handle ew))))
+           (lraw (run reg st "QUANTIZE" (list "q8_0" (handle lw)))))
+      (oracle-cases reg st
+                    (run reg st "DEQUANT" (list "q8_0" (handle eraw) "32"))
+                    (run reg st "DEQUANT" (list "q8_0" (handle lraw) "32"))
+                    (run reg st "PACK" (list "q8_0" (handle eraw) "32"))
+                    (run reg st "PACK" (list "q8_0" (handle lraw) "32"))
+                    0))))
+
+;; Refusals across the verbs: bad names, dtypes, shapes, non-finite data,
+;; overflow, forged packs and cursors outside the model.
+(def- test-errors ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((w (alloc st (rt/DT-F32) (list 3 40)))
+         (bytes (alloc st (rt/DT-U8) (list 3 40)))
+         (flat (alloc st (rt/DT-F32) (list 40)))
+         (a (alloc st (rt/DT-F32) (list 2 40))))
+    (fill! w 7 0 3 40)
+    (fill! a 13 0 2 40)
+    (let* ((raw (run reg st "QUANTIZE" (list "q8_0" (handle w))))
+           (pack (run reg st "PACK" (list "q8_0" (handle raw) "40"))))
+      (check-error reg st "QUANTIZE" (list "q3_0" (handle w)) "ERR_INVALID_ARG")
+      (check-error reg st "QUANTIZE" (list "q8_0" (handle bytes)) "ERR_DTYPE")
+      (check-error reg st "QUANTIZE" (list "q8_0" (handle flat)) "ERR_SHAPE")
+      (check-error reg st "QUANTIZE" (list "q8_0" "9999") "ERR_NOT_FOUND")
+      (check-error reg st "QUANTIZE" (list "q8_0") "ERR_INVALID_ARG")
+      (check-error reg st "DEQUANT" (list "q8_0" (handle raw) "65") "ERR_SHAPE")
+      (check-error reg st "DEQUANT" (list "q4_0" (handle raw) "40") "ERR_SHAPE")
+      (check-error reg st "DEQUANT" (list "q8_0" (handle raw) "0") "ERR_SHAPE")
+      (check-error reg st "DEQUANT" (list "q8_0" (handle raw) "1000000000000000") "ERR_SHAPE")
+      (check-error reg st "DEQUANT" (list "q8_0" (handle raw) "1152921504606846975") "ERR_SHAPE")
+      (check-error reg st "PACK" (list "q8_0" (handle raw) "1152921504606846975") "ERR_SHAPE")
+      (check-error reg st "DEQUANT" (list "q8_0" (handle w) "40") "ERR_DTYPE")
+      (check-error reg st "QGEMM" (list (handle (alloc st (rt/DT-F32) (list 2 39))) (handle pack))
+                   "ERR_SHAPE")
+      (check-error reg st "QGEMM" (list (handle a) (handle raw)) "ERR_SHAPE")
+      (check-error reg st "QGEMM" (list (handle a) (handle (alloc st (rt/DT-U8) (list 544))))
+                   "ERR_SHAPE")
+      ;; An infinite scale poked into the raw blocks fails both readers.
+      (ffi-write-u8 (rt/tensorslot-host-ptr raw) 1 124)
+      (check-error reg st "DEQUANT" (list "q8_0" (handle raw) "40") "ERR_NON_FINITE")
+      (check-error reg st "PACK" (list "q8_0" (handle raw) "40") "ERR_NON_FINITE")
+      ;; Non-finite weights, a block whose scale overflows f16, and bad inputs.
+      (ffi-write-i32 (rt/tensorslot-host-ptr w) 0 2139095040)
+      (check-error reg st "QUANTIZE" (list "q8_0" (handle w)) "ERR_NON_FINITE")
+      (putf! w 0 10000000.0)
+      (check-error reg st "QUANTIZE" (list "q8_0" (handle w)) "ERR_NON_FINITE")
+      (ffi-write-i32 (rt/tensorslot-host-ptr a) 4 2143289344)
+      (check-error reg st "QGEMM" (list (handle a) (handle pack)) "ERR_NON_FINITE"))))
+
+;; Decode refusals happen before any KV slot is touched.
+(def- test-greedy-errors ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((emb (emb-pack reg st)) (lm (lm-pack reg st)) (kv (fresh-kv st))
+         (tall (pack-of reg st (alloc st (rt/DT-F32) (list 6 8)) 8))
+         (base (list (handle emb) (handle lm) (handle kv))))
+    (fill-value! kv -1.5 0)
+    (check-error reg st "GREEDY_STEP" (append base (list "5" "0")) "ERR_INVALID_ARG")
+    (check-error reg st "GREEDY_STEP" (append base (list "0" "8")) "ERR_INVALID_ARG")
+    (check-error reg st "GREEDY_STEP" (append base (list "0" "-1")) "ERR_INVALID_ARG")
+    (check-error reg st "GREEDY_LOOP" (append base (list "0" "6" "3" "0")) "ERR_INVALID_ARG")
+    (check-error reg st "GREEDY_LOOP" (append base (list "0" "0" "0" "0")) "ERR_INVALID_ARG")
+    (check-error reg st "GREEDY_LOOP" (append base (list "0" "0" "2" "2" "1")) "ERR_INVALID_ARG")
+    (check-error reg st "GREEDY_LOOP" (append base (list "0" "0" "2" "1" "9")) "ERR_INVALID_ARG")
+    (check-error reg st "GREEDY_LOOP" (append base (list "0" "0" "2" "65")) "ERR_INVALID_ARG")
+    (check-error reg st "GREEDY_STEP"
+                 (list (handle emb) (handle tall) (handle kv) "0" "0") "ERR_SHAPE")
+    (check-error reg st "GREEDY_STEP"
+                 (list (handle emb) (handle lm) (handle (alloc st (rt/DT-F32) (list 2 3 8 4))) "0" "0")
+                 "ERR_SHAPE")
+    (check-error reg st "GREEDY_STEP"
+                 (list (handle emb) (handle lm) (handle (alloc st (rt/DT-U8) (list 2 2 8 4))) "0" "0")
+                 "ERR_DTYPE")
+    (check-eq "refusals left the cache alone" t (kv-pos-is? kv 0 0 0 0 -1.5))))
+
+;; A poisoned or CUDA runtime is refused by every verb through the same gate.
+;; Dispatch owns the poison code, and it lets the exact SHUTDOWN through, so
+;; SHUTDOWN reads as unknown in this registry instead of poisoned.
+(def- test-state-errors ((reg rt/VerbRegistry)) -> i64 (!ffi !dyn)
+  (let* ((st (rt/rt-state-new 1))
+         (w (alloc st (rt/DT-F32) (list 1 8))))
+    (rt/rt-set-poisoned! st)
+    (check-error reg st "QUANTIZE" (list "q8_0" (handle w)) "ERR_SESSION_POISONED")
+    (check-eq "SHUTDOWN is not poison-gated" "ERR_UNKNOWN_VERB"
+              (rt/rterr-code (cdr (rt/verb-dispatch reg st "SHUTDOWN" (list)))))
+    (ffi-write-i64 (rt/rtstate-raw st) 32 1)
+    (check-error reg st "QUANTIZE" (list "q8_0" (handle w)) "ERR_NO_CUDA")
+    (ffi-write-i64 (rt/rtstate-raw st) 32 0)
+    (rt/rt-state-destroy! st)))
+
+;; Poke a two-byte scale into a tensor at a byte offset.
+(def- poke-scale! ((x rt/TensorSlot) (off i64) (lo i64) (hi i64)) -> i64 !ffi
+  (ffi-write-u8 (rt/tensorslot-host-ptr x) off lo)
+  (ffi-write-u8 (rt/tensorslot-host-ptr x) (fx+ off 1) hi)
+  0)
+
+;; NaN and both infinities refuse wherever a scale can arrive: raw blocks on
+;; the way into a pack, and a forged or poked pack on the way into QGEMM or
+;; greedy decode, padding lanes included.
+(def- test-scale-rejection ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((w (alloc st (rt/DT-F32) (list 3 40)))
+         (a (alloc st (rt/DT-F32) (list 2 40))))
+    (fill! w 7 0 3 40)
+    (fill! a 13 0 2 40)
+    (let* ((raw (run reg st "QUANTIZE" (list "q8_0" (handle w))))
+           (pack (run reg st "PACK" (list "q8_0" (handle raw) "40")))
+           (lo (ffi-read-u8 (rt/tensorslot-host-ptr pack) 32))
+           (hi (ffi-read-u8 (rt/tensorslot-host-ptr pack) 33)))
+      (poke-scale! raw 0 0 126)
+      (check-error reg st "PACK" (list "q8_0" (handle raw) "40") "ERR_NON_FINITE")
+      (check-error reg st "DEQUANT" (list "q8_0" (handle raw) "40") "ERR_NON_FINITE")
+      (poke-scale! raw 0 0 254)
+      (check-error reg st "PACK" (list "q8_0" (handle raw) "40") "ERR_NON_FINITE")
+      (poke-scale! raw 0 0 252)
+      (check-error reg st "PACK" (list "q8_0" (handle raw) "40") "ERR_NON_FINITE")
+      ;; The pack was valid when it was made, which proves nothing later.
+      (poke-scale! pack 32 0 126)
+      (check-error reg st "QGEMM" (list (handle a) (handle pack)) "ERR_NON_FINITE")
+      (poke-scale! pack 32 lo hi)
+      (poke-scale! pack 62 0 124)
+      (check-error reg st "QGEMM" (list (handle a) (handle pack)) "ERR_NON_FINITE")
+      (poke-scale! pack 62 0 0)
+      (run reg st "QGEMM" (list (handle a) (handle pack)))
+      0))
+  (let* ((emb (emb-pack reg st)) (lm (lm-pack reg st)) (kv (fresh-kv st)))
+    (poke-scale! emb 32 0 126)
+    (check-error reg st "GREEDY_STEP"
+                 (list (handle emb) (handle lm) (handle kv) "0" "0") "ERR_NON_FINITE")
+    (check-eq "a forged pack touches no kv slot" t (kv-pos-is? kv 0 0 0 0 0.0))))
+
+;; Fill raw codes with one byte.
+(def- fill-bytes! ((x rt/TensorSlot) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-u8 (rt/tensorslot-host-ptr x) i v) (fill-bytes! x (fx+ i 1) n v))))
+
+;; Activations near the f32 ceiling stay finite when the scale brings them
+;; back. Each product here is 1e38 * 127, far past f32, while the scaled
+;; sum over the whole block is only about 2.5e37. Binary64 accumulation is
+;; the whole reason the result arrives instead of an infinity.
+(def- test-large-activations ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((raw (alloc st (rt/DT-U8) (list 1 34)))
+         (a (alloc st (rt/DT-F32) (list 2 32))))
+    (poke-scale! raw 0 0 4)
+    (fill-bytes! raw 2 34 127)
+    (fill-value! a 1.0e38 0)
+    (let* ((pack (run reg st "PACK" (list "q8_0" (handle raw) "32")))
+           (out (run reg st "QGEMM" (list (handle a) (handle pack))))
+           (act (getf a 0))
+           (want (f64/ (f64* act 4064.0) 16384.0))
+           (got (getf out 0)))
+      (check-eq "large activation result is finite" t
+                (fx< (fxand (ffi-read-u32 (rt/tensorslot-host-ptr out) 0) 2139095040) 2139095040))
+      (check-near "large activation result" want got (f64/ want 1000000.0))
+      ;; A genuinely out-of-range answer still overflows, as it should. The
+      ;; same block at scale 1.0 is thousands of times past the ceiling.
+      (poke-scale! raw 0 0 60)
+      (let ((big (run reg st "QGEMM"
+                      (list (handle a) (handle (run reg st "PACK" (list "q8_0" (handle raw) "32")))))))
+        (check-eq "a real overflow is infinity" 2139095040
+                  (ffi-read-u32 (rt/tensorslot-host-ptr big) 0))))))
+
+;; Compile and link this entry point; any failed assertion exits nonzero.
+(def main () -> i64 (!io !ffi !dyn !fs)
+  (let* ((st (rt/rt-state-new 4))
+         (reg (qd/register-qdecode-verbs! (rt/verb-registry-new))))
+    (check-eq "registered verb count" 7 (length (rt/verb-names reg)))
+    (test-f16)
+    (test-known-blocks reg st)
+    (pipeline-case reg st "q8_0" 3 17 65 0.02)
+    (pipeline-case reg st "q4_0" 3 17 65 0.27)
+    (pipeline-case reg st "q4_g32" 3 17 65 0.17)
+    (pipeline-case reg st "q8_0" 1 1 1 0.02)
+    (pipeline-case reg st "q4_0" 5 33 32 0.27)
+    (pipeline-case reg st "q4_g32" 2 16 31 0.17)
+    (pipeline-case reg st "q8_0" 4 9 96 0.02)
+    (test-pack-file reg st)
+    (test-greedy-step reg st)
+    (test-greedy-loop reg st)
+    (test-kv-is-read reg st)
+    (test-kv-undo reg st)
+    (test-kv-aliasing reg st)
+    (test-decode-oracle reg st)
+    (test-errors reg st)
+    (test-greedy-errors reg st)
+    (test-state-errors reg)
+    (test-scale-rejection reg st)
+    (test-large-activations reg st)
+    (rt/rt-state-destroy! st)
+    (print "[PASS] CPU_QDECODE_ALL_PASSED")
+    0))
