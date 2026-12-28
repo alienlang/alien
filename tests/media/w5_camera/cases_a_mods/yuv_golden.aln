@@ -1,0 +1,29 @@
+;;; tests/media/w5_camera/cases_a_mods/yuv_golden.aln -- Regenerates the BT.601 I444 grid and hashes the packed pixels.
+
+(module w5_camera.cases_a_mods.yuv_golden
+  (import result :as res)
+  (import media_yuv :as myuv)
+  (import w5_camera.common :as h)
+  (export yuv-grid-sha256)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. YUV golden SHA-256 parity (65^3 grid + nv21_64x48.yuv), Q14 modes, ring reuse
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maps 0..64 grid index to {0, 4, ..., 252, 255}.
+  (def- yuv-grid-val ((k i64)) -> i64
+    (if (fx= k 64) 255 (fxshl k 2)))
+
+  ;; Regenerates the 65^3 I444 libyuv BT.601 grid via yuv-pixel-libyuv and returns its SHA-256 hex.
+  (def yuv-grid-sha256 ((iu i64) (iv i64) (iy i64) (sb !strbuf)) -> str
+    (cond
+      ((fx>= iu 65) (h/hex-of (sha256 (strbuf-to-str sb))))
+      ((fx>= iv 65) (yuv-grid-sha256 (fx+ iu 1) 0 0 sb))
+      ((fx>= iy 65) (yuv-grid-sha256 iu (fx+ iv 1) 0 sb))
+      (t
+       (let ((pk (match (myuv/yuv-pixel-libyuv (yuv-grid-val iy) (yuv-grid-val iu) (yuv-grid-val iv))
+                   ((res/Ok v) v)
+                   ((res/Err _) 0))))
+         (yuv-grid-sha256 iu iv (fx+ iy 1) (strbuf-push-u32! sb pk))))))
+
+)

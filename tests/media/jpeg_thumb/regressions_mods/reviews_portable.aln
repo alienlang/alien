@@ -1,0 +1,59 @@
+;;; tests/media/jpeg_thumb/regressions_mods/reviews_portable.aln -- Bounded-stack progressive 4:2:0 decode and cross-CPU chroma AC retry parity.
+
+(module jpeg_thumb.regressions_mods.reviews_portable
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (unwrap-ok check-img-dims))
+  (import jpeg_thumb.fixtures :only (check-all! run-cases! def-fx build-custom-sof-jpeg))
+  (import jpeg_thumb.parity :only (check-full-sha256 check-direct-dc8-parity))
+  (import jpeg_thumb.regressions_mods.reviews_budget :only (fx-cb-refine-flip))
+  (export test-m1c-prog420-portable-regressions)
+
+  ;; Embedded chroma 0xFF fill counterexample exercises native-to-scalar retry (4361 B).
+  (def-fx fx-chroma-fill-ff
+    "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")
+
+  ;; Embedded discarded-Y/chroma counterexample pins portable acceptance and pixels (4360 B).
+  (def- fx-cross-cpu-420 () -> str
+    ;; Derived byte-exact from fx-chroma-fill-ff by removing byte 0x32 at offset 2278.
+    (let ((base (fx-chroma-fill-ff)))
+      (cat (sub base 0 2278) (sub base 2279 (len base)))))
+
+  ;; Verifies tall or large DC-only progressive 4:2:0 at scale 8 (dims, first/last RGB=128, direct==scaled).
+  (def- check-tall-prog420 ((w i64) (h i64) (tag str)) -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (j (build-custom-sof-jpeg 194 w h 3 2 2 1 1 1 1))
+           (im (unwrap-ok (jth/jpeg-decode-scaled j 8 lim) (cat tag " s8")))
+           (pr (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 j 8 lim 536870912) (cat tag " direct s8")))
+           (ew (fxshr (fx+ w 7) 3)) (eh (fxshr (fx+ h 7) 3))
+           (n (fx* (fx* ew eh) 3)))
+      (check-img-dims im ew eh 3 (cat tag " dims"))
+      (check-all!
+        ((and (fx= (img/image-byte-at im 0) 128) (fx= (img/image-byte-at im 1) 128)
+              (fx= (img/image-byte-at im 2) 128) (fx= (img/image-byte-at im (fx- n 3)) 128)
+              (fx= (img/image-byte-at im (fx- n 2)) 128) (fx= (img/image-byte-at im (fx- n 1)) 128))
+         (cat tag " first/last 128"))
+        ((img/image-equal? im (car pr)) (cat tag " direct==scaled"))))
+    0)
+
+  ;; Pins bounded-stack progressive 4:2:0 rendering and exact cross-CPU native AC retry.
+  (def test-m1c-prog420-portable-regressions () -> i64 (!io)
+    (run-cases! check-tall-prog420
+      (16 4000 "tall-prog420-16x4000")
+      (16 16384 "tall-prog420-16x16384")
+      (1024 1024 "prog420-1024x1024"))
+    (let ((f1 (fx-cb-refine-flip)) (f2 (fx-chroma-fill-ff)) (f3 (fx-cross-cpu-420)))
+      (run-cases! check-full-sha256
+        (f1 8 12 8 3 "452086276b68c9ccb9fa9e3b393358819ea1f8a6b6f5a2e49ee02b786c712d57" "cb_refine_flip s8")
+        (f2 8 16 12 3 "6fecfbc7c84a01edfa38f8a6b18a87aabd7a4e408c434e518374cae9b0d826ea" "chroma_fill_ff s8")
+        (f3 8 16 12 3 "6fecfbc7c84a01edfa38f8a6b18a87aabd7a4e408c434e518374cae9b0d826ea" "cross_cpu_420 s8"))
+      (run-cases! check-direct-dc8-parity
+        (f1 "cb_refine_flip") (f2 "chroma_fill_ff") (f3 "cross_cpu_420")))
+    0)
+)

@@ -1,0 +1,61 @@
+;;; tests/stdlib/media/png_checked_mods/validation_primitives.aln -- CRC-32 vectors, flag semantics, and IHDR metadata and sizing primitives.
+
+(module png_checked_mods.validation_primitives
+  (import png_checked :as png)
+  (import png_checked_mods.helpers :only (u8-str make-ihdr-data check-all-ct-bd))
+  (export test-crc-flags-ihdr-primitives)
+
+  ;; Test IEEE CRC-32 vectors, flag predicates, `(ct, bd)` matrix, and `png-decoded-bytes` overflow safety.
+  (def test-crc-flags-ihdr-primitives () -> bool
+    (let* ((ihdr-ok (make-ihdr-data 16 8 8 6 0 0 0))
+           (ihdr-inter (make-ihdr-data 16 8 8 6 0 0 1))
+           (ihdr-bomb (make-ihdr-data 100000 100000 8 6 0 0 0))
+           (ihdr-ovf (make-ihdr-data 2147483647 2147483647 16 6 0 0 0))
+           ((m0 !i64-vec) (png/png-parse-ihdr-into ihdr-ok 0 13 0 1024 65536 65536 (png/png-meta-new)))
+           (r0 (png/png-meta-rc m0))
+           (w0 (i64-vec-ref m0 1)) (h0 (i64-vec-ref m0 2)) (d0 (i64-vec-ref m0 6))
+           ((m1 !i64-vec) (png/png-parse-ihdr-into ihdr-inter 0 13 2 1024 65536 65536 m0))
+           (r1 (png/png-meta-rc m1)) (s1 (i64-vec-ref m1 1))
+           ((m2 !i64-vec) (png/png-parse-ihdr-into ihdr-bomb 0 13 0 200000 100000000 1073741824 m1))
+           (r2 (png/png-meta-rc m2))
+           ((m3 !i64-vec) (png/png-parse-ihdr-into ihdr-bomb 0 13 0 200000 10000000000 1073741824 m2))
+           (r3 (png/png-meta-rc m3))
+           ((m4 !i64-vec) (png/png-parse-ihdr-into ihdr-ovf 0 13 0 2147483647 1152921504606846975 1152921504606846975 m3))
+           (r4 (png/png-meta-rc m4))
+           ((m5 !i64-vec) (png/png-parse-ihdr-into ihdr-ok 0 12 0 1024 65536 65536 m4))
+           (r5 (png/png-meta-rc m5)))
+      (and
+        ;; IEEE 802.3 CRC-32 vectors
+        (fx= (png/png-crc32 (u8-str "") 0 0) 0)
+        (fx= (png/png-crc32 (u8-str "123456789") 0 9) 3421780262)
+        (fx= (png/png-crc32 (u8-str "IEND") 0 4) 2923585666)
+        (fx= (png/png-crc32 (u8-str "abc") -1 1) -1)
+        (fx= (png/png-crc32 (u8-str "abc") 2 2) -1)
+        ;; Flags 0..31 and CRC default/override semantics
+        (png/png-flags-valid? 0) (png/png-flags-valid? 31)
+        (not (png/png-flags-valid? -1)) (not (png/png-flags-valid? 32))
+        (png/png-crc-enabled? 0) (png/png-crc-enabled? 16)
+        (not (png/png-crc-enabled? 8)) (png/png-crc-enabled? 24)
+        ;; Exhaustive RFC 2083 (ct, bd) matrix + decoded-bytes (non-interlaced + Adam7) + 61-bit overflow guard
+        (check-all-ct-bd 0)
+        (fx= (png/png-decoded-bytes 1 1 6 8 0) 5)
+        (fx= (png/png-decoded-bytes 1 1 0 1 0) 2)
+        (fx= (png/png-decoded-bytes 9 1 0 1 0) 3)
+        (fx= (png/png-decoded-bytes 16 8 6 8 0) 520)
+        (fx= (png/png-decoded-bytes 2 2 6 8 1) 19)
+        (fx= (png/png-decoded-bytes 8 8 0 1 1) 30)
+        (fx= (png/png-decoded-bytes 5 1 0 1 1) 8)
+        (fx= (png/png-decoded-bytes 1 1 6 8 1) 5)
+        (fx= (png/png-decoded-bytes 1 1 6 8 2) -1)
+        (fx= (png/png-decoded-bytes 0 1 6 8 0) -1)
+        (fx= (png/png-decoded-bytes 2147483648 1 6 8 0) -1)
+        (fx= (png/png-decoded-bytes 2147483647 2147483647 6 16 0) -1)
+        (fx= (png/png-decoded-bytes 2147483647 2147483647 6 16 1) -1)
+        ;; Standalone png-parse-ihdr-into checks & error clears stale slots
+        (fx= r0 13) (fx= w0 16) (fx= h0 8) (fx= d0 520)
+        (fx= r1 -7) (fx= s1 -1)
+        (fx= r2 -7) (fx= r3 -7) (fx= r4 -7) (fx= r5 -6)
+        (fx= (png/png-meta-rc (png/png-parse-ihdr-into ihdr-ok 0 13 -1 1024 65536 65536 (png/png-meta-new))) -1)
+        (fx= (png/png-meta-rc (png/png-parse-ihdr-into ihdr-ok 0 13 0 1024 65536 65536 (i64-vec-make 4 0))) -1))))
+
+)
