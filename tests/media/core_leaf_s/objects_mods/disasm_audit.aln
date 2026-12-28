@@ -1,0 +1,39 @@
+;;; Per-slice and per-format AArch64 reserved-register audits with skip accounting.
+
+(module core_leaf_s.objects_mods.disasm_audit
+  (export audit-a64-disasm)
+  (import sh :as sh)
+  (import str :as s)
+  (import core_leaf_s.objects_mods.disasm_scan :only (scan-a64-insn-lines))
+  (import core_leaf_s.objects_mods.disasm_tools :only (find-elf-a64-disasm find-macho-a64-disasm))
+
+  ;; Audit AArch64 disassembly of each target slice for decoded instructions and 0 x18/w18/x28/w28 touches.
+  (def- audit-a64-slices ((cmd (list str)) (wd str) (tgts (list str))) -> i64 (!io !exec)
+    (if (null tgts)
+      0
+      (let* ((tgt (car tgts))
+             (ra (sh/exec-cmd (append cmd (list (sh/path-join wd (cat "amm_core_leaf_s_" tgt ".o")))) ""))
+             (oa (at ra 1))
+             (ok (and (fx= (at ra 0) 0) (s/contains oa "amm_s_spans_overlap")
+                      (scan-a64-insn-lines (s/split-lines oa) 0 nil))))
+        (if ok
+          (audit-a64-slices cmd wd (cdr tgts))
+          (progn (print-err (cat "[FAIL] core_leaf_s_test: AArch64 disassembly failed or touches x18/x28 on " tgt)) -1)))))
+
+  ;; Audit one AArch64 object format family (ELF or Mach-O); returns 0 ok, 1 skip, -1 fail.
+  (def- audit-a64-family ((label str) (wd str) (tgts (list str)) (cmd (? (list str)))) -> i64 (!io !exec)
+    (if-some (c cmd)
+      (let ((rc (audit-a64-slices c wd tgts)))
+        (if (fx= rc 0)
+          (progn (print (cat "[OK] core_leaf_s_test (AArch64 " label " disasm " (str (len tgts)) "/" (str (len tgts)) " slices: 0 x18/x28)")) 0)
+          -1))
+      (progn (print (cat "[SKIP] core_leaf_s_test (AArch64 " label " disasm): no " label "-capable AArch64 disassembler found")) 1)))
+
+  ;; Audit ELF and Mach-O AArch64 slices independently; returns >= 0 (skip count) on pass, -1 on failure.
+  (def audit-a64-disasm ((wd str)) -> i64 (!io !exec)
+    (let* ((re (audit-a64-family "ELF" wd (list "aarch64-linux" "aarch64-linux-android") (find-elf-a64-disasm)))
+           (rm (if (fx>= re 0)
+                 (audit-a64-family "Mach-O" wd (list "aarch64-apple-ios" "aarch64-apple-ios-sim" "aarch64-apple-darwin")
+                                   (find-macho-a64-disasm))
+                 -1)))
+      (if (or (fx< re 0) (fx< rm 0)) -1 (fx+ re rm)))))

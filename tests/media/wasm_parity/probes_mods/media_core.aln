@@ -1,0 +1,79 @@
+;;; Promoted media primitive, geometry, frame, row, YUV, and LUT probes.
+
+(module wasm_parity.probes_mods.media_core
+  (export promoted-media-core-probes)
+  (import wasm_parity.probes_mods.codecs :only (probe-table))
+
+  ;; Promoted W5 low-level media primitive, geometry, frame, row, YUV, and LUT probes (6 probes).
+  (def promoted-media-core-probes () -> (list (list str))
+    (probe-table
+      (probe "r4_primitives" ()
+        (cat "(let* ((a (u8-vec-set (u8-vec-set (u8-vec-make 64 173) 0 250) 31 7)) "
+             "(b (u8-vec-set (u8-vec-set (u8-vec-make 64 91) 0 15) 31 200)) "
+             "(o0 (u8-vec-byte-op 0 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+             "(o1 (u8-vec-byte-op 1 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+             "(o2 (u8-vec-byte-op 2 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+             "(o3 (u8-vec-byte-op 3 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+             "(o4 (u8-vec-byte-op 4 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+             "(o5 (u8-vec-byte-op 5 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+             "(lut (u8-vec-set (u8-vec-set (u8-vec-make 256 42) 173 99) 250 11)) "
+             "(ol (u8-vec-lut256 (u8-vec-make 64 0) 0 a 0 lut 64)) "
+             "(os (u8-vec-swizzle4 (u8-vec-make 64 0) 0 a 0 1546 16)) "
+             "(od (u8-vec-deinterleave (u8-vec-make 64 0) 0 16 a 0 4 16)) "
+             "(oi (u8-vec-interleave (u8-vec-make 64 0) 0 od 0 16 4 16)) "
+             "(offs (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 0) 1 16)) "
+             "(spec (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 2) 1 16) 2 150) 3 106) 6 1) 7 1) 10 128) 11 8)) "
+             "(om (u8-vec-macc-u8 (u8-vec-make 16 0) 0 od od od od offs spec)) "
+             "(tidx (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 0) 1 1) 2 2) 3 3)) "
+             "(tw (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 12288) 1 4096) 2 8192) 3 8192)) "
+             "(toff (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 0) 1 2) 2 4)) "
+             "(hp (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 5 0) 0 2) 1 4) 2 0) 3 32) 4 6)) "
+             "(h0 (u8-vec-resample-h (i32-vec-make 32 0) 0 a 0 tidx tw toff hp)) "
+             "(h1 (u8-vec-resample-h h0 8 b 0 tidx tw toff hp)) "
+             "(h2 (u8-vec-resample-h h1 16 o0 0 tidx tw toff hp)) "
+             "(h3 (u8-vec-resample-h h2 24 o2 0 tidx tw toff hp)) "
+             "(vp (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 9 0) 0 2) 1 2) 2 4) 5 8) 6 0) 7 2097152) 8 22)) "
+             "(ov (u8-vec-resample-v16 (u8-vec-make 16 0) 0 h3 8 tidx tw toff vp))) "
+             "(cat (bytes-from-tvec o0 0 64) (bytes-from-tvec o1 0 64) (bytes-from-tvec o2 0 64) "
+             "(bytes-from-tvec o3 0 64) (bytes-from-tvec o4 0 64) (bytes-from-tvec o5 0 64) "
+             "(bytes-from-tvec ol 0 64) (bytes-from-tvec os 0 64) (bytes-from-tvec oi 0 64) "
+             "(bytes-from-tvec om 0 16) (bytes-from-tvec ov 0 16)))")
+        "5975d98288757012eaf845c46fd25b185dee22d0c7030109a468eb045207f068")
+      (probe "media_geom" ((media_geom m))
+        (cat "(cat (str (m/check-dims-bytes 1920 1080 4 8 4096 4096 16777216 67108864)) \":\" "
+             "(str (m/bilinear-w0 3 1920 1280)) \":\" (str (m/area-overlap 1 2 1920 1280)) \":\" "
+             "(str (m/yuv-ref-r 180 210 0)) \":\" (str (m/yuv-ref-g 180 60 210 2)) \":\" "
+             "(str (m/lut-pos 123 33)) \":\" (str (m/premul-u8 200 128)))")
+        "b4dc51cfee2adee7af6fa4e0b4ad622841805a3e54a236319620e7385168b162")
+      (probe "media_frame" ((result res) (media_frame m))
+        (cat "(let* ((fl (m/frame-default-limits)) (pl (m/pipeline-default-limits)) "
+             "(b (u8-vec-set (u8-vec-set (u8-vec-make 8 200) 3 128) 7 0)) "
+             "(r (match (m/frame-make-packed 2 1 'rgba8 b fl) ((res/Err e) e) "
+             "((res/Ok f) (match (m/premultiply f fl pl) ((res/Err e) e) "
+             "((res/Ok fp) (let ((e2 (match (m/premultiply fp fl pl) ((res/Ok _) \"bad\") ((res/Err e) e)))) "
+             "(cat (bytes-from-tvec (m/frame-buffer fp 0) 0 8) \"|\" e2)))))))) r)")
+        "82b26f716264103809492ceb3a6a46803997bb86e8e5b4fd37a46ce5f98b0fd5")
+      (probe "media_row" ((result res) (media_frame mf) (media_row m))
+        (cat "(let* ((fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits)) "
+             "(b (u8-vec-set (u8-vec-set (u8-vec-make 8 100) 0 250) 1 50)) "
+             "(g (match (mf/frame-make-packed 2 1 'rgba8 b fl) ((res/Err e) e) "
+             "((res/Ok f) (match (m/rgba-to-gray-frame f fl pl) ((res/Err e) e) "
+             "((res/Ok gf) (bytes-from-tvec (mf/frame-buffer gf 0) 0 2))))))) g)")
+        "30fc9e3356c21227177859ff28b144526d9bcaf9802b1bc19ed5709ca482f8ae")
+      (probe "media_yuv" ((result res) (media_frame mf) (media_yuv m))
+        (cat "(let* ((fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits)) "
+             "(by (u8-vec-make 16 180)) (buv (u8-vec-set (u8-vec-make 8 60) 1 210)) "
+             "(f0 (mf/frame-make 4 4 'nv12 (pu8v2 by buv) (vec (mf/plane-make 0 0 4 1 4 4 1) (mf/plane-make 1 0 4 2 2 2 2)) fl))) "
+             "(match f0 ((res/Err e) e) "
+             "((res/Ok f) (let* ((r1 (match (m/yuv-to-rgba f (m/YuvLibyuvBt601) fl pl) ((res/Ok o) (bytes-from-tvec (mf/frame-buffer o 0) 0 64)) ((res/Err e) e))) "
+             "(r2 (match (m/yuv-to-rgba f (m/YuvRef (m/RefBt709Full)) fl pl) ((res/Ok o) (bytes-from-tvec (mf/frame-buffer o 0) 0 64)) ((res/Err e) e)))) "
+             "(cat r1 \"|\" r2)))))")
+        "02d91aee53a7213505672d58f0e0c3efcd4486f648818e50f2e31229a775cba5")
+      (probe "media_lut" ((result res) (media_frame mf) (media_lut m))
+        (cat "(let* ((fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits)) "
+             "(cube \"LUT_3D_SIZE 2\\n0.001953125 0.005859375 0\\n1 0 0\\n0 1 0\\n1 1 0\\n0 0 1\\n1 0 1\\n0 1 1\\n1 1 1\\n\") "
+             "(c1 (match (m/lut-parse-cube cube pl) ((res/Ok l) (cat (str (i32-vec-ref (m/lut-entries l) 0)) \":\" (str (i32-vec-ref (m/lut-entries l) 1)))) ((res/Err e) e))) "
+             "(g5 (match (mf/frame-make-packed 2 1 'rgba8 (u8-vec-set (u8-vec-make 8 120) 0 220) fl) ((res/Err e) e) "
+             "((res/Ok f) (match (m/lut-apply-frame f (m/lut-g5-reference-33) fl pl) ((res/Ok o) (bytes-from-tvec (mf/frame-buffer o 0) 0 8)) ((res/Err e) e)))))) "
+             "(cat c1 \"|\" g5))")
+        "5f83f9bb444c3c66a87c3773f82bd8fcd06f5f278abad9cd7a4851e9a4659e60"))))

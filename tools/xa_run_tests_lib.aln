@@ -1577,6 +1577,16 @@
       "tests/stdlib/media/dsp/iir_mods/butterworth.aln"
       "tests/stdlib/media/gif_webp/webp_parallel_mods/budget_mutants.aln"
       "tests/stdlib/media/gif_webp/webp_parallel_mods/thread_parity.aln"
+      "tests/media/core_leaf_s/objects_mods/disasm_audit.aln"
+      "tests/media/core_leaf_s/objects_mods/disasm_scan.aln"
+      "tests/media/core_leaf_s/objects_mods/disasm_tools.aln"
+      "tests/media/tile_suite/hardening_mods/adversarial_container.aln"
+      "tests/media/tile_suite/hardening_mods/adversarial_limits.aln"
+      "tests/media/tile_suite/roi_geom.aln"
+      "tests/media/tile_suite/roi_jpeg.aln"
+      "tests/media/tile_suite/roi_png.aln"
+      "tests/media/wasm_parity/probes_mods/media_core.aln"
+      "tests/media/wasm_parity/probes_mods/media_pipe.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
