@@ -1,0 +1,123 @@
+;;; JSON pointer, patch, diff, JSONL and JSON-RPC cases for win64_touch_jtools_parity_test.aln.
+
+(import result :as res)
+(import jtools.jsonpath :as jp)
+(import jtools.jsonpatch :as jpt)
+(import jtools.jsonl :as jl)
+(import jtools.jsonrpc :as rpc)
+(import tj_show :as w)
+
+;; JVal construction and JSON round trip.
+(def- jval-cases () -> str
+  (let* ((doc (jp/jval-object (list (cons "a" (jp/JInt 1)) (cons "b" (jp/JStr "x")) (cons "c" (jp/JArr (vec (jp/JInt 1) (jp/JInt 2)))))))
+         (txt (jp/jval-stringify doc))
+         (rt (match txt ((res/Ok s) (jp/jval-parse s)) ((res/Err e) (res/Err e)))))
+    (cat (w/holds "jval kind null" (equal (jp/jval-kind (jp/JNull)) 'null) 1)
+         (w/holds "jval kind bool" (equal (jp/jval-kind (jp/JBool t)) 'boolean) 1)
+         (w/holds "jval kind number" (equal (jp/jval-kind (jp/JInt 1)) 'number) 1)
+         (w/holds "jval round trip" (match rt ((res/Ok v) (jp/jval-equal? v doc)) ((res/Err e) nil) (_ nil)) rt)
+         (w/holds "jval stringify sorted" (match txt ((res/Ok s) (equal s "{\"a\":1,\"b\":\"x\",\"c\":[1,2]}")) ((res/Err e) nil) (_ nil)) txt)
+         (w/check "jval identical" (jp/jval-identical? doc doc) t)
+         (w/check "jval number" (jpt/json-number? (jp/JInt 1)) t)
+         (w/check "jval valid number" (jpt/json-valid-number? (jp/JFloat 1.5)) t)
+         (w/check "jval codepoints" (jpt/json-codepoints "a") 1))))
+
+;; JSON Pointer parse, format and escape.
+(def- ptr-cases () -> str
+  (let* ((doc (jp/jval-object (list (cons "a" (jp/jval-object (list (cons "b" (jp/JInt 42))))))))
+         (g (jpt/jptr-get doc "/a/b"))
+         (fmt (jpt/jptr-format (list "a" "b")))
+         (esc (jpt/jptr-escape "a~b")))
+    (cat (w/holds "jptr get" (match g ((res/Ok (jp/JInt 42)) t) ((res/Err e) nil) (_ nil)) g)
+         (w/check "jptr has" (jpt/jptr-has? doc "/a/b") t)
+         (w/check "jptr has miss" (jpt/jptr-has? doc "/a/c") nil)
+         (w/holds "jptr format" (match fmt ((res/Ok s) (equal s "/a/b")) ((res/Err e) nil) (_ nil)) fmt)
+         (w/holds "jptr escape" (match esc ((res/Ok s) (equal s "a~0b")) ((res/Err e) nil) (_ nil)) esc)
+         (w/holds "jptr parse empty" (match (jpt/jptr-parse "") ((res/Ok nil) t) ((res/Ok xs) (null xs)) ((res/Err e) nil) (_ nil)) 1)
+         (w/holds "jptr parse bad esc" (match (jpt/jptr-parse "/a~2") ((res/Err e) (string-eq-at e 0 "jsonpatch: ")) ((res/Ok xs) nil) (_ nil)) 1))))
+
+;; Pointer set and delete with append semantics.
+(def- ptr-edit () -> str
+  (let* ((doc (jp/jval-parse "{\"a\":1}"))
+         (d (match doc ((res/Ok v) v) ((res/Err e) (jp/JNull)) (_ (jp/JNull))))
+         (set (jpt/jptr-set d "/a" (jp/JInt 99)))
+         (del (jpt/jptr-del d "/a")))
+    (cat (w/check "jptr set" (match set ((res/Ok v) (match (jpt/jptr-get v "/a") ((res/Ok x) x) ((res/Err e) (jp/JNull)))) ((res/Err e) (jp/JNull)) (_ (jp/JNull))) (jp/JInt 99))
+         (w/check "jptr set has" (match set ((res/Ok v) (jpt/jptr-has? v "/a")) ((res/Err e) nil) (_ nil)) t)
+         (w/holds "jptr del" (match del ((res/Ok v) (not (jpt/jptr-has? v "/a"))) ((res/Err e) nil) (_ nil)) del))))
+
+;; JSON Patch apply, test and caps.
+(def- patch-cases () -> str
+  (let* ((doc (jp/jval-parse "{\"a\":1,\"b\":2}"))
+         (d (match doc ((res/Ok v) v) ((res/Err e) (jp/JNull)) (_ (jp/JNull))))
+         (patch (jp/jval-parse "[{\"op\":\"replace\",\"path\":\"/a\",\"value\":9}]"))
+         (p (match patch ((res/Ok v) v) ((res/Err e) (jp/JNull)) (_ (jp/JNull))))
+         (applied (jpt/json-patch-apply d p))
+         (ops (jpt/json-patch-parse "[{\"op\":\"remove\",\"path\":\"/b\"}]")))
+    (cat (w/check "patch apply" (match applied ((res/Ok v) (match (jpt/jptr-get v "/a") ((res/Ok x) x) ((res/Err e) (jp/JNull)))) ((res/Err e) (jp/JNull)) (_ (jp/JNull))) (jp/JInt 9))
+         (w/check "patch apply b" (match applied ((res/Ok v) (match (jpt/jptr-get v "/b") ((res/Ok x) x) ((res/Err e) (jp/JNull)))) ((res/Err e) (jp/JNull)) (_ (jp/JNull))) (jp/JInt 2))
+         (w/check "patch opts default" (jp/jpatchopts-max-nodes (jpt/default-patch-opts)) 500000)
+         (w/holds "patch parse ok" (match ops ((res/Ok os) (fx= (len os) 1)) ((res/Err e) nil) (_ nil)) ops)
+         (w/holds "patch opts invalid" (match (jpt/patch-opts "x" 1 1) ((res/Err e) (string-eq-at e 0 "jsonpatch: ")) ((res/Ok o) nil) (_ nil)) 1))))
+
+;; JSON diff, merge patch and equality helpers.
+(def- diff-cases () -> str
+  (let* ((a (jp/jval-parse "{\"a\":1}"))
+         (b (jp/jval-parse "{\"a\":2}"))
+         (av (match a ((res/Ok v) v) ((res/Err e) (jp/JNull)) (_ (jp/JNull))))
+         (bv (match b ((res/Ok v) v) ((res/Err e) (jp/JNull)) (_ (jp/JNull))))
+         (diff (jpt/json-diff av bv))
+         (merged (jpt/json-merge-patch av bv))
+         (cmp (jpt/json-compare (jp/JInt 2) (jp/JInt 3))))
+    (cat (w/check "diff non-empty" (match diff ((res/Ok v) (match (jp/jval-stringify v) ((res/Ok s) s) ((res/Err e) e))) ((res/Err e) e)) "[{\"op\":\"replace\",\"path\":\"/a\",\"value\":2}]")
+         (w/check "merge is obj" (match merged ((res/Ok v) (match (jp/jval-stringify v) ((res/Ok s) s) ((res/Err e) e))) ((res/Err e) e)) "{\"a\":2}")
+         (w/check "equal refl" (jpt/json-equal? av av) t)
+         (w/holds "compare less" (fx< cmp 0) cmp)
+         (w/check "identical" (jpt/json-identical? av av) t)
+         (w/holds "canonical key" (fx> (len (jpt/json-canonical-key av 1000)) 0) (len (jpt/json-canonical-key av 1000)))
+         (w/check "type name" (jpt/json-type-name (jp/JObj (map))) "object")
+         (w/check "floor int" (jpt/json-floor-int 2.9) 2))))
+
+;; JSONL parse, recover, fold and encode with limits.
+(def- jsonl-cases () -> str
+  (let* ((text "{\"a\":1}\n{\"b\":2}\n\n3\n")
+         (r (jl/parse-lines text))
+         (fold (jl/fold-lines text nil (lambda ((acc any) (v any) (line i64)) -> any (cons (list line v) acc))))
+         (enc (jl/encode-line (map "x" 1)))
+         (opts (jl/jsonl-default-opts))
+         (lim (jl/parse-lines-opts-par text (jl/jsonl-opts-with-max-lines opts 1) 1)))
+    (bind ((rec-head any) (rec-tail (? str))) (jl/parse-lines-recover "{\"a\":1}\n{\"b\":")
+      (cat (w/check "jsonl lines ok" (car r) t)
+           (w/check "jsonl first" (car (cdr r)) (map "a" 1))
+           (w/check "jsonl second" (car (cdr (cdr r))) (map "b" 2))
+           (w/check "jsonl third" (car (cdr (cdr (cdr r)))) 3)
+           (w/holds "jsonl count" (fx= (len (cdr r)) 3) (len (cdr r)))
+           (w/check "jsonl recover head ok" (car rec-head) t)
+           (w/check "jsonl recover head" (car (cdr rec-head)) (map "a" 1))
+           (w/check "jsonl recover tail" rec-tail "{\"b\":")
+           (w/check "jsonl fold status" (car fold) t)
+           (w/check "jsonl fold count" (len (cdr fold)) 3)
+           (w/check "jsonl fold line first" (car (car (cdr fold))) 4)
+           (w/check "jsonl fold line last" (car (car (cdr (cdr (cdr fold))))) 1)
+           (w/check "jsonl encode" enc "{\"x\":1}\n")
+           (w/check "jsonl opts lines" (list (i64-vec-ref opts 0) (i64-vec-ref opts 1) (i64-vec-ref opts 2)) (list 5000000 67108864 128))
+           (w/holds "jsonl opts limit lines" (not (car lim)) lim)
+           (w/holds "jsonl opts max lines N" (fx= (i64-vec-ref (jl/jsonl-opts-with-max-lines opts 5) 0) 5) 5)
+           (w/holds "jsonl opts max bytes N" (fx= (i64-vec-ref (jl/jsonl-opts-with-max-bytes opts 100) 1) 100) 100)
+           (w/holds "jsonl opts max depth N" (fx= (i64-vec-ref (jl/jsonl-opts-with-max-depth opts 4) 2) 4) 4)))))
+
+;; JSON-RPC frames, encode and limits.
+(def- rpc-cases () -> str
+  (let* ((f (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"id\":\"a1\",\"method\":\"m\",\"params\":[1]}"))
+         (req (rpc/try-encode-request "1" "method" (vec 1))))
+    (cat (w/check "rpc err parse" (rpc/err-parse) -32700)
+         (w/check "rpc err invalid req" (rpc/err-invalid-request) -32600)
+         (w/holds "rpc valid id" (rpc/valid-id-p "x") "x")
+         (w/holds "rpc valid code" (rpc/valid-error-code-p -32602) -32602)
+         (w/check "rpc frame ok" (car f) t)
+         (w/check "rpc encode req status" (car req) t)
+         (w/check "rpc encode req" (cdr req) "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"method\",\"params\":[1]}"))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (jval-cases) (ptr-cases) (ptr-edit) (patch-cases) (diff-cases) (jsonl-cases) (rpc-cases)) 58))
