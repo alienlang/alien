@@ -1032,31 +1032,46 @@
       nil)
     (check (null (recv-timeout 0)) "zero stale mail after session-close race stress")))
 
+;; Reason of the end of a monitored actor. An end that does not come within ten seconds fails with label.
+(def- ended ((p (pid sym)) (label str)) -> sym !actors
+  (recv-match ((list 'down from why) :when (equal from p) why)
+              ((:after 10000) (error (cat "t42: no end within ten seconds: " label)))))
+
+;; Wait until free-slots is back at want, for ten seconds at most. The DOWN of an owner can arrive before its coordinator
+;; has ended, so one count is not enough. A coordinator that stays never gives the count back. The pause between two counts
+;; leaves the actors that have to end a slot and a worker.
+(def- slots-back ((want i64) (deadline i64)) -> bool (!actors !io !try)
+  (or (fx= (free-slots) want)
+      (and (fx< (sys-time-ns) deadline)
+           (progn (recv-match ('never t) ((:after 10) nil)) (slots-back want deadline)))))
+;; Join the monitored owner, which has to end normally, and then its coordinator.
+(def- join-owner ((owner (pid sym)) (free0 i64) (label str)) -> bool (!actors !io !try)
+  (check (eq (ended owner label) 'normal) (cat label " ends normally"))
+  (or (fx< free0 0)
+      (check (slots-back free0 (fx+ (sys-time-ns) 10000000000)) (cat label " leaves zero actors"))))
+
 ;; An owner that sees its consumer crash and exits without closing still releases the coordinator.
 (def- test-owner-exit-after-crash () -> bool (!actors !io !try)
   (let* ((free0 (free-slots))
          (owner (spawn (lambda ()
                          (let ((ch (s/bounded-chan-new 1 crash-stream)))
                            (s/bounded-chan-send ch 1)
-                           (if (s/sessionclosed-p (s/bounded-chan-send ch 2)) t
-                             (s/sessionclosed-p (s/bounded-chan-send ch 3)))))
+                           (check (or (s/sessionclosed-p (s/bounded-chan-send ch 2)) (s/sessionclosed-p (s/bounded-chan-send ch 3)))
+                                  "owner sees the consumer crash")))
                        nil)))
     (monitor owner)
-    (recv-match ((list 'down from _) :when (equal from owner) t))
-    (wait-until (fx+ (sys-time-ns) 100000000))
-    (if (fx>= free0 0)
-      (check (fx= (free-slots) free0) "owner exit after a consumer crash holds zero actors")
-      nil)
+    (join-owner owner free0 "owner exit after a consumer crash")
     (check (null (recv-timeout 0)) "zero stale mail after owner exit")))
 
-;; an owner that exits without closing, while its consumer lives, releases the coordinator once the consumer ends.
+;; An owner that exits without closing, while its consumer lives, releases the coordinator once the consumer ends.
 (def- test-owner-exit-live-consumer () -> bool (!actors !io !try)
   (let* ((free0 (free-slots))
-         (owner (spawn (lambda () (let ((ch (s/bounded-chan-new 2 drain-chan))) (eq (s/bounded-chan-send ch 1) t))) nil)))
+         (owner (spawn (lambda ()
+                         (check (eq (s/bounded-chan-send (s/bounded-chan-new 2 drain-chan) 1) t) "live consumer takes an item"))
+                       nil)))
     (monitor owner)
-    (recv-match ((list 'down from _) :when (equal from owner) t))
-    (wait-until (fx+ (sys-time-ns) 100000000))
-    (if (fx>= free0 0) (check (fx= (free-slots) free0) "owner exit with a live consumer holds zero actors") nil)))
+    (join-owner owner free0 "owner exit with a live consumer")
+    (check (null (recv-timeout 0)) "zero stale mail after owner exit with a live consumer")))
 
 ;; Run pure validation and live actor tests from a clean mailbox.
 (def xa-cli-main () -> i64 (!actors !io !try)

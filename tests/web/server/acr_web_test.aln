@@ -129,6 +129,7 @@
                               (if (null rd)
                                 nil
                                 (let* ((body (cdr rd)) (rd2 (tls/acr-tls-read (car rd) 5000)))
+                                  (tls/acr-tls-close (car (if (null rd2) rd rd2)))
                                   ;; The close must authenticate under the next record number: a close
                                   ;; sealed with the state from before the error never reads as 'eof.
                                   (and (stringp body) (fx>= (string-find body "405" 0) 0)
@@ -145,6 +146,7 @@
                                   (if (null rd)
                                     nil
                                     (let* ((body (cdr rd)) (rd2 (tls/acr-tls-read (car rd) 5000)))
+                                      (tls/acr-tls-close (car (if (null rd2) rd rd2)))
                                       (and (stringp body) (fx>= (string-find body "411" 0) 0)
                                            (fx< (string-find body "tls-ok" 0) 0)
                                            (not (null rd2)) (eq (cdr rd2) 'eof))))))))))
