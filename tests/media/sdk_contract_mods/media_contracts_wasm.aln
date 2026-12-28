@@ -1,22 +1,110 @@
-;;; tests/media/sdk_contract_mods/media_contracts_wasm.aln -- Synthetic Wasm32 emitter checks and fixture emission.
+;;; tests/media/sdk_contract_mods/media_contracts_wasm.aln -- Synthetic Wasm32 framing checks and fixture emission.
 
 (module sdk_contract_mods.media_contracts_wasm
   (export test-synth-wasm-emitter emit-synth-wasm)
   (import sdk_contract_mods.common :only (chk bytes-of w12-fn-names remove-str build-synth-w12-wasm build-synth-many-wasm))
 
-  ;; Verifies the 4 synthetic Wasm32 manifest fixtures start with valid Wasm v1 magic and expected relative sizes.
+  ;; Decodes an unsigned LEB128 u32 at pos as (value . next-pos), or (-1 . -1) when it is cut off, too long, not minimal or
+  ;; 2^32 or more. The fifth byte (sh = 28) has room for 4 value bits only, so it must be under 16.
+  ;; Kept apart from push-uleb! so that an encoder fault cannot cancel out here.
+  (def- read-uleb ((w str) (pos i64) (sh i64) (acc i64)) -> (pair i64 i64)
+    (if (or (fx< pos 0) (fx>= pos (len w)))
+      (cons -1 -1)
+      (let* ((x (byte w pos))
+             (v (fx+ acc (fxshl (fxand x 127) sh))))
+        (cond
+          ((and (fx= sh 28) (fx>= x 16)) (cons -1 -1))
+          ((fx>= x 128) (read-uleb w (fx+ pos 1) (fx+ sh 7) v))
+          ((and (fx= x 0) (fx> sh 0)) (cons -1 -1))
+          (t (cons v (fx+ pos 1)))))))
+
+  ;; Lists the sections from pos as (id body-start body-end), or nil unless their ids are exactly ids, in that order, and
+  ;; the last body ends exactly at the end of w.
+  (def- wasm-sections ((w str) (pos i64) (ids (list i64)) (acc (list (list i64)))) -> (list (list i64))
+    (cond
+      ((null ids) (if (fx= pos (len w)) (reverse acc) nil))
+      ((or (fx>= pos (len w)) (not (fx= (byte w pos) (car ids)))) nil)
+      (t (let* ((sz (read-uleb w (fx+ pos 1) 0 0))
+                (end (fx+ (cdr sz) (car sz))))
+           (if (or (fx< (car sz) 0) (fx> end (len w)))
+             nil
+             (wasm-sections w end (cdr ids) (cons (list (car ids) (cdr sz) end) acc)))))))
+
+  ;; Reads `left` export entries from pos as "name:kind:index" rows, or nil unless the last one ends exactly at end.
+  (def- export-rows ((w str) (pos i64) (end i64) (left i64) (acc (list str))) -> (list str)
+    (if (fx<= left 0)
+      (if (fx= pos end) (reverse acc) nil)
+      (let* ((nm (read-uleb w pos 0 0))
+             (kpos (fx+ (cdr nm) (car nm))))
+        (if (or (fx< (car nm) 0) (fx>= kpos end))
+          nil
+          (let ((ix (read-uleb w (fx+ kpos 1) 0 0)))
+            (if (or (fx< (car ix) 0) (fx> (cdr ix) end))
+              nil
+              (export-rows w (cdr ix) end (fx- left 1)
+                (cons (cat (sub w (cdr nm) kpos) ":" (str (byte w kpos)) ":" (str (car ix))) acc))))))))
+
+  ;; Checks the header, the exact section ids and lengths, and the exact export count and entries of one module.
+  (def- framing-ok ((w str) (ids (list i64)) (exports (list str))) -> bool
+    (let* ((hdr (bytes-of (list 0 97 115 109 1 0 0 0)))
+           (exp-sec (if (string-eq-at w 0 hdr) (assoc 7 (wasm-sections w 8 ids nil)) nil)))
+      (if (null exp-sec)
+        nil
+        (let ((cnt (read-uleb w (nth 1 exp-sec) 0 0)))
+          (and (fx= (car cnt) (length exports))
+               (equal (export-rows w (cdr cnt) (nth 2 exp-sec) (car cnt) nil) exports))))))
+
+  ;; The expected export rows below are written out by hand. Never derive them from w12-fn-names or remove-str: those feed
+  ;; the emitter, so a fault there would change both sides alike.
+  ;; Lists the 16 export rows that come before alien_gc_stats in all three W12 modules.
+  (def- lead-rows () -> (list str)
+    (list "memory:2:0" "alien_wasm_alloc:0:0" "alien_wasm_free:0:1" "alien_wasm_reset:0:2" "alien_abi_version:0:3"
+          "alien_last_error:0:4" "alien_wasm_gc_stress:0:5" "alien_wasm_gc_stress_count:0:6" "alien_out_ptr:0:7"
+          "alien_out_len:0:8" "alien_out_reset:0:9" "alien_exit_code:0:10" "alien_lib_init:0:11"
+          "alien_lib_thread_detach:0:12" "alien_lib_thread_trim:0:13" "alien_lib_shutdown:0:14"))
+
+  ;; Lists the 27 export rows of a full W12 module. gc-row is the row of alien_gc_stats, function 15 unless it is corrupted.
+  (def- full-rows ((gc-row str)) -> (list str)
+    (append (lead-rows)
+      (list gc-row "amm_profile_level:0:16" "amm_wasm_exif_orient:0:17" "amm_wasm_decode:0:18"
+            "amm_wasm_last_error_len:0:19" "amm_wasm_last_error_copy:0:20" "amm_wasm_encode:0:21"
+            "amm_wasm_camera_grade:0:22" "amm_wasm_probe:0:23" "amm_wasm_decode_region:0:24" "amm_wasm_extract_meta:0:25")))
+
+  ;; Lists the 26 export rows of the module without alien_gc_stats, where each later function moves down by one.
+  (def- pre-gc-rows () -> (list str)
+    (append (lead-rows)
+      (list "amm_profile_level:0:15" "amm_wasm_exif_orient:0:16" "amm_wasm_decode:0:17" "amm_wasm_last_error_len:0:18"
+            "amm_wasm_last_error_copy:0:19" "amm_wasm_encode:0:20" "amm_wasm_camera_grade:0:21" "amm_wasm_probe:0:22"
+            "amm_wasm_decode_region:0:23" "amm_wasm_extract_meta:0:24")))
+
+  ;; Lists the expected x0..x(i-1) export rows of the many-exports module, all pointing at function 0.
+  (def- many-rows ((i i64) (acc (list str))) -> (list str)
+    (if (fx<= i 0) acc (many-rows (fx- i 1) (cons (cat "x" (str (fx- i 1)) ":0:0") acc))))
+
+  ;; Checks that read-uleb takes 2^32 - 1 and refuses 2^32, a fifth byte with a high bit set, and a sixth byte.
+  (def- uleb-bounds-ok () -> bool
+    (and (equal (read-uleb (bytes-of (list 255 255 255 255 15)) 0 0 0) (cons 4294967295 5))
+         (equal (read-uleb (bytes-of (list 128 128 128 128 16)) 0 0 0) (cons -1 -1))
+         (equal (read-uleb (bytes-of (list 128 128 128 128 65)) 0 0 0) (cons -1 -1))
+         (equal (read-uleb (bytes-of (list 128 128 128 128 128 1)) 0 0 0) (cons -1 -1))))
+
+  ;; Verifies the section and export framing of the 4 synthetic Wasm32 manifest fixtures, and their relative sizes.
   (def test-synth-wasm-emitter ((errs (list str))) -> (list str)
-    (let* ((w12 (build-synth-w12-wasm (w12-fn-names) t ""))
-           (pre (build-synth-w12-wasm (remove-str (w12-fn-names) "alien_gc_stats" nil) nil ""))
-           (bad (build-synth-w12-wasm (w12-fn-names) t "alien_gc_stats"))
+    (let* ((names (w12-fn-names))
+           (w12 (build-synth-w12-wasm names t ""))
+           (pre (build-synth-w12-wasm (remove-str names "alien_gc_stats" nil) nil ""))
+           (bad (build-synth-w12-wasm names t "alien_gc_stats"))
            (many (build-synth-many-wasm 2000))
-           (hdr (bytes-of (list 0 97 115 109 1 0 0 0))))
-      (chk (and (string-eq-at w12 0 hdr) (string-eq-at pre 0 hdr)
-                (string-eq-at bad 0 hdr) (string-eq-at many 0 hdr)
-                (fx> (len w12) (len pre))
+           (ids (list 1 3 5 6 7 10))
+           (e0 (chk (framing-ok w12 ids (full-rows "alien_gc_stats:0:15")) "synthetic wasm32 w12_legacy framing invariant failed" errs))
+           (e1 (chk (framing-ok pre ids (pre-gc-rows)) "synthetic wasm32 pre_gc_26 framing invariant failed" e0))
+           (e2 (chk (framing-ok bad ids (full-rows "alien_gc_stats:2:0")) "synthetic wasm32 bad_kind framing invariant failed" e1))
+           (e3 (chk (framing-ok many (list 1 3 7 10) (many-rows 2000 nil)) "synthetic wasm32 many_2000 framing invariant failed" e2))
+           (e4 (chk (uleb-bounds-ok) "synthetic wasm32 LEB128 reader bounds failed" e3)))
+      (chk (and (fx> (len w12) (len pre))
                 (fx= (len w12) (len bad))
                 (fx> (len many) 10000))
-           "synthetic wasm32 emitter header/size invariant failed" errs)))
+           "synthetic wasm32 emitter size invariant failed" e4)))
 
   ;; Writes the 4 synthetic Wasm32 manifest test modules into out-dir for tests/media/web_sdk_suite.aln.
   (def emit-synth-wasm ((out-dir str)) -> i64 (!fs !io)

@@ -33,6 +33,9 @@
               (j/jget-bool vs "vsRecOk" nil))
          "void_sentinel_3d steer + fresh hotReload + fault recovery")
     (let ((t600 (j/jget-vec ad "tel600" (vec))))
+      ;; Telemetry slot 0 is the tick: the preset frame ends on tick 1, so a soak of exactly 600 frames ends on 601.
+      (chk (and (fx= (j/jget-int ad "mutTick" -1) 1) (f64= (f64 (at t600 0)) 601.0))
+           "aether_drift_3d soak ran exactly 600 ticks after the preset frame")
       (chk (and (fx= (j/jget-int ad "tel0Len" 0) 64) (fx= (j/jget-int ad "mutGen" 0) 1)
                 (f64> (f64 (at t600 2)) 0.5) (f64> (f64 (at t600 3)) 3.5)
                 (f64= (f64 (at t600 6)) 1.0)
