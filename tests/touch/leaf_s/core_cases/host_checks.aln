@@ -32,7 +32,7 @@
                  (aot-obj (sh/path-join wd (cat "am_core_aot_leaf_s_" htgt ".o")))
                  (rl-obj (sh/path-join wd (cat "am_core_reload_leaf_s_" htgt ".o")))
                  (vm-obj (sh/path-join wd (cat "am_vm_leaf_s_" htgt ".o")))
-                 (r-vm (sh/exec-cmd (host-leaf-cmd root "am_vm_leaf_s" vm-obj) ""))
+                 (r-vm (sh/exec-cmd (host-leaf-cmd root "am_vm_leaf_s.aln" vm-obj) ""))
                  (codec (sh/path-join wd "am_codec_leaf_s.o"))
                  (codec-r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden"
                                             "--target" htgt "-Os" "--verify-ir" "--file"

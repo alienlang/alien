@@ -26,7 +26,7 @@ static BOOL recordSlot(AMUIKitViewController *vc, AmAnimHandle h, int64_t op) {
   /* [1000, 33333] us, else 8333; a finite timestamp becomes _animLastTs. */
   uint32_t dtUs = (uint32_t)am_uikit_s_anim_dt_us(link.timestamp, &_animLastTs);
   AmAnimOut outs[AM_ANIM_MAX_SLOTS];
-  uint32_t n = am_anim_tick(&_animEngine, dtUs, outs, AM_ANIM_MAX_SLOTS);
+  uint32_t n = (uint32_t)am_anim_s_tick(&_animEngine, sizeof(_animEngine), dtUs, outs, sizeof(outs));
   if (n > 0U) {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -51,10 +51,10 @@ static BOOL recordSlot(AMUIKitViewController *vc, AmAnimHandle h, int64_t op) {
         uint8_t si = outs[i].slot_index;
         AmAnimHandle slotHandle = {(uint16_t)_animSt[1], (uint16_t)(_animSt[1] >> 16)};
         AmHeroRect hr;
-        /* Mid-flight: am_anim_hero_get_rect populates hr. Settled tick: am_anim_tick already retired the slot,
-         * so am_anim_hero_eval evaluates the final clamped geometry at progress dv. */
-        if (!am_anim_hero_get_rect(&_animEngine, slotHandle, &hr))
-          hr = am_anim_hero_eval(&_animHeroFrom[si], &_animHeroTo[si], dv);
+        /* Mid-flight: am_anim_s_hero_get_rect populates hr. Settled tick: am_anim_s_tick already retired the slot,
+         * so am_anim_s_hero_eval evaluates the final clamped geometry at progress dv. */
+        if (!am_anim_s_hero_get_rect(&_animEngine, sizeof(_animEngine), slotHandle, &hr, sizeof(hr)))
+          am_anim_s_hero_eval(&_animHeroFrom[si], sizeof(hr), &_animHeroTo[si], sizeof(hr), dv, &hr, sizeof(hr));
         double g[6]; /* {bounds w, h, center x, y, radius, alpha}, MAX(0, .) clamped */
         (void)am_uikit_s_hero_geom((const float *)(const void *)&hr, g);
         v.bounds = CGRectMake(0.0, 0.0, g[0], g[1]);
@@ -66,7 +66,7 @@ static BOOL recordSlot(AMUIKitViewController *vc, AmAnimHandle h, int64_t op) {
     }
     [CATransaction commit];
   }
-  if (am_anim_active_count(&_animEngine) == 0U)
+  if (am_anim_s_active_count(&_animEngine, sizeof(_animEngine)) == 0)
     [self stopAnimDisplayLink];
 }
 - (AmAnimHandle)startSpringForNodeId:(uint32_t)nodeId propKind:(uint8_t)propKind valueFormat:(uint8_t)valueFormat
@@ -75,18 +75,20 @@ static BOOL recordSlot(AMUIKitViewController *vc, AmAnimHandle h, int64_t op) {
   assertMain(@"Alien physics animation");
   if (valueFormat != AM_ANIM_FMT_Q4 && valueFormat != AM_ANIM_FMT_Q8)
     return AM_ANIM_INVALID_HANDLE;
-  if (_animEngine.next_gen == 0U) am_anim_init(&_animEngine);
+  if (_animEngine.next_gen == 0U) am_anim_s_init(&_animEngine, sizeof(_animEngine));
   AmSpringConfig cfg = {stiffness, damping, 1.0, AM_ANIM_DEFAULT_POS_EPS, AM_ANIM_DEFAULT_VEL_EPS};
-  AmAnimHandle h = am_anim_spring_start(&_animEngine, nodeId, propKind, valueFormat, pos, vel, target, cfg);
+  AmAnimHandle h = am_anim_s_spring_start(&_animEngine, sizeof(_animEngine), nodeId, propKind, valueFormat, pos, vel, target,
+                                        &cfg, sizeof(cfg));
   if (recordSlot(self, h, 1)) [self ensureAnimDisplayLink];
   return h;
 }
 - (AmAnimHandle)startHeroForNodeId:(uint32_t)nodeId from:(AmHeroRect)fromRect to:(AmHeroRect)toRect
                          stiffness:(double)stiffness damping:(double)damping {
   assertMain(@"Alien physics animation");
-  if (_animEngine.next_gen == 0U) am_anim_init(&_animEngine);
+  if (_animEngine.next_gen == 0U) am_anim_s_init(&_animEngine, sizeof(_animEngine));
   AmSpringConfig cfg = {stiffness, damping, 1.0, AM_ANIM_HERO_POS_EPS, AM_ANIM_HERO_VEL_EPS};
-  AmAnimHandle h = am_anim_hero_start(&_animEngine, nodeId, fromRect, toRect, 0.0, 0.0, 1.0, cfg);
+  AmAnimHandle h = am_anim_s_hero_start(&_animEngine, sizeof(_animEngine), nodeId, &fromRect, sizeof(fromRect), &toRect,
+                                      sizeof(toRect), 0.0, 0.0, 1.0, &cfg, sizeof(cfg));
   if (recordSlot(self, h, 2)) {
     _animHeroFrom[h.slot] = fromRect;
     _animHeroTo[h.slot] = toRect;
@@ -96,18 +98,18 @@ static BOOL recordSlot(AMUIKitViewController *vc, AmAnimHandle h, int64_t op) {
 }
 - (BOOL)retargetSpring:(AmAnimHandle)handle to:(double)newTarget {
   assertMain(@"Alien physics animation");
-  return am_anim_spring_retarget(&_animEngine, handle, newTarget) ? YES : NO;
+  return am_anim_s_spring_retarget(&_animEngine, sizeof(_animEngine), handle, newTarget) ? YES : NO;
 }
 - (void)cancelPhysicsAnimation:(AmAnimHandle)handle {
   assertMain(@"Alien physics animation");
-  if (am_anim_cancel(&_animEngine, handle)) /* slot < 64 -> {0xFFFF, 0}, hero bit cleared */
+  if (am_anim_s_cancel(&_animEngine, sizeof(_animEngine), handle)) /* slot < 64 -> {0xFFFF, 0}, hero bit cleared */
     (void)recordSlot(self, handle, 3);
-  if (am_anim_active_count(&_animEngine) == 0U)
+  if (am_anim_s_active_count(&_animEngine, sizeof(_animEngine)) == 0)
     [self stopAnimDisplayLink];
 }
 - (uint32_t)activePhysicsAnimations {
   assertMain(@"Alien physics animation");
-  return am_anim_active_count(&_animEngine);
+  return (uint32_t)am_anim_s_active_count(&_animEngine, sizeof(_animEngine));
 }
 - (int)applyAmbsChunk:(NSData *)chunk {
   assertMain(@"Alien applyAmbsChunk");

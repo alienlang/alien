@@ -153,7 +153,7 @@ AM_WASM_EXPORT(am_wasm_init) int32_t am_wasm_init(uint32_t profile, uint32_t pol
 AM_WASM_EXPORT(am_wasm_destroy) void am_wasm_destroy(void) {
     if (app != NULL) { am_app_destroy(app); am_memset(app, 0, sizeof(*app)); app = NULL; }
 #ifndef AM_WASM_AOT_ONLY
-    am_anim_init(&wasm_anim); am_memset(wasm_anim_out, 0, sizeof(wasm_anim_out));
+    am_anim_s_init(&wasm_anim, sizeof(wasm_anim)); am_memset(wasm_anim_out, 0, sizeof(wasm_anim_out));
     am_memset(&wasm_ambs_gate, 0, sizeof(wasm_ambs_gate));
     size_t clear = (size_t)am_wasm_s_varlist_clear(wasm_varlist_region, (int64_t)tier_end);
     if (clear != 0U) am_memset((void *)(uintptr_t)wasm_varlist_region, 0, clear);
@@ -282,17 +282,17 @@ AM_WASM_EXPORT(am_wasm_tape_replay_reload) int32_t am_wasm_tape_replay_reload(ui
 }
 #endif
 
-static uint32_t anim_pack(AmAnimHandle h) { return (uint32_t)am_wasm_s_handle(h.slot, h.generation); }
-static AmAnimHandle anim_unpack(uint32_t p) { return (AmAnimHandle){(uint16_t)(p & 0xFFFFU), (uint16_t)(p >> 16U)}; } /* generation 0 is never live */
 AM_WASM_EXPORT(am_wasm_anim_start_spring) uint32_t am_wasm_anim_start_spring(uint32_t nid, uint32_t pk, uint32_t fmt, double pos, double vel, double tgt, double k, double d) {
-    if (wasm_anim.next_gen == 0U) am_anim_init(&wasm_anim);
+    if (wasm_anim.next_gen == 0U) am_anim_s_init(&wasm_anim, sizeof(wasm_anim));
     if (!am_wasm_s_spring_valid(pk, fmt)) return 0U;
-    return anim_pack(am_anim_spring_start(&wasm_anim, nid, (uint8_t)pk, (uint8_t)fmt, pos, vel, tgt, (AmSpringConfig){k, d, 1.0, AM_ANIM_DEFAULT_POS_EPS, AM_ANIM_DEFAULT_VEL_EPS}));
+    AmSpringConfig cfg = {k, d, 1.0, AM_ANIM_DEFAULT_POS_EPS, AM_ANIM_DEFAULT_VEL_EPS};
+    AmAnimHandle h = am_anim_s_spring_start(&wasm_anim, sizeof(wasm_anim), nid, pk, fmt, pos, vel, tgt, &cfg, sizeof(cfg));
+    return (uint32_t)am_wasm_s_handle(h & 0xFFFF, h >> 16);
 }
-AM_WASM_EXPORT(am_wasm_anim_retarget_spring) int32_t am_wasm_anim_retarget_spring(uint32_t p, double t) { return am_anim_spring_retarget(&wasm_anim, anim_unpack(p), t) ? 1 : 0; }
-AM_WASM_EXPORT(am_wasm_anim_cancel) int32_t am_wasm_anim_cancel(uint32_t p) { return am_anim_cancel(&wasm_anim, anim_unpack(p)) ? 1 : 0; }
-AM_WASM_EXPORT(am_wasm_anim_active_count) uint32_t am_wasm_anim_active_count(void) { return am_anim_active_count(&wasm_anim); }
-AM_WASM_EXPORT(am_wasm_anim_tick) uint32_t am_wasm_anim_tick(uint32_t dt_us) { return am_anim_tick(&wasm_anim, dt_us, wasm_anim_out, AM_ANIM_MAX_SLOTS); }
+AM_WASM_EXPORT(am_wasm_anim_retarget_spring) int32_t am_wasm_anim_retarget_spring(uint32_t p, double t) { return (int32_t)am_anim_s_spring_retarget(&wasm_anim, sizeof(wasm_anim), p, t); }
+AM_WASM_EXPORT(am_wasm_anim_cancel) int32_t am_wasm_anim_cancel(uint32_t p) { return (int32_t)am_anim_s_cancel(&wasm_anim, sizeof(wasm_anim), p); }
+AM_WASM_EXPORT(am_wasm_anim_active_count) uint32_t am_wasm_anim_active_count(void) { return (uint32_t)am_anim_s_active_count(&wasm_anim, sizeof(wasm_anim)); }
+AM_WASM_EXPORT(am_wasm_anim_tick) uint32_t am_wasm_anim_tick(uint32_t dt_us) { return (uint32_t)am_anim_s_tick_spring(&wasm_anim, sizeof(wasm_anim), dt_us, wasm_anim_out, sizeof(wasm_anim_out)); }
 AM_WASM_EXPORT(am_wasm_anim_out_ptr) uint32_t am_wasm_anim_out_ptr(void) { return offset(wasm_anim_out); }
 
 AM_WASM_EXPORT(am_wasm_ambs_admit_direct) int32_t am_wasm_ambs_admit_direct(uint32_t bp_len) {

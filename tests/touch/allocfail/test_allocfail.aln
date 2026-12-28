@@ -21,17 +21,12 @@
 ;;; reconcile, the room of the tree buffer, a compaction that fails, and a node in a damaged arena.
 
 (import touch_ffi_core :as fc)
+(import touch_anim_ffi :only (c-anim-init c-anim-tick c-anim-sp-start c-anim-dc-start c-anim-snap-det c-anim-hero-start
+                              c-anim-cancel))
 (import touch_abi :only (abi-field abi-set abi-size abi-off extern-abi))
 
 (extern-c c-poison "allocfail_poison" ((p c-ptr) (n u64)) -> void)
 (extern-c c-unpoison "allocfail_unpoison" ((p c-ptr) (n u64)) -> void)
-(extern-abi c-anim-init "am_anim_init")
-(extern-abi c-anim-tick "am_anim_tick")
-(extern-abi c-spring-start "am_t_anim_spring_start")
-(extern-abi c-decay-start "am_t_anim_decay_start")
-(extern-abi c-snap "am_t_anim_snap_detent")
-(extern-abi c-hero-start "am_t_anim_hero_start")
-(extern-abi c-cancel "am_anim_cancel")
 (extern-c c-vtable "am_t_vtable" ((idx i32)) -> c-ptr)
 (extern-c c-reload-live "am_app_hot_reload_live"
   ((app c-ptr) (bc c-ptr) (bl u64) (vp c-ptr) (vl u64) (fl u32) (pe c-ptr) (me c-ptr) (rep c-ptr)) -> i32)
@@ -868,10 +863,10 @@
 ;; 64, detents at 128 and two rectangles at 144 and 168.
 (def- start ((eng int) (cfg int) (kind i64) (nid i64)) -> i64 !ffi
   (cond
-    ((fx= kind 0) (c-spring-start eng nid 24 0 0.0 0.0 100.0 cfg))
-    ((fx= kind 1) (c-decay-start eng nid 31 0 0.0 900.0 (fc/ptr-add cfg 64)))
-    ((fx= kind 2) (c-snap eng nid 31 0 10.0 50.0 0.998 (fc/ptr-add cfg 128) 2 cfg 0))
-    (t (c-hero-start eng nid (fc/ptr-add cfg 144) (fc/ptr-add cfg 168) 0.0 0.0 1.0 cfg))))
+    ((fx= kind 0) (c-anim-sp-start eng nid 24 0 0.0 0.0 100.0 cfg))
+    ((fx= kind 1) (c-anim-dc-start eng nid 31 0 0.0 900.0 (fc/ptr-add cfg 64)))
+    ((fx= kind 2) (c-anim-snap-det eng nid 31 0 10.0 50.0 0.998 (fc/ptr-add cfg 128) 2 cfg 0))
+    (t (c-anim-hero-start eng nid (fc/ptr-add cfg 144) (fc/ptr-add cfg 168) 0.0 0.0 1.0 cfg))))
 
 ;; Start 64 animations of all kinds; returns the last handle.
 (def- fill-engine! ((eng int) (cfg int) (i i64) (last i64)) -> i64 (!io !ffi)
@@ -921,7 +916,7 @@
       (fc/require! (fx= (c-anim-tick eng 8333 want 64) 64) "a full tick")
       (short-ticks! was eng want out 0)
       (fc/c-memcpy eng was n)
-      (fc/require! (c-cancel eng h) "an animation is cancelled")
+      (fc/require! (fx= (c-anim-cancel eng h) 1) "an animation is cancelled")
       (fc/require! (and (not (fx= (start eng cfg 0 99) 65535)) (fx= (start eng cfg 0 99) 65535)) "a cancelled slot is free once"))
     (free-all! (list eng was cfg out want))))
 

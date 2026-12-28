@@ -44,16 +44,17 @@
                                 "--out-obj" (layout-obj wd)) "")))
       (if (fx= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] layout leaf build:\n" (at r 1) (at r 2))) -1))))
 
-  ;; Command compiling the hidden host leaf `ext/touch/core/<name>.aln` into `obj`.
-  (def host-leaf-cmd ((root str) (name str) (obj str)) -> (list str) !exec
-    (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (host-target) "-O2" "--verify-ir"
-          "--file" (sh/path-join root (cat "ext/touch/core/" name ".aln")) "--out-obj" obj))
+  ;; Command compiling the hidden host leaf `ext/touch/core/<file>` into `obj`.
+  (def host-leaf-cmd ((root str) (file str) (obj str)) -> (list str) !exec
+    (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (host-target) "-O2" "--verify-ir"
+                  "--file" (sh/path-join root (cat "ext/touch/core/" file)) "--out-obj" obj)
+            (if (equal file "am_anim_abi.als") (list "--allow-fp-simd") nil)))
 
   ;; True iff `txt` names any hidden leaf symbol: core, anim, layout, AMDP reload, reconcile, codec or VM verifier.
   ;; The reconcile leaf exports am_rec_s_*; am_reconcile_s_ also guards a rename to the file stem.
   (def- mentions-leaf-sym ((txt str)) -> bool
     (or (s/contains txt "am_core_s_") (s/contains txt "am_prim_") (s/contains txt "am_varlist_")
-        (s/contains txt "am_anim_s_")
+        (s/contains txt "am_anim_")
         (s/contains txt "am_layout_s_") (s/contains txt "am_reload_s_")
         (s/contains txt "am_rec_s_") (s/contains txt "am_reconcile_s_")
         (s/contains txt "am_vm_s_") (s/contains txt "am_codec_s_")))
@@ -63,13 +64,13 @@
   (def- check-one-so ((cc str) (re str) (nm str) (root str) (wd str) (leaf-os (list str))
                       (label str) (with-reload bool) (extra (list str))) -> i64 (!io !exec)
     (let* ((so (sh/path-join wd (cat "libam_core_" label ".so")))
-           (anim-o (sh/path-join wd (cat "am_anim_leaf_s_so_" label ".o")))
+           (anim-o (sh/path-join wd (cat "am_anim_abi_so_" label ".o")))
            (vm-o (sh/path-join wd (cat "am_vm_leaf_s_so_" label ".o")))
            (with-vm (not (equal label "aot")))
-           (ar (sh/exec-cmd (host-leaf-cmd root "am_anim_leaf_s" anim-o) ""))
-           (vr (if (and with-vm (fx= (at ar 0) 0)) (sh/exec-cmd (host-leaf-cmd root "am_vm_leaf_s" vm-o) "") ar))
+           (ar (sh/exec-cmd (host-leaf-cmd root "am_anim_abi.als" anim-o) ""))
+           (vr (if (and with-vm (fx= (at ar 0) 0)) (sh/exec-cmd (host-leaf-cmd root "am_vm_leaf_s.aln" vm-o) "") ar))
            (ext-os (if with-vm (list anim-o vm-o) (list anim-o)))
-           (core (append (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
+           (core (append (list "ext/touch/core/am_ambp_stream.c"
                                "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
                                "ext/touch/core/am_reconcile.c" "ext/touch/core/am_runtime.c"
                                "ext/touch/core/am_vm.c")

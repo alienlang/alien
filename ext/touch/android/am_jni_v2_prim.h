@@ -14,7 +14,7 @@ static AmAnimEngine *jni_ensure_anim(uint32_t idx) {
   if (!g_slots[idx].anim) {
     AmAnimEngine *eng = (AmAnimEngine *)calloc(1U, sizeof(AmAnimEngine));
     if (!eng) return NULL;
-    am_anim_init(eng); g_slots[idx].anim = eng;
+    am_anim_s_init(eng, sizeof(*eng)); g_slots[idx].anim = eng;
   }
   return g_slots[idx].anim;
 }
@@ -28,7 +28,7 @@ JNI_FN_T(jlong, nativeAnimStartSpring)(JNIEnv *e, jclass c, jlong h, jint nid, j
   AmAnimEngine *eng = jni_ensure_anim(idx); jlong out = -1;
   if (eng && am_jni_s_anim_op(2, nid, pk, vf)) {
     AmSpringConfig cfg = {k, d, 1.0, AM_ANIM_DEFAULT_POS_EPS, AM_ANIM_DEFAULT_VEL_EPS};
-    AmAnimHandle ah = am_anim_spring_start(eng, (uint32_t)nid, (uint8_t)pk, (uint8_t)vf, pos, vel, tgt, cfg);
+    AmAnimHandle ah = am_anim_s_spring_start(eng, sizeof(*eng), nid, pk, vf, pos, vel, tgt, &cfg, sizeof(cfg));
     out = (jlong)am_jni_s_anim_op(0, ah.slot, ah.generation, 0);
   }
   slot_release(idx); return out;
@@ -36,8 +36,9 @@ JNI_FN_T(jlong, nativeAnimStartSpring)(JNIEnv *e, jclass c, jlong h, jint nid, j
 static jint jni_anim_simple(jlong h, int op, jlong ah, jdouble nt) {
   int idx = claim_index(h); if (idx < 0) return 0;
   AmAnimEngine *eng = g_slots[idx].anim;
-  jint r = !eng ? 0 : (op == 0 ? (am_anim_spring_retarget(eng, jni_unpack_anim(ah), nt) ? 1 : 0)
-                      : (op == 1 ? (am_anim_cancel(eng, jni_unpack_anim(ah)) ? 1 : 0) : (jint)am_anim_active_count(eng)));
+  jint r = !eng ? 0 : (op == 0 ? (jint)am_anim_s_spring_retarget(eng, sizeof(*eng), jni_unpack_anim(ah), nt)
+                      : (op == 1 ? (jint)am_anim_s_cancel(eng, sizeof(*eng), jni_unpack_anim(ah))
+                                 : (jint)am_anim_s_active_count(eng, sizeof(*eng))));
   slot_release(idx); return r;
 }
 JNI_FN_T(jboolean, nativeAnimRetargetSpring)(JNIEnv *e, jclass c, jlong h, jlong ah, jdouble nt) { (void)e; (void)c; return jni_anim_simple(h, 0, ah, nt) ? JNI_TRUE : JNI_FALSE; }
@@ -49,7 +50,7 @@ JNI_FN(nativeAnimTick)(JNIEnv *env, jclass c, jlong h, jint dt, jintArray out_r)
   int64_t cap = am_jni_s_anim_op(3, dt, al, 0);
   if (cap > 0) {
     AmAnimOut outs[AM_ANIM_MAX_SLOTS]; jint pk[AM_ANIM_MAX_SLOTS * 4];
-    uint32_t n = am_anim_tick(g_slots[idx].anim, (uint32_t)dt, outs, (uint32_t)cap);
+    int64_t n = am_anim_s_tick(g_slots[idx].anim, sizeof(AmAnimEngine), dt, outs, cap * (int64_t)sizeof(outs[0]));
     int64_t ni = n ? am_jni_s_pack_v2((uint8_t *)pk, (int64_t)sizeof(pk), (const uint8_t *)outs, (int64_t)sizeof(outs), n) : 0;
     if (ni > 0) { (*env)->SetIntArrayRegion(env, out_r, 0, (jsize)ni, pk); if (!jni_pending(env)) w = (jint)n; }
   }

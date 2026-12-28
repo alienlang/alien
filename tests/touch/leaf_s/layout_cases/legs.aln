@@ -29,7 +29,7 @@
 
   ;; The rest of the C core, whose sources the tree cases link unchanged.
   (def- core-srcs () -> (list str)
-    (list "tests/touch/touch_test_abi.c" "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
+    (list "tests/touch/touch_test_abi.c" "ext/touch/core/am_ambp_stream.c"
           "ext/touch/core/am_codec.c" "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
           "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
 
@@ -65,7 +65,7 @@
            (core (cat od "/core.o")) (src "ext/touch/core/am_layout.c")
            (args (list cc "-std=c11" "-O2" "-Iext/touch/core" "-pthread"))
            (leaves (core-leaves
-                     (list "ext/touch/core/am_anim_leaf_s.aln" "ext/touch/core/am_codec_leaf_s.als"
+                     (list "ext/touch/core/am_anim_abi.als" "ext/touch/core/am_codec_leaf_s.als"
                            "ext/touch/core/am_reconcile_leaf_s.aln" "ext/touch/core/am_reload_leaf_s.als"
                            "ext/touch/core/am_vm_leaf_s.aln" "lib/touch/am_core_leaf_s.aln"
                            "lib/touch/am_core_aot_leaf_s.aln" "lib/touch/am_core_reload_leaf_s.aln") target od)))

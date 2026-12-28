@@ -367,7 +367,7 @@
         (need (not (and matches (= i caller))) "indirect recursion is not bounded")
         (indirect-edges caller sig types ft (cdr table) (if matches (put edges i t) edges))))))
 
-;; Skip local declarations (i32/i64 plus f32/f64 for freestanding am_anim).
+;; Skip local declarations (i32/i64 plus f32/f64 for am_anim_abi.als).
 (def- skip-locals ((b str) (p i64) (n i64)) -> i64
   (if (= n 0) p
     (let* ((count (leb b p)) (ty (at count 1)))
@@ -704,9 +704,9 @@
 
 ;; Link the verifier only into the VM. The standalone AOT core has no bytecode loader.
 (def- vm-leaves ((alien str) (core str) (tmp str)) -> (list str) !exec
-  (let ((anim (cat tmp "/am_anim_leaf_s.o")) (vm (cat tmp "/am_vm_leaf_s.o")))
-    (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-O2"
-                   "--file" (cat core "/am_anim_leaf_s.aln") "--out-obj" anim))
+  (let ((anim (cat tmp "/am_anim_abi.o")) (vm (cat tmp "/am_vm_leaf_s.o")))
+    (command (list alien "--alien-s" "--hidden" "--allow-fp-simd" "--target" "wasm32-none" "-Os" "--verify-ir"
+                   "--file" (cat core "/am_anim_abi.als") "--out-obj" anim))
     (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir"
                    "--file" (cat core "/am_vm_leaf_s.aln") "--out-obj" vm))
     (list anim vm)))
@@ -748,7 +748,7 @@
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
          (core-eng (if dev (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c" "am_reload.c")
                      (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c")))
-         (aux-eng (list "am_ambp_stream.c" "am_anim.c"))
+         (aux-eng (list "am_ambp_stream.c"))
          (core-src (prefix-names (cat core "/") core-eng))
          (aux-src (cons (cat web "/am_wasm_exports.c") (prefix-names (cat core "/") aux-eng)))
          (base-flags (append (list cc "--target=wasm32" "-std=c11" "-ffreestanding" "-fno-builtin"
@@ -761,15 +761,13 @@
          (file (if dev "alien_touch_vm_dev.wasm" "alien_touch_vm.wasm"))
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
-    ;; Data starts 80 bytes above the stack: the witnesses include the address of a constant table, and that is how much
-    ;; the decay animation's tables, which this bridge leaves out, took up in front of it.
     (let ((objects (append (web-leaves alien web tmp) (compile-files aux-src aux-flags tmp nil)
                            (vm-leaves alien core tmp) (core-leaves alien core tmp)
                            (compile-files core-src core-flags tmp nil)
                            (if dev (reload-leaves alien core tmp) nil))))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                             "--strip-debug" "--compress-relocations" "--merge-data-segments"
-                            "--lto-O3" "--global-base=262224" "-o" wasm) objects)))
+                            "--lto-O3" "-o" wasm) objects)))
   (check-bound-sources core (bound-sources))
   (let* ((audited (read-file wasm))
          (stack (audit audited dev))

@@ -99,7 +99,7 @@ until a real embedder needs half of it.
 The reconciler, runtime and leaves stay as they are. Gating the Objective-C host
 still reclaims C, because a helper whose only caller disappears becomes dead.
 Physics is the clearest case, since removing the display-link methods takes
-`am_anim.c` and the animation leaf with them. The leaves are otherwise mixed
+the animation engine with them. The leaves are otherwise mixed
 bags, and the UIKit leaf gave up only 1,792 B in the PulseFeed build.
 
 ## 3. The features
@@ -194,8 +194,8 @@ All three off together saved 7,616 B of code and 2,809 B of metadata.
 
 **`physics`, 8,448 B and 2,969 B.** `recordSlot`, the display-link methods,
 `onTick:`, the spring and hero entry points, `CADisplayLink`, the engine and its
-slots. Most of the code isn't in the host: `am_anim.c` contributes 5,208 B and the
-animation leaf 988 B, and both die with the methods. Property animation uses
+slots. Most of the code isn't in the host: the engine, measured before its C moved
+to `am_anim_abi.als`, contributes 6,196 B and dies with the methods. Property animation uses
 UIKit's own animator, so nothing else calls the solver.
 
 **`host-primitives`, 4,704 B and 1,141 B.** `applyAmbsChunk:`, the three

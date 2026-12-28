@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; ext/touch/ios/build_leaf_xcframework.aln -- Builds 2-slice Apple AlienTouchIosLeafS.xcframework.
 ;;; Targets: aarch64-apple-ios and aarch64-apple-ios-sim (both with --alien-s --hidden -O2 --verify-ir; only the
-;;; FP am_uikit_leaf_s.aln adds --allow-fp-simd, the integer-only leaves stay GPR-only).
+;;; FP am_uikit_leaf_s.aln and am_anim_abi.als add --allow-fp-simd, the integer-only leaves stay GPR-only).
 ;;; AlienTouchIosLeafS bundles the reconciler, UIKit projection and registry, and native-service leaves.
 ;;; Its single staged header is standalone, with no core header dependency.
 ;;; AlienTouchCoreLeafS also defines the C APIs of am_primitives.h (am_prim_*) and am_layout_v2.h (am_varlist_*).
@@ -22,9 +22,9 @@
 (def- has-tool? ((name str)) -> bool (!exec !fs-ro)
   (not (null (sh/which name))))
 
-;; `--allow-fp-simd` for the FP am_uikit_leaf_s.aln only; integer-only leaves keep the default GPR-only check.
+;; `--allow-fp-simd` for the two FP modules only; integer-only leaves keep the default GPR-only check.
 (def- fp-flags ((src str)) -> (list str)
-  (if (s/ends-with src "am_uikit_leaf_s.aln") (list "--allow-fp-simd") nil))
+  (if (or (s/ends-with src "am_uikit_leaf_s.aln") (s/ends-with src "am_anim_abi.als")) (list "--allow-fp-simd") nil))
 
 ;; Compile each Typed Alien-S leaf in `xs` to `<sdir>/<stem>_<idx>.o`; returns reversed objects or nil on failure.
 (def- compile-slice-objs ((alien-bin str) (xs (list str)) (sdir str) (stem str) (target str) (slice-name str)
@@ -57,12 +57,13 @@
           (progn (print-err (cat "build_leaf_xcframework: libtool failed for " stem " " slice-name ":\n" (at r2 2)))
                  1))))))
 
-;; Concatenate `--emit-header` output for each module in `xs` onto `body`; returns nil on the first failure.
+;; Concatenate generated prototypes, except the animation ABI whose typed host header is am_anim.h.
 (def- collect-emitted-hdrs ((alien-bin str) (xs (list str)) (tmp-dir str) (idx i64) (body str)) -> (? str)
   (!exec !fs-ro !io)
-  (if (null xs)
-    body
-    (let* ((src (car xs))
+  (cond
+    ((null xs) body)
+    ((s/ends-with (car xs) "/am_anim_abi.als") (collect-emitted-hdrs alien-bin (cdr xs) tmp-dir idx body))
+    (t (let* ((src (car xs))
            (o (cat tmp-dir "/hdr_probe_" (str idx) ".o"))
            (h (cat tmp-dir "/hdr_probe_" (str idx) ".h"))
            (r (sh/exec-cmd (append (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios")
@@ -71,7 +72,7 @@
                            "")))
       (if (= (at r 0) 0)
         (collect-emitted-hdrs alien-bin (cdr xs) tmp-dir (fx+ idx 1) (cat body (read-file h) "\n"))
-        (progn (print-err (cat "build_leaf_xcframework: --emit-header failed for " src ":\n" (at r 2))) nil)))))
+        (progn (print-err (cat "build_leaf_xcframework: --emit-header failed for " src ":\n" (at r 2))) nil))))))
 
 ;; Emit a self-contained <stdint.h>-only header from one or more Typed Alien-S modules into `hdr-path`.
 (def- emit-self-contained-hdr ((alien-bin str) (srcs (list str)) (hdr-path str) (tmp-dir str)) -> i64
@@ -105,11 +106,24 @@
                 (progn (print (cat "[OK] created " xcf)) 0)
                 (progn (print-err (cat "build_leaf_xcframework: xcodebuild failed:\n" (at r 2))) 1)))))))))
 
-;; Entrypoint: check macOS/Xcode availability, build ios + ios-sim slices, and package XCFrameworks.
-(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io)
-  (let* ((host-os (cmd-out (list "uname" "-s")))
+;; The objects in AlienTouchCoreLeafS; both packaging and the standalone header test use this list.
+(def- core-sources () -> (list str)
+  (list "lib/touch/am_core_leaf_s.aln" "lib/touch/am_core_aot_leaf_s.aln"
+        "lib/touch/am_core_reload_leaf_s.aln" "ext/touch/core/am_reload_leaf_s.als"
+        "ext/touch/core/am_anim_abi.als" "ext/touch/core/am_layout_leaf_s.aln"
+        "ext/touch/core/am_reconcile_leaf_s.aln" "ext/touch/core/am_vm_leaf_s.aln" "ext/touch/core/am_codec_leaf_s.als"))
+
+;; Packaging requires Xcode; --headers-only OUTPUT uses the same generator on any host.
+(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((args (cdr (sys-argv)))
+         (host-os (cmd-out (list "uname" "-s")))
          (alien-bin (if (sh/file-p "build/alien") "build/alien" (or (sh/which "alien") ""))))
     (cond
+      ((and (= (len args) 2) (equal (car args) "--headers-only"))
+       (if (equal alien-bin "") (progn (print-err "[FAIL] build_leaf_xcframework: build/alien not found") 1)
+         (sh/with-temp-dir "touch-xcf-headers"
+           (lambda ((tmp str)) -> i64 (emit-self-contained-hdr alien-bin (core-sources) (cadr args) tmp)))))
+      ((not (null args)) (progn (print-err "usage: build_leaf_xcframework.aln [--headers-only OUTPUT]") 2))
       ((not (equal host-os "Darwin"))
        (print (cat "[SKIP] build_leaf_xcframework: macOS host required (detected " host-os ")"))
        0)
@@ -126,11 +140,4 @@
                               "ext/touch/ios/am_ios_leaf_s.h" "am_ios_leaf_s" "AlienTouchIosLeafS")))
          (if (not (fx= rc1 0))
            rc1
-           (build-xcf alien-bin out-dir
-                      (list "lib/touch/am_core_leaf_s.aln" "lib/touch/am_core_aot_leaf_s.aln"
-                            "lib/touch/am_core_reload_leaf_s.aln" "ext/touch/core/am_reload_leaf_s.als"
-                            "ext/touch/core/am_anim_leaf_s.aln" "ext/touch/core/am_layout_leaf_s.aln"
-                            "ext/touch/core/am_reconcile_leaf_s.aln"
-                            "ext/touch/core/am_vm_leaf_s.aln"
-                            "ext/touch/core/am_codec_leaf_s.als")
-                      "" "am_core_leaf_s" "AlienTouchCoreLeafS")))))))
+           (build-xcf alien-bin out-dir (core-sources) "" "am_core_leaf_s" "AlienTouchCoreLeafS")))))))

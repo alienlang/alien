@@ -1,5 +1,5 @@
 ;;; lib/touch/anim.aln -- Pure-Alien Mirror of the 120 Hz Interruptible Physics
-;;; & Gesture-Driven Animation Engine (ext/touch/core/am_anim.{h,c}).
+;;; & Gesture-Driven Animation Engine (ext/touch/core/am_anim_abi.als).
 ;;;
 ;;; Provides analytical damped harmonic oscillators (under-damped, critically
 ;;; damped, over-damped), mid-flight velocity-preserving retargeting,
@@ -283,7 +283,7 @@
           ((f64> pos hi) (f64+ hi (rubber-band (f64- pos hi) dim coeff)))
           (t pos)))))
 
-  ;; Bounce-back spring configuration matching ext/touch/core/am_anim.c.
+  ;; Bounce-back spring configuration matching ext/touch/core/am_anim_abi.als.
   (def- bounce-spring-cfg ((vel-eps f64)) -> SpringConfig
     (make-springconfig 220.0 28.0 1.0 (DEFAULT-POS-EPS) vel-eps))
 
@@ -297,7 +297,7 @@
            (disp (if done bound (decay-display np cfg))))
       (make-decaystate np nv bound t done disp)))
 
-  ;; Validate decay configuration parameters matching ext/touch/core/am_anim.c.
+  ;; Validate decay configuration parameters matching ext/touch/core/am_anim_abi.als.
   (def- decay-cfg-valid? ((cfg DecayConfig)) -> bool
     (let ((d (decayconfig-decel-per-ms cfg))
           (ve (decayconfig-vel-eps cfg))

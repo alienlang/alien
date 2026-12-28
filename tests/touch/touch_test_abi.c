@@ -7,12 +7,11 @@
 #endif
 #include <stddef.h>
 #include <stdint.h>
+#ifndef AM_TEST_ONLY_ANIM
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
-#ifdef AM_TEST_WITH_ANIM
-#include "am_anim.h"
 #endif
 
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
@@ -449,44 +448,44 @@ AmTFn am_t_fn(const char *name) {
 #endif /* AM_TEST_ONLY_PHASE0 */
 
 #ifdef AM_TEST_WITH_ANIM
-S(AmHeroRect, 24) S(AmAnimEngine, 7192) S(AmAnimHandle, 4) M(AmAnimHandle, slot, 0, u16) M(AmAnimHandle, generation, 2, u16)
-FN(am_anim_is_active, bool, const AmAnimEngine *, AmAnimHandle) FN(am_anim_cancel, bool, AmAnimEngine *, AmAnimHandle)
-FN(am_anim_spring_retarget, bool, AmAnimEngine *, AmAnimHandle, double)
-FN(am_anim_get_state, bool, const AmAnimEngine *, AmAnimHandle, double *, double *)
-FN(am_anim_hero_get_rect, bool, const AmAnimEngine *, AmAnimHandle, AmHeroRect *)
+#include "am_anim.h"
+#if !defined(AM_TEST_ABI_FACTS) && __STDC_HOSTED__
+#include <fenv.h>
+i32 am_t_anim_fe_overflow(void) { return FE_OVERFLOW; }
+double am_t_anim_overflow_probe(volatile double v) { return v * 256.0; }
+#endif
+#ifdef __wasm32__
+S(AmAnimHandle, 8)
+#else
+S(AmAnimHandle, 4) M(AmAnimHandle, slot, 0, u16) M(AmAnimHandle, generation, 2, u16)
+#endif
+S(AmAnimEngine, 7192) M(AmAnimEngine, active_mask, 0, u64) M(AmAnimEngine, total_ticks, 8, u64)
+M(AmAnimEngine, next_gen, 16, u32) M(AmAnimEngine, active_count, 20, u32) M(AmAnimEngine, slots[0][0], 24, u64)
+M(AmAnimEngine, slots[1][0], 136, u64) M(AmAnimEngine, slots[63][13], 7184, u64)
+S(AmHeroRect, 24) M(AmHeroRect, x, 0, float) M(AmHeroRect, y, 4, float) M(AmHeroRect, w, 8, float)
+M(AmHeroRect, h, 12, float) M(AmHeroRect, radius, 16, float) M(AmHeroRect, opacity, 20, float)
 S(AmSpringConfig, 40) M(AmSpringConfig, stiffness, 0, double) M(AmSpringConfig, damping, 8, double)
 M(AmSpringConfig, mass, 16, double) M(AmSpringConfig, pos_eps, 24, double) M(AmSpringConfig, vel_eps, 32, double)
 S(AmDecayConfig, 56) M(AmDecayConfig, decel_per_ms, 0, double) M(AmDecayConfig, vel_eps, 8, double)
 M(AmDecayConfig, min_bound, 16, double) M(AmDecayConfig, max_bound, 24, double)
 M(AmDecayConfig, rubber_dim, 32, double) M(AmDecayConfig, rubber_coeff, 40, double)
 M(AmDecayConfig, has_bounds, 48, bool) M(AmDecayConfig, bounce_back, 49, bool)
-S(AmAnimOut, 12) M(AmAnimOut, settled, 6, u8)
-M(AmAnimOut, value, 8, i32) FN(am_anim_init, void, AmAnimEngine *)
-FN(am_anim_active_count, u32, const AmAnimEngine *) FN(am_anim_tick, u32, AmAnimEngine *, u32, AmAnimOut *, u32)
+S(AmAnimOut, 12) M(AmAnimOut, node_id, 0, u32) M(AmAnimOut, prop_kind, 4, u8) M(AmAnimOut, value_format, 5, u8)
+M(AmAnimOut, settled, 6, u8) M(AmAnimOut, slot_index, 7, u8) M(AmAnimOut, value, 8, i32) FN(am_anim_s_init, i64, AmAnimEngine *, i64)
+FN(am_anim_s_active_count, i64, const AmAnimEngine *, i64) FN(am_anim_s_is_active, i64, const AmAnimEngine *, i64, AmAnimHandle)
+FN(am_anim_s_cancel, i64, AmAnimEngine *, i64, AmAnimHandle)
+FN(am_anim_s_get_state, i64, const AmAnimEngine *, i64, AmAnimHandle, double *, double *)
+FN(am_anim_s_spring_preset, i64, i64, AmSpringConfig *, i64) FN(am_anim_s_decay_default, i64, double, AmDecayConfig *, i64)
 FN(am_anim_rubber_band, double, double, double, double) FN(am_anim_project_resting, double, double, double, double)
-FN(am_anim_pick_detent, u32, double, double, double, const double *, u32)
-FN(am_anim_to_fixed, i32, double, AmAnimValueFormat) S(AmAnimValueFormat, 4)
-void am_t_anim_spring_preset(int32_t preset, AmSpringConfig *out) { *out = am_anim_spring_preset((AmSpringPreset)preset); }
-void am_t_anim_decay_default(double d, AmDecayConfig *out) { *out = am_anim_decay_default(d); }
-void am_t_anim_hero_eval(const AmHeroRect *a, const AmHeroRect *b, double p, AmHeroRect *out) { *out = am_anim_hero_eval(a, b, p); }
-AmAnimHandle am_t_anim_spring_start(AmAnimEngine *e, uint32_t nid, uint8_t pk, uint8_t fmt, double pos, double vel, double tgt, const AmSpringConfig *cfg) {
-    return am_anim_spring_start(e, nid, pk, fmt, pos, vel, tgt, *cfg);
-}
-AmAnimHandle am_t_anim_decay_start(AmAnimEngine *e, uint32_t nid, uint8_t pk, uint8_t fmt, double pos, double vel, const AmDecayConfig *cfg) {
-    return am_anim_decay_start(e, nid, pk, fmt, pos, vel, *cfg);
-}
-AmAnimHandle am_t_anim_snap_detent(AmAnimEngine *e, uint32_t nid, uint8_t pk, uint8_t fmt, double pos, double vel, double dec, const double *d, uint32_t dc, const AmSpringConfig *cfg, uint32_t *oidx) {
-    return am_anim_snap_detent(e, nid, pk, fmt, pos, vel, dec, d, dc, *cfg, oidx);
-}
-AmAnimHandle am_t_anim_hero_start(AmAnimEngine *e, uint32_t nid, const AmHeroRect *fr, const AmHeroRect *to, double ip, double iv, double tp, const AmSpringConfig *cfg) {
-    return am_anim_hero_start(e, nid, *fr, *to, ip, iv, tp, *cfg);
-}
-FN(am_t_anim_decay_default, void, double, AmDecayConfig *)
-FN(am_t_anim_hero_eval, void, const AmHeroRect *, const AmHeroRect *, double, AmHeroRect *)
-FN(am_t_anim_spring_start, AmAnimHandle, AmAnimEngine *, u32, u8, u8, double, double, double, const AmSpringConfig *)
-FN(am_t_anim_decay_start, AmAnimHandle, AmAnimEngine *, u32, u8, u8, double, double, const AmDecayConfig *)
-FN(am_t_anim_snap_detent, AmAnimHandle, AmAnimEngine *, u32, u8, u8, double, double, double, const double *, u32, const AmSpringConfig *, u32 *)
-FN(am_t_anim_hero_start, AmAnimHandle, AmAnimEngine *, u32, const AmHeroRect *, const AmHeroRect *, double, double, double, const AmSpringConfig *)
+FN(am_anim_s_pick_detent, i64, double, double, double, const double *, i64) FN(am_anim_s_to_fixed, i64, double, i64)
+FN(am_anim_s_hero_eval, i64, const AmHeroRect *, i64, const AmHeroRect *, i64, double, AmHeroRect *, i64)
+FN(am_anim_s_spring_start, AmAnimHandle, AmAnimEngine *, i64, i64, i64, i64, double, double, double, const AmSpringConfig *, i64)
+FN(am_anim_s_spring_retarget, i64, AmAnimEngine *, i64, AmAnimHandle, double)
+FN(am_anim_s_decay_start, AmAnimHandle, AmAnimEngine *, i64, i64, i64, i64, double, double, const AmDecayConfig *, i64)
+FN(am_anim_s_snap_detent, AmAnimHandle, AmAnimEngine *, i64, i64, i64, i64, double, double, double, const double *, i64, const AmSpringConfig *, i64, u32 *)
+FN(am_anim_s_hero_start, AmAnimHandle, AmAnimEngine *, i64, i64, const AmHeroRect *, i64, const AmHeroRect *, i64, double, double, double, const AmSpringConfig *, i64)
+FN(am_anim_s_hero_get_rect, i64, const AmAnimEngine *, i64, AmAnimHandle, AmHeroRect *, i64)
+FN(am_anim_s_tick, i64, AmAnimEngine *, i64, i64, AmAnimOut *, i64) FN(am_anim_s_tick_spring, i64, AmAnimEngine *, i64, i64, AmAnimOut *, i64)
 #endif
 
 #ifdef AM_TEST_WITH_POSIX

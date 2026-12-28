@@ -720,7 +720,7 @@
            ((= id 10) (bit-or (shl 6 6) (bit-or 2048 (bit-or 4096 16384))))
            (t (bit-or (shl 6 6) 4096))))))))
 
-;; am_anim_tick output plan. rec = AmAnimOut as u32[3] {node_id, kind | fmt << 8 | settled << 16 | slot << 24,
+;; am_anim_s_tick output plan. rec = AmAnimOut as u32[3] {node_id, kind | fmt << 8 | settled << 16 | slot << 24,
 ;; value}; hs = AmAnimHandle[64] as u16[128] {u16 slot, u16 gen}; st[2] = {hero slot mask, out: pre-settle handle};
 ;; xf[4] = {scale Q8, tx Q4, ty Q4, rot Q4} (AM_PROP_SCALE_Q8 .. AM_PROP_ROTATE_Q4 of am_uikit_s_prop_state). A settled
 ;; slot < 64 retires (handle {0xFFFF, 0}, hero bit cleared). Returns 1 alpha clamp(v / 256, 0, 1) or 2 corner radius

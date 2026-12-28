@@ -28,7 +28,10 @@ set(ALIEN_TOUCH_SDK_LEAF_HDR "" CACHE FILEPATH "Optional prebuilt am_sdk_leaf_s.
 set(ALIEN_TOUCH_SDK_JNI_C "" CACHE FILEPATH "Optional pre-generated am_sdk_jni.c")
 set(ALIEN_TOUCH_CORE_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_core_leaf_s.o")
 set(ALIEN_TOUCH_CORE_AOT_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_core_aot_leaf_s.o")
-set(ALIEN_TOUCH_ANIM_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_anim_leaf_s.o (am_anim.c slot pool)")
+if(DEFINED ALIEN_TOUCH_ANIM_LEAF_OBJ AND NOT "${ALIEN_TOUCH_ANIM_LEAF_OBJ}" STREQUAL "")
+    message(FATAL_ERROR "ALIEN_TOUCH_ANIM_LEAF_OBJ is retired; rebuild am_anim_abi.o and set ALIEN_TOUCH_ANIM_ABI_OBJ.")
+endif()
+set(ALIEN_TOUCH_ANIM_ABI_OBJ "" CACHE FILEPATH "Optional prebuilt am_anim_abi.o (animation engine)")
 set(ALIEN_TOUCH_LAYOUT_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_layout_leaf_s.o")
 set(ALIEN_TOUCH_CODEC_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_codec_leaf_s.o (AMEV admission)")
 set(ALIEN_TOUCH_RECONCILE_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_reconcile_leaf_s.o")
@@ -53,7 +56,7 @@ set(AM_LEAF_TGTS "")
 set(AM_NEED_BUILD OFF)
 if("${ALIEN_TOUCH_JNI_LEAF_OBJ}" STREQUAL "" OR "${ALIEN_TOUCH_SDK_LEAF_OBJ}" STREQUAL "" OR
    "${ALIEN_TOUCH_CORE_LEAF_OBJ}" STREQUAL "" OR "${ALIEN_TOUCH_HOST_LEAF_OBJ}" STREQUAL "" OR
-   "${ALIEN_TOUCH_ANIM_LEAF_OBJ}" STREQUAL "" OR "${ALIEN_TOUCH_LAYOUT_LEAF_OBJ}" STREQUAL "" OR
+   "${ALIEN_TOUCH_ANIM_ABI_OBJ}" STREQUAL "" OR "${ALIEN_TOUCH_LAYOUT_LEAF_OBJ}" STREQUAL "" OR
    "${ALIEN_TOUCH_CODEC_LEAF_OBJ}" STREQUAL "" OR
    "${ALIEN_TOUCH_RECONCILE_LEAF_OBJ}" STREQUAL "" OR
    "${ALIEN_TOUCH_CORE_AOT_LEAF_OBJ}" STREQUAL "" OR
@@ -113,13 +116,18 @@ function(am_configure_leaf prebuilt stem)
             if(ARGC GREATER 2)
                 set(_src "${ARGV2}/${stem}.aln")
             endif()
-            if("${stem}" STREQUAL "am_reload_leaf_s" OR "${stem}" STREQUAL "am_codec_leaf_s")
+            set(_fp "")
+            if("${stem}" STREQUAL "am_reload_leaf_s" OR "${stem}" STREQUAL "am_codec_leaf_s" OR
+               "${stem}" STREQUAL "am_anim_abi")
                 set(_src "${ARGV2}/${stem}.als")
+            endif()
+            if("${stem}" STREQUAL "am_anim_abi")
+                set(_fp --allow-fp-simd)
             endif()
             set(_obj "${CMAKE_CURRENT_BINARY_DIR}/${stem}.o")
             add_custom_command(
                 OUTPUT "${_obj}"
-                COMMAND "${ALIEN_COMPILER}" --alien-s --hidden --target "${AM_JNI_LEAF_TARGET}" -O2 --verify-ir
+                COMMAND "${ALIEN_COMPILER}" --alien-s --hidden ${_fp} --target "${AM_JNI_LEAF_TARGET}" -O2 --verify-ir
                         ${AM_JNI_LEAF_EXTRA_FLAGS} --file "${_src}" --out-obj "${_obj}"
                 DEPENDS "${_src}" "${ALIEN_COMPILER}"
                 COMMENT "Compiling Typed Alien-S ${stem} (${AM_JNI_LEAF_TARGET})"
@@ -201,7 +209,7 @@ am_configure_leaf("${ALIEN_TOUCH_JNI_LEAF_OBJ}" am_jni_leaf_s)
 am_configure_leaf("${ALIEN_TOUCH_SDK_LEAF_OBJ}" am_sdk_leaf_s)
 am_configure_leaf("${ALIEN_TOUCH_CORE_LEAF_OBJ}" am_core_leaf_s)
 am_configure_leaf("${ALIEN_TOUCH_CORE_AOT_LEAF_OBJ}" am_core_aot_leaf_s)
-am_configure_leaf("${ALIEN_TOUCH_ANIM_LEAF_OBJ}" am_anim_leaf_s "${AM_ROOT}/core")
+am_configure_leaf("${ALIEN_TOUCH_ANIM_ABI_OBJ}" am_anim_abi "${AM_ROOT}/core")
 am_configure_leaf("${ALIEN_TOUCH_LAYOUT_LEAF_OBJ}" am_layout_leaf_s "${AM_ROOT}/core")
 am_configure_leaf("${ALIEN_TOUCH_CODEC_LEAF_OBJ}" am_codec_leaf_s "${AM_ROOT}/core")
 am_configure_leaf("${ALIEN_TOUCH_RECONCILE_LEAF_OBJ}" am_reconcile_leaf_s "${AM_ROOT}/core")
@@ -219,7 +227,6 @@ set(AM_SOURCES
     "${AM_HOST_LEAF_JNI_C}"
     "${AM_SDK_JNI_C}"
     "${AM_ROOT}/core/am_ambp_stream.c"
-    "${AM_ROOT}/core/am_anim.c"
     "${AM_ROOT}/core/am_codec.c"
     "${AM_ROOT}/core/am_layout.c"
     "${AM_ROOT}/core/am_reconcile.c"
@@ -271,6 +278,9 @@ target_compile_options(alien_touch_jni PRIVATE
 )
 # Size builds need this to drop the spare weak helper copies.
 target_link_options(alien_touch_jni PRIVATE "-Wl,--gc-sections")
+if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(alien_touch_jni PRIVATE "-Wl,--no-undefined")
+endif()
 
 if(ANDROID AND AM_ANDROID_ABI STREQUAL "arm64-v8a")
     # The JNI class cache and the runtime busy flag must not import __aarch64_cas* helpers.

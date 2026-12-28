@@ -3,8 +3,8 @@
   (import sh :as sh)
   (import str :as s)
   (import san_probe :as sp)
-  (export core-srcs jni-core-srcs java-srcs run valgrind audit-no-reload audit-object cross-loop find-clang ios-asan
-          layout-leaf-build core-leaf-objs anim-leaf-obj core-link core-rel-link release-srcs aot-only-srcs
+  (export core-srcs java-srcs run valgrind audit-no-reload audit-object cross-loop find-clang ios-asan
+          layout-leaf-build core-leaf-objs anim-obj core-link core-rel-link release-srcs aot-only-srcs
           jni-core-link jni-core-rel-link ios-adapter find-java-bin parent-dir c11-warning-gate ubsan-valgrind
           build-aln-obj find-clang-tool dbm-host-alien-target)
 
@@ -17,11 +17,6 @@
           "ext/touch/core/am_reload.c"
           "ext/touch/core/am_runtime.c"
           "ext/touch/core/am_vm.c"))
-
-  ;; Match Android CMakeLists.txt by linking freestanding am_anim into the JNI DSO.
-  (def jni-core-srcs () -> (list str)
-    (append (core-srcs)
-      (list "ext/touch/core/am_anim.c")))
 
   ;; Return the Java host sources in deterministic compiler order.
   (def java-srcs () -> (list str)
@@ -186,14 +181,14 @@
                 "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta)))
       (list auth delta)))
 
-  ;; Compile ext/touch/core/am_anim_leaf_s.aln (am_anim.c slot-pool leaves) once per scratch dir for the host.
-  (def anim-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
-    (let ((o (cat dir "/am_anim_leaf_s.o")))
+  ;; Compile the animation engine once per scratch dir for the host.
+  (def anim-obj ((dir str)) -> str (!io !exec !fs-ro)
+    (let ((o (cat dir "/am_anim_abi.o")))
       (if (sh/file-p o) o
         (progn
-          (run "Compile anim Typed Alien-S leaf"
-            (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
-                  "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" o))
+          (run "Compile animation engine"
+            (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
+                  "--file" "ext/touch/core/am_anim_abi.als" "--out-obj" o))
           o))))
 
   ;; Compile ext/touch/core/am_vm_leaf_s.aln (am_vm.c AMBC verifier leaves) once per scratch dir for the host.
@@ -230,12 +225,12 @@
 
   ;; Android JNI C11 core sources plus dev host Typed Alien-S core and VM leaf objects.
   (def jni-core-link ((dir str)) -> (list str) (!io !exec !fs-ro)
-    (append (jni-core-srcs) (list (vm-leaf-obj dir) (anim-leaf-obj dir))
+    (append (core-srcs) (list (vm-leaf-obj dir) (anim-obj dir))
             (core-reload-leaf-objs dir) (core-leaf-objs dir)))
 
   ;; Android JNI C11 core sources plus release-only Typed Alien-S leaf objects (omits reload leaf).
   (def jni-core-rel-link ((dir str)) -> (list str) (!io !exec !fs-ro)
-    (append (jni-core-srcs) (cons (vm-leaf-obj dir) (cons (anim-leaf-obj dir) (core-leaf-objs dir)))))
+    (append (core-srcs) (cons (vm-leaf-obj dir) (cons (anim-obj dir) (core-leaf-objs dir)))))
 
   ;; Compile lib/touch/am_ios_leaf_s.aln once per scratch dir for host target and return its .o path.
   (def- ios-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
@@ -311,8 +306,7 @@
   ;; core, iOS and Android source plus the N-API benchmark addon (the JNI bridge
   ;; through its compile-only shim so no JDK is needed).
   (def- warning-units () -> (list (list str))
-    (list (list "ext/touch/core/am_anim.c")
-          (list "ext/touch/core/am_ambp_stream.c")
+    (list (list "ext/touch/core/am_ambp_stream.c")
           (list "ext/touch/core/am_codec.c")
           (list "ext/touch/core/am_layout.c")
           (list "ext/touch/core/am_reconcile.c")
@@ -375,7 +369,7 @@
   ;; Compile one Pure-Alien FFI test module to a host-target relocatable object.
   (def build-aln-obj ((label str) (src str) (caps str) (obj str)) -> i64 (!io !exec)
     (run (cat label " Alien .o compile")
-      (list "build/alien" "--target" (dbm-host-alien-target) "--strict-types"
+      (list "build/alien" "--target" (dbm-host-alien-target) "--lib-dir" "lib" "--strict-types"
             "--caps" caps "-O2" "--file" src "--out-obj" obj)))
 
   ;; Resolve a Clang-bundled linker tool name via --print-prog-name plus PATH lookup.

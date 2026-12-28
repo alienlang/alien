@@ -474,7 +474,7 @@ static int ui_reset(void *c) {
   v.suppressCallbacks = YES;
   v.suppressAnimations = YES;
   [v stopAnimDisplayLink];
-  am_anim_init(&v->_animEngine);
+  am_anim_s_init(&v->_animEngine, sizeof(v->_animEngine));
   (void)am_uikit_s_anim_slot((uint16_t *)(void *)v->_animSlotHandles, v->_animSt, NULL, 0); /* all invalid */
   AMUIKitNode *n;
   for (uint32_t i = 0; (n = node_map_next(&v->_nodes, &i));) detachNode(v, n);

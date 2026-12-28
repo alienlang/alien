@@ -13,11 +13,11 @@
     (if (null ps) nil (cons (sh/path-join root (car ps)) (join-paths root (cdr ps)))))
 
   ;; Compile core leaves once into `wd` for host target (dev reload leaf for non-release links, Android host leaf
-  ;; and its generated JNI wrapper C, which the link line compiles in place) plus the am_anim.c and am_layout.c leaves.
+  ;; and its generated JNI wrapper C, which the link line compiles in place) plus the animation engine and layout leaf.
   ;; Also builds `am_vm_leaf_s_host.o`, which only non-AOT-only links add (see `check-one-so`).
   (def- ensure-core-leaves ((root str) (wd str)) -> (list str) (!io !exec !fs-ro)
     (let ((co (sh/path-join wd "am_core_leaf_s_host.o"))
-          (no (sh/path-join wd "am_anim_leaf_s_host.o"))
+          (no (sh/path-join wd "am_anim_abi_host.o"))
           (yo (sh/path-join wd "am_layout_leaf_s_host.o"))
           (rec (sh/path-join wd "am_reconcile_leaf_s_host.o"))
           (codec (sh/path-join wd "am_codec_leaf_s_host.o"))
@@ -38,9 +38,9 @@
                                     "--file" (sh/path-join root "lib/touch/am_core_aot_leaf_s.aln") "--out-obj" ao) "")))
           (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] core AOT leaf build:\n" (at r 2))) nil)))
       (if (sh/file-p no) nil
-        (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                    "--file" (sh/path-join root "ext/touch/core/am_anim_leaf_s.aln") "--out-obj" no) "")))
-          (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] anim leaf build:\n" (at r 2))) nil)))
+        (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--allow-fp-simd" "--target" tgt "-O2" "--verify-ir"
+                                    "--file" (sh/path-join root "ext/touch/core/am_anim_abi.als") "--out-obj" no) "")))
+          (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] animation engine build:\n" (at r 2))) nil)))
       (if (sh/file-p rec) nil
         (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                     "--file" (sh/path-join root "ext/touch/core/am_reconcile_leaf_s.aln")
@@ -100,7 +100,7 @@
            (leaves (ensure-core-leaves root wd))
            (core-os (if rel (drop-suffix leaves "_reload_leaf_s_host.o") leaves))
            (vm-os (if aot nil (list (sh/path-join wd "am_vm_leaf_s_host.o"))))
-           (core (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
+           (core (list "ext/touch/core/am_ambp_stream.c"
                        "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
                        "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
                        "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))

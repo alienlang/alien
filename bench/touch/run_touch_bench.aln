@@ -2664,17 +2664,16 @@
   (let ((dir (cat out-dir "/anim-probe-src")))
     (sh/mkdir-p dir)
     (copy-renamed! dir "anim_bench"
-      (list (cons "clock_gettime" "anim_probe_clock") (cons "am_anim_tick" "anim_probe_tick")
+      (list (cons "clock_gettime" "anim_probe_clock") (cons "am_anim_s_tick" "anim_probe_tick")
             (cons "malloc" "anim_probe_malloc")))
     ;; The driver imports this module for its checks only, but both name the clock and must agree on its symbol.
     (copy-renamed! dir "engine_ffi" (list (cons "clock_gettime" "anim_probe_clock")))
     (copy-renamed! dir "engine_stats" nil)
     dir))
 
-;; Build the 120 Hz animation benchmark for real, over an engine under trapping UBSan and over anim_probe.aln, then
-;; check the exact probe reports, the real checksums, bad counts and every planted clock fault. The
-;; probe replaces the tick, the clock and malloc of the driver only, so the engine it
-;; reaches is the real one.
+;; Build the 120 Hz animation benchmark for real and over anim_probe.aln, then check the exact probe reports, the real
+;; checksums, bad counts and every planted clock fault. The probe replaces the tick, the clock and malloc of the driver
+;; only, so the engine it reaches is the real one.
 (def- sc-anim ((clang str) (out-dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((tgt (host-target))
          (alien (host-alien))
@@ -2687,18 +2686,14 @@
          (fake (cat out-dir "/anim-fake-clock.o"))
          (probe-o (cat out-dir "/anim-probe.o"))
          (real (cat out-dir "/bench-anim-120hz"))
-         (ubsan (cat out-dir "/bench-anim-ubsan"))
          (probe (cat out-dir "/bench-anim-probe"))
-         (engine (list "ext/touch/core/am_anim.c" leaf boundary))
+         (engine (list leaf boundary))
          (built (and (not (equal tgt ""))
-                     (sc-anim-build "am_anim leaf"
-                       (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                             "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" leaf))
+                     (sc-anim-build "am_anim engine"
+                       (list alien "--alien-s" "--hidden" "--allow-fp-simd" "--target" tgt "-O2" "--verify-ir"
+                             "--file" "ext/touch/core/am_anim_abi.als" "--out-obj" leaf))
                      (anim-driver? "bench/touch" tgt driver)
                      (sc-anim-build "bench-anim-120hz" (append c (append engine (list driver "-o" real))))
-                     (sc-anim-build "bench-anim-120hz under UBSan"
-                       (append c (append (list "-fsanitize=undefined" "-fsanitize-trap=undefined")
-                                         (append engine (list driver "-o" ubsan)))))
                      (sc-anim-build "engine_fake_clock.als"
                        (list alien "--alien-s" "--hidden" "--allow-static-mut" "--target" tgt "-O2" "--verify-ir"
                              "--file" "bench/touch/engine_fake_clock.als" "--out-obj" fake))
@@ -2716,8 +2711,7 @@
          (+ (+ (sc-anim-tie probe)
                (+ (sc-anim-limit real "1" "20000" "31611013690802593" "anim bench: 20000 sampled bursts")
                   (sc-anim-limit real "20000" "1" "1786760388360" "anim bench: 20000 warm-up bursts")))
-            (+ (+ (sc-anim-real real "anim bench: C driver checksums")
-               (sc-anim-real ubsan "anim bench under UBSan: C driver checksums"))
+            (+ (sc-anim-real real "anim bench: C driver checksums")
             (+ (+ (+ (sc-reject (list real "1") "usage: bench-anim-120hz")
                      (sc-reject (list real "1" "2" "3") "usage: bench-anim-120hz"))
                   (+ (sc-reject (list real "0" "3") "warmup-bursts must be 1..20000, got '0'")
