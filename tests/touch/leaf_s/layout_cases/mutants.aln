@@ -398,7 +398,14 @@
           (mu 15 "(put-u16! slab slot (bit-and (+ count 1) 0xffff))" "(put-u16! slab slot (bit-and count 0xffff))")
           (mu 15 "(if (= count 0) (call-leaf zero slab table 2048))" "(if (= count 1) (call-leaf zero slab table 2048))")
           (mu 15 "(call-leaf entry-same slab (+ (- (offsetof AmApp mreqs) 40) (* 40 n)) queue h k0 k1 from)" "0")
-          (mu 11 "(set! w (shl w (* 8 (- i n)))))\n        ;; 64" "(set! w (shr w (* 8 (- i n)))))\n        ;; 64")
+          (mu 11 "(set! w (shl w (* 8 (- i n)))))\n      ;; A round" "(set! w (shr w (* 8 (- i n)))))\n      ;; A round")
+          ;; Probes of the cache one slot after the other, or with the bits of the first slot as the stride.
+          (mu 18 "(set! i (+ i (bit-or 1 (shr h 16))))" "(set! i (+ i 1))")
+          (mu 18 "(bit-or 1 (shr h 16))" "(bit-or 1 h)")
+          ;; A hash without the app's seed, and seeded ones whose round multiplies by a constant.
+          (mu 19 "(field-get AmApp mcache_seed slab 0)" "0")
+          (mu 19 "(set! h (+ (* (+ (bit-and h 0xffffffff) a) (+ (shr h 32) b)) w))" "(set! h (+ (* h (bit-or b 1)) w))")
+          (mu 19 "(set! h (+ (* (+ (bit-and h 0xffffffff) a) (+ (shr h 32) b)) w))" "(set! h (bit-xor (call-leaf mix h) w))")
           (mu 11 "(set! a (bit-or id 0x10000))" "(set! a a)")
           (mu 11 "(set! a (bit-and a -4278190081))" "(set! a a)")
           (mu 11 "(and (= (load-u32 slab (+ r 12)) 0) (= id 17))" "(= id 17)")

@@ -118,7 +118,7 @@
       (tree-run args (cons drv (cons core (cons o2 leaves))) (cat od "/o2") 0)
       (tree-run args (cons forged (cons core (cons o2 leaves))) (cat od "/forged-o2") 0)
       (print "[PASS] layout trees -O2 and -Os + ASan/UBSan: 5,400 views and the limits match the replaced C passes")
-      (print "[PASS] forged views and answers -O2 and -Os + ASan/UBSan: 63 cases and 256 bytes of a native kind match the replaced C passes, 15 wrong answers refused")
+      (print "[PASS] forged views and answers -O2 and -Os + ASan/UBSan: 63 cases and 256 bytes of a native kind match the replaced C passes, 15 wrong answers refused, texts of one cache slot found in three probes each, a hash per seed")
       (let ((kills (walk-kills (walk-mutants) args (cons drv (cons core leaves)) od target (read-file (source)) 0)))
         (print (cat "[PASS] layout walk exact-exit mutants: " (str kills) "/" (str (len (walk-mutants))))))
       (let ((kills (walk-kills (forged-mutants) args (cons forged (cons core leaves)) (subdir od "forged") target

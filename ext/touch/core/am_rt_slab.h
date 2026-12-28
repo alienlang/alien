@@ -5,10 +5,6 @@
 #ifndef ALIEN_TOUCH_RT_SLAB_H
 #define ALIEN_TOUCH_RT_SLAB_H
 
-/* ========================================================================= */
-/* Slab plan (one contiguous zero-pointer-chasing layout)                    */
-/* ========================================================================= */
-
 #if defined(AM_WASM_OUTLINE_HELPERS) && (defined(__GNUC__) || defined(__clang__))
 #define AM_WASM_NOINLINE __attribute__((noinline))
 #else
@@ -194,6 +190,5 @@ void am_app_destroy(AmApp *app) {
     if (app->owns_slab && app->slab_free != NULL) app->slab_free(app->slab);
 #endif
 }
-
 
 #endif /* ALIEN_TOUCH_RT_SLAB_H */

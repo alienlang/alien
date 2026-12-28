@@ -86,6 +86,8 @@
     (vec "stale tape event accepted" "dev" 0 "(or (= n 0) (!= token (ptr-load-u64 tape 24644)))" "(= n 0)")
     (vec "exclusive AOT capability maximum" "aot" 0 "(u> cap 4294967295)" "(u> cap 4294967294)")
     (vec "stale region reuse" "release" 1 "(>= at end)" "(< at end)")
+    (vec "random seed dropped" "release" 0 "(shl (bit-xor random (shr random 32)) 32)" "0")
+    (vec "random seed cut to its low half" "release" 0 "(shl (bit-xor random (shr random 32)) 32)" "(shl random 32)")
     (vec "step reads bytecode buffer" "release" 2 "am_app_step(app, input(AM_WASM_BUF_AMEV)"
          "am_app_step(app, input(AM_WASM_BUF_BC)")
     (vec "wrong measure reply buffer" "release" 2 "am_app_provide_measures(app, token, input(AM_WASM_BUF_AMMR)"
@@ -140,6 +142,7 @@
       (if (not (= (at build 0) 0))
         (error (cat "Mutation failed to build " (at m 0) ": " (at build 1) (at build 2))) nil)
       (let ((rc (cond
+                  ((s/starts-with (at m 0) "random seed ") (trace/seeds node (cat out "/alien_touch_vm.wasm") (car bc)))
                   ((equal (at m 0) "step reads bytecode buffer") (trace/probe node out normal (car bc) nil))
                   ((equal (at m 0) "wrong measure reply buffer") (trace/probe node out normal (car bc) t))
                   (t (trace/run node out bc (at m 1) "")))))
@@ -189,6 +192,7 @@
              (check (lambda ((mode str)) -> i64
                       (let ((rc (trace/run node out bc mode ref)))
                         (if (= rc 0) 0 (error (cat "Wasm trace differed: " mode))))))
+             (_ (if (= (trace/seeds node (cat out "/alien_touch_vm.wasm") (car bc)) 0) 0 (error "Wasm text hash ignores its seed")))
              (_ (check "release")) (_ (check "dev")) (_ (check "aot"))
              (path (mutation-tree (or (sh/cwd) ".") (cat tmp "/variants"))))
         (admission-table tmp node)

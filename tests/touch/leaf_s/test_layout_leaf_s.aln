@@ -4,7 +4,8 @@
 ;;; child-pass and list-window oracles
 ;;; (-O2/-Os, Valgrind, AArch64 via QEMU, Wasm32 via Node), whole-tree digests of the C passes that the leaf replaced,
 ;;; also with the C core under ASan+UBSan (layout_tree_cases.aln), the same for forged views, wrong answers and limits
-;;; (layout_cases/forged_cases.aln), exact-exit mutants, and an 8-target object audit with one C ABI in --emit-header, the
+;;; (layout_cases/forged_cases.aln), probes of the text cache for texts made to share a slot, text hashes with different
+;;; seeds, exact-exit mutants, and an 8-target object audit with one C ABI in --emit-header, the
 ;;; C structs pinned field by field, a hidden-symbol `.so` link and a zero-stack Wasm32 verifier pass.
 ;;; test_layout_v2_leaf_s.aln executes the variable-height list API of the same object.
 ;;; Topic modules in layout_cases/ hold reusable Alien drivers, exact-exit mutants, native/tree/cross-target legs,

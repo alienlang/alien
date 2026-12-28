@@ -1,7 +1,7 @@
 ;;; Deterministic Touch ABI scenarios. The web test bridge only invokes Wasm and reads its memory.
 
 (module wasm_bridge_trace
-  (export run probe policy)
+  (export run probe policy seeds)
   (import sjson :as j)
   (import str :as s)
   (import crypto :as c)
@@ -340,6 +340,43 @@
         ((>= (difference (digest-data actual 1 nil) (digest-data expected 1 nil) 0) 0)
          42)
         (t 0))))
+
+  ;; Lay out the counter in four instances of a production module and read the seed and the first request's hash from the
+  ;; app: with one random number twice, with another one, which has the same low half, and without one. Return 42 unless each
+  ;; seed is nonzero and the same number, and no other, gives the same hash.
+  (def seeds ((node str) (path str) (counter str)) -> i64 (!exec !fs-ro !io)
+    (let* ((first (event 1 0 0))
+           (put-in (lambda ((kind i64) (bytes str)) -> (list any)
+                     (list (b/s-call "at" (list "w" "am_wasm_buf_ptr") (list kind))
+                           (b/s-new "mem" "Uint8Array" (list (b/rp (list "w" "memory" "buffer"))))
+                           (b/s-call0 (list "mem" "set") (list (b/hex (s/bytes-to-hex bytes)) (b/r "at"))))))
+           (steps (list
+                    (b/s-read "wasm" path "bin") (b/s-let "rows" (b/jvec))
+                    (b/s-for "i" 0 4
+                      (append
+                        (list (b/s-wasm-inst "inst" (b/r "wasm") (b/jmap nil)) (b/s-let "w" (b/rp (list "inst" "exports")))
+                              (b/s-let "random" (b/rp (list (b/jlist (list 0.25 0.25 0.75 (b/jundef))) (b/r "i"))))
+                              (b/s-call "rc" (list "w" "am_wasm_init") (list 2 0 1 (b/r "random"))))
+                        (append (put-in 0 (read-file counter))
+                          (append (list (b/s-call0 (list "w" "am_wasm_load_bytecode") (list (len (read-file counter)))))
+                            (append (put-in 1 first)
+                              (list
+                                (b/s-call "rc" (list "w" "am_wasm_step") (list (len first)))
+                                (b/s-call "all" (list "Buffer" "from") (list (b/rp (list "w" "memory" "buffer"))))
+                                (b/s-call "app" (list "all" "indexOf") (list "AMAP"))
+                                (b/s-call "self" (list "all" "readUInt32LE") (list (b/jadd (b/r "app") 20)))
+                                (b/s-if (b/jor (list (b/jne (b/r "rc") 1) (b/jne (b/r "self") (b/r "app"))))
+                                  (list (b/s-throw "no pending app" "")))
+                                (b/s-push "rows" (b/hexof (b/jslice (b/r "all") (b/jadd (b/r "app") 276) (b/jadd (b/r "app") 280))))
+                                (b/s-push "rows" (b/hexof (b/jslice (b/r "all") (b/jadd (b/r "app") 304) (b/jadd (b/r "app") 312))))))))))
+                    (b/s-out "rows" (b/r "rows"))))
+           (r (j/jget-vec (b/run-steps (list node) "." steps "touch_wasm_seed") "rows" (vec))))
+      (if (not (= (len r) 8)) (error "Missing Wasm seed rows") nil)
+      (if (and (not (equal (at r 0) "00000000")) (not (equal (at r 4) "00000000")) (not (equal (at r 6) "00000000"))
+               (equal (at r 1) (at r 3))
+               (not (equal (at r 1) (at r 5))) (not (equal (at r 1) (at r 7))) (not (equal (at r 5) (at r 7))))
+        (progn (print "[OK] Wasm text hash: a seed for each random number") 0)
+        42)))
 
   ;; These digests were recorded from the pre-migration Wasm builds with the same input sequences.
   (def- expected ((mode str)) -> str
