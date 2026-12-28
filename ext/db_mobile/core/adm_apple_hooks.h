@@ -2,7 +2,7 @@
  * AlienDB Mobile Native C11 Core: Apple platform hooks (iOS/macOS).
  * Provides backup exclusion (S10), data protection, available memory admission
  * (non-simulator iOS), and kern.bootsessionuuid boot identifier.
- * On non-Apple POSIX platforms, adm_store_posix.c supplies portable C11 stubs.
+ * adm_store_posix.c holds the __APPLE__ code and portable non-Apple C11 stubs.
  */
 #ifndef ADM_APPLE_HOOKS_H
 #define ADM_APPLE_HOOKS_H

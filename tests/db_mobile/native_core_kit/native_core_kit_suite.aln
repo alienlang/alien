@@ -10,9 +10,9 @@
 ;;; 3. The object of the core defines exactly the functions of adm_core.h and adm_types.h that adm_core.c has, adm_host_unload
 ;;;    and its own runtime, with the right visibility. Each other function of adm_types.h has its one definition in the codec,
 ;;;    which is also checked without the core.
-;;; 4. On Apple, adm_core.c also holds the platform hooks and the constructor that turns on the CRC32C instructions. They need
-;;;    a new home before that file can go. The suite only finds the constructor and its call in the text. That file may go only
-;;;    after a real Apple build and start test confirms that the instructions are switched on.
+;;; 4. On Apple, adm_store_posix.c holds the platform hooks and the constructor that turns on the CRC32C instructions, so they
+;;;    don't go with adm_core.c. The suite only finds the constructor and its call in the text. adm_core.c may go only after
+;;;    a real Apple build and start test confirms that the instructions are switched on.
 ;;; 5. With a C compiler, the storage adapter defines what adm_store.h declares, and the x86-64 Linux libraries link with
 ;;;    -z defs. No other target is linked, which the suite reports as skipped.
 ;;;
@@ -457,7 +457,7 @@
 (def- check-objects ((e Env) (tgt str) (what str) (cos (list nb/Obj)) (eos (list nb/Obj))) -> i64 !io
   (let* ((apple (nb/apple-p tgt)) (objs (append cos eos)) (hooks (names-in e tgt (env-hooks-h e))) (gaps (if apple (nb/apple-gaps tgt hooks objs (env-c-texts e) (env-shared e)) nil))
          (c-core (env-c-core e))
-         ;; What C provides: the adapter and the hooks, which on Apple are in adm_core.c unless an object has them.
+         ;; What C provides: the adapter and the hooks, which are in adm_store_posix.c unless an object has them.
          (c (nb/by-contract "the C sources" tgt (append (missing hooks (nb/functions objs) nil) (names-in e tgt (env-store-h e)))))
          (all (append objs (list c))) (names (len (map-keys (nb/defined all)))))
     (if (not (or (null c-core) (null gaps)))

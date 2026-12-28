@@ -665,7 +665,40 @@
                 (and (equal (pend f "mat" (ed1) ".created") "") (equal (pend f "mat" (ed1) ".a") "x")
                      (fx> (len (pend f "mat" (ed1) ".destroying")) 30)))))))
 
+;; One name per byte of s[i..), in order.
+(def- names-of ((s str) (i i64)) -> (list str)
+  (if (fx>= i (len s)) nil (cons (sub s i (fx+ i 1)) (names-of s (fx+ i 1)))))
+
+;; Group 9: single-site faults of store.aln that no other group sees: LRU order around a removed
+;; entry, the owner name of a record, an unreadable .stable, and an early flush kept after a deletion.
+(def- g-mutation-gaps () -> bool
+  (let* ((ed (ed1)) (full (sg/DUR-MODE-FULL)) (a (st/ReadAbsent)) (st36 (st/StatSize 36))
+         (lru (open-files (st/hcache-empty full) (names-of "abcdefghijklmnop" 0)))
+         (cre (created "db1" ed 2 2)) (mk (st/ReadOk cre)) (mt (st/ReadOk (stable "db1" ed 2 2)))
+         (md (destroying "db1" ed 2 2)) (s0 (st/ReadOk (mk-slot 1 2 2 1048576)))
+         (fls (st/ListOk (list "genesis.adms" "log-1.adml" "manifest.0"))))
+    (and (chk "a hit at index 0, 3 or 12 moves that file to the front and keeps the others in order"
+              (all= (lambda ((row (pair str str))) -> bool
+                      (steps (((res/Ok (cons hc flushed)) (st/hcache-open lru (car row) nil)))
+                        (and (not flushed) (evict-walk-p hc (names-of (cdr row) 0) 0)))) t
+                (list (cons "p" "abcdefghijklmnop") (cons "m" "abcdefghijklnopm")
+                      (cons "d" "abcefghijklmnopd"))))
+         (chk "a record of another database with a name of the same length is refused"
+              (and (err= (st/admk-decode cre ed "db1") 0) (err= (st/admk-decode cre ed "db2") 2)
+                   (err= (st/admd-decode md ed "db1") 0) (err= (st/admd-decode md ed "db2") 2)))
+         (chk "an unreadable .stable is unreadable metadata (2), not an unstable edition (4)"
+              (classify-cases ((3 a mk mt s0 a st36 fls) (4 a mk a s0 a st36 fls)
+                               (2 a mk (st/ReadUnreadable) s0 a st36 fls))))
+         ;; Opening "x" evicts the dirty "a" with an early flush, so its next flush does nothing.
+         (chk "deleting a file forgets its early flush, so a new file of that name is flushed"
+              (steps ((:let dirty (st/hcache-mark-dirty lru "a"))
+                      ((res/Ok (cons hc early)) (st/hcache-open dirty "x" nil))
+                      ((res/Ok (cons _ kept)) (st/hcache-explicit-flush hc "a" t))
+                      (:let gone (st/hcache-delete-file hc "a"))
+                      ((res/Ok (cons _ again)) (st/hcache-explicit-flush gone "a" nil)))
+                (and early (not kept) again (perr= (st/hcache-explicit-flush gone "a" t) 7)))))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-errors-validators g-records g-classify-gate g-quar-hcache g-sim-core g-sim-quar-dest
-                    g-crash-matrix g-record-boundaries) 1))
+                    g-crash-matrix g-record-boundaries g-mutation-gaps) 1))
