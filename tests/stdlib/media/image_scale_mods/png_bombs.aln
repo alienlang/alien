@@ -1,109 +1,25 @@
 ;;; tests/stdlib/media/image_scale_test.aln image_scale_mods.png_bombs -- topic module for image_scale_test.aln.
+;;; The builders and checks live in png_bombs_build.aln and png_bombs_idat64m.aln; this facade keeps the original exports.
 
 (module image_scale_mods.png_bombs
-  (import result :as res)
-  (import deflate :as z)
-  (import png_zlib :as pz)
-  (import image :as img)
-  (import png :as png)
-  (import media_stdlib_helpers :only (rep-str))
-  (import image_scale_mods.helpers :only (be32-s mk-chunk unhex zeros))
+  (import image_scale_mods.png_bombs_build :as build)
+  (import image_scale_mods.png_bombs_idat64m :as idat)
   (export make-png-bomb make-empty-chunk-png make-h2-adam7-png append-rep crc-rep verify-ma-idat64m)
 
-  ;; Builds a 100 MiB PNG decompression bomb (valid 100x100 RGB IHDR with 104.8 MiB compressed zeros in IDAT).
-  (def make-png-bomb () -> str
-    (let* ((sig (unhex "89504e470d0a1a0a"))
-           (ihdr (unhex "00000064000000640802000000"))
-           (raw-bomb (cat (unhex "edc0810000000080a0fda917a9") (zeros 101606) (bytes-byte 24)))
-           (zstream (cat (bytes-byte 120) (bytes-byte 156) raw-bomb (zeros 4))))
-      (cat sig (mk-chunk "IHDR" ihdr) (mk-chunk "IDAT" zstream) (mk-chunk "IEND" ""))))
+  ;; Builds the PNG that inflates to 100 MiB of zeros.
+  (def make-png-bomb () -> str (build/make-png-bomb))
 
-  ;; Builds a valid 1x1 PNG containing n empty ancillary chunks (M1 CRC-table complexity regression).
-  (def make-empty-chunk-png ((n i64)) -> str
-    (let* ((sig (unhex "89504e470d0a1a0a"))
-           (ihdr (unhex "00000001000000010800000000"))
-           (ck (mk-chunk "zzZz" ""))
-           (idat (mk-chunk "IDAT" (z/zlib-compress (cat (bytes-byte 0) (bytes-byte 42))))))
-      (cat sig (mk-chunk "IHDR" ihdr) (rep-str ck n) idat (mk-chunk "IEND" ""))))
+  ;; Builds a 1x1 PNG with n empty ancillary chunks.
+  (def make-empty-chunk-png ((n i64)) -> str (build/make-empty-chunk-png n))
 
-  ;; Builds the H2 >256 MiB Adam7 interlaced 16384x4100 RGBA PNG (268,705,288 filtered bytes, 5 output chunks).
-  (def make-h2-adam7-png () -> str
-    (let* ((sig (unhex "89504e470d0a1a0a"))
-           ;; IHDR: w=16384 (0x4000), h=4100 (0x1004), bd=8, ct=6 (RGBA), comp=0, filt=0, interlace=1 (Adam7)
-           (ihdr (unhex "00004000000010040806000001"))
-           ;; Single fixed-Huffman deflate block encoding exactly 268,705,288 zero bytes + exact Adler-32 (0x0e530001).
-           (zstream (cat (unhex "789c631805")
-                         (rep-str (unhex "a360148c8251300a46c1281805") 130186)
-                         (unhex "a360148c8251")
-                         (rep-str (bytes-byte 192) 93)
-                         (unhex "00000e530001"))))
-      (cat sig (mk-chunk "IHDR" ihdr) (mk-chunk "IDAT" zstream) (mk-chunk "IEND" ""))))
+  ;; Builds the interlaced PNG that inflates past 256 MiB.
+  (def make-h2-adam7-png () -> str (build/make-h2-adam7-png))
 
-  ;; Appends chunk s to file path k times via append-file.
-  (def append-rep ((path str) (s str) (k i64)) -> bool !fs
-    (if (fx<= k 0)
-      t
-      (progn (append-file path s) (append-rep path s (fx- k 1)))))
+  ;; Appends s to the file at path k times.
+  (def append-rep ((path str) (s str) (k i64)) -> bool !fs (idat/append-rep path s k))
 
-  ;; Updates running IEEE CRC-32 across k copies of s.
-  (def crc-rep ((crc i64) (s str) (k i64)) -> i64
-    (if (fx<= k 0) crc (crc-rep (pz/crc32-range crc s 0 (len s)) s (fx- k 1))))
+  ;; Extends a running CRC-32 over k copies of s.
+  (def crc-rep ((crc i64) (s str) (k i64)) -> i64 (idat/crc-rep crc s k))
 
-  ;; M-A regression: generates and decodes BOTH a >64 MiB single-IDAT PNG and a >64 MiB 71-chunk multi-IDAT PNG
-  ;; (4096x4097 RGBA uncompressed = 67,136,181 IDAT bytes > 64 MiB, with 1-byte header & trailer chunk splits).
-  (def verify-ma-idat64m ((dir str)) -> bool (!io !fs)
-    (let* ((sig (unhex "89504e470d0a1a0a"))
-           ;; IHDR: w=4096 (0x1000), h=4097 (0x1001), bd=8, ct=6 (RGBA), comp=0, filt=0, interlace=0
-           (ihdr (mk-chunk "IHDR" (unhex "00001000000010010806000000")))
-           (iend (mk-chunk "IEND" ""))
-           (row (cat (bytes-byte 0) (rep-str (unhex "0b1621ff") 4096)))
-           (blk3 (cat (unhex "0003c0fc3f") row row row))
-           (blk20 (rep-str blk3 20))
-           (blk5 (rep-str blk3 5))
-           (blk2 (cat (unhex "010280fd7f") row row))
-           (adler (unhex "7581e13b"))
-           (p-single (cat dir "/ma_single_64m.png"))
-           (p-multi (cat dir "/ma_multi_64m.png"))
-           ;; 1) Single >64 MiB IDAT (67,136,181 B)
-           (c0 (pz/crc32-range (pz/crc32-range 0 "IDAT" 0 4) (unhex "7801") 0 2))
-           (c1 (crc-rep c0 blk20 68))
-           (c2 (pz/crc32-range (pz/crc32-range (pz/crc32-range c1 blk5 0 (len blk5)) blk2 0 (len blk2)) adler 0 4))
-           (_w1 (write-file p-single (cat sig ihdr (be32-s 67136181) "IDAT" (unhex "7801"))))
-           (_w2 (append-rep p-single blk20 68))
-           (_w3 (append-file p-single (cat blk5 blk2 adler (be32-s c2) iend)))
-           (ok-single
-             (let ((r (png/png-decode (read-file p-single))))
-               (progn
-                 (sys-unlink p-single)
-                 (match r
-                   ((res/Err _) nil)
-                   ((res/Ok d)
-                    (let ((im (png/pngdecoded-image d)))
-                      (and (fx= (img/image-width im) 4096) (fx= (img/image-height im) 4097)
-                           (fx= (img/image-channels im) 4)
-                           (fx= (img/image-sample-at im 0 0 0) 11)
-                           (fx= (img/image-sample-at im 0 0 1) 22)
-                           (fx= (img/image-sample-at im 4095 4096 2) 33)
-                           (fx= (img/image-sample-at im 4095 4096 3) 255))))))))
-           ;; 2) Multi-IDAT >64 MiB (71 chunks with 1-byte zlib header and 1-byte Adler-32 trailer splits!)
-           (ck-blk20 (mk-chunk "IDAT" blk20))
-           (_m1 (write-file p-multi (cat sig ihdr (mk-chunk "IDAT" (unhex "78")) (mk-chunk "IDAT" (unhex "01")))))
-           (_m2 (append-rep p-multi ck-blk20 68))
-           (_m3 (append-file p-multi (cat (mk-chunk "IDAT" (cat blk5 blk2 (sub adler 0 3)))
-                                          (mk-chunk "IDAT" (sub adler 3 4)) iend)))
-           (ok-multi
-             (let ((r (png/png-decode (read-file p-multi))))
-               (progn
-                 (sys-unlink p-multi)
-                 (match r
-                   ((res/Err _) nil)
-                   ((res/Ok d)
-                    (let ((im (png/pngdecoded-image d)))
-                      (and (fx= (img/image-width im) 4096) (fx= (img/image-height im) 4097)
-                           (fx= (img/image-channels im) 4)
-                           (fx= (img/image-sample-at im 0 0 0) 11)
-                           (fx= (img/image-sample-at im 4095 4096 2) 33)
-                           (fx= (img/image-sample-at im 4095 4096 3) 255)))))))))
-      (and ok-single ok-multi)))
-
-)
+  ;; Checks decoding of single and split IDAT data past 64 MiB, using dir for the files.
+  (def verify-ma-idat64m ((dir str)) -> bool (!io !fs) (idat/verify-ma-idat64m dir)))

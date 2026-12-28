@@ -1,107 +1,29 @@
 ;;; tests/stdlib/media/image_scale_test.aln image_scale_mods.fixtures -- topic module for image_scale_test.aln.
+;;; The checks live in fixtures_checks.aln and fixtures_tables.aln; this facade keeps the original exports.
 
 (module image_scale_mods.fixtures
-  (import result :as res)
-  (import png_zlib :as pz)
   (import image :as img)
-  (import png :as png)
-  (import jpeg :as jpeg)
+  (import image_scale_mods.fixtures_checks :as checks)
+  (import image_scale_mods.fixtures_tables :as tables)
   (export img-adler check-png-file check-jpg-file check-jpg-exif verify-png-fixtures verify-jpg-fixtures)
 
-  ;; Computes Adler-32 of an Image's pixel buffer.
-  (def img-adler ((im img/Image)) -> i64
-    (let ((bv (img/image-bytes im)))
-      (pz/adler32-update-u8 1 bv (u8-vec-len bv))))
+  ;; Returns the Adler-32 of an image's pixel bytes.
+  (def img-adler ((im img/Image)) -> i64 (checks/img-adler im))
 
-  ;; Verifies one vendored PNG fixture against exact libpng16 dimensions and Adler-32 checksum.
+  ;; Checks the size, depth and pixel checksum of one PNG fixture.
   (def check-png-file ((fn str) (w i64) (h i64) (ch i64) (depth i64) (adler i64)) -> bool !fs-ro
-    (let ((raw (read-file (cat "tests/data/image/" fn))))
-      (match (png/png-decode raw)
-        ((res/Err _) nil)
-        ((res/Ok d)
-         (let ((im (png/pngdecoded-image d)))
-           (and (fx= (img/image-width im) w)
-                (fx= (img/image-height im) h)
-                (fx= (img/image-channels im) ch)
-                (fx= (img/image-depth im) depth)
-                (fx= (img-adler im) adler)))))))
+    (checks/check-png-file fn w h ch depth adler))
 
-  ;; Verifies one vendored JPEG fixture against exact Pillow/libjpeg-turbo dimensions and Adler-32 checksum.
+  ;; Checks the size and pixel checksum of one JPEG fixture.
   (def check-jpg-file ((fn str) (w i64) (h i64) (ch i64) (adler i64)) -> bool !fs-ro
-    (let ((raw (read-file (cat "tests/data/image/" fn))))
-      (match (jpeg/jpeg-decode raw)
-        ((res/Err _) nil)
-        ((res/Ok d)
-         (let ((im (jpeg/jpegdecoded-image d)))
-           (and (fx= (img/image-width im) w)
-                (fx= (img/image-height im) h)
-                (fx= (img/image-channels im) ch)
-                (fx= (img-adler im) adler)))))))
+    (checks/check-jpg-file fn w h ch adler))
 
-  ;; Verifies an EXIF-oriented JPEG fixture for both report-only and apply-orientation modes.
+  ;; Checks one EXIF-oriented JPEG fixture with and without the rotation applied.
   (def check-jpg-exif ((fn str) (w i64) (h i64) (ad0 i64) (ori i64) (rw i64) (rh i64) (ad1 i64)) -> bool !fs-ro
-    (let ((raw (read-file (cat "tests/data/image/" fn))))
-      (match (jpeg/jpeg-decode raw)
-        ((res/Err _) nil)
-        ((res/Ok d0)
-         (match (jpeg/jpeg-decode-opts raw (jpeg/jpeg-opts (img/image-default-limits) t))
-           ((res/Err _) nil)
-           ((res/Ok d1)
-            (let ((im0 (jpeg/jpegdecoded-image d0))
-                  (im1 (jpeg/jpegdecoded-image d1)))
-              (and (fx= (jpeg/jpegdecoded-orientation d0) ori)
-                   (fx= (img/image-width im0) w) (fx= (img/image-height im0) h) (fx= (img-adler im0) ad0)
-                   (fx= (img/image-width im1) rw) (fx= (img/image-height im1) rh) (fx= (img-adler im1) ad1)))))))))
+    (checks/check-jpg-exif fn w h ad0 ori rw rh ad1))
 
-  ;; Checks all 23 vendored PNG fixtures (22 valid byte-exact + 1 bad-CRC rejected) plus M6 license presence.
-  (def verify-png-fixtures () -> bool !fs-ro
-    (let ((bad-crc (match (png/png-decode (read-file "tests/data/image/png_bad_crc.png"))
-                     ((res/Err _) t) ((res/Ok _) nil)))
-          (apng-meta (match (png/png-decode (read-file "tests/data/image/png_gama_srgb_apng.png"))
-                       ((res/Ok d) (and (fx= (png/pngdecoded-gamma d) 45455) (fx= (png/pngdecoded-srgb-intent d) 1)))
-                       ((res/Err _) nil)))
-          (lic-ok (fx>= (string-find (read-file "tests/data/image/LICENSE") "Willem van Schaik" 0) 0))
-          (rm-ok (fx>= (string-find (read-file "tests/data/image/README.md") "basn2c08.png" 0) 0)))
-      (and bad-crc apng-meta lic-ok rm-ok
-           (check-png-file "png_gray1.png" 32 32 1 8 1964241436)
-           (check-png-file "png_gray2.png" 32 32 1 8 1054080528)
-           (check-png-file "png_gray4.png" 32 32 1 8 185588752)
-           (check-png-file "png_gray8.png" 32 32 1 8 1003682840)
-           (check-png-file "png_gray16.png" 32 32 1 16 212865586)
-           (check-png-file "png_rgb8.png" 32 32 3 8 2265184121)
-           (check-png-file "png_rgb16.png" 32 32 3 16 3223293640)
-           (check-png-file "png_pal1.png" 32 32 3 8 97660010)
-           (check-png-file "png_pal4.png" 32 32 3 8 2556561179)
-           (check-png-file "png_pal8.png" 32 32 3 8 796915852)
-           (check-png-file "png_ga8.png" 32 32 2 8 1038481518)
-           (check-png-file "png_ga16.png" 32 32 2 16 13863039)
-           (check-png-file "png_rgba8.png" 32 32 4 8 3245541145)
-           (check-png-file "png_rgba16.png" 32 32 4 16 1331589973)
-           (check-png-file "png_adam7_rgb8.png" 32 32 3 8 2265184121)
-           (check-png-file "png_adam7_pal4.png" 32 32 3 8 2556561179)
-           (check-png-file "png_adam7_rgba16.png" 32 32 4 16 1331589973)
-           (check-png-file "png_trns_pal.png" 32 32 4 8 1313208908)
-           (check-png-file "png_trns_gray4.png" 32 32 2 8 3244743908)
-           (check-png-file "png_trns_rgb8.png" 32 32 4 8 3516806492)
-           (check-png-file "png_multi_idat.png" 32 32 3 16 3223293640)
-           (check-png-file "png_gama_srgb_apng.png" 8 8 3 8 3904002689))))
+  ;; Checks every vendored PNG fixture and its license files.
+  (def verify-png-fixtures () -> bool !fs-ro (tables/verify-png-fixtures))
 
-  ;; Checks all 15 vendored JPEG fixtures (including 256x256 parallel-strip progressive 4:2:0 jpg_prog_256.jpg).
-  (def verify-jpg-fixtures () -> bool !fs-ro
-    (and (check-jpg-file "jpg_base_420.jpg" 33 29 3 3780693740)
-         (check-jpg-file "jpg_base_422.jpg" 33 29 3 2427768890)
-         (check-jpg-file "jpg_base_444.jpg" 33 29 3 2803552544)
-         (check-jpg-file "jpg_prog_420.jpg" 33 29 3 3780693740)
-         (check-jpg-file "jpg_prog_444.jpg" 33 29 3 239194317)
-         (check-jpg-file "jpg_gray_dri.jpg" 33 29 1 4179483322)
-         (check-jpg-file "jpg_prog_dri.jpg" 33 29 3 3780693740)
-         (check-jpg-file "jpg_cmyk.jpg" 17 19 4 4146498909)
-         (check-jpg-file "jpg_ycck.jpg" 17 19 4 2275457605)
-         (check-jpg-file "jpg_odd_1x1.jpg" 1 1 3 41943424)
-         (check-jpg-file "jpg_odd_3x19.jpg" 3 19 3 2913888529)
-         (check-jpg-file "jpg_scale_256.jpg" 256 256 3 754971506)
-         (check-jpg-file "jpg_prog_256.jpg" 256 256 3 1301777737)
-         (check-jpg-exif "jpg_exif6_le.jpg" 23 17 2954348454 6 17 23 1216858022)
-         (check-jpg-exif "jpg_exif8_be.jpg" 23 17 2954348454 8 17 23 2202322854)))
-
-)
+  ;; Checks every vendored JPEG fixture.
+  (def verify-jpg-fixtures () -> bool !fs-ro (tables/verify-jpg-fixtures)))

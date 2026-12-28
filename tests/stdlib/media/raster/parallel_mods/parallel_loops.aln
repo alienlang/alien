@@ -1,0 +1,48 @@
+;;; tests/stdlib/media/raster/parallel_mods/parallel_loops.aln -- Per-thread-count pixel parity, error order and huge-coordinate loops.
+
+(module raster.parallel_mods.parallel_loops
+  (export ras-par-check-loop ras-par-err-loop ras-r2-regress-loop)
+  (import result :as res)
+  (import raster :as r)
+  (import media_stdlib_helpers :only (assert!))
+  (import raster.common :only (ok-cv))
+
+  ;; Loops raster parallel parity checks over thread counts ts.
+  (def ras-par-check-loop ((bg r/Color) (cmds (list r/DrawCmd)) (cmds-clr (list r/DrawCmd)) (lim r/RasterLimits)
+                           (cv0 r/Canvas) (p-rr r/Path) (p-cir r/Path) (p-star r/Path) (s0 (list r/GradStop)) (st r/StrokeStyle)
+                           (ref-131 u8-vec) (ref-clr u8-vec) (ref-1x1 u8-vec) (ref-1x17 u8-vec) (ref-17x1 u8-vec)
+                           (f-ref u8-vec) (s-ref u8-vec) (st-sc-ref u8-vec) (st-fl-ref u8-vec) (ts (list i64))) -> i64
+    (if (null ts) 0
+      (let ((t1 (car ts)) (pt-sol (r/paint-solid (r/rgba 20 120 220 210))))
+        (assert! (equal (r/canvas-pixels (ok-cv (r/canvas-render-scene-par 131 197 bg cmds lim t1) "p131")) ref-131) "scene 131x197 parity")
+        (assert! (equal (r/canvas-pixels (ok-cv (r/canvas-render-scene-par 131 197 bg cmds-clr lim t1) "pclr")) ref-clr) "scene DrawClear parity")
+        (assert! (equal (r/canvas-pixels (ok-cv (r/canvas-render-scene-par 1 1 bg cmds lim t1) "p1x1")) ref-1x1) "scene 1x1 parity")
+        (assert! (equal (r/canvas-pixels (ok-cv (r/canvas-render-scene-par 1 17 bg cmds lim t1) "p1x17")) ref-1x17) "scene 1x17 parity")
+        (assert! (equal (r/canvas-pixels (ok-cv (r/canvas-render-scene-par 17 1 bg cmds lim t1) "p17x1")) ref-17x1) "scene 17x1 parity")
+        (assert! (equal (r/canvas-pixels (ok-cv (r/canvas-fill-path-par cv0 p-rr 'nonzero (r/paint-linear 3.3 0.3 127.7 196.7 s0 'pad) t1) "fp")) f-ref) "fill-par parity")
+        (assert! (equal (r/canvas-pixels (ok-cv (r/canvas-stroke-path-par cv0 p-cir st (r/paint-solid (r/rgba 255 90 10 210)) t1) "sp")) s-ref) "stroke-par parity")
+        (assert! (equal (r/canvas-pixels (ok-cv (r/canvas-render-scene-par 131 197 bg (list (r/DrawFill p-star 'nonzero pt-sol nil)) lim t1) "st-sc")) st-sc-ref) "single-shape scene parity")
+        (assert! (equal (r/canvas-pixels (ok-cv (r/canvas-fill-path-par cv0 p-star 'nonzero pt-sol t1) "st-fl")) st-fl-ref) "single-shape fill parity")
+        (ras-par-check-loop bg cmds cmds-clr lim cv0 p-rr p-cir p-star s0 st ref-131 ref-clr ref-1x1 ref-1x17 ref-17x1 f-ref s-ref st-sc-ref st-fl-ref (cdr ts)))))
+
+  ;; Loops raster exact first-error order check across thread counts ts.
+  (def ras-par-err-loop ((bg r/Color) (ecmds (list r/DrawCmd)) (tight r/RasterLimits) (e-seq str) (ts (list i64))) -> i64
+    (if (null ts) 0
+      (let ((e-par (match (r/canvas-render-scene-par 64 64 bg ecmds tight (car ts)) ((res/Err e) e) ((res/Ok _) ""))))
+        (assert! (equal e-par e-seq) "raster first-error order before DrawClear")
+        (ras-par-err-loop bg ecmds tight e-seq (cdr ts)))))
+
+  ;; Loops huge-f64 coordinate fill/stroke parity and Neon radial-seam 0-ULP parity across thread counts ts.
+  (def ras-r2-regress-loop ((cv100 r/Canvas) (p1 r/Path) (p2 r/Path) (p3 r/Path) (st r/StrokeStyle) (pt r/Paint)
+                            (f1 u8-vec) (f2 u8-vec) (f3 u8-vec) (s1 u8-vec) (s2 u8-vec)
+                            (rad-cmds (list r/DrawCmd)) (rad-ref u8-vec) (bg r/Color) (lim r/RasterLimits)
+                            (ts (list i64))) -> i64
+    (if (null ts) 0
+      (let ((t1 (car ts)))
+        (assert! (equal (r/canvas-pixels (ok-cv (r/canvas-fill-path-par cv100 p1 'nonzero pt t1) "huge-f1")) f1) "fill-par 1e19")
+        (assert! (equal (r/canvas-pixels (ok-cv (r/canvas-fill-path-par cv100 p2 'nonzero pt t1) "huge-f2")) f2) "fill-par 5e18")
+        (assert! (equal (r/canvas-pixels (ok-cv (r/canvas-fill-path-par cv100 p3 'nonzero pt t1) "huge-f3")) f3) "fill-par -1e19")
+        (assert! (equal (r/canvas-pixels (ok-cv (r/canvas-stroke-path-par cv100 p1 st pt t1) "huge-s1")) s1) "stroke-par 1e19")
+        (assert! (equal (r/canvas-pixels (ok-cv (r/canvas-stroke-path-par cv100 p2 st pt t1) "huge-s2")) s2) "stroke-par 5e18")
+        (assert! (equal (r/canvas-pixels (ok-cv (r/canvas-render-scene-par 64 66 bg rad-cmds lim t1) "rad-seam")) rad-ref) "radial seam 0-ULP y=33")
+        (ras-r2-regress-loop cv100 p1 p2 p3 st pt f1 f2 f3 s1 s2 rad-cmds rad-ref bg lim (cdr ts))))))

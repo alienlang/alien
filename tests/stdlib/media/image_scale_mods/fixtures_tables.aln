@@ -1,0 +1,58 @@
+;;; tests/stdlib/media/image_scale_mods/fixtures_tables.aln -- Expected sizes and checksums for the vendored PNG and JPEG fixtures.
+
+(module image_scale_mods.fixtures_tables
+  (export verify-png-fixtures verify-jpg-fixtures)
+  (import result :as res)
+  (import png :as png)
+  (import image_scale_mods.fixtures_checks :only (check-png-file check-jpg-file check-jpg-exif))
+
+  ;; Checks all 23 vendored PNG fixtures (22 valid byte-exact + 1 bad-CRC rejected) plus M6 license presence.
+  (def verify-png-fixtures () -> bool !fs-ro
+    (let ((bad-crc (match (png/png-decode (read-file "tests/data/image/png_bad_crc.png"))
+                     ((res/Err _) t) ((res/Ok _) nil)))
+          (apng-meta (match (png/png-decode (read-file "tests/data/image/png_gama_srgb_apng.png"))
+                       ((res/Ok d) (and (fx= (png/pngdecoded-gamma d) 45455) (fx= (png/pngdecoded-srgb-intent d) 1)))
+                       ((res/Err _) nil)))
+          (lic-ok (fx>= (string-find (read-file "tests/data/image/LICENSE") "Willem van Schaik" 0) 0))
+          (rm-ok (fx>= (string-find (read-file "tests/data/image/README.md") "basn2c08.png" 0) 0)))
+      (and bad-crc apng-meta lic-ok rm-ok
+           (check-png-file "png_gray1.png" 32 32 1 8 1964241436)
+           (check-png-file "png_gray2.png" 32 32 1 8 1054080528)
+           (check-png-file "png_gray4.png" 32 32 1 8 185588752)
+           (check-png-file "png_gray8.png" 32 32 1 8 1003682840)
+           (check-png-file "png_gray16.png" 32 32 1 16 212865586)
+           (check-png-file "png_rgb8.png" 32 32 3 8 2265184121)
+           (check-png-file "png_rgb16.png" 32 32 3 16 3223293640)
+           (check-png-file "png_pal1.png" 32 32 3 8 97660010)
+           (check-png-file "png_pal4.png" 32 32 3 8 2556561179)
+           (check-png-file "png_pal8.png" 32 32 3 8 796915852)
+           (check-png-file "png_ga8.png" 32 32 2 8 1038481518)
+           (check-png-file "png_ga16.png" 32 32 2 16 13863039)
+           (check-png-file "png_rgba8.png" 32 32 4 8 3245541145)
+           (check-png-file "png_rgba16.png" 32 32 4 16 1331589973)
+           (check-png-file "png_adam7_rgb8.png" 32 32 3 8 2265184121)
+           (check-png-file "png_adam7_pal4.png" 32 32 3 8 2556561179)
+           (check-png-file "png_adam7_rgba16.png" 32 32 4 16 1331589973)
+           (check-png-file "png_trns_pal.png" 32 32 4 8 1313208908)
+           (check-png-file "png_trns_gray4.png" 32 32 2 8 3244743908)
+           (check-png-file "png_trns_rgb8.png" 32 32 4 8 3516806492)
+           (check-png-file "png_multi_idat.png" 32 32 3 16 3223293640)
+           (check-png-file "png_gama_srgb_apng.png" 8 8 3 8 3904002689))))
+
+  ;; Checks all 15 vendored JPEG fixtures (including 256x256 parallel-strip progressive 4:2:0 jpg_prog_256.jpg).
+  (def verify-jpg-fixtures () -> bool !fs-ro
+    (and (check-jpg-file "jpg_base_420.jpg" 33 29 3 3780693740)
+         (check-jpg-file "jpg_base_422.jpg" 33 29 3 2427768890)
+         (check-jpg-file "jpg_base_444.jpg" 33 29 3 2803552544)
+         (check-jpg-file "jpg_prog_420.jpg" 33 29 3 3780693740)
+         (check-jpg-file "jpg_prog_444.jpg" 33 29 3 239194317)
+         (check-jpg-file "jpg_gray_dri.jpg" 33 29 1 4179483322)
+         (check-jpg-file "jpg_prog_dri.jpg" 33 29 3 3780693740)
+         (check-jpg-file "jpg_cmyk.jpg" 17 19 4 4146498909)
+         (check-jpg-file "jpg_ycck.jpg" 17 19 4 2275457605)
+         (check-jpg-file "jpg_odd_1x1.jpg" 1 1 3 41943424)
+         (check-jpg-file "jpg_odd_3x19.jpg" 3 19 3 2913888529)
+         (check-jpg-file "jpg_scale_256.jpg" 256 256 3 754971506)
+         (check-jpg-file "jpg_prog_256.jpg" 256 256 3 1301777737)
+         (check-jpg-exif "jpg_exif6_le.jpg" 23 17 2954348454 6 17 23 1216858022)
+         (check-jpg-exif "jpg_exif8_be.jpg" 23 17 2954348454 8 17 23 2202322854))))

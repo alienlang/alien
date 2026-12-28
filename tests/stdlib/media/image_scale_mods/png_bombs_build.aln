@@ -1,0 +1,36 @@
+;;; tests/stdlib/media/image_scale_mods/png_bombs_build.aln -- In-memory builders for the PNG bomb, empty-chunk and large Adam7 inputs.
+
+(module image_scale_mods.png_bombs_build
+  (export make-png-bomb make-empty-chunk-png make-h2-adam7-png)
+  (import deflate :as z)
+  (import media_stdlib_helpers :only (rep-str))
+  (import image_scale_mods.helpers :only (mk-chunk unhex zeros))
+
+  ;; Builds a 100 MiB PNG decompression bomb (valid 100x100 RGB IHDR with 104.8 MiB compressed zeros in IDAT).
+  (def make-png-bomb () -> str
+    (let* ((sig (unhex "89504e470d0a1a0a"))
+           (ihdr (unhex "00000064000000640802000000"))
+           (raw-bomb (cat (unhex "edc0810000000080a0fda917a9") (zeros 101606) (bytes-byte 24)))
+           (zstream (cat (bytes-byte 120) (bytes-byte 156) raw-bomb (zeros 4))))
+      (cat sig (mk-chunk "IHDR" ihdr) (mk-chunk "IDAT" zstream) (mk-chunk "IEND" ""))))
+
+  ;; Builds a valid 1x1 PNG containing n empty ancillary chunks (M1 CRC-table complexity regression).
+  (def make-empty-chunk-png ((n i64)) -> str
+    (let* ((sig (unhex "89504e470d0a1a0a"))
+           (ihdr (unhex "00000001000000010800000000"))
+           (ck (mk-chunk "zzZz" ""))
+           (idat (mk-chunk "IDAT" (z/zlib-compress (cat (bytes-byte 0) (bytes-byte 42))))))
+      (cat sig (mk-chunk "IHDR" ihdr) (rep-str ck n) idat (mk-chunk "IEND" ""))))
+
+  ;; Builds the H2 >256 MiB Adam7 interlaced 16384x4100 RGBA PNG (268,705,288 filtered bytes, 5 output chunks).
+  (def make-h2-adam7-png () -> str
+    (let* ((sig (unhex "89504e470d0a1a0a"))
+           ;; IHDR: w=16384 (0x4000), h=4100 (0x1004), bd=8, ct=6 (RGBA), comp=0, filt=0, interlace=1 (Adam7)
+           (ihdr (unhex "00004000000010040806000001"))
+           ;; Single fixed-Huffman deflate block encoding exactly 268,705,288 zero bytes + exact Adler-32 (0x0e530001).
+           (zstream (cat (unhex "789c631805")
+                         (rep-str (unhex "a360148c8251300a46c1281805") 130186)
+                         (unhex "a360148c8251")
+                         (rep-str (bytes-byte 192) 93)
+                         (unhex "00000e530001"))))
+      (cat sig (mk-chunk "IHDR" ihdr) (mk-chunk "IDAT" zstream) (mk-chunk "IEND" "")))))
