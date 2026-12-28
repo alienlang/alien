@@ -7,13 +7,13 @@
 
 extern "C" { ADSP_DECLARE_KERNEL(adsp_w1_gain_mix); }
 using Cb = adsp::OboeComparatorCallback;
-struct Ref { const float *in; void *ref_slab; };
+struct Ref { const float *in; void *slab; };
 
 static int fail(int c, const char *w) { std::fprintf(stderr, "[FAIL] oboe_test: %s\n", w); return c; }
 #define BAD(c, x) if (x) return fail(c, #x)
 static int32_t ref_arm(void *user, float *out, uint32_t, uint32_t frames) {
-  auto *st = static_cast<Ref *>(user);
-  return adsp_w1_gain_mix_process_interleaved(st->ref_slab, st->in, out, frames);
+  const auto &[in, slab] = *static_cast<Ref *>(user);
+  return adsp_w1_gain_mix_process_interleaved(slab, in, out, frames);
 }
 static int renders;
 static int32_t count_render(void *, float *, uint32_t, uint32_t) { renders++; return ADSP_OK; }
@@ -66,7 +66,7 @@ int main() {
   adsp_shim_stats sa;
   adsp_shim_stats_init(&sa);
   adsp_aa_ctx *actx = adsp_aa_ctx_create(&vt, slab[0], 48000u, 512u, 2u, 0u, &sa);
-  if (!actx) return 2;
+  BAD(2, !actx);
   adsp_gate_publish_ready(&actx->gate); adsp_gate_open(&actx->gate);
   float in[128 * 4], out_a[256] = {}, out_c[256] = {};
   for (int i = 0; i < 512; i++) in[i] = 0.25f + static_cast<float>(i % 13) * 0.03125f;
@@ -93,6 +93,5 @@ int main() {
   if (int bad = check_fills()) return bad;
   adsp_aa_ctx_destroy(actx);
   for (int i = 0; i < 2; i++) adsp_slab_free(slab[i], vt.slab_bytes(), locked[i]);
-  std::printf("[OK] native_oboe_test: nonzero parity, teardown_req, GAP, zero-fill, held and unready checks\n");
-  return 0;
+  std::puts("[OK] native_oboe_test: nonzero parity, teardown_req, GAP, zero-fill, held and unready checks");
 }

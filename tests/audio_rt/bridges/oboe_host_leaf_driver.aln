@@ -6,6 +6,8 @@
 (extern-c admit "adsp_s_oboe_admit"
   ((st c-ptr) (st-len i64) (gate i64) (validation i64) (n i64) (ch i64) (gap i64)) -> i64)
 (extern-c render-done "adsp_s_oboe_render_done" ((st c-ptr) (st-len i64) (rc i64) (n i64) (ch i64)) -> i64)
+(extern-c finish "adsp_s_oboe_finish" ((request c-ptr) (plan i64)) -> i64)
+(extern-c teardown-requested "adsp_s_oboe_teardown_requested" ((request c-ptr)) -> i64)
 (extern-c alloc "calloc" ((n u64) (size u64)) -> c-ptr)
 (extern-c free "free" ((p c-ptr)) -> void)
 (extern-c close-begin "adsp_s_oboe_close_begin" ((quiet i64) (stream i64)) -> i64)
@@ -107,6 +109,24 @@
         (renders st (+ i 1))
         (progn (print (cat "[FAIL] oboe leaf render " (str i))) nil)))))
 
+;; Check the stop bit independently of the other plan bits, including a nonzero silence count.
+;; A continue preserves the request, and neither path modifies the next word.
+(def- teardown ((request c-ptr) (i i64)) -> bool (!ffi !io)
+  (if (= i 48)
+    t
+    (let* ((initial (at (vec 0 1 4294967295) (fx/ i 16)))
+           (plan (mod i 16))
+           (stop (mod plan 2))
+           (want (if (= stop 1) 1 initial))
+           (adjacent 4294967296))
+      (ffi-write-u64 request 0 (+ adjacent initial))
+      (if (and (= (teardown-requested request) (bit (> initial 0)))
+               (= (finish request (+ plan 256)) stop)
+               (= (teardown-requested request) (bit (> want 0)))
+               (= (ffi-read-u64 request 0) (+ adjacent want)))
+        (teardown request (+ i 1))
+        (progn (print (cat "[FAIL] oboe leaf teardown " (str i))) nil)))))
+
 ;; Four preflight states and a result table. Use distinct SDK codes for disconnect and closed.
 (def- lifecycle () -> bool (!ffi !io)
   (if (and (= (close-begin 0 0) -1) (= (close-begin 0 1) -1)
@@ -122,6 +142,6 @@
 ;; A planted production fault must hit the same assertions as a normal failure.
 (def main () -> i64 (!ffi !io)
   (let* ((st (alloc 12 8))
-         (ok (and (configs 0) (callbacks st 0 20261227) (renders st 0) (lifecycle))))
+         (ok (and (configs 0) (callbacks st 0 20261227) (renders st 0) (teardown st 0) (lifecycle))))
     (free st)
-    (if ok (progn (print "[OK] oboe leaf parity: 15739 cases") 0) 1)))
+    (if ok (progn (print "[OK] oboe leaf parity: 15787 cases") 0) 1)))

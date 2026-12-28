@@ -44,6 +44,10 @@
         (list "failed render not counted" "(offsetof adsp_shim_stats chunk_errors) 1)" "(offsetof adsp_shim_stats chunk_errors) 0)")
         (list "layout swaps two counters" "(callbacks_oversized u64) (callbacks_bad_buffers u64)"
               "(callbacks_bad_buffers u64) (callbacks_oversized u64)")
+        (list "finish misreads the stop bit" "(bit-and plan 1)" "(bit-and plan 2)")
+        (list "stop fails to latch teardown" "(atomic-store-rel-u32! request 0 1)" "(atomic-store-rel-u32! request 0 0)")
+        (list "continue clears teardown" "(if (!= stop 0) (atomic-store-rel-u32! request 0 1))"
+              "(atomic-store-rel-u32! request 0 stop)")
         (list "stop bypasses quiescence" "(if (= quiesced 0) (return -1))" "(if (= quiesced 0) (return 0))")
         (list "stop rejects disconnect" "(= status disconnected)" "(= status 1)")
         (list "close rejects an already closed stream" "(= status closed)) 0 -3)" "(= status 1)) 0 -3)")))
@@ -98,7 +102,7 @@
                 (out (s/trim (at r 1)))
                 (ok (if mutant
                         (and (= (at r 0) 1) (s/starts-with out "[FAIL] oboe leaf"))
-                        (and (= (at r 0) 0) (equal out "[OK] oboe leaf parity: 15739 cases")))))
+                        (and (= (at r 0) 0) (equal out "[OK] oboe leaf parity: 15787 cases")))))
            (if ok (progn (if (not mutant) (print out)) t)
              (progn (print-err (cat "[FAIL] parity process rc=" (str (at r 0)) "\n" out "\n" (at r 2))) nil))))))
 
@@ -136,9 +140,12 @@
                      (t (sh/path-join dir "darwin.o")))))
     (if (and (compile-checked build "x86-64-linux" src x64)
              (compile-checked build "aarch64-linux" src a64)
+             (run-ok (list (sh/path-join build "alien") "--alien-s" "--hidden" "-O2" "--tsan-atomics" "--verify-ir"
+                           "--target" "x86-64-linux" "--file" src "--out-obj" (sh/path-join dir "x64-tsan.o")))
              (check-layout-pins root build dir (read-file src)))
       (progn
         (print "[OK] Oboe objects: x86-64 and AArch64 strict unprivileged verification")
+        (print "[OK] Oboe object: x86-64 TSan atomics build with IR verification")
         (cond ((equal target "") (print "[SKIP] Oboe parity and mutants: unsupported host target") 0)
               ((not (= (at (sh/exec-cmd '("sh" "-c" "command -v cc") "") 0) 0))
                (print "[SKIP] Oboe parity and mutants: cc not found") 0)
