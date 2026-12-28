@@ -1,0 +1,39 @@
+;;; tests/media/lean_mutant/claims_mods/classify.aln -- Proof-failure spans and mutant verdict classification.
+
+(module lean_mutant.claims_mods.classify
+  (export hit-spans classify)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (import lean_mutant.model :only (Case Case-thm Case-def-name Case-helpers Suite-ext-mod Suite-proof-mod Ctx Ctx-suite Ctx-spans Evidence Evidence-stale Evidence-regen Evidence-olean Evidence-proof Evidence-refute Evidence-old-def Evidence-new-def Evidence-drift out-of brief dirty?))
+  (import lean_mutant.claims_mods.verdicts :only (sorry-tainted?))
+  (import lean_mutant.claims_mods.refute :only (refute-name))
+
+  ;; Spans in which a proof failure may surface: the target theorem and the named helpers. Empty when one is unknown.
+  (def hit-spans ((ctx Ctx) (names (list str)) (acc (list vm/ThmSpan))) -> (list vm/ThmSpan)
+    (if (null names) acc
+      (let ((sp (get-or (Ctx-spans ctx) (car names) (vm/make-ThmSpan -1 -1 -1 -1))))
+        (if (fx< (vm/ThmSpan-lo sp) 1) nil (hit-spans ctx (cdr names) (cons sp acc))))))
+
+  ;; Classify one mutant. Every gap in the evidence is INVALID; only a refutation of the frozen claim is KILLED.
+  (def classify ((ctx Ctx) (c Case) (slice str) (ev Evidence)) -> (values str str)
+    (let* ((su (Ctx-suite ctx)) (st (Evidence-stale ev)) (pf (Evidence-proof ev)) (rf (Evidence-refute ev))
+           (note (cat (Suite-ext-mod su) ".lean is stale or hand-edited"))
+           (hit (vm/diag-hit-spans-snippet (out-of pf) slice (hit-spans ctx (cons (Case-thm c) (Case-helpers c)) nil))))
+      (cond
+        ((not (and (fx= (at st 1) 1) (s/contains (out-of st) note)))
+         (values "INVALID" (cat "checker did not report a stale extraction: " (brief st))))
+        ((not (fx= (at (Evidence-regen ev) 1) 0)) (values "INVALID" (cat "re-extraction failed: " (brief (Evidence-regen ev)))))
+        ((or (equal (Evidence-old-def ev) "") (equal (Evidence-new-def ev) "") (equal (Evidence-old-def ev) (Evidence-new-def ev)))
+         (values "INVALID" (cat "generated definition did not change: " (Case-def-name c))))
+        ((not (null (Evidence-drift ev))) (values "INVALID" (cat "signature drift: " (string-join (Evidence-drift ev) ", "))))
+        ((or (not (fx= (at (Evidence-olean ev) 1) 0)) (dirty? (out-of (Evidence-olean ev))))
+         (values "INVALID" (cat "mutated extraction does not compile: " (brief (Evidence-olean ev)))))
+        ((and (fx= (at pf 1) 0) (not (dirty? (out-of pf)))) (values "SURVIVED" "the frozen proof accepts the mutant"))
+        ((or (not (fx= (at pf 1) 1)) (equal hit ""))
+         (values "INVALID" (cat "no clean proof failure in the target or its named helpers: " (brief pf))))
+        ((not (sorry-tainted? (out-of pf) (cat (Suite-proof-mod su) "." (Case-thm c))))
+         (values "INVALID" (cat "the target theorem does not depend on the failure: " (brief pf))))
+        ((not (and (fx= (at rf 1) 0) (vm/check-refute-axioms-ok? (out-of rf) (list (cat "LeanMutant." (refute-name c))))))
+         (values "INVALID" (cat "Not TargetClaim is unproved: " (brief rf))))
+        (t (values "KILLED" hit)))))
+)

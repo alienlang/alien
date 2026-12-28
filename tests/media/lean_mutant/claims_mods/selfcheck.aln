@@ -1,0 +1,70 @@
+;;; tests/media/lean_mutant/claims_mods/selfcheck.aln -- Synthetic kill evidence, hostile scripts, and the classifier self-check.
+
+(module lean_mutant.claims_mods.selfcheck
+  (export blank-twins self-check)
+  (import str :as s)
+  (import lean_mutant.model :only (Case Case-thm Case-needle Case-repl Case-witness Suite-ext-mod Suite-proof-mod Suite-cases Ctx Ctx-suite Ctx-sources Ctx-spans Evidence make-Evidence Evidence-proof JobResult each keep-if script-error effect-error suite-error))
+  (import lean_mutant.claims_mods.contract :only (fake-report))
+  (import lean_mutant.claims_mods.refute :only (refute-name))
+  (import lean_mutant.claims_mods.classify :only (classify))
+  (import lean_mutant.claims_mods.self_check :only (res diag-at foreign-thm with-stage with-cases respell twin-of extract-check-ok?))
+
+  ;; Evidence for a genuine kill of c, with a synthetic diagnostic at the first line of its target theorem.
+  (def- good-evidence ((ctx Ctx) (c Case)) -> Evidence
+    (let* ((su (Ctx-suite ctx)) (q (cat "'" (Suite-proof-mod su) "." (Case-thm c) "' depends on axioms: [sorryAx]\n")))
+      (make-Evidence (res 1 (cat (Suite-ext-mod su) ".lean is stale or hand-edited: it differs")) (res 0 "") (res 0 "")
+        (res 1 (cat (diag-at ctx (Case-thm c) "error: unsolved goals") q))
+        (res 0 (cat "'LeanMutant." (refute-name c) "' depends on axioms: [propext]\n")) "old" "new" nil)))
+
+  ;; Stage outcomes that must never count as a kill: (stage . result).
+  (def- bad-stages ((ctx Ctx) (c Case)) -> (list (pair sym JobResult))
+    (let* ((thm (Case-thm c)) (su (Ctx-suite ctx)) (note (cat (Suite-ext-mod su) ".lean is stale or hand-edited"))
+           (q (cat "'" (Suite-proof-mod su) "." thm "' depends on axioms: [sorryAx]\n"))
+           (bad (lambda ((msg str)) (cons 'proof (res 1 (cat (diag-at ctx thm msg) q))))))
+      (list (cons 'stale (res 0 "")) (cons 'stale (res 2 note)) (cons 'stale (res 124 note)) (cons 'stale (res 1 "read error"))
+            (cons 'stale (res 1 "Other.lean is stale or hand-edited")) (cons 'regen (res 1 "")) (cons 'olean (res 1 ""))
+            (cons 'proof (res 0 "")) (cons 'proof (res 124 (at (Evidence-proof (good-evidence ctx c)) 2)))
+            (funcall bad "error: (deterministic) timeout at `whnf`, maximum number of heartbeats (200000) has been reached")
+            (funcall bad "error(lean.unknownIdentifier): Unknown identifier `x`") (funcall bad "error: unexpected token 'by'; expected term")
+            (cons 'proof (res 1 (cat (diag-at ctx (foreign-thm ctx c (map-keys (Ctx-spans ctx))) "error: unsolved goals") q)))
+            (cons 'proof (res 1 (diag-at ctx thm "error: unsolved goals")))
+            (cons 'refute (res 1 "error: Type mismatch")) (cons 'refute (res 0 "'LeanMutant.other' does not depend on any axioms\n"))
+            (cons 'refute (res 0 (cat "'LeanMutant." (refute-name c) "' depends on axioms: [sorryAx]\n"))))))
+
+  ;; Count bad stages that classify would still call KILLED.
+  (def- false-kills ((ctx Ctx) (c Case) (bads (list (pair sym JobResult))) (n i64)) -> i64
+    (if (null bads) n
+      (bind ((v str) (_w str)) (classify ctx c "/s/P.lean" (with-stage (good-evidence ctx c) (car (car bads)) (cdr (car bads))))
+        (false-kills ctx c (cdr bads) (if (equal v "KILLED") (fx+ n 1) n)))))
+
+  ;; c with a trailing blank or comment: different source bytes that must extract to the same Lean file.
+  (def blank-twins ((c Case)) -> (list Case)
+    (list (respell c "twin_space" (Case-needle c) (cat (Case-repl c) " ")) (respell c "twin_comment" (Case-needle c) (cat (Case-repl c) " ;; twin\n"))))
+
+  ;; Proof scripts that must be refused before Lean sees them, each built on c's genuine one.
+  (def- hostile-scripts ((c Case)) -> (list str)
+    (let ((w (Case-witness c)))
+      (append (list (cat "exact absurd (h 100 10 20 (by fx) (by fx) (by fx) (by fx)).1 (by native_decide)" (fake-report (cat "LeanMutant." (refute-name c))))
+                    "" (cat w "\nmacro") (cat w ")\n  (skip") (cat w " /- ") (cat w "\n  -- x") (cat w "\n  @[simp]"))
+        (each (lambda ((tail str)) (cat w "\n  " tail))
+          (list "macro (priority := high) x : command => y" "local macro x : tactic => y" "set_option debug.skipKernelTC true in decide +kernel"
+                "axiom cheat : False" "have : True := by native_decide" "have : True := by decide +native" "exact Lean.ofReduceBool _ _ rfl"
+                "#eval 1" "run_tac x" "end LeanMutant" "sorry")))))
+
+  ;; Prove on synthetic inputs that the classifier, script filter and inventory check fail closed; "" when they do.
+  (def self-check ((ctx Ctx)) -> str
+    (let* ((su (Ctx-suite ctx)) (cs (Suite-cases su)) (c (car cs)) (srcs (Ctx-sources ctx))
+           (refused (lambda ((bad (list Case)) (why str)) -> bool (s/contains (suite-error (with-cases su bad) srcs) why))))
+      (bind ((v str) (why str)) (classify ctx c "/s/P.lean" (good-evidence ctx c))
+        (cond ((not (equal v "KILLED")) (cat "complete evidence was not a kill: " why))
+              ((not (fx= (false-kills ctx c (bad-stages ctx c) 0) 0)) "incomplete evidence was classified KILLED")
+              ((not (and (funcall refused nil "no mutants") (funcall refused (cons c cs) "duplicate mutant id")
+                         (or (funcall refused (cdr cs) "without a mutant") (funcall refused (cdr cs) "mutant count"))))
+               "an empty, duplicated or shortened suite was accepted")
+              ((not (funcall refused (cons (twin-of ctx c) cs) "duplicate effective mutation"))
+               "two spellings of one mutation were accepted")
+              ((not (equal (effect-error (cons c (blank-twins c)) srcs (make-map)) "")) "blank twins do not have distinct sources")
+              ((not (extract-check-ok?)) "two cases with one extraction were accepted")
+              ((pairp (keep-if (lambda ((w str)) (equal (script-error w) "")) (hostile-scripts c) nil)) "a hostile proof script was accepted")
+              (t "")))))
+)

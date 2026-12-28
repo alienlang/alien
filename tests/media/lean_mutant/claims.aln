@@ -1,193 +1,59 @@
-;;; Frozen contract claims, proof slices, verdict classification, and the classifier self-check for the Lean mutant harness.
+;;; tests/media/lean_mutant/claims.aln -- Frozen contract claims, proof slices, verdict classification, and the classifier self-check for the Lean mutant harness.
 
 (module lean_mutant.claims
   (export entry-name claim-decl tactics-source claim-context refute-name tactic-block refute-body decoy-body forgeries audit-source claims-source slice-source hit-spans classify blank-twins self-check)
-  (import str :as s)
   (import verify_mutants :as vm)
-  (import lean_mutant.model :only (Case Case-id Case-thm Case-def-name Case-needle Case-repl Case-helpers Case-witness Suite-ext-mod Suite-proof-mod Suite-prefix Suite-cases Ctx Ctx-suite Ctx-sources Ctx-proof Ctx-spans Ctx-contract Evidence make-Evidence Evidence-stale Evidence-regen Evidence-olean Evidence-proof Evidence-refute Evidence-old-def Evidence-new-def Evidence-drift JobResult each keep-if out-of brief dirty? script-error effect-error suite-error))
-  (import lean_mutant.claims_mods.contract :only (top-colon lean-header model-inst fake-report))
-  (import lean_mutant.claims_mods.slices :only (fill-vec closure dropped-lines slice-lines))
-  (import lean_mutant.claims_mods.verdicts :only (sorry-tainted?))
-  (import lean_mutant.claims_mods.self_check :only (res diag-at foreign-thm with-stage with-cases respell twin-of extract-check-ok?))
+  (import lean_mutant.model :only (Case Ctx Evidence))
+  (import lean_mutant.claims_mods.entry :as entry)
+  (import lean_mutant.claims_mods.refute :as refute)
+  (import lean_mutant.claims_mods.sources :as sources)
+  (import lean_mutant.claims_mods.classify :as classify)
+  (import lean_mutant.claims_mods.selfcheck :as selfcheck)
 
-  ;; Theorem name of a contract entry, or "" for a definition.
-  (def entry-name ((e str)) -> str (if (s/starts-with e "theorem ") (cadr (s/split-ws e)) ""))
+  ;; Theorem name of a contract entry; see claims_mods/entry.
+  (def entry-name ((e str)) -> str (entry/entry-name e))
 
-  ;; Contract entry of theorem thm, or "".
-  (def- entry-of ((entries (list str)) (thm str)) -> str
-    (cond ((null entries) "") ((equal (entry-name (car entries)) thm) (car entries)) (t (entry-of (cdr entries) thm))))
+  ;; Frozen claim declaration; see claims_mods/entry.
+  (def claim-decl ((ctx Ctx) (thm str)) -> str (entry/claim-decl ctx thm))
 
-  ;; `def TargetClaim : Prop` holding the closed frozen statement of thm verbatim, or "" when the contract lacks it.
-  (def claim-decl ((ctx Ctx) (thm str)) -> str
-    (let* ((e (entry-of (Ctx-contract ctx) thm)) (start (fx+ 8 (len thm)))
-           (colon (if (equal e "") -1 (top-colon e start 0))))
-      (if (fx< colon 0) ""
-        (let ((binders (s/trim (cat (Suite-prefix (Ctx-suite ctx)) " " (s/trim (sub e start colon))))))
-          (cat "def TargetClaim : Prop :=\n" (if (equal binders "") "" (cat "    forall " binders ",\n"))
-               "   " (sub e (fx+ colon 1) (len e)) "\n\n")))))
+  ;; Shared tactics source; see claims_mods/sources.
+  (def tactics-source () -> str (sources/tactics-source))
 
-  ;; Shared tactics, compiled once so that no case module declares a macro: the fixnum identities the refactor controls
-  ;; need, and `refute_by e`, which contradicts the claim instance e by evaluation after discharging its range premises.
-  (def tactics-source () -> str
-    (cat "import AlienPrelude\nimport AlienTypedPrelude\nopen AlienPrelude AlienTypedPrelude\nnamespace LeanMutant\n\n"
-         "theorem fix_wrap {n : Int} (h : -1152921504606846976 <= n /\\ n < 1152921504606846976) : aFxWrap n = n :=\n"
-         "  alien_fxWrap_of_bounds h\n\n"
-         "theorem fix_add_zero {n : Int} (h : -1152921504606846976 <= n /\\ n < 1152921504606846976) : aFxAddInt n 0 = n := by\n"
-         "  simp only [aFxAddInt, fix_wrap h, show aFxWrap 0 = 0 from rfl, Int.add_zero]\n\n"
-         "macro \"fx\" : tactic => `(tactic| exact And.intro (by decide) (by decide))\n"
-         "macro \"refute_by \" e:term : tactic => `(tactic| (apply absurd $e <;> first | fx | decide))\n\nend LeanMutant\n"))
+  ;; Generated-proof claim context; see claims_mods/entry.
+  (def claim-context ((ctx Ctx) (thm str)) -> str (entry/claim-context ctx thm))
 
-  ;; Everything a generated proof may depend on: the frozen claim of thm and its context.
-  (def claim-context ((ctx Ctx) (thm str)) -> str (cat (lean-header ctx "") (claim-decl ctx thm) (model-inst ctx)))
+  ;; Refutation name; see claims_mods/refute.
+  (def refute-name ((c Case)) -> str (refute/refute-name c))
 
-  (def refute-name ((c Case)) -> str (cat "refute_" (car (s/split-str (Case-id c) "_"))))
+  ;; Closed tactic block; see claims_mods/refute.
+  (def tactic-block ((intro str) (w str)) -> str (refute/tactic-block intro w))
 
-  ;; Script w as one closed tactic block after `intro`, so Lean itself rejects a command inside it.
-  (def tactic-block ((intro str) (w str)) -> str (cat "by\n" intro "  (\n    " (s/replace-all w "\n" "\n  ") "\n  )"))
+  ;; Not TargetClaim body; see claims_mods/refute.
+  (def refute-body ((c Case)) -> str (refute/refute-body c))
 
-  ;; `Not TargetClaim` for one case.
-  (def refute-body ((c Case)) -> str (tactic-block "  intro h\n" (Case-witness c)))
+  ;; Unrelated true refutation; see claims_mods/refute.
+  (def decoy-body () -> str (refute/decoy-body))
 
-  ;; A true refutation of an unrelated claim, which must not pass for `Not TargetClaim`.
-  (def decoy-body () -> str "(show Not ((0 : Int) = 1) by decide)")
+  ;; Forged refutations; see claims_mods/refute.
+  (def forgeries ((c Case)) -> (list (tuple str str str)) (refute/forgeries c))
 
-  ;; Forged refutations of the control's true claim, which Lean accepts: (id, body, what the audit must report). `cheat` closes
-  ;; False with the kernel switched off. The first also prints a clean axiom report and redefines `#print axioms`.
-  (def forgeries ((c Case)) -> (list (tuple str str str))
-    (let ((cheat "by\n  intro _h\n  exact (by set_option debug.skipKernelTC true in decide +kernel : False)"))
-      (list (vec "forged:command" (cat cheat (fake-report (cat "LeanMutant." (refute-name c)))) "audit: unexpected declaration: LeanMutant")
-            (vec "forged:native" "by\n  intro _h\n  exact absurd (by native_decide : (2 : Nat) + 2 = 4) (by set_option debug.skipKernelTC true in decide +kernel)"
-                 "native_decide")
-            (vec "forged:kernel" cheat "(kernel)"))))
+  ;; Trusted Refute.olean audit source; see claims_mods/sources.
+  (def audit-source ((ctx Ctx) (thm str) (name str) (goal str) (dir str)) -> str (sources/audit-source ctx thm name goal dir))
 
-  ;; Trusted check of <dir>/Refute.olean, read as data so that none of its macros, options or extensions take effect. It must
-  ;; repeat the frozen context exactly and may add only theorems and the target's own safe definitions; the kernel then
-  ;; rechecks each addition on top of the frozen context, and the axiom report comes from that rebuilt environment.
-  (def audit-source ((ctx Ctx) (thm str) (name str) (goal str) (dir str)) -> str
-    (cat "import Lean\n" (claim-context ctx thm) "end LeanMutant\n\nopen Lean in\n#eval show CoreM Unit from do\n"
-         "  let target := `LeanMutant." name "\n"
-         "  let (data, _) <- readModuleData \"" dir "/Refute.olean\"\n"
-         "  let frozen := (<- getEnv).toKernelEnv\n"
-         "  let mut added : Std.HashMap Name ConstantInfo := {}\n"
-         "  for c in data.constants do\n"
-         "    match frozen.find? c.name with\n"
-         "    | some d =>\n"
-         "      unless d.levelParams == c.levelParams && d.type == c.type && d.value? true == c.value? true do\n"
-         "        throwError \"audit: changed declaration: {c.name}\"\n"
-         "    | none =>\n"
-         "      let ok : Bool := match c with\n"
-         "        | .thmInfo _ => true\n"
-         "        | .defnInfo d => target.isPrefixOf d.name && d.safety == .safe\n"
-         "        | _ => false\n"
-         "      unless ok do throwError \"audit: unexpected declaration: {c.name}\"\n"
-         "      added := added.insert c.name c\n"
-         "  let env := Environment.ofKernelEnv (<- frozen.replay added)\n"
-         "  let some (.thmInfo proof) := env.find? target | throwError \"audit: missing theorem\"\n"
-         "  let claim := mkConst `LeanMutant.TargetClaim\n"
-         "  unless proof.type == " goal " do throwError \"audit: wrong statement\"\n"
-         "  let axioms := (<- withEnv env (collectAxioms target)).toList\n"
-         "  IO.println (if axioms.isEmpty then s!\"'{target}' does not depend on any axioms\"\n"
-         "    else s!\"'{target}' depends on axioms: {axioms}\")\n"))
+  ;; Clean proof module source; see claims_mods/sources.
+  (def claims-source ((ctx Ctx) (thms (list str)) (acc str)) -> str (sources/claims-source ctx thms acc))
 
-  ;; The clean proof module must establish every targeted claim exactly as the harness writes it.
-  (def claims-source ((ctx Ctx) (thms (list str)) (acc str)) -> str
-    (if (null thms) (cat (lean-header ctx (Suite-proof-mod (Ctx-suite ctx))) acc "end LeanMutant\n")
-      (claims-source ctx (cdr thms)
-        (cat acc "namespace For_" (car thms) "\n" (claim-decl ctx (car thms)) "theorem bound : TargetClaim := @"
-             (Suite-proof-mod (Ctx-suite ctx)) "." (car thms) "\nend For_" (car thms) "\n\n"))))
+  ;; Reduced proof slice source; see claims_mods/sources.
+  (def slice-source ((ctx Ctx) (thm str)) -> str (sources/slice-source ctx thm))
 
-  ;; Proof file reduced to its definitions, the target theorem and the lemmas that theorem uses, at unchanged lines.
-  (def slice-source ((ctx Ctx) (thm str)) -> str
-    (let* ((lines (Ctx-proof ctx)) (spans (Ctx-spans ctx))
-           (keep (closure (list thm) (fill-vec lines (vec-make (len lines) "") 0) spans (make-map))))
-      (cat (slice-lines lines 1 (dropped-lines (map-keys spans) spans keep (make-map)) nil)
-           "\n#print axioms " (Suite-proof-mod (Ctx-suite ctx)) "." thm "\n")))
+  ;; Proof-failure spans; see claims_mods/classify.
+  (def hit-spans ((ctx Ctx) (names (list str)) (acc (list vm/ThmSpan))) -> (list vm/ThmSpan) (classify/hit-spans ctx names acc))
 
-  ;; Spans in which a proof failure may surface: the target theorem and the named helpers. Empty when one is unknown.
-  (def hit-spans ((ctx Ctx) (names (list str)) (acc (list vm/ThmSpan))) -> (list vm/ThmSpan)
-    (if (null names) acc
-      (let ((sp (get-or (Ctx-spans ctx) (car names) (vm/make-ThmSpan -1 -1 -1 -1))))
-        (if (fx< (vm/ThmSpan-lo sp) 1) nil (hit-spans ctx (cdr names) (cons sp acc))))))
+  ;; Mutant verdict classification; see claims_mods/classify.
+  (def classify ((ctx Ctx) (c Case) (slice str) (ev Evidence)) -> (values str str) (classify/classify ctx c slice ev))
 
-  ;; Classify one mutant. Every gap in the evidence is INVALID; only a refutation of the frozen claim is KILLED.
-  (def classify ((ctx Ctx) (c Case) (slice str) (ev Evidence)) -> (values str str)
-    (let* ((su (Ctx-suite ctx)) (st (Evidence-stale ev)) (pf (Evidence-proof ev)) (rf (Evidence-refute ev))
-           (note (cat (Suite-ext-mod su) ".lean is stale or hand-edited"))
-           (hit (vm/diag-hit-spans-snippet (out-of pf) slice (hit-spans ctx (cons (Case-thm c) (Case-helpers c)) nil))))
-      (cond
-        ((not (and (fx= (at st 1) 1) (s/contains (out-of st) note)))
-         (values "INVALID" (cat "checker did not report a stale extraction: " (brief st))))
-        ((not (fx= (at (Evidence-regen ev) 1) 0)) (values "INVALID" (cat "re-extraction failed: " (brief (Evidence-regen ev)))))
-        ((or (equal (Evidence-old-def ev) "") (equal (Evidence-new-def ev) "") (equal (Evidence-old-def ev) (Evidence-new-def ev)))
-         (values "INVALID" (cat "generated definition did not change: " (Case-def-name c))))
-        ((not (null (Evidence-drift ev))) (values "INVALID" (cat "signature drift: " (string-join (Evidence-drift ev) ", "))))
-        ((or (not (fx= (at (Evidence-olean ev) 1) 0)) (dirty? (out-of (Evidence-olean ev))))
-         (values "INVALID" (cat "mutated extraction does not compile: " (brief (Evidence-olean ev)))))
-        ((and (fx= (at pf 1) 0) (not (dirty? (out-of pf)))) (values "SURVIVED" "the frozen proof accepts the mutant"))
-        ((or (not (fx= (at pf 1) 1)) (equal hit ""))
-         (values "INVALID" (cat "no clean proof failure in the target or its named helpers: " (brief pf))))
-        ((not (sorry-tainted? (out-of pf) (cat (Suite-proof-mod su) "." (Case-thm c))))
-         (values "INVALID" (cat "the target theorem does not depend on the failure: " (brief pf))))
-        ((not (and (fx= (at rf 1) 0) (vm/check-refute-axioms-ok? (out-of rf) (list (cat "LeanMutant." (refute-name c))))))
-         (values "INVALID" (cat "Not TargetClaim is unproved: " (brief rf))))
-        (t (values "KILLED" hit)))))
+  ;; Blank-or-comment twins; see claims_mods/selfcheck.
+  (def blank-twins ((c Case)) -> (list Case) (selfcheck/blank-twins c))
 
-  ;; Evidence for a genuine kill of c, with a synthetic diagnostic at the first line of its target theorem.
-  (def- good-evidence ((ctx Ctx) (c Case)) -> Evidence
-    (let* ((su (Ctx-suite ctx)) (q (cat "'" (Suite-proof-mod su) "." (Case-thm c) "' depends on axioms: [sorryAx]\n")))
-      (make-Evidence (res 1 (cat (Suite-ext-mod su) ".lean is stale or hand-edited: it differs")) (res 0 "") (res 0 "")
-        (res 1 (cat (diag-at ctx (Case-thm c) "error: unsolved goals") q))
-        (res 0 (cat "'LeanMutant." (refute-name c) "' depends on axioms: [propext]\n")) "old" "new" nil)))
-
-  ;; Stage outcomes that must never count as a kill: (stage . result).
-  (def- bad-stages ((ctx Ctx) (c Case)) -> (list (pair sym JobResult))
-    (let* ((thm (Case-thm c)) (su (Ctx-suite ctx)) (note (cat (Suite-ext-mod su) ".lean is stale or hand-edited"))
-           (q (cat "'" (Suite-proof-mod su) "." thm "' depends on axioms: [sorryAx]\n"))
-           (bad (lambda ((msg str)) (cons 'proof (res 1 (cat (diag-at ctx thm msg) q))))))
-      (list (cons 'stale (res 0 "")) (cons 'stale (res 2 note)) (cons 'stale (res 124 note)) (cons 'stale (res 1 "read error"))
-            (cons 'stale (res 1 "Other.lean is stale or hand-edited")) (cons 'regen (res 1 "")) (cons 'olean (res 1 ""))
-            (cons 'proof (res 0 "")) (cons 'proof (res 124 (at (Evidence-proof (good-evidence ctx c)) 2)))
-            (funcall bad "error: (deterministic) timeout at `whnf`, maximum number of heartbeats (200000) has been reached")
-            (funcall bad "error(lean.unknownIdentifier): Unknown identifier `x`") (funcall bad "error: unexpected token 'by'; expected term")
-            (cons 'proof (res 1 (cat (diag-at ctx (foreign-thm ctx c (map-keys (Ctx-spans ctx))) "error: unsolved goals") q)))
-            (cons 'proof (res 1 (diag-at ctx thm "error: unsolved goals")))
-            (cons 'refute (res 1 "error: Type mismatch")) (cons 'refute (res 0 "'LeanMutant.other' does not depend on any axioms\n"))
-            (cons 'refute (res 0 (cat "'LeanMutant." (refute-name c) "' depends on axioms: [sorryAx]\n"))))))
-
-  ;; Count bad stages that classify would still call KILLED.
-  (def- false-kills ((ctx Ctx) (c Case) (bads (list (pair sym JobResult))) (n i64)) -> i64
-    (if (null bads) n
-      (bind ((v str) (_w str)) (classify ctx c "/s/P.lean" (with-stage (good-evidence ctx c) (car (car bads)) (cdr (car bads))))
-        (false-kills ctx c (cdr bads) (if (equal v "KILLED") (fx+ n 1) n)))))
-
-  ;; c with a trailing blank or comment: different source bytes that must extract to the same Lean file.
-  (def blank-twins ((c Case)) -> (list Case)
-    (list (respell c "twin_space" (Case-needle c) (cat (Case-repl c) " ")) (respell c "twin_comment" (Case-needle c) (cat (Case-repl c) " ;; twin\n"))))
-
-  ;; Proof scripts that must be refused before Lean sees them, each built on c's genuine one.
-  (def- hostile-scripts ((c Case)) -> (list str)
-    (let ((w (Case-witness c)))
-      (append (list (cat "exact absurd (h 100 10 20 (by fx) (by fx) (by fx) (by fx)).1 (by native_decide)" (fake-report (cat "LeanMutant." (refute-name c))))
-                    "" (cat w "\nmacro") (cat w ")\n  (skip") (cat w " /- ") (cat w "\n  -- x") (cat w "\n  @[simp]"))
-        (each (lambda ((tail str)) (cat w "\n  " tail))
-          (list "macro (priority := high) x : command => y" "local macro x : tactic => y" "set_option debug.skipKernelTC true in decide +kernel"
-                "axiom cheat : False" "have : True := by native_decide" "have : True := by decide +native" "exact Lean.ofReduceBool _ _ rfl"
-                "#eval 1" "run_tac x" "end LeanMutant" "sorry")))))
-
-  ;; Prove on synthetic inputs that the classifier, script filter and inventory check fail closed; "" when they do.
-  (def self-check ((ctx Ctx)) -> str
-    (let* ((su (Ctx-suite ctx)) (cs (Suite-cases su)) (c (car cs)) (srcs (Ctx-sources ctx))
-           (refused (lambda ((bad (list Case)) (why str)) -> bool (s/contains (suite-error (with-cases su bad) srcs) why))))
-      (bind ((v str) (why str)) (classify ctx c "/s/P.lean" (good-evidence ctx c))
-        (cond ((not (equal v "KILLED")) (cat "complete evidence was not a kill: " why))
-              ((not (fx= (false-kills ctx c (bad-stages ctx c) 0) 0)) "incomplete evidence was classified KILLED")
-              ((not (and (funcall refused nil "no mutants") (funcall refused (cons c cs) "duplicate mutant id")
-                         (or (funcall refused (cdr cs) "without a mutant") (funcall refused (cdr cs) "mutant count"))))
-               "an empty, duplicated or shortened suite was accepted")
-              ((not (funcall refused (cons (twin-of ctx c) cs) "duplicate effective mutation"))
-               "two spellings of one mutation were accepted")
-              ((not (equal (effect-error (cons c (blank-twins c)) srcs (make-map)) "")) "blank twins do not have distinct sources")
-              ((not (extract-check-ok?)) "two cases with one extraction were accepted")
-              ((pairp (keep-if (lambda ((w str)) (equal (script-error w) "")) (hostile-scripts c) nil)) "a hostile proof script was accepted")
-              (t "")))))
-)
+  ;; Classifier self-check; see claims_mods/selfcheck.
+  (def self-check ((ctx Ctx)) -> str (selfcheck/self-check ctx)))

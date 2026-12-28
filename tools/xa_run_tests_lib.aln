@@ -1514,7 +1514,20 @@
       "tests/stdlib/media/jpeg_checked_mods/hardening_round2.aln"
       "tests/stdlib/media/jpeg_checked_mods/hardening_round3.aln"
       "tests/stdlib/media/png/adam7_mods/a7_strip_direct.aln"
-      "tests/stdlib/media/png/adam7_mods/a7_strip_palette.aln"))
+      "tests/stdlib/media/png/adam7_mods/a7_strip_palette.aln"
+      "tests/game/games_wasm_ops_a_mods/hotreload_part1.aln"
+      "tests/game/games_wasm_ops_a_mods/hotreload_part2.aln"
+      "tests/media/lean_mutant/claims_mods/classify.aln"
+      "tests/media/lean_mutant/claims_mods/entry.aln"
+      "tests/media/lean_mutant/claims_mods/refute.aln"
+      "tests/media/lean_mutant/claims_mods/selfcheck.aln"
+      "tests/media/lean_mutant/claims_mods/sources.aln"
+      "tests/media/meta_mods/jpeg_orientation_cross.aln"
+      "tests/media/meta_mods/jpeg_orientation_geom.aln"
+      "tests/media/meta_mods/jpeg_orientation_icc.aln"
+      "tests/media/sdk_contract_mods/media_contracts_probe.aln"
+      "tests/media/sdk_contract_mods/media_contracts_roi.aln"
+      "tests/media/sdk_contract_mods/media_contracts_wasm.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.
