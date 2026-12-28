@@ -796,10 +796,41 @@
       (if (s/ends-with gemm "bf16=0") (print (cat "[SKIP] " label " bf16 GEMM: AVX-512_BF16 not found")) nil)
       t)))
 
-;; Native code generation on x86-64, where the packed GEMM engines need AVX-512.
-(def- native-flags () -> (list str) !exec
+;; Count non-overlapping occurrences of needle in hay starting at byte offset off.
+(def- count-substr ((hay str) (needle str) (off i64) (acc i64)) -> i64
+  (let ((idx (string-find hay needle off)))
+    (if (fx< idx 0) acc (count-substr hay needle (fx+ idx (len needle)) (fx+ acc 1)))))
+
+;; True iff diag (with all whitespace runs, including line breaks, folded to single spaces) has >= 1
+;; exact Clang 18 AVX10.1-256 promotion diagnostic and every invalid-feature-combination /
+;; -Winvalid-feature-combination diagnostic across the whole output is that exact promotion.
+(def- only-avx10-1-promo-p ((diag str)) -> bool
+  (let* ((norm (string-join (s/split-ws diag) " "))
+         (np (count-substr norm "invalid feature combination: +avx10.1-256; will be promoted to avx10.1-512" 0 0))
+         (ni (count-substr norm "invalid feature combination" 0 0))
+         (nw (count-substr norm "-Winvalid-feature-combination" 0 0)))
+    (and (fx> np 0) (fx= np ni) (fx= np nw))))
+
+;; Native code generation flags for cc on x86-64, where the packed GEMM engines need AVX-512.
+;; Clang 18 -march=native on AVX10.1 hosts promotes +avx10.1-256 to avx10.1-512 and emits
+;; -Winvalid-feature-combination under -Werror; probe cc on a temp source file and append
+;; -Wno-invalid-feature-combination only when every feature-combination diagnostic is that
+;; exact promotion and retrying with the flag clears the probe compile.
+(def- native-flags ((cc str) (dir str)) -> (list str) (!fs !exec)
   (let ((r (sh/exec-cmd (list "uname" "-m") "")))
-    (if (s/starts-with (at r 1) "x86_64") (list "-march=native") nil)))
+    (if (not (s/starts-with (at r 1) "x86_64"))
+      nil
+      (let* ((psrc (sh/path-join dir "native_probe.c"))
+             (obj (sh/path-join dir "native_probe.o"))
+             (_w (write-file psrc "int xa_native_probe(void){return 0;}\n"))
+             (p (sh/exec-cmd (list cc "-std=gnu11" "-march=native" "-Werror" "-c" psrc "-o" obj) ""))
+             (diag (cat (at p 1) "\n" (at p 2))))
+        (if (and (not (fx= (at p 0) 0))
+                 (only-avx10-1-promo-p diag)
+                 (fx= (at (sh/exec-cmd (list cc "-std=gnu11" "-march=native" "-Werror"
+                                             "-Wno-invalid-feature-combination" "-c" psrc "-o" obj) "") 0) 0))
+          (list "-march=native" "-Wno-invalid-feature-combination")
+          (list "-march=native"))))))
 
 ;; Checks the harness under the host compiler, Clang trapping UBSan and Valgrind.
 (def- run-all! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -811,10 +842,11 @@
                                   (gemm-src) "\n" (sweep-src) "\n")))
          (clang (sh/which "clang"))
          (vg (sh/which "valgrind")))
-    (run-harness! (list (build! cc pdir "gemm-qmm" src (cons "-O2" (native-flags)) (cdr ov))) "host compiler")
+    (run-harness! (list (build! cc pdir "gemm-qmm" src (cons "-O2" (native-flags cc pdir)) (cdr ov))) "host compiler")
     (if (stringp clang)
       (run-harness! (list (build! clang pdir "gemm-qmm-ubsan" src
-                            (append (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") (native-flags)) (cdr ov)))
+                            (append (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined")
+                                    (native-flags clang pdir)) (cdr ov)))
                     "Clang trapping UBSan")
       (print "[SKIP] Clang trapping UBSan: clang not found"))
     (if (stringp vg)
