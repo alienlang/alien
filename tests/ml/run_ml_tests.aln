@@ -492,14 +492,35 @@
     ("cpu/hot_kernels" "m66_cpu_opt_hot_batch20_test" ok)
     ("cpu/hot_kernels" "m67_cpu_opt_hot_batch21_test" ok)))
 
+;; The tally with its check counter set to ord.
+(def- tally-at-ord (tally ord)
+  (append (list (at tally 0) (at tally 1) (at tally 2) ord) (cddr (cddr tally))))
+
+;; m45 with its GC64K row right after its -O2 row in the same part. The 12 child compiler checks of m45 do not depend on
+;; the mode, so GC64K runs only the in-process checks once -O2 has passed here, and everything when it has not. Both
+;; rows keep their two places in the check count, so no other check changes part.
+(def- run-m45-rows (repo-dir alien file marker tally) (!io !exec)
+  (let* ((name "m45_cpu_opt_hot_batch2_test")
+         (full (vec 'strict-tail marker "0"))
+         (t0 (if (ml-fast-p) tally (run-modes repo-dir alien name file nil full (list 'o1) tally)))
+         (t1 (run-modes repo-dir alien name file nil full (list 'o2) t0))
+         (again (tally-at-ord t1 (at t0 3)))
+         (t2 (if (fx> (at t1 0) (at t0 0))
+               (run-modes-entry repo-dir alien name file nil "main-in-process"
+                 (vec 'strict-tail "M45_CPU_OPT_HOT_B2_IN_PROCESS_OK" "0") (list 'o1gc) again)
+               (run-modes repo-dir alien name file nil full (list 'o1gc) again))))
+    (tally-at-ord t2 (fx+ (at t0 3) 2))))
+
 ;; Runs each (file . marker) suite in every mode with a strict final-lines check, labelled by its file name.
 (def- run-strict-suites (repo-dir alien rows tally) (!io !exec)
   (if (null rows)
     tally
     (let* ((file (caar rows)) (base (sh/basename file)))
       (run-strict-suites repo-dir alien (cdr rows)
-        (run-modes repo-dir alien (sub base 0 (fx- (len base) 4)) file
-          nil (vec 'strict-tail (cdar rows) "0") (ml-modes) tally)))))
+        (if (equal base "m45_cpu_opt_hot_batch2_test.aln")
+          (run-m45-rows repo-dir alien file (cdar rows) tally)
+          (run-modes repo-dir alien (sub base 0 (fx- (len base) 4)) file
+            nil (vec 'strict-tail (cdar rows) "0") (ml-modes) tally))))))
 
 ;; Run the M0 suite: --caps none purity check on all 4 M0 modules plus m0_num_test across all modes.
 (def run-m0 (repo-dir alien tmp-dir tally) (!io !fs !exec !try)
