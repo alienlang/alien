@@ -16,10 +16,11 @@
 (def- sources () -> (vec str)
   (vec "am_wasm_exports_s.als" "am_wasm_memory_s.als" "am_wasm_exports.c" "am_wasm_aot_exports.c" "build_wasm.aln"))
 
-;; The allowlist distinguishes local helpers and hidden leaf entries from undeclared symbols.
+;; The allowlist distinguishes local helpers and hidden leaf entries from undeclared symbols. The linker supplies
+;; __heap_base.
 (def- leaves ((mem bool)) -> (tuple str (list str))
   (vec "am_wasm_s_"
-    (if mem (list "am_wasm_s_plan" "am_wasm_s_region")
+    (if mem (list "am_wasm_s_plan" "am_wasm_s_region" "__heap_base")
       (list "am_wasm_s_state" "am_wasm_s_admit" "am_wasm_s_tier" "am_wasm_s_seed" "am_wasm_s_buffer" "am_wasm_s_pending" "am_wasm_s_output" "am_wasm_s_replay" "am_wasm_s_aot" "am_wasm_s_spring_valid"
             "am_wasm_s_handle" "am_wasm_s_varlist_valid" "am_wasm_s_window" "am_wasm_s_varlist_clear" "am_wasm_s_tape_stage" "am_wasm_s_tape_commit" "am_wasm_s_tape_info" "am_wasm_s_sticky"))))
 
@@ -40,7 +41,7 @@
                         (list "--air-file" mir "--obj-file" obj)))))
          (bytes (read-file obj))
          (rc (if wasm (oa/audit-wasm (leaves mem) bytes) (oa/audit-elf (leaves mem) bytes mach))))
-    (if (= rc 0) (print (cat "[OK] " stem " " target ": verified, exact hidden leaf set, 0 UND"))
+    (if (= rc 0) (print (cat "[OK] " stem " " target ": verified, exact hidden leaf set" (if mem ", __heap_base from the linker" ", 0 UND")))
       (error (cat "Unexpected symbols in " obj)))
     0))
 
