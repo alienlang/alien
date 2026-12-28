@@ -165,7 +165,7 @@
     "win64_net_proto_extra_parity_test.aln"
     "win64_boot_blob_ambp_meta_orient_num_cast_parity_test.aln"
     "win64_db_query_plan_parity_test.aln"
-    "win64_net_dns_ws_http_parity_test.aln"
+    "win64_net_proto_mods_parity_test.aln"
     "win64_geom_ui_render_parity_test.aln"))
 
 ;; Partition discovered paths into `(cons heavy-paths rest-paths)` in O(N) using `hmap`. When folders share a
