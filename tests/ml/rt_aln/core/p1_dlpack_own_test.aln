@@ -1,0 +1,1615 @@
+;;; tests/ml/rt_aln/core/p1_dlpack_own_test.aln -- The five imported-DLPack ownership rules.
+;;;
+;;; The producer side of this suite is real. Descriptors are hand-built at literal LP64
+;;; offsets, the way another framework lays them out, and their deleters count themselves in
+;;; manager_ctx, so an exact call count here is a count of foreign calls actually made. The
+;;; session side is a spy instead of a GPU: its drain can be told to fail, and its runtime
+;;; release counts host frees and device frees separately, which is how the suite can say
+;;; that an external slot reached neither free nor cuMemFree. CUDA data pointers are aligned
+;;; addresses that nothing dereferences.
+;;;
+;;; The export cases stop at the ledger gate, because building a descriptor a consumer can
+;;; hold also means pinning the buffer for as long as that consumer keeps it, and the gate
+;;; alone does not pin anything. What this suite proves is which kinds may go out at all, plus
+;;; the exact entry an exporter would be allowed to describe.
+;;;
+;;; Each rule gets its own suite, and the mixed destroy cases run the same tensors through
+;;; dl-own-retire-all!, because a rule that only holds for a single free isn't a rule the
+;;; session can rely on. The re-entrant deleters do the rude things a real producer might:
+;;; they inspect their own slot, try to retire and export it again, register a fresh tensor
+;;; in it, retire a neighboring slot in the middle of a destroy, and try to free the ledger
+;;; they are being called from.
+;;;
+;;; Retiring, rebinding, and exporting all take the generation of the entry the caller holds.
+;;; The suites below retire with whatever generation a slot currently carries, and also drive
+;;; the stale-generation refusals: a late second free must never touch the tensor that reused
+;;; the slot. Other suites pin the reader against every accepted descriptor shape (all ten
+;;; dtypes, both layouts, a byte offset, a zero-sized dim, and a size-1 axis whose stride no
+;;; check may look at), against every refusal that names a cause, against a ledger that
+;;; refuses to be freed under a drain, a release, a deleter, or a destroy walk, and against a
+;;; producer descriptor mapped read-only, which retirement must finish without writing to.
+;;; The raising suite drives retirements whose drain or release raises: the caller catches
+;;; the error, the slot is quarantined or retired as the callback never confirmed or never
+;;; completed, and the ledger frees afterward instead of reporting itself busy.
+;;;
+;;;   build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/core/p1_dlpack_own_test.aln --link-exe /tmp/p1_dlpack_own_test \
+;;;     --link-lib dl --link-lib pthread --link-lib m
+;;;   /tmp/p1_dlpack_own_test
+
+(import str :as s)
+(import core.dlpack_own :as o)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-getpagesize "getpagesize" () -> i32)
+(extern-c c-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
+
+;; Count one passing check, or abort naming the check that failed.
+(def- chk ((c int) (label str) (ok bool)) -> i64 !ffi
+  (if ok
+    (progn (ffi-write-i64 c 0 (+ (ffi-read-i64 c 0) 1)) 0)
+    (error (cat "p1_dlpack_own_test FAIL: " label))))
+
+;; Assert a refusal with an exact wire code and a message that names the cause.
+(def- chk-err ((c int) (label str) (res (pair sym any)) (code str) (want str)) -> i64 !ffi
+  (chk c (cat label " expected " code " about " want ", got " (format-sexp res))
+       (and (not (o/rt-ok? res)) (equal (o/rt-err-code res) code)
+            (s/contains (o/rt-err-msg res) want))))
+
+;; Unwrap an ok result or fail with the module's own reason.
+(def- must-ok ((label str) (res (pair sym any))) -> any
+  (if (o/rt-ok? res) (cdr res) (error (cat "p1_dlpack_own_test " label " expected ok, got: " (format-sexp res)))))
+
+;; Zero n bytes at p so hand-built blocks start from a known state.
+(def- zero-block ((p int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-i64 p i 0) (zero-block p (fx+ i 8) n))))
+
+;; One zeroed C block.
+(def- alloc ((n i64)) -> int !ffi
+  (let ((p (c-malloc n)))
+    (if (= p 0) (error "p1_dlpack_own_test: malloc failed") (progn (zero-block p 0 n) p))))
+
+;; An aligned fake device address near 2^40. Nothing reads through it.
+(def- dev-ptr ((k int)) -> int
+  (+ 1099511627776 (* k 2097152)))
+
+;; mmap MAP_FAILED as an unsigned 64-bit value. c-mmap returns it boxed, so a -1 fixnum
+;; comparison never fires; compare unsigned instead.
+(def- map-failed () -> int
+  18446744073709551615)
+
+;; The entry for a slot that must exist.
+(def- entry ((ledger o/DlOwnershipLedger) (slot i64)) -> o/DlOwnershipEntry !ffi
+  (let ((v (o/dl-own-entry ledger slot)))
+    (if (null v) (error "p1_dlpack_own_test: entry missing") v)))
+
+;; The stats of a ledger that must be live.
+(def- stats ((ledger o/DlOwnershipLedger)) -> o/DlOwnershipStats !ffi
+  (let ((v (o/dl-own-stats ledger)))
+    (if (null v) (error "p1_dlpack_own_test: stats missing") v)))
+
+;; A fresh ledger, unwrapped.
+(def- ledger-new ((cap i64)) -> o/DlOwnershipLedger !ffi
+  (must-ok "ledger" (o/dl-own-ledger-make cap)))
+
+;; ---- The session spy ------------------------------------------------------
+;; +0 drain calls, +8 drain answer, +16 host frees, +24 device frees, +32 last freed
+;; pointer, +40 last freed bytes. Host and device stay apart so a check can name the
+;; allocator an external slot wasn't handed to.
+
+;; A spy whose drain answers ok until the suite says otherwise.
+(def- spy-new () -> int !ffi
+  (let ((spy (alloc 128)))
+    (ffi-write-i64 spy 8 1)
+    spy))
+
+;; Read one spy counter.
+(def- spy-get ((spy int) (off i64)) -> int !ffi
+  (ffi-read-i64 spy off))
+
+;; Tell the spy's drain to start failing, as a stuck CUDA stream would.
+(def- spy-drain-fails ((spy int)) -> i64 !ffi
+  (ffi-write-i64 spy 8 0)
+  0)
+
+;; The drain callback body: count the call and answer as configured.
+(def- spy-drain ((spy int) (slot i64)) -> bool !ffi
+  (ffi-write-i64 spy 0 (+ (ffi-read-i64 spy 0) 1))
+  (ffi-write-i64 spy 48 slot)
+  (not (= (ffi-read-i64 spy 8) 0)))
+
+;; The runtime release body: count a host free or a device free, never both.
+(def- spy-free ((spy int) (p int) (nbytes int) (is-cuda bool)) -> i64 !ffi
+  (let ((off (if is-cuda 24 16)))
+    (ffi-write-i64 spy off (+ (ffi-read-i64 spy off) 1))
+    (ffi-write-ptr spy 32 p)
+    (ffi-write-i64 spy 40 nbytes)
+    0))
+
+;; Drain callback for spy. A macro, because a closure with effects can't be a let value.
+(defmacro drain-of (spy)
+  `(lambda (slot#) (spy-drain ,spy slot#)))
+
+;; Runtime release callback for spy.
+(defmacro free-of (spy)
+  `(lambda (p# n# u#) (spy-free ,spy p# n# u#)))
+
+;; ---- The producer ---------------------------------------------------------
+;; One block per descriptor: the descriptor itself, shape at +128, strides at +192, and
+;; manager_ctx at +256. The context holds the deleter count at +0, the ledger pointer and
+;; slot a re-entrant deleter needs, its mode, and room for everything it observed.
+
+;; Read one word of a descriptor's producer context.
+(def- ctx-get ((p int) (off i64)) -> int !ffi
+  (ffi-read-i64 (+ p 256) off))
+
+;; Write one word of a descriptor's producer context.
+(def- ctx-set ((p int) (off i64) (v int)) -> i64 !ffi
+  (ffi-write-i64 (+ p 256) off v)
+  0)
+
+;; How many times the producer's deleter has run for p.
+(def- calls ((p int)) -> int !ffi
+  (ctx-get p 0))
+
+;; A code for a state symbol, so a deleter can leave what it saw in C memory.
+(def- state-code ((state sym)) -> int
+  (cond
+    ((eq state 'live) 1)
+    ((eq state 'retired) 2)
+    ((eq state 'quarantined) 3)
+    ((eq state 'empty) 4)
+    (t 0)))
+
+;; Record what a deleter finds in its own slot: state, pointers, kind, generation, and the
+;; ledger's deleter total. Taking the ledger lock here is itself part of the check, since a
+;; retirement that held the lock across the foreign call would hang the suite.
+(def- deleter-observe ((ctx int) (ledger o/DlOwnershipLedger) (slot i64)) -> i64 !ffi
+  (let ((v (entry ledger slot)))
+    (ffi-write-i64 ctx 32 (state-code (o/dlownershipentry-state v)))
+    (ffi-write-ptr ctx 40 (o/dlownershipentry-data-ptr v))
+    (ffi-write-i64 ctx 48 (o/dlownershipentry-kind v))
+    (ffi-write-ptr ctx 104 (o/dlownershipentry-managed-ptr v))
+    (ffi-write-i64 ctx 112 (o/dlownershipentry-generation v))
+    (ffi-write-i64 ctx 80 (o/dlownershipstats-total-deleters (stats ledger)))
+    0))
+
+;; 2 when a result is ok, 1 when it's a refusal. Retiring a tombstone has to leave a 1.
+(def- result-code ((r (pair sym any))) -> int
+  (if (o/rt-ok? r) 2 1))
+
+;; What a deleter does beyond counting itself, by mode: 1 inspects its slot, 2 also tries to
+;; retire, export, and rebind it, 3 registers a fresh pool tensor in it, 4 retires the
+;; neighboring slot named in the context, and 5 tries to free the ledger it is called from.
+(def- deleter-act ((ctx int) (mode int)) -> i64 !ffi
+  (let ((ledger (o/dl-own-ledger-from-ptr (ffi-read-ptr ctx 8)))
+        (slot (ffi-read-i64-fx ctx 16)))
+    (if (null ledger)
+      0
+      (progn
+        (deleter-observe ctx ledger slot)
+        (cond
+          ((= mode 2)
+           (let ((own (o/dlownershipentry-generation (entry ledger slot))))
+             (ffi-write-i64 ctx 56 (result-code (o/dl-own-retire! ledger slot own (lambda (x) t) (lambda (p n u) 0))))
+             (ffi-write-i64 ctx 64 (result-code (o/dl-own-check-export ledger slot own)))
+             (ffi-write-i64 ctx 72 (result-code (o/dl-own-rebind-cuda! ledger slot own (dev-ptr 9) 4))))
+           0)
+          ((= mode 3)
+           (ffi-write-i64 ctx 96 (result-code (o/dl-own-register-pool! ledger slot (ffi-read-ptr ctx 88) 0 2 nil 0)))
+           0)
+          ((= mode 4)
+           (let ((ns (ffi-read-i64-fx ctx 88)))
+             (ffi-write-i64 ctx 56 (result-code (o/dl-own-retire! ledger ns (o/dlownershipentry-generation (entry ledger ns)) (lambda (x) t) (lambda (p n u) 0)))))
+           0)
+          ((= mode 5)
+           (ffi-write-i64 ctx 120 (result-code (o/dl-own-ledger-free! ledger)))
+           0)
+          (t 0))))))
+
+;; The shared producer deleter body: count the call first, then act as configured.
+(def- deleter-body ((ctx int)) -> i64 !ffi
+  (ffi-write-i64 ctx 0 (+ (ffi-read-i64 ctx 0) 1))
+  (let ((mode (ffi-read-i64 ctx 24)))
+    (if (= mode 0) 0 (deleter-act ctx mode))))
+
+;; Legacy deleter, whose context sits at +48.
+(def- legacy-deleter ((p int)) -> i64 !ffi
+  (deleter-body (ffi-read-ptr p 48)))
+
+;; Versioned deleter, whose context sits at +8.
+(def- versioned-deleter ((p int)) -> i64 !ffi
+  (deleter-body (ffi-read-ptr p 8)))
+
+;; A valid foreign legacy descriptor for four f32 elements, compact and unoffset. Refusal
+;; cases start here and break exactly one field, so each one names its own cause.
+(def- producer ((data int) (device-type i64) (device-id i64)) -> int !ffi
+  (let ((p (alloc 1024)))
+    (ffi-write-ptr p 0 data)
+    (ffi-write-i32 p 8 device-type)
+    (ffi-write-i32 p 12 device-id)
+    (ffi-write-i32 p 16 1)
+    (ffi-write-u8 p 20 2)
+    (ffi-write-u8 p 21 32)
+    (ffi-write-u16 p 22 1)
+    (ffi-write-ptr p 24 (+ p 128))
+    (ffi-write-ptr p 48 (+ p 256))
+    (ffi-write-ptr p 56 (ffi-callback legacy-deleter ((q c-ptr)) -> void))
+    (ffi-write-i64 p 128 4)
+    p))
+
+;; The same tensor as a DLPack v1.0 descriptor, tensor at +32.
+(def- producer-versioned ((data int) (device-type i64) (device-id i64)) -> int !ffi
+  (let ((p (alloc 1024)))
+    (ffi-write-i32 p 0 1)
+    (ffi-write-ptr p 8 (+ p 256))
+    (ffi-write-ptr p 16 (ffi-callback versioned-deleter ((q c-ptr)) -> void))
+    (ffi-write-ptr p 32 data)
+    (ffi-write-i32 p 40 device-type)
+    (ffi-write-i32 p 44 device-id)
+    (ffi-write-i32 p 48 1)
+    (ffi-write-u8 p 52 2)
+    (ffi-write-u8 p 53 32)
+    (ffi-write-u16 p 54 1)
+    (ffi-write-ptr p 56 (+ p 128))
+    (ffi-write-i64 p 128 4)
+    p))
+
+;; Arm a descriptor's deleter with a mode and the ledger and slot it may look at.
+(def- arm ((p int) (ledger o/DlOwnershipLedger) (slot i64) (mode int)) -> i64 !ffi
+  (ffi-write-ptr (+ p 256) 8 (o/dlownershipledger-ptr ledger))
+  (ctx-set p 16 slot)
+  (ctx-set p 24 mode))
+
+;; Import p into slot on a CPU session, or a CUDA session on device 0 when cuda is set.
+(def- import! ((ledger o/DlOwnershipLedger) (slot i64) (p int) (take i64) (cuda bool))
+  -> (pair sym any) !ffi
+  (o/dl-own-import! ledger slot p nil take cuda 0))
+
+;; The generation the slot currently carries, for the retire, rebind, and export calls that
+;; require one. A tombstone keeps its generation too, which is how the second free below
+;; stays a clean stale refusal rather than picking up whatever the slot holds now.
+(def- live-gen ((ledger o/DlOwnershipLedger) (slot i64)) -> int !ffi
+  (o/dlownershipentry-generation (entry ledger slot)))
+
+;; ---- Kinds, the ledger itself, and refused registrations ------------------
+
+;; The four kinds are distinct and named, only the pool kind is the runtime's own, and a
+;; fresh ledger holds empty slots with no kind at all.
+(def- test-kinds ((c int)) -> i64 !ffi
+  (chk c "kind names"
+       (and (equal (o/dl-ownership-kind-name (o/OWN_RUNTIME_POOL)) "OWN_RUNTIME_POOL")
+            (equal (o/dl-ownership-kind-name (o/OWN_DLPACK_BORROWED)) "OWN_DLPACK_BORROWED")
+            (equal (o/dl-ownership-kind-name (o/OWN_DLPACK_OWNED)) "OWN_DLPACK_OWNED")
+            (equal (o/dl-ownership-kind-name (o/OWN_WRAP_CUDA_BORROWED)) "OWN_WRAP_CUDA_BORROWED")
+            (equal (o/dl-ownership-kind-name 9) "")))
+  (chk c "only the pool kind is ours"
+       (and (not (o/dl-own-external-kind? (o/OWN_RUNTIME_POOL)))
+            (o/dl-own-external-kind? (o/OWN_DLPACK_BORROWED))
+            (o/dl-own-external-kind? (o/OWN_DLPACK_OWNED))
+            (o/dl-own-external-kind? (o/OWN_WRAP_CUDA_BORROWED))
+            (not (o/dl-own-external-kind? 9))))
+  (chk-err c "zero capacity" (o/dl-own-ledger-make 0) "ERR_INVALID_ARG" "capacity")
+  (chk-err c "huge capacity" (o/dl-own-ledger-make 1048577) "ERR_INVALID_ARG" "capacity")
+  (chk c "null ledger pointer" (null (o/dl-own-ledger-from-ptr 0)))
+  (let* ((ledger (ledger-new 4))
+         (data (alloc 256))
+         (spy (spy-new)))
+    (chk c "empty slot has no kind"
+         (and (eq (o/dlownershipentry-state (entry ledger 2)) 'empty)
+              (fx= (o/dlownershipentry-kind (entry ledger 2)) -1)))
+    (chk c "slot past the end" (null (o/dl-own-entry ledger 4)))
+    (chk c "negative slot" (null (o/dl-own-entry ledger -1)))
+    (let ((again (o/dl-own-ledger-from-ptr (o/dlownershipledger-ptr ledger))))
+      (chk c "handle rebuilds from its pointer"
+           (and (not (null again)) (fx= (o/dlownershipledger-cap again) 4))))
+    (chk c "a plain block is not a ledger" (null (o/dl-own-ledger-from-ptr data)))
+    (chk-err c "pool bad dtype" (o/dl-own-register-pool! ledger 0 data 10 4 nil 0)
+             "ERR_BAD_DTYPE" "dtype")
+    (chk-err c "pool negative numel" (o/dl-own-register-pool! ledger 0 data 0 -1 nil 0)
+             "ERR_INVALID_ARG" "numel")
+    (chk-err c "pool null data" (o/dl-own-register-pool! ledger 0 0 0 4 nil 0)
+             "ERR_INVALID_ARG" "NULL")
+    (chk-err c "pool misaligned" (o/dl-own-register-pool! ledger 0 (+ data 2) 0 4 nil 0)
+             "ERR_INVALID_ARG" "misaligned")
+    (chk-err c "pool past the ceiling" (o/dl-own-register-pool! ledger 0 data 0 20000000000 nil 0)
+             "ERR_TOO_LARGE" "64 GiB")
+    (chk-err c "pool slot out of range" (o/dl-own-register-pool! ledger 4 data 0 4 nil 0)
+             "ERR_INVALID_ARG" "slot")
+    (chk-err c "wrap null device pointer" (o/dl-own-wrap-cuda! ledger 0 0 0 4 0)
+             "ERR_INVALID_ARG" "NULL")
+    (chk c "refusals registered nothing" (= (o/dlownershipstats-total-registered (stats ledger)) 0))
+    (must-ok "pool slot" (o/dl-own-register-pool! ledger 0 data 0 4 nil 0))
+    (chk-err c "occupied slot refuses a pool tensor"
+             (o/dl-own-register-pool! ledger 0 data 0 4 nil 0) "ERR_BUSY" "live")
+    (chk-err c "occupied slot refuses a wrap" (o/dl-own-wrap-cuda! ledger 0 (dev-ptr 1) 0 4 0)
+             "ERR_BUSY" "live")
+    (chk-err c "ledger will not free around a live slot" (o/dl-own-ledger-free! ledger)
+             "ERR_BUSY" "live")
+    (chk c "pool retirement frees the host buffer"
+         (eq (must-ok "retire pool" (o/dl-own-retire! ledger 0 (live-gen ledger 0) (drain-of spy) (free-of spy))) 'retired))
+    (chk c "one host free, no device free, no drain for host memory"
+         (and (= (spy-get spy 16) 1) (= (spy-get spy 24) 0) (= (spy-get spy 0) 0)
+              (= (spy-get spy 32) data) (= (spy-get spy 40) 16)))
+    (must-ok "free ledger" (o/dl-own-ledger-free! ledger))
+    (c-free data)
+    (c-free spy)
+    0))
+
+;; ---- Rule 1: a borrowed tensor is never released by the runtime -----------
+
+;; take_ownership of 0 on both devices, then a destroy. The deleter is present in the
+;; descriptor the whole time, which is what makes a count of zero mean something.
+(def- test-borrowed ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 6))
+         (data (alloc 256))
+         (spy (spy-new))
+         (cpu (producer data 1 0))
+         (gpu (producer (dev-ptr 2) 2 0)))
+    (let ((got (must-ok "borrow cpu" (import! ledger 0 cpu 0 nil))))
+      (chk c "borrowed kind and tensor"
+           (and (fx= (o/dlownershipentry-kind (o/dlownimport-entry got)) (o/OWN_DLPACK_BORROWED))
+                (o/dlownershipentry-has-deleter (o/dlownimport-entry got))
+                (= (o/dlimportedtensor-numel (o/dlownimport-tensor got)) 4)
+                (= (o/dlownershipentry-managed-ptr (entry ledger 0)) cpu))))
+    (chk c "borrowed retirement" (eq (must-ok "retire borrowed" (o/dl-own-retire! ledger 0 (live-gen ledger 0) (drain-of spy) (free-of spy))) 'retired))
+    (chk c "rule 1 cpu: no deleter, no free, no cuMemFree"
+         (and (= (calls cpu) 0) (= (spy-get spy 16) 0) (= (spy-get spy 24) 0)))
+    (chk c "borrowed tombstone keeps its kind and drops its pointers"
+         (and (eq (o/dlownershipentry-state (entry ledger 0)) 'retired)
+              (fx= (o/dlownershipentry-kind (entry ledger 0)) (o/OWN_DLPACK_BORROWED))
+              (= (o/dlownershipentry-data-ptr (entry ledger 0)) 0)
+              (= (o/dlownershipentry-managed-ptr (entry ledger 0)) 0)))
+    (chk c "the descriptor still carries its deleter" (not (= (ffi-read-ptr cpu 56) 0)))
+    (chk-err c "second free is stale" (o/dl-own-retire! ledger 0 (live-gen ledger 0) (drain-of spy) (free-of spy))
+             "ERR_STALE_HANDLE" "no live")
+    (must-ok "borrow gpu" (import! ledger 1 gpu 0 t))
+    (spy-drain-fails spy)
+    (chk c "a borrowed cuda slot retires without a drain"
+         (eq (must-ok "retire borrowed gpu" (o/dl-own-retire! ledger 1 (live-gen ledger 1) (drain-of spy) (free-of spy))) 'retired))
+    (chk c "rule 1 cuda: nothing released and nothing drained"
+         (and (= (calls gpu) 0) (= (spy-get spy 24) 0) (= (spy-get spy 0) 0)))
+    ;; Session destroy has to be just as quiet as a single free.
+    (let ((a (producer data 1 0)) (b (producer (dev-ptr 3) 2 0)))
+      (must-ok "borrow again" (import! ledger 2 a 0 nil))
+      (must-ok "borrow gpu again" (import! ledger 3 b 0 t))
+      (must-ok "wrap for destroy" (o/dl-own-wrap-cuda! ledger 4 (dev-ptr 4) 0 8 0))
+      (chk c "destroy retires three and quarantines none"
+           (equal (must-ok "destroy" (o/dl-own-retire-all! ledger (drain-of spy) (free-of spy))) (list 3 0)))
+      (chk c "rule 1 at destroy: still no deleter and no allocator"
+           (and (= (calls a) 0) (= (calls b) 0) (= (spy-get spy 16) 0) (= (spy-get spy 24) 0)
+                (= (o/dlownershipstats-total-deleters (stats ledger)) 0)
+                (= (o/dlownershipstats-total-runtime-frees (stats ledger)) 0)
+                (= (o/dlownershipstats-live (stats ledger)) 0)))
+      (c-free a)
+      (c-free b))
+    (must-ok "free borrowed ledger" (o/dl-own-ledger-free! ledger))
+    (c-free cpu)
+    (c-free gpu)
+    (c-free data)
+    (c-free spy)
+    0))
+
+;; ---- Rule 2: ownership moves only after a successful import ---------------
+
+;; One refused adoption: the error names its cause, the slot stays empty, and the producer's
+;; deleter has not run. The slot check is the point, since a half-registered tensor would
+;; leave the runtime holding a descriptor it never agreed to own.
+(def- failed-import ((c int) (ledger o/DlOwnershipLedger) (label str) (p int) (cuda bool)
+                     (code str) (want str))
+  -> i64 !ffi
+  (chk-err c label (import! ledger 0 p 1 cuda) code want)
+  (chk c (cat label ": producer keeps it")
+       (and (= (calls p) 0) (not (= (ffi-read-ptr p 56) 0))
+            (eq (o/dlownershipentry-state (entry ledger 0)) 'empty)))
+  (c-free p)
+  0)
+
+;; Every way an adopting import can fail, each with take_ownership set. Descriptor faults,
+;; session mismatches, and a busy slot all land in the same place: the producer still owns
+;; the tensor, and a corrected descriptor imports cleanly afterward.
+(def- test-failed-imports ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 4))
+         (data (alloc 256))
+         (spy (spy-new)))
+    (let ((p (producer data 1 0)))
+      (ffi-write-u8 p 21 8)
+      (failed-import c ledger "bad dtype" p nil "ERR_BAD_DTYPE" "dtype"))
+    (let ((p (producer data 1 0)))
+      (ffi-write-i32 p 16 9)
+      (failed-import c ledger "rank past eight" p nil "ERR_INVALID_ARG" "ndim"))
+    (let ((p (producer data 1 0)))
+      (ffi-write-i64 p 128 -3)
+      (failed-import c ledger "negative shape" p nil "ERR_INVALID_ARG" "shape"))
+    (let ((p (producer data 1 0)))
+      (ffi-write-i32 p 16 2)
+      (ffi-write-i64 p 128 2)
+      (ffi-write-i64 p 136 2)
+      (ffi-write-ptr p 32 (+ p 192))
+      (ffi-write-i64 p 192 3)
+      (ffi-write-i64 p 200 1)
+      (failed-import c ledger "non-contiguous" p nil "ERR_UNSUPPORTED" "non-contiguous"))
+    (let ((p (producer 0 1 0)))
+      (failed-import c ledger "null data" p nil "ERR_INVALID_ARG" "NULL"))
+    (let ((p (producer (+ data 2) 1 0)))
+      (failed-import c ledger "misaligned data" p nil "ERR_INVALID_ARG" "misaligned"))
+    (let ((p (producer data 1 0)))
+      (ffi-write-u64 p 40 18446744073709551615)
+      (failed-import c ledger "byte offset overflow" p nil "ERR_INVALID_ARG" "byte_offset"))
+    (let ((p (producer data 1 0)))
+      (ffi-write-i64 p 128 20000000000)
+      (failed-import c ledger "past the slot ceiling" p nil "ERR_TOO_LARGE" "64 GiB"))
+    (let ((p (producer data 1 0)))
+      (ffi-write-ptr p 24 0)
+      (failed-import c ledger "null shape" p nil "ERR_INVALID_ARG" "shape"))
+    (failed-import c ledger "cuda tensor on a cpu session" (producer (dev-ptr 2) 2 0) nil
+                   "ERR_UNSUPPORTED" "device mismatch")
+    (failed-import c ledger "cpu tensor on a cuda session" (producer data 1 0) t
+                   "ERR_UNSUPPORTED" "device mismatch")
+    (failed-import c ledger "the other gpu" (producer (dev-ptr 2) 2 1) t
+                   "ERR_UNSUPPORTED" "device_id")
+    (failed-import c ledger "pinned host memory" (producer data 3 0) nil
+                   "ERR_UNSUPPORTED" "device mismatch")
+    (failed-import c ledger "unknown device type" (producer data 7 0) nil
+                   "ERR_UNSUPPORTED" "device type")
+    (chk c "no failed import registered anything"
+         (and (= (o/dlownershipstats-total-registered (stats ledger)) 0)
+              (= (o/dlownershipstats-live (stats ledger)) 0)))
+    (chk-err c "null descriptor" (import! ledger 0 0 1 nil) "ERR_INVALID_ARG" "NULL")
+    (let ((p (producer data 1 0)))
+      (chk-err c "slot out of range" (o/dl-own-import! ledger 9 p nil 1 nil 0)
+               "ERR_INVALID_ARG" "slot")
+      (chk c "a bad slot adopts nothing" (= (calls p) 0))
+      (c-free p))
+    ;; A busy slot is the last check, and it has to refuse just as cleanly as the first one.
+    (must-ok "occupy slot 1" (o/dl-own-register-pool! ledger 1 data 0 4 nil 0))
+    (let ((p (producer data 1 0)))
+      (chk-err c "busy slot" (import! ledger 1 p 1 nil) "ERR_BUSY" "live")
+      (chk c "a busy slot adopts nothing"
+           (and (= (calls p) 0) (fx= (o/dlownershipentry-kind (entry ledger 1)) (o/OWN_RUNTIME_POOL))))
+      ;; The same descriptor, still the producer's, imports fine once a slot is free.
+      (must-ok "adopt after refusals" (import! ledger 0 p 1 nil))
+      (chk c "adopted kind" (fx= (o/dlownershipentry-kind (entry ledger 0)) (o/OWN_DLPACK_OWNED)))
+      (must-ok "retire adopted" (o/dl-own-retire! ledger 0 (live-gen ledger 0) (drain-of spy) (free-of spy)))
+      (chk c "the deleter ran only for the import that succeeded"
+           (and (= (calls p) 1) (= (spy-get spy 16) 0) (= (spy-get spy 24) 0)))
+      (c-free p))
+    (must-ok "destroy leftovers" (o/dl-own-retire-all! ledger (drain-of spy) (free-of spy)))
+    (must-ok "free failed-import ledger" (o/dl-own-ledger-free! ledger))
+    (c-free data)
+    (c-free spy)
+    0))
+
+;; Adopted tensors on both devices and both dialects, an adoption with no deleter to call,
+;; and a mixed destroy where only the pool slots reach an allocator.
+(def- test-owned ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 8))
+         (data (alloc 256))
+         (spy (spy-new)))
+    (let ((p (producer data 1 0)))
+      (must-ok "adopt cpu" (import! ledger 0 p 1 nil))
+      (chk c "owned cpu retirement"
+           (eq (must-ok "retire owned" (o/dl-own-retire! ledger 0 (live-gen ledger 0) (drain-of spy) (free-of spy))) 'retired))
+      (chk c "rule 2 cpu: deleter once, runtime free never"
+           (and (= (calls p) 1) (= (spy-get spy 16) 0) (= (spy-get spy 24) 0) (= (spy-get spy 0) 0)))
+      (chk c "the descriptor keeps its own deleter field" (not (= (ffi-read-ptr p 56) 0)))
+      (chk-err c "second free of an adopted tensor" (o/dl-own-retire! ledger 0 (live-gen ledger 0) (drain-of spy) (free-of spy))
+               "ERR_STALE_HANDLE" "no live")
+      (chk c "still exactly one deleter" (= (calls p) 1))
+      (c-free p))
+    (let ((p (producer (dev-ptr 5) 2 0)))
+      ;; Any nonzero take_ownership adopts, as the C entry point had it.
+      (must-ok "adopt gpu with 7" (import! ledger 1 p 7 t))
+      (must-ok "retire owned gpu" (o/dl-own-retire! ledger 1 (live-gen ledger 1) (drain-of spy) (free-of spy)))
+      (chk c "rule 2 cuda: one drain, one deleter, no cuMemFree"
+           (and (= (spy-get spy 0) 1) (= (spy-get spy 48) 1) (= (calls p) 1) (= (spy-get spy 24) 0)))
+      (c-free p))
+    (let ((p (producer-versioned data 1 0)))
+      (must-ok "adopt versioned" (o/dl-own-import! ledger 2 p t 1 nil 0))
+      (chk c "versioned entry" (o/dlownershipentry-versioned (entry ledger 2)))
+      (must-ok "retire versioned" (o/dl-own-retire! ledger 2 (live-gen ledger 2) (drain-of spy) (free-of spy)))
+      (chk c "versioned deleter ran once" (and (= (calls p) 1) (not (= (ffi-read-ptr p 16) 0))))
+      (c-free p))
+    (let ((p (producer data 1 0)))
+      (ffi-write-ptr p 56 0)
+      (must-ok "adopt without a deleter" (import! ledger 3 p 1 nil))
+      (chk c "owned, with nothing to call"
+           (and (fx= (o/dlownershipentry-kind (entry ledger 3)) (o/OWN_DLPACK_OWNED))
+                (not (o/dlownershipentry-has-deleter (entry ledger 3)))))
+      (chk-err c "a deleter-less adoption still won't rebind"
+               (o/dl-own-rebind-cuda! ledger 3 (live-gen ledger 3) (dev-ptr 6) 4) "ERR_INVALID_ARG" "OWN_DLPACK_OWNED")
+      (chk-err c "nor re-export" (o/dl-own-check-export ledger 3 (live-gen ledger 3)) "ERR_INVALID_ARG" "OWN_DLPACK_OWNED")
+      (must-ok "retire deleter-less" (o/dl-own-retire! ledger 3 (live-gen ledger 3) (drain-of spy) (free-of spy)))
+      (chk c "nothing was released for it" (and (= (spy-get spy 16) 0) (= (spy-get spy 24) 0)))
+      (c-free p))
+    (must-ok "free owned ledger" (o/dl-own-ledger-free! ledger))
+    (c-free data)
+    (c-free spy)
+    0))
+
+;; One slot of every kind plus a device pool slot, destroyed together. The counts are the
+;; contract: two drains for the two CUDA slots that release memory, one deleter, and exactly
+;; the two pool buffers returned to their allocators.
+(def- test-mixed-destroy ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 6))
+         (data (alloc 256))
+         (spy (spy-new))
+         (borrowed (producer (dev-ptr 11) 2 0))
+         (owned (producer (dev-ptr 12) 2 0)))
+    (must-ok "pool cpu" (o/dl-own-register-pool! ledger 0 data 0 4 nil 0))
+    (must-ok "borrowed gpu" (import! ledger 1 borrowed 0 t))
+    (must-ok "owned gpu" (import! ledger 2 owned 1 t))
+    (must-ok "wrapped" (o/dl-own-wrap-cuda! ledger 3 (dev-ptr 13) 0 8 0))
+    (must-ok "pool gpu" (o/dl-own-register-pool! ledger 4 (dev-ptr 14) 0 16 t 0))
+    (chk c "destroy retires five"
+         (equal (must-ok "mixed destroy" (o/dl-own-retire-all! ledger (drain-of spy) (free-of spy))) (list 5 0)))
+    (chk c "destroy: one deleter, and it was the adopted one"
+         (and (= (calls owned) 1) (= (calls borrowed) 0)))
+    (chk c "destroy: only pool memory reached an allocator"
+         (and (= (spy-get spy 16) 1) (= (spy-get spy 24) 1) (= (spy-get spy 32) (dev-ptr 14))
+              (= (spy-get spy 40) 64)))
+    (chk c "destroy: drains only where memory is released" (= (spy-get spy 0) 2))
+    (let ((v (stats ledger)))
+      (chk c "destroy stats"
+           (and (= (o/dlownershipstats-live v) 0) (= (o/dlownershipstats-total-registered v) 5)
+                (= (o/dlownershipstats-total-retired v) 5) (= (o/dlownershipstats-total-quarantined v) 0)
+                (= (o/dlownershipstats-total-deleters v) 1) (= (o/dlownershipstats-total-runtime-frees v) 2))))
+    (let ((gen (o/dlownershipentry-generation (entry ledger 2))))
+      (must-ok "reuse the slot" (o/dl-own-register-pool! ledger 2 data 0 2 nil 0))
+      (chk c "reuse raises the generation"
+           (and (> (o/dlownershipentry-generation (entry ledger 2)) gen)
+                (eq (o/dlownershipentry-state (entry ledger 2)) 'live))))
+    (must-ok "final destroy" (o/dl-own-retire-all! ledger (drain-of spy) (free-of spy)))
+    (must-ok "free mixed ledger" (o/dl-own-ledger-free! ledger))
+    (c-free borrowed)
+    (c-free owned)
+    (c-free data)
+    (c-free spy)
+    0))
+
+;; ---- Rule 3: a failed CUDA drain quarantines instead of releasing ---------
+
+;; The leak is the point. Queued work may still be reading the buffer, so the descriptor
+;; keeps its deleter, the pool buffer doesn't go back, and later walks don't retry either.
+(def- test-drain-failure ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 6))
+         (data (alloc 256))
+         (spy (spy-new))
+         (owned (producer (dev-ptr 21) 2 0)))
+    (spy-drain-fails spy)
+    (must-ok "adopt gpu" (import! ledger 0 owned 1 t))
+    (chk c "a failed drain quarantines"
+         (eq (must-ok "retire owned" (o/dl-own-retire! ledger 0 (live-gen ledger 0) (drain-of spy) (free-of spy))) 'quarantined))
+    (chk c "rule 3: no deleter and no cuMemFree"
+         (and (= (calls owned) 0) (= (spy-get spy 24) 0) (= (spy-get spy 0) 1)))
+    (chk c "the slot says quarantined and the descriptor is untouched"
+         (and (eq (o/dlownershipentry-state (entry ledger 0)) 'quarantined)
+              (fx= (o/dlownershipentry-kind (entry ledger 0)) (o/OWN_DLPACK_OWNED))
+              (= (o/dlownershipentry-data-ptr (entry ledger 0)) 0)
+              (not (= (ffi-read-ptr owned 56) 0))))
+    (chk-err c "a quarantined slot won't retire again"
+             (o/dl-own-retire! ledger 0 (live-gen ledger 0) (drain-of spy) (free-of spy)) "ERR_STALE_HANDLE" "no live")
+    (must-ok "pool gpu" (o/dl-own-register-pool! ledger 1 (dev-ptr 22) 0 16 t 0))
+    (chk c "a pool buffer quarantines too"
+         (and (eq (must-ok "retire pool gpu" (o/dl-own-retire! ledger 1 (live-gen ledger 1) (drain-of spy) (free-of spy))) 'quarantined)
+              (= (spy-get spy 24) 0) (eq (o/dlownershipentry-state (entry ledger 1)) 'quarantined)))
+    (let ((cpu (producer data 1 0)))
+      (must-ok "adopt cpu" (import! ledger 2 cpu 1 nil))
+      (must-ok "retire cpu" (o/dl-own-retire! ledger 2 (live-gen ledger 2) (drain-of spy) (free-of spy)))
+      (chk c "host memory never waits on a cuda drain" (and (= (calls cpu) 1) (= (spy-get spy 0) 2)))
+      (c-free cpu))
+    (let ((bare (producer (dev-ptr 23) 2 0)))
+      (ffi-write-ptr bare 56 0)
+      (must-ok "adopt gpu without a deleter" (import! ledger 3 bare 1 t))
+      (chk c "nothing to release, so no drain and no quarantine"
+           (and (eq (must-ok "retire bare" (o/dl-own-retire! ledger 3 (live-gen ledger 3) (drain-of spy) (free-of spy))) 'retired)
+                (= (spy-get spy 0) 2)))
+      (c-free bare))
+    ;; A destroy over a failing drain still finishes the slots it safely can.
+    (let ((stuck (producer (dev-ptr 24) 2 0)) (borrowed (producer (dev-ptr 25) 2 0)))
+      (must-ok "adopt stuck" (import! ledger 4 stuck 1 t))
+      (must-ok "borrow beside it" (import! ledger 5 borrowed 0 t))
+      (chk c "destroy retires the borrowed slot and quarantines the stuck one"
+           (equal (must-ok "stuck destroy" (o/dl-own-retire-all! ledger (drain-of spy) (free-of spy))) (list 1 1)))
+      (chk c "the stuck deleter never ran" (and (= (calls stuck) 0) (= (calls borrowed) 0)))
+      (c-free stuck)
+      (c-free borrowed))
+    (let ((v (stats ledger)))
+      (chk c "quarantine stats"
+           (and (= (o/dlownershipstats-live v) 0) (= (o/dlownershipstats-total-quarantined v) 3)
+                (= (o/dlownershipstats-total-retired v) 3) (= (o/dlownershipstats-total-deleters v) 1)
+                (= (o/dlownershipstats-total-runtime-frees v) 0))))
+    (chk c "a second destroy retries nothing"
+         (equal (must-ok "again" (o/dl-own-retire-all! ledger (drain-of spy) (free-of spy))) (list 0 0)))
+    (chk c "and the quarantined deleter is still uncalled" (and (= (calls owned) 0) (= (spy-get spy 0) 3)))
+    (must-ok "tombstones don't block freeing" (o/dl-own-ledger-free! ledger))
+    (c-free owned)
+    (c-free data)
+    (c-free spy)
+    0))
+
+;; ---- Rule 4: the slot is retired before foreign code runs ------------------
+
+;; A deleter that looks at its own slot, tries to retire it again, and asks to export and
+;; rebind it. It finds a tombstone every time, and the fact that it got answers at all means
+;; no lock was held across the call.
+(def- test-reentrant-deleter ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 4))
+         (data (alloc 256))
+         (spy (spy-new))
+         (p (producer (dev-ptr 31) 2 0)))
+    (arm p ledger 0 2)
+    (must-ok "adopt gpu" (import! ledger 0 p 1 t))
+    (let ((gen (o/dlownershipentry-generation (entry ledger 0))))
+      (must-ok "retire owned" (o/dl-own-retire! ledger 0 (live-gen ledger 0) (drain-of spy) (free-of spy)))
+      (chk c "rule 4: the deleter saw its slot already retired" (= (ctx-get p 32) 2))
+      (chk c "with both pointers cleared" (and (= (ctx-get p 40) 0) (= (ctx-get p 104) 0)))
+      (chk c "and its kind and generation still readable"
+           (and (= (ctx-get p 48) 2) (= (ctx-get p 112) gen) (= (ctx-get p 80) 1))))
+    (chk c "retiring its own slot from inside refused" (= (ctx-get p 56) 1))
+    (chk c "exporting it from inside refused" (= (ctx-get p 64) 1))
+    (chk c "rebinding it from inside refused" (= (ctx-get p 72) 1))
+    (chk c "zero double invocation"
+         (and (= (calls p) 1) (= (spy-get spy 24) 0)
+              (= (o/dlownershipstats-total-deleters (stats ledger)) 1)))
+    (chk-err c "and a later free is stale" (o/dl-own-retire! ledger 0 (live-gen ledger 0) (drain-of spy) (free-of spy))
+             "ERR_STALE_HANDLE" "no live")
+    (chk c "the count hasn't moved" (= (calls p) 1))
+    (must-ok "free reentrant ledger" (o/dl-own-ledger-free! ledger))
+    (c-free p)
+    (c-free data)
+    (c-free spy)
+    0))
+
+;; Two ruder deleters: one registers a fresh tensor in the slot it just lost, which the
+;; retirement must not clobber on its way out, and one retires a neighbor mid-destroy.
+(def- test-reentrant-registration ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 4))
+         (data (alloc 256))
+         (spy (spy-new))
+         (p (producer data 1 0)))
+    (arm p ledger 0 3)
+    (ffi-write-ptr (+ p 256) 88 data)
+    (must-ok "adopt cpu" (import! ledger 0 p 1 nil))
+    (let ((gen (o/dlownershipentry-generation (entry ledger 0))))
+      (must-ok "retire owned" (o/dl-own-retire! ledger 0 (live-gen ledger 0) (drain-of spy) (free-of spy)))
+      (chk c "the deleter registered a fresh tensor" (= (ctx-get p 96) 2))
+      (chk c "and the retirement left that tensor alone"
+           (and (eq (o/dlownershipentry-state (entry ledger 0)) 'live)
+                (fx= (o/dlownershipentry-kind (entry ledger 0)) (o/OWN_RUNTIME_POOL))
+                (> (o/dlownershipentry-generation (entry ledger 0)) gen)
+                (= (calls p) 1))))
+    (must-ok "retire the fresh tensor" (o/dl-own-retire! ledger 0 (live-gen ledger 0) (drain-of spy) (free-of spy)))
+    (chk c "the fresh pool buffer went back once" (and (= (spy-get spy 16) 1) (= (calls p) 1)))
+    (let ((a (producer data 1 0)) (b (producer data 1 0)))
+      (arm a ledger 0 4)
+      (ctx-set a 88 1)
+      (must-ok "adopt a" (import! ledger 0 a 1 nil))
+      (must-ok "adopt b" (import! ledger 1 b 1 nil))
+      (must-ok "pool beside them" (o/dl-own-register-pool! ledger 2 data 0 4 nil 0))
+      (must-ok "destroy" (o/dl-own-retire-all! ledger (drain-of spy) (free-of spy)))
+      (chk c "a neighbor retired from inside a deleter is released once"
+           (and (= (ctx-get a 56) 2) (= (calls a) 1) (= (calls b) 1)
+                (= (o/dlownershipstats-live (stats ledger)) 0)
+                (= (o/dlownershipstats-total-deleters (stats ledger)) 3)))
+      (c-free a)
+      (c-free b))
+    (must-ok "free registration ledger" (o/dl-own-ledger-free! ledger))
+    (c-free p)
+    (c-free data)
+    (c-free spy)
+    0))
+
+;; ---- Rule 5: rebind and re-export ------------------------------------------
+
+;; One slot of every kind, with a device pool slot included so the rebind refusal can't be
+;; mistaken for a device check. Refusals have to leave the entry exactly as they found it.
+(def- test-rebind-and-export ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 7))
+         (data (alloc 256))
+         (spy (spy-new))
+         (borrowed (producer (dev-ptr 41) 2 0))
+         (owned (producer (dev-ptr 42) 2 0)))
+    (must-ok "pool cpu" (o/dl-own-register-pool! ledger 0 data 0 4 nil 0))
+    (must-ok "pool gpu" (o/dl-own-register-pool! ledger 1 (dev-ptr 40) 0 4 t 0))
+    (must-ok "borrowed gpu" (import! ledger 2 borrowed 0 t))
+    (must-ok "owned gpu" (import! ledger 3 owned 1 t))
+    (must-ok "wrapped" (o/dl-own-wrap-cuda! ledger 4 (dev-ptr 43) 0 8 0))
+    (chk-err c "rebind a cpu pool slot" (o/dl-own-rebind-cuda! ledger 0 (live-gen ledger 0) (dev-ptr 50) 4)
+             "ERR_INVALID_ARG" "OWN_RUNTIME_POOL")
+    (chk-err c "rebind a cuda pool slot" (o/dl-own-rebind-cuda! ledger 1 (live-gen ledger 1) (dev-ptr 50) 4)
+             "ERR_INVALID_ARG" "OWN_RUNTIME_POOL")
+    (chk-err c "rule 5: rebind a borrowed dlpack slot" (o/dl-own-rebind-cuda! ledger 2 (live-gen ledger 2) (dev-ptr 50) 4)
+             "ERR_INVALID_ARG" "OWN_DLPACK_BORROWED")
+    (chk-err c "rebind an owned dlpack slot" (o/dl-own-rebind-cuda! ledger 3 (live-gen ledger 3) (dev-ptr 50) 4)
+             "ERR_INVALID_ARG" "OWN_DLPACK_OWNED")
+    (chk c "refused rebinds moved nothing"
+         (and (= (o/dlownershipentry-data-ptr (entry ledger 1)) (dev-ptr 40))
+              (= (o/dlownershipentry-data-ptr (entry ledger 2)) (dev-ptr 41))
+              (= (o/dlownershipentry-data-ptr (entry ledger 3)) (dev-ptr 42))
+              (= (o/dlownershipentry-numel (entry ledger 3)) 4)))
+    (let* ((gen (o/dlownershipentry-generation (entry ledger 4)))
+           (v (must-ok "rebind the wrapped slot" (o/dl-own-rebind-cuda! ledger 4 (live-gen ledger 4) (dev-ptr 44) 32))))
+      (chk c "rule 5: the wrapped slot moved in place"
+           (and (= (o/dlownershipentry-data-ptr v) (dev-ptr 44)) (= (o/dlownershipentry-numel v) 32)
+                (= (o/dlownershipentry-nbytes v) 128) (fx= (o/dlownershipentry-dtype v) 0)
+                (= (o/dlownershipentry-generation v) gen)
+                (fx= (o/dlownershipentry-kind v) (o/OWN_WRAP_CUDA_BORROWED)))))
+    (chk-err c "rebind to null" (o/dl-own-rebind-cuda! ledger 4 (live-gen ledger 4) 0 4) "ERR_INVALID_ARG" "NULL")
+    (chk-err c "rebind misaligned" (o/dl-own-rebind-cuda! ledger 4 (live-gen ledger 4) (+ (dev-ptr 45) 2) 4)
+             "ERR_INVALID_ARG" "misaligned")
+    (chk-err c "rebind negative" (o/dl-own-rebind-cuda! ledger 4 (live-gen ledger 4) (dev-ptr 45) -1)
+             "ERR_INVALID_ARG" "numel")
+    (chk-err c "rebind past the ceiling" (o/dl-own-rebind-cuda! ledger 4 (live-gen ledger 4) (dev-ptr 45) 20000000000)
+             "ERR_TOO_LARGE" "64 GiB")
+    (chk c "a bad rebind keeps the old buffer"
+         (and (= (o/dlownershipentry-data-ptr (entry ledger 4)) (dev-ptr 44))
+              (= (o/dlownershipentry-numel (entry ledger 4)) 32)))
+    (must-ok "rebind to empty" (o/dl-own-rebind-cuda! ledger 4 (live-gen ledger 4) 0 0))
+    (must-ok "and back" (o/dl-own-rebind-cuda! ledger 4 (live-gen ledger 4) (dev-ptr 46) 8))
+    (chk-err c "rebind an empty slot" (o/dl-own-rebind-cuda! ledger 6 (live-gen ledger 6) (dev-ptr 50) 4)
+             "ERR_STALE_HANDLE" "no live")
+    ;; Export is the mirror image: the runtime's own memory may go out, and nothing else may.
+    (chk c "rule 5: pool slots export" (and (o/dl-own-exportable? ledger 0 (live-gen ledger 0)) (o/dl-own-exportable? ledger 1 (live-gen ledger 1))))
+    (chk c "the gate hands back the live pool entry"
+         (= (o/dlownershipentry-data-ptr (must-ok "export gate" (o/dl-own-check-export ledger 1 (live-gen ledger 1)))) (dev-ptr 40)))
+    (chk-err c "re-export a borrowed tensor" (o/dl-own-check-export ledger 2 (live-gen ledger 2))
+             "ERR_INVALID_ARG" "OWN_DLPACK_BORROWED")
+    (chk-err c "re-export an owned tensor" (o/dl-own-check-export ledger 3 (live-gen ledger 3))
+             "ERR_INVALID_ARG" "OWN_DLPACK_OWNED")
+    (chk-err c "re-export a wrapped buffer" (o/dl-own-check-export ledger 4 (live-gen ledger 4))
+             "ERR_INVALID_ARG" "OWN_WRAP_CUDA_BORROWED")
+    (chk c "and the predicate agrees"
+         (and (not (o/dl-own-exportable? ledger 2 (live-gen ledger 2))) (not (o/dl-own-exportable? ledger 3 (live-gen ledger 3)))
+              (not (o/dl-own-exportable? ledger 4 (live-gen ledger 4))) (not (o/dl-own-exportable? ledger 6 (live-gen ledger 6)))))
+    (let ((out (must-ok "export gate for the cpu pool slot" (o/dl-own-check-export ledger 0 (live-gen ledger 0)))))
+      (chk c "the gate entry carries exactly the pool buffer an exporter may describe"
+           (and (= (o/dlownershipentry-data-ptr out) data)
+                (fx= (o/dlownershipentry-kind out) (o/OWN_RUNTIME_POOL))
+                (fx= (o/dlownershipentry-dtype out) 0) (= (o/dlownershipentry-numel out) 4)
+                (= (o/dlownershipentry-nbytes out) 16)
+                (not (o/dlownershipentry-is-cuda out))
+                (= (o/dlownershipentry-managed-ptr out) 0)
+                (not (o/dlownershipentry-has-deleter out)))))
+    (must-ok "destroy" (o/dl-own-retire-all! ledger (drain-of spy) (free-of spy)))
+    (chk-err c "rebind a retired wrapped slot" (o/dl-own-rebind-cuda! ledger 4 (live-gen ledger 4) (dev-ptr 50) 4)
+             "ERR_STALE_HANDLE" "no live")
+    (chk-err c "export a retired pool slot" (o/dl-own-check-export ledger 0 (live-gen ledger 0))
+             "ERR_STALE_HANDLE" "no live")
+    (chk c "rebind and export released nothing themselves"
+         (and (= (calls borrowed) 0) (= (calls owned) 1) (= (spy-get spy 24) 1)))
+    (must-ok "free rebind ledger" (o/dl-own-ledger-free! ledger))
+    (c-free borrowed)
+    (c-free owned)
+    (c-free data)
+    (c-free spy)
+    0))
+
+;; ---- Slot reuse under an adopting producer ---------------------------------
+
+;; n rounds of adopt and retire in one slot. Each round's deleter runs once and the runtime
+;; allocator stays out of it, which is the shape a serving loop actually produces.
+(def- cycles ((c int) (ledger o/DlOwnershipLedger) (spy int) (data int) (i i64) (n i64))
+  -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((p (producer data 1 0)))
+      (must-ok "cycle adopt" (import! ledger 0 p 1 nil))
+      (must-ok "cycle retire" (o/dl-own-retire! ledger 0 (live-gen ledger 0) (drain-of spy) (free-of spy)))
+      (chk c (cat "cycle " (str i) " deleted once") (= (calls p) 1))
+      (c-free p)
+      (cycles c ledger spy data (fx+ i 1) n))))
+
+;; Twenty-four adoptions in one slot, then the totals.
+(def- test-cycles ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 2))
+         (data (alloc 256))
+         (spy (spy-new)))
+    (cycles c ledger spy data 0 24)
+    (let ((v (stats ledger)))
+      (chk c "cycle totals"
+           (and (= (o/dlownershipstats-total-registered v) 24) (= (o/dlownershipstats-total-retired v) 24)
+                (= (o/dlownershipstats-total-deleters v) 24) (= (o/dlownershipstats-total-runtime-frees v) 0)
+                (= (spy-get spy 16) 0) (= (o/dlownershipentry-generation (entry ledger 0)) 24))))
+    (must-ok "free cycle ledger" (o/dl-own-ledger-free! ledger))
+    (c-free data)
+    (c-free spy)
+    0))
+
+;; ---- The reader, pinned by an accepted-descriptor table ----------------------
+
+;; Write a list of int64 values at p + off, in order.
+(def- write-i64s ((p int) (off i64) (xs (list int))) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn (ffi-write-i64 p off (car xs)) (write-i64s p (fx+ off 8) (cdr xs)))))
+
+;; Product of shape, with the empty shape counting as the one element of a scalar.
+(def- numel-of ((shape (list int))) -> int
+  (if (null shape) 1 (* (car shape) (numel-of (cdr shape)))))
+
+;; Rewrite a producer block's DLTensor fields at the legacy or v1.0 offset (shape values at
+;; +128, stride values at +192), so one builder covers both dialects.
+(def- write-desc ((p int) (versioned bool) (data int) (code i64) (bits i64) (ndim i64)
+                 (shape (list int)) (strides (list int)) (off int)) -> i64 !ffi
+  (let ((o (if versioned 32 0)))
+    (ffi-write-ptr p o data)
+    (ffi-write-i32 p (+ o 16) ndim)
+    (ffi-write-u8 p (+ o 20) code)
+    (ffi-write-u8 p (+ o 21) bits)
+    (ffi-write-u16 p (+ o 22) 1)
+    (ffi-write-ptr p (+ o 24) (+ p 128))
+    (if (null strides)
+      (ffi-write-ptr p (+ o 32) 0)
+      (ffi-write-ptr p (+ o 32) (+ p 192)))
+    (ffi-write-u64 p (+ o 40) off)
+    (write-i64s p 128 shape)
+    (write-i64s p 192 strides)
+    0))
+
+;; Run one accepted-descriptor row and check the exact tensor it produces: dtype, effective
+;; address (base plus byte offset), element count, byte size, read-only flag, and compactness.
+(def- acc-check ((c int) (ledger o/DlOwnershipLedger) (spy int) (data int) (row (list any)))
+  -> i64 !ffi
+  (let* ((label (car row))
+         (dt (nth 3 row)) (esz (nth 4 row))
+         (shape (nth 5 row)) (strides (nth 6 row)) (off (nth 7 row))
+         (ro (nth 8 row)) (versioned (nth 9 row))
+         (p (if versioned (producer-versioned data 1 0) (producer data 1 0))))
+    (write-desc p versioned data (nth 1 row) (nth 2 row) (len shape) shape strides off)
+    (if versioned (ffi-write-u64 p 24 (if ro 1 0)))
+    (let ((res (o/dl-own-import! ledger 0 p versioned 1 nil 0)))
+      (chk c (cat label " imports") (o/rt-ok? res))
+      (let* ((ten (o/dlownimport-tensor (cdr res)))
+             (numel (o/dlimportedtensor-numel ten))
+             (want (numel-of shape)))
+        (chk c (cat label " dtype") (fx= (o/dlimportedtensor-dtype ten) dt))
+        (chk c (cat label " address")
+             (and (= (o/dlimportedtensor-data-ptr ten) (+ data off))
+                  (= (o/dlimportedtensor-base-ptr ten) data)
+                  (= (o/dlimportedtensor-byte-offset ten) off)
+                  (equal (o/dlimportedtensor-shape ten) shape)
+                  (equal (o/dlimportedtensor-strides ten) strides)))
+        (chk c (cat label " count and bytes")
+             (and (= numel want) (= (o/dlimportedtensor-nbytes ten) (* want esz))))
+        (chk c (cat label " read-only") (eq (o/dlimportedtensor-read-only ten) ro))
+        (chk c (cat label " compact") (o/dlimportedtensor-contiguous ten))
+        (must-ok (cat label " retire")
+                 (o/dl-own-retire! ledger 0 (live-gen ledger 0) (lambda (x) t) (lambda (p n u) 0)))
+        (c-free p)
+        0))))
+
+;; Run every table row in order.
+(def- acc-run ((c int) (ledger o/DlOwnershipLedger) (spy int) (data int) (rows (list any)))
+  -> i64 !ffi
+  (if (null rows)
+    0
+    (progn (acc-check c ledger spy data (car rows)) (acc-run c ledger spy data (cdr rows)))))
+
+;; Every accepted descriptor the reader must take: all ten dtypes, both layouts, a compact
+;; 2-D, explicit compact 2-D strides, a byte offset, a zero-sized dim, a size-1 axis with a
+;; negative stride, a scalar, and a read-only v1.0 descriptor. The effective address is
+;; checked for every row, and the count, byte size, read-only flag, and dtype for all of them.
+(def- test-accepted-descriptors ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 1))
+         (data (alloc 8192))
+         (spy (spy-new)))
+    (acc-run c ledger spy data
+             (list (list "f32" 2 32 0 4 (list 4) nil 0 nil nil)
+                   (list "f64" 2 64 1 8 (list 4) nil 0 nil nil)
+                   (list "i32" 0 32 2 4 (list 4) nil 0 nil nil)
+                   (list "u32" 1 32 3 4 (list 4) nil 0 nil nil)
+                   (list "i64" 0 64 4 8 (list 4) nil 0 nil nil)
+                   (list "u64" 1 64 5 8 (list 4) nil 0 nil nil)
+                   (list "bool" 6 8 6 1 (list 4) nil 0 nil nil)
+                   (list "f16" 2 16 7 2 (list 4) nil 0 nil nil)
+                   (list "bf16" 4 16 8 2 (list 4) nil 0 nil nil)
+                   (list "u8" 1 8 9 1 (list 4) nil 0 nil nil)
+                   (list "2d-compact" 2 32 0 4 (list 2 3) nil 0 nil nil)
+                   (list "2d-explicit" 2 32 0 4 (list 2 3) (list 3 1) 0 nil nil)
+                   (list "offset" 2 32 0 4 (list 4) nil 8 nil nil)
+                   (list "zero-size" 2 32 0 4 (list 0 3) (list 5 7) 0 nil nil)
+                   (list "size1-neg-stride" 2 32 0 4 (list 1 4) (list -9 1) 0 nil nil)
+                   (list "scalar" 2 32 0 4 nil nil 0 nil nil)
+                   (list "versioned-ro" 2 32 0 4 (list 2 2) nil 4 t t)))
+    (chk c "every accepted descriptor retired without a fault"
+         (and (= (o/dlownershipstats-live (stats ledger)) 0)
+              (= (o/dlownershipstats-total-retired (stats ledger)) 17)))
+    (let ((p (producer-versioned data 1 0)))
+      (ffi-write-u64 p 24 3)
+      (let ((res (o/dl-own-import! ledger 0 p t 1 nil 0)))
+        (chk c "read-only plus copied imports" (o/rt-ok? res))
+        (chk c "copied keeps the read-only bit"
+             (o/dlimportedtensor-read-only (o/dlownimport-tensor (cdr res))))
+        (must-ok "retire copied" (o/dl-own-retire! ledger 0 (live-gen ledger 0) (lambda (x) t) (lambda (p n u) 0)))
+        (c-free p)))
+    (must-ok "free accepted ledger" (o/dl-own-ledger-free! ledger))
+    (c-free data)
+    (c-free spy)
+    0))
+
+;; ---- Fault matrix: refusals that name their cause -----------------------------
+
+;; Planted reader faults, each broken in exactly one field: a bad lane count, a major version
+;; other than 1, a null base whose byte offset would dress itself up as a tiny address, and a
+;; negative stride on an axis that could actually move. The last one keeps the size-1
+;; exemption honest: a stride the runtime would look at is still held to the compact rule.
+(def- test-fault-matrix ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 2))
+         (data (alloc 1024))
+         (spy (spy-new)))
+    (let ((p (producer data 1 0)))
+      (ffi-write-u16 p 22 2)
+      (failed-import c ledger "bad lanes" p nil "ERR_BAD_DTYPE" "dtype"))
+    (let ((p (producer-versioned data 1 0)))
+      (ffi-write-i32 p 0 2)
+      (chk-err c "major other than 1" (o/dl-own-import! ledger 0 p t 1 nil 0)
+               "ERR_UNSUPPORTED" "major version")
+      (chk c "a bad major version adopts nothing"
+           (and (eq (o/dlownershipentry-state (entry ledger 0)) 'empty)
+                (= (calls p) 0)
+                (= (o/dlownershipstats-total-registered (stats ledger)) 0)))
+      (c-free p))
+    (let ((p (producer 0 1 0)))
+      (ffi-write-u64 p 40 64)
+      (failed-import c ledger "null data with byte_offset" p nil "ERR_INVALID_ARG" "NULL"))
+    (let ((p (producer 0 1 0)))
+      (ffi-write-u64 p 40 4)
+      (failed-import c ledger "null data with a four-byte offset" p nil "ERR_INVALID_ARG" "NULL"))
+    (let ((p (producer data 1 0)))
+      (ffi-write-i32 p 16 2)
+      (ffi-write-i64 p 128 2)
+      (ffi-write-i64 p 136 2)
+      (ffi-write-ptr p 32 (+ p 192))
+      (ffi-write-i64 p 192 -9)
+      (ffi-write-i64 p 200 1)
+      (failed-import c ledger "negative stride on a moving axis" p nil "ERR_INVALID_ARG" "strides"))
+    (let ((p (producer-versioned data 1 0)))
+      (ffi-write-u64 p 24 4)
+      (chk-err c "unknown flag bits" (o/dl-own-import! ledger 0 p t 1 nil 0)
+               "ERR_UNSUPPORTED" "flags")
+      (chk c "unknown flags adopt nothing"
+           (and (eq (o/dlownershipentry-state (entry ledger 0)) 'empty) (= (calls p) 0)))
+      (c-free p))
+    (let ((p (producer data 1 0)))
+      (ffi-write-i32 p 16 -1)
+      (failed-import c ledger "negative ndim" p nil "ERR_INVALID_ARG" "ndim"))
+    (let ((p (producer data 1 0)))
+      (ffi-write-ptr p 0 18446744073709551612)
+      (failed-import c ledger "buffer past the address space" p nil "ERR_INVALID_ARG" "address space"))
+    (chk c "the fault matrix registered nothing"
+         (and (= (o/dlownershipstats-total-registered (stats ledger)) 0)
+              (= (o/dlownershipstats-live (stats ledger)) 0)))
+    (must-ok "free fault ledger" (o/dl-own-ledger-free! ledger))
+    (c-free data)
+    (c-free spy)
+    0))
+
+;; ---- Stale generations: a late free must never touch a successor ---------------
+
+;; A slot's second free, rebind, and export all carry the generation they were asked about. A
+;; caller holding the old generation is refused after the slot has been reused, and the new
+;; tenant sees neither a deleter call nor a move.
+(def- test-stale-generations ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 3))
+         (data (alloc 256))
+         (spy (spy-new))
+         (p (producer data 1 0)))
+    (must-ok "adopt first" (import! ledger 0 p 1 nil))
+    (let ((g1 (live-gen ledger 0)))
+      (must-ok "retire first" (o/dl-own-retire! ledger 0 g1 (drain-of spy) (free-of spy)))
+      (chk c "the first tenant was released once" (= (calls p) 1))
+      (let ((q (producer data 1 0)))
+        (must-ok "adopt second" (import! ledger 0 q 1 nil))
+        (let ((g2 (live-gen ledger 0)))
+          (chk c "reuse raised the generation" (> g2 g1))
+          (chk-err c "stale second free" (o/dl-own-retire! ledger 0 g1 (drain-of spy) (free-of spy))
+                   "ERR_STALE_HANDLE" "generation")
+          (chk c "the second tenant is untouched"
+               (and (= (calls q) 0)
+                    (eq (o/dlownershipentry-state (entry ledger 0)) 'live)
+                    (= (o/dlownershipstats-live (stats ledger)) 1)
+                    (= (o/dlownershipstats-total-retired (stats ledger)) 1)))
+          (chk-err c "stale export of the new pool slot" (o/dl-own-check-export ledger 0 g1)
+                   "ERR_STALE_HANDLE" "generation")
+          (chk c "the stales so far released nothing" (= (calls q) 0))
+          (must-ok "retire second" (o/dl-own-retire! ledger 0 g2 (drain-of spy) (free-of spy)))
+          (chk c "the second tenant was released once" (= (calls q) 1))
+          (c-free q))))
+    (must-ok "wrap first" (o/dl-own-wrap-cuda! ledger 1 (dev-ptr 60) 0 4 0))
+    (let ((w1 (live-gen ledger 1)))
+      (must-ok "rebind first" (o/dl-own-rebind-cuda! ledger 1 w1 (dev-ptr 61) 8))
+      (must-ok "retire wrap first" (o/dl-own-retire! ledger 1 w1 (drain-of spy) (free-of spy)))
+      (must-ok "wrap second" (o/dl-own-wrap-cuda! ledger 1 (dev-ptr 62) 0 4 0))
+      (let ((w2 (live-gen ledger 1)))
+        (chk c "the wrap slot changed hands" (> w2 w1))
+        (chk-err c "stale rebind" (o/dl-own-rebind-cuda! ledger 1 w1 (dev-ptr 63) 16)
+                 "ERR_STALE_HANDLE" "generation")
+        (chk c "the stale rebind moved nothing"
+             (and (= (o/dlownershipentry-data-ptr (entry ledger 1)) (dev-ptr 62))
+                  (= (o/dlownershipentry-numel (entry ledger 1)) 4)))
+        (must-ok "rebind second" (o/dl-own-rebind-cuda! ledger 1 w2 (dev-ptr 64) 16))
+        (chk c "the current generation rebinds" (= (o/dlownershipentry-data-ptr (entry ledger 1)) (dev-ptr 64)))
+        (must-ok "retire wrap second" (o/dl-own-retire! ledger 1 w2 (drain-of spy) (free-of spy)))))
+    (must-ok "free stale ledger" (o/dl-own-ledger-free! ledger))
+    (c-free p)
+    (c-free data)
+    (c-free spy)
+    0))
+
+;; ---- The ledger refuses to be freed while a retirement is in flight ----------
+
+;; A ledger with no live slots still gets a refusal from inside any callback its retirement
+;; is holding: a drain, the runtime release, a foreign deleter, and a destroy walk. That is
+;; what keeps those callbacks from freeing the block they are themselves inside.
+(def- test-ledger-free-busy ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 6))
+         (data (alloc 256))
+         (spy (spy-new))
+         (box (alloc 128)))
+    (ffi-write-ptr box 0 (o/dlownershipledger-ptr ledger))
+    (let ((p (producer (dev-ptr 70) 2 0)))
+      (must-ok "adopt gpu drain" (import! ledger 0 p 1 t))
+      (let ((res (o/dl-own-retire! ledger 0 (live-gen ledger 0)
+                       (lambda (slot)
+                         (let ((ld (o/dl-own-ledger-from-ptr (ffi-read-ptr box 0))))
+                           (if (not (null ld))
+                             (ffi-write-i64 box 8 (result-code (o/dl-own-ledger-free! ld))))
+                           nil))
+                       (free-of spy))))
+        (chk c "the drain saw the ledger busy" (= (ffi-read-i64 box 8) 1))
+        (chk c "the failed drain quarantined" (eq (must-ok "retire drain" res) 'quarantined))
+        (chk c "and the deleter kept its descriptor and never ran"
+             (and (= (calls p) 0) (not (= (ffi-read-ptr p 56) 0))))
+        (chk c "the ledger recorded the quarantine"
+             (and (eq (o/dlownershipentry-state (entry ledger 0)) 'quarantined)
+                  (= (o/dlownershipstats-live (stats ledger)) 0)))
+        (c-free p)))
+    (must-ok "pool cpu" (o/dl-own-register-pool! ledger 1 data 0 4 nil 0))
+    (must-ok "retire pool with a free attempt"
+             (o/dl-own-retire! ledger 1 (live-gen ledger 1) (lambda (x) t)
+                               (lambda (p n u)
+                                 (let ((ld (o/dl-own-ledger-from-ptr (ffi-read-ptr box 0))))
+                                   (if (not (null ld))
+                                     (ffi-write-i64 box 16 (result-code (o/dl-own-ledger-free! ld))))
+                                   0))))
+    (chk c "the runtime release saw the ledger busy" (= (ffi-read-i64 box 16) 1))
+    (let ((p (producer data 1 0)))
+      (arm p ledger 2 5)
+      (must-ok "adopt deleter free" (import! ledger 2 p 1 nil))
+      (must-ok "retire deleter free"
+               (o/dl-own-retire! ledger 2 (live-gen ledger 2) (lambda (x) t) (lambda (p n u) 0)))
+      (chk c "the deleter saw the ledger busy" (= (ctx-get p 120) 1))
+      (chk c "that deleter still ran exactly once" (= (calls p) 1))
+      (c-free p))
+    (let ((p (producer (dev-ptr 71) 2 0)))
+      (must-ok "adopt gpu destroy" (import! ledger 3 p 1 t))
+      (let ((res (o/dl-own-retire-all! ledger
+                        (lambda (slot)
+                          (let ((ld (o/dl-own-ledger-from-ptr (ffi-read-ptr box 0))))
+                            (if (not (null ld))
+                              (ffi-write-i64 box 24 (result-code (o/dl-own-ledger-free! ld))))
+                            t))
+                        (lambda (p n u) 0))))
+        (chk c "the destroy finished" (equal (must-ok "destroy" res) (list 1 0)))
+        (chk c "the destroy drain saw the ledger busy" (= (ffi-read-i64 box 24) 1))
+        (chk c "the destroyed tensor was released once" (= (calls p) 1)))
+      (c-free p))
+    (must-ok "the ledger frees after all this" (o/dl-own-ledger-free! ledger))
+    (c-free data)
+    (c-free spy)
+    (c-free box)
+    0))
+
+;; ---- A read-only producer descriptor retires cleanly --------------------------
+
+;; Copy n bytes at src + i into dst + i.
+(def- copy-bytes ((dst int) (src int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (ffi-write-i64 dst i (ffi-read-i64 src i)) (copy-bytes dst src (fx+ i 8) n))))
+
+;; The producer block at p, copied into a fresh one-page PROT_READ mapping. The deleter
+;; context stays where the producer left it, in the original block, which has to stay alive
+;; until the read-only copy has retired. The old implementation wrote into the mapping while
+;; retiring and died.
+(def- read-only-block ((p int) (pg int)) -> int !ffi
+  (let ((map (c-mmap 0 pg 3 34 -1 0)))
+    (if (u64= map (map-failed))
+      (error "p1_dlpack_own_test: mmap failed")
+      (progn (copy-bytes map p 0 512)
+             (if (= (c-mprotect map pg 1) 0)
+               map
+               (error "p1_dlpack_own_test: mprotect failed"))))))
+
+;; Adopt and retire one read-only descriptor, then prove its deleter ran and the memory that
+;; holds it still carries the deleter field the producer wrote.
+(def- read-only-case ((c int) (ledger o/DlOwnershipLedger) (spy int) (data int) (pg int)
+                      (slot i64) (versioned bool)) -> i64 !ffi
+  (let* ((p (if versioned (producer-versioned data 1 0) (producer data 1 0)))
+         (m (read-only-block p pg)))
+    (let ((res (o/dl-own-import! ledger slot m versioned 1 nil 0)))
+      (chk c (if versioned "versioned read-only adopts" "legacy read-only adopts") (o/rt-ok? res)))
+    (let ((res (o/dl-own-retire! ledger slot (live-gen ledger slot)
+                     (lambda (x) t) (lambda (p n u) 0))))
+      (chk c (if versioned "versioned read-only retires" "legacy read-only retires")
+           (and (o/rt-ok? res) (eq (cdr res) 'retired))))
+    (chk c "the read-only deleter ran exactly once" (= (calls p) 1))
+    (chk c "the read-only descriptor kept its deleter"
+         (not (= (ffi-read-ptr m (if versioned 16 56)) 0)))
+    (c-munmap m pg)
+    (c-free p)
+    0))
+
+;; One mapping of each dialect's descriptor, read-only, which adopts and retires once.
+(def- test-read-only-descriptor ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 2))
+         (data (alloc 256))
+         (spy (spy-new))
+         (pg (c-getpagesize)))
+    (chk c "legacy read-only descriptor" (= (read-only-case c ledger spy data pg 0 nil) 0))
+    (chk c "versioned read-only descriptor" (= (read-only-case c ledger spy data pg 1 t) 0))
+    (chk c "both read-only descriptors released once each"
+         (= (o/dlownershipstats-total-deleters (stats ledger)) 2))
+    (must-ok "free read-only ledger" (o/dl-own-ledger-free! ledger))
+    (c-free data)
+    (c-free spy)
+    0))
+
+;; ---- A drain callback that reslots a slot and then fails the drain -----------
+
+;; The walk's snapshot still holds the old generation, so the fresh tensor the drain
+;; registered in the same slot is not the walk's business: it stays live, and the walk
+;; counts one quarantine for its own snapshot.
+(def- test-retire-all-reslot ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 3))
+         (data (alloc 256))
+         (spy (spy-new))
+         (p (producer (dev-ptr 80) 2 0)))
+    (must-ok "adopt gpu" (import! ledger 0 p 1 t))
+    (let ((res (o/dl-own-retire-all! ledger
+                      (lambda (slot)
+                        (o/dl-own-register-pool! ledger slot data 0 2 nil 0)
+                        nil)
+                      (lambda (p n u) 0))))
+      (chk c "the walk quarantined only its snapshot"
+           (equal (must-ok "destroy" res) (list 0 1))))
+    (chk c "the new tenant stayed live"
+         (and (eq (o/dlownershipentry-state (entry ledger 0)) 'live)
+              (fx= (o/dlownershipentry-kind (entry ledger 0)) (o/OWN_RUNTIME_POOL))
+              (= (o/dlownershipentry-data-ptr (entry ledger 0)) data)
+              (= (o/dlownershipstats-live (stats ledger)) 1)
+              (= (o/dlownershipstats-total-quarantined (stats ledger)) 1)
+              (= (calls p) 0)))
+    (must-ok "retire the reslotted tensor"
+             (o/dl-own-retire! ledger 0 (live-gen ledger 0) (lambda (x) t) (lambda (p n u) 0)))
+    (must-ok "free reslot ledger" (o/dl-own-ledger-free! ledger))
+    (c-free p)
+    (c-free data)
+    (c-free spy)
+    0))
+
+;; ---- Callbacks that raise: the count and the quarantine both hold ----
+
+;; True when the xa-try outcome r is an error whose text names want.
+(def- caught? ((r any) (want str)) -> bool
+  (and (eq (at r 0) 'err) (s/contains (str (at r 1)) want)))
+
+;; A drain that raises, a release that raises, and a drain that reslots its slot and then
+;; raises: each error reaches the caller, the in-flight count still drops, and the ledger
+;; frees afterward instead of reporting itself busy around nothing that is live or running.
+(def- test-raising-callbacks ((c int)) -> i64 (!ffi !try)
+  (let* ((ledger (ledger-new 3))
+         (data (alloc 256))
+         (spy (spy-new))
+         (owned (producer (dev-ptr 90) 2 0)))
+    (must-ok "adopt gpu" (import! ledger 0 owned 1 t))
+    (let ((r (xa-try (lambda () (o/dl-own-retire! ledger 0 (live-gen ledger 0)
+                                               (lambda (slot) (error "drain boom"))
+                                               (free-of spy))))))
+      (chk c "the drain error reached the caller" (caught? r "drain boom")))
+    (chk c "the raised drain quarantined like a failed one"
+         (and (eq (o/dlownershipentry-state (entry ledger 0)) 'quarantined)
+              (= (calls owned) 0) (= (spy-get spy 24) 0)
+              (= (o/dlownershipstats-total-quarantined (stats ledger)) 1)
+              (= (o/dlownershipstats-live (stats ledger)) 0)))
+    (must-ok "an empty quarantine frees cleanly" (o/dl-own-ledger-free! ledger))
+    (c-free owned)
+    (c-free data)
+    (c-free spy)
+    0)
+  (let* ((ledger (ledger-new 3))
+         (data (alloc 256))
+         (spy (spy-new)))
+    (must-ok "register pool" (o/dl-own-register-pool! ledger 1 data 0 4 nil 0))
+    (let ((r (xa-try (lambda () (o/dl-own-retire! ledger 1 (live-gen ledger 1)
+                                               (lambda (x) t)
+                                               (lambda (p n u) (error "release boom")))))))
+      (chk c "the release error reached the caller" (caught? r "release boom")))
+    (chk c "a raised release retired without quarantining"
+         (and (eq (o/dlownershipentry-state (entry ledger 1)) 'retired)
+              (= (o/dlownershipstats-total-quarantined (stats ledger)) 0)
+              (= (o/dlownershipstats-live (stats ledger)) 0)))
+    (must-ok "a raised release frees cleanly" (o/dl-own-ledger-free! ledger))
+    (c-free data)
+    (c-free spy)
+    0)
+  (let* ((ledger (ledger-new 3))
+         (data (alloc 256))
+         (spy (spy-new))
+         (owned (producer (dev-ptr 91) 2 0)))
+    (must-ok "adopt gpu again" (import! ledger 0 owned 1 t))
+    (let* ((g1 (live-gen ledger 0))
+           (r (xa-try (lambda ()
+                       (o/dl-own-retire! ledger 0 g1
+                         (lambda (slot)
+                           (progn
+                             (o/dl-own-register-pool! ledger slot data 0 2 nil 0)
+                             (error "drain boom")))
+                         (free-of spy))))))
+      (chk c "the reslotting drain error reached the caller" (caught? r "drain boom"))
+      (chk c "the fresh tenant was not quarantined"
+           (and (eq (o/dlownershipentry-state (entry ledger 0)) 'live)
+                (fx= (o/dlownershipentry-kind (entry ledger 0)) (o/OWN_RUNTIME_POOL))
+                (= (o/dlownershipentry-data-ptr (entry ledger 0)) data)
+                (> (o/dlownershipentry-generation (entry ledger 0)) g1)
+                (= (o/dlownershipstats-live (stats ledger)) 1)
+                (= (o/dlownershipstats-total-quarantined (stats ledger)) 1))))
+    (must-ok "retire the fresh tenant"
+             (o/dl-own-retire! ledger 0 (live-gen ledger 0) (lambda (x) t) (lambda (p n u) 0)))
+    (must-ok "and the ledger frees" (o/dl-own-ledger-free! ledger))
+    (c-free owned)
+    (c-free data)
+    (c-free spy)
+    0)
+  (let* ((ledger (ledger-new 3))
+         (spy (spy-new)))
+    (must-ok "register cuda pool" (o/dl-own-register-pool! ledger 0 (dev-ptr 230) 0 4 t 0))
+    (let ((r (xa-try (lambda () (o/dl-own-retire-all! ledger
+                                               (lambda (slot) (error "drain boom"))
+                                               (free-of spy))))))
+      (chk c "the destroy drain error reached the caller" (caught? r "drain boom")))
+    (chk c "the raised destroy drain left nothing in flight"
+         (and (eq (o/dlownershipentry-state (entry ledger 0)) 'quarantined)
+              (= (o/dlownershipstats-live (stats ledger)) 0)
+              (= (o/dlownershipstats-total-quarantined (stats ledger)) 1)
+              (= (spy-get spy 24) 0)))
+    (must-ok "a raised destroy frees cleanly" (o/dl-own-ledger-free! ledger))
+    (c-free spy)
+    0)
+  (let* ((ledger (ledger-new 3))
+         (data (alloc 256)))
+    (must-ok "register pool" (o/dl-own-register-pool! ledger 0 data 0 4 nil 0))
+    (let ((r (xa-try (lambda () (o/dl-own-retire-all! ledger
+                                               (lambda (x) t)
+                                               (lambda (p n u) (error "release boom")))))))
+      (chk c "the destroy release error reached the caller" (caught? r "release boom")))
+    (chk c "the raised destroy release left nothing in flight"
+         (and (eq (o/dlownershipentry-state (entry ledger 0)) 'retired)
+              (= (o/dlownershipstats-total-quarantined (stats ledger)) 0)
+              (= (o/dlownershipstats-live (stats ledger)) 0)))
+    (must-ok "a raised destroy release frees cleanly" (o/dl-own-ledger-free! ledger))
+    (c-free data)
+    0))
+
+;; ---- Drain confirmation is per-call, never a reusable slot word -----------
+;; A drain that reslots its own slot and retires the new tenant, a release that reslots
+;; and fails the new drain, and two callers nested through a drain: each call reads only
+;; its own private box, so hidden quarantines and false quarantines stay visible in the
+;; counters. A slot word would hide the first and invent the second.
+(def- test-drain-confirm-private ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 2))
+         (spy (spy-new)))
+    (must-ok "outer" (o/dl-own-register-pool! ledger 0 (dev-ptr 200) 0 4 t 0))
+    (let* ((g1 (live-gen ledger 0))
+           (res (o/dl-own-retire! ledger 0 g1
+                   (lambda (slot)
+                     (progn
+                       (o/dl-own-register-pool! ledger slot (dev-ptr 201) 0 2 t 0)
+                       (o/dl-own-retire! ledger slot (live-gen ledger slot)
+                         (lambda (x) t) (free-of spy))
+                       nil))
+                   (free-of spy))))
+      (chk c "the outer drain failed so the outer quarantined"
+           (eq (must-ok "outer retire" res) 'quarantined))
+      (chk c "the inner retirement did not hide the outer quarantine"
+           (and (= (o/dlownershipstats-total-retired (stats ledger)) 1)
+                (= (o/dlownershipstats-total-quarantined (stats ledger)) 1)
+                (= (o/dlownershipstats-live (stats ledger)) 0)
+                (= (spy-get spy 24) 1)
+                (eq (o/dlownershipentry-state (entry ledger 0)) 'retired)
+                (> (o/dlownershipentry-generation (entry ledger 0)) g1))))
+    (must-ok "free hidden ledger" (o/dl-own-ledger-free! ledger))
+    (c-free spy)
+    0)
+  (let* ((ledger (ledger-new 2)))
+    (must-ok "outer" (o/dl-own-register-pool! ledger 0 (dev-ptr 210) 0 4 t 0))
+    (let ((res (o/dl-own-retire! ledger 0 (live-gen ledger 0)
+                  (lambda (x) t)
+                  (lambda (pp nn uu)
+                    (progn
+                      (o/dl-own-register-pool! ledger 0 (dev-ptr 211) 0 2 t 0)
+                      (o/dl-own-retire! ledger 0 (live-gen ledger 0)
+                        (lambda (x) nil) (lambda (p n u) 0))
+                      0)))))
+      (chk c "the outer release retired" (eq (must-ok "outer retire" res) 'retired))
+      (chk c "the inner drain failure did not quarantine the outer"
+           (and (= (o/dlownershipstats-total-retired (stats ledger)) 1)
+                (= (o/dlownershipstats-total-quarantined (stats ledger)) 1)
+                (= (o/dlownershipstats-live (stats ledger)) 0)
+                (= (o/dlownershipstats-total-runtime-frees (stats ledger)) 1)
+                (eq (o/dlownershipentry-state (entry ledger 0)) 'quarantined))))
+    (must-ok "free released ledger" (o/dl-own-ledger-free! ledger))
+    0)
+  (let* ((ledger (ledger-new 3))
+         (spy (spy-new)))
+    (must-ok "first" (o/dl-own-register-pool! ledger 0 (dev-ptr 220) 0 4 t 0))
+    (must-ok "second" (o/dl-own-register-pool! ledger 1 (dev-ptr 221) 0 4 t 0))
+    (let ((res (o/dl-own-retire! ledger 0 (live-gen ledger 0)
+                  (lambda (slot)
+                    (progn
+                      (o/dl-own-retire! ledger 1 (live-gen ledger 1)
+                        (lambda (x) t) (free-of spy))
+                      t))
+                  (free-of spy))))
+      (chk c "both nested retirements retired"
+           (eq (must-ok "first retire" res) 'retired))
+      (chk c "two callers left counters and slots clean"
+           (and (= (o/dlownershipstats-total-retired (stats ledger)) 2)
+                (= (o/dlownershipstats-total-quarantined (stats ledger)) 0)
+                (= (o/dlownershipstats-live (stats ledger)) 0)
+                (= (spy-get spy 24) 2)
+                (eq (o/dlownershipentry-state (entry ledger 0)) 'retired)
+                (eq (o/dlownershipentry-state (entry ledger 1)) 'retired))))
+    (must-ok "free nested ledger" (o/dl-own-ledger-free! ledger))
+    (c-free spy)
+    0))
+
+;; ---- Quarantine checks the generation before it marks a reused slot --------
+;; A drain that registers in the same slot, retires the new tensor, and then fails must
+;; leave the new tombstone retired, not quarantined: quarantine only marks state 2 when
+;; the generation still matches the job it is quarantining. Dropping that check would
+;; mark the successor tombstone for the predecessor failure.
+(def- test-quarantine-generation ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 2))
+         (spy (spy-new)))
+    (must-ok "outer" (o/dl-own-register-pool! ledger 0 (dev-ptr 240) 0 4 t 0))
+    (let* ((g1 (live-gen ledger 0))
+           (res (o/dl-own-retire! ledger 0 g1
+                   (lambda (slot)
+                     (progn
+                       (o/dl-own-register-pool! ledger slot (dev-ptr 241) 0 2 t 0)
+                       (o/dl-own-retire! ledger slot (live-gen ledger slot)
+                         (lambda (x) t) (free-of spy))
+                       nil))
+                   (free-of spy))))
+      (chk c "the outer quarantined" (eq (must-ok "outer retire" res) 'quarantined))
+      (chk c "the successor tombstone kept its generation and stayed retired"
+           (and (eq (o/dlownershipentry-state (entry ledger 0)) 'retired)
+                (> (o/dlownershipentry-generation (entry ledger 0)) g1)
+                (= (o/dlownershipstats-live (stats ledger)) 0)
+                (= (o/dlownershipstats-total-retired (stats ledger)) 1)
+                (= (o/dlownershipstats-total-quarantined (stats ledger)) 1))))
+    (must-ok "free generation ledger" (o/dl-own-ledger-free! ledger))
+    (c-free spy)
+    0))
+
+;; ---- Head and middle unlink: the destroy walk still finds the rest -----------
+;; Retire the first slot out of three, and the middle slot out of three, then run the walk:
+;; the remaining live tensors are all visited and retired, which a broken unlink fails.
+(def- test-live-list-unlink ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 4))
+         (spy-a (spy-new)))
+    (must-ok "a" (o/dl-own-register-pool! ledger 0 (dev-ptr 101) 0 4 t 0))
+    (must-ok "b" (o/dl-own-register-pool! ledger 1 (dev-ptr 102) 0 4 t 0))
+    (must-ok "c" (o/dl-own-register-pool! ledger 2 (dev-ptr 103) 0 4 t 0))
+    (must-ok "free the head" (o/dl-own-retire! ledger 0 (live-gen ledger 0) (drain-of spy-a) (free-of spy-a)))
+    (chk c "the walk visited both remaining slots"
+         (equal (must-ok "destroy" (o/dl-own-retire-all! ledger (drain-of spy-a) (free-of spy-a))) (list 2 0)))
+    (chk c "every buffer reached an allocator once"
+         (and (= (spy-get spy-a 24) 3)
+              (= (o/dlownershipstats-live (stats ledger)) 0)
+              (= (o/dlownershipstats-total-retired (stats ledger)) 3)))
+    (must-ok "free unlink ledger" (o/dl-own-ledger-free! ledger))
+    (c-free spy-a)
+    0)
+  (let* ((ledger (ledger-new 4))
+         (spy-b (spy-new)))
+    (must-ok "a" (o/dl-own-register-pool! ledger 0 (dev-ptr 104) 0 4 t 0))
+    (must-ok "b" (o/dl-own-register-pool! ledger 1 (dev-ptr 105) 0 4 t 0))
+    (must-ok "c" (o/dl-own-register-pool! ledger 2 (dev-ptr 106) 0 4 t 0))
+    (must-ok "free the middle" (o/dl-own-retire! ledger 1 (live-gen ledger 1) (drain-of spy-b) (free-of spy-b)))
+    (chk c "the walk visited both sides of the gap"
+         (equal (must-ok "destroy" (o/dl-own-retire-all! ledger (drain-of spy-b) (free-of spy-b))) (list 2 0)))
+    (chk c "every buffer reached an allocator once"
+         (and (= (spy-get spy-b 24) 3)
+              (= (o/dlownershipstats-live (stats ledger)) 0)
+              (= (o/dlownershipstats-total-retired (stats ledger)) 3)))
+    (must-ok "free middle ledger" (o/dl-own-ledger-free! ledger))
+    (c-free spy-b)
+    0)
+  (let* ((ledger (ledger-new 4))
+         (spy-c (spy-new)))
+    (must-ok "a" (o/dl-own-register-pool! ledger 0 (dev-ptr 110) 0 4 t 0))
+    (must-ok "b" (o/dl-own-register-pool! ledger 1 (dev-ptr 111) 0 4 t 0))
+    (must-ok "c" (o/dl-own-register-pool! ledger 2 (dev-ptr 112) 0 4 t 0))
+    (must-ok "free b" (o/dl-own-retire! ledger 1 (live-gen ledger 1) (drain-of spy-c) (free-of spy-c)))
+    (must-ok "free c" (o/dl-own-retire! ledger 2 (live-gen ledger 2) (drain-of spy-c) (free-of spy-c)))
+    (must-ok "d" (o/dl-own-register-pool! ledger 3 (dev-ptr 113) 0 4 t 0))
+    (chk c "the walk visited head and tail after tail unlink"
+         (equal (must-ok "destroy" (o/dl-own-retire-all! ledger (drain-of spy-c) (free-of spy-c))) (list 2 0)))
+    (chk c "all four buffers reached an allocator once"
+         (and (= (spy-get spy-c 24) 4)
+              (= (o/dlownershipstats-live (stats ledger)) 0)
+              (= (o/dlownershipstats-total-retired (stats ledger)) 4)))
+    (must-ok "free tail ledger" (o/dl-own-ledger-free! ledger))
+    (c-free spy-c)
+    0))
+
+;; ---- A short descriptor that ends at a guard page --------------------------
+;; Two pages, the second PROT_NONE, and only the version word of a v1.0 descriptor at the
+;; end of the first, with a major version other than 1 so the flags lie in the guard page.
+;; Import refuses from the version word alone: reading the flags first would crash.
+(def- test-short-descriptor-guard ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 1))
+         (pg (c-getpagesize))
+         (map (c-mmap 0 (* pg 2) 3 34 -1 0)))
+    (if (u64= map (map-failed)) (error "p1_dlpack_own_test: mmap failed"))
+    (if (not (= (c-mprotect (+ map pg) pg 0) 0)) (error "p1_dlpack_own_test: mprotect failed"))
+    (let ((desc (- (+ map pg) 4)))
+      (ffi-write-i32 desc 0 2)
+      (chk-err c "the short descriptor refuses at the guard page"
+               (o/dl-own-import! ledger 0 desc t 1 nil 0) "ERR_UNSUPPORTED" "major version"))
+    (chk c "the guard page refused without adopting"
+         (and (eq (o/dlownershipentry-state (entry ledger 0)) 'empty)
+              (= (o/dlownershipstats-total-registered (stats ledger)) 0)))
+    (c-munmap map (* pg 2))
+    (must-ok "free guard ledger" (o/dl-own-ledger-free! ledger))
+    0))
+
+;; ---- Drain-box OOM before claim & zero-alloc CPU retirement ----------------
+;; 1. When a CUDA tensor needs a drain and the 8-byte confirmation box allocation returns 0,
+;;    retire refuses with ERR_OOM BEFORE claiming the slot: the tensor remains live with its
+;;    pointers intact, no deleter or drain runs, and a subsequent retry succeeds cleanly.
+;; 2. A CPU tensor needs no drain and never calls the box allocator at all (succeeds even with
+;;    an allocator that always returns 0).
+(def- test-drain-box-oom ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 4))
+         (freed (alloc 8))
+         (e-cu (must-ok "reg cuda pool" (o/dl-own-register-pool! ledger 0 4096 0 32 t 0)))
+         (g-cu (o/dlownershipentry-generation e-cu))
+         (e-cpu (must-ok "reg cpu pool" (o/dl-own-register-pool! ledger 1 8192 0 16 nil 0)))
+         (g-cpu (o/dlownershipentry-generation e-cpu)))
+    (ffi-write-i64 freed 0 0)
+    (chk-err c "CUDA retire OOM returns ERR_OOM"
+             (o/dl-own-retire-with-alloc! ledger 0 g-cu
+               (lambda ((_s i64)) t)
+               (lambda ((_p int) (_b int) (_cu bool))
+                 (progn (ffi-write-i64 freed 0 (+ (ffi-read-i64 freed 0) 1)) 0))
+               (lambda ((_n i64)) 0))
+             "ERR_OOM" "drain box")
+    (chk c "CUDA slot remains live with intact ptr after OOM"
+         (and (eq (o/dlownershipentry-state (entry ledger 0)) 'live)
+              (= (o/dlownershipentry-data-ptr (entry ledger 0)) 4096)
+              (= (ffi-read-i64 freed 0) 0)
+              (= (o/dlownershipstats-live (stats ledger)) 2)))
+    (chk c "CUDA slot is retryable and retires cleanly once alloc succeeds"
+         (and (eq (must-ok "retry cuda"
+                           (o/dl-own-retire-with-alloc! ledger 0 g-cu
+                             (lambda ((_s i64)) t)
+                             (lambda ((_p int) (_b int) (_cu bool))
+                               (progn (ffi-write-i64 freed 0 (+ (ffi-read-i64 freed 0) 1)) 0))
+                             (lambda ((n i64)) (c-malloc n))))
+                  'retired)
+              (= (ffi-read-i64 freed 0) 1)))
+    (chk c "CPU tensor retires without needing drain box even under failing allocator"
+         (and (eq (must-ok "cpu no-alloc"
+                           (o/dl-own-retire-with-alloc! ledger 1 g-cpu
+                             (lambda ((_s i64)) nil)
+                             (lambda ((_p int) (_b int) (_cu bool))
+                               (progn (ffi-write-i64 freed 0 (+ (ffi-read-i64 freed 0) 1)) 0))
+                             (lambda ((_n i64)) 0)))
+                  'retired)
+              (= (ffi-read-i64 freed 0) 2)
+              (= (o/dlownershipstats-live (stats ledger)) 0)))
+    (must-ok "free oom ledger" (o/dl-own-ledger-free! ledger))
+    (c-free freed)
+    0))
+
+;; ---- R6 gap-race and bulk-OOM proofs (H1, H2, M1, L2) ----------------------
+(def- test-retire-gap-races ((c int)) -> i64 !ffi
+  (let* ((ledger (ledger-new 4))
+         (freed (alloc 8))
+         (drained (alloc 8))
+         (busy-seen (alloc 8)))
+    (ffi-write-i64 freed 0 0)
+    (ffi-write-i64 drained 0 0)
+    (ffi-write-i64 busy-seen 0 0)
+    ;; (a) H1: allocator retires the last tensor and attempts ledger-free! during the alloc gap -> ERR_BUSY!
+    (let* ((e0 (must-ok "h1 reg" (o/dl-own-register-pool! ledger 0 4096 0 32 t 0)))
+           (g0 (o/dlownershipentry-generation e0)))
+      (chk-err c "H1: outer retire refuses stale after inner retire, ledger stays live"
+               (o/dl-own-retire-with-alloc! ledger 0 g0
+                 (lambda ((_s i64)) t)
+                 (lambda ((_p int) (_b int) (_cu bool)) (progn (ffi-write-i64 freed 0 (+ (ffi-read-i64 freed 0) 1)) 0))
+                 (lambda ((n i64))
+                   (progn
+                     (must-ok "inner retire"
+                              (o/dl-own-retire! ledger 0 g0
+                                (lambda ((_s i64)) t)
+                                (lambda ((_p int) (_b int) (_cu bool))
+                                  (progn (ffi-write-i64 freed 0 (+ (ffi-read-i64 freed 0) 1)) 0))))
+                     (let ((fr (o/dl-own-ledger-free! ledger)))
+                       (if (and (not (o/rt-ok? fr)) (equal (o/rterr-code (cdr fr)) "ERR_BUSY"))
+                         (ffi-write-i64 busy-seen 0 1)
+                         0))
+                     (c-malloc n))))
+               "ERR_STALE_HANDLE" "no live tensor")
+      (chk c "H1: ledger-free! saw ERR_BUSY during alloc gap and tensor freed once"
+           (and (= (ffi-read-i64 busy-seen 0) 1) (= (ffi-read-i64 freed 0) 1))))
+    ;; (b) H2: slot 1 is empty when outer retire starts (gen 2), so need-drain is nil (n=0, confirm=0);
+    ;;     the callback registers a CUDA tensor at slot 1 (getting gen 2) DURING the gap before claim!
+    ;;     claim! MUST re-check drain requirement and refuse ERR_OOM instead of releasing without drain!
+    (let ((gen-next 2))
+      (chk-err c "H2: CUDA tensor registered into empty slot during gap refuses ERR_OOM instead of skipping drain"
+               (o/dl-own-retire-with-alloc! ledger 1 gen-next
+                 (lambda ((_s i64)) (progn (ffi-write-i64 drained 0 (+ (ffi-read-i64 drained 0) 1)) t))
+                 (lambda ((_p int) (_b int) (_cu bool)) (progn (ffi-write-i64 freed 0 (+ (ffi-read-i64 freed 0) 1)) 0))
+                 (lambda ((n i64))
+                   (progn
+                     (must-ok "gap reg cuda" (o/dl-own-register-pool! ledger 1 8192 0 32 t 0))
+                     (if (fx> n 0) (c-malloc n) 0))))
+               "ERR_OOM" "drain box")
+      (chk c "H2: CUDA slot registered in gap stayed live with 0 drains and 0 frees"
+           (and (eq (o/dlownershipentry-state (entry ledger 1)) 'live)
+                (= (o/dlownershipentry-generation (entry ledger 1)) gen-next)
+                (= (ffi-read-i64 drained 0) 0)
+                (= (ffi-read-i64 freed 0) 1)))
+        ;; (d) M1: bulk retire-all under failing allocator propagates ERR_OOM instead of hiding it as (ok 0 0)!
+        (chk-err c "M1: bulk retire-all surfaces ERR_OOM when CUDA drain box fails"
+                 (o/dl-own-retire-all-with-alloc! ledger
+                   (lambda ((_s i64)) t)
+                   (lambda ((_p int) (_b int) (_cu bool)) 0)
+                   (lambda ((_n i64)) 0))
+                 "ERR_OOM" "drain box")
+        (chk c "M1: CUDA slot still live after failed bulk retire-all and cleans up on retry"
+             (and (eq (o/dlownershipentry-state (entry ledger 1)) 'live)
+                  (equal (must-ok "bulk retry" (o/dl-own-retire-all! ledger (lambda ((_s i64)) t) (lambda ((_p int) (_b int) (_cu bool)) 0)))
+                         (list 1 0)))))
+    (must-ok "free r6 ledger" (o/dl-own-ledger-free! ledger))
+    (c-free freed) (c-free drained) (c-free busy-seen)
+    0))
+
+;; Run every rule, then report the count the suite actually reached.
+(def main () -> i64 (!io !ffi !try)
+  (let ((c (alloc 64)))
+    (test-kinds c)
+    (test-borrowed c)
+    (test-failed-imports c)
+    (test-owned c)
+    (test-mixed-destroy c)
+    (test-drain-failure c)
+    (test-reentrant-deleter c)
+    (test-reentrant-registration c)
+    (test-rebind-and-export c)
+    (test-cycles c)
+    (test-accepted-descriptors c)
+    (test-fault-matrix c)
+    (test-stale-generations c)
+    (test-ledger-free-busy c)
+    (test-read-only-descriptor c)
+    (test-retire-all-reslot c)
+    (test-raising-callbacks c)
+    (test-drain-confirm-private c)
+    (test-quarantine-generation c)
+    (test-live-list-unlink c)
+    (test-short-descriptor-guard c)
+    (test-drain-box-oom c)
+    (test-retire-gap-races c)
+    (print (cat "p1_dlpack_own_test: " (str (ffi-read-i64 c 0)) " checks passed\n"))
+    (print "P1_DLPACK_OWN_TEST_OK\n")
+    (c-free c)
+    0))
