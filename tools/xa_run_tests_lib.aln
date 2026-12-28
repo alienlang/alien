@@ -229,7 +229,7 @@
       "tests/air/air_m6_features_test.aln" "tests/air/air_m6_selfhost.aln"
       "tests/run_pkg_test.aln" "tests/core/run_fs_safe_test.aln"
       "tests/stdlib/codec/compression/bzip2_xz_test.aln" "tests/stdlib/codec/compression/bzip2_xz_edge_test.aln" "tests/stdlib/codec/compression/run_bzip2_xz_oracle.aln"
-      "tests/core/script_pure_test.aln" "tests/core/script_os_test.aln"
+      "tests/core/script_pure_test.aln" "tests/core/script_os_test.aln" "tests/core/bench_timer_test.aln"
       "tests/core/script_raises_test.aln" "tests/tooling/pkg_test.aln"
       "tests/core/fs_safe_test.aln" "tests/stdlib/net/sse_jsonrpc_test.aln"
       "tests/stdlib/net/sse_regress_test.aln" "tests/stdlib/net/jsonrpc_regress_test.aln"

@@ -49,7 +49,7 @@ Each run writes `results.json` (medians, the raw series, `ALLOC_BYTES` from `ALI
 
 `fixtures.aln` generates every input deterministically; `goldens.json` pins each fixture's length and SHA-256, the full SHA-256 of each workload's canonical output and a timed-call signature (output length and a sampled checksum). Before any timing, every arm writes its complete output to a private verification file that must match the pinned SHA-256; each timed call then prints the signature, which is checked again. Fixture keys are sorted and floats always carry a fraction, so the comparators' canonical output matches byte for byte (Go uses `SetEscapeHTML(false)`).
 
-Measurements include process startup and one input read from a warm page cache, but not compilation or verification-file writes. Every arm runs pinned to one CPU, one process at a time, with the starting arm rotated each round; the `bench/xlang/timer.c` `wait4` adapter records wall time, user plus system CPU time and peak RSS, and each arm also reports its in-process library time. Interpreters are called by absolute path so no wrapper runs inside a timed process.
+Measurements include process startup and one input read from a warm page cache, but not compilation or verification-file writes. Every arm runs pinned to one CPU, one process at a time, with the starting arm rotated each round; the shared `wait4` timer in [`bench/wait4_timer.als`](../wait4_timer.als) records wall time, user plus system CPU time and peak RSS, and each arm also reports its in-process library time. Interpreters are called by absolute path so no wrapper runs inside a timed process.
 
 ## Differential check
 

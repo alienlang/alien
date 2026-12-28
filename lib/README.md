@@ -1304,7 +1304,7 @@ Additional opt-in modules support executable Alien scripts (`#!/usr/bin/env alie
 - **`bench`:**
   - **File:** [`bench.aln`](bench.aln)
   - **Capabilities (max):** `pure` + `!io !fs !exec`
-  - **Role:** Pure i64/f64 statistics, exact fixed-decimal formatting & ratio gates, `time-cmd-reps`, and interleaved A/B `run-ab-bench`
+  - **Role:** Pure i64/f64 statistics, exact fixed-decimal formatting & ratio gates, `time-cmd-reps`, interleaved A/B `run-ab-bench`, and `build-wait4-timer` for the shared Linux benchmark timer
 - **`testkit`:**
   - **File:** [`testkit.aln`](testkit.aln)
   - **Capabilities (max):** `pure` + `!io !fs-ro !exec !try`

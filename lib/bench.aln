@@ -10,7 +10,7 @@
           paired-delta-f64 paired-sum-sq-diff-f64 weighted-mean-f64
           balanced-order-cycle balanced-rounds balanced-order
           fmt-f64-1 fmt-f64-2 ratio-str exceeds-limit-p
-          time-cmd-reps run-ab-bench)
+          time-cmd-reps run-ab-bench build-wait4-timer wait4-timer-name)
 
   ;; Positive bounded repetition count for timed command and A/B benchmark loops.
   (type PosRuns (i64 r (and (>= r 1) (<= r 1152921504606846975))))
@@ -645,4 +645,54 @@
                                    (list tset "-c" "--" pin-s)
                                    nil))
                         (warm-pfx (append cap pin-pfx)))
-                   (ab-fns-loop fn-names old-bin new-bin warm-pfx pin-pfx runs nil)))))))))))
+                   (ab-fns-loop fn-names old-bin new-bin warm-pfx pin-pfx runs nil))))))))))
+
+  ;; Linux wait4 Timing Adapter
+
+  ;; Name of the shared wait4 timer, for the "timer" field new benchmark results record. The raw
+  ;; clone in bench/wait4_timer.als skips the C library's fork bookkeeping, so on a short program it
+  ;; measures about 23 us (4.4 percent) less wall time and about 22 us (6.0 percent) less CPU time
+  ;; than the old C timer.c. Recording the name is what keeps a stored number from being compared
+  ;; across that shift by accident; arms within one run share the timer either way.
+  (def wait4-timer-name () -> str
+    "wait4_timer.als")
+
+  ;; Runs argv for the wait4 timer build and raises with the tool's own output when it fails, because a
+  ;; benchmark that can't build its timer has no sample worth reporting.
+  (def- timer-checked ((argv StrList) (label str)) -> str !exec
+    (let ((r (sys-exec argv "")))
+      (if (fx= (norm-rc (car r)) 0)
+        (cadr r)
+        (error (cat label " failed (" (str (norm-rc (car r))) "): " (nth 2 r) " " (cadr r))))))
+
+  ;; Builds the shared Linux wait4 timer of the Alien checkout at root into out, links it with cc, and
+  ;; returns out. The timer is the Typed Alien-S leaf in bench/wait4_timer.als, compiled with
+  ;; --allow-syscall and --verify-ir for the host architecture, so the only code the system compiler
+  ;; contributes is the process startup that hands main its argc, argv and envp. The object lands at
+  ;; out.o, beside the binary. The timer's own contract is in the header of bench/wait4_timer.als:
+  ;; "timer [--allow-rc1] [--stdout PATH] STATS PROGRAM [ARGS...]". Root has to be a repository
+  ;; checkout, because the build reads bench/wait4_timer.als from it and compiles that file with
+  ;; root/build/alien; an installed copy ships neither path, so this doesn't work from one.
+  (def build-wait4-timer ((root str) (cc str) (out str)) -> str !exec
+    (if (not (and (valid-nonempty-str-p root) (valid-nonempty-str-p cc) (valid-nonempty-str-p out)))
+      (error "build-wait4-timer: root, cc and out must be non-empty paths")
+      (let* ((host (s/split-ws (timer-checked (list "uname" "-sm") "wait4 timer host probe")))
+             (entry (cond
+                      ((not (and (fx= (len host) 2) (equal (car host) "Linux"))) nil)
+                      ((equal (cadr host) "x86_64") (cons "x86-64-linux" "bench_timer_x86_64"))
+                      ((or (equal (cadr host) "aarch64") (equal (cadr host) "arm64"))
+                       (cons "aarch64-linux" "bench_timer_aarch64"))
+                      (t nil))))
+        (if (null entry)
+          (error (cat "build-wait4-timer: the wait4 timer needs Linux on x86-64 or AArch64, not "
+                      (string-join host " ")))
+          (let ((obj (cat out ".o")))
+            (timer-checked (list (path-join root "build/alien") "--alien-s" "--target" (car entry)
+                                 "--allow-syscall" "-O2" "--verify-ir"
+                                 "--file" (path-join root "bench/wait4_timer.als") "--out-obj" obj)
+                           "wait4 timer compile")
+            (timer-checked (list cc "-no-pie"
+                                 (cat "-Wl,-z,noexecstack,--defsym,main=" (cdr entry))
+                                 "-o" out obj)
+                           "wait4 timer link")
+            out))))))

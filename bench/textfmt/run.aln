@@ -149,16 +149,13 @@
     (if (equal digest gold) t
       (error (cat (arm-name a) "/" work " full SHA-256 mismatch: " digest " expected " gold)))))
 
-;; Compiles timer.c for wait4 wall/CPU/RSS measurement.
-(def- timing-tool ((src str) (dir str)) -> str (!io !fs-ro !exec)
+;; Builds the shared wait4 timer for wall/CPU/RSS measurement.
+(def- timing-tool ((root str) (dir str)) -> str (!io !fs-ro !exec)
   (let ((cc (locate "gcc"))
         (timer (cat dir "/timer")))
     (if (equal cc "")
       (error "gcc not found for wait4 timer")
-      (progn
-        (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/timer.c"))
-                 "wait4 timer build")
-        timer))))
+      (bench/build-wait4-timer root cc timer))))
 
 ;; Runs one timed subprocess sample and validates its deterministic signature.
 (def- measure ((a Arm) (w str) (input str) (stats str) (sig str) (timer str)) -> Sample (!io !fs-ro !exec)
@@ -353,7 +350,7 @@
          (rows (suite-rows ws gold as dir timer (options-reps o) nil))
          (end (checked (list uptime) "uptime"))
          (_u2 (print (cat "[INFO] uptime_end=" end)))
-         (res0 (map "schema" 1 "timing_method" "wait4" "cpu" cpu "cpu_affinity" affinity
+         (res0 (map "schema" 1 "timing_method" "wait4" "timer" (bench/wait4-timer-name) "cpu" cpu "cpu_affinity" affinity
                     "uptime_start" start "uptime_end" end "reps" (options-reps o)
                     "c_sanitizers" san "sanitizer_compiler_version" sver
                     "workloads" (apply vec rows)))
@@ -377,5 +374,5 @@
     (if (not (needs (list runner "/usr/bin/timeout" "/usr/bin/env" "gcc" "uptime") t))
       77
       (sh/with-temp-dir "alien-textfmt" (lambda (dir)
-                                          (let ((timer (timing-tool src dir)))
+                                          (let ((timer (timing-tool root dir)))
                                             (suite o root src runner dir timer)))))))

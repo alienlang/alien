@@ -218,7 +218,7 @@ Three massive, concrete bloat and compression centers sit inside bench/:
      ops/bench_cpu_oss_frameworks.py 2,220 LOC, and bench_a100_oss_frameworks.py 2,102 LOC). Factoring
      common timing, warmup, and JSON-writing utilities into a single shared bench/ml/common module would
      remove ~4k to 6k LOC of Python boilerplate.
-   - Across bench/ excluding bench/verify/, external rival baselines (.py, .c, .go, .rs, .js/.mjs/.cjs, .cpp, .cu, .erl) total ~433k LOC. These are essential for honest head-to-head benchmarking and should not be pruned blindly, though duplicate timer helpers (e.g., 3 identical copies of timer.c in bench/{raft,textfmt,tsdb}/) and superseded versioned JSON snapshots (such as *_w10, *_w11, *_w14) should be audited and consolidated.
+   - Across bench/ excluding bench/verify/, external rival baselines (.py, .c, .go, .rs, .js/.mjs/.cjs, .cpp, .cu, .erl) total ~433k LOC. These are essential for honest head-to-head benchmarking and should not be pruned blindly, though duplicate timer helpers (e.g., 3 identical copies of timer.c in bench/{raft,textfmt,tsdb}/) and superseded versioned JSON snapshots (such as *_w10, *_w11, *_w14) should be audited and consolidated. The timer helpers are retired now: all six timer.c copies (-336 C LOC) gave way to one shared Typed Alien-S timer, bench/wait4_timer.als, which every suite that used a copy now builds through lib/bench.aln, while the external rival baselines around them stay exactly as they were.
 
 ### 4.4 src/ (1,155,752 LOC raw; 577,689 LOC modular + 577,949 LOC assembled; +70.8k modular / 72h)
 

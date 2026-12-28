@@ -309,10 +309,10 @@
             (cat "clean (" ver ")")))))))
 
 ;; Build timer, generate fixtures, run suite, and write JSON results atomically.
-(def- run-suite ((o Options) (src str) (runner str) (dir str)) -> i64 (!io !fs-ro !fs !exec !try)
+(def- run-suite ((o Options) (root str) (src str) (runner str) (dir str)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((cc (locate "gcc"))
          (timer (cat dir "/timer"))
-         (_ (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/timer.c")) "timer build"))
+         (_ (bench/build-wait4-timer root cc timer))
          (taskset (locate "taskset"))
          (ws (if (equal (options-only o) "") (all-workloads) (s/split-char (options-only o) 44)))
          (as (build-arms src dir runner (options-against o)))
@@ -324,7 +324,7 @@
          (u0 (checked (list uptime) "uptime"))
          (rows (run-all ws as dir timer (options-reps o) (options-pin o) taskset nil))
          (u1 (checked (list uptime) "uptime"))
-         (results (map "schema" 1 "cpu" cpu "cpu_affinity" affinity "pin" (options-pin o)
+         (results (map "schema" 1 "timer" (bench/wait4-timer-name) "cpu" cpu "cpu_affinity" affinity "pin" (options-pin o)
                        "uptime_start" u0 "uptime_end" u1 "reps" (options-reps o)
                        "c_asan_ubsan_lsan" san "workloads" (apply vec rows))))
     (if (not (sh/write-atomic (options-out o) (cat (json/encode-pretty results) "\n") nil))
@@ -337,4 +337,4 @@
          (root (sh/dirname (sh/dirname src)))
          (runner (cat root "/build/alien-run"))
          (o (parse-opts (cdr (sys-argv)) (make-options "" (cat src "/results.json") "" 9 "4"))))
-    (sh/with-temp-dir "alien-regcsv" (lambda (dir) (run-suite o src runner dir)))))
+    (sh/with-temp-dir "alien-regcsv" (lambda (dir) (run-suite o root src runner dir)))))

@@ -3631,7 +3631,7 @@ See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability t
 - **`bench`:**
   - **File:** [`lib/bench.aln`](../lib/bench.aln)
   - **Capabilities (max):** `pure` + `!io !fs !exec`
-  - **Key Exports & Role:** Pure i64/f64 statistics (`median-i64`, `min-i64`, `max-i64`, `median-f64`, `min-f64`), exact fixed-decimal formatting & ratio gates (`fmt-f64-1`, `fmt-f64-2`, `ratio-str`, `exceeds-limit-p`), carryover-balanced Williams run orders for interleaved multi-arm benchmarks (`balanced-order`, `balanced-order-cycle`, `balanced-rounds`), command repetition timing (`time-cmd-reps`: `!io !exec`), and interleaved A/B compiler benchmarking (`run-ab-bench`: `!io !fs !exec`).
+  - **Key Exports & Role:** Pure i64/f64 statistics (`median-i64`, `min-i64`, `max-i64`, `median-f64`, `min-f64`), exact fixed-decimal formatting & ratio gates (`fmt-f64-1`, `fmt-f64-2`, `ratio-str`, `exceeds-limit-p`), carryover-balanced Williams run orders for interleaved multi-arm benchmarks (`balanced-order`, `balanced-order-cycle`, `balanced-rounds`), command repetition timing (`time-cmd-reps`: `!io !exec`), interleaved A/B compiler benchmarking (`run-ab-bench`: `!io !fs !exec`), and the shared Linux `wait4` benchmark timer (`build-wait4-timer`: `!exec`), which compiles [`bench/wait4_timer.als`](../bench/wait4_timer.als) with `--allow-syscall` and `--verify-ir` and links it with the caller's system compiler; it needs a repository checkout as its root rather than an installed copy, which ships neither that source nor `build/alien`, and `wait4-timer-name` gives the name new results record for it.
 - **`testkit`:**
   - **File:** [`lib/testkit.aln`](../lib/testkit.aln)
   - **Capabilities (max):** `pure` + `!io !fs-ro !exec !try`
