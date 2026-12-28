@@ -1,18 +1,28 @@
 ;;; bench/ml_mobile/ampk_bench_driver.aln -- Pure-Alien unified AMPK timing adapter for Linux, macOS,
-;;; iOS, and Android (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 11.2, 11.3, and 11.4).
-;;; Compiled via `build/alien --out-obj --strict-types --verify-ir -Os --caps ffi,io` and linked against
-;;; bench/ml_mobile/ampk_bench_driver.c + libampk.a.
+;;; iOS, and Android (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 11.2, 11.3, and 11.4), linked against
+;;; libampk.a alone. The clocks, memory snapshots and 10 ms sampler thread live in
+;;; bench/ml_mobile/ampk_bench_os.aln and the platform module the build picks with a --lib-dir of
+;;; plat_linux, plat_android, plat_apple (macOS and the simulator) or plat_ios (a physical device).
+;;;
+;;; Linux and Android build this file --lib and name ampk_bench_driver_run as main at the link
+;;; (-Wl,--defsym=main=ampk_bench_driver_run), because the sampler thread is an Alien callback on a
+;;; plain pthread and only a --lib object attaches a thread context to one. Apple needs no sampler,
+;;; so macOS keeps the standalone main below; iOS is --lib either way, and a host either calls
+;;; ampk_bench_driver_run or aliases it to _main (-Wl,-alias,_ampk_bench_driver_run,_main). The first
+;;; export initializes the library lazily and :on-error 1 covers a failed init, so no C bridge has to
+;;; call alien_lib_init first.
 
 (import ampk_bench_mem :as bm)
+(import ampk_bench_os :as os)
+(import ampk_bench_plat :as plat)
 
-;; Platform shim declarations from bench/ml_mobile/ampk_bench_driver.c and public C API from ext/ml_mobile/ampk.h.
+;; Public C API from ext/ml_mobile/ampk.h, plus the libc calls that read the model header. The header
+;; layouts, enum values and signatures spelled as literals here are asserted against ampk.h by
+;; tests/ml_mobile/mlm_abi_pins.aln, which every ml_mobile suite runs before it builds anything.
 (extern-c c-strlen "strlen" ((s c-ptr)) -> u64)
-(extern-c c-sampler-start "ampk_bench_sampler_start" () -> c-ptr)
-(extern-c c-sampler-stop "ampk_bench_sampler_stop" ((h c-ptr) (out-peak c-ptr)) -> i32)
-(extern-c c-mono-ns "ampk_bench_mono_ns" () -> u64)
-(extern-c c-snap-paging "ampk_bench_snap_paging" ((out-ru4 c-ptr) (out-ap5 c-ptr)) -> void)
-(extern-c c-pread4 "ampk_bench_pread4" ((path c-ptr) (offset u32) (out c-ptr)) -> i32)
-(extern-c c-is-phys-ios "ampk_bench_is_physical_ios" () -> i32)
+(extern-c c-open "open" ((path c-ptr) (flags i32)) -> i32)
+(extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+(extern-c c-fd-close "close" ((fd i32)) -> i32)
 (extern-c c-open-path "ampk_open_path" ((path c-ptr) (opts c-ptr) (out-m c-ptr) (err c-ptr)) -> i32)
 (extern-c c-sample "ampk_sample" ((m c-ptr) (samp c-ptr) (out-tok c-ptr) (err c-ptr)) -> i32)
 (extern-c c-prefill "ampk_prefill" ((m c-ptr) (toks c-ptr) (n i32) (err c-ptr)) -> i32)
@@ -22,9 +32,41 @@
 (extern-c c-metal-profile "ampk_metal_active_profile" ((m c-ptr)) -> u32)
 (extern-c c-close "ampk_close" ((m c-ptr)) -> void)
 
+;; Monotonic nanoseconds, through the clock scratch at the end of tmp. The driver allocates tmp before
+;; timing starts, so a clock read allocates nothing and Apple keeps its timebase there between calls.
+(def- mono-ns ((tmp int)) -> int !ffi (plat/mono-ns (ffi-ptr-add tmp 80)))
+
+;; Read the rest of four bytes at offset into out, retrying an interrupted read. The errno word is this
+;; thread's, so its address stays good for the whole loop.
+(def- pread4-loop ((fd i64) (offset i64) (out int) (got i64) (errp int)) -> i64 !ffi
+  (if (fx>= got 4)
+    got
+    (let ((r (c-pread fd (ffi-ptr-add out got) (fx- 4 got) (fx+ offset got))))
+      (cond
+        ((and (fx< r 0) (fx= (ffi-read-i32 errp 0) (os/eintr))) (pread4-loop fd offset out got errp))
+        ((fx<= r 0) got)
+        (t (pread4-loop fd offset out (fx+ got r) errp))))))
+
+;; Four bytes of a regular file at offset, or 0 where the path isn't one or the bytes aren't there.
+;; The file opens non-blocking and the runtime's fd-fstat decides what it is, so a FIFO neither hangs
+;; the open nor passes for a model, and no struct stat layout has to be spelled per platform. That
+;; check is the driver's only !fs-ro call.
+(def- pread4 ((path int) (offset i64) (out int)) -> i64 (!ffi !fs-ro)
+  (if (or (= path 0) (= out 0))
+    0
+    (let ((fd (c-open path (plat/pread-flags))))
+      (if (fx< fd 0)
+        0
+        (let* ((st (fd-fstat fd))
+               (got (if (and (vecp st) (fx= (fxand (vec-ref st 3) (os/s-ifmt)) (os/s-ifreg)))
+                      (pread4-loop fd offset out 0 (plat/errno-ptr))
+                      0))
+               (_c (c-fd-close fd)))
+          (if (fx= got 4) 1 0))))))
+
 ;; Read META.P as little-endian before the timed region, using the unused gap before sampling options.
-(def- read-p-cap ((path int) (tmp int)) -> i64 !ffi
-  (if (fx= (c-pread4 path (fx+ 640 72) (ffi-ptr-add tmp 24)) 0) 0
+(def- read-p-cap ((path int) (tmp int)) -> i64 (!ffi !fs-ro)
+  (if (fx= (pread4 path (fx+ 640 72) (ffi-ptr-add tmp 24)) 0) 0
     (fx+ (fx+ (ffi-read-u8 tmp 24) (fxshl (ffi-read-u8 tmp 25) 8))
          (fx+ (fxshl (ffi-read-u8 tmp 26) 16) (fxshl (ffi-read-u8 tmp 27) 24)))))
 
@@ -296,8 +338,8 @@
   (bytes-concat (cons "[" (rev-str (cons "]" (rec-passes-chunks rec 0 n nil)) nil))))
 
 ;; Capture a paging snapshot in-place into the 72-byte slot at ptr (zero heap allocation inside timed windows).
-(def- snap-paging-at ((slot int)) -> i64 (!ffi)
-  (progn (c-snap-paging slot (ffi-ptr-add slot 32)) 0))
+(def- snap-paging-at ((slot int) (scratch int)) -> i64 (!ffi)
+  (plat/snap-paging slot (ffi-ptr-add slot 32) scratch))
 
 ;; Format one paging delta interval ("prefill", "ttft", "bridge", or "decode") between two snap-paging buffers.
 (def- interval-pg-json ((name str) (a int) (b int) (comma bool)) -> str (!ffi)
@@ -370,14 +412,14 @@
                    (err int) (rec int) (dec-n i64)) -> i64 (!ffi)
   (if (fx>= step gen)
     dec-n
-    (let* ((ps (c-mono-ns))
+    (let* ((ps (mono-ns tmp))
            (_st (ffi-write-i32 tokp 0 -1))
            (ok (and (fx= (c-append m prev-del err) 0) (fx= (sample-greedy m tmp tokp err) 0))))
       (if (not ok)
         -1
         (let* ((st (ffi-read-i32 tokp 0))
                (dl (deliver-tok fbuf has-fx step st))
-               (pe (c-mono-ns))
+               (pe (mono-ns tmp))
                (base (fx* step 32)))
           (ffi-write-i32 rec (fx+ (fx* (fx- step 1) 32) 8) prev-del)
           (ffi-write-i32 rec base st)
@@ -473,23 +515,23 @@
          (pg1 (ffi-ptr-add pgs-buf 216))
          (pg2 (ffi-ptr-add pgs-buf 288))
          (pg3 (ffi-ptr-add pgs-buf 360))
-         (pg0 (if warm (progn (snap-paging-at pg0-w) pg0-w) pg-open))
+         (pg0 (if warm (progn (snap-paging-at pg0-w (ffi-ptr-add pgs-buf 432)) pg0-w) pg-open))
          (gn (BenchCfg-gen c))
-         (t-pre0 (c-mono-ns))
+         (t-pre0 (mono-ns tmp))
          (t-ttft0 (if warm t-pre0 t-open0))
          (ok-pre (fx= (c-prefill m pbuf np err) 0))
-         (t-pre1 (c-mono-ns)))
+         (t-pre1 (mono-ns tmp)))
     (if (not ok-pre)
       2
       (let ((tokp tmp))
-        (snap-paging-at pg-pre)
+        (snap-paging-at pg-pre (ffi-ptr-add pgs-buf 432))
         (ffi-write-i32 tokp 0 -1)
         (if (not (fx= (sample-greedy m tmp tokp err) 0))
           2
           (let* ((tok0 (ffi-read-i32 tokp 0))
                  (del0 (deliver-tok fbuf has-fx 0 tok0))
-                 (t-ttft1 (c-mono-ns)))
-            (snap-paging-at pg1)
+                 (t-ttft1 (mono-ns tmp)))
+            (snap-paging-at pg1 (ffi-ptr-add pgs-buf 432))
             (ffi-write-i32 rec 0 tok0)
             (ffi-write-i32 rec 4 del0)
             (ffi-write-i32 rec 8 del0)
@@ -500,8 +542,8 @@
               2
               (let* ((tok1 (ffi-read-i32 tokp 0))
                      (del1 (deliver-tok fbuf has-fx 1 tok1))
-                     (t-br1 (c-mono-ns)))
-                (snap-paging-at pg2)
+                     (t-br1 (mono-ns tmp)))
+                (snap-paging-at pg2 (ffi-ptr-add pgs-buf 432))
                 (ffi-write-i32 rec 32 tok1)
                 (ffi-write-i32 rec 36 del1)
                 (ffi-write-u64 rec 48 t-ttft1)
@@ -509,9 +551,9 @@
                 (let ((decp (decode-loop m 2 gn del1 fbuf has-fx tmp tokp err rec 0)))
                   (if (fx< decp 0)
                     2
-                    (let* ((_p3 (snap-paging-at pg3))
-                           (_ms (bm/snap-mem-into ms))
-                           (sok (if (= smpl 0) 0 (c-sampler-stop smpl spk-p)))
+                    (let* ((_p3 (snap-paging-at pg3 (ffi-ptr-add pgs-buf 432)))
+                           (_ms (bm/snap-mem-into ms (ffi-ptr-add pgs-buf 432)))
+                           (sok (if (= smpl 0) 0 (plat/sampler-stop smpl spk-p)))
                            (spk (ffi-read-u64 spk-p 0))
                            (mprof (c-metal-profile m)))
                       (c-close m)
@@ -528,7 +570,7 @@
                                               (find-eos-rec rec 0 gn (BenchCfg-eos c)) ns pgs ms asrc rec))))))))))))))
 
 ;; Execute a full cold or warm timed trial with pre-touched native buffers/cstrs and guaranteed teardown.
-(def- run-measured ((c BenchCfg)) -> i64 (!io !ffi)
+(def- run-measured ((c BenchCfg)) -> i64 (!io !ffi !fs-ro)
   (let* ((warm (equal (BenchCfg-mode c) "warm"))
          (plist (BenchCfg-prompt c))
          (np (len plist))
@@ -542,10 +584,10 @@
          (pbuf (bm/xalloc (fx* np 4)))
          (out-m (bm/xalloc 8))
          (opts (bm/xalloc 64))
-         (tmp (bm/xalloc 80))
+         (tmp (bm/xalloc 96))
          (err (bm/xalloc 32))
          (spk-p (bm/xalloc 8))
-         (pgs-buf (bm/xalloc 432))
+         (pgs-buf (bm/xalloc (fx+ 432 (os/scratch-bytes))))
          (ms (bm/xalloc 80))
          (rec (bm/xalloc rec-bytes))
          (ret
@@ -555,7 +597,7 @@
              (progn
                (if has-fx (write-i32-list fbuf 0 flist) 0)
                (write-i32-list pbuf 0 plist)
-               (bm/touch-zero pgs-buf 432)
+               (bm/touch-zero pgs-buf (fx+ 432 (os/scratch-bytes)))
                (bm/touch-zero ms 80)
                (bm/touch-zero rec rec-bytes)
                (init-greedy-samp (ffi-ptr-add tmp 32))
@@ -569,15 +611,15 @@
                       (_o2 (ffi-write-i32 opts 8 (BenchCfg-threads c)))
                       (_o3 (ffi-write-i32 opts 12 bmode))
                       (_o4 (ffi-write-u64 opts 16 (BenchCfg-ceiling c)))
-                      (_o5 (ffi-write-i32 opts 32 (if (fx= (c-is-phys-ios) 0) 1 0)))
+                      (_o5 (ffi-write-i32 opts 32 (if (fx= (plat/physical-ios) 0) 1 0)))
                       (_o6 (ffi-write-i32 opts 36 (if (fx= (BenchCfg-nopin c) 0) 0 1)))
                       (_o7 (ffi-write-ptr opts 48 (if (fx> (len (BenchCfg-ftier c)) 0) ft-buf 0)))
                       (_o8 (ffi-write-i32 opts 56 mpmode))
-                      (smpl (c-sampler-start))
-                      (_po (snap-paging-at pgs-buf))
-                      (t-open0 (c-mono-ns))
+                      (smpl (plat/sampler-start))
+                      (_po (snap-paging-at pgs-buf (ffi-ptr-add pgs-buf 432)))
+                      (t-open0 (mono-ns tmp))
                       (orc (c-open-path mp-buf opts out-m err))
-                      (t-open1 (c-mono-ns))
+                      (t-open1 (mono-ns tmp))
                       (m (ffi-read-ptr out-m 0))
                       (st
                         (if (not (fx= orc 0))
@@ -591,7 +633,7 @@
                                               t-open0 t-open1 smpl spk-p))))))
                  (if (fx>= st 2)
                    (progn
-                     (if (not (= smpl 0)) (c-sampler-stop smpl spk-p) 0)
+                     (if (not (= smpl 0)) (plat/sampler-stop smpl spk-p) 0)
                      (if (not (= m 0)) (c-close m) 0)
                      (cond
                        ((fx= st 3)
@@ -618,7 +660,7 @@
     ret))
 
 ;; Dispatch one parsed argument list (argv[1..]) shared by native main and the iOS C-ABI entrypoint.
-(def- run-driver-list ((av (list str))) -> i64 (!io !ffi)
+(def- run-driver-list ((av (list str))) -> i64 (!io !ffi !fs-ro)
   (let ((c (parse-args av)))
     (cond
       ((not (BenchCfg-ok c)) (print-err (usage-msg)) 2)
@@ -642,7 +684,7 @@
       (read-c-argv argv (fx+ i 1) argc (cons s acc)))))
 
 ;; C-ABI entrypoint for iOS library-mode hosts (aarch64-apple-ios / aarch64-apple-ios-sim).
-(def run-driver-cargv ((argc i64) (argv int)) -> i64 (!io !ffi)
+(def run-driver-cargv ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro)
   (if (or (fx<= argc 1) (= argv 0))
     (run-driver-list nil)
     (run-driver-list (read-c-argv argv 1 argc nil))))
@@ -650,7 +692,7 @@
 ;; Export C-ABI entrypoint so iOS library-mode objects link with main() or embedded XCTest/UIKit hosts.
 (export-c "ampk_bench_driver_run" run-driver-cargv ((argc i32) (argv c-ptr)) -> i32 :on-error 1)
 
-;; Native executable entrypoint on Linux, Android, and macOS.
-(def main () -> i64 (!io !ffi)
+;; Standalone executable entrypoint, which macOS uses. Library builds enter through the export above.
+(def main () -> i64 (!io !ffi !fs-ro)
   (let ((av (sys-argv)))
     (run-driver-list (if (null av) nil (cdr av)))))

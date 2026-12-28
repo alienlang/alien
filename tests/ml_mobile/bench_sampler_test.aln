@@ -1,0 +1,149 @@
+;;; Native sampler and OS probes, linked by test_mobile.aln.
+
+(import ampk_bench_os :as os)
+(import ampk_bench_plat :as plat)
+(import ampk_bench_darwin :as darwin)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-madvise "madvise" ((p c-ptr) (n u64) (advice i32)) -> i32)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-pagesize "getpagesize" () -> i32)
+(extern-c c-usleep "usleep" ((us u32)) -> i32)
+
+;; The header probe compares each C expression to the production Alien value.
+(def- bench-pin ((expr str) (value i64)) -> str
+  (cat "_Static_assert(" expr "==" (str value) ",\"bench pin: " expr "\");\n"))
+
+;; Emit the pins for the selected driver platform.
+(def- emit-uapi-pins ((is-mac bool)) -> i64 !io
+  (print (bytes-concat
+    (append
+      (list (bench-pin "RUSAGE_SELF" (os/rusage-self))
+          (bench-pin "EINTR" (os/eintr))
+          (bench-pin "S_IFMT" (os/s-ifmt))
+          (bench-pin "S_IFREG" (os/s-ifreg))
+          (bench-pin "O_RDONLY" (os/o-rdonly))
+          (bench-pin "O_NONBLOCK" (plat/o-nonblock))
+          (bench-pin "O_CLOEXEC" (plat/o-cloexec))
+          (bench-pin "(O_RDONLY|O_NONBLOCK|O_CLOEXEC)" (plat/pread-flags))
+          (bench-pin "sizeof(struct rusage)" (os/rusage-size))
+          (bench-pin "offsetof(struct rusage,ru_maxrss)" (os/ru-maxrss-offset))
+          (bench-pin "offsetof(struct rusage,ru_minflt)" (os/ru-minflt-offset))
+          (bench-pin "offsetof(struct rusage,ru_majflt)" (os/ru-majflt-offset))
+          (bench-pin "offsetof(struct rusage,ru_inblock)" (os/ru-inblock-offset))
+          (bench-pin "sizeof(struct timespec)" (os/timespec-size))
+          (bench-pin "offsetof(struct timespec,tv_sec)" (os/tv-sec-offset))
+          (bench-pin "offsetof(struct timespec,tv_nsec)" (os/tv-nsec-offset)))
+      (if is-mac
+        (list (bench-pin "sizeof(mach_timebase_info_data_t)" (darwin/mach-timebase-size))
+            (bench-pin "offsetof(mach_timebase_info_data_t,numer)" (darwin/mach-numer-offset))
+            (bench-pin "offsetof(mach_timebase_info_data_t,denom)" (darwin/mach-denom-offset)))
+        (list (bench-pin "CLOCK_MONOTONIC" (os/clock-monotonic))
+            (bench-pin "O_CLOEXEC" (os/linux-o-cloexec))
+            (bench-pin "MADV_NOHUGEPAGE" (os/madv-nohugepage))
+            (bench-pin "EINVAL" (os/einval)))))))
+  0)
+
+;; A demand-zero mapping gives us fresh pages and munmap releases them immediately.
+(def- map-test-block () -> int !ffi
+  (c-mmap 0 67108864 3 34 -1 0))
+
+;; Use base-page faults even on hosts that opt anonymous mappings into THP.
+;; Kernels without THP can reject this advice with EINVAL.
+(def- use-base-pages ((big int)) -> bool !ffi
+  (or (fx= (c-madvise big 67108864 (os/madv-nohugepage)) 0)
+      (fx= (ffi-read-i32 (plat/errno-ptr) 0) (os/einval))))
+
+;; Commit every page in the 64 MiB mapping.
+(def- touch-test-block ((p int) (page i64) (off i64)) -> i64 !ffi
+  (if (fx>= off 67108864)
+    0
+    (progn
+      (ffi-write-u8 p off 1)
+      (touch-test-block p page (fx+ off page)))))
+
+;; Snapshot memory; swap is zero on the fixture's freshly touched, resident mapping.
+(def- snapshot ((buf int)) -> i64 !ffi
+  (ffi-memset buf 0 80)
+  (os/linux-snap-mem buf (ffi-ptr-add buf 80) t))
+
+;; Anonymous bytes this process holds now, or -1 if the kernel did not answer.
+(def- anon-now ((buf int)) -> int !ffi
+  (snapshot buf)
+  (if (= (ffi-read-u64 buf 8) 0) -1 (ffi-read-u64 buf 48)))
+
+;; Measure a sleep, page faults, and a high-water mark retained after unmapping.
+(def- run-uapi-test ((buf int) (big int) (page i64)) -> i64 (!io !ffi)
+  (let* ((scratch (ffi-ptr-add buf 112))
+         (start (os/clock-mono-ns scratch))
+         (slept (c-usleep 50000))
+         (elapsed (- (os/clock-mono-ns scratch) start))
+         (_ru (os/snap-paging-ru buf scratch))
+         (min-before (ffi-read-i64 buf 8))
+         (ru-before (ffi-read-i64 buf 0))
+         (_touch (touch-test-block big page 0))
+         (_ru2 (os/snap-paging-ru buf scratch))
+         (min-delta (- (ffi-read-i64 buf 8) min-before))
+         (ru-after (ffi-read-i64 buf 0))
+         (mem (ffi-ptr-add buf 32))
+         (held (anon-now mem))
+         (unmapped (c-munmap big 67108864))
+         (after (anon-now mem))
+         (hwm (if (= (ffi-read-u64 mem 0) 0) -1 (ffi-read-u64 mem 40)))
+         (rss-file (if (= (ffi-read-u64 mem 16) 0) -1 (ffi-read-u64 mem 56))))
+    (print (cat "[" (str elapsed) "," (str min-delta) "," (str (fx/ 67108864 page))
+                "," (str held) "," (str after) "," (str hwm) "," (str rss-file) "]"))
+    (if (and (fx= slept 0) (fx= unmapped 0) (= ru-before 1) (= ru-after 1)) 0 1)))
+
+;; Hold the mapping for 120 ms, then release it before the final point sample.
+(def- run-sampler-test ((buf int) (big int) (page i64)) -> i64 (!io !ffi)
+  (let* ((mem (ffi-ptr-add buf 32))
+         (before (anon-now mem))
+         (sampler (os/linux-sampler-start))
+         (_touch (touch-test-block big page 0))
+         (slept (c-usleep 120000))
+         (unmapped (c-munmap big 67108864))
+         (ok (os/linux-sampler-stop sampler buf (ffi-ptr-add buf 8)))
+         (peak (ffi-read-u64 buf 0))
+         (samples (ffi-read-u64 buf 8))
+         (after (anon-now mem)))
+    (print (cat "before=" (str before) " peak=" (str peak) " after=" (str after)
+                " samples=" (str samples) " ok=" (str ok)))
+    (if (and (fx= slept 0) (fx= unmapped 0) (fx= ok 1) (>= samples 3)
+             (>= before 0) (>= after 0) (< after (+ before 16777216))
+             (>= peak (+ before 66060288)) (< peak (+ before 75497472)))
+      0
+      1)))
+
+;; Allocate the mapping only for the live checks.
+(def- run-live-test ((uapi bool)) -> i64 (!io !ffi)
+  (let ((buf (c-calloc 1 (fx+ 112 (os/scratch-bytes))))
+        (page (c-pagesize)))
+    (if (or (= buf 0) (fx<= page 0))
+      (progn (c-free buf) 1)
+      (let* ((big (map-test-block))
+             (rc (cond
+                   ((= big 18446744073709551615) 1)
+                   ((not (use-base-pages big))
+                    (print-err (cat "MADV_NOHUGEPAGE failed: errno="
+                                    (str (ffi-read-i32 (plat/errno-ptr) 0))))
+                    (c-munmap big 67108864)
+                    1)
+                   (uapi (run-uapi-test buf big page))
+                   (t (run-sampler-test buf big page)))))
+        (c-free buf)
+        rc))))
+
+;; The driver suite also invokes the fixture to emit header pins.
+(def bench-sampler-entry ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (let ((mode (if (fx= argc 2) (ffi-read-cstr (ffi-read-ptr argv 8) 32) "")))
+    (cond
+      ((equal mode "--pins-darwin") (emit-uapi-pins t))
+      ((equal mode "--pins-linux") (emit-uapi-pins nil))
+      ((equal mode "--uapi") (run-live-test t))
+      ((fx= argc 1) (run-live-test nil))
+      (t 2))))
+
+(export-c "bench_sampler_main" bench-sampler-entry ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

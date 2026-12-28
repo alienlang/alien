@@ -100,6 +100,7 @@ tests/ml_mobile/harness/rt_tok_core.aln tokenizer,fmt,size
 tests/ml_mobile/harness/rt_tok_harness.aln tokenizer,fmt,size
 tests/ml_mobile/harness/rt_tok_wasm.aln tokenizer,fmt,size
 tests/ml_mobile/test_mobile.aln mobile,fmt,size
+tests/ml_mobile/bench_sampler_test.aln mobile,fmt,size
 tests/ml_mobile/ampk_jni_test.c mobile,size
 tests/ml_mobile/runtime/rt_jni_test.aln mobile,fmt,size
 tests/ml_mobile/mock_jni/jni.h abi,mobile,size

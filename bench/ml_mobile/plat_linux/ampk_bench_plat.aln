@@ -1,0 +1,30 @@
+;;; AMPK timing adapter selection for linux.
+
+(module ampk_bench_plat
+  (import ampk_bench_linux :as shared)
+  (import ampk_bench_errno :as errno)
+  (export snap-mem sampler-start sampler-stop mono-ns snap-paging pread-flags errno-ptr physical-ios
+          o-nonblock o-cloexec)
+
+  ;; Capture the process memory counters for this platform.
+  (def snap-mem ((out int) (scratch int)) -> i64 !ffi (shared/snap-mem out scratch))
+  ;; Start collecting peak anonymous memory when the platform needs a sampler.
+  (def sampler-start () -> int !ffi (shared/sampler-start))
+  ;; Stop sampling and report whether the sampler recorded a peak.
+  (def sampler-stop ((st int) (out-peak int)) -> i64 !ffi (shared/sampler-stop st out-peak))
+  ;; Read the monotonic clock in nanoseconds.
+  (def mono-ns ((scratch int)) -> int !ffi (shared/mono-ns scratch))
+  ;; Capture process paging and fault counters.
+  (def snap-paging ((ru4 int) (ap5 int) (scratch int)) -> i64 !ffi
+    (shared/snap-paging ru4 ap5 scratch))
+  ;; Open the model without blocking on a FIFO.
+  (def pread-flags () -> i64 (shared/pread-flags))
+  ;; Get the calling thread's errno address from libc.
+  (def errno-ptr () -> int !ffi (errno/errno-ptr))
+  ;; Return the platform flag for a nonblocking open.
+  (def o-nonblock () -> i64 (shared/o-nonblock))
+  ;; Return the platform flag for closing a descriptor on exec.
+  (def o-cloexec () -> i64 (shared/o-cloexec))
+
+  ;; This target does not require the physical iOS memory-availability check.
+  (def physical-ios () -> i64 0))

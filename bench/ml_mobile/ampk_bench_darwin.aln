@@ -1,0 +1,66 @@
+;;; Shared AMPK timing primitives for macOS and iOS.
+
+(module ampk_bench_darwin
+  (import ampk_bench_os :as os)
+  (export snap-mem sampler-start sampler-stop mono-ns snap-paging pread-flags o-nonblock o-cloexec mach-timebase-size mach-numer-offset mach-denom-offset)
+
+  (extern-c c-mach-time "mach_absolute_time" () -> u64)
+  (extern-c c-timebase "mach_timebase_info" ((tb c-ptr)) -> i32)
+  (extern-c c-footprint "ampk_apple_phys_footprint" ((cur c-ptr) (peak c-ptr) (peak-ok c-ptr)) -> i32)
+  (extern-c c-paging "ampk_apple_paging_counters" ((pageins c-ptr) (faults c-ptr) (decomp c-ptr) (comp c-ptr)) -> i32)
+
+  ;; Fill the 10-word memory snapshot at out: the Mach physical footprint and its kernel peak, plus
+  ;; ru_maxrss as the high-water mark. Anonymous and file pages stay unanswered, because Apple
+  ;; doesn't split the footprint that way and the driver would rather print null than invent a split.
+  (def snap-mem ((out int) (scratch int)) -> i64 !ffi
+    (if (= out 0)
+      0
+      (progn
+        (ffi-memset out 0 80)
+        (ffi-write-i32 scratch 0 0)
+        (let* ((cur-ok (c-footprint (ffi-ptr-add out 64) (ffi-ptr-add out 72) scratch))
+               (maxrss (os/rusage-maxrss (ffi-ptr-add scratch 16))))
+          (ffi-write-u64 out 24 (if (fx= cur-ok 0) 0 1))
+          (ffi-write-u64 out 32 (if (fx= (ffi-read-i32 scratch 0) 0) 0 1))
+          (if (>= maxrss 0) (progn (ffi-write-u64 out 0 1) (ffi-write-u64 out 40 maxrss) nil) nil)
+          0))))
+
+  ;; No sampler thread here. The kernel keeps the physical-footprint peak itself, so sampling would
+  ;; add a thread to the thing being measured and learn less than the peak already says.
+  (def sampler-start () -> int 0)
+
+  ;; Nothing ran, so there is no sampled peak to report.
+  (def sampler-stop ((st int) (out-peak int)) -> i64 !ffi
+    (if (not (= out-peak 0)) (ffi-write-u64 out-peak 0 0) nil)
+    0)
+
+  ;; Layout of mach_timebase_info_data_t.
+  (def mach-timebase-size () -> i64 8)
+  (def mach-numer-offset () -> i64 0)
+  (def mach-denom-offset () -> i64 4)
+
+  ;; mach_absolute_time in nanoseconds, the clock the design names for Apple. The timebase lands in
+  ;; the driver's zeroed scratch on the first call and stays there, so later calls don't ask again.
+  ;; The product needs wider than 64 bits, which Alien integers give it exactly.
+  (def mono-ns ((scratch int)) -> int !ffi
+    (if (fx= (ffi-read-u32 scratch (mach-denom-offset)) 0) (c-timebase scratch) 0)
+    (/ (* (c-mach-time) (ffi-read-u32 scratch (mach-numer-offset))) (ffi-read-u32 scratch (mach-denom-offset))))
+
+  ;; Fill a paging snapshot from getrusage and the Mach task counters: pageins, faults,
+  ;; decompressions and compressed bytes, with a word saying whether the kernel answered.
+  (def snap-paging ((ru4 int) (ap5 int) (scratch int)) -> i64 !ffi
+    (if (or (= ru4 0) (= ap5 0))
+      0
+      (progn
+        (ffi-memset ap5 0 40)
+        (os/snap-paging-ru ru4 scratch)
+        (let ((ok (c-paging (ffi-ptr-add ap5 8) (ffi-ptr-add ap5 16) (ffi-ptr-add ap5 24) (ffi-ptr-add ap5 32))))
+          (ffi-write-u64 ap5 0 (if (fx= ok 0) 0 1))
+          0))))
+
+  ;; Open flags shared within this platform family.
+  (def o-nonblock () -> i64 4)
+  (def o-cloexec () -> i64 16777216)
+
+  ;; Open a model without blocking on a FIFO.
+  (def pread-flags () -> i64 (fxor (fxor (os/o-rdonly) (o-nonblock)) (o-cloexec))))
