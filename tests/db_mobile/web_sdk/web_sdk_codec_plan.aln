@@ -1,518 +1,295 @@
 ;;; ADMQ and ADMR, edition markers and classification, response exchange, and WebCodec parity.
-
 (module web_sdk_codec_plan
   (export run-wave1b-codec run-codec-and-states)
   (import web_sdk_plan :as w)
   (import web_sdk_plan_helpers :as wp)
+  (import web_sdk_suite_checks :only (expand-plan))
 
-  ;; ADMQ and ADMR, edition markers and classification, response exchange, and WebCodec parity. Part 1.
-  (def- run-wave1b-codec-part-1 () -> (list any)
-    `(
-      (bind "wrongMod" ,(wp/try-sync '(call (field (ref "C") "initWebCodec") (ref "coreWasmMod"))))
-      (bind "f9" (call (field (new (ref "TextEncoder")) "encode") "123456789"))
-      (bind "c9" (call (field (ref "C") "crc32cUpdate") (call (field (ref "C") "crc32cUpdate") 0 (ref "f9") 0 4) (ref "f9") 4 5))
-      (bind "big" (ref "crcInput"))
-      (bind "bigEq"
-        (same (call (field (ref "C") "crc32c") (ref "big"))
-          (call (field (ref "C") "crc32cUpdate") (call (field (ref "C") "crc32cUpdate") 0 (ref "big") 0 140000) (ref "big") 140000 160000)))
-      (bind "mem0" (call (field (ref "C") "webCodecMemoryBytes")))
-      (bind "lf"
-        (call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "WRITE")
-          (array (call (field (new (ref "Uint8Array") 350000) "fill") 90))))
-      (bind "lfLen" (field (field (field (call (field (ref "C") "admqDecode") (ref "lf")) "body") 0) "byteLength"))
-      (bind "mem1" (call (field (ref "C") "webCodecMemoryBytes")))
-      (bind "stableRec"
-        (call (field (ref "C") "admtEncode")
-          (object (entry "mode" 1) (entry "cls" 1) (entry "heapBudget" (big "65536")) (entry "edId" "0123456789abcdef")
-            (entry "encName" "alpha"))))
-      (bind "nb" (call (field (ref "Buffer") "from") (ref "stableRec")))
-      (bind "om" (call (field (ref "nb") "readUInt32LE") 0))
-      (bind "ds" (call (field (ref "C") "admtDecode") (ref "nb") "0123456789abcdef" "alpha"))
-      (bind "bu" (new (ref "Uint8Array") (ref "stableRec")))
-      (set (field (ref "bu") 22) 255)
-      (call (field (ref "C") "writeU32LE") (ref "bu") (sub (field (ref "bu") "byteLength") 4)
-        (call (field (ref "C") "crc32c") (ref "bu") 0 (sub (field (ref "bu") "byteLength") 4)))
-      (bind "mkSeg"
-        (callback ("fn")
-          ( (bind "slen" 14) (bind "dirOff" 38) (bind "rowsOff" 62) (bind "pkOff" 62) (bind "offsOff" 70) (bind "dsOff" 78) (bind "endOff" 80)
-            (bind "pt" (new (ref "Uint8Array") 164))
-            (call (field (ref "C") "writeU32LE") (ref "pt") 0 1397572673)
-            (call (field (ref "C") "writeU32LE") (ref "pt") 4 1)
-            (set (field (ref "pt") 8) 2)
-            (call (field (ref "C") "writeU64LE") (ref "pt") 64 (big "80"))
-            (call (field (ref "C") "writeU32LE") (ref "pt") 80 1397900353)
-            (call (field (ref "C") "writeU32LE") (ref "pt") 84 2)
-            (call (field (ref "C") "writeU32LE") (ref "pt") 88 1)
-            (call (field (ref "C") "writeU32LE") (ref "pt") 92 (ref "dirOff"))
-            (call (field (ref "C") "writeU32LE") (ref "pt") 96 (ref "rowsOff"))
-            (call (field (ref "C") "writeU32LE") (ref "pt") 100 (ref "slen"))
-            (call (field (ref "C") "writeU32LE") (ref "pt") 104 1129530433)
-            (call (field (ref "C") "writeU32LE") (ref "pt") 108 1)
-            (call (field (ref "C") "writeU64LE") (ref "pt") (add 80 (ref "dirOff")) (big "1"))
-            (call (field (ref "C") "writeU32LE") (ref "pt") (add 88 (ref "dirOff")) 1)
-            (call (field (ref "C") "writeU32LE") (ref "pt") (add 92 (ref "dirOff")) (ref "pkOff"))
-            (call (field (ref "C") "writeU32LE") (ref "pt") (add 96 (ref "dirOff")) (ref "offsOff"))
-            (call (field (ref "C") "writeU32LE") (ref "pt") (add 100 (ref "dirOff")) (ref "endOff"))
-            (call (field (ref "C") "writeU64LE") (ref "pt") (add 80 (ref "pkOff")) (big "42"))
-            (call (field (ref "C") "writeU32LE") (ref "pt") (add 80 (ref "offsOff")) (ref "dsOff"))
-            (call (field (ref "C") "writeU32LE") (ref "pt") (add 84 (ref "offsOff")) (ref "endOff"))
-            (branch (ref "fn") ((call (ref "fn") (ref "pt") 80 (object (entry "offsOff" (ref "offsOff")) (entry "endOff" (ref "endOff"))))) ())
-            (bind "crc" (call (field (ref "C") "crc32c") (ref "pt") 0 160))
-            (call (field (ref "C") "writeU32LE") (ref "pt") 160 (ref "crc"))
-            (return (object (entry "pt" (ref "pt")) (entry "crc" (ref "crc")) (entry "payLen" 80))))))
-      (bind "gs" (call (ref "mkSeg")))
-      (bind "bsc"
-        (call (ref "mkSeg") (callback ("pt" "p") ((return (call (field (ref "C") "writeU32LE") (ref "pt") (add (ref "p") 24) 3735928559))))))
-      (bind "bof"
-        (call (ref "mkSeg")
-          (callback ("pt" "p" "m")
-            (
-              (return
-                (call (field (ref "C") "writeU32LE") (ref "pt") (add (add (ref "p") (field (ref "m") "offsOff")) 4)
-                  (sub (field (ref "m") "endOff") 1)))))))
-      (bind "fsh"
-        (object
-          (entry "read"
-            (callback ("dst" (fields ("at" "at")))
-              (
-                (call (field (ref "dst") "set")
-                  (call (field (field (ref "gs") "pt") "subarray") (ref "at") (add (ref "at") (field (ref "dst") "byteLength"))))
-                (return (field (ref "dst") "byteLength")))))))
-      (bind "opfs2" (call (ref "mkOpfs")))
-      (bind "h2" (call (ref "mkHost") (ref "opfs2") 999))
-      (bind "initR"
-        (await
-          (call (field (ref "h2") "initCodec")
-            (object (entry "codecWasmBytes" (choose (ref "disableCodec") (ref "undefined") (ref "webCodecMod")))))))
-      ,(wp/await-db "AlienDBMobile" "create" "AsyncArgDb" (wp/tables-option "NOTES_SCHEMA") '(entry "profile" "core")
-        (wp/host-option "h2"))
-      (bind "dba" ,(wp/open-writable "AsyncArgDb" "core" "h2"))
-      (bind "pbg" (call (field (ref "dba") "get") "not-bigint" (big "1")))
-      (bind "isP" (same (kind (field (ref "pbg") "then")) "function"))
-      (bind "bgR" ,(wp/try-await '(ref "pbg")))
-      (await (call (field (ref "dba") "close")))
-      (await (call (field (ref "AlienDBMobile") "destroy") "AsyncArgDb" (object (entry "host" (ref "h2")))))))
+  ;; The classifier sees the stable base reads with the given members replaced, in the order written.
+  (def- edition-state ((state str) &rest (entries (list any))) -> (list any)
+    `(same (field (send "classifyEditionValues" (ref "ed") "appdb" (object (spread (ref "bs")) ,@entries)) "state")
+      (path ,(cat "ED_STATE." state))))
 
-  ;; ADMQ and ADMR, edition markers and classification, response exchange, and WebCodec parity. Part 2.
-  (def- run-wave1b-codec-part-2 () -> (list any)
-    `(
-      (return
-        (object (entry "hasCodec" (call (field (ref "C") "hasWebCodec"))) (entry "wrongMod" (ref "wrongMod")) (entry "c9" (ref "c9"))
-          (entry "bigEq" (ref "bigEq"))
-          (entry "lfLen" (ref "lfLen"))
-          (entry "memEq" (same (ref "mem1") (ref "mem0")))
-          (entry "memLe2m" (le (ref "mem1") (mul (mul 2 1024) 1024)))
-          (entry "guards"
-            (array (call (field (ref "C") "admqOpValid") (add (pow 2 32) 1)) (call (field (ref "C") "admqOpValid") 1.5)
-              (call (field (ref "C") "admqOpValid") "1")
-              (call (field (ref "C") "admrStatusValid") (pow 2 32))
-              (call (field (ref "C") "admrStatusValid") (neg 1))
-              (call (field (ref "C") "isDurabilityValid") 256 0)
-              (call (field (ref "C") "isDurabilityValid") 1 257)
-              (call (field (ref "C") "isDurabilityValid") 1 1.5)
-              (same (call (field (ref "C") "errorCodeFromStatus") (add (pow 2 32) 901)) "protocol-error")
-              (same (call (field (ref "C") "errorCodeFromStatus") (ref "NaN")) "protocol-error")
-              (call (field (ref "C") "isLogFileName") "log-1.adml")
-              (call (field (ref "C") "isLogFileName") "log-0.adml")
-              (call (field (ref "C") "isLogFileName") "log-01.adml")
-              (call (field (ref "C") "isSegFileName") "seg-1-0.adms")
-              (call (field (ref "C") "isSegFileName") "seg-0-0.adms")
-              (call (field (ref "C") "isSegFileName") "seg-111111111111111111-11111111111.adms")
-              (call (field (ref "C") "isValidEditionId") "0123456789abcdef")
-              (call (field (ref "C") "isValidEditionId") "0123456789ABCDEF")
-              (call (field (ref "C") "isValidEditionDir") "ed-0123456789abcdef")
-              (call (field (ref "C") "isValidEditionDir") "ed-0123456789abcde")
-              (call (field (ref "C") "isValidBootId") "boot-1:2_3.a")
-              (call (field (ref "C") "isValidBootId") "unknown")
-              (call (field (ref "C") "isValidBootId") "..")
-              (same
-                (call (field (ref "C") "findManifestSegMeta") (new (ref "Uint8Array") (field (ref "C") "ADMN_SLOT_BYTES"))
-                  (call (field "x" "repeat") 33))
-                (null))))
-          (entry "badAdmk"
-            ,(wp/try-sync
-              '(call (field (ref "C") "admkEncode")
-                (object (entry "mode" 257) (entry "cls" 1) (entry "heapBudget" (big "1")) (entry "edId" "0123456789abcdef")
-                  (entry "encName" "a")))))
-          (entry "charges"
-            (array (call (field (ref "C") "mvHeapCharge") (array (big "1") "abc" (new (ref "Uint8Array") 8)))
-              (call (field (ref "C") "mvHeapCharge") (null) (neg 1))
-              (call (field (ref "C") "mvHeapCharge") (ref "NaN") 1024)
-              (call (field (ref "C") "mvHeapCharge") (object) 1024)
-              (call (field (ref "C") "mvHeapCharge") (array (array (array (array (array (array (array (array (array (big "1")))))))))) 1024)))
-          (entry "bufOk"
-            (array (same (optional (maybe-field (ref "ds") "heapBudget")) (big "65536"))
-              (same (call (field (ref "nb") "readUInt32LE") 0) (ref "om"))
-              (same (call (field (ref "C") "admtDecode") (ref "bu") "0123456789abcdef" "alpha") (null))))
-          (entry "segOk"
-            (array (call (field (ref "C") "verifySealedInnerV1") (field (ref "gs") "pt") 164 (field (ref "gs") "crc") 2)
-              (call (field (ref "C") "verifySealedInnerV1") (field (ref "bsc") "pt") 164 (field (ref "bsc") "crc") 2)
-              (call (field (ref "C") "verifySealedInnerV1") (field (ref "bof") "pt") 164 (field (ref "bof") "crc") 2)
-              (call (field (ref "C") "verifyAdrsFullStructSh") (ref "fsh") 80 (new (ref "Uint8Array") 65536))))
-          (entry "protoRej" ,(wp/try-sync '(call (ref "profileLevelFromName") "toString")))
-          (entry "initBool" (same (kind (field (ref "initR") "active")) "boolean"))
-          (entry "isP" (ref "isP"))
-          (entry "bgR" (ref "bgR"))))))
+  ;; The destroy gate sees the same base reads, with termination-safe durability on both sides.
+  (def- destroy-gate (&rest (entries (list any))) -> (list any)
+    `(send "resolveDestroyGate" (ref "ed") "appdb" (path "C.DUR_CLASS_TERM") (path "C.DUR_CLASS_TERM")
+      (object (spread (ref "bs")) ,@entries)))
+
+  ;; Each exchange probe gets its own bridge over the core module, with 256 KiB each way.
+  (def- core-bridge () -> (list any)
+    '(new "WasmBridge" (ref "coreWasmMod") (object ("reqBufBytes" (mul 256 1024)) ("respBufBytes" (mul 256 1024)))))
+
+  ;; ADMQ and ADMR, edition markers and classification, response exchange, and WebCodec parity.
+  (def- run-wave1b-codec-steps () -> (list any)
+    (expand-plan
+      `((bind "wrongMod" ,(wp/try-sync '(send "C.initWebCodec" (ref "coreWasmMod"))))
+        (bind "f9" (invoke (new "TextEncoder") "encode" "123456789"))
+        (bind "c9" (send "C.crc32cUpdate" (send "C.crc32cUpdate" 0 (ref "f9") 0 4) (ref "f9") 4 5))
+        (bind "big" (ref "crcInput"))
+        (bind "bigEq" (same (send "C.crc32c" (ref "big"))
+            (send "C.crc32cUpdate" (send "C.crc32cUpdate" 0 (ref "big") 0 140000) (ref "big") 140000 160000)))
+        (bind "mem0" (send "C.webCodecMemoryBytes"))
+        (bind "lf" (send "C.admqEncode" (path "C.OP.WRITE") (array (invoke (new "Uint8Array" 350000) "fill" 90))))
+        (bind "lfLen" (field (field (field (send "C.admqDecode" (ref "lf")) "body") 0) "byteLength"))
+        (bind "mem1" (send "C.webCodecMemoryBytes"))
+        (bind "stableRec" (send "C.admtEncode"
+            (object ("mode" 1) ("cls" 1) ("heapBudget" (big 65536)) ("edId" "0123456789abcdef") ("encName" "alpha"))))
+        (bind "nb" (send "Buffer.from" (ref "stableRec"))) (bind "om" (send "nb.readUInt32LE" 0))
+        (bind "ds" (send "C.admtDecode" (ref "nb") "0123456789abcdef" "alpha"))
+        (bind "bu" (new "Uint8Array" (ref "stableRec"))) (set (path "bu.22") 255)
+        (send "C.writeU32LE" (ref "bu") (sub (path "bu.byteLength") 4)
+          (send "C.crc32c" (ref "bu") 0 (sub (path "bu.byteLength") 4)))
+        (bind "mkSeg" (callback ("fn")
+            ((bind "slen" 14) (bind "dirOff" 38) (bind "rowsOff" 62) (bind "pkOff" 62) (bind "offsOff" 70)
+             (bind "dsOff" 78) (bind "endOff" 80) (bind "pt" (new "Uint8Array" 164))
+             (send "C.writeU32LE" (ref "pt") 0 1397572673) (send "C.writeU32LE" (ref "pt") 4 1) (set (path "pt.8") 2)
+             (send "C.writeU64LE" (ref "pt") 64 (big 80)) (send "C.writeU32LE" (ref "pt") 80 1397900353)
+             (send "C.writeU32LE" (ref "pt") 84 2) (send "C.writeU32LE" (ref "pt") 88 1)
+             (send "C.writeU32LE" (ref "pt") 92 (ref "dirOff")) (send "C.writeU32LE" (ref "pt") 96 (ref "rowsOff"))
+             (send "C.writeU32LE" (ref "pt") 100 (ref "slen")) (send "C.writeU32LE" (ref "pt") 104 1129530433)
+             (send "C.writeU32LE" (ref "pt") 108 1) (send "C.writeU64LE" (ref "pt") (add 80 (ref "dirOff")) (big 1))
+             (send "C.writeU32LE" (ref "pt") (add 88 (ref "dirOff")) 1)
+             (send "C.writeU32LE" (ref "pt") (add 92 (ref "dirOff")) (ref "pkOff"))
+             (send "C.writeU32LE" (ref "pt") (add 96 (ref "dirOff")) (ref "offsOff"))
+             (send "C.writeU32LE" (ref "pt") (add 100 (ref "dirOff")) (ref "endOff"))
+             (send "C.writeU64LE" (ref "pt") (add 80 (ref "pkOff")) (big 42))
+             (send "C.writeU32LE" (ref "pt") (add 80 (ref "offsOff")) (ref "dsOff"))
+             (send "C.writeU32LE" (ref "pt") (add 84 (ref "offsOff")) (ref "endOff"))
+             (branch (ref "fn") ((send "fn" (ref "pt") 80 (object "offsOff" "endOff"))) ())
+             (bind "crc" (send "C.crc32c" (ref "pt") 0 160)) (send "C.writeU32LE" (ref "pt") 160 (ref "crc"))
+             (return (object "pt" "crc" ("payLen" 80))))))
+        (bind "gs" (send "mkSeg"))
+        (bind "bsc" (send "mkSeg"
+            (callback ("pt" "p") ((return (send "C.writeU32LE" (ref "pt") (add (ref "p") 24) 3735928559))))))
+        (bind "bof" (send "mkSeg" (callback ("pt" "p" "m")
+              ((return (send "C.writeU32LE" (ref "pt") (add (add (ref "p") (path "m.offsOff")) 4)
+                   (sub (path "m.endOff") 1)))))))
+        (bind "fsh" (object ("read" (callback ("dst" (fields ("at" "at")))
+                ((send "dst.set" (send "gs.pt.subarray" (ref "at") (add (ref "at") (path "dst.byteLength"))))
+                 (return (path "dst.byteLength")))))))
+        (bind "opfs2" (send "mkOpfs")) (bind "h2" (send "mkHost" (ref "opfs2") 999))
+        (bind "initR" (await (send "h2.initCodec"
+              (object ("codecWasmBytes" (choose (ref "disableCodec") (ref "undefined") (ref "webCodecMod")))))))
+        ,(wp/await-db "AlienDBMobile" "create" "AsyncArgDb" (wp/tables-option "NOTES_SCHEMA") '("profile" "core")
+          (wp/host-option "h2"))
+        (bind "dba" ,(wp/open-writable "AsyncArgDb" "core" "h2")) (bind "pbg" (send "dba.get" "not-bigint" (big 1)))
+        (bind "isP" (same (kind (path "pbg.then")) "function")) (bind "bgR" ,(wp/try-await '(ref "pbg")))
+        (await (send "dba.close")) (await (send "AlienDBMobile.destroy" "AsyncArgDb" (object ("host" (ref "h2")))))
+        (return (object ("hasCodec" (send "C.hasWebCodec")) "wrongMod" "c9" "bigEq" "lfLen"
+            ("memEq" (same (ref "mem1") (ref "mem0"))) ("memLe2m" (le (ref "mem1") (mul (mul 2 1024) 1024)))
+            ("guards" (array (send "C.admqOpValid" (add (pow 2 32) 1)) (send "C.admqOpValid" 1.5)
+                (send "C.admqOpValid" "1") (send "C.admrStatusValid" (pow 2 32)) (send "C.admrStatusValid" (neg 1))
+                (send "C.isDurabilityValid" 256 0) (send "C.isDurabilityValid" 1 257)
+                (send "C.isDurabilityValid" 1 1.5)
+                (same (send "C.errorCodeFromStatus" (add (pow 2 32) 901)) "protocol-error")
+                (same (send "C.errorCodeFromStatus" (ref "NaN")) "protocol-error")
+                (send "C.isLogFileName" "log-1.adml") (send "C.isLogFileName" "log-0.adml")
+                (send "C.isLogFileName" "log-01.adml") (send "C.isSegFileName" "seg-1-0.adms")
+                (send "C.isSegFileName" "seg-0-0.adms")
+                (send "C.isSegFileName" "seg-111111111111111111-11111111111.adms")
+                (send "C.isValidEditionId" "0123456789abcdef") (send "C.isValidEditionId" "0123456789ABCDEF")
+                (send "C.isValidEditionDir" "ed-0123456789abcdef") (send "C.isValidEditionDir" "ed-0123456789abcde")
+                (send "C.isValidBootId" "boot-1:2_3.a") (send "C.isValidBootId" "unknown")
+                (send "C.isValidBootId" "..")
+                (same (send "C.findManifestSegMeta" (new "Uint8Array" (path "C.ADMN_SLOT_BYTES"))
+                    (invoke "x" "repeat" 33)) (null))))
+            ("badAdmk" ,(wp/try-sync '(send "C.admkEncode"
+                  (object ("mode" 257) ("cls" 1) ("heapBudget" (big 1)) ("edId" "0123456789abcdef") ("encName" "a")))))
+            ("charges" (array (send "C.mvHeapCharge" (array (big 1) "abc" (new "Uint8Array" 8)))
+                (send "C.mvHeapCharge" (null) (neg 1)) (send "C.mvHeapCharge" (ref "NaN") 1024)
+                (send "C.mvHeapCharge" (object) 1024)
+                (send "C.mvHeapCharge" (array (array (array (array (array (array (array (array (array (big 1))))))))))
+                  1024))) ("bufOk" (array (same (optional (maybe-field (ref "ds") "heapBudget")) (big 65536))
+                (same (send "nb.readUInt32LE" 0) (ref "om"))
+                (same (send "C.admtDecode" (ref "bu") "0123456789abcdef" "alpha") (null))))
+            ("segOk" (array (send "C.verifySealedInnerV1" (path "gs.pt") 164 (path "gs.crc") 2)
+                (send "C.verifySealedInnerV1" (path "bsc.pt") 164 (path "bsc.crc") 2)
+                (send "C.verifySealedInnerV1" (path "bof.pt") 164 (path "bof.crc") 2)
+                (send "C.verifyAdrsFullStructSh" (ref "fsh") 80 (new "Uint8Array" 65536))))
+            ("protoRej" ,(wp/try-sync '(send "profileLevelFromName" "toString")))
+            ("initBool" (same (kind (path "initR.active")) "boolean")) "isP" "bgR")))))
 
   ;; Assemble the run-wave1b-codec browser test plan in step order.
   (def run-wave1b-codec () -> (list any)
     (list (list 'bind "crcInput" (w/pattern-bytes 300000 0 31))
-      (list 'bind "runWave1bCodec" (list 'async-callback '()
-        (w/concat-parts (list (run-wave1b-codec-part-1) (run-wave1b-codec-part-2)))))))
+      (list 'bind "runWave1bCodec" (list 'async-callback '() (run-wave1b-codec-steps)))))
 
   ;; ADMQ and ADMR, edition markers and classification, response exchange, and WebCodec parity. Part 1.
   (def- run-codec-and-states-part-1 () -> (list any)
-    `(
-      (bind "sample"
-        (array (null) (false) (true) (big "0") (field (ref "C") "I61_MIN") (field (ref "C") "I61_MAX") 3.141592653589793 (neg 0.5)
-          (text 104 101 108 108 111 32 85 84 70 45 56 32 128640)
-          (new (ref "Uint8Array") (array 0 1 2 255))
-          (array (big "1") (array (big "2") (array (big "3"))))))
-      (bind "enc" (call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "WRITE") (ref "sample")))
-      (bind "dec" (call (field (ref "C") "admqDecode") (ref "enc")))
-      (bind "decR" (call (field (ref "C") "admrDecode") (call (field (ref "C") "admrEncode") 0 (array (big "42") "ok"))))
-      (bind "deep" (big "1"))
-      (count ((bind "i" 0)) (lt (ref "i") (field (ref "C") "ADMP_MAX_DEPTH")) (post-increment (ref "i"))
-        ((set (ref "deep") (array (ref "deep")))))
-      (bind "badCrc" (call (field (ref "enc") "slice")))
-      (set (field (ref "badCrc") (sub (field (ref "badCrc") "length") 1))
-        (xor (field (ref "badCrc") (sub (field (ref "badCrc") "length") 1)) 1))
-      (bind "extra" (new (ref "Uint8Array") (add (field (ref "enc") "length") 1)))
-      (call (field (ref "extra") "set") (call (field (ref "enc") "subarray") 0 (sub (field (ref "enc") "length") 4)) 0)
-      (call (field (new (ref "DataView") (field (ref "extra") "buffer")) "setUint32") 8 (field (ref "extra") "length") (true))
-      (call (field (new (ref "DataView") (field (ref "extra") "buffer")) "setUint32") (sub (field (ref "extra") "length") 4)
-        (call (field (ref "C") "crc32c") (ref "extra") 0 (sub (field (ref "extra") "length") 4))
-        (true))
-      (bind "badUtf8" (call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "STATS") (new (ref "Uint8Array") (array 255 254))))
-      (set (field (ref "badUtf8") 16) 5)
-      (call (field (new (ref "DataView") (field (ref "badUtf8") "buffer")) "setUint32") (sub (field (ref "badUtf8") "length") 4)
-        (call (field (ref "C") "crc32c") (ref "badUtf8") 0 (sub (field (ref "badUtf8") "length") 4))
-        (true))
-      (bind "s1"
-        (object (entry "initCodecRc" (ref "initCodecRc")) (entry "hasCodecInit" (ref "hasCodecInit"))
-          (entry "crc9" (call (field (ref "C") "crc32c") (call (field (new (ref "TextEncoder")) "encode") "123456789")))
-          (entry "codeEq"
-            (and
-              (and (and (same (field (ref "dec") "code") (field (field (ref "C") "OP") "WRITE")) (same (field (ref "decR") "code") 0))
-                (same (field (field (ref "decR") "body") 0) (big "42")))
-              (same (field (field (ref "decR") "body") 1) "ok")))
-          (entry "rtEq"
-            (and
-              (and
-                (and
-                  (and
-                    (and
-                      (and
-                        (and
-                          (and
-                            (and
-                              (and
-                                (and
-                                  (and (same (field (field (ref "dec") "body") 0) (null)) (same (field (field (ref "dec") "body") 1) (false)))
-                                  (same (field (field (ref "dec") "body") 2) (true)))
-                                (same (field (field (ref "dec") "body") 3) (big "0")))
-                              (same (field (field (ref "dec") "body") 4) (field (ref "C") "I61_MIN")))
-                            (same (field (field (ref "dec") "body") 5) (field (ref "C") "I61_MAX")))
-                          (same (field (field (ref "dec") "body") 6) 3.141592653589793))
-                        (same (field (field (ref "dec") "body") 7) (neg 0.5)))
-                      (same (field (field (ref "dec") "body") 8) (field (ref "sample") 8)))
-                    (same (field (field (field (ref "dec") "body") 9) "length") 4))
-                  (same (field (field (field (ref "dec") "body") 9) 3) 255))
-                (same (field (field (field (field (field (ref "dec") "body") 10) 1) 1) 0) (big "3")))
-              (call (ref "exact") (field (ref "dec") "body") (ref "sample"))))
-          (entry "errs"
-            (array
-              ,(wp/try-sync '(call (field (ref "C") "assertI61") (add (shl (big "1") (big "64")) (big "7"))))
-              ,(wp/try-sync '(call (field (ref "C") "assertI61") (neg (shl (big "1") (big "62")))))
-              ,(wp/try-sync '(call (field (ref "C") "assertI61") (add (field (ref "C") "I61_MAX") (big "1"))))
-              ,(wp/try-sync '(call (field (ref "C") "assertI61") (sub (field (ref "C") "I61_MIN") (big "1"))))
-              ,(wp/try-sync '(call (field (ref "C") "assertI61") 7))
-              ,(wp/try-sync
-                '(call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "GET")
-                  (array (big "1") (add (shl (big "1") (big "64")) (big "7")))))
-              ,(wp/try-sync
-                '(call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "GET")
-                  (array (big "1") (neg (shl (big "1") (big "62"))))))
-              ,(wp/try-sync '(call (field (ref "C") "assertU60") (neg (big "1"))))
-              ,(wp/try-sync '(call (field (ref "C") "assertU60") (add (field (ref "C") "U60_MAX") (big "1"))))
-              ,(wp/try-sync '(call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "STATS") (ref "NaN")))
-              ,(wp/try-sync '(call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "STATS") (ref "Infinity")))
-              ,(wp/try-sync '(call (field (ref "C") "admqEncode") (field (field (ref "C") "OP") "STATS") (ref "deep")))
-              ,(wp/try-sync '(call (field (ref "C") "admqDecode") (ref "badCrc")))
-              ,(wp/try-sync '(call (field (ref "C") "admqDecode") (ref "extra")))
-              ,(wp/try-sync '(call (field (ref "C") "admqDecode") (ref "badUtf8")))))
-          (entry "budgets"
-            (array (call (field (ref "C") "admqWasmBudget") 100 (field (ref "C") "ADMP_WASM_TOTAL_CAP"))
-              (call (field (ref "C") "admqWasmBudget") (field (ref "C") "ADMP_WASM_TOTAL_CAP") (field (ref "C") "ADMP_WASM_TOTAL_CAP"))
-              (call (field (ref "C") "admqWasmBudget") (add (field (ref "C") "ADMP_WASM_TOTAL_CAP") 1) (field (ref "C") "ADMP_WASM_TOTAL_CAP"))
-              (sub (field (ref "C") "ADMP_WASM_TOTAL_CAP") 100)))))
-      (bind "ed" "0123456789abcdef")
-      (bind "en" (call (field (ref "C") "encodeDbName") "NotesDB"))
-      (bind "cre"
-        (object (entry "mode" (field (ref "C") "DUR_MODE_FULL")) (entry "cls" (field (ref "C") "DUR_CLASS_TERM"))
-          (entry "heapBudget" (big "16777216"))
-          (entry "edId" (ref "ed"))
-          (entry "encName" (ref "en"))))
-      (bind "kb" (call (field (ref "C") "admkEncode") (ref "cre")))))
+    (expand-plan
+      `((bind "sample" (array (null) (false) (true) (big 0) (path "C.I61_MIN") (path "C.I61_MAX") 3.141592653589793
+            (neg 0.5) (text 104 101 108 108 111 32 85 84 70 45 56 32 128640) (new "Uint8Array" (array 0 1 2 255))
+            (array (big 1) (array (big 2) (array (big 3))))))
+        (bind "enc" (send "C.admqEncode" (path "C.OP.WRITE") (ref "sample")))
+        (bind "dec" (send "C.admqDecode" (ref "enc")))
+        (bind "decR" (send "C.admrDecode" (send "C.admrEncode" 0 (array (big 42) "ok")))) (bind "deep" (big 1))
+        (count ((bind "i" 0)) (lt (ref "i") (path "C.ADMP_MAX_DEPTH")) (post-increment (ref "i"))
+          ((set (ref "deep") (array (ref "deep")))))
+        (bind "badCrc" (send "enc.slice"))
+        (set (field (ref "badCrc") (sub (path "badCrc.length") 1))
+          (xor (field (ref "badCrc") (sub (path "badCrc.length") 1)) 1))
+        (bind "extra" (new "Uint8Array" (add (path "enc.length") 1)))
+        (send "extra.set" (send "enc.subarray" 0 (sub (path "enc.length") 4)) 0)
+        (invoke (new "DataView" (path "extra.buffer")) "setUint32" 8 (path "extra.length") (true))
+        (invoke (new "DataView" (path "extra.buffer")) "setUint32" (sub (path "extra.length") 4)
+          (send "C.crc32c" (ref "extra") 0 (sub (path "extra.length") 4)) (true))
+        (bind "badUtf8" (send "C.admqEncode" (path "C.OP.STATS") (new "Uint8Array" (array 255 254))))
+        (set (path "badUtf8.16") 5)
+        (invoke (new "DataView" (path "badUtf8.buffer")) "setUint32" (sub (path "badUtf8.length") 4)
+          (send "C.crc32c" (ref "badUtf8") 0 (sub (path "badUtf8.length") 4)) (true))
+        (bind "s1" (object "initCodecRc" "hasCodecInit"
+            ("crc9" (send "C.crc32c" (invoke (new "TextEncoder") "encode" "123456789")))
+            ("codeEq" (and (and (and (same (path "dec.code") (path "C.OP.WRITE")) (same (path "decR.code") 0))
+                  (same (path "decR.body.0") (big 42))) (same (path "decR.body.1") "ok")))
+            ("rtEq" (and (and (and (and (and (and (and (and
+                              (and (and (and
+                                    (and (same (path "dec.body.0") (null)) (same (path "dec.body.1") (false)))
+                                    (same (path "dec.body.2") (true))) (same (path "dec.body.3") (big 0)))
+                                (same (path "dec.body.4") (path "C.I61_MIN")))
+                              (same (path "dec.body.5") (path "C.I61_MAX")))
+                            (same (path "dec.body.6") 3.141592653589793)) (same (path "dec.body.7") (neg 0.5)))
+                        (same (path "dec.body.8") (path "sample.8"))) (same (path "dec.body.9.length") 4))
+                    (same (path "dec.body.9.3") 255)) (same (path "dec.body.10.1.1.0") (big 3)))
+                (send "exact" (path "dec.body") (ref "sample"))))
+            ("errs" (array ,(wp/try-sync '(send "C.assertI61" (add (shl (big 1) (big 64)) (big 7))))
+                ,(wp/try-sync '(send "C.assertI61" (neg (shl (big 1) (big 62)))))
+                ,(wp/try-sync '(send "C.assertI61" (add (path "C.I61_MAX") (big 1))))
+                ,(wp/try-sync '(send "C.assertI61" (sub (path "C.I61_MIN") (big 1))))
+                ,(wp/try-sync '(send "C.assertI61" 7))
+                ,(wp/try-sync
+                  '(send "C.admqEncode" (path "C.OP.GET") (array (big 1) (add (shl (big 1) (big 64)) (big 7)))))
+                ,(wp/try-sync '(send "C.admqEncode" (path "C.OP.GET") (array (big 1) (neg (shl (big 1) (big 62))))))
+                ,(wp/try-sync '(send "C.assertU60" (neg (big 1))))
+                ,(wp/try-sync '(send "C.assertU60" (add (path "C.U60_MAX") (big 1))))
+                ,(wp/try-sync '(send "C.admqEncode" (path "C.OP.STATS") (ref "NaN")))
+                ,(wp/try-sync '(send "C.admqEncode" (path "C.OP.STATS") (ref "Infinity")))
+                ,(wp/try-sync '(send "C.admqEncode" (path "C.OP.STATS") (ref "deep")))
+                ,(wp/try-sync '(send "C.admqDecode" (ref "badCrc")))
+                ,(wp/try-sync '(send "C.admqDecode" (ref "extra")))
+                ,(wp/try-sync '(send "C.admqDecode" (ref "badUtf8")))))
+            ("budgets" (array (send "C.admqWasmBudget" 100 (path "C.ADMP_WASM_TOTAL_CAP"))
+                (send "C.admqWasmBudget" (path "C.ADMP_WASM_TOTAL_CAP") (path "C.ADMP_WASM_TOTAL_CAP"))
+                (send "C.admqWasmBudget" (add (path "C.ADMP_WASM_TOTAL_CAP") 1) (path "C.ADMP_WASM_TOTAL_CAP"))
+                (sub (path "C.ADMP_WASM_TOTAL_CAP") 100)))))
+        (bind "ed" "0123456789abcdef") (bind "en" (send "C.encodeDbName" "NotesDB"))
+        (bind "cre" (object ("mode" (path "C.DUR_MODE_FULL")) ("cls" (path "C.DUR_CLASS_TERM"))
+            ("heapBudget" (big 16777216)) ("edId" (ref "ed")) ("encName" (ref "en"))))
+        (bind "kb" (send "C.admkEncode" (ref "cre"))) (bind "tb" (send "C.admtEncode" (ref "cre")))
+        (bind "db" (send "C.admdEncode"
+            (object ("mode" (path "C.DUR_MODE_NORMAL")) ("cls" (path "C.DUR_CLASS_TERM")) ("edId" (ref "ed"))
+              ("encName" (ref "en")))))
+        (bind "fb" (send "C.admfEncode"
+            (object ("bootKnown" (false)) ("bootId" "") ("edId" (ref "ed")) ("encName" (ref "en")))))
+        (bind "fbb" (send "C.admfEncode"
+            (object ("bootKnown" (true)) ("bootId" "boot-42") ("edId" (ref "ed")) ("encName" (ref "en")))))
+        (bind "wb" (new "WasmBridge" (ref "coreWasmMod")
+            (object ("reqBufBytes" (mul 1024 1024)) ("respBufBytes" (mul 1024 1024)))))
+        (bind "m0" (undefined))
+        (attempt
+          ((bind "r" (send "wb.exec" (path "C.OP.CREATE")
+               (array (array (array (big 1) "notes" (big 1) "id" (big 0) (big 0)
+                     (array (array (big 1) "id" (big 0) (false) (false) (big 0) (false) (big 0) (big 0))
+                       (array (big 2) "title" (big 3) (false) (true) (big 256) (false) (big 0) (big 0))))) (big 1)
+                 (send "BigInt" (path "C.DUR_MODE_NORMAL")) (send "BigInt" (path "C.DUR_CLASS_TERM")) (big 16777216)
+                 (big 1048576) (big 99) (invoke (new "Uint8Array" 8) "fill" 7) (big 1))
+               (object ("throwOnError" (true)))))
+           (set (ref "m0") (path "r.body.2"))) skip () ((send "wb.dispose")) rethrow)
+        (bind "hdr" (send "C.parseAdmnSlotHeader" (ref "m0")))
+        (bind "s2" (object ("encNames" (array (send "C.encodeDbName" "MyDB_1-a") (send "C.encodeDbName" "mydb_1-a")
+                (different (send "C.encodeDbName" "MyDB") (send "C.encodeDbName" "mydb"))))
+            ("valFlags" (array (send "C.isValidEncodedName" "+my+d+b_1-a") (send "C.isValidEncodedName" "+A")
+                (send "C.isValidDbName" (invoke "a" "repeat" 120)) (send "C.isValidDbName" (invoke "a" "repeat" 121))
+                (send "C.isEngineFileName" "manifest.0") (send "C.isEngineFileName" "log-1.adml")
+                (send "C.isEngineFileName" "seg-1-0.adms") (send "C.isEngineFileName" ".created")
+                (send "C.isPostCreateEngineFile" "log-1.adml") (send "C.isPostCreateEngineFile" "log-2.adml")
+                (send "C.isPostCreateEngineFile" "seg-1-0.adms")))
+            ("badNames" (array ,(wp/try-sync '(send "C.encodeDbName" (invoke "a" "repeat" 121)))
+                ,(wp/try-sync '(send "C.encodeDbName" "bad/name"))))
+            ("lens" (array (path "kb.length") (add 42 (path "en.length")) (path "db.length")
+                (add 34 (path "en.length")) (path "fb.length") (add 36 (path "en.length"))))
+            ("decOk" (array (same
+                  (optional (maybe-field (send "C.admkDecode" (ref "kb") (ref "ed") (ref "en")) "heapBudget"))
+                  (big 16777216)) (same (send "C.admkDecode" (ref "kb") "fedcba9876543210" (ref "en")) (null))
+                (same (optional (maybe-field (send "C.admtDecode" (ref "tb") (ref "ed") (ref "en")) "heapBudget"))
+                  (big 16777216)) (same (send "C.admkDecode" (ref "tb") (ref "ed") (ref "en")) (null))
+                (same (optional (maybe-field (send "C.admdDecode" (ref "db") (ref "ed") (ref "en")) "mode"))
+                  (path "C.DUR_MODE_NORMAL"))
+                (same (optional (maybe-field (send "C.admfDecode" (ref "fb") (ref "ed") (ref "en")) "bootKnown"))
+                  (false)) (same
+                  (optional (maybe-field (send "C.admfDecode" (ref "fbb") (ref "ed") (ref "en")) "bootId")) "boot-42")))
+            ("admn" (array (same (path "m0.byteLength") (path "C.ADMN_SLOT_BYTES"))
+                (send "C.isAdmnStructurallyValid" (ref "m0")) (same (path "hdr.generation") (big 1))
+                (same (path "hdr.mode") (path "C.DUR_MODE_NORMAL")) (same (path "hdr.cls") (path "C.DUR_CLASS_TERM"))
+                (same (path "hdr.heapBudget") (big 16777216))))))
+        (bind "rec" (object ("mode" (path "C.DUR_MODE_NORMAL")) ("cls" (path "C.DUR_CLASS_TERM"))
+            ("heapBudget" (big 8388608)) ("edId" (ref "ed")) ("encName" "appdb")))
+        (bind "ab" (object ("kind" "absent"))) (bind "un" (object ("kind" "unreadable")))
+        (bind "bs" (object ("destRv" (ref "ab")) ("creRv" (ref "ab")) ("stbRv" (ref "ab")) ("slot0Rv" (ref "ab"))
+            ("slot1Rv" (ref "ab")) ("log1Stat" (object ("kind" "size") ("size" (path "C.ADML_HEADER_BYTES"))))
+            ("filesLv" (object ("kind" "ok") ("files" (array "manifest.0" "manifest.1" "genesis.adms" "log-1.adml")))))))))
 
   ;; ADMQ and ADMR, edition markers and classification, response exchange, and WebCodec parity. Part 2.
   (def- run-codec-and-states-part-2 () -> (list any)
-    `(
-      (bind "tb" (call (field (ref "C") "admtEncode") (ref "cre")))
-      (bind "db"
-        (call (field (ref "C") "admdEncode")
-          (object (entry "mode" (field (ref "C") "DUR_MODE_NORMAL")) (entry "cls" (field (ref "C") "DUR_CLASS_TERM"))
-            (entry "edId" (ref "ed"))
-            (entry "encName" (ref "en")))))
-      (bind "fb"
-        (call (field (ref "C") "admfEncode")
-          (object (entry "bootKnown" (false)) (entry "bootId" "") (entry "edId" (ref "ed")) (entry "encName" (ref "en")))))
-      (bind "fbb"
-        (call (field (ref "C") "admfEncode")
-          (object (entry "bootKnown" (true)) (entry "bootId" "boot-42") (entry "edId" (ref "ed")) (entry "encName" (ref "en")))))
-      (bind "wb"
-        (new (ref "WasmBridge") (ref "coreWasmMod") (object (entry "reqBufBytes" (mul 1024 1024)) (entry "respBufBytes" (mul 1024 1024)))))
-      (bind "m0" (undefined))
-      (attempt
-        (
-          (bind "r"
-            (call (field (ref "wb") "exec") (field (field (ref "C") "OP") "CREATE")
-              (array
-                (array
-                  (array (big "1") "notes" (big "1") "id" (big "0") (big "0")
-                    (array (array (big "1") "id" (big "0") (false) (false) (big "0") (false) (big "0") (big "0"))
-                      (array (big "2") "title" (big "3") (false) (true) (big "256") (false) (big "0") (big "0")))))
-                (big "1")
-                (call (ref "BigInt") (field (ref "C") "DUR_MODE_NORMAL"))
-                (call (ref "BigInt") (field (ref "C") "DUR_CLASS_TERM"))
-                (big "16777216")
-                (big "1048576")
-                (big "99")
-                (call (field (new (ref "Uint8Array") 8) "fill") 7)
-                (big "1"))
-              (object (entry "throwOnError" (true)))))
-          (set (ref "m0") (field (field (ref "r") "body") 2)))
-        skip
-        ()
-        ((call (field (ref "wb") "dispose")))
-        rethrow)
-      (bind "hdr" (call (field (ref "C") "parseAdmnSlotHeader") (ref "m0")))
-      (bind "s2"
-        (object
-          (entry "encNames"
-            (array (call (field (ref "C") "encodeDbName") "MyDB_1-a") (call (field (ref "C") "encodeDbName") "mydb_1-a")
-              (different (call (field (ref "C") "encodeDbName") "MyDB") (call (field (ref "C") "encodeDbName") "mydb"))))
-          (entry "valFlags"
-            (array (call (field (ref "C") "isValidEncodedName") "+my+d+b_1-a") (call (field (ref "C") "isValidEncodedName") "+A")
-              (call (field (ref "C") "isValidDbName") (call (field "a" "repeat") 120))
-              (call (field (ref "C") "isValidDbName") (call (field "a" "repeat") 121))
-              (call (field (ref "C") "isEngineFileName") "manifest.0")
-              (call (field (ref "C") "isEngineFileName") "log-1.adml")
-              (call (field (ref "C") "isEngineFileName") "seg-1-0.adms")
-              (call (field (ref "C") "isEngineFileName") ".created")
-              (call (field (ref "C") "isPostCreateEngineFile") "log-1.adml")
-              (call (field (ref "C") "isPostCreateEngineFile") "log-2.adml")
-              (call (field (ref "C") "isPostCreateEngineFile") "seg-1-0.adms")))
-          (entry "badNames"
-            (array ,(wp/try-sync '(call (field (ref "C") "encodeDbName") (call (field "a" "repeat") 121)))
-              ,(wp/try-sync '(call (field (ref "C") "encodeDbName") "bad/name"))))
-          (entry "lens"
-            (array (field (ref "kb") "length") (add 42 (field (ref "en") "length")) (field (ref "db") "length")
-              (add 34 (field (ref "en") "length"))
-              (field (ref "fb") "length")
-              (add 36 (field (ref "en") "length"))))
-          (entry "decOk"
-            (array
-              (same (optional (maybe-field (call (field (ref "C") "admkDecode") (ref "kb") (ref "ed") (ref "en")) "heapBudget"))
-                (big "16777216"))
-              (same (call (field (ref "C") "admkDecode") (ref "kb") "fedcba9876543210" (ref "en")) (null))
-              (same (optional (maybe-field (call (field (ref "C") "admtDecode") (ref "tb") (ref "ed") (ref "en")) "heapBudget"))
-                (big "16777216"))
-              (same (call (field (ref "C") "admkDecode") (ref "tb") (ref "ed") (ref "en")) (null))
-              (same (optional (maybe-field (call (field (ref "C") "admdDecode") (ref "db") (ref "ed") (ref "en")) "mode"))
-                (field (ref "C") "DUR_MODE_NORMAL"))
-              (same (optional (maybe-field (call (field (ref "C") "admfDecode") (ref "fb") (ref "ed") (ref "en")) "bootKnown")) (false))
-              (same (optional (maybe-field (call (field (ref "C") "admfDecode") (ref "fbb") (ref "ed") (ref "en")) "bootId")) "boot-42")))
-          (entry "admn"
-            (array (same (field (ref "m0") "byteLength") (field (ref "C") "ADMN_SLOT_BYTES"))
-              (call (field (ref "C") "isAdmnStructurallyValid") (ref "m0"))
-              (same (field (ref "hdr") "generation") (big "1"))
-              (same (field (ref "hdr") "mode") (field (ref "C") "DUR_MODE_NORMAL"))
-              (same (field (ref "hdr") "cls") (field (ref "C") "DUR_CLASS_TERM"))
-              (same (field (ref "hdr") "heapBudget") (big "16777216"))))))
-      (bind "rec"
-        (object (entry "mode" (field (ref "C") "DUR_MODE_NORMAL")) (entry "cls" (field (ref "C") "DUR_CLASS_TERM"))
-          (entry "heapBudget" (big "8388608"))
-          (entry "edId" (ref "ed"))
-          (entry "encName" "appdb")))
-      (bind "ab" (object (entry "kind" "absent")))
-      (bind "un" (object (entry "kind" "unreadable")))
-      (bind "bs"
-        (object (entry "destRv" (ref "ab")) (entry "creRv" (ref "ab")) (entry "stbRv" (ref "ab")) (entry "slot0Rv" (ref "ab"))
-          (entry "slot1Rv" (ref "ab"))
-          (entry "log1Stat" (object (entry "kind" "size") (entry "size" (field (ref "C") "ADML_HEADER_BYTES"))))
-          (entry "filesLv" (object (entry "kind" "ok") (entry "files" (array "manifest.0" "manifest.1" "genesis.adms" "log-1.adml"))))))))
-
-  ;; ADMQ and ADMR, edition markers and classification, response exchange, and WebCodec parity. Part 3.
-  (def- run-codec-and-states-part-3 () -> (list any)
-    '(
-      (bind "s3"
-        (object
-          (entry "states"
-            (array
-              (same
-                (field
-                  (call (ref "classifyEditionValues") (ref "ed") "appdb"
-                    (object (spread (ref "bs"))
-                      (entry "destRv"
-                        (object (entry "kind" "ok")
-                          (entry "bytes"
-                            (call (field (ref "C") "admdEncode")
-                              (object (entry "mode" (field (ref "C") "DUR_MODE_FULL")) (entry "cls" (field (ref "C") "DUR_CLASS_TERM"))
-                                (entry "edId" (ref "ed"))
-                                (entry "encName" "appdb"))))))
-                      (entry "creRv" (ref "un"))
-                      (entry "slot0Rv" (ref "un"))
-                      (entry "filesLv" (ref "un"))))
-                  "state")
-                (field (ref "ED_STATE") "DESTROYING"))
-              (same
-                (field (call (ref "classifyEditionValues") (ref "ed") "appdb" (object (spread (ref "bs")) (entry "creRv" (ref "un")))) "state")
-                (field (ref "ED_STATE") "UNREADABLE_META"))
-              (same
-                (field (call (ref "classifyEditionValues") (ref "ed") "appdb" (object (spread (ref "bs")) (entry "slot1Rv" (ref "un"))))
-                  "state")
-                (field (ref "ED_STATE") "UNREADABLE_META"))
-              (same
-                (field (call (ref "classifyEditionValues") (ref "ed") "appdb" (object (spread (ref "bs")) (entry "log1Stat" (ref "un"))))
-                  "state")
-                (field (ref "ED_STATE") "UNREADABLE_META"))
-              (same
-                (field (call (ref "classifyEditionValues") (ref "ed") "appdb" (object (spread (ref "bs")) (entry "filesLv" (ref "un"))))
-                  "state")
-                (field (ref "ED_STATE") "UNREADABLE_META"))
-              (same
-                (field
-                  (call (ref "classifyEditionValues") (ref "ed") "appdb"
-                    (object (spread (ref "bs"))
-                      (entry "creRv" (object (entry "kind" "ok") (entry "bytes" (call (field (ref "C") "admkEncode") (ref "rec")))))
-                      (entry "stbRv" (object (entry "kind" "ok") (entry "bytes" (call (field (ref "C") "admtEncode") (ref "rec")))))))
-                  "state")
-                (field (ref "ED_STATE") "STABLE"))
-              (same
-                (field
-                  (call (ref "classifyEditionValues") (ref "ed") "appdb"
-                    (object (spread (ref "bs"))
-                      (entry "creRv" (object (entry "kind" "ok") (entry "bytes" (call (field (ref "C") "admkEncode") (ref "rec")))))
-                      (entry "stbRv" (object (entry "kind" "ok") (entry "bytes" (new (ref "Uint8Array") (array 1 2 3)))))))
-                  "state")
-                (field (ref "ED_STATE") "UNSTABLE"))
-              (same
-                (field
-                  (call (ref "classifyEditionValues") (ref "ed") "appdb"
-                    (object (spread (ref "bs"))
-                      (entry "slot1Rv"
-                        (object (entry "kind" "ok") (entry "bytes" (call (ref "mkAdmn") (object (entry "generation" (big "1")))))))))
-                  "state")
-                (field (ref "ED_STATE") "CORRUPT"))
-              (same
-                (field
-                  (call (ref "classifyEditionValues") (ref "ed") "appdb"
-                    (object (spread (ref "bs"))
-                      (entry "slot0Rv"
-                        (object (entry "kind" "ok") (entry "bytes" (call (ref "mkAdmn") (object (entry "generation" (big "2")))))))))
-                  "state")
-                (field (ref "ED_STATE") "CORRUPT"))
-              (same
-                (field
-                  (call (ref "classifyEditionValues") (ref "ed") "appdb"
-                    (object (spread (ref "bs"))
-                      (entry "log1Stat" (object (entry "kind" "size") (entry "size" (add (field (ref "C") "ADML_HEADER_BYTES") 1))))))
-                  "state")
-                (field (ref "ED_STATE") "CORRUPT"))
-              (same
-                (field
-                  (call (ref "classifyEditionValues") (ref "ed") "appdb"
-                    (object (spread (ref "bs")) (entry "filesLv" (object (entry "kind" "ok") (entry "files" (array "log-2.adml"))))))
-                  "state")
-                (field (ref "ED_STATE") "CORRUPT"))
-              (same
-                (field
-                  (call (ref "classifyEditionValues") (ref "ed") "appdb"
-                    (object (spread (ref "bs"))
-                      (entry "creRv" (object (entry "kind" "ok") (entry "bytes" (call (field (ref "C") "admkEncode") (ref "rec")))))
-                      (entry "stbRv"
-                        (object (entry "kind" "ok")
-                          (entry "bytes"
-                            (call (field (ref "C") "admtEncode") (object (spread (ref "rec")) (entry "heapBudget" (big "4194304")))))))))
-                  "state")
-                (field (ref "ED_STATE") "CORRUPT"))
-              (same (field (call (ref "classifyEditionValues") (ref "ed") "appdb" (ref "bs")) "state") (field (ref "ED_STATE") "GARBAGE"))))
-          (entry "gates"
-            (array
-              (same
-                (field
-                  (call (ref "resolveDestroyGate") (ref "ed") "appdb" (field (ref "C") "DUR_CLASS_TERM") (field (ref "C") "DUR_CLASS_TERM")
-                    (object (spread (ref "bs")) (entry "destRv" (ref "un"))))
-                  "ok")
-                (false))
-              (call
-                (callback ()
-                  (
-                    (bind "g"
-                      (call (ref "resolveDestroyGate") (ref "ed") "appdb" (field (ref "C") "DUR_CLASS_TERM")
-                        (field (ref "C") "DUR_CLASS_TERM")
-                        (object (spread (ref "bs"))
-                          (entry "slot0Rv"
-                            (object (entry "kind" "ok")
-                              (entry "bytes"
-                                (call (ref "mkAdmn")
-                                  (object (entry "mode" (field (ref "C") "DUR_MODE_FULL")) (entry "cls" (field (ref "C") "DUR_CLASS_POWER"))))))))))
-                    (return (and (field (ref "g") "ok") (same (field (ref "g") "cls") (field (ref "C") "DUR_CLASS_POWER")))))))
-              (call
-                (callback ()
-                  (
-                    (bind "g"
-                      (call (ref "resolveDestroyGate") (ref "ed") "appdb" (field (ref "C") "DUR_CLASS_TERM")
-                        (field (ref "C") "DUR_CLASS_TERM")
-                        (object (spread (ref "bs")) (entry "slot0Rv" (object (entry "kind" "ok") (entry "bytes" (new (ref "Uint8Array") 10))))
-                          (entry "slot1Rv" (ref "ab")))))
-                    (return (and (field (ref "g") "ok") (same (field (ref "g") "cls") (field (ref "C") "DUR_CLASS_TERM")))))))))))))
-
-  ;; ADMQ and ADMR, edition markers and classification, response exchange, and WebCodec parity. Part 4.
-  (def- run-codec-and-states-part-4 () -> (list any)
-    `(
-      (bind "s14"
-        (call (field (field (ref "c") "statusCodes") "map")
-          (callback ("st") ((return (call (field (ref "C") "errorCodeFromStatus") (ref "st")))))))
-      (bind "bZ"
-        (new (ref "WasmBridge") (ref "coreWasmMod") (object (entry "reqBufBytes" (mul 256 1024)) (entry "respBufBytes" (mul 256 1024)))))
-      (set (field (ref "bZ") "_exports") (object (spread (field (ref "bZ") "_exports")) (entry "adm_exec" (callback () ((return (big "0")))))))
-      (bind "bS"
-        (new (ref "WasmBridge") (ref "coreWasmMod") (object (entry "reqBufBytes" (mul 256 1024)) (entry "respBufBytes" (mul 256 1024)))))
-      (set (field (ref "bS") "_exports") (object (spread (field (ref "bS") "_exports")) (entry "adm_exec" (callback () ((return (big "5")))))))
-      (bind "bM"
-        (new (ref "WasmBridge") (ref "coreWasmMod") (object (entry "reqBufBytes" (mul 256 1024)) (entry "respBufBytes" (mul 256 1024)))))
-      (bind "rEx" (field (field (ref "bM") "_exports") "adm_exec"))
-      (set (field (ref "bM") "_exports")
-        (object (spread (field (ref "bM") "_exports"))
-          (entry "adm_exec" (callback ((rest "a")) ((return (call (ref "rEx") (spread (ref "a")))))))
-          (entry "adm_read_response" (callback () ((return (big "22")))))))
-      (bind "s15"
-        (object
-          (entry "rZ" ,(wp/try-sync '(call (field (ref "bZ") "exec") (field (field (ref "C") "OP") "STATS") (null))))
-          (entry "zFlags" (array (field (ref "bZ") "trapped") (field (ref "bZ") "disposed")))
-          (entry "rS" ,(wp/try-sync '(call (field (ref "bS") "exec") (field (field (ref "C") "OP") "STATS") (null))))
-          (entry "sFlags" (array (field (ref "bS") "poisoned") (field (ref "bS") "disposed")))
-          (entry "rS2" ,(wp/try-sync '(call (field (ref "bS") "exec") (field (field (ref "C") "OP") "STATS") (null))))
-          (entry "rM" ,(wp/try-sync '(call (field (ref "bM") "exec") (field (field (ref "C") "OP") "STATS") (null))))
-          (entry "mFlags" (array (field (ref "bM") "poisoned") (field (ref "bM") "disposed")))))
-      (return
-        (object (entry "s1" (ref "s1")) (entry "s2" (ref "s2")) (entry "s3" (ref "s3")) (entry "s14" (ref "s14")) (entry "s15" (ref "s15"))
-          (entry "s34" (await (call (ref "runWave1bCodec"))))))))
+    (expand-plan
+      `((bind "s3" (object ("states" (array
+                ,(edition-state "DESTROYING" '("destRv"
+                    (object ("kind" "ok") ("bytes" (send "C.admdEncode"
+                          (object ("mode" (path "C.DUR_MODE_FULL")) ("cls" (path "C.DUR_CLASS_TERM"))
+                            ("edId" (ref "ed")) ("encName" "appdb")))))) '("creRv" (ref "un")) '("slot0Rv" (ref "un"))
+                  '("filesLv" (ref "un"))) ,(edition-state "UNREADABLE_META" '("creRv" (ref "un")))
+                ,(edition-state "UNREADABLE_META" '("slot1Rv" (ref "un")))
+                ,(edition-state "UNREADABLE_META" '("log1Stat" (ref "un")))
+                ,(edition-state "UNREADABLE_META" '("filesLv" (ref "un")))
+                ,(edition-state "STABLE" '("creRv" (object ("kind" "ok") ("bytes" (send "C.admkEncode" (ref "rec")))))
+                  '("stbRv" (object ("kind" "ok") ("bytes" (send "C.admtEncode" (ref "rec"))))))
+                ,(edition-state "UNSTABLE"
+                  '("creRv" (object ("kind" "ok") ("bytes" (send "C.admkEncode" (ref "rec")))))
+                  '("stbRv" (object ("kind" "ok") ("bytes" (new "Uint8Array" (array 1 2 3))))))
+                ,(edition-state "CORRUPT"
+                  '("slot1Rv" (object ("kind" "ok") ("bytes" (send "mkAdmn" (object ("generation" (big 1))))))))
+                ,(edition-state "CORRUPT"
+                  '("slot0Rv" (object ("kind" "ok") ("bytes" (send "mkAdmn" (object ("generation" (big 2))))))))
+                ,(edition-state "CORRUPT"
+                  '("log1Stat" (object ("kind" "size") ("size" (add (path "C.ADML_HEADER_BYTES") 1)))))
+                ,(edition-state "CORRUPT" '("filesLv" (object ("kind" "ok") ("files" (array "log-2.adml")))))
+                ,(edition-state "CORRUPT"
+                  '("creRv" (object ("kind" "ok") ("bytes" (send "C.admkEncode" (ref "rec")))))
+                  '("stbRv" (object ("kind" "ok")
+                      ("bytes" (send "C.admtEncode" (object (spread (ref "rec")) ("heapBudget" (big 4194304))))))))
+                (same (field (send "classifyEditionValues" (ref "ed") "appdb" (ref "bs")) "state")
+                  (path "ED_STATE.GARBAGE"))))
+            ("gates" (array (same (field ,(destroy-gate '("destRv" (ref "un"))) "ok") (false))
+                (call (callback ()
+                    ((bind "g" ,(destroy-gate '("slot0Rv"
+                           (object ("kind" "ok") ("bytes" (send "mkAdmn"
+                                 (object ("mode" (path "C.DUR_MODE_FULL")) ("cls" (path "C.DUR_CLASS_POWER")))))))))
+                     (return (and (path "g.ok") (same (path "g.cls") (path "C.DUR_CLASS_POWER")))))))
+                (call (callback ()
+                    ((bind "g" ,(destroy-gate '("slot0Rv" (object ("kind" "ok") ("bytes" (new "Uint8Array" 10))))
+                         '("slot1Rv" (ref "ab"))))
+                     (return (and (path "g.ok") (same (path "g.cls") (path "C.DUR_CLASS_TERM")))))))))))
+        (bind "s14" (send "c.statusCodes.map" (callback ("st") ((return (send "C.errorCodeFromStatus" (ref "st")))))))
+        (bind "bZ" ,(core-bridge))
+        (set (path "bZ._exports")
+          (object (spread (path "bZ._exports")) ("adm_exec" (callback () ((return (big 0)))))))
+        (bind "bS" ,(core-bridge))
+        (set (path "bS._exports")
+          (object (spread (path "bS._exports")) ("adm_exec" (callback () ((return (big 5)))))))
+        (bind "bM" ,(core-bridge)) (bind "rEx" (path "bM._exports.adm_exec"))
+        (set (path "bM._exports") (object (spread (path "bM._exports"))
+            ("adm_exec" (callback ((rest "a")) ((return (send "rEx" (spread (ref "a")))))))
+            ("adm_read_response" (callback () ((return (big 22)))))))
+        (bind "s15" (object ("rZ" ,(wp/try-sync '(send "bZ.exec" (path "C.OP.STATS") (null))))
+            ("zFlags" (array (path "bZ.trapped") (path "bZ.disposed")))
+            ("rS" ,(wp/try-sync '(send "bS.exec" (path "C.OP.STATS") (null))))
+            ("sFlags" (array (path "bS.poisoned") (path "bS.disposed")))
+            ("rS2" ,(wp/try-sync '(send "bS.exec" (path "C.OP.STATS") (null))))
+            ("rM" ,(wp/try-sync '(send "bM.exec" (path "C.OP.STATS") (null))))
+            ("mFlags" (array (path "bM.poisoned") (path "bM.disposed")))))
+        (return (object "s1" "s2" "s3" "s14" "s15" ("s34" (await (send "runWave1bCodec"))))))))
 
   ;; Assemble the run-codec-and-states browser test plan in step order.
   (def run-codec-and-states () -> (list any)
-    (list (list 'bind "runCodecAndStates" (list 'async-callback '("c")
-      (w/concat-parts (list (run-codec-and-states-part-1) (run-codec-and-states-part-2) (run-codec-and-states-part-3) (run-codec-and-states-part-4)))))))
-)
+    (list (list 'bind "runCodecAndStates"
+        (list 'async-callback '("c")
+          (w/concat-parts (list (run-codec-and-states-part-1) (run-codec-and-states-part-2))))))))

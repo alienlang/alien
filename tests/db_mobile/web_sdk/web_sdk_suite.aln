@@ -33,10 +33,11 @@
        (error (cat "web_sdk_suite: NODE_BIN must name an executable at an absolute path: " bin)))
       (t bin))))
 
-;; CLI entrypoint: verify Wasm binaries, drive web_sdk_shim.mjs, assert all 38 suites.
+;; CLI entrypoint: check the plan shorthand, verify Wasm binaries, drive web_sdk_shim.mjs, assert all 38 suites.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (_ (if (null args) (progn (print-err "Usage: web_sdk_suite.aln <wasm-dir> [--no-codec]") (error "missing wasm-dir")) t))
+         (_ (check-expand-plan))
          (wasm-dir (car args))
          (disable-codec (or (not (null (member "--no-codec" (cdr args)))) (equal (sh/getenv "DBM_DISABLE_WEB_CODEC") "1")))
          (script (sh/getenv "ALIEN_SCRIPT_PATH"))
