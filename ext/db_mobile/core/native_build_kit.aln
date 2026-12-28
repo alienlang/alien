@@ -334,9 +334,8 @@
 
   ;; The functions of adm_types.h that the object of the core defines. All others there are for adm_codec_s.
   (def- core-helpers () -> (list str)
-    (list "adm_hc_admq_policy" "adm_hc_admr_header" "adm_hc_classify_edition_state" "adm_hc_encode_vec_meta" "adm_hc_find_manifest_seg_meta"
-          "adm_hc_map_abi_err" "adm_hc_map_err" "adm_hc_mv_skip" "adm_hc_seal_inspect" "adm_hc_seal_validate_key_cfg" "adm_hc_verify_adrs_step"
-          "adm_hc_verify_sealed_inner_v1"))
+    (list "adm_hc_encode_vec_meta" "adm_hc_find_manifest_seg_meta"
+          "adm_hc_map_abi_err" "adm_hc_map_err" "adm_hc_verify_adrs_step" "adm_hc_verify_sealed_inner_v1"))
   ;; True for a function of test builds only.
   (def- test-name-p ((nm str)) -> bool (string-eq-at nm 0 "adm_test_"))
 

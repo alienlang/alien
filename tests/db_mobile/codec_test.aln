@@ -312,6 +312,15 @@
   (or (fx> p 24) (and (span-sweep (span-probe p 128 0 (strbuf-new 24)) p 0 0)
                       (span-sweep (span-probe p 255 0 (strbuf-new 24)) p 0 0) (ascii-spans-ok (fx+ p 1)))))
 
+;; A high byte in the second 16-byte scan block (offsets 16..23) ends a span crossing it.
+(def- second-block-span-ok ((p i64)) -> bool
+  (or (fx> p 23)
+      (let ((s (set-b (rep-str "a" 66 (strbuf-new 66)) p 200)))
+        (and (sc/dbm-ascii-span-p s 0 p)
+             (not (sc/dbm-ascii-span-p s 0 24))
+             (not (sc/dbm-ascii-span-p s p 32))
+             (second-block-span-ok (fx+ p 1))))))
+
 ;; Check both sides of the finder threshold with high bytes inside and past the slice.
 (def- long-ascii-spans-ok () -> bool
   (let* ((word "abcdefghijklmnop") (half (cat word word)) (ascii (cat half half)) (bad (bytes-byte 255))
@@ -359,7 +368,8 @@
          (res/err-p (cd/dec-row-vals "abcdefgh" (fx- fxmax 1) 8)) (res/err-p (cd/dec-row-vals "abcdefgh" -2 8))
          (res/err-p (cd/dec-row-vals "abcdefgh" 0 100)) (row-ends-ok) (not (sc/dbm-utf8-range-p "abcd" -1 4))
          (not (sc/dbm-utf8-range-p "abcd" 0 100)) (not (sc/dbm-utf8-range-p "abcd" 3 1))
-         (sc/dbm-utf8-range-p "abcd" 0 4) (ascii-spans-ok 0) (long-ascii-spans-ok) (sc/dbm-ascii-span-p "" 0 0)
+         (sc/dbm-utf8-range-p "abcd" 0 4) (ascii-spans-ok 0) (second-block-span-ok 16)
+         (long-ascii-spans-ok) (sc/dbm-ascii-span-p "" 0 0)
          (i61-high-bytes-ok 0 12345678901234567 (sub (bytes-u64 12345678901234567) 0 7))
          (all-of (list (dbt/DB-I61-MIN) -8589934593 -1 0 4294967297 fxmax)
            (lambda (n) (equal (strbuf-to-str (cd/push-i61! (strbuf-new 8) n)) (bytes-u64 n))))

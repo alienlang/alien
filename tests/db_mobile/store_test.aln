@@ -357,6 +357,23 @@
                       ((res/Ok (cons hc2 flushed2)) (st/hcache-explicit-flush hc1 "fb" t)))
                 (and (not flushed2) (fx= (st/hcache-early-count hc2) 0)
                      (perr= (st/hcache-explicit-flush hc2 "fb" t) 7))))
+         ;; Index-3 and the tail stay cached when touched; the next overflow evicts the new tail ("fbb").
+         (chk "touching the tail and index 3 keeps them cached; eviction takes the new tail"
+              (steps (((res/Ok (cons hc1 fl1)) (st/hcache-open hc16 "fb" nil))
+                      ((res/Ok (cons hc2 fl2)) (st/hcache-open hc1 "fbbbbbbbbbbbbbb" nil))
+                      ((res/Ok (cons hc3 fl3)) (st/hcache-open hc2 "x" nil))
+                      (:check (and (not fl1) (not fl2) fl3 (fx= (st/hcache-open-count hc3) 16)))
+                      ((res/Ok (cons hc4 fl4)) (st/hcache-explicit-flush hc3 "fbb" t))
+                      ((res/Ok (cons hc5 fl5)) (st/hcache-open hc4 "fb" nil))
+                      ((res/Ok (cons hc6 fl6)) (st/hcache-open hc5 "fbbbbbbbbbbbbbb" nil)))
+                (and (not fl4) (not fl5) (not fl6) (fx= (st/hcache-open-count hc6) 16))))
+         ;; The last element leaving cleanly flushes nothing; reinserting it evicts a dirty new tail.
+         (chk "clean last element is evicted silently; its reinsert evicts a dirty one"
+              (steps (((res/Ok (cons hc0 flb)) (st/hcache-explicit-flush hc16 "fb" nil))
+                      ((res/Ok (cons hc1 fl1)) (st/hcache-open hc0 "x" nil))
+                      (:check (and flb (not fl1) (fx= (st/hcache-early-count hc1) 0)))
+                      ((res/Ok (cons hc2 fl2)) (st/hcache-open hc1 "fb" nil)))
+                (and fl2 (fx= (st/hcache-open-count hc2) 16))))
          (chk "failed early flush immediately poisons handle cache so every later call fails closed"
               (steps ((hc (fails (st/hcache-open hc16 "x" t) 7)))
                 (and (st/hcache-poisoned-p hc) (perr= (st/hcache-open hc "y" nil) 7)

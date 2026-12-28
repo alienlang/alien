@@ -416,7 +416,8 @@
                 (object (entry "name" "Power") (entry "profile" (field (ref "cfg") "profile")) (entry "openVerify" "rescue") (spread (ref "more"))
                   (spread (choose (field (ref "cfg") "seal") (object (entry "seal" (field (ref "cfg") "seal")) (entry "sealWasmBytes" (ref "sealWasmBytes"))) (object))))))))))
     (bind "codeOf" (async-callback ("f") ((attempt ((await (call (ref "f"))) (return "none")) "e" ((return (field (ref "e") "code"))) () "catch"))))
-    ;; What an open says about a copy of root: "" when it opens with row 1, else its error code. A refusal changes no file.
+    ;; What an open says about a copy of root: "" when it opens with row 1, else its error code. A refusal keeps the
+    ;; pending bytes of the manifests and logs, and writes no .write-failed marker.
     ;; With failAt 1, 2 or 3 the lookup, the opening or the read of log-9.adml fails.
     (bind "verdict"
       (async-callback ("root" "cfg" "rescue" "failAt")

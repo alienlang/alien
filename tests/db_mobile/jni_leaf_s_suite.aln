@@ -307,8 +307,8 @@
     (list (cat "-I" (sh/path-join home "include")) (cat "-I" (sh/path-join home "include/linux")))
     nil))
 
-;; Include flags for adm_jni.c. Without a JDK, link the tracked Android shim in as jni.h, since its mock JNI table
-;; declares every call the bridge makes. That library is only built and audited, never loaded into a JVM.
+;; Locate a full JDK home (bin, include, include/linux) when present, or nil.
+;; Note: jni-cflags below is a legacy C header-flag helper; adm_jni.aln builds without it.
 (def- find-jdk () -> (? (vec str)) (!fs-ro !exec)
   (if-some (home (jvm-home))
     (vec home (sh/path-join home "bin") (sh/path-join home "include") (sh/path-join home "include/linux"))
