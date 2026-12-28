@@ -134,7 +134,9 @@
     (make-Probe "control-size-at-limit" (acr "AcrH2FlowExtracted") (h2-premise "name.size < 1073741824") nil)))
 
 ;; "Is not zero" where it does not belong: for an argument that nothing divides by, and for the factor of `mul_ratio` instead of
-;; its divisor. The control lists the variables of that bridge in another order, which must not matter.
+;; its divisor. One stands on the divisor's position in the bridge of another function, and one on a number that is written out:
+;; `0 is not zero` is false, so with it a bridge holds for nothing. The control lists the variables of the bridge of `mul_ratio`
+;; in another order, which must not matter.
 (def- nonzero-probes () -> (list Probe)
   (let ((quic "bench/verify/acr/AcrQuicRulesProof.lean") (vars "ratio_bridge (c n d : Int64)") (nz "(nz : d.toInt = 0 -> False) :") (use "(by rw [lit (by omega) (by omega)]; omega),\n    AlienNative.imax_aval_bridge _ _ f24"))
     (list
@@ -144,6 +146,12 @@
       (make-Probe "bridge-nonzero-other-argument" (acr "AcrQuicRulesExtracted")
         (list (vec quic nz (cat "(_no : n.toInt = 0 -> False) " nz)) (vec quic use (cat "(by rw [lit (by omega) (by omega)]; omega) " use)))
         (list "clean control" "no compiled representation bridge for mul_ratio"))
+      (make-Probe "bridge-nonzero-other-function" (acr "AcrQuicRulesExtracted")
+        (list (vec quic "amp_bridge (r t n : Int64)" "amp_bridge (r t n : Int64) (_no : n.toInt = 0 -> False)"))
+        (list "clean control" "no compiled representation bridge for amp_ok_p"))
+      (make-Probe "bridge-nonzero-literal" (acr "AcrH3FrameExtracted")
+        (list (vec (h3-proof) "frame_error_bridge (ft : Int64)" "frame_error_bridge (ft : Int64) (_no : (Int64.ofInt 0).toInt = 0 -> False)"))
+        (list "clean control" "no compiled representation bridge for message_frame_error"))
       (make-Probe "control-nonzero-divisor" (acr "AcrQuicRulesExtracted") (list (vec quic vars "ratio_bridge (d n c : Int64)")) nil))))
 
 ;; Attacks that the static checks stop before Lean runs.
@@ -657,8 +665,15 @@
 (def- select ((ps (list Probe)) (only str) (acc (list Probe))) -> (list Probe)
   (if (null ps) (reverse acc) (select (cdr ps) only (if (or (equal only "") (equal only (Probe-id (car ps)))) (cons (car ps) acc) acc))))
 
-;; Run the selected probes and the broken callers in an owned directory.
-(def- run-all ((tmp str) (ps (list Probe)) (callers bool) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+;; Number of probes in a whole run. Written out, so that a group that is left out of the list by mistake fails the run.
+(def- probe-count () -> i64 90)
+;; Report whether a whole run has all probes. Returns the number of failures.
+(def- check-count ((ps (list Probe))) -> i64 !io
+  (if (fx= (len ps) (probe-count)) 0
+    (progn (print (cat "[FAIL] " (str (len ps)) " probes, but probe-count says " (str (probe-count)))) 1)))
+
+;; Run the selected probes and the broken callers in an owned directory. `whole` is false when --only selects probes.
+(def- run-all ((tmp str) (ps (list Probe)) (callers bool) (whole bool) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
   (let* ((es (prepare tmp ps (map))) (bad (judge ps es (sh/run-parallel jobs (jobs-of tmp ps nil)) 0)) (dir (sh/path-join tmp "callers"))
          (r (if callers
               (let ((e (copy-tree dir)))
@@ -666,7 +681,7 @@
                   (car (sh/run-parallel 1 (list (vec "callers" (list (sh/abs-path "build/alien-run") "--lib-dir" "lib" "--lib-dir" "bench/verify" "bench/verify/app_bind/test-bind-gates.aln" "--callers") nil dir 900))))
                   (vec "callers" 1 e "" 0)))
               (vec "callers" 0 "" "" 0)))
-         (_p (if callers (print (s/trim (cat (at r 2) (at r 3)))) nil)) (all (fx+ (fx+ (check-requests) (check-wiring)) (fx+ bad (if (fx= (at r 1) 0) 0 1)))))
+         (_p (if callers (print (s/trim (cat (at r 2) (at r 3)))) nil)) (all (fx+ (fx+ (check-requests) (check-wiring)) (fx+ (fx+ bad (if whole (check-count ps) 0)) (if (fx= (at r 1) 0) 0 1)))))
     (print (cat (if (fx= all 0) "[PASS] " "[FAIL] ") "bind gate attacks and controls: " (str (fx- (len ps) bad)) "/" (str (len ps)) " as expected"))
     (if (fx= all 0) 0 1)))
 
@@ -680,4 +695,4 @@
       ((equal lean "") (progn (print-err "[FAIL] lean not found") 1))
       ((and (null ps) (not (equal only "callers"))) (progn (print-err (cat "[FAIL] unknown probe " only)) 2))
       (t (sh/with-temp-dir "bind-gates"
-           (lambda ((tmp str)) -> i64 (run-all tmp ps (or (equal only "") (equal only "callers")) (if (null jn) 2 jn))))))))
+           (lambda ((tmp str)) -> i64 (run-all tmp ps (or (equal only "") (equal only "callers")) (equal only "") (if (null jn) 2 jn))))))))
