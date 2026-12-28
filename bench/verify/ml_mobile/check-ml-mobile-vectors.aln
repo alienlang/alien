@@ -665,7 +665,7 @@
 ;; Bind the exact production closure as well as the proof-file digests and live constants in .pins.
 (def- source-pins () -> (list (pair str str))
   (list
-    (cons "ml_mobile/ref_numerics" "e4e1702ce29acee1550fde00dd445b7983e49d623d0b787806f3490443cec508")
+    (cons "ml_mobile/ref_numerics" "3157347f4199a647384c62b677be91d9382d481a6623e9930edc2fd1b12cc1e9")
     (cons "ml/bin_codec" "b8bab1c3c13338652d5e5e0dc71013e6978f5cd0ace4cfeeab489dd49fa023de")
     (cons "ml/num" "d39a18ca5629e88761bc84e744cbd86ee1851b0c6833381d488326c669c28cc7")
     (cons "ml_mobile/kernels_q8" "48c6f486b44b41b7b3c3571018c78c91834c272d2b99b7914a96c0815bce5f13")

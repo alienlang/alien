@@ -627,7 +627,7 @@
 ;; It links the Metal runtime object that run-dump-audit left in dir.
 (def- build-msl-bin ((cc str) (aln-o str) (extra (list str)) (kpath str) (dir str) (tag str))
   -> (vec any) (!io !fs !fs-ro !exec)
-  (let* ((e10r (tc/build-e10-leaves (tc/host-alien-target) "scalar" dir))
+  (let* ((e10r (tc/build-e10-leaves (tc/host-alien-target) "rows" dir))
          (barrier (cat dir "/msl_barrier_native.o"))
          (ftz (cat dir "/msl_ftz_native.o"))
          (fenv (cat dir (cat "/fenv_" (cat tag ".o"))))

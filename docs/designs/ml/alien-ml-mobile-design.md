@@ -20,7 +20,7 @@ Sections 0-14, then [Appendix A. Byte Layouts](#appendix-a-byte-layouts), [Appen
 
 - **Goals:** Decoder LLMs (Llama 3.2 1B/3B, Qwen2.5 0.5B/1.5B, Qwen3 0.6B/1.7B, SmolLM2 360M), Whisper tiny/base, Silero VAD v5, and SigLIP/CLIP vision embeddings across `aarch64-apple-{darwin,ios,ios-sim}`, `aarch64-linux-{android,gnu}`, `wasm32-{unknown-unknown,wasi}` (plus `x86-64-linux` scalar/CI), beating comparators on decode speed, TTFT, and peak memory on physical devices.
 - **Non-Goals:** Training/fine-tuning (`lib/ml/`), Android Vulkan (`ext/ml/`), Metal for speech/vision in v1, x86 SIMD tiers, SVE/SME/ANE/NNAPI, dynamic shapes above packed caps, batch `> 1`, speculative/beam decoding, multi-threaded Wasm in v1.
-- **Honest Boundaries:** Emulators/simulators never publish headlines; bit-identity holds across CPU tiers on successful calls (not Metal); Lean proves integer/validator invariants while differential tests cover C code.
+- **Honest Boundaries:** Emulators/simulators never publish headlines; bit-identity holds across CPU tiers on successful calls (not Metal), except for the sign and payload bits of a NaN that arithmetic gives, and `EMBED` keeps the bits of every encoding (Section 5); Lean proves integer/validator invariants while differential tests cover C code.
 
 ## 2. Ground Truth: What Exists Today
 
@@ -48,7 +48,10 @@ Byte layouts: [Appendix A](#appendix-a-byte-layouts).
 
 ## 5. Numerics Contract (CPU Tiers)
 
-All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
+All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls, with one exception: where arithmetic gives a
+NaN, every backend gives a NaN, but its sign and payload bits may differ between them. `EMBED` is no part of that exception.
+It copies `F32` rows and widens `F16` rows exactly, so the bits of every encoding survive, signaling NaNs and NaN payloads
+included.
 
 - **FP environment (`runtime/ampk_fenv_{a64,x64}_s.als`, callback frame `ampk_fenv.c`, `-fno-lto`):** IEEE-754 binary32 (binary64 in sampler), RNE, no FMA (`-ffp-contract=off -fno-fast-math`, `#pragma STDC FP_CONTRACT OFF`). Every entry/worker saves, forces (`FPCR = 0`, `MXCSR = 0x1F80`), and restores FP control/status registers; exact `sqrt`/`div` only (no `frecpe`/`frsqrte`).
 - **Comparisons & elementary ops:** checked-finite `max`/`min`/`relu` with fixed signed-zero bits; libm-free fixed binary32 polynomials for `exp`/`log`/`tanh`/`erf`/`sigmoid`; overflow-safe `expdiff(a, b)` for `a <= b`; packer-precomputed RoPE/trig tables; exact integer `f32 -> f16` RNE routine.
@@ -143,11 +146,18 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
       resize and runs IMAGE_NORM, CLS_PREPEND, POOL (class token and mean) and L2_NORM. `ampk_run.c` keeps the row
       provider, the worker pool for PATCH_EMBED and the attention probe, and the FP bracket. Only the vision and full
       profiles link it, with `-DAMPK_VISION_STRONG=1` on `ampk_run.c`.
-    - `ampk_ops_text_s.o` from `ext/ml_mobile/text/ampk_ops_text_s.als` plans and runs the text `STEP` operators: view
-      resolution, `EMBED`, norms, activations, RoPE, KV rows, attention, F32 tiles, tile stores and `MATMUL` fusion.
-      A leaf cannot call a function pointer, so it returns the number of the tier kernel it needs with the arguments
-      in a job record, and `ext/ml_mobile/ampk_ops_text.c` makes the call and re-enters it. That file also keeps the
-      pool entry, the stack probe and two binary16 kernels that use target-specific C implementations.
+    - `ampk_ops_text_s.o` from `ext/ml_mobile/text/ampk_ops_text_s.als` walks the `STEP` program and runs its text
+      operators: view resolution, `EMBED`, norms, activations, RoPE, KV rows, self and cross attention, F32 and F16
+      tiles, tile stores and `MATMUL` fusion. A leaf cannot call a function pointer, so it returns the number of the
+      tier kernel it needs with the arguments in a job record, and `ext/ml_mobile/ampk_ops_text.c` makes the call and
+      re-enters it. That file also keeps the pool entry and the stack probe, and forwards `LOGIT_RULES` to
+      `ampk_run.c`.
+      A leaf cannot test its target either, so `ext/ml_mobile/text/build_text.aln` appends the binary16 kernels of
+      the target to the source: `ampk_half_s.als` with `ampk_half_a64_s.als` or `ampk_half_x64_s.als` on native
+      targets. On Wasm32 `ampk_half_wasm_s.als` asks `ampk_ops_text.c` for them, because v128 lacks the lane shifts and
+      integer sums that make widening fast in V8.
+      `CROSS_ATTN` needs no speech unit. Without an `ENCODER_KV` buffer it returns `AMPK_ERR_BACKEND` in every
+      profile. Text packages can't contain it, because validation rejects it.
     - `math_e10_native.o` builds from `ext/ml_mobile/ampk_math_e10_s.als`. The runtime also links
       `ampk_ops_speech_s.o` (`ext/ml_mobile/ampk_ops_speech_s.als`): speech and VAD program runner plus STFT,
       log-mel, LSTM and VAD row kernels. Standalone text and vision profiles leave it out.
@@ -206,7 +216,7 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
   positions and B34 against `per-thread-scratch` on the same META fields. Linux x86-64 and AArch64 also compare
   B34 with the shipped `ampk_view_scratch` allocator and run native pool and tensor boundary checks.
   The three scratch inputs exercise rounding up and preserving an already-aligned 3,072-byte request.
-  With Clang and `ld.lld`, the gate compares B13 offsets with live `ampk_op_elem` KV writes and evaluates
+  With Clang and `ld.lld`, the gate compares B13 offsets with live `ampk_exec_ops` KV writes and evaluates
   `i8mmPathStack` using conservative frame sizes from Clang's AArch64 `-fstack-usage` reports.
   These LLVM checks are mandatory in `lean-verify` CI and with `MLM_REQUIRE_NATIVE=1`. They cover the
   declared call paths, not arbitrary machine code.

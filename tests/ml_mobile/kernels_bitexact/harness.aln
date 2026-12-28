@@ -375,7 +375,7 @@
                        " --export=hx_relu --export=hx_exp_f32 --export=hx_silu_f32 --export=hx_dot_f16_f32"
                        " --export=hx_sum_f32 --export=hx_sum_sq_f32 --export=hx_sum_sq_diff_f32"
                        " --export=hx_attn_rescale_f32 --export=ampk_tx_rope_head --export=ampk_silu_swiglu_row_f32"
-                       " --export=ampk_tx_f16_row --export=hx_quad"
+                       " --export=ampk_tx_kv_row --export=hx_quad"
                        " --export=ampk_quant_a8_32_scalar --export=ampk_dot_q8_0_a8_32_scalar"
                        " --export=ampk_dot_q4_0_a8_32_scalar --export=ampk_dot_f32_scalar"
                        " --export=hx_math_e10_log_f32 --export=hx_math_e10_log10_f32"

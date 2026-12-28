@@ -2859,7 +2859,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	$(wildcard $(MLM_DIR)/*.h $(MLM_DIR)/include/*.h) \
 	$(MLM_NATIVE_TYPED:%=$(MLM_DIR)/ampk_%_s.als) $(MLM_OPEN_PROC_SRC) $(addprefix $(MLM_OPEN_DIR)/,ampk_open_layout_s.als ampk_open_s.als ampk_host_s.als) \
 	$(MLM_BUILD)/ampk_validate_plan_s.o $(MLM_DIR)/ampk_run_s.als $(MLM_BUILD)/ampk_scalar_s.o \
-	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/ampk_ops_speech_s.als $(MLM_DIR)/ampk_ops_vision_s.als $(MLM_DIR)/text/ampk_ops_text_s.als \
+	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/ampk_ops_speech_s.als $(MLM_DIR)/ampk_ops_vision_s.als $(wildcard $(MLM_DIR)/text/*) \
 	$(MLM_DIR)/ampk_ffi_state_s.als $(MLM_DIR)/build_ffi_state.aln \
 	$(MLM_DIR)/runtime/ampk_cpu_tiers_s.als $(MLM_DIR)/ampk_pool_s.als $(MLM_DIR)/runtime/build_pool.aln \
 	$(MLM_DIR)/ampk_math_e10_s.als $(MLM_DIR)/ampk_metal_meta_s.als $(MLM_ATTN_SRC) $(MLM_WT_SRCS) $(MLM_DIR)/ampk_whisper_s.als \
@@ -2887,8 +2887,8 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(MLM_FS_MINOS) --visibility hidden --optimize-size --allow-fp-simd --out $(MLM_BUILD)/ampk_ops_vision_s.o
 	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_ops_speech_s.als --out-obj $(MLM_BUILD)/ampk_ops_speech_s.o
-	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
-		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/text/ampk_ops_text_s.als --out-obj $(MLM_BUILD)/ampk_ops_text_s.o
+	build/alien-run --lib-dir lib $(MLM_DIR)/text/build_text.aln $(MLM_FP_TARGET) $(MLM_BUILD)/ampk_ops_text_s.o \
+		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	build/alien-run --lib-dir lib $(MLM_DIR)/build_ffi_state.aln $(MLM_WT_TARGET) $(MLM_BUILD)/ampk_ffi_state_s.o \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	build/alien --alien-s --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \

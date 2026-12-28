@@ -1,9 +1,11 @@
 ;;; lib/ml_mobile/ref_numerics.aln -- Alien reference for the AMPK CPU numerics contract.
 ;;;
 ;;; Pure (--caps none). Implements Sections 5.2 to 5.5 of docs/ALIEN-ML-MOBILE-DESIGN.md as the
-;;; normative reference every CPU tier must match bit for bit. Each binary32 value lives in an f64,
-;;; and each binary32 operation is the binary64 operation followed by one round-to-nearest-even
-;;; narrowing on the bit pattern (Section 5.8). Byte blocks are lists of integers in 0..255.
+;;; normative reference every CPU tier must match bit for bit, except for the sign and payload of a NaN
+;;; that arithmetic gives. EMBED, which is not computed here, keeps the bits of every encoding. Each
+;;; binary32 value lives in an f64, and each binary32 operation is the binary64 operation followed by
+;;; one round-to-nearest-even narrowing on the bit pattern (Section 5.8). Byte blocks are lists of
+;;; integers in 0..255.
 (module ml_mobile.ref_numerics
   (import ml.bin_codec :as bc)
   (export r32 r32-add r32-sub r32-mul r32-div

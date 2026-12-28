@@ -795,6 +795,12 @@
   (if (s/ends-with src "/ampk_ops_full_attn_s.als")
     (list "-O2" "--allow-bounded-recursion" "--max-stack-bytes" "768") (list "-Os")))
 
+;; The script that joins the files of a unit for its target, or an empty string for a unit of one file.
+(def- joiner ((src str)) -> str
+  (cond ((equal src "ext/ml_mobile/ampk_scalar_s.als") "ext/ml_mobile/build_scalar.aln")
+        ((equal src "ext/ml_mobile/text/ampk_ops_text_s.als") "ext/ml_mobile/text/build_text.aln")
+        (t "")))
+
 ;; Build argv for one E10 scalar/math/sample/vision/speech/tiers/text/full-attn/wasm-fp leaf object.
 (def- e10-leaf-cmd ((src str) (qdef str) (tgt str) (out str)) -> (list str)
   (let* ((minos (cond ((equal tgt "aarch64-apple-ios") (list "--minos" "15.0"))
@@ -804,8 +810,8 @@
        (let ((ios (equal tgt "aarch64-apple-ios")))
          (fs-leaf-cmd src qdef "aarch64-none" (if (null minos) "elf64" "macho64")
                       (if ios "ios" "macos") (if ios "15.0" "14.0") out)))
-      ((equal src "ext/ml_mobile/ampk_scalar_s.als")
-       (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" tgt out) minos))
+      ((not (equal (joiner src) ""))
+       (append (list "build/alien-run" "--lib-dir" "lib" (joiner src) tgt out) minos))
       (t (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden"
                        "--verify-ir" "--file" src "--out-obj" out)
                  (e10-opt-flags src)

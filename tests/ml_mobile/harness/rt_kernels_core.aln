@@ -28,7 +28,7 @@
   (extern-c x-rescale "hx_attn_rescale_f32" ((x c-ptr) (y c-ptr) (a u32) (b u32) (n u32)) -> void)
   (extern-c x-rope "ampk_tx_rope_head" ((x u64) (out u64) (c u64) (s u64) (hd i64) (mode i64)) -> i64)
   (extern-c x-silu-row "ampk_silu_swiglu_row_f32" ((x c-ptr) (y c-ptr) (out c-ptr) (n u32)) -> i32)
-  (extern-c x-store-f16 "ampk_tx_f16_row" ((x u64) (dst u64) (n i64)) -> i64)
+  (extern-c x-store-kv "ampk_tx_kv_row" ((x u64) (dst u64) (n i64) (fmt i64)) -> i64)
   (extern-c x-simd4-quad "hx_quad" ((x c-ptr) (ev4 c-ptr) (sv4 c-ptr)) -> i32)
   (extern-c x-math-log "hx_math_e10_log_f32" ((x u32)) -> u32)
   (extern-c x-math-log10 "hx_math_e10_log10_f32" ((x u32)) -> u32)
@@ -429,7 +429,7 @@
                    (p2 (if (and (fx= want-st 0) (fx> nbytes 0))
                          (progn (x-memcpy (KhBufs-want bs) (ffi-ptr-add buf p1) nbytes) (fx+ p1 nbytes)) p1))
                    (_ (guard-b-fill dst nbytes 0))
-                   (rc (x-store-f16 gx dst n))
+                   (rc (x-store-kv gx dst n 1))
                    (nf1 (guard-b-chk dst nbytes "F2H4 wrote past output" idx 0 nf))
                    (nf2 (cond
                           ((not (fx= rc want-st)) (report nf1 "F2H4 status" idx (fxand rc 4294967295) want-st))

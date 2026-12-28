@@ -250,7 +250,7 @@
   (def wasm-speech-exports () -> (list str)
     (append (wasm-text-exports)
             (list "--export=ampk_audio_encode" "--export=ampk_vad_step" "--export=ampk_vad_reset"
-                  "--export=ampk_exec_audio_encode" "--export=ampk_exec_vad_step" "--export=ampk_exec_cross_attn"
+                  "--export=ampk_exec_audio_encode" "--export=ampk_exec_vad_step"
                   "--export=ampk_exec_logit_rules" "--export=ampk_whisper_parse_meta" "--export=ampk_full_attn")))
 
   ;; The Wave 6 vision entry points.

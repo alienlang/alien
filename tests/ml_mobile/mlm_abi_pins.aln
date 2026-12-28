@@ -168,7 +168,7 @@
                      "tok.has_user_defined 1068 4 tok.vocab_idx 1072 8 tok.byte_tok 1084 1024 meta_sec 2112 8 "
                      "tensors_sec 2120 8 plan_sec 2128 8 memplan_sec 2136 8 r2_static 2144 8 r3_kv 2152 8 "
                      "r4_scratch 2160 8 r0_bounce 2168 8 role_ptr 2176 112 role_ptr[0] 2176 8 role_ptr[2] 2192 8 "
-                     "role_ptr[3] 2200 8 role_ptr[5] 2216 8 role_ptr[12] 2272 8 role_size 2288 112 "
+                     "role_ptr[3] 2200 8 role_ptr[5] 2216 8 role_ptr[8] 2240 8 role_ptr[12] 2272 8 role_size 2288 112 "
                      "role_size[0] 2288 8 role_size[12] 2384 8 tier 2400 8 pool 2408 8 par_run 2416 8 "
                      "step_first_op 2440 4 step_op_count 2444 4 audio_first_op 2448 4 "
                      "audio_op_count 2452 4 vad_first_op 2456 4 vad_op_count 2460 4 image_first_op 2464 4 "
@@ -265,8 +265,8 @@
                      "wasm_max_input 3512 4 wasm_ingress_valid 3516 4 tok 976 1128 tok.sec 976 4 tok.sec_size 984 8 "
                      "tok.family 992 4 tok.vocab 996 4 tok.tok_tab_off 1024 8 tok.blob_off 1048 8 tok.trie 1056 4 "
                      "tok.trie_nodes 1060 4 tok.has_user_defined 1064 4 tok.vocab_idx 1068 4 tok.byte_tok 1076 1024 "
-                     "role_ptr[0] 2136 4 role_ptr[12] 2184 4 role_size[0] 2192 8 "
-                     "role_size[12] 2288 8 step_op_count 2328 4 vad_op_count 2344 4 enc_state 2356 4 wm 2360 1096 "
+                     "role_ptr[0] 2136 4 role_ptr[4] 2152 4 role_ptr[8] 2168 4 role_ptr[12] 2184 4 role_size[0] 2192 8 "
+                     "role_size[12] 2288 8 pool 2308 4 par_run 2312 4 step_first_op 2324 4 step_op_count 2328 4 vad_op_count 2344 4 enc_state 2356 4 wm 2360 1096 "
                      "wpg 3456 24 wpg_tent 3480 24"))))
 
   ;; The slots of the ampk_tier table in order; each is one pointer.
@@ -336,12 +336,13 @@
             (FnTypes (list "ampk_sum_sq_diff_f32") "float (*)(const float *, float, size_t)")
             (FnTypes (list "ampk_attn_rescale_f32") "void (*)(float *, const float *, float, float, uint32_t)")
             (FnTypes (list "ampk_tx_rope_head") "int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)")
-            (FnTypes (list "ampk_f16_dot_4x2") "void (*)(const uint8_t *, size_t, const uint8_t *const *, size_t, float *, size_t)")
             (FnTypes (list "ampk_dot_f32_4x4") "int64_t (*)(const float *const *, const float *const *, int64_t, float *)")
             (FnTypes (list "ampk_expdiff_row_f32") "int64_t (*)(float *, float, int64_t)")
             (FnTypes (list "ampk_silu_swiglu_row_f32") "int (*)(const float *, const float *, float *, uint32_t)")
-            (FnTypes (list "ampk_tx_f16_row") "int64_t (*)(int64_t, int64_t, int64_t)")
-            (FnTypes (list "ampk_exec_cross_attn") "int (*)(const ampk_model *, const uint32_t *, uint32_t, float, uint32_t)"))))
+            (FnTypes (list "ampk_tx_kv_row") "int64_t (*)(int64_t, int64_t, int64_t, int64_t)")
+            (FnTypes (list "ampk_tx_q8_row") "int64_t (*)(int64_t, int64_t, int64_t)")
+            (FnTypes (list "ampk_store_kv_row") "int (*)(const ampk_model *, const float *, uint8_t *, uint32_t, uint32_t)")
+            (FnTypes (list "ampk_exec_ops") "int (*)(const ampk_model *, const ampk_op_rec *, uint32_t, uint32_t, int)"))))
       (if (equal lang "c++") rows
         (append (list (FnTypes (list "ampk_validate_meta_tail") "int (*)(const uint8_t *, uint64_t, uint32_t, uint32_t, ampk_err *)")
                       (FnTypes (list "ampk_validate_loaded_sections") "int (*)(ampk_model *, uint8_t *, uint64_t, ampk_err *)"))
