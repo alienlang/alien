@@ -459,7 +459,11 @@
       "tests/touch/tooling/render_gif_video/cli_cases.aln"
       "tests/touch/tooling/render_gif_video/codec_cases.aln"
       "tests/touch/tooling/render_gif_video/draw_cases.aln"
-      "tests/touch/tooling/render_gif_video/support.aln"
+      "tests/touch/tooling/render_gif_video/support.aln"))
+
+  ;; Test source formatter manifest, part 4 (plain repository-relative paths only).
+  (def- xrt-fmt-check-test-files-d () -> (list str)
+    (list
       "tests/game/bench_g4/bridge.aln"
       "tests/game/bench_g4/checkout.aln"
       "tests/game/bench_g4/faults.aln"
@@ -545,7 +549,9 @@
 
   ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
   (def xrt-fmt-check-test-files () -> (list str)
-    (append (xrt-fmt-check-test-files-a) (append (xrt-fmt-check-test-files-b) (xrt-fmt-check-test-files-c))))
+    (append (xrt-fmt-check-test-files-a)
+            (append (xrt-fmt-check-test-files-b)
+                    (append (xrt-fmt-check-test-files-c) (xrt-fmt-check-test-files-d)))))
 
   ;; Use the shared library package dispatcher for selector-based jobs.
   (def- pkg-job ((label str) (selectors (list str))) -> XrtLibJobSpec
