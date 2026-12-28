@@ -2176,7 +2176,7 @@ A target supplies:
 
 ## Appendix B: Thread Context Slots
 
-Slot names and offsets are defined by `xa-air-tc-slot-info` in `src/air/xa_air.aln` and are identical on both targets (x86-64 `gs:` base, AArch64 `x28`). Selected:
+Slot names and offsets are defined by `xa-air-tc-slot-info` in `src/air/xa_air.aln` and are identical on both targets (x86-64 `gs:` base or `r15`, AArch64 `x28`). Selected:
 
 - **`base` / `thread-kind`:** 0 / 8
 - **`nursery-start/end/size`:** 16/24/32
@@ -2209,7 +2209,7 @@ Slot names and offsets are defined by `xa-air-tc-slot-info` in `src/air/xa_air.a
 - **`ffi-cleanup-top`:** 70064
 - **`ffi-tramp-prev`:** 70072
 - **c-str scratch top (raw TC offset):** 70080 (reset on actor exit; scratch arena occupies 70144-72191)
-- **wasm32 arena-save / x86-64 standalone thread registry (raw TC offsets):** 70088 (`arena-save` on wasm32; spawned-thread stack top on x86-64 standalone `--out-obj`), 70096 (`next`), 70104 (`prev`)
+- **wasm32 arena-save / x86-64 standalone thread registry (raw TC offsets):** 70088 (`arena-save` on wasm32, spawned-thread stack top on x86-64 standalone `--out-obj`), 70096 (`next`), 70104 (`prev`)
 - **`arena-epoch` / `arena-epoch-gen`:** 70112 / 70120 (active lazy per-arena epoch and monotonic per-TC generator for arena-born old-gen `!strbuf` writability)
 - **`arena-epochs`:** 72192-72703 (64 saved outer `arena-epoch` qwords restored on nested `with-arena` exit/unwind)
 - **`ext-bytes-owner-id` / `ext-bytes-tab-ptr` / `ext-bytes-tab-cap` / `ext-bytes-live-cnt`:** 73728 / 73736 / 73744 / 73752 (per-thread pinned host-mapping owner ID, private slot-table pointer/capacity, and unreleased slot count; ACR `rt_acr_madvise_pages` starts at 73760)
@@ -2267,5 +2267,12 @@ Slot names and offsets are defined by `xa-air-tc-slot-info` in `src/air/xa_air.a
   only uncaught non-transient cleanup errors latch permanently at `-1` (uncaught transient OOM /
   stack-overflow errors during cleanup keep retryability), ensuring `--lib` init retry never trusts user
   error text).
+
+- **stock Win64 native thread startup (raw TC offsets):** 74000 holds the Win32 thread handle, 74008
+  the Alien entry address, and 74016 its raw argument. These three words occupy bytes 74000-74023
+  in the 131072-byte TC. They are outside the GC root ranges, including the full overflow-argument
+  buffer at 512-8703.
+  Standalone callbacks use the fixed stack limit at 73808, initialized before the actor TC
+  is published to the registry.
 
 `*` = scanned by the GC (extra arguments only up to `extra-argc`). Raw data must never be stored in scanned slots.

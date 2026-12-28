@@ -131,10 +131,9 @@ wave plan. It covers:
     Wave W1/W5).
   - **Android (`aarch64-linux-android`):** Linux `epoll` reactor + `portable` pool cap (`lim=7`);
     device-runner parity deferred to Wave W5.
-  - **Win64 (`x86_64-windows`):** currently COFF `.obj` only, where stock PAL
-    `rt_pal_spawn_thread` returns `-ENOSYS` ([`src/xa_air_rt_pal_win.aln`](../../../src/xa_air_rt_pal_win.aln));
-    stock Win64 thread-pool spawn and native Windows ACR (MS-ABI XMM6-XMM15, TIB stack switch,
-    IOCP) are tracked separately in Wave W5.
+  - **Win64 (`x86_64-windows`):** stock COFF executables run actors on native Windows threads through
+    [the Windows PAL](../../../src/xa_air_rt_pal_win.aln). Stock parallel forms run on the caller.
+    The [Windows guide](../../windows.md) describes coverage for both stock and ACR.
 
 ## 3. Subsystem Edge-Case Matrix and Invariants
 

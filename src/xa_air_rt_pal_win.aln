@@ -953,8 +953,34 @@
       (v (load i64 lo 0) h (load i64 hi 0)) (if (and (!= v 0) (u> h v)) ($x9 (sz (- h v))
       ($x11 (and (u> fp v) (u< fp h)) ($x14 (u>= sz 131072) (+ v 65536)) ($x14 (u>= sz 16384) (+ v (shr sz 1))))))
       (ret -1))))")
-    (routine "rt_pal_spawn_thread" (($x7 entry arg sbase ssz tc counted)) i64 (ret -38))
-    (routine "rt_pal_thread_handle" () i64 (ret (zext i64 (trunc i32 (call-ext-raw "GetCurrentThreadId" 0)))))))
+    ;; Windows owns the native stack. TC+74000, +74008 and +74016 hold the handle, Alien entry and its argument.
+    ;; The trampoline waits for handle publication, initializes the stack guard, and sets TC+70072.
+    ;; Publish the handle last so even a child that exits immediately can hand it to the reaper.
+    (routine "rt_pal_spawn_thread" (($x7 entry arg sbase ssz tc counted)) -> (i64) (attrs noguard no-tc)
+      (if (or (== entry 0) (== tc 0) (< ssz 131072)) (ret -22))
+      ;; A stock DLL's shutdown has no actor-thread drain. Keep its spawn path disabled.
+      (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0) (ret -95))
+      (let ((tp ptr (i64->ptr tc)))
+        (store i64 tp 74000 0) (store i64 tp 74008 entry) (store i64 tp 74016 arg)
+        ;; STACK_SIZE_PARAM_IS_A_RESERVATION leaves stack commitment to the OS guard page.
+        (let ((h i64 (call-ext-raw "CreateThread" 0 0 ssz (sym-addr "rt_win_thread_start") tc 65536 0)))
+          (if (== h 0) (ret (call "rt_pal_neg_errno_raw")))
+          (store-rel i64 tp 74000 h)
+          (ret h))))
+    (routine "rt_pal_thread_handle" () -> (i64) (attrs noguard)
+      (ret (load-acq i64 (i64->ptr (tc-load base)) 74000)))
+    ;; Keep ownership on a poll timeout. Any other wait or close failure violates actor handle ownership.
+    (routine "rt_win_thread_wait_close" (($x7 h ms)) -> (i64) (attrs noguard no-tc)
+      (if (== h 0) (ret 0))
+      (let ((rc i32 (trunc i32 (call-ext-raw "WaitForSingleObject" 0 h ms))))
+        (if (and (== rc (trunc i32 258)) (== ms 0)) (ret 0))
+        (if (and (== rc (trunc i32 0)) (!= (trunc i32 (call-ext-raw "CloseHandle" 0 h)) 0))
+          (ret 1)))
+      (call-void "rt_pal_exit" 1) (ret 0))
+    (routine "rt_pal_thread_tryjoin" ((h i64)) -> (i64) (attrs noguard no-tc)
+      (tailcall "rt_win_thread_wait_close" h 0))
+    (routine "rt_pal_thread_join" ((h i64)) -> () (attrs noguard no-tc)
+      (call "rt_win_thread_wait_close" h 4294967295) (ret))))
 
 ;; Read the actor node secret. No other setting comes from here.
 (def- xa-air-rt-pal-win-cookie ()
@@ -1636,6 +1662,8 @@
           (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16))
           (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 0) (ret -1))
         ($x45 (+ itc 73984) 0 0)
+        ;; Block actor spawn during program initialization as well as after it.
+        (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 2)
         (let ((irc i64 (call "rt_lib_run_init_on_tc" itc)))
           ($x12 irc
             (progn

@@ -884,7 +884,7 @@
   munmap alt_s(- alt_e alt_s)))(if(and(!= rb 0)(> rc 0))(sys-void munmap rb(shl rc 4)))))(call-void
   \"rt_w2p_actor_exit_cleanup\"act is_err))))(impl(static(progn))(linux(call-void\"rt_ffi_cleanup_unwind\"0)
   (call-void\"rt_lib_thr_key_clear\"(tc-load base)))(apple(call-void\"rt_ffi_cleanup_unwind\"0))(android(
-  call-void\"rt_ffi_cleanup_unwind\"0)))($x9(sb($x6 act 64)ssz($x6 act 72)tc(tc-load base)tid(call
+  call-void\"rt_ffi_cleanup_unwind\"0))(windows(call-void\"rt_ffi_cleanup_unwind\"0)))($x9(sb($x6 act 64)ssz($x6 act 72)tc(tc-load base)tid(call
   \"rt_pal_thread_handle\"))(call-void\"rt_w2p_dead_push\"sb ssz tc tid)))")))
 
 ;; Compact Wave 2 actor runtime routines (sub-part 5.1).
@@ -935,12 +935,16 @@
                   (nid (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0) raw (or (shl nid 32) (and lid 4294967295)) p (call "rt_alloc" 16))
                   ($x3 (i64->ptr p) 0 4168 8 raw) (ret (i64->val (or p 5))))))))
         (portable
-          (let ((stk i64 (sys mmap 0 2097152 3 34 -1 0)))
-            ($x11 (or (<= stk 0) (u> stk -4096)) (call-void "rt_w2p_msg_free" amsg) (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil)))
-            ($x11 (< (sys mprotect stk 4096 0) 0) (sys-void munmap stk 2097152) (call-void "rt_w2p_msg_free" amsg) (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil)))
+          ;; Windows reserves and grows the native stack in CreateThread.
+          (let ((stk i64 0))
+            (impl (windows (progn))
+              (portable
+                (set! stk (sys mmap 0 2097152 3 34 -1 0))
+                ($x11 (or (<= stk 0) (u> stk -4096)) (call-void "rt_w2p_msg_free" amsg) (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil)))
+                ($x11 (< (sys mprotect stk 4096 0) 0) (sys-void munmap stk 2097152) (call-void "rt_w2p_msg_free" amsg) (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil)))))
             ($x8
               (semi (call "rt_w2p_semi_sz") nsz (if (u> semi 2097152) 2097152 semi) tc (call "rt_w2p_alloc_thread_tc" lid 1 nsz (+ stk 131072) 0 0 0))
-              ($x11 (== tc 0) (sys-void munmap stk 2097152) (call-void "rt_w2p_msg_free" amsg) (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil)))
+              ($x11 (== tc 0) (impl (windows (progn)) (portable (sys-void munmap stk 2097152))) (call-void "rt_w2p_msg_free" amsg) (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil)))
               (let-mv ((c_fn val) (cap_b i64) (cap_bump i64) (cap_e i64)) (call "rt_w2p_copy_capture" fn tc)
                 ($x11 (< cap_b 0) (call-void "rt_w2p_sbin_release_all_tc" tc 1)
                   (call-void "rt_w1s_fut_weak_release_all" tc 0) (call-void "rt_w2p_fut_drain_dead" tc)
@@ -949,7 +953,7 @@
                       (ns0 (load i64 (i64->ptr tc) 16) rb0 (load i64 (i64->ptr tc) 120) rc0 (load i64 (i64->ptr tc) 136))
                       (if (!= ns0 0) (sys-void munmap ns0 nsz))
                       (if (and (!= rb0 0) (> rc0 0)) (sys-void munmap rb0 (shl rc0 4))))
-                  (sys-void munmap tc 131072) (sys-void munmap stk 2097152)
+                  (sys-void munmap tc 131072) (impl (windows (progn)) (portable (sys-void munmap stk 2097152)))
                   (call-void "rt_w2p_msg_free" amsg)
                   (if (== cap_b -3) (call-void "rt_gc_oom") (call-void "rt_fatal_str" (data "rt_d_w2p_msg_msg_err")))
                   (ret (nil)))
@@ -974,7 +978,7 @@
                         (if (!= ns0 0) (sys-void munmap ns0 nsz))
                         (if (and (!= rb0 0) (> rc0 0)) (sys-void munmap rb0 (shl rc0 4))))
                       (sys-void munmap tc 131072)
-                      (sys-void munmap stk 2097152)
+                      (impl (windows (progn)) (portable (sys-void munmap stk 2097152)))
                       (if (> cap_b 0) (sys-void munmap cap_b (- cap_e cap_b)))
                       (call-void "rt_w2p_msg_free" amsg) (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err"))
                       (ret (nil)))

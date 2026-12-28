@@ -1,0 +1,3 @@
+;;; Stock Win64 C main returns an integer status when the object cannot start actors.
+
+(def main () -> i64 37)

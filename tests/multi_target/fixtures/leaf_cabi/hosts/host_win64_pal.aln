@@ -753,7 +753,7 @@
         (ret32 1)))))
 
 ;; Dispatch API number k with arguments at a and context c.
-(def- api-call ((k i64) (a int) (c int)) -> i64 !ffi
+(def- api-call ((k i64) (a int) (c int)) -> i64 (!io !ffi)
   (cond
     ((fx= k 0) (slot c 24))
     ((fx= k 1) (to-wide c a))
@@ -800,6 +800,7 @@
     ((fx= k 39) (view-w c a))
     ((fx= k 40) (unview-w c (arg a 0)))
     ((fx= k 41) (pipe-w a))
+    ((fx= k 42) (exit-host (arg32 a 0) c))
     (t (find-close c (arg a 0)))))
 
 ;; FFI callback behind every thunk. An error that crossed the callback boundary would only make
@@ -819,7 +820,7 @@
         "QueryPerformanceFrequency" "QueryPerformanceCounter" "Sleep" "WSAPoll"
         "DeleteFileW" "CompareStringOrdinal" "GetFinalPathNameByHandleW"
         "DeviceIoControl" "SetStdHandle" "VirtualQuery" "LockFileEx" "UnlockFileEx" "CreateFileMappingW" "MapViewOfFile" "UnmapViewOfFile"
-        "WaitNamedPipeW"))
+        "WaitNamedPipeW" "ExitProcess"))
 
 ;; ---- Machine-code thunks ----
 
@@ -1786,8 +1787,25 @@
     (print "WIN64_PAL_DIRECT_OK")
     0))
 
-;; Load the program, run its C `main` with an ANSI argv that it must replace, then the direct
-;; checks.
+;; Inspect the loaded image after the guest finishes and before the host exits.
+(def- check-main ((c int)) -> i64 (!io !ffi)
+  (let* ((ctx (ffi-state-get)) (img (nth 0 ctx)) (extra (nth 3 ctx))
+         (argc (ffi-read-i64 (w/coff-find-any img "rt_cli_argc") 0))
+         (argv (ffi-read-ptr (w/coff-find-any img "rt_cli_argv") 0)))
+    (w/w64-chk-eq (ffi-read-ptr argv (fx* 8 argc)) 0 "argv ends with NULL")
+    (w/w64-chk-eq (slot c 0) 0 "program closes its files")
+    (w/w64-chk-eq (slot c 112) 0 "program closes its searches")
+    (if (member extra (list "" "check" "alloc" "utf8"))
+      0
+      (run-pal (list img (+ (nth 1 ctx) 24576) (nth 2 ctx) c) c extra (nth 4 ctx)))))
+
+;; Emulate ExitProcess with post-main checks on successful guest exits.
+(def- exit-host ((status i64) (c int)) -> i64 (!io !ffi)
+  (if (fx= status 0) (check-main c) nil)
+  (c-exit status)
+  0)
+
+;; Load the program and run its C `main` with an ANSI argv that it must replace.
 (def main () -> i64 (!io !fs-ro !ffi !try)
   (let* ((av (sys-argv))
          (cwd (nth 3 av))
@@ -1813,13 +1831,7 @@
     (if (equal extra "badfree")
       (w/w64-call4 (+ code (fx* 17 512)) ansi 0 32768 0)
       0)
-    (let* ((img (w/coff-load (nth 1 av)))
-           (_r (w/w64-chk-eq (w/w64-call2 (w/coff-find img "main") 2 ansi) 0 "exit code"))
-           (argc (ffi-read-i64 (w/coff-find-any img "rt_cli_argc") 0))
-           (argv (ffi-read-ptr (w/coff-find-any img "rt_cli_argv") 0)))
-      (w/w64-chk-eq (ffi-read-ptr argv (fx* 8 argc)) 0 "argv ends with NULL")
-      (w/w64-chk-eq (slot c 0) 0 "program closes its files")
-      (w/w64-chk-eq (slot c 112) 0 "program closes its searches")
-      (if (member extra (list "" "check" "alloc" "utf8"))
-        0
-        (run-pal (list img (+ code 24576) tc c) c extra cwd)))))
+    (let ((img (w/coff-load (nth 1 av))))
+      (ffi-state-set (list img code tc extra cwd))
+      (w/w64-chk-eq (w/w64-call2 (w/coff-find img "main") 2 ansi) 0 "exit code")
+      (check-main c))))

@@ -1,0 +1,61 @@
+;;; Standalone Win64 callback stack selection while main catches errors.
+
+(extern-c start-foreign "start_foreign" ((f (c-fn ((x i64)) -> i64))) -> i32)
+(extern-c join-foreign "join_foreign" () -> i32)
+(extern-c call-actor-export "call_actor_export" () -> i64)
+(extern-c release-actor-stack "release_actor_stack" () -> i32)
+(extern-c check-actor-stack "check_actor_stack" () -> i32)
+
+;; A foreign callback must receive the refusal value even though a valid call returns 8.
+(def- next-number ((x i64)) -> i64
+  (fx+ x 1))
+
+(export-c "foreign_probe_export" next-number ((x i64)) -> i64 :on-error -77)
+
+;; The callback must send to the calling actor's mailbox, which identifies the selected TC.
+(def- callback-to-self () -> i64 !actors
+  (send (self) 'callback-arrived)
+  41)
+
+(export-c "actor_probe_export" callback-to-self () -> i64 :on-error -78)
+
+;; Both the value and the destination mailbox must match.
+(def- actor-calls ((remaining i64)) -> bool (!actors !ffi)
+  (cond
+    ((fx= remaining 0) t)
+    ((and (fx= (call-actor-export) 41)
+          (equal (recv-timeout 1000) (cons 'ok 'callback-arrived)))
+     (actor-calls (fx- remaining 1)))
+    (t (error "export callback used the wrong actor context"))))
+
+;; Wait for one caught error on main before the first native callback.
+(def- actor-probe ((parent pid)) -> bool (!actors !ffi)
+  (if (fx= (check-actor-stack) 1) nil (error "actor stack is not below main"))
+  (send parent 'ready)
+  (if (equal (recv-timeout 5000) (cons 'ok 'go)) nil (error "missing actor release"))
+  (actor-calls 2000)
+  (send parent 'actor-ok))
+
+;; Repeated errors exercise callback lookup during the main thread's catch transitions.
+(def- main-errors ((remaining i64)) -> bool !try
+  (cond
+    ((fx= remaining 0) t)
+    ((equal (xa-try (lambda () (error "main probe"))) (vec 'err "main probe"))
+     (main-errors (fx- remaining 1)))
+    (t (error "main catch changed during a callback"))))
+
+;; Check a foreign stack below main while testing main and actor recovery.
+(def main () -> i64 (!actors !ffi !io !try)
+  (if (fx= (start-foreign (ffi-callback next-number ((x i64)) -> i64)) 1)
+    nil (error "foreign stack is not below main or the entry was accepted"))
+  (if (fx= (release-actor-stack) 1) nil (error "could not release the actor stack reservation"))
+  (let ((p (spawn actor-probe (list (self)))))
+    (if (equal (recv-timeout 5000) (cons 'ok 'ready)) nil (error "actor did not start"))
+    (main-errors 1)
+    (send p 'go)
+    (main-errors 100000)
+    (if (equal (recv-timeout 5000) (cons 'ok 'actor-ok)) nil (error "actor callback did not complete")))
+  (print "main error and actor callback ok")
+  (if (fx= (join-foreign) 1) nil (error "foreign callback entered a runtime context"))
+  (print "foreign thread below main refused")
+  0)

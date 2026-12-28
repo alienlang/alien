@@ -756,8 +756,20 @@
            (tail (if (null hs) nil (cons (list 0 dl) (xa-be-x64-esc-edges (reverse hs) (list '(75)))))))
       (xa-rev-prepend (car r) (xa-rev-prepend (cdr r) tail)))))
 
-;; Emit x86-64 standalone C main wrapper for target descriptor td (SysV, Android-x64 tc-r15, Win64).
+;; Bypass the CRT only for stock executables that can start a native actor thread.
+(def- xa-be-x64-win-main-exit-ir (process-exit-p)
+  (if process-exit-p
+    '((1 7 0) (9 "rt_pal_exit") (0 ".Lx64_cmain_fail") (4 7 1) (9 "rt_pal_exit") (7 ".Lx64_cmain_fail"))
+    (let ((epi (xa-append-fast (reverse (xa-be-x64-win64-restore-xmms 6 nil))
+                 '((11 4 216) (19 15) (19 14) (19 13) (19 12) (19 6) (19 7) (19 5) (19 3) (21)))))
+      (xa-append-fast epi (cons '(0 ".Lx64_cmain_fail") (cons '(4 0 1) epi))))))
+
+;; Retain the returning entry wrapper for callers that manage standalone exit themselves.
 (def xa-be-x64-emit-x64-c-main-td (entry-fn-lbl td nursery-bytes)
+  (xa-be-x64-emit-x64-c-main-td-opts entry-fn-lbl td nursery-bytes nil))
+
+;; Emit x86-64 standalone C main wrapper for target descriptor td (SysV, Android-x64 tc-r15, Win64).
+(def xa-be-x64-emit-x64-c-main-td-opts (entry-fn-lbl td nursery-bytes process-exit-p)
   (let* ((win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
          (tc-r15-p (and (not (null td)) (xa-tgt-tc-r15-p td))))
     (cond
@@ -794,15 +806,9 @@
               (a1 (if (and (stringp entry-fn-lbl) (fx> (len entry-fn-lbl) 0))
                     (xa-append-fast a0 (list '(9 "rt_freeze_const_globals") (list 9 entry-fn-lbl)))
                     (xa-append-fast a0 (list '(163 0 0)))))
-              (epi-ok (reverse (xa-be-x64-win64-restore-xmms 6 nil)))
-              (epi-fl (reverse (xa-be-x64-win64-restore-xmms 6 nil)))
               (a2 (xa-append-fast
                     '((1 11 0) (31 11 7) (10 11 0) (5 "ne" ".Lx64_cmain_zret") (36 0 3) (7 ".Lx64_cmain_ret") (0 ".Lx64_cmain_zret") (163 0 0) (0 ".Lx64_cmain_ret") (11 4 16))
-                    (xa-append-fast epi-ok
-                      (xa-append-fast
-                        '((11 4 216) (19 15) (19 14) (19 13) (19 12) (19 6) (19 7) (19 5) (19 3) (21) (0 ".Lx64_cmain_fail") (4 0 1))
-                        (xa-append-fast epi-fl
-                          '((11 4 216) (19 15) (19 14) (19 13) (19 12) (19 6) (19 7) (19 5) (19 3) (21))))))))
+                    (xa-be-x64-win-main-exit-ir process-exit-p))))
          (xa-append-fast a1 a2)))
       (tc-r15-p
        (let* ((a0 (list

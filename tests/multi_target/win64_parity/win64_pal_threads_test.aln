@@ -1,0 +1,356 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Build the stock Win64 actor fixture and run it three times per optimization level.
+;;; WIN64_LINK may name a linker wrapper taking <obj> <exe>. Otherwise use LLD_LINK and MinGW import libraries.
+;;; The DLL fixture always uses LLD_LINK and Win64 import libraries.
+;;; The callback stack cases also use ALIEN_WIN64_CC or a MinGW compiler on PATH.
+;;; Set WINE (and optionally WINESERVER) to select a Wine release. --no-skip requires all tools.
+
+(import audio_rt.x64_obj_coff_dec :as cd)
+(import result :as res)
+(import sh)
+(import str :as s)
+(import mt_test_helpers :only (first-exe mingw-import-libs wine-run))
+
+;; Resolve LLD and the import libraries for direct EXE and DLL linking.
+(def- link-tools () -> (pair str (list str)) (!fs-ro !exec)
+  (let* ((lld (first-exe (list (sh/getenv-or "LLD_LINK" "") "lld-link")))
+         (configured (s/split-ws (sh/getenv-or "WIN64_IMPORT_LIBS" "")))
+         (libs (or configured (mingw-import-libs (first-exe (list "x86_64-w64-mingw32-gcc"))
+                                (list "kernel32" "ws2_32" "bcrypt") nil))))
+    (cons lld libs)))
+
+;; Fail on tool failure before running any dependent step.
+(def- checked ((args (list str))) -> bool !exec
+  (let ((r (sh/exec-timeout 90 nil args "")))
+    (if (fx= (at r 0) 0) t
+      (error (cat "command failed: " (str args) "\n" (at r 1) (at r 2))))))
+
+;; Read a COFF object using the independent decoder.
+(def- read-object ((path str)) -> cd/CoffDecObj !fs-ro
+  (match (cd/decode-x64-coff (read-file path))
+    ((res/Ok obj) obj)
+    ((res/Err why) (error (cat path ": " why)))))
+
+;; Fail the fixture on a missing emitted contract.
+(def- require ((ok bool) (what str)) -> bool
+  (or ok (error what)))
+
+;; Find the exact COFF symbol, including undefined import symbols.
+(def- symbol ((syms (list cd/CoffDecSym)) (name str)) -> (? cd/CoffDecSym)
+  (cond
+    ((null syms) nil)
+    ((equal (cd/coffdecsym-name (car syms)) name) (car syms))
+    (t (symbol (cdr syms) name))))
+
+;; Find the first .text symbol after start, independent of symbol table order.
+(def- text-end ((syms (list cd/CoffDecSym)) (start i64) (end i64)) -> i64
+  (if (null syms) end
+    (let* ((sym (car syms))
+           (off (cd/coffdecsym-val sym)))
+      (text-end (cdr syms) start
+        (if (and (equal (cd/coffdecsym-sec-name sym) ".text") (fx> off start) (fx< off end))
+          off end)))))
+
+;; Bound the inspected bytes to one .text symbol.
+(def- text-range ((o cd/CoffDecObj) (name str)) -> (pair i64 i64)
+  (let* ((syms (cd/coffdecobj-syms o))
+         (sym (symbol syms name)))
+    (if (and sym (equal (cd/coffdecsym-sec-name sym) ".text"))
+      (let ((start (cd/coffdecsym-val sym)) (size (len (cd/coffdecobj-text o))))
+        (require (fx< start size) (cat "out-of-range COFF symbol " name))
+        (cons start (text-end syms start size)))
+      (error (cat "missing .text symbol " name)))))
+
+;; Materialize a short instruction pattern without relying on disassembler formatting.
+(def- code ((bs (list i64))) -> str
+  (if (null bs) "" (cat (bytes-byte (car bs)) (code (cdr bs)))))
+
+;; Find a REL32 reference to the symbol or to its section plus its offset.
+(def- has-reference ((rels (list cd/CoffDecRel)) (span (pair i64 i64)) (sym (? cd/CoffDecSym))) -> bool
+  (if (or (null rels) (null sym)) nil
+    (let* ((rel (car rels))
+           (off (cd/coffdecrel-vaddr rel))
+           (name (cd/coffdecrel-sym-name rel)))
+      (or (and (fx>= off (car span)) (fx< off (cdr span)) (fx= (cd/coffdecrel-rtype rel) 4)
+               (or (equal name (cd/coffdecsym-name sym))
+                   (and (fx> (cd/coffdecsym-sec-num sym) 0)
+                        (equal name (cd/coffdecsym-sec-name sym))
+                        (fx= (fx+ (cd/coffdecrel-sym-val rel) (cd/coffdecrel-in-disp rel))
+                             (cd/coffdecsym-val sym)))))
+          (has-reference (cdr rels) span sym)))))
+
+;; Find the first registry reference inside the trampoline before it enters Alien.
+(def- registry-start ((rels (list cd/CoffDecRel)) (start i64) (end i64) (lock (? cd/CoffDecSym)) (head (? cd/CoffDecSym))) -> i64
+  (if (null rels) end
+    (let* ((rel (car rels))
+           (off (cd/coffdecrel-vaddr rel))
+           (here (cons off (fx+ off 1))))
+      (registry-start (cdr rels) start
+        (if (and (fx>= off start) (fx< off end)
+                 (or (has-reference (list rel) here lock) (has-reference (list rel) here head)))
+          off end)
+        lock head))))
+
+;; Resolve a direct intra-section call or jump with its signed RIP-relative displacement.
+(def- branches-to ((text str) (pos i64) (end i64) (target i64)) -> bool
+  (if (fx> (fx+ pos 5) end) nil
+    (or (and (or (fx= (byte text pos) 232) (fx= (byte text pos) 233))
+             (equal (bytes-u32-at text (fx+ pos 1)) (fxand (fx- target (fx+ pos 5)) 4294967295)))
+        (branches-to text (fx+ pos 1) end target))))
+
+;; Check the actor start record and both registry operations on either side of Alien entry.
+(def- check-thread-entry ((o cd/CoffDecObj)) -> bool
+  (let* ((text (cd/coffdecobj-text o))
+         (syms (cd/coffdecobj-syms o))
+         (rels (cd/coffdecobj-text-rels o))
+         (span (text-range o "rt_win_thread_start"))
+         (entry (sub text (car span) (cdr span)))
+         ;; mov arg,[r15+74016]; mov fn,[r15+74008]; call fn
+         (enter (string-find entry (code '(73 139 191 32 33 1 0 73 139 135 24 33 1 0 255 208)) 0))
+         (call-at (fx+ (car span) (fx+ enter 14)))
+         (before (cons (car span) call-at))
+         (after (cons (fx+ call-at 2) (cdr span)))
+         (lookup (text-range o "rt_lib_enter"))
+         (lookup-code (sub text (car lookup) (cdr lookup)))
+         (spawn (text-range o "rt_pal_spawn_thread"))
+         (publish (sub text (car spawn) (cdr spawn)))
+         (lock (symbol syms "rt_sa_thr_lock"))
+         (head (symbol syms "rt_sa_thr_head"))
+         (create (symbol syms "CreateThread")))
+    (require (and (fx>= enter 0) create (has-reference rels spawn create)
+                  (has-reference rels spawn (symbol syms "rt_win_thread_start"))
+                  ;; Initialize handle, entry and argument before CreateThread, then publish the handle.
+                  (s/contains publish (code '(73 199 128 16 33 1 0 0 0 0 0 73 137 184 24 33 1 0 73 137 176 32 33 1 0)))
+                  (s/contains publish (code '(73 137 131 16 33 1 0)))
+                  ;; Wait for the handle at TC+74000 before reading entry and argument.
+                  (s/contains (sub entry 0 enter) (code '(73 139 135 16 33 1 0))))
+             "Win64 PAL must use CreateThread and TC+74000/74008/74016")
+    (require (and lock head
+                  (has-reference rels before lock) (has-reference rels before head)
+                  (has-reference rels after lock) (has-reference rels after head)
+                  (has-reference rels lookup lock) (has-reference rels lookup head))
+             "Win64 PAL must link and unlink the actor in the callback registry")
+    (let* ((first-ref (registry-start rels (car span) call-at lock head))
+           (before-link (sub text (car span) first-ref)))
+      (require (s/contains before-link (code '(73 199 135 184 17 1 0 1 0 0 0)))
+               "Win64 PAL must set TC+70072 before touching the callback registry")
+      (require (and (s/contains before-link (code '(72 137 131 80 32 1 0)))
+                    (s/contains lookup-code (code '(72 139 136 80 32 1 0))))
+               "Win64 PAL must publish the fixed TC+73808 bound before touching the callback registry"))))
+
+;; Check the entry's process exit path. Fatal runtime paths also import ExitProcess.
+(def- check-main ((o cd/CoffDecObj) (actors bool)) -> bool
+  (let* ((span (text-range o "main"))
+         (text (cd/coffdecobj-text o))
+         (rels (cd/coffdecobj-text-rels o))
+         (syms (cd/coffdecobj-syms o))
+         (exit (symbol syms "ExitProcess"))
+         (pal (text-range o "rt_pal_exit"))
+         (exits (branches-to text (car span) (cdr span) (car pal))))
+    (if actors
+      (require (and exits exit (has-reference rels pal exit)) "Win64 actor main must call ExitProcess via the PAL")
+      (require (and (not exits) (not (and exit (has-reference rels span exit)))
+                    (not (symbol syms "rt_win_thread_start"))
+                    ;; Final nonvolatile restores and ret in the C main epilogue.
+                    (s/contains (sub text (car span) (cdr span)) (code '(94 95 93 91 195))))
+               "Win64 non-actor main must return to its caller"))))
+
+;; Decode and verify all object checks even when Wine is absent.
+(def- check-objects ((dir str) (opt str)) -> bool (!io !fs-ro)
+  (let* ((actor (read-object (cat dir "/pal.obj")))
+         (plain (read-object (cat dir "/pal-return.obj")))
+         (serial (read-object (cat dir "/pal-serial.obj"))))
+    (check-thread-entry actor)
+    (print (cat "[PASS] Win64 PAL " opt " object registry, TC+70072 = 1 and TC+74000/74008/74016"))
+    (check-main actor t)
+    (check-main plain nil)
+    (check-main serial nil)
+    (print (cat "[PASS] Win64 PAL " opt " object actor ExitProcess and non-actor main return"))
+    t))
+
+;; Run a fresh process each time and require the whole success transcript.
+(def- repeat-run ((dir str) (wine str) (exe str) (opt str) (n i64)) -> bool (!io !fs-ro !exec)
+  (if (fx> n 3) t
+    (let* ((r (wine-run wine dir exe))
+           (label (cat "Win64 PAL " opt " run " (str n))))
+      (if (and (fx= (at r 0) 42) (equal (at r 1) "Win64 PAL threads passed\n"))
+        (progn (print (cat "[PASS] " label)) (repeat-run dir wine exe opt (fx+ n 1)))
+        (error (cat label ", rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))))))
+
+;; Compile the standalone and DLL fixtures even on hosts that cannot run Windows programs.
+(def- compile-fixtures ((dir str) (opt str)) -> bool (!io !exec)
+  (let ((root "tests/multi_target/fixtures/win64_pal_thread/"))
+    (checked (list "build/alien" "--target" "win64" opt "--gc-size" "65536" "--file"
+               (cat root "actors.aln") "--out-obj" (cat dir "/pal.obj")))
+    (checked (list "build/alien" "--target" "win64" opt "--lib" "--file"
+               (cat root "init.aln") "--out-obj" (cat dir "/pal-init.obj")))
+    (checked (list "build/alien" "--target" "win64" opt "--file"
+               (cat root "returning.aln") "--out-obj" (cat dir "/pal-return.obj")))
+    (checked (list "build/alien" "--target" "win64" opt "--file"
+               (cat root "serial.aln") "--out-obj" (cat dir "/pal-serial.obj")))
+    (checked (list "build/alien" "--target" "win64" opt "--gc-size" "65536" "--file"
+               (cat root "callback_bounds.aln") "--out-obj" (cat dir "/callback-bounds.obj")))
+    (print (cat "[PASS] Win64 PAL " opt " EXE and DLL fixtures compile"))
+    t))
+
+;; Link a stock executable with either the configured wrapper or the direct linker.
+(def- link-exe ((dir str) (name str) (wrapper str) (lld (list str)) (libs (list str))) -> bool !exec
+  (let ((obj (cat dir "/" name ".obj")) (exe (cat dir "/" name ".exe")))
+    (checked (if (equal wrapper "")
+               (append lld (append (list "/subsystem:console" "/entry:main" (cat "/out:" exe) obj) libs))
+               (list wrapper obj exe)))))
+
+;; A native harness starts a foreign thread before Alien main and reserves room for a lower actor stack.
+(def- callback-host () -> str
+  (cat
+    "#include <windows.h>\n"
+    "\n"
+    "typedef long long (*callback_t)(long long);\n"
+    "extern long long foreign_probe_export(long long);\n"
+    "extern long long actor_probe_export(void);\n"
+    "extern int main(int, char **);\n"
+    "\n"
+    "static HANDLE foreign_thread, start, ready, stop;\n"
+    "static ULONG_PTR main_low;\n"
+    "static void *actor_stack;\n"
+    "static callback_t callback;\n"
+    "\n"
+    "static int below_main(void) {\n"
+    "    ULONG_PTR low, high;\n"
+    "    GetCurrentThreadStackLimits(&low, &high);\n"
+    "    return low != 0 && low < high && high <= main_low;\n"
+    "}\n"
+    "\n"
+    "long long call_actor_export(void) { return actor_probe_export(); }\n"
+    "int check_actor_stack(void) { return below_main(); }\n"
+    "int release_actor_stack(void) { return VirtualFree(actor_stack, 0, MEM_RELEASE); }\n"
+    "\n"
+    "static DWORD WINAPI foreign(void *unused) {\n"
+    "    if (WaitForSingleObject(start, 5000) != WAIT_OBJECT_0 || !below_main()) return 1;\n"
+    "    if (foreign_probe_export(7) != -77 || callback(7) != 0) return 2;\n"
+    "    if (!SetEvent(ready)) return 3;\n"
+    "    for (;;) {\n"
+    "        DWORD state = WaitForSingleObject(stop, 0);\n"
+    "        if (state == WAIT_OBJECT_0) return 0;\n"
+    "        if (state != WAIT_TIMEOUT || foreign_probe_export(7) != -77 || callback(7) != 0) return 4;\n"
+    "        SwitchToThread();\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "int start_foreign(callback_t fn) {\n"
+    "    ULONG_PTR high;\n"
+    "    GetCurrentThreadStackLimits(&main_low, &high);\n"
+    "    if (main_low == 0 || main_low >= high) return 0;\n"
+    "    callback = fn;\n"
+    "    if (!SetEvent(start)) return 0;\n"
+    "    HANDLE either[] = { ready, foreign_thread };\n"
+    "    return WaitForMultipleObjects(2, either, FALSE, 5000) == WAIT_OBJECT_0;\n"
+    "}\n"
+    "\n"
+    "int join_foreign(void) {\n"
+    "    DWORD rc;\n"
+    "    int ok = SetEvent(stop) && WaitForSingleObject(foreign_thread, 5000) == WAIT_OBJECT_0\n"
+    "        && GetExitCodeThread(foreign_thread, &rc) && rc == 0;\n"
+    "    CloseHandle(foreign_thread);\n"
+    "    CloseHandle(start);\n"
+    "    CloseHandle(ready);\n"
+    "    CloseHandle(stop);\n"
+    "    return ok;\n"
+    "}\n"
+    "\n"
+    "static DWORD WINAPI run_main(void *unused) {\n"
+    "    return (DWORD)main(0, NULL);\n"
+    "}\n"
+    "\n"
+    "void callback_probe_start(void) {\n"
+    "    start = CreateEventW(NULL, TRUE, FALSE, NULL);\n"
+    "    ready = CreateEventW(NULL, TRUE, FALSE, NULL);\n"
+    "    stop = CreateEventW(NULL, TRUE, FALSE, NULL);\n"
+    "    if (!start || !ready || !stop) ExitProcess(90);\n"
+    "    foreign_thread = CreateThread(NULL, 0, foreign, NULL, 0, NULL);\n"
+    "    if (!foreign_thread) ExitProcess(91);\n"
+    "    /* Keep room for a lower actor stack while Windows allocates the Alien main stack. */\n"
+    "    actor_stack = VirtualAlloc(NULL, 8 * 1024 * 1024, MEM_RESERVE, PAGE_NOACCESS);\n"
+    "    if (!actor_stack) ExitProcess(92);\n"
+    "    HANDLE runtime = CreateThread(NULL, 0, run_main, NULL, 0, NULL);\n"
+    "    if (!runtime || WaitForSingleObject(runtime, 30000) != WAIT_OBJECT_0) ExitProcess(93);\n"
+    "    DWORD rc = 94;\n"
+    "    GetExitCodeThread(runtime, &rc);\n"
+    "    CloseHandle(runtime);\n"
+    "    ExitProcess(rc);\n"
+    "}\n"))
+
+;; Run the two stack-selection cases on real OS threads at this optimization level.
+(def- check-callback-bounds ((dir str) (wine str) (lld (list str)) (libs (list str))
+                            (cc str) (opt str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((src (cat dir "/callback-host.c")) (host (cat dir "/callback-host.obj"))
+        (obj (cat dir "/callback-bounds.obj")) (exe (cat dir "/callback-bounds.exe")))
+    (write-file src (callback-host))
+    (checked (list cc "-O2" "-c" src "-o" host))
+    (checked (append lld (append (list "/subsystem:console" "/entry:callback_probe_start"
+                                    (cat "/out:" exe) obj host) libs)))
+    (let ((r (wine-run wine dir exe)))
+      (require (and (fx= (at r 0) 0)
+                    (equal (at r 1) "main error and actor callback ok\nforeign thread below main refused\n"))
+               (cat "callback stack bounds, rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
+      (print (cat "[PASS] Win64 PAL " opt " main error and actor callback"))
+      (print (cat "[PASS] Win64 PAL " opt " foreign thread below main refused"))
+      t)))
+
+;; Link and run the native actor and returning-main checks at the requested optimization level.
+(def- check-live ((dir str) (wine str) (wrapper str) (link (pair str (list str))) (opt str)) -> bool (!io !fs-ro !exec)
+  (let ((lld (list (car link) "-flavor" "link" "/nologo" "/nodefaultlib")))
+    (checked (append lld (append (list "/dll" "/noentry" (cat "/out:" dir "/pal-init.dll")
+                                        (cat dir "/pal-init.obj")) (cdr link))))
+    (link-exe dir "pal" wrapper lld (cdr link))
+    (link-exe dir "pal-return" wrapper lld (cdr link))
+    (link-exe dir "pal-serial" wrapper lld (cdr link))
+    (repeat-run dir wine (cat dir "/pal.exe") opt 1)
+    (let ((r (wine-run wine dir (cat dir "/pal-serial.exe"))))
+      (require (and (fx= (at r 0) 38) (equal (at r 1) ""))
+               (cat "serial main exit, rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
+      (print (cat "[PASS] Win64 PAL " opt " pmap/future/node-listen main returns 38")))
+    (let ((r (wine-run wine dir (cat dir "/pal-return.exe"))))
+      (require (and (fx= (at r 0) 37) (equal (at r 1) ""))
+               (cat "non-actor main exit, rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
+      (print (cat "[PASS] Win64 PAL " opt " non-actor main returns 37"))
+      t)))
+
+;; Compile both builds before reporting unavailable live tools.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (strict (or (equal args (list "--no-skip")) (equal (sh/getenv "ALIEN_REQUIRE_WINE") "1")
+                     (and (equal (sh/getenv "ALIEN_NO_SKIP") "1")
+                          (not (equal (sh/getenv "CI") "true")))))
+         (wine (first-exe (list (sh/getenv-or "WINE" "") "wine")))
+         (configured (sh/getenv-or "WIN64_LINK" ""))
+         (wrapper (first-exe (list configured)))
+         (link (link-tools))
+         (cc (first-exe (list (sh/getenv-or "ALIEN_WIN64_CC" "") "x86_64-w64-mingw32-clang"
+                          "x86_64-w64-mingw32-gcc"))))
+    (if (not (or (null args) (equal args (list "--no-skip"))))
+      (error "usage: win64_pal_threads_test.aln [--no-skip]") nil)
+    (sh/with-temp-dir "alien-win64-pal"
+      (lambda ((dir str)) -> i64
+        (let ((o1 (cat dir "/O1")) (o2 (cat dir "/O2")))
+          (checked (list "mkdir" "--" o1 o2))
+          (compile-fixtures o1 "-O1")
+          (compile-fixtures o2 "-O2")
+          (check-objects o1 "-O1")
+          (check-objects o2 "-O2")
+          (if (or (equal wine "") (equal (car link) "") (null (cdr link))
+                  (and (not (equal configured "")) (equal wrapper "")))
+            (progn
+              (print (cat (if strict "[FAIL] " "[SKIP] ") "Win64 PAL live test requires Wine, LLD and Win64 import libraries"))
+              (if strict 1 0))
+            (progn
+              (check-live o1 wine wrapper link "-O1")
+              (check-live o2 wine wrapper link "-O2")
+              (if (equal cc "")
+                (progn
+                  (print (cat (if strict "[FAIL] " "[SKIP] ") "Win64 callback bounds require a Win64 C compiler"))
+                  (if strict 1 0))
+                (let ((lld (list (car link) "-flavor" "link" "/nologo" "/nodefaultlib")))
+                  (check-callback-bounds o1 wine lld (cdr link) cc "-O1")
+                  (check-callback-bounds o2 wine lld (cdr link) cc "-O2")
+                  0)))))))))

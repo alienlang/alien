@@ -54,8 +54,8 @@ Alien supports **16 canonical targets**: 12 hosted native/WebAssembly/AlienOS ta
   - **Accepted Aliases:** `x86_64-pc-windows-msvc`, `x86-64-windows`, `win64`
   - **Object Format:** `COFF64`
   - **Symbol Prefix:** *(none)*
-  - **Default Mode & Target Restrictions:** `.obj` for host linking with the Win64 ABI (supports `-g` DWARF 4 debug sections and compact 8B/cell lazy static-quote DAG unpacking into zero-on-disk `.bss`); no `--out-elf`, and stock actor threads don't run, so actors and sockets need `--acr` ([Windows guide](windows.md))
-  - **Concurrency:** Stock builds are sequential for now. `pmap`, `pmap-vec`, `pfold`, `par-let` and `future` give the usual values and errors, but the caller runs every branch itself, and a `future` runs when it is first forced. Nested forces therefore use the caller's stack: a chain of 1,000 futures that each force the next is fine, one of 100,000 raises `Stack overflow`. Stock actors (`spawn`) are not available and raise `Thread spawn/pool error`
+  - **Default Mode & Target Restrictions:** `.obj` for host linking with the Win64 ABI (supports `-g` DWARF 4 debug sections and compact 8B/cell lazy static-quote DAG unpacking into zero-on-disk `.bss`). Stock executables support native actor threads. Use `--acr` for actor links and `acr_net` sockets. `--out-elf` is unavailable. See the [Windows guide](windows.md).
+  - **Concurrency:** Stock executables run actors on native Windows threads. Stock DLLs reject actor spawn. `pmap`, `pmap-vec`, `pfold`, `par-let` and `future` give the usual values and errors, but the caller runs every branch itself, and a `future` runs when it is first forced. Nested forces therefore use the caller's stack: a chain of 1,000 futures that each force the next is fine, one of 100,000 raises `Stack overflow`.
 - **`wasm32-unknown-unknown`:**
   - **Accepted Aliases:** `wasm32`, `wasm32-web`
   - **Object Format:** `WebAssembly`

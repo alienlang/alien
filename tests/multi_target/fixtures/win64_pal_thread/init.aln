@@ -1,0 +1,6 @@
+;;; A stock Windows DLL must reject actor spawn during library initialization.
+
+;; If started, the actor would outlive failed initialization or shutdown.
+(def- parked () -> any !actors (recv))
+
+(spawn parked nil)

@@ -1052,9 +1052,7 @@
          (end (string-find body ">:\n" 0)))
     (if (fx> end 0) (sub body 0 end) body)))
 
-;; Win64 PAL thread routines (mt2 r15 #8): rt_pal_thread_handle reads GetCurrentThreadId itself, rt_pal_spawn_thread
-;; is the explicit fail-closed -ENOSYS override (no raw clone stub, no CreateThread of an Alien entry), and
-;; rt_lib_thread_detach refuses runtime-owned threads (TC+70072) as well as active export-c frames (TC+70040).
+;; Audit the native thread bridge, join operations and library detach guards in the emitted COFF.
 (def w4-test-win64-pal-threads ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
   (let* ((act-src (cat dir "/win_act.aln"))
          (act-obj (cat dir "/win_act.obj"))
@@ -1072,16 +1070,19 @@
       (let* ((dis (nth 1 (exec-argv (list od-bin "-d" "--no-show-raw-insn" "-r" act-obj))))
              (th (w4-fn-text dis "rt_pal_thread_handle"))
              (sp (w4-fn-text dis "rt_pal_spawn_thread"))
+             (entry (w4-fn-text dis "rt_win_thread_start"))
+             (join (w4-fn-text dis "rt_win_thread_wait_close"))
              (dt (w4-fn-text (nth 1 (exec-argv (list od-bin "-d" "--no-show-raw-insn" lib-obj)))
                    "rt_lib_thread_detach"))
              (sf (w4-fn-text dis "rt_pal_sys_futex"))
              (fw (w4-fn-text dis "rt_pal_futex_wait"))
-             (st2 (tally3-check st1 "win64 PAL: rt_pal_thread_handle calls GetCurrentThreadId and zero-extends the DWORD"
-                    (and (has-substr-p th "GetCurrentThreadId") (has-substr-p th "movl\t%eax, %eax")
-                         (not (has-substr-p th "rt_pal_tid")))))
-             (st3 (tally3-check st2 "win64 PAL: rt_pal_spawn_thread fails closed with -ENOSYS (-38), never rt_clone_thread/CreateThread"
-                    (and (has-substr-p sp "$-0x26") (not (has-substr-p sp "rt_clone_thread"))
-                         (not (has-substr-p sp "CreateThread")))))
+             (st2 (tally3-check st1 "win64 PAL: the actor reaper uses the HANDLE published in its TC"
+                    (and (or (has-substr-p th "0x12110(") (has-substr-p th "74000("))
+                         (not (has-substr-p th "GetCurrentThreadId"))
+                         (has-substr-p join "WaitForSingleObject") (has-substr-p join "CloseHandle"))))
+             (st3 (tally3-check st2 "win64 PAL: CreateThread targets the Win64 bridge, which sets the native stack limit"
+                    (and (has-substr-p sp "CreateThread") (has-substr-p entry "GetCurrentThreadStackLimits")
+                         (not (has-substr-p sp "rt_clone_thread")))))
              (st4 (tally3-check st3 "win64 PAL: rt_lib_thread_detach refuses TC+70040 export-c frames and TC+70072 runtime-owned threads"
                     (and (has-substr-p dt "0x11198(") (has-substr-p dt "0x111b8("))))
              (st5 (tally3-check st4 "win64 PAL: rt_pal_sys_futex clamps sec > 9223372036 (0x225c17d04) to INT64_MAX before * 1e9"
@@ -1328,7 +1329,7 @@
     ((or (null rs) (null (cdr rs))) n)
     (t (w4-wpath-scratch (cdr rs) (if (equal (nth 1 (nth 1 rs)) "rt_win_wpath") nil (w4-wpath-bufs (list (nth 1 rs)) nil)) n))))
 
-;; Stock Win64 has no thread start, so the pool keeps zero workers and callers run every branch. Values, errors
+;; Stock Win64 parallel forms use zero pool workers, so callers run every branch. Values, errors
 ;; and early returns must equal those of the same program on multicore Linux. exe is the emulated Win32 host.
 (def w4-test-win64-par ((st (list i64)) (dir str) (exe str)) -> (list i64) (!io !fs !exec)
   (let* ((src "tests/multi_target/fixtures/leaf_cabi/pc_win64_par.aln") (elf (cat dir "/par_linux"))

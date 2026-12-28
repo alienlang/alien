@@ -618,10 +618,12 @@
   fd 0)(sys-void close fd))($x48(sym-addr\"rt_listen_fd\")0 -1)(tailcall\"rt_fatal_str\"msg))")
     ;; Bind, listen and start the accept thread, which waits while rt_listen_fd is -2. Only then publish the node id,
     ;; port and own pid node, so no failure ever shows a node id, and last rt_listen_fd, which releases the accept
-    ;; thread.
+    ;; thread. Win64 needs a listener shutdown path before enabling the accept thread.
     (parse-s "rt_b_node_listen" ((node_id val) (port val)) (val) nil
       "(routine\"rt_b_node_listen\"((node_id val)(port val))->(val)
-  (call-void\"rt_w1s_chk_cap\"8)(if(==(tc-load sandbox)2)(progn(call-void\"rt_fatal_str\"
+  (call-void\"rt_w1s_chk_cap\"8)(impl(windows(call-void\"rt_fatal_str\"(data\"rt_d_w2p_msg_clone_err\"))(ret(nil)))
+  (portable
+  (if(==(tc-load sandbox)2)(progn(call-void\"rt_fatal_str\"
   (data\"rt_d_w2p_msg_clone_err\"))(ret(nil))))($x9(wn(val->i64 node_id)wp(val->i64 port))(if
   (or(!=(and wn 7)0)(!=(and wp 7)0))(progn(call-void\"rt_err_not_num\")(ret(nil))))($x9(ni(sar
   wn 3)pi(sar wp 3))($x11(or(== ni 0)(== ni 4294967295))(call-void\"rt_fatal_str\"
@@ -652,7 +654,7 @@
   (u> tid -4096)(sys-void munmap tc 131072)(sys-void munmap stk 2097152)
   (call-void\"rt_w2p_listen_abort\"fd(data\"rt_d_w2p_msg_clone_err\"))(ret(nil))))))))
   ($x48(sym-addr\"rt_node_id\")0 ni)($x48(sym-addr\"rt_listen_port\")0 pi)(tc-store thread-kind
-  (or(shl ni 32)(and(tc-load thread-kind)4294967295)))($x48(sym-addr\"rt_listen_fd\")0 fd)(ret(true))))))))")))
+  (or(shl ni 32)(and(tc-load thread-kind)4294967295)))($x48(sym-addr\"rt_listen_fd\")0 fd)(ret(true))))))))))")))
 
 ;; Compact Wave 2 parallel TCP/socket routines (part 9).
 (def- xa-air-rt-w2p-tcp-g-9 ()
@@ -703,7 +705,8 @@
       ($x9 (cap (shr (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0) 8))
         (ret (if (> cap 15) 15 (if (< cap 1) 1 cap)))))
     (parse-s "rt_w2p_pool_grow" ((want i64)) nil (attrs noguard)
-      "(routine\"rt_w2p_pool_grow\"((want i64))-> nil(attrs noguard)($x8(iv(load-acq i64
+      "(routine\"rt_w2p_pool_grow\"((want i64))-> nil(attrs noguard)
+  (impl(windows(ret))(portable($x8(iv(load-acq i64
   (i64->ptr(sym-addr\"rt_pool_inited\"))0)cap(shr iv 8)tgt(if(< want cap)want cap))(if(<= tgt
   (load-acq i64(i64->ptr(sym-addr\"rt_pool_nworkers\"))0))(ret))(progn(call-void\"rt_w2p_pool_lk\")(impl(static(progn))(linux($x11(!=(load-acq i64(i64->ptr(sym-addr\"rt_pool_stop\"))0)0)(call-void\"rt_w2p_pool_unlk\")(ret)))(android($x11(!=(load-acq i64(i64->ptr(sym-addr\"rt_pool_stop\"))0)0)(call-void\"rt_w2p_pool_unlk\")(ret)))(apple($x11(!=(load-acq i64(i64->ptr(sym-addr\"rt_pool_stop\"))0)0)(call-void\"rt_w2p_pool_unlk\")(ret)))(portable(progn)))(let-mv((wsz0 i64)(mfl0 i64))
   (call\"rt_w2p_pool_nursery_sz\")($x8(nw(load-acq i64(i64->ptr(sym-addr\"rt_pool_nworkers\"))
@@ -723,7 +726,7 @@
   (shl nw 4)))))($x3 ep 0 tid 8 tc)))(apple($x12 tid(let((ep ptr(i64->ptr(+
   (sym-addr\"rt_lib_pool_thr\")(shl nw 4)))))($x3 ep 0 tid 8 tc)))))))($x23 nw 1)($x48
   (sym-addr\"rt_pool_nworkers\")0 nw)))($x12 failed($x48(sym-addr\"rt_pool_inited\")0($x20 1
-  nw 8)))(call-void\"rt_w2p_pool_unlk\"))))))")))
+  nw 8)))(call-void\"rt_w2p_pool_unlk\"))))))))")))
 
 ;; Compact Wave 2 parallel pool-grow routines (part 2).
 (def- xa-air-rt-w2p-grow-g-2 ()

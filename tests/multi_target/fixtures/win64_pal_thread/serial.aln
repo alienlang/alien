@@ -1,0 +1,11 @@
+;;; Parallel forms stay serial in stock Win64 and a rejected listener starts no thread.
+
+;; Exercise pool and listener call sites without linking the native actor entry.
+(def main () -> i64 (!actors !net !try)
+  (let* ((xs (pmap (lambda (x) (fx+ x 1)) '(1 2 3)))
+         (value (force (future (fx+ 19 23))))
+         (listen (xa-try (lambda () (node-listen 1 0)))))
+    (if (and (equal xs '(2 3 4)) (fx= value 42)
+             (equal listen (vec 'err "Thread spawn/pool error")))
+      38
+      1)))

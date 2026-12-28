@@ -14,6 +14,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   in the sandbox JIT, which had turned the dense AIR-L parity suite red. The `par-let` nursery checks read the
   surviving bytes of the scratch heap, whose collections no longer count as the caller's, and the Win64 `fd-open`
   check runs the disassembled flag translation on every access mode and flag set.
+- Stock Win64 executables can start actor threads through the Win32 PAL. The runtime joins completed
+  threads and closes their handles before reclaiming their thread contexts.
 - **Runtime / GC (`rt_b_unwind_protect` MV-lane clamping across x86-64, AArch64, and Wasm32):** Clamp unused
   multi-value return lanes (`k >= mv_count`) to `nil` before saving them into counted GC root slots on
   `unwind-protect` across x86-64, AArch64, and Wasm32 (preventing stale unboxed register values in native

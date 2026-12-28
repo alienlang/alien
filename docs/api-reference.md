@@ -2346,7 +2346,7 @@ arguments raise `Expected integer`; `u64-div` and `u64-rem` trap `Division by ze
 
 See [Language Guide: Pure Concurrency & Actors](language-guide.md#pure-concurrency--actors) for task barriers, `pfold` chunk determinism, and future serialization rules, and [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect) for `ALIEN_NODE_COOKIE` TCP authentication.
 
-On Windows x64, actors and sockets need `--acr`, because stock actor threads don't run there and `spawn` raises `Thread spawn/pool error`. The parallel forms still return correct results in stock, on the calling thread alone. Distributed nodes don't work in either runtime. The [Windows guide](windows.md) has the tested list.
+On Windows x64, stock executables use native threads for spawned actors and run parallel forms on the calling thread. Use `--acr` for actor links, `acr_net` sockets and parallel forms that use multiple workers. Distributed nodes are unavailable in both runtimes. The [Windows guide](windows.md) has the tested list.
 
 ### Zero-Capability Pure Concurrency
 
@@ -2386,10 +2386,10 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
   - **Signature:** `(pmap f xs)`
   - **Cap:** `!actors`
   - **Description:** Parallel map of pure function `f` over list `xs`. Stock `pmap` borrows read-only inputs (`<= 126` items, no `mmap`/`munmap`); ACR maps with green actors.
-- **[`spawn`](../src/air/rt/xa_air_rt_w2_par.aln#L989):**
+- **[`spawn`](../src/air/rt/xa_air_rt_w2_par.aln#L993):**
   - **Signature:** `(spawn fn args-list)`
   - **Cap:** `!actors`
-  - **Description:** Spawn a new OS-thread (`clone`) actor with a private `2 MiB` nursery running `(apply fn args-list)` and return its `pid` (`args-list` must be a proper list before the actor starts).
+  - **Description:** Spawn a new OS-thread actor with a private `2 MiB` nursery running `(apply fn args-list)` and return its `pid` (`args-list` must be a proper list before the actor starts).
   - **Type Checking:** Checks `args-list` against `fn`'s parameters like `apply` (refined-newtype and effect-claiming params reject `any`, bare `list`, or raw base values; pass mixed-type args as a `(list ...)` literal).
 - **[`self`](../src/air/rt/xa_air_rt_w2_par.aln#L854):**
   - **Signature:** `(self)`
@@ -2399,15 +2399,15 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
   - **Signature:** `(pidp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an actor handle (`pid` or `(pid M)`). Drives flow-sensitive narrowing on `(? (pid M))`, closed unions `(or ...)`, and `any`.
-- **[`send`](../src/air/rt/xa_air_rt_w2_par.aln#L1032):**
+- **[`send`](../src/air/rt/xa_air_rt_w2_par.aln#L1036):**
   - **Signature:** `(send p msg)`
   - **Cap:** `!actors`
   - **Description:** Non-blocking lock-free MPSC send of immutable `msg` to actor handle `p`. When `p` has type `(pid M)`, `msg` must match `M`; bare `pid` stays untyped. (Binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected for TCP pids. Under `--acr` a uniquely owned `!i64-vec` or `!f64-vec` of `>= 64 KiB` moves to a local receiver without a copy and `send` then returns an empty vector; see [ACR linear moves](acr.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance).)
-- **[`recv`](../src/air/rt/xa_air_rt_w2_par.aln#L1070):**
+- **[`recv`](../src/air/rt/xa_air_rt_w2_par.aln#L1074):**
   - **Signature:** `(recv)`
   - **Cap:** `!actors`
   - **Description:** Block (`futex`) until the next mailbox message arrives and return it.
-- **[`recv-timeout`](../src/air/rt/xa_air_rt_w2_par.aln#L1076):**
+- **[`recv-timeout`](../src/air/rt/xa_air_rt_w2_par.aln#L1080):**
   - **Signature:** `(recv-timeout ms)`
   - **Cap:** `!actors`
   - **Description:** Block up to `ms` milliseconds for a message; returns `(cons 'ok msg)` on arrival or `nil` on timeout.
@@ -2415,7 +2415,7 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
   - **Signature:** `(recv-match (pat [:when g] body...) ... ((:after ms) body...))`
   - **Cap:** `!actors`
   - **Description:** Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout.
-- **[`monitor`](../src/air/rt/xa_air_rt_w2_par.aln#L1113):**
+- **[`monitor`](../src/air/rt/xa_air_rt_w2_par.aln#L1117):**
   - **Signature:** `(monitor pid)`
   - **Cap:** `!actors`
   - **Description:** Monitor local actor `pid` for a `(down pid normal)` or `(down pid error)` message. A missing local PID produces `(down pid noproc)`. A `--lib` host thread that used actors sends `(down pid normal)` when it detaches or exits.
@@ -2427,7 +2427,7 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
   - **Signature:** `(node-listen node-id port)`
   - **Cap:** `!net`
   - **Description:** Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes). A process listens once: a second call raises and leaves the first listener and node id unchanged, while a call that fails to bind or to start its accept thread leaves the process on node `0` and can be retried.
-- **[`node-connect`](../src/air/rt/xa_air_rt_w2_par_tcp.aln#L660):**
+- **[`node-connect`](../src/air/rt/xa_air_rt_w2_par_tcp.aln#L662):**
   - **Signature:** `(node-connect remote-node-id host port)`
   - **Cap:** `!net`
   - **Description:** Connect to a remote actor node with mandatory mutual HMAC-SHA256 challenge-response (`ALIEN_NODE_COOKIE`).
