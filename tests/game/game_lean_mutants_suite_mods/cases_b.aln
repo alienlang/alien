@@ -1,0 +1,35 @@
+;;; tests/game/game_lean_mutants_suite_mods/cases_b.aln -- Lockstep and later guard cases for game_lean_mutants_suite.aln.
+
+(module game_lean_mutants_suite_mods.cases_b
+  (export cases-b)
+  (import lean_mutant_harness :as lm)
+  (import game_lean_mutants_suite_mods.builder :only (mut))
+
+  ;; Lockstep, second-generation, platform and compiler guards.
+  (def cases-b () -> (list lm/Case)
+    (list
+      (mut "m12_lockstep_clamp_dt" "lockstep_guard" "g10_clamp_dt_us" "gp10_clamp_dt_us_bounds"
+        "(if (fx< dt 1000) 1000 (if (fx> dt 50000) 50000 dt))" "(if (fx< dt 1000) 1000 (if (fx> dt 50001) 50001 dt))" " 50001 ..")
+      (mut "m13_agmp_v2_tel_alias" "agmp_v2_guard" "g11_tel_alias_valid_p" "gp11_tel_alias_valid_bounds"
+        "(and (fx>= idx 0) (fx<= idx 6))" "(and (fx>= idx 0) (fx<= idx 7))" " 7 ..")
+      (mut "m14_depth3d_clamp_z16" "depth3d_guard" "g12_clamp_z16" "gp12_clamp_z16_bounds"
+        "(if (fx< z 1) 1 (if (fx> z 65535) 65535 z))" "(if (fx< z 0) 0 (if (fx> z 65535) 65535 z))" " 0 ..")
+      (mut "m15_metal_depth_u16_valid" "metal_depth_guard" "g13_depth32_u16_valid" "gp13_depth32_u16_valid_iff"
+        "(if (and (fx>= z16 1) (fx<= z16 65535)) 1 0)" "(if (and (fx>= z16 0) (fx<= z16 65535)) 1 0)" " 0 ..")
+      (mut "m16_remote_agmp_sig_len" "remote_agmp_guard" "g14_remote_sig_len" "gp14_remote_sig_len_exact"
+        "(if (fx= sig-bytes 64) 1 0)" "(if (fx>= sig-bytes 64) 1 0)" " 65 ..")
+      (mut "m17_studio_replay_snap_cap" "studio_replay_guard" "g15_snap_ring_cap_ok" "gp15_snap_ring_cap_ok_iff"
+        "(if (and (fx>= n 1) (fx<= n 30)) 1 0)" "(if (and (fx>= n 1) (fx<= n 31)) 1 0)" " 31 ..")
+      (mut "m18_wasm_iv32_slot_limit" "wasm_iv32_guard" "g16_b32_slot_limit" "gp16_b32_slot_limit_bounds"
+        "(if (fx< k 0) 0 (if (fx> k 2) 2 k))" "(if (fx< k 0) 0 (if (fx> k 3) 3 k))" " 3 ..")
+      (mut "m19_wasm_frame_elision_ok" "wasm_frame_elision_guard" "g17_frame_elide_ok_p" "gp17_frame_elide_ok_iff"
+        "(if (and (fx= k 0) (fx= s 0) (fx= r 0) (fx= nat 0) (fx= has-eh 0) (fx= nogc-callees 1)) 1 0)"
+        "(if (and (fx= k 0) (fx= s 0) (fx= r 0) (fx= nat 0) (fx= nogc-callees 1)) 1 0)" " 0 0 0 0 1 1 ..")
+      (mut "m20_android_jni_agin_ok" "android_jni_guard" "g18_jni_agin_ok_p" "gp18_jni_agin_and_agov_bounds"
+        "(if (and (fx>= n 64) (fx<= n 128)) 1 0)" "(if (and (fx>= n 64) (fx<= n 129)) 1 0)" " 129 0 ..")
+      (mut "m21_wasm_f64x2_bitmask_hit" "wasm_f64x2_guard" "g19_bitmask_hit_offset" "gp19_bitmask_hit_offset_exact"
+        "(if (fx= (fxmod m 2) 1) tiv (fx+ tiv 8))" "(if (fx= (fxmod m 2) 1) tiv (fx+ tiv 16))" " 0 2 ..")
+      (mut "m22_ptw_ipa_ro_callee" "ptw_ipa_guard" "g20_ro_callee_preserves_pwf_p" "gp20_ro_callee_preserves_pwf_iff"
+        "(if (and (fx= writes 0) (fx= allocs 0) (fx= calls 0) (fx= handlers 0)) 1 0)"
+        "(if (and (fx= allocs 0) (fx= calls 0) (fx= handlers 0)) 1 0)" " 1 0 0 0 ..")))
+)

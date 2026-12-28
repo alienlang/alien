@@ -1,0 +1,32 @@
+;;; tests/game/test_ios_native_bridge_mods/runs.aln -- Runs for test_ios_native_bridge.aln.
+
+(module test_ios_native_bridge_mods.runs
+  (export run-host run-modes check-with)
+  (import sh :as sh)
+  (import str :as s)
+  (import test_ios_native_bridge_mods.links :only (hook-flags hooked-calls link-host))
+  (import test_ios_native_bridge_mods.support :only (fail))
+
+  ;; Run one build of the driver. A deadlock ends as a timeout.
+  (def run-host ((bin str) (args (list str))) -> bool (!io !exec !try)
+    (let ((r (sh/exec-timeout 120
+               ;; Alien code is not instrumented, so fill freed memory to make it crash on a stale queue.
+               (list (cons "ASAN_OPTIONS" "detect_leaks=1:max_free_fill_size=4096:free_fill_byte=85"))
+               (cons bin args) "")))
+      (or (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "BRIDGE_OK")) (fail (cat (sh/basename bin) " " (str args)) r))))
+
+  ;; Run the shipped object in each mode.
+  (def run-modes ((bin str) (modes (list str)) (hooks bool)) -> bool (!io !exec !try)
+    (or (null modes)
+        (and (run-host bin (cons (car modes) (if hooks (list "hooks") nil))) (run-modes bin (cdr modes) hooks))))
+
+  ;; Link and run the shipped and the planted game with one compiler. The shipped object runs in each mode.
+  (def check-with ((cc str) (target str) (wd str) (tag str) (hooks bool) (flags (list str)) (modes (list str)))
+    -> bool (!io !exec !try)
+    (let ((bin (cat wd "/bridge" tag)) (trap (cat wd "/worker-exit" tag)))
+      (and (link-host cc target wd (cat wd (if hooks "/hooked.o" "/games.o")) bin
+             (append flags (if hooks (hook-flags (hooked-calls) nil) nil)))
+           (link-host cc target wd (cat wd "/trap.o") trap flags)
+           (run-modes bin modes hooks)
+           (run-host trap (list "trap")))))
+)

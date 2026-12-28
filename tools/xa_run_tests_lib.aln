@@ -1454,6 +1454,16 @@
       "tests/game/core_mods/draw_and_site_pages_generators.aln"
       "tests/game/core_mods/oracles_edges_math3d_shade.aln"
       "tests/game/core_mods/oracles_edges_seed_path.aln"
+      "tests/game/game_lean_mutants_suite_mods/builder.aln"
+      "tests/game/game_lean_mutants_suite_mods/cases_a.aln"
+      "tests/game/game_lean_mutants_suite_mods/cases_b.aln"
+      "tests/game/game_lean_mutants_suite_mods/inventory.aln"
+      "tests/game/test_agmp_remote_mods/guards.aln"
+      "tests/game/test_ios_native_bridge_mods/builds.aln"
+      "tests/game/test_ios_native_bridge_mods/links.aln"
+      "tests/game/test_ios_native_bridge_mods/runs.aln"
+      "tests/game/test_ios_native_bridge_mods/support.aln"
+      "tests/game/test_swarm_gliese_mods/stepping.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

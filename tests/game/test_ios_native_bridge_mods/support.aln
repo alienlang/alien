@@ -1,0 +1,14 @@
+;;; tests/game/test_ios_native_bridge_mods/support.aln -- Step execution for test_ios_native_bridge.aln.
+
+(module test_ios_native_bridge_mods.support
+  (export fail step)
+  (import sh :as sh)
+
+  ;; Print a failure and return false.
+  (def fail ((what str) (r (tuple i64 str str))) -> bool !io
+    (progn (print-err (cat "[FAIL] test_ios_native_bridge: " what ": exit=" (str (at r 0)) ": " (at r 1) (at r 2))) nil))
+
+  ;; Run a build step.
+  (def step ((what str) (argv (list str))) -> bool (!io !exec !try)
+    (let ((r (sh/exec-timeout 120 nil argv ""))) (or (fx= (at r 0) 0) (fail what r))))
+)
