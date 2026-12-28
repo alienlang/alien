@@ -1,0 +1,55 @@
+;;; bench/verify/acr/chaselev_layout_print.aln -- Print the ACR runtime of every target as the compiler lowers it.
+;;; Not a program: check-chaselev-layout.aln appends it to build/xa_compiler_all.aln and compiles the pair.
+;;; Output: one form per target, `(TARGET (asm N...) (func ...) ...)`, where the N are the numbers in its handwritten
+;;; assembly from 62256 on, the low half of the first offset that the check looks for.
+
+;; Numbers from 62256 on in assembly IR x.
+(def- xa-clp-asm-nums (x acc)
+  (cond
+    ((pairp x) (xa-clp-asm-nums (cdr x) (xa-clp-asm-nums (car x) acc)))
+    ((and (numberp x) (>= x 62256)) (cons x acc))
+    (t acc)))
+
+;; Print each routine of fs.
+(def- xa-clp-print-fns (fs) !io
+  (if (null fs) 0 (progn (print (xa-air-print-fn (car fs))) (xa-clp-print-fns (cdr fs)))))
+
+;; Print a target from its assembly and its lowered routines.
+(def- xa-clp-print-target (name asm fs) !io
+  (progn (print (cat "(" name " " (format-sexp (cons 'asm (xa-clp-asm-nums asm nil))))) (xa-clp-print-fns fs) (print ")") 0))
+
+;; Lower the prepared ELF or Mach-O manifest pr for td and print it.
+(def- xa-clp-print-unix (name asm pr td) !io
+  (let ((vr (car pr)))
+    (if (not (xa-acr-ok-p vr)) (error (cdr vr))
+      (xa-clp-print-target name asm
+        (xa-air-rt-lower-routines (nth 1 (cdr vr)) td (xa-acr-merge-map (nth 2 (cdr vr)) (nth 2 (cdr pr))))))))
+
+;; Print the x86-64 runtime of triple; r15-p selects the Android context switch.
+(def- xa-clp-print-x64 (name triple r15-p) !io
+  (let ((td (xa-tgt-lookup triple)) (man (xa-acr-c-full-manifest-r15 r15-p)))
+    (xa-clp-print-unix name (nth 4 man) (xa-acr-prepare-manifest-td man td) td)))
+
+;; Print the AArch64 runtime of triple.
+(def- xa-clp-print-a64 (name triple) !io
+  (let* ((td (xa-tgt-lookup triple)) (asm (xa-acr-a64-full-asm-ir-for td)))
+    (xa-clp-print-unix name asm (xa-acr-prepare-manifest-td (xa-acr-a64-manifest-for asm td) td) td)))
+
+;; Print the Windows runtime: the ACR routines, then the base runtime with the parts that ACR replaces.
+(def- xa-clp-print-win () !io
+  (let* ((td (xa-tgt-lookup "x86-64-pc-windows-msvc")) (man (xa-acr-win-full-manifest)) (sw (xa-acr-win-fiber-ir))
+         (pr (xa-acr-coff-prepare man sw td)) (v (car pr)) (stock (cadr pr))
+         (sigs (xa-acr-win-alias-rets (nth 1 v) (xa-acr-merge-map (nth 2 v) (nth 2 stock)))))
+    (xa-clp-print-target "windows" (list (nth 4 v) sw)
+      (xa-append-fast (xa-air-rt-lower-routines (nth 1 v) td sigs) (xa-air-rt-lower-routines (nth 1 stock) td (nth 2 stock))))))
+
+;; Print all targets.
+(def xa-cli-main () (!io !fs !exec !actors !try)
+  (progn
+    (xa-clp-print-x64 "linux-x64" "x86-64-linux" nil)
+    (xa-clp-print-x64 "android-x64" "x86-64-linux-android" t)
+    (xa-clp-print-a64 "linux-a64" "aarch64-linux")
+    (xa-clp-print-a64 "android-a64" "aarch64-linux-android")
+    (xa-clp-print-a64 "darwin-a64" "aarch64-apple-darwin")
+    (xa-clp-print-win)
+    0))

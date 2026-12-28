@@ -1,0 +1,732 @@
+;; Every use of the scheduler context fields in the ACR runtime. How to read and change it: check-chaselev-layout.aln
+lean clCap := 256
+lean clMask := 255
+lean schedTcSize := 131072
+lean oldMagEnd := 127936
+lean offClTop := 127936
+lean offClStolen := 127944
+lean offClSplit := 128000
+lean offClBuf := 128128
+lean offClBufEnd := offClBuf + clCap * 8
+lean offNurMag := 130176
+lean offNurMagEnd := offNurMag + 4 * 16
+lean offInboxHead := 130304
+lean offInboxLd := 130312
+lean offClBot := 130432
+lean offClCtop := 130440
+lean offClSkipEp := 130448
+lean offPollEnd := 130480
+lean offWinLedger := 130816
+(assembly) 63392 x1 android-x64,linux-x64
+(assembly) 63408 x1 android-x64,linux-x64
+(assembly) 65472 x1 android-x64,linux-x64
+(assembly) 65488 x1 android-x64,linux-x64
+(assembly) 65504 x1 android-x64,linux-x64
+(assembly) 65520 x1 android-x64,linux-x64
+rt_acr_all_trim_due calls rt_acr_nur_trim_due x1 unix
+rt_acr_all_trim_due calls rt_acr_old_trim_due x1 unix
+rt_acr_alloc_actor_region calls rt_acr_win_alloc_tc x1 windows
+rt_acr_deliver_imm_drop calls rt_acr_deliver_remote_lf w=[&acr_workers_ptr][*]x256 cur_w=0 holding arg:act+64 x1 unix
+rt_acr_deliver_imm_fast ClBot gt [[arg:cur_w+48]+128000] x1 unix
+rt_acr_deliver_imm_fast ClBot le [[arg:cur_w+48]+127936] x1 unix
+rt_acr_deliver_imm_fast ClBot le [[arg:cur_w+48]+130440] x1 unix
+rt_acr_deliver_imm_fast ClBot load [arg:cur_w+48] x1 unix
+rt_acr_deliver_imm_fast ClCtop load [arg:cur_w+48] x1 unix
+rt_acr_deliver_imm_fast ClCtop store [arg:cur_w+48] x1 unix
+rt_acr_deliver_imm_fast ClSplit load [arg:cur_w+48] x1 unix
+rt_acr_deliver_imm_fast ClTop load-acq [arg:cur_w+48] x1 unix
+rt_acr_deliver_imm_fast calls rt_acr_deliver_imm_wake cur_w=arg:cur_w holding arg:act+64 x1 unix
+rt_acr_deliver_imm_fast calls rt_acr_deliver_imm_wake cur_w=arg:cur_w x1 unix
+rt_acr_deliver_imm_wake ClBot ge clCap x1 unix
+rt_acr_deliver_imm_wake ClBot load [arg:cur_w+48] x1 unix
+rt_acr_deliver_imm_wake ClBot lt clCap x1 unix
+rt_acr_deliver_imm_wake ClBot store [arg:cur_w+48] x1 unix
+rt_acr_deliver_imm_wake ClBot sub [[arg:cur_w+48]+127936]|[[arg:cur_w+48]+130440] x1 unix
+rt_acr_deliver_imm_wake ClBot sub [[arg:cur_w+48]+130440] x1 unix
+rt_acr_deliver_imm_wake ClBuf store [arg:cur_w+48] [&clMask]x8 x1 unix
+rt_acr_deliver_imm_wake ClCtop load [arg:cur_w+48] x1 unix
+rt_acr_deliver_imm_wake ClCtop store [arg:cur_w+48] x1 unix
+rt_acr_deliver_imm_wake ClSplit load [arg:cur_w+48] x1 unix
+rt_acr_deliver_imm_wake ClSplit store-rel [arg:cur_w+48] x1 unix
+rt_acr_deliver_imm_wake ClTop load-acq [arg:cur_w+48] x1 unix
+rt_acr_deliver_imm_wake calls rt_acr_wake_sleeping_peer skip_w=arg:cur_w x1 unix
+rt_acr_deliver_msg ClBot ge clCap x6 unix
+rt_acr_deliver_msg ClBot gt [..+127936] x1 unix
+rt_acr_deliver_msg ClBot gt [..+128000] x3 unix
+rt_acr_deliver_msg ClBot le [..+127936] x3 unix
+rt_acr_deliver_msg ClBot le [..+130440] x4 unix
+rt_acr_deliver_msg ClBot load [[&acr_workers_ptr]+48[*]x256] x2 unix
+rt_acr_deliver_msg ClBot load [[tc+122896]+48] x10 unix
+rt_acr_deliver_msg ClBot lt clCap x6 unix
+rt_acr_deliver_msg ClBot store [[&acr_workers_ptr]+48[*]x256] x2 unix
+rt_acr_deliver_msg ClBot store [[tc+122896]+48] x6 unix
+rt_acr_deliver_msg ClBot sub [..+127936] x1 unix
+rt_acr_deliver_msg ClBot sub [..+127936]|[..+130440] x6 unix
+rt_acr_deliver_msg ClBot sub [..+130440] x6 unix
+rt_acr_deliver_msg ClBuf store [[&acr_workers_ptr]+48[*]x256] [&clMask]x8 x2 unix
+rt_acr_deliver_msg ClBuf store [[tc+122896]+48] [&clMask]x8 x6 unix
+rt_acr_deliver_msg ClCtop load [[&acr_workers_ptr]+48[*]x256] x2 unix
+rt_acr_deliver_msg ClCtop load [[tc+122896]+48] x10 unix
+rt_acr_deliver_msg ClCtop store [[&acr_workers_ptr]+48[*]x256] x2 unix
+rt_acr_deliver_msg ClCtop store [[tc+122896]+48] x10 unix
+rt_acr_deliver_msg ClSplit eq 0 x1 unix
+rt_acr_deliver_msg ClSplit gt 0 x3 unix
+rt_acr_deliver_msg ClSplit load [[&acr_workers_ptr]+48[*]x256] x2 unix
+rt_acr_deliver_msg ClSplit load [[tc+122896]+48] x9 unix
+rt_acr_deliver_msg ClSplit load-acq [[&acr_workers_ptr]+48[*]x256] x2 unix
+rt_acr_deliver_msg ClSplit load-acq [[tc+122896]+48] x3 unix
+rt_acr_deliver_msg ClSplit ne 0 x1 unix
+rt_acr_deliver_msg ClSplit store-rel [[&acr_workers_ptr]+48[*]x256] x2 unix
+rt_acr_deliver_msg ClSplit store-rel [[tc+122896]+48] x6 unix
+rt_acr_deliver_msg ClSplit sub [..+127936] x3 unix
+rt_acr_deliver_msg ClTop load-acq [[&acr_workers_ptr]+48[*]x256] x4 unix
+rt_acr_deliver_msg ClTop load-acq [[tc+122896]+48] x13 unix
+rt_acr_deliver_msg calls rt_acr_deliver_remote_lf w=[&acr_workers_ptr][*]x256 cur_w=[tc+122896] holding arg:act+64 x1 unix
+rt_acr_deliver_msg calls rt_acr_wake_sleeping_peer skip_w=[&acr_workers_ptr][*]x256|[tc+122896] x1 unix
+rt_acr_deliver_msg calls rt_acr_wake_sleeping_peer skip_w=[tc+122896] x3 unix
+rt_acr_deliver_msg fence sc x1 unix
+rt_acr_deliver_remote_lf ClBot ge clCap x1 unix
+rt_acr_deliver_remote_lf ClBot gt [[arg:cur_w+48]+128000] x1 unix
+rt_acr_deliver_remote_lf ClBot le [[arg:cur_w+48]+127936] x1 unix
+rt_acr_deliver_remote_lf ClBot le [[arg:cur_w+48]+130440] x1 unix
+rt_acr_deliver_remote_lf ClBot load [arg:cur_w+48] x2 unix
+rt_acr_deliver_remote_lf ClBot lt clCap x1 unix
+rt_acr_deliver_remote_lf ClBot store [arg:cur_w+48] x1 unix
+rt_acr_deliver_remote_lf ClBot sub [[arg:cur_w+48]+127936]|[[arg:cur_w+48]+130440] x1 unix
+rt_acr_deliver_remote_lf ClBot sub [[arg:cur_w+48]+130440] x1 unix
+rt_acr_deliver_remote_lf ClBuf store [arg:cur_w+48] [&clMask]x8 x1 unix
+rt_acr_deliver_remote_lf ClCtop load [arg:cur_w+48] x2 unix
+rt_acr_deliver_remote_lf ClCtop store [arg:cur_w+48] x2 unix
+rt_acr_deliver_remote_lf ClSplit load [arg:cur_w+48] x2 unix
+rt_acr_deliver_remote_lf ClSplit store-rel [arg:cur_w+48] x1 unix
+rt_acr_deliver_remote_lf ClStolen xadd sc [arg:w+48] x1 unix
+rt_acr_deliver_remote_lf ClTop load-acq [arg:cur_w+48] x2 unix
+rt_acr_deliver_remote_lf InboxHead cas sc [[&acr_workers_ptr]+48[*]x256] x1 unix
+rt_acr_deliver_remote_lf InboxHead cas sc [arg:w+48] x1 unix
+rt_acr_deliver_remote_lf InboxHead eq 0 x1 unix
+rt_acr_deliver_remote_lf InboxHead load-acq [[&acr_workers_ptr]+48[*]x256] x1 unix
+rt_acr_deliver_remote_lf InboxHead load-acq [arg:w+48] x1 unix
+rt_acr_deliver_remote_lf InboxLd xadd sc [[&acr_workers_ptr]+48[*]x256] x1 unix
+rt_acr_deliver_remote_lf InboxLd xadd sc [arg:w+48] x1 unix
+rt_acr_deliver_remote_lf calls rt_acr_wake_sleeping_peer skip_w=arg:cur_w x1 unix
+rt_acr_ensure_sched address of rt_acr_worker_entry x1 unix
+rt_acr_ensure_sched schedTcSize l.sys x1 linux-a64,linux-x64
+rt_acr_ensure_sched schedTcSize l.sys x4 android-a64,android-x64
+rt_acr_ensure_sched schedTcSize to rt_pal_munmap x3 darwin-a64
+rt_acr_ensure_sched schedTcSize to rt_pal_sys_mmap x1 darwin-a64
+rt_acr_exit_signal calls rt_acr_win_self_kill x3 windows
+rt_acr_free_actor_region WinLedger to rt_acr_win_refund [arg:act+32] x1 windows
+rt_acr_free_actor_region calls rt_acr_win_free_tc tc=[arg:act+32] x1 windows
+rt_acr_future calls rt_acr_ensure_sched x1 unix
+rt_acr_future calls rt_acr_win_force_refuse x1 windows
+rt_acr_gc_run WinLedger eq tc x1 windows
+rt_acr_gc_run WinLedger load tc x1 windows
+rt_acr_glane_wake calls rt_acr_inbox_push w=[&acr_workers_ptr][*]x256 holding arg:act+64 x1 unix
+rt_acr_glane_wake calls rt_acr_wake_sleeping_peer skip_w=0|[&acr_workers_ptr][*]x256 x1 unix
+rt_acr_inbox_drain ClBot le [arg:tc+130440] x1 all
+rt_acr_inbox_drain ClBot load arg:tc x2 all
+rt_acr_inbox_drain ClBot store arg:tc x1 all
+rt_acr_inbox_drain ClBot sub [arg:tc+127936]|[arg:tc+130440] x1 all
+rt_acr_inbox_drain ClBot sub [arg:tc+130440] x1 all
+rt_acr_inbox_drain ClBot sub from clCap x2 all
+rt_acr_inbox_drain ClBuf store arg:tc [&clMask]x8 x1 all
+rt_acr_inbox_drain ClCtop load arg:tc x2 all
+rt_acr_inbox_drain ClCtop store arg:tc x1 all
+rt_acr_inbox_drain ClSplit store-rel arg:tc x1 all
+rt_acr_inbox_drain ClTop load-acq arg:tc x1 all
+rt_acr_inbox_drain InboxHead eq 0 x1 all
+rt_acr_inbox_drain InboxHead load-acq arg:tc x1 all
+rt_acr_inbox_drain InboxHead xchg sc arg:tc x1 all
+rt_acr_inbox_drain InboxLd load-acq arg:tc x1 all
+rt_acr_inbox_drain InboxLd ne 0 x1 all
+rt_acr_inbox_drain InboxLd xchg sc arg:tc x1 all
+rt_acr_inbox_drain calls rt_acr_wake_sleeping_peer skip_w=arg:w x1 all
+rt_acr_inbox_drain fence sc x1 all
+rt_acr_inbox_push InboxHead cas sc [arg:w+48] x1 all
+rt_acr_inbox_push InboxHead eq 0 x1 all
+rt_acr_inbox_push InboxHead load-acq [arg:w+48] x1 all
+rt_acr_inbox_push InboxLd xadd sc [arg:w+48] x1 all
+rt_acr_inbox_steal ClBot ge clCap x1 all
+rt_acr_inbox_steal ClBot load [arg:w+48] x1 all
+rt_acr_inbox_steal ClBot lt clCap x1 all
+rt_acr_inbox_steal ClBot store [arg:w+48] x1 all
+rt_acr_inbox_steal ClBot sub [[arg:w+48]+127936]|[[arg:w+48]+130440] x1 all
+rt_acr_inbox_steal ClBot sub [[arg:w+48]+130440] x1 all
+rt_acr_inbox_steal ClBuf store [arg:w+48] [&clMask]x8 x1 all
+rt_acr_inbox_steal ClCtop load [arg:w+48] x1 all
+rt_acr_inbox_steal ClCtop store [arg:w+48] x1 all
+rt_acr_inbox_steal ClSplit load [arg:w+48] x1 all
+rt_acr_inbox_steal ClSplit store-rel [arg:w+48] x1 all
+rt_acr_inbox_steal ClStolen xadd sc arg:v_stc x1 all
+rt_acr_inbox_steal ClTop load-acq [arg:w+48] x1 all
+rt_acr_inbox_steal InboxHead xchg sc arg:v_stc x1 all
+rt_acr_inbox_steal calls rt_acr_wake_sleeping_peer skip_w=arg:w x1 all
+rt_acr_io_read_line WinLedger+136 eq 0 x1 windows
+rt_acr_io_read_line WinLedger+136 load tc x1 windows
+rt_acr_io_uring_close calls rt_acr_win_force_refuse x1 windows
+rt_acr_lib_drain_nur_mags NurMag load arg:tc [<4]x16 x1 unix
+rt_acr_lib_drain_nur_mags NurMag store arg:tc [<4]x16 x1 unix
+rt_acr_lib_drain_nur_mags NurMag+8 store arg:tc [<4]x16 x1 unix
+rt_acr_lib_drain_old_mags OldMag load arg:tc [<6]x16 x1 unix
+rt_acr_lib_drain_old_mags OldMag store arg:tc [<6]x16 x1 unix
+rt_acr_lib_drain_old_mags OldMag+8 store arg:tc [<6]x16 x1 unix
+rt_acr_node_connect calls rt_acr_ensure_sched x1 unix
+rt_acr_node_listen calls rt_acr_ensure_sched x1 unix
+rt_acr_nur_alloc NurMag to rt_acr_mag_slot number [rt_acr_nur_bucket()]x16 x1 unix
+rt_acr_nur_bucket returns -1|0|1|2|3 x1 unix
+rt_acr_nur_free NurMag to rt_acr_mag_slot number [rt_acr_nur_bucket()]x16 x1 unix
+rt_acr_nur_pool_trim_idle NurMag load [arg:w+48] [<4]x16 x2 unix
+rt_acr_nur_pool_trim_idle NurMag store [arg:w+48] [<4]x16 x1 unix
+rt_acr_nur_pool_trim_idle NurMag+8 load [arg:w+48] [<4]x16 x4 unix
+rt_acr_nur_pool_trim_idle NurMag+8 store [arg:w+48] [<4]x16 x1 unix
+rt_acr_nur_trim_due NurMag to rt_acr_mag_slot number [<4]x16 x1 unix
+rt_acr_nursery_grow WinLedger+56 load tc x1 windows
+rt_acr_nursery_grow calls rt_acr_win_swap_nursery mem=rt_pal_mmap_anon_raw() bytes=rt_acr_win_nursery_target() x1 windows
+rt_acr_nursery_unspill WinLedger+16 load tc x1 windows
+rt_acr_nursery_unspill WinLedger+24 load tc x1 windows
+rt_acr_nursery_unspill WinLedger+48 load tc x2 windows
+rt_acr_nursery_unspill WinLedger+48 ne 0 x1 windows
+rt_acr_nursery_unspill calls rt_acr_win_swap_nursery mem=[tc+130832] bytes=[tc+130840] x1 windows
+rt_acr_old_alloc OldMag to rt_acr_mag_slot number [rt_acr_old_bucket()]x16 x1 unix
+rt_acr_old_alloc WinLedger load tc x1 windows
+rt_acr_old_alloc WinLedger ne tc x1 windows
+rt_acr_old_alloc WinLedger+112 eq 0 x1 windows
+rt_acr_old_alloc WinLedger+112 load tc x1 windows
+rt_acr_old_alloc WinLedger+112 to rt_acr_win_reserve tc x1 windows
+rt_acr_old_alloc WinLedger+128 eq 0 x1 windows
+rt_acr_old_alloc WinLedger+128 load tc x1 windows
+rt_acr_old_alloc WinLedger+128 to rt_acr_win_reserve tc x1 windows
+rt_acr_old_alloc WinLedger+144 eq 0 x1 windows
+rt_acr_old_alloc WinLedger+144 load tc x1 windows
+rt_acr_old_alloc WinLedger+144 to rt_acr_win_reserve tc x1 windows
+rt_acr_old_alloc WinLedger+80 eq 0 x1 windows
+rt_acr_old_alloc WinLedger+80 load tc x1 windows
+rt_acr_old_alloc WinLedger+80 to rt_acr_win_reserve tc x1 windows
+rt_acr_old_alloc WinLedger+96 eq 0 x1 windows
+rt_acr_old_alloc WinLedger+96 load tc x1 windows
+rt_acr_old_alloc WinLedger+96 to rt_acr_win_reserve tc x1 windows
+rt_acr_old_bucket returns -1|0|1|2|3|4|5 x1 unix
+rt_acr_old_free OldMag to rt_acr_mag_slot number [rt_acr_old_bucket()]x16 x1 unix
+rt_acr_old_free WinLedger load tc x1 windows
+rt_acr_old_free WinLedger ne tc x1 windows
+rt_acr_old_free WinLedger+112 eq arg:p x1 windows
+rt_acr_old_free WinLedger+112 load tc x1 windows
+rt_acr_old_free WinLedger+112 to rt_acr_win_release tc x1 windows
+rt_acr_old_free WinLedger+128 eq arg:p x1 windows
+rt_acr_old_free WinLedger+128 load tc x1 windows
+rt_acr_old_free WinLedger+128 to rt_acr_win_release tc x1 windows
+rt_acr_old_free WinLedger+144 eq arg:p x1 windows
+rt_acr_old_free WinLedger+144 load tc x1 windows
+rt_acr_old_free WinLedger+144 to rt_acr_win_release tc x1 windows
+rt_acr_old_free WinLedger+80 eq arg:p x1 windows
+rt_acr_old_free WinLedger+80 load tc x1 windows
+rt_acr_old_free WinLedger+80 to rt_acr_win_release tc x1 windows
+rt_acr_old_free WinLedger+96 eq arg:p x1 windows
+rt_acr_old_free WinLedger+96 load tc x1 windows
+rt_acr_old_free WinLedger+96 to rt_acr_win_release tc x1 windows
+rt_acr_old_free calls rt_acr_old_pool_trim_idle w=0 x1 unix
+rt_acr_old_pool_trim_idle OldMag load [arg:w+48] [<6]x16 x2 unix
+rt_acr_old_pool_trim_idle OldMag store [arg:w+48] [<6]x16 x1 unix
+rt_acr_old_pool_trim_idle OldMag+8 load [arg:w+48] [<6]x16 x4 unix
+rt_acr_old_pool_trim_idle OldMag+8 store [arg:w+48] [<6]x16 x1 unix
+rt_acr_old_trim_due OldMag to rt_acr_mag_slot number [<6]x16 x1 unix
+rt_acr_otp_force_exit calls rt_acr_wake_sleeping_peer skip_w=0|[&acr_workers_ptr][*]x256 x1 all
+rt_acr_par_run calls rt_acr_ensure_sched x1 unix
+rt_acr_par_spawn_green calls rt_acr_wake_sleeping_peer skip_w=[&acr_workers_ptr][*]x256 x1 unix
+rt_acr_park_wait_io ClBot ge clCap x2 unix
+rt_acr_park_wait_io ClBot gt [..+128000] x4 unix
+rt_acr_park_wait_io ClBot gt [..+130440] x2 unix
+rt_acr_park_wait_io ClBot le [..+127936] x1 unix
+rt_acr_park_wait_io ClBot le [..+130440] x1 unix
+rt_acr_park_wait_io ClBot load [[tc+122896]+48] x9 unix
+rt_acr_park_wait_io ClBot load-acq [[tc+122896]+48] x1 unix
+rt_acr_park_wait_io ClBot lt clCap x2 unix
+rt_acr_park_wait_io ClBot store [[tc+122896]+48] x2 unix
+rt_acr_park_wait_io ClBot sub [..+127936]|[..+130440] x2 unix
+rt_acr_park_wait_io ClBot sub [..+130440] x2 unix
+rt_acr_park_wait_io ClBuf load [[tc+122896]+48] [&clMask]x8 x1 unix
+rt_acr_park_wait_io ClBuf store [[tc+122896]+48] [&clMask]x8 x2 unix
+rt_acr_park_wait_io ClCtop load [[tc+122896]+48] x5 unix
+rt_acr_park_wait_io ClCtop store [[tc+122896]+48] x4 unix
+rt_acr_park_wait_io ClSkipEp store [[tc+122896]+48] x1 unix
+rt_acr_park_wait_io ClSplit load [[tc+122896]+48] x7 unix
+rt_acr_park_wait_io ClSplit lt [..+130432] x1 unix
+rt_acr_park_wait_io ClSplit store-rel [[tc+122896]+48] x3 unix
+rt_acr_park_wait_io ClTop cas sc [[tc+122896]+48] x1 unix
+rt_acr_park_wait_io ClTop eq [..+130432] x1 unix
+rt_acr_park_wait_io ClTop ge [..+128000]|[..+128000]+1|[..+128000]+2|[..+128000]+3|[..+128000]+4|[..+128000][*] x1 unix
+rt_acr_park_wait_io ClTop load-acq [[tc+122896]+48] x4 unix
+rt_acr_park_wait_io InboxHead eq 0 x4 unix
+rt_acr_park_wait_io InboxHead load-acq [[tc+122896]+48] x4 unix
+rt_acr_park_wait_io calls rt_acr_show_private w=[tc+122896] holding [tc+122896] x3 unix
+rt_acr_park_wait_io calls rt_acr_show_private w=[tc+122896] x1 unix
+rt_acr_peer_runnext_locked ClSplit load-acq [[&acr_workers_ptr]+1072] x1 unix
+rt_acr_peer_runnext_locked ClSplit load-acq [[&acr_workers_ptr]+304] x1 unix
+rt_acr_peer_runnext_locked ClSplit load-acq [[&acr_workers_ptr]+48] x1 unix
+rt_acr_peer_runnext_locked ClSplit load-acq [[&acr_workers_ptr]+560] x1 unix
+rt_acr_peer_runnext_locked ClSplit load-acq [[&acr_workers_ptr]+816] x1 unix
+rt_acr_peer_runnext_locked ClSplit load-acq [[&acr_workers_ptr][*]] x1 unix
+rt_acr_peer_runnext_locked ClTop load-acq [[&acr_workers_ptr]+1072] x1 unix
+rt_acr_peer_runnext_locked ClTop load-acq [[&acr_workers_ptr]+304] x1 unix
+rt_acr_peer_runnext_locked ClTop load-acq [[&acr_workers_ptr]+48] x1 unix
+rt_acr_peer_runnext_locked ClTop load-acq [[&acr_workers_ptr]+560] x1 unix
+rt_acr_peer_runnext_locked ClTop load-acq [[&acr_workers_ptr]+816] x1 unix
+rt_acr_peer_runnext_locked ClTop load-acq [[&acr_workers_ptr][*]] x1 unix
+rt_acr_peer_runnext_locked ClTop lt [..+128000] x1 unix
+rt_acr_peer_runnext_locked InboxHead load-acq [[&acr_workers_ptr]+1072] x1 unix
+rt_acr_peer_runnext_locked InboxHead load-acq [[&acr_workers_ptr]+304] x1 unix
+rt_acr_peer_runnext_locked InboxHead load-acq [[&acr_workers_ptr]+48] x1 unix
+rt_acr_peer_runnext_locked InboxHead load-acq [[&acr_workers_ptr]+560] x1 unix
+rt_acr_peer_runnext_locked InboxHead load-acq [[&acr_workers_ptr]+816] x1 unix
+rt_acr_peer_runnext_locked InboxHead load-acq [[&acr_workers_ptr][*]] x1 unix
+rt_acr_peer_runnext_locked InboxHead ne 0 x1 unix
+rt_acr_peer_runnext_locked fence sc x1 unix
+rt_acr_pfold calls rt_acr_ensure_sched x1 unix
+rt_acr_pmap_vec calls rt_acr_ensure_sched x1 unix
+rt_acr_reactor_epoll_repoll ClSkipEp+16 load [arg:w+48] x1 unix
+rt_acr_reactor_epoll_repoll ClSkipEp+16 store [arg:w+48] x1 unix
+rt_acr_reactor_epoll_repoll ClSkipEp+8 le 0 x1 unix
+rt_acr_reactor_epoll_repoll ClSkipEp+8 load [arg:w+48] x1 unix
+rt_acr_reactor_epoll_repoll ClSkipEp+8 lt 3 x1 unix
+rt_acr_reactor_epoll_repoll ClSkipEp+8 lt from 0|0[*]|1|2|3|4 x1 unix
+rt_acr_reactor_epoll_repoll ClSkipEp+8 store [arg:w+48] x2 unix
+rt_acr_reactor_epoll_repoll InboxHead load-acq [arg:w+48] x1 unix
+rt_acr_reactor_epoll_repoll InboxHead ne 0 x1 unix
+rt_acr_reactor_poll_shard calls rt_acr_reactor_poll_shard_ex w=arg:w x1 unix
+rt_acr_reactor_poll_shard_ex ClSkipEp+24 load [arg:w+48] x1 unix
+rt_acr_reactor_poll_shard_ex ClSkipEp+24 store [arg:w+48] x1 unix
+rt_acr_reactor_poll_shard_ex ClSkipEp+8 eq 0 x1 unix
+rt_acr_reactor_poll_shard_ex ClSkipEp+8 load [arg:w+48] x1 unix
+rt_acr_reactor_poll_shard_ex ClSkipEp+8 store [arg:w+48] x2 unix
+rt_acr_reactor_poll_shard_ex calls rt_acr_reactor_epoll_repoll w=arg:w x1 unix
+rt_acr_reactor_poll_shard_ex calls rt_acr_uring_repoll w=arg:w x1 unix
+rt_acr_reactor_steal_poll_peers calls rt_acr_reactor_poll_shard_ex w=arg:w x1 unix
+rt_acr_reactor_wait_park_fast ClBot gt [[arg:cw+48]+128000] x2 unix
+rt_acr_reactor_wait_park_fast ClBot le [[arg:cw+48]+127936] x1 unix
+rt_acr_reactor_wait_park_fast ClBot load [arg:cw+48] x2 unix
+rt_acr_reactor_wait_park_fast ClBot load-acq [arg:cw+48] x1 unix
+rt_acr_reactor_wait_park_fast ClSplit load [arg:cw+48] x2 unix
+rt_acr_reactor_wait_park_fast ClTop load-acq [arg:cw+48] x1 unix
+rt_acr_reactor_wait_park_fast InboxHead eq 0 x2 unix
+rt_acr_reactor_wait_park_fast InboxHead load-acq [arg:cw+48] x2 unix
+rt_acr_reactor_wait_park_fast calls rt_acr_show_private w=arg:cw holding arg:cw x1 unix
+rt_acr_reactor_wait_park_fast calls rt_acr_show_private w=arg:cw x1 unix
+rt_acr_reap_actor WinLedger+176 load [arg:act+32] x1 windows
+rt_acr_reap_actor WinLedger+176 ne 0 x1 windows
+rt_acr_reap_actor WinLedger+176 store [arg:act+32] x1 windows
+rt_acr_reap_actor calls rt_acr_free_actor_region act=arg:act holding arg:act+152 x1 windows
+rt_acr_reap_actor calls rt_acr_win_drain_borrows act=arg:act holding arg:act+152 x1 windows
+rt_acr_reap_actor calls rt_acr_win_settle_future act=arg:act holding arg:act+152 x1 windows
+rt_acr_recv ClBot gt [..+128000] x2 unix
+rt_acr_recv ClBot load [[tc+122896]+48] x2 unix
+rt_acr_recv ClSplit load [[tc+122896]+48] x2 unix
+rt_acr_recv calls rt_acr_show_private w=[tc+122896] holding [tc+122888]+64 x2 unix
+rt_acr_recv_mbox_impl calls rt_acr_old_pool_trim_idle w=0 x1 unix
+rt_acr_recv_mbox_impl calls rt_acr_win_force_refuse x1 windows
+rt_acr_recv_vec_kind calls rt_acr_recv x1 unix
+rt_acr_runq_dec_locked ClBot le [[arg:w+48]+127936] x1 all
+rt_acr_runq_dec_locked ClBot load-acq [arg:w+48] x1 all
+rt_acr_runq_dec_locked ClTop load-acq [arg:w+48] x1 all
+rt_acr_runq_dec_locked InboxHead eq 0 x1 all
+rt_acr_runq_dec_locked InboxHead load-acq [arg:w+48] x1 all
+rt_acr_send calls rt_acr_deliver_imm_fast cur_w=0|[tc+122896] x1 unix
+rt_acr_send calls rt_acr_deliver_imm_fast cur_w=[tc+122896] x2 unix
+rt_acr_show_private ClBot load [arg:w+48] x1 unix
+rt_acr_show_private ClSplit store-rel [arg:w+48] x1 unix
+rt_acr_slab_reclaim_idle calls rt_acr_nur_pool_trim_idle w=arg:w x1 unix
+rt_acr_slab_reclaim_idle calls rt_acr_old_pool_trim_idle w=arg:w x2 unix
+rt_acr_spawn_enqueue ClBot ge clCap x1 all
+rt_acr_spawn_enqueue ClBot gt [[arg:cur_w+48]+128000] x1 all
+rt_acr_spawn_enqueue ClBot load [arg:cur_w+48] x2 all
+rt_acr_spawn_enqueue ClBot lt clCap x1 all
+rt_acr_spawn_enqueue ClBot store [arg:cur_w+48] x1 all
+rt_acr_spawn_enqueue ClBot sub [[arg:cur_w+48]+127936]|[[arg:cur_w+48]+130440] x1 all
+rt_acr_spawn_enqueue ClBot sub [[arg:cur_w+48]+130440] x1 all
+rt_acr_spawn_enqueue ClBuf store [arg:cur_w+48] [&clMask]x8 x1 all
+rt_acr_spawn_enqueue ClCtop load [arg:cur_w+48] x1 all
+rt_acr_spawn_enqueue ClCtop store [arg:cur_w+48] x1 all
+rt_acr_spawn_enqueue ClSplit eq 1 x1 all
+rt_acr_spawn_enqueue ClSplit eq 2 x1 all
+rt_acr_spawn_enqueue ClSplit ge clCap x1 all
+rt_acr_spawn_enqueue ClSplit gt 0 x1 all
+rt_acr_spawn_enqueue ClSplit load [arg:cur_w+48] x2 all
+rt_acr_spawn_enqueue ClSplit load-acq [arg:cur_w+48] x1 all
+rt_acr_spawn_enqueue ClSplit store-rel [arg:cur_w+48] x1 all
+rt_acr_spawn_enqueue ClSplit sub [[arg:cur_w+48]+127936] x1 all
+rt_acr_spawn_enqueue ClTop load-acq [arg:cur_w+48] x2 all
+rt_acr_spawn_enqueue calls rt_acr_inbox_push w=arg:w x1 all
+rt_acr_spawn_enqueue calls rt_acr_wake_sleeping_peer skip_w=arg:w x1 all
+rt_acr_spawn_enqueue fence sc x1 all
+rt_acr_spawn_impl ClBot gt [..+127936] x1 unix
+rt_acr_spawn_impl ClBot le [..+130440] x1 unix
+rt_acr_spawn_impl ClBot load [[tc+122896]+48] x1 unix
+rt_acr_spawn_impl ClBot sub [..+127936] x1 unix
+rt_acr_spawn_impl ClCtop load [[tc+122896]+48] x1 unix
+rt_acr_spawn_impl ClCtop store [[tc+122896]+48] x1 unix
+rt_acr_spawn_impl ClTop load-acq [[tc+122896]+48] x1 unix
+rt_acr_spawn_impl calls rt_acr_ensure_sched x1 unix
+rt_acr_spawn_impl calls rt_acr_spawn_enqueue cur_w=[tc+122896] x1 unix
+rt_acr_spawn_impl calls rt_acr_win_force_refuse x2 windows
+rt_acr_tcp_read_pinned calls rt_acr_reactor_wait_park_fast cw=[tc+122896] x1 unix
+rt_acr_try_recv_handoff ClBot gt [..+128000] x2 unix
+rt_acr_try_recv_handoff ClBot load [[tc+122896]+48] x2 unix
+rt_acr_try_recv_handoff ClSplit load [[tc+122896]+48] x2 unix
+rt_acr_try_recv_handoff calls rt_acr_show_private w=[tc+122896] x2 unix
+rt_acr_try_send calls rt_acr_deliver_imm_fast cur_w=0|[tc+122896] x1 unix
+rt_acr_try_send calls rt_acr_deliver_imm_fast cur_w=[tc+122896] x2 unix
+rt_acr_try_steal ClBot ge clCap x2 all
+rt_acr_try_steal ClBot load [arg:w+48] x2 all
+rt_acr_try_steal ClBot lt clCap x2 all
+rt_acr_try_steal ClBot store [arg:w+48] x2 all
+rt_acr_try_steal ClBot sub [[arg:w+48]+127936]|[[arg:w+48]+130440] x2 all
+rt_acr_try_steal ClBot sub [[arg:w+48]+130440] x2 all
+rt_acr_try_steal ClBuf load [[&acr_workers_ptr]+48[*]x256] [&clMask]x8 x1 all
+rt_acr_try_steal ClBuf store [arg:w+48] [&clMask]x8 x2 all
+rt_acr_try_steal ClCtop load [arg:w+48] x2 all
+rt_acr_try_steal ClCtop store [arg:w+48] x2 all
+rt_acr_try_steal ClSplit gt 0 x2 all
+rt_acr_try_steal ClSplit gt 0|0[*]|1|2|3|4 x1 all
+rt_acr_try_steal ClSplit load [arg:w+48] x2 all
+rt_acr_try_steal ClSplit load-acq [[&acr_workers_ptr]+48[*]x256] x2 all
+rt_acr_try_steal ClSplit store-rel [arg:w+48] x2 all
+rt_acr_try_steal ClSplit sub [..+127936] x1 all
+rt_acr_try_steal ClStolen xadd sc [[&acr_workers_ptr]+48[*]x256] x1 all
+rt_acr_try_steal ClTop cas sc [[&acr_workers_ptr]+48[*]x256] x1 all
+rt_acr_try_steal ClTop ge [..+128000] x1 all
+rt_acr_try_steal ClTop load-acq [[&acr_workers_ptr]+48[*]x256] x2 all
+rt_acr_try_steal ClTop load-acq [arg:w+48] x2 all
+rt_acr_try_steal InboxHead load-acq [[&acr_workers_ptr]+48[*]x256] x1 all
+rt_acr_try_steal InboxHead ne 0 x1 all
+rt_acr_try_steal calls rt_acr_inbox_steal w=arg:w v_stc=[[&acr_workers_ptr]+48[*]x256] x1 all
+rt_acr_try_steal calls rt_acr_runq_dec_locked w=[&acr_workers_ptr][*]x256 x1 all
+rt_acr_try_steal calls rt_acr_wake_sleeping_peer skip_w=arg:w x2 all
+rt_acr_try_steal fence sc x1 all
+rt_acr_try_steal frees [&acr_workers_ptr][*]x256 x4 all
+rt_acr_try_steal frees arg:w x2 all
+rt_acr_try_steal takes arg:w x2 all
+rt_acr_try_steal waits for arg:w x2 all
+rt_acr_upb_read_pinned ClBot gt [..+128000] x2 unix
+rt_acr_upb_read_pinned ClBot le [..+127936] x1 unix
+rt_acr_upb_read_pinned ClBot load [[tc+122896]+48] x2 unix
+rt_acr_upb_read_pinned ClBot load-acq [[tc+122896]+48] x1 unix
+rt_acr_upb_read_pinned ClSplit load [[tc+122896]+48] x2 unix
+rt_acr_upb_read_pinned ClTop load-acq [[tc+122896]+48] x1 unix
+rt_acr_upb_read_pinned InboxHead eq 0 x2 unix
+rt_acr_upb_read_pinned InboxHead load-acq [[tc+122896]+48] x2 unix
+rt_acr_upb_read_pinned calls rt_acr_show_private w=[tc+122896] holding [tc+122896] x1 unix
+rt_acr_upb_read_pinned calls rt_acr_show_private w=[tc+122896] x1 unix
+rt_acr_uring_repoll ClBot gt [[arg:w+48]+130440] x1 unix
+rt_acr_uring_repoll ClBot load [arg:w+48] x1 unix
+rt_acr_uring_repoll ClCtop load [arg:w+48] x1 unix
+rt_acr_uring_repoll ClSkipEp+16 load [arg:w+48] x1 unix
+rt_acr_uring_repoll ClSkipEp+16 store [arg:w+48] x1 unix
+rt_acr_uring_repoll ClSkipEp+8 le 0 x1 unix
+rt_acr_uring_repoll ClSkipEp+8 load [arg:w+48] x1 unix
+rt_acr_uring_repoll ClSkipEp+8 lt 3 x1 unix
+rt_acr_uring_repoll ClSkipEp+8 lt from 0|0[*]|1|2|3|4 x1 unix
+rt_acr_uring_repoll ClSkipEp+8 store [arg:w+48] x2 unix
+rt_acr_uring_repoll InboxHead load-acq [arg:w+48] x1 unix
+rt_acr_uring_repoll InboxHead ne 0 x1 unix
+rt_acr_wake_batch_on_worker calls rt_acr_wake_sleeping_peer skip_w=[&acr_workers_ptr][*]x256|arg:w x1 unix
+rt_acr_wake_batch_on_worker calls rt_acr_wake_sleeping_peer_io w=arg:w x1 unix
+rt_acr_wake_from_io calls rt_acr_wake_sleeping_peer skip_w=0|[&acr_workers_ptr][*]x256 x1 windows
+rt_acr_wake_from_io calls rt_acr_wake_sleeping_peer skip_w=[&acr_workers_ptr][*]x256 x1 unix
+rt_acr_wake_sleeping_peer ClSplit gt 0 x1 all
+rt_acr_wake_sleeping_peer ClSplit load-acq [arg:skip_w+48] x1 all
+rt_acr_wake_sleeping_peer ClSplit sub [[arg:skip_w+48]+127936] x1 all
+rt_acr_wake_sleeping_peer ClTop load-acq [arg:skip_w+48] x1 all
+rt_acr_wake_sleeping_peer InboxHead load-acq [arg:skip_w+48] x1 all
+rt_acr_wake_sleeping_peer InboxHead ne 0 x1 all
+rt_acr_wake_sleeping_peer fence sc x1 all
+rt_acr_wake_sleeping_peer_io ClSplit gt 0 x1 unix
+rt_acr_wake_sleeping_peer_io ClSplit load-acq [arg:w+48] x1 unix
+rt_acr_wake_sleeping_peer_io ClSplit sub [[arg:w+48]+127936] x1 unix
+rt_acr_wake_sleeping_peer_io ClTop load-acq [arg:w+48] x1 unix
+rt_acr_wake_sleeping_peer_io fence sc x1 unix
+rt_acr_win_abort_spawn calls rt_acr_free_actor_region act=arg:act x1 windows
+rt_acr_win_abort_spawn calls rt_acr_win_rollback_launch act=arg:act x1 windows
+rt_acr_win_active_attach calls rt_acr_win_cleanup_deadline_locked act=arg:act holding arg:act+64 x1 windows
+rt_acr_win_active_attach frees arg:act+64 x1 windows
+rt_acr_win_active_attach takes arg:act+64 x1 windows
+rt_acr_win_active_attach waits for arg:act+64 x1 windows
+rt_acr_win_active_detach WinLedger+136 eq 0 x1 windows
+rt_acr_win_active_detach WinLedger+136 load tc x1 windows
+rt_acr_win_adopt_nursery WinLedger+48 store tc x1 windows
+rt_acr_win_adopt_nursery WinLedger+48 to rt_acr_win_release tc x1 windows
+rt_acr_win_adopt_nursery WinLedger+56 load tc x1 windows
+rt_acr_win_adopt_nursery WinLedger+56 store tc x1 windows
+rt_acr_win_adopt_nursery WinLedger+56 sub from arg:bytes x1 windows
+rt_acr_win_alloc_tc WinLedger store rt_pal_mmap_anon_raw() x1 windows
+rt_acr_win_alloc_tc WinLedger+16 to rt_acr_win_reserve rt_pal_mmap_anon_raw() x1 windows
+rt_acr_win_alloc_tc WinLedger+32 to rt_acr_win_reserve rt_pal_mmap_anon_raw() x1 windows
+rt_acr_win_alloc_tc WinLedger+8 store rt_pal_mmap_anon_raw() x1 windows
+rt_acr_win_alloc_tc calls rt_acr_win_free_tc tc=rt_pal_mmap_anon_raw() x2 windows
+rt_acr_win_alloc_tc schedTcSize to rt_pal_mmap_anon_raw x1 windows
+rt_acr_win_borrow_acquire WinLedger+168 xadd sc [arg:act+32] x1 windows
+rt_acr_win_borrow_acquire WinLedger+168 xadd sc number x1 windows
+rt_acr_win_borrow_release WinLedger+168 to rt_pal_futex_wake [arg:act+32] x1 windows
+rt_acr_win_borrow_release WinLedger+168 xadd sc [arg:act+32] x1 windows
+rt_acr_win_capture_graph WinLedger+96 load arg:dst x1 windows
+rt_acr_win_cleanup_begin WinLedger+136 eq 0 x1 windows
+rt_acr_win_cleanup_begin WinLedger+136 eq 2 x1 windows
+rt_acr_win_cleanup_begin WinLedger+136 load tc x1 windows
+rt_acr_win_cleanup_begin WinLedger+136 store tc x1 windows
+rt_acr_win_cleanup_begin WinLedger+152 load tc x1 windows
+rt_acr_win_cleanup_begin WinLedger+152 ne 0 x1 windows
+rt_acr_win_cleanup_begin WinLedger+152 store tc x1 windows
+rt_acr_win_cleanup_deadline_locked WinLedger+144 eq 0 x1 windows
+rt_acr_win_cleanup_deadline_locked WinLedger+144 load [arg:act+32] x1 windows
+rt_acr_win_cleanup_deadline_locked WinLedger+144 lt from [&acr_win_exit_deadline] x1 windows
+rt_acr_win_cleanup_deadline_locked WinLedger+144 store [arg:act+32] x1 windows
+rt_acr_win_cleanup_end WinLedger+136 load tc x1 windows
+rt_acr_win_cleanup_end WinLedger+136 ne 0 x1 windows
+rt_acr_win_cleanup_end WinLedger+136 store tc x1 windows
+rt_acr_win_cleanup_end WinLedger+152 eq 0 x1 windows
+rt_acr_win_cleanup_end WinLedger+152 load tc x1 windows
+rt_acr_win_cleanup_end WinLedger+152 lt 0 x1 windows
+rt_acr_win_cleanup_end WinLedger+152 store tc x1 windows
+rt_acr_win_cleanup_end WinLedger+152 sub 1 x1 windows
+rt_acr_win_commit_park calls rt_acr_wake_sleeping_peer skip_w=arg:w x1 windows
+rt_acr_win_commit_park calls rt_acr_win_push_own_locked w=arg:w holding arg:act+64 arg:w x1 windows
+rt_acr_win_commit_park frees arg:act+64 x1 windows
+rt_acr_win_commit_park frees arg:w x1 windows
+rt_acr_win_commit_park takes arg:act+64 x1 windows
+rt_acr_win_commit_park takes arg:w x1 windows
+rt_acr_win_commit_park waits for arg:act+64 x1 windows
+rt_acr_win_commit_park waits for arg:w x1 windows
+rt_acr_win_commit_spawn calls rt_acr_spawn_enqueue cur_w=[tc+122896] x1 windows
+rt_acr_win_commit_spawn calls rt_acr_win_copy_capture dst=rt_acr_alloc_actor_region() x1 windows
+rt_acr_win_commit_spawn calls rt_acr_win_fut_bind act=rt_acr_desc_alloc() x1 windows
+rt_acr_win_commit_spawn calls rt_acr_win_fut_unbind act=rt_acr_desc_alloc() x1 windows
+rt_acr_win_commit_spawn calls rt_acr_win_launch act=rt_acr_desc_alloc() x1 windows
+rt_acr_win_copy_capture WinLedger+80 to rt_acr_win_reserve arg:dst x1 windows
+rt_acr_win_copy_capture WinLedger+96 to rt_acr_win_release arg:dst x1 windows
+rt_acr_win_copy_capture WinLedger+96 to rt_acr_win_reserve arg:dst x1 windows
+rt_acr_win_copy_capture calls rt_acr_win_capture_graph dst=arg:dst x1 windows
+rt_acr_win_dio_attach calls rt_acr_win_cleanup_deadline_locked act=arg:act holding arg:act+64 x1 windows
+rt_acr_win_dio_attach frees arg:act+64 x1 windows
+rt_acr_win_dio_attach waits for arg:act+64 x1 windows
+rt_acr_win_dio_dead_exit WinLedger+136 eq 0 x1 windows
+rt_acr_win_dio_dead_exit WinLedger+136 load tc x1 windows
+rt_acr_win_dio_detach WinLedger+136 eq 0 x1 windows
+rt_acr_win_dio_detach WinLedger+136 load tc x1 windows
+rt_acr_win_dispatch WinLedger+136 eq 0 x1 windows
+rt_acr_win_dispatch WinLedger+136 load [arg:act+32] x1 windows
+rt_acr_win_dispatch calls rt_acr_reap_actor act=arg:act x1 windows
+rt_acr_win_dns_own_attach WinLedger+176 load tc x1 windows
+rt_acr_win_dns_own_attach WinLedger+176 store tc x1 windows
+rt_acr_win_dns_own_claim WinLedger+176 eq 0 x1 windows
+rt_acr_win_dns_own_claim WinLedger+176 load tc x1 windows
+rt_acr_win_dns_own_claim WinLedger+176 ne 0 x2 windows
+rt_acr_win_dns_own_claim WinLedger+176 store tc x1 windows
+rt_acr_win_drain_borrows WinLedger+168 eq 0 x1 windows
+rt_acr_win_drain_borrows WinLedger+168 load-acq [arg:act+32] x1 windows
+rt_acr_win_drain_borrows WinLedger+168 lt 0 x1 windows
+rt_acr_win_drain_borrows WinLedger+168 to rt_acr_win_wait_until [arg:act+32] x1 windows
+rt_acr_win_expire calls rt_acr_wake_sleeping_peer skip_w=arg:w x1 windows
+rt_acr_win_expire calls rt_acr_win_push_own_locked w=arg:w holding [[arg:w+24]+24]+64 arg:w x1 windows
+rt_acr_win_expire frees [[arg:w+24]+24]+64 x1 windows
+rt_acr_win_expire frees arg:w x4 windows
+rt_acr_win_expire takes [[arg:w+24]+24]+64 x1 windows
+rt_acr_win_expire takes arg:w x2 windows
+rt_acr_win_expire waits for [[arg:w+24]+24]+64 x1 windows
+rt_acr_win_expire waits for arg:w x2 windows
+rt_acr_win_force_poll WinLedger+136 eq 0 x1 windows
+rt_acr_win_force_poll WinLedger+136 eq 2 x1 windows
+rt_acr_win_force_poll WinLedger+136 load tc x1 windows
+rt_acr_win_force_poll WinLedger+136 store tc x3 windows
+rt_acr_win_force_poll WinLedger+152 load tc x1 windows
+rt_acr_win_force_poll WinLedger+152 ne 0 x1 windows
+rt_acr_win_force_poll calls rt_acr_win_cleanup_deadline_locked act=arg:act holding arg:act+64 x1 windows
+rt_acr_win_force_poll frees arg:act+64 x1 windows
+rt_acr_win_force_poll takes arg:act+64 x1 windows
+rt_acr_win_force_poll waits for arg:act+64 x1 windows
+rt_acr_win_force_refuse WinLedger+136 eq 2 x1 windows
+rt_acr_win_force_refuse WinLedger+136 load tc x1 windows
+rt_acr_win_free_tc WinLedger load arg:tc x1 windows
+rt_acr_win_free_tc WinLedger ne arg:tc x1 windows
+rt_acr_win_free_tc WinLedger to rt_acr_win_release arg:tc x1 windows
+rt_acr_win_free_tc WinLedger+112 to rt_acr_win_release arg:tc x1 windows
+rt_acr_win_free_tc WinLedger+128 load arg:tc x1 windows
+rt_acr_win_free_tc WinLedger+128 ne 0 x1 windows
+rt_acr_win_free_tc WinLedger+48 to rt_acr_win_release arg:tc x1 windows
+rt_acr_win_free_tc WinLedger+56 load arg:tc x2 windows
+rt_acr_win_free_tc WinLedger+56 ne 0 x1 windows
+rt_acr_win_free_tc WinLedger+56 sub from 0 x1 windows
+rt_acr_win_free_tc WinLedger+64 to rt_acr_win_release arg:tc x1 windows
+rt_acr_win_free_tc WinLedger+80 to rt_acr_win_release arg:tc x1 windows
+rt_acr_win_free_tc WinLedger+96 to rt_acr_win_release arg:tc x1 windows
+rt_acr_win_fut_bind WinLedger+160 load [arg:act+32] x1 windows
+rt_acr_win_fut_bind WinLedger+160 ne 0 x1 windows
+rt_acr_win_fut_bind WinLedger+160 store [arg:act+32] x1 windows
+rt_acr_win_fut_unbind WinLedger+160 eq 0 x1 windows
+rt_acr_win_fut_unbind WinLedger+160 load [arg:act+32] x1 windows
+rt_acr_win_fut_unbind WinLedger+160 store [arg:act+32] x1 windows
+rt_acr_win_fut_wait calls rt_acr_win_force_refuse x1 windows
+rt_acr_win_gc_run calls rt_acr_old_free p=0|tc.nursery-start|tc.old-alt-start x4 windows
+rt_acr_win_gc_run calls rt_acr_old_free p=rt_acr_old_alloc()|tc.old-start x1 windows
+rt_acr_win_gc_run calls rt_acr_old_free p=tc.nursery-start x2 windows
+rt_acr_win_gc_run calls rt_acr_win_adopt_nursery bytes=0|0[*]|tc.old-alt-end|tc.old-alt-end[*] x2 windows
+rt_acr_win_idle calls rt_acr_win_pick w=arg:w x1 windows
+rt_acr_win_join_array calls rt_acr_win_free_tc tc=[arg:base+48[*]x256] x1 windows
+rt_acr_win_launch WinLedger to rt_acr_win_refund [arg:act+32] x1 windows
+rt_acr_win_launch WinLedger+128 load [arg:act+32] x1 windows
+rt_acr_win_launch WinLedger+128 ne 0 x1 windows
+rt_acr_win_launch WinLedger+128 store [arg:act+32] x1 windows
+rt_acr_win_old_map WinLedger load tc x1 windows
+rt_acr_win_old_map WinLedger ne tc x1 windows
+rt_acr_win_old_map WinLedger+104 store tc x1 windows
+rt_acr_win_old_map WinLedger+112 eq 0 x1 windows
+rt_acr_win_old_map WinLedger+112 load tc x1 windows
+rt_acr_win_old_map WinLedger+112 store tc x1 windows
+rt_acr_win_old_map WinLedger+120 store tc x1 windows
+rt_acr_win_old_map WinLedger+128 eq 0 x1 windows
+rt_acr_win_old_map WinLedger+128 load tc x1 windows
+rt_acr_win_old_map WinLedger+128 store tc x1 windows
+rt_acr_win_old_map WinLedger+136 store tc x1 windows
+rt_acr_win_old_map WinLedger+144 eq 0 x1 windows
+rt_acr_win_old_map WinLedger+144 load tc x1 windows
+rt_acr_win_old_map WinLedger+144 store tc x1 windows
+rt_acr_win_old_map WinLedger+152 store tc x1 windows
+rt_acr_win_old_map WinLedger+80 eq 0 x1 windows
+rt_acr_win_old_map WinLedger+80 load tc x1 windows
+rt_acr_win_old_map WinLedger+80 store tc x1 windows
+rt_acr_win_old_map WinLedger+88 store tc x1 windows
+rt_acr_win_old_map WinLedger+96 eq 0 x1 windows
+rt_acr_win_old_map WinLedger+96 load tc x1 windows
+rt_acr_win_old_map WinLedger+96 store tc x1 windows
+rt_acr_win_pick ClBot gt [[arg:w+48]+130440] x1 windows
+rt_acr_win_pick ClBot load [arg:w+48] x1 windows
+rt_acr_win_pick ClBuf load [arg:w+48] [&clMask]x8 x1 windows
+rt_acr_win_pick ClCtop load [arg:w+48] x1 windows
+rt_acr_win_pick ClCtop store [arg:w+48] x2 windows
+rt_acr_win_pick ClSplit load [arg:w+48] x1 windows
+rt_acr_win_pick ClSplit lt [[arg:w+48]+130432] x1 windows
+rt_acr_win_pick ClSplit store-rel [arg:w+48] x1 windows
+rt_acr_win_pick ClStolen load-acq [arg:w+48] x1 windows
+rt_acr_win_pick ClStolen ne 0 x1 windows
+rt_acr_win_pick ClStolen xchg sc [arg:w+48] x1 windows
+rt_acr_win_pick ClTop cas sc [arg:w+48] x1 windows
+rt_acr_win_pick ClTop eq [[arg:w+48]+130432] x1 windows
+rt_acr_win_pick ClTop ge [[arg:w+48]+128000]|[[arg:w+48]+128000]+1|[[arg:w+48]+128000]+2|[[arg:w+48]+128000]+3|[[arg:w+48]+128000]+4|[[arg:w+48]+128000][*] x1 windows
+rt_acr_win_pick ClTop load-acq [arg:w+48] x1 windows
+rt_acr_win_pick InboxHead eq 0 x1 windows
+rt_acr_win_pick InboxHead load-acq [arg:w+48] x1 windows
+rt_acr_win_pick calls rt_acr_inbox_drain tc=[arg:w+48] x1 windows
+rt_acr_win_pick calls rt_acr_try_steal w=arg:w x1 windows
+rt_acr_win_push_own_locked ClSplit load [arg:w+48] x1 windows
+rt_acr_win_push_own_locked ClTop ge [[arg:w+48]+128000] x1 windows
+rt_acr_win_push_own_locked ClTop load-acq [arg:w+48] x1 windows
+rt_acr_win_push_own_locked InboxHead eq 0 x1 windows
+rt_acr_win_push_own_locked InboxHead load-acq [arg:w+48] x1 windows
+rt_acr_win_rollback_launch WinLedger to rt_acr_win_refund [arg:act+32] x1 windows
+rt_acr_win_rollback_launch WinLedger+128 eq 0 x1 windows
+rt_acr_win_rollback_launch WinLedger+128 load [arg:act+32] x1 windows
+rt_acr_win_rollback_launch calls rt_acr_free_actor_region act=arg:act x1 windows
+rt_acr_win_self_kill WinLedger+136 eq 2 x1 windows
+rt_acr_win_self_kill WinLedger+136 load tc x1 windows
+rt_acr_win_settle_future WinLedger+160 eq 0 x1 windows
+rt_acr_win_settle_future WinLedger+160 load [arg:act+32] x1 windows
+rt_acr_win_settle_future WinLedger+160 store [arg:act+32] x1 windows
+rt_acr_win_start_admitted calls rt_acr_win_alloc_tc x1 windows
+rt_acr_win_swap_nursery WinLedger+16 eq from arg:mem x1 windows
+rt_acr_win_swap_nursery WinLedger+16 load tc x1 windows
+rt_acr_win_swap_nursery WinLedger+48 store tc x1 windows
+rt_acr_win_swap_nursery WinLedger+48 to rt_acr_win_release tc x1 windows
+rt_acr_win_swap_nursery WinLedger+56 load tc x1 windows
+rt_acr_win_swap_nursery WinLedger+56 store tc x1 windows
+rt_acr_win_swap_nursery WinLedger+56 sub from 0|arg:bytes x1 windows
+rt_acr_win_thread_join calls rt_acr_win_free_tc tc=[arg:rec+16] x1 windows
+rt_acr_win_thread_start calls rt_acr_win_alloc_tc x1 windows
+rt_acr_win_thread_start calls rt_acr_win_free_tc tc=rt_acr_win_alloc_tc() x1 windows
+rt_acr_win_unpark_signal calls rt_acr_wake_sleeping_peer skip_w=index[&-2] x1 windows
+rt_acr_worker_entry ClBot ge 16 x4 unix
+rt_acr_worker_entry ClBot ge clCap x4 unix
+rt_acr_worker_entry ClBot gt [[arg:w+48]+127936] x4 unix
+rt_acr_worker_entry ClBot gt [[arg:w+48]+128000] x6 unix
+rt_acr_worker_entry ClBot gt [[arg:w+48]+130440] x3 unix
+rt_acr_worker_entry ClBot gt [tc+127936] x5 unix
+rt_acr_worker_entry ClBot gt [tc+128000] x2 unix
+rt_acr_worker_entry ClBot gt [tc+130440] x2 unix
+rt_acr_worker_entry ClBot le [[arg:w+48]+127936] x1 unix
+rt_acr_worker_entry ClBot le [[arg:w+48]+130440] x5 unix
+rt_acr_worker_entry ClBot le [tc+127936] x3 unix
+rt_acr_worker_entry ClBot load [arg:w+48] x17 unix
+rt_acr_worker_entry ClBot load tc x12 unix
+rt_acr_worker_entry ClBot lt clCap x4 unix
+rt_acr_worker_entry ClBot store [arg:w+48] x16 unix
+rt_acr_worker_entry ClBot store tc x6 unix
+rt_acr_worker_entry ClBot sub 1 x3 unix
+rt_acr_worker_entry ClBot sub 8 x4 unix
+rt_acr_worker_entry ClBot sub [[arg:w+48]+127936] x4 unix
+rt_acr_worker_entry ClBot sub [[arg:w+48]+127936]|[[arg:w+48]+130440] x4 unix
+rt_acr_worker_entry ClBot sub [[arg:w+48]+128000] x4 unix
+rt_acr_worker_entry ClBot sub [[arg:w+48]+130440] x4 unix
+rt_acr_worker_entry ClBot sub [tc+127936] x3 unix
+rt_acr_worker_entry ClBot sub from clCap x3 unix
+rt_acr_worker_entry ClBuf load [arg:w+48] [&clMask]x8 x12 unix
+rt_acr_worker_entry ClBuf store [arg:w+48] [&clMask]x8 x4 unix
+rt_acr_worker_entry ClBuf store tc [&clMask]x8 x6 unix
+rt_acr_worker_entry ClCtop load [arg:w+48] x15 unix
+rt_acr_worker_entry ClCtop load tc x2 unix
+rt_acr_worker_entry ClCtop store [arg:w+48] x21 unix
+rt_acr_worker_entry ClCtop store tc x3 unix
+rt_acr_worker_entry ClSkipEp eq 0 x1 unix
+rt_acr_worker_entry ClSkipEp load tc x1 unix
+rt_acr_worker_entry ClSkipEp ne 0 x1 unix
+rt_acr_worker_entry ClSkipEp store tc x1 unix
+rt_acr_worker_entry ClSplit gt [[arg:w+48]+130440] x3 unix
+rt_acr_worker_entry ClSplit load [arg:w+48] x13 unix
+rt_acr_worker_entry ClSplit load tc x2 unix
+rt_acr_worker_entry ClSplit lt [[arg:w+48]+130432] x3 unix
+rt_acr_worker_entry ClSplit store [arg:w+48] x3 unix
+rt_acr_worker_entry ClSplit store-rel [arg:w+48] x17 unix
+rt_acr_worker_entry ClSplit store-rel tc x8 unix
+rt_acr_worker_entry ClSplit sub 1 x3 unix
+rt_acr_worker_entry ClStolen load-acq tc x3 unix
+rt_acr_worker_entry ClStolen ne 0 x3 unix
+rt_acr_worker_entry ClStolen xchg sc tc x3 unix
+rt_acr_worker_entry ClTop cas sc [arg:w+48] x6 unix
+rt_acr_worker_entry ClTop eq [[arg:w+48]+128000]+-1 x3 unix
+rt_acr_worker_entry ClTop eq [[arg:w+48]+130432] x3 unix
+rt_acr_worker_entry ClTop ge [[arg:w+48]+128000]|[[arg:w+48]+128000]+1|[[arg:w+48]+128000]+2|[[arg:w+48]+128000]+3|[[arg:w+48]+128000]+4|[[arg:w+48]+128000][*] x3 unix
+rt_acr_worker_entry ClTop load-acq [arg:w+48] x15 unix
+rt_acr_worker_entry ClTop load-acq tc x8 unix
+rt_acr_worker_entry ClTop lt [[arg:w+48]+128000]+-1 x3 unix
+rt_acr_worker_entry InboxHead eq 0 x11 unix
+rt_acr_worker_entry InboxHead load-acq [arg:w+48] x6 unix
+rt_acr_worker_entry InboxHead load-acq tc x20 unix
+rt_acr_worker_entry InboxHead ne 0 x15 unix
+rt_acr_worker_entry calls rt_acr_inbox_drain tc=tc x5 unix
+rt_acr_worker_entry calls rt_acr_peer_runnext_locked x2 unix
+rt_acr_worker_entry calls rt_acr_runq_dec_locked w=arg:w holding arg:w x1 unix
+rt_acr_worker_entry calls rt_acr_runq_dec_locked w=arg:w x2 unix
+rt_acr_worker_entry calls rt_acr_show_private w=arg:w x2 unix
+rt_acr_worker_entry calls rt_acr_try_steal w=arg:w x3 unix
+rt_acr_worker_entry calls rt_acr_wake_sleeping_peer skip_w=arg:w x10 unix
+rt_acr_worker_entry calls rt_acr_win_dispatch act=rt_acr_win_idle()|rt_acr_win_pick() x1 windows
+rt_acr_worker_entry calls rt_acr_win_pick w=arg:w x1 windows
+rt_acr_worker_entry fence sc x10 unix
+rt_acr_worker_entry frees [arg:w+88]+64 x1 unix
+rt_acr_worker_entry frees [arg:w+96]+64 x1 unix
+rt_acr_worker_entry frees arg:w x21 unix
+rt_acr_worker_entry takes [arg:w+88]+64 x1 unix
+rt_acr_worker_entry takes arg:w x6 unix
+rt_acr_worker_entry waits for [arg:w+88]+64 x1 unix
+rt_acr_worker_entry waits for arg:w x9 unix
+rt_fatal_str calls rt_win_bt_save x1 windows
+rt_w1s_rem_try_grow WinLedger eq tc x1 windows
+rt_w1s_rem_try_grow WinLedger load tc x1 windows
+rt_w1s_rem_try_grow WinLedger+32 eq 0 x2 windows
+rt_w1s_rem_try_grow WinLedger+32 eq [tc+130848] x1 windows
+rt_w1s_rem_try_grow WinLedger+32 le 0 x1 windows
+rt_w1s_rem_try_grow WinLedger+32 load tc x2 windows
+rt_w1s_rem_try_grow WinLedger+64 load tc x1 windows
+rt_w1s_rem_try_grow WinLedger+64 ne 0 x1 windows
+rt_w1s_rem_try_grow WinLedger+64 store tc x2 windows
+rt_w1s_rem_try_grow WinLedger+72 load tc x1 windows
+rt_w1s_rem_try_grow WinLedger+72 store tc x2 windows
+rt_w2p_cpend_claim WinLedger to rt_w2p_cpend_scan number x1 windows
+rt_w2p_tcp_conn_loop calls rt_w2p_cpend_claim x1 windows
+rt_win_bt_save WinLedger eq tc x1 windows
+rt_win_bt_save WinLedger load tc x1 windows
