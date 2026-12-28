@@ -1,0 +1,1131 @@
+;;; tests/ml/rt_aln/parity/test_q4_simd_fast.aln -- Q4_0 and Q8_0 SIMD kernels against scalar models
+;;;
+;;; ext/ml/rt_aln/cpu/q4_simd_fast.als is freestanding Typed Alien-S, so this suite compiles it with the compiler under
+;;; test to a flat position-independent image, maps that image executable and calls it through the C ABI. Neither a C
+;;; compiler nor a linker is involved. Each buffer has its exact size and touches an inaccessible page. Every expected
+;;; value comes from the scalar decoder below, which reads one weight at a time from the format definition. On an AArch64
+;;; CPU with DotProd the same cases run again on the --a64-dotprod image. On another host the AArch64 images, with and
+;;; without DotProd, run a shorter list under qemu-aarch64, checked by the same scalar decoder.
+;;;
+;;; Timings are printed, never asserted: the host is shared and the process is not pinned. ALIEN_Q4_BENCH=0 leaves out
+;;; the thread pool and the timings, for Valgrind. ALIEN_BIN names another compiler than build/alien.
+
+(import cpu.simd_kernels :as sk)
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-mmap "mmap" ((addr u64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-open "open" ((path c-str) (flags i32)) -> i32)
+(extern-c c-creat "creat" ((path c-str) (mode i32)) -> i32)
+(extern-c c-read "read" ((fd i32) (p c-ptr) (n u64)) -> i64)
+(extern-c c-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+
+;; ---- Checks and memory ----
+
+;; Stops the suite at the first mismatch.
+(def- check ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "Q4/Q8 SIMD kernel mismatch: " label))))
+
+;; Bytes of workspace that every kernel requires.
+(def- WS-BYTES () -> i64 21824)
+;; Bytes of one guarded region.
+(def- REGION-BYTES () -> i64 8388608)
+
+;; Page size of this host: sysconf(_SC_PAGESIZE), which is 30 on Linux. AArch64 kernels also use 16 and 64 KiB.
+(def- page-bytes () -> i64 !ffi
+  (let ((n (c-sysconf 30)))
+    (check (and (fx> n 0) (fx= (fxmod (REGION-BYTES) n) 0)) "page size")
+    n))
+
+;; Maps a zeroed region with an inaccessible page on both sides.
+(def- region () -> i64 !ffi
+  (let* ((page (page-bytes)) (p (c-mmap 0 (fx+ (REGION-BYTES) (fx* page 2)) 3 34 -1 0)))
+    (check (and (fx> p 0) (fx= (c-mprotect p page 0) 0)
+                (fx= (c-mprotect (fx+ p (fx+ (REGION-BYTES) page)) page 0) 0)) "mmap")
+    (fx+ p page)))
+;; Unmaps a region.
+(def- unmap! ((r i64)) -> i64 !ffi (c-munmap (fx- r (page-bytes)) (fx+ (REGION-BYTES) (fx* (page-bytes) 2))))
+;; Address of an n-byte buffer in region r that ends at the upper guard page, or starts at the lower one.
+(def- place ((r i64) (n i64) (low bool)) -> i64 (if low r (fx- (fx+ r (REGION-BYTES)) n)))
+
+;; Calls f on each element of xs.
+(def- (each a !e) ((xs (list a)) (f (fn (a) i64 !e))) -> i64 !e
+  (if (null xs) 0 (progn (f (car xs)) (each (cdr xs) f))))
+;; Reads f32 element i of p.
+(def- rf ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Writes f32 element i of p.
+(def- wf ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+;; Bits of f32 element i of p.
+(def- rb ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+;; Absolute value.
+(def- fabs ((v f64)) -> f64 (if (f64< v 0.0) (f64- 0.0 v) v))
+;; True when a <= b; false when either is NaN.
+(def- at-most? ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+;; Next state of a 31-bit linear congruential generator.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+;; The 15 well mixed bits of a generator state.
+(def- r15 ((x i64)) -> i64 (fxshr x 16))
+
+;; ---- Kernels ----
+
+;; The kernels under test: GEMM with f32 rows, GEMV, and GEMM with Q8_0 rows, each for both weight formats. Last is the
+;; overlap check.
+(struct Lib (code i64) (size i64) (gemm4 i64) (gemm8 i64) (gemv4 i64) (gemv8 i64) (int4 i64) (int8 i64) (overlap i64))
+
+;; One call. kind is 'gemm, 'gemv or 'int; q4 selects Q4_0 weights. Bit 0 of wide selects binary32 weight scales and bit
+;; 1, for 'int only, binary32 activation scales. al, wl, cl and sl are byte lengths.
+(struct Call (kind sym) (q4 bool) (m i64) (n i64) (k i64) (a i64) (al i64) (lda i64) (w i64) (wl i64) (wide i64)
+  (c i64) (cl i64) (ldc i64) (ws i64) (sl i64))
+
+;; The numeric fields of a call, in order. As plain integers they can also hold sizes past the fixnum range.
+(def- call-args ((x Call)) -> (list int)
+  (list (call-m x) (call-n x) (call-k x) (call-a x) (call-al x) (call-lda x) (call-w x) (call-wl x) (call-wide x)
+        (call-c x) (call-cl x) (call-ldc x) (call-ws x) (call-sl x)))
+
+;; Runs a kernel on a list of numeric fields and returns its status.
+(def- invoke-args ((l Lib) (kind sym) (q4 bool) (v (list int))) -> i64 !ffi
+  (let ((m (nth 0 v)) (n (nth 1 v)) (k (nth 2 v)) (a (nth 3 v)) (al (nth 4 v)) (lda (nth 5 v)) (w (nth 6 v)) (wl (nth 7 v))
+        (wide (nth 8 v)) (c (nth 9 v)) (cl (nth 10 v)) (ldc (nth 11 v)) (ws (nth 12 v)) (sl (nth 13 v)))
+    (cond
+      ((eq kind 'gemm)
+       (call-c-fn (c-fn (i64 i64 i64 c-ptr i64 i64 c-ptr i64 i64 c-ptr i64 i64 c-ptr i64) -> i64)
+         (if q4 (lib-gemm4 l) (lib-gemm8 l)) m n k a al lda w wl wide c cl ldc ws sl))
+      ((eq kind 'gemv)
+       (call-c-fn (c-fn (i64 i64 c-ptr i64 i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64)
+         (if q4 (lib-gemv4 l) (lib-gemv8 l)) n k w wl wide a al c cl ws sl))
+      (t
+       (call-c-fn (c-fn (i64 i64 i64 c-ptr i64 c-ptr i64 i64 c-ptr i64 i64 c-ptr i64) -> i64)
+         (if q4 (lib-int4 l) (lib-int8 l)) m n k a al w wl wide c cl ldc ws sl)))))
+
+;; Status of the stand-alone overlap check for a layout (a al w wl c cl ws sl).
+(def- overlap ((l Lib) (v (list int))) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64) (lib-overlap l)
+    (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v) (nth 4 v) (nth 5 v) (nth 6 v) (nth 7 v)))
+
+;; Runs a call and returns the kernel's status.
+(def- invoke ((l Lib) (x Call)) -> i64 !ffi (invoke-args l (call-kind x) (call-q4 x) (call-args x)))
+
+;; ---- Scalar model of the block formats ----
+
+;; Bytes of one block.
+(def- block-bytes ((q4 bool) (wide i64)) -> i64 (fx+ (if q4 18 34) (fx* wide 2)))
+;; Blocks that hold k weights.
+(def- blocks ((k i64)) -> i64 (fx/ (fx+ k 31) 32))
+
+;; Weight p of the row that starts at w, without its scale.
+(def- raw-weight ((w i64) (q4 bool) (wide i64) (p i64)) -> i64 !ffi
+  (let ((q (fx+ w (fx+ (fx* (fx/ p 32) (block-bytes q4 wide)) (fx+ 2 (fx* wide 2))))) (i (fxand p 31)))
+    (cond
+      ((not q4) (fx- (fxxor (ffi-read-u8 q i) 128) 128))
+      ((fx< i 16) (fx- (fxand (ffi-read-u8 q i) 15) 8))
+      (t (fx- (fxshr (ffi-read-u8 q (fx- i 16)) 4) 8)))))
+
+;; Scale of the block that holds weight p.
+(def- scale-of ((w i64) (q4 bool) (wide i64) (p i64)) -> f64 !ffi
+  (let ((b (fx+ w (fx* (fx/ p 32) (block-bytes q4 wide)))))
+    (if (fx= wide 1) (ffi-read-f32 b 0) (f16-bits->f32 (ffi-read-u16 b 0)))))
+
+;; Element p of activation row i.
+(def- act ((x Call) (i i64) (p i64)) -> f64 !ffi
+  (if (eq (call-kind x) 'int)
+    (let* ((aw (fxshr (call-wide x) 1)) (row (fx+ (call-a x) (fx* i (fx* (blocks (call-k x)) (block-bytes nil aw))))))
+      (f64* (scale-of row nil aw p) (f64 (raw-weight row nil aw p))))
+    (rf (call-a x) (fx+ (fx* i (call-lda x)) p))))
+
+;; In-order f64 sum of the terms of cell (i, j), or of their absolute values.
+(def- cell ((x Call) (i i64) (row i64) (mag bool) (p i64) (acc f64)) -> f64 !ffi
+  (if (fx>= p (call-k x)) acc
+    (let* ((ww (fxand (call-wide x) 1))
+           (v (f64* (act x i p) (f64* (scale-of row (call-q4 x) ww p) (f64 (raw-weight row (call-q4 x) ww p))))))
+      (cell x i row mag (fx+ p 1) (f64+ acc (if mag (fabs v) v))))))
+
+;; ---- Inputs ----
+
+;; Bit pattern that fills outputs and padding: a quiet NaN, so any use of it shows up.
+(def- CANARY () -> i64 2143363327)
+
+;; Writes n copies of the canary.
+(def- fill-canary! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-i32 p (fx* i 4) (CANARY)) (fill-canary! p (fx+ i 1) n))))
+
+;; Fills nb blocks with random weights. Exact scales are plus or minus 0.5, 1 or 2; others use the whole mantissa, and
+;; some binary16 ones are subnormal.
+(def- fill-blocks! ((p i64) (q4 bool) (wide i64) (exact bool) (nb i64) (i i64) (j i64) (x i64)) -> i64 !ffi
+  (let ((bb (block-bytes q4 wide)))
+    (cond
+      ((fx>= i nb) x)
+      ((fx< j bb) (progn (ffi-write-u8 p (fx+ (fx* i bb) j) (fxand (r15 x) 255)) (fill-blocks! p q4 wide exact nb i (fx+ j 1) (lcg x))))
+      (t
+       (let* ((b (fx+ p (fx* i bb)))
+              (r (r15 x))
+              (sign (fx* (fxand r 1) 32768))
+              (e (fxmod (fxshr r 1) 3)))
+         (cond
+           (exact
+            (let ((v (f64* (if (fx= sign 0) 0.5 -0.5) (f64 (fxshl 1 e)))))
+              (if (fx= wide 1) (ffi-write-f32 b 0 v) (ffi-write-u16 b 0 (fx+ sign (fx* (fx+ 14 e) 1024))))))
+           ((fx= wide 1)
+            (ffi-write-f32 b 0 (f64/ (f64 (fx- r 16384)) 77777.0)))
+           (t
+            (ffi-write-u16 b 0 (fx+ sign (fx+ (fx* (fxmod r 17) 1024) (fxand (fxshr r 4) 1023))))))
+         (fill-blocks! p q4 wide exact nb (fx+ i 1) 0 (lcg x)))))))
+
+;; Fills an m x k f32 matrix, with canaries between rows. Exact values are multiples of 0.5 in [-4, 4).
+(def- fill-dense! ((p i64) (len i64) (k i64) (lda i64) (exact bool) (i i64) (x i64)) -> i64 !ffi
+  (if (fx>= i len) x
+    (progn
+      (if (fx>= (fxmod i lda) k) (ffi-write-i32 p (fx* i 4) (CANARY))
+        (wf p i (if exact (f64* 0.5 (f64 (fx- (fxand (r15 x) 15) 8))) (f64/ (f64 (fx- (r15 x) 16384)) 4099.0))))
+      (fill-dense! p len k lda exact (fx+ i 1) (lcg x)))))
+
+;; ---- Comparison ----
+
+;; Text that names a call.
+(def- describe ((x Call)) -> str
+  (cat (str (call-kind x)) (if (call-q4 x) " Q4_0" " Q8_0") " wide=" (str (call-wide x)) " m=" (str (call-m x))
+       " n=" (str (call-n x)) " k=" (str (call-k x))))
+
+;; Checks output elements [q, len): canaries between rows, and cells equal to the model when exact, otherwise within
+;; 2^-21 of the sum of absolute terms.
+(def- compare ((x Call) (exact bool) (q i64) (len i64)) -> i64 !ffi
+  (if (fx>= q len) 0
+    (let ((i (fx/ q (call-ldc x))) (j (fxmod q (call-ldc x))) (c (call-c x)))
+      (if (fx>= j (call-n x)) (check (fx= (rb c q) (CANARY)) (cat (describe x) " wrote between rows at " (str q)))
+        (let* ((row (fx+ (call-w x) (fx* j (fx* (blocks (call-k x)) (block-bytes (call-q4 x) (fxand (call-wide x) 1))))))
+               (want (cell x i row nil 0 0.0)) (got (rf c q))
+               (tol (if exact 0.0 (f64* 0.000000476837158203125 (cell x i row t 0 0.0)))))
+          (check (at-most? (fabs (f64- got want)) tol)
+                 (cat (describe x) " cell " (str i) "," (str j) ": got " (f64->str got) ", want " (f64->str want)))))
+      (compare x exact (fx+ q 1) len))))
+
+;; The guarded regions of the activations, weights, output and workspace.
+(struct Mem (a i64) (w i64) (c i64) (ws i64))
+
+;; Builds the inputs of one shape in exact-size buffers.
+(def- setup ((g Mem) (kind sym) (q4 bool) (wide i64) (m i64) (n i64) (k i64) (exact bool) (low bool)) -> Call !ffi
+  (let* ((lda (if (eq kind 'gemm) (fx+ k 3) k)) (ldc (if (eq kind 'gemv) n (fx+ n 2)))
+         (nb (blocks k)) (wl (fx* (fx* n nb) (block-bytes q4 (fxand wide 1))))
+         (al (if (eq kind 'int) (fx* (fx* m nb) (block-bytes nil (fxshr wide 1))) (fx* (fx+ (fx* (fx- m 1) lda) k) 4)))
+         (cl (fx* (fx+ (fx* (fx- m 1) ldc) n) 4))
+         (a (place (mem-a g) al low)) (w (place (mem-w g) wl low)) (c (place (mem-c g) cl low))
+         (seed (fx+ (fx* m 7919) (fx+ (fx* n 104729) (fx+ k (fx* wide 31))))))
+    (fill-blocks! w q4 (fxand wide 1) exact (fx* n nb) 0 0 (lcg seed))
+    (if (eq kind 'int) (fill-blocks! a nil (fxshr wide 1) exact (fx* m nb) 0 0 (lcg (fx+ seed 1)))
+      (fill-dense! a (fx/ al 4) k lda exact 0 (lcg (fx+ seed 1))))
+    (fill-canary! c 0 (fx/ cl 4))
+    (make-call kind q4 m n k a al lda w wl wide c cl ldc (place (mem-ws g) (WS-BYTES) low) (WS-BYTES))))
+
+;; Runs one shape on a workspace full of NaNs and checks every output element.
+(def- shape-case ((l Lib) (g Mem) (kind sym) (q4 bool) (wide i64) (m i64) (n i64) (k i64) (exact bool) (low bool)) -> i64 !ffi
+  (let ((x (setup g kind q4 wide m n k exact low)))
+    (ffi-memset (call-ws x) 255 (WS-BYTES))
+    (check (fx= (invoke l x) 0) (cat (describe x) " status"))
+    (compare x exact 0 (fx/ (call-cl x) 4))))
+
+;; Both formats and every scale width of one shape, with alternating buffer placement and operand kind.
+(def- shape-all ((l Lib) (g Mem) (m i64) (n i64) (k i64) (wide i64)) -> i64 !ffi
+  (if (fx= wide 4) 0
+    (let ((exact (fx= (fxand (fx+ (fx+ m n) k) 1) 0)) (low (fx= (fxand wide 1) 0)))
+      (shape-case l g 'int t wide m n k exact low)
+      (shape-case l g 'int nil wide m n k exact low)
+      (if (fx> wide 1) 0
+        (progn
+          (shape-case l g 'gemm t wide m n k exact low)
+          (shape-case l g 'gemm nil wide m n k exact low)
+          (if (fx> m 1) 0
+            (progn (shape-case l g 'gemv t wide 1 n k exact low) (shape-case l g 'gemv nil wide 1 n k exact low)))))
+      (shape-all l g m n k (fx+ wide 1)))))
+
+;; Every combination of the listed m, n and k. Returns the number of shapes.
+(def- sweep ((l Lib) (g Mem) (ms (list i64)) (ns (list i64)) (ks (list i64)) (count i64)) -> i64 !ffi
+  (if (null ms) count
+    (sweep l g (cdr ms) ns ks (sweep-n l g (car ms) ns ks count))))
+;; The part of a sweep with m fixed.
+(def- sweep-n ((l Lib) (g Mem) (m i64) (ns (list i64)) (ks (list i64)) (count i64)) -> i64 !ffi
+  (if (null ns) count
+    (sweep-n l g m (cdr ns) ks (sweep-k l g m (car ns) ks count))))
+;; The part of a sweep with m and n fixed.
+(def- sweep-k ((l Lib) (g Mem) (m i64) (n i64) (ks (list i64)) (count i64)) -> i64 !ffi
+  (if (null ks) count
+    (progn (shape-all l g m n (car ks) 0) (sweep-k l g m n (cdr ks) (fx+ count 1)))))
+
+;; Every kernel with all four buffers at odd addresses.
+(def- unaligned-cases ((l Lib) (g Mem)) -> i64 (!ffi !dyn)
+  (let ((odd (make-mem (fx+ (mem-a g) 1) (fx+ (mem-w g) 3) (fx+ (mem-c g) 5) (fx+ (mem-ws g) 7))))
+    (each '(1 33 70 547)
+      (lambda ((k i64)) -> i64
+      (each '((gemm 0) (gemm 1) (gemv 0) (gemv 1) (int 0) (int 1) (int 2) (int 3))
+      (lambda ((c (list any))) -> i64
+      (let ((m (if (eq (car c) 'gemv) 1 5)))
+        (shape-case l odd (car c) t (cadr c) m 6 k nil t)
+        (shape-case l odd (car c) nil (cadr c) m 6 k nil t))))))
+    0))
+
+;; Splitting the rows or the columns of a rounded product across two calls must give the bits of one call.
+(def- split-case ((l Lib) (g Mem) (kind sym) (q4 bool) (wide i64) (cut-m i64) (cut-n i64)) -> i64 !ffi
+  (let* ((x (setup g kind q4 wide 7 11 547 nil nil)) (m (call-m x)) (n (call-n x)) (k (call-k x)) (d (c-malloc (call-cl x)))
+         (step (if (eq kind 'int) (fx* (blocks k) (block-bytes nil (fxshr wide 1))) (fx* (call-lda x) 4)))
+         (rw (fx* (blocks k) (block-bytes q4 (fxand wide 1))))
+         (part (lambda ((i i64) (j i64) (rows i64) (cols i64)) -> i64
+                 (let ((ao (fx* i step)) (wo (fx* j rw)) (co (fx* (fx+ (fx* i (call-ldc x)) j) 4)))
+                   (invoke l (make-call kind q4 rows cols k (fx+ (call-a x) ao) (fx- (call-al x) ao) (call-lda x) (fx+ (call-w x) wo)
+                                        (fx* cols rw) wide (fx+ (call-c x) co) (fx- (call-cl x) co) (call-ldc x) (call-ws x) (WS-BYTES)))))))
+    (check (fx= (invoke l x) 0) "split status")
+    (ffi-memcpy d (call-c x) (call-cl x))
+    (fill-canary! (call-c x) 0 (fx/ (call-cl x) 4))
+    (check (and (fx= (part 0 0 cut-m cut-n) 0) (fx= (part cut-m 0 (fx- m cut-m) cut-n) 0)
+                (fx= (part 0 cut-n cut-m (fx- n cut-n)) 0) (fx= (part cut-m cut-n (fx- m cut-m) (fx- n cut-n)) 0)) "split parts")
+    (check (ffi-memeq d 0 (call-c x) 0 (call-cl x)) (cat (describe x) " split at " (str cut-m) "," (str cut-n)))
+    (c-free d)
+    0))
+;; Splits every kernel, with both scale widths.
+(def- split-cases ((l Lib) (g Mem)) -> i64 !ffi
+  (progn (split-case l g 'gemm t 0 1 3) (split-case l g 'gemm nil 1 4 6) (split-case l g 'int t 0 3 5) (split-case l g 'int nil 0 2 1)
+         (split-case l g 'int t 1 2 6) (split-case l g 'int nil 2 5 2) (split-case l g 'int nil 3 1 7)))
+
+;; ---- Golden decodes ----
+
+;; Stores f(i) as byte i for i in [i, n).
+(def- fill-bytes! ((p i64) (f (fn (i64) i64)) (i i64) (n i64)) -> i64 (!ffi !dyn)
+  (if (fx>= i n) 0 (progn (ffi-write-u8 p i (f i)) (fill-bytes! p f (fx+ i 1) n))))
+
+;; Writes the m x m identity.
+(def- identity! ((p i64) (m i64) (i i64)) -> i64 !ffi
+  (if (fx>= i (fx* m m)) 0 (progn (wf p i (if (fx= (fxmod i (fx+ m 1)) 0) 1.0 0.0)) (identity! p m (fx+ i 1)))))
+
+;; Checks c[p, j] = want(j, p) for a 32-row output with n columns.
+(def- golden-cells ((c i64) (n i64) (want (fn (i64 i64) i64)) (label str) (q i64)) -> i64 (!ffi !dyn)
+  (if (fx>= q (fx* 32 n)) 0
+    (progn
+      (check (f64= (rf c q) (f64 (want (fxmod q n) (fx/ q n)))) (cat label " weight " (str (fx/ q n)) " of row " (str (fxmod q n))))
+      (golden-cells c n want label (fx+ q 1)))))
+
+;; Multiplies n one-block rows of unit scale by the identity, so that each weight appears alone in the output. byte-of
+;; gives data byte i of row j and want the weight p of row j.
+(def- golden ((l Lib) (g Mem) (q4 bool) (n i64) (byte-of (fn (i64 i64) i64)) (want (fn (i64 i64) i64)) (label str)) -> i64 (!ffi !dyn)
+  (let* ((bb (block-bytes q4 0)) (wl (fx* n bb)) (w (place (mem-w g) wl nil)) (a (place (mem-a g) 4096 nil))
+         (cl (fx* 128 n)) (c (place (mem-c g) cl nil)) (ws (place (mem-ws g) (WS-BYTES) nil)))
+    (fill-bytes! w (lambda (i) (let ((o (fxmod i bb))) (cond ((fx= o 0) 0) ((fx= o 1) 60) (t (byte-of (fx/ i bb) (fx- o 2)))))) 0 wl)
+    (identity! a 32 0)
+    (check (fx= (invoke l (make-call 'gemm q4 32 n 32 a 4096 32 w wl 0 c cl n ws (WS-BYTES))) 0) label)
+    (golden-cells c n want label 0)
+    ;; The same weights through GEMV, one unit vector at a time.
+    (golden-gemv l q4 n a w wl c ws want label 0)))
+;; Reads weight p of every row through GEMV with unit vector p, for p in [p, 32).
+(def- golden-gemv ((l Lib) (q4 bool) (n i64) (a i64) (w i64) (wl i64) (c i64) (ws i64) (want (fn (i64 i64) i64)) (label str) (p i64)) -> i64 (!ffi !dyn)
+  (if (fx= p 32) 0
+    (progn
+      (check (fx= (invoke l (make-call 'gemv q4 1 n 32 (fx+ a (fx* p 128)) 128 32 w wl 0 c (fx* n 4) n ws (WS-BYTES))) 0) label)
+      (golden-row c n want label p 0)
+      (golden-gemv l q4 n a w wl c ws want label (fx+ p 1)))))
+;; Checks that output j is weight p of row j, for j in [j, n).
+(def- golden-row ((c i64) (n i64) (want (fn (i64 i64) i64)) (label str) (p i64) (j i64)) -> i64 (!ffi !dyn)
+  (if (fx= j n) 0
+    (progn (check (f64= (rf c j) (f64 (want j p))) (cat label " GEMV weight " (str p) " of row " (str j)))
+           (golden-row c n want label p (fx+ j 1)))))
+
+;; Literal expectations: nibble order, every Q4_0 byte in every position, and every Q8_0 byte in every position.
+(def- golden-cases ((l Lib) (g Mem)) -> i64 (!ffi !dyn)
+  (progn
+    ;; Byte i is i in the low nibble and 15 - i in the high one: weights -8..7, then 7..-8.
+    (golden l g t 1 (lambda (_j i) (fx+ i (fx* 16 (fx- 15 i)))) (lambda (_j p) (if (fx< p 16) (fx- p 8) (fx- 23 p))) "Q4_0 nibble order")
+    (golden l g t 256 (lambda (j i) (fxand (fx+ j i) 255))
+            (lambda (j p) (let ((b (fxand (fx+ j (fxand p 15)) 255))) (fx- (if (fx< p 16) (fxmod b 16) (fx/ b 16)) 8))) "Q4_0 bytes")
+    (golden l g nil 256 (lambda (j i) (fxand (fx+ j i) 255))
+            (lambda (j p) (let ((b (fxand (fx+ j p) 255))) (if (fx> b 127) (fx- b 256) b))) "Q8_0 bytes")))
+
+;; Every weight at one signed extreme, over more than one depth slab. The largest product, 2^24, is still exact in f32.
+(def- extreme ((l Lib) (g Mem) (q4 bool) (code i64) (weight i64)) -> i64 (!ffi !dyn)
+  (let* ((k 1024) (bb (block-bytes q4 0)) (wl (fx* 160 bb)) (w (place (mem-w g) wl nil)) (al 5440) (a (place (mem-a g) al nil))
+         (c (place (mem-c g) 100 nil)) (ws (place (mem-ws g) (WS-BYTES) nil)) (want (f64 (fx* (fx* -128 weight) k))))
+    (fill-bytes! w (lambda (i) (cond ((fx= (fxmod i bb) 0) 0) ((fx= (fxmod i bb) 1) 60) (t code))) 0 wl)
+    (fill-bytes! a (lambda (i) (cond ((fx= (fxmod i 34) 0) 0) ((fx= (fxmod i 34) 1) 60) (t 128))) 0 al)
+    (check (fx= (invoke l (make-call 'int q4 5 5 k a al k w wl 0 c 100 5 ws (WS-BYTES))) 0) "extreme status")
+    (extreme-cells c want 0)))
+;; Checks that the 25 outputs of an extreme case all equal want.
+(def- extreme-cells ((c i64) (want f64) (q i64)) -> i64 !ffi
+  (if (fx= q 25) 0 (progn (check (f64= (rf c q) want) (cat "extreme weights, want " (f64->str want))) (extreme-cells c want (fx+ q 1)))))
+
+;; ---- Scales ----
+
+;; Fills rows of nb Q4_0 blocks. Row j has binary16 scale pattern j in each block; weight 0 of a block is 1, the rest 0.
+(def- fill-scale-rows! ((p i64) (nb i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i (fx* n nb)) 0
+    (let ((b (fx+ p (fx* i 18))))
+      (ffi-memset b 136 18)
+      (ffi-write-u16 b 0 (fx/ i nb))
+      (ffi-write-u8 b 2 137)
+      (fill-scale-rows! p nb (fx+ i 1) n))))
+
+;; True when f32 element j of c is the value of binary16 pattern j, or not finite when the pattern is not.
+(def- is-half ((c i64) (j i64)) -> bool !ffi
+  (let ((v (rf c j)))
+    (if (fx= (fxand (fxshr j 10) 31) 31) (not (f64= (f64- v v) 0.0)) (f64= v (f16-bits->f32 j)))))
+
+;; Checks patterns [j, 65536).
+(def- check-halves ((c i64) (label str) (j i64)) -> i64 !ffi
+  (if (fx= j 65536) 0
+    (progn (check (is-half c j) (cat label " scale pattern " (str j)))
+           (check-halves c label (fx+ j 1)))))
+
+;; All 65,536 binary16 scales: alone in a row, then in each lane of a group of four.
+(def- scale-cases ((l Lib) (g Mem)) -> i64 !ffi
+  (let ((w (place (mem-w g) 1179648 nil)) (one (place (mem-a g) 4 nil)) (c (place (mem-c g) 262144 nil)) (ws (place (mem-ws g) (WS-BYTES) nil)))
+    (fill-scale-rows! w 1 0 65536)
+    (wf one 0 1.0)
+    (check (fx= (invoke l (make-call 'gemv t 1 65536 1 one 4 1 w 1179648 0 c 262144 65536 ws (WS-BYTES))) 0) "scale status")
+    (check-halves c "single" 0)
+    (let ((w4 (place (mem-w g) 4718592 nil)))
+      (fill-scale-rows! w4 4 0 65536)
+      (scale-lanes l g w4 c ws 0))))
+;; One infinite scale in lane `lane` of a group whose other scales are 1 must reach the result, whatever x is.
+(def- infinite-lane ((l Lib) (g Mem) (x i64) (lane i64)) -> i64 !ffi
+  (let ((w (place (mem-w g) 72 nil)) (c (place (mem-c g) 4 nil)))
+    (ffi-memset w 136 72)
+    (set-scales! w lane 0)
+    (check (fx= (invoke l (make-call 'gemv t 1 1 128 x 512 128 w 72 0 c 4 1 (place (mem-ws g) (WS-BYTES) nil) (WS-BYTES))) 0) "infinite status")
+    (check (not (f64= (f64- (rf c 0) (rf c 0)) 0.0)) (cat "infinite scale in lane " (str lane)))))
+;; Sets four binary16 block scales: infinity in lane `lane` and 1 in the others.
+(def- set-scales! ((w i64) (lane i64) (i i64)) -> i64 !ffi
+  (if (fx= i 4) 0 (progn (ffi-write-u16 w (fx* i 18) (if (fx= i lane) 31744 15360)) (set-scales! w lane (fx+ i 1)))))
+;; Puts every binary16 scale in lanes [lane, 4) of a group, through GEMV and GEMM.
+(def- scale-lanes ((l Lib) (g Mem) (w i64) (c i64) (ws i64) (lane i64)) -> i64 !ffi
+  (if (fx= lane 4) 0
+    (let ((x (place (mem-a g) 512 nil)))
+      (ffi-memset x 0 512)
+      (wf x (fx* lane 32) 1.0)
+      (check (fx= (invoke l (make-call 'gemv t 1 65536 128 x 512 128 w 4718592 0 c 262144 65536 ws (WS-BYTES))) 0) "lane status")
+      (check-halves c (cat "GEMV lane " (str lane)) 0)
+      (check (fx= (invoke l (make-call 'gemm t 1 65536 128 x 512 128 w 4718592 0 c 262144 65536 ws (WS-BYTES))) 0) "lane status")
+      (check-halves c (cat "GEMM lane " (str lane)) 0)
+      (infinite-lane l g x lane)
+      (fill-scale-rows! w 4 262140 65536)
+      (scale-lanes l g w c ws (fx+ lane 1)))))
+
+;; ---- Refused calls ----
+
+;; Copy of v with the field called f replaced; names lists the fields of v.
+(def- with-field ((v (list int)) (names (list sym)) (f sym) (new int)) -> (list int)
+  (if (null v) nil
+    (cons (if (eq (car names) f) new (car v)) (with-field (cdr v) (cdr names) f new))))
+;; Applies the edits (field value ...) to the numeric fields of a call.
+(def- apply-edits ((v (list int)) (es (list any))) -> (list int)
+  (if (null es) v (apply-edits (with-field v '(m n k a al lda w wl wide c cl ldc ws sl) (car es) (cadr es)) (cddr es))))
+
+;; True when the len output elements at c still hold the canary.
+(def- untouched? ((c i64) (i i64) (len i64)) -> bool !ffi
+  (or (fx>= i len) (and (fx= (rb c i) (CANARY)) (untouched? c (fx+ i 1) len))))
+
+;; Requires status want and an untouched output for each (field value ...) edit of x.
+(def- edits ((l Lib) (x Call) (want i64) (cases (list (list any)))) -> i64 !ffi
+  (if (null cases) 0
+    (let ((len (fx/ (call-cl x) 4)))
+      (fill-canary! (call-c x) 0 len)
+      (check (fx= (invoke-args l (call-kind x) (call-q4 x) (apply-edits (call-args x) (car cases))) want)
+             (cat (describe x) " status for " (str (car cases))))
+      (check (untouched? (call-c x) 0 len) (cat (describe x) " wrote output for " (str (car cases))))
+      (edits l x want (cdr cases)))))
+
+;; Edits that every kernel refuses. The large sizes make products of dimensions wrap to small or negative numbers.
+(def- BAD () -> (list (list any))
+  '((n -1) (k -1) (n -9223372036854775808) (k -9223372036854775808) (wide -1) (wide 4) (w 0) (a 0) (ws 0) (c 0) (wl -1) (al -1) (cl -1)
+    (sl 0) (sl 21823) (sl -1) (n 9223372036854775807 ldc 9223372036854775807) (k 9223372036854775807 lda 9223372036854775807)
+    (n 4611686018427387904 ldc 4611686018427387904) (k 4611686018427387904 lda 4611686018427387904)
+    (k 2305843009213693952 lda 2305843009213693952) (n 1024819115206086201 ldc 1024819115206086201)
+    (n 1152921504606846976 ldc 1152921504606846976 k 0) (n 4 ldc 9 k 1152921504606846976 lda 1152921504606846976)))
+
+;; Edits that only the GEMMs refuse.
+(def- BAD-GEMM () -> (list (list any))
+  '((m -1) (m -9223372036854775808) (m 9223372036854775807) (m 4611686018427387905) (m 1152921504606846977) (ldc 6) (m 0 ldc 6) (ldc 0) (ldc -1)
+    (ldc 9223372036854775807) (ldc 4611686018427387904) (ldc 1152921504606846976) (m 3 ldc 1537228672809129302)
+    (m 4611686018427387904 k 0) (ldc 9223372036854775807 k 0)))
+
+;; Faults that an empty product must refuse as well.
+(def- BAD-BUFFER () -> (list (list any))
+  '((a 0) (w 0) (c 0) (ws 0) (al -1) (wl -1) (cl -1) (sl -1) (sl 21823) (al -9223372036854775808) (wide -1) (wide 4)))
+
+;; x joined to every edit of ys, and every edit of xs joined to every edit of ys.
+(def- join-each ((x (list any)) (ys (list (list any)))) -> (list (list any))
+  (if (null ys) nil (cons (append x (car ys)) (join-each x (cdr ys)))))
+(def- cross ((xs (list (list any))) (ys (list (list any)))) -> (list (list any))
+  (if (null xs) nil (append (join-each (car xs) ys) (cross (cdr xs) ys))))
+
+;; Empty products with one dimension or stride of v elements. Each buffer claims a quarter of the address space, which fits
+;; any size without an overlap, so only the limit on dimensions can refuse the call. None of them is mapped.
+(def- sized ((kind sym) (v int)) -> (list (list any))
+  (let ((huge '(a 4611686018427387904 al 4611686018427387904 w 9223372036854775808 wl 4611686018427387904
+                c 13835058055282163712 cl 4611686018427387904)))
+    (cross (list huge)
+      (append (if (eq kind 'gemv) (list (list 'n 0 'k v))
+                (list (list 'm 0 'n v 'ldc v) (list 'n 0 'm v) (list 'm 0 'ldc v) (list 'm 0 'n 0 'k v 'lda v)))
+              (if (eq kind 'gemm) (list (list 'm 0 'lda v)) nil)))))
+
+;; Bad arguments, buffers one byte short, and empty products for one kernel.
+(def- refusals ((l Lib) (g Mem) (kind sym) (q4 bool) (wide i64)) -> i64 (!ffi !dyn)
+  (let* ((x (setup g kind q4 wide (if (eq kind 'gemv) 1 3) 7 45 t nil)) (gemv (eq kind 'gemv))
+         (short (lambda ((f sym) (n i64) (more (list any))) -> (list any) (cons f (cons (fx- n 1) more)))))
+    (edits l x -1 (BAD))
+    (edits l x -1 (list (short 'wl (call-wl x) nil) (short 'al (call-al x) nil) (short 'cl (call-cl x) nil)
+                        (short 'cl (call-cl x) '(k 0)) (short 'al (call-al x) '(n 0))))
+    (if gemv 0 (edits l x -1 (cons (short 'wl (call-wl x) '(m 0)) (BAD-GEMM))))
+    (if (eq kind 'gemm) (edits l x -1 '((lda 44) (lda 0) (lda -1) (lda 9223372036854775807) (lda 4611686018427387904) (wide 2)
+                                        (m 0 lda 44) (n 0 lda 44) (k 0 lda -1))) 0)
+    ;; An empty product hides no bad argument.
+    (let ((empty (if gemv '((n 0) (k 0) (n 0 k 0)) '((m 0) (n 0) (k 0) (m 0 n 0 k 0)))))
+      (edits l x -1 (cross empty (BAD-BUFFER)))
+      (edits l x -1 '((n 0 k -1) (k 0 n -1))))
+    (if gemv (edits l x -1 '((wide 2) (n 0 wide 2)))
+      (progn (edits l x -1 '((m 0 n -1) (m 0 k -1) (n 0 m -1) (k 0 m -1)))
+             (edits l x 0 '((m 0) (m 0 al 0 cl 0) (m 0 n 0 k 0 al 0 wl 0 cl 0)))))
+    (edits l x 0 '((n 0) (n 0 wl 0 cl 0)))
+    ;; 2^30 is the largest dimension.
+    (edits l x 0 (sized kind 1073741824))
+    (each '(1073741825 2147483648 4294967296 2305843009213693952 4611686018427387904 9223372036854775807)
+      (lambda ((v int)) -> i64
+      (edits l x -1 (sized kind v))))
+    ;; The untouched originals still work, and k = 0 stores zeros without reading an input: both start at a guard page.
+    (check (fx= (invoke l x) 0) (cat (describe x) " after refusals"))
+    (compare x t 0 (fx/ (call-cl x) 4))
+    (let ((z (make-call kind q4 (call-m x) (call-n x) 0 (fx+ (call-a x) (call-al x)) 0 (call-lda x) (fx+ (call-w x) (call-wl x)) 0 wide
+                        (call-c x) (call-cl x) (call-ldc x) (call-ws x) (WS-BYTES))))
+      (fill-canary! (call-c x) 0 (fx/ (call-cl x) 4))
+      (check (fx= (invoke l z) 0) "k = 0 status")
+      (compare z t 0 (fx/ (call-cl x) 4)))))
+;; Refusals of both formats and every scale width for the kernels in kinds.
+(def- refusal-cases ((l Lib) (g Mem) (kinds (list sym))) -> i64 (!ffi !dyn)
+  (if (null kinds) 0
+    (progn (refusals l g (car kinds) t 0) (refusals l g (car kinds) nil 0) (refusals l g (car kinds) t 1) (refusals l g (car kinds) nil 1)
+           (if (eq (car kinds) 'int)
+             (progn (refusals l g 'int t 2) (refusals l g 'int nil 2) (refusals l g 'int t 3) (refusals l g 'int nil 3))
+             0)
+           (refusal-cases l g (cdr kinds)))))
+
+;; ---- Overlap ----
+
+;; Checks one layout (a al w wl c cl ws sl) of buffers. None of the addresses is mapped, so any access would crash.
+(def- overlap-case ((l Lib) (want i64) (v (list int))) -> i64 !ffi
+  (check (fx= want (overlap l v)) (cat "overlap check of " (str v) ", want " (str want))))
+
+;; Puts buffer p on buffer q of a layout in every way: from one byte into its end to one byte into its start, equal,
+;; inside and around it. Touching or empty buffers are apart. p and q index the address of each.
+(def- overlap-pair ((l Lib) (p i64) (q i64)) -> i64 (!ffi !dyn)
+  (let* ((names '(a al w wl c cl ws sl)) (base '(4096 256 8192 256 12288 256 16384 256)) (at-q (nth q base))
+         (put (lambda ((addr int) (n int)) -> (list int)
+                (map-fields base names (list (nth p names) addr (nth (fx+ p 1) names) n)))))
+    (each (list (list -255 256) (list 255 256) (list 0 256) (list 64 16) (list -64 512) (list 0 1) (list 255 1))
+      (lambda ((o (list i64))) -> i64
+      (overlap-case l -1 (put (fx+ at-q (car o)) (cadr o)))))
+    (each (list (list -256 256) (list 256 256) (list 128 0) (list -1 1))
+      (lambda ((o (list i64))) -> i64
+      (overlap-case l 0 (put (fx+ at-q (car o)) (cadr o)))))
+    0))
+;; Applies the edits (field value ...) to a layout whose fields are called names.
+(def- map-fields ((v (list int)) (names (list sym)) (es (list any))) -> (list int)
+  (if (null es) v (map-fields (with-field v names (car es) (cadr es)) names (cddr es))))
+
+;; Every pair that a kernel writes into, in both orders, then high addresses and bad lengths. A and W may share bytes.
+;; Only the sign check refuses a negative length when its buffer lies above the others.
+(def- overlap-cases ((l Lib)) -> i64 (!ffi !dyn)
+  (progn
+    (overlap-pair l 4 0) (overlap-pair l 4 2) (overlap-pair l 4 6) (overlap-pair l 6 0) (overlap-pair l 6 2)
+    (overlap-pair l 0 4) (overlap-pair l 2 4) (overlap-pair l 6 4) (overlap-pair l 0 6) (overlap-pair l 2 6)
+    (overlap-case l 0 '(4096 256 4096 256 12288 256 16384 256))
+    (overlap-case l 0 '(0 0 0 0 0 0 0 0))
+    (overlap-case l 0 '(4096 256 8192 256 140737488355072 4611686018427387904 16384 256))
+    (overlap-case l -1 '(140737488355328 256 8192 256 140737488355072 4611686018427387904 16384 256))
+    (each '((4096 -1 8192 256 12288 256 16384 256) (20480 -1048576 8192 256 12288 256 16384 256)
+            (4096 256 20480 -1048576 12288 256 16384 256) (4096 256 8192 256 20480 -1048576 16384 256)
+            (4096 256 8192 256 12288 256 20480 -1048576))
+      (lambda ((v (list int))) -> i64
+      (overlap-case l -1 v)))
+    0))
+
+;; Every layout in which C or ws overlaps another buffer must make a kernel return -1 and change no byte of any buffer,
+;; for empty products too. The first one puts A (or x) 64 bytes into ws. Buffers that only touch are accepted.
+(def- overlap-refusals ((l Lib) (g Mem) (kind sym) (q4 bool) (wide i64)) -> i64 (!ffi !dyn)
+  (let* ((x (setup g kind q4 wide (if (eq kind 'gemv) 1 3) 7 32 t nil)) (a (call-a x)) (al (call-al x)) (w (call-w x)) (wl (call-wl x))
+         (c (call-c x)) (cl (call-cl x)) (ws (call-ws x)) (n (WS-BYTES)) (d (c-malloc (fx+ (fx+ al wl) n)))
+         (same (lambda () -> bool
+                 (and (ffi-memeq d 0 a 0 al) (ffi-memeq d al w 0 wl) (ffi-memeq d (fx+ al wl) ws 0 n))))
+         (bad (list (list 'a (fx+ ws 64)) (list 'a (fx+ ws (fx- n 1))) (list 'a (fx- (fx+ ws 1) al)) (list 'w (fx+ ws 64))
+                    (list 'c (fx+ ws 64)) (list 'c a) (list 'c w) (list 'c (fx- (fx+ a 1) cl)) (list 'ws (fx- (fx+ c 1) n))
+                    (list 'ws (fx- (fx+ a 1) n)) (list 'ws (fx- (fx+ w 1) n)))))
+    (ffi-memset ws 90 n)
+    (ffi-memcpy d a al) (ffi-memcpy (fx+ d al) w wl) (ffi-memcpy (fx+ (fx+ d al) wl) ws n)
+    (edits l x -1 bad)
+    (edits l x -1 (cross '((n 0) (k 0)) bad))
+    (check (same) (cat (describe x) " changed a buffer of a refused call"))
+    (c-free d)
+    (check (fx= (invoke-args l kind q4 (apply-edits (call-args x) (list 'ws (fx- c n)))) 0) (cat (describe x) " with ws just below C"))
+    (compare x t 0 (fx/ cl 4))))
+;; Overlap refusals of every kernel.
+(def- overlap-kernels ((l Lib) (g Mem)) -> i64 (!ffi !dyn)
+  (each '((gemm 0) (gemm 1) (gemv 0) (gemv 1) (int 0) (int 1) (int 2) (int 3))
+    (lambda ((c (list any))) -> i64
+    (overlap-refusals l g (car c) t (cadr c))
+    (overlap-refusals l g (car c) nil (cadr c)))))
+
+;; ---- Special values ----
+
+;; Writes 32 raw bits.
+(def- wbits ((p i64) (bits i64)) -> i64 !ffi
+  (progn (ffi-write-u16 p 0 (fxand bits 65535)) (ffi-write-u16 p 2 (fxshr bits 16)) 0))
+;; Sets weight p of the row at w to v.
+(def- set-weight! ((w i64) (q4 bool) (wide i64) (p i64) (v i64)) -> i64 !ffi
+  (let ((q (fx+ w (fx+ (fx* (fx/ p 32) (block-bytes q4 wide)) (fx+ 2 (fx* wide 2))))) (i (fxand p 31)))
+    (if (not q4) (ffi-write-u8 q i (fxand v 255))
+      (let* ((j (fxand i 15)) (old (ffi-read-u8 q j)))
+        (ffi-write-u8 q j (if (fx< i 16) (fx+ (fxand old 240) (fx+ v 8)) (fx+ (fxand old 15) (fx* 16 (fx+ v 8)))))))
+    0))
+;; Sets weights [p, k) of the row at w to v.
+(def- set-weights! ((w i64) (q4 bool) (wide i64) (p i64) (k i64) (v i64)) -> i64 !ffi
+  (if (fx>= p k) 0 (progn (set-weight! w q4 wide p v) (set-weights! w q4 wide (fx+ p 1) k v))))
+;; Gives nb blocks the scale with these bits and the most negative weights.
+(def- low-blocks! ((w i64) (q4 bool) (wide i64) (bits i64) (nb i64)) -> i64 !ffi
+  (if (fx= nb 0) 0
+    (let ((bb (block-bytes q4 wide)))
+      (ffi-memset w (if q4 0 128) bb)
+      (if (fx= wide 1) (wbits w bits) (ffi-write-u16 w 0 bits))
+      (low-blocks! (fx+ w bb) q4 wide bits (fx- nb 1)))))
+
+;; Result bits for one row of k weights: w0, then w1s, then the most negative weight past k. The operand is a0, then a1s,
+;; as f32 bits or, for 'int, as integers under the scale `ascale`. Scales are bits of the width that wide selects.
+(def- special ((l Lib) (g Mem) (kind sym) (q4 bool) (wide i64) (k i64) (scale i64) (ascale i64) (w0 i64) (w1 i64) (a0 i64) (a1 i64)) -> i64 !ffi
+  (let* ((nb (blocks k)) (ww (fxand wide 1)) (aw (fxshr wide 1)) (int (eq kind 'int)) (wl (fx* nb (block-bytes q4 ww)))
+         (al (if int (fx* nb (block-bytes nil aw)) (fx* k 4)))
+         (w (place (mem-w g) wl nil)) (a (place (mem-a g) al nil)) (c (place (mem-c g) 4 nil)))
+    (low-blocks! w q4 ww scale nb)
+    (set-weights! w q4 ww 0 k w1)
+    (set-weight! w q4 ww 0 w0)
+    (if int (progn (low-blocks! a nil aw ascale nb) (set-weights! a nil aw 0 k a1) (set-weight! a nil aw 0 a0))
+      (progn (fill-bits! a 1 k a1) (wbits a a0)))
+    (check (fx= (invoke l (make-call kind q4 1 1 k a al k w wl wide c 4 1 (place (mem-ws g) (WS-BYTES) nil) (WS-BYTES))) 0) "special status")
+    (rb c 0)))
+;; Stores the f32 bits as elements [i, k) of p.
+(def- fill-bits! ((p i64) (i i64) (k i64) (bits i64)) -> i64 !ffi
+  (if (fx>= i k) 0 (progn (wbits (fx+ p (fx* i 4)) bits) (fill-bits! p (fx+ i 1) k bits))))
+
+;; Checks result bits; want -1 means any NaN.
+(def- check-bits ((got i64) (want i64) (label str)) -> i64
+  (check (if (fx= want -1) (fx> (fxand got 2147483647) 2139095040) (fx= got want)) (cat label ": got bits " (str got) ", want " (str want))))
+;; Bits of v rounded to f32.
+(def- bits-of ((g Mem) (v f64)) -> i64 !ffi (progn (wf (mem-c g) 0 v) (rb (mem-c g) 0)))
+
+;; One kernel at one k. aw is 2 for binary32 activation scales, else 0. inf and one are f32 bits.
+(def- special-kernel ((l Lib) (g Mem) (kind sym) (q4 bool) (aw i64) (k i64)) -> i64 (!ffi !dyn)
+  (let* ((inf 2139095040) (minus-inf 4286578688) (one 1065353216) (a1 (if (eq kind 'int) 1 one))
+         (name (cat (str kind) (if q4 " Q4_0" " Q8_0") " aw=" (str aw) " k=" (str k)))
+         (run (lambda ((ww i64) (scale i64) (w0 i64) (a0 i64)) -> i64
+                (special l g kind q4 (fx+ aw ww) k scale (if (fx= aw 0) 15360 one) w0 1 a0 a1)))
+         (times (lambda ((v f64)) -> i64 (bits-of g (f64* v (f64 k))))))
+    ;; Finite scales, from the smallest subnormals to one whose weights past k overflow, give k times the scale.
+    (each '(1 3 8388096 8388608 2114977792)
+      (lambda ((s i64)) -> i64
+      (wbits (mem-c g) s)
+      (let ((v (rf (mem-c g) 0))) (check-bits (run 1 s 1 a1) (times v) (cat name " binary32 scale bits " (str s))))))
+    (each '(1 1023 1024 31743)
+      (lambda ((s i64)) -> i64
+      (check-bits (run 0 s 1 a1) (times (f16-bits->f32 s)) (cat name " binary16 scale bits " (str s)))))
+    ;; Infinite and NaN scales in both widths.
+    (check-bits (run 1 inf 1 a1) inf (cat name " infinite scale"))
+    (check-bits (run 1 minus-inf 1 a1) minus-inf (cat name " negative infinite scale"))
+    (check-bits (run 0 31744 1 a1) inf (cat name " infinite binary16 scale"))
+    (check-bits (run 1 2143289344 1 a1) -1 (cat name " NaN scale"))
+    (check-bits (run 0 32256 1 a1) -1 (cat name " NaN binary16 scale"))
+    ;; Zero times infinity: per block in a q8a GEMM and per weight in the others.
+    (check-bits (run 1 inf 0 a1) (if (and (eq kind 'int) (fx> k 1)) inf -1) (cat name " zero weight, infinite scale"))
+    (if (eq kind 'int) 0
+      (progn
+        (check-bits (run 0 15360 1 inf) inf (cat name " infinite operand"))
+        (check-bits (run 0 15360 -1 inf) minus-inf (cat name " infinite operand, negative weight"))
+        (check-bits (run 0 15360 0 inf) -1 (cat name " infinite operand, zero weight"))
+        (check-bits (run 0 0 1 inf) -1 (cat name " infinite operand, zero scale"))
+        (check-bits (run 0 15360 1 2143289344) -1 (cat name " NaN operand"))
+        (check-bits (run 0 15360 0 2143289344) -1 (cat name " NaN operand, zero weight"))))))
+;; Special values through every kernel, at depths on both sides of each unroll and block boundary.
+(def- special-cases ((l Lib) (g Mem)) -> i64 (!ffi !dyn)
+  (progn
+    (each '(1 2 3 4 5 31 32 33 34 35)
+      (lambda ((k i64)) -> i64
+      (each '((gemm 0) (gemv 0) (int 0) (int 2))
+      (lambda ((c (list any))) -> i64
+      (special-kernel l g (car c) t (cadr c) k) (special-kernel l g (car c) nil (cadr c) k)))))
+    0))
+
+;; ---- Range ----
+
+;; 2^e as a double, for e in [-1022, 1023], and its f32 bits when that is a normal f32.
+(def- pow2 ((e i64)) -> f64
+  (cond ((fx= e 0) 1.0) ((fx> e 0) (f64* 2.0 (pow2 (fx- e 1)))) (t (f64* 0.5 (pow2 (fx+ e 1))))))
+(def- pow2-bits ((e i64)) -> i64 (fx* (fx+ e 127) 8388608))
+
+;; GEMV with every x = 2^126, every weight 7 and the scale 2^-24. The products pass the f32 range before the scale brings
+;; them back, and k * 7 * 2^102 is exact.
+(def- range-gemv ((l Lib) (g Mem) (q4 bool) (k i64)) -> i64 (!ffi !dyn)
+  (let ((want (bits-of g (f64* (f64 (fx* k 7)) (pow2 102)))) (x (pow2-bits 126)))
+    (each (list (list 0 1) (list 1 (pow2-bits -24)))
+      (lambda ((s (list i64))) -> i64
+      (check-bits (special l g 'gemv q4 (car s) k (cadr s) 0 7 7 x x) want (cat "GEMV x=2^126 w=7 scale=2^-24 k=" (str k)))))
+    ;; A result that is itself out of range is infinite.
+    (check-bits (special l g 'gemv q4 1 k (pow2-bits 0) 0 7 7 x x) 2139095040 (cat "GEMV x=2^126 w=7 scale=1 k=" (str k)))))
+
+;; q8a scales whose f32 product would vanish, overflow or round.
+(def- range-int ((l Lib) (g Mem) (q4 bool)) -> i64 !ffi
+  (let ((low (if q4 -8 -128)) (tiny (if q4 1 16)) (s 1065355264)
+        (run (lambda ((wide i64) (k i64) (scale i64) (ascale i64) (w0 i64) (w1 i64) (a i64)) -> i64
+               (special l g 'int q4 wide k scale ascale w0 w1 a a))))
+    ;; 2^-160 * 32 * 128 * 128 = 2^-141, which is bits 256. Q4_0 weights reach -8, for 2^-145.
+    (check-bits (run 3 32 (pow2-bits -80) (pow2-bits -80) low low -128) (fx* tiny 16) "q8a scales 2^-80")
+    ;; One scale is 2^-140 and the other the binary16 2^-24.
+    (check-bits (run 1 32 512 1 low low -128) tiny "q8a scales 2^-140, 2^-24")
+    (check-bits (run 2 32 1 512 low low -128) tiny "q8a scales 2^-24, 2^-140")
+    ;; A zero dot product, from zero weights and from cancellation.
+    (check-bits (run 3 32 (pow2-bits 100) (pow2-bits 100) 0 0 -128) 0 "q8a scales 2^100, zero weights")
+    (check-bits (run 3 2 (pow2-bits 100) (pow2-bits 100) -1 1 127) 0 "q8a scales 2^100, cancelling weights")
+    (check-bits (run 3 32 (pow2-bits 100) (pow2-bits 100) 1 1 1) 2139095040 "q8a scales 2^100, nonzero")
+    ;; 3 * (1 + 2^-12)^2 rounds up only when the scale product keeps its last bit.
+    (check-bits (run 3 3 s s 1 1 1) (bits-of g (f64* 3.0 (f64* (f64+ 1.0 (pow2 -12)) (f64+ 1.0 (pow2 -12))))) "q8a rounds once")))
+
+;; Multiplies n f32 values at p, step bytes apart, by v.
+(def- scale-values! ((p i64) (step i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx= n 0) 0 (progn (wf p 0 (f64* (rf p 0) v)) (scale-values! (fx+ p step) step (fx- n 1) v))))
+
+;; GEMV on random weights and scales with x near 2^126, where most rows leave the f32 range on the way.
+(def- range-random ((l Lib) (g Mem) (q4 bool) (k i64)) -> i64 !ffi
+  (let ((x (setup g 'gemv q4 1 1 9 k nil nil)))
+    (scale-values! (call-a x) 4 k (pow2 124))
+    (scale-values! (call-w x) (block-bytes q4 1) (fx* 9 (blocks k)) (pow2 -30))
+    (check (fx= (invoke l x) 0) "range status")
+    (compare x nil 0 9)))
+;; GEMV of the most negative weights with |x| = 2^e and |scale| = 2^s, where e and s pass every limit of the f32 path. sx
+;; and ss are the sign bits of x and of the scale. The result is exact, or infinite when it leaves the f32 range, so a sum
+;; that overflowed on the way shows up.
+(def- edge-gemv ((l Lib) (g Mem) (q4 bool) (k i64) (s i64) (sx i64) (ss i64)) -> i64 (!ffi !dyn)
+  (each '(108 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127)
+    (lambda ((e i64)) -> i64
+    (let ((low (if q4 -8 -128)) (x (fx+ (pow2-bits e) sx)) (sign (if (fx= sx ss) 1 -1)))
+      (check-bits (special l g 'gemv q4 1 k (fx+ (pow2-bits s) ss) 0 low low x x)
+                  (bits-of g (f64* (f64 (fx* (fx* sign k) low)) (pow2 (fx+ e s))))
+                  (cat "GEMV |x|=2^" (str e) " |scale|=2^" (str s) " signs " (str sx) " " (str ss) " k=" (str k)))))))
+
+;; Sets element p of an activation row to v: an f32, or for 'int an integer under the scale of its block.
+(def- set-act! ((x Call) (p i64) (v f64)) -> i64 !ffi
+  (if (eq (call-kind x) 'int) (set-weight! (call-a x) nil (fxshr (call-wide x) 1) p (f64->int v)) (wf (call-a x) p v)))
+
+;; A 1 x 1 call at depth k whose weights and operands are zero but for (depth operand weight) entries.
+(def- fill-sparse ((g Mem) (kind sym) (q4 bool) (wide i64) (k i64) (scale i64) (ascale i64) (entries (list (list any)))) -> Call (!ffi !dyn)
+  (let* ((nb (blocks k)) (ww (fxand wide 1)) (aw (fxshr wide 1)) (int (eq kind 'int)) (wl (fx* nb (block-bytes q4 ww)))
+         (al (if int (fx* nb (block-bytes nil aw)) (fx* k 4)))
+         (x (make-call kind q4 1 1 k (place (mem-a g) al nil) al k (place (mem-w g) wl nil) wl wide (place (mem-c g) 4 nil) 4 1
+                       (place (mem-ws g) (WS-BYTES) nil) (WS-BYTES))))
+    (low-blocks! (call-w x) q4 ww scale nb)
+    (set-weights! (call-w x) q4 ww 0 k 0)
+    (ffi-memset (call-a x) 0 al)
+    (if int (progn (low-blocks! (call-a x) nil aw ascale nb) (set-weights! (call-a x) nil aw 0 k 0)) 0)
+    (each entries
+      (lambda ((e (list any))) -> i64
+      (set-act! x (car e) (cadr e))
+      (set-weight! (call-w x) q4 ww (car e) (nth 2 e))))
+    x))
+
+;; Inputs whose exact result an intermediate f32 rounding would lose, as (name kind wide k scale ascale entries want).
+;; Scales and results are bits. All of them must give the same bits on every target.
+(def- SPARSE () -> (list (list any))
+  (let* ((big (pow2 126)) (one 1065353216) (up (pow2-bits 100)) (down (pow2-bits -75)) (tiny (pow2-bits -126))
+         (split (list (list 0 (f64* -1.0 big) 1) (list 4 big 4) (list 8 (f64* -3.0 big) 1) (list 16 1.0 1)))
+         (fused (list (list 0 (f64* -1.0 big) 1) (list 8 big 4) (list 4 (f64* -3.0 big) 1) (list 16 1.0 1)))
+         (minus (list (list 0 (f64* -1.0 big) 1) (list 8 (f64* -1.0 big) -4) (list 4 (f64* -3.0 big) 1) (list 16 -1.0 -1)))
+         (blocks3 (list (list 0 (f64* -1.0 (pow2 100)) 1) (list 32 (pow2 100) 2) (list 64 (f64* -1.0 (pow2 100)) 1) (list 72 (pow2 -27) 1)))
+         (apart '((0 1.0 1) (512 1.0 -1))) (twice '((0 1.0 1) (512 1.0 1))))
+    (list
+      ;; The f32 lanes of `split` overflow on every target. Those of the others do so only without a fused multiply-add,
+      ;; and otherwise lose the last term, so a test of the rounded sum would pick a path per CPU.
+      (list "GEMV sum near the f32 limit" 'gemv 0 17 15360 0 split one)
+      (list "GEMV sum near the f32 limit" 'gemv 1 17 one 0 split one)
+      (list "GEMV sum in range only when fused" 'gemv 0 17 15360 0 fused one)
+      (list "GEMV sum in range only when fused" 'gemv 1 17 one 0 fused one)
+      (list "GEMV lanes in range only when fused" 'gemv 1 17 (pow2-bits -20) 0 fused (pow2-bits -20))
+      (list "GEMV negative x, in range only when fused" 'gemv 1 17 one 0 minus one)
+      (list "GEMV blocks in range only when fused" 'gemv 1 96 (pow2-bits 27) 0 blocks3 one)
+      ;; Each depth slab overflows or vanishes in f32, and the whole sum does not.
+      (list "q8a slabs that cancel at scales 2^100" 'int 3 513 up up apart 0)
+      (list "q8a slabs of 2^-150" 'int 3 513 down down twice 1)
+      (list "q8a slabs of 2^-150" 'int 1 513 tiny 1 twice 1)
+      (list "q8a slabs of 2^-150" 'int 2 513 1 tiny twice 1))))
+;; Builds the call of one SPARSE entry.
+(def- sparse-call ((g Mem) (q4 bool) (c (list any))) -> Call (!ffi !dyn)
+  (fill-sparse g (nth 1 c) q4 (nth 2 c) (nth 3 c) (nth 4 c) (nth 5 c) (nth 6 c)))
+;; Checks the result bits of one SPARSE entry.
+(def- sparse-check ((x Call) (c (list any))) -> i64 (!ffi !dyn)
+  (check-bits (rb (call-c x) 0) (nth 7 c) (cat (describe x) ", " (car c))))
+;; Every SPARSE entry in one weight format.
+(def- sparse-cases ((l Lib) (g Mem) (q4 bool)) -> i64 (!ffi !dyn)
+  (each (SPARSE)
+    (lambda ((c (list any))) -> i64
+    (let ((x (sparse-call g q4 c)))
+      (check (fx= (invoke l x) 0) "sparse status")
+      (sparse-check x c)))))
+
+;; Range tests of both formats.
+(def- range-cases ((l Lib) (g Mem)) -> i64 (!ffi !dyn)
+  (each (list t nil)
+    (lambda ((q4 bool)) -> i64
+    (each '(1 8 32 33 4129) (lambda ((k i64)) -> i64 (range-gemv l g q4 k)))
+    (each '(5 32 40 130 4129) (lambda ((k i64)) -> i64 (range-random l g q4 k)))
+    (each '(1 32 33 4129) (lambda ((k i64)) -> i64 (each '(-30 -8 -1 0 1 8) (lambda ((s i64)) -> i64
+      (edge-gemv l g q4 k s 0 0) (edge-gemv l g q4 k s 2147483648 0) (edge-gemv l g q4 k s 0 2147483648)))))
+    (sparse-cases l g q4)
+    (range-int l g q4))))
+
+;; ---- Threads and timing ----
+
+;; Writes a call and its kernel library as i64 words, the form that crosses to a pool worker.
+(def- store-words! ((p i64) (i i64) (xs (list int))) -> i64 !ffi
+  (if (null xs) p (progn (ffi-write-i64 p (fx* i 8) (car xs)) (store-words! p (fx+ i 1) (cdr xs)))))
+;; Reads word i of a stored call.
+(def- word ((p int) (i i64)) -> i64 !ffi (ffi-read-i64-fx p (fx* i 8)))
+
+;; Pool kernel: rows [lo, hi) of a GEMM, or outputs [lo, hi) of a GEMV, with a workspace of its own.
+(def- slice-kernel ((lo i64) (hi i64) (p int)) -> i64 !ffi
+  (let* ((kind (nth (word p 0) '(gemm gemv int))) (q4 (fx= (word p 1) 1)) (gemv (fx= (word p 0) 1))
+         (m (word p 2)) (n (word p 3)) (k (word p 4)) (rows (fx- hi lo)) (ldc (word p 9)) (wide (word p 7)) (ws (c-malloc (WS-BYTES)))
+         (ra (if (eq kind 'int) (fx* (blocks k) (block-bytes nil (fxshr wide 1))) (fx* k 4)))
+         (rw (fx* (blocks k) (block-bytes q4 (fxand wide 1))))
+         (l (make-lib 0 0 (word p 10) (word p 11) (word p 12) (word p 13) (word p 14) (word p 15) 0))
+         (rc (if (= ws 0) -1
+               (invoke l (if gemv
+                           (make-call kind q4 1 rows k (word p 5) ra k (fx+ (word p 6) (fx* lo rw)) (fx* rows rw) wide
+                                      (fx+ (word p 8) (fx* lo 4)) (fx* rows 4) rows ws (WS-BYTES))
+                           (make-call kind q4 rows n k (fx+ (word p 5) (fx* lo ra)) (fx* rows ra) k (word p 6) (fx* n rw) wide
+                                      (fx+ (word p 8) (fx* (fx* lo ldc) 4)) (fx* (fx* rows ldc) 4) ldc ws (WS-BYTES)))))))
+    (check (fx<= rows (if gemv n m)) "slice range")
+    (c-free ws)
+    (if (fx= rc 0) 1 0)))
+
+;; Runs a dense problem on a pool and returns the elapsed nanoseconds.
+(def- run-pool ((pool tp/CpuPool) (p i64)) -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((total (if (fx= (word p 0) 1) (word p 3) (word p 2))) (t0 (sys-time-ns))
+         (r (tp/cpu-parallel-for-c! pool total 2 (ffi-callback slice-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64) p))
+         (ns (fx- (sys-time-ns) t0)))
+    (check (eq (car r) 'ok) "parallel dispatch")
+    ns))
+
+;; Best time of reps runs.
+(def- best-pool ((pool tp/CpuPool) (p i64) (reps i64) (best i64)) -> i64 (!actors !ffi !try !dyn !io)
+  (if (fx= reps 0) best
+    (let ((ns (run-pool pool p))) (best-pool pool p (fx- reps 1) (if (fx< ns best) ns best)))))
+
+;; The scalar reference: one landed f64 block dot product per output cell.
+(def- scalar-cells! ((q4 bool) (n i64) (k i64) (a i64) (w i64) (rw i64) (c i64) (q i64) (end i64)) -> i64 !ffi
+  (if (fx>= q end) 0
+    (let ((row (fx+ w (fx* (fxmod q n) rw))) (x (fx+ a (fx* (fx/ q n) (fx* k 4)))))
+      (wf c q (if q4 (sk/simd-q4-0-dot-f32 row x k) (sk/simd-q8-0-dot-f32 row x k)))
+      (scalar-cells! q4 n k a w rw c (fx+ q 1) end))))
+;; Best time of reps scalar products.
+(def- best-scalar ((q4 bool) (m i64) (n i64) (k i64) (a i64) (w i64) (rw i64) (c i64) (reps i64) (best i64)) -> i64 (!ffi !io)
+  (if (fx= reps 0) best
+    (let ((t0 (sys-time-ns)))
+      (scalar-cells! q4 n k a w rw c 0 (fx* m n))
+      (let ((ns (fx- (sys-time-ns) t0))) (best-scalar q4 m n k a w rw c (fx- reps 1) (if (fx< ns best) ns best))))))
+
+;; Largest |x - y| over n cells divided by the largest |y|, or NaN when any cell of x or y is NaN.
+(def- worst-gap ((x i64) (y i64) (i i64) (n i64) (gap f64) (top f64)) -> f64 !ffi
+  (if (fx>= i n) (f64/ gap top)
+    (let ((d (fabs (f64- (rf x i) (rf y i)))) (v (fabs (rf y i))))
+      (worst-gap x y (fx+ i 1) n (if (or (f64> d gap) (not (f64= d d))) d gap) (if (f64> v top) v top)))))
+;; True when the n cells at x are within 10^-6 of those at y, relative to the largest.
+(def- close? ((x i64) (y i64) (n i64)) -> bool !ffi (f64< (worst-gap x y 0 n 0.0 0.0) 0.000001))
+
+;; close? accepts equal cells, and a NaN or a wrong value in any one cell of either side fails it.
+(def- close-cases ((g Mem)) -> i64 (!ffi !dyn)
+  (let ((x (mem-a g)) (y (mem-c g)) (one 1065353216))
+    (fill-bits! x 0 4 one) (fill-bits! y 0 4 one)
+    (check (close? x y 4) "equal cells are close")
+    (each '(0 1 2 3)
+      (lambda ((i i64)) -> i64
+      (each (list (list x (CANARY)) (list y (CANARY)) (list x 1065369600) (list x 2139095040))
+      (lambda ((c (list i64))) -> i64
+      (wbits (fx+ (car c) (fx* i 4)) (cadr c))
+      (check (not (close? x y 4)) (cat "cell " (str i) " with bits " (str (cadr c)) " is not close"))
+      (wbits (fx+ (car c) (fx* i 4)) one)))))
+    0))
+
+;; Text of v with two decimals.
+(def- fix2 ((v f64)) -> str
+  (let ((c (f64->int (f64+ (f64* v 100.0) 0.5)))) (cat (str (fx/ c 100)) (if (fx< (fxmod c 100) 10) ".0" ".") (str (fxmod c 100)))))
+
+;; Times one problem at one and eight threads against the scalar reference, and checks that both widths agree bit for
+;; bit. A 'int problem has no f32 rows, so it is compared with the reference's speed on the f32 problem of its shape.
+(def- bench ((l Lib) (p1 tp/CpuPool) (p8 tp/CpuPool) (kind i64) (q4 bool) (m i64) (n i64) (k i64)) -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((rw (fx* (blocks k) (block-bytes q4 0))) (cells (fx* m n)) (ab (fx* (fx* m (blocks k)) 34))
+         (w (c-malloc (fx* n rw))) (a (c-malloc (fx* (fx* m k) 4))) (qa (c-malloc ab))
+         (c (c-malloc (fx* cells 4))) (d (c-malloc (fx* cells 4))) (p (c-malloc 128)))
+    (fill-blocks! w q4 0 t (fx* n (blocks k)) 0 0 17)
+    (fill-blocks! qa nil 0 t (fx* m (blocks k)) 0 0 19)
+    (fill-dense! a (fx* m k) k k nil 0 23)
+    (store-words! p 0 (list kind (if q4 1 0) m n k (if (fx= kind 2) qa a) w 0 c n
+                            (lib-gemm4 l) (lib-gemm8 l) (lib-gemv4 l) (lib-gemv8 l) (lib-int4 l) (lib-int8 l)))
+    (let* ((top 1000000000000) (t1 (best-pool p1 p 7 top)) (_ (ffi-memcpy d c (fx* cells 4))) (t8 (best-pool p8 p 15 top))
+           (same (ffi-memeq c 0 d 0 (fx* cells 4))) (ts (best-scalar q4 m n k a w rw d 3 top)) (flop (f64* 2.0 (f64 (fx* cells k)))))
+      (check same "eight threads and one thread agree bit for bit")
+      (if (fx= kind 2) 0 (check (close? c d cells) "large problem agrees with the scalar reference"))
+      (print (cat "[BENCH] " (if q4 "Q4_0 " "Q8_0 ") (at #("GEMM f32 " "GEMV f32 " "GEMM q8a ") kind) (str m) "x" (str n) "x" (str k)
+                  ": scalar " (fix2 (f64/ flop (f64 ts))) ", 1T " (fix2 (f64/ flop (f64 t1))) " GFLOP/s (" (fix2 (f64/ (f64 ts) (f64 t1)))
+                  "x), 8T " (fix2 (f64/ flop (f64 t8))) " GFLOP/s (" (fix2 (f64/ (f64 ts) (f64 t8))) "x)")))
+    (c-free w) (c-free a) (c-free qa) (c-free c) (c-free d) (c-free p)
+    0))
+
+;; Every timing, on a one-thread and an eight-thread pool.
+(def- bench-all ((l Lib)) -> i64 (!actors !ffi !try !dyn !io)
+  (let ((p1 (tp/cpu-pool-create 1)) (p8 (tp/cpu-pool-create 8)))
+    (print "[BENCH] best of several calls, unpinned shared host; ratios are to the one-thread scalar f64 dot kernel")
+    (bench l p1 p8 0 t 512 512 512) (bench l p1 p8 0 nil 512 512 512)
+    (bench l p1 p8 1 t 1 4096 4096) (bench l p1 p8 1 nil 1 4096 4096)
+    (bench l p1 p8 2 t 512 512 512) (bench l p1 p8 2 nil 512 512 512)
+    (tp/cpu-pool-destroy! p1)
+    (tp/cpu-pool-destroy! p8)
+    0))
+
+;; ---- Build and run ----
+
+;; Runs a command and stops with its output when it fails.
+(def- run! ((argv (list str))) -> i64 !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) 0 (error (cat (str argv) " failed: " (at r 1) (at r 2))))))
+
+;; Source of the kernels under test.
+(def- KERNELS () -> str "ext/ml/rt_aln/cpu/q4_simd_fast.als")
+;; Compiles a source file for a target with the independent verifier.
+(def- compile-file! ((src str) (target str) (mode str) (out str) (flags (list str))) -> i64 !exec
+  (run! (append (list (sh/getenv-or "ALIEN_BIN" "build/alien") "--file" src "--target" target "-O2" "--allow-fp-simd" "--verify-ir" mode out)
+                flags)))
+;; Compiles the kernels.
+(def- compile! ((target str) (mode str) (out str) (flags (list str))) -> i64 !exec (compile-file! (KERNELS) target mode out flags))
+
+;; Counts SDOT Vd.4S, Vn.16B, Vm.16B words in an AArch64 object.
+(def- count-sdot ((o str) (i i64) (n i64)) -> i64
+  (if (fx> (fx+ i 4) (len o)) n
+    (count-sdot o (fx+ i 4)
+      (if (and (fx= (byte o (fx+ i 3)) 78) (fx= (fxand (byte o (fx+ i 2)) 224) 128) (fx= (fxand (byte o (fx+ i 1)) 252) 148)) (fx+ n 1) n))))
+
+;; The Wasm32 and AArch64 objects verify, and only the DotProd one contains SDOT.
+(def- cross-compile ((d str)) -> i64 (!exec !fs-ro)
+  (let ((base (cat d "/a64.o")) (dot (cat d "/a64_dot.o")))
+    (compile! "wasm32-none" "--out-obj" (cat d "/wasm.o") nil)
+    (compile! "aarch64-linux" "--out-obj" base nil)
+    (compile! "aarch64-linux" "--out-obj" dot (list "--a64-dotprod"))
+    (check (fx= (count-sdot (read-file base) 0 0) 0) "baseline AArch64 object has SDOT")
+    (check (fx>= (count-sdot (read-file dot) 0 0) 4) "DotProd AArch64 object lacks SDOT")))
+
+;; Address of an exported kernel, whose offset follows its name in the symbol map.
+(def- symbol! ((code i64) (symmap str) (name str)) -> i64
+  (let* ((tag (cat "\"symbol\": \"" name "\", \"offset\": ")) (i (s/index-of symmap tag)))
+    (check (fx>= i 0) (cat "missing symbol " name))
+    (fx+ code (parse-digits symmap (fx+ i (len tag)) 0))))
+;; Decimal number that starts at byte i of s.
+(def- parse-digits ((s str) (i i64) (acc i64)) -> i64
+  (let ((d (fx- (byte s i) 48))) (if (or (fx< d 0) (fx> d 9)) acc (parse-digits s (fx+ i 1) (fx+ (fx* acc 10) d)))))
+
+;; True on an AArch64 host.
+(def- a64-host? () -> bool !exec (s/starts-with (ch/host-target) "aarch64"))
+;; True when Linux lists this CPU feature.
+(def- cpu-has? ((feature str)) -> bool !fs-ro (fx>= (s/index-of (read-file "/proc/cpuinfo") (cat " " feature)) 0))
+
+;; Builds the kernels for this host in d with extra compiler flags and maps them read-only and executable.
+(def- load-kernels ((d str) (flags (list str))) -> Lib (!ffi !exec !fs-ro !try)
+  (let ((bin (cat d "/q.bin")) (sym (cat d "/q.json")))
+    (compile! (if (a64-host?) "aarch64-none" "x86-64-none") "--out-bin" bin (append (list "--emit-symmap" sym) flags))
+    (let* ((size (sh/file-size bin)) (fd (c-open bin 0)) (code (c-mmap 0 size 5 2 fd 0)) (m (read-file sym)))
+      (c-close fd)
+      (check (fx> code 0) "map the kernels")
+      (make-lib code size (symbol! code m "qsimd_q4_0_gemm") (symbol! code m "qsimd_q8_0_gemm")
+        (symbol! code m "qsimd_q4_0_gemv") (symbol! code m "qsimd_q8_0_gemv")
+        (symbol! code m "qsimd_q4_0_gemm_q8a") (symbol! code m "qsimd_q8_0_gemm_q8a") (symbol! code m "qsimd_check_overlap")))))
+
+;; ---- AArch64 under QEMU ----
+
+;; A leaf that serves kernel calls from standard input, for a static AArch64 image without libc. A request is 16 words
+;; (kind q4 m n k al lda wl wide cl ldc shift), then A and W, each padded to 8 bytes. If shift is not 0, A lies that many
+;; bytes into ws. The answer is the status and C, which starts as canaries. System calls: 214 brk, 63 read, 64 write, 93 exit.
+(def- SERVER () -> str
+  "
+(def- words_at ((p i64)) -> (values (ptr i64 mut) (ptr u32 mut)) (return (values p p)))
+(def- bytes_at ((p i64)) -> (values (ptr u8 mut) (ptr f32 mut)) (return (values p p)))
+(def- serve ((h (ptr i64 mut)) (pa i64) (pw i64) (pc i64) (ps i64)) -> i64
+  (let ((kind i64 (ptr-load-i64 h 0)) (q4 i64 (ptr-load-i64 h 1)) (m i64 (ptr-load-i64 h 2)) (n i64 (ptr-load-i64 h 3))
+        (k i64 (ptr-load-i64 h 4)) (al i64 (ptr-load-i64 h 5)) (lda i64 (ptr-load-i64 h 6)) (wl i64 (ptr-load-i64 h 7))
+        (wide i64 (ptr-load-i64 h 8)) (cl i64 (ptr-load-i64 h 9)) (ldc i64 (ptr-load-i64 h 10)) (r i64 -2))
+    (let-mv ((a (ptr u8 mut)) (af (ptr f32 mut))) (call-leaf bytes_at pa)
+      (let-mv ((w (ptr u8 mut)) (wf (ptr f32 mut))) (call-leaf bytes_at pw)
+        (let-mv ((c (ptr u8 mut)) (cf (ptr f32 mut))) (call-leaf bytes_at pc)
+          (let-mv ((s (ptr u8 mut)) (sf (ptr f32 mut))) (call-leaf bytes_at ps)
+            (if (= kind 0)
+              (set! r (if (= q4 1) (call-leaf qsimd_q4_0_gemm m n k af al lda w wl wide cf cl ldc s 21824)
+                        (call-leaf qsimd_q8_0_gemm m n k af al lda w wl wide cf cl ldc s 21824))))
+            (if (= kind 1)
+              (set! r (if (= q4 1) (call-leaf qsimd_q4_0_gemv n k w wl wide af al cf cl s 21824)
+                        (call-leaf qsimd_q8_0_gemv n k w wl wide af al cf cl s 21824))))
+            (if (= kind 2)
+              (set! r (if (= q4 1) (call-leaf qsimd_q4_0_gemm_q8a m n k a al w wl wide cf cl ldc s 21824)
+                        (call-leaf qsimd_q8_0_gemm_q8a m n k a al w wl wide cf cl ldc s 21824))))))))
+    (return r)))
+(def q4_main () -> i64
+  (let* ((base i64 (a64-svc0 214 0 0 0 0)) (ws i64 (+ base 16777216)) (out i64 (+ base 16842752)) (top i64 (+ base 33554432))
+         (got i64 0) (r i64 1) (p i64 0) (q i64 out))
+    (if (!= (a64-svc0 214 top 0 0 0) top) (return (a64-svc0 93 2 0 0 0)))
+    (while (> r 0)
+      (set! r (a64-svc0 63 0 (+ base got) (- 16777216 got) 0))
+      (if (> r 0) (set! got (+ got r))))
+    (while (< p got)
+      (let-mv ((h (ptr i64 mut)) (x (ptr u32 mut))) (call-leaf words_at (+ base p))
+        (let-mv ((o (ptr i64 mut)) (y (ptr u32 mut))) (call-leaf words_at q)
+          (let ((a i64 (+ (+ base p) 128)) (al i64 (bit-and (+ (ptr-load-i64 h 5) 7) -8)) (wl i64 (bit-and (+ (ptr-load-i64 h 7) 7) -8))
+                (cl i64 (ptr-load-i64 h 9)) (shift i64 (ptr-load-i64 h 11)) (i i64 0))
+            (while (< i (shr cl 2)) (ptr-put-u32! y (+ i 2) 2143363327) (set! i (+ i 1)))
+            (ptr-put-i64! o 0 (call-leaf serve h (if (= shift 0) a (+ ws shift)) (+ a al) (+ q 8) ws))
+            (set! p (+ p (+ 128 (+ al wl))))
+            (set! q (+ q (+ 8 (bit-and (+ cl 7) -8))))))))
+    (set! p out)
+    (while (< p q)
+      (set! r (a64-svc0 64 1 p (- q p) 0))
+      (if (<= r 0) (return (a64-svc0 93 3 0 0 0)))
+      (set! p (+ p r)))
+    (return (a64-svc0 93 0 0 0 0))))
+")
+
+;; The calls that run under QEMU: (shape kind wide m n k exact) against the scalar decoder, (sparse entry) and
+;; (overlap kind), which puts A 64 bytes into ws.
+(def- remote-cases () -> (list (list any))
+  (append
+    (cross '((shape gemm 0) (shape gemm 1) (shape int 0) (shape int 1) (shape int 2) (shape int 3))
+           '((1 1 1 t) (3 5 45 t) (5 6 130 nil) (2 9 547 t) (5 18 547 nil) (67 3 35 nil)))
+    (append
+      (cross '((shape gemv 0) (shape gemv 1)) '((1 1 1 t) (1 5 45 t) (1 6 130 nil) (1 9 547 t) (1 3 4129 nil)))
+      (append (join-each '(sparse) (map-list (SPARSE))) '((overlap gemm) (overlap gemv) (overlap int))))))
+;; Each element of xs in a list of its own.
+(def- map-list ((xs (list (list any)))) -> (list (list any))
+  (if (null xs) nil (cons (list (car xs)) (map-list (cdr xs)))))
+
+;; Builds the inputs of one remote case.
+(def- remote-call ((g Mem) (q4 bool) (c (list any))) -> Call (!ffi !dyn)
+  (cond
+    ((eq (car c) 'shape) (setup g (nth 1 c) q4 (nth 2 c) (nth 3 c) (nth 4 c) (nth 5 c) (nth 6 c) nil))
+    ((eq (car c) 'sparse) (sparse-call g q4 (nth 1 c)))
+    (t (setup g (nth 1 c) q4 0 1 7 32 t nil))))
+
+;; Writes the n bytes at p to fd, then zeros up to a multiple of 8. The page above p + n may be a guard.
+(def- write-padded! ((fd i64) (p i64) (n i64) (zeros i64)) -> i64 !ffi
+  (let ((pad (fxand (fx- 0 n) 7)))
+    (check (and (fx= (c-write fd p n) n) (fx= (c-write fd zeros pad) pad)) "write a request")))
+
+;; Writes every request in both formats. `h` is 128 bytes of scratch and `zeros` 8 zero bytes.
+(def- send-all ((g Mem) (fd i64) (h i64) (zeros i64)) -> i64 (!ffi !dyn)
+  (each (list t nil)
+    (lambda ((q4 bool)) -> i64
+    (each (remote-cases)
+      (lambda ((c (list any))) -> i64
+      (let ((x (remote-call g q4 c)))
+        (store-words! h 0 (list (cond ((eq (call-kind x) 'gemm) 0) ((eq (call-kind x) 'gemv) 1) (t 2)) (if q4 1 0) (call-m x) (call-n x)
+                                (call-k x) (call-al x) (call-lda x) (call-wl x) (call-wide x) (call-cl x) (call-ldc x)
+                                (if (eq (car c) 'overlap) 64 0) 0 0 0 0))
+        (write-padded! fd h 128 zeros)
+        (write-padded! fd (call-a x) (call-al x) zeros)
+        (write-padded! fd (call-w x) (call-wl x) zeros)))))))
+;; Rebuilds every call, reads its answer into its C and checks it.
+(def- check-all ((g Mem) (fd i64) (h i64)) -> i64 (!ffi !dyn)
+  (each (list t nil)
+    (lambda ((q4 bool)) -> i64
+    (each (remote-cases)
+      (lambda ((c (list any))) -> i64
+      (let* ((x (remote-call g q4 c)) (cl (call-cl x)) (pad (fxand (fx- 0 cl) 7)) (over (eq (car c) 'overlap)))
+        (check (and (fx= (c-read fd h 8) 8) (fx= (c-read fd (call-c x) cl) cl)) "read an answer")
+        (check (fx= (ffi-read-i64-fx h 0) (if over -1 0)) (cat "AArch64 " (describe x) " status"))
+        (check (fx= (c-read fd h pad) pad) "read padding")
+        (cond
+          (over (check (untouched? (call-c x) 0 (fx/ cl 4)) (cat "AArch64 " (describe x) " wrote output of a refused call")))
+          ((eq (car c) 'sparse) (sparse-check x (nth 1 c)))
+          (t (compare x (nth 6 c) 0 (fx/ cl 4))))))))))
+
+;; Runs the remote cases on an AArch64 image built with extra compiler flags.
+(def- run-qemu ((qemu str) (d str) (g Mem) (flags (list str))) -> i64 (!ffi !exec !fs !fs-ro !dyn)
+  (let* ((src (cat d "/serve.als")) (elf (cat d "/serve")) (in (cat d "/in")) (out (cat d "/out")) (h (c-malloc 128)) (z (c-malloc 8))
+         (_ (write-file src (cat (read-file (KERNELS)) (SERVER)))) (fd (c-creat in 384)))
+    (compile-file! src "aarch64-none" "--out-elf" elf (append (list "--entry" "q4_main" "--allow-syscall") flags))
+    (ffi-memset z 0 8)
+    (send-all g fd h z)
+    (c-close fd)
+    (run! (list "/bin/sh" "-c" "chmod 700 \"$1\" && exec \"$0\" \"$1\" <\"$2\" >\"$3\"" qemu elf in out))
+    (let ((rd (c-open out 0)))
+      (check-all g rd h)
+      (check (fx= (c-read rd h 1) 0) "answers end with the last request")
+      (c-close rd))
+    (c-free h) (c-free z)
+    0))
+;; Both AArch64 images under QEMU, whose default CPU has DotProd.
+(def- qemu-cases ((d str) (g Mem)) -> i64 (!ffi !exec !fs !fs-ro !dyn !io)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu) (progn (print "[SKIP] AArch64 execution (qemu-aarch64 not found)") 0)
+      (progn
+        (run-qemu (str qemu) d g nil)
+        (run-qemu (str qemu) d g (list "--a64-dotprod"))
+        (print (cat "[PASS] " (str (fx* 2 (len (remote-cases)))) " calls on AArch64 under QEMU, with and without DotProd"))
+        0))))
+
+;; Runs every serial case on one image; the first mismatch stops the process with an error.
+(def- run-cases ((l Lib) (g Mem)) -> i64 (!ffi !dyn !io)
+  (progn
+    (golden-cases l g)
+    (extreme l g t 0 -8) (extreme l g t 255 7) (extreme l g nil 128 -128) (extreme l g nil 127 127)
+    (print "[PASS] nibble order, every weight byte in every position, signed extremes")
+    (scale-cases l g)
+    (print "[PASS] all 65536 binary16 scales")
+    (special-cases l g)
+    (print "[PASS] subnormal, huge, infinite and NaN scales and operands; weights past k never matter")
+    (range-cases l g)
+    (print "[PASS] products that leave the f32 range on the way to a finite result")
+    (let ((count (fx+ (sweep l g '(1 2 3 5) '(1 2 3 4 5 9) '(1 2 3 4 5 31 32 33 63 65 97 130) 0)
+                      (fx+ (sweep l g '(1 4 7) '(3 33) '(511 512 513 547) 0) (sweep l g '(129) '(5) '(3 40) (sweep l g '(1) '(2) '(4096 4129 8203) 0))))))
+      (print (cat "[PASS] " (str count) " shapes in every format, exact and rounded, at guard pages")))
+    (unaligned-cases l g)
+    (print "[PASS] buffers at odd addresses; every shape ran on a workspace full of NaNs")
+    (split-cases l g)
+    (print "[PASS] split rows and columns reproduce every bit")
+    (refusal-cases l g '(gemm gemv int))
+    (print "[PASS] bad, short and oversized arguments return -1 and leave C untouched, for empty products too")
+    (overlap-cases l)
+    (overlap-kernels l g)
+    (print "[PASS] every kernel refuses an output or workspace that overlaps, and changes no buffer")
+    0))
+
+;; Runs one image, then the timings if `timed` is set, and unmaps it.
+(def- run-image ((l Lib) (g Mem) (timed bool)) -> i64 (!actors !ffi !try !dyn !io)
+  (progn
+    (run-cases l g)
+    (if timed (bench-all l) 0)
+    (check (fx= (c-munmap (lib-code l) (lib-size l)) 0) "unmap the kernels")))
+
+;; Verifies the objects of every target, then runs the images that this CPU supports.
+(def main () -> i64 (!actors !ffi !try !dyn !io !exec !fs !fs-ro)
+  (let* ((d (sh/mktemp-dir "q4_simd_")) (_ (check (stringp d) "temporary directory")) (_x (cross-compile d))
+         (g (make-mem (region) (region) (region) (region))) (timed (not (equal (sh/getenv-or "ALIEN_Q4_BENCH" "1") "0"))))
+    (print "[PASS] AArch64 and Wasm32 objects verify; SDOT appears only with --a64-dotprod")
+    (close-cases g)
+    (if (or (a64-host?) (cpu-has? "ssse3")) (run-image (load-kernels d nil) g timed)
+      (progn (print "[SKIP] x86-64 execution (host lacks SSSE3)") 0))
+    (cond
+      ((not (a64-host?)) (qemu-cases d g))
+      ((cpu-has? "asimddp") (print "[INFO] again with --a64-dotprod") (run-image (load-kernels d (list "--a64-dotprod")) g timed))
+      (t (print "[SKIP] a64-dotprod execution (host lacks aarch64 dotprod)") 0))
+    (sh/rm-rf d)
+    (unmap! (mem-a g)) (unmap! (mem-w g)) (unmap! (mem-c g)) (unmap! (mem-ws g))
+    (if timed 0 (print "[INFO] ALIEN_Q4_BENCH=0: serial checks only"))
+    (print "Q4_SIMD_FAST_ALL_PASSED")
+    0))
