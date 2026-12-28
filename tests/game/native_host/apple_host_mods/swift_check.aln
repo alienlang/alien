@@ -1,0 +1,186 @@
+;;; tests/game/native_host/apple_host_mods/swift_check.aln -- Swift declaration checks and their planted faults.
+
+(module apple_host_mods.swift_check
+  (import str :as s)
+  (import apple_host_mods.tokens :only (count-of patch-once tokens starts? uses))
+  (import apple_host_mods.build :only (swift))
+  (export check-swift)
+
+  ;; The Swift type of a C parameter or result. An unknown one matches no declaration.
+  (def- swift-type ((c str)) -> str
+    (cond ((equal c "const uint8_t *") "UnsafePointer < UInt8 >") ((equal c "uint8_t *") "UnsafeMutablePointer < UInt8 >")
+          ((equal c "int64_t") "Int64") ((equal c "int32_t") "Int32") ((equal c "float") "Float") (t (cat "unknown type " c))))
+
+  ;; The Swift name of a C parameter: x_base is x, and x_len is xLen.
+  (def- swift-name ((c str) (ends (list str))) -> str
+    (if (null ends) c (swift-name (s/replace-all c (car ends) (cadr ends)) (cddr ends))))
+
+  ;; The Swift type of a C parameter. A bridge void * says nothing about writing or NULL, so the parameter name carries
+  ;; that part: the bridge refuses a NULL queue, it only reads an input or an override, and it writes the render output.
+  (def- swift-param-type ((name str) (c str)) -> str
+    (cond
+      ((not (equal c "void *")) (swift-type c))
+      ((equal name "ctx") "UnsafeMutablePointer < UInt8 > ?")
+      ((or (equal name "in_ptr") (equal name "ovr_ptr")) "UnsafePointer < UInt8 >")
+      ((equal name "out_ptr") "UnsafeMutablePointer < UInt8 >")
+      (t (cat "unknown pointer " name))))
+
+  ;; The Swift parameters for the C ones at the start of ts. The tokens of the current one are in cur, last one first.
+  (def- swift-params ((ts (list str)) (cur (list str))) -> str
+    (cond ((null ts) "unknown") ((and (null cur) (equal (car ts) ")")) "")
+          ((or (equal (car ts) ",") (equal (car ts) ")"))
+           (cat "_ " (swift-name (car cur) (list "_base" "" "_len" "Len" "_ptr" "Ptr" "_cap" "Cap" "_us" "Us" "_size" "Size")) " : "
+                (swift-param-type (car cur) (s/join-nonempty (reverse (cdr cur)) " "))
+                (if (equal (car ts) ")") "" (cat " , " (swift-params (cdr ts) nil)))))
+          (t (swift-params (cdr ts) (cons (car ts) cur)))))
+
+  ;; The Swift declaration of each ag_apple_ and ag_bridge_ function that the C tokens declare. Opening a queue returns
+  ;; a queue or NULL, so its void * is optional in Swift.
+  (def- expected ((ts (list str))) -> (list str)
+    (cond ((null ts) nil)
+          ((and (or (equal (car ts) "int64_t") (equal (car ts) "int32_t")) (starts? (cddr ts) (list "(")) (or (s/starts-with (cadr ts) "ag_apple_") (s/starts-with (cadr ts) "ag_bridge_")))
+           (cons (cat "_silgen_name ( \"" (cadr ts) "\" ) func " (cadr ts) " ( " (swift-params (cdr (cddr ts)) nil) " ) - > " (swift-type (car ts)))
+                 (expected (cdr ts))))
+          ((and (starts? ts (list "void" "*")) (s/starts-with (nth 2 ts) "ag_bridge_") (starts? (cdr (cddr ts)) (list "(")))
+           (cons (cat "_silgen_name ( \"" (nth 2 ts) "\" ) func " (nth 2 ts) " ( " (swift-params (cdr (cdr (cddr ts))) nil)
+                      " ) - > UnsafeMutablePointer < UInt8 > ?")
+                 (expected (cdr ts))))
+          (t (expected (cdr ts)))))
+
+  ;; The tokens of one Swift declaration, up to a token that starts the next one. Anything else there makes it differ.
+  (def- declaration ((ts (list str)) (out (list str))) -> str
+    (if (or (null ts) (not (null (member (car ts) (list "@" "}" "class" "enum" "extension" "final" "func" "let" "private" "struct" "var")))))
+      (s/join-nonempty (reverse out) " ")
+      (declaration (cdr ts) (cons (car ts) out))))
+
+  ;; Each Swift declaration with @_silgen_name, however it is laid out. A raw pointer has the C type of a byte pointer.
+  (def- declared ((ts (list str))) -> (list str)
+    (cond ((null ts) nil)
+          ((not (equal (car ts) "_silgen_name")) (declared (cdr ts)))
+          (t (let* ((func? (starts? (cddr (cddr ts)) (list "func"))) (head (list "func" ")" (nth 2 ts) "(" "_silgen_name"))
+                    (d (if (and func? (starts? (cdr ts) (list "("))) (declaration (cdr (cddr (cddr ts))) head) (declaration ts nil))))
+               (cons (s/replace-all (s/replace-all d "UnsafeMutableRawPointer" "UnsafeMutablePointer < UInt8 >") "UnsafeRawPointer" "UnsafePointer < UInt8 >")
+                     (declared (cdr ts)))))))
+
+  ;; Swift code that must be in the source once: the voice silences a list that the leaf refuses and returns an error, and
+  ;; the audio callback returns what the voice returns.
+  (def- audio-code () -> (list str)
+    (list
+      "func render(frameCount: Int, sampleRate: Float, abl: UnsafeMutableAudioBufferListPointer, isSilence: UnsafeMutablePointer<ObjCBool>) -> OSStatus {
+       if ag_apple_voice_render(voice, 16, abl.unsafePointer, Int64(8 + 16 * abl.count), Int64(frameCount), sampleRate) < 0 {
+       for buf in abl { if let data = buf.mData { memset(data, 0, Int(buf.mDataByteSize)) } }
+       isSilence.pointee = true
+       return kAudioUnitErr_FormatNotSupported
+     }
+     return noErr
+   }"
+      "{ isSilence, _, frameCount, audioBufferList -> OSStatus in
+       synth.render(frameCount: Int(frameCount), sampleRate: Float(sr), abl: UnsafeMutableAudioBufferListPointer(audioBufferList), isSilence: isSilence)
+     }"))
+
+  ;; True when ts has the tokens of each of these pieces of code once.
+  (def- each-once? ((ts (list str)) (codes (list str))) -> bool
+    (or (null codes) (and (fx= (uses ts (tokens (car codes) 0 nil nil)) 1) (each-once? ts (cdr codes)))))
+
+  ;; What is wrong with the Swift source, or an empty string. Its declarations have the names, parameters, types and
+  ;; results of the C ones, and no typealias or @_extern gets around that check. It frees each block that it allocates,
+  ;; never binds the frame record to one type, and reports a buffer list that the leaf refuses.
+  (def- swift-fault ((want (list str)) (src str)) -> str
+    (let* ((ts (tokens src 0 nil nil)) (got (s/sort-strings (declared ts))))
+      (cond ((fx> (uses ts (list "unreadable")) 0) "a comment, a string or a slash that this test can't read")
+            ((fx> (uses ts (list "typealias")) 0) "a typealias can change the types of the declarations")
+            ((fx> (uses ts (list "_extern")) 0) "@_extern declares a function that this test doesn't compare")
+            ((not (equal want got))
+             (cat "declarations\n  want " (s/join-nonempty want "\n       ") "\n  got  " (s/join-nonempty got "\n       ")))
+            ((not (fx= (uses ts (list "." "allocate" "(")) (uses ts (list "." "deallocate" "(" ")")))) "a block is never freed")
+            ((fx> (uses ts (list "assumingMemoryBound")) 0) "the frame record is bound to a type")
+            ((not (each-once? ts (audio-code))) "the audio callback doesn't report a refused buffer list")
+            (t ""))))
+
+  ;; The Swift declaration of the voice, and a wrong one that takes a Double and has a space before the name.
+  (def- render-decl () -> str
+    "@_silgen_name(\"ag_apple_voice_render\") func ag_apple_voice_render(_ voice: UnsafeMutableRawPointer, _ voiceLen: Int64, _ abl: UnsafeRawPointer, _ ablLen: Int64, _ frames: Int64, _ rate: Float) -> Int64")
+
+  (def- double-decl () -> str (s/replace-all (s/replace-all (render-decl) "name(\"" "name( \"") "rate: Float" "rate: Double"))
+
+  ;; Planted faults of the Swift source.
+  (def- swift-faults () -> (list (list str))
+    (list
+      (list "Float parameter as UInt64" "_ x: Float" "_ x: UInt64")
+      (list "Float rate as UInt64" "_ rate: Float" "_ rate: UInt64")
+      (list "Float as Double" "_ y: Float" "_ y: Double")
+      (list "result as UInt64" "_ y: Float) -> Int64" "_ y: Float) -> UInt64")
+      (list "result as Float" "_ rate: Float) -> Int64" "_ rate: Float) -> Float")
+      (list "length as Int32" "_ aginLen: Int64" "_ aginLen: Int32")
+      (list "swapped coordinates" "_ x: Float, _ y: Float" "_ y: Float, _ x: Float")
+      (list "extra parameter" "_ gen: Int64" "_ gen: Int64, _ more: Int64")
+      (list "read-only output" "_ agov: UnsafeMutablePointer<UInt8>" "_ agov: UnsafePointer<UInt8>")
+      (list "words for bytes" "_ dl: UnsafePointer<UInt8>" "_ dl: UnsafePointer<UInt32>")
+      (list "other symbol" "@_silgen_name(\"ag_apple_override\")" "@_silgen_name(\"ag_apple_input\")")
+      (list "bridge result as Int64" "_ outCap: Int32) -> Int32" "_ outCap: Int32) -> Int64")
+      (list "bridge queue never NULL" "_ ctx: UnsafeMutableRawPointer?, _ seed" "_ ctx: UnsafeMutableRawPointer, _ seed")
+      (list "bridge input it may write" "_ inPtr: UnsafePointer<UInt8>, _ inLen: Int32, _ dtUs" "_ inPtr: UnsafeMutablePointer<UInt8>, _ inLen: Int32, _ dtUs")
+      (list "bridge queue as Int64" "_ conditionSize: Int32) -> UnsafeMutableRawPointer?" "_ conditionSize: Int32) -> Int64")
+      (list "bridge sizes swapped" "_ mutexSize: Int32, _ conditionSize: Int32" "_ conditionSize: Int32, _ mutexSize: Int32")
+      (list "optional result" "_ rate: Float) -> Int64" "_ rate: Float) -> Int64?")
+      (list "Double behind a block comment" (render-decl) (cat "/*\n" (render-decl) "\n*/\n" (double-decl)))
+      (list "Double behind nested comments" (render-decl) (cat "/* /* */\n" (render-decl) "\n*/\n" (double-decl)))
+      (list "Double behind a line comment" (render-decl) (cat "// " (render-decl) "\n" (double-decl)))
+      (list "Double behind a string" (render-decl) (cat "let old = \"\"\"\n" (render-decl) "\n\"\"\"\n" (double-decl)))
+      (list "Double in a second declaration" (render-decl) (cat (render-decl) "\n" (double-decl)))
+      (list "Double in a declaration on four lines" (render-decl) (cat (render-decl) "\n" (s/replace-all (s/replace-all (double-decl) "( \"" "\n(\n\"") ") func" ")\nfunc")))
+      (list "Double after a comment in the attribute" (render-decl) (cat (render-decl) "\n" (s/replace-all (double-decl) "name(" "name/* */(")))
+      (list "Double in an interpolation" (render-decl) (cat (render-decl) "\nlet n = \"\\({ " (double-decl) " }())\""))
+      (list "unknown symbol" (render-decl) (cat (render-decl) "\n@_silgen_name(\"ag_other\") func ag_other()"))
+      (list "private declaration" "@_silgen_name(\"ag_apple_parse\") func" "@_silgen_name(\"ag_apple_parse\") private func")
+      (list "no declaration but a comment" (render-decl) (cat "/*\n" (render-decl) "\n*/"))
+      (list "quote in a regular expression" (render-decl) (cat (render-decl) "\nlet r = /\"/"))
+      (list "raw string" (render-decl) (cat (render-decl) "\nlet r = #\"\\\"#"))
+      (list "comment that stays open" (render-decl) (cat (render-decl) "\n/* /* */"))
+      (list "vertices freed in a comment" "verts.deallocate()" "/* verts.deallocate() */")
+      (list "leaked vertices" "verts.deallocate()" "")
+      (list "leaked frame record" "frame.deallocate();" "")
+      (list "typed frame record" "frame.load(fromByteOffset: off, as: UInt32.self)" "frame.assumingMemoryBound(to: UInt32.self)[off / 4]")
+      (list "Float renamed to Double" "import UIKit\n" "import UIKit\ntypealias Float = Swift.Double\n")
+      (list "Int64 renamed to Int32" "import UIKit\n" "import UIKit\ntypealias Int64 = Int32\n")
+      (list "Double behind @_extern" (render-decl) (cat (render-decl) "\n@_extern(c, \"ag_apple_voice_render\") func bad_render(_ x: Double) -> Int64"))
+      (list "refused list not checked" "if ag_apple_voice_render(voice, 16, abl.unsafePointer, Int64(8 + 16 * abl.count), Int64(frameCount), sampleRate) < 0 {"
+            "_ = ag_apple_voice_render(voice, 16, abl.unsafePointer, Int64(8 + 16 * abl.count), Int64(frameCount), sampleRate)\n    if false {")
+      (list "refused list without an error" "return kAudioUnitErr_FormatNotSupported" "return noErr")
+      (list "refused list with old samples" "memset(data, 0, Int(buf.mDataByteSize))" "_ = data")
+      (list "refused list not marked silent" "isSilence.pointee = true" "")
+      (list "callback without the error" "isSilence: isSilence)\n" "isSilence: isSilence)\n      return noErr\n")
+      (list "early return before render" "if ag_apple_voice_render(" "guard abl.count == 2 else { return noErr }\n    if ag_apple_voice_render(")))
+
+  ;; Changes that keep the meaning of the Swift source.
+  (def- swift-same () -> (list (list str))
+    (list
+      (list "declaration on many lines" (render-decl) (s/replace-all (s/replace-all (render-decl) "(" " (\n  ") ", " " ,\n  "))
+      (list "comments in a declaration" (render-decl) (s/replace-all (render-decl) " " " /* a /* b */ \" */ "))
+      (list "Double in comments and strings" (render-decl)
+            (cat "// typealias Float = Double, @_extern " (double-decl) "\n/* /* " (double-decl) " */ */\nlet a = \"\"\"\n" (double-decl) "\n\"\"\"\nlet b = \"\\\" // \\(f(\"/* \\(1)\")) @_silgen_name(\"\n" (render-decl)))))
+
+  ;; How many of these changes the check refuses, or have no text to change.
+  (def- swift-refused ((want (list str)) (src str) (fs (list (list str))) (n i64)) -> i64 !io
+    (if (null fs) n
+      (let* ((f (car fs)) (changed (patch-once src (nth 1 f) (nth 2 f))) (bad (if (null changed) "its text is missing or repeated" (swift-fault want changed))))
+        (print (cat (if (equal bad "") "[ACCEPTED] Swift " "[FAIL] harmless Swift change refused: ") (car f) (if (equal bad "") "" ": ") bad))
+        (swift-refused want src (cdr fs) (if (equal bad "") n (fx+ n 1))))))
+
+  ;; How many faults of the Swift source go unnoticed, or have no text to change.
+  (def- swift-alive ((want (list str)) (src str) (fs (list (list str))) (n i64)) -> i64 !io
+    (if (null fs) n
+      (let* ((f (car fs)) (changed (patch-once src (nth 1 f) (nth 2 f))) (killed (and (not (null changed)) (not (equal (swift-fault want changed) "")))))
+        (print (cat (if killed "[KILLED] Swift " "[FAIL] planted Swift fault survived: ") (car f)))
+        (swift-alive want src (cdr fs) (if killed n (fx+ n 1))))))
+
+  ;; Check the Swift source against the generated leaf and game headers, then the faults of the Swift source.
+  (def check-swift ((wd str)) -> bool (!io !fs-ro)
+    (let* ((c (append (tokens (read-file (cat wd "/leaf_x86-64-none.h")) 0 nil nil) (tokens (read-file (cat wd "/games.h")) 0 nil nil)))
+           (want (s/sort-strings (expected c))) (src (read-file (swift))) (bad (swift-fault want src)))
+      (cond ((or (fx> (uses c (list "unreadable")) 0) (not (fx= (count-of (s/join-nonempty want "") "_silgen_name" 0) 11)))
+             (progn (print (cat "[FAIL] apple_host_test C declarations\n  " (s/join-nonempty want "\n  "))) nil))
+            ((not (equal bad "")) (progn (print (cat "[FAIL] apple_host_test Swift " bad)) nil))
+            ((fx> (fx+ (swift-alive want src (swift-faults) 0) (swift-refused want src (swift-same) 0)) 0) nil)
+            (t (progn (print "[PASS] apple_host_test Swift declares the 5 leaf and 6 bridge functions with their exact types") t)))))
+)

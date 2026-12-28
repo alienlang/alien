@@ -1,0 +1,73 @@
+;;; tests/game/native_host/apple_host_mods/tokens.aln -- Swift and C source tokenizer for the declaration checks.
+
+(module apple_host_mods.tokens
+  (import str :as s)
+  (export count-of patch-once tokens starts? uses)
+
+  ;; Number of times x occurs in txt from i on.
+  (def count-of ((txt str) (x str) (i i64)) -> i64
+    (let ((j (string-find txt x i))) (if (fx< j 0) 0 (fx+ 1 (count-of txt x (fx+ j (len x)))))))
+
+  ;; Replace one unique piece of text, or return nil when it is missing or repeated.
+  (def patch-once ((src str) (old str) (new str)) -> (? str)
+    (if (fx= (count-of src old 0) 1) (s/replace-all src old new) nil))
+
+  ;; True when txt has x at i.
+  (def- at? ((txt str) (i i64) (x str)) -> bool (and (fx<= (fx+ i (len x)) (len txt)) (string-eq-at txt i x)))
+
+  ;; True when the byte at i ends a line.
+  (def- eol? ((txt str) (i i64)) -> bool (or (fx= (byte txt i) 10) (fx= (byte txt i) 13)))
+
+  ;; True for a letter, a digit, an underscore or a byte outside ASCII.
+  (def- word-byte? ((b i64)) -> bool
+    (or (fx= b 95) (fx>= b 128) (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; End of the word that goes through i.
+  (def- word-end ((txt str) (i i64)) -> i64 (if (and (fx< i (len txt)) (word-byte? (byte txt i))) (word-end txt (fx+ i 1)) i))
+
+  ;; End of the line that goes through i.
+  (def- line-end ((txt str) (i i64)) -> i64 (if (or (fx>= i (len txt)) (eol? txt i)) i (line-end txt (fx+ i 1))))
+
+  ;; End of a block comment, which can hold others, or -1 when it stays open.
+  (def- comment-end ((txt str) (i i64) (depth i64)) -> i64
+    (cond ((fx= depth 0) i) ((fx>= i (len txt)) -1)
+          ((at? txt i "*/") (comment-end txt (fx+ i 2) (fx- depth 1)))
+          ((at? txt i "/*") (comment-end txt (fx+ i 2) (fx+ depth 1)))
+          (t (comment-end txt (fx+ i 1) depth))))
+
+  ;; The tokens of Swift or C source from i on, after the reversed ones in out: words, string pieces and single bytes. A
+  ;; string piece starts with a quote, so it never equals a word. The code of an interpolation counts as code. Each open
+  ;; parenthesis has an entry in open: the quote of the string to go back to, or "". The token `unreadable` ends the list
+  ;; at an open comment or string, a raw string, or a slash that may start a regular expression.
+  (def tokens ((txt str) (i i64) (open (list str)) (out (list str))) -> (list str)
+    (if (fx>= i (len txt)) (reverse (if (null open) out (cons "unreadable" out)))
+      (let ((b (byte txt i)) (one (sub txt i (fx+ i 1))))
+        (cond ((fx<= b 32) (tokens txt (fx+ i 1) open out))
+              ((at? txt i "//") (tokens txt (line-end txt i) open out))
+              ((at? txt i "/*") (let ((end (comment-end txt (fx+ i 2) 1))) (if (fx< end 0) (reverse (cons "unreadable" out)) (tokens txt end open out))))
+              ((or (at? txt i "#\"") (at? txt i "##") (at? txt i "#/")) (reverse (cons "unreadable" out)))
+              ((and (fx= b 47) (not (at? txt i "/ "))) (reverse (cons "unreadable" out)))
+              ((at? txt i "\"\"\"") (string-tokens txt (fx+ i 3) (fx+ i 3) "\"\"\"" open out))
+              ((fx= b 34) (string-tokens txt (fx+ i 1) (fx+ i 1) "\"" open out))
+              ((word-byte? b) (let ((end (word-end txt i))) (tokens txt end open (cons (sub txt i end) out))))
+              ((fx= b 40) (tokens txt (fx+ i 1) (cons "" open) (cons one out)))
+              ((not (fx= b 41)) (tokens txt (fx+ i 1) open (cons one out)))
+              ((null open) (reverse (cons "unreadable" out)))
+              ((equal (car open) "") (tokens txt (fx+ i 1) (cdr open) (cons one out)))
+              (t (string-tokens txt (fx+ i 1) (fx+ i 1) (car open) (cdr open) out))))))
+
+  ;; The tokens from i on, inside a string whose current piece started at from and which ends with quote q.
+  (def- string-tokens ((txt str) (from i64) (i i64) (q str) (open (list str)) (out (list str))) -> (list str)
+    (cond ((or (fx>= i (len txt)) (and (fx= (len q) 1) (eol? txt i))) (reverse (cons "unreadable" out)))
+          ((at? txt i q) (tokens txt (fx+ i (len q)) open (cons (cat "\"" (sub txt from i) q) out)))
+          ((at? txt i "\\(") (tokens txt (fx+ i 2) (cons q open) (cons (cat "\"" (sub txt from i)) out)))
+          (t (string-tokens txt from (fx+ i (if (at? txt i "\\") 2 1)) q open out))))
+
+  ;; True when the tokens ts start with xs.
+  (def starts? ((ts (list str)) (xs (list str))) -> bool
+    (or (null xs) (and (not (null ts)) (equal (car ts) (car xs)) (starts? (cdr ts) (cdr xs)))))
+
+  ;; Number of places in ts where the tokens xs start.
+  (def uses ((ts (list str)) (xs (list str))) -> i64
+    (if (null ts) 0 (fx+ (if (starts? ts xs) 1 0) (uses (cdr ts) xs))))
+)
