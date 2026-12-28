@@ -561,7 +561,7 @@
   ;; is 0 or infinite only where a double is.
   (def- exp-approx ((x f64)) -> f64
     (cond ((not (f64= x x)) x)
-          ((f64> x 709.78) (f64/ 1.0 0.0))
+          ((f64> x 709.78) (bits->f64 9218868437227405312))
           ((f64< x -708.0) 0.0)
           ((f64> x 1.0) (let ((h (exp-approx (f64/ x 2.0)))) (f64* h h)))
           ((f64< x -1.0) (f64/ 1.0 (exp-approx (f64- 0.0 x))))
@@ -640,9 +640,9 @@
            (man (fxand byte-v (fx- (fxshl 1 mant-bits) 1)))
            (max-e (fx- (fxshl 1 exp-bits) 1)))
       (cond
-        ((and (fx= exp-bits 4) (fx= e max-e) (fx= man 7)) (f64/ 0.0 0.0))
+        ((and (fx= exp-bits 4) (fx= e max-e) (fx= man 7)) (bits->f64 9221120237041090560))
         ((and (fx= exp-bits 5) (fx= e max-e))
-         (if (fx= man 0) (f64* sign (f64/ 1.0 0.0)) (f64/ 0.0 0.0)))
+         (if (fx= man 0) (f64* sign (bits->f64 9218868437227405312)) (bits->f64 9221120237041090560)))
         ((fx= e 0)
          (f64* sign (scale2 (f64/ (f64 man) (f64 (fxshl 1 mant-bits)))
                             (fx+ (fx- 0 bias) 1))))

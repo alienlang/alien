@@ -104,7 +104,7 @@
   ;; True only for NaN, since every other f64 equals itself.
   (def- nan? ((x f64)) -> bool (not (f64= x x)))
   ;; True for finite values, which scalar wire arguments must be.
-  (def- finite? ((x f64)) -> bool (and (f64= x x) (f64< (fabs x) (f64/ 1.0 0.0))))
+  (def- finite? ((x f64)) -> bool (and (f64= x x) (f64< (fabs x) (bits->f64 9218868437227405312))))
   ;; True when a wire flag is exactly 0 or 1.
   (def- flag? ((x i64)) -> bool (or (fx= x 0) (fx= x 1)))
   ;; True when x lies in an inclusive integer range.
@@ -303,7 +303,7 @@
              (y0 (fx- (fx* oy (poolspec-sh s)) (poolspec-ph s)))
              (x0 (fx- (fx* ox (poolspec-sw s)) (poolspec-pw s)))
              (v (if (fx= (poolspec-mode s) 0)
-                  (scan-max-y p dt g s n c y0 x0 0 (f64/ -1.0 0.0))
+                  (scan-max-y p dt g s n c y0 x0 0 (bits->f64 18442240474082181120))
                   (avg-window p dt g s n c y0 x0))))
         (wr! out dt i v)
         (pool-loop p dt out g s (fx+ i 1) total))))
@@ -1066,7 +1066,7 @@
            (peak (frame-peak frame 0 n 0.0)))
       (cond
         ((f64< peak 0.0)
-         (make-framepower (f64-vec-make bins (f64/ 0.0 0.0)) 0.0 1))
+         (make-framepower (f64-vec-make bins (bits->f64 9221120237041090560)) 0.0 1))
         ((f64= peak 0.0) (make-framepower (f64-vec-make bins 0.0) 0.0 0))
         (t (match (fft/rfft-with-plan
                    (if (f64> peak 1.0e-300)
@@ -1132,7 +1132,7 @@
       (let* ((base (fx* m (logspec-bins s)))
              (peak (mel-peak mel base 0 (logspec-bins s) 0.0))
              (v (if (fx= (framepower-bad fpow) 1)
-                  (log-power (f64/ 0.0 0.0) 0.0 s)
+                  (log-power (bits->f64 9221120237041090560) 0.0 s)
                   (log-power (if (f64> peak 0.0)
                                  (mel-dot mel base (framepower-power fpow) 0
                                             (logspec-bins s) peak 0.0)

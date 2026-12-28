@@ -1,0 +1,495 @@
+;;; tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_test.aln -- FP trap regression for divide by zero infinities outside cpu
+;;;
+;;; The remaining inf or NaN constructs outside ext/ml/rt_aln/cpu used (f64/ 1.0 0.0),
+;;; (f64/ -1.0 0.0), (f64/ 0.0 0.0) and (f64/ (if neg -1.0 1.0) 0.0), which -O2 folds
+;;; but -O1 executes as divsd and raises FE_DIVBYZERO or FE_INVALID under armed traps.
+;;; Every site now uses bit constructed constants with zero runtime trap, with the same
+;;; idiom as the cpu fix. This suite calls the REAL fixed functions below with traps
+;;; armed or flags fetched, at whatever optimization level the suite binary is built:
+;;;   - submods_vk_metal      MTL_SOFTMAX, MTL_SDPA      (2 sites, try-dispatch !ffi)
+;;;   - cpu.vision_audio      CPU_MAX_POOL2D, LOG_MEL    (4 sites, registry; the only
+;;;                                                      !dyn in this file, exactly as
+;;;                                                      the cpu trap suite; production
+;;;                                                      files stay !dyn free)
+;;; The remaining 12 sites are pure direct calls in cuda_core_vision_plan, cuda_recsys_ext,
+;;; cuda_recsys_ext_ctx and dist_io_wire_fmt. Importing the cpu vision module together with
+;;; cuda_core_vision_plan fails the capability check on escaping closures, so those 12 sites
+;;; run in probe B (p3_noncpu_fp_trap_fix_probe_b.aln) in the same process group but a
+;;; separate binary. This main suite compiles probe B at -O2, -O1 and -O1 --gc-size 65536
+;;; and runs each binary, asserting exit 0. Probe B also covers feenableexcept directly,
+;;; and the source scan below covers all 18 sites statically.
+;;; A dynamic positive control (a runtime zero loaded from heap memory, never a folded
+;;; literal) proves the flags are live. FP masks are per arch (glibc): x86-64 FE_INVALID
+;;; 1, FE_DIVBYZERO 4, FE_OVERFLOW 8 (trap mask 13, FE_ALL_EXCEPT 61); AArch64 1, 2, 4
+;;; (trap mask 7, ALL_EXCEPT 31). macOS (Darwin) has no feenableexcept, so the whole
+;;; suite prints [SKIP] there via testkit.
+;;; And because run_ml_tests compiles every rt_aln suite at -O2 (where the old literals
+;;; fold to constants and cannot trap), the -O2 parent ALSO compiles this very file at
+;;; -O1 and at -O1 --gc-size 65536 into temp binaries and runs them with the child flag
+;;; set, asserting exit 0. The children do not recurse.
+;;; A source scan asserts none of the old trap literals remain in the six fixed files,
+;;; so reverting any single site fails even when its branch is defensive.
+;;;
+;;; Build and run from the repository root at each optimization level, for example:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/submods --file tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_test.aln --link-exe /tmp/fptrapnc_o2 --link-lib m --link-lib dl --link-lib pthread
+;;;   /tmp/fptrapnc_o2
+;;;   build/alien -O1 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/submods --file tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_test.aln --link-exe /tmp/fptrapnc_o1 --link-lib m --link-lib dl --link-lib pthread
+;;;   /tmp/fptrapnc_o1
+;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/submods --file tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_test.aln --link-exe /tmp/fptrapnc_gc --link-lib m --link-lib dl --link-lib pthread
+;;;   /tmp/fptrapnc_gc
+;;; Discovered as tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_test.aln by
+;;; tests/ml/run_ml_tests.aln rt_aln (compiled, not alien-run).
+
+(import cpu.rt_iface :as rt)
+(import cpu.vision_audio :as va)
+(import submods_contract_shim :as k)
+(import submods_vk_metal :as m)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fe-clear "feclearexcept" ((e i32)) -> i32)
+(extern-c c-fe-test "fetestexcept" ((e i32)) -> i32)
+(extern-c c-fe-enable "feenableexcept" ((e i32)) -> i32)
+(extern-c c-fe-disable "fedisableexcept" ((e i32)) -> i32)
+
+;; FP exception masks for one host. trap = INVALID | DIVBYZERO | OVERFLOW (the three under
+;; test); allex = FE_ALL_EXCEPT (clear mask); inv/div/ovf = the single bits for the controls.
+(struct Masks (trap i64) (allex i64) (inv i64) (div i64) (ovf i64))
+
+;; Returns the masks for arch, or nil for an unsupported host (macOS is skipped before this).
+(def- masks-for ((arch str)) -> any
+  (cond
+    ((equal arch "x86_64") (make-masks 13 61 1 4 8))
+    ((or (equal arch "aarch64") (equal arch "arm64")) (make-masks 7 31 1 2 4))
+    (t nil)))
+
+;; Runs uname with one argument and returns its trimmed stdout ("" when uname is missing).
+(def- uname-arg ((a str)) -> str !exec
+  (let ((u (sh/which "uname")))
+    (if (null u) "" (s/trim (at (sh/exec-cmd (list (str u) a) "") 1)))))
+
+;; 0 when ok, else 1 after printing the label.
+(def- chk ((label str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "FAIL " label)) 1)))
+
+;; Allocates n bytes or aborts.
+(def- heap ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc n)))
+    (if (fx= p 0) (error "malloc failed") p)))
+
+;; True for NaN (quiet or signaling).
+(def- nan? ((v f64)) -> bool (not (f64= v v)))
+
+;; True only when v is neither NaN nor infinite.
+(def- finite-v? ((v f64)) -> bool (f64= (f64- v v) 0.0))
+
+;; Clears every exception flag. Must run with no other FP op between it and the test.
+(def- clear-flags! ((m Masks)) -> i64 !ffi
+  (progn (c-fe-clear (masks-allex m)) 0))
+
+;; Renders which of the trap bits fired, for an exact diagnostic.
+(def- flag-note ((m Masks) (flags i64)) -> str
+  (cat "INVALID=" (str (fxand flags (masks-inv m))) " DIVBYZERO=" (str (fxand flags (masks-div m)))
+       " OVERFLOW=" (str (fxand flags (masks-ovf m)))))
+
+;; Raises unless the trap mask is clean. Call this with no other FP op between the kernel
+;; and here, so the flags reflect only the kernel.
+(def- expect-clean ((m Masks) (label str)) -> i64 (!io !ffi)
+  (let ((flags (c-fe-test (masks-trap m))))
+    (if (fx= flags 0) 0
+      (progn (print (cat "FAIL " label " trap flags=" (str flags) " (" (flag-note m flags)
+                          ") mask=" (str (masks-trap m))))
+             1))))
+
+;; Positive control: a runtime 1.0 / 0.0 must set FE_DIVBYZERO. The zero comes from heap
+;; memory so both -O1 and -O2 execute a real divsd instead of folding a literal.
+(def- control-div-zero! ((m Masks)) -> i64 (!io !ffi)
+  (let ((buf (heap 8)))
+    (ffi-write-f64 buf 0 0.0)
+    (clear-flags! m)
+    (let* ((zero (ffi-read-f64 buf 0))
+           (got (f64/ 1.0 zero))
+           (flags (c-fe-test (masks-trap m)))
+           (ok (and (f64= got (bits->f64 9218868437227405312)) (fx= flags (masks-div m)))))
+      (c-free buf)
+      (chk "control: runtime 1.0 / 0.0 sets FE_DIVBYZERO" ok))))
+
+;; Positive control: a runtime 0.0 / 0.0 must set FE_INVALID. Both zeros come from heap.
+(def- control-zero-zero! ((m Masks)) -> i64 (!io !ffi)
+  (let ((buf (heap 16)))
+    (ffi-write-f64 buf 0 0.0)
+    (ffi-write-f64 buf 8 0.0)
+    (clear-flags! m)
+    (let* ((a (ffi-read-f64 buf 0))
+           (b (ffi-read-f64 buf 8))
+           (got (f64/ a b))
+           (flags (c-fe-test (masks-trap m)))
+           (ok (and (nan? got) (fx= flags (masks-inv m)))))
+      (c-free buf)
+      (chk "control: runtime 0.0 / 0.0 sets FE_INVALID" ok))))
+
+;; Positive control: a runtime overflow must set FE_OVERFLOW. The factor comes from heap
+;; so both -O1 and -O2 execute a real mulsd.
+(def- control-overflow! ((m Masks)) -> i64 (!io !ffi)
+  (let ((buf (heap 8)))
+    (ffi-write-f64 buf 0 1.0e308)
+    (clear-flags! m)
+    (let* ((big (ffi-read-f64 buf 0))
+           (got (f64* big big))
+           (flags (c-fe-test (masks-trap m)))
+           (ok (and (f64= got (bits->f64 9218868437227405312)) (fx= flags (masks-ovf m)))))
+      (c-free buf)
+      (chk "control: runtime 1e308 * 1e308 sets FE_OVERFLOW" ok))))
+
+;; Bit constructed constants for every fixed site, each checked trap clean. POS-INF covers
+;; the +Inf sites; NEG-INF covers the -Inf sites; QNAN covers the 0.0/0.0 NaN sites.
+(def- constants-clean! ((m Masks)) -> i64 (!io !ffi)
+  (clear-flags! m)
+  (let* ((pos (bits->f64 9218868437227405312))
+         (neg (bits->f64 18442240474082181120))
+         (nan (bits->f64 9221120237041090560))
+         (scaled (f64* 2.0 pos))
+         (flags (c-fe-test (masks-trap m))))
+    (fx+ (chk "bits constants construct without trap" (fx= flags 0))
+         (fx+ (chk "POS-INF is +inf" (f64= pos (bits->f64 9218868437227405312)))
+              (fx+ (chk "NEG-INF is -inf" (f64= neg (bits->f64 18442240474082181120)))
+                   (fx+ (chk "QNAN is NaN" (nan? nan))
+                        (fx+ (chk "POS-INF or NEG-INF never equal NaN"
+                                  (and (not (nan? pos)) (not (nan? neg))))
+                             (chk "ldexp-style scale by POS-INF stays trap clean" (f64= scaled pos)))))))))
+
+;; Restores the FP environment after all checks: disarm the trap mask and clear the flags.
+(def- restore-fp! ((m Masks)) -> i64 !ffi
+  (progn (c-fe-disable (masks-trap m)) (c-fe-clear (masks-allex m)) 0))
+
+;; Decimal handle of a submods slot, as it travels in verb arguments.
+(def- sub-handle ((h i64)) -> str (str h))
+
+;; Unwraps a submods reply, failing on an error reply.
+(def- sub-unwrap ((r any) (label str)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
+    (error (cat label ": bad reply " (format-sexp r)))))
+
+;; Allocates one f32 slot of n elements in a submods session.
+(def- sub-alloc ((st k/RtState) (n i64)) -> i64 !ffi
+  (sub-unwrap (m/slot-new st (k/DT-F32) n) "allocate"))
+
+;; Host pointer of a live submods slot.
+(def- sub-host ((st k/RtState) (h i64)) -> i64 !ffi
+  (let ((slot (k/slot-find st h)))
+    (if (null slot) (error "unknown slot") (k/tensorslot-host-ptr slot))))
+
+;; Writes v to f32 element i of a submods slot.
+(def- sub-wf! ((st k/RtState) (h i64) (i i64) (v f64)) -> i64 !ffi
+  (progn (ffi-write-f32 (sub-host st h) (fx* i 4) v) 0))
+
+;; Reads f32 element i of a submods slot as f64.
+(def- sub-rf ((st k/RtState) (h i64) (i i64)) -> f64 !ffi
+  (ffi-read-f32 (sub-host st h) (fx* i 4)))
+
+;; Writes raw 32 bit pattern v to element i of a submods slot.
+(def- sub-wb! ((st k/RtState) (h i64) (i i64) (v i64)) -> i64 !ffi
+  (progn (ffi-write-i32 (sub-host st h) (fx* i 4) (if (fx> v 2147483647) (fx- v 4294967296) v)) 0))
+
+;; Fills a submods slot from f64 values.
+(def- sub-fill-vals! ((st k/RtState) (h i64) (i i64) (vs (list f64))) -> i64 !ffi
+  (if (null vs) 0 (progn (sub-wf! st h i (car vs)) (sub-fill-vals! st h (fx+ i 1) (cdr vs)))))
+
+;; submods softmax: a NaN row through MTL_SOFTMAX must be trap clean. The old
+;; (f64/ 1.0 0.0) inf helper and (f64/ 0.0 0.0) qnan helper trapped at -O1.
+(def- sub-softmax! ((m Masks) (st k/RtState)) -> i64 (!io !ffi)
+  (let* ((x (sub-alloc st 2))
+         (y (sub-alloc st 2)))
+    (sub-wb! st x 0 2143289344)
+    (sub-wb! st x 1 1065353216)
+    (sub-fill-vals! st y 0 '(0.0 0.0))
+    (clear-flags! m)
+    (let* ((r (m/submods-vk-metal-try-dispatch st "MTL_SOFTMAX" (list (sub-handle x) (sub-handle y) "1" "2")))
+           (bad (expect-clean m "sub: softmax stays trap clean"))
+           (d0 (nan? (sub-rf st y 0)))
+           (d1 (nan? (sub-rf st y 1))))
+      (fx+ bad (fx+ (chk "sub: softmax ok" (and (pairp r) (eq (car r) 'ok)))
+                    (chk "sub: softmax NaN row gives NaN" (and d0 d1)))))))
+
+;; submods softmax finite control: a finite row must sum to one trap clean.
+(def- sub-softmax-finite! ((m Masks) (st k/RtState)) -> i64 (!io !ffi)
+  (let* ((x (sub-alloc st 2))
+         (y (sub-alloc st 2)))
+    (sub-fill-vals! st x 0 '(1.0 2.0))
+    (sub-fill-vals! st y 0 '(0.0 0.0))
+    (clear-flags! m)
+    (let* ((r (m/submods-vk-metal-try-dispatch st "MTL_SOFTMAX" (list (sub-handle x) (sub-handle y) "1" "2")))
+           (bad (expect-clean m "sub: finite softmax stays trap clean"))
+           (sum (f64+ (sub-rf st y 0) (sub-rf st y 1))))
+      (fx+ bad (fx+ (chk "sub: finite softmax ok" (and (pairp r) (eq (car r) 'ok)))
+                    (chk "sub: finite softmax sums to one" (and (f64> sum 0.999999) (f64< sum 1.000001))))))))
+
+;; submods sdpa: an SDPA row with a +Inf score must give NaN trap clean. This executes
+;; the score-max +Inf check and the sdpa-row NaN fill (the inf and qnan helpers).
+(def- sub-sdpa! ((m Masks) (st k/RtState)) -> i64 (!io !ffi)
+  (let* ((q (sub-alloc st 2))
+         (kk (sub-alloc st 4))
+         (v (sub-alloc st 4))
+         (o (sub-alloc st 4)))
+    (sub-fill-vals! st q 0 '(1.0 0.0))
+    (sub-wb! st q 0 2139095040)
+    (sub-fill-vals! st kk 0 '(1.0 0.0 0.0 1.0))
+    (sub-fill-vals! st v 0 '(2.0 4.0 6.0 8.0))
+    (sub-fill-vals! st o 0 '(0.0 0.0 0.0 0.0))
+    (clear-flags! m)
+    (let* ((r (m/submods-vk-metal-try-dispatch st "MTL_SDPA"
+                 (list (sub-handle q) (sub-handle kk) (sub-handle v) (sub-handle o) "1" "1" "1" "1" "2" "2" "2" "1.0" "1")))
+           (bad (expect-clean m "sub: sdpa stays trap clean"))
+           (d0 (nan? (sub-rf st o 0)))
+           (d1 (nan? (sub-rf st o 1))))
+      (fx+ bad (fx+ (chk "sub: sdpa ok" (and (pairp r) (eq (car r) 'ok)))
+                    (chk "sub: sdpa Inf score gives NaN" (and d0 d1)))))))
+
+;; Decimal handle of a cpu tensor, as it travels in verb arguments.
+(def- handle ((x rt/TensorSlot)) -> str (str (rt/tensorslot-handle x)))
+
+;; Unwraps a runtime response, preserving the handler's diagnostic on failure.
+(def- unwrap ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Dispatches a verb that must succeed and returns its payload.
+(def- call-ok ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> any (!ffi !dyn)
+  (unwrap (rt/verb-dispatch reg st verb args) verb))
+
+;; Allocates a zeroed host tensor through the runtime table.
+(def- alloc ((st rt/RtState) (dt i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (unwrap (rt/rt-tensor-alloc! st dt shape nil) "allocate"))
+
+;; Stores element i of a float tensor in its dtype.
+(def- set-elt! ((x rt/TensorSlot) (i i64) (v f64)) -> i64 !ffi
+  (progn
+    (if (fx= (rt/tensorslot-dtype x) (rt/DT-F32))
+      (ffi-write-f32 (rt/tensorslot-host-ptr x) (fx* i 4) v)
+      (ffi-write-f64 (rt/tensorslot-host-ptr x) (fx* i 8) v))
+    0))
+
+;; Reads element i of a float tensor in its dtype.
+(def- elt ((x rt/TensorSlot) (i i64)) -> f64 !ffi
+  (if (fx= (rt/tensorslot-dtype x) (rt/DT-F32))
+    (ffi-read-f32 (rt/tensorslot-host-ptr x) (fx* i 4))
+    (ffi-read-f64 (rt/tensorslot-host-ptr x) (fx* i 8))))
+
+;; Writes a list of values from element i on.
+(def- t-fill! ((x rt/TensorSlot) (i i64) (vs (list f64))) -> rt/TensorSlot !ffi
+  (if (null vs) x (progn (set-elt! x i (car vs)) (t-fill! x (fx+ i 1) (cdr vs)))))
+
+;; Allocates a tensor holding the given values.
+(def- mk ((st rt/RtState) (dt i64) (shape (list i64)) (vs (list f64))) -> rt/TensorSlot !ffi
+  (t-fill! (alloc st dt shape) 0 vs))
+
+;; Allocates an empty tensor of the given shape.
+(def- mk-empty ((st rt/RtState) (dt i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (alloc st dt shape))
+
+;; Looks up a returned handle.
+(def- slot-of ((st rt/RtState) (hnd i64)) -> rt/TensorSlot !ffi
+  (unwrap (rt/rt-tensor-get st hnd) "lookup"))
+
+;; One check of a verb error: it must fail with exactly this code (and no trap).
+(def- expect-err! ((m Masks) (reg rt/VerbRegistry) (st rt/RtState) (label str) (verb str) (args (list str))
+                   (code str)) -> i64 (!io !ffi !dyn)
+  (clear-flags! m)
+  (let* ((r (rt/verb-dispatch reg st verb args))
+         (bad (expect-clean m label)))
+    (fx+ bad (chk (cat label ": returns " code)
+                  (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code))))))
+
+;; cpu.vision_audio max pool: a max pooled 2x2 must be trap clean. The old
+;; (f64/ -1.0 0.0) initial maximum trapped at -O1 on every element.
+(def- va-max-pool! ((m Masks) (reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk st (rt/DT-F64) '(1 1 2 2) '(1.0 2.0 3.0 4.0))))
+    (clear-flags! m)
+    (let* ((h (call-ok reg st "CPU_MAX_POOL2D" (list (handle x) "2" "2" "1" "1" "0" "0" "1" "1" "0")))
+           (o (slot-of st h))
+           (bad (expect-clean m "va: max pool stays trap clean")))
+      (fx+ bad (fx+ (chk "va: max pool shape" (equal (rt/tensorslot-shape o) '(1 1 1 1)))
+                    (chk "va: max pool value" (f64= (elt o 0) 4.0)))))))
+
+;; cpu.vision_audio log-mel: a non-finite sample must give NaN outputs trap clean, while
+;; a finite frame stays finite. The old (f64/ 1.0 0.0) finite check and the two
+;; (f64/ 0.0 0.0) NaN frames trapped at -O1 (the log-mel call covers all three).
+(def- va-log-mel! ((m Masks) (reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!io !ffi !dyn)
+  (let* ((bad-frame (mk st (rt/DT-F64) '(16) (list 0.3 1.267983108653334 -0.04652908922268162 -0.8171073559847304
+                                            0.4853534944482215 0.6736430616593475 -0.921092802255916
+                                            -0.9008038144376307 0.5596733821180699 0.1277130482303696
+                                            -1.1574905781386404 -0.2411988868077246 1.0260425951745034
+                                            0.0319184059660369 -0.7391286821907883 0.6471094400172781)))
+         (nan-frame (mk st (rt/DT-F64) '(16) (list 0.3 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0))))
+    (set-elt! nan-frame 1 (bits->f64 9221120237041090560))
+    (clear-flags! m)
+    (let* ((h1 (call-ok reg st "CPU_LOG_MEL_SPEC"
+                 (list (handle bad-frame) "16" "16" "4" "0" "16000" "0" "8000" "1e-10" "slaney" "none" "ln")))
+           (o1 (slot-of st h1))
+           (bad1 (expect-clean m "va: finite log-mel stays trap clean"))
+           (h2 (call-ok reg st "CPU_LOG_MEL_SPEC"
+                 (list (handle nan-frame) "16" "16" "4" "0" "16000" "0" "8000" "1e-10" "slaney" "none" "ln")))
+           (o2 (slot-of st h2))
+           (bad2 (expect-clean m "va: NaN log-mel stays trap clean")))
+      (fx+ bad1 (fx+ bad2
+             (fx+ (chk "va: finite log-mel shape" (equal (rt/tensorslot-shape o1) '(4 1)))
+                  (chk "va: NaN log-mel first lane is NaN" (nan? (elt o2 0)))))))))
+
+;; cpu.vision_audio error path: a non-finite floor must be rejected trap clean. This
+;; executes the finite check on a bad value (the same (f64/ 1.0 0.0) site).
+(def- va-bad-floor! ((m Masks) (reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!io !ffi !dyn)
+  (let ((h (mk-empty st (rt/DT-F64) '(16))))
+    (expect-err! m reg st "va: log-mel bad floor rejects" "CPU_LOG_MEL_SPEC"
+                 (list (handle h) "16" "16" "4" "0" "16000" "0" "8000" "nan" "slaney" "none" "ln") "ERR_INVALID_ARG")))
+
+;; Repository root forwarded from the parent to a child (""/unset outside it).
+(def- repo-path () -> str !exec (or (sh/getenv "FP_TRAP_REPO_DIR") ""))
+
+;; One production file path with the repository prefix when running as a child.
+(def- prod-path ((rel str)) -> str !exec
+  (let ((repo (repo-path)))
+    (if (fx> (len repo) 0) (sh/path-join repo rel) rel)))
+
+;; True when a production file still holds a trap literal, printed for the mutant kill.
+(def- has-trap-literal ((text str)) -> bool
+  (or (s/contains text "(f64/ 1.0 0.0)")
+    (s/contains text "(f64/ -1.0 0.0)")
+    (s/contains text "(f64/ 0.0 0.0)")
+    (s/contains text "(f64/ (if neg")))
+
+;; Source scan of one file: fails when a trap literal remains. This is the static
+;; backstop that makes reverting any single site fail, including defensive branches.
+(def- source-clean! ((rel str)) -> i64 (!io !exec !fs-ro !try)
+  (let ((text (xa-try (lambda () -> str (read-file (prod-path rel))))))
+    (cond
+      ((not (and (vecp text) (eq (at text 0) 'ok)))
+       (progn (print (cat "FAIL source scan: cannot read " rel)) 1))
+      ((has-trap-literal (at text 1))
+       (progn (print (cat "FAIL source scan: trap literal remains in " rel)) 1))
+      (t 0))))
+
+;; Source scan over all six fixed files.
+(def- sources-clean! () -> i64 (!io !exec !fs-ro !try)
+  (fx+ (source-clean! "ext/ml/rt_aln/cpu/vision_audio.aln")
+       (fx+ (source-clean! "ext/ml/rt_aln/cuda/cuda_core_vision_plan.aln")
+            (fx+ (source-clean! "ext/ml/rt_aln/cuda_recsys_ext/cuda_recsys_ext.aln")
+                 (fx+ (source-clean! "ext/ml/rt_aln/cuda_recsys_ext/cuda_recsys_ext_ctx.aln")
+                      (fx+ (source-clean! "ext/ml/rt_aln/dist/dist_io_wire_fmt.aln")
+                           (source-clean! "ext/ml/rt_aln/submods/submods_vk_metal.aln")))))))
+
+;; Runs build steps of a child in dir and checks the child exit and pass marker.
+(def- child-in! ((ap str) (dir str) (opts (list str)) (label str)) -> i64 (!io !exec !fs-ro !try)
+  (let* ((bin (cat dir "/fptrapnc_child"))
+         (repo (repo-path))
+         (lib (if (fx> (len repo) 0) (sh/path-join repo "lib") "lib"))
+         (kern (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/kernels") "ext/ml/kernels"))
+         (kvis (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/kernels/emit_vision_mods") "ext/ml/kernels/emit_vision_mods"))
+         (rt (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln") "ext/ml/rt_aln"))
+         (cuda (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/cuda") "ext/ml/rt_aln/cuda"))
+         (rec (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/cuda_recsys_ext") "ext/ml/rt_aln/cuda_recsys_ext"))
+         (dist (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/dist") "ext/ml/rt_aln/dist"))
+         (sub (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/submods") "ext/ml/rt_aln/submods"))
+         (src (if (fx> (len repo) 0) (sh/path-join repo "tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_test.aln") "tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_test.aln"))
+         (argv (append (list ap) (append opts (list "--lib-dir" lib "--lib-dir" kern "--lib-dir" kvis "--lib-dir" rt "--lib-dir" cuda "--lib-dir" rec "--lib-dir" dist "--lib-dir" sub "--file" src "--link-exe" bin "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m"))))
+         (build (sh/exec-cmd argv "")))
+    (if (not (fx= (at build 0) 0))
+      (progn (print (cat "FAIL " label " child build: " (at build 1) (at build 2))) 1)
+      (let ((run (sh/exec-in-dir dir (list (cons "FP_TRAP_IN_CHILD" "1") (cons "FP_TRAP_REPO_DIR" (or (sh/cwd) "."))) (list bin) "")))
+        (if (fx> (len (at run 1)) 0) (print (s/rstrip-nl (at run 1))) nil)
+        (if (fx> (len (at run 2)) 0) (print (s/rstrip-nl (at run 2))) nil)
+        (fx+ (chk (cat label " child exited 0") (fx= (at run 0) 0))
+             (fx+ (chk (cat label " child printed its pass marker") (s/contains (at run 1) "[PASS]"))
+                  (chk (cat label " child printed no failure") (not (s/contains (cat (at run 1) (at run 2)) "FAIL")))))))))
+
+;; Runs build steps of probe B in dir and checks its exit and pass marker.
+(def- probe-in! ((ap str) (dir str) (opts (list str)) (label str)) -> i64 (!io !exec !fs-ro !try)
+  (let* ((bin (cat dir "/probe_b_child"))
+         (repo (repo-path))
+         (lib (if (fx> (len repo) 0) (sh/path-join repo "lib") "lib"))
+         (kern (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/kernels") "ext/ml/kernels"))
+         (kvis (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/kernels/emit_vision_mods") "ext/ml/kernels/emit_vision_mods"))
+         (rt (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln") "ext/ml/rt_aln"))
+         (cuda (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/cuda") "ext/ml/rt_aln/cuda"))
+         (rec (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/cuda_recsys_ext") "ext/ml/rt_aln/cuda_recsys_ext"))
+         (dist (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/dist") "ext/ml/rt_aln/dist"))
+         (sub (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/submods") "ext/ml/rt_aln/submods"))
+         (src (if (fx> (len repo) 0) (sh/path-join repo "tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_probe_b.aln") "tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_probe_b.aln"))
+         (argv (append (list ap) (append opts (list "--lib-dir" lib "--lib-dir" kern "--lib-dir" kvis "--lib-dir" rt "--lib-dir" cuda "--lib-dir" rec "--lib-dir" dist "--lib-dir" sub "--file" src "--link-exe" bin "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m"))))
+         (build (sh/exec-cmd argv "")))
+    (if (not (fx= (at build 0) 0))
+      (progn (print (cat "FAIL " label " probe build: " (at build 1) (at build 2))) 1)
+      (let ((run (sh/exec-in-dir dir (list (cons "FP_TRAP_IN_CHILD" "1") (cons "FP_TRAP_REPO_DIR" (or (sh/cwd) "."))) (list bin) "")))
+        (if (fx> (len (at run 1)) 0) (print (s/rstrip-nl (at run 1))) nil)
+        (if (fx> (len (at run 2)) 0) (print (s/rstrip-nl (at run 2))) nil)
+        (fx+ (chk (cat label " probe exited 0") (fx= (at run 0) 0))
+             (fx+ (chk (cat label " probe printed its pass marker") (s/contains (at run 1) "[PASS]"))
+                  (chk (cat label " probe printed no failure") (not (s/contains (cat (at run 1) (at run 2)) "FAIL")))))))))
+
+;; Compiles this file at -O1 and at -O1 --gc-size 65536, plus probe B at -O2, -O1 and
+;; -O1 --gc-size 65536, into temp binaries and runs each once, unless already in a child.
+(def- child-spawn! ((ap str)) -> i64 (!io !exec !fs-ro !try)
+  (if (equal (or (sh/getenv "FP_TRAP_IN_CHILD") "") "1")
+    0
+    (fx+ (sh/with-temp-dir "fptrapnc-o1" (lambda ((dir str)) -> i64 (child-in! ap dir (list "-O1") "-O1")))
+         (fx+ (sh/with-temp-dir "fptrapnc-gc" (lambda ((dir str)) -> i64 (child-in! ap dir (list "-O1" "--gc-size" "65536") "-O1-GC64K")))
+              (fx+ (sh/with-temp-dir "fptrapnc-p-o2" (lambda ((dir str)) -> i64 (probe-in! ap dir (list "-O2") "probe-O2")))
+                   (fx+ (sh/with-temp-dir "fptrapnc-p-o1" (lambda ((dir str)) -> i64 (probe-in! ap dir (list "-O1") "probe-O1")))
+                        (sh/with-temp-dir "fptrapnc-p-gc" (lambda ((dir str)) -> i64 (probe-in! ap dir (list "-O1" "--gc-size" "65536") "probe-O1-GC64K")))))))))
+
+;; Finds the alien CLI binary: build/alien from the repo root, else alien on PATH.
+(def- probe-alien () -> str (!fs-ro !exec)
+  (let* ((repo (repo-path))
+         (cand (if (fx> (len repo) 0) (sh/path-join repo "build/alien") ""))
+         (w (sh/which "alien")))
+    (cond
+      ((and (fx> (len cand) 0) (sh/exec-p cand)) cand)
+      ((sh/exec-p "build/alien") "build/alien")
+      ((stringp w) w)
+      (t ""))))
+
+;; Sums a list of failure counts (0 when every check passed).
+(def- sum-fails ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-fails (cdr xs) (fx+ acc (car xs)))))
+
+;; One in-process run of every check, plus all children unless already inside one.
+(def- run-all! ((m Masks) (reg rt/VerbRegistry) (st rt/RtState) (sub k/RtState) (ap str))
+    -> i64 (!io !ffi !exec !fs-ro !try !dyn !actors)
+  (fx+ (sum-fails (list (control-div-zero! m) (control-zero-zero! m) (control-overflow! m)
+                        (constants-clean! m) (sub-softmax! m sub) (sub-softmax-finite! m sub)
+                        (sub-sdpa! m sub) (va-max-pool! m reg st) (va-log-mel! m reg st)
+                        (va-bad-floor! m reg st) (sources-clean!))
+                       0)
+       (child-spawn! ap)))
+
+(def main () -> i64 (!io !ffi !exec !fs-ro !try !dyn !actors)
+  (let ((os (uname-arg "-s"))
+        (arch (uname-arg "-m")))
+    (if (equal os "Darwin")
+      (progn (tk/skip-suite! "rt_aln/core/p3_noncpu_fp_trap_fix_test.aln"
+                             "macOS: feenableexcept has no equivalent (fp traps are not armable on Darwin)")
+             0)
+      (let ((masks (masks-for arch)))
+        (if (null masks)
+          (progn (tk/skip-suite! "rt_aln/core/p3_noncpu_fp_trap_fix_test.aln"
+                                 (cat "unsupported host arch: " arch " (need x86_64 or aarch64)"))
+                 0)
+          (let* ((ap (probe-alien))
+                 (cc (ch/cc-command)))
+            (if (or (equal ap "") (null cc))
+              (progn (tk/skip-suite! "rt_aln/core/p3_noncpu_fp_trap_fix_test.aln"
+                                     (if (equal ap "") "build/alien not found" "no C linker found"))
+                     0)
+              (let* ((reg (va/register-vision-audio-verbs! (rt/verb-registry-new)))
+                     (st (rt/rt-state-new 1))
+                     (sub (k/session-new "cpu" "cpu" nil nil nil nil))
+                     (bad (run-all! masks reg st sub ap)))
+                (restore-fp! masks)
+                (k/session-end sub)
+                (rt/rt-state-destroy! st)
+                (if (fx= bad 0)
+                  (progn (print "[PASS] rt_aln/core/p3_noncpu_fp_trap_fix_test.aln") 0)
+                  (progn (print (cat "[FAIL] rt_aln/core/p3_noncpu_fp_trap_fix_test.aln failures " (str bad))) 1))))))))))
