@@ -112,12 +112,14 @@
                              (let ((rd (tls/acr-tls-read c1 5000)))
                                (if (null rd)
                                  nil
-                                 (let ((body (cdr rd)))
-                                   (tls/acr-tls-close (car rd))
+                                 (let* ((body (cdr rd)) (rd2 (tls/acr-tls-read (car rd) 5000)))
+                                   (tls/acr-tls-close (car (if (null rd2) rd rd2)))
+                                   ;; The close after an answer has the next record number too.
                                    (and (stringp body)
                                         (fx>= (string-find body "tls-ok:/echo:b=GET /admin" 0) 0)
                                         (fx< (string-find body "tls-ok:/admin" 0) 0)
-                                        (fx< (string-find body ":t=0" 0) 0)))))))))
+                                        (fx< (string-find body ":t=0" 0) 0)
+                                        (not (null rd2)) (eq (cdr rd2) 'eof)))))))))
               ;; C1 nonce-reuse regression on error path (405 TRACE followed by clean close_notify)
               (conn2 (tls/acr-tls-connect-pinned "127.0.0.1" p pub 5000))
               (ok-err (if (null conn2)

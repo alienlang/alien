@@ -289,18 +289,26 @@
 ;; Bytes of b finished without the checked wrapper.
 (def- built ((b h/SafeHtmlBuilder)) -> str (h/safehtml-bytes (h/html-sb-finish b)))
 
-;; Every cap up to 40 for three documents: the document appears exactly when its whole length fits, because an
-;; open reserves its close tag and the pending ">" before it admits anything.
+;; Builder program that opens n paragraphs.
+(def- open-ps ((n i64)) -> str (rep (cat "o" (h/html-prog-char (h/html-prog-tag-code 'p))) n))
+
+;; Every cap up to 40 for six documents: the document appears exactly when its whole length fits, because an
+;; open reserves its close tag and the pending ">" before it admits anything. The last two run a program once and
+;; twice; the second run in one document uses the compiled plan.
 (def- caps-loop ((cap i64)) -> bool
   (or (fx> cap 40)
-      (let ((a "<div>hi</div>") (b "<div><br></div>") (c "<div><div><div>x</div></div></div>"))
+      (let ((a "<div>hi</div>") (b "<div><br></div>") (c "<div><div><div>x</div></div></div>") (d "<p title=\"t\"></p>")
+            (e "<p><p></p></p>") (f "<p><p><p><p></p></p></p></p>") (new (h/html-builder-new-with-limit cap)) (two (open-ps 2)))
         (and (chk (cat "html cap " (str cap))
                   (and (equal (checked-bytes (h/html-sb-text (h/html-sb-open (h/html-builder-new-with-limit cap) 'div) "hi"))
                               (if (fx>= cap (len a)) a "ERR"))
                        (equal (checked-bytes (h/html-sb-close (h/html-sb-open (h/html-sb-open (h/html-builder-new-with-limit cap) 'div) 'br)))
                               (if (fx>= cap (len b)) b "ERR"))
                        (equal (checked-bytes (h/html-sb-text (nested (h/html-builder-new-with-limit cap) 3) "x"))
-                              (if (fx>= cap (len c)) c "ERR"))))
+                              (if (fx>= cap (len c)) c "ERR"))
+                       (equal (checked-bytes (h/html-sb-attr (h/html-sb-open new 'p) 'title "t")) (if (fx>= cap (len d)) d "ERR"))
+                       (equal (checked-bytes (h/html-sb-run new two (vec))) (if (fx>= cap (len e)) e "ERR"))
+                       (equal (checked-bytes (h/html-sb-run (h/html-sb-run new two (vec)) two (vec))) (if (fx>= cap (len f)) f "ERR"))))
              (caps-loop (fx+ cap 1))))))
 
 ;; A tree of n nested divs around text.
@@ -311,10 +319,16 @@
 ;; inside an ordinary element at the limit is dropped with the rest of that level.
 (def- html-depth-tests () -> bool
   (let* ((deep (built (nested (h/html-builder-new) 140))) (tree (h/html-render (deep-tree 140)))
+         (sealed (h/safehtml-bytes (h/html-render-safe (deep-tree 140)))) (at128 (nested (h/html-builder-new) 128)) (one (open-ps 1))
+         (warm (nested (h/html-sb-close (h/html-sb-run (h/html-builder-new) one (vec))) 128))
          (leaf127 (built (h/html-sb-leaf (nested (h/html-builder-new) 127) 'p "x")))
          (leaf128 (built (h/html-sb-leaf (nested (h/html-builder-new) 128) 'p "x"))))
     (and (chk "builder stops at depth 128" (and (fx= (count-of deep "<div>" 0 0) 128) (fx= (count-of deep "</div>" 0 0) 128)))
          (chk "tree renderer stops at depth 128" (and (fx= (count-of tree "<div>" 0 0) 128) (fx= (count-of tree "</div>" 0 0) 128)))
+         (chk "sealed tree stops at depth 128" (and (fx= (count-of sealed "<div>" 0 0) 128) (fx= (count-of sealed "</div>" 0 0) 128)))
+         (chk "a program opens nothing at depth 128, interpreted or compiled"
+              (and (equal (built (h/html-sb-run at128 one (vec))) (built at128)) (equal (built (h/html-sb-run warm one (vec))) (built warm))))
+         (chk "the live root is refused at depth 128" (equal (built (h/html-sb-live-root-open at128)) (built at128)))
          (chk "leaf at 127 fits and leaf at 128 does not"
               (and (fx= (count-of leaf127 "<p></p>" 0 0) 1) (fx= (count-of leaf128 "<p>" 0 0) 0)))
          (chk "void leaf keeps its parent"
@@ -475,6 +489,9 @@
                    (equal (tm/run-before-actions (list inc halt never) 0 act) "halt1")
                    (equal (tm/run-before-actions (list inc inc) 0 act) "acted2"))))))
 
+;; True iff c is invalid by its stored bit and by its errors.
+(def- off-p ((c (core/Changeset i64))) -> bool (and (not (core/changeset-valid c)) (not (cs/cs-valid-p c))))
+
 ;; Validators only ever keep a changeset or record an error, so an invalid one stays invalid through any
 ;; chain and the write gate refuses it. There is no data-edit operation in the shipped code.
 (def- changeset-tests () -> bool
@@ -485,6 +502,11 @@
               (and (cs/cs-valid-p (chain good)) (not (cs/cs-valid-p (chain bad)))
                    (not (cs/cs-valid-p (chain (cs/validate-required good "title" ""))))
                    (fx= (len (cs/cs-errors (chain bad))) 1)))
+         (chk "each validator that passes keeps an invalid changeset invalid"
+              (and (off-p (cs/validate-required bad "t" "ok")) (off-p (cs/validate-required bad "t" " ok")) (off-p (cs/validate-length bad "t" "abc" 1 5))
+                   (off-p (cs/validate-utf8-length bad "t" "abc" 1 5)) (off-p (cs/validate-range-i64 bad "n" 5 0 9))
+                   (off-p (cs/validate-inclusion bad "k" "a" (list "a" "b"))) (off-p (cs/validate-format bad "k" "ab" "[a-z]+"))
+                   (off-p (cs/validate-custom bad "k" "c" "m" (lambda ((x i64)) -> bool (fx= x 7)))) (off-p (cs/cs-add-error bad "k" "c" "m"))))
          (chk "write gate"
               (and (null (cs/cs-write-refusal good 'post 'create)) (null (cs/cs-write-refusal good 'post 'upsert))
                    (not (null (cs/cs-write-refusal (chain bad) 'post 'create)))
