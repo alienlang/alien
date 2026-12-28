@@ -1,0 +1,210 @@
+;;; Independent quoted fixtures, randomized CSV parity, exact split boundaries, and hostile limits.
+(import data.csv :as csv)
+(import data.csv_par :as csvp)
+(import result :as res)
+
+(type Row (vec str))
+(type Rows (vec Row))
+
+;; Fail with the fixture name rather than silently accepting an error from both parsers.
+(def- ck ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "CSV assertion failed: " label))))
+
+;; Build large fixtures in logarithmic depth without quadratic concatenation.
+(def- rep ((s str) (n i64)) -> str
+  (cond ((fx= n 0) "") ((fx= n 1) s)
+    (t (let ((h (rep s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat h h) (cat h h s))))))
+
+;; Preserve all bytes of a complete UTF-8 BOM in field values.
+(def- bom () -> str (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
+
+;; Independent scalar serializer: always quote, doubling only a literal double quote.
+(def- ref-cell ((cell str) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx= i (len cell)) (strbuf-push-byte! out 34)
+    (let ((b (byte cell i)))
+      (ref-cell cell (fx+ i 1) (if (fx= b 34) (strbuf-push-u16! out 8738) (strbuf-push-byte! out b))))))
+
+;; Emit three independently quoted fields and a CRLF record break.
+(def- ref-row ((row Row) (c i64) (out !strbuf)) -> !strbuf
+  (if (fx= c (len row)) (strbuf-push-u16! out 2573)
+    (ref-row row (fx+ c 1)
+      (ref-cell (at row c) 0 (strbuf-push-byte! (if (fx= c 0) out (strbuf-push-byte! out 44)) 34)))))
+
+;; A deterministic 32-bit generator keeps fixtures reproducible under every optimization tier.
+(def- next-seed ((seed i64)) -> i64 (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+
+;; Vary quoted newlines, doubled quotes, adjacent quote/# bytes, BOMs, and non-UTF-8 payloads.
+(def- random-cell ((seed i64)) -> str
+  (let* ((parts (vec "" "alpha" "q\"q" "line\nnext" "cr\rnext" "crlf\r\nnext" "\"#" "#\"" (bom)
+                     (cat (bytes-byte 0) (bytes-byte 255))))
+         (a (at parts (fxmod seed 10)))
+         (b (at parts (fxmod (fxshr seed 8) 10))))
+    (cat a (str seed) (rep "\"" (fxand (fxshr seed 16) 15)) b)))
+
+;; Return the independently encoded input and its expected decoded rows.
+(def- random-fixture ((seed i64) (r i64) (rows (!vec Row)) (out !strbuf)) -> (pair str Rows)
+  (if (fx= r (len rows)) (cons (strbuf-to-str out) (let ((done rows)) done))
+    (let* ((s1 (next-seed seed)) (s2 (next-seed s1)) (s3 (next-seed s2))
+           (row (vec (random-cell s1) (random-cell s2) (random-cell s3))))
+      (random-fixture s3 (fx+ r 1) (put rows r row) (ref-row row 0 out)))))
+
+;; Compare the full externally visible flat representation, including every row offset.
+(def- flat-eq ((a (res/Result csv/CsvFlat str)) (b (res/Result csv/CsvFlat str))) -> bool
+  (match a
+    ((res/Err e) (match b ((res/Err f) (equal e f)) ((res/Ok _) nil)))
+    ((res/Ok x) (match b
+      ((res/Err _) nil)
+      ((res/Ok y) (and (fx= (csv/csvflat-nrows x) (csv/csvflat-nrows y))
+                       (fx= (csv/csvflat-data-len x) (csv/csvflat-data-len y))
+                       (equal (csv/csvflat-data x) (csv/csvflat-data y))
+                       (equal (csv/csvflat-row-offs x) (csv/csvflat-row-offs y))))))))
+
+;; Check every worker count against an independently known value, not just against another error.
+(def- known-all ((src str) (opts csv/CsvOpts) (want (res/Result Rows str)) (ts (list i64))) -> bool
+  (if (null ts) t
+    (and (ck (cat "rows T" (str (car ts))) (equal (csvp/csv-parse-opts-par src opts (car ts)) want))
+         (ck (cat "flat T" (str (car ts)))
+           (flat-eq (csvp/csv-parse-flat-opts-par src opts (car ts)) (csv/csv-parse-flat-opts src opts)))
+         (known-all src opts want (cdr ts)))))
+
+;; Require sequential success with the same known rows before entering the parallel comparison.
+(def- known ((src str) (opts csv/CsvOpts) (want (res/Result Rows str))) -> bool
+  (and (ck "sequential reference" (equal (csv/csv-parse-opts src opts) want))
+       (known-all src opts want (list 1 2 3 4 8 16))))
+
+;; Compare exact errors too, including no-strip BOM framing and deliberately truncated quoted EOF.
+(def- parity ((src str) (opts csv/CsvOpts)) -> bool
+  (known src opts (csv/csv-parse-opts src opts)))
+
+;; Generate fresh, non-periodic documents above the parallel threshold and check serializer parity.
+(def- random-tests ((seed i64) (left i64) (opts csv/CsvOpts)) -> bool
+  (if (fx= left 0) t
+    (let* ((fixture (random-fixture seed 0 (vec-make 800 (vec)) (strbuf-new 131072)))
+           (src (car fixture)) (rows (cdr fixture))
+           (encoded (csv/csv-format-opts rows opts)))
+      (and (ck "random input reaches parallel path" (fx> (len src) 32768))
+           (known src opts (res/Ok rows))
+           (known (cat (bom) src) opts (res/Ok rows))
+           (known src (csv/csvopts-with-strip-bom opts nil) (res/Ok rows))
+           (parity (cat (bom) src) (csv/csvopts-with-strip-bom opts nil))
+           (parity (sub src 0 (fx- (len src) 4)) opts)
+           (ck "parallel serializer" (equal (csvp/csv-format-opts-par rows opts 4) encoded))
+           (ck "serializer roundtrip" (match encoded ((res/Err _) nil) ((res/Ok s) (equal (csv/csv-parse-opts s opts) (res/Ok rows)))))
+           (random-tests (next-seed seed) (fx- left 1) opts)))))
+
+;; Fix the coarse split at ceil(131072 / threads), moving it across every byte of the middle row.
+(def- split-tests ((threads i64) (offset i64) (opts csv/CsvOpts)) -> bool
+  (let ((middle "\"a\nb\r\nc\rd\"\"#\",end\r\n"))
+    (if (fx> offset (len middle)) t
+      (let* ((target (fx/ (fx+ 131072 (fx- threads 1)) threads))
+             (lead (fx- target offset))
+             (a (rep "a" (fx- lead 3)))
+             (b (rep "b" (fx- 131069 (fx+ lead (len middle)))))
+             (src (cat "\"" a "\"\n" middle "\"" b "\"\n"))
+             (want (res/Ok (vec (vec a) (vec "a\nb\r\nc\rd\"#" "end") (vec b)))))
+        (and (ck "fixed split size" (fx= (len src) 131072))
+             (ck "split rows" (equal (csvp/csv-parse-opts-par src opts threads) want))
+             (ck "split flat" (flat-eq (csvp/csv-parse-flat-opts-par src opts threads) (csv/csv-parse-flat-opts src opts)))
+             (ck "split BOM" (equal (csvp/csv-parse-opts-par (cat (bom) src) opts threads) want))
+             (split-tests threads (fx+ offset 1) opts))))))
+
+;; Put CRLF across each later coarse boundary, with earlier boundaries inside a quoted field.
+(def- later-crlf-tests ((threads i64) (block i64) (opts csv/CsvOpts)) -> bool
+  (if (fx>= block threads) t
+    (let* ((step (fx/ (fx+ 131072 (fx- threads 1)) threads))
+           (target (fx* block step))
+           (a (rep "a" (fx- target 3)))
+           (b (rep "b" (fx- 131068 target)))
+           (src (cat "\"" a "\"\r\n\"" b "\"\n"))
+           (want (res/Ok (vec (vec a) (vec b)))))
+      (and (ck "later CRLF size" (fx= (len src) 131072))
+           (ck "later CR position" (fx= (byte src (fx- target 1)) 13))
+           (ck "later LF position" (fx= (byte src target) 10))
+           (ck "later CRLF rows" (equal (csvp/csv-parse-opts-par src opts threads) want))
+           (ck "later CRLF flat" (flat-eq (csvp/csv-parse-flat-opts-par src opts threads) (csv/csv-parse-flat-opts src opts)))
+           (ck "later CRLF BOM" (equal (csvp/csv-parse-opts-par (cat (bom) src) opts threads) want))
+           (later-crlf-tests threads (fx+ block 1) opts)))))
+
+;; Build a ragged expected table without inferring a fixed tuple width for every row.
+(def- with-last ((base Row) (last Row) (n i64)) -> Rows
+  (vec-set (vec-make n base) (fx- n 1) last))
+
+;; Exercise empty rows and fields, bare/quoted EOF, BOM placement, and quote masks with adjacent # bytes.
+(def- edge-tests ((opts csv/CsvOpts)) -> bool
+  (let* ((quotes (rep "\"" 33))
+         (row (vec (cat quotes "#") quotes (cat (bom) "x\n")))
+         (src (strbuf-to-str (ref-row row 0 (strbuf-new 256))))
+         (many (rep src 1600))
+         (plain (rep "x,y,z\r\n" 5000))
+         (kept (csv/csvopts-with-strip-bom opts nil)))
+    (and (known "" opts (res/Ok (vec)))
+         (known (bom) opts (res/Ok (vec)))
+         (known "x,y" opts (res/Ok (vec (vec "x" "y"))))
+         (known ",,," opts (res/Ok (vec (vec "" "" "" ""))))
+         (known "\n\r\n\r" opts (res/Ok (vec (vec "") (vec "") (vec ""))))
+         (known (rep "\n" 40000) opts (res/Ok (vec-make 40000 (vec ""))))
+         (known (rep ",,,\r\n" 10000) opts (res/Ok (vec-make 10000 (vec "" "" "" ""))))
+         (known many opts (res/Ok (vec-make 1600 row)))
+         (known (cat plain "\"last\"") opts (res/Ok (with-last (vec "x" "y" "z") (vec "last") 5001)))
+         (known (cat plain "\"unclosed") opts (res/Err "csv: unclosed quoted field"))
+         (known (cat plain "\"a\"\"") opts (res/Err "csv: unclosed quoted field"))
+         (known (cat plain "stray\"quote\r\n") opts (res/Err "csv: stray quote in unquoted field"))
+         (known (cat plain "\"closed\"x\r\n") opts (res/Err "csv: trailing byte after closing quote"))
+         (known (cat (bom) plain) kept
+           (res/Ok (vec-set (vec-make 5000 (vec "x" "y" "z")) 0 (vec (cat (bom) "x") "y" "z"))))
+         (ck "BOM serializer T16" (equal (csvp/csv-format-opts-par (vec-make 300 row) opts 16)
+                                         (csv/csv-format-opts (vec-make 300 row) opts))))))
+
+;; Non-ASCII and NUL quote bytes require exact lane counts, including adjacent bytes differing by one bit.
+(def- custom-tests ((qb i64) (opts csv/CsvOpts)) -> bool
+  (let* ((q (bytes-byte qb)) (adjacent (bytes-byte (fxxor qb 1)))
+         (o (csv/csvopts-with-quote-byte (csv/csvopts-with-delimiter opts "|") q))
+         (field (cat (rep q 17) adjacent))
+         (line (cat q (rep (cat q q) 17) adjacent q "|" q "a\r\nb" q "\r\n")))
+    (known (rep line 3000) o (res/Ok (vec-make 3000 (vec field "a\r\nb"))))))
+
+;; Reject hostile fields/rows at inclusive budgets, with a large prefix forcing parallel execution.
+(def- limit-tests ((opts csv/CsvOpts)) -> bool
+  (let* ((prefix (rep "x,y,z\r\n" 5000))
+         (o64 (csv/csvopts-with-max-field-bytes opts 64))
+         (field (rep "\"" 64))
+         (good (cat prefix "\"" (rep "\"\"" 64) "\"\r\n"))
+         (over (cat prefix "\"" (rep "\"\"" 65) "\"\r\n"))
+         (big (cat prefix "\"" (rep "a" 1048577)))
+         (wide (cat prefix (rep "," 4096)))
+         (rows (csv/csvopts-with-max-rows opts 5000))
+         (cells (csv/csvopts-with-max-cells opts 15000)))
+    (and (known good o64 (res/Ok (with-last (vec "x" "y" "z") (vec field) 5001)))
+         (known over o64 (res/Err "csv: field exceeds max-field-bytes"))
+         (known big opts (res/Err "csv: field exceeds max-field-bytes"))
+         (known wide opts (res/Err "csv: row exceeds max-cols"))
+         (known (cat prefix "\"bad") rows (res/Err "csv: input exceeds max-rows"))
+         (known (cat prefix "\"bad") cells (res/Err "csv: input exceeds max-cells"))
+         (known prefix (csv/csvopts-with-max-bytes opts (fx- (len prefix) 1)) (res/Err "csv: input exceeds max-bytes"))
+         (parity (cat prefix "\"bad") (csv/csvopts-with-strict-cols opts t)))))
+
+;; The quoted field crosses the 4 MiB row wave and 8 MiB flat wave, not just a coarse worker block.
+(def- wave-tests ((opts csv/CsvOpts)) -> bool
+  (let* ((line (cat (rep "a" 125) ",b\r\n"))
+         (prefix (rep line 65000))
+         (field (rep "q\"\n\r\n" 10000))
+         (row (vec field "end"))
+         (middle (strbuf-to-str (ref-row row 0 (strbuf-new 100000))))
+         (src (cat prefix middle line))
+         (want (csv/csv-parse-opts src opts)))
+    (and (ck "wave size" (fx> (len src) 8388608))
+         (ck "wave succeeds" (res/ok-p want))
+         (known-all src opts want (list 4 16))
+         (known-all (cat (bom) src) opts want (list 4 16)))))
+
+;; Keep each class callable for fault checks while the owning runner executes the whole suite.
+(def main () -> str
+  (let ((opts (csv/default-csv-opts)))
+    (if (and (edge-tests opts) (limit-tests opts)
+             (custom-tests 0 opts) (custom-tests 200 opts) (custom-tests 255 opts)
+             (split-tests 2 0 opts) (split-tests 3 0 opts) (split-tests 4 0 opts)
+             (split-tests 8 0 opts) (split-tests 16 0 opts)
+             (later-crlf-tests 3 2 opts) (later-crlf-tests 4 2 opts)
+             (later-crlf-tests 8 2 opts) (later-crlf-tests 16 2 opts)
+             (random-tests 1 8 opts) (wave-tests opts))
+      "ALL_TESTS_PASSED" "FAILED")))

@@ -88,7 +88,7 @@
   (def- break-after ((s str) (p i64) (hi i64) (b i64)) -> i64
     (if (and (fx= b 13) (fx< (fx+ p 1) hi) (fx= (byte s (fx+ p 1)) 10)) (fx+ p 2) (fx+ p 1)))
 
-  ;; Scan one CRLF-safe byte block s[i..hi) tracking local quote parity, first EOL at parity 0/1, and break counts.
+  ;; Scan a CRLF-safe block for parity and EOL summaries; quote-only words fold all toggles with an exact popcount.
   ;; Returns 5-lane i64-vec: #(q-parity first-eol-even first-eol-odd lines-even lines-odd).
   (def- scan-block-loop ((s str) (i i64) (hi i64) (qb i64) (cbq int) (par i64)
                          (fe0 i64) (fe1 i64) (le0 i64) (le1 i64)) -> i64-vec
@@ -116,6 +116,8 @@
               (if (fx= par 0)
                 (scan-block-loop s (fx+ i 8) hi qb cbq par (if (fx< fe0 0) first-after fe0) fe1 (fx+ le0 cnt) le1)
                 (scan-block-loop s (fx+ i 8) hi qb cbq par fe0 (if (fx< fe1 0) first-after fe1) le0 (fx+ le1 cnt)))))
+           ((u64= (u64-or mlf mcr) 0)
+            (scan-block-loop s (fx+ i 8) hi qb cbq (fxxor par (fxand (i64-popcnt mq) 1)) fe0 fe1 le0 le1))
            (t
             (let* ((m (u64-or mq (u64-or mlf mcr)))
                    (p (fx+ i (fxshr (i64-ctz m) 3)))
