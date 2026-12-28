@@ -28,7 +28,6 @@
   (import db_mobile.ffi_slot :as sl)
   (import db_mobile.verified_view :as vv)
   (import db_mobile.row_seg_view :as rsv)
-  (import db_mobile.recover :as rc)
   (import db_mobile.engine :as en)
   (import db_mobile.query :as qr)
   (import db_mobile.live :as lv)
