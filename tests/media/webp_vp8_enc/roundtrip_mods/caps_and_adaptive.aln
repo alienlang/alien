@@ -1,0 +1,124 @@
+;;; Exact-fit byte caps, odd RIFF framing, negative rejections, and adaptive skip/odd-width parity.
+
+(module webp_vp8_enc.roundtrip_mods.caps_and_adaptive
+  (export test-caps-and-negatives test-adaptive-skip-and-odd-widths)
+  (import result :as res)
+  (import image :as img)
+  (import webp_vp8_enc :as enc)
+  (import webp_vp8_enc.images :only (chk make-synth-rgb make-gray-ramp make-solid-rgb read-u32le
+          check-prefilter-zero-drift))
+
+  ;; Searches qualities q..100 on im for a VP8 payload with requested parity (0=even, 1=odd) and len >= 1025.
+  (def- find-parity-case ((im img/Image) (want-odd i64) (q i64)) -> (pair i64 str)
+    (if (fx> q 100)
+      (cons -1 "")
+      (match (enc/webp-encode-vp8 im q)
+        ((res/Err _) (find-parity-case im want-odd (fx+ q 1)))
+        ((res/Ok bs)
+         (let ((vsz (fxor (byte bs 16) (fxor (fxshl (byte bs 17) 8)
+                                             (fxor (fxshl (byte bs 18) 16) (fxshl (byte bs 19) 24))))))
+           (if (and (fx>= (len bs) 1025) (fx= (fxand vsz 1) want-odd))
+             (cons q bs)
+             (find-parity-case im want-odd (fx+ q 1))))))))
+
+  ;; Checks exact-fit max-output-bytes succeeds and (exact - 1) fails closed.
+  (def- check-exact-fit ((im img/Image) (q i64) (bs str)) -> i64
+    (if (fx< q 0)
+      1
+      (let* ((exact (len bs))
+             (o-ok (enc/vp8encopts-with-max-output-bytes
+                     (enc/vp8encopts-with-quality (enc/vp8-enc-default-opts) q) exact))
+             (o-no (enc/vp8encopts-with-max-output-bytes
+                     (enc/vp8encopts-with-quality (enc/vp8-enc-default-opts) q) (fx- exact 1)))
+             (f1 (match (enc/webp-encode-vp8-opts im o-ok)
+                   ((res/Ok bs2) (chk (equal bs bs2)))
+                   ((res/Err _) 1)))
+             (f2 (match (enc/webp-encode-vp8-opts im o-no)
+                   ((res/Err _) 0)
+                   ((res/Ok _) 1))))
+        (fx+ f1 f2))))
+
+  ;; Checks odd-length RIFF framing: odd unpadded VP8 size, even RIFF size (12+padded), and zero pad byte.
+  (def- check-odd-riff-framing ((bs str)) -> i64
+    (let* ((riff-sz (read-u32le bs 4))
+           (vsz (read-u32le bs 16))
+           (padded (fx+ vsz 1)))
+      (chk (and (fx= (fxand vsz 1) 1)
+                (fx= riff-sz (fx+ 12 padded))
+                (fx= (fxand riff-sz 1) 0)
+                (fx= (len bs) (fx+ 20 padded))
+                (fx= (byte bs (fx- (len bs) 1)) 0)))))
+
+  ;; Verifies pre-filter capture working-memory admission on 512x512 Gray8 at max-out=16384, max-work=98560.
+  (def- test-prefilter-work-cap () -> i64
+    (let* ((gim (make-gray-ramp 512 512))
+           (opts (enc/vp8-enc-opts 75 0 0 16384 98560))
+           (f-std (match (enc/webp-encode-vp8-opts gim opts)
+                    ((res/Ok _) 0)
+                    ((res/Err e) (chk (equal e "webp-vp8: output exceeds max-output-bytes")))))
+           (f-cap (match (enc/webp-encode-vp8-with-prefilter-yuv gim opts)
+                    ((res/Ok _) 1)
+                    ((res/Err e) (chk (equal e "webp-vp8: working memory exceeds max-working-bytes"))))))
+      (fx+ f-std f-cap)))
+
+  ;; Verifies exact-fit even/odd max-output-bytes, independent final_peak, capture work cap, and negative rejections.
+  (def test-caps-and-negatives () -> i64
+    (let* ((im (make-synth-rgb 96 64))
+           (ev-c (find-parity-case im 0 50))
+           (od-c (find-parity-case im 1 50))
+           (f-ev (check-exact-fit im (car ev-c) (cdr ev-c)))
+           (f-od (fx+ (check-exact-fit im (car od-c) (cdr od-c))
+                      (check-odd-riff-framing (cdr od-c))))
+           ;; Independent hand-computed final_peak > growth_peak: w=96, max-out=1,048,576 -> 3,689,728.
+           (ow-ok (enc/vp8-enc-opts 75 -1 0 1048576 3689728))
+           (ow-no (enc/vp8-enc-opts 75 -1 0 1048576 3689727))
+           (f-wk (fx+ (match (enc/webp-encode-vp8-opts im ow-ok) ((res/Ok _) 0) ((res/Err _) 1))
+                      (match (enc/webp-encode-vp8-opts im ow-no)
+                        ((res/Err e) (chk (equal e "webp-vp8: working memory exceeds max-working-bytes")))
+                        ((res/Ok _) 1))))
+           (f-cap-wk (test-prefilter-work-cap))
+           ;; Reject RGBA8, depth=16, out-of-range opts.
+           (f-rgba (match (img/image-make 16 16 4 8 (u8-vec-make (fx* 256 4) 0))
+                     ((res/Err _) 1)
+                     ((res/Ok rim)
+                      (match (enc/webp-encode-vp8 rim 75) ((res/Err _) 0) ((res/Ok _) 1)))))
+           (f-d16 (match (img/image-make 16 16 3 16 (u8-vec-make (fx* 256 6) 0))
+                    ((res/Err _) 1)
+                    ((res/Ok im16)
+                     (match (enc/webp-encode-vp8 im16 75) ((res/Err _) 0) ((res/Ok _) 1)))))
+           (def0 (enc/vp8-enc-default-opts))
+           (f-opts (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-quality def0 -1))
+                          ((res/Err _) 0) ((res/Ok _) 1))
+                        (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-quality def0 101))
+                               ((res/Err _) 0) ((res/Ok _) 1))
+                             (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-filter-strength def0 -2))
+                                    ((res/Err _) 0) ((res/Ok _) 1))
+                                  (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-filter-strength def0 64))
+                                         ((res/Err _) 0) ((res/Ok _) 1))
+                                       (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-sharpness def0 -2))
+                                              ((res/Err _) 0) ((res/Ok _) 1))
+                                            (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-sharpness def0 8))
+                                                   ((res/Err _) 0) ((res/Ok _) 1))
+                                                 (fx+ (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-max-output-bytes def0 1023))
+                                                        ((res/Err _) 0) ((res/Ok _) 1))
+                                                      (match (enc/webp-encode-vp8-opts im (enc/vp8encopts-with-max-working-bytes def0 65535))
+                                                        ((res/Err _) 0) ((res/Ok _) 1)))))))))))
+      (fx+ (fx+ f-ev f-od) (fx+ (fx+ f-wk f-cap-wk) (fx+ f-rgba (fx+ f-d16 f-opts))))))
+
+  ;; Verifies adaptive coeff_probs, mb_skip_coeff (all-skip solid + mixed), and odd-width RGB/Gray zero-drift parity.
+  (def test-adaptive-skip-and-odd-widths () -> i64
+    (let* ((tex (make-synth-rgb 128 96))
+           (sol (make-solid-rgb 128 96 90 140 200))
+           (f-tex (fx+ (check-prefilter-zero-drift tex 0)
+                       (fx+ (check-prefilter-zero-drift tex 50)
+                            (fx+ (check-prefilter-zero-drift tex 75)
+                                 (check-prefilter-zero-drift tex 100)))))
+           (f-sol (fx+ (check-prefilter-zero-drift sol 50)
+                       (check-prefilter-zero-drift sol 75)))
+           (f-odd (fx+ (check-prefilter-zero-drift (make-synth-rgb 1 1) 75)
+                       (fx+ (check-prefilter-zero-drift (make-synth-rgb 2 2) 75)
+                            (fx+ (check-prefilter-zero-drift (make-synth-rgb 3 3) 75)
+                                 (fx+ (check-prefilter-zero-drift (make-synth-rgb 33 29) 75)
+                                      (fx+ (check-prefilter-zero-drift (make-synth-rgb 65 49) 75)
+                                           (check-prefilter-zero-drift (make-gray-ramp 65 49) 75))))))))
+      (fx+ (fx+ f-tex f-sol) f-odd))))

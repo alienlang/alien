@@ -1,0 +1,144 @@
+;;; Boolean encoder vectors, carry paths, PRNG round-trip, and cap checks for webp_vp8_enc_test.aln.
+
+(module webp_vp8_enc.primitives_mods.bool_encoder
+  (export test-bool-vectors test-bool-caps)
+  (import result :as res)
+  (import webp_vp8_tables :as tbl)
+  (import webp_vp8_bool :as bd)
+  (import webp_vp8_enc_bool :as be)
+  (import webp_vp8_enc.images :only (chk))
+
+  ;; Encodes n copies of (prob, bit) into w.
+  (def- enc-rep! ((w !u8-vec) (prob i64) (bit i64) (n i64)) -> !u8-vec
+    (if (fx<= n 0)
+      w
+      (enc-rep! (be/vp8-bool-enc-bit! w prob bit) prob bit (fx- n 1))))
+
+  ;; Encodes 500 deterministic pseudo-random (prob, bit) pairs into w, saving them into p-out/b-out.
+  (def- enc-prng! ((w !u8-vec) (probs !i64-vec) (bits !i64-vec) (seed i64) (i i64) (n i64))
+                  -> (tuple str i64-vec i64-vec)
+    (if (fx>= i n)
+      (vec (be/vp8-bool-enc-to-str (be/vp8-bool-enc-flush! w)) probs bits)
+      (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+             (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
+             (p (cond
+                  ((fx= (fxand i 15) 0) 1)
+                  ((fx= (fxand i 15) 1) 255)
+                  ((fx= (fxand i 15) 2) 128)
+                  (t (fx+ 1 (fxand (fxshr s1 16) 254)))))
+             (b (fxand (fxshr s2 20) 1))
+             ((w1 !u8-vec) (be/vp8-bool-enc-bit! w p b))
+             ((p1 !i64-vec) (i64-vec-set probs i p))
+             ((b1 !i64-vec) (i64-vec-set bits i b)))
+        (enc-prng! w1 p1 b1 s2 (fx+ i 1) n))))
+
+  ;; Decodes n bits from s using webp_vp8_bool and verifies exact match with expected probs/bits.
+  (def- dec-verify-bits ((bd0 bd/BoolDec) (norm u8-vec) (probs i64-vec) (bits i64-vec) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      0
+      (let* ((r (bd/bool-get-bit bd0 (i64-vec-ref probs i) norm))
+             (got (car r)))
+        (if (fx= got (i64-vec-ref bits i))
+          (dec-verify-bits (cdr r) norm probs bits (fx+ i 1) n)
+          1))))
+
+  ;; Encodes n copies of [(1, 1), (128, 0)] into w to build a multi-byte 0xFF carry chain.
+  (def- enc-carry-pairs! ((w !u8-vec) (n i64)) -> !u8-vec
+    (if (fx<= n 0)
+      w
+      (enc-carry-pairs! (be/vp8-bool-enc-bit! (be/vp8-bool-enc-bit! w 1 1) 128 0) (fx- n 1))))
+
+  ;; Populates expected (prob, bit) arrays for the 109-bit Sol multi-byte carry vector.
+  (def- fill-carry-exp! ((ps !i64-vec) (bs !i64-vec) (i i64)) -> (pair i64-vec i64-vec)
+    (if (fx>= i 53)
+      (cons (i64-vec-set ps 108 128) (i64-vec-set bs 108 1))
+      (let ((k (fx+ 2 (fxshl i 1))))
+        (fill-carry-exp! (i64-vec-set (i64-vec-set ps k 1) (fx+ k 1) 128)
+                         (i64-vec-set (i64-vec-set bs k 1) (fx+ k 1) 0)
+                         (fx+ i 1)))))
+
+  ;; Checks that binary string s matches expected byte list byte-for-byte.
+  (def- str-eq-bytes ((s str) (exp (list i64)) (i i64)) -> bool
+    (cond
+      ((null exp) (fx= i (len s)))
+      ((fx>= i (len s)) nil)
+      ((not (fx= (byte s i) (car exp))) nil)
+      (t (str-eq-bytes s (cdr exp) (fx+ i 1)))))
+
+  ;; Emits fast (prob=1, bit=0) symbols (7 shifts/call) until writer reaches target-len bytes or sets err.
+  (def- emit-to-len! ((w !u8-vec) (target-len i64)) -> !u8-vec
+    (if (or (fx>= (be/vp8-bool-enc-len w) target-len) (not (fx= (be/vp8-bool-enc-err w) 0)))
+      w
+      (emit-to-len! (be/vp8-bool-enc-bit! w 1 0) target-len)))
+
+  ;; Verifies 24x(1,128), both carry paths (bit-31 + bottom>=2^32) with exact flush bytes, and 500-bit PRNG.
+  (def test-bool-vectors () -> i64
+    (let* ((norm (tbl/vp8-norm-shift))
+           ;; Vector 1: 24x (bit=1, prob=128) -> emits 0xFE (254), bottom = 0x00FFFF02 (16776962), range=254, bc=8.
+           ((w24 !u8-vec) (enc-rep! (be/vp8-bool-enc-init 32 1024 1024) 128 1 24))
+           (f-24 (fx+ (chk (fx= (be/vp8-bool-enc-len w24) 1))
+                      (fx+ (chk (fx= (be/vp8-bool-enc-range w24) 254))
+                           (fx+ (chk (fx= (be/vp8-bool-enc-bottom w24) 16776962))
+                                (fx+ (chk (fx= (be/vp8-bool-enc-bit-count w24) 8))
+                                     (let ((s24 (be/vp8-bool-enc-to-str (be/vp8-bool-enc-flush! w24))))
+                                       (fx+ (chk (fx= (byte s24 0) 254))
+                                            (match (bd/bool-init s24 0 (len s24))
+                                              ((res/Err _) 1)
+                                              ((res/Ok dec0)
+                                               (dec-verify-bits dec0 norm (i64-vec-make 24 128)
+                                                                (i64-vec-make 24 1) 0 24))))))))))
+           ;; Vector 2: Real multi-byte 0xFF carry chain (pre-shift bit-31 path in renorm!):
+           ;; (127,1), (128,0), 53x[(1,1),(128,0)], (128,1): 7f bf ff ff -> 7f c0 00 00 00,
+           ;; 32-step flush -> exact 7f c0 00 00 00 00 00 fa 00.
+           ((wc0 !u8-vec) (be/vp8-bool-enc-bit! (be/vp8-bool-enc-bit! (be/vp8-bool-enc-init 32 1024 1024) 127 1) 128 0))
+           ((wc1 !u8-vec) (enc-carry-pairs! wc0 53))
+           (f-pre (chk (and (fx= (be/vp8-bool-enc-len wc1) 4)
+                            (fx= (u8-vec-ref wc1 32) 127) (fx= (u8-vec-ref wc1 33) 191)
+                            (fx= (u8-vec-ref wc1 34) 255) (fx= (u8-vec-ref wc1 35) 255)
+                            (fx= (be/vp8-bool-enc-bottom wc1) 2147483646))))
+           ((wc2 !u8-vec) (be/vp8-bool-enc-bit! wc1 128 1))
+           (f-post (chk (and (fx= (be/vp8-bool-enc-len wc2) 5)
+                             (fx= (u8-vec-ref wc2 32) 127) (fx= (u8-vec-ref wc2 33) 192)
+                             (fx= (u8-vec-ref wc2 34) 0) (fx= (u8-vec-ref wc2 35) 0)
+                             (fx= (u8-vec-ref wc2 36) 0))))
+           (sc (be/vp8-bool-enc-to-str (be/vp8-bool-enc-flush! wc2)))
+           (f-fl (chk (str-eq-bytes sc (list 127 192 0 0 0 0 0 250 0) 0)))
+           (exp-c (fill-carry-exp! (i64-vec-set (i64-vec-set (i64-vec-make 109 0) 0 127) 1 128)
+                                   (i64-vec-set (i64-vec-set (i64-vec-make 109 0) 0 1) 1 0) 0))
+           (f-cdec (match (bd/bool-init sc 0 (len sc))
+                     ((res/Err _) 1)
+                     ((res/Ok dec0) (dec-verify-bits dec0 norm (car exp-c) (cdr exp-c) 0 109))))
+           ;; Vector 3: Explicit bottom >= 2^32 carry path in vp8-bool-enc-bit! (7f ff -> 80 00, bottom wraps).
+           ((wb0 !u8-vec) (be/vp8-bool-enc-init 32 1024 1024))
+           ((wb1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set-u32 wb0 0 34) 32 127) 33 255))
+           ((wb2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 wb1 16 4294967250) 20 8))
+           ((wb3 !u8-vec) (be/vp8-bool-enc-bit! wb2 128 1))
+           (f-c32 (chk (and (fx= (u8-vec-ref wb3 32) 128) (fx= (u8-vec-ref wb3 33) 0)
+                            (fx= (be/vp8-bool-enc-range wb3) 254) (fx= (be/vp8-bool-enc-bottom wb3) 164)
+                            (fx= (be/vp8-bool-enc-bit-count wb3) 7))))
+           ;; Vector 4: 500-bit PRNG round-trip (extreme probs 1, 128, 255 + 32-step flush).
+           (tup (enc-prng! (be/vp8-bool-enc-init 16 1024 1024) (i64-vec-make 500 0) (i64-vec-make 500 0) 42 0 500))
+           (spr (vec-ref tup 0))
+           (f-prng (match (bd/bool-init spr 0 (len spr))
+                     ((res/Err _) 1)
+                     ((res/Ok dec0) (dec-verify-bits dec0 norm (vec-ref tup 1) (vec-ref tup 2) 0 500)))))
+      (fx+ (fx+ f-24 f-pre) (fx+ (fx+ f-post f-fl) (fx+ (fx+ f-cdec f-c32) f-prng)))))
+
+  ;; Verifies distinct err=1 (budget) vs err=2 (524,287 Partition 0 cap) and clamped doubling at 8 MiB + 1.
+  (def test-bool-caps () -> i64
+    (let* (;; Budget exhaustion sets err = 1.
+           ((wb1 !u8-vec) (enc-rep! (be/vp8-bool-enc-init 16 100 20) 128 1 200))
+           (f-bud (fx+ (chk (fx= (be/vp8-bool-enc-err wb1) 1))
+                       (chk (fx= (be/vp8-bool-enc-len wb1) 20))))
+           ;; Exact Partition 0 cap boundary: 524,287 bytes succeeds (err=0), 524,288th byte sets err=2.
+           ((wp0 !u8-vec) (emit-to-len! (be/vp8-bool-enc-init 524287 524287 600000) 524287))
+           (f-p0-ok (chk (and (fx= (be/vp8-bool-enc-len wp0) 524287) (fx= (be/vp8-bool-enc-err wp0) 0))))
+           ((wp1 !u8-vec) (emit-to-len! wp0 524288))
+           (f-p0-no (chk (and (fx= (be/vp8-bool-enc-len wp1) 524287) (fx= (be/vp8-bool-enc-err wp1) 2))))
+           ;; Clamped doubling at cap_limit = 8 MiB + 1 (8,388,609): backing u8-vec-len == 32 + 8388609.
+           ((wg0 !u8-vec) (emit-to-len! (be/vp8-bool-enc-init 8388608 8388609 8388609) 8388609))
+           (f-grow (chk (and (fx= (be/vp8-bool-enc-err wg0) 0)
+                             (fx= (be/vp8-bool-enc-len wg0) 8388609)
+                             (fx= (u8-vec-len wg0) 8388641)))))
+      (fx+ (fx+ f-bud f-p0-ok) (fx+ f-p0-no f-grow))))
+)
