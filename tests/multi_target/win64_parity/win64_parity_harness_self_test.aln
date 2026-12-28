@@ -181,10 +181,10 @@
 (def- jobs-ok ((rows (list (list any)))) -> bool
   (or (null rows) (let ((r (car rows))) (and (fx= (h/job-count (nth 0 r) (nth 1 r)) (nth 2 r)) (jobs-ok (cdr rows))))))
 
-;; Rows for jobs-ok. More suites beside each other mean fewer compilers in each.
+;; Rows for jobs-ok: one suite gets four, beside other suites two, and a bad number one.
 (def- jobs-rows () -> (list (list any))
-  (list (list "" 64 4) (list "" 2 2) (list "" 0 1) (list "1" 64 4) (list "1" 3 3) (list "2" 64 2) (list "2" 1 1) (list "3" 64 1) (list "4" 64 1) (list "16" 64 1)
-    (list "0" 64 1) (list "-2" 64 1) (list "x" 64 1) (list "99999999999999999999" 64 1)))
+  (list (list "" 64 4) (list "" 2 2) (list "" 0 1) (list "1" 64 4) (list "1" 3 3) (list "1" 2 2) (list "2" 64 2) (list "2" 1 1) (list "3" 64 2) (list "4" 64 2) (list "16" 64 2)
+    (list "7" 3 2) (list "0" 64 1) (list "-2" 64 1) (list "x" 64 1) (list "1152921504606846976" 64 2) (list "9223372036854775807" 64 2) (list "12345678901234567890" 64 2)))
 
 ;; ---- Copies of this suite ----
 
@@ -336,14 +336,14 @@
 
 ;; Compare the output of bin/talk with a reference below runners that leave it alone, change its first byte, end its lines with CRLF,
 ;; lose its last line, and print nothing. Only the first may pass.
-(def- check-altered ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+(def- check-altered ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
   (let* ((bs (special "-O1" t "" nil (list "good" "two words") 0)) (wants (put (map) (h/title (car bs)) "good,two words,2\ncomplete\n"))
          (below (lambda ((st (list i64)) (filter str)) -> (list i64) (h/check-outputs st env bs nil (list "/bin/sh" "-c" (cat "\"$@\" | " filter) "sh") wants))))
     (sh/cp-file "bin/talk" (h/file-of env (car bs) ".exe"))
     (below (below (below (below (below st "cat") "sed 1s/g/G/") "sed 's/$/\r/'") "sed '$d'") "sed d")))
 
 ;; Compare two builds in one call, below a runner that changes the first byte of the second only. One must pass and one must fail.
-(def- check-batch ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+(def- check-batch ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
   (let* ((args (list "good" "two words")) (bs (append (special "-O1" t "" nil args 0) (special "-O2" t "" nil args 0)))
          (runner (list "/bin/sh" "-c" "case $1 in *-O2-win.exe) \"$@\" | sed 1s/g/G/ ;; *) \"$@\" ;; esac" "sh")))
     (sh/cp-file "bin/talk" (h/file-of env (car bs) ".exe"))
@@ -368,7 +368,7 @@
 ;; Variables of a copy: only the given ones, and a script cache of its own, because its TMPDIR must stay empty.
 (def- child-vars ((env h/Env) (vars h/Vars)) -> h/Vars
   (append (map-nil (list "WIN64_RUN" "ALIEN_WINE" "WINE" "WINESERVER" "WINEPREFIX" "WIN64_LINK" "LLD_LINK" "WIN64_IMPORT_LIBS" "WIN64_LIBS" "ALIEN_REQUIRE_WINE" "ALIEN_NO_SKIP"
-                     "CI" "ALIEN_MT_JOBS" "ALIEN_SCRIPT_NO_CACHE" "ALIEN_SCRIPT_PATH"))
+                     "CI" "ALIEN_MT_JOBS" "WIN64_PARITY_JOBS" "ALIEN_SCRIPT_NO_CACHE" "ALIEN_SCRIPT_PATH"))
           (list (cons "ALIEN_SCRIPT_CACHE" (cat (h/env-dir env) "/cache"))) vars))
 
 ;; Each name with nil, to unset it.
@@ -473,10 +473,10 @@
     (list "\ncc --lib-dir lib --lib-dir fix -O2 --fast --file fix/talk.aln --target win64 --out-obj DIR/talk+good-O2-win.obj\n"
       "\ncc --lib-dir lib --lib-dir fix -O1 --fast --file fix/talk.aln --target win64 --out-obj DIR/talk+junk-O1-win.obj\n"
       "\ncc --lib-dir lib --lib-dir fix -O2 --file fix/talk.aln --bin DIR/talk-O2-linux.exe\n"
-      (cat "\nld -flavor link /nologo /subsystem:console /entry:main /nodefaultlib /stack:8388608 /debug /out:DIR/talk+good-O2-win.exe DIR/talk+good-O2-win.obj "
+      (cat "\nld -flavor link /nologo /subsystem:console /entry:main /nodefaultlib /stack:8388608 /debug /out:DIR/talk+good-O2-win.exe.job0 DIR/talk+good-O2-win.obj "
            "libs/libkernel32.a libs/libws2_32.a libs/libbcrypt.a libs/libsynchronization.a\n")
       "[FAIL] Win64 -O2 talk+good is an AMD64 COFF object" "[PASS] Win64 -O2 talk+good is an AMD64 program" "[FAIL] Win64 -O1 talk+junk is an AMD64 program"
-      "\nagain\n  [PASS] Win64 -O2 talk+good links\n  [FAIL] Win64 -O2 talk+good is an AMD64 program" "PASS=8 FAIL=4 SKIP=0")))
+      "\nagain\n  [PASS] Win64 -O2 talk+good links\n  [PASS] Win64 -O2 talk+good is an AMD64 program" "PASS=9 FAIL=3 SKIP=0")))
 
 ;; Check that tools are found, that relative paths become absolute, and how variables and missing tools end a suite.
 (def- check-tools ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
@@ -485,8 +485,12 @@
                 (list (cons "WINE" "./bin/wine") (cons "WINESERVER" "./bin/server1-0") (cons "LLD_LINK" "bin/lld-link") (cons "WIN64_LIBS" "./libs") (cons "WINEPREFIX" "./new") (cons "ALIEN_MT_JOBS" "4"))
                 probe 0
                 (list (cat "runner=" here "/./bin/wine\n") (cat "server=" here "/./bin/server1-0\n") (cat "linker=" here "/bin/lld-link -flavor link /nologo /subsystem:console /entry:main /nodefaultlib /stack:8388608\n") "libs=./libs/libkernel32.a "
-                  "jobs=1\n" "missing=\n" (cat "seen=|win64|" here "/tmp/alien-") (cat "|" here "/new|" here "/./bin/server1-0|0|" here "/new\n"))))
-         (st2 (check-copy st1 env "a private prefix is beside the scratch directory, and the server beside the runner is found"
+                  "jobs=2\n" "missing=\n" (cat "seen=|win64|" here "/tmp/alien-") (cat "|" here "/new|" here "/./bin/server1-0|0|" here "/new\n"))))
+         (st1c (check-copy st1 env "WIN64_PARITY_JOBS names the compilers outright"
+                (list (cons "WIN64_PARITY_JOBS" "1")) probe 0 (list "jobs=1\n")))
+         (st1d (check-copy st1c env "a huge WIN64_PARITY_JOBS clamps to the processors"
+                (list (cons "WIN64_PARITY_JOBS" "9223372036854775807")) probe 0 (list (cat "jobs=" (str (sh/nproc)) "\n"))))
+         (st2 (check-copy st1d env "a private prefix is beside the scratch directory, and the server beside the runner is found"
                 (list (cons "ALIEN_WINE" "bin/wine") (cons "LLD_LINK" "bin/lld-link") (cons "WIN64_LIBS" "sdk") (cons "WINEPREFIX" "")) probe 0
                 (list (cat "server=" here "/bin/wineserver\n") "libs=sdk/kernel32.lib " "-wine||0|" "[PASS] the private Wine server stops")))
          (st3 (check-wrong (check-lone (check-line-texts st2 env) env) env
@@ -977,7 +981,9 @@
            (failed (equal (get-or (cdr ref) "wrong+args" "") "one|two words\nerrors:\nwrong input\n\nexit code 3\ncomplete\n"))
            (st3 (tally3-check (car ref) "a changed copy of a real output is not equal" (and (h/tampering-refused? want) (s/starts-with want "sum = 333833500\n"))))
            (st4 (h/check-outputs (tally3-check st3 "arguments, errors and exit code of a program that must fail are compared" failed) env l2 nil nil (cdr ref)))
-           (st5 (h/link-all st4 env wins (h/make-tools "" "" (list (cat bin "link")) nil "" ""))) (st6 (h/check-outputs st5 env wins nil (list (cat bin "linux")) (cdr ref)))
+           (st4b (let ((got (h/check-outputs (list 0 0 0) env l2 nil nil (put (cdr ref) "tiny" "tampered"))))
+                   (tally3-check st4 "a changed Linux output fails in the parallel runs too" (equal got (list 1 1 0)))))
+           (st5 (h/link-all st4b env wins (h/make-tools "" "" (list (cat bin "link")) nil "" ""))) (st6 (h/check-outputs st5 env wins nil (list (cat bin "linux")) (cdr ref)))
            (crlf (h/output env (car wins) nil (list (cat bin "crlf")))) (st7 (tally3-check st6 "a runner that writes CRLF line ends is seen" (fx= (h/first-diff want crlf 0) 15)))
            (lacks (h/missing tools)))
       (if (not (equal lacks "")) (tally3-skip st7 "linking, running and cancelling real Windows programs" lacks)
@@ -1010,7 +1016,7 @@
          (st4 (tally3-check st3a "the program check sees a cut, a C runtime, and bad sizes, alignments and entry points" (exe-check-ok)))
          (st4 (tally3-check st4 "the program check sees each fault of the headers and sections by itself" (image-check-ok)))
          (st5 (tally3-check st4 "only CI=true keeps a missing Windows tool a skip under ALIEN_NO_SKIP" (policy-ok (policy-rows))))
-         (st6 (tally3-check st5 "more suites beside each other mean fewer compilers in each" (jobs-ok (jobs-rows))))
+         (st6 (tally3-check st5 "one suite gets four compilers, beside other suites two" (jobs-ok (jobs-rows))))
          (st7 (tally3-check st6 "the stand-ins can be made" (fx= (make-site env) 0))))
     (check-programs (check-guards (check-supervisor (check-tools (check-messages (check-commands (check-launch (check-reentry st7 env) env) env) env) env) env) env) env tools)))
 

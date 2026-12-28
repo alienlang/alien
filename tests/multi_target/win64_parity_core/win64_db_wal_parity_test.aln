@@ -196,7 +196,7 @@
 ;; the supervisor doesn't own a prefix the caller gave, and such a prefix can keep this run's uniquely
 ;; named tree. A later run won't reuse that name, though, so the leftover can confuse nobody.
 (def- check-windows ((st (list i64)) (env h/Env) (bs (list h/Build)) (tools h/Tools) (wants (map str str)))
-    -> (list i64) (!io !fs !fs-ro !exec !try)
+    -> (list i64) (!io !fs !fs-ro !exec !actors !try)
   (let* ((boot (h/run-file env (h/wine-vars env tools) 180 (cat (h/env-dir env) "/wine-boot")
                  (append (runner env tools) (list "cmd" "/c" "exit 0"))))
          (st0 (h/check-run st "the Wine prefix starts" boot))
