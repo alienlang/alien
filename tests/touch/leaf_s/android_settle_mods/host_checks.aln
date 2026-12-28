@@ -1,0 +1,220 @@
+;;; tests/touch/leaf_s/android_settle_mods/host_checks.aln -- The fake runtime, the fresh-JVM
+;;; SettleProbe run and its host Java mutants for android_leaf_s_settle_helpers.aln.
+
+(module android_settle_mods.host_checks
+  (import sh :as sh)
+  (import str :as s)
+  (import android_leaf_s_helpers :as alh)
+  (export check-settle-probe check-settle-mutants)
+
+  ;; Fake runtime C for SettleProbe (linked with the wrappers built under its nativeLeafScalar rename): every step
+  ;; calls SettleProbe.onStep() for META_STATUS (nothing pending); nativeTapeStart(k << 56 | v) sets knob k (10 a stale
+  ;; op 27) or resets the counters (k = 15), nativeTapeCount(k) reads counter k (0 aborts, 1 / 2 the last aborted token
+  ;; / reason, 5 steps, 13 creates); op 27 answers 0 (a stale dispatcher) when cfg[10].
+  (def- settle-fake-c () -> str
+    (cat
+      "#include <jni.h>\n"
+      "#include <stdint.h>\n"
+      "#include <string.h>\n"
+      "\n"
+      "#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n"
+      "\n"
+      "#define FN(ret, name) JNIEXPORT ret JNICALL Java_com_alien_touch_AlienJniBridge_##name\n"
+      "static jlong cfg[16], st[16];\n"
+      "FN(jlong, nativeCreateWithTier)(JNIEnv *env, jclass k, jint p, jint t) {\n"
+      "  st[13]++;\n"
+      "  return 1;\n"
+      "}\n"
+      "FN(jint, nativeDestroy)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  return 0;\n"
+      "}\n"
+      "FN(jint, nativeTapeStart)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  int key = (int)((uint64_t)h >> 56);\n"
+      "  if (key == 15) memset(st, 0, sizeof st);\n"
+      "  else if (key >= 0 && key < 15) cfg[key] = (jlong)(int32_t)(uint32_t)h;\n"
+      "  return 0;\n"
+      "}\n"
+      "FN(jint, nativeTapeCount)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  return (h >= 0 && h < 16) ? (jint)st[h] : -1;\n"
+      "}\n"
+      "FN(jint, nativeAbort)(JNIEnv *env, jclass k, jlong h, jlong tok, jint reason) {\n"
+      "  st[0]++;\n"
+      "  st[1] = tok;\n"
+      "  st[2] = reason;\n"
+      "  return 0;\n"
+      "}\n"
+      "/* Every step: SettleProbe.onStep() (it may move the committed state) gives META_STATUS, nothing pending. */\n"
+      "FN(jbyteArray, nativeStepInto)(JNIEnv *env, jclass k, jlong h, jbyteArray ev, jint n, jlongArray m,\n"
+      "                               jintArray rc, jbyteArray out) {\n"
+      "  jclass p = (*env)->FindClass(env, \"com/alien/touch/SettleProbe\");\n"
+      "  jmethodID f = (p != NULL) ? (*env)->GetStaticMethodID(env, p, \"onStep\", \"()I\") : NULL;\n"
+      "  jint s = (f != NULL) ? (*env)->CallStaticIntMethod(env, p, f) : 0;\n"
+      "  jlong w[10] = {s, 0, 0, 1, 0, 0, 0, 0, 0, 0};\n"
+      "  st[5]++;\n"
+      "  if (!(*env)->ExceptionCheck(env)) (*env)->SetLongArrayRegion(env, m, 0, 10, w);\n"
+      "  return NULL;\n"
+      "}\n"
+      "/* cfg[10] != 0: op 27 returns 0 like the dispatcher of a stale prebuilt leaf that predates it. */\n"
+      "#undef Java_com_alien_touch_AlienJniBridge_nativeLeafScalar\n"
+      "jlong settle_real_leaf_scalar(JNIEnv *env, jclass k, jint op, jlong a, jlong b, jlong c, jlong d, jlong e,\n"
+      "                              jlong f, jlong g);\n"
+      "FN(jlong, nativeLeafScalar)(JNIEnv *env, jclass k, jint op, jlong a, jlong b, jlong c, jlong d, jlong e,\n"
+      "                            jlong f, jlong g) {\n"
+      "  if (op == 27 && cfg[10] != 0) return 0;\n"
+      "  return settle_real_leaf_scalar(env, k, op, a, b, c, d, e, f, g);\n"
+      "}\n"))
+
+  ;; Host Java mutants of the am_and_s_settle integration and the merged failed-apply cleanup [label needle replacement
+  ;; diag]: each must match AlienTouchHost.java exactly once and make SettleProbe exit non-zero printing exactly
+  ;; "[FAIL] SettleProbe <diag>".
+  (def- settle-host-mutants () -> (list (vec str))
+    (list (vec "settle closed bit dropped" "kind | (closed ? 256L : 0L) | bits" "kind | bits" "closed text failure")
+          (vec "settle committed kind dropped" "(c == null) ? -1L : c.kind" "-1L" "scroll sample acked")
+          (vec "settle scroll gen fact" "(kind == AmProtocol.EV_SCROLL) ? c.scrollGen"
+               "(kind == AmProtocol.EV_SCROLL) ? 3L" "scroll gen move")
+          (vec "settle checked fact" "(kind == AmProtocol.EV_TOGGLE) ? (c.checked ? 1L : 0L)"
+               "(kind == AmProtocol.EV_TOGGLE) ? 0L" "toggle flipped by its turn kept")
+          (vec "settle text rev fact" "            : c.textRev, x);\n" "            : 0L, x);\n"
+               "newer committed text rev kept")
+          (vec "settle origin epoch dropped" "reconciler.getCommittedViewEpoch(), origin, (c" "origin, origin, (c"
+               "scroll view epoch move")
+          (vec "settle stale check dropped"
+               (cat "        requireLeaf((v & (1024L << 32)) != 0, \"LEAF_SETTLE (op 27)\");\n"
+                    "        return v;\n") "        return v;\n" "stale leaf settle")
+          (vec "insets commit dropped" "            if ((a & 1L) != 0L) coreCommitted = true;\n" "" "insets committed")
+          (vec "insets fault dropped"
+               "            if ((a & 8L) != 0L && insets) insetsTracker.markEnvGenFaulted(activeCodeEpoch, gen);\n" ""
+               "insets trap faults its env gen -3")
+          (vec "insets settled as a deep link" "settle(AmProtocol.EV_INSETS," "settle(AmProtocol.EV_DEEP_LINK,"
+               "closing insets trap faulted")
+          (vec "deep link retire dropped" "        if ((a & 1L) != 0L) deepLinkQueue.retireHead(head.ingressId);\n" ""
+               "deep link retired")
+          (vec "deep link app-trap drop dropped"
+               "        if ((a & 8L) != 0L) deepLinkQueue.dropFaultedHead(head.ingressId);\n" ""
+               "app-trap deep link dropped")
+          (vec "scroll record dropped" "        if ((a & 1L) != 0L) track.lastSampleSeq = nextSeq;\n" ""
+               "scroll sample acked")
+          (vec "scroll ack dropped" "            backend.ackScroll(nodeId, originScrollGen, nextSeq, scrollYQ4);\n" ""
+               "scroll sample acked")
+          (vec "scroll restore dropped"
+               (cat "        if ((a & 4L) != 0L) backend.restoreCommittedScroll(nodeId,"
+                    " track.committedLogicalScrollYQ4);\n") "" "failed scroll restored")
+          (vec "scroll node kind fact" "(long) node.kind << 16" "(long) AmProtocol.VIEW_SCROLL_VIEW << 16"
+               "LAZY_LIST sample recorded")
+          (vec "scroll track fact" "(scrollTracks.get(nodeId) == track ? 2048L : 0L)" "2048L" "scroll track replaced")
+          (vec "scroll pending fact" "(track.hasPendingScroll ? 4096L : 0L)" "4096L" "scroll sample no longer pending")
+          (vec "text record dropped"
+               (cat "        if ((a & 1L) != 0L) textMaxRevByNode.put(nodeId,"
+                    " Math.max(getMaxTextRev(nodeId), nextRev));\n") "" "newer committed text rev kept")
+          (vec "text ack dropped" "            backend.ackTextCommit(nodeId, textStr, nextRev);\n" ""
+               "text commit acked")
+          (vec "text restore dropped" "        if ((a & 4L) != 0L) restoreWidgetText(nodeId);\n" ""
+               "failed text restored")
+          (vec "text rollover flag dropped" "(g == 1) ? 1024L" "(g == 1) ? 512L" "rollover reset turn")
+          (vec "text undispatched flag dropped" ": (g != AmProtocol.AM_OK) ? 512L : 0L), a = v >> 32;"
+               ": 0L), a = v >> 32;" "busy text edit kept")
+          (vec "text settle status dropped" "        return (int) v;\n" "        return status;\n"
+               "rollover reset turn")
+          (vec "text rollover turn dropped"
+               (cat "            status = runTurnAtScaleSlice(scratchAmev, rLen,"
+                    " committedScaleQ4, hostMeasureEnvGen);\n") "" "rollover reset turn")
+          (vec "text dispatched on a reject"
+               "int status = (g == AmProtocol.AM_OK) ? dispatchAdmitted(AmProtocol.EV_TEXT_CHANGE, textStr) : g;"
+               "int status = dispatchAdmitted(AmProtocol.EV_TEXT_CHANGE, textStr);" "stale text restored")
+          (vec "submit text change skipped"
+               (cat "int rc = (g != AmProtocol.AM_OK || tc == 0L) ? g :"
+                    " sendTextChange(nodeId, tc, text, originViewEpoch);") "int rc = g;"
+               "submit with a TEXT_CHANGE binding")
+          (vec "submit tap after close" "if (rc == AmProtocol.AM_OK && !closed && handlerId != 0L) rc = sendTap("
+               "if (rc == AmProtocol.AM_OK && handlerId != 0L) rc = sendTap("
+               "submit threw java.lang.IllegalStateException: AlienTouchHost is closed")
+          (vec "submit TEXT_CHANGE fact dropped" "| ((tc != 0L) ? 4096L : 0L);" ";"
+               "failed submit tap after a text change kept")
+          (vec "submit undispatched fact dropped" "long bits = ((g != AmProtocol.AM_OK) ? 512L : 0L) |"
+               "long bits = 0L |" "stale submit with a TEXT_CHANGE binding restored")
+          (vec "submit restore dropped" "            restoreWidgetText(nodeId);\n        }\n        return rc;\n"
+               "        }\n        return rc;\n" "failed submit tap restored")
+          (vec "toggle restore dropped" "            restoreWidgetToggle(nodeId);\n        }\n        return status;\n"
+               "        }\n        return status;\n" "toggle committed the other way restored")
+          (vec "toggle undispatched fact dropped"
+               (cat "            (g != AmProtocol.AM_OK) ? 512L : 0L);\n"
+                    "        if (((v >> 32) & 4L) != 0L) {\n"
+                    "            restoreWidgetToggle")
+               "            0L);\n        if (((v >> 32) & 4L) != 0L) {\n            restoreWidgetToggle"
+               "busy toggle kept")
+          (vec "toggle dispatched on a reject"
+               "int status = (g == AmProtocol.AM_OK) ? dispatchAdmitted(AmProtocol.EV_TOGGLE, null) : g;"
+               "int status = dispatchAdmitted(AmProtocol.EV_TOGGLE, null);" "stale toggle restored")
+          (vec "op 27 create probe dropped"
+               (alh/stale-op-probe "LEAF_SETTLE" "27") "" "stale leaf rejected at create")
+          (vec "discard picks a cleanup failure" "abort ? null : (cause instanceof Error) ? cause"
+               "(cause instanceof Error) ? cause" "cleanup precedence [2, 0, 0] true")
+          (vec "discard e1 suppressed after clearAll" (cat (settle-e1-java) (settle-clear-java))
+               (cat (settle-clear-java) (settle-e1-java)) "cleanup suppression order true")
+          (vec "discard e1 suppression dropped" (settle-e1-java) "" "cleanup precedence [1, 1, 0] true")
+          (vec "discard e2 suppression dropped"
+               "            if (abort && cause != null && e2 != null && e2 != cause) cause.addSuppressed(e2);\n" ""
+               "cleanup precedence [1, 0, 1] true")
+          (vec "direct cleanup suppresses e1 into the cause" "if (abort && cause != null && e1 != null"
+               "if (cause != null && e1 != null" "cleanup precedence [1, 1, 0] false")
+          (vec "direct cleanup swallows a RuntimeException" "                throw (RuntimeException) primary;\n" ""
+               "cleanup precedence [0, 1, 0] false")
+          (vec "discard HOST_RESET abort dropped"
+               (cat "            if (abort) AlienJniBridge.nativeAbort(handle, token,"
+                    " AmProtocol.AM_ABORT_HOST_RESET);\n") "" "cleanup HOST_RESET abort true")
+          (vec "discard HOST_RESET abort after the shadow reset"
+               (cat "            if (abort) AlienJniBridge.nativeAbort(handle, token,"
+                    " AmProtocol.AM_ABORT_HOST_RESET);\n            reconciler.resetShadow();\n")
+               (cat "            reconciler.resetShadow();\n            if (abort) AlienJniBridge.nativeAbort(handle,"
+                    " token, AmProtocol.AM_ABORT_HOST_RESET);\n")
+               "cleanup reset throws true")
+          (vec "direct cleanup aborts" "            if (abort) AlienJniBridge.nativeAbort("
+               "            if (token == 77L) AlienJniBridge.nativeAbort(" "cleanup HOST_RESET abort false")))
+
+  ;; cleanupFailedApply's discard-mode suppression of the onCandidateAborted failure, a host mutant needle.
+  (def- settle-e1-java () -> str
+    "            if (abort && cause != null && e1 != null && e1 != cause) cause.addSuppressed(e1);\n")
+
+  ;; cleanupFailedApply's clearAll step, a host mutant needle.
+  (def- settle-clear-java () -> str
+    "            try { backend.clearAll(); }           catch (RuntimeException | Error t2) { e2 = t2; }\n")
+
+  ;; The generated wrapper's nativeLeafScalar renamed so the SettleProbe fake runtime can interpose on op 27.
+  (def- settle-ren () -> str
+    "-DJava_com_alien_touch_AlienJniBridge_nativeLeafScalar=settle_real_leaf_scalar")
+
+  ;; Fresh -Xcheck:jni JVM run of SettleProbe (sources written and compiled into cls by the caller) against
+  ;; wd/jvm-settle: the generated wrappers + host leaf + settle-fake-c; returns 0 ok, -1 failure.
+  (def check-settle-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str))
+      -> i64
+                          (!io !fs !exec)
+    (let* ((dir (sh/path-join wd "jvm-settle"))
+           (fc (sh/path-join wd "settle_fake.c"))
+           (_ (write-file fc (settle-fake-c)))
+           (b (alh/build-leaf-so cc jh root jc obj dir htgt (list "-O2" (settle-ren) fc)))
+           (r (if (= (at b 0) 0)
+                (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
+                                   "com.alien.touch.SettleProbe") "")
+                b))
+           (out (cat (at r 1) (at r 2))))
+      (if (and (= (at r 0) 0) (s/contains out "[OK] SettleProbe") (alh/jni-clean (s/split-lines out)))
+        (progn (print (cat "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni SettleProbe: 200,000-case op 27 JNI parity"
+                           " with the pre-port Java send* tails; over a fake runtime whose every step calls back into"
+                           " Java, the real AlienTouchHost acks / records / restores scroll samples, acks / records /"
+                           " restores text edits (newer committed rev, stale / over-cap / busy edits, rollover reset"
+                           " turns closed or not), restores toggles and failed submit taps, retires / app-trap drops"
+                           " deep links, commits / faults insets, settles nothing epoch-, kind-, gen- or track-gated"
+                           " after a mid-turn move or close, rejects a stale op 27 at create and at settle, and its"
+                           " merged failed-apply cleanup matches the pre-port discard / direct cleanup on all 120"
+                           " cause / cleanup-failure kinds, a clearAll callback already sees the discard's first"
+                           " cleanup failure suppressed and a throwing shadow reset escapes both modes)"))
+               0)
+        (progn (print-err (cat "[FAIL] test_android_leaf_s SettleProbe:\n" out)) -1))))
+
+  ;; Host Java mutant gate over SettleProbe (run after check-settle-probe built wd/jvm-settle); returns 0 ok, -1
+  ;; failure.
+  (def check-settle-mutants ((javac str) (java str) (srcs (list str)) (probe str) (wd str)) -> i64
+                            (!io !fs !fs-ro !exec)
+    (let ((pc (vec "SettleProbe" "jvm-settle")))
+      (if (= (alh/host-mutant-runs javac java srcs probe wd pc (settle-host-mutants) 0) 0) 0 -1)))
+)
