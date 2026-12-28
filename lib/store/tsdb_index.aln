@@ -313,26 +313,26 @@
   (def- make-matcher ((name str) (op i64) (v str)) -> (r/Result Matcher str)
     (cond ((fx= op 0) (r/Ok (MEq name v))) ((fx= op 1) (r/Ok (MNeq name v))) ((fx= op 2) (matcher-re name v)) (t (matcher-nre name v))))
 
-  ;; The operator at i as (values code width), code -1 when none.
+  ;; The operator at i as (values code next-index), code -1 when none.
   (def- op-at ((s str) (i i64)) -> (values i64 i64)
     (let ((c0 (if (fx< i (len s)) (byte s i) 0)) (c1 (if (fx< (fx+ i 1) (len s)) (byte s (fx+ i 1)) 0)))
       (cond
-        ((and (fx= c0 61) (fx= c1 126)) (values 2 2))
-        ((fx= c0 61) (values 0 1))
-        ((and (fx= c0 33) (fx= c1 61)) (values 1 2))
-        ((and (fx= c0 33) (fx= c1 126)) (values 3 2))
-        (t (values -1 0)))))
+        ((and (fx= c0 61) (fx= c1 126)) (values 2 (fx+ i 2)))
+        ((fx= c0 61) (values 0 (fx+ i 1)))
+        ((and (fx= c0 33) (fx= c1 61)) (values 1 (fx+ i 2)))
+        ((and (fx= c0 33) (fx= c1 126)) (values 3 (fx+ i 2)))
+        (t (values -1 i)))))
 
-  ;; Parses one name-op-string matcher at i as (values matcher-result next-index).
+  ;; Parses one matcher starting at the first non-space byte i, returning (values matcher-result next-index).
   (def- parse-matcher ((s str) (i i64) (max-bytes i64)) -> (values (r/Result Matcher str) i64)
-    (let* ((a (skip-ws s i)) (e (ident-end s a nil t)))
-      (if (fx= e a) (values (r/Err "tsdb: expected label name") -1)
-        (bind ((op i64) (w i64)) (op-at s (skip-ws s e))
-          (let* ((q0 (skip-ws s (fx+ (skip-ws s e) w))) (q (if (fx< q0 (len s)) (byte s q0) 0)))
+    (let ((e (ident-end s i nil t)))
+      (if (fx= e i) (values (r/Err "tsdb: expected label name") -1)
+        (bind ((op i64) (j i64)) (op-at s (skip-ws s e))
+          (let* ((q0 (skip-ws s j)) (q (if (fx< q0 (len s)) (byte s q0) 0)))
             (if (or (fx< op 0) (not (or (fx= q 34) (fx= q 39)))) (values (r/Err "tsdb: expected matcher operator and quoted value") -1)
               (bind ((v str) (nx i64)) (string-body s (fx+ q0 1) q (strbuf-new 16) max-bytes)
                 (if (fx< nx 0) (values (r/Err "tsdb: bad quoted value") -1)
-                  (values (make-matcher (sub s a e) op v) nx)))))))))
+                  (values (make-matcher (sub s i e) op v) nx)))))))))
 
   ;; Parses the comma-separated matchers from i up to the closing brace, appending to acc (reversed).
   (def- parse-matchers ((s str) (i i64) (acc (list Matcher)) (k i64) (max-bytes i64)) -> (r/Result (list Matcher) str)

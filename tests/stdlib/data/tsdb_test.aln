@@ -337,6 +337,14 @@
 (def- sel-err? ((s str)) -> bool
   (match (ix/parse-selector s) ((r/Err _) t) (_ nil)))
 
+;; Whitespace around matcher names, operators and quotes preserves all three matchers.
+(def- spaced-matchers? () -> bool
+  (let ((ms (sel "up{ a\t=\n\"1\" , b !~ 'x' }")))
+    (and (fx= (length ms) 3)
+         (match (car ms) ((ix/MEq n v) (and (equal n "__name__") (equal v "up"))) (_ nil))
+         (match (cadr ms) ((ix/MEq n v) (and (equal n "a") (equal v "1"))) (_ nil))
+         (match (car (cddr ms)) ((ix/MNeq n v) (and (equal n "b") (equal v "x"))) (_ nil)))))
+
 ;; Matcher semantics, label canonicalization and selector parsing.
 (def- matchers? () -> bool
   (let ((xs (canon (list (cons "host" "web-01") (cons "__name__" "up") (cons "env" "prod") (cons "empty" "")))))
@@ -981,6 +989,7 @@
     ((not (varint?)) "FAIL: varint and ZigZag")
     ((not (steady-ratio?)) "FAIL: steady telemetry above 2 bytes per sample")
     ((not (int-codec?)) "FAIL: integer codec")
+    ((not (spaced-matchers?)) "FAIL: selector whitespace and matcher contents")
     ((not (matchers?)) "FAIL: matchers and selectors")
     ((not (payload-ok?)) "FAIL: NaN payload through the engine")
     ((not (misaligned-group-ok?)) "FAIL: misaligned group-by")
