@@ -4,7 +4,7 @@
 
 (module audio_rt_host_helpers
   (export repo-root find-root-at find-qemu find-qemu-with-cross-gcc find-tool host-alien-target expose-i64-inlines
-          compile-driver-object compile-alien-s-obj compile-shim-bridge compile-sanitizer-main probe-sanitizer
+          compile-driver-object compile-sanitizer-main probe-sanitizer
           check-clang-layouts check-clang-prototypes shim-common-layout-pins clang-header-type
           tok-at first-defined-dynsym compile-aa-duplex-leaf fmt-f32-line c-callee-args)
 
@@ -96,53 +96,6 @@
                                                 "--target" tgt "--file" src "--out-obj" obj)) input)))
           (if (fx= (at r 0) 0) obj
             (progn (print-err (cat "[FAIL] compile " obj ":\n" (at r 1) (at r 2))) nil))))))
-
-  ;; Link-time test bridge: the same native atomics and CoreAudio leaves in both modes.
-  (def compile-shim-bridge ((root str) (dir str) (bridge-name str) (prefix str)) -> (? (list str)) (!io !exec)
-    (let* ((tgt (host-alien-target))
-           (bridge (sh/path-join dir (cat prefix "bridge.o")))
-           (atom (sh/path-join dir "audio_bridge_atomic.o"))
-           (atom-tsan (sh/path-join dir "audio_bridge_atomic_tsan.o"))
-           (atom-flags (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--allow-static-mut"
-                             "--verify-ir" "--target" tgt "--file"
-                             (sh/path-join root "tests/audio_rt/bridges/audio_bridge_atomic_s.aln")))
-           (ca-src "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln")
-           (ca-leaf (compile-alien-s-obj root dir ca-src "adsp_coreaudio_duplex_leaf_s.o" nil))
-           (ca-tsan (compile-alien-s-obj root dir ca-src "adsp_coreaudio_duplex_leaf_s_tsan.o" (list "--tsan-atomics")))
-           (rb (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
-                                  "-O2" "--lib" "--lib-prefix" prefix "--strict-types" "--verify-ir" "--caps" "ffi"
-                                  "--target" tgt "--file" (sh/path-join root (cat "tests/audio_rt/bridges/" bridge-name ".aln"))
-                                  "--out-obj" bridge) ""))
-           (ra (sh/exec-cmd (append atom-flags (list "--out-obj" atom)) ""))
-           (rt (sh/exec-cmd (append atom-flags (list "--tsan-atomics" "--out-obj" atom-tsan)) "")))
-      (if (and ca-leaf ca-tsan (fx= (at rb 0) 0) (fx= (at ra 0) 0) (fx= (at rt 0) 0))
-        (list bridge atom atom-tsan ca-leaf ca-tsan)
-        (progn (print-err (cat "[FAIL] compile " bridge-name " objects:\n"
-                               (at rb 1) (at rb 2) (at ra 1) (at ra 2) (at rt 1) (at rt 2))) nil))))
-
-  ;; Compile Typed Alien-S module `rel` to a relocatable host object under `--hidden --verify-ir`.
-  ;; Also generates the module header with `--emit-header` next to the object, so the C shims in this suite
-  ;; compile against prototypes from the same compile that made the object they link.
-  (def compile-alien-s-obj ((root str) (tmp str) (rel str) (out-name str) (extra (list str))) -> (? str) (!io !exec)
-    (let ((tgt (host-alien-target)))
-      (if (equal tgt "")
-        nil
-        (let* ((obj (sh/path-join tmp out-name))
-               (fp
-                 (cond
-                   ((s/ends-with rel "adsp_shim_leaf_s.aln")
-                    (list "--allow-fp-simd" "--emit-leaf-sigs"))
-                   ((s/ends-with rel "adsp_native_core_leaf_s.aln")
-                    (list "--allow-fp-simd"))
-                   (t nil)))
-               (r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir")
-                                       (append fp (append (list "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj
-                                                         "--emit-header" (sh/path-join tmp (cat (sub out-name 0 (fx- (len out-name) 1)) "h")))
-                                                   extra)))
-                               "")))
-          (if (fx= (at r 0) 0)
-            obj
-            (progn (print-err (cat "[FAIL] compile " rel ":\n" (at r 1) (at r 2))) nil))))))
 
   ;; Build a pure Alien entry that returns zero without depending on the suite objects.
   (def compile-sanitizer-main ((root str) (target str) (obj str)) -> (? str) (!io !exec)

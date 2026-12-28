@@ -18,55 +18,13 @@
            compile-aa-duplex-leaf compile-sanitizer-main probe-sanitizer
            check-clang-layouts check-clang-prototypes shim-common-layout-pins))
 (import bridges.leaf_suite_helpers :only (compile-gate-inlines))
-(import common_util :only (imax imin))
+(import audio_rt_pool_helpers :only (Job Done pool-by-label result-of passed all-passed))
 (import result :as res)
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
 (import audio_rt.kernels_w5 :as kw5)
 (import audio_rt.emit_c11 :as c11)
-
-;; One command with its label, and the exit code, stdout and stderr of every finished command by label.
-(type Job (pair str (list str)))
-(type Done (map str (tuple i64 str str)))
-
-;; How many commands run at once: AUDIO_RT_SUB_JOBS in 1..16, else at most 2 when the package runner already runs other
-;; suites beside this one (ALIEN_AUDIO_RT_JOBS above 1), else at most 4. This is c11_oracle_test.aln's policy.
-(def- pool-width () -> i64 (!fs-ro !exec)
-  (let ((fixed (env-width "AUDIO_RT_SUB_JOBS")))
-    (if (fx> fixed 0) fixed
-      (imax 1 (imin (sh/nproc) (if (fx> (env-width "ALIEN_AUDIO_RT_JOBS") 1) 2 4))))))
-
-;; Environment variable `name` as a pool width in 1..16, or 0 when it isn't one.
-(def- env-width ((name str)) -> i64 !exec
-  (let ((n (or (s/parse-uint (or (sh/getenv name) "")) 0)))
-    (if (and (fixnump n) (fx> n 0) (fx<= n 16)) n 0)))
-
-;; Run independent commands in one bounded pool. Put the longest first.
-(def- pool ((jobs (list Job))) -> Done (!io !fs-ro !exec !actors !try)
-  (by-label (sh/run-parallel (pool-width) (job-specs jobs)) (map)))
-
-;; The pool's form of each command: no extra environment, directory or time limit.
-(def- job-specs ((jobs (list Job))) -> (list (tuple str (list str) (? (list (pair str (? str)))) (? str) (? i64)))
-  (if (null jobs) nil (cons (vec (car (car jobs)) (cdr (car jobs)) nil nil nil) (job-specs (cdr jobs)))))
-
-;; Index pool results by label.
-(def- by-label ((results (list (tuple str i64 str str i64))) (acc Done)) -> Done
-  (if (null results) acc
-    (let ((r (car results))) (by-label (cdr results) (put acc (at r 0) (vec (at r 1) (at r 2) (at r 3)))))))
-
-;; The result of the command labeled `what`. One that never ran counts as failed.
-(def- result-of ((done Done) (what str)) -> (tuple i64 str str)
-  (map-get-or done what (vec 127 "" "the pool returned no result")))
-
-;; True when the command labeled `what` succeeded, printing its output when it didn't.
-(def- passed ((done Done) (what str)) -> bool !io
-  (let ((r (result-of done what)))
-    (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] " what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))) nil))))
-
-;; True when every one of `jobs` succeeded. Every failure is printed.
-(def- all-passed ((done Done) (jobs (list Job))) -> bool !io
-  (or (null jobs) (let ((ok (passed done (car (car jobs))))) (and (all-passed done (cdr jobs)) ok))))
 
 ;; Add the M1 regression to the native driver so it uses the same vtable, FFI and host matrix.
 (def- kernel-call-check-forms () -> (list any)
@@ -473,8 +431,8 @@
          (modes (append (if ip-ok (list (mode "rt_interpose" clang (list "-DADSP_USE_RT_INTERPOSE" so (cat "-Wl,-rpath," tmp)))) nil)
                         (if (null vg) nil (list (mode "valgrind" clang nil)))
                         instrumented))
-         (linked (pool (link-jobs clang root tmp modes)))
-         (done (pool (run-jobs tmp so vg linked modes))))
+         (linked (pool-by-label "duplex_shim_test link" (link-jobs clang root tmp modes) nil))
+         (done (pool-by-label "duplex_shim_test run" (run-jobs tmp so vg linked modes) nil)))
     (if (null vg) (print "[SKIP] duplex_shim_test (valgrind): valgrind not found"))
     (fx+ (if ip-ok 0 1) (check-runs linked done modes))))
 
@@ -498,7 +456,7 @@
          (jobs (append (w9-jobs root tmp instrumented)
                        (alien-jobs root tmp tgt (or driver-src "/dev/null"))
                        (list (w9-job root tmp "plain" clang nil))))
-         (built (all-passed (pool jobs) jobs))
+         (built (all-passed (pool-by-label "duplex_shim_test compile" jobs nil) jobs))
          (r-host (if (or (null driver-src) (null san-main) (null aa-leaf) (not built) (not (check-headers clang root tmp w9-source))) 1
                    (run-host-matrix clang root tmp (build-interposer clang root tmp (sh/path-join tmp "libadsp_rt_interpose.so")) instrumented)))
          (r-ndk (probe-ndk root tmp))
@@ -525,11 +483,11 @@
       ((null clang) (progn (print "[SKIP] duplex_shim_test: clang not found") 0))
       ((equal tgt "") (progn (print "[SKIP] duplex_shim_test: unsupported host target for --out-obj") 0))
       (t
-       (let* ((root (find-root-at (sh/cwd) "ext/audio_rt/native/adsp_fifo.h"))
-              (tmp (sh/mktemp-dir "adsp_dup_shim"))
-              (w9-source (match (c11/emit-c11 (kw5/w9-aec 16000 t))
-                           ((res/Ok source) source)
-                           ((res/Err msg) (error msg))))
-              (fails (run-suite clang root tmp tgt w9-source)))
-         (sh/exec-cmd (list "rm" "-rf" tmp) "")
-         (if (fx= fails 0) 0 1))))))
+       (sh/with-temp-dir "adsp_dup_shim"
+         (lambda ((tmp str)) -> i64
+           (let* ((root (find-root-at (sh/cwd) "ext/audio_rt/native/adsp_fifo.h"))
+                  (w9-source (match (c11/emit-c11 (kw5/w9-aec 16000 t))
+                               ((res/Ok source) source)
+                               ((res/Err msg) (error msg))))
+                  (fails (run-suite clang root tmp tgt w9-source)))
+             (if (fx= fails 0) 0 1))))))))

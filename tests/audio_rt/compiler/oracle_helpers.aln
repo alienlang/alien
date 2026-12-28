@@ -13,7 +13,7 @@
   (import audio_rt.ir :as ir)
   (import audio_rt.sched :as sc)
   (export rd64-u cstr-at to-fx list-map r1-inputs indexed-lines abi-suffixes abi-sym-list oracle-symbols
-          offsets-module compile-x64-driver compile-x64-wrapper compile-a64-driver
+          offsets-module x64-driver-argv x64-wrapper-argv a64-driver-argv compile-a64-driver
           regions16 region-offset region-offsets pack-offsets pack-offsets!
           clang-header-ast first-missing-fragment interleave2 boot ok-st run-a64-oracle)
 
@@ -181,24 +181,28 @@
     (if (null xs) acc (vals-str (cdr xs) (cat acc " " (str (car xs))))))
 
   ;; Compile the shared x86-64 driver with the caller's generated offsets module.
-  (def compile-x64-driver ((root str) (libdir str) (obj str)) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
-                       "--lib-dir" libdir "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
-                       "--target" "x86-64-linux" "--file" (sh/path-join root "tests/audio_rt/oracle_x64_driver.aln")
-                       "--out-obj" obj) ""))
+  (def x64-driver-argv ((root str) (libdir str) (obj str)) -> (list str)
+    (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+          "--lib-dir" libdir "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+          "--target" "x86-64-linux" "--file" (sh/path-join root "tests/audio_rt/oracle_x64_driver.aln")
+          "--out-obj" obj))
 
-  ;; Materialize the actual header wrapper out of line. The direct oracle also preincludes the ABI header.
-  (def compile-x64-wrapper ((cc str) (root str) (obj str) (extra (list str))) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
-                              "-fno-fast-math" "-fno-math-errno" "-Dstatic=" "-Dinline="
-                              (cat "-I" (sh/path-join root "ext/audio_rt")))
-                         (append extra (list "-include" "adsp_oracle_x64.h" "-x" "c" "-c" "/dev/null" "-o" obj))) ""))
+  ;; Materialize the actual header wrapper out of line with any caller-specific preinclude or sanitizer flags.
+  (def x64-wrapper-argv ((cc str) (root str) (obj str) (extra (list str))) -> (list str)
+    (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
+                  "-fno-fast-math" "-fno-math-errno" "-Dstatic=" "-Dinline="
+                  (cat "-I" (sh/path-join root "ext/audio_rt")))
+            (append extra (list "-include" "adsp_oracle_x64.h" "-x" "c" "-c" "/dev/null" "-o" obj))))
 
-  ;; Compile a freestanding AArch64 driver with the layout blob for that oracle.
+  ;; Compile a freestanding AArch64 driver with its layout blob embedded.
+  (def a64-driver-argv ((root str) (source str) (blob str) (obj str)) -> (list str)
+    (list (sh/path-join root "build/alien") "--target" "aarch64-linux" "--alien-s"
+          "--hidden" "-O2" "--verify-ir" "--allow-syscall" "--embed-blob" blob
+          "--file" (sh/path-join root (cat "tests/audio_rt/" source)) "--out-obj" obj))
+
+  ;; Execute the AArch64 driver build for a serial caller.
   (def compile-a64-driver ((root str) (source str) (blob str) (obj str)) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "aarch64-linux" "--alien-s"
-                       "--hidden" "-O2" "--verify-ir" "--allow-syscall" "--embed-blob" blob
-                       "--file" (sh/path-join root (cat "tests/audio_rt/" source)) "--out-obj" obj) ""))
+    (sh/exec-cmd (a64-driver-argv root source blob obj) ""))
 
   ;; Preinclude all generated C API headers in the same translation unit.
   (def- header-args ((dir str) (prefixes (list str))) -> (list str)

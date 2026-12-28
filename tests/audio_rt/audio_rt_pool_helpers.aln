@@ -3,10 +3,12 @@
 ;;; while checking and reporting them one by one, in the order they were listed.
 
 (module audio_rt_pool_helpers
-  (export EnvPairs SubJob SubRes Out job job-in out-of pool-run pool-check)
+  (export EnvPairs SubJob SubRes Out job job-in out-of pool-run pool-results pool-check
+          Job Done pool-by-label result-of passed all-passed)
 
   (import sh :as sh)
   (import bridges.leaf_suite_helpers :only (map-l))
+  (import common_util :only (imax imin))
 
   ;; A pooled subprocess job and its outcome, as handed to sh/run-parallel, and the (exit stdout stderr) of one command.
   (type EnvPairs (list (pair str (? str))))
@@ -14,22 +16,20 @@
   (type SubRes (tuple str i64 str str i64))
   (type Out (vec any))
 
-  ;; Env `name` as an integer in 1..16; 0 means unset, out of range, or anything but one or two ASCII digits.
-  (def- env-int ((name str)) -> i64 (!fs-ro !exec)
-    (let* ((v (or (sh/getenv name) ""))
-           (digit (lambda ((i i64)) -> i64 (let ((d (fx- (byte v i) 48))) (if (and (fx>= d 0) (fx<= d 9)) d 100))))
-           (n (case (len v) (1 (digit 0)) (2 (fx+ (fx* 10 (digit 0)) (digit 1))) (t 0))))
-      (if (fx<= n 16) n 0)))
+  ;; Scan every ASCII digit, saturating at 17 to avoid overflow without accepting a malformed suffix.
+  (def- decimal-width ((s str) (i i64) (n i64)) -> i64
+    (if (fx= i (len s)) n
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9)) 0
+          (decimal-width s (fx+ i 1) (imin 17 (fx+ (fx* n 10) d)))))))
 
-  ;; Width of a suite's subprocess pools: AUDIO_RT_SUB_JOBS in 1..16, else 2 when the package runner already runs the
-  ;; suite beside others (ALIEN_AUDIO_RT_JOBS above 1), so several pooled suites never oversubscribe a small CI host,
-  ;; else min(4, nproc).
+  ;; Honor an explicit width in 1..16. Otherwise cap solo suites at 4 workers and nested suites at 2.
+  ;; Any decimal ALIEN_AUDIO_RT_JOBS above 1 means nested, regardless of digit count.
   (def- sub-jobs () -> i64 (!fs-ro !exec)
-    (let ((n (env-int "AUDIO_RT_SUB_JOBS")) (c (sh/nproc)))
-      (cond ((fx> n 0) n)
-            ((fx< c 1) 1)
-            ((fx> (env-int "ALIEN_AUDIO_RT_JOBS") 1) (if (fx< c 2) c 2))
-            (t (if (fx> c 4) 4 c)))))
+    (let ((n (decimal-width (or (sh/getenv "AUDIO_RT_SUB_JOBS") "") 0 0)))
+      (if (and (fx> n 0) (fx<= n 16)) n
+        (let ((outer (decimal-width (or (sh/getenv "ALIEN_AUDIO_RT_JOBS") "") 0 0)))
+          (imax 1 (imin (sh/nproc) (if (fx> outer 1) 2 4)))))))
 
   ;; Job `id` that runs `argv` with `env` added. It has no time limit beyond one inside its own argv.
   (def job ((id str) (argv (list str)) (env (? EnvPairs))) -> SubJob (vec id argv env nil nil))
@@ -46,12 +46,50 @@
           ((null rs) nil)
           (t (and (equal (at (car jobs) 0) (at (car rs) 0)) (same-ids (cdr jobs) (cdr rs))))))
 
-  ;; Run every job in one bounded pool and return the results in the order of the jobs. Raises an error unless there is
-  ;; exactly one result per job, so no job can go missing. The exit codes are the caller's to judge.
-  (def pool-run ((jobs (list SubJob))) -> (list SubRes) (!io !fs-ro !exec !actors !try)
-    (let (((rs (list SubRes)) (sh/run-parallel (sub-jobs) jobs)))
+  ;; Empty stages need neither a width probe nor a subprocess pool.
+  (def- collect ((jobs (list SubJob)) (width (? i64))) -> (list SubRes) (!io !fs-ro !exec !actors !try)
+    (if (null jobs) nil (sh/run-parallel (or width (sub-jobs)) jobs)))
+
+  ;; Return ordered results, or nil on mismatch so staged callers can report failure and continue cleanup.
+  (def pool-results ((jobs (list SubJob))) -> (list SubRes) (!io !fs-ro !exec !actors !try)
+    (let ((rs (collect jobs nil))) (if (same-ids jobs rs) rs nil)))
+
+  ;; Reject a missing or misordered result before any caller can inspect it.
+  (def- require-results ((name str) (jobs (list SubJob)) (width (? i64))) -> (list SubRes) (!io !fs-ro !exec !actors !try)
+    (let ((rs (collect jobs width)))
       (if (same-ids jobs rs) rs
-          (error (cat "[FAIL] audio_rt pool: want one result for each of " (str (len jobs)) " jobs, got " (str (len rs)))))))
+        (error (cat "[FAIL] " name " pool: want one result for each of " (str (len jobs)) " jobs in order, got " (str (len rs)))))))
+
+  ;; Run a bounded pool in submission order. The caller checks individual exit codes.
+  (def pool-run ((jobs (list SubJob))) -> (list SubRes) (!io !fs-ro !exec !actors !try)
+    (require-results "audio_rt" jobs nil))
+
+  ;; Commands without overrides, and their results keyed by command label.
+  (type Job (pair str (list str)))
+  (type Done (map str (tuple i64 str str)))
+
+  ;; Index the checked results so later stages can use a subset by label.
+  (def- by-label ((rs (list SubRes)) (acc Done)) -> Done
+    (if (null rs) acc
+      (let ((r (car rs))) (by-label (cdr rs) (put acc (at r 0) (vec (at r 1) (at r 2) (at r 3)))))))
+
+  ;; Run a named stage, optionally narrowing its width for timing-sensitive checks.
+  (def pool-by-label ((name str) (jobs (list Job)) (width (? i64))) -> Done (!io !fs-ro !exec !actors !try)
+    (let ((specs (map-l (lambda ((j Job)) -> SubJob (job (car j) (cdr j) nil)) jobs)))
+      (by-label (require-results name specs width) (map))))
+
+  ;; A command that never ran counts as failed.
+  (def result-of ((done Done) (what str)) -> (tuple i64 str str)
+    (map-get-or done what (vec 127 "" "the pool returned no result")))
+
+  ;; Report a failed command with both output streams.
+  (def passed ((done Done) (what str)) -> bool !io
+    (let ((r (result-of done what)))
+      (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] " what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))) nil))))
+
+  ;; Report every failed command in submission order.
+  (def all-passed ((done Done) (jobs (list Job))) -> bool !io
+    (or (null jobs) (let ((ok (passed done (car (car jobs))))) (and (all-passed done (cdr jobs)) ok))))
 
   ;; Check each result against the item it came from, in order.
   (def- (check-all a) ((check (fn (a Out) i64)) (xs (list a)) (rs (list SubRes))) -> i64

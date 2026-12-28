@@ -25,7 +25,7 @@
 (import audio_rt.kernels_w4 :as kw4)
 (import audio_rt.emit_c11 :as c11)
 (import audio_rt_host_helpers :only (find-root-at find-tool expose-i64-inlines))
-(import common_util :only (imax imin))
+(import audio_rt_pool_helpers :only (Job Done pool-by-label result-of passed all-passed))
 (import plugin_shim.header_checks :as headers)
 (import plugin_shim.native_checks :as native)
 (import plugin_shim.web_checks :as web)
@@ -41,48 +41,6 @@
     (match (lw/lower-graph g2)
       ((res/Ok p) p)
       ((res/Err m) (error m)))))
-
-;; One command with its label, and the exit code, stdout and stderr of every finished command by label.
-(type Job (pair str (list str)))
-(type Done (map str (tuple i64 str str)))
-
-;; How many commands run at once: AUDIO_RT_SUB_JOBS in 1..16, else at most 2 when the package runner already runs other
-;; suites beside this one (ALIEN_AUDIO_RT_JOBS above 1), else at most 4. This is c11_oracle_test.aln's policy.
-(def- pool-width () -> i64 (!fs-ro !exec)
-  (let ((fixed (env-width "AUDIO_RT_SUB_JOBS")))
-    (if (fx> fixed 0) fixed
-      (imax 1 (imin (sh/nproc) (if (fx> (env-width "ALIEN_AUDIO_RT_JOBS") 1) 2 4))))))
-
-;; Environment variable `name` as a pool width in 1..16, or 0 when it isn't one.
-(def- env-width ((name str)) -> i64 !exec
-  (let ((n (or (s/parse-uint (or (sh/getenv name) "")) 0)))
-    (if (and (fixnump n) (fx> n 0) (fx<= n 16)) n 0)))
-
-;; Run independent commands in one bounded pool. Put the longest first.
-(def- pool ((jobs (list Job))) -> Done (!io !fs-ro !exec !actors !try)
-  (by-label (sh/run-parallel (pool-width) (job-specs jobs)) (map)))
-
-;; The pool's form of each command: no extra environment, directory or time limit.
-(def- job-specs ((jobs (list Job))) -> (list (tuple str (list str) (? (list (pair str (? str)))) (? str) (? i64)))
-  (if (null jobs) nil (cons (vec (car (car jobs)) (cdr (car jobs)) nil nil nil) (job-specs (cdr jobs)))))
-
-;; Index pool results by label.
-(def- by-label ((results (list (tuple str i64 str str i64))) (acc Done)) -> Done
-  (if (null results) acc
-    (let ((r (car results))) (by-label (cdr results) (put acc (at r 0) (vec (at r 1) (at r 2) (at r 3)))))))
-
-;; The result of the command labeled `what`. One that never ran counts as failed.
-(def- result-of ((done Done) (what str)) -> (tuple i64 str str)
-  (map-get-or done what (vec 127 "" "the pool returned no result")))
-
-;; True when the command labeled `what` succeeded, printing its output when it didn't.
-(def- passed ((done Done) (what str)) -> bool !io
-  (let ((r (result-of done what)))
-    (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] " what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))) nil))))
-
-;; True when every one of `jobs` succeeded. Every failure is printed.
-(def- all-passed ((done Done) (jobs (list Job))) -> bool !io
-  (or (null jobs) (let ((ok (passed done (car (car jobs))))) (and (all-passed done (cdr jobs)) ok))))
 
 ;; Check both sanitizer builds' CLAP atomic lane and its Valgrind run.
 (def- check-atomic-batch ((done Done) (vg (? str))) -> i64 !io
@@ -316,7 +274,7 @@
   (let* ((leaf (native/compile-leaf-s-obj root tmp)) (plg (native/compile-plugin-leaf-s-obj root tmp))
          (clap (native/compile-clap-leaf-s-obj root tmp))
          (w32-ok (write-win32-fallback clang root (sh/path-join tmp "plg_leaf_win32.i")))
-         (jobs (source-jobs root tmp target)) (built (all-passed (pool jobs) jobs)))
+         (jobs (source-jobs root tmp target)) (built (all-passed (pool-by-label "plugin_shim_test compile" jobs nil) jobs)))
     (if (or (null leaf) (null plg) (null clap) (null bundle) (not w32-ok) (not built) (not (build-interposer clang root tmp))
             (not (check-plugin-fp-header clang tmp))) nil
       (let* ((both (append (list leaf plg clap (sh/path-join tmp "adsp_native_core_leaf_s.o")
@@ -328,15 +286,16 @@
                          (list "adsp_s_plg_midi_pitch" "adsp_s_plg_midi_vel" "adsp_s_plg_clap_sr"
                                "w32_call_clap_sr" "adsp_s_plg_fill_param_ev")))
              (links (append (link-jobs clang root tmp both probe (mode-tags)) (small-link-jobs clang root tmp fp-probe))))
-        (all-passed (pool links) links)))))
+        (all-passed (pool-by-label "plugin_shim_test link" links nil) links)))))
 
 ;; Build in two pools and run in a third, then check every result in order. The web gates run even when a build failed.
 (def- run-linux ((clang str) (root str) (tmp str) (target str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((bundle (headers/compile-bundle clang root tmp target))
          (built (build-all clang root tmp target bundle))
          (vg (sh/which "valgrind")) (node (find-tool "node"))
-         (done (pool (append (if built (run-jobs tmp target vg (probe/write-memcheck-suppression tmp)) nil)
-                             (if (null node) nil (web/web-r2-jobs node root tmp)))))
+         (done (pool-by-label "plugin_shim_test run"
+                 (append (if built (run-jobs tmp target vg (probe/write-memcheck-suppression tmp)) nil)
+                         (if (null node) nil (web/web-r2-jobs node root tmp))) nil))
          (r-native
            (if (or (not built) (null bundle)) 1
              (let* ((r-sym (audit-auv3-render-symbols (sh/path-join tmp "adsp_auv3_render_c.o")))
