@@ -1,64 +1,19 @@
 ;;; ABI fixtures and arithmetic/CLAP cases common to the native object and the Win32 inline bodies.
+;; Facade: topic implementations live in native_leaf_cases_* modules; this file keeps the original exports.
+
 (module native.native_leaf_cases
+  (import native.native_leaf_cases_fixture :as fix)
+  (import native.native_leaf_cases_fixture :only (fixture-with))
+  (import native.native_leaf_cases_clap :as clp)
+  (import native.native_leaf_cases_fifo :as fifo)
+  (import native.native_leaf_cases_clap_fixture :as cfix)
   (export fixture with-string repeat check check-code fifo_plan swap_proc_validate swap_proc_xfade_step
           swap_proc_xfade_done fifo-sign-bit fifo-limits mask-early-exits test-validate-wide check-xfade-edges
           validate-io-buf clap-fixture walk fixture-uninit fixture-storage finish-fixture fixture-string release-fixture)
-  (import native.native_leaf_layout :only (size-of offset))
-  (import bridges.core_guard_words :only (arm-guards broken-guard))
-
-  (extern-c allocate "malloc" ((size u64)) -> c-ptr)
-  (extern-c fixture-env "getenv" ((name c-str)) -> c-ptr)
-  (extern-c aligned-alloc "posix_memalign" ((cell c-ptr) (align u64) (size u64)) -> i32)
-  (extern-c release "free" ((p c-ptr)) -> void)
-  (extern-c copy-string "strdup" ((s c-str)) -> c-ptr)
-
-  ;; Fail at the original case number and let the runner distinguish assertions from crashed binaries.
-  (def check ((ok bool) (code i64)) -> i64
-    (if ok 0 (error (cat "native leaf assertion " (str code)))))
-
-  ;; The original arithmetic and event checks return a precise failure code.
-  (def check-code ((code i64)) -> i64 (check (= code 0) code))
-
-  ;; Walk one deterministic sequence of checks.
-  (def walk ((i i64) (n i64) (f (fn (i64) i64 !ffi))) -> i64 !ffi
-    (if (= i n) 0 (progn (funcall f i) (walk (+ i 1) n f))))
 
   ;; Keep the index and small loop in Alien, not C.
   (defmacro repeat (spec &rest body)
-    `(walk 0 ,(cadr spec) (lambda ((,(car spec) i64)) -> i64 ,@body 0)))
-
-  ;; The FIFO is over-aligned; aligned allocations still have exactly the requested extent.
-  (def- alloc-fixture ((bytes i64) (align i64)) -> int !ffi
-    (let ((base (if (= align 0) (allocate bytes)
-                  (let ((out (allocate 8)))
-                    (check (not (= out 0)) 250)
-                    (check (= (aligned-alloc out align bytes) 0) 251)
-                    (let ((p (ffi-read-ptr out 0))) (release out) p)))))
-      (check (not (= base 0)) 250)
-      base))
-
-  ;; ASan and Memcheck get one exact allocation per object; keep the original canary replay in the plain lane.
-  (def fixture-storage ((bytes i64) (align i64) (name str) (zero? bool)) -> (tuple int int (list (tuple str i64 i64))) !ffi
-    (let* ((mode (fixture-env "ADSP_NATIVE_LEAF_EXACT_FIXTURES"))
-           (exact? (and (not (= mode 0)) (= (ffi-read-u8 mode 0) 49)))
-           (base (if exact? (alloc-fixture bytes align) (alloc-fixture (+ 144 bytes) 128)))
-           (p (if exact? base (+ base 128)))
-           (guards (if exact? nil (list (vec name 128 bytes)))))
-      (if zero? (ffi-memset p 0 bytes))
-      (arm-guards base guards)
-      (vec base p guards)))
-
-  ;; Check all explicit guards before releasing a completed fixture.
-  (def finish-fixture ((base int) (guards (list (tuple str i64 i64)))) -> i64 !ffi
-    (let ((bad (broken-guard base guards)))
-      (if (not (equal bad "")) (error (cat "native leaf assertion: " bad)))
-      (release base) 0))
-
-  ;; Bind fixture-owned foreign storage, with optional over-alignment and setup initialization.
-  (defmacro fixture-with (spec zero? &rest body)
-    `(let* ((storage# (fixture-storage ,(cadr spec) ,(if (null (cddr spec)) 0 (car (cddr spec))) ,(str (car spec)) ,zero?))
-            (,(car spec) (at storage# 1)))
-       (let ((answer# (progn ,@body))) (finish-fixture (at storage# 0) (at storage# 2)) answer#)))
+    `(fix/walk 0 ,(cadr spec) (lambda ((,(car spec) i64)) -> i64 ,@body 0)))
 
   ;; Zeroed fixtures model objects that the original test initialized before the call.
   (defmacro fixture (spec &rest body) `(fixture-with ,spec t ,@body))
@@ -66,401 +21,63 @@
   ;; Keep unwritten bytes undefined in the memory-tool lanes until the owner initializes them.
   (defmacro fixture-uninit (spec &rest body) `(fixture-with ,spec nil ,@body))
 
-  ;; Preserve a NUL-terminated string across synchronous C calls.
-  (def fixture-string ((text str)) -> int !ffi
-    (let ((p (copy-string text))) (check (not (= p 0)) 252) p))
-
-  ;; Release fixture-owned foreign storage.
-  (def release-fixture ((p int)) -> i64 !ffi (release p) 0)
-
   ;; Keep a NUL-terminated fixture string alive until its last C call returns.
   (defmacro with-string (spec &rest body)
-    `(let ((,(car spec) (fixture-string ,(cadr spec))))
-       (let ((answer# (progn ,@body))) (release-fixture ,(car spec)) answer#)))
-  (extern-c clap_ctz64 "adsp_s_clap_ctz64" ((a0 u64)) -> u64)
-  (extern-c clap_clamp_bits "adsp_s_clap_clamp_bits" ((a0 u64) (a1 u64) (a2 u64) (a3 u64)) -> u64)
-  (extern-c clap_midi_hz_bits "adsp_s_clap_midi_hz_bits" ((a0 i64)) -> u64)
-  (extern-c clap_param_lut_build "adsp_s_clap_param_lut_build" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64)) -> u64)
-  (extern-c clap_find_param_slot "adsp_s_clap_find_param_slot" ((a0 c-ptr) (a1 i64) (a2 i64)) -> u64)
-  (extern-c clap_param_store_slot "adsp_s_clap_param_store_slot" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 i64) (a5 u64)) -> u64)
-  (extern-c clap_state_pack "adsp_s_clap_state_pack" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 c-ptr) (a5 i64)) -> u64)
-  (extern-c clap_state_hdr_ok "adsp_s_clap_state_hdr_ok" ((a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> u64)
-  (extern-c clap_state_apply "adsp_s_clap_state_apply" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 c-ptr) (a5 i64)) -> u64)
-  (extern-c clap_voices_reset "adsp_s_clap_voices_reset" ((a0 c-ptr) (a1 i64)) -> u64)
-  (extern-c clap_alloc_voice "adsp_s_clap_alloc_voice" ((a0 c-ptr) (a1 i64) (a2 i64)) -> u64)
-  (extern-c clap_voice_commit_on "adsp_s_clap_voice_commit_on" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> u64)
-  (extern-c clap_match_note "adsp_s_clap_match_note" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> u64)
-  (extern-c clap_suffix_note_off "adsp_s_clap_suffix_note_off" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> u64)
-  (extern-c clap_note_on_evs "adsp_s_clap_note_on_evs" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 c-ptr) (a5 i64)) -> u64)
-  (extern-c clap_note_mask_evs "adsp_s_clap_note_mask_evs" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 c-ptr) (a5 i64)) -> u64)
-  (extern-c clap_validate_create "adsp_s_clap_validate_create" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> u64)
-  (extern-c fifo_init "adsp_s_fifo_init" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i64)
-  (extern-c raw-fifo-plan "adsp_s_fifo_plan" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 c-ptr)) -> i64)
-  (extern-c raw-proc-validate "adsp_s_swap_proc_validate" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 c-ptr) (a4 i64)) -> i64)
-  (extern-c raw-xfade-step "adsp_s_swap_proc_xfade_step" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> u64)
-  (extern-c raw-xfade-done "adsp_s_swap_proc_xfade_done" ((a0 c-ptr) (a1 i64) (a2 i64)) -> i64)
+    `(let ((,(car spec) (fix/fixture-string ,(cadr spec))))
+       (let ((answer# (progn ,@body))) (fix/release-fixture ,(car spec)) answer#)))
 
-  ;; Call the selected native or inline leaf with the original flattened ABI.
-  (def fifo_plan ((p int) (n i64) (w i64) (r i64) (want int) (out int)) -> i64 !ffi (raw-fifo-plan p n w r want out))
-  ;; Forward pointer-table validation without changing the unsigned words of either table.
-  (def swap_proc_validate ((r int) (n i64) (ins int) (outs int) (frames i64)) -> i64 !ffi (raw-proc-validate r n ins outs frames))
-  ;; Preserve the full width of the packed result.
-  (def swap_proc_xfade_step ((r int) (n i64) (old i64) (new i64) (frames int)) -> int !ffi (raw-xfade-step r n old new frames))
-  ;; Pass the original frame bits through to the completion leaf.
-  (def swap_proc_xfade_done ((r int) (n i64) (frames int)) -> i64 !ffi (raw-xfade-done r n frames))
+  ;; Forwards check to its topic module.
+  (def check ((ok bool) (code i64)) -> i64 (fix/check ok code))
 
-  (extern-c power "pow" ((base f64) (exponent f64)) -> f64)
+  ;; Forwards check-code to its topic module.
+  (def check-code ((code i64)) -> i64 (fix/check-code code))
 
-  ;; Return the first failing check, retaining the C fixture's failure codes.
-  (defmacro pin (predicate code)
-    `(check ,predicate ,code))
+  ;; Forwards walk to its topic module.
+  (def walk ((i i64) (n i64) (f (fn (i64) i64 !ffi))) -> i64 !ffi (fix/walk i n f))
 
-  ;; Compare the next MIDI entry to the independent octave table and libm.
-  (def- midi-keys ((golden (vec int)) (key i64)) -> i64 !ffi
-    (if (fx= key 128)
-      0
-      (let* ((want (+ (at golden (fxmod key 12)) (fxshl (fx/ key 12) 52)))
-             (bits (clap_midi_hz_bits key))
-             (hz (bits->f64 bits))
-             (ref (f64* 440.0 (power 2.0 (f64/ (f64- (f64 key) 69.0) 12.0))))
-             (delta (f64- hz ref))
-             (tol (f64* 1e-11 ref)))
-        (pin (= bits want) 71)
-        (pin (or (f64< (f64- 0.0 delta) tol) (f64= (f64- 0.0 delta) tol)) 72)
-        (pin (or (f64< delta tol) (f64= delta tol)) 72)
-        (pin (or (fx>= key 116) (f64= (bits->f64 (clap_midi_hz_bits (fx+ key 12))) (f64* 2.0 hz))) 73)
-        (midi-keys golden (fx+ key 1)))))
+  ;; Forwards fixture-storage to its topic module.
+  (def fixture-storage ((bytes i64) (align i64) (name str) (zero? bool)) -> (tuple int int (list (tuple str i64 i64))) !ffi (fix/fixture-storage bytes align name zero?))
 
-  ;; Pin the low and high key clamps as well as every in-range MIDI entry.
-  (def- midi-golden () -> i64 !ffi
-    (let ((golden (vec 4620792183673502038 4621065866467184239 4621355823286651681
-                      4621663021835835236 4621988487361335931 4622333306074090172
-                      4622698628774497769 4623085674693111295 4623495735559704718
-                      4623930179914301440 4624390457674549410 4624878104974686490)))
-      (pin (and (= (clap_midi_hz_bits -50) (at golden 0))
-                  (= (clap_midi_hz_bits 999) (+ (at golden 7) (fxshl 10 52)))) 70)
-      (midi-keys golden 0)))
+  ;; Forwards finish-fixture to its topic module.
+  (def finish-fixture ((base int) (guards (list (tuple str i64 i64)))) -> i64 !ffi (fix/finish-fixture base guards))
 
-  ;; Check exact IEEE encodings, including signed zero and signaling NaN.
-  (def- clap-numbers () -> i64 !ffi
-    (let ((one 4607182418800017408) (half 4602678819172646912)
-          (top 9223372036854775808))
-      (pin (and (= (clap_ctz64 0) 64) (= (clap_ctz64 1) 0) (= (clap_ctz64 top) 63)) 60)
-      (pin (= (clap_clamp_bits 4598175219545276416 0 one half) 4598175219545276416) 61)
-      (pin (= (clap_clamp_bits 18442240474082181120 0 one half) 0) 62)
-      (pin (= (clap_clamp_bits 9218868437227405312 0 one half) one) 63)
-      (pin (= (clap_clamp_bits 9221120237041090561 0 one half) half) 64)
-      (pin (= (clap_clamp_bits 18442240474082181121 0 one half) half) 65)
-      (pin (= (clap_clamp_bits top 0 one half) top) 66)
-      (let ((lo 13845191154443747328) (hi 13835058055282163712) (default 13837309855095848960))
-        (pin (= (clap_clamp_bits 13840687554816376832 lo hi default) 13840687554816376832) 67)
-        (pin (= (clap_clamp_bits 13849694754071117824 lo hi default) lo) 68))
-      (pin (= (clap_clamp_bits 1 0 one half) 1) 69)
-      (midi-golden)))
+  ;; Forwards fixture-string to its topic module.
+  (def fixture-string ((text str)) -> int !ffi (fix/fixture-string text))
 
-  ;; Round-trip state through the C ABI descriptor layout checked by the host suite.
-  (def- clap-state ((pds int) (n i64) (pt int) (sbuf int)) -> i64 !ffi
-    (pin (and (= (clap_param_lut_build 0 0 pt 1536) 0) (= (clap_find_param_slot pt 1536 0) 64)) 74)
-    (pin (= (clap_param_lut_build pds n pt 1536) 0) 75)
-    (pin (and (= (clap_find_param_slot pt 1536 0) 0) (= (clap_find_param_slot pt 1536 1000) 1)
-                (= (clap_find_param_slot pt 1536 4294967294) 2) (= (clap_find_param_slot pt 1536 777) 64)) 76)
-    (let ((c0 (clap_param_store_slot pds n pt 1536 1 4636666922610458624))
-          (c1 (clap_param_store_slot pds n pt 1536 2 9221120237041090560)))
-      (pin (and (f64= (bits->f64 c0) 24.0) (f64= (bits->f64 c1) 0.5)) 77))
-    (ffi-memset sbuf 0 60)
-    (ffi-write-i32 sbuf 4 3)
-    (ffi-write-i32 sbuf 8 3)
-    (pin (= (clap_state_pack sbuf 60 pds n pt 1536) 48) 78)
-    (let ((magic (ffi-read-u32 sbuf 0)) (version (ffi-read-u32 sbuf 4)))
-      (pin (and (= (clap_state_hdr_ok magic version (ffi-read-u32 sbuf 8) 3) 1)
-                  (= (clap_state_hdr_ok magic version 65 3) 0)) 79))
-    (ffi-memset pt 0 512)
-    (pin (= (clap_state_apply (+ sbuf 12) 36 pds n pt 1536) 7) 80)
-    (pin (and (f64= (ffi-read-f64 pt 0) 0.25) (f64= (ffi-read-f64 pt 8) 24.0)
-                (f64= (ffi-read-f64 pt 16) 0.5)) 81)
-    0)
+  ;; Forwards release-fixture to its topic module.
+  (def release-fixture ((p int)) -> i64 !ffi (fix/release-fixture p))
 
-  ;; Fill every voice in allocation order with distinct packed note metadata.
-  (def- fill-voices ((vs int) (voice i64)) -> i64 !ffi
-    (if (fx= voice 64)
-      0
-      (let ((key-channel (fxor (fx+ 60 (fxand voice 7)) (fxshl (fxand voice 3) 16))))
-        (pin (and (= (clap_alloc_voice vs 1048 64) voice)
-                    (= (clap_voice_commit_on vs 1048 voice key-channel (fx+ 100 voice)) 0)) 83)
-        (fill-voices vs (fx+ voice 1)))))
+  ;; Forwards fifo_plan to its topic module.
+  (def fifo_plan ((p int) (n i64) (w i64) (r i64) (want int) (out int)) -> i64 !ffi (fifo/fifo_plan p n w r want out))
 
-  ;; Exercise 64-bit wraparound, stealing, and wildcard matching.
-  (def- clap-voices ((vs int)) -> i64 !ffi
-    (pin (and (= (clap_voices_reset vs 1048) 0) (= (clap_alloc_voice vs 1048 64) 0)) 82)
-    (ffi-write-i64 vs 16 -3)
-    (let ((rc (fill-voices vs 0)))
-      (if (not (= rc 0)) (return-val rc)))
-    (pin (and (= (clap_alloc_voice vs 1048 64) 2)
-                (= (clap_match_note vs 1048 64 0 163) 9223372036854775808)) 84)
-    (pin (and (= (clap_match_note vs 1048 64 4294967295 -1) 18446744073709551615)
-                (= (clap_suffix_note_off vs 1048 64 0 105) 0)) 85)
-    (pin (= (ffi-read-i64 vs 8) 32) 86)
-    0)
+  ;; Forwards swap_proc_validate to its topic module.
+  (def swap_proc_validate ((r int) (n i64) (ins int) (outs int) (frames i64)) -> i64 !ffi (fifo/swap_proc_validate r n ins outs frames))
 
-  ;; A rejected map or output span must clear exactly the three metadata words.
-  (def mask-early-exits ((nm int) (ev int) (meta int)) -> i64 !ffi
-    (ffi-memset meta 255 24)
-    (pin (and (= (clap_note_mask_evs nm 27 ev 96 meta 0) 0)
-                (= (ffi-read-u64 meta 0) 0) (= (ffi-read-u64 meta 8) 0) (= (ffi-read-u64 meta 16) 0)
-                (= (ffi-read-u64 meta 24) 6510615555426900570)) 106)
-    (ffi-memset meta 255 24)
-    (pin (and (= (clap_note_mask_evs nm 28 ev 95 meta 0) 0)
-                (= (ffi-read-u64 meta 0) 0) (= (ffi-read-u64 meta 8) 0) (= (ffi-read-u64 meta 16) 0)) 107)
-    (ffi-memset meta 255 24)
-    (pin (and (= (clap_note_mask_evs 0 0 ev 96 meta 0) 0)
-                (= (ffi-read-u64 meta 0) 0) (= (ffi-read-u64 meta 8) 0) (= (ffi-read-u64 meta 16) 0)) 108)
-    0)
+  ;; Forwards swap_proc_xfade_step to its topic module.
+  (def swap_proc_xfade_step ((r int) (n i64) (old i64) (new i64) (frames int)) -> int !ffi (fifo/swap_proc_xfade_step r n old new frames))
 
-  ;; The C caller supplies an ABI note map, event array and value/metadata words.
-  (def- clap-events ((nm int) (nl i64) (ev int) (el i64) (vals int) (meta int)) -> i64 !ffi
-    (pin (= (clap_note_on_evs nm nl ev el vals -4294967291) 3) 89)
-    (pin (and (= (ffi-read-u32 ev 4) 25) (= (ffi-read-u32 ev 28) 26)
-                (f64= (ffi-read-f64 ev 40) 0.0) (= (ffi-read-u32 ev 52) 27)
-                (f64= (ffi-read-f64 ev 64) 1.0) (= (ffi-read-u32 ev 8) 4294967295)) 90)
-    (pin (and (= (clap_note_mask_evs nm nl ev 8 meta 77) 0) (= (ffi-read-u64 meta 0) 0)) 91)
-    (ffi-write-i64 meta 0 63)
-    (ffi-write-i64 meta 8 0)
-    (pin (and (= (clap_note_mask_evs nm nl ev el meta 77) 4)
-                (= (ffi-read-u64 meta 0) 48) (= (ffi-read-u64 meta 8) 15)) 92)
-    (ffi-write-i64 meta 8 0)
-    (pin (and (= (clap_note_mask_evs nm nl ev el meta 77) 2) (= (ffi-read-u64 meta 0) 0)) 93)
-    (pin (and (= (clap_validate_create 1 64 1 1 64) 1)
-                (= (clap_validate_create 1 65 1 0 0) 0) (= (clap_validate_create 1 1 0 0 0) 0)) 94)
-    0)
+  ;; Forwards swap_proc_xfade_done to its topic module.
+  (def swap_proc_xfade_done ((r int) (n i64) (frames int)) -> i64 !ffi (fifo/swap_proc_xfade_done r n frames))
 
+  ;; Forwards mask-early-exits to its topic module.
+  (def mask-early-exits ((nm int) (ev int) (meta int)) -> i64 !ffi (clp/mask-early-exits nm ev meta))
 
-  ;; Read and write fixture fields using offsets from the actual C declarations.
-  (def- write-field32 ((p int) (fields int) (i i64) (v i64)) -> i64 !ffi
-    (ffi-write-i32 p (ffi-read-u32 fields (fx* i 4)) v)
-    0)
+  ;; Forwards fifo-limits to its topic module.
+  (def fifo-limits ((f int) (n i64) (plan int) (cap-off i64) (ch-off i64) (mask-off i64) (code i64)) -> i64 !ffi (fifo/fifo-limits f n plan cap-off ch-off mask-off code))
 
-  (def- get-field32 ((p int) (fields int) (i i64)) -> i64 !ffi
-    (ffi-read-u32 p (ffi-read-u32 fields (fx* i 4))))
+  ;; Forwards fifo-sign-bit to its topic module.
+  (def fifo-sign-bit ((f int) (n i64) (ring int) (plan int)) -> i64 !ffi (fifo/fifo-sign-bit f n ring plan))
 
-  (def- get-field64 ((p int) (fields int) (i i64)) -> int !ffi
-    (ffi-read-u64 p (ffi-read-u32 fields (fx* i 4))))
+  ;; Forwards validate-io-buf to its topic module.
+  (def validate-io-buf ((p int) (avail i64) (need i64)) -> i64 !ffi (cfix/validate-io-buf p avail need))
 
-  ;; Set 256 non-null entries, with distinct values to expose a short scan.
-  (def- fill-pointers ((ins int) (outs int) (i i64)) -> i64 !ffi
-    (if (fx= i 256)
-      0
-      (let ((value (fx+ 4096 i)) (off (fx* 8 i)))
-        (ffi-write-i64 ins off value)
-        (ffi-write-i64 outs off value)
-        (fill-pointers ins outs (fx+ i 1)))))
+  ;; Forwards clap-fixture to its topic module.
+  (def clap-fixture () -> i64 !ffi (cfix/clap-fixture))
 
-  ;; Only the last entry is invalid. Check both input and output scans and their tallies.
-  (def- validate-wide ((r int) (n i64) (ins int) (outs int) (fields int) (code i64)) -> i64 !ffi
-    (fill-pointers ins outs 0)
-    (ffi-write-i64 outs 2040 0)
-    (pin (and (= (swap_proc_validate r n 0 outs 32) -1)
-                (= (get-field64 r fields 1) 1) (= (get-field64 r fields 2) 0)) code)
-    (ffi-write-i64 outs 2040 8192)
-    (ffi-write-i64 ins 2040 0)
-    (write-field32 r fields 0 256)
-    (pin (and (= (swap_proc_validate r n ins outs 32) -1)
-                (= (get-field64 r fields 1) 2) (= (get-field64 r fields 2) 0)) (fx+ code 1))
-    (ffi-write-i64 ins 2040 8192)
-    (pin (and (= (swap_proc_validate r n ins outs 32) 0)
-                (= (get-field64 r fields 1) 2) (= (get-field64 r fields 2) 1)) (fx+ code 2))
-    0)
+  ;; Forwards test-validate-wide to its topic module.
+  (def test-validate-wide ((code i64)) -> i64 !ffi (cfix/test-validate-wide code))
 
-  ;; Bits of the return word carry the frame count and state across the signed boundary.
-  (def- pack32 ((lo i64) (hi i64)) -> int
-    (+ lo (* hi 4294967296)))
+  ;; Forwards check-xfade-edges to its topic module.
+  (def check-xfade-edges ((r int) (code i64)) -> i64 !ffi (cfix/check-xfade-edges r code))
 
-  ;; Run the same xfade step and completion tests against the real leaf and C inline body.
-  (def- xfade-edges ((r int) (n i64) (fields int) (code i64)) -> i64 !ffi
-    (write-field32 r fields 0 4294967295)
-    (write-field32 r fields 1 4294967280)
-    (ffi-write-i64 r (ffi-read-u32 fields 8) 0)
-    (ffi-write-i64 r (ffi-read-u32 fields 12) 0)
-    (ffi-write-i64 r (ffi-read-u32 fields 16) 0)
-    (pin (and (= (swap_proc_xfade_step r n 0 0 -1) 0)
-                (= (get-field64 r fields 2) 0) (= (get-field64 r fields 3) 0)) code)
-    (write-field32 r fields 0 100)
-    (write-field32 r fields 1 0)
-    (pin (= (swap_proc_xfade_step r n 0 0 4294967301) (pack32 16 100)) (fx+ code 1))
-    (write-field32 r fields 0 2147483664)
-    (write-field32 r fields 1 2147483648)
-    (pin (= (swap_proc_xfade_step r n 0 0 4) (pack32 2147483664 4)) (fx+ code 2))
-    (write-field32 r fields 0 10)
-    (write-field32 r fields 1 10)
-    (pin (= (swap_proc_xfade_step r n 0 0 5) 26) (fx+ code 3))
-    (write-field32 r fields 0 4294967295)
-    (write-field32 r fields 1 4294967281)
-    (pin (and (= (swap_proc_xfade_step r n 0 0 5) (pack32 1 5))
-                (= (get-field64 r fields 2) 0) (= (get-field64 r fields 3) 0)) (fx+ code 4))
-    (write-field32 r fields 0 4294967281)
-    (pin (and (= (swap_proc_xfade_step r n 0 0 5) 3)
-                (= (get-field64 r fields 2) 1) (= (get-field64 r fields 3) 1)
-                (= (get-field64 r fields 4) 0)) (fx+ code 5))
-    (write-field32 r fields 0 4294967282)
-    (write-field32 r fields 1 4294967282)
-    (pin (and (= (swap_proc_xfade_step r n 0 0 0) 3)
-                (= (get-field64 r fields 2) 2) (= (get-field64 r fields 3) 2)) (fx+ code 6))
-    (write-field32 r fields 0 4294967283)
-    (write-field32 r fields 1 4294967283)
-    (pin (and (= (swap_proc_xfade_step r n 0 0 0) 3)
-                (= (get-field64 r fields 2) 3) (= (get-field64 r fields 3) 3)) (fx+ code 7))
-    (write-field32 r fields 0 4294967295)
-    (write-field32 r fields 1 4294967280)
-    (ffi-write-i64 r (ffi-read-u32 fields 20) 50)
-    (ffi-write-i64 r (ffi-read-u32 fields 16) 0)
-    (pin (and (= (swap_proc_xfade_done r 495 1) 0)
-                (= (get-field64 r fields 5) 50)) (fx+ code 8))
-    (pin (and (= (swap_proc_xfade_done r n 16) 0)
-                (= (get-field64 r fields 5) 50) (= (get-field32 r fields 1) 4294967280)) (fx+ code 9))
-    (pin (and (= (swap_proc_xfade_done r n 9223372036854775807) 0)
-                (= (get-field64 r fields 5) 50) (= (get-field32 r fields 1) 4294967280)) (fx+ code 10))
-    (pin (and (= (swap_proc_xfade_done r n 15) 1)
-                (= (get-field32 r fields 1) 4294967295) (= (get-field64 r fields 5) 65)
-                (= (get-field64 r fields 4) 1)) (fx+ code 11))
-    (pin (and (= (swap_proc_xfade_done r n 0) 1) (= (get-field64 r fields 4) 2)) (fx+ code 12))
-    (write-field32 r fields 1 0)
-    (write-field32 r fields 0 16)
-    (pin (and (= (swap_proc_xfade_done r n 4294967297) 0)
-                (= (get-field32 r fields 1) 0) (= (get-field64 r fields 5) 65)) (fx+ code 13))
-    (pin (and (= (swap_proc_xfade_done r n 5) 0)
-                (= (get-field32 r fields 1) 5) (= (get-field64 r fields 5) 70)
-                (= (get-field64 r fields 4) 2)) (fx+ code 14))
-    0)
-
-
-  ;; Cover exact capacity and invalid FIFO field combinations with the original fixture.
-  (def fifo-limits ((f int) (n i64) (plan int) (cap-off i64) (ch-off i64) (mask-off i64) (code i64)) -> i64 !ffi
-    (pin (and (= (fifo_plan f n 16 0 (pack32 16 1) plan) 1)
-                (= (ffi-read-u32 plan 0) 16)) code)
-    (pin (= (fifo_plan f n 17 0 (pack32 16 1) plan) 0) (fx+ code 1))
-    (pin (= (fifo_plan f n 100 0 (pack32 4 1) plan) 0) (fx+ code 2))
-    (ffi-write-i32 f cap-off 2) (ffi-write-i32 f ch-off 1) (ffi-write-i32 f mask-off 1)
-    (pin (= (fifo_plan f n 1 0 (pack32 1 1) plan) 1) (fx+ code 3))
-    (ffi-write-i32 f cap-off 1)
-    (pin (= (fifo_plan f n 1 0 (pack32 1 1) plan) 0) (fx+ code 4))
-    (ffi-write-i32 f cap-off 16) (ffi-write-i32 f ch-off 0) (ffi-write-i32 f mask-off 15)
-    (pin (= (fifo_plan f n 4 0 (pack32 4 1) plan) 0) (fx+ code 5))
-    (ffi-write-i32 f ch-off 2) (ffi-write-i32 f mask-off 31)
-    (pin (= (fifo_plan f n 18 16 (pack32 2 1) plan) 0) (fx+ code 6))
-    (pin (and (= (fifo_plan f n 17 15 (pack32 2 1) plan) 1)
-                (= (fifo_plan f n 0 0 (pack32 1 1) plan) 0)) (fx+ code 7))
-    0)
-
-  ;; Cross 0x7fffffff in the inline FIFO plan and inspect both halves of the packed result.
-  (def fifo-sign-bit ((f int) (n i64) (ring int) (plan int)) -> i64 !ffi
-    (pin (= (fifo_init f n ring 16 2) 0) 1)
-    (pin (= (fifo_plan f n 2147483646 2147483646 4 plan) 1) 2)
-    (pin (= (ffi-read-u64 plan 0) (pack32 4 2147483650)) 3)
-    (pin (= (fifo_plan f n 2147483650 2147483646 (pack32 4 1) plan) 1) 4)
-    (pin (= (ffi-read-u64 plan 0) (pack32 4 2147483650)) 5)
-    0)
-  (extern-c clap-validate-io-buf "adsp_s_clap_validate_io_buf" ((a0 c-ptr) (a1 i64) (a2 i64)) -> i64)
-
-  ;; Validate a pointer table with the common leaf ABI in both builds.
-  (def validate-io-buf ((p int) (avail i64) (need i64)) -> i64 !ffi (clap-validate-io-buf p avail need))
-  (extern-c clap-init-scratch "adsp_s_clap_init_scratch" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64)) -> i64)
-  (extern-c clap-pack-audio-port "adsp_s_clap_pack_audio_port" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64)
-  (extern-c clap-pack-note-port "adsp_s_clap_pack_note_port" ((a0 c-ptr) (a1 i64)) -> i64)
-  (extern-c clap-pack-param-info "adsp_s_clap_pack_param_info" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 c-ptr) (a5 i64)) -> i64)
-
-  ;; Preserve the four parameter descriptors, twenty-three CLAP leaves, and guarded output buffers.
-  (def clap-fixture () -> i64 !ffi
-    (with-string (text-0 "zero")
-    (with-string (text-1 "gain")
-    (with-string (text-2 "mix")
-    (with-string (text-3 "dup_gain")
-    (with-string (text-4 "stereo")
-
-    (check-code (clap-numbers))
-    (fixture (pds (* 4 (size-of adsp-param-desc)))
-    (ffi-write-ptr pds (offset adsp-param-desc name) text-0)
-    (ffi-write-f64 pds (offset adsp-param-desc max-val) 1.0)
-    (ffi-write-f64 pds (offset adsp-param-desc default-val) 0.25)
-    (ffi-write-i32 (+ pds (* 1 (size-of adsp-param-desc))) (offset adsp-param-desc id) 1000)
-    (ffi-write-ptr (+ pds (* 1 (size-of adsp-param-desc))) (offset adsp-param-desc name) text-1)
-    (ffi-write-f64 (+ pds (* 1 (size-of adsp-param-desc))) (offset adsp-param-desc min-val) -24.0)
-    (ffi-write-f64 (+ pds (* 1 (size-of adsp-param-desc))) (offset adsp-param-desc max-val) 24.0)
-    (ffi-write-i32 (+ pds (* 2 (size-of adsp-param-desc))) (offset adsp-param-desc id) 4294967294)
-    (ffi-write-ptr (+ pds (* 2 (size-of adsp-param-desc))) (offset adsp-param-desc name) text-2)
-    (ffi-write-f64 (+ pds (* 2 (size-of adsp-param-desc))) (offset adsp-param-desc max-val) 1.0)
-    (ffi-write-f64 (+ pds (* 2 (size-of adsp-param-desc))) (offset adsp-param-desc default-val) 0.5)
-    (ffi-write-i32 (+ pds (* 3 (size-of adsp-param-desc))) (offset adsp-param-desc id) 1000)
-    (ffi-write-ptr (+ pds (* 3 (size-of adsp-param-desc))) (offset adsp-param-desc name) text-3)
-    (ffi-write-f64 (+ pds (* 3 (size-of adsp-param-desc))) (offset adsp-param-desc min-val) -1.0)
-    (ffi-write-f64 (+ pds (* 3 (size-of adsp-param-desc))) (offset adsp-param-desc max-val) 1.0)
-    (fixture-uninit (pt 1536)
-    (fixture-uninit (vs 1048)
-    (fixture-uninit (sbuf 60)
-    (check-code (clap-state pds (* 4 (size-of adsp-param-desc)) pt sbuf))
-    (check-code (clap-voices vs))
-    (fixture (nm (size-of adsp-note-map))
-    (ffi-write-i32 nm (offset adsp-note-map voice-count) 64)
-    (ffi-write-i32 nm (offset adsp-note-map base-param-id) 10)
-    (ffi-write-i32 nm (offset adsp-note-map param-stride) 3)
-    (ffi-write-i32 nm (offset adsp-note-map gate-off) 2)
-    (ffi-write-i32 nm (offset adsp-note-map vel-off) 1)
-    (ffi-write-i32 nm (offset adsp-note-map pitch-unit) (adsp-pitch-hz))
-    (fixture-uninit (evs (* 4 (size-of adsp-event)))
-    (fixture (nv 16)
-    (ffi-write-u64 nv 0 4646448178051153920)
-    (ffi-write-u64 nv 8 9221120237041090561)
-    (fixture (meta 24)
-    (ffi-write-u64 meta 0 63)
-    (check-code (clap-events nm (size-of adsp-note-map) evs (* 4 (size-of adsp-event)) nv meta))
-    (fixture (fb 32)
-    (fixture (fps 16)
-    (ffi-write-ptr fps 0 fb)
-    (ffi-write-ptr fps 8 (+ fb 16))
-    (fixture (bad-fps 16)
-    (ffi-write-ptr bad-fps 0 fb)
-    (fixture (sc-ptrs 16)
-    (check (and (= (clap-validate-io-buf fps 2 2) 1) (= (clap-validate-io-buf bad-fps 2 2) 0)) 95)
-    (check (and (= (clap-init-scratch sc-ptrs fb 2 4) 1) (= (ffi-read-ptr sc-ptrs 0) fb) (= (ffi-read-ptr sc-ptrs 8) (+ fb 16))) 96)
-    (fixture-uninit (api (size-of clap-audio-port-info))
-    (fixture-uninit (npi (size-of clap-note-port-info))
-    (fixture-uninit (pmi (size-of clap-param-info))
-    (ffi-memset api 165 (size-of clap-audio-port-info))
-    (check (and (= (clap-pack-audio-port api (size-of clap-audio-port-info) 2 2 1 text-4) 1) (equal (ffi-read-cstr (+ api (offset clap-audio-port-info name)) 256) "Main Input") (= (ffi-read-u32 api (offset clap-audio-port-info in-place-pair)) 1)) 97)
-    (ffi-memset api 165 (size-of clap-audio-port-info))
-    (check (and (= (clap-pack-audio-port api (size-of clap-audio-port-info) 0 2 0 text-4) 1) (equal (ffi-read-cstr (+ api (offset clap-audio-port-info name)) 256) "Main Output") (= (ffi-read-u32 api (offset clap-audio-port-info in-place-pair)) 4294967295)) 98)
-    (check (and (= (clap-pack-note-port npi (size-of clap-note-port-info)) 1) (equal (ffi-read-cstr (+ npi (offset clap-note-port-info name)) 256) "Notes") (= (ffi-read-u32 npi (offset clap-note-port-info supported-dialects)) (fxshl 1 0))) 99)
-    (fixture-uninit (long-nm 300)
-    (ffi-memset long-nm 88 299)
-    (ffi-write-u8 long-nm 299 0)
-    (ffi-memset pmi 165 (size-of clap-param-info))
-    (check (and (= (clap-pack-param-info pmi (size-of clap-param-info) (+ pds (* 1 (size-of adsp-param-desc))) (size-of adsp-param-desc) long-nm 7) 1) (= (ffi-read-u32 pmi (offset clap-param-info flags)) (fxshl 1 5)) (= (ffi-read-u32 pmi (offset clap-param-info flags)) 32) (= (len (ffi-read-cstr (+ pmi (offset clap-param-info name)) 256)) 255) (f64= (ffi-read-f64 pmi (offset clap-param-info min-value)) -24.0) (= (ffi-read-ptr pmi (offset clap-param-info cookie)) 7)) 100)
-    (ffi-memset pmi 165 (size-of clap-param-info))
-    (check (and (= (clap-pack-param-info pmi (size-of clap-param-info) (+ pds (* 2 (size-of adsp-param-desc))) (size-of adsp-param-desc) 0 2) 1) (= (ffi-read-u32 pmi (offset clap-param-info flags)) 32) (= (ffi-read-u8 (+ pmi (offset clap-param-info name)) 0) 0) (f64= (ffi-read-f64 pmi (offset clap-param-info default-value)) 0.5)) 101)
-    0))))))))))))))))))))))
-
-  ;; Keep the original 256-entry pointer-table validation in both build modes.
-  (def test-validate-wide ((code i64)) -> i64 !ffi
-    (fixture (r (size-of adsp-swap-rack))
-      (fixture-uninit (ins 2048)
-        (fixture-uninit (outs 2048)
-          (fixture (fields 12)
-            (ffi-write-i32 r (offset adsp-swap-rack max-frames) 32)
-            (ffi-write-i32 r (offset adsp-swap-rack ch-out) 256)
-            (ffi-write-i32 fields 0 (offset adsp-swap-rack ch-in))
-            (ffi-write-i32 fields 4 (offset adsp-swap-rack process-errors))
-            (ffi-write-i32 fields 8 (offset adsp-swap-rack process-calls))
-            (check-code (validate-wide r (size-of adsp-swap-rack) ins outs fields code)))))))
-
-  ;; Translate the rack's named fields to the original packed xfade checks.
-  (def check-xfade-edges ((r int) (code i64)) -> i64 !ffi
-    (fixture (fields 24)
-      (ffi-write-i32 fields 0 (offset adsp-swap-rack xfade-total))
-      (ffi-write-i32 fields 4 (offset adsp-swap-rack xfade-pos))
-      (ffi-write-i32 fields 8 (offset adsp-swap-rack process-errors))
-      (ffi-write-i32 fields 12 (offset adsp-swap-rack swap-errors))
-      (ffi-write-i32 fields 16 (offset adsp-swap-rack swaps-completed))
-      (ffi-write-i32 fields 20 (offset adsp-swap-rack xfade-samples-rendered))
-      (check-code (xfade-edges r (size-of adsp-swap-rack) fields code))))
-
-  ;; Expected ADSP_PITCH_HZ, validated by the preprocessor audit.
-  (defmacro adsp-pitch-hz () 0)
 )

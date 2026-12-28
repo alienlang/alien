@@ -1,0 +1,161 @@
+;;; tests/audio_rt/native/native_leaf_cases_clap.aln -- CLAP arithmetic, state, voice and event cases.
+
+(module native.native_leaf_cases_clap
+  (export clap-numbers clap-state clap-voices clap-events mask-early-exits)
+
+  (import native.native_leaf_cases_fixture :only (pin))
+
+  (extern-c clap_ctz64 "adsp_s_clap_ctz64" ((a0 u64)) -> u64)
+
+  (extern-c clap_clamp_bits "adsp_s_clap_clamp_bits" ((a0 u64) (a1 u64) (a2 u64) (a3 u64)) -> u64)
+
+  (extern-c clap_midi_hz_bits "adsp_s_clap_midi_hz_bits" ((a0 i64)) -> u64)
+
+  (extern-c clap_param_lut_build "adsp_s_clap_param_lut_build" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64)) -> u64)
+
+  (extern-c clap_find_param_slot "adsp_s_clap_find_param_slot" ((a0 c-ptr) (a1 i64) (a2 i64)) -> u64)
+
+  (extern-c clap_param_store_slot "adsp_s_clap_param_store_slot" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 i64) (a5 u64)) -> u64)
+
+  (extern-c clap_state_pack "adsp_s_clap_state_pack" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 c-ptr) (a5 i64)) -> u64)
+
+  (extern-c clap_state_hdr_ok "adsp_s_clap_state_hdr_ok" ((a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> u64)
+
+  (extern-c clap_state_apply "adsp_s_clap_state_apply" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 c-ptr) (a5 i64)) -> u64)
+
+  (extern-c clap_voices_reset "adsp_s_clap_voices_reset" ((a0 c-ptr) (a1 i64)) -> u64)
+
+  (extern-c clap_alloc_voice "adsp_s_clap_alloc_voice" ((a0 c-ptr) (a1 i64) (a2 i64)) -> u64)
+
+  (extern-c clap_voice_commit_on "adsp_s_clap_voice_commit_on" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> u64)
+
+  (extern-c clap_match_note "adsp_s_clap_match_note" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> u64)
+
+  (extern-c clap_suffix_note_off "adsp_s_clap_suffix_note_off" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> u64)
+
+  (extern-c clap_note_on_evs "adsp_s_clap_note_on_evs" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 c-ptr) (a5 i64)) -> u64)
+
+  (extern-c clap_note_mask_evs "adsp_s_clap_note_mask_evs" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 c-ptr) (a5 i64)) -> u64)
+
+  (extern-c clap_validate_create "adsp_s_clap_validate_create" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> u64)
+
+  (extern-c power "pow" ((base f64) (exponent f64)) -> f64)
+
+  ;; Compare the next MIDI entry to the independent octave table and libm.
+  (def- midi-keys ((golden (vec int)) (key i64)) -> i64 !ffi
+    (if (fx= key 128)
+      0
+      (let* ((want (+ (at golden (fxmod key 12)) (fxshl (fx/ key 12) 52)))
+             (bits (clap_midi_hz_bits key))
+             (hz (bits->f64 bits))
+             (ref (f64* 440.0 (power 2.0 (f64/ (f64- (f64 key) 69.0) 12.0))))
+             (delta (f64- hz ref))
+             (tol (f64* 1e-11 ref)))
+        (pin (= bits want) 71)
+        (pin (or (f64< (f64- 0.0 delta) tol) (f64= (f64- 0.0 delta) tol)) 72)
+        (pin (or (f64< delta tol) (f64= delta tol)) 72)
+        (pin (or (fx>= key 116) (f64= (bits->f64 (clap_midi_hz_bits (fx+ key 12))) (f64* 2.0 hz))) 73)
+        (midi-keys golden (fx+ key 1)))))
+
+  ;; Pin the low and high key clamps as well as every in-range MIDI entry.
+  (def- midi-golden () -> i64 !ffi
+    (let ((golden (vec 4620792183673502038 4621065866467184239 4621355823286651681
+                      4621663021835835236 4621988487361335931 4622333306074090172
+                      4622698628774497769 4623085674693111295 4623495735559704718
+                      4623930179914301440 4624390457674549410 4624878104974686490)))
+      (pin (and (= (clap_midi_hz_bits -50) (at golden 0))
+                  (= (clap_midi_hz_bits 999) (+ (at golden 7) (fxshl 10 52)))) 70)
+      (midi-keys golden 0)))
+
+  ;; Check exact IEEE encodings, including signed zero and signaling NaN.
+  (def clap-numbers () -> i64 !ffi
+    (let ((one 4607182418800017408) (half 4602678819172646912)
+          (top 9223372036854775808))
+      (pin (and (= (clap_ctz64 0) 64) (= (clap_ctz64 1) 0) (= (clap_ctz64 top) 63)) 60)
+      (pin (= (clap_clamp_bits 4598175219545276416 0 one half) 4598175219545276416) 61)
+      (pin (= (clap_clamp_bits 18442240474082181120 0 one half) 0) 62)
+      (pin (= (clap_clamp_bits 9218868437227405312 0 one half) one) 63)
+      (pin (= (clap_clamp_bits 9221120237041090561 0 one half) half) 64)
+      (pin (= (clap_clamp_bits 18442240474082181121 0 one half) half) 65)
+      (pin (= (clap_clamp_bits top 0 one half) top) 66)
+      (let ((lo 13845191154443747328) (hi 13835058055282163712) (default 13837309855095848960))
+        (pin (= (clap_clamp_bits 13840687554816376832 lo hi default) 13840687554816376832) 67)
+        (pin (= (clap_clamp_bits 13849694754071117824 lo hi default) lo) 68))
+      (pin (= (clap_clamp_bits 1 0 one half) 1) 69)
+      (midi-golden)))
+
+  ;; Round-trip state through the C ABI descriptor layout checked by the host suite.
+  (def clap-state ((pds int) (n i64) (pt int) (sbuf int)) -> i64 !ffi
+    (pin (and (= (clap_param_lut_build 0 0 pt 1536) 0) (= (clap_find_param_slot pt 1536 0) 64)) 74)
+    (pin (= (clap_param_lut_build pds n pt 1536) 0) 75)
+    (pin (and (= (clap_find_param_slot pt 1536 0) 0) (= (clap_find_param_slot pt 1536 1000) 1)
+                (= (clap_find_param_slot pt 1536 4294967294) 2) (= (clap_find_param_slot pt 1536 777) 64)) 76)
+    (let ((c0 (clap_param_store_slot pds n pt 1536 1 4636666922610458624))
+          (c1 (clap_param_store_slot pds n pt 1536 2 9221120237041090560)))
+      (pin (and (f64= (bits->f64 c0) 24.0) (f64= (bits->f64 c1) 0.5)) 77))
+    (ffi-memset sbuf 0 60)
+    (ffi-write-i32 sbuf 4 3)
+    (ffi-write-i32 sbuf 8 3)
+    (pin (= (clap_state_pack sbuf 60 pds n pt 1536) 48) 78)
+    (let ((magic (ffi-read-u32 sbuf 0)) (version (ffi-read-u32 sbuf 4)))
+      (pin (and (= (clap_state_hdr_ok magic version (ffi-read-u32 sbuf 8) 3) 1)
+                  (= (clap_state_hdr_ok magic version 65 3) 0)) 79))
+    (ffi-memset pt 0 512)
+    (pin (= (clap_state_apply (+ sbuf 12) 36 pds n pt 1536) 7) 80)
+    (pin (and (f64= (ffi-read-f64 pt 0) 0.25) (f64= (ffi-read-f64 pt 8) 24.0)
+                (f64= (ffi-read-f64 pt 16) 0.5)) 81)
+    0)
+
+  ;; Fill every voice in allocation order with distinct packed note metadata.
+  (def- fill-voices ((vs int) (voice i64)) -> i64 !ffi
+    (if (fx= voice 64)
+      0
+      (let ((key-channel (fxor (fx+ 60 (fxand voice 7)) (fxshl (fxand voice 3) 16))))
+        (pin (and (= (clap_alloc_voice vs 1048 64) voice)
+                    (= (clap_voice_commit_on vs 1048 voice key-channel (fx+ 100 voice)) 0)) 83)
+        (fill-voices vs (fx+ voice 1)))))
+
+  ;; Exercise 64-bit wraparound, stealing, and wildcard matching.
+  (def clap-voices ((vs int)) -> i64 !ffi
+    (pin (and (= (clap_voices_reset vs 1048) 0) (= (clap_alloc_voice vs 1048 64) 0)) 82)
+    (ffi-write-i64 vs 16 -3)
+    (let ((rc (fill-voices vs 0)))
+      (if (not (= rc 0)) (return-val rc)))
+    (pin (and (= (clap_alloc_voice vs 1048 64) 2)
+                (= (clap_match_note vs 1048 64 0 163) 9223372036854775808)) 84)
+    (pin (and (= (clap_match_note vs 1048 64 4294967295 -1) 18446744073709551615)
+                (= (clap_suffix_note_off vs 1048 64 0 105) 0)) 85)
+    (pin (= (ffi-read-i64 vs 8) 32) 86)
+    0)
+
+  ;; A rejected map or output span must clear exactly the three metadata words.
+  (def mask-early-exits ((nm int) (ev int) (meta int)) -> i64 !ffi
+    (ffi-memset meta 255 24)
+    (pin (and (= (clap_note_mask_evs nm 27 ev 96 meta 0) 0)
+                (= (ffi-read-u64 meta 0) 0) (= (ffi-read-u64 meta 8) 0) (= (ffi-read-u64 meta 16) 0)
+                (= (ffi-read-u64 meta 24) 6510615555426900570)) 106)
+    (ffi-memset meta 255 24)
+    (pin (and (= (clap_note_mask_evs nm 28 ev 95 meta 0) 0)
+                (= (ffi-read-u64 meta 0) 0) (= (ffi-read-u64 meta 8) 0) (= (ffi-read-u64 meta 16) 0)) 107)
+    (ffi-memset meta 255 24)
+    (pin (and (= (clap_note_mask_evs 0 0 ev 96 meta 0) 0)
+                (= (ffi-read-u64 meta 0) 0) (= (ffi-read-u64 meta 8) 0) (= (ffi-read-u64 meta 16) 0)) 108)
+    0)
+
+  ;; The C caller supplies an ABI note map, event array and value/metadata words.
+  (def clap-events ((nm int) (nl i64) (ev int) (el i64) (vals int) (meta int)) -> i64 !ffi
+    (pin (= (clap_note_on_evs nm nl ev el vals -4294967291) 3) 89)
+    (pin (and (= (ffi-read-u32 ev 4) 25) (= (ffi-read-u32 ev 28) 26)
+                (f64= (ffi-read-f64 ev 40) 0.0) (= (ffi-read-u32 ev 52) 27)
+                (f64= (ffi-read-f64 ev 64) 1.0) (= (ffi-read-u32 ev 8) 4294967295)) 90)
+    (pin (and (= (clap_note_mask_evs nm nl ev 8 meta 77) 0) (= (ffi-read-u64 meta 0) 0)) 91)
+    (ffi-write-i64 meta 0 63)
+    (ffi-write-i64 meta 8 0)
+    (pin (and (= (clap_note_mask_evs nm nl ev el meta 77) 4)
+                (= (ffi-read-u64 meta 0) 48) (= (ffi-read-u64 meta 8) 15)) 92)
+    (ffi-write-i64 meta 8 0)
+    (pin (and (= (clap_note_mask_evs nm nl ev el meta 77) 2) (= (ffi-read-u64 meta 0) 0)) 93)
+    (pin (and (= (clap_validate_create 1 64 1 1 64) 1)
+                (= (clap_validate_create 1 65 1 0 0) 0) (= (clap_validate_create 1 1 0 0 0) 0)) 94)
+    0)
+)

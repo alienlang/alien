@@ -1,0 +1,127 @@
+;;; tests/audio_rt/dsp/opus_parity_test_dsp_wasm.aln -- Wasm32 SIMD128 0-ULP modules and native checks for the Opus kernels.
+
+(module dsp.opus_parity_test_dsp_wasm
+  (export run-suite-5-dsp-0ulp)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.opus_dsp_kernels :as dk)
+  (import audio_rt_host_helpers :only (repo-root))
+  (import dsp.driver_helpers :only (compile-driver))
+  (import wasm_oracle_check :only (ses-init ses-proc ses-check scenario build-case-json run-cases))
+  (import dsp.opus_parity_test_dsp_native :only (DspCase make-dspcase dspcase-prog dspcase-frames xcorr-case case-ins native-verdict check-natives shrunk-xcorr check-planted))
+
+  ;; Build two-`SKFrame`-step kernel testing that a phase-outer xcorr `SFor` in step 0 preserves sibling step 1's promoted `KState` reg.
+  (def- build-sibling-locpool-prog () -> sc/Program
+    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+           (kf0 (ir/XF32 0)) (kv0 (ir/XSplat v4 kf0))
+           (k4 (ir/IMulc 4 (ir/IVar "k")))
+           (regs (list (ir/make-region "sx" (ir/EF32) 16 16 (ir/KScratch) "s0")
+                       (ir/make-region "sy" (ir/EF32) 32 16 (ir/KScratch) "s0")
+                       (ir/make-region "st" (ir/EF32) 4 16 (ir/KState) "s1")))
+           (st0 (ir/make-step "s0" (ir/SKFrame) 1 1
+                  (list
+                    (ir/SFor "i" 16 (list (ir/SStore f32 "sx" (ir/IVar "i") (ir/XGuard f32 (ir/XIn 0) kf0))))
+                    (ir/SFor "i" 32 (list (ir/SStore f32 "sy" (ir/IVar "i") (ir/XGuard f32 (ir/XIn 0) kf0))))
+                    (ir/SLet "a0" v4 kv0)
+                    (ir/SLet "a1" v4 kv0)
+                    (ir/SFor "k" 2
+                      (list
+                        (ir/SLet "s0" v4 (ir/XSplat v4 (ir/XLoad f32 "sx" k4)))
+                        (ir/SSet "a0" (ir/XFma v4 (ir/XVar "s0") (ir/XLoad v4 "sy" k4) (ir/XVar "a0")))
+                        (ir/SSet "a1" (ir/XFma v4 (ir/XVar "s0") (ir/XLoad v4 "sy" (ir/IAdd k4 (ir/IConst 4))) (ir/XVar "a1")))
+                        (ir/SLet "s1" v4 (ir/XSplat v4 (ir/XLoad f32 "sx" (ir/IAdd k4 (ir/IConst 1)))))
+                        (ir/SSet "a0" (ir/XFma v4 (ir/XVar "s1") (ir/XLoad v4 "sy" (ir/IAdd k4 (ir/IConst 1))) (ir/XVar "a0")))
+                        (ir/SSet "a1" (ir/XFma v4 (ir/XVar "s1") (ir/XLoad v4 "sy" (ir/IAdd k4 (ir/IConst 5))) (ir/XVar "a1")))
+                        (ir/SLet "s2" v4 (ir/XSplat v4 (ir/XLoad f32 "sx" (ir/IAdd k4 (ir/IConst 2)))))
+                        (ir/SSet "a0" (ir/XFma v4 (ir/XVar "s2") (ir/XLoad v4 "sy" (ir/IAdd k4 (ir/IConst 2))) (ir/XVar "a0")))
+                        (ir/SSet "a1" (ir/XFma v4 (ir/XVar "s2") (ir/XLoad v4 "sy" (ir/IAdd k4 (ir/IConst 6))) (ir/XVar "a1")))
+                        (ir/SLet "s3" v4 (ir/XSplat v4 (ir/XLoad f32 "sx" (ir/IAdd k4 (ir/IConst 3)))))
+                        (ir/SSet "a0" (ir/XFma v4 (ir/XVar "s3") (ir/XLoad v4 "sy" (ir/IAdd k4 (ir/IConst 3))) (ir/XVar "a0")))
+                        (ir/SSet "a1" (ir/XFma v4 (ir/XVar "s3") (ir/XLoad v4 "sy" (ir/IAdd k4 (ir/IConst 7))) (ir/XVar "a1")))))
+                    (ir/SOut 0 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "a0") (ir/XVar "a1"))) kf0))))))
+           (st1 (ir/make-step "s1" (ir/SKFrame) 1 1
+                  (list
+                    (ir/SLet "prev" f32 (ir/XLoad f32 "st" (ir/IConst 0)))
+                    (ir/SLet "nxt" f32 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "prev") (ir/XIn 0)) kf0)))
+                    (ir/SStore f32 "st" (ir/IConst 0) (ir/XVar "nxt"))
+                    (ir/SOut 0 (ir/XVar "nxt")))))
+           (kern (ir/make-kernel "adsp_sib_lp_reg" 64 1 1 (list 48000) 6 8 4 t 16777216 regs (list st0 st1))))
+      (sc/program-build kern 64 nil nil nil nil (list (list (sc/WireIn 0)) (list (sc/WireOut 0 0)))
+                        (list (sc/WireOut 1 0)) nil nil nil)))
+
+  ;; True on a Linux x86-64 host that can link and run AVX2/FMA code.
+  (def- native-host-p () -> bool (!fs-ro !exec)
+    (and (equal (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)) "Linux x86_64")
+         (not (null (sh/which "gcc")))
+         (let ((cpu (read-file "/proc/cpuinfo"))) (and (s/contains cpu " avx2 ") (s/contains cpu " fma ")))))
+
+  ;; Compile the host driver once, then check all 8 CELT MDCT/IMDCT sizes, `pitch_xcorr`, `silk_resamp`,
+  ;; the sibling-`SKFrame` `LocPool` preservation regression, and special-value inputs on both native backends.
+  (def- run-native-0ulp ((work str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((drv (compile-driver work "opus_kernel_driver"))
+           (i960 (make-dspcase (dk/adsp-opus-celt-imdct-960 t) 1 960))
+           (m960 (make-dspcase (dk/adsp-opus-celt-mdct-960 t) 1 960))
+           (xc (xcorr-case (dk/adsp-opus-pitch-xcorr t))))
+      (->> (check-natives work drv
+             (list (make-dspcase (dk/adsp-opus-celt-imdct-120 t) 1 120) (make-dspcase (dk/adsp-opus-celt-mdct-120 t) 1 120)
+                   (make-dspcase (dk/adsp-opus-celt-imdct-240 t) 1 240) (make-dspcase (dk/adsp-opus-celt-mdct-240 t) 1 240)
+                   (make-dspcase (dk/adsp-opus-celt-imdct-480 t) 1 480) (make-dspcase (dk/adsp-opus-celt-mdct-480 t) 1 480)
+                   i960 m960 xc (make-dspcase (dk/adsp-opus-silk-resamp-16-to-48k t) 1 480)
+                   (make-dspcase (build-sibling-locpool-prog) 1 64))
+             "sin" 0)
+           (check-natives work drv (list i960 m960 xc) "spec")
+           (fx+ (check-planted "native" (native-verdict work drv (xcorr-case (shrunk-xcorr t)) "planted")
+                               "sched=[rc -2] c11=[exit 6 ] x64=[exit 6 ]")))))
+
+  ;; Two accepted sinusoid blocks of `c`, then the header and every persistent region.
+  (def- two-blocks ((c DspCase)) -> str
+    (let ((p (dspcase-prog c)) (n (dspcase-frames c)) (ins (case-ins c nil)))
+      (scenario "two_blocks" (->> (ses-init p) (ses-proc p ins n) (ses-proc p ins n) (ses-check p)))))
+
+  ;; One Wasm oracle case per kernel.
+  (def- wasm-cases ((work str) (cs (list DspCase)) (acc (list str))) -> (list str) !fs
+    (if (null cs) (reverse acc)
+      (let ((p (dspcase-prog (car cs))))
+        (wasm-cases work (cdr cs)
+          (cons (build-case-json work (ir/kernel-name (sc/program-kernel p)) p (list (two-blocks (car cs)))) acc)))))
+
+  ;; The error `f` stops with, or "" when it returns.
+  (def- error-of ((f (fn () i64 (!io !fs !fs-ro !exec)))) -> str (!io !fs !fs-ro !exec !try)
+    (let ((r (xa-try f))) (if (eq (at r 0) 'ok) "" (str (at r 1)))))
+
+  ;; The planted fault must fail while recording the Wasm reference, and again when the shrunk module itself is run
+  ;; against the steps recorded from the real kernel. The second half needs `node` or `bun`.
+  (def- check-planted-wasm ((root str) (work str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((bad (shrunk-xcorr nil)))
+      (fx+ (check-planted "wasm reference" (error-of (lambda () -> i64 (len (two-blocks (xcorr-case bad)))))
+                          "oracle ref returned rc=-2")
+           (if (and (null (sh/which "node")) (null (sh/which "bun"))) 0
+             (check-planted "wasm module"
+               (error-of (lambda () -> i64
+                           (run-cases "opus_parity_test" root work 2
+                             (list (build-case-json work "planted" bad
+                                     (list (two-blocks (xcorr-case (dk/adsp-opus-pitch-xcorr nil)))))))))
+               "two_blocks#1(process): rc: got=-2 want=0")))))
+
+  ;; Execute Suite 5: fused kernels on both native backends, and unfused shared + unshared Wasm32 SIMD128 modules
+  ;; through the same host shim and verifier as `wasm_oracle_test.aln`. The Wasm files live under a directory whose
+  ;; name needs JSON escaping, so the spec must encode their paths.
+  (def run-suite-5-dsp-0ulp ((work str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((root (repo-root))
+           (wdir (sh/path-join work "wasm\"quoted\\dir"))
+           (native (if (native-host-p)
+                     (run-native-0ulp work)
+                     (progn (print "[SKIP] opus_parity_test: native 0-ULP checks need Linux x86-64 with AVX2/FMA and gcc") 0))))
+      (if (sh/mkdir-p wdir) nil (error (cat "cannot create " wdir)))
+      (->> (run-cases "opus_parity_test" root wdir 12
+             (wasm-cases wdir
+               (list (make-dspcase (dk/adsp-opus-celt-imdct-120 nil) 1 120) (make-dspcase (dk/adsp-opus-celt-imdct-480 nil) 1 480)
+                     (make-dspcase (dk/adsp-opus-celt-mdct-240 nil) 1 240) (make-dspcase (dk/adsp-opus-celt-mdct-960 nil) 1 960)
+                     (xcorr-case (dk/adsp-opus-pitch-xcorr nil)) (make-dspcase (dk/adsp-opus-silk-resamp-16-to-48k nil) 1 480))
+               nil))
+           (fx+ (check-planted-wasm root wdir))
+           (fx+ native))))
+)

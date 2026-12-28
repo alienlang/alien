@@ -1,0 +1,128 @@
+;;; tests/audio_rt/dsp/opus_parity_test_dsp_native.aln -- 0-ULP native sched, C11 and x86-64 ELF checks with planted faults.
+
+(module dsp.opus_parity_test_dsp_native
+  (export DspCase make-dspcase dspcase-prog dspcase-frames xcorr-case case-ins native-verdict check-natives shrunk-xcorr check-planted)
+
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.math_pure :as mp)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.opus_dsp_kernels :as dk)
+  (import audio_rt.emit_c11 :as ec)
+  (import audio_rt.emit_x64 :as ex64)
+
+  ;; ===========================================================================
+  (def- push-f32s! ((xs (list f64)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (push-f32s! (cdr xs) (strbuf-push-u32! sb (fe/f32-bits (car xs))))))
+
+  ;; Raw planar bytes of two channel lists, `b` following `a`.
+  (def- pack2 ((a (list f64)) (b (list f64))) -> str
+    (strbuf-to-str (push-f32s! b (push-f32s! a (strbuf-new 8192)))))
+
+  ;; Build a deterministic `n`-sample sinusoid, or with `special` one laced with hostile values
+  ;; (`-0.0`, `NaN`, `+Inf`, `-Inf`, subnormal `1e-40`, and a large value).
+  (def- dsp-in-list ((special bool) (i i64) (n i64) (phase f64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((v (cond
+                 ((and special (fx= i 0)) (fe/f32-of-bits 2147483648))
+                 ((and special (fx= i 3)) (f64/ 0.0 0.0))
+                 ((and special (fx= i 7)) (f64/ 1.0 0.0))
+                 ((and special (fx= i 11)) (f64/ -1.0 0.0))
+                 ((and special (fx= i 15)) (fe/f32-round 1e-40))
+                 ((and special (fx= i 19)) (fe/f32-round 1e10))
+                 (t (fe/f32-round (f64* 0.5 (mp/sin (f64+ phase (f64* 0.073 (f64 i))))))))))
+        (dsp-in-list special (fx+ i 1) n phase (cons v acc)))))
+
+  ;; One table row: a kernel plus the channel count and block length it must accept. Rows spell both out instead of
+  ;; reading them from the kernel, so a kernel whose limits shrink is rejected rather than tested on shorter blocks.
+  (struct DspCase (prog sc/Program) (chans i64) (frames i64))
+
+  ;; The `pitch_xcorr` row for `p`, shared with the planted-fault check.
+  (def xcorr-case ((p sc/Program)) -> DspCase (make-dspcase p 2 256))
+
+  ;; One full block of input for each channel of `c`.
+  (def case-ins ((c DspCase) (special bool)) -> (list (list f64))
+    (let* ((n (dspcase-frames c)) (c0 (dsp-in-list special 0 n 0.1 nil)))
+      (if (fx= (dspcase-chans c) 2) (list c0 (dsp-in-list special 0 n 0.7 nil)) (list c0))))
+
+  ;; Both output blocks `audio_rt.sched` produces for `ins` twice in a row, or its first non-zero process status.
+  (def- sched-ref ((p sc/Program) (ins (list (list f64))) (blk i64)) -> (res/Result str str)
+    (let* ((s0 (cdr (sc/sched-init p (sc/sched-empty p) 48000)))
+           (o1 (sc/sched-process p s0 ins blk))
+           (o2 (sc/sched-process p (sc/schedout-state o1) ins blk))
+           (rc (if (fx= (sc/schedout-status o1) 0) (sc/schedout-status o2) (sc/schedout-status o1))))
+      (if (fx= rc 0)
+        (res/Ok (pack2 (car (sc/schedout-outs o1)) (car (sc/schedout-outs o2))))
+        (res/Err (cat "rc " (str rc))))))
+
+  ;; Return an emitter's bytes, or stop with its diagnostic.
+  (def- emitted ((r (res/Result str str))) -> str (match r ((res/Ok bs) bs) ((res/Err e) (error e))))
+
+  ;; Link `opus_kernel_driver.aln` with one emitted kernel, aliasing the driver's fixed `adsp_k_*` names to the
+  ;; kernel's own symbols, and run it. Returns "" when both output blocks match `ref` bit for bit.
+  (def- native-diff ((stem str) (nm str) (blk i64) (ch i64) (ref str) (cc-args (list str))) -> str (!fs !fs-ro !exec)
+    (let* ((bin (cat stem ".elf")) (out (cat stem ".out"))
+           (alias (lambda ((f str)) -> str (cat "-Wl,--defsym=adsp_k_" f "=" nm "_" f)))
+           (_ (write-file out ""))
+           (lr (sh/exec-cmd (append (list "gcc" "-O2") cc-args
+                                    (list (alias "slab_bytes") (alias "slab_align") (alias "init") (alias "process")
+                                          "-lm" "-o" bin)) ""))
+           (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list bin (str ch) (str blk) (cat stem ".in") out) "") lr)))
+      (cond
+        ((not (fx= (at rr 0) 0)) (cat "exit " (str (at rr 0)) " " (at rr 1) (at rr 2)))
+        ((equal (read-file out) ref) "")
+        (t "output bits differ"))))
+
+  ;; Compare `sched` with the C11 and direct x86-64 AVX2 ELF builds of one fused case. Returns "" when all three
+  ;; accept both blocks and agree bit for bit, else what each one reported.
+  (def native-verdict ((work str) (drv str) (c DspCase) (tag str)) -> str (!fs !fs-ro !exec)
+    (let* ((p (dspcase-prog c)) (nm (ir/kernel-name (sc/program-kernel p))) (blk (dspcase-frames c)) (ch (dspcase-chans c))
+           (ins (case-ins c (equal tag "spec")))
+           (r (sched-ref p ins blk))
+           (ref (match r ((res/Ok bs) bs) ((res/Err _) "")))
+           (e0 (match r ((res/Ok _) "") ((res/Err e) e)))
+           (c11 (sh/path-join work (cat nm "_" tag "_c11"))) (x64 (sh/path-join work (cat nm "_" tag "_x64")))
+           (raw (if (fx= ch 2) (pack2 (car ins) (car (cdr ins))) (pack2 (car ins) nil))))
+      (write-file (cat c11 ".c") (emitted (ec/emit-c11 p)))
+      (write-file (cat x64 ".o") (emitted (ex64/emit-x64-elf p)))
+      (write-file (cat c11 ".in") raw)
+      (write-file (cat x64 ".in") raw)
+      (let ((e1 (native-diff c11 nm blk ch ref (list "-mfma" "-mavx2" "-ffp-contract=off" drv (cat c11 ".c"))))
+            (e2 (native-diff x64 nm blk ch ref (list drv (cat x64 ".o")))))
+        (if (and (equal e0 "") (equal e1 "") (equal e2 "")) ""
+          (cat "sched=[" e0 "] c11=[" e1 "] x64=[" e2 "]")))))
+
+  ;; Total cases of `cs` that fail `native-verdict`, printing one line for each.
+  (def check-natives ((work str) (drv str) (cs (list DspCase)) (tag str) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null cs) fails
+      (let ((nm (ir/kernel-name (sc/program-kernel (dspcase-prog (car cs))))) (v (native-verdict work drv (car cs) tag)))
+        (if (equal v "")
+          (print (cat "  [0-ULP PASS] " nm " (" tag ": sched == C11 fused == direct x86-64 AVX2 ELF)"))
+          (print-err (cat "  [0-ULP FAIL] " nm " (" tag ") " v)))
+        (check-natives work drv (cdr cs) tag (if (equal v "") fails (fx+ fails 1))))))
+
+  ;; The regions a kernel declares itself, without the `_adsp_*` ones `program-build` adds.
+  (def- own-regions ((rs (list ir/Region)) (acc (list ir/Region))) -> (list ir/Region)
+    (cond ((null rs) (reverse acc))
+          ((s/starts-with (ir/region-name (car rs)) "_adsp_") (own-regions (cdr rs) acc))
+          (t (own-regions (cdr rs) (cons (car rs) acc)))))
+
+  ;; Planted fault: `pitch_xcorr` with its block limit cut from 256 to 64 frames and its `SKBlock 256` step unchanged.
+  (def shrunk-xcorr ((fused bool)) -> sc/Program
+    (let* ((p (dk/adsp-opus-pitch-xcorr fused)) (k (sc/program-kernel p)))
+      (sc/program-build
+        (ir/make-kernel (ir/kernel-name k) 64 (ir/kernel-chans-in k) (ir/kernel-chans-out k) (ir/kernel-rates k)
+                        (ir/kernel-ring-log2 k) (ir/kernel-budget-e k) (ir/kernel-group-g k) fused (ir/kernel-ceiling k)
+                        (own-regions (ir/kernel-regions k) nil) (ir/kernel-steps k))
+        (sc/program-latency p) nil nil nil nil (sc/program-step-wires p) (sc/program-out-wires p) nil nil nil)))
+
+  ;; Report one planted-fault check: `got` must contain the rejection `want`.
+  (def check-planted ((path str) (got str) (want str)) -> i64 !io
+    (if (s/contains got want)
+      (progn (print (cat "  [PLANTED FAULT CAUGHT] pitch_xcorr limit 256 -> 64, " path ": " want)) 0)
+      (progn (print-err (cat "  [PLANTED FAULT MISSED] pitch_xcorr limit 256 -> 64, " path ": got [" got "] want [" want "]")) 1)))
+)

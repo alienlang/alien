@@ -1,0 +1,120 @@
+;;; tests/audio_rt/native/native_leaf_cases_clap_fixture.aln -- CLAP fixture, pointer-table validation and xfade wrappers.
+
+(module native.native_leaf_cases_clap_fixture
+  (export validate-io-buf clap-fixture test-validate-wide check-xfade-edges)
+
+  (import native.native_leaf_layout :only (size-of offset))
+  (import native.native_leaf_cases_fixture :only (check check-code fixture fixture-uninit with-string))
+  (import native.native_leaf_cases_clap :only (clap-numbers clap-state clap-voices clap-events))
+  (import native.native_leaf_cases_fifo :only (validate-wide xfade-edges))
+
+  (extern-c clap-validate-io-buf "adsp_s_clap_validate_io_buf" ((a0 c-ptr) (a1 i64) (a2 i64)) -> i64)
+
+  ;; Validate a pointer table with the common leaf ABI in both builds.
+  (def validate-io-buf ((p int) (avail i64) (need i64)) -> i64 !ffi (clap-validate-io-buf p avail need))
+
+  (extern-c clap-init-scratch "adsp_s_clap_init_scratch" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64)) -> i64)
+
+  (extern-c clap-pack-audio-port "adsp_s_clap_pack_audio_port" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64)
+
+  (extern-c clap-pack-note-port "adsp_s_clap_pack_note_port" ((a0 c-ptr) (a1 i64)) -> i64)
+
+  (extern-c clap-pack-param-info "adsp_s_clap_pack_param_info" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 c-ptr) (a5 i64)) -> i64)
+
+  ;; Preserve the four parameter descriptors, twenty-three CLAP leaves, and guarded output buffers.
+  (def clap-fixture () -> i64 !ffi
+    (with-string (text-0 "zero")
+    (with-string (text-1 "gain")
+    (with-string (text-2 "mix")
+    (with-string (text-3 "dup_gain")
+    (with-string (text-4 "stereo")
+
+    (check-code (clap-numbers))
+    (fixture (pds (* 4 (size-of adsp-param-desc)))
+    (ffi-write-ptr pds (offset adsp-param-desc name) text-0)
+    (ffi-write-f64 pds (offset adsp-param-desc max-val) 1.0)
+    (ffi-write-f64 pds (offset adsp-param-desc default-val) 0.25)
+    (ffi-write-i32 (+ pds (* 1 (size-of adsp-param-desc))) (offset adsp-param-desc id) 1000)
+    (ffi-write-ptr (+ pds (* 1 (size-of adsp-param-desc))) (offset adsp-param-desc name) text-1)
+    (ffi-write-f64 (+ pds (* 1 (size-of adsp-param-desc))) (offset adsp-param-desc min-val) -24.0)
+    (ffi-write-f64 (+ pds (* 1 (size-of adsp-param-desc))) (offset adsp-param-desc max-val) 24.0)
+    (ffi-write-i32 (+ pds (* 2 (size-of adsp-param-desc))) (offset adsp-param-desc id) 4294967294)
+    (ffi-write-ptr (+ pds (* 2 (size-of adsp-param-desc))) (offset adsp-param-desc name) text-2)
+    (ffi-write-f64 (+ pds (* 2 (size-of adsp-param-desc))) (offset adsp-param-desc max-val) 1.0)
+    (ffi-write-f64 (+ pds (* 2 (size-of adsp-param-desc))) (offset adsp-param-desc default-val) 0.5)
+    (ffi-write-i32 (+ pds (* 3 (size-of adsp-param-desc))) (offset adsp-param-desc id) 1000)
+    (ffi-write-ptr (+ pds (* 3 (size-of adsp-param-desc))) (offset adsp-param-desc name) text-3)
+    (ffi-write-f64 (+ pds (* 3 (size-of adsp-param-desc))) (offset adsp-param-desc min-val) -1.0)
+    (ffi-write-f64 (+ pds (* 3 (size-of adsp-param-desc))) (offset adsp-param-desc max-val) 1.0)
+    (fixture-uninit (pt 1536)
+    (fixture-uninit (vs 1048)
+    (fixture-uninit (sbuf 60)
+    (check-code (clap-state pds (* 4 (size-of adsp-param-desc)) pt sbuf))
+    (check-code (clap-voices vs))
+    (fixture (nm (size-of adsp-note-map))
+    (ffi-write-i32 nm (offset adsp-note-map voice-count) 64)
+    (ffi-write-i32 nm (offset adsp-note-map base-param-id) 10)
+    (ffi-write-i32 nm (offset adsp-note-map param-stride) 3)
+    (ffi-write-i32 nm (offset adsp-note-map gate-off) 2)
+    (ffi-write-i32 nm (offset adsp-note-map vel-off) 1)
+    (ffi-write-i32 nm (offset adsp-note-map pitch-unit) (adsp-pitch-hz))
+    (fixture-uninit (evs (* 4 (size-of adsp-event)))
+    (fixture (nv 16)
+    (ffi-write-u64 nv 0 4646448178051153920)
+    (ffi-write-u64 nv 8 9221120237041090561)
+    (fixture (meta 24)
+    (ffi-write-u64 meta 0 63)
+    (check-code (clap-events nm (size-of adsp-note-map) evs (* 4 (size-of adsp-event)) nv meta))
+    (fixture (fb 32)
+    (fixture (fps 16)
+    (ffi-write-ptr fps 0 fb)
+    (ffi-write-ptr fps 8 (+ fb 16))
+    (fixture (bad-fps 16)
+    (ffi-write-ptr bad-fps 0 fb)
+    (fixture (sc-ptrs 16)
+    (check (and (= (clap-validate-io-buf fps 2 2) 1) (= (clap-validate-io-buf bad-fps 2 2) 0)) 95)
+    (check (and (= (clap-init-scratch sc-ptrs fb 2 4) 1) (= (ffi-read-ptr sc-ptrs 0) fb) (= (ffi-read-ptr sc-ptrs 8) (+ fb 16))) 96)
+    (fixture-uninit (api (size-of clap-audio-port-info))
+    (fixture-uninit (npi (size-of clap-note-port-info))
+    (fixture-uninit (pmi (size-of clap-param-info))
+    (ffi-memset api 165 (size-of clap-audio-port-info))
+    (check (and (= (clap-pack-audio-port api (size-of clap-audio-port-info) 2 2 1 text-4) 1) (equal (ffi-read-cstr (+ api (offset clap-audio-port-info name)) 256) "Main Input") (= (ffi-read-u32 api (offset clap-audio-port-info in-place-pair)) 1)) 97)
+    (ffi-memset api 165 (size-of clap-audio-port-info))
+    (check (and (= (clap-pack-audio-port api (size-of clap-audio-port-info) 0 2 0 text-4) 1) (equal (ffi-read-cstr (+ api (offset clap-audio-port-info name)) 256) "Main Output") (= (ffi-read-u32 api (offset clap-audio-port-info in-place-pair)) 4294967295)) 98)
+    (check (and (= (clap-pack-note-port npi (size-of clap-note-port-info)) 1) (equal (ffi-read-cstr (+ npi (offset clap-note-port-info name)) 256) "Notes") (= (ffi-read-u32 npi (offset clap-note-port-info supported-dialects)) (fxshl 1 0))) 99)
+    (fixture-uninit (long-nm 300)
+    (ffi-memset long-nm 88 299)
+    (ffi-write-u8 long-nm 299 0)
+    (ffi-memset pmi 165 (size-of clap-param-info))
+    (check (and (= (clap-pack-param-info pmi (size-of clap-param-info) (+ pds (* 1 (size-of adsp-param-desc))) (size-of adsp-param-desc) long-nm 7) 1) (= (ffi-read-u32 pmi (offset clap-param-info flags)) (fxshl 1 5)) (= (ffi-read-u32 pmi (offset clap-param-info flags)) 32) (= (len (ffi-read-cstr (+ pmi (offset clap-param-info name)) 256)) 255) (f64= (ffi-read-f64 pmi (offset clap-param-info min-value)) -24.0) (= (ffi-read-ptr pmi (offset clap-param-info cookie)) 7)) 100)
+    (ffi-memset pmi 165 (size-of clap-param-info))
+    (check (and (= (clap-pack-param-info pmi (size-of clap-param-info) (+ pds (* 2 (size-of adsp-param-desc))) (size-of adsp-param-desc) 0 2) 1) (= (ffi-read-u32 pmi (offset clap-param-info flags)) 32) (= (ffi-read-u8 (+ pmi (offset clap-param-info name)) 0) 0) (f64= (ffi-read-f64 pmi (offset clap-param-info default-value)) 0.5)) 101)
+    0))))))))))))))))))))))
+
+  ;; Keep the original 256-entry pointer-table validation in both build modes.
+  (def test-validate-wide ((code i64)) -> i64 !ffi
+    (fixture (r (size-of adsp-swap-rack))
+      (fixture-uninit (ins 2048)
+        (fixture-uninit (outs 2048)
+          (fixture (fields 12)
+            (ffi-write-i32 r (offset adsp-swap-rack max-frames) 32)
+            (ffi-write-i32 r (offset adsp-swap-rack ch-out) 256)
+            (ffi-write-i32 fields 0 (offset adsp-swap-rack ch-in))
+            (ffi-write-i32 fields 4 (offset adsp-swap-rack process-errors))
+            (ffi-write-i32 fields 8 (offset adsp-swap-rack process-calls))
+            (check-code (validate-wide r (size-of adsp-swap-rack) ins outs fields code)))))))
+
+  ;; Translate the rack's named fields to the original packed xfade checks.
+  (def check-xfade-edges ((r int) (code i64)) -> i64 !ffi
+    (fixture (fields 24)
+      (ffi-write-i32 fields 0 (offset adsp-swap-rack xfade-total))
+      (ffi-write-i32 fields 4 (offset adsp-swap-rack xfade-pos))
+      (ffi-write-i32 fields 8 (offset adsp-swap-rack process-errors))
+      (ffi-write-i32 fields 12 (offset adsp-swap-rack swap-errors))
+      (ffi-write-i32 fields 16 (offset adsp-swap-rack swaps-completed))
+      (ffi-write-i32 fields 20 (offset adsp-swap-rack xfade-samples-rendered))
+      (check-code (xfade-edges r (size-of adsp-swap-rack) fields code))))
+
+  ;; Expected ADSP_PITCH_HZ, validated by the preprocessor audit.
+  (defmacro adsp-pitch-hz () 0)
+)

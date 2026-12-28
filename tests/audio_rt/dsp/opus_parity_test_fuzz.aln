@@ -1,0 +1,82 @@
+;;; tests/audio_rt/dsp/opus_parity_test_fuzz.aln -- Opus and Ogg Opus security fuzzers with hostile packets.
+
+(module dsp.opus_parity_test_fuzz
+  (export run-suite-4-fuzz)
+
+  (import result :as res)
+  (import audio_rt.opus_toc :as toc)
+  (import audio_rt.opus_ogg :as ogg)
+  (import audio_rt.opus :as opus)
+  (import dsp.opus_parity_test_support :only (prng-next))
+
+  ;; ===========================================================================
+  (def- fuzz-bytes ((n i64) (seed i64) (sb !strbuf)) -> (values str i64)
+    (if (fx<= n 0)
+      (values (strbuf-to-str sb) seed)
+      (let ((ns (prng-next seed)))
+        (fuzz-bytes (fx- n 1) ns (strbuf-push-byte! sb (fxand ns 255))))))
+
+  ;; Check every float in `v` is finite (not NaN/Inf).
+  (def- all-finite-p ((v f64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((x (f64-vec-ref v i)))
+        (and (f64= (f64- x x) 0.0) (all-finite-p v (fx+ i 1) n)))))
+
+  ;; Fuzz 10,000 mutated Opus packets (valid TOC mutations, truncated framing, random bytes) in Alien.
+  (def- fuzz-opus-10k ((i i64) (n i64) (seed i64) (dec opus/OpusDecoder) (ok-cnt i64) (err-cnt i64) (bad-cnt i64))
+    -> (values i64 i64 i64)
+    (if (fx>= i n)
+      (values ok-cnt err-cnt bad-cnt)
+      (let* ((s1 (prng-next seed))
+             (plen (fxand s1 63)))
+        (bind (raw s2) (fuzz-bytes plen s1 (strbuf-new plen))
+          (match (opus/opus-decode-packet dec raw)
+            ((res/Err _) (fuzz-opus-10k (fx+ i 1) n s2 dec ok-cnt (fx+ err-cnt 1) bad-cnt))
+            ((res/Ok dp)
+             (let* ((v (opus/opusdecodedpacket-samples dp))
+                    (fin (all-finite-p v 0 (f64-vec-len v))))
+               (fuzz-opus-10k (fx+ i 1) n s2 (opus/opusdecodedpacket-decoder dp)
+                              (fx+ ok-cnt 1) err-cnt (if fin bad-cnt (fx+ bad-cnt 1))))))))))
+
+  ;; Fuzz 10,000 mutated Ogg Opus containers (bad CRC, truncated pages, bad granule, chained BOS, random bytes).
+  (def- fuzz-ogg-10k ((i i64) (n i64) (seed i64) (base-ogg str) (err-cnt i64) (ok-cnt i64)) -> (values i64 i64)
+    (if (fx>= i n)
+      (values ok-cnt err-cnt)
+      (let* ((s1 (prng-next seed))
+             (blen (len base-ogg))
+             (kind (fxand s1 3)))
+        (bind (mut s2)
+          (cond
+            ((fx= kind 0)
+             (let ((cut (fx- s1 (fx* (fx/ s1 (if (fx> blen 1) blen 1)) (if (fx> blen 1) blen 1)))))
+               (values (sub base-ogg 0 cut) s1)))
+            ((fx= kind 1)
+             (let* ((pos (fx- s1 (fx* (fx/ s1 blen) blen)))
+                    (b (fxxor (byte base-ogg pos) (fxor 1 (fxand (fxshr s1 8) 255)))))
+               (values (cat (sub base-ogg 0 pos)
+                            (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b))
+                                 (sub base-ogg (fx+ pos 1) blen))) s1)))
+            ((fx= kind 2) (values (cat base-ogg base-ogg) s1))
+            (t (fuzz-bytes (fxand s1 127) s1 (strbuf-new 128))))
+          (match (ogg/ogg-demux-opus mut)
+            ((res/Err _) (fuzz-ogg-10k (fx+ i 1) n s2 base-ogg (fx+ err-cnt 1) ok-cnt))
+            ((res/Ok _) (fuzz-ogg-10k (fx+ i 1) n s2 base-ogg err-cnt (fx+ ok-cnt 1))))))))
+
+  ;; Execute Suite 4 (20,000-packet Ogg + Opus security fuzzer).
+  (def run-suite-4-fuzz () -> i64 (!io)
+    (match (opus/opus-decoder-new 2)
+      ((res/Err _) 1)
+      ((res/Ok d0)
+       (match (opus/opus-encoder-new 1 (toc/ModeCelt) (toc/BwFb) 64000)
+         ((res/Err _) 1)
+         ((res/Ok e0)
+          (match (opus/opus-encode-ogg e0 (f64-vec-make 960 0.0) 960 77 "Fuzz")
+            ((res/Err _) 1)
+            ((res/Ok base-ogg)
+             (bind (op-ok op-err op-bad) (fuzz-opus-10k 0 10000 314159265 d0 0 0 0)
+               (bind (og-ok og-err) (fuzz-ogg-10k 0 10000 271828182 base-ogg 0 0)
+                 (print (cat "  Suite 4 (20,000-packet Ogg+Opus security fuzzer): opus_ok=" (str op-ok)
+                             " opus_err=" (str op-err) " nonfinite=" (str op-bad)
+                             " ogg_ok=" (str og-ok) " ogg_err=" (str og-err)))
+                 (if (and (fx= op-bad 0) (fx> og-err 9900)) 0 1))))))))))
+)

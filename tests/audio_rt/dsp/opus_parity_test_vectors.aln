@@ -1,0 +1,78 @@
+;;; tests/audio_rt/dsp/opus_parity_test_vectors.aln -- RFC 8251 test vectors decoded and compared with opus_compare.
+
+(module dsp.opus_parity_test_vectors
+  (export run-suite-3-vectors)
+
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.opus :as opus)
+
+  ;; ===========================================================================
+  (def- clamp-s16 ((x f64)) -> i64
+    (let* ((v (f64* x 32768.0))
+           (c (cond ((f64> v 32767.0) 32767.0) ((f64< v -32768.0) -32768.0) (t v)))
+           (r (if (f64< c 0.0) (fx- 0 (f64->int (f64+ 0.5 (f64- 0.0 c)))) (f64->int (f64+ 0.5 c)))))
+      (cond ((fx> r 32767) 32767) ((fx< r -32768) -32768) (t r))))
+
+  ;; Push `n` interleaved float samples as little-endian int16 onto `sb`.
+  (def- push-s16-vec ((v f64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n) sb (push-s16-vec v (fx+ i 1) n (strbuf-push-u16! sb (fxand (clamp-s16 (f64-vec-ref v i)) 65535)))))
+
+  ;; Decode all packets from an RFC 8251 `.bit` vector into `ch`-channel 48 kHz int16 bytes.
+  (def- decode-rfc-vec ((raw str) (pos i64) (n i64) (ch i64) (dec opus/OpusDecoder) (last-fr i64)
+                        (sb !strbuf)) -> str
+    (if (fx> (fx+ pos 8) n)
+      (strbuf-to-str sb)
+      (let* ((plen (bytes-u32be-at raw pos))
+             (pstart (fx+ pos 8))
+             (pend (fx+ pstart plen)))
+        (cond
+          ((fx> pend n) (strbuf-to-str sb))
+          ((fx= plen 0)
+           (match (opus/opus-decode-plc dec last-fr)
+             ((res/Err _) (decode-rfc-vec raw pend n ch dec last-fr sb))
+             ((res/Ok dp)
+              (decode-rfc-vec raw pend n ch (opus/opusdecodedpacket-decoder dp) last-fr
+                              (push-s16-vec (opus/opusdecodedpacket-samples dp) 0 (fx* (opus/opusdecodedpacket-frames dp) ch) sb)))))
+          (t
+           (match (opus/opus-decode-packet dec (sub raw pstart pend))
+             ((res/Err _) (decode-rfc-vec raw pend n ch dec last-fr sb))
+             ((res/Ok dp)
+              (let ((fr (opus/opusdecodedpacket-frames dp)))
+                (decode-rfc-vec raw pend n ch (opus/opusdecodedpacket-decoder dp) fr
+                                (push-s16-vec (opus/opusdecodedpacket-samples dp) 0 (fx* fr ch) sb))))))))))
+
+  ;; Verify one full-length RFC 8251 test vector in `ch` channels (`1` = `m.dec`, `2` = `.dec`) with `opus_compare`.
+  (def- check-rfc-vec-ch ((vec-dir str) (cmp-bin str) (work str) (id str) (ch i64)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((suf (if (fx= ch 1) "m" ""))
+           (bit-p (sh/path-join vec-dir (cat "testvector" id ".bit")))
+           (dec-p (sh/path-join vec-dir (cat "testvector" id suf ".dec")))
+           (out-p (sh/path-join work (cat "tv_" id suf ".s16")))
+           (raw (read-file bit-p)))
+      (match (opus/opus-decoder-new ch)
+        ((res/Err _) 1)
+        ((res/Ok d0)
+         (let* ((pcm (decode-rfc-vec raw 0 (len raw) ch d0 960 (strbuf-new 65536)))
+                (cmd (if (fx= ch 2) (list cmp-bin "-s" "-r" "48000" dec-p out-p) (list cmp-bin "-r" "48000" dec-p out-p))))
+           (write-file out-p pcm)
+           (let ((r (sh/exec-cmd cmd "")))
+             (print (cat "  RFC 8251 testvector" id suf " rc=" (str (at r 0)) ": " (s/trim (at r 2))))
+             (if (fx= (at r 0) 0) 0 1)))))))
+
+  ;; Verify one full-length RFC 8251 test vector in both stereo and mono output modes.
+  (def- check-rfc-vec ((vec-dir str) (cmp-bin str) (work str) (id str)) -> i64 (!io !fs !fs-ro !exec)
+    (fx+ (check-rfc-vec-ch vec-dir cmp-bin work id 2) (check-rfc-vec-ch vec-dir cmp-bin work id 1)))
+
+  ;; Execute Suite 3 across all 12 official RFC 8251 vectors.
+  (def run-suite-3-vectors ((opus-build str) (vec-dir str) (work str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cmp-bin (sh/path-join opus-build "opus_compare")))
+      (if (or (not (sh/file-p cmp-bin)) (not (sh/file-p (sh/path-join vec-dir "testvector01.bit"))))
+        (progn (print "[SKIP] Suite 3 RFC 8251 vectors: opus_newvectors or opus_compare not found") 0)
+        (run-vec-list vec-dir cmp-bin work (list "01" "02" "03" "04" "05" "06" "07" "08" "09" "10" "11" "12") 0))))
+
+  ;; Loop over RFC vector IDs.
+  (def- run-vec-list ((vec-dir str) (cmp-bin str) (work str) (ids (list str)) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null ids) fails
+      (run-vec-list vec-dir cmp-bin work (cdr ids) (fx+ fails (check-rfc-vec vec-dir cmp-bin work (car ids))))))
+)
