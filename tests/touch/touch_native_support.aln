@@ -55,7 +55,7 @@
 
   ;; Run a binary under Valgrind, or report the optional host tool explicitly.
   (def valgrind ((label str) (argv (list str))) -> i64 (!io !exec !fs-ro)
-    (if-some (vg (sh/sys-which "valgrind"))
+    (if-some (vg (sh/which "valgrind"))
       (run label
         (append
           (vgs/valgrind-argv vg (sh/dirname (car argv))
@@ -92,22 +92,23 @@
         (progn (print-err (cat "[FAIL] " label ": " out)) 1))))
 
   ;; Discover Clang's freestanding builtin-header directory.
-  (def- clang-resource-include () -> str (!io !exec)
-    (let* ((r (sh/exec-cmd (list "clang" "-print-resource-dir") ""))
+  (def- clang-resource-include ((clang str)) -> str !exec
+    (let* ((r (sh/exec-cmd (list clang "-print-resource-dir") ""))
            (raw (s/trim (at r 1))))
       (if (= (at r 0) 0) (cat raw "/include") "/usr/include")))
 
   ;; Compile every source to a separate freestanding object for one mobile target.
   (def cross-loop ((label str) (target str) (define str) (pic bool)
                     (sources (list str)) (dir str) (index i64) (fails i64))
-    -> i64 (!io !exec)
+    -> i64 (!io !exec !fs-ro)
     (if (null sources)
       fails
       (let* ((src (car sources))
              (obj (cat dir "/obj-" (str index) ".o"))
+             (clang (or (find-clang) "clang"))
              (flags (append
-                      (list "clang" (cat "--target=" target) "-ffreestanding"
-                            "-nostdinc" "-isystem" (clang-resource-include)
+                      (list clang (cat "--target=" target) "-ffreestanding"
+                            "-nostdinc" "-isystem" (clang-resource-include clang)
                             "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                             define "-Iext/touch/core" "-Iext/touch/ios" "-Iext/touch/android")
                       (append (if pic (list "-fPIC") nil)
@@ -119,7 +120,7 @@
   ;; Return the clang binary path from PATH or nil. Used as a preflight probe
   ;; so every clang-dependent gate transparently prints [SKIP] on hosts where
   ;; no C compiler is installed instead of appearing as a compilation failure.
-  (def find-clang () -> (? str) (!exec !fs-ro) (sh/sys-which "clang"))
+  (def find-clang () -> (? str) (!exec !fs-ro) (sh/which "clang"))
 
   ;; Keep the sanitizer preflight and the real build on the same instrumentation.
   (def- asan-flags () -> (list str)
@@ -254,20 +255,9 @@
                   "--file" "ext/touch/core/am_native_service.als" "--out-obj" o))
           o))))
 
-  ;; Compile the mock UIKit leaf once per scratch dir. It stays out of the app leaves, so no app link gets it.
-  (def- mock-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
-    (let ((o (cat dir "/am_mock_leaf_s.o")))
-      (if (sh/file-p o) o
-        (progn
-          (run "Compile mock UIKit Typed Alien-S leaf"
-            (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
-                  "--file" "ext/touch/ios/am_mock_leaf_s.aln" "--out-obj" o))
-          o))))
-
-  ;; Return iOS reconciler + mock runtime + Typed Alien-S leaf objects for host C11 links.
+  ;; Return iOS reconciler + Typed Alien-S leaves for host C11 links. The Alien test programs bring the mock UIKit.
   (def ios-adapter ((dir str)) -> (list str) (!io !exec !fs-ro)
-    (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c" (ios-leaf-obj dir)
-          (mock-leaf-obj dir) (nsv-leaf-obj dir)))
+    (list "ext/touch/ios/am_ios_reconciler.c" (ios-leaf-obj dir) (nsv-leaf-obj dir)))
 
   ;; Resolve `path` through `readlink -f`; fall back to the input when readlink
   ;; is unavailable or fails. Ensures parent-dir($JAVA_HOME derivation) lands
@@ -316,8 +306,6 @@
           (list "ext/touch/core/am_runtime.c")
           (list "ext/touch/core/am_vm.c")
           (list "ext/touch/ios/am_ios_reconciler.c")
-          (list "ext/touch/ios/AMUIKitMockRuntime.c")
-          ;; Catch stack-resident mock view tables even without sanitizer runtimes.
           (list "tests/touch/touch_test_abi.c" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_IOS"
                 "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_POSIX")
           (list "bench/touch/am_napi_addon.c")

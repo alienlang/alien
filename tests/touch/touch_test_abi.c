@@ -77,7 +77,6 @@ typedef void (*AmTFn)(void);
 #endif
 #ifdef AM_TEST_WITH_IOS
 #include "am_ios_reconciler.h"
-#include "AMUIKitMockRuntime.h"
 #include "am_ios_leaf_s.h"
 #endif
 
@@ -211,35 +210,26 @@ M(AmDevTape, ev_off[0], 196632, u32) M(AmDevTape, ev_len[0], 196888, u32) M(AmDe
 C(sizeof(((AmDevTape *)0)->ckpt_amst), 65536) C(sizeof(((AmDevTape *)0)->ev_buf), 65536)
 #endif
 #ifdef AM_TEST_WITH_IOS
-#define MOCK(m, o, ...) M(AmMockUIKit, m, o, __VA_ARGS__)
-#define VIEW(m, o, ...) M(AmMockView, m, o, __VA_ARGS__)
-S(AmMockUIKit, 1911104) S(AmMockView, 3696) S(AmIosPresentation, 32) S(AmNativeServiceArgs, 10016) S(AMUIKitOps, 136)
-MOCK(views[0], 0, AmMockView) MOCK(next_slot, 1902596, u32) MOCK(live_count, 1902600, u32) MOCK(root_id, 1902604, u32)
-MOCK(mutation_calls, 1902608, u32) MOCK(reset_calls, 1902612, u32) MOCK(measure_calls, 1902616, u32)
-MOCK(last_insert_order, 1902620, u32) MOCK(last_frame_order, 1902624, u32) MOCK(present_order, 1902628, u32)
-MOCK(presentation[0].screen_id, 1902632, u32) MOCK(presentation[0].root_node_id, 1902636, u32)
-MOCK(presentation[0].pres_kind, 1902640, u8) MOCK(presentation[0].title_utf8, 1902648, const u8 *)
-MOCK(presentation[0].title_len, 1902656, u16) MOCK(presentation_depth, 1911080, u8) MOCK(fail_on_mutation_n, 1911084, u32)
-M(AmMockUIKit, destroy_host_on_next_set_frame, 1911088, bool) MOCK(host_for_reentrant_destroy, 1911096, AmIosHost *)
-M(AmMockView, alive, 0, bool) VIEW(node_id, 4, u32) VIEW(kind, 8, AmViewKind) VIEW(parent_id, 12, u32) VIEW(children[0], 16, u32)
-VIEW(child_count, 1040, u32) VIEW(x_q4, 1044, i32) VIEW(y_q4, 1048, i32) VIEW(w_q4, 1052, i32) VIEW(h_q4, 1056, i32)
-VIEW(props[0], 1060, i32) VIEW(bg_rgba, 1192, i32) VIEW(fg_rgba, 1196, i32) VIEW(font_size_q4, 1200, i32)
-VIEW(enabled, 1204, i32) VIEW(text[0], 1208, u8) VIEW(placeholder[0], 2232, u8)
-VIEW(text_len, 3256, u16) VIEW(placeholder_len, 3258, u16) VIEW(native_kind[0], 3260, u8) VIEW(native_kind_len, 3326, u16)
-VIEW(native_config[0], 3328, u8) VIEW(native_config_len, 3456, u16) VIEW(handlers[0], 3460, u32) VIEW(handler_epoch[0], 3536, u32)
-VIEW(tap_handler_id, 3612, u32) VIEW(tap_view_epoch, 3616, u32) VIEW(list_id, 3620, u32) VIEW(total, 3624, u32)
-VIEW(first, 3628, u32) VIEW(end, 3632, u32) VIEW(scroll_gen, 3636, u32) VIEW(jump_seq, 3640, u32) VIEW(bind_incarnation, 3648, u64)
-VIEW(item_h_q4, 3656, i32) VIEW(content_h_q4, 3664, i64) VIEW(logical_base_y_q4, 3672, i64)
-VIEW(window_origin_y_q4, 3680, i64) VIEW(scroll_y_q4, 3688, i64) M(AmNativeServiceArgs, has_title, 0, bool)
-M(AmNativeServiceArgs, has_text, 1, bool) M(AmNativeServiceArgs, has_url, 2, bool) M(AmNativeServiceArgs, text[0], 136, u8)
-M(AmNativeServiceArgs, text_len, 7944, size_t) M(AMUIKitOps, reset_all, 0, i32 (*)(void *))
-M(AMUIKitOps, create_view, 8, i32 (*)(void *, u32, AmViewKind))
-M(AMUIKitOps, set_frame, 56, i32 (*)(void *, u32, i32, i32, i32, i32))
-M(AMUIKitOps, set_prop_i32, 64, i32 (*)(void *, u32, u16, i32))
-M(AMUIKitOps, set_prop_str, 72, i32 (*)(void *, u32, u16, const u8 *, u16))
-M(AMUIKitOps, unset_prop, 80, i32 (*)(void *, u32, u16))
+S(AmIosPresentation, 32) M(AmIosPresentation, screen_id, 0, u32) M(AmIosPresentation, root_node_id, 4, u32)
+M(AmIosPresentation, pres_kind, 8, u8) M(AmIosPresentation, title_utf8, 16, const u8 *) M(AmIosPresentation, title_len, 24, u16)
+S(AmIosListWindow, 72) M(AmIosListWindow, list_id, 0, u32) M(AmIosListWindow, total_items, 4, u32)
+M(AmIosListWindow, first_idx, 8, u32) M(AmIosListWindow, end_idx, 12, u32) M(AmIosListWindow, item_h_q4, 16, i32)
+M(AmIosListWindow, content_h_q4, 24, i64) M(AmIosListWindow, logical_base_y_q4, 32, i64)
+M(AmIosListWindow, window_origin_y_q4, 40, i64) M(AmIosListWindow, restore_scroll_y_q4, 48, i64)
+M(AmIosListWindow, scroll_gen, 56, u32) M(AmIosListWindow, jump_seq, 60, u32) M(AmIosListWindow, bind_incarnation, 64, u64)
+S(AmNativeServiceArgs, 10016) M(AmNativeServiceArgs, has_title, 0, bool) M(AmNativeServiceArgs, has_text, 1, bool)
+M(AmNativeServiceArgs, has_url, 2, bool) M(AmNativeServiceArgs, text[0], 136, u8) M(AmNativeServiceArgs, text_len, 7944, size_t)
+S(AMUIKitOps, 136) M(AMUIKitOps, reset_all, 0, i32 (*)(void *)) M(AMUIKitOps, create_view, 8, i32 (*)(void *, u32, AmViewKind))
+M(AMUIKitOps, destroy_view, 16, i32 (*)(void *, u32)) M(AMUIKitOps, set_root, 24, i32 (*)(void *, u32))
+M(AMUIKitOps, insert_child, 32, i32 (*)(void *, u32, u32, u32)) M(AMUIKitOps, remove_child, 40, i32 (*)(void *, u32, u32))
+M(AMUIKitOps, move_child, 48, i32 (*)(void *, u32, u32, u32)) M(AMUIKitOps, set_frame, 56, i32 (*)(void *, u32, i32, i32, i32, i32))
+M(AMUIKitOps, set_prop_i32, 64, i32 (*)(void *, u32, u16, i32)) M(AMUIKitOps, set_prop_str, 72, i32 (*)(void *, u32, u16, const u8 *, u16))
+M(AMUIKitOps, unset_prop, 80, i32 (*)(void *, u32, u16)) M(AMUIKitOps, bind_tap, 88, i32 (*)(void *, u32, u32, u32))
 M(AMUIKitOps, measure_text, 96, i32 (*)(void *, u16, u16, i32, i32, u16, const u8 *, u16, i32 *, i32 *))
-C(AM_IOS_MAX_PRESENT_DEPTH, 8) C(AM_MOCK_MAX_VIEWS, 512) C(AM_MOCK_MAX_CHILDREN, 256)
+M(AMUIKitOps, bind_event, 104, i32 (*)(void *, u32, u8, u32, u32, u64, u32, u32))
+M(AMUIKitOps, present_stack, 112, i32 (*)(void *, const AmIosPresentation *, u8, u32))
+M(AMUIKitOps, list_window, 120, i32 (*)(void *, u32, const AmIosListWindow *))
+M(AMUIKitOps, scroll_to, 128, i32 (*)(void *, u32, i64, u32, u64, bool)) C(AM_IOS_MAX_PRESENT_DEPTH, 8)
 FN(am_ios_host_create, AmIosHost *, u32, const AMUIKitOps *, void *)
 FN(am_ios_host_create_with_config, AmIosHost *, u32, const AMUIKitOps *, void *, const AmSlabConfig *)
 FN(am_ios_host_create_with_config_profile, AmIosHost *, u32, u32, const AMUIKitOps *, void *, const AmSlabConfig *)
@@ -355,10 +345,6 @@ const AmAotVTable *am_t_oracle_vtable(void) { return NULL; }
 #endif
 
 #ifdef AM_TEST_WITH_IOS
-void am_t_mock_ops(AMUIKitOps *out) { *out = am_mock_uikit_ops(); }
-AmIosHost *am_t_ios_host_create(uint32_t mask, AmMockUIKit *m) {
-    AMUIKitOps ops = am_mock_uikit_ops(); return am_ios_host_create(mask, &ops, m);
-}
 #ifdef AM_TEST_WITH_PTHREAD
 typedef struct { AmIosHost *host; int32_t rc; } AmTTap;
 static void *am_t_tap_entry(void *arg) {

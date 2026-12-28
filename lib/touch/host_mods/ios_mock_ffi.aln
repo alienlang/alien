@@ -1,0 +1,201 @@
+;;; lib/touch/host_mods/ios_mock_ffi.aln -- Serves touch.ios_mock to the C iOS reconciler (am_ios_reconciler.c).
+;;;
+;;; mock-ops! fills an AMUIKitOps with callbacks that run the pure mock. The context pointer that C passes back is a
+;;; handle of the current MockRuntime, which this thread keeps until mock-close. An Alien program imports this module;
+;;; a C program links ext/touch/ios/ios_mock_lib.aln.
+;;;
+;;; A callback takes the runtime out of its handle and puts the next one back. It catches its own traps, because the
+;;; callback trampoline would otherwise return 0, which C reads as AM_OK. A trapped callback poisons the handle and
+;;; returns AM-ERR-INVALID on that same call, so no patch can commit on top of a host that missed a call.
+
+(module touch.ios_mock_ffi
+  (import touch.ios_mock :as mk)
+  (import touch.proto_ids :as p)
+  (export mock-open mock-close mock-close-poisoned! mock-state mock-set-state! mock-ops!)
+
+  (extern-c c-host-destroy "am_ios_host_destroy" ((host c-ptr)) -> void)
+
+  ;; The context of a new empty mock, for the ops_ctx argument of am_ios_host_create.
+  (def mock-open () -> int !ffi
+    (let ((ctx (ffi-handle-new (mk/mock-new)))) (if (= ctx 0) (error "touch.ios_mock_ffi: too many open mocks") ctx)))
+
+  ;; True when an earlier callback trapped on this mock.
+  (def- poisoned? ((ctx int)) -> bool !ffi (= (ffi-handle-valid-p ctx) -1))
+
+  ;; Drop a healthy mock; returns 1, or 0 when there is no such mock. Its iOS host must be gone, since a later callback
+  ;; would be refused. A poisoned mock is an error here, because quietly closing one would hide the call it missed.
+  (def mock-close ((ctx int)) -> i64 !ffi
+    (if (poisoned? ctx)
+      (error "touch.ios_mock_ffi: closing a mock whose callback failed")
+      (ffi-handle-free ctx)))
+
+  ;; Drop a mock that a test poisoned on purpose. Nothing else should call this.
+  (def mock-close-poisoned! ((ctx int)) -> i64 !ffi (ffi-handle-free ctx))
+
+  ;; The current runtime of a mock, and its replacement, which is how a test plants a failure or starts over.
+  (def mock-state ((ctx int)) -> mk/MockRuntime !ffi
+    (let ((m (ffi-handle-get ctx)))
+      (if (null m) (error "touch.ios_mock_ffi: no such mock, or an earlier callback failed") m)))
+  (def mock-set-state! ((ctx int) (m mk/MockRuntime)) -> i64 !ffi
+    (if (poisoned? ctx)
+      (error "touch.ios_mock_ffi: restarting a mock whose callback failed")
+      (ffi-handle-set ctx m)))
+
+  ;; Take the runtime out of its handle, or nil when there is none.
+  (def- take! ((ctx int)) -> (? mk/MockRuntime) !ffi (ffi-handle-take ctx))
+
+  ;; Commit a step to its handle and return its status.
+  (def- commit! ((ctx int) (s mk/MockStep)) -> i64 !ffi
+    (progn (ffi-handle-put ctx (mk/mockstep-mock s)) (mk/mockstep-status s)))
+
+  ;; Run a callback body, turning a trap into AM-ERR-INVALID on this call. The handle won't take another call either
+  ;; way, since a half-applied host isn't worth keeping.
+  (def- poison! ((ctx int)) -> i64 !ffi (ffi-handle-poison ctx))
+  (defmacro guarded (ctx body)
+    `(let ((r# (xa-try (lambda () -> i64 ,body))))
+       (if (eq (at r# 0) 'ok) (at r# 1) (progn (poison! ,ctx) (p/AM-ERR-INVALID)))))
+
+  ;; Run one host call on the runtime m of a handle, or refuse it when there is none.
+  (defmacro on-mock (ctx m step)
+    `(guarded ,ctx (let ((,m (take! ,ctx)))
+                     (if (null ,m) (p/AM-ERR-INVALID) (commit! ,ctx ,step)))))
+
+  ;; The n bytes at s. C may pass NULL for an empty string, and callers check the rest before they get here.
+  (def- bytes-at ((s int) (n i64)) -> str !ffi (if (= n 0) "" (ffi-read-str s n)))
+
+  ;; The callbacks of AMUIKitOps, in the order of its members. C leaves the upper bits of a uint8_t or uint16_t argument
+  ;; undefined, so these mask them.
+  (def- reset-all ((ctx int)) -> i64 (!ffi !try) (on-mock ctx m (mk/mock-reset m)))
+  (def- create-view ((ctx int) (id i64) (kind i64)) -> i64 (!ffi !try) (on-mock ctx m (mk/mock-create m id kind)))
+  (def- destroy-view ((ctx int) (id i64)) -> i64 (!ffi !try) (on-mock ctx m (mk/mock-destroy m id)))
+  (def- set-root ((ctx int) (id i64)) -> i64 (!ffi !try) (on-mock ctx m (mk/mock-set-root m id)))
+  (def- insert-child ((ctx int) (parent i64) (id i64) (i i64)) -> i64 (!ffi !try)
+    (on-mock ctx m (mk/mock-insert m parent id i)))
+  (def- remove-child ((ctx int) (parent i64) (id i64)) -> i64 (!ffi !try) (on-mock ctx m (mk/mock-remove m parent id)))
+  (def- move-child ((ctx int) (parent i64) (id i64) (to i64)) -> i64 (!ffi !try) (on-mock ctx m (mk/mock-move m parent id to)))
+
+  ;; The host to destroy goes only after the frame is stored and the handle is free again, because destroying a host
+  ;; calls back into the mock.
+  (def- set-frame ((ctx int) (id i64) (x i64) (y i64) (w i64) (h i64)) -> i64 (!ffi !try)
+    (guarded ctx
+      (let* ((rc (on-mock ctx m (mk/mock-set-frame m id (mk/make-mockframe x y w h))))
+             (host (if (= rc (p/AM-OK)) (mk/mock-doomed-host (mock-state ctx)) 0)))
+        (if (= host 0)
+          rc
+          (progn (mock-set-state! ctx (mk/mock-destroy-on-frame (mock-state ctx) 0)) (c-host-destroy host) rc)))))
+
+  (def- set-prop-i32 ((ctx int) (id i64) (prop i64) (x i64)) -> i64 (!ffi !try)
+    (on-mock ctx m (mk/mock-set-i32 m id (fxand prop 65535) x)))
+  (def- set-prop-str ((ctx int) (id i64) (prop i64) (s int) (n i64)) -> i64 (!ffi !try)
+    (let ((prop (fxand prop 65535)) (n (fxand n 65535)))
+      (on-mock ctx m
+        (if-some (hit (mk/mock-take-planted m))
+          hit
+          ;; A missing view and a string the host drops are decided without reading s, so a null or stale pointer
+          ;; can't trap a call whose answer doesn't depend on its bytes. Kept strings read at most cap bytes.
+          (let ((cap (mk/mock-string-cap prop)))
+            (cond
+              ((or (null (mk/mock-find m id)) (= cap 0)) (mk/mock-set-str m id prop ""))
+              ((and (= s 0) (> n 0)) (mk/mock-reject-mutation m))
+              (t (let ((z (if (< n cap) n cap))) (mk/mock-set-str m id prop (bytes-at s z))))))))))
+  (def- unset-prop ((ctx int) (id i64) (prop i64)) -> i64 (!ffi !try) (on-mock ctx m (mk/mock-unset m id (fxand prop 65535))))
+  (def- bind-tap ((ctx int) (id i64) (handler i64) (epoch i64)) -> i64 (!ffi !try)
+    (on-mock ctx m (mk/mock-bind m id (p/AM-EV-TAP) (mk/make-mockbind handler epoch) (mk/make-mockorigin 0 0 0))))
+
+  ;; Counted as a measurement, not a mutation, so it goes around on-mock.
+  (def- measure-text ((ctx int) (font i64) (weight i64) (size i64) (max-w i64) (max-lines i64) (s int) (n i64)
+                      (out-w int) (out-h int)) -> i64 (!ffi !try)
+    (guarded ctx
+      (let ((m (take! ctx)) (n (fxand n 65535)))
+        (cond
+          ((null m) (p/AM-ERR-INVALID))
+          ((or (and (= s 0) (> n 0)) (= out-w 0) (= out-h 0))
+           (progn (ffi-handle-put ctx m) (p/AM-ERR-INVALID)))
+          (t
+           (let ((r (mk/mock-measure m size max-w (fxand max-lines 65535) (bytes-at s n))))
+             (ffi-write-i32 out-w 0 (mk/mocksize-w (car r)))
+             (ffi-write-i32 out-h 0 (mk/mocksize-h (car r)))
+             (ffi-handle-put ctx (cdr r))
+             (p/AM-OK)))))))
+
+  (def- bind-event ((ctx int) (id i64) (ev i64) (handler i64) (epoch i64) (incarnation int) (gen i64) (jump i64))
+    -> i64 (!ffi !try)
+    (on-mock ctx m
+      (mk/mock-bind m id (fxand ev 255) (mk/make-mockbind handler epoch) (mk/make-mockorigin incarnation gen jump))))
+
+  ;; True when every screen root in AmIosPresentation array e[i..n) is live in m. Checks roots before reading titles.
+  (def- roots-live-at? ((m mk/MockRuntime) (e int) (i i64) (n i64)) -> bool !ffi
+    (if (>= i n)
+      t
+      (and (not (null (mk/mock-find m (ffi-read-u32 (ffi-ptr-add e (* i 32)) 4))))
+           (roots-live-at? m e (+ i 1) n))))
+
+  ;; The screens at AmIosPresentation array e, from i on, or nil when a title is missing its bytes. C lends the array
+  ;; and its titles for this call only, and the caller has already bounded n and verified every root.
+  (def- screens-at ((e int) (i i64) (n i64)) -> (? (list mk/MockPresentation)) !ffi
+    (if (>= i n)
+      nil
+      (let* ((at (ffi-ptr-add e (* i 32))) (title (ffi-read-ptr at 16)) (len (ffi-read-u16 at 24))
+             (z (if (< len (mk/MOCK-MAX-TEXT)) len (mk/MOCK-MAX-TEXT))))
+        (if (and (= title 0) (> z 0))
+          nil
+          (let ((rest (screens-at e (+ i 1) n)))
+            (if (and (< (+ i 1) n) (null rest))
+              nil
+              (cons (mk/make-mockpresentation (ffi-read-u32 at 0) (ffi-read-u32 at 4) (ffi-read-u8 at 8)
+                                              (bytes-at title z))
+                    rest)))))))
+  ;; Planted failures decide first, then depth and root liveness, without touching e or any title prematurely. Each
+  ;; refusal still counts as a mutation.
+  (def- present-stack ((ctx int) (e int) (depth i64) (epoch i64)) -> i64 (!ffi !try)
+    (let ((d (fxand depth 255)))
+      (on-mock ctx m
+        (if-some (hit (mk/mock-take-planted m))
+          hit
+          (if (or (> d (p/AM-MAX-PRESENT-DEPTH)) (and (= e 0) (> d 0)) (not (roots-live-at? m e 0 d)))
+            (mk/mock-reject-mutation m)
+            (let ((screens (screens-at e 0 d)))
+              (if (and (> d 0) (null screens)) (mk/mock-reject-mutation m) (mk/mock-present m screens))))))))
+
+  ;; w is an AmIosListWindow. Planted failures, missing views, non-list kinds and NULL decide before reading w.
+  (def- list-window ((ctx int) (id i64) (w int)) -> i64 (!ffi !try)
+    (on-mock ctx m
+      (if-some (hit (mk/mock-take-planted m))
+        hit
+        (let ((v (mk/mock-find m id)))
+          (if (or (null v) (not (= (mk/mockview-kind v) (p/AM-VIEW-LAZY-LIST))) (= w 0))
+            (mk/mock-reject-mutation m)
+            (mk/mock-list-window m id
+              (mk/make-mockwindow (ffi-read-u32 w 0) (ffi-read-u32 w 4) (ffi-read-u32 w 8) (ffi-read-u32 w 12)
+                                  (ffi-read-i32 w 16) (ffi-read-i64 w 24) (ffi-read-i64 w 32) (ffi-read-i64 w 40))
+              (ffi-read-i64 w 48)
+              (mk/make-mockorigin (ffi-read-u64 w 64) (ffi-read-u32 w 56) (ffi-read-u32 w 60))))))))
+  (def- scroll-to ((ctx int) (id i64) (y int) (jump i64) (incarnation int) (restore bool)) -> i64 (!ffi !try)
+    (on-mock ctx m (mk/mock-scroll-to m id y jump incarnation)))
+
+  ;; Fill the AMUIKitOps at ops, whose 17 members are all function pointers.
+  (def mock-ops! ((ops int)) -> i64 !ffi
+    (progn
+      (ffi-write-ptr ops 0 (ffi-callback reset-all ((ctx c-ptr)) -> i32))
+      (ffi-write-ptr ops 8 (ffi-callback create-view ((ctx c-ptr) (id u32) (kind u32)) -> i32))
+      (ffi-write-ptr ops 16 (ffi-callback destroy-view ((ctx c-ptr) (id u32)) -> i32))
+      (ffi-write-ptr ops 24 (ffi-callback set-root ((ctx c-ptr) (id u32)) -> i32))
+      (ffi-write-ptr ops 32 (ffi-callback insert-child ((ctx c-ptr) (parent u32) (id u32) (i u32)) -> i32))
+      (ffi-write-ptr ops 40 (ffi-callback remove-child ((ctx c-ptr) (parent u32) (id u32)) -> i32))
+      (ffi-write-ptr ops 48 (ffi-callback move-child ((ctx c-ptr) (parent u32) (id u32) (to u32)) -> i32))
+      (ffi-write-ptr ops 56 (ffi-callback set-frame ((ctx c-ptr) (id u32) (x i32) (y i32) (w i32) (h i32)) -> i32))
+      (ffi-write-ptr ops 64 (ffi-callback set-prop-i32 ((ctx c-ptr) (id u32) (prop u32) (x i32)) -> i32))
+      (ffi-write-ptr ops 72 (ffi-callback set-prop-str ((ctx c-ptr) (id u32) (prop u32) (s c-ptr) (n u32)) -> i32))
+      (ffi-write-ptr ops 80 (ffi-callback unset-prop ((ctx c-ptr) (id u32) (prop u32)) -> i32))
+      (ffi-write-ptr ops 88 (ffi-callback bind-tap ((ctx c-ptr) (id u32) (handler u32) (epoch u32)) -> i32))
+      (ffi-write-ptr ops 96
+        (ffi-callback measure-text ((ctx c-ptr) (font u32) (weight u32) (size i32) (max-w i32) (max-lines u32)
+                                    (s c-ptr) (n u32) (out-w c-ptr) (out-h c-ptr)) -> i32))
+      (ffi-write-ptr ops 104
+        (ffi-callback bind-event ((ctx c-ptr) (id u32) (ev u32) (handler u32) (epoch u32) (incarnation u64) (gen u32)
+                                  (jump u32)) -> i32))
+      (ffi-write-ptr ops 112 (ffi-callback present-stack ((ctx c-ptr) (e c-ptr) (depth u32) (epoch u32)) -> i32))
+      (ffi-write-ptr ops 120 (ffi-callback list-window ((ctx c-ptr) (id u32) (w c-ptr)) -> i32))
+      (ffi-write-ptr ops 128
+        (ffi-callback scroll-to ((ctx c-ptr) (id u32) (y i64) (jump u32) (incarnation u64) (restore bool)) -> i32))
+      0)))

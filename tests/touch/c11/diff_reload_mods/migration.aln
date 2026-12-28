@@ -6,13 +6,12 @@
   (import diff_reload_common :as dr)
   (import diff_reload_mods :as dm)
   (import diff_reload_mods.support)
+  (import touch_ios_ffi :only (c-mock-new c-mock-free c-mock-get c-ios-create))
   (export test-suite-6)
 
   ;; Dev-only hot-reload, AMDP, AmDevTape, and iOS host FFI declarations this module calls.
   (extern-c c-reload-live "am_app_hot_reload_live"
     ((app c-ptr) (bc c-ptr) (bl u64) (vp c-ptr) (vl u64) (fl u32) (pe c-ptr) (me c-ptr) (rep c-ptr)) -> i32)
-  (extern-c c-mock-init "am_mock_uikit_init" ((m c-ptr)) -> void)
-  (extern-c c-ios-create "am_t_ios_host_create" ((mask u32) (m c-ptr)) -> c-ptr)
   (extern-c c-ios-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
   (extern-c c-ios-load "am_ios_host_load_bytecode" ((h c-ptr) (bc c-ptr) (n u64)) -> i32)
   (extern-c c-ios-vp "am_ios_host_send_viewport"
@@ -188,9 +187,7 @@
   (def- test-suite-6-ios-and-insets ((pe int) (me int) (rep int)) -> i64 (!io !ffi)
     (let* ((bmod (dm/build-theme-mod (dm/desc-theme2) 2 (vec 100 200 0) nil ""))
            (tmod (dm/build-theme-mod (dm/desc-theme3) 3 (vec 1 2 3) nil ""))
-           (mock (fc/c-calloc 1 (c-mock-sizeof)))
-           (_ (fc/require! (not (= mock 0)) "s6 mock"))
-           (_ (c-mock-init mock))
+           (mock (c-mock-new))
            (host (c-ios-create 0 mock)))
       (fc/require! (and (not (= host 0)) (fx= (c-ios-load host (car bmod) (cdr bmod)) 0)
                         (fx= (c-ios-vp host 6240 13440 0 0 16) 0))
@@ -203,7 +200,7 @@
         (fc/check-eq! (fc/rd-u32 rep 4) 2 "s6 ios pres 2")
         (fc/check-eq! (fc/rd-u32 rep 8) 1 "s6 ios defl 1")
         (fc/check-eq! (fc/rd-u32 rep 12) 0 "s6 ios nr"))
-      (c-ios-destroy host) (fc/xfree mock)
+      (c-ios-destroy host) (c-mock-free mock)
       (let ((a5 (fc/c-am-create-cfg-prof 1 0 (fc/c-slab-preset 1))))
         (fc/require! (and (not (= a5 0)) (fx= (fc/c-am-load-bc a5 (car bmod) (cdr bmod)) 0)) "s6 a5")
         (fc/check-eq! (c-reload-live a5 (car bmod) (cdr bmod) 0 0 3 pe me rep) -1 "s6 w3 premount")

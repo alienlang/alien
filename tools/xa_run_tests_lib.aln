@@ -919,6 +919,7 @@
       "tests/touch/c11/ios_smoke_mods/crafted.aln"
       "tests/touch/c11/ios_smoke_mods/indexed.aln"
       "tests/touch/c11/ios_smoke_mods/replay.aln"
+      "tests/touch/c11/ios_smoke_mods/callbacks.aln"
       "tests/touch/c11/ios_smoke_mods/slabs.aln"
       "tests/touch/unit/wave2a_mods/support.aln"
       "tests/touch/unit/wave2a_mods/r15.aln"

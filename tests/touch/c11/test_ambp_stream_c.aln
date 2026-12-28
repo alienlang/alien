@@ -197,6 +197,6 @@
         (ffi-write-ptr vt 48 (ffi-callback aot-view ((ctx c-ptr) (st u64) (out c-ptr)) -> i32))
         (fc/require! (and (fx= (ios/c-ios-reg-aot h vt) 0)
                           (fx= (ios/c-ios-send-vp h 6240 13504 752 544 48) 0)) "aot-only turn")
-        (ios/c-ios-destroy h) (fc/xfree mock) (fc/xfree vt) (fc/xfree desc)
+        (ios/c-ios-destroy h) (ios/c-mock-free mock) (fc/xfree vt) (fc/xfree desc)
         (print "[PASS] C11 am_ambp_stream + AmAmbsHostGate + zero-VM AOT-only iOS reconciler turn")
         0))))

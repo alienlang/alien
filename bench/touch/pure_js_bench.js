@@ -221,7 +221,7 @@ function diffTree(oldNode, newNode, outOps) {
 
 /* W1 matched build: 1 header BUTTON + 5 cards x 10 rows x 9 TEXT cells + 56
  * containers + 1 root VSTACK = 508 nodes (matches w1_flex500.aln and the
- * mock iOS host's AM_MOCK_MAX_VIEWS=512 end-to-end cap). Neon R2 M-1. */
+ * mock iOS host's MOCK-MAX-VIEWS=512 end-to-end cap). Neon R2 M-1. */
 function W1Build(tick) {
     const root = { kind: 'vstack', key: 1, style: defaultStyle, children: [] };
     root.children.push({
@@ -251,7 +251,7 @@ function W1Build(tick) {
 
 /* W2 matched build: 1 header BUTTON + 5 inner VSTACKs x 100 keyed TEXT rows
  * + 1 root VSTACK = 507 nodes (matches w2_diff1k.aln and the mock iOS
- * host's AM_MOCK_MAX_VIEWS=512 end-to-end cap). Neon R2 M-1. */
+ * host's MOCK-MAX-VIEWS=512 end-to-end cap). Neon R2 M-1. */
 function W2Build(tick) {
     const root = { kind: 'vstack', key: 1, style: defaultStyle, children: [] };
     root.children.push({

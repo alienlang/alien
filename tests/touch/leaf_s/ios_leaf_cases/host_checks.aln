@@ -6,7 +6,6 @@
   (import ios_uikit_leaf_s_fixtures_b :as ufxb)
   (import ios_uikit_leaf_s_fixtures_c :as ufxc)
   (import ios_leaf_s_common)
-  (import ios_mock_leaf_common :as mockleaf)
   (import ios_publish.ios_publish_wrapper :as pubwrap)
   (import ios_scalar.host_driver :as drv)
   (import ios_leaf_cases.mutants :only (pending-mutant))
@@ -73,24 +72,25 @@
           -1))
       (progn (print "[SKIP] test_ios_leaf_s (shared .so visibility): readelf not found") 1)))
 
-  ;; Build and run the mock parity program, under ASan/UBSan when `san` is set (plain -O2 otherwise).
+  ;; Build and run the host contract + gesture wire parity program, under ASan/UBSan when `san` is set (plain -O2 otherwise).
   (def- run-mock-check ((cc str) (root str) (wd str) (objs (list str)) (san (list str))) -> i64 (!io !exec)
     (let* ((bin (sh/path-join wd "am_ios_mock_test"))
            (srcs (prefix-paths root (cons "ext/touch/ios/am_ios_reconciler.c" (mock-host-srcs))))
            (cr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DAM_TEST_WITH_IOS"
                                          (cat "-I" (sh/path-join root "ext/touch/core"))
                                          (cat "-I" (sh/path-join root "ext/touch/ios"))
+                                         (cat "-I" wd)
                                          "-ffunction-sections" "-fdata-sections"
                                          (sh/path-join root "tests/touch/touch_test_abi.c"))
                                    san srcs objs (list (dead-strip-flag) "-lpthread" "-lm" "-o" bin)) ""))
            (er (if (= (at cr 0) 0) (sh/exec-cmd (list bin "mock") "") cr)))
       (cond
-        ((not (= (at cr 0) 0)) (progn (print-err (cat "[FAIL] mock parity build:\n" (at cr 2))) -1))
-        ((not (and (= (at er 0) 0) (equal (at er 1) "[OK] test_ios_leaf_s (AMUIKitMockRuntime index + child-array leaf parity)\n")))
-         (progn (print-err (cat "[FAIL] mock parity run:\n" (at er 1) (at er 2))) -1))
+        ((not (= (at cr 0) 0)) (progn (print-err (cat "[FAIL] host contract build:\n" (at cr 2))) -1))
+        ((not (and (= (at er 0) 0) (equal (at er 1) "[OK] test_ios_leaf_s (host contracts, mock child ordering and capacity)\n")))
+         (progn (print-err (cat "[FAIL] host contract run:\n" (at er 1) (at er 2))) -1))
         (t (progn (print (cat (s/trim (at er 1)) (if (null san) " [plain O2]" " [ASan+UBSan]"))) 0)))))
 
-  ;; Freestanding `clang --target=aarch64-linux-gnu` -Werror compile of reconciler + mock, then `ld.lld -r` with
+  ;; Freestanding `clang --target=aarch64-linux-gnu` -Werror compile of the reconciler, then `ld.lld -r` with
   ;; the AArch64 leaf object must leave 0 undefined `am_ios_s_*` symbols; returns 0 ok, 1 skip, -1 fail.
   (def- run-a64-cross-check ((root str) (wd str)) -> i64 (!io !exec !fs-ro)
     (if-some (clang (find-tool "clang"))
@@ -98,32 +98,25 @@
              (base (append (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-std=c11" "-O2"
                                  "-Wall" "-Wextra" "-Werror" "-Wpedantic") inc))
              (ro (sh/path-join wd "am_ios_reconciler_a64.o"))
-             (mo (sh/path-join wd "am_ios_mock_a64.o"))
-             (r1 (sh/exec-cmd (append base (list "-c" (sh/path-join root "ext/touch/ios/am_ios_reconciler.c") "-o" ro))
-                              ""))
-             (r2 (if (fx= (at r1 0) 0)
-                   (sh/exec-cmd (append base (list "-c" (sh/path-join root "ext/touch/ios/AMUIKitMockRuntime.c") "-o" mo))
-                                "")
-                   r1)))
+             (r2 (sh/exec-cmd (append base (list "-c" (sh/path-join root "ext/touch/ios/am_ios_reconciler.c") "-o" ro)) "")))
         (if (not (fx= (at r2 0) 0))
           (progn (print-err (cat "[FAIL] AArch64 freestanding C11 cross-compile:\n" (at r2 2))) -1)
           (let ((lld (find-tool "ld.lld")) (re (find-tool "readelf")))
             (if (or (null lld) (null re))
-              (progn (print "[OK] test_ios_leaf_s (clang aarch64-linux-gnu freestanding -Werror: reconciler + mock)")
+              (progn (print "[OK] test_ios_leaf_s (clang aarch64-linux-gnu freestanding -Werror: reconciler)")
                      (print "[SKIP] test_ios_leaf_s (AArch64 ld.lld -r symbol resolution): ld.lld/readelf not found") 1)
               (let* ((co (sh/path-join wd "am_ios_a64_combined.o"))
-                     (lr (sh/exec-cmd (list lld "-r" ro mo (sh/path-join wd "am_ios_leaf_s_aarch64-linux.o")
-                                                     (mockleaf/mock-leaf-for root wd "aarch64-linux") "-o" co) ""))
+                     (lr (sh/exec-cmd (list lld "-r" ro (sh/path-join wd "am_ios_leaf_s_aarch64-linux.o") "-o" co) ""))
                      (sr (if (fx= (at lr 0) 0) (sh/exec-cmd (list re "-sW" co) "") (list 1 "" (at lr 2))))
                      (syms (at sr 1)))
                 (cond
                   ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] AArch64 ld.lld -r:\n" (at sr 2))) -1))
                   ((not (s/contains syms " am_ios_s_index_get"))
                    (progn (print-err "[FAIL] AArch64 combined object lacks leaves") -1))
-                  ((or (s/contains syms "UND am_ios_s_") (s/contains syms "UND am_mock_s_"))
-                   (progn (print-err (cat "[FAIL] AArch64 unresolved am_ios_s_* / am_mock_s_*:\n" syms)) -1))
+                  ((s/contains syms "UND am_ios_s_")
+                   (progn (print-err (cat "[FAIL] AArch64 unresolved am_ios_s_*:\n" syms)) -1))
                   (t (progn (print (cat "[OK] test_ios_leaf_s (clang aarch64-linux-gnu freestanding -Werror + ld.lld -r:"
-                                        " 0 UND am_ios_s_* / am_mock_s_*)"))
+                                        " 0 UND am_ios_s_*)"))
                             0))))))))
       (progn (print "[SKIP] test_ios_leaf_s (AArch64 C11 cross-compile): clang not found") 1)))
 
@@ -180,7 +173,7 @@
                  (r-oom (if (fx>= r-vg 0) (drv/run-oom-check receipt) -1))
                  (parity (sh/path-join wd "ios_parity.o"))
                  (pc (if (fx>= r-oom 0) (drv/compile-parity root parity) (vec 1 "" "")))
-                 (objs (if (= (at pc 0) 0) (append (list parity obj (mockleaf/mock-leaf-obj root wd))
+                 (objs (if (= (at pc 0) 0) (append (list parity obj (mock-lib-obj root wd))
                                                 (ensure-core-leaves root wd t)) nil))
                  (r-mock (cond ((fx< r-oom 0) -1)
                                ((null objs) (unit-gate "mock and gesture driver build" pc))

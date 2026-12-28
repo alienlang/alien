@@ -1,68 +1,13 @@
-;;; Build the mock UIKit leaf for the leaf suites that link AMUIKitMockRuntime.c. The leaf has its own object,
-;;; which app links never take, so it does not belong in ensure-core-leaves.
-(module ios_mock_leaf_common
+;;; Native-service checks for test_ios_leaf_s.aln: the JSON string scanner in the iOS leaf and the URL and object
+;;; scanners in am_native_service_val.h, each with planted faults that its own case driver must catch.
+(module ios_nsv_leaf_common
   (import sh :as sh)
   (import valgrind_support :as vgs)
   (import str :as s)
   (import ios_leaf_s_common :as common)
-  (export mock-leaf-obj mock-leaf-for leaf-cases-check cases-check)
+  (export cases-check nsv-cases-check)
 
-  ;; Compile ext/touch/ios/am_mock_leaf_s.aln for `tgt` once into `wd`, and return the object path whether or
-  ;; not the compile worked, so the link that needs it reports the failure.
-  (def mock-leaf-for ((root str) (wd str) (tgt str)) -> str (!io !exec !fs-ro)
-    (let ((o (sh/path-join wd (cat "am_mock_leaf_s_" tgt ".o"))))
-      (if (sh/file-p o) nil
-        (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt
-                                    "-O2" "--verify-ir"
-                                    "--file" (sh/path-join root "ext/touch/ios/am_mock_leaf_s.aln")
-                                    "--out-obj" o) "")))
-          (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] mock leaf build:\n" (at r 2))) nil)))
-      o))
-
-  ;; The mock leaf for the host the suite is running on.
-  (def mock-leaf-obj ((root str) (wd str)) -> str (!io !exec !fs-ro)
-    (mock-leaf-for root wd (common/host-target)))
-
-  ;; Faults in the mock leaf: label, the ios_mock_cases.aln check that must fail, old and new source text.
-  (def- mock-mutants () -> (list (vec str))
-    (list
-          (vec "font default" "17" "((= p 3) (return 224))" "((= p 3) (return 225))")
-          (vec "kind cap" "2" "(u>= kind 13) (!= (call-leaf mk-slot" "(u> kind 13) (!= (call-leaf mk-slot")
-          (vec "insert order stamp" "5" "(ptr-put-u32! m 475655 (ptr-load-u32 m 475652))" "(ptr-put-u32! m 475655 0)")
-          (vec "insert linked" "6" "(!= (ptr-load-u32 m (+ b 3)) 0) (>= n 256)" "(= (ptr-load-u32 m (+ b 3)) 999) (>= n 256)")
-          (vec "insert at end" "4" "(>= n 256) (u> at n)" "(>= n 256) (u>= at n)")
-          (vec "children cap" "40" "(>= n 256)" "(> n 256)")
-          (vec "move bound" "7" "(>= i n) (u>= to n)" "(>= i n) (u> to n)")
-          (vec "remove parent" "45" "(!= (ptr-load-u32 m (+ b 3)) p)" "(= (ptr-load-u32 m (+ b 3)) 999)")
-          (vec "destroy root" "9" "(= (ptr-load-u32 m 475651) id)" "(= (ptr-load-u32 m 475651) 999)")
-          (vec "slot reuse" "10" "(if (> (ptr-load-u32 m 475648) 0)" "(if (> (ptr-load-u32 m 475648) 999)")
-          (vec "frame stamp" "11" "(ptr-put-u32! m 475656 (ptr-load-u32 m 475652))" "(ptr-put-u32! m 475656 0)")
-          (vec "i32 profile" "12" "(> p 32)) (return -1))" "(> p 33)) (return -1))")
-          (vec "text cap" "13" "(cap i64 1024)" "(cap i64 1025)")
-          (vec "native kind cap" "14" "(set! cap 64)" "(set! cap 65)")
-          (vec "unset native kind" "16" "((= p 109) (call-leaf mk-len m (+ b 864) 0 0))" "((= p 108) (call-leaf mk-len m (+ b 864) 0 0))")
-          (vec "unset profile" "17" "(> p 109)) (return -1)))" "(> p 110)) (return -1)))")
-          (vec "tap alias" "18" "(ptr-put-u32! m (+ b 903) hd)" "(ptr-put-u32! m (+ b 903) 0)")
-          (vec "scroll provenance" "19" "(ptr-put-u32! m (+ b 909) gen)" "(ptr-put-u32! m (+ b 909) 0)")
-          (vec "native event kind" "20" "(and (= ev 18) (= kind 12))" "(and (= ev 18) (>= kind 0))")
-          (vec "bind range" "21" "(u<= (- ev 2) 4)" "(u<= (- ev 2) 5)")
-          (vec "present depth cap" "22" "(if (u> n 8) (return -1))" "(if (u> n 9) (return -1))")
-          (vec "present root check" "23" "(if (< (call-leaf mk-find m (ptr-load-u32 e (+ (shl i 3) 1))) 0) (return -1))" "(if (< (call-leaf mk-find m (ptr-load-u32 e (+ (shl i 3) 1))) -1) (return -1))")
-          (vec "title cap" "24" "(z i64 (if (< len 1024) len 1024))" "(z i64 (if (< len 1025) len 1025))")
-          (vec "window kind" "26" "(!= (ptr-load-u32 m (+ b 2)) 9) (return -1))" "(= (ptr-load-u32 m (+ b 2)) 99) (return -1))")
-          (vec "scroll clamp" "27" "((> y hi) hi)" "((> y hi) y)")
-          (vec "scroll view content" "28" "(ptr-load-u32 m (+ b 282))" "(ptr-load-u32 m (+ b 281))")
-          (vec "measure wrap" "30" "(/ (+ (- w 1) mw) mw)" "(/ w mw)")
-          (vec "measure lines" "31" "(> lines ml)) (set! lines ml)" "(> lines ml)) (set! lines lines)")
-          (vec "code points" "32" "(!= (bit-and (at s i) 192) 128)" "(!= (bit-and (at s i) 192) 999)")
-          (vec "failure injection" "34" "(= n (ptr-load-u32 m 477771))) -101 0)" "(= n 999999)) -101 0)")
-          (vec "reentrant frame" "36" "4294967040)) (return 1)))" "4294967040)) (return 0)))")
-          (vec "reset live" "38" "(ptr-put-u32! m 475650 0) (ptr-put-u32! m 475651 0)" "(ptr-put-u32! m 475650 1) (ptr-put-u32! m 475651 0)")
-          (vec "view cap" "41" "(= (ptr-load-u32 m 475650) 512)" "(= (ptr-load-u32 m 475650) 513)")
-          (vec "backward shift" "42" "(< (bit-and (- hole h) 1023) (bit-and (- i h) 1023))" "(< (bit-and (- hole h) 1023) 0)")
-          (vec "aliases" "1" "(ptr-put-u32! m (+ b 299) (ptr-load-u32 m (+ b 267)))" "(ptr-put-u32! m (+ b 299) 0)")))
-
-  ;; Faults in the JSON string scanner, in the same form for ios_nsv_cases.aln.
+  ;; Faults in the JSON string scanner, as label, the ios_nsv_cases.aln check that must fail, old and new source text.
   (def- nsv-mutants () -> (list (vec str))
     (list (vec "hex digits" "11" "(u<= q 5)" "(u<= q 6)")
           (vec "escape n" "9" "((= c 110) (set! c 10))" "((= c 110) (set! c 11))")
@@ -229,11 +174,9 @@
           (vec "scale of a failed viewport" "85" "(ptr-put-u32! w 83 (ptr-load-u32 w 84))" "(ptr-put-u32! w 84 0)")
           (vec "viewport insets" "83" "(if (< r 4) 85 91)" "(if (< r 4) 85 90)")))
 
-  ;; Run the mock, native-service, publication and engine corpora against their shipped leaves.
-  (def leaf-cases-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((m (cases-check root wd "ios_mock_cases" (mock-leaf-obj root wd)
-                           "ext/touch/ios/am_mock_leaf_s.aln" (mock-mutants) 300))
-           (n (if (fx< m 0) -1 (native-service-cases root wd)))
+  ;; Run the native-service, publication and engine corpora against their shipped leaves.
+  (def nsv-cases-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((n (native-service-cases root wd))
            (p (if (fx< n 0) -1
                 (cases-check root wd "ios_publish_cases"
                              (sh/path-join wd (cat "am_ios_leaf_s_" (common/host-target) ".o"))
@@ -242,5 +185,5 @@
                 (cases-check root wd "ios_engine_cases"
                              (sh/path-join wd (cat "am_ios_leaf_s_" (common/host-target) ".o"))
                              "lib/touch/am_ios_leaf_s.aln" (engine-mutants) 600))))
-      (if (fx< g 0) -1 (fx+ m (fx+ n (fx+ p g))))))
+      (if (fx< g 0) -1 (fx+ n (fx+ p g)))))
 )

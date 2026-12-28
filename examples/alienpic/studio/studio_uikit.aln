@@ -1,14 +1,15 @@
-;;; examples/alienpic/studio/studio_uikit.aln -- An AlienTouch iOS host over the mock UIKit tree, for studio_ml_host.aln.
+;;; examples/alienpic/studio/studio_uikit.aln -- An AlienTouch iOS host over the mock UIKit, for studio_ml_host.aln.
 ;;;
-;;; The mock's operations are Typed Alien-S leaves (ext/touch/ios/am_mock_leaf_s.aln). This module fills the AMUIKitOps
-;;; callback table that the reconciler calls: each callback narrows the C arguments and calls its leaf. The leaves' own
-;;; status goes back unchanged, so a leaf that asks for the re-entrant host destroy (status 1), which Studio never arms,
-;;; reads as a failed operation.
+;;; The mock itself is touch.ios_mock, and touch.ios_mock_ffi fills the AMUIKitOps callback table that the reconciler
+;;; calls. This module only creates the host over a fresh mock and reads views back as values.
 
 (module studio_uikit
-  (import studio_abi :only (abi-off abi-size))
-  (export mock-create mock-ops uikit-create uikit-destroy uikit-root uikit-find view-child-count view-child view-text
-    view-tap-handler view-tap-epoch)
+  (import studio_abi :only (abi-size))
+  (import touch.ios_mock :as mk)
+  (import touch.ios_mock_ffi :as mf)
+  (import touch.proto_ids :as p)
+  (export mock-create mock-ops mock-state uikit-create uikit-destroy uikit-root uikit-find view-child-count
+    view-child view-text view-tap-handler view-tap-epoch)
 
   (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -18,120 +19,40 @@
     ((profile u32) (policy u32) (ops c-ptr) (ctx c-ptr) (cfg c-ptr)) -> c-ptr)
   (extern-c c-host-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
 
-  (extern-c s-find "am_mock_s_find" ((m c-ptr) (id i64)) -> c-ptr)
-  (extern-c s-reset "am_mock_s_reset" ((m c-ptr)) -> i64)
-  (extern-c s-create "am_mock_s_create" ((m c-ptr) (id i64) (kind i64)) -> i64)
-  (extern-c s-destroy "am_mock_s_destroy" ((m c-ptr) (id i64)) -> i64)
-  (extern-c s-root "am_mock_s_root" ((m c-ptr) (id i64)) -> i64)
-  (extern-c s-insert "am_mock_s_insert" ((m c-ptr) (p i64) (id i64) (at i64)) -> i64)
-  (extern-c s-remove "am_mock_s_remove" ((m c-ptr) (p i64) (id i64)) -> i64)
-  (extern-c s-move "am_mock_s_move" ((m c-ptr) (p i64) (id i64) (to i64)) -> i64)
-  (extern-c s-frame "am_mock_s_frame" ((m c-ptr) (id i64) (x i64) (y i64) (w i64) (h i64)) -> i64)
-  (extern-c s-i32 "am_mock_s_i32" ((m c-ptr) (id i64) (prop i64) (x i64)) -> i64)
-  (extern-c s-str "am_mock_s_str" ((m c-ptr) (id i64) (prop i64) (s c-ptr) (n i64)) -> i64)
-  (extern-c s-unset "am_mock_s_unset" ((m c-ptr) (id i64) (prop i64)) -> i64)
-  (extern-c s-bind "am_mock_s_bind"
-    ((m c-ptr) (id i64) (ev i64) (handler i64) (epoch i64) (inc u64) (gen i64) (jump i64)) -> i64)
-  (extern-c s-present "am_mock_s_present" ((m c-ptr) (entries c-ptr) (n i64)) -> i64)
-  (extern-c s-window "am_mock_s_window" ((m c-ptr) (id i64) (w c-ptr)) -> i64)
-  (extern-c s-scroll "am_mock_s_scroll" ((m c-ptr) (id i64) (y i64) (seq i64) (inc u64)) -> i64)
-  (extern-c s-measure "am_mock_s_measure"
-    ((m c-ptr) (size i64) (max-w i64) (max-lines i64) (s c-ptr) (n i64) (out-w c-ptr) (out-h c-ptr)) -> i64)
-
-  ;; The part of a uint8_t or uint16_t argument that the C ABI defines: a caller may leave anything above it.
-  (def- low-8 ((x i64)) -> i64 (fxand x 255))
-  (def- low-16 ((x i64)) -> i64 (fxand x 65535))
-
-  ;; The AMUIKitOps callbacks, in table order.
-  (def- on-reset ((m int)) -> i64 !ffi (s-reset m))
-  (def- on-create ((m int) (id i64) (kind i64)) -> i64 !ffi (s-create m id kind))
-  (def- on-destroy ((m int) (id i64)) -> i64 !ffi (s-destroy m id))
-  (def- on-root ((m int) (id i64)) -> i64 !ffi (s-root m id))
-  (def- on-insert ((m int) (p i64) (id i64) (at i64)) -> i64 !ffi (s-insert m p id at))
-  (def- on-remove ((m int) (p i64) (id i64)) -> i64 !ffi (s-remove m p id))
-  (def- on-move ((m int) (p i64) (id i64) (to i64)) -> i64 !ffi (s-move m p id to))
-  (def- on-frame ((m int) (id i64) (x i64) (y i64) (w i64) (h i64)) -> i64 !ffi (s-frame m id x y w h))
-  (def- on-i32 ((m int) (id i64) (prop i64) (x i64)) -> i64 !ffi (s-i32 m id (low-16 prop) x))
-  (def- on-str ((m int) (id i64) (prop i64) (s int) (n i64)) -> i64 !ffi (s-str m id (low-16 prop) s (low-16 n)))
-  (def- on-unset ((m int) (id i64) (prop i64)) -> i64 !ffi (s-unset m id (low-16 prop)))
-  (def- on-tap ((m int) (id i64) (handler i64) (epoch i64)) -> i64 !ffi (s-bind m id 2 handler epoch 0 0 0)) ; AM_EV_TAP
-  (def- on-measure ((m int) (font i64) (weight i64) (size i64) (max-w i64) (max-lines i64) (s int) (n i64) (out-w int)
-                    (out-h int)) -> i64 !ffi
-    (s-measure m size max-w (low-16 max-lines) s (low-16 n) out-w out-h))
-  (def- on-bind ((m int) (id i64) (ev i64) (handler i64) (epoch i64) (inc int) (gen i64) (jump i64)) -> i64 !ffi
-    (s-bind m id (low-8 ev) handler epoch inc gen jump))
-  (def- on-present ((m int) (entries int) (n i64) (epoch i64)) -> i64 !ffi (s-present m entries (low-8 n)))
-  (def- on-window ((m int) (id i64) (w int)) -> i64 !ffi (s-window m id w))
-  (def- on-scroll ((m int) (id i64) (y int) (seq i64) (inc int) (restore bool)) -> i64 !ffi (s-scroll m id y seq inc))
-
-  ;; Fill the tree-building half of the AMUIKitOps at ops.
-  (def- fill-tree-ops! ((ops int)) -> i64 !ffi
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "reset_all") (ffi-callback on-reset ((m c-ptr)) -> i32))
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "create_view")
-      (ffi-callback on-create ((m c-ptr) (id u32) (kind u32)) -> i32))
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "destroy_view") (ffi-callback on-destroy ((m c-ptr) (id u32)) -> i32))
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "set_root") (ffi-callback on-root ((m c-ptr) (id u32)) -> i32))
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "insert_child")
-      (ffi-callback on-insert ((m c-ptr) (p u32) (id u32) (at u32)) -> i32))
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "remove_child")
-      (ffi-callback on-remove ((m c-ptr) (p u32) (id u32)) -> i32))
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "move_child")
-      (ffi-callback on-move ((m c-ptr) (p u32) (id u32) (to u32)) -> i32))
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "present_stack")
-      (ffi-callback on-present ((m c-ptr) (entries c-ptr) (n u32) (epoch u32)) -> i32))
-    0)
-
-  ;; Fill the half that sets properties, binds events, measures and scrolls.
-  (def- fill-view-ops! ((ops int)) -> i64 !ffi
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "set_frame")
-      (ffi-callback on-frame ((m c-ptr) (id u32) (x i32) (y i32) (w i32) (h i32)) -> i32))
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "set_prop_i32")
-      (ffi-callback on-i32 ((m c-ptr) (id u32) (prop u32) (x i32)) -> i32))
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "set_prop_str")
-      (ffi-callback on-str ((m c-ptr) (id u32) (prop u32) (s c-ptr) (n u32)) -> i32))
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "unset_prop") (ffi-callback on-unset ((m c-ptr) (id u32) (prop u32)) -> i32))
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "bind_tap")
-      (ffi-callback on-tap ((m c-ptr) (id u32) (handler u32) (epoch u32)) -> i32))
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "measure_text")
-      (ffi-callback on-measure ((m c-ptr) (font u32) (weight u32) (size i32) (max-w i32) (max-lines u32) (s c-ptr) (n u32)
-                                (out-w c-ptr) (out-h c-ptr)) -> i32))
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "bind_event")
-      (ffi-callback on-bind ((m c-ptr) (id u32) (ev u32) (handler u32) (epoch u32) (inc u64) (gen u32) (jump u32)) -> i32))
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "list_window")
-      (ffi-callback on-window ((m c-ptr) (id u32) (w c-ptr)) -> i32))
-    (ffi-write-ptr ops (abi-off "AMUIKitOps" "scroll_to")
-      (ffi-callback on-scroll ((m c-ptr) (id u32) (y i64) (seq u32) (inc u64) (restore bool)) -> i32))
-    0)
-
   ;; Address of a symbol of this executable, which must be linked with -rdynamic, or 0.
   (def- symbol ((name str)) -> int !ffi (let ((self (c-dlopen 0 2))) (if (= self 0) 0 (c-dlsym self name))))
 
-  ;; An empty mock tree, and a filled AMUIKitOps for it, or 0. The caller frees them.
-  (def mock-create () -> int !ffi (c-calloc 1 (abi-size "AmMockUIKit")))
+  ;; An empty mock, its current runtime, and a filled AMUIKitOps for the C reconciler. The caller frees the table and
+  ;; closes the mock, in that order once no host can call back.
+  (def mock-create () -> int !ffi (mf/mock-open))
+  (def mock-state ((m int)) -> mk/MockRuntime !ffi (mf/mock-state m))
   (def mock-ops () -> int !ffi
-    (let ((ops (c-calloc 1 (abi-size "AMUIKitOps")))) (if (= ops 0) nil (progn (fill-tree-ops! ops) (fill-view-ops! ops))) ops))
+    (let ((ops (c-calloc 1 (abi-size "AMUIKitOps")))) (if (= ops 0) nil (mf/mock-ops! ops)) ops))
 
-  ;; An empty mock tree and an iOS host over it, as (mock . host), or (0 . 0) on failure. The host has the full UI profile
+  ;; An empty mock and an iOS host over it, as (mock . host), or (0 . 0) on failure. The host has the full UI profile
   ;; (AM_PROFILE_UI_V1), may call native bridges (AM_CAP_NATIVE), and runs in the smallest slab tier.
   (def uikit-create () -> (pair int int) !ffi
     (let* ((m (mock-create)) (ops (mock-ops)) (slab (symbol "AM_SLAB_WIDGET"))
            (h (if (or (= m 0) (= ops 0) (= slab 0)) 0 (c-host-create 2 32 ops m slab))))
       (c-free ops)
-      (if (= h 0) (progn (c-free m) (cons 0 0)) (cons m h))))
-  (def uikit-destroy ((m int) (h int)) -> i64 !ffi (progn (c-host-destroy h) (c-free m) 0))
+      (if (= h 0) (progn (mf/mock-close m) (cons 0 0)) (cons m h))))
+  (def uikit-destroy ((m int) (h int)) -> i64 !ffi (progn (c-host-destroy h) (mf/mock-close m) 0))
 
-  ;; Node id of the root view, and the view with a node id, or 0.
-  (def uikit-root ((m int)) -> i64 !ffi (ffi-read-u32 m (abi-off "AmMockUIKit" "root_id")))
-  (def uikit-find ((m int) (id i64)) -> int !ffi (s-find m id))
+  ;; Node id of the root view, and the view with a node id, which must be live.
+  (def uikit-root ((m int)) -> i64 !ffi (mk/mockruntime-root (mock-state m)))
+  (def uikit-find ((m int) (id i64)) -> mk/MockView !ffi
+    (if-some (v (mk/mock-find (mock-state m) id))
+      v
+      (error (cat "studio_uikit: no view " (str id)))))
 
   ;; Fields of view v. A child index past the child count is an error.
-  (def view-child-count ((v int)) -> i64 !ffi (ffi-read-u32 v (abi-off "AmMockView" "child_count")))
-  (def view-child ((v int) (i i64)) -> i64 !ffi
+  (def view-child-count ((v mk/MockView)) -> i64 (len (mk/mockview-children v)))
+  (def view-child ((v mk/MockView) (i i64)) -> i64
     (if (and (fx>= i 0) (fx< i (view-child-count v)))
-      (ffi-read-u32 v (fx+ (abi-off "AmMockView" "children") (fx* i 4)))
+      (at (mk/mockview-children v) i)
       (error (cat "studio_uikit: no child " (str i)))))
-  (def view-text ((v int)) -> str !ffi
-    (let ((n (ffi-read-u16 v (abi-off "AmMockView" "text_len"))))
-      (if (fx> n 1024) (error "studio_uikit: text length") (ffi-read-str (ffi-ptr-add v (abi-off "AmMockView" "text")) n))))
-  (def view-tap-handler ((v int)) -> i64 !ffi (ffi-read-u32 v (abi-off "AmMockView" "tap_handler_id")))
-  (def view-tap-epoch ((v int)) -> i64 !ffi (ffi-read-u32 v (abi-off "AmMockView" "tap_view_epoch"))))
+  (def view-text ((v mk/MockView)) -> str (mk/mock-str v (p/AM-PROP-TEXT)))
+  (def view-tap-handler ((v mk/MockView)) -> i64
+    (if-some (b (mk/mock-bound v (p/AM-EV-TAP))) (mk/mockbind-handler b) 0))
+  (def view-tap-epoch ((v mk/MockView)) -> i64
+    (if-some (b (mk/mock-bound v (p/AM-EV-TAP))) (mk/mockbind-epoch b) 0)))

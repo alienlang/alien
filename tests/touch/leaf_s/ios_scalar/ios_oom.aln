@@ -11,7 +11,15 @@
   (extern-c real-calloc "__real_calloc" ((n u64) (size u64)) -> c-ptr)
   (extern-c real-realloc "__real_realloc" ((ptr c-ptr) (size u64)) -> c-ptr)
   (extern-c real-next "__real_am_ambp_next_op_profile" ((profile u32) (buf c-ptr) (n u64) (pos c-ptr) (op c-ptr)) -> i32)
-  (extern-c mock-ops "am_t_mock_ops" ((out c-ptr)) -> void)
+  (extern-c mock-open "am_ios_mock_open" () -> c-ptr)
+  (extern-c mock-ops "am_ios_mock_ops" ((out c-ptr)) -> void)
+  (extern-c mock-restart "am_ios_mock_restart" ((m c-ptr)) -> void)
+  (extern-c mock-close "am_ios_mock_close" ((m c-ptr)) -> void)
+  (extern-c mock-calls "am_ios_mock_calls" ((m c-ptr)) -> i64)
+  (extern-c mock-has-view "am_ios_mock_has_view" ((m c-ptr) (id u32)) -> i32)
+  (extern-c mock-children "am_ios_mock_children" ((m c-ptr) (id u32)) -> i64)
+  (extern-c mock-child "am_ios_mock_child" ((m c-ptr) (id u32) (i u32)) -> i64)
+  (extern-c mock-text-len "am_ios_mock_text_len" ((m c-ptr) (id u32)) -> i64)
   (extern-abi host-create "am_ios_host_create")
 
   ;; Check IDs match the prior native OOM oracle.
@@ -52,9 +60,9 @@
     (p/apply-written h w env (ffi-ptr-add env (abi-size "AmPatchEnvelope"))))
 
   ;; Exercise the decoded-op realloc and pending-scroll realloc independently.
-  (def- resize-cases ((m int) (w int) (env int) (buf int) (s int) (scratch int)) -> i64 (!io !ffi)
-    (ios/c-mock-init m)
-    (let ((h (ios/c-ios-create 0 m)))
+  (def- resize-cases ((m int) (o int) (w int) (env int) (buf int) (s int) (scratch int)) -> i64 (!io !ffi)
+    (mock-restart m)
+    (let ((h (host-create 0 o m)))
       (ck 1 (not (= h 0)))
       (fc/c-am-pw-begin w buf 2048 0) (p/root w) (fc/c-am-pw-frame w 1 0 0 6400 12800)
       (ck 2 (= (apply-patch h w env 1 1) 0))
@@ -89,9 +97,9 @@
       (ios/c-ios-destroy h)))
 
   ;; Seed an identical tree anew for each allocation fail point.
-  (def- seed ((m int) (w int) (buf int) (env int)) -> int (!io !ffi)
-    (ios/c-mock-init m)
-    (let ((h (ios/c-ios-create 0 m)))
+  (def- seed ((m int) (o int) (w int) (buf int) (env int)) -> int (!io !ffi)
+    (mock-restart m)
+    (let ((h (host-create 0 o m)))
       (fc/c-am-pw-begin w buf 8192 0) (p/root w) (p/add w 1 2 1 0) (p/add w 1 3 1 1) (p/add w 2 4 6 0)
       (ck 32 (and (> h 0) (= (apply-patch h w env 1 1) 0))) h))
 
@@ -111,8 +119,8 @@
       (ck (at (vec 36 37 39) k) (= (apply-patch h w env 3 1) (if (= k 1) -24 -1)))))
 
   ;; Fail each allocation in the mixed patch, then retry the exact wire payload.
-  (def- sweep ((m int) (w int) (buf int) (env int) (s int) (txt int) (k i64)) -> i64 (!io !ffi)
-    (let* ((h (seed m w buf env)) (calls (abi-field "AmMockUIKit" "mutation_calls" m)))
+  (def- sweep ((m int) (o int) (w int) (buf int) (env int) (s int) (txt int) (k i64)) -> i64 (!io !ffi)
+    (let* ((h (seed m o w buf env)) (calls (mock-calls m)))
       (fc/c-am-pw-begin w buf 8192 0) (fc/c-am-pw-frame w 2 1 2 3 4)
       (p/for-range i 10 40 (p/add w 3 i 4 (- i 10)))
       (lazy w 0) (p/add w 1 42 1 0) (p/add w 42 43 4 0) (p/cut w 42 43) (p/cut w 1 42)
@@ -121,21 +129,20 @@
       (let* ((res (apply-patch h w env 2 1)) (hit (< (ffi-read-i64 s 0) 0)))
         (ffi-write-i64 s 0 -1)
         (let* ((rc (if hit
-                     (progn (ck 32 (and (= res -7) (= (abi-field "AmMockUIKit" "mutation_calls" m) calls)
+                     (progn (ck 32 (and (= res -7) (= (mock-calls m) calls)
                                         (= (ios/c-ios-live-count h) 4) (= (ios/c-ios-fseq h) 1)))
                             (p/apply-written h w env (ffi-ptr-add env (abi-size "AmPatchEnvelope"))))
-                     (progn (ck 38 (> k 8)) res)))
-               (a (ios/c-mock-find m 1)) (b (ios/c-mock-find m 3)))
-          (ck 33 (and (= rc 0) (= (ios/c-ios-live-count h) 35) (> a 0) (> b 0)
-                      (= (ios/c-mock-view-get a 4) 3) (= (ios/c-mock-view-get b 4) 30)))
-          (ck 34 (and (= (ios/c-mock-view-child a 0) 3) (= (ios/c-mock-view-child a 1) 2)
-                      (= (ios/c-mock-view-child a 2) 41) (= (ios/c-mock-view-child b 29) 39)))
+                     (progn (ck 38 (> k 8)) res))))
+          (ck 33 (and (= rc 0) (= (ios/c-ios-live-count h) 35) (= (mock-has-view m 1) 1) (= (mock-has-view m 3) 1)
+                      (= (mock-children m 1) 3) (= (mock-children m 3) 30)))
+          (ck 34 (and (= (mock-child m 1 0) 3) (= (mock-child m 1 1) 2)
+                      (= (mock-child m 1 2) 41) (= (mock-child m 3 29) 39)))
           (if hit 0 (bad-patches h w buf env txt)) (ios/c-ios-destroy h)
-          (if hit (sweep m w buf env s txt (+ k 1)) 0)))))
+          (if hit (sweep m o w buf env s txt (+ k 1)) 0)))))
 
   ;; Measure bounded decode work for a rejected prefix with frames, a long string, or a long title.
-  (def- lookahead ((m int) (w int) (buf int) (env int) (s int) (txt int)) -> i64 (!io !ffi)
-    (let ((h (seed m w buf env)))
+  (def- lookahead ((m int) (o int) (w int) (buf int) (env int) (s int) (txt int)) -> i64 (!io !ffi)
+    (let ((h (seed m o w buf env)))
       (fc/c-am-pw-begin w buf 8192 0) (fc/c-am-pw-bind w 1 3 5) (fc/c-am-pw-frame w 3 0 0 100 640)
       (p/for-range i 0 150 (fc/c-am-pw-frame w 2 0 i 1 1))
       (ck 40 (= (apply-patch h w env 2 1) 0)) (ffi-memset txt 97 6000)
@@ -147,7 +154,7 @@
         (ffi-write-i64 s 24 0) (ck 41 (and (= (apply-patch h w env 3 1) -1) (<= (ffi-read-i64 s 24) 2100))))
       (fc/c-am-pw-begin w buf 8192 0) (fc/c-am-pw-create w 70 4) (fc/c-am-pw-set-str w 70 100 txt 6000)
       (fc/c-am-pw-insert-child w 1 70 0)
-      (ck 47 (and (= (apply-patch h w env 3 1) 0) (= (ios/c-mock-view-get (ios/c-mock-find m 70) 9) 1024)))
+      (ck 47 (and (= (apply-patch h w env 3 1) 0) (= (mock-text-len m 70) 1024)))
       (fc/c-am-pw-begin w buf 8192 0) (lazy w 1) (fc/c-am-pw-remove-child w 1 3) (fc/c-am-pw-insert-child w 41 3 0)
       (ck 42 (= (apply-patch h w env 4 1) 0))
       (fc/c-am-pw-begin w buf 8192 0) (present w) (ck 43 (= (apply-patch h w env 5 1) 0))
@@ -160,14 +167,14 @@
 
   ;; Reuse scratch storage across the allocation, decode and reentry regressions.
   (def run () -> i64 (!io !ffi)
-    (let ((m (fc/c-calloc 1 (ios/c-mock-sizeof))) (w (fc/xalloc (abi-size "AmPw")))
+    (let ((m (mock-open)) (w (fc/xalloc (abi-size "AmPw")))
           (env (fc/xalloc (+ 1 (abi-size "AmPatchEnvelope")))) (buf (fc/xalloc 8192))
           (s (fc/xalloc 440)) (txt (fc/xalloc 6000)) (o (fc/xalloc (abi-size "AMUIKitOps"))))
-      (ck 1 (> m 0)) (ffi-write-i64 s 0 -1) (ffi-state-set s)
-      (resize-cases m w env buf s txt) (sweep m w buf env s txt 0) (lookahead m w buf env s txt)
+      (ck 1 (> m 0)) (mock-ops o) (ffi-write-i64 s 0 -1) (ffi-state-set s)
+      (resize-cases m o w env buf s txt) (sweep m o w buf env s txt 0) (lookahead m o w buf env s txt)
       (mock-ops o) (ffi-write-ptr o 112 0) ; AMUIKitOps.present_stack
       (let ((h (host-create 0 o m)))
         (ck 45 (> h 0)) (fc/c-am-pw-begin w buf 8192 0) (present w)
         (ck 46 (= (apply-patch h w env 1 1) -100)) (ios/c-ios-destroy h))
-      (reentry/run m) (ffi-state-set 0) (fc/xfree o) (fc/xfree txt) (fc/xfree s) (fc/xfree buf) (fc/xfree env) (fc/xfree w) (fc/xfree m)
+      (reentry/run m) (ffi-state-set 0) (fc/xfree o) (fc/xfree txt) (fc/xfree s) (fc/xfree buf) (fc/xfree env) (fc/xfree w) (mock-close m)
       (print "[OK] test_ios_leaf_s (allocation-failure sweep + re-entrant deep-link drain + rejected live-reload report)") 0)))

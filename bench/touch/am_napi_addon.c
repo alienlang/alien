@@ -26,7 +26,6 @@
 #include "am_napi_minimal.h"
 #include "am_runtime.h"
 #include "am_ios_reconciler.h"
-#include "AMUIKitMockRuntime.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -37,22 +36,24 @@ int64_t napi_argc_msg(uint8_t *out, int64_t cap, const uint8_t *fn, int64_t fn_l
 int64_t napi_buffer_msg(uint8_t *out, int64_t cap, const uint8_t *arg, int64_t arg_len);
 int64_t napi_apply_msg(uint8_t *out, int64_t cap, int64_t rc, int64_t need_reset);
 
+/* The mock UIKit that hosts the patches, from ext/touch/ios/ios_mock_lib.aln. */
+void *am_ios_mock_open(void);
+void am_ios_mock_ops(AMUIKitOps *ops);
+void am_ios_mock_close(void *mock);
+
 /* Wrap a napi call: on any non-ok status throw and return NULL. */
 #define NAPI_CALL(env, expr) do { \
     napi_status _s = (expr); \
     if (_s != napi_ok) { napi_throw_error((env), NULL, #expr); return NULL; } \
 } while (0)
 
-/* Per-app handle: owns the AmApp, the iOS mock host +
- * UIKit mock, and the host-op function table. One persistent AmIosHost +
- * AmMockUIKit are allocated per createJsTreeApp() call (matching bench_engine.aln's
- * end-to-end path) so the shadow tree accumulates committed state across
- * every frame of the run. */
+/* Per-app handle: owns the AmApp and the iOS host with its mock UIKit. Both
+ * persist across the frames of a run (matching bench_engine.aln's end-to-end
+ * path) so the shadow tree accumulates committed state. */
 typedef struct {
     AmApp *app;
-    AmMockUIKit mock;
-    AmIosHost  *host; /* created lazily on the first applyPatch() call. */
-    AMUIKitOps ops;
+    void       *mock; /* both created on the first applyPatch() call. */
+    AmIosHost  *host;
     /* Active JS-VNode tree marshaling state (used only during stepJsTree). */
     const uint8_t *js_tree_buf;
     size_t         js_tree_len;
@@ -64,12 +65,20 @@ typedef struct {
 /* Active HandleData during synchronous stepJsTree -> AmAotVTable callbacks. */
 static HandleData *g_active_js_handle = NULL;
 
+/* Close the host, then the mock UIKit it calls. The next applyPatch() call makes new ones. */
+static void release_host(HandleData *h) {
+    if (h->host != NULL) am_ios_host_destroy(h->host);
+    if (h->mock != NULL) am_ios_mock_close(h->mock);
+    h->host = NULL;
+    h->mock = NULL;
+}
+
 /* Free every resource owned by a HandleData. Safe to call on a partially-
  * initialized handle (NULL fields are skipped). Used both by N-API's
  * finalizer and by the createJsTreeApp error paths. */
 static void handle_destroy(HandleData *h) {
     if (h == NULL) return;
-    if (h->host != NULL) am_ios_host_destroy(h->host);
+    release_host(h);
     if (h->app  != NULL) am_app_destroy(h->app);
     free(h);
 }
@@ -274,7 +283,7 @@ static napi_value fn_commit(napi_env env, napi_callback_info info) {
 }
 
 /* applyPatch(handle, patchBuffer, measureEnvGen) -> int rc. Routes the
- * staged AMBP bytes through the persistent AmIosHost + AmMockUIKit created
+ * staged AMBP bytes through the persistent AmIosHost + mock UIKit created
  * lazily on the first call. Fails loudly (throws) if am_ios_host_apply_patch
  * returns != AM_OK or requests a host reset (Neon review H3). */
 static napi_value fn_apply_patch(napi_env env, napi_callback_info info) {
@@ -297,8 +306,12 @@ static napi_value fn_apply_patch(napi_env env, napi_callback_info info) {
     uint32_t measure_env_gen = 0;
     NAPI_CALL(env, napi_get_value_uint32(env, argv[2], &measure_env_gen));
     if (h->host == NULL) {
-        h->host = am_ios_host_create(0, &h->ops, &h->mock);
+        AMUIKitOps ops;
+        am_ios_mock_ops(&ops);
+        h->mock = am_ios_mock_open();
+        if (h->mock != NULL) h->host = am_ios_host_create(0, &ops, h->mock);
         if (h->host == NULL) {
+            release_host(h);
             napi_throw_error(env, NULL, "am_ios_host_create");
             return NULL;
         }
@@ -319,6 +332,19 @@ static napi_value fn_apply_patch(napi_env env, napi_callback_info info) {
     napi_value out;
     NAPI_CALL(env, napi_create_int64(env, (int64_t)rc, &out));
     return out;
+}
+
+/* releaseHost(handle). A run calls it when it ends, because a thread holds at most 62 mocks and V8 may not finalize
+ * the handles of a synchronous benchmark before it returns. */
+static napi_value fn_release_host(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    NAPI_CALL(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+    if (!check_argc(env, argc, 1, "releaseHost")) return NULL;
+    HandleData *h = unwrap_handle(env, argv[0]);
+    if (h == NULL) { napi_throw_error(env, NULL, "releaseHost: null handle"); return NULL; }
+    release_host(h);
+    return NULL;
 }
 
 static napi_value fn_stats(napi_env env, napi_callback_info info) {
@@ -635,8 +661,6 @@ static napi_value fn_create_js_tree_app(napi_env env, napi_callback_info info) {
 
     HandleData *h = (HandleData *)calloc(1, sizeof(*h));
     if (h == NULL) { napi_throw_error(env, NULL, "OOM"); return NULL; }
-    am_mock_uikit_init(&h->mock);
-    h->ops = am_mock_uikit_ops();
     h->app = am_app_create(policy);
     if (h->app == NULL) { handle_destroy(h); napi_throw_error(env, NULL, "am_app_create failed"); return NULL; }
     ensure_js_vtable_hashes();
@@ -697,6 +721,7 @@ static napi_value do_register(napi_env env, napi_value exports) {
         {"provideMeasuresJs",     NULL, fn_provide_measures_js,  NULL, NULL, NULL, 0, NULL},
         {"commit",                NULL, fn_commit,               NULL, NULL, NULL, 0, NULL},
         {"applyPatch",            NULL, fn_apply_patch,          NULL, NULL, NULL, 0, NULL},
+        {"releaseHost",           NULL, fn_release_host,         NULL, NULL, NULL, 0, NULL},
         {"stats",                 NULL, fn_stats,                NULL, NULL, NULL, 0, NULL},
         {"committedViewEpoch",    NULL, fn_committed_view_epoch, NULL, NULL, NULL, 0, NULL},
         {"committedFrameSeq",     NULL, fn_committed_frame_seq,  NULL, NULL, NULL, 0, NULL},

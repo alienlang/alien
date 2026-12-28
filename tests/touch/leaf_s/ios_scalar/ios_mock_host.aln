@@ -1,13 +1,14 @@
-;;; Drive the native mock vtable and check the reconciler's NULL and owner-thread contracts.
+;;; Check the mock vtable and the reconciler's NULL, empty-input and off-owner contracts.
 (module ios_mock_host
   (import touch_ffi_core :as fc)
   (import touch_ios_ffi :as ios)
-  (import touch_abi :only (abi-size abi-const extern-abi))
+  (import touch.ios_mock :as mk)
+  (import touch.ios_mock_ffi :as mf)
+  (import touch_abi :only (abi-size extern-abi))
   (import ios_patch_fixture :as p)
   (export run)
 
   (extern-c gesture "am_ios_host_send_gesture" ((h c-ptr) (ev u32) (id u32) (hd u32) (ep u32) (a c-ptr) (ts u32)) -> i32)
-  (extern-c mock-ops "am_t_mock_ops" ((o c-ptr)) -> void)
   (extern-c hot-live "am_ios_host_hot_reload_live" ((h c-ptr) (b c-ptr) (n u64) (flags u32) (r c-ptr)) -> i32)
   (extern-c load-bc "am_ios_host_load_bytecode" ((h c-ptr) (b c-ptr) (n u64)) -> i32)
   (extern-abi tape-start "am_ios_host_tape_start")
@@ -74,15 +75,17 @@
           (ck 52 (and (not (= rc 0)) (filled? live 16 0 0) (= (hot-live h b 4 0 0) rc))))
         (ios/c-ios-destroy h))
       (fc/xfree vt) (fc/xfree reset) (fc/xfree n) (fc/xfree y) (fc/xfree x)
-      (fc/xfree w) (fc/xfree mac) (fc/xfree tape) (fc/xfree live) (fc/xfree a) (fc/xfree b)
-      (ios/c-mock-init m)))
+      (fc/xfree w) (fc/xfree mac) (fc/xfree tape) (fc/xfree live) (fc/xfree a) (fc/xfree b) 0))
+
+  ;; Read a child's parent from the live mock state rather than the retired C struct layout.
+  (def- parent-id ((m int) (id i64)) -> i64 !ffi
+    (if-some (v (mk/mock-find (mf/mock-state m) id)) (mk/mockview-parent v) -1))
 
   ;; Traverse both directions of every expected edge.
   (def- kids ((m int) (v int) (xs str) (i i64)) -> bool !ffi
     (or (= i (len xs))
         (let ((id (- (byte xs i) 48)))
-          (and (= (ios/c-mock-view-child v i) id) (= (ios/c-mock-view-get (ios/c-mock-find m id) 3) 1)
-               (kids m v xs (+ i 1))))))
+          (and (= (ios/c-mock-view-child v i) id) (= (parent-id m id) 1) (kids m v xs (+ i 1))))))
 
   ;; Each row is (diagnostic, vtable slot, first arg, second arg, third arg, rc).
   (def- ops ((m int) (o int) (rows (list (vec i64)))) -> i64 (!io !ffi)
@@ -94,7 +97,7 @@
                        (t (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) f m a b (at r 4))))))
         (ck (at r 0) (= rc (at r 5))) (ops m o (cdr rows)))))
 
-  ;; Check the same ordered inserts, moves, removals, invalid operations and slot reuse.
+  ;; Keep the ordered inserts, moves, removals, invalid operations and ID reuse checks.
   (def- edges ((m int) (o int)) -> i64 (!io !ffi)
     (ops m o (list (vec 2 8 1 1 0 0) (vec 2 8 2 4 0 0) (vec 2 8 3 4 0 0) (vec 2 8 4 4 0 0)
                    (vec 3 8 3 4 0 -1) (vec 3 8 0 4 0 -1)
@@ -103,36 +106,36 @@
       (ck 5 (and (= (ios/c-mock-view-get v 4) 3) (kids m v "423" 0)))
       (ops m o (list (vec 6 32 1 4 0 -1) (vec 6 32 9 4 0 -1) (vec 7 8 5 4 0 0)
                      (vec 7 32 1 5 4 -1) (vec 8 32 1 5 4294967295 -1)))
-      (ck 8 (= (ios/c-mock-view-get (ios/c-mock-find m 5) 3) 0))
+      (ck 8 (= (parent-id m 5) 0))
       (ops m o (list (vec 9 48 1 4 2 0))) (ck 9 (and (= (ios/c-mock-view-get v 4) 3) (kids m v "234" 0)))
       (ops m o (list (vec 10 48 1 4 0 0))) (ck 10 (and (= (ios/c-mock-view-get v 4) 3) (kids m v "423" 0)))
       (ops m o (list (vec 11 48 1 2 1 0))) (ck 11 (and (= (ios/c-mock-view-get v 4) 3) (kids m v "423" 0)))
       (ops m o (list (vec 12 48 1 4 3 -1) (vec 12 48 1 5 0 -1) (vec 13 40 1 2 0 0)))
-      (ck 13 (and (= (ios/c-mock-view-get v 4) 2) (kids m v "43" 0) (= (ios/c-mock-view-get (ios/c-mock-find m 2) 3) 0))))
+      (ck 13 (and (= (ios/c-mock-view-get v 4) 2) (kids m v "43" 0) (= (parent-id m 2) 0))))
     (ops m o (list (vec 14 40 1 2 0 -1) (vec 14 40 1 5 0 -1) (vec 15 16 4 0 0 -1) (vec 15 16 2 0 0 0)))
     (ck 15 (= (ios/c-mock-find m 2) 0)) (ops m o (list (vec 16 8 2 4 0 0))) (ck 16 (> (ios/c-mock-find m 2) 0)))
 
-  ;; Fill the index to capacity and exercise backward-shift erase without disturbing attached views.
+  ;; Fill the mock to capacity and erase alternating IDs without disturbing attached views.
   (def- capacity ((m int) (o int)) -> i64 (!io !ffi)
-    (let ((cap (abi-const "AM_MOCK_MAX_CHILDREN")) (v (ios/c-mock-find m 1)))
+    (let ((cap (mk/MOCK-MAX-CHILDREN)) (v (ios/c-mock-find m 1)))
       (p/for-range k 0 (- cap 2) (ops m o (list (vec 17 8 (+ 100 k) 4 0 0) (vec 17 32 1 (+ 100 k) (+ 2 k) 0))))
       (ck 18 (= (ios/c-mock-view-get v 4) cap)) (ops m o (list (vec 18 32 1 5 0 -1)))
       (ck 19 (= (ios/c-mock-view-child v (- cap 1)) (+ 100 (- cap 3))))
-      (let* ((n (abi-const "AM_MOCK_MAX_VIEWS")) (next (+ 5000 (- n (ios/c-mock-get m 4)))))
+      (let ((next (+ 5000 (- (mk/MOCK-MAX-VIEWS) (ios/c-mock-get m 4)))))
         (p/for-range id 5000 next (ops m o (list (vec 20 8 id 4 0 0))))
         (ops m o (list (vec 21 8 next 4 0 -7)))
         (p/for-range id 5000 next (if (= (fxand id 1) 0) (ops m o (list (vec 22 16 id 0 0 0))) 0))
         (p/for-range id 5000 next
           (let ((f (ios/c-mock-find m id)))
             (if (= (fxand id 1) 0) (ck 24 (= f 0)) (ck 23 (= (ios/c-mock-view-get f 1) id))))))
-      (p/for-range k 0 (- cap 2) (ck 25 (= (ios/c-mock-view-get (ios/c-mock-find m (+ 100 k)) 3) 1)))
+      (p/for-range k 0 (- cap 2) (ck 25 (= (parent-id m (+ 100 k)) 1)))
       (ck 26 (and (= (call-c-fn (c-fn (c-ptr) -> i32) (ffi-read-ptr o 0) m) 0)
                   (= (ios/c-mock-find m 1) 0) (= (ios/c-mock-find m 5001) 0) (= (ios/c-mock-get m 4) 0)))
       (ops m o (list (vec 27 8 7 4 0 0))) (ck 27 (= (ios/c-mock-view-get (ios/c-mock-find m 7) 1) 7))))
 
-  ;; The host and mock checks share just the mock allocation, not their state.
+  ;; Run the host and vtable cases with independent mock state.
   (def run () -> i64 (!io !ffi !actors)
-    (let ((m (fc/c-calloc 1 (ios/c-mock-sizeof))) (o (fc/xalloc (abi-size "AMUIKitOps"))))
-      (ck 1 (> m 0)) (ios/c-mock-init m) (host-cases m) (mock-ops o)
-      (edges m o) (capacity m o) (fc/xfree o) (fc/xfree m)
-      (print "[OK] test_ios_leaf_s (AMUIKitMockRuntime index + child-array leaf parity)") 0)))
+    (let ((m (ios/c-mock-new)) (o (fc/xalloc (abi-size "AMUIKitOps"))))
+      (ck 1 (> m 0)) (host-cases m) (ios/c-mock-init m) (mf/mock-ops! o)
+      (edges m o) (capacity m o) (fc/xfree o) (ios/c-mock-free m)
+      (print "[OK] test_ios_leaf_s (host contracts, mock child ordering and capacity)") 0)))

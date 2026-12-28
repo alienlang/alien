@@ -529,6 +529,7 @@ function runOnce(spec, warm, samples, endToEnd) {
         if (turn > warm) frameNs[turn - warm - 1] = Number(tStep + tE2E + tCommit);
     }
     const stats = addon.stats(app);
+    addon.releaseHost(app);
     return { trace, frameNs, stats };
 }
 

@@ -1,13 +1,17 @@
 ;;; tests/touch/c11/touch_ios_ffi.aln -- Shared Pure-Alien FFI bindings for iOS
-;;; reconciler (am_ios_reconciler.c) and AMUIKitMockRuntime.c.
+;;; reconciler (am_ios_reconciler.c) and the mock UIKit under it (touch.ios_mock).
 
 (module touch_ios_ffi
   (import touch_ffi_core :as fc)
-  (import touch_abi :only (abi-off abi-size abi-const abi-field abi-set abi-get call-member extern-abi call-built arg-u32 arg-i32))
+  (import touch_abi :only (abi-off abi-size abi-const abi-field call-member extern-abi call-built arg-u32 arg-i32))
+  (import touch.ios_mock :as mk)
+  (import touch.ios_mock_ffi :as mf)
+  (import touch.proto_ids :as p)
+  (import ios_smoke_mods.ios_mock_refs :as rf)
   (export
     ;; MockUIKit helpers
-    c-mock-sizeof c-mock-init c-mock-find c-mock-get c-mock-set-reentrant c-mock-set-fail-n
-    c-mock-pres-get c-mock-view-at c-mock-view-slot c-mock-view-get c-mock-view-prop
+    c-mock-new c-mock-free c-mock-init c-mock-find c-mock-get c-mock-set-reentrant
+    c-mock-pres-get c-mock-view-get c-mock-view-prop
     c-mock-view-handler c-mock-view-handler-epoch c-mock-view-child c-mock-view-str
     ;; iOS host creation / lifecycle / events / patches / tape
     c-ios-create c-ios-create-cfg c-ios-create-ops c-ios-create-ops-ext
@@ -29,12 +33,8 @@
     ;; Native service JSON / URL validation
     c-https-url-valid c-validate-native-svc-json
     ;; Shared Pure-Alien iOS query helpers
-    ios-make-host ios-apply-pw mock-find-kind mock-find-text mock-find-handler mock-find-native)
-
-  ;; MockUIKit
-  (extern-c r-mock-init "am_mock_uikit_init" ((m c-ptr)) -> void)
-  (extern-c r-mock-find "am_mock_uikit_find" ((m c-ptr) (id u32)) -> c-ptr)
-  (extern-c r-mock-ops "am_t_mock_ops" ((ops c-ptr)) -> void)
+    ios-make-host ios-apply-pw mock-find-kind mock-find-text mock-find-exact-text mock-find-handler
+    mock-find-native)
 
   ;; iOS host API
   (extern-abi r-host-create "am_ios_host_create")
@@ -106,78 +106,98 @@
   (extern-c r-validate-native-svc-json "am_t_validate_native_svc_json"
     ((svc c-ptr) (js c-ptr) (n u64) (out c-ptr)) -> i32)
 
-  ;; Exported thin wrappers
-  (def c-mock-sizeof () -> i64 (abi-size "AmMockUIKit"))
-  (def c-mock-init ((m int)) -> i64 !ffi (progn (r-mock-init m) 0))
-  (def c-mock-find ((m int) (id i64)) -> int !ffi (r-mock-find m id))
+  ;; A mock UIKit, its release, and a fresh start for one that has no host.
+  (def c-mock-new () -> int !ffi (mf/mock-open))
+  (def c-mock-free ((m int)) -> i64 !ffi (mf/mock-close m))
+  (def c-mock-init ((m int)) -> i64 !ffi (mf/mock-set-state! m (mk/mock-new)))
+  (def c-mock-find ((m int) (id i64)) -> int !ffi (rf/view-ref m id))
 
-  ;; Counter number id of an AmMockUIKit, or 0.
+  ;; Counter number id of a mock: mutations, resets, creates, root ID, live views, presented screens or measurements.
   (def c-mock-get ((m int) (id i64)) -> i64 !ffi
-    (abi-get "AmMockUIKit" m id
-      "mutation_calls" "reset_calls" "next_slot" "root_id" "live_count" "presentation_depth" "measure_calls"
-      "fail_on_mutation_n"))
-  (def c-mock-set-reentrant ((m int) (h int) (en i64)) -> i64 !ffi
-    (abi-set "AmMockUIKit" "host_for_reentrant_destroy" m h)
-    (abi-set "AmMockUIKit" "destroy_host_on_next_set_frame" m en)
-    0)
-  (def c-mock-set-fail-n ((m int) (n i64)) -> i64 !ffi (progn (abi-set "AmMockUIKit" "fail_on_mutation_n" m n) 0))
+    (let ((st (rf/stats m)))
+      (cond ((= id 0) (mk/mockstats-mutations st))
+            ((= id 1) (mk/mockstats-resets st))
+            ((= id 2) (mk/mockstats-creates st))
+            ((= id 3) (mk/mockruntime-root (mf/mock-state m)))
+            ((= id 4) (mk/mock-live-count (mf/mock-state m)))
+            ((= id 5) (len (mk/mockruntime-presented (mf/mock-state m))))
+            ((= id 6) (mk/mockstats-measures st))
+            (t (error (cat "c-mock-get: no counter " (str id)))))))
+
+  ;; Destroy host h inside the next frame update.
+  (def c-mock-set-reentrant ((m int) (h int)) -> i64 !ffi
+    (mf/mock-set-state! m (mk/mock-destroy-on-frame (mf/mock-state m) h)))
 
   ;; Screen id, root node, kind or title length of presentation entry i, or 0.
   (def c-mock-pres-get ((m int) (i i64) (id i64)) -> i64 !ffi
-    (if (fx>= (arg-u32 i) (abi-const "AM_IOS_MAX_PRESENT_DEPTH"))
-      0
-      (let ((e (ffi-ptr-add m (fx* i (abi-size "AmIosPresentation")))))
-        (abi-get "AmMockUIKit" e id
-          "presentation[0].screen_id" "presentation[0].root_node_id" "presentation[0].pres_kind" "presentation[0].title_len"))))
-
-  ;; View slot sl of m, or 0. The slot of view v, or -1 if v is not the address of one.
-  (def c-mock-view-at ((m int) (sl i64)) -> int !ffi
-    (if (fx< (arg-u32 sl) (abi-const "AM_MOCK_MAX_VIEWS"))
-      (ffi-ptr-add m (fx+ (abi-off "AmMockUIKit" "views[0]") (fx* sl (abi-size "AmMockView"))))
+    (if-some (e (rf/screen-at m i))
+      (cond ((= id 0) (mk/mockpresentation-screen-id e))
+            ((= id 1) (mk/mockpresentation-root e))
+            ((= id 2) (mk/mockpresentation-kind e))
+            ((= id 3) (len (mk/mockpresentation-title e)))
+            (t (error (cat "c-mock-pres-get: no field " (str id)))))
       0))
-  (def c-mock-view-slot ((m int) (v int)) -> i64
-    (let ((d (- v (+ m (abi-off "AmMockUIKit" "views[0]")))))
-      (if (or (= m 0) (= v 0) (< d 0) (not (fixnump d)))
-        -1
-        (let ((sl (fx/ d (abi-size "AmMockView"))))
-          (if (and (fx< sl (abi-const "AM_MOCK_MAX_VIEWS")) (fx= (fx* sl (abi-size "AmMockView")) d)) sl -1)))))
 
-  ;; Field number id of an AmMockView, or 0. A null view reads as 0 throughout.
+  ;; Field number id of the lazy-list window of a view, or 0 before it has one.
+  (def- window-get ((v mk/MockView) (id i64)) -> int
+    (if-some (w (mk/mockview-window v))
+      (cond ((= id 14) (mk/mockwindow-list-id w))
+            ((= id 15) (mk/mockwindow-total w))
+            ((= id 16) (mk/mockwindow-first w))
+            ((= id 17) (mk/mockwindow-end w))
+            ((= id 23) (mk/mockwindow-base-y w))
+            (t (error (cat "c-mock-view-get: no field " (str id)))))
+      0))
+
+  ;; Field number id of a live view.
+  (def- live-get ((v mk/MockView) (id i64)) -> int
+    (let ((f (mk/mockview-frame v)) (o (mk/mockview-origin v)))
+      (cond ((= id 0) 1)
+            ((= id 1) (mk/mockview-id v))
+            ((= id 2) (mk/mockview-kind v))
+            ((= id 4) (len (mk/mockview-children v)))
+            ((= id 5) (mk/mockframe-x f))
+            ((= id 6) (mk/mockframe-y f))
+            ((= id 7) (mk/mockframe-w f))
+            ((= id 8) (mk/mockframe-h f))
+            ((= id 9) (len (mk/mock-str v (p/AM-PROP-TEXT))))
+            ((= id 10) (len (mk/mock-str v (p/AM-PROP-NATIVE-KIND))))
+            ((= id 11) (len (mk/mock-str v (p/AM-PROP-NATIVE-CONFIG))))
+            ((= id 12) (bound v (p/AM-EV-TAP) mk/mockbind-handler))
+            ((= id 13) (bound v (p/AM-EV-TAP) mk/mockbind-epoch))
+            ((= id 18) (mk/mockorigin-scroll-gen o))
+            ((= id 19) (mk/mockorigin-jump-seq o))
+            ((= id 21) (mk/mockview-scroll-y v))
+            ((= id 24) (mk/mock-prop v (p/AM-PROP-ENABLED)))
+            (t (window-get v id)))))
+
+  ;; Handler or epoch of the bind of ev, or 0.
+  (def- bound ((v mk/MockView) (ev i64) (part (fn (mk/MockBind) i64))) -> i64
+    (if-some (b (mk/mock-bound v ev)) (part b) 0))
+
+  ;; Field number id of a view, or 0. No view reads as 0 throughout.
   (def c-mock-view-get ((v int) (id i64)) -> i64 !ffi
-    (if (= v 0)
-      0
-      (abi-get "AmMockView" v id
-        "alive" "node_id" "kind" "parent_id" "child_count" "x_q4" "y_q4" "w_q4" "h_q4" "text_len" "native_kind_len"
-        "native_config_len" "tap_handler_id" "tap_view_epoch" "list_id" "total" "first" "end" "scroll_gen" "jump_seq"
-        "placeholder_len" "scroll_y_q4" "bind_incarnation" "logical_base_y_q4" "enabled")))
-
-  ;; Element i of the 32-bit array at offset off of view v, or 0 when i is above last.
-  (def- view-elem ((v int) (off i64) (i i64) (last i64)) -> int !ffi
-    (if (or (fx> (arg-u32 i) last) (= v 0)) 0 (ffi-ptr-add v (fx+ off (fx* i 4)))))
-  (def- view-u32 ((v int) (off i64) (i i64) (last i64)) -> i64 !ffi
-    (let ((p (view-elem v off i last))) (if (= p 0) 0 (ffi-read-u32 p 0))))
+    (if-some (w (rf/ref-view v))
+      (let ((x (live-get w id))) (if (fixnump x) x (error "c-mock-view-get: value is too large")))
+      0))
   (def c-mock-view-prop ((v int) (pid i64)) -> i64 !ffi
-    (let ((p (view-elem v (abi-off "AmMockView" "props[0]") pid (abi-const "AM_PROP_FOCUSED")))) (if (= p 0) 0 (ffi-read-i32 p 0))))
+    (if-some (w (rf/ref-view v)) (mk/mock-prop w pid) 0))
   (def c-mock-view-handler ((v int) (ev i64)) -> i64 !ffi
-    (view-u32 v (abi-off "AmMockView" "handlers[0]") ev (abi-const "AM_EV_KIND_MAX_UI")))
+    (if-some (w (rf/ref-view v)) (bound w ev mk/mockbind-handler) 0))
   (def c-mock-view-handler-epoch ((v int) (ev i64)) -> i64 !ffi
-    (view-u32 v (abi-off "AmMockView" "handler_epoch[0]") ev (abi-const "AM_EV_KIND_MAX_UI")))
+    (if-some (w (rf/ref-view v)) (bound w ev mk/mockbind-epoch) 0))
   (def c-mock-view-child ((v int) (idx i64)) -> i64 !ffi
-    (view-u32 v (abi-off "AmMockView" "children[0]") idx (fx- (abi-const "AM_MOCK_MAX_CHILDREN") 1)))
+    (if-some (w (rf/ref-view v)) (vec-get-or (mk/mockview-children w) idx 0) 0))
 
-  ;; Text (0), native kind (1), native config (2) or placeholder bytes of view v, or 0.
-  (def c-mock-view-str ((v int) (w i64)) -> int !ffi
-    (if (= v 0)
-      0
-      (ffi-ptr-add v
-        (cond ((fx= (arg-i32 w) 0) (abi-off "AmMockView" "text[0]"))
-              ((fx= w 1) (abi-off "AmMockView" "native_kind[0]"))
-              ((fx= w 2) (abi-off "AmMockView" "native_config[0]"))
-              (t (abi-off "AmMockView" "placeholder[0]"))))))
+  ;; Text (0), native kind (1) or native config (2) of a view, or "".
+  (def c-mock-view-str ((v int) (w i64)) -> str !ffi
+    (if-some (x (rf/ref-view v))
+      (mk/mock-str x (cond ((= w 0) (p/AM-PROP-TEXT)) ((= w 1) (p/AM-PROP-NATIVE-KIND)) (t (p/AM-PROP-NATIVE-CONFIG))))
+      ""))
 
   ;; A fresh AMUIKitOps of the mock, whose callbacks a caller may replace, and an iOS host made from it: with a profile and
   ;; slab config if cfg is given, which consumes ops.
-  (def- mock-ops () -> int !ffi (let ((o (fc/c-calloc 1 (abi-size "AMUIKitOps")))) (r-mock-ops o) o))
+  (def- mock-ops () -> int !ffi (let ((o (fc/c-calloc 1 (abi-size "AMUIKitOps")))) (mf/mock-ops! o) o))
   (def- host-from ((prof i64) (mask i64) (ctx int) (cfg int) (ops int)) -> int !ffi
     (let ((h (if (= cfg 0) (r-host-create mask ops ctx) (r-host-create-prof prof mask ops ctx cfg))))
       (fc/c-free ops)
@@ -336,11 +356,10 @@
 
   ;; Allocate MockUIKit + create an iOS host with preset id (0=WIDGET, 1=COMPACT, 2=FEED, 3=MAX) -> (host . mock).
   (def ios-make-host ((prof i64) (cap i64) (preset-id i64)) -> (pair int int) (!io !ffi)
-    (let ((m (fc/xalloc (c-mock-sizeof))))
-      (c-mock-init m)
-      (let ((h (c-ios-create-cfg prof cap m (fc/c-slab-preset preset-id))))
-        (fc/require! (not (= h 0)) "ios-make-host")
-        (cons h m))))
+    (let* ((m (c-mock-new))
+           (h (c-ios-create-cfg prof cap m (fc/c-slab-preset preset-id))))
+      (fc/require! (not (= h 0)) "ios-make-host")
+      (cons h m)))
 
   ;; Finish AmPw w and apply its AMBP envelope to iOS host h.
   (def ios-apply-pw ((h int) (w int) (flags i64) (epoch i64) (seq i64)) -> i64 (!io !ffi)
@@ -353,70 +372,28 @@
         (fc/xfree nr) (fc/xfree env)
         rc)))
 
-  ;; Find first alive mock view with kind k -> node_id (0 if absent).
-  (def- find-kind-loop ((m int) (i i64) (n i64) (k i64)) -> i64 !ffi
-    (if (fx>= i n)
-      0
-      (let ((v (c-mock-view-at m i)))
-        (if (and (fx= (c-mock-view-get v 0) 1) (fx= (c-mock-view-get v 2) k))
-          (c-mock-view-get v 1)
-          (find-kind-loop m (fx+ i 1) n k)))))
+  ;; Reference to the first view of mock m for which hit? is true, or 0.
+  (def- first-ref ((m int) (hit? (fn (mk/MockView) bool))) -> int !ffi
+    (if-some (v (mk/mock-first (mf/mock-state m) hit?))
+      (rf/view-ref m (mk/mockview-id v))
+      0))
 
+  ;; Node ID of the first view of kind k, or 0.
   (def mock-find-kind ((m int) (k i64)) -> i64 !ffi
-    (find-kind-loop m 0 (c-mock-get m 2) k))
+    (c-mock-view-get (first-ref m (lambda ((v mk/MockView)) -> bool (= (mk/mockview-kind v) k))) 1))
 
-  ;; Scan native buffer [p, p+plen) for substring [needle, needle+nlen).
-  (def- mem-contains-loop ((p int) (plen i64) (needle int) (nlen i64) (j i64)) -> bool !ffi
-    (cond
-      ((fx> (fx+ j nlen) plen) nil)
-      ((fx= (fc/c-memcmp (fc/ptr-add p j) needle nlen) 0) t)
-      (t (mem-contains-loop p plen needle nlen (fx+ j 1)))))
+  ;; First view whose text contains needle, or equals want.
+  (def mock-find-text ((m int) (needle str)) -> int !ffi
+    (first-ref m (lambda ((v mk/MockView)) -> bool (>= (string-find (mk/mock-str v (p/AM-PROP-TEXT)) needle 0) 0))))
+  (def mock-find-exact-text ((m int) (want str)) -> int !ffi
+    (first-ref m (lambda ((v mk/MockView)) -> bool (equal (mk/mock-str v (p/AM-PROP-TEXT)) want))))
 
-  ;; Find first alive mock view whose text contains needle -> AmMockView* or 0.
-  (def- find-text-loop ((m int) (i i64) (np int) (nl i64)) -> int !ffi
-    (if (fx>= i 512)
-      0
-      (let ((v (c-mock-view-at m i)))
-        (if (and (fx= (c-mock-view-get v 0) 1)
-                 (fx>= (c-mock-view-get v 9) nl)
-                 (mem-contains-loop (c-mock-view-str v 0) (c-mock-view-get v 9) np nl 0))
-          v
-          (find-text-loop m (fx+ i 1) np nl)))))
-
-  (def mock-find-text ((m int) (needle str)) -> int (!io !ffi)
-    (let* ((nl (len needle))
-           (np (fc/alloc-bytes-from-str needle))
-           (r (find-text-loop m 0 np nl)))
-      (fc/xfree np)
-      r))
-
-  ;; Find first alive mock view with handlers[ev] == hid -> AmMockView* or 0.
-  (def- find-handler-loop ((m int) (i i64) (ev i64) (hid i64)) -> int !ffi
-    (if (fx>= i 512)
-      0
-      (let ((v (c-mock-view-at m i)))
-        (if (and (fx= (c-mock-view-get v 0) 1) (fx= (c-mock-view-handler v ev) hid))
-          v
-          (find-handler-loop m (fx+ i 1) ev hid)))))
-
+  ;; First view that binds handler hid to event ev.
   (def mock-find-handler ((m int) (ev i64) (hid i64)) -> int !ffi
-    (find-handler-loop m 0 ev hid))
+    (first-ref m (lambda ((v mk/MockView)) -> bool (= (bound v ev mk/mockbind-handler) hid))))
 
-  ;; Find first alive AM_VIEW_NATIVE mock view with exact native_kind == kind -> AmMockView* or 0.
-  (def- find-native-loop ((m int) (i i64) (kp int) (kl i64)) -> int !ffi
-    (if (fx>= i 512)
-      0
-      (let ((v (c-mock-view-at m i)))
-        (if (and (fx= (c-mock-view-get v 0) 1)
-                 (fx= (c-mock-view-get v 2) 12)
-                 (fx= (c-mock-view-get v 10) kl)
-                 (fx= (fc/c-memcmp (c-mock-view-str v 1) kp kl) 0))
-          v
-          (find-native-loop m (fx+ i 1) kp kl)))))
-
-  (def mock-find-native ((m int) (kind str)) -> int (!io !ffi)
-    (let* ((kl (len kind))
-           (kp (fc/alloc-bytes-from-str kind))
-           (r (find-native-loop m 0 kp kl)))
-      (fc/xfree kp)
-      r)))
+  ;; First native view of exactly that kind.
+  (def mock-find-native ((m int) (kind str)) -> int !ffi
+    (first-ref m
+      (lambda ((v mk/MockView)) -> bool
+        (and (= (mk/mockview-kind v) (p/AM-VIEW-NATIVE)) (equal (mk/mock-str v (p/AM-PROP-NATIVE-KIND)) kind))))))

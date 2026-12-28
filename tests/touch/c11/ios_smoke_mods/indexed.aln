@@ -6,8 +6,6 @@
 
   ;; Direct C-ABI imports used by this module; Alien does not export extern declarations, so each module
   ;; repeats the ones it calls, with the original signatures unchanged.
-  (extern-c c-mock-init "am_mock_uikit_init" ((m c-ptr)) -> void)
-  (extern-c c-mock-find "am_mock_uikit_find" ((m c-ptr) (nid u32)) -> c-ptr)
   (extern-c c-host-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
   (extern-c c-host-live "am_ios_host_live_count" ((h c-ptr)) -> u32)
   (extern-c c-host-fseq "am_ios_host_frame_seq" ((h c-ptr)) -> u32)
@@ -23,22 +21,23 @@
   ;; Compute sparse node ID matching UINT32_MAX - i * 1048573U.
   (def- sparse-id ((i i64)) -> i64 (fx- 4294967295 (fx* i 1048573)))
 
-  ;; Pass 2 set_frame observer verifying reentrant host queries see the committed shadow tree.
+  ;; Pass 2 set_frame observer verifying reentrant host queries see the committed shadow tree. The ffi-state is the
+  ;; number of calls that did, or -1 after one that did not, with the host.
   (def observe-frame-cb ((ctx int) (id i64) (x i64) (y i64) (w i64) (ht i64)) -> i64 (!io !ffi)
-    (let* ((host (c-mock-reent-host ctx))
+    (let* ((seen (ffi-state-get))
+           (host (cdr seen))
            (ok (and (not (= host 0))
                     (fx= (c-host-live host) 49)
                     (fx= (c-host-fseq host) 1)
                     (fx= (c-host-root host) (sparse-id 0))))
-           (prev (ffi-state-get))
-           (cnt (if (fixnump prev) prev 0)))
+           (cnt (car seen)))
       (if (not ok)
         (progn
-          (ffi-state-set -1)
+          (ffi-state-set (cons -1 host))
           (print-err "iOS smoke: Pass 2 sees committed shadow")
           -101)
         (progn
-          (ffi-state-set (if (fx>= cnt 0) (fx+ cnt 1) -1))
+          (ffi-state-set (cons (if (fx>= cnt 0) (fx+ cnt 1) -1) host))
           (c-mock-orig-frame ctx id x y w ht)))))
 
   ;; Create 48 sparse child nodes (1 = TEXT_FIELD, 2..48 = TEXT) under parent.
@@ -74,7 +73,7 @@
             "indexed tail str alloc"
             (progn
               (c-pw-move-child w parent (sparse-id 48) 0)
-              (c-mock-set-fail m (fx+ b1 2))
+              (c-mock-set-fail m 2)
               (let* ((r5 (finish-apply h w p 0 1 3 1))
                      (ok5 (and (fx= (car r5) -101) (not (fx= (cdr r5) 0))
                                (fx= (c-mock-u32 m 2) 0) (fx= (c-host-live h) 0)
@@ -131,8 +130,7 @@
                         (c-pw-insert-child w parent new-f 0)
                         (c-pw-frame w (sparse-id 48) 7 9 100 100)
                         (let* ((r3 (finish-apply h w p 0 1 2 1))
-                               (obs (ffi-state-get))
-                               (obs-n (if (fixnump obs) obs 0))
+                               (obs-n (car (ffi-state-get)))
                                (fv (c-mock-find m new-f)))
                           (cond
                             ((not (and (fx= (car r3) 0) (fx= (cdr r3) 0)
@@ -153,19 +151,18 @@
         (progn (xfree w) (xfree p) "indexed alloc")
         (progn
           (c-mock-init m)
-          (ffi-state-set 0)
           (let ((h (c-host-create-frame-cb m
                      (ffi-callback observe-frame-cb
                        ((ctx c-ptr) (id u32) (x i32) (y i32) (w i32) (ht i32)) -> i32))))
             (if (= h 0)
               (progn (xfree w) (xfree p) "indexed host")
               (progn
-                (c-mock-set-reent m h nil)
+                (ffi-state-set (cons 0 h))
                 (let* ((e1 (test-indexed-delta-body m h w p))
-                       (obs (ffi-state-get))
+                       (obs (car (ffi-state-get)))
                        (err (if (not (equal e1 ""))
                               e1
-                              (chk (and (fixnump obs) (fx>= obs 1)) "observe_frame invoked"))))
+                              (chk (fx>= obs 1) "observe_frame invoked"))))
                   (c-host-destroy h)
                   (xfree w)
                   (xfree p)

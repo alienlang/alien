@@ -1,0 +1,387 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/unit/test_ios_mock.aln -- Unit tests for lib/touch/ios_mock.aln: view lifecycle, tree edits, properties,
+;;; text, native views, binds, the presentation stack, scrolling, measurement and planted failures. test_ios_smoke.aln
+;;; checks the same mock under the C reconciler, with the host that is destroyed from inside a frame update.
+
+(import touch.ios_mock :as mk)
+(import touch.proto_ids :as p)
+
+;; Fail with a label when an expectation does not hold.
+(def- check ((ok bool) (label str)) -> i64 (if ok 0 (error (cat "touch.ios_mock: " label))))
+
+;; The runtime after a step that must succeed.
+(def- ok! ((s mk/MockStep) (label str)) -> mk/MockRuntime
+  (progn (check (= (mk/mockstep-status s) (p/AM-OK)) (cat label " (status " (str (mk/mockstep-status s)) ")"))
+         (mk/mockstep-mock s)))
+
+;; Expect a refusal that changes only the call count: the next runtime equals m apart from its statistics.
+(def- refused ((s mk/MockStep) (m mk/MockRuntime) (want i64) (label str)) -> i64
+  (progn
+    (check (= (mk/mockstep-status s) want) (cat label " (status " (str (mk/mockstep-status s)) ")"))
+    (check (= (mutations (mk/mockstep-mock s)) (+ (mutations m) 1)) (cat label " is counted"))
+    (check (equal (mk/mockruntime-with-stats (mk/mockstep-mock s) (mk/mockruntime-stats m)) m)
+           (cat label " changes nothing"))))
+(def- invalid ((s mk/MockStep) (m mk/MockRuntime) (label str)) -> i64 (refused s m (p/AM-ERR-INVALID) label))
+
+;; Mutations counted so far.
+(def- mutations ((m mk/MockRuntime)) -> i64 (mk/mockstats-mutations (mk/mockruntime-stats m)))
+
+;; A view that must be live.
+(def- view ((m mk/MockRuntime) (id i64)) -> mk/MockView
+  (if-some (v (mk/mock-find m id))
+    v
+    (error (cat "touch.ios_mock: no view " (str id)))))
+
+;; What a live view shows for a property or string, and its frame and scroll origin.
+(def- prop ((m mk/MockRuntime) (id i64) (prop i64)) -> i64 (mk/mock-prop (view m id) prop))
+(def- text ((m mk/MockRuntime) (id i64) (prop i64)) -> str (mk/mock-str (view m id) prop))
+(def- frame ((m mk/MockRuntime) (id i64)) -> mk/MockFrame (mk/mockview-frame (view m id)))
+(def- origin ((m mk/MockRuntime) (id i64)) -> mk/MockOrigin (mk/mockview-origin (view m id)))
+
+;; Create views lo..hi of one kind.
+(def- create-range ((m mk/MockRuntime) (lo i64) (hi i64) (kind i64)) -> mk/MockRuntime
+  (if (> lo hi) m (create-range (ok! (mk/mock-create m lo kind) "create") (+ lo 1) hi kind)))
+
+;; Append views lo..hi to a parent.
+(def- append-range ((m mk/MockRuntime) (parent i64) (lo i64) (hi i64)) -> mk/MockRuntime
+  (if (> lo hi)
+    m
+    (append-range (ok! (mk/mock-insert m parent lo (len (mk/mockview-children (view m parent)))) "append")
+                  parent (+ lo 1) hi)))
+
+;; True when parent holds exactly these children and each points back at it.
+(def- kids? ((m mk/MockRuntime) (parent i64) (want (vec i64))) -> bool
+  (and (equal (mk/mockview-children (view m parent)) want) (linked? m parent want 0)))
+(def- linked? ((m mk/MockRuntime) (parent i64) (ids (vec i64)) (i i64)) -> bool
+  (or (= i (len ids))
+      (and (= (mk/mockview-parent (view m (at ids i))) parent) (linked? m parent ids (+ i 1)))))
+
+;; A stack 1 with children 4, 2, 3, and a loose text view 5.
+(def- small-tree () -> mk/MockRuntime
+  (let* ((m0 (create-range (ok! (mk/mock-create (mk/mock-new) 1 (p/AM-VIEW-VSTACK)) "create root") 2 5
+                           (p/AM-VIEW-TEXT)))
+         (m1 (ok! (mk/mock-insert m0 1 2 0) "insert first"))
+         (m2 (ok! (mk/mock-insert m1 1 3 1) "insert last")))
+    (ok! (mk/mock-insert m2 1 4 0) "insert at front")))
+
+;; Views start with the platform defaults and leave when destroyed; bad node IDs and kinds never enter.
+(def- test-lifecycle () -> i64
+  (let* ((m (ok! (mk/mock-create (mk/mock-new) 1 (p/AM-VIEW-VSTACK)) "create")) (v (view m 1)))
+    (check (and (= (mk/mockview-kind v) (p/AM-VIEW-VSTACK)) (= (mk/mockview-parent v) 0)
+                (= (len (mk/mockview-children v)) 0) (= (mk/mock-live-count m) 1))
+           "new view is detached and empty")
+    (check (and (= (mk/mock-prop v (p/AM-PROP-FG-RGBA)) 255) (= (mk/mock-prop v (p/AM-PROP-FONT-SIZE-Q4)) 224)
+                (= (mk/mock-prop v (p/AM-PROP-FONT-WEIGHT)) 400) (= (mk/mock-prop v (p/AM-PROP-OPACITY-Q8)) 255)
+                (= (mk/mock-prop v (p/AM-PROP-ENABLED)) 1) (= (mk/mock-prop v (p/AM-PROP-SCALE-Q8)) 256)
+                (= (mk/mock-prop v (p/AM-PROP-BG-RGBA)) 0) (= (mk/mock-prop v (p/AM-PROP-FOCUSED)) 0))
+           "property defaults")
+    (invalid (mk/mock-create m 1 (p/AM-VIEW-TEXT)) m "create a live id again")
+    (invalid (mk/mock-create m 0 (p/AM-VIEW-TEXT)) m "create id 0")
+    (invalid (mk/mock-create m 4294967296 (p/AM-VIEW-TEXT)) m "create an id past 32 bits")
+    (invalid (mk/mock-create m 2 (p/AM-VIEW-KIND-COUNT-UI)) m "create an unknown kind")
+    (invalid (mk/mock-create m 2 -1) m "create a negative kind")
+    (check (= (mk/mock-live-count (ok! (mk/mock-create m 4294967295 (p/AM-VIEW-NATIVE)) "largest id")) 2) "largest id")
+    (let ((m1 (ok! (mk/mock-destroy m 1) "destroy")))
+      (check (and (null (mk/mock-find m1 1)) (= (mk/mock-live-count m1) 0)) "destroyed view is gone")
+      (check (not (null (mk/mock-find m 1))) "an earlier runtime is untouched")
+      (invalid (mk/mock-destroy m1 1) m1 "destroy twice")
+      (ok! (mk/mock-create m1 1 (p/AM-VIEW-TEXT)) "a destroyed id can be reused")
+      0)))
+
+;; Children keep their order through insert, move and remove, and only detached views can be inserted or destroyed.
+(def- test-tree () -> i64
+  (let ((m (small-tree)))
+    (check (kids? m 1 (vec 4 2 3)) "insert order")
+    (invalid (mk/mock-insert m 1 4 0) m "insert a linked view")
+    (check (= (mk/mockstats-last-insert (mk/mockruntime-stats m)) (mutations m)) "insert order stamp")
+    (let ((bad (mk/mock-insert m 1 5 4)))
+      (check (and (= (mk/mockstep-status bad) (p/AM-ERR-INVALID)) (kids? (mk/mockstep-mock bad) 1 (vec 4 2 3))
+                  (= (mk/mockstats-last-insert (mk/mockruntime-stats (mk/mockstep-mock bad))) (+ (mutations m) 1)))
+             "a refused insert still moves the insert order"))
+    (refused-insert m 1 5 -1)
+    (refused-insert m 9 5 0)
+    (refused-insert m 1 9 0)
+    (check (kids? (ok! (mk/mock-move m 1 4 2) "move to end") 1 (vec 2 3 4)) "move to end")
+    (check (kids? (ok! (mk/mock-move m 1 3 0) "move to front") 1 (vec 3 4 2)) "move to front")
+    (check (kids? (ok! (mk/mock-move m 1 2 1) "move in place") 1 (vec 4 2 3)) "move in place")
+    (invalid (mk/mock-move m 1 4 3) m "move past the end")
+    (invalid (mk/mock-move m 1 4 -1) m "move before the front")
+    (invalid (mk/mock-move m 1 5 0) m "move a view that is not a child")
+    (invalid (mk/mock-move m 9 4 0) m "move under a missing parent")
+    (let ((m1 (ok! (mk/mock-remove m 1 2) "remove")))
+      (check (and (kids? m1 1 (vec 4 3)) (= (mk/mockview-parent (view m1 2)) 0)) "remove detaches the child")
+      (invalid (mk/mock-remove m1 1 2) m1 "remove twice")
+      (invalid (mk/mock-remove m1 4 3) m1 "remove from another parent")
+      (check (kids? (ok! (mk/mock-insert m1 4 2 0) "reparent") 4 (vec 2)) "reparent")
+      (invalid (mk/mock-destroy m1 1) m1 "destroy a parent")
+      (invalid (mk/mock-destroy m1 4) m1 "destroy a child")
+      (check (= (mk/mock-live-count (ok! (mk/mock-destroy m1 2) "destroy detached")) 4) "destroy detached"))
+    (let ((loop (ok! (mk/mock-insert m 5 5 0) "insert under itself")))
+      (check (kids? loop 5 (vec 5)) "a view under itself keeps both links")
+      (check (equal (view (ok! (mk/mock-remove loop 5 5) "remove from itself") 5) (view m 5)) "remove cuts both links"))
+    (invalid (mk/mock-set-root m 9) m "root a missing view")
+    (let ((m1 (ok! (mk/mock-set-root m 5) "set root")))
+      (check (= (mk/mockruntime-root m1) 5) "root")
+      (invalid (mk/mock-destroy m1 5) m1 "destroy the root")
+      (ok! (mk/mock-destroy (ok! (mk/mock-set-root m1 0) "clear root") 5) "destroy the former root")
+      0)))
+
+;; A refused insert leaves the views alone, though its attempt is stamped.
+(def- refused-insert ((m mk/MockRuntime) (parent i64) (id i64) (i i64)) -> i64
+  (let ((s (mk/mock-insert m parent id i)))
+    (check (and (= (mk/mockstep-status s) (p/AM-ERR-INVALID)) (= (mk/mockview-parent (view (mk/mockstep-mock s) 5)) 0)
+                (kids? (mk/mockstep-mock s) 1 (vec 4 2 3)))
+           (cat "insert " (str id) " under " (str parent) " at " (str i) " is refused"))))
+
+;; The host stops at 256 children and 512 views, and a freed place can be used again.
+(def- test-capacity () -> i64
+  (let* ((m0 (create-range (mk/mock-new) 1 258 (p/AM-VIEW-BOX))) (m1 (append-range m0 1 2 257)))
+    (check (= (len (mk/mockview-children (view m1 1))) 256) "a parent holds 256 children")
+    (check (= (mk/mockstep-status (mk/mock-insert m1 1 258 0)) (p/AM-ERR-INVALID)) "a 257th child is refused")
+    (let ((m2 (create-range m1 259 512 (p/AM-VIEW-TEXT))))
+      (check (= (mk/mock-live-count m2) 512) "512 live views")
+      (refused (mk/mock-create m2 513 (p/AM-VIEW-TEXT)) m2 (p/AM-ERR-OOM) "a 513th view")
+      (invalid (mk/mock-create m2 1 (p/AM-VIEW-TEXT)) m2 "a duplicate id at capacity")
+      (ok! (mk/mock-create (ok! (mk/mock-destroy m2 512) "make room") 513 (p/AM-VIEW-TEXT)) "a freed place is reused")
+      0)))
+
+;; Sparse id i, spread the way the old index churn spread them.
+(def- sparse ((i i64)) -> i64 (+ 500000 (* i 104729)))
+(def- sparse-range ((m mk/MockRuntime) (i i64) (n i64) (make bool)) -> mk/MockRuntime
+  (if (>= i n) m
+    (sparse-range (ok! (if make (mk/mock-create m (sparse i) (p/AM-VIEW-TEXT)) (mk/mock-destroy m (sparse i))) "sparse")
+                  (+ i (if make 1 2)) n make)))
+(def- sparse-live? ((m mk/MockRuntime) (i i64) (n i64)) -> bool
+  (or (>= i n)
+      (and (if (= (mod i 2) 0) (null (mk/mock-find m (sparse i)))
+             (equal (mk/mockview-id (view m (sparse i))) (sparse i)))
+           (sparse-live? m (+ i 1) n))))
+
+;; Destroying every other sparse view leaves the rest findable, and fresh views don't disturb them.
+(def- test-sparse-churn () -> i64
+  (let* ((m (sparse-range (mk/mock-new) 0 254 t)) (m1 (sparse-range m 0 254 nil))
+         (m2 (create-range m1 900000 900100 (p/AM-VIEW-LAZY-LIST))))
+    (check (and (sparse-live? m1 0 254) (sparse-live? m2 0 254) (= (mk/mock-live-count m2) 228))
+           "sparse views survive churn")))
+
+;; Unsetting a property restores its default, and a frame records when it was applied.
+(def- test-props-and-frames () -> i64
+  (let* ((m (small-tree)) (fg (p/AM-PROP-FG-RGBA)) (m1 (ok! (mk/mock-set-i32 m 5 fg -1) "set fg")))
+    (check (and (= (prop m1 5 fg) -1) (= (prop m1 4 fg) 255)) "set one view's property")
+    (check (= (prop (ok! (mk/mock-unset m1 5 fg) "unset fg") 5 fg) 255) "unset restores the default")
+    (let ((big (ok! (mk/mock-set-i32 m 5 (p/AM-PROP-FONT-SIZE-Q4) 999) "set font size")))
+      (check (and (= (prop big 5 (p/AM-PROP-FONT-SIZE-Q4)) 999)
+                  (= (prop (ok! (mk/mock-unset big 5 (p/AM-PROP-FONT-SIZE-Q4)) "unset font size")
+                           5 (p/AM-PROP-FONT-SIZE-Q4)) 224))
+             "unset font size restores 224, not 999"))
+    (check (= (prop (ok! (mk/mock-set-i32 m 5 (p/AM-PROP-FOCUSED) 1) "set focused") 5 (p/AM-PROP-FOCUSED)) 1)
+           "last property of the profile")
+    (invalid (mk/mock-set-i32 m 5 0 1) m "set property 0")
+    (invalid (mk/mock-set-i32 m 5 (+ (p/AM-PROP-FOCUSED) 1) 1) m "set a property past the profile")
+    (invalid (mk/mock-set-i32 m 5 (p/AM-PROP-TEXT) 1) m "set text to a number")
+    (invalid (mk/mock-set-i32 m 9 fg 1) m "set a property of a missing view")
+    (invalid (mk/mock-unset m 5 0) m "unset property 0")
+    (invalid (mk/mock-unset m 5 (+ (p/AM-PROP-FOCUSED) 1)) m "unset a property past the profile")
+    (invalid (mk/mock-unset m 5 (+ (p/AM-PROP-NATIVE-CONFIG) 1)) m "unset a string past the profile")
+    (let* ((m2 (ok! (mk/mock-set-frame m 5 (mk/make-mockframe -5 7 100 160)) "set frame"))
+           (st (mk/mockruntime-stats m2)))
+      (check (equal (frame m2 5) (mk/make-mockframe -5 7 100 160)) "frame")
+      (check (and (= (mk/mockstats-last-frame st) (mutations m2))
+                  (< (mk/mockstats-last-insert st) (mk/mockstats-last-frame st)))
+             "frames come after structure"))
+    (invalid (mk/mock-set-frame m 9 (mk/make-mockframe 0 0 0 0)) m "frame a missing view")))
+
+;; n copies of s, for strings longer than the host keeps.
+(def- times ((s str) (n i64)) -> str (if (= n 0) "" (cat s (times s (- n 1)))))
+
+;; Text, placeholder and native strings are cut to their buffers. The host accepts other strings without keeping them.
+(def- test-strings () -> i64
+  (let* ((m (ok! (mk/mock-create (small-tree) 7 (p/AM-VIEW-NATIVE)) "create native"))
+         (txt (p/AM-PROP-TEXT)) (hint (p/AM-PROP-PLACEHOLDER))
+         (kind (p/AM-PROP-NATIVE-KIND)) (cfg (p/AM-PROP-NATIVE-CONFIG))
+         (long (times "0123456789" 120))
+         (m1 (ok! (mk/mock-set-str m 5 txt long) "set text"))
+         (m2 (ok! (mk/mock-set-str m1 5 hint "Name") "set placeholder"))
+         (m3 (ok! (mk/mock-set-str m2 7 kind long) "set native kind"))
+         (m4 (ok! (mk/mock-set-str m3 7 cfg long) "set native config")))
+    (check (equal (text m 5 txt) "") "text starts empty")
+    (check (equal (text m4 5 txt) (sub long 0 1024)) "text is cut to 1024 bytes")
+    (check (equal (text m4 5 hint) "Name") "placeholder is separate from text")
+    (check (equal (text m4 7 kind) (sub long 0 64)) "native kind is cut to 64 bytes")
+    (check (equal (text m4 7 cfg) (sub long 0 128)) "native config is cut to 128 bytes")
+    (let ((m5 (ok! (mk/mock-unset (ok! (mk/mock-unset m4 5 txt) "unset text") 7 cfg) "unset config")))
+      (check (and (equal (text m5 5 txt) "") (equal (text m5 5 hint) "Name")) "unset text only")
+      (check (and (equal (text m5 7 cfg) "")
+                  (equal (text (ok! (mk/mock-unset m5 7 kind) "unset kind") 7 kind) (sub long 0 64)))
+             "a native view keeps its kind"))
+    (let ((a11y (ok! (mk/mock-set-str m 5 (p/AM-PROP-A11Y-LABEL) "Close") "set label")))
+      (check (equal (text a11y 5 (p/AM-PROP-A11Y-LABEL)) "") "other strings are accepted and dropped")
+      (ok! (mk/mock-unset a11y 5 (p/AM-PROP-A11Y-LABEL)) "unset label"))
+    (ok! (mk/mock-set-str m 5 999 "x") "a string past the profile is accepted and dropped")
+    (invalid (mk/mock-set-str m 9 txt "x") m "set text of a missing view")))
+
+;; Bind ev on view id with a fixed handler, epoch and scroll origin.
+(def- bind-ev ((m mk/MockRuntime) (id i64) (ev i64)) -> mk/MockStep
+  (mk/mock-bind m id ev (mk/make-mockbind 41 3) (mk/make-mockorigin 1234567890123 9 10)))
+
+;; Expect that view id can bind an event exactly when it is in `yes`, for events lo..hi.
+(def- check-binds ((m mk/MockRuntime) (id i64) (yes (list i64)) (lo i64) (hi i64)) -> i64
+  (if (> lo hi)
+    0
+    (let ((s (bind-ev m id lo)))
+      (if (member lo yes)
+        (check (equal (mk/mock-bound (view (ok! s (cat "bind event " (str lo))) id) lo) (mk/make-mockbind 41 3))
+               "bound handler")
+        (invalid s m (cat "bind event " (str lo) " on view " (str id))))
+      (check-binds m id yes (+ lo 1) hi))))
+
+;; Only gestures and input events bind; native events need a native view; only a scroll bind sets the scroll origin.
+(def- test-binds () -> i64
+  (let* ((m (ok! (mk/mock-create (small-tree) 7 (p/AM-VIEW-NATIVE)) "create native"))
+         (common (list 2 3 4 5 6 11 12 15 16 17))
+         (tapped (ok! (bind-ev m 5 (p/AM-EV-TAP)) "bind tap"))
+         (scrolled (ok! (bind-ev m 5 (p/AM-EV-SCROLL)) "bind scroll")))
+    (check-binds m 5 common -1 20)
+    (check-binds m 7 (cons (p/AM-EV-NATIVE-EVENT) common) -1 20)
+    (check (null (mk/mock-bound (view tapped 5) (p/AM-EV-SCROLL))) "a tap bind leaves scroll unbound")
+    (check (equal (origin tapped 5) (mk/make-mockorigin 0 0 0)) "a tap bind has no scroll origin")
+    (check (equal (origin scrolled 5) (mk/make-mockorigin 1234567890123 9 10)) "scroll origin")
+    (invalid (bind-ev m 9 (p/AM-EV-TAP)) m "bind on a missing view")))
+
+;; n screens rooted at view 1.
+(def- screens ((n i64) (title str)) -> (list mk/MockPresentation)
+  (if (= n 0) nil (cons (mk/make-mockpresentation n 1 (p/AM-PRES-NAV) title) (screens (- n 1) title))))
+
+;; The stack holds at most eight screens, checks every root first and keeps a capped copy of each title.
+(def- test-presentation () -> i64
+  (let* ((m (small-tree)) (long (times "0123456789" 120))
+         (sheet (mk/make-mockpresentation 2 5 (p/AM-PRES-SHEET) "Edit"))
+         (m1 (ok! (mk/mock-present m (append (screens 1 long) (list sheet))) "present two")))
+    (check (equal (mk/mockruntime-presented m1) (append (screens 1 (sub long 0 1024)) (list sheet)))
+           "stack order, roots, kinds and capped titles")
+    (check (= (mk/mockstats-last-present (mk/mockruntime-stats m1)) (mutations m1)) "present order stamp")
+    (invalid (mk/mock-present m1 (list sheet (mk/make-mockpresentation 3 9 (p/AM-PRES-NAV) "Gone"))) m1
+             "present a missing root")
+    (invalid (mk/mock-present m1 (screens 9 "")) m1 "present nine screens")
+    (check (= (len (mk/mockruntime-presented (ok! (mk/mock-present m1 (screens 8 "")) "present eight"))) 8)
+           "eight screens")
+    (check (null (mk/mockruntime-presented (ok! (mk/mock-present m1 nil) "dismiss all"))) "dismiss all")))
+
+;; Expect a scroll of view id to y to stop at want.
+(def- scrolls-to ((m mk/MockRuntime) (id i64) (y i64) (want i64)) -> i64
+  (check (= (mk/mockview-scroll-y (view (ok! (mk/mock-scroll-to m id y 21 777) "scroll") id)) want)
+         (cat "scroll view " (str id) " to " (str y))))
+
+;; A window restores its scroll position, and scrolling stays inside the content for lists and scroll views alike.
+(def- test-scrolling () -> i64
+  (let* ((m0 (create-range (small-tree) 8 8 (p/AM-VIEW-SCROLL-VIEW)))
+         (m1 (create-range m0 9 9 (p/AM-VIEW-LAZY-LIST)))
+         (w (mk/make-mockwindow 3 10000 40 60 32 320000 1280 640))
+         (m2 (ok! (mk/mock-list-window m1 9 w 999 (mk/make-mockorigin 555 7 8)) "list window"))
+         (m3 (ok! (mk/mock-set-frame m2 9 (mk/make-mockframe 0 0 0 1600)) "frame list"))
+         (m4 (ok! (mk/mock-set-i32 m3 8 (p/AM-PROP-SCROLL-CONTENT-H) 1000) "content height"))
+         (m (ok! (mk/mock-set-frame m4 8 (mk/make-mockframe 0 0 0 160)) "frame scroll view")))
+    (check (and (equal (mk/mockview-window (view m2 9)) w) (= (mk/mockview-scroll-y (view m2 9)) 999)
+                (equal (origin m2 9) (mk/make-mockorigin 555 7 8)))
+           "window, restored position and origin")
+    (invalid (mk/mock-list-window m1 8 w 0 (mk/make-mockorigin 0 0 0)) m1 "a window on a scroll view")
+    (scrolls-to m 9 5000 5000)
+    (scrolls-to m 9 999999 318400)
+    (scrolls-to m 9 -50 0)
+    (scrolls-to m 8 9999 840)
+    (scrolls-to m1 9 50 0)
+    (scrolls-to (ok! (mk/mock-set-i32 m 8 (p/AM-PROP-SCROLL-CONTENT-H) 100) "short content") 8 50 0)
+    (check (equal (origin (ok! (mk/mock-scroll-to m 9 0 21 777) "scroll") 9) (mk/make-mockorigin 777 7 21))
+           "a scroll keeps the generation and takes the new jump")
+    (invalid (mk/mock-scroll-to m 1 0 21 777) m "scroll a stack")))
+
+;; Expect a measured size, and that measuring is counted apart from mutations.
+(def- measures ((fs i64) (max-w i64) (max-lines i64) (s str) (w i64) (h i64)) -> i64
+  (let* ((r (mk/mock-measure (mk/mock-new) fs max-w max-lines s)) (st (mk/mockruntime-stats (cdr r))))
+    (check (and (= (mk/mocksize-w (car r)) w) (= (mk/mocksize-h (car r)) h))
+           (cat "measure " (str (len s)) " bytes: " (str (mk/mocksize-w (car r))) " x " (str (mk/mocksize-h (car r)))))
+    (check (and (= (mk/mockstats-measures st) 1) (= (mk/mockstats-mutations st) 0)) "measure count")))
+
+;; The string of these bytes. The measured one is an e with an acute accent and a euro sign: 5 bytes, 2 code points.
+(def- utf8 ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs) (strbuf-to-str sb) (utf8 (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+;; Text wraps by code point, is cut to its line limit and stays in the Q4 coordinate range.
+(def- test-measure () -> i64
+  (progn
+    (measures 224 0 0 "aaaaaaaaaa" 1120 280)
+    (measures 0 0 0 "aaaaaaaaaa" 1120 280)
+    (measures 224 1120 0 "aaaaaaaaaa" 1120 280)
+    (measures 224 500 0 "aaaaaaaaaa" 500 840)
+    (measures 224 500 2 "aaaaaaaaaa" 500 560)
+    (measures 224 0 0 (utf8 (list 195 169 226 130 172) (strbuf-new 5)) 224 280)
+    (measures 224 0 0 "" 0 280)
+    (measures 2147483647 0 0 (times "a" 64) 536870911 536870911)
+    (measures 2147483647 1 0 (times "a" 1000) 1 536870911)))
+
+;; A planted failure stops exactly one call before it changes anything, and reset keeps the counters.
+(def- test-failures () -> i64
+  (let* ((m (small-tree)) (armed (mk/mock-fail-on m 1)) (second (mk/mock-fail-on m 2)))
+    (refused (mk/mock-create armed 30 (p/AM-VIEW-TEXT)) armed (mk/MOCK-ERR-HOST-APPLY) "failed create")
+    (refused (mk/mock-insert armed 1 5 0) armed (mk/MOCK-ERR-HOST-APPLY) "failed insert")
+    (refused (mk/mock-remove armed 1 4) armed (mk/MOCK-ERR-HOST-APPLY) "failed remove")
+    (refused (mk/mock-set-frame armed 5 (mk/make-mockframe 1 2 3 4)) armed (mk/MOCK-ERR-HOST-APPLY) "failed frame")
+    (refused (mk/mock-present armed (screens 1 "")) armed (mk/MOCK-ERR-HOST-APPLY) "failed present")
+    (ok! (mk/mock-create (mk/mockstep-mock (mk/mock-create armed 30 (p/AM-VIEW-TEXT))) 30 (p/AM-VIEW-TEXT))
+         "retry succeeds")
+    (ok! (mk/mock-create (mk/mock-fail-on armed 0) 30 (p/AM-VIEW-TEXT)) "a cleared failure never fires")
+    (check (null (mk/mock-take-planted m)) "unarmed mock-take-planted returns nil")
+    (if-some (hit (mk/mock-take-planted armed))
+      (progn
+        (check (and (= (mk/mockstep-status hit) (mk/MOCK-ERR-HOST-APPLY))
+                    (= (mutations (mk/mockstep-mock hit)) (+ (mutations armed) 1)))
+               "mock-take-planted returns -101 and counts once")
+        (check (null (mk/mock-take-planted (mk/mockstep-mock hit)))
+               "mock-take-planted clears after firing"))
+      (check nil "armed mock-take-planted must fire"))
+    (let ((m1 (ok! (mk/mock-create second 30 (p/AM-VIEW-TEXT)) "first of two")))
+      (refused (mk/mock-insert m1 1 30 0) m1 (mk/MOCK-ERR-HOST-APPLY) "second of two"))
+    (let* ((m1 (ok! (mk/mock-present (ok! (mk/mock-set-root m 1) "root") (screens 1 "Home")) "present"))
+           (m2 (ok! (mk/mock-reset m1) "reset")))
+      (check (and (= (mk/mock-live-count m2) 0) (= (mk/mockruntime-root m2) 0) (null (mk/mockruntime-presented m2)))
+             "reset empties the host")
+      (check (and (= (mutations m2) (mutations m1)) (= (mk/mockstats-resets (mk/mockruntime-stats m2)) 1))
+             "reset keeps the counters"))))
+
+;; The lowest node ID wins a search, whatever the order of creation, and creates are counted even after a destroy.
+(def- test-search () -> i64
+  (let* ((m0 (create-range (create-range (mk/mock-new) 7 40 (p/AM-VIEW-TEXT)) 3 5 (p/AM-VIEW-BOX)))
+         (m (create-range m0 1 2 (p/AM-VIEW-TEXT)))
+         (first-of (lambda ((m1 mk/MockRuntime) (kind i64)) -> i64
+                     (if-some (v (mk/mock-first m1 (lambda ((v mk/MockView)) -> bool (= (mk/mockview-kind v) kind))))
+                       (mk/mockview-id v)
+                       0)))
+         (gone (ok! (mk/mock-destroy m 1) "destroy 1")))
+    (check (and (= (first-of m (p/AM-VIEW-TEXT)) 1) (= (first-of m (p/AM-VIEW-BOX)) 3)
+                (= (first-of m (p/AM-VIEW-NATIVE)) 0) (= (first-of gone (p/AM-VIEW-TEXT)) 2))
+           "first view of a kind")
+    (check (and (= (mk/mockstats-creates (mk/mockruntime-stats gone)) 39) (= (mk/mock-live-count gone) 38)
+                (= (mk/mockstats-creates (mk/mockruntime-stats (mk/mockstep-mock (mk/mock-create gone 2 1)))) 39))
+           "creates are counted when they succeed")))
+
+;; A host marked for destruction stays marked through refused calls and a reset, and until it is cleared.
+(def- test-doomed-host () -> i64
+  (let* ((big 18446744073709551615)
+         (m (mk/mock-destroy-on-frame (small-tree) big))
+         (miss (mk/mockstep-mock (mk/mock-set-frame m 9 (mk/make-mockframe 1 2 3 4))))
+         (hit (ok! (mk/mock-set-frame miss 5 (mk/make-mockframe 1 2 3 4)) "frame")))
+    (check (= (mk/mock-doomed-host (small-tree)) 0) "no host is doomed at first")
+    (check (and (= (mk/mock-doomed-host miss) big) (= (mk/mock-doomed-host hit) big)
+                (= (mk/mock-doomed-host (ok! (mk/mock-reset hit) "reset")) big))
+           "a doomed host stays doomed")
+    (check (= (mk/mock-doomed-host (mk/mock-destroy-on-frame hit 0)) 0) "a doomed host is cleared")))
+
+(def main () -> i64
+  (progn (test-lifecycle) (test-tree) (test-capacity) (test-sparse-churn) (test-props-and-frames) (test-strings) (test-binds)
+         (test-presentation) (test-scrolling) (test-measure) (test-failures) (test-search) (test-doomed-host) 0))
+
+;; Run every case; a failed expectation raises with its label.
+(def xa-cli-main () -> i64 !io
+  (progn (main)
+         (print "[PASS] touch.ios_mock: lifecycle, tree, properties, binds, presentation, scrolling, failures")
+         0))

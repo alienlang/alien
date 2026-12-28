@@ -11,6 +11,7 @@
 ;;; Usage: bench-reload-iter <new_app.ambc> [--trials N]
 
 (import engine_ffi :as e)
+(import engine.engine_host :as h)
 
 (extern-c c-auth-init "am_reload_auth_init" ((auth c-ptr) (key c-ptr)) -> void)
 (extern-c c-challenge "am_reload_challenge" ((auth c-ptr) (nonce-h c-ptr)) -> void)
@@ -29,7 +30,7 @@
 (def- boot ((bc int) (n i64)) -> Session (!io !ffi)
   (let* ((ws (e/ws-new))
          (app (e/app-open bc n nil))
-         (host (e/host-open ws bc n))
+         (host (h/host-open bc n))
          (_ (e/send-viewport! ws app 16384 12288))
          (rc (e/step ws app 4 1))
          (_ (if (fx= rc 2) 0 (fail-rc "boot step" rc)))
@@ -78,7 +79,7 @@
 (def- bench ((path str) (n i64)) -> i64 (!io !fs-ro !ffi)
   (let* ((bc (e/load-file path 4194304)) (s (boot (car bc) (cdr bc))))
     (run-trials s 1 n)
-    (e/host-free (Session-host s))
+    (h/host-free (Session-host s))
     (e/app-destroy (Session-app s))))
 
 ;; Entry point.

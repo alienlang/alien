@@ -1,0 +1,28 @@
+;;; bench/touch/engine/engine_host.aln -- The iOS host that the end-to-end and reload drivers apply patches to: the C reconciler
+;;; over the mock UIKit, touch.ios_mock. It is apart from engine_ffi.aln because not every driver links the reconciler.
+
+(module engine.engine_host
+  (import engine_ffi :as e)
+  (import touch.ios_mock_ffi :as mock)
+  (export host-open host-free)
+
+  (extern-c c-host-create "am_ios_host_create" ((mask u32) (ops c-ptr) (ctx c-ptr)) -> c-ptr)
+  (extern-c c-host-destroy "am_ios_host_destroy" ((host c-ptr)) -> void)
+  (extern-c c-host-load "am_ios_host_load_bytecode" ((host c-ptr) (bc c-ptr) (n u64)) -> i32)
+
+  ;; Create the host, loading the AMBC image when there is one. One host exists at a time, and the ffi-state is its mock.
+  ;; bench_abi.aln asserts the size of AMUIKitOps.
+  (def host-open ((bc int) (n i64)) -> int !ffi
+    (let* ((ops (ffi-alloc-buf 136))
+           (ctx (mock/mock-open))
+           (_ (progn (mock/mock-ops! ops) (ffi-state-set ctx)))
+           (host (c-host-create 0 ops ctx)))
+      (ffi-free-buf ops 136)
+      (e/check (not (= host 0)) "am_ios_host_create")
+      (if (fx> n 0)
+        (let ((rc (c-host-load host bc n))) (e/check (fx= rc 0) (cat "am_ios_host_load_bytecode rc=" (str rc))))
+        0)
+      host))
+
+  ;; Release the host and its mock.
+  (def host-free ((host int)) -> i64 !ffi (progn (c-host-destroy host) (mock/mock-close (ffi-state-get)) 0)))

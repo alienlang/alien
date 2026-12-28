@@ -1,0 +1,262 @@
+;;; tests/touch/c11/ios_smoke_mods/callbacks.aln -- Every AMUIKitOps callback checked against the pure mock,
+;;; including bounds, trapped callbacks, and a full-reset patch whose last callback traps.
+
+(module ios_smoke_mods.callbacks
+  (import touch_abi :only (abi-off abi-size abi-set call-member))
+  (import touch.ios_mock :as mk)
+  (import touch.ios_mock_ffi :as mf)
+  (import touch.proto_ids :as p)
+  (import ios_smoke_mods.support)
+  (export test-mock-callbacks)
+
+  (extern-c c-host-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
+  (extern-c c-host-live "am_ios_host_live_count" ((h c-ptr)) -> u32)
+  (extern-c c-pw-begin "am_pw_begin" ((w c-ptr) (b c-ptr) (cap u32) (co bool)) -> void)
+  (extern-c c-pw-set-root "am_pw_set_root" ((w c-ptr) (id u32)) -> void)
+  (extern-c c-pw-frame "am_pw_frame" ((w c-ptr) (id u32) (x i32) (y i32) (wq i32) (hq i32)) -> void)
+  (extern-c c-mmap "mmap" ((addr u64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+
+  ;; The callback that AMUIKitOps o holds at offset off.
+  (def- op ((o int) (off i64)) -> int !ffi (ffi-read-ptr o off))
+
+  ;; Expect a callback on mock m to return status want and leave the runtime r, which is returned for the next call.
+  (def- same! ((m int) (what str) (rc i64) (want i64) (r mk/MockRuntime)) -> mk/MockRuntime (!io !ffi)
+    (progn
+      (if (= rc want) nil (error (cat "iOS smoke: " what " returned " (str rc) ", want " (str want))))
+      (if (equal (mf/mock-state m) r) nil (error (cat "iOS smoke: " what " left another tree")))
+      r))
+
+  ;; The same for the status and runtime of the pure step s.
+  (def- agree ((m int) (what str) (rc i64) (s mk/MockStep)) -> mk/MockRuntime (!io !ffi)
+    (same! m what rc (mk/mockstep-status s) (mk/mockstep-mock s)))
+
+  ;; Views and their order under view 1, and the root.
+  (def- ops-tree ((m int) (o int)) -> mk/MockRuntime (!io !ffi)
+    (let* ((new (op o (abi-off "AMUIKitOps" "create_view")))
+           (ins (op o (abi-off "AMUIKitOps" "insert_child")))
+           (r0 (agree m "reset_all" (call-member "AMUIKitOps" "reset_all" (op o (abi-off "AMUIKitOps" "reset_all")) m)
+                      (mk/mock-reset (mk/mock-new))))
+           (r1 (agree m "create 1" (call-member "AMUIKitOps" "create_view" new m 1 1) (mk/mock-create r0 1 1)))
+           (r2 (agree m "create 2" (call-member "AMUIKitOps" "create_view" new m 2 4) (mk/mock-create r1 2 4)))
+           (r3 (agree m "create 3" (call-member "AMUIKitOps" "create_view" new m 4294967295 6) (mk/mock-create r2 4294967295 6)))
+           (r4 (agree m "create 4" (call-member "AMUIKitOps" "create_view" new m 4 12) (mk/mock-create r3 4 12)))
+           (r5 (agree m "create 5" (call-member "AMUIKitOps" "create_view" new m 5 9) (mk/mock-create r4 5 9)))
+           (r6 (agree m "create 5 again" (call-member "AMUIKitOps" "create_view" new m 5 9) (mk/mock-create r5 5 9)))
+           (r7 (agree m "insert 2" (call-member "AMUIKitOps" "insert_child" ins m 1 2 0) (mk/mock-insert r6 1 2 0)))
+           (r8 (agree m "insert 4" (call-member "AMUIKitOps" "insert_child" ins m 1 4 1) (mk/mock-insert r7 1 4 1)))
+           (r9 (agree m "insert 5" (call-member "AMUIKitOps" "insert_child" ins m 1 5 0) (mk/mock-insert r8 1 5 0)))
+           (ra (agree m "move_child" (call-member "AMUIKitOps" "move_child" (op o (abi-off "AMUIKitOps" "move_child")) m 1 5 2)
+                      (mk/mock-move r9 1 5 2)))
+           (rb (agree m "remove_child"
+                      (call-member "AMUIKitOps" "remove_child" (op o (abi-off "AMUIKitOps" "remove_child")) m 1 2)
+                      (mk/mock-remove ra 1 2)))
+           (rc (agree m "destroy_view"
+                      (call-member "AMUIKitOps" "destroy_view" (op o (abi-off "AMUIKitOps" "destroy_view")) m 2)
+                      (mk/mock-destroy rb 2))))
+      (agree m "set_root" (call-member "AMUIKitOps" "set_root" (op o (abi-off "AMUIKitOps" "set_root")) m 1)
+             (mk/mock-set-root rc 1))))
+
+  ;; Frames, properties and binds. C defines only the low bits of a narrow argument, so the calls through a wider
+  ;; signature set the rest.
+  (def- ops-views ((m int) (o int) (r0 mk/MockRuntime) (q int)) -> mk/MockRuntime (!io !ffi)
+    (let* ((big 18446744073709551615)
+           (_ (ffi-write-bytes q 8 "caption!"))
+           (r1 (agree m "set_frame"
+                      (call-member "AMUIKitOps" "set_frame" (op o (abi-off "AMUIKitOps" "set_frame")) m 5 -5 7 100 160)
+                      (mk/mock-set-frame r0 5 (mk/make-mockframe -5 7 100 160))))
+           (r2 (agree m "set_prop_i32"
+                      (call-c-fn (c-fn (c-ptr u32 u32 i32) -> i32) (op o (abi-off "AMUIKitOps" "set_prop_i32")) m 4 4294901762 -9)
+                      (mk/mock-set-i32 r1 4 2 -9)))
+           (r3 (agree m "set_prop_str"
+                      (call-c-fn (c-fn (c-ptr u32 u32 c-ptr u32) -> i32) (op o (abi-off "AMUIKitOps" "set_prop_str"))
+                                 m 4 4294901860 q 4294901767)
+                      (mk/mock-set-str r2 4 100 "caption")))
+           (r4 (agree m "set_prop_str NULL"
+                      (call-member "AMUIKitOps" "set_prop_str" (op o (abi-off "AMUIKitOps" "set_prop_str")) m 4 109 0 0)
+                      (mk/mock-set-str r3 4 109 "")))
+           (r5 (agree m "unset_prop"
+                      (call-c-fn (c-fn (c-ptr u32 u32) -> i32) (op o (abi-off "AMUIKitOps" "unset_prop")) m 4 4294901762)
+                      (mk/mock-unset r4 4 2)))
+           (r6 (agree m "bind_tap" (call-member "AMUIKitOps" "bind_tap" (op o (abi-off "AMUIKitOps" "bind_tap")) m 4 41 3)
+                      (mk/mock-bind r5 4 2 (mk/make-mockbind 41 3) (mk/make-mockorigin 0 0 0)))))
+      (agree m "bind_event"
+             (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u64 u32 u32) -> i32) (op o (abi-off "AMUIKitOps" "bind_event"))
+                        m 5 4294967046 42 4 big 9 10)
+             (mk/mock-bind r6 5 6 (mk/make-mockbind 42 4) (mk/make-mockorigin big 9 10)))))
+
+  ;; The screens, list window and text that C lends for one call. q has room for all of them.
+  (def- ops-borrowed ((m int) (o int) (r0 mk/MockRuntime) (q int)) -> mk/MockRuntime (!io !ffi)
+    (let* ((e1 (ffi-ptr-add q (abi-size "AmIosPresentation"))) (w (ffi-ptr-add q 256)) (txt (ffi-ptr-add q 512))
+           (out (ffi-ptr-add q 768)) (far 9223372036854775807) (big 18446744073709551615)
+           (_e (progn
+                 (ffi-memset q 255 512)
+                 (ffi-write-bytes txt 16 "Edit profile")
+                 (abi-set "AmIosPresentation" "screen_id" q 4000000000)
+                 (abi-set "AmIosPresentation" "root_node_id" q 1)
+                 (ffi-write-u8 q (abi-off "AmIosPresentation" "pres_kind") 1)
+                 (abi-set "AmIosPresentation" "title_utf8" q txt)
+                 (ffi-write-u16 q (abi-off "AmIosPresentation" "title_len") 4)
+                 (abi-set "AmIosPresentation" "screen_id" e1 12)
+                 (abi-set "AmIosPresentation" "root_node_id" e1 4294967295)
+                 (ffi-write-u8 e1 (abi-off "AmIosPresentation" "pres_kind") 2)
+                 (abi-set "AmIosPresentation" "title_utf8" e1 0)
+                 (ffi-write-u16 e1 (abi-off "AmIosPresentation" "title_len") 0)
+                 (abi-set "AmIosListWindow" "list_id" w 3)
+                 (abi-set "AmIosListWindow" "total_items" w 4000000000)
+                 (abi-set "AmIosListWindow" "first_idx" w 40)
+                 (abi-set "AmIosListWindow" "end_idx" w 60)
+                 (abi-set "AmIosListWindow" "item_h_q4" w -32)
+                 (abi-set "AmIosListWindow" "content_h_q4" w far)
+                 (abi-set "AmIosListWindow" "logical_base_y_q4" w -1280)
+                 (abi-set "AmIosListWindow" "window_origin_y_q4" w 640)
+                 (abi-set "AmIosListWindow" "restore_scroll_y_q4" w 999)
+                 (abi-set "AmIosListWindow" "scroll_gen" w 7)
+                 (abi-set "AmIosListWindow" "jump_seq" w 8)
+                 (abi-set "AmIosListWindow" "bind_incarnation" w big)))
+           (screens (list (mk/make-mockpresentation 4000000000 1 1 "Edit") (mk/make-mockpresentation 12 4294967295 2 "")))
+           (r1 (agree m "present_stack"
+                      (call-c-fn (c-fn (c-ptr c-ptr u32 u32) -> i32) (op o (abi-off "AMUIKitOps" "present_stack")) m q 4294967042 77)
+                      (mk/mock-present r0 screens)))
+           (r2 (agree m "list_window" (call-member "AMUIKitOps" "list_window" (op o (abi-off "AMUIKitOps" "list_window")) m 5 w)
+                      (mk/mock-list-window r1 5 (mk/make-mockwindow 3 4000000000 40 60 -32 far -1280 640) 999
+                                           (mk/make-mockorigin big 7 8))))
+           (r3 (agree m "scroll_to"
+                      (call-member "AMUIKitOps" "scroll_to" (op o (abi-off "AMUIKitOps" "scroll_to")) m 5 far 21 (- big 1) t)
+                      (mk/mock-scroll-to r2 5 far 21 (- big 1))))
+           (sized (mk/mock-measure r3 240 500 2 "Edit profile"))
+           (_p (ffi-memset out 165 16))
+           (rc (call-c-fn (c-fn (c-ptr u32 u32 i32 i32 u32 c-ptr u32 c-ptr c-ptr) -> i32)
+                          (op o (abi-off "AMUIKitOps" "measure_text"))
+                          m 1 2 240 500 4294901762 txt 4294901772 out (ffi-ptr-add out 8)))
+           (r4 (same! m "measure_text" rc 0 (cdr sized))))
+      (if (and (= (ffi-read-i32 out 0) (mk/mocksize-w (car sized))) (= (ffi-read-i32 out 8) (mk/mocksize-h (car sized))))
+        r4
+        (error "iOS smoke: measure_text wrote another size"))))
+
+  ;; Bounds decide before a callback reads anything C lent it. Each refusal still counts as a mutation, a planted
+  ;; failure still wins, and the mock stays healthy throughout.
+  (def- callback-bounds ((o int)) -> str !ffi
+    (let* ((m (mf/mock-open)) (arr (xalloc 256))
+           (present (op o (abi-off "AMUIKitOps" "present_stack")))
+           (set-str (op o (abi-off "AMUIKitOps" "set_prop_str")))
+           (create (op o (abi-off "AMUIKitOps" "create_view"))))
+      (ffi-memset arr 255 256)
+      (let* ((r0 (call-member "AMUIKitOps" "create_view" create m 1 0))
+             (r1 (call-c-fn (c-fn (c-ptr c-ptr u32 u32) -> i32) present m 0 9 0))
+             (r2 (call-c-fn (c-fn (c-ptr c-ptr u32 u32) -> i32) present m arr 9 1))
+             (r3 (call-member "AMUIKitOps" "set_prop_str" set-str m 99 100 0 5))
+             (r4 (call-member "AMUIKitOps" "set_prop_str" set-str m 1 103 0 5))
+             (r5 (call-member "AMUIKitOps" "set_prop_str" set-str m 1 100 0 5))
+             (_f (c-mock-set-fail m 1))
+             (r6 (call-c-fn (c-fn (c-ptr c-ptr u32 u32) -> i32) present m 0 9 2))
+             (r7 (call-member "AMUIKitOps" "create_view" create m 2 0))
+             (err (chk (and (fx= r0 0) (fx= r1 -1) (fx= r2 -1) (fx= r3 -1) (fx= r4 0) (fx= r5 -1) (fx= r6 -101) (fx= r7 0)
+                            (fx= (c-mock-u32 m 1) 8))
+                       "callback bounds")))
+        (xfree arr)
+        (mf/mock-close m)
+        err)))
+
+  ;; A trapping callback returns an error on that same call, never AM_OK, and its mock refuses every later call. The
+  ;; test closes those mocks through the helper that exists for exactly this deliberate poisoning.
+  (def- trapped-mock-err ((o int) (n i64)) -> str !ffi
+    (if (= n 0)
+      ""
+      (let* ((m (mf/mock-open))
+             (_s (mf/mock-set-state! m
+                   (mk/mockruntime-with-stats (mf/mock-state m)
+                     (mk/mockstats-with-mutations (mk/mockruntime-stats (mf/mock-state m)) 1152921504606846975))))
+             (bad (call-member "AMUIKitOps" "create_view" (op o (abi-off "AMUIKitOps" "create_view")) m 5 1))
+             (rc (call-member "AMUIKitOps" "create_view" (op o (abi-off "AMUIKitOps" "create_view")) m 1 1)))
+        (if (and (fx= bad -1) (fx= rc -1) (= (mf/mock-close-poisoned! m) 1))
+          (trapped-mock-err o (- n 1))
+          "a trapped callback reported success, or its mock survived"))))
+
+  ;; A full-reset patch whose last callback traps doesn't commit. A healthy run counts the mutations and proves the
+  ;; last one is a frame, then a fresh mock starts that many calls short of the fixnum limit, so counting the final
+  ;; set_frame traps inside the shipped callback.
+  (def- trapped-last-frame () -> str !ffi
+    (let ((p (xalloc 4096)) (w (xalloc (c-pw-sizeof))))
+      (if (or (= p 0) (= w 0))
+        (progn (xfree w) (xfree p) "trapped frame alloc")
+        (let* ((_b (progn (c-pw-begin w p 4096 nil) (c-pw-create w 1 0) (c-pw-set-root w 1)
+                          (c-pw-frame w 1 0 0 4000 8000) (c-pw-finish w 1 1 1)))
+               (n (c-pw-len w)) (m1 (mf/mock-open)) (h1 (c-host-create m1))
+               (r1 (apply-patch h1 p n 1)) (calls (c-mock-u32 m1 1)) (frame (c-mock-u32 m1 6)))
+          (c-host-destroy h1)
+          (mf/mock-close m1)
+          (let* ((m2 (mf/mock-open))
+                 (_s (mf/mock-set-state! m2
+                       (mk/mockruntime-with-stats (mf/mock-state m2)
+                         (mk/mockstats-with-mutations (mk/mockruntime-stats (mf/mock-state m2))
+                                                      (fx- 1152921504606846975 (fx- calls 1))))))
+                 (h2 (c-host-create m2)) (r2 (apply-patch h2 p n 1))
+                 (err (chk (and (fx= (car r1) 0) (fx> calls 0) (fx= frame calls)
+                                (fx= (car r2) -101) (not (fx= (cdr r2) 0)) (fx= (c-host-live h2) 0))
+                           "a trapped last set_frame committed")))
+            (c-host-destroy h2)
+            (mf/mock-close-poisoned! m2)
+            (xfree w)
+            (xfree p)
+            err)))))
+
+  ;; Planted failures, missing views, dropped strings, oversized stacks, missing roots and non-list kinds must all
+  ;; decide before reading any borrowed C pointer. Map an unreadable PROT_NONE page so any early dereference faults.
+  (def- callback-prot-none ((o int)) -> str !ffi
+    (let ((page (c-mmap 0 4096 0 34 -1 0)))
+      (if (or (= page 0) (= page 18446744073709551615))
+        "mmap PROT_NONE failed"
+        (let* ((m (mf/mock-open)) (arr (xalloc 64))
+               (create (op o (abi-off "AMUIKitOps" "create_view")))
+               (set-str (op o (abi-off "AMUIKitOps" "set_prop_str")))
+               (present (op o (abi-off "AMUIKitOps" "present_stack")))
+               (window (op o (abi-off "AMUIKitOps" "list_window"))))
+          (ffi-memset arr 0 64)
+          (abi-set "AmIosPresentation" "screen_id" arr 1)
+          (abi-set "AmIosPresentation" "root_node_id" arr 99)
+          (abi-set "AmIosPresentation" "title_utf8" arr page)
+          (ffi-write-u16 arr (abi-off "AmIosPresentation" "title_len") 16)
+          (let* ((r0 (call-member "AMUIKitOps" "create_view" create m 1 1))
+                 (r1 (call-member "AMUIKitOps" "create_view" create m 2 9))
+                 (_f1 (c-mock-set-fail m 1))
+                 (r2 (call-member "AMUIKitOps" "set_prop_str" set-str m 1 100 page 16))
+                 (_f2 (c-mock-set-fail m 1))
+                 (r3 (call-c-fn (c-fn (c-ptr c-ptr u32 u32) -> i32) present m page 1 1))
+                 (_f3 (c-mock-set-fail m 1))
+                 (r4 (call-member "AMUIKitOps" "list_window" window m 2 page))
+                 (r5 (call-member "AMUIKitOps" "set_prop_str" set-str m 99 100 page 16))
+                 (r6 (call-member "AMUIKitOps" "set_prop_str" set-str m 1 103 page 16))
+                 (r7 (call-c-fn (c-fn (c-ptr c-ptr u32 u32) -> i32) present m page 9 1))
+                 (r8 (call-c-fn (c-fn (c-ptr c-ptr u32 u32) -> i32) present m arr 1 1))
+                 (r9 (call-member "AMUIKitOps" "list_window" window m 99 page))
+                 (r10 (call-member "AMUIKitOps" "list_window" window m 1 page))
+                 (um (c-munmap page 4096))
+                 (err (chk (and (fx= r0 0) (fx= r1 0) (fx= r2 -101) (fx= r3 -101) (fx= r4 -101)
+                                (fx= r5 -1) (fx= r6 0) (fx= r7 -1) (fx= r8 -1) (fx= r9 -1) (fx= r10 -1)
+                                (fx= (c-mock-u32 m 1) 11) (fx= um 0))
+                           "callback PROT_NONE planted failure order")))
+            (xfree arr)
+            (mf/mock-close m)
+            err)))))
+
+  ;; Every callback passes its arguments on unchanged and stores the next runtime.
+  (def test-mock-callbacks ((m int)) -> str (!io !ffi)
+    (let ((o (mock-ops)) (q (xalloc 1024)))
+      (if (or (= o 0) (= q 0))
+        (progn (xfree q) (xfree o) "callback alloc")
+        (let ((err (progn
+                     (c-mock-init m)
+                     (ops-borrowed m o (ops-views m o (ops-tree m o) q) q)
+                     (let ((b (callback-bounds o)))
+                       (if (equal b "")
+                         (let ((pn (callback-prot-none o)))
+                           (if (equal pn "")
+                             (let ((t (trapped-mock-err o 100))) (if (equal t "") (trapped-last-frame) t))
+                             pn))
+                         b)))))
+          (xfree q)
+          (xfree o)
+          (if (equal err "") (print "[PASS] all 17 AMUIKitOps callbacks == touch.ios_mock, and a failed one is final") nil)
+          err))))
+)

@@ -203,7 +203,7 @@
                (sh/exec-cmd (list (host-alien) "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                   "--file" "bench/touch/engine_leaf_s.als" "--out-obj" leaf) nil)))
          (r2 (if (= (at r1 0) 0)
-               (sh/exec-cmd (list (host-alien) "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io,fs-ro" "--target" tgt
+               (sh/exec-cmd (list (host-alien) "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io,fs-ro,try" "--target" tgt
                                   "-O2" "--verify-ir" "--file" (cat src-dir "/" name ".aln") "--out-obj" obj) nil)
                r1)))
     (if (= (at r2 0) 0)
@@ -225,8 +225,7 @@
              (build-ios-leaves (host-alien) tgt out-dir
                '(("am_ios" "lib/touch" "-O2") ("am_core" "lib/touch" "-O2") ("am_core_aot" "lib/touch" "-O2")
                  ("am_core_reload" "lib/touch" "-O2") ("am_layout" "ext/touch/core" "-O2") ("am_reconcile" "ext/touch/core" "-O2")
-                 ("am_reload" "ext/touch/core" "-Os") ("am_vm" "ext/touch/core" "-O2") ("am_codec" "ext/touch/core" "-Os")
-                 ("am_mock" "ext/touch/ios" "-O2"))))
+                 ("am_reload" "ext/touch/core" "-Os") ("am_vm" "ext/touch/core" "-O2") ("am_codec" "ext/touch/core" "-Os"))))
       (cat out-dir "/am_ios_leaf_s.o") nil)))
 
 ;; Helper `core-c-srcs`.
@@ -238,15 +237,13 @@
         "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"
         "ext/touch/ios/am_ios_reconciler.c"
-        "ext/touch/ios/AMUIKitMockRuntime.c"
         leaf-o
         (cat (sh/dirname leaf-o) "/am_layout_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_reconcile_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_core_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_core_aot_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_vm_leaf_s.o")
-        (cat (sh/dirname leaf-o) "/am_codec_leaf_s.o")
-        (cat (sh/dirname leaf-o) "/am_mock_leaf_s.o")))
+        (cat (sh/dirname leaf-o) "/am_codec_leaf_s.o")))
 
 ;; Core C sources plus the hot-reload helper (NOT linked in release builds).
 (def- core-c-srcs-dev ((leaf-o str)) -> (list str)
@@ -329,6 +326,15 @@
                                    "--file" "bench/touch/napi_leaf_s.als" "--out-obj" o) nil))))
     (if (= (at res 0) 0) o (progn (print-err (cat "[addon] FAILED napi_leaf_s.als: " (at res 1) (at res 2))) nil))))
 
+;; Compile the mock UIKit as a C library for the addon. The Alien drivers import the same module. Returns nil with a
+;; diagnostic when the compile fails.
+(def- mock-lib-obj ((out-dir str)) -> (? str) (!io !exec !fs-ro)
+  (let* ((o (cat out-dir "/am_ios_mock.o"))
+         (res (sh/exec-cmd (list (host-alien) "--lib" "--hidden" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,try"
+                                 "--target" (host-target) "-O2" "--verify-ir"
+                                 "--file" "ext/touch/ios/ios_mock_lib.aln" "--out-obj" o) nil)))
+    (if (= (at res 0) 0) o (progn (print-err (cat "[addon] FAILED ios_mock_lib.aln: " (at res 1) (at res 2))) nil))))
+
 ;; Compile the JS+C11 boundary addon as `am_napi_addon.node` so Node arms can
 ;; drive the shared engine via N-API without any am_vm bytecode execution.
 (def- build-napi-addon ((p Pre) (out-dir str)) -> (? str) (!io !exec !fs-ro)
@@ -338,15 +344,15 @@
       ((null clang-bin) (progn (print "[addon] SKIP: clang not found") nil))
       ((null node-bin)  (progn (print "[addon] SKIP: node not found") nil))
       (t
-        (let ((leaf-o (ios-leaf-obj out-dir)) (napi-o (napi-leaf-obj out-dir)))
-          (if (or (null leaf-o) (null napi-o))
+        (let ((leaf-o (ios-leaf-obj out-dir)) (napi-o (napi-leaf-obj out-dir)) (mock-o (mock-lib-obj out-dir)))
+          (if (or (null leaf-o) (null napi-o) (null mock-o))
             nil
             (let* ((lib (cat out-dir "/am_napi_addon.node"))
                    (cmd (append
                           (list clang-bin "-shared" "-fPIC" "-std=c11" "-O2"
                                 "-Wall" "-Wextra" "-Werror"
                                 "-Ibench/touch" "-Iext/touch/core" "-Iext/touch/ios"
-                                "bench/touch/am_napi_addon.c" napi-o)
+                                "bench/touch/am_napi_addon.c" napi-o mock-o "-pthread")
                           (append (core-c-srcs-dev leaf-o) (list "-o" lib))))
                    (res (sh/exec-cmd cmd nil)))
               (if (= (at res 0) 0)
@@ -1755,6 +1761,9 @@
     " -0.038% end-to-end under Clang 23. No engine or decode code changed, and neither did the timed JavaScript frame"
     " loop.\n"
     "- **Pure-JS VDOM + JS Flexbox Proxy** (reference only; NOT RN Fabric)\n"
+    "  - End-to-end arms run over touch.ios_mock, the immutable Alien mock, so they aren't comparable with the"
+    " published figures that predate it: W2/W3 end-to-end latency rose 36-54% when the mock stopped mutating in"
+    " place, while engine-only arms didn't move.\n"
     "\n## Device & SDK Comparator Scaffolds (source-only)\n\n"
     "- `bench/touch/comparators/ios-swiftui/PulseFeedApp.swift` (requires macOS/Xcode)\n"
     "- `bench/touch/comparators/android-native/PulseFeedActivity.kt` (requires Android SDK + kotlinc)\n"
@@ -2197,11 +2206,13 @@
         (cons "am_ios_host_apply_patch" "bench_probe_apply") (cons "am_app_hot_reload_authenticated" "bench_probe_reload")
         (cons "am_app_get_stats" "bench_probe_stats")))
 
-;; Copy the drivers and their modules to <out-dir>/probe-src over an engine_ffi.aln that calls the probe.
+;; Copy the drivers and their local dependency closure over an engine_ffi.aln that calls the probe.
+;; The host's touch.ios_mock_ffi, touch.ios_mock and touch.proto_ids resolve unchanged through --lib-dir lib.
 (def- probe-sources! ((out-dir str)) -> str (!io !fs !fs-ro)
   (let ((dir (cat out-dir "/probe-src")))
-    (sh/mkdir-p dir)
+    (sh/mkdir-p (cat dir "/engine"))
     (copy-renamed! dir "engine_ffi" (engine-renames))
+    (copy-renamed! dir "engine/engine_host" nil)
     (copy-renamed! dir "engine_stats" nil)
     (copy-renamed! dir "bench_engine" nil)
     (copy-renamed! dir "bench_reload_iter" nil)

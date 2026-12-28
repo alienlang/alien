@@ -8,8 +8,6 @@
   ;; Direct C-ABI imports used by this module; Alien does not export extern declarations, so each module
   ;; repeats the ones it calls, with the original signatures unchanged.
   (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
-  (extern-c c-mock-init "am_mock_uikit_init" ((m c-ptr)) -> void)
-  (extern-c c-mock-find "am_mock_uikit_find" ((m c-ptr) (nid u32)) -> c-ptr)
   (extern-c c-host-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
   (extern-c c-host-tap "am_ios_host_send_tap"
             ((h c-ptr) (nid u32) (hid u32) (ep u32) (ts u32)) -> i32)
@@ -18,7 +16,7 @@
   (extern-c c-slab-preset "am_t_slab_preset" ((id i32)) -> c-ptr)
 
   ;; ---- Test 9: compact/feed slab tiers, UI_V1 lifecycle, and mock props 30..32 ----
-  ;; Verify mock runtime props 30..32 set/unset bounds without overflowing AmMockView.props[].
+  ;; Verify mock runtime props 30..32 set/unset bounds; the pure mock keeps properties in a map, so they can't collide.
   (def- test-mock-props-30-32 ((m int)) -> str !ffi
     (c-mock-init m)
     (let* ((bg 287454207)

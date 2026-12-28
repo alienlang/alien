@@ -76,7 +76,7 @@ No. **Release builds strip the VM and every reload symbol completely at compile 
 
 ### How much faster and smaller is Release AOT compared to Dev VM and JS-bridge engines?
 
-Measured on the `W1` benchmark suite in [`bench/touch/head_to_head_report.json`](../bench/touch/head_to_head_report.json) (identical FNV-1a trace `6c1e8d2ff7c86d80` across all Alien and JS-boundary arms):
+Measured on the `W1` benchmark suite in [`bench/touch/head_to_head_report.json`](../bench/touch/head_to_head_report.json) (identical FNV-1a trace `6c1e8d2ff7c86d80` across all Alien and JS-boundary arms). Those published end-to-end figures predate `touch.ios_mock`, and they aren't comparable with a fresh run: replacing the mutable C mock with the immutable Alien one raised W2/W3 end-to-end latency by 36-54%, because the mock now copies the views a patch touches.
 
 - **Execution latency (`W1`, core turn):**
   - **Alien AOT Release:** **`98.21 us`** p50 / **`171.88 us`** p99 (`139.51 us` p50 / `172.33 us` p99 end-to-end), **2.12x faster** p50 and **2.11x faster** p99 than **Alien Dev VM** (`207.75 us` p50 / `363.15 us` p99).

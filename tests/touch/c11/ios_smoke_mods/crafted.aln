@@ -8,7 +8,6 @@
   ;; Direct C-ABI imports used by this module; Alien does not export extern declarations, so each module
   ;; repeats the ones it calls, with the original signatures unchanged.
   (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
-  (extern-c c-mock-find "am_mock_uikit_find" ((m c-ptr) (nid u32)) -> c-ptr)
   (extern-c c-host-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
   (extern-c c-host-scroll-prov "am_ios_host_send_scroll_provenance"
             ((h c-ptr) (nid u32) (hid u32) (ep u32) (inc u64) (gen u32)
@@ -385,12 +384,12 @@
                                 (if (= h2 0)
                                   "fault host2"
                                   (progn
-                                    (c-mock-set-reent m h2 t)
+                                    (c-mock-set-reent m h2)
                                     (let ((r2 (apply-patch h2 p n 1)))
-                                      (if (and (fx= (car r2) -101) (fx= (c-mock-u32 m 7) 0))
+                                      (if (and (fx= (car r2) -101) (= (c-mock-reent-host m) 0))
                                         ""
                                         (progn
-                                          (if (not (fx= (c-mock-u32 m 7) 0)) (c-host-destroy h2) nil)
+                                          (if (not (= (c-mock-reent-host m) 0)) (c-host-destroy h2) nil)
                                           "deferred destroy")))))))))
                   (xfree w)
                   (xfree p)

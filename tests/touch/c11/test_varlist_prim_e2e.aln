@@ -77,7 +77,7 @@
       (fc/require! (and (fx= (c-prim-kind sw1) 1) (fx= (c-prim-off sw1) 220)
                         (fx= (c-prim-kind sw2) 3) (fx= (c-prim-off sw2) 400)
                         (fx= (c-prim-swipe sw2 7 0 400 100) 0)) "swipe"))
-    (ios/c-ios-destroy h) (fc/xfree mock)
+    (ios/c-ios-destroy h) (ios/c-mock-free mock)
     (fc/xfree neg) (fc/xfree uns) (fc/xfree secs) (fc/xfree pin)
     (fc/xfree ow) (fc/xfree av) (fc/xfree nsp) (fc/xfree dp) (fc/xfree w)
     (print "[PASS] test_varlist_prim_e2e: 0B slab growth, VarList anchor/window, sticky headers & gesture reducers PASS")
