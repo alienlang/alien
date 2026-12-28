@@ -6,6 +6,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Standalone `export-c` and `ffi-callback` stack-range thread-context check (`--out-obj`):** `rt_lib_enter` now
+  matches `rsp`/`sp` against each thread's fixed startup stack bounds (`[TC[73808] - 64 KiB, top)`, rejecting limits
+  below `64 KiB`) instead of the mutable `TC[504]` stack guard, which is zeroed during error unwinds and switched inside
+  `xa-jit-sandbox`, preventing standalone library callbacks from entering a freed stack or refusing valid calls during
+  unwind/sandbox execution. Each thread stores its fixed startup lower bound before publishing its anchor so concurrent
+  callers never observe an incomplete entry or run with the wrong context. The check compares `sp` with a stack range
+  recorded when the thread starts, not the thread itself. The limit of `main`'s range can be an estimate (on x86-64
+  Linux and Android it is 6 MiB + 64 KiB below `main`'s saved startup stack pointer). A foreign thread whose stack lies
+  in a recorded range is accepted; one outside every recorded range is refused (returning the export's `:on-error`
+  value, or 0 for callbacks). An exact thread-owner check is a separate follow-up.
 - Conv1d, Whisper, omni and omni talker CUDA verbs now run from Typed Alien-S call frames, which
   removed 160 net C lines while C keeps driver calls, handles, allocation and capture recording.
   A fake-driver test pins every device kernel, exact parameter bytes, errors, capture handles and

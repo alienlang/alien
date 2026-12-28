@@ -2215,6 +2215,8 @@ Slot names and offsets are defined by `xa-air-tc-slot-info` in `src/air/xa_air.a
   main-thread non-ACR `rt_w1s_arena_grow_pf` background nursery prefaulting; zeroed by
   `rt_w1s_nursery_unmap` and ACR `rt_acr_madvise_pages` on actor reuse)
 - **arena saved nursery-end (raw TC offset):** 73768 (pre-growth `nursery-end` saved on first `rt_w1s_arena_grow` so outermost `with-arena` exit and non-sandbox GC drop region growth back to the active soft young end or `base + nursery-size`, with outermost exit preserving growth state across `rt_w1s_arena_do_reset` so `rt_w1s_arena_shrink_ret` may run a fail-open Path-B minor GC when nursery occupancy is high; zeroed by ACR `rt_acr_madvise_pages` on actor reuse)
+- **initial stack limit (raw TC offset):** 73808 (the thread's first `stack-limit`, set for `--lib` contexts and for the
+  main and registered threads of standalone objects; C-to-Alien entries derive fixed stack bounds from it)
 - **arena nursery-compaction abort cooldown (raw TC offsets):** 73816 (single-value non-map arena frames)
   and 73824 (single-value map-allocating arena frames, selected when `arena-stack[d].flags` bit 2 is set by
   `rt_b_map_put`, `rt_w1d_map_put_unchecked`, or `rt_w1d_map_alloc`/`_slow`). Both slots are bypassed in
