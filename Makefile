@@ -2991,12 +2991,14 @@ verify-tv: build/alien-compiler build/alien build/alien-run
 # Run Alien Translation Validation suites (CLI/security matrix, 58-vector differential fidelity, Gate A+B negatives, Pilot Groups 1-4, --lib --out-obj certification & tamper suite).
 # Standalone `make test-tv` is strictly fail-closed on Lean 4.36.0, GNU binutils, qemu-aarch64, and Node.js;
 # independent suites run with bounded parallelism (`TEST_TV_JOBS ?= 4`), per-suite logs, skip reporting, and fail-closed exit aggregation.
+# Queue order matters: `tv_cross_target_lib_test` is about a quarter of the work, so it starts first instead of running alone at
+# the end, and suites with small Lean processes start next to it to keep the summed peak RSS down.
 TEST_TV_JOBS ?= 4
 test-tv: build/alien-compiler build/alien build/alien-tv build/alien-ir-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); $(TV_LEAN_RESOLVE_SH); \
 	TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; \
 	build/alien --verify-compile --tv-lean "$$LEAN_EXE" --tv-timeout 900 --lib --file tests/tv/oss_pure_leaf_lib.aln --out-obj "$$TD/warm.o" >/dev/null; \
-	RC=0; SKIPS=0; NAMES="tv_suite_test tv_diff_fidelity_test run_tv_negatives run_tv_pilots tv_lib_obj_test tv_lib_obj_tamper_test tv_real_lib_cert_test tv_lib_obj_f64_gt6_test tv_cross_target_lib_test"; \
+	RC=0; SKIPS=0; NAMES="tv_cross_target_lib_test tv_real_lib_cert_test tv_lib_obj_test run_tv_negatives tv_lib_obj_tamper_test tv_lib_obj_f64_gt6_test run_tv_pilots tv_diff_fidelity_test tv_suite_test"; \
 	printf '%s\n' $$NAMES | xargs -P "$(TEST_TV_JOBS)" -I {} sh -c 'build/alien-run --lib-dir lib "tests/tv/{}.aln" > "'"$$TD"'/{}.log" 2>&1; printf "%s\n" "$$?" > "'"$$TD"'/{}.rc"'; \
 	for nm in $$NAMES; do \
 		sr=$$(cat "$$TD/$${nm}.rc"); \
