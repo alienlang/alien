@@ -1,0 +1,283 @@
+;;; Pin the request walkers' fail-closed phases and the ADRS host-codec I/O contract.
+
+(module core_s_helpers.readback_edges
+  (import core_s_helpers.diff_buffers :as b)
+  (import core_s_helpers.readback_ref :as d)
+  (export walker-edges hc-io-check)
+
+  (extern-c adrs-io "adm_s_hc_adrs_io"
+    ((dir i64) (mode i64) (data c-ptr) (len i64) (args c-ptr) (out c-ptr)) -> i64)
+
+  ;; Run a resumption with the selected scan candidate and budget.
+  (def- sl-at ((ws int) (rq int) (n int) (phase i64) (off int) (pl i64) (hc int) (fc int) (rc i64))
+      -> int !ffi
+    (b/clear ws 96)
+    (b/words! ws 0 (list n 1000 phase 0 5 9))
+    (b/words! ws 8 (list off pl hc fc))
+    (d/sl-walk ws rc rq))
+
+  ;; Verify a bad checksum advances ws[3] and rq[1] by exactly one byte and re-enters phase 2.
+  (def- bad-crc-next-ok ((ws int) (rq int) (phase i64) (off int) (hc int) (fc int) (rc i64))
+      -> bool !ffi
+    (and (= (sl-at ws rq 200 phase off 10 hc fc rc) 1) (= (b/slot ws 2) 2)
+         (= (b/slot ws 3) (+ off 1)) (= (b/slot rq 0) 0) (= (b/slot rq 1) (+ off 1))
+         (= (b/slot rq 2) 0) (= (b/slot rq 3) 0)))
+
+  ;; Pin CRC ranges, exact budget debit, offset overflow and next-candidate advancement.
+  (def- scan-crc-edges ((ws int) (rq int)) -> i64 !ffi
+    (b/put! ws 0 -5)
+    (cond
+      ((or (not (= (d/sl-walk ws 0 rq) -1)) (not (= (b/slot ws 2) -1))) 40)
+      ((or (not (= (sl-at ws rq -9223372036854775798 2 36 0 1 1 1) -1))
+           (not (= (b/slot ws 2) -1))) 41)
+      ((or (not (= (sl-at ws rq 59 2 36 0 1 1 1) -1))
+           (not (= (sl-at ws rq 10 1 0 0 0 0 3) -1))) 42)
+      ((not (= (sl-at ws rq 200 2 36 10 4294967296 0 1) -1)) 43)
+      ((or (not (= (sl-at ws rq 200 2 36 10 5 -1 1) -1))
+           (not (= (sl-at ws rq 200 2 36 10 -1 5 1) -1))) 44)
+      ((or (not (= (sl-at ws rq 200 2 36 10 5 7 1) 1)) (not (= (b/slot ws 2) 3))) 45)
+      ((or (not (= (sl-at ws rq 200 2 177 0 5 7 1) -1))
+           (not (= (sl-at ws rq 200 2 36 141 5 7 1) -1))) 46)
+      ((or (not (= (sl-at ws rq 200 3 36 50 77 0 77) 1)) (not (= (b/slot ws 1) 950))
+           (not (= (b/slot ws 4) 4)) (not (= (b/slot ws 2) 4))) 47)
+      (t
+       (b/clear ws 96)
+       (b/words! ws 0 (list 200 49 3 0 5))
+       (b/words! ws 8 (list 36 50 77))
+       (cond
+         ((or (not (= (d/sl-walk ws 77 rq) -1)) (not (= (b/slot ws 2) -1))) 48)
+         (t
+          (b/clear ws 96)
+          (b/words! ws 0 (list 200 50 3))
+          (b/words! ws 8 (list 36 50 77))
+          (cond
+            ((not (= (d/sl-walk ws 77 rq) -1)) 49)
+            (t
+             (b/words! ws 0 (list 200 50 3 0 1))
+             (b/words! ws 8 (list 36 50 77))
+             (cond
+               ((or (not (= (d/sl-walk ws 77 rq) 1)) (not (= (b/slot rq 0) 1))
+                    (not (= (b/slot rq 1) 77)) (not (= (b/slot rq 2) 56)) (not (= (b/slot rq 3) 50))
+                    (not (= (b/slot ws 1) 0))) 50)
+               ((or (not (= (sl-at ws rq 200 4 9223372036854775807 0 1 0 1) -1))
+                    (not (= (sl-at ws rq 200 3 9223372036854775807 0 1 0 2) -1))) 51)
+               ((or (not (= (sl-at ws rq 200 4 36 10 1 9 9) -1))
+                    (not (bad-crc-next-ok ws rq 4 36 1 9 8))) 52)
+               ((not (bad-crc-next-ok ws rq 3 36 77 9 76)) 65)
+               (t 0)))))))))
+
+  ;; A readback probe starts with an explicitly initialized workspace and byte buffers.
+  (def- rb-at ((ws int) (rq int) (ft int) (tl int) (phase i64) (rc int)) -> int !ffi
+    (b/put! ws 32 phase)
+    (d/rb-walk ws rc rq ft 4116 tl 4))
+
+  ;; Set indexed workspace fields and run a single request.
+  (def- rb-probe ((ws int) (rq int) (ft int) (tl int) (phase i64) (rc int)
+                  (fields (list (pair i64 int)))) -> int !ffi
+    (b/clear ws 384)
+    (rb-fields! ws fields)
+    (rb-at ws rq ft tl phase rc))
+
+  ;; Load only the field values specified by a test case.
+  (def- rb-fields! ((ws int) (fields (list (pair i64 int)))) -> i64 !ffi
+    (if (null fields) 0
+      (let ((f (car fields)))
+        (b/put! ws (car f) (cdr f))
+        (rb-fields! ws (cdr fields)))))
+
+  ;; Verify the same exact CRC work length in the v1 and v2 chunk phases.
+  (def- crc-chunk-edge ((ws int) (rq int) (ft int) (tl int) (phase i64)) -> i64 !ffi
+    (cond
+      ((or (not (= (rb-probe ws rq ft tl phase 1 (list (cons 43 65537) (cons 44 32))) -1))
+           (not (= (b/slot ws 32) -1))) 62)
+      ((or (not (= (rb-probe ws rq ft tl phase 1 (list (cons 43 65536) (cons 44 32))) 1))
+           (not (= (b/slot rq 0) 1)) (not (= (b/slot rq 1) 1)) (not (= (b/slot rq 3) 65536))) 63)
+      (t 0)))
+
+  ;; Invalid lengths and phase cursors fail before a read or ADRS request can be emitted.
+  (def- rb-crc-edges ((ws int) (rq int) (ft int) (tl int)) -> i64 !ffi
+    (cond
+      ((or (not (= (rb-probe ws rq ft tl 6 5 (list (cons 34 1) (cons 39 1000) (cons 42 -100))) -1))
+           (not (= (b/slot ws 32) -1))) 53)
+      ((not (= (rb-probe ws rq ft tl 6 5 (list (cons 34 1) (cons 39 -1))) -1)) 54)
+      ((not (= (rb-probe ws rq ft tl 5 1 (list (cons 34 1) (cons 39 1000) (cons 43 -1))) -1)) 55)
+      ((or (not (= (rb-probe ws rq ft tl 13 0
+                             (list (cons 44 4116) (cons 40 1025) (cons 42 1024) (cons 39 67108864))) -1))
+           (not (= (b/slot ws 32) -1))) 56)
+      ((not (= (rb-probe ws rq ft tl 13 0
+                         (list (cons 44 32) (cons 40 3) (cons 42 3) (cons 39 196608))) -1)) 57)
+      ((or (not (= (rb-probe ws rq ft tl 13 0
+                             (list (cons 44 32) (cons 40 3) (cons 42 1) (cons 39 196608))) 1))
+           (not (= (b/slot ws 32) 12)) (not (= (b/slot rq 0) 0)) (not (= (b/slot rq 1) 1))
+           (not (= (b/slot rq 2) 131152)) (not (= (b/slot rq 3) 65536))) 58)
+      ((not (= (rb-probe ws rq ft tl 10 0
+                         (list (cons 44 4116) (cons 40 1025) (cons 42 1024) (cons 39 67108864))) -1)) 59)
+      ((or (not (= (rb-probe ws rq ft tl 14 1
+                             (list (cons 0 1) (cons 1 100) (cons 8 1) (cons 9 -1000) (cons 10 50))) -1))
+           (not (= (b/slot ws 32) -1))) 60)
+      ((or (not (= (rb-probe ws rq ft tl 14 1
+                             (list (cons 0 3) (cons 1 100) (cons 2 1) (cons 14 2) (cons 15 -500))) -1))
+           (not (= (b/slot ws 32) -1))) 61)
+      (t
+       (let* ((r5 (crc-chunk-edge ws rq ft tl 5))
+              (r12 (if (= r5 0) (crc-chunk-edge ws rq ft tl 12) r5)))
+         (cond ((not (= r12 0)) r12)
+               ((not (= (rb-probe ws rq ft tl 9 1 (list (cons 44 4116) (cons 40 1024))) 1)) 64)
+               (t 0))))))
+
+  ;; Unknown phase values must fail after the caller resubmits a workspace.
+  (def- reject-rb-phases ((ws int) (rq int) (ft int) (tl int) (phases (list i64))) -> bool !ffi
+    (or (null phases) (and (= (rb-at ws rq ft tl (car phases) 1) -1)
+                           (reject-rb-phases ws rq ft tl (cdr phases)))))
+
+  ;; Pin null and short ABI buffers, invalid phases, and implausible file metadata.
+  (def- rb-entry-edges ((ws int) (rq int) (ft int) (tl int)) -> i64 !ffi
+    (cond
+      ((not (= (d/rb-walk 0 1 rq ft 4116 tl 4) -1)) 20)
+      ((or (not (= (d/rb-walk ws 1 0 ft 4116 tl 4) -1)) (not (= (b/slot ws 32) -1))) 21)
+      ((progn (b/put! ws 32 0)
+              (or (not (= (d/rb-walk ws 1 rq 0 4116 tl 4) -1)) (not (= (b/slot ws 32) -1)))) 22)
+      ((progn (b/put! ws 32 0)
+              (or (not (= (d/rb-walk ws 1 rq ft 4115 tl 4) -1)) (not (= (b/slot ws 32) -1)))) 23)
+      ((progn (b/put! ws 32 0) (not (= (d/rb-walk ws 1 rq ft 4116 tl 3) -1))) 24)
+      ((progn (b/put! ws 32 0) (not (= (d/rb-walk ws 1 rq ft 4116 0 4) -1))) 25)
+      ((progn (b/put! ws 32 0) (not (= (d/rb-walk ws 1 rq ft -1 tl 4) -1))) 26)
+      ((not (reject-rb-phases ws rq ft tl (list 4 11 16 99 -2 -1))) 27)
+      ((not (= (rb-at ws rq ft tl 3 -5) -1)) 28)
+      ((not (= (rb-at ws rq ft tl 6 4294967296) -1)) 29)
+      ((not (= (rb-probe ws rq ft tl 0 1 (list (cons 35 200) (cons 37 1) (cons 38 199))) -1)) 30)
+      ((or (not (= (rb-probe ws rq ft tl 14 1 (list (cons 0 7) (cons 4 -2))) -1))
+           (not (= (b/slot ws 32) -1))) 31)
+      ((not (= (rb-probe ws rq ft tl 2 0 (list (cons 39 67108865))) -1)) 32)
+      (t 0)))
+
+  ;; Pin null pointers, invalid initial/resumed phases and reply lengths.
+  (def- scan-entry-edges ((ws int) (rq int)) -> i64 !ffi
+    (cond
+      ((not (= (d/sl-walk 0 0 rq) -1)) 33)
+      ((or (not (= (d/sl-walk ws 0 0) -1)) (not (= (b/slot ws 2) -1))) 34)
+      ((progn (b/put! ws 2 7) (not (= (d/sl-walk ws 0 rq) -1))) 35)
+      ((progn
+         (b/clear ws 96) (b/words! ws 0 (list 100 0 2)) (b/words! ws 8 (list 90 5))
+         (not (= (d/sl-walk ws 1 rq) -1))) 36)
+      ((progn
+         (b/clear ws 96) (b/words! ws 0 (list 100 0 1))
+         (not (= (d/sl-walk ws -1 rq) -1))) 37)
+      (t 0)))
+
+  ;; Verify every pinned walker edge; the long frame sequence is checked by the caller.
+  (def walker-edges ((post-budget bool)) -> i64 !ffi
+    (b/with-buffers ((ws 384) (rq 56) (ft 4116) (tl 4) (sw 96) (sq 32))
+      (if post-budget
+        (let ((rc (scan-crc-edges sw sq)))
+          (if (= rc 0) (rb-crc-edges ws rq ft tl) rc))
+        (let ((rc (rb-entry-edges ws rq ft tl)))
+          (if (= rc 0) (scan-entry-edges sw sq) rc)))))
+
+  ;; The four ADRS I/O modes use distinct fixed record lengths.
+  (def- io-size ((mode i64)) -> i64 (at (vec 24 48 8 4) mode))
+
+  ;; Compare a successful encoding against expected bytes and untouched tail bytes.
+  (def- io-store ((rng int) (m i64) (n i64) (in int) (out int) (ab int) (v int)) -> i64 !ffi
+    (b/copy out in 48)
+    (b/put! v 0 (b/rnd rng))
+    (b/put! v 1 (b/rnd rng))
+    (cond
+      ((not (= (adrs-io 1 m out n ab v) 1)) 7)
+      ((or (and (or (<= m 1) (and (= m 2) (> (b/slot ab 1) 0)))
+                (not (= (b/slot out 0) (b/slot v 0))))
+           (and (= m 2) (= (b/slot ab 1) 0) (not (b/bytes-equal out in 8)))
+           (and (= m 3) (not (= (b/u32-at out 0) (b/u32-at v 0))))
+           (not (b/bytes-equal (ffi-ptr-add out n) (ffi-ptr-add in n) (fx- 48 n)))) 8)
+      (t 0)))
+
+  ;; Preserve the full i64 seed stream, load semantics and load/store round-trip count.
+  (def- io-sweep ((rng int) (counts int) (in int) (out int) (ab int) (v int) (i i64))
+      -> i64 (!ffi !io)
+    (if (= i 20000) 0
+      (progn
+        (b/random-bytes! in rng 0 48)
+        (b/clear v 48)
+        (let* ((m (b/rnd-mod rng 4)) (n (io-size m))
+               (a0 (b/rnd-mod rng 1000)) (a1 (b/rnd-mod rng 3))
+               (a2 (b/rnd-mod rng 3)) (a3 (b/rnd-mod rng 2))
+               (pt (b/slot in 0)) (pe (ffi-read-u64 in 8))
+               (want (if (and (= m 1) (or (< pt -1152921504606846976) (> pt 1152921504606846975)
+                                           (> pe 1152921504606846975))) 0 1)))
+          (b/words! ab 0 (list a0 a1 a2 a3))
+          (let ((got (adrs-io 0 m in n ab v)))
+            (cond
+              ((or (not (= got want))
+                   (and (= got 1)
+                        (or (not (= (b/slot v 3) a2)) (not (= (b/slot v 4) a3))
+                            (and (= m 0) (not (= (b/slot v 0) a0)))
+                            (and (= m 2) (not (= (b/slot v 0) (if (= a2 0) 0 pt)))))))
+               (print (cat "[FAIL] core_s hc io load m=" (str m))) 6)
+              ((= got 1)
+               (let ((rc (io-store rng m n in out ab v)))
+                 (if (not (= rc 0)) rc
+                   (progn
+                     (b/bump! counts 0 t)
+                     (io-sweep rng counts in out ab v (fx+ i 1))))))
+              (t (io-sweep rng counts in out ab v (fx+ i 1)))))))))
+
+  ;; Reject invalid mode or null/short buffers for both read and write directions.
+  (def- invalid-io-directions ((g int) (ab int) (v int) (mode i64) (n i64)) -> i64 !ffi
+    (if (= mode 4) 0
+      (let ((ok (and (= (adrs-io n mode 0 (io-size mode) ab v) 0)
+                     (= (adrs-io n mode g (fx- (io-size mode) 1) ab v) 0)
+                     (= (adrs-io n mode g -1 ab v) 0)
+                     (= (adrs-io n mode g (io-size mode) 0 v) 0)
+                     (= (adrs-io n mode g (io-size mode) ab 0) 0))))
+        (cond ((not ok) 14)
+              ((= n 0) (invalid-io-directions g ab v mode 1))
+              ((or (not (= (adrs-io -1 mode g (io-size mode) ab v) 0))
+                   (not (= (adrs-io 3 mode g (io-size mode) ab v) 0))) 15)
+              (t (invalid-io-directions g ab v (fx+ mode 1) 0))))))
+
+  ;; The query direction only needs metadata and treats both endpoints as inclusive.
+  (def- query-io-edges ((g int) (v int) (a int) (m i64)) -> i64 !ffi
+    (if (= m 4) 0
+      (let ((n (io-size m)))
+        (b/words! a 0 (list 0 1 1 0 67108948))
+        (cond
+          ((or (not (= (adrs-io 2 m 0 0 a 0) n)) (not (= (adrs-io 2 m g n a v) n))) 18)
+          (t
+           (b/put! a 0 67108948) (b/put! a 4 0)
+           (cond
+             ((not (= (adrs-io 2 m 0 0 a 0) n)) 18)
+             (t
+              (b/put! a 0 67108949)
+              (cond
+                ((not (= (adrs-io 2 m 0 0 a 0) 0)) 19)
+                ((progn (b/put! a 0 -1) (not (= (adrs-io 2 m 0 0 a 0) 0))) 19)
+                ((progn (b/put! a 0 0) (b/put! a 4 67108949) (not (= (adrs-io 2 m 0 0 a 0) 0))) 19)
+                ((progn (b/put! a 4 -9223372036854775808) (not (= (adrs-io 2 m 0 0 a 0) 0))) 19)
+                (t (query-io-edges g v a (fx+ m 1)))))))))))
+
+  ;; Verify invalid calls leave byte and word outputs alone.
+  (def- io-edges () -> i64 !ffi
+    (b/with-buffers ((g 48) (expect 48) (ab 32) (v 48) (ve 48) (a5 40) (a6 40))
+      (b/fill g 165 48) (b/fill expect 165 48)
+      (b/words! ab 0 (list 5 1 1 0))
+      (b/words! v 0 (list 1 2 3 4 5 6))
+      (b/copy ve v 48)
+      (cond
+        ((or (not (= (adrs-io 0 4 g 48 ab v) 0)) (not (= (adrs-io 0 -1 g 48 ab v) 0))
+             (not (= (adrs-io 1 4 g 48 ab v) 0)) (not (= (adrs-io 1 -1 g 48 ab v) 0))) 9)
+        (t
+         (let* ((bad (invalid-io-directions g ab v 0 0))
+                (query (if (= bad 0) (query-io-edges g v a5 0) bad)))
+           (cond
+             ((not (= query 0)) query)
+             ((or (not (= (adrs-io 2 4 0 0 a6 0) 0)) (not (= (adrs-io 2 -1 0 0 a6 0) 0))
+                  (not (= (adrs-io 2 0 0 0 0 0) 0))) 19)
+             ((not (b/bytes-equal g expect 48)) 16)
+             ((not (b/bytes-equal v ve 48)) 17)
+             (t 0)))))))
+
+  ;; Run the 20,000 seeded round trips followed by the I/O rejection cases.
+  (def hc-io-check ((rng int) (counts int)) -> i64 (!ffi !io)
+    (b/with-buffers ((in 48) (out 48) (ab 32) (v 48))
+      (let ((rc (io-sweep rng counts in out ab v 0)))
+        (if (= rc 0) (io-edges) rc)))))

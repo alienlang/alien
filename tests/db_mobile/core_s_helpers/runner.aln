@@ -5,7 +5,7 @@
   (import sh :as sh)
   (import str :as s)
   (import san_probe :as sp)
-  (export run-c-drv run-core-s-walk-check run-walk-list walk-spec wd-objs)
+  (export run-core-s-walk-check run-walk-list walk-spec wd-objs)
 
   ;; Construct one walker driver spec {label, stem, suite path, extra objs, pass banner, section, mutants}.
   (def walk-spec ((wd str) (lbl str) (stem str) (suite str) (extra (? str)) (pass str) (sec str)
@@ -17,15 +17,6 @@
   ;; Join workdir wd with each object filename in names in source order.
   (def wd-objs ((wd str) (names (list str))) -> (list str)
     (if (null names) nil (cons (sh/path-join wd (car names)) (wd-objs wd (cdr names)))))
-
-  ;; Write C driver source src to wd/<name>.c, build and run it via run-asan-drv, and print stdout on pass.
-  (def run-c-drv ((root str) (wd str) (cc str) (name str) (src str) (objs (list str)) (args (list str)) (tag str))
-      -> i64 (!io !fs !fs-ro !exec)
-    (let* ((drv-c (sh/path-join wd (cat name ".c")))
-           (_w (write-file drv-c src))
-           (out (run-asan-drv cc (sh/path-join root "ext/db_mobile/core") name (cons drv-c objs)
-                              (sh/path-join wd name) args tag)))
-      (if (null out) 1 (progn (print out) 0))))
 
   ;; Build the source and object inputs with strict C11 (ASan/UBSan when available), run it with args, and return its stdout when
   ;; it exits 0 printing tag, else print a diagnostic and return nil.

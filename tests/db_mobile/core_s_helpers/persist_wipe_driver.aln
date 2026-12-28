@@ -1,0 +1,110 @@
+;;; Probe the initialized checkpoint heap wipe prefix, cancellation, and moved sensitive scratch.
+
+(import core_s_helpers.diff_buffers :as b)
+(import adm_test_ffi :as tf)
+(import wb_env :as en)
+(import adm_abi :only (abi-callback))
+
+(extern-c persist "ckpt_persist_locked"
+  ((h c-ptr) (names c-ptr) (src c-ptr) (sizes c-ptr) (meta c-ptr) (man c-ptr) (flush bool)) -> i32)
+(extern-c real-wipe "adm_seal_wipe_bytes" ((p c-ptr) (n u64)) -> void)
+(extern-c cancel "adm_db_request_ckpt_cancel" ((h c-ptr)) -> void)
+(extern-c thread-id "pthread_self" () -> u64)
+
+;; Every callback runs synchronously on the driver thread; word 1 holds its independently allocated state.
+(def- state () -> int !ffi (tf/word 1))
+
+;; Observe only the heap wipe, excluding the sensitive scratch that moves on the first reply.
+(def- wipe-spy ((p int) (size int)) -> i64 !ffi
+  (let ((s (state)) (n (if (fixnump size) size (error "wipe size out of range"))))
+    (if (= p (b/slot s 7))
+      (b/put! s 7 0)
+      (progn
+        (b/bump! s 4 t)
+        (b/put! s 5 n)
+        (b/put! s 6 (if (or (= n 0)
+                            (and (= (ffi-read-u8 p 0) 90)
+                                 (b/bytes-equal p (ffi-ptr-add p 1) (- n 1)))) 1 0))))
+    (real-wipe p n)
+    0))
+
+(export-c "persist_wipe_spy" wipe-spy ((p c-ptr) (n u64)) -> i64)
+
+;; Stream the same 4096-byte ADMR chunks and request cancellation at the original boundary.
+(def- mock-exec ((eh int) (req int) (rl int) (dst int) (cap int)) -> int !ffi
+  (let* ((s (state)) (chunks (+ (b/slot s 1) 1))
+         (total (b/slot s 3)) (done (>= (* chunks 4096) total)))
+    (if (< cap 4136) -1
+      (progn
+        (ffi-write-bytes dst 4 "ADMR")
+        (ffi-write-i32 dst 4 1)
+        (ffi-write-i32 dst 8 4136)
+        (ffi-write-i32 dst 12 0)
+        (ffi-write-u8 dst 16 7)
+        (ffi-write-i32 dst 17 3)
+        (ffi-write-u8 dst 21 6)
+        (ffi-write-i32 dst 22 4096)
+        (b/fill (ffi-ptr-add dst 26) 90 4096)
+        (ffi-write-u8 dst 4122 3)
+        (ffi-write-i64 dst 4123 total)
+        (ffi-write-u8 dst 4131 (if done 2 1))
+        (ffi-write-i32 dst 4132 (tf/adm-crc32c dst 4132))
+        (b/put! s 1 chunks)
+        (if (= chunks (b/slot s 2)) (cancel (b/slot s 0)) nil)
+        4136))))
+
+;; Set up an inert direct shell and sealed handle using the executor's own debug-layout member table.
+(def- run-case ((e en/Env) (s int) (total i64) (cancel-at i64) (status i64)
+                (chunks i64) (wipe i64) (in-scratch bool)) -> i64 (!ffi !io)
+  (b/with-buffers ((shell (en/size e "AdmShell")) (h (en/size e "AdmDbHandle"))
+                   (names 192) (sources 24) (sizes 24) (meta 48) (man 8))
+    (b/clear s 64)
+    (b/words! s 0 (list h 0 cancel-at total))
+    (en/s1! e shell "AdmShell.use_r1_direct" 1)
+    (en/s1! e shell "AdmShell.direct_caller_mode" 1)
+    (en/s8! e shell "AdmShell.owner_tid" (thread-id))
+    (en/s1! e shell "AdmShell.thread_running" 1)
+    (en/s8! e shell "AdmShell.r1_exec_into" (abi-callback "AdmShell.r1_exec_into" mock-exec))
+    (en/s8! e h "AdmDbHandle.shell" shell)
+    (en/s1! e h "AdmDbHandle.sealed" 1)
+    (en/s8! e h "AdmDbHandle.engine_handle" 1)
+    (ffi-write-bytes names 12 "seg-9-0.adms")
+    (b/put! meta 5 1)
+    (let ((src (if in-scratch
+                 (let ((scratch (b/alloc 64)))
+                   (en/s1! e h "AdmDbHandle.scratch_sensitive" 1)
+                   (en/s8! e h "AdmDbHandle.scratch_buf" scratch)
+                   (en/s8! e h "AdmDbHandle.scratch_cap" 64)
+                   (b/put! s 7 scratch)
+                   (ffi-write-ptr scratch 0 (ffi-ptr-add scratch 32))
+                   scratch)
+                 sources)))
+      (let ((got (persist h names src sizes meta man nil)))
+        (b/release (en/g8 e h "AdmDbHandle.scratch_buf"))
+        (if (and (= got status) (= (b/slot s 1) chunks) (= (b/slot s 4) 1)
+                 (= (b/slot s 5) wipe) (= (b/slot s 6) 1) (= (b/slot s 7) 0))
+          0
+          (progn
+            (print (cat "[FAIL] ckpt persist wipe tot=" (str total) " cancel_at=" (str cancel-at)
+                        " scr=" (if in-scratch "1" "0") ": st=" (str got)
+                        " chunks=" (str (b/slot s 1)) " wipes=" (str (b/slot s 4))
+                        " len=" (str (b/slot s 5)) " filled=" (str (b/slot s 6))))
+            1))))))
+
+;; Preserve all four cases and their exact comparison banner, releasing state on failure too.
+(def main () -> i64 (!ffi !io !fs-ro)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) 2
+      (b/with-buffers ((s 64))
+        (tf/set-word! 1 s)
+        (let* ((e (en/make-env (en/load-layout (car args)) 0 0 0 0))
+               (a (run-case e s 1048576 1 -20 1 4096 nil))
+               (b (if (= a 0) (run-case e s 1048576 3 -20 3 12288 nil) a))
+               (c (if (= b 0) (run-case e s 8192 0 -6 2 8192 nil) b))
+               (r (if (= c 0) (run-case e s 1048576 1 -20 1 4096 t) c)))
+          (tf/set-word! 1 0)
+          (if (= r 0)
+            (print (cat "[PASS] adm_core.c ckpt persist heap wipe "
+                        "(cancel after 1 / 3 chunks wipes 4096 / 12288 of 1048576 bytes; "
+                        "a full 8192-byte stream wipes 8192; no src read after the scratch moves)")) nil)
+          r)))))

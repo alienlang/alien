@@ -9,7 +9,7 @@
   (import str :as s)
   (import san_probe :as sp)
   (import c_core.c_core_objs :as co)
-  (export driver-objs run-driver)
+  (export driver-objs run-driver write-layout redirect-all)
 
   ;; Run argv; its standard output, or nil after a report of its failure.
   (def- run-tool ((label str) (argv (list str))) -> (? str) (!io !exec)
@@ -120,7 +120,7 @@
                       (if (has names (at r 0)) (cons (cat (get names (at r 0)) (at r 1) " " (at r 2) "\n") acc) acc)))))
 
   ;; Write the layout of the structs of obj to path.
-  (def- write-layout ((obj str) (path str)) -> bool (!io !fs !exec)
+  (def write-layout ((obj str) (path str)) -> bool (!io !fs !exec)
     (let ((txt (run-tool "wb_core layout" (list "readelf" "--debug-dump=info" obj))))
       (if (null txt)
         nil
@@ -147,13 +147,14 @@
   ;; True iff the variant has the seal engine.
   (def- sealed-p ((variant str)) -> bool (not (equal variant "plain")))
 
-  ;; asm with the calls of from sent to to, in the spellings of gcc and clang with and without a PLT.
+  ;; asm with the calls of from sent to to, in the spellings of gcc and clang with and without a PLT, and of AArch64.
   (def- redirect ((asm str) (from str) (to str)) -> str
     (->> asm
          (retarget from to "call" "")
          (retarget from to "call" "@PLT")
          (retarget from to "callq" "")
-         (retarget from to "callq" "@PLT")))
+         (retarget from to "callq" "@PLT")
+         (retarget from to "bl" "")))
 
   ;; Replace one spelling of call only when it takes up the entire line.
   (def- retarget ((from str) (to str) (op str) (sfx str) (asm str)) -> str
@@ -195,11 +196,14 @@
             ((and (fx= (len words) 2) (s/starts-with (cadr words) prefix)) (sub (cadr words) (len prefix) (len (cadr words))))
             (t ""))))
 
+  ;; The function type of a symbol. GCC writes it with a percent sign for AArch64.
+  (def- has-type-p ((arg str)) -> bool (or (equal arg "@function") (equal arg "%function")))
+
   ;; Match the entire label or exact GCC/Clang metadata operands. No quotes, comments or extra statements are grammar tokens.
   (def- harmless-p ((l str) (sym str)) -> bool
     (and (asm-text-p l 0)
          (let* ((words (s/split-ws l)) (op (car words)))
-           (cond ((equal op ".type") (equal (metadata-arg words sym) "@function"))
+           (cond ((equal op ".type") (has-type-p (metadata-arg words sym)))
                  ((equal op ".size") (size-expr-p (metadata-arg words sym) sym))
                  ((or (equal op ".globl") (equal op ".extern") (equal op ".addrsig_sym")) (equal (cdr words) (list sym)))
                  (t (equal words (list (cat sym ":"))))))))
@@ -219,9 +223,13 @@
     (let ((metadata "\t.globl\ttarget\n\t.extern\ttarget\n\t.type\ttarget, @function\n\t.type\ttarget,@function\ntarget:\n\t.size\ttarget, .-target\n\t.size\ttarget, .Lfunc_end42-target\n\t.addrsig_sym target\n")
           (bad (list ".globl target;\tcall\ttarget" "#\tcall\ttarget" "target: # note" ".asciz \"target\""
                      ".size target, '\"' ; .byte '\"'" ".size target, /* \" */ 4 ; .byte '\"'"
-                     ".size target, .-target+1" ".size target, .Lfunc_endx-target" ".globl target other" ".type target, @object")))
+                     "\tb\ttarget" ".size target, .-target+1" ".size target, .Lfunc_endx-target"
+                     ".globl target other" ".type target, @object")))
       (and (equal (redirect "\tcall\ttarget\n\tcall\ttarget\n" "target" "hook") "\tcall\thook\n\tcall\thook\n")
+           (equal (redirect "\tbl\ttarget\n\tbl\ttarget2\n" "target" "hook")
+                  "\tbl\thook\n\tbl\ttarget2\n")
            (equal (other-use metadata "target" 0) "")
+           (equal (other-use "\t.type\ttarget, %function\n" "target" 0) "")
            (reject-lines-p bad))))
 
   ;; Each fixture must remain untouched by the call rewriter and be reported as a residual use.
@@ -232,7 +240,7 @@
                (reject-lines-p (cdr ls))))))
 
   ;; asm with all of rs redirected, or nil when adm_core.c does not call one of them, or not only directly.
-  (def- redirect-all ((asm str) (rs (list (pair str str)))) -> (? str) !io
+  (def redirect-all ((asm str) (rs (list (pair str str)))) -> (? str) !io
     (if (null rs)
       asm
       (let* ((sym (car (car rs))) (next (redirect asm sym (cdr (car rs)))) (other (other-use next sym 0)))
