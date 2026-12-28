@@ -17,6 +17,8 @@
 ;;; Topic checks live beside this file in sync_test_*.aln.
 
 (import sync_fixtures :as f)
+(import db_mobile.sync_persist :as sp)
+(import sync_test_replicas :only (TBLS put1 put2 cell gran))
 (import sync_test_responder :only (g-binding g-receive-once g-limits g-wide-rows g-clock-and-resend
                                    g-budget-and-order))
 (import sync_test_passes :only (g-reconcile g-paused g-manager g-final-roots))
@@ -25,6 +27,18 @@
 (import sync_test_merge :only (g-merge-changed-stamps g-cell-insert-and-join g-row-version-ties g-push-ack-order
                                g-cell-quarantine-sources g-at-skew-limit g-zero-accepted-stamp g-skew-limit-overflow))
 (import sync_test_heap :only (g-heap-total-tombstones g-responder-budget-exact))
+
+;; A replica without a table diffs as if the table were empty: its rows are all changes, in table order. A table that only
+;; the old replica has adds nothing.
+(def- g-extract-from-older-schema () -> bool
+  (let* ((old (put1 (f/replica 91 33 (list (car (TBLS))) nil) 1 "kept" 1.0 5000))
+         (both (f/replica 91 33 (TBLS) nil))
+         (new (put2 (put2 (put1 (put1 both 1 "kept" 1.0 5000) 2 "new" 2.0 5001) 2 7 "x" 5002) 2 8 "y" 5003)))
+    (and (equal (sp/sync-extract-changed-rows old new)
+                (list (cons 1 (cell new 2)) (cons 2 (gran new 2 7)) (cons 2 (gran new 2 8))))
+         (equal (sp/sync-extract-changed-rows both new)
+                (list (cons 1 (cell new 1)) (cons 1 (cell new 2)) (cons 2 (gran new 2 7)) (cons 2 (gran new 2 8))))
+         (null (sp/sync-extract-changed-rows new old)))))
 
 ;; Return 0 when all groups pass; a failed check stops the run before that.
 (def main () -> i64
@@ -39,5 +53,6 @@
            (f/chk "zero accepted stamp" (g-zero-accepted-stamp))
            (f/chk "overflowing skew limit" (g-skew-limit-overflow))
            (f/chk "heap total tombstones" (g-heap-total-tombstones))
-           (f/chk "responder exact budget boundary" (g-responder-budget-exact)))
+           (f/chk "responder exact budget boundary" (g-responder-budget-exact))
+           (f/chk "rows changed since an older schema" (g-extract-from-older-schema)))
     0 1))

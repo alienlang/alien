@@ -387,6 +387,28 @@
          (ok-with (lg/adml-scan-chunk top 0 1 (salt-a) mx 0 mx mx -1 nil 100 nil)
            (lambda (pr) (and (fx= (cdr pr) -1) (lg/scan-tail-ended (car pr))))))))
 
+;; Group 11: beyond an unrecorded stop, even a pre-cut frame needs a good payload CRC to count as an overlap.
+(def- g-precut-overlap-crc () -> bool
+  (let* ((raw (log-a 1 (list "a" "b"))) (off (frame-off 1 1)))
+    (and (equal (scan-x raw 2 1 1 nil 10) "log-corrupt: frame beyond the bound overlaps the next log")
+         (equal (scan-x (flip raw (fx+ off 20)) 2 1 1 nil 10) (ok-clean off)))))
+
+;; Group 12: a streamed chunk with more input to come ends at a damaged pre-cut frame beyond an unrecorded stop. It must
+;; not pause for more bytes: the frame is whole, and so is the one after it.
+(def- g-precut-overlap-stream () -> bool
+  (let* ((raw (log-a 1 (list "a" "b" "c"))) (off (frame-off 1 1))
+         (chunk (lambda ((s str)) -> (res/Result (pair lg/Scan i64) lg/LogErr)
+                  (lg/adml-scan-chunk s 0 1 (salt-a) 1 0 2 1 1 nil 10 nil))))
+    (and (res/err-p (chunk raw))
+         (ok-with (chunk (flip raw (fx+ off 20)))
+           (lambda (pr)
+             (and (fx= (cdr pr) -1) (fx= (lg/scan-last-lsn (car pr)) 1) (fx= (lg/scan-end-offset (car pr)) off)
+                  (not (lg/scan-tail-ended (car pr))))))
+         ;; Without its last payload byte and trailer, the same frame may still be good, so the scan does pause.
+         (ok-with (chunk (sub raw 0 (fx+ off 20)))
+           (lambda (pr) (and (fx= (cdr pr) 0) (fx= (lg/scan-end-offset (car pr)) off)))))))
+
 ;; Run every group; return 0 when all pass, else the 1-based index of the first failing group.
 (def main () -> i64
-  (run-groups (list g-header g-frame g-decode g-limit g-scan g-corrupt g-cut g-edges g-skip g-chunk) 1))
+  (run-groups (list g-header g-frame g-decode g-limit g-scan g-corrupt g-cut g-edges g-skip g-chunk
+                    g-precut-overlap-crc g-precut-overlap-stream) 1))

@@ -341,7 +341,34 @@
          (fx= (bytes-u32-at raw-2 8) 2) (fx= (bytes-u32-at raw-2 12) 10) (fx= (char-code-at raw-2 87) 1)
          (fx= (bytes-u32-at raw-2 109) 20) (err= (v/schema-fingerprint (list s1 s1)) 4))))
 
+;; Group 8: inactive bounds count in migration prefixes, and index validation precedes the synced width check.
+(def- g-limit-and-index-precedence () -> bool
+  (let* ((a (mk-lim-t 'i64 (no-limit)))
+         (b (mk-lim-t 'i64 (v/make-collimit nil 7 nil -3 5)))
+         (ids (v/mobiletable-col-ids a))
+         (wide (sync-tbl 1 "wide" (v/SyncRow) 'row "id" 1048576))
+         (sc (v/mobiletable-schema wide))
+         (idx (dbt/make-indexdef "bad" "absent" t))
+         (bad (v/make-mobiletable
+                (dbt/make-tableschema 1 "wide" 1 "id" (dbt/tableschema-cols sc) (list idx) 'row)
+                (v/mobiletable-col-ids wide) (v/mobiletable-limits wide) (v/SyncRow)
+                (list (v/make-mobileindex idx nil 1)) 0)))
+    (and (not (v/mig-prefix-vecs-ok-p ids ids (v/mobiletable-limits a) (v/mobiletable-limits b) 0 2))
+         (v/mt-exact-eq-p a b)
+         (err= (v/validate-table wide) 18)
+         (err= (v/table-worst-row-bytes bad) 21))))
+
+;; Group 9: the raw and mobile definitions of an index must agree on its order, in the schema and between tables.
+(def- g-index-order () -> bool
+  (let* ((idx (lambda ((ordered? bool)) -> dbt/IndexDef (dbt/make-indexdef "ix" "id" ordered?)))
+         (tbl (lambda ((mobile? bool) (raw? bool)) -> v/MobileTable
+                (local-tbl 1 "tbl" (list (v/make-mobileindex (idx mobile?) nil 1)) (list (idx raw?)) 0))))
+    (and (res/ok-p (v/validate-table (tbl t t))) (res/ok-p (v/validate-table (tbl nil nil)))
+         (err= (v/validate-table (tbl t nil)) 21) (err= (v/validate-table (tbl nil t)) 21)
+         (v/mt-exact-eq-p (tbl t t) (tbl t t)) (not (v/mt-exact-eq-p (tbl t t) (tbl nil nil))))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (cond ((not (g-names)) 1) ((not (g-errors)) 2) ((not (g-schema-valid)) 3) ((not (g-schema-reject)) 4)
-        ((not (g-row-valid)) 5) ((not (g-row-reject)) 6) ((not (g-fingerprint)) 7) (t 0)))
+        ((not (g-row-valid)) 5) ((not (g-row-reject)) 6) ((not (g-fingerprint)) 7)
+        ((not (g-limit-and-index-precedence)) 8) ((not (g-index-order)) 9) (t 0)))

@@ -17,9 +17,10 @@
       `(match ,(cadr binding)
          ((res/Ok ,(car binding)) (with-ok ,(cdr bindings) ,body))
          (_ nil)))))
+;; Status of a query, zero for success.
+(def- (code-of a) ((r (res/Result a qr/QryErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (qr/qry-err-code e))))
 ;; Require an exact status, including zero for success.
-(def- (code-is a) ((r (res/Result a qr/QryErr)) (code i64)) -> bool
-  (match r ((res/Ok _) (fx= code 0)) ((res/Err e) (fx= (qr/qry-err-code e) code))))
+(def- (code-is a) ((r (res/Result a qr/QryErr)) (code i64)) -> bool (fx= (code-of r) code))
 ;; True when one expected-code table row has query and code slots.
 (def- chk-row-p ((r any)) -> bool
   (and (pairp r) (pairp (cdr r)) (null (cdr (cdr r)))))
@@ -418,11 +419,35 @@
       ((unpaged snap sid 1 acc pred nil tiny) code)
       ((qr/qry-exec-agg snap sid 1 acc pred ops tiny) code)
       ((qr/qry-exec-group snap sid 1 acc pred 1 ops tiny) code))))
+
+;; A bad budget takes precedence over a missing table in both query entry points.
+(def- g-budget-before-table ((snap en/DbSnap)) -> bool
+  (let ((sid (qr/make-snapid 99 1)) (budget (qr/make-qrybudget -1 1000 10))
+        (bad (qr/qry-err-code (qr/QryBadArg))))
+    (and (code-is (unpaged snap sid 99 (qr/AccScan) (qr/QPredTrue) nil budget) bad)
+         (code-is (qr/qry-exec-agg snap sid 99 (qr/AccScan) (qr/QPredTrue) (list (qr/AggCountStar)) budget) bad))))
+
+;; Table 1 has five columns. Index 5 is one past the last and is a bad plan wherever a query names a column. No row has
+;; the key, so only the check of the plan can refuse it.
+(def- g-column-bound ((snap en/DbSnap)) -> bool
+  (let* ((sid (qr/make-snapid 99 1)) (budget (qr/make-qrybudget 1000000 1000000 128))
+         (codes (lambda ((c i64)) -> (list i64)
+                  (let ((run (lambda ((pred qr/QPred) (sorts (list qr/SortKey)) (proj (list i64))) -> i64
+                               (code-of (qr/qry-exec snap sid 1 (qr/AccPk 99) pred sorts proj (qr/PageAll 0) budget))))
+                        (all (qr/QPredTrue)) (text (dbt/DbText "w1")))
+                    (list (run (qr/QPredIsNull c) nil nil) (run (qr/QPredEq c text) nil nil)
+                          (run (qr/QPredIn c (list text)) nil nil) (run all (list (qr/make-sortkey c nil nil)) nil)
+                          (run all nil (list c))
+                          (code-of (qr/qry-exec-agg snap sid 1 (qr/AccPk 99) all (list (qr/AggMin c)) budget)))))))
+    (and (equal (codes 4) (list 0 0 0 0 0 0)) (equal (codes 5) (list 3 3 3 3 3 3)))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (let ((snap (mk-fixture-snap)))
     (cond
       ((null snap) 99)
+      ((not (g-budget-before-table snap)) 6)
+      ((not (g-column-bound snap)) 7)
       ((not (g-access-3vl-and-budgets snap)) 1)
       ;; Reversed bounds are QryBadArg (1) before the literal can exhaust the budget (5), as it does in order.
       ((not (and (literal-range-codes-p snap 2 1 1) (literal-range-codes-p snap 1 2 5))) 5)

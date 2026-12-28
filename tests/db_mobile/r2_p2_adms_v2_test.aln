@@ -1185,6 +1185,154 @@
          (null (must-ok "WAL tombstone hides checkpoint row" (en/eng-get-row replayed 1 2)))
          (equal (must-ok "untouched checkpoint row" (en/eng-get-row replayed 1 3)) (car (cddr rows))))))
 
+;; Segment of one block: PKs -3, -1 and a non-canonical integer, then the offset pair lo, hi at byte 24, then two bytes.
+(def- small-segment ((lo i64) (hi i64)) -> str
+  (let* ((minus (lambda ((n i64)) -> str (cat (bytes-u32 (fx- 4294967296 n)) (bytes-u32 4294967295))))
+         (pay (cat (minus 3) (minus 1) (bytes-u32 0) (bytes-u32 536870912) (bytes-u32 lo) (bytes-u32 hi) "xy"))
+         (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32 1) 1 0 0 1 (len pay) 1)))
+    (must-ok "small fixture encode" (sg/adms-encode-v2 hdr pay))))
+
+;; Open a small segment eagerly, lazily, or lazily with its block already verified.
+(def- open-small ((how sym) (raw str)) -> (pair vv/VerifiedView vv/VerifiedCache)
+  (let ((ext (ext-bytes-from-str raw)) (vc (vv/vv-cache-new 7)))
+    (if (equal how 'eager)
+      (cons (cdr (must-ok "small fixture eager" (vv/vv-open-eager-any ext (sg/SEG-KIND-ROWS)))) vc)
+      (let ((e (cdr (must-ok "small fixture lazy"
+                      (vv/vv-open-lazy ext "small" (bytes-u32-at raw (fx- (len raw) 4)) vc)))))
+        (if (equal how 'cold) e
+          (cons (car e) (vv/vblkresult-vcache (vv/vv-verify-all-blocks (car e) (cdr e)))))))))
+
+;; Search two PKs from byte off: the index found, or -2 on corruption; the dirty flag; and whether block 0 is verified.
+(def- small-search ((how sym) (off i64) (target i64)) -> (list i64)
+  (let ((e (open-small how (small-segment 32 33))))
+    (bind (idx ok vc dirty _id) (vv/vv-bsearch-exact-i61 (car e) (cdr e) off 2 target)
+      (list (if ok idx -2) (if dirty 1 0) (if (vv/vv-cache-block-verified-p (car e) vc 0) 1 0)))))
+
+;; True iff eager, cold and warm lookups of the PK at byte off all give this index (-2 on corruption) and span.
+(def- small-row-p ((lo i64) (hi i64) (off i64) (target i64) (want (list i64))) -> bool
+  (let* ((raw (small-segment lo hi))
+         (same (lambda ((how sym)) -> bool
+                 (let ((e (open-small how raw)))
+                   (bind (idx a b ok _vc _dirty _id) (vv/vv-lookup-row-span (car e) (cdr e) off 24 1 32 33 target)
+                     (equal (list (if ok idx -2) a b) want))))))
+    (and (same 'eager) (same 'cold) (same 'warm))))
+
+;; Group 12: eager, cold and warm lookups refuse the same PKs and offsets. In a cold search the first read verifies the
+;; block and the read of the neighbor finds it verified, which must not lose the new bit.
+(def- g12-warm-and-eager-lookups () -> bool
+  (and (equal (small-search 'cold 0 -3) (list 0 1 1)) (equal (small-search 'warm 0 -3) (list 0 0 1))
+       (equal (small-search 'cold 8 -1) (list -2 1 1)) (equal (small-search 'warm 8 -1) (list -2 0 1))
+       (small-row-p 32 33 8 -1 (list 0 32 33)) (small-row-p 32 33 8 4 (list -1 0 0))
+       (small-row-p 32 33 16 1 (list -2 0 0)) (small-row-p 31 33 8 -1 (list -2 0 0))
+       (small-row-p 32 34 8 -1 (list -2 0 0)) (small-row-p 33 32 8 -1 (list -2 0 0))))
+
+;; Open three blocks with 8 bytes across the end of block 0, read as the offset pair 131080, 131081 or as one unaligned PK.
+;; Block 2 holds PK 1 and the row bytes. Unless -1, bad is a payload byte to damage by one bit and
+;; warm is a block to verify first.
+(def- open-straddle ((bad i64) (warm i64)) -> (pair vv/VerifiedView vv/VerifiedCache)
+  (let* ((pad (rep-str "0" 65532 (strbuf-new 65532)))
+         (pay (cat pad (bytes-u32 131080) (bytes-u32 131081) pad (bytes-u64 1) "xy"))
+         (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32 1) 1 0 0 1 (len pay) 1))
+         (raw (must-ok "straddle fixture encode" (sg/adms-encode-v2 hdr pay)))
+         (data (if (fx< bad 0) raw (flip-at raw (fx+ (sg/ADMS-HEADER-BYTES) bad))))
+         (e (cdr (must-ok "straddle fixture open"
+                   (vv/vv-open-lazy (ext-bytes-from-str data) "straddle" (bytes-u32-at raw (fx- (len raw) 4))
+                                    (vv/vv-cache-new 7))))))
+    (if (fx< warm 0) e
+      (cons (car e) (vv/vblkresult-vcache (vv/vv-ensure-range (car e) (cdr e) (fx* warm 65536) 1))))))
+
+;; The verified bits of blocks 0, 1 and 2.
+(def- straddle-bits ((view vv/VerifiedView) (vc vv/VerifiedCache)) -> (list i64)
+  (let ((bit (lambda ((b i64)) -> i64 (if (vv/vv-cache-block-verified-p view vc b) 1 0))))
+    (list (bit 0) (bit 1) (bit 2))))
+
+;; A lookup of PK 1 reads the straddling offset pair: the intact row is found, and a damaged second offset is refused.
+(def- straddle-row-p ((damaged? bool) (warm? bool)) -> bool
+  (let* ((e (open-straddle (if damaged? 65536 -1) (if warm? 0 -1))) (view (car e)))
+    (and (equal (straddle-bits view (cdr e)) (list (if warm? 1 0) 0 0))
+         (bind (idx lo hi ok vc dirty id) (vv/vv-lookup-row-span view (cdr e) 131072 65532 1 131080 131082 1)
+           (and dirty (equal (straddle-bits view vc) (list 1 (if damaged? 0 1) 1))
+                (if damaged?
+                  (and (not ok) (equal (list idx lo hi) (list -1 0 0)) (equal id (vv/vv-id view)))
+                  (and ok (equal (list idx lo hi) (list 0 131080 131081)) (null id))))))))
+
+;; Exact and lower-bound searches read the straddling PK: the intact key is found, and a damaged second half is refused.
+(def- straddle-pk-p ((damaged? bool) (warm? bool)) -> bool
+  (let* ((e (open-straddle (if damaged? 65536 -1) (if warm? 0 -1))) (view (car e))
+         (key (fx+ 131080 (fxshl 131081 32)))
+         (check (lambda ((idx i64) (ok bool) (vc vv/VerifiedCache) (dirty bool) (id (? vv/VerifiedSegId))) -> bool
+                  (and (equal (straddle-bits view vc) (list 1 (if damaged? 0 1) 0))
+                       (if damaged?
+                         (and (not ok) (fx= idx -1) (eq dirty (not warm?)) (equal id (vv/vv-id view)))
+                         (and ok (fx= idx 0) dirty (null id)))))))
+    (and (equal (straddle-bits view (cdr e)) (list (if warm? 1 0) 0 0))
+         (bind (idx ok vc dirty id) (vv/vv-bsearch-exact-i61 view (cdr e) 65532 1 key) (check idx ok vc dirty id))
+         (bind (idx ok vc dirty id) (vv/vv-bsearch-lower-i61 view (cdr e) 65532 1 key) (check idx ok vc dirty id)))))
+
+;; Damage the first half of the PK and verify only block 1. Both searches for the PK as it now reads
+;; are refused, and no block is newly verified.
+(def- straddle-first-half-p () -> bool
+  (let* ((e (open-straddle 65532 1)) (view (car e)) (vc0 (cdr e))
+         (key (fx+ 131081 (fxshl 131081 32)))
+         (refused (lambda ((idx i64) (ok bool) (vc vv/VerifiedCache) (dirty bool)
+                           (id (? vv/VerifiedSegId))) -> bool
+                    (and (not ok) (fx= idx -1) (not dirty) (equal id (vv/vv-id view))
+                         (equal (straddle-bits view vc) (list 0 1 0))))))
+    (and (equal (straddle-bits view vc0) (list 0 1 0))
+         (bind (idx ok vc dirty id) (vv/vv-bsearch-exact-i61 view vc0 65532 1 key)
+           (refused idx ok vc dirty id))
+         (bind (idx ok vc dirty id) (vv/vv-bsearch-lower-i61 view vc0 65532 1 key)
+           (refused idx ok vc dirty id)))))
+
+;; Group 13: an offset pair or an unaligned PK that crosses a block boundary needs both blocks
+;; verified. Damage in either block is refused and leaves that block unverified, even when the other
+;; block is already verified.
+(def- g13-reads-across-blocks () -> bool
+  (and (straddle-row-p nil nil) (straddle-row-p nil t) (straddle-row-p t nil) (straddle-row-p t t)
+       (straddle-pk-p nil nil) (straddle-pk-p nil t) (straddle-pk-p t nil) (straddle-pk-p t t)
+       (straddle-first-half-p)))
+
+;; Open a checksummed two-block payload with PK 1, a non-canonical integer, and a separately verified offset pair.
+(def- open-offset-view ((key str) (lo i64) (hi i64) (damaged? bool) (vc vv/VerifiedCache))
+    -> (pair vv/VerifiedView vv/VerifiedCache)
+  (let* ((pad (rep-str "0" 65520 (strbuf-new 65520)))
+         (pay (cat (bytes-u64 1) (bytes-u32 0) (bytes-u32 536870912) pad (bytes-u32 lo) (bytes-u32 hi) "xy"))
+         (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32 1) 1 0 0 1 (len pay) 1))
+         (raw (must-ok "offset fixture encode" (sg/adms-encode-v2 hdr pay)))
+         (crc (bytes-u32-at raw (fx- (len raw) 4)))
+         (data (if damaged? (flip-at raw (fx+ (sg/ADMS-HEADER-BYTES) 65536)) raw)))
+    (cdr (must-ok "offset fixture open" (vv/vv-open-lazy (ext-bytes-from-str data) key crc vc)))))
+
+;; Checked PK lookup rejects invalid spans and CRC damage, preserving verified progress and reporting the backing ID.
+(def- bad-offset-span-p ((entry (pair vv/VerifiedView vv/VerifiedCache)) (verified-offset? bool)) -> bool
+  (let ((view (car entry)))
+    (bind (idx _lo _hi ok vc dirty id) (vv/vv-lookup-row-span view (cdr entry) 0 65536 1 65544 65545 1)
+      (and (not ok) (fx= idx -1) dirty (equal id (vv/vv-id view))
+           (vv/vv-cache-block-verified-p view vc 0)
+           (eq (vv/vv-cache-block-verified-p view vc 1) verified-offset?)))))
+
+;; Group 14: reject non-canonical integers and bad offsets, and release all cache entries outside the live set.
+(def- g14-verified-read-and-retention () -> bool
+  (let* ((good (open-offset-view "valid" 65544 65545 nil (vv/vv-cache-new 7)))
+         (low (open-offset-view "low" 65543 65545 nil (cdr good)))
+         (high (open-offset-view "high" 65544 65546 nil (cdr low)))
+         (damaged (open-offset-view "damaged" 65544 65545 t (cdr high)))
+         (v (car good)) (vc (cdr damaged))
+         (num (vv/vv-i61-at v vc 8))
+         (id (vv/vv-id v)))
+    (and (not (null id))
+         (payload-error-p (vv/vblkresult-val num)) (equal (vv/vblkresult-corrupt-id num) id)
+         (vv/vblkresult-dirty num) (vv/vv-cache-block-verified-p v (vv/vblkresult-vcache num) 0)
+         (bind (idx lo hi ok _vc _dirty _id) (vv/vv-lookup-row-span v vc 0 65536 1 65544 65545 1)
+           (and ok (fx= idx 0) (fx= lo 65544) (fx= hi 65545)))
+         (bad-offset-span-p low t)
+         (bad-offset-span-p high t)
+         (bad-offset-span-p damaged nil)
+         (fx= (vv/vv-cache-entry-count vc) 4)
+         (fx= (vv/vv-cache-entry-count (vv/vv-cache-retain-ids vc (map))) 0)
+         (let ((live (vv/vv-cache-retain-ids vc (put (map) id t))))
+           (and (fx= (vv/vv-cache-entry-count live) 1) (vv/vv-cache-has-seg-key-p live "valid"))))))
+
 ;; Expand the ordered groups inline so a trap still reports main as its caller.
 (defmacro run-groups (code group &rest remaining)
   (if (not (and (fixnump code) (fx>= code 1)))
@@ -1199,4 +1347,5 @@
   (run-groups 1 g1-envelope-and-caps g2-verified-view-and-forked-cache g3-multiblock-and-schema-and-sweep
               g4-lazy-p5-pivot-bisect g5-lifecycle-quarantine-and-action30 g6-lean-adms-v2-fixture-parity
               g7-m5-session-lookup-and-fork-safety g8-direct-mv-transcode-and-prefix-decode
-              g9-swapped-pk-fail-closed g10-snapshot-tables-parity g11-engine-point-reads))
+              g9-swapped-pk-fail-closed g10-snapshot-tables-parity g11-engine-point-reads
+              g12-warm-and-eager-lookups g13-reads-across-blocks g14-verified-read-and-retention))

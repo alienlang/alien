@@ -253,6 +253,10 @@
                 (items-rem xs 0 (fx- rem (fx+ (ADMP-SLOT-CHARGE) (fx* n (ADMP-VALUE-CHARGE)))) (fx+ depth 1)))))
            (_ rem)))))
 
+  ;; Write the tag, length and bytes of a string or byte string.
+  (def- push-blob! ((sb !strbuf) (tag i64) (s str)) -> !strbuf
+    (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb tag) (len s)) s))
+
   ;; The heap charge of a string or byte string's payload: its length plus one, rounded up to 8.
   (def- blob-charge ((n i64)) -> i64
     (fxand (fx+ n 8) -8))
@@ -283,8 +287,8 @@
       ((MvBool b) (strbuf-push-byte! sb (if b 2 1)))
       ((MvInt n) (strbuf-push-u64! (strbuf-push-byte! sb 3) n))
       ((MvReal r) (strbuf-push-f64! (strbuf-push-byte! sb 4) r))
-      ((MvStr s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 5) (len s)) s))
-      ((MvBytes b) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 6) (len b)) b))
+      ((MvStr s) (push-blob! sb 5 s))
+      ((MvBytes b) (push-blob! sb 6 b))
       ((MvList xs)
        (let ((n (vec-len xs)))
          (push-items! (strbuf-push-u32! (strbuf-push-byte! sb 7) n) xs 0 n)))))

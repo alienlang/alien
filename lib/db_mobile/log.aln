@@ -156,25 +156,26 @@
         (t (let ((lsn (lane-lsn raw (fx+ off 8))))
              (cond ((fx< lsn 0) "frame header invalid") ((fx= lsn expected) nil) (t "nonconsecutive LSN")))))))
 
-  ;; Decode and fully validate the frame at off, which must carry LSN expected. Invalid arguments give NextInvalid.
-  (def- next-at ((raw str) (off i64) (seed i64) (expected i64)) -> Next
+  ;; Validate the whole frame at off, which must carry LSN expected, without allocating. Return the offset after it,
+  ;; -1 for short input, -2 and a reason for invalid input or arguments, or -3 for a clean end.
+  (def- frame-boundary ((raw str) (off i64) (seed i64) (expected i64)) -> (values i64 (? str))
     (let ((rlen (len raw)))
       (cond
         ((or (fx< off 0) (fx> off rlen) (fx< seed 0) (not (adml-lsn-valid-p expected)))
-         (NextInvalid "frame header invalid"))
-        ((fx= off rlen) (NextEnd))
-        ((fx< (fx- rlen off) 20) (NextShort))
+         (values -2 "frame header invalid"))
+        ((fx= off rlen) (values -3 nil))
+        ((fx< (fx- rlen off) 20) (values -1 nil))
         (t (let ((bad (check-head raw off seed expected)))
              (if (not (null bad))
-               (NextInvalid bad)
-               (let* ((n (bytes-u32-at raw off)) (end (fx+ off (fx+ n 20))))
+               (values -2 bad)
+               (let* ((n (bytes-u32-at raw off)) (start (fx+ off 20)) (end (fx+ start n)))
                  (cond
-                   ((fx> (fx+ end 4) rlen) (NextShort))
-                   ;; The verified header CRC is the seed for the payload, skipping the stored CRC lane.
+                   ((fx> (fx+ end 4) rlen) (values -1 nil))
+                   ;; Continue the verified CRC across the payload, bypassing the stored CRC lane.
                    ((not (fx= (bytes-u32-at raw end)
-                              (crc32c-str (bytes-u32-at raw (fx+ off 16)) raw (fx+ off 20) n)))
-                    (NextInvalid "frame CRC mismatch"))
-                   (t (NextFrame (make-frame (bytes-u32-at raw (fx+ off 4)) expected off (fx+ end 4))))))))))))
+                              (crc32c-str (bytes-u32-at raw (fx+ off 16)) raw start n)))
+                    (values -2 "frame CRC mismatch"))
+                   (t (values (fx+ end 4) nil))))))))))
 
   ;; Skip the frame at off by its header alone, for frames at or below the checkpoint cut: the offset after it,
   ;; or -1 (too few bytes), -2 (invalid header or LSN) or -3 (clean end).
@@ -187,9 +188,18 @@
         (t (let ((end (fx+ off (fx+ (bytes-u32-at raw off) 24))))
              (if (fx> end rlen) -1 end))))))
 
+  ;; Materialize frame metadata once the header and payload have been verified.
+  (def- decoded-frame ((raw str) (off i64) (end i64) (lsn i64)) -> Frame
+    (make-frame (bytes-u32-at raw (fx+ off 4)) lsn off end))
+
   ;; Decode and fully validate the frame at off, which must carry LSN expected.
   (def adml-next ((raw str) (off i64) (salt str) (expected i64)) -> Next
-    (next-at raw off (frame-seed salt) expected))
+    (bind (end reason) (frame-boundary raw off (frame-seed salt) expected)
+      (cond
+        ((fx>= end 0) (NextFrame (decoded-frame raw off end expected)))
+        ((fx= end -3) (NextEnd))
+        ((fx= end -1) (NextShort))
+        (t (NextInvalid (or reason "frame header invalid"))))))
 
   ;; Finish a scan batch with explicit streaming tag (-1=done, 0=pause at off, >0=discard tag pre-cut bytes).
   (def- scan-out ((hdr LogHeader) (acc (list Frame)) (last i64) (off i64) (cut? bool) (tag i64))
@@ -206,44 +216,43 @@
   (def- scan-iter ((raw str) (hdr LogHeader) (seed i64) (off i64) (expected i64) (cut i64) (required i64) (stop i64)
                    (open? bool) (overlap? bool) (budget i64) (eof? bool) (acc (list Frame)))
       -> (res/Result (pair Scan i64) LogErr)
-    (let ((salt (logheader-salt hdr)))
-      (cond
-        ((fx> expected stop)
-         (if (not overlap?)
-           (scan-out hdr acc (fx- expected 1) off nil -1)
-           (match (next-at raw off seed expected)
-             ((NextFrame _) (res/Err (LogCorrupt "frame beyond the bound overlaps the next log")))
-             ((NextEnd) (if eof? (scan-out hdr acc (fx- expected 1) off nil -1) (scan-out hdr acc expected off nil 0)))
-             ((NextShort) (if eof? (scan-out hdr acc (fx- expected 1) off nil -1) (scan-out hdr acc expected off nil 0)))
-             (_ (scan-out hdr acc (fx- expected 1) off nil -1)))))
-        ((fx<= expected cut)
-         (let ((nxt (skip-at raw off salt seed expected)))
+    (cond
+      ((fx> expected stop)
+       (if (not overlap?)
+         (scan-out hdr acc (fx- expected 1) off nil -1)
+         (bind (next _reason) (frame-boundary raw off seed expected)
            (cond
-             ((fx>= nxt 0)
-              (if (fx= expected (sl/DBM-U60-MAX))
-                (scan-out hdr acc expected nxt (and open? (or (not eof?) (fx< nxt (len raw)))) -1)
-                (scan-iter raw hdr seed (fx+ nxt 0) (fx+ expected 1) cut required stop open? overlap? budget eof? acc)))
-             ((fx= nxt -3)
-              (if eof? (stop-at hdr acc expected required off nil nil) (scan-out hdr acc expected off nil 0)))
-             ((fx= nxt -1)
-              (cond
-                (eof? (stop-at hdr acc expected required off t nil))
-                ((fx< (fx- (len raw) off) 20) (scan-out hdr acc expected off nil 0))
-                (t (scan-out hdr acc expected (len raw) nil
-                             (fx- (fx+ off (fx+ (bytes-u32-at raw off) 24)) (len raw))))))
-             (t (stop-at hdr acc expected required off t "frame header invalid")))))
-        (t (match (next-at raw off seed expected)
-             ((NextFrame fr)
-              (let ((fend (frame-end fr)))
-                (cond
-                  ((fx<= budget 0) (res/Err (LogOverBudget)))
-                  ((fx= expected (sl/DBM-U60-MAX))
-                   (scan-out hdr (cons fr acc) expected fend (and open? (or (not eof?) (fx< fend (len raw)))) -1))
-                  (t (scan-iter raw hdr seed (fx+ fend 0) (fx+ expected 1) cut required stop open? overlap? (fx- budget 1) eof?
-                                (cons fr acc))))))
-             ((NextEnd) (if eof? (stop-at hdr acc expected required off nil nil) (scan-out hdr acc expected off nil 0)))
-             ((NextShort) (if eof? (stop-at hdr acc expected required off t nil) (scan-out hdr acc expected off nil 0)))
-             ((NextInvalid r) (stop-at hdr acc expected required off t r)))))))
+             ((fx>= next 0) (res/Err (LogCorrupt "frame beyond the bound overlaps the next log")))
+             ((or (fx= next -2) eof?) (scan-out hdr acc (fx- expected 1) off nil -1))
+             (t (scan-out hdr acc expected off nil 0))))))
+      ((fx<= expected cut)
+       (let ((next (skip-at raw off (logheader-salt hdr) seed expected)))
+         (cond
+           ((fx>= next 0)
+            (if (fx= expected (sl/DBM-U60-MAX))
+              (scan-out hdr acc expected next (and open? (or (not eof?) (fx< next (len raw)))) -1)
+              (scan-iter raw hdr seed (fx+ next 0) (fx+ expected 1) cut required stop open? overlap? budget eof? acc)))
+           ((fx= next -2) (stop-at hdr acc expected required off t "frame header invalid"))
+           ((or eof? (fx= next -3) (fx< (fx- (len raw) off) 20))
+            (scan-end-or-pause hdr acc expected required off (fx= next -1) eof?))
+           (t (scan-out hdr acc expected (len raw) nil
+                (fx- (fx+ off (fx+ (bytes-u32-at raw off) 24)) (len raw)))))))
+      (t
+       (bind (next reason) (frame-boundary raw off seed expected)
+         (cond
+           ((fx= next -2) (stop-at hdr acc expected required off t reason))
+           ((fx< next 0) (scan-end-or-pause hdr acc expected required off (fx= next -1) eof?))
+           ((fx<= budget 0) (res/Err (LogOverBudget)))
+           (t (let ((acc1 (cons (decoded-frame raw off next expected) acc)))
+                (if (fx= expected (sl/DBM-U60-MAX))
+                  (scan-out hdr acc1 expected next (and open? (or (not eof?) (fx< next (len raw)))) -1)
+                  (scan-iter raw hdr seed (fx+ next 0) (fx+ expected 1) cut required stop open? overlap? (fx- budget 1) eof?
+                             acc1)))))))))
+
+  ;; Pause a streaming scan at an incomplete boundary, or classify it at EOF.
+  (def- scan-end-or-pause ((hdr LogHeader) (acc (list Frame)) (expected i64) (required i64)
+                           (off i64) (short? bool) (eof? bool)) -> (res/Result (pair Scan i64) LogErr)
+    (if eof? (stop-at hdr acc expected required off short? nil) (scan-out hdr acc expected off nil 0)))
 
   ;; The scan cannot read frame expected at off.
   (def- stop-at ((hdr LogHeader) (acc (list Frame)) (expected i64) (required i64) (off i64) (cut? bool)
@@ -262,29 +271,32 @@
       ((fx> required cut) required)
       (t (fx- first 1))))
 
+  ;; Start either scan with the same required frontier, stop offset, and overlap policy.
+  (def- scan-from ((raw str) (hdr LogHeader) (off i64) (expected i64) (cut i64) (required i64)
+                   (end i64) (end-recorded? bool) (max-frames i64) (eof? bool)) -> (res/Result (pair Scan i64) LogErr)
+    (let ((open? (fx< end 0)))
+      (scan-loop raw hdr off expected cut (effective-required (logheader-first-lsn hdr) cut required end end-recorded?)
+                 (if open? (sl/DBM-U60-MAX) end) open? (and (not open?) (not end-recorded?)) max-frames eof? nil)))
+
   ;; Streaming chunk scanner sharing scan-loop with adml-scan.
   ;; When expected == 0, decodes & validates the 36-byte ADML log header at raw[0..36) first (pausing if len < 36).
   ;; Returns (Scan . tag): tag = -1 (log complete), 0 (pause at scan-end-offset), >0 (discard tag pre-cut bytes).
   (def adml-scan-chunk ((raw str) (off i64) (seq i64) (salt str) (first-lsn i64) (expected i64) (cut i64)
                         (required i64) (end i64) (end-recorded? bool) (max-frames i64) (eof? bool)) -> (res/Result (pair Scan i64) LogErr)
-    (let ((req (effective-required first-lsn cut required end end-recorded?))
-          (stop (if (fx< end 0) (sl/DBM-U60-MAX) end))
-          (open? (fx< end 0))
-          (ov? (and (fx>= end 0) (not end-recorded?))))
-      (cond
-        ((not (fx= expected 0))
-         (scan-loop raw (make-logheader seq salt first-lsn) off expected cut req stop open? ov? max-frames eof? nil))
-        ((fx< (len raw) (ADML-HEADER-BYTES))
-         (if eof? (res/Err (LogBadHeader "truncated header")) (scan-out (make-logheader seq salt first-lsn) nil 0 0 nil 0)))
-        (t
-         (match (adml-header-decode raw)
-           ((res/Err e) (res/Err (LogBadHeader e)))
-           ((res/Ok hdr)
-            (if (or (not (fx= (logheader-seq hdr) seq)) (not (equal (logheader-salt hdr) salt))
-                    (not (fx= (logheader-first-lsn hdr) first-lsn))
-                    (and (fx>= end 0) (or (fx< end (fx- first-lsn 1)) (fx< end required))))
-              (res/Err (LogBadHeader "header mismatch"))
-              (scan-loop raw hdr (ADML-HEADER-BYTES) first-lsn cut req stop open? ov? max-frames eof? nil))))))))
+    (cond
+      ((not (fx= expected 0))
+       (scan-from raw (make-logheader seq salt first-lsn) off expected cut required end end-recorded? max-frames eof?))
+      ((and (fx< (len raw) (ADML-HEADER-BYTES)) (not eof?))
+       (scan-out (make-logheader seq salt first-lsn) nil 0 0 nil 0))
+      (t
+       (match (adml-header-decode raw)
+         ((res/Err e) (res/Err (LogBadHeader e)))
+         ((res/Ok hdr)
+          (if (or (not (fx= (logheader-seq hdr) seq)) (not (equal (logheader-salt hdr) salt))
+                  (not (fx= (logheader-first-lsn hdr) first-lsn))
+                  (and (fx>= end 0) (or (fx< end (fx- first-lsn 1)) (fx< end required))))
+            (res/Err (LogBadHeader "header mismatch"))
+            (scan-from raw hdr (ADML-HEADER-BYTES) first-lsn cut required end end-recorded? max-frames eof?)))))))
 
   ;; Scan one log whose manifest entry gives its sequence number, salt and first LSN.
   (def adml-scan ((raw str) (seq i64) (salt str) (first-lsn i64) (cut i64) (required i64) (end i64)
@@ -307,9 +319,6 @@
              ((not (equal (logheader-salt hdr) salt)) (res/Err (LogSaltMismatch)))
              ((not (fx= first first-lsn)) (res/Err (LogFirstMismatch)))
              ((not (null bb)) (res/Err (LogBadBounds bb)))
-             (t (match (scan-loop raw hdr (ADML-HEADER-BYTES) first cut
-                                  (effective-required first cut required end end-recorded?)
-                                  (if (fx< end 0) (sl/DBM-U60-MAX) end) (fx< end 0)
-                                  (and (fx>= end 0) (not end-recorded?)) max-frames t nil)
+             (t (match (scan-from raw hdr (ADML-HEADER-BYTES) first cut required end end-recorded? max-frames t)
                   ((res/Err e) (res/Err e))
                   ((res/Ok pr) (res/Ok (car pr))))))))))))
