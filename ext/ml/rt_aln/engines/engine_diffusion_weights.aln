@@ -1,0 +1,194 @@
+;;; ext/ml/rt_aln/engines/engine_diffusion_weights.aln -- Checkpoint layout of the diffusion engine.
+;;;
+;;; Lists every device tensor a FLUX.1 or DiT-XL/2 checkpoint supplies: its component directory, source tensors and
+;;; shapes, how they are cut or reordered, and the weight slot kernels find it by. The slot formulas are shared with the
+;;; launch programs, so the two sides cannot disagree. Pure.
+
+(module engine_diffusion_weights
+  (import engine_diffusion_plan)
+  (import engine_diffusion_gpu)
+  (export dbl-base sgl-base dit-base res-base up-base clip-base t5-base up-channels ad-legacy-probe ad-loads
+          ad-slab-bytes ad-place)
+
+  ;; First weight slot of a FLUX double or single block, a DiT block, a VAE residual block or upsampler, and a CLIP or
+  ;; T5 layer.
+  (def dbl-base ((i i64)) -> i64 (fx+ 20 (fx* i 24)))
+  (def sgl-base ((i i64)) -> i64 (fx+ 1560 (fx* i 10)))
+  (def dit-base ((i i64)) -> i64 (fx+ 16 (fx* i 16)))
+  (def res-base ((i i64)) -> i64 (fx+ 2220 (fx* i 12)))
+  (def up-base ((u i64)) -> i64 (fx+ 2400 (fx* u 4)))
+  (def clip-base ((i i64)) -> i64 (fx+ 2510 (fx* i 12)))
+  (def t5-base ((i i64)) -> i64 (fx+ 2710 (fx* i 8)))
+  ;; Output channels of VAE up block u.
+  (def up-channels ((u i64)) -> i64 (cond ((fx< u 2) 512) ((fx= u 2) 256) (t 128)))
+
+  (def- elems ((xs (list i64)) (n i64)) -> i64 (if (null xs) n (elems (cdr xs) (fx* n (car xs)))))
+  (def- parts-elems ((ps (list (pair str (list i64)))) (n i64)) -> i64
+    (if (null ps) n (parts-elems (cdr ps) (fx+ n (elems (cdr (car ps)) 1)))))
+  ;; A tensor made of parts laid end to end, one part taken whole, and a convolution kernel.
+  (def- fused ((c str) (ps (list (pair str (list i64)))) (slot i64)) -> Load
+    (make-load c ps 0 0 nil slot (fx* 2 (parts-elems ps 0))))
+  (def- whole ((c str) (name str) (shape (list i64)) (slot i64)) -> Load (fused c (list (cons name shape)) slot))
+  (def- conv ((c str) (name str) (o i64) (i i64) (side i64) (slot i64)) -> Load
+    (load-with-nhwc (whole c (cat name ".weight") (list o i side side) slot) t))
+  ;; Weight and bias of a layer with o outputs, in slots slot and slot + 1.
+  (def- lin ((c str) (name str) (o i64) (i i64) (slot i64)) -> (list Load)
+    (list (whole c (cat name ".weight") (list o i) slot) (whole c (cat name ".bias") (list o) (fx+ slot 1))))
+  (def- norm ((c str) (name str) (n i64) (slot i64)) -> (list Load)
+    (list (whole c (cat name ".weight") (list n) slot) (whole c (cat name ".bias") (list n) (fx+ slot 1))))
+  ;; The three projections of an attention layer of width d as one matrix, and as one bias.
+  (def- qkv ((c str) (q str) (k str) (v str) (d i64) (slot i64)) -> Load
+    (fused c
+           (list (cons (cat q ".weight") (list d d)) (cons (cat k ".weight") (list d d))
+                 (cons (cat v ".weight") (list d d)))
+           slot))
+  (def- qkv-bias ((c str) (q str) (k str) (v str) (d i64) (slot i64)) -> Load
+    (fused c (list (cons (cat q ".bias") (list d)) (cons (cat k ".bias") (list d)) (cons (cat v ".bias") (list d)))
+           slot))
+
+  ;; Concatenates the lists f gives for i..n.
+  (def- each ((i i64) (n i64) (f (fn (i64) (list Load))) (acc (list (list Load)))) -> (list Load)
+    (if (fx>= i n) (flat acc nil) (each (fx+ i 1) n f (cons (f i) acc))))
+  (def- flat ((xs (list (list Load))) (acc (list Load))) -> (list Load)
+    (if (null xs) acc (flat (cdr xs) (append (car xs) acc))))
+
+  (def- flux-double ((i i64)) -> (list Load)
+    (let ((c "transformer") (b (dbl-base i)) (p (cat "transformer_blocks." (str i) ".")))
+      (append (lin c (cat p "norm1.linear") 18432 3072 b) (lin c (cat p "norm1_context.linear") 18432 3072 (fx+ b 2))
+              (list (qkv c (cat p "attn.to_q") (cat p "attn.to_k") (cat p "attn.to_v") 3072 (fx+ b 4))
+                    (qkv-bias c (cat p "attn.to_q") (cat p "attn.to_k") (cat p "attn.to_v") 3072 (fx+ b 5))
+                    (qkv c (cat p "attn.add_q_proj") (cat p "attn.add_k_proj") (cat p "attn.add_v_proj") 3072
+                         (fx+ b 6))
+                    (qkv-bias c (cat p "attn.add_q_proj") (cat p "attn.add_k_proj") (cat p "attn.add_v_proj") 3072
+                              (fx+ b 7))
+                    (whole c (cat p "attn.norm_q.weight") (list 128) (fx+ b 8))
+                    (whole c (cat p "attn.norm_k.weight") (list 128) (fx+ b 9))
+                    (whole c (cat p "attn.norm_added_q.weight") (list 128) (fx+ b 10))
+                    (whole c (cat p "attn.norm_added_k.weight") (list 128) (fx+ b 11)))
+              (lin c (cat p "attn.to_out.0") 3072 3072 (fx+ b 12))
+              (lin c (cat p "attn.to_add_out") 3072 3072 (fx+ b 14))
+              (lin c (cat p "ff.net.0.proj") 12288 3072 (fx+ b 16)) (lin c (cat p "ff.net.2") 3072 12288 (fx+ b 18))
+              (lin c (cat p "ff_context.net.0.proj") 12288 3072 (fx+ b 20))
+              (lin c (cat p "ff_context.net.2") 3072 12288 (fx+ b 22)))))
+
+  ;; A single block stores QKV and the MLP input as one matrix, and its output projection split by input: columns
+  ;; 0..3072 belong to attention and the rest to the MLP.
+  (def- flux-single ((i i64)) -> (list Load)
+    (let* ((c "transformer") (b (sgl-base i)) (p (cat "single_transformer_blocks." (str i) ".")) (d (list 3072 3072))
+           (out (cons (cat p "proj_out.weight") (list 3072 15360))))
+      (append (lin c (cat p "norm.linear") 9216 3072 b)
+              (list (fused c
+                           (list (cons (cat p "attn.to_q.weight") d) (cons (cat p "attn.to_k.weight") d)
+                                 (cons (cat p "attn.to_v.weight") d)
+                                 (cons (cat p "proj_mlp.weight") (list 12288 3072)))
+                           (fx+ b 2))
+                    (fused c
+                           (list (cons (cat p "attn.to_q.bias") (list 3072))
+                                 (cons (cat p "attn.to_k.bias") (list 3072))
+                                 (cons (cat p "attn.to_v.bias") (list 3072))
+                                 (cons (cat p "proj_mlp.bias") (list 12288)))
+                           (fx+ b 3))
+                    (whole c (cat p "attn.norm_q.weight") (list 128) (fx+ b 4))
+                    (whole c (cat p "attn.norm_k.weight") (list 128) (fx+ b 5))
+                    (make-load c (list out) 0 3072 nil (fx+ b 6) 18874368)
+                    (whole c (cat p "proj_out.bias") (list 3072) (fx+ b 7))
+                    (make-load c (list out) 3072 12288 nil (fx+ b 8) 75497472)))))
+
+  (def- flux-loads ((mc ModelConfig)) -> (list Load)
+    (let ((c "transformer") (e "time_text_embed."))
+      (append (lin c (cat e "timestep_embedder.linear_1") 3072 256 0)
+              (lin c (cat e "timestep_embedder.linear_2") 3072 3072 2)
+              (if (modelconfig-guidance mc)
+                  (append (lin c (cat e "guidance_embedder.linear_1") 3072 256 4)
+                          (lin c (cat e "guidance_embedder.linear_2") 3072 3072 6))
+                  nil)
+              (lin c (cat e "text_embedder.linear_1") 3072 768 8)
+              (lin c (cat e "text_embedder.linear_2") 3072 3072 10) (lin c "x_embedder" 3072 64 12)
+              (lin c "context_embedder" 3072 4096 14) (lin c "norm_out.linear" 6144 3072 16)
+              (lin c "proj_out" 64 3072 18) (each 0 (modelconfig-layers mc) flux-double nil)
+              (each 0 (modelconfig-single mc) flux-single nil))))
+
+  (def- dit-block ((i i64)) -> (list Load)
+    (let* ((c "transformer") (b (dit-base i)) (p (cat "transformer_blocks." (str i) ".")) (e (cat p "norm1.emb.")))
+      (append (lin c (cat e "timestep_embedder.linear_1") 1152 256 b)
+              (lin c (cat e "timestep_embedder.linear_2") 1152 1152 (fx+ b 2))
+              (list (whole c (cat e "class_embedder.embedding_table.weight") (list 1001 1152) (fx+ b 4))
+                    (qkv c (cat p "attn1.to_q") (cat p "attn1.to_k") (cat p "attn1.to_v") 1152 (fx+ b 7))
+                    (qkv-bias c (cat p "attn1.to_q") (cat p "attn1.to_k") (cat p "attn1.to_v") 1152 (fx+ b 8)))
+              (lin c (cat p "norm1.linear") 6912 1152 (fx+ b 5)) (lin c (cat p "attn1.to_out.0") 1152 1152 (fx+ b 9))
+              (lin c (cat p "ff.net.0.proj") 4608 1152 (fx+ b 11)) (lin c (cat p "ff.net.2") 1152 4608 (fx+ b 13)))))
+  (def- dit-loads ((mc ModelConfig)) -> (list Load)
+    (let ((c "transformer"))
+      (append (list (whole c "pos_embed.proj.weight" (list 1152 4 2 2) 0)
+                    (whole c "pos_embed.proj.bias" (list 1152) 1))
+              (lin c "proj_out_1" 2304 1152 2) (lin c "proj_out_2" 32 1152 4)
+              (each 0 (modelconfig-layers mc) dit-block nil))))
+
+  ;; A convolution and its bias; a residual block of ci to co channels, with a 1x1 shortcut when they differ.
+  (def- conv-pair ((name str) (o i64) (i i64) (side i64) (slot i64)) -> (list Load)
+    (list (conv "vae" name o i side slot) (whole "vae" (cat name ".bias") (list o) (fx+ slot 1))))
+  (def- residual ((p str) (ci i64) (co i64) (idx i64)) -> (list Load)
+    (let ((b (res-base idx)))
+      (append (norm "vae" (cat p ".norm1") ci b) (conv-pair (cat p ".conv1") co ci 3 (fx+ b 2))
+              (norm "vae" (cat p ".norm2") co (fx+ b 4)) (conv-pair (cat p ".conv2") co co 3 (fx+ b 6))
+              (if (fx= ci co) nil (conv-pair (cat p ".conv_shortcut") co ci 1 (fx+ b 8))))))
+  (def- up-block ((u i64)) -> (list Load)
+    (let* ((co (up-channels u)) (ci (up-channels (fx- u 1))) (p (cat "decoder.up_blocks." (str u) "."))
+           (k (fx+ 2 (fx* u 3))))
+      (append (residual (cat p "resnets.0") ci co k) (residual (cat p "resnets.1") co co (fx+ k 1))
+              (residual (cat p "resnets.2") co co (fx+ k 2))
+              (if (fx= u 3) nil (conv-pair (cat p "upsamplers.0.conv") co co 3 (up-base u))))))
+  ;; Old checkpoints name the middle attention's projections query, key, value and proj_attn.
+  (def ad-legacy-probe () -> str "decoder.mid_block.attentions.0.query.weight")
+  (def- vae-loads ((mc ModelConfig) (legacy bool)) -> (list Load)
+    (let* ((ch (modelconfig-latent-ch mc)) (a "decoder.mid_block.attentions.0.")
+           (q (cat a (if legacy "query" "to_q"))) (k (cat a (if legacy "key" "to_k")))
+           (v (cat a (if legacy "value" "to_v"))))
+      (append (if (modelconfig-post-quant mc) (conv-pair "post_quant_conv" ch ch 1 2200) nil)
+              (conv-pair "decoder.conv_in" 512 ch 3 2202) (norm "vae" "decoder.conv_norm_out" 128 2204)
+              (conv-pair "decoder.conv_out" 3 128 3 2206) (norm "vae" (cat a "group_norm") 512 2208)
+              (list (qkv "vae" q k v 512 2210) (qkv-bias "vae" q k v 512 2211))
+              (lin "vae" (cat a (if legacy "proj_attn" "to_out.0")) 512 512 2212)
+              (residual "decoder.mid_block.resnets.0" 512 512 0) (residual "decoder.mid_block.resnets.1" 512 512 1)
+              (each 0 4 up-block nil))))
+
+  (def- clip-layer ((i i64)) -> (list Load)
+    (let* ((c "text_encoder") (b (clip-base i)) (p (cat "text_model.encoder.layers." (str i) "."))
+           (a (cat p "self_attn.")))
+      (append (norm c (cat p "layer_norm1") 768 b)
+              (list (qkv c (cat a "q_proj") (cat a "k_proj") (cat a "v_proj") 768 (fx+ b 2))
+                    (qkv-bias c (cat a "q_proj") (cat a "k_proj") (cat a "v_proj") 768 (fx+ b 3)))
+              (lin c (cat a "out_proj") 768 768 (fx+ b 4)) (norm c (cat p "layer_norm2") 768 (fx+ b 6))
+              (lin c (cat p "mlp.fc1") 3072 768 (fx+ b 8)) (lin c (cat p "mlp.fc2") 768 3072 (fx+ b 10)))))
+  (def- t5-layer ((i i64)) -> (list Load)
+    (let* ((c "text_encoder_2") (b (t5-base i)) (p (cat "encoder.block." (str i) ".layer."))
+           (a (cat p "0.SelfAttention.")) (f (cat p "1.DenseReluDense.")))
+      (list (whole c (cat p "0.layer_norm.weight") (list 4096) b)
+            (qkv c (cat a "q") (cat a "k") (cat a "v") 4096 (fx+ b 1))
+            (whole c (cat a "o.weight") (list 4096 4096) (fx+ b 2))
+            (whole c (cat p "1.layer_norm.weight") (list 4096) (fx+ b 3))
+            (whole c (cat f "wi_0.weight") (list 10240 4096) (fx+ b 4))
+            (whole c (cat f "wi_1.weight") (list 10240 4096) (fx+ b 5))
+            (whole c (cat f "wo.weight") (list 4096 10240) (fx+ b 6)))))
+  (def- text-loads () -> (list Load)
+    (let ((c "text_encoder") (x "text_encoder_2"))
+      (append (list (whole c "text_model.embeddings.token_embedding.weight" (list 49408 768) 2500)
+                    (whole c "text_model.embeddings.position_embedding.weight" (list 77 768) 2501))
+              (norm c "text_model.final_layer_norm" 768 2502)
+              (list (whole x "shared.weight" (list 32128 4096) 2700)
+                    (whole x "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight" (list 32 64) 2701)
+                    (whole x "encoder.final_layer_norm.weight" (list 4096) 2702))
+              (each 0 12 clip-layer nil) (each 0 24 t5-layer nil))))
+
+  ;; Every tensor the model needs, one per slot. legacy is set when the VAE holds ad-legacy-probe.
+  (def ad-loads ((mc ModelConfig) (legacy bool)) -> (list Load)
+    (append (if (ad-flux-p mc) (flux-loads mc) (dit-loads mc)) (vae-loads mc legacy)
+            (if (modelconfig-has-te mc) (text-loads) nil)))
+
+  ;; Bytes of the slab holding ls, each tensor on a 256-byte boundary. ad-loads tops out near 2^36.
+  (def ad-slab-bytes ((ls (list Load)) (n i64)) -> i64
+    (if (null ls) n (ad-slab-bytes (cdr ls) (fx+ n (ad-align256 (load-bytes (car ls)))))))
+  ;; Addresses of ls by slot in a slab at base.
+  (def ad-place ((ls (list Load)) (base int) (m (map i64 int))) -> (map i64 int)
+    (if (null ls) m
+      (ad-place (cdr ls) (+ base (ad-align256 (load-bytes (car ls)))) (put m (load-slot (car ls)) base)))))

@@ -1,0 +1,1779 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines
+;;; tests/ml/rt_aln/engines/engine_diffusion_test.aln -- The diffusion engine on strict mock GPUs.
+;;;
+;;; Three drivers implement the engine's trait. Tracer writes one line per device command, and the checksums below are
+;;; those of the lines the shipped ext/ml/diffusion engine issues for the same runs. Mock is a pure GPU whose addresses
+;;; all lie above 2^62: it refuses dead or zero handles, checks every kernel parameter by name and type against the PTX
+;;; the emitters produce, every block dimension and every operand extent, replays graphs, and can fail any one
+;;; operation. It counts the work of each stream and refuses to free or unload anything while some of it has not been
+;;; waited for. Once it has reported a fatal code it refuses every call but the context pop. A broken rule fails that
+;;; call and all later ones. The fault sweeps fail every single driver call of every entry point in turn. Wire performs
+;;; !ffi: it keeps host buffers and the kernel parameter block in real memory, laid out as cuLaunchKernel reads them,
+;;; decodes that block by the PTX signature and hands the result to a Mock.
+
+(import macros :only (->))
+(import str :as s)
+(import engine_diffusion_plan :as p)
+(import engine_diffusion_gpu :as g)
+(import engine_diffusion_weights :as w)
+(import engine_diffusion_ops :as o)
+(import engine_diffusion :as d)
+
+(def- good ((label str) (x bool)) -> i64 (if x 1 (error (cat "FAILED: " label))))
+(def- same ((label str) (got any) (want any)) -> i64
+  (if (equal got want) 1 (error (cat "FAILED: " label ": got " (format-sexp got) ", want " (format-sexp want)))))
+(def- total ((xs (list i64)) (n i64)) -> i64 (if (null xs) n (total (cdr xs) (fx+ n (car xs)))))
+(def- zeros ((n i64)) -> str (if (fx<= n 0) "" (bytes-from-tvec (u8-vec-make n 0) 0 n)))
+(def- word ((v i64)) -> str (strbuf-to-str (strbuf-push-u32! (strbuf-new 8) v)))
+(def- words ((xs (list i64)) (out !strbuf)) -> str
+  (if (null xs) (strbuf-to-str out) (words (cdr xs) (strbuf-push-u32! out (car xs)))))
+(def- i32s ((xs (list i64))) -> str (words xs (strbuf-new 64)))
+
+;;; ---- PTX signatures ----
+
+;; Parameters of every entry point, by module number and name ("0:ad_..."), as (name . kind): P for .u64, L .s64, I
+;; .s32, F .f32.
+(type Sigs (map str (list (pair str str))))
+(def- kind-of ((ty str)) -> str
+  (case ty ("u64" "P") ("s64" "L") ("s32" "I") ("f32" "F") (else (error (cat "unknown PTX parameter type " ty)))))
+(def- params ((xs (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null xs)
+    (reverse acc)
+    (let ((ws (fields (s/split-char (string-join (s/split-char (car xs) "\n") " ") " ") nil)))
+      (params (cdr xs) (cons (cons (nth 2 ws) (kind-of (sub (nth 1 ws) 1 (len (nth 1 ws))))) acc)))))
+(def- fields ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((equal (car xs) "") (fields (cdr xs) acc))
+        (t (fields (cdr xs) (cons (car xs) acc)))))
+(def- key ((mod i64) (name str)) -> str (cat (str mod) ":" name))
+(def- sigs-of ((mod i64) (ptx str) (i i64) (m Sigs)) -> Sigs
+  (let ((at-e (string-find ptx ".entry " i)))
+    (if (fx< at-e 0)
+      m
+      (let* ((a (string-find ptx "(" at-e)) (z (string-find ptx ")" a)))
+        (sigs-of mod ptx z
+                 (put m (key mod (sub ptx (fx+ at-e 7) a)) (params (s/split-char (sub ptx (fx+ a 1) z) ",") nil)))))))
+(def- all-sigs ((m i64) (acc Sigs)) -> Sigs
+  (if (fx> m 3) acc (all-sigs (fx+ m 1) (sigs-of m (d/diffusion-ptx m) 0 acc))))
+
+(def- arg-kind ((a g/KArg)) -> str (match a ((g/ArgP _) "P") ((g/ArgL _) "L") ((g/ArgI _) "I") ((g/ArgF _) "F")))
+(def- arg-text ((a g/KArg)) -> str
+  (match a ((g/ArgP v) (cat "p" (str v))) ((g/ArgL v) (cat "l" (str v))) ((g/ArgI v) (cat "i" (str v)))
+    ((g/ArgF v) (cat "f" (str (f64->f32-bits v))))))
+(def- args-text ((xs (list g/KArg)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) " ") (args-text (cdr xs) (cons (arg-text (car xs)) acc))))
+(def- dims ((xs (list i64))) -> str (cat (str (nth 0 xs)) "," (str (nth 1 xs)) "," (str (nth 2 xs))))
+
+;;; ---- Launch traces ----
+
+(struct Tracer (lines (list str)))
+(def- line-of ((op g/Op)) -> str
+  (match op
+    ((g/Launch m k st)
+     (match k
+       ((g/Kern _ _ n gr b sm a)
+        (cat "K " (str st) " " (str m) " " n " " (dims gr) " " (dims b) " " (str sm) " " (args-text a nil)))
+       (else "?")))
+    ((g/MatMul _ x _ _ _ _ _ st)
+     (cat "G " (str st) " " (str (g/mul-kind x)) " p" (str (g/mul-x x)) " p" (str (g/mul-w x)) " p"
+          (str (g/mul-bias x)) " p" (str (g/mul-y x)) " " (str (g/mul-m x)) " " (str (g/mul-n x)) " "
+          (str (g/mul-k x)) " " (str (g/mul-epi x)) " f" (str (f64->f32-bits (g/mul-alpha x))) " f"
+          (str (f64->f32-bits (g/mul-beta x)))))
+    ((g/D2D a b n st) (cat "C " (str st) " " (str a) " " (str b) " " (str n)))
+    ((g/EvRec e st) (cat "M " (str st) " " (str e))) ((g/StreamWait st e) (cat "A " (str st) " " (str e)))
+    (else "?")))
+(impl (g/Drv Tracer)
+  (def drv ((x Tracer) (op g/Op)) -> (pair g/Ret Tracer)
+    (cons (g/make-ret 0 0 0 "") (make-tracer (cons (line-of op) (tracer-lines x))))))
+
+;; Command count and checksum of a program run through the executor.
+(def- digest ((prog (list g/Cmd))) -> (list i64)
+  (let* ((gpu (g/make-gpu (vec 1 2) (vec 11 12 13) (vec 1 2 3 4) 5 0 0 0 0 nil))
+         (r (g/exec-prog (make-tracer nil) gpu prog 0)) (ls (tracer-lines (cdr r)))
+         (text (cat (string-join (reverse ls) "\n") "\n")))
+    (list (len ls) (crc32-ieee-str 0 text 0 (len text)))))
+(def- site ((mc p/ModelConfig) (rc p/RunConfig) (sm90 bool)) -> o/Site
+  (o/ad-site mc rc (p/ad-build-schedule mc rc) (p/ad-plan-slab mc rc) 281474976710656
+             (w/ad-place (w/ad-loads mc nil) 1099511627776 (map)) sm90))
+;; Checksums of step 0, step 1 (keeping the guided epsilon), a self-advancing step, the decoder and the encoders.
+(def- trace-case ((label str) (st o/Site) (want (list (list i64)))) -> i64
+  (same (cat "launch trace of " label)
+        (append (list (digest (o/step-prog st 0 0 t nil)) (digest (o/step-prog st 1 0 t t))
+                      (digest (o/step-prog st 0 (o/ad-ptr st 10) t nil)) (digest (o/vae-prog st)))
+                (if (p/modelconfig-has-te (o/site-mc st)) (list (digest (o/text-prog st))) nil))
+        want))
+(def- t-traces () -> i64
+  (let ((fl (p/ad-flux-dev t)) (dit (p/ad-dit-xl)))
+    (total (list (trace-case "FLUX 1024" (site fl (p/ad-default-run fl 1 1024 1024 28 0 3500) nil)
+                             '((1010 3150530572) (1010 2729667196) (1010 3445988514) (1188 2642148860)
+                               (354 3270236760)))
+                 (trace-case "FLUX batch 2 on Hopper" (site fl (p/ad-default-run fl 2 1024 768 8 0 3500) t)
+                             '((919 65098484) (919 4163422424) (919 3739935865) (1309 3499307973) (354 1666177959)))
+                 (let ((small (-> fl (p/modelconfig-with-layers 1) (p/modelconfig-with-single 0))))
+                   (trace-case "FLUX batch 16 with BF16 state"
+                               (site small
+                                     (-> (p/ad-default-run small 16 64 64 4 0 1000) (p/runconfig-with-txt-len 3)
+                                         (p/runconfig-with-state-dtype 0))
+                                     nil)
+                               '((48 3454164457) (48 2260879092) (48 2270823758) (351 1603693592) (354 2750061658))))
+                 (let ((mid (p/modelconfig-with-layers fl 3)))
+                   (trace-case "FLUX 2048 on Hopper"
+                               (site mid (p/runconfig-with-txt-len (p/ad-default-run mid 1 2048 2048 2 0 3500) 100) t)
+                               '((626 3238611602) (626 422826123) (626 3508975401) (1752 1692366576)
+                                 (354 354316903))))
+                 (trace-case "DiT DPM" (site dit (p/ad-default-run dit 1 256 256 20 2 1500) nil)
+                             '((401 972270344) (401 851772667) (401 3175211712) (251 1023683998)))
+                 (trace-case "DiT DDIM batch 8 on Hopper" (site dit (p/ad-default-run dit 8 256 256 20 1 4000) t)
+                             '((289 3750970298) (289 2936257808) (289 3964269173) (826 349942871)))
+                 (trace-case "DiT DPM with BF16 state"
+                             (site dit (p/runconfig-with-state-dtype (p/ad-default-run dit 2 256 256 2 2 1500) 0) nil)
+                             '((289 1567661592) (289 3508581374) (289 1375115586) (384 155849468))))
+           0)))
+
+;; The launches of a program as kernel names with their parameters by PTX name.
+(def- bound ((sg Sigs) (prog (list g/Cmd))) -> (list str)
+  (if (null prog)
+      nil
+      (cons (match (car prog)
+              ((g/Kern _ m n _ _ _ a) (cat n (pairs-text (get-or sg (key m n) nil) a)))
+              (else "not a kernel"))
+            (bound sg (cdr prog)))))
+(def- pairs-text ((sg (list (pair str str))) (xs (list g/KArg))) -> str
+  (cond ((and (null sg) (null xs)) "") ((or (null sg) (null xs)) " wrong parameter count")
+        (t (cat " " (car (car sg)) "=" (arg-text (car xs)) (pairs-text (cdr sg) (cdr xs))))))
+;; Which region each address parameter of the setup kernels must name. A swap of any two fails here.
+(def- setup-case ((sg Sigs) (label str) (st o/Site)) -> i64
+  (let* ((r (lambda ((rid i64)) -> str (cat "=p" (str (o/ad-ptr st rid))))) (rc (o/site-rc st))
+         (n (p/ad-latent-elems (o/site-mc st) rc)) (ty (p/runconfig-state-dtype rc)))
+    (good (cat label ": regions apart")
+          (not (or (= (o/ad-ptr st 0) (o/ad-ptr st 1)) (= (o/ad-ptr st 1) (o/ad-ptr st 2)) (= (o/ad-ptr st 1) 0))))
+    (same (cat label ": setup kernels")
+          (append (bound sg (o/step-init-prog st)) (bound sg (o/cast-prog st)) (bound sg (o/inc-step-prog st)))
+          (append (list (cat "ad_step_init_e2e_kernel d_z0" (r 0) " d_lat_bf16" (r 2) " d_lat_f32" (r 1)
+                             " d_dpm_prev_x0" (r 16) " d_step_idx" (r 10) " lat_elems=l" (str n) " state_dtype=i"
+                             (str ty))
+                        (cat "ad_f32_to_bf16_kernel src" (r 1) " dst" (r 2) " n=l" (str n)))
+                  (if (fx= ty 0) (list (cat "ad_bf16_to_f32_kernel src" (r 2) " dst" (r 1) " n=l" (str n))) nil)
+                  (list (cat "ad_inc_step_idx_kernel d_step_idx" (r 10)))))))
+(def- t-setup ((sg Sigs)) -> i64
+  (let* ((fl (p/ad-flux-dev nil)) (dit (p/ad-dit-xl)) (fr (p/ad-default-run fl 1 1024 768 4 0 3500))
+         (st (site fl fr nil))
+         (dr (p/ad-default-run dit 2 256 256 4 2 1500)))
+    (total (list (same "rope kernel" (bound sg (o/rope-prog st))
+                       (list (cat "ad_flux_build_rope_kernel cos_out=p" (str (o/ad-ptr st 6)) " sin_out=p"
+                                  (str (o/ad-ptr st 7)) " S_txt=i512 Hp=i64 Wp=i48")))
+                 (good "rope tables apart" (not (= (o/ad-ptr st 6) (o/ad-ptr st 7)))) (setup-case sg "FLUX" st)
+                 (setup-case sg "FLUX BF16" (site fl (p/runconfig-with-state-dtype fr 0) nil))
+                 (setup-case sg "DiT DPM" (site dit dr nil))
+                 (setup-case sg "DiT DPM BF16" (site dit (p/runconfig-with-state-dtype dr 0) nil)))
+           0)))
+
+;;; ---- Mock GPU ----
+
+;; A live object: its kind, size, and the operations a graph holds.
+(struct Obj (kind sym) (size i64) (ops (list g/Op)))
+;; next is the next handle, above 2^62. mem holds contents by exact address, ctx the context stack, n the operations
+;; seen. Operations fail..last return rc, and operation fail2 returns rc2, so cleanup can fail after the call itself.
+;; sent counts the work given to each stream and waited how much of it has been waited for; marks has the stream and
+;; count each event was recorded at, and copy those of the last copy that uses a host buffer. poison is set once a fatal
+;; code was returned. cap collects a graph being recorded. bad lists broken rules and ran the kernels that executed.
+;; legacy names the VAE's old attention tensors, one the probe's answer, allocs the allocation nodes a graph scan
+;; reports, arch 80 or 90. serial is the last engine handle given out, fired the last operation that was failed,
+;; push-rc and pop-rc fail every context push and pop, nodes replaces the node count of a
+;; scan, tuned lists the weights of products that were timed and untuned of those that ran outside a capture without,
+;; puts lists what was written to 4-byte host buffers, mems the live allocations and makers the numbers of the
+;; operations that must hand back a handle.
+(struct Mock (next int) (live (map int Obj)) (mem (map int str)) (ctx (list int)) (n i64) (fail i64) (rc i64)
+        (last i64) (fail2 i64) (rc2 i64) (sent (map int i64)) (waited (map int i64)) (marks (map int (pair int i64)))
+        (copy (? (pair int i64))) (poison bool) (capturing bool) (cap (list g/Op)) (bad (list str)) (ran (list str))
+        (loads (list str)) (sigs Sigs) (files (map str str)) (conds (map str str)) (tensors (map int str)) (arch i64)
+        (one i64) (allocs i64) (legacy bool) (serial int) (fired (? g/Op)) (push-rc i64) (pop-rc i64) (nodes (? i64))
+        (tuned (list int))
+        (untuned (list int)) (puts (list str)) (mems (list int)) (makers (list i64)))
+
+(def- flux-json () -> str
+  (cat "{\"num_layers\":2,\"num_single_layers\":2,\"num_attention_heads\":24,"
+       "\"attention_head_dim\":128,\"in_channels\":64,\"joint_attention_dim\":4096,"
+       "\"pooled_projection_dim\":768,\"guidance_embeds\":true,\"axes_dims_rope\":[16,56,56]}"))
+(def- flux-vae-json () -> str
+  (cat "{\"latent_channels\":16,\"layers_per_block\":2,\"norm_num_groups\":32,"
+       "\"block_out_channels\":[128,256,512,512],\"use_post_quant_conv\":false,"
+       "\"scaling_factor\":0.3611,\"shift_factor\":0.1159}"))
+(def- dit-json () -> str
+  (cat "{\"num_layers\":2,\"num_attention_heads\":16,\"attention_head_dim\":72,\"in_channels\":4,"
+       "\"out_channels\":8,\"patch_size\":2,\"sample_size\":32,\"num_embeds_ada_norm\":1000,"
+       "\"norm_eps\":1e-05}"))
+(def- dit-vae-json () -> str
+  (cat "{\"latent_channels\":4,\"layers_per_block\":2,\"norm_num_groups\":32,"
+       "\"block_out_channels\":[128,256,512,512],\"scaling_factor\":0.18215}"))
+(def- clip-json () -> str
+  (cat "{\"vocab_size\":49408,\"hidden_size\":768,\"num_hidden_layers\":12,\"num_attention_heads\":12,"
+       "\"max_position_embeddings\":77,\"eos_token_id\":49407}"))
+(def- t5-json () -> str "{\"vocab_size\":32128,\"d_model\":4096,\"d_ff\":10240,\"num_layers\":24,\"num_heads\":64}")
+(def- files () -> (map str str)
+  (map "f/transformer/config.json" (flux-json) "f/vae/config.json" (flux-vae-json) "f/scheduler/scheduler_config.json"
+       "{\"use_dynamic_shifting\":true}" "f/text_encoder/config.json" (clip-json) "f/text_encoder_2/config.json"
+       (t5-json) "f/tokenizer/vocab.json" "{\"a\":0}" "d/transformer/config.json" (dit-json) "d/vae/config.json"
+       (dit-vae-json) "d/scheduler/scheduler_config.json" "{}"))
+(def- mock ((sg Sigs) (arch i64)) -> Mock
+  (make-mock 4611686018427387904 (map) (map) (list 7) 0 -1 0 0 -1 0 (map) (map) (map) nil nil nil nil nil nil nil sg
+             (files) (map) (map) arch 1 0 nil 0 nil 0 0 nil nil nil nil nil nil))
+
+(def- ret ((v int)) -> g/Ret (g/make-ret 0 v 0 ""))
+(def- blame ((m Mock) (why str)) -> Mock (mock-with-bad m (cons why (mock-bad m))))
+(def- done ((m Mock)) -> (pair g/Ret Mock) (cons (if (null (mock-bad m)) (ret 0) (g/make-ret 400 0 0 "")) m))
+(def- add ((m Mock) (k sym) (n i64) (xs (list g/Op))) -> (pair g/Ret Mock)
+  (let ((h (mock-next m)))
+    (cons (ret h)
+          (-> m (mock-with-live (put (mock-live m) h (make-obj k n xs)))
+              (mock-with-mems (if (or (eq k 'dev) (eq k 'host)) (cons h (mock-mems m)) (mock-mems m)))
+              (mock-with-next (+ h (fx+ (fxand n -1048576) 2097152)))))))
+;; CUresults that leave the context unusable, written out here so that the engine's own list is not checked by itself.
+(def- fatal-codes () -> (list i64) (list 3 4 201 214 700 702 709 710 714 715 716 717 718 719 999))
+(def- code-in ((c i64) (xs (list i64))) -> bool (and (not (null xs)) (or (fx= c (car xs)) (code-in c (cdr xs)))))
+(def- fatal-p ((c i64)) -> bool (code-in c (fatal-codes)))
+;; Work given to a stream, and how much of it has been waited for.
+(def- sent-to ((m Mock) (st int)) -> i64 (get-or (mock-sent m) st 0))
+(def- waited-to ((m Mock) (st int)) -> i64 (get-or (mock-waited m) st 0))
+(def- work ((m Mock) (st int)) -> Mock (mock-with-sent m (put (mock-sent m) st (fx+ (sent-to m st) 1))))
+(def- waited-for ((m Mock) (st int) (n i64)) -> Mock
+  (if (fx> n (waited-to m st)) (mock-with-waited m (put (mock-waited m) st n)) m))
+;; True when the work a mark stands for has been waited for.
+(def- settled ((m Mock) (mark (? (pair int i64)))) -> bool
+  (and (not (null mark)) (fx>= (waited-to m (car mark)) (cdr mark))))
+;; Streams with work nobody has waited for.
+(def- busy ((m Mock)) -> (list int) (busy-of (map-keys (mock-sent m)) m))
+(def- busy-of ((xs (list int)) (m Mock)) -> (list int)
+  (cond ((null xs) nil) ((fx> (sent-to m (car xs)) (waited-to m (car xs))) (cons (car xs) (busy-of (cdr xs) m)))
+        (t (busy-of (cdr xs) m))))
+;; Destroys an object. Only a captured graph, which no stream runs, may go while a stream is busy.
+(def- drop ((m Mock) (k sym) (h int)) -> (pair g/Ret Mock)
+  (let ((x (get (mock-live m) h)))
+    (cond
+      ((or (null x) (not (eq (obj-kind x) k))) (done (blame m (cat "free of a dead " (str k) " " (str h)))))
+      ((and (not (eq k 'graph)) (not (null (busy m))))
+       (done (blame m (cat "free of a " (str k) " under a busy stream"))))
+      (t (done (mock-with-mems (mock-with-live m (del (mock-live m) h)) (without h (mock-mems m) nil)))))))
+(def- without ((h int) (xs (list int)) (acc (list int))) -> (list int)
+  (cond ((null xs) (reverse acc)) ((= (car xs) h) (without h (cdr xs) acc))
+        (t (without h (cdr xs) (cons (car xs) acc)))))
+;; Requires a live object of kind k at handle h.
+(def- needs ((m Mock) (k sym) (h int)) -> Mock
+  (let ((x (get (mock-live m) h)))
+    (if (and (not (null x)) (eq (obj-kind x) k)) m (blame m (cat "dead " (str k) " " (str h))))))
+(def- holds ((hs (list int)) (m Mock) (k sym) (a int) (n i64)) -> bool
+  (and (not (null hs))
+       (or (let ((x (get (mock-live m) (car hs))))
+             (and (not (null x)) (eq (obj-kind x) k) (>= a (car hs)) (<= (+ a n) (+ (car hs) (obj-size x)))))
+           (holds (cdr hs) m k a n))))
+;; Requires n > 0 bytes at a to lie in one live allocation of kind k.
+(def- span ((m Mock) (k sym) (a int) (n i64) (what str)) -> Mock
+  (if (and (fx> n 0) (holds (mock-mems m) m k a n))
+      m
+      (blame m (cat what " outside live memory: " (str a) "+" (str n)))))
+(def- fetch ((m Mock) (a int) (n i64)) -> str
+  (let ((b (get-or (mock-mem m) a ""))) (if (fx>= (len b) n) (sub b 0 n) (cat b (zeros (fx- n (len b)))))))
+;; Contents over 1 MiB are not kept; nothing here reads them back.
+(def- store ((m Mock) (a int) (b str)) -> Mock
+  (mock-with-mem m (if (fx> (len b) 1048576) (del (mock-mem m) a) (put (mock-mem m) a b))))
+
+;; Pointers a kernel accepts as 0, by the PTX's own parameter names.
+(def- nullable () -> (list str)
+  (list "step_idx_ptr" "timesteps_table" "rel_bias_w" "bucket_lut" "cfg_eps_out" "prev_x0_in" "prev_x0_out"
+        "d_dpm_prev_x0"))
+(def- member ((x str) (xs (list str))) -> bool (and (not (null xs)) (or (equal x (car xs)) (member x (cdr xs)))))
+(def- check-args ((m Mock) (k str) (sg (list (pair str str))) (xs (list g/KArg))) -> Mock
+  (cond ((and (null sg) (null xs)) m) ((or (null sg) (null xs)) (blame m (cat k ": wrong parameter count")))
+        ((not (equal (cdr (car sg)) (arg-kind (car xs)))) (blame m (cat k ": wrong type for " (car (car sg)))))
+        (t (check-args (match (car xs)
+                         ((g/ArgP a)
+                          (if (and (= a 0) (member (car (car sg)) (nullable)))
+                              m
+                              (span m 'dev a 1 (cat k " " (car (car sg))))))
+                         (else m))
+                       k (cdr sg) (cdr xs)))))
+(def- block-ok ((gr (list i64)) (b (list i64))) -> bool
+  (and (fx= (len gr) 3) (fx= (len b) 3) (fx> (nth 0 gr) 0) (p/in-range (nth 1 gr) 1 65535)
+       (p/in-range (nth 2 gr) 1 65535) (p/in-range (nth 0 b) 1 1024) (fx= (nth 1 b) 1) (fx= (nth 2 b) 1)))
+(def- ptr-at ((xs (list g/KArg)) (i i64)) -> int (match (nth i xs) ((g/ArgP a) a) (else 0)))
+
+;; Runs a launch or product: checks it, then plays the few kernels whose results the engine reads.
+(def- execute ((m Mock) (op g/Op)) -> Mock
+  (match op
+    ((g/Launch h k st)
+     (match k
+       ((g/Kern _ mod n gr b sm xs)
+        (let* ((sg (get (mock-sigs m) (key mod n))) (m (needs (needs m 'mod h) 'stream st))
+               (m (if (null sg) (blame m (cat "no kernel " n)) (check-args m n sg xs)))
+               (here (equal (get-or (mock-mem m) h "") (str mod)))
+               (m (if here m (blame m (cat n " is not in its module"))))
+               (m (if (and (block-ok gr b) (p/in-range sm 0 98304)) m (blame m (cat "bad launch shape for " n))))
+               (m (mock-with-ran m (cons n (mock-ran m)))))
+          (cond ((equal n "ad_sm90_wgmma_probe_kernel") (store m (ptr-at xs 0) (word (mock-one m))))
+                ((equal n "ad_vae_conv_out_128_to_3_rgb8_kernel")
+                 (store (store m (ptr-at xs 3) (i32s (list 1077952576 16256))) (ptr-at xs 4) "RGB"))
+                (t m))))
+       (else (blame m "launch of a non-kernel"))))
+    ((g/MatMul lt x ws wsb fs fsb _ st)
+     (let* ((a (g/mul-m x)) (n (g/mul-n x)) (k (g/mul-k x)) (m (needs (needs m 'lt lt) 'stream st))
+            (m (span (span m 'dev ws wsb "GEMM workspace") 'dev fs fsb "GEMM strip"))
+            (m (span (span m 'dev (g/mul-x x) (fx* (fx* a k) 2) "GEMM x") 'dev (g/mul-w x) (fx* (fx* n k) 2)
+                     "GEMM w"))
+            (m (span m 'dev (g/mul-y x) (fx* (fx* a n) (if (fx= (g/mul-kind x) 1) 4 2)) "GEMM y")))
+       (if (fx= (g/mul-epi x) 0)
+           (if (= (g/mul-bias x) 0) m (blame m "bias without an epilogue"))
+           (span m 'dev (g/mul-bias x) (fx* n 2) "GEMM bias"))))
+    ((g/D2D a b n st)
+     (store (span (span (needs m 'stream st) 'dev b n "copy source") 'dev a n "copy") a (fetch m b n)))
+    ((g/Set8 a v n st)
+     (store (span (needs m 'stream st) 'dev a n "fill") a
+            (if (or (fx= v 0) (fx> n 4096)) "" (bytes-from-tvec (u8-vec-make n v) 0 n))))
+    ((g/EvRec e st) (needs (needs m 'event e) 'stream st)) ((g/StreamWait st e) (needs (needs m 'event e) 'stream st))
+    (else (blame m "operation cannot run on a stream"))))
+(def- replay ((m Mock) (xs (list g/Op))) -> Mock (if (null xs) m (replay (execute m (car xs)) (cdr xs))))
+;; Counts an operation as work of its stream, and marks an event there.
+(def- enqueue ((m Mock) (op g/Op)) -> Mock
+  (match op
+    ((g/Launch _ _ st) (work m st)) ((g/MatMul _ _ _ _ _ _ _ st) (work m st)) ((g/D2D _ _ _ st) (work m st))
+    ((g/Set8 _ _ _ st) (work m st)) ((g/StreamWait st _) (work m st))
+    ((g/EvRec e st) (let ((m (work m st))) (mock-with-marks m (put (mock-marks m) e (cons st (sent-to m st))))))
+    (else m)))
+(def- on-stream ((m Mock) (op g/Op)) -> (pair g/Ret Mock)
+  (if (mock-capturing m)
+      (cons (ret 0) (mock-with-cap m (cons op (mock-cap m))))
+      (let ((r (done (enqueue (execute m op) op))))
+        (match op
+          ((g/MatMul _ x _ _ _ _ tune _)
+           (let ((v (cdr r)))
+             (cons (g/make-ret (g/ret-rc (car r)) (if tune 1 0) 0 "")
+                   (if tune
+                       (mock-with-tuned v (cons (g/mul-w x) (mock-tuned v)))
+                       (mock-with-untuned v (cons (g/mul-w x) (mock-untuned v)))))))
+          (else r)))))
+
+;; Which of the engine's modules a PTX text is. A loaded module's contents are that number.
+(def- module-no ((x str) (i i64)) -> i64
+  (cond ((fx> i 3) (error "unknown PTX")) ((equal x (d/diffusion-ptx i)) i) (t (module-no x (fx+ i 1)))))
+(def- control ((m Mock) (op g/Op)) -> (? (pair g/Ret Mock))
+  (match op
+    ((g/CtxRetain) (let ((r (add m 'ctx 0 nil))) (cons (g/make-ret 0 (g/ret-val (car r)) 3 "") (cdr r))))
+    ((g/CtxPush c) (done (mock-with-ctx (needs m 'ctx c) (cons c (mock-ctx m)))))
+    ((g/CtxPop)
+     (done (if (null (cdr (mock-ctx m))) (blame m "context stack underflow") (mock-with-ctx m (cdr (mock-ctx m))))))
+    ((g/CtxRelease v)
+     (if (= v 3) (drop m 'ctx (ctx-of (map-keys (mock-live m)) m)) (done (blame m "wrong device released"))))
+    ((g/DevAttr a v)
+     (cons (ret (case a (75 (fx/ (mock-arch m) 10)) (76 (fxmod (mock-arch m) 10)) (else -1)))
+           (if (= v 3) m (blame m "wrong device"))))
+    ((g/StreamNew) (add m 'stream 0 nil)) ((g/StreamDel h) (drop m 'stream h))
+    ((g/StreamSync h)
+     (done (if (mock-capturing m)
+               (blame m "wait for a stream that records a graph")
+               (waited-for (needs m 'stream h) h (sent-to m h)))))
+    ((g/EvNew f) (add (if (or (fx= f 0) (fx= f 2)) m (blame m "bad event flags")) 'event 0 nil))
+    ((g/EvDel h) (drop m 'event h))
+    ((g/EvSync h)
+     (let ((k (get (mock-marks m) h)))
+       (done (if (null k) (blame m "wait for an event that was never recorded")
+                 (waited-for (needs m 'event h) (car k) (cdr k))))))
+    ((g/EvMs a b)
+     (cons (ret 1056964608)
+           (if (and (settled m (get (mock-marks m) a)) (settled m (get (mock-marks m) b)))
+               (needs (needs m 'event a) 'event b)
+               (blame m "time of an event nobody waited for"))))
+    ((g/LtNew) (add m 'lt 0 nil))
+    ((g/LtDel h) (drop m 'lt h)) ((g/ModUnload h) (drop m 'mod h))
+    ((g/ModLoad x)
+     (let ((r (add m 'mod 0 nil)) (k (module-no x 0)))
+       (cons (car r) (mock-with-mem (cdr r) (put (mock-mem (cdr r)) (g/ret-val (car r)) (str k))))))
+    ((g/GraphBegin h) (done (-> (needs m 'stream h) (mock-with-capturing t) (mock-with-cap nil))))
+    ((g/GraphEnd h)
+     (add (mock-with-capturing (if (mock-capturing m) (needs m 'stream h) (blame m "no capture to end")) nil) 'graph 0
+          (reverse (mock-cap m))))
+    ((g/GraphScan h)
+     (let ((x (get (mock-live m) h)))
+       (cons (g/make-ret 0 (or (mock-nodes m) (if (null x) 0 (len (obj-ops x)))) (mock-allocs m) "")
+             (needs m 'graph h))))
+    ((g/GraphInst h) (let ((x (get (mock-live m) h))) (add (needs m 'graph h) 'exec 0 (if (null x) nil (obj-ops x)))))
+    ((g/GraphUpload h st) (done (work (needs (needs m 'exec h) 'stream st) st))) ((g/GraphDel h) (drop m 'graph h))
+    ((g/ExecDel h) (drop m 'exec h))
+    ((g/GraphRun h st)
+     (let ((x (get (mock-live m) h)))
+       (done (work (replay (needs (needs m 'exec h) 'stream st) (if (null x) nil (obj-ops x))) st))))
+    ((g/NextId) (let ((n (+ (mock-serial m) 1))) (cons (ret n) (mock-with-serial m n))))
+    ((g/NowNs) (cons (ret (fx* (mock-n m) 1000000)) m))
+    ((g/Audit k) (done (if (p/in-range k 0 2) m (blame m "bad audit op")))) (else nil)))
+(def- ctx-of ((hs (list int)) (m Mock)) -> int
+  (if (null hs)
+      0
+      (let ((x (get (mock-live m) (car hs))))
+        (if (and (not (null x)) (eq (obj-kind x) 'ctx)) (car hs) (ctx-of (cdr hs) m)))))
+
+(def- int-of ((x str)) -> i64 (let ((v (s/parse-int-strict x))) (if (fixnump v) v (error (cat "not a number: " x)))))
+;; Requires that no copy is running on a host buffer.
+(def- idle ((m Mock)) -> Mock
+  (if (or (null (mock-copy m)) (settled m (mock-copy m))) m (blame m "host buffer used during a copy")))
+;; A copy between a host buffer and the device on stream st.
+(def- copying ((m Mock) (st int)) -> Mock (let ((m (work m st))) (mock-with-copy m (cons st (sent-to m st)))))
+;; Every source tensor of a load.
+(def- names-of ((ps (list (pair str (list i64))))) -> (list str)
+  (if (null ps) nil (cons (car (car ps)) (names-of (cdr ps)))))
+(def- elems ((sh (list i64)) (n i64)) -> i64 (if (null sh) n (elems (cdr sh) (fx* n (car sh)))))
+(def- part-bytes ((ps (list (pair str (list i64)))) (n i64)) -> i64
+  (if (null ps) n (part-bytes (cdr ps) (fx+ n (fx* 2 (elems (cdr (car ps)) 1))))))
+;; How the checkpoints spell the query, key and value of one attention.
+(def- spellings () -> (list (list str))
+  (list (list "to_q." "to_k." "to_v.") (list "q_proj." "k_proj." "v_proj.") (list "query." "key." "value.")
+        (list "Attention.q." "Attention.k." "Attention.v.")))
+;; "" when a load is one a checkpoint can serve, else what is wrong with it. A query brings the key and value of its own
+;; layer, in this order and shape, and neither of them is ever read without it.
+(def- load-fault ((l g/Load)) -> str
+  (let* ((ps (g/load-parts l)) (sh (cdr (car ps))))
+    (if (not (fx= (g/load-bytes l)
+                  (if (fx> (g/load-cols l) 0) (fx* 2 (fx* (car sh) (g/load-cols l))) (part-bytes ps 0))))
+        "a load has the wrong size"
+        (qkv-fault (names-of ps) ps (spellings)))))
+(def- qkv-fault ((ns (list str)) (ps (list (pair str (list i64)))) (xs (list (list str)))) -> str
+  (if (null xs)
+      ""
+      (let* ((q (nth 0 (car xs))) (k (nth 1 (car xs))) (v (nth 2 (car xs))) (n (car ns)))
+        (cond ((or (s/contains n k) (s/contains n v)) (cat n " is loaded without its query"))
+              ((not (s/contains n q)) (qkv-fault ns ps (cdr xs)))
+              ((and (fx>= (len ns) 3) (equal (nth 1 ns) (s/replace-all n q k)) (equal (nth 2 ns) (s/replace-all n q v))
+                    (equal (cdr (nth 1 ps)) (cdr (car ps))) (equal (cdr (nth 2 ps)) (cdr (car ps))))
+               "")
+              (t (cat n " is fused with the wrong key or value"))))))
+(def- memory ((m Mock) (op g/Op)) -> (pair g/Ret Mock)
+  (match op
+    ((g/MemAlloc n) (if (fx> n 0) (add m 'dev n nil) (done (blame m "empty allocation"))))
+    ((g/MemFree a) (drop m 'dev a))
+    ((g/HostAlloc n) (if (fx> n 0) (add m 'host n nil) (done (blame m "empty allocation"))))
+    ((g/HostFree a) (drop (idle m) 'host a))
+    ((g/HostPut a b)
+     (let ((v (store (idle (span m 'host a (len b) "host write")) a b)))
+       (done (if (fx= (len b) 4) (mock-with-puts v (cons b (mock-puts v))) v))))
+    ((g/HostGet a n) (cons (g/make-ret 0 0 0 (fetch m a n)) (idle (span m 'host a n "host read"))))
+    ((g/H2D a b n st)
+     (done (copying (store (span (span (needs m 'stream st) 'host b n "upload source") 'dev a n "upload") a
+                           (fetch m b n))
+                    st)))
+    ((g/D2H a b n st)
+     (done (copying (store (span (span (needs m 'stream st) 'dev b n "readback source") 'host a n "readback") a
+                           (fetch m b n))
+                    st)))
+    ((g/HasWeight dir c n)
+     (let ((yes (and (mock-legacy m) (equal c "vae") (fx> (len dir) 0) (equal n (w/ad-legacy-probe)))))
+       (cons (g/make-ret (int-of (get-or (mock-files m) "has-weight" "0")) (if yes 1 0) 0 "") m)))
+    ((g/LoadWeight _ l a)
+     (let ((names (names-of (g/load-parts l))) (why (load-fault l)))
+       (cond ((not (equal why "")) (done (blame m why)))
+             ((member (get-or (mock-files m) "missing" "") names) (cons (g/make-ret -2 0 0 "") m))
+             ((member (get-or (mock-files m) "unreadable" "") names) (cons (g/make-ret -1 0 0 "") m))
+             (t (done (mock-with-loads (span m 'dev a (g/load-bytes l) (car names)) (append names (mock-loads m))))))))
+    ((g/ReadCond path n ty sh)
+     (let ((b (get (mock-conds m) (cat path " " n " " ty " " (format-sexp sh)))))
+       (cons (cond ((equal path "gone") (g/make-ret -1 0 0 "")) ((null b) (g/make-ret -2 0 0 ""))
+                   (t (g/make-ret 0 0 0 b)))
+             m)))
+    ((g/ReadFile path cap)
+     (let ((b (get (mock-files m) path)))
+       ;; With the file "careless" the driver doesn't look at the limit.
+       (cons (if (or (null b) (and (fx> (len b) cap) (not (has (mock-files m) "careless"))))
+                 (g/make-ret -1 0 0 "")
+                 (g/make-ret 0 0 0 b))
+             m)))
+    ((g/TensorGet h)
+     (let ((b (get (mock-tensors m) h))) (cons (if (null b) (g/make-ret -1 0 0 "") (g/make-ret 0 0 0 b)) m)))
+    ((g/TensorPut h b)
+     (if (has (mock-tensors m) h)
+         (done (mock-with-tensors m (put (mock-tensors m) h b)))
+         (cons (g/make-ret -1 0 0 "") m)))
+    (else (on-stream m op))))
+
+;; A failed release leaves its object alive. A failed pop or end of capture takes effect all the same.
+(def- on-failure ((m Mock) (op g/Op)) -> Mock
+  (match op ((g/CtxPop) (mock-with-ctx m (cdr (mock-ctx m)))) ((g/GraphEnd _) (mock-with-capturing m nil)) (else m)))
+;; Operations that must hand back a handle.
+(def- makes ((op g/Op)) -> bool
+  (match op ((g/CtxRetain) t) ((g/StreamNew) t) ((g/EvNew _) t) ((g/LtNew) t) ((g/ModLoad _) t) ((g/MemAlloc _) t)
+    ((g/HostAlloc _) t) ((g/GraphEnd _) t) ((g/GraphInst _) t) ((g/NextId) t) (else nil)))
+(def- pops ((op g/Op)) -> bool (match op ((g/CtxPop) t) (else nil)))
+;; Runs one operation, or fails it. A failure code of 0 makes a creating operation succeed with a null handle. A fatal
+;; code poisons the mock, and once a rule was broken nothing succeeds.
+(def- mock-op ((m Mock) (op g/Op)) -> (pair g/Ret Mock)
+  (let* ((r (if (and (mock-poison m) (not (pops op)))
+                (cons (g/make-ret 201 0 0 "")
+                      (blame (mock-with-n m (fx+ (mock-n m) 1)) "call after the context was lost"))
+                (attempt m op)))
+         (rc (g/ret-rc (car r))) (m (if (fatal-p rc) (mock-with-poison (cdr r) t) (cdr r))))
+    (cons (if (and (fx= rc 0) (not (null (mock-bad m)))) (g/make-ret 400 0 0 "") (car r)) m)))
+(def- attempt ((m Mock) (op g/Op)) -> (pair g/Ret Mock)
+  (let* ((k (mock-n m)) (m (mock-with-n (if (makes op) (mock-with-makers m (cons k (mock-makers m))) m) (fx+ 1 k)))
+         (always (match op ((g/CtxPush _) (mock-push-rc m)) ((g/CtxPop) (mock-pop-rc m)) (else 0))))
+    (cond ((and (fx>= (mock-fail m) 0) (or (not (fx= (mock-rc m) 0)) (makes op))
+                (p/in-range k (mock-fail m) (mock-last m)))
+           (cons (g/make-ret (mock-rc m) 0 0 "") (mock-with-fired (on-failure m op) op)))
+          ((fx= k (mock-fail2 m))
+           (cons (g/make-ret (mock-rc2 m) 0 0 "") (mock-with-fired (on-failure m op) op)))
+          ((not (fx= always 0)) (cons (g/make-ret always 0 0 "") (on-failure m op)))
+          (t (let ((r (control m op))) (if (null r) (memory m op) r))))))
+(impl (g/Drv Mock) (def drv ((m Mock) (op g/Op)) -> (pair g/Ret Mock) (mock-op m op)))
+
+;;; ---- The mock's own rules ----
+
+;; Runs operations in order, giving their codes and the mock.
+(def- play ((m Mock) (ops (list g/Op)) (acc (list i64))) -> (pair (list i64) Mock)
+  (if (null ops)
+      (cons (reverse acc) m)
+      (let ((r (mock-op m (car ops)))) (play (cdr r) (cdr ops) (cons (g/ret-rc (car r)) acc)))))
+;; Runs creating operations and collects their handles.
+(def- forge ((m Mock) (ops (list g/Op)) (acc (list int))) -> (pair (vec int) Mock)
+  (if (null ops)
+      (cons (apply vec (reverse acc)) m)
+      (let ((r (mock-op m (car ops)))) (forge (cdr r) (cdr ops) (cons (g/ret-val (car r)) acc)))))
+;; What a sequence answered, and the first rule it broke, or "".
+(def- outcome ((m Mock) (ops (list g/Op))) -> (list any)
+  (let* ((r (play m ops nil)) (bad (reverse (mock-bad (cdr r))))) (list (car r) (if (null bad) "" (car bad)))))
+;; Each release right after a piece of work: refused, with the object alive, and fine once stream st was waited for.
+(def- release-case ((label str) (m Mock) (st int) (job g/Op) (frees (list g/Op)) (seen i64)) -> i64
+  (if (null frees)
+      seen
+      (let* ((f (car frees)) (r (play m (list job f) nil)) (l (cat label ", release " (str (len frees)))))
+        (same (cat l ": refused") (list (car r) (len (mock-live (cdr r)))) (list (list 0 400) (len (mock-live m))))
+        (good (cat l ": why") (s/contains (car (mock-bad (cdr r))) "under a busy stream"))
+        (same (cat l ": after a wait") (outcome m (list job (g/StreamSync st) f)) (list (list 0 0 0) ""))
+        (release-case label m st job (cdr frees) (fx+ seen 1)))))
+;; Codes in 0..n that p accepts, in order.
+(def- codes-where ((p (fn (i64) bool)) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx< n 0) acc (codes-where p (fx- n 1) (if (p n) (cons n acc) acc))))
+;; Each fatal code: the call that got it and every later one fail, the pop excepted.
+(def- poison-case ((m Mock) (st int) (dev int) (ctx int) (xs (list i64)) (seen i64)) -> i64
+  (if (null xs)
+      seen
+      (let* ((m0 (mock-with-rc (mock-with-last (mock-with-fail (cdr (mock-op m (g/CtxPush ctx))) (fx+ (mock-n m) 1))
+                                               (fx+ (mock-n m) 1))
+                               (car xs)))
+             (fill (g/Set8 dev 0 4 st)) (lost "call after the context was lost"))
+        (same (cat "fatal code " (str (car xs)))
+              (list (outcome m0 (list fill (g/CtxPop))) (outcome m0 (list fill (g/NowNs) fill (g/MemFree dev)))
+                    (outcome m0 (list fill (g/StreamSync st))))
+              (list (list (list (car xs) 0) "") (list (list (car xs) 201 201 201) lost)
+                    (list (list (car xs) 201) lost)))
+        (poison-case m st dev ctx (cdr xs) (fx+ seen 1)))))
+(def- t-mock ((sg Sigs)) -> i64
+  (let* ((f (forge (mock sg 80)
+                   (list (g/CtxRetain) (g/StreamNew) (g/StreamNew) (g/EvNew 0) (g/EvNew 0) (g/LtNew)
+                         (g/ModLoad (d/diffusion-ptx 0)) (g/MemAlloc 64) (g/HostAlloc 64) (g/MemAlloc 64))
+                   nil))
+         (h (car f)) (ctx (at h 0)) (a (at h 1)) (b (at h 2)) (e (at h 3)) (e2 (at h 4)) (dev (at h 7)) (host (at h 8))
+         (fill (g/Set8 dev 0 4 a))
+         (g0 (forge (cdr (play (cdr f) (list (g/GraphBegin a) fill) nil)) (list (g/GraphEnd a)) nil))
+         (graph (at (car g0) 0)) (g1 (forge (cdr g0) (list (g/GraphInst graph)) nil)) (exec (at (car g1) 0))
+         (m (cdr g1)) (kern (g/Kern 0 0 "ad_inc_step_idx_kernel" (list 1 1 1) (list 1 1 1) 0 (list (g/ArgP dev))))
+         (mul (g/make-mul 0 dev dev 0 dev 1 1 1 0 1.0 0.0))
+         (frees (list (g/MemFree (at h 9)) (g/HostFree host) (g/ModUnload (at h 6)) (g/StreamDel b) (g/StreamDel a)
+                      (g/EvDel e2) (g/LtDel (at h 5)) (g/ExecDel exec) (g/CtxRelease 3)))
+         (on (lambda ((label str) (st int) (job g/Op)) -> i64 (release-case label m st job frees 0)))
+         (out (lambda ((ops (list g/Op))) -> (list any) (outcome m ops))) (gone (g/MemFree dev))
+         (under "free of a dev under a busy stream")
+         (failing (lambda ((rc i64)) -> Mock
+                    (mock-with-rc (mock-with-last (mock-with-fail m (fx+ (mock-n m) 1)) (fx+ (mock-n m) 1)) rc)))
+         (load (lambda ((parts (list str))) -> (list any)
+                 (out (list (g/LoadWeight "d" (g/make-load "c" (three parts) 0 0 nil 0 (fx* 8 (len parts))) dev))))))
+    (total
+      (list
+        (same "nothing is released under work"
+              (list (on "a fill" a fill) (on "a fill beside" b (g/Set8 dev 0 4 b))
+                    (on "an upload" a (g/H2D dev host 4 a)) (on "a readback" a (g/D2H host dev 4 a))
+                    (on "a copy" a (g/D2D dev (at h 9) 4 a))
+                    (on "a kernel" a (g/Launch (at h 6) kern a)) (on "a graph" a (g/GraphRun exec a))
+                    (on "a graph upload" a (g/GraphUpload exec a))
+                    (on "a product" a (g/MatMul (at h 5) mul dev 64 dev 64 nil a)))
+              (list 9 9 9 9 9 9 9 9 9))
+        (same "a captured graph may go" (out (list fill (g/GraphDel graph))) (list (list 0 0) ""))
+        ;; Waiting for one stream says nothing about the other, and an event covers only what came before it.
+        (same "a wait covers its own work"
+              (list (out (list fill (g/StreamSync b) gone)) (out (list fill (g/EvRec e a) fill (g/EvSync e) gone))
+                    (out (list fill (g/EvRec e a) (g/EvSync e) gone)) (out (list (g/EvSync e)))
+                    (out (list fill (g/GraphBegin b) (g/StreamSync a))))
+              (list (list (list 0 0 400) under) (list (list 0 0 0 0 400) under) (list (list 0 0 0 0) "")
+                    (list (list 400) "wait for an event that was never recorded")
+                    (list (list 0 0 400) "wait for a stream that records a graph")))
+        (same "a failed wait waits for nothing"
+              (list (outcome (failing 1) (list fill (g/StreamSync a) gone))
+                    (outcome (failing 1) (list fill (g/StreamSync a) (g/StreamSync a) gone)))
+              (list (list (list 0 1 400) under) (list (list 0 1 0 0) "")))
+        (same "host buffers in use"
+              (list (out (list (g/H2D dev host 4 a) (g/HostPut host "abcd")))
+                    (out (list (g/D2H host dev 4 a) (g/HostGet host 4)))
+                    (out (list (g/D2H host dev 4 a) (g/StreamSync a) (g/HostGet host 4))))
+              (let ((e "host buffer used during a copy"))
+                (list (list (list 0 400) e) (list (list 0 400) e) (list (list 0 0 0) ""))))
+        (same "times of unfinished events"
+              (list (out (list (g/EvMs e e2))) (out (list (g/EvRec e a) (g/EvRec e2 a) (g/EvSync e) (g/EvMs e e2)))
+                    (out (list (g/EvRec e a) (g/EvRec e2 a) (g/EvSync e2) (g/EvMs e e2))))
+              (let ((e "time of an event nobody waited for"))
+                (list (list (list 400) e) (list (list 0 0 0 400) e) (list (list 0 0 0 0) ""))))
+        (same "a broken rule fails every later call" (out (list fill gone (g/StreamSync a) (g/NowNs) gone))
+              (list (list 0 400 400 400 400) under))
+        (same "fatal codes" (poison-case m a dev ctx (fatal-codes) 0) 15)
+        (same "codes the engine calls fatal" (codes-where g/sticky-p 1100 nil) (fatal-codes))
+        (same "other codes" (outcome (failing 400) (list fill (g/StreamSync a) (g/StreamSync a) gone))
+              (list (list 0 400 0 0) ""))
+        ;; All three names of a fused attention count, and so does their order.
+        (same "fused names"
+              (list (load (list "x.to_q.weight" "x.to_k.weight" "x.to_v.weight"))
+                    (load (list "x.to_q.weight" "not_a_tensor" "x.to_v.weight"))
+                    (load (list "x.to_q.weight" "x.to_k.weight" "not_a_tensor"))
+                    (load (list "not_a_tensor" "x.to_k.weight" "x.to_v.weight"))
+                    (load (list "x.to_q.weight" "x.to_v.weight" "x.to_k.weight"))
+                    (load (list "x.to_q.weight" "y.to_k.weight" "x.to_v.weight")) (load (list "x.to_k.weight"))
+                    (load (list "x.add_q_proj.bias" "x.add_k_proj.bias" "x.add_v_proj.bias" "x.mlp.bias")))
+              (let ((e (list (list 400) "x.to_q.weight is fused with the wrong key or value")) (ok (list (list 0) "")))
+                (list ok e e (list (list 0) "") e e (list (list 400) "x.to_k.weight is loaded without its query") ok))))
+      0)))
+(def- three ((names (list str))) -> (list (pair str (list i64)))
+  (if (null names) nil (cons (cons (car names) (list 4)) (three (cdr names)))))
+
+;;; ---- Real memory driver ----
+
+;; A mock behind real memory: a 512-byte block holds 16 parameter values, then 16 pointers to them, and host buffers are
+;; heap allocations found by the handle the mock gave out.
+(struct Wire (m Mock) (blk int) (host (map int (pair int i64))))
+(def- put-args ((b int) (xs (list g/KArg)) (i i64)) -> i64 !ffi
+  (if (null xs)
+      i
+      (let ((slot (ffi-ptr-add b (fx* i 8))))
+        (match (car xs)
+          ((g/ArgP v) (ffi-write-u64 slot 0 v)) ((g/ArgL v) (ffi-write-i64 slot 0 v))
+          ((g/ArgI v) (ffi-write-i32 slot 0 v)) ((g/ArgF v) (ffi-write-f32 slot 0 v)))
+        (ffi-write-u64 b (fx+ 256 (fx* i 8)) slot)
+        (put-args b (cdr xs) (fx+ i 1)))))
+;; Reads parameter i through the pointer table with the width its PTX type has.
+(def- get-args ((b int) (sg (list (pair str str))) (i i64)) -> (list g/KArg) !ffi
+  (if (null sg)
+      nil
+      (let* ((at-p (ffi-read-u64 b (fx+ 256 (fx* i 8))))
+             ((x g/KArg)
+              (case (cdr (car sg))
+                ("P" (g/ArgP (ffi-read-u64 at-p 0))) ("L" (g/ArgL (small (ffi-read-i64 at-p 0))))
+                ("I" (g/ArgI (ffi-read-i32 at-p 0))) (else (g/ArgF (ffi-read-f32 at-p 0))))))
+        (cons x (get-args b (cdr sg) (fx+ i 1))))))
+(def- small ((v int)) -> i64 (if (fixnump v) v -1))
+(def- wire-launch ((x Wire) (h int) (k g/Cmd) (st int)) -> (pair g/Ret Wire) !ffi
+  (match k
+    ((g/Kern a mod n gr b sm xs)
+     (let* ((sg (get-or (mock-sigs (wire-m x)) (key mod n) nil)) (_ (put-args (wire-blk x) xs 0))
+            (r (mock-op (wire-m x) (g/Launch h (g/Kern a mod n gr b sm (get-args (wire-blk x) sg 0)) st))))
+       (cons (car r) (wire-with-m x (cdr r)))))
+    (else (error "launch of a non-kernel"))))
+(def- wire-op ((x Wire) (op g/Op)) -> (pair g/Ret Wire) !ffi
+  (match op
+    ((g/Launch h k st) (wire-launch x h k st))
+    ((g/HostAlloc n)
+     (let* ((r (mock-op (wire-m x) op)) (x (wire-with-m x (cdr r))))
+       (cons (car r) (wire-with-host x (put (wire-host x) (g/ret-val (car r)) (cons (ffi-alloc-buf n) n))))))
+    ((g/HostFree h)
+     (let ((b (get-or (wire-host x) h (cons 0 0))) (r (mock-op (wire-m x) op)))
+       (if (= (car b) 0) (error "free of an unknown host buffer") (ffi-free-buf (car b) (cdr b)))
+       (cons (car r) (wire-with-host (wire-with-m x (cdr r)) (del (wire-host x) h)))))
+    ((g/HostPut h b)
+     (let ((r (mock-op (wire-m x) op)) (at-h (get-or (wire-host x) h (cons 0 0))))
+       (ffi-write-bytes (car at-h) (cdr at-h) b)
+       (cons (car r) (wire-with-m x (cdr r)))))
+    ((g/HostGet h n)
+     (let ((r (mock-op (wire-m x) op)) (at-h (get-or (wire-host x) h (cons 0 0))))
+       (cons (g/make-ret (g/ret-rc (car r)) 0 0 (ffi-read-str (car at-h) n)) (wire-with-m x (cdr r)))))
+    ((g/H2D a h n _)
+     (let* ((at-h (get-or (wire-host x) h (cons 0 0))) (m (store (wire-m x) h (ffi-read-str (car at-h) n)))
+            (r (mock-op m op)))
+       (cons (car r) (wire-with-m x (cdr r)))))
+    ((g/D2H h _ n _)
+     (let* ((r (mock-op (wire-m x) op)) (at-h (get-or (wire-host x) h (cons 0 0))))
+       (ffi-write-bytes (car at-h) (cdr at-h) (fetch (cdr r) h n))
+       (cons (car r) (wire-with-m x (cdr r)))))
+    (else (let ((r (mock-op (wire-m x) op))) (cons (car r) (wire-with-m x (cdr r)))))))
+(impl (g/Drv Wire !ffi) (def drv ((x Wire) (op g/Op)) -> (pair g/Ret Wire) !ffi (wire-op x op)))
+
+;;; ---- Sessions ----
+
+(type S (d/Sess Mock))
+(def- m-of ((x S)) -> Mock (d/sess-drv x))
+(def- with-m ((x S) (m Mock)) -> S (d/sess-with-drv x m))
+(def- must ((label str) (r (pair d/Reply S))) -> S
+  (if (fx= (d/reply-rc (car r)) 0)
+      (cdr r)
+      (error (cat "FAILED: " label ": " (str (d/reply-rc (car r))) " " (d/reply-text (car r))))))
+(def- rc-of ((r (pair d/Reply S))) -> i64 (d/reply-rc (car r)))
+(def- text-of ((r (pair d/Reply S))) -> str (d/reply-text (car r)))
+(def- eng ((x S)) -> d/Engine (let ((e (d/diffusion-engine x 1))) (if (null e) (error "no engine 1") e)))
+;; Fails count operations from the i-th from now on with rc.
+(def- arm ((x S) (i i64) (rc i64) (count i64)) -> S
+  (let ((m (m-of x)))
+    (with-m x
+            (-> m (mock-with-fail (fx+ (mock-n m) i)) (mock-with-fired nil) (mock-with-rc rc)
+                (mock-with-last (fx+ (mock-n m) (fx+ i (fx- count 1))))))))
+;; Also fails the i-th operation from now on with rc, beside the fault arm set.
+(def- also-arm ((x S) (i i64) (rc i64)) -> S
+  (let ((m (m-of x))) (with-m x (-> m (mock-with-fail2 (fx+ (mock-n m) i)) (mock-with-rc2 rc)))))
+(def- calm ((x S)) -> S (with-m x (-> (m-of x) (mock-with-fail -1) (mock-with-fail2 -1) (mock-with-fired nil))))
+(def- no-faults ((label str) (x S)) -> i64 (same (cat label ": broken rules") (mock-bad (m-of x)) nil))
+;; Destroys engine 1 and requires that nothing outlives it.
+(def- ended ((label str) (x S)) -> i64
+  (let ((r (d/diffusion-destroy (calm x) 1)))
+    (total (list (same (cat label ": destroy") (rc-of r) 0) (no-faults label (cdr r))
+                 (same (cat label ": live objects") (len (mock-live (m-of (cdr r)))) 0)
+                 (same (cat label ": context") (mock-ctx (m-of (cdr r))) (list 7)))
+           0)))
+
+(def- destroyed ((x S) (h int)) -> (pair d/Reply S) (d/diffusion-destroy x h))
+(def- new-dit ((x S)) -> (pair d/Reply S) (d/diffusion-create x "d" 1 0 nil 68719476736))
+(def- dit ((sg Sigs) (arch i64)) -> S
+  (must "create DiT" (d/diffusion-create (d/diffusion-session (mock sg arch)) "d" 1 0 nil 68719476736)))
+(def- run-of ((x S) (b i64) (side i64) (steps i64) (sched i64) (milli i64)) -> p/RunConfig
+  (p/ad-default-run (d/engine-mc (eng x)) b side side steps sched milli))
+(def- dit-ready ((sg Sigs) (steps i64)) -> S
+  (let* ((x (dit sg 80)) (x (must "prepare" (d/diffusion-prepare x 1 (run-of x 1 256 steps 2 1500))))
+         (x (must "classes" (d/diffusion-set-classes x 1 (i32s (list 207))))))
+    (must "latents" (d/diffusion-set-latents x 1 (zeros 16384)))))
+(def- slot ((x S) (i i64)) -> i64 (rc-of (d/diffusion-copy-out x 1 i)))
+
+(def- t-dit ((sg Sigs)) -> i64
+  (let* ((x (dit-ready sg 4)) (e2e (d/diffusion-run-e2e x 1)) (y (must "e2e" e2e)) (rgb (d/diffusion-copy-out y 1 7))
+         (img (d/diffusion-copy-out y 1 6)) (e (eng x)) (jump (d/diffusion-run-step x 1 1 t))
+         (s0 (d/diffusion-run-step x 1 0 t)) (z (must "step 0" s0)) (s1 (d/diffusion-run-step z 1 1 t))
+         (look (must "look" (d/diffusion-run-step x 1 1 nil)))
+         (again (d/diffusion-prepare y 1 (run-of y 1 256 4 2 1500)))
+         (again-s (must "again" again)) (ddim (must "ddim" (d/diffusion-prepare y 1 (run-of y 2 256 70 1 4000))))
+         (big (must "big latents"
+                    (d/diffusion-set-latents (must "two classes" (d/diffusion-set-classes ddim 1 (i32s (list 1 999))))
+                                             1 (zeros 32768))))
+         (eager (must "eager" (d/diffusion-prepare x 1 (p/runconfig-with-use-graph (run-of x 1 256 2 2 1500) nil))))
+         (st (must "state" (d/diffusion-set-step x 1 2 (zeros 16384) (zeros 16384))))
+         (bare (must "classes" (d/diffusion-set-classes again-s 1 (i32s (list 3))))))
+    (total (list (same "graph run" (text-of e2e) "steps=4 graph=e2e")
+                 (same "RGB bytes" (list (len (text-of rgb)) (sub (text-of rgb) 0 3)) (list 196608 "RGB"))
+                 ;; Everything but the latents is there.
+                 (same "latents are required"
+                       (list (text-of (d/diffusion-run-e2e bare 1)) (text-of (d/diffusion-run-step bare 1 0 t))
+                             (text-of (d/diffusion-run-step bare 1 0 nil)) (text-of (d/diffusion-run-vae bare 1)))
+                       (list "z0 latent not loaded" "latents not valid before run_step"
+                             "latents not valid before run_step" "latents not valid"))
+                 ;; The image is BF16 on the device: 0x4040 is 3.0 and 0x3f80 is 1.0.
+                 (same "image widened to f32"
+                       (list (len (text-of img)) (bytes-u32-at (text-of img) 0) (bytes-u32-at (text-of img) 4)
+                             (bytes-u32-at (text-of img) 8))
+                       (list 786432 1077936128 1077936128 1065353216))
+                 (same "graph nodes" (d/reply-text (d/diffusion-stat-i64 e 3)) (str (d/graph-nodes (d/engine-e2e e))))
+                 (good "tuned shapes counted" (fx> (d/engine-tuned e) 0))
+                 (same "order-2 step without history" (rc-of jump) -8)
+                 (same "steps in order" (list (rc-of s0) (rc-of s1) (d/engine-dpm-step (eng z))) (list 0 0 1))
+                 (same "slots after a step" (list (slot z 0) (slot z 1) (slot z 2) (slot z 3) (slot z 4) (slot z 6))
+                       (list 0 0 0 0 -1 -8))
+                 (same "a step without update" (list (slot look 0) (slot look 1) (slot look 2)) (list 0 0 -8))
+                 (good "arena kept" (s/contains (text-of again) "reused=1"))
+                 (same "over 64 steps" (text-of (d/diffusion-run-e2e big 1)) "steps=70 graph=step+vae")
+                 (same "old inputs forgotten" (rc-of (d/diffusion-run-e2e ddim 1)) -8)
+                 (same "eager" (rc-of (d/diffusion-run-e2e eager 1)) -8)
+                 (same "injected history" (rc-of (d/diffusion-run-step st 1 2 t)) 0)
+                 (same "wrong inputs"
+                       (list (rc-of (d/diffusion-set-latents x 1 (zeros 16380)))
+                             (rc-of (d/diffusion-set-classes x 1 (i32s (list 1000))))
+                             (rc-of (d/diffusion-set-classes x 1 (i32s (list -1))))
+                             (rc-of (d/diffusion-set-classes x 1 (i32s (list 1 2))))
+                             (rc-of (d/diffusion-set-step x 1 4 (zeros 16384) nil))
+                             (rc-of (d/diffusion-set-step big 1 0 (zeros 32768) (zeros 32768)))
+                             (rc-of (d/diffusion-encode-text x 1 1 (zeros 308) ""))
+                             (rc-of (d/diffusion-run-step x 1 -1 t)) (slot x 8))
+                       (list -1 -1 -1 -1 -1 -1 -8 -1 -1))
+                 ;; An empty history is a wrong one. Only nil is no history.
+                 (same "empty history"
+                       (let ((r (d/diffusion-set-step x 1 1 (zeros 16384) "")))
+                         (list (rc-of r) (fx- (mock-n (m-of (cdr r))) (mock-n (m-of x)))
+                               (rc-of (d/diffusion-set-step x 1 1 (zeros 16384) nil))))
+                       (list -1 0 0))
+                 (same "decode alone" (rc-of (d/diffusion-run-vae st 1)) 0) (ended "DiT" y) (ended "DiT batch" big))
+           0)))
+
+(def- flux-ready ((sg Sigs) (arch i64) (b i64)) -> S
+  (let ((x (must "create FLUX" (d/diffusion-create (d/diffusion-session (mock sg arch)) "f" 0 0 t 68719476736))))
+    (must "prepare FLUX" (d/diffusion-prepare x 1 (p/runconfig-with-txt-len (run-of x b 128 2 0 3500) 16)))))
+;; Device bytes at offset off of region rid of engine 1.
+(def- region-at ((x S) (rid i64) (off i64) (n i64)) -> str
+  (let ((st (d/engine-site (eng x)))) (if (null st) "" (fetch (m-of x) (+ (o/ad-ptr st rid) off) n))))
+;; Every input lands where the kernels read it.
+(def- t-uploads ((sg Sigs)) -> i64
+  (let* ((x (dit sg 80)) (rc (run-of x 1 256 4 2 1500)) (x (must "prepare" (d/diffusion-prepare x 1 rc)))
+         (z (cat (word 7) (zeros 16380))) (h (cat (word 8) (zeros 16380)))
+         (y (must "classes" (d/diffusion-set-classes x 1 (i32s (list 207)))))
+         (y (must "z0" (d/diffusion-set-latents y 1 z))) (y (must "state" (d/diffusion-set-step y 1 2 h z)))
+         (y (must "step" (d/diffusion-run-step y 1 2 t))) (f (flux-ready sg 80 2)) (ids (cat (word 5) (zeros 612)))
+         (t5 (cat (word 6) (zeros 124))) (f (must "encode" (d/diffusion-encode-text f 1 2 ids t5)))
+         (table (p/ad-schedule-bytes (p/ad-build-schedule (p/ad-dit-xl) rc))))
+    (total (list (same "schedule block" (region-at x 9 0 15384) table)
+                 (same "null classes first" (region-at x 5 0 8) (i32s (list 1000 1000)))
+                 (same "class ids" (region-at y 5 0 8) (i32s (list 207 1000)))
+                 (same "z0" (region-at y 0 0 4) (word 7)) (same "step state" (region-at y 1 0 4) (word 8))
+                 (same "history" (region-at y 16 0 4) (word 7)) (same "step index" (region-at y 10 0 4) (word 2))
+                 (same "position table" (region-at x 8 0 589824) (d/diffusion-pos-embed))
+                 (same "token ids" (list (region-at f 17 0 4) (region-at f 17 616 4)) (list (word 5) (word 6))))
+           0)))
+
+;; How many of xs lie in a..b, and whether v is one of them.
+(def- count-in ((a int) (b int) (xs (list int)) (n i64)) -> i64
+  (if (null xs) n (count-in a b (cdr xs) (if (and (>= (car xs) a) (< (car xs) b)) (fx+ n 1) n))))
+(def- int-member ((v int) (xs (list int))) -> bool (and (not (null xs)) (or (= v (car xs)) (int-member v (cdr xs)))))
+(def- t-flux ((sg Sigs)) -> i64
+  (let* ((x (flux-ready sg 90 1)) (z (zeros 16384)) (enc (d/diffusion-encode-text x 1 1 (zeros 308) (zeros 64)))
+         (y (must "latents" (d/diffusion-set-latents (must "encode" enc) 1 z)))
+         (r (must "FLUX e2e" (d/diffusion-run-e2e y 1))) (two (flux-ready sg 80 2))
+         (cond-m (mock-with-conds (m-of x)
+                                  (map "c z0 F32 (1 16 16 16)" z "c clip_pooled BF16 (1 768)" (zeros 1536)
+                                       "c prompt_embeds BF16 (1 16 4096)" (zeros 131072))))
+         (cx (with-m x cond-m)) (both (d/diffusion-load-cond cx 1 "c" 3)) (cy (must "cond" both)) (n (mock-n (m-of cx)))
+         (miss (d/diffusion-load-cond (with-m x
+                                              (mock-with-conds cond-m
+                                                               (del (mock-conds cond-m) "c z0 F32 (1 16 16 16)")))
+                                      1 "c" 3)))
+    (total (list (same "hopper module kept"
+                       (list (d/engine-state (eng x)) (= (at (g/gpu-mods (d/engine-gpu (eng x))) 3) 0)) (list 1 nil))
+                 (good "hopper attention ran" (member "ad_fa3_wgmma_d128_bhsd_bf16_gen_kernel" (mock-ran (m-of r))))
+                 (good "ampere attention ran"
+                       (member "ad_flash_attn_d128_bc64_8w_bhsd_bf16_gen_kernel" (mock-ran (m-of two))))
+                 (same "needs latents"
+                       (list (rc-of (d/diffusion-run-e2e (cdr enc) 1)) (text-of (d/diffusion-run-e2e (cdr enc) 1))
+                             (text-of (d/diffusion-run-step (cdr enc) 1 0 t)))
+                       (list -8 "z0 latent not loaded" "latents not valid before run_step"))
+                 ;; Warm-up times the CLIP products but none of T5's. T5 weights from slot 2710 on end the slab.
+                 (let* ((at-w (lambda ((slot i64)) -> int
+                                 (let ((st (d/engine-site (eng x))))
+                                   (if (null st) 0 (get-or (o/site-weights st) slot 0)))))
+                        (t5 (at-w (w/t5-base 0))) (end (+ (at-w 0) (d/engine-weight-bytes (eng x))))
+                        (clip (at-w (fx+ 2 (w/clip-base 0)))))
+                   (same "T5 isn't tuned"
+                         (list (= t5 0) (count-in t5 end (mock-tuned (m-of x)) 0)
+                               (count-in t5 end (mock-untuned (m-of x)) 0) (int-member clip (mock-tuned (m-of x)))
+                               (int-member clip (mock-untuned (m-of x))))
+                         (list nil 0 120 t nil)))
+                 (same "needs text" (rc-of (d/diffusion-run-e2e (must "z" (d/diffusion-set-latents x 1 z)) 1)) -8)
+                 (same "embeddings read back"
+                       (list (len (text-of (d/diffusion-copy-out r 1 4))) (len (text-of (d/diffusion-copy-out r 1 5)))
+                             (slot r 2))
+                       (list 262144 3072 -1))
+                 (same "text time" (d/reply-text (d/diffusion-stat-f64 (eng y) 103)) "0.5")
+                 (same "clip end token" (p/modelconfig-clip-eos (d/engine-mc (eng x))) 49407)
+                 (same "conditioning file" (list (rc-of both) (rc-of (d/diffusion-run-e2e (cdr both) 1))) (list 0 0))
+                 ;; A bad file is refused before the device or the engine changes: only the reads happened.
+                 (same "failed conditioning invalidates the latents"
+                       (list (slot cy 0) (slot (cdr (d/diffusion-load-cond (arm cy 6 1 1) 1 "c" 3)) 0)) (list 0 -8))
+                 (same "missing tensor" (list (rc-of miss) (fx- (mock-n (m-of (cdr miss))) n)) (list -3 1))
+                 (same "bad conditioning"
+                       (list (rc-of (d/diffusion-load-cond cx 1 "gone" 1)) (rc-of (d/diffusion-load-cond cx 1 "c" 4))
+                             (rc-of (d/diffusion-load-cond cx 1 "c" 0)) (rc-of (d/diffusion-load-cond cx 1 "c" 8)))
+                       (list -2 -1 -1 -1))
+                 (same "text faults"
+                       (list (rc-of (d/diffusion-encode-text x 1 2 (zeros 308) (zeros 64)))
+                             (rc-of (d/diffusion-encode-text x 1 1 (cat (word 49408) (zeros 304)) (zeros 64)))
+                             (rc-of (d/diffusion-encode-text x 1 1 (zeros 308) (cat (word 32128) (zeros 60)))))
+                       (list -1 -1 -1))
+                 (ended "FLUX" r) (ended "FLUX batch" two))
+           0)))
+
+;;; ---- Creation and configuration ----
+
+(def- create-with ((sg Sigs) (key str) (text str)) -> i64
+  (let ((r (d/diffusion-create (d/diffusion-session (mock-with-files (mock sg 80) (put (files) key text))) "d" 1 0 nil
+                               68719476736)))
+    (progn
+      (same "refused create leaves nothing"
+            (list (len (mock-live (m-of (cdr r)))) (mock-ctx (m-of (cdr r))) (mock-bad (m-of (cdr r))))
+            (if (fx= (rc-of r) 0) (list (len (mock-live (m-of (cdr r)))) (list 7) nil) (list 0 (list 7) nil)))
+      (rc-of r))))
+(def- vae-with ((field str)) -> str
+  (cat
+    "{\"latent_channels\":4,\"layers_per_block\":2,\"norm_num_groups\":32,\"block_out_channels\":[128,256,512,512],"
+    field "}"))
+(def- t-create ((sg Sigs)) -> i64
+  (let* ((new (lambda ((dir str) (arch i64) (q i64) (te bool) (vram int)) -> i64
+                (rc-of (d/diffusion-create (d/diffusion-session (mock sg 80)) dir arch q te vram))))
+         (vae (lambda ((f str)) -> i64 (create-with sg "d/vae/config.json" (vae-with f))))
+         (dud (d/diffusion-create (d/diffusion-session (mock-with-one (mock sg 90) 0)) "d" 1 0 nil 68719476736))
+         (old (must "legacy"
+                    (d/diffusion-create (d/diffusion-session (mock-with-legacy (mock sg 80) t)) "d" 1 0 nil
+                                        68719476736)))
+         (x (dit sg 80))
+         (has-weight (lambda ((rc str)) -> (list any)
+                       (let ((r (d/diffusion-create (d/diffusion-session
+                                                      (mock-with-files (mock sg 80) (put (files) "has-weight" rc)))
+                                                    "d" 1 0 nil 68719476736)))
+                         (list (rc-of r) (len (mock-loads (m-of (cdr r)))) (len (d/sess-engines (cdr r))))))))
+    (total (list (same "failed look at the checkpoint"
+                       (list (has-weight "0") (has-weight "-1") (has-weight "-2") (has-weight "1") (has-weight "700"))
+                       (list (list 0 (len (mock-loads (m-of x))) 1) (list -2 0 0) (list -3 0 0) (list -5 0 0)
+                             (list -5 0 0)))
+                 (same "the probe starts from zero bytes" (list (mock-puts (m-of (cdr dud))) (word 0))
+                       (list (list (bytes-from-tvec (u8-vec-make 4 0) 0 4)) (bytes-from-tvec (u8-vec-make 4 0) 0 4)))
+                 (same "bad arguments"
+                       (list (new "" 1 0 nil 9) (new "d" 2 0 nil 9) (new "d" 1 0 nil 0) (new "d" 1 0 t 9)
+                             (new "d" 1 1 nil 9) (new "d" 1 2 nil 9) (new "none" 1 0 nil 9) (new "d" 1 0 nil 1000000))
+                       (list -1 -1 -1 -1 -7 -1 -2 -4))
+                 (same "a budget above 2^60" (new "d" 1 0 nil 9223372036854775807) 0)
+                 ;; JSON numbers are strict, and a value must survive one rounding to f32, reciprocal included.
+                 (same "scaling factors"
+                       (list (vae "\"scaling_factor\":0.18215") (vae "\"scaling_factor\":3")
+                             (vae "\"scaling_factor\":3.4e38") (vae "\"scaling_factor\":1e50")
+                             (vae "\"scaling_factor\":1e-50") (vae "\"scaling_factor\":1e-40")
+                             (vae "\"scaling_factor\":-0.5") (vae "\"scaling_factor\":\"1\"")
+                             (vae "\"scaling_factor\":1-2") (vae "\"scaling_factor\":1e")
+                             (vae "\"scaling_factor\":1e1.2") (vae "\"shift_factor\":1e50"))
+                       (list 0 0 0 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+                 (same "transformer faults"
+                       (list (create-with sg "d/transformer/config.json" "{}")
+                             (create-with sg "d/transformer/config.json" "[")
+                             (create-with sg "missing" "pos_embed.proj.weight")
+                             (create-with sg "unreadable" "decoder.conv_in.bias"))
+                       (list -1 -1 -3 -2))
+                 (same "failed probe drops the module"
+                       (list (rc-of dud) (at (g/gpu-mods (d/engine-gpu (eng (cdr dud)))) 3)) (list 0 0))
+                 (ended "failed probe" (cdr dud))
+                 (good "old attention names"
+                       (and (member "decoder.mid_block.attentions.0.proj_attn.weight" (mock-loads (m-of old)))
+                            (not (member "decoder.mid_block.attentions.0.to_out.0.weight" (mock-loads (m-of old))))))
+                 (same "weight bytes"
+                       (list (d/engine-weight-bytes (eng x))
+                             (w/ad-slab-bytes (w/ad-loads (d/engine-mc (eng x)) nil) 0))
+                       (list 211137792 211137792))
+                 (same "one tensor per slot" (len (w/ad-place (w/ad-loads (p/ad-flux-dev t) nil) 0 (map)))
+                       (len (w/ad-loads (p/ad-flux-dev t) nil)))
+                 (same "unprepared"
+                       (list (rc-of (d/diffusion-run-e2e x 1)) (slot x 0) (rc-of (d/diffusion-run-vae x 1)))
+                       (list -8 -8 -8))
+                 (ended "unprepared" x))
+           0)))
+
+(def- nan () -> f64 (f32-bits->f64 2143289344))
+(def- not-finite () -> str "schedule holds a value that isn't finite")
+;; A NaN in any coefficient of the last row makes a schedule unusable.
+(def- t-rows ((label str) (mc p/ModelConfig) (rc p/RunConfig)) -> i64
+  (let* ((sc (p/ad-build-schedule mc rc)) (last (fx- (p/runconfig-num-steps rc) 1))
+         (row (pvec-ref (p/schedule-rows sc) last))
+         (n (nan))
+         (try (lambda ((r p/Row)) -> str
+                (p/ad-validate-schedule mc rc (p/schedule-with-rows sc (pvec-set (p/schedule-rows sc) last r)))))
+         (e (not-finite)))
+    (same (cat label ": coefficients that aren't finite")
+          (list (try row) (try (p/row-with-ts row n)) (try (p/row-with-alpha row n)) (try (p/row-with-sigma row n))
+                (try (p/row-with-inv-alpha row n)) (try (p/row-with-sig-alpha row n)) (try (p/row-with-ddim-a row n))
+                (try (p/row-with-ddim-b row n)) (try (p/row-with-ratio row n)) (try (p/row-with-expm1 row n))
+                (try (p/row-with-inv-r row n)) (try (p/row-with-c0 row n)) (try (p/row-with-c1 row n))
+                (try (p/row-with-c2 row n)))
+          (list "" e e e e e e e e e e e e e))))
+;; The verdict on a 1024 x 1024 run of a FLUX checkpoint whose maximum shift is hi.
+(def- shifted ((hi str)) -> str
+  (let ((mc (p/ad-flux-config (flux-json) (flux-vae-json) (cat "{\"use_dynamic_shifting\":true,\"max_shift\":" hi "}")
+                              nil)))
+    (if (stringp mc) mc (p/ad-validate-run mc (p/ad-default-run mc 1 1024 1024 4 0 3500)))))
+(def- flux-steps ((n str)) -> str
+  (if (stringp (p/ad-flux-config (flux-json) (flux-vae-json)
+                                 (cat "{\"use_dynamic_shifting\":true,\"num_train_timesteps\":" n "}") nil))
+      "refused" ""))
+;; What the planner, the scheduler and the validator make of a run: the refusal, the arena, the steps and the plan.
+(def- verdict ((mc p/ModelConfig) (rc p/RunConfig)) -> (list any)
+  (list (p/ad-validate-run mc rc) (p/slabplan-total (p/ad-plan-slab mc rc))
+        (p/schedule-steps (p/ad-build-schedule mc rc))
+        (p/ad-validate-slab-plan mc rc (p/ad-plan-slab mc rc) 0 4611686018427387904)))
+;; DiT has no text: a possible length changes nothing, and any other length or a text encoder is refused before a size
+;; is computed from it. 2^46 times 16 KiB a token wraps a fixnum.
+(def- t-text-len () -> i64
+  (let* ((dm (p/ad-dit-xl)) (dr (p/ad-default-run dm 2 256 256 20 2 1500)) (f (p/ad-flux-dev t))
+         (fr (p/ad-default-run f 1 1024 1024 28 0 3500)) (e "DiT text length out of bounds")
+         (g "FLUX text length or guidance invalid") (te "DiT has no text encoders")
+         (dit (lambda ((n i64)) -> (list any) (verdict dm (p/runconfig-with-txt-len dr n))))
+         (flux (lambda ((n i64)) -> (list any) (verdict f (p/runconfig-with-txt-len fr n))))
+         (br (p/ad-default-run dm 16 256 256 20 2 1500))
+         (stage (lambda ((n i64)) -> i64 (p/ad-stage-bytes dm (p/runconfig-with-txt-len br n)))))
+    (total (list (same "DiT text lengths" (list (dit 0) (dit 512) (stage 0) (stage 512))
+                       (list (list "" 242712320 20 "") (list "" 242712320 20 "") 16777216 16777216))
+                 (same "impossible DiT text lengths"
+                       (list (dit -1) (dit 513) (dit 1000000000) (dit 70368744177664) (dit 1152921504606846975))
+                       (let ((no (list e 0 0 e))) (list no no no no no)))
+                 (same "impossible FLUX text lengths"
+                       (list (flux 0) (flux 513) (flux 1000000000) (flux 70368744177664))
+                       (let ((no (list g 0 0 g))) (list no no no no)))
+                 (same "FLUX staging" (p/ad-stage-bytes f (p/ad-default-run f 16 64 64 1 0 0)) 134217728)
+                 (same "DiT with text encoders" (verdict (p/modelconfig-with-has-te dm t) dr) (list te 0 0 te)))
+           0)))
+(def- t-plan () -> i64
+  (let* ((f (p/ad-flux-dev t)) (fr (p/ad-default-run f 1 1024 1024 28 0 3500)) (pl (p/ad-plan-slab f fr))
+         (dm (p/ad-dit-xl)) (r0 (car (p/slabplan-regions pl)))
+         (check (lambda ((x p/SlabPlan) (wb int) (vram int)) -> str (p/ad-validate-slab-plan f fr x wb vram)))
+         (edit (lambda ((r p/SlabRegion)) -> str
+                 (p/ad-validate-slab-plan f fr (p/slabplan-with-regions pl (cons r (cdr (p/slabplan-regions pl)))) 0
+                                          80000000000)))
+         (run-bad (lambda ((b i64) (h i64) (wd i64) (n i64) (k i64) (milli i64)) -> bool
+                    (not (equal (p/ad-validate-run f (p/ad-default-run f b h wd n k milli)) ""))))
+         (wide (p/ad-default-run f 1152921504606846975 1152921504606846975 64 1 0 3500))
+         (sc (p/ad-build-schedule f fr)) (dp (p/ad-build-schedule dm (p/ad-default-run dm 1 256 256 10 2 1500)))
+         (bytes (p/ad-schedule-bytes sc)))
+    (total (list ;; Totals of the shipped planner.
+                 (same "arena bytes"
+                       (list (p/slabplan-total pl)
+                             (p/slabplan-total (p/ad-plan-slab dm (p/ad-default-run dm 2 256 256 20 2 1500))))
+                       (list 1223443456 242712320))
+                 (same "overlays start together"
+                       (list (p/slabregion-offset (p/ad-region pl 17)) (p/slabregion-offset (p/ad-region pl 24)))
+                       (list (p/slabregion-offset (p/ad-region pl 36)) (p/slabregion-offset (p/ad-region pl 36))))
+                 (same "a valid plan" (check pl 0 80000000000) "")
+                 (good "budgets"
+                       (and (s/contains (check pl 0 1223443455) "VRAM") (equal (check pl 0 1223443456) "")
+                            (s/contains (check pl 1152921504606846976 1152921504606846977) "VRAM")
+                            (equal (check pl 1152921504606846976 2305843009213693952) "")))
+                 (good "negative weights" (not (equal (check pl -1 80000000000) "")))
+                 (good "tampered regions"
+                       (and (not (equal (edit (p/slabregion-with-size r0 256)) ""))
+                            (not (equal (edit (p/slabregion-with-offset r0 1)) ""))
+                            (not (equal (edit (p/slabregion-with-offset r0 -256)) ""))
+                            (not (equal (edit (p/slabregion-with-offset r0 1152921504606846720)) ""))
+                            (not (equal (edit (p/slabregion-with-size r0 1152921504606846975)) ""))
+                            (not (equal (edit (p/slabregion-with-phase r0 1)) ""))
+                            (not (equal (edit (p/slabregion-with-offset r0 256)) ""))
+                            (not (equal (check (p/slabplan-with-regions pl (cdr (p/slabplan-regions pl))) 0
+                                               80000000000)
+                                        ""))
+                            (not (equal (check (p/slabplan-with-total pl 256) 0 80000000000) ""))))
+                 (good "bad runs"
+                       (and (run-bad 0 64 64 1 0 0) (run-bad -1 64 64 1 0 0) (run-bad 17 64 64 1 0 0)
+                            (run-bad 1 48 64 1 0 0) (run-bad 1 -64 64 1 0 0) (run-bad 1 72 64 1 0 0)
+                            (run-bad 1 64 2064 1 0 0) (run-bad 1 64 64 0 0 0) (run-bad 1 64 64 257 0 0)
+                            (run-bad 1 64 64 1 1 0)))
+                 (same "sizes that would wrap"
+                       (list (p/slabplan-total (p/ad-plan-slab f wide))
+                             (p/schedule-steps (p/ad-build-schedule f wide)))
+                       (list 0 0))
+                 (same "guidance" (p/schedule-guidance sc) 3504.0)
+                 (same "negative guidance"
+                       (let* ((neg (p/ad-default-run f 1 1024 1024 28 0 -3500)) (ns (p/ad-build-schedule f neg)))
+                         (list (p/ad-validate-run f neg) (p/schedule-guidance ns) (p/ad-validate-schedule f neg ns)))
+                       (list "" -3504.0 ""))
+                 (same "guidance that isn't finite"
+                       (list (p/ad-validate-run f (p/runconfig-with-guidance fr (nan)))
+                             (p/ad-validate-run f (p/runconfig-with-guidance fr (f64/ 1.0 0.0)))
+                             (p/ad-validate-run f (p/runconfig-with-guidance fr -1.0e36))
+                             (p/ad-validate-run dm (p/runconfig-with-cfg (p/ad-default-run dm 1 256 256 4 1 1500)
+                                                                         (nan)))
+                             (p/ad-validate-schedule f fr (p/schedule-with-guidance sc (nan))))
+                       (let ((g "FLUX text length or guidance invalid"))
+                         (list g g g "DiT CFG must exceed 1.0" (not-finite))))
+                 (t-rows "flow euler" f fr) (t-rows "DDIM" dm (p/ad-default-run dm 1 256 256 4 1 1500))
+                 (t-rows "DPM" dm (p/ad-default-run dm 1 256 256 4 2 1500))
+                 ;; mu is linear in the sequence length, 4096 here, so it equals the maximum shift.
+                 (same "resolution shift"
+                       (list (shifted "4") (shifted "4.001") (shifted "-4") (shifted "-4.001"))
+                       (let ((e "FLUX dynamic shift out of range")) (list "" e "" e)))
+                 (same "FLUX training steps"
+                       (list (flux-steps "1000") (flux-steps "null") (flux-steps "999") (flux-steps "-1000")
+                             (flux-steps "0") (flux-steps "\"1000\"") (flux-steps "1000.5") (flux-steps "1e400")
+                             (flux-steps "99999999999999999999"))
+                       (let ((e "refused")) (list "" "" e e e e e e e)))
+                 ;; Checksums of the shipped scheduler's tables.
+                 (same "schedule block"
+                       (list (len bytes) (crc32-ieee-str 0 bytes 0 15384)
+                             (let ((b (p/ad-schedule-bytes dp))) (crc32-ieee-str 0 b 0 15384)))
+                       (list 15384 1156310611 2182247426))
+                 (same "DPM orders"
+                       (list (p/row-order (pvec-ref (p/schedule-rows dp) 0))
+                             (p/row-order (pvec-ref (p/schedule-rows dp) 1))
+                             (p/row-order (pvec-ref (p/schedule-rows dp) 9)))
+                       (list 1 2 1))
+                 (same "schedules"
+                       (list (p/ad-validate-schedule f fr sc) (p/ad-validate-schedule f fr dp)
+                             (p/ad-validate-schedule f fr
+                                                     (p/schedule-with-sigmas sc
+                                                                             (pvec-set (p/schedule-sigmas sc) 3
+                                                                                       2.0))))
+                       (list "" "schedule doesn't match the run" "invalid flow euler sigmas"))
+                 (same "one rounding to f32" (list (p/f32 0.1) (p/f32-ok 3.4028235e38) (p/f32-ok 1.0e39))
+                       (list (f32-bits->f64 1036831949) t nil))
+                 (let ((pe (d/diffusion-pos-embed)))
+                   (same "position table" (list (len pe) (crc32-ieee-str 0 pe 0 (len pe))) (list 589824 422323005)))
+                 (good "tokenizer files"
+                       (and (p/ad-allowed-model-file "tokenizer" "vocab.json")
+                            (not (p/ad-allowed-model-file "tokenizer" "../x"))
+                            (not (p/ad-allowed-model-file "vae" "config.json"))
+                            (not (p/ad-allowed-model-file "tokenizer_2" "vocab.json")))))
+           0)))
+
+;;; ---- Failures ----
+
+;; What a call answered, 0 for success, and the session after it.
+(type Act (fn (S) (pair i64 S)))
+(def- coded ((r (pair d/Reply S))) -> (pair i64 S) (cons (rc-of r) (cdr r)))
+(def- verb-coded ((r (pair S (pair sym any)))) -> (pair i64 S)
+  (cons (if (eq (car (cdr r)) 'ok) 0 (d/rterr-rc (cdr (cdr r)))) (car r)))
+
+;; Requires that a failed engine refuses every call and is destroyed without reaching the driver.
+(def- dead-engine ((l str) (y S)) -> i64
+  (let* ((k (mock-n (m-of y)))
+         (gone (destroyed y 1))
+         (calls (lambda ((r (pair d/Reply S))) -> (list i64)
+                  (list (rc-of r) (fx- (mock-n (m-of (cdr r))) k)))))
+    (same (cat l ": dead engine")
+          (list (calls (d/diffusion-run-e2e y 1)) (calls (d/diffusion-copy-out y 1 0))
+                (calls (d/diffusion-prepare y 1 (run-of y 1 256 2 2 1500))) (calls (d/diffusion-set-latents y 1 ""))
+                (calls (d/diffusion-run-step y 1 0 t)) (calls gone) (len (d/sess-engines (cdr gone))))
+          (let ((no (list -5 0))) (list no no no no no (list 0 0) 0)))))
+;; What every single fault must lead to, whatever the call: a failure, no broken rule, no call after a lost context but
+;; the pop, and the caller's own context back. A lost context always answers -5.
+(def- faulted ((l str) (rc i64) (r (pair i64 S))) -> i64
+  (let ((m (m-of (cdr r))))
+    (no-faults l (cdr r))
+    (same (cat l ": the caller's context") (mock-ctx m) (list 7))
+    (good (cat l ": the fault happened") (not (null (mock-fired m))))
+    (if (g/sticky-p rc)
+        (same (cat l ": a lost context") (car r) -5)
+        (good (cat l ": reports a failure") (not (fx= (car r) 0))))))
+;; The operations of f that rc can fail: all of them, or for 0 those that must hand back a handle.
+(def- targets ((x S) (f Act) (rc i64)) -> (list i64)
+  (let ((a (mock-n (m-of x))) (m (m-of (cdr (f x)))))
+    (if (fx= rc 0) (since a (mock-makers m) nil) (upto (fx- (mock-n m) a) nil))))
+(def- since ((a i64) (xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (or (null xs) (fx< (car xs) a)) acc (since a (cdr xs) (cons (fx- (car xs) a) acc))))
+(def- upto ((n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (upto (fx- n 1) (cons (fx- n 1) acc))))
+;; Fails each operation of f in turn with rc. A sticky code must fail the engine. An engine that lives on must break no
+;; rule and leave nothing behind, so what it could not release at first it still owns. Gives the number of faults.
+(def- sweep ((label str) (x S) (f Act) (is (list i64)) (rc i64) (seen i64)) -> i64
+  (if (null is)
+      seen
+      (let* ((r (f (arm x (car is) rc 1))) ((y S) (cdr r))
+             (l (cat label " failing operation " (str (car is)) " with " (str rc))) (hit (faulted l rc r))
+             (dead (fx= (d/engine-state (eng y)) 2)))
+        (if (g/sticky-p rc) (good (cat l ": the engine is dead") dead) 0)
+        (if dead (dead-engine l y) (ended l y))
+        (sweep label x f (cdr is) rc (fx+ seen hit)))))
+(def- sweep-all ((label str) (x S) (f Act) (rc i64)) -> i64
+  (same (cat label ": works without a fault") (car (f x)) 0)
+  (sweep label x f (targets x f rc) rc 0))
+;; What a failed operation was, as far as the clean-up rules care.
+(def- role ((op (? g/Op))) -> sym
+  (match op ((g/CtxPush _) 'push) ((g/CtxPop) 'pop) ((g/StreamSync _) 'sync) ((g/GraphDel _) 'graph)
+    ((g/MemAlloc _) 'alloc) ((g/MemFree _) 'free) ((g/LoadWeight _ _ _) 'load) (else 'other)))
+;; Operations that ran after the failed one.
+(def- after ((m Mock)) -> i64 (fx- (fx- (mock-n m) 1) (mock-last m)))
+;; A creation that failed frees everything. Only when the last wait or the pop failed is the engine lost, and then
+;; nothing but the pop follows.
+(def- freed ((l str) (m Mock)) -> i64
+  (good (cat l ": live objects")
+        (or (fx= (len (mock-live m)) 0)
+            (case (role (mock-fired m)) (sync (fx<= (after m) 1)) (pop (fx= (after m) 0)) (else nil)))))
+;; The same for creation, which must leave no engine behind.
+(def- create-sweep ((label str) (x S) (f Act) (is (list i64)) (rc i64) (seen i64)) -> i64
+  (if (null is)
+      seen
+      (let* ((r (f (arm x (car is) rc 1))) (l (cat label " failing operation " (str (car is)) " with " (str rc)))
+             (hit (faulted l rc r)))
+        (same (cat l ": no engine") (len (d/sess-engines (cdr r))) 0)
+        (if (g/sticky-p rc) 0 (freed l (m-of (cdr r))))
+        (create-sweep label x f (cdr is) rc (fx+ seen hit)))))
+(def- create-all ((label str) (x S) (f Act) (rc i64)) -> i64
+  (same (cat label ": works without a fault") (car (f x)) 0)
+  (create-sweep label x f (targets x f rc) rc 0))
+;; And for destruction, whose handle is gone whatever happens. When the context can't be entered, nothing at all
+;; follows; when a stream won't drain, only the other wait and the pop do. Both leave every object alive. A failed pop
+;; leaves the context, and any other failure the one object it was about.
+(def- destroy-sweep ((x S) (is (list i64)) (rc i64) (seen i64)) -> i64
+  (if (null is)
+      seen
+      (let* ((r (coded (destroyed (arm x (car is) rc 1) 1))) (l (cat "destroy failing operation " (str (car is))))
+             (m (m-of (cdr r))) (hit (faulted l rc r)) (all (len (mock-live (m-of x)))))
+        (same (cat l ": no engine") (len (d/sess-engines (cdr r))) 0)
+        (if (g/sticky-p rc)
+            0
+            (same (cat l ": what is left")
+                  (list (len (mock-live m))
+                        (fx<= (after m) (case (role (mock-fired m)) (sync 2) (pop 0) (push 0) (else 99))))
+                  (list (case (role (mock-fired m)) (push all) (sync all) (else 1)) t)))
+        (destroy-sweep x (cdr is) rc (fx+ seen hit)))))
+(def- creating ((dir str) (arch i64) (te bool)) -> Act
+  (lambda ((x S)) -> (pair i64 S) (coded (d/diffusion-create x dir arch 0 te 68719476736))))
+(def- preparing ((edit (fn (p/RunConfig) p/RunConfig))) -> Act
+  (lambda ((x S)) -> (pair i64 S) (coded (d/diffusion-prepare x 1 (edit (run-of x 1 256 2 2 1500))))))
+
+;; Every driver call of every entry point, failed with rc. Gives how many faults there were.
+(def- sweeps ((sg Sigs) (rc i64)) -> i64
+  (let* ((new (lambda ((arch i64)) -> S (d/diffusion-session (mock sg arch)))) (raw (dit sg 80))
+         (m (mock-with-tensors (m-of (dit-ready sg 2)) (map 1 (zeros 16384) 2 (i32s (list 5)) 3 "")))
+         (x (with-m (dit-ready sg 2) m)) (z (zeros 16384)) (same-run (lambda ((r p/RunConfig)) -> p/RunConfig r))
+         (no-graph (lambda ((r p/RunConfig)) -> p/RunConfig (p/runconfig-with-use-graph r nil)))
+         (loaded (lambda ((x S)) -> S
+                   (let ((y (must "ids" (d/diffusion-set-classes x 1 (i32s (list 1))))))
+                     (must "z0" (d/diffusion-set-latents y 1 z)))))
+         (eager (loaded (must "eager" (d/diffusion-prepare raw 1 (no-graph (run-of raw 1 256 2 2 1500))))))
+         (long (loaded (must "long" (d/diffusion-prepare raw 1 (run-of raw 1 256 65 1 1500)))))
+         (gone (lambda ((x S)) -> (pair i64 S) (coded (destroyed x 1))))
+         (fx (flux-ready sg 80 1))
+         (fr (cdr (creating-or-fail sg))) (e2e (lambda ((x S)) -> (pair i64 S) (coded (d/diffusion-run-e2e x 1))))
+         (ran (cdr (e2e eager)))
+         (verb (lambda ((v str) (args (list str))) -> Act
+                 (lambda ((x S)) -> (pair i64 S) (verb-coded (d/diffusion-dispatch-verb x v args)))))
+         (cx (with-m fx (mock-with-conds (m-of fx)
+                                         (map "c z0 F32 (1 16 16 16)" z "c clip_pooled BF16 (1 768)" (zeros 1536)
+                                              "c prompt_embeds BF16 (1 16 4096)" (zeros 131072))))))
+    (total (list (create-all "create DiT" (new 90) (creating "d" 1 nil) rc)
+                 (create-all "create FLUX" (new 80) (creating "f" 0 t) rc)
+                 (create-all "create without Hopper" (with-m (new 90) (mock-with-one (mock sg 90) 0))
+                             (creating "d" 1 nil) rc)
+                 (sweep-all "prepare" raw (preparing same-run) rc) (sweep-all "prepare again" x (preparing same-run) rc)
+                 (sweep-all "prepare without graphs" x (preparing no-graph) rc)
+                 (sweep-all "prepare FLUX" fr
+                            (lambda ((x S)) -> (pair i64 S)
+                              (let ((run (p/runconfig-with-txt-len (run-of x 1 128 1 0 3500) 16)))
+                                (coded (d/diffusion-prepare x 1 run)))) rc)
+                 (sweep-all "run_e2e" x e2e rc) (sweep-all "run_e2e by steps" long e2e rc)
+                 (sweep-all "run_e2e without graphs" eager e2e rc)
+                 (sweep-all "run_step" x (lambda ((x S)) -> (pair i64 S) (coded (d/diffusion-run-step x 1 0 t))) rc)
+                 (sweep-all "run_vae" x (lambda ((x S)) -> (pair i64 S) (coded (d/diffusion-run-vae x 1))) rc)
+                 (sweep-all "run_vae without graphs" eager
+                            (lambda ((x S)) -> (pair i64 S) (coded (d/diffusion-run-vae x 1))) rc)
+                 (sweep-all "encode_text" fx
+                            (lambda ((x S)) -> (pair i64 S)
+                              (coded (d/diffusion-encode-text x 1 1 (zeros 308) (zeros 64)))) rc)
+                 (sweep-all "load_cond" cx
+                            (lambda ((x S)) -> (pair i64 S) (coded (d/diffusion-load-cond x 1 "c" 3))) rc)
+                 (sweep-all "set_latents" x (verb "DIFFUSION_SET_LATENTS_HOST" (list "1" "1")) rc)
+                 (sweep-all "set_class_ids" x (verb "DIFFUSION_SET_CLASS_IDS" (list "1" "2")) rc)
+                 (sweep-all "set_step_state" x (verb "DIFFUSION_SET_STEP_STATE" (list "1" "1" "1" "1")) rc)
+                 (sweep-all "copy_out" x (verb "DIFFUSION_COPY_TENSOR_OUT" (list "1" "0" "3")) rc)
+                 (destroy-sweep x (targets x gone rc) rc 0) (destroy-sweep ran (targets ran gone rc) rc 0))
+           0)))
+(def- creating-or-fail ((sg Sigs)) -> (pair i64 S)
+  (let ((r ((creating "f" 0 t) (d/diffusion-session (mock sg 80))))) (same "create FLUX" (car r) 0) r))
+
+(def- state-after ((r (pair d/Reply S))) -> (list i64) (list (rc-of r) (d/engine-state (eng (cdr r)))))
+(def- t-failures ((sg Sigs)) -> i64
+  (let* ((x (dit-ready sg 2)) (raw (dit sg 80)) (run (run-of raw 1 256 2 2 1500)) (z (zeros 16384))
+         (graph (d/diffusion-prepare (with-m raw (mock-with-allocs (m-of raw) 1)) 1 run))
+         (scan (lambda ((n i64)) -> (pair d/Reply S)
+                 (d/diffusion-prepare (with-m raw (mock-with-nodes (m-of raw) n)) 1 run)))
+         (popless (lambda ((x S) (rc i64)) -> (pair d/Reply S)
+                    (d/diffusion-set-latents (with-m x (mock-with-pop-rc (m-of x) rc)) 1 z)))
+         (both (popless (arm x 1 1 1) 1)) (lost (popless (arm x 1 700 1) 1)) (pop-lost (popless (arm x 1 1 1) 700))
+         (oom (d/diffusion-prepare (arm raw 4 2 1) 1 run)) (all (d/diffusion-run-e2e (arm x 1 1 1000) 1)))
+    (total (list
+             ;; The upload's wait fails: the copy may still run, so the engine is lost although the code is harmless.
+             (same "a copy that never settles" (state-after (d/diffusion-set-latents (arm x 4 1 1) 1 z)) (list -5 2))
+             ;; The first run event fails, then both drains do.
+             (same "streams that will not drain" (state-after (d/diffusion-run-e2e (arm x 1 1 3) 1)) (list -5 2))
+             (same "streams that drain" (state-after (d/diffusion-run-e2e (arm x 1 1 1) 1)) (list -5 1))
+             (same "allocation nodes" (state-after graph) (list -6 0)) (ended "allocation nodes" (cdr graph))
+             (same "node counts" (list (state-after (scan -1)) (state-after (scan 0)) (text-of (scan -1)))
+                   (list (list -6 0) (list 0 1) "captured graph has an invalid node count"))
+             (ended "negative node count" (cdr (scan -1))) (same "out of memory" (state-after oom) (list -4 0))
+             (ended "out of memory" (cdr oom))
+             (same "a driver that fails for good" (state-after all) (list -5 2))
+             (same "failed runs invalidate outputs" (slot (cdr (d/diffusion-run-step (arm x 9 1 1) 1 0 t)) 0) -8)
+             (same "a failed pop" (state-after (popless x 1)) (list -5 2))
+             ;; Neither failure hides the other.
+             (same "a failed call and a failed pop"
+                   (list (state-after both) (state-after lost) (state-after pop-lost) (text-of both) (text-of lost)
+                         (d/engine-error (eng (cdr both))))
+                   (let ((t2 "set_latents CUDA failed; cuCtxPopCurrent failed"))
+                     (list (list -5 2) (list -5 2) (list -5 2) t2 t2 t2)))
+             (dead-engine "a failed call and a failed pop" (cdr both)))
+           0)))
+
+;; How many operations of a creation answer want when they fail with rc.
+(def- alloc-codes ((sg Sigs) (is (list i64)) (rc i64) (want i64) (seen i64)) -> i64
+  (if (null is)
+      seen
+      (let ((r (new-dit (arm (d/diffusion-session (mock sg 90)) (car is) rc 1))))
+        (alloc-codes sg (cdr is) rc want (if (fx= (rc-of r) want) (fx+ seen 1) seen)))))
+
+;; A failed engine asks for no tensor: every verb that takes one answers before the driver is called.
+(def- t-dead ((sg Sigs)) -> i64
+  (let* ((m (mock-with-tensors (m-of (dit-ready sg 2)) (map 1 (zeros 16384) 2 (i32s (list 5)))))
+         (y (cdr (d/diffusion-run-vae (arm (with-m (dit-ready sg 2) m) 1 700 1) 1))) (k (mock-n (m-of y)))
+         (try (lambda ((v str) (args (list str))) -> (list any)
+                (let ((r (d/diffusion-dispatch-verb y v args)))
+                  (list (d/rterr-code (cdr (cdr r))) (d/rterr-rc (cdr (cdr r))) (d/rterr-msg (cdr (cdr r)))
+                        (fx- (mock-n (m-of (car r))) k) (mock-bad (m-of (car r)))))))
+         (no (list "ERR_CUDA" -5 "engine is in terminal FAILED state" 0 nil)) (create (creating "d" 1 nil))
+         (is (targets (d/diffusion-session (mock sg 90)) create 1)))
+    (total (list (same "verbs on a failed engine"
+                       (list (try "DIFFUSION_SET_LATENTS_HOST" (list "1" "1"))
+                             (try "DIFFUSION_SET_CLASS_IDS" (list "1" "2"))
+                             (try "DIFFUSION_SET_STEP_STATE" (list "1" "0" "1" "1"))
+                             (try "DIFFUSION_ENCODE_TEXT" (list "1" "1" "1" "1"))
+                             (try "DIFFUSION_COPY_TENSOR_OUT" (list "1" "0" "1"))
+                             (try "DIFFUSION_SET_LATENTS_HOST" (list "1" "99")) (try "DIFFUSION_RUN_E2E" (list "1"))
+                             (try "DIFFUSION_PREPARE_RUN" (list "1" "1" "256" "256" "2" "2" "1500")))
+                       (list no no no no no no no no))
+                 ;; Creation allocates three times: the probe's two words and the weight slab.
+                 (same "allocation failures"
+                       (list (alloc-codes sg is 2 -4 0) (alloc-codes sg is 700 -4 0) (alloc-codes sg is 1 -4 0))
+                       (list 3 0 0)))
+           0)))
+
+;; Two sessions of one process never share a handle, so neither can reach the other's engine.
+(def- t-handles ((sg Sigs)) -> i64
+  (let* ((a (new-dit (d/diffusion-session (mock sg 80)))) (b (new-dit (d/diffusion-session (m-of (cdr a)))))
+         (stray (destroyed (cdr b) 1)) (own (destroyed (cdr stray) 2)) (c (new-dit (cdr own)))
+         (at-serial (lambda ((x S) (n int)) -> (pair d/Reply S) (new-dit (with-m x (mock-with-serial (m-of x) n)))))
+         (twice (at-serial (cdr a) 0)) (wide (at-serial (cdr a) 4611686018427387904)) (neg (at-serial (cdr a) -5)))
+    (total (list (same "handles of two sessions" (list (text-of a) (text-of b) (text-of c)) (list "1" "2" "3"))
+                 (same "a handle of the other session"
+                       (list (rc-of stray) (null (d/diffusion-engine (cdr stray) 2))
+                             (fx- (mock-n (m-of (cdr stray))) (mock-n (m-of (cdr b)))) (rc-of own)
+                             (null (d/diffusion-engine (cdr a) 2)))
+                       (list -1 nil 0 0 t))
+                 ;; A counter that repeats itself, or leaves the handle range, must not replace an engine.
+                 (same "bad handles"
+                       (list (rc-of twice) (rc-of wide) (rc-of neg) (len (d/sess-engines (cdr twice)))
+                             (d/engine-state (eng (cdr twice))))
+                       (list -5 -5 -5 1 0))
+                 (ended "first session" (cdr a)))
+           0)))
+
+;;; ---- Lost contexts, freed scratch and conditioning ----
+
+;; Operations a call took.
+(def- took ((x S) (r (pair d/Reply S))) -> i64 (fx- (mock-n (m-of (cdr r))) (mock-n (m-of x))))
+(def- always-push ((x S) (rc i64)) -> S (with-m x (mock-with-push-rc (m-of x) rc)))
+;; An engine whose context can't be entered is forgotten: the push is the only call, so the caller's context is neither
+;; popped nor changed, nothing is freed and the context isn't released.
+(def- t-entry ((sg Sigs)) -> i64
+  (let* ((x (dit-ready sg 2)) (live (len (mock-live (m-of x))))
+         (e "cuCtxPushCurrent failed; the engine was not released")
+         (try (lambda ((rc i64)) -> (list any)
+                (let* ((r (destroyed (arm x 0 rc 1) 1)) (y (cdr r)) (m (m-of y)))
+                  (list (rc-of r) (text-of r) (took x r) (role (mock-fired m)) (len (mock-live m)) (mock-ctx m)
+                        (mock-bad m) (len (d/sess-engines y)) (d/sess-error y) (took y (destroyed y 1))))))
+         (want (list -5 e 1 'push live (list 7) nil 0 e 0))
+         (made (new-dit (always-push (d/diffusion-session (mock sg 80)) 1)))
+         (m (m-of (cdr made))) (run (d/diffusion-run-e2e (arm x 0 1 1) 1)))
+    (total (list (same "destroy without its context" (list (try 1) (try 2) (try 700) (try 201))
+                       (list want want want want))
+                 ;; The clean-up of a creation can't enter it either. Only the retained context is left.
+                 (same "create without its context"
+                       (list (rc-of made) (len (d/sess-engines (cdr made))) (len (mock-live m)) (mock-ctx m)
+                             (mock-bad m))
+                       (list -5 0 1 (list 7) nil))
+                 (same "a call that can't enter the context"
+                       (list (rc-of run) (text-of run) (took x run) (d/engine-state (eng (cdr run)))
+                             (rc-of (d/diffusion-run-e2e (calm (cdr run)) 1)))
+                       (list -5 "cuCtxPushCurrent failed" 1 1 0))
+                 (ended "after a refused entry" (cdr run)))
+           0)))
+
+;; A creation that fails while allocating or loading weights, and whose cleanup then can't enter the context, reports
+;; both failures as -5. The failed push is the last operation, so nothing was freed or popped after it, and the context
+;; and the objects in it stay live. A clean cleanup keeps the first failure exactly.
+(def- t-create-cleanup ((sg Sigs)) -> i64
+  (let* ((x (d/diffusion-session (mock sg 80)))
+         ;; The weight slab is the last handle a DiT creation makes. The first load follows it, then the pop that ends
+         ;; the call, and the push that begins its cleanup.
+         (a (car (mock-makers (m-of (dit sg 80))))) (oom "OOM allocating weight slab")
+         (bad "missing or malformed tensor pos_embed.proj.weight")
+         (lost "cuCtxPushCurrent failed; the engine was not released")
+         ;; Fails operation i with rc and, when j is not -1, operation j with rc2 as well. Gives the reply, the session
+         ;; error, the last operation failed, how many operations ran from the slab on, and what is left.
+         (try (lambda ((i i64) (rc i64) (j i64) (rc2 i64)) -> (list any)
+                (let* (((y S) (if (fx< j 0) (arm x i rc 1) (also-arm (arm x i rc 1) j rc2))) (r (new-dit y))
+                       (m (m-of (cdr r))))
+                  (list (rc-of r) (text-of r) (d/sess-error (cdr r)) (role (mock-fired m)) (fx- (mock-n m) a)
+                        (len (mock-live m)) (mock-ctx m) (mock-bad m) (len (d/sess-engines (cdr r))))))))
+    (total (list (same "a clean cleanup keeps the first failure"
+                       (list (try a 2 -1 0) (try (fx+ a 1) -2 -1 0))
+                       (list (list -4 oom oom 'alloc 19 0 (list 7) nil 0)
+                             (list -3 bad bad 'load 21 0 (list 7) nil 0)))
+                 ;; The push begins the cleanup and ends the call: 13 objects stay live, the context among them.
+                 (same "out of memory, then a context that can't be entered" (try a 2 (fx+ a 2) 700)
+                       (let ((both (cat oom "; " lost))) (list -5 both both 'push 3 13 (list 7) nil 0)))
+                 (same "a bad tensor, then a context that can't be entered" (try (fx+ a 1) -2 (fx+ a 3) 700)
+                       (let ((both (cat bad "; " lost))) (list -5 both both 'push 4 14 (list 7) nil 0)))
+                 ;; A release that fails inside the context is reported the same way, and the rest still goes.
+                 (same "out of memory, then a release that fails" (try a 2 (fx+ a 5) 1)
+                       (let ((both (cat oom "; CUDA teardown failed")))
+                         (list -5 both both 'other 19 1 (list 7) nil 0))))
+           0)))
+
+;; After an eager run the overlap stream holds work that nothing has waited for, so only the waits of destroy make it
+;; safe to free anything. A wait that fails must stop every release.
+(def- t-drain ((sg Sigs)) -> i64
+  (let* ((raw (dit sg 80)) (rc (p/runconfig-with-use-graph (run-of raw 1 256 2 2 1500) nil))
+         (x (must "eager" (d/diffusion-prepare raw 1 rc)))
+         (x (must "ids" (d/diffusion-set-classes x 1 (i32s (list 1)))))
+         (x (must "z0" (d/diffusion-set-latents x 1 (zeros 16384)))) (x (must "run" (d/diffusion-run-e2e x 1)))
+         (live (len (mock-live (m-of x)))) (beside (at (g/gpu-streams (d/engine-gpu (eng x))) 1))
+         (try (lambda ((i i64)) -> (list any)
+                (let* ((r (destroyed (arm x i 1 1) 1)) (m (m-of (cdr r))))
+                  (list (rc-of r) (role (mock-fired m)) (len (mock-live m)) (mock-ctx m) (mock-bad m) (took x r)))))
+         (kept (list -5 'sync live (list 7) nil 4)))
+    (total (list (same "the overlap stream is busy" (busy (m-of x)) (list beside))
+                 (same "a wait of destroy fails" (list (try 1) (try 2)) (list kept kept)) (ended "eager run" x))
+           0)))
+
+;; A capture fails without harm, and then deleting its graph fails with rc. The delete is the last call but the pop.
+(def- t-rollback ((sg Sigs)) -> i64
+  (let* ((raw (dit sg 80)) (run (run-of raw 1 256 2 2 1500))
+         ;; A forbidden node when n is 0, else a node count of n.
+         (scan (lambda ((x S) (n i64)) -> S
+                 (with-m x (if (fx= n 0) (mock-with-allocs (m-of x) 1) (mock-with-nodes (m-of x) n)))))
+         (try (lambda ((n i64) (rc i64)) -> (pair d/Reply S)
+                (let* (((x S) (scan raw n)) (k (took x (d/diffusion-prepare x 1 run))))
+                  (d/diffusion-prepare (arm x (fx- k 2) rc 1) 1 run))))
+         (seen (lambda ((r (pair d/Reply S))) -> (list any)
+                 (list (rc-of r) (d/engine-state (eng (cdr r))) (role (mock-fired (m-of (cdr r)))) (text-of r)
+                       (d/engine-error (eng (cdr r))) (mock-ctx (m-of (cdr r))) (mock-bad (m-of (cdr r))))))
+         (a (try 0 700)) (b (try -1 700)) (c (try 0 1))
+         (ta "forbidden MemAlloc/MemFree node in captured graph; deleting graphs failed")
+         (tb "captured graph has an invalid node count; deleting graphs failed"))
+    (total (list (same "a context lost while rolling back"
+                       (list (seen a) (seen b))
+                       (list (list -5 2 'graph ta ta (list 7) nil) (list -5 2 'graph tb tb (list 7) nil)))
+                 (dead-engine "a context lost while rolling back" (cdr a))
+                 (dead-engine "lost while rolling back again" (cdr b))
+                 (same "a graph that stays" (seen c) (list -6 0 'graph ta ta (list 7) nil))
+                 (ended "a graph that stays" (cdr c)))
+           0)))
+
+;; The arena, its size, and the GEMM workspace and strip inside it.
+(def- scratch ((x S)) -> (list int)
+  (let* ((e (eng x)) (g (d/engine-gpu e)))
+    (list (d/engine-work e) (d/engine-work-bytes e) (g/gpu-ws g) (g/gpu-ws-bytes g) (g/gpu-strip g)
+          (g/gpu-strip-bytes g))))
+;; Growing the arena: two waits, three graphs, then the old arena goes before the new one is allocated.
+(def- t-regrow ((sg Sigs)) -> i64
+  (let* ((x (dit-ready sg 2)) (big (run-of x 8 256 2 2 1500)) (old (scratch x)) (none (list 0 0 0 0 0 0))
+         (st (d/engine-site (eng x)))
+         (try (lambda ((i i64) (rc i64)) -> (pair d/Reply S) (d/diffusion-prepare (arm x i rc 1) 1 big)))
+         (seen (lambda ((r (pair d/Reply S))) -> (list any)
+                 (list (rc-of r) (d/engine-state (eng (cdr r))) (role (mock-fired (m-of (cdr r)))) (scratch (cdr r)))))
+         (oom (try 7 2)) (bad (try 7 1)) (kept (try 6 1))
+         (again (must "grow" (d/diffusion-prepare (calm (cdr oom)) 1 big)))
+         (now (scratch again)) (fl (flux-ready sg 80 1))
+         (at-size (lambda ((x S) (h i64) (w i64)) -> (pair d/Reply S)
+                    (let ((rc (p/ad-default-run (d/engine-mc (eng x)) 1 h w 2 0 3500)))
+                      (d/diffusion-prepare x 1 (p/runconfig-with-txt-len rc 16)))))
+         (image (lambda ((x S) (n i64)) -> (list any)
+                  (let* ((x (must "text" (d/diffusion-encode-text x 1 1 (zeros 308) (zeros 64))))
+                         (x (must "noise" (d/diffusion-set-latents x 1 (zeros n)))) (r (d/diffusion-run-e2e x 1)))
+                    (list (rc-of r) (len (text-of (d/diffusion-copy-out (cdr r) 1 7)))
+                          (rc-of (d/diffusion-set-latents x 1 (zeros 16384)))))))
+         (wide (at-size fl 256 192)) (back (at-size (cdr wide) 128 128)))
+    (total (list (same "scratch inside the arena"
+                       (list (nth 3 old) (nth 5 old)
+                             (if (null st) nil (= (nth 2 old) (o/ad-ptr st 11)))
+                             (if (null st) nil (= (nth 4 old) (o/ad-ptr st 12))))
+                       (list 33554432 16777216 t t))
+                 (same "a new arena that fails" (list (seen oom) (seen bad))
+                       (list (list -4 0 'alloc none) (list -5 0 'alloc none)))
+                 (same "an old arena that stays" (seen kept) (list -5 0 'free old))
+                 (good "grown after a failure"
+                       (and (not (= (nth 2 now) 0)) (> (nth 1 now) (nth 1 old)) (not (= (nth 2 now) (nth 2 old)))))
+                 (ended "failed growth" (cdr oom)) (ended "failed growth twice" (cdr bad))
+                 (ended "failed free" (cdr kept)) (ended "growth" again)
+                 ;; One FLUX engine at two resolutions: the arena grows once and is kept on the way back.
+                 (same "FLUX at two resolutions"
+                       (list (s/contains (text-of wide) "reused=0") (image (cdr wide) 49152)
+                             (s/contains (text-of back) "reused=1") (image (cdr back) 16384)
+                             (= (d/engine-work (eng (cdr back))) (d/engine-work (eng (cdr wide)))))
+                       (list t (list 0 147456 -1) t (list 0 49152 0) t))
+                 (ended "FLUX at two resolutions" (cdr back)))
+           0)))
+
+;; f32 embeddings reach the device as BF16, ties to even, under either name; BF16 ones reach it as they are.
+(def- t-embeds ((sg Sigs)) -> i64
+  (let* ((x (flux-ready sg 80 1))
+         ;; 1.0, two ties, just above a tie, a negative, the largest f32, minus infinity and a NaN.
+         (f32s (i32s (list 1065353216 1065385984 1065451520 1065385985 3212902399 2139095039 4286578688 2143289345)))
+         (halves (i32s-16 (list 16256 16256 16258 16257 49025 32640 65408 32704)))
+         (file (lambda ((pooled str) (a str) (seq str) (b str)) -> S
+                 (with-m x
+                         (mock-with-conds (m-of x)
+                                          (map (cat "c " pooled " (1 768)") a (cat "c " seq " (1 16 4096)") b)))))
+         (wide-a (cat f32s (zeros 3040))) (wide-b (cat (zeros 262112) f32s)) (half-a (cat halves (zeros 1520)))
+         (half-b (cat (zeros 131056) halves))
+         (try (lambda ((y S)) -> (list any)
+                (let* ((r (d/diffusion-load-cond y 1 "c" 2)) (z (cdr r)))
+                  (list (rc-of r) (region-at z 4 0 1536) (region-at z 3 0 131072) (slot z 4) (slot z 5)
+                        (mock-bad (m-of z))))))
+         (want (list 0 half-a half-b 0 0 nil))
+         (miss (lambda ((y S)) -> (list any)
+                 (let ((r (d/diffusion-load-cond y 1 "c" 2))) (list (rc-of r) (text-of r) (took y r)))))
+         ((both S) (file "pooled_prompt_embeds F32" wide-a "prompt_embeds F32" wide-b))
+         (full (must "f32 embeddings" (d/diffusion-load-cond both 1 "c" 2)))
+         (img (text-of (d/diffusion-copy-out full 1 5))))
+    (total (list (same "f32 embeddings" (try both) want)
+                 (same "f32 embeddings by their other names"
+                       (try (file "clip_pooled F32" wide-a "t5_hidden F32" wide-b)) want)
+                 (same "mixed embeddings" (try (file "pooled_prompt_embeds BF16" half-a "t5_hidden F32" wide-b)) want)
+                 (same "BF16 embeddings" (try (file "clip_pooled BF16" half-a "prompt_embeds BF16" half-b)) want)
+                 (same "read back" (list (len img) (bytes-u32-at img 8) (bytes-u32-at img 12))
+                       (list 3072 1065484288 1065418752))
+                 (same "f32 embeddings run"
+                       (rc-of (d/diffusion-run-e2e (must "noise" (d/diffusion-set-latents full 1 (zeros 16384))) 1)) 0)
+                 ;; Four reads look for both names and types. A short payload is not a tensor.
+                 (same "embeddings of another type"
+                       (list (miss (file "pooled_prompt_embeds F16" half-a "prompt_embeds F32" wide-b))
+                             (miss (file "pooled_prompt_embeds F32" half-a "prompt_embeds F32" wide-b)))
+                       (let ((no (list -3 "pooled_prompt_embeds missing or mismatched" 4))) (list no no)))
+                 (same "an empty path" (let ((r (d/diffusion-load-cond x 1 "" 2))) (list (rc-of r) (took x r)))
+                       (list -1 0)))
+           0)))
+(def- i32s-16 ((xs (list i64))) -> str (shorts xs (strbuf-new 32)))
+(def- shorts ((xs (list i64)) (out !strbuf)) -> str
+  (if (null xs) (strbuf-to-str out) (shorts (cdr xs) (strbuf-push-u16! out (car xs)))))
+
+;; One line per slot: component, every source tensor with its shape, column range, layout and bytes.
+(def- parts-text ((ps (list (pair str (list i64))))) -> str
+  (cat (car (car ps)) (format-sexp (cdr (car ps))) (if (null (cdr ps)) "" (cat "," (parts-text (cdr ps))))))
+(def- by-slot ((ls (list g/Load)) (m (map i64 str))) -> (map i64 str)
+  (if (null ls)
+      m
+      (let ((l (car ls)))
+        (by-slot (cdr ls)
+                 (put m (g/load-slot l)
+                      (cat (str (g/load-slot l)) " " (g/load-comp l) " " (parts-text (g/load-parts l)) " "
+                           (str (g/load-from l)) " " (str (g/load-cols l)) (if (g/load-nhwc l) " y " " n ")
+                           (str (g/load-bytes l)) "\n"))))))
+(def- slot-lines ((m (map i64 str)) (i i64) (out !strbuf)) -> str
+  (if (fx>= i 3000) (strbuf-to-str out) (slot-lines m (fx+ i 1) (strbuf-push-str! out (get-or m i "")))))
+(def- manifest ((mc p/ModelConfig) (legacy bool)) -> (list i64)
+  (let* ((ls (w/ad-loads mc legacy)) (text (slot-lines (by-slot ls (map)) 0 (strbuf-new 200000))))
+    (list (len ls) (crc32-ieee-str 0 text 0 (len text)))))
+;; Every name, shape and slot is what the shipped ext/ml/diffusion/ad_weights.aln stages, whose table these checksums
+;; are of. A checkpoint that lacks, or can't deliver, any one part of a fused attention is refused by name.
+(def- t-weights ((sg Sigs)) -> i64
+  (let* ((a "transformer_blocks.1.attn1.") (v "decoder.mid_block.attentions.0.")
+         (try (lambda ((key str) (dir str) (arch i64) (legacy bool) (name str)) -> (list any)
+                (let* ((m (mock-with-legacy (mock-with-files (mock sg 80) (put (files) key name)) legacy))
+                       (r (d/diffusion-create (d/diffusion-session m) dir arch 0 (fx= arch 0) 68719476736)))
+                  (list (rc-of r) (s/contains (text-of r) name) (len (mock-live (m-of (cdr r))))
+                        (mock-bad (m-of (cdr r)))))))
+         (small (lambda ((key str) (name str)) -> (list any) (try key "d" 1 nil name)))
+         (flux (lambda ((name str)) -> (list any) (try "missing" "f" 0 nil name))) (no (list -3 t 0 nil))
+         (io (list -2 t 0 nil)))
+    (total (list (same "source tensors"
+                       (list (manifest (p/ad-flux-dev t) nil) (manifest (p/ad-dit-xl) nil) (manifest (p/ad-dit-xl) t))
+                       (list (list 1271 2803416217) (list 562 2889969227) (list 562 2218196855)))
+                 (same "a missing part of a fused attention"
+                       (list (small "missing" (cat a "to_q.weight")) (small "missing" (cat a "to_k.weight"))
+                             (small "missing" (cat a "to_v.weight")) (small "missing" (cat a "to_v.bias"))
+                             (try "missing" "d" 1 t (cat v "key.weight"))
+                             (flux "transformer_blocks.0.attn.add_v_proj.weight")
+                             (flux "single_transformer_blocks.1.proj_mlp.bias")
+                             (flux "text_model.encoder.layers.3.self_attn.k_proj.bias")
+                             (flux "encoder.block.23.layer.0.SelfAttention.v.weight"))
+                       (list no no no no no no no no no))
+                 (same "an unreadable part of a fused attention"
+                       (list (small "unreadable" (cat a "to_k.weight")) (small "unreadable" (cat a "to_v.bias")))
+                       (list io io))
+                 (same "every part is loaded"
+                       (let ((xs (mock-loads (m-of (dit sg 80)))))
+                         (list (member (cat a "to_q.weight") xs) (member (cat a "to_k.weight") xs)
+                               (member (cat a "to_v.weight") xs)))
+                       (list t t t)))
+           0)))
+
+;; Impossible text lengths stop at prepare: no driver call, and the run before it still works.
+(def- t-refused-text ((sg Sigs)) -> i64
+  (let* ((x (dit-ready sg 2)) (run (run-of x 1 256 2 2 1500))
+         (try (lambda ((n i64)) -> (list any)
+                (let ((r (d/diffusion-prepare x 1 (p/runconfig-with-txt-len run n))))
+                  (list (rc-of r) (text-of r) (took x r) (rc-of (d/diffusion-run-e2e (cdr r) 1))))))
+         (no (list -1 "DiT text length out of bounds" 0 0)))
+    (total (list (same "impossible text lengths at prepare"
+                       (list (try 1000000000) (try 70368744177664) (try 513) (try -1)) (list no no no no))
+                 (same "a possible text length" (rc-of (d/diffusion-prepare x 1 (p/runconfig-with-txt-len run 512))) 0))
+           0)))
+
+;; Every fatal code, not only 700, ends the engine at every call of a step and of destroy.
+(def- t-fatal ((x S) (xs (list i64)) (seen i64)) -> i64
+  (if (null xs)
+      seen
+      (let* ((rc (car xs)) (gone (lambda ((x S)) -> (pair i64 S) (coded (destroyed x 1)))))
+        (sweep-all "run_step" x (lambda ((x S)) -> (pair i64 S) (coded (d/diffusion-run-step x 1 0 t))) rc)
+        (destroy-sweep x (targets x gone rc) rc 0)
+        (t-fatal x (cdr xs) (fx+ seen 1)))))
+
+;;; ---- Dispatch ----
+
+(def- call ((x S) (verb str) (args (list str))) -> (pair S (pair sym any)) (d/diffusion-dispatch-verb x verb args))
+(def- answer ((r (pair S (pair sym any)))) -> str
+  (if (eq (car (cdr r)) 'ok) (cdr (cdr r)) (cat (d/rterr-code (cdr (cdr r))) " " (str (d/rterr-rc (cdr (cdr r)))))))
+(def- record ((x S) (names (list str))) -> S
+  (if (null names) x (record (d/diffusion-gate-record x (car names)) (cdr names))))
+(def- gate-table () -> (list (pair i64 (list str)))
+  (list (cons 10 (list "cudaMalloc" "cudaMallocPitch" "cudaMalloc3D" "cudaMallocArray" "cudaMalloc3DArray"
+                 "cudaMallocMipmappedArray" "cudaMallocManaged"))
+        (cons 11 (list "cudaFree" "cudaFreeArray" "cudaFreeMipmappedArray"))
+        (cons 12 (list "cudaHostAlloc" "cudaMallocHost"))
+        (cons 13 (list "cudaFreeHost"))
+        (cons 14 (list "cudaMallocAsync" "cudaMallocFromPoolAsync"))
+        (cons 15 (list "cudaFreeAsync"))
+        (cons 16 (list "cuMemAlloc_v2" "cuMemAllocPitch_v2" "cuMemAllocManaged" "cuMemAllocHost_v2"
+                 "cuMemHostAlloc" "cuArrayCreate_v2" "cuArray3DCreate_v2" "cuMipmappedArrayCreate"))
+        (cons 17 (list "cuMemFree_v2" "cuMemFreeHost" "cuArrayDestroy" "cuMipmappedArrayDestroy"))
+        (cons 18 (list "cuMemAllocAsync" "cuMemAllocFromPoolAsync" "cuMemFreeAsync"))
+        (cons 19 (list "cuMemCreate" "cuMemMap" "cuMemAddressReserve" "cuMemRelease" "cuMemUnmap"
+                 "cuMemAddressFree"))))
+;; Names that are not in their family.
+(def- families ((xs (list (pair i64 (list str)))) (bad (list str))) -> (list str)
+  (cond ((null xs) bad) ((null (cdr (car xs))) (families (cdr xs) bad))
+        (t (let ((n (car (cdr (car xs)))) (f (car (car xs))))
+             (families (cons (cons f (cdr (cdr (car xs)))) (cdr xs))
+                       (if (fx= (d/diffusion-alloc-family n) f) bad (cons n bad)))))))
+(def- t-dispatch ((sg Sigs)) -> i64
+  (let* ((big 9223372036854775807)
+         (m (mock-with-tensors (mock sg 80) (map 1 (zeros 16384) 2 (i32s (list 5)) big (zeros 16384) 4 "")))
+         (x0 (d/diffusion-session m)) (c (call x0 "DIFFUSION_CREATE" (list "d" "1" "0" "0" "68719476736"))) (x (car c))
+         (pr (call x "DIFFUSION_PREPARE_RUN" (list "1" "1" "256" "256" "2" "2" "1500")))
+         (y (car (call (car pr) "DIFFUSION_SET_CLASS_IDS" (list "1" "2"))))
+         (y (car (call y "DIFFUSION_SET_LATENTS_HOST" (list "1" (str big)))))
+         (run (call y "DIFFUSION_RUN_E2E" (list "1")))
+         (out (call (car run) "DIFFUSION_COPY_TENSOR_OUT" (list "1" "7" "4")))
+         (ask (lambda ((v str) (a (list str))) -> str (answer (call y v a))))
+         (g0 (car (call y "DIFFUSION_CUPTI_SUBSCRIBE" nil)))
+         (g1 (car (call (car (call g0 "DIFFUSION_CUPTI_ARM" nil)) "DIFFUSION_ALLOC_GUARD_RESET_AND_ARM" nil)))
+         (hit (d/diffusion-gate-record (d/diffusion-gate-record (d/diffusion-gate-record g1 "malloc")
+                                                                "cudaMallocAsync")
+                                       "cuMemAllocFromPoolAsync"))
+         (h1 (car (call (car (call hit "DIFFUSION_CUPTI_HOST_INIT" nil)) "DIFFUSION_CUPTI_HOST_ARM" nil))))
+    (total
+      (list
+        (same "verbs" (list (len (d/diffusion-verbs nil)) (len (d/diffusion-verbs t))) (list 32 32))
+        (same "create" (answer c) "1") (good "prepare" (s/contains (answer pr) "graph_nodes="))
+        (same "tensor out" (list (answer out) (len (get-or (mock-tensors (m-of (car out))) 4 "")))
+              (list "bytes=196608" 196608))
+        (same
+          "config line" (ask "DIFFUSION_GET_MODEL_CONFIG" (list "1"))
+          (cat "arch=1 layers=2 single=0 heads=16 head_dim=72 hidden=1152 classes=1000 vae_channels=4 text=0 "
+               "weight_bytes=211137792"))
+        (same "bad arguments"
+              (list (ask "DIFFUSION_RUN_STEP" (list "1" "0x" "1")) (ask "DIFFUSION_RUN_STEP" (list "1" "0" "2"))
+                    (ask "DIFFUSION_RUN_STEP" (list "1" "0"))
+                    (ask "DIFFUSION_RUN_STEP" (list "1" "1152921504606846976" "1"))
+                    (ask "DIFFUSION_CUPTI_HITS" (list "10")) (ask "DIFFUSION_ALLOC_GUARD_HITS" (list "7"))
+                    (ask "DIFFUSION_ALLOC_GUARD_HITS" (list "-2")) (ask "DIFFUSION_CUPTI_HITS" (list "-1"))
+                    ;; Tensor 4 is empty, which is not the same as no history.
+                    (ask "DIFFUSION_SET_STEP_STATE" (list "1" "0" "1" "4"))
+                    (ask "DIFFUSION_GET_STAT_F64" (list "1" "108"))
+                    (ask "DIFFUSION_PREPARE_RUN" (list "1" "1" "512" "512" "2" "2" "1500"))
+                    ;; No budget is not a default one.
+                    (ask "DIFFUSION_CREATE" (list "d" "1" "0" "0" "0"))
+                    (ask "DIFFUSION_VALIDATE_SLAB_PLAN" (list "0" "1" "1024" "1024" "0" "0"))
+                    (ask "DIFFUSION_LOAD_COND_SAFETENSORS" (list "1" "" "1")))
+              (let ((e "ERR_INVALID_ARG -1")) (list e e e e e e e e e e e e e e)))
+        (same "a state without history" (ask "DIFFUSION_SET_STEP_STATE" (list "1" "0" "1" "0")) "step=0")
+        (same "unknown things"
+              (list (ask "DIFFUSION_NOPE" nil) (ask "DIFFUSION_RUN_VAE" (list "2"))
+                    (ask "DIFFUSION_RUN_VAE" (list "0")) (ask "DIFFUSION_RUN_VAE" (list (str big)))
+                    (ask "DIFFUSION_SET_LATENTS_HOST" (list "1" "3"))
+                    (ask "DIFFUSION_SET_LATENTS_HOST" (list "1" "0"))
+                    (ask "DIFFUSION_COPY_TENSOR_OUT" (list "1" "0" "3")))
+              (list "ERR_UNKNOWN_VERB -1" "ERR_NOT_FOUND -1" "ERR_NOT_FOUND -1" "ERR_NOT_FOUND -1" "ERR_NOT_FOUND -1"
+                    "ERR_NOT_FOUND -1" "ERR_NOT_FOUND -1"))
+        (same "state errors"
+              (list (ask "DIFFUSION_COPY_TENSOR_OUT" (list "1" "7" "4")) (ask "DIFFUSION_CUPTI_ARM" nil)
+                    (ask "DIFFUSION_CUPTI_HOST_ARM" nil))
+              (let ((e "ERR_STATE -8")) (list e e e)))
+        (same "last error"
+              (answer (call (car (call y "DIFFUSION_RUN_STEP" (list "1" "9" "1"))) "DIFFUSION_LAST_ERROR" (list "1")))
+              "step index out of range")
+        (same "session error"
+              (answer (call (car (call y "DIFFUSION_CREATE" (list "none" "1" "0" "0" "68719476736")))
+                            "DIFFUSION_LAST_ERROR" (list "0")))
+              "cannot read transformer/config.json")
+        (same "stateless"
+              (list (ask "DIFFUSION_VALIDATE_SLAB_PLAN" (list "0" "1" "1024" "1024" "0" "68719476736"))
+                    (ask "DIFFUSION_VALIDATE_SLAB_PLAN" (list "0" "1" "1024" "1024" "0" "1000"))
+                    (ask "DIFFUSION_VALIDATE_SLAB_PLAN" (list "2" "1" "256" "256" "1" "68719476736"))
+                    (ask "DIFFUSION_VALIDATE_SCHEDULE" (list "1" "20" "2" "1500"))
+                    (ask "DIFFUSION_VALIDATE_SCHEDULE" (list "1" "20" "0" "1500")))
+              (list "1223443456" "ERR_OOM -4" "ERR_INVALID_ARG -1" "1" "ERR_INVALID_ARG -1"))
+        (same "model files"
+              (list (ask "DIFFUSION_READ_MODEL_FILE" (list "f" "tokenizer" "vocab.json" "100"))
+                    (ask "DIFFUSION_READ_MODEL_FILE" (list "f" "tokenizer" "vocab.json" "3"))
+                    (ask "DIFFUSION_READ_MODEL_FILE" (list "f" "vae" "config.json" "100"))
+                    (ask "DIFFUSION_READ_MODEL_FILE" (list "f" "tokenizer" "vocab.json" "0")))
+              (list "{\"a\":0}" "ERR_IO -2" "ERR_INVALID_ARG -1" "ERR_INVALID_ARG -1"))
+        ;; /tokenizer/vocab.json exists on this host, and its driver returns whole files whatever the limit.
+        (let* ((host (with-m y
+                             (mock-with-files (m-of y) (put (put (files) "/tokenizer/vocab.json" "{}") "careless" ""))))
+               (read (lambda ((dir str) (cap str)) -> (pair S (pair sym any))
+                       (call host "DIFFUSION_READ_MODEL_FILE" (list dir "tokenizer" "vocab.json" cap))))
+               (none (read "" "100")))
+          (same "model files stay inside the folder and the limit"
+                (list (answer none) (fx- (mock-n (m-of (car none))) (mock-n (m-of host))) (answer (read "f" "7"))
+                      (answer (read "f" "6")))
+                (list "ERR_INVALID_ARG -1" 0 "{\"a\":0}" "ERR_IO -2")))
+        (same "hits of all host families"
+              (let* ((all (record h1 (list "malloc" "calloc" "realloc" "posix_memalign" "aligned_alloc" "mmap" "sbrk"
+                                           "mmap" "cudaMalloc")))
+                     (guard (lambda ((n str)) -> str (answer (call all "DIFFUSION_ALLOC_GUARD_HITS" (list n))))))
+                (list (guard "-1") (guard "5") (guard "6") (answer (call all "DIFFUSION_CUPTI_HOST_HITS" (list "-1")))))
+              (list "8" "2" "1" "8"))
+        (same "audit"
+              (list (answer (call hit "DIFFUSION_ALLOC_GUARD_HITS" (list "0")))
+                    (answer (call hit "DIFFUSION_CUPTI_HITS" (list "4")))
+                    (answer (call hit "DIFFUSION_CUPTI_HITS" (list "8")))
+                    (answer (call (d/diffusion-gate-record (car (call hit "DIFFUSION_CUPTI_DISARM" nil))
+                                                           "cudaMallocAsync")
+                                  "DIFFUSION_CUPTI_HITS" (list "4")))
+                    (answer (call (d/diffusion-gate-record h1 "mmap") "DIFFUSION_CUPTI_HOST_HITS" (list "5")))
+                    (answer (call (d/diffusion-gate-record (car (call h1 "DIFFUSION_CUPTI_HOST_DISARM" nil)) "mmap")
+                                  "DIFFUSION_CUPTI_HOST_HITS" (list "5"))))
+              (list "1" "1" "1" "1" "1" "0"))
+        (same "families"
+              (list (ask "DIFFUSION_ALLOC_FAMILY" (list "cudaFreeHost"))
+                    (ask "DIFFUSION_ALLOC_FAMILY" (list "cuMemCreate"))
+                    (ask "DIFFUSION_ALLOC_FAMILY" (list "strlen")))
+              (list "13" "19" "ERR_NOT_FOUND -1"))
+        ;; Every callback the shipped CUPTI gate audits, by the family it counts it under.
+        (same "families of the shipped gate" (families (gate-table) nil) nil)
+        (same "failed audit call" (answer (call (arm y 0 1 1) "DIFFUSION_CUPTI_SUBSCRIBE" nil)) "ERR_CUDA -5")
+        (same "destroyed" (answer (call (car (call y "DIFFUSION_DESTROY" (list "1"))) "DIFFUSION_RUN_VAE" (list "1")))
+              "ERR_NOT_FOUND -1")
+        (no-faults "dispatch" (car out)))
+      0)))
+
+;;; ---- The engine on an !ffi driver ----
+
+;; Creates, prepares, runs and reads back one DiT image on any driver, returning every reply and the driver.
+(def (session x !e :where (g/Drv x !e)) ((drv0 x)) -> (pair (list str) x) !e
+  (let* ((a (d/diffusion-create (d/diffusion-session drv0) "d" 1 0 nil 68719476736))
+         (rc (p/ad-default-run (p/ad-dit-xl) 1 256 256 2 2 1500)) (b (d/diffusion-prepare (cdr a) 1 rc))
+         (c (d/diffusion-set-classes (cdr b) 1 (i32s (list 9)))) (z (d/diffusion-set-latents (cdr c) 1 (zeros 16384)))
+         (r (d/diffusion-run-e2e (cdr z) 1)) (q (d/diffusion-run-step (cdr r) 1 0 t))
+         (v (d/diffusion-run-vae (cdr q) 1)) (i (d/diffusion-copy-out (cdr v) 1 7))
+         (f (d/diffusion-copy-out (cdr i) 1 6)) (k (d/diffusion-destroy (cdr f) 1)))
+    (cons (list (d/reply-text (car a)) (d/reply-text (car b)) (d/reply-text (car c)) (d/reply-text (car z))
+                (d/reply-text (car r)) (d/reply-text (car q)) (d/reply-text (car v)) (d/reply-text (car i))
+                (d/reply-text (car f)) (d/reply-text (car k)))
+          (d/sess-drv (cdr k)))))
+(def- t-wire ((sg Sigs)) -> i64 !ffi
+  (let* ((b (ffi-alloc-buf 512)) (r (session (make-wire (mock sg 90) b (map)))) (pure (session (mock sg 90)))
+         (m (wire-m (cdr r))))
+    (ffi-free-buf b 512)
+    (total (list (same "!ffi and pure drivers agree" (car r) (car pure))
+                 (same "!ffi driver: broken rules" (mock-bad m) nil)
+                 (same "!ffi driver: live objects" (list (len (mock-live m)) (len (wire-host (cdr r)))) (list 0 0))
+                 (same "same kernels in the same order" (mock-ran m) (mock-ran (cdr pure)))
+                 (good "a real image" (fx= (len (nth 7 (car r))) 196608)))
+           0)))
+
+(def main () -> i64 (!ffi !io)
+  (let* ((sg (all-sigs 0 (map)))
+         (n (total (list (t-mock sg) (t-traces) (t-setup sg) (t-plan) (t-text-len) (t-dit sg) (t-uploads sg) (t-flux sg)
+                         (t-create sg) (t-weights sg) (t-embeds sg) (t-handles sg) (t-failures sg) (t-entry sg)
+                         (t-create-cleanup sg) (t-drain sg) (t-rollback sg) (t-regrow sg) (t-refused-text sg)
+                         (same "fatal codes swept" (t-fatal (dit-ready sg 2) (fatal-codes) 0) 15) (t-dead sg)
+                         (t-dispatch sg) (t-wire sg))
+                   0))
+         (hits (sweeps sg 700)))
+    (sweeps sg 1)
+    (sweeps sg 0)
+    (print (cat "fault sweep: error 700 at " (str hits) " of " (str hits)
+                " driver calls gave -5, a dead engine and no further call"))
+    (print (cat "PASS engine_diffusion_test: " (str n) " checks, " (str (len sg)) " kernel signatures"))
+    0))
+(def xa-cli-main () -> i64 (!ffi !io) (main))

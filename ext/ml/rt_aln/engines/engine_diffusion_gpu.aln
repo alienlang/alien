@@ -1,0 +1,121 @@
+;;; ext/ml/rt_aln/engines/engine_diffusion_gpu.aln -- What the diffusion engine asks of a GPU: typed commands, driver
+;;; operations and the executor between them.
+;;;
+;;; Engines describe GPU work as a list of Cmd values, and exec-prog runs the list through one trait, Drv, whose single
+;;; method takes an Op and returns a Ret and the next driver state. The trait is effect-polymorphic: a pure mock keeps
+;;; the whole engine pure, and an !ffi driver makes exactly the calls that reach it !ffi. No callback is ever stored.
+;;;
+;;; Handles and addresses are exact integers of any width, and 0 always means none. Sizes and counts are fixnums the
+;;; planner has already bounded.
+
+(module engine_diffusion_gpu
+  (export KArg ArgP ArgL ArgI ArgF Mul make-mul mul-kind mul-x mul-w mul-bias mul-y mul-m mul-n mul-k mul-epi mul-alpha
+          mul-beta Cmd Kern Gemm Copy Mark Await Load make-load load-comp load-parts load-from load-cols load-nhwc
+          load-slot load-bytes load-with-nhwc Ret make-ret ret-rc ret-val ret-aux ret-bytes Op CtxRetain CtxPush CtxPop
+          CtxRelease DevAttr StreamNew StreamDel StreamSync StreamWait EvNew EvDel EvRec EvSync EvMs LtNew LtDel
+          ModLoad ModUnload MemAlloc MemFree HostAlloc HostFree HostPut HostGet H2D D2H D2D Set8 Launch MatMul
+          GraphBegin GraphEnd GraphScan GraphInst GraphUpload GraphRun GraphDel ExecDel NowNs HasWeight LoadWeight
+          ReadCond ReadFile TensorGet TensorPut Audit NextId Drv drv Gpu make-gpu gpu-streams gpu-events gpu-mods gpu-lt
+          gpu-ws gpu-ws-bytes gpu-strip gpu-strip-bytes gpu-tune gpu-with-tune gpu-with-streams gpu-with-events
+          gpu-with-mods gpu-with-lt gpu-with-ws gpu-with-ws-bytes gpu-with-strip gpu-with-strip-bytes no-gpu sticky-p
+          exec-prog)
+
+  ;;; ---- Commands ----
+
+  ;; One kernel parameter, by the PTX type it must match: .u64 pointer, .s64, .s32 or .f32.
+  (data KArg (ArgP (v int)) (ArgL (v i64)) (ArgI (v i64)) (ArgF (v f64)))
+
+  ;; A BF16 matrix product on row-major operands. kind 0 writes BF16 and kind 1 f32: y[m,n] = alpha x[m,k] w[n,k]^T +
+  ;; beta y, where epi is 0 for nothing, 1 for the bias and 2 for the bias then GELU. Kind 2 writes BF16 y[m,n] =
+  ;; x[m,k] w[k,n].
+  (struct Mul
+    (kind i64) (x int) (w int) (bias int) (y int) (m i64) (n i64) (k i64) (epi i64) (alpha f64) (beta f64))
+
+  ;; One GPU command on stream st, 0 for the main stream and 1 for the overlap stream. Kern names a kernel of module mod
+  ;; with its grid, block and dynamic shared bytes. Mark records event ev and Await makes a stream wait for it.
+  (data Cmd
+    (Kern (st i64) (mod i64) (name str) (grid (list i64)) (block (list i64)) (smem i64) (args (list KArg)))
+    (Gemm (st i64) (g Mul)) (Copy (st i64) (dst int) (src int) (n i64)) (Mark (st i64) (ev i64))
+    (Await (st i64) (ev i64)))
+
+  ;; One device tensor of a checkpoint component. parts are the source tensors and their shapes, laid end to end; from
+  ;; and cols cut a column range out of a matrix when cols is positive; nhwc reorders an OIHW convolution to O(HWI).
+  (struct Load
+    (comp str) (parts (list (pair str (list i64)))) (from i64) (cols i64) (nhwc bool) (slot i64) (bytes i64))
+
+  ;;; ---- Driver ----
+
+  ;; Result of an op: its CUresult (0 is success), up to two integers and a byte payload.
+  (struct Ret (rc i64) (val int) (aux int) (bytes str))
+
+  ;; Everything the engine asks of the host and the GPU. The driver plans the GEMMs: MatMul gives it a workspace, an f32
+  ;; strip to fall back on and leave to time candidates (tune), and gets val 1 back when it timed a new shape. GraphScan
+  ;; counts a graph's nodes in val and its allocation nodes in aux. HasWeight gives val 1 when a checkpoint component
+  ;; holds a tensor. LoadWeight reads one Load from a checkpoint directory, converts it to BF16 and has it on the device
+  ;; when it returns. ReadCond reads one tensor of a safetensors file if its dtype and shape match; ReadFile reads a
+  ;; regular file of at most cap bytes. CtxRetain returns the primary context of the caller's device in val and that
+  ;; device in aux. EvMs returns f32 bits. Audit 0 ends, 1 starts and 2 resolves the allocation audit. NextId gives a
+  ;; positive number that no earlier NextId in this process gave to any session, so it must come from one process-wide
+  ;; counter. Host ops report -1 for a file that can't be read and -2 for a tensor that is missing or malformed.
+  ;; Releasing something destroys it only when the op succeeds.
+  (data Op
+    (CtxRetain) (CtxPush (ctx int)) (CtxPop) (CtxRelease (dev int)) (DevAttr (attr i64) (dev int))
+    (StreamNew) (StreamDel (st int)) (StreamSync (st int)) (StreamWait (st int) (ev int))
+    (EvNew (flags i64)) (EvDel (ev int)) (EvRec (ev int) (st int)) (EvSync (ev int)) (EvMs (a int) (b int))
+    (LtNew) (LtDel (h int)) (ModLoad (ptx str)) (ModUnload (m int))
+    (MemAlloc (n i64)) (MemFree (p int)) (HostAlloc (n i64)) (HostFree (p int)) (HostPut (p int) (b str))
+    (HostGet (p int) (n i64)) (H2D (dst int) (src int) (n i64) (st int)) (D2H (dst int) (src int) (n i64) (st int))
+    (D2D (dst int) (src int) (n i64) (st int)) (Set8 (dst int) (v i64) (n i64) (st int))
+    (Launch (m int) (k Cmd) (st int))
+    (MatMul (lt int) (g Mul) (ws int) (ws-bytes i64) (strip int) (strip-bytes i64) (tune bool) (st int))
+    (GraphBegin (st int)) (GraphEnd (st int)) (GraphScan (g int)) (GraphInst (g int)) (GraphUpload (ge int) (st int))
+    (GraphRun (ge int) (st int)) (GraphDel (g int)) (ExecDel (ge int)) (NowNs)
+    (HasWeight (dir str) (comp str) (name str)) (LoadWeight (dir str) (w Load) (dst int))
+    (ReadCond (path str) (name str) (dtype str) (shape (list i64)))
+    (ReadFile (path str) (cap i64)) (TensorGet (id int)) (TensorPut (id int) (b str)) (Audit (what i64)) (NextId))
+
+  ;; A GPU driver of state type d whose calls perform effect !e.
+  (trait (Drv d !e)
+    (drv ((x d) (o Op)) -> (pair Ret d) !e))
+
+  ;; The handles exec-prog runs against: two streams, the fork, join and modulation events, four modules, cuBLASLt with
+  ;; its workspace and f32 strip, and whether GEMM candidates may be timed.
+  (struct Gpu
+    (streams (vec int)) (events (vec int)) (mods (vec int)) (lt int) (ws int) (ws-bytes i64) (strip int)
+    (strip-bytes i64) (tune bool))
+  (def no-gpu () -> Gpu (make-gpu (vec 0 0) (vec 0 0 0) (vec 0 0 0 0) 0 0 0 0 0 nil))
+
+  ;; True for a CUresult that leaves the CUDA context unusable.
+  (def sticky-p ((rc i64)) -> bool
+    (or (fx= rc 3) (fx= rc 4) (fx= rc 201) (fx= rc 214) (fx= rc 700) (fx= rc 702) (fx= rc 709) (fx= rc 710)
+        (and (fx>= rc 714) (fx<= rc 719)) (fx= rc 999)))
+
+  (def- empty-p ((g (list i64))) -> bool (and (not (null g)) (or (fx<= (car g) 0) (empty-p (cdr g)))))
+
+  ;; The op a command becomes, or nil when there is nothing to do.
+  (def- op-of ((g Gpu) (c Cmd)) -> (? Op)
+    (match c
+      ((Kern st mod _ grid _ _ _) (if (empty-p grid) nil (Launch (at (gpu-mods g) mod) c (at (gpu-streams g) st))))
+      ((Gemm st m)
+       (if (empty-p (list (mul-m m) (mul-n m) (mul-k m)))
+         nil
+         (MatMul (gpu-lt g) m (gpu-ws g) (gpu-ws-bytes g) (gpu-strip g) (gpu-strip-bytes g) (gpu-tune g)
+                 (at (gpu-streams g) st))))
+      ((Copy st dst src n) (if (fx<= n 0) nil (D2D dst src n (at (gpu-streams g) st))))
+      ((Mark st ev) (EvRec (at (gpu-events g) ev) (at (gpu-streams g) st)))
+      ((Await st ev) (StreamWait (at (gpu-streams g) st) (at (gpu-events g) ev)))))
+
+  (def- (call d !e :where (Drv d !e)) ((x d) (o Op)) -> (pair Ret d) !e (drv x o))
+
+  ;; Runs a program in order and stops at the first failure, returning its code and how many GEMM shapes were timed.
+  (def (exec-prog d !e :where (Drv d !e)) ((x d) (g Gpu) (prog (list Cmd)) (tuned i64)) -> (pair (pair i64 i64) d) !e
+    (if (null prog)
+        (cons (cons 0 tuned) x)
+        (let ((o (op-of g (car prog))))
+          (if (null o)
+              (exec-prog x g (cdr prog) tuned)
+              (let* ((r (call x o)) (rc (ret-rc (car r))))
+                (cond ((not (fx= rc 0)) (cons (cons rc tuned) (cdr r)))
+                      ((match (car prog) ((Gemm _ _) (= (ret-val (car r)) 1)) (else nil))
+                       (exec-prog (cdr r) g (cdr prog) (fx+ tuned 1)))
+                      (t (exec-prog (cdr r) g (cdr prog) tuned)))))))))
