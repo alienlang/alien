@@ -1325,8 +1325,8 @@ static inline bool rt_dma_cap_faulted(RtDmaCap *c) {
 static inline size_t rt_dma_cap_slot_off(int r, uint32_t sl) { return (size_t)dma_as_offset(9, r, (int64_t)sl, 0, 0); }
 static inline size_t rt_dma_cap_total_bytes(int W) { return (size_t)dma_as_offset(12, W, 0, 0, 0); }
 
-/* Pure-Alien PTX emitted into build-time overlay rt_dist_shm_dma_ptx.h
- * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_dist_shm_dma*.aln). */
+/* Build-time Pure-Alien PTX overlay rt_dist_shm_dma_ptx.h, from
+ * ext/ml/kernels/emit_flux_mods/emit_dist_shm_dma*.aln via ext/ml/kernels/emit_ml_ptx.aln. */
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_dist_shm_dma_ptx.h"
 #endif
