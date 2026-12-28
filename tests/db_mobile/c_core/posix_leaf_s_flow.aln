@@ -2,14 +2,13 @@
 ;;; then every fault position of the real adm_store_posix.c protocols against the traces of the retired C sequences.
 ;;; posix_leaf_s_test.aln compiles the adapter with fsync, fdatasync, pwrite, unlinkat, mkdirat, lseek and getrandom
 ;;; renamed to the flow_* exports below, links both, runs the result, and requires it to reject every listed mutant.
-;;; The flag --record prints a new table instead of checking the recorded one.
+;;; The flag --record prints every entry in full instead of checking the recorded ones.
 
 (import adm_test_ffi :as tf)
 
 (extern-c flow "adm_s_ed_flow" ((q i64) (rc i64)) -> i64)
 (extern-c prepare-plan "adm_s_prepare_plan" ((h c-ptr) (n i64) (armed i64)) -> i64)
-(extern-c adopt "adm_s_open_adopt"
-  ((h c-ptr) (hn i64) (ed c-ptr) (en i64) (ro i64) (need i64) (probed i64) (quar i64)) -> i64)
+(extern-c adopt "adm_s_open_adopt" ((h c-ptr) (hn i64) (ed c-ptr) (en i64) (ro i64) (need i64) (probed i64) (quar i64)) -> i64)
 (extern-c raw-init "adm_store_init" ((st c-ptr) (root c-str) (container c-str)) -> i32)
 (extern-c raw-destroy "adm_store_destroy" ((st c-ptr)) -> void)
 (extern-c raw-reset "adm_store_reset_faults" ((st c-ptr)) -> void)
@@ -33,14 +32,10 @@
 
 ;; Print the first difference in the form the mutant gate matches, and return whether the values agree.
 (def- same ((what str) (i i64) (got i64) (want i64)) -> bool !io
-  (if (fx= got want)
-    t
-    (progn (print (cat "[MISMATCH] posix_leaf_s flow " what " case " (str i) " got " (str got) " want " (str want)))
-           nil)))
+  (or (fx= got want)
+      (progn (print (cat "[MISMATCH] posix_leaf_s flow " what " case " (str i) " got " (str got) " want " (str want))) nil)))
 
-;; ---------------------------------------------------------------------------
 ;; Protocol model: one step is #(op argument needed-flags rule quarantine), as documented in the leaf.
-;; ---------------------------------------------------------------------------
 
 ;; Sections 5.1 and 5.3 barrier: ancestry, the marker file steps, then the edition, name and root dirs.
 (def- barrier ((need i64) (files (list (vec i64))) (quar i64)) -> (list (vec i64))
@@ -71,13 +66,8 @@
 
 ;; Terminal status when step s returns rc, or 1 to go on.
 (def- outcome ((s (vec i64)) (rc i64)) -> i64
-  (cond
-    ((fx= rc 0) 1)
-    ((fx= (at s 3) 3) -8)
-    ((fx= (at s 3) 1) -7)
-    ((fx< rc 0) rc)
-    ((fx= (at s 3) 2) -7)
-    (t 1)))
+  (let ((rule (at s 3)))
+    (cond ((fx= rc 0) 1) ((fx= rule 3) -8) ((fx= rule 1) -7) ((fx< rc 0) rc) ((fx= rule 2) -7) (t 1))))
 
 ;; Drive the leaf through the rest of a protocol. Step number bad returns rc; every other step returns ok (0, or 1 for
 ;; an unlink that found an entry). A write that fails outright (rule 2, negative)
@@ -99,8 +89,7 @@
 
 ;; Protocols 0, 1, 3, 4 and 5 under all 128 flag sets, both unlink outcomes, and each of four results at each step.
 (def- walk-sweep ((i i64)) -> bool (!io !ffi)
-  (if (fx= i 122880)
-    t
+  (if (fx= i 122880) t
     (let* ((k (at (vec 0 1 3 4 5) (fxmod i 5))) (j (fx/ i 5)) (fl (fxmod j 128)) (j2 (fx/ j 128)) (ok (fxmod j2 2))
            (rc (at (vec -7 -10 1 -1) (fxmod (fx/ j2 2) 4))) (bad (fx/ j2 8)))
       (and (walk (steps k) (flow (fx+ (fx* fl 16777216) (fx* k 256)) 0) fl 0 bad rc ok i)
@@ -125,10 +114,6 @@
     (let ((op (fx+ 1 (fxmod i 32))) (row (fx/ i 32)))
       (and (or (live-row row op) (same "dead row" i (flow (fx+ (fx* row 65536) op) 0) -1))
            (bad-words (fx+ i 1))))))
-
-;; ---------------------------------------------------------------------------
-;; Prepare plan and S7 admission over the real AdmStoreHandle and AdmEdClass offsets.
-;; ---------------------------------------------------------------------------
 
 ;; Bit b of n.
 (def- bit ((n i64) (b i64)) -> i64 (fxand (fxshr n b) 1))
@@ -159,19 +144,15 @@
 ;; Write the edition fields that admission reads. Each has its own value so a swapped offset shows.
 (def- seed-edition ((ed int) (state i64) (mode i64) (cls i64) (v0 i64) (g0 i64) (v1 i64) (g1 i64) (sv i64)) -> i64 !ffi
   (tf/mem-set ed 238 944)
-  (ffi-write-i32 ed 0 state)
-  (tf/write-cstr-at ed 4 "0123456789abcdef")
-  (ffi-write-u8 ed 288 mode) (ffi-write-u8 ed 289 cls) (ffi-write-i64 ed 296 777001)
-  (ffi-write-u8 ed 568 sv)
+  (ffi-write-i32 ed 0 state) (tf/write-cstr-at ed 4 "0123456789abcdef")
+  (ffi-write-u8 ed 288 mode) (ffi-write-u8 ed 289 cls) (ffi-write-i64 ed 296 777001) (ffi-write-u8 ed 568 sv)
   (ffi-write-u8 ed 857 v0) (ffi-write-i64 ed 864 g0) (ffi-write-u8 ed 888 v1) (ffi-write-i64 ed 896 g1)
-  (ffi-write-u8 ed 920 1) (ffi-write-i64 ed 928 888002) (ffi-write-i64 ed 936 999003)
-  0)
+  (ffi-write-u8 ed 920 1) (ffi-write-i64 ed 928 888002) (ffi-write-i64 ed 936 999003) 0)
 
 ;; Bytes of the handle that admission may write: id, mode, class, budget, access, stability, generation, identity.
 (def- owned ((o i64)) -> bool
   (or (and (fx>= o 370) (fx<= o 388)) (and (fx>= o 392) (fx<= o 403)) (and (fx>= o 408) (fx<= o 415)) (fx= o 456)
       (and (fx>= o 464) (fx<= o 479))))
-
 ;; Every other byte keeps its fill value.
 (def- untouched ((h int) (o i64)) -> bool (!io !ffi)
   (if (fx= o 4736) t
@@ -208,19 +189,12 @@
            (same "adopt reject writes" 0 (ffi-read-u8 h 400) 85)))
     (and (adopt-one h ed i) (adopt-sweep h ed (fx+ i 1)))))
 
-;; ---------------------------------------------------------------------------
-;; Trace of the adapter's system calls. Flushes are recorded, not executed.
-;; ---------------------------------------------------------------------------
-
 ;; Trace state: 0 text length, 16 fd, 24 end offset, 32 length and 40 checksum of the pending write, 48 editions named
 ;; so far, 56 manifest.1 writes so far, 64 the write to disturb and 72 how; text from 80, container path from 16200.
 ;; The C entry points have no context argument, so an environment entry in caller-owned storage holds the state.
 (def- trace-new () -> int !ffi
   (let ((p (tf/xalloc 18432)))
-    (tf/write-cstr-at p 0 "ADMFLOW=")
-    (raw-putenv p)
-    (raw-getenv "ADMFLOW")))
-
+    (tf/write-cstr-at p 0 "ADMFLOW=") (raw-putenv p) (raw-getenv "ADMFLOW")))
 ;; The state of this process.
 (def- trace () -> int !ffi (raw-getenv "ADMFLOW"))
 
@@ -228,8 +202,7 @@
 (def- emit ((p int) (text str)) -> i64 !ffi
   (let ((n (ffi-read-i64 p 0)))
     (if (fx> (fx+ n (len text)) 16000) (error "flow trace is full") nil)
-    (ffi-write-i64 p 0 (fx+ n (tf/write-cstr-at p (fx+ 80 n) text)))
-    0))
+    (ffi-write-i64 p 0 (fx+ n (tf/write-cstr-at p (fx+ 80 n) text))) 0))
 
 ;; Reset the state for a run in container dir, a path without symbolic links or a trailing slash.
 (def- trace-start ((p int) (dir str)) -> i64 !ffi
@@ -270,7 +243,6 @@
 ;; Append one event after the pending write.
 (def- event ((text str)) -> int !ffi
   (let ((p (trace))) (settle p) (emit p (cat " " text)) p))
-
 ;; Fail a call with errno e.
 (def- fail ((e i64)) -> i64 !ffi (ffi-write-i32 (raw-errno) 0 e) -1)
 
@@ -287,33 +259,20 @@
          (way (if (and m1 (fx= k (ffi-read-i64 p 64))) (ffi-read-i64 p 72) 0)))
     (if m1 (ffi-write-i64 p 56 (fx+ k 1)) nil)
     (case way
-      (1 (raw-exit 77) -1)
-      (2 (fail 28))
-      (3 (fail 4))
-      (5 0)
+      (1 (raw-exit 77) -1) (2 (fail 28)) (3 (fail 4)) (5 0)
       (t (let* ((want (if (fx= way 4) 100 n)) (full (if (fx= way 6) (tf/fd-open "/dev/full" 1) -1))
                 (done (raw-write (if (fx= way 6) full fd) buf want off)) (_c (if (fx= way 6) (tf/fd-close full) 0))
                 (more (and (fx> (ffi-read-i64 p 32) 0) (fx= fd (ffi-read-i64 p 16)) (fx= off (ffi-read-i64 p 24)))))
-           (if (fx<= done 0)
-             done
-             (progn
-               (if more
-                 nil
-                 (progn
-                   (settle p)
-                   (emit p (cat " w:" (fd-name p fd) "@" (str off)))
-                   (ffi-write-i64 p 16 fd)
-                   (ffi-write-i64 p 40 0)))
-               (ffi-write-i64 p 40 (checksum (ffi-read-i64 p 40) buf 0 done))
-               (ffi-write-i64 p 32 (fx+ done (ffi-read-i64 p 32)))
-               (ffi-write-i64 p 24 (fx+ off done))
-               done)))))))
+           (if (or more (fx<= done 0)) nil
+             (progn (settle p) (emit p (cat " w:" (fd-name p fd) "@" (str off))) (ffi-write-i64 p 16 fd) (ffi-write-i64 p 40 0)))
+           (if (fx<= done 0) done
+             (progn (ffi-write-i64 p 40 (checksum (ffi-read-i64 p 40) buf 0 done))
+                    (ffi-write-i64 p 32 (fx+ done (ffi-read-i64 p 32))) (ffi-write-i64 p 24 (fx+ off done)) done)))))))
 (export-c "flow_pwrite" flow-write ((fd i32) (buf c-ptr) (n i64) (off i64)) -> i64 :on-error -1)
 
 ;; Rewind for real. The adapter does so right before it lists a directory.
 (def- flow-seek ((fd i64) (off i64) (whence i64)) -> i64 !ffi
-  (event (cat "l:" (fd-name (trace) fd)))
-  (raw-seek fd off whence))
+  (event (cat "l:" (fd-name (trace) fd))) (raw-seek fd off whence))
 (export-c "flow_lseek" flow-seek ((fd i32) (off i64) (whence i32)) -> i64 :on-error -1)
 
 ;; Unlink for real. Data files share one name: a fault during a listed delete stops at a file the file system chose.
@@ -327,32 +286,25 @@
 
 ;; Create the directory for real and name its parent.
 (def- flow-mkdir ((dfd i64) (name int) (mode i64)) -> i64 !ffi
-  (event (cat "m:" (fd-name (trace) dfd)))
-  (raw-mkdir dfd (tf/read-cstr name 256) mode))
+  (event (cat "m:" (fd-name (trace) dfd))) (raw-mkdir dfd (tf/read-cstr name 256) mode))
 (export-c "flow_mkdirat" flow-mkdir ((dfd i32) (name c-ptr) (mode u32)) -> i32 :on-error -1)
 
 ;; Fixed edition ids: the first byte counts the editions of a run from 0x10, so ids and record bytes repeat exactly.
 (def- flow-random ((buf int) (n i64) (_flags i64)) -> i64 !ffi
   (let* ((p (trace)) (k (fx+ 1 (ffi-read-i64 p 48))))
-    (ffi-write-i64 p 48 k)
-    (tf/mem-set buf 170 n)
-    (ffi-write-u8 buf 0 (fx* 16 k))
-    n))
+    (ffi-write-i64 p 48 k) (tf/mem-set buf 170 n) (ffi-write-u8 buf 0 (fx* 16 k)) n))
 (export-c "flow_getrandom" flow-random ((buf c-ptr) (n i64) (flags u32)) -> i64 :on-error -1)
 
 ;; Step hook of the store.
 (def- step-hook ((_ctx int) (step int) (_name int) (_ed int)) -> i64 !ffi
-  (event (cat "@" (tf/read-cstr step 64)))
-  0)
+  (event (cat "@" (tf/read-cstr step 64))) 0)
 
 ;; True when a sorts before b from byte i on.
 (def- before? ((a str) (b str) (i i64)) -> bool
   (cond
-    ((fx>= i (len b)) nil)
-    ((fx>= i (len a)) t)
+    ((or (fx>= i (len a)) (fx>= i (len b))) (fx< i (len b)))
     ((fx= (char-code-at a i) (char-code-at b i)) (before? a b (fx+ i 1)))
     (t (fx< (char-code-at a i) (char-code-at b i)))))
-
 ;; Insert word w into the sorted list xs.
 (def- insert ((w str) (xs (list str))) -> (list str)
   (if (or (null xs) (before? w (car xs) 0)) (cons w xs) (cons (car xs) (insert w (cdr xs)))))
@@ -368,26 +320,19 @@
     (t (append run
                (cons (car xs)
                      (canonical (cdr xs)
-                                (if (tf/str-starts-with (car xs) "l:")
-                                  (cat "u:" (sub (car xs) 2 (len (car xs))) "/")
-                                  "")
+                                (if (tf/str-starts-with (car xs) "l:") (cat "u:" (sub (car xs) 2 (len (car xs))) "/") "")
                                 nil))))))
 
-;; The words of text from i, separated by single spaces.
-(def- words ((text str) (i i64)) -> (list str)
-  (let ((j (string-find text " " i)))
-    (if (fx< j 0) (list (sub text i (len text))) (cons (sub text i j) (words text (fx+ j 1))))))
+;; The parts of text from i on, separated by sep.
+(def- split ((text str) (sep str) (i i64)) -> (list str)
+  (let ((j (string-find text sep i)))
+    (if (fx< j 0) (list (sub text i (len text))) (cons (sub text i j) (split text sep (fx+ j (len sep)))))))
 
 ;; Put xs over the trace text at p from off on, separated by single spaces; the length does not change.
 (def- put-words ((p int) (off i64) (xs (list str))) -> i64 !ffi
-  (if (null xs)
-    0
+  (if (null xs) 0
     (let ((n (tf/write-cstr-at p (fx+ 80 off) (cat (car xs) (if (null (cdr xs)) "" " ")))))
       (put-words p (fx+ off n) (cdr xs)))))
-
-;; ---------------------------------------------------------------------------
-;; Real protocols: fail each file write, file flush, dir flush, stat, unlink and create, then each dir flush tag.
-;; ---------------------------------------------------------------------------
 
 ;; Data files, then markers. A quarantine marker is also part of the outcome.
 (def- files () -> (list str)
@@ -411,8 +356,7 @@
 
 ;; Create an edition with the durability of scenario s from a valid generation 1 slot.
 (def- create ((st int) (s i64) (buf int)) -> i64 !ffi
-  (let ((gen (ffi-ptr-add buf 65536)) (log (ffi-ptr-add buf 65664)) (cf (ffi-ptr-add buf 65792)) (m (mode-of s))
-        (c (class-of s)))
+  (let ((gen (ffi-ptr-add buf 65536)) (log (ffi-ptr-add buf 65664)) (cf (ffi-ptr-add buf 65792)) (m (mode-of s)) (c (class-of s)))
     (tf/make-create-files buf gen log m c 4194304 cf)
     (tf/store-create-edition st "db" m c 4194304 cf 0 0)))
 
@@ -420,34 +364,27 @@
 ;; holds the mode, class, budget and generation the handle got and whether it stayed writable.
 (def- open-prepare ((st int) (h int) (need i64)) -> i64 (!io !ffi)
   (let ((opts (tf/xalloc 8)))
-    (ffi-write-u8 opts 0 need)
-    (tf/mem-set h 0 4736)
+    (ffi-write-u8 opts 0 need) (tf/mem-set h 0 4736)
     (let* ((rc (raw-open-edition st "db" opts h)) (pr (if (fx= rc 0) (raw-prepare h) 0)))
       (tf/xfree opts)
       (if (fx= rc 0)
         (progn
           (event (cat "open=" (str (ffi-read-u8 h 387)) "," (str (ffi-read-u8 h 388)) "," (str (ffi-read-i64 h 392)) ","
                       (str (ffi-read-i64 h 408)) "," (if (fx= (ffi-read-u8 h 400) 1) "rw" "ro")))
-          (raw-close-edition h))
-        nil)
+          (raw-close-edition h)) nil)
       (fx+ (fx* 100 rc) pr))))
 
 ;; Start a store in container dir as boot A, with probed class cls.
 (def- start ((st int) (dir str) (cls i64)) -> i64 !ffi
   (let ((f (tf/find-faults-off)))
     (raw-init st (cat dir "/s") dir) ; the container is one level up, so a barrier also flushes the root's parent
-    (ffi-write-i32 st f cls)
-    (ffi-write-i32 st (fx+ f 16) 1) (tf/write-cstr-at st (fx+ f 20) "bootA")
-    (ffi-write-ptr st (fx+ f 192)
-      (ffi-callback step-hook ((ctx c-ptr) (step c-ptr) (name c-ptr) (ed c-ptr)) -> void))
-    0))
+    (ffi-write-i32 st f cls) (ffi-write-i32 st (fx+ f 16) 1) (tf/write-cstr-at st (fx+ f 20) "bootA")
+    (ffi-write-ptr st (fx+ f 192) (ffi-callback step-hook ((ctx c-ptr) (step c-ptr) (name c-ptr) (ed c-ptr)) -> void)) 0))
 
 ;; Arm the one-shot fault op with errno e (0 is EIO) after k matches (op 0 disarms).
 (def- arm ((st int) (op i64) (k i64) (e i64)) -> i64 !ffi
   (let ((f (ffi-ptr-add st (tf/find-faults-off))))
-    (ffi-write-i32 f 176 e) (ffi-write-i32 f 180 k) (ffi-write-i32 f 160 op) (ffi-write-u8 f 184 1)
-    0))
-
+    (ffi-write-i32 f 176 e) (ffi-write-i32 f 180 k) (ffi-write-i32 f 160 op) (ffi-write-u8 f 184 1) 0))
 ;; True while an armed fault has not fired.
 (def- armed ((st int)) -> bool !ffi (not (fx= (ffi-read-i32 (ffi-ptr-add st (tf/find-faults-off)) 160) 0)))
 
@@ -457,8 +394,7 @@
 ;; boot, 11 open an intent without its class.
 (def- arrange ((st int) (nd str) (s i64) (buf int)) -> i64 (!io !fs-ro !ffi !try)
   (let ((k (fxmod s 12)))
-    (if (fx< k 2)
-      0
+    (if (fx< k 2) 0
       (let* ((rc (create st s buf)) (ed (tf/find-ed-dir nd)))
         (cond
           ((fx= k 3) (tf/unlink-p (cat ed "/.stable")))
@@ -466,9 +402,8 @@
           ((fx= k 9) (tf/write-file-exact (cat ed "/.write-failed") buf 7))
           ((fx>= k 6) (arm st (if (fx= k 10) 3 7) 0 0) (raw-destroy-name st "db"))
           (t nil))
-        (cond ((and (fx>= k 6) (fx<= k 8)) (ffi-write-i32 st (tf/find-faults-off) (class-of s)))
-              ((fx= k 11) (ffi-write-i32 st (tf/find-faults-off) 0))
-              (t nil))
+        (if (and (fx>= k 6) (not (fx= k 9)) (not (fx= k 10)))
+          (ffi-write-i32 st (tf/find-faults-off) (if (fx= k 11) 0 (class-of s))) nil)
         rc))))
 
 ;; Run scenario s once.
@@ -493,10 +428,7 @@
 (def- run-one ((base str) (st int) (h int) (s i64) (o i64) (k i64) (buf int)) -> (? str) (!io !fs-ro !ffi !try)
   (let* ((dir (cat base "/r" (str s) "_" (str o) "_" (str k))) (nd (cat dir "/s/db")) (f (tf/find-faults-off))
          (op (car (at (ops) o))) (named (fx= op 9)) (tag (tf/xalloc-cstr (if named (at (tags) k) ""))) (p (trace)))
-    (trace-start p dir)
-    (tf/mkdir-700 dir)
-    (start st dir 2)
-    (arrange st nd s buf)
+    (trace-start p dir) (tf/mkdir-700 dir) (start st dir 2) (arrange st nd s buf)
     (let ((ed0 (tf/find-ed-dir nd)))
       (event "") (ffi-write-i64 p 0 0)
       (ffi-write-ptr st (fx+ f 168) tag)
@@ -508,247 +440,145 @@
                        (if (raw-intent-quar st "db" id) "I" "-") "/")))
         ;; A store that recorded a higher class than it flushed would skip the ancestors of a later edition.
         (event (if (tf/store-root-ready st) "ancestors=TERM |" "ancestors=other |"))
-        (raw-destroy st)
-        (start st dir 2)
+        (raw-destroy st) (start st dir 2)
         (let ((again (open-prepare st h 0)))
           (event (cat "left=" (str (contents (tf/find-ed-dir nd) (files) 0 0))))
-          (raw-destroy st) (tf/xfree tag)
-          (tf/rm-rf dir)
-          (put-words p 0 (canonical (words (ffi-read-str (ffi-ptr-add p 80) (ffi-read-i64 p 0)) 0) "" nil))
+          (raw-destroy st) (tf/xfree tag) (tf/rm-rf dir)
+          (put-words p 0 (canonical (split (ffi-read-str (ffi-ptr-add p 80) (ffi-read-i64 p 0)) " " 0) "" nil))
           (if idle nil
             (cat out (str again) ":"
                  (if (fx= op 0)
                    (ffi-read-str (ffi-ptr-add p 80) (ffi-read-i64 p 0))
                    (str (checksum 0 (ffi-ptr-add p 80) 0 (ffi-read-i64 p 0)))))))))))
 
-;; Outcomes of scenario s for fault run o at each position until it no longer fires, or at each tag ("-" if never
-;; flushed).
-(def- run-op ((base str) (st int) (h int) (s i64) (o i64) (k i64) (buf int) (acc str)) -> str
-    (!io !fs-ro !ffi !try)
+;; Outcomes of scenario s for fault run o at each position until it no longer fires, or at each tag ("-" for no flush).
+(def- run-op ((base str) (st int) (h int) (s i64) (o i64) (k i64) (buf int) (acc str)) -> str (!io !fs-ro !ffi !try)
   (let ((r (if (and (fx= o 7) (fx= k 11)) nil (or (run-one base st h s o k buf) (if (fx= o 7) "-" nil)))))
     (cond
       ((null r) acc)
       ((fx= o 0) r)
       (t (run-op base st h s o (fx+ k 1) buf (cat acc (if (equal acc "") "" " ") r))))))
 
-;; Traces of scenarios 0 to 3, recorded from the retired C sequences: ten entries each.
-(def- recorded-a () -> (list str)
+;; Traces of scenarios 0 to 11 with FULL and TERM, recorded from the retired C sequences. The entries of a scenario are its
+;; trace without a fault, the outcomes of fault runs 1 to 6, and for each dir flush tag the word @k of entry 3 that it
+;; gives, because a flush by tag is one of the flushes by number. =4 repeats entry 4.
+(def- scenarios () -> (list str)
   (list
-    ;; 0: create, FULL and TERM
+    ;; 0: create
     (cat "0:284:--/0: m:container m:root l:name m:name w:ed1/genesis.adms@0+64=2072901 f:ed1/genesis.adms "
          "w:ed1/log-1.adml@0+36=13492389 f:ed1/log-1.adml w:ed1/manifest.0@0+65536=5473981 f:ed1/manifest.0 "
-         "w:ed1/manifest.1@0+65536=15989208 f:ed1/manifest.1 f:ed1 @create.before_created "
-         "w:ed1/.created@0+44=13477386 f:ed1/.created @create.after_created f:container f:ed1/.created f:ed1 "
-         "f:name f:root @create.before_stable w:ed1/.stable@0+44=16753778 f:ed1/.stable f:ed1 ancestors=TERM | "
-         "f:container f:ed1/.created f:ed1/.stable f:ed1 f:name f:root @open.after_creation_barrier "
-         "open=2,1,4194304,1,rw left=284")
-    (cat "-7:257:--/-300:13461558 -7:258:--/-300:10067411 -7:259:--/-300:7538221 -7:260:--/-300:6326409 "
-         "-7:268:--/-300:21434 -7:284:--/0:2628482")
-    (cat "-7:257:--/-300:10623068 -7:258:--/-300:641474 -7:259:--/-300:10843037 -7:260:--/-300:11649846 "
-         "-7:332:D-/-800:13237898 -7:332:D-/-800:1498427 -7:348:D-/-9:8519541")
-    (cat "-7:260:--/-300:14510183 -7:332:D-/-800:13842661 -7:332:D-/-800:16704310 -7:332:D-/-800:16057140 "
-         "-7:332:D-/-800:5030771 -7:348:D-/-9:7320222")
-    "" ""
-    (cat "-7:256:--/-300:12939641 -7:257:--/-300:9517898 -7:258:--/-300:2925902 -7:259:--/-300:4567720 "
-         "-7:260:--/-300:15857766 -7:268:--/0:10422311")
-    (cat "-7:332:D-/-800:16704310 -7:332:D-/-800:16057140 -7:332:D-/-800:5030771 -7:260:--/-300:14510183 "
-         "-7:348:D-/-9:7320222 - - - - - -")
-    (cat "-10:257:--/-300:13461558 -10:258:--/-300:10067411 -10:259:--/-300:7538221 -10:260:--/-300:6326409 "
-         "-10:268:--/-300:21434 -10:284:--/0:2628482")
-    (cat "-10:256:--/-300:12939641 -10:257:--/-300:9517898 -10:258:--/-300:2925902 -10:259:--/-300:4567720 "
-         "-10:260:--/-300:15857766 -10:268:--/0:10422311")
-    ;; 1: create without durability, FULL and TERM
-    (cat "0:284:--/0: m:container m:root l:name m:name w:ed1/genesis.adms@0+64=2072901 "
-         "w:ed1/log-1.adml@0+36=13492389 w:ed1/manifest.0@0+65536=5083726 w:ed1/manifest.1@0+65536=15989208 "
-         "@create.before_created w:ed1/.created@0+44=1402849 @create.after_created @create.before_stable "
-         "w:ed1/.stable@0+44=15217657 ancestors=other | @open.after_creation_barrier open=0,0,4194304,1,rw "
-         "left=284")
-    (cat "-7:257:--/-300:13461558 -7:258:--/-300:9697004 -7:259:--/-300:571009 -7:260:--/-300:8491201 "
-         "-7:268:--/-300:2246723 -7:284:--/0:14876159")
-    "" "" "" ""
-    (cat "-7:256:--/-300:12939641 -7:257:--/-300:10623068 -7:258:--/-300:11095448 -7:259:--/-300:1617317 "
-         "-7:260:--/-300:11435377 -7:268:--/0:1036832")
-    "- - - - - - - - - - -"
-    (cat "-10:257:--/-300:13461558 -10:258:--/-300:9697004 -10:259:--/-300:571009 -10:260:--/-300:8491201 "
-         "-10:268:--/-300:2246723 -10:284:--/0:14876159")
-    (cat "-10:256:--/-300:12939641 -10:257:--/-300:10623068 -10:258:--/-300:11095448 -10:259:--/-300:1617317 "
-         "-10:260:--/-300:11435377 -10:268:--/0:1036832")
-    ;; 2: prepare a stable edition, FULL and TERM
-    (cat "0:284:--/0: f:ed1/.created f:ed1/.stable f:ed1 f:name f:root @open.after_creation_barrier "
-         "open=2,1,4194304,1,rw ancestors=TERM | f:container f:ed1/.created f:ed1/.stable f:ed1 f:name f:root "
-         "@open.after_creation_barrier open=2,1,4194304,1,rw left=284")
-    "" "-9:348:D-/-9:14448102 -9:348:D-/-9:14706426"
-    "-9:348:D-/-9:12601100 -9:348:D-/-9:1028548 -9:348:D-/-9:10672009" "-700:284:--/0:6210965" "" ""
-    "-9:348:D-/-9:12601100 -9:348:D-/-9:1028548 -9:348:D-/-9:10672009 - - - - - - - -" "" ""
-    ;; 3: prepare without .stable, FULL and TERM
-    (cat "0:284:--/0: l:ed1 f:ed1/.created f:ed1 f:name f:root @open.after_creation_barrier "
-         "w:ed1/.stable@0+44=16753778 f:ed1/.stable f:ed1 open=2,1,4194304,1,rw ancestors=TERM | f:container "
-         "f:ed1/.created f:ed1/.stable f:ed1 f:name f:root @open.after_creation_barrier open=2,1,4194304,1,rw "
-         "left=284")
-    "-7:284:--/0:9320584" "-7:332:D-/-800:234545 -7:348:D-/-9:9259232"
-    "-7:332:D-/-800:4357670 -7:332:D-/-800:186930 -7:332:D-/-800:7949690 -7:348:D-/-9:4747597"
-    "-700:268:--/0:5294637 -7:268:--/0:7258925" "" "-7:268:--/0:7258925"
-    "-7:332:D-/-800:4357670 -7:332:D-/-800:186930 -7:332:D-/-800:7949690 - - - -7:348:D-/-9:4747597 - - - -"
-    "-7:284:--/0:9320584" "-7:268:--/0:7258925"))
+         "w:ed1/manifest.1@0+65536=15989208 f:ed1/manifest.1 f:ed1 @create.before_created w:ed1/.created@0+44=13477386 "
+         "f:ed1/.created @create.after_created f:container f:ed1/.created f:ed1 f:name f:root @create.before_stable "
+         "w:ed1/.stable@0+44=16753778 f:ed1/.stable f:ed1 ancestors=TERM | %reopen; -7:257:--/-300:13461558 "
+         "-7:258:--/-300:10067411 -7:259:--/-300:7538221 -7:260:--/-300:6326409 -7:268:--/-300:21434 -7:284:--/0:2628482; "
+         "-7:257:--/-300:10623068 -7:258:--/-300:641474 -7:259:--/-300:10843037 -7:260:--/-300:11649846 -7:332:D-/-800:13237898 "
+         "-7:332:D-/-800:1498427 -7:348:D-/-9:8519541; -7:260:--/-300:14510183 -7:332:D-/-800:13842661 -7:332:D-/-800:16704310 "
+         "-7:332:D-/-800:16057140 -7:332:D-/-800:5030771 -7:348:D-/-9:7320222; ; ; -7:256:--/-300:12939641 "
+         "-7:257:--/-300:9517898 -7:258:--/-300:2925902 -7:259:--/-300:4567720 -7:260:--/-300:15857766 -7:268:--/0:10422311; @2 "
+         "@3 @4 @0 @5")
+    ;; 1: create without durability
+    (cat "0:284:--/0: m:container m:root l:name m:name w:ed1/genesis.adms@0+64=2072901 w:ed1/log-1.adml@0+36=13492389 "
+         "w:ed1/manifest.0@0+65536=5083726 w:ed1/manifest.1@0+65536=15989208 @create.before_created w:ed1/.created@0+44=1402849 "
+         "@create.after_created @create.before_stable w:ed1/.stable@0+44=15217657 ancestors=other | @open.after_creation_barrier "
+         "open=0,0,4194304,1,rw left=284; -7:257:--/-300:13461558 -7:258:--/-300:9697004 -7:259:--/-300:571009 "
+         "-7:260:--/-300:8491201 -7:268:--/-300:2246723 -7:284:--/0:14876159; ; ; ; ; -7:256:--/-300:12939641 "
+         "-7:257:--/-300:10623068 -7:258:--/-300:11095448 -7:259:--/-300:1617317 -7:260:--/-300:11435377 -7:268:--/0:1036832")
+    ;; 2: prepare a stable edition
+    (cat "0:284:--/0: %settle open=2,1,4194304,1,rw ancestors=TERM | %reopen; ; -9:348:D-/-9:14448102 -9:348:D-/-9:14706426; "
+         "-9:348:D-/-9:12601100 -9:348:D-/-9:1028548 -9:348:D-/-9:10672009; -700:284:--/0:6210965; ; ; @0 @1 @2")
+    ;; 3: prepare without .stable
+    (cat "0:284:--/0: l:ed1 f:ed1/.created f:ed1 f:name f:root @open.after_creation_barrier %stabilize; -7:284:--/0:9320584; "
+         "-7:332:D-/-800:234545 -7:348:D-/-9:9259232; -7:332:D-/-800:4357670 -7:332:D-/-800:186930 -7:332:D-/-800:7949690 "
+         "-7:348:D-/-9:4747597; -700:268:--/0:5294637 -7:268:--/0:7258925; ; -7:268:--/0:7258925; @0 @1 @2 - - - @3")
+    ;; 4: prepare a torn .stable
+    (cat "0:284:--/0: l:ed1 f:ed1/.created f:ed1 f:name f:root @open.after_creation_barrier u:ed1/.stable f:ed1 %stabilize; "
+         "-7:284:--/0:7886595; -7:348:D-/-800:234808 -7:348:D-/-9:9586908; -7:348:D-/-800:4357933 -7:348:D-/-800:187193 "
+         "-7:348:D-/-800:7949953 -7:268:--/0:12439379 -7:348:D-/-9:15329925; -700:284:--/0:13301862 -7:284:--/0:9320584; "
+         "-7:284:--/0:9320584; -7:268:--/0:8374127; @0 @1 @2 - - @3 @4")
+    ;; 5: destroy
+    (cat "0:0:--/-300: l:name l:ed1 w:ed1/.destroying@0+36=12602520 f:ed1/.destroying f:ed1 f:ed1/.destroying %finish "
+         "ancestors=TERM | left=0; -7:316:--/0:15208653; -7:444:-I/-700:12517142 -7:444:-I/-700:8739140; -7:444:-I/-700:1806756 "
+         "-7:444:-I/-700:12390603 -7:444:-I/-700:4765733 -7:444:-I/-700:8796657 -7:416:-I/-700:14561755 -7:0:-I/-300:1296225; "
+         "0:0:--/-300:9744000 -7:284:--/0:15144401 -7:316:--/-300:3276515 -7:308:--/-300:7293368 -7:292:--/-300:11469562 "
+         "-7:291:--/-300:5786746 -7:290:--/-300:5281252 -7:289:--/-300:4597428 -7:288:--/-300:4400689 -7:256:--/-300:12168640; "
+         "-7:316:--/-300:3276515 -7:308:--/-300:7293368 -7:292:--/-300:11469562 -7:291:--/-300:5786746 -7:290:--/-300:5281252 "
+         "-7:289:--/-300:4597428 -7:288:--/-300:4400689 -7:256:--/-300:12168640; -7:284:--/0:15144401; @1 @2 @3 - - - - - @0 @4 "
+         "@5")
+    ;; 6: destroy an inherited intent
+    (cat "0:0:--/-300: l:name l:ed1 f:ed1/.destroying %finish ancestors=TERM | left=0; ; -7:444:-I/-700:256056; "
+         "-7:444:-I/-700:1125933 -7:444:-I/-700:8546053 -7:444:-I/-700:16492082 -7:416:-I/-700:2338376 -7:0:-I/-300:6657842; "
+         "-7:316:--/-300:9281960 -7:308:--/-300:13298813 -7:292:--/-300:11758298 -7:291:--/-300:6075482 -7:290:--/-300:5569988 "
+         "-7:289:--/-300:4886164 -7:288:--/-300:7567043 -7:256:--/-300:7296480; =4; ; @0 @1 @2 - - - - - - @3 @4")
+    ;; 7: open an inherited intent
+    (cat "-300:0:--/-300: l:ed1 f:ed1/.destroying %finish ancestors=TERM | left=0; ; -700:444:-I/-700:1087235; "
+         "-700:444:-I/-700:8930675 -700:444:-I/-700:15338423 -700:444:-I/-700:924571 -700:416:-I/-700:1759083 "
+         "-700:0:-I/-300:9906654; -700:316:--/-300:10369172 -700:308:--/-300:14386025 -700:292:--/-300:12593079 "
+         "-700:291:--/-300:6910263 -700:290:--/-300:6404769 -700:289:--/-300:5720945 -700:288:--/-300:16616297 "
+         "-700:256:--/-300:5971248; =4; ; @0 @1 @2 - - - - - - @3 @4")
+    ;; 8: create over an inherited intent
+    (cat "0:284:--/0: l:name l:ed1 f:ed1/.destroying %finish m:name w:ed2/genesis.adms@0+64=2072901 f:ed2/genesis.adms "
+         "w:ed2/log-1.adml@0+36=13492389 f:ed2/log-1.adml w:ed2/manifest.0@0+65536=5473981 f:ed2/manifest.0 "
+         "w:ed2/manifest.1@0+65536=15989208 f:ed2/manifest.1 f:ed2 @create.before_created w:ed2/.created@0+44=147586 "
+         "f:ed2/.created @create.after_created f:ed2/.created f:ed2 f:name f:root @create.before_stable "
+         "w:ed2/.stable@0+44=16504824 f:ed2/.stable f:ed2 ancestors=TERM | f:container f:ed2/.created f:ed2/.stable f:ed2 f:name "
+         "f:root @open.after_creation_barrier open=2,1,4194304,1,rw left=284; -7:257:--/-300:16287113 -7:258:--/-300:10223137 "
+         "-7:259:--/-300:3214053 -7:260:--/-300:12010073 -7:268:--/-300:5810748 -7:284:--/0:2522931; -7:444:-I/-700:256056 "
+         "-7:257:--/-300:14497594 -7:258:--/-300:6528547 -7:259:--/-300:11610229 -7:260:--/-300:9089507 -7:332:D-/-800:16738029 "
+         "-7:332:D-/-800:12243912 -7:348:D-/-9:6793629; -7:444:-I/-700:1125933 -7:444:-I/-700:8546053 -7:444:-I/-700:16492082 "
+         "-7:416:-I/-700:2338376 -7:0:-I/-300:6657842 -7:260:--/-300:11989631 -7:332:D-/-800:15729811 -7:332:D-/-800:16119689 "
+         "-7:332:D-/-800:14303489 -7:348:D-/-9:10594333; -7:316:--/-300:9281960 -7:308:--/-300:13298813 -7:292:--/-300:11758298 "
+         "-7:291:--/-300:6075482 -7:290:--/-300:5569988 -7:289:--/-300:4886164 -7:288:--/-300:7567043 -7:256:--/-300:7296480; "
+         "=4; -7:256:--/-300:16316174 -7:257:--/-300:1102030 -7:258:--/-300:16150658 -7:259:--/-300:3736495 "
+         "-7:260:--/-300:5787423 -7:268:--/0:15723715; @0 @1 @2 @5 @9 - - - - @3 @4")
+    ;; 9: required writable open
+    "-800:348:--/-9: ancestors=TERM | open=2,1,4194304,1,ro left=348; ; ; ; -700:348:--/-9:7577285"
+    ;; 10: create over a quarantined intent
+    "-7:444:-I/-700: l:name ancestors=TERM | l:ed1 left=444"
+    ;; 11: open without the class
+    "-800:316:--/-300: ancestors=TERM | l:ed1 f:container f:ed1/.destroying %finish left=0"))
 
-;; Traces of scenarios 4 to 7.
-(def- recorded-b () -> (list str)
-  (list
-    ;; 4: prepare a torn .stable, FULL and TERM
-    (cat "0:284:--/0: l:ed1 f:ed1/.created f:ed1 f:name f:root @open.after_creation_barrier u:ed1/.stable f:ed1 "
-         "w:ed1/.stable@0+44=16753778 f:ed1/.stable f:ed1 open=2,1,4194304,1,rw ancestors=TERM | f:container "
-         "f:ed1/.created f:ed1/.stable f:ed1 f:name f:root @open.after_creation_barrier open=2,1,4194304,1,rw "
-         "left=284")
-    "-7:284:--/0:7886595" "-7:348:D-/-800:234808 -7:348:D-/-9:9586908"
-    (cat "-7:348:D-/-800:4357933 -7:348:D-/-800:187193 -7:348:D-/-800:7949953 -7:268:--/0:12439379 "
-         "-7:348:D-/-9:15329925")
-    "-700:284:--/0:13301862 -7:284:--/0:9320584" "-7:284:--/0:9320584" "-7:268:--/0:8374127"
-    (cat "-7:348:D-/-800:4357933 -7:348:D-/-800:187193 -7:348:D-/-800:7949953 - - -7:268:--/0:12439379 "
-         "-7:348:D-/-9:15329925 - - - -")
-    "-7:284:--/0:7886595" "-7:268:--/0:8374127"
-    ;; 5: destroy, FULL and TERM
-    (cat "0:0:--/-300: l:name l:ed1 w:ed1/.destroying@0+36=12602520 f:ed1/.destroying f:ed1 f:ed1/.destroying "
-         "f:ed1 f:name f:root @destroy.after_barrier u:ed1/.created u:ed1/.stable l:ed1 u:ed1/data u:ed1/data "
-         "u:ed1/data u:ed1/data l:ed1 @destroy.before_post_del_dirsync f:ed1 @destroy.before_unlink_destroying "
-         "u:ed1/.destroying u:ed1 f:name ancestors=TERM | left=0")
-    "-7:316:--/0:15208653" "-7:444:-I/-700:12517142 -7:444:-I/-700:8739140"
-    (cat "-7:444:-I/-700:1806756 -7:444:-I/-700:12390603 -7:444:-I/-700:4765733 -7:444:-I/-700:8796657 "
-         "-7:416:-I/-700:14561755 -7:0:-I/-300:1296225")
-    (cat "0:0:--/-300:9744000 -7:284:--/0:15144401 -7:316:--/-300:3276515 -7:308:--/-300:7293368 "
-         "-7:292:--/-300:11469562 -7:291:--/-300:5786746 -7:290:--/-300:5281252 -7:289:--/-300:4597428 "
-         "-7:288:--/-300:4400689 -7:256:--/-300:12168640")
-    (cat "-7:316:--/-300:3276515 -7:308:--/-300:7293368 -7:292:--/-300:11469562 -7:291:--/-300:5786746 "
-         "-7:290:--/-300:5281252 -7:289:--/-300:4597428 -7:288:--/-300:4400689 -7:256:--/-300:12168640")
-    "-7:284:--/0:15144401"
-    (cat "-7:444:-I/-700:12390603 -7:444:-I/-700:4765733 -7:444:-I/-700:8796657 - - - - - -7:444:-I/-700:1806756 "
-         "-7:416:-I/-700:14561755 -7:0:-I/-300:1296225")
-    "-10:316:--/0:15208653" "-10:284:--/0:15144401"
-    ;; 6: destroy an inherited intent, FULL and TERM
-    (cat "0:0:--/-300: l:name l:ed1 f:ed1/.destroying f:ed1 f:name f:root @destroy.after_barrier u:ed1/.created "
-         "u:ed1/.stable l:ed1 u:ed1/data u:ed1/data u:ed1/data u:ed1/data l:ed1 @destroy.before_post_del_dirsync "
-         "f:ed1 @destroy.before_unlink_destroying u:ed1/.destroying u:ed1 f:name ancestors=TERM | left=0")
-    "" "-7:444:-I/-700:256056"
-    (cat "-7:444:-I/-700:1125933 -7:444:-I/-700:8546053 -7:444:-I/-700:16492082 -7:416:-I/-700:2338376 "
-         "-7:0:-I/-300:6657842")
-    (cat "-7:316:--/-300:9281960 -7:308:--/-300:13298813 -7:292:--/-300:11758298 -7:291:--/-300:6075482 "
-         "-7:290:--/-300:5569988 -7:289:--/-300:4886164 -7:288:--/-300:7567043 -7:256:--/-300:7296480")
-    (cat "-7:316:--/-300:9281960 -7:308:--/-300:13298813 -7:292:--/-300:11758298 -7:291:--/-300:6075482 "
-         "-7:290:--/-300:5569988 -7:289:--/-300:4886164 -7:288:--/-300:7567043 -7:256:--/-300:7296480")
-    ""
-    (cat "-7:444:-I/-700:1125933 -7:444:-I/-700:8546053 -7:444:-I/-700:16492082 - - - - - - "
-         "-7:416:-I/-700:2338376 -7:0:-I/-300:6657842")
-    "" ""
-    ;; 7: open an inherited intent, FULL and TERM
-    (cat "-300:0:--/-300: l:ed1 f:ed1/.destroying f:ed1 f:name f:root @destroy.after_barrier u:ed1/.created "
-         "u:ed1/.stable l:ed1 u:ed1/data u:ed1/data u:ed1/data u:ed1/data l:ed1 @destroy.before_post_del_dirsync "
-         "f:ed1 @destroy.before_unlink_destroying u:ed1/.destroying u:ed1 f:name ancestors=TERM | left=0")
-    "" "-700:444:-I/-700:1087235"
-    (cat "-700:444:-I/-700:8930675 -700:444:-I/-700:15338423 -700:444:-I/-700:924571 -700:416:-I/-700:1759083 "
-         "-700:0:-I/-300:9906654")
-    (cat "-700:316:--/-300:10369172 -700:308:--/-300:14386025 -700:292:--/-300:12593079 -700:291:--/-300:6910263 "
-         "-700:290:--/-300:6404769 -700:289:--/-300:5720945 -700:288:--/-300:16616297 -700:256:--/-300:5971248")
-    (cat "-700:316:--/-300:10369172 -700:308:--/-300:14386025 -700:292:--/-300:12593079 -700:291:--/-300:6910263 "
-         "-700:290:--/-300:6404769 -700:289:--/-300:5720945 -700:288:--/-300:16616297 -700:256:--/-300:5971248")
-    ""
-    (cat "-700:444:-I/-700:8930675 -700:444:-I/-700:15338423 -700:444:-I/-700:924571 - - - - - - "
-         "-700:416:-I/-700:1759083 -700:0:-I/-300:9906654")
-    "" ""))
+;; Phrases of the traces, each before the ones that it uses.
+(def- phrases () -> (list (pair str str))
+  (list (cons "%stabilize" "w:ed1/.stable@0+44=16753778 f:ed1/.stable f:ed1 open=2,1,4194304,1,rw ancestors=TERM | %reopen")
+        (cons "%reopen" "f:container %settle open=2,1,4194304,1,rw left=284")
+        (cons "%settle" "f:ed1/.created f:ed1/.stable f:ed1 f:name f:root @open.after_creation_barrier")
+        (cons "%finish"
+              (cat "f:ed1 f:name f:root @destroy.after_barrier u:ed1/.created u:ed1/.stable l:ed1 u:ed1/data u:ed1/data "
+                   "u:ed1/data u:ed1/data l:ed1 @destroy.before_post_del_dirsync f:ed1 @destroy.before_unlink_destroying "
+                   "u:ed1/.destroying u:ed1 f:name"))))
 
-;; Traces of scenarios 8 to 11, then one entry for each up to 23.
-(def- recorded-c () -> (list str)
-  (list
-    ;; 8: create over an inherited intent, FULL and TERM
-    (cat "0:284:--/0: l:name l:ed1 f:ed1/.destroying f:ed1 f:name f:root @destroy.after_barrier u:ed1/.created "
-         "u:ed1/.stable l:ed1 u:ed1/data u:ed1/data u:ed1/data u:ed1/data l:ed1 @destroy.before_post_del_dirsync "
-         "f:ed1 @destroy.before_unlink_destroying u:ed1/.destroying u:ed1 f:name m:name "
-         "w:ed2/genesis.adms@0+64=2072901 f:ed2/genesis.adms w:ed2/log-1.adml@0+36=13492389 f:ed2/log-1.adml "
-         "w:ed2/manifest.0@0+65536=5473981 f:ed2/manifest.0 w:ed2/manifest.1@0+65536=15989208 f:ed2/manifest.1 "
-         "f:ed2 @create.before_created w:ed2/.created@0+44=147586 f:ed2/.created @create.after_created "
-         "f:ed2/.created f:ed2 f:name f:root @create.before_stable w:ed2/.stable@0+44=16504824 f:ed2/.stable "
-         "f:ed2 ancestors=TERM | f:container f:ed2/.created f:ed2/.stable f:ed2 f:name f:root "
-         "@open.after_creation_barrier open=2,1,4194304,1,rw left=284")
-    (cat "-7:257:--/-300:16287113 -7:258:--/-300:10223137 -7:259:--/-300:3214053 -7:260:--/-300:12010073 "
-         "-7:268:--/-300:5810748 -7:284:--/0:2522931")
-    (cat "-7:444:-I/-700:256056 -7:257:--/-300:14497594 -7:258:--/-300:6528547 -7:259:--/-300:11610229 "
-         "-7:260:--/-300:9089507 -7:332:D-/-800:16738029 -7:332:D-/-800:12243912 -7:348:D-/-9:6793629")
-    (cat "-7:444:-I/-700:1125933 -7:444:-I/-700:8546053 -7:444:-I/-700:16492082 -7:416:-I/-700:2338376 "
-         "-7:0:-I/-300:6657842 -7:260:--/-300:11989631 -7:332:D-/-800:15729811 -7:332:D-/-800:16119689 "
-         "-7:332:D-/-800:14303489 -7:348:D-/-9:10594333")
-    (cat "-7:316:--/-300:9281960 -7:308:--/-300:13298813 -7:292:--/-300:11758298 -7:291:--/-300:6075482 "
-         "-7:290:--/-300:5569988 -7:289:--/-300:4886164 -7:288:--/-300:7567043 -7:256:--/-300:7296480")
-    (cat "-7:316:--/-300:9281960 -7:308:--/-300:13298813 -7:292:--/-300:11758298 -7:291:--/-300:6075482 "
-         "-7:290:--/-300:5569988 -7:289:--/-300:4886164 -7:288:--/-300:7567043 -7:256:--/-300:7296480")
-    (cat "-7:256:--/-300:16316174 -7:257:--/-300:1102030 -7:258:--/-300:16150658 -7:259:--/-300:3736495 "
-         "-7:260:--/-300:5787423 -7:268:--/0:15723715")
-    (cat "-7:444:-I/-700:1125933 -7:444:-I/-700:8546053 -7:444:-I/-700:16492082 -7:260:--/-300:11989631 "
-         "-7:348:D-/-9:10594333 - - - - -7:416:-I/-700:2338376 -7:0:-I/-300:6657842")
-    (cat "-10:257:--/-300:16287113 -10:258:--/-300:10223137 -10:259:--/-300:3214053 -10:260:--/-300:12010073 "
-         "-10:268:--/-300:5810748 -10:284:--/0:2522931")
-    (cat "-10:256:--/-300:16316174 -10:257:--/-300:1102030 -10:258:--/-300:16150658 -10:259:--/-300:3736495 "
-         "-10:260:--/-300:5787423 -10:268:--/0:15723715")
-    ;; 9: required writable open, FULL and TERM
-    "-800:348:--/-9: ancestors=TERM | open=2,1,4194304,1,ro left=348" "" "" "" "-700:348:--/-9:7577285" "" ""
-    "- - - - - - - - - - -" "" ""
-    ;; 10: create over a quarantined intent, FULL and TERM
-    "-7:444:-I/-700: l:name ancestors=TERM | l:ed1 left=444" "" "" "" "" "" "" "- - - - - - - - - - -" "" ""
-    ;; 11: open without the class, FULL and TERM
-    (cat "-800:316:--/-300: ancestors=TERM | l:ed1 f:container f:ed1/.destroying f:ed1 f:name f:root "
-         "@destroy.after_barrier u:ed1/.created u:ed1/.stable l:ed1 u:ed1/data u:ed1/data u:ed1/data u:ed1/data "
-         "l:ed1 @destroy.before_post_del_dirsync f:ed1 @destroy.before_unlink_destroying u:ed1/.destroying u:ed1 "
-         "f:name left=0")
-    "" "" "" "" "" "" "- - - - - - - - - - -" "" ""
-    ;; 12 to 23: the same without a fault, NORMAL and POWER
-    (cat "0:284:--/0: m:container m:root l:name m:name w:ed1/genesis.adms@0+64=2072901 f:ed1/genesis.adms "
-         "w:ed1/log-1.adml@0+36=13492389 f:ed1/log-1.adml w:ed1/manifest.0@0+65536=15774700 f:ed1/manifest.0 "
-         "w:ed1/manifest.1@0+65536=15989208 f:ed1/manifest.1 f:ed1 @create.before_created "
-         "w:ed1/.created@0+44=13167124 f:ed1/.created @create.after_created f:container f:ed1/.created f:ed1 "
-         "f:name f:root @create.before_stable w:ed1/.stable@0+44=1911580 f:ed1/.stable f:ed1 ancestors=other | "
-         "f:container f:ed1/.created f:ed1/.stable f:ed1 f:name f:root @open.after_creation_barrier "
-         "open=1,2,4194304,1,rw left=284")
-    (cat "0:284:--/0: m:container m:root l:name m:name w:ed1/genesis.adms@0+64=2072901 "
-         "w:ed1/log-1.adml@0+36=13492389 w:ed1/manifest.0@0+65536=5083726 w:ed1/manifest.1@0+65536=15989208 "
-         "@create.before_created w:ed1/.created@0+44=1402849 @create.after_created @create.before_stable "
-         "w:ed1/.stable@0+44=15217657 ancestors=other | @open.after_creation_barrier open=0,0,4194304,1,rw "
-         "left=284")
-    (cat "0:284:--/0: f:ed1/.created f:ed1/.stable f:ed1 f:name f:root @open.after_creation_barrier "
-         "open=1,2,4194304,1,rw ancestors=other | f:container f:ed1/.created f:ed1/.stable f:ed1 f:name f:root "
-         "@open.after_creation_barrier open=1,2,4194304,1,rw left=284")
-    (cat "0:284:--/0: l:ed1 f:ed1/.created f:ed1 f:name f:root @open.after_creation_barrier "
-         "w:ed1/.stable@0+44=1911580 f:ed1/.stable f:ed1 open=1,2,4194304,1,rw ancestors=other | f:container "
-         "f:ed1/.created f:ed1/.stable f:ed1 f:name f:root @open.after_creation_barrier open=1,2,4194304,1,rw "
-         "left=284")
-    (cat "0:284:--/0: l:ed1 f:ed1/.created f:ed1 f:name f:root @open.after_creation_barrier u:ed1/.stable f:ed1 "
-         "w:ed1/.stable@0+44=1911580 f:ed1/.stable f:ed1 open=1,2,4194304,1,rw ancestors=other | f:container "
-         "f:ed1/.created f:ed1/.stable f:ed1 f:name f:root @open.after_creation_barrier open=1,2,4194304,1,rw "
-         "left=284")
-    (cat "0:0:--/-300: l:name l:ed1 w:ed1/.destroying@0+36=3786269 f:ed1/.destroying f:ed1 f:ed1/.destroying "
-         "f:ed1 f:name f:root @destroy.after_barrier u:ed1/.created u:ed1/.stable l:ed1 u:ed1/data u:ed1/data "
-         "u:ed1/data u:ed1/data l:ed1 @destroy.before_post_del_dirsync f:ed1 @destroy.before_unlink_destroying "
-         "u:ed1/.destroying u:ed1 f:name ancestors=other | left=0")
-    (cat "0:0:--/-300: l:name l:ed1 f:ed1/.destroying f:ed1 f:name f:root @destroy.after_barrier u:ed1/.created "
-         "u:ed1/.stable l:ed1 u:ed1/data u:ed1/data u:ed1/data u:ed1/data l:ed1 @destroy.before_post_del_dirsync "
-         "f:ed1 @destroy.before_unlink_destroying u:ed1/.destroying u:ed1 f:name ancestors=other | left=0")
-    (cat "-300:0:--/-300: l:ed1 f:ed1/.destroying f:ed1 f:name f:root @destroy.after_barrier u:ed1/.created "
-         "u:ed1/.stable l:ed1 u:ed1/data u:ed1/data u:ed1/data u:ed1/data l:ed1 @destroy.before_post_del_dirsync "
-         "f:ed1 @destroy.before_unlink_destroying u:ed1/.destroying u:ed1 f:name ancestors=other | left=0")
-    (cat "0:284:--/0: l:name l:ed1 f:ed1/.destroying f:ed1 f:name f:root @destroy.after_barrier u:ed1/.created "
-         "u:ed1/.stable l:ed1 u:ed1/data u:ed1/data u:ed1/data u:ed1/data l:ed1 @destroy.before_post_del_dirsync "
-         "f:ed1 @destroy.before_unlink_destroying u:ed1/.destroying u:ed1 f:name m:name "
-         "w:ed2/genesis.adms@0+64=2072901 f:ed2/genesis.adms w:ed2/log-1.adml@0+36=13492389 f:ed2/log-1.adml "
-         "w:ed2/manifest.0@0+65536=15774700 f:ed2/manifest.0 w:ed2/manifest.1@0+65536=15989208 f:ed2/manifest.1 "
-         "f:ed2 @create.before_created w:ed2/.created@0+44=11286220 f:ed2/.created @create.after_created "
-         "f:ed2/.created f:ed2 f:name f:root @create.before_stable w:ed2/.stable@0+44=13111518 f:ed2/.stable "
-         "f:ed2 ancestors=other | f:container f:ed2/.created f:ed2/.stable f:ed2 f:name f:root "
-         "@open.after_creation_barrier open=1,2,4194304,1,rw left=284")
-    "-800:348:--/-9: ancestors=other | open=1,2,4194304,1,ro left=348"
-    "-7:444:-I/-700: l:name ancestors=other | l:ed1 left=444"
-    (cat "-800:316:--/-300: ancestors=other | l:ed1 f:container f:ed1/.destroying f:ed1 f:name f:root "
-         "@destroy.after_barrier u:ed1/.created u:ed1/.stable l:ed1 u:ed1/data u:ed1/data u:ed1/data u:ed1/data "
-         "l:ed1 @destroy.before_post_del_dirsync f:ed1 @destroy.before_unlink_destroying u:ed1/.destroying u:ed1 "
-         "f:name left=0")))
+;; What NORMAL and POWER change in a trace without a fault: mode and class, the class of the ancestors, and the records.
+(def- normal-power () -> (list (pair str str))
+  (list (cons "open=2,1," "open=1,2,") (cons "ancestors=TERM" "ancestors=other") (cons "=5473981 " "=15774700 ")
+        (cons "=13477386 " "=13167124 ") (cons "=16753778 " "=1911580 ") (cons "=12602520 " "=3786269 ")
+        (cons "=147586 " "=11286220 ") (cons "=16504824 " "=13111518 ")))
 
-;; The whole recorded table.
-(def- recorded () -> (list str) (append (recorded-a) (append (recorded-b) (recorded-c))))
+;; text with the first string of every pair replaced by the second.
+(def- subst ((text str) (ps (list (pair str str)))) -> str
+  (if (null ps) text (subst (string-join (split text (car (car ps)) 0) (cdr (car ps))) (cdr ps))))
+
+;; Entry k of the split record es, "" past its end.
+(def- entry ((es (list str)) (k i64)) -> str (let ((e (nth k es))) (cond ((null e) "") ((equal e "=4") (entry es 4)) (t e))))
+
+;; Outcomes of the dir flush tags from k on: ws holds @i for word i of the flush outcomes, and "-" or nothing for no flush.
+(def- by-tag ((ws (list str)) (flushes (list str)) (k i64)) -> (list str)
+  (if (fx= k (len (tags))) nil
+    (let ((w (if (or (null ws) (equal (car ws) "")) "-" (car ws))))
+      (cons (if (equal w "-") w (nth (fx- (char-code-at w 1) 48) flushes))
+            (by-tag (if (null ws) nil (cdr ws)) flushes (fx+ k 1))))))
+
+;; Entry i of the whole table in full: fault runs 0 to 9 of scenarios 0 to 11, then run 0 of 12 to 23. A full device (8, 9)
+;; leaves what an I/O error leaves (1, 6); a create or a destroy only returns -10 for it.
+(def- recorded ((i i64)) -> str
+  (if (fx>= i 120) (subst (recorded (fx* 10 (fx- i 120))) (normal-power))
+    (let* ((k (fx/ i 10)) (es (split (nth k (scenarios)) "; " 0))
+           (full (list (cons "-7:" (if (or (fx<= k 1) (fx= k 5) (fx= k 8)) "-10:" "-7:")))))
+      (case (fxmod i 10)
+        (0 (subst (entry es 0) (phrases)))
+        (7 (string-join (by-tag (split (entry es 7) " " 0) (split (entry es 3) " " 0) 0) " "))
+        (8 (subst (entry es 1) full))
+        (9 (subst (entry es 6) full))
+        (t (entry es (fxmod i 10)))))))
 
 ;; Report the first word in which a trace differs from its record.
 (def- differ ((i i64) (n i64) (got (list str)) (want (list str))) -> bool !io
@@ -758,32 +588,29 @@
                        (if (null got) "nothing" (car got)) " want " (if (null want) "nothing" (car want))))
            nil)))
 
-;; Compare every scenario and fault run with its record, or print the table when record is set.
-(def- live-sweep ((base str) (st int) (h int) (buf int) (i i64) (xs (list str)) (record bool)) -> bool
+;; Recorded entries 0..i in sweep order.
+(def- recorded-rows ((i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc (recorded-rows (fx- i 1) (cons (recorded i) acc))))
+
+;; Compare every scenario and fault run from i on with its record, or print them when record is set.
+(def- live-sweep ((base str) (st int) (h int) (buf int) (i i64) (xs (list str)) (done i64) (record bool)) -> bool
     (!io !fs-ro !ffi !try)
   (if (fx= i 132)
-    (or record (same "table length" 0 (len xs) 0))
-    (let* ((s (if (fx< i 120) (fx/ i 10) (fx- i 108))) (o (if (fx< i 120) (fxmod i 10) 0))
-           (got (run-op base st h s o 0 buf "")))
+    (or record (and (same "table length" 0 (len xs) 0) (same "trace count" 0 done 132)))
+    (let* ((s (if (fx< i 120) (fx/ i 10) (fx- i 108))) (o (if (fx< i 120) (fxmod i 10) 0)) (got (run-op base st h s o 0 buf "")))
       (cond
-        (record (print (cat "    \"" got "\"")) (live-sweep base st h buf (fx+ i 1) xs record))
+        (record (print (cat "    \"" got "\"")) (live-sweep base st h buf (fx+ i 1) xs done record))
         ((null xs) (same "table length" i i 132))
-        ((equal got (car xs)) (live-sweep base st h buf (fx+ i 1) (cdr xs) record))
-        (t (differ i 0 (words got 0) (words (car xs) 0)))))))
+        ((equal got (car xs)) (live-sweep base st h buf (fx+ i 1) (cdr xs) (fx+ done 1) record))
+        (t (differ i 0 (split got " " 0) (split (car xs) " " 0)))))))
 
-;; ---------------------------------------------------------------------------
-;; The empty manifest.1 goes out in page-sized writes: end, fail or disturb the process at each of them.
-;; ---------------------------------------------------------------------------
-
-;; One create whose manifest.1 write number k meets way w of flow-write. An ended or failed create leaves no .created,
+;; The empty manifest.1 goes out in page-sized writes. One create whose manifest.1 write number k meets way w of flow-write. An ended or failed create leaves no .created,
 ;; so the next open finds no database and removes the rest, and the next create succeeds.
 (def- chunk-one ((base str) (st int) (h int) (k i64) (w i64) (buf int)) -> bool (!io !fs-ro !ffi !try)
   (let* ((dir (cat base "/c" (str k) "_" (str w))) (nd (cat dir "/s/db")) (p (trace)) (i (fx+ (fx* 100 w) k))
          (st4 (tf/xalloc 4)))
     (trace-start p dir)
-    (ffi-write-i64 p 64 k) (ffi-write-i64 p 72 w)
-    (tf/mkdir-700 dir)
-    (start st dir 2)
+    (ffi-write-i64 p 64 k) (ffi-write-i64 p 72 w) (tf/mkdir-700 dir) (start st dir 2)
     (let* ((pid (if (fx= w 1) (raw-fork) 1)) (_c (if (fx= pid 0) (progn (create st 0 buf) (raw-exit 1)) nil))
            (rc (if (fx= w 1)
                  (progn (tf/waitpid-eintr pid st4) (ffi-write-i64 p 48 1) (ffi-read-i32 st4 0))
@@ -802,9 +629,7 @@
                          (and (same "chunk removed" i (contents (tf/find-ed-dir nd) (files) 0 0) 0)
                               (same "chunk create" i (create st 0 buf) 0)
                               (same "chunk open" i (open-prepare st h 0) 0))))))
-        (raw-destroy st)
-        (tf/rm-rf dir)
-        ok))))
+        (raw-destroy st) (tf/rm-rf dir) ok))))
 
 ;; Ways 0 (undisturbed) to 6 at each of the 16 writes.
 (def- chunk-sweep ((base str) (st int) (h int) (i i64) (buf int)) -> bool (!io !fs-ro !ffi !try)
@@ -816,9 +641,7 @@
 ;; create. The trace is the witness for that second half, since the edition's bytes wouldn't show a rewrite.
 (def- read-only-one ((base str) (st int) (h int) (buf int)) -> bool (!io !fs-ro !ffi !try)
   (let* ((dir (cat base "/ro")) (p (trace)) (opts (tf/xalloc 8)))
-    (trace-start p dir)
-    (tf/mkdir-700 dir)
-    (start st dir 2)
+    (trace-start p dir) (tf/mkdir-700 dir) (start st dir 2)
     (let* ((made (create st 0 buf))
            (_ (progn (raw-destroy st) (start st dir 2) (event "") (ffi-write-i64 p 0 0) 0))
            (_o (progn (tf/mem-set h 0 4736) (ffi-write-u8 opts 1 1) 0))
@@ -833,10 +656,7 @@
                     (not (or (fx>= (string-find text " w:" 0) 0) (fx>= (string-find text " u:" 0) 0)
                              (fx>= (string-find text " m:" 0) 0))))))
       (if (fx= rc2 0) (raw-close-edition h) nil)
-      (raw-destroy st)
-      (tf/xfree opts)
-      (tf/rm-rf dir)
-      ok)))
+      (raw-destroy st) (tf/xfree opts) (tf/rm-rf dir) ok)))
 
 ;; Longest TMPDIR after links are resolved. "/adm_flow_XXXXXX" makes a base of at most 900 bytes. Run dirs and file
 ;; names add up to 60. That fits the 1000 bytes fd-name reads back, the space at the end of the trace state and the
@@ -871,7 +691,8 @@
          (base (temp-base))
          (ok (and (not (equal base "")) (fx= (tf/sizeof-store-handle) 4736)
                   (or record (and (walk-sweep 0) (bad-words 0) (plan-sweep h 0) (adopt-sweep h ed 0)))
-                  (live-sweep base st h buf 0 (recorded) record)
+                  (same "table length" 0 (len (scenarios)) 12)
+                  (live-sweep base st h buf 0 (if record nil (recorded-rows 131 nil)) 0 record)
                   (or record (and (chunk-sweep base st h 0 buf) (read-only-one base st h buf)))
                   (same "open fds" 0 (tf/count-open-fds) fds)))
          (clean (tf/rm-rf-ok base)))
