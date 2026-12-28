@@ -227,6 +227,17 @@
   ;; ---------------------------------------------------------------------------
   ;; Row-Major L2-Resident Ring-Buffer 8-Wide AVX-512 Separable Engine (Zero GC)
   ;; ---------------------------------------------------------------------------
+  ;; Inline the common clamp case before resolving each group of vertical taps.
+  (defmacro ring-row-offset (yy h cw slots zoff border)
+    `(let* ((rr-y# ,yy) (rr-h# ,h) (rr-mode# ,border)
+            (rr-yc# (if (eq rr-mode# 'clamp)
+                      (cond ((or (fx< rr-y# 0) (fx<= rr-h# 1)) 0)
+                            ((fx>= rr-y# rr-h#) (fx- rr-h# 1))
+                            (t rr-y#))
+                      (c/border-idx rr-y# rr-h# rr-mode#))))
+       (if (fx< rr-yc# 0) ,zoff
+         (let ((rr-slots# ,slots))
+           (fx* (if (fx< rr-yc# rr-slots#) rr-yc# (fxmod rr-yc# rr-slots#)) ,cw)))))
   ;; Maps vertical row coordinate yy into its flat ring-buffer offset (or permanent zero-slot zoff for 'zero OOB).
   (def ring-row-off ((yy i64) (h i64) (cw i64) (slots i64) (zoff i64) (border BorderMode)) -> i64
     (let ((sy (c/border-idx yy h border)))
@@ -298,7 +309,8 @@
       (let* ((d (fx+ doff x))
              (v (f64+ (f64-vec-ref dst d) (f64* kj (f64+ (f64-vec-ref hbuf (fx+ mj x)) (f64-vec-ref hbuf (fx+ pj x)))))))
         (vconv-acc1 (f64-vec-set dst d v) hbuf doff (fx+ x 1) cw mj pj kj))))
-  ;; Accumulates remaining symmetric vertical taps j..r in zero-spill 3-pair ZMM batches.
+  ;; Accumulates remaining symmetric vertical taps j..r in 3-pair batches.
+  ;; Reading weights in the kernel avoids boxing across modules and keeps the same addition tree.
   (def- vconv-sym-rest ((hbuf &f64-vec) (dst !f64-vec) (doff i64) (cw i64) (rst i64) (y i64) (h i64) (slots i64)
                         (zoff i64) (border BorderMode) (kh f64-vec) (j i64) (r i64)) -> !f64-vec
     (let ((rem (fx+ (fx- r j) 1)))
@@ -306,10 +318,10 @@
         ((fx<= rem 0) dst)
         ((fx>= rem 3)
          (let* ((j1 (fx+ j 1)) (j2 (fx+ j 2))
-                ((d1 !f64-vec) (c/vconv-acc3 hbuf dst doff 0 cw
-                                 (ring-row-off (fx- y j) h rst slots zoff border) (ring-row-off (fx+ y j) h rst slots zoff border) (f64-vec-ref kh j)
-                                 (ring-row-off (fx- y j1) h rst slots zoff border) (ring-row-off (fx+ y j1) h rst slots zoff border) (f64-vec-ref kh j1)
-                                 (ring-row-off (fx- y j2) h rst slots zoff border) (ring-row-off (fx+ y j2) h rst slots zoff border) (f64-vec-ref kh j2))))
+                ((d1 !f64-vec) (c/vconv-acc3-k dst hbuf kh j doff cw
+                                 (ring-row-offset (fx- y j) h rst slots zoff border) (ring-row-offset (fx+ y j) h rst slots zoff border)
+                                 (ring-row-offset (fx- y j1) h rst slots zoff border) (ring-row-offset (fx+ y j1) h rst slots zoff border)
+                                 (ring-row-offset (fx- y j2) h rst slots zoff border) (ring-row-offset (fx+ y j2) h rst slots zoff border))))
            (vconv-sym-rest hbuf d1 doff cw rst y h slots zoff border kh (fx+ j 3) r)))
         (t (vconv-sym-rest hbuf
              (vconv-acc1 dst hbuf doff 0 cw

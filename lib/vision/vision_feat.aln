@@ -559,10 +559,12 @@
         (harris-resp-row (f64-vec-set dst (fx+ doff x) (f64- det (f64* k (f64* tr tr))))
                          tbuf tst tst2 doff (fx+ x 1) w k))))
 
-  ;; Chooses balanced column tile width keeping each Harris tensor ring <= 512 KiB (65536 f64 lanes), floor >= 64,
-  ;; AND sw <= 2184 for ALL r <= 1024, nms-r <= 32 (zero per-row alloc & balanced ring RAM!).
+  ;; Balance column tiles while keeping sw <= 2184 for every supported radius.
+  ;; Keep the 512 KiB interior budget per plane for ordinary kernels. For corner
+  ;; kernels with a radius of at least 256, use 2 MiB to recompute fewer halo pixels.
   (def- harris-col-step ((w i64) (slots i64) (r i64) (pad-r i64)) -> i64
-    (let* ((s0 (if (fx<= (fx* slots w) 65536) w (c/clamp-i64 (fx/ 65536 (c/max-i64 1 slots)) 64 w)))
+    (let* ((budget (if (and (fx>= r 256) (fx> pad-r r)) 262144 65536))
+           (s0 (if (fx<= (fx* slots w) budget) w (c/clamp-i64 (fx/ budget (c/max-i64 1 slots)) 64 w)))
            (cap (c/max-i64 64 (fx- 2184 (fxshl pad-r 1))))
            (s1 (if (fx> s0 cap) cap s0)))
       (if (fx< s1 w)
@@ -693,20 +695,22 @@
   (def vision-harris-response-par ((g c/GrayImg) (sigma f64) (k f64)) -> (res/Result f64-vec str)
     (harris-response-impl g sigma k (c/vision-default-limits) t))
 
-  ;; Checks whether (x, y) is a local maximum in (2*nr + 1)^2 window inside rolling nslots-row rmap ring with raster tie-break.
-  (def- nms-ring-max-p ((rmap &f64-vec) (w i64) (nslots i64) (y i64) (x i64) (v f64)
-                        (nr i64) (dy i64) (dx i64)) -> bool
+  ;; Checks the rest of the NMS window after the immediate 3x3 neighborhood passed.
+  ;; Earlier ties reject the candidate; later ties do not.
+  (def- nms-ring-rest-p ((rmap &f64-vec) (w i64) (nslots i64) (y i64) (x i64) (v f64)
+                         (nr i64) (dy i64) (dx i64)) -> bool
     (cond
       ((fx> dy nr) t)
-      ((fx> dx nr) (nms-ring-max-p rmap w nslots y x v nr (fx+ dy 1) (fx- 0 nr)))
-      ((and (fx= dx 0) (fx= dy 0)) (nms-ring-max-p rmap w nslots y x v nr dy (fx+ dx 1)))
+      ((fx> dx nr) (nms-ring-rest-p rmap w nslots y x v nr (fx+ dy 1) (fx- 0 nr)))
+      ((and (fx= dx -1) (fx>= dy -1) (fx<= dy 1)) (nms-ring-rest-p rmap w nslots y x v nr dy 2))
       (t (let* ((nv (f64-vec-ref rmap (fx+ (fx* (fxmod (fx+ y dy) nslots) w) (fx+ x dx))))
                 (earlier (or (fx< dy 0) (and (fx= dy 0) (fx< dx 0)))))
            (if (if earlier (not (f64< nv v)) (f64> nv v))
              nil
-             (nms-ring-max-p rmap w nslots y x v nr dy (fx+ dx 1)))))))
+             (nms-ring-rest-p rmap w nslots y x v nr dy (fx+ dx 1)))))))
 
-  ;; Fast 3x3 (nms-r=1) local maximum predicate over 3 ring rows ru, rc, rd with exact raster tie-break.
+  ;; Checks the immediate neighbors with the same raster tie-break as the full window.
+  ;; For larger radii this rejects slopes before scanning the rest of the window.
   (def- nms3-ring-p ((rmap &f64-vec) (ru i64) (rc i64) (rd i64) (x i64) (v f64)) -> bool
     (let ((xm (fx- x 1)) (xp (fx+ x 1)))
       (and (f64< (f64-vec-ref rmap (fx+ ru xm)) v)
@@ -737,7 +741,8 @@
                   (cond
                     ((fx= nr 0) t)
                     ((fx= nr 1) (nms3-ring-p rmap ru rc rd x v))
-                    (t (nms-ring-max-p rmap rw nslots y x v nr (fx- 0 nr) (fx- 0 nr)))))
+                    (t (and (nms3-ring-p rmap ru rc rd x v)
+                            (nms-ring-rest-p rmap rw nslots y x v nr (fx- 0 nr) (fx- 0 nr))))))
            (let* ((o (fx+ 2 (fxshl nf 1)))
                   ((c0 !f64-vec) (if (fx< (fx+ o 1) (f64-vec-len cand)) cand
                                    (c/copy-f64-span (f64-vec-make (fx+ (fxshl (f64-vec-len cand) 1) 64) 0.0) 0 cand 0 o)))
@@ -862,9 +867,9 @@
         ((fx<= (fx+ y nr) (fx- rn 1))
          (let* ((nslots (i64-vec-ref cfg 12)) (rx0 (i64-vec-ref cfg 16))
                 (floor-r (if (fx< sz (i64-vec-ref cfg 10)) thresh (f64-vec-ref hp 0)))
-                (ru (if (fx= nr 1) (if r5-p (fx* (fx- (fx- y 1) rbase) 264) (fx* (fxmod (fx- y 1) nslots) rst)) 0))
+                (ru (if (fx> nr 0) (if r5-p (fx* (fx- (fx- y 1) rbase) 264) (fx* (fxmod (fx- y 1) nslots) rst)) 0))
                 (rc (if r5-p (fx* (fx- y rbase) 264) (fx* (fxmod y nslots) rst)))
-                (rd (if (fx= nr 1) (if r5-p (fx* (fx- (fx+ y 1) rbase) 264) (fx* (fxmod (fx+ y 1) nslots) rst)) 0))
+                (rd (if (fx> nr 0) (if r5-p (fx* (fx- (fx+ y 1) rbase) 264) (fx* (fxmod (fx+ y 1) nslots) rst)) 0))
                 ((c1 !f64-vec) (harris-scan-row-off rmap rst rx0 nslots nr y ru rc rd nr (fx- rw nr) thresh floor-r 0 cand))
                 (nf1 (f64->int (f64-vec-ref c1 0))))
            (harris-corners-stream src cfg (if (fx= nf1 0) (fx+ y 1) y) rn rbase hy h-end hslot sn 0 nf1
