@@ -141,6 +141,7 @@
                              "for t in db/run_all_db_tests db_mobile/run_db_mobile_tests audio_rt/run_audio_rt_tests ml_mobile/run_ml_mobile_tests; do "
                              "mkdir -p \"$2/tests/${t%/*}\"; cp \"$1/tests/$t.aln\" \"$2/tests/$t.aln\"; done; mkdir \"$3/tests\"; "
                              "cp -R \"$1/tests/audio_rt/runner_mods\" \"$2/tests/audio_rt/runner_mods\"; "
+                             "mkdir -p \"$2/tests/ml_mobile/common\"; cp \"$1/tests/ml_mobile/common/mlm_harness.aln\" \"$2/tests/ml_mobile/common/mlm_harness.aln\"; "
                              "for d in lib ext bench bench/verify examples; do mkdir -p \"$3/$d/ml_mobile\"; echo > \"$3/$d/ml_mobile/a.txt\"; done")
                    (list root from mini))))
     (fx+ (check-runner root from mini denies "db" "run_all_db_tests.aln" (list "--filter" "_ok_" "--jobs" "2")
@@ -155,7 +156,7 @@
                                  "cp -R \"${1%/*}/runner_mods\" ." (runner-cases) "not in the manifest")
                    ;; Its folders may be of any depth and repeat names, so only the first three cases apply.
                    (check-runner root from mini denies "ml_mobile" "run_ml_mobile_tests.aln" (list "--suite" "size" (sh/path-join work "mlm"))
-                                 "d=../../examples/ml_mobile; rm -rf $d; mkdir $d; echo > $d/a.txt"
+                                 "mkdir -p common; cp \"${1%/*}/common/mlm_harness.aln\" common/; d=../../examples/ml_mobile; rm -rf $d; mkdir $d; echo > $d/a.txt"
                                  (list (at-case 0) (at-case 1) (at-case 2)
                                        (vec "a file in place of a source directory" "d=../../examples/ml_mobile; rm -r $d; echo > $d"
                                             "examples/ml_mobile: .: not a directory" nil))
