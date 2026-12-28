@@ -1133,23 +1133,6 @@ int32_t adm_shell_create_with_ops(const AdmConfig *cfg, const AdmEngineOps *ops,
 int32_t adm_shell_create(const AdmConfig *cfg, AdmShell **out_shell) { return shell_create_internal(cfg, NULL, false, out_shell); }
 int32_t adm_shell_create_direct(const AdmConfig *cfg, AdmShell **out_shell) { return shell_create_internal(cfg, NULL, true, out_shell); }
 
-int32_t adm_shell_set_seal_ops(AdmShell *shell, const AdmSealOps *s) {
-    if (shell == NULL || s == NULL || !s->keyring_open || !s->keyring_close || !s->manifest_seal ||
-        !s->manifest_select_open || !s->segment_seal || !s->segment_open || !s->log_header_seal ||
-        !s->log_header_open || !s->log_frame_seal || !s->log_unseal || !s->sync_seal || !s->sync_open) return ADM_ERR_BAD_ARG;
-    if (!shell_check_direct_owner(shell)) return ADM_ERR_LOCKED;
-    pthread_mutex_lock(&shell->adm_mu);
-    if (adm_s_ptr_table_op((uint8_t *)shell->live_dbs, (int64_t)sizeof(shell->live_dbs), 0, 0) != 0) {
-        pthread_mutex_unlock(&shell->adm_mu); return ADM_ERR_BUSY;
-    }
-    if (s->lib_init != NULL && s->lib_init() != 0) { pthread_mutex_unlock(&shell->adm_mu); return ADM_ERR_IO; }
-    int32_t (*prev)(void) = shell->seal_lib_inited ? shell->seal_ops.lib_shutdown : NULL;
-    if (prev != NULL && prev != s->lib_shutdown) (void)prev();
-    shell->seal_ops = *s; shell->has_seal_ops = true; shell->seal_lib_inited = s->lib_init != NULL; shell->seal_trapped = false;
-    pthread_mutex_unlock(&shell->adm_mu);
-    return ADM_OK;
-}
-
 /* Shut down and join the worker only after all live handles are gone. */
 int32_t adm_shell_destroy(AdmShell *shell) {
     if (!shell) return ADM_ERR_BAD_ARG;
@@ -3301,11 +3284,8 @@ int32_t adm_db_set_durability_lost_cb(AdmDbHandle *h, AdmDurabilityLostFn cb, vo
     return ADM_OK;
 }
 
-/* Finish the engine close before releasing backings and reporting any lost interval. */
-int32_t adm_db_close_with_loss(AdmDbHandle *h, uint64_t *out_from_lsn, uint64_t *out_to_lsn, int32_t *out_had_loss) {
-    if (out_from_lsn) *out_from_lsn = 0u;
-    if (out_to_lsn) *out_to_lsn = 0u;
-    if (out_had_loss) *out_had_loss = 0;
+/* Finish the engine close before releasing backings. */
+int32_t adm_db_close(AdmDbHandle *h) {
     if (h == NULL || h->shell == NULL) return ADM_ERR_BAD_ARG;
     AdmShell *sh = h->shell;
     if (!shell_check_direct_owner(sh)) return ADM_ERR_LOCKED;
@@ -3327,14 +3307,12 @@ int32_t adm_db_close_with_loss(AdmDbHandle *h, uint64_t *out_from_lsn, uint64_t 
     pthread_mutex_unlock(&sh->adm_mu);
 
     bool flush_lost = false;
-    uint64_t lost_from = 0u, lost_to = 0u;
     int32_t close_err = ADM_OK;
     pthread_mutex_lock(&h->op_mu);
     if (!was_drained) {
         int64_t dv2[7] = { 2, h->dur_mode, h->store_h.writable, h->store_h.poisoned, (int64_t)h->appended_lsn, (int64_t)h->flushed_lsn, 0 };
         if (adm_s_core_lifecycle_plan(1, dv2, NULL) == 1) {
             int64_t nfl = 0;
-            lost_from = h->flushed_lsn + 1u; lost_to = h->appended_lsn;
             if (db_flush_active_log(h, (int64_t)h->appended_lsn, false, &nfl) == ADM_OK) h->flushed_lsn = (uint64_t)nfl;
             else flush_lost = true;
         }
@@ -3361,16 +3339,9 @@ int32_t adm_db_close_with_loss(AdmDbHandle *h, uint64_t *out_from_lsn, uint64_t 
     pthread_mutex_unlock(&sh->adm_mu);
     db_free_handle(h);
 
-    if (flush_lost) {
-        if (out_from_lsn) *out_from_lsn = lost_from;
-        if (out_to_lsn) *out_to_lsn = lost_to;
-        if (out_had_loss) *out_had_loss = 1;
-        return ADM_ERR_DURABILITY_LOST;
-    }
+    if (flush_lost) return ADM_ERR_DURABILITY_LOST;
     return close_err;
 }
-
-int32_t adm_db_close(AdmDbHandle *h) { return adm_db_close_with_loss(h, NULL, NULL, NULL); }
 
 int32_t adm_db_destroy(AdmShell *shell, const char *db_name) {
     if (shell == NULL || db_name == NULL) return ADM_ERR_BAD_ARG;

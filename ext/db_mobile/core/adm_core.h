@@ -94,7 +94,6 @@ typedef struct AdmOpenOpts {
 
 /* Version/size-tagged open options V2 for ADMS v2 lazy-block verification and opt-in v2 emission. */
 #define ADM_OPEN_OPTS_V2_VERSION    2u
-#define ADM_OPEN_VERIFY_DEFAULT     0
 #define ADM_OPEN_VERIFY_FULL        1
 #define ADM_OPEN_VERIFY_LAZY_BLOCK  2
 #define ADM_OPEN_VERIFY_RESCUE      3 /* read-only up to the first gap in the logs, see docs/db-mobile.md */
@@ -119,7 +118,6 @@ typedef struct AdmOpenOptsV2 {
 int32_t adm_shell_create(const AdmConfig *cfg, AdmShell **out_shell);
 int32_t adm_shell_create_direct(const AdmConfig *cfg, AdmShell **out_shell);
 int32_t adm_shell_create_with_ops(const AdmConfig *cfg, const AdmEngineOps *ops, AdmShell **out_shell);
-int32_t adm_shell_set_seal_ops(AdmShell *shell, const AdmSealOps *seal_ops);
 int32_t adm_shell_set_mmap_enabled(AdmShell *shell, bool enabled);
 bool adm_shell_mmap_enabled(const AdmShell *shell);
 int32_t adm_shell_destroy(AdmShell *shell);
@@ -214,7 +212,6 @@ int32_t adm_db_vec_drop(AdmDbHandle *h, int64_t sid);
 int32_t adm_db_vec_export_file(AdmDbHandle *h, int64_t sid, const char *out_path);
 
 int32_t adm_db_close(AdmDbHandle *h);
-int32_t adm_db_close_with_loss(AdmDbHandle *h, uint64_t *out_from_lsn, uint64_t *out_to_lsn, int32_t *out_had_loss);
 int32_t adm_db_destroy(AdmShell *shell, const char *db_name);
 /* Return compiled profile level (0=local, 1=core, 2=search, 3=full), or -1 on invalid shell. */
 int32_t adm_db_profile_level(const AdmShell *shell);
