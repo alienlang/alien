@@ -1,0 +1,86 @@
+;;; Compile-time accounting helpers for db_mobile.engine.
+;;; Bodies expand at their original definitions: no new runtime boundary, exports, guards or type tags.
+;;; Caller-owned names are explicit syntax parameters; dependency aliases match the facade.
+(module db_mobile.engine_accounting
+  (export sum-tables-heap-live-body snap-heap-live-body sum-unfl-retained-body sum-staged-retained-body pending-ckpt-heap-body check-and-build-heap-ret-body recompute-heap-body)
+
+  (import result :as res)
+  (import db_mobile.scalar :as sl)
+  (import db.types :as dbt)
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.validate :as val)
+  (import db_mobile.admit :as ad)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.row_seg_view :as rsv)
+
+  ;; Expand sum-tables-heap-live in place, preserving caller-owned types and private helper calls.
+  (defmacro sum-tables-heap-live-body (tids tbls shared acc sum-tables-heap-live tablesnap-chunk-heap-bytes
+      tablesnap-delta-bytes tablesnap-live-bytes tablesnap-pinned-seg-bytes tablesnap-seg-view tablesnap-tombstones)
+    `(if (null ,tids) ,acc
+      (let* ((tid (car ,tids)) (ts (get ,tbls tid)) (vw (,tablesnap-seg-view ts))
+             (sh-vw (if (or (null vw) (null ,shared)) nil (let ((ns (map-get ,shared tid))) (if (null ns) nil (,tablesnap-seg-view ns)))))
+             (tb0 (if (and (not (null vw)) (or (eq vw sh-vw) (rsv/rowsegview-host-mapped vw)))
+                    (let ((d1 (cd/add-u60 (,tablesnap-delta-bytes ts) (fx* (len (,tablesnap-tombstones ts)) 24))))
+                      (if (or (fx< d1 0) (eq vw sh-vw)) d1 (cd/add-u60 (rsv/row-seg-heap-bytes vw) d1)))
+                    (let* ((ov (if (null vw) 0 (vv/vv-heap-overhead (rsv/rowsegview-vv vw))))
+                           (b0 (cd/add-u60 (,tablesnap-live-bytes ts) (,tablesnap-pinned-seg-bytes ts))))
+                      (if (fx< b0 0) -1 (cd/add-u60 b0 ov)))))
+             (tb (if (fx< tb0 0) -1 (cd/add-u60 tb0 (,tablesnap-chunk-heap-bytes ts))))
+             (nxt (if (fx< tb 0) -1 (cd/add-u60 ,acc tb))))
+        (if (fx< nxt 0) -1 (,sum-tables-heap-live (cdr ,tids) ,tbls ,shared nxt)))))
+
+  ;; Expand snap-heap-live in place, preserving caller-owned types and private helper calls.
+  (defmacro snap-heap-live-body (snap dbsnap-schema-bytes dbsnap-tables eng-base-heap-bytes sum-tables-heap-live)
+    `(let* ((tbls (,dbsnap-tables ,snap)) (th (,sum-tables-heap-live (map-keys tbls) tbls nil 0))
+           (b (cd/add-u60 (,eng-base-heap-bytes) (len (,dbsnap-schema-bytes ,snap)))))
+      (if (or (fx< b 0) (fx< th 0)) -1 (cd/add-u60 b th))))
+
+  ;; Expand sum-unfl-retained in place, preserving caller-owned types and private helper calls.
+  (defmacro sum-unfl-retained-body (xs acc pubunflushed-retained-delta sum-unfl-retained)
+    `(if (null ,xs) ,acc
+      (let ((nxt (cd/add-u60 ,acc (,pubunflushed-retained-delta (car ,xs)))))
+        (if (fx< nxt 0) -1 (,sum-unfl-retained (cdr ,xs) nxt)))))
+
+  ;; Expand sum-staged-retained in place, preserving caller-owned types and private helper calls.
+  (defmacro sum-staged-retained-body (xs acc stagedentry-retained-delta sum-staged-retained)
+    `(if (null ,xs) ,acc
+      (let ((nxt (cd/add-u60 ,acc (,stagedentry-retained-delta (car ,xs)))))
+        (if (fx< nxt 0) -1 (,sum-staged-retained (cdr ,xs) nxt)))))
+
+  ;; Expand pending-ckpt-heap in place, preserving caller-owned types and private helper calls.
+  (defmacro pending-ckpt-heap-body (pp pubckpt)
+    `(match ,pp
+      ((,pubckpt _ _ _ _ sb written _ _ _ _ _ _ _ _ _ _ pinned _ _ _)
+       (if written (values 0 0) (values pinned sb)))
+      (_ (values 0 0))))
+
+  ;; Expand check-and-build-heap-ret in place, preserving caller-owned types and private helper calls.
+  (defmacro check-and-build-heap-ret-body (hl0 head-snap unfl stq pp extra-ret extra-peak engadmitcapacityexceeded
+      map-admit-err pending-ckpt-heap snap-heap-live sum-staged-retained sum-unfl-retained)
+    `(let* ((live (,snap-heap-live ,head-snap))
+           (r1 (,sum-unfl-retained ,unfl 0))
+           (r2 (if (fx< r1 0) -1 (,sum-staged-retained ,stq r1))))
+      (bind (pinned transient) (,pending-ckpt-heap ,pp)
+        (let* ((r3 (if (fx< r2 0) -1 (cd/add-u60 r2 pinned)))
+               (ret (if (or (fx< r3 0) (fx< ,extra-ret 0)) -1 (cd/add-u60 r3 ,extra-ret))))
+          (if (or (fx< live 0) (fx< ret 0) (fx< ,extra-peak 0))
+            (res/Err (,engadmitcapacityexceeded))
+            (let ((hl1 (ad/make-heapledger (ad/heapledger-budget ,hl0) (ad/heapledger-gc-headroom ,hl0)
+                                           live ret (ad/heapledger-shard-peak-bytes ,hl0) transient
+                                           (ad/heapledger-sync-bytes ,hl0) (ad/heapledger-exchange-bytes ,hl0))))
+              (match (ad/heap-admit-delta hl1 ,extra-peak 0)
+                ((res/Err e) (res/Err (,map-admit-err e)))
+                ((res/Ok _) (res/Ok hl1)))))))))
+
+  ;; Expand recompute-heap in place, preserving caller-owned types and private helper calls.
+  (defmacro recompute-heap-body (hl0 live unfl stq pp pending-ckpt-heap sum-staged-retained sum-unfl-retained)
+    `(let* ((r1 (,sum-unfl-retained ,unfl 0))
+           (r2 (if (fx< r1 0) 0 (,sum-staged-retained ,stq r1))))
+      (bind (pinned transient) (,pending-ckpt-heap ,pp)
+        (ad/make-heapledger (ad/heapledger-budget ,hl0) (ad/heapledger-gc-headroom ,hl0)
+                            (if (fx< ,live 0) 0 ,live) (fx+ (if (fx< r2 0) 0 r2) pinned)
+                            (ad/heapledger-shard-peak-bytes ,hl0) transient
+                            (ad/heapledger-sync-bytes ,hl0) (ad/heapledger-exchange-bytes ,hl0))))))

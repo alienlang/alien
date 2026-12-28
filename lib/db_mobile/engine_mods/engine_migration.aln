@@ -1,0 +1,286 @@
+;;; Compile-time migration helpers for db_mobile.engine.
+;;; Bodies expand at their original definitions: no new runtime boundary, exports, guards or type tags.
+;;; Caller-owned names are explicit syntax parameters; dependency aliases match the facade.
+(module db_mobile.engine_migration
+  (export finish-mig-stage-body eng-migrate-add-nullable-col-body replay-mig-tables-body compact-heap-rsv-tables-body finish-replay-snap-body eng-apply-replay-frame-opt-body)
+
+  (import result :as res)
+  (import db_mobile.scalar :as sl)
+  (import db.types :as dbt)
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.validate :as val)
+  (import db_mobile.admit :as ad)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.row_seg_view :as rsv)
+
+  ;; Expand finish-mig-stage in place, preserving caller-owned types and private helper calls.
+  (defmacro finish-mig-stage-body (eng ts tid new-mt new-ver new-fp adsc-b frame-b pay-len lsn non-empty fbp
+      post-ckpt mig-open-pk ss1 check-and-build-heap dbsnap-tables dbsnap-total-live-bytes eng-err
+      eng-row-fixed-charge eng-upd-run eng-with-vcache engadmitcapacityexceeded engine-durable-frontier
+      engine-heap-ledger engine-log-sizes engine-pub-snap engine-published-lsn engine-storage-ledger engine-v2
+      engine-vcache make-dbsnap make-stagedentry make-stageresult map-codec-err pubnone resident-tablesnap
+      tablesnap-chunk-heap-bytes tablesnap-live-bytes tablesnap-pinned-seg-bytes tablesnap-pk-idx tablesnap-row-count
+      tablesnap-rows-checked-vcache with-admission with-engine with-ok)
+    `(let ((rm-res (,tablesnap-rows-checked-vcache ,ts (,engine-vcache ,eng))))
+      (,with-ok rmap (vv/vblkresult-val rm-res)
+        (let ((eng-vc (,eng-with-vcache ,eng (vv/vblkresult-vcache rm-res))))
+          (match (rsv/mig-rebuild-rows-null (map-keys rmap) rmap ,new-mt (,eng-row-fixed-charge) (map) 0)
+            ((res/Err e) (res/Err (,map-codec-err e)))
+            ((res/Ok rp)
+             (let* ((fbytes (len ,frame-b)) (old-live (,tablesnap-live-bytes ,ts))
+                    (snap (,engine-pub-snap eng-vc)) (tbls (,dbsnap-tables snap))
+                    (old-ret (fx+ (fx+ old-live (,tablesnap-pinned-seg-bytes ,ts)) (,tablesnap-chunk-heap-bytes ,ts)))
+                    (ss2 (if ,fbp
+                           (ad/make-stagestate (ad/stagestate-staged-txns ,ss1) (ad/stagestate-staged-bytes ,ss1)
+                                               (fx+ (ad/stagestate-unflushed-txns ,ss1) 1)
+                                               (fx+ (ad/stagestate-unflushed-bytes ,ss1) fbytes) t)
+                           ,ss1)))
+               (let* ((ts1 (,resident-tablesnap ,new-mt (,tablesnap-pk-idx ,ts) (car rp) (,tablesnap-row-count ,ts) (cdr rp)))
+                      (tot1 (fx+ (fx- (,dbsnap-total-live-bytes snap) old-live) (cdr rp)))
+                      (snap1 (,make-dbsnap ,new-ver ,new-fp ,adsc-b (put tbls ,tid ts1) tot1))
+                      (ent (,make-stagedentry ,lsn snap1 fbytes nil ,fbp ,post-ckpt old-ret ,non-empty))
+                      (stq (list ent)) (next-flsn (if ,non-empty ,lsn 0)))
+                 (if (fx< (,tablesnap-chunk-heap-bytes ts1) 0)
+                   (,eng-err (,engadmitcapacityexceeded))
+                   (,with-engine _
+                       (,check-and-build-heap (,engine-heap-ledger eng-vc) snap1 nil nil (,pubnone) ,mig-open-pk)
+                     (,with-engine hl1
+                         (,check-and-build-heap (,engine-heap-ledger eng-vc) snap1 nil stq (,pubnone) ,pay-len)
+                       (,with-admission sl1 (ad/ledger-stage-frame (,engine-storage-ledger eng-vc) fbytes ,post-ckpt)
+                         (let ((eng1 (,eng-upd-run eng-vc next-flsn (,engine-published-lsn eng-vc)
+                                                  (,engine-durable-frontier eng-vc) (fx+ ,lsn 1) snap snap snap1
+                                                  stq nil (,engine-log-sizes eng-vc) sl1 ss2 hl1
+                                                  (,engine-v2 eng-vc))))
+                           (res/Ok (,make-stageresult eng1 ,lsn ,frame-b ,fbp nil)))))))))))))))
+
+  ;; Expand eng-migrate-add-nullable-col in place, preserving caller-owned types and private helper calls.
+  (defmacro eng-migrate-add-nullable-col-body (eng tid col new-col-id lim free-bytes bare-tablesnap collect-mts
+      dbsnap-schema-bytes dbsnap-schema-version dbsnap-tables dbsnap-total-live-bytes eng-err
+      eng-migrate-add-nullable-col engadmitcapacityexceeded engbadarg engframetoolarge engine-active-log-salt
+      engine-cut-schema-fp engine-dur-mode engine-heap-ledger engine-migration-quiet-p engine-next-lsn
+      engine-poisoned engine-pub-snap engine-read-only engine-rebuild-fence-pending engine-seg-format
+      engine-stage-state engine-storage-ledger enginvalidstate engnotfound engpoisoned engreadonly
+      engrebuildfencerequired engschemaerr finish-mig-stage snap-ckpt-est-parts tablesnap-live-bytes
+      tablesnap-row-count tablesnap-table with-admission with-codec with-required)
+    `(cond
+      ((fx< (len (,engine-cut-schema-fp ,eng)) 0) (,eng-migrate-add-nullable-col ,eng ,tid ,col ,new-col-id ,lim ,free-bytes))
+      ((,engine-poisoned ,eng) (,eng-err (,engpoisoned)))
+      ((,engine-read-only ,eng) (,eng-err (,engreadonly)))
+      ((,engine-rebuild-fence-pending ,eng) (,eng-err (,engrebuildfencerequired)))
+      ((not (,engine-migration-quiet-p ,eng)) (,eng-err (,enginvalidstate)))
+      ((or (not (dbt/coldef-nullable ,col)) (fx< ,free-bytes 0)) (,eng-err (,engbadarg)))
+      ((not (cd/mig-col-limit-ok-p ,col ,lim)) (,eng-err (,engschemaerr)))
+      ((not (has (,dbsnap-tables (,engine-pub-snap ,eng)) ,tid)) (,eng-err (,engnotfound)))
+      ((fx>= (,engine-next-lsn ,eng) (dbt/DB-U60-MAX)) (,eng-err (,engadmitcapacityexceeded)))
+      (t
+       (let* ((snap (,engine-pub-snap ,eng)) (tbls (,dbsnap-tables snap)) (ts (get tbls ,tid))
+              (old-mt (,tablesnap-table ts)) (old-sc (val/mobiletable-schema old-mt))
+              (new-ver (fx+ (,dbsnap-schema-version snap) 1))
+              (new-cols (rsv/mig-append-col (dbt/tableschema-cols old-sc) ,col nil))
+              (old-cids (val/mobiletable-col-ids old-mt)) (nc0 (vec-len old-cids))
+              (new-cids (rsv/mig-vec-append-i64 old-cids ,new-col-id 0 nc0 (vec-make (fx+ nc0 1) 0)))
+              (new-lims (rsv/mig-vec-append-lim (val/mobiletable-limits old-mt) ,lim 0 nc0
+                                                (vec-make (fx+ nc0 1) (val/col-limit-none))))
+              (new-sc (dbt/make-tableschema ,tid (dbt/tableschema-name old-sc) new-ver (dbt/tableschema-pk-col old-sc)
+                                            new-cols (dbt/tableschema-indexes old-sc)
+                                            (dbt/tableschema-sync-mode old-sc)))
+              (new-mt (val/make-mobiletable new-sc new-cids new-lims (val/mobiletable-sync-gran old-mt)
+                                            (val/mobiletable-mobile-indexes old-mt)
+                                            (val/mobiletable-extra-local-structs old-mt)))
+              (all-mts (,collect-mts (map-keys tbls) (put tbls ,tid (,bare-tablesnap new-mt 0 nil 0 0)) nil)))
+         (,with-codec adsc-b (cd/adsc-encode new-ver all-mts)
+            (,with-required new-fp (,engschemaerr) (val/schema-fingerprint all-mts)
+               (let* ((rcount (,tablesnap-row-count ts)) (non-empty (fx> rcount 0))
+                      (old-live (,tablesnap-live-bytes ts))
+                      (row-grow (cd/mul-u60 rcount (rsv/mig-null-col-per-row-bytes (val/mobiletable-sync-gran old-mt))))
+                      (est-new-tbl (if (fx< row-grow 0) -1 (cd/add-u60 old-live row-grow)))
+                      (est-new-tot (if (fx< row-grow 0) -1 (cd/add-u60 (,dbsnap-total-live-bytes snap) row-grow)))
+                      (sch-grow (if (fx> (len adsc-b) (len (,dbsnap-schema-bytes snap)))
+                                  (fx- (len adsc-b) (len (,dbsnap-schema-bytes snap))) 0))
+                      (peak-delta (if non-empty (cd/add-u60 est-new-tbl sch-grow) sch-grow))
+                      (post-ckpt0 (if (fx< est-new-tot 0) -1
+                                    (,snap-ckpt-est-parts (len adsc-b) (len tbls) est-new-tot)))
+                      (post-ckpt (if (or (fx< post-ckpt0 0) (not (fx= (,engine-seg-format ,eng) 2)))
+                                   post-ckpt0 (cd/add-u60 post-ckpt0 (sg/adms-v2-extra-bytes post-ckpt0))))
+                      (lsn (,engine-next-lsn ,eng)))
+                 (if (or (fx< row-grow 0) (fx< est-new-tbl 0) (fx< peak-delta 0) (fx< post-ckpt 0))
+                   (,eng-err (,engadmitcapacityexceeded))
+                   (,with-codec pay (cd/admm-encode non-empty ,tid adsc-b)
+                      (,with-required frame-b (,engframetoolarge)
+                          (lg/adml-frame-encode (,engine-active-log-salt ,eng) (lg/ADML-OP-MIGRATE) lsn pay)
+                         (let* ((fbytes (len frame-b)) (mode (,engine-dur-mode ,eng))
+                                (fbp (not (fx= mode (sg/DUR-MODE-NONE))))
+                                (peak-with-pay (cd/add-u60 peak-delta (len pay)))
+                                (mig-open-pk (if (fx> post-ckpt (len pay)) post-ckpt (len pay)))
+                                (admit-pk (cond
+                                            ((or (fx< peak-with-pay 0) (fx< mig-open-pk 0)) -1)
+                                            ((fx> peak-with-pay mig-open-pk) peak-with-pay)
+                                            (t mig-open-pk))))
+                           (if (fx< admit-pk 0)
+                             (,eng-err (,engadmitcapacityexceeded))
+                             (,with-admission _
+                                 (ad/admit-rebuild-migration (,engine-heap-ledger ,eng) (,engine-storage-ledger ,eng)
+                                                             ,free-bytes admit-pk fbytes post-ckpt)
+                               (,with-admission ss1 (ad/admit-stage-txn (,engine-stage-state ,eng) fbytes)
+                                 (,finish-mig-stage ,eng ts ,tid new-mt new-ver new-fp adsc-b frame-b (len pay) lsn
+                                                   non-empty fbp post-ckpt mig-open-pk ss1)))))))))))))))
+
+  ;; Expand replay-mig-tables in place, preserving caller-owned types and private helper calls.
+  (defmacro replay-mig-tables-body (mts old-tbls target-tid new-sver acc tot old-peak saw-tgt rebuilt vc
+      eng-row-fixed-charge engadmitcapacityexceeded engschemaerr make-migreplayres map-codec-err replay-mig-tables
+      resident-tablesnap tablesnap-chunk-heap-bytes tablesnap-live-bytes tablesnap-pinned-seg-bytes
+      tablesnap-row-count tablesnap-rows-checked-vcache tablesnap-table with-ok)
+    `(if (null ,mts)
+      (if ,saw-tgt (res/Ok (cons (,make-migreplayres ,acc ,tot ,old-peak t ,rebuilt) ,vc)) (res/Err (,engschemaerr)))
+      (let* ((mt (car ,mts)) (tid (dbt/tableschema-id (val/mobiletable-schema mt))))
+        (if (not (has ,old-tbls tid))
+          (res/Err (,engschemaerr))
+          (match (val/validate-table mt)
+            ((res/Err _) (res/Err (,engschemaerr)))
+            ((res/Ok pki)
+             (let* ((ots (get ,old-tbls tid)) (omt (,tablesnap-table ots)))
+               (cond
+                 ((fx= tid ,target-tid)
+                  (if (not (cd/mig-table-ok-p omt mt ,new-sver))
+                    (res/Err (,engschemaerr))
+                    (let ((rm-res (,tablesnap-rows-checked-vcache ots ,vc)))
+                      (,with-ok rmap (vv/vblkresult-val rm-res)
+                        (match (rsv/mig-rebuild-rows-null (map-keys rmap) rmap mt (,eng-row-fixed-charge) (map) 0)
+                          ((res/Err e) (res/Err (,map-codec-err e)))
+                          ((res/Ok rp)
+                           (let* ((ts1 (,resident-tablesnap mt pki (car rp) (,tablesnap-row-count ots) (cdr rp)))
+                                  (ntot (cd/add-u60 ,tot (cdr rp)))
+                                  (non-e (fx> (,tablesnap-row-count ots) 0))
+                                  (opk (if non-e
+                                         (fx+ (fx+ (,tablesnap-live-bytes ots) (,tablesnap-pinned-seg-bytes ots))
+                                              (,tablesnap-chunk-heap-bytes ots))
+                                         0)))
+                             (if (or (fx< (,tablesnap-chunk-heap-bytes ts1) 0) (fx< ntot 0))
+                               (res/Err (,engadmitcapacityexceeded))
+                               (,replay-mig-tables (cdr ,mts) ,old-tbls ,target-tid ,new-sver (put ,acc tid ts1) ntot
+                                                  (fx+ ,old-peak opk) t non-e (vv/vblkresult-vcache rm-res))))))))))
+                 ((cd/mt-exact-eq-p omt mt)
+                  (let ((ntot (cd/add-u60 ,tot (,tablesnap-live-bytes ots))))
+                    (if (fx< ntot 0)
+                      (res/Err (,engadmitcapacityexceeded))
+                      (,replay-mig-tables (cdr ,mts) ,old-tbls ,target-tid ,new-sver (put ,acc tid ots) ntot ,old-peak
+                                         ,saw-tgt ,rebuilt ,vc))))
+                 (t (res/Err (,engschemaerr)))))))))))
+
+  ;; Expand compact-heap-rsv-tables in place, preserving caller-owned types and private helper calls.
+  (defmacro compact-heap-rsv-tables-body (tids tbls vc ev compact-heap-rsv-tables engadmitcapacityexceeded
+      resident-tablesnap tablesnap-chunk-heap-bytes tablesnap-live-bytes tablesnap-pk-idx tablesnap-row-count
+      tablesnap-rows-checked-vcache tablesnap-seg-view tablesnap-table)
+    `(if (null ,tids) (res/Ok (cons ,tbls (vv/vv-cache-evict-keys ,vc ,ev)))
+      (let* ((tid (car ,tids)) (ts (get ,tbls tid)) (vw (,tablesnap-seg-view ts)))
+        (if (or (null vw) (rsv/rowsegview-host-mapped vw))
+          (,compact-heap-rsv-tables (cdr ,tids) ,tbls ,vc ,ev)
+          (let ((rm (,tablesnap-rows-checked-vcache ts ,vc)))
+            (match (vv/vblkresult-val rm) ((res/Err e) (res/Err e))
+              ((res/Ok rmap)
+               (let ((ts1 (,resident-tablesnap (,tablesnap-table ts) (,tablesnap-pk-idx ts) rmap
+                                              (,tablesnap-row-count ts) (,tablesnap-live-bytes ts))))
+                 (if (fx< (,tablesnap-chunk-heap-bytes ts1) 0) (res/Err (,engadmitcapacityexceeded))
+                   (let* ((sk (vv/vv-seg-key (rsv/rowsegview-vv vw)))
+                          (ev1 (if (or (equal sk "") (and (not (null ,ev)) (equal (car ,ev) sk))) ,ev (cons sk ,ev))))
+                     (,compact-heap-rsv-tables (cdr ,tids) (put ,tbls tid ts1) (vv/vblkresult-vcache rm) ev1)))))))))))
+
+  ;; Expand finish-replay-snap in place, preserving caller-owned types and private helper calls.
+  (defmacro finish-replay-snap-body (eng s1 lsn next-flsn peak confirm-durable allow-compact check-and-build-heap-ret
+      compact-heap-rsv-tables dbsnap-schema-bytes dbsnap-schema-fp dbsnap-schema-version dbsnap-tables
+      dbsnap-total-live-bytes eng-err eng-upd-run eng-with-vcache engadmitcapacityexceeded engine-dur-snap
+      engine-durable-frontier engine-heap-ledger engine-log-sizes engine-pub-snap engine-published-lsn
+      engine-seg-format engine-stage-state engine-storage-ledger engine-v2 engine-vcache finish-replay-snap
+      has-dead-heap-rsv-p make-dbsnap pubnone snap-ckpt-est-for-fmt sum-tables-heap-live with-admission)
+    `(if (fx< (len (,dbsnap-schema-fp ,s1)) 0)
+      (,finish-replay-snap ,eng ,s1 ,lsn ,next-flsn ,peak ,confirm-durable ,allow-compact)
+      (let* ((est (,snap-ckpt-est-for-fmt ,s1 (,engine-seg-format ,eng)))
+             (df1 (if ,confirm-durable ,lsn (,engine-durable-frontier ,eng)))
+             (rel-ds (or ,confirm-durable
+                         (and (fx> (,engine-published-lsn ,eng) (,engine-durable-frontier ,eng))
+                              (eq (,engine-dur-snap ,eng) (,engine-pub-snap ,eng)))))
+             (ds1 (if rel-ds ,s1 (,engine-dur-snap ,eng)))
+             (ret-ds
+               (if rel-ds 0
+                 (let* ((dt (,dbsnap-tables ds1)) (th (,sum-tables-heap-live (map-keys dt) dt (,dbsnap-tables ,s1) 0)))
+                   (if (fx< th 0) -1 (cd/add-u60 (len (,dbsnap-schema-bytes ds1)) th))))))
+        (if (or (fx< est 0) (fx< ,peak 0) (fx< ret-ds 0)) (,eng-err (,engadmitcapacityexceeded))
+          (let ((step1 (match (,check-and-build-heap-ret (,engine-heap-ledger ,eng) ,s1 nil nil (,pubnone) ret-ds ,peak)
+                         ((res/Ok hl1) (res/Ok (cons ,eng (cons ,s1 (cons ds1 hl1)))))
+                         ((res/Err e1)
+                          (let* ((t1 (,dbsnap-tables ,s1)) (ks1 (map-keys t1)))
+                            (if (or (not ,allow-compact) (not (,has-dead-heap-rsv-p ks1 t1)))
+                              (res/Err e1)
+                              (match (,compact-heap-rsv-tables ks1 t1 (,engine-vcache ,eng) nil) ((res/Err ce) (res/Err ce))
+                                ((res/Ok cpr)
+                                 (let* ((s2 (,make-dbsnap (,dbsnap-schema-version ,s1) (,dbsnap-schema-fp ,s1) (,dbsnap-schema-bytes ,s1) (car cpr) (,dbsnap-total-live-bytes ,s1)))
+                                        (ec (,eng-with-vcache ,eng (cdr cpr))))
+                                   (match (,check-and-build-heap-ret (,engine-heap-ledger ec) s2 nil nil (,pubnone) 0 ,peak)
+                                     ((res/Err e2) (res/Err e2))
+                                     ((res/Ok hl2) (res/Ok (cons ec (cons s2 (cons s2 hl2)))))))))))))))
+            (match step1 ((res/Err e) (,eng-err e))
+              ((res/Ok pr)
+               (let ((ef (car pr)) (sf (car (cdr pr))) (dsf (car (cdr (cdr pr)))) (hlf (cdr (cdr (cdr pr)))))
+                 (,with-admission sl1
+                     (if ,confirm-durable (ad/ledger-advance-durable-frontier (,engine-storage-ledger ef) est)
+                       (res/Ok (,engine-storage-ledger ef)))
+                   (res/Ok (,eng-upd-run ef ,next-flsn ,lsn df1 (fx+ ,lsn 1) sf dsf sf nil nil
+                                        (,engine-log-sizes ef) sl1 (,engine-stage-state ef) hlf (,engine-v2 ef))))))))))))
+
+  ;; Expand eng-apply-replay-frame-opt in place, preserving caller-owned types and private helper calls.
+  (defmacro eng-apply-replay-frame-opt-body (eng op lsn payload confirm-durable allow-compact dbsnap-schema-version
+      dbsnap-tables eng-apply-replay-frame-opt eng-err eng-keep-sync eng-with-vcache engadmitcapacityexceeded
+      engbadarg engbadpayload engine-durable-frontier engine-next-lsn engine-open-phase engine-pending-pub
+      engine-poisoned engine-pub-snap engine-pub-unflushed engine-published-lsn engine-read-only
+      engine-rebuild-fence-lsn engine-staged engine-vcache enginvalidstate engpoisoned engschemaerr
+      finish-replay-snap make-dbsnap map-codec-err migreplayres-actual-rebuild migreplayres-old-peak
+      migreplayres-tables migreplayres-total-live pubnone replay-mig-tables replay-ops-frame with-codec with-engine)
+    `(cond
+      ((fx< (len ,payload) 0) (,eng-apply-replay-frame-opt ,eng ,op ,lsn ,payload ,confirm-durable ,allow-compact))
+      ((,engine-poisoned ,eng) (,eng-err (,engpoisoned)))
+      ((or (and (not ,confirm-durable) (not (,engine-read-only ,eng)))
+           (and ,confirm-durable (fx< (,engine-durable-frontier ,eng) (,engine-published-lsn ,eng)))) (,eng-err (,engbadarg)))
+      ((or (not (,engine-open-phase ,eng)) (not (null (,engine-staged ,eng))) (not (null (,engine-pub-unflushed ,eng)))
+           (match (,engine-pending-pub ,eng) ((,pubnone) nil) (_ t))) (,eng-err (,enginvalidstate)))
+      ((not (fx= ,lsn (,engine-next-lsn ,eng))) (,eng-err (,engbadarg)))
+      ((fx>= ,lsn (dbt/DB-U60-MAX)) (,eng-err (,engadmitcapacityexceeded)))
+      ((fx= ,op (lg/ADML-OP-WRITE))
+       (match (cd/admw-decode ,payload) ((res/Err e) (,eng-err (,map-codec-err e)))
+         ((res/Ok ops) (,replay-ops-frame ,eng ops ,lsn (len ,payload) ,confirm-durable ,allow-compact))))
+      ((fx= ,op (lg/ADML-OP-SYNC-MERGE))
+       (let ((plen (len ,payload)))
+         (if (or (fx< plen 24) (not (string-eq-at ,payload 0 "ADSM"))) (,eng-err (,engbadpayload))
+           (let ((ver (bytes-u32-at ,payload 4)) (al (bytes-u32-at ,payload 16)) (cl (bytes-u32-at ,payload 20)))
+             (cond
+               ((or (and (fx= ver 1) (not (fx= (fx+ 24 (fx+ al cl)) plen)))
+                    (and (fx= ver 2) (or (fx<= cl 0) (fx> cl 4096) (fx> (fx+ 24 al) plen) (not (cd/adsm-v2-chunks-valid-p ,payload (fx+ 24 al) plen cl))))
+                    (and (not (fx= ver 1)) (not (fx= ver 2)))) (,eng-err (,engbadpayload)))
+               ((fx= al 0) (,replay-ops-frame (,eng-keep-sync ,eng) nil ,lsn plen ,confirm-durable ,allow-compact))
+               (t (match (cd/admw-decode (sub ,payload 24 (fx+ 24 al))) ((res/Err e) (,eng-err (,map-codec-err e)))
+                    ((res/Ok ops) (,replay-ops-frame (,eng-keep-sync ,eng) ops ,lsn plen ,confirm-durable ,allow-compact)))))))))
+      ((or (fx= ,op (lg/ADML-OP-GROUP)) (fx= ,op (lg/ADML-OP-CHECKPOINT-MARKER)))
+       (,replay-ops-frame (if (fx= ,op (lg/ADML-OP-GROUP)) (,eng-keep-sync ,eng) ,eng) nil ,lsn (len ,payload)
+                         ,confirm-durable ,allow-compact))
+      ((fx= ,op (lg/ADML-OP-MIGRATE))
+       (,with-codec admm (cd/admm-decode ,payload)
+         (let* ((sc (cd/admmpayload-schema admm)) (cur (,engine-pub-snap ,eng)) (old-tbls (,dbsnap-tables cur))
+                (tid (cd/admmpayload-target-tid admm)) (rf (cd/admmpayload-rebuild-flag admm))
+                (mts (cd/adscpayload-tables sc)))
+           (if (or (not (fx= (cd/adscpayload-schema-version sc) (fx+ (,dbsnap-schema-version cur) 1)))
+                   (not (fx= (len mts) (len old-tbls))) (not (has old-tbls tid)))
+             (,eng-err (,engschemaerr))
+             (,with-engine pr-mr
+                 (,replay-mig-tables mts old-tbls tid (cd/adscpayload-schema-version sc)
+                                    (map) 0 0 nil nil (,engine-vcache ,eng))
+               (let ((mr (car pr-mr)) (eng-vc (,eng-with-vcache ,eng (cdr pr-mr))))
+                 (if (not (eq rf (,migreplayres-actual-rebuild mr))) (,eng-err (,engbadpayload))
+                   (,finish-replay-snap eng-vc
+                     (,make-dbsnap (cd/adscpayload-schema-version sc) (cd/adscpayload-schema-fp sc)
+                                  (cd/admmpayload-schema-bytes admm) (,migreplayres-tables mr)
+                                  (,migreplayres-total-live mr))
+                     ,lsn (if (,migreplayres-actual-rebuild mr) ,lsn (,engine-rebuild-fence-lsn eng-vc))
+                     (cd/add-u60 (,migreplayres-old-peak mr) (len ,payload)) ,confirm-durable ,allow-compact))))))))
+      (t (,eng-err (,engbadarg))))))
