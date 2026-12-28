@@ -2453,7 +2453,7 @@ test-lib-fast: build/alien-compiler build/alien build/alien-run build/alien-eval
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_alienhal_platform_test.aln
 
 # Run AlienWeb regressions. Use WEB_TEST_ARGS='--full -j 4' to include the long fuzz and DST suites.
-test-web: build/alien-compiler build/alien build/alien-run build/alien-fmt
+test-web: build/alien-compiler build/alien build/alien-run build/alien-fmt build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/web/run_web_tests.aln $(WEB_TEST_ARGS)
 
 # Run pure AlienMVC runtime, macro, wasm32 and incremental-compilation regressions.

@@ -1,0 +1,1033 @@
+#!/usr/bin/env alien-run
+;;; tests/web/gates/web_oidc_token_ct_test.aln -- OIDC request-secret comparisons and dev-reload session-id minting.
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/web/gates/web_oidc_token_ct_test.aln
+;;;
+;;; The functional part drives oidc-build-auth-url and oidc-validate-callback through every reuse pair, same-length
+;;; near misses in the last byte, prefix relationships across lengths and the error precedence around invalid and
+;;; oversized inputs, and it checks the hex encoder dev_reload mints with against a table reference over all 256
+;;; byte values. It also starts the real dev-reload server twice in a child process and connects a WebSocket client
+;;; to each one, because the hello frame has to carry the random session id that start generated rather than a
+;;; fixed value, and the two starts must not mint the same id. Before it trusts any helper form, the static part
+;;; cuts the live oidc-build-auth-url and dev-reload-start-with bodies out of their modules, requires each cut to
+;;; parse as exactly one top-level form with nothing but blanks or a comment after it on its line, and asserts that
+;;; the first binds reuse to its one secret-reuse-verdicts call without ever handing state, nonce or pkce-verifier
+;;; to equal, while the second binds its session id to its one make-session-id call. Those source checks can't see
+;;; through a renamed copy of a secret, so they aren't the last word on the caller.
+;;;
+;;; The compiled caller check runs alien-ir-verify --ct-check on the real web.oidc/oidc-build-auth-url itself, with
+;;; its state, nonce and verifier tainted, on x86-64 and AArch64 at -O1 and -O2. That run must fail, since length
+;;; and charset validation and URL building branch on the tainted inputs by design, and this suite accepts the
+;;; failure only together with the verifier's summary, a unique row for each optimization level and violations
+;;; from both CT levels in that row. Within that proved analysis, the suite reads every "violation:" line in each
+;;; anchored row and extracts every identifier token that starts with rt_ at a non-identifier boundary, whatever
+;;; words surround it, so no message wording can hide a name from the parser. It then requires the sorted,
+;;; deduplicated set to equal the fixed set measured for that exact target and optimization level. The suite also
+;;; requires every "violation:" line in a shipped row to carry a "class:" line directly below it, and a violation
+;;; line with no rt_ token at all to carry exactly one of the three nameless classes ("secret branch",
+;;; "secret memory index" or "secret variable shift"), so an unaudited call, a constant-time violation or any
+;;; other class that names no rt_ symbol fails instead of leaving the exact set looking clean. Exact equality matters in both directions, since a helper nobody thought to forbid adds a name
+;;; while a blinded parser or a curtailed report loses one, and direct parser self-tests show that an unknown
+;;; wording naming rt_b_string_eq_at, an otherwise exact report carrying such an unnamed unaudited call or an
+;;; unnamed constant-time violation, a report whose violation line has no class line directly below it, a report
+;;; missing one expected name and a report with no violation lines all fail. Planted
+;;; copies of the same shipped function keep the suite honest: renamed copies va, sa and na compared with equal
+;;; beside the real verdicts call, one extra direct equal, an equal hidden in a helper, verdicts built from
+;;; renamed copies so the real helper is unreachable from that copy, a wrapped equal, and a string-eq-at on state
+;;; and nonce. The same parser must recover each copy's equality helper in that row's rt_ set, at both CT levels,
+;;; at both optimization levels and on both targets, and that helper mustn't appear in the shipped row's set for
+;;; the same target and level. Those copies locate the shipped reuse guard as a token sequence rather than as one
+;;; line of text, so harmless formatting such as alien-fmt accepting (at reuse 1) on its own line doesn't break
+;;; them, and the suite checks that layout explicitly. The suite then cuts the shipped text of web.oidc's
+;;; secret-reuse-verdicts and of web.dev_reload's make-session-id under the same one-form rule, with the OS
+;;; randomness as a secret parameter in the second one, and runs alien-ir-verify --ct-check on both for
+;;; x86-64 and AArch64 at -O1 and -O2. Copies with one planted leak each must each be reported with their own
+;;; row and their expected leak class at both levels:
+;;; reverting any single reuse comparison to equal, combining two verdicts with or so the second comparison can
+;;; be skipped, and encoding the random bytes through a table or behind a branch on them. Each target gets one
+;;; fixture invocation carrying its shipped and planted specs together and one invocation carrying every
+;;; planted copy of the caller, and the six independent verifier jobs run through sh/run-parallel with no more
+;;; workers than the machine has processors. The verifier mints its own temporary directory per job, while the
+;;; shipped caller still gets a run of its own against lib/ as shipped, so batching doesn't change what any run
+;;; compiles.
+;;;
+;;; Scope. The static check covers the three reuse comparisons with all three secrets tainted, the exact set of
+;;; rt_ symbols in the compiled oidc-build-auth-url report, and the hex encoding of the 16 random bytes, at -O1
+;;; and -O2 on the two targets named above. The exact-set check has two known limits, and they're worth naming
+;;; plainly: a hand-written byte loop names no rt_ symbol, so the set doesn't catch one, and a comparison built
+;;; solely from an rt_ symbol that's already in the shipped set isn't caught either. A leak reported under one of
+;;; the three nameless classes (such as a hand-written byte loop) stays outside this check. The whole caller isn't
+;;; constant-time and this suite doesn't claim that it is; the reported rt_ symbols are the part of its failing
+;;; report that the suite judges.
+;;; Lengths and the single-verdict booleans are treated as public by assumption, rather than proved secret. The
+;;; check doesn't cover -Os, timing on real hardware, the charset and length validation that runs first, URL
+;;; building, token parsing or decoding, or the random source itself, so a pass says nothing beyond the branches
+;;; and addresses the checker models in those dumps. The rest of lib/web/oidc.aln didn't need a change of this
+;;; kind: the callback state and the ID Token nonce already go through auth/auth-ct-eq, and its other equal calls
+;;; compare public text (issuers and endpoints, audience and client_id, algorithm and type names, parameter
+;;; names). OidcKeyHs256 and OidcKeyHs512 do carry a client secret, but oidc.aln only passes it through to the
+;;; pinned webauth verification and never compares it itself, and the module holds no at_hash or c_hash. Codes and
+;;; access or refresh tokens are only shape-checked and carried, and signature verification belongs to that pinned
+;;; webauth call or the caller's hook. The dev-reload sessionId goes out in the hello frame to every loopback
+;;; client that joins, and the server doesn't authenticate anyone with it. The browser client in
+;;; ext/touch/web/am_web_dev_client.mjs does compare that public sessionId, to notice a new session and drop
+;;; queued work from the old one, which doesn't make it a credential. The value lib/web/h3_server.aln mints per
+;;; request is a CSP nonce meant for disclosure in the response policy header and markup, and it isn't a
+;;; credential that code checks a presented copy against either. This suite still taints the dev-reload bytes,
+;;; because the encoder it uses is the shared one and a table-indexed replacement should fail here rather than
+;;; pass unnoticed.
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+(import crypto :as crypto)
+(import web.oidc :as oidc)
+(import acr_net :as net)
+(import web.dev_reload :as dr)
+
+;; ---------------------------------------------------------------------------
+;; Functional checks
+;; ---------------------------------------------------------------------------
+
+;; Fail loudly with label when ok is nil.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; True iff r is an Err carrying exactly msg.
+(def- (err-eq-p a) ((r (res/Result a str)) (msg str)) -> bool
+  (match r ((res/Err e) (equal e msg)) (_ nil)))
+
+;; True iff r is Ok.
+(def- (ok-p a) ((r (res/Result a str))) -> bool
+  (match r ((res/Ok _) t) (_ nil)))
+
+;; RFC 7636 Appendix B code_verifier, 43 unreserved characters, so it's also a legal state and nonce.
+(def- verifier () -> str "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+
+;; The verifier with only its last byte replaced, which a prefix comparison would call a match.
+(def- near-miss ((tail str)) -> str
+  (cat (sub (verifier) 0 42) tail))
+
+;; n copies of the byte A.
+(def- repeat-a ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-a (fx- n 1) (strbuf-push-byte! sb 65))))
+
+;; A parsed discovery document whose authorization endpoint is authz.
+(def- disc-of ((authz str)) -> oidc/OidcDiscovery
+  (let ((doc (cat "{\"issuer\":\"https://id.example.com\",\"authorization_endpoint\":\"" authz
+                  "\",\"token_endpoint\":\"https://id.example.com/token\""
+                  ",\"jwks_uri\":\"https://id.example.com/jwks\""
+                  ",\"response_types_supported\":[\"code\"],\"code_challenge_methods_supported\":[\"S256\"]}")))
+    (match (oidc/oidc-parse-discovery doc "https://id.example.com")
+      ((res/Ok d) d)
+      ((res/Err e) (error (cat "FAIL: disc-of: " e))))))
+
+;; The registered client every authorization URL below is built for.
+(def- client () -> oidc/OidcClientCfg
+  (match (oidc/oidc-client-cfg-build "client-abc" "https://app.example.com/cb" (list "profile"))
+    ((res/Ok c) c)
+    ((res/Err e) (error (cat "FAIL: client: " e)))))
+
+;; Build an authorization URL against the plain endpoint.
+(def- build ((state str) (nonce str) (pkce str)) -> (res/Result str str)
+  (oidc/oidc-build-auth-url (client) (disc-of "https://id.example.com/authorize") state nonce pkce))
+
+;; Every reuse pair is refused with its own message, and nothing short of exact equality counts as reuse.
+(def- test-reuse () -> bool
+  (let ((v (verifier))
+        (pkce-err "oidc: PKCE code_verifier must not be reused as state or nonce")
+        (state-err "oidc: state must not be reused as nonce"))
+    (and
+      (chk "reuse-verifier-state" (err-eq-p (build v (near-miss "A") v) pkce-err))
+      (chk "reuse-verifier-nonce" (err-eq-p (build (near-miss "A") v v) pkce-err))
+      (chk "reuse-state-nonce" (err-eq-p (build (near-miss "A") (near-miss "A") v) state-err))
+      ;; All three equal keeps the verifier message, which is also the case where the old or skipped comparisons.
+      (chk "reuse-all-three" (err-eq-p (build v v v) pkce-err))
+      ;; A verifier matching the nonce while the state matches neither still has to reach the second comparison.
+      (chk "reuse-second-pair-only" (err-eq-p (build (near-miss "B") v v) pkce-err))
+      (chk "reuse-last-byte-distinct" (ok-p (build (near-miss "A") (near-miss "B") v)))
+      (chk "reuse-first-byte-distinct"
+           (ok-p (build (cat "A" (sub v 1 43)) (cat "B" (sub v 1 43)) v)))
+      ;; One value being a prefix of another isn't reuse, in either direction of the length difference.
+      (chk "reuse-state-extends-verifier" (ok-p (build (cat v "A") (cat v "B") v)))
+      (chk "reuse-verifier-extends-state" (ok-p (build (sub v 0 42) (sub v 0 41) v)))
+      (chk "reuse-distinct-lengths" (ok-p (build "s-0123456789abcdef" "n-0123456789abcdefXYZ" v))))))
+
+;; Shape rules still run before the comparisons, and a reuse verdict still outranks a conflicting endpoint query.
+(def- test-precedence () -> bool
+  (let ((v (verifier))
+        (conflict (disc-of "https://id.example.com/a?client_id=evil"))
+        (big (repeat-a 513 (strbuf-new 513))))
+    (and
+      (chk "precedence-short-state"
+           (err-eq-p (build "short" "short" v) "oidc: state must be 16..512 unreserved characters"))
+      (chk "precedence-oversized-equal"
+           (err-eq-p (build big big v) "oidc: state must be 16..512 unreserved characters"))
+      (chk "precedence-bad-nonce-charset"
+           (err-eq-p (build (near-miss "A") "n-0123456789abcdef<" v)
+                     "oidc: nonce must be 16..512 unreserved characters"))
+      ;; Sixteen characters is a legal state and an illegal verifier, so equality doesn't get to speak first.
+      (chk "precedence-short-verifier"
+           (err-eq-p (build "0123456789abcdef" (near-miss "A") "0123456789abcdef")
+                     "oidc: invalid PKCE code_verifier"))
+      (chk "precedence-reuse-before-endpoint"
+           (err-eq-p (oidc/oidc-build-auth-url (client) conflict (near-miss "A") (near-miss "A") v)
+                     "oidc: state must not be reused as nonce"))
+      (chk "precedence-endpoint-still-refused"
+           (err-eq-p (oidc/oidc-build-auth-url (client) conflict (near-miss "A") (near-miss "B") v)
+                     "oidc: authorization_endpoint query conflicts with request parameters")))))
+
+;; The callback state this change sits beside still matches exactly and rejects near misses of both kinds.
+(def- test-callback () -> bool
+  (let ((st "s-0123456789abcdefXYZ")
+        (mismatch "oidc: callback state mismatch (CSRF refused)"))
+    (and
+      (chk "callback-exact" (ok-p (oidc/oidc-validate-callback (cat "?code=abc123&state=" st) st)))
+      (chk "callback-last-byte"
+           (err-eq-p (oidc/oidc-validate-callback (cat "?code=abc123&state=" (sub st 0 20) "Q") st) mismatch))
+      (chk "callback-longer"
+           (err-eq-p (oidc/oidc-validate-callback (cat "?code=abc123&state=" st "Q") st) mismatch))
+      (chk "callback-shorter"
+           (err-eq-p (oidc/oidc-validate-callback (cat "?code=abc123&state=" (sub st 0 20)) st) mismatch)))))
+
+;; The bytes 0..255 in order.
+(def- all-bytes ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 256) (strbuf-to-str sb) (all-bytes (fx+ i 1) (strbuf-push-byte! sb i))))
+
+;; Lowercase hex by table lookup, as an independent reference for the encoder under test.
+(def- hex-reference ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str sb)
+    (let ((b (byte s i)) (tbl "0123456789abcdef"))
+      (hex-reference s (fx+ i 1)
+        (strbuf-push-byte! (strbuf-push-byte! sb (byte tbl (fxshr b 4))) (byte tbl (fxand b 15)))))))
+
+;; crypto/hex-encode agrees with the reference on every byte value and on the 16-byte shape dev_reload mints.
+(def- test-hex () -> bool
+  (let ((all (all-bytes 0 (strbuf-new 256))))
+    (and
+      (chk "hex-all-256" (equal (crypto/hex-encode all) (hex-reference all 0 (strbuf-new 512))))
+      (chk "hex-16-bytes"
+           (equal (crypto/hex-encode (sub all 0 16)) "000102030405060708090a0b0c0d0e0f"))
+      (chk "hex-high-bytes"
+           (equal (crypto/hex-encode (sub all 240 256)) "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"))
+      (chk "hex-empty" (equal (crypto/hex-encode "") "")))))
+
+;; ---------------------------------------------------------------------------
+;; Live dev-reload session check (run in a child, see check-dev-live)
+;; ---------------------------------------------------------------------------
+
+;; True when every byte of s from i is a lowercase hex digit.
+(def- lower-hex-p ((s str) (i i64)) -> bool
+  (or (fx>= i (len s))
+      (let ((c (byte s i)))
+        (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))) (lower-hex-p s (fx+ i 1))))))
+
+;; Write data[off..] to fd, looping over partial writes.
+(def- dev-write-all ((fd i64) (data str) (off i64)) -> bool !io
+  (if (fx>= off (len data)) t
+    (let ((w (net/acr-tcp-write-opt fd (sub data off (len data)) 2000)))
+      (if (or (null w) (fx<= w 0)) nil (dev-write-all fd data (fx+ off w))))))
+
+;; Bytes from fd until needle appears in them, the peer closes, or dl-ns passes. The upgrade response and the
+;; unmasked hello frame that follows it can arrive in any number of TCP chunks, so neither boundary is assumed.
+(def- dev-read-hello ((fd i64) (buf str) (needle str) (dl-ns i64)) -> str !io
+  (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+    (cond
+      ((s/contains buf needle) buf)
+      ((or (fx<= rem-ms 0) (fx>= (len buf) 8192)) buf)
+      (t (let ((chunk (net/acr-tcp-read-opt fd 4096 rem-ms)))
+           (if (or (null chunk) (fx= (len chunk) 0)) buf (dev-read-hello fd (cat buf chunk) needle dl-ns)))))))
+
+;; Start one real dev-reload server, join it as a WebSocket client, and return the session id the server reports
+;; after checking that the hello it sent carries that same id. A server that kept the make-session-id binding but
+;; sent clients a placeholder would fail the hello check here, where no source walk of the start function could
+;; see the swap.
+(def- dev-live-one ((label str)) -> str (!io !fs-ro !actors)
+  (match (dr/dev-reload-start-with 0 "oidc-ct-probe" 0 "")
+    ((res/Err e) (error (cat "FAIL: " label "-start: " e)))
+    ((res/Ok srv)
+     (let* ((port (dr/dev-reload-port srv)) (sid (dr/dev-reload-session-id srv)) (ps (str port))
+            (needle (cat "\"sessionId\":\"" sid "\"")) (fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+       (if (null fd)
+         (progn (dr/dev-reload-stop srv) (error (cat "FAIL: " label "-connect")))
+         (let* ((wire (cat "GET /__alien_dev/ws HTTP/1.1\r\nHost: 127.0.0.1:" ps
+                           "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                           "Origin: http://127.0.0.1:" ps "\r\nSec-WebSocket-Protocol: alien-dev-v1\r\n\r\n"))
+                (sent (dev-write-all fd wire 0))
+                (got (if sent (dev-read-hello fd "" needle (fx+ (net/acr-monotonic-ns) 5000000000)) ""))
+                (_c (net/acr-tcp-close fd)) (_s (dr/dev-reload-stop srv)))
+           (chk (cat label "-bound-port") (fx> port 0))
+           (chk (cat label "-sid-32-lower-hex") (and (fx= (len sid) 32) (lower-hex-p sid 0)))
+           (chk (cat label "-hello-carries-generated-sid") (s/contains got needle))
+           sid))))))
+
+;; Child-process entry point: two starts send their own generated session ids, and the two ids differ, which a
+;; fixed placeholder in either the server record or the hello frame can't satisfy at the same time.
+(def- dev-live-main () -> i64 (!io !fs-ro !actors)
+  (let* ((one (dev-live-one "dev-live-first")) (two (dev-live-one "dev-live-second")))
+    (chk "dev-live-fresh-sid" (not (equal one two)))
+    (print "PASS web_oidc_token_ct dev-live: 2 starts sent their generated session ids")
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Static checks over the shipped function text
+;; ---------------------------------------------------------------------------
+
+;; src with the one occurrence of from replaced by to; raises when it's missing or repeated, so an anchor that
+;; stops matching the shipped code fails the suite instead of quietly checking something else.
+(def- swap-once ((src str) (from str) (to str)) -> str
+  (let ((k (string-find src from 0)))
+    (if (or (fx< k 0) (fx>= (string-find src from (fx+ k 1)) 0))
+      (error (cat "web_oidc_token_ct_test: anchor missing or repeated: " from))
+      (cat (sub src 0 k) to (sub src (fx+ k (len from)) (len src))))))
+
+;; src with every (from . to) of xs replaced; each must occur once.
+(def- swap-each ((src str) (xs (list (pair str str)))) -> str
+  (if (null xs) src (swap-each (swap-once src (car (car xs)) (cdr (car xs))) (cdr xs))))
+
+;; End of the form that starts at or after i: d counts open parentheses and q marks a string literal.
+(def- form-end ((src str) (i i64) (d i64) (q bool)) -> i64
+  (if (fx>= i (len src)) (error "web_oidc_token_ct_test: form without an end")
+    (let ((c (byte src i)))
+      (cond ((fx= c 92) (form-end src (fx+ i 2) d q)) ((fx= c 34) (form-end src (fx+ i 1) d (not q)))
+            (q (form-end src (fx+ i 1) d q)) ((fx= c 40) (form-end src (fx+ i 1) (fx+ d 1) q))
+            ((fx= c 41) (if (fx= d 1) (fx+ i 1) (form-end src (fx+ i 1) (fx- d 1) q)))
+            (t (form-end src (fx+ i 1) d q))))))
+
+;; True when only blanks or a comment remain on the line from i. A comment can't run, so the cut accepts one,
+;; while a trailing copy or call on the same line still can't be dropped silently.
+(def- line-end-p ((src str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len src)) t)
+    ((fx= (byte src i) 10) t)
+    ((fx= (byte src i) 59) t)
+    ((or (fx= (byte src i) 32) (fx= (byte src i) 9) (fx= (byte src i) 13)) (line-end-p src (fx+ i 1)))
+    (t nil)))
+
+;; The form that starts with the one occurrence of from; raises when it's missing or repeated, and when anything
+;; but blanks or a comment follows it on its line. A same-line trailing form is rejected here instead of being
+;; dropped by the balanced-parenthesis cut.
+(def- form-of ((src str) (from str)) -> str
+  (let ((k (string-find src from 0)))
+    (if (or (fx< k 0) (fx>= (string-find src from (fx+ k 1)) 0))
+      (error (cat "web_oidc_token_ct_test: form missing or repeated: " from))
+      (let ((end (form-end src k 0 nil)))
+        (if (not (line-end-p src end))
+          (error (cat "web_oidc_token_ct_test: form doesn't end its line: " from))
+          (sub src k end))))))
+
+;; One parsed source form, as parse-lisp returns it.
+(type source-form (or (pair sym sym) sym str int f64 bool (vec sym)))
+
+;; True when x is a list whose head is the symbol named h.
+(def- head-p ((x source-form) (h str)) -> bool
+  (and (pairp x) (symbolp (car x)) (equal (str (car x)) h)))
+
+;; The one top-level form in text, which must be a kind definition of name. Parsing the cut with the real reader
+;; catches a parenthesis counter that a comment led into a neighbouring definition, and it means comments and
+;; string literals can never pose as calls in the walks below.
+(def- only-form ((text str) (kind str) (name str)) -> source-form
+  (let* ((parsed (try-parse-lisp text)) (forms (if (eq (at parsed 0) 'ok) (at parsed 1) nil)))
+    (cond
+      ((not (eq (at parsed 0) 'ok))
+       (error (cat "web_oidc_token_ct_test: cut of " name " doesn't parse (" (str (at parsed 1)) ")")))
+      ((or (not (pairp forms)) (not (null (cdr forms))))
+       (error (cat "web_oidc_token_ct_test: cut of " name " isn't exactly one top-level form")))
+      (t
+       (let ((form (car forms)))
+         (if (not (and (head-p form kind) (pairp (cdr form)) (symbolp (car (cdr form)))
+                       (equal (str (car (cdr form))) name)))
+           (error (cat "web_oidc_token_ct_test: cut isn't the " kind " of " name))
+           form))))))
+
+;; Calls to h inside x, quoted data aside.
+(def- call-count ((x source-form) (h str) (n i64)) -> i64
+  (cond
+    ((not (pairp x)) n)
+    ((head-p x "quote") n)
+    (t (fx+ (if (head-p x h) 1 0) (call-count (car x) h (call-count (cdr x) h n))))))
+
+;; Occurrences of the exact subform want inside x, quoted data aside.
+(def- subform-count ((x source-form) (want source-form) (n i64)) -> i64
+  (cond
+    ((not (pairp x)) n)
+    ((head-p x "quote") n)
+    (t (fx+ (if (equal x want) 1 0) (subform-count (car x) want (subform-count (cdr x) want n))))))
+
+;; True when x mentions any symbol in names outside quoted data, however deeply it's nested.
+(def- mentions-p ((x source-form) (names (list str))) -> bool
+  (cond
+    ((symbolp x) (not (null (member (str x) names))))
+    ((not (pairp x)) nil)
+    ((head-p x "quote") nil)
+    (t (or (mentions-p (car x) names) (mentions-p (cdr x) names)))))
+
+;; equal calls inside x that mention any of names, so wrapping a secret in another expression before comparing
+;; it doesn't get past this count.
+(def- secret-equal-count ((x source-form) (names (list str)) (n i64)) -> i64
+  (cond
+    ((not (pairp x)) n)
+    ((head-p x "quote") n)
+    (t (fx+ (if (and (head-p x "equal") (mentions-p (cdr x) names)) 1 0)
+            (secret-equal-count (car x) names (secret-equal-count (cdr x) names n))))))
+
+;; A trailing comment doesn't break a form cut, while a trailing form on the same line still does.
+(def- test-form-cuts () -> bool
+  (and
+    (chk "form-cut-trailing-comment" (equal (form-of "(def f () 1) ;; note (evil)\n" "(def f ") "(def f () 1)"))
+    (chk "form-cut-trailing-form" (not (line-end-p "(x) (y)\n" 3)))))
+
+;; The live callers still invoke the helpers the fixture checks. Each caller is cut from its own module and
+;; examined alone, so an unused fake function elsewhere in the file can't lend it the expected call, and pinning
+;; the exact binding on top of the call count keeps a dead call from standing in for the real one.
+(def- test-live-callers () -> bool !fs-ro
+  (let ((auth (only-form (form-of (read-file "lib/web/oidc.aln") "(def oidc-build-auth-url ")
+                         "def" "oidc-build-auth-url"))
+        (start (only-form (form-of (read-file "lib/web/dev_reload.aln") "(def dev-reload-start-with ")
+                          "def" "dev-reload-start-with")))
+    (and
+      (chk "live-oidc-build-auth-url-calls-secret-reuse-verdicts-once"
+           (fx= (call-count auth "secret-reuse-verdicts" 0) 1))
+      (chk "live-oidc-build-auth-url-binds-reuse-to-that-call"
+           (fx= (subform-count auth (car (parse-lisp "(reuse (secret-reuse-verdicts state nonce pkce-verifier))")) 0) 1))
+      (chk "live-oidc-build-auth-url-has-no-equal-on-request-secrets"
+           (fx= (secret-equal-count auth (list "state" "nonce" "pkce-verifier") 0) 0))
+      (chk "live-dev-reload-start-with-calls-make-session-id-once"
+           (fx= (call-count start "make-session-id" 0) 1))
+      (chk "live-dev-reload-start-with-binds-sid-to-that-call"
+           (fx= (subform-count start (car (parse-lisp "(sid (make-session-id))")) 0) 1)))))
+
+;; The shipped reuse comparisons, made public so the fixture can name them.
+(def- oidc-form ((src str)) -> str
+  (let ((form (form-of src "(def- secret-reuse-verdicts ")))
+    (only-form form "def-" "secret-reuse-verdicts")
+    (swap-once form "(def- secret-reuse-verdicts " "(def secret-reuse-verdicts ")))
+
+;; The shipped session-id minting, with the OS randomness handed in as the secret parameter.
+(def- dev-form ((src str)) -> str
+  (let ((form (form-of src "(def- make-session-id ")))
+    (only-form form "def-" "make-session-id")
+    (swap-each form
+      (list (cons "(def- make-session-id () -> str !fs-ro" "(def make-session-id ((raw str)) -> str")
+            (cons "(sys-random-bytes 16)" "raw")))))
+
+;; A copy of form under name, for planting one leak in.
+(def- renamed ((form str) (from str) (name str)) -> str
+  (swap-once form (cat "(def " from " ") (cat "(def " name " ")))
+
+;; Leaking copies: each reuse comparison reverted to equal in turn, the verdicts combined with or, and the
+;; random bytes encoded through a table or behind a branch on one of them.
+(def- leak-forms ((oidc-f str) (dev-f str)) -> str
+  (cat "\n"
+       (swap-once (renamed oidc-f "secret-reuse-verdicts" "neg-equal-verifier-state")
+                  "(ct/ct-eq pkce-verifier state)" "(equal pkce-verifier state)") "\n"
+       (swap-once (renamed oidc-f "secret-reuse-verdicts" "neg-equal-verifier-nonce")
+                  "(ct/ct-eq pkce-verifier nonce)" "(equal pkce-verifier nonce)") "\n"
+       (swap-once (renamed oidc-f "secret-reuse-verdicts" "neg-equal-state-nonce")
+                  "(ct/ct-eq state nonce)" "(equal state nonce)") "\n"
+       (swap-once (renamed oidc-f "secret-reuse-verdicts" "neg-or-verdicts")
+                  "(vec (ct/ct-eq pkce-verifier state) (ct/ct-eq pkce-verifier nonce) (ct/ct-eq state nonce))"
+                  "(vec (or (ct/ct-eq pkce-verifier state) (ct/ct-eq pkce-verifier nonce)) nil (ct/ct-eq state nonce))") "\n"
+       (swap-once (renamed dev-f "make-session-id" "neg-table-hex")
+                  "(crypto/hex-encode raw)"
+                  "(bytes-byte (byte \"0123456789abcdef\" (fxand (byte raw 0) 15)))") "\n"
+       (swap-once (renamed dev-f "make-session-id" "neg-branch-hex")
+                  "(crypto/hex-encode raw)"
+                  "(if (fx= (byte raw 0) 0) \"\" (crypto/hex-encode raw))") "\n"))
+
+;; The fixture program: the shipped forms, the leaking copies and a main that keeps every one of them alive.
+(def- fixture () -> str !fs-ro
+  (let ((oidc-f (oidc-form (read-file "lib/web/oidc.aln")))
+        (dev-f (dev-form (read-file "lib/web/dev_reload.aln"))))
+    (cat "(import ct :as ct)\n(import crypto :as crypto)\n"
+         oidc-f "\n" dev-f "\n" (leak-forms oidc-f dev-f)
+         "(def xa-cli-main () -> i64 !io\n"
+         "  (let ((k \"0123456789abcdef0123456789abcdef\"))\n"
+         "    (progn (print (secret-reuse-verdicts k k k)) (print (make-session-id k))\n"
+         "           (print (neg-equal-verifier-state k k k)) (print (neg-equal-verifier-nonce k k k))\n"
+         "           (print (neg-equal-state-nonce k k k)) (print (neg-or-verdicts k k k))\n"
+         "           (print (neg-table-hex k)) (print (neg-branch-hex k)) 0)))\n")))
+
+;; Functions that must pass, with their secret parameters.
+(def- pass-specs () -> (list str)
+  (list "secret-reuse-verdicts:0s,1s,2s" "make-session-id:0s"))
+
+;; Planted leaks that must all be reported, each with the class the verifier must give that leak itself. The three
+;; equal leaks reach the verifier as a call to its unaudited string-equality helper, which is why their class
+;; isn't a branch, and check-arch looks for every class inside its own leak's rows rather than anywhere in the
+;; combined output, where a neighbouring leak could lend it one.
+(def- leak-cases () -> (list (pair str str))
+  (list (cons "neg-equal-verifier-state:0s,1s,2s" "unaudited call")
+        (cons "neg-equal-verifier-nonce:0s,1s,2s" "unaudited call")
+        (cons "neg-equal-state-nonce:0s,1s,2s" "unaudited call")
+        (cons "neg-or-verdicts:0s,1s,2s" "secret branch")
+        (cons "neg-table-hex:0s" "secret memory index")
+        (cons "neg-branch-hex:0s" "secret branch")))
+
+;; The specs of leak cases, in order.
+(def- specs-of ((xs (list (pair str str)))) -> (list str)
+  (if (null xs) nil (cons (car (car xs)) (specs-of (cdr xs)))))
+
+;; Planted-leak specs for the verifier command line.
+(def- leak-specs () -> (list str)
+  (specs-of (leak-cases)))
+
+;; "--ct-check spec" pairs for specs.
+(def- ct-args ((specs (list str))) -> (list str)
+  (if (null specs) nil (cons "--ct-check" (cons (car specs) (ct-args (cdr specs))))))
+
+;; "--lib-dir dir" pairs for libs, in order, since the first directory that holds a module supplies it.
+(def- lib-args ((libs (list str))) -> (list str)
+  (if (null libs) nil (cons "--lib-dir" (cons (car libs) (lib-args (cdr libs))))))
+
+;; One verifier job for sh/run-parallel: an id and an argument list, with no environment overrides, no working
+;; directory of its own and no per-job timeout, since the runner bounds the whole suite.
+(type verify-job (tuple str (list str) (? (list (pair str (? str)))) (? str) (? i64)))
+
+;; A finished verifier job: its id, exit code, standard output, standard error and elapsed milliseconds.
+(type verify-result (tuple str i64 str str i64))
+
+;; A job that runs the verifier on file for one target, carrying every spec in one invocation. The command keeps
+;; the shape the verifier documents, with the compiler, the target and every library directory named before the
+;; file, and repeating --ct-check is what lets one compilation serve the shipped forms and their planted leaks.
+(def- make-verify-job ((id str) (ivf str) (comp str) (arch str) (libs (list str)) (file str) (specs (list str)))
+  -> verify-job
+  (vec id (append (list ivf "--compiler" comp "--arch" arch)
+                  (append (lib-args libs) (append (list "--file" file) (ct-args specs))))
+       nil nil nil))
+
+;; Workers for jobs: no more than the machine has processors, so a small machine runs them one at a time rather
+;; than compiling the web.oidc module several times over on a core or two.
+(def- verify-workers ((jobs (list verify-job))) -> i64 (!fs-ro !exec)
+  (let ((cpus (sh/nproc)) (n (len jobs)))
+    (cond ((fx<= cpus 0) 1) ((fx< cpus n) cpus) (t n))))
+
+;; The (exit code . output) of the job named id, which raises rather than guessing when no such job ran.
+(def- result-of ((rs (list verify-result)) (id str)) -> (pair i64 str)
+  (cond
+    ((null rs) (error (cat "web_oidc_token_ct_test: no verifier job named " id)))
+    ((equal (at (car rs) 0) id) (cons (at (car rs) 1) (cat (at (car rs) 2) (at (car rs) 3))))
+    (t (result-of (cdr rs) id))))
+
+;; Print one verdict line and return 1 when it failed, keeping the verifier output in that case.
+(def- verdict ((ok bool) (what str) (out str)) -> i64 !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") what (if ok "" (cat "\n" out)))) (if ok 0 1)))
+
+;; The exact verdict row for spec at one optimization level, with both CT levels agreeing, up to its fn= field.
+(def- row-prefix ((arch str) (word str) (lvl str) (opt str) (spec str)) -> str
+  (cat "CT-CHECK " word " [" (if (equal arch "aarch64") "a64-" "") opt "] " spec
+       " levelA=" lvl " levelB=" lvl " isa=" arch " opt=-" opt " "))
+
+;; True when out carries that row.
+(def- row-p ((out str) (arch str) (word str) (lvl str) (opt str) (spec str)) -> bool
+  (s/contains out (row-prefix arch word lvl opt spec)))
+
+;; True when every spec has that row at both -O1 and -O2, so a summary alone can't hide a level that went unreported.
+(def- rows-p ((out str) (arch str) (word str) (lvl str) (specs (list str))) -> bool
+  (or (null specs)
+      (and (row-p out arch word lvl "O1" (car specs)) (row-p out arch word lvl "O2" (car specs))
+           (rows-p out arch word lvl (cdr specs)))))
+
+;; One failing row together with the violation lines under it, ending where the next CT-CHECK row begins. The
+;; empty string stands for a row that's missing, repeated, or not at the start of a line, since none of those
+;; shapes can be trusted to own the violations that follow.
+(def- row-block ((out str) (arch str) (opt str) (spec str)) -> str
+  (let* ((prefix (row-prefix arch "FAIL" "fail" opt spec)) (k (string-find out prefix 0)))
+    (cond
+      ((fx< k 0) "")
+      ((fx>= (string-find out prefix (fx+ k 1)) 0) "")
+      ((and (fx> k 0) (not (fx= (byte out (fx- k 1)) 10))) "")
+      (t (let ((next (string-find out "\nCT-CHECK " (fx+ k 1))))
+           (sub out k (if (fx< next 0) (len out) next)))))))
+
+;; The CT levels, in order, whose violation in lines carries exactly the class cls. A class line belongs to the
+;; violation line above it, so a class the verifier gave some other violation in the same block doesn't count.
+(def- leak-class-levels ((lines (list str)) (cls str) (pending str) (acc str)) -> str
+  (if (null lines) acc
+    (let ((line (car lines)))
+      (cond
+        ((s/starts-with line "  violation: [A] ") (leak-class-levels (cdr lines) cls "A" acc))
+        ((s/starts-with line "  violation: [B] ") (leak-class-levels (cdr lines) cls "B" acc))
+        ((s/starts-with line (cat "    class: " cls "; hint:"))
+         (leak-class-levels (cdr lines) cls "" (cat acc pending)))
+        ((s/starts-with line "    class: ") (leak-class-levels (cdr lines) cls "" acc))
+        (t (leak-class-levels (cdr lines) cls pending acc))))))
+
+;; True when one planted leak has its own failing row at opt and both CT levels gave that leak its expected class.
+(def- leak-row-p ((out str) (arch str) (opt str) (case (pair str str))) -> bool
+  (let ((block (row-block out arch opt (car case))))
+    (and (not (equal block ""))
+         (equal (leak-class-levels (s/split-lines block) (cdr case) "" "") "AB"))))
+
+;; True when every planted leak meets that bar at both -O1 and -O2.
+(def- leak-rows-p ((out str) (arch str) (cases (list (pair str str)))) -> bool
+  (or (null cases)
+      (and (leak-row-p out arch "O1" (car cases)) (leak-row-p out arch "O2" (car cases))
+           (leak-rows-p out arch (cdr cases)))))
+
+;; Failures on one target for its single fixture run: the shipped forms pass and every planted leak fails, each
+;; with its own row at -O1 and -O2 and its expected class from both CT levels inside that row's block. Carrying
+;; both sets of specs in one invocation makes the run exit 1, the verifier's normal failed-check code, and the
+;; summary has to account for every check as exactly the shipped ones passing and the planted ones failing,
+;; because a timeout, a usage error or a function the verifier couldn't find proves nothing.
+(def- check-arch ((arch str) (r (pair i64 str))) -> i64 !io
+  (let* ((n (fx* 2 (len (pass-specs)))) (m (fx* 2 (len (leak-specs))))
+         (summary (and (fx= (car r) 1)
+                       (s/contains (cdr r) (cat "CT-CHECK SUMMARY FAIL: " (str n) " of " (str (fx+ n m))
+                                                " checks passed, " (str m) " failed"))
+                       (not (s/contains (cdr r) "function not found"))))
+         (ok (and summary (rows-p (cdr r) arch "PASS" "pass" (pass-specs))))
+         (caught (and summary (leak-rows-p (cdr r) arch (leak-cases)))))
+    (fx+ (verdict ok (cat (str n) " shipped-form checks (" arch ", -O1 and -O2)") (cdr r))
+         (verdict caught (cat (str m) " planted-leak checks all reported (" arch ", -O1 and -O2)") (cdr r)))))
+
+;; ---------------------------------------------------------------------------
+;; Compiled check of the real oidc-build-auth-url
+;; ---------------------------------------------------------------------------
+
+;; The verifier spec that taints state, nonce and the verifier of one web.oidc authorization-URL builder.
+(def- auth-spec ((name str)) -> str
+  (cat "web.oidc/" name ":2s,3s,4s"))
+
+;; Specs for names, in order.
+(def- auth-specs ((names (list str))) -> (list str)
+  (if (null names) nil (cons (auth-spec (car names)) (auth-specs (cdr names)))))
+
+;; Planted copies of the shipped caller, each with the equality helper its leak must produce. Renamed copies,
+;; an extra direct comparison, a helper and a copy that never reaches the real verdicts all lower string equal
+;; to rt_b_str_eq, while wrapping a secret in a list takes the generic rt_b_equal and string-eq-at takes
+;; rt_b_string_eq_at. None of the three is in any shipped rt_ set below, and the last one matters most here,
+;; because a denylist that only named the two equal helpers would have let it through.
+(def- auth-leak-cases () -> (list (pair str str))
+  (list (cons "neg-auth-renamed-copies" "rt_b_str_eq") (cons "neg-auth-extra-equal" "rt_b_str_eq")
+        (cons "neg-auth-helper-equal" "rt_b_str_eq") (cons "neg-auth-helper-unreachable" "rt_b_str_eq")
+        (cons "neg-auth-wrapped-equal" "rt_b_equal") (cons "neg-auth-string-eq-at" "rt_b_string_eq_at")))
+
+;; One driver call per name, keeping every builder reachable with the same arguments.
+(def- auth-calls ((names (list str))) -> str
+  (if (null names) ""
+    (cat "          (show (oidc/" (car names) " c d st no pk))\n" (auth-calls (cdr names)))))
+
+;; A program that builds a real client and discovery document, then calls every builder in names. The verifier
+;; compiles the module as it's shipped, so no cut, stub or re-typed copy can stand in for the caller.
+(def- auth-driver ((names (list str))) -> str
+  (cat "(import result :as res)\n(import web.oidc :as oidc)\n"
+       "(def show ((r (res/Result str str))) -> i64 !io\n"
+       "  (match r ((res/Ok u) (progn (print u) 0)) ((res/Err e) (progn (print e) 0))))\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let ((doc \"{\\\"issuer\\\":\\\"https://id.example.com\\\""
+       ",\\\"authorization_endpoint\\\":\\\"https://id.example.com/authorize\\\""
+       ",\\\"token_endpoint\\\":\\\"https://id.example.com/token\\\""
+       ",\\\"jwks_uri\\\":\\\"https://id.example.com/jwks\\\""
+       ",\\\"response_types_supported\\\":[\\\"code\\\"]"
+       ",\\\"code_challenge_methods_supported\\\":[\\\"S256\\\"]}\")\n"
+       "        (st \"s-0123456789abcdef\") (no \"n-0123456789abcdef\")"
+       " (pk \"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk\"))\n"
+       "    (match (oidc/oidc-parse-discovery doc \"https://id.example.com\")\n"
+       "      ((res/Err _) 1)\n"
+       "      ((res/Ok d)\n"
+       "       (match (oidc/oidc-client-cfg-build \"client-abc\" \"https://app.example.com/cb\" (list \"profile\"))\n"
+       "         ((res/Err _) 1)\n"
+       "         ((res/Ok c) (progn\n"
+       (auth-calls names)
+       "          0)))))))\n"))
+
+;; The verdicts binding of the shipped caller, which every planted copy rewrites exactly once.
+(def- auth-binding () -> str
+  "(let ((reuse (secret-reuse-verdicts state nonce pkce-verifier)))")
+
+;; The first reuse guard of the shipped caller, in its canonical spelling. Planted verdicts join this guard, so
+;; the compiler can't drop a comparison as dead code and leave the control looking clean for the wrong reason.
+(def- auth-guard () -> str
+  "((or (at reuse 0) (at reuse 1))")
+
+;; The tokens of that guard, which is how replace-auth-guard finds it. Matching tokens rather than one line of
+;; text is the whole point, since alien-fmt happily leaves (at reuse 1) on a line of its own and a layout the
+;; formatter accepts shouldn't fail this suite.
+(def- auth-guard-tokens () -> (list str)
+  (list "(" "(" "or" "(" "at" "reuse" "0" ")" "(" "at" "reuse" "1" ")" ")"))
+
+;; True when c is a blank that can sit between two source tokens.
+(def- source-blank-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+;; The end of the comment starting at or before i, which is its newline or the end of src.
+(def- skip-source-comment ((src str) (i i64)) -> i64
+  (if (or (fx>= i (len src)) (fx= (byte src i) 10)) i (skip-source-comment src (fx+ i 1))))
+
+;; The first byte of src at or after i that isn't a blank or part of a comment, so a comment between two guard
+;; tokens reads the same way the reader reads it.
+(def- skip-source-blanks ((src str) (i i64)) -> i64
+  (cond
+    ((fx>= i (len src)) i)
+    ((source-blank-p (byte src i)) (skip-source-blanks src (fx+ i 1)))
+    ((fx= (byte src i) 59) (skip-source-blanks src (skip-source-comment src i)))
+    (t i)))
+
+;; True when a word token can end at i, which keeps reuse from matching the head of a longer symbol.
+(def- source-delimiter-p ((src str) (i i64)) -> bool
+  (or (fx>= i (len src))
+      (let ((c (byte src i)))
+        (or (source-blank-p c) (fx= c 40) (fx= c 41) (fx= c 59) (fx= c 34)))))
+
+;; The end of token when it is the next token of src at or after i, or -1 when something else is.
+(def- source-token-end ((src str) (i i64) (token str)) -> i64
+  (let* ((start (skip-source-blanks src i)) (end (fx+ start (len token))))
+    (cond
+      ((fx> end (len src)) -1)
+      ((not (equal (sub src start end) token)) -1)
+      ((and (not (or (equal token "(") (equal token ")"))) (not (source-delimiter-p src end))) -1)
+      (t end))))
+
+;; The end of the token sequence when tokens run in order from i, whatever blanks sit between them, or -1.
+(def- source-tokens-end ((src str) (i i64) (tokens (list str))) -> i64
+  (if (null tokens) i
+    (let ((end (source-token-end src i (car tokens))))
+      (if (fx< end 0) -1 (source-tokens-end src end (cdr tokens))))))
+
+;; Every match of the reuse guard in src from i, as #(start of the last match, its end, how many matched). A
+;; copy of the guard inside a comment or a string counts as a match here, which is the safe direction, since
+;; the caller refuses anything but exactly one.
+(def- auth-guard-matches ((src str) (i i64) (start i64) (end i64) (n i64)) -> (tuple i64 i64 i64)
+  (if (fx>= i (len src)) (vec start end n)
+    (let ((e (if (fx= (byte src i) 40) (source-tokens-end src i (auth-guard-tokens)) -1)))
+      (if (fx< e 0) (auth-guard-matches src (fx+ i 1) start end n)
+        (auth-guard-matches src (fx+ i 1) i e (fx+ n 1))))))
+
+;; src with its one reuse guard replaced by guard, whatever blanks or newlines the shipped layout put between
+;; the guard's tokens. It raises when the guard is missing or repeated, so a caller whose verdicts changed
+;; shape fails the suite instead of quietly planting a leak somewhere else.
+(def- replace-auth-guard ((src str) (guard str)) -> str
+  (let ((m (auth-guard-matches src 0 -1 -1 0)))
+    (if (not (fx= (at m 2) 1))
+      (error (cat "web_oidc_token_ct_test: reuse guard missing or repeated (" (str (at m 2)) " matches)"))
+      (cat (sub src 0 (at m 0)) guard (sub src (at m 1) (len src))))))
+
+;; A copy of the shipped caller under name, with binding in place of its verdicts binding and guard in place of
+;; its first reuse guard.
+(def- auth-variant ((form str) (name str) (binding str) (guard str)) -> str
+  (replace-auth-guard (swap-once (renamed form "oidc-build-auth-url" name) (auth-binding) binding) guard))
+
+;; The planted copies, plus the helper one of them hides its comparison in. The first copy is the evasion a
+;; source walk can't see: it keeps the real secret-reuse-verdicts call and also compares renamed copies va, sa
+;; and na with equal, so only the compiled report can object to it.
+(def- auth-leak-forms ((form str)) -> str
+  (cat "  (def- neg-auth-equal-helper ((a str) (b str)) -> bool (equal a b))\n\n  "
+       (auth-variant form "neg-auth-renamed-copies"
+         (cat "(let* ((reuse (secret-reuse-verdicts state nonce pkce-verifier)) (va pkce-verifier) (sa state)"
+              " (na nonce) (aliased (vec (equal va sa) (equal va na) (equal sa na))))")
+         "((or (at aliased 0) (at aliased 1) (at aliased 2) (at reuse 0) (at reuse 1))") "\n\n  "
+       (auth-variant form "neg-auth-extra-equal"
+         "(let* ((reuse (secret-reuse-verdicts state nonce pkce-verifier)) (extra (equal state nonce)))"
+         "((or extra (at reuse 0) (at reuse 1))") "\n\n  "
+       (auth-variant form "neg-auth-helper-equal"
+         (cat "(let* ((reuse (secret-reuse-verdicts state nonce pkce-verifier))"
+              " (hidden (neg-auth-equal-helper pkce-verifier state)))")
+         "((or hidden (at reuse 0) (at reuse 1))") "\n\n  "
+       (auth-variant form "neg-auth-helper-unreachable"
+         (cat "(let* ((va pkce-verifier) (sa state) (na nonce)"
+              " (reuse (vec (equal va sa) (equal va na) (equal sa na))))")
+         (auth-guard)) "\n\n  "
+       (auth-variant form "neg-auth-wrapped-equal"
+         (cat "(let* ((reuse (secret-reuse-verdicts state nonce pkce-verifier)) (va pkce-verifier) (sa state)"
+              " (wrapped (equal (list va) (list sa))))")
+         "((or wrapped (at reuse 0) (at reuse 1))") "\n\n  "
+       ;; string-eq-at compares state against nonce without going anywhere near equal, so this is the copy that
+       ;; a list of forbidden equal helpers would have waved through.
+       (auth-variant form "neg-auth-string-eq-at"
+         "(let* ((reuse (secret-reuse-verdicts state nonce pkce-verifier)) (eqat (string-eq-at state 0 nonce)))"
+         "((or eqat (at reuse 0) (at reuse 1))") "\n"))
+
+;; The whole web.oidc module with the planted copies exported beside the shipped caller. Keeping them inside
+;; the module matters, because they then reach the same private validation and URL building that the shipped
+;; caller reaches, and a copy can't look clean merely by living in a smaller program.
+(def- auth-mutant-module ((src str)) -> str
+  (let* ((form (form-of src "(def oidc-build-auth-url "))
+         (exports "oidc-state-valid-p oidc-nonce-valid-p oidc-build-auth-url"))
+    (only-form form "def" "oidc-build-auth-url")
+    (swap-once (swap-once src exports (cat exports " " (string-join (specs-of (auth-leak-cases)) " ")))
+               form (cat form "\n\n" (auth-leak-forms form)))))
+
+;; The shipped caller still plants cleanly when alien-fmt has left (at reuse 1) on a line of its own, which is
+;; the harmless formatting the old single-line anchor used to break on. The layout here is the one the
+;; formatter accepts for lib/web/oidc.aln, down to its indentation, and the planted copy built from it has to
+;; parse as the one definition it claims to be.
+(def- test-auth-guard-reflow () -> bool !fs-ro
+  (let* ((form (form-of (read-file "lib/web/oidc.aln") "(def oidc-build-auth-url "))
+         (_f (only-form form "def" "oidc-build-auth-url"))
+         (reflowed (replace-auth-guard form "((or (at reuse 0)\n                  (at reuse 1))"))
+         (variant (auth-variant reflowed "neg-auth-reflow-probe"
+                    "(let* ((reuse (secret-reuse-verdicts state nonce pkce-verifier)) (extra (equal state nonce)))"
+                    "((or extra (at reuse 0) (at reuse 1))")))
+    (and
+      (chk "guard-reflow-own-line" (s/contains reflowed "\n                  (at reuse 1))"))
+      (chk "guard-reflow-plants"
+           (and (pairp (only-form variant "def" "neg-auth-reflow-probe"))
+                (s/contains variant "((or extra (at reuse 0) (at reuse 1))"))))))
+
+;; ---------------------------------------------------------------------------
+;; The shipped report's exact rt_ symbol sets
+;; ---------------------------------------------------------------------------
+
+;; The exact sorted rt_ symbol set measured from the real verifier report for one shipped row. Three rows carry
+;; the same fourteen charset, endpoint, buffer and URL-building symbols and x86-64 at -O2 carries rt_x64_wr_slow
+;; as well, so the expected set is keyed by target and optimization level rather than assumed to be one list. No
+;; equality helper appears in any row, and a new symbol of any kind has to be argued into its row on purpose.
+(def- shipped-rt-set ((arch str) (opt str)) -> (list str)
+  (let ((common (list "rt_b_bytes_find_byte" "rt_b_bytes_find_byte_in" "rt_b_bytes_find_non_ascii" "rt_b_len"
+                      "rt_b_reverse" "rt_b_strbuf_len" "rt_b_strbuf_new" "rt_b_string_find" "rt_b_string_join"
+                      "rt_b_substring" "rt_b_vec_ref" "rt_d_byte_strs" "rt_fbip_strbuf_push_slice"
+                      "rt_fbip_strbuf_push_str")))
+    (cond
+      ((and (equal arch "x86-64") (equal opt "O1")) common)
+      ((and (equal arch "x86-64") (equal opt "O2")) (append common (list "rt_x64_wr_slow")))
+      ((and (equal arch "aarch64") (equal opt "O1")) common)
+      ((and (equal arch "aarch64") (equal opt "O2")) common)
+      (t (error (cat "web_oidc_token_ct_test: no shipped rt_ set for " arch " -" opt))))))
+
+;; True when c can sit inside an identifier, which is exactly [A-Za-z0-9_].
+(def- ident-byte-p ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95)))
+
+;; The end of the identifier that runs from i in line.
+(def- rt-token-end ((line str) (i i64)) -> i64
+  (if (or (fx>= i (len line)) (not (ident-byte-p (byte line i)))) i (rt-token-end line (fx+ i 1))))
+
+;; Every identifier token in line from i that starts with rt_, on top of acc. The byte before a token mustn't be
+;; an identifier byte, so xrt_b_str_eq and _rt_b_equal don't count, and nothing here looks at the words around a
+;; token, so the verifier can reword its messages however it likes without hiding a symbol.
+(def- rt-tokens-line ((line str) (i i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i (len line)) acc)
+    ((and (fx= (byte line i) 114) (fx<= (fx+ i 3) (len line)) (equal (sub line i (fx+ i 3)) "rt_")
+          (or (fx= i 0) (not (ident-byte-p (byte line (fx- i 1))))))
+     (let ((end (rt-token-end line (fx+ i 3))))
+       (rt-tokens-line line end (cons (sub line i end) acc))))
+    (t (rt-tokens-line line (fx+ i 1) acc))))
+
+;; Every rt_ token on the "violation:" lines of lines, on top of acc. Other lines don't contribute, so a class
+;; or hint line can't supply a symbol that no violation reported.
+(def- rt-tokens-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (rt-tokens-lines (cdr lines)
+                     (if (s/contains (car lines) "violation:") (rt-tokens-line (car lines) 0 acc) acc))))
+
+;; The sorted, deduplicated rt_ symbol set of one anchored report block.
+(def- block-rt-set ((block str)) -> (list str)
+  (s/uniq-sorted (s/sort-strings (rt-tokens-lines (s/split-lines block) nil))))
+
+;; True when line carries exactly one of the three nameless classes a violation with no rt_ token may carry.
+(def- nameless-class-p ((line str)) -> bool
+  (or
+    (equal line "    class: secret branch") (s/starts-with line "    class: secret branch;")
+    (equal line "    class: secret memory index") (s/starts-with line "    class: secret memory index;")
+    (equal line "    class: secret variable shift") (s/starts-with line "    class: secret variable shift;")))
+
+;; True when every "violation:" line in lines carries a "class:" line directly below it, and every such
+;; violation with no rt_ token carries exactly one of the three nameless classes. Exact set equality alone
+;; can't see a nameless violation at all, so this is the check that keeps one from leaving a shipped row clean.
+(def- violation-classes-ok-p ((lines (list str))) -> bool
+  (cond
+    ((null lines) t)
+    ((not (s/contains (car lines) "violation:")) (violation-classes-ok-p (cdr lines)))
+    ((null (cdr lines)) nil)
+    ((not (s/starts-with (car (cdr lines)) "    class: ")) nil)
+    (t (and (or (not (null (rt-tokens-line (car lines) 0 nil)))
+                (nameless-class-p (car (cdr lines))))
+            (violation-classes-ok-p (cdr lines))))))
+
+;; True only when block's rt_ set equals the fixed shipped set for arch at opt, with nothing added or missing, and
+;; every violation in block carries its required class line.
+(def- rt-set-exact-p ((block str) (arch str) (opt str)) -> bool
+  (and (equal (block-rt-set block) (shipped-rt-set arch opt)) (violation-classes-ok-p (s/split-lines block))))
+
+;; One synthetic Level A violation line per name, each with its class line below it.
+(def- violation-lines-of ((names (list str))) -> str
+  (if (null names) ""
+    (cat "  violation: [A] synthetic " (car names) " tail\n    class: zqx; hint: none\n" (violation-lines-of (cdr names)))))
+
+;; Direct parser controls on synthetic reports, since the real reports can't show what a reworded or curtailed
+;; one would do. An unknown message naming rt_b_string_eq_at must be caught and must fail exact equality, an
+;; otherwise exact report whose unaudited call names no rt_ symbol must fail too, and so must one whose
+;; constant-time violation names no rt_ symbol, one whose violation line carries no class line directly below it,
+;; a shipped report that's missing one expected name and a report with no violation lines at all.
+(def- test-report-rt-parser () -> bool
+  (let* ((want (shipped-rt-set "x86-64" "O2"))
+         (exact (cat "CT-CHECK FAIL synthetic\n" (violation-lines-of want)
+                     "  violation: [B] synthetic rt_b_len\n    class: zqx; hint: none\n"))
+         (unknown (cat exact "  violation: [Q] zqx frobnicate -- rt_b_string_eq_at!! (rt_b_string_eq_at)\n"
+                       "    class: zqx; hint: none\n"))
+         (unnamed (cat exact "  violation: [A] call could not be summarized\n    class: unaudited call\n"))
+         (unnamed-ct (cat exact "  violation: [A] call could not be summarized\n    class: constant-time violation\n"))
+         (noclass (cat exact "  violation: [A] call could not be summarized\n"))
+         (missing (cat "CT-CHECK FAIL synthetic\n" (violation-lines-of (cdr want))
+                       "  violation: [B] synthetic rt_b_len\n    class: zqx; hint: none\n")))
+    (and
+      (chk "report-rt-exact-passes" (rt-set-exact-p exact "x86-64" "O2"))
+      (chk "report-rt-unknown-wording-fails"
+           (and (not (null (member "rt_b_string_eq_at" (block-rt-set unknown))))
+                (not (rt-set-exact-p unknown "x86-64" "O2"))))
+      (chk "report-rt-unnamed-unaudited-fails"
+           (and (equal (block-rt-set unnamed) want) (not (rt-set-exact-p unnamed "x86-64" "O2"))))
+      (chk "report-rt-unnamed-constant-time-fails"
+           (and (equal (block-rt-set unnamed-ct) want) (not (rt-set-exact-p unnamed-ct "x86-64" "O2"))))
+      (chk "report-rt-missing-class-fails"
+           (and (equal (block-rt-set noclass) want) (not (rt-set-exact-p noclass "x86-64" "O2"))))
+      (chk "report-rt-missing-one-fails" (not (rt-set-exact-p missing "x86-64" "O2")))
+      (chk "report-rt-no-violations-fails"
+           (not (rt-set-exact-p "CT-CHECK FAIL synthetic\n    class: zqx; hint: rt_b_len\n" "x86-64" "O2")))
+      (chk "report-rt-boundaries"
+           (equal (block-rt-set "  violation: xrt_b_str_eq _rt_b_equal 9rt_b_len rt_z rt_a,rt_z\n  note: rt_q\n")
+                  (list "rt_a" "rt_z"))))))
+
+;; True when r is the verifier's normal failed-check result for n checks. The authorization-URL builder is
+;; expected to fail, since its validation and URL building branch on tainted inputs, so the summary and the
+;; exit code are what separate a finished analysis from a driver that never compiled.
+(def- ct-fail-analysis-p ((r (pair i64 str)) (n i64)) -> bool
+  (and (fx= (car r) 1)
+       (s/contains (cdr r) (cat "CT-CHECK SUMMARY FAIL: 0 of " (str n) " checks passed, " (str n) " failed"))
+       (not (s/contains (cdr r) "function not found"))))
+
+;; True when block is one unique row whose report carries violations from both CT levels.
+(def- block-analyzed-p ((block str)) -> bool
+  (and (not (equal block "")) (s/contains block "\n  violation: [A] ") (s/contains block "\n  violation: [B] ")))
+
+;; True when the shipped caller was analyzed at opt and its row's rt_ set equals that row's fixed shipped set.
+(def- auth-shipped-row-p ((out str) (arch str) (opt str)) -> bool
+  (let ((block (row-block out arch opt (auth-spec "oidc-build-auth-url"))))
+    (and (block-analyzed-p block) (rt-set-exact-p block arch opt))))
+
+;; True when helper sits in block's rt_ set and in both the Level A part and the Level B part that follows it.
+;; Judging the planted copies through the parser rather than by searching the text is what shows the parser can
+;; see a leak at all.
+(def- helper-at-both-levels-p ((block str) (helper str)) -> bool
+  (let ((k (string-find block "\n  violation: [B] " 0)))
+    (and (fx>= k 0)
+         (not (null (member helper (block-rt-set block))))
+         (not (null (member helper (block-rt-set (sub block 0 k)))))
+         (not (null (member helper (block-rt-set (sub block k (len block)))))))))
+
+;; True when every planted copy has its own analyzed row at both optimization levels, with its equality helper
+;; in that row's rt_ set at both CT levels and absent from the shipped row's actual set at the same level.
+(def- auth-leak-rows-p ((out str) (shipped str) (arch str) (cases (list (pair str str)))) -> bool
+  (or (null cases)
+      (let ((o1 (row-block out arch "O1" (auth-spec (car (car cases)))))
+            (o2 (row-block out arch "O2" (auth-spec (car (car cases)))))
+            (s1 (row-block shipped arch "O1" (auth-spec "oidc-build-auth-url")))
+            (s2 (row-block shipped arch "O2" (auth-spec "oidc-build-auth-url"))))
+        (and (block-analyzed-p o1) (block-analyzed-p o2) (block-analyzed-p s1) (block-analyzed-p s2)
+             (helper-at-both-levels-p o1 (cdr (car cases))) (helper-at-both-levels-p o2 (cdr (car cases)))
+             (null (member (cdr (car cases)) (block-rt-set s1)))
+             (null (member (cdr (car cases)) (block-rt-set s2)))
+             (auth-leak-rows-p out shipped arch (cdr cases))))))
+
+;; What the parser made of one row, or the row's absence.
+(def- auth-block-diag ((out str) (arch str) (opt str) (spec str)) -> str
+  (let ((block (row-block out arch opt spec)))
+    (if (equal block "")
+      (cat arch " -" opt " " spec " missing-row\n")
+      (let ((rt (block-rt-set block)))
+        (cat arch " -" opt " " spec " rt-set=" (if (null rt) "none" (string-join rt ",")) "\n")))))
+
+;; Parser diagnoses for specs at both optimization levels.
+(def- auth-specs-diag ((out str) (arch str) (specs (list str))) -> str
+  (if (null specs) ""
+    (cat (auth-block-diag out arch "O1" (car specs)) (auth-block-diag out arch "O2" (car specs))
+         (auth-specs-diag out arch (cdr specs)))))
+
+;; A short diagnosis of one verifier run. The report itself runs to thousands of validation violations, so the
+;; suite prints the counts it judged and the head of the output, which is where a compile error would sit.
+(def- auth-diag ((r (pair i64 str)) (arch str) (specs (list str))) -> str
+  (cat "exit=" (str (car r)) "\n" (auth-specs-diag (cdr r) arch specs) "output-head:\n"
+       (sub (cdr r) 0 (if (fx< (len (cdr r)) 2000) (len (cdr r)) 2000))))
+
+;; Failures on one target for the real caller: each shipped row carries its exact rt_ set, and the parser
+;; recovers an equality helper from every planted copy of it.
+(def- check-auth-arch ((arch str) (r (pair i64 str)) (c (pair i64 str))) -> i64 !io
+  (let* ((shipped (list (auth-spec "oidc-build-auth-url")))
+         (leaks (auth-specs (specs-of (auth-leak-cases))))
+         (ok (and (ct-fail-analysis-p r 2) (auth-shipped-row-p (cdr r) arch "O1")
+                  (auth-shipped-row-p (cdr r) arch "O2")))
+         (caught (and (ct-fail-analysis-p c (fx* 2 (len leaks)))
+                      (auth-leak-rows-p (cdr c) (cdr r) arch (auth-leak-cases)))))
+    (fx+ (verdict ok (cat "2 real oidc-build-auth-url checks with the exact shipped rt_ set (" arch
+                          ", -O1 and -O2)") (auth-diag r arch shipped))
+         (verdict caught (cat (str (fx* 2 (len leaks))) " real-function planted-leak checks all reported ("
+                              arch ", -O1 and -O2)") (auth-diag c arch leaks)))))
+
+;; The three verifier jobs for one target, each carrying every spec that shares its compilation. The fixture
+;; job brings its shipped forms and its planted leaks together and the mutant job brings every planted copy of
+;; the caller, so no program is compiled twice for the same target. The shipped caller keeps a job of its own
+;; against lib/ as shipped, because folding it into the mutant module would check a caller compiled beside
+;; six copies of itself rather than the one that ships.
+(def- arch-verify-jobs ((ivf str) (comp str) (dir str) (arch str)) -> (list verify-job)
+  (list
+    (make-verify-job (cat "fixture-" arch) ivf comp arch (list "lib") (cat dir "/fixture.aln")
+                     (append (pass-specs) (leak-specs)))
+    (make-verify-job (cat "auth-shipped-" arch) ivf comp arch (list "lib") (cat dir "/auth-driver.aln")
+                     (list (auth-spec "oidc-build-auth-url")))
+    (make-verify-job (cat "auth-leaks-" arch) ivf comp arch (list (cat dir "/mutant-lib") "lib")
+                     (cat dir "/auth-leak-driver.aln") (auth-specs (specs-of (auth-leak-cases))))))
+
+;; Failures across both targets. The six jobs share nothing but the files they read and the verifier mints its
+;; own temporary directory for each one, so they run side by side and the verdicts still come out in a fixed
+;; order. Compiling web.oidc is nearly all of this suite's cost, and the suite used to pay for its eight
+;; verifier runs strictly one after another.
+(def- check-static ((ivf str) (comp str) (dir str)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((jobs (append (arch-verify-jobs ivf comp dir "x86-64") (arch-verify-jobs ivf comp dir "aarch64")))
+         (rs (sh/run-parallel (verify-workers jobs) jobs)))
+    (fx+ (fx+ (check-arch "x86-64" (result-of rs "fixture-x86-64"))
+              (check-arch "aarch64" (result-of rs "fixture-aarch64")))
+         (fx+ (check-auth-arch "x86-64" (result-of rs "auth-shipped-x86-64") (result-of rs "auth-leaks-x86-64"))
+              (check-auth-arch "aarch64" (result-of rs "auth-shipped-aarch64")
+                               (result-of rs "auth-leaks-aarch64"))))))
+
+;; Run the live dev-reload check in a child process with the actor runtime, which the script runner doesn't
+;; provide. The child prints its own marker and never the suite's, so an environment that leaks the flag into a
+;; suite run still can't produce a pass.
+(def- check-dev-live ((alien str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-env (list (cons "WEB_OIDC_TOKEN_CT_DEV_LIVE" "1"))
+             (list alien "--acr" "-O1" "--lib-dir" "lib" "--file"
+                   "tests/web/gates/web_oidc_token_ct_test.aln" "--run" "xa-cli-main") nil)))
+    (verdict (and (fx= (at r 0) 0)
+                  (s/contains (at r 1) "PASS web_oidc_token_ct dev-live: 2 starts sent their generated session ids"))
+             "2 live dev-reload sessions sent their generated session ids" (cat (at r 1) (at r 2)))))
+
+;; Run the live-caller, functional and live-server checks, then the static checks on both targets. An unusable
+;; tool declares a whole-suite skip with no pass marker, and it can't hide a mutated caller or a functional
+;; failure because those checks have already run.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try !actors)
+  (if (equal (sh/getenv "WEB_OIDC_TOKEN_CT_DEV_LIVE") "1")
+    (dev-live-main)
+    (let ((ivf (sh/realpath-existing "build/alien-ir-verify")) (comp (sh/realpath-existing "build/alien-compiler"))
+          (alien (sh/realpath-existing "build/alien")))
+      (cond
+        ((not (and (test-report-rt-parser) (test-form-cuts) (test-live-callers) (test-auth-guard-reflow)
+                   (test-reuse) (test-precedence) (test-callback) (test-hex))) 1)
+        ((or (null ivf) (not (sh/safe-exe-p ivf)))
+         (progn (tk/skip-suite! "web_oidc_token_ct_test" "build/alien-ir-verify not found or not a safe executable") 0))
+        ((or (null comp) (not (sh/safe-exe-p comp)))
+         (progn (tk/skip-suite! "web_oidc_token_ct_test" "build/alien-compiler not found or not a safe executable") 0))
+        ((or (null alien) (not (sh/safe-exe-p alien)))
+         (progn (tk/skip-suite! "web_oidc_token_ct_test" "build/alien not found or not a safe executable") 0))
+        ((fx> (check-dev-live alien) 0) 1)
+        (t (sh/with-temp-dir "web-oidc-token-ct"
+             (lambda ((dir str)) -> i64
+               (let* ((_w (write-file (cat dir "/fixture.aln") (fixture)))
+                      (_m (sh/mkdir-p (cat dir "/mutant-lib/web")))
+                      (_d (write-file (cat dir "/auth-driver.aln") (auth-driver (list "oidc-build-auth-url"))))
+                      (_l (write-file (cat dir "/auth-leak-driver.aln")
+                                      (auth-driver (specs-of (auth-leak-cases)))))
+                      (_x (write-file (cat dir "/mutant-lib/web/oidc.aln")
+                                      (auth-mutant-module (read-file "lib/web/oidc.aln"))))
+                      (bad (check-static ivf comp dir)))
+                 (if (fx> bad 0) 1
+                   (progn
+                     (print (cat "PASS web_oidc_token_ct_test: 8 report-parser, 5 live-caller, 2 form-cut, "
+                                 "2 guard-reflow and "
+                                 "24 functional checks, 2 live dev-reload sessions, 8 shipped-form and "
+                                 "24 planted-leak static checks, 4 real-function and "
+                                 "24 real-function planted-leak checks"))
+                     0))))))))))
