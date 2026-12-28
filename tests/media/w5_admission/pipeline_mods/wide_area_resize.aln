@@ -1,0 +1,27 @@
+;;; tests/media/w5_admission/pipeline_mods/wide_area_resize.aln -- Wide ResizeArea plan and constant-stack resize checks.
+
+(module w5_admission.pipeline_mods.wide_area_resize
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_resize :as mres)
+  (import w5_admission.common :only (chk))
+  (export test-wide-area-resize-plan)
+
+  ;; Verifies wide ResizeArea plan construction and resize (16384x1 -> 8192x1) runs in O(1) stack on Wasm32 --wasm-no-tail-call.
+  (def test-wide-area-resize-plan ((errs (list str))) -> (list str)
+    (let* ((p (mres/resize-build-plan 16384 2 8192 2 4 (mres/ResizeArea)))
+           (fl (mf/frame-default-limits))
+           (pl (mf/pipeline-default-limits))
+           (ok-run
+            (match (mf/frame-make-packed 16384 1 'rgba8 (u8-vec-make (fx* 16384 4) 120) fl)
+              ((res/Err _) nil)
+              ((res/Ok f)
+               (match (mres/resize-frame f 8192 1 (mres/ResizeArea) fl pl)
+                 ((res/Err _) nil)
+                 ((res/Ok out)
+                  (let ((pd (at (mf/frame-buffers out) 0)))
+                    (and (fx= (mf/frame-width out) 8192)
+                         (fx= (mf/frame-height out) 1)
+                         (fx= (u8-vec-ref pd 0) 120)
+                         (fx= (u8-vec-ref pd (fx- (fx* 8192 4) 1)) 120)))))))))
+      (chk (and (mres/resizeplan-p p) ok-run) "wide-area-resize-plan-8192" errs))))

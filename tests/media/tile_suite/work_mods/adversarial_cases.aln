@@ -1,0 +1,73 @@
+;;; tests/media/tile_suite/work_mods/adversarial_cases.aln -- Adversarial JPEG and PNG work-budget and tail-validation checks.
+
+(module tile_suite.work_mods.adversarial_cases
+  (import jpeg :as jpg)
+  (import media_tile :as mt)
+  (import tile.helpers :only (adler32-zeros check check-err err-text least-work make-raw-png png-chunk
+    repeat-byte repeat-str u16le u32be unwrap-ok work-lim))
+  (import tile_suite.fixtures :only (u16be jpg-seg tiny-dht-payload flat-dqt build-custom-jpeg
+    make-sharp-boundary-entropy))
+  (import tile_suite.work_mods.large_crops :only (make-zero-zlib))
+  (import tile_suite.work_mods.adversarial_png_fixture :only (make-empty-dyn-png))
+  (export test-adversarial-work)
+
+  ;; Tests JPEG DHT-flood, header 0xFF-fill flood, in-scan 0xFF-fill-before-RSTm, PNG empty-block & wide-row work refusals.
+  (def test-adversarial-work () -> i64 (!io)
+    ;; 1. JPEG DHT-flood (> 64 DHT tables)
+    (let* ((dqt (jpg-seg 219 (flat-dqt 0 8)))
+           (one-dht (jpg-seg 196 (tiny-dht-payload 0 0)))
+           (dhts-65 (repeat-str one-dht 65))
+           (sof (jpg-seg 192 (cat (bytes-byte 8) (u16be 8) (u16be 8) (bytes-byte 1) (bytes-byte 1) (bytes-byte 17) (bytes-byte 0))))
+           (sos (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
+           (jb-flood (cat (bytes-byte 255) (bytes-byte 216) dqt dhts-65 sof sos (bytes-byte 0) (bytes-byte 255) (bytes-byte 217))))
+      (check-err (mt/media-decode-region jb-flood 0 0 8 8 (mt/tile-default-limits)) "DHT flood >64 rejected"))
+    ;; 2. JPEG header 0xFF-fill-flood under tight work budget
+    (let* ((ff-fill (repeat-byte 255 4000))
+           (jb-ff (cat (bytes-byte 255) (bytes-byte 216) ff-fill (bytes-byte 217)))
+           (lim-tight (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 1000 nil)))
+      (check-err (mt/media-decode-region jb-ff 0 0 1 1 lim-tight) "header 0xFF fill flood rejected"))
+    ;; 3. JPEG in-scan 0xFF-fill-before-RST0 under tight work budget
+    (let* ((ent-ff (cat (bytes-byte 0) (repeat-byte 255 5000) (bytes-byte 208) (bytes-byte 0)))
+           (jb-rst-ff (build-custom-jpeg 192 16 8 (list (vec 1 1 1 0)) 1 nil -1 ent-ff
+                                         (cat (bytes-byte 255) (bytes-byte 217))))
+           (lim-ok (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 50000 nil))
+           (lim-tight (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 6500 nil)))
+      (unwrap-ok (mt/media-decode-region jb-rst-ff 0 0 16 8 lim-ok) "in-scan 0xFF before RST0 passes with budget")
+      (check-err (mt/media-decode-region jb-rst-ff 0 0 16 8 lim-tight) "in-scan 0xFF before RST0 rejected when tight"))
+    ;; 4. PNG refusal when max-work cannot pay the 2,048 units of a dynamic block
+    (let* ((p1 (make-empty-dyn-png 1))
+           (lim-low (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 2000 nil)))
+      (check-err (mt/media-decode-region p1 0 0 1 1 lim-low) "PNG dynamic block charge rejected"))
+    ;; 5. PNG wide-row row-work refusal (row_bytes = 8000, tight rem_work right after block reserve)
+    (let* ((z1 (make-zero-zlib 8001))
+           (pw (make-raw-png 8000 1 8 0 0 (list (png-chunk "IDAT" z1))))
+           ;; Header=33 + IDAT=12 + IEND=12 = 57; 2,048 for the first fixed block, then its input and 8,001 output; the row needs
+           ;; 8,000 more. Five input bytes stay uncharged: four were read when the stream opened, one is not needed for the row.
+           (wide (fx+ (fx+ 57 2048) (fx+ (fx- (len z1) 5) 16001)))
+           (lim-no-row (work-lim (fx- wide 1) nil))
+           (lim-with-row (work-lim wide nil)))
+      (check (equal (err-text (mt/media-decode-region pw 0 0 16 1 lim-no-row)) "tile: work budget exceeded") "PNG wide-row row-work refused")
+      (unwrap-ok (mt/media-decode-region pw 0 0 16 1 lim-with-row) "PNG wide-row passes with budget")
+      ;; The same row in a stored block: 512, the 8,004 bytes left of its header and data after the four read on opening, 8,001 of
+      ;; output and 8,000 for the row.
+      (let* ((zs (cat (bytes-byte 120) (bytes-byte 156) (bytes-byte 1) (u16le 8001) (u16le 57534) (repeat-byte 0 8001) (u32be (adler32-zeros 8001))))
+             (ps (make-raw-png 8000 1 8 0 0 (list (png-chunk "IDAT" zs))))
+             (run (lambda ((k i64)) -> str (err-text (mt/media-decode-region ps 0 0 16 1 (work-lim k nil)))))
+             (k (least-work (lambda ((k i64)) -> bool (equal (funcall run k) "")) 0 100000)))
+        (check (fx= k (fx+ (fx+ 57 512) (fx+ 8004 16001))) (cat "PNG stored row work " (str k)))))
+    ;; 6. PNG empty dynamic blocks: a few pass, also past the former cap of 64; each is charged before it is built
+    (let ((p-2dyn (make-empty-dyn-png 2))
+          (p-65dyn (make-empty-dyn-png 65)))
+      (unwrap-ok (mt/media-decode-region p-2dyn 0 0 1 1 (mt/tile-default-limits)) "PNG 2 empty dynamic blocks pass")
+      (unwrap-ok (mt/media-decode-region p-65dyn 0 0 1 1 (mt/tile-default-limits)) "PNG 65 empty dynamic blocks pass")
+      (check-err (mt/media-decode-region p-65dyn 0 0 1 1 (work-lim 130000 nil)) "PNG 65 empty dynamic blocks charged"))
+    ;; 7. JPEG halo work accounting: ry=15 requires bottom halo MCU row mr=1 (more work than ry=0)
+    (let* ((ent (make-sharp-boundary-entropy 4 2 6 0))
+           (jb (build-custom-jpeg 192 64 32 (list (vec 1 2 2 0) (vec 2 1 1 0) (vec 3 1 1 0))
+                                  0 nil -1 ent (cat (bytes-byte 255) (bytes-byte 217))))
+           ;; Reserve dispatch work for DQT, SOF0, DHT and SOS beside the one-row budget.
+           (work (fx+ 7400 (fx* 4 (jpg/jpeg-marker-work))))
+           (lim-1row (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 work nil)))
+      (unwrap-ok (mt/media-decode-region jb 0 0 1 1 lim-1row) "JPEG ry=0 fits in 1-MCU-row budget")
+      (check-err (mt/media-decode-region jb 0 15 1 1 lim-1row) "JPEG ry=15 needs bottom halo MCU row mr=1"))
+    0))

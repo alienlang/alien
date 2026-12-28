@@ -1,0 +1,26 @@
+;;; tests/media/w5_admission/pipeline_mods/downsample_16.aln -- Exhaustive paired 16-to-8 rounding and scalar-tail checks.
+
+(module w5_admission.pipeline_mods.downsample_16
+  (import media_row :as mrow)
+  (import w5_admission.common :only (chk))
+  (export test-downsample-16)
+
+  ;; Stores every 16-bit value in big-endian order, so both byte positions vary.
+  (def- fill-u16-samples! ((src !u8-vec) (v i64)) -> !u8-vec
+    (if (fx= v 65536)
+      src
+      (let ((le (fxor (fxshl (fxand v 255) 8) (fxshr v 8))))
+        (fill-u16-samples! (u8-vec-set-u16 src (fxshl v 1) le) (fx+ v 1)))))
+
+  ;; Compares each output byte with nearest-integer division by 257.
+  (def- check-u16-samples ((dst u8-vec) (v i64)) -> bool
+    (or (fx= v 65536)
+        (and (fx= (u8-vec-ref dst v) (fx/ (fx+ v 128) 257))
+             (check-u16-samples dst (fx+ v 1)))))
+
+  ;; Starts the paired loop at an odd index and leaves one scalar sample at the end.
+  (def test-downsample-16 ((errs (list str))) -> (list str)
+    (let* ((src (fill-u16-samples! (u8-vec-make 131072 0) 0))
+           (dst (mrow/downsample-16-to-8! (u8-vec-make 65536 173) src 1 65536)))
+      (chk (and (fx= (u8-vec-ref dst 0) 173) (check-u16-samples dst 1))
+           "downsample-16-paired-rounding-and-tail" errs))))

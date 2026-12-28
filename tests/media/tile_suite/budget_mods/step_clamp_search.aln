@@ -1,0 +1,21 @@
+;;; tests/media/tile_suite/budget_mods/step_clamp_search.aln -- Restart-marker offsets and minimum MCU-row work-budget search.
+
+(module tile_suite.budget_mods.step_clamp_search
+  (import result :as res)
+  (import jpeg_scan :as jscan)
+  (export find-rst0 find-min-row-rw)
+
+  ;; Finds the first byte offset of the first RST0 (0xFF 0xD0) marker in s[i..n), or -1 if absent.
+  (def find-rst0 ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= (fx+ i 1) n) -1)
+      ((and (fx= (byte s i) 255) (fx= (byte s (fx+ i 1)) 208)) i)
+      (t (find-rst0 s (fx+ i 1) n))))
+
+  ;; Finds the smallest work budget >= lo where decode-base-mcu-row! returns Ok.
+  (def find-min-row-rw ((ctx jscan/ScanCtx) (sos i64) (rw i64) (hi i64)) -> i64
+    (if (fx> rw hi)
+      -1
+      (let* ((rs0 (jscan/make-mcurowstate sos 0 0 0 rw (i64-vec-make 4 0) 0 0 nil))
+             (r (jscan/decode-base-mcu-row! ctx 0 rs0 t (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0))))
+        (if (res/ok-p r) rw (find-min-row-rw ctx sos (fx+ rw 1) hi))))))
