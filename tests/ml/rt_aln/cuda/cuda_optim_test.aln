@@ -802,15 +802,23 @@
 ;; and without a change of the session. Returns the verbs that did.
 (def- poison-cases ((st c/Rt) (sink c/Rt) (m any) (cs any) (seen any)) -> any !ffi
   (if (null cs) seen
-    (let* ((x (last-call m (words (car cs)) nil)) (v (car x)) (s0 (funcall st "state-get" nil)) (r (d st v (cdr x)))
+    (let* ((x (last-call m (words (car cs)) nil)) (v (car x)) (s0 (funcall st "state-get" nil)) (n (len (c/rt-effects st)))
+           (r (d st v (cdr x)))
            (ok (and (c/err-p r) (equal (c/rterr-code (c/value r)) "ERR_SESSION_POISONED") (equal (c/rterr-msg (c/value r)) "session is poisoned")
+                    (fx= (len (c/rt-effects st)) n)
                     (equal s0 (funcall st "state-get" nil)))))
       (chk sink (cat "poisoned refuses " v " " (str r)) ok)
       (poison-cases st sink m (cdr cs) (if ok (cons v seen) seen)))))
 
-;; True when each verb without arguments gives the poison error.
+;; True when each verb without arguments gives the poison error and records
+;; no driver effect for that call. PT_PREPARE is the regression that reached
+;; module load and then overflowed the stack on a poisoned session.
 (def- gated? ((st c/Rt) (vs any)) -> bool !ffi
-  (or (null vs) (and (equal (say st (car vs) nil) "ERR_SESSION_POISONED") (gated? st (cdr vs)))))
+  (or (null vs)
+      (let ((n (len (c/rt-effects st))))
+        (and (equal (say st (car vs) nil) "ERR_SESSION_POISONED")
+             (fx= (len (c/rt-effects st)) n)
+             (gated? st (cdr vs))))))
 
 ;; Poisons a session with work behind it, then tears it down.
 (def- test-poison ((st c/Rt) (sink c/Rt)) -> bool !ffi
@@ -821,6 +829,10 @@
       (chk sink "no driver call after the poison" (fx= (len (c/rt-effects st)) n))
       ;; Bad arguments do not get past the gate either, and other names do.
       (chk sink "gate before parsing" (gated? st (o/cuda-optim-verb-names)))
+      (let ((n (len (c/rt-effects st))))
+        (chk sink "poisoned PT_PREPARE returns before parsing"
+             (and (equal (say st "PT_PREPARE" nil) "ERR_SESSION_POISONED")
+                  (fx= (len (c/rt-effects st)) n))))
       (chk sink "foreign names pass" (none-run? st (foreign)))
       (chk sink "still no driver call" (fx= (len (c/rt-effects st)) n)))
     (chk sink "poisoned step" (c/err-p (o/ffi-shampoo-step st (c/value sh) 1000 1001 (map "lr" 0.1))))
