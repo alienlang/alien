@@ -1,251 +1,35 @@
-;;; Fake AAudio SDK and driver for the Android host adapter and its policy leaves.
-;;; The runner links it with the shipped adsp_aaudio_host.c and the leaf object. `parity` answers integer
-;;; vectors from stdin. `sdk` runs one scenario through the adapter's ops table and traces its SDK calls.
-;;; The adapter compiles against the header that the compiler emits for the exports below.
+;;; Native ABI caller for the AAudio host policy.
 
-(extern-c request-ok "adsp_s_aa_host_request_ok" ((ctx i64) (rate i64) (chans i64) (frames i64) (max i64)) -> i64)
-(extern-c handle-ok "adsp_s_aa_host_handle_ok" ((status i64) (handle i64)) -> i64)
-(extern-c buffer-request "adsp_s_aa_host_buffer_request" ((cap i64) (burst i64) (frames i64)) -> i64)
-(extern-c buffer-set-ok "adsp_s_aa_host_buffer_set_ok" ((size i64)) -> i64)
-(extern-c retry-shared "adsp_s_aa_host_retry_shared" ((status i64) (info i64) (actual i64) (want i64)) -> i64)
-(extern-c no-stream "adsp_s_aa_host_no_stream" ((op i64)) -> i64)
-(extern-c ops-init "adsp_aa_android_ops_init" ((ops c-ptr) (host c-ptr)) -> i32)
-(extern-c ops-destroy "adsp_aa_android_ops_destroy" ((host c-ptr)) -> void)
-(extern-c alloc "calloc" ((n u64) (size u64)) -> c-ptr)
-(extern-c release "free" ((p c-ptr)) -> void)
-(extern-c c-abort "abort" () -> void)
-(extern-c state "ab_ctx_get" () -> c-ptr)
-(extern-c state-set "ab_ctx_set" ((p c-ptr)) -> i64)
+(import bridges.leaf_abi :as abi)
+(import bridges.aaudio_host_cases :only (cases))
 
-;; The fixture is one zeroed 1024-byte block. The builder is at 0: sharing mode +0, data callback +8,
-;; error callback +16, their users +24 and +32. Each stream holds only its sharing mode.
-(def- builder-at () -> int !ffi (state))
-(def- stream-at ((sharing i64)) -> int !ffi (ffi-ptr-add (state) (fx+ 64 (fx* sharing 8))))
+(abi/leaf request-ok "adsp_s_aa_host_request_ok" ((ctx i64) (rate i64) (channels i64) (frames i64) (limit i64)) -> i64)
+(abi/leaf handle-ok "adsp_s_aa_host_handle_ok" ((status i64) (handle i64)) -> i64)
+(abi/leaf buffer-request "adsp_s_aa_host_buffer_request" ((capacity i64) (burst i64) (frames i64)) -> i64)
+(abi/leaf buffer-set-ok "adsp_s_aa_host_buffer_set_ok" ((size i64)) -> i64)
+(abi/leaf retry-shared "adsp_s_aa_host_retry_shared" ((status i64) (has-info i64) (actual i64) (requested i64)) -> i64)
+(abi/leaf no-stream "adsp_s_aa_host_no_stream" ((op i64)) -> i64)
 
-;; Only the address of the engine context matters, since the adapter must pass it on unread.
-(def- ctx-at () -> int !ffi (ffi-ptr-add (state) 128))
-(def- samples-at () -> int !ffi (ffi-ptr-add (state) 192))
-(def- name-at () -> int !ffi (ffi-ptr-add (state) 256))
-(def- ops-at () -> int !ffi (ffi-ptr-add (state) 384))
-(def- info-at () -> int !ffi (ffi-ptr-add (state) 512))
+;; Emit exactly one observed value per input. The suite owns the expected answers.
+(def- observe ((rows (list (list i64))) (limit i64)) -> i64 (!ffi !io)
+  (if (null rows) 0
+    (let* ((row (car rows)) (op (nth 0 row)) (a (nth 1 row)) (b (nth 2 row)) (c (nth 3 row)) (d (nth 4 row)))
+      (if (or (fx< op 0) (fx> op 5)) 2
+        (let ((result (case op
+                        (0 (request-ok a b c d limit))
+                        (1 (handle-ok a b))
+                        (2 (buffer-request a b c))
+                        (3 (buffer-set-ok a))
+                        (4 (retry-shared a b c d))
+                        (t (no-stream a)))))
+          (print (str result))
+          (observe (cdr rows) limit))))))
 
-;; Out-parameter cells for the host state, the stream handle and the next stream state.
-(def- cells-at () -> int !ffi (ffi-ptr-add (state) 640))
-
-;; Test whether the running scenario has this name.
-(def- is ((name str)) -> bool !ffi (equal (ffi-read-cstr (name-at) 64) name))
-
-;; Append one call name, or one name and its value, to the trace.
-(def- trace ((name str)) -> bool !io (write-stdout (cat name " ")))
-(def- value ((name str) (n i64)) -> bool !io (write-stdout (cat name "=" (str n) " ")))
-
-;; Abort like a C assertion, so that a broken adapter can't pass for a killed mutant.
-(def- check ((ok bool) (what str)) -> i64 (!ffi !io)
-  (if ok 0 (progn (print-err (cat "fake AAudio: bad " what)) (c-abort) 1)))
-(def- check-builder ((b int)) -> i64 (!ffi !io) (check (= b (builder-at)) "builder"))
-(def- check-stream ((s int)) -> i64 (!ffi !io)
-  (check (or (= s (stream-at 0)) (= s (stream-at 1))) "stream"))
-
-;; Hand out the one builder, or none.
-(def sdk-create ((out int)) -> i64 (!ffi !io)
-  (trace "create")
-  (ffi-write-ptr out 0 (if (is "null-builder") (ffi-null-ptr) (builder-at)))
-  0)
-
-;; Trace one integer builder setting.
-(def- setting ((b int) (name str) (n i64)) -> i64 (!ffi !io)
-  (check-builder b) (value name n) 0)
-(def set-direction ((b int) (n i64)) -> i64 (!ffi !io) (setting b "dir" n))
-(def set-format ((b int) (n i64)) -> i64 (!ffi !io) (setting b "format" n))
-(def set-channels ((b int) (n i64)) -> i64 (!ffi !io) (setting b "channels" n))
-(def set-rate ((b int) (n i64)) -> i64 (!ffi !io) (setting b "rate" n))
-(def set-perf ((b int) (n i64)) -> i64 (!ffi !io) (setting b "perf" n))
-(def set-capacity ((b int) (n i64)) -> i64 (!ffi !io) (setting b "cap" n))
-
-;; Keep the sharing mode, which picks the stream that open returns.
-(def set-sharing ((b int) (n i64)) -> i64 (!ffi !io)
-  (check (or (fx= n 0) (fx= n 1)) "sharing mode")
-  (setting b "sharing" n)
-  (ffi-write-i32 b 0 n)
-  0)
-
-;; Keep a callback and its user, and trace whether both are what the adapter should register.
-(def- set-callback ((b int) (name str) (off i64) (cb int) (user int)) -> i64 (!ffi !io)
-  (setting b name (if (and (not (= cb 0)) (= user (ctx-at))) 1 0))
-  (ffi-write-ptr b off cb)
-  (ffi-write-ptr b (fx+ off 16) user)
-  0)
-(def set-data-cb ((b int) (cb int) (user int)) -> i64 (!ffi !io) (set-callback b "data" 8 cb user))
-(def set-error-cb ((b int) (cb int) (user int)) -> i64 (!ffi !io) (set-callback b "error" 16 cb user))
-
-;; Open the stream for the chosen sharing mode, or fail as the scenario asks. -889 is "unavailable".
-(def sdk-open ((b int) (out int)) -> i64 (!ffi !io)
-  (check-builder b)
-  (trace "open")
-  (let ((sharing (ffi-read-i32 b 0)))
-    (if (and (is "open-retry") (fx= sharing 0))
-      -889
-      (progn
-        (if (not (is "null-stream")) (ffi-write-ptr out 0 (stream-at sharing)))
-        (if (is "error-with-stream") -889 0)))))
-
-;; Release the builder.
-(def sdk-delete ((b int)) -> i64 (!ffi !io) (check-builder b) (trace "delete") 0)
-
-;; Trace one stream query and return its answer.
-(def- answer ((s int) (name str) (n i64)) -> i64 (!ffi !io)
-  (check-stream s) (trace name) n)
-(def get-burst ((s int)) -> i64 (!ffi !io) (answer s "burst" 48))
-(def get-capacity ((s int)) -> i64 (!ffi !io) (answer s "capacity" (if (is "bad-capacity") 257 192)))
-(def get-size ((s int)) -> i64 (!ffi !io) (answer s "get-buffer" 72))
-(def get-format ((s int)) -> i64 (!ffi !io) (answer s "fmt" 2))
-(def get-rate ((s int)) -> i64 (!ffi !io)
-  (answer s "sample" (if (and (= s (stream-at 0)) (not (is "exclusive"))) 44100 48000)))
-(def get-channels ((s int)) -> i64 (!ffi !io) (answer s "channels" 2))
-(def get-perf ((s int)) -> i64 (!ffi !io) (answer s "perf" 12))
-(def get-sharing ((s int)) -> i64 (!ffi !io) (answer s "sharing" (ffi-read-i32 s 0)))
-(def get-xruns ((s int)) -> i64 (!ffi !io) (answer s "xruns" 7))
-(def get-state ((s int)) -> i64 (!ffi !io) (answer s "state" 10))
-
-;; Accept the requested buffer size as 80 frames, or report zero so that the adapter must query it.
-(def set-size ((s int) (n i64)) -> i64 (!ffi !io)
-  (check-stream s) (value "set" n)
-  (if (is "open-retry") 0 80))
-
-;; Close a stream. A failed close times out.
-(def sdk-close ((s int)) -> i64 (!ffi !io)
-  (check-stream s) (value "close" (ffi-read-i32 s 0))
-  (if (is "close-failure") -885 0))
-
-;; Start a stream by firing both callbacks that the adapter registered, on the caller's thread.
-(def sdk-start ((s int)) -> i64 (!ffi !io)
-  (check-stream s) (trace "start")
-  (let* ((b (builder-at)) (data (ffi-read-ptr b 8)) (err (ffi-read-ptr b 16)))
-    (check (and (not (= data 0)) (not (= err 0))) "callbacks")
-    (value "data-result" (call-c-fn (c-fn (c-ptr c-ptr c-ptr i32) -> i32) data s (ffi-read-ptr b 24) (samples-at) 3))
-    (call-c-fn (c-fn (c-ptr c-ptr i32) -> void) err s (ffi-read-ptr b 32) -899)
-    0))
-
-;; Stop a stream.
-(def sdk-stop ((s int)) -> i64 (!ffi !io) (answer s "stop" 0))
-
-;; Report the stopped state and a timeout, so that the two results are told apart.
-(def sdk-wait ((s int) (in i64) (out int) (ns i64)) -> i64 (!ffi !io)
-  (check-stream s) (value "wait" in) (value "timeout" ns)
-  (ffi-write-i32 out 0 10)
-  -885)
-
-;; Stand in for the audio engine behind the adapter's callbacks. A data result of 1 is "stop".
-(def engine-data ((ctx int) (audio int) (frames i64)) -> i64 (!ffi !io)
-  (check (and (= ctx (ctx-at)) (= audio (samples-at))) "data callback arguments")
-  (value "data-frames" frames)
-  1)
-(def engine-error ((ctx int) (code i64)) -> i64 (!ffi !io)
-  (check (= ctx (ctx-at)) "error callback context")
-  (value "error-code" code)
-  0)
-
-(export-c "AAudio_createStreamBuilder" sdk-create ((out_builder c-ptr)) -> i32)
-(export-c "AAudioStreamBuilder_setDirection" set-direction ((builder c-ptr) (n i32)) -> void)
-(export-c "AAudioStreamBuilder_setFormat" set-format ((builder c-ptr) (n i32)) -> void)
-(export-c "AAudioStreamBuilder_setChannelCount" set-channels ((builder c-ptr) (n i32)) -> void)
-(export-c "AAudioStreamBuilder_setSampleRate" set-rate ((builder c-ptr) (n i32)) -> void)
-(export-c "AAudioStreamBuilder_setPerformanceMode" set-perf ((builder c-ptr) (n i32)) -> void)
-(export-c "AAudioStreamBuilder_setSharingMode" set-sharing ((builder c-ptr) (n i32)) -> void)
-(export-c "AAudioStreamBuilder_setBufferCapacityInFrames" set-capacity ((builder c-ptr) (n i32)) -> void)
-(export-c "AAudioStreamBuilder_setDataCallback" set-data-cb ((builder c-ptr) (data_cb c-ptr) (user c-ptr)) -> void)
-(export-c "AAudioStreamBuilder_setErrorCallback" set-error-cb ((builder c-ptr) (error_cb c-ptr) (user c-ptr)) -> void)
-(export-c "AAudioStreamBuilder_openStream" sdk-open ((builder c-ptr) (out_stream c-ptr)) -> i32)
-(export-c "AAudioStreamBuilder_delete" sdk-delete ((builder c-ptr)) -> i32)
-(export-c "AAudioStream_getFramesPerBurst" get-burst ((stream c-ptr)) -> i32)
-(export-c "AAudioStream_getBufferCapacityInFrames" get-capacity ((stream c-ptr)) -> i32)
-(export-c "AAudioStream_getBufferSizeInFrames" get-size ((stream c-ptr)) -> i32)
-(export-c "AAudioStream_getFormat" get-format ((stream c-ptr)) -> i32)
-(export-c "AAudioStream_getSampleRate" get-rate ((stream c-ptr)) -> i32)
-(export-c "AAudioStream_getChannelCount" get-channels ((stream c-ptr)) -> i32)
-(export-c "AAudioStream_getPerformanceMode" get-perf ((stream c-ptr)) -> i32)
-(export-c "AAudioStream_getSharingMode" get-sharing ((stream c-ptr)) -> i32)
-(export-c "AAudioStream_getXRunCount" get-xruns ((stream c-ptr)) -> i32)
-(export-c "AAudioStream_getState" get-state ((stream c-ptr)) -> i32)
-(export-c "AAudioStream_setBufferSizeInFrames" set-size ((stream c-ptr) (n i32)) -> i32)
-(export-c "AAudioStream_requestStart" sdk-start ((stream c-ptr)) -> i32)
-(export-c "AAudioStream_requestStop" sdk-stop ((stream c-ptr)) -> i32)
-(export-c "AAudioStream_close" sdk-close ((stream c-ptr)) -> i32)
-(export-c "AAudioStream_waitForStateChange" sdk-wait ((stream c-ptr) (in i32) (out_state c-ptr) (ns i64)) -> i32)
-(export-c "adsp_aa_data_callback" engine-data ((ctx c-ptr) (audio_data c-ptr) (frames i32)) -> i32)
-(export-c "adsp_aa_error_callback" engine-error ((ctx c-ptr) (code i32)) -> void)
-
-;; Call one policy leaf with an operation number and its arguments. `max-chans` is ADSP_AA_MAX_CHANS.
-(def- leaf ((row (list i64)) (max-chans i64)) -> i64 !ffi
-  (let ((op (nth 0 row)) (a (nth 1 row)) (b (nth 2 row)) (c (nth 3 row)) (d (nth 4 row)))
-    (cond ((fx= op 0) (request-ok a b c d max-chans))
-          ((fx= op 1) (handle-ok a b))
-          ((fx= op 2) (buffer-request a b c))
-          ((fx= op 3) (buffer-set-ok a))
-          ((fx= op 4) (retry-shared a b c d))
-          ((fx= op 5) (no-stream a))
-          (t (error (cat "unknown operation " (str op)))))))
-
-;; Answer every five-integer line of stdin with the leaf's result.
-(def- parity ((max-chans i64)) -> i64 (!ffi !io)
-  (let ((line (read-line)))
-    (if (null line) 0
-      (progn (print (leaf (parse-lisp line) max-chans)) (parity max-chans)))))
-
-;; Call an op that takes only the user pointer and a stream.
-(def- op1 ((slots (list i64)) (i i64) (stream int)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (ffi-read-ptr (ops-at) (nth i slots))
-             (ffi-read-ptr (ops-at) (nth 0 slots)) stream))
-
-;; Run every op after open on a live or null stream and print all results. `slots` follows the C
-;; struct: user, open, start, state, stop, wait, close, xruns.
-(def- lifecycle ((slots (list i64)) (stream int)) -> i64 (!ffi !io)
-  (let* ((next (ffi-ptr-add (cells-at) 16)) (_ (ffi-write-i32 next 0 -1))
-         (start (op1 slots 2 stream)) (st (op1 slots 3 stream)) (stop (op1 slots 4 stream))
-         (wait (call-c-fn (c-fn (c-ptr c-ptr i32 c-ptr i64) -> i32) (ffi-read-ptr (ops-at) (nth 5 slots))
-                          (ffi-read-ptr (ops-at) (nth 0 slots)) stream st next 123))
-         (xruns (op1 slots 7 stream)) (close (op1 slots 6 stream)))
-    (print (cat "=> " (str start) " " (str st) " " (str stop) " " (str wait) " "
-                (str (ffi-read-i32 next 0)) " " (str xruns) " " (str close)))
-    0))
-
-;; Name the stream handle: exclusive, shared, untouched or anything else.
-(def- handle-name ((stream int)) -> str !ffi
-  (cond ((= stream (stream-at 0)) "E") ((= stream (stream-at 1)) "S") ((= stream (ctx-at)) "U") (t "?")))
-
-;; Join the negotiated info fields at the given offsets with commas.
-(def- info-text ((offs (list i64)) (sep str)) -> str !ffi
-  (if (null offs) "" (cat sep (str (ffi-read-i32 (info-at) (car offs))) (info-text (cdr offs) ","))))
-
-;; Open a stream through the adapter, print the outcome and run the lifecycle where the scenario has one.
-(def- open-case ((slots (list i64)) (fields (list i64))) -> i64 (!ffi !io)
-  (let* ((cell (ffi-ptr-add (cells-at) 8))
-         (rc (call-c-fn (c-fn (c-ptr c-ptr u32 u32 u32 c-ptr c-ptr) -> i32) (ffi-read-ptr (ops-at) (nth 1 slots))
-                        (ffi-read-ptr (ops-at) (nth 0 slots)) (ctx-at) (if (is "bad-request") 0 48000) 2 256
-                        (if (is "no-info") (ffi-null-ptr) (info-at)) cell))
-         (stream (ffi-read-ptr cell 0)))
-    (print (cat "=> " (str rc) " " (handle-name stream) ":" (info-text fields "")))
-    (if (and (is "exclusive") (fx= rc 0)) (lifecycle slots stream) 0)))
-
-;; Set up the fixture, take the adapter's ops table and run one scenario.
-(def- sdk ((name str) (slots (list i64)) (fields (list i64))) -> i64 (!ffi !io)
-  (state-set (alloc 1 1024))
-  (check (not (= (state) 0)) "fixture allocation")
-  (ffi-write-bytes (name-at) 63 name)
-  (ffi-write-i32 (stream-at 1) 0 1)
-  (ffi-write-ptr (cells-at) 0 (ctx-at))
-  (ffi-write-ptr (cells-at) 8 (ctx-at))
-  (if (or (not (fx= (ops-init (ops-at) (cells-at)) 0)) (not (= (ffi-read-ptr (cells-at) 0) 0)))
-    2
-    (let ((rc (if (is "null-lifecycle") (lifecycle slots (ffi-null-ptr)) (open-case slots fields))))
-      (ops-destroy (ffi-read-ptr (cells-at) 0))
-      (release (state))
-      rc)))
-
-;; Take `parity` and the header's channel ceiling, or `sdk`, a scenario and the struct offsets.
+;; Read the channel cap from the actual adapter header via the suite.
 (def main () -> i64 (!ffi !io)
-  (let ((args (cdr (sys-argv))))
-    (cond ((and (fx= (len args) 2) (equal (car args) "parity")) (parity (car (parse-lisp (nth 1 args)))))
-          ((and (fx= (len args) 4) (equal (car args) "sdk"))
-           (sdk (nth 1 args) (parse-lisp (nth 2 args)) (parse-lisp (nth 3 args))))
-          (t (print-err "usage: parity <max channels> | sdk <scenario> <ops offsets> <info offsets>") 2))))
+  (if (abi/negative-request?) (abi/check-negative)
+  (let ((args (sys-argv)))
+    (if (fx= (len args) 2)
+      (let* ((forms (parse-lisp (nth 1 args))) (limit (car forms)))
+        (if (and (null (cdr forms)) (fixnump limit) (fx> limit 0)) (observe (cases) limit) 2))
+      2))))

@@ -1,0 +1,136 @@
+;;; Check the linked Linux periodic leaf against cumulative offsets and a full unsigned sort.
+(import binfmt_wire :as w)
+
+(import bridges.leaf_abi :as abi)
+(extern-c c-alloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(abi/leaf c-offset "adsp_s_sh_period_off" ((rate i64) (frames i64) (override i64) (index i64) (out c-ptr)) -> i64)
+(abi/leaf c-base "adsp_s_sh_periodic_base_ns" ((rate i64) (frames i64) (periods i64) (override i64) (now i64) (out c-ptr)) -> i64)
+(abi/leaf c-step "adsp_s_sh_periodic_step" ((sched c-ptr)) -> u64)
+(abi/leaf c-stats "adsp_s_sh_periodic_stats" ((samples c-ptr) (size i64) (n i64) (execs c-ptr) (sum c-ptr) (scratch c-ptr)) -> i64)
+
+(defmacro u64-max () 18446744073709551615)
+(defmacro schedule-steps () 551)
+(defmacro sample-bytes () 48)
+
+;; Compare one incremental release and deadline to separately computed cumulative offsets.
+(def- steps ((rate i64) (frames i64) (over i64) (base int) (sched int) (offset int) (i i64)) -> i64 !ffi
+  (cond
+    ((= i (schedule-steps)) 0)
+    ((not (= (c-offset rate frames over i offset) 0)) 20)
+    (t (let ((rel (ffi-read-u64 offset 0)))
+         (if (not (= (c-offset rate frames over (+ i 1) offset) 0)) 21
+           (let ((want-deadline (+ base (ffi-read-u64 offset 0)))
+                 (got-release (ffi-read-u64 sched 0))
+                 (got-deadline (c-step sched)))
+             (if (and (= got-release (+ base rel)) (= got-deadline want-deadline))
+               (steps rate frames over base sched offset (+ i 1))
+               22)))))))
+
+;; Check all eight rate, frame and override combinations at the same starting clock.
+(def- schedules ((rows (list (vec i64))) (sched int) (offset int) (i i64)) -> i64 !ffi
+  (if (null rows) 0
+    (let* ((row (car rows)) (rate (at row 0)) (frames (at row 1)) (over (at row 2)))
+      (ffi-memset sched 0 40)
+      (if (not (= (c-base rate frames (schedule-steps) over 123456789 sched) 0)) (+ 10 i)
+        (let ((rc (steps rate frames over (ffi-read-u64 sched 0) sched offset 0)))
+          (if (= rc 0) (schedules (cdr rows) sched offset (+ i 1)) rc))))))
+
+;; Encode sample timestamps, preserving full-width execution durations and the jitter fallback.
+(def- samples-for ((vals (list int)) (samples int) (i i64) (peak i64) (cpu-total i64)) -> (vec i64) !ffi
+  (if (null vals) (vec peak cpu-total)
+    (let* ((duration (car vals))
+           (jitter (mod (* i 13) 97))
+           (cpu (* (+ i 1) 7))
+           (fits (<= duration (- (u64-max) (+ 1000 jitter))))
+           (start (if fits (+ 1000 jitter) 0))
+           (p (* i (sample-bytes))))
+      (ffi-write-u64 samples p (if fits 1000 0))
+      (ffi-write-u64 samples (+ p 8) start)
+      (ffi-write-u64 samples (+ p 16) (+ start duration))
+      (ffi-write-u64 samples (+ p 32) cpu)
+      (samples-for (cdr vals) samples (+ i 1) (if (and fits (> jitter peak)) jitter peak) (+ cpu-total cpu)))))
+
+;; Return an indexed value from the nonempty, sorted reference list.
+(def- rank ((xs (list int)) (i i64)) -> int
+  (if (= i 0) (car xs) (rank (cdr xs) (- i 1))))
+
+;; Compare the six summary words from the leaf with the full-sort reference.
+(def- summary-eq ((sum int) (want (list int)) (i i64)) -> bool !ffi
+  (or (null want)
+      (and (= (ffi-read-u64 sum (* i 8)) (car want)) (summary-eq sum (cdr want) (+ i 1)))))
+
+;; Reduce one sample set in the production object and independently compute its ranks.
+(def- stats-case ((vals (list int)) (buffers (vec int))) -> bool !ffi
+  (let* ((samples (at buffers 0)) (sum (at buffers 2)) (n (len vals))
+         (totals (samples-for vals samples 0 0 0)))
+    (ffi-memset sum 165 48)
+    (and (= (c-stats samples (* n (sample-bytes)) n (at buffers 1) sum (at buffers 3)) 0)
+         (if (= n 0) (summary-eq sum (list 0 0 0 0 0 0) 0)
+           (let* ((sorted (w/sort-list vals (lambda ((a int) (b int)) -> bool (<= a b))))
+                  (p99 (fx/ (* n 99) 100)))
+             (summary-eq sum
+               (list (car sorted) (rank sorted (fxshr n 1)) (rank sorted p99)
+                     (rank sorted (- n 1)) (at totals 0) (at totals 1)) 0))))))
+
+;; Use the same wrapping 64-bit LCG and carry the final seed into the next case.
+(def- random-durations ((n i64) (seed int) (acc (list int))) -> (pair int (list int))
+  (if (= n 0) (cons seed (reverse acc))
+    (let ((next (mod (+ (* seed 6364136223846793005) 1442695040888963407) 18446744073709551616)))
+      (random-durations (- n 1) next (cons next acc)))))
+
+;; Feed a descending set of distinct execution times to the BFPRT leaf.
+(def- descending ((n i64) (acc (list int))) -> (list int)
+  (if (= n 0) acc (descending (- n 1) (cons (* n 17) acc))))
+
+;; Preserve the random and descending cases at each boundary and stress size.
+(def- stats-sizes ((sizes (list i64)) (seed int) (buffers (vec int)) (i i64)) -> i64 !ffi
+  (if (null sizes) 0
+    (let* ((n (car sizes)) (generated (random-durations n seed nil)))
+      (cond
+        ((not (stats-case (cdr generated) buffers)) (+ 30 i))
+        ((not (stats-case (reverse (descending n nil)) buffers)) (+ 50 i))
+        (t (stats-sizes (cdr sizes) (car generated) buffers (+ i 1)))))))
+
+;; Cover large repeated partitions, with and without extreme outliers.
+(def- duplicates ((i i64) (extremes bool) (acc (list int))) -> (list int)
+  (if (= i 500) (reverse acc)
+    (let ((value (if extremes
+                   (case i (0 0) (499 (u64-max)) (250 9223372036854775808) (251 9223372036854775807) (else 42))
+                   42)))
+      (duplicates (+ i 1) extremes (cons value acc)))))
+
+;; Run all 33 reductions using the same caller-owned buffers.
+(def- stats () -> i64 !ffi
+  (let* ((samples (c-alloc 4096 (sample-bytes))) (execs (c-alloc 4096 8))
+         (sum (c-alloc 8 8)) (scratch (c-alloc 48 8))
+         (buffers (vec samples execs sum scratch))
+         (rc (if (or (= samples 0) (= execs 0) (= sum 0) (= scratch 0)) 1
+               (let ((sized (stats-sizes (list 0 1 2 3 4 5 15 16 17 99 100 101 257 1000 4096)
+                                        11400714819323198485 buffers 0)))
+                 (cond
+                   ((not (= sized 0)) sized)
+                   ((not (stats-case (duplicates 0 nil nil) buffers)) 70)
+                   ((not (stats-case (duplicates 0 t nil) buffers)) 71)
+                   ((not (stats-case (list (u64-max) 0 9223372036854775808 9223372036854775807 1 (- (u64-max) 1)) buffers)) 72)
+                   (t 0))))))
+    (c-free samples)
+    (c-free execs)
+    (c-free sum)
+    (c-free scratch)
+    rc))
+
+;; Run the schedule and statistics oracles against the exact object used by the Linux harness.
+(def main () -> i64 (!ffi !io)
+  (if (abi/negative-request?) (abi/check-negative)
+  (let* ((sched (c-alloc 5 8)) (offset (c-alloc 1 8))
+         (rc (if (or (= sched 0) (= offset 0)) 1
+               (schedules (list (vec 48000 128 0) (vec 44100 128 0) (vec 44100 64 0)
+                                (vec 44099 37 0) (vec 96000 480 0) (vec 16000 960 0)
+                                (vec 48000 1 0) (vec 48000 128 2500000)) sched offset 0))))
+    (c-free sched)
+    (c-free offset)
+    (let ((result (if (= rc 0) (stats) rc)))
+      (if (= result 0)
+        (print "[OK] periodic_oracle: 4408 O(1) schedule steps + 33 BFPRT O(n) stats oracle checks passed"))
+      result))))

@@ -1,0 +1,253 @@
+;;; Exercise the actual Android AAudio host adapter against an Alien SDK fixture.
+;;; All SDK and engine callbacks use the public C ABI. The adapter is built unchanged.
+
+(import bridges.leaf_abi :as abi)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-abort "abort" () -> void)
+(abi/leaf c-ops-init "adsp_aa_android_ops_init" ((ops c-ptr) (host c-ptr)) -> i32)
+(abi/leaf c-ops-destroy "adsp_aa_android_ops_destroy" ((host c-ptr)) -> void)
+
+(struct Fixture (scenario str) (builder int) (exclusive int) (shared int) (context int) (samples int))
+
+;; Each process runs one scenario. The SDK callbacks share its opaque handles.
+(def- fixture () -> Fixture !ffi (ffi-state-get))
+
+;; Preserve the C fixture's fail-stop assertions on unexpected pointers.
+(def- require ((ok bool)) -> i64 !ffi
+  (if ok 0 (progn (c-abort) 1)))
+
+;; Print an SDK trace token using the existing space-delimited format.
+(def- trace ((name str)) -> i64 !io
+  (write-stdout (cat name " "))
+  0)
+
+;; Print an SDK trace token with its integer argument or result.
+(def- trace-value ((name str) (n i64)) -> i64 !io
+  (trace (cat name "=" (str n))))
+
+;; Select a configured SDK behavior from the current scenario.
+(def- scenario-p ((name str)) -> bool !ffi
+  (equal (fixture-scenario (fixture)) name))
+
+;; Require the expected builder before reading or mutating its storage.
+(def- check-builder ((b int)) -> i64 !ffi
+  (require (= b (fixture-builder (fixture)))))
+
+;; Require one of the two fake stream handles and recover its sharing mode.
+(def- stream-sharing ((stream int)) -> i64 !ffi
+  (let ((f (fixture)))
+    (if (= stream (fixture-exclusive f)) 0
+      (progn (require (= stream (fixture-shared f))) 1))))
+
+;; Allow a successful builder call to return no handle in the null-builder case.
+(def- create-builder ((out int)) -> i64 (!io !ffi)
+  (trace "create")
+  (ffi-write-ptr out 0 (if (scenario-p "null-builder") (ffi-null-ptr) (fixture-builder (fixture))))
+  0)
+
+;; Every ordinary builder setter validates the handle and records its argument.
+(def- set-builder ((b int) (v i64) (name str)) -> i64 (!io !ffi)
+  (check-builder b)
+  (trace-value name v))
+
+;; Instantiate the setters with distinct public SDK export names.
+(defmacro define-setter (fn c-name label)
+  `(progn
+     (def- ,fn ((b int) (v i64)) -> i64 (!io !ffi)
+       (set-builder b v ,label))
+     (export-c ,c-name ,fn ((b c-ptr) (v i32)) -> void)))
+
+(define-setter set-direction "AAudioStreamBuilder_setDirection" "dir")
+(define-setter set-format "AAudioStreamBuilder_setFormat" "format")
+(define-setter set-channels "AAudioStreamBuilder_setChannelCount" "channels")
+(define-setter set-rate "AAudioStreamBuilder_setSampleRate" "rate")
+(define-setter set-performance "AAudioStreamBuilder_setPerformanceMode" "perf")
+(define-setter set-capacity "AAudioStreamBuilder_setBufferCapacityInFrames" "cap")
+
+;; Store the selected mode so open-stream can return the corresponding stable handle.
+(def- set-sharing ((b int) (mode i64)) -> i64 (!io !ffi)
+  (check-builder b)
+  (require (or (fx= mode 0) (fx= mode 1)))
+  (trace-value "sharing" mode)
+  (ffi-write-i32 b 0 mode)
+  0)
+
+;; Record callback registration and keep the exact callback/user pair for start-stream.
+(def- set-callback ((b int) (cb int) (user int) (off i64) (label str)) -> i64 (!io !ffi)
+  (check-builder b)
+  (trace-value label (if (and (not (= cb 0)) (= user (fixture-context (fixture)))) 1 0))
+  (ffi-write-ptr b off cb)
+  (ffi-write-ptr b (fx+ off 8) user)
+  0)
+
+;; Save the SDK data callback independently of the error callback.
+(def- set-data-callback ((b int) (cb int) (user int)) -> i64 (!io !ffi)
+  (set-callback b cb user 8 "data"))
+
+;; Save the SDK error callback independently of the data callback.
+(def- set-error-callback ((b int) (cb int) (user int)) -> i64 (!io !ffi)
+  (set-callback b cb user 24 "error"))
+
+;; Return the requested stream or the configured SDK failure, optionally leaving a handle.
+(def- open-stream ((b int) (out int)) -> i64 (!io !ffi)
+  (check-builder b)
+  (trace "open")
+  (let ((mode (ffi-read-i32 b 0)) (f (fixture)))
+    (cond
+      ((and (scenario-p "open-retry") (fx= mode 0)) -889)
+      (t
+       (if (not (scenario-p "null-stream"))
+         (ffi-write-ptr out 0 (if (fx= mode 0) (fixture-exclusive f) (fixture-shared f))) nil)
+       (if (scenario-p "error-with-stream") -889 0)))))
+
+;; The fixture's builder is static within each scenario and remains reusable.
+(def- delete-builder ((b int)) -> i64 (!io !ffi)
+  (check-builder b)
+  (trace "delete"))
+
+;; Instantiate SDK getters that validate the stream then emit and return independent fixture values.
+(defmacro define-getter (fn c-name label result)
+  `(progn
+     (def- ,fn ((stream int)) -> i64 (!io !ffi)
+       (let ((sharing (stream-sharing stream)))
+         (trace ,label)
+         ,result))
+     (export-c ,c-name ,fn ((stream c-ptr)) -> i32 :on-error -10000)))
+
+(define-getter get-burst "AAudioStream_getFramesPerBurst" "burst" 48)
+(define-getter get-capacity "AAudioStream_getBufferCapacityInFrames" "capacity" (if (scenario-p "bad-capacity") 257 192))
+(define-getter get-buffer "AAudioStream_getBufferSizeInFrames" "get-buffer" 72)
+(define-getter get-format "AAudioStream_getFormat" "fmt" 2)
+(define-getter get-rate "AAudioStream_getSampleRate" "sample" (if (and (fx= sharing 0) (not (scenario-p "exclusive"))) 44100 48000))
+(define-getter get-channels "AAudioStream_getChannelCount" "channels" 2)
+(define-getter get-performance "AAudioStream_getPerformanceMode" "perf" 12)
+(define-getter get-sharing "AAudioStream_getSharingMode" "sharing" sharing)
+(define-getter get-xruns "AAudioStream_getXRunCount" "xruns" 7)
+(define-getter get-state "AAudioStream_getState" "state" 10)
+
+;; Exercise the fallback getter when the buffer size call returns zero.
+(def- set-buffer ((stream int) (n i64)) -> i64 (!io !ffi)
+  (stream-sharing stream)
+  (trace-value "set" n)
+  (if (scenario-p "open-retry") 0 80))
+
+;; An exclusive-close error must prevent a subsequent shared open.
+(def- close-stream ((stream int)) -> i64 (!io !ffi)
+  (trace-value "close" (stream-sharing stream))
+  (if (scenario-p "close-failure") -885 0))
+
+;; Invoke the registered callbacks through their actual SDK C signatures.
+(def- start-stream ((stream int)) -> i64 (!io !ffi)
+  (stream-sharing stream)
+  (trace "start")
+  (let* ((f (fixture)) (b (fixture-builder f))
+         (data (ffi-read-ptr b 8)) (error-cb (ffi-read-ptr b 24)))
+    (require (and (not (= data 0)) (not (= error-cb 0))))
+    (trace-value "data-result"
+      (abi/call (c-fn (c-ptr c-ptr c-ptr i32) -> i32) data stream (ffi-read-ptr b 16) (fixture-samples f) 3))
+    (abi/call (c-fn (c-ptr c-ptr i32) -> void) error-cb stream (ffi-read-ptr b 32) -899)
+    0))
+
+;; Record a successful stop request.
+(def- stop-stream ((stream int)) -> i64 (!io !ffi)
+  (stream-sharing stream)
+  (trace "stop"))
+
+;; Publish the stopped state even when the wait returns the SDK timeout code.
+(def- wait-stream ((stream int) (state i64) (out int) (ns i64)) -> i64 (!io !ffi)
+  (stream-sharing stream)
+  (trace-value "wait" state)
+  (trace-value "timeout" ns)
+  (ffi-write-i32 out 0 10)
+  -885)
+
+;; Check the context and buffer that the adapter forwards to the engine data callback.
+(def- data-callback ((ctx int) (audio int) (frames i64)) -> i64 (!io !ffi)
+  (let ((f (fixture)))
+    (require (and (= ctx (fixture-context f)) (= audio (fixture-samples f))))
+    (trace-value "data-frames" frames)
+    1))
+
+;; Check the context that the adapter forwards to the engine error callback.
+(def- error-callback ((ctx int) (code i64)) -> i64 (!io !ffi)
+  (require (= ctx (fixture-context (fixture))))
+  (trace-value "error-code" code))
+
+(export-c "AAudio_createStreamBuilder" create-builder ((out c-ptr)) -> i32 :on-error -10000)
+(export-c "AAudioStreamBuilder_setSharingMode" set-sharing ((b c-ptr) (mode i32)) -> void)
+(export-c "AAudioStreamBuilder_setDataCallback" set-data-callback ((b c-ptr) (cb c-ptr) (u c-ptr)) -> void)
+(export-c "AAudioStreamBuilder_setErrorCallback" set-error-callback ((b c-ptr) (cb c-ptr) (u c-ptr)) -> void)
+(export-c "AAudioStreamBuilder_openStream" open-stream ((b c-ptr) (out c-ptr)) -> i32 :on-error -10000)
+(export-c "AAudioStreamBuilder_delete" delete-builder ((b c-ptr)) -> i32 :on-error -10000)
+(export-c "AAudioStream_setBufferSizeInFrames" set-buffer ((stream c-ptr) (n i32)) -> i32 :on-error -10000)
+(export-c "AAudioStream_close" close-stream ((stream c-ptr)) -> i32 :on-error -10000)
+(export-c "AAudioStream_requestStart" start-stream ((stream c-ptr)) -> i32 :on-error -10000)
+(export-c "AAudioStream_requestStop" stop-stream ((stream c-ptr)) -> i32 :on-error -10000)
+(export-c "AAudioStream_waitForStateChange" wait-stream ((stream c-ptr) (state i32) (out c-ptr) (ns i64)) -> i32 :on-error -10000)
+(export-c "adsp_aa_data_callback" data-callback ((ctx c-ptr) (audio c-ptr) (frames i32)) -> i32 :on-error -10000)
+(export-c "adsp_aa_error_callback" error-callback ((ctx c-ptr) (code i32)) -> void)
+
+;; Call a two-argument operation in the LP64 adsp_aa_platform_ops table.
+(def- stream-op ((ops int) (off i64) (stream int)) -> i64 !ffi
+  (abi/call (c-fn (c-ptr c-ptr) -> i32) (ffi-read-ptr ops off) (ffi-read-ptr ops 0) stream))
+
+;; Call the real adapter's live or null lifecycle operations in their original order.
+(def- lifecycle ((ops int) (stream int) (next int)) -> i64 (!io !ffi)
+  (ffi-write-i32 next 0 -1)
+  (let* ((start (stream-op ops 16 stream))
+         (state (stream-op ops 24 stream))
+         (stop (stream-op ops 32 stream))
+         (wait (abi/call (c-fn (c-ptr c-ptr i32 c-ptr i64) -> i32)
+                 (ffi-read-ptr ops 40) (ffi-read-ptr ops 0) stream state next 123))
+         (xruns (stream-op ops 56 stream))
+         (close (stream-op ops 48 stream)))
+    (print (cat "=> " (str start) " " (str state) " " (str stop) " " (str wait) " "
+                (str (ffi-read-i32 next 0)) " " (str xruns) " " (str close)))
+    0))
+
+;; Serialize all nine consecutive i32 fields from adsp_aa_stream_info.
+(def- info-text ((info int) (off i64) (acc str)) -> str !ffi
+  (if (fx= off 36) acc
+    (info-text info (fx+ off 4) (cat acc (if (fx= off 0) "" ",") (str (ffi-read-i32 info off))))))
+
+;; Call the adapter open operation and report status, exact handle identity and negotiated fields.
+(def- run-open ((f Fixture) (ops int) (info int) (out int) (next int)) -> i64 (!io !ffi)
+  (let ((ctx (fixture-context f)))
+    (ffi-write-ptr out 0 ctx)
+    (let* ((rc (abi/call (c-fn (c-ptr c-ptr u32 u32 u32 c-ptr c-ptr) -> i32)
+                 (ffi-read-ptr ops 8) (ffi-read-ptr ops 0) ctx
+                 (if (scenario-p "bad-request") 0 48000) 2 256
+                 (if (scenario-p "no-info") (ffi-null-ptr) info) out))
+           (stream (ffi-read-ptr out 0))
+           (handle (cond ((= stream (fixture-exclusive f)) "E") ((= stream (fixture-shared f)) "S")
+                         ((= stream ctx) "U") (t "?"))))
+      (print (cat "=> " (str rc) " " handle ":" (info-text info 0 "")))
+      (if (and (scenario-p "exclusive") (fx= rc 0)) (lifecycle ops stream next) 0))))
+
+;; Initialize the production ops and require its host-state output to be cleared.
+(def- run-scenario ((f Fixture) (arena int)) -> i64 (!io !ffi)
+  (let* ((host (ffi-ptr-add arena 64)) (out (ffi-ptr-add arena 72))
+         (info (ffi-ptr-add arena 80)) (next (ffi-ptr-add arena 116)))
+    (ffi-write-ptr host 0 (fixture-context f))
+    (cond
+      ((or (not (fx= (c-ops-init arena host) 0)) (not (= (ffi-read-ptr host 0) 0))) 2)
+      ((scenario-p "null-lifecycle") (lifecycle arena (ffi-null-ptr) next))
+      (t (let ((rc (run-open f arena info out next)))
+           (c-ops-destroy (ffi-read-ptr host 0))
+           rc)))))
+
+;; Pack non-overlapping native objects, plus opaque distinct identities for the mock handles.
+(def main () -> i64 (!io !ffi)
+  (if (abi/negative-request?) (abi/check-negative)
+  (let ((av (sys-argv)))
+    (if (not (fx= (len av) 2)) 2
+      (let ((arena (c-calloc 1 256)))
+        (if (= arena 0) 1
+          (let ((f (make-fixture (nth 1 av) (ffi-ptr-add arena 120) (ffi-ptr-add arena 160)
+                                (ffi-ptr-add arena 168) (ffi-ptr-add arena 176) (ffi-ptr-add arena 184))))
+            (ffi-state-set f)
+            (let ((rc (run-scenario f arena)))
+              (ffi-state-set nil)
+              (c-free arena)
+              rc))))))))

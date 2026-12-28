@@ -10,8 +10,9 @@
 
 (import audio_rt_host_helpers :only (find-root-at find-tool host-alien-target
            compile-driver-object compile-alien-s-obj compile-shim-bridge compile-aa-duplex-leaf compile-sanitizer-main probe-sanitizer
-           check-clang-layouts check-clang-prototypes shim-common-layout-pins clang-header-type))
+           check-clang-layouts check-clang-prototypes shim-common-layout-pins clang-header-type tok-at first-defined-dynsym))
 (import result :as res)
+(import bridges.leaf_abi_build :as probe)
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.kernels_w1 :as kw1)
@@ -22,9 +23,10 @@
   (compile-driver-object root src input (sh/path-join tmp out)
                          (list "--lib-dir" (sh/path-join root "tests/audio_rt/bridges"))))
 
-;; Compile a checked-in Pure-Alien driver.
+;; Compile a checked-in driver with the shared leaf ABI modules available.
 (def- compile-driver-obj ((root str) (tmp str) (src str) (out str)) -> (? str) (!io !exec)
-  (compile-driver-input root tmp (sh/path-join root src) "" out))
+  (compile-driver-object root (sh/path-join root src) "" (sh/path-join tmp out)
+                         (list "--lib-dir" (sh/path-join root "tests/audio_rt"))))
 
 ;; Give each regression its own executable and link only its native dependencies.
 (def- compile-case ((root str) (tmp str) (name str)) -> (? str) (!io !exec)
@@ -46,18 +48,18 @@
             (progn (print-err (cat "[FAIL] run mobile leaf unit:\n" (at r 1) (at r 2))) 1)))))
     1))
 
-;; Run the seven independent host policy assertion groups.
-(def- run-host-policy-unit ((cc str) (root str) (tmp str) (objects (list str))) -> i64 (!io !exec)
-  (if-some (driver (compile-case root tmp "host-policy"))
-    (let* ((bin (sh/path-join tmp "host_policy_unit"))
-           (link (sh/exec-cmd (append (list cc driver "-o" bin) objects) "")))
-      (if (not (fx= (at link 0) 0))
-        (progn (print-err (cat "[FAIL] link host policy unit:\n" (at link 2))) 1)
-        (let ((r (sh/exec-cmd (list bin) "")))
-          (if (fx= (at r 0) 0)
-            (progn (print "[OK] native_shim_test (AAudio and CoreAudio host policy boundaries)") 0)
-            (progn (print-err (cat "[FAIL] host policy unit case group " (str (at r 0)) ":\n" (at r 2))) 1)))))
-    1))
+;; The negative duplex count sits in the far slot, because unchecked packing there wouldn't also produce -1.
+(def- run-host-policy-unit ((cc str) (root str) (tmp str) (objects (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((bin (sh/path-join tmp "host_policy_unit")))
+    (if-some (driver (compile-driver-obj root tmp "tests/audio_rt/bridges/native_host_policy_driver.aln" "host_policy_unit.o"))
+      (let ((link (sh/exec-cmd (append (list cc driver "-o" bin) objects) "")))
+        (if (not (fx= (at link 0) 0))
+          (progn (print-err (cat "[FAIL] link host policy unit:\n" (at link 2))) 1)
+          (let ((r (sh/exec-cmd (list bin) "")))
+            (if (fx= (at r 0) 0)
+              (progn (print "[OK] native_shim_test (AAudio and CoreAudio host policy boundaries)") 0)
+              (progn (print-err (cat "[FAIL] host policy unit case group " (str (at r 0)) ":\n" (at r 2))) 1)))))
+      1)))
 
 ;; Compile `tests/audio_rt/audio_test_cb_s.aln` under `--alien-s --hidden --allow-fp-simd --verify-ir` with its
 ;; `--emit-header` (pinned by the Clang header audit, so prototype drift fails the build), and audit the object:
@@ -329,13 +331,20 @@
             (progn (print-err (cat "[FAIL] run " tag " (rc=" (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) 1)))))
     1))))
 
-;; Check that the production swap rack header parses as strict C++17.
+;; Compile the public header as strict C++17 and check both getter declarations.
 (def- check-swap-rack-cxx17 ((clangxx str) (root str)) -> i64 (!io !exec)
-  (let ((r (sh/exec-cmd (list clangxx "-std=c++17" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
-                              "-include" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h") "-x" "c++" "/dev/null") "")))
-    (if (fx= (at r 0) 0)
-      (progn (print "[OK] adsp_swap_rack.h (strict C++17)") 0)
-      (progn (print-err (cat "[FAIL] adsp_swap_rack.h C++17:\n" (at r 2))) 1))))
+  (let* ((inc (sh/path-join root "ext/audio_rt"))
+         (r (sh/exec-cmd (list clangxx "-std=c++17" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                               (cat "-I" inc) "-include" "native/adsp_swap_rack.h" "-x" "c++" "/dev/null"
+                               "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=adsp_swap_rack_") ""))
+         (ast (at r 1))
+         (type " 'uint32_t (const struct adsp_swap_rack *)'"))
+    (cond
+      ((not (fx= (at r 0) 0)) (progn (print-err (cat "[FAIL] adsp_swap_rack.h C++17:\n" (at r 2))) 1))
+      ((not (and (s/contains ast (cat "adsp_swap_rack_state" type))
+                 (s/contains ast (cat "adsp_swap_rack_active_idx" type))))
+       (progn (print-err "[FAIL] adsp_swap_rack.h C++17 getter signatures") 1))
+      (t (print "[OK] adsp_swap_rack.h (strict C++17)") 0))))
 
 ;; Return t iff `hdr` names a control-thread-only lifecycle function allowed to call libc memset/memcpy.
 (def- swap-ctrl-fn? ((hdr str)) -> bool
@@ -608,26 +617,10 @@
     ((not (has-hidden-sym lines (car want))) (car want))
     (t (first-missing-sym lines (cdr want)))))
 
-;; Return token `i` of whitespace-split `toks`, or "" when `toks` is shorter.
-(def- tok-at ((toks (list str)) (i i64)) -> str
-  (cond
-    ((null toks) "")
-    ((fx= i 0) (car toks))
-    (t (tok-at (cdr toks) (fx- i 1)))))
-
 ;; True when `toks` is a `readelf` symbol row (first token is a decimal index like `12:`).
 (def- dynsym-row-p ((toks (list str))) -> bool
   (let ((t0 (tok-at toks 0)))
     (and (fx> (len t0) 1) (s/ends-with t0 ":") (fx>= (byte t0 0) 48) (fx<= (byte t0 0) 57))))
-
-;; Return first `readelf --dyn-syms -W` row whose exact `Ndx` column (token 6) is not `UND`, or "".
-(def- first-defined-dynsym ((lines (list str))) -> str
-  (cond
-    ((null lines) "")
-    ((let ((toks (s/split-ws (car lines))))
-       (and (dynsym-row-p toks) (not (equal (tok-at toks 6) "UND"))))
-     (car lines))
-    (t (first-defined-dynsym (cdr lines)))))
 
 ;; Return the first GLOBAL or WEAK symbol row that is undefined or lacks HIDDEN visibility.
 (def- first-invalid-external ((lines (list str))) -> str
@@ -733,43 +726,47 @@
         0)
       1)))
 
-;; Run an Alien test executable and report the native exit status and diagnostics.
-(def- run-case-binary ((bin str) (label str) (link (tuple i64 str str))) -> i64 (!io !exec)
-  (if (not (fx= (at link 0) 0))
-    (progn (print-err (cat "[FAIL] link " label ":\n" (at link 2))) 1)
-    (let ((r (sh/exec-cmd (list bin) "")))
-      (if (fx= (at r 0) 0)
-        (progn
-          (if (not (equal (at r 1) "")) (print (s/trim (at r 1))))
-          (print (cat "[OK] native_shim_test (" label ")"))
-          0)
-        (progn (print-err (cat "[FAIL] run " label " rc=" (str (at r 0)) ":\n" (at r 1) (at r 2))) 1)))))
-
-;; Run the absent-capture and high-bit regressions against the real trapping UBSan adapters.
-(def- run-ca-absent-cap-regression ((clang str) (root str) (tmp str) (leaf-obj str) (shim-obj str) (ca-obj str)) -> i64 (!io !exec)
+;; Regression test: CoreAudio `ci == 1, has_val == 1` (`audio_in == 0`) with `in_opt == NULL` or `buffers == NULL`
+;; must output `[0,0,0,0]` validity and record the gap. The 32-channel case checks
+;; mask bit 31 and a high-bit sample rate under trapping UBSan.
+(def- run-ca-absent-cap-regression ((clang str) (root str) (tmp str) (leaf-obj str) (shim-obj str) (ca-obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tmp "ca_absent_cap_reg"))
+         (inc (sh/path-join root "ext/audio_rt"))
          (flags (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
-         (driver (compile-case root tmp "ca-absent-capture"))
-         (inlines (compile-header-inlines clang root tmp "capture" flags)))
-    (if (and driver inlines)
-      (run-case-binary bin "CoreAudio absent capture and 32-channel mask, trapping UBSan"
-        (sh/exec-cmd
-          (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                        (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp))
-                  (append flags
-                    (list driver inlines leaf-obj shim-obj ca-obj (sh/path-join tmp "adsp_native_core_leaf_s.o")
-                          (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
-                          (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
-                          "-lm" "-pthread" "-o" bin)))
-          ""))
-      1)))
+         (driver (compile-driver-obj root tmp "tests/audio_rt/bridges/coreaudio_absent_capture_driver.aln" "ca_absent_cap_reg.o"))
+         (inlines (compile-header-inlines clang root tmp "capture" flags))
+         (probe (probe/build-probe root tmp clang "coreaudio_absent_capture"
+                  (list "adsp_ca_ctx_create" "adsp_ca_ctx_destroy" "adsp_gate_publish_ready"
+                        "adsp_gate_open" "adsp_ca_render_callback"))))
+    (if (or (null driver) (null inlines))
+      1
+      (let ((rc (sh/exec-cmd (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp))
+                                    flags
+                                    (list driver inlines leaf-obj shim-obj ca-obj (sh/path-join tmp "adsp_native_core_leaf_s.o")
+                                          (sh/path-join inc "native/adsp_gate.c")
+                                          (sh/path-join inc "apple/adsp_coreaudio_core.c")
+                                          "-lm" "-pthread" "-o" bin) probe) "")))
+        (if (not (fx= (at rc 0) 0))
+          (progn (print-err (cat "[FAIL] compile ca_absent_cap_reg:\n" (at rc 2))) 1)
+          (let ((rr (sh/exec-cmd (list bin) "")))
+            (if (fx= (at rr 0) 0)
+              (progn (print "[OK] native_shim_test (CoreAudio absent capture and 32-channel mask, trapping UBSan)")
+                     (probe/check-trap bin "coreaudio_absent_capture"))
+              (progn (print-err (cat "[FAIL] run ca_absent_cap_reg rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2))) 1))))))))
 
-;; Link the timestamp reference directly to the verified Typed Alien-S leaf.
-(def- run-fp-leaf-parity ((clang str) (root str) (tmp str) (shim-obj str)) -> i64 (!io !exec)
-  (if-some (driver (compile-case root tmp "fp-leaf-parity"))
-    (let ((bin (sh/path-join tmp "fp_leaf_parity")))
-      (run-case-binary bin "CoreAudio sample-time leaf parity"
-        (sh/exec-cmd (list clang driver shim-obj "-o" bin) "")))
+;; Link the timestamp oracle directly to the same leaf used by both CoreAudio shims.
+(def- run-fp-leaf-parity ((clang str) (root str) (tmp str) (shim-obj str)) -> i64 (!io !fs-ro !exec)
+  (if-some (driver (compile-driver-obj root tmp "tests/audio_rt/bridges/native_timestamp_driver.aln" "fp_leaf_parity.o"))
+    (let* ((bin (sh/path-join tmp "fp_leaf_parity"))
+           (probe (probe/build-probe root tmp clang "native_timestamp" (list "adsp_s_sh_ca_ts_step")))
+           (link (sh/exec-cmd (append (list clang driver shim-obj "-o" bin) probe) "")))
+      (if (not (fx= (at link 0) 0))
+        (progn (print-err (cat "[FAIL] link fp_leaf_parity:\n" (at link 2))) 1)
+        (let ((rr (sh/exec-cmd (list bin) "")))
+          (if (fx= (at rr 0) 0)
+            (progn (print (cat "[OK] native_shim_test (" (s/trim (at rr 1)) ")"))
+                   (probe/check-trap bin "native_timestamp"))
+            (progn (print-err (cat "[FAIL] run fp_leaf_parity rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2))) 1)))))
     1))
 
 ;; Entry point: emit gain_mix C11, build RT interposer, run plain+interposer, trap-UBSan, Valgrind, ASan/TSan, Oboe C++17, and SDK probes.
@@ -797,7 +794,7 @@
                            (sh/exec-cmd (list clang "-shared" "-fPIC" "-O2" "-DADSP_INTERPOSE_USE_S=1" "-Wall" "-Wextra" (cat "-I" abs-tmp)
                                               (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
                                               ip-obj ip-leaf-obj "-ldl" "-pthread" "-o" so-path) ""))))
-               (if (or (null san-probe) (not (fx= (at iso 0) 0)))
+               (if (or (not san-probe) (not (fx= (at iso 0) 0)))
                  (progn (print-err (cat "[FAIL] interposer compile:\n" (at iso 2))) 1)
                  (let* ((drv-obj (compile-driver-obj root abs-tmp "tests/audio_rt/bridges/native_shim_driver.aln" "native_shim_driver.o"))
                         (leaf-obj0 (compile-alien-s-obj root abs-tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o" nil))

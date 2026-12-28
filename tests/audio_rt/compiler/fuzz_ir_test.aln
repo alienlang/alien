@@ -5,7 +5,7 @@
 ;;;   - `XSelect`, `XGuard`/`FFlush`, `XCvt` (`CvtF32F64`/`CvtF64F32`/`CvtFI32`/`CvtS`),
 ;;;   - `KState` recurrences, `SFor` + `IMask`/`IClamp` table sums, `XDelayRead`/`SDelayWrite`, `KParam`, `KConst`,
 ;;;   - adversarial signals (`NaN`, `+Inf`, `-Inf`, subnormals `1e-42`, `+/-FLT_MAX`, square, rational ramp),
-;;;     late + equal-time parameter events, and split-call invariance (`13 + 19 == 32` frames).
+;;;     equal-time parameter events, and split-call invariance (`13 + 19 == 32` frames).
 ;;; Runs IR + decoded `a64_audit` + `wasm_audit` unconditionally, and probes `clang`, `qemu-aarch64`, and `node`
 ;;; independently for 0-ULP checks (`fused`: eval == x64 C11 == qemu-aarch64 NEON; `unfused`: eval == node wasm32).
 (import result :as res)
@@ -20,8 +20,8 @@
 (import audio_rt.wasm_audit :as wa)
 (import audio_rt.emit_a64 :as ea)
 (import audio_rt.obj_elf :as oe)
-(import audio_rt_test_helpers :only (hex32 c-io-prelude))
-(import audio_rt_host_helpers :only (find-qemu find-root-at))
+(import audio_rt_test_helpers :only (hex32))
+(import audio_rt_host_helpers :only (find-qemu find-root-at check-clang-layouts))
 
 ;; Xorshift32 PRNG step (deterministic seed).
 (def- rng-step ((s i64)) -> i64
@@ -173,23 +173,27 @@
     ((fx> start 0) (slice-f (cdr xs) (fx- start 1) n acc))
     (t (slice-f (cdr xs) 0 (fx- n 1) (cons (car xs) acc)))))
 
-;; Format golden hex line `"F<idx> ..."` from `audio_rt.sched` with checked statuses, late + equal-time events,
+;; Equal-time events supplied to the reference evaluator, both native drivers, and the Wasm runner.
+(def- fuzz-events () -> (list sc/Event)
+  (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 12 0 0.75)
+        (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 1 12 0 -0.5)))
+
+;; Format golden hex line `"F<idx> ..."` from `audio_rt.sched` with checked statuses, equal-time events,
 ;; AND verified split-call invariance (`13 + 19 == 32` frames)!
 (def- eval-fuzz-line ((idx i64) (p sc/Program)) -> str
   (let* ((in0 (adv-in-ch0)) (in1 (adv-in-ch1))
          (i0 (sc/sched-init p (sc/sched-empty p) 48000))
          (_ (if (fx= (car i0) 0) 0 (error (cat "sched-init failed F" (str idx)))))
-         ;; Equal-time + late event batch (ev0 at 12, ev1 at 12 on param 1, ev2 late at 4 after frame 13 split)
-         (ev0 (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 12 0 0.75))
-         (ev1 (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 1 12 0 -0.5))
-         (r0 (sc/sched-ring-push-n p (cdr i0) (list ev0 ev1)))
+         (r0 (sc/sched-ring-push-n p (cdr i0) (fuzz-events)))
          (_ (if (fx= (car r0) 0) 0 (error (cat "sched-ring-push failed F" (str idx)))))
          ;; Whole 32-frame call
          (o-all (sc/sched-process p (cdr r0) (list in0 in1) 32))
          (_ (if (fx= (sc/schedout-status o-all) 0) 0 (error (cat "sched-process whole failed F" (str idx)))))
          ;; Split 13 + 19 call (must match whole 32-frame call bit-for-bit!)
          (o-a (sc/sched-process p (cdr r0) (list (slice-f in0 0 13 nil) (slice-f in1 0 13 nil)) 13))
+         (_ (if (fx= (sc/schedout-status o-a) 0) 0 (error (cat "sched-process first split failed F" (str idx)))))
          (o-b (sc/sched-process p (sc/schedout-state o-a) (list (slice-f in0 13 19 nil) (slice-f in1 13 19 nil)) 19))
+         (_ (if (fx= (sc/schedout-status o-b) 0) 0 (error (cat "sched-process second split failed F" (str idx)))))
          (xs (append (nth 0 (sc/schedout-outs o-all)) (nth 1 (sc/schedout-outs o-all))))
          (xs-sp (append (append (nth 0 (sc/schedout-outs o-a)) (nth 0 (sc/schedout-outs o-b)))
                         (append (nth 1 (sc/schedout-outs o-a)) (nth 1 (sc/schedout-outs o-b)))))
@@ -231,63 +235,92 @@
                     (cons eb a64-objs) (cons cf c-files)
                     (cons (eval-fuzz-line i pf) wf) (cons (eval-fuzz-line i pu) wu)))))
 
-;; Build the ordered C declarations and calls in one traversal.
-(def- c-driver-lines ((i i64) (n i64) (decls !strbuf) (calls !strbuf)) -> (pair str str)
-  (if (fx>= i n) (cons (strbuf-to-str decls) (strbuf-to-str calls))
-    (let ((idx (str i)))
-      (c-driver-lines (fx+ i 1) n
-        (strbuf-push-str! decls (cat "DECL(adsp_fz_" idx ")\n"))
-        (strbuf-push-str! calls (cat "  RUN_FZ(\"F" idx "\",adsp_fz_" idx ");\n"))))))
+;; Pack the planar binary32 stimulus as little-endian raw words for both backends.
+(def- put-samples ((samples (list f64)) (buf !strbuf)) -> !strbuf
+  (if (null samples) buf
+    (put-samples (cdr samples) (strbuf-push-u32! buf (fe/f32-bits (fe/canon32 (car samples)))))))
 
-;; Add target-specific I/O and entry points to the shared fuzz driver.
-(def- fuzz-c-drv ((a64-p bool) (lines (pair str str))) -> str
-  (cat
-    (c-io-prelude a64-p)
-    "static void put_h(uint32_t v){static const char hx[]=\"0123456789abcdef\";char b[9];"
-    "for(int i=0;i<8;i++)b[i]=hx[(v>>(28-4*i))&15u];b[8]=0;puts0(b);}\n"
-    "#define DECL(P) extern int32_t P##_init(void*,uint32_t);extern int32_t P##_ring_push_n(void*,const struct adsp_event*,uint32_t);"
-    "extern int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
-    (car lines)
-    "static _Alignas(128) uint8_t SLAB[65536];\n"
-    "static float mk_f(uint32_t u){float f;__builtin_memcpy(&f,&u,4);return f;}\n"
-    "static int run_one(const char *tag,int32_t(*fi)(void*,uint32_t),int32_t(*fr)(void*,const struct adsp_event*,uint32_t),"
-    "int32_t(*fp)(void*,const float*const*,float*const*,uint32_t)){\n"
-    "  float c0[32]={mk_f(0x7fc00000u),mk_f(0x7f800000u),mk_f(0xff800000u),1.0e-42f,3.402823466e38f,-3.402823466e38f,1.0f,-1.0f,"
-    "    0.0f,0.25f,-0.5f,0.75f,-0.125f,0.375f,-0.625f,0.875f,0.1f,-0.2f,0.3f,-0.4f,0.5f,-0.6f,0.7f,-0.8f,0.0f,0.0f,1.0f,-1.0f,0.5f,-0.5f,0.25f,-0.25f};\n"
-    "  float c1[32]={0.5f,-0.5f,mk_f(0x7fc00000u),mk_f(0xff800000u),1.0e-42f,1.0f,-1.0f,0.0f,"
-    "    0.33f,-0.66f,0.11f,-0.22f,0.44f,-0.88f,0.99f,-0.77f,-0.1f,0.2f,-0.3f,0.4f,-0.5f,0.6f,-0.7f,0.8f,1.0f,1.0f,-1.0f,-1.0f,0.0f,0.0f,0.5f,-0.5f};\n"
-    "  float o0[32],o1[32];const float *insA[2]={c0,c1};float *outsA[2]={o0,o1};\n"
-    "  const float *insB[2]={c0+13,c1+13};float *outsB[2]={o0+13,o1+13};\n"
-    "  struct adsp_event evs[2]={{1,0,0,12,0,0.75},{1,0,1,12,0,-0.5}};\n"
-    "  if(fi(SLAB,48000)!=0)return 10;\n"
-    "  if(fr(SLAB,evs,2)!=0)return 11;\n"
-    "  if(fp(SLAB,insA,outsA,13)!=0)return 12;\n"
-    "  if(fp(SLAB,insB,outsB,19)!=0)return 13;\n"
-    "  puts0(tag);for(int i=0;i<32;i++){uint32_t u;__builtin_memcpy(&u,&o0[i],4);puts0(\" \");put_h(u);}\n"
-    "  for(int i=0;i<32;i++){uint32_t u;__builtin_memcpy(&u,&o1[i],4);puts0(\" \");put_h(u);}puts0(\"\\n\");return 0;\n}\n"
-    "#define RUN_FZ(T,P) do{int _r=run_one(T,P##_init,P##_ring_push_n,P##_process);if(_r!=0)return _r;}while(0)\n"
-    "static int go(void){\n" (cdr lines) "  return 0;\n}\n"
-    (if a64-p "void _start(void){raw_x(go());}\n" "int main(void){return go();}\n")))
+;; Append the 24-byte public event ABI, including the exact binary64 value bits.
+(def- put-events ((events (list sc/Event)) (buf !strbuf)) -> !strbuf
+  (if (null events) buf
+    (let* ((event (car events))
+           ((b1 !strbuf) (strbuf-push-u16! buf (sc/event-kind event)))
+           ((b2 !strbuf) (strbuf-push-u16! b1 (sc/event-flags event)))
+           ((b3 !strbuf) (strbuf-push-u32! b2 (sc/event-target event)))
+           ((b4 !strbuf) (strbuf-push-u32! b3 (sc/event-when event)))
+           ((b5 !strbuf) (strbuf-push-u32! b4 (sc/event-group event))))
+      (put-events (cdr events) (strbuf-push-u64! b5 (fe/f64-bits-u (sc/event-value event)))))))
+
+;; Pack the identical samples and event batch for the two native lanes and Node.
+(def- stimuli () -> str
+  (strbuf-to-str (put-events (fuzz-events) (put-samples (append (adv-in-ch0) (adv-in-ch1)) (strbuf-new 304)))))
+
+;; Emit one row of PC-relative ABI entry addresses per kernel.
+(def- kernel-addresses ((i i64) (n i64) (buf !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str buf)
+    (let ((prefix (cat ".long adsp_fz_" (str i))))
+      (kernel-addresses (fx+ i 1) n
+        (strbuf-push-str! buf (cat prefix "_init - .\n" prefix "_ring_push_n - .\n" prefix "_process - .\n"))))))
+
+;; ELF entry and tail-call boundary: select one row of the ABI address table and forward four arguments.
+(def- a64-boundary ((n i64)) -> str
+  (cat ".global _start\n_start:\n  adrp x0, .Lfuzz_work\n  add x0, x0, :lo12:.Lfuzz_work\n"
+       "  add x0, x0, #16, lsl #12\n  mov x1, #1280\n  mov x2, x0\n"
+       "  mov x3, #" (str n) "\n  mov x4, #64\n  bl fuzz_driver\n  mov x8, #93\n  svc #0\n  brk #0\n"
+       ".global fuzz_kernel\nfuzz_kernel:\n  add x0, x0, x0, lsl #1\n  add x0, x0, x1\n"
+       "  adrp x9, .Lfuzz_targets\n  add x9, x9, :lo12:.Lfuzz_targets\n  add x9, x9, x0, lsl #2\n"
+       "  ldrsw x10, [x9]\n  add x9, x9, x10\n"
+       "  mov x0, x2\n  mov x1, x3\n  mov x2, x4\n  mov x3, x5\n  br x9\n"))
+
+;; Host main and tail-call boundary for the same Typed Alien-S driver.
+(def- x64-boundary ((n i64)) -> str
+  (cat ".global main\nmain:\n  subq $8, %rsp\n  leaq .Lfuzz_work+65536(%rip), %rdi\n"
+       "  movl $1280, %esi\n  movq %rdi, %rdx\n  movl $" (str n) ", %ecx\n"
+       "  movl $1, %r8d\n  call fuzz_driver\n  addq $8, %rsp\n  retq\n"
+       ".global fuzz_kernel\nfuzz_kernel:\n  leaq (%rdi,%rdi,2), %rax\n  addq %rsi, %rax\n"
+       "  leaq .Lfuzz_targets(%rip), %r10\n  leaq (%r10,%rax,4), %r10\n  movslq (%r10), %rax\n  addq %r10, %rax\n"
+       "  movq %rdx, %rdi\n  movq %rcx, %rsi\n  movq %r8, %rdx\n  movq %r9, %rcx\n  jmp *%rax\n"))
+
+;; Keep the 64 KiB, 128-aligned slab from the original driver, followed by the shared workspace.
+;; The companion symbol is the SHA-256 prefix of the exact six-i64 argument and i64 result signature.
+(def- boundary-source ((a64 bool) (n i64)) -> str
+  (cat ".text\n" (if a64 (a64-boundary n) (x64-boundary n))
+       ".global xa_leafsig_fuzz_kernel_975a923d94cd522e\n.hidden xa_leafsig_fuzz_kernel_975a923d94cd522e\n"
+       "xa_leafsig_fuzz_kernel_975a923d94cd522e:\n"
+       ".section .rodata\n.balign 4\n.Lfuzz_targets:\n" (kernel-addresses 0 n (strbuf-new 4096))
+       ".bss\n.balign 128\n.Lfuzz_work:\n.zero 66816\n.section .note.GNU-stack,\"\",%progbits\n"))
+
+;; Compile the same driver on both native targets and preserve the checked leaf ABI contract.
+(def- compile-driver ((root str) (target str) (fpath str) (out str)) -> i64 (!io !exec)
+  (let ((rc (sh/exec-cmd
+              (list (sh/path-join root "build/alien") "--target" target "--alien-s" "--hidden" "-O2" "--verify-ir"
+                    "--allow-syscall" "--allow-extern-leaf" "fuzz_kernel:6:gpr:0"
+                    "--embed-blob" (cat "fuzz_stimulus=" fpath)
+                    "--file" (sh/path-join root "tests/audio_rt/compiler/fuzz_driver_s.aln") "--out-obj" out) "")))
+    (if (fx= (at rc 0) 0) 0
+      (progn (print-err (cat "[FAIL] fuzz driver compile (" target "): " (at rc 1) (at rc 2))) 1))))
 
 ;; Node.js wasm32 runner checking all `n` fuzzed unfused kernels.
 (def- fuzz-js-drv ((n i64)) -> str
   (cat
     "const fs=require('fs');const dir=process.argv[2];\n"
-    "const c0=new Float32Array([NaN,Infinity,-Infinity,1e-42,3.402823466e38,-3.402823466e38,1,-1,0,0.25,-0.5,0.75,-0.125,0.375,-0.625,0.875,0.1,-0.2,0.3,-0.4,0.5,-0.6,0.7,-0.8,0,0,1,-1,0.5,-0.5,0.25,-0.25]);\n"
-    "const c1=new Float32Array([0.5,-0.5,NaN,-Infinity,1e-42,1,-1,0,0.33,-0.66,0.11,-0.22,0.44,-0.88,0.99,-0.77,-0.1,0.2,-0.3,0.4,-0.5,0.6,-0.7,0.8,1,1,-1,-1,0,0,0.5,-0.5]);\n"
+    "const f=fs.readFileSync(dir+'/stimulus.bin');if(f.length!==304)process.exit(74);\n"
+    "const u32=new DataView(f.buffer,f.byteOffset,f.byteLength);\n"
+    "const words=Uint32Array.from({length:64},(_,i)=>u32.getUint32(i*4,true));\n"
+    "const c0=words.subarray(0,32),c1=words.subarray(32);\n"
     "function h32(u){return (u>>>0).toString(16).padStart(8,'0');}\n"
     "for(let i=0;i<" (str n) ";i++){\n"
     "  const ex=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(dir+'/fz_'+i+'.wasm'))).exports;\n"
-    "  const buf=ex.memory.buffer;const f32=new Float32Array(buf);const dv=new DataView(buf);\n"
+    "  const buf=ex.memory.buffer;const raw=new Uint32Array(buf);\n"
     "  if(ex.init(48000)!==0)process.exit(70);\n"
     "  const mb=ex.mailbox_offset();\n"
-    "  dv.setUint16(mb,1,true);dv.setUint16(mb+2,0,true);dv.setUint32(mb+4,0,true);dv.setUint32(mb+8,12,true);dv.setUint32(mb+12,0,true);dv.setFloat64(mb+16,0.75,true);\n"
-    "  dv.setUint16(mb+24,1,true);dv.setUint16(mb+26,0,true);dv.setUint32(mb+28,1,true);dv.setUint32(mb+32,12,true);dv.setUint32(mb+36,0,true);dv.setFloat64(mb+40,-0.5,true);\n"
+    "  new Uint8Array(buf,mb,48).set(f.subarray(256));\n"
     "  if(ex.ring_push_n(2)!==0)process.exit(71);\n"
     "  const i0=ex.io_in_offset(0)/4,i1=ex.io_in_offset(1)/4;\n"
-    "  f32.set(c0.subarray(0,13),i0);f32.set(c1.subarray(0,13),i1);if(ex.process(13)!==0)process.exit(72);\n"
+    "  raw.set(c0.subarray(0,13),i0);raw.set(c1.subarray(0,13),i1);if(ex.process(13)!==0)process.exit(72);\n"
     "  const a0=Array.from(new Uint32Array(buf,ex.io_out_offset(0),13)),a1=Array.from(new Uint32Array(buf,ex.io_out_offset(1),13));\n"
-    "  f32.set(c0.subarray(13,32),i0);f32.set(c1.subarray(13,32),i1);if(ex.process(19)!==0)process.exit(73);\n"
+    "  raw.set(c0.subarray(13,32),i0);raw.set(c1.subarray(13,32),i1);if(ex.process(19)!==0)process.exit(73);\n"
     "  const b0=Array.from(new Uint32Array(buf,ex.io_out_offset(0),19)),b1=Array.from(new Uint32Array(buf,ex.io_out_offset(1),19));\n"
     "  let s='F'+i;for(const u of a0.concat(b0))s+=' '+h32(u);for(const u of a1.concat(b1))s+=' '+h32(u);console.log(s);\n}\n"))
 
@@ -299,15 +332,66 @@
     ((equal (s/trim (car got)) (s/trim (car want))) (cmp-lines label (cdr got) (cdr want) (fx+ i 1)))
     (t (progn (print-err (cat "[FAIL] " label " mismatch at F" (str i) ":\n  got : " (car got) "\n  want: " (car want))) 1))))
 
+;; Compare the native driver's exact output and fail if it exits before reporting every kernel.
+(def- run-native ((label str) (cmd (list str)) (want (list str))) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (fx= (at r 0) 0)
+      (cmp-lines label (s/split-lines (s/trim (at r 1))) want 0)
+      (progn (print-err (cat "[FAIL] " label ": rc=" (str (at r 0)) " " (at r 2))) 1))))
+
+;; Compile the emitted C11 kernels and exercise the shared driver on the x86-64 host.
+(def- check-c11 ((root str) (tdir str) (fpath str) (cc str) (n i64) (gen FuzzGen)) -> i64 (!io !fs !exec)
+  (let ((drv (sh/path-join tdir "driver-x64.o"))
+        (asm (sh/path-join tdir "x64.s"))
+        (exe (sh/path-join tdir "bx")))
+    (write-file asm (boundary-source nil n))
+    (if (not (fx= (compile-driver root "x86-64-linux" fpath drv) 0)) 1
+      (let ((r (sh/exec-cmd
+                 (append (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off" asm drv)
+                         (append (fuzzgen-c11 gen) (list "-o" exe))) "")))
+        (if (fx= (at r 0) 0)
+          (run-native "fuzz-x64-c11" (list exe) (fuzzgen-wf gen))
+          (progn (print-err (cat "[FAIL] fuzz x64 C11 compile: " (at r 2))) 1))))))
+
+;; Link the direct AArch64 objects with Alien's freestanding linker and run the same driver under QEMU.
+(def- check-a64 ((root str) (tdir str) (fpath str) (cc str) (qemu str) (n i64) (gen FuzzGen)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((drv (sh/path-join tdir "driver-a64.o"))
+        (asm (sh/path-join tdir "a64.s"))
+        (abi (sh/path-join tdir "abi-a64.o"))
+        (exe (sh/path-join tdir "ba.elf")))
+    (write-file asm (boundary-source t n))
+    (if (not (fx= (compile-driver root "aarch64-linux" fpath drv) 0)) 1
+      (let ((r (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-c" asm "-o" abi) "")))
+        (if (not (fx= (at r 0) 0))
+          (progn (print-err (cat "[FAIL] fuzz a64 boundary compile: " (at r 2))) 1)
+          (match (oe/link-elf64-exec (cons (read-file abi) (cons (read-file drv) (fuzzgen-a64 gen))) "_start")
+            ((res/Err m) (progn (print-err (cat "[FAIL] fuzz link-elf64-exec: " m)) 1))
+            ((res/Ok bs)
+             (write-file exe bs)
+             (if (fx= (at (sh/exec-cmd (list "chmod" "+x" exe) "") 0) 0)
+               (run-native "fuzz-a64-neon" (list qemu exe) (fuzzgen-wf gen))
+               (progn (print-err "[FAIL] fuzz a64 chmod") 1)))))))))
+
+;; Check the shipped event layout used by the packed native stimulus.
+(def- check-event-abi ((root str) (cc str) (flags (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (append (list cc "-std=c11" "-ffreestanding" "-fsyntax-only"
+                                   "-Xclang" "-fdump-record-layouts-complete"
+                                   "-include" (sh/path-join root "ext/audio_rt/adsp_abi.h"))
+                             flags (list "-x" "c" "/dev/null")) "")))
+    (if (fx= (at r 0) 0)
+      (check-clang-layouts (s/split-lines (at r 1))
+        '(("adsp_event" ("sizeof" "24") ("kind" "0") ("flags" "2")
+                        ("target" "4") ("when" "8") ("group" "12") ("value" "16"))))
+      (progn (print-err (cat "[FAIL] fuzz event ABI: " (at r 2))) nil))))
+
 ;; Main entry point: runs IR generation + decoded audits unconditionally; probes each execution backend independently.
 (def main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((n 24)
          (tdir (sh/mktemp-dir "adsp_fuzz_ir"))
          (gen (gen-all-loop 0 n 314159265 tdir nil nil nil nil))
-         (a64-objs (fuzzgen-a64 gen)) (c-files (fuzzgen-c11 gen)) (wf (fuzzgen-wf gen)) (wu (fuzzgen-wu gen))
-         (abi-path "ext/audio_rt/adsp_abi.h")
-         (abi-header (sh/path-join (find-root-at (sh/cwd) abi-path) abi-path))
-         (c-lines (c-driver-lines 0 n (strbuf-new 512) (strbuf-new 1024)))
+         (root (find-root-at (sh/cwd) "tests/audio_rt/run_audio_rt_tests.aln"))
+         (fpath (sh/path-join tdir "stimulus.bin"))
+         (_ (write-file fpath (stimuli)))
          (cc (sh/which "clang"))
          (has-cc (and (not (null cc)) (not (equal cc ""))))
          (uname-m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
@@ -315,46 +399,19 @@
                        (fx= (at (sh/exec-cmd (list "grep" "-q" "fma" "/proc/cpuinfo") "") 0) 0)))
          ;; 1. x86-64 C11 0-ULP check (fused, only on x86_64 with FMA + clang)
          (ran-c11 (and has-cc has-fma))
-         (r-c11 (if (not ran-c11)
-                  (progn (print "[SKIP] fuzz_ir_test (x64-c11): clang or x86_64 FMA unavailable") 0)
-                  (let* ((dx (sh/path-join tdir "dx.c")) (ox (sh/path-join tdir "dx.o")) (bx (sh/path-join tdir "bx"))
-                         (_ (write-file dx (fuzz-c-drv nil c-lines)))
-                         ;; Only the driver needs the shared ABI header. Compile each emitted kernel standalone.
-                         (flags (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off"))
-                         (driver (sh/exec-cmd (append flags (list "-include" abi-header "-c" dx "-o" ox)) ""))
-                         (cx (if (fx= (at driver 0) 0)
-                               (sh/exec-cmd (append flags (cons ox (append c-files (list "-o" bx)))) "")
-                               driver)))
-                    (if (not (fx= (at cx 0) 0))
-                      (progn (print-err (cat "[FAIL] fuzz x64 C11 compile:\n" (at cx 2))) 1)
-                      (let ((rx (sh/exec-cmd (list bx) "")))
-                        (if (not (fx= (at rx 0) 0))
-                          (progn (print-err (cat "[FAIL] fuzz x64 C11 rc=" (str (at rx 0)))) 1)
-                          (cmp-lines "fuzz-x64-c11" (s/split-lines (s/trim (at rx 1))) wf 0)))))))
+         (r-c11 (if ran-c11
+                  (if (check-event-abi root (or cc "") nil)
+                    (check-c11 root tdir fpath (or cc "") n gen)
+                    1)
+                  (progn (print "[SKIP] fuzz_ir_test (x64-c11): clang or x86_64 FMA unavailable") 0)))
          ;; 2. Direct AArch64 NEON (`qemu-aarch64`) 0-ULP check (fused)
          (qemu (find-qemu))
          (ran-a64 (and has-cc (not (null qemu))))
-         (r-a64 (if (not ran-a64)
-                  (progn (print "[SKIP] fuzz_ir_test (a64): clang or qemu-aarch64 not found") 0)
-                  (let* ((da (sh/path-join tdir "da.c")) (oa (sh/path-join tdir "da.o")) (ba (sh/path-join tdir "ba.elf"))
-                         (_ (write-file da (fuzz-c-drv t c-lines)))
-                         ;; `-fPIE` models distributions whose clang defaults to PIE; `-fno-pic` must win, or taking the
-                         ;; address of an extern kernel emits GOT relocation 311, which the static linker rejects.
-                         (ca (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
-                                                "-fPIE" "-fno-pic" "-fno-builtin" "-fno-stack-protector"
-                                                "-fno-unwind-tables" "-fno-asynchronous-unwind-tables" "-ffixed-x18"
-                                                "-include" abi-header "-c" da "-o" oa) "")))
-                    (if (not (fx= (at ca 0) 0))
-                      (progn (print-err (cat "[FAIL] fuzz a64 drv compile:\n" (at ca 2))) 1)
-                      (match (oe/link-elf64-exec (cons (read-file oa) a64-objs) "_start")
-                        ((res/Err m) (progn (print-err (cat "[FAIL] fuzz link-elf64-exec: " m)) 1))
-                        ((res/Ok bs)
-                         (let* ((_ (write-file ba bs))
-                                (_ (sh/exec-cmd (list "chmod" "+x" ba) ""))
-                                (ra (sh/exec-cmd (list qemu ba) "")))
-                           (if (not (fx= (at ra 0) 0))
-                             (progn (print-err (cat "[FAIL] fuzz qemu-aarch64 rc=" (str (at ra 0)))) 1)
-                             (cmp-lines "fuzz-a64-neon" (s/split-lines (s/trim (at ra 1))) wf 0)))))))))
+         (r-a64 (if ran-a64
+                  (if (check-event-abi root (or cc "") (list "--target=aarch64-linux-gnu"))
+                    (check-a64 root tdir fpath (or cc "") (or qemu "") n gen)
+                    1)
+                  (progn (print "[SKIP] fuzz_ir_test (a64): clang or qemu-aarch64 not found") 0)))
          ;; 3. Direct `wasm32` SIMD128 (`node`) 0-ULP check (unfused, runs even without clang!)
          (node (sh/which "node"))
          (ran-wasm (and (not (null node)) (not (equal node ""))))
@@ -365,7 +422,7 @@
                           (rw (sh/exec-cmd (list node js tdir) "")))
                      (if (not (fx= (at rw 0) 0))
                        (progn (print-err (cat "[FAIL] fuzz wasm32:\n" (at rw 2))) 1)
-                       (cmp-lines "fuzz-wasm32" (s/split-lines (s/trim (at rw 1))) wu 0)))))
+                       (cmp-lines "fuzz-wasm32" (s/split-lines (s/trim (at rw 1))) (fuzzgen-wu gen) 0)))))
          (_ (sh/exec-cmd (list "rm" "-rf" tdir) ""))
          (rc (if (and (fx= r-c11 0) (fx= r-a64 0) (fx= r-wasm 0)) 0 1))
          (summary (cat "[OK] fuzz_ir_test: 24 randomized kernels (SFor/IMask/IClamp + adversarial + split 13+19) audited & 0-ULP on:"

@@ -1,0 +1,58 @@
+;;; Shared scalar input corpus and independent oracle for the AAudio host policy.
+
+(module bridges.aaudio_host_cases
+  (export cases answers)
+
+  ;; Enumerate one axis, carrying an input row assembled in reverse.
+  (def- grid-axis ((values (list i64)) (axes (list (list i64))) (prefix (list i64)) (rows (list (list i64)))) -> (list (list i64))
+    (if (null values) rows
+      (grid-axis (cdr values) axes prefix (grid-rows axes (cons (car values) prefix) rows))))
+
+  ;; Generate the Cartesian product of independent boundary-value axes.
+  (def- grid-rows ((axes (list (list i64))) (prefix (list i64)) (rows (list (list i64)))) -> (list (list i64))
+    (if (null axes) (cons (reverse prefix) rows)
+      (grid-axis (car axes) (cdr axes) prefix rows)))
+
+  ;; Keep the iteration order from the input lists for deterministic witnesses.
+  (def- grid ((axes (list (list i64)))) -> (list (list i64))
+    (reverse (grid-rows axes nil nil)))
+
+  ;; Exercise unsigned builder fields and signed SDK returns, including their 32-bit limits.
+  (def cases () -> (list (list i64))
+    (let ((rates (list 0 1 8000 44100 48000 96000 192000 2147483646 2147483647 2147483648 4294967295))
+          (caps (list -2147483648 -2 -1 0 1 2 3 4 5 127 128 129 255 256 257 2147483647))
+          (statuses (list -899 -892 -1 0 1))
+          (bits (list 0 1)))
+      (append
+        (grid (list (list 0) bits rates (list 0 1 2 3 4 8 16 30 31 32 33 4294967295)
+                    (list 0 1 2 64 128 512 4096 2147483646 2147483647 2147483648 4294967295)))
+        (grid (list (list 1) statuses bits (list 0) (list 0)))
+        (grid (list (list 2) caps (append caps (list 1073741823 1073741824))
+                    (list 0 1 3 64 128 256 2147483647 4294967295) (list 0)))
+        (grid (list (list 3) caps (list 0) (list 0) (list 0)))
+        (grid (list (list 4) statuses bits
+                    (list -2147483648 -1 0 1 44100 48000 96000 2147483647)
+                    (list 1 44100 48000 96000 2147483647)))
+        (grid (list (list 5) (list 0 1 2 3) (list 0) (list 0) (list 0))))))
+
+  ;; Model the old host behavior with signed-range arithmetic and a lifecycle result table.
+  (def- expected ((row (list i64))) -> i64
+    (let ((op (nth 0 row)) (a (nth 1 row)) (b (nth 2 row)) (c (nth 3 row)) (d (nth 4 row)))
+      (cond
+        ((fx= op 0)
+         (if (and (fx= a 1) (fx<= 1 b) (fx< b 2147483648)
+                  (fx<= 1 c) (fx< c 33) (fx<= 1 d) (fx< d 2147483648)) 1 0))
+        ((fx= op 1) (if (fx= a 0) b 0))
+        ((fx= op 2)
+         (let ((two-bursts (fx* 2 b)))
+           (cond ((or (fx< a 1) (fx< c a)) -3)
+                 ((or (fx< two-bursts 2) (fx< a two-bursts)) a)
+                 (t two-bursts))))
+        ((fx= op 3) (if (fx< a 1) 0 1))
+        ((fx= op 4) (if (fx= a 0) (if (fx= c d) 0 b) 1))
+        (t (at #(0 -892 12 -1) a)))))
+
+  ;; Serialize the independent answers in the same order as the stimuli.
+  (def answers ((rows (list (list i64))) (acc (list str))) -> (list str)
+    (if (null rows) (reverse acc)
+      (answers (cdr rows) (cons (str (expected (car rows))) acc)))))

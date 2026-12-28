@@ -10,6 +10,7 @@
 ;;;   4. Optional Apple SDK syntax check on `adsp_auv3.m` (`[SKIP]` when `xcrun` is absent).
 
 (import result :as res)
+(import bridges.leaf_abi_build :as probe)
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.graph :as gr)
@@ -98,6 +99,27 @@
     "  {1u, 2u, 0u}, entry_init, entry_deinit, entry_get_factory\n"
     "};\n"))
 
+;; Run the independent CLAP atomic lane on both existing sanitizer builds.
+(def- run-atomic-batch-suite ((tmp str) (iso-so str) (supp str)) -> i64 (!io !exec)
+  (let* ((b-int (sh/path-join tmp "plugin_shim_rt_interpose"))
+         (b-ub (sh/path-join tmp "plugin_shim_ubsan_trap"))
+         (e1 (sh/exec-cmd (list "env" (cat "LD_PRELOAD=" iso-so) b-int "--atomic-batch") ""))
+         (e2 (sh/exec-cmd (list b-ub "--atomic-batch") "")))
+    (cond
+      ((not (fx= (at e1 0) 0))
+       (progn (print-err (cat "[FAIL] clap_atomic rt_interpose rc=" (str (at e1 0)) ":\n" (at e1 2))) 1))
+      ((not (fx= (at e2 0) 0))
+       (progn (print-err (cat "[FAIL] clap_atomic ubsan rc=" (str (at e2 0)) ":\n" (at e2 2))) 1))
+      (t
+       (print "[OK] plugin_shim_test (CLAP atomic multi-param note batching: rt_interpose + ubsan)")
+       (if-some (vg (find-tool "valgrind"))
+         (let ((e3 (sh/exec-cmd (list vg "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full"
+                                      "--errors-for-leak-kinds=definite,indirect,possible" supp b-ub "--atomic-batch") "")))
+           (if (fx= (at e3 0) 0)
+             (progn (print "[PASS] plugin_shim_test (CLAP atomic multi-param note batching valgrind: memcheck + leak-free)") 0)
+             (progn (print-err (cat "[FAIL] clap_atomic valgrind:\n" (at e3 2))) 1)))
+         (progn (print "[SKIP] plugin_shim_test (CLAP atomic multi-param note batching valgrind): valgrind not found") 0))))))
+
 ;; Check whether `nm -u` output contains any forbidden RT/ObjC/heap/lock/atomic-libcall symbol.
 (def- has-forbidden-sym-p ((nm-out str) (forb (list str))) -> (? str)
   (cond
@@ -147,9 +169,9 @@
         (progn (print "[SKIP] plugin_shim_test (auv3 symbol audit): nm not found") 0)))))
 
 ;; Compile the verified plugin test driver.
-(def- compile-driver-obj ((root str) (tmp str)) -> (? str) (!io !exec)
-  (compile-driver-object root (sh/path-join root "tests/audio_rt/plugin_shim_driver.aln") ""
-                         (sh/path-join tmp "plugin_shim_driver.o") nil))
+(def- compile-driver-obj ((root str) (tmp str) (src str) (out str)) -> (? str) (!io !exec)
+  (compile-driver-object root (sh/path-join root src) "" (sh/path-join tmp out)
+                         (list "--lib-dir" (sh/path-join root "tests/audio_rt"))))
 
 ;; The generated public-header boundary, compiled in every mode's clang invocation. It
 ;; holds only what Alien can't spell against the C headers: _Static_assert layout and
@@ -256,6 +278,7 @@
              (_ (write-file hdr (header-boundary-source)))
              (w32-ok (write-win32-fallback clang root w32))
              (rb (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                                    "--lib-dir" (sh/path-join root "tests/audio_rt")
                                     "-O2" "--lib" "--lib-prefix" "psb_" "--strict-types" "--verify-ir" "--caps" "ffi"
                                     "--target" tgt "--file" (sh/path-join root "tests/audio_rt/bridges/plugin_shim_bridge.aln")
                                     "--out-obj" bridge) ""))
@@ -268,10 +291,53 @@
           (list bridge atom hdr w32)
           (progn (print-err (cat "[FAIL] compile bridge objects:\n" (at rb 1) (at rb 2) (at ra 1) (at ra 2))) nil))))))
 
+;; Check the generated prototypes of the plugin leaves called from Alien.
+(def- check-plugin-fp-header ((clang str) (tmp str)) -> bool (!io !exec)
+  (let* ((hdr (sh/path-join tmp "adsp_plugin_leaf_s.h"))
+         (r (sh/exec-cmd (list clang "-std=c11" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                               "-include" hdr "-x" "c" "/dev/null"
+                               "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=adsp_s_plg_") ""))
+         (ast (at r 1)))
+    (if (and (fx= (at r 0) 0)
+             (s/contains ast "adsp_s_plg_midi_pitch 'double (double, int64_t, int64_t)'")
+             (s/contains ast "adsp_s_plg_midi_vel 'double (int64_t)'")
+             (s/contains ast "adsp_s_plg_clap_sr 'int64_t (double)'")
+             (s/contains ast "adsp_s_plg_fill_param_ev 'int64_t (uint8_t *, int64_t, int64_t, int64_t, double)'"))
+      t
+      (progn (print-err (cat "[FAIL] adsp_plugin_leaf_s.h FP prototypes:\n" (at r 2))) nil))))
+
+;; Build the guarded FP caller with the real Win32 fallback under trapping UBSan.
+(def- run-plugin-fp-suite ((clang str) (root str) (tmp str) (plg-obj str) (w32 str) (supp str)) -> i64 (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "plg_fp_leaf_unit_ubsan"))
+         (driver (compile-driver-obj root tmp "tests/audio_rt/bridges/plugin_fp_leaf_driver.aln" "plg_fp_leaf.o"))
+         (objects (probe/build-probe root tmp clang "plugin_fp_leaf"
+                    (list "adsp_s_plg_midi_pitch" "adsp_s_plg_midi_vel" "adsp_s_plg_clap_sr"
+                          "w32_call_clap_sr" "adsp_s_plg_fill_param_ev"))))
+    (if (or (null driver) (not (check-plugin-fp-header clang tmp)))
+      1
+      (let* ((link (sh/exec-cmd (append
+                                 (list clang "-std=c11" "-O2" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                       "-Wall" "-Wextra" "-Werror"
+                                       plg-obj driver w32 "-lm" "-o" bin)
+                                 objects) ""))
+             (run (if (fx= (at link 0) 0) (sh/exec-cmd (list bin) "") link)))
+        (cond
+          ((not (fx= (at run 0) 0))
+           (print-err (cat "[FAIL] plugin_fp_leaf rc=" (str (at run 0)) ":\n" (at run 1) (at run 2))) 1)
+          (t
+           (probe/check-trap bin "plugin_fp_leaf")
+           (print "[OK] plugin_shim_test (plugin FP leaves and Win32 fallback: ubsan)")
+           (if-some (vg (find-tool "valgrind"))
+             (let ((r (sh/exec-cmd (list vg "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full" supp bin) "")))
+               (if (fx= (at r 0) 0)
+                 (progn (print "[OK] plugin_shim_test (plugin FP leaves: valgrind)") 0)
+                 (progn (print-err (cat "[FAIL] plugin_fp_leaf valgrind:\n" (at r 2))) 1)))
+             (progn (print "[SKIP] plugin_shim_test (plugin FP leaves): valgrind not found") 0))))))))
+
 ;; Build both the loadable CLAP `.so` plugin (NO version script: `--hidden` alone seals `.dynsym` & PLT!)
 ;; and the Pure-Alien test driver binary, then run under optional `LD_PRELOAD`.
 (def- build-and-run-mode ((clang str) (root str) (tmp str) (k1 str) (k3 str) (k5 str) (bsrc str) (drv-obj str)
-                          (leaf-obj str) (plg-obj str) (clap-obj str) (xtra (list str)) (tgt str) (tag str) (extra-cc (list str)) (preload str)) -> i64 (!io !fs !fs-ro !exec)
+                          (leaf-obj str) (plg-obj str) (clap-obj str) (xtra (list str)) (tgt str) (probe (list str)) (tag str) (extra-cc (list str)) (preload str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (clap-so (sh/path-join tmp (cat "libadsp_clap_" tag ".so")))
          (bin (sh/path-join tmp (cat "plugin_shim_" tag)))
@@ -299,7 +365,7 @@
                               k1 k3 k5))
               (bin-cmd (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                      "-Wno-unused-parameter" (cat "-I" inc) (cat "-I" tmp))
-                               (append extra-cc (append bin-srcs (list "-ldl" "-pthread" "-lm" "-o" bin)))))
+                               (append extra-cc (append bin-srcs probe (list "-ldl" "-pthread" "-lm" "-o" bin)))))
               (r-bin (sh/exec-cmd bin-cmd "")))
          (if (not (fx= (at r-bin 0) 0))
            (progn (print-err (cat "[FAIL] compile plugin_shim (" tag "):\n" (at r-bin 2))) 1)
@@ -308,14 +374,16 @@
                              (list "sh" "-c" (cat "LD_PRELOAD=" preload " " bin " " clap-so " " tgt))))
                   (rr (sh/exec-cmd run-cmd "")))
              (if (fx= (at rr 0) 0)
-               (progn (print (cat "[OK] plugin_shim_test (" tag ": CLAP + atomic note batching + AUv3 + WASAPI + plugin leaves/_WIN32 parity)")) 0)
+               (progn
+                 (if (equal tag "ubsan_trap") (probe/check-trap bin "plugin_shim"))
+                 (print (cat "[OK] plugin_shim_test (" tag ": CLAP + atomic note batching + AUv3 + WASAPI + plugin leaves/_WIN32 parity)")) 0)
                (progn (print-err (cat "[FAIL] run " tag " (rc=" (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) 1)))))))))
 
 ;; Run `bin clap-so` under Valgrind `--fair-sched=yes --leak-check=full` when available.
-(def- run-valgrind ((bin str) (clap-so str) (tgt str)) -> i64 (!io !exec)
+(def- run-valgrind ((bin str) (clap-so str) (tgt str) (supp str)) -> i64 (!io !exec)
   (if-some (vg (find-tool "valgrind"))
     (let ((r (sh/exec-cmd (list vg "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full"
-                                "--errors-for-leak-kinds=definite,indirect,possible" bin clap-so tgt "valgrind") "")))
+                                "--errors-for-leak-kinds=definite,indirect,possible" supp bin clap-so tgt "valgrind") "")))
       (if (fx= (at r 0) 0)
         (progn (print "[OK] plugin_shim_test (valgrind --fair-sched=yes memcheck + leak-free)") 0)
         (progn (print-err (cat "[FAIL] valgrind:\n" (at r 1) (at r 2))) 1)))
@@ -377,26 +445,39 @@
                                                     "-ldl" "-pthread" "-o" iso-so) "")))
                        (if (not (fx= (at iso 0) 0))
                          (progn (print-err (cat "[FAIL] interposer compile:\n" (at iso 2))) 1)
-                         (let* ((drv-obj (compile-driver-obj root abs-tmp))
+                         (let* ((drv-obj (compile-driver-obj root abs-tmp "tests/audio_rt/plugin_shim_driver.aln" "plugin_shim_driver.o"))
                                 (leaf-obj (native/compile-leaf-s-obj root abs-tmp))
                                 (plg-obj (native/compile-plugin-leaf-s-obj root abs-tmp))
                                 (clap-obj (native/compile-clap-leaf-s-obj root abs-tmp))
                                 (r-au (fx+ (compile-auv3-render-leaf root abs-tmp tgt) (compile-wasapi-leaf root abs-tmp tgt)))
                                 (r-sym (if (or (null plg-obj) (not (fx= r-au 0))) 1 (audit-auv3-render-symbols clang root abs-tmp)))
                                 (xtra (compile-bridge-objs clang root abs-tmp))
+                                (probe (probe/build-probe root abs-tmp clang "plugin_shim"
+                                         (list "adsp_clap_plugin_create" "adsp_clap_set_param_offthread"
+                                               "adsp_clap_get_active_voice_mask" "adsp_clap_get_pending_note_off_mask"
+                                               "adsp_auv3_clamp_event_time" "adsp_auv3_render_c" "adsp_auv3_set_param_offthread"
+                                               "adsp_auv3_get_param" "adsp_wasapi_init" "adsp_wasapi_start"
+                                               "adsp_wasapi_pump_once" "adsp_wasapi_stop" "adsp_wasapi_destroy"
+                                               "adsp_w3_synth64_ring_push_n" "adsp_clap_set_load_hook"
+                                               "ab_ctx_get" "ab_ctx_set" "ab_ld32_acq" "ab_ld32_seq"
+                                               "ab_st32_rel" "ab_st32_seq")))
+                                (supp (probe/write-memcheck-suppression abs-tmp))
                                 (r-int (if (or (null drv-obj) (null leaf-obj) (null plg-obj) (null clap-obj) (null xtra) (not (fx= r-au 0))) 1
-                                         (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj leaf-obj plg-obj clap-obj xtra tgt "rt_interpose"
+                                         (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj leaf-obj plg-obj clap-obj xtra tgt probe "rt_interpose"
                                                              (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" iso-so
                                                                    (cat "-Wl,-rpath," abs-tmp))
                                                              iso-so)))
                                 (r-ub (if (or (null drv-obj) (null leaf-obj) (null plg-obj) (null clap-obj) (null xtra) (not (fx= r-au 0))) 1
-                                        (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj leaf-obj plg-obj clap-obj xtra tgt "ubsan_trap"
+                                        (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj leaf-obj plg-obj clap-obj xtra tgt probe "ubsan_trap"
                                                             (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") "")))
                                 (r-vg (if (fx= r-ub 0)
                                         (run-valgrind (sh/path-join abs-tmp "plugin_shim_ubsan_trap")
-                                                      (sh/path-join abs-tmp "libadsp_clap_ubsan_trap.so") tgt)
+                                                      (sh/path-join abs-tmp "libadsp_clap_ubsan_trap.so") tgt supp)
                                         1))
+                                (r-ab (run-atomic-batch-suite abs-tmp iso-so supp))
+                                (r-pu (if (or (null plg-obj) (null xtra)) 1
+                                        (run-plugin-fp-suite clang root abs-tmp plg-obj (at xtra 3) supp)))
                                 (r-wr (fx+ (web/run-web-r2-regress root abs-tmp) (native/run-disasm-ret-selftest)))
                                 (r-apl (probe-apple-auv3 root)))
-                           (fx+ r-sym (fx+ r-int (fx+ r-ub (fx+ r-vg (fx+ r-wr r-apl)))))))))))))))))
+                           (fx+ r-sym (fx+ r-int (fx+ r-ub (fx+ (fx+ r-vg (fx+ r-ab r-pu)) (fx+ r-wr r-apl)))))))))))))))))
       (progn (print "[SKIP] plugin_shim_test: clang not found") 0)))))

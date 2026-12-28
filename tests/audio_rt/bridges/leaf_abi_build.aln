@@ -1,0 +1,120 @@
+;;; Link the existing native register probe into the audio ABI drivers.
+
+(module bridges.leaf_abi_build
+  (export build-probe check-trap write-memcheck-suppression)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.shim_test_support :only (host-alien-target))
+
+  ;; The probe receives a target address and a pointer to saved native arguments.
+  ;; Replay through volatile registers so lh_call observes clobbers from the target itself.
+  ;; Touch a deeper frame first so stack growth covers the probe's writes below its SP.
+  (def- x64-adapter () -> str
+    (cat ".text\n"
+         "audio_probe_invoke:\n"
+         "  subq $8192, %rsp\n  movq $0, (%rsp)\n  addq $8192, %rsp\n"
+         "  subq $88, %rsp\n"
+         "  movq %rsi, 0(%rsp)\n  movq %rdx, 8(%rsp)\n  movq %rcx, 16(%rsp)\n"
+         "  movq %r8, 24(%rsp)\n  movq %r9, 32(%rsp)\n"
+         "  movq 96(%rsp), %rax\n  movq %rax, 40(%rsp)\n"
+         "  movq 104(%rsp), %rax\n  movq %rax, 48(%rsp)\n"
+         "  movq 112(%rsp), %rax\n  movq %rax, 56(%rsp)\n"
+         "  movq 120(%rsp), %rax\n  movq %rax, 64(%rsp)\n"
+         "  movsd %xmm0, 72(%rsp)\n  movsd %xmm1, 80(%rsp)\n"
+         "  movq %rdi, %rsi\n  movq %rsp, %rdx\n"
+         "  leaq audio_probe_replay(%rip), %rdi\n  call lh_call\n"
+         "  addq $88, %rsp\n  ret\n"
+         "audio_probe_replay:\n"
+         "  movq %rdi, %r11\n  movq %rsi, %rax\n"
+         "  pushq 64(%rax)\n  pushq 56(%rax)\n  pushq 48(%rax)\n"
+         "  movq 0(%rax), %rdi\n  movq 8(%rax), %rsi\n  movq 16(%rax), %rdx\n"
+         "  movq 24(%rax), %rcx\n  movq 32(%rax), %r8\n  movq 40(%rax), %r9\n"
+         "  movsd 72(%rax), %xmm0\n  movsd 80(%rax), %xmm1\n"
+         "  call *%r11\n  addq $24, %rsp\n  ret\n"
+         "audio_probe_clobber:\n"
+         "  movl $42, %eax\n  testq %rdi, %rdi\n  jz 1f\n"
+         "  xorl %ebx, %ebx\n  xorl %r12d, %r12d\n1:\n  ret\n"
+         ".section .note.GNU-stack,\"\",@progbits\n.text\n"))
+
+  ;; The ninth integer argument goes on the stack. Save only the link register across the call.
+  (def- a64-adapter ((prefix str)) -> str
+    (cat ".text\n.p2align 2\n"
+         "audio_probe_invoke:\n"
+         "  sub sp, sp, #2, lsl #12\n  str xzr, [sp]\n  add sp, sp, #2, lsl #12\n"
+         "  sub sp, sp, #96\n  str x30, [sp, #88]\n"
+         "  stp x1, x2, [sp]\n  stp x3, x4, [sp, #16]\n"
+         "  stp x5, x6, [sp, #32]\n  str x7, [sp, #48]\n"
+         "  ldp x9, x10, [sp, #96]\n  stp x9, x10, [sp, #56]\n"
+         "  stp d0, d1, [sp, #72]\n"
+         "  mov x1, x0\n  mov x2, sp\n"
+         "  adr x0, audio_probe_replay\n  bl " prefix "lh_call\n"
+         "  ldr x30, [sp, #88]\n  add sp, sp, #96\n  ret\n"
+         "audio_probe_replay:\n"
+         "  mov x16, x0\n  mov x9, x1\n"
+         "  ldp x0, x1, [x9]\n  ldp x2, x3, [x9, #16]\n"
+         "  ldp x4, x5, [x9, #32]\n  ldp x6, x7, [x9, #48]\n"
+         "  ldr x10, [x9, #64]\n  stp x10, x30, [sp, #-16]!\n"
+         "  ldp d0, d1, [x9, #72]\n  blr x16\n  ldr x30, [sp, #8]\n  add sp, sp, #16\n  ret\n"
+         "audio_probe_clobber:\n"
+         "  cbz x0, 1f\n  mov x19, xzr\n  mov x20, xzr\n1:\n  mov x0, #42\n  ret\n"))
+
+  ;; Resolve linked (including hidden) leaves without a dynamic lookup or a C shim.
+  (def- getter ((name str) (target str) (host str)) -> str
+    (let* ((apple (equal host "aarch64-apple-darwin"))
+           (prefix (if apple "_" ""))
+           (symbol (if (s/starts-with target "audio_probe_") target (cat prefix target))))
+      (cat ".globl " prefix name "\n" prefix name ":\n"
+           (cond ((equal host "x86-64-linux") (cat "  movq " symbol "@GOTPCREL(%rip), %rax\n"))
+                 (apple (cat "  adrp x0, " symbol "@PAGE\n  add x0, x0, " symbol "@PAGEOFF\n"))
+                 (t (cat "  adrp x0, " symbol "\n  add x0, x0, :lo12:" symbol "\n")))
+           "  ret\n")))
+
+  ;; Emit an address getter for every symbol named by the driver.
+  (def- getters ((symbols (list str)) (host str) (asm str)) -> str
+    (if (null symbols) asm
+      (let ((name (car symbols)))
+        (getters (cdr symbols) host (cat asm (getter (cat "audio_probe_addr_" name) name host))))))
+
+  ;; Give Memcheck a function symbol for the probe's deliberate writes below SP.
+  (def- fixture-source ((host str) (x64 bool)) -> str
+    (let ((include (if x64 "#include \"cs_x64.S\"\n" "#include \"cs_a64.S\"\n")))
+      (if (equal host "aarch64-apple-darwin") include
+        (cat include ".text\n.type cs_probe4, %function\n.size cs_probe4, "
+             (if x64 "lh_call" "cs_probe_selftest") " - cs_probe4\n"))))
+
+  ;; Keep Memcheck active for the tested leaves and suppress only the probe's stack poisoning.
+  (def write-memcheck-suppression ((dir str)) -> str !fs
+    (let ((path (sh/path-join dir "callee_saved.supp")))
+      (write-file path
+        (cat "{\n   callee-saved-probe-stack-poison\n   Memcheck:Addr8\n   fun:cs_probe4\n}\n"
+             "{\n   callee-saved-probe-stack-pair-poison\n   Memcheck:Addr16\n   fun:cs_probe4\n}\n"))
+      (cat "--suppressions=" path)))
+
+  ;; Assemble the checked caller and the small typed-argument adapter in the suite directory.
+  (def build-probe ((root str) (dir str) (cc str) (label str) (symbols (list str))) -> (list str) (!io !exec)
+    (let* ((host (host-alien-target))
+           (x64 (equal host "x86-64-linux"))
+           (fixtures (sh/path-join root "tests/multi_target/fixtures/leaf_cabi"))
+           (probe (sh/path-join dir "callee_saved.o"))
+           (adapter (sh/path-join dir (cat label "_abi_probe.o")))
+           (src (cat (if x64 (x64-adapter) (a64-adapter (if (equal host "aarch64-apple-darwin") "_" "")))
+                     (getter "audio_probe_invoke_addr" "audio_probe_invoke" host)
+                     (getter "audio_probe_clobber_addr" "audio_probe_clobber" host)
+                     (getters symbols host "")))
+           (r (sh/exec-cmd (list cc "-DCS_FULL_PROBE" "-I" fixtures "-x" "assembler-with-cpp" "-c" "-" "-o" probe)
+                           (fixture-source host x64)))
+           (a (sh/exec-cmd (list cc "-x" "assembler" "-c" "-" "-o" adapter) src)))
+      (if (and (= (at r 0) 0) (= (at a 0) 0))
+        (list probe adapter)
+        (error (cat "ABI probe assembly failed\n" (at r 2) (at a 2))))))
+
+  ;; Require the assembly probe's trap, with the positive control reached in the same child.
+  (def check-trap ((bin str) (label str)) -> i64 (!io !exec)
+    (let* ((host (host-alien-target))
+           (expected (if (equal host "x86-64-linux") 132 133))
+           (r (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\" --abi-negative" "sh" bin) "")))
+      (if (and (= (at r 0) expected) (equal (s/trim (at r 1)) "[OK] ABI negative control returned before clobber"))
+        (progn (print (cat "[OK] " label " callee-saved clobber trapped")) 0)
+        (error (cat label " ABI negative control expected exit " (str expected) ", got " (str (at r 0))
+                    "\n" (at r 1) (at r 2)))))))

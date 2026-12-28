@@ -1,0 +1,87 @@
+;;; C ABI differential tests for plugin leaf MIDI, sample-rate, and event helpers.
+
+(import bridges.leaf_abi :as abi)
+(extern-c allocate "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c fill "memset" ((p c-ptr) (value i32) (size u64)) -> c-ptr)
+(abi/leaf pitch "adsp_s_plg_midi_pitch" ((hz f64) (sr i64) (dt i64)) -> f64)
+(abi/leaf velocity "adsp_s_plg_midi_vel" ((v i64)) -> f64)
+(abi/leaf sample-rate "adsp_s_plg_clap_sr" ((sr f64)) -> i64)
+(abi/leaf windows-rate "w32_call_clap_sr" ((sr f64)) -> i64)
+(abi/leaf fill-event "adsp_s_plg_fill_param_ev" ((ev c-ptr) (size i64) (id i64) (when i64) (value f64)) -> i64)
+
+;; Exercise all frequency, sample-rate, and delta-time combinations bit for bit.
+(def- pitch-grid ((frequencies (vec f64)) (rates (vec i64)) (i i64)) -> bool !ffi
+  (or (fx= i 216)
+      (let* ((hz (at frequencies (fx/ i 27)))
+             (sr (at rates (fxmod (fx/ i 3) 9)))
+             (dt (fxmod i 3))
+             (want (if (and (not (fx= dt 0)) (fx> sr 0)) (f64/ hz (f64 sr)) hz)))
+        (and (= (f64->bits (pitch hz sr dt)) (f64->bits want))
+             (pitch-grid frequencies rates (fx+ i 1))))))
+
+;; Include out-of-domain velocity integers and both normalized endpoints.
+(def- velocities ((v i64)) -> bool !ffi
+  (or (fx= v 300)
+      (and (= (f64->bits (velocity v)) (f64->bits (f64/ (f64 (fxand v 127)) 127.0)))
+           (velocities (fx+ v 1)))))
+
+;; Match both the native leaf and the instrumented Windows inline fallback.
+(def- rates-match ((rates (vec f64)) (i i64)) -> bool !ffi
+  (or (fx= i (len rates))
+      (let* ((rate (at rates i))
+             (want (if (and (f64= rate rate) (not (f64< rate 1.0)) (not (f64> rate 384000.0)))
+                     (f64->int (f64+ rate 0.5))
+                     0)))
+        (and (= (sample-rate rate) want) (= (windows-rate rate) want)
+             (rates-match rates (fx+ i 1))))))
+
+;; Check all event fields against the C ABI pins and preserve the input f64 bits.
+(def- event-values ((event int) (words (vec int)) (i i64)) -> i64 !ffi
+  (if (fx= i (len words))
+    0
+    (let ((word (at words i)))
+      (cond
+        ((not (= (fill-event event 24 8589934591 -1 (bits->f64 word)) 1)) 18)
+        ((not (and (= (ffi-read-u32 event 0) 1)
+                   (= (ffi-read-u32 event 4) 4294967295)
+                   (= (ffi-read-u32 event 8) 4294967295)
+                   (= (ffi-read-u32 event 12) 0)
+                   (= (ffi-read-u64 event 16) word))) 19)
+        (t (event-values event words (fx+ i 1)))))))
+
+;; A short output span must be rejected before writing the event kind.
+(def- parameter-events () -> i64 !ffi
+  (let ((event (allocate 1 24)))
+    (if (= event 0)
+      20
+      (let* ((_ (fill event 165 24))
+             (rc (if (not (and (= (fill-event event 23 7 9 1.0) 0) (fx= (fxand (ffi-read-u32 event 0) 65535) 42405)))
+                   17
+                   (event-values event
+                     (vec 9221120237041090561 18443366373989024035 9218868437227405313
+                          9223372036854775808 0 9218868437227405312
+                          18442240474082181120 1 9223372036854775809 4607182418800017408
+                          13830554455654793216 4598175219545276416 4621256167635550208
+                          13849694754071117824 13845191154443747328 9218868437227405311
+                          18442240474082181119)
+                     0))))
+        (release event)
+        rc))))
+
+;; Preserve failures for each differential test group.
+(def main () -> i64 (!ffi !io)
+  (if (abi/negative-request?) (abi/check-negative)
+  (let ((frequencies (vec 8.175798915643707 13.75 440.0 4186.009044809578 12543.853951415977 0.0 -1.5 1e308))
+        (rates (vec -1 0 1 22050 44100 48000 96000 384000 4294967295))
+        (samples (vec (bits->f64 9221120237041090560) (bits->f64 18442240474082181120)
+                      (bits->f64 9218868437227405312) -1.0 0.0 0.5 0.9999999999 1.0
+                      1.4999999999 1.5 44099.5 44100.0 44100.49999999999 44100.5 48000.0
+                      383999.5 384000.0 384000.00000000006 1e300 (bits->f64 1))))
+    (cond
+      ((not (pitch-grid frequencies rates 0)) 12)
+      ((not (velocities -2)) 13)
+      ((not (and (f64= (velocity 127) 1.0) (f64= (velocity 0) 0.0))) 14)
+      ((not (rates-match samples 0)) 15)
+      ((not (and (= (sample-rate 44100.5) 44101) (= (sample-rate 384000.0) 384000) (= (sample-rate 0.99) 0))) 16)
+      (t (parameter-events))))))

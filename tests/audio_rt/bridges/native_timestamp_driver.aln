@@ -1,0 +1,70 @@
+;;; Differential native timestamp oracle for the CoreAudio callback shims.
+
+(import bridges.leaf_abi :as abi)
+(extern-c allocate "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(abi/leaf timestamp-step "adsp_s_sh_ca_ts_step"
+  ((last c-ptr) (last-frames c-ptr) (baseline-ok c-ptr) (valid i64) (time f64) (frames i64)) -> i64)
+
+;; Keep each xorshift operation in the 32-bit unsigned domain.
+(def- next-random ((seed i64)) -> i64
+  (let* ((left (fxand (fxxor seed (fxshl seed 13)) 4294967295))
+         (right (fxxor left (fxshr left 17))))
+    (fxand (fxxor right (fxshl right 5)) 4294967295)))
+
+;; Read the 32-bit sample as a signed integer, then halve it exactly.
+(def- half-signed ((n i64)) -> f64
+  (f64* (f64 (if (fx>= n 2147483648) (fx- n 4294967296) n)) 0.5))
+
+;; Supply exceptional values and rounding boundaries as exact binary64 values.
+(def- special-time ((i i64)) -> f64
+  (case i
+    (0 (bits->f64 9221120237041090560))
+    (1 (bits->f64 9218868437227405312))
+    (2 (bits->f64 18442240474082181120))
+    (3 0.0)
+    (4 (bits->f64 9223372036854775808))
+    (5 (bits->f64 1))
+    (6 1.7976931348623157e308)
+    (7 9007199254740992.0)
+    (t -512.0)))
+
+;; Exercise valid contiguous streams, discontinuities, and special binary64 times.
+(def- compare-steps ((state int) (i i64) (seed i64) (last f64) (last-frames i64)
+                     (baseline-ok bool) (jumps i64)) -> i64 (!io !ffi)
+  (if (fx= i 200000)
+    (if (or (fx< jumps 1000) (fx> jumps 199000)) 7
+      (progn (print (cat "ca_ts_step parity ok (200000 steps, " (str jumps) " jumps)")) 0))
+    (let* ((r (next-random seed))
+           (frame-sample (next-random r))
+           (frames (if (fx= (fxand r 3) 0) frame-sample (fxmod frame-sample 4097)))
+           (next-time (f64+ last (f64 last-frames)))
+           (contiguous (not (fx= (fxmod (fxshr r 5) 4) 0)))
+           (random-time (and (not contiguous) (not (fx= (fxmod (fxshr r 7) 3) 0))))
+           (next-seed (if random-time (next-random frame-sample) frame-sample))
+           (time (cond (contiguous next-time)
+                       (random-time (half-signed next-seed))
+                       (t (special-time (fxmod (fxshr r 9) 9)))))
+           (present (and (not (fx= (fxmod (fxshr r 2) 5) 0))
+                         (not (fx= (fxmod (fxshr r 13) 17) 0))))
+           (valid (and present (f64< (bits->f64 18442240474082181120) time) (f64< time (bits->f64 9218868437227405312))))
+           (jump (if (and valid baseline-ok (not (f64= time next-time))) 1 0))
+           (new-last (if valid time last))
+           (new-frames (if valid frames last-frames))
+           (got (timestamp-step state (+ state 8) (+ state 12) (if present 1 0) (if present time 0.0) frames)))
+      (if (and (= got jump) (= (ffi-read-u64 state 0) (f64->bits new-last))
+               (= (ffi-read-u32 state 8) new-frames) (= (ffi-read-u32 state 12) (if valid 1 0)))
+        (compare-steps state (fx+ i 1) next-seed new-last new-frames valid (fx+ jumps jump))
+        (progn (print (cat "ts mismatch it=" (str i))) 6)))))
+
+;; Allocate the three C ABI outputs and verify their byte ordering.
+(def main () -> i64 (!io !ffi)
+  (if (abi/negative-request?) (abi/check-negative)
+  (let ((state (allocate 1 16)))
+    (if (= state 0) 8
+      (let* ((_ (ffi-write-i32 state 8 1))
+             (little-endian (= (ffi-read-u8 state 8) 1))
+             (_ (ffi-write-i32 state 8 0))
+             (rc (if little-endian (compare-steps state 0 2654435769 0.0 0 nil 0) 9)))
+        (release state)
+        rc)))))

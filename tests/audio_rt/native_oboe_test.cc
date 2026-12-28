@@ -85,8 +85,7 @@ int main() {
       c.st.callbacks_bad_buffers != 1u || c.st.callbacks_oversized);
   BAD(9, acb.dispatch(out_a, 600) != ADSP_AA_STOP || acb.teardown_requested() != 1 ||
       c.cb.dispatch(out_c, 600) != ADSP_AA_STOP || c.st.callbacks_oversized != 1u);
-  /* F10: invalid channel counts fail closed. */
-  for (uint32_t chans : {65536u, 0u}) {
+  for (uint32_t chans : {65536u, 0u}) {  // F10: invalid channel counts.
     Cb invalid(ref_arm, &ref, &c.g, &c.st, chans ? 65536u : 512u, chans);
     BAD(chans ? 10 : 11, invalid.dispatch(out_c, 64) != ADSP_AA_STOP || invalid.teardown_requested() != 1);
   }
@@ -94,4 +93,5 @@ int main() {
   adsp_aa_ctx_destroy(actx);
   for (int i = 0; i < 2; i++) adsp_slab_free(slab[i], vt.slab_bytes(), locked[i]);
   std::puts("[OK] native_oboe_test: nonzero parity, teardown_req, GAP, zero-fill, held and unready checks");
+  return 0;
 }

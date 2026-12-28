@@ -9,6 +9,8 @@
 (import str :as s)
 (import audio_rt.manifest :as man)
 (import bridges.periodic_abi :as abi)
+(import bridges.leaf_abi_build :as probe)
+(import audio_rt_host_helpers :only (first-defined-dynsym))
 
 ;; Fail immediately with a diagnostic message.
 (def- fail ((msg str)) -> i64
@@ -173,7 +175,6 @@
 (def- check-interpose-exact ((neg-bin str) (so-path str) (mode str) (sym str)) -> i64 (!io !fs-ro !exec)
   (check-interpose-neg neg-bin so-path mode (cat "[ADSP_RT_VIOLATION] " sym " called inside audio callback")))
 
-;; Determine canonical Alien host target for --out-obj (Linux x86-64 / AArch64).
 ;; Determine Linux Alien host target for --out-obj, or "" when unsupported.
 (def- host-alien-target () -> str !exec
   (let* ((ros (sh/exec-cmd (list "uname" "-s") ""))
@@ -190,6 +191,7 @@
          (_ (assert-true (not (equal tgt "")) "linux_rt_test requires Linux x86_64 or aarch64 host"))
          (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
                                "--lib-dir" (sh/path-join root "tests/audio_rt")
+                               "--lib-dir" (sh/path-join root "lib/binary_mods")
                                "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
                                "--target" tgt "--file" src "--out-obj" obj)
                          "")))
@@ -226,10 +228,6 @@
         "adsp_s_ip_init_is_ready" "adsp_s_ip_depth_step" "adsp_s_ip_should_trap"
         "adsp_s_ip_open_needs_mode" "adsp_s_ip_fmt_violation"))
 
-;; Return token `i` of whitespace-split `toks`, or "".
-(def- ip-tok-at ((toks (list str)) (i i64)) -> str
-  (cond ((null toks) "") ((fx= i 0) (car toks)) (t (ip-tok-at (cdr toks) (fx- i 1)))))
-
 ;; True when `lines` contains a `GLOBAL HIDDEN` `readelf -sW` row ending with exact symbol `sym`.
 (def- ip-has-hidden ((lines (list str)) (sym str)) -> bool
   (cond
@@ -238,16 +236,6 @@
           (s/ends-with (s/trim (car lines)) (cat " " sym)))
      t)
     (t (ip-has-hidden (cdr lines) sym))))
-
-;; Return first `readelf --dyn-syms -W` row whose column 6 `Ndx` is not `UND`, or "".
-(def- ip-first-def-dynsym ((lines (list str))) -> str
-  (cond
-    ((null lines) "")
-    ((let* ((toks (s/split-ws (car lines))) (t0 (ip-tok-at toks 0)))
-       (and (fx> (len t0) 1) (s/ends-with t0 ":") (fx>= (byte t0 0) 48) (fx<= (byte t0 0) 57)
-            (not (equal (ip-tok-at toks 6) "UND"))))
-     (car lines))
-    (t (ip-first-def-dynsym (cdr lines)))))
 
 ;; Check the generated header declares every symbol in `want` and no other `adsp_s_ip_*` prototype.
 ;; The C in this suite compiles against this header, so a leaf the compiler stopped exporting, or a
@@ -302,7 +290,7 @@
                                 "adsp_interpose_s_a64.o missing GLOBAL HIDDEN symbol")
                    (assert-true (fx= (at rlso 0) 0) (cat "link interpose leaf-DSO failed:\n" (at rlso 2)))
                    (assert-true (and (fx= (at rr 0) 0) (not (s/contains (at rr 1) "JUMP_SLOT"))) "JUMP_SLOT in interpose leaf-DSO")
-                   (assert-true (and (fx= (at rd 0) 0) (equal (ip-first-def-dynsym (s/split-lines (at rd 1))) ""))
+                   (assert-true (and (fx= (at rd 0) 0) (equal (first-defined-dynsym (s/split-lines (at rd 1))) ""))
                                 "defined .dynsym export in interpose leaf-DSO")
                    (list "13 GLOBAL HIDDEN (host + A64)" "leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym"))))
          (rod (sh/exec-cmd (list "sh" "-c"
@@ -343,7 +331,7 @@
           (assert-true (fx= (at link 0) 0) (cat "link periodic leaf DSO failed:\n" (at link 2))))
         (let ((dyn (sh/exec-cmd (list re "--dyn-syms" "-W" so) ""))
               (rel (sh/exec-cmd (list re "-rW" so) "")))
-          (assert-true (and (fx= (at dyn 0) 0) (equal (ip-first-def-dynsym (s/split-lines (at dyn 1))) ""))
+          (assert-true (and (fx= (at dyn 0) 0) (equal (first-defined-dynsym (s/split-lines (at dyn 1))) ""))
                        (cat "periodic leaf DSO dynamic symbol audit failed:\n" (at dyn 1) (at dyn 2)))
           (assert-true (and (fx= (at rel 0) 0) (not (s/contains (at rel 1) "JUMP_SLOT")))
                        (cat "periodic leaf DSO relocation audit failed:\n" (at rel 1) (at rel 2))))
@@ -656,22 +644,24 @@
     (assert-true (fx= (at r 0) 0) (cat "compile linux_rt_driver failed:\n" (at r 1) (at r 2)))
     0))
 
-;; C source that wraps `adsp_linux_periodic_run` and spoils one outcome of the clean `--bad-callback` run.
-;; `c` makes the callback itself fail in every timed period of the real harness. `r`, `e`, and `p` change
-;; only the return code, the error count, or the period count, so each of the three checks stands alone.
-(def- rt-fault-src () -> str
-  (cat "#include <stdlib.h>\n#include \"linux/adsp_linux_periodic.h\"\n"
-       "int32_t __real_adsp_linux_periodic_run(const adsp_kernel_ops_t *, const adsp_periodic_cfg_t *, adsp_periodic_result_t *);\n"
-       "int32_t __wrap_adsp_linux_periodic_run(const adsp_kernel_ops_t *, const adsp_periodic_cfg_t *, adsp_periodic_result_t *);\n"
-       "static uint32_t calls;\n"
-       "static int32_t fail_timed(void *s, const float *const *in, float *const *out, uint32_t n) {\n"
-       "  (void)s; (void)in; (void)out; (void)n; return calls++ ? ADSP_ERR_ARG : ADSP_OK;\n}\n"
-       "int32_t __wrap_adsp_linux_periodic_run(const adsp_kernel_ops_t *ops, const adsp_periodic_cfg_t *cfg, adsp_periodic_result_t *res) {\n"
-       "  const char *env = getenv(\"ADSP_LRT_FAULT\");\n  char f = env ? env[0] : 0;\n"
-       "  if (!ops) return -1;\n  adsp_kernel_ops_t o = *ops;\n  if (f == 'c') o.process = fail_timed;\n"
-       "  int32_t rc = __real_adsp_linux_periodic_run(&o, cfg, res);\n"
-       "  if (f == 'r') rc = -8;\n  if (f == 'e') res->callback_errors = 1u;\n  if (f == 'p') res->periods_completed = 3u;\n"
-       "  return rc;\n}\n"))
+;; Build a second driver with an Alien link wrapper and zero-GC callback on the audio thread.
+(def- link-fault-driver ((root str) (clang str) (tdir str) (objs (list str)) (bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src-dir (sh/path-join root "tests/audio_rt"))
+         (drv (sh/path-join src-dir "linux_rt_driver.aln"))
+         (wrapped (sh/path-join tdir "linux_rt_wrapped.aln"))
+         (drv-obj (sh/path-join tdir "linux_rt_wrapped.o"))
+         (cb (sh/path-join src-dir "linux/periodic_fault_callback_s.aln"))
+         (obj (sh/path-join tdir "periodic_fault_callback.o")))
+    (write-file wrapped (cat "(import linux.periodic_fault_wrap)\n" (read-file drv)))
+    (compile-aln-driver root wrapped drv-obj)
+    (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2"
+                               "--verify-ir" "--allow-static-mut" "--target" (host-alien-target)
+                               "--file" cb "--out-obj" obj) "")))
+      (assert-true (fx= (at r 0) 0) (cat "compile periodic fault callback failed:\n" (at r 1) (at r 2))))
+    (link-rt-driver root clang tdir (cons drv-obj objs)
+      (list obj "-Wl,--wrap=adsp_linux_periodic_run"
+                "-Wl,--defsym,__wrap_adsp_linux_periodic_run=periodic_test_wrap")
+      bin)))
 
 ;; Run `--bad-callback` on the wrapped driver with fault `f` and require exactly the outcome `want` on
 ;; stderr along with exit code 1.
@@ -684,11 +674,9 @@
 ;; Prove that the clean `--bad-callback` run means something: it has to finish all 4 periods with return
 ;; code 0 and no callback error, and any one of those going wrong has to fail it.
 (def- check-bad-callback-clean ((root str) (clang str) (tdir str) (objs (list str)) (drv-bin str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((src (sh/path-join tdir "rt_fault.c"))
-         (bin (sh/path-join tdir "linux_rt_driver_fault"))
+  (let* ((bin (sh/path-join tdir "linux_rt_driver_fault"))
          (want "[OK] bad callback rc=0 periods=4/4 errors=0"))
-    (write-file src (rt-fault-src))
-    (link-rt-driver root clang tdir objs (list src "-Wl,--wrap=adsp_linux_periodic_run") bin)
+    (link-fault-driver root clang tdir objs bin)
     (let ((r (sh/exec-cmd (list drv-bin "--bad-callback") ""))
           (rw (sh/exec-cmd (list bin "--bad-callback") "")))
       (assert-true (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) want))
@@ -825,142 +813,27 @@
                              "--quoted-def" "read-stub-leaves" "--out-obj" (sh/path-join tdir "read_stub.o")) "")))
     (assert-true (fx= (at r 0) 0) (cat "compile read stubs failed:\n" (at r 1) (at r 2)))))
 
-;; Keep the linked oracle in this file. Its externs resolve only in the child executable.
-(def- periodic-oracle-forms () -> (list any)
-  '((import str :as s)
-    (extern-c alloc "calloc" ((count u64) (bytes u64)) -> c-ptr)
-    (extern-c release "free" ((p c-ptr)) -> void)
-    (extern-c fill-bytes "memset" ((p c-ptr) (byte i32) (n u64)) -> c-ptr)
-    (extern-c base-ns "adsp_s_sh_periodic_base_ns"
-              ((rate i64) (frames i64) (n i64) (over i64) (now u64) (sched c-ptr)) -> i64)
-    (extern-c period-off "adsp_s_sh_period_off" ((rate i64) (frames i64) (over i64) (i i64) (out c-ptr)) -> i64)
-    (extern-c step "adsp_s_sh_periodic_step" ((sched c-ptr)) -> u64)
-    (extern-c stats "adsp_s_sh_periodic_stats"
-              ((samples c-ptr) (bytes i64) (n i64) (execs c-ptr) (sum c-ptr) (scratch c-ptr)) -> i64)
-
-    ;; Report the first mismatched fixture or production result.
-    (def- expect ((ok bool) (msg str)) -> i64
-      (if ok 0 (error (cat "[FAIL] periodic_oracle: " msg))))
-
-    ;; Compare all 551 releases and deadlines to the cumulative-offset entry point.
-    (def- schedule-steps ((cfg (vec i64)) (sched int) (off int) (base int) (prev int) (i i64)) -> i64 !ffi
-      (if (fx= i 551)
-        0
-        (let ((next (fx+ i 1)))
-          (expect (= (ffi-read-u64 sched 0) (+ base prev)) (cat "release " (str i)))
-          (expect (= (period-off (at cfg 0) (at cfg 1) (at cfg 2) next off) 0) "period offset")
-          (let ((delta (ffi-read-u64 off 0)))
-            (expect (= (step sched) (+ base delta)) (cat "deadline " (str i)))
-            (schedule-steps cfg sched off base delta next)))))
-
-    ;; Initialize each fixture and check its first offset before stepping.
-    (def- schedules ((rows (list (vec i64))) (sched int) (off int)) -> i64 !ffi
-      (if (null rows)
-        0
-        (let* ((cfg (car rows)) (rate (at cfg 0)) (frames (at cfg 1)) (over (at cfg 2)))
-          (expect (= (base-ns rate frames 551 over 123456789 sched) 0) "schedule initialization")
-          (expect (and (= (period-off rate frames over 0 off) 0) (= (ffi-read-u64 off 0) 0))
-                  "initial period offset")
-          (schedule-steps cfg sched off (ffi-read-u64 sched 0) 0 0)
-          (schedules (cdr rows) sched off))))
-
-    ;; Fill the 48-byte LP64 sample rows. Near UINT64_MAX, start at zero to avoid overflow.
-    (def- fill ((vals (list int)) (samples int) (i i64) (peak i64) (cpu i64)) -> (vec i64) !ffi
-      (if (null vals)
-        (vec peak cpu)
-        (let* ((v (car vals)) (jit (fxmod (fx* i 13) 97)) (cost (fx* (fx+ i 1) 7))
-               (rel (if (> v (- 18446744073709551615 (+ 1000 jit))) 0 1000))
-               (wake (if (fx= rel 0) 0 jit)) (start (fx+ rel wake)) (off (fx* i 48)))
-          (ffi-write-u64 samples off rel)
-          (ffi-write-u64 samples (fx+ off 8) start)
-          (ffi-write-u64 samples (fx+ off 16) (+ start v))
-          (ffi-write-u64 samples (fx+ off 32) cost)
-          (fill (cdr vals) samples (fx+ i 1) (if (fx> wake peak) wake peak) (fx+ cpu cost)))))
-
-    ;; Read each result word and identify the failed rank or total.
-    (def- check-words ((sum int) (want (vec int)) (n i64) (i i64)) -> i64 !ffi
-      (if (fx= i (len want))
-        0
-        (progn
-          (expect (= (ffi-read-u64 sum (fx* i 8)) (at want i))
-                  (cat "stats word " (str i) ", sample count " (str n)))
-          (check-words sum want n (fx+ i 1)))))
-
-    ;; Compare the BFPRT ranks with a full unsigned sort using nonnegative exact integers.
-    (def- check-stats ((vals (list int)) (ws (vec int))) -> i64 !ffi
-      (let* ((n (len vals)) (sum (at ws 2))
-             (times (fill vals (at ws 0) 0 0 0))
-             (sorted (if (= n 0) (vec 0) (apply vec (s/sort-ints vals))))
-             (want (vec (at sorted 0) (at sorted (fx/ n 2)) (at sorted (fx/ (fx* 99 n) 100))
-                        (at sorted (if (fx= n 0) 0 (fx- n 1))) (at times 0) (at times 1))))
-        (fill-bytes sum 255 64)
-        (expect (= (stats (at ws 0) (fx* n 48) n (at ws 1) sum (at ws 3)) 0) "stats status")
-        (check-words sum want n 0)))
-
-    ;; Replay the original full-width LCG across all case sizes and keep its unsigned words.
-    (def- random-durations ((n i64) (seed int) (acc (list int))) -> (pair int (list int))
-      (if (= n 0)
-        (cons seed (reverse acc))
-        (let ((next (mod (+ (* seed 6364136223846793005) 1442695040888963407) 18446744073709551616)))
-          (random-durations (fx- n 1) next (cons next acc)))))
-
-    ;; Construct the decreasing sequence, identical samples, and sign-boundary fixture.
-    (def- ordered-durations ((i i64) (mode sym) (acc (list int))) -> (list int)
-      (if (= i 0) acc
-        (let ((v (cond ((eq mode 'descending) (fx* 17 i))
-                       ((eq mode 'same) 42)
-                       ((= i 1) 0) ((= i 500) 18446744073709551615)
-                       ((= i 251) 9223372036854775808) ((= i 252) 9223372036854775807)
-                       (t 42))))
-          (ordered-durations (fx- i 1) mode (cons v acc)))))
-
-    ;; Check random and descending samples at each rank boundary, preserving the LCG state.
-    (def- stats-cases ((counts (list i64)) (seed int) (ws (vec int))) -> i64 !ffi
-      (if (null counts) 0
-        (let* ((n (car counts)) (row (random-durations n seed nil)))
-          (check-stats (cdr row) ws)
-          (check-stats (reverse (ordered-durations n 'descending nil)) ws)
-          (stats-cases (cdr counts) (car row) ws))))
-
-    ;; Exercise all fixed schedule configurations and the selection thresholds up through 4096.
-    (def main () -> i64 (!io !ffi)
-      (let ((sched (alloc 5 8)) (off (alloc 1 8))
-            (samples (alloc 4096 48)) (execs (alloc 4096 8)) (sum (alloc 8 8)) (scratch (alloc 48 8)))
-        (expect (and (not (= sched 0)) (not (= off 0)) (not (= samples 0))
-                     (not (= execs 0)) (not (= sum 0)) (not (= scratch 0))) "allocation")
-        (schedules (list (vec 48000 128 0) (vec 44100 128 0) (vec 44100 64 0) (vec 44099 37 0)
-                         (vec 96000 480 0) (vec 16000 960 0) (vec 48000 1 0) (vec 48000 128 2500000))
-                   sched off)
-        (let ((ws (vec samples execs sum scratch)))
-          (stats-cases (list 0 1 2 3 4 5 15 16 17 99 100 101 257 1000 4096) 11400714819323198485 ws)
-          (check-stats (ordered-durations 500 'same nil) ws)
-          (check-stats (ordered-durations 500 'extremes nil) ws)
-          (check-stats (list 18446744073709551615 0 9223372036854775808 9223372036854775807 1 18446744073709551614) ws))
-        (release scratch) (release sum) (release execs) (release samples) (release off) (release sched))
-      (print "[OK] periodic_oracle: 4408 O(1) schedule steps + 33 BFPRT O(n) stats oracle checks passed")
-      0)))
-
-;; Serialize the quoted forms as a standalone Alien program.
-(def- oracle-source ((forms (list any))) -> str
-  (if (null forms) "" (cat (str (car forms)) "\n" (oracle-source (cdr forms)))))
-
-;; Link the Pure Alien oracle with the exact periodic leaf object used by the runner.
-(def- run-periodic-oracle ((root str) (clang str) (tdir str) (periodic-obj str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((src (sh/path-join tdir "periodic_oracle.aln"))
-        (obj (sh/path-join tdir "periodic_oracle.o"))
-        (bin (sh/path-join tdir "periodic_oracle")))
-    (write-file src (oracle-source (periodic-oracle-forms)))
-    (let ((cc (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
-                                  "-O2" "--verify-ir" "--caps" "ffi,io" "--target" (host-alien-target)
-                                  "--file" src "--out-obj" obj) "")))
-      (assert-true (fx= (at cc 0) 0) (cat "compile periodic_oracle failed:\n" (at cc 1) (at cc 2))))
-    (let ((link (sh/exec-cmd (list clang obj periodic-obj "-o" bin) "")))
-      (assert-true (fx= (at link 0) 0) (cat "link periodic_oracle failed:\n" (at link 2))))
-    (let ((r (sh/exec-cmd (list bin) "")))
-      (assert-true (and (fx= (at r 0) 0) (s/contains (at r 1) "4408 O(1) schedule steps + 33 BFPRT"))
-                   (cat "periodic_oracle failed:\n" (at r 1) (at r 2)))
-      (print (s/rstrip-nl (at r 1)))
-      0)))
+;; Compare 4,408 incremental steps and 33 full-sort cases with the linked periodic leaf.
+(def- run-periodic-oracle ((root str) (clang str) (tdir str) (periodic-obj str)) -> i64 (!io !fs-ro !exec)
+  (let ((obj (sh/path-join tdir "periodic_oracle.o"))
+        (bin (sh/path-join tdir "periodic_oracle"))
+        (src (sh/path-join root "tests/audio_rt/linux/periodic_oracle_driver.aln"))
+        (probe (probe/build-probe root tdir clang "periodic_oracle"
+                 (list "adsp_s_sh_period_off" "adsp_s_sh_periodic_base_ns" "adsp_s_sh_periodic_step"
+                       "adsp_s_sh_periodic_stats"))))
+    (compile-aln-driver root src obj)
+    (let ((rc (sh/exec-cmd (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                        "-include" (sh/path-join tdir "adsp_linux_periodic_leaf_s.h")
+                                        "-x" "c" "/dev/null" "-x" "none" obj periodic-obj "-o" bin)
+                                  probe) "")))
+      (assert-true (fx= (at rc 0) 0) (cat "compile periodic leaf header and link oracle failed:\n" (at rc 2))))
+    (let* ((rr (sh/exec-cmd (list bin) ""))
+           (out (s/rstrip-nl (at rr 1))))
+      (assert-true (and (fx= (at rr 0) 0)
+                        (equal out "[OK] periodic_oracle: 4408 O(1) schedule steps + 33 BFPRT O(n) stats oracle checks passed"))
+                   (cat "periodic_oracle failed rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2)))
+      (print out)
+      (probe/check-trap bin "periodic_oracle"))))
 
 ;; Compile and independently MIR-verify a Typed Alien-S `.als` source for `tgt` under `--strict-unpriv --allow-fp-simd`.
 (def- compile-verify-s-fp ((root str) (tgt str) (src str) (obj str) (mir str)) -> i64 (!fs-ro !exec)
@@ -1343,7 +1216,7 @@
         (let ((drv-obj (sh/path-join tdir "linux_rt_driver.o")))
           (compile-aln-driver root (sh/path-join root "tests/audio_rt/linux_rt_driver.aln") drv-obj)
           (link-rt-driver root clang tdir (list drv-obj shim-obj periodic-obj abi-c) nil drv-bin)
-          (check-bad-callback-clean root clang tdir (list drv-obj shim-obj periodic-obj abi-c) drv-bin))
+          (check-bad-callback-clean root clang tdir (list shim-obj periodic-obj abi-c) drv-bin))
         (check-abi-controls root clang "clang" (list "-ferror-limit=0" "-fno-caret-diagnostics") tdir)
         (if (null gcc)
           (print "[SKIP] linux_rt_test (ABI unit controls under gcc): gcc not found")

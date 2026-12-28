@@ -1,0 +1,221 @@
+;;; C ABI regression for missing input buffers, channel 31 and unsigned sample rates.
+;;; Offset access follows the layout pins in adsp_coreaudio_core.c and native_shim_test.aln.
+
+(import bridges.leaf_abi :as abi)
+(extern-c allocate "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c clear "memset" ((p c-ptr) (value i32) (size u64)) -> c-ptr)
+(extern-c allocate-aligned "posix_memalign" ((out c-ptr) (align u64) (size u64)) -> i32)
+(abi/leaf ctx-create "adsp_ca_ctx_create"
+  ((vt c-ptr) (slab c-ptr) (sr u32) (max-frames u32) (speaker-chans u32) (validity u32) (stats c-ptr)) -> c-ptr)
+(abi/leaf ctx-destroy "adsp_ca_ctx_destroy" ((ctx c-ptr)) -> void)
+(abi/leaf publish-ready "adsp_gate_publish_ready" ((gate c-ptr)) -> void)
+(abi/leaf gate-open "adsp_gate_open" ((gate c-ptr)) -> i32)
+(abi/leaf render "adsp_ca_render_callback"
+  ((ctx c-ptr) (flags c-ptr) (time c-ptr) (frames u32) (in c-ptr) (out c-ptr)) -> i32)
+
+;; Return the unit ABI version and one-byte scratch size.
+(def- one () -> i64 1)
+;; Use a stable nonzero layout hash for the fixture.
+(def- layout-hash () -> int 1)
+;; Report no output delay for the fixture.
+(def- no-latency () -> i64 0)
+;; Cap the fixture at 64 frames.
+(def- max64 () -> i64 64)
+;; Require the fixture slab to be aligned to 128 bytes.
+(def- align128 () -> i64 128)
+;; Report the two narrow fixture channels.
+(def- two () -> i64 2)
+;; Report the full width of the wide fixture.
+(def- chans32 () -> i64 32)
+
+;; Stub the unused C ABI entries while making position return frame zero.
+;; Accept prefaulting without touching the already allocated slab.
+(def- no-prefault ((slab int)) -> i64 0)
+;; Accept initialization without modifying the fixture state.
+(def- no-init ((slab int) (rate i64)) -> i64 0)
+;; Ignore parameter updates in this render-only fixture.
+(def- no-param ((slab int) (id i64) (value f64)) -> i64 0)
+;; Ignore table updates in this render-only fixture.
+(def- no-table ((slab int) (id i64) (data int) (n i64)) -> i64 0)
+;; Accept an event batch without enqueueing it.
+(def- no-ring ((slab int) (events int) (count i64)) -> i64 0)
+;; Accept the unused interleaved entry point.
+(def- no-interleaved ((slab int) (src int) (dst int) (n i64)) -> i64 0)
+;; Store the fixture position as zero.
+(def- zero-pos ((slab int) (out int)) -> i64 !ffi (progn (ffi-write-i32 out 0 0) 0))
+
+;; Copy one input channel or sum the first and last channels in the 32-channel case.
+(def- render-fixture ((src int) (last int) (dst int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n)
+    0
+    (let* ((off (fx* i 4))
+           (s (ffi-read-f32 src off))
+           (v (if (= last 0) s (f64+ s (ffi-read-f32 last off)))))
+      (ffi-write-f32 dst off v)
+      (render-fixture src last dst (fx+ i 1) n))))
+
+;; The validity-only kernel copies its synthetic input straight through.
+(def- copy-input ((slab int) (inputs int) (outputs int) (n i64)) -> i64 !ffi
+  (render-fixture (ffi-read-ptr inputs 0) 0 (ffi-read-ptr outputs 0) 0 n))
+
+;; The 32-channel kernel sums input 0 and input 31 so either route can affect output.
+(def- sum-ends ((slab int) (inputs int) (outputs int) (n i64)) -> i64 !ffi
+  (render-fixture (ffi-read-ptr inputs 0) (ffi-read-ptr inputs 248) (ffi-read-ptr outputs 0) 0 n))
+
+;; Populate the public vtable with the same stub values as the original caller.
+(def- init-vtable ((vt int)) -> i64 !ffi
+  (ffi-write-ptr vt 0 (ffi-callback one () -> u32))
+  (ffi-write-ptr vt 8 (ffi-callback layout-hash () -> u64))
+  (ffi-write-ptr vt 16 (ffi-callback align128 () -> u32))
+  (ffi-write-ptr vt 24 (ffi-callback align128 () -> u32))
+  (ffi-write-ptr vt 32 (ffi-callback max64 () -> u32))
+  (ffi-write-ptr vt 40 (ffi-callback one () -> u32))
+  (ffi-write-ptr vt 48 (ffi-callback one () -> u32))
+  (ffi-write-ptr vt 56 (ffi-callback no-latency () -> u32))
+  (ffi-write-ptr vt 64 (ffi-callback no-latency () -> u32))
+  (ffi-write-ptr vt 72 (ffi-callback no-init ((slab c-ptr) (rate u32)) -> i32))
+  (ffi-write-ptr vt 80 (ffi-callback no-param ((slab c-ptr) (id u32) (value f64)) -> i32))
+  (ffi-write-ptr vt 88 (ffi-callback no-table ((slab c-ptr) (id u32) (data c-ptr) (n u32)) -> i32))
+  (ffi-write-ptr vt 96 (ffi-callback no-table ((slab c-ptr) (id u32) (data c-ptr) (n u32)) -> i32))
+  (ffi-write-ptr vt 104 (ffi-callback no-prefault ((slab c-ptr)) -> i32))
+  (ffi-write-ptr vt 112 (ffi-callback zero-pos ((slab c-ptr) (out c-ptr)) -> i32))
+  (ffi-write-ptr vt 120 (ffi-callback no-ring ((slab c-ptr) (events c-ptr) (count u32)) -> i32))
+  (ffi-write-ptr vt 128 (ffi-callback copy-input ((slab c-ptr) (inputs c-ptr) (outputs c-ptr) (n u32)) -> i32))
+  (ffi-write-ptr vt 136 (ffi-callback no-interleaved ((slab c-ptr) (src c-ptr) (dst c-ptr) (n u32)) -> i32))
+  0)
+
+;; Build one public buffer and one list using the pinned ABI.
+(def- format-buffer ((p int) (data int) (size i64)) -> i64 !ffi
+  (ffi-write-i32 p 0 1)
+  (ffi-write-i32 p 4 size)
+  (ffi-write-ptr p 8 data)
+  0)
+
+;; Write the buffer count and the pointer to the buffer records.
+(def- format-list ((p int) (n i64) (buffers int)) -> i64 !ffi
+  (ffi-write-i32 p 0 n)
+  (ffi-write-ptr p 8 buffers)
+  0)
+
+;; Compare four samples without excluding the signed zero accepted by the C caller.
+(def- matches ((audio int) (a f64) (b f64) (c f64) (d f64)) -> bool !ffi
+  (and (f64= (ffi-read-f32 audio 0) a) (f64= (ffi-read-f32 audio 4) b)
+       (f64= (ffi-read-f32 audio 8) c) (f64= (ffi-read-f32 audio 12) d)))
+
+;; Check admission and gap telemetry after each callback.
+(def- counts-match ((ctx int) (stats int) (admitted i64) (last-gap i64) (gaps i64)) -> bool !ffi
+  (and (= (ffi-read-u64 stats 0) admitted) (= (ffi-read-u32 ctx 248) last-gap) (= (ffi-read-u64 stats 64) gaps)))
+
+;; Run calls with an absent list, an absent buffer array, and two valid empty lists.
+(def- validity-callbacks ((ctx int) (stats int) (work int)) -> i64 !ffi
+  (let ((flags work) (audio (+ work 16)) (out (+ work 32)) (ob (+ work 48))
+        (empty (+ work 64)) (present (+ work 80)) (dummy (+ work 96)))
+    (format-buffer ob audio 16)
+    (format-list out 1 ob)
+    (format-list empty 0 0)
+    (format-buffer dummy audio 4)
+    (format-list present 0 dummy)
+    (ffi-write-f32 audio 0 9.0)
+    (ffi-write-f32 audio 4 9.0)
+    (ffi-write-f32 audio 8 9.0)
+    (ffi-write-f32 audio 12 9.0)
+    (cond
+      ((not (fx= (render ctx flags 0 4 0 out) 0)) 3)
+      ((not (matches audio 0.0 0.0 0.0 0.0)) 4)
+      ((not (counts-match ctx stats 1 1 1)) 5)
+      ((not (fx= (render ctx flags 0 4 empty out) 0)) 6)
+      ((not (matches audio 0.0 0.0 0.0 0.0)) 7)
+      ((not (counts-match ctx stats 2 1 2)) 8)
+      ((not (fx= (render ctx flags 0 4 present out) 0)) 9)
+      ((not (matches audio 0.0 1.0 1.0 1.0)) 10)
+      ((not (counts-match ctx stats 3 1 3)) 11)
+      ((not (fx= (render ctx flags 0 4 present out) 0)) 12)
+      ((not (matches audio 1.0 1.0 1.0 1.0)) 13)
+      ((not (counts-match ctx stats 4 0 3)) 14)
+      (t 0))))
+
+;; Check gaps and samples for a validity-only CoreAudio stream.
+(def- check-validity ((vt int) (slab int) (work int)) -> i64 !ffi
+  (let* ((stats work)
+         (ctx (ctx-create vt slab 48000 64 1 1 stats)))
+    (if (= ctx 0)
+      2
+      (let ((_ (publish-ready ctx))
+            (rc (if (fx= (gate-open ctx) 0) 15 (validity-callbacks ctx stats (+ work 96)))))
+        (ctx-destroy ctx)
+        rc))))
+
+;; Supply 32 mono channel buffers backed by four samples each.
+(def- format-channel-buffers ((buffers int) (audio int) (ch i64)) -> i64 !ffi
+  (if (fx= ch 32)
+    0
+    (let ((off (fx* ch 16)))
+      (format-buffer (+ buffers off) (+ audio off) 16)
+      (format-channel-buffers buffers audio (fx+ ch 1)))))
+
+;; Leave only channel 31 contributing after the channel 0 buffer pointer is cleared.
+(def- check-bit31 ((ctx int) (work int)) -> i64 !ffi
+  (let ((in (+ work 16)) (out (+ work 32)) (ob (+ work 48))
+        (ib (+ work 64)) (in-audio (+ work 576)))
+    (format-buffer ob work 16)
+    (format-list out 1 ob)
+    (format-list in 32 ib)
+    (format-channel-buffers ib in-audio 0)
+    (ffi-write-f32 in-audio 0 1.0)
+    (ffi-write-f32 in-audio 4 2.0)
+    (ffi-write-f32 in-audio 8 3.0)
+    (ffi-write-f32 in-audio 12 4.0)
+    (ffi-write-f32 in-audio 496 10.0)
+    (ffi-write-f32 in-audio 500 11.0)
+    (ffi-write-f32 in-audio 504 12.0)
+    (ffi-write-f32 in-audio 508 13.0)
+    (ffi-write-ptr ib 8 0)
+    (cond
+      ((not (fx= (render ctx 0 0 4 in out) 0)) 18)
+      ((not (matches work 10.0 11.0 12.0 13.0)) 19)
+      (t 0))))
+
+;; A sample rate with bit 31 set must remain unsigned through creation.
+(def- check-high-rate ((vt int) (slab int)) -> i64 !ffi
+  (let ((ctx (ctx-create vt slab 2147483649 4 1 0 0)))
+    (if (= ctx 0)
+      20
+      (let ((rc (if (= (ffi-read-u32 ctx 32) 2147483649) 0 20)))
+        (ctx-destroy ctx)
+        rc))))
+
+;; Check the high channel mask and high sample rate with the same reused slab.
+(def- check-wide ((vt int) (slab int) (work int)) -> i64 !ffi
+  (ffi-write-ptr vt 32 (ffi-callback two () -> u32))
+  (ffi-write-ptr vt 40 (ffi-callback chans32 () -> u32))
+  (ffi-write-ptr vt 128 (ffi-callback sum-ends ((slab c-ptr) (inputs c-ptr) (outputs c-ptr) (n u32)) -> i32))
+  (let ((ctx (ctx-create vt slab 48000 4 1 0 0)))
+    (if (= ctx 0)
+      16
+      (let ((rc (cond
+                  ((not (and (= (ffi-read-u32 ctx 20) 32) (= (ffi-read-u32 ctx 28) 0))) 16)
+                  (t
+                   (publish-ready ctx)
+                   (if (fx= (gate-open ctx) 0) 17 (check-bit31 ctx work))))))
+        (ctx-destroy ctx)
+        (if (fx= rc 0) (check-high-rate vt slab) rc)))))
+
+;; Thread aligned slab ownership across both fixture configurations.
+(def main () -> i64 (!ffi !io)
+  (if (abi/negative-request?) (abi/check-negative)
+  (let ((data (allocate 1 1248)))
+    (if (= data 0)
+      21
+      (let ((rc
+              (if (not (fx= (allocate-aligned data 128 128) 0))
+                22
+                (let* ((slab (ffi-read-ptr data 0)) (vt (+ data 8)) (work (+ data 152)))
+                  (clear slab 0 128)
+                  (init-vtable vt)
+                  (let* ((validity (check-validity vt slab work))
+                         (code (if (fx= validity 0) (check-wide vt slab work) validity)))
+                    (release slab)
+                    code)))))
+        (release data)
+        rc)))))

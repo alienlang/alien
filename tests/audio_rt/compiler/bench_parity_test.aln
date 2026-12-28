@@ -6,20 +6,7 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Locate repo root from `dir`.
-(def- find-root ((dir (? str))) -> (? str) !fs-ro
-  (cond
-    ((or (null dir) (equal dir "")) nil)
-    ((sh/file-p (sh/path-join dir "bench/audio_rt/run_bench.aln")) dir)
-    (t
-     (let ((p (sh/dirname dir)))
-       (if (or (equal p dir) (equal p "")) nil (find-root p))))))
-
-;; Resolve repository root using `ALIEN_AUDIO_RT_ROOT` or walking up from cwd.
-(def- repo-root () -> (? str) (!fs-ro !exec)
-  (let ((e (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
-    (if (and (not (null e)) (not (equal e ""))) e (find-root (sh/cwd)))))
+(import audio_rt_host_helpers :only (find-root-at))
 
 ;; Extract the JSON slice for cohort key `key` up to `next-key` (or end of string).
 (def- slice-cohort ((txt str) (key str) (next-key str)) -> str
@@ -79,13 +66,14 @@
 
 ;; Run smoke benchmark parity test (128 iters, 16 warmup, 1 round); returns 0 on pass.
 (def main () -> i64 (!io !fs !fs-ro !exec)
-  (let ((root (repo-root)))
-    (if (null root)
+  (let* ((marker "bench/audio_rt/run_bench.aln")
+         (root (find-root-at (sh/cwd) marker)))
+    (if (not (sh/file-p (sh/path-join root marker)))
       (progn (print-err "[FAIL] could not locate Alien repo root") 1)
       (let* ((runner (sh/path-join root "build/alien-run"))
              (cmd
               (list runner "--lib-dir" (sh/path-join root "lib")
-                    (sh/path-join root "bench/audio_rt/run_bench.aln")
+                    (sh/path-join root marker)
                     "--iters" "128" "--warmup" "16" "--rounds" "1"))
              (r (sh/exec-cmd cmd ""))
              (rc (at r 0))

@@ -4,19 +4,21 @@
 ;;; only the public-header boundary: layout assertions, kernel-vtable macros, private
 ;;; offsets, and the AUv3 static-inline lifecycle thunks.
 
+(import bridges.leaf_abi :as abi)
+
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-create "pthread_create" ((th c-ptr) (a c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
 (extern-c c-join "pthread_join" ((th u64) (r c-ptr)) -> i32)
-(extern-c ab-ctx-get "ab_ctx_get" () -> i64)
-(extern-c ab-ctx-set "ab_ctx_set" ((p i64)) -> i64)
-(extern-c ab-ld32-acq "ab_ld32_acq" ((p c-ptr)) -> i64)
-(extern-c ab-ld32-seq "ab_ld32_seq" ((p c-ptr)) -> i64)
-(extern-c ab-st32-rel "ab_st32_rel" ((p c-ptr) (v i64)) -> i64)
-(extern-c ab-st32-seq "ab_st32_seq" ((p c-ptr) (v i64)) -> i64)
+(abi/leaf ab-ctx-get "ab_ctx_get" () -> i64)
+(abi/leaf ab-ctx-set "ab_ctx_set" ((p i64)) -> i64)
+(abi/leaf ab-ld32-acq "ab_ld32_acq" ((p c-ptr)) -> i64)
+(abi/leaf ab-ld32-seq "ab_ld32_seq" ((p c-ptr)) -> i64)
+(abi/leaf ab-st32-rel "ab_st32_rel" ((p c-ptr) (v i64)) -> i64)
+(abi/leaf ab-st32-seq "ab_st32_seq" ((p c-ptr) (v i64)) -> i64)
 (extern-c hdr-base-vt "ps_base_vt" ((k i32) (out c-ptr)) -> void)
-(extern-c c-w3-rp "adsp_w3_synth64_ring_push_n" ((s c-ptr) (e c-ptr) (n u32)) -> i32)
-(extern-c c-set-hook "adsp_clap_set_load_hook" ((p c-ptr) (fn c-ptr) (u c-ptr)) -> void)
+(abi/leaf c-w3-rp "adsp_w3_synth64_ring_push_n" ((s c-ptr) (e c-ptr) (n u32)) -> i32)
+(abi/leaf c-set-hook "adsp_clap_set_load_hook" ((p c-ptr) (fn c-ptr) (u c-ptr)) -> void)
 
 ;; Context block: fault flag at 0, four 144-byte kernel vtables at 16, and the spy
 ;; ring-push words at 592 (capacity left, calls, last batch, total pushed, largest
@@ -103,6 +105,20 @@
         (ffi-write-ptr c 568 (ffi-callback w3-spy-rp ((s c-ptr) (e c-ptr) (n u32)) -> i32))
         (if (or (fx< k 0) (fx> k 3)) 0 (+ c (fx+ 16 (fx* k 144))))))))
 
+;; Give the independent batch cases the same instrumented vtable.
+(def ps-atomic-vt () -> int !ffi (ps-vt 3))
+
+;; Set the batch limits and reset just the counters requested by the caller.
+(def ps-batch-config ((remaining i64) (max-batch i64) (reset-calls i64) (reset-total i64)) -> i64 !ffi
+  (ps-spy-set 0 remaining)
+  (ps-spy-set 4 max-batch)
+  (if (not (fx= reset-calls 0)) (ps-spy-set 1 0))
+  (if (not (fx= reset-total 0)) (ps-spy-set 3 0))
+  0)
+
+;; Report the selected word from the same batch spy.
+(def ps-batch-word ((slot i64)) -> i64 !ffi (ps-spy-get slot))
+
 ;; Spin until the release word at offset 20 is set.
 (def- wait-rel ((r int)) -> i64 !ffi
   (if (fx= (ab-ld32-acq (+ r 20)) 0) (wait-rel r) 0))
@@ -115,7 +131,7 @@
 ;; Audio pthread: run plugin process (slot 72) and publish its status.
 (def- race-thread ((r int)) -> int !ffi
   (let* ((p (ffi-read-ptr r 0))
-         (st (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (ffi-read-ptr p 72) p (ffi-read-ptr r 8))))
+         (st (abi/call (c-fn (c-ptr c-ptr) -> i32) (ffi-read-ptr p 72) p (ffi-read-ptr r 8))))
     (ab-st32-rel (+ r 28) (fxand st 4294967295))
     (ab-st32-rel (+ r 24) 1)
     0))
@@ -144,7 +160,7 @@
             (wait-hit r)
             (let* ((hit (ab-ld32-acq (+ r 16)))
                    (_ (if (not (fx= hit 0))
-                        (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr p 40) p)))
+                        (abi/call (c-fn (c-ptr) -> void) (ffi-read-ptr p 40) p)))
                    (_r (ab-st32-rel (+ r 20) 1))
                    (jrc (c-join (ffi-read-u64 r 32) 0))
                    (_h (c-set-hook p 0 0))
@@ -158,3 +174,6 @@
 (export-c "ps_spy_get" ps-spy-get ((k i32)) -> i32)
 (export-c "ps_spy_set" ps-spy-set ((k i32) (v i32)) -> void)
 (export-c "ps_clap_pause_race" ps-clap-pause-race ((p c-ptr) (pr c-ptr)) -> i32)
+(export-c "ps_atomic_vt" ps-atomic-vt () -> c-ptr)
+(export-c "ps_batch_config" ps-batch-config ((remaining i64) (max-batch i64) (reset-calls i64) (reset-total i64)) -> i64)
+(export-c "ps_batch_word" ps-batch-word ((slot i64)) -> i64)

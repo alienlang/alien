@@ -11,20 +11,21 @@
 ;;; runner generates only the layout assertions and AUv3 static-inline thunks.
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io`.
 
+(import bridges.leaf_abi :as abi)
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-clap-plugin-create "adsp_clap_plugin_create" ((vt c-ptr) (d c-ptr) (cd c-ptr) (h c-ptr) (q u64)) -> c-ptr)
-(extern-c c-clap-set-off "adsp_clap_set_param_offthread" ((p c-ptr) (pid u32) (val f64)) -> i32)
-(extern-c c-clap-act-mask "adsp_clap_get_active_voice_mask" ((p c-ptr)) -> u64)
-(extern-c c-clap-pend-mask "adsp_clap_get_pending_note_off_mask" ((p c-ptr)) -> u64)
-(extern-c c-auv3-clamp "adsp_auv3_clamp_event_time" ((base i64) (off u32) (nf u32) (ev-ts i64)) -> u32)
-(extern-c c-auv3-render "adsp_auv3_render_c" ((ad c-ptr) (ts i64) (nf u32) (ev c-ptr) (in c-ptr) (out c-ptr)) -> i32)
-(extern-c c-wasapi-init "adsp_wasapi_init"
+(abi/leaf c-clap-plugin-create "adsp_clap_plugin_create" ((vt c-ptr) (d c-ptr) (cd c-ptr) (h c-ptr) (q u64)) -> c-ptr)
+(abi/leaf c-clap-set-off "adsp_clap_set_param_offthread" ((p c-ptr) (pid u32) (val f64)) -> i32)
+(abi/leaf c-clap-act-mask "adsp_clap_get_active_voice_mask" ((p c-ptr)) -> u64)
+(abi/leaf c-clap-pend-mask "adsp_clap_get_pending_note_off_mask" ((p c-ptr)) -> u64)
+(abi/leaf c-auv3-clamp "adsp_auv3_clamp_event_time" ((base i64) (off u32) (nf u32) (ev-ts i64)) -> u32)
+(abi/leaf c-auv3-render "adsp_auv3_render_c" ((ad c-ptr) (ts i64) (nf u32) (ev c-ptr) (in c-ptr) (out c-ptr)) -> i32)
+(abi/leaf c-wasapi-init "adsp_wasapi_init"
           ((sh c-ptr) (vt c-ptr) (rc c-ptr) (rr c-ptr) (cc c-ptr) (cp c-ptr) (share u32) (hv u32) (q u64)) -> i32)
-(extern-c c-wasapi-start "adsp_wasapi_start" ((sh c-ptr) (sr u32)) -> i32)
-(extern-c c-wasapi-pump "adsp_wasapi_pump_once" ((sh c-ptr)) -> i32)
-(extern-c c-wasapi-stop "adsp_wasapi_stop" ((sh c-ptr)) -> i32)
-(extern-c c-wasapi-destroy "adsp_wasapi_destroy" ((sh c-ptr)) -> void)
+(abi/leaf c-wasapi-start "adsp_wasapi_start" ((sh c-ptr) (sr u32)) -> i32)
+(abi/leaf c-wasapi-pump "adsp_wasapi_pump_once" ((sh c-ptr)) -> i32)
+(abi/leaf c-wasapi-stop "adsp_wasapi_stop" ((sh c-ptr)) -> i32)
+(abi/leaf c-wasapi-destroy "adsp_wasapi_destroy" ((sh c-ptr)) -> void)
 
 (extern-c c-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
 (extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
@@ -32,11 +33,14 @@
 (extern-c s-ev-bind "ps_ev_bind" ((in c-ptr)) -> void)
 (extern-c s-clap-pause-race "ps_clap_pause_race" ((p c-ptr) (pr c-ptr)) -> i32)
 (extern-c b-set-fail-rp "ps_set_fail_rp" ((on i32)) -> void)
+(extern-c s-atomic-vt "ps_atomic_vt" () -> c-ptr)
+(extern-c s-batch-config "ps_batch_config" ((remaining i64) (max-batch i64) (reset-calls i64) (reset-total i64)) -> i64)
+(extern-c s-batch-word "ps_batch_word" ((slot i64)) -> i64)
 (extern-c s-vt "ps_vt" ((k i32)) -> c-ptr)
 (extern-c s-off "ps_off" ((k i32)) -> u64)
 (extern-c s-auv3-init "ps_auv3_init" ((ad c-ptr) (d c-ptr) (k i32)) -> i32)
-(extern-c c-auv3-set-off "adsp_auv3_set_param_offthread" ((ad c-ptr) (pid u32) (val f64)) -> i32)
-(extern-c c-auv3-get "adsp_auv3_get_param" ((ad c-ptr) (pid u32) (out c-ptr)) -> i32)
+(abi/leaf c-auv3-set-off "adsp_auv3_set_param_offthread" ((ad c-ptr) (pid u32) (val f64)) -> i32)
+(abi/leaf c-auv3-get "adsp_auv3_get_param" ((ad c-ptr) (pid u32) (out c-ptr)) -> i32)
 (extern-c s-auv3-alloc "ps_auv3_alloc" ((ad c-ptr) (sr u32) (hm u32)) -> i32)
 (extern-c s-auv3-dealloc "ps_auv3_dealloc" ((ad c-ptr)) -> void)
 (extern-c s-auv3-destroy "ps_auv3_destroy" ((ad c-ptr)) -> void)
@@ -79,7 +83,7 @@
 (def- b-clap-close ((h int)) -> i64 !ffi
   (if (= h 0)
     0
-    (progn (call-c-fn (c-fn () -> void) (ffi-read-ptr (ffi-read-ptr h 8) 24))
+    (progn (abi/call (c-fn () -> void) (ffi-read-ptr (ffi-read-ptr h 8) 24))
            (c-dlclose (ffi-read-ptr h 0)) (c-free h) 0)))
 
 ;; dlopen `so` (host `RTLD_NOW | RTLD_LOCAL` from `ps_off` 12), init `clap_entry`, fetch its plugin factory, and write the plugin count.
@@ -89,56 +93,56 @@
          (e (if (= dl 0) 0 (c-dlsym dl "clap_entry"))))
     (cond
       ((= dl 0) (progn (c-free h) 0))
-      ((or (= e 0) (fx< (ffi-read-u32 e 0) 1) (not (call-c-fn (c-fn (c-str) -> bool) (ffi-read-ptr e 16) so)))
+      ((or (= e 0) (fx< (ffi-read-u32 e 0) 1) (not (abi/call (c-fn (c-str) -> bool) (ffi-read-ptr e 16) so)))
        (progn (c-dlclose dl) (c-free h) 0))
       (t (clap-open-factory h dl e out-cnt)))))
 
 ;; Bind factory + `clap_host_t {1.2.0, name "adsp-test-host"}` into handle `h` (or deinit, dlclose, and free).
 (def- clap-open-factory ((h int) (dl int) (e int) (out-cnt int)) -> int !ffi
-  (let ((fac (call-c-fn (c-fn (c-str) -> c-ptr) (ffi-read-ptr e 32) "clap.plugin-factory")))
+  (let ((fac (abi/call (c-fn (c-str) -> c-ptr) (ffi-read-ptr e 32) "clap.plugin-factory")))
     (if (= fac 0)
-      (progn (call-c-fn (c-fn () -> void) (ffi-read-ptr e 24)) (c-dlclose dl) (c-free h) 0)
+      (progn (abi/call (c-fn () -> void) (ffi-read-ptr e 24)) (c-dlclose dl) (c-free h) 0)
       (progn
         (ffi-write-ptr h 0 dl) (ffi-write-ptr h 8 e) (ffi-write-ptr h 16 fac)
         (ffi-write-i32 h 24 1) (ffi-write-i32 h 28 2)
         (ffi-write-bytes (ffi-ptr-add h 112) 15 "adsp-test-host") (ffi-write-ptr h 48 (ffi-ptr-add h 112))
-        (ffi-write-i32 out-cnt 0 (call-c-fn (c-fn (c-ptr) -> u32) (ffi-read-ptr fac 0) fac))
+        (ffi-write-i32 out-cnt 0 (abi/call (c-fn (c-ptr) -> u32) (ffi-read-ptr fac 0) fac))
         h))))
 
 ;; Descriptor id of factory plugin `idx` ("" when the factory returns no descriptor).
 (def- b-clap-desc-id ((h int) (idx i64)) -> (? str) !ffi
   (let* ((fac (ffi-read-ptr h 16))
-         (d (call-c-fn (c-fn (c-ptr u32) -> c-ptr) (ffi-read-ptr fac 8) fac idx)))
+         (d (abi/call (c-fn (c-ptr u32) -> c-ptr) (ffi-read-ptr fac 8) fac idx)))
     (if (= d 0) "" (ffi-read-cstr (ffi-read-ptr d 16) 128))))
 
 ;; `factory->create_plugin(factory, &host, id)`.
 (def- s-clap-create ((h int) (id str)) -> int !ffi
   (let ((fac (ffi-read-ptr h 16)))
-    (call-c-fn (c-fn (c-ptr c-ptr c-str) -> c-ptr) (ffi-read-ptr fac 16) fac (ffi-ptr-add h 24) id)))
+    (abi/call (c-fn (c-ptr c-ptr c-str) -> c-ptr) (ffi-read-ptr fac 16) fac (ffi-ptr-add h 24) id)))
 
 ;; `clap_plugin_t` lifecycle slots: init@16, destroy@24, activate@32, deactivate@40, reset@64, process@72.
-(def- s-clap-init ((p int)) -> i64 !ffi (if (call-c-fn (c-fn (c-ptr) -> bool) (ffi-read-ptr p 16) p) 1 0))
-(def- b-clap-destroy ((p int)) -> i64 !ffi (progn (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr p 24) p) 0))
+(def- s-clap-init ((p int)) -> i64 !ffi (if (abi/call (c-fn (c-ptr) -> bool) (ffi-read-ptr p 16) p) 1 0))
+(def- b-clap-destroy ((p int)) -> i64 !ffi (progn (abi/call (c-fn (c-ptr) -> void) (ffi-read-ptr p 24) p) 0))
 (def- b-clap-act ((p int) (sr f64) (mn i64) (mx i64)) -> i64 !ffi
-  (if (call-c-fn (c-fn (c-ptr f64 u32 u32) -> bool) (ffi-read-ptr p 32) p sr mn mx) 1 0))
-(def- b-clap-deact ((p int)) -> i64 !ffi (progn (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr p 40) p) 0))
-(def- b-clap-reset ((p int)) -> i64 !ffi (progn (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr p 64) p) 0))
-(def- s-clap-process ((p int) (pr int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (ffi-read-ptr p 72) p pr))
+  (if (abi/call (c-fn (c-ptr f64 u32 u32) -> bool) (ffi-read-ptr p 32) p sr mn mx) 1 0))
+(def- b-clap-deact ((p int)) -> i64 !ffi (progn (abi/call (c-fn (c-ptr) -> void) (ffi-read-ptr p 40) p) 0))
+(def- b-clap-reset ((p int)) -> i64 !ffi (progn (abi/call (c-fn (c-ptr) -> void) (ffi-read-ptr p 64) p) 0))
+(def- s-clap-process ((p int) (pr int)) -> i64 !ffi (abi/call (c-fn (c-ptr c-ptr) -> i32) (ffi-read-ptr p 72) p pr))
 
 ;; `plugin->get_extension(plugin, id)` (slot @80).
-(def- clap-ext ((p int) (id str)) -> int !ffi (call-c-fn (c-fn (c-ptr c-str) -> c-ptr) (ffi-read-ptr p 80) p id))
+(def- clap-ext ((p int) (id str)) -> int !ffi (abi/call (c-fn (c-ptr c-str) -> c-ptr) (ffi-read-ptr p 80) p id))
 
 ;; `clap_plugin_params_t::count` (slot @0), or 0 without the params extension.
 (def- s-clap-pcount ((p int)) -> i64 !ffi
   (let ((pm (clap-ext p "clap.params")))
-    (if (= pm 0) 0 (call-c-fn (c-fn (c-ptr) -> u32) (ffi-read-ptr pm 0) p))))
+    (if (= pm 0) 0 (abi/call (c-fn (c-ptr) -> u32) (ffi-read-ptr pm 0) p))))
 
 ;; Param id of `slot` via `get_info` (slot @8) into a 1320-byte `clap_param_info_t`, or -1.
 (def- s-clap-pid ((p int) (slot i64)) -> i64 !ffi
   (let* ((pm (clap-ext p "clap.params"))
          (info (c-calloc 1 1320))
          (id (if (and (not (= pm 0)) (not (= info 0))
-                      (call-c-fn (c-fn (c-ptr u32 c-ptr) -> bool) (ffi-read-ptr pm 8) p slot info))
+                      (abi/call (c-fn (c-ptr u32 c-ptr) -> bool) (ffi-read-ptr pm 8) p slot info))
                (ffi-read-u32 info 0)
                -1)))
     (c-free info)
@@ -147,24 +151,24 @@
 ;; `get_value` (slot @16) into `*ov`; 1 on success.
 (def- b-clap-pget ((p int) (pid i64) (ov int)) -> i64 !ffi
   (let ((pm (clap-ext p "clap.params")))
-    (if (and (not (= pm 0)) (call-c-fn (c-fn (c-ptr u32 c-ptr) -> bool) (ffi-read-ptr pm 16) p pid ov)) 1 0)))
+    (if (and (not (= pm 0)) (abi/call (c-fn (c-ptr u32 c-ptr) -> bool) (ffi-read-ptr pm 16) p pid ov)) 1 0)))
 
 ;; `text_to_value` (slot @32) into `*ov`; 1 on success.
 (def- b-clap-pt2v ((p int) (pid i64) (txt str) (ov int)) -> i64 !ffi
   (let ((pm (clap-ext p "clap.params")))
-    (if (and (not (= pm 0)) (call-c-fn (c-fn (c-ptr u32 c-str c-ptr) -> bool) (ffi-read-ptr pm 32) p pid txt ov)) 1 0)))
+    (if (and (not (= pm 0)) (abi/call (c-fn (c-ptr u32 c-str c-ptr) -> bool) (ffi-read-ptr pm 32) p pid txt ov)) 1 0)))
 
 ;; `flush(plugin, in, NULL)` (slot @40) when the params extension exists.
 (def- s-clap-flush ((p int) (in int)) -> i64 !ffi
   (let ((pm (clap-ext p "clap.params")))
-    (if (= pm 0) 0 (progn (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> void) (ffi-read-ptr pm 40) p in (ffi-null-ptr)) 0))))
+    (if (= pm 0) 0 (progn (abi/call (c-fn (c-ptr c-ptr c-ptr) -> void) (ffi-read-ptr pm 40) p in (ffi-null-ptr)) 0))))
 
 ;; `clap_plugin_state_t` load (slot @8, `is-ld` 1) or save (slot @0) over stream `st`; -1 without the extension.
 (def- s-clap-state-io ((p int) (st int) (is-ld i64)) -> i64 !ffi
   (let ((sx (clap-ext p "clap.state")))
     (cond
       ((= sx 0) -1)
-      ((call-c-fn (c-fn (c-ptr c-ptr) -> bool) (ffi-read-ptr sx (if (fx= is-ld 0) 0 8)) p st) 1)
+      ((abi/call (c-fn (c-ptr c-ptr) -> bool) (ffi-read-ptr sx (if (fx= is-ld 0) 0 8)) p st) 1)
       (t 0))))
 
 ;; ---- CLAP events, event lists, and process blocks in foreign memory (LP64 CLAP v1.2 ABI) ----
@@ -433,6 +437,143 @@
         ((= p 0) 0)
         ((fx= (s-clap-init p) 1) p)
         (t (progn (b-clap-destroy p) 0))))))
+
+;; Create the three-parameter synth over the batch-spy vtable.
+(def- create-batch-plugin ((work int)) -> int !ffi
+  (let ((id (+ work 176)) (name (+ work 208)) (cd (+ work 88)) (desc (+ work 32))
+        (vt (s-atomic-vt)))
+    (if (= vt 0)
+      0
+      (progn
+        (ffi-write-bytes id 31 "org.alien.test.atomic_batch")
+        (ffi-write-bytes name 15 "AtomicBatch")
+        (put-plugin-desc work desc id name 0 0)
+        (ffi-write-i32 work 0 16)
+        (ffi-write-i32 work 8 3)
+        (ffi-write-i32 work 12 2)
+        (ffi-write-i32 work 20 1)
+        (ffi-write-i32 cd 0 1)
+        (ffi-write-i32 cd 4 2)
+        (ffi-write-ptr cd 16 id)
+        (ffi-write-ptr cd 24 name)
+        (c-clap-plugin-create vt desc cd (ffi-null-ptr) 500000000)))))
+
+;; Fill the fixture's 40-byte core-space note-expression record.
+(def- mk-note-expression ((event int) (id i64) (channel i64) (key i64) (value f64)) -> i64 !ffi
+  (ffi-memset event 0 40)
+  (ffi-write-i32 event 0 40)
+  (ffi-write-i32 event 4 0)
+  (ffi-write-u16 event 8 0)
+  (ffi-write-u16 event 10 4)
+  (ffi-write-i32 event 16 0)
+  (ffi-write-i32 event 20 id)
+  (ffi-write-u16 event 24 0)
+  (ffi-write-u16 event 26 (fxand channel 65535))
+  (ffi-write-u16 event 28 (fxand key 65535))
+  (ffi-write-f64 event 32 value)
+  0)
+
+;; Dispatch through the real CLAP plugin vtable with both voice masks observed.
+(def- batch-masks-match ((p int) (active i64) (pending i64)) -> bool !ffi
+  (and (= (c-clap-act-mask p) active) (= (c-clap-pend-mask p) pending)))
+
+;; Check whole-batch admission, saturated rejection and pending Note-Off retry.
+(def- batch-capacity-cases ((p int) (pb int) (items int) (event int)) -> i64 !ffi
+  (s-batch-config 3 64 1 1)
+  (mk-note event 0 0 1 0 60 0.75)
+  (ffi-write-ptr items 0 event)
+  (proc-events pb items 1)
+  (cond
+    ((not (fx= (s-clap-process p pb) 1)) 11)
+    ((not (and (fx= (s-batch-word 1) 1) (fx= (s-batch-word 2) 3) (fx= (s-batch-word 3) 3))) 12)
+    ((not (and (fx= (s-batch-word 5) 0) (fx= (s-batch-word 6) 1) (fx= (s-batch-word 7) 2))) 13)
+    ((not (= (c-clap-act-mask p) 1)) 14)
+    (t
+     (s-batch-config 2 64 1 1)
+     (mk-note event 0 0 2 0 64 0.9)
+     (cond
+       ((not (fx= (s-clap-process p pb) 1)) 21)
+       ((not (and (fx= (s-batch-word 1) 1) (fx= (s-batch-word 2) 3)
+                  (fx= (s-batch-word 3) 0) (fx= (s-batch-word 0) 2))) 22)
+       ((not (= (c-clap-act-mask p) 1)) 23)
+       ((not (= (c-clap-pend-mask p) 0)) 24)
+       (t
+        (s-batch-config 0 64 1 0)
+        (mk-note event 1 0 1 0 60 0.0)
+        (cond
+          ((not (fx= (s-clap-process p pb) 1)) 31)
+          ((not (batch-masks-match p 1 1)) 32)
+          (t
+           (s-batch-config 16 64 0 0)
+           (ffi-write-ptr pb 48 0)
+           (cond
+             ((not (fx= (s-clap-process p pb) 1)) 41)
+             ((not (batch-masks-match p 0 0)) 42)
+             (t 0)))))))))
+
+;; Copy aligned notes into 4-byte-aligned event storage before trapping UBSan dispatch.
+(def- batch-misaligned-case ((p int) (pb int) (items int) (note int) (storage int)) -> i64 !ffi
+  (let ((on (+ storage 4)) (expression (+ storage 52)))
+    (if (not (and (= (mod on 8) 4) (= (mod expression 8) 4)))
+      50
+      (progn
+        (mk-note note 0 0 9 0 62 0.8)
+        (ffi-memcpy on note 40)
+        (mk-note-expression note 9 0 62 0.5)
+        (ffi-memcpy expression note 40)
+        (ffi-write-ptr items 0 on)
+        (ffi-write-ptr items 8 expression)
+        (proc-events pb items 2)
+        (s-batch-config 16 64 0 1)
+        (cond
+          ((not (fx= (s-clap-process p pb) 1)) 51)
+          ((not (and (fx= (s-batch-word 3) 4) (= (c-clap-act-mask p) 1))) 52)
+          (t 0))))))
+
+;; Force ADSP_ERR_ARG on the group push and check all wildcard events are delivered.
+(def- batch-group-case ((p int) (pb int) (items int) (notes int)) -> i64 !ffi
+  (let ((b (+ notes 40)) (c (+ notes 80)))
+    (ffi-memset notes 0 40)
+    (mk-note notes 0 0 10 0 60 0.7)
+    (mk-note b 0 0 11 0 61 0.7)
+    (mk-note c 0 0 12 0 62 0.7)
+    (ffi-write-ptr items 0 notes)
+    (ffi-write-ptr items 8 b)
+    (ffi-write-ptr items 16 c)
+    (proc-events pb items 3)
+    (s-batch-config 32 64 0 0)
+    (cond
+      ((not (and (fx= (s-clap-process p pb) 1) (= (c-clap-act-mask p) 15))) 61)
+      (t
+       (mk-note-expression notes -1 -1 -1 0.25)
+       (mk-note b 1 0 -1 -1 -1 0.0)
+       (proc-events pb items 2)
+       (s-batch-config 32 2 0 1)
+       (cond
+         ((not (fx= (s-clap-process p pb) 1)) 62)
+         ((not (and (fx= (s-batch-word 3) 8) (batch-masks-match p 0 0))) 63)
+         (t 0))))))
+
+;; Run the regression separately so the original suite's other CLAP cases start with a fresh context.
+(def- test-clap-atomic-batch () -> i64 !ffi
+  (let* ((work (c-calloc 1 1536))
+         (pb (proc-new))
+         (p (if (or (= work 0) (= pb 0)) 0 (create-batch-plugin work)))
+         (active (and (not (= p 0)) (fx= (s-clap-init p) 1) (fx= (b-clap-act p 48000.0 1 128) 1)))
+         (rc (if (not active)
+               10
+               (let ((items (+ work 224)) (notes (+ work 256)))
+                 (proc-outs pb 128 (+ work 512) (+ work 1024))
+                 (let ((early (batch-capacity-cases p pb items notes)))
+                   (if (not (fx= early 0))
+                     early
+                     (let ((aligned (batch-misaligned-case p pb items notes (+ work 384))))
+                       (if (fx= aligned 0) (batch-group-case p pb items notes) aligned))))))))
+    (if active (b-clap-deact p))
+    (if (not (= p 0)) (b-clap-destroy p))
+    (c-free pb)
+    (c-free work)
+    rc))
 
 ;; ---- AUv3 adapter env `{ad, desc, reused_ptr[2], reused_bytes[2]}` over the C render helper ----
 
@@ -1621,16 +1762,23 @@
 ;; Entry point: `<bin> <clap_plugin.so> <host-target>`. The runner names the target
 ;; because only x86-64 Linux has the MXCSR phase, and the driver has no exec cap.
 ;; A fourth argument marks the Valgrind run, which doesn't model FP exception flags.
+;; Run the loadable plugin suites, or the independent atomic-batch lane.
 (def main () -> i64 (!io !ffi)
-  (let ((av (sys-argv)))
-    (if (fx< (len av) 3)
-      (progn (print-err "usage: plugin_shim_driver <clap_plugin.so> <host-target>") 2)
-      (let* ((f1 (test-clap-so (nth 1 av)))
-             (f2 (test-clap-slots64))
-             (f3 (fx+ (test-auv3-render) (test-auv3-calls)))
-             (f4 (test-wasapi))
-             (f5 (test-clap-atomic))
-             (f6 (test-plugin-leaves (nth 2 av) (fx> (len av) 3))))
-        (if (fx= (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ f5 f6)) 0)
-          (progn (print "plugin_shim_test: ALL CHECKS PASSED") 0)
-          1)))))
+  (if (abi/negative-request?) (abi/check-negative)
+    (let ((av (sys-argv)))
+      (cond
+        ((and (fx= (len av) 2) (equal (nth 1 av) "--atomic-batch"))
+         (test-clap-atomic-batch))
+        ((fx< (len av) 3)
+         (print-err "usage: plugin_shim_driver <clap_plugin.so> <host-target> | --atomic-batch")
+         2)
+        (t
+         (let* ((f1 (test-clap-so (nth 1 av)))
+                (f2 (test-clap-slots64))
+                (f3 (fx+ (test-auv3-render) (test-auv3-calls)))
+                (f4 (test-wasapi))
+                (f5 (test-clap-atomic))
+                (f6 (test-plugin-leaves (nth 2 av) (fx> (len av) 3))))
+           (if (fx= (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ f5 f6)) 0)
+             (progn (print "plugin_shim_test: ALL CHECKS PASSED") 0)
+             1)))))))
