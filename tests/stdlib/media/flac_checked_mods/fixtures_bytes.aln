@@ -1,0 +1,54 @@
+;;; tests/stdlib/media/flac_checked_mods/fixtures_bytes.aln -- Byte conversion, copying, comparison and fixed-width writes for the checked FLAC suite.
+
+(module flac_checked_mods.fixtures_bytes
+  (export u8-str copy-bytes u8-slice-str all-byte-eq? all-i64-eq? set-be16 set-be24 set-be32 set-le32)
+
+  ;; Copy byte string `s` into `!u8-vec` starting at index `i`.
+  (def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+  ;; Convert byte string `s` into a `u8-vec`.
+  (def u8-str ((s str)) -> u8-vec
+    (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+  ;; Copy `src[soff..soff+n)` into `dst[doff..doff+n)`.
+  (def copy-bytes ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      dst
+      (copy-bytes (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
+
+  ;; Extract `buf[off..off+n)` as a `str` for `lib/flac.aln` interop.
+  (def u8-slice-str ((buf &u8-vec) (off i64) (n i64)) -> str
+    (bytes-from-tvec (copy-bytes (u8-vec-make n 0) 0 buf off 0 n) 0 n))
+
+  ;; Compare `buf[off..off+n)` against constant byte `v`.
+  (def all-byte-eq? ((buf &u8-vec) (off i64) (i i64) (n i64) (v i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (u8-vec-ref buf (fx+ off i)) v)) nil)
+      (t (all-byte-eq? buf off (fx+ i 1) n v))))
+
+  ;; Compare all `n` slots of `i64-vec` `m` against constant `v`.
+  (def all-i64-eq? ((m &i64-vec) (i i64) (n i64) (v i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (i64-vec-ref m i) v)) nil)
+      (t (all-i64-eq? m (fx+ i 1) n v))))
+
+  ;; Write big-endian u16 / u24 / u32 and little-endian u32 into `!u8-vec`.
+  (def set-be16 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (u8-vec-set (u8-vec-set out p (fxand (fxshr v 8) 255)) (fx+ p 1) (fxand v 255)))
+
+  (def set-be24 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (u8-vec-set (set-be16 out p (fxshr v 8)) (fx+ p 2) (fxand v 255)))
+
+  (def set-be32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (set-be16 (set-be16 out p (fxshr v 16)) (fx+ p 2) (fxand v 65535)))
+
+  (def set-le32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set (u8-vec-set out p (fxand v 255)) (fx+ p 1) (fxand (fxshr v 8) 255))
+        (fx+ p 2) (fxand (fxshr v 16) 255))
+      (fx+ p 3) (fxand (fxshr v 24) 255)))
+)

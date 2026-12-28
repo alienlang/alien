@@ -1,0 +1,72 @@
+;;; tests/stdlib/media/gif_checked_mods/fixtures_bytes.aln -- Byte vector conversion, comparison, cloning and concatenation for the checked GIF suite.
+
+(module gif_checked_mods.fixtures_bytes
+  (export u8-from-str u8-slice-to-str u8-eq? all-i64-neg1? clone-u8 u8-of u8-concat)
+
+  ;; Copy ASCII string `s` into `!u8-vec` starting at index `i`.
+  (def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+  ;; Convert string `s` into a `u8-vec`.
+  (def u8-from-str ((s str)) -> u8-vec
+    (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+  ;; Copy `buf[pos..pos+n)` into `!strbuf` for `lib/image_mods/gif.aln` decoding.
+  (def- u8-slice-to-str-loop ((sb !strbuf) (buf u8-vec) (i i64) (end i64)) -> !strbuf
+    (if (fx>= i end)
+      sb
+      (u8-slice-to-str-loop (strbuf-push-byte! sb (u8-vec-ref buf i)) buf (fx+ i 1) end)))
+
+  ;; Convert `buf[pos..pos+n)` into a binary `str`.
+  (def u8-slice-to-str ((buf u8-vec) (pos i64) (n i64)) -> str
+    (strbuf-to-str (u8-slice-to-str-loop (strbuf-new n) buf pos (fx+ pos n))))
+
+  ;; Compare two `u8-vec`s byte-for-byte over `[i..n)`.
+  (def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+      (t (u8-eq-loop a b (fx+ i 1) n))))
+
+  ;; True iff `a` and `b` have identical length and bytes.
+  (def u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+    (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+  ;; True iff all `n` slots of `v` equal `-1`.
+  (def all-i64-neg1? ((v i64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (i64-vec-ref v i) -1)) nil)
+      (t (all-i64-neg1? v (fx+ i 1) n))))
+
+  ;; Copy `src[0..n)` into `dst[dp..dp+n)`.
+  (def- copy-bytes ((dst !u8-vec) (dp i64) (src u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      dst
+      (copy-bytes (u8-vec-set dst (fx+ dp i) (u8-vec-ref src i)) dp src (fx+ i 1) n)))
+
+  ;; Clone a `u8-vec` into a mutable `!u8-vec`.
+  (def clone-u8 ((src u8-vec)) -> !u8-vec
+    (copy-bytes (u8-vec-make (u8-vec-len src) 0) 0 src 0 (u8-vec-len src)))
+
+  ;; Build a `u8-vec` from a list of byte values.
+  (def- u8-list-loop ((out !u8-vec) (i i64) (xs (list i64))) -> !u8-vec
+    (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (fx+ i 1) (cdr xs))))
+
+  (def u8-of ((xs (list i64))) -> u8-vec
+    (u8-list-loop (u8-vec-make (length xs) 0) 0 xs))
+
+  ;; Concatenate a list of `u8-vec` chunks into one `u8-vec`.
+  (def- concat-len ((parts (list u8-vec)) (acc i64)) -> i64
+    (if (null parts) acc (concat-len (cdr parts) (fx+ acc (u8-vec-len (car parts))))))
+
+  (def- concat-loop ((out !u8-vec) (p i64) (parts (list u8-vec))) -> !u8-vec
+    (if (null parts)
+      out
+      (let* ((c (car parts))
+             (n (u8-vec-len c)))
+        (concat-loop (copy-bytes out p c 0 n) (fx+ p n) (cdr parts)))))
+
+  (def u8-concat ((parts (list u8-vec))) -> u8-vec
+    (concat-loop (u8-vec-make (concat-len parts 0) 0) 0 parts))
+)

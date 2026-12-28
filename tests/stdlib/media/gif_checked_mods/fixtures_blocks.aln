@@ -1,0 +1,42 @@
+;;; tests/stdlib/media/gif_checked_mods/fixtures_blocks.aln -- GIF header, image descriptor, LZW and extension block builders.
+
+(module gif_checked_mods.fixtures_blocks
+  (export mk-hdr mk-img-desc mk-lzw mk-gce mk-app-ext mk-plain-ext mk-comment-ext)
+  (import gif_checked_mods.fixtures_bytes :only (u8-of))
+
+  ;; Build a 13-byte GIF header + LSD (`ver` = 87 or 89).
+  (def mk-hdr ((ver i64) (sw i64) (sh i64) (packed i64) (bg i64)) -> u8-vec
+    (u8-of (list 71 73 70 56 (if (fx= ver 87) 55 57) 97
+                 (fxand sw 255) (fxand (fxshr sw 8) 255)
+                 (fxand sh 255) (fxand (fxshr sh 8) 255)
+                 packed bg 0)))
+
+  ;; Build a 10-byte Image Descriptor (`0x2C`).
+  (def mk-img-desc ((left i64) (top i64) (w i64) (h i64) (packed i64)) -> u8-vec
+    (u8-of (list 44
+                 (fxand left 255) (fxand (fxshr left 8) 255)
+                 (fxand top 255) (fxand (fxshr top 8) 255)
+                 (fxand w 255) (fxand (fxshr w 8) 255)
+                 (fxand h 255) (fxand (fxshr h 8) 255)
+                 packed)))
+
+  ;; Minimal valid LZW block with `min_code_size = mcs` and 2-byte payload `[68, 1]`.
+  (def mk-lzw ((mcs i64)) -> u8-vec
+    (u8-of (list mcs 2 68 1 0)))
+
+  ;; Standard 8-byte Graphic Control Extension (`0x21 0xF9 0x04 ... 0x00`).
+  (def mk-gce () -> u8-vec
+    (u8-of (list 33 249 4 0 10 0 0 0)))
+
+  ;; Standard Netscape 2.0 Application Extension (`0x21 0xFF 0x0B NETSCAPE2.0 0x03 0x01 0x00 0x00 0x00`).
+  (def mk-app-ext () -> u8-vec
+    (u8-of (list 33 255 11 78 69 84 83 67 65 80 69 50 46 48 3 1 0 0 0)))
+
+  ;; Standard Plain Text Extension (`0x21 0x01 0x0C <12B> 0x02 'H' 'i' 0x00`).
+  (def mk-plain-ext () -> u8-vec
+    (u8-of (list 33 1 12 0 0 0 0 8 0 8 0 8 8 0 1 2 72 105 0)))
+
+  ;; Standard Comment Extension (`0x21 0xFE 0x02 'O' 'K' 0x00`).
+  (def mk-comment-ext () -> u8-vec
+    (u8-of (list 33 254 2 79 75 0)))
+)

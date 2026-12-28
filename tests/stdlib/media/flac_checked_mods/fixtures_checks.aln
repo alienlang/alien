@@ -1,0 +1,32 @@
+;;; tests/stdlib/media/flac_checked_mods/fixtures_checks.aln -- CRC parity over every byte and short metadata clearing checks.
+
+(module flac_checked_mods.fixtures_checks
+  (export check-crc-all-bytes check-short-meta-loop)
+  (import flac_crc :as fc)
+  (import flac_checked :as flc)
+  (import flac_checked_mods.fixtures_bytes :only (u8-slice-str all-i64-eq?))
+
+  ;; Verify CRC-8 and CRC-16 against `lib/flac_crc.aln` for every single byte 0..255.
+  (def check-crc-all-bytes ((tb8 i64-vec) (tb16 i64-vec) (b i64)) -> bool
+    (if (fx>= b 256)
+      t
+      (let* ((v (u8-vec-make 1 b))
+             (s (u8-slice-str v 0 1)))
+        (if (and (fx= (flc/flac-crc8 v 0 1) (fc/crc8-with tb8 s 0 1))
+                 (fx= (flc/flac-crc16 v 0 1) (fc/crc16 tb16 s 0 1)))
+          (check-crc-all-bytes tb8 tb16 (fx+ b 1))
+          nil))))
+
+  ;; Verify short dirty `777` meta clearing for all lengths `0..9`.
+  (def check-short-meta-loop ((buf &u8-vec) (k i64)) -> bool
+    (if (fx>= k 10)
+      t
+      (let* (((m0 !i64-vec) (i64-vec-make k 777))
+             ((m1 !i64-vec) (flc/flac-validate-into buf 0 (u8-vec-len buf) 0 16 192000 8 65535 1000000 64 65536 m0))
+             ((p0 !i64-vec) (i64-vec-make k 777))
+             ((p1 !i64-vec) (flc/flac-parse-streaminfo-into buf 0 (u8-vec-len buf) 192000 8 65535 1000000 p0)))
+        (if (and (fx= (flc/flac-meta-rc m1) -1) (all-i64-eq? m1 0 k -1)
+                 (fx= (flc/flac-meta-rc p1) -1) (all-i64-eq? p1 0 k -1))
+          (check-short-meta-loop buf (fx+ k 1))
+          nil))))
+)

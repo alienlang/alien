@@ -1,122 +1,50 @@
 ;;; tests/stdlib/media/flac_checked_mods/fixtures.aln -- Byte builders, stream fixtures and shared checks for the checked FLAC suite.
 
 (module flac_checked_mods.fixtures
-  (import flac_crc :as fc)
-  (import flac_checked :as flc)
   (export u8-str copy-bytes u8-slice-str all-byte-eq? all-i64-eq? set-be16 set-be32 set-le32 check-crc-all-bytes mk-si-only mk-stream-with-block mk-stream-with-two-blocks mk-stream-with-frame check-short-meta-loop)
-
-  ;; Copy byte string `s` into `!u8-vec` starting at index `i`.
-  (def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+  (import flac_checked_mods.fixtures_bytes :as by)
+  (import flac_checked_mods.fixtures_streams :as st)
+  (import flac_checked_mods.fixtures_checks :as ck)
 
   ;; Convert byte string `s` into a `u8-vec`.
-  (def u8-str ((s str)) -> u8-vec
-    (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+  (def u8-str ((s str)) -> u8-vec (by/u8-str s))
 
   ;; Copy `src[soff..soff+n)` into `dst[doff..doff+n)`.
-  (def copy-bytes ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n)
-      dst
-      (copy-bytes (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
+  (def copy-bytes ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (i i64) (n i64)) -> !u8-vec (by/copy-bytes dst doff src soff i n))
 
   ;; Extract `buf[off..off+n)` as a `str` for `lib/flac.aln` interop.
-  (def u8-slice-str ((buf &u8-vec) (off i64) (n i64)) -> str
-    (bytes-from-tvec (copy-bytes (u8-vec-make n 0) 0 buf off 0 n) 0 n))
+  (def u8-slice-str ((buf &u8-vec) (off i64) (n i64)) -> str (by/u8-slice-str buf off n))
 
   ;; Compare `buf[off..off+n)` against constant byte `v`.
-  (def all-byte-eq? ((buf &u8-vec) (off i64) (i i64) (n i64) (v i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (fx= (u8-vec-ref buf (fx+ off i)) v)) nil)
-      (t (all-byte-eq? buf off (fx+ i 1) n v))))
+  (def all-byte-eq? ((buf &u8-vec) (off i64) (i i64) (n i64) (v i64)) -> bool (by/all-byte-eq? buf off i n v))
 
   ;; Compare all `n` slots of `i64-vec` `m` against constant `v`.
-  (def all-i64-eq? ((m &i64-vec) (i i64) (n i64) (v i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (fx= (i64-vec-ref m i) v)) nil)
-      (t (all-i64-eq? m (fx+ i 1) n v))))
+  (def all-i64-eq? ((m &i64-vec) (i i64) (n i64) (v i64)) -> bool (by/all-i64-eq? m i n v))
 
-  ;; Write big-endian u16 / u24 / u32 and little-endian u32 into `!u8-vec`.
-  (def set-be16 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
-    (u8-vec-set (u8-vec-set out p (fxand (fxshr v 8) 255)) (fx+ p 1) (fxand v 255)))
+  ;; Write a big-endian u16 into `!u8-vec` at `p`.
+  (def set-be16 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec (by/set-be16 out p v))
 
-  (def- set-be24 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
-    (u8-vec-set (set-be16 out p (fxshr v 8)) (fx+ p 2) (fxand v 255)))
+  ;; Write a big-endian u32 into `!u8-vec` at `p`.
+  (def set-be32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec (by/set-be32 out p v))
 
-  (def set-be32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
-    (set-be16 (set-be16 out p (fxshr v 16)) (fx+ p 2) (fxand v 65535)))
-
-  (def set-le32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
-    (u8-vec-set
-      (u8-vec-set
-        (u8-vec-set (u8-vec-set out p (fxand v 255)) (fx+ p 1) (fxand (fxshr v 8) 255))
-        (fx+ p 2) (fxand (fxshr v 16) 255))
-      (fx+ p 3) (fxand (fxshr v 24) 255)))
+  ;; Write a little-endian u32 into `!u8-vec` at `p`.
+  (def set-le32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec (by/set-le32 out p v))
 
   ;; Verify CRC-8 and CRC-16 against `lib/flac_crc.aln` for every single byte 0..255.
-  (def check-crc-all-bytes ((tb8 i64-vec) (tb16 i64-vec) (b i64)) -> bool
-    (if (fx>= b 256)
-      t
-      (let* ((v (u8-vec-make 1 b))
-             (s (u8-slice-str v 0 1)))
-        (if (and (fx= (flc/flac-crc8 v 0 1) (fc/crc8-with tb8 s 0 1))
-                 (fx= (flc/flac-crc16 v 0 1) (fc/crc16 tb16 s 0 1)))
-          (check-crc-all-bytes tb8 tb16 (fx+ b 1))
-          nil))))
+  (def check-crc-all-bytes ((tb8 i64-vec) (tb16 i64-vec) (b i64)) -> bool (ck/check-crc-all-bytes tb8 tb16 b))
 
   ;; Build a minimal 42-byte `"fLaC"` + STREAMINFO stream (optional `is-last` flag on STREAMINFO).
-  (def mk-si-only ((is-last bool) (rate i64) (ch i64) (bps i64) (minb i64) (maxb i64)
-                    (minf i64) (maxf i64) (total i64)) -> u8-vec
-    (let* ((w (fxor (fxor (fxshl rate 12) (fxshl (fx- ch 1) 9))
-                    (fxor (fxshl (fx- bps 1) 4) (fxand (fxshr total 32) 15))))
-           ((b0 !u8-vec) (u8-vec-make 42 0))
-           ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b0 0 102) 1 76) 2 97) 3 67))
-           ((b2 !u8-vec) (set-be24 (u8-vec-set b1 4 (if is-last 128 0)) 5 34))
-           ((b3 !u8-vec) (set-be16 (set-be16 b2 8 minb) 10 maxb))
-           ((b4 !u8-vec) (set-be24 (set-be24 b3 12 minf) 15 maxf)))
-      (set-be32 (set-be32 b4 18 w) 22 (fxand total 4294967295))))
+  (def mk-si-only ((is-last bool) (rate i64) (ch i64) (bps i64) (minb i64) (maxb i64) (minf i64) (maxf i64) (total i64)) -> u8-vec (st/mk-si-only is-last rate ch bps minb maxb minf maxf total))
 
   ;; Append one metadata block `(is-last, ty, payload)` after a non-LAST STREAMINFO.
-  (def mk-stream-with-block ((ty i64) (is-last bool) (payload &u8-vec)) -> u8-vec
-    (let* ((si (mk-si-only nil 44100 2 16 1152 4096 0 0 4096))
-           (plen (u8-vec-len payload))
-           ((out !u8-vec) (copy-bytes (u8-vec-make (fx+ 46 plen) 0) 0 si 0 0 42))
-           ((out1 !u8-vec) (set-be24 (u8-vec-set out 42 (fxor (if is-last 128 0) ty)) 43 plen)))
-      (copy-bytes out1 46 payload 0 0 plen)))
+  (def mk-stream-with-block ((ty i64) (is-last bool) (payload &u8-vec)) -> u8-vec (st/mk-stream-with-block ty is-last payload))
 
   ;; Append two metadata blocks `(ty1, p1)` then LAST `(ty2, p2)` after a non-LAST STREAMINFO.
-  (def mk-stream-with-two-blocks ((ty1 i64) (p1 &u8-vec) (ty2 i64) (p2 &u8-vec)) -> u8-vec
-    (let* ((si (mk-si-only nil 44100 2 16 1152 4096 0 0 4096))
-           (l1 (u8-vec-len p1))
-           (l2 (u8-vec-len p2))
-           (off2 (fx+ 46 l1))
-           ((out !u8-vec) (copy-bytes (u8-vec-make (fx+ (fx+ 50 l1) l2) 0) 0 si 0 0 42))
-           ((o1 !u8-vec) (copy-bytes (set-be24 (u8-vec-set out 42 ty1) 43 l1) 46 p1 0 0 l1))
-           ((o2 !u8-vec) (set-be24 (u8-vec-set o1 off2 (fxor 128 ty2)) (fx+ off2 1) l2)))
-      (copy-bytes o2 (fx+ off2 4) p2 0 0 l2)))
+  (def mk-stream-with-two-blocks ((ty1 i64) (p1 &u8-vec) (ty2 i64) (p2 &u8-vec)) -> u8-vec (st/mk-stream-with-two-blocks ty1 p1 ty2 p2))
 
   ;; Append a valid CRC-8-checked frame header after a LAST STREAMINFO (`42 + hlen` bytes).
-  (def mk-stream-with-frame ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (extra &u8-vec) (corrupt-crc bool)) -> u8-vec
-    (let* ((si (mk-si-only t 44100 2 16 1152 4096 0 0 4096))
-           (elen (u8-vec-len extra))
-           (hlen (fx+ 5 elen))
-           ((out !u8-vec) (copy-bytes (u8-vec-make (fx+ 42 hlen) 0) 0 si 0 0 42))
-           ((o1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set out 42 b0) 43 b1) 44 b2) 45 b3))
-           ((o2 !u8-vec) (copy-bytes o1 46 extra 0 0 elen))
-           (c8 (flc/flac-crc8 o2 42 (fx+ 4 elen))))
-      (u8-vec-set o2 (fx+ 46 elen) (if corrupt-crc (fxxor c8 1) c8))))
+  (def mk-stream-with-frame ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (extra &u8-vec) (corrupt-crc bool)) -> u8-vec (st/mk-stream-with-frame b0 b1 b2 b3 extra corrupt-crc))
 
   ;; Verify short dirty `777` meta clearing for all lengths `0..9`.
-  (def check-short-meta-loop ((buf &u8-vec) (k i64)) -> bool
-    (if (fx>= k 10)
-      t
-      (let* (((m0 !i64-vec) (i64-vec-make k 777))
-             ((m1 !i64-vec) (flc/flac-validate-into buf 0 (u8-vec-len buf) 0 16 192000 8 65535 1000000 64 65536 m0))
-             ((p0 !i64-vec) (i64-vec-make k 777))
-             ((p1 !i64-vec) (flc/flac-parse-streaminfo-into buf 0 (u8-vec-len buf) 192000 8 65535 1000000 p0)))
-        (if (and (fx= (flc/flac-meta-rc m1) -1) (all-i64-eq? m1 0 k -1)
-                 (fx= (flc/flac-meta-rc p1) -1) (all-i64-eq? p1 0 k -1))
-          (check-short-meta-loop buf (fx+ k 1))
-          nil))))
+  (def check-short-meta-loop ((buf &u8-vec) (k i64)) -> bool (ck/check-short-meta-loop buf k))
 )
