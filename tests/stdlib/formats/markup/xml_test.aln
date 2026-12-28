@@ -483,6 +483,55 @@
        (all-odd-ok? (list "text" "<!-- c -->" "<p:q p:a='1'/>" "<e>a &amp; b</e>" "<e><![CDATA[x]]></e>" "<g><g><g>t<h/>u</g></g></g>" "<z xmlns='w'><y/></z>" "<?go x?>")
          "<d xmlns='u' xmlns:p='v'>" "\n  <r a='1' b='2' c='3'><n>x</n><v u='m'>5</v></r>")))
 
+;; Join the fragments of one sibling pattern and repeat them n times.
+(def- cycle ((xs (list str)) (n i64)) -> str (repeat-str (string-join xs "") n))
+
+;; Collect the children of <r>x</r> for each fragment parsed on its own, where no element has two like siblings before it.
+(def- alone ((xs (list str)) (rev (list xml/XmlNode))) -> (list xml/XmlNode)
+  (if (null xs) (reverse rev)
+    (match (xml/xml-parse (cat "<r>" (car xs) "</r>"))
+      ((res/Err _) nil) ((res/Ok doc) (alone (cdr xs) (append (reverse (xml/xml-children (xml/xmldoc-root doc))) rev))))))
+
+;; Repeat a list n times.
+(def- (times a) ((xs (list a)) (n i64) (acc (list a))) -> (list a) (if (fx= n 0) acc (times xs (fx- n 1) (append xs acc))))
+
+;; Check that repeated siblings, which are read as a run, equal the same siblings parsed one at a time in both parsers.
+(def- run-same? ((xs (list str))) -> bool
+  (let* ((src (cat "<r>" (cycle xs 7) "</r>")) (want (alone (times xs 7 nil) nil)))
+    (match (xml/xml-parse src)
+      ((res/Err _) nil)
+      ((res/Ok doc) (and (not (null want)) (equal (xml/xml-children (xml/xmldoc-root doc)) want) (ns-same? src))))))
+
+;; Check run-same? for each pattern.
+(def- all-runs-same? ((xss (list (list str)))) -> bool (or (null xss) (and (run-same? (car xss)) (all-runs-same? (cdr xss)))))
+
+;; Check that an element that breaks a run of like siblings after k of them keeps its own error.
+(def- breaks-as? ((like str) (bad str) (part str) (k i64)) -> bool
+  (or (fx= k 7) (and (err-has (xml/xml-parse (cat "<r>" (repeat-str like k) bad "</r>")) part) (breaks-as? like bad part (fx+ k 1)))))
+
+;; Check that n nodes hold <r> and its children while n - 1 do not.
+(def- exact-nodes? ((body str) (n i64)) -> bool
+  (let ((src (cat "<r>" body "</r>")))
+    (and (res/ok-p (xml/xml-parse-opts src (xml/xml-opts 4096 8 n 8 t t t))) (err-has (xml/xml-parse-opts src (xml/xml-opts 4096 8 (fx- n 1) 8 t t t)) "max-nodes"))))
+
+;; Cover runs of like siblings: shapes that stay in a run, shapes that leave it, exact errors, budgets and dropped nodes.
+(def- sibling-run-tests () -> bool
+  (and (all-runs-same? (list (list "<a k='1'/>") (list "<a k=\"\"/>" "<a k='it\"s'/>") (list "<a/>") (list "<a></a>") (list "<ab>x</ab>") (list "<a k='1'>x&amp;y</a>")
+         (list "\n  <a k='1' m='2'/>") (list "\n   <a k='1'/>") (list "\n<a k='&lt;1'>é</a>") (list "<a k='1'/>" "<a k='2'/>" "<a k='3'/>" "<a k='4'><b/></a>")
+         (list "<a k='1'/>" "<a k='1'/>" "<a k='1'/>" "<a k='1' m='2'/>") (list "<a k='1' m='2'/>" "<a k='1' m='2'/>" "<a k='1' m='2'/>" "<a m='1' k='2'/>")
+         (list "<abc/>" "<abc/>" "<abc/>" "<abcd/>") (list "<a k='1'/>" "<a k='1'/>" "<a k='1'/>" "<a kk='1'/>") (list "<a  k = '1' />") (list "<a k='1' />")
+         (list "<a k='1'/>" "<a k='1'/>" "<a k='1'/>" "<a\nk='1'/>") (list "<a>x</a >") (list "<a>x</a>" "<a>x</a>" "<a>x</a>" "<a>x<!--c-->y</a>")
+         (list "<a k='1'/>" "<a k='1'/>" "<a k='1'/>" "tail") (list "<a k='a\r\n\tb'>x\r\ny</a>") (list "<a k='1'>\n  </a>") (list "<a k='1\"/>'/>") (list "<a k='1'\n m='2' />")))
+       (breaks-as? "<a k='1' m='2'/>" "<a k='1' k='2'/>" "duplicate attribute" 0)
+       (breaks-as? "<a k='1' m='2'/>" "<a k='1'm='2'/>" "expected whitespace" 0) (breaks-as? "<a k='1' m='2'/>" "<a k='1' m-'2'/>" "expected = after" 0)
+       (breaks-as? "<a k='1'/>" "<a k='<'/>" "literal <" 0)
+       (breaks-as? "<a k='1'/>" "<a k='&no;'/>" "unknown or unterminated entity" 0) (breaks-as? "<a k='1'/>" "<a k='1'x='2'/>" "expected whitespace" 0)
+       (breaks-as? "<a k='1'/>" "<a k='1'/ >" "malformed start tag" 0) (breaks-as? "<a k='1'/>" "<a k='1" "literal <" 0)
+       (breaks-as? "<a>x</a>" "<a>x</b>" "mismatched" 0) (breaks-as? "<a>x</a>" "<a>]]></a>" "literal ]]>" 0) (breaks-as? "<a>x</a>" (cat "<a>" (bytes-byte 1) "</a>") "invalid UTF-8" 0)
+       (exact-nodes? (repeat-str "<a k='1'/>" 6) 13) (exact-nodes? (repeat-str "\n  <a k='1' m='2'>x</a>" 6) 31) (exact-nodes? (repeat-str "<a></a>" 6) 7)
+       (match (xml/xml-parse-opts (cat "<r>" (repeat-str "<a>x</a>" 4) "<a>x<!--c-->y</a>p<!--c-->q</r>") (xml/xml-opts 1024 8 40 8 nil nil nil))
+         ((res/Err _) nil) ((res/Ok doc) (canonical-is doc (cat "<r>" (repeat-str "<a>x</a>" 4) "<a>xy</a>pq</r>"))))))
+
 ;; Return a distinct failing group to keep the pure suite easy to diagnose.
 (def main () -> str
   (cond ((not (dom-tests)) "FAIL: XML DOM and canonical spelling")
@@ -497,5 +546,6 @@
     ((not (wasm-stack-tests)) "FAIL: XML Wasm32 --wasm-no-tail-call depth-256 stack safety")
     ((not (fast-path-ns-entity-tests)) "FAIL: XML fast-path entity/CDATA/namespace edge cases")
     ((not (repeat-and-handoff-tests)) "FAIL: XML repeated attributes or namespace path handoff")
+    ((not (sibling-run-tests)) "FAIL: XML runs of like siblings")
     ((not (swar16-xml-len-ok? 0)) "FAIL: XML SWAR16 0..33B boundary & control/UTF-8 regressions")
     (t "ALL_TESTS_PASSED")))
