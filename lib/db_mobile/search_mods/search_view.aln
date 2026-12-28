@@ -71,15 +71,6 @@
               ((fx< mv key) (cseg-binsearch-ord v key (fx+ mid 1) hi))
               (t (cseg-binsearch-ord v key lo mid))))))
 
-  ;; Lower bound in ascending `i32-vec` slice `[lo, hi)`: smallest index with `v[idx] >= key` (tail-recursive).
-  (def- binsearch-i32-lb ((v i32-vec) (key i64) (lo i64) (hi i64)) -> i64
-    (if (fx>= lo hi)
-      lo
-      (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
-        (if (fx< (i32-vec-ref v mid) key)
-          (binsearch-i32-lb v key (fx+ mid 1) hi)
-          (binsearch-i32-lb v key lo mid)))))
-
   ;; Materialize norm-bytes `(vec i64)` for ordinal `ord` of `cs` (100% tail-recursive).
   (def- copy-doc-norms ((norms u8-vec) (base i64) (i i64) (nf i64) (out (!vec i64))) -> (vec i64)
     (if (fx>= i nf)
@@ -521,9 +512,6 @@
   (def- pair-terms-rev ((trev (list str)) (idx i64) (acc (list (pair str i64)))) -> (list (pair str i64))
     (if (null trev) acc (pair-terms-rev (cdr trev) (fx- idx 1) (cons (cons (car trev) idx) acc))))
 
-  ;; Compare two `(term . old-tid)` pairs lexicographically by term string.
-  (def- cmp-tp ((a (pair str i64)) (b (pair str i64))) -> i64 (su/str-cmp (car a) (car b)))
-
   ;; Fill `sorted-terms`, `old-to-new`, and `post-off` with 100% static `!` FBIP (100% tail-recursive).
   (def- fill-sorted-terms ((tps (list (pair str i64))) (i i64) (off i64) (tdf i32-vec)
                            (sterms (!vec str)) (o2n !i32-vec) (poff !i32-vec))
@@ -739,10 +727,6 @@
              ((bt1b !i64-vec) (if (null p2) (mark-post-ords1! bt1z pords lo hi nw) bt1z))
              ((bt2b !i64-vec) (if (null p2) bt2z (mark-post-ords1! bt2z pords lo hi nw))))
         (fill-p12-loop terms poff pords (fx+ ti 1) nt nw p1 bt1b p2 bt2b omap out1))))
-
-  ;; Copy `src[0..n)` into `dst[off..off+n)` (100% tail-recursive).
-  (def- copy-i32-at ((src i32-vec) (i i64) (n i64) (dst !i32-vec) (off i64)) -> !i32-vec
-    (if (fx>= i n) dst (copy-i32-at src (fx+ i 1) n (i32-vec-set dst (fx+ off i) (i32-vec-ref src i)) off)))
 
   ;; Count non-empty docs (`dto[i+1] > dto[i]`) and fill exact-sized `!i32-vec` of non-empty ordinals (tail-rec).
   (def- count-nonempty-ords ((dto i32-vec) (i i64) (nd i64) (k i64)) -> i64
