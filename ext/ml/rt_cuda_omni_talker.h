@@ -31,7 +31,7 @@
  * codes, positions, group offsets / pairs) are clamped or bounds-checked inside the kernels. Device verbs
  * are stream-ordered and CUDA-Graph capturable after OT_PREPARE; every reduction has a fixed order, so
  * graph replay is bit-identical to eager execution.
- * Shape/aliasing/grid planning lives in ext/ml/kernels/rt_w4e_cuda_ops_leaves.aln (w4e_as_ot_plan_op); 13-verb OT_*
+ * Shape/aliasing/grid planning and the complete call frame live in ext/ml/kernels/rt_w4e_cuda_ops_leaves.aln (w4e_as_ot_frame); 13-verb OT_*
  * classification, argument/param binding schemas and IEEE-754 float range validation live in
  * ext/ml/kernels/rt_c8b_audio_omni_leaves.aln (c8b_ot_*).
  *
@@ -41,8 +41,6 @@
  * ------------------------------------------------------------------------- */
 
 #include "rt_common.h"
-#include <math.h>
-#include <stdarg.h>
 #include <stddef.h>
 
 #if defined(ALIEN_ML_HAVE_GENERATED_PTX) && (!defined(ALIEN_ML_HAVE_W4E_LEAVES) || !defined(ALIEN_ML_HAVE_C8B_LEAVES))
@@ -53,21 +51,7 @@
 #include "rt_cuda_omni_talker_ptx.h"
 #endif
 
-enum {
-    RT_OT_FN_ATTN_DEC = 0,
-    RT_OT_FN_ROUTE,
-    RT_OT_FN_DEC_GU,
-    RT_OT_FN_DEC_DOWN,
-    RT_OT_FN_ROUTE_ROWS,
-    RT_OT_FN_GU_MMA,
-    RT_OT_FN_DOWN_MMA,
-    RT_OT_FN_COMBINE,
-    RT_OT_FN_CP_INPUT,
-    RT_OT_FN_FRAME_EMBED,
-    RT_OT_FN_SAMPLE,
-    RT_OT_FN_C2W_EMBED,
-    RT_OT_FN_COUNT
-};
+enum { RT_OT_FN_ROUTE_ROWS = 4, RT_OT_FN_COUNT = 12 };
 
 static const char *const k_rt_ot_names[RT_OT_FN_COUNT] = {
     "ot_attn_dec",     "ot_moe_route",   "ot_moe_dec_gu", "ot_moe_dec_down", "ot_route_rows", "ot_moe_gu_mma",
@@ -151,10 +135,6 @@ typedef struct {
     int64_t op, flags, d[10];
 } RtOtW4eReq;
 
-typedef struct {
-    uint64_t v[8];
-} RtOtW4ePlan;
-
 /* Pinned 64-byte verb descriptor matching C8bOtVerbSpec in rt_c8b_audio_omni_leaves.aln. */
 typedef struct {
     uint8_t op, fn_id, n_slots, n_ints, u64_tok, u64_di, n_f32, f_mode, n_params, nd_plan;
@@ -164,56 +144,51 @@ typedef struct {
 _Static_assert(sizeof(RtOtW4eSlot) == 40u && offsetof(RtOtW4eSlot, dtype) == 32u && offsetof(RtOtW4eSlot, flags) == 36u,
                "OT W4eCSlot ABI pin");
 _Static_assert(sizeof(RtOtW4eReq) == 96u && offsetof(RtOtW4eReq, d) == 16u, "OT CudaOpReq ABI pin");
-_Static_assert(sizeof(RtOtW4ePlan) == 64u, "OT CudaOpPlan ABI pin");
+typedef struct { uint32_t fn, gx, gy, bx, n_params, capn, ok, pad; } RtOtLaunchDesc;
+_Static_assert(sizeof(RtOtLaunchDesc) == 32, "talker call frame must match rt_w4e_cuda_ops_leaves.aln");
 _Static_assert(sizeof(C8bOtVerbSpecDesc) == 64u && offsetof(C8bOtVerbSpecDesc, slot_tok) == 10u &&
                    offsetof(C8bOtVerbSpecDesc, int_tok) == 21u && offsetof(C8bOtVerbSpecDesc, int_di) == 30u &&
                    offsetof(C8bOtVerbSpecDesc, f32_tok) == 39u && offsetof(C8bOtVerbSpecDesc, p_code) == 42u,
                "C8bOtVerbSpecDesc must match C8bOtVerbSpec");
 
-/* Kernel ordinals: c8b_ot_classify_verb emits fn_id == op for all 12 device verbs. */
-_Static_assert(RT_OT_FN_ATTN_DEC == 0 && RT_OT_FN_ROUTE == 1 && RT_OT_FN_DEC_GU == 2 && RT_OT_FN_DEC_DOWN == 3 &&
-                   RT_OT_FN_ROUTE_ROWS == 4 && RT_OT_FN_GU_MMA == 5 && RT_OT_FN_DOWN_MMA == 6 &&
-                   RT_OT_FN_COMBINE == 7 && RT_OT_FN_CP_INPUT == 8 && RT_OT_FN_FRAME_EMBED == 9 &&
-                   RT_OT_FN_SAMPLE == 10 && RT_OT_FN_C2W_EMBED == 11 && RT_OT_FN_COUNT == 12,
-               "RT_OT_FN_* order must match rt_c8b_audio_omni_leaves.aln");
+/* Kernel ordinals come from c8b_ot_classify_verb, which emits fn_id == op, and index k_rt_ot_names. */
 
-extern int64_t w4e_as_ot_plan_op(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen, uint8_t *out,
-                                 int64_t olen);
+extern int64_t w4e_as_ot_frame(const uint8_t *spec, int64_t splen, const uint8_t *req, int64_t rlen,
+                               const uint8_t *slots, int64_t slen, const uint8_t *ints, int64_t ilen,
+                               const uint8_t *floats, int64_t flen, int64_t u64v, uint8_t *out, int64_t olen);
 extern int64_t c8b_ot_check_floats(int64_t f_mode, int64_t f0_bits, int64_t f1_bits, int64_t f2_bits);
 extern int64_t c8b_ot_classify_verb(const uint8_t *verb, int64_t vlen, int64_t na, uint8_t *out_spec, int64_t splen);
 
-static bool rt_ot_lookup_slots(RtState *st, char **a, const uint8_t *pos, int n, RtTtsArg *ops, RtOtW4eSlot *ds) {
-    memset(ds, 0, 11u * sizeof(*ds));
+static bool rt_ot_lookup_slots(RtState *st, char **a, const uint8_t *pos, int n, uint64_t *hs, RtOtW4eSlot *ds) {
+    memset(ds, 0, (size_t)n * sizeof(*ds));
     for (int i = 0; i < n; ++i) {
         uint64_t h = 0;
-        memset(&ops[i], 0, sizeof(ops[i]));
+        hs[i] = 0;
         if (!rt_parse_u64(a[pos[i]], &h)) return false;
-        ops[i].h = h;
+        hs[i] = h;
         if (h == 0) continue;
         RtSlot *s = rt_lookup_handle(st, h);
         if (!s) return false;
-        ops[i].s = s;
-        ops[i].p = s->dev_ptr;
         ds[i] = (RtOtW4eSlot){(uint64_t)s->dev_ptr,     s->numel,           (uint64_t)s->nbytes,
                               (uint64_t)s->alloc_bytes, (uint32_t)s->dtype, 1u | (s->is_cuda ? 2u : 0u)};
     }
     return true;
 }
 
-static int rt_ot_launch(RtState *st, int fn, const RtOtW4ePlan *po, void **params, const RtTtsArg *ops, int nops,
-                        char *errcode, char *errbuf, size_t errsz) {
-    uint64_t hs[16];
-    if (nops > 16) return rt_tts_err(errcode, "ERR_INTERNAL", errbuf, errsz, "too many captured operands");
-    for (int i = 0; i < nops; ++i) hs[i] = ops[i].h;
-    unsigned gx = (unsigned)po->v[0], gy = (unsigned)po->v[1], bx = (unsigned)po->v[2];
-    if (gx == 0 || po->v[0] > 0x7fffffffu || gy == 0 || po->v[1] > 65535u)
-        return RT_OT_BAD("%s: empty or oversized grid", k_rt_ot_names[fn]);
-    if (nops > 0 && !rt_cuda_flash_capture_slots(st, hs, nops, errcode, errbuf, errsz)) return -1;
-    RtOtState *ot = (RtOtState *)st->ot_state;
-    CUresult r = st->cu.cuLaunchKernel(ot->fn[fn], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
+/* Submits a call frame, keeping capture recording and the driver call in C. */
+static int rt_ot_run(RtState *st, const uint64_t *fr, uint64_t *hs, void **params,
+                     char *errcode, char *errbuf, size_t errsz) {
+    RtOtLaunchDesc ld; memcpy(&ld, fr + 1, sizeof(ld)); const RtOtLaunchDesc *l = &ld;
+    const uint64_t *w = fr + 5;
+    if (l->capn > 16) return rt_tts_err(errcode, "ERR_INTERNAL", errbuf, errsz, "too many captured operands");
+    if (!l->ok) return RT_OT_BAD("%s: empty or oversized grid", k_rt_ot_names[l->fn]);
+    if (l->capn > 0 && !rt_cuda_flash_capture_slots(st, hs, (int)l->capn, errcode, errbuf, errsz)) return -1;
+    for (uint32_t j = 0; j < l->n_params; ++j) params[j] = (void *)&w[j];
+    CUresult r = st->cu.cuLaunchKernel(((RtOtState *)st->ot_state)->fn[l->fn], l->gx, l->gy, 1u, l->bx, 1u, 1u,
+                                       0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS)
         return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "omni talker %s launch failed: %d",
-                          k_rt_ot_names[fn], (int)r);
+                          k_rt_ot_names[l->fn], (int)r);
     st->cuda_launches++;
     return 1;
 }
@@ -221,18 +196,15 @@ static int rt_ot_launch(RtState *st, int fn, const RtOtW4ePlan *po, void **param
 /* Executes any of the 12 OT_* device verbs driven by Alien-S C8bOtVerbSpecDesc. */
 static int rt_ot_exec_verb(RtState *st, const C8bOtVerbSpecDesc *sp, char **a, const char *verb,
                            char *errcode, char *errbuf, size_t errsz) {
-    RtTtsArg o[11];
-    RtOtW4eSlot ds[11];
+    uint64_t hs[11], fr[22];
+    union { RtOtW4eSlot ds[11]; void *params[17]; } u;
     RtOtW4eReq req = {sp->op, 0, {0}};
-    RtOtW4ePlan po = {{0}};
     int iv[9] = {0};
-    unsigned uv[9] = {0};
     uint64_t u64 = 0;
     float fv[3] = {0.0f, 0.0f, 0.0f};
     uint32_t fb[3] = {0u, 0u, 0u};
     for (int i = 0; i < sp->n_ints; ++i) {
         if (!rt_parse_int(a[sp->int_tok[i]], &iv[i])) return RT_OT_BAD("%s: parse/slot error", verb);
-        uv[i] = (unsigned)iv[i];
         req.d[sp->int_di[i]] = iv[i];
     }
     if (sp->u64_tok != 0xFFu) {
@@ -244,24 +216,14 @@ static int rt_ot_exec_verb(RtState *st, const C8bOtVerbSpecDesc *sp, char **a, c
         memcpy(&fb[i], &fv[i], 4);
     }
     if (c8b_ot_check_floats(sp->f_mode, (int64_t)fb[0], (int64_t)fb[1], (int64_t)fb[2]) == 0 ||
-        !rt_ot_lookup_slots(st, a, sp->slot_tok, sp->n_slots, o, ds))
+        !rt_ot_lookup_slots(st, a, sp->slot_tok, sp->n_slots, hs, u.ds))
         return RT_OT_BAD("%s: parse/slot error", verb);
-    if (w4e_as_ot_plan_op((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)ds, 11 * (int64_t)sizeof(*ds),
-                          (uint8_t *)&po, (int64_t)sizeof(po)) != 0)
+    if (w4e_as_ot_frame((const uint8_t *)sp, (int64_t)sizeof(*sp), (const uint8_t *)&req, (int64_t)sizeof(req),
+                        (const uint8_t *)u.ds, 11 * (int64_t)sizeof(*u.ds), (const uint8_t *)iv, (int64_t)sizeof(iv),
+                        (const uint8_t *)fv, (int64_t)sizeof(fv), (int64_t)u64, (uint8_t *)fr,
+                        (int64_t)sizeof(fr)) != 0)
         return RT_OT_BAD("%s: invalid dims, slot dtype/size, or output aliasing", verb);
-    uint32_t seed = (uint32_t)u64;
-    unsigned tot = (unsigned)po.v[3];
-    void *params[17];
-    for (int i = 0; i < sp->n_params; ++i) {
-        uint8_t c = sp->p_code[i];
-        if (c < 11u) params[i] = &o[c].p;
-        else if (c >= 20u && c < 29u) params[i] = &iv[c - 20u];
-        else if (c >= 30u && c < 39u) params[i] = &uv[c - 30u];
-        else if (c == 40u) params[i] = &seed;
-        else if (c == 41u) params[i] = &tot;
-        else params[i] = &fv[c - 42u];
-    }
-    return rt_ot_launch(st, sp->fn_id, &po, params, o, sp->n_slots, errcode, errbuf, errsz);
+    return rt_ot_run(st, fr, hs, u.params, errcode, errbuf, errsz);
 }
 #endif
 
@@ -279,7 +241,7 @@ static int rt_cuda_omni_talker_try_dispatch(RtState *st, const char *verb, char 
 #else
     char **a = toks + 3;
     int na = ntoks - 3;
-    C8bOtVerbSpecDesc sp = {0};
+    C8bOtVerbSpecDesc sp;
     int64_t vid = c8b_ot_classify_verb((const uint8_t *)verb, (int64_t)strnlen(verb, 16u), na, (uint8_t *)&sp, (int64_t)sizeof(sp));
     if (vid == 0) return 0;
     if (vid < 0) return rt_tts_err(errcode, "ERR_PARSE", errbuf, errsz, "%s: wrong argument count %d", verb, na);

@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Conv1d, Whisper, omni and omni talker CUDA verbs now run from Typed Alien-S call frames, which
+  removed 160 net C lines while C keeps driver calls, handles, allocation and capture recording.
+  A fake-driver test pins every device kernel, exact parameter bytes, errors, capture handles and
+  cleanup against the parent trace. The two tiny conv1d verbs stay direct in C, because a leaf
+  frame cost more than the C parameter loop it would replace.
 - Fixed CUDA sampling scratch that two unordered streams could share or free too early, on forked auxiliary streams,
   streams adopted through DLPack and replayed graphs. Each request now records one CUDA event after its launches, and
   scratch changes hands or is freed only in the order that the event gives.

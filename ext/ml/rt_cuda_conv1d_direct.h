@@ -25,7 +25,6 @@
  * (PTX 7.0, sm_80+; 0 spills and 0 stack on sm_80 & sm_90).
  * ------------------------------------------------------------------------- */
 
-#include <stdarg.h>
 #include <stddef.h>
 #include "rt_common.h"
 
@@ -39,13 +38,7 @@
 #include "rt_cuda_conv1d_direct_ptx.h"
 #endif
 
-enum {
-    RT_C1D_T128x96 = 0,
-    RT_C1D_T128x64,
-    RT_C1D_T64x128,
-    RT_C1D_T64x64,
-    RT_C1D_NTILES
-};
+#define RT_C1D_NTILES 4
 
 /* Function table: [0, 4) 3xTF32 BK = 16, [4, 8) TF32 BK = 16, [8, 11) 3xTF32 BK = 32 (tiles 0..2), then split-K finish. */
 #define RT_C1D_FN_K32 (2 * RT_C1D_NTILES)
@@ -57,50 +50,32 @@ enum {
 #define RT_C1D_MAX_SPLIT 16
 
 #ifdef ALIEN_ML_HAVE_C8B_LEAVES
-/* Pinned flat layouts matching struct-layout C8bC1dConvReq / C8bC1dConvPlan in rt_c8b_conv1d_leaves.aln. */
-typedef struct {
-    int64_t dim_t, dim_l, dim_ci, dim_n, dim_k, dil, pad;
-    int64_t oc, epi, mode, sms, max_smem, force_tile, rsv;
-} C8bC1dConvReqDesc;
+/* One launch of a call frame. A frame is a launch count followed by each launch and its
+ * parameters, which are 8-byte words holding a device pointer or a 32-bit value in the low half. */
+typedef struct { uint32_t fn, gx, gy, gz, bx, smem, n_params, err; } C8bC1dLaunchDesc;
 
-typedef struct {
-    int64_t fn_idx, gx, gy, nsplit, smem, ocv, rb, tile;
-} C8bC1dConvPlanDesc;
-
-_Static_assert(sizeof(C8bC1dConvReqDesc) == 112 && offsetof(C8bC1dConvReqDesc, oc) == 56 &&
-                   offsetof(C8bC1dConvReqDesc, force_tile) == 96,
-               "C8bC1dConvReqDesc must match C8bC1dConvReq");
-_Static_assert(sizeof(C8bC1dConvPlanDesc) == 64 && offsetof(C8bC1dConvPlanDesc, smem) == 32 &&
-                   offsetof(C8bC1dConvPlanDesc, tile) == 56,
-               "C8bC1dConvPlanDesc must match C8bC1dConvPlan");
-
+_Static_assert(sizeof(C8bC1dLaunchDesc) == 32 &&
+                   offsetof(C8bC1dLaunchDesc, n_params) == 24,
+               "C1D call frame must match rt_c8b_conv1d_leaves.aln");
 /* Tile, kernel and split-K ordinals hard-coded in rt_c8b_conv1d_leaves.aln. */
-_Static_assert(RT_C1D_T128x96 == 0 && RT_C1D_T128x64 == 1 && RT_C1D_T64x128 == 2 && RT_C1D_T64x64 == 3 &&
-                   RT_C1D_NTILES == 4 && RT_C1D_FN_K32 == 8 && RT_C1D_FN_SPLITK == 11 && RT_C1D_FN_FINAL == 12 &&
+_Static_assert(RT_C1D_NTILES == 4 && RT_C1D_FN_K32 == 8 && RT_C1D_FN_SPLITK == 11 && RT_C1D_FN_FINAL == 12 &&
                    RT_C1D_FN_WATTN == 13 && RT_C1D_FN_RES == 14 && RT_C1D_NFN == 15 && RT_C1D_MAX_SPLIT == 16,
                "C1D tile/kernel ordinals must match rt_c8b_conv1d_leaves.aln");
 
 extern int64_t c8b_c1d_classify_verb(const uint8_t *verb, int64_t vlen, int64_t na);
 extern int64_t c8b_c1d_parse_force_tile(const uint8_t *env, int64_t elen);
-/* Dynamic shared memory of tile t with bk-float rows: NA A stages of (BM + (K-1) dil) rows + 3 B stages of BN rows.
- * c1d_body uses NA = 3 A stages when K == 1 and NA = 2 otherwise. */
-extern int64_t c8b_c1d_smem_bk(int64_t ti, int64_t kv, int64_t dil, int64_t bk);
-/* Picks the tile and split-K factor with the smallest modeled time: waves (2 CTAs per SM) x per-CTA MACs at the tile
- * efficiency (about 25 TFLOP/s effective for a full wave of 128x96 tiles), plus the split-K reduction (HBM traffic +
- * launch) when nsplit > 1. Tiles whose BN does not divide N are used only when none does. ws_cap bounds nsplit * T * N
- * (0: no split-K). Returns the tile, or -1 when no tile fits in shared memory. Tile efficiency:
- * Relative throughput of a full wave of each tile on A100 (measured on the Code2Wav conv shapes).
- * The 128x96 kernels are built without split-K (register budget). */
-extern int64_t c8b_c1d_pick(int64_t sms, int64_t max_smem, int64_t force_tile, int64_t tv, int64_t nv, int64_t ci,
-                            int64_t kv, int64_t dil, int64_t ny, int64_t ws_cap, uint8_t *out, int64_t olen);
-extern int64_t c8b_c1d_plan_conv(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen, uint8_t *out,
-                                 int64_t olen);
-extern int64_t c8b_c1d_plan_final(int64_t tv, int64_t cv, const uint8_t *slots, int64_t slen, uint8_t *out,
-                                  int64_t olen);
-extern int64_t c8b_c1d_plan_wattn(int64_t tv, int64_t hv, int64_t win, int64_t scale_bits, const uint8_t *slots,
-                                  int64_t slen, uint8_t *out, int64_t olen);
+extern int64_t c8b_c1d_plan_conv_dims(int64_t tv, int64_t lv, int64_t ci, int64_t nv, int64_t kv, int64_t dil,
+                                      int64_t pad, int64_t oc, int64_t mode, int64_t sms, int64_t max_smem,
+                                      int64_t force, const uint8_t *slots, int64_t slen, uint8_t *out, int64_t olen);
 extern int64_t c8b_c1d_plan_res(int64_t tv, int64_t cv, int64_t kv, int64_t dil, int64_t pad, int64_t max_smem,
                                 const uint8_t *slots, int64_t slen, uint8_t *out, int64_t olen);
+extern int64_t c8b_c1d_frame_conv(const uint8_t *ints, int64_t ilen, const uint8_t *pl, int64_t plen,
+                                  const uint8_t *slots, int64_t slen, uint8_t *out, int64_t olen);
+extern int64_t c8b_c1d_frame_res(const uint8_t *ints, int64_t ilen, const uint8_t *pl, int64_t plen,
+                                 const uint8_t *slots, int64_t slen, uint8_t *out, int64_t olen);
+extern int64_t c8b_c1d_plan_final(int64_t tv, int64_t cv, const uint8_t *slots, int64_t slen, uint8_t *out, int64_t olen);
+extern int64_t c8b_c1d_plan_wattn(int64_t tv, int64_t hv, int64_t win, int64_t scale_bits, const uint8_t *slots,
+                                  int64_t slen, uint8_t *out, int64_t olen);
 
 static const char *const k_rt_c1d_names[RT_C1D_NFN] = {
     "c1d_conv_128x96_x3", "c1d_conv_128x64_x3", "c1d_conv_64x128_x3", "c1d_conv_64x64_x3",
@@ -133,7 +108,6 @@ static const char *const k_rt_c1d_res_err[6] = {
     "slot dtype/size mismatch (na/nib together; y2 needs na)", "output aliases an input", "y2 aliases x",
     "(K-1)*dil too large for shared memory"
 };
-#define RT_C1D_BAD_RC(verb, tab, rc) RT_C1D_BAD(verb ": %s", (tab)[-(rc) - 1])
 
 static bool rt_c1d_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock) {
@@ -191,14 +165,96 @@ static bool rt_c1d_ensure_module(RtState *st, char *errcode, char *errbuf, size_
 #endif
 }
 
-/* Loads n operand slots. An unknown handle clears every descriptor, so the leaf planners still report bad dims and
- * size overflow first and then the slot mismatch. */
-static void rt_c1d_load_raw(RtState *st, char **a, const int *pos, int n, RtTtsArg *ops, RtTtsSlotDesc *ds) {
-    for (int i = 0; i < n; ++i) {
-        if (rt_tts_raw_slot(st, a[pos[i]], &ops[i], &ds[i])) continue;
-        memset(ds, 0, (size_t)n * sizeof(*ds));
-        return;
+/* Runs one kernel verb from its call frame. The buffers come from the verb's own wrapper, sized
+ * for that verb alone, and the executor is inlined there so a small verb never carries the conv
+ * buffers. An unknown handle clears every descriptor, so the leaf planners still report bad dims
+ * and size overflow first and then the slot mismatch. */
+static inline __attribute__((always_inline)) int
+rt_c1d_exec(RtState *st, int vid, char **a, int *d,
+            RtTtsSlotDesc *ds, uint64_t *hs, void **params, uint64_t *fr, size_t frsz,
+            char *errcode, char *errbuf, size_t errsz) {
+    float scale = 0.0f;
+    uint32_t sb = 0;
+    const int nsl = vid == 2 ? 12 : vid == 3 ? 11 : vid == 4 ? 2 : 4;
+    const int ni = vid == 2 ? 10 : vid == 3 ? 5 : vid == 4 ? 3 : 2;
+    const int int0 = vid == 2 ? 12 : vid == 3 ? 11 : 2;
+    const int cap0 = vid == 2 ? 6 : nsl;
+    if (!rt_tts_ints(a + int0, ni, d) ||
+        ((vid == 4) && !rt_tts_f32(a[int0 + ni], &scale)))
+        return vid == 2 ? RT_C1D_BAD("C1D_CONV: integer parse error")
+             : vid == 3 ? RT_C1D_BAD("C1D_RES: integer parse error")
+             : vid == 4 ? RT_C1D_BAD("C1D_WATTN: integer/float parse error")
+                        : RT_C1D_BAD("C1D_FINAL: integer parse error");
+    if (vid == 4) memcpy(&sb, &scale, 4);
+    for (int i = 0; i < nsl; ++i) {
+        RtTtsArg o;
+        if (!rt_tts_raw_slot(st, a[vid == 5 && i >= 2 ? i + 2 : i], &o, &ds[i])) {
+            memset(ds, 0, (size_t)nsl * sizeof(*ds));
+            break;
+        }
+        ds[i].slot_id = (int64_t)o.h; /* the planners don't read it, and capture needs the handle */
     }
+    /* Each wrapper inlines this with its own vid and its own buffers. */
+    uint64_t *pl = vid < 4 ? fr + 16 : fr; /* plan scratch inside the frame */
+    const int64_t slen = (int64_t)((size_t)nsl * sizeof(*ds));
+    int64_t rc = vid == 2 ? (d[8] != 0 && d[8] != 1 ? -1
+                                : c8b_c1d_plan_conv_dims(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[9],
+                                                         st->cu.c1d_sms, st->cu.c1d_max_smem,
+                                                         st->cu.c1d_force_tile, (const uint8_t *)ds, slen,
+                                                         (uint8_t *)pl, 64))
+                 : vid == 3 ? c8b_c1d_plan_res(d[0], d[1], d[2], d[3], d[4], st->cu.c1d_max_smem,
+                                               (const uint8_t *)ds, slen, (uint8_t *)pl, 16)
+                 : vid == 5 ? c8b_c1d_plan_final(d[0], d[1], (const uint8_t *)ds, slen, (uint8_t *)fr, 8)
+                            : c8b_c1d_plan_wattn(d[0], d[1], d[2], (int64_t)sb, (const uint8_t *)ds, slen,
+                                                 (uint8_t *)fr, 8);
+    if (rc != 0) return vid == 2 ? RT_C1D_BAD("C1D_CONV: %s", k_rt_c1d_conv_err[-rc - 1])
+             : vid == 3 ? RT_C1D_BAD("C1D_RES: %s", k_rt_c1d_res_err[-rc - 1])
+             : vid == 4 ? RT_C1D_BAD("C1D_WATTN: %s", k_rt_c1d_wattn_err[-rc - 1])
+                        : RT_C1D_BAD("C1D_FINAL: %s", k_rt_c1d_final_err[-rc - 1]);
+    (void)(vid == 2 ? c8b_c1d_frame_conv((const uint8_t *)d, 40, (const uint8_t *)pl, 64, (const uint8_t *)ds,
+                                         slen, (uint8_t *)fr, (int64_t)frsz)
+           : vid == 3 ? c8b_c1d_frame_res((const uint8_t *)d, 20, (const uint8_t *)pl, 16, (const uint8_t *)ds,
+                                          slen, (uint8_t *)fr, (int64_t)frsz)
+                      : 0);
+    if (vid >= 4) for (int i = 0; i < nsl; ++i) fr[1 + i] = ds[i].dev_ptr;
+    for (int i = 0; i < nsl; ++i) hs[i] = (uint64_t)ds[i].slot_id;
+    /* Captured slots are recorded in the parent's batches; the recorder takes at most 11 handles. */
+    if (!rt_cuda_flash_capture_slots(st, hs, cap0, errcode, errbuf, errsz) ||
+        (cap0 < nsl &&
+         !rt_cuda_flash_capture_slots(st, hs + cap0, nsl - cap0, errcode, errbuf, errsz)))
+        return -1;
+    if (vid >= 4) {
+        /* These two are too small for a leaf frame to pay for itself, so C launches them directly. */
+        void *fp[] = {&fr[1], &fr[2], &d[0], &d[1], &fr[3], &fr[4]};
+        void *wp[] = {&fr[1], &fr[2], &d[0], &d[1], &d[2], &sb};
+        CUresult r = st->cu.cuLaunchKernel(st->cu.c1d_fn[vid == 4 ? RT_C1D_FN_WATTN : RT_C1D_FN_FINAL],
+                                           (unsigned)fr[0], 1u, 1u, vid == 4 ? 128u : 256u, 1u, 1u, 0u,
+                                           st->cu.stream, vid == 4 ? wp : fp, NULL);
+        if (r != CUDA_SUCCESS)
+            return vid == 4 ? rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "c1d_window_attn launch failed: %d", (int)r)
+                            : rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "c1d_final_conv launch failed: %d", (int)r);
+        st->cuda_launches++;
+        return 1;
+    }
+    C8bC1dLaunchDesc ld; memcpy(&ld, fr + 1, sizeof(ld)); const C8bC1dLaunchDesc *l = &ld;
+    for (int j = 0; j < 26; ++j) params[j] = &fr[5 + j];
+    CUresult r = st->cu.cuLaunchKernel(st->cu.c1d_fn[l->fn], l->gx, l->gy, l->gz, 256u, 1u, 1u,
+                                       l->smem, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS)
+        return vid == 3 ? rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "c1d_res launch failed: %d", (int)r)
+                        : rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "c1d kernel %s launch failed: %d",
+                                     k_rt_c1d_names[l->fn], (int)r);
+    st->cuda_launches++;
+    if (vid == 2 && fr[0] > 1) {
+        C8bC1dLaunchDesc ed; memcpy(&ed, fr + 31, sizeof(ed)); const C8bC1dLaunchDesc *e = &ed;
+        for (int j = 0; j < 13; ++j) params[j] = &fr[35 + j];
+        r = st->cu.cuLaunchKernel(st->cu.c1d_fn[e->fn], e->gx, 1u, 1u, 256u, 1u, 1u, 0u,
+                                  st->cu.stream, params, NULL);
+        if (r != CUDA_SUCCESS)
+            return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "c1d_splitk_epi launch failed: %d", (int)r);
+        st->cuda_launches++;
+    }
+    return 1;
 }
 
 /* C1D_CONV x w bias res gamma sa sib oa oib y y2 ws T L Ci N K dil pad oc epi mode
@@ -207,138 +263,45 @@ static void rt_c1d_load_raw(RtState *st, char **a, const int *pos, int n, RtTtsA
  *   v = res + gamma[n] v when res != 0 (res may be y itself); with oa: SnakeBeta(oa, oib)[n % oc] of v goes to y2
  *   (y keeps v) or, when y2 = 0, replaces v. mode 3 = 3xTF32 (FP32 accuracy), mode 1 = one TF32 product. ws (optional
  *   f32 scratch, not aliasing anything) enables split-K for under-filled grids; results depend only on the shape. */
-static int rt_c1d_conv(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    static const int k_sp[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+RT_NOINLINE static int rt_c1d_conv(RtState *st, char **a,
+                   char *errcode, char *errbuf, size_t errsz) {
     int d[10];
-    RtTtsArg ops[12];
-    RtTtsSlotDesc ds[12];
-    if (!rt_tts_ints(a + 12, 10, d)) return RT_C1D_BAD("C1D_CONV: integer parse error");
-    rt_c1d_load_raw(st, a, k_sp, 12, ops, ds);
-    C8bC1dConvReqDesc req = {
-        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9],
-        st->cu.c1d_sms, st->cu.c1d_max_smem, st->cu.c1d_force_tile, 0
-    };
-    C8bC1dConvPlanDesc pl = {0};
-    /* y may BE res (in-place residual: each element is read then written by one thread), nothing else may overlap.
-     * 3xTF32 multi-tap convs with Ci % 32 == 0 use 32-channel stages when two CTAs still fit per SM. */
-    int64_t rc = c8b_c1d_plan_conv((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)ds, (int64_t)sizeof(ds),
-                                   (uint8_t *)&pl, (int64_t)sizeof(pl));
-    if (rc != 0) return RT_C1D_BAD_RC("C1D_CONV", k_rt_c1d_conv_err, rc);
-    /* Captured slots are recorded in two batches (the recorder takes at most 11 handles per call; zeros are skipped). */
-    uint64_t hs[12];
-    for (int i = 0; i < 12; ++i) hs[i] = ops[i].h;
-    if (!rt_cuda_flash_capture_slots(st, hs, 6, errcode, errbuf, errsz) ||
-        !rt_cuda_flash_capture_slots(st, hs + 6, 6, errcode, errbuf, errsz))
-        return -1;
-    int Tv = d[0], Lv = d[1], Civ = d[2], Nv = d[3], Kv = d[4], dilv = d[5], padv = d[6];
-    int ocv = (int)pl.ocv, epiv = d[8], nsplit = (int)pl.nsplit;
-    CUdeviceptr zero = 0;   /* fused-residual operands (unused by plain convs) */
-    void *params[] = {
-        &ops[0].p, &ops[1].p, &ops[2].p, &ops[3].p, &ops[4].p, &ops[5].p, &ops[6].p, &ops[7].p,
-        &ops[8].p, &ops[9].p, &ops[10].p, &Tv, &Lv, &Civ, &Nv, &Kv, &dilv, &padv, &ocv, &epiv,
-        &ops[11].p, &nsplit, &zero, &zero, &zero, &zero
-    };
-    CUresult r = st->cu.cuLaunchKernel(st->cu.c1d_fn[pl.fn_idx], (unsigned)pl.gx, (unsigned)pl.gy, (unsigned)nsplit,
-                                       256u, 1u, 1u, (unsigned)pl.smem, st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS)
-        return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "c1d kernel %s launch failed: %d",
-                          k_rt_c1d_names[pl.fn_idx], (int)r);
-    st->cuda_launches++;
-    if (nsplit > 1) {
-        void *rp[] = {
-            &ops[11].p, &nsplit, &ops[2].p, &ops[3].p, &ops[4].p, &ops[7].p, &ops[8].p,
-            &ops[9].p, &ops[10].p, &Tv, &Nv, &ocv, &epiv
-        };
-        r = st->cu.cuLaunchKernel(st->cu.c1d_fn[RT_C1D_FN_SPLITK], (unsigned)pl.rb, 1u, 1u, 256u, 1u, 1u, 0u,
-                                  st->cu.stream, rp, NULL);
-        if (r != CUDA_SUCCESS)
-            return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "c1d_splitk_epi launch failed: %d", (int)r);
-        st->cuda_launches++;
-    }
-    return 1;
+    uint64_t fr[48];
+    union { RtTtsSlotDesc ds[12]; uint64_t hs[12]; void *params[26]; } u;
+    return rt_c1d_exec(st, 2, a, d, u.ds, u.hs, u.params, fr, sizeof(fr), errcode, errbuf, errsz);
 }
 
 /* C1D_FINAL x pcm T C w b: pcm[t] = clamp(b + sum_{k < 7, c} w[c, k] x[t + k - 6, c], -1, 1) over a pre-activated input
  * (rows before 0 are zero); w is the raw [1][C][7] conv weight. */
-static int rt_c1d_final(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    static const int k_sp[4] = {0, 1, 4, 5};
-    int T = 0, C = 0;
-    RtTtsArg ops[4];
-    RtTtsSlotDesc ds[4];
-    int64_t gx = 0;
-    if (!rt_parse_int(a[2], &T) || !rt_parse_int(a[3], &C)) return RT_C1D_BAD("C1D_FINAL: integer parse error");
-    rt_c1d_load_raw(st, a, k_sp, 4, ops, ds);
-    int64_t rc = c8b_c1d_plan_final(T, C, (const uint8_t *)ds, (int64_t)sizeof(ds), (uint8_t *)&gx, 8);
-    if (rc != 0) return RT_C1D_BAD_RC("C1D_FINAL", k_rt_c1d_final_err, rc);
-    uint64_t hs[4] = {ops[0].h, ops[1].h, ops[2].h, ops[3].h};
-    if (!rt_cuda_flash_capture_slots(st, hs, 4, errcode, errbuf, errsz)) return -1;
-    void *params[] = {&ops[0].p, &ops[1].p, &T, &C, &ops[2].p, &ops[3].p};
-    CUresult r = st->cu.cuLaunchKernel(st->cu.c1d_fn[RT_C1D_FN_FINAL], (unsigned)gx, 1u, 1u, 256u, 1u, 1u, 0u,
-                                       st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS)
-        return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "c1d_final_conv launch failed: %d", (int)r);
-    st->cuda_launches++;
-    return 1;
+static int rt_c1d_final(RtState *st, char **a,
+                   char *errcode, char *errbuf, size_t errsz) {
+    int d[2];
+    uint64_t fr[5];
+    union { RtTtsSlotDesc ds[4]; uint64_t hs[4]; void *params[6]; } u;
+    return rt_c1d_exec(st, 5, a, d, u.ds, u.hs, u.params, fr, sizeof(fr), errcode, errbuf, errsz);
 }
 
 /* C1D_WATTN qkv out T H window scale: sliding-window causal attention over rows [q | k | v] (H heads of 64 fp32 each);
  * out[t, h] = softmax_{j in (t - window, t]}(scale q_t . k_j) v_j (exact two-pass softmax, fixed reduction order). */
-static int rt_c1d_wattn(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    static const int k_sp[2] = {0, 1};
-    int T = 0, H = 0, win = 0;
-    float scale = 0.0f;
-    uint32_t sb = 0;
-    RtTtsArg ops[2];
-    RtTtsSlotDesc ds[2];
-    int64_t gx = 0;
-    if (!rt_parse_int(a[2], &T) || !rt_parse_int(a[3], &H) || !rt_parse_int(a[4], &win) || !rt_tts_f32(a[5], &scale))
-        return RT_C1D_BAD("C1D_WATTN: integer/float parse error");
-    memcpy(&sb, &scale, 4);
-    rt_c1d_load_raw(st, a, k_sp, 2, ops, ds);
-    int64_t rc = c8b_c1d_plan_wattn(T, H, win, (int64_t)sb, (const uint8_t *)ds, (int64_t)sizeof(ds), (uint8_t *)&gx, 8);
-    if (rc != 0) return RT_C1D_BAD_RC("C1D_WATTN", k_rt_c1d_wattn_err, rc);
-    uint64_t hs[2] = {ops[0].h, ops[1].h};
-    if (!rt_cuda_flash_capture_slots(st, hs, 2, errcode, errbuf, errsz)) return -1;
-    void *params[] = {&ops[0].p, &ops[1].p, &T, &H, &win, &scale};
-    CUresult r = st->cu.cuLaunchKernel(st->cu.c1d_fn[RT_C1D_FN_WATTN], (unsigned)gx, 1u, 1u, 128u, 1u, 1u, 0u,
-                                       st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS)
-        return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "c1d_window_attn launch failed: %d", (int)r);
-    st->cuda_launches++;
-    return 1;
+static int rt_c1d_wattn(RtState *st, char **a,
+                   char *errcode, char *errbuf, size_t errsz) {
+    int d[3];
+    uint64_t fr[5];
+    union { RtTtsSlotDesc ds[2]; uint64_t hs[2]; void *params[6]; } u;
+    return rt_c1d_exec(st, 4, a, d, u.ds, u.hs, u.params, fr, sizeof(fr), errcode, errbuf, errsz);
 }
 
 /* C1D_RES s w1 b1 qa qib w2 b2 x na nib y2 T C K dil pad: fused residual unit over C = 96 channels (one CTA owns whole
  * rows): q = snake_{qa,qib}(conv_{K,dil,pad}(s; w1) + b1), x += q . w2^T + b2 (w2 [C][C]) in place, y2 =
  * snake_{na,nib}(x) when na is given. 3xTF32 (FP32 accuracy). */
-static int rt_c1d_res(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    static const int k_sp[11] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+static int rt_c1d_res(RtState *st, char **a,
+                   char *errcode, char *errbuf, size_t errsz) {
     int d[5];
-    RtTtsArg ops[11];
-    RtTtsSlotDesc ds[11];
-    int64_t out[2] = {0, 0};
-    if (!rt_tts_ints(a + 11, 5, d)) return RT_C1D_BAD("C1D_RES: integer parse error");
-    rt_c1d_load_raw(st, a, k_sp, 11, ops, ds);
-    int64_t rc = c8b_c1d_plan_res(d[0], d[1], d[2], d[3], d[4], st->cu.c1d_max_smem, (const uint8_t *)ds,
-                                  (int64_t)sizeof(ds), (uint8_t *)out, (int64_t)sizeof(out));
-    if (rc != 0) return RT_C1D_BAD_RC("C1D_RES", k_rt_c1d_res_err, rc);
-    uint64_t hs[11];
-    for (int i = 0; i < 11; ++i) hs[i] = ops[i].h;
-    if (!rt_cuda_flash_capture_slots(st, hs, 11, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr zero = 0;
-    int Tv = d[0], Lv = d[0], Cv = d[1], Nv = d[1], Kv = d[2], dv = d[3], pv = d[4], ocv = d[1], epiv = 0, ns = 1;
-    void *params[] = {
-        &ops[0].p, &ops[1].p, &ops[2].p, &ops[7].p, &zero, &zero, &zero, &ops[3].p, &ops[4].p, &ops[7].p, &ops[10].p,
-        &Tv, &Lv, &Cv, &Nv, &Kv, &dv, &pv, &ocv, &epiv, &zero, &ns, &ops[5].p, &ops[6].p, &ops[8].p, &ops[9].p
-    };
-    CUresult r = st->cu.cuLaunchKernel(st->cu.c1d_fn[RT_C1D_FN_RES], (unsigned)out[0], 1u, 1u, 256u, 1u, 1u,
-                                       (unsigned)out[1], st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "c1d_res launch failed: %d", (int)r);
-    st->cuda_launches++;
-    return 1;
+    uint64_t fr[31];
+    union { RtTtsSlotDesc ds[11]; uint64_t hs[11]; void *params[26]; } u;
+    return rt_c1d_exec(st, 3, a, d, u.ds, u.hs, u.params, fr, sizeof(fr), errcode, errbuf, errsz);
 }
 
-#undef RT_C1D_BAD_RC
 #undef RT_C1D_BAD
 #endif /* ALIEN_ML_HAVE_C8B_LEAVES */
 

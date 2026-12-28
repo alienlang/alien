@@ -1,9 +1,9 @@
 ;;; ext/ml/kernels/rt_c8b_conv1d_leaves.aln -- Freestanding zero-UND hidden Typed Alien-S leaves
-;;; for ext/ml/rt_cuda_conv1d_direct.h (Wave C8B Module 1, 8 hidden c8b_c1d_* exports).
+;;; for ext/ml/rt_cuda_conv1d_direct.h (Wave C8B Module 1, 11 hidden c8b_c1d_* exports).
 ;;;
 ;;; Implements C1D_* verb classification, ALIEN_C1D_TILE parsing, dynamic shared-memory sizing,
 ;;; FP64 tile + split-K cost-model selection, and complete validation/overflow/aliasing/grid
-;;; planning for C1D_CONV, C1D_FINAL, C1D_WATTN, and C1D_RES.
+;;; planning and complete call frames for C1D_CONV, C1D_FINAL, C1D_WATTN, and C1D_RES.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--visibility hidden --allow-fp-simd
 ;;; --strict-unpriv --verify-ir, 0 UND, 0 relocs across x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O64).
 ;; @fs-prelude: mul
@@ -209,27 +209,19 @@
   '(
     ;; Validates C1D_CONV dims, sizes, all 12 slots, pairing, aliasing, tile/split-K pick, k32 & smem.
     ;; Returns 0 on success (plan written to out[0..64)), or negative error code -1..-14 matching exact C precedence.
-    (def c8b_c1d_plan_conv ((req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len req) 112) (< (len slots) 576) (< (len out) 64)) (return -1))
-      (let* ((tv i64 (field-get C8bC1dConvReq dim_t req 0))
-             (lv i64 (field-get C8bC1dConvReq dim_l req 0))
-             (ci i64 (field-get C8bC1dConvReq dim_ci req 0))
-             (nv i64 (field-get C8bC1dConvReq dim_n req 0))
-             (kv i64 (field-get C8bC1dConvReq dim_k req 0))
-             (dil i64 (field-get C8bC1dConvReq dil req 0))
-             (pad i64 (field-get C8bC1dConvReq pad req 0))
-             (oc i64 (field-get C8bC1dConvReq oc req 0))
-             (epi i64 (field-get C8bC1dConvReq epi req 0))
-             (mode i64 (field-get C8bC1dConvReq mode req 0))
-             (sms i64 (field-get C8bC1dConvReq sms req 0))
-             (max_smem i64 (field-get C8bC1dConvReq max_smem req 0))
-             (force_tile i64 (field-get C8bC1dConvReq force_tile req 0)))
+    ;; The planner itself, taking the request scalars so the call frame leaf can reach it without
+    ;; building a request descriptor; callers check epi, which the plan doesn't otherwise use.
+    ;; c8b_c1d_plan_conv below keeps the descriptor entry point.
+    (def c8b_c1d_plan_conv_dims ((tv i64) (lv i64) (ci i64) (nv i64) (kv i64) (dil i64) (pad i64)
+                              (oc i64) (mode i64) (sms i64) (max_smem i64) (force_tile i64)
+                              (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? slots) (slice-null? out) (< (len slots) 576) (< (len out) 64)) (return -1))
+      (progn
         (if (or (< tv 1) (> tv 67108864) (< lv 1) (> lv 67108864)
                 (< ci 16) (> ci 16384) (!= (bit-and ci 15) 0)
                 (< nv 8) (> nv 65536) (!= (bit-and nv 7) 0)
                 (< kv 1) (> kv 16) (< dil 1) (> dil 64)
                 (< pad 0) (> pad (* (- kv 1) dil))
-                (and (!= epi 0) (!= epi 1))
                 (and (!= mode 1) (!= mode 3)))
           (return -1))
         (let* ((nx i64 (call-leaf ml_mul lv ci))
@@ -313,7 +305,21 @@
                   (field-put! C8bC1dConvPlan ocv out 0 ocv)
                   (field-put! C8bC1dConvPlan rb out 0 rb)
                   (field-put! C8bC1dConvPlan tile out 0 ti)
-                  (return 0))))))))))
+                  (return 0))))))))
+
+    ;; Descriptor entry point for the conv planner, kept for the direct C-ABI tests.
+    (def c8b_c1d_plan_conv ((req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 112) (< (len slots) 576) (< (len out) 64)) (return -1))
+      (if (and (!= (field-get C8bC1dConvReq epi req 0) 0) (!= (field-get C8bC1dConvReq epi req 0) 1))
+        (return -1))
+      (return (call-leaf c8b_c1d_plan_conv_dims
+                         (field-get C8bC1dConvReq dim_t req 0) (field-get C8bC1dConvReq dim_l req 0)
+                         (field-get C8bC1dConvReq dim_ci req 0) (field-get C8bC1dConvReq dim_n req 0)
+                         (field-get C8bC1dConvReq dim_k req 0) (field-get C8bC1dConvReq dil req 0)
+                         (field-get C8bC1dConvReq pad req 0) (field-get C8bC1dConvReq oc req 0)
+                         (field-get C8bC1dConvReq mode req 0) (field-get C8bC1dConvReq sms req 0)
+                         (field-get C8bC1dConvReq max_smem req 0)
+                         (field-get C8bC1dConvReq force_tile req 0) slots out)))))
 
 ;; Public C-ABI exports: C1D_FINAL, C1D_WATTN, and C1D_RES launch planners.
 (def xa-c8b-c1d-aux-plans-src ()
@@ -409,3 +415,123 @@
             (put-u64! out 0 (udiv (+ tv 63) 64))
             (put-u64! out 8 smem64)
             (return 0)))))))
+
+;; Call frames: a launch count, then each launch as eight u32 fields and its parameters.
+;; Parameters are 8-byte words, with 32-bit values in the low half, which is what the driver reads.
+(def xa-c8b-c1d-frame-src ()
+  '(
+    ;; Builds the C1D_CONV frame, with the split-K finish as a second launch when the plan splits.
+    ;; C plans first, exactly as it did before, and this leaf rearranges the result.
+    (def c8b_c1d_frame_conv ((ints (slice u8)) (pl (slice u8)) (slots (slice u8))
+                          (out (slice u8 mut))) -> i64
+      (if (or (slice-null? ints) (slice-null? pl) (slice-null? slots) (slice-null? out) (< (len ints) 40) (< (len pl) 64) (< (len slots) 576) (< (len out) 384)) (return -1))
+      (let* ((fn i64 (load-u64 pl 0)) (gx i64 (load-u64 pl 8)) (gy i64 (load-u64 pl 16))
+               (nsplit i64 (load-u64 pl 24)) (smem i64 (load-u64 pl 32))
+               (ocv i64 (load-u64 pl 40)) (rb i64 (load-u64 pl 48)) (pw i64 (load-u64 pl 56)))
+          (if (or (< fn 0) (> fn 4294967295) (< gx 0) (> gx 4294967295) (< gy 0) (> gy 4294967295)
+                  (< nsplit 0) (> nsplit 4294967295) (< smem 0) (> smem 4294967295)
+                  (< ocv 0) (> ocv 4294967295) (< rb 0) (> rb 4294967295) (< pw 0) (> pw 4294967295)) (return -1))
+          (put-u64! out 0 (if (> nsplit 1) 2 1))
+          (put-u32! out 8 fn)
+          (put-u32! out 12 gx)
+          (put-u32! out 16 gy)
+          (put-u32! out 20 nsplit)
+          (put-u32! out 24 256)
+          (put-u32! out 28 smem)
+          (put-u32! out 32 26)
+          (put-u32! out 36 0)
+          (put-u64! out 40 (field-get C8bSlot dev_ptr slots 0))
+          (put-u64! out 48 (field-get C8bSlot dev_ptr slots 48))
+          (put-u64! out 56 (field-get C8bSlot dev_ptr slots 96))
+          (put-u64! out 64 (field-get C8bSlot dev_ptr slots 144))
+          (put-u64! out 72 (field-get C8bSlot dev_ptr slots 192))
+          (put-u64! out 80 (field-get C8bSlot dev_ptr slots 240))
+          (put-u64! out 88 (field-get C8bSlot dev_ptr slots 288))
+          (put-u64! out 96 (field-get C8bSlot dev_ptr slots 336))
+          (put-u64! out 104 (field-get C8bSlot dev_ptr slots 384))
+          (put-u64! out 112 (field-get C8bSlot dev_ptr slots 432))
+          (put-u64! out 120 (field-get C8bSlot dev_ptr slots 480))
+          (put-u64! out 128 (load-u32 ints 0))
+          (put-u64! out 136 (load-u32 ints 4))
+          (put-u64! out 144 (load-u32 ints 8))
+          (put-u64! out 152 (load-u32 ints 12))
+          (put-u64! out 160 (load-u32 ints 16))
+          (put-u64! out 168 (load-u32 ints 20))
+          (put-u64! out 176 (load-u32 ints 24))
+          (put-u64! out 184 (bit-and ocv 4294967295))
+          (put-u64! out 192 (load-u32 ints 32))
+          (put-u64! out 200 (field-get C8bSlot dev_ptr slots 528))
+          (put-u64! out 208 (bit-and nsplit 4294967295))
+          (put-u64! out 216 0)
+          (put-u64! out 224 0)
+          (put-u64! out 232 0)
+          (put-u64! out 240 0)
+          (if (> nsplit 1)
+            (progn
+              (put-u32! out 248 11)
+              (put-u32! out 252 rb)
+              (put-u32! out 256 1)
+              (put-u32! out 260 1)
+              (put-u32! out 264 256)
+              (put-u32! out 268 0)
+              (put-u32! out 272 13)
+              (put-u32! out 276 1)
+            (put-u64! out 280 (field-get C8bSlot dev_ptr slots 528))
+            (put-u64! out 288 (bit-and nsplit 4294967295))
+            (put-u64! out 296 (field-get C8bSlot dev_ptr slots 96))
+            (put-u64! out 304 (field-get C8bSlot dev_ptr slots 144))
+            (put-u64! out 312 (field-get C8bSlot dev_ptr slots 192))
+            (put-u64! out 320 (field-get C8bSlot dev_ptr slots 336))
+            (put-u64! out 328 (field-get C8bSlot dev_ptr slots 384))
+            (put-u64! out 336 (field-get C8bSlot dev_ptr slots 432))
+            (put-u64! out 344 (field-get C8bSlot dev_ptr slots 480))
+            (put-u64! out 352 (load-u32 ints 0))
+            (put-u64! out 360 (load-u32 ints 12))
+            (put-u64! out 368 (bit-and ocv 4294967295))
+            (put-u64! out 376 (load-u32 ints 32))))
+        (return 0)))
+
+    ;; Builds a one-launch frame for C1D_RES, whose kernel takes the conv parameters rearranged:
+    ;; the residual is x itself, both snake pairs and the second weight ride in the tail, and
+    ;; the split count is 1.
+    (def c8b_c1d_frame_res ((ints (slice u8)) (pl (slice u8)) (slots (slice u8))
+                         (out (slice u8 mut))) -> i64
+      (if (or (slice-null? ints) (slice-null? pl) (slice-null? slots) (slice-null? out) (< (len ints) 20) (< (len pl) 16) (< (len slots) 528) (< (len out) 248)) (return -1))
+      (let ((gx i64 (load-u64 pl 0)) (smem i64 (load-u64 pl 8)))
+          (if (or (< gx 0) (> gx 4294967295) (< smem 0) (> smem 4294967295)) (return -1))
+          (put-u64! out 0 1)
+          (put-u32! out 8 14)
+          (put-u32! out 12 gx)
+          (put-u32! out 16 1)
+          (put-u32! out 20 1)
+          (put-u32! out 24 256)
+          (put-u32! out 28 smem)
+          (put-u32! out 32 26)
+          (put-u32! out 36 4)
+          (put-u64! out 40 (field-get C8bSlot dev_ptr slots 0))
+          (put-u64! out 48 (field-get C8bSlot dev_ptr slots 48))
+          (put-u64! out 56 (field-get C8bSlot dev_ptr slots 96))
+          (put-u64! out 64 (field-get C8bSlot dev_ptr slots 336))
+          (put-u64! out 72 0)
+          (put-u64! out 80 0)
+          (put-u64! out 88 0)
+          (put-u64! out 96 (field-get C8bSlot dev_ptr slots 144))
+          (put-u64! out 104 (field-get C8bSlot dev_ptr slots 192))
+          (put-u64! out 112 (field-get C8bSlot dev_ptr slots 336))
+          (put-u64! out 120 (field-get C8bSlot dev_ptr slots 480))
+          (put-u64! out 128 (load-u32 ints 0))
+          (put-u64! out 136 (load-u32 ints 0))
+          (put-u64! out 144 (load-u32 ints 4))
+          (put-u64! out 152 (load-u32 ints 4))
+          (put-u64! out 160 (load-u32 ints 8))
+          (put-u64! out 168 (load-u32 ints 12))
+          (put-u64! out 176 (load-u32 ints 16))
+          (put-u64! out 184 (load-u32 ints 4))
+          (put-u64! out 192 0)
+          (put-u64! out 200 0)
+          (put-u64! out 208 1)
+          (put-u64! out 216 (field-get C8bSlot dev_ptr slots 240))
+          (put-u64! out 224 (field-get C8bSlot dev_ptr slots 288))
+          (put-u64! out 232 (field-get C8bSlot dev_ptr slots 384))
+          (put-u64! out 240 (field-get C8bSlot dev_ptr slots 432))
+        (return 0)))  ))

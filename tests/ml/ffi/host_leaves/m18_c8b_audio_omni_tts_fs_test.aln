@@ -1,22 +1,28 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/ffi/host_leaves/m18_c8b_audio_omni_tts_fs_test.aln
 ;;; Comprehensive Wave C8B certification suite for freestanding zero-UND hidden Typed Alien-S leaves:
-;;;   - ext/ml/kernels/rt_c8b_conv1d_leaves.aln      (8 hidden c8b_c1d_* exports)
+;;;   - ext/ml/kernels/rt_c8b_conv1d_leaves.aln      (11 hidden c8b_c1d_* exports)
 ;;;   - ext/ml/kernels/rt_c8b_tts_leaves.aln         (8 hidden c8b_tts_* exports)
 ;;;   - ext/ml/kernels/rt_c8b_audio_omni_leaves.aln (11 hidden c8b_{wh,om,ot}_* exports)
 ;;; Gates:
 ;;;   1. 3-target cross-compile (x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O64) + Pure-Alien
-;;;      lib/elf + lib/macho audit: 0 UND, 0 relocs, 100% STV_HIDDEN / N_PEXT, exact 27-symbol census.
+;;;      lib/elf + lib/macho audit: 0 UND, 0 relocs, 100% STV_HIDDEN / N_PEXT, exact 30-symbol census.
 ;;;   2. Strict Pure-Alien ELF64 (ET_EXEC / ET_DYN) and Mach-O64 (MH_EXECUTE / MH_DYLIB) export auditors with a
 ;;;      synthetic positive or negative control per check, a fresh shared-lib probe, and an independent freshness and
 ;;;      leak audit of the daemon selected by ALIEN_ML_RT_BIN and any built libalien_ml_rt.so or .dylib.
 ;;;   3. Fail-closed #error header checks on all 5 C8B headers when PTX enabled without C8B leaves.
-;;;   4. Differential C11 oracle for all 27 leaves under runtime-free trapping UBSan (SIGILL / SIGTRAP verified):
+;;;   4. Differential C11 oracle for the 27 planner and classifier leaves under runtime-free trapping UBSan (SIGILL / SIGTRAP verified):
 ;;;      test-only Typed Alien-S oracles cover all 71 device bindings and hostile sizes. Conv1D checks a digest
 ;;;      of the original model; TTS checks full descriptors and canaries; audio and Omni check decoding, mel
 ;;;      filters and launch descriptors. Only the host ABI calls and independent libm references run in C.
 ;;;   5. Non-PTX -Werror builds with gcc and clang, then the real C dispatchers from ext/ml/alien_ml_rt.c against a fake
 ;;;      driver (launches, uploads, diagnostics, error precedence, bounded verb scans) under the same UBSan.
+;;;      A second fake-driver program pins the conv1d, whisper, omni and talker trace in non-PTX
+;;;      and generated-PTX builds: every device kernel, exact parameter bytes, capture handles for
+;;;      every successful device command, stamped slots, errno, floating-point flags, module load,
+;;;      lookup, unload and state after each failure. The trace fails kernel launches, host-to-device
+;;;      uploads, module loading and function lookup, but it does not fail allocation, memset,
+;;;      readback or synchronization.
 ;;; Never creates ext/ml/build (asserted on clean checkouts). C8B_TEST_CC (path or bare PATH name) selects the UBSan compiler and fails closed.
 
 (import sh :as sh)
@@ -27,6 +33,7 @@
 (import ml.runtime_build :as rb)
 (import ml.cabi_harness :as ch)
 (import m18_c8b_audio_omni_tts_fs_fixtures :as fixtures)
+(import m18_c8b_frame_trace_fixtures :as trace-fixtures)
 
 ;; Resolves a repo-local tool under build/ or falls back to PATH.
 (def- find-tool ((name str)) -> str (!fs-ro !exec)
@@ -37,10 +44,11 @@
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_c8b_audio_omni_tts_fs_test FAIL: " msg))))
 
-;; Require exactly these eight convolution symbols on each target.
+;; Require exactly these eleven convolution symbols on each target.
 (def- c1d-syms () -> (list str)
   (list "c8b_c1d_classify_verb" "c8b_c1d_parse_force_tile" "c8b_c1d_smem_bk" "c8b_c1d_pick"
-        "c8b_c1d_plan_conv" "c8b_c1d_plan_final" "c8b_c1d_plan_wattn" "c8b_c1d_plan_res"))
+        "c8b_c1d_plan_conv" "c8b_c1d_plan_final" "c8b_c1d_plan_wattn" "c8b_c1d_plan_res"
+        "c8b_c1d_plan_conv_dims" "c8b_c1d_frame_conv" "c8b_c1d_frame_res"))
 
 ;; Keep the eight TTS exports independent of the generated object contents.
 (def- tts-syms () -> (list str)
@@ -792,7 +800,7 @@
     (let ((rr (sh/exec-cmd (list exe) "")))
       (chk! (cat "differential UBSan oracle run failed (exit " (str (at rr 0)) "): " (at rr 1) (at rr 2))
             (and (fx= (at rr 0) 0) (s/contains (at rr 1) "C8B_DIFF_UBSAN_OK")))
-      (print "[OK] Gate 4b: Differential C11 + trapping-UBSan oracle passed across all 27/27 C8B leaves")
+      (print "[OK] Gate 4b: Differential C11 + trapping-UBSan oracle passed across the 27 planner and classifier leaves")
       t)))
 
 ;; ---------------------------------------------------------------------------
@@ -849,8 +857,34 @@
           (fixtures/e2e-caller-body))
     "\n"))
 
+;; The frame trace uses the same runtime include and private leaves as the caller checks.
+(def- frame-trace-src () -> str
+  (string-join
+    (list "#define main rt_daemon_main"
+          "#include \"ext/ml/alien_ml_rt.c\""
+          "#undef main"
+          (trace-fixtures/frame-trace-body))
+    "\n"))
+
+;; Compile one fake-driver body under trapping UBSan and require a clean exit plus its marker.
+(def- run-fake-driver! ((ub (pair str (list str))) (tmp str) (metal (list str)) (rflags (list str))
+                        (tag str) (src str) (marker str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((csrc (sh/path-join tmp (cat tag ".c")))
+         (exe (sh/path-join tmp tag))
+         (_w (write-file csrc src))
+         (rc (sh/exec-cmd (append (list (car ub) "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
+                                        "-Wall" "-Wextra" "-Werror")
+                                  (append (cdr ub)
+                                          (append (list "-I." "-Iext/ml" csrc)
+                                                  (append metal rflags (list "-o" exe "-pthread" "-ldl" "-lm"))))) "")))
+    (chk! (cat tag " build failed: " (at rc 2)) (fx= (at rc 0) 0))
+    (let ((rr (sh/exec-cmd (list exe) "")))
+      (chk! (cat tag " run failed (exit " (str (at rr 0)) "): " (at rr 1) (at rr 2))
+            (and (fx= (at rr 0) 0) (s/contains (at rr 1) marker)))
+      t)))
+
 ;; Check non-PTX builds first, then link the fake driver with the private leaves under trapping UBSan.
-(def- run-e2e-caller! ((ub (pair str (list str))) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+(def- run-e2e-caller! ((ub (pair str (list str))) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((ldir (sh/path-join tmp "e2e_leaves"))
          (_mk (sh/mkdir-p ldir))
          (rflags (cons "-DALIEN_ML_NO_GEN_MSL=1" (private-leaf-flags! ldir)))
@@ -858,21 +892,15 @@
          (metal (if (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin")
                   (list "-x" "c" "ext/ml/rt_metal_ops.m" "-x" "none") nil))
          (_nw (check-nonptx-werror! (list "gcc" "clang") tmp (only-defs rflags nil)))
-         (csrc (sh/path-join tmp "c8b_e2e_caller.c"))
-         (exe (sh/path-join tmp "c8b_e2e_caller"))
-         (_w (write-file csrc (e2e-caller-src)))
-         (rc (sh/exec-cmd (append (list (car ub) "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
-                                        "-Wall" "-Wextra" "-Werror")
-                                  (append (cdr ub)
-                                          (append (list "-I." "-Iext/ml" csrc)
-                                                  (append metal rflags (list "-o" exe "-pthread" "-ldl" "-lm"))))) "")))
-    (chk! (cat "E2E caller build failed: " (at rc 2)) (fx= (at rc 0) 0))
-    (let ((rr (sh/exec-cmd (list exe) "")))
-      (chk! (cat "E2E caller run failed (exit " (str (at rr 0)) "): " (at rr 1) (at rr 2))
-            (and (fx= (at rr 0) 0) (s/contains (at rr 1) "C8B_E2E_CALLER_OK")))
-      (print "[OK] Gate 5b: all 5 real C dispatchers passed launch, upload and error-precedence checks under trapping UBSan")
-      t)))
-
+         (_caller (run-fake-driver! ub tmp metal rflags "c8b_e2e_caller" (e2e-caller-src) "C8B_E2E_CALLER_OK"))
+         (_trace (run-fake-driver! ub tmp metal rflags "c8b_frame_trace" (frame-trace-src) "C8B_FRAME_TRACE_OK"))
+         (ptx (ch/emit-ptx-overlays! tmp (list "ptx")))
+         (_ptx (chk! "generated PTX overlay emission failed" (stringp ptx)))
+         (_ptrace (run-fake-driver! ub tmp metal (append (ch/ptx-overlay-cppflags (str ptx)) rflags)
+                                    "c8b_frame_trace_ptx" (frame-trace-src) "C8B_FRAME_TRACE_OK")))
+    (print "[OK] Gate 5b: all 5 real C dispatchers passed launch, upload and error-precedence checks under trapping UBSan")
+    (print "[OK] Gate 5c: the call-frame trace, capture repeats and generated-image load cleanup match their checks")
+    t))
 ;; Main certification entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((clean (null (sys-lstat "ext/ml/build")))
@@ -902,7 +930,7 @@
                                                  "ext/ml/kernels/rt_c8b_tts_leaves.aln"
                                                  "ext/ml/kernels/rt_c8b_audio_omni_leaves.aln"
                                                  "ext/ml/kernels/rt_w3_common_leaves.aln") 0)))
-                   (print "[OK] Gate 1: All 3 C8B modules (27 exports) verified across x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O64")
+                   (print "[OK] Gate 1: All 3 C8B modules (30 exports) verified across x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O64")
                    (run-synth-binary-auditor-controls!)
                    (audit-fresh-shlib-probe! cc tmp objs)
                    (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))

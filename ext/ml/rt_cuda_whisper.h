@@ -9,7 +9,6 @@
  * freestanding Typed Alien-S leaves: ext/ml/kernels/rt_c8b_audio_omni_leaves.aln. */
 
 #include <math.h>
-#include <stdarg.h>
 #include <stddef.h>
 #include "rt_common.h"
 #include "rt_path_guard.h"
@@ -22,33 +21,7 @@
 #include "rt_cuda_whisper_ptx.h"
 #endif
 
-enum {
-    RT_WH_FN_AUDIO_FRAME = 0,
-    RT_WH_FN_DFT_POWER,
-    RT_WH_FN_LOG_MEL_NORM,
-    RT_WH_FN_CONV1D_WPREP,
-    RT_WH_FN_IM2COL_CONV1,
-    RT_WH_FN_GELU_IM2COL_S2,
-    RT_WH_FN_GELU_EXACT_V4,
-    RT_WH_FN_GELU_ADD_POS,
-    RT_WH_FN_LAYERNORM_F16,
-    RT_WH_FN_SPLIT_QKV_BHSD,
-    RT_WH_FN_SPLIT_KV_BHSD,
-    RT_WH_FN_BHSD_TO_BSD,
-    RT_WH_FN_ENC_ATTN_F16,
-    RT_WH_FN_DEC_EMBED_LN,
-    RT_WH_FN_SELF_ATTN_D64,
-    RT_WH_FN_CROSS_SPLITK_D64,
-    RT_WH_FN_CROSS_REDUCE_D64,
-    RT_WH_FN_F16_GEMV_M1,
-    RT_WH_FN_F16_MMA_SMALLM,
-    RT_WH_FN_ARGMAX_STEP,
-    RT_WH_FN_CAST_F16_F32,
-    RT_WH_FN_RANDN_F16,
-    RT_WH_FN_POS_SET,
-    RT_WH_FN_POS_ADVANCE,
-    RT_WH_FN_COUNT
-};
+enum { RT_WH_FN_CROSS_SPLITK_D64 = 15, RT_WH_FN_CROSS_REDUCE_D64 = 16, RT_WH_FN_COUNT = 24 };
 
 typedef struct {
     CUcontext owner_ctx;
@@ -71,11 +44,6 @@ typedef struct {
 } W4bWhReq;
 
 typedef struct {
-    uint32_t fn_id, gx, gy, bx, aux0, aux1;
-    uint64_t out_ptr, u64_arg, pad;
-} W4bWhPlan;
-
-typedef struct {
     uint32_t fmt_tag, nch, sr, bps, data_off, data_sz, frame_bytes, lim;
 } W4bWhWavInfo;
 
@@ -84,17 +52,15 @@ _Static_assert(sizeof(W4bWhSlot) == 32 && offsetof(W4bWhSlot, dtype) == 4 && off
                offsetof(W4bWhSlot, dev_ptr) == 16 && offsetof(W4bWhSlot, slot_ptr) == 24, "W4bWhSlot layout pin");
 _Static_assert(sizeof(W4bWhReq) == 320 && offsetof(W4bWhReq, flags) == 4 && offsetof(W4bWhReq, p) == 8 &&
                offsetof(W4bWhReq, slots) == 64, "W4bWhReq layout pin");
-_Static_assert(sizeof(W4bWhPlan) == 48 && offsetof(W4bWhPlan, gx) == 4 && offsetof(W4bWhPlan, gy) == 8 &&
-               offsetof(W4bWhPlan, bx) == 12 && offsetof(W4bWhPlan, aux0) == 16 && offsetof(W4bWhPlan, aux1) == 20 &&
-               offsetof(W4bWhPlan, out_ptr) == 24 && offsetof(W4bWhPlan, u64_arg) == 32 &&
-               offsetof(W4bWhPlan, pad) == 40, "W4bWhPlan layout pin");
 _Static_assert(sizeof(W4bWhWavInfo) == 32 && offsetof(W4bWhWavInfo, nch) == 4 && offsetof(W4bWhWavInfo, sr) == 8 &&
                offsetof(W4bWhWavInfo, bps) == 12 && offsetof(W4bWhWavInfo, data_off) == 16 &&
                offsetof(W4bWhWavInfo, data_sz) == 20 && offsetof(W4bWhWavInfo, frame_bytes) == 24 &&
                offsetof(W4bWhWavInfo, lim) == 28, "W4bWhWavInfo layout pin");
 
 extern int64_t w4b_wh_parse_wav(const uint8_t *raw, int64_t rlen, int64_t n_samples, uint8_t *info, int64_t ilen);
-extern int64_t w4b_wh_plan_op(const uint8_t *req, int64_t rlen, uint8_t *out, int64_t olen);
+extern int64_t w4b_wh_frame(const uint8_t *spec, int64_t splen, const uint8_t *req, int64_t rlen,
+                            const uint8_t *floats, int64_t flen, uint8_t *out, int64_t olen);
+extern int64_t w4b_wh_wav_out(const uint8_t *req, int64_t rlen, uint8_t *out, int64_t olen);
 #endif /* ALIEN_ML_HAVE_W4B_LEAVES */
 
 #ifdef ALIEN_ML_HAVE_C8B_LEAVES
@@ -108,7 +74,10 @@ typedef struct {
 _Static_assert(sizeof(C8bWhVerbSpecDesc) == 32 && offsetof(C8bWhVerbSpecDesc, p_code) == 9,
                "C8bWhVerbSpecDesc must match C8bWhVerbSpec");
 
-/* Kernel ordinals used directly by the two-stage WHISPER_CROSS_ATTN_DECODE launch. */
+typedef struct { uint32_t fn, gx, gy, bx, n_params, capn; } RtWhLaunchDesc;
+_Static_assert(sizeof(RtWhLaunchDesc) == 24, "whisper call frame must match rt_whisper_leaves.aln");
+
+/* Kernel ordinals the frame leaf uses for the two-stage cross-attention launch. */
 _Static_assert(RT_WH_FN_CROSS_SPLITK_D64 == 15 && RT_WH_FN_CROSS_REDUCE_D64 == 16 && RT_WH_FN_COUNT == 24,
                "RT_WH_FN_* order must match rt_whisper_leaves.aln");
 
@@ -133,43 +102,35 @@ static void rt_wh_shutdown(RtState *st) {
     st->wh_state = NULL;
 }
 
-static int rt_wh_err(char *errcode, const char *code, char *errbuf, size_t errsz, const char *fmt, ...) {
-    if (errcode) snprintf(errcode, 64, "%s", code);
-    if (errbuf && errsz > 0) {
-        va_list ap;
-        va_start(ap, fmt);
-        vsnprintf(errbuf, errsz, fmt, ap);
-        va_end(ap);
-    }
-    return -1;
-}
+/* rt_op_errf returns false, so this reports the error and evaluates to -1. */
+#define rt_wh_err(ec, code, eb, esz, ...) (rt_op_errf(ec, eb, esz, code, __VA_ARGS__) - 1)
 
 #if defined(ALIEN_ML_HAVE_W4B_LEAVES) && defined(ALIEN_ML_HAVE_C8B_LEAVES)
 static bool rt_wh_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock) {
-        rt_wh_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "Whisper kernels require a physical CUDA backend");
+        (void)rt_wh_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "Whisper kernels require a physical CUDA backend");
         return false;
     }
     RtWhisperState *ws = (RtWhisperState *)st->wh_state;
     if (ws && ws->mod && ws->owner_ctx == st->cu.ctx) return true;
     if (st->cu.is_capturing) {
-        rt_wh_err(errcode, "ERR_CAPTURE", errbuf, errsz, "call WHISPER_PREPARE before CUDA Graph capture");
+        (void)rt_wh_err(errcode, "ERR_CAPTURE", errbuf, errsz, "call WHISPER_PREPARE before CUDA Graph capture");
         return false;
     }
 #ifndef ALIEN_ML_HAVE_GENERATED_PTX
-    rt_wh_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "Whisper built without generated PTX overlay");
+    (void)rt_wh_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "Whisper built without generated PTX overlay");
     return false;
 #else
     if (!ws) {
         ws = (RtWhisperState *)calloc(1, sizeof(*ws));
-        if (!ws) { rt_wh_err(errcode, "ERR_OOM", errbuf, errsz, "Whisper state allocation failed"); return false; }
+        if (!ws) { (void)rt_wh_err(errcode, "ERR_OOM", errbuf, errsz, "Whisper state allocation failed"); return false; }
         st->wh_state = ws;
     }
     if (ws->mod && st->cu.cuModuleUnload && !st->poisoned) (void)st->cu.cuModuleUnload(ws->mod);
     memset(ws, 0, sizeof(*ws));
     CUresult r = st->cu.cuModuleLoadDataEx(&ws->mod, RT_WHISPER_PTX, 0, NULL, NULL);
     if (r != CUDA_SUCCESS || !ws->mod) {
-        rt_wh_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleLoadDataEx(whisper) failed: %d", (int)r);
+        (void)rt_wh_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleLoadDataEx(whisper) failed: %d", (int)r);
         return false;
     }
     static const char *const k_names[RT_WH_FN_COUNT] = {
@@ -186,7 +147,7 @@ static bool rt_wh_ensure_module(RtState *st, char *errcode, char *errbuf, size_t
         if (r != CUDA_SUCCESS || !ws->fn[i]) {
             st->cu.cuModuleUnload(ws->mod);
             memset(ws, 0, sizeof(*ws));
-            rt_wh_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleGetFunction(%s) failed: %d", k_names[i], (int)r);
+            (void)rt_wh_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleGetFunction(%s) failed: %d", k_names[i], (int)r);
             return false;
         }
     }
@@ -204,18 +165,6 @@ static bool rt_wh_slot(RtState *st, const char *tok, bool opt, RtSlot **out, uin
     if (!s || !s->is_cuda) return false;
     *out = s;
     return true;
-}
-
-static int rt_wh_launch(RtState *st, int fn_id, unsigned gx, unsigned gy, unsigned bx,
-                        void **params, const uint64_t *hs, int nh,
-                        char *errcode, char *errbuf, size_t errsz) {
-    if (nh > 0 && !rt_cuda_flash_capture_slots(st, hs, nh, errcode, errbuf, errsz)) return -1;
-    RtWhisperState *ws = (RtWhisperState *)st->wh_state;
-    CUresult r = st->cu.cuLaunchKernel(ws->fn[fn_id], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS)
-        return rt_wh_err(errcode, "ERR_CUDA", errbuf, errsz, "whisper kernel %d launch failed: %d", fn_id, (int)r);
-    st->cuda_launches++;
-    return 1;
 }
 
 /* Host Slaney Mel filterbank + periodic-Hann DFT matrix upload: WHISPER_MEL_TABLES dft_out fb_out */
@@ -243,12 +192,12 @@ static int rt_wh_wav_load(RtState *st, char **a, char *errcode, char *errbuf, si
     RtSlot *dst = NULL;
     int clip_idx = 0, n_samples = 0;
     W4bWhReq req = {0};
-    W4bWhPlan pl = {0};
+    uint64_t pl[6];
     if (!rt_wh_slot(st, a[1], false, &dst, NULL) || !rt_parse_int(a[2], &clip_idx) || !rt_parse_int(a[3], &n_samples))
         return rt_wh_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "WHISPER_WAV_LOAD_F32 expects path dst clip_idx n_samples");
     req.op = 22u; req.p[0] = clip_idx; req.p[1] = n_samples;
     req.slots[0] = (W4bWhSlot){ 1u, (uint32_t)dst->dtype, dst->numel, (uint64_t)dst->dev_ptr, (uint64_t)(uintptr_t)dst };
-    if (w4b_wh_plan_op((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&pl, (int64_t)sizeof(pl)) < 0)
+    if (w4b_wh_wav_out((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)pl, (int64_t)sizeof(pl)) < 0)
         return rt_wh_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "WHISPER_WAV_LOAD_F32 expects path dst clip_idx n_samples");
     RtPathRef ref;
     const char *pcode = NULL, *pmsg = NULL;
@@ -289,7 +238,7 @@ static int rt_wh_wav_load(RtState *st, char **a, char *errcode, char *errbuf, si
                                         (int64_t)wi.fmt_tag, (int64_t)wi.nch, (int64_t)wi.bps,
                                         (int64_t)wi.lim, (int64_t)n_samples, buf, (int64_t)bsz);
     free(raw);
-    CUresult r = (dok == 0) ? st->cu.cuMemcpyHtoD_v2((CUdeviceptr)pl.out_ptr, buf, bsz) : (CUresult)1;
+    CUresult r = (dok == 0) ? st->cu.cuMemcpyHtoD_v2((CUdeviceptr)pl[0], buf, bsz) : (CUresult)1;
     free(buf);
     if (r != CUDA_SUCCESS) return rt_wh_err(errcode, "ERR_CUDA", errbuf, errsz, "wav upload failed: %d", (int)r);
     return 1;
@@ -309,7 +258,7 @@ RT_NOINLINE static int rt_cuda_whisper_try_dispatch(RtState *st, const char *ver
 #else
     char **a = toks + 3;
     int na = ntoks - 3;
-    C8bWhVerbSpecDesc sp = {0};
+    C8bWhVerbSpecDesc sp;
     int64_t vid = c8b_wh_classify_verb((const uint8_t *)verb, (int64_t)strnlen(verb, 26u), na, (uint8_t *)&sp, (int64_t)sizeof(sp));
     if (vid == -1) return rt_wh_err(errcode, "ERR_PARSE", errbuf, errsz, "%s: wrong argument count %d", verb, na);
     if (vid == -3) return rt_wh_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "WHISPER_ZERO expects slot");
@@ -331,31 +280,27 @@ RT_NOINLINE static int rt_cuda_whisper_try_dispatch(RtState *st, const char *ver
     if (!rt_wh_ensure_module(st, errcode, errbuf, errsz)) return -1;
     if (vid == 0) return 0;
     if (vid == -2) return rt_wh_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "%s bad args", verb);
-    W4bWhReq req = {0};
-    W4bWhPlan pl = {0};
-    RtSlot *sl[8] = {0};
-    uint64_t hs[8] = {0};
-    CUdeviceptr dp[8] = {0};
-    req.op = sp.op;
+    union { W4bWhReq req; void *params[13]; } u;
+    uint64_t hs[8], fr[24];
+    memset(&u.req, 0, 64u + (size_t)sp.nsl * 32u);
+    u.req.op = sp.op;
     for (int i = 0; i < sp.nsl; ++i) {
-        if (!rt_wh_slot(st, a[i], ((sp.opt >> i) & 1u) != 0u, &sl[i], &hs[i]))
+        RtSlot *sl = NULL;
+        if (!rt_wh_slot(st, a[i], ((sp.opt >> i) & 1u) != 0u, &sl, &hs[i]))
             return rt_wh_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "%s bad args", verb);
-        if (sl[i]) {
-            dp[i] = sl[i]->dev_ptr;
-            req.slots[i] = (W4bWhSlot){ 1u, (uint32_t)sl[i]->dtype, sl[i]->numel, (uint64_t)sl[i]->dev_ptr, (uint64_t)(uintptr_t)sl[i] };
-        }
+        if (sl) u.req.slots[i] = (W4bWhSlot){ 1u, (uint32_t)sl->dtype, sl->numel, (uint64_t)sl->dev_ptr, (uint64_t)(uintptr_t)sl };
     }
     int ni = sp.ni + ((sp.op == 3u && na == 6) ? 1 : 0);
     for (int i = 0; i < ni; ++i) {
         if (sp.i64_p) {
-            if (!rt_parse_i64(a[sp.nsl + i], &req.p[i])) return rt_wh_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "%s bad args", verb);
+            if (!rt_parse_i64(a[sp.nsl + i], &u.req.p[i])) return rt_wh_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "%s bad args", verb);
         } else {
             int iv = 0;
             if (!rt_parse_int(a[sp.nsl + i], &iv)) return rt_wh_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "%s bad args", verb);
-            req.p[i] = (int64_t)iv;
+            u.req.p[i] = (int64_t)iv;
         }
     }
-    if (sp.is_adv) req.p[1] = 1;
+    if (sp.is_adv) u.req.p[1] = 1;
     float fv[2] = {0.0f, 0.0f};
     for (int i = 0; i < sp.nf; ++i) {
         char *end = NULL;
@@ -364,33 +309,23 @@ RT_NOINLINE static int rt_cuda_whisper_try_dispatch(RtState *st, const char *ver
             return rt_wh_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "%s bad float arg", verb);
         fv[i] = (float)dv;
     }
-    int64_t rc = w4b_wh_plan_op((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&pl, (int64_t)sizeof(pl));
+    int64_t rc = w4b_wh_frame((const uint8_t *)&sp, (int64_t)sizeof(sp), (const uint8_t *)&u.req,
+                              (int64_t)sizeof(u.req), (const uint8_t *)fv, (int64_t)sizeof(fv),
+                              (uint8_t *)fr, (int64_t)sizeof(fr));
     if (rc < 0) return rt_wh_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "%s bad args", verb);
     if (rc > 0) return 1;
-    uint32_t uv[5] = {(uint32_t)req.p[0], (uint32_t)req.p[1], (uint32_t)req.p[2], (uint32_t)req.p[3], (uint32_t)req.p[4]};
-    uint32_t a0 = pl.aux0, a1 = pl.aux1;
-    uint64_t u64 = pl.u64_arg;
-    int32_t v32 = (int32_t)req.p[0];
-    CUdeviceptr op_ptr = (CUdeviceptr)pl.out_ptr;
-    void *params[13];
-    int np = 0;
-    for (int i = 0; i < sp.n_params; ++i) {
-        if (sp.op == 17u && uv[0] == 1u && i == 4) continue;
-        uint8_t c = sp.p_code[i];
-        if (c < 8u) params[np++] = &dp[c];
-        else if (c == 8u) params[np++] = &op_ptr;
-        else if (c >= 10u && c <= 14u) params[np++] = &uv[c - 10u];
-        else if (c == 15u) params[np++] = &a0;
-        else if (c == 16u) params[np++] = &a1;
-        else if (c == 17u) params[np++] = &u64;
-        else if (c == 18u || c == 19u) params[np++] = &fv[c - 18u];
-        else params[np++] = &v32;
-    }
-    int fn_id = (sp.op == 16u) ? RT_WH_FN_CROSS_SPLITK_D64 : (int)pl.fn_id;
-    if (rt_wh_launch(st, fn_id, pl.gx, pl.gy, pl.bx, params, hs, sp.nsl, errcode, errbuf, errsz) < 0) return -1;
-    if (sp.op == 16u && a1) {
-        void *p2[] = {&dp[4], &dp[3], &a0, &uv[4]};
-        if (rt_wh_launch(st, RT_WH_FN_CROSS_REDUCE_D64, a0, 1u, 64u, p2, NULL, 0, errcode, errbuf, errsz) < 0) return -1;
+    const uint64_t *p = fr + 1;
+    for (uint32_t i = 0; i < fr[0]; ++i) {
+        RtWhLaunchDesc ld; memcpy(&ld, p, sizeof(ld)); const RtWhLaunchDesc *l = &ld;
+        const uint64_t *w = p + 3;
+        for (uint32_t j = 0; j < l->n_params; ++j) u.params[j] = (void *)&w[j];
+        if (l->capn > 0 && !rt_cuda_flash_capture_slots(st, hs, (int)l->capn, errcode, errbuf, errsz)) return -1;
+        CUresult r = st->cu.cuLaunchKernel(((RtWhisperState *)st->wh_state)->fn[l->fn], l->gx, l->gy, 1u,
+                                           l->bx, 1u, 1u, 0u, st->cu.stream, u.params, NULL);
+        if (r != CUDA_SUCCESS)
+            return rt_wh_err(errcode, "ERR_CUDA", errbuf, errsz, "whisper kernel %d launch failed: %d", (int)l->fn, (int)r);
+        st->cuda_launches++;
+        p += 3 + l->n_params;
     }
     return 1;
 #endif
