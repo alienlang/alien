@@ -18,11 +18,10 @@
 (import audio_rt.ir :as ir)
 (import audio_rt.sched :as sc)
 (import audio_rt.graph :as gr)
-(import audio_rt.lower :as lw)
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.kernels_w2 :as kw2)
 (import audio_rt.manifest :as mf)
-(import web_worklet_checks :as wwc)
+(import web_worklet_checks :only (run-functional-checks num-p to-f64 near-p))
 (import audio_rt_lower_helpers :only (must-lower))
 (import audio_rt_host_helpers :only (repo-root))
 
@@ -114,14 +113,6 @@
                 "\",\"shared\":\"" (mf/json-escape sp)
                 "\",\"manifest\":\"" (mf/json-escape mp) "\"}")))))))
 
-;; Split text into lines by '\n'.
-(def- split-lines ((txt str) (i i64) (n i64) (st i64) (acc (list str))) -> (list str)
-  (cond
-    ((fx>= i n) (reverse (if (fx< st n) (cons (sub txt st n) acc) acc)))
-    ((fx= (char-code-at txt i) 10)
-     (split-lines txt (fx+ i 1) n (fx+ i 1) (cons (sub txt st i) acc)))
-    (t (split-lines txt (fx+ i 1) n st acc))))
-
 ;; True when a line looks like a V8 `--trace-gc` event (`Scavenge`, `Mark-Compact`, `MinorMS`, or `[... ms:`).
 (def- gc-line-p ((ln str)) -> bool
   (or (s/contains ln "Scavenge") (s/contains ln "Mark-Compact")
@@ -145,18 +136,9 @@
            (scan-gc-log (cdr lines) variant nil seen-s seen-e (fx+ pre 1) post)))
         (t (scan-gc-log (cdr lines) variant after-start seen-s seen-e pre post))))))
 
-;; True for a finite JSON number. The host writes a missing, NaN or infinite
-;; counter as JSON null, and a string or boolean keeps its own type, so all of
-;; those fail here just as a `typeof` plus `isFinite` check in the host would.
-(def- gc-num-p ((x any)) -> bool
-  (or (fixnump x) (and (f64p x) (f64= x x) (f64= (f64- x x) 0.0))))
-
-;; Convert a JSON number to f64.
-(def- gc-to-f64 ((x any)) -> f64 (if (f64p x) x (f64 (int x))))
-
 ;; Why counter `x` of the GC gate is wrong, or "" when it is exactly 0.
 (def- gc-zero-err ((x any) (name str)) -> str
-  (if (and (gc-num-p x) (f64= (gc-to-f64 x) 0.0)) "" (cat name "=" (str x) " (expected 0)")))
+  (if (and (num-p x) (f64= (to-f64 x) 0.0)) "" (cat name "=" (str x) " (expected 0)")))
 
 ;; Validate the processor counters the GC shim reports, in the order it writes
 ;; them. Returns the first problem, or "" when the window ran cleanly.
@@ -169,11 +151,7 @@
       ((not (equal e1 "")) e1)
       ((not (equal e2 "")) e2)
       ((not (equal e3 "")) e3)
-      ((and (gc-num-p o)
-            (let ((d (f64- (gc-to-f64 o) 0.5)))
-              (or (f64< (if (f64< d 0.0) (f64- 0.0 d) d) 1.0e-6)
-                  (f64= (if (f64< d 0.0) (f64- 0.0 d) d) 1.0e-6))))
-       "")
+      ((and (num-p o) (near-p o 0.5 1.0e-6)) "")
       (t (cat "out0=" (str o) " (expected 0.5+/-1e-6)")))))
 
 ;; One counter row as the shim writes it, with each field kept untyped.
@@ -204,9 +182,7 @@
 ;; Run the functional worklet matrix on `eng-name` (`node` or `bun`), or print [SKIP] if absent.
 (def- run-functional-engine ((root str) (spec-path str) (eng-name str)) -> i64 (!io !fs-ro !exec)
   (if-some (bin (sh/which eng-name))
-    (if (equal bin "")
-      (progn (print (cat "[SKIP] web_worklet_test: " eng-name " not found on PATH")) 0)
-      (wwc/run-functional-checks root bin eng-name spec-path))
+    (run-functional-checks root bin eng-name spec-path)
     (progn (print (cat "[SKIP] web_worklet_test: " eng-name " not found on PATH")) 0)))
 
 ;; Run ONE separate-process `node --trace-gc --max-semi-space-size=1` gate for `variant` (or negative control).
@@ -222,7 +198,7 @@
          (out (at r 1))
          (err (at r 2))
          (comb (cat out "\n" err))
-         (lines (split-lines comb 0 (len comb) 0 nil))
+         (lines (s/split-lines comb))
          (scan (scan-gc-log lines variant nil nil nil 0 0))
          (markers-ok (car scan))
          (pre-hits (car (cdr scan)))
@@ -247,7 +223,7 @@
          (error (cat "web_worklet gc-gate(" variant ") printed no usable GC_RESULT line:\n" comb)))
         ((not (fx= (int (at res 0)) (if expect-gc 60000 1000000)))
          (error (cat "web_worklet gc-gate(" variant ") ran " (str (at res 0)) " quanta")))
-        ((not (and (gc-num-p (at res 2)) (fx= (int (at res 2)) 64)))
+        ((not (and (num-p (at res 2)) (fx= (int (at res 2)) 64)))
          (error (cat "web_worklet gc-gate(" variant ") warmup sink mismatch: " (str (at res 2)))))
         ((not (equal (gc-stats-err (vec (at res 3) (at res 4) (at res 5) (at res 6))) ""))
          (error (cat "web_worklet gc-gate(" variant ") "
@@ -261,42 +237,31 @@
 ;; Run the Section 12 10^6-quanta `node --trace-gc` gate for shared, unshared, and the negative allocation control.
 (def- run-node-gc-gates ((root str) (spec-path str)) -> i64 (!io !fs-ro !exec)
   (if-some (bin (sh/which "node"))
-    (if (equal bin "")
-      (progn (print "[SKIP] web_worklet_test: node not found on PATH for 10^6-quanta --trace-gc gate") 0)
-      (let* ((harness (sh/path-join root "tests/audio_rt/web_worklet_shim.mjs"))
-             (_s (run-one-gc-proc bin harness spec-path "--gc-gate" "shared" nil))
-             (_u (run-one-gc-proc bin harness spec-path "--gc-gate" "unshared" nil))
-             (_n (run-one-gc-proc bin harness spec-path "--gc-neg" "shared" t))
-             (_p (print "[OK] gc_gate negative control: intentional in-window allocation detected and rejected")))
-        0))
+    (let ((harness (sh/path-join root "tests/audio_rt/web_worklet_shim.mjs")))
+      (run-one-gc-proc bin harness spec-path "--gc-gate" "shared" nil)
+      (run-one-gc-proc bin harness spec-path "--gc-gate" "unshared" nil)
+      (run-one-gc-proc bin harness spec-path "--gc-neg" "shared" t)
+      (print "[OK] gc_gate negative control: intentional in-window allocation detected and rejected")
+      0)
     (progn (print "[SKIP] web_worklet_test: node not found on PATH for 10^6-quanta --trace-gc gate") 0)))
+
+;; Run web_worklet_browser.aln with `args`, printing its output and stopping when `what` failed.
+(def- run-browser-script ((root str) (args (list str)) (what str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                       (sh/path-join root "tests/audio_rt/web_worklet_browser.aln"))
+                                 args) ""))
+         (out (s/trim (at r 1))))
+    (if (equal out "") nil (print out))
+    (if (fx= (at r 0) 0) 0
+      (error (cat "web_worklet [BROWSER] " what " failed (rc=" (str (at r 0)) "):\n" out "\n" (s/trim (at r 2)))))))
 
 ;; Run the live `[BROWSER]` AudioWorklet + OfflineAudioContext runner (COOP/COEP + MessagePort),
 ;; validating local server framing and executing real Chromium/Firefox/WebKit when available (or [SKIP]).
 (def- run-browser-cert ((root str) (spec-path str)) -> i64 (!io !fs-ro !exec)
-  (if-some (bin (sh/which "node"))
-    (if (equal bin "")
-      (progn (print "[SKIP] web_worklet_test: node not found on PATH for [BROWSER] runner") 0)
-      (let* ((ar (sh/path-join root "build/alien-run"))
-             (lib-d (sh/path-join root "lib"))
-             (script (sh/path-join root "tests/audio_rt/web_worklet_browser.aln"))
-             (rs (sh/exec-cmd (list ar "--lib-dir" lib-d script spec-path "--self-check") ""))
-             (rc-s (at rs 0))
-             (out-s (s/trim (at rs 1)))
-             (err-s (s/trim (at rs 2))))
-        (if (not (fx= rc-s 0))
-          (error (cat "web_worklet [BROWSER] self-check failed:\n" out-s "\n" err-s))
-          (let* ((_p0 (if (not (equal out-s "")) (print out-s) nil))
-                 (r (sh/exec-cmd (list ar "--lib-dir" lib-d script spec-path) ""))
-                 (rc (at r 0))
-                 (out (s/trim (at r 1)))
-                 (err (s/trim (at r 2))))
-            (progn
-              (if (not (equal out "")) (print out) nil)
-              (if (not (fx= rc 0))
-                (error (cat "web_worklet [BROWSER] runner failed (rc=" (str rc) "):\n" out "\n" err))
-                0))))))
-    (progn (print "[SKIP] web_worklet_test: node not found on PATH for [BROWSER] runner") 0)))
+  (if (null (sh/which "node"))
+    (progn (print "[SKIP] web_worklet_test: node not found on PATH for [BROWSER] runner") 0)
+    (progn (run-browser-script root (list spec-path "--self-check") "self-check")
+           (run-browser-script root (list spec-path) "runner"))))
 
 ;; Emit all 8 audited bundles into `tdir` and run functional + separate-process GC + [BROWSER] gates.
 (def- run-in-tmp ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)

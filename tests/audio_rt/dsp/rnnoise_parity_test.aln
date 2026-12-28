@@ -180,6 +180,17 @@
     "  return fail ? 1 : 0;\n"
     "}\n"))
 
+;; Object paths in `tdir` for the upstream unit names `ns`.
+(def- obj-paths ((tdir str) (ns (list str)) (acc (list str))) -> (list str)
+  (if (null ns) (reverse acc) (obj-paths tdir (cdr ns) (cons (sh/path-join tdir (cat (car ns) ".o")) acc))))
+
+;; Compile each upstream C unit in `ns` for the benchmark, stopping at the first failure.
+(def- compile-upstream ((cc str) (inc str) (ssrc str) (tdir str) (ns (list str))) -> bool !exec
+  (or (null ns)
+      (and (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc (cat (car ns) ".c"))
+                                       "-o" (sh/path-join tdir (cat (car ns) ".o"))) "") 0) 0)
+           (compile-upstream cc inc ssrc tdir (cdr ns)))))
+
 ;; Compile & run parity harness and head-to-head `bench_rnnoise.cc` against pinned upstream C `rnnoise`.
 (def- run-parity-and-bench ((cc str) (cxx str) (rsrc str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((inc (sh/path-join rsrc "include"))
@@ -217,18 +228,10 @@
              (bb-c11 (sh/path-join tdir "bench_c11"))
              (o-wf (sh/path-join tdir "w8b_f.o"))
              (c-wf-o (sh/exec-cmd (list cc "-O3" "-march=native" "-fno-fast-math" "-ffp-contract=off" "-c" c-wf "-o" o-wf) ""))
-             (rn-objs (list (sh/path-join tdir "denoise.o") (sh/path-join tdir "rnn.o")
-                            (sh/path-join tdir "rnn_data.o") (sh/path-join tdir "pitch.o")
-                            (sh/path-join tdir "celt_lpc.o") (sh/path-join tdir "kiss_fft.o")))
-             (c-rn-ok
-               (and (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc "denoise.c") "-o" (sh/path-join tdir "denoise.o")) "") 0) 0)
-                    (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc "rnn.c") "-o" (sh/path-join tdir "rnn.o")) "") 0) 0)
-                    (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc "rnn_data.c") "-o" (sh/path-join tdir "rnn_data.o")) "") 0) 0)
-                    (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc "pitch.c") "-o" (sh/path-join tdir "pitch.o")) "") 0) 0)
-                    (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc "celt_lpc.c") "-o" (sh/path-join tdir "celt_lpc.o")) "") 0) 0)
-                    (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc "kiss_fft.c") "-o" (sh/path-join tdir "kiss_fft.o")) "") 0) 0)))
-             (root-dir (let ((e (or (sh/getenv "ALIEN_AUDIO_RT_ROOT") ""))) (if (equal e "") "." e)))
-             (bench-cc (sh/path-join root-dir "bench/audio_rt/bench_rnnoise.cc"))
+             (rn-names (list "denoise" "rnn" "rnn_data" "pitch" "celt_lpc" "kiss_fft"))
+             (rn-objs (obj-paths tdir rn-names nil))
+             (c-rn-ok (compile-upstream cc inc ssrc tdir rn-names))
+             (bench-cc (sh/path-join (sh/getenv-or "ALIEN_AUDIO_RT_ROOT" ".") "bench/audio_rt/bench_rnnoise.cc"))
              (bx-cmd (append (list cxx "-O3" "-march=native" "-I" inc bench-cc o-wx)
                              (append rn-objs (list "-lm" "-o" bb-x64))))
              (bc-cmd (append (list cxx "-O3" "-march=native" "-I" inc bench-cc o-wf)
