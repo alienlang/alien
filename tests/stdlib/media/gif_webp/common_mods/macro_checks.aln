@@ -1,0 +1,97 @@
+;;; Hygienic assertion and table-checking macros for the GIF and WebP suite.
+
+(module gif_webp.common_mods.macro_checks
+  (export samples-ok? u32s-ok? i32s-ok? all-calls? first-fail rasters-ok? exact-sb-empty? peak-mem-cases?)
+  (import gif_webp.common_mods.helpers :only (sample-at px-eq? raster? exact-sb-pair-empty? peak-mem-ok?))
+
+  ;; Expands (label pred) rows into a cond ladder returning the first failing label or ok-val.
+  (def- m-first-fail (ok-val cases acc)
+    (if (null cases)
+      (cons 'cond (reverse (cons (list 't ok-val) acc)))
+      (let ((row (car cases)))
+        (m-first-fail ok-val (cdr cases) (cons (list (list 'not (cadr row)) (car row)) acc)))))
+
+  ;; Expands (fn arg-list ...) rows into a short-circuiting conjunction of calls.
+  (def- m-all-calls (fn rows acc)
+    (if (null rows)
+      (cons 'and (reverse acc))
+      (m-all-calls fn (cdr rows) (cons (cons fn (car rows)) acc))))
+
+  ;; Expands sample assertions: (im x y ch want) or 4-channel (im x y r g b a).
+  (def- m-sample-checks (rows acc)
+    (if (null rows)
+      (cons 'and (reverse acc))
+      (let* ((r (car rows))
+             (chk (if (fx= (length r) 5)
+                    (list 'fx= (list 'sample-at (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)) (nth 4 r))
+                    (cons 'px-eq? r))))
+        (m-sample-checks (cdr rows) (cons chk acc)))))
+
+  ;; Expands (buf off want) rows into u8-vec-u32-at equality checks.
+  (def- m-u32-checks (rows acc)
+    (if (null rows)
+      (cons 'and (reverse acc))
+      (let ((r (car rows)))
+        (m-u32-checks (cdr rows) (cons (list 'fx= (list 'u8-vec-u32-at (nth 0 r) (nth 1 r)) (nth 2 r)) acc)))))
+
+  ;; Expands (idx want) pairs against a single bound i32-vec symbol v-sym.
+  (def- m-i32-checks (v-sym pairs acc)
+    (if (null pairs)
+      (cons 'and (reverse acc))
+      (let ((pr (car pairs)))
+        (m-i32-checks v-sym (cdr pairs) (cons (list 'fx= (list 'i32-vec-ref v-sym (car pr)) (cadr pr)) acc)))))
+
+  ;; Expands (expr w h ch depth exp) rows into raster? assertions.
+  (def- m-raster-checks (rows acc)
+    (if (null rows)
+      (cons 'and (reverse acc))
+      (m-raster-checks (cdr rows) (cons (cons 'raster? (car rows)) acc))))
+
+  ;; Expands paired emit-op-exact-sb and emit-alpha-exact-sb empty-string guard checks.
+  (def- m-exact-sb-pairs (rows acc)
+    (if (null rows)
+      (cons 'and (reverse acc))
+      (m-exact-sb-pairs (cdr rows) (cons (cons 'exact-sb-pair-empty? (car rows)) acc))))
+
+  ;; Expands (expect w h n b a p m) rows into peak-mem-ok? assertions using bound limit symbol lim-sym.
+  (def- m-peak-mem-checks (lim-sym rows acc)
+    (if (null rows)
+      (cons 'and (reverse acc))
+      (let* ((r (car rows))
+             (call (list 'peak-mem-ok? (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) (nth 6 r) (nth 7 r) lim-sym))
+             (chk (if (car r) call (list 'not call))))
+        (m-peak-mem-checks lim-sym (cdr rows) (cons chk acc)))))
+
+  ;; Asserts a table of image sample or 4-channel RGBA pixel expectations.
+  (defmacro samples-ok? (&rest rows)
+    (m-sample-checks rows nil))
+
+  ;; Asserts a table of packed u32 pixel expectations inside u8-vec buffers.
+  (defmacro u32s-ok? (&rest rows)
+    (m-u32-checks rows nil))
+
+  ;; Asserts a table of (index want) values on a single evaluated i32-vec expression.
+  (defmacro i32s-ok? (vec-expr &rest pairs)
+    (let ((v `v#))
+      (list 'let (list (list v vec-expr)) (m-i32-checks v pairs nil))))
+
+  ;; Conjoins calls to fn across a table of argument lists.
+  (defmacro all-calls? (fn &rest rows)
+    (m-all-calls fn rows nil))
+
+  ;; Evaluates (label pred) cases in order, returning the first failing label or ok-val.
+  (defmacro first-fail (ok-val &rest cases)
+    (m-first-fail ok-val cases nil))
+
+  ;; Asserts a table of (result w h channels depth expected-bytes) raster checks.
+  (defmacro rasters-ok? (&rest rows)
+    (m-raster-checks rows nil))
+
+  ;; Checks that both emit-op-exact-sb and emit-alpha-exact-sb return "" for each invalid tuple.
+  (defmacro exact-sb-empty? (&rest rows)
+    (m-exact-sb-pairs rows nil))
+
+  ;; Evaluates a table of (expected w h n bytes aux preset max-out) peak-mem-ok? bounds against lim.
+  (defmacro peak-mem-cases? (lim-expr &rest rows)
+    (let ((l `l#))
+      (list 'let (list (list l lim-expr)) (m-peak-mem-checks l rows nil)))))

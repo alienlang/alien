@@ -1,0 +1,121 @@
+;;; Minimal pure-Alien RFC 6386 Boolean encoder and RIFF/VP8X/ANIM/ANMF/VP8 container builders.
+
+(module webp_vp8.build_mods.bool_container
+  (export
+    BoolEnc bytes-u8 bytes-u16 be-new be-put be-put-u be-put-s be-finish be-no-prob-updates
+    u24-str riff-chunk riff-webp mk-vp8x mk-anim-webp mk-anmf mk-vp8-frame)
+
+  ;; Boolean encoder state: [range, bottom, bit_count] plus byte strbuf.
+  (struct BoolEnc (range i64) (bottom i64) (bit-cnt i64) (buf str))
+
+  ;; Encodes a single byte as a 1-byte string.
+  (def bytes-u8 ((v i64)) -> str
+    (sub (bytes-u32 (fxand v 255)) 0 1))
+
+  ;; Encodes a 16-bit little-endian integer as a 2-byte string.
+  (def bytes-u16 ((v i64)) -> str
+    (sub (bytes-u32 (fxand v 65535)) 0 2))
+
+  ;; Creates a fresh RFC 6386 Boolean encoder.
+  (def be-new () -> BoolEnc
+    (make-boolenc 255 0 24 ""))
+
+  ;; Propagates carry bit backward through emitted bytes when bottom overflows 2^31.
+  (def- be-carry ((s str) (idx i64)) -> str
+    (if (fx< idx 0)
+      s
+      (let ((b (byte s idx)))
+        (if (fx= b 255)
+          (be-carry (cat (sub s 0 idx) (bytes-u8 0) (sub s (fx+ idx 1) (len s))) (fx- idx 1))
+          (cat (sub s 0 idx) (bytes-u8 (fx+ b 1)) (sub s (fx+ idx 1) (len s)))))))
+
+  ;; Renormalizes Boolean encoder range until range >= 128, flushing bytes when bit-cnt reaches 0.
+  (def- be-renorm ((r i64) (bot i64) (cnt i64) (buf str)) -> BoolEnc
+    (if (fx>= r 128)
+      (make-boolenc r bot cnt buf)
+      (let* ((r1 (fxshl r 1))
+             (b1 (fxshl bot 1))
+             (c1 (fx- cnt 1)))
+        (if (fx= c1 0)
+          (let* ((carry (not (fx= (fxand b1 4294967296) 0)))
+                 (buf1 (if carry (be-carry buf (fx- (len buf) 1)) buf))
+                 (outb (fxand (fxshr b1 24) 255))
+                 (buf2 (cat buf1 (bytes-u8 outb)))
+                 (b2 (fxand b1 16777215)))
+            (be-renorm r1 b2 8 buf2))
+          (be-renorm r1 b1 c1 buf)))))
+
+  ;; Encodes one Boolean-coded bit (0 or 1) with probability prob in 0..255.
+  (def be-put ((e BoolEnc) (bit i64) (prob i64)) -> BoolEnc
+    (let* ((r (boolenc-range e))
+           (bot (boolenc-bottom e))
+           (cnt (boolenc-bit-cnt e))
+           (buf (boolenc-buf e))
+           (split (fx+ 1 (fxshr (fx* (fx- r 1) prob) 8)))
+           (r1 (if (fx= bit 1) (fx- r split) split))
+           (b1 (if (fx= bit 1) (fx+ bot split) bot)))
+      (be-renorm r1 b1 cnt buf)))
+
+  ;; Encodes n MSB-first uniform bits (prob = 128).
+  (def be-put-u ((e BoolEnc) (val i64) (n i64)) -> BoolEnc
+    (if (fx<= n 0)
+      e
+      (let ((b (fxand (fxshr val (fx- n 1)) 1)))
+        (be-put-u (be-put e b 128) val (fx- n 1)))))
+
+  ;; Encodes a signed n-bit value (magnitude then sign bit) with prob = 128.
+  (def be-put-s ((e BoolEnc) (val i64) (n i64)) -> BoolEnc
+    (if (fx< val 0)
+      (be-put (be-put-u e (fx- 0 val) n) 1 128)
+      (be-put (be-put-u e val n) 0 128)))
+
+  ;; Flushes 32 trailing zero bits to finalize a Boolean partition byte string.
+  (def be-finish ((e BoolEnc)) -> str
+    (boolenc-buf (be-put-u e 0 32)))
+
+  ;; Encodes 1,056 coeff-update = 0 bits (keep RFC 6386 default token probabilities).
+  (def be-no-prob-updates ((e BoolEnc) (upd u8-vec) (i i64)) -> BoolEnc
+    (if (fx>= i 1056) e (be-no-prob-updates (be-put e 0 (u8-vec-ref upd i)) upd (fx+ i 1))))
+
+  ;; Encodes a 24-bit little-endian unsigned integer as a 3-byte string.
+  (def u24-str ((v i64)) -> str
+    (cat (bytes-u8 (fxand v 255))
+         (cat (bytes-u8 (fxand (fxshr v 8) 255)) (bytes-u8 (fxand (fxshr v 16) 255)))))
+
+  ;; Wraps payload in an even-padded RIFF chunk with 4-byte tag.
+  (def riff-chunk ((tag str) (data str)) -> str
+    (let ((n (len data)))
+      (cat tag (cat (bytes-u32 n) (cat data (if (fx= (fxand n 1) 1) (bytes-u8 0) ""))))))
+
+  ;; Wraps RIFF chunk body into a complete RIFF/WEBP container.
+  (def riff-webp ((body str)) -> str
+    (cat "RIFF" (cat (bytes-u32 (fx+ (len body) 4)) (cat "WEBP" body))))
+
+  ;; Builds a 10-byte VP8X chunk.
+  (def mk-vp8x ((flags i64) (cw i64) (ch i64)) -> str
+    (riff-chunk "VP8X" (cat (bytes-u8 flags) (cat (cat (bytes-u8 0) (bytes-u16 0))
+                                                  (cat (u24-str (fx- cw 1)) (u24-str (fx- ch 1)))))))
+
+  ;; Builds a 6-byte ANIM chunk.
+  (def- mk-anim ((bg i64) (loops i64)) -> str
+    (riff-chunk "ANIM" (cat (bytes-u32 bg) (bytes-u16 loops))))
+
+  ;; Wraps VP8X + ANIM(bg=0, loops) + ANMF frames into a RIFF/WEBP container.
+  (def mk-anim-webp ((flags i64) (w i64) (h i64) (loops i64) (frames str)) -> str
+    (riff-webp (cat (mk-vp8x flags w h) (cat (mk-anim 0 loops) frames))))
+
+  ;; Builds an ANMF chunk with 16-byte header and inner sub-chunks.
+  (def mk-anmf ((x i64) (y i64) (w i64) (h i64) (dur i64) (blend i64) (disp i64) (inner str)) -> str
+    (let ((hdr (cat (u24-str (fxshr x 1))
+                    (cat (u24-str (fxshr y 1))
+                         (cat (u24-str (fx- w 1))
+                              (cat (u24-str (fx- h 1))
+                                   (cat (u24-str dur) (bytes-u8 (fxor (fxshl blend 1) disp)))))))))
+      (riff-chunk "ANMF" (cat hdr inner))))
+
+  ;; Builds a complete 10-byte uncompressed VP8 keyframe header + Partition 0 + token partition.
+  (def mk-vp8-frame ((w i64) (h i64) (p0 str) (tok str)) -> str
+    (let* ((tag (fxor 16 (fxshl (len p0) 5)))
+           (hdr (cat (u24-str tag) (cat (cat (bytes-u8 157) (cat (bytes-u8 1) (bytes-u8 42)))
+                                        (cat (bytes-u16 w) (bytes-u16 h))))))
+      (cat hdr (cat p0 tok)))))
