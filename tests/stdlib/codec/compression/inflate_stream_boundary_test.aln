@@ -607,8 +607,12 @@
                    "deflate: invalid stored block lengths")
              (cons (cons "fixed length symbol 286" (bdone (fx-lit (fx-start t) 286)))
                    "deflate: invalid length symbol")
+             (cons (cons "fixed length symbol 287" (hex "1b0700"))
+                   "deflate: invalid length symbol")
              (cons (cons "fixed distance symbol 30"
                          (bdone (bcode (fx-syms (fx-start t) '(97 98 99 257)) 30 5)))
+                   "deflate: invalid distance symbol")
+             (cons (cons "fixed distance symbol 31" (hex "73047e00"))
                    "deflate: invalid distance symbol")
              (cons (cons "distance past output"
                          (bdone (bcode (fx-syms (fx-start t) '(97 257)) 1 5)))
