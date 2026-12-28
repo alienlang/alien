@@ -1372,32 +1372,6 @@
 (def xrt-cmd-job ((label str) (log-save str) (argv xrt-str-list) env-pairs cwd timeout-secs) -> xrt-job
   (xrt-mk-job 'cmd label log-save (vec argv env-pairs cwd timeout-secs)))
 
-;; Return the first n elements of xs in order.
-(def- xrt-take-n (xs (n i64) acc)
-  (if (or (null xs) (fx<= n 0))
-    (reverse acc)
-    (xrt-take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
-
-;; Drop the first n elements of xs and return the remaining tail.
-(def- xrt-drop-n (xs (n i64))
-  (if (or (null xs) (fx<= n 0))
-    xs
-    (xrt-drop-n (cdr xs) (fx- n 1))))
-
-;; Run build/alien-fmt --check in bounded argv batches so large shard counts never overflow sys-exec argv limits.
-(def- xrt-fmt-check-batched (files envp dir (out-acc str) (err-acc str) (rc-acc i64)) -> xrt-cmd-res !exec
-  (if (null files)
-    (vec rc-acc out-acc err-acc)
-    (let* ((batch (xrt-take-n files 100 nil))
-           (rest (xrt-drop-n files 100))
-           (argv (cons "build/alien-fmt" (cons "--check" batch)))
-           (r (xrt-as-cmd-res (if (null dir) (sh/exec-env envp argv "") (sh/exec-in-dir dir envp argv ""))))
-           (rc2 (if (not (fx= (at r 0) 0)) (at r 0) rc-acc)))
-      (xrt-fmt-check-batched rest envp dir
-        (xrt-combine-output out-acc (at r 1))
-        (xrt-combine-output err-acc (at r 2))
-        rc2))))
-
 ;; Execute one tagged job; the caller owns the outer error boundary for reporting unhandled failures.
 (def xrt-exec-job ((job xrt-job)) -> xrt-job-res (!io !fs !exec !try)
   (let* ((kind (at job 0))
@@ -1431,7 +1405,7 @@
                 ((eq kind 'assemble-atomicity)
                  (xrt-assemble-atomicity-check (at pay 0) (at pay 1) (at pay 2)))
                 ((eq kind 'fmt-check)
-                 (xrt-fmt-check-batched (at pay 0) (at pay 1) (at pay 2) "" "" 0))
+                 (exp-manifest/xrt-fmt-job (at pay 0) (at pay 3) (at pay 1) (at pay 2)))
                 ((eq kind 'verify-selftest)
                  (xrt-verify-summary-selftest (at pay 0) (at pay 1) (at pay 2)))
                 ((eq kind 'verify-cmd)
@@ -1717,7 +1691,7 @@
          (script-fs (xrt-list-pillar-files repo-root
                       (list "tools/scripts" "tools/scripts/bench_docs" "tools/scripts/games" "tools/scripts/history" "tools/scripts/interop"
                             "tools/scripts/ptx" "tools/scripts/release" "tools/scripts/sync_doc_checks" "tools/scripts/oss_hygiene") nil))
-         (test-fs (cons "tests/pgo/run_pgo_tests.aln" (exp-manifest/xrt-fmt-check-test-files))))
+         (test-fs (exp-manifest/xrt-fmt-check-test-files repo-root (exp-manifest/xrt-fmt-exceptions))))
     (append src-fs tool-fs tool-main-fs lib-fs ml-fs pillar-fs ex-fs bench-fs script-fs test-fs)))
 
 ;; Turn pure library rows into ordinary runner command jobs, keeping submission order.
@@ -2179,7 +2153,7 @@
       (xrt-cmd-job "loop-bce-eq-ct-o2 (a64)" "" ct-a64-cmd env-s wd nil)
     (xrt-cmd-job "alien-verify --self-test" "" (list "build/alien-verify" "--self-test") env-s wd nil)
     (xrt-cmd-job "alien-fmt --self-test" "" (list "build/alien-fmt" "--self-test") env-s wd nil)
-    (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec fmt-files env-s wd))
+    (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec fmt-files env-s wd (exp-manifest/xrt-fmt-exceptions)))
     (xrt-cmd-job "run_sanitizers_test" "" (xrt-aln-script repo "tests/tooling/run_sanitizers_test.aln" nil) env-s wd 600)
     (xrt-cmd-job "fuzz_opt_parity (bounded)" ""
       (xrt-aln-script repo "tests/air/fuzz_opt_parity.aln" (list "--per-area" "2" "--batch" "2")) env-s wd 300)
@@ -2271,7 +2245,7 @@
         (xrt-cmd-job "alien-lean --self-test" lean-log (list "build/alien-lean" "--self-test" "--jobs" "4") envp wd nil)
         (xrt-cmd-job "check-test-hygiene" ""
           (xrt-aln-script repo "tools/scripts/check-test-hygiene.aln" nil) envp wd nil)
-        (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec (xrt-fmt-check-files repo) envp wd))
+        (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec (xrt-fmt-check-files repo) envp wd (exp-manifest/xrt-fmt-exceptions)))
         (xrt-cmd-job "sync-doc-links --check" ""
           (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) envp wd nil)
         (xrt-cmd-job "update-bench-docs --check" ""
@@ -2925,7 +2899,7 @@
              (dd-src (sh/path-join dd-root "src"))
              (f1 (xrt-st-serial-cases 0))
              (f2 (xrt-st-dup-defs-cases dd-root dd-tools dd-src f1))
-             (f2a (xrt-st-tool-files dd-root dd-tools f2))
+             (f2a (xrt-st-check (null (exp-manifest/xrt-fmt-self-test (sh/path-join dd-root "fmt"))) "formatter job, see above" (xrt-st-tool-files dd-root dd-tools f2)))
              (f3 (xrt-st-wave-cases tdir dd-root dd-src f2a))
              (f4 (xrt-st-cli-and-accounting-cases self-exe f3)))
         (progn
