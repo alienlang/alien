@@ -2,9 +2,8 @@
 ;;; Native differential and mutation tests for the CoreAudio duplex policy.
 (import sh :as sh)
 (import str :as s)
-(import macho :as macho)
-(import result :as r)
-(import bridges.leaf_suite_helpers :only (host-target cmd-must alien-s-cmd verify-obj-cmd driver-cmd c-cmd plant! kill-count each need! in-dir unwrap))
+(import apple.macho_audit :as ma)
+(import bridges.leaf_suite_helpers :only (host-target cmd-must alien-s-cmd verify-obj-cmd driver-cmd c-cmd plant! kill-count each all-p need! in-dir))
 
 ;; Stop at the failing build or link command, with both captured streams.
 (def- checked ((args (list str))) -> str (!io !exec)
@@ -16,30 +15,13 @@
     (checked (alien-s-cmd root (list "--verify-ir" "--hidden" "-O2") target src obj (list "--emit-mir" mir)))
     (checked (verify-obj-cmd root nil target mir "" nil))))
 
-;; Require all external symbols to be hidden section definitions and forbid undefined symbols.
-(def- count-hidden ((syms (vec macho/MachoSym)) (i i64) (hidden i64)) -> i64
-  (if (= i (len syms))
-      hidden
-      (let* ((sym (at syms i))
-             (name (macho/machosym-name sym))
-             (kind (macho/machosym-n-type sym)))
-        (cond
-          ;; N_TYPE == N_UNDF, including common symbols.
-          ((= (fxand kind 14) 0) (error (cat "Undefined CoreAudio Mach-O symbol " name)))
-          ((= (fxand kind 1) 0) (count-hidden syms (+ i 1) hidden))
-          ;; N_SECT | N_EXT | N_PEXT.
-          ((and (= kind 31) (s/starts-with name "_adsp_s_cad_"))
-           (count-hidden syms (+ i 1) (+ hidden 1)))
-          (t (error (cat "Unexpected CoreAudio Mach-O external symbol " name)))))))
-
-;; Audit the cross-compiled Apple object without an Apple SDK or host symbol tools.
+;; Audit the cross-compiled Apple object without an Apple SDK or host symbol tools: ten hidden leaves of this
+;; module, no other external, no undefined symbol and only local relocations.
 (def- audit-apple ((obj str)) -> nil (!io !fs-ro)
-  (let* ((file (unwrap "CoreAudio Mach-O parse failed: " (macho/macho-parse (read-file obj))))
-         (header (macho/machofile-header file)))
-    (need! (and (equal (macho/macho-cputype-name (macho/machoheader-cputype header)) "arm64")
-                (equal (macho/macho-filetype-name (macho/machoheader-filetype header)) "OBJECT"))
-           "CoreAudio Mach-O must be an arm64 relocatable object")
-    (need! (= (count-hidden (macho/machofile-syms file) 0 0) 10) "CoreAudio Mach-O must define 10 hidden leaf symbols")
+  (let* ((names (ma/macho-exports obj)) (why (ma/macho-leaf-audit obj names)))
+    (need! (equal why "") (cat "CoreAudio Mach-O: " why))
+    (need! (and (= (len names) 10) (all-p (lambda ((name str)) -> bool (s/starts-with name "_adsp_s_cad_")) names))
+           (cat "CoreAudio Mach-O must define 10 hidden leaf symbols, got " (str names)))
     (print "[OK] aarch64-apple-darwin CoreAudio duplex: 10 hidden symbols, 0 undefined symbols")
     nil))
 
@@ -66,20 +48,27 @@
              "(if (< done frames) (atomic-fetch-or-u32! gate" "(if (< frames done) (atomic-fetch-or-u32! gate")
         (vec "send drop count" "finish" "(- done pushed)" "pushed")))
 
-;; A build failure, signal or mismatch in another part of the driver is a failure.
-(def- kill-mutants ((root str) (target str) (dir str) (source str) (cc str) (driver str)) -> i64 (!io !fs !exec)
+;; Plant each (name, mismatch, text, replacement) fault in `path`, run it, and require exit 1 with that mismatch. A
+;; build failure, signal or mismatch in another part of the driver is a failure.
+(def- kill-faults ((path str) (source str) (faults (list (tuple str str str str)))
+                   (run (fn () (tuple i64 str str) (!io !exec)))) -> i64 (!io !fs !exec)
   (kill-count
     (lambda ((fault (tuple str str str str))) -> bool
-      (let ((src (sh/path-join dir "mutant.aln")) (obj (sh/path-join dir "mutant.o")))
-        (write-file src (plant! (cat "Mutation requires exactly one source match for " (at fault 0))
-                                source (at fault 2) (at fault 3)))
-        (compile-leaf root src target obj)
-        (let ((result (run-leaf cc driver obj (sh/path-join dir "mutant"))))
-          (need! (and (= (at result 0) 1) (s/starts-with (at result 1) (cat "mismatch " (at fault 1) " ")))
-                 (cat "Mutation " (at fault 0) " did not produce its expected mismatch\n"
-                      (str (at result 0)) "\n" (at result 1) (at result 2)))
-          (print (cat "[OK] mutation " (at fault 0) " (" (s/trim (at result 1)) ")"))
-          t))) (mutations)))
+      (write-file path (plant! (cat "Mutation requires exactly one source match for " (at fault 0))
+                               source (at fault 2) (at fault 3)))
+      (let ((result (run)))
+        (need! (and (= (at result 0) 1) (s/starts-with (at result 1) (cat "mismatch " (at fault 1) " ")))
+               (cat "Mutation " (at fault 0) " did not produce its expected mismatch\n"
+                    (str (at result 0)) "\n" (at result 1) (at result 2)))
+        (print (cat "[OK] mutation " (at fault 0) " (" (s/trim (at result 1)) ")"))
+        t)) faults))
+
+;; Compile every leaf mutant under the production flags.
+(def- kill-mutants ((root str) (target str) (dir str) (source str) (cc str) (driver str)) -> i64 (!io !fs !exec)
+  (let ((src (sh/path-join dir "mutant.aln")) (obj (sh/path-join dir "mutant.o")))
+    (kill-faults src source (mutations)
+      (lambda () -> (tuple i64 str str)
+        (progn (compile-leaf root src target obj) (run-leaf cc driver obj (sh/path-join dir "mutant")))))))
 
 ;; Execute the host object and its mutants against the same oracle.
 (def- run-native ((root str) (target str) (dir str) (src str) (obj str) (cc str))
@@ -96,10 +85,10 @@
       0)))
 
 ;; Each fault makes the shell pass on a list that it must not read.
-(def- shell-mutations () -> (list (tuple str str str))
-  (list (vec "closed oversized callback reads its list" "(act >= 3 ||" "(act >= 2 ||")
-        (vec "admitted oversized callback reads its list" "err == ADSP_CA_ERR_PARAM" "err")
-        (vec "closed empty callback reads its list" " && frames > 0u ? io_data" " ? io_data")))
+(def- shell-mutations () -> (list (tuple str str str str))
+  (list (vec "closed oversized callback reads its list" "shell" "(act >= 3 ||" "(act >= 2 ||")
+        (vec "admitted oversized callback reads its list" "shell" "err == ADSP_CA_ERR_PARAM" "err")
+        (vec "closed empty callback reads its list" "shell" " && frames > 0u ? io_data" " ? io_data")))
 
 ;; Link the harness against one copy of the C shell and run it.
 (def- run-shell ((root str) (dir str) (cc str) (leaf str) (shell str)) -> (tuple i64 str str) (!io !exec)
@@ -111,18 +100,6 @@
                                (list "-lm" "-pthread" "-o" bin))))
     (sh/exec-cmd (list bin) "")))
 
-;; A shell fault must fail the harness's own check.
-(def- kill-shell ((root str) (dir str) (cc str) (leaf str) (source str)) -> bool (!io !fs !exec)
-  (each
-    (lambda ((fault (tuple str str str))) -> bool
-      (let ((src (sh/path-join dir "shell_mutant.c")))
-        (write-file src (plant! (cat "Mutation requires exactly one source match for " (at fault 0))
-                                source (at fault 1) (at fault 2)))
-        (let ((result (run-shell root dir cc leaf src)))
-          (need! (and (= (at result 0) 1) (s/starts-with (at result 1) "mismatch shell "))
-                 (cat "Shell mutation survived: " (at fault 0) "\n" (at result 1) (at result 2)))
-          (print (cat "[OK] mutation " (at fault 0) " (" (s/trim (at result 1)) ")"))
-          t))) (shell-mutations)))
 
 ;; Build one leaf the C shell links and the header it includes.
 (def- build-dep ((root str) (target str) (dir str) (src str) (obj str) (hdr str)) -> str (!io !exec)
@@ -142,25 +119,24 @@
     (let ((result (run-shell root dir cc leaf shell)))
       (need! (and (= (at result 0) 0) (equal (s/trim (at result 1)) "6 invalid lists left unread"))
              (cat "CoreAudio duplex shell failed\n" (at result 1) (at result 2))))
-    (kill-shell root dir cc leaf (read-file shell))
+    (let ((mutant (sh/path-join dir "shell_mutant.c")))
+      (kill-faults mutant (read-file shell) (shell-mutations)
+        (lambda () -> (tuple i64 str str) (run-shell root dir cc leaf mutant))))
     (print (cat "[OK] CoreAudio duplex shell: 6 invalid buffer lists, " (str (len (shell-mutations))) " mutation kills"))
     0))
 
 ;; Verify both Linux objects, audit the Apple object, and run native checks when cc is available.
 (def- run-suite ((root str) (target str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((src (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln"))
-         (x64 (sh/path-join dir "duplex-x64.o"))
-         (a64 (sh/path-join dir "duplex-a64.o"))
-         (apple (sh/path-join dir "duplex-apple.o")))
-    (compile-leaf root src "x86-64-linux" x64)
-    (compile-leaf root src "aarch64-linux" a64)
-    (compile-leaf root src "aarch64-apple-darwin" apple)
-    (audit-apple apple)
+  (let ((src (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln"))
+        (obj (lambda ((tgt str)) -> str (sh/path-join dir (cat "duplex-" tgt ".o")))))
+    (each (lambda ((tgt str)) -> bool (progn (compile-leaf root src tgt (obj tgt)) t))
+          (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin"))
+    (audit-apple (obj "aarch64-apple-darwin"))
     (let ((cc (sh/which "cc")))
       (if (null cc)
           (progn (print "[SKIP] coreaudio_duplex_leaf_s_test (native parity and mutations): cc not found") 0)
           (progn
-            (run-native root target dir src (if (equal target "x86-64-linux") x64 a64) cc)
+            (run-native root target dir src (obj target) cc)
             (run-shell-suite root target dir cc))))))
 
 ;; This standalone driver also runs from the audio_rt suite's isolated directory.

@@ -37,30 +37,31 @@
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
-;; Parse CLI arguments (`--iters N`, `--warmup N`, `--rounds N`, `--write`, `--allow-partial`, `--help`).
-;; Returns `(list iters warmup rounds write-flag partial-flag help-flag err-msg)`.
-(def- parse-args ((args (list str)) (it i64) (wm i64) (rd i64) (wr i64) (pt i64) (hlp i64)) -> (list str)
-  (if (null args)
-    (list (str it) (str wm) (str rd) (str wr) (str pt) (str hlp) "")
-    (let ((a (car args)))
-      (cond
-        ((or (equal a "--help") (equal a "-h")) (list (str it) (str wm) (str rd) (str wr) (str pt) "1" ""))
-        ((equal a "--write") (parse-args (cdr args) it wm rd 1 pt hlp))
-        ((equal a "--allow-partial") (parse-args (cdr args) it wm rd wr 1 hlp))
-        ((and (member a (list "--iters" "--warmup" "--rounds")) (pairp (cdr args)))
-         (let* ((v (s/parse-uint (nth 1 args)))
-                (low (cond ((equal a "--iters") 100) ((equal a "--rounds") 1) (t 0)))
-                (high (cond ((equal a "--iters") 10000000) ((equal a "--rounds") 20) (t 1000000))))
-           (if (and v (fx>= v low) (fx<= v high))
-             (parse-args (cdr (cdr args)) (if (equal a "--iters") v it)
-                         (if (equal a "--warmup") v wm) (if (equal a "--rounds") v rd) wr pt hlp)
-             (list "" "" "" "" "" "" (cat "invalid " a " (must be " (str low) ".." (str high) ")")))))
-        (t (list "" "" "" "" "" "" (cat "unknown argument: " a)))))))
+;; Timing counts for every engine, whether to write results.json, whether skipped cohorts may be written, and
+;; whether only the usage text was asked for.
+(struct Opts (iters i64) (warmup i64) (rounds i64) (write bool) (partial bool) (help bool))
+
+;; Parse the command line left to right. `--help` ends it, and the first bad argument is the error.
+(def- parse-args ((args (list str)) (it i64) (wm i64) (rd i64) (wr bool) (pt bool)) -> (res/Result Opts str)
+  (let ((a (if (null args) "" (car args))))
+    (cond
+      ((null args) (res/Ok (make-opts it wm rd wr pt nil)))
+      ((or (equal a "--help") (equal a "-h")) (res/Ok (make-opts it wm rd wr pt t)))
+      ((equal a "--write") (parse-args (cdr args) it wm rd t pt))
+      ((equal a "--allow-partial") (parse-args (cdr args) it wm rd wr t))
+      ((and (member a (list "--iters" "--warmup" "--rounds")) (pairp (cdr args)))
+       (let* ((v (s/parse-uint (nth 1 args)))
+              (low (cond ((equal a "--iters") 100) ((equal a "--rounds") 1) (t 0)))
+              (high (cond ((equal a "--iters") 10000000) ((equal a "--rounds") 20) (t 1000000))))
+         (if (and v (fx>= v low) (fx<= v high))
+           (parse-args (cdr (cdr args)) (if (equal a "--iters") v it)
+                       (if (equal a "--warmup") v wm) (if (equal a "--rounds") v rd) wr pt)
+           (res/Err (cat "invalid " a " (must be " (str low) ".." (str high) ")")))))
+      (t (res/Err (cat "unknown argument: " a))))))
 
 ;; Format a reference line as its tag and the 128 hex words.
-(def- fmt-ref-line ((xs (list f64)) (acc (list str))) -> str
-  (if (null xs) (cat (s/join-nonempty (reverse acc) " ") "\n")
-    (fmt-ref-line (cdr xs) (cons (bin/int-to-hex (fe/f32-bits (car xs)) 8) acc))))
+(def- fmt-ref-line ((tag str) (xs (list f64))) -> str
+  (cat tag " " (string-join (data/map-l (lambda ((x f64)) -> str (bin/int-to-hex (fe/f32-bits x) 8)) xs) " ") "\n"))
 
 ;; Each scheduler program and its input count and golden output tags, in benchmark order.
 (struct Work (key str) (program (fn (bool) sc/Program)) (inputs i64) (tags (list str)))
@@ -91,7 +92,7 @@
 ;; Label each output channel of one block in channel order.
 (def- fmt-channels ((tags (list str)) (channels (list (list f64))) (block str)) -> str
   (if (null tags) ""
-    (cat (fmt-ref-line (car channels) (list (cat (car tags) "_" block)))
+    (cat (fmt-ref-line (cat (car tags) "_" block) (car channels))
          (fmt-channels (cdr tags) (cdr channels) block))))
 
 ;; Format successive scheduler blocks, retaining their numeric suffixes.
@@ -101,13 +102,10 @@
 
 ;; Compute the four golden blocks of each workload with the scheduler.
 (def- sched-refs ((works (list Work)) (fused bool) (left (list f64)) (right (list f64))) -> str
-  (if (null works) ""
-    (let* ((w (car works)) (p (funcall (work-program w) fused))
-           (ins (cond ((fx= (work-inputs w) 0) nil)
-                      ((fx= (work-inputs w) 1) (list left))
-                      (t (list left right)))))
-      (cat (fmt-blocks (work-tags w) (sched-run-blocks p ins 4) 0)
-           (sched-refs (cdr works) fused left right)))))
+  (string-join
+    (data/map-l (lambda ((w Work)) -> str
+                  (let ((ins (cond ((fx= (work-inputs w) 0) nil) ((fx= (work-inputs w) 1) (list left)) (t (list left right)))))
+                    (fmt-blocks (work-tags w) (sched-run-blocks (funcall (work-program w) fused) ins 4) 0))) works) ""))
 
 ;; Label an emitter failure with the artifact that was being built.
 (def- emitted ((r (res/Result str str)) (label str)) -> str
@@ -132,52 +130,29 @@
 
 ;; Run a command and fail with diagnostics on non-zero exit.
 (def- must-exec ((argv (list str)) (label str)) -> str (!exec)
-  (let* ((r (sh/exec-cmd argv ""))
-         (rc (at r 0))
-         (out (at r 1))
-         (err (at r 2)))
-    (if (fx= rc 0) out (error (cat label " failed (rc=" (str rc) "):\n" out "\n" err)))))
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat label " failed (rc=" (str (at r 0)) "):\n" (at r 1) "\n" (at r 2))))))
 
-;; Read a trimmed one-line command output, or fallback if command fails.
+;; First line of a command's trimmed output, "" when it prints nothing, or fallback if the command fails.
 (def- try-line ((argv (list str)) (fb str)) -> str (!exec)
   (let ((r (sh/exec-cmd argv "")))
-    (if (fx= (at r 0) 0)
-      (let* ((t0 (s/trim (at r 1)))
-             (nl (string-find t0 "\n" 0)))
-        (if (fx< nl 0) t0 (sub t0 0 nl)))
-      fb)))
+    (if (not (fx= (at r 0) 0)) fb
+      (let* ((text (s/trim (at r 1))) (nl (string-find text "\n" 0)))
+        (if (fx< nl 0) text (sub text 0 nl))))))
 
 ;; Read host loadavg string from `/proc/loadavg`, or `"unknown"`.
 (def- read-loadavg () -> str (!fs-ro)
   (if (sh/file-p "/proc/loadavg") (s/trim (read-file "/proc/loadavg")) "unknown"))
 
-;; Scan `/proc/cpuinfo` lines for the first `model name : ...` value.
-(def- find-cpu-model ((ls (list str))) -> str
-  (if (null ls) "unknown"
-    (let ((ln (car ls)))
-      (if (and (s/contains ln "model name") (s/contains ln ":"))
-        (s/trim (sub ln (fx+ (string-find ln ":" 0) 1) (len ln)))
-        (find-cpu-model (cdr ls))))))
+;; Value of the first `NAME : ...` line in `/proc/cpuinfo`, or "" when there is none.
+(def- cpu-field ((name str)) -> str !fs-ro
+  (let ((line (data/first-some
+                (lambda ((ln str)) -> (? str) (if (and (s/starts-with (s/trim ln) name) (s/contains ln ":")) ln nil))
+                (if (sh/file-p "/proc/cpuinfo") (s/split-lines (read-file "/proc/cpuinfo")) nil))))
+    (if (null line) "" (s/trim (sub line (fx+ (string-find line ":" 0) 1) (len line))))))
 
-;; Extract first CPU model name from `/proc/cpuinfo`, or `"unknown"`.
-(def- read-cpu-model () -> str (!fs-ro)
-  (if (not (sh/file-p "/proc/cpuinfo")) "unknown"
-    (find-cpu-model (s/split-lines (read-file "/proc/cpuinfo")))))
-
-;; Scan `/proc/cpuinfo` lines for exact whitespace-delimited token `flag` in a `flags : ...` line.
-(def- find-cpu-flag ((ls (list str)) (flag str)) -> bool
-  (if (null ls) nil
-    (let ((ln (s/trim (car ls))))
-      (if (and (s/starts-with ln "flags") (s/contains ln ":"))
-        (let* ((rhs (sub ln (fx+ (string-find ln ":" 0) 1) (len ln)))
-               (toks (s/split-ws rhs)))
-          (not (null (member flag toks))))
-        (find-cpu-flag (cdr ls) flag)))))
-
-;; Word-boundary check for CPU feature flag `flag` in `/proc/cpuinfo` `flags : ...` lines.
-(def- host-cpu-flag ((flag str)) -> bool (!fs-ro)
-  (if (not (sh/file-p "/proc/cpuinfo")) nil
-    (find-cpu-flag (s/split-lines (read-file "/proc/cpuinfo")) flag)))
+;; Match a CPU feature as a whole word of the `flags` line.
+(def- host-cpu-flag ((flag str)) -> bool !fs-ro (pairp (member flag (s/split-ws (cpu-field "flags")))))
 
 ;; Audit an Alien freestanding C11 object file via `nm-bin -u` for zero undefined symbols (section 7.2).
 (def- audit-freestanding-obj ((nm-bin str) (obj str)) -> i64 (!exec)
@@ -192,21 +167,14 @@
     path))
 
 ;; Compile all generated C11 sources or write all direct x64 objects in link order.
-(def- kernel-objects ((works (list Work)) (tdir str) (c-base (list str))) -> (list str) (!fs !exec)
-  (if (null works) nil
-    (let* ((w (car works)) (key (work-key w)) (p (funcall (work-program w) t))
-           (obj (if (null c-base)
-                  (emit-x64-file tdir (cat key "_x64.o") p)
-                  (let ((src (cat (ir/kernel-name (sc/program-kernel p)) ".c"))
-                        (path (sh/path-join tdir (cat key ".o"))))
-                    (must-exec (append c-base (list "-c" (sh/path-join tdir src) "-o" path)) (cat "clang " key))
-                    path))))
-      (cons obj (kernel-objects (cdr works) tdir c-base)))))
-
-;; Audit every object, preserving build order.
-(def- audit-kernel-objects ((nm-bin str) (objects (list str))) -> bool !exec
-  (if (null objects) t
-    (progn (audit-freestanding-obj nm-bin (car objects)) (audit-kernel-objects nm-bin (cdr objects)))))
+(def- kernel-objects ((tdir str) (c-base (list str))) -> (list str) (!fs !exec)
+  (data/map-l
+    (lambda ((w Work)) -> str
+      (let ((key (work-key w)) (p (funcall (work-program w) t)))
+        (if (null c-base) (emit-x64-file tdir (cat key "_x64.o") p)
+          (let ((src (cat (ir/kernel-name (sc/program-kernel p)) ".c")) (path (sh/path-join tdir (cat key ".o"))))
+            (must-exec (append c-base (list "-c" (sh/path-join tdir src) "-o" path)) (cat "clang " key))
+            path)))) (workloads)))
 
 ;; Link one native benchmark, then run it with its reference file and timing flags.
 (def- link-and-run ((tdir str) (name str) (cc str) (objects (list str)) (args (list str))) -> str !exec
@@ -226,27 +194,23 @@
 ;; here, because Darwin reports arm64 where Linux reports aarch64, and guessing from either half
 ;; alone would hand clang an object for the wrong system.
 (def- host-driver-target () -> str !exec
-  (let ((os (try-line (list "uname" "-s") ""))
-        (arch (try-line (list "uname" "-m") "")))
-    (cond
-      ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
-      ((and (equal os "Linux") (or (equal arch "aarch64") (equal arch "arm64"))) "aarch64-linux")
-      ((and (equal os "Darwin") (or (equal arch "aarch64") (equal arch "arm64"))) "aarch64-apple-darwin")
-      (t ""))))
+  (let ((host (try-line (list "uname" "-sm") "")))
+    (cond ((equal host "Linux x86_64") "x86-64-linux")
+          ((member host (list "Linux aarch64" "Linux arm64")) "aarch64-linux")
+          ((member host (list "Darwin aarch64" "Darwin arm64")) "aarch64-apple-darwin")
+          (t ""))))
 
 ;; Build and execute the native benchmark (`alien_c11` + audited `alien_x64_avx2` + C++ matched/fast-math),
 ;; returning `(pair json-or-null nm-audited-bool)`.
-(def- run-native ((root str) (tdir str) (ref-path str) (iters i64) (warmup i64) (rounds i64))
-    -> (pair str bool) (!io !fs !fs-ro !exec)
+(def- run-native ((root str) (tdir str) (ref-path str) (opts Opts)) -> (pair str bool) (!io !fs !fs-ro !exec)
   (let ((cc (sh/which "clang"))
         (cxx (sh/which "clang++"))
-        (nm-bin (or (sh/which "nm") (sh/which "llvm-nm")))
-        (driver-target (host-driver-target)))
+        (nm-bin (or (sh/which "nm") (sh/which "llvm-nm"))) (driver-target (host-driver-target)))
     (cond
       ((equal driver-target "")
        (progn (print "[SKIP] native benchmark (native_x86_64): host is not x86-64 Linux, AArch64 Linux, or AArch64 Darwin")
               (cons "null" nil)))
-      ((or (null cc) (equal cc "") (null cxx) (equal cxx ""))
+      ((or (null cc) (null cxx))
        (progn (print "[SKIP] native benchmark (native_x86_64): clang/clang++ not found") (cons "null" nil)))
       (t
        (let* ((has-fma (host-cpu-flag "fma"))
@@ -261,11 +225,11 @@
                                    "-fno-math-errno" "-Wall" "-Wextra" "-Werror"
                                    (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir))
                              hw-flags))
-             (objects (kernel-objects (workloads) tdir c-base))
-             (x64-objects (kernel-objects (workloads) tdir nil))
+             (objects (kernel-objects tdir c-base))
+             (x64-objects (kernel-objects tdir nil))
              (nm-ok (if (null nm-bin)
                       (progn (print "[SKIP] freestanding nm -u audit: nm/llvm-nm not found") nil)
-                      (audit-kernel-objects nm-bin (append objects x64-objects))))
+                      (progn (data/map-l (lambda ((obj str)) -> i64 (audit-freestanding-obj nm-bin obj)) (append objects x64-objects)) t)))
              (cpp-src (sh/path-join root "bench/audio_rt/cpp_matched.cc"))
              (cpp-m (sh/path-join tdir "cpp_m.o"))
              (cpp-fm (sh/path-join tdir "cpp_fm.o"))
@@ -284,7 +248,8 @@
                                    "--out-obj" driver)
                              "alien bench_native"))
              (linked (list cpp-m cpp-fm driver))
-             (args (list "--iters" (str iters) "--warmup" (str warmup) "--rounds" (str rounds) "--ref" ref-path))
+             (args (list "--iters" (str (opts-iters opts)) "--warmup" (str (opts-warmup opts)) "--rounds" (str (opts-rounds opts))
+                         "--ref" ref-path))
              (out-c11 (link-and-run tdir "bench_native" cc (append objects linked) args))
              (out-x64
                (if (and has-avx2 has-fma)
@@ -293,20 +258,15 @@
                  (progn (print "[SKIP] native direct x86-64 AVX2/FMA arm (alien_x64_avx2): host lacks AVX2/FMA") ""))))
          (cons (splice-json-results out-c11 out-x64) nm-ok))))))
 
-;; Run the wasm32 benchmark on the engine at `bin`, or fail with its diagnostics.
-(def- wasm-report ((root str) (bin str) (eng-name str) (run wi/Run)) -> str (!io !fs !fs-ro !exec !try)
-  (match (rio/try-result
-           (lambda () -> str (wr/bench bin (sh/path-join root "bench/audio_rt/bench_wasm.mjs") run)))
-    ((res/Ok text) text)
-    ((res/Err e) (error (cat "bench_wasm(" eng-name ") failed: " e)))))
-
-;; Run the wasm32 benchmark of `bench_wasm.aln` on `eng-name` (`node` or `bun`), or emit `[SKIP]` if unavailable.
-(def- run-wasm-engine ((root str) (spec-path str) (eng-name str) (iters i64) (warmup i64) (rounds i64))
-    -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (or (sh/which eng-name) "")))
+;; Run the wasm32 benchmark of `bench_wasm.aln` on `engine` (`node` or `bun`), or emit `[SKIP]` if unavailable.
+(def- run-wasm-engine ((root str) (spec-path str) (engine str) (opts Opts)) -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (or (sh/which engine) ""))
+        (run (wi/make-run engine spec-path (opts-iters opts) (opts-warmup opts) (opts-rounds opts))))
     (if (equal bin "")
-      (progn (print (cat "[SKIP] wasm32 engine benchmark (" eng-name "): not found on PATH")) "null")
-      (wasm-report root bin eng-name (wi/make-run eng-name spec-path iters warmup rounds)))))
+      (progn (print (cat "[SKIP] wasm32 engine benchmark (" engine "): not found on PATH")) "null")
+      (match (rio/try-result (lambda () -> str (wr/bench bin (sh/path-join root "bench/audio_rt/bench_wasm.mjs") run)))
+        ((res/Ok text) text)
+        ((res/Err e) (error (cat "bench_wasm(" engine ") failed: " e)))))))
 
 ;; Probe whether `cxx` supports `--target=wasm32 -msimd128` and `<wasm_simd128.h>` on a trivial 2-line file.
 ;; Only missing target support yields `[SKIP]`; actual `cpp_matched.cc` compilation always uses `must-exec`.
@@ -323,41 +283,29 @@
   (print (cat "[SKIP] wasm32 engine benchmark (wasm32_jsc_bun): " reason))
   nil)
 
-;; Emit one family of artifacts, all C11 before any Wasm.
-(def- emit-kernels ((tdir str) (works (list Work)) (native bool)) -> i64 !fs
-  (if (null works) 0
-    (let* ((w (car works)) (p (funcall (work-program w) native)))
-      (if native (emit-c11-files tdir p) (emit-wasm-files tdir (work-key w) p))
-      (emit-kernels tdir (cdr works) native))))
+;; Run `emit` on each workload's program, native or Wasm.
+(def- emit-kernels ((native bool) (emit (fn (str sc/Program) i64 !fs))) -> (list i64) !fs
+  (data/map-l (lambda ((w Work)) -> i64 (emit (work-key w) (funcall (work-program w) native))) (workloads)))
 
-;; JSON paths for the two Wasm variants of each workload.
-(def- wasm-spec-fields ((tdir str) (keys (list str))) -> str
-  (if (null keys) ""
-    (cat ",\"" (car keys) "\":\"" (mf/json-escape (sh/path-join tdir (cat (car keys) ".wasm"))) "\""
-         (wasm-spec-fields tdir (cdr keys)))))
+;; Quote a JSON string, and name a JSON boolean.
+(def- quoted ((text str)) -> str (cat "\"" (mf/json-escape text) "\""))
+(def- json-bool ((x bool)) -> str (if x "true" "false"))
 
 ;; Run full benchmark suite inside temporary directory `tdir`.
-(def- run-all ((root str) (tdir str) (iters i64) (warmup i64) (rounds i64) (do-write bool) (allow-partial bool)) -> i64 (!io !fs !fs-ro !exec !try)
+(def- run-all ((root str) (tdir str) (opts Opts)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((load-before (read-loadavg))
-         (ref-fused (sh/path-join tdir "refs_fused.txt"))
-         (ref-unfused (sh/path-join tdir "refs_unfused.txt"))
-         (works (workloads))
-         (left (data/signal-left))
-         (right (data/signal-right))
-         (_rf (write-file ref-fused (sched-refs works t left right)))
-         (_ru (write-file ref-unfused (sched-refs works nil left right)))
-         (_c (emit-kernels tdir works t))
-         (_w (emit-kernels tdir works nil))
-         (cxx (sh/which "clang++"))
-         (has-cxx (and (not (null cxx)) (not (equal cxx ""))))
-         (node-bin (sh/which "node"))
-         (bun-bin (sh/which "bun"))
-         (has-js (or (and (not (null node-bin)) (not (equal node-bin "")))
-                     (and (not (null bun-bin)) (not (equal bun-bin "")))))
+         (ref-fused (sh/path-join tdir "refs_fused.txt")) (ref-unfused (sh/path-join tdir "refs_unfused.txt"))
+         (left (data/signal-left)) (right (data/signal-right))
+         (_rf (write-file ref-fused (sched-refs (workloads) t left right)))
+         (_ru (write-file ref-unfused (sched-refs (workloads) nil left right)))
+         (_c (emit-kernels t (lambda ((_key str) (p sc/Program)) -> i64 (emit-c11-files tdir p))))
+         (_w (emit-kernels nil (lambda ((key str) (p sc/Program)) -> i64 (emit-wasm-files tdir key p))))
+         (cxx (sh/which "clang++")) (node-bin (sh/which "node")) (bun-bin (sh/which "bun"))
+         (has-js (or (stringp node-bin) (stringp bun-bin)))
          (cpp-wobj (sh/path-join tdir "cpp_wasm.o"))
          (wasm-cc-ok
            (cond
-             ((not has-cxx) (skip-wasm "clang++ not found"))
+             ((null cxx) (skip-wasm "clang++ not found"))
              ((not has-js) nil)
              ((not (probe-wasm-simd128 (or cxx "") tdir)) (skip-wasm "clang++ lacks wasm32/simd128 target"))
              (t (progn
@@ -368,79 +316,57 @@
                              "clang++ wasm32 SIMD128")
                   t))))
          (spec-path (sh/path-join tdir "wasm_bench_spec.json"))
-         (_ws (write-file spec-path
-                (cat "{\"cpp_wasm_obj\":\"" (mf/json-escape cpp-wobj)
-                     "\",\"refs_path\":\"" (mf/json-escape ref-unfused)
-                     "\"" (wasm-spec-fields tdir (wi/module-keys)) "}\n")))
-         (nat-res (run-native root tdir ref-fused iters warmup rounds))
-         (nat-json (car nat-res))
-         (nm-audited (cdr nat-res))
-         (run-engines (or wasm-cc-ok (and has-cxx (not has-js))))
-         (v8-json (if run-engines (run-wasm-engine root spec-path "node" iters warmup rounds) "null"))
-         (jsc-json (if run-engines (run-wasm-engine root spec-path "bun" iters warmup rounds) "null"))
-         (load-after (read-loadavg))
-         (uname-sm (try-line (list "uname" "-s" "-m") "unknown"))
-         (cpu-mod (read-cpu-model))
-         (has-fma (host-cpu-flag "fma"))
-         (has-avx2 (host-cpu-flag "avx2"))
-         (hw-str (s/trim (cat (if has-fma "-mfma " "") (if has-avx2 "-mavx2" ""))))
-         (clang-v (try-line (list (or (sh/which "clang") "clang") "--version") "unavailable"))
-         (node-v (try-line (list (or node-bin "node") "--version") "unavailable"))
-         (bun-v (try-line (list (or bun-bin "bun") "--version") "unavailable"))
-         (partial-p (or (equal nat-json "null") (not nm-audited) (equal v8-json "null") (equal jsc-json "null")))
+         (modules (data/map-l (lambda ((key str)) -> str
+                                (cat "," (quoted key) ":" (quoted (sh/path-join tdir (cat key ".wasm"))))) (wi/module-keys)))
+         (_ws (write-file spec-path (cat "{\"cpp_wasm_obj\":" (quoted cpp-wobj) ",\"refs_path\":" (quoted ref-unfused)
+                                         (string-join modules "") "}\n")))
+         (nat-res (run-native root tdir ref-fused opts))
+         (nat-json (car nat-res)) (nm-audited (cdr nat-res))
+         (run-engines (or wasm-cc-ok (and (not (null cxx)) (not has-js))))
+         (v8-json (if run-engines (run-wasm-engine root spec-path "node" opts) "null"))
+         (jsc-json (if run-engines (run-wasm-engine root spec-path "bun" opts) "null"))
+         (load-after (read-loadavg)) (cpu (cpu-field "model name"))
+         (has-fma (host-cpu-flag "fma")) (has-avx2 (host-cpu-flag "avx2"))
+         (hw-str (mf/json-escape (s/trim (cat (if has-fma "-mfma " "") (if has-avx2 "-mavx2" "")))))
+         (version (lambda ((tool str)) -> str (quoted (try-line (list (or (sh/which tool) tool) "--version") "unavailable"))))
+         (partial-p (or (not nm-audited) (pairp (member "null" (list nat-json v8-json jsc-json)))))
          (full-json
            (cat "{\n"
                 "  \"schema\": \"adsp-bench-results-v1\",\n"
                 "  \"tier\": \"LINUX\",\n"
                 "  \"note\": \"Linux host development indicators and V8/JSC engine tests (section 10.5); native ARM64/Apple Silicon and browser headlines land in Waves 3-6. Native Alien times the full public _process ABI (header/ring/IO copies/W1 history); Wasm Alien times the full _process ABI over pre-populated linear-memory IO buffers; C++ arms time bare DSP functions.\",\n"
-                "  \"freestanding_nm_audit\": " (if nm-audited "true" "false") ",\n"
-                "  \"platform\": { \"uname\": \"" (mf/json-escape uname-sm)
-                "\", \"cpu_model\": \"" (mf/json-escape cpu-mod)
-                "\", \"host_fma\": " (if has-fma "true" "false")
-                ", \"host_avx2\": " (if has-avx2 "true" "false") " },\n"
+                "  \"freestanding_nm_audit\": " (json-bool nm-audited) ",\n"
+                "  \"platform\": { \"uname\": " (quoted (try-line (list "uname" "-s" "-m") "unknown"))
+                ", \"cpu_model\": " (quoted (if (equal cpu "") "unknown" cpu))
+                ", \"host_fma\": " (json-bool has-fma) ", \"host_avx2\": " (json-bool has-avx2) " },\n"
                 "  \"flags\": { \"alien_c11\": \"-std=c11 -O2 -ffreestanding -fno-builtin -fno-strict-aliasing -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector -fvisibility=hidden -ffp-contract=off -fno-fast-math -fno-math-errno "
-                (mf/json-escape hw-str) "\", \"cpp_matched\": \"-std=c++17 -O3 -ffp-contract=off -fno-fast-math -DADSP_FUSED=1 "
-                (mf/json-escape hw-str) "\", \"cpp_fastmath\": \"-std=c++17 -O3 -ffast-math -DADSP_FUSED=1 "
-                (mf/json-escape hw-str) "\", \"cpp_wasm32\": \"--target=wasm32 -msimd128 -std=c++17 -O3 -ffp-contract=off -fno-fast-math -DADSP_FUSED=0 -fno-exceptions -fno-rtti -nostdlib\" },\n"
-                "  \"tools\": { \"clang\": \"" (mf/json-escape clang-v)
-                "\", \"node\": \"" (mf/json-escape node-v)
-                "\", \"bun\": \"" (mf/json-escape bun-v) "\" },\n"
-                "  \"host_load\": { \"before\": \"" (mf/json-escape load-before)
-                "\", \"after\": \"" (mf/json-escape load-after) "\" },\n"
+                hw-str "\", \"cpp_matched\": \"-std=c++17 -O3 -ffp-contract=off -fno-fast-math -DADSP_FUSED=1 "
+                hw-str "\", \"cpp_fastmath\": \"-std=c++17 -O3 -ffast-math -DADSP_FUSED=1 "
+                hw-str "\", \"cpp_wasm32\": \"--target=wasm32 -msimd128 -std=c++17 -O3 -ffp-contract=off -fno-fast-math -DADSP_FUSED=0 -fno-exceptions -fno-rtti -nostdlib\" },\n"
+                "  \"tools\": { \"clang\": " (version "clang") ", \"node\": " (version "node") ", \"bun\": " (version "bun") " },\n"
+                "  \"host_load\": { \"before\": " (quoted load-before) ", \"after\": " (quoted load-after) " },\n"
                 "  \"native_x86_64\": " nat-json ",\n"
                 "  \"wasm32_v8_node\": " v8-json ",\n"
                 "  \"wasm32_jsc_bun\": " jsc-json "\n"
                 "}\n")))
     (cond
-      ((and do-write partial-p (not allow-partial))
-       (progn (print-err "run_bench.aln: refusing --write with skipped cohorts (pass --allow-partial to override)") 1))
-      (do-write
-       (let ((out-path (sh/path-join root "bench/audio_rt/results.json")))
-         (progn
+      ((not (opts-write opts)) (print full-json) 0)
+      ((and partial-p (not (opts-partial opts)))
+       (print-err "run_bench.aln: refusing --write with skipped cohorts (pass --allow-partial to override)") 1)
+      (t (let ((out-path (sh/path-join root "bench/audio_rt/results.json")))
            (write-file out-path full-json)
            (print (cat "[OK] wrote " out-path))
-           0)))
-      (t (progn (print full-json) 0)))))
+           0)))))
 
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((pa (parse-args (cdr (sys-argv)) 15000 2000 3 0 0 0))
-         (err (nth 6 pa))
-         (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
-    (cond
-      ((not (equal err ""))
-       (progn (print-err (cat "run_bench.aln: " err)) 2))
-      ((equal (nth 5 pa) "1")
-       (progn (print "usage: run_bench.aln [--iters N] [--warmup N] [--rounds N] [--write] [--allow-partial]") 0))
-      ((null root)
-       (progn (print-err "run_bench.aln: could not locate Alien repo root") 1))
-      (t
-       (let ((it (or (s/parse-uint (nth 0 pa)) 15000))
-             (wm (or (s/parse-uint (nth 1 pa)) 2000))
-             (rd (or (s/parse-uint (nth 2 pa)) 3))
-             (wr (equal (nth 3 pa) "1"))
-             (pt (equal (nth 4 pa) "1")))
-         (sh/with-temp-dir "audio_rt_bench"
-           (lambda ((tdir str)) -> i64
-             (run-all root tdir it wm rd wr pt))))))))
+    (match (parse-args (cdr (sys-argv)) 15000 2000 3 nil nil)
+      ((res/Err e) (print-err (cat "run_bench.aln: " e)) 2)
+      ((res/Ok opts)
+       (cond
+         ((opts-help opts)
+          (print "usage: run_bench.aln [--iters N] [--warmup N] [--rounds N] [--write] [--allow-partial]") 0)
+         ((null root) (print-err "run_bench.aln: could not locate Alien repo root") 1)
+         (t (sh/with-temp-dir "audio_rt_bench" (lambda ((tdir str)) -> i64 (run-all root tdir opts)))))))))

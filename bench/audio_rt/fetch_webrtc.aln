@@ -20,8 +20,8 @@
 (def- WEBRTC-SHA256 () -> str
   "95552fc17faa0202133707bbb3727e8c2cf64d4266fe31bfdb2298d769c1db75")
 
-;; Pinned SHA-256 digests (part 1/2) of the full 124-file ported/comparator source closure.
-(def- closure-part1 () -> (list (pair str str))
+;; Pinned SHA-256 digests of the full 124-file ported/comparator source closure.
+(def- CLOSURE-SHA256 () -> (list (pair str str))
   (list
     (cons "meson.build" "1426af770b01b0564073e4b6bccf0c58871b0b89c97719f1aa8883c0f80be514")
     (cons "webrtc/LICENSE" "ab00a482b6a3902e40211b43c5d0441962ea99b6cc7c25c0f243fa270b78d482")
@@ -84,11 +84,7 @@
     (cons "webrtc/modules/audio_processing/agc2/rnn_vad/rnn.cc" "3682a73c9c2a0d29ffcab894a61d3b5e9725cd2b6fe7ebb6b5cee8069c509ba8")
     (cons "webrtc/modules/audio_processing/agc2/rnn_vad/rnn.h" "32f6ead58830f06e861ddbbab3a7e02ae7739b7222341f8ae140a7ced1e6bc2e")
     (cons "webrtc/modules/audio_processing/agc2/rnn_vad/sequence_buffer.h" "f66fea08257e25654c35b2258cf345b2e3161443d913b8a10a187c9bef6d702c")
-    (cons "webrtc/modules/audio_processing/agc2/rnn_vad/spectral_features.cc" "7715c95bf23fe22884d4176a94c71cb9674294c38f7f48925acea9912e49bcb6")))
-
-;; Pinned SHA-256 digests (part 2/2) of the full 124-file ported/comparator source closure.
-(def- closure-part2 () -> (list (pair str str))
-  (list
+    (cons "webrtc/modules/audio_processing/agc2/rnn_vad/spectral_features.cc" "7715c95bf23fe22884d4176a94c71cb9674294c38f7f48925acea9912e49bcb6")
     (cons "webrtc/modules/audio_processing/agc2/rnn_vad/spectral_features.h" "409151350fdf27446dbc77831675dd1f59537ccc53910de2d2f8b70d3da09379")
     (cons "webrtc/modules/audio_processing/agc2/rnn_vad/spectral_features_internal.cc" "59babd6d08be55f9cbb0113afa6feca1541f4938b2ba8ba80fe1b4b8d8ee220f")
     (cons "webrtc/modules/audio_processing/agc2/rnn_vad/spectral_features_internal.h" "9377c8a658ca0e70fe5911ec298ed8ca48f72662b5e3eb94e24d1206589b9b32")
@@ -152,15 +148,10 @@
     (cons "webrtc/third_party/rnnoise/src/rnn_vad_weights.cc" "c3609fd6c86efd2f8fb10c2bab5a1b5faeba4ed571818a8e73369be7ab14cfee")
     (cons "webrtc/third_party/rnnoise/src/rnn_vad_weights.h" "3a2c9115381b1d0363ce73927cee9ce99dccff3405857e46e710bbd528b86f85")))
 
-;; Complete 124-file ported/comparator source closure SHA-256 table.
-(def- CLOSURE-SHA256 () -> (list (pair str str))
-  (append (closure-part1) (closure-part2)))
-
 ;; Verify a local source closure or fetch it into the requested comparator cache.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((args (cdr (sys-argv)))
-         (vo (fetch/arg-value args "--verify-only" ""))
-         (dest (fetch/arg-value args "--dest" "/tmp/adsp_webrtc")))
-    (fetch/stage-source dest vo (cat "webrtc-audio-processing-" (WEBRTC-VER)) ".webrtc_stage.XXXXXX" "archive.tar.gz"
+  (let ((args (cdr (sys-argv))))
+    (fetch/stage-source (fetch/arg-value args "--dest" "/tmp/adsp_webrtc") (fetch/arg-value args "--verify-only" "")
+      (cat "webrtc-audio-processing-" (WEBRTC-VER)) ".webrtc_stage.XXXXXX" "archive.tar.gz"
       (WEBRTC-URL) (WEBRTC-SHA256) (CLOSURE-SHA256) (cat "webrtc-audio-processing " (WEBRTC-VER))
       "[FAIL] unverified or tampered WebRTC tree at " "[FAIL] source closure SHA-256 mismatch" nil nil)))

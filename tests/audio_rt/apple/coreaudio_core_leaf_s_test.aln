@@ -3,32 +3,12 @@
 ;;; audit their symbols, then run differential parity, the real C shell and mutants.
 (import sh :as sh)
 (import str :as s)
-(import bridges.core_header_pins :only (record-pins kernel-pins check-pins readelf-c))
-(import bridges.core_driver_boundary
-  :only (build-gate-inlines build-guards check-guard-faults
-         compile-driver compile-context-slot stray-writes))
-
-;; Run one tool and print both diagnostics on failure.
-(def- run-ok ((cmd (list str))) -> bool (!exec !io)
-  (let ((r (sh/exec-cmd cmd "")))
-    (if (= (at r 0) 0) t
-      (progn (print-err (cat "[FAIL] " (car cmd) "\n" (at r 1) (at r 2))) nil))))
-
-;; Probe a host binary on PATH.
-(def- find-tool ((name str)) -> (? str) !exec
-  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
-    (if (= (at r 0) 0)
-      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
-      nil)))
-
-;; Emit an object with --verify-ir, then verify its machine code again under strict rules.
-(def- compile-checked ((build str) (target str) (src str) (obj str) (extra (list str))) -> bool (!exec !io)
-  (let ((mir (cat obj ".mir")))
-    (and (run-ok (append (list (sh/path-join build "alien") "--alien-s" "--hidden" "-O2" "--verify-ir")
-                         (append extra (list "--target" target "--file" src "--out-obj" obj "--emit-mir" mir))))
-         (run-ok (append (list (sh/path-join build "alien-ir-verify") "--target" target "--strict-unpriv")
-                         (append (if (null (member "--allow-fp-simd" extra)) nil (list "--allow-fp-simd"))
-                                 (list "--air-file" mir "--obj-file" obj)))))))
+(import apple.core_leaf_suite)
+(import apple.core_leaf_suite :as cs)
+(import apple.macho_audit :as ma)
+(import bridges.leaf_suite_helpers :only (minos all-p map-l bad))
+(import bridges.core_header_pins :only (record-pins kernel-pins))
+(import bridges.core_driver_boundary :only (stray-writes))
 
 ;; The leaf exports exactly these 20 leaves. Helpers stay local.
 (def- expected-syms () -> (list str)
@@ -38,100 +18,6 @@
         "adsp_s_cac_mgr_teardown_begin" "adsp_s_cac_mgr_teardown_step" "adsp_s_cac_mgr_slab"
         "adsp_s_cac_mgr_setup" "adsp_s_cac_mgr_unit_ok" "adsp_s_cac_mgr_unit_cleanup"
         "adsp_s_cac_mgr_unit_failed" "adsp_s_cac_mgr_publish" "adsp_s_cac_mgr_destroy_step"))
-
-;; Read little-endian words from an object image.
-(def- rd-u16 ((bs str) (off i64)) -> i64 (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
-(def- rd-u32 ((bs str) (off i64)) -> i64 (fxor (rd-u16 bs off) (fxshl (rd-u16 bs (fx+ off 2)) 16)))
-
-;; True when a readelf line defines sym as a global hidden function.
-(def- elf-sym? ((lines (list str)) (sym str)) -> bool
-  (and (not (null lines))
-       (or (and (s/contains (car lines) "GLOBAL HIDDEN") (s/contains (car lines) "FUNC")
-                (s/ends-with (s/trim (car lines)) sym))
-           (elf-sym? (cdr lines) sym))))
-
-;; Count exported leaves and reject one that isn't hidden.
-(def- elf-count ((lines (list str)) (n i64)) -> i64
-  (cond ((null lines) n)
-        ((s/contains (car lines) "adsp_s_cac_")
-         (if (s/contains (car lines) "GLOBAL HIDDEN") (elf-count (cdr lines) (fx+ n 1)) -1))
-        (t (elf-count (cdr lines) n))))
-
-;; Every expected ELF symbol must be present.
-(def- elf-syms? ((lines (list str)) (syms (list str))) -> bool
-  (or (null syms) (and (elf-sym? lines (car syms)) (elf-syms? lines (cdr syms)))))
-
-;; Audit one ELF object directly, then with nm and readelf when the host provides them.
-(def- audit-elf ((obj str) (machine i64) (label str) (nm (? str)) (re (? str))) -> bool (!exec !io !fs-ro)
-  (let* ((bs (read-file obj))
-         (header (and (>= (len bs) 64) (= (byte bs 0) 127) (equal (sub bs 1 4) "ELF")
-                      (= (byte bs 4) 2) (= (rd-u16 bs 16) 1) (= (rd-u16 bs 18) machine)))
-         (und (if (null nm)
-                (progn (print (cat "[SKIP] CoreAudio core " label " 0 UND: nm not found")) t)
-                (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
-                  (and (= (at r 0) 0) (equal (s/trim (at r 1)) "")))))
-         (syms (if (null re)
-                 (progn (print (cat "[SKIP] CoreAudio core " label " hidden exports: readelf not found")) t)
-                 (let* ((r (readelf-c re (list "-sW" obj)))
-                        (lines (s/split-lines (at r 1))))
-                   (and (= (at r 0) 0) (= (elf-count lines 0) 20) (elf-syms? lines (expected-syms)))))))
-    (if (and header und syms)
-      t
-      (progn (print-err (cat "[FAIL] CoreAudio core " label " ELF audit")) nil))))
-
-;; Read a NUL-terminated symbol name from a Mach-O string table.
-(def- cstr-end ((bs str) (i i64)) -> i64
-  (if (or (>= i (len bs)) (= (byte bs i) 0)) i (cstr-end bs (fx+ i 1))))
-
-;; Collect defined external Mach-O symbols. An undefined symbol or one without
-;; N_PEXT adds a marker that can't match the expected set.
-(def- macho-names ((bs str) (off i64) (left i64) (stroff i64) (acc (list str))) -> (list str)
-  (cond ((<= left 0) acc)
-        ((> (fx+ off 16) (len bs)) (cons "!truncated" acc))
-        (t (let* ((ty (byte bs (fx+ off 4)))
-                  (soff (fx+ stroff (rd-u32 bs off)))
-                  (name (if (< soff (len bs)) (sub bs soff (cstr-end bs soff)) "!name"))
-                  (defined (= (fxand ty 15) 15))
-                  (bad (or (= (fxand ty 15) 1) (and defined (= (fxand ty 16) 0)))))
-             (macho-names bs (fx+ off 16) (fx- left 1) stroff
-                          (cond (bad (cons "!bad" acc)) (defined (cons name acc)) (t acc)))))))
-
-;; Find LC_SYMTAB among the load commands.
-(def- macho-symtab ((bs str) (off i64) (left i64)) -> (list str)
-  (cond ((or (<= left 0) (> (fx+ off 8) (len bs))) (list "!missing"))
-        (t (let ((cmd (rd-u32 bs off)) (size (rd-u32 bs (fx+ off 4))))
-             (cond ((< size 8) (list "!command"))
-                   ((and (= cmd 2) (>= size 24) (<= (fx+ off 24) (len bs)))
-                    (macho-names bs (rd-u32 bs (fx+ off 8)) (rd-u32 bs (fx+ off 12))
-                                 (rd-u32 bs (fx+ off 16)) nil))
-                   (t (macho-symtab bs (fx+ off size) (fx- left 1))))))))
-
-;; Every expected Mach-O symbol must be present with its leading underscore.
-(def- macho-syms? ((names (list str)) (syms (list str))) -> bool
-  (or (null syms) (and (not (null (member (cat "_" (car syms)) names))) (macho-syms? names (cdr syms)))))
-
-;; Parse the Apple object in Alien, since a Linux host may not have a Mach-O nm.
-(def- audit-macho ((obj str)) -> bool (!io !fs-ro)
-  (let* ((bs (read-file obj))
-         (names (if (>= (len bs) 32) (macho-symtab bs 32 (rd-u32 bs 16)) nil)))
-    (if (and (>= (len bs) 32) (= (rd-u32 bs 0) 4277009103) (= (rd-u32 bs 4) 16777228)
-             (= (rd-u32 bs 12) 1) (= (len names) 20) (macho-syms? names (expected-syms)))
-      t
-      (progn (print-err "[FAIL] CoreAudio core Apple Mach-O audit: want 0 UND and 20 N_PEXT exports") nil))))
-
-;; Compile and audit all three targets. Each compile writes the same generated header.
-(def- verify-objects ((root str) (build str) (dir str)) -> bool (!exec !io !fs-ro)
-  (let* ((src (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln"))
-         (hdr (list "--emit-header" (sh/path-join dir "adsp_coreaudio_core_leaf_s.h")))
-         (nm (find-tool "nm")) (re (or (find-tool "readelf") (find-tool "llvm-readelf"))))
-    (and (compile-checked build "x86-64-linux" src (sh/path-join dir "x64.o") hdr)
-         (compile-checked build "aarch64-linux" src (sh/path-join dir "a64.o") hdr)
-         (compile-checked build "aarch64-apple-darwin" src (sh/path-join dir "darwin.o")
-                          (append (list "--minos" "14.0") hdr))
-         (audit-elf (sh/path-join dir "x64.o") 62 "x86-64 Linux" nm re)
-         (audit-elf (sh/path-join dir "a64.o") 183 "AArch64 Linux" nm re)
-         (audit-macho (sh/path-join dir "darwin.o"))
-         (progn (print "[OK] CoreAudio core objects: 3 targets, strict verification, hidden exports") t))))
 
 ;; The public functions the adapter driver calls, each through a register guard.
 (def- adapter-calls () -> (list str)
@@ -208,12 +94,12 @@
         (list "failed manager frees its slab" "(!= (field-get adsp_ca_manager failed mgr) 0) (return 0)"
               "(= (field-get adsp_ca_manager failed mgr) 9) (return 0)")
         (list "stray word after the action flags" "(if (ptr-null? flags) (return 0))"
-              "(if (ptr-null? flags) (return 0)) (ptr-put-u32! flags 1 2779096485)" "guard after action flags at ")
+              "(if (ptr-null? flags) (return 0)) (ptr-put-u32! flags 1 2779096485)" ": guard after action flags at ")
         (list "stray count after the stats" "(let ((_p i64 (atomic-xadd-u64! st (shr off 3) d :relaxed))) (return 0))"
               "(let ((_p i64 (atomic-xadd-u64! st (shr off 3) d :relaxed)) (_q i64 (atomic-xadd-u64! st 12 1 :relaxed))) (return 0))"
-              "guard after stats at ")
+              ": guard after stats at ")
         (list "stray word after the last channel" "(let ((i i64 start))" "(let ((i i64 start)) (if (= c 31) (ptr-put-u32! p 16 1))"
-              "guard after audio at ")))
+              ": guard after audio at ")))
 
 ;; Shell mutants break the calls and sequencing that remain in C.
 (def- c-mutations () -> (list (list str))
@@ -250,186 +136,49 @@
             (stray-writes "adsp_producer_gate_init(&mgr->prod_gate);"
               (list (vec "unit operations" "ops" 32) (vec "manager" "mgr" 208))))))
 
-;; Every fault for the C shell.
-(def- shell-faults () -> (list (list str)) (append (c-mutations) (stray-mutations)))
-
-;; Apply one mutation, or return an empty string when its site isn't unique.
-(def- mutate ((source str) (row (list str))) -> str
-  (let* ((old (nth 1 row)) (at-old (string-find source old 0)))
-    (if (or (< at-old 0) (>= (string-find source old (fx+ at-old (len old))) 0))
-      ""
-      (s/replace-all source old (nth 2 row)))))
-
-;; A mutant must fail its assertions, and a stray write must name the guard it damaged. A crash or a build failure doesn't count.
-(def- run-bin ((bin str) (mutant bool) (ok-text str) (fail-text str)) -> bool (!exec !io)
-  (let* ((r (sh/exec-cmd (list bin) ""))
-         (out (s/trim (at r 1)))
-         (ok (if mutant
-               (and (= (at r 0) 1) (s/contains out fail-text))
-               (and (= (at r 0) 0) (equal out ok-text)))))
-    (if ok
-      (progn (if (not mutant) (print out)) t)
-      (progn (print-err (cat "[FAIL] process rc=" (str (at r 0)) "\n" out "\n" (at r 2))) nil))))
-
-;; Link the differential driver against one leaf object.
-(def- run-parity ((dir str) (cc str) (leaf str) (mutant (? (list str)))) -> bool (!exec !io)
-  (let ((bin (sh/path-join dir "core-parity")))
-    (and (run-ok (list cc (sh/path-join dir "driver.o") (sh/path-join dir "driver-guard.o") leaf "-o" bin))
-         (run-bin bin (not (null mutant)) "[OK] coreaudio core leaf parity: 7168 cases"
-                  (cat "[FAIL] coreaudio core leaf" (if (= (len mutant) 4) (cat ": " (nth 3 mutant)) ""))))))
-
 ;; Only the two invalid-list mutants are expected to fault in this isolated run, and only after the ready
 ;; line. Without it a crash during setup would look like the read of the unmapped list.
-(def- run-invalid-lists ((bin str) (fault bool) (target str)) -> bool (!exec !io)
-  (let* ((r (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\" invalid-lists" "sh" bin) ""))
+(def- run-invalid-lists ((c cs/Core) (fault bool)) -> bool (!exec !io)
+  (let* ((r (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\" invalid-lists" "sh" (core-path c "adapter-bin")) ""))
          (rc (at r 0))
          (out (s/trim (at r 1)))
          (ready "[READY] coreaudio core adapter: invalid lists")
          (ok (if fault
-               (and (equal out ready) (or (= rc 139) (= rc (if (s/contains target "darwin") 138 135))))
+               (and (equal out ready) (or (= rc 139) (= rc (if (s/contains (core-target c) "darwin") 138 135))))
                (and (= rc 0) (equal out (cat ready "\n[OK] coreaudio core adapter: 4 invalid lists left unread"))))))
-    (if ok
-      (progn (if (not fault) (print out)) t)
-      (progn (print-err (cat "[FAIL] invalid-list process rc=" (str rc) "\n" out "\n" (at r 2))) nil))))
+    (cond ((not ok) (bad (cat "[FAIL] invalid-list process rc=" (str rc) "\n" out "\n" (at r 2))))
+          (fault t)
+          (t (print out) t))))
 
-;; Use the same compiler flags for the production core and each mutated core.
-(def- core-flags ((root str) (dir str)) -> (list str)
-  (list "-std=c11" "-O2" "-Wall" "-Wextra" (cat "-I" (sh/path-join root "ext/audio_rt"))
-        (cat "-I" (sh/path-join root "ext/audio_rt/apple")) (cat "-I" dir)))
+;; Compile and audit all three targets. Each compile writes the same generated header.
+(def- verify-objects ((c cs/Core)) -> bool (!exec !io !fs-ro)
+  (let ((hdr (list "--emit-header" (core-path c "adsp_coreaudio_core_leaf_s.h"))))
+    (and (all-p (lambda ((tgt str)) -> bool
+                  (compile-checked (core-root c) tgt (core-src c "_leaf_s.aln") (core-obj c tgt) nil (append (minos tgt) hdr)))
+                (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin"))
+         (audit-elf "CoreAudio core" "x86-64-linux" 62 (core-obj c "x86-64-linux") (expected-syms))
+         (audit-elf "CoreAudio core" "aarch64-linux" 183 (core-obj c "aarch64-linux") (expected-syms))
+         (let ((why (ma/macho-leaf-audit (core-obj c "aarch64-apple-darwin")
+                                         (map-l (lambda ((sym str)) -> str (cat "_" sym)) (expected-syms)))))
+           (or (equal why "") (bad (cat "[FAIL] CoreAudio core Apple Mach-O audit: " why))))
+         (progn (print "[OK] CoreAudio core objects: 3 targets, strict verification, hidden exports") t))))
 
-;; Build the Alien driver and pin the real core object that gets linked.
-(def- build-adapter ((root str) (dir str) (cc str) (target str)) -> bool (!exec !io)
-  (let* ((inc (cat "-I" (sh/path-join root "ext/audio_rt")))
-         (core (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c"))
-         (obj (sh/path-join dir "core.o"))
-         (flags (core-flags root dir)))
-    (and (run-ok (append (cons cc flags) (list "-Werror" "-g" "-fno-eliminate-unused-debug-types" "-c" core "-o" obj)))
-         (check-pins cc core obj flags target (header-pins))
-         (compile-driver root target "coreaudio_core_adapter_driver.aln" (sh/path-join dir "adapter.o"))
-         (build-guards cc target (adapter-calls) (sh/path-join dir "adapter-guard.o"))
-         (compile-context-slot root target (sh/path-join dir "slot.o"))
-         (build-gate-inlines cc inc (sh/path-join dir "gate-inlines.o"))
-         (run-ok (append (cons cc flags)
-                   (list "-Werror" "-c" (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
-                         "-o" (sh/path-join dir "gate.o")))))))
-
-;; Everything the adapter links except its register guards.
-(def- adapter-objects ((dir str) (core str) (leaf str)) -> (list str)
-  (let ((obj (lambda ((name str)) -> str (sh/path-join dir name))))
-    (list (obj "adapter.o") (obj "gate-inlines.o") (obj "slot.o") (obj "gate.o") core
-          (obj "native.o") (obj "native-core.o") (obj "shim.o") leaf)))
-
-;; Lose registers in both drivers, relinking only the faulty guard object.
-(def- guards-trap? ((dir str) (cc str) (leaf str) (target str)) -> bool (!exec !io)
-  (and (check-guard-faults cc target (expected-syms) (list (sh/path-join dir "driver.o") leaf) dir)
-       (check-guard-faults cc target (adapter-calls) (adapter-objects dir (sh/path-join dir "core.o") leaf) dir)))
-
-;; Link the driver against the production or mutated core object. The mode is "" for the production core,
-;; "invalid-lists", the guard a stray write damages, or "assertion".
-(def- run-adapter ((dir str) (cc str) (leaf str) (core str) (target str) (mode str)) -> bool (!exec !io)
-  (let ((bin (sh/path-join dir "core-adapter")))
-    (and (run-ok (append (list cc (sh/path-join dir "adapter-guard.o"))
-                   (append (adapter-objects dir core leaf) (list "-lm" "-pthread" "-o" bin))))
-         (if (equal mode "invalid-lists") (run-invalid-lists bin t target)
-           (and (run-bin bin (not (equal mode "")) "[OK] coreaudio core adapter"
-                         (cat "[FAIL] coreaudio core adapter: " (if (s/starts-with mode "guard ") mode "")))
-                (or (not (equal mode "")) (run-invalid-lists bin nil target)))))))
-
-;; Compile each leaf fault from scratch under the same strict verification.
-(def- kill-leaf ((build str) (target str) (dir str) (cc str) (source str) (rows (list (list str))) (kills i64))
-    -> i64 (!exec !io !fs)
-  (if (null rows)
-    (progn (print (cat "[OK] CoreAudio core leaf mutation kills: " (str kills) "/" (str (len (leaf-mutations))))) 0)
-    (let* ((row (car rows)) (text (mutate source row))
-           (src (sh/path-join dir "mutant.aln")) (obj (sh/path-join dir "mutant.o")))
-      (if (equal text "")
-        (progn (print-err (cat "[FAIL] non-unique leaf mutation site: " (car row))) 1)
-        (progn
-          (write-file src text)
-          (if (and (compile-checked build target src obj nil) (run-parity dir cc obj row))
-            (progn (print (cat "[OK] killed: " (car row)))
-                   (kill-leaf build target dir cc source (cdr rows) (fx+ kills 1)))
-            (progn (print-err (cat "[FAIL] leaf mutant survived or could not run: " (car row))) 1)))))))
-
-;; C faults run through the linked adapter, since sequencing faults live there.
-(def- kill-c ((root str) (dir str) (cc str) (leaf str) (target str) (source str) (rows (list (list str))) (kills i64))
-    -> i64 (!exec !io !fs)
-  (if (null rows)
-    (progn (print (cat "[OK] CoreAudio core C shell mutation kills: " (str kills) "/" (str (len (shell-faults))))) 0)
-    (let* ((row (car rows)) (text (mutate source row)) (src (sh/path-join dir "mutant.c"))
-           (obj (sh/path-join dir "mutant-core.o")))
-      (if (equal text "")
-        (progn (print-err (cat "[FAIL] non-unique C mutation site: " (car row))) 1)
-        (progn
-          (write-file src text)
-          (if (and (run-ok (append (cons cc (core-flags root dir)) (list "-c" src "-o" obj)))
-                   (run-adapter dir cc leaf obj target (if (= (len row) 4) (nth 3 row) "assertion")))
-            (progn (print (cat "[OK] killed: " (car row)))
-                   (kill-c root dir cc leaf target source (cdr rows) (fx+ kills 1)))
-            (progn (print-err (cat "[FAIL] C mutant survived or could not run: " (car row))) 1)))))))
-
-;; Select the platform for linking and running the host checks.
-(def- host-target () -> str !exec
-  (let ((os (s/trim (at (sh/exec-cmd '("uname" "-s") "") 1)))
-        (arch (s/trim (at (sh/exec-cmd '("uname" "-m") "") 1))))
-    (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
-          ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
-          ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
-          (t ""))))
-
-;; Hidden leaves must leave a shared library with no defined dynamic exports.
-(def- audit-dso ((dir str) (cc str) (leaf str) (target str)) -> bool (!exec !io)
-  (let ((nm (find-tool "nm")))
-    (cond ((s/contains target "darwin")
-           (print "[SKIP] CoreAudio core shared-library exports: non-Linux host") t)
-          ((null nm) (print "[SKIP] CoreAudio core shared-library exports: nm not found") t)
-          (t (let* ((so (sh/path-join dir "libcore.so"))
-                    (built (run-ok (list cc "-shared" leaf "-o" so)))
-                    (r (if built (sh/exec-cmd (list nm "-D" "--defined-only" so) "") (list 1 "" ""))))
-               (if (and built (= (at r 0) 0) (equal (s/trim (at r 1)) ""))
-                 (progn (print "[OK] CoreAudio core shared library: 0 defined exports") t)
-                 (progn (print-err (cat "[FAIL] CoreAudio core shared-library exports:\n" (at r 1) (at r 2))) nil)))))))
+;; Run the adapter over a mutated shell. The rows marked "invalid-lists" must fault on the unmapped list instead.
+(def- shell-dies? ((c cs/Core) (obj str) (leaf str) (row (list str))) -> bool (!exec !io)
+  (if (and (= (len row) 4) (equal (nth 3 row) "invalid-lists"))
+    (and (link-harness c "adapter" obj leaf) (run-invalid-lists c t))
+    (run-harness c "adapter" obj leaf row)))
 
 ;; Build the host dependencies, then run parity, the adapter and both mutant sets.
-(def- host-tests ((root str) (build str) (target str) (dir str)) -> i64 (!exec !io !fs !fs-ro)
-  (let ((cc (find-tool "cc")))
-    (cond ((equal target "")
-           (print "[SKIP] CoreAudio core parity, adapter and mutants: unsupported host target") 0)
-          ((null cc)
-           (print "[SKIP] CoreAudio core parity, adapter and mutants: cc not found") 0)
-          (t
-           (let* ((leaf (sh/path-join dir (cond ((equal target "x86-64-linux") "x64.o")
-                                                ((equal target "aarch64-linux") "a64.o")
-                                                (t "darwin.o"))))
-                  (shim (list "--allow-fp-simd" "--emit-header" (sh/path-join dir "adsp_shim_leaf_s.h")))
-                  (native (list "--emit-header" (sh/path-join dir "adsp_native_leaf_s.h")))
-                  (ncore (list "--allow-fp-simd" "--emit-header" (sh/path-join dir "adsp_native_core_leaf_s.h"))))
-             (if (and (compile-checked build target (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln")
-                                       (sh/path-join dir "shim.o") shim)
-                      (compile-checked build target (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")
-                                       (sh/path-join dir "native.o") native)
-                      (compile-checked build target (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.aln")
-                                       (sh/path-join dir "native-core.o") ncore)
-                      (compile-driver root target "coreaudio_core_leaf_driver.aln" (sh/path-join dir "driver.o"))
-                      (build-guards cc target (expected-syms) (sh/path-join dir "driver-guard.o"))
-                      (build-adapter root dir cc target)
-                      (audit-dso dir cc leaf target)
-                      (run-parity dir cc leaf nil)
-                      (run-adapter dir cc leaf (sh/path-join dir "core.o") target "")
-                      (guards-trap? dir cc leaf target))
-               (fx+ (kill-leaf build target dir cc
-                               (read-file (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln"))
-                               (leaf-mutations) 0)
-                    (kill-c root dir cc leaf target
-                            (read-file (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c"))
-                            (shell-faults) 0))
-               1))))))
+(def- host-tests ((c cs/Core)) -> bool (!exec !io !fs !fs-ro)
+  (let ((leaf (core-obj c (core-target c))) (shell (core-obj c "core")))
+    (and (build-core c) (audit-dso c leaf) (run-harness c "parity" shell leaf nil)
+         (run-harness c "adapter" shell leaf nil) (run-invalid-lists c nil) (guards-trap? c leaf)
+         (kill-leaf c (leaf-mutations))
+         (kill-shell c "shell" (append (c-mutations) (stray-mutations))
+                     (lambda ((obj str) (row (list str))) -> bool (shell-dies? c obj leaf row))))))
 
-;; Run from the checkout root or via the audio suite's isolated job directories.
+;; Audit all three objects, then run the host tests.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
-  (let* ((root (or (sh/getenv "ALIEN_AUDIO_RT_ROOT") (sh/cwd) "."))
-         (build (sh/path-join root "build"))
-         (target (host-target)))
-    (sh/with-temp-dir "coreaudio-core-leaf"
-      (lambda ((dir str)) -> i64
-        (if (verify-objects root build dir) (host-tests root build target dir) 1)))))
+  (run-suite "CoreAudio" "apple" "coreaudio" (expected-syms) (adapter-calls) (header-pins)
+             "[OK] coreaudio core leaf parity: 7168 cases" "[FAIL] coreaudio core leaf" verify-objects host-tests))

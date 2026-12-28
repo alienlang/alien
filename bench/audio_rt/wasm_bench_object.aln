@@ -6,13 +6,12 @@
 
 (module wasm_bench_object
   (export with-exports leb)
+  (import audio_bench_data :as data)
   (import macros)
   (import result)
 
-  ;; A number with the position after it.
+  ;; A number or a name with the position after it.
   (type NumberAt (Result (pair i64 i64) str))
-
-  ;; A name with the position after it.
   (type NameAt (Result (pair str i64) str))
 
   ;; Defined global function: its symbol name and function index.
@@ -32,28 +31,24 @@
 
   ;; Continue a LEB128 number at bit position shift. The fifth byte must be below 16, so it always ends the number.
   (def- u32-from ((obj str) (pos i64) (lim i64) (shift i64) (acc i64)) -> NumberAt
-    (match (u8 obj pos lim)
-      ((Err e) (Err e))
-      ((Ok r)
-       (let* ((b (car r)) (value (fx+ acc (fxshl (fxand b 127) shift))))
-         (cond
-           ((and (fx= shift 28) (fx> b 15)) (Err "out-of-range 5th byte in ULEB32"))
-           ((fx< b 128) (Ok (cons value (cdr r))))
-           (t (u32-from obj (cdr r) lim (fx+ shift 7) value)))))))
+    (let-result ((r (u8 obj pos lim)))
+      (let* ((b (car r)) (value (fx+ acc (fxshl (fxand b 127) shift))))
+        (cond
+          ((and (fx= shift 28) (fx> b 15)) (Err "out-of-range 5th byte in ULEB32"))
+          ((fx< b 128) (Ok (cons value (cdr r))))
+          (t (u32-from obj (cdr r) lim (fx+ shift 7) value))))))
 
   ;; Length-prefixed name.
   (def- name-at ((obj str) (pos i64) (lim i64)) -> NameAt
     (let-result ((n (u32 obj pos lim)))
       (let ((end (fx+ (cdr n) (car n))))
-        (if (fx> end lim)
-          (Err "truncated string in C++ wasm32 object")
+        (if (fx> end lim) (Err "truncated string in C++ wasm32 object")
           (Ok (cons (sub obj (cdr n) end) end))))))
 
   ;; Position after k numbers.
   (def- skip-numbers ((obj str) (pos i64) (lim i64) (k i64)) -> (Result i64 str)
-    (if (fx= k 0)
-      (Ok pos)
-      (match (u32 obj pos lim) ((Err e) (Err e)) ((Ok r) (skip-numbers obj (cdr r) lim (fx- k 1))))))
+    (if (fx= k 0) (Ok pos)
+      (let-result ((r (u32 obj pos lim))) (skip-numbers obj (cdr r) lim (fx- k 1)))))
 
   ;; Position after a name.
   (def- skip-name ((obj str) (pos i64) (lim i64)) -> (Result i64 str)
@@ -66,8 +61,7 @@
       -> (Result (pair (list Exported) i64) str)
     (let-result ((index (u32 obj pos lim)))
       (let ((undefined (not (fx= (fxand flags 16) 0))))
-        (if (and undefined (fx= (fxand flags 64) 0))
-          (Ok (cons fns (cdr index)))
+        (if (and undefined (fx= (fxand flags 64) 0)) (Ok (cons fns (cdr index)))
           (let-result ((r (name-at obj (cdr index) lim)))
             (if (or undefined (equal (car r) "") (not (fx= (fxand flags 2) 0)))
               (Ok (cons fns (cdr r)))
@@ -89,24 +83,19 @@
   (def- symbols ((obj str) (pos i64) (lim i64) (count i64) (fns (list Exported))) -> (Result (list Exported) str)
     (if (fx= count 0)
       (if (fx= pos lim) (Ok fns) (Err "trailing garbage bytes in WASM_SYMBOL_TABLE subsection"))
-      (match (symbol obj pos lim fns)
-        ((Err e) (Err e))
-        ((Ok r) (symbols obj (cdr r) lim (fx- count 1) (car r))))))
+      (let-result ((r (symbol obj pos lim fns))) (symbols obj (cdr r) lim (fx- count 1) (car r)))))
 
   ;; Read one symbol.
   (def- symbol ((obj str) (pos i64) (lim i64) (fns (list Exported))) -> (Result (pair (list Exported) i64) str)
-    (let-result ((kind (u8 obj pos lim))
-                 (flags (u32 obj (cdr kind) lim)))
+    (let-result ((kind (u8 obj pos lim)) (flags (u32 obj (cdr kind) lim)))
       (if (fx= (car kind) 0)
         (function-symbol obj (cdr flags) lim (car flags) fns)
         (let-result ((end (other-symbol obj (cdr flags) lim (car kind) (car flags)))) (Ok (cons fns end))))))
 
   ;; Read linking subsections up to lim. The symbol table may occur once.
   (def- subsections ((obj str) (pos i64) (lim i64) (seen bool) (fns (list Exported))) -> (Result (list Exported) str)
-    (if (fx>= pos lim)
-      (Ok fns)
-      (let-result ((id (u8 obj pos lim))
-                   (size (u32 obj (cdr id) lim)))
+    (if (fx>= pos lim) (Ok fns)
+      (let-result ((id (u8 obj pos lim)) (size (u32 obj (cdr id) lim)))
         (let* ((start (cdr size)) (end (fx+ start (car size))))
           (cond
             ((fx> end lim) (Err "truncated linking subsection"))
@@ -135,9 +124,8 @@
 
   ;; Require that count imports are all env.__linear_memory.
   (def- check-imports ((obj str) (pos i64) (end i64) (count i64)) -> (Result bool str)
-    (if (fx= count 0)
-      (Ok t)
-      (match (memory-import obj pos end) ((Err e) (Err e)) ((Ok p) (check-imports obj p end (fx- count 1))))))
+    (if (fx= count 0) (Ok t)
+      (let-result ((p (memory-import obj pos end))) (check-imports obj p end (fx- count 1)))))
 
   ;; Position after one import, which must be the linear memory.
   (def- memory-import ((obj str) (pos i64) (end i64)) -> (Result i64 str)
@@ -163,14 +151,12 @@
 
   ;; Read every section from pos.
   (def- scan ((obj str) (pos i64) (found Scanned)) -> (Result Scanned str)
-    (if (fx>= pos (len obj))
-      (Ok found)
-      (match (section obj pos found) ((Err e) (Err e)) ((Ok r) (scan obj (cdr r) (car r))))))
+    (if (fx>= pos (len obj)) (Ok found)
+      (let-result ((r (section obj pos found))) (scan obj (cdr r) (car r)))))
 
   ;; Read one section.
   (def- section ((obj str) (pos i64) (found Scanned)) -> (Result (pair Scanned i64) str)
-    (let-result ((id (u8 obj pos (len obj)))
-                 (size (u32 obj (cdr id) (len obj))))
+    (let-result ((id (u8 obj pos (len obj))) (size (u32 obj (cdr id) (len obj))))
       (let* ((start (cdr size)) (end (fx+ start (car size))))
         (if (fx> end (len obj))
           (Err (cat "truncated section " (str (car id)) " in C++ wasm32 object"))
@@ -191,12 +177,9 @@
   ;; Section with the given id and body.
   (def- section-bytes ((id i64) (body str)) -> str (cat (byte-text id) (leb (len body)) body))
 
-  ;; Export entries, in symbol table order.
-  (def- entries ((fns (list Exported)) (acc (list str))) -> str
-    (if (null fns)
-      (string-join (reverse acc) "")
-      (let ((name (exported-name (car fns))))
-        (entries (cdr fns) (cons (cat (leb (len name)) name (byte-text 0) (leb (exported-index (car fns)))) acc)))))
+  ;; Export entry of one function.
+  (def- entry ((fn Exported)) -> str
+    (cat (leb (len (exported-name fn))) (exported-name fn) (byte-text 0) (leb (exported-index fn))))
 
   ;; Section id copied from the object, or nothing when the object lacks it.
   (def- copied ((found Scanned) (id i64)) -> str
@@ -211,8 +194,7 @@
       (Err "C++ wasm32 object has invalid Wasm magic or version")
       (let-result ((found (scan obj 8 (make-scanned (map) nil nil))))
         (let ((fns (scanned-functions found)))
-          (if (null fns)
-            (Err "C++ wasm32 object missing linking exports")
+          (if (null fns) (Err "C++ wasm32 object missing linking exports")
             (Ok (cat (header) (copied found 1) (copied found 2) (copied found 3)
-                     (section-bytes 7 (cat (leb (len fns)) (entries fns nil)))
+                     (section-bytes 7 (cat (leb (len fns)) (string-join (data/map-l entry fns) "")))
                      (copied found 10)))))))))

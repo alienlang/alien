@@ -13,58 +13,49 @@
 (def- JUCE-URL () -> str "https://github.com/juce-framework/JUCE/archive/refs/tags/8.0.6.tar.gz")
 (def- JUCE-SHA256 () -> str "95752f8e8b37d802b4c10182bc757de7d88f0c8899e879afa8798589be306a11")
 
-;; Extract the leading 64-char SHA-256 hex prefix from `sha256sum`/`shasum` stdout.
-(def- sha-prefix ((out str)) -> str
-  (let ((t0 (s/trim out))) (if (fx>= (len t0) 64) (sub t0 0 64) "")))
+;; SHA-256 digest that a hash command prints first, or "" when the command fails or prints none.
+(def- digest-from ((argv (list str))) -> str !exec
+  (let* ((r (sh/exec-cmd argv "")) (ws (s/split-ws (at r 1))))
+    (if (and (fx= (at r 0) 0) (pairp ws) (fx= (len (car ws)) 64)) (car ws) "")))
 
-;; Compute SHA-256 hex digest of `path` using `sha256sum` or `shasum -a 256` (macOS).
-(def- file-sha256 ((path str)) -> str (!exec)
-  (let ((r1 (sh/exec-cmd (list "sha256sum" path) "")))
-    (if (fx= (at r1 0) 0)
-      (sha-prefix (at r1 1))
-      (let ((r2 (sh/exec-cmd (list "shasum" "-a" "256" path) "")))
-        (if (fx= (at r2 0) 0) (sha-prefix (at r2 1)) "")))))
+;; Try `sha256sum`, then `shasum -a 256` (macOS). "" means that neither tool could hash the file.
+(def- file-sha256 ((path str)) -> str !exec
+  (let ((got (digest-from (list "sha256sum" path))))
+    (if (equal got "") (digest-from (list "shasum" "-a" "256" path)) got)))
 
 ;; Extract verified tarball atomically via staging directory with symlink rejection (H1).
 (def- extract-verified ((tgz str) (dest str) (src-dir str)) -> i64 (!io !fs !exec)
-  (let ((stage (sh/path-join dest (cat ".stage-JUCE-" (JUCE-VER)))))
-    (progn
-      (sh/rm-rf stage)
-      (sh/rm-rf src-dir)
-      (sh/mkdir-p stage)
-      (let ((ex (sh/exec-cmd (list "tar" "-xzf" tgz "-C" stage) "")))
-        (if (not (fx= (at ex 0) 0))
-          (progn (sh/rm-rf stage) (print-err (cat "[FAIL] tar extract JUCE failed:\n" (at ex 2))) 1)
-          (let ((syms (sh/exec-cmd (list "find" stage "-type" "l") "")))
-            (if (not (equal (s/trim (at syms 1)) ""))
-              (progn (sh/rm-rf stage) (print-err "[FAIL] extracted JUCE archive contains unexpected symlinks") 1)
-              (let ((mv (sh/exec-cmd (list "mv" (sh/path-join stage (cat "JUCE-" (JUCE-VER))) src-dir) "")))
-                (progn
-                  (sh/rm-rf stage)
-                  (if (fx= (at mv 0) 0) (progn (print src-dir) 0)
-                    (progn (print-err (cat "[FAIL] mv staged JUCE failed:\n" (at mv 2))) 1)))))))))))
+  (let* ((stage (sh/path-join dest (cat ".stage-JUCE-" (JUCE-VER))))
+         (fail (lambda ((msg str)) -> i64 (progn (sh/rm-rf stage) (print-err (cat "[FAIL] " msg)) 1))))
+    (sh/rm-rf stage)
+    (sh/rm-rf src-dir)
+    (sh/mkdir-p stage)
+    (let* ((ex (sh/exec-cmd (list "tar" "-xzf" tgz "-C" stage) ""))
+           (links (s/trim (at (sh/exec-cmd (list "find" stage "-type" "l") "") 1))))
+      (cond
+        ((not (fx= (at ex 0) 0)) (fail (cat "tar extract JUCE failed:\n" (at ex 2))))
+        ((not (equal links "")) (fail "extracted JUCE archive contains unexpected symlinks"))
+        (t (let ((mv (sh/exec-cmd (list "mv" (sh/path-join stage (cat "JUCE-" (JUCE-VER))) src-dir) "")))
+             (if (not (fx= (at mv 0) 0)) (fail (cat "mv staged JUCE failed:\n" (at mv 2)))
+               (progn (sh/rm-rf stage) (print src-dir) 0))))))))
 
-;; Fetch, SHA-256 verify, and extract JUCE 8.0.6 into `dest`.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+;; Fetch, SHA-256 verify, and extract JUCE 8.0.6 into `dest`. Only a real mismatch deletes the archive, because a
+;; broken hash tool says nothing about it.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
          (dest (if (null args) "/tmp/adsp_juce_cache" (car args)))
-         (tgz (sh/path-join dest (cat "JUCE-" (JUCE-VER) ".tar.gz")))
-         (src-dir (sh/path-join dest (cat "JUCE-" (JUCE-VER)))))
-    (progn
-      (sh/mkdir-p dest)
-      (if (sh/file-p (sh/path-join src-dir "CMakeLists.txt"))
-        (progn (print src-dir) 0)
-        (let* ((need-dl (not (sh/file-p tgz)))
-               (dl-rc (if need-dl
-                        (let ((r (sh/exec-cmd (list "curl" "-fsSL" (JUCE-URL) "-o" tgz) "")))
-                          (if (fx= (at r 0) 0) 0
-                            (progn (print-err (cat "[FAIL] curl JUCE failed:\n" (at r 2))) 1)))
-                        0)))
-          (if (not (fx= dl-rc 0)) dl-rc
-            (let ((got (file-sha256 tgz)))
-              (if (not (equal got (JUCE-SHA256)))
-                (progn
-                  (print-err (cat "[FAIL] JUCE SHA-256 mismatch: got=" got " want=" (JUCE-SHA256)))
-                  (sh/rm-rf tgz)
-                  1)
-                (extract-verified tgz dest src-dir)))))))))
+         (src-dir (sh/path-join dest (cat "JUCE-" (JUCE-VER)))) (tgz (cat src-dir ".tar.gz")))
+    (sh/mkdir-p dest)
+    (if (sh/file-p (sh/path-join src-dir "CMakeLists.txt"))
+      (progn (print src-dir) 0)
+      (let ((dl (if (sh/file-p tgz) (vec 0 "" "") (sh/exec-cmd (list "curl" "-fsSL" (JUCE-URL) "-o" tgz) ""))))
+        (if (not (fx= (at dl 0) 0))
+          (progn (print-err (cat "[FAIL] curl JUCE failed:\n" (at dl 2))) 1)
+          (let ((got (file-sha256 tgz)))
+            (cond
+              ((equal got (JUCE-SHA256)) (extract-verified tgz dest src-dir))
+              ((equal got "")
+               (progn (print-err (cat "[FAIL] could not compute JUCE SHA-256 (sha256sum and shasum failed), kept " tgz)) 1))
+              (t (progn (print-err (cat "[FAIL] JUCE SHA-256 mismatch: got=" got " want=" (JUCE-SHA256)))
+                        (sh/rm-rf tgz)
+                        1)))))))))

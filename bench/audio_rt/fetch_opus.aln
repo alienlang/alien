@@ -63,13 +63,6 @@
     (cons "silk/enc_API.c" "2b26aed8ff796d77ae3bcb0d92e3c4053157b422f85b65c63d3c5791902ed4ad")
     (cons "silk/float/encode_frame_FLP.c" "3ffdc4b78eafd415c9359c685283627c36ebf437d4dcc338a156fc6c9872110f")))
 
-;; True when `--with-vectors` is passed on the command line.
-(def- has-flag-p ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag-p (cdr args) flag))))
-
 ;; Fetch, verify, and atomically publish the optional RFC 8251 test vectors into `dest/opus_newvectors`.
 (def- fetch-vectors ((dest str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((vec-dir (sh/path-join dest "opus_newvectors"))
@@ -111,4 +104,4 @@
          (rc (fetch/stage-source dest vo (cat "opus-" (OPUS-VER)) ".opus_stage.XXXXXX" "opus.tar.gz"
                (OPUS-URL) (OPUS-SHA256) (CLOSURE-SHA256) (cat "libopus " (OPUS-VER))
                "[FAIL] unverified or tampered libopus tree at " "[FAIL] closure SHA-256 mismatch" t nil)))
-    (if (and (equal vo "") (fx= rc 0) (has-flag-p args "--with-vectors")) (fetch-vectors dest) rc)))
+    (if (and (equal vo "") (fx= rc 0) (pairp (member "--with-vectors" args))) (fetch-vectors dest) rc)))

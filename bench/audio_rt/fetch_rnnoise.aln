@@ -45,9 +45,8 @@
 
 ;; Verify a local source closure or fetch it into the requested comparator cache.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((args (cdr (sys-argv)))
-         (vo (fetch/arg-value args "--verify-only" ""))
-         (dest (fetch/arg-value args "--dest" "/tmp/adsp_rnnoise_p3_a5ea")))
-    (fetch/stage-source dest vo (cat "rnnoise-" (RNNOISE-COMMIT)) ".rnnoise_stage.XXXXXX" "archive.tar.gz"
+  (let ((args (cdr (sys-argv))))
+    (fetch/stage-source (fetch/arg-value args "--dest" "/tmp/adsp_rnnoise_p3_a5ea") (fetch/arg-value args "--verify-only" "")
+      (cat "rnnoise-" (RNNOISE-COMMIT)) ".rnnoise_stage.XXXXXX" "archive.tar.gz"
       (RNNOISE-URL) (RNNOISE-SHA256) (CLOSURE-SHA256) "xiph/rnnoise v0.1.1"
       "[FAIL] unverified or tampered rnnoise tree at " "[FAIL] source closure SHA-256 mismatch" nil t)))

@@ -35,8 +35,7 @@
 
   ;; Count argument i, with the original syntax and range errors kept distinct.
   (def- count-arg ((pos (list str)) (i i64) (default i64) (lo i64) (hi i64) (name str)) -> (Result i64 str)
-    (if (fx>= i (len pos))
-      (Ok default)
+    (if (fx>= i (len pos)) (Ok default)
       (let* ((raw (nth i pos)) (parsed (data/decimal-prefix raw 0 0)) (n (car parsed)))
         (cond
           ((or (equal raw "") (not (fx= (cdr parsed) (len raw)))) (Err (cat "invalid " name ": " raw)))
@@ -89,19 +88,11 @@
 
   ;; First key that a spec may not have, or nil. A misspelled refs_path must not turn the reference check off.
   (def- unknown-key ((keys (list str))) -> (? str)
-    (cond
-      ((null keys) nil)
-      ((member (car keys) (cons "cpp_wasm_obj" (cons "refs_path" (module-keys)))) (unknown-key (cdr keys)))
-      (t (car keys))))
+    (let ((known (cons "cpp_wasm_obj" (cons "refs_path" (module-keys)))))
+      (data/first-some (lambda ((key str)) -> (? str) (if (member key known) nil key)) keys)))
 
-  ;; Paths stored under keys, all required.
-  (def- (paths v) ((spec (map str v)) (keys (list str)) (acc (list str))) -> (Result (list str) str)
-    (if (null keys)
-      (Ok (reverse acc))
-      (let (((path str) (j/jget-str spec (car keys) "")))
-        (if (equal path "")
-          (Err (cat "spec: " (car keys) " must be a non-empty string"))
-          (paths spec (cdr keys) (cons path acc))))))
+  ;; Path stored under a required key, or "" when it is absent, empty or not a string.
+  (def- (path-at v) ((spec (map str v)) (key str)) -> str (j/jget-str spec key ""))
 
   ;; Reference file of a spec, or nil when it is absent, null or empty.
   (def- (refs-path v) ((spec (map str v))) -> (Result (? str) str)
@@ -114,12 +105,13 @@
   ;; Parse the spec that run_bench.aln writes.
   (def parse-spec ((text str)) -> (Result Spec str)
     (let-result ((fields (object-of text "spec")))
-      (let ((extra (unknown-key (map-keys fields))))
-        (if (not (null extra))
-          (Err (cat "spec: unknown key " extra))
-          (let-result ((files (paths fields (cons "cpp_wasm_obj" (module-keys)) nil))
-                       (golden (refs-path fields)))
-            (Ok (make-spec (car files) golden (cdr files))))))))
+      (let* ((extra (unknown-key (map-keys fields))) (keys (cons "cpp_wasm_obj" (module-keys)))
+             (files (data/map-l (lambda ((key str)) -> str (path-at fields key)) keys))
+             (absent (data/first-some (lambda ((key str)) -> (? str) (if (equal (path-at fields key) "") key nil)) keys)))
+        (cond
+          ((not (null extra)) (Err (cat "spec: unknown key " extra)))
+          ((not (null absent)) (Err (cat "spec: " absent " must be a non-empty string")))
+          (t (let-result ((golden (refs-path fields))) (Ok (make-spec (car files) golden (cdr files)))))))))
 
   ;; Engine label from the versions object that the bridge prints. Bun also reports a Node version.
   (def parse-versions ((text str)) -> (Result str str)
@@ -139,8 +131,7 @@
   ;; Words of text in [i, end), without the whitespace around them.
   (def- words-of ((text str) (i i64) (end i64) (acc (list str))) -> (list str)
     (let ((start (js/js-skip-ws text i end)))
-      (if (fx= start end)
-        (reverse acc)
+      (if (fx= start end) (reverse acc)
         (let ((stop (word-end text start end))) (words-of text stop end (cons (sub text start stop) acc))))))
 
   ;; Decode one eight-digit word using the shared strict hexadecimal digit reader.
@@ -151,8 +142,7 @@
 
   ;; Values of the words of one reference line.
   (def- hex-words ((name str) (words (list str)) (acc (list i64))) -> (Result (list i64) str)
-    (if (null words)
-      (Ok (reverse acc))
+    (if (null words) (Ok (reverse acc))
       (let* ((word (car words)) (n (if (fx= (len word) 8) (hex-word word 0 0) -1)))
         (if (fx< n 0) (Err (cat "invalid hex word '" word "' in ref line " name))
           (hex-words name (cdr words) (cons n acc))))))

@@ -3,7 +3,7 @@
 (module adsp_fetch
   (import sh :as sh)
   (import str :as s)
-  (export arg-value symlink-p has-symlinks-p owner-safe-dir-p archive-digest stage-source)
+  (export arg-value symlink-p has-symlinks-p owner-safe-dir-p file-sha256 archive-digest stage-source)
 
   ;; Return the first flag's value, or fallback when no complete flag/value pair exists.
   (def arg-value ((args (list str)) (flag str) (fallback str)) -> str
@@ -41,7 +41,7 @@
       (sh/exec-cmd (if (and bin (not (equal bin ""))) (cons bin paths) (cons "shasum" (cons "-a" (cons "256" paths)))) "")))
 
   ;; Hash one staged archive, treating an absent digest as failure.
-  (def- file-sha256 ((path str)) -> str (!fs-ro !exec)
+  (def file-sha256 ((path str)) -> str (!fs-ro !exec)
     (let* ((r (hash-files (list path))) (ws (s/split-ws (s/trim (at r 1)))))
       (if (and (fx= (at r 0) 0) (pairp ws)) (car ws) "")))
 
