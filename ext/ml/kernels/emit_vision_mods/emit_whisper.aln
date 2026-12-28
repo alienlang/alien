@@ -59,6 +59,7 @@ L__g1,fF$0,~Q__g0,~hChu+u&u__gw,U65535~Q__g1,~hChu+uRu__gw,U16
 S%bu~Ff__g0,f__g1,]" w-e dst-u32))
 
   ;; Applies erf GELU + fp16 round + pos-add to both lanes of (wx-e, wp-e) and stores packed f16x2 into dst-u32.
+  ;; Converts a u16 IEEE FP16 value to f32.
   (def- wh-gelu-add-pack-word ((dst-u32 str) (wx-e any) (wp-e any)) -> any
     (gt/g3 "Q[
 L__gwx,u%a
@@ -178,6 +179,7 @@ Lim,fDfg%a
 Tgf+w+wpower,+wLwidx,U2affre,fre,+f.fim,fim,]" (ptr-off (v-u64 "dft") (gt/g "+w+wr402,W201") 4)))
 
   ;; 3. Whisper log10 + per-clip max-8 clamp + (x+4)/4 + transpose [B, T, M] -> [B, M, T] (FP16 or F32).
+  ;; Inlines log10f(x) as logf (error below 1 ULP, subnormals handled) times 1/ln(10); up to about 2 ULP off.
   (def- k-wh-log-mel-norm () -> any
     (gt/g2 "Nwhisper_log_mel_norm,[kmel_lin,kmel_out,jB,ujn_mels,ujn_frames,ujout_f16,u]256_[Ysmax,4,32][
 Lb,uxx
@@ -346,6 +348,7 @@ Zgu4+w+wout,+wLwi,U4[uo0,uo1,uo2,uo3,]]]"
       (wh-gelu-add-pack-word "o3" (v-u32 "x3") (v-u32 "p3"))))
 
   ;; Helper: loads element at column d-e with optional residual + rbias + xsum store into dst-f32.
+  ;; Converts an f32 value to u16 IEEE FP16.
   (def- ln-load-elem ((dst-f32 str) (d-e any)) -> any
     (gt/g2 "Q[
 L__ld_d,wCwu%a
@@ -360,6 +363,7 @@ Tgh+w+wxsr,+wLw__ld_d,U1~if__vx,]_
 S%bff__vx,]" d-e dst-f32))
 
   ;; Fast register-cached D == 1280 path for whisper_layernorm_f16 (5 scalar regs, 0 spills).
+  ;; Computes IEEE-accurate 1 / sqrt(x) via div.rn.f32(1.0, sqrt.rn.f32(x)).
   (def- ln-fast-1280 () -> (list any)
     (gt/gn "[
 Lv0,fF$0,
@@ -568,6 +572,7 @@ B0]"
                 (fx+ q0 3))))))))
 
   ;; Computes Q*K^T MMA and online softmax rescale + P packing for one Bc=32 tile.
+  ;; Emits ex2.approx.ftz.f32(x).
   (def- fa-tile-qk-softmax () -> (list any)
     (gt/gn "[*a
 Lsk_st,u+u+zsK,+u.ust,U4608

@@ -238,6 +238,8 @@ Swnt,i+iMiwnt0,iwnt1,]" widx-e))
                 (cg2-tmem-st-x32 addr 'f32 ob-ra))))))))
 
   ;; Emits compact non-unrolled scalar O recovery when masked non-finite V contaminates a row.
+  ;; Fast FTZ base-2 exponential ex2.approx.ftz.f32.
+  ;; Zero-safe multiply: returns +0.0f when p == +-0.0f even if x is +-Inf/NaN, preserving NaN p.
   (def- cg2-epilogue-recovery ((fp8p bool) (bshdp bool) (qi-e any) (wb-e any) (wkh-e any)
                                (m-e any) (qoff-e any) (dst-e any) (invl-e any)) -> (list any)
     (let* ((esz (if fp8p 1 2))
@@ -287,6 +289,8 @@ S__rdot,faf%a%bf__rdot,]" (ld-f (gt/g1 "Pw__rqr,%a" coff)) (ld-f (gt/g1 "Pw__rkr
           invl-e))))
 
   ;; Emits the shared CG2 O (BF16 v4.u32) + non-finite V recovery + LSE + optional norm epilogue.
+  ;; Fast natural logarithm lg2.approx.ftz.f32(x) * ln(2).
+  ;; IEEE-rounded reciprocal rcp.rn.f32.
   (def- cg2-epilogue-o-lse ((fp8p bool) (bshdp bool) (tmem-o any) (nt-e any) (qi-e any)
                            (wb-e any) (wh-e any) (wkh-e any) (m-e any) (l-e any) (ob-ra str)) -> (list any)
     (let* ((sc-v (cg/c-var 'f32 (if fp8p "qk_scale" "scale")))

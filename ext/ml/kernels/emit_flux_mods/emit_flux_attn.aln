@@ -72,6 +72,7 @@ O6kkff%b[ukb2,ukb3,][gfs,%ggfs,%hgfs,%igfs,%j][ss,%gss,%hss,%iss,%j]]"
                   (fx+ s01 3)))))))))
 
   ;; Emits online softmax + rescale + P-pack for one M-tile (m in 0..1) of bm128 (s[0..31] -> pa[0..15]).
+  ;; Emits fast FTZ ex2.approx.ftz.f32.
   (def- bm128-softmax-m ((m i64)) -> (list any)
     (let ((sb 0) (ab (fx* m 64)) (mr (fx* m 2)) (pb 0))
       (u/flat-stmts
@@ -185,6 +186,7 @@ O6kkff%c[ukb2,ukb3,][gfacc,%hgfacc,%igfacc,%jgfacc,%k][sacc,%hsacc,%isacc,%jsacc
                       (fx+ a01 3)))))))))))
 
   ;; Emits output epilogue for bm128 (2 M-tiles x 2 rows x 16 N-tiles).
+  ;; Emits fast FTZ rcp.approx.ftz.f32.
   (def- bm128-epilogue () -> (list any)
     (u/unroll-range 0 2
       (lambda (m)

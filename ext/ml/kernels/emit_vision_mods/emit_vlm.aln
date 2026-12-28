@@ -466,6 +466,7 @@ Lst_gp,wXwbst_ok,%fwst_src,
                        (gt/g1 "+w+mwuust_r,%aCwu+uLust_c8,U3" ld-e) 2))))))
 
   ;; Emits softmax scale, mask (with-causal controls BM=64 vs BM=128), warp-4 max, and acc rescale.
+  ;; Emits fast FTZ ex2.approx.ftz.f32.
   (def- d80-softmax-rescale ((with-causal bool)) -> (list any)
     (flat-stmts
       (gt/gn "[[
@@ -582,6 +583,8 @@ O6kkff%b[ukb2,ukb3,][gfacc,%ggfacc,%hgfacc,%igfacc,%j][sacc,%gsacc,%hsacc,%isacc
                         (fx+ a01 3))))))))))))
 
   ;; Emits D=80 / D=72 output epilogue + optional lse/norm writes for both D=80 kernels.
+  ;; Emits fast FTZ rcp.approx.ftz.f32.
+  ;; Emits fast FTZ logf(x) = lg2.approx.ftz.f32(x) * ln(2).
   (def- d80-epilogue ((tok72-e any) (obase-e any) (old-e any)) -> (list any)
     (flat-stmts
       (gt/g4 "[[

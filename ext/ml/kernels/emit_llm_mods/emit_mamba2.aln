@@ -18,10 +18,13 @@ L__m2_ry,fM$Jf__m2_rx,
 S%bf+f.f__m2_ry,+f-F$1.5,+f.+f.F$0.5,f__m2_rx,+f.f__m2_ry,f__m2_ry,]" x-e dst-var))
 
   ;; Computes branchless clamped silu(x) = (x < -80 ? 0 : x * rcp(1 + exp(-x))).
+  ;; Computes fast FTZ expf(x) = ex2.approx.ftz.f32(x * log2(e)).
+  ;; Computes fast FTZ rcp.approx.ftz.f32(x).
   (def- m2-siluf-expr ((x-e any)) -> any
     (gt/g1 "Xf={f%aF$-80,F$0,+f.%aM2+f+F$1,~g!fn%a" x-e))
 
   ;; Computes clamped softplus(x) into dst-var matching m2_kernels.cu softplus_f.
+  ;; Computes fast FTZ logf(x) = lg2.approx.ftz.f32(x) * ln(2).
   (def- m2-softplusf-stmts ((dst-var str) (x-e any)) -> (list any)
     (gt/g2 "Q[
 L__m2_spx,f%a

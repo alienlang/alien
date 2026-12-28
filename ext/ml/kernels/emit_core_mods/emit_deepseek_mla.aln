@@ -89,6 +89,7 @@ S%dfaffqe,n%ef%d
 S%dfaffqo,o%ef%d]" (list wvar (fx* 4 j) (fx+ 16 (fx* 4 j)) acc-var xv)))))))
 
   ;; Kernel 1: ds_mla_prep (RMSNorm q_a + RMSNorm c_kv + YaRN interleaved RoPE k_pe -> cache, 256 threads).
+  ;; Computes 1 / sqrt(sumsq / n + eps) using IEEE sqrt.rn and div.rn.
   (def- k-ds-mla-prep () -> cg/CabiKernel
     (gt/gn "Nds_mla_prep,[kqkva,kqnw,kkvnw,kcos_t,ksin_t,kpos,kslots,kqa_out,kcache,jrq,ujP,ujnslots,ujeps,f]256_[Yred,4,64][
 Lredb,uzred,
@@ -187,6 +188,7 @@ T@f+u+uqsb,+uLuidx,U2+f.fqv,fscale_log2,]"
                  (gt/g "+w++w.+w+mwuut,uH,Cwu+u+uh0,uqh,W192Cwu+u+U128+uLuqj,U1") 2)))
 
   ;; Emits the QK dot-product + transpose-reduce16 phase for 16 heads x 2 keys per warp.
+  ;; Returns IEEE negative infinity f32 (-inf = 0xff800000).
   (def- mla-qk-phase () -> (list any)
     (gt/gn "[
 Lk0i,u+uLuwarp,U1
@@ -234,6 +236,7 @@ ra1,f%baffqy,fk11,gfa1,%b]" (fx* h 2304) h)))
         (smem-off (v-u32 "psb") (gt/g "+u+uh16,uk1i,") 4))))
 
   ;; Emits the online-softmax update and PV accumulation for one 16-key sub-tile in ds_mla_attn.
+  ;; Computes ex2.approx.ftz.f32(a).
   (def- mla-softmax-pv-phase () -> (list any)
     (gt/g3 "[
 Lsh,u+uRutid,U4

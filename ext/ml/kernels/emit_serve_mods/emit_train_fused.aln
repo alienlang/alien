@@ -14,6 +14,7 @@
     (gt/g1 "MQaf%acfuU849703008+f.%acfuU1069066811" z))
 
   ;; Safe expf(x - m) handling m == -inf -> 0.0f and non-finite m -> qNaN.
+  ;; Quiet NaN f32 bit pattern (0x7fc00000).
   (def- tf-exp-diff ((x any) (m any)) -> any
     (let ((ev (gt/g2 "MQaf+f-%a%bcfuU849703008+f.+f-%a%bcfuU1069066811" x m)))
       (gt/g2 "Xf==f%acfuU4286578688F$0,Xf~y%a%bcfuU2143289344" m ev)))
@@ -35,6 +36,7 @@ S%bfeDhgP%c+wL%dU1][
 S%bfDfgP%c+wL%dU2]" is-bf16 dst-var logits-e iu)))
 
   ;; Merges (ma, sa) and (mb, sb) with exact NaN/Inf/-Inf identity rules into mo-var, so-var.
+  ;; Predicate true iff f32 expression x is NaN.
   (def- tf-merge-stmts ((mo-var str) (so-var str) (ma-e any) (sa-e any) (mb-e any) (sb-e any)) -> (list any)
     (gt/gn "Q[
 L__mg_ma,f%a

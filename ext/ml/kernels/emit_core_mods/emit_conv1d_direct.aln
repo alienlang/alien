@@ -69,6 +69,8 @@ Lmg_e,fF$0,]"))
 
   ;; Stack-free FP32 sine (3-constant Cody-Waite reduction by pi/2 + Cephes minimax).
   ;; Stores sin(x-e) into existing f32 variable dst using pre-declared ms_* scratch regs.
+  ;; Single-precision IEEE addition.
+  ;; Single-precision IEEE subtraction.
   (def- sin-f-stmts ((dst str) (x-e any)) -> (list any)
     (gt/g2 "[
 Sms_r,f%a
@@ -412,6 +414,7 @@ Zgf2wop,[+f.fa0,fil,+f.fa1,fil,]]"
     (fx+ (fx* (fx+ (fx* i ni) j) 4) e))
 
   ;; Emits B fragment loads for one 16-column sub-step (kp in 0..BK/16-1).
+  ;; Computes exact FP32 residual x - hi as u32 bits for 3xTF32 error compensation.
   (def- mma-load-b-stmts ((ni i64) (bk i64) (x3 bool) (bbase any) (bx any)
                           (bq0 any) (bq1 any) (tg-h any) (kp-e any)) -> (list any)
     (flatmap
@@ -442,6 +445,7 @@ rbl,u%bcuf+f-fmv1,cfugubh,%b]" b0 b1)
       (range-list 0 ni)))
 
   ;; Emits A fragment loads for row tile i across kk in {0, 1}.
+  ;; Rounds f32 to 19-bit TF32 encoding in u32: (bits + 0x1000) & ~0x1fff.
   (def- mma-load-a-stmts ((bk i64) (x3 bool) (abase any) (ax any) (tg-h any)
                           (kp-e any) (i i64)) -> (list any)
     (flatmap

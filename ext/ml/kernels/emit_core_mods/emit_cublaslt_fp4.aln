@@ -95,6 +95,7 @@ S%cu+uou%c%d]"
               (if (fx= sh 0) (c/vu "__e2_by") (gt/g1 "+uLu__e2_by,U%a" sh))))))))
 
   ;; Quantizes 16 f32s in reg-array ra[0..15] with s2v-e into u32 vars pk0-v, pk1-v, sf-v.
+  ;; F32 CUDA fmaxf (non-NaN-propagating max.f32).
   (def- quant16-f32-stmts ((ra str) (s2v-e any) (pk0-v str) (pk1-v str) (sf-v str)) -> (list any)
     (c/flat-concat
       (gt/gn "[[

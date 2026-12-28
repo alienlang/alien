@@ -17,6 +17,7 @@ L%awAwCwuxxCwuxWCwuxt
 L%bw+w.CwuxVCwuxW]" idx-nm step-nm))
 
   ;; Emits online-softmax weight bindings (m, den, sa, sb) from (la, lb).
+  ;; Builds an exact IEEE-754 f32 constant from its unsigned 32-bit bit pattern.
   (def- softmax-weight-stmts ((la any) (lb any)) -> (list any)
     (gt/g2 "[
 Lsm_m,f+fM%a%b

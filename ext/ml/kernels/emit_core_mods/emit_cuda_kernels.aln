@@ -228,6 +228,7 @@ Lvi,w+wRwinner,U2%e]"
           row-loop))))
 
   ;; Emits the per-row v4 or scalar accumulation loop for alien_vec_reduce_row_f32.
+  ;; Reduces 4 f32 lanes in reg-array ra[0..3] with binary op ('add or 'max-nan).
   (def- reduce-row-accum ((v4p bool) (op sym)) -> (list any)
     (if v4p
       (gt/g1 "[
