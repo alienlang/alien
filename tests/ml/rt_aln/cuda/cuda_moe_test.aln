@@ -1,0 +1,1850 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda
+;;; tests/ml/rt_aln/cuda/cuda_moe_test.aln -- Mock-driver tests for the Pure-Alien
+;;; CUDA MoE, expert-parallel training and 2:4 sparse runtime.
+;;;
+;;; The mock implements the whole context contract in Alien: a tensor
+;;; table, module state, scratch, kernel launches recorded by entry name
+;;; and geometry, matrix products, collectives, queued device readbacks and
+;;; a stored checkpoint. Each case gets a fresh session, so counters and
+;;; caches can't leak between checks. Mutable mock state lives in a small
+;;; file per session, because Alien values are immutable and a test double
+;;; isn't worth an actor. The files sit in a temporary directory of the run,
+;;; so two runs never meet. The mock implements the trait MoeDriver, and every
+;;; kernel it resolves or launches is checked against the PTX that the
+;;; Pure-Alien emitter of that module really produces.
+;;;
+;;; The mock is strict. It stops the test on an operation that it does not
+;;; know, on handle 0, on a function, tensor or scratch buffer that is not
+;;; live, on a fill or copy that leaves its buffer, on a block that is not
+;;; one-dimensional, on a poisoned join while the flag of an earlier collective
+;;; is still set, and on any driver call after the session was poisoned.
+;;; Handles start at 2^60 and addresses at 2^62, so no path may assume that
+;;; one fits a 61-bit fixnum.
+;;;
+;;; What this proves is the host behavior: verb routing, argument and shape
+;;; validation, kernel choice, grids, parameter lists, payloads and error
+;;; text. Numerical parity needs a live GPU and stays with the device
+;;; suites.
+
+(import cuda_moe :as m)
+(import cuda_moe_ctx :as c)
+(import sh :as sh)
+
+;; ---- kernel signatures of the real PTX ----
+;;
+;; A launch passes untyped pointers to its parameters, so a wrong count, order or width is no error of the driver but a wrong
+;; result on the device. So every launch is compared with the signature of the entry that the Pure-Alien emitter really
+;; produces. The emitters run in a child alien-run, because a test does not name their library directory.
+;;
+;; A signature has one letter for each parameter: p for a 64-bit unsigned word or pointer, l for a 64-bit signed one, u and i
+;; for the 32-bit ones, f for f32, d for f64, and o for a byte array that is passed by value.
+
+;; Child program: prints one line "key entry letters" for each entry of each module in mods, a list of (key emitter call).
+(def- sig-program ((mods list)) -> str
+  (string-join
+    (append (import-lines mods 0)
+            (list "(import str :as s)" "(def- kind ((ty str)) -> str"
+                  "  (cond ((equal ty \".u64\") \"p\") ((equal ty \".b64\") \"p\") ((equal ty \".s64\") \"l\")"
+                  "        ((equal ty \".u32\") \"u\") ((equal ty \".b32\") \"u\") ((equal ty \".s32\") \"i\")"
+                  "        ((equal ty \".f32\") \"f\") ((equal ty \".f64\") \"d\") ((equal ty \".align\") \"o\") (t \"?\")))"
+                  "(def- kinds ((x str) (i i64) (e i64) (acc str)) -> str" "  (let ((j (string-find x \".param \" i)))"
+                  "    (if (or (fx< j 0) (fx>= j e)) acc"
+                  "      (kinds x (fx+ j 7) e (cat acc (kind (sub x (fx+ j 7) (string-find x \" \" (fx+ j 7)))))))))"
+                  "(def- show ((m str) (x str) (i i64)) -> bool !io" "  (let ((j (string-find x \".entry \" i)))"
+                  "    (if (fx< j 0) t" "      (let* ((a (string-find x \"(\" j)) (e (string-find x \")\" a)))"
+                  "        (progn (print (cat m \" \" (s/trim (sub x (fx+ j 7) a)) \" \" (kinds x a e \"\"))) (show m x e))))))"
+                  "(def xa-cli-main () !io (progn")
+            (show-lines mods 0) (list "0))"))
+    "\n"))
+
+;; One import line for each module, under the alias e0, e1 and so on.
+(def- import-lines ((mods list) (i i64)) -> list
+  (if (null mods)
+    nil
+    (cons (cat "(import " (nth 1 (car mods)) " :as e" (str i) ")") (import-lines (cdr mods) (fx+ i 1)))))
+
+;; One show call for each module.
+(def- show-lines ((mods list) (i i64)) -> list
+  (if (null mods)
+    nil
+    (cons (cat "(show \"" (nth 0 (car mods)) "\" (e" (str i) "/" (nth 2 (car mods)) ") 0)")
+          (show-lines (cdr mods) (fx+ i 1)))))
+
+;; Emits the modules and returns a map from "key/entry" to signature letters. Each of mods is (key emitter call), where call
+;; is the exported function with its arguments, if it has any.
+(def- load-ptx-sigs ((mods list)) -> map (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir ""
+    (lambda ((d str)) -> any
+      (let* ((f (sh/path-join d "sigs.aln")) (_w (write-file f (sig-program mods)))
+             (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" f) "")))
+        (if (fx= (at r 0) 0) (sig-lines (at r 1) 0 (map)) (error (cat "PTX child failed: " (at r 2))))))))
+
+;; Adds the lines of s from byte i on.
+(def- sig-lines ((s str) (i i64) (m map)) -> map
+  (let ((e (string-find s "\n" i)))
+    (if (fx< e 0)
+      m
+      (let* ((a (string-find s " " i)) (b (string-find s " " (fx+ a 1))))
+        (sig-lines s (fx+ e 1)
+                   (if (or (fx< a 0) (fx< b 0) (fx> b e))
+                     m
+                     (put m (cat (sub s i a) "/" (sub s (fx+ a 1) b)) (sub s (fx+ b 1) e))))))))
+
+;; Signature of an entry, or nil when the module has no such entry.
+(def- sig-of ((sigs map) (key str) (entry str)) -> any (get sigs (cat key "/" entry)))
+
+;; Letters that argument tag c may bind to.
+(def- tag-letter ((c any)) -> str
+  (case c ((ptr u64 scratch) "p") (i64 "l") (u32 "u") (i32 "i") (f32 "f") (f64 "d") (spans "o") (else "?")))
+
+;; True when the value of one argument fits the width that its tag declares.
+(def- value-fits ((c any) (v any)) -> bool
+  (case c
+    ((ptr u64) (and (integerp v) (>= v 0) (<= v 18446744073709551615)))
+    (i64 (and (integerp v) (>= v -9223372036854775808) (<= v 9223372036854775807)))
+    (u32 (and (integerp v) (>= v 0) (<= v 4294967295)))
+    (i32 (and (integerp v) (>= v -2147483648) (<= v 2147483647)))
+    ((f32 f64) (f64p v))
+    (else t)))
+
+;; Compares the argument list of a launch, (tag value) pairs in order, with an entry. Returns nil when the count, the types
+;; and the value ranges all match, else a message.
+(def- launch-abi-error ((sigs map) (key str) (entry str) (args list)) -> any
+  (let ((want (sig-of sigs key entry)))
+    (if (null want) (cat "no PTX entry " key "/" entry) (args-error (cat key "/" entry) (str want) args 0))))
+
+;; Checks the arguments from parameter i on.
+(def- args-error ((name str) (want str) (args list) (i i64)) -> any
+  (cond
+    ((null args)
+     (if (fx= i (len want)) nil (cat name " takes " (str (len want)) " parameters, got " (str i))))
+    ((fx>= i (len want)) (cat name " takes " (str (len want)) " parameters, got more"))
+    ((not (equal (tag-letter (car (car args))) (sub want i (fx+ i 1))))
+     (cat name " parameter " (str i) " is " (sub want i (fx+ i 1)) " in " want ", got " (format-sexp (car args))))
+    ((not (value-fits (car (car args)) (nth 1 (car args))))
+     (cat name " parameter " (str i) " is out of range: " (format-sexp (car args))))
+    (t (args-error name want (cdr args) (fx+ i 1)))))
+
+;; ---- mock runtime ----
+
+;; Reads a mock database, or an empty one.
+(def- db-read (path) -> any (!io !fs !fs-ro !dyn)
+  (let ((s (read-file path)))
+    (if (= (len s) 0) nil (at (parse-lisp s) 0))))
+
+;; Writes the whole mock database back.
+(def- db-write! (path db) -> any (!io !fs !fs-ro !dyn) (write-file path (format-sexp db)))
+
+;; One field of the database.
+(def- db-get (path key default) -> any (!io !fs !fs-ro !dyn)
+  (let ((hit (assoc key (db-read path))))
+    (if hit (cdr hit) default)))
+
+;; Replaces one field of the database.
+(def- db-put! (path key value) -> any (!io !fs !fs-ro !dyn)
+  (db-write! path
+             (cons (cons key value)
+                   (fold (lambda (a kv)
+                           (if (eq (car kv) key) a (append a (list kv))))
+                         nil (db-read path)))))
+
+;; Left fold, since the test shouldn't depend on library internals.
+(def- fold (f acc xs) -> any (!io !fs !fs-ro !dyn)
+  (if (null xs) acc (fold f (funcall f acc (car xs)) (cdr xs))))
+
+;; Appends to a recorded list in the database.
+(def- db-log! (path key item) -> any (!io !fs !fs-ro !dyn)
+  (db-put! path key (append (db-get path key nil) (list item))))
+
+;; Allocates a tensor in the mock table with a fresh aligned, disjoint
+;; address, returning its slot.
+(def- mock-alloc! (path dt numel) -> any (!io !fs !fs-ro !dyn)
+  (let* ((h (+ (db-get path 'next-handle 1152921504606846976) 1))
+         (ptr (db-get path 'next-ptr 4611686018428436480))
+         (nbytes (* numel (c/dtype-size dt)))
+         (slot (c/make-slot h dt numel nbytes (list numel) t 0 ptr nil)))
+    (db-put! path 'next-handle h)
+    (db-put! path 'next-ptr (+ ptr (c/round-up (if (> nbytes 0) nbytes 256) 256) 256))
+    (db-log! path 'slots slot)
+    slot))
+
+;; Adds an input tensor and returns its handle as a wire argument.
+(def- add! (path dt numel) -> any (!io !fs !fs-ro !dyn) (str (c/slot-handle (mock-alloc! path dt numel))))
+
+;; Finds a live slot by handle.
+(def- find-slot (path h) -> any (!io !fs !fs-ro !dyn)
+  (fold (lambda (a s) (if (= (c/slot-handle s) h) s a))
+        nil (db-get path 'slots nil)))
+
+;; Queues one device readback, consumed in order.
+(def- queue-read! (path values) -> any (!io !fs !fs-ro !dyn) (db-log! path 'reads values))
+
+;; The recorded launches, each (name gx gy gz bx smem specs).
+(def- launches (path) -> any (!io !fs !fs-ro !dyn) (db-get path 'launches nil))
+
+;; Launch names in order.
+(def- launch-names (path) -> any (!io !fs !fs-ro !dyn)
+  (c/map-list (lambda (l) (at l 0)) (launches path)))
+
+;; The runtime of one case: the path of its database and the operations that
+;; its driver doesn't have. All state is in the database, so the value itself
+;; never changes.
+(struct MockRt (path str) (lacks list))
+
+;; Builds a fresh mock runtime at a path, with per-case config overrides in
+;; the database (device flags, groups, checkpoint shape, environment).
+(def- mock (path config) -> MockRt (!io !fs !fs-ro !dyn)
+  (mock-without path config '(cu-a2a-elapsed-ms dist-abort-comm! cublaslt-gemm!)))
+
+;; The same without some operations, so the paths for a smaller runtime run too.
+(def- mock-without (path config (lacks list)) -> MockRt (!io !fs !fs-ro !dyn)
+  (progn
+    (db-write! path (list (cons 'config config) (cons 'sigs (db-get (cat (dir-of path (- (len path) 1)) "/sigs") 'sigs nil))))
+    (make-mockrt path lacks)))
+
+;; The runtime operations. Each clause records what it was asked to do.
+(impl (c/MoeDriver MockRt (!io !fs !fs-ro !dyn))
+  (def moe-op ((x MockRt) (op sym) (args any)) -> any (!io !fs !fs-ro !dyn)
+    (mock-op (mockrt-path x) op args))
+  (def moe-has ((x MockRt) (op sym)) -> bool (null (member op (mockrt-lacks x)))))
+
+;; Session flags, module state, tensors and scratch; the rest are driver calls.
+(def- mock-op (path op args) -> any (!io !fs !fs-ro !dyn)
+  (progn
+    (if (driver-op-p op)
+      (must (cat "driver call on a poisoned session: " (str op)) (not (db-get path 'poisoned nil)))
+      nil)
+    (let ((f (if (or (driver-op-p op) (member op '(dist-preflight! dist-clear-preflight!))) (next-fault! path op) nil)))
+      (cond ((null f) (mock-run path op args))
+            (t (if (equal (at f 0) "ERR_SESSION_POISONED") (db-put! path 'poisoned t) nil)
+               (c/err-result (at f 0) (at f 1)))))))
+
+;; Plans the outcome of the next calls of an operation, in order: nil lets a
+;; call through and (code message) makes it fail. The code of a poisoned
+;; session poisons the mock as well.
+(def- plan-faults! (path op outcomes) -> any (!io !fs !fs-ro !dyn)
+  (db-put! path 'faults (cons (cons op outcomes) (without op (db-get path 'faults nil)))))
+
+;; Takes the planned outcome of one call, or nil when nothing is planned.
+(def- next-fault! (path op) -> any (!io !fs !fs-ro !dyn)
+  (let* ((all (db-get path 'faults nil)) (plan (db-field all op)))
+    (if (null plan)
+      nil
+      (progn (db-put! path 'faults (cons (cons op (cdr plan)) (without op all))) (car plan)))))
+
+;; Tells whether every planned outcome was used, so a test can't pass because
+;; its fault never fired.
+(def- faults-used-p (path) -> any (!io !fs !fs-ro !dyn)
+  (c/all-p (lambda (kv) (null (cdr kv))) (db-get path 'faults nil)))
+
+;; Operations that reach the driver.
+(def- driver-op-p (op) -> any
+  (or (c/prefix-p (str op) "cu") (c/prefix-p (str op) "nccl-all") (c/prefix-p (str op) "st-upload")
+      (member op '(rt-tensor-alloc! rt-tensor-free! rt-ws-acquire! rt-ws-release! ptx-get-fn! ptx-set-fn-attr! launch-ptx!
+                   capture-slots!))))
+
+;; Stops the test with a message unless ok holds.
+(def- must (msg ok) -> any (if ok t (error (cat "cuda_moe_test: " msg))))
+
+;; Stops the test unless [a, a + n) lies inside one live tensor or scratch
+;; buffer.
+(def- owned! (path what a n) -> any (!io !fs !fs-ro !dyn)
+  (let ((in (lambda (lo size) (and (>= a lo) (<= (+ a n) (+ lo size))))))
+    (must (cat what " leaves its buffer: " (str a) " + " (str n))
+          (and (> a 0) (>= n 0)
+               (or (c/any-p (lambda (s) (in (c/slot-dev-ptr s) (c/slot-nbytes s))) (db-get path 'slots nil))
+                   (c/any-p (lambda (w) (in (at w 0) (at w 1))) (db-get path 'ws-live nil)))))))
+
+;; Stops the test unless the operands of a matrix product are live and the
+;; output is none of the inputs.
+(def- gemm! (path s) -> any (!io !fs !fs-ro !dyn)
+  (progn
+    (c/map-list (lambda (k) (owned! path (cat "GEMM operand " (str k)) (c/spec-get s k) 1)) '(a b c))
+    (must "GEMM spec names a key twice" (no-repeat-p (c/map-list (lambda (kv) (car kv)) s)))
+    (must "GEMM shape" (c/all-p (lambda (k) (> (c/spec-get s k) 0)) '(m n k)))
+    (db-log! path 'shown
+             (list "gemm"
+                   (cat (show-args path (c/map-list (lambda (k) (list 'ptr (c/spec-get s k))) '(a b c))) " "
+                        (format-sexp (c/map-list (lambda (k) (c/spec-get s k)) '(m n k trans-a trans-b alpha beta))))))
+    (must "GEMM output is an input" (and (not (= (c/spec-get s 'c) (c/spec-get s 'a))) (not (= (c/spec-get s 'c) (c/spec-get s 'b)))))))
+
+;; True when no element occurs twice.
+(def- no-repeat-p (xs) -> any (or (null xs) (and (not (member (car xs) (cdr xs))) (no-repeat-p (cdr xs)))))
+
+;; Runs one operation that passed the checks above.
+(def- mock-run (path op args) -> any (!io !fs !fs-ro !dyn)
+  (case op
+    (rt-is-cuda (cfg path 'cuda t))
+    (rt-cuda-loaded (cfg path 'cuda t))
+    (rt-capturing (cfg path 'capturing nil))
+    (rt-capture-aborted (cfg path 'aborted nil))
+    (rt-is-mock nil)
+    (rt-poisoned? (db-get path 'poisoned nil))
+    (rt-poison! (db-put! path 'poisoned t))
+    (rt-stream (cfg path 'stream 7))
+    (rt-active-stream-id (cfg path 'stream-id 0))
+    (rt-sm-arch (cfg path 'arch "sm_90"))
+    (rt-device-props (cfg path 'props (list 9 0 132 233472)))
+    (rt-cublas-loaded t)
+    (rt-cublas-batched (cfg path 'batched t))
+    (rt-deterministic (cfg path 'det nil))
+    (dist-preflight-entered (db-get path 'preflight nil))
+    (dist-clear-preflight! (progn (db-put! path 'preflight nil) (c/ok-result nil)))
+    (state-get
+     (let ((hit (assoc (at args 0) (db-get path 'state nil))))
+       (if hit (cdr hit) (at args 1))))
+    (state-put!
+     (db-put! path 'state
+              (cons (cons (at args 0) (at args 1))
+                    (without (at args 0) (db-get path 'state nil)))))
+    (env-get
+     (let ((hit (assoc (sym (at args 0)) (cfg path 'env nil))))
+       (if hit (cdr hit) nil)))
+    (rt-tensor-get (progn (must "lookup of handle 0" (> (at args 0) 0)) (find-slot path (at args 0))))
+    (rt-tensor-alloc!
+      (cond
+        ((cfg path 'null-tensor nil)
+         (c/ok-result (c/make-slot (cfg path 'null-tensor nil) (at args 0) (at args 1) 0 nil t 0 0 nil)))
+        ((cfg path 'oom nil) (c/err-result "ERR_OOM" "mock out of memory"))
+        (t (c/ok-result (mock-alloc! path (at args 0) (at args 1))))))
+    (rt-tensor-free!
+     (progn (must "freed tensor is live" (find-slot path (at args 0)))
+            (db-put! path 'slots
+                     (drop-slot (at args 0) (db-get path 'slots nil)))
+            t))
+    (rt-ws-acquire!
+     (let ((ptr (db-get path 'next-ptr 4611686018428436480)) (bytes (at args 1)))
+       (must "scratch size" (> bytes 0))
+       (db-log! path 'ws-live (list ptr bytes))
+       (db-put! path 'next-ptr
+                (+ ptr (c/round-up (if (> bytes 0) bytes 256) 256) 256))
+       (db-log! path 'ws (list (at args 0) bytes ptr))
+       (c/ok-result ptr)))
+    (rt-ws-release!
+     (let ((live (db-get path 'ws-live nil)) (it (list (at args 1) (at args 2))))
+       (must "released scratch is live" (member it live))
+       (db-put! path 'ws-live (fold (lambda (a x) (if (equal x it) a (append a (list x)))) nil live))
+       (db-log! path 'ws-freed (at args 1))
+       t))
+    (else (mock-driver path op args))))
+
+;; Entries of an association list without one key.
+(def- without (key kvs) -> any
+  (cond ((null kvs) nil)
+        ((eq (car (car kvs)) key) (without key (cdr kvs)))
+        (t (cons (car kvs) (without key (cdr kvs))))))
+
+;; Slots without the one behind a handle.
+(def- drop-slot (h slots) -> any
+  (cond ((null slots) nil)
+        ((= (c/slot-handle (car slots)) h) (drop-slot h (cdr slots)))
+        (t (cons (car slots) (drop-slot h (cdr slots))))))
+
+;; Records one value and succeeds.
+(def- log-ok! (path key item) -> any (!io !fs !fs-ro !dyn)
+  (progn (db-log! path key item) (c/ok-result nil)))
+
+;; Resolves a kernel. The entry must exist in the PTX of its module.
+(def- mock-fn! (path key name) -> any (!io !fs !fs-ro !dyn)
+  (let* ((fns (db-get path 'fns nil)) (id (if (equal (cfg path 'null-fn nil) name) 0 (+ 4611686018427387904 (len fns)))))
+    (if (assoc (cat (str key) "/" name) (db-get path 'sigs nil))
+      nil
+      (error (cat "cuda_moe_test: no PTX entry " (str key) "/" name)))
+    (db-log! path 'fns (list id key name))
+    (if (member key (cfg path 'absent nil))
+      (c/err-result "ERR_CUDA" (cat "mock has no module " (str key)))
+      (c/ok-result id))))
+
+;; Records a launch after comparing its arguments with the real entry.
+(def- mock-launch! (path args) -> any (!io !fs !fs-ro !dyn)
+  (let* ((_a (must "launch arguments" (and (= (len args) 10) (= (at args 8) (cfg path 'stream 7)))))
+         (row (find-fn (at args 0) (db-get path 'fns nil)))
+         (key (str (at row 1))) (name (at row 2))
+         (sig (assoc (cat key "/" name) (db-get path 'sigs nil)))
+         (bad (launch-abi-error (map (car sig) (cdr sig)) key name (at args 9))))
+    (if bad (error (cat "cuda_moe_test: " bad)) nil)
+    (c/map-list (lambda (q)
+                  (if (and (eq (car q) 'ptr) (not (= (at q 1) 0))) (owned! path (cat "argument of " name) (at q 1) 1) nil))
+                (at args 9))
+    (must (cat "grid of " name)
+          (and (c/in-range-p (at args 1) 1 2147483647) (c/in-range-p (at args 2) 1 65535) (c/in-range-p (at args 3) 1 65535)))
+    (must (cat "block of " name) (and (c/in-range-p (at args 4) 1 1024) (equal (at args 5) 1) (equal (at args 6) 1)))
+    (db-log! path 'shown (list name (show-args path (at args 9))))
+    (db-log! path 'launches
+             (list name (at args 1) (at args 2) (at args 3) (at args 4)
+                   (at args 7) (at args 9)))
+    (if (cfg path 'launch-fails nil)
+      (c/err-result "ERR_CUDA" "mock launch failure")
+      (c/ok-result nil))))
+
+;; The arguments of a launch as text, in order. A pointer reads t<n> for the
+;; n-th tensor of the case or w<n> for its n-th scratch buffer, then +<bytes>
+;; when it points inside one; 0 is a null pointer. So the text names which
+;; operand each parameter got.
+(def- show-args (path specs) -> any (!io !fs !fs-ro !dyn)
+  (let ((slots (db-get path 'slots nil)) (ws (db-get path 'ws nil)))
+    (c/join-strs
+      (c/map-list
+        (lambda (q)
+          (cond ((and (eq (car q) 'ptr) (not (= (at q 1) 0))) (show-ptr (at q 1) slots ws 0))
+                ((eq (car q) 'spans)
+                 (c/join-strs
+                   (c/map-list
+                     (lambda (x)
+                       (cat (if (< (at x 0) 0) "zero" (show-ptr (at x 0) slots ws 0)) ">" (show-ptr (at x 1) slots ws 0) ":" (str (at x 2))))
+                     (at q 1))
+                   " "))
+                (t (format-sexp (at q 1)))))
+        specs)
+      " ")))
+
+;; One pointer: the live tensors first, then scratch buffer i and later ones.
+(def- show-ptr (v slots ws i) -> any
+  (let ((off (lambda (base) (if (= v base) "" (cat "+" (str (- v base)))))))
+    (cond ((and slots (>= v (c/slot-dev-ptr (car slots))) (< v (+ (c/slot-dev-ptr (car slots)) (c/slot-nbytes (car slots)))))
+           (cat "t" (str (- (c/slot-handle (car slots)) 1152921504606846976)) (off (c/slot-dev-ptr (car slots)))))
+          (slots (show-ptr v (cdr slots) ws i))
+          ((null ws) (error (cat "cuda_moe_test: launch with a dead address " (str v))))
+          ((and (>= v (at (car ws) 2)) (< v (+ (at (car ws) 2) (at (car ws) 1))))
+           (cat "w" (str i) (off (at (car ws) 2))))
+          (t (show-ptr v nil (cdr ws) (+ i 1))))))
+
+;; The (id module entry) row of a resolved kernel.
+(def- find-fn (id fns) -> any
+  (cond ((null fns) (error (cat "cuda_moe_test: unknown function " (str id))))
+        ((= (at (car fns) 0) id) (car fns))
+        (t (find-fn id (cdr fns)))))
+
+;; Driver, collective and checkpoint operations.
+(def- mock-driver (path op args) -> any (!io !fs !fs-ro !dyn)
+  (case op
+    (ptx-get-fn! (mock-fn! path (at args 0) (at args 1)))
+    (ptx-set-fn-attr!
+     (progn (find-fn (at args 0) (db-get path 'fns nil))
+            (must "function attribute" (and (= (len args) 3) (member (at args 1) '(8 9)) (> (at args 2) 0)))
+            (log-ok! path 'attrs args)))
+    (launch-ptx! (mock-launch! path args))
+    (cu-memset!
+     (progn (owned! path "memset" (at args 0) (at args 1)) (show-op! path "fill" (list (at args 0)) (list (at args 1)))
+            (log-ok! path 'memsets args)))
+    (cu-memcpy-d2d!
+     (progn (owned! path "copy target" (at args 0) (at args 2)) (owned! path "copy source" (at args 1) (at args 2))
+            (must "copy onto itself" (not (= (at args 0) (at args 1))))
+            (show-op! path "copy" (list (at args 0) (at args 1)) (list (at args 2)))
+            (log-ok! path 'copies args)))
+    (cu-read-i32s
+     (let* ((_o (owned! path "readback" (at args 0) (* 4 (at args 1)))) (q (db-get path 'reads nil)))
+       (if (null q)
+         (c/ok-result (c/map-list (lambda (i) 0) (c/iota (at args 1))))
+         (progn (db-put! path 'reads (cdr q)) (c/ok-result (car q))))))
+    (cu-write-i32s!
+     (progn (owned! path "upload" (at args 0) (* 4 (len (at args 1))))
+            (show-op! path "upload" (list (at args 0)) (list (len (at args 1)) (c/take-n (at args 1) 6)))
+            (log-ok! path 'uploads args)))
+    (cu-stream-sync! (progn (db-log! path 'syncs 1) (c/ok-result nil)))
+    (cu-a2a-elapsed-ms (let ((ms (db-get path 'a2a-ms 0.0))) (db-put! path 'a2a-ms 0.0) (c/ok-result ms)))
+    (capture-slots! (c/ok-result nil))
+    (capture-mark-failed! (c/ok-result nil))
+    (cublas-gemm! (progn (gemm! path (at args 0)) (log-ok! path 'gemms (at args 0))))
+    (cublas-gemm-batched!
+     (progn (c/map-list (lambda (q) (gemm! path q)) (c/spec-get (at args 0) 'ops)) (log-ok! path 'batched-gemms (at args 0))))
+    (nccl-group
+     (let ((g (cfg path 'group nil)))
+       (if g (c/ok-result g) (c/err-result "ERR_NOT_FOUND" "no such group"))))
+    (nccl-allgather! (progn (live-pair! path (at args 0)) (exchange! path 'allgather (at args 0))))
+    (nccl-alltoall! (progn (live-pair! path (at args 0)) (exchange! path 'alltoall (at args 0))))
+    (nccl-alltoallv!
+     (progn
+       (c/map-list (lambda (q)
+                     (progn (owned! path "peer send" (c/spec-get q 'send-ptr) (* 2 (c/spec-get q 'send-numel)))
+                            (owned! path "peer receive" (c/spec-get q 'recv-ptr) (* 2 (c/spec-get q 'recv-numel)))))
+                   (c/spec-get (at args 0) 'ops))
+       (log-ok! path 'collectives (list 'alltoallv (at args 0)))))
+    (nccl-allreduce! (progn (live-pair! path (at args 0)) (log-ok! path 'collectives (list 'allreduce (at args 0)))))
+    (dist-preflight! (exchange! path 'preflight (at args 0)))
+    (dist-join-poisoned!
+     (progn (must "the exchange flag is clear at a poisoned join" (not (db-get path 'preflight nil)))
+            (log-ok! path 'collectives (list 'join-poisoned (at args 0)))))
+    (dist-abort-comm! (log-ok! path 'collectives (list 'abort-comm (at args 0))))
+    (dist-begin-collective! nil)
+    (dist-end-collective! nil)
+    (dist-abort-consistent!
+     (log-ok! path 'collectives (list 'abort (at args 0))))
+    (st-file (cfg path 'file "mock-file"))
+    (st-lookup (mock-stored path (at args 1)))
+    (st-upload! (progn (owned! path "checkpoint upload" (c/spec-get (at args 0) 'dst) (c/spec-get (at args 0) 'bytes)) (log-ok! path 'st-uploads (list 'flat (at args 0)))))
+    (st-upload-strided!
+     (progn (let ((q (at args 0))) (owned! path "checkpoint upload" (c/spec-get q 'dst) (* (c/spec-get q 'rows) (c/spec-get q 'dst-row-bytes)))) (log-ok! path 'st-uploads (list 'strided (at args 0)))))
+    (st-note-loaded! (db-log! path 'loaded (at args 1)))
+    (else (error (cat "cuda_moe_test: unknown operation " (str op))))))
+
+;; Records a copy, fill or upload as text, like a launch: the pointers first,
+;; then the other values.
+(def- show-op! (path name ptrs vals) -> any (!io !fs !fs-ro !dyn)
+  (db-log! path 'shown
+           (list name (c/join-strs (list (show-args path (c/map-list (lambda (p) (list 'ptr p)) ptrs))
+                                         (c/join-strs (c/map-list (lambda (v) (format-sexp v)) vals) " "))
+                                   " "))))
+
+;; A collective that reaches its schedule exchange. It sets the exchange flag
+;; and leaves it set, as the C runtime does. A planned fault comes earlier, so
+;; it stands for a failure before the exchange, unless the case asks for one
+;; after it.
+(def- exchange! (path kind s) -> any (!io !fs !fs-ro !dyn)
+  (progn
+    (db-put! path 'preflight t)
+    (db-log! path 'collectives (list kind s))
+    (if (equal (cfg path 'fails-in-exchange -1) (c/spec-get s 'seq))
+      (c/err-result "ERR_DIST_PEER_REJECTED" "mock failure in the exchange")
+      (c/ok-result nil))))
+
+;; Stops the test unless a collective names two live, distinct tensors.
+(def- live-pair! (path s) -> any (!io !fs !fs-ro !dyn)
+  (must "collective buffers"
+        (and (find-slot path (c/spec-get s 'send)) (find-slot path (c/spec-get s 'recv))
+             (not (= (c/spec-get s 'send) (c/spec-get s 'recv))))))
+
+;; One config value with a default.
+(def- cfg (path key default) -> any (!io !fs !fs-ro !dyn)
+  (let ((hit (assoc key (db-get path 'config nil))))
+    (if hit (cdr hit) default)))
+
+;; A stored checkpoint tensor shaped by the case's (intermediate, dim).
+;; Down projections are the transpose shape of gate and up.
+(def- mock-stored (path name) -> any (!io !fs !fs-ro !dyn)
+  (let* ((dims (cfg path 'st-dims (list 128 128)))
+         (down (not (< (string-find name "down_proj" 0) 0)))
+         (rows (if down (at dims 1) (at dims 0)))
+         (cols (if down (at dims 0) (at dims 1))))
+    (if (cfg path 'st-missing nil)
+      nil
+      (list (cons 'rank 2) (cons 'shape (list rows cols))
+            (cons 'dtype (c/DT-BF16)) (cons 'float-code 1)
+            (cons 'elem-size 2) (cons 'begin 0)
+            (cons 'end (* rows cols 2)) (cons 'data-off 4096)))))
+
+;; Check bookkeeping, also in a file so cases stay imperative and readable.
+(def- check! (path name ok) -> any (!io !fs !fs-ro !dyn)
+  (let ((log (cat (dir-of path (- (len path) 1)) "/checks")))
+    (if ok
+      (db-put! log 'passed (+ (db-get log 'passed 0) 1))
+      (db-log! log 'failed name))))
+
+;; The directory of a path, scanning back from byte i.
+(def- dir-of (path i) -> any
+  (if (= (byte path i) 47) (sub path 0 i) (dir-of path (- i 1))))
+
+;; Runs a verb, converting integer arguments to wire tokens.
+(def- run ((st MockRt) (verb any) (args any)) -> any (!io !fs !fs-ro !dyn)
+  (m/cuda-moe-try-dispatch
+    st verb (c/map-list (lambda (a) (if (stringp a) a (str a))) args)))
+
+;; Asserts a successful result, returning its payload.
+(def- expect-ok! (path name r) -> any (!io !fs !fs-ro !dyn)
+  (progn (check! path name (c/ok-p r)) (if (c/ok-p r) (cdr r) "")))
+
+;; Asserts an exact error code and message.
+(def- expect-err! (path name r code msg) -> any (!io !fs !fs-ro !dyn)
+  (check! path name (and (c/err-p r) (equal (c/rterr-code (cdr r)) code)
+                    (equal (c/rterr-msg (cdr r)) msg))))
+
+;; Asserts a recorded launch by name with the expected grid.
+(def- expect-launch! (name path kernel gx gy) -> any (!io !fs !fs-ro !dyn)
+  (check! path name
+          (c/any-p (lambda (l)
+                     (and (equal (at l 0) kernel) (= (at l 1) gx)
+                          (= (at l 2) gy)))
+                   (launches path))))
+
+;; Splits a payload on spaces.
+(def- words (s) -> any (!io !fs !fs-ro !dyn) (words-go s 0 0 nil))
+
+;; The splitter, one pass.
+(def- words-go (s i start acc) -> any (!io !fs !fs-ro !dyn)
+  (cond ((>= i (len s))
+         (reverse (if (> i start) (cons (sub s start i) acc) acc)))
+        ((= (byte s i) 32)
+         (words-go s (+ i 1) (+ i 1)
+                   (if (> i start) (cons (sub s start i) acc) acc)))
+        (t (words-go s (+ i 1) start acc))))
+
+;; Sparse products: codec both ways, the split-K shape, a general tile,
+;; and the quirks (unknown verb unhandled, arity before device).
+(def- case-sp24 (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/sp24")) (st (mock path nil))
+         (w (add! path (c/DT-BF16) 32768))
+         (comp (add! path (c/DT-BF16) 16384))
+         (meta (add! path (c/DT-U32) 1024))
+         (out (add! path (c/DT-BF16) 32768)))
+    (expect-ok! path "sp24 prune" (run st "SP24_PRUNE_COMPRESS"
+                                  (list w comp meta 128 256)))
+    (expect-launch! "sp24 prune grid" path "sp24_prune_compress_bf16" 4 1)
+    (expect-ok! path "sp24 decompress" (run st "SP24_DECOMPRESS"
+                                       (list comp meta out 128 256)))
+    (let* ((x (add! path (c/DT-BF16) 65536))
+           (cw (add! path (c/DT-BF16) 65536))
+           (mm (add! path (c/DT-U32) 4096))
+           (y (add! path (c/DT-BF16) 8192)))
+      (expect-ok! path "sp24 split-k" (run st "SP24_GEMM_BF16"
+                                      (list x cw mm y 64 128 1024)))
+      (check! path "sp24 split-k launches"
+              (and (c/any-p (lambda (l)
+                              (equal (at l 0) "sp24_gemm_bf16_128x64_sk"))
+                            (launches path))
+                   (c/any-p (lambda (l)
+                              (equal (at l 0) "sp24_sk_reduce_bf16"))
+                            (launches path)))))
+    (let* ((x (add! path (c/DT-F16) 1024)) (cw (add! path (c/DT-F16) 2048))
+           (mm (add! path (c/DT-U32) 128)) (y (add! path (c/DT-F16) 1024)))
+      (expect-ok! path "sp24 general" (run st "SP24_GEMM_FP16"
+                                      (list x cw mm y 16 64 64)))
+      (expect-launch! "sp24 general grid" path "sp24_gemm_fp16_64x64_gen" 1 1))
+    (expect-err! path "sp24 arity" (run st "SP24_PRUNE_COMPRESS" (list w comp))
+                 "ERR_PARSE" "SP24 codec op expects 3 slots and N K")
+    (expect-err! path "sp24 dims" (run st "SP24_PRUNE_COMPRESS"
+                                  (list w comp meta 128 48))
+                 "ERR_INVALID_ARG" "SP24 invalid dims or size overflow")
+    (expect-err! path "sp24 dtype" (run st "SP24_GEMM_FP16"
+                                   (list w comp meta out 16 64 64))
+                 "ERR_INVALID_ARG" "SP24 dtype mismatch")
+    (check! path "sp24 unknown unhandled"
+            (null (run st "SP24_NOPE" nil)))))
+
+;; Tensor-core grouped experts, with the counters proving shape choice.
+(def- case-dstc (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/dstc")) (st (mock path nil)))
+    (expect-err! path "dstc count arity" (run st "DSTC_COUNT" (list 1))
+                 "ERR_PARSE" "DSTC_COUNT takes no arguments")
+    (check! path "dstc count zero"
+            (equal (expect-ok! path "dstc count" (run st "DSTC_COUNT" nil))
+                   "0 0 0 0"))
+    (expect-ok! path "dstc prepare" (run st "DSTC_PREPARE" nil))
+    (let* ((x (add! path (c/DT-BF16) 4096))
+           (pgu (add! path (c/DT-U32) 65536))
+           (sgu (add! path (c/DT-F32) 4096))
+           (ids (add! path (c/DT-I32) 16))
+           (offs (add! path (c/DT-I32) 5))
+           (pairs (add! path (c/DT-I32) 16))
+           (inter (add! path (c/DT-BF16) 4096))
+           (pdn (add! path (c/DT-U32) 32768))
+           (sdn (add! path (c/DT-F32) 2048))
+           (wts (add! path (c/DT-F32) 16))
+           (dtmp (add! path (c/DT-F32) 4096))
+           (out (add! path (c/DT-BF16) 2048)))
+      (expect-ok! path "dstc gu" (run st "DSTC_MOE_GU"
+                                 (list x pgu sgu ids offs pairs inter
+                                       8 256 256 4 2)))
+      (expect-launch! "dstc gu n8" path "ds_moe_w4_tc_gu_n8" 4 4)
+      (expect-ok! path "dstc dn" (run st "DSTC_MOE_DN"
+                                 (list inter pdn sdn ids wts offs pairs dtmp
+                                       out 8 256 256 4 2)))
+      (check! path "dstc counts"
+              (equal (expect-ok! path "dstc count2" (run st "DSTC_COUNT" nil))
+                     "2 0 0 0"))
+      (expect-err! path "dstc alias"
+                   (run st "DSTC_MOE_GU"
+                        (list x pgu sgu ids offs pairs x 8 256 256 4 2))
+                   "ERR_INVALID_ARG"
+                   "DSTC_MOE_GU: offs / pairs / inter must be distinct and must not alias an input"))
+    (let* ((logits (add! path (c/DT-F32) 32)) (bias (add! path (c/DT-F32) 8))
+           (ids (add! path (c/DT-I32) 8)) (wts (add! path (c/DT-F32) 8)))
+      (expect-ok! path "dstc route" (run st "DSTC_ROUTE"
+                                    (list logits bias ids wts 4 8 2 2 2 1
+                                          "1.0")))
+      (expect-launch! "dstc route grid" path "ds_moe_w4_tc_route" 4 1)
+      (expect-err! path "dstc route groups"
+                   (run st "DSTC_ROUTE"
+                        (list logits bias ids wts 4 8 3 2 2 1 "1.0"))
+                   "ERR_INVALID_ARG"
+                   "DSTC_ROUTE expects logits bias ids wts T E(<=512) ngroup(|E, E/ngroup>=2) topk_group(<=ngroup) K(<=16, <=topk_group*E/ngroup) norm(0|1) rscale>0"))
+    (check! path "dstc unknown unhandled" (null (run st "DSTC_NOPE" nil)))))
+
+;; Qwen3 serving shapes: norm, routing, direct and grouped experts, the
+;; wide switch, bf16 experts and the checkpoint loader.
+(def- case-q3 (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/q3"))
+         (st (mock path (list (cons 'st-dims (list 128 128))))))
+    (expect-ok! path "q3 prepare" (run st "Q3_PREPARE" nil))
+    (check! path "q3 unknown unhandled" (null (run st "Q3_NOPE" nil)))
+    (expect-err! path "q3 arity" (run st "Q3_MOE_GROUP" (list 1))
+                 "ERR_PARSE" "Q3_MOE_GROUP expects 6 arguments")
+    (let* ((qkv (add! path (c/DT-BF16) 12288))
+           (cos (add! path (c/DT-F32) 256)) (sin (add! path (c/DT-F32) 256))
+           (slots (add! path (c/DT-I32) 8))
+           (q (add! path (c/DT-BF16) 8192))
+           (kc (add! path (c/DT-BF16) 16384))
+           (vc (add! path (c/DT-BF16) 16384)))
+      (expect-ok! path "q3 qknorm kv"
+                  (run st "Q3_QKNORM_ROPE_KV_WRITE_BF16"
+                       (list qkv 0 0 cos sin slots q kc vc 8 4 2 64 16
+                             "0.000001"))))
+    (let* ((qkv (add! path (c/DT-BF16) 12288)))
+      (expect-ok! path "q3 qknorm qkv"
+                  (run st "Q3_QKNORM_QKV_BF16"
+                       (list qkv 0 0 8 4 2 64 "0.000001"))))
+    (let* ((logits (add! path (c/DT-BF16) 64))
+           (ids (add! path (c/DT-I32) 16)) (wts (add! path (c/DT-F32) 16))
+           (offs (add! path (c/DT-I32) 9)) (pairs (add! path (c/DT-I32) 16)))
+      (expect-ok! path "q3 route" (run st "Q3_MOE_ROUTE_TOPK"
+                                  (list logits ids wts 8 8 2 1)))
+      (expect-launch! "q3 route bf16" path "q3_moe_route_topk_bf16" 2 1)
+      (expect-ok! path "q3 group" (run st "Q3_MOE_GROUP"
+                                  (list ids offs pairs 8 8 2))))
+    (case-q3-experts path st)))
+
+;; The expert kernels and loader, split out to keep each case readable.
+(def- case-q3-experts ((path any) (st MockRt)) -> any (!io !fs !fs-ro !dyn)
+  (let* ((x (add! path (c/DT-BF16) 2048))
+         (pgu (add! path (c/DT-U32) 65536)) (sgu (add! path (c/DT-F32) 4096))
+         (ids (add! path (c/DT-I32) 16)) (offs (add! path (c/DT-I32) 5))
+         (pairs (add! path (c/DT-I32) 16))
+         (inter (add! path (c/DT-BF16) 4096))
+         (pdn (add! path (c/DT-U32) 32768)) (sdn (add! path (c/DT-F32) 2048))
+         (wts (add! path (c/DT-F32) 16)) (dtmp (add! path (c/DT-F32) 4096))
+         (out (add! path (c/DT-BF16) 2048)))
+    (expect-ok! path "q3 gu grouped"
+                (run st "Q3_MOE_W4_GATE_UP_SILU"
+                     (list x pgu sgu ids offs pairs inter 8 256 256 4 2)))
+    (expect-launch! "q3 gu tc16" path "q3_moe_w4_gate_up_silu_tc16" 8 4)
+    (expect-ok! path "q3 dn grouped"
+                (run st "Q3_MOE_W4_DOWN_ACC"
+                     (list inter pdn sdn ids wts offs pairs dtmp out
+                           8 256 256 4 2)))
+    (check! path "q3 ids reduce"
+            (c/any-p (lambda (l)
+                       (equal (at l 0) "q3_moe_reduce_topk_ids_bf16"))
+                     (launches path)))
+    (let* ((x2 (add! path (c/DT-BF16) 512))
+           (ids2 (add! path (c/DT-I32) 4))
+           (i2 (add! path (c/DT-BF16) 1024)))
+      (expect-ok! path "q3 gu direct"
+                  (run st "Q3_MOE_W4_GATE_UP_SILU"
+                       (list x2 pgu sgu ids2 0 0 i2 2 256 256 4 2)))
+      (expect-launch! "q3 direct grid" path
+                      "q3_moe_w4_gate_up_silu_direct" 32 4))
+    (let* ((gw (add! path (c/DT-BF16) 1024))
+           (lg (add! path (c/DT-F32) 32)))
+      (expect-ok! path "q3 router gemv"
+                  (run st "Q3_MOE_ROUTER_GEMV_BF16" (list x gw lg 8 4 256))))
+    (expect-ok! path "q3 wide on" (run st "Q3_MOE_WIDE" (list "on")))
+    (expect-err! path "q3 wide bad" (run st "Q3_MOE_WIDE" (list "maybe"))
+                 "ERR_INVALID_ARG" "Q3_MOE_WIDE expects off|on|auto")
+    (let* ((wgu (add! path (c/DT-BF16) 524288))
+           (act (add! path (c/DT-BF16) 4096))
+           (wdn (add! path (c/DT-BF16) 262144))
+           (y (add! path (c/DT-BF16) 2048)))
+      (expect-ok! path "q3 bf16 gu"
+                  (run st "Q3_MOE_BF16_GATE_UP_SILU"
+                       (list x ids wgu act 8 2 4 256 256)))
+      (expect-launch! "q3 bf16 gu grid" path "q3_moe_bf16_gate_up_silu" 8 16)
+      (expect-ok! path "q3 bf16 dn"
+                  (run st "Q3_MOE_BF16_DOWN_ACC"
+                       (list act ids wts wdn y 8 2 4 256 256))))
+    (let* ((a (add! path (c/DT-U32) 8192)) (b (add! path (c/DT-F32) 512))
+           (d (add! path (c/DT-U32) 4096)) (e (add! path (c/DT-F32) 256)))
+      (expect-ok! path "q3 load"
+                  (run st "Q3_LOAD_MOE_LAYER_W4"
+                       (list "fid" 3 2 128 128 a b d e)))
+      (check! path "q3 load uploads" (= (len (db-get path 'st-uploads nil)) 6))
+      (check! path "q3 load counted" (equal (db-get path 'loaded nil) (list 6))))))
+
+;; Routed experts chained through real output handles, grouped products
+;; with queued offsets, a local layer, and the guard order.
+(def- case-moe (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/moe")) (st (mock path nil))
+         (logits (add! path (c/DT-F32) 16))
+         (x (add! path (c/DT-F32) 512)))
+    (let* ((payload (expect-ok! path "moe route"
+                                (run st "MOE_ROUTER_TOPK"
+                                     (list logits 4 4 2))))
+           (route (words payload)))
+      (check! path "moe route outputs" (= (len route) 7))
+      (let* ((sorted (words (expect-ok! path
+                              "moe permute"
+                              (run st "MOE_PERMUTE_FWD"
+                                   (list x (at route 5) 4 2 128)))))
+             (back (expect-ok! path "moe combine"
+                               (run st "MOE_UNPERMUTE_COMBINE"
+                                    (list (at sorted 0) (at route 5)
+                                          (at route 1) 4 2 128)))))
+        (expect-ok! path "moe permute bwd"
+                    (run st "MOE_PERMUTE_BWD"
+                         (list (at sorted 0) (at route 5) 4 2 128)))
+        (expect-ok! path "moe unperm bwd"
+                    (run st "MOE_UNPERMUTE_BWD"
+                         (list x (at sorted 0) (at route 5) (at route 1)
+                               4 2 128)))
+        (expect-ok! path "moe router bwd"
+                    (run st "MOE_ROUTER_BWD"
+                         (list (at route 2) (at route 0) (at route 1)
+                               (at route 3) (at route 1) 4 4 2 "0.01")))
+        (expect-err! path "moe aux nan"
+                     (run st "MOE_ROUTER_BWD"
+                          (list (at route 2) (at route 0) (at route 1)
+                                (at route 3) (at route 1) 4 4 2 "nan"))
+                     "ERR_INVALID_ARG"
+                     "invalid MoE router backward arguments")))
+    (case-moe-grouped path st)
+     (check! path "moe unknown unhandled" (null (run st "MOE_NOPE" nil)))
+    (expect-err! path "moe parse" (run st "MOE_ROUTER_TOPK" (list logits 4))
+                 "ERR_PARSE" "invalid arguments for MoE verb")
+    (let ((cpu (mock (cat dir "/cpu") (list (cons 'cuda nil)))))
+      (expect-err! path "moe no cuda" (run cpu "MOE_FORWARD" nil)
+                   "ERR_NO_CUDA" "MoE requires a CUDA session")
+      (expect-ok! path "moe fault before device"
+                  (run cpu "MOE_EP_FAULT" (list "pre"))))))
+
+;; Grouped forward and backward plus a whole local layer.
+(def- case-moe-grouped ((path any) (st MockRt)) -> any (!io !fs !fs-ro !dyn)
+  (let* ((x (add! path (c/DT-F32) 1024))
+         (offs (add! path (c/DT-I32) 5))
+         (gu (add! path (c/DT-F32) 131072))
+         (dn (add! path (c/DT-F32) 65536))
+         (dy (add! path (c/DT-F32) 1024)))
+    (queue-read! path (list 0 2 4 6 8))
+    (expect-ok! path "moe grouped"
+                (run st "MOE_GROUPED_GEMM_F32"
+                     (list x offs gu dn 8 4 128 128)))
+    (check! path "moe grouped batched or serial"
+            (> (+ (len (db-get path 'gemms nil))
+                  (len (db-get path 'batched-gemms nil))) 0))
+    (queue-read! path (list 0 2 4 4 8))
+    (let ((out (words (expect-ok! path
+                        "moe grouped bwd"
+                        (run st "MOE_GROUPED_GEMM_BWD_F32"
+                             (list x dy offs gu dn 8 4 128 128))))))
+      (check! path "moe grouped bwd outputs" (= (len out) 3)))
+    (queue-read! path (list 0 8 4 6 8))
+    (expect-err! path "moe offsets order"
+                 (run st "MOE_GROUPED_GEMM_F32"
+                      (list x offs gu dn 8 4 128 128))
+                 "ERR_INVALID_ARG" "MoE offsets must be nondecreasing")
+    (let* ((lx (add! path (c/DT-BF16) 512))
+           (lg (add! path (c/DT-BF16) 16))
+           (lgu (add! path (c/DT-BF16) 131072))
+           (ldn (add! path (c/DT-BF16) 65536)))
+      (queue-read! path (list 0 2 4 6 8))
+      (expect-ok! path "moe forward"
+                  (run st "MOE_FORWARD"
+                       (list "bf16" lx lg lgu ldn 4 4 2 128 128)))
+      (expect-err! path "moe forward shape"
+                   (run st "MOE_FORWARD"
+                        (list "bf16" lx lg lgu ldn 4 4 9 128 128))
+                   "ERR_INVALID_ARG"
+                   "invalid MoE layer or expert shard shape"))))
+
+;; Gathered EP metadata: four ranks, each with the layer fields and two
+;; tokens per expert, padded to the fixed record width.
+(def- ep-counts (e d f k dt) -> any (!io !fs !fs-ro !dyn)
+  (fold (lambda (acc rank)
+          (append acc (list e d f k dt)
+                  (c/map-list (lambda (i) 2) (c/iota e))
+                  (c/map-list (lambda (i) 0) (c/iota (- 128 e)))))
+        nil (c/iota 4)))
+
+;; Four-rank expert parallelism, including a poisoned join after an
+;; injected dispatch failure.
+(def- case-moe-ep (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/ep"))
+         (st (mock path (list (cons 'group
+                                    (list (cons 'world 4) (cons 'rank 0)
+                                          (cons 'comm 1))))))
+         (x (add! path (c/DT-BF16) 512))
+         (lg (add! path (c/DT-BF16) 16))
+         (gu (add! path (c/DT-BF16) 32768))
+         (dn (add! path (c/DT-BF16) 16384))
+         (args (list 0 100 x lg gu dn 4 4 2 128 128)))
+    (queue-read! path (ep-counts 4 128 128 2 8))
+    (expect-ok! path "moe ep forward" (run st "MOE_EP_FORWARD" args))
+    (check! path "moe ep collectives"
+            (equal (c/map-list (lambda (q) (at q 0))
+                               (db-get path 'collectives nil))
+                   (list 'allgather 'alltoall 'alltoall)))
+    (expect-ok! path "moe ep fault arm" (run st "MOE_EP_FAULT" (list "dispatch")))
+    (queue-read! path (ep-counts 4 128 128 2 8))
+    (expect-err! path "moe ep fault"
+                 (run st "MOE_EP_FORWARD" args)
+                 "ERR_MOE_FAULT_INJECTED"
+                 "injected local MoE EP failure at stage dispatch (MOE_EP_FAULT)")
+    (check! path "moe ep poisoned join"
+            (c/any-p (lambda (q) (eq (at q 0) 'join-poisoned))
+                     (db-get path 'collectives nil)))
+    (expect-err! path "moe ep prefix"
+                 (run st "MOE_EP_FORWARD" (list "x"))
+                 "ERR_PARSE"
+                 "MOE_EP_FORWARD expects pg seq x logits gate_up down T E K D F")))
+
+;; Training slot handles in wire order. Forward and backward differ after
+;; the shared inputs, and LoRA buffers appear only with a nonzero rank.
+(def- ep8-slots! (path bwd r) -> any (!io !fs !fs-ro !dyn)
+  (let* ((bf (c/DT-BF16)) (f (c/DT-F32)) (i (c/DT-I32)) (u (c/DT-U32)))
+    (append
+      (list (add! path bf 512) (add! path bf 512)
+            (if bwd (add! path bf 512) 0)
+            (add! path u 8192) (add! path f 512)
+            (add! path u 8192) (add! path f 512)
+            (add! path u 8192) (add! path f 512))
+      (if (> r 0)
+        (list (add! path bf 4096) (add! path bf 4096) (add! path bf 4096)
+              (add! path bf 4096) (add! path bf 4096) (add! path bf 4096))
+        (list 0 0 0 0 0 0))
+      (if bwd
+        (append (list (add! path f 16) (add! path i 8) (add! path f 8)
+                      (add! path i 8) (add! path bf 1024)
+                      (add! path bf 512) (add! path f 512))
+                (if (> r 0)
+                  (list (add! path f 4096) (add! path f 4096)
+                        (add! path f 4096) (add! path f 4096)
+                        (add! path f 4096) (add! path f 4096))
+                  (list 0 0 0 0 0 0)))
+        (list (add! path f 16) (add! path i 8) (add! path f 8)
+              (add! path i 8) (add! path i 8) (add! path bf 1024)
+              (add! path bf 512) (add! path f 1) (add! path i 4))))))
+
+;; Training: prepare, simple kernels, shard load, then forward and
+;; backward under both cache modes, with LoRA on the checkpointed plan.
+(def- case-ep8 (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/ep8"))
+         (st (mock path (list (cons 'st-dims (list 128 128))))))
+    (expect-ok! path "ep8 prepare" (run st "EP8T_PREPARE" nil))
+    (check! path "ep8 stats zero"
+            (equal (expect-ok! path "ep8 stats" (run st "EP8T_COMM_STATS"
+                                                (list 0)))
+                   "0.000000 0 0"))
+    (let* ((src (add! path (c/DT-BF16) 16384))
+           (codes (add! path (c/DT-U32) 2048))
+           (scales (add! path (c/DT-F32) 128)))
+      (expect-ok! path "ep8 quant synth"
+                  (run st "EP8T_W4_QUANT_SYNTH"
+                       (list src codes scales 128 128))))
+    (let* ((cnt (add! path (c/DT-I32) 8)) (bias (add! path (c/DT-F32) 8)))
+      (expect-ok! path "ep8 bias"
+                  (run st "EP8T_AUXFREE_BIAS_UPD"
+                       (list cnt bias 8 "0.001" "1.0"))))
+    (let ((slots (list (add! path (c/DT-U32) 4096) (add! path (c/DT-F32) 256)
+                       (add! path (c/DT-U32) 4096) (add! path (c/DT-F32) 256)
+                       (add! path (c/DT-U32) 4096) (add! path (c/DT-F32) 256))))
+      (expect-ok! path "ep8 load shard"
+                  (run st "EP8T_LOAD_MOE_SHARD_W4"
+                       (append (list "fid" 2 0 2 128 128) slots))))
+    (case-ep8-train path st 0 1 0)
+    (case-ep8-train path st 1 2 8)
+    (expect-err! path "ep8 bwd without plan"
+                 (run st "EP8T_MOE_EP_BWD"
+                      (append (list -1 0 5) (ep8-slots! path t 0)
+                              (list 4 128 128 4 2 0 "0.0" 1 "0.0")))
+                 "ERR_INVALID_ARG"
+                 "EP8T_MOE_EP_BWD: missing or mismatched cached forward plan")
+    (expect-ok! path "ep8 release" (run st "EP8T_RELEASE_CACHES" nil))
+    (check! path "ep8 unknown unhandled" (null (run st "EP8T_NOPE" nil)))))
+
+;; One forward and its backward on a single rank, where the all-to-all
+;; degenerates to the self copy the schedule still describes.
+(def- case-ep8-train ((path any) (st MockRt) (slot any) (cache any) (r any)) -> any (!io !fs !fs-ro !dyn)
+  (progn
+    (queue-read! path (list 2 2 2 2))
+    (let ((payload (expect-ok! path
+                     (cat "ep8 fwd " (str slot))
+                     (run st "EP8T_MOE_EP_FWD"
+                          (append (list -1 0 slot cache)
+                                  (ep8-slots! path nil r)
+                                  (list 4 128 128 4 2 r "16.0" 1 "0.01"))))))
+      (if (= cache 2)
+        (check! path "ep8 checkpoint saved" (equal payload "1"))
+        nil))
+    (expect-ok! path (cat "ep8 bwd " (str slot))
+                (run st "EP8T_MOE_EP_BWD"
+                     (append (list -1 0 slot) (ep8-slots! path t r)
+                             (list 4 128 128 4 2 r "16.0" 1 "0.01"))))
+    (check! path (cat "ep8 kernels " (str slot))
+            (and (c/any-p (lambda (l) (equal (at l 0) "ep8t_route_fwd"))
+                          (launches path))
+                 (c/any-p (lambda (l) (equal (at l 0) "ep8t_scatter_dx_bf16"))
+                          (launches path))))))
+
+;; Remaining shapes: bf16 grouped products, the wide Qwen3 kernels at
+;; prefill occupancy, tensor-core n32, and two-rank training where the
+;; counts gather and peer transfers are real.
+(def- case-extra (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/extra"))
+         (st (mock path (list (cons 'st-dims (list 128 128))))))
+    (let* ((x (add! path (c/DT-BF16) 1024))
+           (offs (add! path (c/DT-I32) 5))
+           (gu (add! path (c/DT-BF16) 131072))
+           (dn (add! path (c/DT-BF16) 65536))
+           (dy (add! path (c/DT-BF16) 1024)))
+      (queue-read! path (list 0 2 4 6 8))
+      (expect-ok! path "moe grouped bf16"
+                  (run st "MOE_GROUPED_GEMM_BF16"
+                       (list x offs gu dn 8 4 128 128)))
+      (queue-read! path (list 0 2 4 6 8))
+      (expect-ok! path "moe grouped bwd bf16"
+                  (run st "MOE_GROUPED_GEMM_BWD_BF16"
+                       (list x dy offs gu dn 8 4 128 128)))
+      (expect-err! path "moe stale"
+                   (run st "MOE_GROUPED_GEMM_BF16"
+                        (list 999999 offs gu dn 8 4 128 128))
+                   "ERR_STALE_HANDLE" "stale MoE tensor handle")
+      (expect-err! path "moe exact size"
+                   (run st "MOE_ROUTER_TOPK" (list x 4 4 2))
+                   "ERR_INVALID_ARG"
+                   "MoE tensor dtype, device, or size mismatch"))
+    (let* ((x (add! path (c/DT-BF16) 16384))
+           (pgu (add! path (c/DT-U32) 65536)) (sgu (add! path (c/DT-F32) 4096))
+           (ids (add! path (c/DT-I32) 128)) (offs (add! path (c/DT-I32) 5))
+           (pairs (add! path (c/DT-I32) 128))
+           (inter (add! path (c/DT-BF16) 32768)))
+      (expect-ok! path "q3 gu wide"
+                  (run st "Q3_MOE_W4_GATE_UP_SILU"
+                       (list x pgu sgu ids offs pairs inter 64 256 256 4 2)))
+      (check! path "q3 wide kernel"
+              (c/any-p (lambda (l)
+                         (and (equal (at l 0) "q3_moe_w4_gate_up_silu_tcw")
+                              (= (at l 4) 192) (= (at l 5) 52224)))
+                       (launches path))))
+    (let* ((x (add! path (c/DT-BF16) 16384))
+           (pgu (add! path (c/DT-U32) 65536)) (sgu (add! path (c/DT-F32) 4096))
+           (ids (add! path (c/DT-I32) 128)) (offs (add! path (c/DT-I32) 5))
+           (pairs (add! path (c/DT-I32) 128))
+           (inter (add! path (c/DT-BF16) 32768)))
+      (expect-ok! path "dstc gu n32"
+                  (run st "DSTC_MOE_GU"
+                       (list x pgu sgu ids offs pairs inter 64 256 256 4 2)))
+      (check! path "dstc n32 kernel"
+              (c/any-p (lambda (l) (equal (at l 0) "ds_moe_w4_tc_gu_n32"))
+                       (launches path))))
+    (let* ((p2 (cat dir "/ep8w2"))
+           (s2 (mock p2 (list (cons 'group
+                                    (list (cons 'world 2) (cons 'rank 0)
+                                          (cons 'comm 1)))))))
+      (queue-read! p2 (list 2 2 2 2 2 2 2 2))
+      (expect-ok! path "ep8 two-rank fwd"
+                  (run s2 "EP8T_MOE_EP_FWD"
+                       (append (list 0 50 0 1) (ep8-slots! p2 nil 0)
+                               (list 4 128 128 4 2 0 "0.0" 1 "0.01"))))
+      (check! path "ep8 peer transfers"
+              (c/any-p (lambda (q) (eq (at q 0) 'alltoallv))
+                       (db-get p2 'collectives nil)))
+      (let ((stats (expect-ok! path "ep8 stats after"
+                               (run s2 "EP8T_COMM_STATS" (list 1)))))
+        (check! path "ep8 stats calls"
+                (equal (at (words stats) 2) "2"))))))
+
+;; Kernels with several dimensions, each with a different value here, so that a
+;; swapped pair changes the argument text.
+(def- case-dims (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/dims")) (st (mock path nil)) (go (lambda (verb args) (expect-ok! path (cat "dims " verb) (run st verb args))))
+         (x (add! path (c/DT-BF16) 2048)) (pgu (add! path (c/DT-U32) 32768)) (sgu (add! path (c/DT-F32) 2048))
+         (ids (add! path (c/DT-I32) 16)) (offs (add! path (c/DT-I32) 5)) (pairs (add! path (c/DT-I32) 16))
+         (inter (add! path (c/DT-BF16) 2048)) (pdn (add! path (c/DT-U32) 16384)) (sdn (add! path (c/DT-F32) 1024))
+         (wts (add! path (c/DT-F32) 16)) (dtmp (add! path (c/DT-F32) 4096)) (out (add! path (c/DT-BF16) 2048))
+         (act (add! path (c/DT-BF16) 4096)) (wb (add! path (c/DT-BF16) 262144)))
+    (go "DSTC_MOE_GU" (list x pgu sgu ids offs pairs inter 8 128 256 4 2))
+    (go "DSTC_MOE_DN" (list inter pdn sdn ids wts offs pairs dtmp out 8 256 128 4 2))
+    (go "Q3_MOE_W4_GATE_UP_SILU" (list x pgu sgu ids offs pairs inter 8 128 256 4 2))
+    (go "Q3_MOE_W4_DOWN_ACC" (list inter pdn sdn ids wts offs pairs dtmp out 8 256 128 4 2))
+    (go "Q3_MOE_BF16_GATE_UP_SILU" (list x ids wb act 8 2 4 256 128))
+    (go "Q3_MOE_BF16_DOWN_ACC" (list act ids wts wb out 8 2 4 256 128))))
+
+;; Registration adds one integer tag for each verb and no handler, and refuses
+;; a verb that already has an owner.
+(def- case-register (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/register"))
+         (reg (m/cuda-moe-register-verbs! (map "PING" 100))) (tags (cdr reg)))
+    (check! path "register ok" (eq (car reg) 'ok))
+    (check! path "register count" (= (len tags) 43))
+    (check! path "register tag"
+            (c/all-p (lambda (v) (equal (get tags v) 102)) (m/cuda-moe-verb-names)))
+    (check! path "register keeps others" (equal (get tags "PING") 100))
+    (check! path "register refuses a second owner"
+            (equal (m/cuda-moe-register-verbs! (map "EP8T_PREPARE" 101))
+                   (cons 'err "duplicate verb EP8T_PREPARE")))
+    (check! path "register refuses a second run"
+            (equal (m/cuda-moe-register-verbs! tags)
+                   (cons 'err "duplicate verb SP24_PRUNE_COMPRESS")))
+    (check! path "verb count" (= (len (m/cuda-moe-verb-names)) 42))))
+
+;; A driver that reports success with handle 0 must not get that 0 back. The
+;; strict mock stops the test if it does.
+(def- case-null (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/null")) (go (lambda (tag config verb args) (run (mock (cat dir "/null-" tag) config) verb args))))
+    (expect-err! path "null function" (go "fn" (list (cons 'null-fn "moe_layout")) "MOE_ROUTER_TOPK" (list 0 1 1 1))
+                 "ERR_PARSE" "invalid arguments for MoE verb")
+    (let* ((p (cat dir "/null-fn2")) (st (mock p (list (cons 'null-fn "moe_layout")))) (lg (add! p (c/DT-F32) 16)))
+      (expect-err! path "null entry of a module" (run st "MOE_ROUTER_TOPK" (list lg 4 4 2)) "ERR_CUDA" "MoE PTX load failed")
+      (check! path "null entry frees its outputs" (= (len (db-get p 'slots nil)) 1)))
+    (expect-err! path "null tensor core entry"
+                 (go "tc" (list (cons 'null-fn "ds_moe_w4_tc_reduce")) "DSTC_PREPARE" nil)
+                 "ERR_CUDA" "tensor-core W4 MoE module load failed")
+    (expect-err! path "null training entry" (go "ep8" (list (cons 'null-fn "ep8t_build_perm")) "EP8T_PREPARE" nil)
+                 "ERR_CUDA" "cuModuleLoadDataEx(ep8t) failed")
+    (c/map-list
+      (lambda (h)
+        (let* ((p (cat dir "/null-t" (str h))) (st0 (mock p nil)) (lg (add! p (c/DT-F32) 16)))
+          (db-put! p 'config (list (cons 'null-tensor h)))
+          (expect-err! path (cat "null output tensor " (str h)) (run st0 "MOE_ROUTER_TOPK" (list lg 4 4 2))
+                       "ERR_OOM" "device allocation returned no memory")))
+      (list 0 1152921504606846999))
+    (let* ((p (cat dir "/null-stream")) (st (mock p (list (cons 'stream 0)))) (lg (add! p (c/DT-F32) 16)))
+      (check! path "null stream" (c/err-p (run st "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+      (check! path "null stream launches nothing" (null (launches p))))
+    (let* ((p (cat dir "/null-comm"))
+           (st (mock p (list (cons 'group (list (cons 'world 2) (cons 'rank 0) (cons 'comm 0)))))))
+      (queue-read! p (list 2 2 2 2 2 2 2 2))
+      (expect-err! path "null communicator"
+                   (run st "EP8T_MOE_EP_FWD"
+                        (append (list 0 50 0 1) (ep8-slots! p nil 0) (list 4 128 128 4 2 0 "0.0" 1 "0.01")))
+                   "ERR_UNSUPPORTED" "EP8T alltoallv requires live NCCL P2P communicator"))
+    (let* ((p (cat dir "/null-h")) (st (mock p nil)) (w (add! p (c/DT-BF16) 32768)) (m1 (add! p (c/DT-U32) 1024)))
+      (expect-err! path "handle 0 sparse" (run st "SP24_PRUNE_COMPRESS" (list w 0 m1 128 256)) "ERR_INVALID_ARG" "SP24 dtype mismatch")
+      (expect-err! path "handle 0 moe" (run st "MOE_ROUTER_TOPK" (list 0 4 4 2)) "ERR_PARSE" "invalid arguments for MoE verb")
+      (check! path "handle 0 q3" (c/err-p (run st "Q3_MOE_GROUP" (list 0 w m1 8 8 2))))
+      (check! path "handle 0 launches nothing" (null (launches p))))))
+
+;; Dimensions that are negative, or whose byte counts leave 61 or 64 bits,
+;; are refused before a launch. Each case would pass a size check if its
+;; product wrapped to a small number.
+(def- case-overflow (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/overflow")) (st (mock path nil))
+         (bf (add! path (c/DT-BF16) 4096)) (b2 (add! path (c/DT-BF16) 4096))
+         (f (add! path (c/DT-F32) 4096)) (i (add! path (c/DT-I32) 4096))
+         (i2 (add! path (c/DT-I32) 4096)) (u (add! path (c/DT-U32) 4096))
+         (big 2147483647) (n (len (launches path))))
+    (c/map-list
+      (lambda (q)
+        (check! path (cat "overflow " (at q 0) " " (str (at (reverse q) 0)))
+                (c/err-p (run st (at q 0) (cdr q)))))
+      (list (list "MOE_ROUTER_TOPK" f 1073741824 128 8)
+            (list "MOE_ROUTER_TOPK" f -4 4 2)
+            (list "MOE_PERMUTE_FWD" bf i 268435455 8 big)
+            (list "MOE_PERMUTE_FWD" bf i 2 2 -8)
+            (list "MOE_GROUPED_GEMM_F32" f i f f big 128 big 1073741823)
+            (list "MOE_GROUPED_GEMM_BF16" bf i bf b2 -1 4 128 128)
+            (list "MOE_FORWARD" "bf16" bf b2 bf b2 268435455 128 8 big 1073741823)
+            (list "SP24_PRUNE_COMPRESS" bf b2 u 16777216 16777216)
+            (list "SP24_GEMM_BF16" bf b2 u bf 16777216 16777216 16777216)
+            (list "SP24_DECOMPRESS" bf u b2 -128 256)
+            (list "DSTC_MOE_GU" bf u f i i2 i bf 65535 65536 65536 512 16)
+            (list "Q3_MOE_GROUP" i i2 i big big big)
+            (list "Q3_MOE_ROUTER_GEMV_BF16" bf b2 f 65535 256 2147483640)
+            (list "Q3_MOE_ROUTER_GEMV_BF16" bf b2 f 1 1 -8)
+            (list "Q3_MOE_BF16_GATE_UP_SILU" bf i b2 bf 4095 16 256 65536 65536)
+            (list "Q3_QKNORM_QKV_BF16" bf 0 0 1048576 1024 1024 4096 "0")
+            (list "EP8T_W4_QUANT_SYNTH" bf u f big 2147483520)
+            (list "EP8T_W4_QUANT_SYNTH" bf u f -1 -128)))
+    (check! path "overflow launches nothing" (= (len (launches path)) n))))
+
+;; A poisoned session refuses every verb, releases and counters included,
+;; before the driver sees a call. Shutdown then only forgets the records: the
+;; strict mock stops the test on any driver call.
+(def- case-poison (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/poison")) (st (mock path nil)))
+    (queue-read! path (list 2 2 2 2))
+    (expect-ok! path "poison fwd before"
+                (run st "EP8T_MOE_EP_FWD"
+                     (append (list -1 0 0 1) (ep8-slots! path nil 0)
+                             (list 4 128 128 4 2 0 "0.0" 1 "0.01"))))
+    (db-put! path 'poisoned t)
+    (let ((before (db-read path)))
+      (c/map-list
+        (lambda (v)
+          (expect-err! path (cat "poison refuses " v) (run st v nil)
+                       "ERR_SESSION_POISONED" "session is poisoned"))
+        (m/cuda-moe-verb-names))
+      (check! path "poison changes nothing" (equal (db-read path) before))
+      (check! path "poison leaves caches" (> (len (state-of path 'ep8-bufs)) 0))
+      (m/cuda-moe-shutdown! st)
+      (check! path "poison shutdown forgets the caches"
+              (and (null (state-of path 'ep8-bufs)) (null (state-of path 'ep8-loaded)) (null (state-of path 'moe-loaded))))
+      (check! path "poison shutdown calls nothing"
+              (c/all-p (lambda (k) (equal (db-get path k nil) (db-field before k)))
+                       '(ws-freed ws-live syncs slots launches memsets copies))))
+    (check! path "poison foreign verb" (null (run st "PLAN_RUN" nil)))
+    (check! path "verbs behind a shared prefix"
+            (and (null (run st "Q3_EP_LOCALIZE" nil))
+                 (null (run st "MOE_EP_N_FORWARD" nil))))
+    (let* ((p2 (cat dir "/alive")) (s2 (mock p2 nil)))
+      (queue-read! p2 (list 2 2 2 2))
+      (run s2 "EP8T_MOE_EP_FWD"
+           (append (list -1 0 0 1) (ep8-slots! p2 nil 0) (list 4 128 128 4 2 0 "0.0" 1 "0.01")))
+      (m/cuda-moe-shutdown! s2)
+      (check! path "a live session frees its caches"
+              (and (> (len (db-get p2 'ws-freed nil)) 0) (null (db-get p2 'ws-live nil)))))))
+
+;; ---- regressions of review round 1 ----
+
+;; Sets one config value of a running case.
+(def- set-cfg! (path key value) -> any (!io !fs !fs-ro !dyn)
+  (db-put! path 'config (cons (cons key value) (without key (db-get path 'config nil)))))
+
+;; Number of live tensors.
+(def- live-count (path) -> any (!io !fs !fs-ro !dyn) (len (db-get path 'slots nil)))
+
+;; Handle arguments for a list of (dtype numel).
+(def- add-all! (path specs) -> any (!io !fs !fs-ro !dyn)
+  (c/map-list (lambda (q) (add! path (at q 0) (at q 1))) specs))
+
+;; Value of each state key in a fresh session, written out here on purpose and
+;; not taken from the module.
+(def- fresh-state () -> list
+  (list (cons 'sp24-ctx nil) (cons 'dstc-loaded nil) (cons 'dstc-counts (list 0 0 0 0)) (cons 'q3-loaded nil)
+        (cons 'q3-bf16-loaded nil) (cons 'q3-l3-loaded nil) (cons 'q3-w4t-loaded nil) (cons 'q3-wide-ok nil)
+        (cons 'q3-wide-mode 0) (cons 'moe-loaded nil) (cons 'moe-ep-fault 0) (cons 'moe-ep-next -1) (cons 'moe-layer-y nil)
+        (cons 'ep8-loaded nil) (cons 'ep8-bufs nil) (cons 'ep8-plans (c/map-list (lambda (i) nil) (c/iota 64)))
+        (cons 'ep8-saved nil) (cons 'ep8-tmp nil) (cons 'ep8-gpsum 0) (cons 'ep8-a2a-ms 0.0) (cons 'ep8-a2a-bytes 0)
+        (cons 'ep8-a2a-calls 0)))
+
+;; Checks that every state key a session ever stored has its fresh value.
+(def- check-fresh! (path name) -> any (!io !fs !fs-ro !dyn)
+  (c/map-list
+    (lambda (kv)
+      (let ((want (assoc (car kv) (fresh-state))))
+        (check! path (cat name " resets " (str (car kv))) (and want (equal (cdr kv) (cdr want))))))
+    (db-get path 'state nil)))
+
+;; Arguments of a one-rank training forward or backward over tt tokens. The
+;; slots fit up to four tokens.
+(def- ep8-args (path bwd slot cache tt r) -> any (!io !fs !fs-ro !dyn)
+  (append (if bwd (list -1 0 slot) (list -1 0 slot cache)) (ep8-slots! path bwd r) (list tt 128 128 4 2 r "16.0" 1 "0.01")))
+
+;; C1. A training buffer that has to grow is freed first. When its new
+;; allocation fails twice (with headroom and exact), the cache must not keep
+;; the freed address. The strict mock stops the test on a use of freed scratch
+;; and on a second free. The growing step fails at a scratch buffer, at a
+;; stage buffer and at a cached activation in turn.
+(def- case-buf-grow (dir) -> any (!io !fs !fs-ro !dyn)
+  (c/map-list
+    (lambda (row)
+      (let* ((skip (at row 0)) (path (cat dir "/grow" (str skip))) (st (mock path nil))
+             (fwd (lambda (tt n) (progn (db-put! path 'reads (list (list n n n n))) (run st "EP8T_MOE_EP_FWD" (ep8-args path nil 0 1 tt 0))))))
+        (expect-ok! path (cat "grow small " (str skip)) (fwd 2 1))
+        (plan-faults! path 'rt-ws-acquire! (append (c/map-list (lambda (i) nil) (c/iota skip)) (list (list "ERR_OOM" "full") (list "ERR_OOM" "full"))))
+        (expect-err! path (cat "grow fails " (str skip)) (fwd 4 2) "ERR_OOM" (at row 1))
+        (check! path (cat "grow faults fired " (str skip)) (faults-used-p path))
+        (check! path (cat "grow cache holds live buffers only " (str skip))
+                (c/all-p (lambda (b) (member (list (at b 1) (at b 2)) (db-get path 'ws-live nil))) (state-of path 'ep8-bufs)))
+        (expect-ok! path (cat "grow smaller again " (str skip)) (fwd 2 1))
+        (expect-ok! path (cat "grow backward " (str skip)) (run st "EP8T_MOE_EP_BWD" (ep8-args path t 0 1 2 0)))
+        (m/cuda-moe-shutdown! st)
+        (check! path (cat "grow shutdown frees each buffer once " (str skip))
+                (and (null (db-get path 'ws-live nil)) (= (len (db-get path 'ws nil)) (len (db-get path 'ws-freed nil)))))))
+    (list (list 0 "EP8T_MOE_EP_FWD: temporary allocation failed")
+          (list 1 "EP8T_MOE_EP_FWD: temporary allocation failed")
+          (list 2 "EP8T_MOE_EP: stage buffer allocation failed")
+          (list 5 "EP8T_MOE_EP: stage buffer allocation failed"))))
+
+;; Gathered metadata of four ranks, each with its own count for each expert.
+(def- ep-meta (rows) -> any (!io !fs !fs-ro !dyn)
+  (fold (lambda (acc row) (append acc (list 4 128 128 2 8) row (c/map-list (lambda (i) 0) (c/iota 124)))) nil rows))
+
+;; A four-rank session of one rank and the arguments of its forward over tt
+;; tokens, as (runtime args).
+(def- ep-session (path rank tt config) -> any (!io !fs !fs-ro !dyn)
+  (let ((st (mock path (append config (list (cons 'group (list (cons 'world 4) (cons 'rank rank) (cons 'comm 1))))))))
+    (list st (append (list 0 100)
+                     (add-all! path (list (list (c/DT-BF16) (* tt 128)) (list (c/DT-BF16) (* tt 4)) (list (c/DT-BF16) 32768) (list (c/DT-BF16) 16384)))
+                     (list tt 4 2 128 128)))))
+
+;; The collectives of a session as (kind sequence).
+(def- exchanges (path) -> any (!io !fs !fs-ro !dyn)
+  (c/map-list (lambda (q) (list (at q 0) (c/spec-get (at q 1) 'seq))) (db-get path 'collectives nil)))
+
+;; H1. A rank without tokens takes part in every collective and succeeds. Rank
+;; 2 has none here. First its expert still gets rows from the peers, then no
+;; rank routes to it, then no rank has a token.
+(def- case-ep-empty (dir) -> any (!io !fs !fs-ro !dyn)
+  (c/map-list
+    (lambda (row)
+      (let* ((name (at row 0)) (path (cat dir "/" name)) (q (ep-session path 2 0 nil)))
+        (queue-read! path (ep-meta (at row 1)))
+        (let* ((out (words (expect-ok! path (cat name " forward") (run (at q 0) "MOE_EP_FORWARD" (at q 1))))))
+          (check! path (cat name " returns an empty tensor")
+                  (and (= (len out) 1) (= (c/slot-numel (find-slot path (c/parse-u64 (at out 0)))) 0)))
+          (check! path (cat name " exchanges") (equal (exchanges path) (at row 2)))
+          (check! path (cat name " copy launches " (str (len (launches path)))) (= (len (launches path)) (at row 3)))
+          (check! path (cat name " keeps its inputs and the output only") (= (live-count path) 5)))))
+    (list (list "ep-empty" '((2 2 2 2) (1 3 4 0) (0 0 0 0) (0 0 2 6)) '((allgather 100) (alltoall 101) (alltoall 102)) 4)
+          (list "ep-idle" '((4 4 0 0) (2 0 0 6) (0 0 0 0) (0 0 0 8)) '((allgather 100) (alltoall 101) (alltoall 102)) 2)
+          (list "ep-none" '((0 0 0 0) (0 0 0 0) (0 0 0 0) (0 0 0 0)) '((allgather 100) (preflight 101)) 0))))
+
+;; H2. The driver sets its exchange flag in each collective and never clears
+;; it. A failure before the exchange of call 2 or 3 must still join that call
+;; poisoned, although call 1 left the flag set. A failure inside an exchange
+;; joins nothing, because the peers failed the same exchange.
+(def- case-ep-join (dir) -> any (!io !fs !fs-ro !dyn)
+  (let ((go (lambda (name config prep code want)
+              (let* ((path (cat dir "/join-" name)) (q (ep-session path 0 4 config)))
+                (db-put! path 'preflight t)
+                (queue-read! path (ep-counts 4 128 128 2 8))
+                (prep path (at q 0))
+                (let ((r (run (at q 0) "MOE_EP_FORWARD" (at q 1))))
+                  (check! path (cat "join " name " error " (str r)) (and (c/err-p r) (equal (c/rterr-code (cdr r)) code)))
+                  (check! path (cat "join " name " exchanges " (str (exchanges path))) (equal (exchanges path) want))
+                  (check! path (cat "join " name " frees its tensors") (= (live-count path) 4))
+                  (check! path (cat "join " name " faults fired") (faults-used-p path))))))
+        (down (list "ERR_DIST_NCCL" "link down")))
+    (go "gather-before" nil (lambda (p st) (plan-faults! p 'nccl-allgather! (list down))) "ERR_DIST_NCCL" '((join-poisoned 100)))
+    (go "dispatch-before" nil (lambda (p st) (plan-faults! p 'nccl-alltoall! (list down))) "ERR_DIST_NCCL"
+        '((allgather 100) (join-poisoned 101)))
+    (go "combine-before" nil (lambda (p st) (plan-faults! p 'nccl-alltoall! (list nil down))) "ERR_DIST_NCCL"
+        '((allgather 100) (alltoall 101) (join-poisoned 102)))
+    (c/map-list
+      (lambda (row)
+        (go (at row 0) nil (lambda (p st) (run st "MOE_EP_FAULT" (list (at row 0)))) "ERR_MOE_FAULT_INJECTED" (at row 1)))
+      '(("pre" ((join-poisoned 100))) ("dispatch" ((allgather 100) (join-poisoned 101)))
+        ("combine" ((allgather 100) (alltoall 101) (join-poisoned 102)))
+        ("post" ((allgather 100) (alltoall 101) (alltoall 102)))))
+    (c/map-list
+      (lambda (row)
+        (go (cat "inside-" (str (at row 0))) (list (cons 'fails-in-exchange (at row 0))) (lambda (p st) nil) "ERR_DIST_PEER_REJECTED" (at row 1)))
+      '((100 ((allgather 100))) (101 ((allgather 100) (alltoall 101))) (102 ((allgather 100) (alltoall 101) (alltoall 102)))))
+    (let* ((path (cat dir "/join-empty")) (q (ep-session path 2 0 nil)))
+      (queue-read! path (ep-meta '((0 0 0 0) (0 0 0 0) (0 0 0 0) (0 0 0 0))))
+      (plan-faults! path 'dist-preflight! (list down))
+      (check! path "join of the header exchange"
+              (and (c/err-p (run (at q 0) "MOE_EP_FORWARD" (at q 1))) (equal (exchanges path) '((allgather 100) (join-poisoned 101))))))
+    (let* ((path (cat dir "/join-old")) (q (ep-session path 0 4 nil)))
+      (expect-err! path "a driver that can't clear the flag starts no collective"
+                   (run (make-mockrt path '(dist-clear-preflight!)) "MOE_EP_FORWARD" (at q 1))
+                   "ERR_INTERNAL" "runtime context does not provide dist-clear-preflight!")
+      (check! path "a driver that can't clear the flag aborts and doesn't join" (equal (exchanges path) '((abort-comm nil)))))
+    (case-ep-abort dir down)))
+
+;; A flag that can't be cleared would make the driver skip the poisoned join.
+;; So the module joins nothing then and aborts the communicator of the group,
+;; if the driver can. The error of the request stays the first one.
+(def- case-ep-abort (dir down) -> any (!io !fs !fs-ro !dyn)
+  (let ((go (lambda (name config lacks prep code want)
+              (let* ((path (cat dir "/abort-" name)) (q (ep-session path 0 4 config)) (st (make-mockrt path lacks)))
+                (db-put! path 'preflight t)
+                (queue-read! path (ep-counts 4 128 128 2 8))
+                (prep path st)
+                (let ((r (run st "MOE_EP_FORWARD" (at q 1))) (cs (db-get path 'collectives nil)))
+                  (check! path (cat "abort " name " error " (str r)) (and (c/err-p r) (equal (c/rterr-code (cdr r)) code)))
+                  (check! path (cat "abort " name " calls " (str (exchanges path))) (equal (exchanges path) want))
+                  (check! path (cat "abort " name " names the group")
+                          (c/all-p (lambda (c) (or (not (eq (at c 0) 'abort-comm))
+                                                   (equal (at c 1) '((world . 4) (rank . 0) (comm . 1))))) cs))
+                  (check! path (cat "abort " name " frees its tensors") (= (live-count path) 4))
+                  (check! path (cat "abort " name " faults fired") (faults-used-p path)))))))
+    (go "older" nil '(dist-clear-preflight! dist-abort-comm!) (lambda (p st) nil) "ERR_INTERNAL" nil)
+    ;; Collective 1 succeeds. Then a stage fails, or the driver refuses collective 2, and the flag can't be cleared.
+    (go "dispatch" nil nil
+        (lambda (p st) (progn (run st "MOE_EP_FAULT" (list "dispatch")) (plan-faults! p 'dist-clear-preflight! (list nil down))))
+        "ERR_MOE_FAULT_INJECTED" '((allgather 100) (abort-comm nil)))
+    (go "alltoall" nil nil
+        (lambda (p st) (progn (plan-faults! p 'nccl-alltoall! (list (list "ERR_DIST_TIMEOUT" "link slow")))
+                              (plan-faults! p 'dist-clear-preflight! (list nil nil down))))
+        "ERR_DIST_TIMEOUT" '((allgather 100) (abort-comm nil)))
+    ;; The flag can't be cleared before collective 2. When it can be a moment later, the rank still joins.
+    (go "stuck" nil nil (lambda (p st) (plan-faults! p 'dist-clear-preflight! (list nil down down))) "ERR_DIST_NCCL"
+        '((allgather 100) (abort-comm nil)))
+    (go "again" nil nil (lambda (p st) (plan-faults! p 'dist-clear-preflight! (list nil down))) "ERR_DIST_NCCL"
+        '((allgather 100) (join-poisoned 101)))
+    (go "asked" '((env (ALIEN_ML_DIST_REJECT_TOGETHER . "0"))) nil (lambda (p st) (plan-faults! p 'nccl-alltoall! (list down)))
+        "ERR_DIST_NCCL" '((allgather 100) (abort-comm nil)))))
+
+;; H3. Shutdown gives the split-K buffer back exactly once and returns every
+;; counter and mode to its fresh value, so a new session on the same store
+;; starts clean.
+(def- case-shutdown (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/down")) (st (mock-without path (list (cons 'group (list (cons 'world 4) (cons 'rank 1) (cons 'comm 1)))) '(dist-abort-comm! cublaslt-gemm!)))
+         (sparse (add-all! path (list (list (c/DT-BF16) 65536) (list (c/DT-BF16) 65536) (list (c/DT-U32) 4096) (list (c/DT-BF16) 8192))))
+         (gemm (lambda (name) (expect-ok! path name (run st "SP24_GEMM_BF16" (append sparse (list 64 128 1024))))))
+         (moe (add-all! path (list (list (c/DT-BF16) 2048) (list (c/DT-U32) 32768) (list (c/DT-F32) 2048) (list (c/DT-I32) 16)
+                                   (list (c/DT-I32) 5) (list (c/DT-I32) 16) (list (c/DT-BF16) 2048)))))
+    (gemm "down sparse product")
+    (check! path "down split-K buffer is 16 MiB" (equal (c/map-list (lambda (w) (at w 1)) (db-get path 'ws-live nil)) (list 16777216)))
+    (expect-ok! path "down dstc" (run st "DSTC_MOE_GU" (append moe (list 8 128 256 4 2))))
+    (expect-ok! path "down wide" (run st "Q3_MOE_WIDE" (list "on")))
+    (expect-ok! path "down prepare" (run st "Q3_PREPARE" nil))
+    (queue-read! path (list 0 2 4 6 8))
+    (expect-ok! path "down layer"
+                (run st "MOE_FORWARD"
+                     (append (list "bf16")
+                             (add-all! path (list (list (c/DT-BF16) 512) (list (c/DT-BF16) 16) (list (c/DT-BF16) 131072) (list (c/DT-BF16) 65536)))
+                             (list 4 4 2 128 128))))
+    (expect-err! path "down failed exchange" (run st "MOE_EP_FORWARD" (list 0 5)) "ERR_PARSE" "MOE_EP_FORWARD bad args")
+    (expect-ok! path "down fault armed" (run st "MOE_EP_FAULT" (list "post")))
+    (queue-read! path (c/map-list (lambda (i) 2) (c/iota 16)))
+    (expect-ok! path "down training"
+                (run st "EP8T_MOE_EP_FWD" (append (list 0 50 0 2) (ep8-slots! path nil 0) (list 4 128 128 4 2 0 "16.0" 1 "0.01"))))
+    (db-put! path 'a2a-ms 1.5)
+    (check! path "down stats before" (equal (expect-ok! path "down stats" (run st "EP8T_COMM_STATS" (list 0))) "1.500000 3072 2"))
+    (c/map-list (lambda (kv) (check! path (cat "down stored " (str (car kv))) (assoc (car kv) (db-get path 'state nil)))) (fresh-state))
+    (check! path "down state is used"
+            (c/all-p (lambda (k) (not (equal (state-of path k) (db-field (fresh-state) k))))
+                     '(sp24-ctx dstc-loaded dstc-counts q3-loaded q3-bf16-loaded q3-l3-loaded q3-w4t-loaded q3-wide-ok q3-wide-mode moe-loaded
+                       moe-ep-fault moe-ep-next ep8-loaded ep8-bufs ep8-plans ep8-saved ep8-tmp ep8-gpsum ep8-a2a-ms ep8-a2a-bytes ep8-a2a-calls)))
+    (db-put! path 'a2a-ms 2.5)
+    (m/cuda-moe-shutdown! st)
+    (check! path "down frees all scratch" (null (db-get path 'ws-live nil)))
+    (check-fresh! path "down")
+    (check! path "down counters" (equal (expect-ok! path "down count" (run st "DSTC_COUNT" nil)) "0 0 0 0"))
+    (check! path "down stats" (equal (expect-ok! path "down stats after" (run st "EP8T_COMM_STATS" (list 0))) "0.000000 0 0"))
+    (let ((freed (len (db-get path 'ws-freed nil))))
+      (m/cuda-moe-shutdown! st)
+      (check! path "down twice frees nothing more" (= (len (db-get path 'ws-freed nil)) freed)))
+    (gemm "down sparse product after shutdown")
+    (check! path "down allocates a new split-K buffer" (= (len (db-get path 'ws-live nil)) 1))
+    (set-cfg! path 'capturing t)
+    (let ((syncs (len (db-get path 'syncs nil))))
+      (m/cuda-moe-shutdown! st)
+      (check! path "down inside a capture calls no driver"
+              (and (= (len (db-get path 'syncs nil)) syncs) (= (len (db-get path 'ws-live nil)) 1))))
+    (check-fresh! path "down inside a capture")
+    (let* ((p2 (cat dir "/down-full")) (s2 (mock p2 nil)) (w (add! p2 (c/DT-BF16) 32768)) (cw (add! p2 (c/DT-BF16) 16384)) (mm (add! p2 (c/DT-U32) 1024)))
+      (plan-faults! p2 'rt-ws-acquire! (list (list "ERR_OOM" "full")))
+      (expect-ok! path "down without a split-K buffer" (run s2 "SP24_PRUNE_COMPRESS" (list w cw mm 128 256)))
+      (m/cuda-moe-shutdown! s2)
+      (check! path "down frees no buffer it never got" (and (faults-used-p p2) (null (db-get p2 'ws-freed nil)))))))
+
+;; H4 and M2. The training loader needs only the quantizer, so it works in a
+;; build without the dense engine and the packer. Both loaders give back every
+;; staging buffer when a later one fails.
+(def- case-loaders (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((modules (lambda (p) (fold (lambda (a f) (if (member (at f 1) a) a (append a (list (at f 1))))) nil (db-get p 'fns nil))))
+         (shard (lambda (p) (append (list "fid" 2 0 2 128 128)
+                                    (add-all! p (c/map-list (lambda (i) (if (= (mod i 2) 0) (list (c/DT-U32) 4096) (list (c/DT-F32) 256))) (c/iota 6))))))
+         (layer (lambda (p) (append (list "fid" 3 2 128 128)
+                                    (add-all! p (list (list (c/DT-U32) 8192) (list (c/DT-F32) 512) (list (c/DT-U32) 4096) (list (c/DT-F32) 256))))))
+         (full (list "ERR_OOM" "full")))
+    (let* ((p (cat dir "/load-bare")) (st (mock p (list (cons 'absent '(llama3 w4t))))))
+      (expect-ok! p "shard loads without llama3 and w4t" (run st "EP8T_LOAD_MOE_SHARD_W4" (shard p)))
+      (check! p "shard loads two modules" (equal (modules p) '(ep8-train safetensors)))
+      (check! p "shard loads its six projections" (= (len (db-get p 'st-uploads nil)) 6)))
+    (let* ((p (cat dir "/load-noquant")) (st (mock p (list (cons 'absent '(safetensors))))))
+      (expect-err! p "shard needs the quantizer" (run st "EP8T_LOAD_MOE_SHARD_W4" (shard p)) "ERR_CUDA" "cuModuleLoadDataEx(safetensors) failed"))
+    (let* ((p (cat dir "/load-q3")) (st (mock p (list (cons 'absent '(llama3))))))
+      (expect-ok! p "layer loads without llama3" (run st "Q3_LOAD_MOE_LAYER_W4" (layer p)))
+      (check! p "layer loads two modules" (equal (modules p) '(safetensors w4t))))
+    (c/map-list
+      (lambda (row)
+        (let* ((ep8 (at row 0)) (n (at row 1)) (p (cat dir "/load-full" (if ep8 "e" "q") (str n))) (st (mock p nil))
+               (verb (if ep8 "EP8T_LOAD_MOE_SHARD_W4" "Q3_LOAD_MOE_LAYER_W4")) (args (if ep8 (shard p) (layer p))))
+          (plan-faults! p 'rt-ws-acquire! (append (c/map-list (lambda (i) nil) (c/iota n)) (list full)))
+          (expect-err! p (cat verb " allocation " (str n)) (run st verb args) "ERR_OOM"
+                       (if ep8 "EP8T_LOAD_MOE_SHARD_W4: temp allocation failed"
+                         "Q3_LOAD_MOE_LAYER_W4: temporary device buffer allocation failed"))
+          (check! p (cat verb " allocation " (str n) " leaks nothing")
+                  (and (faults-used-p p) (null (db-get p 'ws-live nil)) (= (len (db-get p 'ws-freed nil)) n)))
+          (expect-ok! p (cat verb " works after allocation " (str n)) (run st verb args))
+          (check! p (cat verb " leaves no staging " (str n)) (null (db-get p 'ws-live nil)))))
+      '((t 0) (t 1) (nil 0) (nil 1) (nil 2)))))
+
+;; M1. A synchronization or synchronous copy that fails with a collective
+;; timeout keeps that code and its text, and one that poisoned the session
+;; says so. Any other failure is ERR_CUDA. The rows name the operation that
+;; fails, how many calls pass before it, and the text of this module.
+(def- case-sync-codes (dir) -> any (!io !fs !fs-ro !dyn)
+  (c/map-list
+    (lambda (row)
+      (c/map-list
+        (lambda (code)
+          (let* ((name (cat (at row 0) " " code)) (path (cat dir "/sync-" (at row 0) "-" code)) (ep (at row 1))
+                 (q (if ep (ep-session path 0 4 nil) (list (mock path nil) nil)))
+                 (args (if ep (at q 1)
+                         (append (add-all! path (list (list (c/DT-F32) 1024) (list (c/DT-I32) 5) (list (c/DT-F32) 131072) (list (c/DT-F32) 65536)))
+                                 (list 8 4 128 128))))
+                 (before (live-count path)))
+            (if (eq (at row 2) 'cu-read-i32s) nil
+              (queue-read! path (if ep (ep-counts 4 128 128 2 8) (list 0 2 4 6 8))))
+            (plan-faults! path (at row 2) (append (c/map-list (lambda (i) nil) (c/iota (at row 3))) (list (list code "driver text"))))
+            (expect-err! path name (run (at q 0) (if ep "MOE_EP_FORWARD" "MOE_GROUPED_GEMM_F32") args)
+                         code (if (equal code "ERR_DIST_TIMEOUT") "driver text" (at row 4)))
+            (check! path (cat name " fired") (faults-used-p path))
+            (check! path (cat name " joins its peers")
+                    (equal (c/map-list (lambda (x) (at x 1)) (keep-joins (exchanges path))) (at row 5)))
+            (if (equal code "ERR_SESSION_POISONED") nil
+              (check! path (cat name " frees its tensors") (= (live-count path) before)))))
+        (list "ERR_DIST_TIMEOUT" "ERR_SESSION_POISONED" "ERR_CUDA")))
+    (list (list "offset-sync" nil 'cu-stream-sync! 0 "MoE offset synchronization failed" nil)
+          (list "offset-copy" nil 'cu-read-i32s 0 "MoE offset copy failed" nil)
+          (list "completion" nil 'cu-stream-sync! 1 "MoE completion failed" nil)
+          (list "count-copy" t 'cu-memcpy-d2d! 0 "MoE dispatch copy failed" '(100))
+          (list "count-readback" t 'cu-read-i32s 0 "MoE count readback failed" '(101))
+          (list "ep-completion" t 'cu-stream-sync! 0 "MoE completion failed" nil))))
+
+;; The poisoned joins among (kind sequence) rows.
+(def- keep-joins (xs) -> any
+  (cond ((null xs) nil)
+        ((eq (at (car xs) 0) 'join-poisoned) (cons (car xs) (keep-joins (cdr xs))))
+        (t (keep-joins (cdr xs)))))
+
+;; An error that came before the completion keeps its own code when only the
+;; completion times out.
+(def- case-sync-order (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/sync-order")) (st (mock path nil)) (x (add! path (c/DT-F32) 16)))
+    (plan-faults! path 'cu-stream-sync! (list (list "ERR_DIST_TIMEOUT" "driver text")))
+    (expect-err! path "an earlier error outlives a timeout" (run st "MOE_ROUTER_TOPK" (list x 9 4 2)) "ERR_INVALID_ARG"
+                 "MoE tensor dtype, device, or size mismatch")
+    (check! path "an earlier error synchronizes" (faults-used-p path))))
+
+;; M3. Pinning capture slots on a poisoned session is an error, with and
+;; without the operation in the driver, and never reaches the driver. A verb
+;; whose pinning fails launches nothing.
+(def- case-capture (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/capture")) (st (mock path nil)) (bare (make-mockrt path '(capture-slots!))))
+    (check! path "capture slots of a live session" (and (c/ok-p (c/capture-slots! st (list 1))) (c/ok-p (c/capture-slots! bare (list 1)))))
+    (db-put! path 'poisoned t)
+    (expect-err! path "capture slots of a poisoned session" (c/capture-slots! st (list 1)) "ERR_SESSION_POISONED" "session is poisoned")
+    (expect-err! path "capture slots of a poisoned session without graphs" (c/capture-slots! bare (list 1)) "ERR_SESSION_POISONED" "session is poisoned")
+    (c/map-list
+      (lambda (row)
+        (let* ((verb (at row 0)) (p (cat dir "/capture-" verb)) (s2 (mock p nil)) (args (append (add-all! p (at row 1)) (at row 2))))
+          (expect-ok! p (cat verb " before capture") (run s2 verb args))
+          (set-cfg! p 'capturing t)
+          (let ((n (len (launches p))))
+            (plan-faults! p 'capture-slots! (list (list "ERR_OOM" "table full") (list "ERR_SESSION_POISONED" "session is poisoned")))
+            (expect-err! p (cat verb " pin fails") (run s2 verb args) (at (at row 3) 0) (at (at row 3) 1))
+            (expect-err! p (cat verb " pin finds a poisoned session") (run s2 verb args) "ERR_SESSION_POISONED" "session is poisoned")
+            (check! p (cat verb " launches nothing without its pins") (and (faults-used-p p) (= (len (launches p)) n))))))
+      (list (list "SP24_GEMM_BF16" (list (list (c/DT-BF16) 1024) (list (c/DT-BF16) 2048) (list (c/DT-U32) 128) (list (c/DT-BF16) 1024))
+                  (list 16 64 64) (list "ERR_OOM" "table full"))
+            (list "DSTC_ROUTE" (list (list (c/DT-F32) 32) (list (c/DT-F32) 8) (list (c/DT-I32) 8) (list (c/DT-F32) 8))
+                  (list 4 8 2 2 2 1 "1.0") (list "ERR_OOM" "table full"))
+            (list "Q3_MOE_BF16_GATE_UP_SILU" (list (list (c/DT-BF16) 2048) (list (c/DT-I32) 16) (list (c/DT-BF16) 262144) (list (c/DT-BF16) 4096))
+                  (list 8 2 4 256 128) (list "ERR_INVALID_ARG" "Q3_MOE_BF16_GATE_UP_SILU: capture slot pin failed"))))))
+
+;; L1. A verb whose module fails to load tries the load once. The first try
+;; stops at the entry that fails, so the resolved entries count the tries.
+(def- case-load-once (dir) -> any (!io !fs !fs-ro !dyn)
+  (let ((tries (lambda (p) (len (db-get p 'fns nil)))) (msg "cuModuleLoadDataEx(ep8t) failed"))
+    (c/map-list
+      (lambda (row)
+        (let* ((p (cat dir "/once-" (at row 0))) (st (mock p (at row 1))) (args (ep8-args p nil 0 1 4 0)))
+          (expect-err! p (cat "forward without a module, " (at row 0)) (run st "EP8T_MOE_EP_FWD" args) "ERR_CUDA" msg)
+          (check! p (cat "forward loads once, " (at row 0) ": " (str (tries p))) (= (tries p) (at row 2)))
+          (expect-err! p (cat "prepare without a module, " (at row 0)) (run st "EP8T_PREPARE" nil) "ERR_CUDA" msg)
+          (check! p (cat "prepare loads once, " (at row 0)) (= (tries p) (* 2 (at row 2))))
+          (check! p (cat "a failed load launches nothing, " (at row 0)) (and (null (launches p)) (null (db-get p 'ws nil))))))
+      (list (list "absent" (list (cons 'absent '(ep8-train))) 1)
+            (list "entry" (list (cons 'null-fn "ep8t_build_perm")) 5)))))
+
+;; ---- overlapping operands ----
+
+;; Every pair (output other) with at least one output, each pair once.
+(def- alias-pairs (outs n) -> any (!io !fs !fs-ro !dyn)
+  (fold (lambda (acc o)
+          (append acc
+                  (fold (lambda (a j) (if (or (= j o) (and (< j o) (member j outs))) a (append a (list (list o j))))) nil (c/iota n))))
+        nil outs))
+
+;; Allocates operands far apart, so that a tensor laid over one of them can't
+;; touch another. A nil spec is a null handle.
+(def- spread! (path specs) -> any (!io !fs !fs-ro !dyn)
+  (c/map-list
+    (lambda (q)
+      (if (null q)
+        "0"
+        (progn (db-put! path 'next-ptr (+ (db-get path 'next-ptr 4611686018428436480) 4294967296))
+               (add! path (at q 0) (at q 1)))))
+    specs))
+
+;; Runs a verb with output o moved to off bytes from the start of operand j,
+;; or from its end when from-end holds. The verb must refuse with msg.
+(def- alias-try! (path (st MockRt) verb pre hs post o j from-end off msg) -> any (!io !fs !fs-ro !dyn)
+  (let* ((so (find-slot path (c/parse-u64 (at hs o)))) (sj (find-slot path (c/parse-u64 (at hs j)))) (h (+ (db-get path 'next-handle 0) 1))
+         (base (+ (c/slot-dev-ptr sj) (if from-end (c/slot-nbytes sj) 0) off))
+         (over (c/make-slot h (c/slot-dtype so) (c/slot-numel so) (c/slot-nbytes so) (c/slot-shape so) t 0 base nil)))
+    (db-put! path 'next-handle h)
+    (db-log! path 'slots over)
+    (let ((r (run st verb (append pre (c/list-set hs o h) post))))
+      (db-put! path 'slots (drop-slot h (db-get path 'slots nil)))
+      (check! path (cat verb " refuses operand " (str o) " over " (str j) " at " (if from-end "end " "") (str off))
+              (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_INVALID_ARG") (equal (c/rterr-msg (cdr r)) msg))))))
+
+;; One verb: every output laid over every other operand is refused and starts
+;; nothing. The same arguments without overlap then work, so the refusals
+;; can't come from anything else.
+(def- alias-verb! (path (st MockRt) row) -> any (!io !fs !fs-ro !dyn)
+  (let* ((verb (at row 0)) (hs (spread! path (at row 2))) (pre (at row 1)) (post (at row 3)) (before (launches path)))
+    (c/map-list
+      (lambda (q)
+        (if (or (equal (at hs (at q 0)) "0") (equal (at hs (at q 1)) "0")) nil
+          (alias-try! path st verb pre hs post (at q 0) (at q 1) nil 0 (at row 5))))
+      (alias-pairs (at row 4) (len hs)))
+    (check! path (cat verb " refuses before it launches") (equal (launches path) before))
+    (expect-ok! path (cat verb " accepts separate operands") (run st verb (append pre hs post)))
+    hs))
+
+;; Every verb with outputs in the sparse, tensor-core, serving and training
+;; families, as (verb leading-args operands trailing-args outputs message).
+(def- alias-table () -> list
+  (let ((bf (c/DT-BF16)) (f (c/DT-F32)) (i (c/DT-I32)) (u (c/DT-U32)))
+    (list
+      (list "SP24_PRUNE_COMPRESS" nil (list (list bf 32768) (list bf 16384) (list u 1024)) (list 128 256) (list 1 2) "SP24 output must not alias inputs")
+      (list "SP24_DECOMPRESS" nil (list (list bf 16384) (list u 1024) (list bf 32768)) (list 128 256) (list 2) "SP24 output must not alias inputs")
+      (list "SP24_GEMM_BF16" nil (list (list bf 1024) (list bf 2048) (list u 128) (list bf 1024)) (list 16 64 64) (list 3) "SP24 output must not alias inputs")
+      (list "SP24_GEMM_FP16" nil (list (list (c/DT-F16) 1024) (list (c/DT-F16) 2048) (list u 128) (list (c/DT-F16) 1024)) (list 16 64 64) (list 3)
+            "SP24 output must not alias inputs")
+      (list "DSTC_MOE_GU" nil (list (list bf 2048) (list u 32768) (list f 2048) (list i 16) (list i 5) (list i 16) (list bf 2048)) (list 8 128 256 4 2)
+            (list 4 5 6) "DSTC_MOE_GU: offs / pairs / inter must be distinct and must not alias an input")
+      (list "DSTC_MOE_DN" nil (list (list bf 2048) (list u 16384) (list f 1024) (list i 16) (list f 16) (list i 5) (list i 16) (list f 4096) (list bf 2048))
+            (list 8 256 128 4 2) (list 7 8) "DSTC_MOE_DN: dtmp / out must be distinct and must not alias an input")
+      (list "Q3_QKNORM_ROPE_KV_WRITE_BF16" nil
+            (list (list bf 12288) (list bf 64) (list bf 64) (list f 256) (list f 256) (list i 8) (list bf 8192) (list bf 16384) (list bf 16384))
+            (list 8 4 2 64 16 "0.000001") (list 6 7 8) "Q3_QKNORM_ROPE_KV_WRITE_BF16: dims/dtype/shape/aliasing error")
+      (list "Q3_QKNORM_QKV_BF16" nil (list (list bf 12288) (list bf 64) (list bf 64)) (list 8 4 2 64 "0.000001") (list 0)
+            "Q3_QKNORM_QKV_BF16: dims/shape/aliasing error")
+      (list "Q3_MOE_ROUTE_TOPK" nil (list (list bf 64) (list i 16) (list f 16)) (list 8 8 2 1) (list 1 2) "Q3_MOE_ROUTE_TOPK: dims/dtype/shape/aliasing error")
+      (list "Q3_MOE_GROUP" nil (list (list i 16) (list i 9) (list i 16)) (list 8 8 2) (list 1 2) "Q3_MOE_GROUP: dims/dtype/shape/aliasing error")
+      (list "Q3_MOE_W4_GATE_UP_SILU" nil (list (list bf 2048) (list u 32768) (list f 2048) (list i 16) (list i 5) (list i 16) (list bf 2048))
+            (list 8 128 256 4 2) (list 4 5 6) "Q3_MOE_W4_GATE_UP_SILU: dims/dtype/shape/aliasing mismatch")
+      (list "Q3_MOE_W4_GATE_UP_SILU" nil (list (list bf 2048) (list u 32768) (list f 2048) (list i 16) nil nil (list bf 2048))
+            (list 8 128 256 4 2) (list 6) "Q3_MOE_W4_GATE_UP_SILU: dims/dtype/shape/aliasing mismatch")
+      (list "Q3_MOE_W4_DOWN_ACC" nil
+            (list (list bf 2048) (list u 16384) (list f 1024) (list i 16) (list f 16) (list i 5) (list i 16) (list f 4096) (list bf 2048))
+            (list 8 256 128 4 2) (list 5 6 7 8) "Q3_MOE_W4_DOWN_ACC: dims/dtype/shape/aliasing mismatch")
+      (list "Q3_MOE_W4_DOWN_ACC" nil (list (list bf 2048) (list u 16384) (list f 1024) (list i 16) (list f 16) nil nil nil (list bf 2048))
+            (list 8 256 128 4 2) (list 8) "Q3_MOE_W4_DOWN_ACC: dims/dtype/shape/aliasing mismatch")
+      (list "Q3_MOE_ROUTER_GEMV_BF16" nil (list (list bf 2048) (list bf 1024) (list f 32)) (list 8 4 256) (list 2)
+            "Q3_MOE_ROUTER_GEMV_BF16: dims/dtype/shape/aliasing mismatch")
+      (list "Q3_MOE_BF16_GATE_UP_SILU" nil (list (list bf 2048) (list i 16) (list bf 262144) (list bf 4096)) (list 8 2 4 256 128) (list 3)
+            "Q3_MOE_BF16_GATE_UP_SILU: dtype/shape/aliasing mismatch")
+      (list "Q3_MOE_BF16_DOWN_ACC" nil (list (list bf 4096) (list i 16) (list f 16) (list bf 131072) (list bf 1024)) (list 8 2 4 256 128) (list 4)
+            "Q3_MOE_BF16_DOWN_ACC: dtype/shape/aliasing mismatch")
+      (list "Q3_LOAD_MOE_LAYER_W4" (list "fid" 3 2 128 128) (list (list u 8192) (list f 512) (list u 4096) (list f 256)) nil (list 0 1 2 3)
+            "Q3_LOAD_MOE_LAYER_W4: dim / slice / buffer mismatch")
+      (list "EP8T_W4_QUANT_SYNTH" nil (list (list bf 16384) (list u 2048) (list f 128)) (list 128 128) (list 1 2)
+            "EP8T_W4_QUANT_SYNTH: invalid args, dtype, shape, or aliasing")
+      (list "EP8T_AUXFREE_BIAS_UPD" nil (list (list i 8) (list f 8)) (list 8 "0.001" "1.0") (list 1)
+            "EP8T_AUXFREE_BIAS_UPD: invalid args, dtype, shape, or aliasing")
+      (list "EP8T_LOAD_MOE_SHARD_W4" (list "fid" 2 0 2 128 128) (list (list u 4096) (list f 256) (list u 4096) (list f 256) (list u 4096) (list f 256))
+            nil (list 0 1 2 3 4 5) "EP8T_LOAD_MOE_SHARD_W4: invalid args, dtype, shape, or aliasing"))))
+
+;; Operands of a training verb with adapters of rank 8, as (dtype numel).
+(def- ep8-specs (bwd) -> any
+  (let ((bf (c/DT-BF16)) (f (c/DT-F32)) (i (c/DT-I32)) (u (c/DT-U32)))
+    (append (list (list bf 512) (list bf 512) (if bwd (list bf 512) (list f 4)))
+            (list (list u 8192) (list f 512) (list u 8192) (list f 512) (list u 8192) (list f 512))
+            (c/map-list (lambda (n) (list bf 4096)) (c/iota 6))
+            (if bwd
+              (append (list (list f 16) (list i 8) (list f 8) (list i 8) (list bf 1024) (list bf 512) (list f 512))
+                      (c/map-list (lambda (n) (list f 4096)) (c/iota 6)))
+              (list (list f 16) (list i 8) (list f 8) (list i 8) (list i 8) (list bf 1024) (list bf 512) (list f 1) (list i 4))))))
+
+;; Overlap of operands in all families. The training verbs come last: the
+;; backward needs the plan of a forward, and only a run that starts uses it up.
+(def- case-alias (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/alias")) (st (mock path nil)) (msg "EP8T_MOE_EP: dtype/shape/aliasing mismatch")
+         (shape (list 4 128 128 4 2 8 "16.0" 1 "0.01")))
+    (c/map-list (lambda (row) (alias-verb! path st row)) (alias-table))
+    (let* ((p2 (cat dir "/alias-ep8")) (s2 (mock p2 nil)))
+      (queue-read! p2 (list 2 2 2 2))
+      (alias-verb! p2 s2 (list "EP8T_MOE_EP_FWD" (list -1 0 0 1) (ep8-specs nil) shape (c/drop-n (c/iota 24) 15) msg))
+      (alias-verb! p2 s2 (list "EP8T_MOE_EP_BWD" (list -1 0 0) (ep8-specs t) shape (c/drop-n (c/iota 28) 20) msg)))
+    (case-alias-edges path st)))
+
+;; The edges of an overlap: one shared element at either end is refused, and
+;; operands that only touch are fine.
+(def- case-alias-edges (path (st MockRt)) -> any (!io !fs !fs-ro !dyn)
+  (let* ((hs (spread! path (list (list (c/DT-BF16) 16384) (list (c/DT-U32) 1024) (list (c/DT-BF16) 32768)))) (post (list 128 256))
+         (msg "SP24 output must not alias inputs") (s0 (find-slot path (c/parse-u64 (at hs 0)))))
+    (alias-try! path st "SP24_DECOMPRESS" nil hs post 2 0 t -16 msg)
+    (alias-try! path st "SP24_DECOMPRESS" nil hs post 2 0 nil (- 16 65536) msg)
+    (c/map-list
+      (lambda (base)
+        (let ((h (+ (db-get path 'next-handle 0) 1)))
+          (db-put! path 'next-handle h)
+          (db-log! path 'slots (c/make-slot h (c/DT-BF16) 32768 65536 (list 32768) t 0 base nil))
+          (expect-ok! path "SP24_DECOMPRESS accepts operands that touch" (run st "SP24_DECOMPRESS" (append (c/list-set hs 2 h) post)))))
+      (list (+ (c/slot-dev-ptr s0) (c/slot-nbytes s0)) (- (c/slot-dev-ptr s0) 65536)))))
+
+;; Module state of a session by key.
+(def- state-of (path key) -> any (!io !fs !fs-ro !dyn) (db-field (db-get path 'state nil) key))
+
+;; Value of a key in an association list, or nil.
+(def- db-field (kvs key) -> any (let ((hit (assoc key kvs))) (if hit (cdr hit) nil)))
+
+;; Entry points of the modules this runtime loads, with their signatures.
+(def- load-sigs! (dir) -> any (!io !fs !fs-ro !exec !try !dyn)
+  (let ((sigs (load-ptx-sigs
+                (list (list "moe" "emit_moe" "emit-moe-ptx")
+                      (list "moe-w4-tc" "emit_moe_w4_tc" "emit-moe-w4-tc-ptx")
+                      (list "qwen3-moe" "emit_qwen3_moe" "emit-qwen3-moe-ptx")
+                      (list "q3-bf16" "emit_q3_bf16_moe" "emit-q3-bf16-moe-ptx")
+                      (list "ep8-train" "emit_ep8_train" "emit-ep8-train-ptx")
+                      (list "sparse24" "emit_sparse24" "emit-sparse24-ptx")
+                      (list "safetensors" "emit_safetensors"
+                            "emit-safetensors-ptx")
+                      (list "w4t" "emit_quant_w4_turbo" "emit-w4-turbo-ptx")
+                      (list "llama3" "emit_llama3" "emit-llama3-ptx")))))
+    (db-write! (cat dir "/sigs")
+               (list (cons 'sigs (c/map-list (lambda (k) (cons k (get sigs k)))
+                                             (map-keys sigs)))))))
+
+;; Runs everything in a directory of its own and reports one line.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !dyn)
+  (sh/with-temp-dir "cuda_moe_test" (lambda ((d str)) -> i64 (run-all d))))
+
+;; Arguments of launches, matrix products, copies (target source bytes), fills
+;; (target bytes) and uploads (target count first-words) as (case entry
+;; occurrence text), in the order of the PTX parameters. A product lists a b c, then m n k, the
+;; two transpose flags, alpha and beta. The texts were checked against the
+;; parameter names of the emitted entries; show-args explains the operands.
+(def- arg-table () -> list
+  '(
+    (sp24 "sp24_prune_compress_bf16" 0 "t1 t2 t3 128 256")
+    (sp24 "sp24_decompress_bf16" 0 "t2 t3 t4 128 256")
+    (sp24 "sp24_gemm_bf16_128x64_sk" 0 "t5 t6 t7 w0 64 128 1024")
+    (sp24 "sp24_sk_reduce_bf16" 0 "w0 t8 8192 4")
+    (sp24 "sp24_gemm_fp16_64x64_gen" 0 "t9 t10 t11 t12 16 64 64")
+    (dstc "ds_moe_w4_tc_route" 0 "t13 t14 t15 t16 8 2 2 2 1 1.0")
+    (q3 "q3_qknorm_rope_kv_write_bf16" 0 "t1 0 0 t2 t3 t4 t5 t6 t7 8 4 2 64 16 128 1.0e-6")
+    (q3 "q3_qknorm_qkv_bf16" 0 "t8 0 0 8 4 2 64 1.0e-6")
+    (q3 "q3_moe_route_topk_bf16" 0 "t9 t10 t11 8 8 2 1")
+    (q3 "q3_moe_group_tokens" 0 "t10 t12 t13 8 8 2")
+    (q3 "q3_moe_w4_gate_up_silu_direct" 0 "t26 t15 t16 t27 t28 2 256 256 4 2")
+    (q3 "q3_moe_router_gemv_bf16" 0 "t14 t29 t30 8 4 256")
+    (q3 "st_quant_w4" 0 "w0 1 w1 t36 128 128 128 0 w2")
+    (q3 "w4t_pack" 0 "w1 t35 256 128 128")
+    (moe "moe_route_f32" 0 "t1 t3 t4 t5 t6 4 4 2")
+    (moe "moe_aux_parts" 0 "t5 t6 t10+16 4 4 0.125")
+    (moe "moe_prefix" 0 "t6 t10+16 t7 t10 t9 4 8 1")
+    (moe "moe_layout" 0 "t3 t10 t8 8")
+    (moe "moe_permute_f32x4" 0 "t2 t8 t11 8 2 128")
+    (moe "moe_combine_f32x4" 0 "t11 t8 t4 t12 4 2 128")
+    (moe "moe_combine_f32x4" 1 "t11 t8 0 t13 4 2 128")
+    (moe "fill" 2 "t14 4096")
+    (moe "fill" 3 "t26+262144 131072")
+    (moe "fill" 4 "t27+131072 65536")
+    (moe "moe_unperm_bwd_f32x4" 0 "t2 t11 t8 t4 t14 t15 8 2 128")
+    (moe "moe_router_bwd" 0 "t5 t3 t4 t6 t4 t16 4 4 2 0.00125")
+    (moe "gemm" 0 "t17 t19 t23 (2 256 128 nil t 1.0 0.0)")
+    (moe "gemm" 1 "t17+1024 t19+131072 t23+2048 (2 256 128 nil t 1.0 0.0)")
+    (moe "moe_swiglu_f32" 0 "t23 t24 1024 128")
+    (moe "gemm" 4 "t24 t20 t22 (2 128 128 nil t 1.0 0.0)")
+    (moe "gemm" 11 "t21 t20 t30 (2 128 128 nil nil 1.0 0.0)")
+    (moe "gemm" 12 "t21 t29 t27 (128 128 2 t nil 1.0 0.0)")
+    (moe "moe_swiglu_bwd_f32" 0 "t28 t30 1024 128")
+    (moe "gemm" 17 "t28 t19 t25 (2 128 256 nil nil 1.0 0.0)")
+    (moe "gemm" 18 "t28 t17 t26 (256 128 2 t nil 1.0 0.0)")
+    (moe "moe_route_bf16" 0 "t32 t35 t36 t37 t38 4 4 2")
+    (moe "moe_permute_bf16x8" 0 "t31 t40 t43 8 2 128")
+    (moe "moe_swiglu_bf16" 0 "t45 t46 1024 128")
+    (moe "moe_combine_bf16x8" 0 "t44 t40 t36 t47 4 2 128")
+    (ep "upload" 0 "t14 133 (4 128 128 2 8 0)")
+    (ep "copy" 0 "t14+20 t8 16")
+    (ep "moe_copy_spans" 0 "t13>t16:512 t13+512>t16+512:512 t13+1024>t16+1024:512 t13+1536>t16+1536:512")
+    (ep "moe_copy_spans" 1 "t17>t18:512 t17+512>t18+512:512 t17+1024>t18+1024:512 t17+1536>t18+1536:512")
+    (ep "moe_copy_spans" 2 "t19>t16:512 t19+512>t16+512:512 t19+1024>t16+1024:512 t19+1536>t16+1536:512")
+    (ep "moe_copy_spans" 3 "t22>t13:512 t22+512>t13+512:512 t22+1024>t13+1024:512 t22+1536>t13+1536:512")
+    (ep-empty "upload" 0 "t5 133 (4 128 128 2 8 0)")
+    (ep-empty "moe_copy_spans" 0 "zero>t7:1536 zero>t7+1536:1536 zero>t7+3072:1536 zero>t7+4608:1536")
+    (ep-empty "moe_copy_spans" 1 "t8>t9:512 t8+1536>t9+512:1024 t8+4608>t9+1536:512")
+    (ep-empty "moe_copy_spans" 2
+              "t10>t7:512 t10+512>t7+1536:1024 t10+1536>t7+4608:512 zero>t7+512:1024 zero>t7+2560:512 zero>t7+3072:1536 zero>t7+5120:1024")
+    (ep-idle "moe_copy_spans" 1 "zero>t7:2048 zero>t7+2048:2048 zero>t7+4096:2048 zero>t7+6144:2048")
+    (ep8 "ep8t_w4_quant_g128" 0 "t1 1 t2 t3 128 128")
+    (ep8 "ep8t_auxfree_bias_upd" 0 "t4 t5 8 0.001 1.0")
+    (ep8 "st_quant_w4" 0 "w0 1 t6 t7 128 128 128 0 w1")
+    (ep8 "gemm" 0 "t12 t13 w2 (4 4 128 nil t 1.0 0.0)")
+    (ep8 "ep8t_route_fwd" 0 "w2 0 t20 t21 t22 t29 t30 4 4 2 1")
+    (ep8 "ep8t_aux_loss_calc" 0 "t28 t30 t27 4 4 2 0.01")
+    (ep8 "ep8t_build_perm" 0 "t21 w3 t23 t24 8 4")
+    (ep8 "ep8t_gather_rows_bf16" 0 "t12 t24 w4 8 128 2")
+    (ep8 "ep8t_copy_spans_bf16" 0 "w5 w6 w12 4 128 0")
+    (ep8 "upload" 0 "t28 4 (2 2 2 2)")
+    (ep8 "upload" 1 "w3 5 (0 2 4 6 8)")
+    (ep8 "upload" 2 "w12 12 (0 0 2 2 2 2)")
+    (ep8 "copy" 0 "w5 w4 2048")
+    (ep8 "copy" 1 "t25 w5 2048")
+    (ep8 "copy" 2 "w17 w14 2048")
+    (ep8 "copy" 3 "w23 w17 2048")
+    (ep8 "copy" 5 "w29 w5 2048")
+    (ep8 "copy" 7 "w30 t66 2048")
+    (ep8 "copy" 8 "w31 t61 64")
+    (ep8 "copy" 9 "w32 t62 32")
+    (ep8 "copy" 10 "w33 t63 32")
+    (ep8 "copy" 11 "w34 t64 32")
+    (ep8 "ep8t_w4_dequant_bf16" 0 "t14 t15 w11 512 128")
+    (ep8 "gemm" 1 "w6 w11 w8 (2 128 128 nil t 1.0 0.0)")
+    (ep8 "ep8t_swiglu_fwd_bf16" 0 "w8 w9 w10 1024")
+    (ep8 "ep8t_combine_fwd_bf16" 0 "t25 t23 t22 t26 4 128 2")
+    (ep8 "ep8t_combine_bwd_bf16" 0 "t33 t44 t43 t42 w14 w13 4 128 2")
+    (ep8 "ep8t_route_bwd" 0 "t40 t41 t42 w13 w16 w15 4 4 2 1 0.00125")
+    (ep8 "ep8t_swiglu_bwd_bf16" 0 "w8 w9 w20 w21 w22 1024")
+    (ep8 "ep8t_scatter_dx_bf16" 0 "w23 t43 t45 4 128 2")
+    (ep8 "gemm" 11 "w24 t55 w28 (2 8 128 nil t 1.0 0.0)")
+    (ep8 "gemm" 12 "w28 t56 w25 (2 128 8 nil t 16.0 1.0)")
+    (ep8 "gemm" 13 "w24 w11 w26 (2 128 128 nil t 1.0 0.0)")
+    (ep8 "gemm" 26 "w18 w11 w20 (2 128 128 nil nil 1.0 0.0)")
+    (ep8 "gemm" 27 "w18 t86 w35 (2 8 128 nil nil 1.0 0.0)")
+    (ep8 "gemm" 28 "w35 t85 w20 (2 128 8 nil nil 16.0 1.0)")
+    (ep8 "gemm" 29 "w27 t85 w28 (2 8 128 nil t 1.0 0.0)")
+    (ep8 "gemm" 30 "w18 w28 t99 (128 8 2 t nil 16.0 0.0)")
+    (ep8 "gemm" 31 "w35 w27 t98 (8 128 2 t nil 16.0 0.0)")
+    (ep8 "gemm" 36 "w21 w28 t95 (128 8 2 t nil 16.0 0.0)")
+    (ep8 "gemm" 37 "w35 w24 t94 (8 128 2 t nil 16.0 0.0)")
+    (ep8 "gemm" 42 "w22 w28 t97 (128 8 2 t nil 16.0 0.0)")
+    (ep8 "gemm" 43 "w35 w24 t96 (8 128 2 t nil 16.0 0.0)")
+    (ep8 "gemm" 44 "w15 t73 t92 (4 128 4 nil nil 1.0 1.0)")
+    (extra "moe_swiglu_bf16" 0 "t7 t8 1024 128")
+    (extra "moe_swiglu_bwd_bf16" 0 "t12 t14 1024 128")
+    (extra "q3_moe_group_tokens" 0 "t18 t19 t20 64 4 2")
+    (extra "q3_moe_w4_gate_up_silu_tcw" 0 "t15 t16 t17 t19 t20 t21 64 256 256 4 2")
+    (extra "ds_moe_w4_tc_group" 0 "t25 t26 t27 128 4")
+    (extra "ds_moe_w4_tc_gu_n32" 0 "t22 t23 t24 t26 t27 t28 64 256 256 4 2 0 4294967295")
+    (dims "ds_moe_w4_tc_group" 0 "t4 t5 t6 16 4")
+    (dims "ds_moe_w4_tc_gu_n8" 0 "t1 t2 t3 t5 t6 t7 8 128 256 4 2 0 4294967295")
+    (dims "ds_moe_w4_tc_dn_n8" 0 "t7 t8 t9 t10 t5 t6 t11 8 256 128 4 2 0 4294967295")
+    (dims "ds_moe_w4_tc_reduce" 0 "t11 t4 t12 8 256 4 2")
+    (dims "q3_moe_group_tokens" 0 "t4 t5 t6 8 4 2")
+    (dims "q3_moe_w4_gate_up_silu_tc16" 0 "t1 t2 t3 t5 t6 t7 8 128 256 4 2")
+    (dims "q3_moe_w4_down_tc16" 0 "t7 t8 t9 t10 t5 t6 t11 8 256 128 4 2")
+    (dims "q3_moe_reduce_topk_ids_bf16" 0 "t11 t4 t12 8 256 2 4")
+    (dims "q3_moe_bf16_gate_up_silu" 0 "t1 t4 t14 t13 8 2 4 256 128")
+    (dims "q3_moe_bf16_down_acc" 0 "t13 t4 t10 t14 t12 8 2 4 256 128")))
+
+;; Compares each row of the table with what its case launched.
+(def- check-args (dir rows) -> any (!io !fs !fs-ro !dyn)
+  (if (null rows)
+    nil
+    (let* ((q (car rows)) (path (cat dir "/" (str (at q 0)))) (got (nth-shown (db-get path 'shown nil) (at q 1) (at q 2))))
+      (check! path (cat "arguments of " (str (at q 0)) " " (at q 1) " " (str (at q 2)) ": " (str got)) (equal got (at q 3)))
+      (check-args dir (cdr rows)))))
+
+;; Argument text of occurrence n of an entry, or nil.
+(def- nth-shown (xs name n) -> any
+  (cond ((null xs) nil)
+        ((not (equal (at (car xs) 0) name)) (nth-shown (cdr xs) name n))
+        ((= n 0) (at (car xs) 1))
+        (t (nth-shown (cdr xs) name (- n 1)))))
+
+;; Runs every case with its databases in dir.
+(def- run-all (dir) -> i64 (!io !fs !fs-ro !exec !try !dyn)
+  (progn
+    (load-sigs! dir)
+    (db-write! (cat dir "/checks") nil)
+    (case-sp24 dir)
+    (case-dstc dir)
+    (case-q3 dir)
+    (case-moe dir)
+    (case-moe-ep dir)
+    (case-ep8 dir)
+    (case-extra dir)
+    (case-dims dir)
+    (case-register dir)
+    (case-overflow dir)
+    (case-null dir)
+    (case-poison dir)
+    (case-buf-grow dir)
+    (case-ep-empty dir)
+    (case-ep-join dir)
+    (case-shutdown dir)
+    (case-loaders dir)
+    (case-sync-codes dir)
+    (case-sync-order dir)
+    (case-capture dir)
+    (case-load-once dir)
+    (case-alias dir)
+    (check-args dir (arg-table))
+    (let ((failed (db-get (cat dir "/checks") 'failed nil))
+          (passed (db-get (cat dir "/checks") 'passed 0)))
+      (if (null failed)
+        (progn (print (cat "PASS cuda_moe_test: " (str (len (m/cuda-moe-verb-names))) " verbs, " (str passed) " checks")) 0)
+        (progn (print (cat "FAIL cuda_moe_test: " (str passed)
+                           " passed, failures:"))
+               (print failed)
+               1)))))
