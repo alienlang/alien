@@ -5,7 +5,8 @@
 ;;;   3. Batched UDP I/O (udp-send-batch / udp-recv-batch via recvmmsg/sendmmsg) over IPv4 and IPv6.
 ;;;   4. RFC 9438 CUBIC fixed-point cwnd curve, beta=0.7 multiplicative decrease, fast convergence, and HyStart++.
 ;;;   5. RFC 9000 Section 9 active connection migration (PATH_CHALLENGE/PATH_RESPONSE, 3x anti-amplification, spoof rejection).
-;;;   6. Live external OpenSSL 3.5.9 s_client -quic interop (both AES-128-GCM and ChaCha20-Poly1305).
+;;;   6. Frame decoders, the ACK encoder, the receive window, flow credit and CUBIC steps against reference models.
+;;;   7. Live external OpenSSL 3.5.9 s_client -quic interop (both AES-128-GCM and ChaCha20-Poly1305).
 
 (import acr_net :as net)
 (import acr_tls :as tls)
@@ -584,7 +585,7 @@
             (fx+ nm 9)))))))
 
 ;; ============================================================================
-;; 6. Live external OpenSSL 3.5.9 -quic interop certification
+;; 7. Live external OpenSSL 3.5.9 -quic interop certification
 ;; ============================================================================
 
 ;; Serve one QUIC stream echo for an external OpenSSL 3.5.9 s_client -quic connection.
@@ -855,10 +856,328 @@
            (fx= (len (qcc/qcids-peer (car ooo-1-after-pop))) 1)))
     5))
 
+;; ============================================================================
+;; 6. Frame codecs, receive window, flow credit and CUBIC steps against byte-at-a-time reference models
+;; ============================================================================
+
+;; Next state of a 31-bit Park-Miller generator.
+(def- rnd-next ((r i64)) -> i64 (fxmod (fx* r 48271) 2147483647))
+
+;; Fold the big-endian bytes s[i..end) into acc one at a time.
+(def- ref-fold ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx>= i end) acc (ref-fold s (fx+ i 1) end (fx+ (fx* acc 256) (byte s i)))))
+
+;; Varint at p before lim as (value . next), or nil when it is cut off or above 2^60-1.
+(def- ref-vlq ((s str) (p i64) (lim i64)) -> (? (pair i64 i64))
+  (if (or (fx< p 0) (fx>= p lim)) nil
+    (let* ((b (byte s p)) (e (fx+ p (nth (fx/ b 64) (list 1 2 4 8)))))
+      (if (or (fx> e lim) (fx>= b 208)) nil (cons (ref-fold s (fx+ p 1) e (fxmod b 64)) e)))))
+
+;; n varints from p on as (values reversed . next), or nil.
+(def- ref-vlqs ((s str) (p i64) (lim i64) (n i64) (acc (list i64))) -> (? (pair (list i64) i64))
+  (if (fx= n 0) (cons acc p)
+    (let ((r (ref-vlq s p lim))) (if (null r) nil (ref-vlqs s (cdr r) lim (fx- n 1) (cons (car r) acc))))))
+
+;; ACK ranges below lo (n gap and length pairs) as (ranges reversed . next), or nil when one goes below zero.
+(def- ref-ranges ((s str) (p i64) (lim i64) (n i64) (lo i64) (acc (list (pair i64 i64)))) -> (? (pair (list (pair i64 i64)) i64))
+  (if (fx= n 0) (cons acc p)
+    (let ((r (ref-vlqs s p lim 2 nil)))
+      (if (null r) nil
+        (let ((gap (nth 1 (car r))) (rl (nth 0 (car r))))
+          (cond
+            ((fx> gap (fx- lo 2)) nil)
+            ((fx> rl (fx- (fx- lo 2) gap)) nil)
+            (t (let ((hi (fx- (fx- lo 2) gap)))
+                 (ref-ranges s (cdr r) lim (fx- n 1) (fx- hi rl) (cons (cons hi (fx- hi rl)) acc))))))))))
+
+;; ACK frame body at p as dec-ack-raw returns it.
+(def- ref-ack ((s str) (p i64) (lim i64) (ecn bool)) -> (? (pair (pair i64 (list (pair i64 i64))) i64))
+  (let ((r (ref-vlqs s p lim 4 nil)))
+    (if (null r)
+      nil
+      (let* ((first (nth 0 (car r)))
+             (cnt (nth 1 (car r)))
+             (largest (nth 3 (car r))))
+        (if (or (fx> first largest) (fx> cnt 256))
+          nil
+          (let* ((lo (fx- largest first))
+                 (rr (ref-ranges s (cdr r) lim cnt lo (list (cons largest lo))))
+                 (q
+                   (cond
+                     ((null rr) nil)
+                     (ecn (ref-vlqs s (cdr rr) lim 3 nil))
+                     (t (cons nil (cdr rr))))))
+            (if (or (null rr) (null q)) nil (cons (cons (nth 2 (car r)) (reverse (car rr))) (cdr q)))))))))
+
+;; Length-prefixed bytes at p as (bytes . next), or nil.
+(def- ref-lenbytes ((s str) (p i64) (lim i64)) -> (? (pair str i64))
+  (let ((r (ref-vlq s p lim)))
+    (if (or (null r) (fx> (car r) (fx- lim (cdr r)))) nil
+      (cons (sub s (cdr r) (fx+ (cdr r) (car r))) (fx+ (cdr r) (car r))))))
+
+;; STREAM frame body of type ft at p as dec-stream-raw returns it.
+(def- ref-stream ((s str) (p i64) (lim i64) (ft i64)) -> (? (pair (pair (pair i64 i64) (pair str bool)) i64))
+  (let* ((a (ref-vlq s p lim))
+         (b (cond ((null a) nil) ((fx= (fxand ft 4) 0) (cons 0 (cdr a))) (t (ref-vlq s (cdr a) lim))))
+         (d (cond ((null b) nil) ((fx= (fxand ft 2) 0) (cons (sub s (cdr b) lim) lim)) (t (ref-lenbytes s (cdr b) lim)))))
+    (if (or (null a) (null b) (null d) (fx> (car b) (fx- 1152921504606846975 (len (car d))))) nil
+      (cons (cons (cons (car a) (car b)) (cons (car d) (fx= (fxand ft 1) 1))) (cdr d)))))
+
+;; CONNECTION_CLOSE body at p as dec-close-raw returns it.
+(def- ref-close ((s str) (p i64) (lim i64) (app bool)) -> (? (pair (pair (pair i64 i64) str) i64))
+  (let* ((a (ref-vlq s p lim)) (b (cond ((null a) nil) (app (cons 0 (cdr a))) (t (ref-vlq s (cdr a) lim))))
+         (d (if (null b) nil (ref-lenbytes s (cdr b) lim))))
+    (if (or (null a) (null b) (null d)) nil (cons (cons (cons (car a) (car b)) (car d)) (cdr d)))))
+
+;; NEW_CONNECTION_ID body at p as dec-new-cid-raw returns it.
+(def- ref-new-cid ((s str) (p i64) (lim i64)) -> (? (pair (pair i64 i64) (pair (pair str str) i64)))
+  (let* ((a (ref-vlq s p lim)) (b (if (null a) nil (ref-vlq s (cdr a) lim))))
+    (if (or (null a) (null b) (fx>= (cdr b) lim)) nil
+      (let* ((n (byte s (cdr b))) (c (fx+ (cdr b) 1)) (e (fx+ (fx+ c n) 16)))
+        (if (or (fx= (car a) 0) (fx> (car b) (car a)) (fx= n 0) (fx> n 20) (fx> e lim)) nil
+          (cons (cons (car a) (car b)) (cons (cons (sub s c (fx- e 16)) (sub s (fx- e 16) e)) e)))))))
+
+;; Stream count at p as stream-count-at returns it: 2^60 has one encoding and reads as 2^60-1.
+(def- ref-count ((s str) (p i64) (lim i64)) -> (? (pair i64 i64))
+  (if (and (fx>= p 0) (fx<= (fx+ p 8) lim) (equal (sub s p (fx+ p 8)) (hx "d000000000000000")))
+    (cons 1152921504606846975 (fx+ p 8)) (ref-vlq s p lim)))
+
+;; First offset from i on before lim that does not hold a zero byte.
+(def- ref-zeros ((s str) (i i64) (lim i64)) -> i64
+  (if (or (fx>= i lim) (not (fx= (byte s i) 0))) i (ref-zeros s (fx+ i 1) lim)))
+
+;; Transport parameters from p on, as decode-tp returns them.
+(def- ref-tp ((s str) (p i64) (m (map i64 str))) -> (? (map i64 str))
+  (if (fx= p (len s)) m
+    (let* ((a (ref-vlq s p (len s))) (d (if (null a) nil (ref-lenbytes s (cdr a) (len s)))))
+      (if (or (null a) (null d) (has m (car a))) nil (ref-tp s (cdr d) (put m (car a) (car d)))))))
+
+;; Compare every decoder with its model on s from p up to end.
+(def- codecs-agree ((s str) (p i64) (end i64)) -> bool
+  (let ((lim (qw/imin end (len s))) (ctx (cat " of " (qw/hex-loop s (len s) nil) " at " (str p) " before " (str end))))
+    (check (cat "dec-ack-raw" ctx) (equal (qw/dec-ack-raw s p end nil) (ref-ack s p lim nil)))
+    (check (cat "dec-ack-raw with ECN" ctx) (equal (qw/dec-ack-raw s p end t) (ref-ack s p lim t)))
+    (check (cat "dec-stream-raw 8" ctx) (equal (qw/dec-stream-raw s p end 8) (ref-stream s p lim 8)))
+    (check (cat "dec-stream-raw 11" ctx) (equal (qw/dec-stream-raw s p end 11) (ref-stream s p lim 11)))
+    (check (cat "dec-stream-raw 12" ctx) (equal (qw/dec-stream-raw s p end 12) (ref-stream s p lim 12)))
+    (check (cat "dec-stream-raw 15" ctx) (equal (qw/dec-stream-raw s p end 15) (ref-stream s p lim 15)))
+    (check (cat "dec-close-raw" ctx) (equal (qw/dec-close-raw s p end nil) (ref-close s p lim nil)))
+    (check (cat "dec-close-raw app" ctx) (equal (qw/dec-close-raw s p end t) (ref-close s p lim t)))
+    (check (cat "dec-new-cid-raw" ctx) (equal (qw/dec-new-cid-raw s p end) (ref-new-cid s p lim)))
+    (check (cat "dec-lenbytes" ctx) (equal (qw/dec-lenbytes s p end) (ref-lenbytes s p lim)))
+    (check (cat "stream-count-at" ctx) (equal (qw/stream-count-at s p end) (ref-count s p lim)))
+    (check (cat "vlq-ok and vlq-at" ctx)
+      (let ((r (ref-vlq s p lim)))
+        (and (eq (qw/vlq-ok s p end) (not (null r))) (or (null r) (fx= (qw/vlq-at s p) (car r))))))
+    (check (cat "zero-run" ctx) (fx= (qw/zero-run s p end) (if (fx< p 0) p (ref-zeros s p lim))))))
+
+;; Compare the decoders on s for every start in -1..2 and every end around its length.
+(def- codecs-agree-at ((s str) (p i64)) -> bool
+  (if (fx> p 2) t
+    (progn (codecs-agree s p (len s)) (codecs-agree s p (fx- (len s) 1)) (codecs-agree s p (fx+ (len s) 9))
+      (codecs-agree-at s (fx+ p 1)))))
+
+;; n bytes from generator state r, most of them at the edges of the four varint sizes.
+(def- rnd-bytes ((r i64) (n i64) (acc (list str))) -> str
+  (if (fx= n 0) (bytes-concat acc)
+    (let ((k (fxmod r 24)))
+      (rnd-bytes (rnd-next r) (fx- n 1)
+        (cons (bytes-byte (if (fx< k 20) (nth k (list 0 0 0 0 1 1 2 3 5 8 40 63 64 65 127 128 191 192 207 208)) (fxshr r 9))) acc)))))
+
+;; Compare the decoders, decode-tp included, on n generated byte strings of up to 27 bytes.
+(def- codecs-random ((r i64) (n i64)) -> bool
+  (if (fx= n 0) t
+    (let* ((r1 (rnd-next r)) (s (rnd-bytes r1 (fxmod r 28) nil)))
+      (codecs-agree-at s -1)
+      (check (cat "decode-tp of " (qw/hex-loop s (len s) nil)) (equal (qw/decode-tp s 0 (map)) (ref-tp s 0 (map))))
+      (codecs-random (rnd-next r1) (fx- n 1)))))
+
+;; Reference encoding of descending ranges after prev-lo, one cat per varint.
+(def- ref-enc-ranges ((lo i64) (rs (list (pair i64 i64)))) -> str
+  (if (null rs) ""
+    (cat (qw/vlq (fx- (fx- lo (car (car rs))) 2)) (qw/vlq (fx- (car (car rs)) (cdr (car rs)))) (ref-enc-ranges (cdr (car rs)) (cdr rs)))))
+
+;; Encode rs, compare with the reference encoding, and decode it again.
+(def- ack-roundtrip ((delay i64) (rs (list (pair i64 i64)))) -> bool
+  (let* ((hi (car (car rs))) (lo (cdr (car rs))) (s (qw/enc-ack delay rs)))
+    (check "enc-ack bytes"
+      (equal s (cat (bytes-byte 2) (qw/vlq hi) (qw/vlq delay) (qw/vlq (fx- (len rs) 1)) (qw/vlq (fx- hi lo)) (ref-enc-ranges lo (cdr rs)))))
+    (check "enc-ack round trip" (equal (qw/dec-ack-raw s 1 (len s) nil) (cons (cons delay rs) (len s))))))
+
+;; n descending ranges from hi on, each len long with gap missing numbers before the next.
+(def- even-ranges ((hi i64) (n i64) (rl i64) (gap i64)) -> (list (pair i64 i64))
+  (if (fx= n 0) nil (cons (cons hi (fx- hi rl)) (even-ranges (fx- (fx- hi rl) (fx+ gap 2)) (fx- n 1) rl gap))))
+
+;; True when f raises the varint range error.
+(def- range-error-p ((f (fn () str))) -> bool !try
+  (let ((r (xa-try f))) (and (eq (at r 0) 'err) (equal (at r 1) "acr_quic: varint out of range"))))
+
+;; True when f holds for every element of xs.
+(def- (all-p a) ((f (fn (a) bool)) (xs (list a))) -> bool
+  (or (null xs) (and (funcall f (car xs)) (all-p f (cdr xs)))))
+
+;; Decoders and the ACK encoder against the models, and every limit that random bytes rarely reach.
+(def- test-frame-codecs () -> i64 !try
+  (let* ((fxmax 1152921504606846975) (z40 (qw/zeros 40)))
+    (codecs-random 20260 1500)
+    (check "decoders on frames at the limits"
+      (all-p (lambda ((h str)) -> bool (codecs-agree-at (hx h) -1))
+        (list "00d00000000000000000" "d000000000000001" "d001000000000000" "d100000000000000" "cfffffffffffffff" "00cfffffffffffffff00"
+              "04cfffffffffffffff0141" "04cffffffffffffffe0141" "0a000001" "0a00000a" "0a00000b" "0a000100" "0a0001000800" "0a0001000801"
+              "0a0001000900" "0a0101000507" "0a01010002020a0b0c" "0a010100020201" "bfffffff80000000" "7fff4000" "c000000040000000c000000100000001"
+              "0101010101010101010101010101010101010101" "01010a0123456789abcdef0123456789abcdef0123456789abcdef"
+              "050614000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223"
+              "050614000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122"
+              "060514000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223"
+              "060515000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324"
+              "060500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324")))
+    (check "ACK frames with varints of every size"
+      (all-p (lambda ((v i64)) -> bool
+             (progn (ack-roundtrip v (list (cons v v))) (ack-roundtrip 0 (list (cons v 0)))
+               (ack-roundtrip 25 (even-ranges fxmax 3 v v)) (ack-roundtrip v (even-ranges fxmax 65 v 0))))
+        (list 0 1 63 64 255 256 16383 16384 65536 1073741823 1073741824 4294967296)))
+    (ack-roundtrip 7 (even-ranges 900 257 0 1))
+    (check "an ACK frame with 257 additional ranges is refused"
+      (let ((s (qw/enc-ack 7 (even-ranges 900 258 0 1)))) (null (qw/dec-ack-raw s 1 (len s) nil))))
+    (check "ranges that go up or overlap have no encoding"
+      (and (range-error-p (lambda () -> str (qw/enc-ack 0 (list (cons 5 6)))))
+           (range-error-p (lambda () -> str (qw/enc-ack 0 (list (cons 5 5) (cons 4 4)))))
+           (range-error-p (lambda () -> str (qw/enc-ack -1 (list (cons 5 5)))))
+           (range-error-p (lambda () -> str (qw/enc-ack 0 (list (cons -1 -1)))))))
+    (check "dec-ack-ranges stays inside 61 bits and takes no bytes for no ranges"
+      (and (null (qw/dec-ack-ranges (hx "0000") 0 2 1 (fx- -1 fxmax) nil)) (null (qw/dec-ack-ranges (hx "0000") 0 2 1 1 nil))
+           (null (qw/dec-ack-ranges (hx "cfffffffffffffff00") 0 9 1 0 nil))
+           (null (qw/dec-ack-ranges (hx "cfffffffffffffff00") 0 9 1 2 nil)) (null (qw/dec-ack-ranges (hx "00") 0 99 1 9 nil))
+           (equal (qw/dec-ack-ranges (hx "0000") 0 99 1 2 nil) (cons (list (cons 0 0)) 2))
+           (equal (qw/dec-ack-ranges "" 5 0 0 2 (list (cons 9 9))) (cons (list (cons 9 9)) 5))))
+    (check "runs of zero bytes of every length"
+      (all-p (lambda ((k i64)) -> bool
+             (let ((s (cat "x" (sub z40 0 k) "y" z40)))
+               (codecs-agree s 1 (len s)) (codecs-agree s 1 (fx+ k 1)) (codecs-agree s 1 k)
+               (check "end cuts a longer run short" (fx= k (qw/zero-run z40 0 k)))
+               (check "any single bit in the next byte stops a run"
+                 (let ((run (sub z40 0 k)))
+                   (all-p (lambda ((bit i64)) -> bool (fx= k (qw/zero-run (cat run (bytes-byte (fxshl 1 bit)) z40) 0 99)))
+                     (list 0 1 2 3 4 5 6 7))))))
+        (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 20 21 22 34 35 36 39 40)))
+    (check "payloads that end in 1 to 13 PADDING bytes, alone and after a PING"
+      (all-p (lambda ((k i64)) -> bool
+             (and (equal (q/quic-decode-frames (sub z40 0 k)) (list (q/FPadding k)))
+                  (equal (q/quic-decode-frames (cat (bytes-byte 1) (sub z40 0 k))) (list (q/FPing) (q/FPadding k)))))
+        (list 1 2 3 4 5 6 7 8 9 10 11 12 13)))
+    (check "stream-count-at takes no 2^60 from the end of the string or past end"
+      (and (null (qw/stream-count-at (hx "00000000000000d0") -1 8))
+           (null (qw/stream-count-at (hx "00d000000000000000") 1 (fx- -1 fxmax)))))
+    (check "zero-run never looks past end or the string"
+      (and (fx= (qw/zero-run z40 5 3) 5) (fx= (qw/zero-run z40 5 (fx- -1 fxmax)) 5) (fx= (qw/zero-run z40 fxmax fxmax) fxmax)
+           (fx= (qw/zero-run z40 40 99) 40) (fx= (qw/zero-run z40 33 99) 40) (fx= (qw/zero-run z40 -3 40) -3)))
+    (check "decode-tp takes no parameter past the end and none before the start"
+      (and (equal (qw/decode-tp "" 0 (map)) (map)) (equal (qw/decode-tp "ab" 9 (map)) (map)) (null (qw/decode-tp (hx "0100") -1 (map)))))
+    (check "decode-tp stores an unknown ID once and gives nil when it comes back"
+      (let ((tp (lambda ((parts (list str))) -> (? (map i64 str)) (qw/decode-tp (hx (bytes-concat parts)) 0 (map)))))
+        (and (equal (funcall tp (list "7c000141" "1b0101")) (put (put (map) 15360 "A") 27 (hx "01")))
+             ;; Each ID is taken once and refused again, right away or after another parameter, empty or with a value.
+             (all-p (lambda ((id str)) -> bool
+                    (and (not (null (funcall tp (list id "00" "0100")))) (null (funcall tp (list id "00" id "00")))
+                         (null (funcall tp (list id "0101" id "0102"))) (null (funcall tp (list id "0101" "0100" id "0101")))))
+               (list "1b" "7c00"))
+             ;; ID 27 in one byte and in two, both IDs mixed, and lengths of 15360 that pass the end.
+             (null (funcall tp (list "1b00" "401b00"))) (null (funcall tp (list "1b00" "7c0000" "1b00")))
+             (null (funcall tp (list "7c00" "7c00"))) (null (funcall tp (list "7c000101" "007c00" "0102"))))))
+    15))
+
+;; Descending numbers xs with pn in its place.
+(def- ref-insert ((xs (list i64)) (pn i64)) -> (list i64)
+  (cond ((or (null xs) (fx> pn (car xs))) (cons pn xs)) ((fx= pn (car xs)) xs) (t (cons (car xs) (ref-insert (cdr xs) pn)))))
+
+;; Ranges (hi . lo) of the descending numbers xs.
+(def- ref-group ((xs (list i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (cond
+    ((null xs) (reverse acc))
+    ((and (not (null acc)) (fx= (car xs) (fx- (cdr (car acc)) 1))) (ref-group (cdr xs) (cons (cons (car (car acc)) (car xs)) (cdr acc))))
+    (t (ref-group (cdr xs) (cons (cons (car xs) (car xs)) acc)))))
+
+;; Leading numbers of the descending xs that are above cut.
+(def- ref-above ((xs (list i64)) (cut i64)) -> (list i64)
+  (if (or (null xs) (fx<= (car xs) cut)) nil (cons (car xs) (ref-above (cdr xs) cut))))
+
+;; Receive n packets in a scattered order and compare the ranges and the replay floor with the plain set of numbers.
+(def- window-random ((r i64) (n i64) (w (pair (list (pair i64 i64)) i64)) (xs (list i64)) (floor i64)) -> i64
+  (if (fx= n 0) (cdr w)
+    (let* ((pn (fx+ (fx* 2 (fx- 260 n)) (fxmod r 40))) (xs1 (ref-insert xs pn)) (gs (ref-group xs1 nil))
+           (cut (if (fx> (len gs) 32) (car (nth 32 gs)) -1)) (fl (qw/imax floor (fx+ cut 1)))
+           (w1 (qw/pn-window-add (car w) (cdr w) pn)))
+      (check (cat "pn-window-add " (str pn)) (equal w1 (cons (qw/take-ranges gs 32 nil) fl)))
+      (window-random (rnd-next r) (fx- n 1) w1 (ref-above xs1 cut) fl))))
+
+;; Consume n bytes with stream limit sm and connection limit cm in force, and compare with separate field updates.
+(def- credit-case ((sm i64) (cm i64) (fin i64) (want-s i64) (want-c i64)) -> bool
+  (let* ((st (qw/qstream-with-rx-fin (qw/qstream-with-rx-read (qw/new-stream 4 9 sm) 1000) fin))
+         (fl (qw/make-qflow 1 2 cm 4 2000 6 7 8 9 10 11 12 13 14 15 16 17 18 19 nil t 22))
+         (r (qw/flow-consume-credit st fl 1000 4000 500)))
+    (check (cat "flow-consume-credit limits " (str sm) " " (str cm))
+      (and (fx= (qw/creditres-smax r) want-s) (fx= (qw/creditres-cmax r) want-c)
+           (equal (qw/creditres-st r) (qw/qstream-with-rx-max (qw/qstream-with-rx-read st 1500) (if (fx= want-s 0) sm want-s)))
+           (equal (qw/creditres-fl r) (qw/qflow-with-rx-max-data (qw/qflow-with-rx-read fl 2500) (if (fx= want-c 0) cm want-c)))))))
+
+;; Congestion state with a different value in every field: cwnd cw, ssthresh ss, epoch ep, w-max wm and w-est we.
+(def- cong-with ((cw i64) (ss i64) (ep i64) (wm i64) (we i64)) -> qw/QCong
+  (qw/make-qcong cw ss 5000 700 20000000 1100000 21000000 3 1 wm 81000 ep 90000 4000 we 19000000 18000000 6 2))
+
+;; One congestion avoidance step of cc for a packet of 1200 bytes at time now, from the RFC 9438 formulas and one field
+;; update at a time.
+(def- ref-ca ((cc qw/QCong) (now i64)) -> qw/QCong
+  (let* ((cw (qw/qcong-cwnd cc)) (wm (qw/qcong-w-max cc)) (new (fx<= (qw/qcong-epoch-start cc) 0))
+         (ep (cond ((not new) (qw/qcong-epoch-start cc)) ((fx> now 0) now) (t 1)))
+         (org (cond ((not new) (qw/qcong-origin-point cc)) ((fx< cw wm) wm) (t cw)))
+         (k (cond ((not new) (qw/qcong-k-ms cc)) ((fx< cw wm) (qcc/cubic-k-ms wm)) (t 0)))
+         (we (cond (new cw) ((fx< (qw/qcong-w-est cc) 0) 0) (t (qw/qcong-w-est cc))))
+         (we1 (fx+ we (qw/imax 1 (fx/ (fx* 1200 10800) (fx* 17 cw)))))
+         (age-ms (if (fx< now ep) 0 (fx/ (fx- now ep) 1000000)))
+         (wt (qcc/cubic-w-cubic org k (fx+ age-ms (fx/ (qw/qcong-srtt cc) 1000000))))
+         (tgt (qw/imin (fx+ cw (fx/ cw 2)) (qw/imax wt we1)))
+         (inc (qw/imax 1 (if (fx> tgt cw) (fx/ (fx* (fx- tgt cw) 1200) cw) (fx/ 14400 cw)))))
+    (qw/qcong-with-bif
+      (qw/qcong-with-w-est
+        (qw/qcong-with-k-ms (qw/qcong-with-origin-point (qw/qcong-with-epoch-start (qw/qcong-with-cwnd cc (fx+ cw inc)) ep) org) k) we1)
+      3800)))
+
+;; Receive window, flow credit and CUBIC steps against the models.
+(def- test-window-credit-and-cubic-steps () -> i64
+  (let* ((pk (qw/make-qsent 9 800 1200 (list 1))) (now 9000000000)
+         (ss (cong-with 30000 60000 0 0 0)) (ss0 (qw/qcong-with-css-rounds ss 0))
+         (ca-ok (lambda ((label str) (cc qw/QCong)) -> bool (check label (equal (qcc/cubic-on-ack cc pk now) (ref-ca cc now)))))
+         (rtt (lambda ((cc qw/QCong) (s i64)) -> i64 (qw/qcong-min-rtt (qcc/cubic-rtt-update cc s)))))
+    (check "scattered packets raise the replay floor" (fx> (window-random 4711 260 (cons nil 0) nil 0) 100))
+    (credit-case 1999 4499 -1 2500 6500)
+    (credit-case 1999 4500 -1 2500 0)
+    (credit-case 2000 4499 -1 0 6500)
+    (credit-case 2000 4500 -1 0 0)
+    (credit-case 1999 4500 3000 0 0)
+    (funcall ca-ok "CUBIC step below the last maximum starts an epoch" (cong-with 50000 40000 0 80000 7))
+    (funcall ca-ok "CUBIC step above the last maximum starts an epoch" (cong-with 50000 40000 0 30000 7))
+    (funcall ca-ok "CUBIC step at the last maximum starts an epoch" (cong-with 50000 50000 0 50000 7))
+    (funcall ca-ok "CUBIC step inside an epoch" (cong-with 50000 40000 6000000000 80000 48000))
+    (funcall ca-ok "CUBIC step inside an epoch below its curve" (cong-with 150000 40000 6000000000 80000 48000))
+    (funcall ca-ok "CUBIC step with a negative estimate" (cong-with 50000 40000 6000000000 80000 -5))
+    (let* ((idle (cong-with 50000 40000 0 80000 7)) (first (qcc/cubic-on-ack idle pk 0)))
+      (check "a CUBIC epoch that opens at time 0 is stored as 1" (fx= 1 (qw/qcong-epoch-start first)))
+      (check "the CUBIC step at time 0 agrees with its model" (equal (ref-ca idle 0) first)))
+    (check "CUBIC slow start grows by the packet, or by a quarter of it in conservative slow start"
+      (and (equal (qcc/cubic-on-ack ss0 pk now) (qw/qcong-with-bif (qw/qcong-with-cwnd ss0 31200) 3800))
+           (equal (qcc/cubic-on-ack ss pk now) (qw/qcong-with-bif (qw/qcong-with-cwnd ss 30300) 3800))))
+    (check "CUBIC leaves the window alone for a packet sent before the recovery period and for an empty one"
+      (and (equal (qcc/cubic-on-ack (qw/qcong-with-recovery ss 800) pk now) (qw/qcong-with-bif (qw/qcong-with-recovery ss 800) 3800))
+           (equal (qcc/cubic-on-ack ss (qw/make-qsent 9 800 0 nil) now) ss)))
+    (check "cubic-rtt-update keeps the lowest sample"
+      (and (fx= (funcall rtt ss 18999999) 18999999) (fx= (funcall rtt ss 19000000) 19000000) (fx= (funcall rtt ss 19000001) 19000000)
+           (fx= (funcall rtt (qw/qcong-with-min-rtt ss 0) 25000000) 25000000)))
+    16))
+
 ;; Entrypoint: run all Wave 10C RFC 9001/9438/9000/recvmmsg/OpenSSL checks.
-(def xa-cli-main () -> i64 (!io !actors !fs-ro !exec !dyn)
+(def xa-cli-main () -> i64 (!io !actors !fs-ro !exec !dyn !try)
   (let* ((v (test-rfc9001-vectors))
-         (wb (test-quic-wire-and-cc-bounds))
+         (wb (fx+ (test-quic-wire-and-cc-bounds) (fx+ (test-frame-codecs) (test-window-credit-and-cubic-steps))))
          (rsv (test-reserved-bits))
          (tlsn (test-tls-strictness))
          (c1 (test-cipher-rt (qc/cipher-aes-128-gcm) "aes128"))

@@ -132,7 +132,7 @@
            (cc1 (w/rtt-update cc s))
            (mr0 (w/qcong-min-rtt cc1))
            (mr (if (or (fx<= mr0 0) (fx< s mr0)) s mr0))
-           (cc2 (w/qcong-with-min-rtt cc1 mr)))
+           (cc2 (if (fx= mr mr0) cc1 (w/qcong-with-min-rtt cc1 mr))))
       (if (or (fx>= (w/qcong-cwnd cc2) (w/qcong-ssthresh cc2)) (fx< (w/qcong-cwnd cc2) 19200))
         cc2
         (let* ((cm0 (w/qcong-curr-rtt-min cc2))
@@ -166,26 +166,21 @@
          (fx/ (w/fx-sat-mul-pos (fxmod acked cw-safe) (fxshr diff 30)) (w/imax 1 (fxshr cw-safe 30)))))
       (t (fx/ (w/fx-sat-mul-pos (fxshr diff 30) acked) (w/imax 1 (fxshr cw-safe 30))))))
 
-  ;; CUBIC congestion avoidance step on one acknowledged packet of size acked at timestamp now (ns).
-  (def- cubic-ca-ack ((cc w/QCong) (acked i64) (now i64)) -> w/QCong
+  ;; CUBIC congestion avoidance step on one acknowledged packet of size acked at timestamp now (ns), which leaves bif
+  ;; bytes in flight. The first step after a congestion event starts a new epoch. All fields change in one record copy.
+  (def- cubic-ca-ack ((cc w/QCong) (bif i64) (acked i64) (now i64)) -> w/QCong
     (let* ((cw (w/imax 0 (w/qcong-cwnd cc)))
            (ap (w/imax 0 acked))
-           (ep0 (w/qcong-epoch-start cc))
-           (cc0 (if (fx> ep0 0) cc
-                  (let* ((wm (w/qcong-w-max cc))
-                         (orig (if (fx< cw wm) wm cw))
-                         (kms (if (fx< cw wm) (cubic-k-ms wm) 0)))
-                    (w/qcong-with-w-est
-                      (w/qcong-with-k-ms
-                        (w/qcong-with-origin-point (w/qcong-with-epoch-start cc (w/imax 1 now)) orig)
-                        kms)
-                      cw))))
-           (cc1 (if (fx< (w/qcong-w-est cc0) 0) (w/qcong-with-w-est cc0 0) cc0))
-           (t-ms (w/imax 0 (fx/ (w/fx-sat-sub now (w/qcong-epoch-start cc1)) 1000000)))
-           (rtt-ms (w/imax 1 (fx/ (w/imax 0 (w/qcong-srtt cc1)) 1000000)))
-           (wt (cubic-w-cubic (w/qcong-origin-point cc1) (w/qcong-k-ms cc1) (w/fx-sat-add t-ms rtt-ms)))
+           (live (fx> (w/qcong-epoch-start cc) 0))
+           (wm (w/qcong-w-max cc))
+           (epoch (if live (w/qcong-epoch-start cc) (w/imax 1 now)))
+           (origin (if live (w/qcong-origin-point cc) (w/imax cw wm)))
+           (k-ms (cond (live (w/qcong-k-ms cc)) ((fx< cw wm) (cubic-k-ms wm)) (t 0)))
+           (t-ms (w/imax 0 (fx/ (w/fx-sat-sub now epoch) 1000000)))
+           (rtt-ms (w/imax 1 (fx/ (w/imax 0 (w/qcong-srtt cc)) 1000000)))
+           (wt (cubic-w-cubic origin k-ms (w/fx-sat-add t-ms rtt-ms)))
            (cw-safe (w/imax 1200 cw))
-           (west (w/fx-sat-add (w/qcong-w-est cc1) (w/imax 1 (cubic-west-inc ap cw-safe))))
+           (west (w/fx-sat-add (if live (w/imax 0 (w/qcong-w-est cc)) cw) (w/imax 1 (cubic-west-inc ap cw-safe))))
            (cap15 (w/fx-sat-add cw (fx/ cw 2)))
            (target (w/imin cap15 (w/imax wt west)))
            (inc (if (fx> target cw)
@@ -193,19 +188,22 @@
                   (w/imax 1 (if (fx<= ap (fx/ 1152921504606846975 12))
                               (fx/ (fx* ap 12) cw-safe)
                               (w/fx-sat-mul-pos 12 (fx/ ap cw-safe)))))))
-      (w/qcong-with-w-est (w/qcong-with-cwnd cc1 (w/fx-sat-add cw inc)) west)))
+      (w/make-qcong (w/fx-sat-add cw inc) (w/qcong-ssthresh cc) bif (w/qcong-recovery cc) (w/qcong-srtt cc)
+        (w/qcong-rttvar cc) (w/qcong-latest cc) (w/qcong-pto-count cc) (w/qcong-probes cc) wm (w/qcong-w-last-max cc)
+        epoch origin k-ms west (w/qcong-min-rtt cc) (w/qcong-curr-rtt-min cc) (w/qcong-rtt-samples cc)
+        (w/qcong-css-rounds cc))))
 
   ;; RFC 9438 CUBIC window growth for one acknowledged packet at timestamp now (ns).
   (def (cubic-on-ack f) ((cc w/QCong) (p (w/QSent f)) (now i64)) -> w/QCong
     (let* ((sz (w/imax 0 (w/qsent-size p)))
-           (bif (w/qcong-with-bif cc (w/bif-release (w/qcong-bif cc) sz))))
+           (bif (w/bif-release (w/qcong-bif cc) sz)))
       (cond
-        ((fx<= sz 0) bif)
-        ((w/in-recovery-p (w/qsent-time p) (w/qcong-recovery cc)) bif)
+        ((fx<= sz 0) (w/qcong-with-bif cc bif))
+        ((w/in-recovery-p (w/qsent-time p) (w/qcong-recovery cc)) (w/qcong-with-bif cc bif))
         ((fx< (w/qcong-cwnd cc) (w/qcong-ssthresh cc))
          (let ((grow (if (fx> (w/qcong-css-rounds cc) 0) (w/imax 1 (fxshr sz 2)) sz)))
-           (w/qcong-with-cwnd bif (w/fx-sat-add (w/imax 0 (w/qcong-cwnd cc)) grow))))
-        (t (cubic-ca-ack bif sz now)))))
+           (w/qcong-with-cwnd (w/qcong-with-bif cc bif) (w/fx-sat-add (w/imax 0 (w/qcong-cwnd cc)) grow))))
+        (t (cubic-ca-ack cc bif sz now)))))
 
   ;; RFC 9438 Section 4.6/4.7 CUBIC congestion event: multiplicative decrease beta = 0.7 with fast convergence.
   (def cubic-on-loss ((cc w/QCong) (sent-time i64) (now i64)) -> w/QCong
