@@ -1,0 +1,36 @@
+;;; Hex digests, the deterministic byte generator and the QR symbol builders shared by the ECC and QR suites.
+
+(module ecc_qr_mods.fixtures
+  (export hex hex-sha step random-bytes matrix-bytes encode)
+  (import result :as res)
+  (import qr.qr :as qr)
+
+  ;; Converts arbitrary bytes to lowercase hex without adding capabilities to the fixture suite.
+  (def- hex-bytes ((x str) (i i64) (out !strbuf)) -> str
+    (if (fx= i (len x)) (strbuf-to-str out)
+      (let ((b (byte x i)) (alphabet "0123456789abcdef"))
+        (hex-bytes x (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte alphabet (fxshr b 4)))
+                                                 (byte alphabet (fxand b 15)))))))
+
+  ;; Formats short test transcripts as lowercase hex.
+  (def hex ((x str)) -> str (hex-bytes x 0 (strbuf-new (fx* 2 (len x)))))
+
+  ;; Renders canonical digests uniformly across verifier architectures.
+  (def hex-sha ((x str)) -> str (hex (sha256 x)))
+
+  ;; Deterministic PRNG carries a 31-bit state using only fixnum arithmetic.
+  (def step ((seed i64)) -> i64 (fxmod (fx* seed 48271) 2147483647))
+
+  ;; Generates arbitrary binary RS messages, not just alphabetic bytes.
+  (def random-bytes ((seed i64) (n i64) (random-out !strbuf)) -> str
+    (if (fx= n 0) (strbuf-to-str random-out)
+      (random-bytes (step seed) (fx- n 1) (strbuf-push-byte! random-out (fxand seed 255)))))
+
+  ;; Symbol matrices and their digest fixtures use row-major bytes 0 and 1.
+  (def matrix-bytes ((c qr/QrCode)) -> str
+    (let ((m (qr/qrcode-modules c))) (bytes-from-tvec m 0 (len m))))
+
+  ;; Builds a forced reference symbol or chooses the optimal mask when mask is -1.
+  (def encode ((payload str) (v i64) (level sym) (mask i64)) -> (res/Result qr/QrCode str)
+    (match (qr/qr-options v level 'auto mask (qr/qr-default-limits))
+      ((res/Ok o) (qr/qr-encode-opts payload o)) ((res/Err e) (res/Err e)))))

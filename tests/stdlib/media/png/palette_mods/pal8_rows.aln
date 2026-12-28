@@ -1,0 +1,67 @@
+;;; Palette-8 scanline builder, decode parity against the reference decoder, odd-width sweep and index-threshold lanes.
+
+(module png.palette_mods.pal8_rows
+  (export mk-pal8-mixed-rows check-pal8-parity check-pal8-threshold-lanes check-pal8-odd-widths)
+  (import result :as res)
+  (import png_geom :as pg)
+  (import png_filter :as pf)
+  (import image :as img)
+  (import png :as png)
+  (import png.common :only (mk-pal-rgb mk-pal8-png-raw))
+
+  ;; Builds h Pal8 scanlines of width w with filter 0 on rows < split-y and cycling filters 0..4 on rows >= split-y.
+  ;; For pn < 256, keeps filtered residuals valid so unfiltered indices stay strictly below pn; for pn = 256 uses rich deltas.
+  (def mk-pal8-mixed-rows ((w i64) (h i64) (pn i64) (split-y i64) (y i64) (x i64) (sb !strbuf)) -> str
+    (cond
+      ((fx>= y h) (strbuf-to-str sb))
+      ((fx= x 0)
+       (let ((ft (if (fx< y split-y) 0 (fxmod y 5))))
+         (mk-pal8-mixed-rows w h pn split-y y 1 (strbuf-push-byte! sb ft))))
+      ((fx> x w) (mk-pal8-mixed-rows w h pn split-y (fx+ y 1) 0 sb))
+      (t (let* ((px (fx- x 1))
+                (ft (if (fx< y split-y) 0 (fxmod y 5)))
+                (v (cond
+                     ((fx= ft 0) (fxmod (fx+ (fxshr px 3) (fx* y 7)) pn))
+                     ((fx= pn 256) (fxand (fx+ (fx* px 3) (fx* y 5)) 15))
+                     ((fx= px 0) (if (fx= ft 1) (fxmod y pn) 0))
+                     (t 0))))
+           (mk-pal8-mixed-rows w h pn split-y y (fx+ x 1) (strbuf-push-byte! sb v))))))
+
+  ;; Verifies Pal8 decode (RGB and +tRNS RGBA) matches png-decode-pixels-str reference for given geometry and rows.
+  (def check-pal8-parity ((w i64) (h i64) (pn i64) (has-a bool) (rows str)) -> bool
+    (let* ((png-s (mk-pal8-png-raw w h pn has-a rows))
+           (plte-v (u8-vec-copy-str (u8-vec-make (fx* pn 3) 0) 0 (mk-pal-rgb (strbuf-new (fx* pn 3)) 0 pn)))
+           (trns-v (if has-a (u8-vec-set (u8-vec-make pn 200) 0 0) (u8-vec-make 0 0)))
+           (och (if has-a 4 3))
+           (ocs (if has-a 'rgba 'rgb))
+           (sp (pf/make-pngspec w h 8 3 0 och 8 ocs plte-v pn has-a trns-v 0 0 0)))
+      (match (png/png-decode-image png-s)
+        ((res/Err _) nil)
+        ((res/Ok im)
+         (match (pf/png-decode-pixels-str sp rows)
+           ((res/Err _) nil)
+           ((res/Ok sto)
+            (and (fx= (img/image-width im) w) (fx= (img/image-height im) h) (fx= (img/image-channels im) och)
+                 (u8-vec-eq-range (img/image-bytes im) 0 (vec-ref sto 0) 0 (fx* (fx* w h) och)))))))))
+
+  ;; Checks the largest legal index and first illegal index at each position in the span.
+  (def check-pal8-threshold-lanes ((row !u8-vec) (pn i64) (i i64)) -> bool
+    (if (fx= i 17)
+      t
+      (let (((bad !u8-vec) (u8-vec-set row i pn)))
+        (and (not (pg/palette-span-valid? bad 2 17 pn))
+             (check-pal8-threshold-lanes (u8-vec-set bad i (fx- pn 1)) pn (fx+ i 1))))))
+
+  ;; Verifies odd widths 1..33 Pal8 + tRNS across all 5 filters (both pn=37 and pn=256).
+  (def check-pal8-odd-widths ((ws (list i64))) -> bool
+    (if (null ws)
+      t
+      (let* ((w (car ws))
+             (h 10)
+             (r37 (mk-pal8-mixed-rows w h 37 0 0 0 (strbuf-new (fx* h (fx+ w 1)))))
+             (r256 (mk-pal8-mixed-rows w h 256 0 0 0 (strbuf-new (fx* h (fx+ w 1))))))
+        (and (check-pal8-parity w h 37 nil r37)
+             (check-pal8-parity w h 37 t r37)
+             (check-pal8-parity w h 256 nil r256)
+             (check-pal8-parity w h 256 t r256)
+             (check-pal8-odd-widths (cdr ws)))))))

@@ -1,0 +1,46 @@
+;;; tests/media/jni_fault_test_mods/model.aln -- Links and runs the bridge model of jni_fault_test.aln, plain or with
+;;; sanitizers, and compares the pinned path count and trace digest of each profile.
+
+(module jni_fault_test_mods.model
+  (export check-model san-ok dump-one)
+  (import sh :as sh)
+  (import str :as s)
+  (import jni_fault_test_mods.host :only (step))
+
+  ;; Expected final line of one profile.
+  (def- want ((prof str)) -> str
+    (if (equal prof "0")
+      "JNI_FAULT_OK profile=0 paths=6049 sha256=b945c87de45090ceb47784e030c5c1c0e9e3753e4c63e57fed7ca867210eb972"
+      "JNI_FAULT_OK profile=1 paths=13040 sha256=94a53c567fb7bafa96800615fadab6a445011ef05d056823372faa2bf6c447bc"))
+
+  ;; Last line of a run, or its whole output when that is short.
+  (def- tail ((text str)) -> str (let ((n (len text))) (if (fx> n 3000) (sub text (fx- n 3000) n) text)))
+
+  ;; Runs every path of one profile and compares the pinned result.
+  (def- check-one ((wd str) (prof str) (tag str) (pre (list str))) -> i64 (!io !exec)
+    (let* ((r (sh/exec-timeout 240 nil (append pre (list (cat wd "/jni_fault_" tag) prof)) ""))
+           (lines (s/split-lines (s/trim (at r 1)))) (got (at lines (fx- (len lines) 1))))
+      (if (and (fx= (at r 0) 0) (equal got (want prof)))
+        (progn (print (cat "[PASS] jni_fault_test " tag " " got)) 0)
+        (progn (print (cat "[FAIL] jni_fault_test " tag " profile " prof " (rc=" (str (at r 0)) ")\n  want " (want prof)
+                           "\n  got  " (tail (at r 1)) (at r 2)))
+               1))))
+
+  ;; Links the model with extra compiler flags and runs both profiles.
+  (def check-model ((cc str) (wd str) (tag str) (extra (list str))) -> i64 (!io !exec)
+    (if (step (cat "link " tag) (append (list cc "-O2") (append extra (list (cat wd "/bridge.o") (cat wd "/driver.o") (cat wd "/state.o") (cat wd "/leaf.o")
+                                                                            "-lpthread" "-lm" "-o" (cat wd "/jni_fault_" tag)))))
+      (fx+ (check-one wd "0" tag nil) (check-one wd "1" tag nil))
+      1))
+
+  ;; True when cc can link a program with flags and it runs. The program is Alien and does nothing.
+  (def san-ok ((cc str) (wd str) (tgt str) (flags (list str))) -> bool (!io !fs !exec)
+    (progn
+      (write-file (cat wd "/probe.aln") "(def main () -> i64 0)\n")
+      (and (step "sanitizer probe" (list "build/alien" "--target" tgt "--file" (cat wd "/probe.aln") "--out-obj" (cat wd "/probe.o")))
+           (fx= (at (sh/exec-cmd (append (list cc) (append flags (list (cat wd "/probe.o") "-lpthread" "-lm" "-o" (cat wd "/probe")))) "") 0) 0)
+           (fx= (at (sh/exec-cmd (list (cat wd "/probe")) "") 0) 0))))
+
+  ;; Writes the traces of one profile. A missing program was already reported by its failed link.
+  (def dump-one ((wd str) (dir str) (prof str)) -> bool (!fs !exec)
+    (write-file (cat dir "/profile" prof ".txt") (at (sh/exec-timeout 120 nil (list (cat wd "/jni_fault_plain") prof "--dump") "") 1))))

@@ -1,0 +1,57 @@
+;;; Standard QR examples, the text, SVG and PNG renderers, and an independent ECI symbol.
+
+(module ecc_qr_mods.qr_known
+  (export qr-known eci?)
+  (import result :as res)
+  (import qr.qr :as qr)
+  (import qr.qr_decode :as d)
+  (import image :as img)
+  (import png :as png)
+  (import ecc_qr_mods.fixtures :only (hex-sha matrix-bytes encode))
+
+  ;; Checks every grayscale pixel and the four-module quiet zone after pure PNG decode.
+  (def- png-pixels? ((im img/Image) (m u8-vec) (n i64) (side i64) (i i64)) -> bool
+    (or (fx= i (fx* side side))
+        (let* ((x (fx- (fxshr (fxmod i side) 1) 4)) (y (fx- (fxshr (fx/ i side) 1) 4))
+               (val (if (and (fx>= x 0) (fx< x n) (fx>= y 0) (fx< y n)
+                             (fx= (u8-vec-ref m (fx+ x (fx* n y))) 1)) 0 255)))
+          (and (fx= (u8-vec-ref (img/image-bytes im) i) val) (png-pixels? im m n side (fx+ i 1))))))
+
+  ;; Demonstrates standard examples and actual renderer round trips.
+  (def qr-known () -> bool
+    (match (encode "HELLO WORLD" 1 'Q -1)
+      ((res/Ok c)
+       (let ((limits (qr/qr-default-limits)))
+         (and (fx= (qr/qrcode-mask c) 0)
+              (equal (hex-sha (matrix-bytes c)) "e5395d7a0fb74b1e1b0b752cbb72ee155a5ad7b4cbd2023fe17384aa002230b1")
+              (match (encode "01234567" 1 'M 2)
+                ((res/Ok num) (equal (hex-sha (matrix-bytes num)) "c8a0e5d195b8a385d4418c217f86af977447b59a66e3bbfcb4d53ca59ccbe10c")) (_ nil))
+              (match (qr/qr-to-ascii c 4 limits) ((res/Ok text) (fx= (len text) 1711)) (_ nil))
+              (match (qr/qr-to-svg c 3 4 limits) ((res/Ok text) (string-eq-at text 0 "<svg ")) (_ nil))
+              (match (qr/qr-to-png c 2 4 limits)
+                ((res/Ok raw) (match (png/png-decode-image raw)
+                                ((res/Ok im) (and (fx= (img/image-width im) 58) (fx= (img/image-height im) 58)
+                                                (png-pixels? im (qr/qrcode-modules c) 21 58 0))) (_ nil)))
+                (_ nil)))))
+      (_ nil)))
+
+  ;; Independent qrcodegen 1.8.0 symbol with Numeric, bytes, Alphanumeric, and all ECI lengths.
+  (def- eci-symbol () -> str
+    (cat "1111111000011101001111111" "1000001010110100001000001" "1011101010001000101011101"
+         "1011101001101011001011101" "1011101001100010001011101" "1000001001000100001000001"
+         "1111111010101010101111111" "0000000001100001000000000" "0111011001101101000000110"
+         "0111110111100111110001111" "0110011100011101001000110" "0010110000011000011101111"
+         "0110001101000010111001011" "0110010000000110001110001" "0101101001010001001010110"
+         "1010100001001101001111001" "0011101001011010111110110" "0000000010000100100010100"
+         "1111111000111101101011010" "1000001010111010100010010" "1011101001100100111110100"
+         "1011101011001101101000101" "1011101011010010001101110" "1000001011101000101011010"
+         "1111111001000010001100101"))
+
+  ;; Converts an oracle's human-readable binary rows to raw module bytes.
+  (def- oracle-matrix ((s str) (i i64) (o !u8-vec)) -> u8-vec
+    (if (fx= i (len s)) o (oracle-matrix s (fx+ i 1) (u8-vec-set o i (fx- (byte s i) 48)))))
+
+  ;; ECI annotations must not transcode or strip NUL and high bytes.
+  (def eci? () -> bool
+    (match (d/qr-decode-matrix 25 (oracle-matrix (eci-symbol) 0 (u8-vec-make 625 0)))
+      ((res/Ok p) (equal p (cat "007" (bytes-byte 0) (bytes-byte 255) "AB:"))) (_ nil))))
