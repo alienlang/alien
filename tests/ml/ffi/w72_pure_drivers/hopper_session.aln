@@ -1,0 +1,347 @@
+;;; The fake CUDA session of m30_hopper_soc_cabi_test.aln: a zeroed RtState, the Hopper SoC and WGMMA states, and CUDA callbacks
+;;; that count calls and record launches and tensor maps. The C functions under test are the unmodified production ones, handles
+;;; that must outlive a stuck capture included: those go to the quarantine list of rt_cublas.h, and hs-deferred reads it back.
+;;;
+;;; Modules, functions, the stream and device addresses have the ARM64 tag 0xb4 in their top byte, so code that reads one as
+;;; signed or uses one as a host pointer fails. Each callback checks the handles it gets: one that was never given out, or whose
+;;; module is unloaded, ends the driver with status 97.
+
+(module w72_pure_drivers.hopper_session
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import w50_c :as rt)
+  (export tag hs-open hs-reset hs-reset-counts hs-init-st hs-init-ws hs-free-ws hs-stat hs-last-ptx hs-last-fn-name hs-deferred hs-tmap
+          hs-set-cc hs-set-launch-rc hs-set-flags hs-init-90a hs-guard-bf16 hs-guard-fp8 hs-guard-gg hs-free-90a hs-wgmma-init
+          hs-wgmma-defer hs-rms hs-rms-clear hs-rms-state hs-fa3-bf16 hs-fa3-fp8 hs-dense-fp8-gemm hs-grouped-gemm hs-set-ws-fn)
+
+  ;; Device address or handle number n.
+  (def tag ((n i64)) -> int (+ (u64-shl 180 56) n))
+  ;; Device address of operand n, 64 KiB apart.
+  (def- dev ((n i64)) -> int (tag (fx* 65536 n)))
+  ;; The stream of the session.
+  (def- stream () -> int (tag 21845))
+  ;; Handle of module n, counted from 1, and of function n, counted from 0.
+  (def- module-handle ((n i64)) -> int (tag (fx+ 4096 (fx* 16 n))))
+  (def- function-handle ((n i64)) -> int (tag (fx+ 1048576 (fx* 16 n))))
+
+  ;; ---- State, in the tallies of driver_state.als so that callbacks reach it. hs-stat numbers the first nine the same way. ----
+
+  ;; Number of a tally. The blocks are: st, soc and ws, the C states; live, a byte for each module; functions, rows of a module
+  ;; number and a name; maps, rows of 12 words: rank, 4 dimensions, 3 strides and 4 box sizes; deferred-mod, a pointer.
+  (def- slot-of ((name any)) -> i64
+    (index name '(loads unloads lookups attributes launches grid-x block-x use-tma-o maps-made major minor launch-rc ptx last-fn n-functions
+                  quarantined st soc ws live functions maps deferred-mod launch-hook map-hook ws-gg-fp8 ws-gg-bf16 entered left) 0))
+  ;; Position of name in xs.
+  (def- index ((name any) (xs (list any)) (i i64)) -> i64
+    (cond ((null xs) (error (cat "hopper_session: no state " (str name)))) ((eq (car xs) name) i) (t (index name (cdr xs) (fx+ i 1)))))
+  ;; Tallies are signed 64-bit words, and a tagged handle has the sign bit. These convert a word from one and to one.
+  (def- unsigned ((v int)) -> int (if (< v 0) (+ v (* 2 (u64-shl 1 63))) v))
+  (def- signed ((v int)) -> int (if (< v (u64-shl 1 63)) v (- v (* 2 (u64-shl 1 63)))))
+  ;; (ref name): that state, unsigned.
+  (defmacro ref (name) `(unsigned (k/tally ,(slot-of name))))
+  ;; (set! name v ...): stores values.
+  (defmacro set! (&rest xs) (cons 'progn (stores xs)))
+  ;; The stores of set!.
+  (def- stores ((xs (list any))) -> (list any)
+    (if (null xs) nil (cons (list 'k/tally! (slot-of (car xs)) (list 'signed (nth 1 xs))) (stores (cdr (cdr xs))))))
+  ;; (count! name): adds one.
+  (defmacro count! (name) `(set! ,name (+ (ref ,name) 1)))
+  ;; (callback body ...): the body of a function that C calls. An error in it would only become its result 0 there, so hs-stat
+  ;; checks that every callback that was entered was also left.
+  (defmacro callback (&rest body) `(progn (count! entered) (let ((status# (progn ,@body))) (count! left) status#)))
+
+  ;; v as a small number, which it must be.
+  (def- small ((v int)) -> i64 (if (fixnump v) v (error (cat "hopper_session: not a small number: " (str v)))))
+  ;; Sizes of the tables: modules, functions and recorded tensor maps.
+  (def- max-modules () -> i64 64)
+  (def- max-functions () -> i64 64)
+  (def- max-maps () -> i64 8)
+  ;; Bytes of a function row and of a map row.
+  (def- function-row () -> i64 136)
+  (def- map-row () -> i64 96)
+
+  ;; ---- Modules and functions ----
+
+  ;; Checks that h is the handle of a loaded module, and returns its number.
+  (def- live-module! ((h int)) -> i64 !ffi
+    (let ((n (/ (- h (module-handle 0)) 16)))
+      (k/hook-chk! "a module that is loaded"
+                   (and (> n 0) (<= n (ref loads)) (= h (module-handle (small n))) (fx= (ffi-read-u8 (ref live) (small n)) 1)))
+      (small n)))
+  ;; Address of the row of function handle h, whose module must be loaded. Module 0 stands for functions that the test itself makes.
+  (def- function-row! ((h int)) -> int !ffi
+    (let ((n (/ (- h (function-handle 0)) 16)))
+      (k/hook-chk! "a function that was given out" (and (>= n 0) (< n (ref n-functions)) (= h (function-handle (small n)))))
+      (let* ((row (+ (ref functions) (* n (function-row)))) (m (small (ffi-read-u64 row 0))))
+        (if (fx= m 0) nil (live-module! (module-handle m)))
+        row)))
+  ;; A new handle for function name of module number m.
+  (def- new-function! ((m i64) (name str)) -> int !ffi
+    (let* ((n (small (ref n-functions))) (row (+ (ref functions) (fx* n (function-row)))))
+      (k/hook-chk! "room for a function" (and (fx< n (max-functions)) (fx< (len name) 128)))
+      (ffi-write-u64 row 0 m)
+      (ffi-write-bytes (+ row 8) (len name) name)
+      (ffi-write-u8 (+ row 8) (len name) 0)
+      (set! n-functions (fx+ n 1))
+      (function-handle n)))
+  ;; Name in a function row.
+  (def- name-in ((row int)) -> str !ffi (k/cstr-at (+ row 8) 128))
+
+  ;; ---- CUDA callbacks ----
+
+  ;; cuDeviceGetAttribute: the compute capability and the number of SMs.
+  (def- on-attribute ((out int) (a i64) (_d i64)) -> i64 !ffi (callback
+    (let ((v (cond ((fx= a 75) (ref major)) ((fx= a 76) (ref minor)) ((fx= a (c/enum "RT_CU_DEV_ATTR_MULTIPROC_COUNT")) 132) (t -1))))
+      (if (< v 0) 1 (progn (ffi-write-i32 out 0 v) 0)))))
+  ;; cuModuleLoadDataEx.
+  (def- on-load ((m int) (image int) (_n i64) (_opts int) (_vals int)) -> i64 !ffi (callback
+    (count! loads)
+    (k/hook-chk! "room for a module" (< (ref loads) (max-modules)))
+    (ffi-write-u8 (ref live) (small (ref loads)) 1)
+    (set! ptx image)
+    (ffi-write-u64 m 0 (module-handle (small (ref loads))))
+    0))
+  ;; cuModuleUnload. A second one of the same module fails.
+  (def- on-unload ((m int)) -> i64 !ffi (callback (count! unloads) (ffi-write-u8 (ref live) (live-module! m) 0) 0))
+  ;; cuModuleGetFunction.
+  (def- on-lookup ((f int) (m int) (name int)) -> i64 !ffi (callback
+    (count! lookups)
+    (ffi-write-u64 f 0 (new-function! (live-module! m) (k/cstr-at name 128)))
+    0))
+  ;; cuFuncSetAttribute.
+  (def- on-set-attribute ((f int) (_a i64) (_v i64)) -> i64 !ffi (callback (count! attributes) (function-row! f) 0))
+
+  ;; Copies the first n numbers of w bytes at from to words of row, from word i on.
+  (def- record! ((row int) (i i64) (from int) (w i64) (n i64)) -> bool !ffi
+    (k/times (j 0 n) (ffi-write-u64 row (fx* 8 (fx+ i j)) (if (fx= w 8) (ffi-read-u64 from (fx* 8 j)) (ffi-read-u32 from (fx* 4 j))))))
+  ;; cuTensorMapEncodeTiled. Records the first maps, and writes zeros as the map.
+  (def- on-map ((out int) (_dt i64) (rank i64) (address int) (dims int) (strides int) (box int) (_es int) (_il i64) (_sw i64) (_l2 i64)
+                (_oob i64)) -> i64 !ffi (callback
+    (k/hook-chk! "a map of device memory" (= (u64-shr address 56) 180))
+    (let ((i (small (ref maps-made))) (some (lambda ((n i64) (most i64)) -> i64 (if (fx< n most) n most))))
+      (set! maps-made (fx+ i 1))
+      (if (fx>= i (max-maps)) nil
+        (let ((row (+ (ref maps) (fx* i (map-row)))))
+          (ffi-write-u64 row 0 rank)
+          (record! row 1 dims 8 (some rank 4))
+          (record! row 5 strides 8 (some (fx- rank 1) 3))
+          (record! row 8 box 4 (some rank 4)))))
+    (k/fill-byte! out 0 (c/size "RtCuTensorMap"))
+    0))
+
+  ;; cuLaunchKernel. Records the kernel and, for the FA3 kernels, their argument 14, which says whether the output has a map.
+  (def- on-launch ((f int) (gx i64) (_gy i64) (_gz i64) (bx i64) (_by i64) (_bz i64) (_shared i64) (s int) (args int) (_extra int))
+      -> i64 !ffi (callback
+    (k/hook-chk! "the session's stream" (= s (stream)))
+    (let ((name (name-in (function-row! f))))
+      (count! launches)
+      (set! last-fn f grid-x gx block-x bx)
+      (if (member name '("alien_hopper_fa3_bf16_s2q2" "alien_hopper_fa3_fp8_bc128"))
+        (set! use-tma-o (ffi-read-i32 (ffi-read-u64 args (fx* 8 14)) 0))
+        nil))
+    (small (ref launch-rc))))
+
+  ;; ---- Session ----
+
+  ;; Makes the blocks of the session in the current scope.
+  (def hs-open () -> bool !ffi
+    (set! st (k/zbuf (c/size "RtState")) soc (k/zbuf (c/size "RtHopperSoc90a")) ws (k/zbuf (c/size "RtSm90WgmmaState"))
+          live (k/zbuf (max-modules)) functions (k/zbuf (fx* (max-functions) (function-row))) maps (k/zbuf (fx* (max-maps) (map-row)))
+          deferred-mod (k/zbuf 8))
+    (hs-reset))
+  ;; Forgets every call, handle and setting. The quarantine list only grows, so its length now is what later counts start from.
+  (def hs-reset () -> bool !ffi
+    (set! loads 0 unloads 0 lookups 0 attributes 0 grid-x 0 block-x 0 use-tma-o -1 major 9 minor 0 launch-rc 0 ptx 0 last-fn 0 n-functions 0
+          quarantined (rt/rt_cublas_stuck_handle_count))
+    (k/fill-byte! (ref live) 0 (max-modules))
+    (k/fill-byte! (ref soc) 0 (c/size "RtHopperSoc90a"))
+    (ffi-write-u64 (ref deferred-mod) 0 0)
+    (hs-reset-counts))
+  ;; Forgets the launches and tensor maps.
+  (def hs-reset-counts () -> bool !ffi
+    (set! maps-made 0 launches 0)
+    (k/fill-byte! (ref maps) 0 (fx* (max-maps) (map-row)))
+    t)
+
+  ;; A zeroed RtState with a loaded driver.
+  (def hs-init-st () -> bool !ffi
+    (let ((st (k/fill-byte! (ref st) 0 (c/size "RtState"))))
+      (c/fill! st "RtState" "is_cuda" 1 "cu.loaded" 1 "cu.stream" (stream))
+      (c/hooks! st "RtState" "cu.cuDeviceGetAttribute" on-attribute "cu.cuModuleLoadDataEx" on-load "cu.cuModuleUnload" on-unload
+                "cu.cuModuleGetFunction" on-lookup "cu.cuFuncSetAttribute" on-set-attribute "cu.cuLaunchKernel" on-launch)
+      (set! launch-hook (c/get st "RtState.cu.cuLaunchKernel"))
+      t))
+  ;; A WGMMA state for an H100, with the kernels that the tests reach. fn_attn_90a is a table of 3 by 4: [1] is BF16 and [5] FP8
+  ;; input, both for 128 dimensions. Returns 1 when its Hopper SoC module loads.
+  (def hs-init-ws () -> i64 !ffi
+    (let* ((st (ref st)) (ws (k/fill-byte! (ref ws) 0 (c/size "RtSm90WgmmaState"))) (kernel (lambda ((nm str)) -> int (new-function! 0 nm)))
+           (set-attribute (c/get st "RtState.cu.cuFuncSetAttribute")))
+      (c/hooks! ws "RtSm90WgmmaState" "fn_tmap_encode" on-map)
+      (c/fill! ws "RtSm90WgmmaState" "cc_major" 9 "num_sms" 132 "has_sm90a" 1 "has_sm89" 1 "initialized" 1 "fn_set_attr" set-attribute
+               "fn_attn_90a[1]" (kernel "alien_sm90a_jag_attn_fwd_bf16_bf16_d128")
+               "fn_attn_90a[5]" (kernel "alien_sm90a_jag_attn_fwd_e4m3_bf16_d128")
+               "fn_ggemm_90a[0]" (kernel "alien_sm90a_grouped_gemm_bf16_bf16")
+               "fn_ggemm_90a[2]" (kernel "alien_sm90a_grouped_gemm_e4m3_bf16")
+               "fn_ggemm_fb[0]" (kernel "alien_fb_grouped_gemm_bf16_bf16_sm_89")
+               "fn_ggemm_fb[2]" (kernel "alien_fb_grouped_gemm_e4m3_bf16_sm_89"))
+      (rt/rt_hopper_soc_90a_init st (c/at ws "RtSm90WgmmaState.hsoc") set-attribute)
+      (c/put! st "RtState.cu.sm90a_wgmma" ws)
+      (set! map-hook (c/get ws "RtSm90WgmmaState.fn_tmap_encode") ws-gg-fp8 (c/get ws "RtSm90WgmmaState.hsoc.fn_gg_fp8_c1")
+            ws-gg-bf16 (c/get ws "RtSm90WgmmaState.hsoc.fn_gg_bf16_c1"))
+      (c/get ws "RtSm90WgmmaState.hsoc.ready")))
+  ;; Frees the WGMMA state.
+  (def hs-free-ws () -> bool !ffi
+    (c/put! (ref st) "RtState.cu.sm90a_wgmma" 0)
+    (rt/rt_cuda_sm90a_wgmma_free (ref st) (ref ws))
+    t)
+
+  ;; ---- What happened ----
+
+  ;; Counter number which: the first nine are recorded calls, then come the quarantine, the runtime's own counters and flags.
+  (def hs-stat ((which i64)) -> i64 !ffi
+    (k/chk! "every callback finished" (= (ref entered) (ref left)))
+    (let ((st (ref st)))
+      (if (fx< which 9) (small (k/tally which))
+        (small (case which
+                 ((9) (- (rt/rt_cublas_stuck_handle_count) (ref quarantined)))
+                 ((10) (c/get st "RtState.cu.hsoc_rms_launches"))
+                 ((11) (c/get st "RtState.cuda_launches"))
+                 ((12) (c/get st "RtState.cu.hsoc_fa3_bf16_launches"))
+                 ((13) (c/get st "RtState.cu.legacy_fa3_bf16_launches"))
+                 ((14) (c/get st "RtState.cu.hsoc_fa3_fp8_launches"))
+                 ((15) (c/get st "RtState.cu.legacy_fa3_fp8_launches"))
+                 ((16) (c/get st "RtState.cu.hsoc_gg_launches"))
+                 ((17) (c/get st "RtState.cu.legacy_gg_tma_launches"))
+                 ((18) (if (= (c/get (ref soc) "RtHopperSoc90a.mod") 0) 1 0))
+                 ((19) (c/get (ref soc) "RtHopperSoc90a.ready"))
+                 ((20) (if (= (c/get st "RtState.cu.hsoc_rms_mod") 0) 1 0))
+                 (else (error "hs-stat: no such counter")))))))
+  ;; Text of the last loaded module.
+  (def hs-last-ptx () -> int !ffi (ref ptx))
+  ;; Name of the last launched kernel, or "".
+  (def hs-last-fn-name () -> str !ffi (if (= (ref last-fn) 0) "" (name-in (function-row! (ref last-fn)))))
+  ;; Quarantined handle number i since the reset.
+  (def hs-deferred ((i i64)) -> int !ffi (rt/rt_cublas_stuck_handle_at (+ (ref quarantined) i)))
+  ;; Word f of recorded tensor map i.
+  (def hs-tmap ((i i64) (f i64)) -> int !ffi
+    (k/chk! "a recorded map" (and (fx>= i 0) (fx< i (max-maps)) (fx>= f 0) (fx< f 12)))
+    (ffi-read-u64 (ref maps) (fx+ (fx* i (map-row)) (fx* 8 f))))
+
+  ;; ---- Settings ----
+
+  ;; Compute capability of the device.
+  (def hs-set-cc ((major i64) (minor i64)) -> bool !ffi (set! major major minor minor) t)
+  ;; Status of every launch from now on.
+  (def hs-set-launch-rc ((rc i64)) -> bool !ffi (set! launch-rc rc) t)
+  ;; Flags of the session, each 0 or 1. The last one takes cuLaunchKernel away.
+  (def hs-set-flags ((poisoned i64) (capturing i64) (stuck i64) (loaded i64) (no-launch i64)) -> bool !ffi
+    (c/fill! (ref st) "RtState" "poisoned" poisoned "cu.is_capturing" capturing "cu.capture_stuck" stuck "cu.loaded" loaded
+             "cu.cuLaunchKernel" (if (fx= no-launch 1) 0 (ref launch-hook)))
+    t)
+  ;; Takes a function of the WGMMA state away or puts it back: 0 the FP8 product, 1 the BF16 product, 2 the tensor map encoder.
+  (def hs-set-ws-fn ((which i64) (gone i64)) -> bool !ffi
+    (let ((ws (ref ws)) (or-null (lambda ((v int)) -> int (if (fx= gone 1) 0 v))))
+      (case which
+        ((0) (c/put! ws "RtSm90WgmmaState.hsoc.fn_gg_fp8_c1" (or-null (ref ws-gg-fp8))))
+        ((1) (c/put! ws "RtSm90WgmmaState.hsoc.fn_gg_bf16_c1" (or-null (ref ws-gg-bf16))))
+        ((2) (c/put! ws "RtSm90WgmmaState.fn_tmap_encode" (or-null (ref map-hook))))
+        (else (error "hs-set-ws-fn: no such function"))))
+    t)
+
+  ;; ---- Calls of the Hopper SoC module ----
+
+  ;; Loads the module into the session's Hopper SoC state, or into a null one. Returns whether it is ready.
+  (def hs-init-90a ((with-state i64)) -> i64 !ffi
+    (rt/rt_hopper_soc_90a_init (ref st) (if (fx= with-state 1) (ref soc) 0) (c/get (ref st) "RtState.cu.cuFuncSetAttribute"))
+    (if (fx= with-state 1) (c/get (ref soc) "RtHopperSoc90a.ready") 0))
+  ;; Frees it. Returns 1 when its module was deferred to the caller, 0 when none was, and -1 for any other module.
+  (def hs-free-90a ((reset i64)) -> i64 !ffi
+    (let ((mod (c/get (ref soc) "RtHopperSoc90a.mod")) (cell (ref deferred-mod)))
+      (if (fx= reset 1) (ffi-write-u64 cell 0 0) nil)
+      (rt/rt_hopper_soc_90a_free_ex (ref st) (ref soc) cell)
+      (let ((d (ffi-read-u64 cell 0))) (cond ((= d 0) 0) ((= d mod) 1) (t -1)))))
+
+  ;; Argument number i of a launch: p, or a null pointer when it is the one that must be null.
+  (def- arg ((null-arg i64) (i i64) (p int)) -> int (if (fx= i null-arg) 0 p))
+  ;; Runs a launch with a zeroed tensor map while the state has the given ready flag and, when no-fn is 1, no function at offset
+  ;; fn-at. Returns its status.
+  (def- guarded! ((ready i64) (fn-at i64) (no-fn i64) (launch (fn (int) int !ffi))) -> i64 !ffi
+    (let* ((soc (ref soc)) (was-ready (c/get soc "RtHopperSoc90a.ready")) (f (ffi-read-u64 soc fn-at)))
+      (c/put! soc "RtHopperSoc90a.ready" ready)
+      (if (fx= no-fn 1) (ffi-write-u64 soc fn-at 0) nil)
+      (let ((rc (k/scope (launch (k/zbuf (c/size "RtCuTensorMap"))))))
+        (c/put! soc "RtHopperSoc90a.ready" was-ready)
+        (ffi-write-u64 soc fn-at f)
+        (k/signed32 rc))))
+  ;; rt_hopper_soc_fa3_bf16_launch.
+  (def hs-guard-bf16 ((null-arg i64) (ready i64) (no-fn i64) (gx i64)) -> i64 !ffi
+    (guarded! ready (c/off "RtHopperSoc90a.fn_fa3_bf16_s2q2") no-fn
+      (lambda ((d int)) -> int
+        (rt/rt_hopper_soc_fa3_bf16_launch (arg null-arg 1 (ref st)) (arg null-arg 2 (ref soc)) (arg null-arg 3 d) (arg null-arg 4 d)
+                                          (arg null-arg 5 d) (arg null-arg 6 d) (tag 4096) 0 0 1 128 128 1 1 0.1 0 1 gx))))
+  ;; rt_hopper_soc_fa3_fp8_launch.
+  (def hs-guard-fp8 ((null-arg i64) (ready i64) (no-fn i64) (gx i64)) -> i64 !ffi
+    (guarded! ready (c/off "RtHopperSoc90a.fn_fa3_fp8_bc128") no-fn
+      (lambda ((d int)) -> int
+        (rt/rt_hopper_soc_fa3_fp8_launch (arg null-arg 1 (ref st)) (arg null-arg 2 (ref soc)) (arg null-arg 3 d) (arg null-arg 4 d)
+                                         (arg null-arg 5 d) (arg null-arg 6 d) (tag 4096) 0 1 128 128 1 1 0.1 1.0 0 1 gx))))
+  ;; rt_hopper_soc_ggemm_launch, for FP8 or BF16.
+  (def hs-guard-gg ((null-arg i64) (fp8 i64) (ready i64) (no-fn i64) (gx i64)) -> i64 !ffi
+    (guarded! ready (if (fx= fp8 1) (c/off "RtHopperSoc90a.fn_gg_fp8_c1") (c/off "RtHopperSoc90a.fn_gg_bf16_c1")) no-fn
+      (lambda ((d int)) -> int
+        (rt/rt_hopper_soc_ggemm_launch (arg null-arg 1 (ref st)) (arg null-arg 2 (ref soc)) (fx= fp8 1) (arg null-arg 3 d)
+                                       (arg null-arg 4 d) (arg null-arg 5 d) 0 0 0 (tag 4096) 1 128 128 128 1.0 1.0 0 0 1 gx))))
+
+  ;; ---- Residual RMSNorm ----
+
+  ;; rt_hopper_soc_res_rmsnorm_bf16 with 1e-6, -1e-6, NaN, infinity or 0 as eps. Returns its status, the flag that a launch failed
+  ;; inside a capture, and the error code. The buffers start out full of 0xa5, so what is in them comes from the call.
+  (def hs-rms ((x int) (r int) (w int) (xs int) (y int) (m i64) (d i64) (eps-kind i64) (capturing i64)) -> (list any) !ffi
+    (k/scope
+      (let* ((failed (k/dirty 1 165)) (code (k/dirty 64 165)) (msg (k/dirty 128 165))
+             (eps (nth eps-kind (list 0.000001 -0.000001 (k/nan) (k/inf) 0.0)))
+             (rc (rt/rt_hopper_soc_res_rmsnorm_bf16 (ref st) x r w xs y m d eps (fx= capturing 1) failed code msg 128)))
+        (k/chk! "the capture flag is written" (fx<= (ffi-read-u8 failed 0) 1))
+        (k/chk! "only a failure writes an error code" (eq (fx= rc -1) (not (k/filled? code 165 0 64))))
+        (list rc (ffi-read-u8 failed 0) (if (fx= rc -1) (ffi-read-cstr code 64) "")))))
+  ;; Forgets its kernels.
+  (def hs-rms-clear () -> bool !ffi (rt/rt_hopper_soc_rms_clear_host (ref st)) t)
+  ;; Whether its module is loaded (1), refused (-1) or not tried yet (0).
+  (def hs-rms-state () -> i64 !ffi
+    (let ((v (ffi-read-u8 (ref st) (c/off "RtState.cu.hsoc_rms_state")))) (if (fx< v 128) v (fx- v 256))))
+
+  ;; ---- Calls of the WGMMA dispatchers ----
+
+  ;; Whether rt_cuda_sm90a_wgmma_init accepts the session. Its message must end inside its buffer.
+  (def hs-wgmma-init () -> i64 !ffi
+    (k/scope
+      (let* ((msg (k/dirty 128 165)) (ok (rt/rt_cuda_sm90a_wgmma_init (ref st) (k/buf (c/size "RtSm90WgmmaState")) msg 128)))
+        (k/chk! "a refusal has a reason" (or ok (stringp (ffi-read-cstr msg 128))))
+        (if ok 1 0))))
+  ;; Frees a WGMMA state with four handles while a capture is stuck.
+  (def hs-wgmma-defer () -> bool !ffi
+    (k/scope
+      (let ((ws (c/new "RtSm90WgmmaState" "mod_sm90a" (tag 12289) "mod_fb" (tag 12290) "hsoc.mod" (tag 12291) "hsoc.ready" 1
+                       "cu_lib" (tag 12292))))
+        (set! unloads 0 quarantined (rt/rt_cublas_stuck_handle_count))
+        (c/put! (ref st) "RtState.cu.capture_stuck" 1)
+        (rt/rt_cuda_sm90a_wgmma_free (ref st) ws)
+        (c/put! (ref st) "RtState.cu.capture_stuck" 0)
+        (k/chk! "the freed state is all zero" (k/filled? ws 0 0 (c/size "RtSm90WgmmaState"))))))
+
+  ;; Dense BF16 attention, with or without a norm output.
+  (def hs-fa3-bf16 ((b i64) (sq i64) (sk i64) (h i64) (h-kv i64) (norm i64) (causal i64)) -> i64 !ffi
+    (k/signed32 (rt/rt_cuda_sm90a_dense_bshd_attn_fwd (ref st) (ref ws) (dev 1) (dev 2) (dev 3) (dev 4) (dev 5) (if (fx= norm 1) (dev 6) 0)
+                                                      b sq sk h h-kv 0.088388 causal)))
+  ;; Dense FP8 attention.
+  (def hs-fa3-fp8 ((b i64) (sq i64) (sk i64) (h i64) (h-kv i64) (causal i64)) -> i64 !ffi
+    (k/signed32 (rt/rt_cuda_sm90a_dense_bshd_attn_fp8_fwd (ref st) (ref ws) (dev 1) (dev 2) (dev 3) (dev 4) (dev 5) b sq sk h h-kv
+                                                          0.088388 1.0 (fx= causal 1))))
+  ;; Dense FP8 product.
+  (def hs-dense-fp8-gemm ((m i64) (n i64) (k-dim i64)) -> i64 !ffi
+    (k/signed32 (rt/rt_cuda_sm90a_dense_fp8_gemm (ref st) (dev 1) (dev 2) (dev 4) (dev 5) (dev 6) m n k-dim 1.0)))
+  ;; Grouped product, FP8 or BF16, with BF16 output.
+  (def hs-grouped-gemm ((fp8 i64)) -> i64 !ffi
+    (k/signed32 (rt/rt_cuda_sm90a_grouped_gemm (ref st) (ref ws) (if (fx= fp8 1) (c/enum "RT_SM90_DT_E4M3") (c/enum "RT_SM90_DT_BF16"))
+                                               (c/enum "RT_SM90_DT_BF16") nil (dev 1) (dev 2) (dev 5) 0 0 (dev 4) 2 128 128 128 1.0 1.0
+                                               (c/enum "RT_SM90_EP_NONE")))))

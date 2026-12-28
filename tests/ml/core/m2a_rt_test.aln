@@ -12,6 +12,7 @@
 (import ml.gpu_verify :as gv)
 (import ml.simt_sim :as sim)
 (import ml.kernels :as kern)
+(import ml.cabi_harness :as ch)
 (import ml.cpu_emit :as cemit)
 (import ml.runtime :as rt)
 (import ml_core_test_helpers :only (assert-true))
@@ -698,50 +699,13 @@
 ;; Gate 4: Security, Lifecycle, Protocol Fuzzing, Transactional BATCH_RUN, SIGKILL
 ;; ---------------------------------------------------------------------------
 
-;; Compile a small C helper that forks alien-ml-rt, prints session_dir, and self-SIGKILLs.
-(def build-parent-die-helper (tmpdir rt-bin) (!fs !fs-ro !exec !try)
-  (let* ((c-path (sh/path-join tmpdir "parent_die_helper.c"))
-         (bin-path (sh/path-join tmpdir "parent_die_helper"))
-         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
-                   "#include <signal.h>\n"
-                   "#include <stdio.h>\n"
-                   "#include <stdlib.h>\n"
-                   "#include <string.h>\n"
-                   "#include <unistd.h>\n"
-                   "int main(void) {\n"
-                   "    int pfd[2];\n"
-                   "    if (pipe(pfd) != 0) return 1;\n"
-                   "    pid_t pid = fork();\n"
-                   "    if (pid < 0) return 2;\n"
-                   "    if (pid == 0) {\n"
-                   "        close(pfd[0]);\n"
-                   "        dup2(pfd[1], STDOUT_FILENO);\n"
-                   "        close(pfd[1]);\n"
-                   "        char *argv[] = {\"" rt-bin "\", \"--serve\", \"--backend\", \"cpu\", NULL};\n"
-                   "        execv(\"" rt-bin "\", argv);\n"
-                   "        _exit(127);\n"
-                   "    }\n"
-                   "    close(pfd[1]);\n"
-                   "    char buf[4096];\n"
-                   "    size_t pos = 0;\n"
-                   "    while (pos + 1 < sizeof(buf)) {\n"
-                   "        ssize_t r = read(pfd[0], buf + pos, 1);\n"
-                   "        if (r <= 0) break;\n"
-                   "        if (buf[pos] == '\\n') { buf[pos] = '\\0'; break; }\n"
-                   "        pos++;\n"
-                   "    }\n"
-                   "    buf[pos] = '\\0';\n"
-                   "    char sock[1024], sdir[1024], back[64];\n"
-                   "    if (sscanf(buf, \"READY %1023s %1023s %63s\", sock, sdir, back) != 3) return 3;\n"
-                   "    printf(\"%s\\n\", sdir);\n"
-                   "    fflush(stdout);\n"
-                   "    raise(SIGKILL);\n"
-                   "    return 4;\n"
-                   "}\n"))
-         (_wr (sh/write-atomic c-path src 384))
-         (cc-res (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin-path c-path) "")))
-    (assert-true (cat "build parent_die_helper failed: " (at cc-res 2)) (fx= (at cc-res 0) 0))
-    bin-path))
+;; Compile program name of w72_pure_drivers/ into tmpdir and return its path.
+(def- build-helper! ((tmpdir str) (name str)) -> str !exec
+  (let* ((bin (sh/path-join tmpdir name))
+         (res (sh/exec-cmd (list "./build/alien" "--target" (ch/host-target) "-O2" "--lib-dir" "lib"
+                                 "--file" (cat "tests/ml/core/w72_pure_drivers/" name ".aln") "--link-exe" bin) "")))
+    (assert-true (cat "build " name " failed: " (at res 1) (at res 2)) (fx= (at res 0) 0))
+    bin))
 
 ;; Poll until path disappears or retries run out, returning t iff path no longer exists.
 (def wait-gone-loop (path tries) (!fs-ro !exec)
@@ -754,11 +718,12 @@
 
 ;; Verify parent-death SIGKILL causes the orphaned daemon's session-dir to be cleaned up or swept.
 (def test-parent-death-sigkill (tmpdir rt-bin) (!io !fs !fs-ro !net !exec !try)
-  (let* ((helper (build-parent-die-helper tmpdir rt-bin))
-         (ph (proc-spawn (list helper)))
+  (let* ((helper (build-helper! tmpdir "parent_death_helper"))
+         (ph (proc-spawn (list helper rt-bin)))
          (sdir (proc-read-line ph))
-         (_rc (proc-wait ph)))
+         (rc (proc-wait ph)))
     (assert-true "parent-death helper printed session_dir" (and (stringp sdir) (fx> (len sdir) 0)))
+    (assert-eq "parent-death helper died of SIGKILL" 137 rc)
     ;; Wait briefly for PR_SET_PDEATHSIG cleanup; if still present, start+stop a fresh daemon to sweep.
     (let ((gone1 (wait-gone-loop sdir 20)))
       (if gone1
@@ -1181,31 +1146,12 @@
 ;; Gate 5: Mock libcuda.so ABI & Caching Pool Reuse Gate
 ;; ---------------------------------------------------------------------------
 
-;; Compile a zero-shell C execv wrapper setting ALIEN_ML_ALLOW_MOCK, ALIEN_ML_CUDA_LIB, and ALIEN_ML_MOCK_CUDA_LOG.
-(def build-mock-cuda-launcher (tmpdir rt-bin mock-so trace-log) (!fs !fs-ro !exec !try)
-  (let* ((c-path (sh/path-join tmpdir "mock_cuda_launcher.c"))
-         (bin-path (sh/path-join tmpdir "mock_cuda_launcher"))
-         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
-                   "#include <stdlib.h>\n"
-                   "#include <unistd.h>\n"
-                   "int main(int argc, char **argv) {\n"
-                   "    (void)argc;\n"
-                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" mock-so "\", 1);\n"
-                   "    setenv(\"ALIEN_ML_MOCK_CUDA_LOG\", \"" trace-log "\", 1);\n"
-                   "    argv[0] = \"" rt-bin "\";\n"
-                   "    execv(\"" rt-bin "\", argv);\n"
-                   "    return 127;\n"
-                   "}\n"))
-         (_wr (sh/write-atomic c-path src 384))
-         (cc-res (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin-path c-path) "")))
-    (assert-true (cat "build mock_cuda_launcher failed: " (at cc-res 2)) (fx= (at cc-res 0) 0))
-    bin-path))
-
 ;; Verify mock_libcuda.so driver API call sequence and caching pool reuse (cuda_reuses >= 1).
 (def test-mock-cuda-gate (tmpdir rt-bin mock-so) (!io !fs !fs-ro !net !exec !try)
   (let* ((trace-log (sh/path-join tmpdir "cuda_trace.log"))
-         (launcher (build-mock-cuda-launcher tmpdir rt-bin mock-so trace-log))
+         (_beside (assert-eq "the launcher finds the daemon and the mock beside it"
+                    (list (sh/path-join tmpdir "alien-ml-rt") (sh/path-join tmpdir "mock_libcuda.so")) (list rt-bin mock-so)))
+         (launcher (build-helper! tmpdir "mock_cuda_launcher"))
          (sess (assert-ok "start mock cuda session" (rt/rt-start launcher "cuda")))
          (k-vec-add (parse-and-verify "cuda-vec-add" (kern/kernel-vec-add-f32))))
     (assert-eq "mock cuda backend" "cuda" (rt/rtsession-backend sess))

@@ -1,0 +1,36 @@
+;;; Builds and runs the drivers of m13_bp_bug20_recsys_test.aln, natively and under Memcheck.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/ffi run_gates.aln <private directory> <C compiler>
+
+(import sh :as sh)
+(import ml.runtime_build :as rb)
+(import w72_pure_drivers.c_unit :as u)
+
+;; Flags of both C units. Gate 1 is about warnings, so every one is an error; functions that nobody calls are expected.
+(def- strict-flags () -> (list str)
+  (list "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-I." "-Iext/ml"))
+
+;; Compiles input with the ML leaves of selector in directory tag, and runs driver there. Its last line must be want.
+(def- run-gate! ((tmp str) (cc str) (tag str) (selector str) (flags (list str)) (input (list str)) (nm u/Names) (driver str) (want str))
+    -> any (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (sh/path-join tmp tag)) (h (u/make-Host (list cc) "build/alien" "build/alien-run" "." dir)) (_d (sh/mkdir-p dir))
+         (leaves (rb/emit-ptx-overlays-into "." dir selector))
+         (words (if (eq (car leaves) 'ok) (cdr leaves) (error (cat "build " selector " leaves: " (str (cdr leaves))))))
+         (objs (u/options words nil))
+         (all-flags (append (strict-flags) (append flags (u/options words t))))
+         (obj (u/compile-unit! h tag all-flags input nm objs (list (append all-flags input))))
+         (exe (u/build-driver! h (cat "tests/ml/recsys/regressions/w72_pure_drivers/" driver) (cons obj objs))))
+    (print (u/check-driver! h exe nil want))))
+
+;; Runs both drivers.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((tmp (nth 1 (sys-argv))) (cc (nth 2 (sys-argv))))
+    (run-gate! tmp cc "g1_rt_common" "w2" nil (u/with-headers (list "ext/ml/rt_common.h"))
+               (u/make-Names (list "RtState") (list "CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED") (list "rt_cuda_sync"))
+               "sync_gate.aln" "GATE1_RT_COMMON_OK checks=1")
+    (run-gate! tmp cc "g234_runtime" "w2+w4" (list "-Dmain=alien_ml_rt_main") (list "ext/ml/alien_ml_rt.c")
+               (u/make-Names (list "RtState" "RtSlot" "RtCudaSamplingCtx" "W4bSmpReq" "struct RtCublasLt" "RtLtEntry")
+                             (list "SMP_MAX_H" "INT32_MAX" "DT_F32" "DT_I32" "RT_LT_SILU_BIAS")
+                             (list "rt_smp_req_init" "rt_smp_pack_slot" "rt_smp_exec" "rt_make_handle" "rt_bulk_shm_append_output"
+                                   "rt_cublaslt_try_dispatch"))
+               "runtime_gates.aln" "GATES_2_3_4_OK checks=21")
+    0))

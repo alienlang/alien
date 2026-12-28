@@ -1,0 +1,70 @@
+;;; Builds serve_interposer.als and interposer_state.als into one object for alien_serve_e2e_test.aln.
+
+(module w72_pure_drivers.interposer_build
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_harness :as ch)
+  (export build-interposer!)
+
+  ;; Directory of the interposer.
+  (def- here () -> str "tests/ml/llm/w72_pure_drivers")
+  ;; The calls of the server that the linker sends to the interposer with --wrap.
+  (def- wrapped () -> (list str) (list "create" "destroy" "add_block_delta" "launch" "wait"))
+  ;; C functions of each file as --allow-extern-leaf entries: words of the arguments, then kind of the result and floats, and
+  ;; which arguments are borrowed slices.
+  (def- main-imports () -> str
+    (string-join
+      (list "getenv:1" "malloc:1" "free:1" "memset:3" "strtoll:3" "fopen:2" "fputs:2" "fclose:1" "usleep:1" "llround:0:gpr:1"
+            "e2e_lock:0" "e2e_unlock:0" "e2e_table:1" "real_as_ffi_create:4" "real_as_ffi_destroy:1"
+            "real_as_ffi_add_block_delta:5" "real_as_ffi_launch:2" "real_as_ffi_wait:2" "as_engine_get_desc_buf:2"
+            "as_engine_get_result_buf:2")
+      ","))
+  (def- state-imports () -> str "pthread_mutex_lock:2:gpr:0:b1,pthread_mutex_unlock:2:gpr:0:b1")
+
+  ;; Runs one build step and returns its output.
+  (def- step! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-timeout 120 nil argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat "interposer: " what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Leaves that read AsStepDesc and AsStepResult as the C compiler lays them out in ext/ml/serve/alien_serve_cuda.h.
+  (def- record-leaves! ((alien-run str) (image str)) -> str !exec
+    (step! "record layout"
+      (list "cc" "-std=c11" "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-fPIC" "-shared" "-nostdlib" "-include"
+            "ext/ml/serve/alien_serve_cuda.h" "-x" "c" "/dev/null" "-o" image))
+    (step! "write_records.aln"
+      (list alien-run "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/w31_pure_drivers"
+            (sh/path-join (here) "write_records.aln") image "AsStepDesc" "AsStepResult")))
+
+  ;; Compiles the Typed Alien-S file src with its machine code verified.
+  (def- compile! ((alien str) (src str) (flags (list str)) (imports str) (obj str)) -> str !exec
+    (step! (cat "compile " src)
+      (append (list alien "--target" (ch/host-target) "-O2" "--verify-ir" "--allow-extern-leaf" imports "--file" src "--out-obj" obj)
+              flags))
+    obj)
+
+  ;; objcopy options that give the leaves e2e_NAME and real_as_ffi_NAME the names that --wrap uses. Typed Alien-S has no names
+  ;; that start with an underscore.
+  (def- wrap-names ((names (list str))) -> (list str)
+    (if (null names) nil
+      (cons (cat "--redefine-sym=e2e_" (car names) "=__wrap_as_ffi_" (car names))
+            (cons (cat "--redefine-sym=real_as_ffi_" (car names) "=__real_as_ffi_" (car names)) (wrap-names (cdr names))))))
+
+  ;; Linker assignments for the signature symbols in the lines that nm -u prints. Only an Alien-S module defines one, and these
+  ;; belong to C functions.
+  (def- signatures ((lines (list str))) -> str
+    (if (null lines) ""
+      (let ((sym (car (reverse (cons "" (s/split-ws (car lines)))))))
+        (cat (if (s/starts-with sym "xa_leafsig_") (cat sym " = 0;\n") "") (signatures (cdr lines))))))
+
+  ;; Builds stem.o and the linker script stem.ld, which belong into a link together, with the compiler alien.
+  (def build-interposer! ((alien str) (stem str)) -> nil (!fs !fs-ro !exec !try)
+    (let* ((src (cat stem ".als")) (parts (cat stem ".parts.o")) (obj (cat stem ".o"))
+           (alien-run (sh/path-join (sh/dirname alien) "alien-run")) (state (sh/path-join (here) "interposer_state.als")))
+      (write-file src (cat (read-file (sh/path-join (here) "serve_interposer.als")) (record-leaves! alien-run (cat stem ".so"))))
+      (step! "join"
+        (list "ld" "-r" "-o" parts (compile! alien src (list "--allow-fp-simd") (main-imports) (cat stem ".main.o"))
+              (compile! alien state (list "--allow-static-mut") (state-imports) (cat stem ".state.o"))))
+      (step! "objcopy"
+        (append (ch/compiler-command "OBJCOPY" (list "objcopy" "llvm-objcopy")) (append (wrap-names (wrapped)) (list parts obj))))
+      (write-file (cat stem ".ld") (signatures (s/split-lines (step! "nm" (list "nm" "-u" obj)))))
+      nil)))

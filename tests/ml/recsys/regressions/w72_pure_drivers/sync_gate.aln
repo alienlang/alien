@@ -1,0 +1,14 @@
+;;; Gate 1 of m13_bp_bug20_recsys_test.aln: ext/ml/rt_common.h on its own refuses to synchronize a stream that is capturing.
+;;; run_gates.aln compiles the header, which must not warn, and writes module w50_c.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
+(import w50_c :as rt)
+
+;; Runs the check.
+(def main () -> i64 (!io !ffi)
+  (k/scope
+    (let ((st (c/new "RtState" "is_cuda" 1 "cu.is_capturing" 1)))
+      (k/chk! "a capturing stream is not synchronized" (= (rt/rt_cuda_sync st) (c/enum "CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED")))))
+  (print (cat "GATE1_RT_COMMON_OK checks=" (str (k/checks))))
+  0)
