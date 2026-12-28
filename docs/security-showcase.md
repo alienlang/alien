@@ -54,8 +54,8 @@ Alien's IR verifier ([`tools/ir_verify/`](../tools/ir_verify/)) includes constan
   hand-emitted crypto leaves (x86-64 VAES/VPCLMULQDQ/AVX-512/AVX-512 IFMA/AVX2/BMI2/ADX/SHA-NI and AArch64
   AESE/AESD/PMULL/NEON/SHA-1/SHA-2/SHA-3) from `-g` ELF executables and objects or from raw hex bytes, checking
   modeled opcodes, public addresses/branches, declared exceptions, and vector-register/stack-frame zeroization at `ret`
-  (`913` suite checks in [`tests/crypto/constant_time/ct_leaf_audit_test.aln`](../tests/crypto/constant_time/ct_leaf_audit_test.aln):
-  `657` ELF/object/negative + `1` JIT fuel + `255` synthetic `--ct-leaf-hex`, plus `122/122` leaf-audit
+  (`1,010` suite checks in [`tests/crypto/constant_time/ct_leaf_audit_test.aln`](../tests/crypto/constant_time/ct_leaf_audit_test.aln):
+  `671` ELF/object/negative + `1` JIT fuel + `338` synthetic `--ct-leaf-hex`, plus `123/123` leaf-audit
   unit tests in `alien-ir-verify --selftest`).
   - AEAD opens pinned by a reviewed SHA-256 must have exactly one accept/reject branch: the AArch64 GCM and
     ChaCha20-Poly1305 leaves, and the x86-64 short-message GCM (`_fast_`) and GCM-SIV leaves.
@@ -154,7 +154,7 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 ```bash
 # Run all 8 verification steps (0 skips allowed in strict mode):
 VERIFY_CRYPTO_STRICT=1 VERIFY_JOBS=16 make verify-crypto
-# Verifies 36 Lean 4.36.0 files / 1,732 public theorems (1,286 crypto public), 11 OpenSSL/reference diff drivers, 4,232 CT-taint + 913 CT-leaf checks,
+# Verifies 36 Lean 4.36.0 files / 1,732 public theorems (1,286 crypto public), 11 OpenSSL/reference diff drivers, 4,232 CT-taint + 1,010 CT-leaf checks,
 # 7/7 live OpenSSL 3.5.9 libssl interop cases, Wasm32 parity (26 pins), and 39 pure --caps none modules (0 skips).
 ```
 

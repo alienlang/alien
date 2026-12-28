@@ -690,13 +690,15 @@
       (xcl-wkeys (if (and (fx>= a 0) (not (fx= k fk)) (or (fx= k a) (fx= k (xcl-rv st1 82)))) (xcl-set st1 81 -1) st1)
         (cdr ks) v fk))))
 
-;; Record the compare facts of ins (a b imm) or clear them when ins writes the flags without a compare.
-(def xcl-cmp-slots (st ins (fk i64))
+;; Record the facts `(vec a b imm)` of a register compare (slot 10), or clear them when ins writes the flags without one.
+;; Returns (pair state errors): any other slot 10 is refused, as only `xcl-step-a64-ldpstp` reads a register pair from it.
+(def xcl-cmp-slots (st ins (fk i64) errs)
   (let ((c (at ins 10)))
     (cond
-      ((not (null c)) (xcl-set (xcl-set (xcl-set st 81 (at c 0)) 82 (at c 1)) 83 (at c 2)))
-      ((xcl-int-in-p fk (at ins 2)) (xcl-set st 81 -1))
-      (t st))))
+      ((null c) (cons (if (xcl-int-in-p fk (at ins 2)) (xcl-set st 81 -1) st) errs))
+      ((and (vecp c) (fx= (len c) 3) (null (at ins 4)))
+       (cons (xcl-set (xcl-set (xcl-set st 81 (at c 0)) 82 (at c 1)) 83 (at c 2)) errs))
+      (t (cons (xcl-set st 81 -1) (cons "malformed slot 10: neither compare facts nor the registers of a 16-byte pair" errs))))))
 
 ;; Finish an instruction: write v to its destinations, zero its zero-destinations, store to memory when it writes
 ;; memory, refresh compare facts. Returns (pair state errors).
@@ -709,7 +711,7 @@
          (r (if (and (not (null mem)) (fx>= (at mem 4) 2))
               (xcl-store-pol st2 (xcl-ea st mem) (at mem 3) v (xcl-rv st (at av 0)) pol)
               (cons st2 nil))))
-    (cons (xcl-cmp-slots (car r) ins fk) (if (null (cdr r)) errs (cons (cdr r) errs)))))
+    (xcl-cmp-slots (car r) ins fk (if (null (cdr r)) errs (cons (cdr r) errs)))))
 
 ;; True when stack ea holds an exact callee-saved identity spill that a probe (pk 0) restore must recover.
 (def- xcl-probe-cs-slot-p (st ea (w i64)) -> bool
@@ -984,8 +986,8 @@
          (pol (if (fx> (len av) 4) (at av 4) nil))
          (pk (if (null pol) 0 (at pol 0)))
          (arch (if (fx> (len av) 5) (at av 5) ""))
-         (is-pair (and (fx= op 0) (equal (at ins 6) "ldp/stp") (vecp (at ins 10)) (not (null (at ins 4)))
-                       (fx= (at (at ins 4) 3) 16)))
+         (is-pair (and (fx= op 0) (equal (at ins 6) "ldp/stp") (vecp (at ins 10)) (fx= (len (at ins 10)) 2)
+                       (not (null (at ins 4))) (fx= (at (at ins 4) 3) 16)))
          (tc-err (xcl-shim-tc-reg-err arch pk ins))
          (fe (xcl-a64-frame-err st ins av)))
     (if is-pair

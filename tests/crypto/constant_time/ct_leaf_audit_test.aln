@@ -822,6 +822,24 @@
           "ff8300d1 e82700ad 08e4004f 09e4004f e82740ad ff830091 c0035fd6" "F" "callee-saved/link register not preserved")
     (list "a64 d8/d9 64-bit stp/ldp restored passes"
           "ff4300d1 e827006d 080040fd 090040fd e827406d ff430091 c0035fd6" "P" "")
+    ;; AAPCS64 keeps only d8, so this restore is right, but the rule takes only 8-byte saves.
+    (list "a64 d8 8-byte reload of a 16-byte q8 save conservatively refused rejected"
+          "ff4300d1 e803803d 080040fd e80340fd ff430091 c0035fd6" "F" "callee-saved/link register not preserved at exit: v8")
+    ;; A pair save read back by single loads fixes which register is in which slot. A pair restore alone does not: it stays
+    ;; consistent when the save and the restore are both modeled in reverse.
+    (list "a64 d8/d9 stp save, single restores passes"
+          "ff4300d1 e827006d 080040fd 090040fd e80340fd e90740fd ff430091 c0035fd6" "P" "")
+    (list "a64 d8/d9 stp save, swapped single restores rejected"
+          "ff4300d1 e827006d 080040fd 090040fd e90340fd e80740fd ff430091 c0035fd6" "F" "callee-saved/link register not preserved at exit: v8,v9")
+    (list "a64 x19/x20 stp save, single restores passes"
+          "ff4300d1 f35300a9 130040f9 140040f9 f30340f9 f40740f9 ff430091 c0035fd6" "P" "")
+    (list "a64 x19/x20 stp save, swapped single restores rejected"
+          "ff4300d1 f35300a9 130040f9 140040f9 f40340f9 f30740f9 ff430091 c0035fd6" "F" "callee-saved/link register not preserved at exit: x19,x20")
+    ;; x8 (public) and x9 (secret) are caller-saved, so the order shows in which reload may decide a branch.
+    (list "a64 x8/x9 stp save, branch on the public word at [sp] passes"
+          "ff4300d1 080080d2 090040f9 e82700a9 e90340f9 e80740f9 490000b4 1f2003d5 ff7f00a9 ff430091 c0035fd6" "P" "")
+    (list "a64 x8/x9 stp save, branch on the secret word at [sp, #8] rejected"
+          "ff4300d1 080080d2 090040f9 e82700a9 e90340f9 e80740f9 480000b4 1f2003d5 ff7f00a9 ff430091 c0035fd6" "F" "conditional branch on secret data")
     (list "a64 d8..d15 four stp/ldp pairs restored passes"
           "ff0301d1 e827006d ea2f016d ec37026d ee3f036d 08e4006f 09e4006f 0ae4006f 0be4006f 0ce4006f 0de4006f 0ee4006f 0fe4006f e827406d ea2f416d ec37426d ee3f436d ff030191 c0035fd6" "P" "")
     (list "a64 d8..d15 last pair restored in swapped order rejected"
@@ -850,6 +868,8 @@
           "e2030091 4200008b 440c40a9" "F" "stack load at unbounded or unproved offset" "alien_sha256")
     (list "a64 ldpsw pair unmodeled rejected"
           "020c4069 c0035fd6" "F" "unmodeled load/store pair (ldpsw, stgp or unallocated)")
+    (list "a64 unallocated pair opc 11 with an odd mode is not called writeback rejected"
+          "020c80ec c0035fd6" "F" "unmodeled load/store pair (ldpsw, stgp or unallocated)")
     (list "a64 pair load xzr/xzr equal targets rejected"
           "ff4300d1 ff7f40a8 ff430091 c0035fd6" "F" "pair load with equal target registers")
     (list "a64 ins vector alias and unbounded stack rejected"
