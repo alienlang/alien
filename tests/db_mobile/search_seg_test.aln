@@ -1248,6 +1248,93 @@
               ((not (g15-posting-p raw v)) 1506)
               (t 0)))))))))
 
+;; Check both posting vectors and doc terms, including the terms after a malformed posting slice.
+(def- check-materialized-alpha ((raw str) (want i64)) -> bool
+  (match (sseg/search-seg-open-view raw)
+    ((res/Err _) nil)
+    ((res/Ok v)
+     (match (sseg/search-seg-materialize v (sseg/search-seg-view-seg-id v) nil)
+       ((res/Err _) nil)
+       ((res/Ok sg)
+        (let* ((ps (srch/searchseg-postings sg)) (ts (srch/searchseg-doc-terms sg))
+               (alpha (vec-ref ps 0)) (omega (vec-ref ps 1)))
+          (and (fx= (vec-len alpha) want) (fx= (vec-len omega) 2)
+               (fx= (srch/posting-ord (vec-ref omega 0)) 1)
+               (fx= (srch/posting-ord (vec-ref omega 1)) 2)
+               (equal (vec-ref ts 0) (if (fx= want 0) nil (list "alpha")))
+               (equal (vec-ref ts 1) (list "omega"))
+               (equal (vec-ref ts 2) (if (fx= want 0) (list "omega") (list "omega" "alpha")))
+               (or (fx= want 0)
+                   (let ((p0 (vec-ref alpha 0)) (p1 (vec-ref alpha 1)))
+                     (and (fx= (srch/posting-ord p0) 0) (fx= (srch/posting-ord p1) 2)
+                          (fx= (srch/posting-fmask p1) 3)
+                          (i64-vec-eq (srch/posting-tfs p0) (vec 2 0))
+                          (i64-vec-eq (srch/posting-tfs p1) (vec 1 3))))))))))))
+
+;; Extend the pinned one-posting fixture into its padding byte to exercise a canonical two-byte TF.
+(def- materialized-multibyte-tf-p () -> bool
+  (let* ((raw (lean-admf-canonical-fixture))
+         (wide (re-crc (patch-byte (patch-byte (patch-byte raw 125 4) 142 128) 143 1))))
+    (match (sseg/search-seg-open wide)
+      ((res/Err _) nil)
+      ((res/Ok v)
+       (match (sseg/search-seg-materialize v 1 nil)
+         ((res/Err _) nil)
+         ((res/Ok sg)
+          (let ((ps (vec-ref (srch/searchseg-postings sg) 0)))
+            (and (fx= (vec-len ps) 1) (i64-vec-eq (srch/posting-tfs (vec-ref ps 0)) (vec 129))))))))))
+
+;; Let the first byte of the prefix index terminate a TF, but reject the slice that crosses into it.
+(def- materialized-cross-section-empty-p () -> bool
+  (let* ((raw (lean-admf-canonical-fixture))
+         (crossed (re-crc (patch-byte (patch-byte (patch-byte raw 125 5) 142 128) 143 128))))
+    (match (sseg/search-seg-open-view crossed)
+      ((res/Err _) nil)
+      ((res/Ok v)
+       (match (sseg/search-seg-materialize v 1 nil)
+         ((res/Err _) nil)
+         ((res/Ok sg)
+          (and (equal (vec-ref (srch/searchseg-terms sg) 0) "hi")
+               (fx= (vec-len (vec-ref (srch/searchseg-postings sg) 0)) 0)
+               (null (vec-ref (srch/searchseg-doc-terms sg) 0)))))))))
+
+;; A posting error must leave the whole affected term empty without losing later terms.
+(def- g16-materialize-posting-slices () -> i64
+  (let* ((sd (mk-def 15 1 nil nil))
+         (idx0 (match (srch/search-index-new sd) ((res/Ok x) x) ((res/Err _) (error "g16 new"))))
+         (idx (srch/search-flush-delta
+                (put-ok (put-ok (put-ok idx0 1 (mk-row "alpha alpha" "" nil 0)) 2 (mk-row "" "omega" nil 0))
+                        3 (mk-row "alpha omega" "alpha alpha alpha" nil 0))))
+         (sg (car (srch/search-index-segs idx))))
+    (match (sseg/search-seg-encode sd sg)
+      ((res/Err _) 1601)
+      ((res/Ok raw)
+       (let* ((po (bytes-u32-at raw 44)) (tb (bytes-u32-at raw 36))
+              (truncated (re-crc (patch-byte raw (fx+ po 6) 128)))
+              (one-tf (patch-byte raw (fx+ po 4) 2))
+              (noncanonical (re-crc (patch-byte (patch-byte one-tf (fx+ po 5) 128) (fx+ po 6) 0)))
+              (trailing (re-crc (patch-byte raw (fx+ tb 8) 8)))
+              (bad-mask (re-crc (patch-byte raw (fx+ po 4) 4)))
+              (bad-delta (re-crc (patch-byte raw (fx+ po 3) 2)))
+              ;; A second posting with no fields ends at its mask, leaving no trailing bytes.
+              (zero-mask (re-crc (patch-byte (patch-byte raw (fx+ po 4) 0) (fx+ tb 8) 5)))
+              ;; Alpha has one posting whose five-byte TF exceeds u32 in its fifth byte.
+              ;; The odd end offset already has the bit that would spill into it without the guard.
+              (wide-tf (patch-u32 raw (fx+ po 2) 2155905152))
+              (overflow-tf (re-crc (patch-byte (patch-byte wide-tf (fx+ po 6) 16) (fx+ tb 6) 1))))
+         (cond
+           ((not (check-materialized-alpha raw 2)) 1602)
+           ((not (check-materialized-alpha truncated 0)) 1603)
+           ((not (check-materialized-alpha noncanonical 0)) 1604)
+           ((not (check-materialized-alpha trailing 0)) 1605)
+           ((not (check-materialized-alpha bad-mask 0)) 1606)
+           ((not (check-materialized-alpha bad-delta 0)) 1607)
+           ((not (materialized-multibyte-tf-p)) 1608)
+           ((not (check-materialized-alpha overflow-tf 0)) 1609)
+           ((not (check-materialized-alpha zero-mask 0)) 1610)
+           ((not (materialized-cross-section-empty-p)) 1611)
+           (t 0)))))))
+
 ;; Return the first failure code from the original segment groups.
 (def- original-groups () -> i64
   (let ((r1 (g1-admf-roundtrip-and-adms)))
@@ -1295,4 +1382,7 @@
 ;; Run the segment regression suite and return 0 only if every group passes.
 (def main () -> i64
   (let ((r (original-groups)))
-    (if (fx= r 0) (g15-delete-term-walk) r)))
+    (if (not (fx= r 0))
+      r
+      (let ((r15 (g15-delete-term-walk)))
+        (if (fx= r15 0) (g16-materialize-posting-slices) r15)))))
