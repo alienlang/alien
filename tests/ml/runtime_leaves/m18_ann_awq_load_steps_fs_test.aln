@@ -1,490 +1,54 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/runtime_leaves/m18_ann_awq_load_steps_fs_test.aln -- ANN and AWQ loader step programs.
 ;;;
-;;; The C harness includes the real runtime and hashes every reply, error, errno, FP flag, file image,
-;;; index buffer and mock-driver call. Its golden digest comes from the C implementation these leaves
-;;; replaced. The cases cover every ANN type, growth, copy and mmap loads, a file cut at every byte,
-;;; damaged bytes with and without a fresh checksum, and each allocation, short read, short write,
-;;; fsync, mmap and driver call failing in turn. AWQ preparation runs in every mode, while symmetric
-;;; execution covers whole and sliced projections and damaged qzeros, g_idx and scales. Empty, stale,
-;;; changed and short leaf records end at unreadable pages. Clang ASan and UBSan and Valgrind run when
-;;; the host has them; the test says so plainly when it does not.
+;;; An Alien driver links the real runtime and hashes every reply, error, errno, FP flag, file image, index buffer and
+;;; mock-driver call. Its golden digest comes from the C implementation these leaves replaced. The cases cover every ANN type,
+;;; growth, copy and mmap loads, a file cut at every byte, damaged bytes with and without a fresh checksum, and each
+;;; allocation, short read, short write, fsync, mmap and driver call failing in turn. AWQ preparation runs in every mode, while
+;;; symmetric execution covers whole and sliced projections and damaged qzeros, g_idx and scales. Empty, stale, changed and
+;;; short leaf records end at unreadable pages. Probes of absent cgroup files must keep errno. Clang ASan and UBSan and Valgrind run when the host has them; the test says so
+;;; plainly when it does not.
 
 (import sh :as sh)
-(import valgrind_support :as vgs)
-(import str :as s)
-(import ml.runtime_build :as rb)
-(import ml_root_pure_helpers :only (superseded-w3a?))
+(import testkit :as tk)
+(import w47_pure_drivers.driver_build :as b)
 
-(def- check! ((label str) (ok bool)) -> bool !io
-  (if ok t (error (cat "m18_ann_awq_load_steps_fs_test FAIL: " label))))
+;; Allocations and file calls of the runtime that the driver replaces to make them fail.
+(def- renamed-calls () -> (list str)
+  (list "-Dread=driver_read" "-Dwrite=driver_write" "-Dmmap=driver_mmap" "-Dfsync=driver_fsync" "-Dmalloc=driver_malloc"
+        "-Dcalloc=driver_calloc" "-Drealloc=driver_realloc"))
 
-;; Runs argv and fails with its output unless it exits 0. Returns stdout.
-(def- run! ((label str) (argv (list str))) -> str (!io !exec)
-  (let ((r (sh/exec-cmd argv "")))
-    (check! (cat label " (rc=" (str (at r 0)) "): " (at r 1) (at r 2)) (fx= (at r 0) 0))
-    (at r 1)))
+;; Static functions of the runtime that the driver calls.
+(def- called () -> (list str)
+  (list "rt_ann_try_dispatch" "rt_ann_lookup" "rt_ann_train" "rt_ann_add" "rt_ann_save" "rt_ann_load" "rt_ann_release" "rt_ann_crc_update"
+        "rt_awq_sym_exec_proj" "rt_awq_st_prepare_projs" "rt_awq_symgptq_lookup" "rt_st_now" "rt_pool_limit_cgroup" "rt_pool_cpu_budget"))
 
+;; Last line of a driver run that made every check.
+(def- marker () -> str "ANN_AWQ_LOAD_STEPS_OK checks=17024")
 
-;; C harness, part 1 of 5.
-(def- harness-c-1 () -> str
-  (string-join
-    (list
-      "#define _GNU_SOURCE"
-      "#include <assert.h>"
-      "#include <errno.h>"
-      "#include <fenv.h>"
-      "#include <fcntl.h>"
-      "#include <inttypes.h>"
-      "#include <limits.h>"
-      "#include <math.h>"
-      "#include <stdbool.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#include <sys/mman.h>"
-      "#include <sys/stat.h>"
-      "#include <unistd.h>"
-      "#include <time.h>"
-      "static long g_allocs, g_fail_alloc = -1;"
-      "static void *h_malloc(size_t n) { if (++g_allocs == g_fail_alloc) { errno = ENOMEM; return NULL; } return calloc(1,n?n:1); }"
-      "static void *h_calloc(size_t a, size_t b) { if (++g_allocs == g_fail_alloc) { errno = ENOMEM; return NULL; } return calloc(a,b); }"
-      "static void *h_realloc(void *p, size_t n) { if (++g_allocs == g_fail_alloc) { errno = ENOMEM; return NULL; } return realloc(p,n); }"
-      "static long g_reads,g_writes,g_fail_read=-1,g_fail_write=-1,g_short_io,g_read_eof,g_fail_mmap,g_fail_fsync;"
-      "static ssize_t h_read(int fd,void *b,size_t n){ if(++g_reads==g_fail_read){ if(g_read_eof)return 0; errno=EIO; return -1; } if(g_short_io&&n>17)n=17; return read(fd,b,n); }"
-      "static ssize_t h_write(int fd,const void *b,size_t n){ if(++g_writes==g_fail_write){ errno=EIO; return -1; } if(g_short_io&&n>13)n=13; return write(fd,b,n); }"
-      "static void *h_mmap(void *a,size_t n,int p,int f,int fd,off_t o){ if(g_fail_mmap){ errno=ENOMEM; return MAP_FAILED; } return mmap(a,n,p,f,fd,o); }"
-      "static int h_fsync(int fd){ if(g_fail_fsync){ errno=EIO; return -1; } return fsync(fd); }"
-      "#define read h_read"
-      "#define write h_write"
-      "#define mmap h_mmap"
-      "#define fsync h_fsync"
-      "#define malloc h_malloc"
-      "#define calloc h_calloc"
-      "#define realloc h_realloc"
-      "#define ALIEN_ML_RT_LIBRARY 1"
-      "#pragma GCC diagnostic push"
-      "#pragma GCC diagnostic ignored \"-Wunused-function\""
-      "#include \"alien_ml_rt.c\""
-      "#pragma GCC diagnostic pop"
-      "#undef read"
-      "#undef write"
-      "#undef mmap"
-      "#undef fsync"
-      "#undef malloc"
-      "#undef calloc"
-      "#undef realloc"
-      "static uint64_t H = 1469598103934665603ULL;"
-      "static void mix(uint64_t x) { H = (H ^ x) * 1099511628211ULL; H ^= H >> 29; }"
-      "static void mixb(const void *p, size_t n) { const uint8_t *b=p; mix(n); for (size_t i=0;i<n;i++) mix(b[i]); }"
-      "static void mixs(const char *s) { mixb(s, strlen(s)+1); }"
-      "static RtState *st;"
-      "static char ec[64], eb[256], payload[512], dir[256];"
-      "static void note(const char *what, long rc) { mixs(what); mix((uint64_t)rc); mixs(ec); mixs(eb); mix((uint64_t)errno); mix((uint64_t)(fetestexcept(FE_ALL_EXCEPT) & ~FE_INEXACT)); ec[0]=eb[0]=0; errno=123; feclearexcept(FE_ALL_EXCEPT); }"
-      "static RtAnnIndex *create(char *spec[], int n) {"
-      "    char *toks[16] = {\"V1\",\"1\",\"ANN_CREATE\"};"
-      "    for (int i=0;i<n;i++) toks[3+i]=spec[i];"
-      "    payload[0]=0; errno=123;"
-      "    int rc = rt_ann_try_dispatch(st,\"ANN_CREATE\",toks,3+n,payload,sizeof(payload),ec,eb,sizeof(eb));"
-      "    note(\"create\",rc); mixs(payload);"
-      "    return rc == 1 ? rt_ann_lookup(strtoull(payload,NULL,10)) : NULL;"
-      "}"
-      "static float *vecs(int n,int d,int seed) { float *x=malloc((size_t)(n?n:1)*d*4); for (int i=0;i<n*d;i++) x[i]=(float)(((i*37+seed*101)%997)/13.0-31.0+i*0.0007); return x; }"
-      "static void hash_index(RtAnnIndex *ix) {"
-      "    if (!ix) { mix(999); return; }"
-      "    int64_t f[]={ix->type,ix->metric,ix->d,ix->trained,ix->readonly,ix->ntotal,ix->max_id,(int64_t)ix->seed,ix->iters,ix->nlist,ix->pq_m,ix->pq_nbits,ix->pq_dsub,ix->store_raw,ix->hnsw.M,ix->hnsw.M0,ix->hnsw.efc,ix->hnsw.max_level,ix->hnsw.entry,ix->hnsw.cap,ix->hnsw.up_cap,ix->hnsw.ids_unsorted,(int64_t)ix->map_len};"
-      "    mixb(f,sizeof(f));"
-      "    if (ix->centroids) mixb(ix->centroids,(size_t)ix->nlist*ix->d*4);"
-      )
-    "\n"))
+;; Builds the driver with GCC, runs it, and runs it again with sanitizers in the runtime and under Valgrind.
+(def- check-all! ((h b/Host) (tmp str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((cc (list "cc")) (found (sh/which "clang")) (clang (list (str found))) (flags (list "-fsanitize=undefined,address" "-fsanitize-trap=undefined"))
+         (gcc-build (vec "runtime_gcc" cc (cons "-fstack-protector-strong" (renamed-calls))))
+         (builds (if (null found) (list gcc-build) (list gcc-build (vec "runtime_clang" clang (append flags (renamed-calls))))))
+         (runtimes (b/build-runtimes! h builds (called) tmp)) (leaves (b/runtime-objects cc)) (plain (cons (car runtimes) leaves))
+         (driver (b/build-driver! h cc tmp "ann_awq_driver" plain)) (gcc (b/link-driver! cc nil (append driver plain) (sh/path-join tmp "driver_gcc")))
+         (args (lambda ((exe str) (data str)) -> (list str) (list exe (sh/path-join tmp data) (b/Host-machine h)))))
+    (b/run-driver! "GCC driver" (args gcc "gcc-data") (marker))
+    (print "[PASS] GCC: parent golden digest, damaged files, failing effects and guard pages")
+    (if (null found) (print "[SKIP] Clang ASan and UBSan: clang not found")
+      (let ((exe (b/link-driver! clang flags (append driver (append (cdr runtimes) leaves)) (sh/path-join tmp "driver_clang"))))
+        (b/run-driver! "Clang ASan and UBSan driver" (args exe "clang-data") (marker))
+        (print "[PASS] Clang ASan and UBSan: same digest, no sanitizer error")))
+    (if (b/memcheck-driver! tmp (args gcc "valgrind-data") (marker))
+      (print "[PASS] Valgrind: same digest, no memory error, no block or descriptor left")
+      (print "[SKIP] Valgrind: valgrind not found"))
+    (print "M18_ANN_AWQ_LOAD_STEPS_OK")
+    0))
 
-;; C harness, part 2 of 5.
-(def- harness-c-2 () -> str
-  (string-join
-    (list
-      "    if (ix->cent_t16) mixb(ix->cent_t16,(size_t)((ix->nlist+15)/16)*ix->d*64);"
-      "    if (ix->codebooks) mixb(ix->codebooks,(size_t)ix->pq_m*256*ix->pq_dsub*4);"
-      "    if (ix->cb_t16) mixb(ix->cb_t16,(size_t)ix->pq_m*16*ix->pq_dsub*64);"
-      "    for (int64_t l=0; ix->lists && l<ix->nlist; l++) { RtAnnList *L=&ix->lists[l]; mix(L->n); mix(L->cap); int64_t cap=L->cap?L->cap:((L->n+15)&~15LL);"
-      "        if (L->ids) mixb(L->ids,(size_t)L->n*8);\n        if (L->vec) mixb(L->vec,(size_t)cap*ix->d*4);"
-      "        if (L->codes) mixb(L->codes,(size_t)cap*ix->pq_m);\n        if (L->raw) mixb(L->raw,(size_t)L->n*ix->d*4); }"
-      "    RtAnnHnsw *g=&ix->hnsw;"
-      "    if (g->vec) mixb(g->vec,(size_t)ix->ntotal*ix->d*4);\n    if (g->ids) mixb(g->ids,(size_t)ix->ntotal*8);"
-      "    if (g->levels) mixb(g->levels,(size_t)ix->ntotal*4);\n    if (g->link0) mixb(g->link0,(size_t)ix->ntotal*(g->M0+1)*4);"
-      "    if (g->up) mixb(g->up,(size_t)g->up_cap*(g->M+1)*4);\n    if (g->up_off) mixb(g->up_off,(size_t)(ix->ntotal+1)*8);"
-      "}"
-      "static uint8_t *slurp(const char *p,size_t *n) { FILE *f=fopen(p,\"rb\"); assert(f); fseek(f,0,SEEK_END); long z=ftell(f); fseek(f,0,SEEK_SET); uint8_t *b=malloc(z?z:1); assert(fread(b,1,z,f)==(size_t)z); fclose(f); *n=z; return b; }"
-      "static void dump(const char *p,const void *b,size_t n) { FILE *f=fopen(p,\"wb\"); assert(f); assert(fwrite(b,1,n,f)==n); fclose(f); }"
-      "static RtAnnIndex *load(const char *p,int mm) { uint64_t h=0; errno=123; bool ok=rt_ann_load(st,p,mm,&h,ec,eb,sizeof(eb)); note(mm?\"loadm\":\"loadc\",ok); return ok?rt_ann_lookup(h):NULL; }"
-      "static void ann_case(int id,char *spec[],int ns,int d,int n,int train_n) {"
-      "    RtAnnIndex *ix=create(spec,ns); assert(ix);"
-      "    float *x=vecs(n>train_n?n:train_n,d,id*7+3); int64_t *ids=malloc((size_t)(n?n:1)*8);"
-      "    for (int i=0;i<n;i++) ids[i]=1000+id*100000+i*37+(i%5);"
-      "    if (train_n) { errno=123; note(\"train\",rt_ann_train(st,ix,x,train_n,ec,eb,sizeof(eb))); }"
-      "    int done=0; int chunks[]={1,2,4,17,64,1000};"
-      "    for (int c=0;done<n;c++) { int k=chunks[c%6]; if(k>n-done)k=n-done; errno=123; note(\"add\",rt_ann_add(st,ix,x+(size_t)done*d,k,ids+done,ec,eb,sizeof(eb))); done+=k; }"
-      "    hash_index(ix);"
-      "    char p[512]; snprintf(p,sizeof(p),\"%s/case%d.ann\",dir,id); uint64_t bytes=0; errno=123;"
-      "    note(\"save\",rt_ann_save(st,ix,p,&bytes,ec,eb,sizeof(eb))); mix(bytes);"
-      "    size_t fn; uint8_t *fb=slurp(p,&fn); mixb(fb,fn); free(fb);"
-      "    RtAnnIndex *a=load(p,0), *b=load(p,1); hash_index(a); hash_index(b);"
-      "    if (a) { float *y=vecs(3,d,99+id); int64_t yi[]={900000+id,900100+id,900200+id}; note(\"addloaded\",rt_ann_add(st,a,y,3,yi,ec,eb,sizeof(eb))); free(y);"
-      "        char p2[512]; snprintf(p2,sizeof(p2),\"%s/case%d-b.ann\",dir,id); note(\"save2\",rt_ann_save(st,a,p2,&bytes,ec,eb,sizeof(eb))); mix(bytes); fb=slurp(p2,&fn); mixb(fb,fn); free(fb); }"
-      "    if (b) note(\"addmmap\",rt_ann_add(st,b,x,1,ids,ec,eb,sizeof(eb)));"
-
-      "    rt_ann_release(ix); if(a)rt_ann_release(a); if(b)rt_ann_release(b); free(x); free(ids);"
-      "}"
-      "static void refresh_crc(uint8_t *b,size_t n) { uint32_t c=rt_ann_crc_update(0xFFFFFFFFu,b,n-16)^0xFFFFFFFFu; memcpy(b+n-8,&c,4); }"
-      "static void damage_file(const char *p,int step,int every) {"
-      "    char q[512]; snprintf(q,sizeof(q),\"%s/bad.ann\",dir); size_t n; uint8_t *raw=slurp(p,&n);"
-      "    if (every) for (size_t cut=0;cut<=n+2;cut++) { dump(q,raw,cut<=n?cut:n); if(cut>n){FILE*f=fopen(q,\"ab\"); fputc(7,f); if(cut>n+1)fputc(8,f); fclose(f);} for(int mm=0;mm<2;mm++){RtAnnIndex *a=load(q,mm); if(a){hash_index(a);rt_ann_release(a);}} }"
-      "    for (size_t i=0;i<n;i+=step) { uint8_t *b=malloc(n); memcpy(b,raw,n); b[i]^=(uint8_t)(1+(i%251)); dump(q,b,n); RtAnnIndex *a=load(q,i&1); if(a){hash_index(a);rt_ann_release(a);}"
-      "        memcpy(b,raw,n); b[i]=(uint8_t)(b[i]+1+i%17); refresh_crc(b,n); dump(q,b,n); a=load(q,!(i&1)); if(a){hash_index(a);rt_ann_release(a);} free(b); }"
-      "    for (int mm=0;mm<2;mm++) { g_allocs=0; RtAnnIndex *a=load(p,mm); long total=g_allocs; if(a)rt_ann_release(a);"
-      "        for (long k=1;k<=total+1;k++) { g_allocs=0; g_fail_alloc=k; a=load(p,mm); g_fail_alloc=-1; if(a){hash_index(a);rt_ann_release(a);} } }"
-      "    free(raw);"
-      "}"
-      "static void ann_damage(void) {"
-      "    char p[512]; snprintf(p,sizeof(p),\"%s/small.ann\",dir);"
-      "    char *spec[]={\"flat\",\"l2\",\"3\"}; RtAnnIndex *ix=create(spec,3); float *x=vecs(5,3,5); int64_t ids[]={3,17,42,100,999};"
-      "    rt_ann_add(st,ix,x,5,ids,ec,eb,sizeof(eb)); uint64_t bytes; rt_ann_save(st,ix,p,&bytes,ec,eb,sizeof(eb));"
-      "    damage_file(p,1,1); rt_ann_release(ix); free(x);"
-      "    char *hs[]={\"hnsw\",\"ip\",\"5\",\"hnsw_m=5\",\"efc=37\",\"seed=12345\"}; ix=create(hs,6); x=vecs(80,5,8); int64_t *hi=malloc(640); for(int i=0;i<80;i++)hi[i]=5000+i*61;"
-      "    rt_ann_add(st,ix,x,80,hi,ec,eb,sizeof(eb)); rt_ann_save(st,ix,p,&bytes,ec,eb,sizeof(eb)); damage_file(p,7,0);"
-
-      "    rt_ann_release(ix); free(x); free(hi);"
-      "    char *pq[]={\"ivf_pq\",\"l2\",\"8\",\"nlist=5\",\"m=2\",\"store=1\",\"seed=9\",\"iters=3\"}; ix=create(pq,8); x=vecs(300,8,4);"
-      "    rt_ann_train(st,ix,x,300,ec,eb,sizeof(eb)); rt_ann_add(st,ix,x,300,NULL,ec,eb,sizeof(eb)); rt_ann_save(st,ix,p,&bytes,ec,eb,sizeof(eb)); damage_file(p,13,0);"
-
-      "    rt_ann_release(ix); free(x);"
-      "}"
-      "static void ann_io_failures(void) {"
-      "    char *spec[]={\"ivf_flat\",\"ip\",\"8\",\"nlist=5\",\"seed=77\",\"iters=3\"};"
-      "    RtAnnIndex *ix=create(spec,6); float *x=vecs(60,8,17);"
-      "    note(\"iotrain\",rt_ann_train(st,ix,x,60,ec,eb,sizeof(eb))); note(\"ioadd\",rt_ann_add(st,ix,x,60,NULL,ec,eb,sizeof(eb)));"
-      "    char p[512]; snprintf(p,sizeof(p),\"%s/io.ann\",dir); uint64_t bytes=0;"
-      "    g_short_io=1; note(\"shortsave\",rt_ann_save(st,ix,p,&bytes,ec,eb,sizeof(eb))); mix(bytes);"
-      "    size_t fn; uint8_t *raw=slurp(p,&fn); mixb(raw,fn);"
-      "    RtAnnIndex *a=load(p,0); if(a){hash_index(a);rt_ann_release(a);}"
-      "    /* Every short read and write fails in turn, reads as an error and as EOF. */"
-      "    g_reads=0; a=load(p,0); long nr=g_reads; if(a)rt_ann_release(a);"
-      "    for(int eof=0;eof<2;eof++) for(long k=1;k<=nr+1;k++){ g_reads=0; g_fail_read=k; g_read_eof=eof; a=load(p,0); g_fail_read=-1; if(a){hash_index(a);rt_ann_release(a);} }"
-      "    g_read_eof=0; g_writes=0; note(\"savecount\",rt_ann_save(st,ix,p,&bytes,ec,eb,sizeof(eb))); long nw=g_writes; mix(bytes);"
-      )
-    "\n"))
-
-;; C harness, part 3 of 5.
-(def- harness-c-3 () -> str
-  (string-join
-    (list
-      "    for(long k=1;k<=nw+1;k++){ g_writes=0; g_fail_write=k; bytes=777; note(\"failsave\",rt_ann_save(st,ix,p,&bytes,ec,eb,sizeof(eb))); mix(bytes); g_fail_write=-1;"
-      "        size_t n2; uint8_t *b=slurp(p,&n2); mixb(b,n2); free(b); }"
-      "    g_fail_fsync=1; note(\"failfsync\",rt_ann_save(st,ix,p,&bytes,ec,eb,sizeof(eb))); mix(bytes); g_fail_fsync=0;"
-      "    g_short_io=0; g_fail_mmap=1; a=load(p,1); g_fail_mmap=0; if(a)rt_ann_release(a);"
-
-
-      "    rt_ann_release(ix); free(x); free(raw);"
-      "}"
-      "static void ann_errors(void) {"
-      "    char *bad[][6]={{\"x\",\"l2\",\"3\"},{\"flat\",\"x\",\"3\"},{\"flat\",\"l2\",\"0\"},{\"flat\",\"l2\",\"3\",\"bogus=1\"},{\"ivf_pq\",\"l2\",\"9\",\"m=2\"},{\"flat\",\"l2\",\"999999\"}};"
-      "    int ns[]={3,3,3,4,4,3}; for(int i=0;i<6;i++) create(bad[i],ns[i]);"
-      "    char *iv[]={\"ivf_flat\",\"l2\",\"4\",\"nlist=9\"}; RtAnnIndex *ix=create(iv,4); float *x=vecs(300,4,3);"
-      "    note(\"trainfew\",rt_ann_train(st,ix,x,8,ec,eb,sizeof(eb))); note(\"train\",rt_ann_train(st,ix,x,100,ec,eb,sizeof(eb)));"
-      "    note(\"add0\",rt_ann_add(st,ix,x,0,NULL,ec,eb,sizeof(eb))); note(\"add\",rt_ann_add(st,ix,x,10,NULL,ec,eb,sizeof(eb)));"
-      "    note(\"retrain\",rt_ann_train(st,ix,x,100,ec,eb,sizeof(eb))); rt_ann_release(ix);"
-      "    char *pq[]={\"ivf_pq\",\"l2\",\"4\",\"nlist=2\",\"m=2\"}; ix=create(pq,5); note(\"trainpqfew\",rt_ann_train(st,ix,x,255,ec,eb,sizeof(eb))); rt_ann_release(ix); free(x);"
-      "}"
-      "static long g_driver, g_fail_driver;"
-      "static CUresult d_h2d(CUdeviceptr d,const void *s,size_t n,CUstream q){(void)q;mix(1);mix(n);mix(++g_driver);mixb(s,n); if(g_driver==g_fail_driver)return 700;memcpy((void*)(uintptr_t)d,s,n);return 0;}"
-      "static CUresult d_sync(CUstream q){(void)q;mix(2);mix(++g_driver);return g_driver==g_fail_driver?701:0;}"
-      "static CUresult d_launch(CUfunction f,unsigned a,unsigned b,unsigned c,unsigned d,unsigned e,unsigned g,unsigned h,CUstream q,void **p,void **x){"
-      " (void)b;(void)c;(void)e;(void)g;(void)h;(void)q;(void)x;mix(3);mix((uintptr_t)f);mix(a);mix(++g_driver);mix(d);"
-      " for(int i=3;i<6;i++){uint32_t v=0;memcpy(&v,p[i],4);mix(v);} return g_driver==g_fail_driver?702:0;}"
-      "static CUresult d_alloc(CUdeviceptr *p,size_t n){mix(4);mix(n);mix(++g_driver);if(g_driver==g_fail_driver)return 703;*p=(CUdeviceptr)(uintptr_t)calloc(1,n?n:1);return 0;}"
-      "static CUresult d_free(CUdeviceptr p){mix(5);mix(++g_driver);free((void*)(uintptr_t)p);return g_driver==g_fail_driver?704:0;}"
-      "static void awq_setup(void){"
-      " st->is_cuda=true; st->cu.loaded=true; strcpy(st->sm_arch,\"sm_90\"); st->cu.stream=(CUstream)(uintptr_t)0x55;"
-      " st->cu.cuMemcpyHtoDAsync_v2=d_h2d; st->cu.cuStreamSynchronize=d_sync; st->cu.cuLaunchKernel=d_launch;"
-      " st->cu.cuMemAlloc_v2=d_alloc; st->cu.cuMemFree_v2=d_free; st->cu.awq_mod=(CUmodule)(uintptr_t)9;"
-      " for(int i=0;i<RT_AWQ_NFNS;i++)st->cu.awq_fn[i]=(CUfunction)(uintptr_t)(100+i);"
-      "}"
-      "static RtStFile *awq_file(int variant){"
-      "    static RtStFile f; static RtStTensor t[8]; static RtStShard sh; static char pool[512]; static uint32_t by[8];"
-      "    memset(&f,0,sizeof(f)); memset(t,0,sizeof(t)); memset(&sh,0,sizeof(sh)); memset(pool,0,sizeof(pool));"
-      "    size_t cap=1<<16; uint8_t *data=calloc(1,cap); size_t off=0;"
-      "    const char *names[]={\"a.qweight\",\"a.qzeros\",\"a.scales\",\"a.g_idx\",\"b.qweight\",\"b.qzeros\",\"b.scales\",\"b.g_idx\"};"
-      "    int pooln=0;"
-      "    for(int p=0;p<2;p++){"
-      "      struct D {int dt,rank;uint64_t s0,s1;size_t bytes;} d[4];"
-      "      if(p==0){ d[0]=(struct D){9,2,32,24,3072}; d[1]=(struct D){9,2,2,3,24}; d[2]=(struct D){7,2,2,24,96}; d[3]=(struct D){9,1,256,0,1024}; }"
-      "      else { d[0]=(struct D){9,2,256,3,3072}; d[1]=(struct D){9,2,2,3,24}; d[2]=(struct D){8,2,2,24,96}; d[3]=(struct D){9,1,256,0,1024}; }"
-      "      for(int k=0;k<4;k++){ RtStTensor *x=&t[p*4+k]; x->name=pool+pooln; x->name_len=strlen(names[p*4+k]); memcpy(pool+pooln,names[p*4+k],x->name_len+1); pooln+=x->name_len+1;"
-      "        x->dtype=d[k].dt; x->rank=d[k].rank; x->shape[0]=d[k].s0; x->shape[1]=d[k].s1; x->begin=off; x->end=off+d[k].bytes; x->numel=d[k].rank==2?d[k].s0*d[k].s1:d[k].s0;"
-      "        uint8_t *q=data+off;"
-      "        if(k==1){ for(size_t i=0;i<d[k].bytes/4;i++){uint32_t v=0x77777777u; if(variant==1&&!p&&i==3)v=0x12345678u; memcpy(q+i*4,&v,4);} }"
-      "        else if(k==2){ for(size_t i=0;i<d[k].bytes/2;i++){uint16_t v=!p?(uint16_t)(0x3c00+i*7):(uint16_t)(0x3f80+i*3); if(variant==3&&!p&&i==5)v=0x7e00; memcpy(q+i*2,&v,2);} }"
-      "        else if(k==3){ for(int i=0;i<256;i++){int32_t v=i>>7; if(variant==2&&!p&&i==200)v=0; memcpy(q+i*4,&v,4);} }"
-      "        else for(size_t i=0;i<d[k].bytes;i++)q[i]=(uint8_t)(i*37+p*101+k*13+(i>>8)*7);"
-      "        off+=d[k].bytes; }"
-      "    }"
-      "    char p[512]; snprintf(p,sizeof(p),\"%s/awq%d.bin\",dir,variant); dump(p,data,off);"
-      "    sh.fd=open(p,O_RDONLY); sh.map=mmap(NULL,off,PROT_READ,MAP_PRIVATE,sh.fd,0); sh.map_len=off; sh.data_len=off;"
-      "    f.shards=&sh; f.nshards=1; f.tensors=t; f.n=8; f.name_pool=pool; f.name_pool_len=pooln; f.by_name=by;"
-      "    for(int i=0;i<8;i++)by[i]=i;"
-      "    for(int i=0;i<8;i++)for(int j=i+1;j<8;j++)if(strcmp(t[by[j]].name,t[by[i]].name)<0){uint32_t z=by[i];by[i]=by[j];by[j]=z;}"
-      "    free(data); return &f;"
-      "}"
-      "static void awq_cases(void){"
-      "    awq_setup();"
-      "    for(int variant=0;variant<4;variant++){"
-      "      RtStFile *f=awq_file(variant);"
-      "      for(int fail=0;fail<8;fail++){"
-      "        RtStState ss={0}; g_driver=0; g_fail_driver=fail; st->poisoned=false; st->cu.awq_qw_buf=0; st->cu.awq_qw_alloc=0;"
-      "        float *sc=calloc(48,4); uint8_t *pk=calloc(1,65536);"
-      "        errno=123; bool ok=rt_awq_sym_exec_proj(st,&ss,f,0,1,2,3,0,24,0,256,sc,(CUdeviceptr)(uintptr_t)pk,0,ec,eb,sizeof(eb));"
-      "        note(\"sym\",ok); mixb(sc,192); mixb(pk,4096); mix(ss.bytes_loaded); mix(st->poisoned); mix(st->cuda_launches);"
-      "        g_driver=0; st->poisoned=false;"
-      )
-    "\n"))
-
-;; C harness, part 4 of 5.
-(def- harness-c-4 () -> str
-  (string-join
-    (list
-      "        ok=rt_awq_sym_exec_proj(st,&ss,f,0,1,2,3,8,16,128,128,sc,(CUdeviceptr)(uintptr_t)pk,8,ec,eb,sizeof(eb));"
-      "        note(\"symslice\",ok); mixb(sc,192); mix(ss.bytes_loaded);"
-      "         free(sc); free(pk); if(st->cu.awq_qw_buf)free((void*)(uintptr_t)st->cu.awq_qw_buf);"
-      "      }"
-      "      g_fail_driver=0;"
-      "      if(!variant) for(long k=0;k<10;k++){ RtStState ss={0}; g_driver=0; st->poisoned=false; st->cu.awq_qw_buf=0; st->cu.awq_qw_alloc=0;"
-      "        float *sc=calloc(48,4); uint8_t *pk=calloc(1,65536); g_allocs=0; g_fail_alloc=k?k:-1;"
-      "        bool ok=rt_awq_sym_exec_proj(st,&ss,f,0,1,2,3,0,24,0,256,sc,(CUdeviceptr)(uintptr_t)pk,0,ec,eb,sizeof(eb));"
-      "        g_fail_alloc=-1; note(\"symalloc\",ok); mixb(sc,192); mix(ss.bytes_loaded); mix(st->poisoned);"
-      "        free(sc); free(pk); if(st->cu.awq_qw_buf)free((void*)(uintptr_t)st->cu.awq_qw_buf); }"
-      "      for(int mode=0;mode<4;mode++){"
-      "        RtSlot slots[4]={0}; uint8_t *mem[4];"
-      "        for(int i=0;i<4;i++){mem[i]=calloc(1,1<<18); slots[i].is_cuda=true; slots[i].dev_ptr=(CUdeviceptr)(uintptr_t)mem[i]; slots[i].dtype=i==1?DT_F32:DT_U32; slots[i].numel=1<<16; slots[i].nbytes=1<<18;}"
-      "        slots[2].dtype=DT_U8; slots[3].dtype=DT_I32;"
-      "        int iw[8],iz[8],isc[8],igi[8]; uint64_t r0[8]={0},nr[8]={0},c0[8]={0},nc[8]={0}; W2gAwqOut bp={0}; W8fAwqProjOut po[8]={0};"
-      "        char *toks[]={mode==2?\"a@8:16:128:128\":mode==3?\"b@8:16:128:128\":mode==1?\"a\":\"b\"};"
-      "        errno=123; bool ok=rt_awq_st_prepare_projs(st,mode,f,toks,1,128,mode==1?1:0,&slots[0],&slots[1],mode==2?NULL:&slots[2],mode==1?&slots[3]:NULL,iw,iz,isc,igi,r0,nr,c0,nc,&bp,po,ec,eb,sizeof(eb));"
-      "        note(\"prepare\",ok); mixb(&bp,sizeof(bp)); mixb(po,sizeof(po[0])); mix(iw[0]);mix(iz[0]);mix(isc[0]);mix((uint64_t)(int64_t)igi[0]);mix(r0[0]);mix(nr[0]);mix(c0[0]);mix(nc[0]);"
-      "        for(int i=0;i<4;i++)free(mem[i]);"
-      "      }"
-      "            munmap(f->shards[0].map,f->shards[0].map_len); close(f->shards[0].fd);"
-      "    }"
-      "}"
-      "static uint8_t *guarded(const void *src,size_t n){ size_t room=((n+4095)&~(size_t)4095)+4096; uint8_t *m=mmap(NULL,room,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0); assert(m!=MAP_FAILED); mprotect(m+room-4096,4096,PROT_NONE); uint8_t *q=m+room-4096-n; if(src)memcpy(q,src,n); return q; }"
-      "static void leaf_checks(void){"
-      "    /* Writer: a real index at guard pages, then every stale or changed record. */"
-      "    char *spec[]={\"ivf_pq\",\"l2\",\"8\",\"nlist=5\",\"m=2\",\"store=1\",\"seed=9\",\"iters=3\"};"
-      "    st->is_cuda=false;"
-      "    RtAnnIndex *ix=create(spec,8); float *x=vecs(300,8,31); rt_ann_train(st,ix,x,300,ec,eb,sizeof(eb)); rt_ann_add(st,ix,x,300,NULL,ec,eb,sizeof(eb));"
-      "    uint8_t *gix=guarded(ix,232), *gl=guarded(ix->lists,(size_t)ix->nlist*48);"
-      "    int64_t *w=(int64_t*)guarded(NULL,192); long steps=0; int64_t off=0; uint32_t crc=0xFFFFFFFFu;"
-      "    int64_t saved[32][7]; int nsaved=0;"
-      "    for(;;){ int64_t op=w7_ann_write_step(gix,232,gl,ix->nlist*48,NULL,0,(uint8_t*)w,192,off,crc); assert(op>=0); if(!op)break;"
-      "        if(nsaved<32)memcpy(saved[nsaved++],w,56);"
-      "        const uint8_t *p=op==1?(uint8_t*)w+56:(const uint8_t*)(uintptr_t)w[5]; crc=rt_ann_crc_update(crc,p,w[6]); off+=w[6]; assert(++steps<10000); }"
-      "    assert(steps>20 && w[5]==off);"
-      "    for(int i=0;i<nsaved;i++) for(int k=0;k<5;k++) for(int d=-1;d<=1;d+=2){ int64_t *q=(int64_t*)guarded(NULL,192); memcpy(q,saved[i],56); q[k]+=d*(k==0?1:1);"
-      "        assert(w7_ann_write_step(gix,232,gl,ix->nlist*48,NULL,0,(uint8_t*)q,192,saved[i][2],crc)==-1); }"
-      "    for(int ph=0;ph<20;ph++){ int64_t *q=(int64_t*)guarded(NULL,192); q[1]=ph; assert(w7_ann_write_step(gix,232,gl,ix->nlist*48,NULL,0,(uint8_t*)q,192,0,0xFFFFFFFFu)==-1 || ph==0); }"
-      "    int64_t *z=(int64_t*)guarded(NULL,192);"
-      "    assert(w7_ann_write_step(gix,231,gl,ix->nlist*48,NULL,0,(uint8_t*)z,192,0,0xFFFFFFFFu)==-1);"
-      "    assert(w7_ann_write_step(gix,232,gl,ix->nlist*48-1,NULL,0,(uint8_t*)z,192,0,0xFFFFFFFFu)==-1);"
-      "    assert(w7_ann_write_step(gix,232,gl,ix->nlist*48,NULL,0,(uint8_t*)z,183,0,0xFFFFFFFFu)==-1);"
-      "    assert(w7_ann_write_step(NULL,232,gl,0,NULL,0,(uint8_t*)z,192,0,0xFFFFFFFFu)==-1);"
-
-      "    { int64_t *a=(int64_t*)guarded(NULL,192); assert(w7_ann_write_step(gix,232,gl,ix->nlist*48,NULL,0,(uint8_t*)a,192,0,0xFFFFFFFFu)==1);"
-      "      assert(w7_ann_write_step(gix,232,gl,ix->nlist*48-1,NULL,0,(uint8_t*)a,192,128,0)==-1);"
-      "      assert(w7_ann_write_step(gix,232,gl,ix->nlist*48,NULL,0,(uint8_t*)a,192,128,0)==-1); }"
-      "    for(int k=0;k<2;k++) for(long at=0;at<steps;at++){ uint8_t *i2=guarded(ix,232),*l2=guarded(ix->lists,(size_t)ix->nlist*48); int64_t *a=(int64_t*)guarded(NULL,192); int64_t o2=0,op=1; uint32_t c2=0xFFFFFFFFu;"
-      "      for(long j=0;op>0 && j<10000;j++){ op=w7_ann_write_step(i2,232,l2,ix->nlist*48,NULL,0,(uint8_t*)a,192,o2,c2); if(op<=0)break; const uint8_t *q=op==1?(uint8_t*)a+56:(const uint8_t*)(uintptr_t)a[5]; c2=rt_ann_crc_update(c2,q,a[6]); o2+=a[6]; if(j==at){if(k)i2[88]^=1; else l2[8]^=1;} }"
-      "      assert(op==-1); }"
-      "    /* Load: header and plan from the same index's file. */"
-      "    char p[512]; snprintf(p,sizeof(p),\"%s/leaf.ann\",dir); uint64_t bytes; rt_ann_save(st,ix,p,&bytes,ec,eb,sizeof(eb));"
-      "    size_t fn; uint8_t *raw=slurp(p,&fn); RtAnnFileHdr h; W7AnnLoadPlan pl;"
-      "    uint32_t c=rt_ann_crc_update(0xFFFFFFFFu,raw,fn-16)^0xFFFFFFFFu;"
-      "    assert(w7_ann_load_check_hdr(raw,fn,c,(uint8_t*)&h,sizeof(h))==0);"
-      "    assert(w7_ann_load_validate(raw,fn,(uint8_t*)&h,sizeof(h),(uint8_t*)&pl,sizeof(pl))==0);"
-      "    uint8_t *gh=guarded(&h,sizeof(h)), *gp=guarded(&pl,sizeof(pl));"
-      "    for(int ph=0;ph<30;ph++){ RtAnnIndex fresh={0}; fresh.in_use=true; fresh.max_id=-1; fresh.hnsw.entry=-1; uint8_t *gi=guarded(&fresh,232); int64_t *q=(int64_t*)guarded(NULL,72); q[1]=ph;"
-      "        int64_t rc=w7_ann_load_step(gi,232,gh,sizeof(h),gp,sizeof(pl),NULL,0,NULL,0,(uint8_t*)q,72,(int64_t)(uintptr_t)raw,fn,0,0); assert(ph==0?rc>0:rc==-60); }"
-      "    { RtAnnIndex fresh={0}; fresh.in_use=true; fresh.max_id=-1; fresh.hnsw.entry=-1; uint8_t *gi=guarded(&fresh,232); int64_t *q=(int64_t*)guarded(NULL,72);"
-      "      assert(w7_ann_load_step(gi,232,gh,sizeof(h),gp,sizeof(pl),NULL,0,NULL,0,(uint8_t*)q,72,(int64_t)(uintptr_t)raw,fn,0,0)>0);"
-      "      for(int k=0;k<8;k++){ int64_t *r=(int64_t*)guarded(q,72); r[k]++; assert(w7_ann_load_step(gi,232,gh,sizeof(h),gp,sizeof(pl),NULL,0,NULL,0,(uint8_t*)r,72,(int64_t)(uintptr_t)raw,fn,0,0)==-60); }"
-      "      assert(w7_ann_load_step(gi,231,gh,sizeof(h),gp,sizeof(pl),NULL,0,NULL,0,(uint8_t*)q,72,(int64_t)(uintptr_t)raw,fn,0,0)==-60);"
-      "      assert(w7_ann_load_step(gi,232,gh,sizeof(h)-1,gp,sizeof(pl),NULL,0,NULL,0,(uint8_t*)q,72,(int64_t)(uintptr_t)raw,fn,0,0)==-60);"
-      "      assert(w7_ann_load_step(gi,232,gh,sizeof(h),gp,sizeof(pl)-1,NULL,0,NULL,0,(uint8_t*)q,72,(int64_t)(uintptr_t)raw,fn,0,0)==-60); }"
-
-      "    for(int k=0;k<4;k++){ RtAnnIndex fr={0}; fr.in_use=true; fr.max_id=-1; fr.hnsw.entry=-1; uint8_t *i2=guarded(&fr,232),*h2=guarded(&h,sizeof(h)),*p2=guarded(&pl,sizeof(pl)); int64_t *a=(int64_t*)guarded(NULL,72);"
-      "      assert(w7_ann_load_step(i2,232,h2,sizeof(h),p2,sizeof(pl),NULL,0,NULL,0,(uint8_t*)a,72,(int64_t)(uintptr_t)raw,fn,0,0)>0);"
-      "      if(k==0)h2[16]^=1; else if(k==1)p2[8]^=8; else if(k==2)i2[56]^=1;"
-      "      assert(w7_ann_load_step(i2,232,h2,sizeof(h),p2,sizeof(pl),NULL,0,NULL,0,(uint8_t*)a,72,(int64_t)(uintptr_t)raw,fn,0,k==3?50:0)==(k==3?-50:-60));"
-      "      assert(w7_ann_load_step(i2,232,h2,sizeof(h),p2,sizeof(pl),NULL,0,NULL,0,(uint8_t*)a,72,(int64_t)(uintptr_t)raw,fn,0,0)==-60); }"
-
-      "    { RtAnnIndex bi={0}; bi.type=3; bi.hnsw.entry=7; bi.hnsw.max_level=2; int32_t ord[]={9,8}, lv[16]={0}; lv[9]=2; lv[8]=3; uint8_t live[16]={0};"
-      "      assert(w7_ann_build_commit((uint8_t*)&bi,232,(uint8_t*)ord,8,(uint8_t*)lv,64,live,16,0,0,1)==0 && bi.hnsw.entry==7);"
-      "      assert(w7_ann_build_commit((uint8_t*)&bi,232,(uint8_t*)ord,8,(uint8_t*)lv,64,live,16,0,1,2)==0 && bi.hnsw.entry==8 && bi.hnsw.max_level==3); }"
-      "    { int64_t g[16]={0}; assert(w7_ann_hnsw_grows(16,17,8,32,0,(uint8_t*)g,sizeof(g))==5);"
-      "      assert(g[0]==32 && g[1]==32 && g[2]==1024 && g[4]==40 && g[5]==256 && g[7]==48 && g[8]==128 && g[10]==56 && g[11]==4224 && g[12]==2112 && g[13]==72 && g[14]==264 && g[15]==136); }"
-      "    { /* 8192 lists: boundary hashing keeps the writer linear. */ RtAnnIndex wi=*ix; int NL=8192; RtAnnList *wl=calloc(NL,48); float *cen=calloc((size_t)NL*8,4); int64_t *ids=malloc(8); uint8_t *codes=calloc(1,32); float *rawv=calloc(8,4);"
-      "      wi.nlist=NL; wi.ntotal=NL; wi.max_id=NL-1; wi.centroids=cen; wi.lists=wl; for(int i=0;i<NL;i++){wl[i].n=1;wl[i].cap=16;wl[i].ids=ids;wl[i].codes=codes;wl[i].raw=rawv;}"
-      "      int64_t *a=calloc(24,8); struct timespec t0,t1; clock_gettime(CLOCK_MONOTONIC,&t0); int64_t off2=0; long ns=0;"
-      "      for(;;){int64_t op=w7_ann_write_step((uint8_t*)&wi,232,(uint8_t*)wl,NL*48,NULL,0,(uint8_t*)a,192,off2,off2?0:0xFFFFFFFFu); assert(op>=0); if(!op)break; off2+=a[6]; ns++;}"
-      "      clock_gettime(CLOCK_MONOTONIC,&t1); double el=(t1.tv_sec-t0.tv_sec)+(t1.tv_nsec-t0.tv_nsec)/1e9; printf(\"WRITE_8192 steps=%ld %.3fs\\n\",ns,el); assert(ns>4*NL && el<0.25); free(wl);free(cen);free(ids);free(codes);free(rawv);free(a); }"
-      "    { /* HNSW loader fields and list pointer bounds. */ char *hs[]={\"hnsw\",\"l2\",\"7\",\"hnsw_m=5\",\"efc=37\",\"seed=3\"}; RtAnnIndex *hi=create(hs,6); float *hx=vecs(40,7,5); assert(rt_ann_add(st,hi,hx,40,NULL,ec,eb,sizeof(eb)));"
-      "      char hp[512]; snprintf(hp,sizeof(hp),\"%s/leafh.ann\",dir); uint64_t hb2; assert(rt_ann_save(st,hi,hp,&hb2,ec,eb,sizeof(eb))); size_t hn; uint8_t *hr=slurp(hp,&hn); RtAnnFileHdr hh; W7AnnLoadPlan hpl;"
-      "      uint32_t hc=rt_ann_crc_update(0xFFFFFFFFu,hr,hn-16)^0xFFFFFFFFu; assert(!w7_ann_load_check_hdr(hr,hn,hc,(uint8_t*)&hh,sizeof(hh))); assert(!w7_ann_load_validate(hr,hn,(uint8_t*)&hh,sizeof(hh),(uint8_t*)&hpl,sizeof(hpl)));"
-      "      for(int k=0;k<7;k++){RtAnnFileHdr h2=hh; W7AnnLoadPlan p2=hpl; if(k==0)h2.hnsw_m0++; else if(k==1)h2.hnsw_efc=0; else if(k==2)h2.hnsw_max_level=25; else if(k==3)h2.flags=1; else if(k==4)p2.vec_bytes+=4; else if(k==5)p2.up_bytes++; else p2.ids_unsorted=2;"
-      "        RtAnnIndex fr={0}; fr.in_use=true; fr.max_id=-1; fr.hnsw.entry=-1; int64_t a[9]={0}; assert(w7_ann_load_step((uint8_t*)&fr,232,(uint8_t*)&h2,sizeof(h2),(uint8_t*)&p2,sizeof(p2),NULL,0,NULL,0,(uint8_t*)a,72,(int64_t)(uintptr_t)hr,hn,0,0)==-60); }"
-      "      for(int at=0;at<7;at++){ RtAnnIndex fr={0}; fr.in_use=true; fr.max_id=-1; fr.hnsw.entry=-1; int64_t a[9]={0},op=1; for(int j=0;op>0 && j<100;j++){op=w7_ann_load_step((uint8_t*)&fr,232,(uint8_t*)&hh,sizeof(hh),(uint8_t*)&hpl,sizeof(hpl),NULL,0,NULL,0,(uint8_t*)a,72,(int64_t)(uintptr_t)hr,hn,0,0); if(j==at)fr.hnsw.M++;} assert(op==-60); }"
-      "      { RtAnnIndex fr={0}; fr.in_use=true; fr.max_id=-1; fr.hnsw.entry=-1; int64_t a[9]={0}; assert(w7_ann_load_step((uint8_t*)&fr,232,(uint8_t*)&hh,sizeof(hh),(uint8_t*)&hpl,sizeof(hpl),NULL,0,NULL,0,(uint8_t*)a,72,(int64_t)(uintptr_t)hr,hn,0,0)>0); fr.readonly=1; assert(w7_ann_load_step((uint8_t*)&fr,232,(uint8_t*)&hh,sizeof(hh),(uint8_t*)&hpl,sizeof(hpl),NULL,0,NULL,0,(uint8_t*)a,72,(int64_t)(uintptr_t)hr,hn-1,1,0)==-60); }"
-      "      rt_ann_release(hi); free(hx); free(hr); }"
-      "    for(int bad=0;bad<5;bad++){ RtAnnIndex fr={0}; fr.in_use=true; fr.max_id=-1; fr.hnsw.entry=-1; int64_t a[9]={0}; RtAnnList *sr=NULL,*ls=NULL; int64_t op=1; RtAnnFileHdr h2=h; if(bad==4)h2.flags=0;"
-      "      for(int guard=0;guard<100 && op>0;guard++){ op=w7_ann_load_step((uint8_t*)&fr,232,(uint8_t*)&h2,sizeof(h),gp,sizeof(pl),(uint8_t*)sr,sr?h.nlist*48:0,(uint8_t*)ls,ls?h.nlist*48:0,(uint8_t*)a,72,(int64_t)(uintptr_t)raw,fn,0,0);"
-      "        if(op==3 && a[2]==2 && a[3]==1){sr=calloc(h.nlist,48);} else if(op==3 && a[2]==0){ls=calloc(h.nlist,48);} else if(op==5){ for(int i=0;i<h.nlist;i++){sr[i].n=10+i; sr[i].ids=(int64_t*)(raw+pl.off_ids+(i? (10LL*(i)+i*(i-1)/2)*8:0)); sr[i].codes=(uint8_t*)(raw+pl.off_code+i*32); sr[i].raw=(float*)(raw+pl.off_raw+(i?(10LL*i+i*(i-1)/2)*32:0));} sr[0].n=ix->lists[0].n; }"
-      "        if(op==5){ /* use exact wired records instead */ assert(!ann_lists(raw+pl.off_lsiz,h.nlist*8,(uint8_t*)sr,h.nlist*48,h.nlist,h.ntotal,pl.total_blocks,fr.pq_m,h.d,(int64_t)(uintptr_t)(raw+pl.off_ids),(int64_t)(uintptr_t)(raw+pl.off_code),(int64_t)(uintptr_t)(raw+pl.off_raw))); if(bad==0)sr[1].ids++; else if(bad==1)sr[1].codes++; else if(bad==2)sr[1].raw=NULL; else if(bad==3)sr[0].ids=(int64_t*)raw; } }"
-      "      assert(op==-60); free(sr); free(ls); }"
-      "    rt_ann_release(ix); free(x); free(raw);"
-      "    /* Errors, growth, creation and training checks refuse short records. */"
-      "    char msg[64]; assert(w7_ann_error_text(35,(uint8_t*)msg,sizeof(msg))==2 && !strcmp(msg,\"non-finite centroids\"));"
-      "    assert(w7_ann_error_text(35,(uint8_t*)msg,5)==2 && !strcmp(msg,\"non-\"));"
-      "    assert(w7_ann_error_text(35,NULL,0)==2); assert(w7_ann_error_text(35,NULL,5)==-1);"
-      "    int64_t grows[16]; assert(w7_ann_list_grows(0,17,8,2,2,1,0,(uint8_t*)grows,sizeof(grows))==3);"
-      )
-    "\n"))
-
-;; C harness, part 5 of 5.
-(def- harness-c-5 () -> str
-  (string-join
-    (list
-      "    assert(w7_ann_list_grows(0,17,8,2,2,1,0,(uint8_t*)grows,79)==-1);"
-      "    assert(w7_ann_hnsw_grows(0,17,8,32,0,(uint8_t*)grows,sizeof(grows))==5);"
-      "    assert(w7_ann_hnsw_grows(0,17,8,32,0,(uint8_t*)grows,127)==-1);"
-      "    /* AWQ records and rows at guard pages. */"
-      "    awq_setup(); RtStFile *f=awq_file(0);"
-      "    uint8_t *gt=guarded(f->tensors,8*sizeof(RtStTensor)), *gs=guarded(f->shards,sizeof(RtStShard));"
-      "    W2gAwqOut out[4]={0};"
-      "    assert(w2ga_as_proj_at(gt,8*sizeof(RtStTensor),gs,sizeof(RtStShard),0,1,2,2,0,0,0,0,(uint8_t*)out,64,(uint8_t*)(out+1),192)==0);"
-      "    assert(w2ga_as_proj_at(gt,3*sizeof(RtStTensor)-1,gs,sizeof(RtStShard),0,1,2,2,0,0,0,0,(uint8_t*)out,64,(uint8_t*)(out+1),192)==-1);"
-      "    assert(w2ga_as_proj_at(gt,8*sizeof(RtStTensor),gs,sizeof(RtStShard),0,1,2,2,0,0,0,0,(uint8_t*)out,63,(uint8_t*)(out+1),192)==-1);"
-      "    assert(w2ga_as_proj_at(gt,8*sizeof(RtStTensor),gs,sizeof(RtStShard),9223372036854775807LL,1,2,2,0,0,0,0,(uint8_t*)out,64,(uint8_t*)(out+1),192)==-1);"
-      "    { uint8_t *zero=guarded(NULL,256); int64_t *q=(int64_t*)guarded(NULL,80);"
-      "      assert(w2ga_as_sym_row_step(gt,8*sizeof(RtStTensor),gs,sizeof(RtStShard),zero,256,(uint8_t*)q,80,zero,256,zero,256,-1,0,256,24)==-60); }"
-      "    assert(w2ga_as_gidx_at(gt,8*sizeof(RtStTensor),gs,sizeof(RtStShard),99,0,256,1)==0);"
-      "    assert(w2ga_as_storage_at(gt,8*sizeof(RtStTensor),gs,sizeof(RtStShard),99,0,0,0,24,0,256,(uint8_t*)out,64)==-1);"
-      "    W2gAwqOut spl[7]={0}; int64_t em=w2ga_as_sym_plans_at(gt,8*sizeof(RtStTensor),gs,sizeof(RtStShard),0,1,2,3,0,24,0,256,(uint8_t*)spl,256,(uint8_t*)(spl+4),192);"
-      "    assert(em==0);"
-      "    uint8_t *gpl=guarded(spl,256), *hb=guarded(NULL,4096), *dst=guarded(NULL,192);"
-      "    for(int ph=0;ph<15;ph++){ int64_t *q=(int64_t*)guarded(NULL,80); q[1]=ph; int64_t rc=w2ga_as_sym_row_step(gt,8*sizeof(RtStTensor),gs,sizeof(RtStShard),gpl,256,(uint8_t*)q,80,hb,4096,dst,192,3,0,256,24); assert(ph==0?rc>0:rc==-60); }"
-      "    { int64_t *q=(int64_t*)guarded(NULL,80); assert(w2ga_as_sym_row_step(gt,8*sizeof(RtStTensor),gs,sizeof(RtStShard),gpl,256,(uint8_t*)q,80,hb,4096,dst,192,3,0,256,24)>0);"
-      "      for(int k=0;k<10;k++){ int64_t *r=(int64_t*)guarded(q,80); r[k]++; assert(w2ga_as_sym_row_step(gt,8*sizeof(RtStTensor),gs,sizeof(RtStShard),gpl,256,(uint8_t*)r,80,hb,4096,dst,192,3,0,256,24)==-60); }"
-      "      assert(w2ga_as_sym_row_step(gt,8*sizeof(RtStTensor),gs,sizeof(RtStShard),gpl,255,(uint8_t*)q,80,hb,4096,dst,192,3,0,256,24)==-60); }"
-
-      "    for(int k=0;k<5;k++){ int64_t *a=(int64_t*)guarded(NULL,80); uint8_t *r2=guarded(f->tensors,8*sizeof(RtStTensor)),*p2=guarded(spl,256);"
-      "      assert(w2ga_as_sym_row_step(r2,8*sizeof(RtStTensor),gs,sizeof(RtStShard),p2,256,(uint8_t*)a,80,hb,4096,dst,192,3,0,256,24)>0);"
-      "      if(k==2)p2[240]^=1; else if(k==3)r2[3*112+24]^=1;"
-      "      assert(w2ga_as_sym_row_step(r2,8*sizeof(RtStTensor),gs,sizeof(RtStShard),p2,256,(uint8_t*)a,80,hb,k==0?11:4096,dst,k==1?191:192,3,0,256,24)<0);"
-      "      assert(w2ga_as_sym_row_step(r2,8*sizeof(RtStTensor),gs,sizeof(RtStShard),p2,256,(uint8_t*)a,80,hb,4096,dst,192,3,0,256,24)==-60); }"
-      "    { RtStShard sh2[2]={f->shards[0],f->shards[0]}; char tp[512]; snprintf(tp,sizeof(tp),\"%s/trunc.bin\",dir); int tfd=open(tp,O_CREAT|O_TRUNC|O_RDWR,0644); assert(tfd>=0); assert(!ftruncate(tfd,16)); sh2[1].fd=tfd;"
-      "      RtStFile f2=*f; RtStTensor t2[8]; memcpy(t2,f->tensors,sizeof(t2)); t2[2].shard=1; f2.tensors=t2; f2.shards=sh2; f2.nshards=2; RtStState ss={0}; float *sc=calloc(48,4); uint8_t *pk=calloc(1,65536); g_driver=0; st->poisoned=false; st->cu.awq_qw_buf=0; st->cu.awq_qw_alloc=0;"
-      "      assert(!rt_awq_sym_exec_proj(st,&ss,&f2,0,1,2,3,0,24,0,256,sc,(CUdeviceptr)(uintptr_t)pk,0,ec,eb,sizeof(eb)) && !strcmp(ec,\"ERR_IO\")); close(tfd); free(sc); free(pk); }"
-      "    { RtStFile f2=*f; RtStTensor t2[8]; memcpy(t2,f->tensors,sizeof(t2)); t2[3].dtype=7; f2.tensors=t2;"
-      "      RtSlot sl[4]={0}; uint8_t *mem[4]; for(int i=0;i<4;i++){mem[i]=calloc(1,1<<18); sl[i].is_cuda=true; sl[i].dev_ptr=(CUdeviceptr)(uintptr_t)mem[i]; sl[i].dtype=i==1?DT_F32:DT_U32; sl[i].numel=1<<16; sl[i].nbytes=1<<18;} sl[2].dtype=DT_U8; sl[3].dtype=DT_I32;"
-      "      int iw[8],iz[8],isc[8],igi[8]; uint64_t r0[8]={9},nr[8]={9},c0[8]={9},nc[8]={9}; W2gAwqOut bp={0}; W8fAwqProjOut po[8]={0}; char *tk[]={\"a\"};"
-      "      assert(!rt_awq_st_prepare_projs(st,1,&f2,tk,1,128,1,&sl[0],&sl[1],&sl[2],&sl[3],iw,iz,isc,igi,r0,nr,c0,nc,&bp,po,ec,eb,sizeof(eb)) && strstr(eb,\"bad g_idx\"));"
-      "      for(int i=0;i<4;i++)free(mem[i]); }"
-
-      "    { uint8_t *s2=guarded(f->shards,sizeof(RtStShard)); int64_t *a=(int64_t*)guarded(NULL,80); assert(w2ga_as_sym_row_step(gt,8*sizeof(RtStTensor),s2,sizeof(RtStShard),gpl,256,(uint8_t*)a,80,hb,4096,dst,192,3,0,256,24)>0); s2[24]^=1;"
-      "      assert(w2ga_as_sym_row_step(gt,8*sizeof(RtStTensor),s2,sizeof(RtStShard),gpl,256,(uint8_t*)a,80,hb,4096,dst,192,3,0,256,24)==-60); }"
-      "    for(int k=0;k<3;k++){ RtStFile f2=*f; RtStTensor t2[8]; memcpy(t2,f->tensors,sizeof(t2)); if(k==0)t2[3].dtype=7; else if(k==1){t2[3].shape[0]=512;t2[3].end=t2[3].begin+2048;t2[3].numel=512;} f2.tensors=t2;"
-      "      RtSlot sl[4]={0}; uint8_t *mem[4]; for(int i=0;i<4;i++){mem[i]=calloc(1,1<<18); sl[i].is_cuda=true; sl[i].dev_ptr=(CUdeviceptr)(uintptr_t)mem[i]; sl[i].dtype=i==1?DT_F32:DT_U32; sl[i].numel=1<<16; sl[i].nbytes=1<<18;} sl[2].dtype=DT_U8; sl[3].dtype=DT_I32;"
-      "      int iw[8],iz[8],isc[8],igi[8]; uint64_t r0[8]={0},nr[8]={0},c0[8]={0},nc[8]={0}; W2gAwqOut bp={0}; W8fAwqProjOut po[8]={0}; char *tk[]={k==0?\"a@8:16:128:128\":\"a\"};"
-      "      if(k<2) assert(!rt_awq_st_prepare_projs(st,k==0?2:1,&f2,tk,1,128,k==1,&sl[0],&sl[1],k==0?NULL:&sl[2],k==1?&sl[3]:NULL,iw,iz,isc,igi,r0,nr,c0,nc,&bp,po,ec,eb,sizeof(eb)));"
-      "      else { uint64_t nf,kf; assert(!rt_awq_symgptq_lookup(&f2,\"a\",999,256,iw,iz,isc,igi,&nf,&kf,ec,eb,sizeof(eb)) && strstr(eb,\"bad rank\")); }"
-      "      for(int i=0;i<4;i++)free(mem[i]); }"
-      "    munmap(f->shards[0].map,f->shards[0].map_len); close(f->shards[0].fd);"
-      "    /* Best-effort cgroup probes must never clobber caller errno (regression for hosts missing cgroup files). */"
-      "    { errno=123; assert(rt_pool_limit_cgroup(\"/nonexistent/ml_cg_probe\",\"/a/b\",true,4)==4 && errno==123);"
-      "      errno=123; assert(rt_pool_limit_cgroup(\"/nonexistent/ml_cg_probe\",\"/a/b\",false,4)==4 && errno==123);"
-      "      RtPool tp={0}; errno=123; assert(rt_pool_cpu_budget(&tp)>=1 && errno==123); }"
-      "}"
-      "int main(int argc,char **argv){"
-      "    setenv(\"ALIEN_ML_THREADS\",\"1\",1);"
-      "    snprintf(dir,sizeof(dir),\"%s\",argc>1?argv[1]:\".\"); mkdir(dir,0755);"
-      "    st=calloc(1,sizeof(*st)); st->dir_fd=-1; st->handle_seed=12345;"
-      "    char *a[]={\"flat\",\"l2\",\"7\"}; ann_case(0,a,3,7,130,0);"
-      "    char *b[]={\"flat\",\"ip\",\"3\"}; ann_case(1,b,3,3,0,0);"
-      "    char *c[]={\"ivf_flat\",\"ip\",\"8\",\"nlist=5\",\"seed=77\",\"iters=6\"}; ann_case(2,c,6,8,300,300);"
-      "    char *d[]={\"ivf_pq\",\"l2\",\"8\",\"nlist=5\",\"m=2\",\"store=1\",\"seed=9\",\"iters=3\"}; ann_case(3,d,8,8,300,300);"
-      "    char *e[]={\"ivf_pq\",\"ip\",\"12\",\"nlist=3\",\"m=3\",\"seed=11\",\"iters=2\"}; ann_case(4,e,7,12,270,270);"
-      "    char *g[]={\"hnsw\",\"l2\",\"7\",\"hnsw_m=5\",\"efc=37\",\"seed=12345\"}; ann_case(5,g,6,7,200,0);"
-      "    char *h[]={\"hnsw\",\"ip\",\"16\",\"hnsw_m=16\",\"efc=40\",\"seed=3\"}; ann_case(6,h,6,16,0,0);"
-      "     ann_io_failures(); ann_errors();  ann_damage();  awq_cases();"
-      "    printf(\"DIGEST %016\" PRIx64 \"\\n\",H);"
-      "    if (H != UINT64_C(0x8cb4c774d486f1c1)) { fprintf(stderr,\"golden digest mismatch\\n\"); return 1; }"
-      "    leaf_checks();"
-      "    printf(\"ANN_AWQ_LOAD_STEPS_OK\\n\"); return 0;"
-      "}"
-      )
-    "\n"))
-
-;; Objects of ext/ml/build that the runtime translation unit links.
-(def- runtime-objs ((rem (list str)) (acc (list str))) -> (list str)
-  (if (null rem) acc
-    (let ((nm (car rem)))
-      (runtime-objs (cdr rem)
-                    (if (and (s/ends-with nm ".o") (not (superseded-w3a? nm))
-                             (not (s/contains nm "rt_dlpack_leaves"))
-                             (not (s/contains nm "rt_dw_stream_leaves")))
-                      (cons (sh/path-join "ext/ml/build" nm) acc)
-                      acc)))))
-
-;; Compiles and links the harness against the runtime objects.
-(def- link-harness! ((cc str) (flags (list str)) (csrc str) (objs (list str)) (out str)) -> str (!io !fs !fs-ro !exec)
-  (run! (cat cc " harness build")
-        (rb/with-cpu-leaves
-          (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off")
-                  (append flags
-                          (append (rb/cpu-leaf-defs)
-                                  (append (list "-Iext/ml/build" "-Iext/ml" csrc)
-                                          (append objs (list "-o" out "-pthread" "-ldl" "-lm")))))))))
-
-;; Runs one build in a fresh data directory and requires the exact pass marker.
-(def- run-harness! ((label str) (exe str) (data str)) -> bool (!io !exec)
-  (check! (cat label " golden digest and leaf records")
-          (s/contains (run! label (list exe data)) "ANN_AWQ_LOAD_STEPS_OK")))
-
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((tmp (str (sh/mktemp-dir "m18_ann_awq_load_steps_")))
-         (tr (xa-try (lambda () -> i64
-               (let* ((objs (runtime-objs (s/split-lines (run! "ls ext/ml/build" (list "ls" "ext/ml/build"))) nil))
-                      (_o (check! "runtime objects are built" (fx> (length objs) 50)))
-                      (csrc (sh/path-join tmp "harness.c"))
-                      (_w (write-file csrc (cat (harness-c-1) "\n" (harness-c-2) "\n" (harness-c-3) "\n" (harness-c-4) "\n" (harness-c-5) "\n")))
-                      (gcc (sh/path-join tmp "harness_gcc"))
-                      (_l (link-harness! "cc" (list "-fstack-protector-strong") csrc objs gcc))
-                      (_g (run-harness! "GCC harness" gcc (sh/path-join tmp "gcc-data")))
-                      (_p (print "[PASS] GCC: parent golden digest, damaged files, failing effects and guard pages")))
-                 (let ((clang (sh/which "clang")))
-                   (if (stringp clang)
-                     (let* ((ub (sh/path-join tmp "harness_ub"))
-                            (_l2 (link-harness! (str clang) (list "-fsanitize=undefined,address" "-fsanitize-trap=undefined") csrc objs ub))
-                            (_u (run-harness! "Clang ASan and UBSan harness" ub (sh/path-join tmp "ub-data"))))
-                       (print "[PASS] Clang ASan and UBSan: same digest, no sanitizer error"))
-                     (print "[SKIP] Clang ASan and UBSan: clang not found")))
-                 (let ((vg (sh/which "valgrind")))
-                   (if (stringp vg)
-                     (let* ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
-                                              (list "-q" "--error-exitcode=99" gcc (sh/path-join tmp "vg-data"))) ""))
-                            (_v (check! (cat "Valgrind harness (rc=" (str (at vr 0)) "): " (at vr 1) (at vr 2))
-                                        (and (fx= (at vr 0) 0) (s/contains (at vr 1) "ANN_AWQ_LOAD_STEPS_OK")))))
-                       (print "[PASS] Valgrind: same digest, no memory error"))
-                     (print "[SKIP] Valgrind: valgrind not found")))
-                 (print "M18_ANN_AWQ_LOAD_STEPS_OK")
-                 0)))))
-    (sh/rm-rf tmp)
-    (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((h (b/find-host)))
+    (if (stringp h) (progn (tk/skip-suite! "m18_ann_awq_load_steps_fs_test" h) 0)
+      (let* ((tmp (str (sh/mktemp-dir "m18_ann_awq_load_steps_"))) (tr (xa-try (lambda () -> i64 (check-all! h tmp)))))
+        (sh/rm-rf tmp)
+        (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))))

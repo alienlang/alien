@@ -1,0 +1,140 @@
+;;; Links pure Alien drivers with the unmodified runtime source ext/ml/alien_ml_rt.c, without any C of their own.
+;;;
+;;; The drivers call static functions of the runtime. C cannot reach those from another file, so objcopy publishes the listed
+;;; names in the runtime's object. Without optimization every static function keeps the C calling convention.
+
+(module w47_pure_drivers.driver_build
+  (import sh :as sh)
+  (import str :as s)
+  (import valgrind_support :as vgs)
+  (import ml.runtime_build :as rb)
+  (import ml_root_pure_helpers :only (superseded-w3a?))
+  (import ml_root_effect_helpers :only (find-bin))
+  (export Host Host-machine find-host must-run! build-runtimes! runtime-objects build-driver! link-driver! run-driver!
+          memcheck-driver!)
+
+  ;; Tools of a machine that can run the drivers, its Alien target and its name as uname -m prints it.
+  (struct Host (alien str) (alien-run str) (objcopy str) (target str) (machine str))
+
+  ;; Output of a finished program. Any status but 0 is an error, so a signal is one too.
+  (def- output-of ((what str) (rc i64) (out str) (err str)) -> str
+    (if (fx= rc 0) out (error (cat what " failed (rc=" (str rc) "): " out err))))
+  ;; Runs argv and returns its output.
+  (def must-run! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv ""))) (output-of what (at r 0) (at r 1) (at r 2))))
+
+  ;; The host, or a string that says why the drivers cannot run on it. Compiles nothing.
+  (def find-host () -> any (!fs-ro !exec)
+    (let* ((uname (lambda ((flag str)) -> str (s/trim (must-run! "uname" (list "uname" flag))))) (os (uname "-s")) (machine (uname "-m"))
+           (target (cdr (or (assoc machine '(("x86_64" . "x86-64-linux") ("aarch64" . "aarch64-linux"))) '(nil)))) (objcopy (sh/which "objcopy")))
+      (cond ((equal os "Darwin") "macOS is not supported: the driver build publishes static functions of the runtime with ELF tools")
+            ((or (not (equal os "Linux")) (null target)) (cat "no driver target for " os " " machine))
+            ((null objcopy) "objcopy not found")
+            (t (make-Host (sh/getenv-or "ALIEN_BIN" (find-bin "build/alien" "alien")) (find-bin "build/alien-run" "alien-run") (str objcopy)
+                          (str target) machine)))))
+
+  ;; objcopy arguments that rename each static function of names to c_name.
+  (def- renaming ((names (list str))) -> (list str)
+    (if (null names) nil (append (list "--redefine-sym" (cat (car names) "=c_" (car names))) (renaming (cdr names)))))
+  ;; objcopy arguments that make each c_name global.
+  (def- globalizing ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat "--globalize-symbol=c_" (car names)) (globalizing (cdr names)))))
+  ;; Publishes each static function of names in obj as c_name. In one call, GNU objcopy globalizes by the new name of a symbol
+  ;; and llvm-objcopy by the old one, so a second call globalizes what the first has renamed.
+  (def- publish! ((h Host) (names (list str)) (obj str)) -> str !exec
+    (must-run! (cat "rename the static functions of " obj) (cons (Host-objcopy h) (append (renaming names) (list obj))))
+    (must-run! (cat "globalize the static functions of " obj) (cons (Host-objcopy h) (append (globalizing names) (list obj)))))
+
+  ;; Compiles the whole daemon, whose main keeps Clang from dropping its functions, once for each #(tag command flags) in builds,
+  ;; all at the same time. A driver can link to its static functions names as c_name. Returns the objects dir/tag.o in order.
+  (def build-runtimes! ((h Host) (builds (list (tuple str (list str) (list str)))) (names (list str)) (dir str)) -> (list str)
+      (!io !fs-ro !exec !actors !try)
+    (publish-all! h names (sh/run-parallel (length builds) (compile-jobs builds dir))))
+  ;; One job for each build. The name of a job is its object.
+  (def- compile-jobs ((builds (list (tuple str (list str) (list str)))) (dir str)) -> (list any)
+    (if (null builds) nil
+      (let* ((b (car builds)) (obj (sh/path-join dir (cat (at b 0) ".o"))))
+        (cons (vec obj
+                (append (at b 1)
+                  (append (list "-std=c11" "-O0" "-gdwarf-4" "-fdata-sections" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                                "-ffp-contract=off" "-Dmain=runtime_main" "-Iext/ml/build" "-Iext/ml")
+                          (append (at b 2) (append (rb/cpu-leaf-defs) (list "-c" "ext/ml/alien_ml_rt.c" "-o" obj)))))
+                nil nil nil)
+              (compile-jobs (cdr builds) dir)))))
+  ;; Publishes names in the object of each finished job.
+  (def- publish-all! ((h Host) (names (list str)) (done (list any))) -> (list str) !exec
+    (if (null done) nil
+      (let* ((r (car done)) (obj (str (at r 0))))
+        (output-of (cat "compile the runtime to " obj) (at r 1) (at r 2) (at r 3))
+        (publish! h names obj)
+        (cons obj (publish-all! h names (cdr done))))))
+
+  ;; The leaf objects of ext/ml/build that the runtime links, in the order that a direct compile of it uses, without the ones
+  ;; that only the shared library has.
+  (def runtime-objects ((cc (list str))) -> (list str) (!fs !fs-ro !exec)
+    (let ((objs (kept (s/split-lines (must-run! "list ext/ml/build" (list "ls" "ext/ml/build"))) nil)))
+      (if (fx< (length objs) 50) (error "the runtime objects are not built: run make ml-runtime")
+        (objects-of (rb/with-cpu-leaves (append cc (append (rb/cpu-leaf-defs) (cons "ext/ml/alien_ml_rt.c" objs))))))))
+
+  ;; The objects among names, as paths, last first.
+  (def- kept ((names (list str)) (acc (list str))) -> (list str)
+    (if (null names) acc
+      (let ((nm (car names)))
+        (kept (cdr names)
+          (if (and (s/ends-with nm ".o") (not (s/contains nm "rt_dlpack_leaves")) (not (s/contains nm "rt_dw_stream_leaves"))
+                   (not (superseded-w3a? nm)))
+            (cons (sh/path-join "ext/ml/build" nm) acc) acc)))))
+  ;; The object files of a compiler command.
+  (def- objects-of ((argv (list str))) -> (list str)
+    (cond ((null argv) nil) ((s/ends-with (car argv) ".o") (cons (car argv) (objects-of (cdr argv)))) (t (objects-of (cdr argv)))))
+
+  ;; Writes module c_layout to dir. Its reader takes only linked files, so cc first links the runtime objects by themselves; the
+  ;; functions that a driver would define stay unresolved there. The self-tests of the reader and of the module writer run first.
+  (def- write-layout! ((h Host) (cc (list str)) (runtime (list str)) (dir str)) -> str !exec
+    (let* ((readers "tests/ml/w31_pure_drivers") (here "tests/ml/runtime_leaves/w47_pure_drivers") (image (sh/path-join dir "runtime_image"))
+           (script (lambda ((path str) (args (list str))) -> str
+                     (must-run! path (append (list (Host-alien-run h) "--lib-dir" "lib" "--lib-dir" readers "--lib-dir" (sh/dirname here) path) args)))))
+      (script (sh/path-join readers "bridge_selftest.aln") nil)
+      (script (sh/path-join here "layout_selftest.aln") (list (sh/path-join dir "layout_selftest")))
+      (must-run! "link the runtime for its layouts"
+        (append cc (append runtime (list "-Wl,--unresolved-symbols=ignore-all" "-o" image "-pthread" "-ldl" "-lm"))))
+      (script (sh/path-join here "write_layout.aln") (list image (sh/path-join dir "c_layout.aln")))))
+
+  ;; Compiles driver name.aln against the record layouts of the runtime objects, with its Typed Alien-S parts. Returns the
+  ;; objects to link.
+  (def build-driver! ((h Host) (cc (list str)) (dir str) (name str) (runtime (list str))) -> (list str) !exec
+    (let* ((root "tests/ml/runtime_leaves") (obj (sh/path-join dir (cat name ".o"))) (native (list (Host-alien h) "--target" (Host-target h) "-O2"))
+           (leaf (lambda ((src str)) -> str
+                   (let ((out (sh/path-join dir (cat (sh/basename src) ".o"))))
+                     (must-run! (cat "compile " src)
+                       (append native (list "--allow-static-mut" "--verify-ir" "--file" (sh/path-join root src) "--out-obj" out)))
+                     out))))
+      (write-layout! h cc runtime dir)
+      (must-run! (cat "compile " name)
+        (append native (list "--verify-ir" "--lib-dir" "lib" "--lib-dir" root "--lib-dir" dir
+                             "--file" (sh/path-join root (cat "w47_pure_drivers/" name ".aln")) "--out-obj" obj)))
+      (list obj (leaf "w47_pure_drivers/awq_mocks.als") (leaf "w18_pure_drivers/driver_state.als"))))
+
+  ;; Links objs to the program out. The driver finds driver doubles and runtime data by name, so all symbols are exported.
+  (def link-driver! ((cc (list str)) (flags (list str)) (objs (list str)) (out str)) -> str !exec
+    (must-run! (cat "link " out) (append cc (append flags (append objs (list "-o" out "-rdynamic" "-pthread" "-ldl" "-lm")))))
+    out)
+
+  ;; Fails unless a run ended with status 0 and printed exactly want as its last line.
+  (def- expect-line! ((what str) (r (vec any)) (want str)) -> bool
+    (let ((lines (reverse (s/split-lines (s/trim (at r 1))))))
+      (or (and (fx= (at r 0) 0) (not (null lines)) (equal (car lines) want))
+          (error (cat what " failed (rc=" (str (at r 0)) "), want " want ": " (at r 1) (at r 2))))))
+
+  ;; Runs a driver. Its last line must be want.
+  (def run-driver! ((what str) (argv (list str)) (want str)) -> bool !exec (expect-line! what (sh/exec-cmd argv "") want))
+
+  ;; Runs a driver under Valgrind: no error, and no block or file descriptor left. False when Valgrind is missing.
+  (def memcheck-driver! ((dir str) (argv (list str)) (want str)) -> bool (!fs-ro !exec)
+    (let ((vg (sh/which "valgrind")))
+      (if (null vg) nil
+        (let ((r (sh/exec-cmd (vgs/valgrind-argv (str vg) dir
+                                (append (list "-q" "--error-exitcode=99" "--track-fds=yes" "--leak-check=full" "--show-leak-kinds=all"
+                                              "--errors-for-leak-kinds=all") argv)) "")))
+          (expect-line! "Valgrind" r want)
+          (if (s/contains (at r 2) "   at 0x") (error (cat "Valgrind reports open files: " (at r 2))) t))))))

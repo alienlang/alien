@@ -1,0 +1,162 @@
+;;; Helpers that the ANN and AWQ drivers share: calls that pass blocks as C slices, blocks that end at an unreadable page, the
+;;; trace hash, files, and libc calls that fail on request.
+;;;
+;;; The runtime is compiled with its allocations and file calls renamed to driver_malloc and so on, which are the functions
+;;; below. Tallies of driver_kit.aln hold the plan: which call fails, and how many there were.
+
+(module w47_pure_drivers.native_kit
+  (import w18_pure_drivers.driver_kit :as k)
+  (export larger smaller on word word! set-words! sym c-text mix mix-bytes mix-text trace-hex errno! errno-now find-write! guarded flip!
+          read-whole write-whole! path-text allocs reads writes plan! use!)
+
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-realloc "realloc" ((p c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-read "read" ((fd i32) (p c-ptr) (n u64)) -> i64)
+  (extern-c c-fsync "fsync" ((fd i32)) -> i32)
+  (extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+  (extern-c c-page "getpagesize" () -> i32)
+  (extern-c c-fopen "fopen" ((path c-ptr) (mode c-str)) -> c-ptr)
+  (extern-c c-fseek "fseek" ((file c-ptr) (off i64) (whence i32)) -> i32)
+  (extern-c c-ftell "ftell" ((file c-ptr)) -> i64)
+  (extern-c c-fread "fread" ((p c-ptr) (size u64) (n u64) (file c-ptr)) -> u64)
+  (extern-c c-fwrite "fwrite" ((p c-ptr) (size u64) (n u64) (file c-ptr)) -> u64)
+  (extern-c c-fclose "fclose" ((file c-ptr)) -> i32)
+  (extern-c c-errno "__errno_location" () -> c-ptr)
+  (extern-c c-strlen "strlen" ((s c-ptr)) -> u64)
+  (extern-c c-mix "trace_mix" ((v u64)) -> i64)
+  (extern-c c-mix-bytes "trace_bytes" ((p c-ptr) (n i64)) -> i64)
+  (extern-c c-hash "trace_hash" () -> u64)
+
+  ;; ---- Calls and words ----
+
+  ;; The blocks bs, each followed by its size.
+  (def- with-sizes ((bs (list any))) -> (list any)
+    (if (null bs) nil
+      (let ((b (car bs))) (append (if (pairp b) b (list b (list 'k/size b))) (with-sizes (cdr bs))))))
+  ;; (on (f block ...) argument ...): calls f with every block as an address and a byte count, then with the arguments. A
+  ;; block is a variable, 0 for a null slice of no bytes, or (address bytes) for a part of one or a guarded block.
+  (defmacro on (call &rest args) (cons (car call) (append (with-sizes (cdr call)) args)))
+
+  ;; Word i of the block at p, unsigned.
+  (def word ((p int) (i i64)) -> int !ffi (ffi-read-u64 p (fx* 8 i)))
+  ;; Stores v in word i.
+  (def word! ((p int) (i i64) (v int)) -> i64 !ffi (k/w! p i v))
+  ;; Stores the values that follow their word numbers in kv and returns p.
+  (def set-words! ((p int) (kv (list int))) -> int !ffi
+    (if (null kv) p (progn (k/w! p (k/low32 (car kv)) (car (cdr kv))) (set-words! p (cdr (cdr kv))))))
+  ;; The larger of two numbers.
+  (def larger ((a i64) (b i64)) -> i64 (if (fx< a b) b a))
+  ;; The smaller of two numbers.
+  (def smaller ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  ;; Inverts the bits of mask in byte i at p.
+  (def flip! ((p int) (i i64) (mask i64)) -> bool !ffi (progn (ffi-write-u8 p i (fxxor (ffi-read-u8 p i) mask)) t))
+  ;; Address of function or object nm of the linked program.
+  (def sym ((nm str)) -> int !ffi (let ((p (c-dlsym 0 nm))) (if (= p 0) (error (cat "no symbol " nm)) p)))
+
+  ;; ---- errno and guarded blocks ----
+
+  ;; The value of errno.
+  (def errno-now () -> i64 !ffi (ffi-read-i32 (c-errno) 0))
+  ;; Sets errno.
+  (def errno! ((v i64)) -> bool !ffi (progn (ffi-write-i32 (c-errno) 0 v) t))
+
+  ;; A copy of the n bytes at src, or n zeros when src is null, that ends where an unreadable page starts. Its pages stay
+  ;; mapped until the driver exits.
+  (def guarded ((src int) (n i64)) -> int !ffi
+    (let* ((page (c-page)) (room (fx* page (fx/ (fx+ n (fx- page 1)) page))) (m (c-mmap 0 (fx+ room page) 3 34 -1 0)))
+      (k/chk! "guarded block" (and (not (= m 18446744073709551615)) (fx= (c-mprotect (+ m room) page 0) 0)))
+      (let ((p (+ m (fx- room n)))) (if (= src 0) p (k/copy! p src n)))))
+
+  ;; ---- Trace ----
+
+  ;; The C string at p.
+  (def c-text ((p int)) -> str !ffi (k/cstr-at p (fx+ (k/low32 (c-strlen p)) 1)))
+  ;; Bytes of the C string at p with its terminator.
+  (def sized-text ((p int)) -> i64 !ffi (fx+ (k/low32 (c-strlen p)) 1))
+  ;; Adds one number to the trace. A boolean counts as 1 or 0, and a negative number as its 64-bit pattern.
+  (def mix ((v any)) -> i64 !ffi
+    (c-mix (cond ((null v) 0) ((eq v t) 1) ((< v 0) (+ v 18446744073709551616)) (t v))))
+  ;; Adds a byte count and the bytes at p to the trace.
+  (def mix-bytes ((p int) (n i64)) -> i64 !ffi (c-mix-bytes p n))
+  ;; Adds the C string at p, with its terminator, to the trace.
+  (def mix-text ((p int)) -> i64 !ffi (c-mix-bytes p (sized-text p)))
+  ;; Hash of the trace so far, as 16 hexadecimal digits.
+  (def trace-hex () -> str !ffi (hex-digits (c-hash) 16 ""))
+  ;; Puts the last n hexadecimal digits of v in front of acc.
+  (def- hex-digits ((v int) (n i64) (acc str)) -> str
+    (if (fx= n 0) acc (let ((d (k/low32 (mod v 16)))) (hex-digits (/ v 16) (fx- n 1) (cat (sub "0123456789abcdef" d (fx+ d 1)) acc)))))
+
+  ;; ---- Files ----
+
+  ;; The C string dir/name.
+  (def path-text ((dir str) (name str)) -> int !ffi (k/cstr (cat dir "/" name)))
+  ;; Opens a file, which must work.
+  (def- open-file ((path int) (mode str)) -> int !ffi
+    (let ((f (c-fopen path mode))) (k/chk! (cat "open " (c-text path)) (not (= f 0))) f))
+  ;; A block with the whole file.
+  (def read-whole ((path int)) -> int !ffi
+    (let* ((f (open-file path "rb")) (_end (c-fseek f 0 2)) (n (c-ftell f)) (p (k/buf n)))
+      (c-fseek f 0 0)
+      (k/chk! "file read" (= (c-fread p 1 n f) n))
+      (c-fclose f)
+      p))
+  ;; Replaces the file with the n bytes at p.
+  (def write-whole! ((path int) (p int) (n i64)) -> bool !ffi
+    (let* ((f (open-file path "wb")) (put (c-fwrite p 1 n f)))
+      (k/chk! "file written" (and (= put n) (fx= (c-fclose f) 0)))))
+
+  ;; ---- Failing libc calls ----
+
+  ;; Looks the C function write up once and keeps its address in tally 0. driver_kit.aln declares it for strings, so on-write
+  ;; calls it by address. Must run before the runtime writes.
+  (def find-write! () -> int !ffi (k/tally! 0 (sym "write")))
+
+  ;; Tally of the allocations. The one after it is the number of the call that fails, or 0.
+  (def allocs () -> i64 2)
+  ;; Tally of the reads.
+  (def reads () -> i64 4)
+  ;; Tally of the writes.
+  (def writes () -> i64 6)
+  ;; Tallies that are 1 while transfers are short, a failing read reports the end of the file, mmap fails and fsync fails.
+  (def- switches () -> (list any) '((short-io . 8) (read-eof . 9) (mmap-fails . 10) (fsync-fails . 11)))
+  ;; Restarts a call counter and makes its call number fail return an error, or none when that is 0.
+  (def plan! ((counter i64) (fail i64)) -> int !ffi (progn (k/tally! counter 0) (k/tally! (fx+ counter 1) fail)))
+  ;; Turns one of the switches on or off.
+  (def use! ((nm sym) (on bool)) -> int !ffi (k/tally! (cdr (assoc nm (switches))) (if on 1 0)))
+  ;; Whether a switch is on.
+  (def- on? ((nm sym)) -> bool !ffi (= (k/tally (cdr (assoc nm (switches)))) 1))
+
+  ;; Counts a call. True, with errno set to code, when it is the one that has to fail.
+  (def- failing? ((counter i64) (code i64)) -> bool !ffi
+    (let ((n (+ (k/tally counter) 1)))
+      (k/tally! counter n)
+      (if (= n (k/tally (fx+ counter 1))) (errno! code) nil)))
+  ;; malloc, which gives zeroed blocks so that the trace never depends on old memory.
+  (def- on-malloc ((n int)) -> int !ffi (if (failing? (allocs) 12) 0 (c-calloc 1 (if (= n 0) 1 n))))
+  ;; calloc.
+  (def- on-calloc ((n int) (size int)) -> int !ffi (if (failing? (allocs) 12) 0 (c-calloc n size)))
+  ;; realloc.
+  (def- on-realloc ((p int) (n int)) -> int !ffi (if (failing? (allocs) 12) 0 (c-realloc p n)))
+  ;; n, or most while transfers are short.
+  (def- shortened ((n int) (most i64)) -> int !ffi (if (and (on? 'short-io) (> n most)) most n))
+  ;; read. The failing call is an error or the end of the file.
+  (def- on-read ((fd i64) (p int) (n int)) -> i64 !ffi
+    (let ((before (errno-now)))
+      (cond ((not (failing? (reads) 5)) (c-read fd p (shortened n 17))) ((on? 'read-eof) (errno! before) 0) (t -1))))
+  ;; write.
+  (def- on-write ((fd i64) (p int) (n int)) -> i64 !ffi
+    (if (failing? (writes) 5) -1 (call-c-fn (c-fn (i32 c-ptr u64) -> i64) (k/tally 0) fd p (shortened n 13))))
+  ;; fsync.
+  (def- on-fsync ((fd i64)) -> i64 !ffi (if (on? 'fsync-fails) (progn (errno! 5) -1) (c-fsync fd)))
+  ;; mmap.
+  (def- on-mmap ((addr int) (n int) (prot i64) (flags i64) (fd i64) (off i64)) -> int !ffi
+    (if (on? 'mmap-fails) (progn (errno! 12) 18446744073709551615) (c-mmap addr n prot flags fd off)))
+  (export-c "driver_malloc" on-malloc ((n u64)) -> c-ptr)
+  (export-c "driver_calloc" on-calloc ((n u64) (size u64)) -> c-ptr)
+  (export-c "driver_realloc" on-realloc ((p c-ptr) (n u64)) -> c-ptr)
+  (export-c "driver_read" on-read ((fd i32) (p c-ptr) (n u64)) -> i64)
+  (export-c "driver_write" on-write ((fd i32) (p c-ptr) (n u64)) -> i64)
+  (export-c "driver_fsync" on-fsync ((fd i32)) -> i32)
+  (export-c "driver_mmap" on-mmap ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr))

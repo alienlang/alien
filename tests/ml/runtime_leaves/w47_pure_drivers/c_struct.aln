@@ -1,0 +1,63 @@
+;;; Macros that read and write C records by the names of their members, folded to offsets at compile time.
+;;;
+;;; Module c_layout holds the layouts of the members that write_layout.aln lists. Every read is unsigned, so addresses, handles
+;;; and sizes keep all 64 bits. A field is written "Record.member", with more dots for nested records and [0] for an array element.
+
+(module w47_pure_drivers.c_struct
+  (import w18_pure_drivers.driver_kit :as k)
+  (import c_layout :only (c-records c-enumerators))
+  (export size enum off at get put! put-at! fill! make find-field find-size load store! stored)
+
+  ;; The row of xs that starts with nm.
+  (def- row-of ((nm str) (xs (list any)) (what str)) -> (list any)
+    (cond ((null xs) (error (cat "c_struct: no " what " " nm))) ((equal (car (car xs)) nm) (car xs)) (t (row-of nm (cdr xs) what))))
+
+  ;; Offset and width of field f, as a list.
+  (def find-field ((f str)) -> (list any)
+    (let* ((dot (string-find f "." 0)) (r (row-of (sub f 0 dot) (c-records) "record")))
+      (cdr (row-of (sub f (fx+ dot 1) (len f)) (cdr (cdr r)) (cat "member of " (car r))))))
+
+  ;; Bytes of record nm.
+  (def find-size ((nm str)) -> i64 (nth 1 (row-of nm (c-records) "record")))
+
+  ;; (size "Record"): its bytes.
+  (defmacro size (nm) (find-size nm))
+  ;; (enum "NAME"): the value of a C enumerator.
+  (defmacro enum (nm) (nth 1 (row-of nm (c-enumerators) "enumerator")))
+  ;; (off "Record.member"): its offset.
+  (defmacro off (f) (car (find-field f)))
+  ;; (at p "Record.member"): its address in the record at p.
+  (defmacro at (p f) (list '+ p (car (find-field f))))
+
+  ;; Unsigned number of w bytes at p + o.
+  (def load ((p int) (o i64) (w i64)) -> int !ffi
+    (cond ((fx= w 8) (ffi-read-u64 p o)) ((fx= w 4) (ffi-read-u32 p o)) ((fx= w 1) (ffi-read-u8 p o)) ((fx= w 2) (ffi-read-u16 p o))
+          (t (error "c_struct: no number"))))
+
+  ;; Stores the low w bytes of v at p + o. A boolean is 1 or 0.
+  (def store! ((p int) (o i64) (w i64) (v any)) -> bool !ffi
+    (let ((n (cond ((null v) 0) ((eq v t) 1) (t v))))
+      (cond ((fx= w 8) (k/w! (+ p o) 0 n)) ((fx= w 4) (ffi-write-i32 p o (k/signed32 n))) ((fx= w 1) (ffi-write-u8 p o n))
+            ((fx= w 2) (ffi-write-u16 p o n)) (t (error "c_struct: no number")))
+      t))
+
+  ;; (get p "Record.member"): the number in that member.
+  (defmacro get (p f) (let ((r (find-field f))) `(load ,p ,(car r) ,(nth 1 r))))
+  ;; (put! p "Record.member" v): stores v there.
+  (defmacro put! (p f v) (let ((r (find-field f))) `(store! ,p ,(car r) ,(nth 1 r) ,v)))
+  ;; (put-at! p "Record.array[0]" i v): stores v in element i.
+  (defmacro put-at! (p f i v) (let ((r (find-field f))) `(store! ,p (fx+ ,(car r) (fx* ,i ,(nth 1 r))) ,(nth 1 r) ,v)))
+
+  ;; Stores v and returns the record, so stores can nest.
+  (def stored ((p int) (o i64) (w i64) (v any)) -> int !ffi (progn (store! p o w v) p))
+
+  ;; Code that stores the member and value pairs xs in the record nm that code p gives.
+  (def- filled ((p any) (nm str) (xs (list any))) -> any
+    (if (null xs) p
+      (let ((r (find-field (cat nm "." (car xs)))))
+        (filled (list 'stored p (car r) (nth 1 r) (car (cdr xs))) nm (cdr (cdr xs))))))
+
+  ;; (fill! p "Record" "member" value ...): stores each value and gives p.
+  (defmacro fill! (p nm &rest xs) (filled p nm xs))
+  ;; (make "Record" "member" value ...): a zeroed record with those values.
+  (defmacro make (nm &rest xs) (filled (list 'k/zbuf (find-size nm)) nm xs)))

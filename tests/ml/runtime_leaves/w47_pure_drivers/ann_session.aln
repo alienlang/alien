@@ -1,0 +1,156 @@
+;;; A runtime session whose replies, errors, errno and floating-point flags go into the trace, and the ANN calls on it.
+
+(module w47_pure_drivers.ann_session
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w47_pure_drivers.native_kit :as n)
+  (import w47_pure_drivers.c_struct :as c)
+  (export Session Session-st Session-dir Session-code Session-msg open-session note! create vectors train! add! save! load! release!
+          mix-index! mix-loaded! mix-file! crc file
+          train-quietly! add-quietly! save-quietly!)
+
+  (extern-c c-dispatch "c_rt_ann_try_dispatch"
+    ((st c-ptr) (verb c-ptr) (toks c-ptr) (count i32) (reply c-ptr) (rn u64) (code c-ptr) (msg c-ptr) (mn u64)) -> i32)
+  (extern-c c-lookup "c_rt_ann_lookup" ((h u64)) -> c-ptr)
+  (extern-c c-train "c_rt_ann_train" ((st c-ptr) (ix c-ptr) (x c-ptr) (n i64) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c c-add "c_rt_ann_add" ((st c-ptr) (ix c-ptr) (x c-ptr) (n i64) (ids c-ptr) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c c-save "c_rt_ann_save" ((st c-ptr) (ix c-ptr) (path c-ptr) (bytes c-ptr) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c c-load "c_rt_ann_load" ((st c-ptr) (path c-ptr) (mapped bool) (h c-ptr) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c c-release "c_rt_ann_release" ((ix c-ptr)) -> void)
+  (extern-c c-crc "c_rt_ann_crc_update" ((crc u32) (p c-ptr) (n u64)) -> u32)
+  (extern-c c-clear "feclearexcept" ((mask i32)) -> i32)
+  (extern-c c-raised "fetestexcept" ((mask i32)) -> i32)
+
+  ;; The runtime state, the data directory, the buffers that every call reports an error and a reply in, and the bits of all
+  ;; floating-point flags and of the inexact one.
+  (struct Session (st int) (dir str) (code int) (msg int) (reply int) (flags i64) (inexact i64))
+
+  ;; A CPU session that keeps its files in dir, on a machine as uname -m names it.
+  (def open-session ((dir str) (machine str)) -> Session !ffi
+    (let ((x86 (equal machine "x86_64")))
+      (n/find-write!)
+      (make-Session (c/make "RtState" "dir_fd" 4294967295 "handle_seed" 12345) dir (k/zbuf 64) (k/zbuf 256) (k/zbuf 512) (if x86 61 31) (if x86 32 16))))
+
+  ;; Path of a file of the session.
+  (def file ((s Session) (nm str)) -> int !ffi (n/path-text (Session-dir s) nm))
+
+  ;; Traces what a call returned and left behind: error code and text, errno and every flag but inexact. Clears all of them, so
+  ;; the next call starts with errno 123.
+  (def note! ((s Session) (what str) (rc any)) -> bool !ffi
+    (let ((error-number (n/errno-now)) (raised (c-raised (Session-flags s))))
+      (k/scope (n/mix-text (k/cstr what)))
+      (n/mix rc)
+      (n/mix-text (Session-code s))
+      (n/mix-text (Session-msg s))
+      (n/mix error-number)
+      (n/mix (fxand raised (fx- (Session-flags s) (Session-inexact s))))
+      (ffi-write-u8 (Session-code s) 0 0)
+      (ffi-write-u8 (Session-msg s) 0 0)
+      (c-clear (Session-flags s))
+      (n/errno! 123)))
+
+  ;; Number that the decimal text t names.
+  (def- decimal ((t str) (i i64) (acc int)) -> int
+    (if (fx= i (len t)) acc (decimal t (fx+ i 1) (+ (* acc 10) (fx- (byte t i) 48)))))
+  ;; Creates an index from the words after the verb of an ANN_CREATE request. Returns it, or 0 when the request fails.
+  (def create ((s Session) (spec (list str))) -> int !ffi
+    (k/scope
+      (let* ((toks (append '("V1" "1" "ANN_CREATE") spec)) (cells (k/listing (lambda ((i i64)) -> any (k/cstr (nth i toks))) (len toks)))
+             (reply (Session-reply s)) (_errno (progn (ffi-write-u8 reply 0 0) (n/errno! 123)))
+             (rc (c-dispatch (Session-st s) (nth 2 cells) (k/i64s cells) (len toks) reply 512 (Session-code s) (Session-msg s) 256)))
+        (note! s "create" rc)
+        (n/mix-text reply)
+        (if (fx= rc 1) (c-lookup (decimal (n/c-text reply) 0 0)) 0))))
+
+  ;; count vectors of d floats that depend on seed. The block has room for one vector at least.
+  (def vectors ((count i64) (d i64) (seed i64)) -> int !ffi
+    (let ((x (k/buf (fx* (fx* (n/larger count 1) d) 4))))
+      (k/times (i 0 (fx* count d))
+        (k/f32! x i (f64+ (f64- (f64/ (f64 (fxmod (fx+ (fx* i 37) (fx* seed 101)) 997)) 13.0) 31.0) (f64* (f64 i) 0.0007))))
+      x))
+
+  ;; Trains index ix on count vectors at x.
+  (def train! ((s Session) (what str) (ix int) (x int) (count i64)) -> bool !ffi
+    (note! s what (c-train (Session-st s) ix x count (Session-code s) (Session-msg s) 256)))
+  ;; Adds count vectors at x with the identifiers at ids, or with numbers in order when ids is null. Returns whether it worked.
+  (def add! ((s Session) (what str) (ix int) (x int) (count i64) (ids int)) -> bool !ffi
+    (let ((ok (c-add (Session-st s) ix x count ids (Session-code s) (Session-msg s) 256))) (note! s what ok) ok))
+  ;; Saves index ix and traces the byte count in the cell bytes. Returns whether it worked.
+  (def save! ((s Session) (what str) (ix int) (path int) (bytes int)) -> bool !ffi
+    (let ((ok (c-save (Session-st s) ix path bytes (Session-code s) (Session-msg s) 256)))
+      (note! s what ok)
+      (n/mix (n/word bytes 0))
+      ok))
+  ;; Trains without a trace, for a setup that must work.
+  (def train-quietly! ((s Session) (ix int) (x int) (count i64)) -> bool !ffi
+    (k/chk! "index trained" (c-train (Session-st s) ix x count (Session-code s) (Session-msg s) 256)))
+  ;; Adds vectors in such a setup.
+  (def add-quietly! ((s Session) (ix int) (x int) (count i64) (ids int)) -> bool !ffi
+    (k/chk! "vectors added" (c-add (Session-st s) ix x count ids (Session-code s) (Session-msg s) 256)))
+  ;; Saves an index in such a setup.
+  (def save-quietly! ((s Session) (ix int) (path int)) -> bool !ffi
+    (k/scope (k/chk! "index saved" (c-save (Session-st s) ix path (k/zbuf 8) (Session-code s) (Session-msg s) 256))))
+  ;; Loads a file, copied or mapped. Returns the index or 0.
+  (def load! ((s Session) (path int) (mapped bool)) -> int !ffi
+    (k/scope
+      (let* ((h (k/zbuf 8)) (_errno (n/errno! 123)) (ok (c-load (Session-st s) path mapped h (Session-code s) (Session-msg s) 256)))
+        (note! s (if mapped "loadm" "loadc") ok)
+        (if ok (c-lookup (n/word h 0)) 0))))
+  ;; Releases an index unless it is 0.
+  (def release! ((ix int)) -> bool !ffi (progn (if (= ix 0) nil (c-release ix)) t))
+  ;; CRC-32C of the n bytes at p, continued from crc.
+  (def crc ((start i64) (p int) (n int)) -> i64 !ffi (c-crc start p n))
+
+  ;; Traces n bytes at p unless p is null.
+  (def- mix-array! ((p int) (n int)) -> bool !ffi (progn (if (= p 0) nil (n/mix-bytes p (k/low32 n))) t))
+  ;; v as a multiple of 16, rounded up.
+  (def- padded ((v int)) -> int (* 16 (/ (+ v 15) 16)))
+  ;; (fields p "Record.member" ...): the values of those members as signed numbers.
+  (defmacro fields (p &rest fs) (if (null fs) nil (list 'cons (list 'signed-field p (car fs)) (cons 'fields (cons p (cdr fs))))))
+  ;; (signed-field p "Record.member"): a member that C declares as int or int64_t, such as the entry -1 of an empty graph.
+  (defmacro signed-field (p f) `(as-signed (c/get ,p ,f) ,(nth 1 (c/find-field f))))
+  ;; v, which came from w bytes, as a signed number. One-byte members are booleans.
+  (def as-signed ((v int) (w i64)) -> int
+    (let ((top (cond ((fx= w 8) 9223372036854775808) ((fx= w 4) 2147483648) (t 128)))) (if (< v top) v (- v (* 2 top)))))
+
+  ;; Traces every field and array of an index, or 999 for none.
+  (def mix-index! ((ix int)) -> bool !ffi
+    (if (= ix 0) (progn (n/mix 999) t)
+      (let ((d (c/get ix "RtAnnIndex.d")) (lists (c/get ix "RtAnnIndex.nlist")) (m (c/get ix "RtAnnIndex.pq_m")) (dsub (c/get ix "RtAnnIndex.pq_dsub")))
+        (k/scope
+          (let ((words (k/i64s (fields ix "RtAnnIndex.type" "RtAnnIndex.metric" "RtAnnIndex.d" "RtAnnIndex.trained" "RtAnnIndex.readonly"
+                                 "RtAnnIndex.ntotal" "RtAnnIndex.max_id" "RtAnnIndex.seed" "RtAnnIndex.iters" "RtAnnIndex.nlist" "RtAnnIndex.pq_m"
+                                 "RtAnnIndex.pq_nbits" "RtAnnIndex.pq_dsub" "RtAnnIndex.store_raw" "RtAnnIndex.hnsw.M" "RtAnnIndex.hnsw.M0"
+                                 "RtAnnIndex.hnsw.efc" "RtAnnIndex.hnsw.max_level" "RtAnnIndex.hnsw.entry" "RtAnnIndex.hnsw.cap"
+                                 "RtAnnIndex.hnsw.up_cap" "RtAnnIndex.hnsw.ids_unsorted" "RtAnnIndex.map_len"))))
+            (n/mix-bytes words 184)))
+        (mix-array! (c/get ix "RtAnnIndex.centroids") (* lists d 4))
+        (mix-array! (c/get ix "RtAnnIndex.cent_t16") (* (padded lists) d 4))
+        (mix-array! (c/get ix "RtAnnIndex.codebooks") (* m 256 dsub 4))
+        (mix-array! (c/get ix "RtAnnIndex.cb_t16") (* m 256 dsub 4))
+        (if (= (c/get ix "RtAnnIndex.lists") 0) nil
+          (k/times (l 0 (k/low32 lists)) (mix-list! (+ (c/get ix "RtAnnIndex.lists") (fx* l (c/size "RtAnnList"))) d m)))
+        (mix-graph! ix d))))
+  ;; Traces list p of vectors of d floats and codes of m bytes. A list borrowed from a mapped file has capacity 0.
+  (def- mix-list! ((p int) (d int) (m int)) -> bool !ffi
+    (let* ((n (c/get p "RtAnnList.n")) (own (c/get p "RtAnnList.cap")) (cap (if (= own 0) (padded n) own)))
+      (n/mix n)
+      (n/mix own)
+      (mix-array! (c/get p "RtAnnList.ids") (* n 8))
+      (mix-array! (c/get p "RtAnnList.vec") (* cap d 4))
+      (mix-array! (c/get p "RtAnnList.codes") (* cap m))
+      (mix-array! (c/get p "RtAnnList.raw") (* n d 4))))
+  ;; Traces the arrays of the HNSW graph in index ix.
+  (def- mix-graph! ((ix int) (d int)) -> bool !ffi
+    (let ((n (c/get ix "RtAnnIndex.ntotal")))
+      (mix-array! (c/get ix "RtAnnIndex.hnsw.vec") (* n d 4))
+      (mix-array! (c/get ix "RtAnnIndex.hnsw.ids") (* n 8))
+      (mix-array! (c/get ix "RtAnnIndex.hnsw.levels") (* n 4))
+      (mix-array! (c/get ix "RtAnnIndex.hnsw.link0") (* n (+ (c/get ix "RtAnnIndex.hnsw.M0") 1) 4))
+      (mix-array! (c/get ix "RtAnnIndex.hnsw.up") (* (c/get ix "RtAnnIndex.hnsw.up_cap") (+ (c/get ix "RtAnnIndex.hnsw.M") 1) 4))
+      (mix-array! (c/get ix "RtAnnIndex.hnsw.up_off") (* (+ n 1) 8))))
+
+  ;; Traces and releases an index that was loaded, unless the load failed.
+  (def mix-loaded! ((ix int)) -> bool !ffi (if (= ix 0) t (progn (mix-index! ix) (release! ix))))
+  ;; Traces the bytes of a file.
+  (def mix-file! ((path int)) -> bool !ffi
+    (k/scope (let ((p (n/read-whole path))) (n/mix-bytes p (k/low32 (k/size p))) t))))

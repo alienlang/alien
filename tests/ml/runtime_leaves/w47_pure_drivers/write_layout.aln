@@ -1,0 +1,26 @@
+;;; Writes module c_layout for the ANN and AWQ driver: every C record, member and enumerator that it names.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers --lib-dir tests/ml/runtime_leaves write_layout.aln <image> <out>
+;;; The image is a linked executable, because a relocatable object has no final debug information.
+
+(import w47_pure_drivers.layout_source :only (layout-source))
+
+;; Each record with its members. A path that ends in [0] describes one element of an array.
+(def- records () -> (list (list str))
+  '(("RtState" "dir_fd" "handle_seed" "is_cuda" "sm_arch" "poisoned" "cuda_launches" "cu.loaded" "cu.stream" "cu.awq_mod" "cu.awq_fn[0]"
+     "cu.awq_qw_buf" "cu.awq_qw_alloc" "cu.cuMemcpyHtoDAsync_v2" "cu.cuStreamSynchronize" "cu.cuLaunchKernel" "cu.cuMemAlloc_v2" "cu.cuMemFree_v2")
+    ("RtSlot" "is_cuda" "dev_ptr" "dtype" "numel" "nbytes")
+    ("RtAnnIndex" "in_use" "type" "metric" "d" "trained" "readonly" "ntotal" "max_id" "seed" "iters" "nlist" "pq_m" "pq_nbits" "pq_dsub"
+     "store_raw" "centroids" "cent_t16" "codebooks" "cb_t16" "lists" "map_len" "hnsw" "hnsw.M" "hnsw.M0" "hnsw.efc" "hnsw.max_level" "hnsw.entry"
+     "hnsw.cap" "hnsw.up_cap" "hnsw.ids_unsorted" "hnsw.vec" "hnsw.ids" "hnsw.levels" "hnsw.link0" "hnsw.up" "hnsw.up_off")
+    ("RtAnnHnsw") ("RtAnnList" "n" "cap" "ids" "vec" "codes" "raw")
+    ("RtAnnFileHdr" "d" "flags" "nlist" "ntotal" "hnsw_m0" "hnsw_efc" "hnsw_max_level") ("RtAnnWriteWork" "ptr" "len" "buf")
+    ("W7AnnLoadPlan" "vec_bytes" "up_bytes" "ids_unsorted" "total_blocks" "off_lsiz" "off_ids" "off_code" "off_raw") ("RtStState" "bytes_loaded")
+    ("RtStFile" "shards" "nshards" "tensors" "n" "name_pool" "name_pool_len" "by_name")
+    ("RtStTensor" "name" "name_len" "dtype" "rank" "shape[0]" "begin" "end" "numel" "shard") ("RtStShard" "fd" "map" "map_len" "data_len")
+    ("W2gAwqOut") ("W8fAwqProjOut") ("RtPool")))
+;; Each enumerator.
+(def- enumerators () -> (list str) '("DT_F32" "DT_I32" "DT_U32" "DT_U8" "RT_AWQ_NFNS"))
+
+;; Reads the image first, so a failure leaves no file.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let ((av (sys-argv))) (write-file (nth 2 av) (layout-source (nth 1 av) (records) (enumerators))) 0))

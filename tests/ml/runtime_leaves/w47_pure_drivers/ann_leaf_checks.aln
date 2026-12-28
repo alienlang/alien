@@ -1,0 +1,264 @@
+;;; The ANN writer and loader step programs at the end of readable memory: stale, changed and short records, loader fields that
+;;; do not fit together, growth plans, and a writer that stays linear in the number of lists.
+
+(module w47_pure_drivers.ann_leaf_checks
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w47_pure_drivers.native_kit :as n)
+  (import w47_pure_drivers.c_struct :as c)
+  (import w47_pure_drivers.ann_session :as a)
+  (export check-ann-leaves)
+
+  (extern-c write-step "w7_ann_write_step"
+    ((ix c-ptr) (xn i64) (lists c-ptr) (ln i64) (src c-ptr) (sn i64) (work c-ptr) (wn i64) (off u64) (crc i64)) -> i64)
+  (extern-c load-step "w7_ann_load_step"
+    ((ix c-ptr) (xn i64) (hdr c-ptr) (hn i64) (plan c-ptr) (pn i64) (src c-ptr) (sn i64) (lists c-ptr) (ln i64) (work c-ptr) (wn i64)
+     (file u64) (fnn i64) (mapped i64) (failed i64)) -> i64)
+  (extern-c check-header "w7_ann_load_check_hdr" ((p c-ptr) (n i64) (crc i64) (hdr c-ptr) (hn i64)) -> i64)
+  (extern-c plan-load "w7_ann_load_validate" ((p c-ptr) (n i64) (hdr c-ptr) (hn i64) (plan c-ptr) (pn i64)) -> i64)
+  (extern-c wire-lists "ann_lists"
+    ((sizes c-ptr) (zn i64) (lists c-ptr) (ln i64) (nlist i64) (ntotal i64) (blocks i64) (m i64) (d i64) (ids u64) (codes u64) (raw u64)) -> i64)
+  (extern-c commit-build "w7_ann_build_commit"
+    ((ix c-ptr) (xn i64) (order c-ptr) (on i64) (levels c-ptr) (vn i64) (live c-ptr) (an i64) (p0 i64) (from i64) (to i64)) -> i64)
+  (extern-c error-text "w7_ann_error_text" ((id i64) (p c-ptr) (n i64)) -> i64)
+  (extern-c list-grows "w7_ann_list_grows"
+    ((cap i64) (need i64) (d i64) (type i64) (m i64) (raw i64) (mapped i64) (out c-ptr) (n i64)) -> i64)
+  (extern-c graph-grows "w7_ann_hnsw_grows" ((cap i64) (need i64) (d i64) (m0 i64) (mapped i64) (out c-ptr) (n i64)) -> i64)
+  (extern-c now "c_rt_st_now" () -> f64)
+
+  ;; Bytes of an index record that the leaves see: all up to the end of the graph.
+  (def- index-bytes () -> i64 (fx+ (c/off "RtAnnIndex.hnsw") (c/size "RtAnnHnsw")))
+  ;; Bytes of a writer's work record, and of a loader's.
+  (def- write-bytes () -> i64 (c/size "RtAnnWriteWork"))
+  ;; Words 0 to 8 of the loader's work record.
+  (def- load-bytes () -> i64 72)
+  ;; CRC-32C before the first byte.
+  (def- crc0 () -> i64 4294967295)
+  ;; A zeroed work record of n bytes at an unreadable page.
+  (def- work ((n i64)) -> int !ffi (n/guarded 0 n))
+  ;; Word i of the record at p plus d, modulo 2^64.
+  (def- bump! ((p int) (i i64) (d int)) -> i64 !ffi (n/word! p i (mod (+ (n/word p i) d 18446744073709551616) 18446744073709551616)))
+
+  ;; ---- Writer ----
+
+  ;; An index record, its lists and their bytes.
+  (struct Written (ix int) (lists int) (bytes i64))
+  ;; Copies of the records of index ix that end at unreadable pages.
+  (def- written ((ix int)) -> Written !ffi
+    (let ((bytes (fx* (c/size "RtAnnList") (k/low32 (c/get ix "RtAnnIndex.nlist")))))
+      (make-Written (n/guarded ix (index-bytes)) (n/guarded (c/get ix "RtAnnIndex.lists") bytes) bytes)))
+  ;; One step of the writer.
+  (def- write-op ((r Written) (w int) (off int) (crc i64)) -> i64 !ffi
+    (write-step (Written-ix r) (index-bytes) (Written-lists r) (Written-bytes r) 0 0 w (write-bytes) off crc))
+  ;; Checksum after the bytes that step op put in the record itself (1) or named by address.
+  (def- crc-after ((w int) (op i64) (crc i64)) -> i64 !ffi
+    (a/crc crc (if (fx= op 1) (c/at w "RtAnnWriteWork.buf") (c/get w "RtAnnWriteWork.ptr")) (c/get w "RtAnnWriteWork.len")))
+
+  ;; What a whole write went through: its steps, the final checksum, and copies of the first 32 work records.
+  (struct Walk (steps i64) (crc i64) (saved (list int)))
+  ;; Writes the whole index and checks that it ends where the lengths add up to.
+  (def- walk-writer ((r Written) (w int) (off int) (crc i64) (steps i64) (saved (list int))) -> Walk !ffi
+    (let ((op (write-op r w off crc)))
+      (k/chk! "writer step" (and (fx>= op 0) (fx< steps 10000)))
+      (if (fx= op 0)
+        (progn (k/chk! "writer ends at the sum of its lengths" (and (fx> steps 20) (= (c/get w "RtAnnWriteWork.ptr") off))) (make-Walk steps crc saved))
+        (walk-writer r w (+ off (c/get w "RtAnnWriteWork.len")) (crc-after w op crc) (fx+ steps 1)
+          (if (fx< steps 32) (cons (k/copy! (k/buf 56) w 56) saved) saved)))))
+  ;; Status that a write ends with, from step j at offset off on, when the end of step at changes the index record or a list.
+  (def- status-after-change ((r Written) (w int) (at i64) (in-index bool) (off int) (crc i64) (j i64)) -> i64 !ffi
+    (let ((op (if (fx< j 10000) (write-op r w off crc) 0)))
+      (if (fx<= op 0) op
+        (let ((next (crc-after w op crc)))
+          (cond ((not (fx= j at)) nil) (in-index (n/flip! (Written-ix r) 88 1)) (t (n/flip! (Written-lists r) 8 1)))
+          (status-after-change r w at in-index (+ off (c/get w "RtAnnWriteWork.len")) next (fx+ j 1))))))
+
+  ;; A whole write, then every work record with a word off by one, records in a phase of their own, short records, and an index
+  ;; that changes between two steps.
+  (def- check-writer ((ix int)) -> bool !ffi
+    (let* ((r (written ix)) (walk (walk-writer r (work (write-bytes)) 0 (crc0) 0 nil)) (lists (Written-lists r)) (bytes (Written-bytes r)))
+      (k/each (saved (Walk-saved walk))
+        (k/times (i 0 5)
+          (k/each (d '(-1 1))
+            (let ((w (k/copy! (work (write-bytes)) saved 56)))
+              (bump! w i d)
+              (k/chk! "work record off by one" (fx= (write-op r w (n/word saved 2) (Walk-crc walk)) -1))))))
+      (k/times (phase 1 20)
+        (k/chk! "work record in a phase of its own" (fx= (write-op r (n/set-words! (work (write-bytes)) (list 1 phase)) 0 (crc0)) -1)))
+      (let ((w (work (write-bytes))) (gix (Written-ix r)))
+        (k/chk! "short index" (fx= (write-step gix (fx- (index-bytes) 1) lists bytes 0 0 (work (write-bytes)) (write-bytes) 0 (crc0)) -1))
+        (k/chk! "short lists" (fx= (write-step gix (index-bytes) lists (fx- bytes 1) 0 0 (work (write-bytes)) (write-bytes) 0 (crc0)) -1))
+        (k/chk! "short work record" (fx= (write-step gix (index-bytes) lists bytes 0 0 (work (write-bytes)) 183 0 (crc0)) -1))
+        (k/chk! "no index" (fx= (write-step 0 (index-bytes) lists 0 0 0 (work (write-bytes)) (write-bytes) 0 (crc0)) -1))
+        (k/chk! "first step" (fx= (write-op r w 0 (crc0)) 1))
+        (k/chk! "lists cut after the first step" (fx= (write-step gix (index-bytes) lists (fx- bytes 1) 0 0 w (write-bytes) 128 0) -1))
+        (k/chk! "a refused record stays refused" (fx= (write-op r w 128 0) -1)))
+      (k/each (in-index '(nil t))
+        (k/times (at 0 (Walk-steps walk))
+          (k/chk! "index changed during the write" (fx= (status-after-change (written ix) (work (write-bytes)) at in-index 0 (crc0) 0) -1))))))
+
+  ;; An index of 8192 lists, all with the same single vector, is written in under a quarter of a second.
+  (def- check-large-writer ((ix int)) -> bool !ffi
+    (k/scope
+      (let* ((count 8192) (one (c/size "RtAnnList")) (lists (k/zbuf (fx* count one))) (ids (k/zbuf 8)) (codes (k/zbuf 32)) (raw (k/zbuf 32))
+             (wide (c/fill! (k/copy! (k/buf (c/size "RtAnnIndex")) ix (c/size "RtAnnIndex")) "RtAnnIndex" "nlist" count "ntotal" count
+                     "max_id" (fx- count 1) "centroids" (k/zbuf (fx* count 32)) "lists" lists)) (w (k/zbuf (write-bytes)))
+             (r (make-Written wide lists (fx* count one))))
+        (k/times (i 0 count) (c/fill! (+ lists (fx* i one)) "RtAnnList" "n" 1 "cap" 16 "ids" ids "codes" codes "raw" raw))
+        (let* ((start (now)) (steps (large-steps r w 0 0)) (seconds (f64- (now) start)))
+          (k/chk! (cat "8192 lists in " (str steps) " steps and " (str seconds) " s") (and (fx> steps (fx* 4 count)) (f64< seconds 0.25)))))))
+  ;; Steps of a write that keeps no checksum.
+  (def- large-steps ((r Written) (w int) (off int) (steps i64)) -> i64 !ffi
+    (let ((op (write-op r w off (if (= off 0) (crc0) 0))))
+      (if (fx< op 0) (error "large writer refused") nil)
+      (if (fx= op 0) steps (large-steps r w (+ off (c/get w "RtAnnWriteWork.len")) (fx+ steps 1)))))
+
+  ;; ---- Loader ----
+
+  ;; A saved index: its bytes, and the header and plan that the loader makes from them.
+  (struct Saved (raw int) (n i64) (hdr int) (plan int))
+  ;; Saves index ix as file nm and reads it back.
+  (def- saved ((s a/Session) (ix int) (nm str)) -> Saved !ffi
+    (let ((path (a/file s nm)))
+      (a/save-quietly! s ix path)
+      (let* ((raw (n/read-whole path)) (n (k/low32 (k/size raw))) (hdr (k/buf (c/size "RtAnnFileHdr"))) (plan (k/buf (c/size "W7AnnLoadPlan"))))
+        (k/chk! "header accepted" (fx= (check-header raw n (fxxor (a/crc (crc0) raw (fx- n 16)) (crc0)) hdr (c/size "RtAnnFileHdr")) 0))
+        (k/chk! "plan accepted" (fx= (n/on (plan-load raw hdr plan)) 0))
+        (make-Saved raw n (n/guarded hdr (c/size "RtAnnFileHdr")) (n/guarded plan (c/size "W7AnnLoadPlan"))))))
+  ;; The same file with its own copies of header and plan.
+  (def- private-copy ((f Saved)) -> Saved !ffi
+    (make-Saved (Saved-raw f) (Saved-n f) (n/guarded (Saved-hdr f) (c/size "RtAnnFileHdr")) (n/guarded (Saved-plan f) (c/size "W7AnnLoadPlan"))))
+  ;; The record of an index that nothing has been loaded into.
+  (def- empty-index () -> int !ffi
+    (k/scope
+      (n/guarded (c/make "RtAnnIndex" "in_use" t "max_id" (k/u64max) "hnsw.entry" 4294967295) (index-bytes))))
+  ;; One step of a copying load without lists, after an effect that ended with status failed.
+  (def- load-op ((f Saved) (ix int) (w int) (failed i64)) -> i64 !ffi
+    (load-step ix (index-bytes) (Saved-hdr f) (c/size "RtAnnFileHdr") (Saved-plan f) (c/size "W7AnnLoadPlan") 0 0 0 0 w (load-bytes) (Saved-raw f)
+               (Saved-n f) 0 failed))
+
+  ;; Work records in a phase of their own or off by one, short records, and records that change after the first step.
+  (def- check-loader ((f Saved)) -> bool !ffi
+    (k/times (phase 0 30)
+      (let ((op (load-op f (empty-index) (n/set-words! (work (load-bytes)) (list 1 phase)) 0)))
+        (k/chk! "loader phase" (if (fx= phase 0) (fx> op 0) (fx= op -60)))))
+    (let* ((ix (empty-index)) (w (work (load-bytes))) (hn (c/size "RtAnnFileHdr")) (pn (c/size "W7AnnLoadPlan")) (xn (index-bytes))
+           (short (lambda ((xn i64) (hn i64) (pn i64)) -> i64
+                    (load-step ix xn (Saved-hdr f) hn (Saved-plan f) pn 0 0 0 0 (n/guarded w (load-bytes)) (load-bytes) (Saved-raw f)
+                               (Saved-n f) 0 0))))
+      (k/chk! "first loader step" (fx> (load-op f ix w 0) 0))
+      (k/times (i 0 8)
+        (let ((stale (n/guarded w (load-bytes)))) (bump! stale i 1) (k/chk! "loader record off by one" (fx= (load-op f ix stale 0) -60))))
+      (k/chk! "short index, header or plan"
+        (and (fx= (short (fx- xn 1) hn pn) -60) (fx= (short xn (fx- hn 1) pn) -60) (fx= (short xn hn (fx- pn 1)) -60))))
+    (k/times (case 0 4)
+      (let ((g (private-copy f)) (ix (empty-index)) (w (work (load-bytes))))
+        (k/chk! "load starts" (fx> (load-op g ix w 0) 0))
+        (cond ((fx= case 0) (n/flip! (Saved-hdr g) 16 1)) ((fx= case 1) (n/flip! (Saved-plan g) 8 8)) ((fx= case 2) (n/flip! ix 56 1)) (t nil))
+        (k/chk! "changed record or failed effect" (fx= (load-op g ix w (if (fx= case 3) 50 0)) (if (fx= case 3) -50 -60)))
+        (k/chk! "the load cannot go on" (fx= (load-op g ix w 0) -60)))))
+
+  ;; Loader steps on ix until one fails or 100 are done. Before each but the first, change gets the number of the last.
+  (def- load-until-failure ((f Saved) (ix int) (w int) (j i64) (change (fn (i64) any !ffi))) -> i64 !ffi
+    (let ((op (load-op f ix w 0)))
+      (change j)
+      (if (and (fx> op 0) (fx< j 99)) (load-until-failure f ix w (fx+ j 1) change) op)))
+  ;; Header and plan fields of a graph that contradict each other, a degree that changes after each of the first seven steps, and
+  ;; a copy that turns into a mapping.
+  (def- check-graph-loader ((s a/Session)) -> bool !ffi
+    (let ((ix (a/create s '("hnsw" "l2" "7" "hnsw_m=5" "efc=37" "seed=3"))))
+      (a/add-quietly! s ix (a/vectors 40 7 5) 40 0)
+      (let ((f (saved s ix "leafh.ann")))
+        (k/times (field 0 7)
+          (let* ((g (private-copy f)) (h (Saved-hdr g)) (p (Saved-plan g)))
+            (cond
+              ((fx= field 0) (c/put! h "RtAnnFileHdr.hnsw_m0" (+ (c/get h "RtAnnFileHdr.hnsw_m0") 1)))
+              ((fx= field 1) (c/put! h "RtAnnFileHdr.hnsw_efc" 0))
+              ((fx= field 2) (c/put! h "RtAnnFileHdr.hnsw_max_level" 25))
+              ((fx= field 3) (c/put! h "RtAnnFileHdr.flags" 1))
+              ((fx= field 4) (c/put! p "W7AnnLoadPlan.vec_bytes" (+ (c/get p "W7AnnLoadPlan.vec_bytes") 4)))
+              ((fx= field 5) (c/put! p "W7AnnLoadPlan.up_bytes" (+ (c/get p "W7AnnLoadPlan.up_bytes") 1)))
+              (t (c/put! p "W7AnnLoadPlan.ids_unsorted" 2)))
+            (k/chk! "graph field out of range" (fx= (load-op g (empty-index) (work (load-bytes)) 0) -60))))
+        (k/times (at 0 7)
+          (let ((fresh (empty-index)))
+            (k/chk! "degree changed during the load"
+              (fx= (load-until-failure f fresh (work (load-bytes)) 0
+                     (lambda ((j i64)) -> any
+                       (if (fx= j at) (c/put! fresh "RtAnnIndex.hnsw.M" (+ (c/get fresh "RtAnnIndex.hnsw.M") 1)) nil))) -60))))
+        (let ((fresh (empty-index)) (w (work (load-bytes))))
+          (k/chk! "graph load starts" (fx> (load-op f fresh w 0) 0))
+          (c/put! fresh "RtAnnIndex.readonly" 1)
+          (k/chk! "copy turned into a mapping"
+            (fx= (load-step fresh (index-bytes) (Saved-hdr f) (c/size "RtAnnFileHdr") (Saved-plan f) (c/size "W7AnnLoadPlan") 0 0 0 0 w (load-bytes)
+                            (Saved-raw f) (fx- (Saved-n f) 1) 1 0) -60))))
+      (a/release! ix)))
+
+  ;; Breaks one pointer of the wired lists at src: the identifiers, codes or raw vectors of list 1, or the identifiers of list 0.
+  (def- break-list! ((src int) (raw int) (bad i64)) -> bool !ffi
+    (let ((second (+ src (c/size "RtAnnList"))))
+      (cond ((fx= bad 0) (c/put! second "RtAnnList.ids" (+ (c/get second "RtAnnList.ids") 8)))
+            ((fx= bad 1) (c/put! second "RtAnnList.codes" (+ (c/get second "RtAnnList.codes") 1)))
+            ((fx= bad 2) (c/put! second "RtAnnList.raw" 0)) ((fx= bad 3) (c/put! src "RtAnnList.ids" raw)) (t t))))
+  ;; Loads a product quantizer whose lists are wired as in the runtime and then broken in way bad. 4 only drops the flag that the
+  ;; file has raw vectors. The two list tables appear when the program asks for them. Returns the last status.
+  (def- load-broken ((f Saved) (ix int) (w int) (bad i64) (src int) (lists int) (left i64)) -> i64 !ffi
+    (let* ((h (Saved-hdr f)) (p (Saved-plan f)) (raw (Saved-raw f)) (count (k/low32 (c/get h "RtAnnFileHdr.nlist"))) (bytes (fx* count (c/size "RtAnnList")))
+           (op (load-step ix (index-bytes) h (c/size "RtAnnFileHdr") p (c/size "W7AnnLoadPlan") src (if (= src 0) 0 bytes) lists
+                          (if (= lists 0) 0 bytes) w (load-bytes) raw (Saved-n f) 0 0)))
+      (if (fx= op 5)
+        (progn
+          (k/chk! "lists wired"
+            (fx= (wire-lists (+ raw (c/get p "W7AnnLoadPlan.off_lsiz")) (fx* count 8) src bytes count (k/low32 (c/get h "RtAnnFileHdr.ntotal"))
+                             (k/low32 (c/get p "W7AnnLoadPlan.total_blocks")) (k/low32 (c/get ix "RtAnnIndex.pq_m")) (k/low32 (c/get h "RtAnnFileHdr.d"))
+                             (+ raw (c/get p "W7AnnLoadPlan.off_ids")) (+ raw (c/get p "W7AnnLoadPlan.off_code")) (+ raw (c/get p "W7AnnLoadPlan.off_raw"))) 0))
+          (break-list! src raw bad))
+        nil)
+      (if (or (fx<= op 0) (fx= left 0)) op
+        (load-broken f ix w bad (if (and (fx= op 3) (= (n/word w 2) 2) (= (n/word w 3) 1)) (k/zbuf bytes) src)
+                     (if (and (fx= op 3) (= (n/word w 2) 0)) (k/zbuf bytes) lists) (fx- left 1)))))
+  ;; Every way to break the lists.
+  (def- check-list-pointers ((f Saved)) -> bool !ffi
+    (k/times (bad 0 5)
+      (let ((g (private-copy f)))
+        (if (fx= bad 4) (c/put! (Saved-hdr g) "RtAnnFileHdr.flags" 0) nil)
+        (k/chk! "list pointer out of place" (fx= (load-broken g (empty-index) (work (load-bytes)) bad 0 0 100) -60)))))
+
+  ;; ---- Plans and texts ----
+
+  ;; A batch of new graph nodes moves the entry only when one has a higher level.
+  (def- check-commit () -> bool !ffi
+    (let ((ix (k/zbuf (index-bytes))) (order (k/i32s '(9 8))) (levels (k/zbuf 64)) (live (k/zbuf 16)))
+      (c/fill! ix "RtAnnIndex" "type" 3 "hnsw.entry" 7 "hnsw.max_level" 2)
+      (k/w32! levels 9 2)
+      (k/w32! levels 8 3)
+      (k/chk! "node of the same level" (and (fx= (n/on (commit-build ix order levels live) 0 0 1) 0) (= (c/get ix "RtAnnIndex.hnsw.entry") 7)))
+      (k/chk! "node of a higher level"
+        (and (fx= (n/on (commit-build ix order levels live) 0 1 2) 0) (= (c/get ix "RtAnnIndex.hnsw.entry") 8)
+             (= (c/get ix "RtAnnIndex.hnsw.max_level") 3)))))
+  ;; Array sizes when a graph grows from 16 to 32 nodes, and the room that growth plans need.
+  (def- check-growth () -> bool !ffi
+    (let ((g (k/zbuf 128)))
+      (k/chk! "arrays of a grown graph" (fx= (graph-grows 16 17 8 32 0 g 128) 5))
+      (k/each (row '((0 32) (1 32) (2 1024) (4 40) (5 256) (7 48) (8 128) (10 56) (11 4224) (12 2112) (13 72) (14 264) (15 136)))
+        (k/chk! "size of a grown array" (= (n/word g (nth 0 row)) (nth 1 row))))
+      (k/chk! "list growth" (and (fx= (list-grows 0 17 8 2 2 1 0 g 128) 3) (fx= (list-grows 0 17 8 2 2 1 0 g 79) -1)))
+      (k/chk! "graph growth" (and (fx= (graph-grows 0 17 8 32 0 g 128) 5) (fx= (graph-grows 0 17 8 32 0 g 127) -1)))))
+  ;; Error text in full, cut to a short buffer with its terminator, without a buffer, and with a size but no buffer.
+  (def- check-error-text () -> bool !ffi
+    (let ((msg (k/buf 64)) (short (k/buf 5)))
+      (k/chk! "whole error text" (and (fx= (error-text 35 msg 64) 2) (equal (n/c-text msg) "non-finite centroids")))
+      (k/chk! "cut error text" (and (fx= (error-text 35 short 5) 2) (equal (n/c-text short) "non-")))
+      (k/chk! "no error buffer" (and (fx= (error-text 35 0 0) 2) (fx= (error-text 35 0 5) -1)))))
+
+  ;; Every group, on a product quantizer that keeps its raw vectors.
+  (def check-ann-leaves ((s a/Session)) -> bool !ffi
+    (let ((ix (a/create s '("ivf_pq" "l2" "8" "nlist=5" "m=2" "store=1" "seed=9" "iters=3"))) (x (a/vectors 300 8 31)))
+      (a/train-quietly! s ix x 300)
+      (a/add-quietly! s ix x 300 0)
+      (check-writer ix)
+      (let ((f (saved s ix "leaf.ann"))) (check-loader f) (check-list-pointers f))
+      (check-graph-loader s)
+      (check-large-writer ix)
+      (a/release! ix))
+    (check-commit)
+    (check-growth)
+    (check-error-text)))
