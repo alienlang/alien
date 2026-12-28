@@ -5,7 +5,6 @@
 ;;; Prints 0 when every group passes, else 1-based failing group index.
 
 (import result :as res)
-(import crypto :as cr)
 (import db_mobile.segment :as sg)
 (import db_mobile.seal :as sl)
 (import db_mobile.seal_key_wasm :as skw)
@@ -31,13 +30,22 @@
 ;; Unwrap Ok string or "".
 (def- ok-str ((r (res/Result str sl/SealErr))) -> str (match r ((res/Ok s) s) ((res/Err _) "")))
 
-;; Lowercase hex for a KAT, from the shared crypto library rather than a local copy.
-(def- to-hex ((x str)) -> str (cr/hex-encode x))
-
 ;; Build n fresh bytes from the byte at each index. Every fixture below is rebuilt on each call, so no case can
 ;; observe another case's buffer, and salts and keys stay per-case values rather than shared mutable state.
 (def- gen-bytes ((f (fn (i64) i64)) (i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb) (gen-bytes f (fx+ i 1) n (strbuf-push-byte! sb (funcall f i)))))
+
+;; Lowercase hex for a KAT. It is local because lib/crypto.aln would nearly double the source that every run expands.
+(def- to-hex ((x str)) -> str
+  (gen-bytes (lambda ((i i64)) -> i64
+               (let ((d (fxand (fxshr (byte x (fxshr i 1)) (if (fx= (fxand i 1) 0) 4 0)) 15))) (fx+ d (if (fx< d 10) 48 87))))
+             0 (fx* 2 (len x)) (strbuf-new (fx* 2 (len x)))))
+
+;; Raw bytes of a published lowercase hex vector, whose digits are all valid.
+(def- from-hex ((x str)) -> str
+  (let ((dig (lambda ((i i64)) -> i64 (let ((c (byte x i))) (fx- c (if (fx< c 58) 48 87))))))
+    (gen-bytes (lambda ((i i64)) -> i64 (fx+ (fx* 16 (funcall dig (fx* 2 i))) (funcall dig (fx+ (fx* 2 i) 1))))
+               0 (fxshr (len x) 1) (strbuf-new (fxshr (len x) 1)))))
 
 ;; Return n bytes starting at byte value start (mod 256).
 (def- seq-bytes ((start i64) (n i64)) -> str
@@ -76,9 +84,6 @@
   (let* ((n (len fr)) (f12 (sub fr 0 12)) (ct (sub fr 16 (fx- n 4)))
          (hcrc (crc32c-str (crc32c-str 0 salt 0 24) f12 0 12)))
     (cat f12 (bytes-u32 hcrc) ct (bytes-u32 (crc32c-str hcrc ct 0 (len ct))))))
-
-;; Raw bytes of a published hex vector. The shared decoder refuses bad input, which no vector here is.
-(def- from-hex ((x str)) -> str (match (cr/hex-decode x) ((res/Ok b) b) ((res/Err _) "")))
 
 ;; Deterministic 32-byte db_id fixture for ADME v1 golden KATs.
 (def- db-id () -> str (seq-bytes 16 32))
@@ -776,16 +781,18 @@
          (logs (lambda ((a i64) (b i64) (c i64) (d i64) (want i64)) -> bool
                  (fx= (man-code 10 d (list genesis) (list (log-entry 2 a b) (log-entry 3 c 0))) want)))
          (one (lambda ((fl i64) (re i64)) -> i64 (man-code 10 2 (list genesis) (list (log-entry 2 fl re))))))
-    (and (cases seg (2 0 10 0 0 0) (2 4294967295 0 0 0 0) (2 4294967296 0 0 0 14) (2 -1 0 0 0 14) (2 0 11 0 0 14) (2 0
-      -1 0 0 14) (2 0 0 1 0 14) (2 0 0 0 1 14) (2 0 0 -1 0 14) (4 0 0 1 4294967295 0) (5 0 0 4294967295 1 0) (6 0 0 1 1
-      0) (4 0 0 0 1 14) (5 0 0 1 0 14) (6 0 0 4294967296 1 14) (6 0 0 1 4294967296 14) (6 0 0 -1 1 14)) (fx= (man-code
-      10 2 nil (list (log-entry 2 11 0))) 14) (fx= (man-code 10 2 (list genesis genesis) (list (log-entry 2 11 0))) 14)
+    (and (cases seg (2 0 10 0 0 0) (2 4294967295 0 0 0 0) (2 4294967296 0 0 0 14) (2 -1 0 0 0 14) (2 0 11 0 0 14)
+           (2 0 -1 0 0 14) (2 0 0 1 0 14) (2 0 0 0 1 14) (2 0 0 -1 0 14) (4 0 0 1 4294967295 0) (5 0 0 4294967295 1 0)
+           (6 0 0 1 1 0) (4 0 0 0 1 14) (5 0 0 1 0 14) (6 0 0 4294967296 1 14) (6 0 0 1 4294967296 14) (6 0 0 -1 1 14))
+         (fx= (man-code 10 2 nil (list (log-entry 2 11 0))) 14)
+         (fx= (man-code 10 2 (list genesis genesis) (list (log-entry 2 11 0))) 14)
          (fx= (man-code 10 2 (list genesis) nil) 14)
          ;; the first log must start at or before the LSN after the cut
          (fx= (one 12 0) 14) (fx= (one 1 0) 0) (fx= (one 0 0) 14) (fx= (one 11 11) 14)
          (fx= (man-code 10 3 (list genesis) (list (log-entry 2 11 0))) 14)
-         (cases logs (5 0 5 3 0) (5 0 4 3 14) (5 9 10 3 0) (5 9 11 3 14) (5 4 5 3 0) (5 3 5 3 14) (5 -1 5 3 14) (5 0 5 2
-           14)) (fx= (man-code 10 2 (list genesis) (list (log-entry 2 5 0) (log-entry 2 5 0))) 14))))
+         (cases logs (5 0 5 3 0) (5 0 4 3 14) (5 9 10 3 0) (5 9 11 3 14) (5 4 5 3 0) (5 3 5 3 14) (5 -1 5 3 14)
+           (5 0 5 2 14))
+         (fx= (man-code 10 2 (list genesis) (list (log-entry 2 5 0) (log-entry 2 5 0))) 14))))
 
 ;; Group 18: malformed inner manifests that are authentic, and the lengths of keys, salts and identifiers.
 (def- g18-inner-and-lengths () -> bool
