@@ -1,0 +1,36 @@
+;;; tests/core/best_within_test.aln -- best_within repeats a timed check only over its limit and at most 4 times.
+;;; Usage: build/alien -O2 --caps io,fs,fs-ro,exec,try --lib-dir lib --file tests/core/best_within_test.aln --run main
+
+(import best_within :only (best-within))
+(import sh :as sh)
+
+;; Runs best-within with a check that logs one byte per run and answers with byte i of answers (y right, n wrong), and
+;; compares the number of runs. Returns the time.
+(def- counted (log ns limit answers want-runs) (!io !fs !fs-ro)
+  (let* ((_ (write-file log ""))
+         (r (best-within ns limit
+              (lambda ()
+                (let ((i (len (read-file log))))
+                  (append-file log "x")
+                  (fx= (byte answers i) 121)))))
+         (runs (len (read-file log))))
+    (if (fx= runs want-runs) r (error (cat "best_within_test: " (str runs) " runs, want " (str want-runs))))))
+
+;; Raises unless ok.
+(def- need (ok what) (if ok t (error (cat "best_within_test: " what))))
+
+;; The cases, with a log file in dir. A limit of 0 can't be met and a limit of 10^12 ns always is.
+(def- cases (dir) (!io !fs !fs-ro !try)
+  (let ((log (sh/path-join dir "runs")) (slow 2000000000000) (big 1000000000000))
+    (need (fx= (counted log 5 10 "yyyyyyyy" 0) 5) "a time under the limit is not repeated")
+    (need (fx< (counted log slow big "yyyyyyyy" 1) big) "the first time under the limit ends the runs")
+    (need (fx< (counted log slow 0 "yyyyyyyy" 4) slow) "the best time counts")
+    (need (fx>= (counted log slow 0 "yyyyyyyy" 4) 0) "a check that never meets the limit runs 5 times in all")
+    (need (fx> (counted log slow big "nyyyyyyy" 1) slow) "a wrong result is over the limit at once")
+    (need (fx> (counted log 5 0 "yynyyyyy" 3) slow) "a later wrong result is too")
+    (need (eq (at (xa-try (lambda () (best-within slow 0 (lambda () (error "planted"))))) 0) 'err) "a raise in a repeat passes through")
+    "BEST_WITHIN_OK"))
+
+;; Entry point.
+(def main () (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "best_within" cases))

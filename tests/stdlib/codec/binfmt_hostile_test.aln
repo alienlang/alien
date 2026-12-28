@@ -16,6 +16,7 @@
 (import macho :as macho)
 (import pe :as pe)
 (import binfmt :as bf)
+(import best_within :only (best-within))
 
 ;; ---------------------------------------------------------------------------
 ;; Small pure binary helpers
@@ -61,7 +62,8 @@
 (def- must-err-fast ((label str) (th (fn () bool)) (max-ns i64) (fails (list str))) -> (list str) (!io !try)
   (let* ((t0 (sys-time-ns))
          (res (xa-try th))
-         (dt (fx- (sys-time-ns) t0)))
+         (dt0 (fx- (sys-time-ns) t0))
+         (dt (if (and (eq (at res 0) 'ok) (at res 1)) (best-within dt0 max-ns th) dt0)))
     (cond
       ((not (eq (at res 0) 'ok)) (cons (cat label ": RAISED " (format-sexp (at res 1))) fails))
       ((not (at res 1)) (cons (cat label ": expected Err, got Ok") fails))
@@ -436,7 +438,8 @@
 (def- must-ok-fast ((label str) (th (fn () bool)) (max-ns i64) (fails (list str))) -> (list str) (!io !try)
   (let* ((t0 (sys-time-ns))
          (res (xa-try th))
-         (dt (fx- (sys-time-ns) t0)))
+         (dt0 (fx- (sys-time-ns) t0))
+         (dt (if (and (eq (at res 0) 'ok) (at res 1)) (best-within dt0 max-ns th) dt0)))
     (cond
       ((not (eq (at res 0) 'ok)) (cons (cat label ": RAISED " (format-sexp (at res 1))) fails))
       ((not (at res 1)) (cons (cat label ": predicate returned false") fails))

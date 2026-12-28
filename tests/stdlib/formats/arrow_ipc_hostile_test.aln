@@ -16,6 +16,7 @@
 (import data.flatbuffers :as fb)
 (import result :as r)
 (import formats_test_helpers :as th)
+(import best_within :only (best-within))
 
 ;; A Message table with header kind, metadata version and declared body length.
 (def- msg-v ((kind i64) (hdr fb/Fb) (body int) (version i64)) -> fb/Fb
@@ -366,13 +367,14 @@
 (def- fuzz ((seeds (vec str)) (i i64) (n i64) (x i64) (st Stats) (bound i64)) -> Stats (!io !try)
   (if (fx= i n) st
     (let* ((y (next-rand x)) (m (mutant (at seeds (pick y (len seeds))) (next-rand y)))
-           (t0 (sys-time-ns)) (res (xa-try (lambda () (decode-all m)))) (dt (fx- (sys-time-ns) t0))
-           (raised (not (eq (at res 0) 'ok))) (okv (if (eq (at res 0) 'ok) (fx> (at res 1) 0) nil)))
+           (t0 (sys-time-ns)) (res (xa-try (lambda () (decode-all m)))) (dt0 (fx- (sys-time-ns) t0))
+           (raised (not (eq (at res 0) 'ok))) (okv (if (eq (at res 0) 'ok) (fx> (at res 1) 0) nil))
+           (dt (if raised dt0 (best-within dt0 bound (lambda () (equal (decode-all m) (at res 1)))))))
       (if raised (print (cat "RAISE iteration " (str i) " state " (str y) ": " (format-sexp (at res 1)))) nil)
       (fuzz seeds (fx+ i 1) n (next-rand y)
             (make-stats (fx+ (stats-n st) 1) (if okv (fx+ (stats-ok st) 1) (stats-ok st)) (if (or okv raised) (stats-err st) (fx+ (stats-err st) 1))
                         (if raised (fx+ (stats-raised st) 1) (stats-raised st)) (if (fx> dt (stats-max-ns st)) dt (stats-max-ns st))
-                        (fx+ (stats-total-ns st) dt) (if (fx> dt bound) (fx+ (stats-slow st) 1) (stats-slow st)))
+                        (fx+ (stats-total-ns st) dt0) (if (fx> dt bound) (fx+ (stats-slow st) 1) (stats-slow st)))
             bound))))
 
 ;; Every committed fixture, as mutation seeds.

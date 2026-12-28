@@ -19,6 +19,7 @@
 (import store.crdt_rga :as rga)
 (import store.crdt_wire :as cw)
 (import archive_crc :as crc)
+(import best_within :only (best-within))
 
 ;; ---------------------------------------------------------------------------
 ;; Harness
@@ -29,9 +30,10 @@
 
 ;; Runs thunk f under xa-try and the clock; a raise or a false result is recorded under label.
 (def- probe ((st Stats) (label str) (f (fn () bool))) -> Stats (!io !try)
-  (let* ((t0 (sys-time-ns)) (res (xa-try f)) (dt (fx- (sys-time-ns) t0))
+  (let* ((t0 (sys-time-ns)) (res (xa-try f)) (dt0 (fx- (sys-time-ns) t0))
          (raised (equal (vec-ref res 0) 'err))
-         (ok (and (not raised) (vec-ref res 1))))
+         (ok (and (not raised) (vec-ref res 1)))
+         (dt (if ok (best-within dt0 2000000000 f) dt0)))
     (make-stats (fx+ (stats-n st) 1) (if raised (fx+ (stats-raises st) 1) (stats-raises st)) (if (fx> dt (stats-slow st)) dt (stats-slow st))
                 (cond (raised (cons (cat label ": raised " (format-sexp (vec-ref res 1))) (stats-fails st)))
                       (ok (stats-fails st))

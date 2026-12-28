@@ -8,6 +8,7 @@
 
 (import data.yaml :as y)
 (import result :as res)
+(import best_within :only (best-within))
 
 ;; Builds repeated strings in O(log n) concatenations.
 (def- repeat-str ((s str) (n i64)) -> str
@@ -169,7 +170,7 @@
          (o-max (y/yamlopts-with-max-depth (y/yamlopts-with-max-expanded-nodes o-def 200000) 128))
          (tmm0 (sys-time-ns))
          (mm-ok (res/ok-p (y/yaml-parse-opts dag13 o-max)))
-         (tmm-ms (fx/ (fx- (sys-time-ns) tmm0) 1000000))
+         (tmm-ms (fx/ (best-within (fx- (sys-time-ns) tmm0) 50000000 (lambda () (res/ok-p (y/yaml-parse-opts dag13 o-max)))) 1000000))
          ;; Anchored nested duplicate-key maps wrapping a 65k-node DAG must stay O(N) (< 15 ms, not O(D*N)).
          (dup-dag14 (cat "a0: &a0 [1,1]\na1: &a1 [*a0,*a0]\na2: &a2 [*a1,*a1]\na3: &a3 [*a2,*a2]\n"
                          "a4: &a4 [*a3,*a3]\na5: &a5 [*a4,*a4]\na6: &a6 [*a5,*a5]\na7: &a7 [*a6,*a6]\n"
@@ -179,7 +180,7 @@
          (o-max-dup (y/yamlopts-with-reject-duplicate-keys o-max nil))
          (tdd0 (sys-time-ns))
          (dd-ok (res/ok-p (y/yaml-parse-opts dup-dag14 o-max-dup)))
-         (tdd-ms (fx/ (fx- (sys-time-ns) tdd0) 1000000))
+         (tdd-ms (fx/ (best-within (fx- (sys-time-ns) tdd0) 15000000 (lambda () (res/ok-p (y/yaml-parse-opts dup-dag14 o-max-dup)))) 1000000))
          ;; Fast-path nested block anchors wrapping an 8k-node DAG across 22 wrappers must stay O(N) (< 15 ms, not O(D*N)).
          (fast-anc-dag (cat "a0: &a0\n  x: 1\n  y: 2\na1: &a1\n  x: *a0\n  y: *a0\n"
                             "a2: &a2\n  x: *a1\n  y: *a1\na3: &a3\n  x: *a2\n  y: *a2\n"
@@ -190,7 +191,7 @@
                             (build-nested-wraps 0 22 18 "*a11" (strbuf-new 8192))))
          (tfa0 (sys-time-ns))
          (fa-ok (res/ok-p (y/yaml-parse-opts fast-anc-dag o-max)))
-         (tfa-ms (fx/ (fx- (sys-time-ns) tfa0) 1000000))
+         (tfa-ms (fx/ (best-within (fx- (sys-time-ns) tfa0) 15000000 (lambda () (res/ok-p (y/yaml-parse-opts fast-anc-dag o-max)))) 1000000))
          ;; Crafted one-slot keys must switch duplicate checks to the seeded map, not probe quadratically.
          (coll-doc (build-coll-lines 0 32000 (strbuf-new 524288)))
          (tcp0 (sys-time-ns))

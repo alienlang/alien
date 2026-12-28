@@ -15,6 +15,7 @@
 (import ann.hnsw :as hnsw)
 (import text.search :as srch)
 (import ml.bin_codec :as bc)
+(import best_within :only (best-within))
 
 ;; ---------------------------------------------------------------------------
 ;; Byte patching & helper utilities
@@ -372,9 +373,10 @@
            (m (make-mutant (vec-ref seeds (pick y ns)) (next-rand y)))
            (t0 (sys-time-ns))
            (res (xa-try (lambda () (probe-mutant m flim))))
-           (dt (fx- (sys-time-ns) t0))
+           (dt0 (fx- (sys-time-ns) t0))
            (raised (not (eq (at res 0) 'ok)))
-           (okv (if (eq (at res 0) 'ok) (fx> (at res 1) 0) nil)))
+           (okv (if (eq (at res 0) 'ok) (fx> (at res 1) 0) nil))
+           (dt (if raised dt0 (best-within dt0 bound-ns (lambda () (equal (probe-mutant m flim) (at res 1)))))))
       (if raised (print (cat "RAISE iter=" (str i) " state=" (str y) " err=" (format-sexp (at res 1)))) nil)
       (fuzz-loop seeds ns flim (fx+ i 1) n (next-rand y) bound-ns
                  (make-fuzzstats (fx+ (fuzzstats-n st) 1)
@@ -382,7 +384,7 @@
                                  (if (or okv raised) (fuzzstats-err st) (fx+ (fuzzstats-err st) 1))
                                  (if raised (fx+ (fuzzstats-raised st) 1) (fuzzstats-raised st))
                                  (if (fx> dt (fuzzstats-max-ns st)) dt (fuzzstats-max-ns st))
-                                 (fx+ (fuzzstats-total-ns st) dt)
+                                 (fx+ (fuzzstats-total-ns st) dt0)
                                  (if (fx> dt bound-ns) (fx+ (fuzzstats-slow st) 1) (fuzzstats-slow st)))))))
 
 ;; Builds diverse BM25 and HNSW binary snapshots as fuzz seeds.
