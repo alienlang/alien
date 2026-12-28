@@ -5,8 +5,9 @@
 ;;; directory and environment, and many children at the same time. Its transcript on Linux is compared byte for byte with the
 ;;; one on Windows, at -O1 and -O2, for stock and ACR children. The parent checks each answer that is known independently.
 ;;;
-;;; On Windows only ACR can start a process (docs/windows.md). So ACR is the parent there, stock and ACR are the children, and
-;;; a stock parent must refuse every call with an error and start nothing. The calls of lib/sh that need env, /bin/sh or
+;;; On Windows only ACR can start a process (docs/windows.md). So ACR is the parent there, and stock and ACR are the children.
+;;; Stock does start actor threads, so a stock parent starts nothing in two ways: its direct calls raise "File I/O error",
+;;; while its run-parallel worker catches that same error and returns it as the job's result. The calls of lib/sh that need env, /bin/sh or
 ;;; timeout must fail with a message under ACR. A test pins both, and it has to change when Windows gains one of them.
 ;;;
 ;;; Wine shows the Linux files as drive Z:, where /usr/bin/env and /bin/sh exist but are no Windows programs. Most Windows
@@ -266,11 +267,14 @@
        "a program of the system = (3 \"\" \"\")\n"
        "a missing bare name = (127 \"\" \"sys-exec: cannot execute 'no-such-bare-name' (bare names resolve only in System32; use .\\\\x or an absolute path)\\n\")\ncomplete\n"))
 
-;; What a stock parent prints on Windows, where the runtime has no way to start a process or a thread.
+;; What a stock parent prints on Windows, where the runtime starts actor threads but no process. The run-parallel worker
+;; therefore runs, its process start raises "File I/O error" like the direct calls, and lib/sh returns that error as the
+;; job's result. Linux and ACR never print this transcript, because they start the child. The fixture has checked the
+;; job's elapsed milliseconds and printed them as 0, since the time varies with the machine.
 (def- refused-want () -> str
   (let ((io " raised \"File I/O error\\n\"\n"))
     (cat "sys-exec" io "sys-exec, missing program" io "proc-spawn" io "exec-cmd" io "exec-timed" io "exec-timed-rss" io "exec-env" io
-         "exec-in-dir" io "exec-timeout" io "run-parallel raised \"Thread spawn/pool error\"\ncomplete\n")))
+         "exec-in-dir" io "exec-timeout" io "run-parallel returned (#(one 1 \"\" \"File I/O error\\n\" 0))\ncomplete\n")))
 
 ;; ---- Suite ----
 

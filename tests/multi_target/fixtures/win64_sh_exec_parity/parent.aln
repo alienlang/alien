@@ -331,6 +331,15 @@
   (let ((r (xa-try f)))
     (print (cat label " " (if (eq (at r 0) 'ok) "returned" "raised") " " (format-sexp (at r 1)) (if (sh/file-p "touched") " STARTED" "")))))
 
+;; Pool results with the elapsed milliseconds checked and then printed as 0. The time varies with the machine, as it
+;; does for the other pool runs here, which leave it out.
+(def- without-time ((rs (list any))) -> (list any)
+  (if (null rs) nil
+    (let ((r (car rs)))
+      (must "run-parallel elapsed milliseconds" (and (fixnump (at r 4)) (fx>= (at r 4) 0)) (format-sexp r))
+      (cons (vec (at r 0) (at r 1) (at r 2) (at r 3) 0) (without-time (cdr rs))))))
+
+;; Every way to start the child on a host that cannot start a process. Nothing may create "touched".
 (def- refused ((child str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((argv (list child "touch" "touched")))
     (raised "sys-exec" (lambda () (sys-exec argv "")))
@@ -342,7 +351,7 @@
     (raised "exec-env" (lambda () (sh/exec-env (list (cons "EXEC_NEW" "1")) argv "")))
     (raised "exec-in-dir" (lambda () (sh/exec-in-dir "a dir" nil argv "")))
     (raised "exec-timeout" (lambda () (sh/exec-timeout 5 nil argv "")))
-    (raised "run-parallel" (lambda () (sh/run-parallel 2 (list (vec 'one argv nil nil nil)))))
+    (raised "run-parallel" (lambda () (without-time (sh/run-parallel 2 (list (vec 'one argv nil nil nil))))))
     (print "complete")
     0))
 
