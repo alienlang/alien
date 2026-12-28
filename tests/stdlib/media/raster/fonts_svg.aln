@@ -2,91 +2,17 @@
 ;;; The font builders live under fonts_svg_mods/; this file keeps every original export.
 
 (module raster.fonts_svg
+  (import raster.fonts_svg_mods.fonts_svg_synthetic :as synthetic)
+  (import raster.fonts_svg_mods.fonts_svg_cmap :as cmap)
+  (import raster.fonts_svg_mods.fonts_svg_roundtrip :as roundtrip)
   (export test-ttf-synthetic test-cmap-choice test-svg-and-png-roundtrip)
-  (import result :as res)
-  (import image :as img)
-  (import png :as png)
-  (import raster :as r)
-  (import ttf :as ttf)
-  (import svg :as svg)
-  (import media_stdlib_helpers :only (assert!))
-  (import raster.common :only (ok-cv ok-str ok-font canvas-area near? canvas-sha256-hex))
-  (import raster.fonts_svg_mods.sfnt_tables :only (mk-cmap))
-  (import raster.fonts_svg_mods.synthetic_ttf :only (make-synthetic-ttf))
-  (import raster.fonts_svg_mods.cmap_choice :only (cmap-choice-glyph))
 
   ;; Tests ttf on synthetic fonts (short+long loca, cmap fmt4+fmt12, B-spline implied midpoints, compound glyphs, kern fmt0).
-  (def test-ttf-synthetic () -> bool
-    (let* ((f-short (ok-font (ttf/ttf-parse (make-synthetic-ttf 0 (mk-cmap nil))) "f-short"))
-           (f-long (ok-font (ttf/ttf-parse (make-synthetic-ttf 1 (mk-cmap t))) "f-long"))
-           (gid-a (ttf/ttf-glyph-id f-short 65))
-           (gid-o (ttf/ttf-glyph-id f-short 79))
-           (gid-b (ttf/ttf-glyph-id f-short 66))
-           (gid-sp (ttf/ttf-glyph-id f-short 32))
-           (gid-emoji (ttf/ttf-glyph-id f-long 128512))
-           (m-a (ttf/ttf-glyph-metrics f-short gid-a))
-           (kv (ttf/ttf-kern-advance f-short gid-a gid-o))
-           (w-ao (ttf/ttf-measure-text f-short "AO" 100.0))
-           (cv0 (ok-cv (r/canvas-new 300 100) "ttf-cv"))
-           (cv1 (ok-cv (ttf/ttf-draw-text cv0 f-short "AOB" 10.0 80.0 80.0 (r/paint-solid (r/rgb 20 40 80))) "draw-s"))
-           (cv2 (ok-cv (ttf/ttf-draw-text cv0 f-long "AOB" 10.0 80.0 80.0 (r/paint-solid (r/rgb 20 40 80))) "draw-l")))
-      (and (assert! (and (fx= gid-a 2) (fx= gid-o 3) (fx= gid-b 4) (fx= gid-sp 1)) "cmap fmt4 lookups")
-           (assert! (fx= gid-emoji 3) "cmap fmt12 non-BMP U+1F600 lookup")
-           (assert! (and (fx= (ttf/glyphmetrics-advance-width m-a) 650)
-                         (fx= (ttf/glyphmetrics-lsb m-a) 50)) "hmtx glyph metrics")
-           (assert! (fx= kv -80) "kern fmt0 pair (A, O) == -80")
-           (assert! (near? w-ao 117.0 0.01) "measured width includes kerning (65+60-8=117)")
-           (assert! (f64> (canvas-area cv1) 500.0) "rasterized simple + B-spline + compound glyphs")
-           (assert! (equal (canvas-sha256-hex cv1) (canvas-sha256-hex cv2)) "short and long loca produce identical pixels"))))
+  (def test-ttf-synthetic () -> bool (synthetic/test-ttf-synthetic))
 
   ;; Distinguishes later higher priority, first-on-tie at priority 4 (non-max), and EOF 1-byte tail span.
-  (def test-cmap-choice () -> bool
-    (and
-      (assert! (fx= (cmap-choice-glyph 3 1 48 3 10 28 "cmap priority") 3) "cmap priority 5 beats earlier priority 4")
-      (assert! (fx= (cmap-choice-glyph 3 1 48 3 1 28 "cmap prio4 tie") 2) "cmap keeps first valid priority 4 on ties")
-      (assert! (fx= (cmap-choice-glyph 3 10 48 3 10 28 "cmap prio5 tie") 2) "cmap keeps first valid priority 5 on ties")
-      (assert! (fx= (cmap-choice-glyph 3 10 75 3 10 28 "cmap eof span") 3) "cmap skips record pointing at last byte of file")
-      (assert! (fx= (cmap-choice-glyph 3 10 48 3 10 32 "cmap span") 3) "cmap skips priority 5 extending past the table")))
+  (def test-cmap-choice () -> bool (cmap/test-cmap-choice))
 
   ;; Tests svg end-to-end: all 20 path commands, shapes, gradients, transforms, styles, text, and PNG round-trip.
-  (def test-svg-and-png-roundtrip () -> str
-    (let* ((font (ok-font (ttf/ttf-parse (make-synthetic-ttf 1 (mk-cmap t))) "svg-font"))
-           (doc (cat
-                  "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 140\" width=\"200\" height=\"140\">"
-                  "<defs>"
-                  "<linearGradient id=\"lg1\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"0%\">"
-                  "<stop offset=\"0%\" stop-color=\"#ff3366\"/>"
-                  "<stop offset=\"100%\" stop-color=\"rgb(32, 160, 255)\"/>"
-                  "</linearGradient>"
-                  "<linearGradient id=\"lg2\" href=\"#lg1\" x1=\"0%\" y1=\"0%\" x2=\"0%\" y2=\"100%\"/>"
-                  "<radialGradient id=\"rg1\" cx=\"50%\" cy=\"50%\" r=\"50%\">"
-                  "<stop offset=\"0\" stop-color=\"gold\" stop-opacity=\"1\"/>"
-                  "<stop offset=\"1\" stop-color=\"indigo\" stop-opacity=\"0.8\"/>"
-                  "</radialGradient>"
-                  "</defs>"
-                  "<rect x=\"0\" y=\"0\" width=\"200\" height=\"140\" rx=\"12\" fill=\"#f8fafc\" stroke=\"#94a3b8\" stroke-width=\"2\"/>"
-                  "<g transform=\"translate(10, 10)\" opacity=\"0.95\">"
-                  "<rect x=\"5\" y=\"5\" width=\"60\" height=\"40\" rx=\"6\" fill=\"url(#lg1)\" stroke=\"#0f172a\" stroke-width=\"1.5\"/>"
-                  "<circle cx=\"110\" cy=\"25\" r=\"20\" fill=\"url(#rg1)\"/>"
-                  "<ellipse cx=\"160\" cy=\"25\" rx=\"18\" ry=\"12\" fill=\"rgba(16,185,129,0.75)\" stroke=\"teal\" stroke-width=\"2\"/>"
-                  "<line x1=\"5\" y1=\"58\" x2=\"175\" y2=\"58\" stroke=\"#334155\" stroke-width=\"2\" stroke-dasharray=\"6,4\"/>"
-                  "<polyline points=\"5,72 25,64 45,76 65,66\" fill=\"none\" stroke=\"crimson\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
-                  "<polygon points=\"85,64 105,64 95,84\" style=\"fill:url(#lg2);stroke:navy;stroke-width:1.5\"/>"
-                  "<path d=\"M115,82 L125,64 h10 v18 H120 V74 C128,60 142,60 150,74 s10,14 18,0 Q174,60 180,74 t-10,10 a12,8 0 01-20,0 Z\" fill=\"#6366f1\" fill-rule=\"evenodd\" stroke=\"#1e1b4b\" stroke-width=\"1\"/>"
-                  "<text x=\"90\" y=\"120\" font-size=\"28\" text-anchor=\"middle\" fill=\"#0f172a\">AOB</text>"
-                  "</g>"
-                  "</svg>"))
-           (cv (ok-cv (svg/svg-render-opts doc 200 140 (svg/svg-default-limits) font) "svg-render"))
-           (png-bytes (ok-str (r/canvas-to-png cv) "png-enc"))
-           (dec (match (png/png-decode-image png-bytes)
-                  ((res/Ok im) im)
-                  ((res/Err e) (error (cat "png-dec: " e)))))
-           (orig-im (match (r/canvas-to-image cv)
-                      ((res/Ok im) im)
-                      ((res/Err e) (error (cat "to-im: " e)))))
-           (h (canvas-sha256-hex cv)))
-      (assert! (and (fx= (r/canvas-width cv) 200) (fx= (r/canvas-height cv) 140)) "svg dimensions")
-      (assert! (fx> (len png-bytes) 200) "non-empty PNG output")
-      (assert! (img/image-equal? orig-im dec) "SVG->PNG->png round-trip pixel-exact")
-      (assert! (f64> (canvas-area cv) 20000.0) "rendered rich SVG content")
-      h)))
+  (def test-svg-and-png-roundtrip () -> str (roundtrip/test-svg-and-png-roundtrip))
+)

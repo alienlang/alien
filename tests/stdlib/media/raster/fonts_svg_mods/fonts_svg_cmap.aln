@@ -1,0 +1,16 @@
+;;; tests/stdlib/media/raster/fonts_svg_mods/fonts_svg_cmap.aln -- Competing cmap record priority and span choice checks.
+
+(module raster.fonts_svg_mods.fonts_svg_cmap
+  (export test-cmap-choice)
+  (import media_stdlib_helpers :only (assert!))
+  (import raster.fonts_svg_mods.cmap_choice :only (cmap-choice-glyph))
+
+  ;; Distinguishes later higher priority, first-on-tie at priority 4 (non-max), and EOF 1-byte tail span.
+  (def test-cmap-choice () -> bool
+    (and
+      (assert! (fx= (cmap-choice-glyph 3 1 48 3 10 28 "cmap priority") 3) "cmap priority 5 beats earlier priority 4")
+      (assert! (fx= (cmap-choice-glyph 3 1 48 3 1 28 "cmap prio4 tie") 2) "cmap keeps first valid priority 4 on ties")
+      (assert! (fx= (cmap-choice-glyph 3 10 48 3 10 28 "cmap prio5 tie") 2) "cmap keeps first valid priority 5 on ties")
+      (assert! (fx= (cmap-choice-glyph 3 10 75 3 10 28 "cmap eof span") 3) "cmap skips record pointing at last byte of file")
+      (assert! (fx= (cmap-choice-glyph 3 10 48 3 10 32 "cmap span") 3) "cmap skips priority 5 extending past the table")))
+)

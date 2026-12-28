@@ -1589,6 +1589,16 @@
       "tests/media/tile_suite/roi_png.aln"
       "tests/media/wasm_parity/probes_mods/media_core.aln"
       "tests/media/wasm_parity/probes_mods/media_pipe.aln"
+      "tests/stdlib/media/audio/flac_frames_mods/adversarial_extremes.aln"
+      "tests/stdlib/media/audio/flac_frames_mods/deep_frames.aln"
+      "tests/stdlib/media/audio/flac_frames_mods/fixed_orders.aln"
+      "tests/stdlib/media/audio/flac_frames_mods/large_short_tail.aln"
+      "tests/stdlib/media/audio/flac_frames_mods/uniform_blocksizes.aln"
+      "tests/stdlib/media/audio/wav_checks_mods/checksums.aln"
+      "tests/stdlib/media/audio/wav_checks_mods/wav_formats.aln"
+      "tests/stdlib/media/raster/fonts_svg_mods/fonts_svg_cmap.aln"
+      "tests/stdlib/media/raster/fonts_svg_mods/fonts_svg_roundtrip.aln"
+      "tests/stdlib/media/raster/fonts_svg_mods/fonts_svg_synthetic.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
