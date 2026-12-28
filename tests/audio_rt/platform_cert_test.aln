@@ -26,6 +26,7 @@
 (import bridges.a64_smoke_abi :as abi)
 (import bridges.a64_smoke_layout :as layout)
 (import audio_rt_host_helpers :only (find-qemu find-tool repo-root))
+(import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
 (import audio_rt_test_helpers :only (hex32))
 (import sh :as sh)
 (import str :as s)
@@ -42,61 +43,6 @@
 (import audio_rt.a64_dec :as dec)
 (import audio_rt.a64_obj_dec :as od)
 (import audio_rt.obj_common :as oc)
-
-;; A pooled subprocess job and its outcome, as handed to sh/run-parallel.
-(type EnvPairs (list (pair str (? str))))
-(type SubJob (tuple str (list str) (? EnvPairs) (? str) (? i64)))
-(type SubRes (tuple str i64 str str i64))
-
-;; The decimal value of s from i, or -1 when s is empty, longer than 9 digits, or holds a non-digit.
-(def- decimal-value ((s str) (i i64) (acc i64)) -> i64
-  (cond ((or (fx= (len s) 0) (fx> (len s) 9)) -1)
-        ((fx>= i (len s)) acc)
-        ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57))
-         (decimal-value s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))))
-        (t -1)))
-
-;; Env `name` parsed as an integer in 1..16; 0 means unset, empty, out of range, or not one to two ASCII digits.
-(def- env-int ((name str)) -> i64 (!fs-ro !exec)
-  (let ((v (sh/getenv name)))
-    (cond
-      ((not (stringp v)) 0)
-      ((fx< (len v) 1) 0)
-      ((fx> (len v) 2) 0)
-      ((not (and (fx>= (byte v 0) 48) (fx<= (byte v 0) 57))) 0)
-      ((and (fx> (len v) 1) (not (and (fx>= (byte v 1) 48) (fx<= (byte v 1) 57)))) 0)
-      (t
-       (let ((n (decimal-value v 0 0)))
-         (cond
-           ((fx< n 1) 0)
-           ((fx> n 16) 16)
-           (t n)))))))
-
-;; Parallel width of this suite's subprocess pools: AUDIO_RT_SUB_JOBS in 1..16, else 2 when the package runner
-;; already runs this suite beside others (ALIEN_AUDIO_RT_JOBS above 1, so several pooled suites on a 16 GiB runner
-;; never oversubscribe RAM), else min(4, nproc). OMP_NUM_THREADS never widens the pool, since every job is already
-;; a process and the width must not multiply.
-(def- sub-jobs () -> i64 (!fs-ro !exec)
-  (let ((n (env-int "AUDIO_RT_SUB_JOBS")))
-    (if (fx> n 0)
-      n
-      (let ((c (sh/nproc)))
-        (cond
-          ((fx> (env-int "ALIEN_AUDIO_RT_JOBS") 1) (if (fx< c 2) c 2))
-          ((fx< c 1) 1)
-          ((fx> c 4) 4)
-          (t c))))))
-
-;; Run every spec in one bounded pool and return the results in submission order, or nil when the pool did not
-;; return exactly one result per spec. A job list that is empty returns the empty result at once and never starts
-;; the pool, so absent audit tools are a success path, not a pool failure. The pool timeout stays nil, as every
-;; serial check had no budget beyond the one inside its own argv, so a slow job fails its own check instead of a
-;; budget nobody chose. A failed pool never decides pass or fail by itself; the caller reports the first real
-;; failure, or this pool failure when there is none.
-(def- pool-run ((specs (list SubJob))) -> (? (list SubRes)) (!io !fs-ro !exec !actors !try)
-  (if (null specs) nil
-    (let (((rs (list SubRes)) (sh/run-parallel (sub-jobs) specs)))
-      (if (fx= (len rs) (len specs)) rs nil))))
 
 ;; Deterministic rational signal matching the benchmark and the platform smoke plan.
 (def- make-sig ((mul i64) (add i64) (i i64) (acc (list f64))) -> (list f64)
@@ -267,7 +213,7 @@
 ;; Compile each of `srcs` to `<dir>/<module>_<tag>.o` in one pool and return the number of failures.
 (def- emit-leaves ((root str) (dir str) (tgt str) (options (list str)) (tag str) (srcs (list str))) -> i64 (!io !exec !actors !try)
   (if (null srcs) 0
-    (let ((rs (pool-run (leaf-specs root dir tgt options tag srcs))))
+    (let ((rs (pool-results (leaf-specs root dir tgt options tag srcs))))
       (if (null rs)
         (progn (print-err "[FAIL] leaf build pool failed") 1)
         (leaf-failures tgt srcs rs 0)))))
@@ -1252,7 +1198,7 @@
     (let* ((lanes (lane-list tmp rows)))
       (if (not (write-lane-srcs root lanes))
         (progn (print-err "[FAIL] missing or ambiguous platform-kind in the audio smoke driver") 1)
-        (let ((rs (pool-run (lane-specs root lanes))))
+        (let ((rs (pool-results (lane-specs root lanes))))
           (rm-lane-srcs lanes)
           (if (null rs)
             (progn (print-err "[FAIL] lane driver build pool failed") 1)

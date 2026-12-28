@@ -18,7 +18,7 @@
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
-(import common_util :only (imax imin))
+(import audio_rt_pool_helpers :only (Job Done pool-by-label result-of all-passed))
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.emit_c11 :as c11)
 
@@ -40,46 +40,8 @@
   (if (fx= (at r 0) 0) (at r 1)
     (progn (fail (cat what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))) nil)))
 
-;; One command with its label, and the exit code, stdout and stderr of every finished command by label.
-(type Job (pair str (list str)))
-(type Done (map str (tuple i64 str str)))
-
-;; How many commands run at once: AUDIO_RT_SUB_JOBS in 1..16, else at most 2 when the package runner already runs other
-;; suites beside this one (ALIEN_AUDIO_RT_JOBS above 1), else at most 4. This is c11_oracle_test.aln's policy.
-(def- pool-width () -> i64 (!fs-ro !exec)
-  (let ((fixed (env-width "AUDIO_RT_SUB_JOBS")))
-    (if (fx> fixed 0) fixed
-      (imax 1 (imin (sh/nproc) (if (fx> (env-width "ALIEN_AUDIO_RT_JOBS") 1) 2 4))))))
-
-;; Environment variable `name` as a pool width in 1..16, or 0 when it isn't one.
-(def- env-width ((name str)) -> i64 !exec
-  (let ((n (or (s/parse-uint (or (sh/getenv name) "")) 0)))
-    (if (and (fixnump n) (fx> n 0) (fx<= n 16)) n 0)))
-
-;; Run independent commands in one bounded pool. Put the longest first.
-(def- pool ((width i64) (jobs (list Job))) -> Done (!io !fs-ro !exec !actors !try)
-  (by-label (sh/run-parallel width (job-specs jobs)) (map)))
-
-;; The pool's form of each command: no extra environment, directory or time limit.
-(def- job-specs ((jobs (list Job))) -> (list (tuple str (list str) (? (list (pair str (? str)))) (? str) (? i64)))
-  (if (null jobs) nil (cons (vec (car (car jobs)) (cdr (car jobs)) nil nil nil) (job-specs (cdr jobs)))))
-
-;; Index pool results by label.
-(def- by-label ((results (list (tuple str i64 str str i64))) (acc Done)) -> Done
-  (if (null results) acc
-    (let ((r (car results))) (by-label (cdr results) (put acc (at r 0) (vec (at r 1) (at r 2) (at r 3)))))))
-
-;; The result of the command labeled `what`. One that never ran counts as failed.
-(def- result-of ((done Done) (what str)) -> (tuple i64 str str)
-  (map-get-or done what (vec 127 "" "the pool returned no result")))
-
 ;; Standard output of the pool's command `what`, or nil after reporting its failure.
 (def- output-of ((done Done) (what str)) -> (? str) !io (output what (result-of done what)))
-
-;; True when every one of `jobs` succeeded. Every failure is reported.
-(def- all-passed ((done Done) (jobs (list Job))) -> bool !io
-  (or (null jobs)
-      (let ((out (output-of done (car (car jobs))))) (and (all-passed done (cdr jobs)) (not (null out))))))
 
 ;; Link `bin` with `cmd`, run it, and return its trimmed output, or nil after reporting either failure.
 (def- link-run ((cmd (list str)) (bin str) (what str)) -> (? str) (!io !exec)
@@ -818,7 +780,7 @@
     -> bool (!io !fs !fs-ro !exec !actors !try)
   (if-some (objcopy (or (find-tool "llvm-objcopy") (find-tool "objcopy")))
     (let* ((jobs (append (alien-jobs root tmp target cxx glibc) (inline-jobs clang root tmp rows)))
-           (built (all-passed (pool (pool-width) jobs) jobs))
+           (built (all-passed (pool-by-label "native_shim_test compile" jobs nil) jobs))
            (dup (compile-aa-duplex-leaf root tmp target
                   (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln") "adsp_aaudio_duplex_leaf_s")))
       (and built (not (null dup)) (promote-inlines objcopy tmp rows)
@@ -842,14 +804,14 @@
                        (if glibc (list (libaudio-job clang root tmp)) nil)
                        (if (null cxx) nil (oboe-jobs cxx clang root tmp ksrc))
                        (if (null objdump) nil (list (swap-rack-job clang root tmp "clang_core")))))
-         (linked (pool (pool-width) jobs))
+         (linked (pool-by-label "native_shim_test link" jobs nil))
          (r-link (if (all-passed linked jobs) 0 1))
          ;; These two hold the commit latency to 1 us, so nothing of this suite runs beside them.
-         (alone (pool 1 (run-jobs tmp linked timed-bins)))
+         (alone (pool-by-label "native_shim_test timed run" (run-jobs tmp linked timed-bins) 1))
          (vg-bin (obj "shim_ubsan_trap"))
          (vg-ready (and (linked? linked "shim_ubsan_trap") (sh/exists-p vg-bin)))
-         (done (pool (pool-width)
-                 (append (if (or (null vg) (not vg-ready)) nil (list (valgrind-job vg vg-bin))) (run-jobs tmp linked others)))))
+         (done (pool-by-label "native_shim_test run"
+                 (append (if (or (null vg) (not vg-ready)) nil (list (valgrind-job vg vg-bin))) (run-jobs tmp linked others)) nil)))
     (total
       (list r-link
         (audit-shim-leaf clang tmp (obj "adsp_shim_leaf_s.o"))
@@ -866,7 +828,8 @@
               ((fx= r-link 0) (fx+ (check-oboe cxx tmp glibc) (check-swap-rack-cxx17 cxx root)))
               (t 1))
         (probe-host-sdks root tmp)
-        (if (fx= r-link 0) (check-swap-rack-zero-plt tmp objdump gcc) 1)))))
+        ;; Missing objdump still needs its own skip when the link stage already reported a failure.
+        (if (or (null objdump) (fx= r-link 0)) (check-swap-rack-zero-plt tmp objdump gcc) 1)))))
 
 ;; Entry point: emit gain_mix C11, then build and run plain+interposer, trap-UBSan, Valgrind, ASan/TSan, Oboe C++17, and SDK probes.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
