@@ -1,0 +1,676 @@
+;;; tests/ml/rt_aln/parity/test_wire_reply_v1.aln -- Legacy V1 reply lines
+;;;
+;;; The golden lines were captured from the C daemon this runtime replaces, answering the same requests on a CPU
+;;; session. They cover the line layout, the values and the errors that io.wire_reply_v1 rewrites. Other errors keep
+;;; the words of their handler, and known-gaps! pins where cpu.ops is known to differ. The last section runs the
+;;; unmodified V1 clients of lib/ml against this runtime: started with "--backend", this program is itself a small V1
+;;; daemon that serves the Pure-Alien verbs through io.wire_reply_v1, and the clients launch it just like the C daemon.
+;;;
+;;; The IO verbs are the real ones of io.register, and FILL and EW_UNARY those of cpu.ops. Other session verbs (PING,
+;;; INFO, FREE, UPLOAD_MULTI and PLAN_INFO) are small stand-ins defined below.
+;;;
+;;; Run from the repository root:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/parity/test_wire_reply_v1.aln \
+;;;     --link-exe /tmp/test_wire_reply_v1 --link-lib dl --link-lib pthread --link-lib m && /tmp/test_wire_reply_v1
+
+(import str :as s)
+(import sh :as sh)
+(import result :as res)
+(import cpu.ops :as ops)
+(import cpu.rt_iface :as rt)
+(import io.register :as io-reg)
+(import io.wire_codec :as wire)
+(import io.wire_reply_v1 :as v1)
+(import ml.runtime :as client)
+(import ml.runtime_bulk :as bulk)
+(import ml.plan_opt_rt :as plan-client)
+(import ml.safetensors :as st-client)
+
+;; ---- Checks ----
+
+;; Counts a check in the cell at tally, or fails the suite with a named message.
+(def- check! ((tally i64) (ok bool) (what str)) -> i64 !ffi
+  (if ok
+    (progn (ffi-write-i64 tally 0 (fx+ (ffi-read-i64-fx tally 0) 1)) 0)
+    (error (cat "FAIL: " what))))
+
+;; Compares two values and shows both on a mismatch.
+(def- same! ((tally i64) (what str) (got any) (want any)) -> i64 !ffi
+  (check! tally (equal got want) (cat what ": got " (format-sexp got) ", want " (format-sexp want))))
+
+;; A parsed line as (ok id op code text), or nil if it was refused.
+(def- parsed ((line str)) -> any
+  (let ((r (v1/parse-v1-reply-line line)))
+    (if (null r) nil
+      (list (v1/v1reply-ok r) (v1/v1reply-req-id r) (v1/v1reply-op-idx r) (v1/v1reply-code r) (v1/v1reply-text r)))))
+
+;; Parses a line that must be a reply.
+(def- reply ((line str)) -> v1/V1Reply
+  (let ((r (v1/parse-v1-reply-line line))) (if (null r) (error (cat "FAIL: not a reply: " (format-sexp line))) r)))
+
+;; Whether line ends in its only newline and holds no other control byte.
+(def- one-line? ((line str) (i i64)) -> bool
+  (let ((b (byte line i)))
+    (if (fx= i (fx- (len line) 1)) (fx= b 10)
+      (and (fx>= b 32) (not (fx= b 127)) (one-line? line (fx+ i 1))))))
+
+;; Decodes a percent-encoded token without the code under test.
+(def- decode ((x str) (i i64) (acc (list str))) -> str
+  (cond
+    ((fx>= i (len x)) (bytes-concat (reverse acc)))
+    ((fx= (byte x i) 37) (decode x (fx+ i 3) (cons (s/hex-to-bytes (sub x (fx+ i 1) (fx+ i 3))) acc)))
+    (t (decode x (fx+ i 1) (cons (sub x i (fx+ i 1)) acc)))))
+
+;; ---- Golden lines of the C daemon ----
+
+;; Each value must format as the captured line, and the line must parse back to its payload.
+(def- golden-ok! ((tally i64) (cases (list (tuple int any str)))) -> i64 !ffi
+  (if (null cases) 0
+    (let* ((c (car cases)) (id (at c 0)) (text (at c 2))
+           (line (cat "OK " (str id) (if (equal text "") "" (cat " " text)) "\n")))
+      (same! tally "golden OK" (v1/format-v1-ok id (at c 1)) line)
+      (same! tally "golden OK parse" (parsed line) (list t id 0 "" text))
+      (golden-ok! tally (cdr cases)))))
+
+;; The same for errors, given as (id op code message line). The line has the legacy code.
+(def- golden-err! ((tally i64) (cases (list (tuple int int str str str)))) -> i64 !ffi
+  (if (null cases) 0
+    (let* ((c (car cases)) (line (cat (at c 4) "\n")) (p (reply line)))
+      (same! tally "golden ERR" (v1/format-v1-err (at c 0) (at c 1) (at c 2) (at c 3)) line)
+      (same! tally "golden ERR parse" (list (v1/v1reply-ok p) (v1/v1reply-req-id p) (v1/v1reply-op-idx p)) (list nil (at c 0) (at c 1)))
+      (same! tally "legacy errors are fixed points"
+             (v1/format-v1-err (v1/v1reply-req-id p) (v1/v1reply-op-idx p) (v1/v1reply-code p) (v1/v1reply-text p)) line)
+      (golden-err! tally (cdr cases)))))
+
+;; Replies of the C daemon, with errors given in the words of the Pure-Alien runtime where those get rewritten.
+(def- golden! ((tally i64)) -> i64 !ffi
+  (golden-ok! tally
+    (list (vec 7 "PONG" "PONG") (vec 17 nil "") (vec 17 "" "") (vec 18446744073709551615 "PONG" "PONG")
+          (vec 3 189782063911796739 "189782063911796739")
+          (vec 6 (list 429633291693916163 429633291693916164) "429633291693916163 429633291693916164")
+          (vec 20 (cons 189782063911796743 189782063911796744) "189782063911796743 189782063911796744")
+          (vec 14 (list 0 "F32" 2 "2x1" 8 112) "0 F32 2 2x1 8 112")
+          (vec 13 "1 1 0:ev%20il%0AOK%2099%201:F32:2x1:8" "1 1 0:ev%20il%0AOK%2099%201:F32:2x1:8")
+          (vec 34 "BYE" "BYE")
+          (vec 19 "size=0 cap=16 hits=0 misses=0 inserts=0 evictions=0" "size=0 cap=16 hits=0 misses=0 inserts=0 evictions=0")))
+  (golden-err! tally
+    (list (vec 11 0 "ERR_UNKNOWN_VERB" "NO_SUCH_VERB" "ERR 11 0 ERR_PARSE unknown verb")
+          (vec 4 0 "ERR_NOT_FOUND" "invalid tensor handle: 4242" "ERR 4 0 ERR_STALE_HANDLE stale handle")
+          (vec 14 0 "ERR_NOT_FOUND" "unknown or freed plan id: 77" "ERR 14 0 ERR_INVALID_ARG unknown plan_id")
+          (vec 15 0 "ERR_NOT_FOUND" "tensor not found" "ERR 15 0 ERR_NOT_FOUND tensor not found")
+          (vec 7 1 "ERR_PARSE" "unknown batch op verb" "ERR 7 1 ERR_PARSE unknown batch op verb")
+          (vec 0 0 "ERR_PARSE" "invalid req_id" "ERR 0 0 ERR_PARSE invalid req_id")))
+  ;; From the protocol's error table: neither can be provoked on a small healthy CPU session.
+  (golden-err! tally
+    (list (vec 5 0 "ERR_POISONED" "session is poisoned" "ERR 5 0 ERR_SESSION_POISONED session is poisoned")
+          (vec 6 0 "ERR_TOO_LARGE" "bulk download exceeds cap" "ERR 6 0 ERR_TOO_LARGE bulk download exceeds cap"))))
+
+;; ---- Values and errors ----
+
+;; Formats a value and strips the header.
+(def- payload ((v any)) -> str
+  (let ((line (v1/format-v1-ok 5 v))) (if (s/starts-with line "OK 5 ") (sub line 5 (fx- (len line) 1)) line)))
+
+;; Every float must read back with the same bits, NaN aside.
+(def- floats! ((tally i64) (xs (list f64))) -> i64 !ffi
+  (if (null xs) 0
+    (let ((r (wire/parse-f64-strict (payload (car xs)))))
+      (check! tally (and (eq (car r) 'ok) (= (f64->bits (cdr r)) (f64->bits (car xs)))) (cat "float round trip " (str (car xs))))
+      (floats! tally (cdr xs)))))
+
+;; Every supported kind of value, the unsupported ones and the frame limit.
+(def- values! ((tally i64) (st rt/RtState)) -> i64 !ffi
+  (let ((slot (cdr (rt/rt-tensor-alloc! st (rt/DT-F32) (list 2) nil))))
+    (same! tally "slot" (payload slot) (str (rt/tensorslot-handle slot)))
+    (same! tally "slot in a list" (payload (list slot 7)) (cat (str (rt/tensorslot-handle slot)) " 7")))
+  (same! tally "bool" (payload t) "1")
+  (same! tally "missing item" (payload (list 4 nil 6)) "4 0 6")
+  (same! tally "status, count and tokens" (payload (cons 1 (cons 3 (list 7 8 9)))) "1 3 7 8 9")
+  (same! tally "nested list" (payload (list (list 1 2) (cons 3 4) 5)) "1 2 3 4 5")
+  (same! tally "names" (payload (list "a.b/c-d_1" "two words" "" "100%")) "a.b/c-d_1 two%20words % 100%25")
+  (same! tally "map" (payload (map "b" 2.5 "a" "x y" "c" nil "d" (list 1 "p,q") "e=" t)) "a=x%20y b=2.5 c=0 d=[1,p%2Cq] e%3D=1")
+  (same! tally "integer range" (payload (list -9223372036854775808 18446744073709551615)) "-9223372036854775808 18446744073709551615")
+  (same! tally "decimal floats" (payload (list 1.0 -0.5 0.1)) "1.0 -0.5 0.1")
+  (floats! tally (list 0.0 -0.0 1.0 0.1 -1.5 5.0e-324 2.2250738585072014e-308 1.7976931348623157e308 1.0e-7
+                       (bits->f64 9218868437227405312) (bits->f64 18442240474082181120)))
+  (same! tally "nan" (payload (bits->f64 9221120237041090560)) "nan")
+  ;; No form: never a success.
+  (same! tally "vector" (v1/format-v1-ok 5 (vec 1 2)) "ERR 5 0 ERR_INTERNAL verb result has no V1 reply form\n")
+  (same! tally "vector in a list" (v1/format-v1-ok 5 (list 1 (vec 1 2))) "ERR 5 0 ERR_INTERNAL verb result has no V1 reply form\n")
+  (same! tally "map in a map" (v1/format-v1-ok 5 (map "a" (map))) "ERR 5 0 ERR_INTERNAL verb result has no V1 reply form\n")
+  ;; The 8 MiB frame, both sides of the limit. One item needs no separator, so it may be as long as a text.
+  (let ((big (s/repeat "x" 8388576)) (large "ERR 5 0 ERR_TOO_LARGE reply exceeds the 8 MiB frame limit\n"))
+    (check! tally (fx= (len (v1/format-v1-ok 5 big)) 8388582) "largest text")
+    (same! tally "text over the limit" (v1/format-v1-ok 5 (cat big "x")) large)
+    (check! tally (equal (v1/format-v1-ok 5 (list big)) (cat "OK 5 " big "\n")) "largest list of one item")
+    (same! tally "list of one item over the limit" (v1/format-v1-ok 5 (list (cat big "x"))) large)
+    (check! tally (equal (v1/format-v1-ok 5 (list (sub big 2 8388576) 7)) (cat "OK 5 " (sub big 2 8388576) " 7\n")) "largest list of two items")
+    (same! tally "list of two items over the limit" (v1/format-v1-ok 5 (list (sub big 1 8388576) 7)) large)
+    (check! tally (fx= (len (v1/format-v1-ok 5 (map "k" (sub big 2 8388576)))) 8388582) "largest field")
+    (same! tally "field over the limit" (v1/format-v1-ok 5 (map "k" (sub big 1 8388576))) large)))
+
+;; The most memory this process ever used, in KiB, or -1 where /proc doesn't tell.
+(def- peak-kib () -> i64 (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file "/proc/self/status")))) (text (if (eq (at r 0) 'ok) (at r 1) ""))
+         (i (s/index-of text "VmHWM:")))
+    (if (fx< i 0) -1 (int (car (s/split-ws (sub text (fx+ i 6) (len text))))))))
+
+;; Names that grow threefold when encoded. Building the encoded form of 8,000,000 spaces before checking its size
+;; took over 2 GiB. The largest name that fits needs about three copies of its 8 MiB.
+(def- expansion! ((tally i64)) -> i64 (!ffi !io !fs-ro !try)
+  (let* ((large "ERR 5 0 ERR_TOO_LARGE reply exceeds the 8 MiB frame limit\n") (huge (s/repeat " " 8000000))
+         (over (sub huge 0 2796193)) (fits (sub huge 0 2796192)) (small (sub huge 0 2000000)) (before (peak-kib)))
+    (same! tally "8,000,000 spaces" (v1/format-v1-ok 5 (list huge)) large)
+    (same! tally "8,000,000 spaces in a field" (v1/format-v1-ok 5 (map "k" (list huge))) large)
+    (same! tally "8,000,000 spaces in a key" (v1/format-v1-ok 5 (map huge 1)) large)
+    (same! tally "one space too many" (v1/format-v1-ok 5 (list over)) large)
+    (same! tally "two names over the limit together" (v1/format-v1-ok 5 (list small small)) large)
+    (check! tally (equal (v1/format-v1-ok 5 (list small)) (cat "OK 5 " (s/repeat "%20" 2000000) "\n")) "2,000,000 spaces fit")
+    (check! tally (equal (v1/format-v1-ok 5 (list fits)) (cat "OK 5 " (s/repeat "%20" 2796192) "\n")) "largest encoded name")
+    (if (fx< before 0)
+      (progn (print "[SKIP] peak memory of large names: /proc/self/status not found") 0)
+      (let ((grown (fx- (peak-kib) before)))
+        (check! tally (fx< grown 131072) (cat "large names raised peak memory by " (str grown) " KiB"))))))
+
+;; Each value must have no V1 form, on its own and inside a list.
+(def- formless! ((tally i64) (what str) (vals (list any))) -> i64 !ffi
+  (if (null vals) 0
+    (let ((bad "ERR 5 0 ERR_INTERNAL verb result has no V1 reply form\n"))
+      (same! tally what (v1/format-v1-ok 5 (car vals)) bad)
+      (same! tally (cat what " in a list") (v1/format-v1-ok 5 (list 1 (car vals))) bad)
+      (formless! tally what (cdr vals)))))
+
+;; Vectors that carry the tag of a runtime struct but not its fields. None may reach a field accessor.
+(def- forged-structs! ((tally i64) (st rt/RtState)) -> i64 !ffi
+  (let* ((slot (cdr (rt/rt-tensor-alloc! st (rt/DT-F32) (list 2) nil))) (h (rt/tensorslot-handle slot)) (ts (at slot 0))
+         (meta (string-to-symbol "__struct_io.gguf/ggufmeta")) (arr (string-to-symbol "__struct_io.gguf/ggufarray"))
+         (ten (string-to-symbol "__struct_io.gguf/gguftensor")) (err (at (cdr (rt/err-val "ERR_IO" "disk")) 0))
+         (malformed "ERR 5 0 ERR_INTERNAL malformed verb result\n"))
+    ;; The same tags with the right fields are accepted, so the refusals below are about the fields.
+    (same! tally "whole slot" (payload (vec ts h 0 2 8 (list 2) nil 0 0 nil nil)) (str h))
+    (same! tally "slot with the largest handle" (payload (vec ts 1152921504606846975 0 2 8 (list 2) nil 0 0 nil nil)) "1152921504606846975")
+    (same! tally "whole GGUF values" (payload (map "a" (vec meta 9 (vec arr 5 (list 1 2))))) "a=9:5[1,2]")
+    (same! tally "whole GGUF tensor" (payload (vec ten "x y" (list 2 3) 0 32 24)) "name=x%20y type=0 offset=32 nbytes=24 dims=2x3")
+    (same! tally "whole error" (v1/format-v1-reply 5 "GEMM" nil (cons 'err (vec err "ERR_IO" "disk"))) "ERR 5 0 ERR_IO disk\n")
+    (formless! tally "forged slot"
+      (list (vec ts) (vec ts h) (vec ts h 0 2 8 (list 2) nil 0 0 nil) (vec ts h 0 2 8 (list 2) nil 0 0 nil nil nil)
+            (vec ts "1 2" 0 2 8 (list 2) nil 0 0 nil nil) (vec ts -1 0 2 8 (list 2) nil 0 0 nil nil)
+            (vec ts 1152921504606846976 0 2 8 (list 2) nil 0 0 nil nil)))
+    (formless! tally "forged GGUF value" (list (vec meta) (vec meta 4) (vec meta 4 7 7) (vec meta "4 x=1" 7) (vec arr) (vec arr 5) (vec arr "5" (list 1))))
+    (formless! tally "forged GGUF tensor"
+      (list (vec ten) (vec ten "x" (list 2) 0 0) (vec ten 1 (list 2) 0 0 8) (vec ten "x" 2 0 0 8) (vec ten "x" (list "2 a=1") 0 0 8)
+            (vec ten "x" (list 2) 0 0 "8 a=1")))
+    (same! tally "error without a message" (v1/format-v1-reply 5 "GEMM" nil (cons 'err (vec err "ERR_IO"))) malformed)
+    (same! tally "error with an extra field" (v1/format-v1-reply 5 "GEMM" nil (cons 'err (vec err "ERR_IO" "disk" 1))) malformed)
+    (same! tally "error with a number for its message" (v1/format-v1-reply 5 "GEMM" nil (cons 'err (vec err "ERR_IO" 7))) malformed)))
+
+;; Each byte must be encoded as the clients of lib/ml encode it in requests.
+(def- encoding! ((tally i64) (b i64)) -> i64 !ffi
+  (if (fx= b 256) 0
+    (let ((x (cat "a" (bytes-byte b) "z")))
+      (same! tally "encoded name" (v1/sanitize-v1-token x) (st-client/st-pct-encode x))
+      (encoding! tally (fx+ b 1)))))
+
+;; Counters of a compiled plan with two steps, in the shape a plan verb reports them.
+(def- plan-info ((id i64)) -> (map str any)
+  (map "id" id "state" "compiled" "steps" 2 "execs" 1 "arena_bytes" 4096 "outputs" (list 0 1)))
+
+;; The PLAN_INFO reply of the C daemon for a plan of one op, captured on a CPU session.
+(def- C-PLAN-INFO () -> str
+  (cat "OK 4 ops=1 cgraph=0 replays=0 captures=0 arena_bytes=0 arena_runs=0 arena_builds=0 arena_last_host_allocs=0 "
+       "cg_bind=0 cg_binds=0 cg_unbinds=0 cg_in_copies=0 cg_in_skipped=0 cg_copy_batches=0 cg_bind_captures=0 colred=0 "
+       "cg_patch=0 cg_patch_live=0 cg_patch_in=0 cg_patch_out=0 cg_patch_opaque=0 cg_patch_hits=0 cg_patch_fallbacks=0 "
+       "cg_d2d_bytes_saved=0 cg_patch_sets=0 cg_patch_released=0 cg_arena=0 cg_arena_bytes=0 cg_arena_raw_bytes=0 "
+       "cg_arena_slots=0 cg_scratch=0 cg_arena_fallbacks=0\n"))
+
+;; PLAN_INFO with one field replaced must fail with this code instead of passing the value on.
+(def- bad-plan! ((tally i64) (code str) (cases (list (pair any any)))) -> i64 !ffi
+  (if (null cases) 0
+    (let ((p (reply (v1/format-v1-reply 9 "PLAN_INFO" nil (rt/ok-val (put (plan-info 5) (car (car cases)) (cdr (car cases))))))))
+      (same! tally "bad PLAN_INFO field" (list (v1/v1reply-ok p) (v1/v1reply-code p)) (list nil code))
+      (bad-plan! tally code (cdr cases)))))
+
+;; The daemon's counters in its order, then the fields of this runtime, each one exactly once.
+(def- plans! ((tally i64)) -> i64 !ffi
+  (same! tally "PLAN_INFO of the C daemon" (v1/format-v1-reply 4 "PLAN_INFO" nil (rt/ok-val (map "ops" 1))) (C-PLAN-INFO))
+  (let* ((line (v1/format-v1-reply 9 "PLAN_INFO" nil (rt/ok-val (plan-info 5)))) (text (v1/v1reply-text (reply line))))
+    (check! tally (s/starts-with line "OK 9 ops=2 cgraph=0 replays=0 captures=0 arena_bytes=4096 arena_runs=0 ") "PLAN_INFO starts with the counters")
+    (check! tally (s/ends-with line " cg_arena_fallbacks=0 execs=1 id=5 outputs=[0,1] state=compiled steps=2\n") "PLAN_INFO ends with the plan's own fields")
+    (same! tally "PLAN_INFO fields" (length (s/split-ws text)) 37)
+    (same! tally "PLAN_INFO arena_bytes" (plan-client/plan-info-int text "arena_bytes") 4096))
+  (bad-plan! tally "ERR_INTERNAL"
+    (list (cons "steps" "2 cgraph=1") (cons "steps" "2") (cons "steps" "2\n") (cons "steps" -1) (cons "steps" 1.5) (cons "steps" nil)
+          (cons "steps" 18446744073709551616) (cons "steps" (vec 2)) (cons "steps" (list 2)) (cons "steps" (s/repeat "2" 9000000))
+          (cons "arena_bytes" (vec 1 2)) (cons "arena_bytes" "0 cgraph=1") (cons "arena_bytes" 18446744073709551616) (cons "cgraph" t)
+          (cons "id" (vec 5)) (cons "id" -5) (cons "state" "a cgraph=1") (cons "state" "a=1") (cons "state" "") (cons "state" "a\tb")
+          (cons "outputs" (vec 0 1)) (cons "outputs" (list 0 (vec 1))) (cons "outputs" (list 0 "1 cgraph=1")) (cons "outputs" (list (list 0)))
+          (cons "x cgraph=1" 0) (cons "x=1" 0) (cons 'ops 3) (cons "" 0)))
+  (bad-plan! tally "ERR_TOO_LARGE" (list (cons "state" (s/repeat "x" 9000000)) (cons (s/repeat "k" 9000000) 1)))
+  (let ((bad "ERR 9 0 ERR_INTERNAL verb result has no V1 reply form\n"))
+    (same! tally "PLAN_INFO without its steps" (v1/format-v1-reply 9 "PLAN_INFO" nil (rt/ok-val (map "id" 1))) bad)
+    (same! tally "PLAN_INFO as a vector" (v1/format-v1-reply 9 "PLAN_INFO" nil (rt/ok-val (vec 1))) bad)
+    (same! tally "PLAN_INFO as a list" (v1/format-v1-reply 9 "PLAN_INFO" nil (rt/ok-val (list 1))) bad)
+    (same! tally "PLAN_INFO as nil" (v1/format-v1-reply 9 "PLAN_INFO" nil (rt/ok-val nil)) bad)
+    ;; Text would skip the field checks, so even the exact text of the C daemon is refused.
+    (same! tally "PLAN_INFO as empty text" (v1/format-v1-reply 9 "PLAN_INFO" nil (rt/ok-val "")) bad)
+    (same! tally "PLAN_INFO as text with a field twice" (v1/format-v1-reply 9 "PLAN_INFO" nil (rt/ok-val "cgraph=0 cgraph=1")) bad)
+    (same! tally "PLAN_INFO as the text of the C daemon"
+           (v1/format-v1-reply 9 "PLAN_INFO" nil (rt/ok-val (sub (C-PLAN-INFO) 5 (fx- (len (C-PLAN-INFO)) 1)))) bad)))
+
+;; An error line must parse back to this op index with its code and message intact.
+(def- op-index! ((tally i64) (cases (list (pair int int)))) -> i64 !ffi
+  (if (null cases) 0
+    (progn
+      (same! tally "op index" (parsed (v1/format-v1-err 3 (car (car cases)) "ERR_IO" "disk full")) (list nil 3 (cdr (car cases)) "ERR_IO" "disk full"))
+      (op-index! tally (cdr cases)))))
+
+;; Code mapping, malformed errors, truncation and the replies that depend on verb or session state.
+(def- errors! ((tally i64)) -> i64 !ffi
+  (same! tally "unknown verb hides the name" (v1/map-legacy-err-code "ERR_UNKNOWN_VERB" "X\nOK 1") (cons "ERR_PARSE" "unknown verb"))
+  (same! tally "other missing objects keep their code" (v1/map-legacy-err-code "ERR_NOT_FOUND" "unknown GGUF tensor name")
+         (cons "ERR_NOT_FOUND" "unknown GGUF tensor name"))
+  (same! tally "stale handles by another verb" (v1/map-legacy-err-code "ERR_STALE_HANDLE" "stale DYN_EMB handle")
+         (cons "ERR_STALE_HANDLE" "stale DYN_EMB handle"))
+  (same! tally "the text alone decides nothing" (v1/map-legacy-err-code "ERR_IO" "invalid tensor handle: 1") (cons "ERR_IO" "invalid tensor handle: 1"))
+  (same! tally "the poison gate hides the verb" (v1/map-legacy-err-code "ERR_SESSION_POISONED" "session poisoned: X")
+         (cons "ERR_SESSION_POISONED" "session is poisoned"))
+  (same! tally "other poison messages stay" (v1/map-legacy-err-code "ERR_SESSION_POISONED" "join failed") (cons "ERR_SESSION_POISONED" "join failed"))
+  (same! tally "empty message" (v1/format-v1-err 1 -1 "ERR_IO" "") "ERR 1 -1 ERR_IO error\n")
+  (same! tally "empty code" (v1/format-v1-err 1 0 "" "m") "ERR 1 0 ERR_INTERNAL m\n")
+  (same! tally "code with a space" (v1/format-v1-err 1 0 "ERR X" "m") "ERR 1 0 ERR_INTERNAL m\n")
+  (same! tally "id out of range" (v1/format-v1-err -1 0 "ERR_IO" "m") "ERR 0 0 ERR_IO m\n")
+  (same! tally "id over u64" (v1/format-v1-ok 18446744073709551616 1) "OK 0 1\n")
+  (op-index! tally
+    (list (cons 9223372036854775807 9223372036854775807) (cons 9223372036854775808 9223372036854775807)
+          (cons 340282366920938463463374607431768211456 9223372036854775807) (cons -1 -1)
+          (cons -9223372036854775808 -9223372036854775808) (cons -9223372036854775809 -9223372036854775808)
+          (cons -340282366920938463463374607431768211456 -9223372036854775808)))
+  ;; The C daemon keeps codes in 64 bytes, including the final NUL.
+  (let ((longest (s/repeat "E" 63)))
+    (same! tally "code of 63 bytes" (parsed (v1/format-v1-err 1 0 longest "m")) (list nil 1 0 longest "m"))
+    (same! tally "code of 64 bytes" (v1/format-v1-err 1 0 (cat longest "E") "m") "ERR 1 0 ERR_INTERNAL m\n")
+    (same! tally "parsed code of 64 bytes" (parsed (cat "ERR 1 0 " longest "E m\n")) nil))
+  ;; The C daemon formats errors into 1024 bytes and keeps the newline when it cuts.
+  (let ((long (v1/format-v1-err 1 0 "ERR_IO" (s/repeat "m" 5000))))
+    (check! tally (and (fx= (len long) 1023) (one-line? long 0)) "long message is cut to 1023 bytes"))
+  ;; Whole results. The verb and the session state matter for a few of them.
+  (let ((ok0 (rt/ok-val 0)) (gone (rt/err-val "ERR_NOT_FOUND" "invalid tensor handle: 9")))
+    (same! tally "FREE has no payload" (v1/format-v1-reply 8 "FREE" nil ok0) "OK 8\n")
+    (same! tally "PLAN_FREE has no payload" (v1/format-v1-reply 8 "PLAN_FREE" nil ok0) "OK 8\n")
+    (same! tally "DYN_EMB_FREE has no payload" (v1/format-v1-reply 8 "DYN_EMB_FREE" nil ok0) "OK 8\n")
+    (same! tally "a zero elsewhere is a value" (v1/format-v1-reply 8 "EPOCH_POP" nil ok0) "OK 8 0\n")
+    (same! tally "stale handle" (v1/format-v1-reply 8 "GEMM" nil gone) "ERR 8 0 ERR_STALE_HANDLE stale handle\n")
+    (same! tally "poisoned success" (v1/format-v1-reply 8 "GEMM" t (rt/ok-val 3)) "ERR 8 0 ERR_SESSION_POISONED session is poisoned\n")
+    (same! tally "poisoned failure" (v1/format-v1-reply 8 "GEMM" t (rt/err-val "ERR_IO" "disk")) "ERR 8 0 ERR_SESSION_POISONED disk\n")
+    (same! tally "shutdown" (v1/format-v1-reply 30 "SHUTDOWN" nil (rt/ok-val "")) "OK 30 BYE\n")
+    (same! tally "shutdown of a verb that returns 0" (v1/format-v1-reply 30 "SHUTDOWN" nil ok0) "OK 30 BYE\n")
+    (same! tally "poisoned shutdown" (v1/format-v1-reply 8 "SHUTDOWN" t (rt/ok-val "")) "OK 8 BYE\n")
+    (same! tally "failed shutdown" (v1/format-v1-reply 8 "SHUTDOWN" nil (rt/err-val "ERR_IO" "busy")) "ERR 8 0 ERR_IO busy\n")
+    (same! tally "decoded text" (v1/format-v1-reply 8 "TOK_DECODE" nil (rt/ok-val "two words")) "OK 8 two words\n")
+    (same! tally "decoded text that ? would corrupt" (v1/format-v1-reply 8 "TOK_DECODE" nil (rt/ok-val "two\nlines"))
+           "ERR 8 0 ERR_UNSUPPORTED binary result can't be sent in a V1 text reply\n")
+    (same! tally "malformed tag" (v1/format-v1-reply 8 "GEMM" nil (cons 'maybe 1)) "ERR 8 0 ERR_INTERNAL malformed verb result\n")
+    (same! tally "malformed error" (v1/format-v1-reply 8 "GEMM" nil (cons 'err "text")) "ERR 8 0 ERR_INTERNAL malformed verb result\n")))
+
+;; ---- Frame injection ----
+
+;; Text that would be a second reply if the byte before it could end the line.
+(def- forged ((b i64)) -> str (cat "a" (bytes-byte b) "OK 99 31337" (bytes-byte b) "ERR 99 0 ERR_X y"))
+
+;; Tries one byte value in every place that text from a file or a client can reach.
+(def- inject! ((tally i64) (b i64)) -> i64 !ffi
+  (if (fx= b 256) 0
+    (let* ((x (forged b)) (what (cat " with byte " (str b))) (ctl (or (fx< b 32) (fx= b 127)))
+           (masked (if ctl (forged 63) x))
+           (msg (v1/format-v1-reply 7 "GEMM" nil (rt/err-val "ERR_IO" x)))
+           (code (v1/format-v1-reply 7 "GEMM" nil (rt/err-val x "m")))
+           (verb (v1/format-v1-reply 7 x nil (rt/err-val "ERR_UNKNOWN_VERB" x)))
+           (text (v1/format-v1-reply 7 "ST_INFO" nil (rt/ok-val x)))
+           (names (v1/format-v1-reply 7 "GGUF_LIST" nil (rt/ok-val (list x "next"))))
+           (fields (v1/format-v1-reply 7 "STATS" nil (rt/ok-val (map x x))))
+           (toks (s/split-ws (sub names 5 (len names))))
+           (kv (s/split-char (sub fields 5 (fx- (len fields) 1)) "=")))
+      (same! tally (cat "message" what) (parsed msg) (list nil 7 0 "ERR_IO" masked))
+      (same! tally (cat "code" what) (parsed code) (list nil 7 0 "ERR_INTERNAL" "m"))
+      (same! tally (cat "verb" what) (parsed verb) (list nil 7 0 "ERR_PARSE" "unknown verb"))
+      (same! tally (cat "text" what) (parsed text) (list t 7 0 "" masked))
+      (same! tally (cat "names" what) (list (len toks) (decode (car toks) 0 nil) (car (cdr toks))) (list 2 x "next"))
+      (same! tally (cat "fields" what) (list (len kv) (decode (car kv) 0 nil) (decode (car (cdr kv)) 0 nil)) (list 2 x x))
+      (check! tally (and (one-line? msg 0) (one-line? code 0) (one-line? verb 0) (one-line? text 0) (one-line? names 0) (one-line? fields 0))
+              (cat "one line" what))
+      ;; The parser refuses what the formatters never write, so two lines can't pass as one reply.
+      (check! tally (eq ctl (null (parsed (cat "OK 7 a" (bytes-byte b) "OK 99 1\n")))) (cat "parser" what))
+      (check! tally (or (fx= b 10) (eq ctl (null (parsed (cat "ERR 7 0 ERR_IO a" (bytes-byte b)))))) (cat "parser at the end" what))
+      (inject! tally (fx+ b 1)))))
+
+;; Lines that aren't replies.
+(def- refuse! ((tally i64) (lines (list str))) -> i64 !ffi
+  (if (null lines) 0
+    (progn (check! tally (null (parsed (car lines))) (cat "accepted " (format-sexp (car lines)))) (refuse! tally (cdr lines)))))
+
+;; What the parser refuses, and the edges of what it accepts.
+(def- parser! ((tally i64)) -> i64 !ffi
+  (refuse! tally
+    (list "" "\n" "OK" "OK\n" "OK \n" "OK 5 \n" "OK 5\n\n" "OK 5\r\n" "OK  5" "OK +5" "OK 05" "OK -5" "OK 0x5" "OK 5x" "OK 18446744073709551616"
+          "ok 5" " OK 5" "OKAY 5" "ERR" "ERR 5" "ERR 5 0" "ERR 5 0 ERR_X" "ERR 5 0 ERR_X " "ERR 5 0  m" "ERR 5 +0 ERR_X m" "ERR 5 x ERR_X m"
+          "ERR -5 0 ERR_X m" "ERR 5 0 ERR-X m" "ERR ERR_X m" "READY a b cpu"))
+  (same! tally "no newline" (parsed "OK 5 a b") (list t 5 0 "" "a b"))
+  (same! tally "spaces belong to the payload" (parsed "OK 5  a ") (list t 5 0 "" " a "))
+  (same! tally "batch op" (parsed "ERR 5 -1 BAD_ARGS a b\n") (list nil 5 -1 "BAD_ARGS" "a b")))
+
+;; ---- Results of real verbs ----
+
+;; A runtime with every IO verb and the session verbs these tests need.
+(struct Env (st rt/RtState) (reg rt/VerbRegistry))
+
+;; Sets or clears the poisoned flag of the state header.
+(def- poison! ((st rt/RtState) (on bool)) -> i64 !ffi
+  (ffi-write-i64 (rt/rtstate-raw st) 32 (if on 4 0)) 0)
+
+;; FREE handle.
+(def- free! ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (let ((h (rt/arg-i64 args 0 "handle"))) (if (eq (car h) 'ok) (rt/rt-tensor-free! st (cdr h)) h)))
+
+;; Stands in for the bulk upload, whose reply is a list of handles. One is given as a number and one as a slot.
+(def- upload! ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (rt/ok-val (list (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc! st 0 (list 2) nil)))
+                   (cdr (rt/rt-tensor-alloc! st 0 (list 2) nil)))))
+
+;; Stands in for the plan verb. Plan 77 never exists.
+(def- plan-info! ((st rt/RtState) (args (list str))) -> (pair sym any)
+  (let ((id (rt/arg-i64 args 0 "plan_id")))
+    (cond
+      ((eq (car id) 'err) id)
+      ((fx= (cdr id) 77) (rt/err-val "ERR_NOT_FOUND" "unknown or freed plan id: 77"))
+      (t (rt/ok-val (plan-info (cdr id)))))))
+
+;; Adds verbs that the daemon keeps outside the IO modules, and some that only this test needs.
+(def- session-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+  (let* ((text (lambda ((reg rt/VerbRegistry) (verb str) (reply str)) -> rt/VerbRegistry
+                 (rt/verb-register! reg verb (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (rt/ok-val reply)))))
+         (r1 (text (text (text (text reg "PING" "PONG") "SYNC" "") "SHUTDOWN" "") "INFO" "backend=cpu cpu_fused=1 cublas=0"))
+         (r2 (rt/verb-register! (ops/register-ops-verbs! r1) "FREE" free!))
+         (r3 (rt/verb-register! (rt/verb-register! r2 "UPLOAD_MULTI" upload!) "PLAN_INFO" plan-info!))
+         (r4 (rt/verb-register! r3 "TEST_POISON"
+               (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (poison! st t) (rt/ok-val "")))))
+    (rt/verb-register! r4 "TEST_FORGE"
+      (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (rt/err-val "ERR_IO" (cat "x\nOK " (car args) " 31337\n"))))))
+
+;; A fresh runtime with all verbs registered.
+(def- start-env! () -> Env (!ffi !dyn !try)
+  (make-env (rt/rt-state-new 1) (session-verbs! (io-reg/register-io-verbs! (rt/verb-registry-new)))))
+
+;; Closes files before destroying the state that owns them. The dispatcher refuses the safetensors teardown of a
+;; poisoned session, so the flag is cleared first.
+(def- stop-env! ((e Env)) -> i64 (!ffi !dyn)
+  (poison! (env-st e) nil)
+  (let ((r (io-reg/io-teardown-all! (env-st e))))
+    (rt/rt-state-destroy! (env-st e))
+    (if (eq (car r) 'ok) 0 (error (cat "FAIL: teardown: " (rt/rterr-msg (cdr r)))))))
+
+;; Runs a verb with raw arguments and returns its reply line.
+(def- send! ((e Env) (id int) (verb str) (args (list str))) -> str (!ffi !dyn)
+  (let ((r (rt/verb-dispatch (env-reg e) (env-st e) verb args)))
+    (v1/format-v1-reply id verb (rt/rt-poisoned? (env-st e)) r)))
+
+;; The payload of a verb that must succeed.
+(def- ok! ((e Env) (verb str) (args (list str))) -> str (!ffi !dyn)
+  (let ((p (reply (send! e 1 verb args))))
+    (if (v1/v1reply-ok p) (v1/v1reply-text p) (error (cat "FAIL: " verb ": " (v1/v1reply-code p) " " (v1/v1reply-text p))))))
+
+;; A tensor name that forges a reply line, and its encoding.
+(def- EVIL () -> str "ev il\nOK 99 1")
+;; The same name as clients receive it.
+(def- EVIL-TOK () -> str "ev%20il%0AOK%2099%201")
+
+;; The slot behind a handle token.
+(def- slot-of ((e Env) (tok str)) -> rt/TensorSlot !ffi
+  (let ((r (rt/rt-tensor-get (env-st e) (int tok)))) (if (eq (car r) 'ok) (cdr r) (error (cat "FAIL: no tensor " tok)))))
+
+;; Handles that come and go, unknown verbs and a poisoned session.
+(def- session! ((tally i64) (e Env)) -> i64 (!ffi !dyn)
+  (let* ((a (ok! e "FILL" (list "f32" "4" "1.5"))) (ex (ok! e "DLPACK_EXPORT" (list a))))
+    (check! tally (f64= (ffi-read-f32 (rt/tensorslot-host-ptr (slot-of e a)) 12) 1.5) "a slot replies with its handle")
+    (same! tally "release" (send! e 22 "DLPACK_RELEASE" (list ex)) "OK 22 0\n")
+    (same! tally "FREE" (send! e 23 "FREE" (list a)) "OK 23\n")
+    (same! tally "FREE twice" (send! e 24 "FREE" (list a)) "ERR 24 0 ERR_STALE_HANDLE stale handle\n")
+    (same! tally "DLPACK_EXPORT of a freed handle" (send! e 13 "DLPACK_EXPORT" (list a)) "ERR 13 0 ERR_STALE_HANDLE stale handle\n")
+    (same! tally "unknown verb" (send! e 11 "NO_SUCH_VERB" (list "a")) "ERR 11 0 ERR_PARSE unknown verb\n")
+    (same! tally "unknown verb with a forged reply" (send! e 11 (EVIL) nil) "ERR 11 0 ERR_PARSE unknown verb\n")
+    ;; Every verb but SHUTDOWN is refused with the old daemon's words, whether it exists or not.
+    (poison! (env-st e) t)
+    (same! tally "GGUF_INFO in a poisoned session" (send! e 5 "GGUF_INFO" (list "1" "x")) "ERR 5 0 ERR_SESSION_POISONED session is poisoned\n")
+    (same! tally "WIRE_PARSE_F64 in a poisoned session" (send! e 5 "WIRE_PARSE_F64" (list "1")) "ERR 5 0 ERR_SESSION_POISONED session is poisoned\n")
+    (same! tally "unknown verb in a poisoned session" (send! e 5 "NOPE" nil) "ERR 5 0 ERR_SESSION_POISONED session is poisoned\n")
+    (same! tally "forged verb in a poisoned session" (send! e 5 (EVIL) nil) "ERR 5 0 ERR_SESSION_POISONED session is poisoned\n")
+    (same! tally "SHUTDOWN in a poisoned session" (send! e 6 "SHUTDOWN" nil) "OK 6 BYE\n")
+    (poison! (env-st e) nil)
+    (same! tally "the session works again" (send! e 7 "PING" nil) "OK 7 PONG\n")))
+
+;; Requests whose errors differ from the C daemon, given as (request, reply of cpu.ops, reply of the C daemon) without
+;; the header. This is the list in the header of io.wire_reply_v1; a row whose replies agree belongs in neither.
+(def- known-gaps! ((tally i64) (e Env) (cases (list (tuple str str str)))) -> i64 (!ffi !dyn)
+  (if (null cases) 0
+    (let* ((c (car cases)) (toks (s/split-ws (at c 0))))
+      (same! tally (at c 0) (send! e 12 (car toks) (cdr toks)) (cat "ERR 12 0 " (at c 1) "\n"))
+      (check! tally (not (equal (at c 1) (at c 2))) (cat (at c 0) " matches the C daemon now, so it isn't a known gap"))
+      (known-gaps! tally e (cdr cases)))))
+
+;; FILL and EW_UNARY as cpu.ops answers them, next to the captured replies of the C daemon.
+(def- ops-errors! ((tally i64) (e Env)) -> i64 (!ffi !dyn)
+  (let* ((h (ok! e "FILL" (list "f32" "2" "1.0"))) (fill "ERR_PARSE bad FILL args") (unary "ERR_PARSE bad EW_UNARY args"))
+    (known-gaps! tally e
+      (list (vec "FILL f32 4" "ERR_PARSE wrong number of FILL args: 2" fill)
+            (vec "FILL zzz 4 1" "ERR_DTYPE invalid dtype for dtype: zzz" fill)
+            (vec "FILL f32 x 1" "ERR_INVALID_ARG invalid i64 for numel" fill)
+            (vec "FILL f32 -1 1" "BAD_ARG numel must not be negative" "BAD_ARG invalid fill args")
+            (vec "FILL f32 4 zz" "ERR_PARSE invalid f32 scalar for value: zz" fill)
+            (vec "FILL f32 1152921504606846975 1" "ERR_OOM tensor exceeds 64 GiB limit" "ALLOC_FAIL buffer byte size exceeds limit")
+            (vec "EW_UNARY neg" "ERR_PARSE wrong number of EW_UNARY args: 1" unary)
+            (vec "EW_UNARY neg x" "ERR_INVALID_ARG invalid i64 for x" unary)
+            (vec (cat "EW_UNARY nope " h) "BAD_OP unknown op: nope" "BAD_OP unknown unary op")
+            (vec "EW_UNARY nope 4242" "BAD_OP unknown op: nope" "ERR_STALE_HANDLE stale handle")))
+    ;; These do agree.
+    (same! tally "EW_UNARY of a dead handle" (send! e 18 "EW_UNARY" (list "neg" "4242")) "ERR 18 0 ERR_STALE_HANDLE stale handle\n")
+    (check! tally (f64= (ffi-read-f32 (rt/tensorslot-host-ptr (slot-of e (ok! e "EW_UNARY" (list "neg" h)))) 4) -1.0) "EW_UNARY replies with its handle")))
+
+;; Zero-copy DLPack views. IDs that aren't tensors keep their own error.
+(def- dlpack! ((tally i64) (e Env)) -> i64 (!ffi !dyn)
+  (let* ((h (ok! e "FILL" (list "f32" "2" "2.5"))) (ex (ok! e "DLPACK_EXPORT" (list h "0.8"))) (view (ok! e "DLPACK_IMPORT" (list ex))))
+    (check! tally (= (rt/tensorslot-host-ptr (slot-of e view)) (rt/tensorslot-host-ptr (slot-of e h))) "DLPACK_IMPORT replies with the handle of its view")
+    (same! tally "DLPACK_RELEASE of a view" (send! e 31 "DLPACK_RELEASE" (list view)) "OK 31 0\n")
+    (same! tally "DLPACK_RELEASE twice" (send! e 32 "DLPACK_RELEASE" (list view)) "ERR 32 0 ERR_NOT_FOUND unknown DLPack ID\n")
+    (same! tally "DLPACK_RELEASE of an export" (send! e 33 "DLPACK_RELEASE" (list ex)) "OK 33 0\n")
+    (same! tally "DLPACK_IMPORT of a released export" (send! e 34 "DLPACK_IMPORT" (list ex)) "ERR 34 0 ERR_NOT_FOUND unknown DLPack export\n")
+    (same! tally "DLPACK_EXPORT of a dead handle" (send! e 35 "DLPACK_EXPORT" (list "4242")) "ERR 35 0 ERR_STALE_HANDLE stale handle\n")
+    (same! tally "DLPACK_EXPORT with a bad version" (send! e 36 "DLPACK_EXPORT" (list h (EVIL))) "ERR 36 0 ERR_INVALID_ARG expected tensor [0.8|1.0]\n")))
+
+;; A tensor copied through a named segment, which is unlinked even if a check fails.
+(def- shm! ((tally i64) (e Env) (name str)) -> i64 (!ffi !dyn !try)
+  (let ((h (ok! e "FILL" (list "f32" "2" "-3.25"))) (id (ok! e "SHM_CREATE" (list name "64"))))
+    (unwind-protect
+      (progn
+        (same! tally "SHM_IMPORT before an export" (send! e 41 "SHM_IMPORT" (list id)) "ERR 41 0 ERR_IO shared segment has no published tensor\n")
+        (same! tally "SHM_EXPORT of a dead handle" (send! e 42 "SHM_EXPORT" (list id "4242")) "ERR 42 0 ERR_STALE_HANDLE stale handle\n")
+        (same! tally "SHM_EXPORT" (send! e 43 "SHM_EXPORT" (list id h)) "OK 43 8\n")
+        (let* ((peer (ok! e "SHM_ATTACH" (list name))) (copy (slot-of e (ok! e "SHM_IMPORT" (list peer)))))
+          (check! tally (f64= (ffi-read-f32 (rt/tensorslot-host-ptr copy) 4) -3.25) "SHM_IMPORT replies with the handle of its copy")
+          (same! tally "SHM_CLOSE" (send! e 44 "SHM_CLOSE" (list peer)) "OK 44 0\n")
+          (same! tally "SHM_CLOSE twice" (send! e 45 "SHM_CLOSE" (list peer)) "ERR 45 0 ERR_NOT_FOUND unknown shared memory mapping\n"))
+        (same! tally "SHM_CREATE with a forged name" (send! e 46 "SHM_CREATE" (list (EVIL) "64")) "ERR 46 0 ERR_INVALID_ARG expected a valid /alien_ml_ name\n"))
+      (same! tally "SHM_UNLINK" (send! e 47 "SHM_UNLINK" (list name)) "OK 47 0\n"))))
+
+;; The codec verbs. A binary frame has no text form, so both directions are refused, even for a frame of plain text.
+(def- codec! ((tally i64) (e Env)) -> i64 (!ffi !dyn)
+  (let* ((frame (cdr (wire/wire-encode-frame 1 2 "PING" "a\nOK 99 1")))
+         (no-text "ERR 51 0 ERR_UNSUPPORTED binary result can't be sent in a V1 text reply\n"))
+    (same! tally "WIRE_PARSE_F64" (send! e 50 "WIRE_PARSE_F64" (list "0x1.8p1")) "OK 50 3.0\n")
+    (same! tally "WIRE_PARSE_F64 of text" (v1/v1reply-code (reply (send! e 50 "WIRE_PARSE_F64" (list "1 2")))) "ERR_INVALID_ARG")
+    (same! tally "WIRE_FRAME_ENCODE" (send! e 51 "WIRE_FRAME_ENCODE" (list "1" "2" "PING" "a\nOK 99 1")) no-text)
+    (same! tally "WIRE_FRAME_ENCODE without control bytes in its arguments"
+           (send! e 51 "WIRE_FRAME_ENCODE" (list "1684234849" "7378697629483820646" "PING" "abc")) no-text)
+    (same! tally "WIRE_FRAME_ENCODE keeps its own errors" (send! e 51 "WIRE_FRAME_ENCODE" (list "x" "2" "PING" "a"))
+           (cat "ERR 51 0 ERR_INVALID_ARG " (rt/rterr-msg (cdr (wire/parse-u64-strict "x"))) "\n"))
+    (same! tally "WIRE_FRAME_DECODE" (send! e 52 "WIRE_FRAME_DECODE" (list frame)) "ERR 52 0 ERR_INTERNAL verb result has no V1 reply form\n")
+    (same! tally "WIRE_FRAME_DECODE of a damaged frame" (send! e 53 "WIRE_FRAME_DECODE" (list (cat (sub frame 0 (fx- (len frame) 1)) "~")))
+           "ERR 53 0 ERR_CRC frame CRC32 mismatch\n")
+    (same! tally "WIRE_FRAME_DECODE of text" (send! e 54 "WIRE_FRAME_DECODE" (list (EVIL))) "ERR 54 0 ERR_FRAME invalid frame size\n")))
+
+;; Files whose tensor and key names try to forge replies.
+(def- files! ((tally i64) (e Env) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (let* ((path (cat dir "/m.gguf")) (h (ok! e "FILL" (list "f32" "2" "1.0")))
+         (_ (ok! e "GGUF_SAVE" (list path (EVIL) h "plain" h "--meta" "k=\nOK 99 2" "str" (EVIL) "--meta" "nums" "array:i32" "2" "-1" "7")))
+         (g (ok! e "GGUF_OPEN" (list path))) (meta (ok! e "GGUF_META" (list g))))
+    (same! tally "GGUF_LIST" (ok! e "GGUF_LIST" (list g)) (cat (EVIL-TOK) " plain"))
+    (same! tally "GGUF_INFO" (send! e 7 "GGUF_INFO" (list g (EVIL))) (cat "OK 7 name=" (EVIL-TOK) " type=0 offset=0 nbytes=8 dims=2\n"))
+    (same! tally "GGUF_META of a string" (ok! e "GGUF_META" (list g "k=\nOK 99 2")) (cat "type=8 value=" (EVIL-TOK)))
+    (same! tally "GGUF_META of an array" (ok! e "GGUF_META" (list g "nums")) "type=9 value=5[-1,7]")
+    (same! tally "GGUF_LIST of a dead handle" (send! e 8 "GGUF_LIST" (list "4242")) "ERR 8 0 ERR_NOT_FOUND unknown GGUF handle\n")
+    (check! tally (and (s/contains (cat meta " ") (cat "k%3D%0AOK%2099%202=8:" (EVIL-TOK) " ")) (s/contains (cat meta " ") "nums=9:5[-1,7] ")) (cat "GGUF_META of everything: " meta))
+    (same! tally "GGUF_INFO of a missing name" (send! e 7 "GGUF_INFO" (list g "x")) "ERR 7 0 ERR_NOT_FOUND unknown GGUF tensor name\n"))
+  (let ((path (cat dir "/m.safetensors")))
+    (st-client/st-write-raw! path (list (list (EVIL) "F32" (list 2 1) "abcdefgh")))
+    ;; The C daemon gave exactly these replies for this file.
+    (let ((f (car (s/split-ws (ok! e "ST_OPEN" (list path))))))
+      (same! tally "ST_LIST" (ok! e "ST_LIST" (list f "0" "10")) (cat "1 1 0:" (EVIL-TOK) ":F32:2x1:8"))
+      (same! tally "ST_INFO" (send! e 14 "ST_INFO" (list f "#0")) "OK 14 0 F32 2 2x1 8 112\n")
+      (same! tally "ST_INFO of a missing name" (send! e 15 "ST_INFO" (list f "nope")) "ERR 15 0 ERR_NOT_FOUND tensor not found\n")
+      (let ((dst (ok! e "FILL" (list "f32" "3" "0.0"))))
+        (same! tally "ST_LOAD_INTO" (send! e 18 "ST_LOAD_INTO" (list f "#0" dst "1")) "OK 18\n")
+        (same! tally "ST_LOAD_INTO wrote the tensor" (ffi-read-str (rt/tensorslot-host-ptr (slot-of e dst)) 12) (cat (bytes-u32 0) "abcdefgh"))
+        (same! tally "SAFETENSORS_LOAD_INTO" (send! e 19 "SAFETENSORS_LOAD_INTO" (list f (EVIL-TOK) dst "0")) "OK 19\n")
+        (same! tally "SAFETENSORS_LOAD_INTO out of bounds" (send! e 20 "SAFETENSORS_LOAD_INTO" (list f "#0" dst "2"))
+               "ERR 20 0 ERR_INVALID_ARG tensor does not fit slot at offset\n"))
+      (same! tally "ST_CLOSE" (send! e 17 "ST_CLOSE" (list f)) "OK 17\n")
+      (same! tally "ST_INFO of a closed file" (send! e 16 "ST_INFO" (list f "#0")) "ERR 16 0 ERR_INVALID_ARG stale or unknown safetensors file id\n"))
+    (let* ((x (ok! e "FILL" (list "f32" "2" "1.0"))) (w (ok! e "SAFETENSORS_SAVE_BEGIN" (list (cat dir "/saved.safetensors")))))
+      (same! tally "SAFETENSORS_SAVE_ADD" (send! e 21 "SAFETENSORS_SAVE_ADD" (list w "a" x)) "OK 21\n")
+      (same! tally "ST_SAVE_ADD" (send! e 22 "ST_SAVE_ADD" (list w "b:2x1" x)) "OK 22\n")
+      (same! tally "SAFETENSORS_SAVE_ADD twice" (v1/v1reply-code (reply (send! e 23 "SAFETENSORS_SAVE_ADD" (list w "a" x)))) "ERR_INVALID_ARG")
+      (same! tally "SAFETENSORS_SAVE_COMMIT replies with the file size" (ok! e "SAFETENSORS_SAVE_COMMIT" (list w))
+             (str (len (read-file (cat dir "/saved.safetensors"))))))
+    (same! tally "planned IO isn't a success" (send! e 3 "BULK_COPY_SLOTS" (list "a")) "ERR 3 0 ERR_INTERNAL verb result has no V1 reply form\n")))
+
+;; ---- Unmodified clients over a socket ----
+
+;; Answers one request line of the V1 protocol.
+(def- answer! ((e Env) (line str)) -> str (!ffi !dyn)
+  (let* ((toks (s/split-ws line)) (id (if (fx< (len toks) 3) nil (wire/parse-u64-strict (nth 1 toks)))))
+    (cond
+      ((or (null id) (not (equal (car toks) "V1"))) (v1/format-v1-err 0 0 "ERR_PARSE" "expected V1 <req_id> <VERB>"))
+      ((eq (car id) 'err) (v1/format-v1-err 0 0 "ERR_PARSE" "invalid req_id"))
+      (t (send! e (cdr id) (nth 2 toks) (cdr (cdr (cdr toks))))))))
+
+;; Serves one connection until SHUTDOWN or a closed socket.
+(def- serve! ((e Env) (fd i64)) -> i64 (!ffi !dyn !net)
+  (let ((line (unix-read-line-bounded fd 8388608 60000)))
+    (if (null line) 1
+      (progn
+        (unix-write-bounded fd (answer! e line) 60000)
+        (if (s/contains line " SHUTDOWN") 0 (serve! e fd))))))
+
+;; The daemon side: the handshake of the C daemon, then one client.
+(def- daemon! () -> i64 (!ffi !dyn !net !io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir-in "/tmp" "alien_ml_v1d"
+    (lambda (dir)
+      (let* ((sock (cat dir "/s")) (lfd (unix-listen sock)) (e (start-env!)))
+        (print (cat "READY " sock " " dir " cpu"))
+        (let* ((fd (unix-accept lfd)) (rc (serve! e fd)))
+          (unix-close fd)
+          (unix-close lfd)
+          (stop-env! e)
+          rc)))))
+
+;; Unwraps a client result.
+(def- need ((what str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FAIL: client " what ": " (str (cdr r))))))
+
+;; Whether a client call failed with this text at the end of the reply.
+(def- failed! ((tally i64) (what str) (r (pair sym any)) (tail str)) -> i64 !ffi
+  (check! tally (and (eq (car r) 'err) (s/ends-with (cdr r) tail)) (cat "client " what ": " (str (cdr r)))))
+
+;; The bulk client tries the inline verb, then the arena, then a file, and only moves on if it recognizes each
+;; "unknown verb" reply. It also refuses a handle list that starts with a count.
+(def- client-bulk! ((tally i64) (sess client/RtSession)) -> i64 (!ffi !io !fs !fs-ro !net !try)
+  (let ((x (bulk/make-bulktensor "f32" 2 "abcdefgh")))
+    (match (bulk/rt-upload-multi-bytes sess (list x x))
+      ((res/Ok hs) (check! tally (and (fx= (length hs) 2) (fx> (car hs) 0)) "bulk upload falls back twice"))
+      ((res/Err e) (check! tally nil (cat "bulk upload: " e))))))
+
+;; Runs client functions of lib/ml, whose own reply parsing decides whether each line is right.
+(def- client! ((tally i64) (sess client/RtSession) (dir str)) -> i64 (!ffi !io !fs !fs-ro !net !try)
+  (need "ping" (client/rt-ping sess))
+  (failed! tally "binary frame" (client/rt-rpc sess "WIRE_FRAME_ENCODE 1 2 PING abc") " 0 ERR_UNSUPPORTED binary result can't be sent in a V1 text reply")
+  (check! tally (client/rtsession-has-cpu-fused sess) "client read the INFO fields at startup")
+  (let* ((a (need "fill" (client/rt-fill sess 'f32 4 1.0))) (b (need "fill" (client/rt-fill sess 'f32 4 2.0)))
+         (ex (need "export" (client/rt-rpc-i64 sess (cat "DLPACK_EXPORT " (str a)) "export")))
+         (view (need "import" (client/rt-rpc-i64 sess (cat "DLPACK_IMPORT " (str ex)) "import"))))
+    (check! tally (and (fx> view ex) (fx> ex b) (fx> b a)) "client reads handles")
+    (need "release" (client/rt-rpc sess (cat "DLPACK_RELEASE " (str view))))
+    (need "release" (client/rt-rpc sess (cat "DLPACK_RELEASE " (str ex))))
+    (need "free" (client/rt-free sess b))
+    (failed! tally "FREE of a freed handle" (client/rt-free sess b) " 0 ERR_STALE_HANDLE stale handle")
+    (failed! tally "export of a freed handle" (client/rt-rpc sess (cat "DLPACK_EXPORT " (str b))) " 0 ERR_STALE_HANDLE stale handle")
+    (failed! tally "unknown verb" (client/rt-rpc sess "NO_SUCH_VERB x") " 0 ERR_PARSE unknown verb")
+    (failed! tally "bad SHM name" (client/rt-rpc sess "SHM_CREATE /other 64") " 0 ERR_INVALID_ARG expected a valid /alien_ml_ name")
+    (same! tally "client reads a float" (client/rt-rpc sess "WIRE_PARSE_F64 -0x1p-1") (cons 'ok "-0.5"))
+    (client-bulk! tally sess)
+    (same! tally "client reads a handle pair" (car (client/rt-rpc-pair-i64 sess "UPLOAD_MULTI 0" "pair")) 'ok)
+    (let ((info (need "plan info" (client/rt-plan-info sess 5))))
+      (same! tally "client PLAN_INFO fields"
+             (list (plan-client/plan-info-int info "ops") (plan-client/plan-info-int info "cgraph")
+                   (plan-client/plan-info-int info "replays") (plan-client/plan-info-int info "captures")
+                   (plan-client/plan-info-int info "execs")
+                   (plan-client/plan-info-int info "arena_bytes"))
+             (list 2 0 0 0 1 4096)))
+    (failed! tally "freed plan" (client/rt-plan-info sess 77) " 0 ERR_INVALID_ARG unknown plan_id")
+    ;; A forged line would be read as the answer to the next request.
+    (same! tally "forged reply" (client/rt-raw-rpc sess "V1 50 TEST_FORGE 51") (cons (quote ok) "ERR 50 0 ERR_IO x?OK 51 31337?"))
+    (same! tally "the reply after a forged one" (client/rt-raw-rpc sess "V1 51 PING") (cons 'ok "OK 51 PONG"))
+    (same! tally "bad request id" (client/rt-raw-rpc sess "V1 x PING") (cons 'ok "ERR 0 0 ERR_PARSE invalid req_id"))
+    (let ((path (cat dir "/c.safetensors")))
+      (st-client/st-write-raw! path (list (list (EVIL) "F32" (list 2 1) "abcdefgh")))
+      (let ((f (car (need "open" (st-client/st-open! sess path)))))
+        (same! tally "client lists the real tensor name" (st-client/st-list! sess f) (cons 'ok (list (list 0 (EVIL) "F32" (list 2 1) 8))))
+        (same! tally "client reads ST_INFO" (st-client/st-info! sess f (EVIL)) (cons 'ok (list 0 "F32" (list 2 1) 8 112)))
+        (check! tally (fx> (need "load" (st-client/st-load! sess f (EVIL) "raw")) 0) "client loads by the real name")
+        (check! tally (s/contains (cdr (st-client/st-info! sess f "nope")) "ERR_NOT_FOUND") "client sees a missing tensor")
+        (need "close" (st-client/st-close! sess f))))
+    ;; Like the C daemon, the request that poisons the session already reports it.
+    (failed! tally "poisoning request" (client/rt-rpc sess "TEST_POISON") " 0 ERR_SESSION_POISONED session is poisoned")
+    (failed! tally "poisoned session" (client/rt-rpc sess (cat "DLPACK_EXPORT " (str a))) " 0 ERR_SESSION_POISONED session is poisoned")))
+
+;; Launches this program as the daemon and shuts it down again. argv names it, since /proc/self/exe is Valgrind's
+;; own binary under Valgrind.
+(def- clients! ((tally i64) (dir str)) -> i64 (!ffi !io !fs !fs-ro !net !exec !try)
+  (let* ((sess (need "start" (client/rt-start (car (sys-argv)) "cpu"))) (_ (client! tally sess dir)))
+    (same! tally "client stops the poisoned daemon" (client/rt-stop sess) (cons 'ok 0))))
+
+;; ---- Entry point ----
+
+;; Prints how many checks a section ran and returns the new total.
+(def- section ((tally i64) (name str) (before i64)) -> i64 (!ffi !io)
+  (let ((now (ffi-read-i64-fx tally 0)))
+    (print (cat "[PASS] " name ": " (str (fx- now before)) " checks"))
+    now))
+
+;; Runs all sections and prints the total.
+(def- run! ((dir str)) -> i64 (!ffi !dyn !exec !fs !fs-ro !io !net !try)
+  (let* ((tally (ffi-alloc-buf 8)) (_z (ffi-write-i64 tally 0 0)) (e (start-env!))
+         (_1 (golden! tally)) (n1 (section tally "golden lines of the C daemon" 0))
+         (_2 (progn (values! tally (env-st e)) (expansion! tally) (forged-structs! tally (env-st e)) (encoding! tally 0)
+                    (errors! tally) (plans! tally))) (n2 (section tally "values, errors and limits" n1))
+         (_3 (progn (inject! tally 0) (parser! tally))) (n3 (section tally "frame injection and parser" n2))
+         (_4 (progn (session! tally e) (ops-errors! tally e) (dlpack! tally e) (shm! tally e (cat "/alien_ml_v1_" (sub dir (fx- (len dir) 6) (len dir))))
+                    (codec! tally e) (files! tally e dir)))
+         (n4 (section tally "live io.* verbs" n3))
+         (_5 (progn (stop-env! e) (clients! tally dir))) (n5 (section tally "unmodified V1 clients over a socket" n4)))
+    (print (cat "PASS test_wire_reply_v1: " (str n5) " checks"))
+    0))
+
+;; Acts as the daemon when the V1 client launches it, and as the test otherwise.
+(def main () -> i64 (!ffi !dyn !exec !fs !fs-ro !io !net !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (equal (car args) "--backend"))
+      (daemon!)
+      (sh/with-temp-dir-in "/tmp" "alien_ml_v1" (lambda (dir) (run! dir))))))

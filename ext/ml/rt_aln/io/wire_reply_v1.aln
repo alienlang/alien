@@ -1,0 +1,413 @@
+;;; ext/ml/rt_aln/io/wire_reply_v1.aln -- Legacy V1 reply lines for the verb results of the Pure-Alien runtime
+;;;
+;;; Verbs return (ok . value) or (err . RtErr), but V1 clients read text. Every reply is one line that echoes the
+;;; request id, laid out as the C daemon in ext/ml/alien_ml_rt.c lays it out:
+;;;   OK <req-id>\n
+;;;   OK <req-id> <payload>\n
+;;;   ERR <req-id> <op-idx> <code> <message>\n      at most 1023 bytes, op-idx is 0 outside batches and plans
+;;;
+;;; How a value becomes a payload:
+;;;   nil, ""             no payload
+;;;   str                 the text itself, for verbs that format their own reply
+;;;   pair, list          its items separated by spaces, without a count, nested lists flattened
+;;;   map, GGUF record    k=v fields. A list inside a field is one token: [a,b]. A GGUF array is type[a,b].
+;;;   anything else       one token: decimal integers, shortest round-trip decimal floats (nan, inf and -inf
+;;;                       included), 1 for t, 0 for a nil item, and the handle for a TensorSlot
+;;; A value without such a form, like a planned IoCommand, becomes ERR_INTERNAL instead of a made-up success.
+;;; SHUTDOWN always answers BYE. PLAN_INFO requires a map, so that each field can be checked, and starts with all of
+;;; the C daemon's counters in its order. Any other value, text included, becomes ERR_INTERNAL.
+;;;
+;;; One verb result is always one line. Free text gets ? for each control byte, as in the C daemon. Names inside
+;;; lists and fields are percent-encoded like safetensors names, so they can't split into extra tokens either.
+;;; Where the text is data that ? would corrupt, the reply is ERR_UNSUPPORTED instead. That is every frame of
+;;; WIRE_FRAME_ENCODE, whose length fields always hold control bytes, and TOK_DECODE text with control bytes.
+;;; The C daemon has none of the WIRE_* and TOK_* verbs. Send raw bytes through a blob or a binary transport.
+;;;
+;;; Errors only match the C daemon in their line layout and in what map-legacy-err-code rewrites. Everything else keeps
+;;; the code and message of its handler. The C daemon parses all arguments before it checks any and names only the
+;;; verb; cpu.ops checks them in turn and names the argument. Its known differences, C daemon -> cpu.ops:
+;;;   FILL, wrong argument count: ERR_PARSE bad FILL args -> ERR_PARSE wrong number of FILL args: N
+;;;   FILL, unknown dtype: ERR_PARSE bad FILL args -> ERR_DTYPE invalid dtype for dtype: X
+;;;   FILL, numel not an i64: ERR_PARSE bad FILL args -> ERR_INVALID_ARG invalid i64 for numel
+;;;   FILL, negative numel: BAD_ARG invalid fill args -> BAD_ARG numel must not be negative
+;;;   FILL, bad value: ERR_PARSE bad FILL args -> ERR_PARSE invalid f32 scalar for value: X
+;;;   FILL, too large: ALLOC_FAIL buffer byte size exceeds limit -> ERR_OOM tensor exceeds 64 GiB limit
+;;;   EW_UNARY, wrong argument count: ERR_PARSE bad EW_UNARY args -> ERR_PARSE wrong number of EW_UNARY args: N
+;;;   EW_UNARY, handle not an i64: ERR_PARSE bad EW_UNARY args -> ERR_INVALID_ARG invalid i64 for x
+;;;   EW_UNARY, unknown op: BAD_OP unknown unary op -> BAD_OP unknown op: X
+;;;   EW_UNARY, unknown op and dead handle: ERR_STALE_HANDLE stale handle -> BAD_OP unknown op: X
+;;; Other handlers can differ in the same way, so clients must not rely on those codes and messages.
+
+(module io.wire_reply_v1
+  (import cpu.rt_iface :as rt)
+  (import io.gguf :as gguf)
+  (import io.wire_codec :as wire)
+  (import ml.safetensors :as st)
+  (import str :as s)
+  (import macros :as m)
+  (export format-v1-reply format-v1-ok format-v1-err map-legacy-err-code sanitize-v1-token parse-v1-reply-line
+          V1Reply v1reply-ok v1reply-req-id v1reply-op-idx v1reply-code v1reply-text)
+
+  ;; One parsed reply. text is the payload or the error message; op-idx and code are 0 and "" for an OK line.
+  (struct V1Reply (ok bool) (req-id int) (op-idx int) (code str) (text str))
+
+  ;; Tokens collected so far, newest first, and their size once joined, or -1 if there are none. why is 0, or a
+  ;; reason to give up (see below).
+  (struct Acc (why i64) (size i64) (toks (list str)))
+
+  ;; The value has no V1 form.
+  (def- NO-FORM () -> i64 1)
+  ;; The payload doesn't fit in a frame.
+  (def- TOO-LARGE () -> i64 2)
+  ;; The value is data that a text line would corrupt.
+  (def- NOT-TEXT () -> i64 3)
+
+  ;; Longest payload that fits the protocol's 8 MiB frame next to the longest header.
+  (def- MAX-PAYLOAD () -> i64 8388576)
+
+  ;; Longest error line without its newline. The C daemon cuts the message there.
+  (def- MAX-ERR () -> i64 1022)
+
+  ;; ---- Bytes ----
+
+  ;; Index of the first ASCII control byte in [i, n), or n.
+  (def- next-control ((x str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx< (byte x i) 32) (fx= (byte x i) 127)) i (next-control x (fx+ i 1) n)))
+
+  ;; Copies x with ? in place of control bytes.
+  (def- mask-controls ((x str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let ((b (byte x i)))
+        (mask-controls x (fx+ i 1) n (strbuf-push-byte! out (if (or (fx< b 32) (fx= b 127)) 63 b))))))
+
+  ;; Free text that can't end the line. Clean text, the usual case, isn't copied.
+  (def- clean-text ((x str)) -> str
+    (let ((n (len x)))
+      (if (fx= (next-control x 0 n) n) x (mask-controls x 0 n (strbuf-new n)))))
+
+  ;; The first n bytes of x.
+  (def- head ((x str) (n i64)) -> str (if (fx> (len x) n) (sub x 0 n) x))
+
+  ;; Bytes that a token keeps as they are, which are the ones that safetensors names keep: [A-Za-z0-9._/-].
+  (def- plain-byte? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 45) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
+
+  ;; Adds the encoded size of x[i, n) to size. It allocates nothing and stops once the size is past the limit.
+  (def- encoded-size ((x str) (i i64) (n i64) (size i64) (limit i64)) -> i64
+    (if (or (fx>= i n) (fx> size limit)) size
+      (encoded-size x (fx+ i 1) n (fx+ size (if (plain-byte? (byte x i)) 1 3)) limit)))
+
+  ;; Uppercase hex digit of v in [0, 15].
+  (def- hex-digit ((v i64)) -> i64 (fx+ v (if (fx< v 10) 48 55)))
+
+  ;; Percent-encodes x[i, n).
+  (def- encode-bytes ((x str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let ((b (byte x i)))
+        (encode-bytes x (fx+ i 1) n
+          (if (plain-byte? b)
+            (strbuf-push-byte! out b)
+            (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out 37) (hex-digit (fxshr b 4))) (hex-digit (fxand b 15))))))))
+
+  ;; Encodes x, whose encoded size is known, into one buffer of that size. Plain names aren't copied.
+  (def- encode-sized ((x str) (size i64)) -> str
+    (let ((n (len x)))
+      (cond ((fx= n 0) "%") ((fx= size n) x) (t (encode-bytes x 0 n (strbuf-new size))))))
+
+  ;; Encodes a name as exactly one token that a client can decode again. An empty name becomes a lone %, which
+  ;; is never part of a valid encoding, because an empty token would vanish and shift the fields after it.
+  (def sanitize-v1-token ((name str)) -> str
+    (let ((n (len name))) (encode-sized name (encoded-size name 0 n 0 (fx* 3 n)))))
+
+  ;; Whether x[i, n) holds only letters, digits and underscores.
+  (def- word? ((x str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((b (byte x i)))
+          (and (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95))
+               (word? x (fx+ i 1) n)))))
+
+  ;; Whether x can stand in the code field, which the C daemon limits to 63 bytes.
+  (def- code? ((x str)) -> bool
+    (let ((n (len x))) (and (fx> n 0) (fx< n 64) (word? x 0 n))))
+
+  ;; ---- Values ----
+
+  ;; Nothing collected yet.
+  (def- empty-acc () -> Acc (make-acc 0 -1 nil))
+
+  ;; Gives up for the given reason.
+  (def- stop ((why i64)) -> Acc (make-acc why -1 nil))
+
+  ;; Adds one finished token.
+  (def- push ((a Acc) (tok str)) -> Acc
+    (let ((size (fx+ (acc-size a) (fx+ (len tok) 1))))
+      (cond
+        ((not (fx= (acc-why a) 0)) a)
+        ((fx> size (MAX-PAYLOAD)) (stop (TOO-LARGE)))
+        (t (make-acc 0 size (cons tok (acc-toks a)))))))
+
+  ;; Joins the tokens in their original order.
+  (def- join-acc ((a Acc) (sep str)) -> str (string-join (reverse (acc-toks a)) sep))
+
+  ;; Whether v is an integer that the C daemon could print, from 0 to the largest u64.
+  (def- u64? ((v any)) -> bool (and (integerp v) (>= v 0) (<= v 18446744073709551615)))
+
+  ;; Whether v is a non-negative integer that an i64 field, which holds 61 bits, can hold.
+  (def- size? ((v any)) -> bool (and (fixnump v) (fx>= v 0)))
+
+  ;; Whether xs is a proper list of such sizes.
+  (def- size-list? ((xs any)) -> bool (or (null xs) (and (pairp xs) (size? (car xs)) (size-list? (cdr xs)))))
+
+  ;; Whether v is a boxed struct of this type with n fields. The owning modules don't export predicates, and their
+  ;; accessors raise on a field of the wrong type, so the checks below read the fields by position.
+  (def- struct? ((v any) (name str) (n i64)) -> bool
+    (and (vecp v) (fx= (len v) (fx+ n 1)) (symbolp (at v 0)) (equal (symbol-to-string (at v 0)) name)))
+
+  ;; A tensor of this runtime.
+  (def- tensor-slot? ((v any)) -> bool (and (struct? v "__struct_cpu.rt_iface/tensorslot" 10) (size? (at v 1))))
+  ;; The error half of the verb contract.
+  (def- rt-err? ((v any)) -> bool
+    (and (struct? v "__struct_cpu.rt_iface/rterr" 2) (stringp (at v 1)) (stringp (at v 2))))
+  ;; A GGUF_INFO directory entry: name, dims, type, offset, nbytes.
+  (def- gguf-tensor? ((v any)) -> bool
+    (and (struct? v "__struct_io.gguf/gguftensor" 5) (stringp (at v 1)) (size-list? (at v 2))
+         (size? (at v 3)) (size? (at v 4)) (size? (at v 5))))
+  ;; A typed GGUF_META value.
+  (def- gguf-meta? ((v any)) -> bool (and (struct? v "__struct_io.gguf/ggufmeta" 2) (size? (at v 1))))
+  ;; A GGUF metadata array.
+  (def- gguf-array? ((v any)) -> bool (and (struct? v "__struct_io.gguf/ggufarray" 2) (size? (at v 1)) (or (null (at v 2)) (pairp (at v 2)))))
+
+  ;; Adds a string as one encoded token. Its encoded size is checked against the room that is left before
+  ;; anything is built, so a huge name costs no memory.
+  (def- push-name ((a Acc) (x str)) -> Acc
+    (let* ((room (fx- (MAX-PAYLOAD) (fx+ (acc-size a) 1))) (size (encoded-size x 0 (len x) 0 room)))
+      (if (fx> size room) (stop (TOO-LARGE)) (push a (encode-sized x size)))))
+
+  ;; Adds a value that is a token of its own.
+  (def- push-atom ((a Acc) (v any)) -> Acc
+    (cond
+      ((null v) (push a "0"))
+      ((eq v t) (push a "1"))
+      ((or (numberp v) (f64p v)) (push a (str v)))
+      ((stringp v) (push-name a v))
+      ((symbolp v) (push-name a (symbol-to-string v)))
+      ((tensor-slot? v) (push a (str (rt/tensorslot-handle v))))
+      (t (stop (NO-FORM)))))
+
+  ;; Adds the items of a list or pair, descending into nested ones. An improper tail is the last item.
+  (def- push-flat ((a Acc) (xs any)) -> Acc
+    (cond
+      ((or (null xs) (not (fx= (acc-why a) 0))) a)
+      ((not (pairp xs)) (push-atom a xs))
+      ((pairp (car xs)) (push-flat (push-flat a (car xs)) (cdr xs)))
+      (t (push-flat (push-atom a (car xs)) (cdr xs)))))
+
+  ;; Adds each item as a single token.
+  (def- push-each ((a Acc) (xs any)) -> Acc
+    (cond
+      ((or (null xs) (not (fx= (acc-why a) 0))) a)
+      ((not (pairp xs)) (push-single a xs))
+      (t (push-each (push-single a (car xs)) (cdr xs)))))
+
+  ;; Adds the only token of inner, wrapped in text that can't contain spaces, or gives up as inner did.
+  (def- push-wrapped ((a Acc) (before str) (inner Acc) (after str)) -> Acc
+    (if (fx= (acc-why inner) 0) (push a (cat before (join-acc inner ",") after)) inner))
+
+  ;; Adds any supported value as a single token, with lists in brackets.
+  (def- push-single ((a Acc) (v any)) -> Acc
+    (cond
+      ((pairp v) (push-wrapped a "[" (push-each (empty-acc) v) "]"))
+      ((gguf-array? v)
+       (push-wrapped a (cat (str (gguf/ggufarray-element-type v)) "[") (push-each (empty-acc) (gguf/ggufarray-items v)) "]"))
+      ((gguf-meta? v)
+       (push-wrapped a (cat (str (gguf/ggufmeta-type v)) ":") (push-single (empty-acc) (gguf/ggufmeta-value v)) ""))
+      (t (push-atom a v))))
+
+  ;; Adds key=value.
+  (def- push-field ((a Acc) (key any) (v any)) -> Acc
+    (let ((k (push-atom (empty-acc) key)))
+      (if (fx= (acc-why k) 0) (push-wrapped a (cat (car (acc-toks k)) "=") (push-single (empty-acc) v) "") k)))
+
+  ;; Adds the entries of a map in key order.
+  (def- push-map ((a Acc) (m (map any any)) (keys (list any))) -> Acc
+    (if (or (null keys) (not (fx= (acc-why a) 0))) a (push-map (push-field a (car keys) (get m (car keys))) m (cdr keys))))
+
+  ;; Tokens of a value at the top level of a reply.
+  (def- value-acc ((v any)) -> Acc
+    (cond
+      ((mapp v) (push-map (empty-acc) v (map-keys v)))
+      ((pairp v) (push-flat (empty-acc) v))
+      ((gguf-tensor? v)
+       (push (push-field (push-field (push-field (empty-acc) "name" (gguf/gguftensor-name v))
+                                     "type" (gguf/gguftensor-type v))
+                         "offset" (gguf/gguftensor-offset v))
+             (cat "nbytes=" (str (gguf/gguftensor-nbytes v)) " dims=" (st/st-shape-spec (gguf/gguftensor-dims v)))))
+      ((gguf-meta? v)
+       (push-field (push-field (empty-acc) "type" (gguf/ggufmeta-type v)) "value" (gguf/ggufmeta-value v)))
+      (t (push-single (empty-acc) v))))
+
+  ;; Joined tokens as (why . text).
+  (def- acc-payload ((a Acc)) -> (pair i64 str) (cons (acc-why a) (join-acc a " ")))
+
+  ;; Payload of a value as (why . text).
+  (def- payload ((v any)) -> (pair i64 str)
+    (cond
+      ((null v) (cons 0 ""))
+      ((stringp v) (if (fx> (len v) (MAX-PAYLOAD)) (cons (TOO-LARGE) "") (cons 0 (clean-text v))))
+      (t (acc-payload (value-acc v)))))
+
+  ;; ---- PLAN_INFO ----
+
+  ;; The C daemon's PLAN_INFO counters in the order it prints them.
+  (def- PLAN-COUNTERS () -> (list str)
+    (list "ops" "cgraph" "replays" "captures" "arena_bytes" "arena_runs" "arena_builds" "arena_last_host_allocs"
+          "cg_bind" "cg_binds" "cg_unbinds" "cg_in_copies" "cg_in_skipped" "cg_copy_batches" "cg_bind_captures"
+          "colred" "cg_patch" "cg_patch_live" "cg_patch_in" "cg_patch_out" "cg_patch_opaque" "cg_patch_hits"
+          "cg_patch_fallbacks" "cg_d2d_bytes_saved" "cg_patch_sets" "cg_patch_released" "cg_arena" "cg_arena_bytes"
+          "cg_arena_raw_bytes" "cg_arena_slots" "cg_scratch" "cg_arena_fallbacks"))
+
+  ;; Adds the counters and removes them from the plan's own fields. A counter the plan doesn't report is 0: most of
+  ;; them describe device graphs, which a CPU plan never has.
+  (def- push-counters ((a Acc) (m (map any any)) (names (list str))) -> (pair Acc (map any any))
+    (if (or (null names) (not (fx= (acc-why a) 0))) (cons a m)
+      (let* ((k (car names)) (v (if (has m k) (get m k) 0)))
+        (push-counters (if (u64? v) (push a (cat k "=" (str v))) (stop (NO-FORM))) (del m k) (cdr names)))))
+
+  ;; Whether a string is a token without any encoding.
+  (def- plain-text? ((x str)) -> bool
+    (let ((n (len x))) (and (fx> n 0) (fx= (encoded-size x 0 n 0 n) n))))
+
+  ;; Whether a plan may report v in a field of its own: an integer, a flag, a plain word, or a flat list of those.
+  (def- plan-value? ((v any)) -> bool
+    (cond
+      ((not (pairp v)) (or (null v) (eq v t) (u64? v) (and (stringp v) (plain-text? v))))
+      ((pairp (car v)) nil)
+      (t (and (plan-value? (car v)) (plan-value? (cdr v))))))
+
+  ;; Adds the fields that only this runtime reports, in key order.
+  (def- push-plan-fields ((a Acc) (m (map any any)) (keys (list any))) -> Acc
+    (cond
+      ((or (null keys) (not (fx= (acc-why a) 0))) a)
+      ((and (stringp (car keys)) (plain-text? (car keys)) (plan-value? (get m (car keys))))
+       (push-plan-fields (push-field a (car keys) (get m (car keys))) m (cdr keys)))
+      (t (stop (NO-FORM)))))
+
+  ;; Payload of a plan given as a map, whose ops counter may be called steps. Clients read the fields by name, so a
+  ;; value that could pass for another field, or isn't what the field holds, fails the whole reply.
+  (def- plan-payload ((m (map any any))) -> (pair i64 str)
+    (cond
+      ((has m "ops")
+       (let ((r (push-counters (empty-acc) m (PLAN-COUNTERS))))
+         (acc-payload (push-plan-fields (car r) (cdr r) (map-keys (cdr r))))))
+      ((has m "steps") (plan-payload (put m "ops" (get m "steps"))))
+      (t (cons (NO-FORM) ""))))
+
+  ;; ---- Lines ----
+
+  ;; Request ids are u64. Any other value becomes 0, the id of replies to requests without a usable one, so no
+  ;; client can take the line for its own.
+  (def- id-text ((req-id int)) -> str
+    (if (or (< req-id 0) (> req-id 18446744073709551615)) "0" (str req-id)))
+
+  ;; An op index is i64. Anything beyond is cut to the nearest one, so the line still parses.
+  (def- op-text ((op-idx int)) -> str
+    (str (cond ((< op-idx -9223372036854775808) -9223372036854775808)
+               ((> op-idx 9223372036854775807) 9223372036854775807)
+               (t op-idx))))
+
+  ;; Formats a payload, or the error that explains why there is none.
+  (def- payload-line ((req-id int) (p (pair i64 str))) -> str
+    (let ((why (car p)) (text (cdr p)))
+      (cond
+        ((fx= why (NO-FORM)) (format-v1-err req-id 0 "ERR_INTERNAL" "verb result has no V1 reply form"))
+        ((fx= why (TOO-LARGE)) (format-v1-err req-id 0 "ERR_TOO_LARGE" "reply exceeds the 8 MiB frame limit"))
+        ((fx= why (NOT-TEXT)) (format-v1-err req-id 0 "ERR_UNSUPPORTED" "binary result can't be sent in a V1 text reply"))
+        ((equal text "") (cat "OK " (id-text req-id) "\n"))
+        (t (cat "OK " (id-text req-id) " " text "\n")))))
+
+  ;; Formats a successful value. This is an ERR line if the value has no V1 form or doesn't fit in a frame.
+  (def format-v1-ok ((req-id int) (value any)) -> str (payload-line req-id (payload value)))
+
+  ;; Translates an error into the code and message that V1 clients match. ERR_NOT_FOUND only changes for dead
+  ;; tensors and plans: a missing tensor name must keep it, since clients use it to detect tied embeddings.
+  ;; The dispatcher's own poison message names the refused verb, which the C daemon never echoes.
+  (def map-legacy-err-code ((code str) (msg str)) -> (pair str str)
+    (cond
+      ((equal code "ERR_UNKNOWN_VERB") (cons "ERR_PARSE" "unknown verb"))
+      ((equal code "ERR_POISONED") (cons "ERR_SESSION_POISONED" msg))
+      ((and (equal code "ERR_SESSION_POISONED") (s/starts-with msg "session poisoned: ")) (cons code "session is poisoned"))
+      ((not (equal code "ERR_NOT_FOUND")) (cons code msg))
+      ((s/starts-with msg "invalid tensor handle") (cons "ERR_STALE_HANDLE" "stale handle"))
+      ((s/starts-with msg "unknown or freed plan id") (cons "ERR_INVALID_ARG" "unknown plan_id"))
+      (t (cons code msg))))
+
+  ;; Formats an error under its legacy code. op-idx is the failed op of a batch or plan, otherwise 0. A code that
+  ;; isn't one plain word is reported as ERR_INTERNAL.
+  (def format-v1-err ((req-id int) (op-idx int) (code str) (msg str)) -> str
+    (let* ((e (map-legacy-err-code code msg)) (c (if (code? (car e)) (car e) "ERR_INTERNAL"))
+           (m (if (equal (cdr e) "") "error" (clean-text (head (cdr e) (MAX-ERR))))))
+      (cat (head (cat "ERR " (id-text req-id) " " (op-text op-idx) " " c " " m) (MAX-ERR)) "\n")))
+
+  ;; Verbs that acknowledge without a payload where the runtime returns 0. Some clients compare the whole line.
+  (def- bare-ack? ((verb str)) -> bool
+    (or (equal verb "FREE") (equal verb "PLAN_FREE") (equal verb "DYN_EMB_FREE")))
+
+  ;; Verbs whose text is data, so replacing a control byte would corrupt it.
+  (def- data-verb? ((verb str)) -> bool (or (equal verb "WIRE_FRAME_ENCODE") (equal verb "TOK_DECODE")))
+
+  ;; Payload of a verb's value, which for a few verbs differs from the general form.
+  (def- verb-payload ((verb str) (v any)) -> (pair i64 str)
+    (cond
+      ((equal verb "SHUTDOWN") (cons 0 "BYE"))
+      ((and (bare-ack? verb) (numberp v) (= v 0)) (cons 0 ""))
+      ((and (data-verb? verb) (stringp v) (fx< (next-control v 0 (len v)) (len v))) (cons (NOT-TEXT) ""))
+      ((equal verb "PLAN_INFO") (if (mapp v) (plan-payload v) (cons (NO-FORM) "")))
+      (t (payload v))))
+
+  ;; Error line of a poisoned session, keeping the message of a request that failed on its own.
+  (def- poisoned-line ((req-id int) (failed bool) (v any)) -> str
+    (format-v1-err req-id 0 "ERR_SESSION_POISONED"
+      (if failed (cdr (map-legacy-err-code (rt/rterr-code v) (rt/rterr-msg v))) "session is poisoned")))
+
+  ;; Formats the result of a verb. A poisoned session never reports success, except to acknowledge SHUTDOWN.
+  (def format-v1-reply ((req-id int) (verb str) (poisoned bool) (res (pair sym any))) -> str
+    (let* ((v (cdr res)) (failed (and (eq (car res) 'err) (rt-err? v))))
+      (cond
+        ((and poisoned (not (equal verb "SHUTDOWN"))) (poisoned-line req-id failed v))
+        (failed (format-v1-err req-id 0 (rt/rterr-code v) (rt/rterr-msg v)))
+        ((eq (car res) 'ok) (payload-line req-id (verb-payload verb v)))
+        (t (format-v1-err req-id 0 "ERR_INTERNAL" "malformed verb result")))))
+
+  ;; ---- Parsing ----
+
+  ;; A decimal integer in the only spelling the formatters use, without a plus sign or leading zeros.
+  (def- exact-int ((tok str) (signed bool)) -> (? int)
+    (let ((r (if signed (wire/parse-i64-strict tok) (wire/parse-u64-strict tok))))
+      (if (and (eq (car r) 'ok) (equal (str (cdr r)) tok)) (cdr r) nil)))
+
+  ;; Splits x at its first space into (token . rest), or nil if there is no space or nothing after it.
+  (def- cut ((x str)) -> (? (pair str str))
+    (let* ((n (len x)) (i (bytes-find-byte x 0 32)))
+      (if (or (fx< i 0) (fx= (fx+ i 1) n)) nil (cons (sub x 0 i) (sub x (fx+ i 1) n)))))
+
+  ;; Parses what follows "OK ".
+  (def- parse-ok ((x str)) -> (? V1Reply)
+    (let* ((c (cut x)) (id (exact-int (if (null c) x (car c)) nil)))
+      (if (null id) nil (make-v1reply t id 0 "" (if (null c) "" (cdr c))))))
+
+  ;; Parses what follows "ERR ". All four fields are required.
+  (def- parse-err ((x str)) -> (? V1Reply)
+    (m/and-let* ((a (cut x)) (b (cut (cdr a))) (c (cut (cdr b))) (id (exact-int (car a) nil)) (op (exact-int (car b) t)))
+      (if (code? (car c)) (make-v1reply nil id op (car c) (cdr c)) nil)))
+
+  ;; Parses one reply line, with or without its newline. Returns nil for anything the C daemon wouldn't write,
+  ;; including any other control byte, so two lines never parse as one reply.
+  (def parse-v1-reply-line ((line str)) -> (? V1Reply)
+    (let* ((n (len line)) (end (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 10)) (fx- n 1) n)))
+      (cond
+        ((fx< (next-control line 0 end) end) nil)
+        ((s/starts-with line "OK ") (parse-ok (sub line 3 end)))
+        ((s/starts-with line "ERR ") (parse-err (sub line 4 end)))
+        (t nil)))))
