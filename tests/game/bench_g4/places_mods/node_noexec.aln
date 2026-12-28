@@ -1,0 +1,30 @@
+;;; tests/game/bench_g4/places_mods/node_noexec.aln -- Noexec mount checks for bench_g4.places.
+
+(module bench_g4.places_mods.node_noexec
+  (import sh :as sh)
+  (import bench_g4.support :only (chk Ctx ctx-dir ctx-elf ctx-fake fake has-text Out))
+  (import bench_g4.checkout :only (expect-early expect-pass run-argv))
+  (export check-noexec)
+
+  ;; Run the benchmark where $1 is a file system without execution that holds a node of mode 755. $tools is its PATH, and
+  ;; more is shell text that changes its environment.
+  (def- run-noexec ((c Ctx) (dir str) (more str)) -> Out (!fs !exec)
+    (run-argv c (ctx-fake c) nil
+      (list "/usr/bin/unshare" "--user" "--map-root-user" "--mount" "/bin/sh" "-c"
+            (cat "tools=$PATH; PATH=/usr/bin:/bin; mount -t tmpfs -o noexec none \"$1\" && cp \"$2\" \"$1/node\" && "
+                 "chmod 755 \"$1/node\" && [ \"$(stat -c %a \"$1/node\")\" = 755 ] && "
+                 "! \"$1/node\" 2>/dev/null || exit 9\n"
+                 more " exec \"$3\"")
+            "_" dir (fake c "bin/node") (ctx-elf c))))
+
+  ;; A node of mode 755 that its mount forbids to execute is passed over in PATH and refused as NODE_BIN.
+  (def check-noexec ((c Ctx) (dir str) (bin str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((able (sh/exec-timeout 20 nil (list "/usr/bin/unshare" "--user" "--map-root-user" "--mount" "/bin/sh" "-c"
+                                              "mount -t tmpfs -o noexec none \"$1\"" "_" (ctx-dir c)) "")))
+      (if (not (fx= (at able 0) 0))
+        (progn (print (cat "[SKIP] bench_g4: noexec mount: " (at able 2))) t)
+        (and (chk (sh/mkdir-p dir) "mkdir")
+             (expect-pass c "PATH with a node on a noexec mount" (run-noexec c dir "PATH=$1:$tools") t)
+             (chk (has-text (read-file (fake c "log")) (cat bin "/node bench/games")) "wrong node after one on noexec")
+             (expect-early c "NODE_BIN on a noexec mount" (run-noexec c dir "PATH=$tools NODE_BIN=$1/node")
+                           "NODE_BIN does not name an executable file: "))))))

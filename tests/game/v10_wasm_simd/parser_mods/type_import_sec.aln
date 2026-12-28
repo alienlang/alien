@@ -1,0 +1,36 @@
+;;; tests/game/v10_wasm_simd/parser_mods/type_import_sec.aln -- Type and import section parsers for v10_wasm_simd.parser.
+
+(module v10_wasm_simd.parser_mods.type_import_sec
+  (import v10_wasm_simd.parser_mods.leb :only (read-uleb skip-fixed skip-valtype))
+  (export parse-import-sec parse-type-sec parse-type-vts)
+
+  ;; Parse valtype sequence inside type section, returning (next-pos . saw-v128).
+  (def parse-type-vts ((sec str) (p i64) (n i64) (end i64) (saw bool)) -> (pair i64 bool)
+    (if (fx<= n 0) (cons p saw)
+      (parse-type-vts sec (skip-valtype sec p end) (fx- n 1) end (or saw (and (fx< p end) (fx= (byte sec p) 123))))))
+
+  ;; Parse Wasm Type section (id 1), returning saw-v128 flag.
+  (def parse-type-sec ((sec str) (p i64) (cnt i64) (end i64) (saw bool)) -> bool
+    (if (fx<= cnt 0) (if (fx= p end) saw (error "trailing bytes in type section"))
+      (let* ((_ (if (or (fx>= p end) (not (fx= (byte sec p) 96))) (error "Unsupported type tag") 0))
+             (rp (read-uleb sec (fx+ p 1) end)) (r1 (parse-type-vts sec (cdr rp) (car rp) end saw))
+             (rr (read-uleb sec (car r1) end)) (r2 (parse-type-vts sec (cdr rr) (car rr) end (cdr r1))))
+        (parse-type-sec sec (car r2) (fx- cnt 1) end (cdr r2)))))
+
+  ;; Skip table/memory limits inside import section.
+  (def- skip-limits ((sec str) (p i64) (end i64)) -> i64
+    (let* ((_ (if (fx>= p end) (error "truncated limits") 0)) (fl (byte sec p)) (p1 (cdr (read-uleb sec (fx+ p 1) end))))
+      (if (not (fx= (fxand fl 1) 0)) (cdr (read-uleb sec p1 end)) p1)))
+
+  ;; Parse Wasm Import section (id 2), returning (imported-funcs . saw-v128).
+  (def parse-import-sec ((sec str) (p i64) (cnt i64) (end i64) (imps i64) (saw bool)) -> (pair i64 bool)
+    (if (fx<= cnt 0) (if (fx= p end) (cons imps saw) (error "trailing bytes in import section"))
+      (let* ((rm (read-uleb sec p end)) (p1 (skip-fixed (cdr rm) end (car rm)))
+             (rn (read-uleb sec p1 end)) (p2 (skip-fixed (cdr rn) end (car rn)))
+             (_ (if (fx>= p2 end) (error "truncated import desc") 0)) (kind (byte sec p2)) (p3 (fx+ p2 1)))
+        (cond
+          ((fx= kind 0) (parse-import-sec sec (cdr (read-uleb sec p3 end)) (fx- cnt 1) end (fx+ imps 1) saw))
+          ((fx= kind 1) (parse-import-sec sec (skip-limits sec (skip-fixed p3 end 1) end) (fx- cnt 1) end imps saw))
+          ((fx= kind 2) (parse-import-sec sec (skip-limits sec p3 end) (fx- cnt 1) end imps saw))
+          ((fx= kind 3) (parse-import-sec sec (skip-fixed (skip-valtype sec p3 end) end 1) (fx- cnt 1) end imps (or saw (and (fx< p3 end) (fx= (byte sec p3) 123)))))
+          (t (error (cat "Unsupported import kind " (str kind)))))))))

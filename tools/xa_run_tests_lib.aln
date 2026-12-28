@@ -1464,6 +1464,14 @@
       "tests/game/test_ios_native_bridge_mods/runs.aln"
       "tests/game/test_ios_native_bridge_mods/support.aln"
       "tests/game/test_swarm_gliese_mods/stepping.aln"
+      "tests/game/bench_g4/places_mods/node_modes.aln"
+      "tests/game/bench_g4/places_mods/node_noexec.aln"
+      "tests/game/bench_runner/bridge_mods/javascript_replies.aln"
+      "tests/game/bench_runner/bridge_mods/javascript_source.aln"
+      "tests/game/v10_wasm_simd/parser_mods/global_export_name_sec.aln"
+      "tests/game/v10_wasm_simd/parser_mods/type_import_sec.aln"
+      "tests/game/v10_wasm_simd/runtime_mods/results.aln"
+      "tests/game/v10_wasm_simd/runtime_mods/shim.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
