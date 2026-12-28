@@ -24,8 +24,7 @@
 
 ;; Step callback bridging FullState to full-step-raw.
 (def- full-step-cb ((st fstep/FullState) (raw str)) -> (pair fstep/FullState (pair str bool))
-  (let ((out (fstep/full-step-raw st raw)))
-    (cons (fstep/fullstepout-state out) (cons (fstep/fullstepout-resp out) (fstep/fullstepout-poisoned out)))))
+  (full-step-result (fstep/full-step-raw st raw)))
 
 ;; Trusted one-use C host verification of `(TC, slot_tok, db_incarnation_id, pending_import_id)` before wrap.
 (extern-c host-vec-consume-bind "adm_host_vec_consume_pending_bind"
@@ -71,6 +70,7 @@
   (full-cache-result st (loc/fast-range-body-vcache (sstep/searchstate-core (fstep/fullstate-search st)) tid lo hi lim)))
 
 ;; Zero-GC read-only arena fast path for `OP-VECTOR-SEARCH` (returns `rlen > 0` on hit, or `-999` to fall back).
+;; Check the little-endian ADMQ magic and opcode in caller memory before entering the arena.
 (def- try-fast-vec-search-into ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
   (if (or (not (fixnump h)) (not (fixnump req-len)) (not (fixnump cap))
           (fx< req-len (pr/ADMP-MIN-BYTES)) (fx> req-len (pr/ADMQ-MAX-BYTES))
@@ -80,32 +80,32 @@
       (if (or (null slot) (not (fx= (sl/ffislot-state slot) (sl/ADM-SLOT-IDLE))))
         -999
         (let* ((st (sl/ffislot-payload slot))
-               (c (sstep/searchstate-core (fstep/fullstate-search st))))
+               (ss0 (fstep/fullstate-search st))
+               (c (sstep/searchstate-core ss0)))
           (if (or (not (ss/phase-readable-p (core/corestate-phase c)))
                   (ss/r2extstate-ckpt-active (core/corestate-r2 c))
                   (not (fx= (core/corestate-last-staged-lsn c) 0))
                   (not (null (core/corestate-last-published-ops c)))
                   (not (null (core/corestate-last-dropped-pks c))))
             -999
-            (with-arena
-              (let* ((hdr16 (ffi-read-str req-ptr 16))
-                     (op (bytes-u32-at hdr16 12)))
-                (if (or (not (equal (sub hdr16 0 4) "ADMQ"))
-                        (and (not (fx= op (pr/OP-VECTOR-SEARCH))) (not (fx= op (pr/OP-SEARCH)))))
-                  -999
+            (let ((op (ffi-read-u32 req-ptr 12)))
+              (if (or (not (fx= (ffi-read-u32 req-ptr 0) 1364018241))
+                      (and (not (fx= op (pr/OP-VECTOR-SEARCH))) (not (fx= op (pr/OP-SEARCH)))))
+                -999
+                (with-arena
                   (let* ((raw (ffi-read-str req-ptr req-len))
                          (out (fstep/full-step-raw st raw))
                          (st1 (fstep/fullstepout-state out))
-                         (ss0 (fstep/fullstate-search st))
                          (ss1 (fstep/fullstate-search st1))
                          (resp (fstep/fullstepout-resp out))
                          (rlen (len resp)))
                     (if (or (fstep/fullstepout-poisoned out)
-                            (not (eq (sstep/searchstate-core ss1) c))
-                            (not (eq (sstep/searchstate-indexes ss1) (sstep/searchstate-indexes ss0)))
-                            (not (eq (sstep/searchstate-caches ss1) (sstep/searchstate-caches ss0)))
-                            (not (eq (fstep/fullstate-vectors st1) (fstep/fullstate-vectors st)))
-                            (not (eq (fstep/fullstate-vec-tids st1) (fstep/fullstate-vec-tids st)))
+                            (and (not (eq st1 st))
+                                 (or (not (eq (sstep/searchstate-core ss1) c))
+                                     (not (eq (sstep/searchstate-indexes ss1) (sstep/searchstate-indexes ss0)))
+                                     (not (eq (sstep/searchstate-caches ss1) (sstep/searchstate-caches ss0)))
+                                     (not (eq (fstep/fullstate-vectors st1) (fstep/fullstate-vectors st)))
+                                     (not (eq (fstep/fullstate-vec-tids st1) (fstep/fullstate-vec-tids st)))))
                             (fx< rlen (pr/ADMP-MIN-BYTES))
                             (fx> rlen (pr/ADMR-MAX-BYTES))
                             (fx< cap rlen))

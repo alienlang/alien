@@ -1,9 +1,8 @@
 ;;; Thin !ffi native serve-loop embedding shell for iOS, Android, and Linux builds of AlienDB Mobile
 ;;; (docs/ALIEN-DB-MOBILE-DESIGN.md sections 5.2 option B, 5.4, 5.6, 15.2 G-R1 native contingency).
 ;;; Holds FfiSlotTable as a tail-recursive loop variable on the dedicated DB thread (100% GC-rooted, zero defvar,
-;;; zero ffi-state-get/set). Commands arrive as a 24-byte LE struct (op:i64, handle:i64, len_or_cap:i64) read via
-;;; ffi-read-str and validated with exact signed 61-bit range checks, so arbitrary 64-bit host values never trap
-;;; inside extern-c return narrowing and cleanly yield ADM-ABI-ERR-RANGE (-4).
+;;; zero ffi-state-get/set). Commands arrive as a 24-byte LE struct (op:i64, handle:i64, len_or_cap:i64).
+;;; The scalar decoder checks the signed 61-bit range before assembling each value.
 ;;; Trap behavior (section 5.6): if an Alien trap unwinds adm_serve_loop without calling adm_host_post_reply, the C
 ;;; glue detects the trap via alien_last_error() != NULL on the DB thread exit and runs the section 9 trap drain.
 (module db_mobile.ffi_serve_native
@@ -26,29 +25,26 @@
   (extern-c host-post-reply "adm_host_post_reply" ((ctx c-ptr) (rc i64)) -> i32)
 
   ;; Execute one ADM-CMD-EXEC command on tbl and return (updated-table . reply-code).
-  (def- (run-exec s) ((tbl (sl/FfiSlotTable s)) (h i64) (h-ok bool) (ptr int) (n i64) (n-ok bool)
+  (def- (run-exec s) ((tbl (sl/FfiSlotTable s)) (h (? i64)) (ptr int) (n (? i64))
                       (step-fn (fn (s str) (pair s (pair str bool))))) -> (pair (sl/FfiSlotTable s) i64) !ffi
-    (if (or (not h-ok) (not n-ok))
+    (if (or (null h) (null n))
       (cons tbl (sl/ADM-ABI-ERR-RANGE))
-      (let ((chk-h (sl/ffi-table-get-for-exec tbl h))
-            (len-rc (sl/ffi-check-exec-len n nil)))
-        (cond
-          ((fx< (car chk-h) 0) (cons tbl (car chk-h)))
-          ((fx< len-rc 0) (cons tbl len-rc))
-          ((ffi-ptr-null? ptr) (cons tbl (sl/ADM-ABI-ERR-SPAN)))
-          (t
-           (let ((slot (cdr chk-h)))
-             (if (null slot)
-               (cons tbl (sl/ADM-ABI-ERR-BAD-HANDLE))
-               (let* ((hid (sl/ffislot-handle slot))
-                      (raw (ffi-read-str ptr len-rc))
-                      (out (funcall step-fn (sl/ffislot-payload slot) raw)))
-                 (sl/ffi-table-commit-exec tbl hid (car out) (car (cdr out)) (cdr (cdr out)))))))))))
+      (let* ((chk (sl/ffi-table-get-for-exec tbl h))
+             (slot (cdr chk)))
+        (if (null slot)
+          (cons tbl (car chk))
+          (let ((len-rc (sl/ffi-check-exec-len n nil)))
+            (cond
+              ((fx< len-rc 0) (cons tbl len-rc))
+              ((ffi-ptr-null? ptr) (cons tbl (sl/ADM-ABI-ERR-SPAN)))
+              (t
+               (let ((out (funcall step-fn (sl/ffislot-payload slot) (ffi-read-str ptr len-rc))))
+                 (sl/ffi-table-commit-exec tbl (sl/ffislot-handle slot) (car out) (car (cdr out)) (cdr (cdr out)))))))))))
 
   ;; Execute one ADM-CMD-READ command on tbl and return (updated-table . reply-code).
-  (def- (run-read s) ((tbl (sl/FfiSlotTable s)) (h i64) (h-ok bool) (dst int) (cap i64) (c-ok bool))
+  (def- (run-read s) ((tbl (sl/FfiSlotTable s)) (h (? i64)) (dst int) (cap (? i64)))
       -> (pair (sl/FfiSlotTable s) i64) !ffi
-    (if (or (not h-ok) (not c-ok))
+    (if (or (null h) (null cap))
       (cons tbl (sl/ADM-ABI-ERR-RANGE))
       (let* ((chk (sl/ffi-table-check-read tbl h cap))
              (rc (car chk)))
@@ -56,39 +52,47 @@
           ((fx< rc 0) (cons tbl rc))
           ((and (fx> rc 0) (ffi-ptr-null? dst)) (cons tbl (sl/ADM-ABI-ERR-SPAN)))
           (t
-           (let ((resp (cdr chk)))
-             (ffi-write-bytes dst rc resp)
-             (cons (sl/ffi-table-consume-read tbl h) rc)))))))
+           (ffi-write-bytes dst rc (cdr chk))
+           (cons (sl/ffi-table-consume-read tbl h) rc))))))
 
   ;; Dispatch core serve-loop opcodes 1..4 (open/exec/read/close) on tbl.
-  (def- (dispatch-core-op s) ((ctx int) (tbl (sl/FfiSlotTable s)) (op i64) (h i64) (h-ok bool)
-                              (n i64) (n-ok bool) (init-fn (fn () s))
+  (def- (dispatch-core-op s) ((ctx int) (tbl (sl/FfiSlotTable s)) (op i64) (h (? i64))
+                              (n (? i64)) (init-fn (fn () s))
                               (step-fn (fn (s str) (pair s (pair str bool))))) -> (pair (sl/FfiSlotTable s) i64) !ffi
     (cond
       ((fx= op (sl/ADM-CMD-OPEN)) (sl/ffi-table-open tbl (funcall init-fn)))
-      ((fx= op (sl/ADM-CMD-EXEC)) (run-exec tbl h h-ok (host-cmd-ptr ctx) n n-ok step-fn))
-      ((fx= op (sl/ADM-CMD-READ)) (run-read tbl h h-ok (host-cmd-ptr ctx) n n-ok))
-      ((fx= op (sl/ADM-CMD-CLOSE)) (if (not h-ok) (cons tbl (sl/ADM-ABI-ERR-RANGE)) (sl/ffi-table-close tbl h)))
+      ((fx= op (sl/ADM-CMD-EXEC)) (run-exec tbl h (host-cmd-ptr ctx) n step-fn))
+      ((fx= op (sl/ADM-CMD-READ)) (run-read tbl h (host-cmd-ptr ctx) n))
+      ((fx= op (sl/ADM-CMD-CLOSE)) (if (null h) (cons tbl (sl/ADM-ABI-ERR-RANGE)) (sl/ffi-table-close tbl h)))
       (t (cons tbl (sl/ADM-ABI-ERR-RANGE)))))
 
-  ;; Decode directly into the dispatcher, keeping shutdown and malformed opcodes distinct.
-  (defmacro with-command (ctx scratch read-raw op h h-ok n n-ok body)
-    `(if (fx= (host-wait-cmd ,ctx ,scratch) 0)
-       (progn (host-post-reply ,ctx 0) 0)
-       (let ((raw# ,read-raw))
-         (bind (op# op-ok#) (sl/ffi-read-i61 raw# 0)
-           (bind (,h ,h-ok) (sl/ffi-read-i61 raw# 8)
-             (bind (,n ,n-ok) (sl/ffi-read-i61 raw# 16)
-               (if (and op-ok# (fx= op# (sl/ADM-CMD-SHUTDOWN)))
-                 (progn (host-post-reply ,ctx 0) 0)
-                 (let ((,op (if op-ok# op# -1)))
-                   ,body))))))))
+  ;; Check the signed high word before loading the low word so out-of-range fields never allocate a BigInt.
+  (def- read-command-i61 ((scratch int) (off i64)) -> (? i64) !ffi
+    (let ((hi (ffi-read-i32 scratch (fx+ off 4))))
+      (if (or (fx< hi -268435456) (fx> hi 268435455))
+        nil
+        (fxor (fxshl hi 32) (ffi-read-u32 scratch off)))))
+
+  ;; Only opcodes with a zero high word are recognized, including shutdown.
+  (def- read-command-op ((scratch int)) -> i64 !ffi
+    (if (fx= (ffi-read-u32 scratch 4) 0) (ffi-read-u32 scratch 0) -1))
+
+  ;; Read fields from host scratch, keeping shutdown and malformed opcodes distinct.
+  (defmacro with-command (ctx scratch op h n body)
+    `(let ((,op (if (fx= (host-wait-cmd ,ctx ,scratch) 0)
+                   (sl/ADM-CMD-SHUTDOWN)
+                   (read-command-op ,scratch))))
+       (if (fx= ,op (sl/ADM-CMD-SHUTDOWN))
+         (progn (host-post-reply ,ctx 0) 0)
+         (let ((,h (read-command-i61 ,scratch 8))
+               (,n (read-command-i61 ,scratch 16)))
+           ,body))))
 
   ;; Tail-recursive command dispatch loop keeping tbl live on the DB thread.
   (def- (serve-loop s) ((ctx int) (scratch int) (tbl (sl/FfiSlotTable s)) (init-fn (fn () s))
                         (step-fn (fn (s str) (pair s (pair str bool))))) -> i64 !ffi
-    (with-command ctx scratch (ffi-read-str scratch 24) op h h-ok n n-ok
-      (let ((reply (dispatch-core-op ctx tbl op h h-ok n n-ok init-fn step-fn)))
+    (with-command ctx scratch op h n
+      (let ((reply (dispatch-core-op ctx tbl op h n init-fn step-fn)))
           (host-post-reply ctx (cdr reply))
           (serve-loop ctx scratch (car reply) init-fn step-fn))))
 
@@ -103,9 +107,9 @@
           (serve-loop ctx scratch (sl/ffi-table-empty 64) init-fn step-fn)))))
 
   ;; Execute serve-loop opcode 22 (`ADM_CMD_VEC_BIND`: bind host incarnation id on handle `h`).
-  (def- (run-vec-bind s) ((tbl (sl/FfiSlotTable s)) (h i64) (h-ok bool) (inc i64) (inc-ok bool)
+  (def- (run-vec-bind s) ((tbl (sl/FfiSlotTable s)) (h i64) (inc i64)
                           (bind-fn (fn (s i64) (res/Result s i64)))) -> (pair (sl/FfiSlotTable s) i64)
-    (if (or (not h-ok) (not inc-ok) (fx<= inc 0))
+    (if (fx<= inc 0)
       (cons tbl (sl/ADM-ABI-ERR-RANGE))
       (let ((chk (sl/ffi-table-get-for-exec tbl h)))
         (if (fx< (car chk) 0)
@@ -118,55 +122,50 @@
                 ((res/Ok new-p) (cons (sl/ffi-table-replace-idle tbl (sl/ffislot-handle slot) new-p) 0)))))))))
 
   ;; Execute serve-loop opcode 23 (`ADM_CMD_VEC_REOPEN_HEAP`: up to 64 MiB heap attach, receipt via ADM-CMD-READ).
-  (def- (run-vec-reopen-heap s) ((tbl (sl/FfiSlotTable s)) (scratch int) (h i64) (h-ok bool)
-                                 (raw-ptr int) (raw-len i64) (n-ok bool)
+  (def- (run-vec-reopen-heap s) ((tbl (sl/FfiSlotTable s)) (scratch int) (h i64)
+                                 (raw-ptr int) (raw-len i64)
                                  (owner-fn (fn (s i64 str) bool))
                                  (reopen-fn (fn (s i64 i64 i64 i64 str ext-bytes bool) (pair s (pair str bool)))))
       -> (pair (sl/FfiSlotTable s) i64) !ffi
-    (if (or (not h-ok) (not n-ok))
-      (cons tbl (sl/ADM-ABI-ERR-RANGE))
-      (let ((chk (sl/ffi-table-get-for-exec tbl h)))
-        (cond
-          ((fx< (car chk) 0) (cons tbl (car chk)))
-          ((or (fx< raw-len 84) (fx> raw-len 67108864) (ffi-ptr-null? raw-ptr))
-           (cons tbl (sl/ADM-ABI-ERR-SPAN)))
-          (t
-           (let ((slot (cdr chk)))
-             (if (null slot)
-               (cons tbl (sl/ADM-ABI-ERR-BAD-HANDLE))
-               (let* ((sc-raw (ffi-read-str scratch 320))
-                      (mlen (bytes-u32-at sc-raw 24)))
-                 (if (or (fx< mlen 47) (fx> mlen 292))
-                   (cons tbl (sl/ADM-ABI-ERR-SPAN))
-                   (bind (mok inc sid tid mb fl imp) (sl/ffi-decode-vec-meta (sub sc-raw 28 (fx+ 28 mlen)))
-                     (if (or (not mok) (not (funcall owner-fn (sl/ffislot-payload slot) inc imp)))
-                       (cons tbl (sl/ADM-ABI-ERR-BAD-HANDLE))
-                       (let* ((eb (ext-bytes-from-str (ffi-read-str raw-ptr raw-len)))
-                              (out (funcall reopen-fn (sl/ffislot-payload slot) sid tid mb fl imp eb nil)))
-                         (sl/ffi-table-commit-exec tbl (sl/ffislot-handle slot) (car out)
-                                                   (car (cdr out)) (cdr (cdr out)))))))))))))))
+    (let ((chk (sl/ffi-table-get-for-exec tbl h)))
+      (cond
+        ((fx< (car chk) 0) (cons tbl (car chk)))
+        ((or (fx< raw-len 84) (fx> raw-len 67108864) (ffi-ptr-null? raw-ptr))
+         (cons tbl (sl/ADM-ABI-ERR-SPAN)))
+        (t
+         (let ((slot (cdr chk)))
+           (if (null slot)
+             (cons tbl (sl/ADM-ABI-ERR-BAD-HANDLE))
+             (let ((mlen (ffi-read-u32 scratch 24)))
+               (if (or (fx< mlen 47) (fx> mlen 292))
+                 (cons tbl (sl/ADM-ABI-ERR-SPAN))
+                 (bind (mok inc sid tid mb fl imp) (sl/ffi-decode-vec-meta (ffi-read-str (ffi-ptr-add scratch 28) mlen))
+                   (if (or (not mok) (not (funcall owner-fn (sl/ffislot-payload slot) inc imp)))
+                     (cons tbl (sl/ADM-ABI-ERR-BAD-HANDLE))
+                     (let* ((eb (ext-bytes-from-str (ffi-read-str raw-ptr raw-len)))
+                            (out (funcall reopen-fn (sl/ffislot-payload slot) sid tid mb fl imp eb nil)))
+                       (sl/ffi-table-commit-exec tbl (sl/ffislot-handle slot) (car out)
+                                                 (car (cdr out)) (cdr (cdr out))))))))))))))
 
   ;; Execute serve-loop opcode 24/25 (`ADM_CMD_VEC_REBUILD` / `ADM_CMD_VEC_DROP`, receipt via ADM-CMD-READ).
-  (def- (run-vec-op s) ((tbl (sl/FfiSlotTable s)) (h i64) (h-ok bool) (sid i64) (s-ok bool)
+  (def- (run-vec-op s) ((tbl (sl/FfiSlotTable s)) (h i64) (sid i64)
                         (op-fn (fn (s i64) (pair s (pair str bool))))) -> (pair (sl/FfiSlotTable s) i64)
-    (if (or (not h-ok) (not s-ok))
-      (cons tbl (sl/ADM-ABI-ERR-RANGE))
-      (let ((chk (sl/ffi-table-get-for-exec tbl h)))
-        (if (fx< (car chk) 0)
-          (cons tbl (car chk))
-          (let ((slot (cdr chk)))
-            (if (null slot)
-              (cons tbl (sl/ADM-ABI-ERR-BAD-HANDLE))
-              (let ((out (funcall op-fn (sl/ffislot-payload slot) sid)))
-                (sl/ffi-table-commit-exec tbl (sl/ffislot-handle slot) (car out)
-                                          (car (cdr out)) (cdr (cdr out))))))))))
+    (let ((chk (sl/ffi-table-get-for-exec tbl h)))
+      (if (fx< (car chk) 0)
+        (cons tbl (car chk))
+        (let ((slot (cdr chk)))
+          (if (null slot)
+            (cons tbl (sl/ADM-ABI-ERR-BAD-HANDLE))
+            (let ((out (funcall op-fn (sl/ffislot-payload slot) sid)))
+              (sl/ffi-table-commit-exec tbl (sl/ffislot-handle slot) (car out)
+                                        (car (cdr out)) (cdr (cdr out)))))))))
 
   ;; Execute serve-loop opcode 26 (`ADM_CMD_VEC_EXPORT`: writes certified ADMH v1 up to 64 MiB into dst[0..cap)).
-  (def- (run-vec-export s) ((tbl (sl/FfiSlotTable s)) (scratch int) (h i64) (h-ok bool)
-                            (dst int) (cap i64) (c-ok bool)
+  (def- (run-vec-export s) ((tbl (sl/FfiSlotTable s)) (scratch int) (h i64)
+                            (dst int) (cap i64)
                             (export-fn (fn (s i64) (pair (? s) (res/Result str i64)))))
       -> (pair (sl/FfiSlotTable s) i64) !ffi
-    (if (or (not h-ok) (not c-ok) (fx< cap 0) (fx> cap 67108864))
+    (if (or (fx< cap 0) (fx> cap 67108864))
       (cons tbl (sl/ADM-ABI-ERR-RANGE))
       (let ((chk (sl/ffi-table-get-for-exec tbl h)))
         (if (fx< (car chk) 0)
@@ -174,21 +173,22 @@
           (let ((slot (cdr chk)))
             (if (null slot)
               (cons tbl (sl/ADM-ABI-ERR-BAD-HANDLE))
-              (bind (sid s-ok) (sl/ffi-read-i61 (ffi-read-str scratch 32) 24)
-                (if (not s-ok)
+              (let ((sid (read-command-i61 scratch 24)))
+                (if (null sid)
                   (cons tbl (sl/ADM-ABI-ERR-RANGE))
                   (let* ((er (funcall export-fn (sl/ffislot-payload slot) sid))
                          (upd-p (car er))
                          (tbl1 (if (null upd-p) tbl (sl/ffi-table-replace-idle tbl (sl/ffislot-handle slot) upd-p))))
-                    (match (cdr er)
-                      ((res/Err ecode) (cons tbl1 ecode))
-                      ((res/Ok raw)
-                       (let ((rlen (len raw)))
-                         (cond
-                           ((fx> rlen 67108864) (cons tbl1 (sl/ADM-ABI-ERR-TOO-LARGE)))
-                           ((fx< cap rlen) (cons tbl1 (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS)))))
-                           ((and (fx> rlen 0) (ffi-ptr-null? dst)) (cons tbl1 (sl/ADM-ABI-ERR-SPAN)))
-                           (t (progn (ffi-write-bytes dst rlen raw) (cons tbl1 rlen))))))))))))))))
+                    (cons tbl1
+                          (match (cdr er)
+                            ((res/Err ecode) ecode)
+                            ((res/Ok raw)
+                             (let ((rlen (len raw)))
+                               (cond
+                                 ((fx> rlen 67108864) (sl/ADM-ABI-ERR-TOO-LARGE))
+                                 ((fx< cap rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))
+                                 ((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
+                                 (t (ffi-write-bytes dst rlen raw) rlen)))))))))))))))
 
   ;; Tail-recursive full-profile command loop supporting standard ops plus vector lifecycle opcodes 22..26.
   (def- (serve-loop-vec s) ((ctx int) (scratch int) (tbl (sl/FfiSlotTable s)) (init-fn (fn () s))
@@ -199,15 +199,17 @@
                             (rebuild-fn (fn (s i64) (pair s (pair str bool))))
                             (drop-fn (fn (s i64) (pair s (pair str bool))))
                             (export-fn (fn (s i64) (pair (? s) (res/Result str i64))))) -> i64 !ffi
-    (with-command ctx scratch (ffi-read-str scratch 24) op h h-ok n n-ok
+    (with-command ctx scratch op h n
       (let ((reply (cond
-                       ((fx= op 22) (run-vec-bind tbl h h-ok n n-ok bind-fn))
+                       ((fx< op 22) (dispatch-core-op ctx tbl op h n init-fn step-fn))
+                       ((or (null h) (null n)) (cons tbl (sl/ADM-ABI-ERR-RANGE)))
+                       ((fx= op 22) (run-vec-bind tbl h n bind-fn))
                        ((fx= op 23)
-                        (run-vec-reopen-heap tbl scratch h h-ok (host-cmd-ptr ctx) n n-ok owner-fn reopen-fn))
-                       ((fx= op 24) (run-vec-op tbl h h-ok n n-ok rebuild-fn))
-                       ((fx= op 25) (run-vec-op tbl h h-ok n n-ok drop-fn))
-                       ((fx= op 26) (run-vec-export tbl scratch h h-ok (host-cmd-ptr ctx) n n-ok export-fn))
-                       (t (dispatch-core-op ctx tbl op h h-ok n n-ok init-fn step-fn)))))
+                        (run-vec-reopen-heap tbl scratch h (host-cmd-ptr ctx) n owner-fn reopen-fn))
+                       ((or (fx= op 24) (fx= op 25))
+                        (run-vec-op tbl h n (if (fx= op 24) rebuild-fn drop-fn)))
+                       ((fx= op 26) (run-vec-export tbl scratch h (host-cmd-ptr ctx) n export-fn))
+                       (t (cons tbl (sl/ADM-ABI-ERR-RANGE))))))
           (host-post-reply ctx (cdr reply))
           (serve-loop-vec ctx scratch (car reply) init-fn step-fn bind-fn owner-fn reopen-fn rebuild-fn
                           drop-fn export-fn))))

@@ -88,9 +88,8 @@
                   (not (null (core/corestate-last-dropped-pks c))))
             -999
             (with-arena
-              (let ((hdr16 (ffi-read-str req-ptr 16)))
-                (if (or (not (equal (sub hdr16 0 4) "ADMQ"))
-                        (not (fx= (bytes-u32-at hdr16 12) (pr/OP-SEARCH))))
+              (if (or (not (fx= (ffi-read-u32 req-ptr 12) (pr/OP-SEARCH)))
+                      (not (fx= (ffi-read-u32 req-ptr 0) 1364018241)))
                   -999
                   (let* ((raw (ffi-read-str req-ptr req-len))
                          (out (sstep/search-step-raw st raw))
@@ -105,7 +104,7 @@
                             (fx> rlen (pr/ADMR-MAX-BYTES))
                             (fx< cap rlen))
                       -999
-                      (progn (ffi-write-bytes dst rlen resp) rlen))))))))))))
+                      (progn (ffi-write-bytes dst rlen resp) rlen)))))))))))
 
 ;; Lift a core step result into the enclosing search state and return the ABI callback payload.
 (def- search-core-result ((st sstep/SearchState) (out core/StepOut)) -> (pair sstep/SearchState (pair str bool))

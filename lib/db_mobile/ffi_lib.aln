@@ -188,45 +188,6 @@
     (let ((ve (r1-vp-err (ffi-handle-valid-p h))))
       (if (fx= ve 0) err ve)))
 
-  ;; Execute one ADMQ request on per-thread R1 handle h and write the ADMR response directly into dst[0..cap)
-  ;; when it fits (saving an extra FFI call and FfiSlot transition). If cap < rlen, leaves the handle in
-  ;; ResponsePending and returns -(rlen + 64) so r1-adm-read can drain it.
-  (def (r1-adm-exec-into s) ((h int) (req-ptr int) (req-len int) (dst int) (cap int)
-                             (step-fn (fn (s str) (pair s (pair str bool))))) -> i64 !ffi
-    (if (not (fixnump h))
-      (sl/ADM-ABI-ERR-RANGE)
-      (let* ((len-rc (sl/ffi-check-exec-len req-len nil))
-             (cap-rc (sl/ffi-check-read-cap cap))
-             (span-err (cond ((fx< len-rc 0) len-rc)
-                             ((fx< cap-rc 0) cap-rc)
-                             ((ffi-ptr-null? req-ptr) (sl/ADM-ABI-ERR-SPAN))
-                             (t 0))))
-        (cond
-          ((not (fx= span-err 0)) (r1-exec-error h span-err))
-          (t
-           (bind (slot ec) (r1-take-idle h)
-             (if (null slot)
-               (if (fx= ec (sl/ADM-ABI-ERR-BUSY)) (r1-exec-error h ec) ec)
-               (let* ((raw (ffi-read-str req-ptr len-rc))
-                      (out (funcall step-fn (sl/ffislot-payload slot) raw))
-                      (new-p (car out))
-                      (resp (car (cdr out)))
-                      (pois (cdr (cdr out)))
-                      (rlen (len resp)))
-                 (cond
-                   ((or (fx< rlen (pr/ADMP-MIN-BYTES)) (fx> rlen (pr/ADMR-MAX-BYTES)))
-                    (progn (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED)))
-                   ((or (fx< cap-rc rlen) (ffi-ptr-null? dst))
-                    (if (fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-PENDING) resp pois new-p)) 1)
-                      (if (fx< cap-rc rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))) (sl/ADM-ABI-ERR-SPAN))
-                      (sl/ADM-ABI-ERR-POISONED)))
-                   (t
-                    (ffi-write-bytes dst rlen resp)
-                    (cond
-                      (pois (progn (ffi-handle-poison h) rlen))
-                      ((fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil new-p)) 1) rlen)
-                      (t (sl/ADM-ABI-ERR-POISONED)))))))))))))
-
   ;; Verify all bytes in foreign span ptr[off..end) are 0x00 (SIMD induction via ffi-memeq for >= 32 B; 0 heap alloc!).
   (def- ffi-all-zero-small-p ((ptr int) (off i64) (end i64)) -> bool !ffi
     (cond
@@ -314,6 +275,15 @@
             (values nil (r1-exec-error h ec) 0 0)
             (values slot ec len-rc cap-rc)))
         (values nil (r1-exec-error h span-err) 0 0))))
+
+  ;; Execute one ADMQ request and write the reply directly when it fits. Queue a short reply for r1-adm-read.
+  (def (r1-adm-exec-into s) ((h int) (req-ptr int) (req-len int) (dst int) (cap int)
+                             (step-fn (fn (s str) (pair s (pair str bool))))) -> i64 !ffi
+    (if (not (fixnump h)) (sl/ADM-ABI-ERR-RANGE)
+      (bind (slot ec len-rc cap-rc) (r1-preflight-exec h req-ptr req-len cap)
+        (if (null slot) ec
+          (let ((out (funcall step-fn (sl/ffislot-payload slot) (ffi-read-str req-ptr len-rc))))
+            (r1-finish-exec-into h dst cap-rc (car out) (car (cdr out)) (cdr (cdr out))))))))
 
   ;; Execute one ADMQ request on per-thread R1 handle h into dst[0..cap), with zero-64KiB-copy OP-OPEN-SELECT fast path.
   (def (r1-adm-exec-into-open s) ((h int) (req-ptr int) (req-len int) (dst int) (cap int)
