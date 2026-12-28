@@ -180,12 +180,11 @@
 (def xcl-a64-fast-save-off-p ((d i64)) -> bool
   (or (fx= d 16) (fx= d 24) (fx= d 80) (fx= d 96) (fx= d 136) (fx= d 144)))
 
-;; Callee-saved register keys tracked for identity preservation on shim policy `pol` (excluding `x28=TCB` on `pk >= 7`,
-;; `x29` caller FP on `pk == 8`, and `x19..x22` GC nil-cleared by `catch-f`/`catch-r`).
+;; Callee-saved keys for identity preservation on policy `pol` (HW leaves pk < 4 plus shims, excluding `x28=TCB` on
+;; `pk >= 7`, `x29` on `pk == 8`, and `x19..x22` GC nil-cleared by `catch-f`/`catch-r`; SysV/AAPCS64 only).
 (def xcl-shim-cs-regs ((arch str) pol)
   (let ((pk (at pol 0)) (sub (if (fx> (len pol) 2) (at pol 2) nil)))
     (cond
-      ((fx< pk 4) nil)
       ((equal arch "aarch64")
        (cond
          ((fx= pk 7) '(19 20 21 22 23 24 25 26 27 29 30 40 41 42 43 44 45 46 47))
@@ -199,15 +198,15 @@
 (def xcl-shim-cs-init ((arch str) pol)
   (xcl-mapl (lambda (r) (cons r (xcl-cs-id r))) (xcl-shim-cs-regs arch pol)))
 
-;; Verify every callee-saved register (and `x30`, plus special pointer identities `x28`/`x29`/`x9` on AArch64
-;; `pk 7..8` helpers) still holds its exact incoming identity at exit.
+;; Verify every callee-saved register still holds its exact incoming identity at exit (HW leaves and shims; the
+;; `pk 7..8` helpers also keep special pointer identities `x28`/`x29`/`x9`).
 (def xcl-shim-cs-check (cx (i i64) st)
   (let* ((pol (get cx "pol"))
          (pk (at pol 0))
          (bad (xcl-shim-cs-bad st (xcl-shim-cs-regs (get cx "arch") pol) nil))
          (cx1 (if (null bad) cx
                 (xcl-err-k cx i "cs-id"
-                  (cat "callee-saved/link register not preserved at shim exit: "
+                  (cat "callee-saved/link register not preserved at exit: "
                        (string-join (xcl-mapl (lambda (k) (xcl-kname cx k)) bad) ","))))))
     (cond
       ((and (fx= pk 7) (or (not (fx= (xcl-rv st 28) 11)) (not (fx= (xcl-rv st 9) 35))))
