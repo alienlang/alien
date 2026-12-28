@@ -2,6 +2,7 @@
 ;;; runtime_driver.aln, which calls static functions of the C runtime around them.
 
 (module w46_pure_drivers.run_driver
+  (import ml.cabi_harness :as ch)
   (import sh :as sh)
   (import str :as s)
   (import valgrind_support :as vgs)
@@ -88,7 +89,7 @@
       -> (list str) (!fs !fs-ro !exec)
     (let* ((rt (sh/path-join dir (cat "runtime-" tag ".o")))
            (keep (if (s/contains (must-run! "compiler version" (list cc "--version")) "clang")
-                   (list "-O0" "-femit-all-decls")
+                   (ch/clang-emit-all-decls-flags (list cc) (append (list "-Wall" "-Wextra" "-Werror") flags))
                    (list "-O1" "-fkeep-static-functions" "-fkeep-inline-functions")))
            (_c (must-run! "standalone build of alien_ml_rt.c"
                  (append (list cc "-std=c11" "-g" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"

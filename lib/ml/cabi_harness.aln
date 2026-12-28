@@ -30,6 +30,7 @@
           run-step!
           emit-ptx-overlays!
           ptx-overlay-cppflags
+          clang-emit-all-decls-flags
           compile-and-link-cabi!)
 
   ;; Result of POSIX shell-word tokenization: valid word list or syntax error.
@@ -341,6 +342,67 @@
   ;; C preprocessor flags selecting the generated PTX overlays emitted into dir.
   (def ptx-overlay-cppflags ((dir str)) -> (list str)
     (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" dir)))
+
+  ;; Probe cc with extra + flags on `#include <immintrin.h>` under -std=c11 -O0 -femit-all-decls.
+  (def- probe-emit-all-immintrin! ((cc (list str)) (extra (list str)) (flags (list str)))
+      -> (tuple i64 str) !exec
+    (let* ((cmd (append cc
+                        (append (list "-std=c11")
+                                (append extra
+                                        (append flags
+                                                (list "-include" "immintrin.h" "-S" "-x" "c"
+                                                      "/dev/null" "-o" "/dev/null"))))))
+           (r (sh/exec-cmd cmd ""))
+           (diag (string-join (s/split-ws (cat (at r 1) " " (at r 2))) " ")))
+      (vec (at r 0) diag)))
+
+  ;; True when a Clang -femit-all-decls diagnostic is the Clang-18 amxintrin.h bug where an
+  ;; unannotated __tile_* wrapper inlines an always_inline _tile_*_internal needing an amx-* feature.
+  (def- clang-amx-emit-all-diag-p ((diag str)) -> bool
+    (and (s/contains diag "amxintrin.h")
+         (s/contains diag "requires target feature 'amx-")))
+
+  ;; True when a Clang diagnostic fails because <immintrin.h> emits -Winvalid-feature-combination under -Werror.
+  (def- clang-ifc-diag-p ((diag str)) -> bool
+    (s/contains diag "-Winvalid-feature-combination"))
+
+  ;; Try candidate flag lists on cc + extra, returning the first that compiles <immintrin.h> cleanly (rc=0)
+  ;; or nil if none succeeds. When a candidate clears amxintrin.h but hits -Winvalid-feature-combination,
+  ;; also retries with -Wno-invalid-feature-combination before failing closed.
+  (def- try-emit-all-candidates! ((cc (list str)) (extra (list str)) (base (list str))
+                                  (cands (list (list str)))) -> (list str) !exec
+    (if (null cands)
+      nil
+      (let* ((cand (append base (car cands)))
+             (r (probe-emit-all-immintrin! cc extra cand)))
+        (cond
+          ((fx= (at r 0) 0) cand)
+          ((clang-ifc-diag-p (at r 1))
+           (let* ((cand2 (append cand (list "-Wno-invalid-feature-combination")))
+                  (r2 (probe-emit-all-immintrin! cc extra cand2)))
+             (if (fx= (at r2 0) 0)
+               cand2
+               (try-emit-all-candidates! cc extra base (cdr cands)))))
+          (t (try-emit-all-candidates! cc extra base (cdr cands)))))))
+
+  ;; Return Clang's `-O0 -femit-all-decls` flags augmented only when a live probe proves `<immintrin.h>`
+  ;; fails under Clang-18's amxintrin.h target-feature bug or `-Werror,-Winvalid-feature-combination`.
+  ;; Returns `("-O0" "-femit-all-decls")` unchanged on AArch64, unaffected Clangs, or unrelated errors.
+  (def clang-emit-all-decls-flags ((cc (list str)) (extra (list str))) -> (list str) !exec
+    (let* ((base (list "-O0" "-femit-all-decls"))
+           (r0 (probe-emit-all-immintrin! cc extra base))
+           (rc0 (at r0 0))
+           (d0 (at r0 1)))
+      (if (or (fx= rc0 0) (s/contains d0 "'immintrin.h' file not found"))
+        base
+        (let* ((amx5 (list "-mamx-tile" "-mamx-int8" "-mamx-bf16" "-mamx-fp16" "-mamx-complex"))
+               (amx3 (list "-mamx-tile" "-mamx-int8" "-mamx-bf16"))
+               (cands (cond
+                        ((clang-amx-emit-all-diag-p d0) (list amx5 amx3))
+                        ((clang-ifc-diag-p d0) (list (list "-Wno-invalid-feature-combination")))
+                        (t nil)))
+               (hit (try-emit-all-candidates! cc extra base cands)))
+          (if (null hit) base hit)))))
 
   ;; Compile C ABI shim object, compile Alien C-ABI object, and link the native test binary.
   (def compile-and-link-cabi! ((cc-cmd (list str)) (alien str) (lib-dir str)
