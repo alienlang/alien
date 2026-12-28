@@ -1,0 +1,92 @@
+;;; tests/media/webp_anim_enc_mods/layout_autocrop_crop.aln -- Auto-crop state machine parity and refusal checks.
+
+(module webp_anim_enc_mods.layout_autocrop_crop
+  (import result :as res)
+  (import image :as img)
+  (import webp :as webp)
+  (import webp_anim_enc :as anim)
+  (import webp_anim_enc_mods.fixtures :only (chk mk-solid-rgba with-rect-rgba frames-equal? decode-fold-frames))
+  (export test-autocrop)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Auto-crop state machine tests
+  ;; ---------------------------------------------------------------------------
+
+  ;; Tests auto-crop parity, odd origin rounding, 1x1 transparent no-op, sticky re-validation, and exact=nil refusal.
+  (def test-autocrop () -> i64
+    (let* ((base (mk-solid-rgba 32 32 40 80 120 255))
+           ;; Odd origin (5, 7) -> must round to even (4, 6)
+           (chg1 (with-rect-rgba base 5 7 3 3 250 10 10 255))
+           ;; Identical to chg1 -> 1x1 transparent no-op with blend=t
+           (chg2 chg1)
+           ;; Partial alpha blend=t bypass
+           (semi (mk-solid-rgba 32 32 10 200 10 128))
+           ;; Lossy frame F1 then lossless F2 then F3 == F0 (sticky re-validation)
+           (f0-solid (mk-solid-rgba 32 32 20 40 200 255))
+           (f1-lossy (mk-solid-rgba 32 32 220 30 30 255))
+           (f2-ll (mk-solid-rgba 32 32 30 210 50 255))
+           (o-off (anim/webp-anim-enc-default-opts 32 32))
+           (o-on (anim/animencopts-with-auto-crop o-off t))
+           (seq1 (list (anim/anim-frame-spec base 0 0 50 nil nil nil 75)
+                       (anim/anim-frame-spec chg1 0 0 60 nil nil nil 75)
+                       (anim/anim-frame-spec chg2 0 0 70 nil nil nil 75)
+                       (anim/anim-frame-spec semi 0 0 80 t nil nil 75)))
+           (f-seq1
+             (match (anim/webp-encode-anim seq1 o-off)
+               ((res/Err _) 1)
+               ((res/Ok w-off)
+                (match (anim/webp-encode-anim seq1 o-on)
+                  ((res/Err _) 1)
+                  ((res/Ok w-on)
+                   (match (decode-fold-frames w-off (webp/webp-anim-default-limits))
+                     ((res/Err _) 1)
+                     ((res/Ok fr-off)
+                      (match (decode-fold-frames w-on (webp/webp-anim-default-limits))
+                        ((res/Err _) 1)
+                        ((res/Ok fr-on)
+                         (let* ((fr1 (car (cdr fr-on)))
+                                (fr2 (car (cdr (cdr fr-on)))))
+                           (fx+ (chk (frames-equal? fr-off fr-on))
+                                (fx+ (chk (fx= (webp/webpframe-x fr1) 4))
+                                     (fx+ (chk (fx= (webp/webpframe-y fr1) 6))
+                                          (fx+ (chk (fx= (webp/webpframe-width fr2) 1))
+                                               (fx+ (chk (fx= (webp/webpframe-height fr2) 1))
+                                                    (fx+ (chk (fx= (webp/webpframe-blend fr2) 0))
+                                                         (chk (fx= (byte w-on 20) 18))))))))))))))))))
+           (seq2 (list (anim/anim-frame-spec f0-solid 0 0 30 nil nil nil 75)
+                       (anim/anim-frame-spec f1-lossy 0 0 30 nil nil t 80)
+                       (anim/anim-frame-spec f2-ll 0 0 30 nil nil nil 75)
+                       (anim/anim-frame-spec f0-solid 0 0 30 nil nil nil 75)))
+           (f-sticky
+             (match (anim/webp-encode-anim seq2 o-off)
+               ((res/Err _) 1)
+               ((res/Ok w-off)
+                (match (anim/webp-encode-anim seq2 o-on)
+                  ((res/Err _) 1)
+                  ((res/Ok w-on)
+                   (match (decode-fold-frames w-off (webp/webp-anim-default-limits))
+                     ((res/Err _) 1)
+                     ((res/Ok fr-off)
+                      (match (decode-fold-frames w-on (webp/webp-anim-default-limits))
+                        ((res/Err _) 1)
+                        ((res/Ok fr-on) (chk (frames-equal? fr-off fr-on)))))))))))
+           ;; Transparent RGB diff under alpha=0 must NOT be treated as unchanged.
+           (t0 (mk-solid-rgba 8 8 10 20 30 0))
+           (t1 (mk-solid-rgba 8 8 90 80 70 0))
+           (f-exact0
+             (match (anim/webp-encode-anim
+                      (list (anim/anim-frame-spec t0 0 0 40 nil nil nil 75)
+                            (anim/anim-frame-spec t1 0 0 40 nil nil nil 75))
+                      (anim/animencopts-with-auto-crop (anim/webp-anim-enc-default-opts 8 8) t))
+               ((res/Err _) 1)
+               ((res/Ok wire)
+                (match (decode-fold-frames wire (webp/webp-anim-default-limits))
+                  ((res/Err _) 1)
+                  ((res/Ok frs) (chk (img/image-equal? (webp/webpframe-image (car (cdr frs))) t1)))))))
+           (f-bad-exact
+             (match (anim/webp-encode-anim
+                      (list (anim/anim-frame-spec base 0 0 50 nil nil nil 75))
+                      (anim/animencopts-with-exact o-on nil))
+               ((res/Err msg) (chk (equal msg "webp-anim: auto-crop requires exact=true")))
+               ((res/Ok _) 1))))
+      (fx+ (fx+ f-seq1 f-sticky) (fx+ f-exact0 f-bad-exact)))))

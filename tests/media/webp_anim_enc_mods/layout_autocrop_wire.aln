@@ -1,0 +1,50 @@
+;;; tests/media/webp_anim_enc_mods/layout_autocrop_wire.aln -- Wire headers, flags, blending and dispose checks.
+
+(module webp_anim_enc_mods.layout_autocrop_wire
+  (import result :as res)
+  (import image_codec :as c)
+  (import webp :as webp)
+  (import webp_anim_enc :as anim)
+  (import webp_anim_enc_mods.fixtures :only (chk mk-solid-rgba))
+  (export test-wire-flags-and-blend)
+
+  ;; Tests 4-distinct-byte bg-argb wire order, loop-count, sub-frame offsets, blend, and dispose-bg.
+  (def test-wire-flags-and-blend () -> i64
+    (let* ((bg-argb 287454020) ;; 0x11223344: A=0x11 R=0x22 G=0x33 B=0x44
+           (f0 (mk-solid-rgba 12 10 200 100 50 255))
+           (f1 (mk-solid-rgba 12 10 0 0 255 128))
+           (f2 (mk-solid-rgba 12 10 10 250 10 255))
+           (opts (anim/animencopts-with-loop-count
+                   (anim/animencopts-with-bg-argb (anim/webp-anim-enc-default-opts 32 32) bg-argb) 7)))
+      (match (anim/webp-encode-anim
+               (list (anim/anim-frame-spec f0 4 6 50 nil t nil 75)
+                     (anim/anim-frame-spec f1 4 6 60 t nil nil 75)
+                     (anim/anim-frame-spec f2 8 8 70 nil nil nil 75))
+               opts)
+        ((res/Err _) 1)
+        ((res/Ok wire)
+         ;; ANIM starts at offset 30 ("ANIM" 30..33, size 34..37, BGRA 38..41, loop 42..43).
+         (let ((f-hdr (fx+ (chk (fx= (byte wire 20) 18))
+                           (fx+ (chk (fx= (byte wire 38) 68)) ;; B = 0x44
+                                (fx+ (chk (fx= (byte wire 39) 51)) ;; G = 0x33
+                                     (fx+ (chk (fx= (byte wire 40) 34)) ;; R = 0x22
+                                          (fx+ (chk (fx= (byte wire 41) 17)) ;; A = 0x11
+                                               (chk (fx= (c/u16le wire 42) 7)))))))))
+           (match (webp/webp-decode-anim wire (webp/webp-anim-default-limits))
+             ((res/Err _) 1)
+             ((res/Ok an)
+              (let* ((frs (webp/webpanimation-frames an))
+                     (fr0 (car frs))
+                     (fr1 (car (cdr frs)))
+                     (fr2 (car (cdr (cdr frs)))))
+                (fx+ f-hdr
+                     (fx+ (chk (fx= (webp/webpanimation-loop-count an) 7))
+                          (fx+ (chk (fx= (webp/webpanimation-bg-color an) 289682210)) ;; 0x11443322 RGBA
+                               (fx+ (chk (fx= (webp/webpframe-x fr0) 4))
+                                    (fx+ (chk (fx= (webp/webpframe-y fr0) 6))
+                                         (fx+ (chk (fx= (webp/webpframe-dispose fr0) 1))
+                                              (fx+ (chk (fx= (webp/webpframe-blend fr0) 1))
+                                                   (fx+ (chk (fx= (webp/webpframe-blend fr1) 0))
+                                                        (chk (fx= (webp/webpframe-x fr2) 8))))))))))))))))))
+
+)

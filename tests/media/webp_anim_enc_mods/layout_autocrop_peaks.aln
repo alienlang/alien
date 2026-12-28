@@ -1,0 +1,64 @@
+;;; tests/media/webp_anim_enc_mods/layout_autocrop_peaks.aln -- Peak accounting and tiny lossy exact-fit checks.
+
+(module webp_anim_enc_mods.layout_autocrop_peaks
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp :as webp)
+  (import webp_encode :as wll)
+  (import webp_anim_enc :as anim)
+  (import webp_anim_enc_mods.fixtures :only (chk mk-solid-rgba mk-solid-rgb))
+  (export test-peaks-and-layout)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Preset-6 & 16-bit peak, tiny <1024 B lossy exact-fit, 2048x2048 N3, wire headers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Tests preset-6 & 16-bit RGBA peak accounting, tiny <1024B lossy exact-fit L vs L-1, and N3 2048x2048.
+  (def test-peaks-and-layout () -> i64
+    (let* ((im16 (match (img/image-make 64 64 4 16 (u8-vec-make (fx* 4096 8) 128))
+                   ((res/Ok x) x) ((res/Err e) (error e))))
+           (p6-peak (wll/webp-encode-peak-mem 64 64 4096 (fx* 4096 8) 0 6 65536))
+           (o-p6 (anim/animencopts-with-vp8l-preset (anim/webp-anim-enc-default-opts 64 64) 6))
+           (f-p6 (fx+ (match (anim/webp-encode-anim
+                               (list (anim/anim-frame-spec im16 0 0 50 nil nil nil 75))
+                               (anim/animencopts-with-max-working-bytes o-p6 p6-peak))
+                        ((res/Err _) 1) ((res/Ok _) 0))
+                      (match (anim/webp-encode-anim
+                               (list (anim/anim-frame-spec im16 0 0 50 nil nil nil 75))
+                               (anim/animencopts-with-max-working-bytes o-p6 (fx- p6-peak 1)))
+                        ((res/Err _) 0) ((res/Ok _) 1))))
+           (tiny-rgb (mk-solid-rgb 16 16 100 150 200))
+           (tiny-spec (list (anim/anim-frame-spec tiny-rgb 0 0 40 nil nil t 50)))
+           (f-tiny (match (anim/webp-encode-anim tiny-spec (anim/webp-anim-enc-default-opts 16 16))
+                     ((res/Err _) 1)
+                     ((res/Ok w0)
+                      (let ((l (len w0)))
+                        (fx+ (chk (fx< l 1024))
+                             (fx+ (match (anim/webp-encode-anim
+                                           tiny-spec (anim/animencopts-with-max-output-bytes
+                                                       (anim/webp-anim-enc-default-opts 16 16) l))
+                                    ((res/Err _) 1) ((res/Ok _) 0))
+                                  (match (anim/webp-encode-anim
+                                           tiny-spec (anim/animencopts-with-max-output-bytes
+                                                       (anim/webp-anim-enc-default-opts 16 16) (fx- l 1)))
+                                    ((res/Err _) 0) ((res/Ok _) 1))))))))
+           (sub16 (mk-solid-rgba 16 16 10 200 30 255))
+           (f-n3 (match (anim/webp-encode-anim
+                          (list (anim/anim-frame-spec sub16 0 0 50 nil nil nil 75)
+                                (anim/anim-frame-spec sub16 1024 1024 50 nil nil nil 75)
+                                (anim/anim-frame-spec sub16 2032 2032 50 nil nil nil 75))
+                          (anim/webp-anim-enc-default-opts 2048 2048))
+                   ((res/Err _) 1)
+                   ((res/Ok wire)
+                    (match (webp/webp-probe wire (c/codec-default-limits))
+                      ((res/Err _) 1)
+                      ((res/Ok pr)
+                       (fx+ (chk (fx= (webp/webpprobe-width pr) 2048))
+                            (fx+ (chk (fx= (webp/webpprobe-height pr) 2048))
+                                 (fx+ (chk (webp/webpprobe-has-anim pr))
+                                      (fx+ (chk (webp/webpprobe-has-alpha pr))
+                                           (chk (fx< (len wire) 2048))))))))))))
+      (fx+ f-p6 (fx+ f-tiny f-n3))))
+
+)

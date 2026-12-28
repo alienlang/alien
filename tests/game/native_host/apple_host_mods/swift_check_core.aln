@@ -1,0 +1,99 @@
+;;; tests/game/native_host/apple_host_mods/swift_check_core.aln -- Declaration synthesis, parsing and fault logic.
+
+(module apple_host_mods.swift_check_core
+  (import str :as s)
+  (import apple_host_mods.tokens :only (tokens starts? uses))
+  (export expected swift-fault)
+
+  ;; The Swift type of a C parameter or result. An unknown one matches no declaration.
+  (def- swift-type ((c str)) -> str
+    (cond ((equal c "const uint8_t *") "UnsafePointer < UInt8 >") ((equal c "uint8_t *") "UnsafeMutablePointer < UInt8 >")
+          ((equal c "int64_t") "Int64") ((equal c "int32_t") "Int32") ((equal c "float") "Float") (t (cat "unknown type " c))))
+
+  ;; The Swift name of a C parameter: x_base is x, and x_len is xLen.
+  (def- swift-name ((c str) (ends (list str))) -> str
+    (if (null ends) c (swift-name (s/replace-all c (car ends) (cadr ends)) (cddr ends))))
+
+  ;; The Swift type of a C parameter. A bridge void * says nothing about writing or NULL, so the parameter name carries
+  ;; that part: the bridge refuses a NULL queue, it only reads an input or an override, and it writes the render output.
+  (def- swift-param-type ((name str) (c str)) -> str
+    (cond
+      ((not (equal c "void *")) (swift-type c))
+      ((equal name "ctx") "UnsafeMutablePointer < UInt8 > ?")
+      ((or (equal name "in_ptr") (equal name "ovr_ptr")) "UnsafePointer < UInt8 >")
+      ((equal name "out_ptr") "UnsafeMutablePointer < UInt8 >")
+      (t (cat "unknown pointer " name))))
+
+  ;; The Swift parameters for the C ones at the start of ts. The tokens of the current one are in cur, last one first.
+  (def- swift-params ((ts (list str)) (cur (list str))) -> str
+    (cond ((null ts) "unknown") ((and (null cur) (equal (car ts) ")")) "")
+          ((or (equal (car ts) ",") (equal (car ts) ")"))
+           (cat "_ " (swift-name (car cur) (list "_base" "" "_len" "Len" "_ptr" "Ptr" "_cap" "Cap" "_us" "Us" "_size" "Size")) " : "
+                (swift-param-type (car cur) (s/join-nonempty (reverse (cdr cur)) " "))
+                (if (equal (car ts) ")") "" (cat " , " (swift-params (cdr ts) nil)))))
+          (t (swift-params (cdr ts) (cons (car ts) cur)))))
+
+  ;; The Swift declaration of each ag_apple_ and ag_bridge_ function that the C tokens declare. Opening a queue returns
+  ;; a queue or NULL, so its void * is optional in Swift.
+  (def expected ((ts (list str))) -> (list str)
+    (cond ((null ts) nil)
+          ((and (or (equal (car ts) "int64_t") (equal (car ts) "int32_t")) (starts? (cddr ts) (list "(")) (or (s/starts-with (cadr ts) "ag_apple_") (s/starts-with (cadr ts) "ag_bridge_")))
+           (cons (cat "_silgen_name ( \"" (cadr ts) "\" ) func " (cadr ts) " ( " (swift-params (cdr (cddr ts)) nil) " ) - > " (swift-type (car ts)))
+                 (expected (cdr ts))))
+          ((and (starts? ts (list "void" "*")) (s/starts-with (nth 2 ts) "ag_bridge_") (starts? (cdr (cddr ts)) (list "(")))
+           (cons (cat "_silgen_name ( \"" (nth 2 ts) "\" ) func " (nth 2 ts) " ( " (swift-params (cdr (cdr (cddr ts))) nil)
+                      " ) - > UnsafeMutablePointer < UInt8 > ?")
+                 (expected (cdr ts))))
+          (t (expected (cdr ts)))))
+
+  ;; The tokens of one Swift declaration, up to a token that starts the next one. Anything else there makes it differ.
+  (def- declaration ((ts (list str)) (out (list str))) -> str
+    (if (or (null ts) (not (null (member (car ts) (list "@" "}" "class" "enum" "extension" "final" "func" "let" "private" "struct" "var")))))
+      (s/join-nonempty (reverse out) " ")
+      (declaration (cdr ts) (cons (car ts) out))))
+
+  ;; Each Swift declaration with @_silgen_name, however it is laid out. A raw pointer has the C type of a byte pointer.
+  (def- declared ((ts (list str))) -> (list str)
+    (cond ((null ts) nil)
+          ((not (equal (car ts) "_silgen_name")) (declared (cdr ts)))
+          (t (let* ((func? (starts? (cddr (cddr ts)) (list "func"))) (head (list "func" ")" (nth 2 ts) "(" "_silgen_name"))
+                    (d (if (and func? (starts? (cdr ts) (list "("))) (declaration (cdr (cddr (cddr ts))) head) (declaration ts nil))))
+               (cons (s/replace-all (s/replace-all d "UnsafeMutableRawPointer" "UnsafeMutablePointer < UInt8 >") "UnsafeRawPointer" "UnsafePointer < UInt8 >")
+                     (declared (cdr ts)))))))
+
+  ;; Swift code that must be in the source once: the voice silences a list that the leaf refuses and returns an error, and
+  ;; the audio callback returns what the voice returns.
+  (def- audio-code () -> (list str)
+    (list
+      "func render(frameCount: Int, sampleRate: Float, abl: UnsafeMutableAudioBufferListPointer, isSilence: UnsafeMutablePointer<ObjCBool>) -> OSStatus {
+       if ag_apple_voice_render(voice, 16, abl.unsafePointer, Int64(8 + 16 * abl.count), Int64(frameCount), sampleRate) < 0 {
+       for buf in abl { if let data = buf.mData { memset(data, 0, Int(buf.mDataByteSize)) } }
+       isSilence.pointee = true
+       return kAudioUnitErr_FormatNotSupported
+     }
+     return noErr
+   }"
+      "{ isSilence, _, frameCount, audioBufferList -> OSStatus in
+       synth.render(frameCount: Int(frameCount), sampleRate: Float(sr), abl: UnsafeMutableAudioBufferListPointer(audioBufferList), isSilence: isSilence)
+     }"))
+
+  ;; True when ts has the tokens of each of these pieces of code once.
+  (def- each-once? ((ts (list str)) (codes (list str))) -> bool
+    (or (null codes) (and (fx= (uses ts (tokens (car codes) 0 nil nil)) 1) (each-once? ts (cdr codes)))))
+
+  ;; What is wrong with the Swift source, or an empty string. Its declarations have the names, parameters, types and
+  ;; results of the C ones, and no typealias or @_extern gets around that check. It frees each block that it allocates,
+  ;; never binds the frame record to one type, and reports a buffer list that the leaf refuses.
+  (def swift-fault ((want (list str)) (src str)) -> str
+    (let* ((ts (tokens src 0 nil nil)) (got (s/sort-strings (declared ts))))
+      (cond ((fx> (uses ts (list "unreadable")) 0) "a comment, a string or a slash that this test can't read")
+            ((fx> (uses ts (list "typealias")) 0) "a typealias can change the types of the declarations")
+            ((fx> (uses ts (list "_extern")) 0) "@_extern declares a function that this test doesn't compare")
+            ((not (equal want got))
+             (cat "declarations\n  want " (s/join-nonempty want "\n       ") "\n  got  " (s/join-nonempty got "\n       ")))
+            ((not (fx= (uses ts (list "." "allocate" "(")) (uses ts (list "." "deallocate" "(" ")")))) "a block is never freed")
+            ((fx> (uses ts (list "assumingMemoryBound")) 0) "the frame record is bound to a type")
+            ((not (each-once? ts (audio-code))) "the audio callback doesn't report a refused buffer list")
+            (t ""))))
+
+)
