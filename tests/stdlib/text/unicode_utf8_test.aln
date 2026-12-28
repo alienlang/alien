@@ -81,11 +81,37 @@
          (fx= (checked-count (cat prefix (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128))) -66)
          (fx= (checked-count (cat prefix (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))) -66))))
 
+;; Verifies 4x2-byte and 2x3-byte u64 SWAR UTF-8 boundaries (overlongs at every lane, surrogates in both 3B slots,
+;; valid Devanagari E0 A4..A5 and Hangul ED 80..9F).
+(def- utf8-swar-multi-ok? () -> bool
+  (let* ((ok2 (cat (bytes-byte 195) (bytes-byte 169)))
+         (ov2 (cat (bytes-byte 193) (bytes-byte 191)))
+         (deva (cat (bytes-byte 224) (bytes-byte 164) (bytes-byte 133)))
+         (hang (cat (bytes-byte 237) (bytes-byte 158) (bytes-byte 163)))
+         (ov3 (cat (bytes-byte 224) (bytes-byte 159) (bytes-byte 191)))
+         (sur3 (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))
+         (cjk (cat (bytes-byte 228) (bytes-byte 184) (bytes-byte 173)))
+         (s2-good (cat ok2 ok2 ok2 ok2 ok2))
+         (s3-good (cat deva hang cjk deva hang)))
+    (and (fx= (u8/valid-to s2-good 0 10) 10)
+         (fx= (checked-count s2-good) 5)
+         (fx= (u8/valid-to (cat ov2 ok2 ok2 ok2) 0 8) 0)
+         (fx= (u8/valid-to (cat ok2 ov2 ok2 ok2) 0 8) 2)
+         (fx= (u8/valid-to (cat ok2 ok2 ov2 ok2) 0 8) 4)
+         (fx= (u8/valid-to (cat ok2 ok2 ok2 ov2) 0 8) 6)
+         (fx= (u8/valid-to s3-good 0 15) 15)
+         (fx= (checked-count s3-good) 5)
+         (fx= (u8/valid-to (cat ov3 cjk cjk) 0 9) 0)
+         (fx= (u8/valid-to (cat cjk ov3 cjk) 0 9) 3)
+         (fx= (u8/valid-to (cat sur3 cjk cjk) 0 9) 0)
+         (fx= (u8/valid-to (cat cjk sur3 cjk) 0 9) 3))))
+
 ;; Runs all pure UTF-8 strict-slice, stack-safety, and codec checks.
 (def main () -> str
   (cond
     ((not (utf8-slice-boundary-ok? 0)) "FAIL: utf8 strict-slice boundaries")
     ((not (utf8-slice-stack-ok?)) "FAIL: utf8 alternating strict-slice stack safety")
     ((not (utf8-valid-count-ok?)) "FAIL: UTF-8 validating count")
+    ((not (utf8-swar-multi-ok?)) "FAIL: UTF-8 4x2B/2x3B SWAR boundaries")
     ((not (utf8-codec-ok?)) "FAIL: utf8 codec and sanitize checks")
     (t "ALL_TESTS_PASSED")))

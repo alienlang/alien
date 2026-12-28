@@ -9,7 +9,7 @@
           nfc-state-w2 nfc-state-w3 nfd-state-w2 nfd-state-w3 starter-w4 nfd-fast nfd-utf8 nfd-lv nfd-t
           comp-tbl comp-probe comp-utf8 ccc-0300
           aux-of decomp-len decomp-cp comp-count
-          comp-second comp-composite)
+          comp-second comp-composite compat-two-byte compat-two-byte-index compat-two-byte-leaves)
 
   ;; Base-91 digit of the character code c: '#'..'[' are 0..56 and ']'..'~' are 57..90.
   (defmacro digit (c)
@@ -218,6 +218,20 @@
   ;; UTF-8 of each Hangul T jamo by index 1..27 (index 0 is a filler), 3 bytes each.
   (def nfd-t () -> str
     "###ᆨᆩᆪᆫᆬᆭᆮᆯᆰᆱᆲᆳᆴᆵᆶᆷᆸᆹᆺᆻᆼᆽᆾᆿᇀᇁᇂ")
+
+  ;; Leaf block number for every eight two-byte scalars starting at U+0080.
+  (def compat-two-byte-index () -> str
+    "####$%&'()*+()*,))-).)/0123).))4####567#89):;)<))));=)>###############?$###@A###?????????B????CDEF7##-7##GB###HIJK#L###L##JK##=#M#######N#;---.5################O#P????QR#########?SG####M??##T$########U#VWWX####I###???S###################MYZ")
+
+  ;; NFKC and NFKD quick bits for two-byte UTF-8 scalars, two code points per byte.
+  (def compat-two-byte-leaves () -> str
+    "2222/222//2&2##2#/#/(((*((((*((0*((2*((*2((((((20#((*(($/*(($2(((2((((($(222222*022222####'(((0(((2($#(2222(((22#######2##/2###/22/22/2/22#$(00(2((0#/#2&222(*2*22(0*2222&##*022222&&######&&/#&#/22/2&#00222*2###/&/##2##2222&2")
+
+  ;; Compatibility quick bits of a well-formed two-byte scalar.
+  (defmacro compat-two-byte (cp)
+    `(let* ((cp# (fx- ,cp 128)) (block# (d1 (compat-two-byte-index) (fxshr cp# 3)))
+            (packed# (fx- (byte (compat-two-byte-leaves) (fxor (fxshl block# 2) (fxand (fxshr cp# 1) 3))) 35)))
+       (fxshr packed# (fxshl (fxand cp# 1) 1))))
 
   ;; Quick bits index: per 32-code-point BMP block, 0 when every code point has all bits (15), else 1 + a leaf
   ;; block of norm-qbits-leaf; 2 digits each.

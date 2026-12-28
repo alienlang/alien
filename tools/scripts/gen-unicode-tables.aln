@@ -1106,6 +1106,41 @@
         (ccc (i64-vec-ref (nprops-ccc np) cp)))
     (cond ((not (fx= qc 0)) 35) ((fx= ccc 0) 36) (t 37))))
 
+;; Packs a block of compatibility quick bits, two code points per digit.
+(def- compat-two-byte-block ((np Nprops) (cp i64) (end i64) (out !strbuf)) -> str
+  (if (fx>= cp end)
+    (strbuf-to-str out)
+    (let ((lo (fxshr (norm-bits np cp) 2)) (hi (fxshr (norm-bits np (fx+ cp 1)) 2)))
+      (compat-two-byte-block np (fx+ cp 2) end (push-b91 out (fxor lo (fxshl hi 2)) 1)))))
+
+;; Deduplicates eight-scalar compatibility blocks and emits their index and leaves.
+(def- compat-two-byte-tables ((np Nprops) (cp i64) (seen (map str i64)) (count i64)
+                             (idx !strbuf) (leaves !strbuf)) -> (pair str str)
+  (if (fx>= cp 2048)
+    (cons (strbuf-to-str idx) (strbuf-to-str leaves))
+    (let* ((end (fx+ cp 8)) (block (compat-two-byte-block np cp end (strbuf-new 4))) (id (get seen block)))
+      (if (null id)
+        (compat-two-byte-tables np end (put seen block count) (fx+ count 1) (push-b91 idx count 1)
+          (strbuf-push-str! leaves block))
+        (compat-two-byte-tables np end seen count (push-b91 idx id 1) leaves)))))
+
+;; Emits the short compatibility quick-check trie.
+(def- compat-two-byte-defs ((np Nprops)) -> (list str)
+  (let ((tables (compat-two-byte-tables np 128 (map) 0 (strbuf-new 240) (strbuf-new 240))))
+    (concat-lines
+      (list
+        (pub-lit-def "compat-two-byte-index" "Leaf block number for every eight two-byte scalars starting at U+0080."
+                     (car tables))
+        (list "")
+        (pub-lit-def "compat-two-byte-leaves" "NFKC and NFKD quick bits for two-byte UTF-8 scalars, two code points per byte."
+                 (cdr tables))
+        (list "" "  ;; Compatibility quick bits of a well-formed two-byte scalar."
+              "  (defmacro compat-two-byte (cp)"
+              "    `(let* ((cp# (fx- ,cp 128)) (block# (d1 (compat-two-byte-index) (fxshr cp# 3)))"
+              "            (packed# (fx- (byte (compat-two-byte-leaves) (fxor (fxshl block# 2) (fxand (fxshr cp# 1) 3))) 35)))"
+              "       (fxshr packed# (fxshl (fxand cp# 1) 1))))"
+              "")))))
+
 ;; Source of lib/unicode_mods/unicode_data_norm.aln.
 (def- emit-norm ((ud Ud) (np Nprops)) -> str
   (let* ((comps (comp-pairs (ud-dec ud) (nprops-fce np)))
@@ -1128,7 +1163,7 @@
                 "          nfc-state-w2 nfc-state-w3 nfd-state-w2 nfd-state-w3 starter-w4 nfd-fast nfd-utf8 nfd-lv nfd-t"
                 "          comp-tbl comp-probe comp-utf8 ccc-0300"
                 "          aux-of decomp-len decomp-cp comp-count"
-                "          comp-second comp-composite)"
+                "          comp-second comp-composite compat-two-byte compat-two-byte-index compat-two-byte-leaves)"
                 "")
           (reader-defs)
           (trie-defs "norm-class" (cat "Normalization class of cp (0 = combining class 0 and Yes in every form; "
@@ -1147,6 +1182,7 @@
           (ccc-0300-defs (nprops-ccc np))
           (comp-tbl-defs comps)
           (nfd-fast-defs ud)
+          (compat-two-byte-defs np)
           (qbits-defs "norm-qbits" (cat "Quick bits of the BMP scalar cp: bit f (0 NFC, 1 NFD, 2 NFKC, 3 NFKD) is set when cp "
                                         "has combining class 0 and quick check Yes under f.")
                       (lambda ((cp i64)) -> i64 (norm-bits np cp)) 15)
@@ -1298,6 +1334,14 @@
         "  (def special-cp-at ((start i64) (i i64)) -> i64"
         "    (d3 (special-data) (fx+ start (fx* 3 i))))"))
 
+;; Packs the OLetter property of four consecutive two-byte scalars into a digit.
+(def- sb-two-byte-bits ((sb i64-vec) (cp i64) (out !strbuf)) -> str
+  (if (fx>= cp 2048)
+    (strbuf-to-str out)
+    (let ((digit (fxor (fxor (if (fx= (i64-vec-ref sb cp) 9) 1 0) (if (fx= (i64-vec-ref sb (fx+ cp 1)) 9) 2 0))
+                       (fxor (if (fx= (i64-vec-ref sb (fx+ cp 2)) 9) 4 0) (if (fx= (i64-vec-ref sb (fx+ cp 3)) 9) 8 0)))))
+      (sb-two-byte-bits sb (fx+ cp 4) (push-b91 out digit 1)))))
+
 ;; Source of lib/unicode_mods/unicode_data_seg.aln.
 (def- emit-seg ((sp Sprops)) -> str
   (let* ((sc (sclass-loop sp 0 (i64-vec-make (ncp) 0) (map) nil 0))
@@ -1309,13 +1353,16 @@
                   "Internal to unicode: UAX #29 Grapheme_Cluster_Break, Word_Break and Sentence_Break classes.")
           (list "(module unicode_data_seg"
                 "  (export seg-class seg-gcb seg-wb seg-sb seg-x seg-qbits seg-qbits-idx seg-qbits-leaf g-plain-w2 g-plain-w3 g-plain-w4"
-                "          g-plain-t2 g-plain-i3 g-plain-l3 seg-ascii)"
+                "          g-plain-t2 g-plain-i3 g-plain-l3 seg-ascii sb-two-byte)"
                 "")
           (reader-defs)
           (trie-defs "seg-class" (cat "Segmentation class of cp (" (num (length keys)) " classes).")
                      (build-trie (classes-arr sc)))
           (pub-lit-def "seg-ascii" "Segmentation class of each ASCII code point, one digit each."
                        (enc-vec (classes-arr sc) 0 128 1))
+          (list "")
+          (pub-lit-def "sb-two-byte" "Sentence_Break=OLetter for two-byte scalars, four bits per digit starting at U+0080."
+                       (sb-two-byte-bits (sprops-sb sp) 128 (strbuf-new 480)))
           (list "")
           (bitset-defs "g-plain" "Grapheme_Cluster_Break Other, not Extended_Pictographic and Indic_Conjunct_Break None"
                        (lambda ((cp i64)) -> bool (fx= (fxand (seg-bits sp cp) 1) 1)))
