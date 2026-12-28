@@ -3048,13 +3048,21 @@
   (def- ci-lv-summary-digests () -> (list str)
     (list "dc6192d8c2c183066bbf5669b41b015876bdfac9bbe0d7b3f127e9aab3257732"))
 
-  ;; Exact triggers of `lean-verify.yml` (`main` push, `v*` tags, narrow proof-path PRs, 8h schedule, manual dispatch).
+  ;; Exact triggers of `lean-verify.yml` v1 (`main` push, `v*` tags, narrow proof-path PRs, 8h schedule, manual dispatch).
   (def- ci-lv-triggers () -> (list str)
     (list "on:" "  push:" "    branches: [main]" "    tags: ['v*']"
           "  pull_request:" "    branches: [main]" "    paths:"
           "      - '**/*.lean'" "      - 'bench/verify/**'" "      - 'tools/lean/**'"
           "      - 'tools/xa_lean.aln'" "      - '.github/workflows/lean-verify.yml'" "      - 'tools/ci/lean-verify.yml'"
           "  schedule:" "    - cron: '17 */8 * * *'" "  workflow_dispatch:"))
+
+  ;; Exact triggers of `lean-verify.yml` v2 (Option 11B: 4h `main` schedule, `v*` tags, narrow proof-path PRs, manual dispatch).
+  (def- ci-lv-triggers-v2 () -> (list str)
+    (list "on:" "  push:" "    tags: ['v*']"
+          "  pull_request:" "    branches: [main]" "    paths:"
+          "      - '**/*.lean'" "      - 'bench/verify/**'" "      - 'tools/lean/**'"
+          "      - 'tools/xa_lean.aln'" "      - '.github/workflows/lean-verify.yml'" "      - 'tools/ci/lean-verify.yml'"
+          "  schedule:" "    - cron: '17 */4 * * *'" "  workflow_dispatch:"))
 
   ;; Exact concurrency block of `lean-verify.yml`: cancels superseded PRs/non-main branches; in-progress `main`, tag,
   ;; schedule, and dispatch runs are never cancelled (pending `main` runs coalesce under GitHub Actions queue-depth-1).
@@ -3064,10 +3072,11 @@
           "      github.event_name == 'schedule' && 'schedule' ||" "      github.ref" "    }}"
           "  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/main') }}"))
 
-  ;; Allowed top-level blocks (other than `jobs:`) in `lean-verify.yml`.
+  ;; Allowed top-level blocks (other than `jobs:`) in `lean-verify.yml` (accepts both v1 and Option 11B v2 trigger blocks).
   (def- ci-lv-top-block-ok-p ((lines (list str))) -> bool
     (or (equal lines (list "name: Lean Verification"))
         (equal lines (ci-lv-triggers))
+        (equal lines (ci-lv-triggers-v2))
         (equal lines (ci-lv-concurrency))
         (equal lines (list "permissions:" "  contents: read"))))
 
@@ -6187,7 +6196,18 @@
 
   ;; Positive and negative mutant controls for the 4-job `lean-verify.yml` workflow.
   (def- ci-split-lv-controls ((split-lv str)) -> i64 !io
-    (let* ((neg (lambda ((label str) (a str) (b str)) -> i64 (ci-pred-case ci-split-lv-accepts-p (cat "ci-split-lv negative: " label) split-lv a b nil)))
+    (let* ((v1-push "  push:\n    branches: [main]\n    tags: ['v*']\n")
+           (v2-push "  push:\n    tags: ['v*']\n")
+           (v1-sched "  schedule:\n    - cron: '17 */8 * * *'\n")
+           (v2-sched "  schedule:\n    - cron: '17 */4 * * *'\n")
+           (lv-v1 (if (s/contains split-lv v1-push) split-lv
+                    (s/replace-all (s/replace-all split-lv v2-push v1-push) v2-sched v1-sched)))
+           (lv-v2 (if (s/contains split-lv v1-push)
+                    (s/replace-all (s/replace-all split-lv v1-push v2-push) v1-sched v2-sched)
+                    split-lv))
+           (neg (lambda ((label str) (a str) (b str)) -> i64 (ci-pred-case ci-split-lv-accepts-p (cat "ci-split-lv negative: " label) split-lv a b nil)))
+           (neg-v1 (lambda ((label str) (a str) (b str)) -> i64 (ci-pred-case ci-split-lv-accepts-p (cat "ci-split-lv negative: " label) lv-v1 a b nil)))
+           (neg-v2 (lambda ((label str) (a str) (b str)) -> i64 (ci-pred-case ci-split-lv-accepts-p (cat "ci-split-lv v2 negative: " label) lv-v2 a b nil)))
            (rat "--provenance-ratchet \"$base\" --head \"$head\"")
            (canc "  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/main') }}\n")
            (cold-blk (slice-between split-lv "  cold-bootstrap-lean:\n" "\n  lean-verify:\n"))
@@ -6201,11 +6221,11 @@
            (f6 (fx+ f5 (neg "hash line injected inside group: >-" "      github.ref\n" "      github.ref\n      # injected\n")))
            (f7 (fx+ f6 (neg "concurrency block removed" (slice-between split-lv "concurrency:\n" "\npermissions:\n") "")))
            (f8 (fx+ f7 (neg "permissions widened to write" "  contents: read\n" "  contents: write\n")))
-           (f9 (fx+ f8 (neg "schedule trigger dropped" "  schedule:\n    - cron: '17 */8 * * *'\n" "")))
-           (f10 (fx+ f9 (neg "push trigger dropped" "  push:\n    branches: [main]\n    tags: ['v*']\n" "")))
-           (f11 (fx+ f10 (neg "release tag trigger dropped" "    tags: ['v*']\n" "")))
-           (f12 (fx+ f11 (neg "proof pull_request path dropped" "      - '**/*.lean'\n" "")))
-           (f13 (fx+ f12 (neg "workflow_dispatch trigger dropped" "  workflow_dispatch:\n" "")))
+           (f9 (fx+ f8 (neg-v1 "schedule trigger dropped" v1-sched "")))
+           (f10 (fx+ f9 (neg-v1 "push trigger dropped" v1-push "")))
+           (f11 (fx+ f10 (neg-v1 "release tag trigger dropped" "    tags: ['v*']\n" "")))
+           (f12 (fx+ f11 (neg-v1 "proof pull_request path dropped" "      - '**/*.lean'\n" "")))
+           (f13 (fx+ f12 (neg-v1 "workflow_dispatch trigger dropped" "  workflow_dispatch:\n" "")))
            (f14 (fx+ f13 (neg "max-parallel mutated to 12" "      max-parallel: 6\n" "      max-parallel: 12\n")))
            (f15 (fx+ f14 (neg "max-parallel removed" "      max-parallel: 6\n" "")))
            (f16 (fx+ f15 (neg "bootstrap-lean-tools body tampered" "          tar --zstd -cf linux-x64-build.tar.zst build/\n"
@@ -6228,8 +6248,16 @@
            (f29 (fx+ f28 (neg "duplicate lean-verify job key" "\n  lean-summary:\n" (cat "\n" lv-blk "\n\n  lean-summary:\n"))))
            (f30 (fx+ f29 (neg "extra unpinned job injected" "\n  lean-summary:\n" "\n  rogue:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: 'true'\n\n  lean-summary:\n")))
            (f31 (fx+ f30 (neg "workflow env injected" "\njobs:\n" "\nenv:\n  BASH_ENV: /tmp/x\njobs:\n")))
-           (f32 (fx+ f31 (neg "carriage return injected" "  lean-summary:\n" "  # note\r  lean-summary:\n"))))
-      f32))
+           (f32 (fx+ f31 (neg "carriage return injected" "  lean-summary:\n" "  # note\r  lean-summary:\n")))
+           (f33 (fx+ f32 (ci-pred-case ci-split-lv-accepts-p "ci-split-lv v2 positive: canonical 4h schedule lean-verify.yml accepted" lv-v2 "" "" t)))
+           (f34 (fx+ f33 (neg-v2 "schedule trigger dropped" v2-sched "")))
+           (f35 (fx+ f34 (neg-v2 "schedule cron weakened to 24h" "    - cron: '17 */4 * * *'\n" "    - cron: '17 */24 * * *'\n")))
+           (f36 (fx+ f35 (neg-v2 "push tags block dropped" v2-push "")))
+           (f37 (fx+ f36 (neg-v2 "release tag trigger dropped" "    tags: ['v*']\n" "")))
+           (f38 (fx+ f37 (neg-v2 "proof pull_request path dropped" "      - '**/*.lean'\n" "")))
+           (f39 (fx+ f38 (neg-v2 "workflow_dispatch trigger dropped" "  workflow_dispatch:\n" "")))
+           (f40 (fx+ f39 (neg-v2 "branches: [main] with paths-ignore injected" v2-push "  push:\n    branches: [main]\n    paths-ignore: ['**']\n    tags: ['v*']\n"))))
+      f40))
 
   ;; Positive and negative mutant controls for post-split `multi-target.yml` (`lean-provenance-gate`, anti-forgery, dispatch concurrency & pinned `ci-summary`).
   (def- ci-split-mt-controls ((pre-mt str) (split-mt str)) -> i64 !io
@@ -7011,5 +7039,5 @@
                (fails (fx+ (fx+ f25 (wave-a-controls root tmp)) (fx+ (move-path-controls) (move-header-controls tmp))))
                (_rm (sh/rm-rf tmp)))
           (if (fx= fails 0)
-            (progn (print "[PASS] provenance-selftest: 806/806 checks passed") 0)
+            (progn (print "[PASS] provenance-selftest: 814/814 checks passed") 0)
             (progn (print-err (cat "[FAIL] provenance-selftest: " (str fails) " failure(s)")) 1)))))))
