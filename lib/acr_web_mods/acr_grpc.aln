@@ -15,7 +15,7 @@
 
 (module acr_grpc
   (export
-    GRPC-OK GRPC-CANCELLED GRPC-UNKNOWN GRPC-INVALID-ARGUMENT GRPC-DEADLINE-EXCEEDED GRPC-NOT-FOUND
+    GRPC-CODE-OK GRPC-CANCELLED GRPC-UNKNOWN GRPC-INVALID-ARGUMENT GRPC-DEADLINE-EXCEEDED GRPC-NOT-FOUND
     GRPC-ALREADY-EXISTS GRPC-PERMISSION-DENIED GRPC-RESOURCE-EXHAUSTED GRPC-FAILED-PRECONDITION
     GRPC-ABORTED GRPC-OUT-OF-RANGE GRPC-UNIMPLEMENTED GRPC-INTERNAL GRPC-UNAVAILABLE GRPC-DATA-LOSS
     GRPC-UNAUTHENTICATED grpc-status-name grpc-code
@@ -80,7 +80,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; gRPC status 0: the call completed successfully.
-  (def GRPC-OK () -> i64 0)
+  (def GRPC-CODE-OK () -> i64 0)
   ;; gRPC status 1: the call was cancelled (typically by the caller).
   (def GRPC-CANCELLED () -> i64 1)
   ;; gRPC status 2: unknown error (also used for unmapped HTTP statuses and crashed handlers).
@@ -169,7 +169,7 @@
   ;; HTTP/2 stream ID of an open GrpcClientStream.
   (def grpcclientstream-sid ((cs GrpcClientStream)) -> i64 (gs/grpcclientstream-sid cs))
 
-  ;; Unary handler result: response message bytes (sent only when status is GRPC-OK), status code,
+  ;; Unary handler result: response message bytes (sent only when status is GRPC-CODE-OK), status code,
   ;; status message, and custom trailing metadata.
   (struct GrpcReply (payload str) (status i64) (message str) (trailers (map str str)))
 
