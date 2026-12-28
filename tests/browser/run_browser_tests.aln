@@ -927,7 +927,8 @@
 (def- w10-color-cmd ((tmp str)) -> str
   (cat (two-opt-cmd tmp "" "--strict-types " "tests/browser/test_browser_w10j_color_sec.aln" "tw10j") " && "
        (two-opt-cmd tmp "" "--strict-types " "tests/browser/html5/test_browser_w10l_html5_diet.aln" "tw10l") " && "
-       (two-opt-cmd tmp "" "--strict-types " "tests/browser/css/test_browser_w10k_web.aln" "tw10w")))
+       (two-opt-cmd tmp "" "--strict-types " "tests/browser/css/test_browser_w10k_web.aln" "tw10w") " && "
+       (two-opt-cmd tmp "" "--strict-types " "tests/browser/css/test_browser_css_aml_boundaries.aln" "twb")))
 
 ;; Wave 12A natively, then the full Wave 10 suite.
 (def- w10-full-cmd ((tmp str)) -> str

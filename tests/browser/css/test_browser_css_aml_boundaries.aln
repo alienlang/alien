@@ -1,0 +1,212 @@
+;;; tests/browser/css/test_browser_css_aml_boundaries.aln -- Fresh boundary checks for the CSS fast paths (property-table
+;;; order, selector buckets, physical-vs-alias disambiguation) and the AML style/patch merges.
+;;; Groups return counts of failed checks; the entry point returns the count, so any regression fails the gate.
+;;; Values below were pinned against the pre-change implementation and re-verified on both sides.
+;;; Run: ./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/css/test_browser_css_aml_boundaries.aln --run main
+(import result :as res)
+(import browser.limits :as lim)
+(import browser.verify_sec :as vs)
+(import browser.sec_url :as u)
+(import browser.css_core :as cc)
+(import browser.css_parse :as cp)
+(import browser.aml_ast :as ast)
+(import browser.aml_sexp :as sx)
+(import browser.aml_style :as st)
+(import browser.aml_parse :as ap)
+(import browser.aml_patch :as patch)
+
+(def- lims () -> lim/BrowserLimits (lim/browser-default-limits))
+;; One failed check prints its name and the two values.
+(def- chk ((name str) (got i64) (want i64)) -> i64 !io
+  (if (fx= got want) 0 (progn (print (cat "[FAIL] " name ": " (str got) " != " (str want) "\n")) 1)))
+(def- chks ((name str) (got str) (want str)) -> i64 !io
+  (if (lim/lim-se? got want) 0 (progn (print (cat "[FAIL] " name ": " got " != " want "\n")) 1)))
+(def- chkb ((name str) (got bool) (want bool)) -> i64 !io
+  (if (or (and got want) (and (not got) (not want))) 0 (progn (print (cat "[FAIL] " name "\n")) 1)))
+(def- sum-checks ((xs (list i64)) (n i64)) -> i64 (if (null xs) n (sum-checks (cdr xs) (fx+ n (car xs)))))
+
+;; Fold parallel name/value vectors into the fail count.
+(def- chk-ids ((ns (vec str)) (ids (vec i64)) (i i64) (fails i64)) -> i64 !io
+  (if (fx>= i (len ids))
+    fails
+    (chk-ids ns ids (fx+ i 1) (fx+ fails (chk (at ns i) (cc/css-prop-id (at ns i)) (at ids i))))))
+(def- ids () -> (vec i64)
+  (vec 1 40 40 43 43 49 37 38 12 62 62 63 63 64 64 23 41 41 42 42 32 36 5 16 16 17 17 13 15 6 26 75 58 56 65 33 34 2 3 4 7 8 10 14 18 19 22 24 25 27 28 29 30 31 35 39 44 45 50 52 66 76 78 79 88 91 95 100 109 -1 -1 -1 -1))
+(def- id-names () -> (vec str)
+  (vec "color" "width" "inline-size" "height" "block-size" "display" "background" "background-color" "font-size" "gap" "grid-gap" "column-gap" "grid-column-gap" "row-gap" "grid-row-gap" "opacity" "min-width" "min-inline-size" "max-width" "max-inline-size" "border" "border-radius" "position" "top" "bottom" "left" "right" "font-weight" "line-height" "text-align" "overflow" "flex" "align-items" "justify-content" "grid-template-columns" "border-width" "border-color" "clip" "clip-path" "box-sizing" "text-overflow" "list-style" "overflow-x" "font-family" "filter" "text-decoration" "transform" "order" "object-fit" "visibility" "white-space" "aspect-ratio" "direction" "inset" "border-style" "background-image" "min-height" "max-height" "flex-grow" "float" "grid-template" "flex-basis" "margin-trim" "columns" "place-items" "grid-auto-flow" "line-clamp" "text-wrap" "vertical-align" "nope" "background-foo" "margin-inline" "z-index"))
+
+(def- chk-buckets ((ss (vec str)) (ks (vec str)) (i i64) (fails i64)) -> i64 !io
+  (if (fx>= i (len ks))
+    fails
+    (chk-buckets ss ks (fx+ i 1) (fx+ fails (chks (at ss i) (cc/css-rule-bucket-key (at ss i)) (at ks i))))))
+(def- bucket-sels () -> (vec str)
+  (vec "div" ".card" "#hero" "div.card" "div#hero" "*" "div > p" "[title]" "p::before" "div + span" "ul li.c" "p:first-child" "div > p.b" ".a\\2e b" ":nth-child(2)" "[data-x=\"#foo\"]" "[data-x=\".bar\"]" "div[data-x=\"#v\"]" "div[data-x]"))
+(def- bucket-keys () -> (vec str)
+  (vec "t:div" ".card" "#hero" ".card" "#hero" "*" "t:p" "*" "t:p" "t:span" ".c" "t:p" ".b" ".a.b" "*" "*" "*" "t:div" "t:div"))
+
+;; One field of the resolved style of `div` under one sheet (0=w 1=h 2=gap 3=margin-t 4=margin-l 5=fs 6=radius 7=min-w 8=pad-t 9=text-flags).
+(def- rf ((src str) (sel i64)) -> i64 !io
+  (match (cp/css-resolve-style-for-elem (cp/css-parse-stylesheet-forgiving src 640 nil (lims)) "div" "" nil (car (cp/css-parse-inline-decls "")) (lims))
+    ((res/Ok p) (let ((s (car p)))
+       (cond ((fx= sel 0) (ast/computedstyle-w-q4 s)) ((fx= sel 1) (ast/computedstyle-h-q4 s))
+             ((fx= sel 2) (ast/computedstyle-gap-q4 s)) ((fx= sel 3) (ast/computedstyle-margin-t-q4 s))
+             ((fx= sel 4) (ast/computedstyle-margin-l-q4 s)) ((fx= sel 5) (ast/computedstyle-font-size-q4 s))
+             ((fx= sel 6) (ast/computedstyle-radius-q4 s)) ((fx= sel 7) (ast/computedstyle-min-w-q4 s))
+             ((fx= sel 8) (ast/computedstyle-pad-t-q4 s)) (t (ast/computedstyle-text-weight-flags s)))))
+    ((res/Err e) (progn (print (cat "[FAIL] resolve " src ": " e "\n")) -98))))
+
+;; One field of the style after one style-key application (0=align-justify 1=gap 2=bg 3=fg 4=text-flags).
+(def- sf ((key str) (v sx/SxVal) (sel i64)) -> i64 !io
+  (match (st/apply-style-kv-pair (ast/default-computed-style) key v (st/empty-style-env))
+    ((res/Ok s) (cond ((fx= sel 0) (ast/computedstyle-align-justify s)) ((fx= sel 1) (ast/computedstyle-gap-q4 s))
+                       ((fx= sel 2) (ast/computedstyle-bg-rgba s)) ((fx= sel 3) (ast/computedstyle-fg-rgba s))
+                       (t (ast/computedstyle-text-weight-flags s))))
+    ((res/Err _) -1)))
+(def- slot-err ((key str) (v sx/SxVal)) -> str
+  (match (st/apply-style-kv-pair (ast/default-computed-style) key v (st/empty-style-env))
+    ((res/Ok _) "") ((res/Err e) e)))
+
+;; AML parse outcome helpers.
+(def- aml-ok? ((src str)) -> bool
+  (match (ap/aml-parse-opts src (lims)) ((res/Ok _) t) ((res/Err _) nil)))
+(def- aml-err ((src str)) -> str
+  (match (ap/aml-parse-opts src (lims)) ((res/Ok _) "") ((res/Err e) e)))
+
+(def- g-ids () -> i64 !io (chk-ids (id-names) (ids) 0 0))
+(def- g-buckets () -> i64 !io (chk-buckets (bucket-sels) (bucket-keys) 0 0))
+(def- g-match () -> i64 !io
+  (sum-checks
+    (list
+      (chkb "div.card hits" (cp/css-selector-matches-elem? "div.card" "div" "" (list "card")) t)
+      (chkb "div.card misses other tag" (cp/css-selector-matches-elem? "div.card" "span" "" (list "card")) nil)
+      (chkb "div#hero hits" (cp/css-selector-matches-elem? "div#hero" "div" "hero" nil) t)
+      (chkb "div#hero misses id" (cp/css-selector-matches-elem? "div#hero" "div" "other" nil) nil)
+      (chkb "star hits" (cp/css-selector-matches-elem? "*" "span" "" nil) t)
+      (chkb "bare class" (cp/css-selector-matches-elem? ".card" "p" "" (list "card")) t)
+      (chkb "bare class miss" (cp/css-selector-matches-elem? ".card" "p" "" (list "nope")) nil)
+      (chkb "bare id" (cp/css-selector-matches-elem? "#hero" "p" "hero" nil) t)
+      (chkb "tag only" (cp/css-selector-matches-elem? "p" "p" "" nil) t)
+      (chkb "tag miss" (cp/css-selector-matches-elem? "p" "div" "" nil) nil)
+      (chkb "tag case" (cp/css-selector-matches-elem? "P" "p" "" nil) t)
+      (chkb "tag case 2" (cp/css-selector-matches-elem? "p" "P" "" nil) t))
+    0))
+;; Physical properties set their field; logical aliases leave the default untouched.
+(def- g-alias () -> i64 !io
+  (sum-checks
+    (list
+      (chk "width sets w" (rf "div{width:32px}" 0) 512)
+      (chk "inline-size keeps w" (rf "div{inline-size:32px}" 0) (rf "div{z-index:9}" 0))
+      (chk "height sets h" (rf "div{height:17px}" 1) 272)
+      (chk "block-size keeps h" (rf "div{block-size:17px}" 1) (rf "div{z-index:9}" 1))
+      (chk "gap sets gap" (rf "div{gap:9px}" 2) 144)
+      (chk "row-gap sets gap" (rf "div{row-gap:9px}" 2) 144)
+      (chk "grid-gap sets gap" (rf "div{grid-gap:9px}" 2) 144)
+      (chk "grid-row-gap keeps gap" (rf "div{grid-row-gap:9px}" 2) (rf "div{z-index:9}" 2))
+      (chk "top sets margin-t" (rf "div{top:3px}" 3) 48)
+      (chk "bottom keeps margin-t" (rf "div{bottom:3px}" 3) (rf "div{z-index:9}" 3))
+      (chk "left sets margin-l" (rf "div{left:4px}" 4) 64)
+      (chk "right keeps margin-l" (rf "div{right:4px}" 4) (rf "div{z-index:9}" 4))
+      (chk "font-size sets fs" (rf "div{font-size:10px}" 5) 160)
+      (chk "radius sets rad" (rf "div{border-radius:6px}" 6) 96)
+      (chk "min-width sets min-w" (rf "div{min-width:20px}" 7) 320)
+      (chk "min-inline-size keeps min-w" (rf "div{min-inline-size:20px}" 7) (rf "div{z-index:9}" 7))
+      (chk "padding-top sets pad-t" (rf "div{padding-top:2px}" 8) 32))
+    0))
+;; Selector lists with an empty arm emit no rules at all; clean lists emit one rule per arm.
+(def- g-e-list () -> i64 !io
+  (sum-checks
+    (list
+      (chk "empty-arm pair" (len (cc/csssheet-rules (cc/css-parse-stylesheet-forgiving "div,,span{width:5px}" 640 nil (lims)))) 0)
+      (chk "empty-arm triple" (len (cc/csssheet-rules (cc/css-parse-stylesheet-forgiving ".a, , .b{width:5px}" 640 nil (lims)))) 0)
+      (chk "two arms" (len (cc/csssheet-rules (cc/css-parse-stylesheet-forgiving "div,span{width:5px}" 640 nil (lims)))) 2))
+    0))
+;; Shared style-key dispatch: align/justify/text-align, bg/fg, gap.
+(def- g-slots () -> i64 !io
+  (sum-checks
+    (list
+      (chk "align center" (sf "align" (sx/SxAtom "center") 0) 1)
+      (chk "justify between" (sf "justify" (sx/SxAtom "between") 0) 48)
+      (chk "text-align right" (sf "text-align" (sx/SxAtom "right") 4) 2)
+      (chk "gap 4px" (sf "gap" (sx/SxAtom "4px") 1) 64)
+      (chk "bg" (sf "bg" (sx/SxAtom "#112233") 2) 287454207)
+      (chk "fg" (sf "fg" (sx/SxAtom "#112233") 3) 287454207)
+      (chk "align bad" (sf "align" (sx/SxAtom "bogus") 0) -1)
+      (chks "align err text" (slot-err "align" (sx/SxAtom "bogus")) "ERR_STYLE: invalid align bogus")
+      (chks "justify err text" (slot-err "justify" (sx/SxAtom "bogus")) "ERR_STYLE: invalid justify bogus")
+      (chks "text-align err text" (slot-err "text-align" (sx/SxAtom "bogus")) "ERR_STYLE: invalid text-align bogus"))
+    0))
+;; Flag family of apply-one-decl: each keyword lands in its own flag bits.
+(def- g-flags () -> i64 !io
+  (sum-checks
+    (list
+      (chk "position sticky" (rf "div{position:sticky}" 9) 32)
+      (chk "font-weight bold" (rf "div{font-weight:bold}" 9) 4)
+      (chk "overflow scroll" (rf "div{overflow:scroll}" 9) 16)
+      (chk "flex-wrap wrap-reverse" (rf "div{flex-wrap:wrap-reverse}" 9) 8))
+    0))
+;; AML parse merges plus patch encoding through the shared subtree checker.
+(def- huge-go ((sb !strbuf) (i i64) (n i64)) -> str (if (fx>= i n) (strbuf-to-str sb) (huge-go (strbuf-push-byte! sb 98) (fx+ i 1) n)))
+(def- huge-str ((n i64)) -> str (huge-go (strbuf-new n) 0 n))
+(def- kid-go ((n i64)) -> ast/AmlNode
+  (if (fx>= n 0)
+    (ast/make-amlnode (ast/NK-BOX) 0 0 -1 "" 0 0 nil (kids-go 0))
+    (ast/make-amlnode (ast/NK-TEXT) 0 0 -1 (huge-str 65536) 0 0 nil nil)))
+(def- kids-go ((n i64)) -> (list ast/AmlNode)
+  (if (fx>= n 4) nil (cons (kid-go -1) (kids-go (fx+ n 1)))))
+(def- enc-err ((p patch/AmlPatch)) -> str
+  (match (patch/aml-patch-encode p)
+    ((res/Ok _) "") ((res/Err e) e)))
+(def- img-op ((txt str)) -> patch/AmlPatchOp
+  (patch/PInsertChild (list) 0 (ast/make-amlnode (ast/NK-IMG) 0 0 -1 txt 0 0 nil nil)))
+(def- embed-op ((txt str)) -> patch/AmlPatchOp
+  (patch/PInsertChild (list) 0 (ast/make-amlnode (ast/NK-EMBED) 0 0 -1 txt 0 0 nil nil)))
+(def- capped-doc () -> (res/Result ast/AmlDoc str)
+  (ap/aml-parse-opts "(aml 1 (head (caps (img \"https://i.dev\") (embed \"https://e.dev\") (embed-policy (net \"https://e.dev\")))) (view (page (p \"x\"))))" (lims)))
+(def- apply-op ((caps i64) (op patch/AmlPatchOp)) -> str
+  (match (capped-doc)
+    ((res/Err e) (cat "parse-err " e))
+    ((res/Ok d) (match (patch/aml-patch-apply-scoped d nil 0 (patch/make-amlpatch 0 1 (list op)) caps
+          (u/make-origin (vs/SCHEME-HTTPS) "https" "top.dev" 0 nil) (u/url-default-policy) (lims))
+        ((res/Ok _) "") ((res/Err e) e)))))
+(def- aux-pair ((src str)) -> (pair i64 i64)
+  (match (ap/aml-parse-opts src (lims))
+    ((res/Ok d) (let ((r (ast/amldoc-root d))) (cons (ast/amlnode-aux-a r) (ast/amlnode-aux-b r))))
+    ((res/Err _) (cons -1 -1))))
+(def- g-patch () -> i64 !io
+  (let ((img-only (fxor (lim/CAP-IMG-ALLOWLIST) (lim/CAP-NET-SAME-ORIGIN))))
+    (sum-checks
+      (list
+        (chks "img granted ok" (apply-op img-only (img-op "https://i.dev/a.png")) "")
+        (chks "img granted denies embed" (apply-op img-only (embed-op "https://e.dev/w")) "ERR_PATCH_ESCALATION:")
+        (chks "embed granted ok" (apply-op (lim/CAP-EMBED) (embed-op "https://e.dev/w")) "")
+        (chks "embed granted denies img" (apply-op (lim/CAP-EMBED) (img-op "https://i.dev/a.png")) "ERR_PATCH_ESCALATION:")
+        (chks "img wrong origin" (apply-op img-only (img-op "https://e.dev/a.png")) "ERR_PATCH_ALLOWLIST:")
+        (chks "embed wrong origin" (apply-op (lim/CAP-EMBED) (embed-op "https://i.dev/w")) "ERR_PATCH_ALLOWLIST:")
+        (chks "budget overflow" (enc-err (patch/make-amlpatch 0 1 (list (patch/PInsertChild (list) 0 (kid-go 0))))) "ERR_PATCH_LIMIT:")
+        (chks "invalid node" (enc-err (patch/make-amlpatch 0 1 (list (patch/PInsertChild (list) 0 (ast/make-amlnode 999 0 0 -1 "" 0 0 nil nil))))) "ERR_PATCH_ENC:")
+        (chk "img w lands aux-a" (car (aux-pair "(aml 1 (head (caps (img \"https://i.dev\"))) (view (img :src \"https://i.dev/a.png\" :w 32px :h 16px)))")) 512)
+        (chk "img h lands aux-b" (cdr (aux-pair "(aml 1 (head (caps (img \"https://i.dev\"))) (view (img :src \"https://i.dev/a.png\" :w 32px :h 16px)))")) 256)
+        (chk "svg h only" (cdr (aux-pair "(aml 1 (head (caps none)) (view (svg :h 9px)))")) 144)
+        (chk "item-h lands aux-a" (car (aux-pair "(aml 1 (head (caps none)) (view (lazy-list :item-h 40px)))")) 640))
+      0)))
+(def- patch-small-ok () -> i64 !io
+  (let ((p (patch/make-amlpatch 0 1 (list
+        (patch/PInsertChild (list 0) 0 (ast/make-amlnode 0 0 0 -1 "" 0 0 nil nil))))))
+    (match (patch/aml-patch-encode p) ((res/Ok _) 0) ((res/Err e) (progn (print (cat "[FAIL] small patch encodes: " e "\n")) 1)))))
+(def- g-aml () -> i64 !io
+  (sum-checks
+    (list
+      (chkb "alt ok" (aml-ok? "(aml 1 (head (title \"\") (caps none)) (view (img :src \"https://i.dev\" :alt \"p\")))") t)
+      (chkb "media-min-w ok" (aml-ok? "(aml 1 (head (title \"\") (caps none)) (view (section :media-min-w 600px)))") t)
+      (chkb "media-max-w ok" (aml-ok? "(aml 1 (head (title \"\") (caps none)) (view (aside :media-max-w 600px)))") t)
+      (chkb "item-h ok" (aml-ok? "(aml 1 (head (title \"\") (caps none)) (view (lazy-list :item-h 40px)))") t)
+      (chkb "img w/h ok" (aml-ok? "(aml 1 (head (title \"\") (caps none)) (view (img :src \"https://i.dev\" :w 32px :h 16px)))") t)
+      (chkb "svg w/h ok" (aml-ok? "(aml 1 (head (title \"\") (caps none)) (view (svg :w 24px :h 24px)))") t)
+      (chks "unknown action errs" (aml-err "(aml 1 (head (caps none)) (view (btn :on-tap (ZZZ))))") "ERR_SYNTAX: ZZZ")
+      (patch-small-ok))
+    0))
+
+(def main () -> i64 !io
+  (let ((f (sum-checks (list (g-ids) (g-buckets) (g-match) (g-alias) (g-e-list) (g-slots) (g-flags) (g-aml) (g-patch)) 0)))
+    (print (cat "css_aml_boundaries: " (str f) " failures\n"))
+    f))
