@@ -816,6 +816,18 @@
     (chk "three same-shard sids" (fx= (len sids) 3))
     (chk (cat "three same-shard concurrent begins all commit: " (str rs)) (and (fx= (len rs) 3) (fx= (count-of rs 1 0) 3)))))
 
+;; A begin over a challenge row of another owner tag (a pk collision) fails closed and leaves the row as it is.
+(def- test-begin-collision ((rt af/AuthRt)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((s (af/authrt-store rt)) (tid (fx+ (as/authstore-base s) (mf/T-CHAL)))
+         (pk (ac/auth-chal-pk (as/authstore-keys s) "pk-auth" "taken-sid"))
+         (c (mf/make-chalobs pk 5 "foreign-owner-tag" "bind" "nonce" "pk-auth" 1 1 "" "x" 1800000100))
+         (_w (must "foreign challenge" (mdl/repo-write-batch-sync (as/authstore-repo s) nil (list (mdl/OpPutRow tid (mf/chal-row c) 0)))))
+         (before (must "row before" (as/st-get s tid pk)))
+         (r (as/st-begin s "pk-auth" "taken-sid" 42 1 "" (lambda ((_p i64) (_r i64)) -> (res/Result str str) (res/Ok "x"))
+              1800000200 (mf/plan-empty))))
+    (chk "a begin over a foreign owner tag answers 503" (match r ((res/Err x) (fx= x 503)) (_ nil)))
+    (chk "the foreign challenge is untouched" (and (not (null before)) (equal before (must "row after" (as/st-get s tid pk)))))))
+
 ;; A standalone revocation over a slot held by another owner tag (a pk collision) fails closed and writes nothing.
 (def- test-revoke-collision ((e Env) (rt af/AuthRt)) -> bool (!io !actors !try !fs-ro !fs)
   (let* ((s (af/authrt-store rt)) (repo (app/mvc-app-repo (env-h e))) (sid "collide-sid-0123456789")
@@ -1268,6 +1280,7 @@
       (test-lockout-retry e rt)
       (test-shard-retry e rt)
       (test-revoke-collision e rt)
+      (test-begin-collision rt)
       (test-cfg e)
       (test-repair e)
       (test-admit-stall e)

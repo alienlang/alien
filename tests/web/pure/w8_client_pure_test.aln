@@ -437,6 +437,9 @@
                (let* ((wr1 (cc/gate-wedge-worker st7 1)) (we1 (car wr1)) (st8 (cdr wr1))
                       (st8t (cc/gate-tick st8 50000)))
                  (chk "wedged-created" (not (null we1)))
+                 (let ((dup (cc/gate-hop-done st8 l1 2 1 g1 (cc/BrFailure) 1070)))
+                   (chk "wedged-dup-op-seq-changes-nothing" (equal (cdr dup) st8))
+                   (chk "wedged-dup-op-seq-ack" (match (car dup) ((cc/GateEmitAck l q) (and (cc/lease-eq-p l l1) (fx= q 1))) (_ nil))))
                  (chk "wedged-permits-kept-across-tick" (fx= (len (cc/gatestate-permits st8t)) 2))
                  ;; Replacement worker completes 2 leases on slot 1 (turning over 2-entry completed ring!).
                  (let* ((ra (cc/gate-assign-worker st8t 1 30 0 2000)) (la (car ra)) (sta (cdr ra))

@@ -39,6 +39,10 @@
            (res/err-p (sc/storage-object-key "t-9" sha (repeat-str "a" 33 nil)))
            (res/err-p (sc/storage-object-key "t-9" sha (repeat-str "G" 16 nil)))))
     (check "fixed width generation" (equal gen "0000000000000100"))
+    (check "paths of generations 1 and 65537 of the same content differ"
+      (let ((at (lambda ((n i64)) -> str (match (sc/storage-object-key "t-9" sha (sc/storage-generation-id n))
+                                           ((res/Ok k) (sc/storage-object-path k)) ((res/Err _) "")))))
+        (and (not (equal (at 1) "")) (not (equal (at 65537) "")) (not (equal (at 1) (at 65537))))))
     (check "generations differ at every byte"
       (and (not (equal (sc/storage-generation-id 0) (sc/storage-generation-id 65536)))
            (not (equal (sc/storage-generation-id 65535) (sc/storage-generation-id 65536)))
