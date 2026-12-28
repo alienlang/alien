@@ -27,7 +27,8 @@
 (def- game-opt () -> str !exec
   (if (equal (sh/getenv "ALIEN_GAME_OPT") "-O1") "-O1" "-O2"))
 
-;; Stage the suite and any local imports, then check both exit status and main's result.
+;; Stage the suite and any local imports, then check both exit status and main's result. The tests/game lib dir lets a
+;; staged suite in tmp resolve dotted topic modules, such as core_mods.*, that its staged folder does not hold.
 (def- run-pure-suite ((alien-bin str) (tmp str) (name str) (file str) (extra-src str))
     -> bool (!io !fs !fs-ro !exec !try)
   (let* ((run-dir (cat tmp "/" name))
@@ -40,9 +41,9 @@
               0))
          (cmd (if (equal name "test_v10_compiler_soundness")
                 (list alien-bin (game-opt) "--verify-ir" "--caps" "none" "--strict-types"
-                      "--lib-dir" "lib" "--file" staged "--run" "main")
+                      "--lib-dir" "lib" "--lib-dir" "tests/game" "--file" staged "--run" "main")
                 (list alien-bin (game-opt) "--caps" "none" "--strict-types"
-                      "--lib-dir" "lib" "--file" staged "--run" "main")))
+                      "--lib-dir" "lib" "--lib-dir" "tests/game" "--file" staged "--run" "main")))
          (rr (sh/exec-cmd cmd ""))
          (out (trim (at rr 1)))
          (n (len out))
@@ -63,7 +64,7 @@
          (_ (write-file (cat run-dir "/" (sh/basename ex1)) (read-file ex1)))
          (_ (write-file (cat run-dir "/" (sh/basename ex2)) (read-file ex2)))
          (rr (sh/exec-cmd (list alien-bin (game-opt) "--caps" "none" "--strict-types"
-                                "--lib-dir" "lib" "--file" staged "--run" "main") ""))
+                                "--lib-dir" "lib" "--lib-dir" "tests/game" "--file" staged "--run" "main") ""))
          (out (trim (at rr 1)))
          (n (len out))
          (ok-zero (or (equal out "0")
@@ -94,7 +95,8 @@
         (progn (print (cat "[FAIL] " script ":\n" (at rr 1) (at rr 2))) (cons nil nil))))))
 
 ;; Run one executable pure-Alien test script via build/alien-run, propagating [SKIP] lines. The benchmark suites import
-;; modules of bench/games, and the native host suite imports its own folder and the shared leaf object audit.
+;; modules of bench/games, and the native host suite imports its own folder and the shared leaf object audit. The
+;; tests/game lib dir is the root that dotted topic modules, such as e2e_mods.*, resolve from.
 (def- run-aln-script ((alien-run str) (script str)) -> (pair bool bool) (!io !exec !try)
   (let ((rr (sh/exec-cmd (list alien-run "--lib-dir" "lib" "--lib-dir" "bench/games" "--lib-dir" "tests/game"
                                 "--lib-dir" "tests/game/native_host" "--lib-dir" "tests/touch/leaf_s" script) "")))

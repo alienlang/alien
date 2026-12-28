@@ -1,0 +1,220 @@
+;;; tests/game/core_mods/oracles_and_edges.aln -- Math3D, seed and path oracles, and scalar and wire edges for test_game_core.aln.
+
+(module core_mods.oracles_and_edges
+  (import game.core :as gcore)
+  (import game.draw :as gdraw)
+  (import game.soa :as gsoa)
+  (import game.procgen :as gproc)
+  (import game.grid_path :as gpath)
+  (import game.math3d :as gm3)
+  (export check-math3d-shade-depth check-scalar-and-wire-edges check-seed-and-path-oracles)
+
+  ;; Count gray codes 0..255 (alpha carries the same code) that unit shade fails to return bit-identical.
+  (def- count-shade-lost ((v i64) (lost i64)) -> i64
+    (if (fx> v 255) lost
+      (let ((px (gm3/m3-pack-rgba v v v v)))
+        (count-shade-lost (fx+ v 1) (if (fx= (gm3/m3-shade-rgba px 1.0) px) lost (fx+ lost 1))))))
+
+  ;; Verify exact unit shade, shade clamping, and average-of-three triangle depth in the upright Z octahedron.
+  (def check-math3d-shade-depth () -> i64
+    (let* ((px (gm3/m3-pack-rgba 33 148 244 127))
+           (db (gm3/m3-emit-octahedron-z (gdraw/agdl-begin 360 640 0 1 1 0 1024)
+                                         0.0 0.0 40.0 3.0 0.0 0.0 px px 180.0 320.0 300.0 1.0 0.0))
+           (raw (gdraw/agdl-finish db)))
+      (cond
+        ((not (fx= (gm3/m3-shade-rgba px 1.0) px)) 950)
+        ((not (fx= (count-shade-lost 0 0) 0)) 951)
+        ((not (fx= (gm3/m3-shade-rgba px 0.0) 127)) 952)
+        ((not (fx= (gm3/m3-shade-rgba px -1.0) 127)) 953)
+        ((not (fx= (gm3/m3-shade-rgba px (f64/ 0.0 0.0)) 127)) 954)
+        ((not (fx= (gm3/m3-shade-rgba px 2.0) (gm3/m3-pack-rgba 66 255 255 127))) 955)
+        ;; k = 1 - 2^-53: ch*k lies just below ch for powers of two, so a second rounding step would restore ch.
+        ((not (fx= (gm3/m3-shade-rgba (gm3/m3-pack-rgba 1 2 128 127) (f64- 1.0 (f64/ 1.0 9007199254740992.0)))
+                   (gm3/m3-pack-rgba 0 1 127 127))) 959)
+        ((not (fx= (len raw) 296)) 956)
+        ((not (fx= (bytes-u16-at raw 42) (gm3/m3-depth-u16 41.0))) 957)
+        ((not (fx< (gm3/m3-depth-u16 40.998) (bytes-u16-at raw 42))) 958)
+        (t 0))))
+
+  ;; Count seeded coordinates i..n-1 that differ from drawing X then Y for each entity from one RNG stream.
+  (def- seed-pair-errors ((xs f64-vec) (ys f64-vec) (i i64) (n i64) (rng i64) (w f64) (h f64) (bad i64)) -> i64
+    (if (fx>= i n)
+      bad
+      (let* ((r1 (gcore/ag-rng-next rng))
+             (r2 (gcore/ag-rng-next r1)))
+        (seed-pair-errors xs ys (fx+ i 1) n r2 w h
+          (if (and (f64= (f64-vec-ref xs i) (f64* (gcore/ag-rng-f64 r1) w))
+                   (f64= (f64-vec-ref ys i) (f64* (gcore/ag-rng-f64 r2) h)))
+            bad
+            (fx+ bad 1))))))
+
+  ;; Reference reverse BFS on a 4x4 grid held as a wall bitmask: q lists cells 4 * y + x in visit order, and neighbors
+  ;; join in the order up, down, left, right. Returns the first visited neighbor of si, or -1.
+  (def- ref-visit ((v i64) (edge bool) (st (pair i64 (list i64)))) -> (pair i64 (list i64))
+    (if (or edge (not (fx= (fxand (fxshr (car st) (fxand v 15)) 1) 0)))
+      st
+      (cons (fxor (car st) (fxshl 1 v)) (append (cdr st) (list v)))))
+
+  ;; Visit the front of the queue in st = (walls-and-visited . queue) until a neighbor of si comes up.
+  (def- ref-bfs4 ((st (pair i64 (list i64))) (si i64)) -> i64
+    (if (null (cdr st))
+      -1
+      (let* ((c (car (cdr st)))
+             (x (fxand c 3)) (y (fxshr c 2))
+             (dx (fx- x (fxand si 3))) (dy (fx- y (fxshr si 2))))
+        (if (fx= (fx+ (fx* dx dx) (fx* dy dy)) 1)
+          c
+          (ref-bfs4 (->> (cons (car st) (cdr (cdr st)))
+                         (ref-visit (fx- c 4) (fx= y 0))
+                         (ref-visit (fx+ c 4) (fx= y 3))
+                         (ref-visit (fx- c 1) (fx= x 0))
+                         (ref-visit (fx+ c 1) (fx= x 3)))
+                    si)))))
+
+  ;; Expand wall bitmask m into a 16-byte grid; walls hold any non-zero byte.
+  (def- mask-grid ((v !u8-vec) (m i64) (i i64)) -> u8-vec
+    (if (fx>= i 16) v (mask-grid (u8-vec-set v i (if (fx= (fxand (fxshr m i) 1) 0) 0 (fx+ 1 (fx* i 16)))) m (fx+ i 1))))
+
+  ;; Every 4x4 wall layout from m up takes exactly the reference step between two endpoints that vary with the layout.
+  (def- bfs-matches-ref? ((m i64)) -> bool
+    (if (fx>= m 65536)
+      t
+      (let* ((si (fxand (fx* m 7) 15)) (ti (fxand (fxshr (fx* m 13) 3) 15))
+             (walls (fxor (fxand (fxshr m si) 1) (fxand (fxshr m ti) 1)))
+             (want (cond ((fx= walls 1) -1) ((fx= si ti) si) (t (ref-bfs4 (cons (fxor m (fxshl 1 ti)) (list ti)) si)))))
+        (mv-let (ok nx ny) (gpath/grid-bfs-next-step 4 4 (mask-grid (u8-vec-make 16 0) m 0)
+                                                     (fxand si 3) (fxshr si 2) (fxand ti 3) (fxshr ti 2))
+          (and (if (fx< want 0)
+                 (and (not ok) (fx= (fx+ (fx* ny 4) nx) si))
+                 (and ok (fx= (fx+ (fx* ny 4) nx) want)))
+               (bfs-matches-ref? (fx+ m 1)))))))
+
+  ;; Oracles for the shared seeding stream and the BFS tie-break, plus the widest, tallest, and one-column grids.
+  (def check-seed-and-path-oracles () -> i64
+    (let* ((p (gsoa/soa-seed-pair 257 0 640.0 360.0))
+           (line (u8-vec-make 4096 0)))
+      (mv-let (o1 x1 y1) (gpath/grid-bfs-next-step 4096 1 line 0 0 4095 0)
+        (mv-let (o2 x2 y2) (gpath/grid-bfs-next-step 1 4096 line 0 4095 0 0)
+          (cond
+            ((not (fx= (seed-pair-errors (at p 0) (at p 1) 0 257 0 640.0 360.0 0) 0)) 961)
+            ((not (bfs-matches-ref? 0)) 962)
+            ((not (and o1 (fx= x1 1) (fx= y1 0))) 963)
+            ((not (and o2 (fx= x2 0) (fx= y2 4094))) 964)
+            ((gpath/grid-bfs-reachable? 4096 1 (u8-vec-set (u8-vec-make 4096 0) 2048 7) 0 0 4095 0) 965)
+            (t 0))))))
+
+  ;; True when x and y have the same bits, so -0.0 and 0.0 differ.
+  (def- same-bits? ((x f64) (y f64)) -> bool
+    (and (fx= (gcore/ag-f64-hi32 x) (gcore/ag-f64-hi32 y)) (fx= (gcore/ag-f64-lo32 x) (gcore/ag-f64-lo32 y))))
+
+  ;; Signed zeros, non-finite values, and both neighbours of every threshold used by the game.core scalar helpers.
+  (def- edge-values () -> (vec f64)
+    (vec 0.0 -0.0 1.0 -1.0 (f64/ 1.0 0.0) (f64/ -1.0 0.0) (f64/ 0.0 0.0) 1.7976931348623157e308 -1.7976931348623157e308
+         5.0e-324 -5.0e-324 1.0e-12 -1.0e-12 9.999999999999998e-13 -9.999999999999998e-13 1.0e-30 -1.0e-30
+         9.999999999999999e-31 -9.999999999999999e-31 1.0e12 -1.0e12 1.0000000000000001e12 -1.0000000000000001e12 3.5 -7.25))
+
+  ;; Written from the SDK rules: non-finite input gives 0.0 and no helper returns -0.0.
+  (def- ref-pick ((a f64) (b f64) (r f64)) -> f64
+    (if (and (gcore/ag-f64-finite? a) (gcore/ag-f64-finite? b) (gcore/ag-f64-finite? r) (not (f64= r 0.0))) r 0.0))
+
+  (def- ref-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  (def- ref-div ((a f64) (b f64)) -> f64
+    (let ((q (if (f64< (ref-abs b) 1.0e-12) 0.0 (ref-pick a b (f64/ a b)))))
+      (cond ((f64> q 1.0e12) 1.0e12) ((f64< q -1.0e12) -1.0e12) (t q))))
+
+  (def- pair-edge-ok? ((a f64) (b f64)) -> bool
+    (and
+      (same-bits? (gcore/ag-f64-min a b) (ref-pick a b (if (f64< a b) a b)))
+      (same-bits? (gcore/ag-f64-max a b) (ref-pick a b (if (f64< a b) b a)))
+      (same-bits? (gcore/ag-safe-div a b) (ref-div a b))
+      (same-bits? (gcore/ag-f64-clamp a b 2.0)
+        (if (f64> b 2.0)
+          0.0
+          (ref-pick a
+            b
+            (cond
+              ((f64< a b) b)
+              ((f64> a 2.0) 2.0)
+              (t a)))))
+      (same-bits? (gcore/ag-f64-clamp a -2.0 b)
+        (if (f64< b -2.0)
+          0.0
+          (ref-pick a
+            b
+            (cond
+              ((f64< a -2.0) -2.0)
+              ((f64> a b) b)
+              (t a)))))))
+
+  (def- one-edge-ok? ((x f64)) -> bool
+    (and (same-bits? (gcore/ag-tiny-floor x) (if (f64< (ref-abs x) 1.0e-30) 0.0 (ref-pick x x x)))
+         (same-bits? (gcore/ag-safe-sqrt x) (if (f64> x 0.0) (ref-pick x x (f64sqrt x)) 0.0))
+         (same-bits? (gcore/ag-rng-range 1 x x) (ref-pick x x x))))
+
+  (def- edges-ok? ((xs (vec f64)) (i i64) (j i64)) -> bool
+    (cond ((fx>= i (len xs)) t)
+          ((fx>= j (len xs)) (and (one-edge-ok? (at xs i)) (edges-ok? xs (fx+ i 1) 0)))
+          (t (and (pair-edge-ok? (at xs i) (at xs j)) (edges-ok? xs i (fx+ j 1))))))
+
+  ;; Append the bytes i*37 mod 256 for i in [i, n).
+  (def- ramp-bytes ((sb !strbuf) (i i64) (n i64)) -> str
+    (if (fx>= i n) (strbuf-to-str sb) (ramp-bytes (strbuf-push-byte! sb (fxand (fx* i 37) 255)) (fx+ i 1) n)))
+
+  ;; Snapshot bodies of every multiple-of-8 length below n come back byte for byte, and one changed byte is seen.
+  (def- bodies-ok? ((hash str) (n i64)) -> bool
+    (if (fx<= n 0)
+      t
+      (let* ((body (ramp-bytes (strbuf-new n) 0 n))
+             (snap (gcore/ag-encode-agst hash 1 2 3 0 0 0 16667 9 "" body)))
+        (and (equal (gcore/ag-agst-body snap) body)
+             (gcore/ag-bytes-eq? (gcore/ag-agst-body snap) body)
+             (not (gcore/ag-bytes-eq? body (cat (sub body 0 (fx- n 1)) (if (fx= (byte body (fx- n 1)) 0) "1" "\0"))))
+             (bodies-ok? hash (fx- n 8))))))
+
+  ;; A 64-slot contract holding lo, hi, dv in slot 63 and 0.0 elsewhere, written without the encoder's normalization.
+  (def- raw-contract ((sb !strbuf) (i i64) (lo f64) (hi f64) (dv f64)) -> str
+    (if (fx>= i 63)
+      (strbuf-to-str (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb lo) hi) dv))
+      (raw-contract (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb 0.0) 0.0) 0.0) (fx+ i 1) lo hi dv)))
+
+  (def- slot-valid? ((lo f64) (hi f64) (dv f64)) -> bool
+    (let ((head (sub (gcore/ag-param-contract-encode (f64-vec-make 64 0.0) (f64-vec-make 64 0.0) (f64-vec-make 64 0.0)) 0 8)))
+      (gcore/ag-param-contract-valid? (raw-contract (strbuf-push-str! (strbuf-new 1544) head) 0 lo hi dv))))
+
+  ;; Both sectors have the same tiles and the same final RNG state.
+  (def- same-sector? ((s1 i64) (n1 i64) (s2 i64) (n2 i64)) -> bool
+    (mv-let (a ra) (gproc/procgen-sector s1 n1)
+      (mv-let (b rb) (gproc/procgen-sector s2 n2)
+        (and (equal a b) (fx= ra rb)))))
+
+  ;; RNG state after n draws.
+  (def- rng-after ((s i64) (n i64)) -> i64
+    (if (fx<= n 0) s (rng-after (gcore/ag-rng-next s) (fx- n 1))))
+
+  ;; Sectors 0..n each take 91 public RNG draws (7 columns x 13 rows) from seed xor sector * 2654435761 mod 2^32.
+  (def- sector-streams-ok? ((seed i64) (n i64)) -> bool
+    (if (fx< n 0)
+      t
+      (mv-let (_v end) (gproc/procgen-sector seed n)
+        (and (fx= end (rng-after (fxxor seed (fxand (fx* n 2654435761) 4294967295)) 91))
+             (sector-streams-ok? seed (fx- n 1))))))
+
+  ;; Bit-exact scalar edges, snapshot slices, contract canonicality, hardware depth ends, and u32 wrap of sector seeds.
+  (def check-scalar-and-wire-edges () -> i64
+    (let ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)))
+      (cond
+        ((not (edges-ok? (edge-values) 0 0)) 971)
+        ((not (bodies-ok? (ramp-bytes (strbuf-new 32) 0 32) 72)) 972)
+        ((not (and (slot-valid? -1.0 2.0 0.5) (slot-valid? 2.0 2.0 2.0) (slot-valid? -1.0 1.0 0.0))) 973)
+        ((or (slot-valid? -0.0 1.0 0.5) (slot-valid? -1.0 -0.0 -0.5) (slot-valid? -1.0 1.0 -0.0)) 974)
+        ((or (slot-valid? nan 1.0 0.5) (slot-valid? 0.0 inf 0.5) (slot-valid? 0.0 1.0 nan) (slot-valid? (f64- 0.0 inf) 1.0 0.5)) 975)
+        ((or (slot-valid? 1.0 0.0 0.5) (slot-valid? 0.0 1.0 1.5) (slot-valid? 0.0 1.0 -0.5)) 976)
+        ((not (and (fx= (gm3/m3-depth-u16 nan) 1) (fx= (gm3/m3-depth-u16 (f64- 0.0 inf)) 1) (fx= (gm3/m3-depth-u16 0.5) 1)
+                   (fx= (gm3/m3-depth-u16 32.25) 32768) (fx= (gm3/m3-depth-u16 63.99999999999999) 65534)
+                   (fx= (gm3/m3-depth-u16 64.0) 65535) (fx= (gm3/m3-depth-u16 inf) 65535))) 977)
+        ((not (and (same-sector? 99 11 4294967395 4294967307) (same-sector? -1 12 4294967295 576460752303423500)
+                   (same-sector? 7 -3 7 -4294967299))) 978)
+        ((not (and (sector-streams-ok? 1 12) (sector-streams-ok? 4294967295 12) (sector-streams-ok? 0 0))) 979)
+        (t 0))))
+)
