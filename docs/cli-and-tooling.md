@@ -2037,7 +2037,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   functions with repeatable `--opt-notes-fn <spec>` (unquoted CSV or One-Reader bar-quoted `|...|`), narrow
   passes with `--opt-notes-pass <pass[,pass...]>`, or mark hot functions directly in source with
   `;; @opt-hot` immediately above `def`/`def-`/`defun`/`defun-local`.
-- **`--fail-on-opt-fallback`:** Fail closed with exit code `2` (publishing zero staged build outputs while atomically writing `--opt-notes-out` if set) whenever any targeted hot function hits a witnessed `"fallback"` bailout under effective `-O2`. See [Structured Optimization-Bailout Diagnostics Design](designs/compiler/alien-opt-notes-design.md) (design inspiration credit: `anthropics/rattle`, Anthropic PBC, Apache-2.0; 100% clean-room pure Alien implementation).
+- **`--fail-on-opt-fallback`:** Fail closed with exit code `2` (publishing zero staged build outputs while atomically writing `--opt-notes-out` if set) whenever any targeted hot function hits a witnessed `"fallback"` bailout under effective `-O2`. An `info` note such as `closure_escapes` passes the gate: it says that when the closure pass ran, another function received the closure, whether that function stores it or only calls it in a loop. A later pass may still remove the allocation, so check the emitted code or `--gc-stats` for the final result. See [Structured Optimization-Bailout Diagnostics Design](designs/compiler/alien-opt-notes-design.md) (design inspiration credit: `anthropics/rattle`, Anthropic PBC, Apache-2.0; 100% clean-room pure Alien implementation).
   ```bash
   # Human-readable text triage for one hot function
   build/alien --lib-dir lib --file app.aln -O2 --check-only --opt-notes --opt-notes-fn hot-loop

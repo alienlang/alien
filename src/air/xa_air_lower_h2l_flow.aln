@@ -2792,6 +2792,16 @@
          (fn-peeled (xa-word-u64-peel-entry fn-base data-map)))
     (xa-air-h2l-fn-core fn-peeled fn-base data-map)))
 
+;; Kind map `km` plus the kinds that the edges `escan` prove for block parameters.
+(def- xa-air-h2l-edge-kinds (blocks nb km escan)
+  (if (fx<= nb 1) km (xa-air-h2l-prop-multi-pred blocks nb escan (xa-air-h2l-prop-single-pred blocks 1 nb (car escan) (cdr escan) km))))
+
+;; Kind map of `fn` by which lowering drops its `fix` and `f64` checks (`xa-air-h2l-check-known-p`).
+(def xa-air-h2l-fn-kinds (fn data-map)
+  (let* ((bs (xa-air-fn-blocks fn)) (nb (vec-len bs))
+         (sr (xa-air-h2l-seed-blks-u bs 0 nb (xa-air-fn-params fn) nil 0 0 (map) (map) nil (map) 0 data-map nil)))
+    (xa-air-h2l-edge-kinds bs nb (nth 1 sr) (car (xa-air-h2l-scan-meta-u bs 0 nb nil 0 0 (car sr) (xa-air-fn-valtbl fn) (map) (map) nil 'none)))))
+
 ;; Core AIR-H to AIR-L function lowering driver after entry `u64` loop peeling.
 (def- xa-air-h2l-fn-core (fn fn-base data-map)
   (let* ((fparams (xa-air-fn-params fn))
@@ -2804,10 +2814,7 @@
          (df-set (nth 8 sr))
          (meta (xa-air-h2l-scan-meta-u blocks 0 nb nil 0 0 (car sr) valtbl (map) (map) nil 'none))
          (escan (car meta))
-         (kmap1 (if (fx<= nb 1)
-                  (nth 1 sr)
-                  (xa-air-h2l-prop-multi-pred blocks nb escan
-                    (xa-air-h2l-prop-single-pred blocks 1 nb (car escan) (cdr escan) (nth 1 sr)))))
+         (kmap1 (xa-air-h2l-edge-kinds blocks nb (nth 1 sr) escan))
          (has-reg (nth 1 meta))
          (has-f64 (nth 4 sr))
          (has-claim (or (nth 5 sr) (not (null (xa-air-wproof-tbl data-map)))))

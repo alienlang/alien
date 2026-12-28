@@ -1980,8 +1980,8 @@
 (def- xa-on-ret-mk-st (fm specs rc nc nt nid nfns lcs ev ca on-p)
   (if on-p (list fm specs rc nc nt nid nfns lcs ev ca) (list fm specs rc nc nt nid nfns lcs ca)))
 ;; Single implementation of `xa-air-ipa-get-ret-spec` with bounded closure, cached body counts & rejected-root cache,
-;; tiered native `-O2` cap (256 for loop/f64/small-budget callers; 64 for `-Os`/wasm/`ffi-lib`/cold non-loop), and opt-notes.
-(def xa-air-ipa-get-ret-spec-core (hname caller-nm caller-attrs hot-p st on-p)
+;; the per-module clone cap of `xa-air-ipa-ret-cap`, and opt-notes.
+(def xa-air-ipa-get-ret-spec-on (hname caller-nm caller-attrs st on-p)
   (let* ((hit (get (nth 2 st) hname))
          (ev0 (if on-p (nth 8 st) nil))
          (sn (xa-list-len st))
@@ -1993,10 +1993,7 @@
     (if (not (null hit))
       (cons hit (if on-p (xa-on-ret-mk-st (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st) (cons (xa-on-ev-u caller-nm hit) ev0) ca0 t) st))
       (let* ((cnt0 (nth 3 st)) (inst0 (nth 4 st))
-             (cap (cond ((or (xa-air-v-has-attr-p caller-attrs "opt-size") (xa-air-v-has-attr-p caller-attrs "tgt-wasm")
-                             (xa-air-v-has-attr-p caller-attrs "wasm-compact") (xa-air-v-has-attr-p caller-attrs "ffi-lib")) 64)
-                        ((or hot-p (xa-air-ipa-spec-unbox-p (get (nth 1 st) hname)) (fx<= inst0 8000)) 256)
-                        (t 64)))
+             (cap (xa-air-ipa-ret-cap caller-attrs))
              (ic0 (if (pairp ca0) (nth 0 ca0) (map)))
              (adj0 (if (pairp ca0) (nth 4 ca0) (map)))
              (same-ep (and (pairp ca0) (fx= (nth 2 ca0) cnt0) (fx= (nth 3 ca0) cap)))
@@ -2020,9 +2017,6 @@
                      (ca1 (list ic1 (map) nc cap adj1))
                      (ev1 (if on-p (cons (xa-on-ev-u caller-nm cnm) (xa-on-ret-emit-ns-fwds ns (nth 7 st) (car an) (xa-on-ret-emit-o ns (car an) ev0))) nil)))
                 (cons cnm (xa-on-ret-mk-st (car bc) (nth 1 st) (car an) nc nt (cdr an) (cdr bc) (nth 7 st) ev1 ca1 on-p))))))))))
-;; Public 5-arg entry point preserving compatibility for direct callers/probes (defaults `hot-p = t`).
-(def xa-air-ipa-get-ret-spec-on (hname caller-nm caller-attrs st on-p)
-  (xa-air-ipa-get-ret-spec-core hname caller-nm caller-attrs t st on-p))
 
 ;; True when any function in `fns` can qualify as a root (exit-allocating) PTW candidate when `c0` is empty.
 (def xa-air-ptw-any-root-elig-p (fns) -> bool

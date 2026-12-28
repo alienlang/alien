@@ -554,16 +554,8 @@
       (xa-airopt-stc-ipa-rmv "rmv_loop" "read write alloc move hp trap div")
       (xa-airopt-stc-fn "rmv_fwd" "(a f64) (b f64)" "val val" lo "      (tailcall (sym rmv_loop) a b)" "")
       (xa-airopt-stc-ipa-use-rmv "use_rmv" "rmv_fwd")
-      (xa-airopt-stc-fn "rv2_loop" "(a f64) (b f64)" "val" lo "      (jump lp a b (i 2))"
-        (cat
-          "    (block lp ((x f64) (y f64) (k i64)) (attrs loop-header) (= (z b1) (l.eq k (i 0))) (br z dn bd))\n"
-          "    (block bd () (= (x1 f64) (l.fmul x y)) (= (k1 i64) (l.sub k (i 1))) (jump lp x1 y k1))\n"
-          "    (block dn () (= (s val) (h.const (sym __struct_v2))) (= (p ptr) (l.alloc (i 32) (i 8312)))\n"
-          "      (l.store (type val) p (i 8) s) (l.store (type f64) p (i 16) x) (l.store (type f64) p (i 24) y)\n"
-          "      (= (r val) (l.tag p (i 5))) (ret r))"))
-      (xa-airopt-stc-fn "use_rv2" "(a f64) (b f64)" "f64" lo
-        (cat "      (= (r val) (call (sym rv2_loop) a b)) (= (x f64) (l.load (type f64) r (i 11)))\n"
-          "      (= (y f64) (l.load (type f64) r (i 19))) (= (z f64) (l.fadd x y)) (ret z)") ""))))
+      (xa-air-ipa-ret-st-rv2 "rv2_loop" "")
+      (xa-airopt-stc-fn "use_rv2" "(a f64) (b f64)" "f64" lo (xa-air-ipa-ret-st-use "rv2_loop") ""))))
 
 ;; Self-test fixture functions, part 2: a `Result`-shaped returner (`Ok` tag 7 with a fresh `f64` box, `Err` tag 8 with
 ;; a symbol) read by a caller (a `(val val f64)` clone and a tag dispatch at the call site), the same returner whose
@@ -698,6 +690,265 @@
   (let ((c (xa-air-ipa-ret-st-clone fns owner)))
     (if (null c) nil (xa-air-fn-rets c))))
 
+;; Function `name` returning the constant `k`, with the extra attributes `at`.
+(def xa-air-ipa-ret-st-kfn (name (k i64) at)
+  (car (xa-obj-add-fn-attr-fns
+         (xa-air-mod-funcs (cdr (xa-air-parse-str (cat "(air-module st_ret_k\n"
+           (xa-airopt-stc-fn name "" "val" "loop-opt" (cat "      (= (r val) (h.const (i " (str k) "))) (ret r)") "") ")\n"))))
+         at nil)))
+
+;; Constants that the functions `fs` return, in order.
+(def xa-air-ipa-ret-st-ks (fs acc)
+  (if (null fs) (reverse acc)
+    (xa-air-ipa-ret-st-ks (cdr fs)
+      (cons (nth 1 (car (xa-air-inst-args (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks (car fs)) 0)) 0)))) acc))))
+
+;; Map `m` plus the names `cand1`..`cand<n>`, each with the value `v`.
+(def xa-air-ipa-ret-st-cands ((n i64) v m) (if (fx<= n 0) m (xa-air-ipa-ret-st-cands (fx- n 1) v (put m (cat "cand" (str n)) v))))
+
+;; Callers `fs` in the order in which they spend the clone budget of a module with 257 candidates and the data `data`.
+(def xa-air-ipa-ret-st-spend (fs data)
+  (let ((fm (xa-air-ipa-ret-st-cands 257 (xa-air-ipa-ret-st-kfn "cand" 0 nil) (xa-air-sroa-fn-map fs (map)))))
+    (xa-air-ipa-ret-order fs (xa-air-ipa-ret-st-cands 257 (list 'mv nil) (map)) fm (xa-air-ipa-ret-shk-dk (map) nil data))))
+
+;; Constants of the callers `fs` in that order.
+(def xa-air-ipa-ret-st-order (fs) (xa-air-ipa-ret-st-ks (xa-air-ipa-ret-st-spend fs nil) nil))
+
+;; Clone `name` of the function `owner` with one parameter `a` and the body `ent`.
+(def xa-air-ipa-ret-st-cfn (name owner ent)
+  (car (xa-obj-add-fn-attr-fns
+         (xa-air-mod-funcs (cdr (xa-air-parse-str (cat "(air-module st_ret_c\n" (xa-airopt-stc-fn name "(a val)" "val" "loop-opt" ent "") ")\n"))))
+         (list (list "ipa-owner" owner)) nil)))
+
+;; Names of the variables that the functions `fs` return, in order.
+(def xa-air-ipa-ret-st-rvs (fs acc)
+  (if (null fs) (reverse acc) (xa-air-ipa-ret-st-rvs (cdr fs) (cons (nth 1 (xa-air-ipa-ret-st-last-ret (car fs))) acc))))
+
+;; One member of each of five pairs of clones, numbered `x` by the module. The members `one` and not `one` differ only in which result they
+;; use, in which of the first pair they call, in the contents of a string, in which block is cold, and in which value a length fact names.
+(def xa-air-ipa-ret-st-tied-half (x one)
+  (let ((v (if one "x" "y")) (h (cat "__ipa_h_" x)) (n (if one "h" "o")) (o (if one "o" "h")))
+    (list (xa-air-ipa-ret-st-cfn h "h" (cat "      (= (" n v " val) (h.car a)) (= (" o v " val) (h.cdr a)) (ret h" v ")"))
+          (xa-air-ipa-ret-st-cfn (cat "__ipa_k_" x) "k" (cat "      (= (k" v " val) (call (sym " h ") a)) (ret k" v ")"))
+          (xa-air-ipa-ret-st-cfn (cat "__ipa_s_" x) "s" (cat "      (= (s" v " val) (h.const (data s" x "))) (ret s" v ")"))
+          (xa-air-ipa-ret-st-cfn (cat "__ipa_b_" x) "b"
+            (cat "      (= (b" v " val) (h.car a)) (= (z b1) (h.eq a b" v ")) (br z u w))\n    (block u ()" (if one " (attrs cold)" "")
+                 " (ret a))\n    (block w ()" (if one "" " (attrs cold)") " (ret b" v ")"))
+          (xa-air-ipa-ret-st-cfn (cat "__ipa_l_" x) "l"
+            (cat "      (= (p val) (h.car a)) (= (q val) (h.cdr a)) (= (l" v " val) (h.refine a (len-of " (if one "p" "q") "))) (ret l" v ")")))))
+
+;; Spending order of those five pairs, each clone named by the variable it returns. `x` and `y` are the numbers by which the module
+;; counts the first and second member of a pair, and the member numbered 1 stands first.
+(def xa-air-ipa-ret-st-tied (x y)
+  (let ((a (xa-air-ipa-ret-st-tied-half x t)) (b (xa-air-ipa-ret-st-tied-half y nil)))
+    (xa-air-ipa-ret-st-rvs
+      (xa-air-ipa-ret-st-spend (if (equal x "1") (append a b) (append b a)) (list (list (cat "s" x) "string" "left") (list (cat "s" y) "string" "right")))
+      nil)))
+
+;; Copies of the struct returner `rv2_loop` as `<r><i>` and of its caller as `<c><i>` for `i` below `n`, ahead of `acc`.
+(def xa-air-ipa-ret-st-pairs (r c (i i64) (n i64) acc)
+  (if (fx>= i n) (string-join acc "")
+    (let ((k (str i)) (lo "(effects read write alloc move hp trap div) loop-opt"))
+      (xa-air-ipa-ret-st-pairs r c (fx+ i 1) n
+        (cons (xa-air-ipa-ret-st-rv2 (cat r k) "")
+          (cons (xa-airopt-stc-fn (cat c k) "(a f64) (b f64)" "f64" lo (xa-air-ipa-ret-st-use (cat r k)) "") acc))))))
+
+;; Loop `name` that returns a fresh struct of two `f64` fields; its exit block has the attribute clause `cold`.
+(def xa-air-ipa-ret-st-rv2 (name cold)
+  (xa-airopt-stc-fn name "(a f64) (b f64)" "val" "(effects read write alloc move hp trap div) loop-opt" "      (jump lp a b (i 2))"
+    (cat "    (block lp ((x f64) (y f64) (k i64)) (attrs loop-header) (= (z b1) (l.eq k (i 0))) (br z dn bd))\n"
+         "    (block bd () (= (x1 f64) (l.fmul x y)) (= (k1 i64) (l.sub k (i 1))) (jump lp x1 y k1))\n"
+         "    (block dn () " cold " (= (s val) (h.const (sym __struct_v2))) (= (p ptr) (l.alloc (i 32) (i 8312)))\n"
+         "      (l.store (type val) p (i 8) s) (l.store (type f64) p (i 16) x) (l.store (type f64) p (i 24) y)\n"
+         "      (= (r val) (l.tag p (i 5))) (ret r))")))
+
+;; Entry code of a caller that reads both fields of the struct which `callee` returns.
+(def xa-air-ipa-ret-st-use (callee)
+  (cat "      (= (r val) (call (sym " callee ") a b)) (= (x f64) (l.load (type f64) r (i 11)))\n"
+       "      (= (y f64) (l.load (type f64) r (i 19))) (= (z f64) (l.fadd x y)) (ret z)"))
+
+;; The functions `fs` whose name starts with `__ipa_<c>_`, as clones of `<c>`.
+(def xa-air-ipa-ret-st-own (fs c acc)
+  (if (null fs) (reverse acc)
+    (xa-air-ipa-ret-st-own (cdr fs) c
+      (cons (if (string-eq-at (xa-air-fn-name (car fs)) 0 (cat "__ipa_" c "_")) (car (xa-obj-add-fn-attr-fns (list (car fs)) (list (list "ipa-owner" c)) nil)) (car fs))
+            acc))))
+
+;; For each return-SROA clone of `r` in `fs`: whether its last block is cold.
+(def xa-air-ipa-ret-st-colds (fs acc)
+  (if (null fs) acc
+    (let* ((f (car fs)) (bs (xa-air-fn-blocks f)))
+      (xa-air-ipa-ret-st-colds (cdr fs)
+        (if (and (string-eq-at (xa-air-fn-name f) 0 "__ipa_ret_") (equal (xa-air-ipa-origin-name f) "r"))
+          (cons (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref bs (fx- (vec-len bs) 1))) "cold") acc) acc)))))
+
+;; Return-SROA of a module with 255 callers and two more that want the last clone of the budget: they call two clones of `r` whose code
+;; differs only in a cold block, the member numbered `x`. Which of the two gets it: `(t)` for the cold one. The member numbered 1 stands first.
+(def xa-air-ipa-ret-st-cold-pick (x y)
+  (let* ((lo "(effects read write alloc move hp trap div) loop-opt")
+         (half (lambda (n cold)
+                 (cat (xa-air-ipa-ret-st-rv2 (cat "__ipa_r_" n) cold)
+                      (xa-airopt-stc-fn (cat "__ipa_u_" n) "(a f64) (b f64)" "f64" lo (xa-air-ipa-ret-st-use (cat "__ipa_r_" n)) ""))))
+         (a (funcall half x "(attrs cold)")) (b (funcall half y ""))
+         (m (xa-air-parse-str (cat "(air-module st_ret_cold\n" (xa-air-ipa-ret-st-pairs "ra" "ca" 0 255 nil) (if (equal x "1") (cat a b) (cat b a)) ")\n"))))
+    (if (xa-air-err-p m) (list (cdr m))
+      (xa-air-ipa-ret-st-colds
+        (xa-air-ipa-ret-sroa (xa-air-ipa-ret-st-own (xa-air-ipa-ret-st-own (xa-air-mod-funcs (cdr m)) "r" nil) "u" nil) (map)) nil))))
+
+;; Closure value set self-test: a new closure, its guarded copy, the parameter of a loop that only the back edge feeds and the copy
+;; of that parameter ahead of it are in the set; the function's own parameter, a capture and a call result are not.
+(def xa-air-clo-vals-selftest ()
+  (let* ((fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str (cat "(air-module st_clo_vals\n"
+               (xa-airopt-stc-fn "f" "(a val) (k val)" "val" "loop-opt" "      (jump (hd a k))"
+                 (cat "    (block hd ((p val) (q val)) (= (e val) (h.check (kind closure) p)) (= (u val) (call (sym g) e)) (= (c val) (h.clo.new (sym lam) k)) (= (d val) (h.check (kind closure) c))"
+                      " (= (z b1) (h.eq u k)) (br z (hd d u) out))\n    (block out () (ret p))")) ")\n"))))))
+         (bs (xa-air-fn-blocks fn)))
+    (map-keys (xa-air-clo-vals bs (vec-len bs) (xa-air-fn-blkidx fn)))))
+
+;; `n` operands or parameters `<a><i><b>` from `i` on.
+(def xa-air-clo-st-ops (a b (i i64) (n i64) acc)
+  (if (fx>= i n) (string-join (reverse acc) "") (xa-air-clo-st-ops a b (fx+ i 1) n (cons (cat a (str i) b) acc))))
+
+;; Size of the closure value set of `fn`, found `k` times.
+(def xa-air-clo-st-count (fn (k i64) (r i64)) -> i64
+  (if (fx<= k 0) r
+    (let ((bs (xa-air-fn-blocks fn))) (xa-air-clo-st-count fn (fx- k 1) (map-len (xa-air-clo-vals bs (vec-len bs) (xa-air-fn-blkidx fn)))))))
+
+;; Number of values that may hold a closure, found `k` times, in a loop of `n` parameters whose back edge shifts them down by one below a new closure,
+;; so that each iteration hands it to one parameter more: all of them, and the closure itself.
+(def xa-air-clo-vals-wide ((n i64) (k i64)) -> i64
+  (let* ((m (xa-air-parse-str (cat "(air-module st_clo_wide\n"
+              (xa-airopt-stc-fn "f" "(k val)" "val" "loop-opt" (cat "      (jump hd" (xa-air-clo-st-ops " (i " ")" 0 n nil) ")")
+                (cat "    (block hd (" (xa-air-clo-st-ops "(p" " val)" 0 n nil) ") (attrs loop-header) (= (c val) (h.clo.new (sym lam) k)) (= (z b1) (h.eq k p0))\n"
+                     "      (br z (hd" (xa-air-clo-st-ops " p" "" 1 n nil) " c) out))\n    (block out () (ret k))")) ")\n"))))
+    (if (xa-air-err-p m) -1 (xa-air-clo-st-count (car (xa-air-mod-funcs (cdr m))) k 0))))
+
+;; The wide loops whose times `p11_ipa_ret_sroa_test.aln` compares.
+(def xa-air-clo-vals-wide-500 () -> i64 (xa-air-clo-vals-wide 500 200))
+(def xa-air-clo-vals-wide-2000 () -> i64 (xa-air-clo-vals-wide 2000 200))
+
+;; Function `name` with the parameters `a` and `f`, whose body is `ent`.
+(def xa-air-fwd-st-fn (name ent) (xa-airopt-stc-fn name "(a val) (f val)" "val" "(effects read write alloc move hp trap div) loop-opt" ent ""))
+
+;; `n` instructions that define the constants `k0`, `k1` and so on.
+(def xa-air-fwd-st-consts ((n i64)) (xa-air-clo-st-ops "(= (k" " val) (h.const nil)) " 0 n nil))
+
+;; Forwarder `name` to `to`: the instructions `pre`, then a call with `n` constants ahead of `args`, then the instructions `post`; it returns `ret`.
+(def xa-air-fwd-st-fwd (name to pre (n i64) args post ret)
+  (xa-air-fwd-st-fn name (cat "      " pre (xa-air-fwd-st-consts n) "(= (r val) (call (sym " to ")" (xa-air-clo-st-ops " k" "" 0 n nil) " " args ")) " post "(ret " ret ")")))
+
+;; Chain of forwarders `d1`..`d<n>` down to `g`, from `i` on.
+(def xa-air-fwd-st-chain ((i i64) (n i64) acc)
+  (if (fx> i n) (string-join (reverse acc) "")
+    (xa-air-fwd-st-chain (fx+ i 1) n (cons (xa-air-fwd-st-fwd (cat "d" (str i)) (if (fx= i 1) "g" (cat "d" (str (fx- i 1)))) "" 0 "a f" "" "r") acc))))
+
+;; The forwarders of the tests below, two targets (`t` branches and `w` has two calls) and the body `lam` of the closures.
+(def xa-air-fwd-st-src ()
+  (let ((fw xa-air-fwd-st-fwd))
+    (cat (funcall fw "p" "g" "" 0 "a f" "" "r") (funcall fw "sw" "p" "" 0 "f a" "" "r") (funcall fw "dup" "g" "" 0 "f a f" "" "r") (funcall fw "df" "p" "(= (n val) (h.const nil)) " 0 "a n" "" "r")
+         (funcall fw "l1" "g" "" 1 "a f" "" "r") (funcall fw "l3" "g" "" 3 "a f" "" "r") (funcall fw "l4" "g" "" 4 "a f" "" "r")
+         (funcall fw "x3" "g" "(= (b val) (h.check (kind fix) a)) " 3 "b f" "" "r") (funcall fw "x4" "g" "(= (b val) (h.check (kind fix) a)) " 4 "b f" "" "r")
+         (funcall fw "xf" "g" "(= (b val) (h.check (kind f64) a)) " 0 "b f" "" "r") (funcall fw "c1" "g" "(= (b val) (h.check (kind closure) a)) " 0 "b f" "" "r") (funcall fw "c2" "c1" "(= (e val) (h.check (kind closure) f)) " 0 "a e" "" "r")
+         (funcall fw "ro" "g" "" 0 "a f" "" "r") (funcall fw "rk" "p" "(= (n val) (h.const nil)) " 0 "a f" "" "n") (funcall fw "rr" "rk" "" 0 "a f" "" "r") (funcall fw "rp" "p" "" 0 "a f" "" "a")
+         (funcall fw "r3" "g" "(= (n val) (h.const nil)) " 2 "a f" "" "n") (funcall fw "r4" "l3" "(= (n val) (h.const nil)) " 0 "a f" "" "n") (funcall fw "rg" "g" "" 0 "a f" "(= (s val) (h.check (kind fix) r)) " "s")
+         (xa-air-fwd-st-fn "lam" "      (ret a)") (funcall fw "ca" "cb" "" 0 "a f" "" "r") (funcall fw "cb" "ca" "" 0 "a f" "" "r") (funcall fw "cc" "ca" "" 0 "a f" "" "r") (funcall fw "sf" "sf" "" 0 "a f" "" "r")
+         (funcall fw "ft" "t" "" 0 "a f" "" "r") (funcall fw "fw" "w" "" 0 "f a" "" "r")
+         (xa-air-fwd-st-fn "t" "      (= (z b1) (h.eq a f)) (br z x y))\n    (block x () (ret a))\n    (block y () (ret f)")
+         (xa-air-fwd-st-fn "w" "      (= (q val) (call (sym g) a f)) (= (r val) (call (sym g) q f)) (ret r)"))))
+
+;; Callees of the calls in `insts[i..n)` and the blocks from `b`, ahead of `acc`.
+(def xa-air-fwd-st-callees (bs (b i64) insts (i i64) (n i64) acc)
+  (cond
+    ((fx< i n)
+     (xa-air-fwd-st-callees bs b insts (fx+ i 1) n
+       (if (equal (xa-air-inst-op (vec-ref insts i)) "call") (cons (xa-air-v-callee-name (xa-air-inst-args (vec-ref insts i))) acc) acc)))
+    ((fx>= b (vec-len bs)) (reverse acc))
+    (t (let ((iv (xa-air-blk-insts (vec-ref bs b)))) (xa-air-fwd-st-callees bs (fx+ b 1) iv 0 (vec-len iv) acc)))))
+
+;; What the caller `u` calls, in order, after the closure forwarders are spliced. It has the parameters `a` and `f`, the checked fixnum `i` (`a`) and the new
+;; closures `c` and `e`. `calls` are its instructions, `more` further blocks, `os-p` the size profile and `extra` more functions.
+(def xa-air-fwd-st-left (calls more os-p extra)
+  (let ((m (xa-air-parse-str (cat "(air-module st_fwd_u\n" (xa-air-fwd-st-src) extra
+             (xa-airopt-stc-fn "u" "(a val) (f val)" "val" "(effects read write alloc move hp trap div) loop-opt"
+               (cat "      (= (i val) (h.check (kind fix) a)) (= (c val) (h.clo.new (sym lam) f)) (= (e val) (h.clo.new (sym lam) a)) " calls) more) ")\n"))))
+    (if (xa-air-err-p m) (list (cdr m))
+      (let* ((fs (xa-air-mod-funcs (cdr m))) (fm (xa-air-sroa-fn-map fs (map)))
+             (out (car (xa-air-fwd-phase-on fs (del fm "u") os-p (map) (map) nil nil nil))))
+        (if (xa-airopt-stc-vok (xa-air-ipa-ret-st-mod (cdr m) out)) (xa-air-fwd-st-callees (xa-air-fn-blocks (get (xa-air-sroa-fn-map out (map)) "u")) 0 (vec) 0 0 nil) (cdr (xa-air-verify-mod (xa-air-ipa-ret-st-mod (cdr m) out))))))))
+
+;; `n` calls of `f` with the arguments `args` whose results are named after `v`.
+(def xa-air-fwd-st-calls (v f args (n i64)) (xa-air-clo-st-ops (cat "(= (" v) (cat " val) (call (sym " f ") " args ")) ") 0 n nil))
+
+;; What `u` calls after the single call of `f` with `args`.
+(def xa-air-fwd-st-1 (f args os-p) (car (xa-air-fwd-st-left (cat (xa-air-fwd-st-calls "v" f args 1) "(ret v0)") "" os-p "")))
+
+;; What `u` calls after one call each of the forwarders `fs` with `args`.
+(def xa-air-fwd-st-each (fs args os-p) (xa-air-map-list-loop (lambda (f) (xa-air-fwd-st-1 f args os-p)) fs nil))
+
+;; `n` copies of `x` ahead of `acc`.
+(def xa-air-fwd-st-rep (x (n i64) acc) (if (fx<= n 0) acc (xa-air-fwd-st-rep x (fx- n 1) (cons x acc))))
+
+;; Self-test of the closure forwarders: which calls are spliced, at each limit and one above it.
+(def xa-air-fwd-selftest ()
+  (let ((left xa-air-fwd-st-left) (one xa-air-fwd-st-1) (each xa-air-fwd-st-each) (calls xa-air-fwd-st-calls) (rep xa-air-fwd-st-rep))
+    (xa-airopt-stc-checks nil
+      ;; The chain: it must hand the closure to a function that is no forwarder, within 32 steps.
+      ((equal (funcall each '("p" "sw" "ft" "fw" "df" "ca" "cb" "cc" "sf") "i c" nil) '("g" "g" "t" "w" "df" "ca" "cb" "cc" "sf")) "fwd-chain")
+      ((equal (funcall one "p" "i f" nil) "p") "fwd-no-new-closure")
+      ((equal (funcall left "(= (v val) (call (sym d32) i c)) (ret v)" "" nil (xa-air-fwd-st-chain 1 33 nil)) '("g")) "fwd-depth-32")
+      ((equal (funcall left "(= (v val) (call (sym d33) i c)) (ret v)" "" nil (xa-air-fwd-st-chain 1 33 nil)) '("d33")) "fwd-depth-33")
+      ;; The cost of one call: at most 3 constants or repeated arguments at `-O2` and none at `-Os`.
+      ((equal (funcall each '("p" "l1" "l3" "l4" "dup") "i c" nil) '("g" "g" "g" "l4" "g")) "fwd-site-limit")
+      ((equal (funcall each '("p" "l1" "l3" "l4" "dup") "i c" t) '("g" "l1" "l3" "l4" "dup")) "fwd-site-limit-os")
+      ;; The cost of one caller: at most 12 for all of its calls; free ones still pass, and the first in its code go first.
+      ((equal (funcall left (cat (funcall calls "v" "l3" "i c" 4) (funcall calls "x" "p" "i c" 2) "(ret v0)") "" nil "") (funcall rep "g" 6 nil)) "fwd-sum-limit")
+      ((equal (funcall left (cat (funcall calls "v" "l3" "i c" 5) (funcall calls "x" "p" "i c" 2) "(ret v0)") "" nil "") (funcall rep "g" 4 '("l3" "g" "g"))) "fwd-sum-limit-5th")
+      ((equal (funcall left (cat (funcall calls "v" "l1" "i c" 13) "(ret v0)") "" nil "") (funcall rep "g" 12 '("l1"))) "fwd-sum-limit-13th")
+      ;; Guards: one that the caller proves for its operand is free; an open one keeps the call.
+      ((equal (funcall each '("x3" "x4") "i c" nil) '("g" "x4")) "fwd-guard-proved-3-and-4-constants")
+      ((equal (list (funcall one "x3" "a c" nil) (funcall one "x3" "f c" nil)) '("g" "x3")) "fwd-guard-open")
+      ((equal (funcall left (cat "(= (m val) (h.const (i 5))) " (funcall calls "v" "x3" "m c" 1) "(ret v0)") "" nil "") '("g")) "fwd-guard-constant")
+      ((equal (funcall left (cat "(= (y val) (h.check (kind f64) f)) (= (z val) (h.mul y y)) " (funcall calls "v" "xf" "z c" 1) "(ret v0)") "" t "") '("g")) "fwd-guard-proved-by-lowering")
+      ((equal (list (funcall one "c2" "c e" t) (funcall one "c2" "c c" t) (funcall one "c1" "c f" t)) '("g" "g" "g")) "fwd-guard-every-new-closure")
+      ((equal (list (funcall one "c1" "f c" t) (funcall one "c1" "f c" nil) (funcall one "c2" "c f" t) (funcall one "c2" "f c" t)) '("c1" "c1" "c2" "c2")) "fwd-guard-other-argument")
+      ((equal (funcall left "(= (z b1) (h.is (kind fix) f)) (br z x y)" (cat "    (block x () " (funcall calls "v" "x3" "f c" 1) "(ret v0))\n    (block y () " (funcall calls "x" "x3" "f c" 1) "(ret x0))") nil "") '("g" "x3")) "fwd-guard-branch")
+      ((equal (funcall left "(= (z b1) (h.eq a f)) (br z (y c) (y e))" (cat "    (block y ((q val)) " (funcall calls "v" "c1" "q c" 1) "(ret v0))") t "") '("g")) "fwd-guard-join-of-new-closures")
+      ((equal (funcall left "(= (z b1) (h.eq a f)) (br z (y c) (y f))" (cat "    (block y ((q val)) " (funcall calls "v" "c1" "q c" 1) (funcall calls "x" "p" "i q" 1) "(ret v0))") t "") '("c1" "g")) "fwd-guard-maybe-new-closure")
+      ;; Returned values: the target's own result is free, anything else costs one, also through a chain.
+      ((equal (funcall each '("ro" "rk" "rr" "rp" "r3" "r4" "rg") "i c" nil) '("g" "g" "g" "g" "g" "r4" "rg")) "fwd-returned-value")
+      ((equal (funcall each '("ro" "rk" "rr" "rp" "r3") "i c" t) '("g" "rk" "rr" "rp" "r3")) "fwd-returned-value-os"))))
+
+;; Return-SROA budget self-test. The spending order is the same for a module and its reverse, which numbers its lambdas and
+;; clones differently: a user function named like a lifted lambda keeps its whole name, the lambdas of one owner keep their source
+;; order, and clones of one function go by their text, down to which result they use, which clone they call, which string they name,
+;; which block is cold and which value a fact names. So the last clone of the budget goes to the same one of two that differ in a cold block. A private original that only the module data names is never dropped.
+(def xa-air-ipa-ret-budget-selftest ()
+  (xa-airopt-stc-with-parse (m0 err)
+    (cat "(air-module st_ipa_ret_bud\n" (xa-air-ipa-ret-st-src-a) ")\n")
+    (list (cat "ipa-ret-budget-parse: " (str err)))
+    (let* ((lam (lambda (n) (list (list "lam-of" (cons "own" n)))))
+           (cl (list (list "ipa-owner" "h")))
+           (a (list (xa-air-ipa-ret-st-kfn "zed" 1 nil) (xa-air-ipa-ret-st-kfn "__air_lam_same_10" 2 nil) (xa-air-ipa-ret-st-kfn "__air_lam_same_2" 3 nil) (xa-air-ipa-ret-st-kfn "own" 8 nil) (xa-air-ipa-ret-st-kfn "__air_lam_own_9" 4 (funcall lam 9))
+                    (xa-air-ipa-ret-st-kfn "__air_lam_own_10" 5 (funcall lam 10)) (xa-air-ipa-ret-st-kfn "__ipa_hof_1" 6 cl) (xa-air-ipa-ret-st-kfn "__ipa_hof_2" 7 cl)))
+           (b (list (xa-air-ipa-ret-st-kfn "__ipa_hof_1" 7 cl) (xa-air-ipa-ret-st-kfn "__ipa_hof_2" 6 cl) (xa-air-ipa-ret-st-kfn "own" 8 nil) (xa-air-ipa-ret-st-kfn "__air_lam_own_0" 4 (funcall lam 0)) (xa-air-ipa-ret-st-kfn "__air_lam_own_1" 5 (funcall lam 1))
+                    (xa-air-ipa-ret-st-kfn "__air_lam_same_2" 3 nil) (xa-air-ipa-ret-st-kfn "__air_lam_same_10" 2 nil) (xa-air-ipa-ret-st-kfn "zed" 1 nil)))
+           (fs (xa-obj-add-fn-attr-fns (xa-air-mod-funcs m0) "mod-local" nil))
+           (shk (lambda (data) (xa-air-ipa-ret-st-mod m0 (xa-air-ipa-ret-sroa fs (xa-air-ipa-ret-shk-dk (map) t data)))))
+           (m1 (funcall shk nil))
+           (m2 (funcall shk (list (list "clo_tbl" "closure" "rv2_loop")))))
+      (xa-airopt-stc-checks nil
+        ((equal (xa-air-ipa-ret-st-order a) '(2 3 6 7 8 4 5 1)) "ipa-ret-budget-order")
+        ((equal (xa-air-ipa-ret-st-order b) '(2 3 6 7 8 4 5 1)) "ipa-ret-budget-order-reversed")
+        ((equal (xa-air-ipa-ret-st-tied "1" "2") (xa-air-ipa-ret-st-tied "2" "1")) "ipa-ret-budget-order-tied-clones")
+        ((fx= (xa-list-len (xa-air-ipa-ret-st-tied "2" "1")) 10) "ipa-ret-budget-order-tied-clones-count")
+        ((fx= (xa-list-len (xa-air-ipa-ret-st-cold-pick "1" "2")) 1) "ipa-ret-budget-cold-block-one-clone")
+        ((equal (xa-air-ipa-ret-st-cold-pick "1" "2") (xa-air-ipa-ret-st-cold-pick "2" "1")) "ipa-ret-budget-cold-block-order")
+        ((fx= (xa-air-clo-vals-wide 100 1) 101) "clo-vals-wide-loop")
+        ((equal (xa-air-clo-vals-selftest) '("c" "d" "e" "p")) "clo-vals-guard-and-back-edge")
+        ((and (not (null (xa-air-ipa-ret-st-clone (xa-air-mod-funcs m1) "rv2_loop"))) (null (xa-air-opt-licm-st-find-fn m1 "rv2_loop"))) "ipa-ret-shake-unnamed")
+        ((not (null (xa-air-opt-licm-st-find-fn m2 "rv2_loop"))) "ipa-ret-shake-keeps-data-ref")
+        ((null (xa-air-opt-licm-st-find-fn m2 "rmv_loop")) "ipa-ret-shake-data-ref-exact")))))
+
 ;; Return-slot self-test: Pass B over the fixtures, SROA after it, the merged-dispatch threading pipeline and the AIR
 ;; verifier on every result; returns nil on success or a list of failing check names.
 (def xa-air-ipa-ret-selftest ()
@@ -709,7 +960,7 @@
            (mb (xa-air-ipa-ret-st-mod m0 f1))
            (m (xa-air-ipa-ret-st-mod m0 f2))
            (mt (xa-airopt-stc-xf-fn-mod m0 "tt_join" (lambda (f) (xa-air-opt-h-fn-dk f (map))))))
-      (xa-airopt-stc-checks (xa-air-opt-ll-sb-selftest (xa-air-ipa-ret-selftest-b nil))
+      (xa-airopt-stc-checks (append (xa-air-fwd-selftest) (append (xa-air-ipa-ret-budget-selftest) (xa-air-opt-ll-sb-selftest (xa-air-ipa-ret-selftest-b nil))))
         ((xa-airopt-stc-vok m0) "ipa-ret-fixture-verify")
         ((xa-airopt-stc-vok m) "ipa-ret-out-verify")
         ((equal (xa-air-ipa-ret-st-rets f1 "rmv_loop") (list "f64" "f64")) "ipa-ret-mv-f64-lanes")

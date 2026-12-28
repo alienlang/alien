@@ -1541,3 +1541,525 @@
              (def-m (xa-air-r4d3-all-defs blks 0 nb (map)))
              (ed (xa-air-r8fr-scan-ex blks 0 nb bi (car pi) (cdr pi) uc def-m (xa-air-fn-valtbl f0) 0 do2 (map))))
         (if (fx= (map-len ed) 0) f0 (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn f0 (xa-air-r2-apply-edits blks 0 nb ed nil))))))))
+
+;;; ----------------------------------------------------------------------------
+;;; Return-SROA clone budget: cap, canonical spending order, and removal of replaced originals
+;;; ----------------------------------------------------------------------------
+
+;; Twelve-digit form of the lambda number `n`, whose string order is its numeric order.
+(def- xa-air-ipa-ret-pad ((n i64)) -> str
+  (let ((s (str n))) (if (fx< (len s) 12) (cat (substring "000000000000" 0 (fx- 12 (len s))) s) s)))
+
+;; Sort key of caller `fn`: its source owner, then for a lambda the compiler lifted (`lam-of`) its number. The numbers count
+;; the lambdas of the module, but within one owner they always rise in source order. A user function keeps its whole name.
+(def- xa-air-ipa-ret-key (fn) -> str
+  (let* ((a (xa-air-v-get-attr (xa-air-fn-attrs fn) "lam-of")) (l (if (pairp a) (cdr a) nil)))
+    (if (pairp l) (xa-cat3 (str (car l)) "\t" (xa-air-ipa-ret-pad (cdr l))) (cat (xa-air-ipa-origin-name fn) "\t"))))
+
+;; `st` (text pieces, last first . numbers) plus the variable `nm`, printed as its number in order of first appearance.
+(def- xa-air-ipa-ret-print-var (nm st)
+  (let* ((e (cdr st)) (e1 (if (has e nm) e (put e nm (map-len e)))))
+    (cons (cons (str (get e1 nm)) (cons " %" (car st))) e1)))
+
+;; Text of the function named `nm`: its sort key and, in a group that shares the key, its place so far. Other names stand as they are.
+(def- xa-air-ipa-ret-print-fn (nm cx) -> str
+  (let ((f (get (nth 0 cx) nm)) (p (get (nth 2 cx) nm))) (if (null f) nm (cat (xa-air-ipa-ret-key f) (if (null p) "" p)))))
+
+;; Text of the immediate `(tg v)`. A data label counts the data of the module, so its contents stand for it.
+(def- xa-air-ipa-ret-print-imm (tg v cx) -> str
+  (cond
+    ((eq tg 'imm-sym) (xa-air-ipa-ret-print-fn (str v) cx))
+    ((not (eq tg 'imm-data)) (cat (str tg) " " (xa-std-format-sexp v)))
+    (t (let* ((d (get (nth 1 cx) (str v))) (k (if (pairp d) (str (nth 0 d)) "")) (x (if (pairp d) (nth 1 d) nil)))
+         (cat k " " (cond ((or (equal k "closure") (equal k "raw")) (xa-air-ipa-ret-print-fn (str x) cx))
+                          ((fx= (map-len (xa-air-ipa2-scan-data (list x) (map))) 0) (xa-std-format-sexp x))
+                          (t "")))))))
+
+;; `st` plus the atom `x` of a fact or attribute: a variable, block, function or data label as an operand prints it, any other as it stands.
+(def- xa-air-ipa-ret-print-atom (x cx st)
+  (let ((s (if (or (stringp x) (and (symbolp x) (not (null x)))) (str x) nil)))
+    (if (and (not (null s)) (not (has (nth 3 cx) s)) (or (has (nth 4 cx) s) (has (cdr st) s))) (xa-air-ipa-ret-print-var s st)
+      (cons (cons (cond ((null s) (xa-std-format-sexp x))
+                        ((has (nth 3 cx) s) (cat "@" (str (get (nth 3 cx) s))))
+                        ((has (nth 0 cx) s) (xa-air-ipa-ret-print-fn s cx))
+                        ((has (nth 1 cx) s) (xa-air-ipa-ret-print-imm 'imm-data s cx))
+                        (t (xa-std-format-sexp x)))
+              (cons " " (car st))) (cdr st)))))
+
+;; `st` plus the values `work`, first to last. Each pair prints as a parenthesis before its two parts, so different values have
+;; different texts.
+(def- xa-air-ipa-ret-print-vals (work cx st)
+  (cond
+    ((null work) st)
+    ((pairp (car work))
+     (xa-air-ipa-ret-print-vals (cons (car (car work)) (cons (cdr (car work)) (cdr work))) cx (cons (cons " (" (car st)) (cdr st))))
+    (t (xa-air-ipa-ret-print-vals (cdr work) cx (xa-air-ipa-ret-print-atom (car work) cx st)))))
+
+;; `st` plus the facts or attributes `xs`. The head of each, and all of one that names a kind or a number, stands as it is.
+(def- xa-air-ipa-ret-print-facts (xs cx st)
+  (if (null xs) st
+    (let* ((x (car xs)) (h (if (pairp x) (car x) nil))
+           (own (or (null h) (equal h "kind") (equal h "tag") (equal h "range") (equal h "len-is")))
+           (s1 (cons (cons (xa-std-format-sexp (if own x h)) (cons " " (car st))) (cdr st))))
+      (xa-air-ipa-ret-print-facts (cdr xs) cx (if own s1 (xa-air-ipa-ret-print-vals (list (cdr x)) cx s1))))))
+
+;; `st` plus the parameters or results `ps`: number, type and facts of each.
+(def- xa-air-ipa-ret-print-defs (ps cx st)
+  (if (null ps) st
+    (let* ((p (car ps)) (s (xa-air-ipa-ret-print-var (xa-air-v-param-name p) st)))
+      (xa-air-ipa-ret-print-defs (cdr ps) cx
+        (xa-air-ipa-ret-print-facts (xa-air-v-param-facts p) cx (cons (cons (xa-std-format-sexp (xa-air-v-param-type p)) (cons ":" (car s))) (cdr s)))))))
+
+;; `st` plus the operands `ops`: variables by number, blocks by position.
+(def- xa-air-ipa-ret-print-ops (ops cx st)
+  (if (null ops) st
+    (let* ((o (car ops)) (r (cdr ops)) (tg (xa-air-v-op-tag o)) (v (xa-air-v-op-arg1 o)))
+      (cond
+        ((eq tg 'var) (xa-air-ipa-ret-print-ops r cx (xa-air-ipa-ret-print-var v st)))
+        ((eq tg 'imm-fact) (xa-air-ipa-ret-print-ops r cx (xa-air-ipa-ret-print-facts (list v) cx st)))
+        ((eq tg 'sw-arm) (xa-air-ipa-ret-print-ops (cons (list 'key v) (cons (nth 2 o) r)) cx st))
+        ((eq tg 'blk-ref)
+         (xa-air-ipa-ret-print-ops (xa-append-fast (nth 2 o) r) cx (cons (cons (str (get (nth 3 cx) (str v))) (cons " @" (car st))) (cdr st))))
+        (t (xa-air-ipa-ret-print-ops r cx (cons (cons (xa-air-ipa-ret-print-imm tg v cx) (cons " " (car st))) (cdr st))))))))
+
+;; `st` plus the op, operands, results, facts and attributes of `insts[i..n)`.
+(def- xa-air-ipa-ret-print-insts (insts (i i64) (n i64) cx st)
+  (if (fx>= i n) st
+    (let* ((ins (vec-ref insts i))
+           (s1 (xa-air-ipa-ret-print-ops (xa-air-inst-args ins) cx (cons (cons (str (xa-air-inst-op ins)) (cons "\n" (car st))) (cdr st))))
+           (s2 (xa-air-ipa-ret-print-defs (xa-air-inst-dsts ins) cx (cons (cons " =" (car s1)) (cdr s1))))
+           (s3 (xa-air-ipa-ret-print-facts (xa-air-inst-facts ins) cx s2)))
+      (xa-air-ipa-ret-print-insts insts (fx+ i 1) n cx
+        (xa-air-ipa-ret-print-facts (xa-air-inst-attrs ins) cx (cons (cons " ;" (car s3)) (cdr s3)))))))
+
+;; `st` plus the blocks from `b`: parameters, attributes (such as `cold`, which decides what is inlined there) and code of each.
+(def- xa-air-ipa-ret-print-blks (blocks (b i64) (nb i64) cx st)
+  (if (fx>= b nb) st
+    (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
+           (s1 (xa-air-ipa-ret-print-defs (xa-air-blk-params blk) cx (cons (cons "\n@" (car st)) (cdr st))))
+           (s2 (xa-air-ipa-ret-print-facts (xa-air-blk-attrs blk) cx (cons (cons " ;" (car s1)) (cdr s1))))
+           (s3 (xa-air-ipa-ret-print-insts insts 0 (vec-len insts) cx s2))
+           (s4 (xa-air-ipa-ret-print-ops (xa-air-term-args tm) cx (cons (cons (str (xa-air-term-op tm)) (cons "\n" (car s3))) (cdr s3)))))
+      (xa-air-ipa-ret-print-blks blocks (fx+ b 1) nb cx
+        (xa-air-ipa-ret-print-facts (xa-air-term-attrs tm) cx (cons (cons " ;" (car s4)) (cdr s4)))))))
+
+;; Text of `fn` without any name that counts functions, lambdas or data of the module: equal texts are equal code and equal metadata,
+;; down to which result of a call each use reads and which blocks are cold. `cx` is (functions by name, data by label, places by name).
+(def- xa-air-ipa-ret-print (fn cx) -> str
+  (let* ((bs (xa-air-fn-blocks fn)) (nb (vec-len bs)) (vt (xa-air-fn-valtbl fn))
+         (cx1 (xa-append-fast cx (list (xa-air-sroa-blkidx bs 0 nb (map)) (if (mapp vt) vt (map)))))
+         (s1 (xa-air-ipa-ret-print-defs (xa-air-fn-params fn) cx1 (cons (list (xa-std-format-sexp (xa-air-fn-rets fn))) (map))))
+         (s2 (xa-air-ipa-ret-print-blks bs 0 nb cx1 s1)))
+    (xa-join-rev (car (xa-air-ipa-ret-print-facts (xa-air-fn-attrs fn) cx1
+                        (cons (cons (xa-std-format-sexp (list (xa-air-fn-effects fn) (xa-air-fn-caps fn))) (cons "\n" (car s2))) (cdr s2)))))))
+
+;; Groups `fs` by sort key when `how` is nil, by place when it is a map of places, else by place and text under the context `how`.
+(def- xa-air-ipa-ret-groups (fs how m)
+  (if (null fs) m
+    (let* ((f (car fs)) (nm (xa-air-fn-name f))
+           (k (cond ((null how) (xa-air-ipa-ret-key f))
+                    ((mapp how) (get how nm))
+                    (t (let ((p (get (nth 2 how) nm))) (cat (if (null p) "" p) (xa-air-ipa-ret-print f how)))))))
+      (xa-air-ipa-ret-groups (cdr fs) how (put m k (cons f (get m k)))))))
+
+;; Appends the groups `m` to `acc` in the order of the keys `ks`, reversed.
+(def- xa-air-ipa-ret-ungroup (ks m acc)
+  (if (null ks) acc (xa-air-ipa-ret-ungroup (cdr ks) m (xa-append-fast (get m (car ks)) acc))))
+
+;; Places `rk` with every function of `fs` at `p`.
+(def- xa-air-ipa-ret-place (fs p rk) (if (null fs) rk (xa-air-ipa-ret-place (cdr fs) p (put rk (xa-air-fn-name (car fs)) p))))
+
+;; Places `rk` with the functions of the groups `m` at the positions of their keys in `ks`, from `i`.
+(def- xa-air-ipa-ret-place-all (ks m (i i64) rk)
+  (if (null ks) rk (xa-air-ipa-ret-place-all (cdr ks) m (fx+ i 1) (xa-air-ipa-ret-place (get m (car ks)) (xa-air-ipa-ret-pad i) rk))))
+
+;; One refinement of the places in the groups `gs`: (places . number of distinct ones), `n` counted so far.
+(def- xa-air-ipa-ret-place-round (gs cx rk (n i64))
+  (if (null gs) (cons rk n)
+    (let ((m (xa-air-ipa-ret-groups (car gs) cx (map))))
+      (xa-air-ipa-ret-place-round (cdr gs) cx (xa-air-ipa-ret-place-all (map-keys m) m 0 rk) (fx+ n (map-len m))))))
+
+;; Places within the groups `gs` of functions that share a sort key, by their text. A text names clones by their place, so rounds
+;; repeat while they tell more functions apart: two that still tie are the same code all the way down.
+(def- xa-air-ipa-ret-places (gs fm dm rk (n i64))
+  (let ((r (xa-air-ipa-ret-place-round gs (list fm dm rk) rk 0)))
+    (if (fx<= (cdr r) n) rk (xa-air-ipa-ret-places gs fm dm (car r) (cdr r)))))
+
+;; The groups of `m` under the keys `ks` that hold more than one function.
+(def- xa-air-ipa-ret-shared (ks m acc)
+  (if (null ks) acc (let ((g (get m (car ks)))) (xa-air-ipa-ret-shared (cdr ks) m (if (null (cdr g)) acc (cons g acc))))))
+
+;; `xa-air-ipa-ret-ungroup` ordering each group that shares a key by the places `rk`.
+(def- xa-air-ipa-ret-sorted (ks m rk acc)
+  (if (null ks) (reverse acc)
+    (let ((g (get m (car ks))))
+      (xa-air-ipa-ret-sorted (cdr ks) m rk
+        (if (null (cdr g)) (cons (car g) acc) (let ((mp (xa-air-ipa-ret-groups g rk (map)))) (xa-air-ipa-ret-ungroup (map-keys mp) mp acc)))))))
+
+;; Return-SROA clones a module may make: 256 on native `-O2`, 64 on `-Os`, wasm and `--lib` (`lib-mode`). It depends on the profile
+;; alone: a cap read off the running totals would hand the same caller 256 or 64 by what unrelated code consumed first.
+(def xa-air-ipa-ret-cap (attrs) -> i64
+  (if (or (xa-air-v-has-attr-p attrs "opt-size") (xa-air-v-has-attr-p attrs "tgt-wasm")
+          (xa-air-v-has-attr-p attrs "wasm-compact") (xa-air-v-has-attr-p attrs "lib-mode")) 64 256))
+
+;; True when the callees `ks` with a return spec exceed `cap` clones or 24000 instructions, so some order must reject one.
+(def- xa-air-ipa-ret-over-p (ks specs fm (c i64) (n i64) (cap i64)) -> bool
+  (cond
+    ((or (fx> c cap) (fx> n 24000)) t)
+    ((null ks) nil)
+    ((not (pairp (get specs (car ks)))) (xa-air-ipa-ret-over-p (cdr ks) specs fm c n cap))
+    (t (let ((blks (xa-air-fn-blocks (get fm (car ks)))))
+         (xa-air-ipa-ret-over-p (cdr ks) specs fm (fx+ c 1)
+           (fx+ n (xa-air-opt-h-inline-count-insts-blks blks 0 (vec-len blks) 0)) cap)))))
+
+;; Callers `fs` in the order that spends the clone budget: module order while every candidate of `specs` fits, else by source
+;; name and text, so the clones an over-budget module gets do not depend on where its functions stand. `dk` holds the module data.
+(def xa-air-ipa-ret-order (fs specs fm dk)
+  (if (xa-air-ipa-ret-over-p (map-keys specs) specs fm 0 0 (xa-air-ipa-ret-cap (xa-air-fn-attrs (car fs))))
+    (let* ((m (xa-air-ipa-ret-groups fs nil (map))) (gs (xa-air-ipa-ret-shared (map-keys m) m nil)))
+      (xa-air-ipa-ret-sorted (map-keys m) m
+        (if (null gs) (map) (xa-air-ipa-ret-places gs fm (xa-air-build-data-map-loop (car (if (mapp dk) (get dk 'ret-data) nil)) (map)) (map) 0)) nil))
+    fs))
+
+;; Functions `fs` replaced by their namesakes in `fm`.
+(def- xa-air-ipa-ret-pick (fs fm acc)
+  (if (null fs) (reverse acc) (xa-air-ipa-ret-pick (cdr fs) fm (cons (get fm (xa-air-fn-name (car fs))) acc))))
+
+;; Rewritten callers `out` of the sweep order `fs0` back in the module order `fs`.
+(def xa-air-ipa-ret-reorder (fs fs0 out)
+  (if (eq fs fs0) out (xa-air-ipa-ret-pick fs (xa-air-sroa-fn-map out (map)) nil)))
+
+;; Data kinds `dk` with the module data `data` for return-SROA, marked so it may drop replaced originals when `can-shk`.
+(def xa-air-ipa-ret-shk-dk (dk can-shk data)
+  (let ((d (put dk 'ret-data (list data)))) (if can-shk (put d 'ret-shk t) d)))
+
+;; Splits `fns` into `(kept . cands)`: the private functions with a clone in `rc` (droppable, name -> fn) and the rest.
+(def- xa-air-ipa-ret-shake-split (fns rc kept cands)
+  (if (null fns) (cons kept cands)
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (at (xa-air-fn-attrs fn)))
+      (if (and (has rc nm) (xa-air-r9al-vis-ok-p at (map) nm) (not (xa-air-v-has-attr-p at "wproof-calls"))
+               (not (xa-air-wproof-worker-sym-p nm)) (not (xa-fp-std-hook-p nm)) (not (xa-air-rt-jit-fn-name-p nm)))
+        (xa-air-ipa-ret-shake-split (cdr fns) rc kept (put cands nm fn))
+        (xa-air-ipa-ret-shake-split (cdr fns) rc (cons fn kept) cands)))))
+
+;; Removes from `cands` every function reachable from the names `work`, following references between candidates.
+(def- xa-air-ipa-ret-shake-mark (work cands)
+  (if (null work) cands
+    (let ((fn (get cands (car work))))
+      (xa-air-ipa-ret-shake-mark
+        (if (null fn) (cdr work) (xa-rev-prepend (map-keys (xa-air-r7m-ref-fns (list fn) (map))) (cdr work)))
+        (if (null fn) cands (del cands (car work)))))))
+
+;; Functions of `fns` absent from `dead`.
+(def- xa-air-ipa-ret-shake-keep (fns dead acc)
+  (if (null fns) (reverse acc)
+    (xa-air-ipa-ret-shake-keep (cdr fns) dead (if (has dead (xa-air-fn-name (car fns))) acc (cons (car fns) acc)))))
+
+;; Drops each private original in `rc` (name -> clone) that nothing calls, captures or names in the module data `data` once its
+;; callers use the clone.
+(def xa-air-ipa-ret-shake (fns rc data)
+  (let* ((sp (xa-air-ipa-ret-shake-split fns rc nil (map))) (cands (cdr sp)))
+    (if (fx= (map-len cands) 0) fns
+      (let* ((refs (xa-air-ptw-seed-wproof-fns fns (xa-air-ipa2-scan-data data (map))))
+             (dead (xa-air-ipa-ret-shake-mark (map-keys (xa-air-r7m-ref-fns (car sp) refs)) cands)))
+        (if (fx= (map-len dead) 0) fns (xa-air-ipa-ret-shake-keep fns dead nil))))))
+
+;;; ----------------------------------------------------------------------------
+;;; Locally created closures
+;;; ----------------------------------------------------------------------------
+
+;; Flow `m` (value -> values that copy it) plus the copy `d` of the variables among `ops`.
+(def- xa-air-clo-flow-add (ops d m)
+  (if (null ops) m
+    (let ((v (if (eq (xa-air-v-op-tag (car ops)) 'var) (nth 1 (car ops)) nil)))
+      (xa-air-clo-flow-add (cdr ops) d (if (null v) m (put m v (cons d (get m v))))))))
+
+;; `(news . m)` plus the new closures and the guarded copies among the results of `insts[i..n)`.
+(def- xa-air-clo-flow-insts (insts (i i64) (n i64) news m)
+  (if (fx>= i n) (cons news m)
+    (let* ((ins (vec-ref insts i)) (op (xa-air-inst-op ins)) (d (xa-air-sroa-dst1 ins)))
+      (cond
+        ((null d) (xa-air-clo-flow-insts insts (fx+ i 1) n news m))
+        ((equal op "h.clo.new") (xa-air-clo-flow-insts insts (fx+ i 1) n (cons d news) m))
+        ((or (equal op "h.check") (equal op "h.refine"))
+         (xa-air-clo-flow-insts insts (fx+ i 1) n news (xa-air-clo-flow-add (xa-air-inst-args ins) d m)))
+        (t (xa-air-clo-flow-insts insts (fx+ i 1) n news m))))))
+
+;; `(news . m)` of the blocks from `b`.
+(def- xa-air-clo-flow-blks (blocks (b i64) (nb i64) news m)
+  (if (fx>= b nb) (cons news m)
+    (let* ((insts (xa-air-blk-insts (vec-ref blocks b))) (r (xa-air-clo-flow-insts insts 0 (vec-len insts) news m)))
+      (xa-air-clo-flow-blks blocks (fx+ b 1) nb (car r) (cdr r)))))
+
+;; `m` plus the block parameters `ps` as copies of the edge arguments `args`.
+(def- xa-air-clo-flow-params (ps args m)
+  (if (or (null ps) (null args)) m
+    (xa-air-clo-flow-params (cdr ps) (cdr args) (xa-air-clo-flow-add (list (car args)) (xa-air-v-param-name (car ps)) m))))
+
+;; `m` plus the edges among the terminator operands `ops`.
+(def- xa-air-clo-flow-ops (ops blocks bi m)
+  (if (null ops) m
+    (let* ((o (car ops)) (tg (xa-air-v-op-tag o)) (b (if (eq tg 'blk-ref) (get bi (str (nth 1 o))) nil)))
+      (cond
+        ((eq tg 'sw-arm) (xa-air-clo-flow-ops (cons (nth 2 o) (cdr ops)) blocks bi m))
+        ((null b) (xa-air-clo-flow-ops (cdr ops) blocks bi m))
+        (t (xa-air-clo-flow-ops (cdr ops) blocks bi (xa-air-clo-flow-params (xa-air-blk-params (vec-ref blocks b)) (nth 2 o) m)))))))
+
+;; `m` plus the edges out of the blocks from `b`.
+(def- xa-air-clo-flow-edges (blocks (b i64) (nb i64) bi m)
+  (if (fx>= b nb) m
+    (xa-air-clo-flow-edges blocks (fx+ b 1) nb bi (xa-air-clo-flow-ops (xa-air-term-args (xa-air-blk-term (vec-ref blocks b))) blocks bi m))))
+
+;; `s` plus the values `work` and all that copy them along `m`. Each value is expanded once.
+(def- xa-air-clo-reach (work m s)
+  (cond
+    ((null work) s)
+    ((has s (car work)) (xa-air-clo-reach (cdr work) m s))
+    (t (xa-air-clo-reach (xa-rev-prepend (get m (car work)) (cdr work)) m (put s (car work) t)))))
+
+;; Set of the values of a function that may hold a closure it created: `h.clo.new` results, followed through argument guards and
+;; block parameters. One pass collects the copies and each is followed once, so a loop that shifts a closure through all of its
+;; parameters, one per iteration, takes linear time too.
+(def xa-air-clo-vals (blocks (nb i64) bi)
+  (let ((r (xa-air-clo-flow-blks blocks 0 nb nil (map))))
+    (if (null (car r)) (map) (xa-air-clo-reach (car r) (xa-air-clo-flow-edges blocks 0 nb bi (cdr r)) (map)))))
+
+;;; ----------------------------------------------------------------------------
+;;; Closure forwarders
+;;; ----------------------------------------------------------------------------
+;;; A forwarder is a function that only guards its arguments and passes them, with constants, to one direct call. Its plan is
+;;; `(depth names body layer cost)`: the forwarders from it down to the target, the function that is none; their names; its own body
+;;; with those below it spliced in; what `xa-air-fwd-layer` reads off that body; and its cost.
+;;; In a layer a value is the parameter it comes from (0 and up), a result of the call (-2 and down) or the operand of a constant.
+;;;
+;;; A call that passes a closure created in the caller is taken outside the budget when nothing but its cost stays beside the call of
+;;; the target. Every guard on the way must vanish: the caller proves it for the very operand it tests, by the answer of the passes that
+;;; delete guards (`xa-air-fwd-proved`). So each new closure frees the checks of itself and of nothing else, and a proved check costs
+;;; nothing. An open guard keeps the call out: besides its trap code it can make the fixnum specializer clone the whole caller.
+;;; The cost is one instruction for each constant or repeated argument of the target, and one for each returned value that is not the
+;;; result of the target in its place.
+;;;
+;;; A caller takes such calls in the order of its code while each costs at most `xa-air-fwd-site-max` and all of them together at most
+;;; `xa-air-fwd-sum-max`. Only the caller and the chain count, so neither unrelated code nor the order of functions changes the choice.
+
+;; Most instructions that one exempt splice may leave beside the call: 3 at `-O2`, none at `-Os`.
+(def- xa-air-fwd-site-max (os-p) -> i64 (if os-p 0 3))
+
+;; Most instructions that all exempt splices of one caller may leave together: 12 at `-O2`, none at `-Os`.
+(def- xa-air-fwd-sum-max (os-p) -> i64 (if os-p 0 12))
+
+;; The value that operand `op` holds under `env` (value name -> value).
+(def- xa-air-fwd-from (op env) (let ((v (if (eq (xa-air-v-op-tag op) 'var) (get env (nth 1 op)) op))) (if (null v) (list 'imm-any) v)))
+
+;; The values that the operands `ops` hold.
+(def- xa-air-fwd-froms (ops env acc)
+  (if (null ops) (reverse acc) (xa-air-fwd-froms (cdr ops) env (cons (xa-air-fwd-from (car ops) env) acc))))
+
+;; `env` with the names of `ps` (parameters or results) bound to the values `is`.
+(def- xa-air-fwd-bind (ps is env)
+  (if (or (null ps) (null is)) env (xa-air-fwd-bind (cdr ps) (cdr is) (put env (xa-air-v-param-name (car ps)) (car is)))))
+
+;; `env` with the names of `ps` numbered from `i` by `step`.
+(def- xa-air-fwd-number (ps (i i64) (step i64) env)
+  (if (null ps) env (xa-air-fwd-number (cdr ps) (fx+ i step) step (put env (xa-air-v-param-name (car ps)) i))))
+
+;; True when the guards `gs` include one of value `v` that already implies kind `k`.
+(def- xa-air-fwd-implied-p (k v gs) -> bool
+  (cond
+    ((null gs) nil)
+    ((and (equal (cdr (car gs)) v)
+          (or (equal (car (car gs)) k) (xa-air-opt-h-facts-satisfy-p (list (xa-air-opt-h-kind-to-fact (car (car gs)))) k))) t)
+    (t (xa-air-fwd-implied-p k v (cdr gs)))))
+
+;; Guards `gs` (`(kind . parameter)`, last first) plus a check of kind `k` on value `v`, unless an earlier one, the constant itself or the
+;; result facts of `call` prove it; `open` when no caller can prove it.
+(def- xa-air-fwd-guard (k v call gs)
+  (cond
+    ((or (eq gs 'open) (and (numberp v) (fx>= v 0))) (if (or (eq gs 'open) (xa-air-fwd-implied-p k v gs)) gs (cons (cons k v) gs)))
+    ((xa-air-opt-h-facts-satisfy-p (if (pairp v) (list (xa-air-opt-h-def-proven-fact "h.const" (list v))) (nth 3 call)) k) gs)
+    (t 'open)))
+
+;; `(env guards call)` after `insts[i..n)`, `call` being `(callee dst froms facts)`; nil at a second call or any other work.
+(def- xa-air-fwd-insts (insts (i i64) (n i64) env gs call)
+  (if (fx>= i n) (list env gs call)
+    (let* ((ins (vec-ref insts i)) (op (xa-air-inst-op ins)) (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins)))
+      (cond
+        ((or (equal op "h.const") (equal op "h.refine"))
+         (xa-air-fwd-insts insts (fx+ i 1) n (xa-air-fwd-bind ds (list (xa-air-fwd-from (car as) env)) env) gs call))
+        ((equal op "h.check")
+         (let ((v (xa-air-fwd-from (nth 1 as) env)))
+           (xa-air-fwd-insts insts (fx+ i 1) n (xa-air-fwd-bind ds (list v) env) (xa-air-fwd-guard (xa-air-v-op-arg1 (car as)) v call gs) call)))
+        ((and (equal op "call") (null call) (pairp ds) (stringp (xa-air-v-callee-name as)))
+         (xa-air-fwd-insts insts (fx+ i 1) n (xa-air-fwd-number ds -2 -1 env) gs
+           (list (xa-air-v-callee-name as) (xa-air-v-dst-name (car ds)) (xa-air-fwd-froms (cdr as) env nil)
+             (if (null (cdr ds)) (xa-air-inst-facts ins) nil))))
+        (t nil)))))
+
+;; `(callee dst froms facts guards rets)` of the acyclic function with the blocks `bs` when it is a forwarder, else nil, from block `b` on.
+(def- xa-air-fwd-layer (bs bi (b i64) env gs call)
+  (let* ((blk (vec-ref bs b)) (is (xa-air-blk-insts blk)) (r (xa-air-fwd-insts is 0 (vec-len is) env gs call))
+         (tm (xa-air-blk-term blk)) (op (xa-air-term-op tm)) (o (if (equal op "jump") (car (xa-air-term-args tm)) nil)) (nx (if (null o) nil (get bi (str (nth 1 o))))))
+    (cond
+      ((null r) nil)
+      ((equal op "ret") (if (null (nth 2 r)) nil (xa-append-fast (nth 2 r) (list (nth 1 r) (xa-air-fwd-froms (xa-air-term-args tm) (nth 0 r) nil)))))
+      ((null nx) nil)
+      (t (xa-air-fwd-layer bs bi nx (xa-air-fwd-bind (xa-air-blk-params (vec-ref bs nx)) (xa-air-fwd-froms (nth 2 o) (nth 0 r) nil) (nth 0 r)) (nth 1 r) (nth 2 r))))))
+
+;; `xa-air-fwd-layer` of `fn`.
+(def- xa-air-fwd-layer-of (fn) (xa-air-fwd-layer (xa-air-fn-blocks fn) (xa-air-fn-blkidx fn) 0 (xa-air-fwd-number (xa-air-fn-params fn) 0 1 (map)) nil nil))
+
+;; `n` plus the constants and repeated arguments among the values `froms` that the target gets.
+(def- xa-air-fwd-moves (froms seen (n i64)) -> i64
+  (cond
+    ((null froms) n)
+    ((or (pairp (car froms)) (has seen (car froms))) (xa-air-fwd-moves (cdr froms) seen (fx+ n 1)))
+    (t (xa-air-fwd-moves (cdr froms) (put seen (car froms) t) n))))
+
+;; `n` plus the returned values among `rets` that are not the target's result `j`, `j - 1` and so on.
+(def- xa-air-fwd-extra-rets (rets (j i64) (n i64)) -> i64
+  (if (null rets) n (xa-air-fwd-extra-rets (cdr rets) (fx- j 1) (if (equal (car rets) j) n (fx+ n 1)))))
+
+;; Cost of a call of a forwarder with the layer `l`.
+(def- xa-air-fwd-cost (l) -> i64 (xa-air-fwd-extra-rets (nth 5 l) -2 (xa-air-fwd-moves (nth 2 l) (map) 0)))
+
+;; `fn` with its calls of `bodies` (name -> function) spliced whose first results `sites` holds.
+(def- xa-air-fwd-splice (fn bodies sites on-p) (xa-air-m4b-inline-air-one-on fn bodies (put (map) 'fwd-sites sites) on-p))
+
+;; Plan of the forwarder `fn`, named `nm` and with the layer `l`, above the plan `p` of its callee, `end` for a target; nil without one or
+;; past 32 forwarders.
+(def- xa-air-fwd-over (nm fn l p)
+  (cond
+    ((eq p 'end) (list 1 (list nm) fn l (xa-air-fwd-cost l)))
+    ((or (null p) (fx>= (nth 0 p) 32)) nil)
+    (t (let* ((body (xa-air-fwd-splice fn (put (map) (nth 0 l) (nth 2 p)) (put (map) (nth 1 l) t) nil))
+              (bl (if (eq body fn) nil (xa-air-fwd-layer-of body))))
+         (if (null bl) nil (list (fx+ (nth 0 p) 1) (cons nm (nth 1 p)) body bl (xa-air-fwd-cost bl)))))))
+
+;; Plans `pl` plus those of the forwarders `path` (`(name function . layer)`, last first) above the plan `p`.
+(def- xa-air-fwd-unwind (path p pl)
+  (if (null path) pl
+    (let* ((x (car path)) (q (xa-air-fwd-over (car x) (nth 1 x) (cddr x) p))) (xa-air-fwd-unwind (cdr path) q (put pl (car x) q)))))
+
+;; Plans `pl` plus those of `nm` and the forwarders below it among the functions `tc`. A forwarder has no plan (nil) until its callee
+;; has one, so a cycle ends at its own start without any.
+(def- xa-air-fwd-down (nm tc path pl)
+  (if (has pl nm) (xa-air-fwd-unwind path (get pl nm) pl)
+    (let* ((fn (get tc nm)) (l (if (null fn) nil (xa-air-fwd-layer-of fn))))
+      (if (null l) (xa-air-fwd-unwind path 'end pl)
+        (xa-air-fwd-down (car l) tc (cons (cons nm (cons fn l)) path) (put pl nm nil))))))
+
+;; True when `p` is a plan without a guard that no caller can prove and costs at most `cap`.
+(def- xa-air-fwd-fits-p (p (cap i64)) -> bool
+  (and (pairp p) (let ((l (nth 3 p)) (c (nth 4 p))) (and (fx<= c cap) (not (eq (nth 4 l) 'open))))))
+
+;; Plan of each forwarder of `tc` (name -> function) that reaches a target through at most 32 forwarders and fits `cap`.
+(def xa-air-fwd-plans (tc (cap i64))
+  (map-fold (lambda (a k p) (if (xa-air-fwd-fits-p p cap) (put a k p) a)) (map)
+    (map-fold (lambda (a k _v) (xa-air-fwd-down k tc nil a)) (map) tc)))
+
+;; True when an argument of `ops`, at `i` on, is a value of the set `s` and comes out among the arguments `froms` of the target.
+(def- xa-air-fwd-site-p (ops s froms (i i64)) -> bool
+  (cond
+    ((null ops) nil)
+    ((and (eq (xa-air-v-op-tag (car ops)) 'var) (has s (nth 1 (car ops))) (xa-air-v-in-list-p i froms)) t)
+    (t (xa-air-fwd-site-p (cdr ops) s froms (fx+ i 1)))))
+
+;; `acc` plus the calls among `insts[i..n)` and in the blocks from `b` that hand a value of `cv` to the target of a forwarder, as `(first result
+;; arguments plan)`, last first. `cx` is (caller, bodies by name, plans, `cv`).
+(def- xa-air-fwd-sites (blocks (b i64) (nb i64) insts (i i64) (n i64) cx acc)
+  (cond
+    ((fx< i n)
+     (let* ((ins (vec-ref insts i)) (c (if (equal (xa-air-inst-op ins) "call") (xa-air-m4b-inline-call-candidate ins (nth 0 cx) (nth 1 cx)) nil))
+            (p (if (null c) nil (get (nth 2 cx) (xa-air-fn-name c)))) (as (cdr (xa-air-inst-args ins))))
+       (xa-air-fwd-sites blocks b nb insts (fx+ i 1) n cx
+         (if (and (not (null p)) (xa-air-fwd-site-p as (nth 3 cx) (nth 2 (nth 3 p)) 0)) (cons (list (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) as p) acc) acc))))
+    ((fx>= b nb) acc)
+    (t (let ((iv (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-fwd-sites blocks (fx+ b 1) nb iv 0 (vec-len iv) cx acc)))))
+
+;; Name of the test for guard `j` of the call with the first result `d`. No value of a program has a name like it.
+(def- xa-air-fwd-test-name (d (j i64)) -> str (xa-cat3 d "?" (str j)))
+
+;; `h.is` tests, ahead of `acc`, for the guards `gs` from number `j` on of a call with the first result `d` and the arguments `as`.
+(def- xa-air-fwd-tests (gs d as (j i64) acc)
+  (if (null gs) acc
+    (xa-air-fwd-tests (cdr gs) d as (fx+ j 1)
+      (cons (xa-air-mk-inst (list (list (xa-air-fwd-test-name d j) "b1")) "h.is" (list (list 'imm-kind (car (car gs))) (nth (cdr (car gs)) as)) nil nil nil) acc))))
+
+;; `insts[i..n)` after `acc`, each call of `tm` (first result -> tests) behind its tests.
+(def- xa-air-fwd-ask-insts (insts (i i64) (n i64) tm acc)
+  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
+    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)) (ts (if (pairp ds) (get tm (xa-air-v-dst-name (car ds))) nil)))
+      (xa-air-fwd-ask-insts insts (fx+ i 1) n tm (cons ins (if (null ts) acc (xa-append-fast ts acc)))))))
+
+;; The blocks from `b` with the tests `tm`.
+(def- xa-air-fwd-ask-blks (blocks (b i64) (nb i64) tm acc)
+  (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
+    (let* ((k (vec-ref blocks b)) (iv (xa-air-blk-insts k)))
+      (xa-air-fwd-ask-blks blocks (fx+ b 1) nb tm
+        (cons (xa-air-mk-blk (xa-air-blk-id k) (xa-air-blk-name k) (xa-air-blk-params k) (xa-air-fwd-ask-insts iv 0 (vec-len iv) tm nil) (xa-air-blk-term k) (xa-air-blk-attrs k)) acc)))))
+
+;; Set of the results of `insts[i..n)` and the blocks from `b` that are the constant true (`(h.eq nil nil)`).
+(def- xa-air-fwd-true-set (blocks (b i64) (nb i64) insts (i i64) (n i64) acc)
+  (cond
+    ((fx< i n)
+     (let* ((ins (vec-ref insts i)) (as (xa-air-inst-args ins)))
+       (xa-air-fwd-true-set blocks b nb insts (fx+ i 1) n
+         (if (and (equal (xa-air-inst-op ins) "h.eq") (eq (xa-air-v-op-tag (car as)) 'imm-nil) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-nil)) (put acc (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) t) acc))))
+    ((fx>= b nb) acc)
+    (t (let ((iv (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-fwd-true-set blocks (fx+ b 1) nb iv 0 (vec-len iv) acc)))))
+
+;; `(tests . kinds)` for the calls `sites` of `fn`: the guard tests that the fact pass, which deletes guards on AIR-H, answers with yes, and the
+;; kind map by which the lowering to AIR-L drops the `fix` and `f64` checks left. A test teaches nothing, so no call relies on the guards of another.
+(def- xa-air-fwd-proved (fn sites kinds)
+  (let ((tm (xa-air-fwd-test-map sites (map))))
+    (if (fx= (map-len tm) 0) (cons tm tm)
+      (let* ((bs (xa-air-fn-blocks fn)) (qs (xa-air-fwd-ask-blks bs 0 (vec-len bs) tm nil))
+             (rs (nth 0 (xa-air-opt-h-facts-with-rpo-mv qs (xa-air-fn-blkidx fn) (xa-air-opt-h-mv-map-of fn kinds)))))
+        (cons (xa-air-fwd-true-set rs 0 (vec-len rs) (vec) 0 0 (map)) (xa-air-h2l-fn-kinds fn kinds))))))
+
+;; `m` plus the tests of each of the calls `sites` that has any.
+(def- xa-air-fwd-test-map (sites m)
+  (if (null sites) m
+    (let* ((s (car sites)) (ts (xa-air-fwd-tests (nth 4 (nth 3 (nth 2 s))) (nth 0 s) (nth 1 s) 0 nil)))
+      (xa-air-fwd-test-map (cdr sites) (if (null ts) m (put m (nth 0 s) ts))))))
+
+;; True when `pv` (`xa-air-fwd-proved`) proves the guards `gs` from number `j` on at the call with the first result `d` and the arguments `as`.
+(def- xa-air-fwd-closed-p (gs d as pv (j i64)) -> bool
+  (or (null gs)
+      (and (or (has (car pv) (xa-air-fwd-test-name d j)) (xa-air-h2l-check-known-p (car (car gs)) (nth (cdr (car gs)) as) (cdr pv)))
+           (xa-air-fwd-closed-p (cdr gs) d as pv (fx+ j 1)))))
+
+;; Set `m` plus the names `ns`.
+(def- xa-air-fwd-name-set (ns m) (if (null ns) m (xa-air-fwd-name-set (cdr ns) (put m (car ns) t))))
+
+;; `(picked names)`: the first results of the calls `sites` to splice and the forwarders spliced there; `room` is what they may still cost.
+(def- xa-air-fwd-pick (sites pv (room i64) picked names)
+  (if (null sites) (list picked names)
+    (let* ((s (car sites)) (p (nth 2 s)) (c (nth 4 p)))
+      (if (and (fx<= c room) (xa-air-fwd-closed-p (nth 4 (nth 3 p)) (nth 0 s) (nth 1 s) pv 0))
+        (xa-air-fwd-pick (cdr sites) pv (fx- room c) (put picked (nth 0 s) t) (xa-air-fwd-name-set (nth 1 p) names))
+        (xa-air-fwd-pick (cdr sites) pv room picked names)))))
+
+;; `fn` with the calls it takes under the rule above spliced, all in one pass, as `(fn . names of the spliced forwarders)`.
+(def- xa-air-fwd-one (fn bodies pl os-p kinds)
+  (let* ((bs (xa-air-fn-blocks fn)) (nb (vec-len bs))
+         (cv (if (xa-air-opt-h-inline-has-site-p bs 0 nb bodies (xa-air-fn-name fn)) (xa-air-clo-vals bs nb (xa-air-fn-blkidx fn)) (map)))
+         (sites (if (fx= (map-len cv) 0) nil (reverse (xa-air-fwd-sites bs 0 nb (vec) 0 0 (list fn bodies pl cv) nil)))))
+    (if (null sites) (cons fn (map))
+      (let ((r (xa-air-fwd-pick sites (xa-air-fwd-proved fn sites kinds) (xa-air-fwd-sum-max os-p) (map) (map))))
+        (if (fx= (map-len (nth 0 r)) 0) (cons fn (map)) (cons (xa-air-fwd-splice fn bodies (nth 0 r) nil) (nth 1 r)))))))
+
+;; `(fns . ev)` with the forwarders `bodies` spliced; `orig` when no function of `fns` changed.
+(def- xa-air-fwd-fns (fns orig bodies pl os-p kinds cand-prov snap on-p acc chg ev)
+  (if (null fns) (cons (if chg (reverse acc) orig) ev)
+    (let* ((fn (car fns)) (r (xa-air-fwd-one fn bodies pl os-p kinds)))
+      (xa-air-fwd-fns (cdr fns) orig bodies pl os-p kinds cand-prov snap on-p (cons (car r) acc) (or chg (not (eq (car r) fn)))
+        (if (or (null on-p) (fx= (map-len (cdr r)) 0)) ev (xa-on-emit-spliced-ks (map-keys (cdr r)) (xa-air-fn-name fn) cand-prov snap ev))))))
+
+;; Splices the forwarders among the thin candidates `tc` at the calls that pass a closure created in the caller, ahead of the thin phase
+;; and outside its module-wide budget, so whether closure SROA sees the wrapper or its target never depends on unrelated code. Every
+;; call left out spends that budget as before. Returns `(fns . ev)`.
+(def xa-air-fwd-phase-on (fns tc os-p kinds cand-prov snap on-p ev)
+  (let ((pl (xa-air-fwd-plans tc (xa-air-fwd-site-max os-p))))
+    (if (fx= (map-len pl) 0) (cons fns ev)
+      (xa-air-fwd-fns fns fns (map-fold (lambda (a k p) (put a k (nth 2 p))) (map) pl) pl os-p kinds cand-prov snap on-p nil nil ev))))

@@ -840,10 +840,32 @@ The register allocator and frame builder implement R1-R4; the front end never th
   value stays boxed and, when its results are fresh, does not keep its tail callees from returning raw (it
   may hold one frame while they run). At `-O2` on x86-64 the AIR-level inliner takes a thin function's
   worker at its direct calls, so a call site it skips (budget, cold block) still enters the worker rather
-  than the boxed wrapper. The worker follows its wrapper and is labelled like a lambda lifted from it, also
-  in the parallel fused lowering, so backtraces and `-g` symbols (`<name>.lambda<N>`) show its frames under
-  the function's name, and its self tail calls loop to the self-tail header of that name. Dual entries are
+  than the boxed wrapper. A thin wrapper that only guards its arguments and passes them to one other
+  function (a closure forwarder) is spliced ahead of the thin phase and outside its budget at calls that
+  pass a closure created in the caller, so closure SROA sees the wrapper's target whatever other code spends
+  ([rule and limits](#closure-forwarders)). All other calls spend the budget. The worker follows its
+  wrapper and is labelled like a lambda lifted from it, also in the parallel fused lowering, so backtraces
+  and `-g` symbols (`<name>.lambda<N>`) show its frames under the function's name, and its self tail calls
+  loop to the self-tail header of that name. Dual entries are
   also off for `.xao` units, sandboxes, `--profile` and `--check-contracts`.
+- <a id="closure-forwarders"></a>**Closure forwarders** ([`xa-air-fwd-phase-on`](../src/air/opt/xa_air_opt_r3_b.aln)): the exact rule for a
+  splice outside the thin-inline budget. The chain of wrappers must hand a closure created in the caller to a
+  function that is no such wrapper, within 32 steps, so a cycle does not count. Each call is then judged where it
+  stands, by what the splice leaves beside the call of the target:
+  - **Guards cost 0, and every one must vanish.** A guard records the parameter it checks. It vanishes when the
+    caller proves that kind for that very argument: a new closure for a closure check, a checked fixnum for a
+    fixnum check, a constant of the kind. The passes that delete guards give the answer, and a guard of one call
+    never proves one of another. Each new closure frees only the checks of itself. One guard that stays keeps the
+    call out, at `-O2` and `-Os` alike.
+  - **Cost of a call** = the constants among the arguments of the target, plus the arguments that repeat an
+    earlier one, plus the returned values that are not the result of the target in its place (a constant or an
+    argument).
+  - **Limit of a call:** 3 at `-O2`, 0 at `-Os`.
+  - **Limit of a caller:** 12 for all its exempt calls together at `-O2`, 0 at `-Os`. Calls are taken in the order of
+    the caller's code, and one that no longer fits is passed over, so calls of cost 0 always go.
+
+  A call that is left out spends the thin-inline budget like any other. The rule reads the caller and the chain
+  only, never the size or the order of the module.
 
 <a id="73-register-allocation-shared-mir-allocator-srcxa_air_raaln"></a>
 ### 7.3 Register allocation (shared MIR allocator, `src/air/xa_air_ra.aln`)
@@ -1304,8 +1326,12 @@ The runtime uses the asm-generic syscall set, which exists on both targets:
   A call site rebuilds the record from the lanes in place (re-boxing `f64` fields); a `mix` record rebuilds
   through a tag dispatch whose arms each build the record with a constant tag, so the caller's `match`
   folds, which needs a destination that does not escape and a caller without handlers, catch or arena
-  regions or `h.case`. Up to 64 clones and 24000 cloned instructions per module are made, call sites in
-  loops first, and clone bodies are rewritten as callers too.
+  regions or `h.case`. A module gets up to 256 clones on native `-O2` (64 on `-Os`, wasm and `--lib`) and 24000
+  cloned instructions, call sites in loops first, and clone bodies are rewritten as callers too. When the
+  candidates exceed that budget, callers spend it in the order of their source names, not of the module
+  (lambdas in source order within their owner, clones of one function by their code and its metadata, down to
+  which result each use reads and which blocks are cold). A private original
+  that nothing names once its callers use the clone is dropped (not under `--no-shake`).
 - **Known-fixnum IPA specialization & direct-TC overflow arguments**
   ([`xa-air-ipa-spec-fixnum`](../src/air/opt/xa_air_opt_ipa.aln),
   [`xa-be-x64-fwd-imm-ovf-stores`](../src/air/opt/xa_air_opt_ipa.aln), and

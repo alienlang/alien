@@ -1056,7 +1056,8 @@
 
 ;; Split the original block once per selected call. Never rescan a cloned body, including mutual recursion.
 ;; `ctx` is `(vt cnt used-bnames b-cnt out n-private thin n-thin cold res [spliced])`: at most 3 private (bounded per
-;; callee by `res` when non-nil) and 16 thin sites per caller, and no thin site in a cold block (`cold`).
+;; callee by `res` when non-nil) and 16 thin sites per caller, and no thin site in a cold block (`cold`). When `thin` holds a set
+;; under the symbol `fwd-sites`, exactly the calls whose first result is in it are taken instead (`xa-air-fwd-pick`).
 (def- xa-air-m4b-inline-block (ins i n cur-name params attrs term caller candidates acc ctx)
   (if (fx>= i n)
     (let ((base (list (cons (xa-air-mk-blk 0 cur-name params (xa-air-list-to-vec (reverse acc)) term attrs) (nth 4 ctx))
@@ -1070,6 +1071,7 @@
            (rrem (if (and cand0 (not thin-p) (mapp res)) (let ((rv (get res cname))) (if (numberp rv) rv 0)) 1))
            (cand (cond
                    ((null cand0) nil)
+                   ((has (nth 6 ctx) 'fwd-sites) (if (has (get (nth 6 ctx) 'fwd-sites) (xa-air-v-dst-name (car (xa-air-inst-dsts site)))) cand0 nil))
                    (thin-p (if (and (fx< (nth 7 ctx) 16) (not (nth 8 ctx))) cand0 nil))
                    ((and (fx< (nth 5 ctx) 3) (fx> rrem 0)) cand0)
                    (t nil))))
