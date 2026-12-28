@@ -9,6 +9,7 @@
 (import common.mlm_harness :as h)
 (import sh :as sh)
 (import str :as s)
+(import common.mlm_supervise :as sup)
 (import test_tree :as tt)
 
 ;; The suites this runner implements, in report order; the manifest's suites: line must list exactly these.
@@ -68,12 +69,17 @@
     ((equal id "runtime")
      (list (list "sampler oracle") (list "layout1 parity") (list "l2-pad") (list "w2-oracles") (list "runtime negatives")
            (list "state machine") (list "admission") (list "pool-audit")
-           (list "ffi guard:") (list "ffi guard kill:" "ffi guard --acr:") (list "ffi guard shared runtime:")
+           (list "ffi guard:") (list "ffi guard (--acr):" "ffi guard --acr:") (list "ffi guard kill:" "ffi guard --acr:") (list "ffi guard shared runtime:")
            (list "hot-interval zero-alloc") (list "runtime meta tail mirror") (list "stack-and-memory evidence") (list "runtime e2e bit-exact parity")
            (list "runtime aarch64 e2e parity") (list "aarch64 0xb4 tagged heap")
            (list "a64-merges" "[skip] runtime aarch64 e2e parity" "gqa5, aarch64, evidence")
            (list "linux cgroup v2 constrained scope")
-           (list "sealed fd decode" "sealed fd:") (list "runtime:")))
+           (list "sealed fd decode" "sealed fd:") (list "pool host probe: sysfs" "hot-interval zero-alloc and sealed fd:")
+           (list "pool host probe: posix condvar" "hot-interval zero-alloc and sealed fd:")
+           (list "open on ios:" "hot-interval zero-alloc and sealed fd:")
+           (list "rt_kernel_unit refuses" "text-ops: unsupported host target")
+           (list "xxh64 golden vectors:") (list "xxh64 leaf asan-ubsan:" "xxh64 leaf sanitizer:")
+           (list "xxh64 leaf aarch64:") (list "runtime:")))
     ((equal id "packer")
      (list (list "planner, bf16/f16") (list "models.json schema") (list "gguf negatives")
            (list "real-layout llama 3.2 pack") (list "layout0 == layout1 parity" "packer native e2e")
@@ -748,22 +754,26 @@
                  (t (progn (print-err (cat "[FAIL] no in-process suite " id)) 1)))))
     (if (fx= fails 0) 0 1)))
 
-;; The job spec of one suite: a child script through build/alien-run, or this binary with --suite.
-(def- suite-spec ((id str) (tier str) (scratch str) (jobs i64)) -> (vec any) (!io !fs !fs-ro)
+;; The job spec of one suite: a child script through build/alien-run, or this binary with --suite. Each runs in its own
+;; session, so a time limit or a signal to this runner also stops the workers that the suite started.
+(def- suite-spec ((id str) (tier str) (scratch str) (jobs i64) (guard (list str))) -> (vec any) (!io !fs !fs-ro)
   (let* ((dir (sh/path-join scratch id))
          (_ (sh/mkdir-p dir))
          (script (suite-script id))
          (argv (if (null script)
                  (list (car (sys-argv)) "--suite" id tier "--jobs" (str jobs) dir)
                  (let ((prefix (list "build/alien-run" "--lib-dir" "lib" script tier)))
-                   (append prefix (if (member id (list "abi" "mobile" "w7_kernels" "builds" "speech"))
+                   (append prefix (if (member id (list "abi" "mobile" "runtime" "w7_kernels" "builds" "speech"))
                                     (list "--jobs" (str jobs) dir) (list dir)))))))
-    (vec id argv (if (member id (list "tokenizer" "bench_protocol" "builds" "speech"))
-                   (list (cons "MLM_TEST_JOBS" (str jobs))) nil) nil 1800)))
+    (vec id (sup/wrap guard (cat dir ".tmp.XXXXXX") argv)
+         (if (member id (list "tokenizer" "bench_protocol" "builds" "speech"))
+           (list (cons "MLM_TEST_JOBS" (str jobs))) nil) nil 1800)))
 
 ;; The job specs of every suite, in submission order.
-(def- suite-specs ((ids (list str)) (tier str) (scratch str) (jobs i64)) -> (list (vec any)) (!io !fs !fs-ro)
-  (if (null ids) nil (cons (suite-spec (car ids) tier scratch jobs) (suite-specs (cdr ids) tier scratch jobs))))
+(def- suite-specs ((ids (list str)) (tier str) (scratch str) (jobs i64) (guard (list str)))
+    -> (list (vec any)) (!io !fs !fs-ro)
+  (if (null ids) nil
+    (cons (suite-spec (car ids) tier scratch jobs guard) (suite-specs (cdr ids) tier scratch jobs guard))))
 
 ;; Descending suite times from four-worker fast and full profiles. The registry defines which suites run.
 (def- suite-priority ((tier str)) -> (list str)
@@ -830,7 +840,7 @@
     (cons (get by-id (car ids)) (results-in-order (cdr ids) by-id))))
 
 ;; Divide the budget among active suites. Each suite can use its share for inner workers.
-(def- run-suite-jobs ((ids (list str)) (tier str) (jobs i64) (scratch str))
+(def- run-suite-jobs ((ids (list str)) (tier str) (jobs i64) (scratch str) (guard (list str)))
     -> (list (vec any)) (!io !fs !fs-ro !exec !actors !try)
   (let* ((priority (suite-priority tier))
          (scheduled (if (fx<= jobs 1) ids
@@ -842,7 +852,7 @@
       (let* ((n (len scheduled))
              (lanes (if (fx< jobs n) jobs n))
              (share (fx/ jobs lanes))
-             (results (sh/run-parallel lanes (suite-specs scheduled tier scratch share))))
+             (results (sh/run-parallel lanes (suite-specs scheduled tier scratch share guard))))
         (if (fx<= jobs 1) results (results-in-order ids (index-results results (map))))))))
 
 ;; Print each line of text and add every distinct [SKIP] line to seen.
@@ -871,13 +881,14 @@
       (if bad (print-err (cat "[FAIL] suite " (at r 0))) nil)
       (report (cdr results) (if bad (fx+ fails 1) fails) seen2))))
 
-;; Run the requested suites with the same result-family and skip checks as the full matrix.
-(def- run-selected ((ids (list str)) (tier str) (jobs i64) (scratch0 str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+;; Run the requested suites with the same result-family and skip checks as the full matrix. owned is the temporary
+;; directory that must not outlive this runner, or "" for a caller's directory.
+(def- run-selected ((ids (list str)) (tier str) (jobs i64) (scratch0 str) (owned str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((scratch (if (s/starts-with scratch0 "/") scratch0 (sh/path-join (sh/cwd) scratch0)))
          (_ (sh/mkdir-p scratch))
          (self-test (missing-families "builds" ""))
          (_t (if (fx< (len self-test) 5) (print-err "[FAIL] ml_mobile: the result check accepts an empty suite output") nil))
-         (results (run-suite-jobs ids tier jobs scratch))
+         (results (run-suite-jobs ids tier jobs scratch (sup/guard owned)))
          (tally (report results 0 (map)))
          (skips (len (map-keys (cdr tally)))))
     (cond
@@ -918,7 +929,8 @@
 (def- any-script ((ids (list str))) -> bool
   (and (pairp ids) (or (not (null (suite-script (car ids)))) (any-script (cdr ids)))))
 
-;; A single in-process child already has a private directory. Top-level subsets may omit scratch.
+;; A single in-process child already has a private directory and a watchdog. The same command typed by hand has no
+;; watchdog; give a list of suites, or no directory, to get one. Top-level subsets may omit scratch.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((p (parse-args (cdr (sys-argv)) "--fast" (h/env-job-limit 4) nil nil))
          (sel (at p 3)) (dir (at p 4)) (ids (if sel (s/split-char sel ",") (suite-ids)))
@@ -930,5 +942,5 @@
        (print-err "usage: run_ml_mobile_tests.aln [--fast|--full] [--jobs N] [--suite ID[,ID...] [DIR] | DIR]")
        2)
       ((and dir sel (null (cdr ids)) (null (suite-script sel))) (run-suite sel dir))
-      (dir (run-selected (with-abi ids) (at p 1) (at p 2) dir))
-      (t (sh/with-temp-dir "mlm-suites" (lambda (d) (run-selected (with-abi ids) (at p 1) (at p 2) d)))))))
+      (dir (run-selected (with-abi ids) (at p 1) (at p 2) dir ""))
+      (t (sh/with-temp-dir "mlm-suites" (lambda (d) (run-selected (with-abi ids) (at p 1) (at p 2) d d)))))))
