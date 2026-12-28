@@ -899,6 +899,35 @@
                 (r/err-p (sk/bloom-contains-batch (put b10 5 -1) query)))
       "vector batch queries, arbitrary shapes and reservoir skip runs match single-key references")))
 
+;; L15 perf-lane edge parity: empty-state merges, duplicate idempotence across
+;; Bloom and HLL (CMS weighted adds accumulate instead), and cardinality bounds.
+(def- l15-edge-checks () -> bool
+  (let* ((hz (ok (sk/hll-new 14 7))) (h1 (ok (sk/hll-add hz 42))) (h1d (ok (sk/hll-add h1 42)))
+         (hm (ok (sk/hll-merge hz h1d))) (hna (ok (sk/hll-add-range hz 0 1000)))
+         (bz (ok (sk/bloom-new 1000 0.01 7))) (b1 (ok (sk/bloom-add bz 1))) (b1d (ok (sk/bloom-add b1 1)))
+         (bm (ok (sk/bloom-merge bz b1d)))
+         (cz (ok (sk/cms-new 0.01 0.05 7))) (c1 (ok (sk/cms-add cz 5 1))) (c1d (ok (sk/cms-add c1 5 1)))
+         (cm (ok (sk/cms-merge cz c1d))))
+    (and (check (close? (ok (sk/hll-count hz)) 0.0) "l15 empty hll counts zero")
+         (check (equal (ok (sk/hll-serialize hm)) (ok (sk/hll-serialize h1d))) "l15 hll merge with empty is identity")
+         (check (equal (ok (sk/hll-serialize h1)) (ok (sk/hll-serialize h1d))) "l15 hll duplicate add idempotent")
+         (check (f64< (ok (sk/hll-count hna)) 1200.0) "l15 hll cardinality upper bound")
+         (check (f64> (ok (sk/hll-count hna)) 800.0) "l15 hll cardinality lower bound")
+         (check (not (ok (sk/bloom-contains? bz 1))) "l15 empty bloom misses")
+         (check (equal (ok (sk/bloom-serialize bm)) (ok (sk/bloom-serialize b1d))) "l15 bloom merge with empty is identity")
+         (check (equal (ok (sk/bloom-serialize b1)) (ok (sk/bloom-serialize b1d))) "l15 bloom duplicate add idempotent")
+         (check (fx= (ok (sk/bloom-count-range bz 0 10)) 0) "l15 empty bloom range counts zero")
+         (check (equal (ok (sk/cms-estimate cz 5)) 0) "l15 empty cms estimates zero")
+         (check (equal (ok (sk/cms-estimate cm 5)) 2)
+           "l15 cms merge with empty matches filled sketch, not an empty sketch")
+         (check (equal (ok (sk/cms-estimate cm 5)) (ok (sk/cms-estimate c1d 5)))
+           "l15 cms merge estimate equals filled estimate")
+         (check (equal (ok (sk/cms-estimate cm 99)) 0)
+           "l15 cms merge leaves untouched keys at zero")
+         (check (equal (ok (sk/cms-merge cm cz)) (ok (sk/cms-merge cz cm))) "l15 cms merge commutes on edge pair")
+         (check (fx= (ok (sk/cms-estimate c1d 5)) 2) "l15 cms duplicate weighted adds accumulate")
+         (check (equal (ok (sk/cms-sum-range cz 0 10)) 0) "l15 empty cms range sums zero"))))
+
 ;; Exactly one marker is returned only after every zero-capability assertion succeeds.
 (def main () -> str
   (if (and (hash-checks) (hll-checks) (cms-checks) (bloom-checks) (batch-checks) (td-checks) (rv-checks)
@@ -910,5 +939,5 @@
            (adversarial-fast-checks) (bloom-i64-and-unroll-checks)
            (hll-kernel-exact-checks) (unrolled-lane-validation-checks)
            (arena-and-max-bloom-checks) (zmm-chunk-tail-checks) (bloom-i64-nonpos-w-checks)
-           (vector-batch-checks))
+           (vector-batch-checks) (l15-edge-checks))
     "ALL_TESTS_PASSED" "sketch suite failed"))

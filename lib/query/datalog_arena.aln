@@ -1066,9 +1066,13 @@
             (if (or (fx< a 0) (fx>= a dom) (fx< b 0) (fx>= b dom))
               (rel-insert-full-2-core (bm-demote-to-ht m d 2) pred a b)
               (let* ((wp (fx+ bm-off (fx+ (fx* a (i32-vec-ref m (fx+ d 12))) (fxshr b 5))))
-                     (w (i32-vec-ref m wp)))
+                     (w (i32-vec-ref m wp))
+                     ;; Hoist the (b & 31) bit so dedup-test and set share one shift/mask.
+                     (k (fxand b 31))
+                     (bit (if (fx= k 31) -2147483648 (fxshl 1 k)))
+                     (present (fxand (fxshr w k) 1)))
                 (cond
-                  ((bm-has? w b) (i32-vec-set m (h-ret) 0))
+                  ((fx= present 1) (i32-vec-set m (h-ret) 0))
                   ((fx>= (i32-vec-ref m (h-tot)) (i32-vec-ref m (h-mtup)))
                    (i32-vec-set (i32-vec-set m (h-err) (err-max-tuples)) (h-ret) 0))
                   (t
@@ -1078,7 +1082,7 @@
                        (i32-vec-set m1 (h-ret) 0)
                        (let* ((dst (fx+ (i32-vec-ref m1 (fx+ d 3)) (fxshl cnt 1))) (tot (i32-vec-ref m1 (h-tot)))
                               ((m2 !i32-vec) (i32-vec-set (i32-vec-set m1 dst a) (fx+ dst 1) b))
-                              ((m3 !i32-vec) (i32-vec-set m2 wp (bm-set w b))))
+                              ((m3 !i32-vec) (i32-vec-set m2 wp (fxor w bit))))
                          (i32-vec-set (i32-vec-set (i32-vec-set m3 (fx+ d 1) ncnt) (h-tot) (fx+ tot 1)) (h-ret) 1)))))))))
           (let* ((ht-off (i32-vec-ref m (fx+ d 4))) (a1 (fx+ a 1))
                  (slot (if (fx>= ht-off 0)
