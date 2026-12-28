@@ -1,0 +1,120 @@
+;;; Win64 vs Linux values of browser.web_audio_rt: headers, buffers, chunks, ring writes and limited samples.
+;;; Expected values come from the limits in the module's documentation, frame-by-frame ring positions and json.dumps of Python.
+(import browser.web_audio_rt :as a)
+(import result :as res)
+(import known_rows :as w)
+
+;; PCM bytes of an accepted spec, or the refusal.
+(def- shown ((r (res/Result a/AudioRtSpec str))) -> str
+  (match r ((res/Err e) (cat "refused " e)) ((res/Ok sp) (str (a/audiortspec-pcm-bytes sp)))))
+
+;; Answer for one header.
+(def- header ((bytes i64) (rate i64) (channels i64) (frames i64) (block i64) (ring i64) (finite bool)) -> str
+  (shown (a/audio-rt-validate-header bytes rate channels frames block ring finite)))
+
+;; Accepted sizes from n to end, of a block for a ring of 65536 or of a ring for a block of 128.
+(def- sizes ((block? bool) (n i64) (end i64) (acc (list i64))) -> str
+  (if (fx> n end) (w/ints (reverse acc))
+    (let ((ok (match (a/audio-rt-validate-header 700 44100 2 31 (if block? n 128) (if block? 65536 n) t) ((res/Ok _) t) ((res/Err _) nil))))
+      (sizes block? (fx+ n 1) end (if ok (cons n acc) acc)))))
+
+;; Hand-made spec with a ring and a block that no header was checked for.
+(def- made ((ring i64) (block i64) (bytes i64)) -> a/AudioRtSpec (a/make-audiortspec 48000 2 2400 block ring bytes))
+
+;; Answer for a decoded buffer of n bytes when the spec asks for want bytes.
+(def- buffer ((want i64) (n i64)) -> str (shown (a/audio-rt-validate-buffer (made 4096 512 want) n)))
+
+;; Whether a block may be written at a position of a ring.
+(def- aligned? ((ring i64) (block i64) (pos i64)) -> bool (a/audio-rt-ring-aligned-ok? (made ring block 9600) pos))
+
+;; Both parts of a write as "first+second".
+(def- parts ((p (pair i64 i64))) -> str (cat (str (car p)) "+" (str (cdr p))))
+(def- split ((ring i64) (pos i64) (n i64)) -> str (parts (a/audio-rt-ring-split-write (made ring 512 9600) pos n)))
+
+;; Published limits.
+(def- limits () -> (list w/Row)
+  (list
+    (w/row "limits of input, frames, PCM bytes and chunk" "16777216 3840000 15360000 65536" (lambda () -> str (w/ints (list (a/AUDIO-RT-MAX-ENCODED-BYTES) (a/AUDIO-RT-MAX-FRAMES) (a/AUDIO-RT-MAX-PCM-BYTES) (a/AUDIO-RT-CHUNK-FRAMES)))))
+    (w/row "limits of the sample rate" "8000 96000" (lambda () -> str (w/ints (list (a/AUDIO-RT-MIN-RATE) (a/AUDIO-RT-MAX-RATE)))))))
+
+;; PCM bytes of an accepted header, or the refusal; one rule at a time.
+(def- headers () -> (list w/Row)
+  (list
+    (w/row "validate-header input bytes 1|0" "384000 / refused ERR_AUDIO_INPUT_SIZE: encoded container exceeds 16 MiB ABI cap" (lambda () -> str (cat (header 1 48000 2 96000 512 4096 t) " / " (header 0 48000 2 96000 512 4096 t))))
+    (w/row "validate-header input bytes 16777216|16777217" "384000 / refused ERR_AUDIO_INPUT_SIZE: encoded container exceeds 16 MiB ABI cap" (lambda () -> str (cat (header 16777216 48000 2 96000 512 4096 t) " / " (header 16777217 48000 2 96000 512 4096 t))))
+    (w/row "validate-header rate 8000|7999" "384000 / refused ERR_AUDIO_SPEC: PCM metadata rejected by verified sec-audio-rt-pcm-ok" (lambda () -> str (cat (header 409600 8000 2 96000 512 4096 t) " / " (header 409600 7999 2 96000 512 4096 t))))
+    (w/row "validate-header rate 96000|96001" "384000 / refused ERR_AUDIO_SPEC: PCM metadata rejected by verified sec-audio-rt-pcm-ok" (lambda () -> str (cat (header 409600 96000 2 96000 512 4096 t) " / " (header 409600 96001 2 96000 512 4096 t))))
+    (w/row "validate-header channels 1|0" "192000 / refused ERR_AUDIO_SPEC: PCM metadata rejected by verified sec-audio-rt-pcm-ok" (lambda () -> str (cat (header 409600 48000 1 96000 512 4096 t) " / " (header 409600 48000 0 96000 512 4096 t))))
+    (w/row "validate-header channels 2|3" "124 / refused ERR_AUDIO_SPEC: PCM metadata rejected by verified sec-audio-rt-pcm-ok" (lambda () -> str (cat (header 700 44100 2 31 128 256 t) " / " (header 700 44100 3 31 128 256 t))))
+    (w/row "validate-header frames 1|0" "4 / refused ERR_AUDIO_SPEC: PCM metadata rejected by verified sec-audio-rt-pcm-ok" (lambda () -> str (cat (header 409600 48000 2 1 512 4096 t) " / " (header 409600 48000 2 0 512 4096 t))))
+    (w/row "validate-header frames 3840000|3840001" "15360000 / refused ERR_AUDIO_SPEC: PCM metadata rejected by verified sec-audio-rt-pcm-ok" (lambda () -> str (cat (header 409600 48000 2 3840000 512 4096 t) " / " (header 409600 48000 2 3840001 512 4096 t))))
+    (w/row "validate-header block 128|64" "384000 / refused ERR_AUDIO_SPEC: PCM metadata rejected by verified sec-audio-rt-pcm-ok" (lambda () -> str (cat (header 409600 48000 2 96000 128 4096 t) " / " (header 409600 48000 2 96000 64 4096 t))))
+    (w/row "validate-header block 2048|4096" "384000 / refused ERR_AUDIO_SPEC: PCM metadata rejected by verified sec-audio-rt-pcm-ok" (lambda () -> str (cat (header 409600 48000 2 96000 2048 4096 t) " / " (header 409600 48000 2 96000 4096 4096 t))))
+    (w/row "validate-header blocks 256|1024" "154 / 156" (lambda () -> str (cat (header 700 44100 1 77 256 4096 t) " / " (header 700 44100 1 78 1024 4096 t))))
+    (w/row "validate-header block 512|513" "158 / refused ERR_AUDIO_SPEC: PCM metadata rejected by verified sec-audio-rt-pcm-ok" (lambda () -> str (cat (header 700 44100 1 79 512 4096 t) " / " (header 700 44100 1 79 513 4096 t))))
+    (w/row "validate-header ring 65536|131072" "384000 / refused ERR_AUDIO_SPEC: PCM metadata rejected by verified sec-audio-rt-pcm-ok" (lambda () -> str (cat (header 409600 48000 2 96000 512 65536 t) " / " (header 409600 48000 2 96000 512 131072 t))))
+    (w/row "validate-header ring 32768|32769" "384000 / refused ERR_AUDIO_SPEC: PCM metadata rejected by verified sec-audio-rt-pcm-ok" (lambda () -> str (cat (header 409600 48000 2 96000 512 32768 t) " / " (header 409600 48000 2 96000 512 32769 t))))
+    (w/row "validate-header rings 128|256|1024" "162 / 164 / 166" (lambda () -> str (cat (header 701 44100 1 81 128 128 t) " / " (header 701 44100 1 82 128 256 t) " / " (header 701 44100 1 83 128 1024 t))))
+    (w/row "validate-header rings 2048|8192|16384" "168 / 170 / 172" (lambda () -> str (cat (header 702 44100 1 84 128 2048 t) " / " (header 702 44100 1 85 128 8192 t) " / " (header 702 44100 1 86 128 16384 t))))
+    (w/row "validate-header ring 512|256 of block 512" "174 / refused ERR_AUDIO_SPEC: PCM metadata rejected by verified sec-audio-rt-pcm-ok" (lambda () -> str (cat (header 703 44100 1 87 512 512 t) " / " (header 703 44100 1 87 512 256 t))))
+    (w/row "validate-header every accepted block up to 65536" "128 256 512 1024 2048" (lambda () -> str (sizes t 1 65536 nil)))
+    (w/row "validate-header every accepted ring up to 131072" "128 256 512 1024 2048 4096 8192 16384 32768 65536" (lambda () -> str (sizes nil 1 131072 nil)))
+    (w/row "validate-header finite|not" "384000 / refused ERR_AUDIO_SPEC: PCM metadata rejected by verified sec-audio-rt-pcm-ok" (lambda () -> str (cat (header 409600 48000 2 96000 512 4096 t) " / " (header 409600 48000 2 96000 512 4096 nil))))
+    (w/row "validate-header keeps ring and block" "t nil 96+904" (lambda () -> str (match (a/audio-rt-validate-header 409600 48000 2 96000 512 4096 t) ((res/Err e) e) ((res/Ok sp) (cat (w/flags (list (a/audio-rt-ring-aligned-ok? sp 512) (a/audio-rt-ring-aligned-ok? sp 256))) " " (parts (a/audio-rt-ring-split-write sp 4000 1000)))))))
+    (w/row "validate-header keeps ring 128 and block 128" "t nil 28+32" (lambda () -> str (match (a/audio-rt-validate-header 409600 48000 2 96000 128 128 t) ((res/Err e) e) ((res/Ok sp) (cat (w/flags (list (a/audio-rt-ring-aligned-ok? sp 128) (a/audio-rt-ring-aligned-ok? sp 64))) " " (parts (a/audio-rt-ring-split-write sp 100 60)))))))))
+
+;; Length of a decoded buffer.
+(def- buffers () -> (list w/Row)
+  (list
+    (w/row "validate-buffer length 384000|383998" "384000 / refused ERR_AUDIO_BUF_LEN: packed i16 buffer byte length mismatch" (lambda () -> str (cat (buffer 384000 384000) " / " (buffer 384000 383998))))
+    (w/row "validate-buffer length 384000|384002" "384000 / refused ERR_AUDIO_BUF_LEN: packed i16 buffer byte length mismatch" (lambda () -> str (cat (buffer 384000 384000) " / " (buffer 384000 384002))))
+    (w/row "validate-buffer even|odd length of a made-up spec" "9602 / refused ERR_AUDIO_ALIGN: packed i16 buffer must be 2-byte aligned" (lambda () -> str (cat (buffer 9602 9602) " / " (buffer 9603 9603))))))
+
+;; Frames of the next chunk: frames so far, chunk, declared frames.
+(def- chunks () -> (list w/Row)
+  (list
+    (w/row "stream-frame-ok? so far 0|-1" "t nil" (lambda () -> str (w/flags (list (a/audio-rt-stream-frame-ok? 0 500 9000) (a/audio-rt-stream-frame-ok? -1 500 9000)))))
+    (w/row "stream-frame-ok? declared 3840000|3840001" "t nil" (lambda () -> str (w/flags (list (a/audio-rt-stream-frame-ok? 70000 500 3840000) (a/audio-rt-stream-frame-ok? 70000 500 3840001)))))
+    (w/row "stream-frame-ok? chunk 0|-1" "t nil" (lambda () -> str (w/flags (list (a/audio-rt-stream-frame-ok? 700 0 9000) (a/audio-rt-stream-frame-ok? 700 -1 9000)))))
+    (w/row "stream-frame-ok? chunk 65536|65537" "t nil" (lambda () -> str (w/flags (list (a/audio-rt-stream-frame-ok? 700 65536 900000) (a/audio-rt-stream-frame-ok? 700 65537 900000)))))
+    (w/row "stream-frame-ok? chunk 300|301 of 300 left" "t nil" (lambda () -> str (w/flags (list (a/audio-rt-stream-frame-ok? 8700 300 9000) (a/audio-rt-stream-frame-ok? 8700 301 9000)))))
+    (w/row "stream-frame-ok? so far 1 of 1|-2^60 declared" "t nil" (lambda () -> str (w/flags (list (a/audio-rt-stream-frame-ok? 1 0 1) (a/audio-rt-stream-frame-ok? 1 0 -1152921504606846976)))))))
+
+;; Aligned writes into hand-made rings: ring, block, position.
+(def- blocks () -> (list w/Row)
+  (list
+    (w/row "ring-aligned-ok? position 0|-512" "t nil" (lambda () -> str (w/flags (list (aligned? 4096 512 0) (aligned? 4096 512 -512)))))
+    (w/row "ring-aligned-ok? position 3584|3585" "t nil" (lambda () -> str (w/flags (list (aligned? 4096 512 3584) (aligned? 4096 512 3585)))))
+    (w/row "ring-aligned-ok? position past the ring" "t nil" (lambda () -> str (w/flags (list (aligned? 4096 512 1099511628288) (aligned? 4096 512 1099511628287)))))
+    (w/row "ring-aligned-ok? block 128|64" "t nil" (lambda () -> str (w/flags (list (aligned? 4096 128 0) (aligned? 4096 64 0)))))
+    (w/row "ring-aligned-ok? block 256|257" "t nil" (lambda () -> str (w/flags (list (aligned? 4096 256 0) (aligned? 4096 257 0)))))
+    (w/row "ring-aligned-ok? block 2048|4096 of ring 2048" "t nil" (lambda () -> str (w/flags (list (aligned? 2048 2048 4096) (aligned? 2048 4096 4096)))))
+    (w/row "ring-aligned-ok? block 4096 of ring 8192 at 4096|2048" "t nil" (lambda () -> str (w/flags (list (aligned? 8192 4096 4096) (aligned? 8192 4096 2048)))))
+    (w/row "ring-aligned-ok? block 65536 of ring 65536 at 65536|32768" "t nil" (lambda () -> str (w/flags (list (aligned? 65536 65536 65536) (aligned? 65536 65536 32768)))))
+    (w/row "ring-aligned-ok? ring 65536|131072" "t nil" (lambda () -> str (w/flags (list (aligned? 65536 1024 2048) (aligned? 131072 1024 2048)))))
+    (w/row "ring-aligned-ok? ring 8192|8193" "t nil" (lambda () -> str (w/flags (list (aligned? 8192 1024 2048) (aligned? 8193 1024 2048)))))))
+
+;; A write into a hand-made ring in two parts: ring, position, frames.
+(def- writes () -> (list w/Row)
+  (list
+    (w/row "ring-split-write to the end|one past it" "196+0 196+1" (lambda () -> str (w/words (list (split 4096 3900 196) (split 4096 3900 197)))))
+    (w/row "ring-split-write frames 0|-1" "0+0 0+0" (lambda () -> str (w/words (list (split 4096 3900 0) (split 4096 3900 -1)))))
+    (w/row "ring-split-write frames 4096|4097" "196+3900 196+3900" (lambda () -> str (w/words (list (split 4096 3900 4096) (split 4096 3900 4097)))))
+    (w/row "ring-split-write position 0|-1" "4096+0 4096+0" (lambda () -> str (w/words (list (split 4096 0 4096) (split 4096 -1 4096)))))
+    (w/row "ring-split-write position 4095|4096" "1+699 700+0" (lambda () -> str (w/words (list (split 4096 4095 700) (split 4096 4096 700)))))
+    (w/row "ring-split-write ring 128|64" "28+32 0+0" (lambda () -> str (w/words (list (split 128 100 60) (split 64 100 60)))))
+    (w/row "ring-split-write ring 65536|131072" "536+364 0+0" (lambda () -> str (w/words (list (split 65536 65000 900) (split 131072 65000 900)))))
+    (w/row "ring-split-write ring 1024|1023" "24+36 0+0" (lambda () -> str (w/words (list (split 1024 1000 60) (split 1023 1000 60)))))))
+
+;; Limited samples and the JSON summary.
+(def- samples () -> (list w/Row)
+  (list
+    (w/row "clamp-i16 32767|32768" "32767 32767" (lambda () -> str (w/ints (list (a/audio-rt-clamp-i16 32767) (a/audio-rt-clamp-i16 32768)))))
+    (w/row "clamp-i16 -32767|-32768" "-32767 -32767" (lambda () -> str (w/ints (list (a/audio-rt-clamp-i16 -32767) (a/audio-rt-clamp-i16 -32768)))))
+    (w/row "clamp-i16 far outside|inside" "-32767 -12345 32767" (lambda () -> str (w/ints (list (a/audio-rt-clamp-i16 -1152921504606846976) (a/audio-rt-clamp-i16 -12345) (a/audio-rt-clamp-i16 1152921504606846975)))))
+    (w/row "validate-json accepted" "{\"ok\":true,\"rate\":44100,\"channels\":2,\"frames\":4410,\"block_pow2\":256,\"ring_cap\":8192,\"pcm_bytes\":17640,\"aligned_zero\":true}" (lambda () -> str (a/audio-rt-validate-json 65536 44100 2 4410 256 8192)))
+    (w/row "validate-json refused input" "{\"ok\":false,\"error\":\"ERR_AUDIO_INPUT_SIZE: encoded container exceeds 16 MiB ABI cap\"}" (lambda () -> str (a/audio-rt-validate-json 16777217 44100 2 4410 256 8192)))
+    (w/row "validate-json refused rate" "{\"ok\":false,\"error\":\"ERR_AUDIO_SPEC: PCM metadata rejected by verified sec-audio-rt-pcm-ok\"}" (lambda () -> str (a/audio-rt-validate-json 65536 96001 2 4410 256 8192)))))
+
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish 57 (append (limits) (headers) (buffers) (chunks) (blocks) (writes) (samples))))

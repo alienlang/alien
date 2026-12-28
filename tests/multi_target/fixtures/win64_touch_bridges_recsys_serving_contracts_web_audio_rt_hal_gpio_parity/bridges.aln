@@ -1,0 +1,119 @@
+;;; Win64 vs Linux values of touch.bridges: every export, with both sides of each limit.
+;;; Expected JSON comes from json.dumps of Python, identifier answers from a regular expression, budgets from exact division.
+(import touch.bridges :as br)
+(import known_rows :as w)
+
+;; A finished spec as "kind|target|configuration|budget", or its refusal with code and message.
+(def- shown ((r br/BridgeResult)) -> str
+  (match r
+    ((br/BridgeOk s) (cat (br/bridgespec-kind s) "|" (br/bridgespec-target-id s) "|" (br/bridgespec-config-json s) "|" (str (br/bridgespec-budget-us s))))
+    ((br/BridgeErr code msg) (cat "refused " (str code) " " msg))))
+
+;; One spec of each pillar.
+(def- ml-spec ((id str) (backend str) (us i64)) -> str (shown (br/bridge-ml-spec (br/make-mlbridgecfg id backend us))))
+(def- audio-spec ((id str) (rate i64) (frames i64)) -> str (shown (br/bridge-audio-spec (br/make-audiobridgecfg id rate frames))))
+(def- media-spec ((id str) (codec str) (chain str)) -> str (shown (br/bridge-media-spec (br/make-mediabridgecfg id codec chain))))
+(def- db-spec ((id str) (mode str) (tag str)) -> str (shown (br/bridge-db-spec (br/make-dbbridgecfg id mode tag))))
+
+;; Every byte from b on that an identifier may hold between two letters.
+(def- accepted ((b i64) (acc str)) -> str
+  (if (fx> b 255) acc
+    (accepted (fx+ b 1) (if (fx= (br/bridge-valid-id? (cat "a" (bytes-byte b) "z")) 0) (cat acc (bytes-byte b)) acc))))
+
+;; Whether a hand-made spec with a budget, or with a configuration text, is fit for the UI.
+(def- fits? ((us i64)) -> bool (br/bridge-fits-120hz? (br/make-bridgespec "touch.bridge.ml.v1" "kws" "{}" us)))
+(def- clean? ((text str)) -> bool (br/bridge-config-clean? (br/make-bridgespec "touch.bridge.ml.v1" "kws" text 900)))
+
+;; Braces around a text, one byte and a letter.
+(def- inside ((before str) (b i64)) -> str (cat "{" before (bytes-byte b) "y}"))
+
+;; Kind names and result codes.
+(def- constants () -> (list w/Row)
+  (list
+    (w/row "kind names" "touch.bridge.ml.v1 touch.bridge.audio.v1 touch.bridge.media.v1 touch.bridge.db.v1" (lambda () -> str (cat (br/BRIDGE-KIND-ML) " " (br/BRIDGE-KIND-AUDIO) " " (br/BRIDGE-KIND-MEDIA) " " (br/BRIDGE-KIND-DB))))
+    (w/row "result codes" "0 -1 -2 -3 -4" (lambda () -> str (w/ints (list (br/BRIDGE-OK) (br/BRIDGE-ERR-EMPTY-ID) (br/BRIDGE-ERR-BAD-CHARS) (br/BRIDGE-ERR-BAD-PARAM) (br/BRIDGE-ERR-TOO-LONG)))))
+    (w/row "bridge-supported-kinds in order" "touch.bridge.ml.v1 touch.bridge.audio.v1 touch.bridge.media.v1 touch.bridge.db.v1" (lambda () -> str (w/words (br/bridge-supported-kinds))))
+    (w/row "bridge-kind-known? each kind" "t t t t" (lambda () -> str (w/flags (list (br/bridge-kind-known? "touch.bridge.ml.v1") (br/bridge-kind-known? "touch.bridge.audio.v1") (br/bridge-kind-known? "touch.bridge.media.v1") (br/bridge-kind-known? "touch.bridge.db.v1")))))
+    (w/row "bridge-kind-known? version 2|prefix|empty" "nil nil nil" (lambda () -> str (w/flags (list (br/bridge-kind-known? "touch.bridge.ml.v2") (br/bridge-kind-known? "touch.bridge.db.v") (br/bridge-kind-known? "")))))))
+
+;; Fields of the four settings records.
+(def- records () -> (list w/Row)
+  (list
+    (w/row "MlBridgeCfg fields" "rank-7b neon 4100" (lambda () -> str (let ((c (br/make-mlbridgecfg "rank-7b" "neon" 4100))) (cat (br/mlbridgecfg-model-id c) " " (br/mlbridgecfg-backend c) " " (str (br/mlbridgecfg-max-latency-us c))))))
+    (w/row "AudioBridgeCfg fields" "hall.ir 44100 256" (lambda () -> str (let ((c (br/make-audiobridgecfg "hall.ir" 44100 256))) (cat (br/audiobridgecfg-graph-id c) " " (w/ints (list (br/audiobridgecfg-sample-rate-hz c) (br/audiobridgecfg-block-frames c)))))))
+    (w/row "MediaBridgeCfg fields" "cam_1 nv12 sepia:soft" (lambda () -> str (let ((c (br/make-mediabridgecfg "cam_1" "nv12" "sepia:soft"))) (cat (br/mediabridgecfg-surface-id c) " " (br/mediabridgecfg-codec c) " " (br/mediabridgecfg-filter-chain c)))))
+    (w/row "DbBridgeCfg fields" "notes bm25 recent-9" (lambda () -> str (let ((c (br/make-dbbridgecfg "notes" "bm25" "recent-9"))) (cat (br/dbbridgecfg-store-id c) " " (br/dbbridgecfg-query-mode c) " " (br/dbbridgecfg-query-tag c)))))))
+
+;; Identifier lengths, bytes and dots.
+(def- identifiers () -> (list w/Row)
+  (list
+    (w/row "bridge-valid-id? length 1|0" "0 -1" (lambda () -> str (w/ints (list (br/bridge-valid-id? "k") (br/bridge-valid-id? "")))))
+    (w/row "bridge-valid-id? length 64|65" "0 -4" (lambda () -> str (w/ints (list (br/bridge-valid-id? (w/repeated "Zx3" 64)) (br/bridge-valid-id? (w/repeated "Zx3" 65))))))
+    (w/row "bridge-valid-id? accepted bytes between letters" "-.0123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz" (lambda () -> str (accepted 0 "")))
+    (w/row "bridge-valid-id? first byte _|/" "0 -2" (lambda () -> str (w/ints (list (br/bridge-valid-id? "_ab") (br/bridge-valid-id? "/ab")))))
+    (w/row "bridge-valid-id? last byte -|space" "0 -2" (lambda () -> str (w/ints (list (br/bridge-valid-id? "ab-") (br/bridge-valid-id? "ab ")))))
+    (w/row "bridge-valid-id? apart dots|two dots" "0 -2" (lambda () -> str (w/ints (list (br/bridge-valid-id? ".a.b.") (br/bridge-valid-id? "a..b")))))
+    (w/row "bridge-valid-id? two dots at the start|end" "-2 -2" (lambda () -> str (w/ints (list (br/bridge-valid-id? "..a") (br/bridge-valid-id? "a..")))))))
+
+;; Model bridge: backends, both budget limits and each refusal.
+(def- models () -> (list w/Row)
+  (list
+    (w/row "bridge-ml-spec backends auto|neon" "touch.bridge.ml.v1|recsys_q4|{\"model\":\"recsys_q4\",\"backend\":\"auto\",\"budget_us\":\"4500\"}|4500 / touch.bridge.ml.v1|llm:8b|{\"model\":\"llm:8b\",\"backend\":\"neon\",\"budget_us\":\"12001\"}|12001" (lambda () -> str (cat (ml-spec "recsys_q4" "auto" 4500) " / " (ml-spec "llm:8b" "neon" 12001))))
+    (w/row "bridge-ml-spec backends metal|wasm-simd" "touch.bridge.ml.v1|vit-L.14|{\"model\":\"vit-L.14\",\"backend\":\"metal\",\"budget_us\":\"7331\"}|7331 / touch.bridge.ml.v1|kws|{\"model\":\"kws\",\"backend\":\"wasm-simd\",\"budget_us\":\"950\"}|950" (lambda () -> str (cat (ml-spec "vit-L.14" "metal" 7331) " / " (ml-spec "kws" "wasm-simd" 950))))
+    (w/row "bridge-ml-spec budget 1|0" "touch.bridge.ml.v1|kws|{\"model\":\"kws\",\"backend\":\"neon\",\"budget_us\":\"1\"}|1 / refused -3 ml max-latency-us out of range" (lambda () -> str (cat (ml-spec "kws" "neon" 1) " / " (ml-spec "kws" "neon" 0))))
+    (w/row "bridge-ml-spec budget 5000000|5000001" "touch.bridge.ml.v1|kws|{\"model\":\"kws\",\"backend\":\"neon\",\"budget_us\":\"5000000\"}|5000000 / refused -3 ml max-latency-us out of range" (lambda () -> str (cat (ml-spec "kws" "neon" 5000000) " / " (ml-spec "kws" "neon" 5000001))))
+    (w/row "bridge-ml-spec refuses backend cuda|empty" "refused -3 unsupported ml backend / refused -3 unsupported ml backend" (lambda () -> str (cat (ml-spec "kws" "cuda" 900) " / " (ml-spec "kws" "" 900))))
+    (w/row "bridge-ml-spec passes on identifier errors" "refused -1 invalid ml model-id / refused -2 invalid ml model-id" (lambda () -> str (cat (ml-spec "" "neon" 900) " / " (ml-spec "k/s" "neon" 900))))
+    (w/row "bridge-ml-spec passes on a long identifier" "refused -4 invalid ml model-id" (lambda () -> str (ml-spec (w/repeated "Zx3" 65) "neon" 900)))))
+
+;; Audio bridge: every rate and block size with its budget, and each refusal.
+(def- sounds () -> (list w/Row)
+  (list
+    (w/row "bridge-audio-spec 44100 Hz blocks 64|128" "touch.bridge.audio.v1|ir.a|{\"graph\":\"ir.a\",\"rate_hz\":\"44100\",\"frames\":\"64\"}|1451 / touch.bridge.audio.v1|ir.b|{\"graph\":\"ir.b\",\"rate_hz\":\"44100\",\"frames\":\"128\"}|2902" (lambda () -> str (cat (audio-spec "ir.a" 44100 64) " / " (audio-spec "ir.b" 44100 128))))
+    (w/row "bridge-audio-spec 44100 Hz blocks 256|512" "touch.bridge.audio.v1|ir.c|{\"graph\":\"ir.c\",\"rate_hz\":\"44100\",\"frames\":\"256\"}|5804 / touch.bridge.audio.v1|ir.d|{\"graph\":\"ir.d\",\"rate_hz\":\"44100\",\"frames\":\"512\"}|11609" (lambda () -> str (cat (audio-spec "ir.c" 44100 256) " / " (audio-spec "ir.d" 44100 512))))
+    (w/row "bridge-audio-spec 48000 Hz blocks 64|512" "touch.bridge.audio.v1|fx-1|{\"graph\":\"fx-1\",\"rate_hz\":\"48000\",\"frames\":\"64\"}|1333 / touch.bridge.audio.v1|fx-2|{\"graph\":\"fx-2\",\"rate_hz\":\"48000\",\"frames\":\"512\"}|10666" (lambda () -> str (cat (audio-spec "fx-1" 48000 64) " / " (audio-spec "fx-2" 48000 512))))
+    (w/row "bridge-audio-spec refuses rates 44099|44101" "refused -3 audio sample-rate must be 44100 or 48000 / refused -3 audio sample-rate must be 44100 or 48000" (lambda () -> str (cat (audio-spec "fx-1" 44099 128) " / " (audio-spec "fx-1" 44101 128))))
+    (w/row "bridge-audio-spec refuses rates 47999|48001" "refused -3 audio sample-rate must be 44100 or 48000 / refused -3 audio sample-rate must be 44100 or 48000" (lambda () -> str (cat (audio-spec "fx-1" 47999 128) " / " (audio-spec "fx-1" 48001 128))))
+    (w/row "bridge-audio-spec refuses blocks 63|65" "refused -3 audio block-frames must be 64, 128, 256, or 512 / refused -3 audio block-frames must be 64, 128, 256, or 512" (lambda () -> str (cat (audio-spec "fx-1" 48000 63) " / " (audio-spec "fx-1" 48000 65))))
+    (w/row "bridge-audio-spec refuses blocks 127|129" "refused -3 audio block-frames must be 64, 128, 256, or 512 / refused -3 audio block-frames must be 64, 128, 256, or 512" (lambda () -> str (cat (audio-spec "fx-1" 48000 127) " / " (audio-spec "fx-1" 48000 129))))
+    (w/row "bridge-audio-spec refuses blocks 255|257" "refused -3 audio block-frames must be 64, 128, 256, or 512 / refused -3 audio block-frames must be 64, 128, 256, or 512" (lambda () -> str (cat (audio-spec "fx-1" 48000 255) " / " (audio-spec "fx-1" 48000 257))))
+    (w/row "bridge-audio-spec refuses blocks 511|513" "refused -3 audio block-frames must be 64, 128, 256, or 512 / refused -3 audio block-frames must be 64, 128, 256, or 512" (lambda () -> str (cat (audio-spec "fx-1" 48000 511) " / " (audio-spec "fx-1" 48000 513))))
+    (w/row "bridge-audio-spec passes on identifier errors" "refused -1 invalid audio graph-id / refused -2 invalid audio graph-id" (lambda () -> str (cat (audio-spec "" 48000 128) " / " (audio-spec "f x" 48000 128))))
+    (w/row "bridge-audio-spec graph length 64|65" "touch.bridge.audio.v1|Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Z|{\"graph\":\"Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Z\",\"rate_hz\":\"48000\",\"frames\":\"128\"}|2666 / refused -4 invalid audio graph-id" (lambda () -> str (cat (audio-spec (w/repeated "Zx3" 64) 48000 128) " / " (audio-spec (w/repeated "Zx3" 65) 48000 128))))))
+
+;; Media bridge: every codec and each refusal.
+(def- pictures () -> (list w/Row)
+  (list
+    (w/row "bridge-media-spec codecs png|webp" "touch.bridge.media.v1|cam_0|{\"surface\":\"cam_0\",\"codec\":\"png\",\"filter\":\"vivid\"}|4000 / touch.bridge.media.v1|cam_1|{\"surface\":\"cam_1\",\"codec\":\"webp\",\"filter\":\"mono.2\"}|4000" (lambda () -> str (cat (media-spec "cam_0" "png" "vivid") " / " (media-spec "cam_1" "webp" "mono.2"))))
+    (w/row "bridge-media-spec codecs rgba|nv12" "touch.bridge.media.v1|cam_2|{\"surface\":\"cam_2\",\"codec\":\"rgba\",\"filter\":\"blur:4\"}|4000 / touch.bridge.media.v1|cam_3|{\"surface\":\"cam_3\",\"codec\":\"nv12\",\"filter\":\"none\"}|4000" (lambda () -> str (cat (media-spec "cam_2" "rgba" "blur:4") " / " (media-spec "cam_3" "nv12" "none"))))
+    (w/row "bridge-media-spec refuses codec jpeg|PNG" "refused -3 unsupported media codec / refused -3 unsupported media codec" (lambda () -> str (cat (media-spec "cam_0" "jpeg" "vivid") " / " (media-spec "cam_0" "PNG" "vivid"))))
+    (w/row "bridge-media-spec passes on surface errors" "refused -1 invalid media surface-id / refused -2 invalid media surface-id" (lambda () -> str (cat (media-spec "" "png" "vivid") " / " (media-spec "cam#0" "png" "vivid"))))
+    (w/row "bridge-media-spec passes on filter errors" "refused -1 invalid media filter-chain / refused -2 invalid media filter-chain" (lambda () -> str (cat (media-spec "cam_0" "png" "") " / " (media-spec "cam_0" "png" "a..b"))))
+    (w/row "bridge-media-spec surface length 64|65" "touch.bridge.media.v1|Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Z|{\"surface\":\"Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Z\",\"codec\":\"png\",\"filter\":\"vivid\"}|4000 / refused -4 invalid media surface-id" (lambda () -> str (cat (media-spec (w/repeated "Zx3" 64) "png" "vivid") " / " (media-spec (w/repeated "Zx3" 65) "png" "vivid"))))
+    (w/row "bridge-media-spec filter length 64|65" "touch.bridge.media.v1|cam_0|{\"surface\":\"cam_0\",\"codec\":\"png\",\"filter\":\"Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Z\"}|4000 / refused -4 invalid media filter-chain" (lambda () -> str (cat (media-spec "cam_0" "png" (w/repeated "Zx3" 64)) " / " (media-spec "cam_0" "png" (w/repeated "Zx3" 65)))))))
+
+;; Database bridge: every query mode and each refusal.
+(def- stores () -> (list w/Row)
+  (list
+    (w/row "bridge-db-spec modes aql|bm25" "touch.bridge.db.v1|pics|{\"store\":\"pics\",\"mode\":\"aql\",\"tag\":\"by_day\"}|2000 / touch.bridge.db.v1|mail|{\"store\":\"mail\",\"mode\":\"bm25\",\"tag\":\"inbox\"}|2000" (lambda () -> str (cat (db-spec "pics" "aql" "by_day") " / " (db-spec "mail" "bm25" "inbox"))))
+    (w/row "bridge-db-spec modes hnsw|crdt-sync" "touch.bridge.db.v1|faces|{\"store\":\"faces\",\"mode\":\"hnsw\",\"tag\":\"near.10\"}|2000 / touch.bridge.db.v1|todo|{\"store\":\"todo\",\"mode\":\"crdt-sync\",\"tag\":\"peer:3\"}|2000" (lambda () -> str (cat (db-spec "faces" "hnsw" "near.10") " / " (db-spec "todo" "crdt-sync" "peer:3"))))
+    (w/row "bridge-db-spec refuses mode sql|crdt" "refused -3 unsupported db query-mode / refused -3 unsupported db query-mode" (lambda () -> str (cat (db-spec "pics" "sql" "by_day") " / " (db-spec "pics" "crdt" "by_day"))))
+    (w/row "bridge-db-spec passes on store errors" "refused -1 invalid db store-id / refused -2 invalid db store-id" (lambda () -> str (cat (db-spec "" "aql" "by_day") " / " (db-spec "pics\\" "aql" "by_day"))))
+    (w/row "bridge-db-spec passes on tag errors" "refused -1 invalid db query-tag / refused -2 invalid db query-tag" (lambda () -> str (cat (db-spec "pics" "aql" "") " / " (db-spec "pics" "aql" "by day"))))
+    (w/row "bridge-db-spec store length 64|65" "touch.bridge.db.v1|Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Z|{\"store\":\"Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Z\",\"mode\":\"aql\",\"tag\":\"by_day\"}|2000 / refused -4 invalid db store-id" (lambda () -> str (cat (db-spec (w/repeated "Zx3" 64) "aql" "by_day") " / " (db-spec (w/repeated "Zx3" 65) "aql" "by_day"))))
+    (w/row "bridge-db-spec tag length 64|65" "touch.bridge.db.v1|pics|{\"store\":\"pics\",\"mode\":\"aql\",\"tag\":\"Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Zx3Z\"}|2000 / refused -4 invalid db query-tag" (lambda () -> str (cat (db-spec "pics" "aql" (w/repeated "Zx3" 64)) " / " (db-spec "pics" "aql" (w/repeated "Zx3" 65)))))))
+
+;; Frame budget and configuration text of hand-made specs.
+(def- budgets () -> (list w/Row)
+  (list
+    (w/row "bridge-fits-120hz? 1|0" "t nil" (lambda () -> str (w/flags (list (fits? 1) (fits? 0)))))
+    (w/row "bridge-fits-120hz? 8333|8334" "t nil" (lambda () -> str (w/flags (list (fits? 8333) (fits? 8334)))))
+    (w/row "bridge-config-clean? length 2|0" "t nil" (lambda () -> str (w/flags (list (clean? "{}") (clean? "")))))
+    (w/row "bridge-config-clean? first byte 122|123|124" "nil t nil" (lambda () -> str (w/flags (list (clean? "za}") (clean? "{a}") (clean? "|a}")))))
+    (w/row "bridge-config-clean? last byte 124|125|126" "nil t nil" (lambda () -> str (w/flags (list (clean? "{b|") (clean? "{b}") (clean? "{b~")))))
+    (w/row "bridge-config-clean? byte 32|31" "t nil" (lambda () -> str (w/flags (list (clean? (inside "x" 32)) (clean? (inside "x" 31))))))
+    (w/row "bridge-config-clean? byte 126|127|128" "t nil t" (lambda () -> str (w/flags (list (clean? (inside "x" 126)) (clean? (inside "x" 127)) (clean? (inside "x" 128))))))
+    (w/row "bridge-config-clean? byte 10 in places 1|2|3" "nil nil nil" (lambda () -> str (w/flags (list (clean? (inside "" 10)) (clean? (inside "x" 10)) (clean? (inside "xz" 10))))))))
+
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish 56 (append (constants) (records) (identifiers) (models) (sounds) (pictures) (stores) (budgets))))

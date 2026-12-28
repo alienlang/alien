@@ -1,0 +1,49 @@
+;;; Rows of the four programs beside this file: a label, the expected value, and the call that computes the value.
+;;; Every computed value is printed. A wrong one is also named on the error output, and the remaining rows still run.
+(module known_rows
+  (import str :as s)
+  (export Row row flags ints words repeated finish)
+
+  (struct Row (label str) (want str) (call (fn () str)))
+
+  ;; A labelled call with its expected value.
+  (def row ((label str) (want str) (call (fn () str))) -> Row (make-row label want call))
+
+  ;; Texts, decisions and numbers separated by spaces.
+  (def words ((xs (list str))) -> str
+    (cond ((null xs) "") ((null (cdr xs)) (car xs)) (t (cat (car xs) " " (words (cdr xs))))))
+  (def- shown ((xs (list any))) -> (list str) (if (null xs) nil (cons (str (car xs)) (shown (cdr xs)))))
+  (def flags ((xs (list bool))) -> str (words (shown xs)))
+  (def ints ((xs (list i64))) -> str (words (shown xs)))
+
+  ;; The first n bytes of a text that repeats.
+  (def repeated ((text str) (n i64)) -> str (if (fx>= (len text) n) (sub text 0 n) (repeated (cat text text) n)))
+
+  ;; Value of a row, or "raised" and the message when the library stops with an error.
+  (def- value ((r Row)) -> str !try
+    (let ((v (xa-try (row-call r)))) (if (eq (at v 0) 'ok) (str (at v 1)) (cat "raised " (s/trim-right (str (at v 1)))))))
+
+  ;; Labels of rows.
+  (def- labels ((rows (list Row))) -> (list str) (if (null rows) nil (cons (row-label (car rows)) (labels (cdr rows)))))
+
+  ;; First label of a sorted list that comes twice, or "".
+  (def- twice ((xs (list str))) -> str
+    (cond ((or (null xs) (null (cdr xs))) "") ((equal (car xs) (car (cdr xs))) (car xs)) (t (twice (cdr xs)))))
+
+  ;; Print every row; returns the number of wrong ones.
+  (def- show ((rows (list Row)) (wrong i64)) -> i64 (!io !exec !try)
+    (if (null rows) wrong
+      (let* ((r (car rows)) (got (value r)) (ok (equal got (row-want r))))
+        (write-stdout (cat (row-label r) " = " got "\n"))
+        (if ok nil (print-err (cat "wrong " (row-label r) ": got " got ", expected " (row-want r))))
+        (show (cdr rows) (if ok wrong (fx+ wrong 1))))))
+
+  ;; Exit code of a program that must have n rows, each with a label of its own; without that no row runs. Only when all rows are
+  ;; right does the output end with the line `complete`, which the harness requires.
+  (def finish ((n i64) (rows (list Row))) -> i64 (!io !exec !try)
+    (let ((again (twice (s/sort-strings (labels rows)))))
+      (cond ((not (equal again "")) (print-err (cat "label twice: " again)) 1)
+        ((not (fx= (len rows) n)) (print-err (cat "rows " (str (len rows)) ", expected " (str n))) 1)
+        (t (let ((wrong (show rows 0)))
+             (write-stdout (cat "rows " (str n) "\n"))
+             (if (fx= wrong 0) (progn (write-stdout "complete\n") 0) 1)))))))
