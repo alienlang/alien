@@ -1443,7 +1443,16 @@
       "tests/stdlib/media/vision_oracle_mods/oracle_python_features.aln"
       "tests/stdlib/media/vision_oracle_mods/oracle_python_filters.aln"
       "tests/stdlib/media/vision_oracle_mods/oracle_python_resize_morph.aln"
-      "tests/stdlib/media/vision_oracle_mods/oracle_python_scipy.aln"))
+      "tests/stdlib/media/vision_oracle_mods/oracle_python_scipy.aln"
+      "tests/game/agmp_fuzz_mods/suite.aln"
+      "tests/game/agmp_fuzz_mods/valid.aln"
+      "tests/media/jni_fault_mods/support_buffers.aln"
+      "tests/media/jni_fault_mods/support_refs.aln"
+      "tests/media/jpeg_thumb/scaled_mods/ratios_limits.aln"
+      "tests/media/jpeg_thumb/scaled_mods/ratios_pixels.aln"
+      "tests/stdlib/media/raster/coverage_mods/fills.aln"
+      "tests/stdlib/media/raster/coverage_mods/paint.aln"
+      "tests/stdlib/media/raster/coverage_mods/strokes.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

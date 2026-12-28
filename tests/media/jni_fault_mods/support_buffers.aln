@@ -1,0 +1,74 @@
+;;; tests/media/jni_fault_mods/support_buffers.aln -- Native byte spans and outstanding JNI buffer ownership.
+
+(module jni_fault_mods.support_buffers
+  (export ints-text span-sum ctext fill-seq small k-image k-buffer k-meta k-heap block-size
+          track block-of span-live-p release live-blocks)
+  (import jni_paths :only (g s! bad tr))
+  (import jni_fault_mods.support_refs :only (o-blocks))
+
+  ;; Comma-separated n signed 32-bit values at p.
+  (def ints-text ((p int) (i i64) (n i64) (acc str)) -> str !ffi
+    (if (fx>= i n) acc (ints-text p (fx+ i 1) n (cat acc (if (fx= i 0) "" ",") (str (ffi-read-i32 p (fx* 4 i)))))))
+
+  ;; Weighted sum of n bytes at p, enough to notice a wrong pointer, offset or length.
+  (def span-sum ((p int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i n) acc (span-sum p (fx+ i 1) n (fx+ acc (fx* (fx+ i 1) (ffi-read-u8 p i))))))
+
+  ;; C string at p, or a marker for NULL.
+  (def ctext ((p int)) -> str !ffi
+    (if (ffi-ptr-null? p) "NULL" (let ((r (ffi-read-cstr p 4096))) (if (null r) "UNTERMINATED" r))))
+
+  ;; Writes bytes v, v+1, v+2... at p.
+  (def fill-seq ((p int) (i i64) (n i64) (v i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-u8 p i (fx+ v i)) (fill-seq p (fx+ i 1) n v))))
+
+  ;; A C size as a fixnum, or -1 when it is too large to be one.
+  (def small ((n int)) -> i64 (if (fixnump n) n -1))
+
+  ;; Buffer kinds, named by the function that must release them.
+  (def k-image () -> i64 1)
+  (def k-buffer () -> i64 2)
+  (def k-meta () -> i64 3)
+  (def k-heap () -> i64 4)
+
+  ;; Table entry of buffer k: address, size and kind. The kind is negated once the buffer is released.
+  (def- block ((k i64)) -> i64 (fx+ 14336 (fx* 24 k)))
+  (def- block-addr ((c int) (k i64)) -> int !ffi (ffi-read-ptr c (block k)))
+  (def block-size ((c int) (k i64)) -> i64 !ffi (g c (fx+ (block k) 8)))
+  (def- block-kind ((c int) (k i64)) -> i64 !ffi (g c (fx+ (block k) 16)))
+
+  ;; Records an outstanding buffer and returns its address. Entries last for the whole path, so a second release is seen.
+  (def track ((c int) (p int) (n i64) (kind i64)) -> int !ffi
+    (let ((k (g c (o-blocks))))
+      (if (fx>= k 8) (error "jni_fault: too many buffers") nil)
+      (ffi-write-ptr c (block k) p) (s! c (fx+ (block k) 8) n) (s! c (fx+ (block k) 16) kind)
+      (s! c (o-blocks) (fx+ k 1))
+      p))
+
+  ;; Newest buffer at or before k that contains address p, or -1. The allocator may reuse an address, so newer ones win.
+  (def block-of ((c int) (p int) (k i64)) -> i64 !ffi
+    (cond ((or (fx< k 0) (not (fixnump p))) -1)
+          ((and (>= p (block-addr c k)) (< p (+ (block-addr c k) (block-size c k)))) k)
+          (t (block-of c p (fx- k 1)))))
+
+  ;; True when the n bytes at p lie inside one live buffer: the heap copy, or an SDK result when kind is 0.
+  (def span-live-p ((c int) (p int) (n i64) (kind i64)) -> bool !ffi
+    (let ((k (block-of c p (fx- (g c (o-blocks)) 1))))
+      (and (fx>= k 0) (fx>= n 0) (<= (+ p n) (+ (block-addr c k) (block-size c k)))
+           (if (fx= kind 0) (and (fx> (block-kind c k) 0) (fx< (block-kind c k) (k-heap))) (fx= (block-kind c k) kind)))))
+
+  ;; Releases the buffer at p through the function named what. Returns 0, or 1 after recording why p is not releasable.
+  (def release ((c int) (what str) (p int) (kind i64)) -> i64 !ffi
+    (let* ((k (block-of c p (fx- (g c (o-blocks)) 1)))
+           (why (cond ((fx< k 0) "of an unknown pointer")
+                      ((not (= p (block-addr c k))) "of an interior pointer")
+                      ((fx< (block-kind c k) 0) "of a released buffer")
+                      ((not (fx= (block-kind c k) kind)) "of a buffer it does not own")
+                      (t ""))))
+      (if (equal why "")
+        (progn (tr c (cat " " what " #" (str k) ";")) (s! c (fx+ (block k) 16) (fx- 0 kind)) 0)
+        (progn (bad c (cat what " " why)) 1))))
+
+  ;; Number of buffers never released.
+  (def live-blocks ((c int) (k i64) (n i64)) -> i64 !ffi
+    (if (fx>= k (g c (o-blocks))) n (live-blocks c (fx+ k 1) (if (fx> (block-kind c k) 0) (fx+ n 1) n)))))
